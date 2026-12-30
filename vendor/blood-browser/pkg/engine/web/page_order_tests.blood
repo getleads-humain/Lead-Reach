@@ -1,0 +1,18 @@
+namespace web
+
+test "a ready cohort keeps the ordering of each response stream" {
+    let events: Vec<net.Event> = []
+    for id in [5u64, 1, 5, 2, 1, 3] {
+        let n = events.len().to_u8()
+        events.push(.Data { id: net.ReqId { raw: id }, bytes: [n] })
+        order_ready(mut events)
+    }
+    let ids: Vec<u64> = []
+    let order: Vec<u8> = []
+    for event in events {
+        ids.push(event_id(event))
+        if event is .Data { bytes, .. } { order.push(bytes[0]) }
+    }
+    assert std.slice.eq(ids, [1u64,1,2,3,5,5])
+    assert std.slice.eq(order, [1u8,4,3,5,0,2])
+}

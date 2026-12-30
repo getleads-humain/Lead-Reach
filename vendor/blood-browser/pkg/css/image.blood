@@ -1,0 +1,262 @@
+/// `<image>`: URLs, gradients, `image-set()` and the old `-webkit-` gradients.
+namespace css
+
+priv fn is_gradient(k: u16) -> bool {
+    match k {
+        kw.LINEAR_GRADIENT | kw.REPEATING_LINEAR_GRADIENT | kw.RADIAL_GRADIENT | kw.REPEATING_RADIAL_GRADIENT => true
+        kw.CONIC_GRADIENT | kw.REPEATING_CONIC_GRADIENT => true
+        kw.WEBKIT_LINEAR_GRADIENT | kw.WEBKIT_REPEATING_LINEAR_GRADIENT | kw.WEBKIT_RADIAL_GRADIENT | kw.WEBKIT_REPEATING_RADIAL_GRADIENT => true
+        _ => false
+    }
+}
+
+priv fn parse_image(s: Src, mut at: u32, end: u32, d: u32) -> Option<Val> {
+    if at >= end || d > MAX_DEPTH { return .None }
+    if s.toks[at].kind is .Url { return parse_url(s, mut at, end) }
+    if !(s.toks[at].kind is .Func) { return .None }
+    let k = tok_kw(s, at)
+    if k == kw.URL || k == kw.SRC { return parse_url(s, mut at, end) }
+    let close = skip_one(s, at, end)
+    let stop = inner_end(s, close)
+    let i = at + 1
+    if is_gradient(k) {
+        let args = gradient_args(s, k, mut i, stop, d + 1)?
+        skip_ws(s, mut i, stop)
+        if i != stop { return .None }
+        at = close
+        return .Some(Val.Fn { name: k, args: move args })
+    }
+    if k == kw.IMAGE {
+        skip_ws(s,mut i,stop)
+        if i < stop && s.toks[i].kind is .Str && i+1 == end_trim(s,i,stop) {
+            at = close
+            return .Some(Val.Fn { name:k, args:[.Url(tok_text(s,i))] })
+        }
+    }
+    if k == kw.WEBKIT_GRADIENT {
+        let .Some(Val.Fn { args, .. }) = any_value(s, mut at, end, d) else { return .None }
+        return .Some(Val.Fn { name: k, args: old_gradient(args)? })
+    }
+    if k == kw.CROSS_FADE || k == kw.WEBKIT_CROSS_FADE || k == kw.ELEMENT || k == kw.PAINT || k == kw.IMAGE {
+        return any_value(s, mut at, end, d)
+    }
+    if k == kw.IMAGE_SET || k == kw.WEBKIT_IMAGE_SET {
+        let args: Vec<Val> = []
+        loop {
+            skip_ws(s, mut i, stop)
+            if i >= stop { return .None }
+            if s.toks[i].kind is .Str {
+                args.push(.Url(tok_text(s, i)))
+                i += 1
+            } else { args.push(parse_image(s, mut i, stop, d + 1)?) }
+            // Resolution and type(), either may be missing.
+            let res: Val = Val.Dim { v: 1.0, u: .Dppx }
+            let kind: Option<Val> = .None
+            let told = false
+            loop {
+                skip_ws(s, mut i, stop)
+                if i >= stop || s.toks[i].kind is .Comma { break }
+                if s.toks[i].kind is .Func && tok_kw(s, i) == kw.TYPE {
+                    let text = i + 1
+                    skip_ws(s, mut text, stop)
+                    if kind.is_some() || text >= stop || !(s.toks[text].kind is .Str) { return .None }
+                    kind = .Some(any_value(s, mut i, stop, d + 1)?)
+                } else {
+                    if told { return .None }
+                    res = parse_type(s, ty.RES, mut i, stop, d + 1)?
+                    told = true
+                }
+            }
+            args.push(move res)
+            if move kind is .Some(x) { args.push(move x) }
+            if !eat_comma(s, mut i, stop) { break }
+            args.push(.Comma)
+        }
+        at = close
+        return .Some(Val.Fn { name: kw.IMAGE_SET, args: move args })
+    }
+    .None
+}
+
+priv fn gradient_args(s: Src, k: u16, mut at: u32, end: u32, d: u32) -> Option<Vec<Val>> {
+    let args: Vec<Val> = []
+    let conic = k == kw.CONIC_GRADIENT || k == kw.REPEATING_CONIC_GRADIENT
+    let radial = k == kw.RADIAL_GRADIENT || k == kw.REPEATING_RADIAL_GRADIENT
+    let old = k == kw.WEBKIT_LINEAR_GRADIENT || k == kw.WEBKIT_REPEATING_LINEAR_GRADIENT
+    let old_radial = k == kw.WEBKIT_RADIAL_GRADIENT || k == kw.WEBKIT_REPEATING_RADIAL_GRADIENT
+    skip_ws(s, mut at, end)
+    let start = at
+    let head: Vec<Val> = []
+    let space: Option<Val> = .None
+    let shape: u16 = 0
+    let sizes: Vec<Val> = []
+    let place: Option<Val> = .None
+    loop {
+        skip_ws(s, mut at, end)
+        if at >= end || s.toks[at].kind is .Comma { break }
+        let t = s.toks[at]
+        let id: u16 = if t.kind is .Ident { tok_kw(s, at) } else { 0 }
+        if id == kw.IN && space.is_none() {
+            space = .Some(parse_in(s, mut at, end)?)
+            continue
+        }
+        if conic {
+            if id == kw.FROM && head.is_empty() {
+                at += 1
+                skip_ws(s, mut at, end)
+                if at >= end { return .None }
+                head.push(.Kw(kw.FROM))
+                head.push(parse_type(s, ty.ANGLE0, mut at, end, d)?)
+                continue
+            }
+        } else if radial || old_radial {
+            if id == kw.CIRCLE || id == kw.ELLIPSE {
+                if shape != 0 { return .None }
+                shape = id
+                at += 1
+                continue
+            }
+            let sized = match id {
+                kw.CLOSEST_SIDE | kw.CLOSEST_CORNER | kw.FARTHEST_SIDE | kw.FARTHEST_CORNER => true
+                kw.CONTAIN | kw.COVER => old_radial
+                _ => false
+            }
+            if sized {
+                if !sizes.is_empty() { return .None }
+                sizes.push(.Kw(id))
+                at += 1
+                continue
+            }
+            if old_radial && place.is_none() && at == start && (side_axis(id) > 0 || t.kind is .Pct | .Dim | .Num) {
+                if parse_pos(s, mut at, end, 4, false, d) is .Some(p) {
+                    place = .Some(p.clone())
+                    // The old syntax has a comma between position and shape.
+                    let save = at
+                    if eat_comma(s, mut at, end) {
+                        skip_ws(s, mut at, end)
+                        let n: u16 = if at < end && s.toks[at].kind is .Ident { tok_kw(s, at) } else { 0 }
+                        let more = n == kw.CIRCLE || n == kw.ELLIPSE || n == kw.CONTAIN || n == kw.COVER || n == kw.CLOSEST_SIDE
+                            || n == kw.CLOSEST_CORNER || n == kw.FARTHEST_SIDE || n == kw.FARTHEST_CORNER
+                        if !more { at = save }
+                    }
+                    continue
+                }
+                return .None
+            }
+            if (t.kind is .Dim | .Pct | .Num | .Func) && sizes.len() < 2 && (id == 0) {
+                let save = at
+                if numeric(s, mut at, end, M_LEN | M_PCT, false, d) is .Some(v) {
+                    sizes.push(v.clone())
+                    continue
+                }
+                at = save
+            }
+        } else {
+            if id == kw.TO && !old && head.is_empty() {
+                at += 1
+                head.push(.Kw(kw.TO))
+                let seen: u8 = 0
+                loop {
+                    skip_ws(s, mut at, end)
+                    if at >= end || !(s.toks[at].kind is .Ident) { break }
+                    let a = side_axis(tok_kw(s, at))
+                    if a == 0 || a == 3 { break }
+                    if seen & a != 0 { return .None }
+                    seen = seen | a
+                    head.push(.Kw(tok_kw(s, at)))
+                    at += 1
+                }
+                if seen == 0 { return .None }
+                if head.len() == 3 && head[1] is .Kw(x) && side_axis(x) == 2 { head = [.Kw(kw.TO), head[2].clone(), head[1].clone()] }
+                continue
+            }
+            if old && head.is_empty() && (side_axis(id) == 1 || side_axis(id) == 2) {
+                head.push(.Kw(id))
+                at += 1
+                skip_ws(s, mut at, end)
+                if at < end && s.toks[at].kind is .Ident && side_axis(tok_kw(s, at)) > 0 {
+                    head.push(.Kw(tok_kw(s, at)))
+                    at += 1
+                }
+                continue
+            }
+            if head.is_empty() && (t.kind is .Dim | .Num | .Func) {
+                let save = at
+                if parse_type(s, ty.ANGLE0, mut at, end, d) is .Some(v) {
+                    head.push(v.clone())
+                    continue
+                }
+                at = save
+            }
+        }
+        if id == kw.AT && (conic || radial) && place.is_none() {
+            at += 1
+            skip_ws(s, mut at, end)
+            if at >= end { return .None }
+            place = .Some(parse_pos(s, mut at, end, 4, false, d)?)
+            continue
+        }
+        break
+    }
+    if shape == kw.CIRCLE && (sizes.len() > 1 || (sizes.len() == 1 && sizes[0] is .Dim { u: .Pct, .. })) { return .None }
+    if (shape == kw.ELLIPSE || sizes.len() == 1 && sizes[0] is .Dim { u: .Pct, .. }) && sizes.len() == 1 && !(sizes[0] is .Kw(_)) { return .None }
+    if shape != 0 { head.push(.Kw(shape)) }
+    for z in sizes { head.push(z.clone()) }
+    if place is .Some(p) {
+        head.push(.Kw(kw.AT))
+        head.push(p.clone())
+    }
+    if space is .Some(p) { head.push(p.clone()) }
+    if !head.is_empty() {
+        if !eat_comma(s, mut at, end) { return .None }
+        args.push(.Seq(move head))
+        args.push(.Comma)
+    } else { at = start }
+    let stops: u64 = 0
+    let last_hint = true
+    loop {
+        skip_ws(s, mut at, end)
+        if at >= end { return .None }
+        let one: Vec<Val> = []
+        let first = stop_place(s, mut at, end, conic, d)
+        if move first is .Some(p) {
+            skip_ws(s, mut at, end)
+            if at >= end || s.toks[at].kind is .Comma {
+                if last_hint { return .None }
+                last_hint = true
+                args.push(move p)
+                if !eat_comma(s, mut at, end) { return .None }
+                args.push(.Comma)
+                continue
+            }
+            one.push(move p)
+        }
+        if (try one.insert(0, parse_color(s, mut at, end, d)?)).is_err() { return .None }
+        while one.len() < 3 {
+            skip_ws(s, mut at, end)
+            if at >= end || s.toks[at].kind is .Comma { break }
+            one.push(stop_place(s, mut at, end, conic, d)?)
+        }
+        args.push(.Seq(move one))
+        stops += 1
+        last_hint = false
+        if !eat_comma(s, mut at, end) { break }
+        args.push(.Comma)
+    }
+    if stops < 1 { return .None }
+    .Some(move args)
+}
+
+priv fn stop_place(s: Src, mut at: u32, end: u32, conic: bool, d: u32) -> Option<Val> {
+    if !(s.toks[at].kind is .Dim | .Pct | .Num | .Func) { return .None }
+    let save = at
+    let v = numeric(s, mut at, end, if conic { M_ANG | M_PCT } else { M_LEN | M_PCT }, true, d)
+    if v.is_none() {
+        at = save
+        if conic && s.toks[at].kind is .Num && s.toks[at].num == 0.0 {
+            at += 1
+            return .Some(Val.Dim { v: 0.0, u: .Deg })
+        }
+    }
+    v
+}

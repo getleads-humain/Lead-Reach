@@ -1,0 +1,195 @@
+/// The noise of SVG's `feTurbulence`. How it is made, its random numbers included, is part of the standard, so that
+/// every browser draws the same grain.
+namespace raster
+
+/// Fills a layer with noise, whatever was drawn on it.
+@derive(Copy)
+pub struct Noise {
+    /// Cycles per unit, across and down.
+    pub fx: f32
+    pub fy: f32
+    pub octaves: u32
+    pub seed: i32
+    /// `fractalNoise` rather than `turbulence`.
+    pub fractal: bool
+    /// Its colours are linear light, as they are unless `color-interpolation-filters` says otherwise.
+    pub linear: bool
+    /// Edges of `within` that meet show no seam.
+    pub stitch: bool
+    /// The part to fill, in the units of the noise.
+    pub within: base.Rect
+    /// From pixels of the canvas to those units.
+    pub inv: base.Affine
+}
+
+const LATTICE: u64 = 256
+const SPAN: u64 = 514
+/// Keeps coordinates positive.
+const SHIFT: f32 = 4096.0
+
+/// A shuffled row of numbers and, for each, a direction in every channel.
+struct Grain { lattice: Vec<u32>, gx: Vec<[f32; 4]>, gy: Vec<[f32; 4]> }
+
+/// Where the lattice starts again, at one octave.
+@derive(Copy)
+struct Wrap { w: i32, h: i32, x: i32, y: i32 }
+
+/// Park and Miller's generator, without overflow.
+priv fn next_random(seed: i64) -> i64 {
+    let r = 16807 * (seed % 127773) - 2836 * (seed / 127773)
+    if r <= 0 { r + 2147483647 } else { r }
+}
+
+priv fn grain(seed: i32) -> Grain {
+    let s: i64 = seed.to_i64()
+    if s <= 0 { s = 0 - s % 2147483646 + 1 }
+    if s > 2147483646 { s = 2147483646 }
+    let g = Grain { lattice: Vec.filled(SPAN, 0), gx: Vec.filled(SPAN, [0.0f32; 4]), gy: Vec.filled(SPAN, [0.0f32; 4]) }
+    for k in 0..4 {
+        for i in 0..LATTICE {
+            g.lattice[i] = i.to_u32()
+            s = next_random(s)
+            let x = (s % 512 - 256).to_f32() / 256.0
+            s = next_random(s)
+            let y = (s % 512 - 256).to_f32() / 256.0
+            let l = std.f32.sqrt(x * x + y * y)
+            g.gx[i][k] = if l > 0.0 { x / l } else { 0.0 }
+            g.gy[i][k] = if l > 0.0 { y / l } else { 0.0 }
+        }
+    }
+    let i = LATTICE - 1
+    while i > 0 {
+        s = next_random(s)
+        let j = (s % 256).to_u64()
+        let t = g.lattice[i]
+        g.lattice[i] = g.lattice[j]
+        g.lattice[j] = t
+        i -= 1
+    }
+    for i in 0..LATTICE + 2 {
+        g.lattice[LATTICE + i] = g.lattice[i]
+        let a = g.gx[i]
+        let b = g.gy[i]
+        g.gx[LATTICE + i] = a
+        g.gy[LATTICE + i] = b
+    }
+    g
+}
+
+@inline
+priv fn ease(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+/// One octave at a point, for all four channels at once.
+@inline
+@overflow(wrap)
+priv fn noise_at(g: Grain, x: f32, y: f32, wrap: Option<Wrap>) -> [f32; 4] {
+    let tx = x + SHIFT
+    let ty = y + SHIFT
+    let x0 = tx.to_i32()
+    let y0 = ty.to_i32()
+    let rx = tx - x0.to_f32()
+    let ry = ty - y0.to_f32()
+    let x1 = x0 + 1
+    let y1 = y0 + 1
+    if wrap is .Some(s) {
+        if x0 >= s.x { x0 -= s.w }
+        if x1 >= s.x { x1 -= s.w }
+        if y0 >= s.y { y0 -= s.h }
+        if y1 >= s.y { y1 -= s.h }
+    }
+    let i = g.lattice[(x0 & 255).to_u64()]
+    let j = g.lattice[(x1 & 255).to_u64()]
+    let v0 = (y0 & 255).to_u32()
+    let v1 = (y1 & 255).to_u32()
+    let b00 = g.lattice[(i + v0).to_u64()].to_u64()
+    let b10 = g.lattice[(j + v0).to_u64()].to_u64()
+    let b01 = g.lattice[(i + v1).to_u64()].to_u64()
+    let b11 = g.lattice[(j + v1).to_u64()].to_u64()
+    let sx = ease(rx)
+    let sy = ease(ry)
+    let out: [f32; 4] = [0.0; 4]
+    let ax = g.gx[b00]
+    let ay = g.gy[b00]
+    let bx = g.gx[b10]
+    let by = g.gy[b10]
+    let cx = g.gx[b01]
+    let cy = g.gy[b01]
+    let dx = g.gx[b11]
+    let dy = g.gy[b11]
+    for k in 0..4 {
+        let u = rx * ax[k] + ry * ay[k]
+        let v = (rx - 1.0) * bx[k] + ry * by[k]
+        let a = u + sx * (v - u)
+        let p = rx * cx[k] + (ry - 1.0) * cy[k]
+        let q = (rx - 1.0) * dx[k] + (ry - 1.0) * dy[k]
+        let b = p + sx * (q - p)
+        out[k] = a + sy * (b - a)
+    }
+    out
+}
+
+/// The frequency nearest to `f` that has whole cycles in `len`.
+priv fn whole_cycles(f: f32, len: f32) -> f32 {
+    if !(f > 0.0) || !(len > 0.0) { return f }
+    let lo = (len * f).floor() / len
+    let hi = (len * f).ceil() / len
+    if lo > 0.0 && f / lo < hi / f { lo } else { hi }
+}
+
+/// `x`, `y`: where the bitmap's corner is on the canvas.
+fn fill_noise(mut b: Bitmap, n: Noise, x: i32, y: i32) {
+    for i in 0..b.px.len() { b.px[i] = 0 }
+    if n.octaves == 0 && !n.fractal || n.within.is_empty() || !finite2(n.fx, n.fy) { return }
+    let g = grain(n.seed)
+    let fx = n.fx
+    let fy = n.fy
+    let first: Option<Wrap> = .None
+    if n.stitch {
+        // The tile has a whole size.
+        let tw = n.within.w.floor()
+        let th = n.within.h.floor()
+        fx = whole_cycles(fx, tw)
+        fy = whole_cycles(fy, th)
+        let w = to_px(tw * fx + 0.5)
+        let h = to_px(th * fy + 0.5)
+        first = .Some(Wrap { w, h, x: to_px(n.within.x * fx) + 4096 + w, y: to_px(n.within.y * fy) + 4096 + h })
+    }
+    // Light to bytes, fine enough for the darkest steps.
+    let tone: Vec<f32> = []
+    for i in 0..4097 {
+        let v = i.to_f32() / 4096.0
+        tone.push(if n.linear { from_linear(v) } else { v })
+    }
+    let x1 = n.within.x + n.within.w
+    let y1 = n.within.y + n.within.h
+    let octaves = imin(n.octaves.to_i32(), 10)
+    let at: u64 = 0
+    for row in 0..b.h.to_i32() {
+        for col in 0..b.w.to_i32() {
+            let px = (x + col).to_f32()
+            let py = (y + row).to_f32()
+            let p = n.inv.apply(px + 0.5, py + 0.5)
+            if p.x < n.within.x || p.y < n.within.y || p.x >= x1 || p.y >= y1 { at += 4; continue }
+            // Where browsers take the first sample.
+            let q = n.inv.apply(px + 1.0, py + 1.0)
+            let u = q.x * fx
+            let v = q.y * fy
+            let sum: [f32; 4] = [0.0; 4]
+            let k: f32 = 1.0
+            let wrap = first
+            for _ in 0..octaves {
+                let o = noise_at(g, u, v, wrap)
+                for c in 0..4 { sum[c] += if n.fractal { o[c] * k } else { std.f32.abs(o[c]) * k } }
+                u *= 2.0
+                v *= 2.0
+                k *= 0.5
+                if wrap is .Some(s) { wrap = .Some(Wrap { w: s.w * 2, h: s.h * 2, x: s.x * 2 - 4096, y: s.y * 2 - 4096 }) }
+            }
+            if n.fractal { for c in 0..4 { sum[c] = (sum[c] + 1.0) * 0.5 } }
+            let a = clamp32(sum[3], 0.0, 1.0)
+            for c in 0..3 { b.px[at + c] = (tone[(clamp32(sum[c], 0.0, 1.0) * 4096.0 + 0.5).to_u64()] * a * 255.0 + 0.5).to_u8() }
+            b.px[at + 3] = (a * 255.0 + 0.5).to_u8()
+            at += 4
+        }
+    }
+}

@@ -1,0 +1,22 @@
+namespace app
+
+test "session cookie snapshots stay in private frames" {
+    let c = net.Cookie { name: "hello", value: "private-marker", domain: "example.com", host_only: true, http_only: true }
+    let job = Job { what: .Html, html: .Some("<p>hi</p>"), session_jar: .Some([c.clone()]) }
+    let input = Job.decode(job.encode())?
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(input)
+        let copy = Output.decode(o.encode())?
+        assert copy.ok() && copy.session_jar is .Some(jar) && jar.len() == 1 && jar[0] == c
+        assert !output_json(copy, "1").to_str()?.contains("private-marker")
+        assert render(Job { what: .Html, html: .Some("hi") }).session_jar.is_none()
+    }
+}
+
+test "the session cache travels in private frames only" {
+    let o = Output { session_cache: "cache-marker" }
+    let copy = Output.decode(o.encode())?
+    assert copy.session_cache == "cache-marker"
+    assert !output_json(copy, "1").to_str()?.contains("cache-marker")
+    assert try { let _ = read_request(.Html, r#"{"url":"example.org","session_cache":"injected"}"#, "")?; false } catch { ApiError { .. } => true }
+}

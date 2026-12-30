@@ -1,0 +1,269 @@
+/// TrueType outlines: simple and composite glyphs.
+namespace fonts
+
+/// Points of one glyph while it's put together, in font units.
+priv struct Contours {
+    xs: Vec<f32> = []
+    ys: Vec<f32> = []
+    /// On the curve?
+    on: Vec<bool> = []
+    /// Index of the last point of each contour.
+    ends: Vec<u32> = []
+}
+
+priv const MAX_POINTS: u64 = 65_535
+priv const MAX_PARTS: u32 = 1_024
+
+/// Where a glyph's bytes are, `len == 0` for an empty glyph.
+priv fn glyf_at(d: [u8], f: Font, g: u32) -> Tab {
+    if g >= f.n_glyphs { return Tab {} }
+    let i = g.to_u64()
+    let l = f.tabs.loca
+    let a: u64 = 0
+    let b: u64 = 0
+    if f.loca_long {
+        if (i + 2) * 4 > l.len { return Tab {} }
+        a = off32(d, l.at + i * 4)
+        b = off32(d, l.at + i * 4 + 4)
+    } else {
+        if (i + 2) * 2 > l.len { return Tab {} }
+        a = off16(d, l.at + i * 2) * 2
+        b = off16(d, l.at + i * 2 + 2) * 2
+    }
+    if b <= a || a >= f.tabs.glyf.len { return Tab {} }
+    Tab { at: f.tabs.glyf.at + a, len: (if b > f.tabs.glyf.len { f.tabs.glyf.len } else { b }) - a }
+}
+
+/// Append glyph `g` to `out`. `budget` counts the parts still allowed, so a font whose glyphs
+/// contain each other ends.
+priv fn glyf_points(d: [u8], f: Font, g: u32, depth: u32, mut budget: u32, mut out: Contours) {
+    let r = glyf_at(d, f, g)
+    if r.len < 10 || depth > 8 || budget == 0 { return }
+    budget -= 1
+    let n = rdi16(d, r.at)
+    if f.varied && has(f.tabs.gvar) && n >= 0 {
+        let local = Contours {}
+        simple_glyph(d, r, n.to_u64(), mut local)
+        let first = out.xs.len()
+        if first + local.xs.len() > MAX_POINTS { return }
+        let delta = glyph_deltas(d, f, g, local.xs.len(), local)
+        for i in 0..local.xs.len() {
+            out.xs.push(local.xs[i] + (delta.x.get(i) ?? 0.0))
+            out.ys.push(local.ys[i] + (delta.y.get(i) ?? 0.0))
+            out.on.push(local.on[i])
+        }
+        for e in local.ends { out.ends.push(first.to_u32() + e) }
+    } else if n >= 0 { simple_glyph(d, r, n.to_u64(), mut out) } else {
+        composite_glyph(d, f, g, r, depth, mut budget, mut out)
+    }
+}
+
+priv fn simple_glyph(d: [u8], r: Tab, n: u64, mut out: Contours) {
+    if n == 0 { return }
+    let p = r.at + 10
+    let first = out.xs.len()
+    let points = off16(d, p + (n - 1) * 2) + 1
+    let stop = r.at + r.len
+    // A point costs at least one bit of flag data through repeats; bound it by the format's limit.
+    if first + points > MAX_POINTS { return }
+    let last: u64 = 0
+    let ends0 = out.ends.len()
+    for i in 0..n {
+        let e = off16(d, p + i * 2)
+        if e < last || e >= points { 
+            out.ends.truncate(ends0)
+            return
+        }
+        last = e
+        out.ends.push((first + e).to_u32())
+    }
+    let q = p + n * 2
+    q = q + 2 + off16(d, q)
+    let flags: Vec<u8> = Vec.with_capacity<u8>(points)
+    while flags.len() < points {
+        if q >= stop {
+            out.ends.truncate(ends0)
+            return
+        }
+        let fl = d[q]
+        q += 1
+        flags.push(fl)
+        if (fl & 8) != 0 {
+            let rep = rd8(d, q)
+            q += 1
+            for _ in 0..rep { if flags.len() < points { flags.push(fl) } }
+        }
+    }
+    let x: i32 = 0
+    for fl in flags {
+        if (fl & 2) != 0 {
+            let v = rd8(d, q).to_i32()
+            q += 1
+            x += if (fl & 16) != 0 { v } else { 0 - v }
+        } else if (fl & 16) == 0 {
+            x += rdi16(d, q)
+            q += 2
+        }
+        out.xs.push(x.to_f32())
+        out.on.push((fl & 1) != 0)
+    }
+    let y: i32 = 0
+    for fl in flags {
+        if (fl & 4) != 0 {
+            let v = rd8(d, q).to_i32()
+            q += 1
+            y += if (fl & 32) != 0 { v } else { 0 - v }
+        } else if (fl & 32) == 0 {
+            y += rdi16(d, q)
+            q += 2
+        }
+        out.ys.push(y.to_f32())
+    }
+}
+
+/// One component of a composite glyph.
+@derive(Copy)
+priv struct Part {
+    glyph: u32, flags: u32
+    /// Offsets, or point numbers when flag 2 is off.
+    a1: i32, a2: i32
+    xx: f32, xy: f32, yx: f32, yy: f32
+    next: u64
+}
+
+priv fn read_part(d: [u8], at: u64) -> Part {
+    let flags = rd16(d, at)
+    let q = at + 4
+    let p = Part { glyph: rd16(d, at + 2), flags, a1: 0, a2: 0, xx: 1.0, xy: 0.0, yx: 0.0, yy: 1.0, next: 0 }
+    let words = (flags & 1) != 0
+    let signed = (flags & 2) != 0
+    if words {
+        p.a1 = if signed { rdi16(d, q) } else { rd16(d, q).to_i32() }
+        p.a2 = if signed { rdi16(d, q + 2) } else { rd16(d, q + 2).to_i32() }
+        q += 4
+    } else {
+        p.a1 = if signed { rdi8(d, q) } else { rd8(d, q).to_i32() }
+        p.a2 = if signed { rdi8(d, q + 1) } else { rd8(d, q + 1).to_i32() }
+        q += 2
+    }
+    if (flags & 8) != 0 {
+        p.xx = rd_f2dot14(d, q)
+        p.yy = p.xx
+        q += 2
+    } else if (flags & 0x40) != 0 {
+        p.xx = rd_f2dot14(d, q)
+        p.yy = rd_f2dot14(d, q + 2)
+        q += 4
+    } else if (flags & 0x80) != 0 {
+        p.xx = rd_f2dot14(d, q)
+        p.yx = rd_f2dot14(d, q + 2)
+        p.xy = rd_f2dot14(d, q + 4)
+        p.yy = rd_f2dot14(d, q + 6)
+        q += 8
+    }
+    p.next = q
+    p
+}
+
+priv fn composite_glyph(d: [u8], f: Font, g: u32, r: Tab, depth: u32, mut budget: u32, mut out: Contours) {
+    let q = r.at + 10
+    let stop = r.at + r.len
+    let delta = if f.varied { glyph_deltas(d, f, g, variation_count(d, r), Contours {}) } else { Deltas {} }
+    let ix: u64 = 0
+    let start = out.xs.len()
+    while q + 4 <= stop && budget > 0 {
+        let p = read_part(d, q)
+        q = p.next
+        let from = out.xs.len()
+        glyf_points(d, f, p.glyph, depth + 1, mut budget, mut out)
+        place_part(p, start, from, p.a1.to_f32() + (delta.x.get(ix) ?? 0.0),
+            p.a2.to_f32() + (delta.y.get(ix) ?? 0.0), mut out)
+        ix += 1
+        if (p.flags & 0x20) == 0 { break }
+    }
+}
+
+/// Transform the points from `from` on, which component `p` just added.
+priv fn place_part(p: Part, start: u64, from: u64, ax: f32, ay: f32, mut out: Contours) {
+    let n = out.xs.len()
+    let plain = p.xx == 1.0 && p.yy == 1.0 && p.xy == 0.0 && p.yx == 0.0
+    if !plain {
+        for i in from..n {
+            let x = out.xs[i]
+            let y = out.ys[i]
+            out.xs[i] = x * p.xx + y * p.xy
+            out.ys[i] = x * p.yx + y * p.yy
+        }
+    }
+    let dx = ax
+    let dy = ay
+    if (p.flags & 2) == 0 {
+        let a = start + p.a1.to_u32().to_u64()
+        let b = from + p.a2.to_u32().to_u64()
+        if a >= from || b >= n { return }
+        dx = out.xs[a] - out.xs[b]
+        dy = out.ys[a] - out.ys[b]
+    } else if (p.flags & 0x800) != 0 && !plain {
+        // SCALED_COMPONENT_OFFSET
+        dx = ax * std.f32.sqrt(p.xx * p.xx + p.yx * p.yx)
+        dy = ay * std.f32.sqrt(p.xy * p.xy + p.yy * p.yy)
+    }
+    if dx != 0.0 || dy != 0.0 {
+        for i in from..n {
+            out.xs[i] += dx
+            out.ys[i] += dy
+        }
+    }
+}
+
+/// Turn quadratic contours with implied points into a path, scaled by `k`.
+priv fn contours_to_path(c: Contours, k: f32, mut out: raster.Path) {
+    let first: u64 = 0
+    for e in c.ends {
+        let last = e.to_u64()
+        if last >= c.xs.len() || last >= c.ys.len() { return }
+        if last < first { continue }
+        let n = last - first + 1
+        if n >= 2 { one_contour(c, first, n, k, mut out) }
+        first = last + 1
+    }
+}
+
+priv fn one_contour(c: Contours, first: u64, n: u64, k: f32, mut out: raster.Path) {
+    // Start on a point of the curve, or half way between two control points.
+    let s: u64 = 0
+    while s < n && !c.on[first + s] { s += 1 }
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let from: u64 = 0
+    let count = n
+    if s < n {
+        sx = c.xs[first + s] * k
+        sy = c.ys[first + s] * k
+        from = s + 1
+        count = n - 1
+    } else {
+        sx = (c.xs[first] + c.xs[first + n - 1]) * 0.5 * k
+        sy = (c.ys[first] + c.ys[first + n - 1]) * 0.5 * k
+    }
+    out.move_to(sx, sy)
+    let held = false
+    let hx: f32 = 0.0
+    let hy: f32 = 0.0
+    for j in 0..count {
+        let i = first + (from + j) % n
+        let x = c.xs[i] * k
+        let y = c.ys[i] * k
+        if c.on[i] {
+            if held { out.quad_to(hx, hy, x, y) } else { out.line_to(x, y) }
+            held = false
+        } else {
+            if held { out.quad_to(hx, hy, (hx + x) * 0.5, (hy + y) * 0.5) }
+            hx = x
+            hy = y
+            held = true
+        }
+    }
+    if held { out.quad_to(hx, hy, sx, sy) }
+    out.close()
+}

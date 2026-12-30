@@ -1,0 +1,61 @@
+# Build agent-deck.com from this repository (README, docs/, skills/, CHANGELOG
+# via tools/docsgen + Hugo) and deploy it to GitHub Pages.
+#
+# Deploys only from main: on every push to main (a release lands on main as its
+# "release: vX.Y.Z" commit, so every release redeploys) and on a manual run of
+# main. The deploy job refuses any other ref, and the github-pages environment
+# should also be limited to main in Settings > Environments (website/README.md, "Going live").
+# The custom domain comes from website/static/CNAME.
+name: Deploy site to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+# One deploy at a time; a newer push waits rather than cancelling a deploy.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install pinned Hugo (sha256-checked)
+        run: scripts/install-hugo.sh "$RUNNER_TEMP/bin"
+      - name: Build the site
+        run: |
+          go run ./tools/docsgen -site "$RUNNER_TEMP/site"
+          "$RUNNER_TEMP/bin/hugo" --source "$RUNNER_TEMP/site" --destination "$RUNNER_TEMP/public" --minify --panicOnWarning
+          python3 scripts/check-site-links.py "$RUNNER_TEMP/public"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/public
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

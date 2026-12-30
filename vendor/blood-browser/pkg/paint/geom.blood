@@ -1,0 +1,259 @@
+/// Small geometry helpers: snapping to device pixels, rounded boxes, matrices.
+namespace paint
+
+@inline
+priv fn min2(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline
+priv fn max2(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline
+priv fn abs1(a: f32) -> f32 { if a < 0.0 { 0.0 - a } else { a } }
+priv fn clamp3(v: f32, lo: f32, hi: f32) -> f32 { if v > lo { if v < hi { v } else { hi } } else { lo } }
+
+/// Positions outside this can't be told apart from "far away", and cut every later sum down to
+/// something a rasterizer can take.
+priv const FAR: f32 = 4_000_000.0
+
+priv fn sane(v: f32) -> f32 { clamp3(v, 0.0 - FAR, FAR) }
+
+priv fn rect(x: f32, y: f32, w: f32, h: f32) -> base.Rect { base.Rect { x, y, w, h } }
+
+priv fn ltrb(l: f32, t: f32, r: f32, b: f32) -> base.Rect { base.Rect { x: l, y: t, w: max2(r - l, 0.0), h: max2(b - t, 0.0) } }
+
+priv fn inset(r: base.Rect, e: base.Edges) -> base.Rect { ltrb(r.x + e.l, r.y + e.t, r.right() - e.r, r.bottom() - e.b) }
+
+priv fn grow(r: base.Rect, by: f32) -> base.Rect { ltrb(r.x - by, r.y - by, r.right() + by, r.bottom() + by) }
+
+priv fn edges_add(a: base.Edges, b: base.Edges) -> base.Edges {
+    base.Edges { t: a.t + b.t, r: a.r + b.r, b: a.b + b.b, l: a.l + b.l }
+}
+
+/// Chrome paints box edges on whole device pixels: each edge is rounded on its own.
+priv fn snap(r: base.Rect, scale: f32) -> base.Rect {
+    let l = std.f32.floor(sane(r.x) * scale + 0.5) / scale
+    let t = std.f32.floor(sane(r.y) * scale + 0.5) / scale
+    let rt = std.f32.floor(sane(r.right()) * scale + 0.5) / scale
+    let bt = std.f32.floor(sane(r.bottom()) * scale + 0.5) / scale
+    ltrb(l, t, rt, bt)
+}
+
+/// Border and outline widths: whole device pixels, at least one when there is a border at all.
+priv fn snap_width(w: f32, scale: f32) -> f32 {
+    if !(w > 0.0) { return 0.0 }
+    let d = std.f32.floor(min2(w, FAR) * scale)
+    (if d < 1.0 { 1.0 } else { d }) / scale
+}
+
+/// A box with elliptical corners, in the order of `ComputedStyle.radius`.
+@derive(Copy)
+priv struct RBox { r: base.Rect, rx: [f32; 4], ry: [f32; 4] }
+
+priv fn plain(r: base.Rect) -> RBox { RBox { r, rx: [0.0; 4], ry: [0.0; 4] } }
+
+priv fn is_round(b: RBox) -> bool {
+    (b.rx[0] > 0.0 && b.ry[0] > 0.0) || (b.rx[1] > 0.0 && b.ry[1] > 0.0)
+        || (b.rx[2] > 0.0 && b.ry[2] > 0.0) || (b.rx[3] > 0.0 && b.ry[3] > 0.0)
+}
+
+/// Radii that together exceed a side are all scaled down by the same factor (css-backgrounds 5.5).
+priv fn fit(b: RBox) -> RBox {
+    let f: f32 = 1.0
+    let w = b.r.w
+    let h = b.r.h
+    if b.rx[0] + b.rx[1] > w { f = min2(f, w / (b.rx[0] + b.rx[1])) }
+    if b.rx[3] + b.rx[2] > w { f = min2(f, w / (b.rx[3] + b.rx[2])) }
+    if b.ry[0] + b.ry[3] > h { f = min2(f, h / (b.ry[0] + b.ry[3])) }
+    if b.ry[1] + b.ry[2] > h { f = min2(f, h / (b.ry[1] + b.ry[2])) }
+    if f >= 1.0 { return b }
+    let out = b
+    for i in 0u64..4 {
+        out.rx[i] = b.rx[i] * f
+        out.ry[i] = b.ry[i] * f
+    }
+    out
+}
+
+/// The same box with every edge moved in by `e`: radii shrink with it, so inner curves are parallel.
+priv fn shrink(b: RBox, e: base.Edges) -> RBox {
+    RBox {
+        r: inset(b.r, e)
+        rx: [max2(b.rx[0] - e.l, 0.0), max2(b.rx[1] - e.r, 0.0), max2(b.rx[2] - e.r, 0.0), max2(b.rx[3] - e.l, 0.0)]
+        ry: [max2(b.ry[0] - e.t, 0.0), max2(b.ry[1] - e.t, 0.0), max2(b.ry[2] - e.b, 0.0), max2(b.ry[3] - e.b, 0.0)]
+    }
+}
+
+/// Grown by `by` on each side, as shadows and outlines are. A small radius grows less, so nearly
+/// square corners stay nearly square (css-backgrounds 7.2).
+priv fn spread(b: RBox, by: f32) -> RBox {
+    let e = 0.0 - by
+    if by <= 0.0 { return fit(shrink(b, base.Edges { t: e, r: e, b: e, l: e })) }
+    let out = RBox { r: grow(b.r, by), rx: b.rx, ry: b.ry }
+    for i in 0u64..4 {
+        out.rx[i] = spread_radius(b.rx[i], by)
+        out.ry[i] = spread_radius(b.ry[i], by)
+    }
+    fit(out)
+}
+
+priv fn spread_radius(r: f32, by: f32) -> f32 {
+    if r <= 0.0 { return 0.0 }
+    if r >= by { return r + by }
+    let k = r / by - 1.0
+    r + by * (1.0 + k * k * k)
+}
+
+/// How far a quarter circle's control points sit from its ends.
+priv const KAPPA: f32 = 0.552_284_75
+
+/// Add the outline clockwise, or counter-clockwise to cut a hole with the non-zero rule.
+priv fn add_to(b: RBox, mut p: raster.Path, reverse: bool) {
+    let r = b.r
+    if !is_round(b) {
+        if !reverse { p.rect(r); return }
+        p.move_to(r.x, r.y)
+        p.line_to(r.x, r.bottom())
+        p.line_to(r.right(), r.bottom())
+        p.line_to(r.right(), r.y)
+        p.close()
+        return
+    }
+    let k = 1.0 - KAPPA
+    let l = r.x
+    let t = r.y
+    let rt = r.right()
+    let bt = r.bottom()
+    let x = b.rx
+    let y = b.ry
+    if !reverse {
+        p.move_to(l + x[0], t)
+        p.line_to(rt - x[1], t)
+        p.cubic_to(rt - x[1] * k, t, rt, t + y[1] * k, rt, t + y[1])
+        p.line_to(rt, bt - y[2])
+        p.cubic_to(rt, bt - y[2] * k, rt - x[2] * k, bt, rt - x[2], bt)
+        p.line_to(l + x[3], bt)
+        p.cubic_to(l + x[3] * k, bt, l, bt - y[3] * k, l, bt - y[3])
+        p.line_to(l, t + y[0])
+        p.cubic_to(l, t + y[0] * k, l + x[0] * k, t, l + x[0], t)
+        p.close()
+        return
+    }
+    p.move_to(l + x[0], t)
+    p.cubic_to(l + x[0] * k, t, l, t + y[0] * k, l, t + y[0])
+    p.line_to(l, bt - y[3])
+    p.cubic_to(l, bt - y[3] * k, l + x[3] * k, bt, l + x[3], bt)
+    p.line_to(rt - x[2], bt)
+    p.cubic_to(rt - x[2] * k, bt, rt, bt - y[2] * k, rt, bt - y[2])
+    p.line_to(rt, t + y[1])
+    p.cubic_to(rt, t + y[1] * k, rt - x[1] * k, t, rt - x[1], t)
+    p.close()
+}
+
+priv fn path(b: RBox) -> raster.Path {
+    let p = raster.Path.new()
+    add_to(b, mut p, false)
+    p
+}
+
+priv fn add_ellipse(mut p: raster.Path, cx: f32, cy: f32, rx: f32, ry: f32) {
+    let kx = rx * KAPPA
+    let ky = ry * KAPPA
+    p.move_to(cx + rx, cy)
+    p.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+    p.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+    p.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+    p.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+    p.close()
+}
+
+priv fn translate(x: f32, y: f32) -> base.Affine { base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y } }
+priv fn scaling(x: f32, y: f32) -> base.Affine { base.Affine { a: x, b: 0.0, c: 0.0, d: y, e: 0.0, f: 0.0 } }
+
+priv const DEG: f32 = 0.017_453_293
+
+priv fn rotation(degrees: f32) -> base.Affine {
+    // Quarter turns come out exact, so rotated boxes keep crisp edges.
+    let q = std.f32.rem_euclid(degrees, 360.0)
+    let (s, c) = if q == 0.0 { (0.0f32, 1.0f32) } else if q == 90.0 { (1.0f32, 0.0f32) }
+        else if q == 180.0 { (0.0f32, -1.0f32) } else if q == 270.0 { (-1.0f32, 0.0f32) } else { std.f32.sin_cos(q * DEG) }
+    base.Affine { a: c, b: s, c: 0.0 - s, d: c, e: 0.0, f: 0.0 }
+}
+
+priv fn skewing(x_deg: f32, y_deg: f32) -> base.Affine {
+    base.Affine { a: 1.0, b: std.f32.tan(y_deg * DEG), c: std.f32.tan(x_deg * DEG), d: 1.0, e: 0.0, f: 0.0 }
+}
+
+priv fn invert(m: base.Affine) -> Option<base.Affine> {
+    let det = m.a * m.d - m.b * m.c
+    if !(abs1(det) > 1.0e-12) || !std.f32.is_finite(det) { return .None }
+    let k = 1.0 / det
+    .Some(base.Affine {
+        a: m.d * k, b: 0.0 - m.b * k, c: 0.0 - m.c * k, d: m.a * k
+        e: (m.c * m.f - m.d * m.e) * k, f: (m.b * m.e - m.a * m.f) * k
+    })
+}
+
+/// The box around `r` after `m`.
+priv fn map_rect(m: base.Affine, r: base.Rect) -> base.Rect {
+    let a = m.apply(r.x, r.y)
+    let b = m.apply(r.right(), r.y)
+    let c = m.apply(r.x, r.bottom())
+    let d = m.apply(r.right(), r.bottom())
+    ltrb(
+        min2(min2(a.x, b.x), min2(c.x, d.x)), min2(min2(a.y, b.y), min2(c.y, d.y))
+        max2(max2(a.x, b.x), max2(c.x, d.x)), max2(max2(a.y, b.y), max2(c.y, d.y))
+    )
+}
+
+/// How much `m` magnifies, as one number.
+priv fn scale_of(m: base.Affine) -> f32 { std.f32.sqrt(abs1(m.a * m.d - m.b * m.c)) }
+
+priv fn with_alpha(c: base.Color, a: f32) -> base.Color {
+    base.Color { r: c.r, g: c.g, b: c.b, a: (c.a.to_f32() * clamp3(a, 0.0, 1.0) + 0.5).to_u8() }
+}
+
+priv fn rgb(r: u8, g: u8, b: u8) -> base.Color { base.Color { r, g, b, a: 255 } }
+
+/// The box around a path's points, control points included.
+priv fn path_bounds(p: raster.Path) -> base.Rect {
+    if p.pts.len() == 0 { return rect(0.0, 0.0, 0.0, 0.0) }
+    let l = p.pts[0].x
+    let t = p.pts[0].y
+    let r = l
+    let b = t
+    for q in p.pts {
+        l = min2(l, q.x)
+        r = max2(r, q.x)
+        t = min2(t, q.y)
+        b = max2(b, q.y)
+    }
+    ltrb(l, t, r, b)
+}
+
+priv fn transform_path(p: raster.Path, m: base.Affine) -> raster.Path {
+    let pts: Vec<base.Point> = std.Vec.with_capacity(p.pts.len())
+    for q in p.pts { pts.push(m.apply(q.x, q.y)) }
+    raster.Path { verbs: p.verbs.clone(), pts: move pts }
+}
+
+test "radii that don't fit shrink together" {
+    let b = fit(RBox { r: rect(0.0, 0.0, 100.0, 40.0), rx: [50.0, 50.0, 50.0, 50.0], ry: [50.0, 50.0, 50.0, 50.0] })
+    assert b.rx[0] == 20.0 && b.ry[2] == 20.0
+}
+
+test "edges snap on their own" {
+    assert snap(rect(0.4, 0.6, 10.2, 10.0), 1.0) == rect(0.0, 1.0, 11.0, 10.0)
+    assert snap(rect(0.25, 0.0, 1.0, 1.0), 2.0) == rect(0.5, 0.0, 1.0, 1.0)
+}
+
+test "an inverse undoes its matrix" {
+    let m = translate(10.0, 4.0).mul(rotation(90.0)).mul(scaling(2.0, 4.0))
+    let .Some(i) = invert(m) else { assert false; return }
+    let p = m.apply(3.0, 5.0)
+    assert i.apply(p.x, p.y) == base.Point { x: 3.0, y: 5.0 }
+    assert invert(scaling(0.0, 1.0)).is_none()
+}
+
+test "exif orientation" {
+    assert exif_orientation(b"\xFF\xD8\xFF\xE1\x00\x22Exif\x00\x00II\x2A\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00") == 6
+    assert exif_orientation(b"\xFF\xD8\xFF\xE1\xFF\xFFExif") == 1
+    assert exif_orientation(b"") == 1
+}

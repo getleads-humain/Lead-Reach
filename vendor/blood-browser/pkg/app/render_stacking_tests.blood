@@ -1,0 +1,13 @@
+namespace app
+
+test "scripted adjacent stacking levels keep the top control above a later sibling" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what:.Screenshot,width:64,height:64,html:.Some(r#"
+            <style>div{position:fixed;inset:0;background:red}</style>
+            <div id="front"></div><div style="z-index:2147483646"></div>
+            <script>const f=document.querySelector('#front'); f.style.zIndex=2147483647; f.style.background='lime'</script>"#) })
+        assert o.ok()
+        let png = image.decode(o.body,image.Caps.default())?
+        assert png.pixels[1] == 255 && png.pixels[0] == 0
+    }
+}

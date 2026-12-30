@@ -1,0 +1,35 @@
+profile app.main  cpu=amd-f26m68-kvm  mode=release  def=3229624d  std=default (ok)
+run (med of 20 +2w): wall 51.61ms  rss 17.2MiB  text 7.0MiB  stripped 9.5MiB  load 6.18/8
+pmu: insns n/a  cycles n/a  ipc n/a  br-miss n/a  l1d n/a  dtlb n/a  llc n/a
+stalls & mem: fe n/a  be n/a  stlf n/a  allocs 8.4K  buf-copies 80  regime=UNKNOWN
+retain (exit): slab mapped 2.0MiB (kept 0B)  arena heap 0B (peak 0B)  region 0B (peak 0B)
+note: SIGPROF, self-time only, no call stacks (ITIMER_PROF effective rate is clamped by kernel CONFIG_HZ)
+
+HOT FUNCTIONS (sigprof @ 10000Hz, 27/27 mapped)
+  14.8% (14.8%)  std.compress.deflate.links_add_slab_16_k5 (std/compress/deflate/encode/scratch.blood)
+  7.4% (7.4%)  libc.so.6!__close
+  7.4% (7.4%)  libc.so.6!__munmap
+  7.4% (7.4%)  libc.so.6!fstatat
+  3.7% (3.7%)  [libc.so.6]
+
+STATIC FUNCTIONS (top 3 of 15, objdump=/usr/bin/llvm-objdump-18)
+  15146B  vec=16B  frame=872B  spills=699  traps=71  layout.Ctx.place_line
+  30646B  vec=32B  frame=4096B  spills=947  traps=62 avx2=138  app.parse_client
+  5718B  vec=32B  frame=504B  spills=172  traps=59 avx2=6  js.dispatch
+
+FINDINGS (15 total, 237 objects)
+ 1. LoopTrap layout.Ctx.place_line (pkg/layout/lines.blood) count=71: __blood_trap_integer_overflow (bir_checked=15)
+    fix: slice src[start..end] once before loop or add requires bound
+ 2. LoopTrap app.parse_client (pkg/app/serve.blood) count=62: __blood_trap_integer_overflow (bir_checked=0)
+    fix: slice src[start..end] once before loop or add requires bound
+ 3. LoopTrap js.dispatch (pkg/engine/js/interpreter.blood) count=59: __blood_trap_bounds (bir_checked=49)
+    fix: slice src[start..end] once before loop or add requires bound
+ 4. LoopTrap js.regexp.attempt (pkg/engine/js/regexp_exec.blood) count=56: __blood_trap_bounds (bir_checked=41)
+    fix: slice src[start..end] once before loop or add requires bound
+ 5. LoopTrap js.regexp.attempt (pkg/engine/js/regexp_exec.blood) count=51: __blood_trap_bounds (bir_checked=41)
+    fix: slice src[start..end] once before loop or add requires bound
+ 6. LoopTrap js.slow_op (pkg/engine/js/interpreter.blood) count=51: __blood_trap_bounds_check (bir_checked=2)
+    fix: slice src[start..end] once before loop or add requires bound
+ 7. LoopTrap image.jpeg.decode_scan (.blood/pkgs/6e666691341a1532843ef5886159b703fc119ce0335d5c1684ff2fca79112ba9/jpeg/entropy/scans.blood) count=50: __blood_trap_integer_overflow (bir_checked=21)
+    fix: slice src[start..end] once before loop or add requires bound
+  ... (+8 more; pass --json for full list)

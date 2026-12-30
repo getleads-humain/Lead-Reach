@@ -1,0 +1,238 @@
+namespace js
+
+// The snapshot is a traced list: live registers, then triples (pc, relative
+// register + cleanup bit, environment). Reuse it across pauses. Arguments
+// have already been bound before START, so no caller stack addresses survive.
+priv const PAUSE_DELEGATE: u32 = 98
+priv const START_GEN: u32 = 103
+priv const PAUSE: u32 = 104
+priv const DELEGATE: u32 = 105
+priv const UNWRAP_ITER: u32 = 106
+
+priv const G_STATE: u32 = 0
+priv const G_DATA: u32 = 1
+priv const G_COUNT: u32 = 2
+priv const G_PC: u32 = 3
+priv const G_INPUT: u32 = 4
+priv const G_MODE: u32 = 5
+priv const G_ASYNC: u32 = 6
+
+priv const G_START: u32 = 1
+priv const G_RUNNING: u32 = 2
+priv const G_YIELD: u32 = 3
+priv const G_DELEGATE: u32 = 4
+priv const G_DONE: u32 = 5
+
+priv fn function_proto(f: js.ast.Func) -> u32 {
+    if f.is_generator { return if f.is_async { P_ASYNC_GENERATOR_FUNCTION } else { P_GENERATOR_FUNCTION } }
+    if f.is_async { P_ASYNC_FUNCTION } else { P_FUNCTION }
+}
+
+priv fn install_generators(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: generator_dispatch })
+    let ctor = rt.get(rt.proto(P_FUNCTION), js.sym.CONSTRUCTOR) ?? UNDEFINED
+    for i in P_GENERATOR_FUNCTION..=P_ASYNC_GENERATOR_FUNCTION {
+        let p = rt.proto(i)
+        let name = if i == P_GENERATOR_FUNCTION { "GeneratorFunction" } else if i == P_ASYNC_FUNCTION { "AsyncFunction" } else { "AsyncGeneratorFunction" }
+        let c = rt.new_ctor(m, i, name, 1, p)
+        if ctor.is_object() { rt.change_proto(c.ix(), ctor.ix()) }
+        rt.change_proto(p.ix(), rt.proto(P_FUNCTION).ix())
+        rt.define_flags(p, js.sym.CONSTRUCTOR, c, CONFIGURABLE)
+        rt.set_tag(p, name)
+        if i == P_ASYNC_FUNCTION { continue }
+        let async = i == P_ASYNC_GENERATOR_FUNCTION
+        let g = rt.proto(if async { P_ASYNC_GENERATOR } else { P_GENERATOR })
+        if async { rt.change_proto(g.ix(), rt.proto(P_ASYNC_ITERATOR).ix()) }
+        rt.define_flags(p, js.sym.PROTOTYPE, g, CONFIGURABLE)
+        rt.define_flags(g, js.sym.CONSTRUCTOR, p, CONFIGURABLE)
+        rt.set_tag(g, if async { "AsyncGenerator" } else { "Generator" })
+        let first: u32 = if async { 3 } else { 0 }
+        rt.install(g, m, [
+            Def { name: "next", id: first, len: 1 }
+            Def { name: "return", id: first + 1, len: 1 }
+            Def { name: "throw", id: first + 2, len: 1 }
+        ])
+    }
+}
+
+priv fn generator_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    let g = rt.this(a)
+    let x = rt.arg(a, 0)
+    let v = try {
+        if id >= P_GENERATOR_FUNCTION { dynamic_function(mut rt, id, a)? }
+        else if id >= 3 { enqueue_generator(mut rt, g, id - 3, x)? }
+        else { generator_step(mut rt, g, id, x)? }
+    } catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn dynamic_function(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let src = if id == P_FUNCTION { "(function " } else if id == P_GENERATOR_FUNCTION { "(function* " } else if id == P_ASYNC_FUNCTION { "(async function " } else { "(async function* " }
+    src.push("anonymous(")
+    for i in 1u32..a.argc {
+        if i > 1 { src.push(",") }
+        let arg = rt.arg(a, i - 1)
+        src.push(rt.to_text(arg)?)
+    }
+    let params_end = src.len() + 1
+    src.push("\n) {\n")
+    if a.argc > 0 {
+        let body = rt.arg(a, a.argc - 1)
+        src.push(rt.to_text(body)?)
+    }
+    src.push("\n})")
+    let safe = a.argc > 0
+    for i in 0..a.argc { if !web.is_trusted_script(rt, rt.arg(a, i)) { safe = false } }
+    web.function_code(mut rt, src[1..src.len() - 1], safe)?
+    may_eval(mut rt)?
+    rt.poll()?
+    if src.len() > rt.heap_limit {
+        rt.terminated = true
+        fail rt.range_error("JavaScript source exceeds heap limit")
+    }
+    // Parse before consulting newTarget.prototype. Require the generated
+    // delimiters to close the parameters and function respectively.
+    let options = js.parse.Options { dynamic_params_end: params_end, web_compat: id == P_FUNCTION && rt.host.o.scripts }
+    let tree = js.parse.parse(src, .Script, move options) catch {
+        js.ast.SyntaxError { message, .. } => fail rt.syntax_error(message)
+    }
+    if tree.funcs.len() < 2 || function_proto(tree.funcs[1]) != id || tree.funcs[1].to.to_u64() + 1 != src.len() {
+        fail rt.syntax_error("Invalid function source")
+    }
+    let proto = rt.proto_from_new_target(id)?
+    // Evaluate the validated single function expression, not its body.
+    // Compiling the script root lets GC shed the lazy syntax and retire
+    // the tree once the generated function has also been compiled.
+    let f = rt.eval_program(move tree, "<Function>")?
+    if proto != rt.proto(id) { rt.change_proto(f.ix(), proto.ix()) }
+    f
+}
+
+priv fn start_generator(mut rt: Runtime, frame: Frame, pc: u32, live: u32) -> Value fails { Throw } {
+    let f = rt.stack[frame.base + 3]
+    let info = rt.funcs[frame.func]
+    let async = rt.units[info.unit].tree.funcs[info.index].is_async
+    let p = rt.get(f, js.sym.PROTOTYPE)?
+    let proto = if p.is_object() { p } else { rt.proto(if async { P_ASYNC_GENERATOR } else { P_GENERATOR }) }
+    let g = rt.new_object_with(proto, CLASS_GENERATOR, 11)
+    rt.set_hidden(g, G_ASYNC, Value.bool(async))
+    save_frame(mut rt, frame, g, G_START, pc, 0, 0, live)
+    g
+}
+
+priv fn save_frame(mut rt: Runtime, frame: Frame, g: Value, state: u32, pc: u32, input: u32, mode: u32, regs: u32) {
+    // At a pause b.next bounds the live prefix. A wide call in an
+    // unrelated branch must not enlarge every suspended instance.
+    let count = rt.handlers.len().to_u32() - frame.handler
+    let n = regs + 3 * count
+    let data = rt.hidden(g, G_DATA)
+    if !data.is_cell() || rt.list_cap(data.ix()) < n {
+        data = Value.cell(rt.new_list(n))
+        rt.set_hidden(g, G_DATA, data)
+    }
+    let list = data.ix()
+    for i in 0u32..regs { rt.list_set(list, i, rt.stack[frame.base + i]) }
+    for i in 0u32..count {
+        let h = rt.handlers[frame.handler + i]
+        let at = regs + i * 3
+        rt.list_set(list, at, Value.raw(h.pc.to_u64()))
+        rt.list_set(list, at + 1, Value.raw((h.dst - frame.base).to_u64() * 2 + (if h.cleanup { 1 } else { 0 })))
+        rt.list_set(list, at + 2, h.env)
+    }
+    // Clear only the old live tail, not all spare capacity each time.
+    let old = rt.hidden(g, G_COUNT).bits
+    let used = (old >> 16).to_u32() + 3 * (old & 65535).to_u32()
+    for i in n..std.num.min(used, rt.list_cap(list)) { rt.list_set(list, i, EMPTY) }
+    rt.set_hidden(g, G_STATE, Value.raw(state.to_u64()))
+    // Handler depth is bounded by the compiler nesting limit.
+    rt.set_hidden(g, G_COUNT, Value.raw((regs.to_u64() << 16) | count.to_u64()))
+    rt.set_hidden(g, G_PC, Value.raw(pc.to_u64()))
+    rt.set_hidden(g, G_INPUT, Value.raw(input.to_u64()))
+    rt.set_hidden(g, G_MODE, Value.raw(mode.to_u64()))
+}
+
+priv fn finish_generator(mut rt: Runtime, g: Value) {
+    rt.set_hidden(g, G_STATE, Value.raw(G_DONE.to_u64()))
+    rt.set_hidden(g, G_DATA, UNDEFINED)
+}
+
+priv fn resume_frame(mut rt: Runtime, g: Value, mode: Value, input: Value) -> Value fails { Throw } {
+    let depth = rt.frames.len()
+    let handler = rt.handlers.len()
+    let base = rt.top
+    defer {
+        rt.frames.truncate(depth)
+        rt.handlers.truncate(handler)
+        rt.top = base
+    }
+    let list = rt.hidden(g, G_DATA).ix()
+    let f = rt.list_get(list, 3)
+    let func = rt.hidden(f, 0).ix()
+    let regs = rt.funcs[func].regs
+    if depth >= 16384 || base.to_u64() + regs.to_u64() > rt.max_stack {
+        fail rt.range_error("Maximum call stack size exceeded")
+    }
+    // Going on with a generator is a run of its own on the machine's stack, like a native that calls a script.
+    if rt.recursion_guard && (depth >= 16000 || rt.depth >= rt.native_limit) {
+        fail rt.range_error("Maximum call stack size exceeded")
+    }
+    rt.depth += 1
+    defer { rt.depth -= 1 }
+    rt.top = base + regs
+    rt.reserve_stack(rt.top)
+    let saved = rt.hidden(g, G_COUNT).bits
+    let live = (saved >> 16).to_u32()
+    let count = (saved & 65535).to_u32()
+    for i in 0u32..live { rt.stack[base + i] = rt.list_get(list, i) }
+    for i in live..regs { rt.stack[base + i] = UNDEFINED }
+    for i in 0u32..count {
+        let at = live + i * 3
+        let reg = rt.list_get(list, at + 1).bits
+        rt.handlers.push(Handler {
+            frame: depth.to_u32(), pc: rt.list_get(list, at).ix(), env: rt.list_get(list, at + 2)
+            dst: base + (reg >> 1).to_u32(), cleanup: reg & 1 != 0
+        })
+    }
+    if rt.hidden(g, G_STATE).ix() != G_START {
+        rt.stack[base + rt.hidden(g, G_INPUT).ix()] = input
+        rt.stack[base + rt.hidden(g, G_MODE).ix()] = mode
+    }
+    record_hit(mut rt, func)
+    rt.frames.push(Frame {
+        pc: rt.hidden(g, G_PC).ix(), base, func, dst: 0, args: base, argc: 0, handler: handler.to_u32()
+        flags: FRAME_RESUMED, realm: rt.realm, new_target: g, first_site: rt.funcs[func].first_site
+    })
+    rt.set_hidden(g, G_STATE, Value.raw(G_RUNNING.to_u64()))
+    let v = run_frames(mut rt, depth, handler) catch { Throw { v } => { finish_generator(mut rt, g); fail Throw { v } } }
+    if rt.hidden(g, G_STATE).ix() == G_RUNNING { finish_generator(mut rt, g) }
+    v
+}
+
+priv fn generator_step(mut rt: Runtime, g: Value, id: u32, x: Value) -> Value fails { Throw } {
+    if rt.class_of(g) != CLASS_GENERATOR || rt.hidden(g, G_ASYNC) != FALSE { fail rt.type_error("Not a Generator") }
+    let state = rt.hidden(g, G_STATE).ix()
+    if state == G_RUNNING { fail rt.type_error("Generator is already running") }
+    if state == G_DONE || (state == G_START && id != 0) {
+        finish_generator(mut rt, g)
+        if id == 2 { fail Throw { v: x } }
+        return rt.iter_result(if id == 1 { x } else { UNDEFINED }, true)
+    }
+    let mode = if id == 0 { UNDEFINED } else { Value.bool(id == 1) }
+    let result = resume_frame(mut rt, g, mode, x)?
+    let after = rt.hidden(g, G_STATE).ix()
+    if after == G_DELEGATE { return result }
+    rt.iter_result(result, after == G_DONE)
+}
+
+priv fn delegate_step(mut rt: Runtime, state: Value, input: Value, mode: Value) -> Value fails { Throw } {
+    let obj = rt.hidden(state, 1)
+    let next = rt.hidden(state, 2)
+    if mode.is_undefined() { return rt.call(next, obj, [input])? }
+    let f = rt.get_method(obj, if mode == TRUE { js.sym.RETURN } else { js.sym.THROW })?
+    if !f.is_undefined() { return rt.call(f, obj, [input])? }
+    if mode == TRUE { return rt.iter_result(input, true) }
+    rt.close_iter(Iter { object: obj, next })?
+    fail rt.type_error("No throw method on delegated iterator")
+}

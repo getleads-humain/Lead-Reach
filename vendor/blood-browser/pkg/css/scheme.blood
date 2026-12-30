@@ -1,0 +1,37 @@
+namespace css
+
+/// The media query is a preference, not the used scheme. Normal follows
+/// document metadata; an explicit list selects from supported schemes.
+priv fn used_dark(v: Val, prefer_dark: bool, normal: bool) -> bool {
+    if key(v) == kw.NORMAL { return normal }
+    let light = false
+    let dark = false
+    if v is .Seq(xs) {
+        for x in xs {
+            if key(x) == kw.LIGHT { light = true }
+            if key(x) == kw.DARK { dark = true }
+        }
+    } else {
+        dark = key(v) == kw.DARK
+    }
+    dark && (!light || prefer_dark)
+}
+
+priv fn document_dark(d: dom.Document, prefer_dark: bool) -> bool {
+    let root = d.at(d.root).first
+    while root.is_some() && !(d.at(root).kind is .Element) { root = d.at(root).next }
+    if root.is_none() || !d.is_element(root, base.atom.HTML) { return false }
+    let head = d.at(root).first
+    while head.is_some() && !d.is_element(head, base.atom.HEAD) { head = d.at(head).next }
+    if head.is_none() { return false }
+    let n = d.at(head).first
+    while n.is_some() {
+        if d.is_element(n, base.atom.META) && d.attr(n, base.atom.NAME) is .Some(name) && eq_lower(name,"color-scheme")
+            && d.attr(n, base.atom.CONTENT) is .Some(content) {
+            let tokens = tokenize(content)
+            if parse_longhand(tokens, prop.COLOR_SCHEME, 0, end_of(tokens)) is .Some(v) { return used_dark(v, prefer_dark, false) }
+        }
+        n = d.at(n).next
+    }
+    false
+}

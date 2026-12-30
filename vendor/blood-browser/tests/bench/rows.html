@@ -1,0 +1,30 @@
+<!DOCTYPE html><title>rows</title><table><tbody id=t></tbody></table>
+<script>
+// The operations of js-framework-benchmark on 10,000 rows, with plain DOM calls and no framework.
+// Times are milliseconds of script; layout and paint are not included. window.result has them.
+var A = ['pretty', 'large', 'big', 'small', 'tall', 'short', 'long', 'handsome', 'plain', 'quaint'];
+var C = ['red', 'yellow', 'blue', 'green', 'pink', 'brown', 'purple', 'white', 'black', 'orange'];
+var N = 10000, t = document.getElementById('t'), result = {};
+function label(i) { return A[i % 10] + ' ' + C[(i * 7) % 10] + ' row'; }
+function el(tag, cls, parent) { var e = document.createElement(tag); if (cls) e.className = cls; if (parent) parent.appendChild(e); return e; }
+function row(i) {
+  var r = document.createElement('tr');
+  r.setAttribute('data-id', i);
+  el('td', 'col-md-1', r).textContent = i;
+  el('a', 'lbl', el('td', 'col-md-4', r)).appendChild(document.createTextNode(label(i)));
+  el('span', 'glyphicon remove', el('a', '', el('td', 'col-md-1', r))).setAttribute('aria-hidden', 'true');
+  el('td', 'col-md-6', r);
+  return r;
+}
+function time(name, f) { var s = performance.now(); f(); result[name] = Math.round((performance.now() - s) * 10) / 10; }
+time('create', function () { for (var i = 0; i < N; i++) t.appendChild(row(i)); });
+time('update', function () { for (var i = 0; i < N; i += 10) { var x = t.childNodes[i].querySelector('.lbl').firstChild; x.data = x.data + ' !!!'; } });
+time('select', function () { for (var i = 0; i < N; i++) t.children[i].className = i % 2 ? 'danger' : ''; });
+time('swap', function () { for (var i = 1; i < 1000; i++) { var a = t.childNodes[1], b = t.childNodes[N - 2]; var n = b.nextSibling; t.insertBefore(b, a); t.insertBefore(a, n); } });
+time('ids', function () { for (var i = 0; i < 1000; i++) t.childNodes[i].id = 'r' + i; for (var k = 0; k < 10; k++) for (var j = 0; j < 1000; j++) if (!document.getElementById('r' + j) || !document.querySelector('#r' + j)) throw 1; });
+time('remove', function () { for (var i = 0; i < 1000; i++) t.removeChild(t.firstChild); });
+time('clear', function () { t.textContent = ''; });
+time('innerHTML', function () { var s = ''; for (var i = 0; i < N; i++) s += '<tr data-id="' + i + '"><td class="col-md-1">' + i + '</td><td class="col-md-4"><a class="lbl">' + label(i) + '</a></td><td class="col-md-1"><a><span class="glyphicon remove" aria-hidden="true"></span></a></td><td class="col-md-6"></td></tr>'; t.innerHTML = s; });
+time('clone', function () { var r = t.firstChild; t.textContent = ''; for (var i = 0; i < N; i++) { var c = r.cloneNode(true); c.firstChild.firstChild.data = i; t.appendChild(c); } });
+result.nodes = document.querySelectorAll('*').length;
+</script>

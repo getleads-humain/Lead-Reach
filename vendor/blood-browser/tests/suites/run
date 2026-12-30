@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""Compare pinned, upstream browser-control suites; see README.md."""
+import argparse
+from copy import copy
+from collections import Counter
+import fcntl
+from functools import partial
+import hashlib
+from contextlib import suppress, nullcontext
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import secrets
+import subprocess
+import sys
+import time
+
+import clients
+from results import read_journal, combine, compare, table
+from setup import HERE, PINS, prepare, hook_pw, fixture_ports, media_tool
+
+SUITES = {'python-sync': 'py', 'python-async': 'py', 'chromedp': 'go',
+          'selenium': 'se', 'selenium-bidi': 'se', 'wpt-classic': 'wpt', 'wpt-interop': 'wpt', 'wpt-bidi': 'wpt',
+          'page': 'pw', 'library': 'pw', 'page-cdp': 'pw', 'library-cdp': 'pw',
+          'page-bidi': 'pw', 'library-bidi': 'pw',
+          'puppeteer': 'pp', 'puppeteer-bidi': 'pp', 'puppeteer-native': 'pp'}
+SUITES.update({'demo-' + name: key for name, key in clients.DEMOS.items()})
+SUITES.update({'journey-' + name: key for name, key in clients.JOURNEYS.items()})
+REPO = HERE.parents[1]
+
+
+def options():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('suite', choices=SUITES)
+    p.add_argument('--browser', default=REPO / 'out/browser', help='chrome for reference only; PATH compares both')
+    p.add_argument('--shard', default='1/1')
+    p.add_argument('--grep', default='', help='regular expression')
+    p.add_argument('--timeout', type=int, help='test timeout in seconds')
+    p.add_argument('--workers', type=int, default=4, help='Playwright workers')
+    p.add_argument('--out', type=Path)
+    p.add_argument('--report', nargs='+', type=Path, help='combine paired results.json from all shards')
+    p.add_argument('--resume', action='store_true', help='finish an interrupted Playwright or pytest run')
+    p.add_argument('--reference', type=Path, help='reuse a complete Chrome results.json for this selection')
+    p.add_argument('--revision', help='browser build commit (default: runner HEAD)')
+    a = p.parse_args()
+    try:
+        a.i, a.n = map(int, a.shard.split('/'))
+        re.compile(a.grep)
+        if not (1 <= a.i <= a.n and 1 <= a.workers <= 64 and (a.timeout is None or a.timeout > 0)):
+            p.error('expected 1 <= i <= n and 1–64 workers and positive timeout')
+    except (ValueError, re.error) as error:
+        p.error(str(error))
+    if a.reference and (a.report or a.resume or a.browser == 'chrome'):
+        p.error('--reference needs a new candidate run')
+    a.key = SUITES[a.suite]
+    if a.resume and (a.report or a.key not in ('pw', 'py', 'se', 'wpt') or a.suite.startswith(('demo-', 'journey-')) or a.browser == 'chrome'):
+        p.error('--resume is only for paired Playwright or pytest runs')
+    a.timeout = a.timeout or (15 if a.key == 'pp' else 30)
+    if a.report and not a.out:
+        a.out = REPO / f'out/suites/{a.suite}-report'
+    a.out = (a.out or REPO / f'out/suites/{a.suite}-{a.i}-{a.n}').resolve()
+    return a
+
+
+def kill_tree(pid):
+    with suppress(OSError):
+        for children in Path(f'/proc/{pid}/task').glob('*/children'):
+            with suppress(OSError):
+                for child in map(int, children.read_text().split()):
+                    kill_tree(child)
+        os.kill(pid, signal.SIGKILL)
+
+
+def orphaned_helpers(root, marker):
+    """Playwright can leave detached CLI children after its worker dies.
+
+    Limit the sweep to adopted orphans in this checkout, bearing a fresh
+    per-invocation marker. Signal via pidfd so PID reuse can't hit a bystander.
+    """
+    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+        return
+    tag = ('CONTROL_PROCESS=' + marker).encode()
+    for entry in Path('/proc').glob('[0-9]*'):
+        with suppress(OSError):
+            if entry.stat().st_uid != os.getuid():
+                continue
+            fields = (entry / 'stat').read_text(errors='replace').rsplit(')', 1)[-1].split()
+            if len(fields) < 2 or fields[1] != '1':
+                continue
+            if not (entry / 'cwd').readlink().is_relative_to(root):
+                continue
+            fd = os.pidfd_open(int(entry.name))
+            try:
+                if tag in (entry / 'environ').read_bytes().split(b'\0'):
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+            finally:
+                os.close(fd)
+
+
+def watch(cmd, cwd, env, log, journal, timeout, *, lease=None, fixture=None):
+    """Outer inactivity fuse for dead runtimes and hooks disabling timeouts."""
+    with log.open('ab') as out:
+        # Keep the output lease in the native runner too. A killed parent
+        # must not make its still-running child look safe to resume.
+        inherited = tuple(f.fileno() for f in (lease, fixture) if f is not None)
+        marker = secrets.token_hex(16)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=dict(env, CONTROL_PROCESS=marker), stdout=out, stderr=out,
+                                start_new_session=True, pass_fds=inherited)
+        try:
+            last = time.monotonic()
+            swept = last
+            size = journal.stat().st_size
+            while proc.poll() is None:
+                if fixture is not None and time.monotonic() - swept >= 10:
+                    orphaned_helpers(cwd, marker)
+                    swept = time.monotonic()
+                current = journal.stat().st_size
+                if size != current:
+                    size, last = current, time.monotonic()
+                if time.monotonic() - last > timeout:
+                    print(f'No test progress for {timeout}s: {log}', file=sys.stderr)
+                    return 124
+                try:
+                    return proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+            return proc.returncode
+        finally:
+            # Browser launchers sometimes start separate process groups.
+            # Kill descendants first while their ancestry is unambiguous.
+            if proc.poll() is None:
+                kill_tree(proc.pid)
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+            if fixture is not None:
+                orphaned_helpers(cwd, marker)
+
+
+def javascript(a, root, env):
+    reporter = HERE / 'reporter.cjs'
+    if a.key == 'pw':
+        env.update(CRPATH=env['BINARY'], CONTROL_CONNECT=str(HERE / 'connect.cjs') if a.suite.endswith('-cdp') else '')
+        bidi = a.suite.endswith('-bidi')
+        env.update(BIDI_CRPATH=env['BINARY'])
+        return ['node', 'packages/playwright/cli.js', 'test',
+                '-c', f'tests/{"bidi" if bidi else "library"}/playwright.config.ts',
+                f'--project={"bidi-" if bidi else ""}chromium-' + a.suite.split('-')[0], '--max-failures=0', '--retries=0', '--pass-with-no-tests',
+                f'--workers={a.workers}', '--shard=' + a.shard, '--reporter', reporter,
+                '--output', a.out / 'artifacts', '--timeout', str(a.timeout * 1000), '--grep', a.grep or '.*']
+    env.update(PUPPETEER_BROWSER='chrome', PUPPETEER_EXECUTABLE_PATH=env['BINARY'], HEADLESS='true',
+               PUPPETEER_PROTOCOL='webDriverBiDi' if a.suite.endswith(('-bidi', '-native')) else 'cdp')
+    files = sorted((root / 'test/build').rglob('*.test.js'))[a.i-1::a.n]
+    if not files:
+        return None
+    return ['node', 'node_modules/mocha/bin/mocha.js', '--exit', '--reporter', reporter, '--retries=0',
+            '--timeout', str(a.timeout * 1000), '--grep', a.grep or '.*', *files]
+
+
+def merge_continuation(previous, new):
+    for name, test in new.items():
+        if name not in previous or previous[name]['status'] != 'missing':
+            raise ValueError(f'unexpected test on resume: {name}')
+        previous[name] = test
+
+
+def remaining_tests(journal, pytest=False, invert=False):
+    # Playwright's --test-list accepts the file relative to config.rootDir,
+    # then all describe titles and the test title. Sharding already happened
+    # before the reporter wrote its inventory.
+    tests = read_journal(journal, 'interrupted')
+    for continuation in sorted(journal.parent.glob(journal.stem + '-[0-9]*.jsonl')):
+        if continuation.stat().st_mtime_ns < journal.stat().st_mtime_ns:
+            continue  # belongs to an older run in this directory
+        new = read_journal(continuation, 'interrupted')
+        merge_continuation(tests, new)
+    remaining = [name for name, result in tests.items() if result['status'] == 'missing']
+    if not tests:
+        raise ValueError('no inventory in this journal')
+    if not remaining:
+        return None, tests
+    listing = journal.with_suffix('.remaining')
+    if pytest:
+        listing.write_text(json.dumps(remaining))
+    else:
+        def line(name):
+            return name.replace('::', ' › ', 1) + '\n'
+
+        # Playwright trims list tokens, but some upstream titles have
+        # trailing spaces. On an unsharded run, exclude started IDs instead
+        # when this is the only lossless representation.
+        started = [name for name, result in tests.items() if result['status'] != 'missing']
+        def lossy(names):
+            return any('\n' in name or any(t != t.strip() for t in name.replace('::', ' › ', 1).split(' › '))
+                       for name in names)
+
+        if invert and lossy(remaining) and not lossy(started) and started:
+            listing = journal.with_suffix('.started')
+            remaining = started
+        listing.write_text(''.join(map(line, remaining)))
+    return listing, tests
+
+
+def execute(a, root, label, binary, supervise=watch):
+    # tests/webdriver/recheck.py also calls this entry point directly.
+    journal = a.out / (label + '.jsonl')
+    log = a.out / (label + '.log')
+    continuing = a.resume and journal.exists() and journal.stat().st_size > 0
+    if continuing:
+        listing, previous = remaining_tests(journal, a.key != 'pw', a.n == 1)
+        if listing is None:
+            # Killed after the last start, before saving this side. There
+            # is no safe test to repeat and no known successful process exit.
+            return dict(binary=str(binary), seconds=0, exit=1, tests=previous)
+        # Keep the original journal intact.
+        journal = a.out / f'{label}-{time.time_ns()}.jsonl'
+    else:
+        log.write_text('')
+    journal.write_text('')
+    env = dict(os.environ, BINARY=str(binary), JOURNAL=str(journal))
+    for key in ('CI', 'RESUME_IDS', 'PW_TEST_CONNECT_WS_ENDPOINT', 'PWTEST_CHANNEL',
+                'PWTEST_MODE', 'PUPPETEER_PIPE', 'PUPPETEER_WEBDRIVER_BIDI_ONLY',
+                'EXTRA_LAUNCH_OPTIONS', 'DEBUGGER_ATTACHED', 'PARALLEL'):
+        env.pop(key, None)
+    if continuing and a.key != 'pw':
+        env['RESUME_IDS'] = str(listing)
+    if getattr(a, 'media', None):
+        env['PLAYWRIGHT_BROWSERS_PATH'] = str(a.media)
+    start = time.monotonic()
+    if a.suite.startswith(('demo-', 'journey-')):
+        rc = clients.demo(a, root, env, label, log, journal, supervise)
+    elif a.key == 'go':
+        rc = clients.chromedp(a, root, env, log, journal, supervise)
+    elif a.key in ('py', 'se', 'wpt'):
+        rc = clients.pytest_run(a, root, env, label, log, journal, supervise)
+    else:
+        cmd = javascript(a, root, env)
+        if continuing:
+            cmd.remove('--shard=' + a.shard)
+            cmd += ['--test-list-invert' if listing.suffix == '.started' else '--test-list', listing]
+        env['CONTROL_BIDI'] = str(HERE / 'native_pw.cjs') if label == 'blood' and a.suite in ('page-bidi', 'library-bidi') else ''
+        if cmd and label == 'blood' and a.suite.endswith('-native'):
+            cmd[1:1] = ['--import', HERE / 'native.mjs']
+        slots = fixture_ports() if a.key == 'pw' else nullcontext((None, None))
+        with slots as (port, lock):
+            if port:
+                env['CONTROL_PORT'] = str(port)
+            rc = supervise(cmd, root, env, log, journal, max(90, a.timeout * 4), fixture=lock) if cmd else 0
+    tests = read_journal(journal, 'interrupted')
+    if rc == 124:
+        # Keep the watchdog verdict when a later invocation reads the journal.
+        # read_journal ignores a torn final line. Remove it before appending
+        # so the watchdog verdict starts on a fresh line on resume.
+        with journal.open('r+b') as stream:
+            for line in stream:
+                if not line.endswith(b'\n'):
+                    stream.truncate(stream.tell() - len(line))
+        with journal.open('a') as f:
+            for name, result in tests.items():
+                if result['status'] == 'interrupted':
+                    result.update(status='timedOut', error='No progress before watchdog deadline')
+                    print(json.dumps(dict(id=name, **result)), file=f)
+    if continuing:
+        merge_continuation(previous, tests)
+        tests = previous
+    seconds = round(time.monotonic() - start, 2)
+    print(label, seconds, 's', dict(Counter(t['status'] for t in tests.values())), log, flush=True)
+    if not tests and rc not in (0, 5):
+        print(log.read_text(errors='replace')[-1600:], file=sys.stderr)
+    return dict(binary=str(binary), seconds=seconds, exit=rc, tests=tests)
+
+
+def run_side(a, root, label, binary, supervise):
+    result = execute(a, root, label, binary, supervise)
+    if a.key != 'pw' or a.suite.startswith(('demo-', 'journey-')) or result['exit'] != 124:
+        return result
+    # A worker may hang even in its timeout handler (e.g. inspector pause).
+    # If the outer watchdog fired, finish the unscheduled tail in fresh
+    # workers. The inventory must strictly shrink, bounding restarts.
+    continuation = copy(a)
+    continuation.resume = True
+    previous = len(result['tests'])
+    elapsed = result['seconds']
+    while result['exit'] == 124:
+        missing = sum(t['status'] == 'missing' for t in result['tests'].values())
+        if not 0 < missing < previous:
+            break
+        previous = missing
+        result = execute(continuation, root, label, binary, supervise)
+        elapsed += result['seconds']
+    result['seconds'] = round(elapsed, 2)
+    result['exit'] = 124
+    return result
+
+
+def main():
+    a = options()
+    a.out.mkdir(parents=True, exist_ok=True)
+    with (a.out / '.run.lock').open('a') as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f'run already active in {a.out}')
+        return run(a, partial(watch, lease=lease))
+
+
+def save(directory, data):
+    tmp = directory / '.results.tmp'
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(directory / 'results.json')
+
+
+def baseline(data, prior):
+    # Puppeteer uses the same Chrome protocol for both BiDi transports.
+    suite = 'puppeteer-bidi' if data['suite'] == 'puppeteer-native' else data['suite']
+    if 'chrome' not in prior:
+        raise ValueError('incomplete reference')
+    if (prior['suite'] not in (suite, data['suite']) or
+            any(data[k] != prior[k] for k in ('grep', 'version', 'timeout', 'shard')) or
+            list(data['upstream']) != prior['upstream'] or
+            prior['chrome']['sha256'] != data['files']['chrome'] or
+            data.get('ffmpeg') != prior.get('ffmpeg')):
+        raise ValueError('incompatible Chrome selection, binary or tools')
+    tests = prior['chrome']['tests']
+    if not tests or any(t['status'] in ('missing', 'running') for t in tests.values()):
+        raise ValueError('incomplete reference')
+    data['chrome'] = prior['chrome']
+    data['referenceDate'] = prior.get('referenceDate', prior['date'])
+
+
+def run(a, supervise):
+    if a.report:
+        data = combine(a.report)
+        if data['suite'] != a.suite:
+            raise ValueError('wrong suite in report')
+        if (a.out / 'results.json') in [p.resolve() for p in a.report]:
+            raise ValueError('choose a separate --out directory')
+        save(a.out, data)
+        table(data['areas'])
+        return 0
+    chrome = shutil.which(os.getenv('CHROME', 'google-chrome'))
+    if not chrome:
+        raise FileNotFoundError('Chrome 151')
+    version = subprocess.check_output([chrome, '--version'], text=True, timeout=45).strip()
+    if not re.search(r'\b151\.', version):
+        raise FileNotFoundError(f'need Chrome 151, got {version}')
+    browsers = {'chrome': chrome}
+    if a.browser != 'chrome':
+        candidate = Path(a.browser).resolve(strict=True)
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            raise FileNotFoundError(f'not an executable: {candidate}')
+        browsers['blood'] = candidate
+    data = dict(suite=a.suite, shard=a.shard, grep=a.grep, timeout=a.timeout, version=version,
+                date=datetime.now(timezone.utc).isoformat(), upstream=PINS[a.key],
+                commit=subprocess.check_output(['git', 'rev-parse', '--verify', '--end-of-options', (a.revision or 'HEAD') + '^{commit}'], cwd=REPO, text=True).strip())
+    root = prepare(a.key)
+    if a.key == 'pw' and not a.suite.startswith(('demo-', 'journey-')):
+        hook_pw(root)
+    data['files'] = {}
+    for label, binary in browsers.items():
+        with open(binary, 'rb') as f:
+            data['files'][label] = hashlib.file_digest(f, 'sha256').hexdigest()
+    report = a.out / 'results.json'
+    if a.reference and a.reference.resolve().parent == a.out:
+        raise ValueError('keep the Chrome reference directory separate')
+    if a.resume:
+        prior = json.loads(report.read_text())
+        if 'referenceDate' in prior:
+            data['referenceDate'] = prior['referenceDate']
+        if any(data[k] != prior[k] for k in ('suite', 'grep', 'version', 'timeout', 'shard', 'commit')
+        ) or list(data['upstream']) != prior['upstream']:
+            raise ValueError('need matching selection and build')
+        if prior.get('files') != data['files']:
+            # Older reports predate the up-front binary hashes.
+            if ('files' in prior or not a.revision or 'chrome' not in prior
+                    or prior['chrome']['sha256'] != data['files']['chrome']):
+                raise ValueError('binary changed or old journal without explicit --revision')
+        for label in browsers:
+            if label not in prior:
+                continue
+            side = prior[label]
+            unstarted = any(t['status'] == 'missing' for t in side['tests'].values())
+            if not unstarted:
+                data[label] = side
+        if all(label in data for label in browsers):
+            raise ValueError('run already completed')
+        data['resumedFrom'] = prior['date']
+    else:
+        for label in browsers:
+            (a.out / (label + '.jsonl')).write_text('')
+    a.media = None
+    if a.key in ('pw', 'py') and (not a.resume or prior.get('ffmpeg')):
+        a.media = media_tool(a.key, root)
+        data['ffmpeg'] = '1013'
+    if a.reference:
+        baseline(data, json.loads(a.reference.read_text()))
+    save(a.out, data)
+    for label, binary in browsers.items():
+        if label in data:
+            continue
+        journal = a.out / (label + '.jsonl')
+        if a.resume and journal.exists() and journal.stat().st_size:
+            data[label + 'Timing'] = 'continuation only'
+        data[label] = run_side(a, root, label, binary, supervise)
+        data[label]['sha256'] = data['files'][label]
+        save(a.out, data)
+    if 'blood' in browsers:
+        data['areas'] = compare(data['chrome']['tests'], data['blood']['tests'])
+        table(data['areas'])
+        save(a.out, data)
+    if not data['chrome']['tests']:
+        print('No tests collected')
+        return 77 if data['chrome']['exit'] in (0, 5) else 2
+    if 'blood' in browsers and any(row['status'] == 'passed' and
+            data['blood']['tests'].get(name, {}).get('status') != 'passed'
+            for name, row in data['chrome']['tests'].items()):
+        return 1
+    return int(any(data[key]['exit'] or any(t['status'] not in ('passed','skipped')
+                   for t in data[key]['tests'].values()) for key in browsers))
+
+
+def terminate(signum, frame):
+    # Let watch() clean up browsers even when an outer timeout interrupts.
+    # GNU timeout can signal the leader and then its process group.
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        sys.exit(main())
+    except ValueError as e:
+        print('ERROR:', e, file=sys.stderr)
+        sys.exit(2)
+    except FileNotFoundError as e:
+        print('SKIP:', e, file=sys.stderr)
+        sys.exit(77)

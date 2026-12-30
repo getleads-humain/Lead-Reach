@@ -1,0 +1,165 @@
+/// Looking for the next interesting byte, 32 at a time.
+namespace html
+
+@inline
+priv fn scan1(b: [u8], from: u64, c1: u8) -> u64 {
+    let i = from
+    let v1 = std.simd.u8x32.splat(c1)
+    while i + 32 <= b.len() {
+        let m = (std.simd.u8x32.load(b, i) == v1).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < b.len() && b[i] != c1 { i += 1 }
+    i
+}
+
+@inline
+priv fn scan2(b: [u8], from: u64, c1: u8, c2: u8) -> u64 {
+    let i = from
+    let v1 = std.simd.u8x32.splat(c1)
+    let v2 = std.simd.u8x32.splat(c2)
+    while i + 32 <= b.len() {
+        let v = std.simd.u8x32.load(b, i)
+        let m = ((v == v1) | (v == v2)).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < b.len() && b[i] != c1 && b[i] != c2 { i += 1 }
+    i
+}
+
+/// Like scan3, with 16-byte vectors for short runs and a scalar tail.
+@inline
+priv fn scan3_short(b: [u8], from: u64, c1: u8, c2: u8, c3: u8) -> u64 {
+    let i = from
+    let n = b.len()
+    let v1 = std.simd.u8x16.splat(c1)
+    let v2 = std.simd.u8x16.splat(c2)
+    let v3 = std.simd.u8x16.splat(c3)
+    while i + 16 <= n {
+        let v = std.simd.u8x16.load(b, i)
+        let m = ((v == v1) | (v == v2) | (v == v3)).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < n && b[i] != c1 && b[i] != c2 && b[i] != c3 { i += 1 }
+    i
+}
+
+/// The first of three bytes at or after `from`, or `b.len()`.
+@inline
+priv fn scan3(b: [u8], from: u64, c1: u8, c2: u8, c3: u8) -> u64 {
+    let i = from
+    let v1 = std.simd.u8x32.splat(c1)
+    let v2 = std.simd.u8x32.splat(c2)
+    let v3 = std.simd.u8x32.splat(c3)
+    while i + 32 <= b.len() {
+        let v = std.simd.u8x32.load(b, i)
+        let m = ((v == v1) | (v == v2) | (v == v3)).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < b.len() && b[i] != c1 && b[i] != c2 && b[i] != c3 { i += 1 }
+    i
+}
+
+/// End of a run of ordinary unquoted attribute bytes. A slash isn't a
+/// delimiter here (in particular, src=/path/> ends with a slash).
+@inline
+priv fn scan_bare(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 32 <= b.len() {
+        let v = std.simd.u8x32.load(b, i)
+        let ws = (v == std.simd.u8x32.splat(' ')) | (v == std.simd.u8x32.splat(9))
+            | (v == std.simd.u8x32.splat(10)) | ((v | std.simd.u8x32.splat(1)) == std.simd.u8x32.splat(13))
+        let m = (ws | (v == std.simd.u8x32.splat(0)) | (v == std.simd.u8x32.splat('>'))
+            | (v == std.simd.u8x32.splat('&'))).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < b.len() && b[i] != '>' && b[i] != '&' && b[i] != 0 && !is_space(b[i]) { i += 1 }
+    i
+}
+
+/// Lookup table for ASCII byte classes in tag/attribute scanning.
+/// bit 0: HTML space; bit 1: tag name byte; bit 2: attr name byte.
+const C_SPACE: u8 = 1
+const C_NAME: u8 = 2
+const C_ATTR: u8 = 4
+const CHAR_CLASS: [u8; 256] = char_class_table()
+
+priv fn char_class_table() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0u64..256 {
+        let c = i.to_u8()
+        let f: u8 = 0
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 { f |= C_SPACE }
+        if c != 0 && (f & C_SPACE) == 0 && c != '>' && c != '/' {
+            f |= C_NAME
+            if c != '=' { f |= C_ATTR }
+        }
+        t[i] = f
+    }
+    t
+}
+
+/// The first byte at or after `from` that isn't whitespace.
+@inline
+priv fn skip_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && (CHAR_CLASS[b[i]] & C_SPACE) != 0 { i += 1 }
+    i
+}
+
+/// A copy with ASCII letters in lower case.
+priv fn lowered(s: str) -> str {
+    let b: [u8] = s
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] >= 'A' && b[i] <= 'Z' {
+            if i > from { out.push(s[from..i]) }
+            out.push_scalar((b[i] | 32).to_u32())
+            from = i + 1
+        }
+    }
+    if from < b.len() { out.push(s[from..]) }
+    out
+}
+
+priv fn has_nonspace(s: str) -> bool {
+    let b: [u8] = s
+    skip_space(b, 0) < b.len()
+}
+
+test "scans find the first match on both sides of a vector" {
+    for n in 0..70 {
+        let s: str = ""
+        for _ in 0..n { s.push("x") }
+        s.push("<")
+        for _ in 0..40 { s.push("&") }
+        assert scan1(s, 0, '<') == n && scan2(s, 0, '&', '<') == n && scan3(s, 0, 0, '&', '<') == n
+        assert scan1(s, 0, '!') == s.len()
+    }
+}
+
+test "scan3_short finds each delimiter across vector and tail boundaries" {
+    let b: [u8; 36] = ['x'; 36]
+    let targets: [u8; 3] = ['<', '&', 0]
+    for from in 0u64..4 {
+        // Leave a match before each nonzero start.
+        if from > 0 { b[from - 1] = '&' }
+        for len in 0u64..34 {
+            let end = from + len
+            assert scan3_short(b[..end], from, '<', '&', 0) == end
+            for i in from..end {
+                for c in targets {
+                    b[i] = c
+                    assert scan3_short(b[..end], from, '<', '&', 0) == i
+                }
+                b[i] = 'x'
+            }
+        }
+    }
+}

@@ -1,0 +1,327 @@
+namespace js
+
+priv fn install_proxy(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: proxy_dispatch })
+    let ctor = rt.new_ctor(m, 0, "Proxy", 2, UNDEFINED)
+    rt.unlazy(ctor.ix())
+    rt.define_global("Proxy", ctor)
+    rt.install(ctor, m, [Def { name: "revocable", id: 1, len: 2 }])
+    let r = rt.new_object()
+    rt.define_global("Reflect", r)
+    rt.install(r, m, [
+        Def { name: "apply", id: 3, len: 3 }
+        Def { name: "construct", id: 4, len: 2 }
+        Def { name: "defineProperty", id: 5, len: 3 }
+        Def { name: "deleteProperty", id: 6, len: 2 }
+        Def { name: "get", id: 7, len: 2 }
+        Def { name: "getOwnPropertyDescriptor", id: 8, len: 2 }
+        Def { name: "getPrototypeOf", id: 9, len: 1 }
+        Def { name: "has", id: 10, len: 2 }
+        Def { name: "isExtensible", id: 11, len: 1 }
+        Def { name: "ownKeys", id: 12, len: 1 }
+        Def { name: "preventExtensions", id: 13, len: 1 }
+        Def { name: "set", id: 14, len: 3 }
+        Def { name: "setPrototypeOf", id: 15, len: 2 }
+    ])
+    rt.set_tag(r, "Reflect")
+}
+
+priv fn proxy_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let v = reflect_call(mut rt, id, Args { base, argc }) catch {
+        Throw { v } => { return rt.threw(v) }
+    }
+    rt.ret = v
+    true
+}
+
+priv fn reflect_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let x = rt.arg(a, 0)
+    let y = rt.arg(a, 1)
+    let z = rt.arg(a, 2)
+    if id == 2 {
+        let revoke = rt.callee(a)
+        let o = rt.hidden(revoke, 2)
+        if o.is_object() {
+            rt.set_hidden(revoke, 2, NULL)
+            rt.set_hidden(o, 0, NULL)
+            rt.set_hidden(o, 1, NULL)
+        }
+        return UNDEFINED
+    }
+    if !x.is_object() { fail rt.type_error("Target must be an object") }
+    if id <= 1 {
+        if id == 0 && rt.new_target.is_undefined() { fail rt.type_error("Proxy requires new") }
+        if !y.is_object() { fail rt.type_error("Handler must be an object") }
+        let p = rt.new_object_with(NULL, CLASS_PROXY, 3)
+        rt.set_hidden(p, 0, x)
+        rt.set_hidden(p, 1, y)
+        rt.set_hidden(p, 2, Value.raw(if rt.is_constructor(x) { 2 } else if rt.is_callable(x) { 1 } else { 0 }))
+        if id == 0 { return p }
+        let o = rt.new_object()
+        let m = rt.hidden(rt.callee(a), 0).ix() & 4095
+        let revoke = rt.new_native_with(m, 2, "", 0, [p])
+        rt.define(o, rt.key("proxy"), p)
+        rt.define(o, rt.key("revoke"), revoke)
+        return o
+    }
+    match id {
+        3 => {
+            if !rt.is_callable(x) || !z.is_object() { fail rt.type_error("Invalid arguments to Reflect.apply") }
+            let args = elements(mut rt, z)?
+            return rt.call(x, y, args)?
+        }
+        4 => {
+            let target = if a.argc < 3 { x } else { z }
+            if !rt.is_constructor(x) || !rt.is_constructor(target) || !y.is_object() {
+                fail rt.type_error("Invalid arguments to Reflect.construct")
+            }
+            let args = elements(mut rt, y)?
+            return apply(mut rt, x, UNDEFINED, args, target)?
+        }
+        9 => { return rt.proto_of(x.ix())? }
+        11 => { return Value.bool(rt.is_extensible(x.ix())?) }
+        12 => {
+            let keys = rt.own_keys(x.ix())?
+            let arr = rt.new_array([])
+            for k in keys { rt.array_push(arr, rt.key_value(k)) }
+            return arr
+        }
+        13 => { return Value.bool(rt.prevent_extensions(x.ix())?) }
+        15 => {
+            if !y.is_object() && !y.is_null() { fail rt.type_error("Invalid prototype") }
+            return Value.bool(rt.set_proto_of(x.ix(), y)?)
+        }
+        _ => {}
+    }
+    let k = rt.to_key(y)?
+    match id {
+        5 => {
+            let d = rt.to_descriptor(z)?
+            Value.bool(rt.define_own(x.ix(), k, d)?)
+        }
+        6 => Value.bool(rt.delete(x, k)?)
+        7 => rt.get_prop(x.ix(), k, if a.argc >= 3 { z } else { x })?
+        8 => {
+            let .Some(d) = rt.get_own(x.ix(), k)? else { return UNDEFINED }
+            let seen = web.lazy_global(mut rt, x.ix(), k, d)? ?? d
+            rt.from_descriptor(seen)
+        }
+        10 => Value.bool(rt.has(x, k)?)
+        _ => Value.bool(rt.set_prop(x.ix(), k, z, if a.argc >= 4 { rt.arg(a, 3) } else { x })?)
+    }
+}
+
+/// A trap lookup can revoke the proxy or run GC. Snapshot both slots first.
+/// Forwarding to a proxy target is recursive even without any JS calls.
+@derive(Copy)
+priv struct ProxyTrap {
+    t: Value
+    h: Value
+    f: Value
+    /// The engine's own stand-in for an object of another heap (`PROXY_FAR`). Its answers come from a real object, so
+    /// they are not measured against the empty target.
+    far: bool = false
+}
+
+/// Third hidden slot of a proxy: 1 can be called, 2 constructs too; this bit marks the engine's own.
+pub const PROXY_FAR: u64 = 4
+
+priv fn proxy_enter(mut rt: Runtime) fails { Throw } {
+    if rt.depth >= rt.max_depth { fail rt.range_error("Proxy recursion limit") }
+    rt.depth += 1
+    rt.no_gc += 1
+}
+
+priv fn proxy_trap(mut rt: Runtime, o: u32, k: Key) -> ProxyTrap fails { Throw } {
+    let t = rt.val(o + 2)
+    let h = rt.val(o + 3)
+    if !t.is_object() { fail rt.type_error("Cannot perform operation on a revoked proxy") }
+    let far = rt.val(o + 4).bits & PROXY_FAR != 0
+    ProxyTrap { t, h, f: rt.get_method(h, k)?, far }
+}
+
+priv fn proxy_invariant(mut rt: Runtime) -> Throw { rt.type_error("Proxy result violates a target invariant") }
+/// The same in Chrome's words, which name the trap and the property.
+priv fn proxy_lies(mut rt: Runtime, trap: str, key: Key, said: str, why: str) -> Throw {
+    let name = rt.key_text(key)
+    rt.type_error("'$trap' on proxy: ${if said.is_empty() { "" } else { "$said " }}property '$name'$why")
+}
+
+priv fn proxy_call(mut rt: Runtime, o: Value, this: Value, args: [Value], target: Value) -> Value fails { Throw } {
+    if !rt.is_callable(o) || (target.is_object() && !rt.is_constructor(o)) { fail rt.type_error("Proxy is not callable") }
+    rt.no_gc += 1
+    defer { rt.no_gc -= 1 }
+    let p = proxy_trap(mut rt, o.ix(), if target.is_object() { js.sym.CONSTRUCT } else { js.sym.APPLY })?
+    if p.f.is_undefined() { return apply(mut rt, p.t, this, args, target)? }
+    let arr = rt.new_array(args)
+    if target.is_undefined() { return rt.call(p.f, p.h, [p.t, this, arr])? }
+    let v = rt.call(p.f, p.h, [p.t, arr, target])?
+    if !v.is_object() { fail rt.type_error("Proxy construct must return an object") }
+    v
+}
+
+priv fn proxy_access(mut rt: Runtime, o: u32, key: Key, receiver: Value, value: Value) -> Value fails { Throw } {
+    proxy_enter(mut rt)?
+    defer { rt.depth -= 1; rt.no_gc -= 1 }
+    let get = value.is_empty()
+    let p = proxy_trap(mut rt, o, if get { js.sym.GET } else { js.sym.SET })?
+    if p.f.is_undefined() {
+        if get { return rt.get_prop(p.t.ix(), key, receiver)? }
+        return Value.bool(rt.set_prop(p.t.ix(), key, value, receiver)?)
+    }
+    let k = rt.key_value(key)
+    let v = if get { rt.call(p.f, p.h, [p.t, k, receiver])? } else { rt.call(p.f, p.h, [p.t, k, value, receiver])? }
+    if !get && !rt.truthy(v) { return FALSE }
+    if p.far { return if get { v } else { TRUE } }
+    if rt.get_own(p.t.ix(), key)? is .Some(d) && d.flags & CONFIGURABLE == 0 {
+        if d.is_accessor() {
+            if get && d.get.is_undefined() && !v.is_undefined() {
+                let got = rt.describe(v)
+                fail proxy_lies(mut rt, "get", key, "", " is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got '$got')")
+            }
+            if !get && d.set.is_undefined() { fail proxy_lies(mut rt, "set", key, "trap returned truish for", " which exists in the proxy target as a non-configurable and non-writable accessor property without a setter") }
+        } else if d.flags & WRITABLE == 0 && !rt.same_value(d.value, if get { v } else { value }) {
+            if !get { fail proxy_lies(mut rt, "set", key, "trap returned truish for", " which exists in the proxy target as a non-configurable and non-writable data property with a different value") }
+            let want = rt.describe(d.value)
+            let got = rt.describe(v)
+            fail proxy_lies(mut rt, "get", key, "", " is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '$want' but got '$got')")
+        }
+    }
+    if get { v } else { TRUE }
+}
+
+priv fn proxy_has_delete(mut rt: Runtime, o: u32, k: Key, delete: bool) -> bool fails { Throw } {
+    proxy_enter(mut rt)?
+    defer { rt.depth -= 1; rt.no_gc -= 1 }
+    let p = proxy_trap(mut rt, o, if delete { js.sym.DELETE_PROPERTY } else { js.sym.HAS })?
+    if p.f.is_undefined() { return if delete { rt.delete(p.t, k)? } else { rt.has(p.t, k)? } }
+    let v = rt.call(p.f, p.h, [p.t, rt.key_value(k)])?
+    let answer = rt.truthy(v)
+    if p.far { return answer }
+    if answer == delete && rt.get_own(p.t.ix(), k)? is .Some(d) {
+        let fixed = d.flags & CONFIGURABLE == 0
+        if fixed || !rt.is_extensible(p.t.ix())? {
+            if delete { fail proxy_lies(mut rt, "deleteProperty", k, "trap returned truish for", if fixed { " which is non-configurable in the proxy target" } else { " but the proxy target is non-extensible" }) }
+            fail proxy_lies(mut rt, "has", k, "trap returned falsish for", if fixed { " which exists in the proxy target as non-configurable" } else { " but the proxy target is not extensible" })
+        }
+    }
+    answer
+}
+
+priv fn proxy_proto(mut rt: Runtime, o: u32, proto: Value) -> Value fails { Throw } {
+    proxy_enter(mut rt)?
+    defer { rt.depth -= 1; rt.no_gc -= 1 }
+    let get = proto.is_empty()
+    let p = proxy_trap(mut rt, o, if get { js.sym.GET_PROTOTYPE_OF } else { js.sym.SET_PROTOTYPE_OF })?
+    if p.f.is_undefined() {
+        if get { return rt.proto_of(p.t.ix())? }
+        return Value.bool(rt.set_proto_of(p.t.ix(), proto)?)
+    }
+    let result = if get { rt.call(p.f, p.h, [p.t])? } else { rt.call(p.f, p.h, [p.t, proto])? }
+    if get && !result.is_object() && !result.is_null() { fail proxy_invariant(mut rt) }
+    if !get && !rt.truthy(result) { return FALSE }
+    if p.far { return if get { result } else { TRUE } }
+    if !rt.is_extensible(p.t.ix())? && rt.proto_of(p.t.ix())? != (if get { result } else { proto }) { fail proxy_invariant(mut rt) }
+    if get { result } else { TRUE }
+}
+
+priv fn proxy_extensible(mut rt: Runtime, o: u32, prevent: bool) -> bool fails { Throw } {
+    proxy_enter(mut rt)?
+    defer { rt.depth -= 1; rt.no_gc -= 1 }
+    let p = proxy_trap(mut rt, o, if prevent { js.sym.PREVENT_EXTENSIONS } else { js.sym.IS_EXTENSIBLE })?
+    if p.f.is_undefined() {
+        return if prevent { rt.prevent_extensions(p.t.ix())? } else { rt.is_extensible(p.t.ix())? }
+    }
+    let v = rt.call(p.f, p.h, [p.t])?
+    let answer = rt.truthy(v)
+    if p.far || (prevent && !answer) { return answer }
+    if rt.is_extensible(p.t.ix())? != (answer && !prevent) { fail proxy_invariant(mut rt) }
+    answer
+}
+
+priv fn proxy_own(mut rt: Runtime, o: u32, k: Key) -> Option<Desc> fails { Throw } {
+    proxy_enter(mut rt)?
+    defer { rt.depth -= 1; rt.no_gc -= 1 }
+    let p = proxy_trap(mut rt, o, js.sym.GET_OWN_PROPERTY_DESCRIPTOR)?
+    if p.f.is_undefined() { return rt.get_own(p.t.ix(), k)? }
+    let v = rt.call(p.f, p.h, [p.t, rt.key_value(k)])?
+    if !v.is_object() && !v.is_undefined() { fail proxy_invariant(mut rt) }
+    if p.far {
+        if v.is_undefined() { return .None }
+        let real = rt.to_descriptor(v)?
+        return .Some(if real.is_accessor() { Desc.accessor(real.get, real.set, real.flags & 6) } else { Desc.data(real.value, real.flags & 7) })
+    }
+    let current = rt.get_own(p.t.ix(), k)?
+    if v.is_undefined() {
+        if current is .Some(d) && (d.flags & CONFIGURABLE == 0 || !rt.is_extensible(p.t.ix())?) { fail proxy_invariant(mut rt) }
+        return .None
+    }
+    let extend = rt.is_extensible(p.t.ix())?
+    let raw = rt.to_descriptor(v)?
+    let d = if raw.is_accessor() { Desc.accessor(raw.get, raw.set, raw.flags & 6) } else { Desc.data(raw.value, raw.flags & 7) }
+    if current is .Some(cur) {
+        if !compatible(mut rt, cur, d) { fail proxy_invariant(mut rt) }
+        if d.flags & CONFIGURABLE == 0 && (cur.flags & CONFIGURABLE != 0 ||
+            (d.is_data() && d.flags & WRITABLE == 0 && cur.flags & WRITABLE != 0)) { fail proxy_invariant(mut rt) }
+    } else if !extend || d.flags & CONFIGURABLE == 0 { fail proxy_invariant(mut rt) }
+    .Some(d)
+}
+
+priv fn proxy_define(mut rt: Runtime, o: u32, k: Key, d: Desc) -> bool fails { Throw } {
+    proxy_enter(mut rt)?
+    defer { rt.depth -= 1; rt.no_gc -= 1 }
+    let p = proxy_trap(mut rt, o, js.sym.DEFINE_PROPERTY)?
+    if p.f.is_undefined() { return rt.define_own(p.t.ix(), k, d)? }
+    let v = rt.call(p.f, p.h, [p.t, rt.key_value(k), rt.from_descriptor(d)])?
+    if !rt.truthy(v) { return false }
+    if p.far { return true }
+    let current = rt.get_own(p.t.ix(), k)?
+    let extend = rt.is_extensible(p.t.ix())?
+    let lock = d.flags & (HAS_CONFIGURABLE | CONFIGURABLE) == HAS_CONFIGURABLE
+    if current is .Some(cur) {
+        if !compatible(mut rt, cur, d) { fail proxy_lies(mut rt, "defineProperty", k, "trap returned truish for adding", "  that is incompatible with the existing property in the proxy target") }
+        if lock && cur.flags & CONFIGURABLE != 0 { fail proxy_lies(mut rt, "defineProperty", k, "trap returned truish for defining non-configurable", " which is either non-existent or configurable in the proxy target") }
+        if cur.flags & (WRITABLE | CONFIGURABLE) == WRITABLE && d.flags & (HAS_WRITABLE | WRITABLE) == HAS_WRITABLE {
+            fail proxy_invariant(mut rt)
+        }
+    } else if !extend { fail proxy_lies(mut rt, "defineProperty", k, "trap returned truish for adding", "  to the non-extensible proxy target") }
+    else if lock { fail proxy_lies(mut rt, "defineProperty", k, "trap returned truish for defining non-configurable", " which is either non-existent or configurable in the proxy target") }
+    true
+}
+
+priv fn proxy_keys(mut rt: Runtime, o: u32) -> Vec<Key> fails { Throw } {
+    proxy_enter(mut rt)?
+    defer { rt.depth -= 1; rt.no_gc -= 1 }
+    let p = proxy_trap(mut rt, o, js.sym.OWN_KEYS)?
+    if p.f.is_undefined() { return rt.own_keys(p.t.ix())? }
+    let v = rt.call(p.f, p.h, [p.t])?
+    if !v.is_object() { fail proxy_invariant(mut rt) }
+    let n = rt.length_of(v)?
+    if n > rt.max_stack { fail rt.range_error("Too many proxy keys") }
+    let out: Vec<Key> = []
+    let seen: Set<u64> = []
+    for i in 0..n {
+        let x = rt.get(v, Key.index(i.to_u32()))?
+        if !x.is_string() && !x.is_symbol() { fail proxy_invariant(mut rt) }
+        let k = rt.to_key(x)?
+        let _ = seen.insert(k.bits)
+        out.push(k)
+    }
+    if out.len() != seen.len() { fail proxy_invariant(mut rt) }
+    if p.far { return move out }
+    let extend = rt.is_extensible(p.t.ix())?
+    let target_keys = rt.own_keys(p.t.ix())?
+    let invalid = !extend && target_keys.len() != n
+    for k in target_keys {
+        let d = rt.get_own(p.t.ix(), k)?
+        let fixed = d is .Some(desc) && desc.flags & CONFIGURABLE == 0
+        if (fixed || !extend) && !seen.contains(k.bits) { invalid = true }
+    }
+    if invalid { fail proxy_invariant(mut rt) }
+    move out
+}
+
+@inline
+priv fn proxy_visible(rt: Runtime, k: Key) -> bool {
+    !k.is_symbol() || rt.heap[k.ix()] & HF_PRIVATE == 0
+}

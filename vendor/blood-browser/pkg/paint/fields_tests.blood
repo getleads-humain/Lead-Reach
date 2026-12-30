@@ -1,0 +1,45 @@
+namespace paint
+
+test "editor wrap keeps word opportunities and forces breaks in long runs" {
+    let db = fonts.FontDb.new()
+    let ts = test_text()
+    let line = "one two"
+    let run = shape_line(mut db,ts,line)
+    let w = shape_line(mut db,ts,"one ").width
+    let ends = editor_rows(line, run, w+1.0)
+    assert ends.len() == 2 && ends[0] == 4 && ends[1] == line.len()
+    let long = "aéé"
+    let cuts = editor_rows(long,shape_line(mut db,ts,long),1.0)
+    assert cuts.len() == 3 && cuts[1] == 3
+}
+
+test "default calendar labels and 12-hour boundaries" {
+    assert date_label("time","00:37") == .Some("12:37 AM")
+    assert date_label("datetime-local","2000-09-10T12:15") == .Some("09/10/2000, 12:15 PM")
+    assert date_label("date","") == .Some("mm/dd/yyyy")
+    assert date_label("month","2022-10") == .Some("October 2022")
+    assert date_label("week","a世-abc") == .Some("Week --, ----")
+}
+
+test "date separators leave room around editable fields" {
+    let db = fonts.FontDb.new()
+    let label = "03/06/2023, 10:45 AM"
+    let run = shape_line(mut db,test_text(),label)
+    let w = run.width
+    space_segments(mut run,label)
+    assert run.width == w+10.0
+}
+
+test "week labels start with literal text, not an editable year" {
+    assert date_label("week","2024-W17") == .Some("Week 17, 2024")
+}
+
+test "long file labels keep their suffix and do not split combining marks" {
+    let db = fonts.FontDb.new()
+    let ts = test_text()
+    let name = "e\u{0301}0123456789.pdf"
+    let width = shape_line(mut db,ts,"e\u{0301}012… .pdf").width
+    let shown = file_label(mut db,ts,name,width)
+    assert shown.starts_with("e\u{0301}") && shown.ends_with("pdf") && shown.contains("…")
+    assert shape_line(mut db,ts,shown).width <= width
+}

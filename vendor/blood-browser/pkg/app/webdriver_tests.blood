@@ -1,0 +1,180 @@
+namespace app
+
+test "WebDriver mode is opt-in and accepts Selenium's service flags" {
+    assert !wants_driver(["serve", "--port", "9222"])
+    assert wants_driver(["--enable-chrome-logs", "--port=9123"])
+    let cfg = driver_config(["serve", "--host", "127.0.0.1", "--cdp", "--webdriver", "--port", "9123"], "")?
+    assert cfg.port == 9123 && cfg.devtools && cfg.webdriver
+    assert (try driver_config(["serve", "--webdriver", "--host", "0.0.0.0"], "")).is_err()
+}
+
+test "WebDriver timeouts are transactional, null script and capabilities" {
+    let d = Driver { id: "s", contexts: ["c"], config: CdpPageConfig {} }
+    assert wd_caps(mut d, std.json.Value.parse(r#"{"browserName":"chrome","timeouts":{"script":null},"acceptInsecureCerts":true}"#)?)?
+    assert d.config.insecure && d.script == std.u64.MAX
+    let invalid = std.json.Value.parse(r#"{"implicit":300,"pageLoad":-1}"#)?
+    assert (try wd_set_timeouts(mut d, invalid)).is_err()
+    assert d.implicit == 0
+    assert wd_status("no such element") == 404 && wd_status("invalid argument") == 400
+    assert wd_key(0xe007, 0).key == "Enter"
+}
+
+test "WebDriver rejects invalid actions before any tick is dispatched" {
+    let source = std.json.Value.parse(r#"{"type":"pointer","id":"mouse"}"#)?
+    let valid = std.json.Value.parse(r#"[{"type":"pointerMove","x":1,"y":1},{"type":"pointerDown","button":0}]"#)?
+    validate_steps(source, valid, false)?
+    let bad = std.json.Value.parse(r#"[{"type":"pointerMove","x":1,"y":1},{"type":"pointerDown","button":0,"pressure":2}]"#)?
+    assert (try validate_steps(source,bad,false)).is_err()
+}
+
+test "WebDriver cookie scope, expiry and wire values" {
+    let v = std.json.Value.parse(r#"{"name":"a","value":"b","expiry":10,"path":"/path","httpOnly":true}"#)?
+    let cookie = cookie_input(v, "https://example.test/", false)?
+    assert cookie_applies(cookie, "https://example.test/path")
+    assert !cookie_applies(cookie, "https://example.test/pathology")
+    let as_bidi = std.json.Value.parse(wd_cookie(cookie,true))?
+    assert bytes_value(j_at(as_bidi,"value"))? == "b" && j_bool(as_bidi,"httpOnly",false)
+    let as_http = std.json.Value.parse(wd_cookie(cookie,false))?
+    assert j_str(as_http,"value") == "b" && j_at(as_http,"expiry").as_u64() == .Some(10)
+    assert (try cookie_input(v, "about:blank", false)).is_err()
+}
+
+test "WebDriver converts centimetres for the shared printer" {
+    let print = wd_print(std.json.Value.parse(r#"{"page":{"width":25.4},"orientation":"landscape","pageRanges":[2,"4-5"]}"#)?)?
+    assert j_bool(print,"landscape",false) && j_num(print,"paperWidth",0.0) == 10.0
+    assert j_str(print,"pageRanges") == "2,4-5"
+    let invalid = std.json.Value.parse(r#"{"pageRanges":["7-6"]}"#)?
+    assert (try wd_print(invalid)).is_err()
+}
+
+test "WebDriver distinguishes the keypad and right modifiers from printable text" {
+    let six = wd_key(0xe020,0)
+    assert six.code == "Numpad6" && six.text == "6" && six.vk == 102
+    assert wd_key(0xe050,MOD_SHIFT).code == "ShiftRight"
+    assert wd_key(0xe005,0).key == "Clear"
+    assert wd_key(0xe002,0).code == "Help"
+    assert wd_key(0xe000,0).key == "Unidentified" && wd_key(0xe000,0).text == ""
+    assert wd_key(0xe019,0).code == "NumpadEqual" && wd_key('=',0).code == "Equal"
+    assert wd_key(0xe018,0).code == "" && wd_key(';',0).code == "Semicolon"
+    assert wd_key(0xe040,0).code == "" && wd_key(0x1f642,0).code == ""
+    assert wd_key('a',wd_modifier(0xe050)).text == "A"
+}
+
+test "Shared driver listener requires authentication and enforces remote defaults" {
+    let args: Vec<str> = ["serve", "--webdriver", "--cdp", "--host", "0.0.0.0", "--max-clients", "4"]
+    let cfg = driver_config(args,"test-only")?
+    assert cfg.webdriver && cfg.devtools && cfg.private_clients && cfg.max_clients == 4
+    assert !cfg.page.files && !cfg.page.private_networks
+    assert (try driver_config(args,"")).is_err()
+    assert (try driver_config(["serve","--webdriver","--max-clients","0"],"")).is_err()
+}
+
+test "Manual SOCKS configuration and incompatible upstreams" {
+    let cfg = CdpPageConfig {}
+    let socks = std.json.Value.parse(r#"{"proxyType":"manual","socksProxy":"localhost:1080","socksVersion":5,"noProxy":["a.test","b.test"]}"#)?
+    assert driver_proxy(mut cfg,socks)?
+    assert cfg.proxy == "socks=socks5://localhost:1080" && cfg.no_proxy == "a.test;b.test"
+    let manual = std.json.Value.parse(r#"{"proxyType":"manual","httpProxy":"http://a.test:8181","sslProxy":"a.test:8181"}"#)?
+    assert driver_proxy(mut cfg,manual)? && cfg.proxy == "http=http://a.test:8181;https=http://a.test:8181"
+    for bad in ["http://a.test", "http://a.test:500/a", "http://a.test:0"] {
+        let v = std.json.Value.parse("{\"proxyType\":\"manual\",\"httpProxy\":${q(bad)}}")?
+        assert (try driver_proxy(mut cfg,v)).is_err()
+    }
+    let split = std.json.Value.parse(r#"{"proxyType":"manual","httpProxy":"a.test:80","sslProxy":"b.test:80"}"#)?
+    assert driver_proxy(mut cfg,split)?
+    let io = net.Config {}
+    set_proxies(mut io,cfg.proxy)?
+    assert proxy_name(io,false) == "http://a.test" && proxy_name(io,true) == "http://b.test"
+    set_proxies(mut io,"https=c.test:3128;socks=d.test:1080")?
+    assert proxy_name(io,false) == "socks5://d.test" && proxy_name(io,true) == "http://c.test"
+    set_proxies(mut io,"http=a.test:80;https=direct://")?
+    assert proxy_name(io,false) == "http://a.test" && proxy_name(io,true) == ""
+    set_proxies(mut io,"http = http://a.test:3128; https=direct://")?
+    assert proxy_name(io,false) == "http://a.test" && proxy_name(io,true) == ""
+    set_proxies(mut io,"http=direct://;socks=s.test:1080")?
+    assert proxy_name(io,false) == "" && proxy_name(io,true) == "socks5://s.test"
+    set_proxies(mut io,"http://user:dG9rZW4=@proxy.test:3128")?
+    assert proxy_name(io,false) == "http://proxy.test" && !io.split_proxy
+    assert io.proxy.clone().get()?.password == "dG9rZW4="
+    set_proxies(mut io,"http://user:alpha;http=beta@proxy.test:3128")?
+    assert !io.split_proxy && io.proxy.clone().get()?.password == "alpha;http=beta"
+    set_proxies(mut io,"direct://")?
+    assert proxy_name(io,false) == "" && proxy_name(io,true) == "" && !io.split_proxy
+}
+
+priv fn proxy_name(c: net.Config, secure: bool) -> str {
+    if c.proxy_to(secure) is .Some(p) { "${p.scheme}://${p.host}" } else { "" }
+}
+
+test "BiDi reports field bytes and omits the CDP script identifier" {
+    let headers = std.json.Value.parse(r#"{"x":"1","name":"a\nb"}"#)?
+    assert wire_header_size(headers) == 26
+    let stack = std.json.Value.parse(r#"{"callFrames":[{"functionName":"f","url":"test","scriptId":"1","lineNumber":3,"columnNumber":0}]}"#)?
+    let encoded = bidi_stack(stack)
+    assert !encoded.contains("scriptId") && encoded.contains("lineNumber")
+}
+
+test "BiDi intercept cookies cannot smuggle attributes or HTTP headers" {
+    let v = std.json.Value.parse(r#"{"name":"a","value":{"type":"string","value":"1"},"path":"/","httpOnly":true}"#)?
+    assert wire_cookie(v)? == "a=1; path=/; httpOnly"
+    for text in [r#"{"name":5,"value":{"type":"string","value":"1"}}"#, r#"{"name":"a","value":{"type":"string","value":"a;b"}}"#, r#"{"name":"a","value":{"type":"string","value":"1"},"domain":"a\nx"}"#] {
+        let invalid = std.json.Value.parse(text)?
+        assert (try wire_cookie(invalid)).is_err()
+    }
+}
+
+test "Grid routes and standalone service flags are independent of order" {
+    let a: Vec<str> = ["--verbose","--log-path=driver.log","--port=4321","--url-base=wd/hub/","--max-sessions","24"]
+    assert wants_driver(a)
+    let cfg = driver_config(a,"")?
+    assert cfg.standalone && cfg.port == 4321 && cfg.max_sessions == 24
+    assert driver_path(cfg.driver_base,"/wd/hub/status") == "/status"
+    assert driver_path(cfg.driver_base,"/wd/hub/session/id") == "/session/id"
+    assert driver_path(cfg.driver_base,"/wd/hub2/session") == ""
+    assert !wants_driver(["--remote-debugging-port=0","--port=0"])
+    assert (try driver_config(["--port=1234","--url-base=../x"],"")).is_err()
+}
+
+test "BiDi URL components compare normalized hosts, URLs and effective ports" {
+    let v = std.json.Value.parse(r#"{"type":"pattern","protocol":"HTTPS:","hostname":"ExAMPLe.test","port":"443","pathname":"hello","search":"?x=3"}"#)?
+    let patterns = [intercept_pattern(v)?]
+    assert request_matches(patterns,"https://example.test/hello?x=3#frag")
+    assert !request_matches(patterns,"https://example.test/HELLO?x=3")
+    assert !request_matches(patterns,"https://example.test:9443/hello?x=3")
+    let exact = intercept_pattern(std.json.Value.parse(r#"{"type":"string","pattern":"https://EXAMPLE.test:443"}"#)?)?
+    assert request_matches([exact],"https://example.test/#other")
+    for s in [r#"{"type":"pattern","protocol":"http/"}"#,r#"{"type":"pattern","hostname":"x:y"}"#,r#"{"type":"pattern","port":"65536"}"#,r#"{"type":"pattern","search":"*"}"#] {
+        let invalid = std.json.Value.parse(s)?
+        assert (try intercept_pattern(invalid)).is_err()
+    }
+}
+
+test "BiDi returns UTF-8 bytes as strings and other bytes in base64" {
+    let text = std.json.Value.parse(bytes_remote("é"))?
+    let binary = std.json.Value.parse(bytes_remote([255]))?
+    assert j_str(text,"type") == "string" && j_str(text,"value") == "é"
+    assert j_str(binary,"type") == "base64" && j_str(binary,"value") == "/w=="
+}
+
+test "WebDriver sets the value of a color input, which has no keys, and types into the others" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://example.test/" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    for v in [("color", "#ff0000", "#ff0000"), ("color", "no color", "#000000"), ("text", "abc", "abc")] {
+        let _ = p.set_content("<input type=${v.0}>", "https://example.test/")
+        p.wait(.Load, 2000)?
+        let node = p.host.doc.find(p.host.doc.root, base.atom.INPUT)
+        let sent = std.json.object()
+        sent.push("text", .Str(base.own(v.1)))
+        let at = NodeAt { doc: p.top, node }
+        let _ = p.evaluate("globalThis.keys = 0; for (let k of ['keydown', 'keypress', 'keyup']) document.addEventListener(k, () => keys++, true)")?
+        assert (try element_input(mut c, mut p, at, "value", std.json.ObjectBuilder.finish(move sent))).is_ok()
+        assert p.evaluate("keys > 0")? == (if v.0 == "color" { "false" } else { "true" })
+        assert p.evaluate("document.querySelector('input').value")? == "\"${v.2}\""
+    }
+}

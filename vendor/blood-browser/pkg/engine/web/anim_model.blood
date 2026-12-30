@@ -1,0 +1,606 @@
+/// The timing model of the Web Animations standard, without scripts: `Cssom.anims` and `effects`.
+/// Script objects (anim_api.blood) name an entry by its index; CSS transitions and animations
+/// (anim_css.blood) make entries of their own.
+namespace web
+
+@derive(Copy, Eq, Show)
+pub enum AnimPending { None, Play, Pause }
+@derive(Copy, Eq, Show)
+pub enum AnimPhase { Idle, Before, Active, After }
+/// What pages see of animations in a picture: as they are now, at their end, or not yet begun.
+@derive(Copy, Eq, Show)
+pub enum Motion { Run, Finish, Freeze }
+
+/// One keyframe as it was given: `spec` is what `getKeyframes` answers.
+pub struct KeyFrame {
+    pub offset: Option<f64> = .None
+    pub at: f64 = 0.0
+    pub easing: css.Easing = css.Easing.Linear
+    /// `None` is "auto".
+    pub composite: Option<u8> = .None
+    pub decls: css.Decls = css.Decls {}
+    pub spec: Vec<(str, str)> = []
+}
+pub struct Effect {
+    pub target: base.NodeId = base.NO_NODE
+    pub pseudo: css.Pseudo = .None
+    pub pseudo_text: Option<str> = .None
+    pub delay: f64 = 0.0
+    pub end_delay: f64 = 0.0
+    pub fill: FillMode = .Auto
+    pub iteration_start: f64 = 0.0
+    pub iterations: f64 = 1.0
+    /// `None` is "auto", which is 0.
+    pub duration: Option<f64> = .None
+    pub direction: PlaybackDirection = .Normal
+    pub easing: css.Easing = css.Easing.Linear
+    pub keys: Vec<KeyFrame> = []
+    pub composite: u8 = 0
+    pub accumulate: bool = false
+    /// The animation it belongs to, `NO_SLOT` for none.
+    pub anim: u32 = NO_SLOT
+    /// Script changed keyframes or timing: CSS doesn't any more. Bits: 1 keyframes, 2 timing.
+    pub taken: u8 = 0
+    pub obj: Handle = NO_HANDLE
+}
+pub enum AnimKind {
+    Script
+    Css { name: str, node: base.NodeId, pseudo: css.Pseudo }
+    Transition { prop: u16, node: base.NodeId, pseudo: css.Pseudo }
+}
+pub struct Anim {
+    pub doc: u32
+    pub kind: AnimKind = .Script
+    pub effect: u32 = NO_SLOT
+    pub timeline: bool = true
+    pub scroll: Option<ScrollSource> = .None
+    pub start: Option<f64> = .None
+    pub hold: Option<f64> = .None
+    pub rate: f64 = 1.0
+    pub next_rate: Option<f64> = .None
+    pub pending: AnimPending = .None
+    pub last: Option<f64> = .None
+    pub name: str = ""
+    /// Order among animations of a class: `index` for CSS ones (style order), then when it was made.
+    pub index: u32 = 0
+    pub seq: u32 = 0
+    /// 0 active, 1 removed, 2 persisted.
+    pub replaced: u8 = 0
+    /// What events were sent for.
+    pub phase: AnimPhase = .Idle
+    pub iteration: f64 = 0.0
+    /// CSS took it off its element: no longer tied to style.
+    pub loose: bool = false
+    /// `play()` or `pause()` was called, so `animation-play-state` no longer decides.
+    pub ruled: bool = false
+    /// Transitions: what a turn back starts from, and how much of the way it had come.
+    pub reverse_from: css.Val = css.Val.Kw(0)
+    pub shortening: f64 = 1.0
+    /// Its own end points and easing: a script may give it another effect or other keyframes.
+    pub from: css.Val = css.Val.Kw(0)
+    pub to: css.Val = css.Val.Kw(0)
+    pub way: css.Easing = css.Easing.Linear
+    /// The finished promise is settled.
+    pub ended: bool = false
+    pub obj: Handle = NO_HANDLE
+    pub keep: Option<js.Root> = .None
+}
+/// Something script objects have to hear of, kept until a script can.
+@derive(Copy)
+pub enum AnimNote { Ready(u32), ReadyLost(u32), Finished(u32), FinishedNow(u32), FinishedLost(u32), Reopened(u32), Cancelled(u32) }
+
+// -- Time ---------------------------------------------------------------------------------------------
+
+/// Milliseconds since the page began, standing still within a task.
+pub fn anim_clock(h: Host) -> f64 { h.cssom.clock }
+/// Move the clock to the last frame boundary, or with `exact` to now.
+pub fn tick(mut h: Host, exact: bool) {
+    let t = h.page_now()
+    let epoch = h.scheduler.epoch
+    let past = if t > epoch { t - epoch } else { 0 }
+    if !exact { past = past - past % h.o.frame_ns }
+    let ms = past.to_f64() / 1000000.0
+    if ms > h.cssom.clock { h.cssom.clock = ms }
+}
+
+pub fn active_duration(e: Effect) -> f64 {
+    let d = e.duration ?? 0.0
+    if d == 0.0 || e.iterations == 0.0 { 0.0 } else { d * e.iterations }
+}
+pub fn effect_end_time(e: Effect) -> f64 { std.num.max(e.delay + active_duration(e) + e.end_delay, 0.0) }
+
+@derive(Copy)
+pub struct Computed { pub phase: AnimPhase, pub progress: Option<f64>, pub iteration: Option<f64>, pub before: bool }
+
+/// Phase and progress of an effect at local time `local`. `back`: its animation plays backwards.
+pub fn compute_timing(e: Effect, local: Option<f64>, back: bool) -> Computed {
+    let none = Computed { phase: .Idle, progress: .None, iteration: .None, before: false }
+    let .Some(t) = local else { return none }
+    let active = active_duration(e)
+    let end = effect_end_time(e)
+    let before_edge = std.num.max(std.num.min(e.delay, end), 0.0)
+    let after_edge = std.num.max(std.num.min(e.delay + active, end), 0.0)
+    let phase: AnimPhase = if t < before_edge || back && t == before_edge { .Before } else if t > after_edge || !back && t == after_edge { .After } else { .Active }
+    let fill = e.fill
+    let at: f64 = 0.0
+    match phase {
+        .Before => {
+            if !(fill is .Backwards | .Both) { return Computed { phase, ..none } }
+            at = std.num.max(t - e.delay, 0.0)
+        }
+        .Active => at = t - e.delay
+        _ => {
+            if !(fill is .Forwards | .Both) { return Computed { phase, ..none } }
+            at = std.num.max(std.num.min(t - e.delay, active), 0.0)
+        }
+    }
+    let d = e.duration ?? 0.0
+    let overall = if d == 0.0 { if phase is .Before { 0.0 } else { e.iterations } } else { at / d }
+    overall += e.iteration_start
+    let simple = if overall.is_infinite() { rest(e.iteration_start) } else { rest(overall) }
+    // The end of the last iteration is 1, not the 0 of one more.
+    if simple == 0.0 && phase is .Active | .After && at == active && e.iterations != 0.0 { simple = 1.0 }
+    let iteration = if phase is .After && e.iterations.is_infinite() { std.f64.INFINITY } else if simple == 1.0 { std.f64.floor(overall) - 1.0 } else { std.f64.floor(overall) }
+    let reverse = match e.direction {
+        .Normal => false
+        .Reverse => true
+        _ => {
+            let k = if e.direction is .AlternateReverse { iteration + 1.0 } else { iteration }
+            if k.is_infinite() { false } else { k - 2.0 * std.f64.floor(k / 2.0) != 0.0 }
+        }
+    }
+    let directed = if reverse { 1.0 - simple } else { simple }
+    let before = phase is .Before && !reverse || phase is .After && reverse
+    Computed { phase, progress: .Some(e.easing.at(directed, before)), iteration: .Some(iteration), before }
+}
+priv fn rest(x: f64) -> f64 { x - std.f64.floor(x) }
+
+// -- An animation's state --------------------------------------------------------------------------------
+
+priv fn timeline_time(h: Host, a: u32) -> Option<f64> {
+    if !h.cssom.anims[a].timeline { return .None }
+    if h.cssom.anims[a].scroll is .Some(spec) {
+        let end = anim_end(h, a)
+        if !end.is_finite() { return .None }
+        return .Some(scroll_progress(h, spec)? * end)
+    }
+    .Some(h.cssom.clock)
+}
+priv fn raw_time(h: Host, a: u32) -> Option<f64> {
+    let x: view Anim = h.cssom.anims[a]
+    .Some((timeline_time(h, a)? - x.start?) * x.rate)
+}
+pub fn current_time(h: Host, a: u32) -> Option<f64> {
+    if h.cssom.anims[a].scroll.is_some() && h.cssom.anims[a].pending is .Play { return timeline_time(h, a) }
+    if h.cssom.anims[a].hold is .Some(t) { return .Some(t) }
+    raw_time(h, a)
+}
+pub fn anim_end(h: Host, a: u32) -> f64 {
+    let e = h.cssom.anims[a].effect
+    if e == NO_SLOT { 0.0 } else { effect_end_time(h.cssom.effects[e]) }
+}
+priv fn coming_rate(h: Host, a: u32) -> f64 { h.cssom.anims[a].next_rate ?? h.cssom.anims[a].rate }
+pub fn play_state(h: Host, a: u32) -> AnimationPlayState {
+    let x: view Anim = h.cssom.anims[a]
+    let t = current_time(h, a)
+    if t is .None && x.start is .None && x.pending is .None { return .Idle }
+    if x.pending is .Pause || x.start is .None && !(x.pending is .Play) { return .Paused }
+    if t is .Some(v) {
+        let r = coming_rate(h, a)
+        if r > 0.0 && v >= anim_end(h, a) || r < 0.0 && v <= 0.0 { return .Finished }
+    }
+    .Running
+}
+priv fn note(mut h: Host, n: AnimNote) { h.cssom.notes.push(n) }
+priv fn changed(mut h: Host, a: u32) {
+    let _ = a
+    h.cssom.motion_dirty = true
+}
+priv fn take_rate(mut h: Host, a: u32) {
+    if h.cssom.anims[a].next_rate is .Some(r) {
+        h.cssom.anims[a].rate = r
+        h.cssom.anims[a].next_rate = .None
+    }
+}
+
+/// "Update an animation's finished state". `seek`: the time was set, so it may lie past the end.
+pub fn update_finished(mut h: Host, a: u32, seek: bool, at_once: bool) {
+    let free = if seek { current_time(h, a) } else { raw_time(h, a) }
+    let end = anim_end(h, a)
+    if free is .Some(t) && h.cssom.anims[a].start is .Some(_) && h.cssom.anims[a].pending is .None {
+        let rate = h.cssom.anims[a].rate
+        if rate > 0.0 && t >= end {
+            h.cssom.anims[a].hold = if seek { .Some(t) } else if h.cssom.anims[a].last is .Some(p) { .Some(std.num.max(p, end)) } else { .Some(end) }
+        } else if rate < 0.0 && t <= 0.0 {
+            h.cssom.anims[a].hold = if seek { .Some(t) } else if h.cssom.anims[a].last is .Some(p) { .Some(std.num.min(p, 0.0)) } else { .Some(0.0) }
+        } else if rate != 0.0 {
+            if seek && h.cssom.anims[a].hold is .Some(k) {
+                if timeline_time(h, a) is .Some(now) { h.cssom.anims[a].start = .Some(now - k / rate) }
+            }
+            h.cssom.anims[a].hold = .None
+        }
+    }
+    h.cssom.anims[a].last = current_time(h, a)
+    let done = play_state(h, a) is .Finished
+    if done && !h.cssom.anims[a].ended {
+        note(mut h, if at_once { .FinishedNow(a) } else { .Finished(a) })
+        h.cssom.anims[a].ended = true
+    } else if !done && h.cssom.anims[a].ended {
+        h.cssom.anims[a].ended = false
+        note(mut h, .Reopened(a))
+    }
+    changed(mut h, a)
+}
+
+/// Why a control failed, for scripts: the name and message of a DOMException.
+pub struct AnimError { pub name: str, pub message: str }
+priv fn bad_state(message: str) -> AnimError { AnimError { name: "InvalidStateError", message: base.own(message) } }
+
+pub fn anim_play(mut h: Host, a: u32, rewind: bool) fails { AnimError } {
+    let aborted = h.cssom.anims[a].pending is .Pause
+    let pending_ready = !(h.cssom.anims[a].pending is .None)
+    let rate = coming_rate(h, a)
+    let t = current_time(h, a)
+    let end = anim_end(h, a)
+    let seek: Option<f64> = .None
+    if rate >= 0.0 {
+        let out = if t is .Some(v) { v < 0.0 || v >= end } else { true }
+        if rewind && out || !rewind && t is .None { seek = .Some(0.0) }
+    } else {
+        let out = if t is .Some(v) { v <= 0.0 || v > end } else { true }
+        if rewind && out || !rewind && t is .None {
+            if end.is_infinite() { fail bad_state("Cannot play reversed Animation with infinite target effect end.") }
+            seek = .Some(end)
+        }
+    }
+    if seek is .Some(_) { h.cssom.anims[a].hold = seek }
+    else if h.cssom.anims[a].hold is .None && h.cssom.anims[a].next_rate is .None && !aborted { return }
+    if h.cssom.anims[a].hold is .Some(_) { h.cssom.anims[a].start = .None }
+    h.cssom.anims[a].pending = .Play
+    if !pending_ready { note(mut h, .Reopened(a)) }
+    update_finished(mut h, a, false, false)
+}
+pub fn anim_pause(mut h: Host, a: u32) fails { AnimError } {
+    if h.cssom.anims[a].pending is .Pause || play_state(h, a) is .Paused { return }
+    if current_time(h, a) is .None {
+        let end = anim_end(h, a)
+        if h.cssom.anims[a].rate >= 0.0 { h.cssom.anims[a].hold = .Some(0.0) }
+        else {
+            if end.is_infinite() { fail bad_state("Cannot play reversed Animation with infinite target effect end.") }
+            h.cssom.anims[a].hold = .Some(end)
+        }
+    }
+    h.cssom.anims[a].pending = .Pause
+    update_finished(mut h, a, false, false)
+}
+/// The pending play or pause takes effect at timeline time `ready`.
+pub fn anim_commit(mut h: Host, a: u32, ready: f64) {
+    match h.cssom.anims[a].pending {
+        .None => return
+        .Play => {
+            if h.cssom.anims[a].hold is .Some(k) {
+                take_rate(mut h, a)
+                let r = h.cssom.anims[a].rate
+                h.cssom.anims[a].start = .Some(if r == 0.0 { ready } else { ready - k / r })
+                if r != 0.0 { h.cssom.anims[a].hold = .None }
+            } else if h.cssom.anims[a].start is .Some(s) && h.cssom.anims[a].next_rate is .Some(_) {
+                let t = (ready - s) * h.cssom.anims[a].rate
+                take_rate(mut h, a)
+                let r = h.cssom.anims[a].rate
+                if r == 0.0 { h.cssom.anims[a].hold = .Some(t); h.cssom.anims[a].start = .Some(ready) }
+                else { h.cssom.anims[a].start = .Some(ready - t / r) }
+            }
+        }
+        .Pause => {
+            if h.cssom.anims[a].start is .Some(s) && h.cssom.anims[a].hold is .None { h.cssom.anims[a].hold = .Some((ready - s) * h.cssom.anims[a].rate) }
+            take_rate(mut h, a)
+            h.cssom.anims[a].start = .None
+        }
+    }
+    h.cssom.anims[a].pending = .None
+    note(mut h, .Ready(a))
+    update_finished(mut h, a, false, false)
+}
+/// "Reset an animation's pending tasks".
+priv fn drop_pending(mut h: Host, a: u32) {
+    if h.cssom.anims[a].pending is .None { return }
+    h.cssom.anims[a].pending = .None
+    take_rate(mut h, a)
+    note(mut h, .ReadyLost(a))
+}
+pub fn anim_cancel(mut h: Host, a: u32) {
+    if !(play_state(h, a) is .Idle) {
+        drop_pending(mut h, a)
+        note(mut h, .FinishedLost(a))
+        note(mut h, .Cancelled(a))
+        h.cssom.anims[a].ended = false
+    }
+    h.cssom.anims[a].hold = .None
+    h.cssom.anims[a].start = .None
+    h.cssom.anims[a].last = .None
+    changed(mut h, a)
+}
+pub fn anim_finish(mut h: Host, a: u32) fails { AnimError } {
+    let rate = coming_rate(h, a)
+    let end = anim_end(h, a)
+    if rate == 0.0 { fail bad_state("Cannot finish Animation with a playbackRate of 0.") }
+    if rate > 0.0 && end.is_infinite() { fail bad_state("Cannot finish Animation with an infinite target effect end.") }
+    take_rate(mut h, a)
+    let to = if rate > 0.0 { end } else { 0.0 }
+    seek_quietly(mut h, a, to)
+    if h.cssom.anims[a].start is .None && timeline_time(h, a) is .Some(now) { h.cssom.anims[a].start = .Some(now - to / h.cssom.anims[a].rate) }
+    if h.cssom.anims[a].start is .Some(_) {
+        if h.cssom.anims[a].pending is .Pause { h.cssom.anims[a].hold = .None }
+        if !(h.cssom.anims[a].pending is .None) {
+            h.cssom.anims[a].pending = .None
+            note(mut h, .Ready(a))
+        }
+    }
+    update_finished(mut h, a, true, true)
+}
+priv fn seek_quietly(mut h: Host, a: u32, t: f64) {
+    let now = timeline_time(h, a)
+    if h.cssom.anims[a].hold is .Some(_) || h.cssom.anims[a].start is .None || now is .None || h.cssom.anims[a].rate == 0.0 { h.cssom.anims[a].hold = .Some(t) }
+    else { h.cssom.anims[a].start = .Some((now ?? 0.0) - t / h.cssom.anims[a].rate) }
+    if h.cssom.anims[a].start is .None || now is .None { h.cssom.anims[a].start = if now is .None { .None } else { h.cssom.anims[a].start } }
+    h.cssom.anims[a].last = .None
+}
+pub fn anim_seek(mut h: Host, a: u32, t: f64) {
+    seek_quietly(mut h, a, t)
+    if h.cssom.anims[a].pending is .Pause {
+        h.cssom.anims[a].hold = .Some(t)
+        take_rate(mut h, a)
+        h.cssom.anims[a].start = .None
+        h.cssom.anims[a].pending = .None
+        note(mut h, .Ready(a))
+    }
+    update_finished(mut h, a, true, false)
+}
+pub fn anim_set_start(mut h: Host, a: u32, v: Option<f64>) {
+    let now = timeline_time(h, a)
+    if now is .None && v is .Some(_) { h.cssom.anims[a].hold = .None }
+    let before = current_time(h, a)
+    take_rate(mut h, a)
+    h.cssom.anims[a].start = v
+    if v is .Some(_) { if h.cssom.anims[a].rate != 0.0 { h.cssom.anims[a].hold = .None } } else { h.cssom.anims[a].hold = before }
+    if !(h.cssom.anims[a].pending is .None) {
+        h.cssom.anims[a].pending = .None
+        note(mut h, .Ready(a))
+    }
+    update_finished(mut h, a, true, false)
+}
+pub fn anim_set_rate(mut h: Host, a: u32, r: f64) {
+    h.cssom.anims[a].next_rate = .None
+    let t = current_time(h, a)
+    h.cssom.anims[a].rate = r
+    if t is .Some(v) && h.cssom.anims[a].timeline { anim_seek(mut h, a, v) } else { changed(mut h, a) }
+}
+/// `updatePlaybackRate`: no jump, even while it runs.
+pub fn anim_update_rate(mut h: Host, a: u32, r: f64) fails { AnimError } {
+    let before = play_state(h, a)
+    h.cssom.anims[a].next_rate = .Some(r)
+    if !(h.cssom.anims[a].pending is .None) { return }
+    match before {
+        .Idle | .Paused => take_rate(mut h, a)
+        .Finished => {
+            let t = raw_time(h, a)
+            if timeline_time(h, a) is .Some(now) { h.cssom.anims[a].start = if r == 0.0 { .Some(now) } else { .Some(now - (t ?? 0.0) / r) } }
+            take_rate(mut h, a)
+            update_finished(mut h, a, false, false)
+        }
+        .Running => anim_play(mut h, a, false)?
+    }
+}
+pub fn anim_reverse(mut h: Host, a: u32) fails { AnimError } {
+    if !h.cssom.anims[a].timeline { fail bad_state("Cannot reverse an animation with no active timeline") }
+    let old = h.cssom.anims[a].next_rate
+    h.cssom.anims[a].next_rate = .Some(0.0 - coming_rate(h, a))
+    anim_play(mut h, a, true) catch { AnimError { name, message } => {
+        h.cssom.anims[a].next_rate = old
+        fail AnimError { name, message }
+    } }
+}
+
+/// A new animation of the current document around `effect`.
+pub fn new_anim(mut h: Host, effect: u32, move kind: AnimKind) -> u32 {
+    let id = h.cssom.anims.len().to_u32()
+    h.cssom.anim_seq += 1
+    let seq = h.cssom.anim_seq
+    let doc = h.at
+    if kind is .Css { node, .. } {
+        let mine = h.cssom.anims_of.remove((doc, node.ix)) ?? []
+        mine.push(id)
+        h.cssom.anims_of.insert((doc, node.ix), move mine)
+    }
+    h.cssom.anims.push(Anim { doc, kind: move kind, effect, seq })
+    if effect != NO_SLOT { h.cssom.effects[effect].anim = id }
+    id
+}
+pub fn new_effect(mut h: Host, move e: Effect) -> u32 {
+    h.cssom.effects.push(move e)
+    h.cssom.effects.len().to_u32() - 1
+}
+/// Whether the animation shows or will show something: what `getAnimations` lists.
+pub fn anim_relevant(h: Host, a: u32) -> bool {
+    let e = h.cssom.anims[a].effect
+    if e == NO_SLOT || h.cssom.anims[a].replaced == 1 { return false }
+    let c = compute_timing(h.cssom.effects[e], current_time(h, a), h.cssom.anims[a].rate < 0.0)
+    // Current: before its active phase and going towards it, or in it.
+    if c.phase is .Active { return true }
+    let state = play_state(h, a)
+    if state is .Idle { return false }
+    if c.phase is .Before && (h.cssom.anims[a].rate > 0.0 || c.progress is .Some(_)) { return true }
+    if c.phase is .After && h.cssom.anims[a].rate < 0.0 && !(state is .Finished) { return true }
+    c.progress is .Some(_)
+}
+/// Each node's number in tree order, `NO_SLOT` outside the document. Nothing for a handful, which compares faster.
+pub fn places(h: Host, asked: u64) -> Vec<u32> {
+    if asked < 16 { return [] }
+    let place: Vec<u32> = Vec.filled(h.doc.nodes.len(), NO_SLOT)
+    let at = h.doc.root
+    let i: u32 = 0
+    while at.is_some() {
+        place[at.ix] = i
+        i += 1
+        at = next_composed(h.doc, at, h.doc.root)
+    }
+    place
+}
+
+/// Transitions first, then CSS animations in style order, then scripts', each oldest first.
+priv fn rank_of(h: Host, a: u32) -> (u8, u32) {
+    let x: view Anim = h.cssom.anims[a]
+    match x.kind { .Transition { .. } if !x.loose => (0, x.seq), .Css { .. } if !x.loose => (1, x.index), _ => (2, x.seq) }
+}
+/// `place` from `places`, for those who compare many: without it every comparison climbs to the root.
+pub fn anim_before(h: Host, a: u32, b: u32, place: Vec<u32> = []) -> Ordering {
+    let x = rank_of(h, a)
+    let y = rank_of(h, b)
+    if x.0 != y.0 { return x.0.cmp(y.0) }
+    if x.0 < 2 {
+        if h.cssom.anims[a].effect == NO_SLOT || h.cssom.anims[b].effect == NO_SLOT { return h.cssom.anims[a].seq.cmp(h.cssom.anims[b].seq) }
+        let m = h.cssom.effects[h.cssom.anims[a].effect].target
+        let n = h.cssom.effects[h.cssom.anims[b].effect].target
+        if m != n && m.is_some() && n.is_some() {
+            if m.ix < place.len() && n.ix < place.len() && place[m.ix] != NO_SLOT && place[n.ix] != NO_SLOT { return place[m.ix].cmp(place[n.ix]) }
+            return tree_order(h.doc, m, n)
+        }
+        let p = pseudo_rank(h.cssom.effects[h.cssom.anims[a].effect].pseudo)
+        let q = pseudo_rank(h.cssom.effects[h.cssom.anims[b].effect].pseudo)
+        if p != q { return p.cmp(q) }
+    }
+    if x.1 != y.1 { return x.1.cmp(y.1) }
+    h.cssom.anims[a].seq.cmp(h.cssom.anims[b].seq)
+}
+priv fn pseudo_rank(p: css.Pseudo) -> u32 { match p { .None => 0, .Marker => 1, .Before => 2, .After => 4, _ => 3 } }
+pub fn tree_order(d: dom.Document, a: base.NodeId, b: base.NodeId) -> Ordering {
+    if a == b { return .Equal }
+    if d.is_inclusive_ancestor(a, b) { return .Less }
+    if d.is_inclusive_ancestor(b, a) { return .Greater }
+    let ups: Vec<base.NodeId> = []
+    let x = a
+    while x.is_some() { ups.push(x); x = flat_parent(d, x) }
+    let y = b
+    while y.is_some() {
+        let up = flat_parent(d, y)
+        for i in 1..ups.len() {
+            if ups[i] == up {
+                let s = d.at(ups[i - 1]).next
+                while s.is_some() { if s == y { return .Less }; s = d.at(s).next }
+                return .Greater
+            }
+        }
+        y = up
+    }
+    a.ix.cmp(b.ix)
+}
+
+// -- Into the cascade ------------------------------------------------------------------------------------
+
+/// Lay the frames out over 0..1 and fold in the effect's own composite.
+priv fn frames_of(e: Effect) -> Vec<css.AnimFrame> {
+    let out: Vec<css.AnimFrame> = []
+    for k in e.keys { out.push(css.AnimFrame { offset: k.at, ease: k.easing.clone(), composite: k.composite ?? e.composite, decls: k.decls.clone() }) }
+    out
+}
+/// Bring animated styles up to the clock. The caller has made styles for the document itself.
+pub fn sample_motion(mut h: Host) {
+    if h.cssom.motion_dirty {
+        h.cssom.motion_dirty = false
+        h.cssom.motion_edition += 1
+    }
+    let doc = h.at
+    let edition = h.cssom.motion_edition
+    // The same effects at the same point give the same style: waiting, paused and filled ones.
+    let steady = false
+    if h.cssom.sampled.get_view(doc) is .Some(last) {
+        if last.edition == edition && last.clock == h.cssom.clock { return }
+        steady = last.edition == edition
+    }
+    let old: Map<(u32, css.Pseudo), Vec<(u32, f64, f64, bool)>> = Map.new()
+    if steady && move h.cssom.sampled.remove(doc) is .Some(last) { old = move last.points }
+    let live: Vec<u32> = []
+    for i in 0..h.cssom.anims.len().to_u32() {
+        let x: view Anim = h.cssom.anims[i]
+        if x.doc == doc && x.effect != NO_SLOT && x.replaced != 1 && h.cssom.effects[x.effect].target.is_some() { live.push(i) }
+    }
+    let place = places(h, live.len())
+    live.sort_by { a, b => anim_before(h, a, b, place) }
+    let only = h.cssom.committing
+    if only != NO_SLOT {
+        let mine = h.cssom.anims[only].effect
+        let place = live.len()
+        for i in 0..live.len() { if live[i] == only { place = i } }
+        let kept: Vec<u32> = []
+        for i in 0..live.len() {
+            let e = h.cssom.anims[live[i]].effect
+            let same = h.cssom.effects[e].target == h.cssom.effects[mine].target && h.cssom.effects[e].pseudo == h.cssom.effects[mine].pseudo
+            if !same || i <= place { kept.push(live[i]) }
+        }
+        live = move kept
+    }
+    let made: Map<(u32, css.Pseudo), Vec<css.AnimSample>> = Map.new()
+    let order: Vec<(u32, css.Pseudo)> = []
+    let points: Map<(u32, css.Pseudo), Vec<(u32, f64, f64, bool)>> = Map.new()
+    for a in live {
+        let e: view Effect = h.cssom.effects[h.cssom.anims[a].effect]
+        let c = if a == only {
+            let filled: Effect = e.to_owned()
+            filled.fill = .Both
+            compute_timing(filled, current_time(h, a), h.cssom.anims[a].rate < 0.0)
+        } else { compute_timing(e, shown_time(h, a), h.cssom.anims[a].rate < 0.0) }
+        let .Some(p) = c.progress else { continue }
+        let key = (e.target.ix, e.pseudo)
+        let s = css.AnimSample { frames: frames_of(e), progress: p, iteration: c.iteration ?? 0.0, accumulate: e.accumulate, before: c.before, transition: h.cssom.anims[a].kind is .Transition { .. } && !h.cssom.anims[a].loose }
+        if !made.contains(key) { order.push(key) }
+        points.push_entry(key, (a, p, c.iteration ?? 0.0, c.before))
+        made.push_entry(key, move s)
+    }
+    let touched: Vec<base.NodeId> = []
+    for k in h.cssom.moving { if k.0 == doc && !made.contains((k.1, k.2)) {
+        touched.push(base.NodeId { ix: k.1 })
+        h.view.css.set_samples(base.NodeId { ix: k.1 }, k.2, [])
+    } }
+    h.cssom.moving.retain { k => k.0 != doc }
+    for k in order {
+        if steady && points.get_view(k) is .Some(x) && old.get_view(k) is .Some(y) && x == y {
+            h.cssom.moving.push((doc, k.0, k.1))
+            continue
+        }
+        let list = made.remove(k) ?? []
+        h.view.css.set_samples(base.NodeId { ix: k.0 }, k.1, move list)
+        touched.push(base.NodeId { ix: k.0 })
+        h.cssom.moving.push((doc, k.0, k.1))
+    }
+    h.cssom.sampled.insert(doc, Sampled { clock: h.cssom.clock, edition, points: move points })
+    if touched.is_empty() { return }
+    let can_patch = h.o.layout_mode is .Demand | .Batch && !h.view.layout_dirty &&
+        h.view.layout_fonts == h.db.version && h.view.styles.size_parents.is_empty()
+    let was = if can_patch { h.view.styles.of_node.clone() } else { [] }
+    let pseudos: Map<(u32, css.Pseudo), u32> = if can_patch { h.view.styles.pseudos.clone() } else { Map.new() }
+    let epoch = h.view.styles.epoch
+    let started = if h.o.timings { now() } else { 0 }
+    h.view.css.restyle_nodes(mut h.doc, mut h.view.styles, touched)
+    if h.o.timings { note_pass(mut h,(now()-started)/1000) }
+    h.view.style_pass += 1
+    h.view.layout_dirty = !can_patch || h.view.styles.epoch != epoch || h.view.tree.version != h.doc.version || !rebind(mut h, was, pseudos)
+    if !h.view.layout_dirty && h.o.check_layout { check_pass(h,true) }
+}
+/// Local time of an animation, or where a picture asks to see it.
+priv fn shown_time(h: Host, a: u32) -> Option<f64> {
+    let t = current_time(h, a)?
+    // Where the page is scrolled to says how far this one is, not time: it has no end to wait for.
+    if h.cssom.anims[a].scroll.is_some() { return .Some(t) }
+    match h.cssom.motion {
+        .Run => .Some(t)
+        .Freeze => .Some(0.0)
+        .Finish => {
+            let end = anim_end(h, a)
+            // Endless effects have no finished frame. Omit their sample
+            // from a static export rather than forcing a first frame that
+            // may hide the subject. Do not cancel the live animation or
+            // settle its promises. Freeze still samples time zero.
+            if end.is_infinite() { .None } else { .Some(end) }
+        }
+    }
+}

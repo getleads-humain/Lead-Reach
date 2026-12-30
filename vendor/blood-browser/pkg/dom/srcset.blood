@@ -1,0 +1,58 @@
+namespace dom
+
+/// A valid srcset candidate. URL offsets allow clients that just need
+/// the first match to avoid allocating the full attribute or a list.
+pub struct SrcItem { pub from:u64, pub end:u64, pub w:f32, pub x:f32 }
+
+priv fn src_space(c:u8) -> bool { c is 9 | 10 | 12 | 13 | 32 }
+
+pub fn next_srcset(text:str, mut i:u64) -> Option<SrcItem> {
+    let b: [u8] = text
+    while true {
+        while i < b.len() && (src_space(b[i]) || b[i] == ',') { i += 1 }
+        if i >= b.len() { break }
+        let from = i
+        while i < b.len() && !src_space(b[i]) { i += 1 }
+        let end = i
+        let c = SrcItem { from, end, w: 0.0, x: 0.0 }
+        let ok = true
+        let density = false
+        let height = false
+        if b[end - 1] == ',' {
+            while end > from && b[end - 1] == ',' { end -= 1 }
+        } else {
+            // Descriptors up to a comma outside parentheses.
+            let depth: u32 = 0
+            while i < b.len() && (depth > 0 || b[i] != ',') {
+                if src_space(b[i]) {
+                    i += 1
+                    continue
+                }
+                let d = i
+                while i < b.len() && (depth > 0 || (!src_space(b[i]) && b[i] != ',')) {
+                    if b[i] == '(' { depth += 1 }
+                    if b[i] == ')' && depth > 0 { depth -= 1 }
+                    i += 1
+                }
+                let v = std.num.parse_f32_bytes(b[d..i - 1]) catch { std.Malformed { .. } => -1.0 }
+                let unit = b[i - 1]
+                if v < 0.0 || !std.f32.is_finite(v) {
+                    ok = false
+                } else if unit == 'x' && !density && !height && c.w == 0.0 {
+                    density = true
+                    c.x = v
+                } else if !density && v > 0.0 && (unit == 'w' || unit == 'h') {
+                    for k in d..i - 1 { if b[k] < '0' || b[k] > '9' { ok = false } }
+                    if unit == 'w' && c.w == 0.0 { c.w = v }
+                    else if unit == 'h' && !height { height = true }
+                    else { ok = false }
+                } else { ok = false }
+            }
+        }
+        if ok && end > from && (!height || c.w > 0.0) {
+            c.end = end
+            return .Some(c)
+        }
+    }
+    .None
+}

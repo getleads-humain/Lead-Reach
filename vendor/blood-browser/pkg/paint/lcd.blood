@@ -1,0 +1,81 @@
+namespace paint
+
+/// Each display pixel has three horizontal samples. Filter across adjacent
+/// pixels too, so a narrow stem doesn't light up just one color channel.
+/// The mask stores rows of RGB triples; x is in pixels and w in samples.
+priv fn lcd_mask(q: raster.Path, m: base.Affine) -> raster.Mask {
+    let a = raster.mask(q, scaling(3.0,1.0).mul(m))
+    if a.w == 0 || a.h == 0 { return a }
+    let left = std.f32.floor(a.x.to_f32()/3.0).to_i32() - 1
+    let offset = a.x.to_i64() - left.to_i64()*3
+    if offset < 0 || offset > 8 { return raster.Mask { x:0,y:0,w:0,h:0,a:[] } }
+    let width = ((a.w + offset.to_u32() + 4)/3)*3
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64()*a.h.to_u64())
+    let row = Vec.filled<u32>(width.to_u64()+6,0)
+    for y in 0..a.h.to_u64() {
+        let start = y*a.w.to_u64()
+        for i in 0..a.w.to_u64() { row[i+offset.to_u64()+3] = a.a[start+i].to_u32() }
+        for i in 0..width.to_u64() {
+            // Seven taps inferred from vertical bars at 1/64px offsets.
+            // A little gain before the transfer curve keeps thin strokes
+            // from disappearing. Quantize after color correction.
+            let v = 4*(row[i]+row[i+6]) + 24*(row[i+1]+row[i+5])
+                + 64*(row[i+2]+row[i+4]) + 88*row[i+3]
+            // Discard tails below half a coverage step.
+            out.push(if v < 4*256 { 0 } else { std.num.min(255u32,v >> 8).to_u8() })
+        }
+    }
+    raster.Mask { x:left,y:a.y,w:width,h:a.h,a:move out }
+}
+
+priv fn draw_lcd(mut c: raster.Canvas, clip: base.Rect, m: raster.Mask, x: i32, y: i32, color: base.Color) {
+    let left = x.to_i64()+m.x.to_i64()
+    let top = y.to_i64()+m.y.to_i64()
+    let x0 = std.num.max(clip.x.to_i64(),left)
+    let y0 = std.num.max(clip.y.to_i64(),top)
+    let x1 = std.num.min(clip.right().to_i64(),left+(m.w/3).to_i64())
+    let y1 = std.num.min(clip.bottom().to_i64(),top+m.h.to_i64())
+    if x0 >= x1 || y0 >= y1 { return }
+    let stride = c.w.to_u64()*4
+    let n = (x1-x0).to_u64()
+    c.edit_pixels { mut px =>
+        for j in y0..y1 {
+            let at = j.to_u64()*stride+x0.to_u64()*4
+            let src = (j-top).to_u64()*m.w.to_u64()+(x0-left).to_u64()*3
+            lcd_row(mut px[at..at+n*4],m.a.view_of()[src..src+n*3],color)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn channel(bg: u8, fg: u8, coverage: u8) -> u8 {
+    let v = coverage.to_u32()
+    let val = bg.to_u32()*(255-v) + fg.to_u32()*v + 128
+    ((val + (val >> 8)) >> 8).to_u8()
+}
+
+@overflow(wrap)
+priv fn lcd_row(mut dst: [u8], src: [u8], ink: base.Color) {
+    let at: u64 = 0
+    let i: u64 = 0
+    while i+3 <= src.len() && at+4 <= dst.len() {
+        let r = src[i]
+        let g = src[i+1]
+        let b = src[i+2]
+        if (r | g | b) != 0 {
+            dst[at] = channel(dst[at],ink.r,r)
+            dst[at+1] = channel(dst[at+1],ink.g,g)
+            dst[at+2] = channel(dst[at+2],ink.b,b)
+        }
+        at += 4
+        i += 3
+    }
+}
+
+/// Chrome's software LCD blender uses 5-bit coverage expanded to 0..32.
+/// Store a byte so the same masks work with the byte channel blender.
+priv fn lcd_coverage(a:u8) -> u8 {
+    let v = a.to_u32() >> 3
+    std.num.min(255u32,(v+(v >> 4))*8).to_u8()
+}

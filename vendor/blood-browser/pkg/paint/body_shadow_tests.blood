@@ -1,0 +1,18 @@
+namespace paint
+
+test "the shadow of a body whose background is the page's stays outside it" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    d.append(d.root, h)
+    let n = d.create_element("body")
+    d.append(h, n)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("html,body{display:block;margin:0}body{margin:10px;height:20px;background:#ecf0f5;box-shadow:0 0 8px #000}", "")])
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = layout.run(d, st, mut db, Map.new(), layout.Options { viewport: base.Size { w: 40.0, h: 40.0 } })
+    let cache = Cache.new()
+    let b = render_with(mut cache, t, d, st, mut db, Images.new(), Options { clip: rect(0.0, 0.0, 40.0, 40.0) })
+    assert pixel(b, 20, 20) == base.Color { r: 236, g: 240, b: 245, a: 255 }
+    assert pixel(b, 20, 8).r < 200 && pixel(b, 20, 0).r > 230
+}

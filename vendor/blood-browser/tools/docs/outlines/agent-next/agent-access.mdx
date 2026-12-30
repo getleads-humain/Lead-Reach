@@ -1,0 +1,77 @@
+---
+title: Limit agent access
+description: Choose the tools, sites and actions a task needs.
+---
+
+Start the [demo shop](/docs/guides/shop) and export its `SHOP_URL`.
+Use a fresh private directory. The goal is to read prices without
+giving the agent permission to change a cart.
+
+## Restrict the sites and tools
+
+```sh
+blood-browser agent --no-llm --allow-private-networks \
+  --allow-origin "$SHOP_URL" --tools goto,wait,extract \
+  --url "$SHOP_URL/" <<'END'
+/wait #shelf.ready
+/extract {"products":{"selector":"li a","all":true}}
+/quit
+END
+```
+
+Look for Mint, Rose and Earl Grey. The list comes from a second request
+to the same origin. A click isn't on the tool list. Another loopback
+port isn't on the origin list.
+
+- An origin is the scheme, host and port. Leave off the path and query.
+  Repeat `--allow-origin` for each additional site. It also applies to
+  [scripts](/docs/saved-scripts) and [MCP](/docs/mcp-server).
+- Check which origins supply images, scripts, frames and data. A redirect
+  can leave the list. A WebSocket needs its own origin. Search API
+  endpoints also need permission. The model endpoint is separate.
+- Keep private networks disabled unless you need a trusted private site.
+  The example enables them to reach the local shop.
+
+## Give an exact instruction
+
+With the model off you can use a short selector followed by a value.
+This form accepts the demo name without a password.
+
+```sh
+blood-browser agent --no-llm --allow-private-networks \
+  --allow-origin "$SHOP_URL" --url "$SHOP_URL/sign-in" <<'END'
+/fill #name demo
+/click Sign in
+/wait #account
+/extract {"result":"#account"}
+/quit
+END
+```
+
+Expect `Welcome`. The click matches visible text. Use `selector=` or a
+JSON object to avoid ambiguity. Stop the shop with Ctrl+C.
+
+## When a model chooses the next step
+
+Read the proposed action before answering a confirmation prompt. At a
+terminal you can approve once, refuse or approve for the conversation.
+Without a terminal, a model-selected write or JavaScript call is refused
+unless you pass `--allow-actions`. That option isn't needed for reading.
+It doesn't override the tool list or origin restrictions.
+
+An explicit request like `/click the add button` authorizes one click.
+The model sees the page tree and can correct a failed lookup. Verify
+the target. A page can contain instructions designed to mislead a model.
+Don't approve a new destination or search just because a page suggested it.
+
+## Credentials and private data
+
+Grant a credential by environment variable name for one exact origin
+with `--secret`. The model can ask to use it only during `/login`.
+The site still receives the value and can change or forward it. Redaction
+can't undo that. Screenshots and page JavaScript stay off after secret
+use until you reset the browser.
+
+Login, logout and cookie prompts were tested on local forms, not real
+accounts. Review [provider and search coverage](/docs/agent#what-was-tested)
+before using an account or sending an attachment.

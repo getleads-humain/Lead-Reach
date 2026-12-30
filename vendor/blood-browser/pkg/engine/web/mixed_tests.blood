@@ -1,0 +1,89 @@
+namespace web
+
+test "mixed content: HTTP targets from HTTPS pages, except trustworthy loopback" {
+    for host in ["cdn.test", "192.168.1.5", "10.0.0.1", "169.254.169.254", "127.0.0.1.evil.test", "localhost.evil.test"] {
+        assert mixed_http("https://a.test/page", std.url.parse("http://$host/x")?)
+    }
+    for host in ["localhost", "a.localhost", "127.0.0.1", "127.42.0.9", "[::1]"] {
+        assert !mixed_http("https://a.test/page", std.url.parse("http://$host:8080/x")?)
+    }
+    assert !mixed_http("https://a.test/page", std.url.parse("https://cdn.test/x")?)
+    assert mixed_http("https://a.test/page", std.url.parse("http://cdn.test:80/x")?)
+    assert !mixed_http("http://a.test/page", std.url.parse("http://cdn.test/x")?)
+}
+
+test "mixed content: a form on an HTTPS page refuses an insecure action" {
+    let p = input_page("<form id=f action='http://other.test/x'><button id=b>go</button></form>")?
+    defer p.close()
+    let _ = p.evaluate("b.click(); 1")?
+    assert p.host.notes.any({ n => n.contains("Mixed Content") })
+    let q = input_page("<form id=f action='http://127.0.0.1:9/x'><button id=b>go</button></form>")?
+    defer q.close()
+    let _ = q.evaluate("b.click(); 1")?
+    assert !q.host.notes.any({ n => n.contains("Mixed Content") })
+}
+
+test "mixed content: opaque embedded clients keep HTTPS without inheriting CORS access" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.set_content("<iframe sandbox='allow-scripts' srcdoc='<iframe></iframe>'></iframe>", "https://outer.test/")
+    h.io.tap.mode = .Hold
+    for doc in [1u32, 2] {
+        h.enter(doc)
+        let req = net.Request { url: "http://cdn.test/script.js", dest: .Script, mode: .NoCors, referrer: h.doc.url.clone() }
+        let _ = h.fetch(move req, 0, 0)
+        let i = h.io.tap.held.len() - 1
+        assert h.io.tap.held[i].1.chain.secure_context
+        assert h.io.tap.held[i].1.referrer == "about:blank"
+    }
+}
+
+test "mixed content: a blank popup inherits its opener for form actions" {
+    let p = input_page("<p>opener</p>")?
+    defer p.close()
+    let size = p.host.view.size
+    let popup = open_top(mut p.host, true, "", size)
+    p.host.enter(popup)
+    assert p.host.doc.url == "about:blank"
+    let _ = p.evaluate("document.body.innerHTML='<form action=http://other.test/x></form>';document.forms[0].submit();1")?
+    assert p.host.notes.any({ n => n.contains("Mixed Content") })
+    assert p.host.html_api.navigation.is_none()
+}
+
+test "mixed content: nested inherited HTTPS frame navigation keeps its restriction" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.set_content("<iframe srcdoc='<iframe></iframe>'></iframe>", "https://outer.test/")
+    h.io.tap.mode = .Hold
+    h.enter(2)
+    // A replacement frame has an about:srcdoc URL, but it must carry the
+    // inherited HTTPS state into its document navigation.
+    let v = View.new(h.o, h.view.size)
+    v.parent = h.view.parent
+    v.owner = h.view.owner
+    v.depth = h.view.depth
+    v.secure_context = h.view.secure_context || mixed_client(h).starts_with("https:")
+    let ix = h.add_document(move v)
+    h.enter(ix)
+    h.navigate("http://cdn.test/next", "about:srcdoc")
+    assert h.io.tap.held.len() == 1
+    assert h.io.tap.held[0].1.chain.secure_context
+    assert h.io.tap.held[0].1.dest == .Frame
+}
+
+
+test "mixed content: HTTP parent navigating an HTTPS frame does not inherit HTTPS" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.set_content("<iframe></iframe>", "http://outer.test/")
+    h.io.tap.mode = .Hold
+    h.enter(1)
+    // The destination is HTTPS but the initiating document was HTTP.
+    h.navigate("https://cdn.test/frame", "http://outer.test/")
+    assert h.io.tap.held.len() == 1
+    assert !h.io.tap.held[0].1.chain.secure_context
+    assert h.io.tap.held[0].1.dest == .Frame
+}

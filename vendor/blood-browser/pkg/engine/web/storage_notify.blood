@@ -1,0 +1,108 @@
+namespace web
+
+priv const STORAGE_TASK: u32 = 0x7ffffffe
+priv struct StorageChange {
+    area: u32
+    init: StorageEventInit
+    bytes: u64
+}
+
+/// StorageEvent goes only to *other* documents. Cross the realm boundary
+/// with strings; never pass the sender's Storage wrapper or listener IDs.
+priv fn storage_changed(mut h: Host, area: u32, key: Option<str>, old: Option<str>, value: Option<str>) {
+    storage_dirty(mut h, area)
+    let noticed = storage_notice(mut h,area,key,old,value)
+    if h.tools.on && !h.platform.areas[area].session {
+        storage_mutation(mut h,area,key,value,noticed)
+    }
+    if !h.o.scripts || h.documents() <= 1 { return }
+    let sender = h.at
+    let url = h.doc.url.clone()
+    queue_storage_events(mut h,area,key,old,value,url,sender)
+}
+
+/// The local sender already observes its write. Incoming writes have no
+/// local sender and must also notify same-origin frames and popup documents.
+priv fn queue_storage_events(mut h: Host, area: u32, key: Option<str>, old: Option<str>, value: Option<str>, url: str, exclude: u32) {
+    let back = h.at
+    let bytes = url.len() + string_space(key) + string_space(old) + string_space(value)
+    for i in 0u32..h.documents() {
+        h.enter(i)
+        if i == exclude || h.view.retired { continue }
+        // A receiving document can be activated by an event listener or by
+        // an onstorage attribute even when it has no realm yet.
+        if h.view.scripts.realm == NO_SLOT && h.doc.atoms.find("onstorage").is_none() || h.platform.realm.worker_cls != 0 { continue }
+        if h.platform.realm.changes.len() >= 1024 || h.platform.realm.change_bytes + bytes > 16777216 { continue }
+        if frame_origin(h,h.at) != h.platform.areas[area].origin { continue }
+        let init = StorageEventInit { url: url.clone(), key: key.clone(), old_value: old.clone(), new_value: value.clone() }
+        h.platform.realm.changes.push(StorageChange { area, init: move init, bytes })
+        h.platform.realm.change_bytes += bytes
+        h.schedule(.Platform, STORAGE_TASK, 0, false)
+    }
+    h.enter(back)
+}
+priv fn string_space(s: Option<str>) -> u64 { if s is .Some(text) { text.len() } else { 0 } }
+
+priv fn storage_event(mut rt: js.Runtime) fails { js.Throw } {
+    let c = rt.host.platform.realm.changes.remove(0) catch { NotFound {} => return }
+    rt.host.platform.realm.change_bytes -= c.bytes
+    if !rt.host.o.scripts || rt.host.platform.realm.worker_cls != 0 { return }
+    if rt.host.platform.areas[c.area].origin != Window_origin(rt) { return }
+    let session = rt.host.platform.areas[c.area].session
+    let init = c.init.clone()
+    init.storage_area = storage_area(mut rt,session)?
+    let h = StorageEvent_new(mut rt, "storage", init)
+    if c.init.key is .Some(s) { let v = storage_js(mut rt,s); event_field(mut rt,h,"key",v) }
+    if c.init.new_value is .Some(s) { let v = storage_js(mut rt,s); event_field(mut rt,h,"newValue",v) }
+    if c.init.old_value is .Some(s) { let v = storage_js(mut rt,s); event_field(mut rt,h,"oldValue",v) }
+    let _ = dispatch_event(mut rt, WINDOW, h, true)
+}
+
+/// Persistence is opt-in by the embedding application, not by a site.
+/// Keep sessionStorage tab-local even for named profiles. Fixed-length file
+/// names contain neither untrusted paths nor the plaintext session identifier.
+priv fn storage_file(session: str, origin: str) -> str {
+    if session.is_empty() { return "" }
+    let encoded = std.json.encode<Vec<str>>([base.own(session), base.own(origin)])
+    let hash = std.crypto.sha256(encoded)
+    "storage-${std.enc.hex_str(hash)}.json"
+}
+priv fn storage_load(mut h: Host, name: str) -> StorageData {
+    if name.is_empty() || h.io.waker.is_none() { return StorageData {} }
+    let id = h.io.local_id()
+    h.io.send(.LoadCache { id, name: base.own(name) })
+    let stop = std.num.min(h.deadline, now() + 2000000000)
+    loop {
+        let .Some(e) = h.io.next_until(stop) else { return StorageData {} }
+        if event_id(e) != id.raw { h.backlog.push(move e); continue }
+        if e is .Done { bytes, .. } { return storage_decode(bytes) }
+        return StorageData {}
+    }
+}
+
+priv fn storage_decode(bytes: [u8]) -> StorageData {
+    if bytes.len() > 32000000 { return StorageData {} }
+    let words = std.json.decode_bytes<Vec<str>>(bytes) catch { std.json.Bad { .. } => return StorageData {} }
+    if words.len() % 2 != 0 { return StorageData {} }
+    let data = StorageData {}
+    for i in 0..(words.len()/2) {
+        data.bytes += storage_size(words[2*i]) + storage_size(words[2*i+1])
+        if data.bytes > STORAGE_BYTES || data.items.contains(words[2*i]) { return StorageData {} }
+        data.items.insert(words[2*i].clone(), words[2*i+1].clone())
+    }
+    data
+}
+
+priv fn storage_encode(data: StorageData) -> Vec<u8> {
+    let words: Vec<str> = []
+    data.items.for_each { k, v => words.push(k.clone()); words.push(v.clone()) }
+    std.bytes.of_str(std.json.encode(words))
+}
+priv fn storage_flush(h: Host) {
+    if h.platform.session_name.is_empty() || h.io.waker.is_none() { return }
+    for area in h.platform.areas {
+        if area.dirty && !area.file.is_empty() {
+            h.io.send(.SaveCache { name: area.file.clone(), bytes: storage_encode(area.data) })
+        }
+    }
+}

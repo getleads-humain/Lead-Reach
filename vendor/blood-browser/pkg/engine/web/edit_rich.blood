@@ -1,0 +1,452 @@
+/// Edits to `contenteditable` elements: typing, deleting, new paragraphs, pasted markup. They work on the
+/// page's selection, and make the markup Chrome makes for them.
+namespace web
+
+/// What is selected in `top`, anchor and focus. Where nothing is, the caret is at the start.
+priv fn edit_ends(mut rt: js.Runtime, top: base.NodeId) -> (Bound, Bound) {
+    let h = rt.host.dom.selection.range
+    if h.is_some() {
+        let r = range_at(rt, h)
+        if rt.host.doc.is_inclusive_ancestor(top, r.start.node) && rt.host.doc.is_inclusive_ancestor(top, r.end.node) {
+            return if rt.host.dom.selection.backwards { (r.end, r.start) } else { (r.start, r.end) }
+        }
+    }
+    let b = first_place(rt.host.doc, top)
+    (b, b)
+}
+
+priv fn text_node(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && d.at(n).kind is .Text | .CData }
+
+/// Remove what an edit left empty around `b`, and say where `b` is then.
+priv fn tidy(mut rt: js.Runtime, top: base.NodeId, b: Bound, style: bool = false) -> Bound {
+    let at = b
+    for _i in 0..64 {
+        let n = at.node
+        if n == top || !rt.host.doc.is_inclusive_ancestor(top, n) { break }
+        let words = text_node(rt.host.doc, n)
+        let empty = if text_node(rt.host.doc, n) { rt.host.doc.at(n).text.is_empty() }
+            else { rt.host.doc.at(n).kind is .Element && rt.host.doc.nodes[n.ix].first.is_none() && !edit_block(rt.host.doc, n) && !edit_atomic(rt.host.doc, n) && html_tag(rt.host.doc, n) != "br" }
+        if !empty { break }
+        at = Bound { node: rt.host.doc.nodes[n.ix].parent, at: rt.host.doc.index_of(n) }
+        remove_node(mut rt, n)
+        if !words && style { rt.host.events.input.styles.push(n) }
+    }
+    at
+}
+
+/// The child of `top` that `n` is in.
+priv fn under(d: dom.Document, top: base.NodeId, n: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() && d.at(at).parent != top { at = d.at(at).parent }
+    at
+}
+
+/// Delete from `a` to `b`. Where they are in different blocks, what is left of the second joins the first.
+priv fn delete_between(mut rt: js.Runtime, top: base.NodeId, a: Bound, b: Bound) -> Bound fails { js.Throw } {
+    let one = block_of(rt.host.doc, a.node, top)
+    let two = block_of(rt.host.doc, b.node, top)
+    let start = new_range(mut rt, a, a)
+    let end = new_range(mut rt, b, b)
+    // Live ranges follow the tree while it changes. Nothing is collected meanwhile: see `edit_apply`.
+    let whole = new_range(mut rt, a, b)
+    Range_delete_contents(mut rt, whole)?
+    if one != two && connected(rt.host.doc, two) {
+        let last = range_at(rt, end).start
+        let rest = tidy(mut rt, top, last)
+        // What follows `rest` on its line.
+        let first = if rest.node == two { rt.host.doc.child_at(two, rest.at) } else { under(rt.host.doc, two, rest.node) }
+        let move_: Vec<base.NodeId> = []
+        let n = first
+        while n.is_some() && !(rt.host.doc.at(n).kind is .Element && edit_block(rt.host.doc, n)) && n != one && !rt.host.doc.is_inclusive_ancestor(n, one) {
+            move_.push(n)
+            n = rt.host.doc.nodes[n.ix].next
+        }
+        let s = range_at(rt, start).start
+        let after = if s.node == one { rt.host.doc.child_at(one, s.at) } else {
+            let c = under(rt.host.doc, one, s.node)
+            if c.is_some() { rt.host.doc.nodes[c.ix].next } else { base.NO_NODE }
+        }
+        // A break that only held the first block open.
+        if !move_.is_empty() && after.is_some() && html_tag(rt.host.doc, after) == "br" && rt.host.doc.nodes[after.ix].next.is_none() {
+            remove_node(mut rt, after)
+            after = base.NO_NODE
+        }
+        for m in move_ { if m != after { insert_node(mut rt, one, m, after) } }
+        let gone = two
+        while gone != top && gone != one && rt.host.doc.nodes[gone.ix].first.is_none() && !rt.host.doc.is_inclusive_ancestor(gone, one) {
+            let up = rt.host.doc.nodes[gone.ix].parent
+            remove_node(mut rt, gone)
+            gone = up
+        }
+    }
+    let from = range_at(rt, start).start
+    let at = tidy(mut rt, top, from, true)
+    // Text that came together is one piece.
+    if text_node(rt.host.doc, at.node) && at.at == html_units(rt.host.doc.at(at.node).text) {
+        let next = rt.host.doc.nodes[at.node.ix].next
+        if text_node(rt.host.doc, next) {
+            let more = rt.host.doc.at(next).text.clone()
+            remove_node(mut rt, next)
+            CharacterData_append_data(mut rt, at.node, more)?
+        }
+    }
+    at
+}
+
+/// The same place, at the end of the text or formatting just before it if there is some.
+priv fn settle_place(d: dom.Document, b: Bound) -> Bound {
+    let at = b
+    for _i in 0..64 {
+        if at.at == 0 || text_node(d, at.node) { break }
+        let prev = d.child_at(at.node, at.at - 1)
+        if text_node(d, prev) { return Bound { node: prev, at: html_units(d.at(prev).text) } }
+        if !(d.at(prev).kind is .Element) || edit_block(d, prev) || edit_atomic(d, prev) || html_tag(d, prev) == "br" || d.at(prev).first.is_none() { break }
+        at = Bound { node: prev, at: d.child_count(prev) }
+    }
+    at
+}
+
+/// Formatting that went with the text it was around comes back when typing goes on in its place.
+priv fn restore_styles(mut rt: js.Runtime, b: Bound) -> Bound fails { js.Throw } {
+    let list = std.mem.take(mut rt.host.events.input.styles)
+    let at = b
+    if text_node(rt.host.doc, at.node) {
+        let n = at.node
+        let before = at.at == 0
+        let after = if before { n } else if at.at >= html_units(rt.host.doc.at(n).text) { rt.host.doc.nodes[n.ix].next } else { split_text(mut rt, n, at.at)? }
+        at = Bound { node: rt.host.doc.nodes[n.ix].parent, at: if after.is_some() { rt.host.doc.index_of(after) } else { rt.host.doc.child_count(rt.host.doc.nodes[n.ix].parent) } }
+    }
+    list.reverse()
+    for n in list {
+        if rt.host.doc.nodes[n.ix].parent.is_some() { continue }
+        let c = Node_clone_node(mut rt, n, false)?
+        let next = rt.host.doc.child_at(at.node, at.at)
+        insert_node(mut rt, at.node, c, next)
+        at = Bound { node: c }
+    }
+    at
+}
+
+/// Whether `b` is in, or beside, text that shows white space as it is.
+priv fn space_kept(mut rt: js.Runtime, n: base.NodeId) -> bool {
+    rt.host.ensure_layout()
+    let at = n
+    while at.is_some() {
+        if css_box(rt.host, at) != layout.NONE { return keeps_space(rt.host, at) }
+        at = rt.host.doc.nodes[at.ix].parent
+    }
+    false
+}
+
+/// Write the white space at both ends of `from..to` so that all of it shows: every other one is
+/// unbreakable, from the first, as in Chrome.
+priv fn show_spaces(mut rt: js.Runtime, n: base.NodeId, from: u32, to: u32) fails { js.Throw } {
+    let old = rt.host.doc.at(n).text.clone()
+    let chars: Vec<u32> = []
+    let units_at: Vec<u32> = []
+    let u: u32 = 0
+    for c in old.chars() { chars.push(0u32 + c); units_at.push(u); u += if (0u32 + c) > 65535 { 2 } else { 1 } }
+    let out = ""
+    let i: u64 = 0
+    let prev = rt.host.doc.nodes[n.ix].prev
+    let next = rt.host.doc.nodes[n.ix].next
+    let first = prev.is_none() || (rt.host.doc.at(prev).kind is .Element && (html_tag(rt.host.doc, prev) == "br" || edit_block(rt.host.doc, prev)))
+    let last = next.is_none() || (rt.host.doc.at(next).kind is .Element && (html_tag(rt.host.doc, next) == "br" || edit_block(rt.host.doc, next)))
+    while i < chars.len() {
+        if !(chars[i] == ' ' || chars[i] == 0xa0) { out.push_scalar(chars[i]); i += 1; continue }
+        let j = i
+        while j < chars.len() && (chars[j] == ' ' || chars[j] == 0xa0) { j += 1 }
+        let ends = if j < chars.len() { units_at[j] } else { u }
+        if !(units_at[i] <= from && ends >= from) && !(units_at[i] <= to && ends >= to) {
+            for k in i..j { out.push_scalar(chars[k]) }
+            i = j
+            continue
+        }
+        for k in i..j {
+            let hard = (k - i) % 2 == 0 && j - i > 1 || (k == 0 && first) || (k + 1 == chars.len() && last)
+            if hard { out.push_scalar(0xa0) } else { out.push(" ") }
+        }
+        i = j
+    }
+    if out != old {
+        // As many units as before, so no range moves.
+        let len = html_units(old)
+        let a: u32 = 0
+        while a < len && units_slice(old, a, a + 1) == units_slice(out, a, a + 1) { a += 1 }
+        let z = len
+        while z > a && units_slice(old, z - 1, z) == units_slice(out, z - 1, z) { z -= 1 }
+        replace_data(mut rt, n, a, z - a, units_slice(out, a, z))?
+    }
+}
+
+/// Put `text`, which has no line breaks, at `b`. Returns the place after it.
+priv fn put_text(mut rt: js.Runtime, top: base.NodeId, b: Bound, text: str) -> Bound fails { js.Throw } {
+    if text.is_empty() { return b }
+    let n = b.node
+    let at = b.at
+    // Into the text beside or inside the place, if there is some.
+    for _i in 0..64 {
+        if text_node(rt.host.doc, n) { break }
+        let next = rt.host.doc.child_at(n, at)
+        let prev = if at > 0 { rt.host.doc.child_at(n, at - 1) } else { base.NO_NODE }
+        if text_node(rt.host.doc, prev) { n = prev; at = html_units(rt.host.doc.at(prev).text); break }
+        if text_node(rt.host.doc, next) { n = next; at = 0; break }
+        let into = if next.is_some() { next } else { prev }
+        if into.is_none() || !(rt.host.doc.at(into).kind is .Element) || edit_atomic(rt.host.doc, into) || html_tag(rt.host.doc, into) == "br" {
+            let owner = rt.host.doc.nodes[top.ix].owner
+            let t = new_text(mut rt, "", owner)
+            // A break that held an empty line open isn't needed any more.
+            let hold = next.is_some() && html_tag(rt.host.doc, next) == "br" && (rt.host.doc.nodes[next.ix].next.is_none() || (rt.host.doc.at(rt.host.doc.nodes[next.ix].next).kind is .Element && edit_block(rt.host.doc, rt.host.doc.nodes[next.ix].next)))
+            insert_node(mut rt, n, t, next)
+            if hold { remove_node(mut rt, next) }
+            n = t
+            at = 0
+            break
+        }
+        at = if into == next { 0 } else { rt.host.doc.child_count(into) }
+        n = into
+    }
+    if !text_node(rt.host.doc, n) { return b }
+    let keep = space_kept(mut rt, n)
+    replace_data(mut rt, n, at, 0, text)?
+    let end = at + html_units(text)
+    if !keep { show_spaces(mut rt, n, at, end)? }
+    Bound { node: n, at: end }
+}
+
+priv fn new_break(mut rt: js.Runtime, top: base.NodeId) -> base.NodeId {
+    let owner = rt.host.doc.nodes[top.ix].owner
+    make_element(mut rt, owner, base.atom.BR, dom.Namespace { ns: .Html }, base.NO_ATOM)
+}
+
+priv fn put_break(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> Bound fails { js.Throw } {
+    let r = new_range(mut rt, b, b)
+    let br = new_break(mut rt, top)
+    Range_insert_node(mut rt, r, br)?
+    let after = rt.host.doc.nodes[br.ix].next
+    if after.is_some() && text_node(rt.host.doc, after) && rt.host.doc.at(after).text.is_empty() {
+        let gone = after
+        after = rt.host.doc.nodes[after.ix].next
+        remove_node(mut rt, gone)
+    }
+    // The last break of a block starts no line, so it takes another to show one.
+    if after.is_none() || (rt.host.doc.at(after).kind is .Element && edit_block(rt.host.doc, after)) {
+        let more = new_break(mut rt, top)
+        insert_node(mut rt, rt.host.doc.nodes[br.ix].parent, more, after)
+    }
+    Bound { node: rt.host.doc.nodes[br.ix].parent, at: rt.host.doc.index_of(br) + 1 }
+}
+
+/// A break in a block that shows nothing, so that a caret has a line to be on.
+priv fn hold_open(mut rt: js.Runtime, block: base.NodeId) -> bool {
+    let n = rt.host.doc.nodes[block.ix].first
+    while n.is_some() {
+        if text_node(rt.host.doc, n) && !rt.host.doc.at(n).text.trim_view().is_empty() { return false }
+        if text_node(rt.host.doc, n) && rt.host.doc.at(n).text.contains("\u{a0}") { return false }
+        if rt.host.doc.at(n).kind is .Element && (html_tag(rt.host.doc, n) == "br" || edit_atomic(rt.host.doc, n)) { return false }
+        n = rt.host.doc.next_in(n, block)
+    }
+    for _i in 0..64 {
+        let c = rt.host.doc.nodes[block.ix].first
+        if c.is_none() || !text_node(rt.host.doc, c) || !rt.host.doc.at(c).text.is_empty() { break }
+        remove_node(mut rt, c)
+    }
+    // Into what formats the text, so that typing goes on in the same way.
+    let at = block
+    while rt.host.doc.nodes[at.ix].first.is_some() && rt.host.doc.at(rt.host.doc.nodes[at.ix].first).kind is .Element { at = rt.host.doc.nodes[at.ix].first }
+    let br = new_break(mut rt, block)
+    insert_node(mut rt, at, br, base.NO_NODE)
+    true
+}
+
+/// Split the block at `b`; the caret goes to the start of the second half.
+priv fn put_paragraph(mut rt: js.Runtime, top: base.NodeId, b: Bound) -> Bound fails { js.Throw } {
+    let block = block_of(rt.host.doc, b.node, top)
+    if html_tag(rt.host.doc, block) == "pre" { return put_break(mut rt, top, b)? }
+    let owner = rt.host.doc.nodes[top.ix].owner
+    let div = dom.Namespace { ns: .Html }
+    if block == top || html_tag(rt.host.doc, block) is "td" | "th" {
+        // Text straight in the element: what follows it on its line moves into a `<div>`.
+        let first = if b.node == block { rt.host.doc.child_at(block, b.at) } else { rt.host.doc.at(under(rt.host.doc, block, b.node)).next }
+        let stop = first
+        while stop.is_some() && !(rt.host.doc.at(stop).kind is .Element && edit_block(rt.host.doc, stop)) { stop = rt.host.doc.nodes[stop.ix].next }
+        let end = Bound { node: block, at: if stop.is_some() { rt.host.doc.index_of(stop) } else { rt.host.doc.child_count(block) } }
+        let r = new_range(mut rt, b, end)
+        let part = Range_extract_contents(mut rt, r)?
+        let before = tidy(mut rt, top, range_at(rt, r).start)
+        let fresh = make_element(mut rt, owner, base.atom.DIV, div, base.NO_ATOM)
+        insert_node(mut rt, fresh, part, base.NO_NODE)
+        let at = if before.node == block { before.at } else { rt.host.doc.index_of(under(rt.host.doc, block, before.node)) + 1 }
+        let lead = at == 0 || (rt.host.doc.at(rt.host.doc.child_at(block, at - 1)).kind is .Element && edit_block(rt.host.doc, rt.host.doc.child_at(block, at - 1)))
+        insert_node(mut rt, block, fresh, rt.host.doc.child_at(block, at))
+        if lead {
+            // The first half is an empty line of its own.
+            let line = make_element(mut rt, owner, base.atom.DIV, div, base.NO_ATOM)
+            insert_node(mut rt, block, line, fresh)
+            let _ = hold_open(mut rt, line)
+        }
+        let _ = hold_open(mut rt, fresh)
+        return first_place(rt.host.doc, fresh)
+    }
+    let tag = base.own(html_tag(rt.host.doc, block))
+    let list = rt.host.doc.nodes[block.ix].parent
+    if tag == "li" && rt.host.doc.text_content(block).trim_view().is_empty() && html_tag(rt.host.doc, list) is "ul" | "ol" && list != top {
+        // An empty item ends its list.
+        let line = make_element(mut rt, owner, base.atom.DIV, div, base.NO_ATOM)
+        let _ = hold_open(mut rt, line)
+        if rt.host.doc.nodes[block.ix].next.is_some() {
+            let more = Node_clone_node(mut rt, list, false)?
+            while rt.host.doc.nodes[block.ix].next.is_some() { insert_node(mut rt, more, rt.host.doc.nodes[block.ix].next, base.NO_NODE) }
+            insert_node(mut rt, rt.host.doc.nodes[list.ix].parent, more, rt.host.doc.nodes[list.ix].next)
+        }
+        insert_node(mut rt, rt.host.doc.nodes[list.ix].parent, line, rt.host.doc.nodes[list.ix].next)
+        remove_node(mut rt, block)
+        if rt.host.doc.nodes[list.ix].first.is_none() { remove_node(mut rt, list) }
+        return first_place(rt.host.doc, line)
+    }
+    let end = Bound { node: block, at: rt.host.doc.child_count(block) }
+    let r = new_range(mut rt, b, end)
+    let part = Range_extract_contents(mut rt, r)?
+    let _ = tidy(mut rt, top, range_at(rt, r).start)
+    let empty = rt.host.doc.text_content(part).is_empty()
+    let next = if empty && tag is "h1" | "h2" | "h3" | "h4" | "h5" | "h6" { make_element(mut rt, owner, base.atom.DIV, div, base.NO_ATOM) } else { Node_clone_node(mut rt, block, false)? }
+    html_attr(mut rt, next, "id", .None)
+    insert_node(mut rt, next, part, base.NO_NODE)
+    let _ = hold_open(mut rt, block)
+    let _ = hold_open(mut rt, next)
+    insert_node(mut rt, rt.host.doc.nodes[block.ix].parent, next, rt.host.doc.nodes[block.ix].next)
+    first_place(rt.host.doc, next)
+}
+
+/// How far `kind` deletes from position `k` when nothing is selected.
+priv fn delete_reach(mut h: Host, c: Spots, k: u64, kind: str) -> u64 {
+    match kind {
+        "deleteContentBackward" => if k > 0 && !(c.list[k - 1].kind is .Char) { k - 1 } else { caret_back(c, k) }
+        "deleteWordBackward" => caret_word(c, k, false)
+        "deleteWordForward" => caret_word(c, k, true)
+        "deleteSoftLineBackward" => line_from(mut h, c, k)
+        "deleteSoftLineForward" => line_to(mut h, c, k)
+        _ => caret_step(c, k, true)
+    }
+}
+
+/// Backspace takes one code point: an accent goes before its letter, but an emoji goes as a whole.
+priv fn caret_back(c: Spots, k: u64) -> u64 {
+    if k == 0 { return 0 }
+    let ch = c.list[k - 1].ch
+    if ch >= 0x300 && ch <= 0x36f { return k - 1 }
+    caret_step(c, k, false)
+}
+
+/// The selection in document order, expanded over the characters a
+/// deletion will remove. A beforeinput listener can change it before the edit.
+priv fn edit_bounds(mut rt: js.Runtime, top: base.NodeId, kind: str) -> (Bound, Bound) {
+    let (anchor, focus) = edit_ends(mut rt, top)
+    let turned = compare_bounds(rt.host.doc, focus, anchor) < 0
+    let a = if turned { focus } else { anchor }
+    let b = if turned { anchor } else { focus }
+    let deletes = kind.starts_with("delete")
+    if a == b && deletes {
+        let c = caret_spots(mut rt.host, top)
+        let k = caret_index(rt.host.doc, c, a)
+        let to = delete_reach(mut rt.host, c, k, kind)
+        if to == k { return (a, b) }
+        let lo = std.num.min(k, to)
+        let hi = std.num.max(k, to)
+        a = c.list[lo].at
+        b = c.list[hi - 1].end
+    }
+    (a, b)
+}
+
+/// At the end of a text node a forward range starts in the following
+/// inline content. Do not cross a block or move an insertion caret.
+priv fn range_start(h: Host, top: base.NodeId, a: Bound, b: Bound) -> Bound {
+    if a == b || !text_node(h.doc, a.node) || a.at != node_length(h.doc, a.node) { return a }
+    let next = h.doc.next_skipping(a.node, block_of(h.doc, a.node, top))
+    if next.is_none() || !(h.doc.at(next).kind is .Element) || edit_atomic(h.doc, next) { return a }
+    let style = style_of(h, next)
+    if style >= h.view.styles.pool.len() { return a }
+    let start = match h.view.styles.pool[style].display {
+        .InlineFlex | .InlineGrid => Bound { node: next }
+        .Inline | .InlineBlock => first_place(h.doc, next)
+        _ => return a
+    }
+    if compare_bounds(h.doc, start, b) < 0 { start } else { a }
+}
+
+priv fn edit_target_ranges(mut rt: js.Runtime, n: base.NodeId, kind: str) -> Vec<Handle> {
+    if is_field(rt.host.doc, n) || kind is "historyUndo" | "historyRedo" { return [] }
+    let top = editing_host(rt.host.doc, n)
+    if top.is_none() { return [] }
+    let (a, b) = edit_bounds(mut rt, top, kind)
+    let start = range_start(rt.host, top, a, b)
+    let init = StaticRangeInit { start_container: start.node, start_offset: start.at, end_container: b.node, end_offset: b.at }
+    let r = StaticRange_new(mut rt, init) catch { js.Throw { .. } => return [] }
+    [r]
+}
+
+/// One edit of the editable element `top`. False when it changes nothing.
+priv fn rich_edit(mut rt: js.Runtime, top: base.NodeId, kind: str, data: str) -> bool fails { js.Throw } {
+    let (a, b) = edit_bounds(mut rt, top, kind)
+    let deletes = kind.starts_with("delete")
+    if a == b && deletes { return false }
+    // Only the edit after the one that emptied it brings formatting back.
+    let kept = std.mem.take(mut rt.host.events.input.styles)
+    let at = if a != b { delete_between(mut rt, top, a, b)? } else { a }
+    if kind == "insertText" && a == b && !kept.is_empty() {
+        rt.host.events.input.styles = kept
+        at = restore_styles(mut rt, at)?
+    }
+    if !deletes { rt.host.events.input.styles.clear() }
+    if deletes {
+        let block = block_of(rt.host.doc, at.node, top)
+        if hold_open(mut rt, block) { at = first_place(rt.host.doc, block) }
+        else if at.node.is_some() && text_node(rt.host.doc, at.node) && !space_kept(mut rt, at.node) { show_spaces(mut rt, at.node, at.at, at.at)? }
+    }
+    let plain = ElementContentEditable_content_editable(rt.host.doc, top) == "plaintext-only"
+    match kind {
+        "insertParagraph" => at = if plain { put_break(mut rt, top, at)? } else { put_paragraph(mut rt, top, at)? }
+        "insertLineBreak" => at = put_break(mut rt, top, at)?
+        "insertHTML" => {
+            let r = new_range(mut rt, at, at)
+            let part = Range_create_contextual_fragment(mut rt, r, data)?
+            let last = rt.host.doc.nodes[part.ix].last
+            if last.is_some() {
+                Range_insert_node(mut rt, r, part)?
+                at = if text_node(rt.host.doc, last) { Bound { node: last, at: html_units(rt.host.doc.at(last).text) } }
+                    else { Bound { node: rt.host.doc.nodes[last.ix].parent, at: rt.host.doc.index_of(last) + 1 } }
+            }
+        }
+        _ => if !deletes {
+            let first = true
+            for line in data.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+                if !first {
+                    at = if space_kept(mut rt, at.node) { put_text(mut rt, top, at, "\n")? } else if plain { put_break(mut rt, top, at)? } else { put_paragraph(mut rt, top, at)? }
+                }
+                first = false
+                at = put_text(mut rt, top, at, line)?
+            }
+        }
+    }
+    let end = settle_place(rt.host.doc, at)
+    select_between(mut rt, end, end)
+    true
+}
+
+/// A key that moves the caret of an editable element, or selects.
+priv fn rich_move(mut rt: js.Runtime, top: base.NodeId, k: KeyStroke) -> bool {
+    let c = caret_spots(mut rt.host, top)
+    let (anchor, focus) = edit_ends(mut rt, top)
+    let i = caret_index(rt.host.doc, c, focus)
+    let word = k.ctrl || k.alt
+    let .Some(to) = caret_move(mut rt.host, c, i, k.key, word) else { return false }
+    if !k.shift && !word && anchor != focus && k.key is "ArrowLeft" | "ArrowRight" {
+        let j = caret_index(rt.host.doc, c, anchor)
+        to = if k.key == "ArrowLeft" { std.num.min(i, j) } else { std.num.max(i, j) }
+    }
+    let b = caret_place(c, to)
+    rt.host.events.input.styles.clear()
+    select_between(mut rt, if k.shift { anchor } else { b }, b)
+    true
+}

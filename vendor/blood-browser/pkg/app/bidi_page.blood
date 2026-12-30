@@ -1,0 +1,195 @@
+namespace app
+
+priv fn bidi_locate(mut c: Cdp, mut rt: js.Runtime, v: std.json.Value) -> str fails { DriverError } {
+    let f = c.frame_of(j_str(v,"context")) ?? fail no_frame()
+    let locator = j_at(v, "locator")
+    let opts = node_options(v)
+    let budget: u64 = 100000
+    let kind = wd_string(locator, "type")?
+    if kind == "context" {
+        let id = wd_string(j_at(locator,"value"),"context")?
+        if id == "" { fail no_frame() }
+        let child = c.frame_of(id) ?? fail no_frame()
+        if c.frames[child].parent != f { fail invalid_arg("Not a child of the specified context") }
+        let n = c.frames[child].owner
+        let item = remote_node(mut c,mut rt,f,n,"",opts,opts.depth,mut budget)?
+        return "{\"nodes\":[$item]}"
+    }
+    if !(kind is "css" | "xpath" | "innerText" | "accessibility") { fail wd_error("unsupported operation", "Unsupported locator") }
+    let ax = j_at(locator,"value")
+    let by_name = kind == "accessibility" && j_has(ax,"name")
+    let value = if kind == "accessibility" { j_str(ax,if by_name { "name" } else { "role" }) } else { wd_string(locator, "value")? }
+    let method = if kind == "accessibility" { if by_name { "label" } else { "role" } } else { kind.clone() }
+    let limit = j_at(v, "maxNodeCount").as_u64() ?? 100000
+    if limit == 0 { fail invalid_arg("maxNodeCount must be positive") }
+    let roots: Vec<base.NodeId> = []
+    if j_has(v, "startNodes") {
+        let start = j_at(v, "startNodes")
+        if !start.is_array() || start.len() == 0 { fail invalid_arg("Expected startNodes") }
+        for i in 0..start.len() {
+            if start.at_view(i) is .Some(x) {
+                let id = wd_string(x, "sharedId")?
+                let n = known_node(c,rt.host.doc,f,id,false) ?? fail wd_error("no such node",id)
+                if !(rt.host.doc.at(n).kind is .Element | .Document | .Fragment) { fail invalid_arg("Invalid start node") }
+                roots.push(n)
+            }
+        }
+    } else { roots.push(rt.host.doc.root) }
+    let out: Vec<str> = []
+    for root in roots {
+        if out.len() >= limit { break }
+        let nodes = if kind == "innerText" {
+            locate_text(mut rt,root,locator,value,limit-out.len())?
+        } else { locate(mut rt, root, method, value, limit == 1 && kind != "accessibility")? }
+        for n in nodes {
+            if kind == "accessibility" && (ax_hidden(rt.host,n) || j_has(ax,"role") && ax_role(rt.host,AxLabels {},n) != j_str(ax,"role")) { continue }
+            out.push(remote_node(mut c,mut rt,f,n,"",opts,opts.depth,mut budget)?)
+            if out.len() >= limit { break }
+        }
+    }
+    "{\"nodes\":[${std.text.join(out, ",")}]}"
+}
+
+priv fn bidi_page(mut c: Cdp, mut p: web.Page, op: str, v: std.json.Value) -> str needs { std.tasks.Tasks } fails { DriverError } {
+    match op {
+        _ if op.starts_with("bluetooth.") => bluetooth_page(c,mut p,op,v)?
+        _ if op == "network.setCacheBehavior" || op == "userAgentClientHints.setClientHintsOverride" || op.starts_with("emulation.") => page_emulate(mut c,mut p,op,v)?
+        "input.setFiles" => {
+            let frame = c.frame_of(j_str(v,"context")) ?? fail no_frame()
+            let doc = c.frames[frame].doc
+            let key = wd_string(j_at(v,"element"),"sharedId")?
+            let list = j_at(v,"files")
+            if !list.is_array() { fail invalid_arg("Expected files") }
+            let files: Vec<str> = []
+            for i in 0..list.len() { if list.at_view(i) is .Some(x) { files.push(x.as_str() ?? fail invalid_arg("Expected file path")) } }
+            p.host.enter(doc)
+            let node = known_node(c,p.host.doc,frame,key,false) catch { _ => {
+                p.host.enter(p.top)
+                fail wd_error("no such node",key)
+            } }
+            let element = p.host.doc.at(node).kind is .Element
+            let disabled = element && web.control_disabled(p.host.doc,node)
+            p.host.enter(p.top)
+            if !element { fail no_element() }
+            if disabled { fail wd_error("unable to set file input","File input disabled") }
+            set_files(mut p, NodeAt { doc,node }, files, c.config.files) catch { e => fail wd_error("unable to set file input",e.message) }
+            "{}"
+        }
+        "browsingContext.traverseHistory" => {
+            let delta = j_at(v,"delta").as_i64() ?? fail invalid_arg("Expected delta")
+            let (urls, at) = p.host.page_history(c.window)
+            if delta < -at.to_i64() || delta >= urls.len().to_i64() - at.to_i64() { fail wd_error("no such history entry", "No history entry") }
+            if delta != 0 { history_to(mut c,mut p,(at.to_i64() + delta).to_u64()) ?? fail wd_error("unknown error","Traversal failed") }
+            "{}"
+        }
+        "network.getData" => "{\"bytes\":${bidi_data(c,v)?}}"
+        "network.disownData" => { let _ = bidi_data(c,v)?; "{}" }
+        "browsingContext.navigate" | "browsingContext.reload" => {
+            let f = c.frame_of(j_str(v,"context")) ?? fail no_frame()
+            let url = if op == "browsingContext.navigate" { wd_string(v, "url")? } else if f == 0 && c.unreached != "" { c.unreached.clone() } else { c.frames[f].url.clone() }
+            if v.get_view("wait").is_some() && !(j_str(v, "wait") is "none" | "interactive" | "complete") { fail invalid_arg("Invalid readiness state") }
+            let inside = false
+            let inner = c.fresh_id()
+            c.emit_to(c.driver.session,"Driver.innerNavigation","{\"id\":\"$inner\"}")
+            if op == "browsingContext.reload" && f == 0 {
+                let _ = page_domain(mut c, mut p, 0, 0, "Page.reload", v) ?? fail invalid_arg("Cannot reload")
+            } else {
+                let reply = navigate(mut c, mut p, f, url, "", 0, 0) catch { e => fail invalid_arg(e.message) }
+                if reply is .Some(body) {
+                    let result = std.json.Value.parse(body) ?? .Null
+                    inside = !j_has(result,"loaderId") && !j_has(result,"errorText")
+                    if j_has(result,"errorText") { fail nav_error(j_str(result,"errorText")) }
+                }
+            }
+            // A move within the document has an identity too.
+            let nav = if inside { inner } else { pending_document(c,f) }
+            "{\"navigation\":\"$nav\",\"url\":${q(url)}}"
+        }
+        "browsingContext.locateNodes" => {
+            let f = c.frame_of(j_str(v,"context")) ?? fail no_frame()
+            let h = p.open_heap(c.frames[f].doc) ?? fail no_window()
+            let r = try bidi_locate(mut c, mut p.runtimes[h.ix], v)
+            p.close_heap(h)
+            match r { .Ok(text) => text.clone(), .Err(e) => fail wd_error(e.code, e.message) }
+        }
+        "browsingContext.captureScreenshot" | "browsingContext.print" => {
+            let opts = if op == "browsingContext.print" { wd_print(v)? } else { bidi_shot(c, mut p, v)? }
+            let data = control_image(mut c, mut p, op == "browsingContext.print", opts)?
+            "{\"data\":$data}"
+        }
+        "browsingContext.setViewport" => {
+            let size = j_at(v, "viewport")
+            let w = if v.get_view("viewport").is_none() { p.host.o.width.to_f64() } else { j_num(size, "width", c.config.width.to_f64()) }
+            let h = if v.get_view("viewport").is_none() { p.host.o.height.to_f64() } else { j_num(size, "height", c.config.height.to_f64()) }
+            let k = if v.get_view("devicePixelRatio").is_none() { p.host.o.scale.to_f64() } else { j_num(v, "devicePixelRatio", 1.0) }
+            if w < 1.0 || h < 1.0 || w > 16384.0 || h > 16384.0 || k <= 0.0 || k > 8.0 { fail invalid_arg("Invalid viewport") }
+            resize(mut c, mut p, w.to_f32(), h.to_f32(), k.to_f32())
+            "{}"
+        }
+        "script.getRealms" => {
+            let out: Vec<str> = []
+            for w in c.worlds {
+                if !w.live || c.frames[w.frame].worker != 0 || !(j_str(v, "type") is "" | "window") { continue }
+                let frame: view FrameRec = c.frames[w.frame]
+                let extra = if w.main { "" } else { ",\"sandbox\":${q(w.name)}" }
+                out.push("{\"type\":\"window\",\"realm\":\"${c.id}.${w.id}\",\"context\":\"${frame.id}\",\"origin\":${q(origin_of(frame.url))}$extra}")
+            }
+            "{\"realms\":[${std.text.join(out, ",")}]}"
+        }
+        "script.disown" => {
+            let list = j_at(v,"handles")
+            if !list.is_array() { fail invalid_arg("Expected handles") }
+            let handles = if list.len() == 0 { [] } else { bidi_list(v, "handles")? }
+            let world = script_world(c,j_at(v,"target"))?
+            for id in handles {
+                let n = object_number(id)
+                if c.objects.get_view(n) is .Some(r) && (world ?? std.u32.MAX) == r.ctx && (r.group is "bidi" | "console") && id == "${c.id}.${r.ctx}.$n" {
+                    if c.objects.remove(n) is .Some(obj) { p.unroot(obj.doc, obj.root) }
+                }
+            }
+            "{}"
+        }
+        "script.addPreloadScript" => {
+            let definition = j_at(v,"definition")
+            let script = wd_string(v,"script")?
+            let args = j_at(definition,"arguments")
+            let world = j_str(definition, "sandbox")
+            if world != "" && !c.world_names.contains(world) { c.world_names.push(world.clone()) }
+            let calls: Vec<str> = []
+            for i in 0..args.len() {
+                let .Some(x) = args.at_view(i) else { fail invalid_arg("Invalid arguments") }
+                if j_str(x, "type") != "channel" { fail invalid_arg("Expected channel") }
+                let name = channel_install(mut c, mut p, world)?
+                calls.push(channel_code(name, j_at(x,"value"))?)
+            }
+            let function = wd_string(definition, "functionDeclaration")?
+            c.next_preload += 1
+            let id = c.next_preload
+            let source = "($function\n)(${std.text.join(calls,",")})"
+            // A new tab's blank document runs it too: its heap has to be there first, or it would twice.
+            // A popup had it from its opener.
+            let fresh = j_bool(v,"fresh",false) && c.frames[0].url is "" | "about:blank" &&
+                !p.host.tools.preload.any({ x => x.inherit && x.window == c.window && x.source == source && x.world == world })
+            if fresh && p.open_heap(c.frames[0].doc) is .Some(h) { p.close_heap(h) }
+            c.preload.push(Preload { id, source: source.clone(), world: world.clone(), inherit: !j_has(definition,"contexts") })
+            sync_preload(c, mut p)
+            if fresh {
+                let ctx = if world == "" { main_world(c,0) } else { c.add_world(0,world,false) }
+                let _ = try run_in(mut c, mut p, 0, 0, Give { ctx, by_value: false, group: "" }, false, .Script { source, name: "" })
+            }
+            c.driver.installed.push(InstalledPreload { id: script.clone(), local: id })
+            "{\"script\":${q(script)}}"
+        }
+        "script.removePreloadScript" => {
+            let script = wd_string(v, "script")?
+            let at = c.driver.installed.find_index({ x => script == x.id }) ?? fail wd_error("no such script",script)
+            let local = c.driver.installed[at].local
+            let _ = try c.driver.installed.remove(at)
+            let index = c.preload.find_index({ x => x.id == local }) ?? fail wd_error("no such script", script)
+            let _ = try c.preload.remove(index)
+            sync_preload(c, mut p)
+            "{}"
+        }
+        _ => fail wd_error("unknown command", op)
+    }
+}

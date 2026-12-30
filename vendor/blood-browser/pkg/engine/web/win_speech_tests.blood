@@ -1,0 +1,23 @@
+namespace web
+
+test "speech without voices: the objects work and each utterance fails once" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "speechSynthesis===window.speechSynthesis && speechSynthesis.getVoices().length===0 && !speechSynthesis.speaking")? == js.TRUE
+    let _ = win_eval(mut rt, "var log=[], u=new SpeechSynthesisUtterance('hi'); u.onerror=e=>log.push(e.error, e.utterance===u, e instanceof SpeechSynthesisEvent); speechSynthesis.speak(u); log.push(speechSynthesis.speaking)")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "log.join()==='true,synthesis-failed,true,true' && !speechSynthesis.speaking")? == js.TRUE
+    let _ = win_eval(mut rt, "log=[]; speechSynthesis.speak(u); speechSynthesis.cancel(); log.push(speechSynthesis.speaking); speechSynthesis.pause(); log.push(speechSynthesis.paused); speechSynthesis.resume()")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "log.join()==='false,true,canceled,true,true'")? == js.TRUE
+    assert win_eval(mut rt, "u.volume=5; u.rate=99; u.pitch=-3; u.text=null; [u.volume,u.rate,u.pitch,u.text,u.lang].join()==='1,10,0,,'")? == js.TRUE
+}
+
+test "deleting a style property by name is allowed and changes nothing" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "'use strict'; var s=document.createElement('p').style; s.color='red'; [delete s.color, delete s.position, delete s['font-size'], s.color].join()==='true,true,true,red'")? == js.TRUE
+    assert win_eval(mut rt, "(()=>{'use strict'; try { delete s[0]; return false } catch (e) { return e instanceof TypeError }})()")? == js.TRUE
+}

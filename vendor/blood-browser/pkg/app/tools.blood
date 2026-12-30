@@ -1,0 +1,152 @@
+/// One catalogue and argument contract for tools, saved scripts and MCP.
+/// Space-separated field names; ! means required. No model-specific syntax.
+namespace app
+
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub fields: str
+    pub read: bool = false
+    pub destructive: bool = false
+    pub network: bool = false
+}
+
+pub fn browser_tools() -> Vec<Tool> {
+    let pick = "ref selector role name text frame"
+    let page = "offset limit frame"
+    [
+        Tool { name:"goto", description:"Open an absolute HTTP(S) URL in the current tab. Wait for load.", fields:"url!", network:true, destructive:true }
+        Tool { name:"search", description:"Navigate to web search results. The query goes to the configured search provider.", fields:"query!", network:true, destructive:true }
+        Tool { name:"markdown", description:"Read the rendered page or a CSS subtree as Markdown.", fields:"selector $page", read:true }
+        Tool { name:"html", description:"Read serialized live HTML, optionally scoped by CSS selector.", fields:"selector $page", read:true }
+        Tool { name:"screenshot", description:"Capture the visible viewport as a PNG image.", fields:"transparent", read:true }
+        Tool { name:"links", description:"List page links with resolved destinations.", fields:"selector $page", read:true }
+        Tool { name:"tree", description:"Inspect the rendered page, frames and shadow roots. Reuse short element refs until navigation.", fields:page.clone(), read:true }
+        Tool { name:"elements", description:"List interactive controls, accessible names and stable refs.", fields:page.clone(), read:true }
+        Tool { name:"forms", description:"Inspect forms and their controls without exposing field values.", fields:page.clone(), read:true }
+        Tool { name:"structured_data", description:"Read metadata and embedded structured data.", fields:page.clone(), read:true }
+        Tool { name:"find", description:"Find matching nodes by CSS, exact role and accessible name, or visible text.", fields:"$pick offset limit", read:true }
+        Tool { name:"click", description:"Click a unique element. May submit a form, download or change remote data.", fields:pick.clone(), network:true, destructive:true }
+        Tool { name:"hover", description:"Move the pointer over a unique element.", fields:pick.clone(), network:true }
+        Tool { name:"fill", description:"Replace a field with value, or pass secret as an allowed environment NAME, never a password.", fields:"$pick value secret", network:true, destructive:true }
+        Tool { name:"select", description:"Choose an option by its exact value in a select control.", fields:"$pick value!", network:true, destructive:true }
+        Tool { name:"check", description:"Set a checkbox or radio control. Defaults to checked.", fields:"$pick checked", network:true, destructive:true }
+        Tool { name:"press", description:"Press a key such as Enter or Tab, optionally focusing a target first.", fields:"$pick key!", network:true, destructive:true }
+        Tool { name:"scroll", description:"Scroll by x and y CSS pixels, down one viewport step by default.", fields:"x y", network:true }
+        Tool { name:"wait", description:"Wait for a selector, role, text or ref, or delay for ms. Use timeoutMs to bound the wait.", fields:"$pick ms", read:true }
+        Tool { name:"extract", description:"Apply a field schema: {title: 'h1', links: {selector:'a',attr:'href',all:true}}. Returns JSON data.", fields:"schema! selector $page", read:true }
+        Tool { name:"evaluate", description:"Evaluate page JavaScript and await its result as JSON. No host APIs. Code can change data.", fields:"expression! $page", network:true, destructive:true }
+        Tool { name:"cookies", description:"List cookie names and scopes without values, or clear this browser's cookies.", fields:"action offset limit", destructive:true }
+        Tool { name:"tabs", description:"List, open, switch or close tabs in this browser. Use tab IDs from list.", fields:"action tab offset limit", destructive:true }
+        Tool { name:"upload", description:"Attach supplied base64 bytes and a filename to a file input. Never reads a host path.", fields:"$pick filename! data!", network:true, destructive:true }
+    ]
+}
+
+priv fn tool_named(name: str) -> Option<Tool> {
+    for t in browser_tools() { if t.name == name { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn tool_type(key: str) -> str {
+    match key {
+        "limit" | "offset" | "timeoutMs" | "ms" | "frame" | "x" | "y" => "integer"
+        "checked" | "transparent" => "boolean"
+        "schema" => "object"
+        _ => "string"
+    }
+}
+
+priv fn tool_keys(t: Tool) -> Vec<str> {
+    let keys = "browser timeoutMs"
+    if t.fields != "" { keys.push(" "); keys.push(t.fields) }
+    keys.split(" ")
+}
+
+priv fn tool_detail(t: Tool, k: str) -> str {
+    match k {
+        "browser" => ",\"description\":\"Modern HTTP only: return the opaque browser handle from a previous call to continue it.\""
+        "transparent" => ",\"description\":\"Keep the default background transparent for this screenshot. Defaults to false.\""
+        "frame" => ",\"minimum\":0,\"description\":\"Frame number from tree; main frame is 0.\""
+        "timeoutMs" => ",\"minimum\":1,\"maximum\":60000"
+        "limit" => ",\"minimum\":1,\"maximum\":64000,\"description\":\"UTF-8 byte budget, default 8000.\""
+        "offset" => ",\"minimum\":0,\"description\":\"Continue at nextOffset from the previous result.\""
+        "ms" => ",\"minimum\":0,\"maximum\":60000"
+        "x" | "y" => ",\"minimum\":-1000000,\"maximum\":1000000"
+        "name" => ",\"description\":\"Exact accessible name, optionally with role.\""
+        "text" => ",\"description\":\"Visible text to locate, not the value to enter.\""
+        "ref" => ",\"description\":\"Short reference from tree or elements, e.g. e3.\""
+        "action" => if t.name == "tabs" { ",\"enum\":[\"list\",\"open\",\"switch\",\"close\"]" } else { ",\"enum\":[\"list\",\"clear\"]" }
+        _ => ""
+    }
+}
+
+pub fn Tool.schema(t: Tool) -> str { tool_shape(t,"") }
+
+/// The schema without one argument. The agent has a single browser, so its
+/// model is not told about handles.
+priv fn tool_shape(t: Tool, without: str) -> str {
+    let props: Vec<str> = []
+    let required: Vec<str> = []
+    for field in tool_keys(t) {
+        let k = field.replace("!","")
+        if k == without { continue }
+        if field.ends_with("!") { required.push(q(k)) }
+        props.push("\"$k\":{\"type\":\"${tool_type(k)}\"${tool_detail(t,k)}}")
+    }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(props,",")}},\"required\":[${std.text.join(required,",")}],\"additionalProperties\":false}"
+}
+
+priv fn tool_schema(t: Tool) -> str {
+    "{\"name\":${q(t.name)},\"description\":${q(t.description)},\"inputSchema\":${t.schema()},\"annotations\":{\"readOnlyHint\":${t.read},\"destructiveHint\":${t.destructive},\"idempotentHint\":${t.read},\"openWorldHint\":${t.network}}}"
+}
+
+priv fn tool_validate(t: Tool, args: std.json.Value) -> str {
+    if !args.is_object() { return "Expected an arguments object." }
+    let fields = tool_keys(t)
+    for f in fields {
+        let k = f.replace("!","")
+        if f.ends_with("!") && !j_has(args,k) { return "Missing required argument: $k." }
+    }
+    for k in j_keys(args) {
+        if k.ends_with("!") || !fields.contains(k) && !fields.contains("$k!") { return "Unknown argument. Check tools/list for the accepted fields." }
+        let x = j_at(args,k)
+        let ty = tool_type(k)
+        if ty == "integer" {
+            let n = x.as_i64() ?? return "Expected integer: $k."
+            if k is "x" | "y" {
+                if n < -1000000 || n > 1000000 { return "Scroll by at most 1000000 pixels." }
+            } else if n < 0 || (k is "limit" | "timeoutMs" && n == 0) || (k is "ms" | "timeoutMs" && n > 60000) || (k == "limit" && n > 64000) { return "Out of range: $k. See tools/list." }
+        } else if ty == "boolean" && x.as_bool().is_none() || ty == "object" && !x.is_object() || ty == "string" && x.as_str().is_none() { return "Expected $ty: $k." }
+    }
+    if j_has(args,"ref") {
+        for other in ["selector","text","role","name","frame"] {
+            if j_has(args,other) { return "Use a ref alone, or a locator without a ref." }
+        }
+    }
+    if j_has(args,"action") {
+        let a = j_str(args,"action")
+        if a != "list" && !(t.name == "tabs" && a is "open" | "switch" | "close") && !(t.name == "cookies" && a == "clear") { return "Unknown action. Start with list." }
+    }
+    ""
+}
+
+priv struct ToolPolicy {
+    enabled: bool = false
+    // Applies to the entire server, even when a caller opens new browsers.
+    rate: ToolRate = ToolRate {}
+    allow: Vec<str> = []
+    grants: Vec<(str,str)> = []
+    // Resolved only at stdio MCP startup. Keys are exact origin and name.
+    secret_values: Map<(str,str),str> = Map.new()
+    downloads: str = ""
+    search: str = "https://duckduckgo.com/?q="
+}
+
+priv struct ToolRate { start:u64 = 0, calls:u32 = 0 }
+
+priv fn tool_admit(mut r:ToolRate,now:u64) -> bool {
+    if now - r.start >= 1_000_000_000 { r.start = now; r.calls = 0 }
+    if r.calls >= 256 { return false }
+    r.calls += 1
+    true
+}

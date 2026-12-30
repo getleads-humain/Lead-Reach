@@ -1,0 +1,28 @@
+/// Mixed content: requests from an HTTPS page to an insecure HTTP origin must be refused
+/// before they reach the network, except when the destination is a trustworthy loopback URL.
+namespace web
+
+/// Loopback HTTP origins are potentially trustworthy and may be used by local test pages.
+pub fn trustworthy_http_host(host: str) -> bool {
+    let h = host.ascii_lower_str()
+    if h == "localhost" || h.ends_with(".localhost") || h == "[::1]" { return true }
+    if !h.starts_with("127.") { return false }
+    let parts = h.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        if p.is_empty() || p.len() > 3 { return false }
+        let n = std.num.parse_u64(p) ?? return false
+        if n > 255 { return false }
+    }
+    true
+}
+
+priv fn mixed_client(h: Host) -> view str {
+    frame_tree(h, creator_document(h, h.at, false)).url
+}
+
+/// Whether a form submission from `page` to `target` is mixed content.
+pub fn mixed_http(page: str, target: std.url.Url) -> bool {
+    if !page.starts_with("https:") || target.scheme != "http" { return false }
+    !trustworthy_http_host(target.host)
+}

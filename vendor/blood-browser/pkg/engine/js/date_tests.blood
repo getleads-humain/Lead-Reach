@@ -1,0 +1,58 @@
+namespace js.date
+
+test "Date clip boundaries and proleptic years" {
+    assert clip(-0.2).to_bits() == 0
+    assert clip(LIMIT + 1.0).is_nan()
+    assert iso_string(-1.0) == .Some("1969-12-31T23:59:59.999Z")
+    assert iso_string(-LIMIT) == .Some("-271821-04-20T00:00:00.000Z")
+    assert parse("+275760-09-13T00:00:00.000Z") == LIMIT
+    assert parse("-271821-04-20") == -LIMIT
+    assert parse("-000000-01-01T00:00Z").is_nan()
+    assert parse("2000-02-29T24:00:00.0001Z").is_nan()
+    assert parse("2000-02-29T24:00:00.000Z") == parse("2000-03")
+    assert parse("0000") == make_date(make_day(1.0, -12.0, 1.0), 0.0)
+    assert parts(-1).weekday == 3
+}
+
+test "Date legacy forms and named zones" {
+    let z = Zone {}
+    assert to_string(0.0, z) == "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)"
+    assert parse(to_string(0.0, z)) == 0.0
+    assert parse("Jan 1, 1970 12:00 AM GMT") == 0.0
+    assert parse("12/31/69 7:00 PM EST") == 0.0
+    assert parse("Wed, 31 Dec 1969 16:00:00 -0800") == 0.0
+    assert parse("2024-01-01T03:04:05.123456+05:30") == parse("2023-12-31T21:34:05.123Z")
+    assert parse("2020-01-01T03:04:05+24:00").is_nan()
+    assert parse("Jan 1 11:20:60") == parse("1960-01-01T11:20Z")
+    assert parse("2020-01-01 11:20:60").is_nan()
+    assert parse("13/30/2020").is_nan()
+    assert parse("not a date").is_nan()
+}
+
+test "TZif truncation, recurring DST, gap and fold" {
+    assert Zone.parse("UTC", b"TZif").is_none()
+    let b = std.bytes.Bytes.new()
+    for i in 0..2 {
+        b.push_str("TZif2")
+        for j in 0..31 { b.push_byte(0) }
+        b.push_u32_be(1)
+        b.push_u32_be(4)
+        b.push_u32_be(0)
+        b.push_u16_be(0)
+        b.push_str("UTC\0")
+    }
+    b.push_str("\nEST5EDT,M3.2.0,M11.1.0\n")
+    let z = Zone.parse("America/New_York", b) ?? Zone {}
+    assert parse_in("2024-03-10", z) == parse("2024-03-10")
+    assert parse_in("2024-03-10T02:30", z) == parse("2024-03-10T07:30Z")
+    assert parse_in("2024-03-10T03:30", z) == parse("2024-03-10T07:30Z")
+    assert parse_in("2024-11-03T01:30", z) == parse("2024-11-03T05:30Z")
+    assert time_string(parse("2024-07"), z) == "20:00:00 GMT-0400 (Eastern Daylight Time)"
+}
+
+test "time zones go by the names Chrome gives them" {
+    assert long_name("America/Jamaica", false) == "Eastern Standard Time" && long_name("Europe/Dublin", true) == "Irish Standard Time"
+    assert long_name("Australia/Lord_Howe", true) == "Lord Howe Daylight Time" && long_name("Asia/Kolkata", false) == "India Standard Time"
+    assert long_name("Etc/GMT+5", false) == "" && long_name("Nowhere", false) == ""
+    assert (Zone {}).label(0) == "Coordinated Universal Time"
+}

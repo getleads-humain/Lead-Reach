@@ -1,0 +1,32 @@
+namespace paint
+
+test "SVG shape transform origin uses the offset fill box for paint, hit testing and CTM" {
+    let pg = icon_page("fill:black",false)
+    let root = pg.t.boxes[3].node
+    let shape = element(mut pg.d,root,"rect",[("x","4"),("y","8"),("width","16"),("height","8"),
+        ("style","transform-box:fill-box"),("transform-origin","center"),("transform","rotate(90)")])
+    style_icon(mut pg)
+    let area = rect(0.0,0.0,48.0,32.0)
+    let m = svg_matrix(pg.d,pg.s,root,shape,area)
+    let center = m.apply(12.0,12.0)
+    assert (center.x-12.0).abs() < 0.001 && (center.y-12.0).abs() < 0.001
+    let db = fonts.FontDb.new()
+    let places = svg_places(pg.d,pg.s,mut db,root,area)
+    assert places.len() == 1
+    assert places[0].path.contains(12.0,6.0,.NonZero)
+    assert !places[0].path.contains(5.0,12.0,.NonZero)
+    let bm = shot(mut pg)
+    assert pixel(bm,12,6) == base.BLACK && pixel(bm,5,12) == base.WHITE
+}
+
+test "SVG percentage translation uses tight curve bounds, not control points or the default viewport" {
+    for (box,dx) in [("fill-box",15.0f32),("content-box",15.0),("view-box",24.0)] {
+        let pg = icon_page("",false)
+        let root = pg.t.boxes[3].node
+        let shape = element(mut pg.d,root,"path",[("d","M0 0 C40 0 40 20 0 20 Z"),
+            ("style","transform-box:$box;transform:translateX(50%)")])
+        style_icon(mut pg)
+        let m = svg_matrix(pg.d,pg.s,root,shape,rect(0.0,0.0,48.0,32.0))
+        assert (m.apply(0.0,0.0).x-dx).abs() < 0.001
+    }
+}

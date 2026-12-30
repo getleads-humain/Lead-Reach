@@ -1,0 +1,185 @@
+namespace js.regexp
+
+priv fn re(pattern: str, flags: str) -> Regex fails { Error } {
+    compile(std.utf16.utf8_to_utf16(pattern), flags)?
+}
+
+priv fn check_match(pattern: str, flags: str, text: str, expected: [i64]) fails { Error } {
+    let r = re(pattern, flags)?
+    let caps: Vec<i64> = []
+    let s = Scratch.new()
+    let units = std.utf16.utf8_to_utf16(text)
+    let want: Outcome = if expected.is_empty() { .NoMatch } else { .Match }
+    assert r.exec(units.view_of(), 0, mut caps, mut s, STEPS) == want
+    if want == .Match { assert caps.view_of().eq(expected) }
+    let bytes: Vec<u8> = []
+    for c in units {
+        if c > 255 { return }
+        bytes.push(c.to_u8())
+    }
+    assert r.exec(bytes.view_of(), 0, mut caps, mut s, STEPS) == want
+    if want == .Match { assert caps.view_of().eq(expected) }
+}
+
+test "regexp captures are cleared on repetition, restored on backtracking" {
+    check_match(r"(a(b)?)+", "", "aba", [0, 3, 2, 3, -1, -1])?
+    check_match(r"(?:(?<x>a)|(?<x>b))+ \k<x>", "d", "ab b", [0, 4, -1, -1, 1, 2])?
+    check_match(r"(a*){2,4}?", "", "aaa", [0, 3, 3, 3])?
+    check_match(r"(a?)*", "", "", [0, 0, -1, -1])?
+}
+
+test "regexp assertions match in their own direction, atomically" {
+    check_match(r"(?<=([ab]+)([bc]+))$", "", "abc", [3, 3, 0, 1, 1, 3])?
+    check_match(r"(?=(a+))a*b\1", "", "baabac", [2, 5, 2, 3])?
+    check_match(r"(?!(a))b\1", "", "b", [0, 1, -1, -1])?
+}
+
+test "regexp case closure, properties and string sets" {
+    check_match(r"(?i-s:k\w+)", "u", "KſA", [0, 3])?
+    check_match(r"(?i:k)", "", "K", [])?
+    check_match(r"[\p{Script_Extensions=Hira}--\p{sc=Hira}]", "v", "あー", [1, 2])?
+    check_match(r"\p{RGI_Emoji}+", "v", "a🇫🇷👩‍💻", [1, 10])?
+    check_match(r"[\q{abc|ab|}]c", "v", "abc", [0, 3])?
+}
+
+test "regexp Annex B and syntax errors" {
+    check_match(r"\400", "", " 0", [0, 2])?
+    check_match(r"[a-\d]", "", "-", [0, 1])?
+    assert (try re("[a-\\d]", "u")).is_err()
+    assert (try re("(?<x>a)(?<x>b)", "")).is_err()
+    assert (try re("a", "uv")).is_err()
+    assert (try re("a", "gg")).is_err()
+}
+
+test "regexp search starts on the pair, sticky does not scan" {
+    let r = re(".", "uy")?
+    let s = Scratch.new()
+    let caps: Vec<i64> = []
+    let text: [u16; 2] = [0xD800, 0xDC00]
+    assert r.exec(text, 1, mut caps, mut s, STEPS) == .Match
+    assert caps[0] == 0 && caps[1] == 2
+    assert r.exec(text, std.u64.MAX, mut caps, mut s, STEPS) == .NoMatch
+    let a = re("a", "y")?
+    assert a.exec(b"ba", 0, mut caps, mut s, STEPS) == .NoMatch
+}
+
+test "regexp budget catches backtracking and memoization rescues a regular pattern" {
+    let r = re(r"^(a|aa)+$", "")?
+    let s = Scratch.new()
+    let caps: Vec<i64> = []
+    let text = std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!")
+    assert r.exec(text, 0, mut caps, mut s, 100) == .Budget
+    assert r.exec(text, 0, mut caps, mut s, 10000) == .NoMatch
+}
+
+test "regexp lazy search missing its next byte still tries other alternatives" {
+    check_match(".*?ab|x", "", "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyx", [64, 65])?
+    check_match("[a-c]??ab?", "", "cda", [2, 3])?
+}
+
+test "regexp linear fallback shares suffixes, even deterministic and string choices" {
+    let a: Vec<u8> = Vec.filled(8000, 'a')
+    a.push('!')
+    let caps: Vec<i64> = []
+    let s = Scratch.new()
+    for pattern in [r"(?:aa)+$", r"(?:a+)+$", r"(?:a+?)+$", r"[\q{aa|aaa}]+$", r"^(?:a|aa){1,}(?:a?)*$"] {
+        let r = re(pattern, "v")?
+        assert r.exec(a.view_of(), 0, mut caps, mut s, 1_000_000) == .NoMatch
+    }
+    let b = re(r"^(a+)\1+$", "")?
+    assert b.exec(a.view_of(), 0, mut caps, mut s, 100000) == .Budget
+}
+
+test "regexp bounded lazy retries with a later start can reach further" {
+    let a: Vec<u8> = Vec.filled(4096, 'a')
+    a.push('!')
+    let r = re("a{0,3}?a!", "")?
+    let s = Scratch.new()
+    let caps: Vec<i64> = []
+    assert r.exec(a.view_of(), 0, mut caps, mut s, STEPS) == .Match
+    assert caps[0] == 4092 && caps[1] == 4097
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_match(r: Regex, text: [u8], mut caps: Vec<i64>, mut s: Scratch) -> Outcome {
+    r.exec(text, 0, mut caps, mut s, STEPS)
+}
+
+test "regexp warmed scans need no allocation, including memo fallback" {
+    let a: Vec<u8> = Vec.filled(500, 'a')
+    a.push('!')
+    let caps: Vec<i64> = []
+    let s = Scratch.new()
+    for pattern in [r"(?:a+)+$", r"(?<=a)(?<word>[a-z]+)!", r"(a+)(a*)\1"] {
+        let r = re(pattern, "")?
+        let expected = r.exec(a.view_of(), 0, mut caps, mut s, STEPS)
+        assert warm_match(r, a, mut caps, mut s) == expected
+    }
+}
+
+test "regexp names, modifiers and v folding follow the grammar, not engine quirks" {
+    assert (try re("(?<n>(?<n>a)|b)", "")).is_err()
+    let named = re("(?<n>a)|(?<n>b)", "")?
+    assert named.group_count == 2 && named.group_names.len() == 2
+    assert named.group_names[0].name == "n" && named.group_names[1].group == 2
+    check_match(r"(?i:^)\w", "u", "ſ", [])?
+    check_match(r"[\q{a}]", "iv", "A", [0, 1])?
+    check_match(r"\B", "u", "a😃", [3, 3])?
+}
+
+test "regexp rejects excessive nesting before exhausting the native stack" {
+    let p: Vec<u16> = Vec.filled(4096, '(')
+    assert (try compile(p, "")).is_err()
+    let q: Vec<u16> = Vec.filled(4096, '[')
+    assert (try compile(q, "v")).is_err()
+}
+
+test "regexp literal fast path respects sticky offsets and elided groups" {
+    check_match("(a){0}b", "", "ab", [1, 2, -1, -1])?
+    check_match("(?<skip>x){0}ab", "", "zzab", [2, 4, -1, -1])?
+    check_match("abc", "y", "xabc", [])?
+    check_match("abc", "y", "ab", [])?
+    check_match("😃", "u", "😃", [0, 2])?
+}
+
+test "case closure equals canonical preimage for mixed and already closed sets" {
+    for unicode in [true, false] {
+        let m = load_case_map(unicode)
+        for pattern in 0..6 {
+            let s: Vec<u32> = match pattern {
+                0 => [0, END]
+                1 => [9, 14, 32, 33, 160, 161, 0x2028, 0x202A]
+                2 => [65, 91, 0x17F, 0x180, 0x3C2, 0x3C3]
+                3 => [0, 0x212A, 0x212B, END]
+                4 => [0x10400, 0x10428]
+                _ => [0xB5, 0xB6, 0x3A3, 0x3A4, 0x1E9E, 0x1E9F]
+            }
+            let c = canon_set(m, s)
+            let result = case_closure(m, s.clone())
+            for i in 0..m.from.len() {
+                assert set_has(result, m.from[i]) == set_has(c, m.to[i])
+                assert set_has(result, m.to[i]) == set_has(c, canon(m.from, m.to, m.to[i]))
+            }
+            assert case_closure(m, result.clone()).view_of().eq(result)
+        }
+    }
+}
+
+test "regexp Unicode buffer assertions ignore multiline and consume no characters" {
+    for flags in ["um", "vm"] {
+        check_match(r"\Ax\z", flags, "x", [0, 1])?
+        check_match(r"\Ax", flags, "\nx", [])?
+        check_match(r"x\z", flags, "x\n", [])?
+        check_match(r"\Z", flags, "", [0, 0])?
+        check_match(r"\Z", flags, "x\r\n", [1, 1])?
+        check_match(r"\Z", flags, "x\n\n", [2, 2])?
+        check_match(r"x\r\Z\n", flags, "x\r\n", [0, 3])?
+        check_match(r"(?<=x\Z).", flags, "x\n", [])?
+        check_match(r"(?<=x\Z)\s", flags, "x\n", [1, 2])?
+        check_match(r"x\Z", flags, "x\ny", [])?
+        check_match(r"\Z|\z", flags, "😀\u{2028}", [2, 2])?
+        assert (try re(r"[\A]", flags)).is_err()
+        assert (try re(r"\Z?", flags)).is_err()
+    }
+    check_match(r"\A\z\Z", "", "AzZ", [0, 3])?
+}

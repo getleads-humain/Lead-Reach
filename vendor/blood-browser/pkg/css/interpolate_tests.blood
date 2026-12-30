@@ -1,0 +1,89 @@
+namespace css
+
+priv fn between(name: str, a: str, b: str, t: f64) -> str {
+    let p = prop_find(name)
+    let units = Units { media: Media {}, rem: 16.0, em: 16.0, lh: 20.0 }
+    let x = normalized(parse_value(p, a) ?? Val.Kw(0), units)
+    let y = normalized(parse_value(p, b) ?? Val.Kw(0), units)
+    if interpolate(p, x, y, t) is .Some(v) { val_text(v) } else { "discrete" }
+}
+test "easing: names, curves, steps and linear() with their text" {
+    let e = Easing.parse("ease") ?? Easing.Linear
+    assert (e.at(0.5, false) - 0.8024033877399112).abs() < 1.0e-6
+    assert e.at(0.0, false) == 0.0 && e.at(1.0, false) == 1.0
+    let s = Easing.parse("steps(4, jump-both)") ?? Easing.Linear
+    assert s.at(0.0, false) == 0.2 && s.at(1.0, false) == 1.0 && s.at(0.0, true) == 0.0
+    assert s.text() == "steps(4, jump-both)"
+    let p = Easing.parse("linear(0, 0.5 25% 75%, 1)") ?? Easing.Linear
+    assert p.at(0.5, false) == 0.5 && p.at(0.125, false) == 0.25 && p.at(2.0, false) > 1.0
+    assert (Easing.parse("cubic-bezier(0.1,.2, 1 ,1)") ?? Easing.Linear).text() == "cubic-bezier(0.1, 0.2, 1, 1)"
+    assert Easing.parse("cubic-bezier(2,0,0,0)") is .None && Easing.parse("steps(0)") is .None && Easing.parse("steps(1, jump-none)") is .None
+}
+test "interpolation: lengths, colours, transforms, shadows and filters" {
+    assert between("width", "10px", "20px", 0.5) == "15px"
+    assert between("width", "10px", "50%", 0.5) == "calc(25% + 5px)"
+    assert between("width", "auto", "50%", 0.5) == "discrete"
+    assert between("width", "0px", "10px", -1.0) == "0px"
+    assert between("color", "red", "blue", 0.5) == "rgb(128, 0, 128)"
+    assert between("background-color", "transparent", "red", 0.5) == "rgba(255, 0, 0, 0.5)"
+    assert between("z-index", "1", "4", 0.5) == "3"
+    assert between("transform", "none", "translateX(10px) rotate(90deg)", 0.5) == "translateX(5px) rotate(45deg)"
+    assert between("transform", "translate(10px)", "translateY(20px)", 0.5) == "translate(5px, 10px)"
+    assert between("transform", "scale(2)", "translate(10px, 0px)", 0.5).starts_with("matrix(1.5, 0, 0, 1.5, 5, 0)")
+    assert between("transform", "scale3d(80%, 60%, 1)", "none", 0.5) == between("transform", "scale3d(0.8, 0.6, 1)", "none", 0.5)
+    assert between("transform", "scale3d(80%, 60%, 50%)", "none", 0.5) == "scale3d(0.9, 0.8, 0.75)"
+    assert between("transform", "scaleZ(50%)", "scaleZ(1)", 0.5) == "scaleZ(0.75)"
+    assert between("transform", "scaleX(0%)", "scaleX(1)", 0.5) == "scaleX(0.5)"
+    assert between("transform", "scale3d(1, 1, 50%)", "scale3d(2, 1, calc(min(75%, 100%)))", 0.5).starts_with("scale3d(1.5, 1, ")
+    assert between("box-shadow", "none", "10px 10px 4px red", 0.5) == "rgba(255, 0, 0, 0.5) 5px 5px 2px"
+    assert between("filter", "none", "blur(4px) opacity(0)", 0.5) == "blur(2px) opacity(0.5)"
+    assert between("visibility", "hidden", "visible", 0.1) == "visible"
+    assert between("scale", "none", "3", 0.5) == "2"
+    let p = prop.TRANSFORM
+    let x = parse_value(p, "translate(1px, 2px)") ?? Val.Kw(0)
+    let y = parse_value(p, "translate(3px, 4px)") ?? Val.Kw(0)
+    assert val_text(compose(p, x, y, true)) == "translate(4px, 6px)"
+    assert val_text(compose(p, x, y, false)) == "translate(1px, 2px) translate(3px, 4px)"
+}
+
+test "shorthands with several layers have real values for what a layer leaves out" {
+    let d = Decls.parse("transition: width 1s, height 2s linear; animation: a 1s, b 2s 3s")
+    assert d.get("transition-timing-function") == "ease, linear"
+    assert d.get("animation-delay") == "0s, 3s"
+    assert d.get("animation-timeline") == "auto, auto"
+    let b = parse_declarations("transition: width 1s, height 2s linear")
+    let seen = false
+    for f in b.declarations[0].fields {
+        if f.id == prop.TRANSITION_TIMING_FUNCTION { seen = val_text(f.v) == "ease, linear" }
+    }
+    assert seen
+}
+
+test "transition filtering respects inherited currentColor and widths hidden by border style" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    let a = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("span { border-width:4px; background:currentColor; transition:all 2s }","")])
+    let one = e.style_all(mut d)
+    let same = e.style_all(mut d)
+    assert changed_props(one,one.of_node[a.ix],same,same.of_node[a.ix]).is_empty()
+    d.set_attr(a,base.atom.STYLE,"border-style:solid")
+    let two = e.style_all(mut d)
+    assert changed_props(one,one.of_node[a.ix],two,two.of_node[a.ix]).contains(prop.BORDER_TOP_WIDTH)
+    d.set_attr(h,base.atom.STYLE,"color:red")
+    let three = e.style_all(mut d)
+    let diff = changed_props(two,two.of_node[a.ix],three,three.of_node[a.ix])
+    assert diff.contains(prop.BACKGROUND_COLOR) && diff.contains(prop.BORDER_TOP_COLOR)
+}
+
+priv fn read(s: str) -> Val { parse_value(prop_find("transform"), s) ?? Val.Kw(0) }
+test "a scale in percent is the same value as one in numbers, so nothing starts between them" {
+    assert same_value(read("scaleZ(50%)"), read("scaleZ(0.5)")) && same_value(read("scale3d(50%, 1, 200%)"), read("scale3d(0.5, 100%, 2)"))
+    assert !same_value(read("scaleX(100%)"), read("scaleX(1.000004)")) && !same_value(read("scaleX(50%)"), read("scaleY(50%)"))
+    assert same_value(read("scaleZ(50%) scale(50%)"), read("scaleZ(0.5) scale(0.5)"))
+    assert !same_value(read("rotate(10000000deg) scaleX(50%)"), read("rotate(10000040deg) scaleX(0.5)"))
+    assert !same_value(read("scaleX(50%)"), read("none")) && !same_value(read("translateX(50%)"), read("translateX(0.5px)"))
+}

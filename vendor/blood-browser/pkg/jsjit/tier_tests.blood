@@ -1,0 +1,87 @@
+namespace jsjit
+
+test "compile and run a checked integer reduction, resume or refuse" {
+    provide { Native, std.tasks.PoolTasks } {
+        if enabled() {
+            let (ok, stats) = with_worker({ move p =>
+                defer p.close()
+                let t = Ticket {}
+                let data = Vec.filled<u64>(WORDS.to_u64(), 0)
+                data[1] = 1
+                let ops: [u32; 1] = [1 << 16]
+                if execute(p, mut t, ops, 0, mut data, 100) {
+                    if data[0] != 5050 { return false }
+                    data[0] = 2147483647
+                    !execute(p, mut t, ops, 0, mut data, 1)
+                    && data[0] == 2147483647
+                } else { true }
+            })
+            assert ok
+            assert stats.refused == 1 || (stats.pages == 1 && stats.iterations == 100 && stats.exits == 1)
+        }
+    }
+}
+
+test "automatic is a host decision, and overrides cannot force a narrow pool" {
+    assert selected("", 4, 4)
+    assert selected("1", 3, 3)
+    assert selected("trace", 2, 2)
+    assert !selected("0", 8, 2)
+    assert !selected("unknown", 8, 2)
+    assert !selected("trace", 1, 1)
+    assert !selected("1", 3, 4)
+    assert !selected("", 2, 3)
+}
+
+test "a full generation retires before another document can reuse a slot" {
+    provide { Native, std.tasks.PoolTasks } {
+        if enabled() {
+            let (ok, stats) = with_worker({ move p =>
+                let data = Vec.filled<u64>(WORDS.to_u64(), 0)
+                let old = Ticket {}
+                let add: [u32; 1] = [1 << 16]
+                let sub: [u32; 1] = [1 | (1 << 16)]
+                let good = true
+                for i in 0u32..MAX_PAGES {
+                    let t = Ticket {}
+                    data[0] = 0
+                    data[1] = 1
+                    if !execute(p, mut t, add, 0, mut data, 3) || data[0] != 6 { good = false }
+                    if i == 0 { old = t }
+                }
+                let refused = Ticket {}
+                if execute(p, mut refused, add, 0, mut data, 3) { good = false }
+                let fresh = Port.renew(move p)
+                defer fresh.close()
+                if old.ready(fresh) || refused.current(fresh) { good = false }
+                let other = Ticket {}
+                data[0] = 11
+                data[1] = 1
+                if !execute(fresh, mut other, sub, 0, mut data, 3) || data[0] != 5 { good = false }
+                // Restored code must rebuild, not call slot one's subtraction.
+                data[1] = 1
+                good && execute(fresh, mut old, add, 0, mut data, 3) && data[0] == 11
+            })
+            assert ok && stats.refused == 1 && stats.pages == 2 && stats.published == 66
+        }
+    }
+}
+
+test "a null compiler result is a normal refusal through the host FFI" {
+    provide { Native, std.tasks.PoolTasks } {
+        if enabled() {
+            let (ok, stats) = with_worker({ move p =>
+                defer p.close()
+                let data = Vec.filled<u64>(WORDS.to_u64(), 0)
+                data[0] = 71
+                let t = Ticket.new()
+                // Rejected by the real C validator after the platform
+                // probe passed. The same NULL signals a late OS denial.
+                let invalid: [u32; 1] = [255]
+                !execute(p, mut t, invalid, 0, mut data, 1) &&
+                    !t.ready(p) && data[0] == 71
+            })
+            assert ok && stats.refused == 1 && stats.pages == 0 && stats.batches == 0
+        }
+    }
+}

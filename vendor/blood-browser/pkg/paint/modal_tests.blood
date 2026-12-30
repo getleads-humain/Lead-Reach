@@ -1,0 +1,31 @@
+namespace paint
+
+test "modal and backdrop paint above a later positioned cover and outside a clipping ancestor" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let p = d.create_element("main")
+    let modal = d.create_element("dialog")
+    let cover = d.create_element("div")
+    d.append(d.root,h)
+    d.append(h,p)
+    d.append(p,modal)
+    d.append(h,cover)
+    d.set_attr(modal,base.atom.OPEN,"")
+    d.nodes[modal.ix].flags |= dom.F_MODAL
+    d.top_layer.insert(modal.ix,d.version)
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media {width:160.0,height:120.0})
+    e.set_sheets([css.parse_sheet("""
+    main {transform:translateX(10px);overflow:hidden;width:1px;height:1px}
+    div {position:fixed;inset:0;background:red;z-index:2147483647}
+    dialog {width:40px;height:20px;border:0;padding:0;background:lime}
+    dialog::backdrop {background:blue}
+    ""","")])
+    let st = e.style_all(mut d)
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:160.0,h:120.0 } })
+    let r = tree.page_rect(tree.of_node[modal.ix])
+    assert r.x == 60.0 && r.y == 50.0
+    let bm = render(tree,d,st,mut db,Images.new(),Options {clip:rect(0.0,0.0,160.0,120.0)})
+    assert pixel(bm,61,51) == rgb(0,255,0)
+    assert pixel(bm,59,49) == rgb(0,0,255)
+}

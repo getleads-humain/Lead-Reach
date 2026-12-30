@@ -1,0 +1,11 @@
+namespace app
+
+test "fixed font is an explicit per-job preference on both interfaces" {
+    provide { std.sys.Host } {
+        let defaults = parse_batch(.Screenshot, ["screenshot","example.test"])?
+        assert page_options(defaults.job).fixed_font.is_empty()
+        let picked = parse_batch(.Screenshot, ["screenshot","--fixed-font","Fix Mono","example.test"])?
+        assert page_options(Job.decode(picked.job.encode())?).fixed_font == "Fix Mono"
+        assert read_request(.Screenshot,"","url=example.test&fixed_font=Preferred")?.job.fixed_font == "Preferred"
+    }
+}

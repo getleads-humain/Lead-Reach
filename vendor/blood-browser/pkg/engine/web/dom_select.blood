@@ -1,0 +1,173 @@
+/// `Selection`: one per page, over one live range and a direction.
+namespace web
+
+pub struct SelectionState { range: Handle = NO_HANDLE, root: Option<js.Root> = .None, backwards: bool = false, directed: bool = false, queued: bool = false, moves: u64 = 0 }
+pub struct Selection {}
+
+pub fn Document_get_selection(mut rt: js.Runtime, this: base.NodeId) -> js.Value { if this == dom.PAGE { the_selection(mut rt) } else { js.NULL } }
+/// Chrome has it on shadow roots, and editors ask there first. There is one selection.
+pub fn ShadowRoot_get_selection(mut rt: js.Runtime, this: base.NodeId) -> js.Value { let _ = this; the_selection(mut rt) }
+pub fn Window_get_selection(mut rt: js.Runtime) -> js.Value { the_selection(mut rt) }
+
+priv fn the_selection(mut rt: js.Runtime) -> js.Value {
+    if rt.host.dom.selection_object is .Some(r) { return rt.rooted(r) }
+    let h = add_selection(mut rt, Selection {})
+    let v = wrap_selection(mut rt, h)
+    let r = rt.root(v)
+    rt.host.dom.selection_object = .Some(r)
+    v
+}
+
+/// Select `h`, or nothing.
+priv fn set_selection(mut rt: js.Runtime, h: Handle, backwards: bool) {
+    if rt.host.dom.selection.root is .Some(r) { rt.unroot(r) }
+    rt.host.dom.selection.root = .None
+    rt.host.dom.selection.range = h
+    rt.host.dom.selection.backwards = backwards
+    if h.is_some() {
+        let v = wrap_abstract_range(mut rt, h)
+        let r = rt.root(v)
+        rt.host.dom.selection.root = .Some(r)
+    }
+    selection_changed(mut rt)
+}
+
+priv fn selection_range_changed(mut rt: js.Runtime, h: Handle) { if rt.host.dom.selection.range == h { selection_changed(mut rt) } }
+
+/// `selectionchange` comes in a task of its own, once for several changes.
+priv fn selection_changed(mut rt: js.Runtime) {
+    // Count Selection and Range API calls even when the event is already
+    // queued. Live ranges following DOM mutations do not pass through here.
+    rt.host.dom.selection.moves += 1
+    if rt.host.dom.selection.queued { return }
+    rt.host.dom.selection.queued = true
+    let m = dom_module(mut rt)
+    let f = rt.new_native(m, JOB_SELECTION, "", 0)
+    run_later(mut rt, f)
+}
+priv fn fire_selection_change(mut rt: js.Runtime) {
+    rt.host.dom.selection.queued = false
+    let _ = fire_event(mut rt, node_target(rt.host.doc, dom.PAGE), "selectionchange", false, false, false)
+}
+
+/// The selected range, unless there is none or its document isn't the page's.
+priv fn selected(rt: js.Runtime) -> Handle {
+    let h = rt.host.dom.selection.range
+    if h.is_none() { return h }
+    if rt.host.doc.root_of(range_at(rt, h).start.node) == dom.PAGE { h } else { NO_HANDLE }
+}
+priv fn ends(rt: js.Runtime, anchor: bool) -> Bound {
+    let h = selected(rt)
+    if h.is_none() { return Bound {} }
+    if anchor != rt.host.dom.selection.backwards { range_at(rt, h).start } else { range_at(rt, h).end }
+}
+pub fn Selection_anchor_node(rt: js.Runtime, this: Handle) -> base.NodeId { ends(rt, true).node }
+pub fn Selection_anchor_offset(rt: js.Runtime, this: Handle) -> u32 { ends(rt, true).at }
+pub fn Selection_focus_node(rt: js.Runtime, this: Handle) -> base.NodeId { ends(rt, false).node }
+pub fn Selection_focus_offset(rt: js.Runtime, this: Handle) -> u32 { ends(rt, false).at }
+pub fn Selection_is_collapsed(rt: js.Runtime, this: Handle) -> bool { ends(rt, true) == ends(rt, false) }
+pub fn Selection_range_count(rt: js.Runtime, this: Handle) -> u32 { if selected(rt).is_some() { 1 } else { 0 } }
+pub fn Selection_type(rt: js.Runtime, this: Handle) -> str { if selected(rt).is_none() { "None" } else if Selection_is_collapsed(rt, this) { "Caret" } else { "Range" } }
+pub fn Selection_direction(rt: js.Runtime, this: Handle) -> str {
+    if selected(rt).is_none() || Selection_is_collapsed(rt, this) { "none" } else if rt.host.dom.selection.backwards { "backward" } else { "forward" }
+}
+
+priv fn bad_index(mut rt: js.Runtime, i: u32) -> js.Throw { dom_error(mut rt, "IndexSizeError", "$i is not a valid index.") }
+pub fn Selection_get_range_at(mut rt: js.Runtime, this: Handle, i: u32) -> Handle fails { js.Throw } {
+    let h = selected(rt)
+    if i != 0 || h.is_none() { fail bad_index(mut rt, i) }
+    h
+}
+pub fn Selection_add_range(mut rt: js.Runtime, this: Handle, r: Handle) {
+    if rt.host.doc.root_of(range_at(rt, r).start.node) != dom.PAGE || selected(rt).is_some() { return }
+    set_selection(mut rt, r, false)
+}
+pub fn Selection_remove_range(mut rt: js.Runtime, this: Handle, r: Handle) fails { js.Throw } {
+    if rt.host.dom.selection.range != r { fail dom_error(mut rt, "NotFoundError", "The range isn't selected") }
+    set_selection(mut rt, NO_HANDLE, false)
+}
+pub fn Selection_remove_all_ranges(mut rt: js.Runtime, this: Handle) { if rt.host.dom.selection.range.is_some() { set_selection(mut rt, NO_HANDLE, false) } }
+pub fn Selection_empty(mut rt: js.Runtime, this: Handle) { Selection_remove_all_ranges(mut rt, this) }
+pub fn Selection_get_composed_ranges(mut rt: js.Runtime, this: Handle, options: GetComposedRangesOptions) -> Vec<Handle> {
+    let h = selected(rt)
+    if h.is_none() { return [] }
+    let r = range_at(rt, h).clone()
+    let made = add_abstract_range(mut rt, AbstractRange { start: r.start, end: r.end })
+    rt.host.slots.abstract_range.cls[made.ix] = CLS_STATIC_RANGE
+    [made]
+}
+
+/// Select from `a` to `f`, whichever comes first.
+priv fn select_between(mut rt: js.Runtime, a: Bound, f: Bound) {
+    let back = rt.host.doc.root_of(a.node) == rt.host.doc.root_of(f.node) && compare_bounds(rt.host.doc, f, a) < 0
+    let r = if back { new_range(mut rt, f, a) } else { new_range(mut rt, a, f) }
+    set_selection(mut rt, r, back)
+}
+
+pub fn Selection_collapse(mut rt: js.Runtime, this: Handle, n: base.NodeId, at: u32) fails { js.Throw } {
+    if n.is_none() { return Selection_remove_all_ranges(mut rt, this) }
+    check_bound(mut rt, n, at)?
+    if rt.host.doc.root_of(n) != dom.PAGE { return }
+    select_between(mut rt, Bound { node: n, at }, Bound { node: n, at })
+}
+pub fn Selection_set_position(mut rt: js.Runtime, this: Handle, n: base.NodeId, at: u32) fails { js.Throw } { Selection_collapse(mut rt, this, n, at)? }
+
+priv fn collapse_to(mut rt: js.Runtime, start: bool) fails { js.Throw } {
+    let h = selected(rt)
+    if h.is_none() { fail dom_error(mut rt, "InvalidStateError", "Nothing is selected") }
+    let b = if start { range_at(rt, h).start } else { range_at(rt, h).end }
+    select_between(mut rt, b, b)
+}
+pub fn Selection_collapse_to_start(mut rt: js.Runtime, this: Handle) fails { js.Throw } { collapse_to(mut rt, true)? }
+pub fn Selection_collapse_to_end(mut rt: js.Runtime, this: Handle) fails { js.Throw } { collapse_to(mut rt, false)? }
+
+pub fn Selection_extend(mut rt: js.Runtime, this: Handle, n: base.NodeId, at: u32) fails { js.Throw } {
+    if rt.host.doc.root_of(n) != dom.PAGE { return }
+    if selected(rt).is_none() { fail dom_error(mut rt, "InvalidStateError", "Nothing is selected") }
+    check_bound(mut rt, n, at)?
+    let a = ends(rt, true)
+    select_between(mut rt, a, Bound { node: n, at })
+}
+pub fn Selection_set_base_and_extent(mut rt: js.Runtime, this: Handle, a: base.NodeId, i: u32, f: base.NodeId, j: u32) fails { js.Throw } {
+    check_bound(mut rt, a, i)?
+    check_bound(mut rt, f, j)?
+    if rt.host.doc.root_of(a) != dom.PAGE || rt.host.doc.root_of(f) != dom.PAGE { return }
+    select_between(mut rt, Bound { node: a, at: i }, Bound { node: f, at: j })
+}
+pub fn Selection_select_all_children(mut rt: js.Runtime, this: Handle, n: base.NodeId) fails { js.Throw } {
+    check_bound(mut rt, n, 0)?
+    if rt.host.doc.root_of(n) != dom.PAGE { return }
+    select_between(mut rt, Bound { node: n }, Bound { node: n, at: rt.host.doc.child_count(n) })
+}
+pub fn Selection_delete_from_document(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    let h = selected(rt)
+    if h.is_some() { Range_delete_contents(mut rt, h)? }
+}
+pub fn Selection_contains_node(rt: js.Runtime, this: Handle, n: base.NodeId, partly: bool) -> bool {
+    let h = selected(rt)
+    if h.is_none() || rt.host.doc.root_of(n) != dom.PAGE { return false }
+    if n == dom.PAGE { return false }
+    if partly { return Range_intersects_node(rt, h, n) }
+    let p = rt.host.doc.nodes[n.ix].parent
+    let i = rt.host.doc.index_of(n)
+    let r = range_at(rt, h)
+    compare_bounds(rt.host.doc, r.start, Bound { node: p, at: i }) <= 0 && compare_bounds(rt.host.doc, r.end, Bound { node: p, at: i + 1 }) >= 0
+}
+pub fn Selection_to_string(rt: js.Runtime, this: Handle) -> str {
+    // In a text control that has the focus, it's what is selected there.
+    let n = input_focused(rt.host)
+    if n.is_some() && html_tag(rt.host.doc, n) is "input" | "textarea" {
+        if rt.host.html_api.fields.get_view(html_key(rt.host, n)) is .Some(i) {
+            let f: view FieldState = rt.host.html_api.data[i.to_owned()]
+            if f.start != f.end {
+                let text = units_slice(edit_value(rt, n), f.start, f.end)
+                if input_type(rt.host.doc, n) != "password" { return text }
+                let dots = ""
+                for _c in text.chars() { dots.push("•") }
+                return dots
+            }
+        }
+    }
+    let h = selected(rt)
+    if h.is_none() { "" } else { range_text(rt.host.doc, range_at(rt, h)) }
+}

@@ -1,0 +1,73 @@
+namespace css
+
+@overflow(wrap)
+priv fn rand_css(mut x: u64) -> u64 {
+    x = x * 6364136223846793005 + 1442695040888963407
+    x >> 32
+}
+
+test "CSS fuzz tokens, nesting, malformed and dynamic values cannot trap" (seed: u64) {
+    let chunks: Vec<str> = ["\n", " ", "\\", "\\00 ", "\r", "😃", "\u{0}", "#fff", "#", "@", "(", ")", "[", "]", "{", "}", "1e999", "0", "é", "a", "1em", ",", "50%", "/", ":", "::", ".", "!", ">", "red", "calc(", "min(", "round(", "oklab(", "rgb(", "color-mix(in srgb,", "linear-gradient(", "attr(id,", "var(--x,", ":has(", ":nth-child(", ";", "/*", "*/", "\"", "'", "url(", "--x", "initial", "auto", "!important"]
+    let state = seed
+    let x = ""
+    let len = rand_css(mut state) % 70
+    for i in 0..len { x.push(chunks[rand_css(mut state) % chunks.len()]) }
+    let p = PROP_NAMES[1 + rand_css(mut state) % (N_PROPS.to_u64() - 1)]
+    let s = tokenize(x)
+    for i in 0..end_of(s) {
+        let _ = tok_text(s, i)
+        let _ = span_text(s, i, i + 1)
+    }
+    let d = dom.Document.new()
+    let root = d.root
+    let n = d.create_element("div")
+    d.append(root, n)
+    if (try parse_selector(x)).ok() is .Some(list) { let _ = query(d, root, list, false) }
+    let _ = media_matches(Media {}, x)
+    let e = Engine.new(Media {})
+    let source = "div { --x: var(--x); $p: $x"
+    let _ = Decls.parse("$p:$x").serialize()
+    e.set_sheets([parse_sheet(x, ""), parse_sheet(source, "")])
+    let st = e.style_all(mut d)
+    let _ = computed_text(st, n, .None, p)
+    assert st.of_node[n.ix] < st.pool.len()
+}
+
+test "every longhand initial and global reset, every shorthand through invalid substitution" {
+    let d = dom.Document.new()
+    let root = d.root
+    let n = d.create_element("span")
+    d.append(root, n)
+    let e = Engine.new(Media {})
+    let src = "span { all:initial;"
+    for p in 1..N_LONG {
+        src.push(PROP_NAMES[p])
+        src.push(":")
+        src.push(PROP_INITIAL[p])
+        src.push(";")
+    }
+    for p in N_LOGICAL_END..N_PROPS {
+        src.push(PROP_NAMES[p])
+        src.push(":var(--missing);")
+    }
+    src.push("}")
+    e.set_sheets([parse_sheet(src, "")])
+    let st = e.style_all(mut d)
+    for p in 1..N_PROPS { let _ = computed_text(st, n, .None, PROP_NAMES[p]) }
+    assert st.pool[st.of_node[n.ix]].display is .Block
+}
+
+test "generic component lists can contain malformed color functions" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    let e = Engine.new(Media {})
+    for raw in ["oklab(", "rgb(0)", "color(from)", "color-mix()", "light-dark()", "contrast-color()", "color(from red srgb)"] {
+        e.set_sheets([parse_sheet("div { border-shape: $raw","")])
+        let st = e.style_all(mut d)
+        assert st.of_node[h.ix] < st.pool.len()
+    }
+    for k in [kw.OKLAB,kw.RGB,kw.COLOR,kw.COLOR_MIX,kw.LIGHT_DARK,kw.CONTRAST_COLOR] {
+        assert try_paint(Val.Fn { name:k, args:[] },ColorCtx {}).is_none()
+    }
+}

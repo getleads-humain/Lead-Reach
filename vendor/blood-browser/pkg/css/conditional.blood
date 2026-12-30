@@ -1,0 +1,156 @@
+namespace css
+
+/// Descriptors are separate from normal declarations: "src" and "inherits" aren't properties.
+pub fn AtRule.descriptor(r: AtRule, name: str) -> str {
+    let s = tokenize(r.body)
+    let z = end_of(s)
+    let i: u32 = 0
+    let result = ""
+    while i < z {
+        skip_ws(s, mut i, z)
+        let a = i
+        while i < z && !(s.toks[i].kind is .Semi) { i = skip_one(s, i, z) }
+        if i > a && tok_is(s, a, name) {
+            let j = a + 1
+            skip_ws(s, mut j, i)
+            if j < i && s.toks[j].kind is .Colon { result = span_text(s, j + 1, i) }
+        }
+        i += 1
+    }
+    result
+}
+pub fn AtRule.serialize(r: AtRule) -> str { r.text.clone() }
+priv struct Scope { start: SelectorList, limit: SelectorList }
+/// Each selector in a scope limit or nested root is relative to the
+/// current scope, unless it already names the anchor (including via &).
+priv fn scope_selectors(s: Src, start: u32, stop: u32, relative: bool) -> Option<SelectorList> {
+    if !relative { return selectors(s, start, stop, 0, false, false) }
+    let list = SelectorList {}
+    let a = start
+    loop {
+        skip_ws(s, mut a, stop)
+        if a >= stop { return .None }
+        let i = a
+        while i < stop && !(s.toks[i].kind is .Comma) { i = skip_one(s, i, stop) }
+        let leading = s.toks[a].ch is '>' | '+' | '~'
+        let sel = complex_sel(s, a, i, 0, leading)?
+        if !sel.anchored {
+            let root = Compound { tests: [TestSel { k: kw.SCOPE, sub: SelectorList {} }] }
+            if (try sel.parts.insert(0, move root)).is_err() { return .None }
+            sel.anchored = true
+        }
+        list.items.push(move sel)
+        if i >= stop { break }
+        a = i + 1
+    }
+    .Some(move list)
+}
+priv fn parse_scope(text: str, nested_root: bool, prefixes: Map<str,str>) -> Option<Scope> {
+    let s = tokenize(text)
+    s.prefixes = prefixes.clone()
+    let z = end_of(s)
+    let i: u32 = 0
+    let start = SelectorList {}
+    let limit = SelectorList {}
+    if i < z && s.toks[i].kind is .LPar {
+        let close = skip_one(s, i, z)
+        start = scope_selectors(s, i + 1, inner_end(s, close), nested_root)?
+        i = close
+        skip_ws(s, mut i, z)
+    }
+    if i < z {
+        if !tok_is(s, i, "to") { return .None }
+        i += 1
+        skip_ws(s, mut i, z)
+        if i >= z || !(s.toks[i].kind is .LPar) { return .None }
+        let last = skip_one(s, i, z)
+        if last != z { return .None }
+        limit = scope_selectors(s, i + 1, inner_end(s, z), true)?
+    }
+    .Some(Scope { start: move start, limit: move limit })
+}
+/// A shadow root supplies a virtual scoping root on its host. Do not
+/// continue the search past it into the outer document.
+priv fn scope_node(d:dom.Document, n:base.NodeId) -> base.NodeId {
+    if n.is_some() && d.at(n).host.is_some() { d.at(n).host } else { n }
+}
+priv fn scope_distance(d:dom.Document, n:base.NodeId, scope:Scope, owner:base.NodeId, mut anchor:base.NodeId,
+                       sel:Selector, last:bool, anchored:bool, mut budget: Work) -> Option<u32> {
+    let at = n
+    let dist:u32 = 0
+    let top = scope_node(d,anchor)
+    let implicit = if owner.is_some() && owner.ix < d.nodes.len() { scope_node(d,d.at(owner).parent) } else { top }
+    while at.is_some() && budget.left > 0 {
+        budget.left -= 1
+        if (scope.start.items.is_empty() && at == implicit) || any_sel(d,at,scope.start,anchor,0,mut budget) {
+            // An unanchored selector has an implicit descendant combinator.
+            // If the nearest instance fails, a more distant one can match.
+            let limited = last && !anchored && n == at
+            if !limited && !scope.limit.items.is_empty() {
+                let j = n
+                loop {
+                    if budget.left == 0 || j.is_none() { return .None }
+                    budget.left -= 1
+                    if any_sel(d,j,scope.limit,at,0,mut budget) { limited = true; break }
+                    if j == at { break }
+                    j = scope_node(d,d.at(j).parent)
+                }
+            }
+            if !limited && (!last || !anchored || right(d,n,sel,sel.parts.len()-1,at,0,mut budget)) {
+                anchor = at
+                return .Some(dist)
+            }
+        }
+        if at == top { break }
+        dist += 1
+        at = scope_node(d,d.at(at).parent)
+    }
+    .None
+}
+
+/// Layout supplies content-box dimensions. Keep measurements by node rather
+/// than by style: two identically styled containers can have different sizes.
+pub fn Engine.feedback(mut e: Engine, move sizes: Map<u32, base.Size>) -> bool {
+    e.resized.clear()
+    for n in sizes.keys_view() {
+        if sizes.lookup(n) != e.sizes.lookup(n) { e.resized.push(base.NodeId { ix:n }) }
+    }
+    for n in e.sizes.keys_view() {
+        if !sizes.contains(n) { e.resized.push(base.NodeId { ix:n }) }
+    }
+    if e.resized.is_empty() { return false }
+    e.sizes = move sizes
+    e.was_dirty = e.dirty
+    e.sheets_only = false
+    e.dirty = true
+    true
+}
+
+/// Import modifiers belong to an inclusion, not to the resource. The same
+/// URL can be imported twice under different roots or in different layers.
+pub fn Sheet.include_in(mut sh:Sheet, scopes:Vec<str>, prefix:str) {
+    let outer:Vec<Scope> = []
+    for text in scopes {
+        let entry = parse_scope(text, !outer.is_empty(), Map.new())
+        if move entry is .Some(item) { outer.push(move item) }
+        else { sh.rules.clear(); sh.at_rules.clear(); return }
+    }
+    for rule in mut sh.rules {
+        if !outer.is_empty() {
+            let all = outer.clone()
+            all.append_move(std.mem.take(mut rule.scopes))
+            rule.scopes = move all
+            rule.conditions.push(("scope",""))
+        }
+        if prefix != "" {
+            rule.layer_name = if rule.layer_name.is_empty() { base.own(prefix) } else { "$prefix.${rule.layer_name}" }
+        }
+    }
+    if prefix != "" {
+        for at in mut sh.at_rules {
+            at.layer_name = if at.layer_name.is_empty() { base.own(prefix) } else { "$prefix.${at.layer_name}" }
+        }
+        for layer in mut sh.layers { layer = "$prefix.$layer" }
+        sh.layers.push(base.own(prefix))
+    }
+}

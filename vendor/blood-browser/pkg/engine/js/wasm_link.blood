@@ -1,0 +1,192 @@
+namespace js.wasm
+
+priv fn constant(store: Store, inst: Instance, expr: Init) -> Slot fails { Trap } {
+    let values: Vec<Slot> = []
+    for x in expr.ops {
+        let v = Slot { lo: x.bits, hi: x.hi }
+        match x.op {
+            35 => { v = store.globals[inst.globals[x.bits]].value }
+            208 => { v.lo = js.NULL.bits }
+            210 => { v.lo = inst.funcs[x.bits].bits }
+            106 | 107 | 108 | 124 | 125 | 126 => {
+                let b = values.pop() ?? Slot {}
+                let a = values.pop() ?? Slot {}
+                v.lo = integer(x.op.to_u32(),a.lo,b.lo)?
+            }
+            _ => {}
+        }
+        values.push(v)
+    }
+    values.pop() ?? Slot {}
+}
+
+priv fn compatible(expected: Limits, supplied: Limits, size: u64) -> bool {
+    expected.min <= size && supplied.max <= expected.max && expected.elem == supplied.elem &&
+        expected.addr == supplied.addr && expected.shared == supplied.shared
+}
+
+priv fn import_item(mut rt: js.Runtime, mut inst: Instance, kind: u8, ix: u32, v: js.Value) fails { js.Throw } {
+    let m = inst.module
+    if kind == 0 {
+        if !rt.is_callable(v) { fail link_error(mut rt) }
+        if rt.wasm.functions.lookup(v.bits) is .Some(target) {
+            let other = rt.wasm.instances[target.instance].module
+            let sig = rt.wasm.modules[other].funcs[target.func].sig
+            let want = rt.wasm.modules[m].funcs[ix].sig
+            if rt.wasm.modules[m].sigs[want] != rt.wasm.modules[other].sigs[sig] { fail link_error(mut rt) }
+        }
+        inst.hosts.push(v)
+        return
+    }
+    if kind == 3 && !rt.is_state(v,804) {
+        let t = rt.wasm.modules[m].globals[ix].t
+        if rt.wasm.modules[m].globals[ix].writable || t == I64 && !v.is_bigint() ||
+            t != I64 && !reference(t) && !v.is_number() { fail link_error(mut rt) }
+        let x = from_js(mut rt,t,v) catch { js.Throw { .. } => fail link_error(mut rt) }
+        inst.globals.push(global_cell(mut rt,t,false,x)?)
+        return
+    }
+    let ty: u32 = if kind == 1 { 3 } else if kind == 2 { 2 } else { kind.to_u32()+1 }
+    if !rt.is_state(v,800+ty) { fail link_error(mut rt) }
+    let i = rt.hidden(v,1).ix()
+    match kind {
+        1 => {
+            if !compatible(rt.wasm.modules[m].tables[ix],rt.wasm.tables[i].limits,rt.wasm.tables[i].items.len()) { fail link_error(mut rt) }
+            inst.tables.push(i)
+        }
+        2 => {
+            if !compatible(rt.wasm.modules[m].mem[ix],rt.wasm.mem[i].limits,pages(rt,i)) { fail link_error(mut rt) }
+            inst.memory.push(i)
+        }
+        3 => {
+            if rt.wasm.modules[m].globals[ix].writable != rt.wasm.globals[i].writable ||
+                rt.wasm.modules[m].globals[ix].t != rt.wasm.globals[i].t { fail link_error(mut rt) }
+            inst.globals.push(i)
+        }
+        _ => {
+            if rt.wasm.tags[i].sig != rt.wasm.modules[m].sigs[rt.wasm.modules[m].tags[ix]] { fail link_error(mut rt) }
+            inst.tags.push(i)
+        }
+    }
+}
+
+priv fn check_span(off: u64, n: u64, len: u64) fails { Trap } {
+    if off > len || n > len-off { fail Trap { msg: "out of bounds access" } }
+}
+
+priv fn segments(mut store: Store, mut inst: Instance) fails { Trap } {
+    let m = inst.module
+    for i in 0..store.modules[m].elements.len() {
+        let target = store.modules[m].elements[i].target
+        let items: Vec<Slot> = []
+        if !store.modules[m].elements[i].declarative {
+            for j in 0..store.modules[m].elements[i].items.len() {
+                items.push(constant(store,inst,store.modules[m].elements[i].items[j])?)
+            }
+        }
+        if target != NONE {
+            let at = constant(store,inst,store.modules[m].elements[i].offset)?.lo
+            let t = inst.tables[target]
+            check_span(at,items.len(),store.tables[t].items.len())?
+            for j in 0..items.len() { store.tables[t].items[at+j] = items[j] }
+            items = []
+        }
+        inst.elements.push(move items)
+    }
+}
+
+priv fn fill_data(mut rt: js.Runtime, mut inst: Instance) fails { Trap } {
+    let m = inst.module
+    for i in 0..rt.wasm.modules[m].data.len() {
+        let target = rt.wasm.modules[m].data[i].target
+        inst.data.push(target == NONE)
+        if target == NONE { continue }
+        let at = constant(rt.wasm,inst,rt.wasm.modules[m].data[i].offset)?.lo
+        let index = rt.wasm.mem[inst.memory[target]].index
+        let n = rt.wasm.modules[m].data[i].bytes.len()
+        check_span(at,n,rt.buffers[index].len())?
+        for j in 0..n { rt.buffers[index][at+j] = rt.wasm.modules[m].data[i].bytes[j] }
+    }
+}
+
+priv fn exported(store: Store, id: u32, kind: u8, ix: u32) -> js.Value {
+    let inst: view Instance = store.instances[id]
+    match kind {
+        0 => inst.funcs[ix]
+        1 => store.tables[inst.tables[ix]].obj
+        2 => store.mem[inst.memory[ix]].obj
+        3 => store.globals[inst.globals[ix]].obj
+        _ => store.tags[inst.tags[ix]].obj
+    }
+}
+
+priv fn instance(mut rt: js.Runtime, m: u32, imports: js.Value) -> js.Value fails { js.Throw } {
+    if !imports.is_object() && (!imports.is_undefined() || !rt.wasm.modules[m].imports.is_empty()) {
+        fail rt.type_error("Expected WebAssembly imports object")
+    }
+    let inst = Instance { module: m }
+    for i in 0..rt.wasm.modules[m].imports.len() {
+        let item = rt.wasm.modules[m].imports[i].clone()
+        let group = rt.get_str(imports,item.from)?
+        if !group.is_object() { fail rt.type_error("Missing WebAssembly import module") }
+        let v = rt.get_str(group,item.field)?
+        import_item(mut rt,mut inst,item.kind,item.ix,v)?
+    }
+    // Getter calls above may reenter instantiation. Do not assign an ID earlier.
+    let id = rt.wasm.instances.len().to_u32()
+    account(mut rt,256+rt.wasm.modules[m].funcs.len()*64+rt.wasm.modules[m].elements.len()*32)?
+    for i in inst.funcs.len()..rt.wasm.modules[m].funcs.len() {
+        if i < inst.hosts.len() && rt.wasm.functions.contains(inst.hosts[i].bits) { inst.funcs.push(inst.hosts[i]); continue }
+        let sig = rt.wasm.modules[m].funcs[i].sig
+        let arity = rt.wasm.modules[m].sigs[sig].args.len().to_u32()
+        let f = rt.new_native(dispatcher(rt),30,"$i",arity)
+        inst.funcs.push(f)
+    }
+    for i in inst.memory.len()..rt.wasm.modules[m].mem.len() {
+        let limits = rt.wasm.modules[m].mem[i]
+        inst.memory.push(memory(mut rt,limits)?)
+    }
+    for i in inst.tables.len()..rt.wasm.modules[m].tables.len() {
+        let limits = rt.wasm.modules[m].tables[i]
+        inst.tables.push(new_table(mut rt,limits,zero(limits.elem))?)
+    }
+    for i in inst.tags.len()..rt.wasm.modules[m].tags.len() {
+        let sig = rt.wasm.modules[m].sigs[rt.wasm.modules[m].tags[i]].clone()
+        inst.tags.push(tag(mut rt,move sig)?)
+    }
+    for i in inst.globals.len()..rt.wasm.modules[m].globals.len() {
+        let value = constant(rt.wasm,inst,rt.wasm.modules[m].globals[i].init) catch { Trap { msg } => fail trap(mut rt,msg) }
+        let t = rt.wasm.modules[m].globals[i].t
+        let writable = rt.wasm.modules[m].globals[i].writable
+        inst.globals.push(global_cell(mut rt,t,writable,value)?)
+    }
+    for i in 0..inst.funcs.len() {
+        if rt.wasm.functions.contains(inst.funcs[i].bits) { continue }
+        rt.wasm.functions.insert(inst.funcs[i].bits,Target { instance: id, func: i.to_u32() })
+    }
+    // Publish before active segments: even a later failing start or segment
+    // can leave functions reachable through an imported table.
+    let state = try {
+        segments(mut rt.wasm,mut inst)?
+        fill_data(mut rt,mut inst)?
+    }
+    while inst.data.len() < rt.wasm.modules[m].data.len() { inst.data.push(false) }
+    while inst.elements.len() < rt.wasm.modules[m].elements.len() { inst.elements.push([]) }
+    rt.wasm.instances.push(move inst)
+    if state is .Err(e) { fail trap(mut rt,e.msg) }
+    let exports = rt.new_object_with(js.NULL,js.CLASS_OBJECT,0)
+    for i in 0..rt.wasm.modules[m].exports.len() {
+        let item = rt.wasm.modules[m].exports[i].clone()
+        let key = rt.key(item.field)
+        let v = exported(rt.wasm,id,item.kind,item.ix)
+        rt.define_flags(exports,key,v,js.ENUMERABLE)
+    }
+    rt.stop_extending(exports.ix())
+    let obj = rt.new_state_object(proto(rt,1),801,[js.Value.raw(id.to_u64()),exports])
+    let start = rt.wasm.modules[m].start
+    if start != NONE {
+        let args: Vec<Slot> = []
+        execute(mut rt,id,start,mut args)?
+    }
+    obj
+}

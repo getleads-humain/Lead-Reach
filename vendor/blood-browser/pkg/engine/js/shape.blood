@@ -1,0 +1,448 @@
+/// Shapes: what the objects born alike have in common, so that a property site can remember where
+/// it found a property last time.
+///
+/// Adding a property moves an object to a child shape. Children found once are kept in one table of
+/// transitions. A line of shapes shares one `PropTable`, each seeing the first `count` entries. A
+/// shape with `SF_DICT` belongs to a single object and is changed in place: objects used as maps,
+/// and those that lost a property.
+///
+/// ## What an inline cache may rely on
+///
+/// A shape says which own properties exist, in which slots, with which attributes, and what the
+/// prototype is. A dictionary shape says so until it is renewed: `renew` gives the object a new
+/// number when a cached fact stops being true. A hit on a prototype also relies on the objects in
+/// between: they get `HF_WATCHED`, and any change to their shape bumps `rt.epoch`, which such caches
+/// compare.
+namespace js
+
+/// Property attributes, in `Prop.flags` and `Desc.flags`.
+pub const WRITABLE: u32 = 1
+pub const ENUMERABLE: u32 = 2
+pub const CONFIGURABLE: u32 = 4
+pub const ACCESSOR: u32 = 8
+/// Writable, enumerable and configurable: what assignment makes.
+pub const PLAIN: u32 = 7
+/// Writable and configurable: built-in methods.
+pub const HIDDEN: u32 = 5
+
+pub const SF_DICT: u8 = 1
+pub const SF_NO_EXTEND: u8 = 2
+/// Some keys of the table are array indexes.
+pub const SF_INDEXES: u8 = 4
+/// An inline cache relies on a property this dictionary has, or on one it lacks.
+pub const SF_CACHED: u8 = 8
+pub const SF_CACHED_MISS: u8 = 16
+
+/// More own properties than this and an object becomes a dictionary.
+const MAX_FAST: u32 = 512
+
+@derive(Copy)
+pub struct Shape {
+    /// The prototype's cell, or 0 for null.
+    pub proto: u32
+    pub table: u32
+    pub count: u32
+    pub class: u8
+    pub flags: u8
+    /// Words of the cell, hidden slots (those before the properties) and inline property slots.
+    pub words: u16
+    pub hidden: u8
+    pub inline_slots: u8
+    pub marked: bool
+}
+
+@derive(Copy)
+pub struct Prop {
+    /// Bits of a `Key`; 0 once deleted.
+    pub key: u64
+    pub slot: u32
+    pub flags: u32
+}
+
+pub struct PropTable {
+    pub props: Vec<Prop>
+    /// Position + 1 by hash of the key, for tables that need it.
+    pub index: Vec<u32>
+    pub live: u32
+    pub marked: bool
+}
+
+@derive(Copy)
+priv struct Transition { from: u32, to: u32, key: u64, flags: u32 }
+
+@inline(always)
+@overflow(wrap)
+priv fn key_hash(k: u64) -> u64 { ((k ^ (k >> 41)) * 0x9E37_79B9_7F4A_7C15) >> 32 }
+
+/// Position of `key` among the properties of `shape`, or `NIL`.
+@inline
+pub fn Runtime.find_prop(rt: Runtime, shape: u32, key: Key) -> u32 {
+    let count = rt.shapes[shape].count
+    if count == 0 { return NIL }
+    let t = rt.shapes[shape].table
+    // A table may also contain a longer successor shape. Check our
+    // prefix once rather than reloading the vector bounds at each step.
+    let props = rt.tables[t].props[0..count.to_u64()]
+    if count <= 8 {
+        // Most environment and plain-object tables fit entirely in
+        // four slots. Avoid a counted loop on the tiny miss path.
+        if props[0].key == key.bits { return 0 }
+        if count == 1 { return NIL }
+        if props[1].key == key.bits { return 1 }
+        if count == 2 { return NIL }
+        if props[2].key == key.bits { return 2 }
+        if count == 3 { return NIL }
+        if props[3].key == key.bits { return 3 }
+        for i in 4..props.len() { if props[i].key == key.bits { return i.to_u32() } }
+        return NIL
+    }
+    let index = rt.tables[t].index.view_of()
+    let mask = index.len() - 1
+    let i = key_hash(key.bits) & mask
+    loop {
+        let e = index[i]
+        if e == 0 { return NIL }
+        if e <= count && props[e - 1].key == key.bits { return e - 1 }
+        i = (i + 1) & mask
+    }
+    NIL
+}
+
+@inline(always)
+pub fn Runtime.prop_at(rt: Runtime, shape: u32, pos: u32) -> Prop { rt.tables[rt.shapes[shape].table].props[pos] }
+
+priv fn index_prop(mut t: PropTable, key: u64, pos: u32) {
+    let mask = t.index.len() - 1
+    let i = key_hash(key) & mask
+    while t.index[i] != 0 { i = (i + 1) & mask }
+    t.index[i] = pos + 1
+}
+
+/// Append a property to a table; the caller knows it isn't there.
+priv fn push_prop(mut t: PropTable, p: Prop) {
+    t.props.push(p)
+    t.live += 1
+    let n = t.props.len()
+    if n <= 8 { return }
+    if n * 2 > t.index.len() {
+        t.index = Vec.filled(std.num.max(32, t.index.len() * 2), 0)
+        for i in 0..n { if t.props[i].key != 0 { index_prop(mut t, t.props[i].key, i.to_u32()) } }
+    } else { index_prop(mut t, p.key, n.to_u32() - 1) }
+}
+
+priv fn add_shape(mut rt: Runtime, s: Shape) -> u32 {
+    rt.shapes.push(s)
+    charge_metadata(mut rt, 32)
+    rt.shapes.len().to_u32() - 1
+}
+
+/// The shape of an object with no properties. `inline_slots` is a guess at how many it will get.
+pub fn Runtime.root_shape(mut rt: Runtime, proto: u32, class: u8, hidden: u32, inline_slots: u32) -> u32 {
+    let words = (2 + hidden + std.num.min(inline_slots, 120) + 1) & 0xFFFE
+    let id = (words << 16) | (hidden << 8) | class.to_u32()
+    let known = find_transition(rt, proto | 0x8000_0000, 0, id)
+    if known != 0 { return known }
+    if proto != 0 { rt.became_proto(proto) }
+    let s = add_shape(mut rt, Shape {
+        proto, table: 0, count: 0, class, flags: 0, words: words.to_u16(), hidden: hidden.to_u8()
+        inline_slots: (words - 2 - hidden).to_u8(), marked: false
+    })
+    add_transition(mut rt, Transition { from: proto | 0x8000_0000, to: s, key: 0, flags: id })
+    s
+}
+
+@overflow(wrap)
+priv fn transition_hash(from: u32, key: u64, flags: u32) -> u64 {
+    ((from.to_u64() * 0x9E37_79B9_7F4A_7C15) ^ (key * 0xC2B2_AE3D_27D4_EB4F) ^ (flags.to_u64() * 0x1656_67B1_9E37_79F9)) >> 29
+}
+
+@inline
+priv fn find_transition(rt: Runtime, from: u32, key: u64, flags: u32) -> u32 {
+    let mask = rt.transitions.len() - 1
+    let i = transition_hash(from, key, flags) & mask
+    loop {
+        let to = rt.transitions[i].to
+        if to == 0 { return 0 }
+        if rt.transitions[i].from == from && rt.transitions[i].key == key && rt.transitions[i].flags == flags { return to }
+        i = (i + 1) & mask
+    }
+    0
+}
+
+priv fn add_transition(mut rt: Runtime, t: Transition) {
+    rt.transition_count += 1
+    if rt.transition_count * 2 > rt.transitions.len() {
+        let size = rt.transitions.len() * 2
+        let old = std.mem.replace(mut rt.transitions, Vec.filled(size, Transition { from: 0, to: 0, key: 0, flags: 0 }))
+        for i in 0..old.len() { if old[i].to != 0 { put_transition(mut rt.transitions, old[i]) } }
+    }
+    put_transition(mut rt.transitions, t)
+}
+
+priv fn put_transition(mut table: Vec<Transition>, t: Transition) {
+    let mask = table.len() - 1
+    let i = transition_hash(t.from, t.key, t.flags) & mask
+    while table[i].to != 0 { i = (i + 1) & mask }
+    table[i] = t
+}
+
+/// The shape after adding `key` to a shape that isn't a dictionary and lacks it. 0 when the object
+/// should become a dictionary instead.
+@inline(never)
+pub fn Runtime.shape_with(mut rt: Runtime, shape: u32, key: Key, flags: u32) -> u32 {
+    let known = find_transition(rt, shape, key.bits, flags)
+    if known != 0 { return known }
+    let s = rt.shapes[shape]
+    if s.count >= MAX_FAST { return 0 }
+    let p = Prop { key: key.bits, slot: s.count, flags }
+    let table = s.table
+    if table == 0 || rt.tables[table].props.len() != s.count.to_u64() {
+        // Another child extended the shared table first, so this branch gets its own.
+        table = copy_table(mut rt, s.table, s.count)
+    }
+    push_prop(mut rt.tables[table], p)
+    let to = add_shape(mut rt, Shape { table, count: s.count + 1, marked: false, ..s })
+    add_transition(mut rt, Transition { from: shape, to, key: key.bits, flags })
+    to
+}
+
+priv fn copy_table(mut rt: Runtime, from: u32, count: u32) -> u32 {
+    let t = PropTable { props: Vec.with_capacity(count.to_u64() + 4), index: [], live: 0, marked: false }
+    for i in 0u32..count {
+        let p = rt.tables[from].props[i]
+        push_prop(mut t, p)
+    }
+    rt.tables.push(move t)
+    charge_metadata(mut rt, count.to_u64() * 16 + 80)
+    rt.tables.len().to_u32() - 1
+}
+
+@inline(always)
+pub fn Runtime.shape_of(rt: Runtime, o: u32) -> u32 { rt.heap[o].to_u32() }
+
+@inline(always)
+pub fn Runtime.set_shape(mut rt: Runtime, o: u32, shape: u32) {
+    rt.heap[o] = (rt.heap[o] & 0xFFFF_FFFF_0000_0000) | shape.to_u64()
+}
+
+/// Call before changing which properties `o` has, their attributes or its prototype.
+@inline
+pub fn Runtime.shape_changes(mut rt: Runtime, o: u32) {
+    if rt.heap[o] & HF_WATCHED != 0 {
+        rt.heap[o] &= ~HF_WATCHED
+        rt.epoch += 1
+    }
+}
+
+/// Give `o` a dictionary shape of its own, with the same contents.
+pub fn Runtime.make_dict(mut rt: Runtime, o: u32) {
+    let old = rt.shape_of(o)
+    let s = rt.shapes[old]
+    if s.flags & SF_DICT != 0 { return }
+    let table = copy_table(mut rt, s.table, s.count)
+    let to = add_shape(mut rt, Shape { table, flags: s.flags | SF_DICT, marked: false, ..s })
+    rt.set_shape(o, to)
+}
+
+/// A new number for the dictionary shape of `o`, so that caches of the old one miss.
+priv fn renew(mut rt: Runtime, o: u32) {
+    let old = rt.shape_of(o)
+    let s = rt.shapes[old]
+    let to = add_shape(mut rt, Shape { flags: s.flags & ~(SF_CACHED | SF_CACHED_MISS), ..s })
+    // Nothing has the old one any more; leave it empty.
+    rt.shapes[old].table = 0
+    rt.shapes[old].count = 0
+    rt.shapes[old].proto = 0
+    rt.set_shape(o, to)
+}
+
+/// Where slot `slot` of `o` is in the heap.
+@inline
+pub fn Runtime.slot_at(rt: Runtime, o: u32, shape: u32, slot: u32) -> u32 {
+    let n = rt.shapes[shape].inline_slots.to_u32()
+    if slot < n { o + 2 + rt.shapes[shape].hidden.to_u32() + slot } else { (rt.heap[o + 1] >> 32).to_u32() + 1 + slot - n }
+}
+
+/// Make sure `o` has room for slot `slot`.
+@inline
+priv fn slot_room(mut rt: Runtime, o: u32, shape: u32, slot: u32) {
+    let n = rt.shapes[shape].inline_slots.to_u32()
+    if slot < n { return }
+    let list = (rt.heap[o + 1] >> 32).to_u32()
+    let need = slot - n + 1
+    if need > rt.list_cap(list) {
+        let to = rt.grow_list(list, std.num.max(std.num.max(need, rt.list_cap(list) * 2), 3))
+        rt.heap[o + 1] = rt.heap[o + 1].to_u32().to_u64() | (to.to_u64() << 32)
+    }
+}
+
+/// Add a property `o` doesn't have. `v` is the value, or the cell of an accessor pair.
+@inline(never)
+pub fn Runtime.add_prop(mut rt: Runtime, o: u32, key: Key, flags: u32, v: Value) {
+    rt.shape_changes(o)
+    let shape = rt.shape_of(o)
+    if rt.shapes[shape].flags & SF_DICT == 0 {
+        let to = if key.is_index() { 0 } else { rt.shape_with(shape, key, flags) }
+        if to != 0 {
+            let slot = rt.shapes[to].count - 1
+            slot_room(mut rt, o, to, slot)
+            rt.set_shape(o, to)
+            let at = rt.slot_at(o, to, slot)
+            rt.set_val(at, v)
+            return
+        }
+        rt.make_dict(o)
+    } else if rt.shapes[shape].flags & SF_CACHED_MISS != 0 { renew(mut rt, o) }
+    shape = rt.shape_of(o)
+    if key.is_index() {
+        rt.shapes[shape].flags |= SF_INDEXES
+        if rt.heap[o] & HF_PROTO != 0 { rt.index_protos = true }
+    }
+    let t = rt.shapes[shape].table
+    if rt.tables[t].props.len() > 32 && rt.tables[t].live.to_u64() * 2 < rt.tables[t].props.len() { squeeze(mut rt, o) }
+    shape = rt.shape_of(o)
+    t = rt.shapes[shape].table
+    let slot = rt.tables[t].props.len().to_u32()
+    push_prop(mut rt.tables[t], Prop { key: key.bits, slot, flags })
+    rt.shapes[shape].count = slot + 1
+    charge_metadata(mut rt, 24)
+    slot_room(mut rt, o, shape, slot)
+    let at = rt.slot_at(o, shape, slot)
+    rt.set_val(at, v)
+}
+
+/// Drop the deleted entries of a dictionary, moving the values that are left together.
+priv fn squeeze(mut rt: Runtime, o: u32) {
+    renew(mut rt, o)
+    let shape = rt.shape_of(o)
+    let t = rt.shapes[shape].table
+    let old = std.mem.take(mut rt.tables[t].props)
+    rt.tables[t].index = []
+    rt.tables[t].live = 0
+    for i in 0..old.len() {
+        let p = old[i]
+        if p.key == 0 { continue }
+        let slot = rt.tables[t].props.len().to_u32()
+        let from = rt.slot_at(o, shape, p.slot)
+        let to = rt.slot_at(o, shape, slot)
+        rt.set_val(to, rt.val(from))
+        push_prop(mut rt.tables[t], Prop { slot, ..p })
+    }
+    rt.shapes[shape].count = rt.tables[t].props.len().to_u32()
+}
+
+/// Remove property number `pos` of `o`.
+pub fn Runtime.remove_prop(mut rt: Runtime, o: u32, pos: u32) {
+    rt.shape_changes(o)
+    rt.make_dict(o)
+    if rt.shapes[rt.shape_of(o)].flags & SF_CACHED != 0 { renew(mut rt, o) }
+    let shape = rt.shape_of(o)
+    let t = rt.shapes[shape].table
+    let at = rt.slot_at(o, shape, rt.tables[t].props[pos].slot)
+    rt.set_val(at, UNDEFINED)
+    rt.tables[t].props[pos].key = 0
+    rt.tables[t].live -= 1
+}
+
+/// Change the attributes of property number `pos` of `o`.
+pub fn Runtime.set_prop_flags(mut rt: Runtime, o: u32, pos: u32, flags: u32) {
+    let shape = rt.shape_of(o)
+    let old = rt.prop_at(shape, pos)
+    if old.flags == flags { return }
+    rt.shape_changes(o)
+    if rt.shapes[shape].flags & SF_DICT != 0 {
+        if rt.shapes[shape].flags & SF_CACHED != 0 { renew(mut rt, o) }
+        let t = rt.shapes[rt.shape_of(o)].table
+        rt.tables[t].props[pos].flags = flags
+        return
+    }
+    let id = flags | 0x100
+    let to = find_transition(rt, shape, old.key, id)
+    if to == 0 {
+        let s = rt.shapes[shape]
+        let table = copy_table(mut rt, s.table, s.count)
+        rt.tables[table].props[pos].flags = flags
+        to = add_shape(mut rt, Shape { table, marked: false, ..s })
+        add_transition(mut rt, Transition { from: shape, to, key: old.key, flags: id })
+    }
+    rt.set_shape(o, to)
+}
+
+/// Forbid new properties.
+pub fn Runtime.stop_extending(mut rt: Runtime, o: u32) {
+    let shape = rt.shape_of(o)
+    if rt.shapes[shape].flags & SF_NO_EXTEND != 0 { return }
+    rt.heap[o] |= HF_NO_EXTEND
+    rt.shape_changes(o)
+    if rt.shapes[shape].flags & SF_DICT != 0 {
+        renew(mut rt, o)
+        rt.shapes[rt.shape_of(o)].flags |= SF_NO_EXTEND
+        return
+    }
+    let to = find_transition(rt, shape, 0, 0x200)
+    if to == 0 {
+        let s = rt.shapes[shape]
+        // Its own table: children of the old shape may still extend the shared one.
+        let table = copy_table(mut rt, s.table, s.count)
+        to = add_shape(mut rt, Shape { table, flags: s.flags | SF_NO_EXTEND, marked: false, ..s })
+        add_transition(mut rt, Transition { from: shape, to, key: 0, flags: 0x200 })
+    }
+    rt.set_shape(o, to)
+}
+
+/// Point `o` at another prototype (0 for null). No checks.
+pub fn Runtime.change_proto(mut rt: Runtime, o: u32, proto: u32) {
+    rt.shape_changes(o)
+    let s = rt.shapes[rt.shape_of(o)]
+    if s.proto == proto { return }
+    if proto != 0 { rt.became_proto(proto) }
+    if s.flags & SF_DICT != 0 {
+        renew(mut rt, o)
+        rt.shapes[rt.shape_of(o)].proto = proto
+        return
+    }
+    if s.count > 64 || s.flags & SF_NO_EXTEND != 0 {
+        rt.make_dict(o)
+        rt.shapes[rt.shape_of(o)].proto = proto
+        return
+    }
+    let to = rt.root_shape(proto, s.class, s.hidden.to_u32(), s.inline_slots.to_u32())
+    for i in 0u32..s.count {
+        let p = rt.tables[s.table].props[i]
+        to = rt.shape_with(to, Key { bits: p.key }, p.flags)
+    }
+    rt.set_shape(o, to)
+}
+
+/// Note that `o` is now some object's prototype.
+pub fn Runtime.became_proto(mut rt: Runtime, o: u32) {
+    rt.heap[o] |= HF_PROTO
+    if !rt.index_protos && has_indexes(rt, o) { rt.index_protos = true }
+}
+
+/// Whether an element that object `o` lacks can come from a prototype. Some prototype of every browser
+/// window has indexes, so `index_protos` alone says nothing there: look at the ones `o` has.
+@inline
+pub fn Runtime.inherits_elements(rt: Runtime, o: u32) -> bool { rt.index_protos && chain_has_indexes(rt, o) }
+
+@inline(never)
+priv fn chain_has_indexes(rt: Runtime, o: u32) -> bool {
+    let at = rt.shapes[rt.shape_of(o)].proto
+    while at != 0 {
+        if has_indexes(rt, at) { return true }
+        at = rt.shapes[rt.shape_of(at)].proto
+    }
+    false
+}
+
+/// Whether `o` may have properties with index keys, so that holes of arrays that inherit from it
+/// are not simply undefined.
+priv fn has_indexes(rt: Runtime, o: u32) -> bool {
+    let c = rt.kind_of(o)
+    if c == CLASS_PROXY || c == CLASS_TYPED_ARRAY || c == CLASS_HOST_EXOTIC || c == CLASS_HOST_ALL || c == CLASS_ARGUMENTS || c == CLASS_MODULE { return true }
+    if c == CLASS_STRING { return rt.str_len(rt.val(o + 2)) > 0 }
+    if rt.shapes[rt.shape_of(o)].flags & SF_INDEXES != 0 { return true }
+    let list = rt.heap[o + 1].to_u32()
+    for i in 0u32..rt.list_cap(list) { if !rt.list_get(list, i).is_empty() { return true } }
+    false
+}

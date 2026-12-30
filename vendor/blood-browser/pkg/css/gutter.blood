@@ -1,0 +1,25 @@
+namespace css
+
+/// Headless Chrome hides the track but a stable gutter still narrows
+/// the initial containing block. Standard widths beat WebKit styling.
+pub fn Styles.viewport_gutter(s: Styles, root: base.NodeId, width: f32) -> (f32,f32) {
+    let id = style_id(s,root,.None)
+    if id >= s.resolved.len() { return (0.0,0.0) }
+    let props = s.resolved[id].props
+    let .Some(v) = read_field(props, prop.SCROLLBAR_GUTTER) else { return (0.0,0.0) }
+    let both = key(v) == kw.BOTH_EDGES || key(pick(v,1)) == kw.BOTH_EDGES
+    if key(v) != kw.STABLE && !both { return (0.0,0.0) }
+    let mode = kw.AUTO
+    if read_field(props,prop.SCROLLBAR_WIDTH) is .Some(m) { mode = key(m) }
+    if mode == kw.NONE { return (0.0,0.0) }
+    let size: f32 = if mode == kw.THIN { 10.0 } else { 15.0 }
+    let bar = style_id(s,root,.Scrollbar)
+    if mode == kw.AUTO && bar < s.pool.len() {
+        if s.pool[bar].display is .None { return (0.0,0.0) }
+        if s.pool[bar].width is .Len(w) { size = std.f32.max(0.0,s.resolve(w,width).round()) }
+    }
+    (if both { size } else { 0.0 },size)
+}
+
+/// `overflow-anchor: none`: neither this nor what is in it says where a scrolled page has to stay.
+pub fn keeps_no_anchor(s: Styles, id: u32) -> bool { id < s.resolved.len() && read_field(s.resolved[id].props, prop.OVERFLOW_ANCHOR) is .Some(.Kw(kw.NONE)) }

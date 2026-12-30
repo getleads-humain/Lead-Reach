@@ -1,0 +1,13 @@
+namespace app
+
+test "one-shot navigator identity follows the HTTP user agent from the first script" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what:.Evaluate, user_agent:"Example/2.5 Beta/4", source:"identity",
+            html:.Some("<script>var identity=[navigator.userAgent,navigator.appVersion]</script>") }
+        let o = render(j)
+        assert o.ok() && std.text.from_utf8(o.body)? == "[\"Example/2.5 Beta/4\",\"2.5 Beta/4\"]"
+        j.user_agent = "Plain"
+        let plain = render(j)
+        assert plain.ok() && std.text.from_utf8(plain.body)? == "[\"Plain\",\"Plain\"]"
+    }
+}

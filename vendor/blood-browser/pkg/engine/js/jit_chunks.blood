@@ -1,0 +1,168 @@
+/// Iterator and write chunks bounded by the current fuel window.
+namespace js
+
+/// Match NEXT and its normal close guard, a single local binding and
+/// an exact sum. At this point no iterator-close handler is live.
+priv fn plan_iteration(mut b: Builder, start: u32, end: u32, close: u32, it: u32, tmp: u32) {
+    if b.kernel_base+b.kernels.len().to_u32() > 1024 || tmp >= 128 || it >= 128 ||
+        end == NIL || close == NIL || end != start-b.origin+3 || close != end+4 ||
+        b.code[end-3] != (NEXT | (tmp<<8) | (it<<16)) ||
+        b.code[end-2] != (JEMPTY | 128) || b.code[end-1] != tmp || b.code[close-2] != (FINALLY | 128) { return }
+    let last = b.code.len()-1
+    if b.code[last] != END_TRY || last <= close+3 || last-close.to_u64() > 48 { return }
+    let binding = b.code[close+2]
+    let r = (binding>>8)&255
+    let acc = (b.code[last-1]>>8)&255
+    if binding != (MOV | (r<<8) | (tmp<<16)) || r < 5 || r >= tmp || acc < 5 || acc >= tmp || acc == r { return }
+    let k = Kernel { callback:4, counter:r, acc, test_pc:start, exit_slot:b.origin+end, sum:true }
+    if !lower_loop(b.code[(close+3).to_u64()..last], mut k, tmp, b.site_base) || !additive(k) { return }
+    b.emit(NATIVE_ITER, it, b.kernel_base-1+b.kernels.len().to_u32(), tmp)
+    b.kernels.push(k)
+}
+
+/// Use only the same intrinsic next and values iterator as NEXT. Never
+/// cross a poll: leave the original latch, exhaustion and every failed
+/// lookup or conversion to the interpreter. An escaped iterator and a
+/// user-visible var binding both see the last processed element.
+@inline(never)
+priv fn advance_values(mut rt: Runtime, frame: Frame, id: u32, iterator: u32, tmp: u32) {
+    if rt.fuel < 8 || rt.gc_due || rt.full_due || rt.gc_stress || rt.terminated ||
+        rt.out_of_memory || rt.host.jit.is_none() { return }
+    let state = rt.stack[frame.base+iterator]
+    if !state.is_object() || rt.hidden(state,3) != FALSE || rt.hidden(state,2) != rt.proto(F_ARRAY_ITERATOR_NEXT) {
+        set_kernel_heat(mut rt, id, 128)
+        return
+    }
+    let it = rt.hidden(state,1)
+    if !rt.is_state(it, STATE_ARRAY_ITERATOR) || rt.hidden(it,3).bits != 3 { return }
+    let array = rt.hidden(it,1)
+    let index = rt.hidden(it,2)
+    if rt.class_of(array) != CLASS_ARRAY || !index.is_int() { set_kernel_heat(mut rt, id, 128); return }
+    let i = index.ix()
+    let list = rt.elems(array.ix())
+    let limit = std.num.min(rt.list_cap(list),rt.array_len(array.ix()))
+    if i >= limit || limit-i < 6 { return }
+    let n = std.num.min(limit-i,rt.fuel.to_u32()-1)
+    let at = list.to_u64()+1+i.to_u64()
+    let k = kernel(rt, id)
+    let acc = rt.stack[frame.base+k.acc]
+    if !acc.is_int() { set_kernel_heat(mut rt, id, 128); return }
+    let sums:[i64;11] = [0;11]
+    for j in 0u32..k.count {
+        let v = kernel_input(rt,frame,k.inputs[j])
+        if !v.is_int() { set_kernel_heat(mut rt, id, 128); return }
+        sums[3+j] = v.as_int().to_i64()*n.to_i64()
+    }
+    sums[2] = sum_words(rt.heap[at..at+n.to_u64()])
+    if sums[2] == std.i64.MAX { set_kernel_heat(mut rt, id, 128); return }
+    let result = total_sum(k,sums,n.to_i64(),acc.as_int().to_i64())
+    let last = rt.list_get(list,i+n-1)
+    rt.fuel -= n.to_i32()
+    rt.set_hidden(it,2,Value.uint((i+n).to_u64()))
+    rt.stack[frame.base+tmp] = last
+    rt.stack[frame.base+k.counter] = last
+    rt.stack[frame.base+k.acc] = result
+    jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, n.to_u64())
+}
+
+/// Checked, existing-slot stores only. Symbolic values: 1 = induction
+/// variable, 3..10 = guarded inputs, 35..42 = their indexed elements,
+/// 64 = the unique transformed value. No unrelated reads, assignments
+/// to live registers, hidden calls or branches in the accepted body.
+priv fn lower_transfer(code:[u32], mut k: Kernel, scratch:u32, sites:u32) -> bool {
+    let regs:[u32;128] = [NIL;128]
+    regs[k.counter] = 1
+    let loads = 0u32
+    for i in 0..code.len() {
+        let w = code[i]
+        let op = w&255
+        let a = (w>>8)&255
+        let b = (w>>16)&255
+        let c = w>>24
+        if a >= 128 || a < scratch { return false }
+        if op == SCOPED {
+            regs[a] = input_lane(mut k, CAPTURE | (b<<16) | c)
+            if regs[a] == NIL { return false }
+            continue
+        }
+        if b >= 128 { return false }
+        if regs[b] == NIL && b >= 5 && b < scratch { regs[b] = input_lane(mut k, b) }
+        let x = regs[b]
+        if x == NIL { return false }
+        if op == MOV { regs[a] = x; continue }
+        if op == INDEX {
+            if x < 3 || x > 10 || c >= 128 || regs[c] != 1 { return false }
+            loads += 1
+            regs[a] = x+32
+        } else if op == BIN {
+            if k.array != NIL || x < 35 || x > 42 { return false }
+            if c >= 5 && c < scratch && regs[c] == NIL { regs[c] = input_lane(mut k, c) }
+            let y = if c >= 128 { c } else { regs[c] }
+            if y == NIL || y < 3 || y > 10 && y < 128 { return false }
+            k.array = x-32
+            k.shift = y
+            regs[a] = 64
+        } else if i+1 == code.len() && regs[a] == 64 {
+            if op == SETINDEX && x >= 3 && x <= 10 && loads == 1 && c < 128 && regs[c] == 1 {
+                k.destination = x
+            } else if op == PUT && x >= 35 && x <= 42 && loads == 2 {
+                k.destination = x-32
+                k.field = sites+c
+            } else { return false }
+        } else { return false }
+    }
+    k.destination != NIL && k.array != k.destination && k.shift != k.destination && k.shift != k.array
+}
+
+/// Speculate no farther than the next original latch poll. Check every
+/// read, int32 result and destination *before* writing the first value.
+@inline(never)
+priv fn transfer_chunk(mut rt: Runtime, frame: Frame, k: Kernel) -> bool {
+    let start = rt.stack[frame.base+k.counter]
+    let end = kernel_input(rt,frame,k.limit)
+    if !start.is_int() || start.as_int() < 0 || !end.is_int() || end.as_int() <= start.as_int() { return false }
+    let first = start.ix()
+    let n = std.num.min(256u32,std.num.min(end.ix()-first,rt.fuel.to_u32()))
+    if n < 4 { return false }
+    let source = UNDEFINED
+    let dest = UNDEFINED
+    let shift = if k.shift >= 128 { (k.shift-128).to_i32() } else { 0i32 }
+    for i in 0u32..k.count {
+        let x = kernel_input(rt,frame,k.inputs[i])
+        if i+3 == k.array { source = x }
+        else if i+3 == k.destination { dest = x }
+        else if !x.is_int() { return false }
+        else if i+3 == k.shift { shift = x.as_int() }
+    }
+    if rt.class_of(source) != CLASS_ARRAY || rt.class_of(dest) != CLASS_ARRAY { return false }
+    let from = rt.elems(source.ix())
+    let to = rt.elems(dest.ix())
+    if first+n > rt.list_cap(from) || first+n > rt.list_cap(to) ||
+        first+n > rt.array_len(source.ix()) || first+n > rt.array_len(dest.ix()) { return false }
+    let offset = from.to_u64()+first.to_u64()+1
+    let target = to.to_u64()+first.to_u64()+1
+    let data:[u64;256] = [0;256]
+    if !shift_elements(rt.heap[offset..offset+n.to_u64()], mut data[..], shift) { return false }
+    if k.field == NIL {
+        if rt.heap[dest.ix()] & HF_FROZEN_ELEMS != 0 ||
+            sum_words(rt.heap[target..target+n.to_u64()]) == std.i64.MAX { return false }
+        std.buf.copy_from_slice<u64>(mut rt.heap.items, target, data, 0, n.to_u64())
+    } else {
+        // Only the primary writable data-property hit of PUT.
+        let slots:[u32;256] = [0;256]
+        let off = rt.sites[k.field].inline_offset
+        if off == 0 { return false }
+        for i in 0u32..n {
+            let item = rt.list_get(to, first+i)
+            if rt.class_of(item) != CLASS_OBJECT || rt.heap[item.ix()] & (HF_LAZY|HF_WATCHED) != 0 ||
+                rt.shape_of(item.ix()) != rt.sites[k.field].shapes[0] { return false }
+            slots[i] = item.ix()+off
+            if !rt.val(slots[i]).is_int() { return false }
+        }
+        for i in 0u32..n { rt.heap[slots[i]] = data[i] }
+    }
+    rt.stack[frame.base+k.counter] = Value.int((first+n-1).to_i32())
+    rt.fuel -= (n-1).to_i32()
+    jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, n.to_u64())
+    true
+}

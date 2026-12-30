@@ -1,0 +1,55 @@
+/// Native side of parse.py. Records: mode byte (0 script, 1 strict, 2 module),
+/// little endian u32 length, source bytes. Never execute the input.
+namespace parsecheck
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
+    let args = std.os.args()
+    assert std.mem.size_of<js.ast.Node>() <= 24
+    let b = std.sys.Fs.read(args[1])?
+    let i: u64 = 0
+    while i + 5 <= b.len() {
+        let mode = b[i]
+        let n = std.bytes.load_u32_le(b, i + 1).to_u64()
+        i += 5
+        if n > b.len() - i { break }
+        let goal = if mode == 2 { js.ast.Goal.Module } else { js.ast.Goal.Script }
+        let iterations: u64 = if args[0] == "bench" { 1 + 8_000_000 / (n + 1) } else { 1 }
+        let t = std.sys.Clock.now()
+        let nodes: u64 = 0
+        for j in 0..iterations {
+            let a = js.parse.parse(b[i..i+n], goal, js.parse.Options { strict: mode == 1 }) catch {
+                js.ast.SyntaxError { message, pos } => {
+                    let msg = std.json.encode(message)
+                    std.sys.Stdio.write_out("error $pos $msg\n")?
+                    break
+                }
+            }
+            nodes += a.nodes.len()
+            if args[0] == "dump" { dump(a)? }
+            if j + 1 == iterations {
+                let elapsed = std.sys.Clock.now() - t
+                std.sys.Stdio.write_out("ok $nodes $elapsed $iterations\n")?
+            }
+        }
+        i += n
+    }
+}
+
+priv fn dump(a: js.ast.Program) needs { std.sys.Host } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("body ${a.body}\n")
+    for i in 0..a.nodes.len() {
+        let n = a.nodes[i]
+        out.push_str("node $i ${n.op} ${n.pos} ${n.flags} ${n.a} ${n.b} ${n.c}\n")
+    }
+    for i in 0..a.lists.len() { out.push_str("list $i ${a.lists[i]}\n") }
+    for i in 0..a.nums.len() { out.push_str("num $i ${a.nums[i]}\n") }
+    for i in 0..a.strs.len() {
+        let s = std.json.encode(std.text.from_utf8_lossy(a.str(i.to_u32())))
+        out.push_str("str $i $s\n")
+    }
+    for i in 0..a.funcs.len() { out.push_str("func $i ${a.funcs[i]}\n") }
+    for i in 0..a.classes.len() { out.push_str("class $i ${a.classes[i]}\n") }
+    for i in 0..a.members.len() { out.push_str("member $i ${a.members[i]}\n") }
+    std.sys.Stdio.write_out(out)?
+}

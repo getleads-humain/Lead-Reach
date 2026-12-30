@@ -1,0 +1,21 @@
+namespace web
+
+test "CSS zoom changes rendered geometry, not local CSSOM dimensions" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"""
+        <!doctype html><style>
+          #outer{zoom:2;width:200px;font-size:20px}
+          #inner{width:50%;padding:4px;border:2px solid}
+          #small{width:3em;zoom:50%}
+        </style>
+        <div id=outer><div id=inner><div id=small>hi</div></div></div>
+        """)
+    assert run(mut rt,"outer.getBoundingClientRect().width") == "400"
+    assert run(mut rt,"inner.getBoundingClientRect().width") == "224"
+    assert run(mut rt,"inner.offsetWidth+','+inner.clientWidth") == "112,108"
+    assert run(mut rt,"getComputedStyle(inner).width+','+getComputedStyle(inner).paddingLeft") == "100px,4px"
+    assert run(mut rt,"inner.currentCSSZoom+','+small.currentCSSZoom") == "2,1"
+    assert run(mut rt,"small.getBoundingClientRect().width") == "60"
+    assert run(mut rt,"outer.style.zoom='3';small.currentCSSZoom") == "1.5"
+}

@@ -1,0 +1,24 @@
+namespace css
+
+test "selector index drops inactive conditions and rebuilds on media changes" {
+    let d = dom.Document.new()
+    let root = d.root
+    let a = d.create_element("div")
+    d.append(root, a)
+    let e = Engine.new(Media {})
+    let before = e.index.other.len()
+    e.set_sheets([parse_sheet("""
+    @media (max-width: 500px) { * { width: 40px } }
+    @supports (display: not-a-display) { * { height: 50px } }
+    """, "")])
+    assert e.index.other.len() == before
+    let st = e.style_all(mut d)
+    assert st.pool[st.of_node[a.ix]].width == Dim.Auto
+    e.media.width = 400.0
+    e.restyle(mut d, mut st)
+    assert e.index.other.len() == before + 1
+    assert st.pool[st.of_node[a.ix]].width == Dim.Len(.Px(40.0))
+    e.media.width = 600.0
+    st = e.style_all(mut d)
+    assert st.pool[st.of_node[a.ix]].width == Dim.Auto
+}

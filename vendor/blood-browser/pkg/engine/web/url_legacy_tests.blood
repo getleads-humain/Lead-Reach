@@ -1,0 +1,51 @@
+namespace web
+
+test "links use document query encoding but URL and URLSearchParams do not" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.encoding = "Shift_JIS"
+    rt.host.doc.url = "https://example.test/a"
+    let node = rt.host.doc.create_element("a")
+    rt.host.doc.set_attr(node,base.atom.HREF,"/日本?あ=🙂#日")
+    assert HTMLHyperlinkElementUtils_href(mut rt,node) == "https://example.test/%E6%97%A5%E6%9C%AC?%82%A0=%26%23128578%3B#%E6%97%A5"
+    let url = URL_new(mut rt,"https://example.test/?あ",.None)?
+    assert URL_search(rt,url) == "?%E3%81%82"
+}
+
+test "legacy form and query encoders keep separate escaping and JIS states" {
+    let h = Host.offline()?
+    defer h.close()
+    let i = legacy_index(mut h,"iso-2022-jp")
+    assert legacy_encode(h.network.encodings[i],"あ",false) == "%1B$$B$%22%1B(B"
+    assert legacy_encode(h.network.encodings[i],"あ",true) == "%1B%24B%24%22%1B%28B"
+    let k = legacy_index(mut h,"euc-kr")
+    assert legacy_encode(h.network.encodings[k],"가 x",true) == "%B0%A1+x"
+    let t = legacy_index(mut h,"big5")
+    assert legacy_encode(h.network.encodings[t],"中",true) == "%A4%A4"
+    let s = legacy_index(mut h,"windows-1252")
+    assert legacy_encode(h.network.encodings[s],"€",false) == "%80"
+}
+
+test "named form target navigates the frame, never the outer page" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<iframe name='result'></iframe><form action='/test' target='result' accept-charset='euc-jp'><input name='q' value='あ'></form>","https://example.test/")
+    let _ = p.evaluate("document.querySelector('form').submit()")?
+    assert p.host.html_api.navigation.is_none()
+    let owner = p.host.doc.find(p.host.doc.root,base.atom.IFRAME)
+    let id = p.host.view.frames.get(owner.ix)?
+    assert id < p.host.documents() && p.host.parked[id].doc.url == "https://example.test/test?q=%A4%A2"
+}
+
+test "GBK and gb18030 keep legacy two-byte mappings on output only" {
+    let h = Host.offline()?
+    defer h.close()
+    for name in ["GBK", "gb18030"] {
+        let i = legacy_index(mut h,name)
+        let text = "\u{e78d}\u{fe10}\u{e843}\u{9fb9}\u{e864}"
+        assert legacy_encode(h.network.encodings[i],text,false) == "%A6%D9%A6%D9%FE~%FE~%FE%A0"
+        assert legacy_encode(h.network.encodings[i],text,true) == "%A6%D9%A6%D9%FE%7E%FE%7E%FE%A0"
+        assert html.decode([0xa6,0xd9,0xfe,0x7e,0xfe,0xa0],name) == "\u{fe10}\u{9fb9}\u{9fbb}"
+    }
+}

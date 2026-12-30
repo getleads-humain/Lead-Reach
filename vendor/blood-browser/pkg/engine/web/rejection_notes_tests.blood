@@ -1,0 +1,61 @@
+namespace web
+
+test "uncaught rejections keep one frame and count repeats without suppressing delivery" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("""
+        <body><script>
+        var calls=0;
+        onunhandledrejection=()=>{calls++};
+        function bad(){ Promise.reject(new TypeError('no method')) }
+        for(let i=0;i<220;i++){bad();if(i===3) Promise.reject('different')}
+        </script>
+        """, "https://example.test/a")
+    p.wait(.Load, 2000)?
+    p.wait(.Delay(25), 1000)?
+    assert p.evaluate("calls")? == "221"
+    assert p.host.notes.len() == 2
+    let first = p.host.notes[0]
+    assert first.contains("TypeError: no method")
+    assert first.contains("at bad (https://example.test/a:")
+    assert !first.contains("\n")
+    assert first.ends_with("(×220)")
+    assert p.host.notes[1] == "Unhandled promise rejection: different"
+}
+
+test "diagnostics never execute rejected object getters or string conversions" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("""
+        <script>
+        var calls=0;
+        Promise.reject({get stack(){calls++},toString(){calls++}});
+        Promise.reject(new DOMException('failed','AbortError'));
+        </script>
+        """, "https://example.test/")
+    p.wait(.Load, 2000)?
+    p.wait(.Delay(25), 1000)?
+    assert p.evaluate("calls")? == "0"
+    assert p.host.notes.len() == 2
+    assert p.host.notes[1].contains("AbortError: failed")
+}
+
+test "DOMException stack, inspector and rejection notes agree on the native name and first frame" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("""
+        <body><script>
+        function request(){return new DOMException('unavailable','NetworkError')}
+        const failure=request();
+        Promise.reject(failure);
+        </script>
+        """, "https://example.test/a")
+    p.wait(.Load, 2000)?
+    p.wait(.Delay(25), 1000)?
+    assert p.evaluate("failure.stack.startsWith('NetworkError: unavailable')")? == "true"
+    assert p.host.notes.len() == 1
+    assert p.host.notes[0].contains("NetworkError: unavailable — at request")
+    assert p.host.tools.events.len() == 1
+    assert p.host.tools.events[0] is .Exception { text, .. } && text.starts_with("NetworkError: unavailable")
+}

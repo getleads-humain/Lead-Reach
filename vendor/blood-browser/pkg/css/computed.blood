@@ -1,0 +1,563 @@
+/// Computed style: what layout and paint read. Every length is in CSS px, except percentages,
+/// which only layout can resolve.
+namespace css
+
+/// A length that may depend on a percentage: `px + pct% of the reference`. `Expr` is a `min()`,
+/// `max()`, `clamp()` or other mix that isn't linear: an index into `Styles.exprs`.
+@derive(Copy, Eq, Show)
+pub enum Len { Px(f32), Pct(f32), Calc { px: f32, pct: f32 }, Expr(u32) }
+
+/// `width`, `min-width`, `flex-basis`, a grid track side and the rest that also take keywords.
+@derive(Copy, Eq, Show)
+pub enum Dim { Auto, None, Len(Len), MinContent, MaxContent, FitContent, FitContentLen(Len), Content, Stretch }
+
+/// `margin` and the insets.
+@derive(Copy, Eq, Show)
+pub enum LenAuto { Auto, Len(Len) }
+
+@derive(Copy, Eq, Show)
+pub enum Display {
+    None, Contents, Inline, Block, FlowRoot, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, ListItem
+    Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell
+    TableColumnGroup, TableColumn, TableCaption, Ruby, RubyBase, RubyText
+}
+
+@derive(Copy, Eq, Show)
+pub enum Position { Static, Relative, Absolute, Fixed, Sticky }
+
+@derive(Copy, Eq, Show)
+pub enum Float { None, Left, Right }
+
+@derive(Copy, Eq, Show)
+pub enum Clear { None, Left, Right, Both }
+
+@derive(Copy, Eq, Show)
+pub enum Overflow { Visible, Hidden, Clip, Scroll, Auto }
+
+@derive(Copy, Eq, Show)
+pub enum Visibility { Visible, Hidden, Collapse }
+
+@derive(Copy, Eq, Show)
+pub enum BoxSizing { ContentBox, BorderBox }
+
+@derive(Copy, Eq, Show)
+pub enum BorderStyle { None, Hidden, Dotted, Dashed, Solid, Double, Groove, Ridge, Inset, Outset }
+
+@derive(Copy, Eq, Show)
+pub struct BorderSide { pub width: f32, pub style: BorderStyle, pub color: base.Color }
+
+/// Horizontal and vertical radius of one corner.
+@derive(Copy, Eq, Show)
+pub struct Radius { pub x: Len, pub y: Len }
+
+@derive(Copy, Eq, Show)
+pub enum TextAlign { Start, End, Left, Right, Center, Justify, MatchParent, WebkitCenter, WebkitLeft, WebkitRight }
+
+@derive(Copy, Eq, Show)
+pub enum WhiteSpace { Normal, NoWrap, Pre, PreWrap, PreLine, BreakSpaces }
+
+@derive(Copy, Eq, Show)
+pub enum WordBreak { Normal, BreakAll, KeepAll, BreakWord }
+
+@derive(Copy, Eq, Show)
+pub enum OverflowWrap { Normal, BreakWord, Anywhere }
+
+@derive(Copy, Eq, Show)
+pub enum TextTransform { None, Uppercase, Lowercase, Capitalize, FullWidth, FullSizeKana }
+
+@derive(Copy, Eq, Show)
+pub enum Direction { Ltr, Rtl }
+
+@derive(Copy, Eq, Show)
+pub enum UnicodeBidi { Normal, Embed, Isolate, BidiOverride, IsolateOverride, Plaintext }
+
+@derive(Copy, Eq, Show)
+pub enum TextOrientation { Mixed, Upright, Sideways }
+
+@derive(Copy, Eq, Show, Hash)
+pub enum WritingMode { HorizontalTb, VerticalRl, VerticalLr, SidewaysRl, SidewaysLr }
+
+@derive(Copy, Eq, Show)
+pub enum VerticalAlign { Baseline, Sub, Super, Top, TextTop, Middle, Bottom, TextBottom, Len(Len) }
+
+@derive(Copy, Eq, Show)
+pub enum LineHeight { Normal, Number(f32), Px(f32) }
+
+@derive(Copy, Eq, Show)
+pub enum LineStyle { Solid, Double, Dotted, Dashed, Wavy }
+
+/// `text-decoration-line` as bits: 1 underline, 2 overline, 4 line-through.
+@derive(Copy, Eq, Show)
+pub struct Decoration { pub lines: u8, pub style: LineStyle, pub color: base.Color, pub thickness: Dim, pub offset: Dim }
+
+@derive(Copy, Eq, Show)
+pub enum ListStyleType {
+    None, Disc, Circle, Square, Decimal, DecimalLeadingZero, LowerRoman, UpperRoman, LowerAlpha, UpperAlpha, LowerGreek
+    DisclosureOpen, DisclosureClosed
+    /// A quoted string or a `@counter-style` name: an index into `Styles.strings`.
+    Str(u32), Custom(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum FlexDirection { Row, RowReverse, Column, ColumnReverse }
+
+@derive(Copy, Eq, Show)
+pub enum FlexWrap { NoWrap, Wrap, WrapReverse }
+
+/// `align-*` and `justify-*`. `Normal` and `Auto` mean what each property says they mean.
+@derive(Copy, Eq, Show)
+pub enum Align {
+    Auto, Normal, Stretch, Start, End, Center, FlexStart, FlexEnd, SelfStart, SelfEnd, Left, Right
+    Baseline, LastBaseline, SpaceBetween, SpaceAround, SpaceEvenly
+}
+
+@derive(Copy, Eq, Show)
+pub enum ObjectFit { Fill, Contain, Cover, None, ScaleDown }
+
+@derive(Copy, Eq, Show)
+pub enum BorderCollapse { Separate, Collapse }
+
+@derive(Copy, Eq, Show)
+pub enum Repeat { Repeat, NoRepeat, Space, Round }
+
+@derive(Copy, Eq, Show)
+pub enum BoxArea { BorderBox, PaddingBox, ContentBox, Text }
+
+@derive(Copy, Eq, Show)
+pub enum BgSize { Auto, Cover, Contain, Dims { w: Dim, h: Dim } }
+
+@derive(Copy)
+pub struct GradientStop {
+    pub color: base.Color
+    pub at: Option<Len>
+    pub hint: bool = false
+    /// Endpoint converted once for explicit 'in <color-space>' interpolation.
+    pub endpoint: Option<WideColor> = .None
+    pub hue: u16 = kw.SHORTER
+}
+
+pub enum Image {
+    None
+    /// Absolute URL.
+    Url(str)
+    /// Angle in degrees, 0 is up and 90 is right.
+    Linear { angle: f32, corner: Option<(i8, i8)>, stops: Vec<GradientStop>, repeating: bool }
+    /// `size` 0..=3 are closest-side, closest-corner, farthest-side, farthest-corner; 4 uses `rx`, `ry`.
+    Radial { circle: bool, size: u8, rx: Len, ry: Len, x: Len, y: Len, stops: Vec<GradientStop>, repeating: bool }
+    Conic { angle: f32, x: Len, y: Len, stops: Vec<GradientStop>, repeating: bool }
+    /// `-webkit-gradient()`: from one point to another, or from one circle to another. Stops in order.
+    Between { x0: Len, y0: Len, r0: f32, x1: Len, y1: Len, r1: f32, radial: bool, stops: Vec<(f32, base.Color)> }
+}
+
+pub enum Composite { Add, Subtract, Intersect, Exclude }
+
+/// One layer of a background or a mask.
+pub struct BgLayer {
+    /// Same numbering as ComputedStyle.blend; masks use normal.
+    pub blend: u8 = 0
+    pub image: Image
+    pub x: Len
+    pub y: Len
+    pub size: BgSize
+    pub repeat_x: Repeat
+    pub repeat_y: Repeat
+    pub origin: BoxArea
+    pub clip: BoxArea
+    /// `background-attachment: fixed`.
+    pub fixed: bool = false
+    /// How a mask layer goes with those below it.
+    pub composite: Composite = .Add
+}
+
+@derive(Copy, Eq, Show)
+pub struct Shadow { pub dx: f32, pub dy: f32, pub blur: f32, pub spread: f32, pub color: base.Color, pub inset: bool }
+
+/// One transform function. Percentages resolve against the border box in layout.
+@derive(Copy, Eq, Show)
+pub enum TransformOp {
+    Translate(Len, Len), Scale(f32, f32)
+    /// Degrees.
+    Rotate(f32)
+    Skew(f32, f32), Matrix(base.Affine), Matrix3d([f32;16])
+}
+
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    Blur(f32), Brightness(f32), Contrast(f32), Grayscale(f32), HueRotate(f32), Invert(f32), Opacity(f32), Saturate(f32)
+    Sepia(f32), DropShadow(Shadow)
+    /// Local SVG filter id in Styles.strings.
+    Reference(u32)
+}
+
+@derive(Eq)
+pub enum Track {
+    Size(Dim), Fr(f32)
+    MinMax { min: Dim, max: Dim, max_fr: f32 }
+    /// `repeat(auto-fill | auto-fit, ...)`; fixed counts are expanded when parsing.
+    AutoRepeat { fit: bool, tracks: Vec<Track>, names: Vec<Vec<base.Atom>> }
+}
+
+/// Tracks and the line names around them: `names[i]` are the names of the line before track `i`.
+@derive(Eq)
+pub struct TrackList {
+    pub tracks: Vec<Track>
+    pub names: Vec<Vec<base.Atom>>
+    pub subgrid: bool = false
+    /// Subgrid repeat(auto-fill, [names] ...) depends on the inherited span.
+    pub auto_line_at: u32 = 0
+    pub auto_names: Vec<Vec<base.Atom>> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum GridLine { Auto, Line(i32), Span(u32), Named { name: base.Atom, nth: i32 }, SpanNamed { name: base.Atom, nth: u32 } }
+
+@derive(Eq)
+pub enum Content {
+    /// Normal, or `none` on a pseudo-element: no box.
+    Normal, None
+    Str(str), Url(str)
+    /// `attr()` is already substituted; `sep` is "" for `counter()`.
+    Counter { name: base.Atom, sep: str, style: ListStyleType }
+    OpenQuote, CloseQuote, NoOpenQuote, NoCloseQuote
+    /// The slash: what follows is what to say instead of what is shown.
+    Alt
+}
+
+/// Inherited text properties, shared by many elements, so they live in their own pool.
+pub struct TextStyle {
+    /// Effective CSS zoom for layout. Font-size and spacing stay local.
+    pub zoom:f32 = 1.0
+    /// Preserve author colors when printing in economy mode.
+    pub print_exact: bool = false
+    /// Whether decoration strokes may leave gaps beneath the text.
+    pub skip_ink: bool = true
+    /// Used color-scheme (not the prefers-color-scheme media query).
+    pub dark: bool = false
+    pub color: base.Color
+    pub families: Vec<str>
+    pub size: f32
+    pub weight: u16
+    pub slant: base.Slant
+    pub stretch: f32
+    pub line_height: LineHeight
+    /// Percentages inherit as percentages; resolve against each child's own font.
+    pub relative_spacing: Option<Len> = .None
+    pub letter_spacing: f32
+    pub word_spacing: f32
+    pub align: TextAlign
+    pub align_last: TextAlign
+    pub indent: Len
+    pub transform: TextTransform
+    pub white_space: WhiteSpace
+    pub balance: bool = false
+    pub pretty: bool = false
+    pub word_break: WordBreak
+    pub overflow_wrap: OverflowWrap
+    pub hyphens_auto: bool
+    pub tab_size: f32
+    pub tab_size_px: bool
+    /// `ruby-overhang` other than `auto`: annotations keep off the text beside them.
+    pub ruby_apart: bool = false
+    pub direction: Direction
+    pub writing_mode: WritingMode
+    pub orientation: TextOrientation = .Mixed
+    pub visibility: Visibility
+    pub list_type: ListStyleType
+    pub list_image: Image
+    pub list_inside: bool
+    pub border_collapse: BorderCollapse
+    pub border_spacing: base.Size
+    pub caption_bottom: bool
+    pub empty_cells_hide: bool
+    pub small_caps: bool
+    /// Capitals and figures are small too.
+    pub all_small: bool = false
+    /// The mark drawn over each letter, "" for none.
+    pub emphasis: str = ""
+    pub emphasis_color: Option<base.Color> = .None
+    pub emphasis_under: bool = false
+    pub kerning: bool
+    pub ligatures: bool
+    pub space_all: bool = false
+    /// Font aspect to preserve (-1: none; -2: take it from the primary face).
+    pub adjust_ratio: f32 = -1.0
+    pub adjust_metric: u16 = kw.EX_HEIGHT
+    pub optical_sizing: bool = true
+    pub variations: Vec<(str, f32)> = []
+    pub features: Vec<(str, u32)>
+    /// Font features that the `font-variant-*` properties ask for, each with the property it is from.
+    pub variants: Vec<(u16, str, u32)> = []
+    pub shadows: Vec<Shadow>
+    pub fill: Option<base.Color>
+    /// `-webkit-text-stroke`: its paint order may put the fill over the outline.
+    pub stroke_width: f32 = 0.0
+    /// CSS `paint-order`: the position of text stroke relative to fill.
+    pub stroke_order: u8 = 1
+    pub stroke: Option<base.Color> = .None
+    /// Opening and closing marks in pairs. Empty means the language's own.
+    pub quotes: Vec<str> = []
+    pub lang: str
+    pub pointer_events: bool
+    pub cursor: str
+}
+
+/// Everything that isn't inherited. Rare groups are behind `Vec`s, which cost nothing when empty.
+pub struct ComputedStyle {
+    /// Index into `Styles.texts`.
+    pub text: u32
+    pub display: Display
+    /// Display before blockification by float, position or a flex parent, for static position.
+    pub display_original: Display
+    pub position: Position
+    pub float: Float
+    pub clear: Clear
+    pub overflow_x: Overflow
+    pub overflow_y: Overflow
+    pub box_sizing: BoxSizing
+    pub width: Dim
+    pub height: Dim
+    pub min_width: Dim
+    pub min_height: Dim
+    pub max_width: Dim
+    pub max_height: Dim
+    /// 0 when `auto`.
+    pub aspect_ratio: f32
+    /// `auto <ratio>`: replaced elements prefer their own.
+    pub aspect_auto: bool
+    /// Top, right, bottom, left, as everywhere below.
+    pub margin: [LenAuto; 4]
+    pub padding: [Len; 4]
+    pub inset: [LenAuto; 4]
+    pub border: [BorderSide; 4]
+    /// Top-left, top-right, bottom-right, bottom-left.
+    pub radius: [Radius; 4]
+    pub outline: BorderSide
+    pub outline_offset: f32
+    pub background: base.Color
+    /// First is on top.
+    pub bg_layers: Vec<BgLayer>
+    pub mask_layers: Vec<BgLayer>
+    pub box_shadows: Vec<Shadow>
+    pub opacity: f32
+    pub z_index: Option<i32>
+    pub vertical_align: VerticalAlign
+    pub decoration: Decoration
+    pub text_overflow_ellipsis: bool
+    /// `-webkit-line-clamp`, 0 for none.
+    pub line_clamp: u32
+    /// The unprefixed `line-clamp`, which layout knows, but no property sets: Chrome 151 doesn't have it either.
+    pub standard_clamp: bool = false
+    pub unicode_bidi: UnicodeBidi
+    pub transform: Vec<TransformOp>
+    /// The individual `translate`, `rotate` and `scale` come first in `transform` already.
+    pub transform_origin: (Len, Len)
+    pub filters: Vec<Filter>
+    pub backdrop_filters: Vec<Filter>
+    pub blend: u8
+    pub isolate: bool
+    /// A stacking context without a value that makes one: perspective, or `will-change` that announces one.
+    pub will_change_stacking: bool
+    /// The same for the container of everything in the box that is placed, fixed boxes included.
+    pub will_change_contains: bool = false
+    pub perspective: bool = false
+    /// `clip-path` as written, "" for none.
+    pub clip_path: str
+    pub object_fit: ObjectFit
+    pub object_position: (Len, Len)
+    pub table_layout_fixed: bool
+    pub flex_direction: FlexDirection
+    pub flex_wrap: FlexWrap
+    pub flex_grow: f32
+    pub flex_shrink: f32
+    pub flex_basis: Dim
+    pub order: i32
+    pub justify_content: Align
+    pub align_content: Align
+    pub align_items: Align
+    pub align_self: Align
+    pub justify_items: Align
+    pub justify_self: Align
+    /// Which of the six are `safe`: bit 0 for `justify-content`, and so on in this order.
+    pub safe: u8 = 0
+    pub row_gap: Dim
+    pub column_gap: Dim
+    pub grid: Option<std.Box<GridStyle>>
+    pub grid_column: (GridLine, GridLine)
+    pub grid_row: (GridLine, GridLine)
+    /// 0 when `auto`.
+    pub column_count: u32
+    pub column_width: Dim
+    pub column_rule: BorderSide
+    pub column_span_all: bool
+    /// Every line of a broken inline box has its own border, padding and corners.
+    pub decoration_clone: bool = false
+    pub content: Vec<Content>
+    pub counter_reset: Vec<(base.Atom, i32)>
+    pub counter_increment: Vec<(base.Atom, i32)>
+    pub counter_set: Vec<(base.Atom, i32)>
+    pub appearance_none: bool
+    pub contain: u8
+    pub content_visibility_hidden: bool
+    pub content_visibility_auto: bool = false
+    pub container_type: u8
+}
+
+@derive(Eq)
+pub struct GridStyle {
+    pub columns: TrackList
+    pub rows: TrackList
+    pub auto_columns: Vec<Track>
+    pub auto_rows: Vec<Track>
+    pub flow_column: bool
+    pub dense: bool
+    /// `grid-template-areas`: rows of names, `NO_ATOM` for `.`.
+    pub areas: Vec<Vec<base.Atom>>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Pseudo { None, Before, After, Marker, FirstLine, FirstLetter, Placeholder, Selection, Backdrop, FileSelectorButton, DetailsContent, Scrollbar, Vendor }
+
+/// Computed styles of a document. Elements with equal styles may share one entry.
+pub struct Styles {
+    /// Keep a sparse list of dimensions that need the selected face at
+    /// layout time. The ordinary computed fields remain valid fallbacks.
+    pub metric_sizes: Vec<MetricSize> = []
+    /// Direct ch sizing values, indexed by style and physical property.
+    /// Layout resolves these against the selected font after font loading.
+    pub ch_sizes: Vec<(u32,u16,f32)> = []
+    pub shapes: Map<u32,FloatShape> = Map.new()
+    pub cyclic_symbols: Map<str,Vec<str>> = Map.new()
+    /// A single subtree restyled by appending to the previous version's
+    /// pools. Layout may validate and reuse unaffected boxes.
+    pub local_edit: base.NodeId = base.NO_NODE
+    pub local_edits: u32 = 0
+    pub local_delta:u64 = 1
+    /// Last unobserved inline root measurement, valid only at this style version.
+    pub measure_version:u64 = 0
+    pub measure_name:str = ""
+    pub containers: Vec<base.NodeId> = []
+    /// Sparse computed longhands, indexed like pool. Optional for synthetic layout fixtures.
+    pub resolved: Vec<Resolved> = []
+    /// By `NodeId.ix`: index into `pool`, or `NO_STYLE` for nodes that aren't rendered or aren't
+    /// elements.
+    pub of_node: Vec<u32>
+    pub pool: Vec<ComputedStyle>
+    /// Slots of `pool` and `texts` that nothing uses, for the styles to come (see slots.blood).
+    pub free: Vec<u32> = []
+    pub free_texts: Vec<u32> = []
+    /// How large the pool may get before another look for such slots.
+    pub enough: u64 = 0
+    pub texts: Vec<TextStyle>
+    /// Pseudo-elements that generate boxes, keyed by node and kind.
+    pub pseudos: Map<(u32, Pseudo), u32>
+    /// Styles of others that don't show, made because someone asked, until the next change.
+    pub asked_for: Map<(u32, Pseudo), u32> = Map.new()
+    /// By node: what its style was made from, to keep it when a walk finds the same again.
+    pub prints: Vec<Print> = []
+    /// What the entries of `bases` for elements were made from, and the cascade's result for them. Their
+    /// own `resolved` won't do: lengths in it are in px already, and an animated font size changes those in em.
+    /// Rules that match elements whose parents keep changing what they pass on. Good until something can match
+    /// them in another way.
+    pub hits_of: Map<u32, Vec<Hit>> = Map.new()
+    /// See Engine.explain.
+    pub tally: [u64;5] = [0;5]
+    pub base_prints: Map<u32, Still> = Map.new()
+    /// Styles that children can't tell from an older one, and that one.
+    pub family: Map<u32, u32> = Map.new()
+    /// Styles from which a child inherits something that isn't inherited by itself.
+    pub asked: Set<u32> = Set.new()
+    /// Some of these have custom properties of their own, so that not all who inherit them point to the same.
+    pub family_vars: bool = false
+    /// What a set of inputs gave before, in this pool.
+    pub made: Map<(u64, u64), Made> = Map.new()
+    /// By node: what stood for its parent's style when its own was made.
+    pub under: Vec<u32> = []
+    /// By node: the last walk that came by, and the number of the current one.
+    pub met: Vec<u32> = []
+    pub walk: u32 = 0
+    /// Styles of animated elements without their animations.
+    pub bases: Map<(u32, Pseudo), u32> = Map.new()
+    /// Normal style id to the same cascade including @starting-style.
+    pub starts: Map<u32, u32> = Map.new()
+    /// 1 when some style has a transition, 2 when some has an animation.
+    pub motion: u8 = 0
+    /// Box lengths to recompute with measured font metrics after layout demand.
+    pub font_lengths: Vec<FontLength> = []
+    /// Parent text styles needed to compute font-relative font sizes.
+    pub size_parents: Set<u32> = Set.new()
+    /// Root-relative font units use this face even inside a different family.
+    pub root_face: u32 = NO_STYLE
+    pub exprs: Vec<LenExpr>
+    /// By hash: the number of each of `exprs`.
+    pub expr_ids: Map<(u64, u64), Vec<u32>> = Map.new()
+    pub strings: Vec<str>
+    /// `dom.Document.version` these were computed for.
+    pub version: u64
+    /// Which pool these are: indexes keep their meaning as long as it stays the same. 0 for styles made by hand.
+    pub epoch: u64 = 0
+}
+
+pub const NO_STYLE: u32 = 0xFFFF_FFFF
+
+/// Non-linear length maths, resolved against a percentage base with `Styles.resolve`.
+@derive(Eq)
+pub enum LenExpr {
+    Sized { basis: Dim, formula: Calc }
+    Leaf(Len), Add(u32, u32), Mul(u32, f32), Min(Vec<u32>), Max(Vec<u32>)
+    Clamp { lo: u32, val: u32, hi: u32 }
+    /// Flat so that an arbitrarily long sum of nonlinear expressions cannot exhaust the stack.
+    Sum(Vec<u32>)
+    Math { name: u16, method: u16, args: Vec<u32> }
+}
+
+/// `l` in px, with percentages taken of `whole`.
+pub fn Styles.resolve(s: Styles, l: Len, whole: f32) -> f32 {
+    match l {
+        .Px(p) => p
+        .Pct(p) => whole * p / 100.0
+        .Calc { px, pct } => px + whole * pct / 100.0
+        .Expr(i) => s.eval(i, whole)
+    }
+}
+
+// A share of something that isn't known yet is NaN, and so is whatever is compared with it: `min(100%, 480px)` isn't
+// 480px while the container's own width depends on it.
+priv fn min_f32(a: f32, b: f32) -> f32 { if a < b || a.is_nan() { a } else { b } }
+priv fn max_f32(a: f32, b: f32) -> f32 { if a > b || a.is_nan() { a } else { b } }
+
+pub fn Styles.eval(s: Styles, i: u32, whole: f32) -> f32 {
+    match s.exprs[i] {
+        .Sized { .. } => s.used_size(.Len(.Expr(i)),whole,std.f32.NAN)
+        .Leaf(l) => s.resolve(l, whole)
+        .Add(a, b) => s.eval(a, whole) + s.eval(b, whole)
+        .Mul(a, k) => s.eval(a, whole) * k
+        .Sum(xs) => {
+            let sum: f32 = 0.0
+            for x in xs { sum += s.eval(x, whole) }
+            sum
+        }
+        .Math { name, method, args } => {
+            let values: Vec<f64> = []
+            for x in args {
+                let v = s.eval(x, whole)
+                if v.is_nan() { return v }
+                values.push(v.to_f64())
+            }
+            bounded(apply_fn(name, method, values, false) ?? 0.0)
+        }
+        .Min(xs) => {
+            let best = s.eval(xs[0], whole)
+            for x in xs { best = min_f32(best, s.eval(x, whole)) }
+            best
+        }
+        .Max(xs) => {
+            let best = s.eval(xs[0], whole)
+            for x in xs { best = max_f32(best, s.eval(x, whole)) }
+            best
+        }
+        .Clamp { lo, val, hi } => max_f32(s.eval(lo, whole), min_f32(s.eval(val, whole), s.eval(hi, whole)))
+    }
+}
+
+@derive(Copy)
+pub struct MetricSize { pub style:u32, pub property:u16, pub amount:f32, pub unit:Unit }

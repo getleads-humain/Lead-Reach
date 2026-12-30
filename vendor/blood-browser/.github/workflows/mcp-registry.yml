@@ -1,0 +1,56 @@
+name: MCP registry
+# List the exact npm version under io.github.context-dot-dev via GitHub OIDC.
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'context-dot-dev/blood-browser' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    concurrency: publish-mcp
+    runs-on: jog-4vcpu
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Publish
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          manifest="$GITHUB_WORKSPACE/packaging/mcp/server.json"
+          if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch && -z "$VERSION" ]]; then
+            # A standalone recovery dispatch has no requested version: use the latest release.
+            tag=$(gh release view --json tagName --jq .tagName)
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            VERSION=${tag#v}
+            manifest="$RUNNER_TEMP/released-server.json"
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$GITHUB_REPOSITORY/contents/packaging/mcp/server.json?ref=refs/tags/$tag" > "$manifest"
+          else
+            packaging/check-release.sh "$VERSION"
+          fi
+          mkdir "$RUNNER_TEMP/publisher" && cd "$RUNNER_TEMP/publisher"
+          gh release download v1.8.42 -R modelcontextprotocol/registry -p mcp-publisher_linux_amd64.tar.gz
+          echo 'f4d61a0bff64fb829bb9be5baaa09e9d1fa3f63ada3f25d2017ce3a4109ba694  mcp-publisher_linux_amd64.tar.gz' | sha256sum -c -
+          tar xzf mcp-publisher_linux_amd64.tar.gz mcp-publisher
+          jq --arg version "$VERSION" '(.version, .packages[].version) = $version' \
+            "$manifest" > server.json
+          ./mcp-publisher validate server.json
+          ./mcp-publisher wait-for-npm --timeout 5m server.json
+          test "$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)" = "v$VERSION"
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing server.json

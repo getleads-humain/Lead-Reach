@@ -1,0 +1,23 @@
+# docker compose up -d     browser control (CDP, WebDriver, BiDi) on port 9222, the HTTP API on port 9223
+# Both listen on this machine only. Set BLOOD_BROWSER_TOKEN in the environment or in a file named .env.
+x-browser: &browser
+  image: blood-browser
+  build: .
+  init: true
+  restart: unless-stopped
+  environment:
+    BLOOD_BROWSER_TOKEN: ${BLOOD_BROWSER_TOKEN:?set BLOOD_BROWSER_TOKEN, for example in a file named .env}
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  mem_limit: ${BLOOD_BROWSER_MEMORY:-4g}
+
+services:
+  browser:
+    <<: *browser
+    ports: ["127.0.0.1:${CDP_PORT:-9222}:9222"]
+  api:
+    <<: *browser
+    command: [api]
+    ports: ["127.0.0.1:${API_PORT:-9223}:9222"]

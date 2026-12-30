@@ -1,0 +1,75 @@
+namespace js
+
+priv fn install_lib_fundamentals(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: legacy_dispatch })
+    rt.install(rt.proto(P_OBJECT), m, [
+        Def { name: "__defineGetter__", id: 0, len: 2 }
+        Def { name: "__defineSetter__", id: 1, len: 2 }
+        Def { name: "__lookupGetter__", id: 2, len: 1 }
+        Def { name: "__lookupSetter__", id: 3, len: 1 }
+    ])
+}
+
+/// Annex B: stop even at a data property, and update just the indicated
+/// half of an existing accessor. Lookup observes Proxy traps in order.
+priv fn legacy_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    let v = legacy_access(mut rt, id, a) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn legacy_access(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let o = rt.to_object(rt.this(a))?
+    let f = rt.arg(a, 1)
+    if id < 2 && !rt.is_callable(f) { fail rt.type_error("Expected an accessor function") }
+    let k = rt.to_key(rt.arg(a, 0))?
+    if id < 2 {
+        let d = Desc {
+            get: if id == 0 { f } else { UNDEFINED }
+            set: if id == 1 { f } else { UNDEFINED }
+            value: UNDEFINED
+            flags: ENUMERABLE | CONFIGURABLE | HAS_ENUMERABLE | HAS_CONFIGURABLE | (if id == 0 { HAS_GET } else { HAS_SET })
+        }
+        if !rt.define_own(o.ix(), k, d)? { fail rt.type_error("Cannot define accessor") }
+        return UNDEFINED
+    }
+    while o.is_object() {
+        if rt.get_own(o.ix(), k)? is .Some(d) { return if id == 2 { d.get } else { d.set } }
+        o = rt.proto_of(o.ix())?
+    }
+    UNDEFINED
+}
+
+/// Only non-strict, ordinary functions expose their caller. Do not leak
+/// a strict caller or synthetic program entry through this legacy property.
+priv fn sloppy_caller(rt: Runtime, f: Value) -> Option<Value> {
+    if rt.class_of(f) != CLASS_FUNCTION { return .None }
+    let info = rt.funcs[rt.hidden(f, 0).ix()]
+    let ast = rt.units[info.unit].tree.funcs[info.index]
+    if info.strict || ast.is_generator || ast.is_async || !(ast.kind is .Normal) { return .None }
+    let i = rt.frames.len()
+    while i > 1 {
+        i -= 1
+        if rt.stack[rt.frames[i].base + 3] == f {
+            let frame = rt.frames[i - 1]
+            let caller = rt.funcs[frame.func]
+            if caller.index == 0 || caller.strict { break }
+            return .Some(rt.stack[frame.base + 3])
+        }
+    }
+    .Some(NULL)
+}
+
+priv fn class_source(mut rt: Runtime, info: Func) -> Value {
+    let ast = rt.units[info.unit].tree.funcs[info.index]
+    let start = ast.from
+    let end = ast.to
+    if ast.kind is .ClassConstructor | .DerivedConstructor {
+        for c in rt.units[info.unit].tree.classes {
+            if c.constructor == info.index { start = c.from; end = c.to; break }
+        }
+    }
+    let bytes = rt.units[info.unit].tree.source.slice(start.to_u64(), end.to_u64())
+    rt.str_wtf8(bytes)
+}

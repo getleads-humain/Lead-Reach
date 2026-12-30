@@ -1,0 +1,156 @@
+/// Decisions on a paused response. Keep bytes in the traffic gate until
+/// the page can see them. Neither a read nor an auth prompt spins a nested
+/// page loop: commands that need more bytes leave a pending answer.
+namespace app
+
+priv struct BodyRead {
+    raw: u64
+    session: u32
+    cmd: i64
+    stream: bool
+    size: u64
+}
+
+priv fn arm_response(c: Cdp, mut p: web.Page, raw: u64) {
+    let .Some(r) = c.net.reqs.get_view(raw) else { return }
+    if c.fetch.auth || r.intercept {
+        p.host.io.tap.gate.armed.insert(raw, r.req.stream)
+    }
+}
+
+priv fn response_pause(mut c: Cdp, mut p: web.Page, id: net.ReqId) {
+    let .Some(pause) = p.host.io.tap.gate.paused.get_view(id.raw) else { return }
+    let h = pause.head.clone()
+    if auth_wanted(mut c, id, h) { return }
+    let .Some(r) = c.net.reqs.get_view(id.raw) else { p.host.io.resume_response(id, .None); return }
+    if !r.intercept || !c.wanted(.Fetch) { p.host.io.resume_response(id, .None); return }
+    let request = request_json(c, r.req)
+    let headers = if h.wire is .Some(w) { std.json.encode(w.received) } else { std.json.encode(h.headers) }
+    let home = c.request_home(id.raw)
+    let fid = c.frames[frame_for_clients(c, home)].id.clone()
+    let kind = r.kind.clone()
+    let name = r.id.clone()
+    c.fetch.next += 1
+    let job = "interception-job-${c.fetch.next}.0"
+    edit(mut c.net.reqs, id.raw, { mut x => x.paused = job.clone(); x.head = .Some(h.clone()) })
+    c.emit_in(home, .Fetch, "Fetch.requestPaused", "{\"requestId\":\"$job\",\"request\":$request,\"frameId\":\"$fid\",\"resourceType\":\"$kind\",\"networkId\":\"$name\",\"responseStatusCode\":${h.status},\"responseStatusText\":${q(h.status_text)},\"responseHeaders\":$headers}")
+}
+
+priv fn finish_pause(mut c: Cdp, raw: u64) {
+    edit(mut c.net.reqs, raw, { mut r => r.paused = ""; r.auth_wait = false; r.stream = "" })
+    let all = std.mem.take(mut c.net.reads)
+    for r in move all {
+        if r.raw == raw { c.answer(r.session, r.cmd, .Err(cdp_fail("Request is no longer paused"))) }
+        else { c.net.reads.push(move r) }
+    }
+}
+
+priv fn disable_interception(mut c: Cdp, mut p: web.Page) {
+    // The tap belongs to the window group. A session on another
+    // popup must not drop a response gate on this one.
+    for raw in c.net.reqs.keys_view() { let _ = p.host.io.tap.gate.armed.remove(raw) }
+    let ids = std.slice.to_vec(p.host.io.tap.gate.paused.keys_view())
+    for raw in ids {
+        if !c.net.reqs.contains(raw) { continue }
+        finish_pause(mut c, raw)
+        p.host.io.resume_response(net.ReqId { raw }, .None)
+    }
+    let held: Vec<net.ReqId> = []
+    for i in 0..p.host.io.tap.held.len() {
+        let id = p.host.io.tap.held[i].0
+        if c.net.reqs.contains(id.raw) { held.push(id) }
+    }
+    for id in held { finish_pause(mut c, id.raw); let _ = p.host.io.release(id, .None) }
+    c.fetch.known.clear()
+    c.fetch.auth = false
+}
+
+priv fn resume_paused(mut c: Cdp, mut p: web.Page, id: net.ReqId, v: std.json.Value) fails { CdpError } {
+    let .Some(r) = p.host.io.tap.gate.paused.get_view(id.raw) else { fail cdp_fail("Expected a response pause") }
+    let h = r.head.clone()
+    if j_has(v, "responseCode") {
+        let status = j_num(v, "responseCode", 0.0)
+        if !(status >= 100.0 && status < 1000.0) { fail cdp_params("Invalid responseCode") }
+        h.status = status.to_u16()
+        h.status_text = reason(h.status)
+    }
+    if j_has(v, "responsePhrase") { h.status_text = j_str(v, "responsePhrase") }
+    if j_has(v, "responseHeaders") {
+        h.headers = header_list(j_at(v, "responseHeaders"))?
+        for x in mut h.headers { x.name = lower_ascii(x.name) }
+        h.wire = .None
+        // The I/O thread already saw the original Set-Cookie fields. Apply
+        // additions under the same credential policy as a supplied response.
+        if c.net.reqs.get_view(id.raw) is .Some(rec) && can_auth(rec.req) {
+            for field in h.headers {
+                if field.name == "set-cookie" && !r.head.headers.any({ old => old.name == field.name && old.value == field.value }) {
+                    p.host.io.send(.PutCookies([(rec.req.url.clone(), field.value.clone())]))
+                    p.host.tools.cookies_dirty = true
+                }
+            }
+        }
+        if c.net.reqs.get_view(id.raw) is .Some(rec) && rec.req.dest is .Fetch | .Xhr {
+            h.headers.retain { x => x.name != "set-cookie" && x.name != "set-cookie2" }
+        }
+    }
+    let retarget = r.head.status != h.status || web.header(r.head, "location") != web.header(h, "location")
+    finish_pause(mut c, id.raw)
+    if retarget {
+        h.hop.clear()
+        if c.net.reqs.get_view(id.raw) is .Some(rec) && mock_redirect(mut p, id, rec.req, h) { return }
+        if c.net.reqs.get_view(id.raw) is .Some(rec) && rec.req.dest is .Fetch | .Xhr {
+            h.headers.retain { x => x.name != "set-cookie" && x.name != "set-cookie2" }
+        }
+    }
+    p.host.io.resume_response(id, .Some(h))
+}
+
+priv fn body_ready(mut c: Cdp, p: web.Page, r: BodyRead) -> Option<str> {
+    let .Some(b) = p.host.io.tap.gate.paused.get_view(r.raw) else { return .None }
+    let .Some(rec) = c.net.reqs.get_view(r.raw) else { return .None }
+    if !r.stream {
+        if !b.done { return .None }
+        if b.body.view_of().is_valid_utf8() {
+            return .Some("{\"body\":${q(std.text.from_utf8(b.body) ?? "")},\"base64Encoded\":false}")
+        }
+        return .Some("{\"body\":\"${std.enc.base64_str(b.body, .Standard)}\",\"base64Encoded\":true}")
+    }
+    let from = std.num.min(b.body.len(), rec.offset)
+    if from == b.body.len() && !b.done { return .None }
+    let to = from + std.num.min(b.body.len() - from, r.size)
+    let str64 = std.enc.base64_str(b.body.view_of()[from..to], .Standard)
+    edit(mut c.net.reqs, r.raw, { mut x => x.offset = to })
+    .Some("{\"data\":\"$str64\",\"base64Encoded\":true,\"eof\":${b.done && to == b.body.len()}}")
+}
+
+priv fn read_paused(mut c: Cdp, p: web.Page, r: BodyRead) -> Option<str> fails { CdpError } {
+    if !p.host.io.tap.gate.paused.contains(r.raw) { fail cdp_params("No such response") }
+    if body_ready(mut c, p, r) is .Some(s) { return .Some(s.clone()) }
+    if c.net.reads.len() >= 256 { fail cdp_fail("Too many pending reads") }
+    c.net.reads.push(r.clone())
+    .None
+}
+
+priv fn answer_reads(mut c: Cdp, p: web.Page, raw: u64) {
+    if c.net.reads.is_empty() { return }
+    let list = std.mem.take(mut c.net.reads)
+    for r in move list {
+        if raw == r.raw && body_ready(mut c, p, r) is .Some(body) {
+            c.answer(r.session, r.cmd, .Ok(body.clone()))
+        } else { c.net.reads.push(move r) }
+    }
+}
+
+priv fn paused_stream(mut c: Cdp, p: web.Page, session: u32, cmd: i64, v: std.json.Value, close: bool) -> Option<str> fails { CdpError } {
+    let handle = j_str(v, "handle")
+    let found: Option<u64> = .None
+    c.net.reqs.for_each { k, r => if r.stream == handle { found = .Some(k) } }
+    let raw = found ?? fail cdp_params("Invalid stream handle")
+    if close {
+        edit(mut c.net.reqs, raw, { mut r => r.stream = "" })
+        return .Some("{}")
+    }
+    if j_has(v, "offset") { fail cdp_params("Response streams do not support seeking") }
+    let size = std.num.clamp(j_num(v, "size", 1048576.0).to_u64(), 1, 16_777_216)
+    read_paused(mut c, p, BodyRead { raw, session, cmd, stream: true, size })?
+}

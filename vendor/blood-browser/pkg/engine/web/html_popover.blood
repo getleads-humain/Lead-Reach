@@ -1,0 +1,239 @@
+namespace web
+
+@derive(Copy, Eq)
+pub enum PopKind { Auto, Manual, Hint, None }
+
+@derive(Copy)
+pub struct PopEntry {
+    pub doc: u32
+    pub node: base.NodeId
+    pub parent: base.NodeId
+    pub kind: PopKind
+}
+
+@derive(Copy)
+pub struct HtmlToggle {
+    pub node: base.NodeId = base.NO_NODE
+    pub was: bool = false
+    pub now: bool = false
+    pub source: base.NodeId = base.NO_NODE
+}
+
+priv fn toggle_event(mut rt: js.Runtime, e: HtmlToggle, before: bool) -> bool {
+    let h = new_event(mut rt, CLS_TOGGLE_EVENT, if before { "beforetoggle" } else { "toggle" }, EventInit { cancelable: before && e.now })
+    let open = rt.str("open")
+    let closed = rt.str("closed")
+    let source = wrap_node(mut rt, e.source)
+    event_field(mut rt, h, "oldState", if e.was { open } else { closed })
+    event_field(mut rt, h, "newState", if e.now { open } else { closed })
+    event_field(mut rt, h, "source", source)
+    let target = node_target(rt.host.doc, e.node)
+    dispatch_event(mut rt, target, h, true)
+}
+
+/// Coalesce changes until the toggle task starts, not until it returns:
+/// changing state from a toggle handler must create a separate transition.
+priv fn queue_toggle(mut h: Host, n: base.NodeId, now: bool, source: base.NodeId) {
+    if !h.o.scripts { return }
+    let i = field_ix(mut h, n)
+    let old = h.html_api.data[i].toggle
+    if old.node.is_some() { h.cancel_callback(.HtmlToggle, i) }
+    h.html_api.data[i].toggle = HtmlToggle { node: n, source, was: if old.node.is_some() { old.was } else { !now }, now }
+    h.schedule(.HtmlToggle, i, 0, false)
+}
+
+priv fn deliver_toggle(mut rt: js.Runtime, i: u32) {
+    if i >= rt.host.html_api.data.len() { return }
+    let e = std.mem.replace(mut rt.host.html_api.data[i].toggle, HtmlToggle {})
+    if e.node.is_some() { let _ = toggle_event(mut rt, e, false) }
+}
+
+priv fn pop_kind(d: dom.Document, n: base.NodeId) -> PopKind {
+    if !has_html(d, n, "popover") { return .None }
+    let attr: view str = ha(d, n, "popover")
+    if attr == "" || std.text.eq_ignore_ascii_case(attr, "auto") { return .Auto }
+    if std.text.eq_ignore_ascii_case(attr, "hint") { return .Hint }
+    .Manual
+}
+
+priv fn pop_open(d: dom.Document, n: base.NodeId) -> bool {
+    d.at(n).flags & dom.F_POPOVER_OPEN != 0
+}
+
+priv fn pop_unlist(mut h: Host, n: base.NodeId) {
+    let doc = h.at
+    h.html_api.popovers.retain { item => item.doc != doc || item.node != n }
+    html_flag(mut h.doc, n, dom.F_POPOVER_OPEN, false)
+}
+
+priv fn dismiss_removed(mut h: Host) {
+    if h.html_api.popovers.is_empty() { return }
+    let list = h.html_api.popovers.clone()
+    for e in list {
+        if e.doc == h.at && !connected(h.doc, e.node) {
+            pop_unlist(mut h, e.node)
+            queue_toggle(mut h, e.node, false, base.NO_NODE)
+        }
+    }
+}
+
+priv fn pop_attribute(mut h: Host, n: base.NodeId, name: base.Atom) {
+    refs_changed(mut h, n, name)
+    if h.doc.at(n).flags & dom.F_POPOVER_OPEN != 0 && h.doc.atoms.text(name) == "popover" {
+        let kind = pop_kind(h.doc, n)
+        let changed = false
+        for e in h.html_api.popovers {
+            if e.doc == h.at && e.node == n && e.kind != kind { changed = true; break }
+        }
+        if changed {
+            pop_unlist(mut h, n)
+            queue_toggle(mut h, n, false, base.NO_NODE)
+        }
+    }
+    if name == base.atom.OPEN && h.doc.is_element(n, base.atom.DIALOG) {
+        if h.doc.has_attr(n, name) { dialog_connected(mut h, n) }
+        else { dialog_unlist(mut h, n) }
+    }
+    if h.doc.atoms.text(name) == "popovertarget" && h.html_api.fields.lookup(html_key(h, n)) is .Some(i) {
+        h.html_api.data[i].pop_target = base.NO_NODE
+    }
+}
+
+priv fn pop_ancestor(h: Host, n: base.NodeId, source: base.NodeId, kind: PopKind) -> base.NodeId {
+    let found = base.NO_NODE
+    for e in h.html_api.popovers {
+        if e.doc != h.at || e.kind == .Manual || (kind == .Auto && e.kind == .Hint) { continue }
+        if host_including_ancestor(h.doc, e.node, n) || (source.is_some() && host_including_ancestor(h.doc, e.node, source)) {
+            found = e.node
+        }
+    }
+    found
+}
+
+/// Whether `n` is an enabled button whose commandfor invokes `target` as a popover.
+priv fn popover_command_invoker(rt: js.Runtime, n: base.NodeId, target: base.NodeId) -> bool {
+    if html_tag(rt.host.doc, n) != "button" || control_disabled(rt.host.doc, n) { return false }
+    if HTMLButtonElement_command_for_element(rt, n) != target { return false }
+    HTMLButtonElement_command(rt.host.doc, n) is "show-popover" | "hide-popover" | "toggle-popover"
+}
+
+/// Resolve an endpoint of a primary pointer press to the open auto/hint
+/// popover which owns it, or to an open popover targeted by its invoker.
+/// Invokers count as inside their target even when the pointer is on a child.
+priv fn pop_light_target(rt: js.Runtime, n: base.NodeId) -> base.NodeId {
+    if n.is_none() { return base.NO_NODE }
+    let found = base.NO_NODE
+    for e in rt.host.html_api.popovers {
+        if e.doc != rt.host.at || e.kind == .Manual { continue }
+        if host_including_ancestor(rt.host.doc, e.node, n) { found = e.node; continue }
+        let at = n
+        while at.is_some() {
+            if PopoverTargetAttributes_popover_target_element(rt, at) == e.node || popover_command_invoker(rt, at, e.node) { found = e.node; break }
+            at = rt.host.doc.at(at).parent
+        }
+    }
+    found
+}
+
+/// Light-dismiss only after a complete primary press whose two endpoints have
+/// the same popover relationship. This keeps drags, cross-popover presses and
+/// non-primary input from closing an unrelated stack.
+priv fn pop_light_dismiss(mut rt: js.Runtime, keep_down: base.NodeId, up: base.NodeId) {
+    if up.is_none() { return }
+    let keep_up = pop_light_target(rt, up)
+    if keep_down != keep_up { return }
+    pop_close_above(mut rt, keep_down, false) ?? {}
+}
+
+priv fn pop_close_above(mut rt: js.Runtime, keep: base.NodeId, hints_only: bool) fails { js.Throw } {
+    let close: Vec<base.NodeId> = []
+    let i = rt.host.html_api.popovers.len()
+    while i > 0 {
+        i -= 1
+        let e = rt.host.html_api.popovers[i]
+        if e.doc != rt.host.at || e.kind == .Manual { continue }
+        if e.node == keep { break }
+        if !hints_only || e.kind == .Hint { close.push(e.node) }
+    }
+    for n in close {
+        if pop_open(rt.host.doc, n) { let _ = pop_transition(mut rt, n, false, base.NO_NODE, false)? }
+    }
+}
+
+priv fn pop_escape(mut rt: js.Runtime) -> bool {
+    let at = base.NO_NODE
+    for e in rt.host.html_api.popovers {
+        if e.doc == rt.host.at && e.kind != .Manual { at = e.node }
+    }
+    if at.is_none() { return false }
+    let _ = pop_transition(mut rt, at, false, base.NO_NODE, false) ?? false
+    true
+}
+
+priv fn pop_transition(mut rt: js.Runtime, n: base.NodeId, show: bool, source: base.NodeId, cascade: bool) -> bool fails { js.Throw } {
+    let kind = pop_kind(rt.host.doc, n)
+    if kind == .None { fail dom_error(mut rt, "NotSupportedError", "Not supported on elements that are not popovers.") }
+    if !connected(rt.host.doc, n) { fail dom_error(mut rt, "InvalidStateError", "Invalid on disconnected popover elements.") }
+    let was = pop_open(rt.host.doc, n)
+    if show == was { return was }
+    let i = field_ix(mut rt.host, n)
+    if show && rt.host.html_api.data[i].modal { fail html_error(mut rt, "InvalidStateError") }
+    let nested = rt.host.html_api.data[i].changing
+    if nested && show { return was }
+    rt.host.html_api.data[i].changing = true
+    defer { rt.host.html_api.data[i].changing = nested }
+    let event = HtmlToggle { node: n, was, now: show, source }
+    if show && !toggle_event(mut rt, event, true) { return false }
+    let parent = base.NO_NODE
+    if kind != .Manual && cascade && !nested {
+        if show {
+            parent = pop_ancestor(rt.host, n, source, kind)
+            pop_close_above(mut rt, parent, kind == .Hint)?
+        } else { pop_close_above(mut rt, n, false)? }
+    }
+    if show {
+        if !connected(rt.host.doc, n) || rt.host.html_api.data[i].modal { fail html_error(mut rt, "InvalidStateError") }
+        if pop_kind(rt.host.doc, n) == .None { fail dom_error(mut rt, "NotSupportedError", "Not supported on elements that are not popovers.") }
+        if pop_kind(rt.host.doc, n) != kind { fail html_error(mut rt, "InvalidStateError") }
+        let old = input_focused(rt.host)
+        rt.host.html_api.data[i].restore_focus = old
+        rt.host.html_api.popovers.push(PopEntry { doc: rt.host.at, node: n, kind, parent })
+        html_flag(mut rt.host.doc, n, dom.F_POPOVER_OPEN, true)
+        queue_toggle(mut rt.host, n, true, source)
+        let at = n
+        while at.is_some() {
+            if rt.host.doc.at(at).kind is .Element && has_html(rt.host.doc, at, "autofocus") && can_focus(rt.host.doc, at) {
+                focus_request(mut rt, at, FocusOptions {})
+                break
+            }
+            at = rt.host.doc.next_in(at, n)
+        }
+    } else {
+        if !nested { let _ = toggle_event(mut rt, event, true) }
+        if !pop_open(rt.host.doc, n) { return false }
+        let focus = input_focused(rt.host)
+        let old = rt.host.html_api.data[i].restore_focus
+        pop_unlist(mut rt.host, n)
+        queue_toggle(mut rt.host, n, false, source)
+        if focus.is_some() && host_including_ancestor(rt.host.doc, n, focus) { input_focus(mut rt, old) }
+    }
+    pop_open(rt.host.doc, n)
+}
+
+priv fn pop_invoke(mut rt: js.Runtime, n: base.NodeId, force: Option<bool>, source: base.NodeId) {
+    let show = force ?? !pop_open(rt.host.doc, n)
+    let _ = pop_transition(mut rt, n, show, source, true) ?? false
+}
+pub fn HTMLElement_show_popover(mut rt: js.Runtime, this: base.NodeId, options: ShowPopoverOptions) fails { js.Throw } {
+    let _ = pop_transition(mut rt, this, true, options.source, true)?
+}
+pub fn HTMLElement_hide_popover(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
+    let _ = pop_transition(mut rt, this, false, base.NO_NODE, true)?
+}
+pub fn HTMLElement_toggle_popover(mut rt: js.Runtime, this: base.NodeId, options: js.Value) -> bool fails { js.Throw } {
+    let opts = TogglePopoverOptions {}
+    if options.is_object() { opts = TogglePopoverOptions.from_js(mut rt, options)? }
+    else if !options.is_nullish() { opts.force = .Some(rt.truthy(options)) }
+    let show = opts.force ?? !pop_open(rt.host.doc, this)
+    pop_transition(mut rt, this, show, opts.base.source, true)?
+}

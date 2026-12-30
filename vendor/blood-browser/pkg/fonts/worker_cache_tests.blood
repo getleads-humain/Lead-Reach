@@ -1,0 +1,33 @@
+namespace fonts
+
+test "decoded web font cache never reuses a family name or accepts a changed payload" {
+    let cache = WebCache {}
+    let first = FontDb.new()
+    let a = first.declare_web(WebFace { family:"Alpha" })
+    assert first.load_cached(a,fix(FIX_WEB),mut cache)
+    let second = FontDb.new()
+    let b = second.declare_web(WebFace { family:"Bravo" })
+    assert second.load_cached(b,fix(FIX_WEB),mut cache)
+    assert cache.items.len()==1 && second.files[0].path=="Bravo"
+    let c = second.declare_web(WebFace { family:"Charlie" })
+    let bad = Vec.zeroed_u8(FIX_WEB.len())
+    assert !second.load_cached(c,move bad,mut cache)
+    assert cache.items.len()==1
+}
+
+test "a font step only unsettles queries that name its family in its document" {
+    let db = FontDb.new()
+    let from = db.version
+    let id = db.declare_web(WebFace { family:"Fancy Face" })
+    assert !db.settled(Query { families:["fancy face","arial"] },from)
+    assert db.settled(Query { families:["arial"] },from)
+    let next = db.version
+    db.enter_document(3)
+    db.fail_web(id)
+    assert db.settled(Query { families:["Fancy Face"] },next)
+    db.enter_document(0)
+    assert !db.settled(Query { families:["Fancy Face"] },next)
+    assert db.settled(Query { families:["Fancy Face"] },db.version)
+    db.version += 1
+    assert !db.settled(Query { families:["arial"] },next)
+}

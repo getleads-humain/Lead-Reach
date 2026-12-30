@@ -1,0 +1,73 @@
+namespace web
+
+/// Each SVG viewport has a distinct presentation clock. This is separate
+/// from the CSS/Web Animations timeline, which SVG pause must not stop.
+@derive(Copy)
+priv struct SvgClock {
+    started: bool = false
+    paused: bool = false
+    anchor: f64 = 0.0
+    position: f64 = 0.0
+}
+
+priv fn svg_now(h: Host) -> f64 {
+    if !h.view.scripts.loaded { return 0.0 }
+    // The document is complete before SVG load handlers run. The window load
+    // timestamp is set later and must not reset an already running SVG clock.
+    std.num.max(0.0,elapsed_ms(h) - h.platform.realm.timing.complete) / 1000.0
+}
+
+priv fn start_svg_clock(mut h: Host, n: base.NodeId) {
+    let c = h.view.svg_clocks.lookup(n.ix) ?? SvgClock {}
+    if c.started { return }
+    // A seek before insertion remains pending until connected.
+    c.started = true
+    c.anchor = svg_now(h)
+    h.view.svg_clocks.insert(n.ix,c)
+}
+
+priv fn svg_clock(h: Host, n: base.NodeId) -> SvgClock {
+    h.view.svg_clocks.lookup(n.ix) ?? SvgClock { started: connected(h.doc,n) }
+}
+
+priv fn svg_seconds(c: SvgClock, time: f64) -> f64 {
+    if c.paused || !c.started { return c.position }
+    c.position + std.num.max(0.0,time-c.anchor)
+}
+
+pub fn SVGSVGElement_pause_animations(mut rt: js.Runtime, this: base.NodeId) {
+    let c = svg_clock(rt.host,this)
+    if c.paused { return }
+    c.position = svg_seconds(c,svg_now(rt.host))
+    c.paused = true
+    rt.host.view.svg_clocks.insert(this.ix,c)
+    clock_changed(mut rt.host,this,false)
+}
+
+pub fn SVGSVGElement_unpause_animations(mut rt: js.Runtime, this: base.NodeId) {
+    let c = svg_clock(rt.host,this)
+    if !c.paused { return }
+    c.anchor = svg_now(rt.host)
+    c.paused = false
+    rt.host.view.svg_clocks.insert(this.ix,c)
+    clock_changed(mut rt.host,this,false)
+}
+
+pub fn SVGSVGElement_animations_paused(rt: js.Runtime, this: base.NodeId) -> bool {
+    svg_clock(rt.host,this).paused
+}
+
+pub fn SVGSVGElement_get_current_time(rt: js.Runtime, this: base.NodeId) -> f32 {
+    let c = svg_clock(rt.host,this)
+    if !c.started { return 0.0 }
+    svg_seconds(c,svg_now(rt.host)).to_f32()
+}
+
+pub fn SVGSVGElement_set_current_time(mut rt: js.Runtime, this: base.NodeId, seconds: f32) {
+    let c = svg_clock(rt.host,this)
+    c.anchor = svg_now(rt.host)
+    // Presentation times are non-negative, bounded by signed microseconds.
+    c.position = std.num.clamp(seconds.to_f64(),0.0,9_223_372_036_854.0)
+    rt.host.view.svg_clocks.insert(this.ix,c)
+    clock_changed(mut rt.host,this,true)
+}

@@ -1,0 +1,320 @@
+/// The `Fetch` domain: holding requests, answering them, changing them, and credentials.
+namespace app
+
+priv struct FetchState {
+    patterns: Vec<FetchPattern> = []
+    auth: bool = false
+    /// `Authorization` by origin, once a client gave credentials.
+    known: Map<str, str> = Map.new()
+    next: u64 = 0
+}
+
+priv struct FetchPattern { url: str, kind: str, response: bool }
+
+priv fn glob(pattern: str, text: str) -> bool { net.route_match(pattern, text) }
+
+/// Send a held request, with credentials when its server is known to want them.
+priv fn go_on(mut c: Cdp, mut p: web.Page, id: net.ReqId, change: Option<net.Request>) {
+    arm_response(c, mut p, id.raw)
+    let r: Option<net.Request> = change.clone()
+    if !c.fetch.known.is_empty() {
+        let now = if r is .Some(x) { x.clone() } else if c.net.reqs.get_view(id.raw) is .Some(rec) { rec.req.clone() } else { return }
+        if can_auth(now) && c.fetch.known.lookup(origin_of(now.url)) is .Some(a) {
+            put_header(mut now.headers, "Authorization", a)
+            r = .Some(now)
+        }
+    }
+    let _ = p.host.io.release(id, r)
+}
+
+/// Give a held request an answer of our own, as if the network had.
+priv fn answer_with(mut p: web.Page, id: net.ReqId, req: net.Request, move head: net.Head, move body: Vec<u8>) {
+    let visible = head.clone()
+    if !net.inspector_filter(req, mut visible) { answer_failed(mut p, id, "net::ERR_FAILED"); return }
+    if mock_redirect(mut p, id, req, head) { return }
+    p.host.io.drop_response(id)
+    let _ = p.host.io.withhold(id)
+    let at = p.host.io.now_ms()
+    p.host.io.tap.notes.push(.Head { id, head: move head, at })
+    p.host.io.tap.notes.push(.Done { id, bytes: body.clone(), at })
+    p.host.backlog.push(.Head { id, head: move visible })
+    p.host.backlog.push(.Done { id, bytes: move body })
+}
+
+priv fn answer_failed(mut p: web.Page, id: net.ReqId, error: str) {
+    p.host.io.drop_response(id)
+    let _ = p.host.io.withhold(id)
+    let at = p.host.io.now_ms()
+    p.host.io.tap.notes.push(.Failed { id, kind: .Aborted, message: base.own(error), at })
+    p.host.backlog.push(.Failed { id, kind: .Aborted, message: base.own(error) })
+}
+
+/// A 401 that a client wants to answer: ask it, and keep the page from seeing the refusal.
+priv fn auth_wanted(mut c: Cdp, id: net.ReqId, head: net.Head) -> bool {
+    let proxy = head.protocol == "proxy"
+    if !c.fetch.auth || (!proxy && head.status != 401) || !c.wanted(.Fetch) { return false }
+    let ask = web.header(head, "www-authenticate")
+    if ask == "" { return false }
+    let .Some(rec) = c.net.reqs.get_view(id.raw) else { return false }
+    if rec.req.non_replayable { return false }
+    if proxy {
+        if rec.tried_proxy { return false }
+    } else if origin_of(head.url) != origin_of(rec.req.url) || !can_auth(rec.req) { return false }
+    let kind = rec.kind.clone()
+    let home = c.request_home(id.raw)
+    let fid = c.frames[frame_for_clients(c, home)].id.clone()
+    let rj = request_json(c, rec.req, std.u64.MAX, true)
+    let u = origin_of(head.url)
+    let space = ask.find(" ") ?? ask.len()
+    if !std.text.eq_ignore_ascii_case(ask[..space], "basic") { return false }
+    let realm = ""
+    if (try ask.find("realm=\"")) is .Ok(r) {
+        let from = r + 7
+        realm = base.own(ask[from..ask.find_from("\"", from) ?? ask.len()])
+    }
+    let job = rec.job.clone()
+    if job == "" { c.fetch.next += 1; job = "interception-job-${c.fetch.next}.0" }
+    edit(mut c.net.reqs, id.raw, { mut r => r.paused = job.clone(); r.job = job.clone(); r.head = .Some(head.clone()); r.auth_wait = true })
+    c.emit_in(home, .Fetch, "Fetch.authRequired", "{\"requestId\":\"$job\",\"request\":$rj,\"frameId\":\"$fid\",\"resourceType\":\"$kind\",\"authChallenge\":{\"source\":\"${if proxy { "Proxy" } else { "Server" }}\",\"origin\":${q(u)},\"scheme\":${q(lower_ascii(ask[..space]))},\"realm\":${q(realm)}}}")
+    true
+}
+
+priv fn find_paused(c: Cdp, job: str) -> u64 fails { CdpError } {
+    let found: Option<u64> = .None
+    if job != "" { c.net.reqs.for_each { k, r => if r.paused == job { found = .Some(k) } } }
+    found ?? fail cdp_params("Invalid InterceptionId.")
+}
+
+/// Header names and values may hold nothing that ends a line.
+priv fn header_list(v: std.json.Value) -> Vec<net.Header> fails { CdpError } {
+    let out: Vec<net.Header> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(h) {
+            let name = j_str(h, "name")
+            let value = j_str(h, "value")
+            if !is_token(name) { fail cdp_params("Invalid header: $name") }
+            for b in octets(value) {
+                if b == 127 || (b < 32 && b != 9) { fail cdp_params("Invalid header value") }
+            }
+            out.push(net.Header { name: name.clone(), value: base.own(value.trim()) })
+        }
+    }
+    out
+}
+
+priv fn from_base64(s: str) -> Vec<u8> fails { CdpError } {
+    std.enc.base64_decode_vec(s, .Standard) catch { std.Malformed { .. } => fail cdp_params("Invalid base64 data") }
+}
+
+/// What Chrome calls each `Network.ErrorReason`.
+priv fn reason_error(reason: str) -> str {
+    match reason {
+        "Aborted" => "net::ERR_ABORTED", "TimedOut" => "net::ERR_TIMED_OUT", "AccessDenied" => "net::ERR_ACCESS_DENIED"
+        "ConnectionClosed" => "net::ERR_CONNECTION_CLOSED", "ConnectionReset" => "net::ERR_CONNECTION_RESET"
+        "ConnectionRefused" => "net::ERR_CONNECTION_REFUSED", "ConnectionAborted" => "net::ERR_CONNECTION_ABORTED"
+        "ConnectionFailed" => "net::ERR_CONNECTION_FAILED", "NameNotResolved" => "net::ERR_NAME_NOT_RESOLVED"
+        "InternetDisconnected" => "net::ERR_INTERNET_DISCONNECTED", "AddressUnreachable" => "net::ERR_ADDRESS_UNREACHABLE"
+        "BlockedByClient" => "net::ERR_BLOCKED_BY_CLIENT", "BlockedByResponse" => "net::ERR_BLOCKED_BY_RESPONSE"
+        _ => "net::ERR_FAILED"
+    }
+}
+
+priv fn fetch_command(mut c: Cdp, mut p: web.Page, session: u32, cmd: i64, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    if method == "Fetch.enable" || method == "Fetch.disable" {
+        let on = method == "Fetch.enable"
+        for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].fetch = on } }
+        c.fetch.patterns = []
+        c.fetch.auth = on && j_bool(v, "handleAuthRequests", false)
+        let list = j_at(v, "patterns")
+        if on && !list.is_array() { c.fetch.patterns.push(FetchPattern { url: "*", kind: "", response: false }) }
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) {
+                c.fetch.patterns.push(FetchPattern { url: if j_has(x, "urlPattern") { j_str(x, "urlPattern") } else { "*" }, kind: j_str(x, "resourceType"), response: j_str(x, "requestStage") == "Response" })
+            }
+        }
+        net_modes(mut c, mut p)
+        return .Some("{}")
+    }
+    let raw = find_paused(c, j_str(v, "requestId"))?
+    let id = net.ReqId { raw }
+    let .Some(rec) = c.net.reqs.get_view(raw) else { fail cdp_params("Invalid InterceptionId.") }
+    let req = rec.req.clone()
+    let head = rec.head.clone()
+    if rec.auth_wait != (method == "Fetch.continueWithAuth") { fail cdp_params("Invalid interception stage") }
+    let paused = p.host.io.tap.gate.paused.contains(raw)
+    let taken = rec.taken
+    match method {
+        "Fetch.getResponseBody" | "Fetch.takeResponseBodyAsStream" => {
+            if !paused || taken { fail cdp_fail("Expected an unread paused response") }
+            if method == "Fetch.getResponseBody" { return read_paused(mut c, p, BodyRead { raw, session, cmd, stream: false, size: 0 })? }
+            c.next_stream += 1
+            let handle = "response-${c.next_stream}"
+            edit(mut c.net.reqs, raw, { mut r => r.taken = true; r.stream = handle.clone() })
+            return .Some("{\"stream\":\"$handle\"}")
+        }
+        "Fetch.continueResponse" | "Fetch.continueRequest" if paused => {
+            if taken { fail cdp_fail("The response stream was taken") }
+            resume_paused(mut c, mut p, id, v)?
+        }
+        "Fetch.continueResponse" => fail cdp_params("Expected a response pause")
+        "Fetch.continueRequest" => continue_request(mut c, mut p, id, req, v)?
+        "Fetch.fulfillRequest" => {
+            let status = j_num(v, "responseCode", 200.0)
+            if !(status >= 100.0 && status <= 999.0) { fail cdp_params("Invalid http status code or phrase") }
+            if paused && !j_has(v, "body") {
+                if taken { fail cdp_fail("The response stream was taken") }
+                resume_paused(mut c, mut p, id, v)?
+                return .Some("{}")
+            }
+            let list: Vec<net.Header> = header_list(j_at(v, "responseHeaders"))?
+            for i in 0..list.len() { list[i].name = lower_ascii(list[i].name) }
+            let body = from_base64(j_str(v, "body"))?
+            let phrase = j_str(v, "responsePhrase")
+            if phrase == "" { phrase = reason(status.to_u16()) }
+            finish_pause(mut c, raw)
+            for i in 0..list.len() {
+                if list[i].name == "set-cookie" && can_auth(req) { p.host.io.send(.PutCookies([(req.url.clone(), list[i].value.clone())])) }
+            }
+            let reply = net.Head { status: status.to_u16(), status_text: phrase, url: req.url.clone(), redirected: req.chain.hops != 0, headers: move list, protocol: "http/1.1" }
+            answer_with(mut p, id, req, move reply, move body)
+        }
+        "Fetch.failRequest" => {
+            finish_pause(mut c, raw)
+            answer_failed(mut p, id, reason_error(j_str(v, "errorReason")))
+        }
+        "Fetch.continueWithAuth" => {
+            let a = j_at(v, "authChallengeResponse")
+            finish_pause(mut c, raw)
+            let user = j_str(a, "username")
+            let password = j_str(a, "password")
+            let .Some(challenge) = head else { fail cdp_params("Invalid InterceptionId.") }
+            if challenge.protocol == "proxy" {
+                if j_str(a, "response") == "ProvideCredentials" {
+                    retry_proxy(mut c, mut p, id, req, user, password)
+                } else { answer_failed(mut p, id, "net::ERR_PROXY_AUTH_REQUESTED") }
+            } else if j_str(a, "response") == "ProvideCredentials" {
+                let token = "Basic ${std.enc.base64_str("$user:$password", .Standard)}"
+                p.host.io.drop_response(id)
+                put_header(mut req.headers, "Authorization", token)
+                let copy = req.clone()
+                edit(mut c.net.reqs, raw, { mut r => r.tried_auth = true; r.head = .None; r.req = copy.clone() })
+                arm_response(c, mut p, raw)
+                p.host.io.send(.Start { id, req: move req })
+            } else {
+                p.host.io.resume_response(id, .None)
+            }
+        }
+        _ => fail unknown(method)
+    }
+    .Some("{}")
+}
+
+priv fn continue_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, old: net.Request, v: std.json.Value) fails { CdpError } {
+    let req = old.clone()
+    if j_has(v, "url") { req.url = j_str(v, "url") }
+    if j_has(v, "method") { req.method = j_str(v, "method") }
+    if j_has(v, "headers") {
+        let fields = j_at(v, "headers")
+        req.headers = header_list(fields)?
+        // They go out with the names the client gave them.
+        req.byte_fields = req.headers.clone()
+        if !req.headers.any({ h => std.text.eq_ignore_ascii_case(h.name, "accept") }) {
+            req.headers.push(net.Header { name: "accept", value: "" })
+        }
+    }
+    if j_has(v, "postData") { req.body = from_base64(j_str(v, "postData"))? }
+    // A client that names cookies means them; what it was shown it may just send back.
+    let shown = if j_has(v, "headers") { req.headers.find_index({ h => std.text.eq_ignore_ascii_case(h.name, "cookie") }) } else { Option<u64>.None }
+    if shown is .Some(at) { req.cookies = .Some(req.headers[at].value.clone()) }
+    // The I/O thread adds these itself; a client only sends back what it was shown.
+    req.headers.retain { h => !std.text.eq_ignore_ascii_case(h.name, "referer") && !std.text.eq_ignore_ascii_case(h.name, "content-length") && !std.text.eq_ignore_ascii_case(h.name, "cookie") }
+    strip_redirect_fields(mut req)
+    let kept = req.clone()
+    edit(mut c.net.reqs, id.raw, { mut r =>
+        r.paused = ""
+        r.req = kept.clone()
+        r.intercept = j_bool(v, "interceptResponse", r.intercept)
+    })
+    go_on(mut c, mut p, id, .Some(req))
+}
+
+priv fn can_auth(r: net.Request) -> bool {
+    r.credentials == .Include || (r.credentials == .SameOrigin && origin_of(r.url) == origin_of(r.referrer))
+}
+
+/// Apply a Location supplied by automation. The network handles real
+/// redirects and hands us a ready-to-send request with the chain state.
+priv fn mock_redirect(mut p: web.Page, id: net.ReqId, req: net.Request, head: net.Head) -> bool {
+    if !redirect_status(head.status) || req.redirect is .Manual { return false }
+    let place = web.header(head, "location")
+    if place.is_empty() { return false }
+    if req.redirect is .Error || req.chain.hops >= 20 {
+        answer_failed(mut p, id, "net::ERR_TOO_MANY_REDIRECTS")
+        return true
+    }
+    let to = std.url.resolve(req.url, place) catch { std.Malformed { .. } => {
+        answer_failed(mut p, id, "net::ERR_INVALID_REDIRECT")
+        return true
+    } }
+    if !(to.scheme is "http" | "https") || !to.userinfo.is_empty() || (req.non_replayable && head.status != 303) {
+        answer_failed(mut p, id, "net::ERR_UNSAFE_REDIRECT")
+        return true
+    }
+    let next = req.clone()
+    redirect_referrer(mut next, req, head)
+    next.url = to.text.clone()
+    next.chain.hops += 1
+    if head.status == 303 && next.method != "HEAD" || ((head.status == 301 || head.status == 302) && next.method == "POST") {
+        next.chain.dropped_body = next.chain.dropped_body || next.method != "GET"
+        next.method = "GET"
+        next.body.clear()
+        next.non_replayable = false
+        next.headers.retain { h => !lower_ascii(h.name).starts_with("content-") }
+    }
+    if origin_of(req.url) != origin_of(next.url) {
+        next.headers.retain { h => !std.text.eq_ignore_ascii_case(h.name, "authorization") && !std.text.eq_ignore_ascii_case(h.name, "cookie") }
+        if origin_of(req.referrer) != origin_of(req.url) { next.chain.tainted = true }
+        next.chain.rel = .Cross
+    }
+    p.host.io.drop_response(id)
+    let _ = p.host.io.withhold(id)
+    let hop = head.clone()
+    hop.hop = [move next]
+    p.host.io.follow_hop(id, move hop)
+    true
+}
+
+priv fn proxy_prompt(mut c: Cdp, mut p: web.Page, id: net.ReqId, challenge: str) {
+    // Pick the same route as the challenged request. A proxy list may begin
+    // with `http=direct://` while HTTPS uses a separate authenticated proxy.
+    let selected: Option<net.Proxy> = .None
+    if c.net.reqs.get_view(id.raw) is .Some(rec) { selected = proxy_for_prompt(c.config, rec.req.url) }
+    if selected is .Some(proxy) {
+        let head = net.Head { status: 407, status_text: "Proxy Authentication Required", protocol: "proxy",
+            url: "${proxy.scheme}://${proxy.host}:${proxy.port}", redirected: false,
+            headers: [net.Header { name: "www-authenticate", value: base.own(challenge) }] }
+        if auth_wanted(mut c, id, head) { return }
+    }
+    answer_failed(mut p, id, "net::ERR_PROXY_AUTH_REQUESTED")
+}
+
+priv fn proxy_for_prompt(config: CdpPageConfig, url: str) -> Option<net.Proxy> {
+    let trial = net.Config {}
+    try { set_proxies(mut trial, config.proxy)? } catch { web.LoadError { .. } => return .None }
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return .None }
+    trial.proxy_to(parsed.scheme == "https")
+}
+
+priv fn retry_proxy(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Request, user: str, password: str) {
+    edit(mut c.net.reqs, id.raw, { mut r => r.tried_proxy = true; r.head = .None })
+    arm_response(c, mut p, id.raw)
+    p.host.io.send(.ProxyLogin { user: base.own(user), password: base.own(password) })
+    p.host.io.send(.Start { id, req: req.clone() })
+}
+
+priv fn strip_redirect_fields(mut req:net.Request) {
+    if !req.chain.dropped_body || req.method != "GET" || !req.body.is_empty() { return }
+    req.headers.retain { h =>
+        !(lower_ascii(h.name) is "content-type" | "content-language" | "content-encoding" | "content-location" | "content-length")
+    }
+}

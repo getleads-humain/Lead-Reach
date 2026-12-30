@@ -1,0 +1,23 @@
+namespace web
+
+test "pageshow follows load reactions and can reveal the page" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html><body hidden><p>visible</p><script>
+        var order=[];
+        document.addEventListener('DOMContentLoaded',()=>order.push('ready'));
+        onload=()=>{order.push('load');Promise.resolve().then(()=>order.push('job'))};
+        onpageshow=e=>{
+          if(e instanceof PageTransitionEvent && e.isTrusted && !e.persisted &&
+             e.target===document && e.currentTarget===window && e.bubbles && e.cancelable && !e.composed){
+            document.body.hidden=false;order.push('shown')
+          }
+        };
+        </script>
+        ""","https://example.test/")
+    p.wait(.Load, 2000)?
+    p.wait(.Load, 2000)?
+    assert p.evaluate("order.join(',')==='ready,load,job,shown' && !document.body.hidden")? == "true"
+    assert p.evaluate("var own=false; onpageshow=e=>own=e.target===window && !e.isTrusted && !e.bubbles; dispatchEvent(new PageTransitionEvent('pageshow')); own")? == "true"
+}

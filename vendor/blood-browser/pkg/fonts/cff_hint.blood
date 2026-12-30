@@ -1,0 +1,339 @@
+/// Fit a CFF glyph to whole pixels downwards by the font's own stem hints and blue zones, the way FreeType's
+/// Adobe engine does for Chrome on Linux. Horizontal positions stay as they are. Everything is in 16.16 fixed
+/// point as there, because ties decide which way a stem goes.
+namespace fonts
+
+const ONE: i64 = 65536
+const HALF: i64 = 32768
+
+const GHOST_BOTTOM: u32 = 1
+const GHOST_TOP: u32 = 2
+const PAIR_BOTTOM: u32 = 4
+const PAIR_TOP: u32 = 8
+const LOCKED: u32 = 16
+const SYNTHETIC: u32 = 32
+
+/// One edge of a stem: where it is in the font, where on the page, and the scale from it to the next edge.
+@derive(Copy)
+priv struct HintEdge { cs: i64 = 0, ds: i64 = 0, scale: i64 = 0, flags: u32 = 0, stem: u32 = 0 }
+
+@derive(Copy)
+priv struct Stem { min: i64, max: i64, min_ds: i64 = 0, max_ds: i64 = 0, used: bool = false }
+
+@derive(Copy)
+priv struct BlueZone { bottom: bool, low: i64, high: i64, flat: i64 }
+
+/// The Private DICT's alignment zones, in font units.
+priv struct Blues {
+    values: Vec<f32> = [], other: Vec<f32> = [], family: Vec<f32> = [], family_other: Vec<f32> = []
+    scale: f32 = 0.039_625, shift: f32 = 7.0, fuzz: f32 = 1.0, language: f32 = 0.0
+}
+
+priv struct Hinter {
+    on: bool = false
+    /// Pixels per font unit.
+    scale: i64 = 0
+    /// To the unit the outline is made in: pixels, or 1/64ths, of one em.
+    size: f32 = 1.0
+    stems: Vec<Stem> = []
+    zones: Vec<BlueZone> = []
+    /// Ideographs without zones are held by the edges of their em box.
+    boxed: bool = false
+    box_low: HintEdge = HintEdge {}
+    box_high: HintEdge = HintEdge {}
+    flatten: bool = false
+    shift: i64 = 0
+    fuzz: i64 = 0
+    /// The stems now in force, a bit each. Empty: all of them.
+    mask: Vec<u8> = []
+    stale: bool = true
+    initial: Vec<HintEdge> = []
+    edges: Vec<HintEdge> = []
+}
+
+priv fn to_fixed(x: f32) -> i64 { std.f64.round(x.to_f64() * 65536.0).to_i64() }
+priv fn fixed_mul(a: i64, b: i64) -> i64 {
+    let v = a * b
+    if v >= 0 { (v + HALF) >> 16 } else { 0 - ((0 - v + HALF) >> 16) }
+}
+priv fn fixed_div(a: i64, b: i64) -> i64 {
+    if b == 0 { return 0 }
+    let n = if a < 0 { 0 - a } else { a }
+    let d = if b < 0 { 0 - b } else { b }
+    let v = ((n << 16) + d / 2) / d
+    if (a < 0) != (b < 0) { 0 - v } else { v }
+}
+priv fn fixed_round(x: i64) -> i64 { (x + HALF) >> 16 << 16 }
+priv fn i_min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn i_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+priv fn i_abs(a: i64) -> i64 { if a < 0 { 0 - a } else { a } }
+
+priv fn c_real(d: [u8], mut p: u64, stop: u64) -> f32 {
+    let text = ""
+    while p < stop {
+        let x = rd8(d, p)
+        p += 1
+        for n in [x >> 4, x & 15] {
+            if n == 15 { return (std.num.parse_f64(text) ?? 0.0).to_f32() }
+            text.push(match n { 10 => ".", 11 => "E", 12 => "E-", 14 => "-", 13 => "", _ => "$n" })
+        }
+    }
+    0.0
+}
+
+priv fn c_blues(d: [u8], tab: Tab) -> Blues {
+    let out = Blues {}
+    let p = tab.at
+    let stop = p + std.num.min(tab.len, 65536)
+    let v: Vec<f32> = []
+    while p < stop {
+        let op = rd8(d, p)
+        p += 1
+        if op == 30 { v.push(c_real(d, mut p, stop)); continue }
+        if op >= 32 || op == 28 || op == 29 { v.push(c_number(d, op, mut p)); continue }
+        if op == 12 { op = 1200 + rd8(d, p); p += 1 }
+        if op >= 6 && op <= 9 {
+            // Each number is the difference to the one before.
+            for i in 1..v.len() { v[i] += v[i - 1] }
+            let list = std.mem.take(mut v)
+            match op { 6 => { out.values = move list }, 7 => { out.other = move list }, 8 => { out.family = move list }, _ => { out.family_other = move list } }
+            continue
+        }
+        if v.len() > 0 {
+            let x = v[v.len() - 1]
+            match op { 1209 => { out.scale = x }, 1210 => { out.shift = x }, 1211 => { out.fuzz = x }, 1217 => { out.language = x }, _ => {} }
+        }
+        v.clear()
+    }
+    out
+}
+
+/// Prepare to fit glyphs at `size` pixels per em.
+priv fn new_hinter(b: Blues, upem: u32, size: f32) -> Hinter {
+    // 26.6 pixels per unit, then whole ones, each rounded as FreeType rounds them.
+    let wide = fixed_div(std.f64.round(size.to_f64() * 64.0).to_i64(), upem.to_i64())
+    let h = Hinter { on: true, scale: (wide + 32) / 64, size, shift: to_fixed(b.shift), fuzz: to_fixed(b.fuzz) }
+    if h.scale <= 0 { h.on = false; return h }
+    let n = b.values.len()
+    let whole = n == 4 && b.values[0] == -250.0 && b.values[1] == -250.0 && b.values[2] == 1100.0 && b.values[3] == 1100.0
+    if b.language == 1.0 && (n == 0 || whole) {
+        let low = to_fixed(-120.0) - 1
+        let high = to_fixed(880.0) + 1
+        h.boxed = true
+        h.box_low = HintEdge { cs: low, ds: fixed_round(fixed_mul(low, h.scale)) - HALF, scale: h.scale, flags: GHOST_BOTTOM | LOCKED | SYNTHETIC }
+        h.box_high = HintEdge { cs: high, ds: fixed_round(fixed_mul(high, h.scale)) + HALF, scale: h.scale, flags: GHOST_TOP | LOCKED | SYNTHETIC }
+        return h
+    }
+    let tallest: i64 = 0
+    for part in 0..2 {
+        let list: view Vec<f32> = if part == 0 { b.values } else { b.other }
+        for i in 0..list.len() / 2 {
+            let low = to_fixed(list[i * 2])
+            let high = to_fixed(list[i * 2 + 1])
+            if high < low { continue }
+            tallest = i_max(tallest, high - low)
+            // The first zone and the "other" ones hold bottoms, whose flat edge is the upper one.
+            let bottom = part == 1 || i == 0
+            h.zones.push(BlueZone { bottom, low, high, flat: if bottom { high } else { low } })
+        }
+    }
+    // A family's common zone counts when it is less than a pixel away.
+    let pixel = fixed_div(ONE, h.scale)
+    for z in mut h.zones {
+        let best = std.i64.MAX
+        let flat = z.flat
+        let near: Vec<i64> = []
+        if z.bottom {
+            for i in 0..b.family_other.len() / 2 { near.push(to_fixed(b.family_other[i * 2 + 1])) }
+            if b.family.len() >= 2 { near.push(to_fixed(b.family[1])) }
+        } else { for i in 1..b.family.len() / 2 { near.push(to_fixed(b.family[i * 2])) } }
+        for x in near {
+            let far = i_abs(flat - x)
+            if far < best && far < pixel { best = far; z.flat = x }
+        }
+    }
+    let limit = to_fixed(b.scale)
+    if tallest > 0 { limit = i_min(limit, fixed_div(ONE, tallest)) }
+    let boost: i64 = 0
+    if h.scale < limit {
+        // Small enough for round letters to lose their overshoot, and to grow rather than shrink.
+        h.flatten = true
+        let most: i64 = 39322
+        boost = i_min(most - fixed_div(fixed_mul(most, h.scale), limit), 0x7FFF)
+    }
+    for z in mut h.zones {
+        let v = fixed_mul(z.flat, h.scale)
+        z.flat = fixed_round(if z.bottom { v - boost } else { v + boost })
+    }
+    h
+}
+
+priv fn is_bottom(e: HintEdge) -> bool { e.flags & (PAIR_BOTTOM | GHOST_BOTTOM) != 0 }
+priv fn is_top(e: HintEdge) -> bool { e.flags & (PAIR_TOP | GHOST_TOP) != 0 }
+priv fn is_pair(e: HintEdge) -> bool { e.flags & (PAIR_BOTTOM | PAIR_TOP) != 0 }
+priv fn is_locked(e: HintEdge) -> bool { e.flags & LOCKED != 0 }
+
+/// One edge of a stem, with no flags when the stem doesn't have it: widths of -20 and -21 stand for a lone edge.
+priv fn stem_edge(h: Hinter, i: u64, bottom: bool) -> HintEdge {
+    let s = h.stems[i]
+    let width = s.max - s.min
+    let e = HintEdge { scale: h.scale, stem: i.to_u32() }
+    if width == -21 * ONE {
+        if bottom { e.cs = s.max; e.flags = GHOST_BOTTOM }
+    } else if width == -20 * ONE {
+        if !bottom { e.cs = s.min; e.flags = GHOST_TOP }
+    } else {
+        e.cs = if bottom == (width >= 0) { s.min } else { s.max }
+        e.flags = if bottom { PAIR_BOTTOM } else { PAIR_TOP }
+    }
+    if e.flags != 0 && s.used {
+        // A stem that was fitted before stays where it was.
+        e.ds = if bottom { s.min_ds } else { s.max_ds }
+        e.flags |= LOCKED
+    } else { e.ds = fixed_mul(e.cs, h.scale) }
+    e
+}
+
+/// Move a stem whose edge lies in a zone to the zone's place, and hold it there.
+priv fn capture_stem(h: Hinter, mut low: HintEdge, mut high: HintEdge) -> bool {
+    for z in h.zones {
+        let e = if z.bottom { low } else { high }
+        if if z.bottom { !is_bottom(e) } else { !is_top(e) } { continue }
+        if e.cs < z.low - h.fuzz || e.cs > z.high + h.fuzz { continue }
+        let at = fixed_round(e.ds)
+        if h.flatten { at = z.flat }
+        else if z.bottom && z.high - e.cs >= h.shift { at = i_min(at, z.flat - ONE) }
+        else if !z.bottom && e.cs - z.low >= h.shift { at = i_max(at, z.flat + ONE) }
+        let move_by = at - e.ds
+        if low.flags != 0 { low.ds += move_by; low.flags |= LOCKED }
+        if high.flags != 0 { high.ds += move_by; high.flags |= LOCKED }
+        return true
+    }
+    false
+}
+
+/// Where a height in the font comes out.
+priv fn map_height(edges: Vec<HintEdge>, scale: i64, y: i64) -> i64 {
+    if edges.is_empty() { return fixed_mul(y, scale) }
+    let i = edges.len() - 1
+    while i > 0 && y < edges[i].cs { i -= 1 }
+    let e = edges[i]
+    fixed_mul(y - e.cs, if y < e.cs { scale } else { e.scale }) + e.ds
+}
+
+/// Add a stem unless it is in the way of one that is there already.
+priv fn insert_stem(h: Hinter, mut edges: Vec<HintEdge>, low: HintEdge, high: HintEdge, use_initial: bool) {
+    let pair = low.flags != 0 && high.flags != 0
+    let first = if low.flags != 0 { low } else { high }
+    let second = if pair { high } else { first }
+    if first.flags == 0 || (pair && second.cs < first.cs) { return }
+    let at: u64 = 0
+    while at < edges.len() && edges[at].cs < first.cs { at += 1 }
+    if at < edges.len() {
+        let e = edges[at]
+        if e.cs == first.cs || (pair && e.cs <= second.cs) || e.flags & PAIR_TOP != 0 { return }
+    }
+    if use_initial && !is_locked(first) {
+        if pair {
+            // The middle follows the zones, the stem keeps its width.
+            let middle = map_height(h.initial, h.scale, first.cs + (second.cs - first.cs) / 2)
+            let half = fixed_mul((second.cs - first.cs) / 2, h.scale)
+            first.ds = middle - half
+            second.ds = middle + half
+        } else { first.ds = map_height(h.initial, h.scale, first.cs) }
+    }
+    if at > 0 && first.ds < edges[at - 1].ds { return }
+    if at < edges.len() && (if pair { second.ds } else { first.ds }) > edges[at].ds { return }
+    let _ = try edges.insert(at, first)
+    if pair { let _ = try edges.insert(at + 1, second) }
+}
+
+priv fn room(edges: Vec<HintEdge>, j: u64, up: i64) -> bool { j + 1 >= edges.len() || edges[j + 1].ds >= edges[j].ds + up + HALF }
+
+/// Bring one edge of every free stem to a whole pixel, the nearer way if there is room for it.
+priv fn settle_stems(mut edges: Vec<HintEdge>) {
+    let later: Vec<(u64, i64)> = []
+    let i: u64 = 0
+    while i < edges.len() {
+        let pair = is_pair(edges[i]) && i + 1 < edges.len()
+        let j = if pair { i + 1 } else { i }
+        if !is_locked(edges[i]) {
+            let a = edges[i].ds & 0xFFFF
+            let b = edges[j].ds & 0xFFFF
+            let up = i_min(if a == 0 { 0 } else { ONE - a }, if b == 0 { 0 } else { ONE - b })
+            let down = i_max(0 - a, 0 - b)
+            let below = i == 0 || edges[i - 1].ds <= edges[i].ds + down - HALF
+            let by: i64 = 0
+            let missed = false
+            if room(edges, j, up) { by = if below && 0 - down < up { down } else { up } }
+            else if below { by = down; missed = up < 0 - down }
+            else { missed = true }
+            if missed && j + 1 < edges.len() && !is_locked(edges[j + 1]) { later.push((j, up - by)) }
+            edges[i].ds += by
+            if pair { edges[j].ds += by }
+        }
+        if i > 0 && edges[i].cs != edges[i - 1].cs { edges[i - 1].scale = fixed_div(edges[i].ds - edges[i - 1].ds, edges[i].cs - edges[i - 1].cs) }
+        if pair && edges[j].cs != edges[i].cs { edges[i].scale = fixed_div(edges[j].ds - edges[i].ds, edges[j].cs - edges[i].cs) }
+        i = j + 1
+    }
+    // What had no room to go up may have it now.
+    while (try later.pop()).ok() is .Some(x) {
+        if !room(edges, x.0, x.1) { continue }
+        edges[x.0].ds += x.1
+        if is_pair(edges[x.0]) && x.0 > 0 { edges[x.0 - 1].ds += x.1 }
+    }
+}
+
+priv fn in_mask(mask: Vec<u8>, i: u64) -> bool { mask.is_empty() || (i / 8 < mask.len() && mask[i / 8] & (128u8 >> (i % 8).to_u8()) != 0) }
+
+/// The edges in force under `mask`. The first time only what the zones hold, as a guide for all the others.
+priv fn build_edges(mut h: Hinter, mask: Vec<u8>, first: bool) -> Vec<HintEdge> {
+    let edges: Vec<HintEdge> = []
+    if h.boxed {
+        insert_stem(h, mut edges, h.box_low, HintEdge {}, !first)
+        insert_stem(h, mut edges, HintEdge {}, h.box_high, !first)
+    }
+    let rest: Vec<u64> = []
+    for i in 0..h.stems.len() {
+        if !in_mask(mask, i) { continue }
+        let low = stem_edge(h, i, true)
+        let high = stem_edge(h, i, false)
+        if is_locked(low) || is_locked(high) || capture_stem(h, mut low, mut high) { insert_stem(h, mut edges, low, high, !first) }
+        else { rest.push(i) }
+    }
+    if first {
+        if edges.is_empty() || edges[0].cs > 0 || edges[edges.len() - 1].cs < 0 {
+            insert_stem(h, mut edges, HintEdge { scale: h.scale, flags: GHOST_BOTTOM | LOCKED | SYNTHETIC }, HintEdge {}, false)
+        }
+    } else { for i in rest { insert_stem(h, mut edges, stem_edge(h, i, true), stem_edge(h, i, false), true) } }
+    settle_stems(mut edges)
+    if !first {
+        for e in edges {
+            if e.flags & SYNTHETIC != 0 { continue }
+            let i = e.stem.to_u64()
+            if is_top(e) { h.stems[i].max_ds = e.ds } else { h.stems[i].min_ds = e.ds }
+            h.stems[i].used = true
+        }
+    }
+    edges
+}
+
+/// Counter groups are fitted before anything is drawn, so that their stems keep even distances.
+priv fn hint_group(mut h: Hinter, mask: Vec<u8>) {
+    if h.initial.is_empty() { h.initial = build_edges(mut h, [], true) }
+    let _ = build_edges(mut h, mask, false)
+}
+
+/// A point of the outline, in ems.
+priv fn hint_point(mut h: Hinter, x: f32, y: f32) -> (f32, f32) {
+    if h.stale {
+        if h.initial.is_empty() { h.initial = build_edges(mut h, [], true) }
+        let mask = h.mask.clone()
+        h.edges = build_edges(mut h, mask, false)
+        h.stale = false
+    }
+    // Outlines are in 64ths of a pixel, cut off, not rounded.
+    let px = fixed_mul(to_fixed(x), h.scale) >> 10
+    let py = map_height(h.edges, h.scale, to_fixed(y)) >> 10
+    (px.to_f32() / 64.0 / h.size, py.to_f32() / 64.0 / h.size)
+}

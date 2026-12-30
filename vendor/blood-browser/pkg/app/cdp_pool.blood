@@ -1,0 +1,139 @@
+/// A process belongs either to one live browsing context group or to
+/// this bounded list. It can leave the list for a new target only after
+/// the page thread acknowledges destruction of *all* old state.
+namespace app
+
+priv const POOL_PAGE_ARG: str = "__cdp-pool-page"
+priv const TAG_SPARE: u64 = 1u64 << 61
+priv const MAX_SPARES: u64 = 2
+priv const CLEANUP_NS: u64 = 200_000_000
+priv const PARK_NS: u64 = 10_000_000_000
+
+priv struct Spare {
+    pid: i32
+    fd: i32
+    ticket: u64
+    until: u64
+    received: u64 = 0
+    ready: bool = false
+}
+
+priv fn discard_spare(mut f: Front, i: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    let old = f.spares.swap_remove(i) ?? return
+    std.sys.Poll.deregister(mut f.poller, old.fd) ?? ()
+    let _ = std.sys.ProcSys.kill(old.pid, 9)
+    let _ = Sys.close(old.fd)
+    f.dead.push(old.pid)
+}
+
+priv fn expire_spares(mut f: Front) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    if f.spares.is_empty() { return }
+    let now = std.perf.now_ns()
+    // The last target may have closed after another worker was parked.
+    // Shorten the whole drained service's idle grace, never extend it.
+    if (f.cfg.private_clients || f.cfg.webdriver) && !f.targets.any({ x => x.live }) {
+        for s in mut f.spares { s.until = std.num.min(s.until, now + CLEANUP_NS) }
+    }
+    let i = f.spares.len()
+    while i != 0 {
+        i -= 1
+        if now >= f.spares[i].until { discard_spare(mut f, i) }
+    }
+}
+
+/// A short write or any unprocessed traffic is reason to retire rather
+/// than carry an incomplete frame or a blocked script over the boundary.
+priv fn park_page(mut f: Front, t: u64) -> bool needs { std.sys.Poll, Sys } {
+    if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.quit || f.spares.len() >= MAX_SPARES { return false }
+    let fd = f.targets[t].fd
+    let pid = f.targets[t].pid
+    if fd >= 0 && !f.targets[t].tx.is_empty() { flush_page(mut f, t) }
+    // A second process starts when the first takes long to clean up. Once it is there and nobody has two
+    // pages open, one is enough: keep the one that is ready, not the one that has to clean up.
+    if f.spares.any({ s => s.ready }) && !f.targets.any({ x => x.live && x.fd >= 0 && x.fd != fd }) { return false }
+    if fd < 0 || pid <= 0 || f.targets[t].discard || !f.targets[t].tx.is_empty() || !f.targets[t].rx.is_empty() { return false }
+    let ticket = f.targets[t].tag
+    let b = turn_marker(ticket, FRAME_RETIRE)
+    if put(fd,b,false) != b.len().to_i64() { return false }
+    let token = std.sys.Token { raw: ticket | TAG_SPARE }
+    std.sys.Poll.modify(mut f.poller, fd, token, std.sys.Interest.of(.Readable)) ?? return false
+    f.spares.push(Spare { pid, fd, ticket, until: std.perf.now_ns() + CLEANUP_NS })
+    f.targets[t].pid = 0
+    f.targets[t].fd = -1
+    f.targets[t].rx = std.bytes.Bytes.new()
+    f.targets[t].tx = std.bytes.Bytes.new()
+    true
+}
+
+/// Compare even split markers exactly. Unexpected data (including old
+/// events racing close) is never forwarded to the next owner.
+priv fn accept_clean(mut f: Front, i: u64) -> bool needs { Sys } {
+    if f.spares[i].ready || std.perf.now_ns() >= f.spares[i].until { return false }
+    let n = Sys.recv(f.spares[i].fd, mut f.scratch.slice_mut(0, 64), MSG_DONTWAIT) catch {
+        std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
+    }
+    let expected = turn_marker(f.spares[i].ticket, FRAME_READY)
+    let at = f.spares[i].received
+    if n <= 0 || at + n.to_u64() > expected.len() { return false }
+    let end = at + n.to_u64()
+    if !expected.view_range(at, end).eq(f.scratch.view_range(0,n.to_u64())) { return false }
+    f.spares[i].received = end
+    if end == expected.len() {
+        f.spares[i].ready = true
+        f.spares[i].until = std.perf.now_ns() + PARK_NS
+    }
+    true
+}
+
+priv fn spare_event(mut f: Front, e: std.sys.PollEvent) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    let i = f.spares.find_index({ s => (s.ticket | TAG_SPARE) == e.token.raw }) ?? return
+    if e.error || e.hangup || !accept_clean(mut f, i) { discard_spare(mut f, i) }
+}
+
+priv fn take_spare(mut f: Front, tag: u64) -> Option<(i32, i32)> needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    let i = f.spares.len()
+    while i != 0 {
+        i -= 1
+        if std.perf.now_ns() >= f.spares[i].until { discard_spare(mut f,i); continue }
+        if !f.spares[i].ready { continue }
+        let fd = f.spares[i].fd
+        if (try std.sys.Poll.modify(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable))).is_err() {
+            discard_spare(mut f,i)
+            continue
+        }
+        let s = f.spares.swap_remove(i) ?? return .None
+        return .Some((s.pid,s.fd))
+    }
+    .None
+}
+
+/// Back-to-back targets often arrive during the previous one's cleanup.
+/// Queue the new *target*, not work in an unverified process. The front
+/// stays responsive, and a slow cleanup costs at most 8 ms before exec.
+priv struct AwaitPage { t: u64, until: u64 }
+
+priv fn assign_waiters(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    while !f.queue.is_empty() {
+        if f.queue.len() <= f.spares.len() && std.perf.now_ns() < f.queue[0].until
+            && !f.spares.any({ s => s.ready }) { return }
+        let w = f.queue.remove(0) ?? return
+        let t = w.t
+        f.targets[t].waiting = false
+        if !f.targets[t].live { continue }
+        if (try assign_page(mut f,t,false)).is_err() { page_crashed(mut f,t); continue }
+        flush_page(mut f,t)
+    }
+}
+
+/// One virgin spare. It can accept an open frame while the child is
+/// initializing, just like a fresh exec. There is no retiring owner.
+/// Only do this once, not on each checkout or idle expiry.
+priv fn prime_pool(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.launcher.fd >= 0 { return }
+    let (pid, fd) = spawn_page("", ["blood-browser", POOL_PAGE_ARG], f.env) ?? return
+    let token = std.sys.Token { raw: TAG_SPARE | TAG_TARGET }
+    f.spares.push(Spare { pid, fd, ticket: TAG_TARGET, until: std.perf.now_ns() + PARK_NS, ready: true })
+    std.sys.Poll.register(mut f.poller, fd, token, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => discard_spare(mut f,0)
+    }
+}

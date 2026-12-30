@@ -1,0 +1,11 @@
+namespace net
+
+/// A handle with no I/O thread behind it, for a script realm without a page. Requests go nowhere.
+/// The `fails` row is kept for its callers; nothing here fails any more.
+pub fn Handle.offline() -> Handle fails { std.sys.IoError } {
+    let cmds = std.sync.Channel.new<Cmd>(1)
+    let tx = cmds.sink()
+    cmds.release()
+    Handle { tx: move tx, rx: std.sync.Channel.new<Event>(1), waker: .None
+             next_id: 0, epoch_ms: 0.0, epoch_ns: std.perf.now_ns(), seed: [0; 32] }
+}

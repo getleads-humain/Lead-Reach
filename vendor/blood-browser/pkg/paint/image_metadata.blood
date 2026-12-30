@@ -1,0 +1,164 @@
+/// PNG/WebP chunks and JPEG APP segments not exposed by image.Header.
+/// Read EXIF during probe but defer ICC assembly/inflation to paint.
+namespace paint
+
+priv fn metadata_chunk(b:[u8],png:bool,tag:[u8]) -> (u64,u64) {
+    let i:u64 = if png { 8 } else { 12 }
+    for n in 0u64..65536 {
+        if i+8>b.len() { break }
+        let size = tiff_int(b,if png { i } else { i+4 },4,!png)
+        let name = if png { i+4 } else { i }
+        let end = i+8+size
+        if end>b.len() || (png && end+4>b.len()) { break }
+        if b[name..name+4].eq(tag) {
+            if png && std.hash.crc32(b[name..end]).to_u64()!=tiff_int(b,end,4,false) { break }
+            return (i+8,end)
+        }
+        if png && b[name..name+4].eq(b"IEND") { break }
+        i = end+(if png { 4 } else { size%2 })
+    }
+    (0,0)
+}
+priv fn raster_orientation(b:[u8],fmt:image.Format) -> u8 {
+    if fmt is .Jpeg { return exif_orientation(b) }
+    if !(fmt is .Png | .Webp) { return 1 }
+    let r = if fmt is .Png { metadata_chunk(b,true,b"eXIf") } else { metadata_chunk(b,false,b"EXIF") }
+    let start = r.0
+    if start+6<=r.1 && b[start..start+6].eq(b"Exif\x00\x00") { start += 6 }
+    tiff_orientation(b[start..r.1])
+}
+priv fn jpeg_icc(b:[u8]) -> Vec<u8> {
+    let offsets:[u64;256] = [0;256]
+    let lengths:[u64;256] = [0;256]
+    let count:u64 = 0
+    let total:u64 = 0
+    let i:u64 = 2
+    for j in 0u64..65536 {
+        if i+4>b.len() || b[i]!=255 { break }
+        let marker = b[i+1]
+        if marker==255 { i += 1; continue }
+        if marker==218 || marker==217 { break }
+        let n = tiff_int(b,i+2,2,false)
+        if n<2 || i+2+n>b.len() { break }
+        if marker==226 && n>16 && b[i+4..i+16].eq(b"ICC_PROFILE\x00") {
+            let seq = b[i+16].to_u64()
+            let parts = b[i+17].to_u64()
+            if seq==0 || seq>parts || offsets[seq]!=0 || (count!=0 && count!=parts) { return [] }
+            count = parts
+            offsets[seq] = i+18
+            lengths[seq] = n-16
+            total += n-16
+            if total>4194304 { return [] }
+        }
+        i += n+2
+    }
+    if count==0 { return [] }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for k in 1..count+1 {
+        if offsets[k]==0 { return [] }
+        out.push_bytes(b[offsets[k]..offsets[k]+lengths[k]])
+    }
+    out.into_vec()
+}
+priv fn png_icc(b:[u8]) -> Vec<u8> {
+    let r = metadata_chunk(b,true,b"iCCP")
+    if r.1-r.0>4194304 { return [] }
+    let k = r.0
+    while k<r.1 && k<r.0+80 && b[k]!=0 { k += 1 }
+    if k==r.0 || k>=r.0+80 || k+2>=r.1 || b[k]!=0 || b[k+1]!=0 { return [] }
+    let opts = std.compress.deflate.Options { max_out:4194304,max_blocks:65536 }
+    std.compress.deflate.inflate_zlib(b[k+2..r.1],opts) ?? []
+}
+priv fn png_gamma(mut px:[u8],b:[u8]) {
+    let r = metadata_chunk(b,true,b"gAMA")
+    if metadata_chunk(b,true,b"sRGB").0!=0 { return }
+    let gamma = if r.1-r.0==4 { tiff_int(b,r.0,4,false) } else { 0u64 }
+    if png_primaries(mut px,b,gamma) { return }
+    if gamma<1000 || gamma>1000000 || gamma==45455 { return }
+    let lut:[u8;256] = [0;256]
+    let tr:color.Transfer = .Srgb
+    for i in 0u64..256 {
+        let v = std.f64.pow(i.to_f64()/255.0,100000.0/gamma.to_f64())
+        lut[i] = (std.num.clamp(tr.encode(v),0.0,1.0)*255.0+0.5).to_u8()
+    }
+    for i in 0..px.len()/4 {
+        for j in 0u64..3 { px[i*4+j] = lut[px[i*4+j]] }
+    }
+}
+priv fn manage_raster(mut px:[u8],b:[u8]) {
+    if b.len()<12 { return }
+    if b[0]==255 && b[1]==216 {
+        let profile = jpeg_icc(b)
+        if !profile.is_empty() { avif.apply_icc(mut px,profile) }
+    } else if b[0..8].eq(b"\x89PNG\r\n\x1a\n") {
+        let profile = png_icc(b)
+        if profile.is_empty() { png_gamma(mut px,b) }
+        else { avif.apply_icc(mut px,profile) }
+    } else if b[0..4].eq(b"RIFF") && b[8..12].eq(b"WEBP") {
+        let r = metadata_chunk(b,false,b"ICCP")
+        if r.1!=0 { avif.apply_icc(mut px,b[r.0..r.1]) }
+    }
+}
+/// Chrome's WebP output multiplies by alpha with truncation, unlike PNG.
+priv fn webp_premultiply(mut px:[u8]) {
+    for i in 0..px.len()/4 {
+        let k = i*4
+        let a = px[k+3].to_u32()
+        if a<255 {
+            for j in k..k+3 { px[j] = (px[j].to_u32()*a/255).to_u8() }
+        }
+    }
+}
+
+priv fn determinant(a:[f64;3],b:[f64;3],c:[f64;3]) -> f64 {
+    a[0]*(b[1]*c[2]-b[2]*c[1])-a[1]*(b[0]*c[2]-b[2]*c[0])+a[2]*(b[0]*c[1]-b[1]*c[0])
+}
+priv fn cone(xyz:[f64;3]) -> [f64;3] {
+    let x = xyz[0]
+    let y = xyz[1]
+    let z = xyz[2]
+    [0.8951*x+0.2664*y-0.1614*z,-0.7502*x+1.7135*y+0.0367*z,0.0389*x-0.0685*y+1.0296*z]
+}
+/// Recover primary scales from the white point, Bradford-adapt to D65
+/// and convert to linear sRGB. Invalid chromaticities are ignored.
+priv fn png_primaries(mut px:[u8],b:[u8],gamma:u64) -> bool {
+    let r = metadata_chunk(b,true,b"cHRM")
+    if r.1-r.0!=32 { return false }
+    let xyz:[[f64;3];4] = [[0.0;3];4]
+    for i in 0u64..4 {
+        let x = tiff_int(b,r.0+8*i,4,false).to_f64()/100000.0
+        let y = tiff_int(b,r.0+8*i+4,4,false).to_f64()/100000.0
+        if y<0.00001 || x+y>1.00001 { return false }
+        xyz[i] = [x/y,1.0,(1.0-x-y)/y]
+    }
+    let det = determinant(xyz[1],xyz[2],xyz[3])
+    if det.abs()<0.000001 { return false }
+    let white = cone(xyz[0])
+    let d65 = cone([0.95045593,1.0,1.08905775])
+    let mat:[f64;9] = [0.0;9]
+    for i in 0u64..3 {
+        let scale = determinant(xyz[0],xyz[1+(i+1)%3],xyz[1+(i+2)%3])/det
+        if scale<0.0 || scale>2.0 { return false }
+        let p = cone(xyz[i+1])
+        for j in 0u64..3 {
+            if white[j]<0.000001 { return false }
+            p[j] *= scale*d65[j]/white[j]
+        }
+        let x = 0.9869929*p[0]-0.1470543*p[1]+0.1599627*p[2]
+        let y = 0.4323053*p[0]+0.5183603*p[1]+0.0492912*p[2]
+        let z = -0.0085287*p[0]+0.0400428*p[1]+0.9684867*p[2]
+        mat[i] = 3.24097*x-1.537383*y-0.498611*z
+        mat[3+i] = -0.969244*x+1.875968*y+0.041555*z
+        mat[6+i] = 0.05563*x-0.203977*y+1.056972*z
+    }
+    let lin:Vec<f64> = []
+    let tr:color.Transfer = .Srgb
+    for _p in 0u64..3 {
+        for i in 0u64..256 {
+            let x = i.to_f64()/255.0
+            lin.push(if gamma==0 { tr.decode(x) } else { std.f64.pow(x,100000.0/gamma.to_f64()) })
+        }
+    }
+    avif.map_pixels(mut px,lin,mat)
+    true
+}

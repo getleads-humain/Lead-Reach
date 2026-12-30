@@ -1,0 +1,243 @@
+/// State of the DOM bindings that belongs to no single object, and what all of them use: names,
+/// namespaces and exceptions.
+namespace web
+
+pub struct DomState {
+    /// Dispatcher of translated promises, and the last exception that crossed worlds: dom_world.blood.
+    pub crossing: u32 = 0
+    pub thrown: Thrown = Thrown {}
+    pub thrown_root: Option<js.Root> = .None
+    /// Native module for callbacks of the bindings themselves, one more than its number; 0 before.
+    priv mod: u32 = 0
+    /// Strings scripts ask for again and again, by atom: names as they are and in upper case.
+    priv names: Vec<js.Value> = []
+    priv upper: Vec<js.Value> = []
+
+    /// Mutation observers (dom_observe.blood): registrations, and what waits for the microtask.
+    priv watched: Vec<Watch> = []
+    priv watch_prefix: u64 = 0
+    priv transient_floor: u32 = std.u32.MAX
+    priv notify: Vec<Handle> = []
+    priv signals: Vec<base.NodeId> = []
+    priv notify_queued: bool = false
+
+    /// Ranges and iterators that must follow changes of the tree. 0 skips that work.
+    priv live_ranges: u32 = 0
+    priv live_iterators: u32 = 0
+
+    /// Parsed selectors by their text.
+    priv selectors: Map<str, u32> = Map.new()
+    priv compiled: Vec<Compiled> = []
+    priv query_reads: Vec<Option<QueryRead>> = []
+    /// `Attr` objects by the element that has them.
+    priv attr_nodes: Map<u32, Vec<base.NodeId>> = Map.new()
+    /// Template contents owner, lazily allocated per document in the arena.
+    priv inert: Map<u32, base.NodeId> = Map.new()
+    priv observers: u64 = 0
+    pub custom: CustomState = CustomState {}
+    pub selection: SelectionState = SelectionState {}
+    priv selection_object: Option<js.Root> = .None
+    /// Nodes assigned to each slot when last looked.
+    priv slot_counts: Map<u32, u32> = Map.new()
+    /// Slots with nodes assigned by script, and the slot of each such node.
+    priv manual: Map<u32, Vec<base.NodeId>> = Map.new()
+    priv manual_slot: Map<u32, base.NodeId> = Map.new()
+    /// Form-associated custom elements, and elements with internals.
+    priv form_customs: Vec<FormCustom> = []
+    priv has_internals: Set<u32> = Set.new()
+}
+
+// Exceptions
+
+pub struct DOMException { pub name: str = "Error", pub message: str = "" }
+
+pub fn DOMException_new(mut rt: js.Runtime, message: str, name: str) -> Handle {
+    let h = add_dom_exception(mut rt, DOMException { name: base.own(name), message: base.own(message) })
+    let o = wrap_dom_exception(mut rt, h)
+    rt.capture_stack(o)
+    rt.made = o
+    rt.made_at = rt.frames.len()
+    h
+}
+
+pub fn DOMException_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.dom_exception.at[this.ix].name.clone() }
+pub fn DOMException_message(rt: js.Runtime, this: Handle) -> str { rt.host.slots.dom_exception.at[this.ix].message.clone() }
+
+priv const LEGACY_CODES: [str; 25] = [
+    "IndexSizeError", "", "HierarchyRequestError", "WrongDocumentError", "InvalidCharacterError", "", "NoModificationAllowedError"
+    "NotFoundError", "NotSupportedError", "InUseAttributeError", "InvalidStateError", "SyntaxError", "InvalidModificationError"
+    "NamespaceError", "InvalidAccessError", "", "TypeMismatchError", "SecurityError", "NetworkError", "AbortError"
+    "URLMismatchError", "QuotaExceededError", "TimeoutError", "InvalidNodeTypeError", "DataCloneError"
+]
+
+pub fn DOMException_code(rt: js.Runtime, this: Handle) -> u16 {
+    let name: view str = rt.host.slots.dom_exception.at[this.ix].name
+    if name.is_empty() { return 0 }
+    for i in 0..LEGACY_CODES.len() {
+        if LEGACY_CODES[i] == name { return i.to_u16() + 1 }
+    }
+    0
+}
+
+/// What to `fail` with for a named DOM error: `fail dom_error(mut rt, "NotFoundError", "...")`.
+pub fn dom_error(mut rt: js.Runtime, name: str, message: str) -> js.Throw {
+    let h = DOMException_new(mut rt, message, name)
+    js.Throw { v: wrap_dom_exception(mut rt, h) }
+}
+
+// Names
+
+/// An atom as a JavaScript string, made once.
+pub fn name_value(mut rt: js.Runtime, a: base.Atom) -> js.Value {
+    if a.ix < rt.host.dom.names.len() && !rt.host.dom.names[a.ix].is_empty() { return rt.host.dom.names[a.ix] }
+    let v = web.bind.atom_text(mut rt, a)
+    let _ = rt.root(v)
+    let need = a.ix.to_u64() + 1
+    while rt.host.dom.names.len() < need { rt.host.dom.names.push(js.EMPTY) }
+    rt.host.dom.names[a.ix] = v
+    v
+}
+
+/// The same in ASCII upper case.
+pub fn upper_value(mut rt: js.Runtime, a: base.Atom) -> js.Value {
+    if a.ix < rt.host.dom.upper.len() && !rt.host.dom.upper[a.ix].is_empty() { return rt.host.dom.upper[a.ix] }
+    let s = upper_ascii(rt.host.doc.atoms.text(a))
+    let v = rt.str(s)
+    let _ = rt.root(v)
+    let need = a.ix.to_u64() + 1
+    while rt.host.dom.upper.len() < need { rt.host.dom.upper.push(js.EMPTY) }
+    rt.host.dom.upper[a.ix] = v
+    v
+}
+
+pub fn upper_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for c in b { out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    out.to_str() ?? ""
+}
+
+priv fn has_upper(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c >= 'A' && c <= 'Z' { return true } }
+    false
+}
+
+/// The atom of `s` in ASCII lower case.
+pub fn lower_atom(mut d: dom.Document, s: str) -> base.Atom {
+    if !has_upper(s) { return d.atoms.intern(s) }
+    let l = lower(s)
+    d.atoms.intern(l)
+}
+
+/// The document `n` belongs to; for a document, itself.
+pub fn doc_of(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    if d.nodes[n.ix].kind is .Document { n } else { d.nodes[n.ix].owner }
+}
+
+/// Whether names given for this element are lowered: an HTML element in an HTML document.
+@inline
+pub fn is_html_in_html(d: dom.Document, n: base.NodeId) -> bool {
+    d.nodes[n.ix].ns is .Html && d.is_html(d.nodes[n.ix].owner)
+}
+
+priv fn no_name_byte(c: u8) -> bool { c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32 || c == '/' || c == '>' }
+
+pub fn valid_prefix(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if no_name_byte(c) { return false } }
+    b.len() > 0
+}
+
+pub fn valid_attribute_name(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if no_name_byte(c) || c == '=' { return false } }
+    b.len() > 0
+}
+
+priv fn alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+pub fn valid_element_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 { return false }
+    if alpha(b[0]) {
+        for c in b { if no_name_byte(c) { return false } }
+        return true
+    }
+    if b[0] != ':' && b[0] != '_' && b[0] < 128 { return false }
+    for c in b {
+        if !(alpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == ':' || c == '_' || c >= 128) { return false }
+    }
+    true
+}
+
+pub fn valid_doctype_name(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if c != '/' && no_name_byte(c) { return false } }
+    true
+}
+
+pub struct QName { pub ns: dom.Namespace, pub prefix: base.Atom, pub name: base.Atom }
+
+/// The DOM Standard's "validate and extract".
+pub fn extract_name(mut rt: js.Runtime, ns: Option<str>, qualified: str, element: bool) -> QName fails { js.Throw } {
+    let uri: str = ns ?? ""
+    let prefix = ""
+    let colon = qualified.find(":") ?? qualified.len()
+    let local = base.own(qualified)
+    if colon < qualified.len() {
+        prefix = base.own(qualified[..colon])
+        local = base.own(qualified[colon + 1..])
+        if !valid_prefix(prefix) { fail dom_error(mut rt, "InvalidCharacterError", "'$qualified' has an invalid prefix") }
+    }
+    let ok = if element { valid_element_name(local) } else { valid_attribute_name(local) }
+    if !ok { fail dom_error(mut rt, "InvalidCharacterError", "'$qualified' is not a valid name") }
+    let has_prefix = colon < qualified.len()
+    let xmlns = qualified == "xmlns" || (has_prefix && prefix == "xmlns")
+    if (has_prefix && uri.is_empty()) || (has_prefix && prefix == "xml" && uri != "http://www.w3.org/XML/1998/namespace")
+        || xmlns != (uri == "http://www.w3.org/2000/xmlns/") {
+        fail dom_error(mut rt, "NamespaceError", "'$qualified' can't be in namespace '$uri'")
+    }
+    let space = rt.host.doc.namespace(uri)
+    let p = rt.host.doc.atoms.intern(prefix)
+    let n = rt.host.doc.atoms.intern(local)
+    QName { ns: space, prefix: p, name: n }
+}
+
+/// Say what a callback threw, when nobody can catch it.
+pub fn dom_report(mut rt: js.Runtime, v: js.Value) { report_event_error(mut rt, v) }
+
+/// Run `f` as a callback: what it throws is reported, not passed on.
+pub fn call_reporting(mut rt: js.Runtime, f: js.Value, this: js.Value, args: [js.Value]) -> js.Value {
+    rt.call(f, this, args) catch {
+        js.Throw { v } => {
+            dom_report(mut rt, v)
+            js.UNDEFINED
+        }
+    }
+}
+
+// The bindings' own native functions
+
+priv const JOB_NOTIFY: u32 = 1
+priv const JOB_SELECTION: u32 = 2
+priv const JOB_BACKUP: u32 = 3
+priv const JOB_IMAGES: u32 = 4
+
+priv fn dom_natives(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base, argc }
+    rt.ret = js.UNDEFINED
+    match id {
+        JOB_NOTIFY => notify_observers(mut rt)
+        JOB_SELECTION => fire_selection_change(mut rt)
+        JOB_IMAGES => rt.host.decide_images()
+        _ => custom_native(mut rt, id, a)
+    }
+    true
+}
+
+/// Number of the module behind `dom_natives`.
+priv fn dom_module(mut rt: js.Runtime) -> u32 {
+    if rt.host.dom.mod == 0 { rt.host.dom.mod = rt.add_mod(js.NativeMod { f: dom_natives }) + 1 }
+    rt.host.dom.mod - 1
+}

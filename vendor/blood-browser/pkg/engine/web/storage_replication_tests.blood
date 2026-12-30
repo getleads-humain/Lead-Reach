@@ -1,0 +1,128 @@
+namespace web
+
+test "replication retains changes beyond the observer queue and keeps session storage private" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://a.test/p"
+    rt.host.tools.on = true
+    let _ = win_eval(mut rt,"for(var i=0;i<4100;i++)localStorage.setItem('k'+i,'v');sessionStorage.private='tab'")?
+    assert rt.host.tools.storage_changes.len() == 4096 && rt.host.tools.storage_overflow.len() == 4
+    assert rt.host.take_storage_notices().len() == 4096
+    assert rt.host.tools.storage_overflow[3].key == .Some("k4099")
+}
+
+test "incoming storage mutations survive navigation away from their origin" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://b.test/p"
+    rt.host.tools.on = true
+    rt.host.set_local_storage("https://a.test",[("old","one")])
+    rt.host.receive_storage_change("https://a.test",.Some("new"),.None,.Some("two"),"https://a.test/source")
+    rt.host.receive_storage_change("https://a.test",.Some("old"),.Some("one"),.None,"https://a.test/source")
+    let items = rt.host.local_storage("https://a.test")
+    assert items.len() == 1 && items[0] == ("new","two")
+    assert rt.host.tools.storage_changes.is_empty()
+    rt.host.receive_storage_change("https://a.test",.None,.None,.None,"https://a.test/source")
+    assert rt.host.local_storage("https://a.test").is_empty()
+}
+
+test "large repeated writes use one overflow value after the notice byte cap" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://a.test/p"
+    rt.host.tools.on = true
+    let _ = win_eval(mut rt,"var large='x'.repeat(2*1024*1024);for(var i=0;i<8;i++)localStorage.large=large+i")?
+    assert rt.host.tools.storage_changes.len() < 8
+    assert rt.host.tools.storage_change_bytes <= 8388608
+    assert rt.host.tools.storage_overflow.len() == 1
+    assert rt.host.tools.storage_overflow[0].value == .Some("${"x".repeat(2*1024*1024)}7")
+}
+
+test "overflow preserves unrelated tombstones, clears and key insertion order" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://a.test/p"
+    rt.host.tools.on = true
+    let _ = win_eval(mut rt,"for(var i=0;i<4096;i++)localStorage['base'+i]='v';localStorage.a='one';localStorage.b='two';localStorage.a='updated';localStorage.removeItem('a');localStorage.c='three';localStorage.a='last';localStorage.removeItem('base0')")?
+    let pending = rt.host.take_storage_mutations()
+    assert pending.len() == 4100
+    assert pending[4096].key == .Some("b") && pending[4097].key == .Some("c")
+    assert pending[4098].key == .Some("a") && pending[4098].remove_first && pending[4098].value == .Some("last")
+    assert pending[4099].key == .Some("base0") && pending[4099].value.is_none()
+    assert rt.host.storage_edit("https://b.test",false,.Some("other"),.Some("keep"))
+    let _ = win_eval(mut rt,"localStorage.a='discard';localStorage.clear();localStorage.final='yes'")?
+    assert rt.host.tools.storage_overflow.len() == 3
+    assert rt.host.tools.storage_overflow[0].origin == "https://b.test"
+    assert rt.host.tools.storage_overflow[1].key.is_none()
+    assert rt.host.tools.storage_overflow[2].key == .Some("final")
+}
+
+test "sender storage echoes keep byte counts and queue no extra events" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>storage","https://a.test/p")
+    let _ = p.evaluate("var events=0;addEventListener('storage',()=>events++);localStorage.key='one'")?
+    let used = p.host.storage_usage("https://a.test",false)
+    p.host.receive_storage_change("https://a.test",.Some("key"),.None,.Some("one"),"https://a.test/p",false)
+    assert p.host.storage_usage("https://a.test",false) == used
+    p.host.receive_storage_change("https://a.test",.Some("key"),.Some("one"),.Some("longer"),"https://a.test/p",false)
+    assert p.host.storage_usage("https://a.test",false) == used+6
+    p.host.receive_storage_change("https://a.test",.Some("key"),.Some("longer"),.None,"https://a.test/p",false)
+    assert p.host.storage_usage("https://a.test",false) == 0
+    assert p.host.platform.realm.changes.is_empty()
+    assert p.evaluate("events")? == "0"
+}
+
+test "observer and replication drains remain independent in either order" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://a.test/p"
+    rt.host.tools.on = true
+    let _ = win_eval(mut rt,"localStorage.first='one'")?
+    assert rt.host.take_storage_mutations().len() == 1
+    assert rt.host.take_storage_mutations().is_empty()
+    assert rt.host.take_storage_notices().len() == 1
+    let _ = win_eval(mut rt,"localStorage.second='two'")?
+    assert rt.host.take_storage_notices().len() == 1
+    assert rt.host.take_storage_notices().is_empty()
+    let changed = rt.host.take_storage_mutations()
+    assert changed.len() == 1 && changed[0].key == .Some("second")
+    assert rt.host.tools.storage_change_bytes == 0 && rt.host.tools.storage_overflow.is_empty()
+}
+
+test "a blocked sender adopts front insertion order without moving replacements" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    let origin = "https://a.test"
+    rt.host.set_local_storage(origin,[("slow","one")])
+    rt.host.receive_storage_change(origin,.Some("quick"),.None,.Some("two"),origin)
+    let used = rt.host.storage_usage(origin,false)
+    rt.host.receive_storage_change(origin,.Some("slow"),.None,.Some("one"),origin,false)
+    assert rt.host.storage_usage(origin,false) == used
+    rt.host.receive_storage_change(origin,.Some("quick"),.Some("two"),.Some("new"),origin,false)
+    let items = rt.host.local_storage(origin)
+    assert items[0] == ("quick","new") && items[1] == ("slow","one")
+}
+
+test "distinct overflow keys retain first insertion across a second pass" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://a.test/p"
+    rt.host.tools.on = true
+    let _ = win_eval(mut rt,"for(var i=0;i<16384;i++)localStorage['k'+i]='v';for(var i=16383;i>=4096;i--)localStorage['k'+i]='new'")?
+    assert rt.host.tools.storage_index.len() == 12288
+    let pending = rt.host.take_storage_mutations()
+    assert rt.host.tools.storage_index.is_empty()
+    assert pending.len() == 16384
+    for i in 4096..16384 {
+        assert pending[i].key == .Some("k$i") && pending[i].value == .Some("new")
+    }
+    assert rt.host.take_storage_mutations().is_empty()
+}

@@ -1,0 +1,221 @@
+/// "XML serialization of a node", as DOM Parsing and Serialization has it: prefixes are looked up,
+/// kept or made up so that the text parses back to the same names.
+namespace web
+
+/// A prefix and the namespace it stands for, in the order they were declared.
+priv struct Declared { prefix: str, uri: str }
+
+priv struct XmlOut {
+    out: str = ""
+    known: Vec<Declared> = []
+    /// Number of the next made-up prefix.
+    next: u32 = 1
+}
+
+@derive(Copy)
+priv struct XmlVisit { node: base.NodeId, close: bool, mark: u64 }
+
+/// The prefix to use for a namespace: the wanted one if it stands for it, or the last declared.
+priv fn XmlOut.prefix_for(x: XmlOut, uri: str, wanted: str) -> Option<str> {
+    if !wanted.is_empty() && x.knows(wanted, uri) { return .Some(base.own(wanted)) }
+    // A closer declaration hides the prefix even when its URI differs.
+    let seen: Set<str> = Set.new()
+    let i = x.known.len()
+    while i > 0 {
+        i -= 1
+        if seen.insert(x.known[i].prefix.clone()) && x.known[i].uri == uri {
+            return .Some(x.known[i].prefix.clone())
+        }
+    }
+    .None
+}
+
+priv fn XmlOut.knows(x: XmlOut, prefix: str, uri: str) -> bool {
+    let i = x.known.len()
+    while i > 0 {
+        i -= 1
+        if x.known[i].prefix == prefix { return x.known[i].uri == uri }
+    }
+    false
+}
+
+priv fn XmlOut.make_up(mut x: XmlOut, uri: str) -> str {
+    let p = "ns${x.next}"
+    x.next += 1
+    x.known.push(Declared { prefix: p.clone(), uri: base.own(uri) })
+    p
+}
+
+priv fn XmlOut.attribute(mut x: XmlOut, name: str, value: str) {
+    x.out.push(" ")
+    x.out.push(name)
+    x.out.push("=\"")
+    x.escape(value, true)
+    x.out.push("\"")
+}
+
+priv fn XmlOut.escape(mut x: XmlOut, s: str, attr: bool) {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let r: view str = match s.byte(i) {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' if attr => "&quot;"
+            '\t' if attr => "&#9;"
+            '\n' if attr => "&#10;"
+            '\r' => "&#13;"
+            _ => ""
+        }
+        if r.is_empty() { continue }
+        x.out.push(s[from..i])
+        x.out.push(r)
+        from = i + 1
+    }
+    x.out.push(s[from..])
+}
+
+priv const VOID_TAGS: str = "area base basefont bgsound br col embed frame hr img input keygen link meta param source track wbr"
+
+pub fn xml_markup(d: dom.Document, top: base.NodeId, outer: bool) -> str {
+    let x = XmlOut {}
+    x.known.push(Declared { prefix: "xml", uri: "http://www.w3.org/XML/1998/namespace" })
+    // The default namespace around the node at hand, one per open element.
+    let around: Vec<str> = [""]
+    let names: Vec<str> = []
+    let work: Vec<XmlVisit> = []
+    if outer { work.push(XmlVisit { node: top, close: false, mark: 0 }) } else { push_children(d, top, mut work) }
+    while (try work.pop()).ok() is .Some(v) {
+        let e: view dom.Node = d.nodes[v.node.ix]
+        if v.close {
+            let name = names.pop() catch { NotFound {} => "" }
+            x.out.push("</")
+            x.out.push(name)
+            x.out.push(">")
+            x.known.truncate(v.mark)
+            let _ = try around.pop()
+            continue
+        }
+        match e.kind {
+            .Element => {
+                let mark = x.known.len()
+                let inside = around[around.len() - 1].clone()
+                let name = open_tag(mut x, d, v.node, mut inside)
+                let html = e.ns is .Html
+                let first = if e.content.is_some() { d.nodes[e.content.ix].first } else { e.first }
+                if first.is_none() && (!html || has_word(VOID_TAGS, d.atoms.text(e.name))) {
+                    x.out.push(if html { " />" } else { "/>" })
+                    x.known.truncate(mark)
+                    continue
+                }
+                x.out.push(">")
+                names.push(move name)
+                around.push(move inside)
+                work.push(XmlVisit { node: v.node, close: true, mark })
+                push_children(d, if e.content.is_some() { e.content } else { v.node }, mut work)
+            }
+            .Document | .Fragment => push_children(d, v.node, mut work)
+            .Text => x.escape(e.text, false)
+            .CData => { x.out.push("<![CDATA["); x.out.push(e.text); x.out.push("]]>") }
+            .Comment => { x.out.push("<!--"); x.out.push(e.text); x.out.push("-->") }
+            .ProcessingInstruction => { x.out.push("<?"); x.out.push(d.atoms.text(e.name)); x.out.push(" "); x.out.push(e.text); x.out.push("?>") }
+            .Doctype => {
+                x.out.push("<!DOCTYPE ")
+                x.out.push(d.atoms.text(e.name))
+                let public_id = DocumentType_public_id(d, v.node)
+                let system_id = DocumentType_system_id(d, v.node)
+                if !public_id.is_empty() { x.out.push(" PUBLIC \"$public_id\"") } else if !system_id.is_empty() { x.out.push(" SYSTEM") }
+                if !system_id.is_empty() { x.out.push(" \"$system_id\"") }
+                x.out.push(">")
+            }
+            .Attribute => {}
+        }
+    }
+    std.mem.take(mut x.out)
+}
+
+/// So that they come off the stack in order.
+priv fn push_children(d: dom.Document, n: base.NodeId, mut work: Vec<XmlVisit>) {
+    let c = d.nodes[n.ix].last
+    while c.is_some() {
+        work.push(XmlVisit { node: c, close: false, mark: 0 })
+        c = d.nodes[c.ix].prev
+    }
+}
+
+/// Write `<name attributes` and give the name. `inside` is the default namespace around the element
+/// and becomes that of its children.
+priv fn open_tag(mut x: XmlOut, d: dom.Document, n: base.NodeId, mut inside: str) -> str {
+    let e: view dom.Node = d.nodes[n.ix]
+    // What the element itself declares.
+    let local: Vec<Declared> = []
+    let default: Option<str> = .None
+    for a in e.attrs {
+        if !(a.ns is .XmlNs) { continue }
+        if a.prefix == base.NO_ATOM { default = .Some(a.value.clone()); continue }
+        let p = base.own(d.atoms.text(a.name))
+        if a.value == "http://www.w3.org/XML/1998/namespace" || x.knows(p, a.value) { continue }
+        x.known.push(Declared { prefix: p.clone(), uri: a.value.clone() })
+        local.push(Declared { prefix: move p, uri: a.value.clone() })
+    }
+    let ns = base.own(d.ns_uri(e.ns, e.uri))
+    let tag = base.own(d.atoms.text(e.name))
+    let prefix = base.own(d.atoms.text(e.prefix))
+    let name = tag.clone()
+    let drop_default = false
+    x.out.push("<")
+    if inside == ns {
+        if default.is_some() { drop_default = true }
+        if ns == "http://www.w3.org/XML/1998/namespace" { name = "xml:$tag" }
+        x.out.push(name)
+    } else {
+        let known: Option<str> = if prefix == "xmlns" { .Some("xmlns") } else { x.prefix_for(ns, prefix) }
+        if !ns.is_empty() && known is .Some(p) {
+            name = "$p:$tag"
+            x.out.push(name)
+            if default is .Some(v) { if v != "http://www.w3.org/XML/1998/namespace" { inside = base.own(v) } }
+        } else if !prefix.is_empty() && !ns.is_empty() {
+            let p = prefix.clone()
+            let taken = false
+            for i in 0..local.len() { if local[i].prefix == prefix { taken = true } }
+            if taken { p = x.make_up(ns) } else { x.known.push(Declared { prefix: prefix.clone(), uri: ns.clone() }) }
+            name = "$p:$tag"
+            x.out.push(name)
+            x.attribute("xmlns:$p", ns)
+            if default is .Some(v) { inside = base.own(v) }
+        } else if default is .Some(v) && v == ns {
+            x.out.push(name)
+            inside = ns.clone()
+        } else {
+            drop_default = true
+            x.out.push(name)
+            x.attribute("xmlns", ns)
+            inside = ns.clone()
+        }
+    }
+    for a in e.attrs {
+        let word = base.own(d.atoms.text(a.name))
+        let p = base.own(d.atoms.text(a.prefix))
+        if a.ns is .None { x.attribute(word, a.value); continue }
+        if a.ns is .XmlNs {
+            if a.value == "http://www.w3.org/XML/1998/namespace" || (p.is_empty() && drop_default) { continue }
+            if !p.is_empty() {
+                // Declared further out already.
+                let own = false
+                for i in 0..local.len() { if local[i].prefix == word { own = true } }
+                if !own { continue }
+            }
+            x.attribute(if p.is_empty() { "xmlns" } else { "xmlns:$word" }, a.value)
+            continue
+        }
+        let uri = base.own(d.ns_uri(a.ns, a.uri))
+        let use = if x.prefix_for(uri, p) is .Some(k) { base.own(k) } else {
+            // The usual prefix for links is kept; others are made up, as browsers do.
+            let made = if p == "xlink" && a.ns is .XLink { x.known.push(Declared { prefix: "xlink", uri: uri.clone() }); "xlink" } else { x.make_up(uri) }
+            x.attribute("xmlns:$made", uri)
+            made
+        }
+        x.attribute("$use:$word", a.value)
+    }
+    name
+}

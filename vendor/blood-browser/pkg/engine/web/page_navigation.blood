@@ -1,0 +1,101 @@
+/// Script-driven navigations must not replace the runtime under a JS call.
+/// Harvest them when returning to the pump, and keep the original deadline.
+namespace web
+
+/// These travel together, even when the target is another document or a
+/// navigate listener runs before the request. Never read the target's URL
+/// as the source of a policy supplied by another window.
+pub struct NavigationSource {
+    doc: u32 = NO_SLOT
+    pub url: str = ""
+    pub policy: str = ""
+}
+
+priv fn navigation_source(h: Host) -> NavigationSource {
+    NavigationSource { doc: h.at, url: h.doc.url.clone(), policy: h.view.referer_policy.clone() }
+}
+
+priv fn pending_navigation(mut p: Page) -> bool {
+    // Only a connected DevTools client can take over navigation via
+    // Page.take_navigation. Preload scripts and passive exception collection
+    // alone must not strand the page on an intermediate document.
+    if p.host.tools.out is .Some(_) { return false }
+    let target: Option<(str, NavigationSource)> = .None
+    let ix = p.host.view.scripts.realm
+    if ix < p.runtimes.len_linear() { target = std.mem.take(mut p.runtimes[ix].host.events.navigation) }
+    let form = if p.host.html_api.nav_doc == p.host.at { std.mem.take(mut p.host.html_api.navigation) } else { Option<net.Request>.None }
+    if form is .Some(req) { target = .Some((req.url.clone(), NavigationSource { doc: p.host.at, url: req.referrer.clone(), policy: req.referer_policy.clone() })) }
+    if target.is_none() && p.host.view.phase is .Complete {
+        // reload(), history.go(0) and assigning the current URL ask for a
+        // new document. Only skip a periodic self-refresh, not an immediate
+        // one. A script that keeps reloading still hits MAX_REFRESHES.
+        if p.host.view.refresh is .Some(r) && r.0 <= REFRESH_SECONDS && (r.0 == 0.0 || r.1 != p.host.doc.url) {
+            target = .Some((r.1.clone(), r.2.clone()))
+        }
+    }
+    let .Some(nav) = target else { return false }
+    p.host.view.initiator = nav.1.doc
+    let frame = p.host.view.parent != NO_SLOT
+    // The limit is for a frame that keeps leaving by itself. Where another document sends it doesn't count.
+    let sent = frame && p.host.view.initiator != NO_SLOT && p.host.view.initiator != p.host.at
+    let hops = if sent { 0u32 } else if frame || p.host.window_of(p.host.at) != 0 { p.host.view.redirects } else { p.hops }
+    if hops >= MAX_REFRESHES || (frame && (p.host.crowded() || frame_loop(p.host, nav.0))) {
+        p.host.view.refresh = .None
+        p.host.note("navigation limit reached")
+        return false
+    }
+    // Nobody is there to ask, so an objection changes nothing.
+    let here = p.host.at
+    if !(p.host.view.arrival is .Traverse) { journal_scroll(mut p.host) }
+    let _ = p.may_leave(here)
+    if frame {
+        replace_frame(mut p, if sent { 0 } else { hops + 1 }, nav.0)
+    } else if p.host.window_of(p.host.at) != 0 {
+        p.fresh_document(nav.0)
+        p.host.view.redirects = hops + 1
+    } else {
+        p.hops += 1
+        restart_window(mut p, nav.0)
+    }
+    if move form is .Some(req) {
+        p.host.view.phase = .Requested
+        p.host.doc.url = req.url.clone()
+        p.host.view.referrer = document_referrer_policy(req.referrer, req.url, req.referer_policy)
+        req.dest = if frame { .Frame } else { .Document }
+        let _ = p.host.request(move req, .Document)
+    } else { p.host.navigate(nav.0, nav.1.url, false, nav.1.policy) }
+    true
+}
+
+/// Put a new empty document in the frame of the current one, and enter it.
+priv fn replace_frame(mut p: Page, redirects: u32, url: str) {
+    // Keep the old realm's node ids separate from the replacement. Transfer
+    // its pending parent load rather than finishing the parent twice.
+    let old = p.host.at
+    farewell(mut p, old)
+    let v = View.new(p.host.o, p.host.view.size)
+    v.parent = p.host.view.parent
+    v.owner = p.host.view.owner
+    v.depth = p.host.view.depth
+    v.context = p.host.view.context
+    v.redirects = redirects
+    // Preserve restrictions before the old frame URL is replaced.
+    v.secure_context = p.host.view.secure_context || mixed_client(p.host).starts_with("https:")
+    v.creator = p.host.view.initiator
+    if v.creator != NO_SLOT && frame_view(p.host, v.creator).retired { v.creator = NO_SLOT }
+    let held = !p.host.view.scripts.loaded
+    let parent = v.parent
+    let owner = v.owner
+    frame_sandbox(mut v, frame_view(p.host, parent), frame_tree(p.host, parent), owner)
+    let how = p.host.view.arrival
+    let from = p.host.doc.url.clone()
+    let blank = p.host.view.blank
+    p.host.view.phase = .Empty
+    for d in family(p.host, old) { end_document(mut p.host, d) }
+    let ix = p.host.add_document(move v)
+    p.host.enter(parent)
+    p.host.view.frames.insert(owner.ix, ix)
+    if !held { p.host.view.pending += 1 }
+    journal_arrive(mut p.host, ix, how, from, blank, url, .None)
+    p.host.enter(ix)
+}

@@ -1,0 +1,22 @@
+namespace web
+
+test "controller autofill respects form ownership, autocomplete and disabled controls" {
+    let p = input_page("""
+        <form id=a><input id=x autocomplete=name><input autocomplete="shipping postal-code">
+        <input disabled autocomplete=name><input type=hidden autocomplete=name>
+        <input autocomplete=off name=name></form><input form=a autocomplete=email><form><input autocomplete=name></form>
+        """)?
+    defer p.close()
+    let _ = p.evaluate("var events=[]; document.addEventListener('input',e=>events.push(e.target.value))")?
+    let .Some(heap) = p.open_heap(0) else { assert false; return }
+    let node = win_eval(mut p.runtimes[heap.ix],"document.getElementById('x')")?
+    let field = unwrap(p.runtimes[heap.ix],node).as_node()
+    let values:Map<str,str> = Map.new()
+    values.insert("NAME_FULL","Ada Example")
+    values.insert("ADDRESS_HOME_ZIP","00000")
+    values.insert("EMAIL_ADDRESS","test@example.test")
+    let ok = user_autofill(mut p.runtimes[heap.ix],field,false,values)
+    p.close_heap(heap)
+    assert ok
+    assert p.evaluate("Array.from(document.querySelectorAll('input'),n=>n.value).join('|')==='Ada Example|00000||||test@example.test|' && events.length===3")? == "true"
+}

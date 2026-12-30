@@ -1,0 +1,55 @@
+namespace web
+
+priv const PI_OVER_TWO: f64 = 1.5707963267948966
+
+/// Precision is a property of the event interface and type, not of the
+/// dictionary. Click-family PointerEvents have the legacy mouse convention.
+priv fn pointing_coordinate(mut rt: js.Runtime, h: Handle, name: str) -> js.Value {
+    let v = field_or(mut rt, h, name, js.Value.int(0))
+    let typ: view str = rt.host.slots.event.at[h.ix].name
+    if rt.host.slots.event.cls[h.ix] == CLS_POINTER_EVENT && !(typ is "click" | "auxclick" | "contextmenu") { return v }
+    js.Value.num(std.f64.floor(v.as_num()))
+}
+
+priv fn tilt_component(projection: f64, altitude: f64) -> i32 {
+    if altitude == PI_OVER_TWO || std.f64.abs(projection) < 1.0e-14 { return 0 }
+    let deg = std.f64.atan2(projection, std.f64.tan(altitude)) * 90.0 / PI_OVER_TWO
+    std.f64.floor(deg + 0.5).to_i32()
+}
+
+/// Pointer Events: when the author supplied only one coordinate system,
+/// populate the other. Mixed initializers keep each independent value or
+/// its default. Parallel and perpendicular styluses have explicit limits.
+priv fn pointer_angles(mut rt: js.Runtime, h: Handle, init: PointerEventInit) {
+    let tilted = init.tilt_x.is_some() || init.tilt_y.is_some()
+    let angled = init.altitude_angle.is_some() || init.azimuth_angle.is_some()
+    if tilted == angled { return }
+    if angled {
+        let azimuth = init.azimuth_angle ?? 0.0
+        let altitude = init.altitude_angle ?? PI_OVER_TWO
+        let x = tilt_component(std.f64.cos(azimuth), altitude)
+        let y = tilt_component(std.f64.sin(azimuth), altitude)
+        event_field(mut rt, h, "tiltX", js.Value.int(x))
+        event_field(mut rt, h, "tiltY", js.Value.int(y))
+        return
+    }
+    let x = std.num.clamp(init.tilt_x ?? 0, -90, 90)
+    let y = std.num.clamp(init.tilt_y ?? 0, -90, 90)
+    let azimuth: f64 = 0.0
+    let altitude: f64 = 0.0
+    if y == 0 {
+        if x < 0 { azimuth = PI_OVER_TWO * 2.0 }
+        altitude = (90.0 - std.f64.abs(x.to_f64())) * PI_OVER_TWO / 90.0
+    } else if x == 0 {
+        azimuth = if y > 0 { PI_OVER_TWO } else { PI_OVER_TWO * 3.0 }
+        altitude = (90.0 - std.f64.abs(y.to_f64())) * PI_OVER_TWO / 90.0
+    } else if x > -90 && x < 90 && y > -90 && y < 90 {
+        let tx = std.f64.tan(x.to_f64() * PI_OVER_TWO / 90.0)
+        let ty = std.f64.tan(y.to_f64() * PI_OVER_TWO / 90.0)
+        azimuth = std.f64.atan2(ty, tx)
+        if azimuth < 0.0 { azimuth += PI_OVER_TWO * 4.0 }
+        altitude = std.f64.atan2(1.0, std.f64.sqrt(tx * tx + ty * ty))
+    }
+    event_field(mut rt, h, "altitudeAngle", js.Value.num(altitude))
+    event_field(mut rt, h, "azimuthAngle", js.Value.num(azimuth))
+}

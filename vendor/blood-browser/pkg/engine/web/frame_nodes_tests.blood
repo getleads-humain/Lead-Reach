@@ -1,0 +1,66 @@
+namespace web
+
+test "same-origin frame imports use the destination arena and preserve the original" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+      var f=document.querySelector('iframe'), d=f.contentDocument;
+      var src=document.createDocumentFragment(), tag=document.createElement('section');
+      tag.setAttribute('data-point','marker');tag.innerHTML='<b>one</b>';src.appendChild(tag);
+      var shallow=d.importNode(tag,false), deep=d.importNode(src,true);
+      shallow.ownerDocument===d && shallow.getAttribute('data-point')==='marker' &&
+        !shallow.firstChild && deep.firstChild!==tag && deep.firstChild.firstChild.ownerDocument===d &&
+        deep.textContent==='one' && src.firstChild===tag
+    """)? == "true"
+    assert p.evaluate("var ok=false;try{d.importNode(document,true)}catch(e){ok=e.name==='NotSupportedError'}ok")? == "true"
+}
+
+test "same-origin detached styles and elements keep live wrapper references in the sender" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+      var w=document.querySelector('iframe').contentWindow,d=w.document;
+      var st=document.createElement('style');st.textContent='b{display:block;width:45px}';
+      var item=document.createElement('section'), label=document.createElement('b');
+      label.id='point';label.textContent='one';item.appendChild(label);item.extra=7;
+      d.head.appendChild(st)===st && d.body.insertBefore(item,null)===item &&
+        d.body.firstChild===item && item.firstChild===label && item.extra===7 &&
+        item.ownerDocument===d && item.parentNode===d.body && label.ownerDocument===d &&
+        item instanceof HTMLElement && d.getElementById('point')===label && label.offsetWidth===45
+    """)? == "true"
+    assert p.evaluate("""
+      label.textContent='two';st.textContent='b{display:block;width:66px}';
+      d.body.textContent==='two' && d.querySelector('b').offsetWidth===66 && label.isConnected
+    """)? == "true"
+}
+
+test "cross-frame insertion rejects inaccessible windows and preserves nodes on failure" {
+    let p = input_page("<iframe sandbox></iframe><iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var node=document.createElement('span'),denied=false,invalid=false;
+        try{frames[0].document.body.appendChild(node)}catch(e){denied=e.name==='SecurityError'}
+        try{frames[1].document.appendChild(node)}catch(e){invalid=e.name==='HierarchyRequestError'}
+        denied && invalid && node.ownerDocument===document && node.parentNode===null
+    """)? == "true"
+}
+
+test "tree operations reject nodes in a different document without detaching them" {
+    let p = input_page("<iframe></iframe><b>local</b>")?
+    defer p.close()
+    assert p.evaluate("""
+        const d = document.querySelector('iframe').contentDocument;
+        const remote = d.body.appendChild(d.createElement('i'));
+        const local = document.querySelector('b');
+        function errorOf(f) { try { f() } catch (e) { return e.name } }
+        const body = document.body;
+        errorOf(() => body.removeChild(remote)) === 'NotFoundError' &&
+        errorOf(() => body.moveBefore(remote, null)) === 'HierarchyRequestError' &&
+        errorOf(() => body.moveBefore(local, remote)) === 'NotFoundError' &&
+        errorOf(() => body.moveBefore(body, remote)) === 'HierarchyRequestError' &&
+        errorOf(() => body.moveBefore(remote, {})) === 'TypeError' &&
+        errorOf(() => body.appendChild(d)) === 'HierarchyRequestError' &&
+        remote.parentNode === d.body && remote.ownerDocument === d &&
+        local.parentNode === body
+        """)? == "true"
+}

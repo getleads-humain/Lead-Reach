@@ -1,0 +1,210 @@
+/// `clip-path`: basic shapes, and references to SVG `<clipPath>` elements.
+namespace paint
+
+/// Clip the canvas to the `clip-path` of `b`, whose border box is `r`.
+priv fn clip_to_shape(mut p: Painter, v: View, b: u32, r: base.Rect) {
+    let s = style(v, b)
+    let id = url_fragment(s.clip_path)
+    if !id.is_empty() {
+        clip_to_element(mut p, v, id, r, v.tree.boxes[b].node)
+        return
+    }
+    let ts = text_style(v, b)
+    let u = Units { em: ts.size, whole: 0.0, vw: v.tree.viewport.w, vh: v.tree.viewport.h }
+    if basic_shape(s.clip_path, v, b, r, u) is .Some(q) {
+        p.c.clip_path(q.0, q.1)
+        p.cull = p.cull.intersect(path_bounds(q.0))
+    }
+}
+
+/// The box a `<geometry-box>` keyword names.
+priv fn geometry_box(b: [u8], v: View, bx: u32, r: base.Rect) -> base.Rect {
+    let e = v.tree.boxes[bx].border
+    if is_word(b, "padding-box") { return inset(r, e) }
+    if is_word(b, "content-box") || is_word(b, "fill-box") { return inset(r, edges_add(e, v.tree.boxes[bx].padding)) }
+    if is_word(b, "margin-box") {
+        let m = v.tree.boxes[bx].margin
+        return ltrb(r.x - m.l, r.y - m.t, r.right() + m.r, r.bottom() + m.b)
+    }
+    r
+}
+
+priv fn basic_shape(s: str, v: View, bx: u32, r: base.Rect, units: Units) -> Option<(raster.Path, raster.FillRule)> {
+    let b: [u8] = s
+    let at: u64 = 0
+    let area = r
+    let name = (0u64, 0u64)
+    let args = (0u64, 0u64)
+    let boxed = false
+    loop {
+        let w = read_name(b, mut at)
+        if w.0 == w.1 { break }
+        if at < b.len() && b[at] == '(' { name = w; args = read_parens(b, mut at) } else { area = geometry_box(b[w.0..w.1], v, bx, r); boxed = true }
+    }
+    let q = raster.Path.new()
+    if name.0 == name.1 {
+        // A box alone clips to that box with the element's corners.
+        if !boxed { return .None }
+        add_to(radii(v.css, style(v, bx), r, area), mut q, false)
+        return .Some((move q, .NonZero))
+    }
+    let a = b[args.0..args.1]
+    let f = b[name.0..name.1]
+    let ux = Units { whole: area.w, ..units }
+    let uy = Units { whole: area.h, ..units }
+    let i: u64 = 0
+    if is_word(f, "path") {
+        let rule = read_rule(a, mut i)
+        let from = i
+        while from < a.len() && a[from] != '"' && a[from] != '\'' { from += 1 }
+        let to = a.len()
+        while to > from + 1 && a[to - 1] != '"' && a[to - 1] != '\'' { to -= 1 }
+        if to <= from + 1 { return .None }
+        let d: view str = s[args.0 + from + 1..args.0 + to - 1]
+        return .Some((transform_path(read_path(d), translate(area.x, area.y)), rule))
+    }
+    if is_word(f, "polygon") {
+        let rule = read_rule(a, mut i)
+        while read_length(a, mut i, ux) is .Some(x) {
+            let .Some(y) = read_length(a, mut i, uy) else { return .None }
+            if q.verbs.len() == 0 { q.move_to(area.x + x, area.y + y) } else { q.line_to(area.x + x, area.y + y) }
+            skip_sep(a, mut i)
+        }
+        if q.verbs.len() == 0 { return .None }
+        q.close()
+        return .Some((move q, rule))
+    }
+    if is_word(f, "circle") || is_word(f, "ellipse") {
+        let circle = is_word(f, "circle")
+        let sizes: [Option<f32>; 2] = [.None, .None]
+        let sides: [u8; 2] = [0, 0]
+        let k: u64 = 0
+        skip_ws(a, mut i)
+        while k < 2 && i < a.len() && !name_at(a, i, "at") {
+            if name_at(a, i, "closest-side") { i += 12 } else if name_at(a, i, "farthest-side") { sides[k] = 1; i += 13 } else {
+                // A circle's percentage is of the diagonal over root two.
+                let whole = if circle { std.f32.sqrt((area.w * area.w + area.h * area.h) / 2.0) } else if k == 0 { area.w } else { area.h }
+                let .Some(x) = read_length(a, mut i, Units { whole, ..units }) else { return .None }
+                sizes[k] = .Some(max2(x, 0.0))
+            }
+            k += 1
+            skip_ws(a, mut i)
+        }
+        let c = base.Point { x: area.w / 2.0, y: area.h / 2.0 }
+        if name_at(a, i, "at") { i += 2; c = read_position(a, mut i, ux, uy) }
+        let near_x = if sides[0] == 0 { min2(abs1(c.x), abs1(area.w - c.x)) } else { max2(abs1(c.x), abs1(area.w - c.x)) }
+        let far = if circle { sides[0] } else { sides[1] }
+        let near_y = if far == 0 { min2(abs1(c.y), abs1(area.h - c.y)) } else { max2(abs1(c.y), abs1(area.h - c.y)) }
+        if circle {
+            let rad = sizes[0] ?? (if sides[0] == 0 { min2(near_x, near_y) } else { max2(near_x, near_y) })
+            add_ellipse(mut q, area.x + c.x, area.y + c.y, rad, rad)
+        } else {
+            add_ellipse(mut q, area.x + c.x, area.y + c.y, sizes[0] ?? near_x, sizes[1] ?? near_y)
+        }
+        return .Some((move q, .NonZero))
+    }
+    let given = is_word(f, "inset")
+    if !given && !is_word(f, "rect") && !is_word(f, "xywh") { return .None }
+    let e: [f32; 4] = [0.0; 4]
+    let n: u64 = 0
+    while n < 4 {
+        skip_ws(a, mut i)
+        if name_at(a, i, "auto") {
+            e[n] = if n == 1 { area.w } else if n == 2 { area.h } else { 0.0 }
+            i += 4
+            n += 1
+            continue
+        }
+        let across = if is_word(f, "xywh") { n % 2 == 0 } else { n % 2 == 1 }
+        let .Some(x) = read_length(a, mut i, if across { ux } else { uy }) else { break }
+        e[n] = x
+        n += 1
+    }
+    if n == 0 { return .None }
+    let out = plain(area)
+    if given {
+        // One to four values fill in as margins do. Percentages of the other axis need reading again.
+        if n < 4 { e = fill_insets(a, n, ux, uy) }
+        out.r = ltrb(area.x + e[3], area.y + e[0], area.right() - e[1], area.bottom() - e[2])
+    } else if is_word(f, "rect") {
+        out.r = ltrb(area.x + e[3], area.y + e[0], area.x + e[1], area.y + e[2])
+    } else {
+        out.r = rect(area.x + e[0], area.y + e[1], max2(e[2], 0.0), max2(e[3], 0.0))
+    }
+    skip_ws(a, mut i)
+    if name_at(a, i, "round") {
+        i += 5
+        read_radii(a, mut i, ux, uy, mut out)
+        out = fit(out)
+    }
+    add_to(out, mut q, false)
+    .Some((move q, .NonZero))
+}
+
+/// `inset()` with fewer than four values: right and bottom repeat top and right, left repeats right.
+priv fn fill_insets(a: [u8], n: u64, ux: Units, uy: Units) -> [f32; 4] {
+    let from: [u64; 4] = if n == 1 { [0, 0, 0, 0] } else if n == 2 { [0, 1, 0, 1] } else { [0, 1, 2, 1] }
+    let out: [f32; 4] = [0.0; 4]
+    for k in 0u64..4 {
+        let i: u64 = 0
+        let u = if k % 2 == 1 { ux } else { uy }
+        for j in 0..from[k] + 1 { out[k] = read_length(a, mut i, u) ?? 0.0 }
+    }
+    out
+}
+
+/// `border-radius` syntax: up to four horizontal radii, then `/` and up to four vertical ones.
+priv fn read_radii(a: [u8], mut i: u64, ux: Units, uy: Units, mut out: RBox) {
+    let from = i
+    let x: Vec<f32> = []
+    let y: Vec<f32> = []
+    while x.len() < 4 && read_length(a, mut i, ux) is .Some(r) { x.push(max2(r, 0.0)) }
+    let xs = x.len()
+    if xs == 0 { return }
+    skip_ws(a, mut i)
+    let j = if i < a.len() && a[i] == '/' { i + 1 } else { from }
+    let most: u64 = if j == from { xs } else { 4 }
+    while y.len() < most && read_length(a, mut j, uy) is .Some(r) { y.push(max2(r, 0.0)) }
+    if y.is_empty() { return }
+    for k in 0u64..4 {
+        out.rx[k] = x[corner_value(k, xs)]
+        out.ry[k] = y[corner_value(k, y.len())]
+    }
+}
+
+priv fn corner_value(k: u64, n: u64) -> u64 { if k < n { k } else if k == 3 && n >= 2 { 1 } else { 0 } }
+
+priv fn read_rule(a: [u8], mut i: u64) -> raster.FillRule {
+    skip_ws(a, mut i)
+    let rule: raster.FillRule = .NonZero
+    if name_at(a, i, "evenodd") { rule = .EvenOdd; i += 7 } else if name_at(a, i, "nonzero") { i += 7 } else { return rule }
+    skip_sep(a, mut i)
+    rule
+}
+
+/// A `<position>`: keywords and lengths, relative to the box's corner.
+priv fn read_position(a: [u8], mut i: u64, ux: Units, uy: Units) -> base.Point {
+    let out = base.Point { x: ux.whole / 2.0, y: uy.whole / 2.0 }
+    let k: u32 = 0
+    // Set by `right` and `bottom`, whose lengths count from the far side.
+    let far_x = false
+    let far_y = false
+    let after_x = false
+    let after_y = false
+    while k < 4 {
+        skip_ws(a, mut i)
+        if name_at(a, i, "left") { i += 4; out.x = 0.0; after_x = true; after_y = false }
+        else if name_at(a, i, "right") { i += 5; out.x = ux.whole; far_x = true; after_x = true; after_y = false }
+        else if name_at(a, i, "top") { i += 3; out.y = 0.0; after_y = true; after_x = false }
+        else if name_at(a, i, "bottom") { i += 6; out.y = uy.whole; far_y = true; after_y = true; after_x = false }
+        else if name_at(a, i, "center") { i += 6; after_x = false; after_y = false }
+        else {
+            let j = i
+            let down = after_y || (!after_x && k == 1)
+            let .Some(x) = read_length(a, mut i, if down { uy } else { ux }) else { i = j; return out }
+            if down { out.y = if after_y && far_y { uy.whole - x } else { x } } else { out.x = if after_x && far_x { ux.whole - x } else { x } }
+        }
+        k += 1
+    }
+    out
+}

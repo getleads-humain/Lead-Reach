@@ -1,0 +1,129 @@
+namespace web
+
+test "input: autofocus prefers insertion order and waits for the frame" {
+    let p = input_page("<input id=a autofocus><input id=b autofocus>")?
+    defer p.close()
+    assert p.evaluate("document.activeElement===document.body")? == "true"
+    let _ = p.evaluate("var a=document.querySelector('#a');a.remove();document.body.prepend(a)")?
+    p.wait_for_function("document.activeElement.id==='b'", 500)?
+    assert p.evaluate("document.hasFocus() && document.activeElement!==a")? == "true"
+}
+
+test "input: focus rejects hidden and inert descendants; delegates through a closed root" {
+    let p = input_page("<div id=h></div><div inert><button id=no>no</button></div><input type=hidden id=hide>")?
+    defer p.close()
+    let actual = p.evaluate("""
+    let host=document.querySelector('#h');let root=host.attachShadow({mode:'closed',delegatesFocus:true});
+    let el=document.createElement('input');root.append(el);host.focus();
+    document.querySelector('#no').focus();document.querySelector('#hide').focus();
+    document.activeElement===host&&root.activeElement===el
+    """)?
+    assert actual == "true"
+}
+
+test "input: preventScroll and focusVisible apply only on focus changes" {
+    let p = input_page("<div style='height:1800px'></div><input id=field>")?
+    defer p.close()
+    let actual = p.evaluate("""
+    let e=document.querySelector('#field');e.focus({preventScroll:true,focusVisible:false});e.focus({focusVisible:true});
+    e.matches(':focus')&&!e.matches(':focus-visible')&&scrollY===0
+    """)?
+    assert actual == "true"
+    assert p.evaluate("e.blur();e.focus();e.matches(':focus-visible')&&scrollY>0")? == "true"
+}
+
+test "input: text scroll extents and coalesced scrollend include dirty values" {
+    let p = input_page("<input id=x style='width:80px'>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    let el=document.querySelector('input'),log='';el.value='abcdefghij'.repeat(8);
+    el.addEventListener('scroll',()=>log+='s');el.addEventListener('scrollend',()=>log+='e');
+    el.scrollLeft=8;el.scrollLeft=12;
+    """)?
+    p.wait_for_function("log.length>0", 500)?
+    assert p.evaluate("el.scrollLeft===12&&log==='se'")? == "true"
+}
+
+test "input: details.open schedules one toggle and does not also fire synchronously" {
+    let p = input_page("<details></details>")?
+    defer p.close()
+    assert p.evaluate("let count=0,d=document.querySelector('details');d.ontoggle=()=>count++;d.open=true;count")? == "0"
+    p.wait_for_function("count===1", 500)?
+}
+
+test "focus listeners can reset the revealed link's scroller before focusin" {
+    let p = input_page("<div style='width:160px;height:60px;line-height:20px;overflow:auto'>one<br>two<br>three<br>four<br>five<br>six<br><a href='#'>seven</a></div>")?
+    defer p.close()
+    let actual = p.evaluate("""
+    let a=document.querySelector('a'),box=a.parentElement,seen=false,restored=false;
+    a.addEventListener('focus',()=>{seen=box.scrollTop>0;box.scrollTop=0});
+    a.addEventListener('focusin',()=>{restored=box.scrollTop===0});
+    a.focus();seen&&restored&&box.scrollTop===0
+    """)?
+    assert actual == "true"
+}
+
+test "a link inside an editing host only takes click focus when the link is not editable" {
+    let p = input_page("<div contenteditable id=host><a href='#one' id=x><span>Link</span></a></div>")?
+    defer p.close()
+    let _ = p.evaluate("document.onclick=e=>e.preventDefault()")?
+    p.click_at(30.0, 20.0)?
+    assert p.evaluate("document.activeElement===host")? == "true"
+    let _ = p.evaluate("x.setAttribute('contenteditable','false')")?
+    p.click_at(30.0, 20.0)?
+    assert p.evaluate("document.activeElement===x")? == "true"
+}
+
+test "the caret starts where text can go in an editor that gets the focus" {
+    let p = input_page("<div contenteditable><p><br></p></div><div contenteditable><p><input>b</p></div><div contenteditable><button>c</button></div><div contenteditable><img>d</div>")?
+    defer p.close()
+    for i in 0..4 {
+        let _ = p.evaluate("document.querySelectorAll('div')[$i].focus()")?
+        p.press("z")?
+    }
+    assert p.evaluate("[...document.querySelectorAll('div')].map(d=>d.innerHTML.trim()).join(' ')")? ==
+        "\"<p>z</p> <p>z<input>b</p> <button>zc</button> z<img>d\""
+}
+
+test "a frame that is blurred takes the focus from what has it inside, which can have it again" {
+    let p = input_page("<iframe id=f srcdoc='<input id=i>'></iframe>")?
+    defer p.close()
+    p.wait_for_function("f.contentDocument?.getElementById('i')", 1000)?
+    let _ = p.evaluate("var d=f.contentDocument,i=d.getElementById('i'),log='';i.onblur=()=>log+='b';i.focus();1")?
+    assert p.evaluate("document.activeElement===f&&d.activeElement===i&&d.hasFocus()")? == "true"
+    assert p.evaluate("f.blur();[document.activeElement===document.body,d.activeElement===d.body,d.hasFocus(),log].join()")? == "\"true,true,false,b\""
+    assert p.evaluate("i.focus();document.activeElement===f&&d.activeElement===i&&d.hasFocus()")? == "true"
+    let _ = p.evaluate("""
+        var n=0, own=f, b=document.body.appendChild(document.createElement('button')), body=()=>document.activeElement===document.body;
+        function lose(then) { i.onblur=null; i.blur(); i.onblur=()=>{ n++; then() }; i.focus(); own.blur(); i.onblur=null } 1
+        """)?
+    // Its listeners can't hold on to the frame, or bring the focus somewhere else.
+    assert p.evaluate("lose(()=>i.focus());[n,body()].join()")? == "\"1,true\""
+    assert p.evaluate("lose(()=>b.focus());[n,body()].join()")? == "\"2,true\""
+    assert p.evaluate("lose(()=>{own.remove();b.focus()});document.body.append(own);[n,body(),own.matches(':focus')].join()")? == "\"3,true,false\""
+}
+
+test "a listener of an inner frame that is blurred can focus something in the frame around it" {
+    let p = input_page("<iframe id=f srcdoc='<input id=i><iframe id=g srcdoc=&quot;<input id=x>&quot;></iframe>'></iframe>")?
+    defer p.close()
+    p.wait_for_function("f.contentDocument?.getElementById('g')?.contentDocument?.getElementById('x')", 1000)?
+    assert p.evaluate("""
+        var d=f.contentDocument, i=d.getElementById('i'), x=d.getElementById('g').contentDocument.getElementById('x'), n=0;
+        i.onblur=()=>n++; x.onblur=()=>i.focus(); x.focus(); f.blur(); [n,d.activeElement===i,document.activeElement===document.body].join()
+        """)? == "\"0,true,true\""
+}
+
+test "a frame blur leaves a self-refocused child inactive until a different target is focused" {
+    let p = input_page("<iframe id=f srcdoc='<input id=i><button id=b></button>'></iframe>")?
+    defer p.close()
+    p.wait_for_function("f.contentDocument?.getElementById('b')", 1000)?
+    assert p.evaluate("""
+        var d=f.contentDocument,i=d.getElementById('i'),b=d.getElementById('b');
+        i.focus(); i.onblur=()=>i.focus(); f.blur();
+        [document.activeElement===document.body,d.activeElement===i,d.hasFocus()].join()
+        """)? == "\"true,true,false\""
+    // Repeating focus on the same child leaves the frame inactive.
+    assert p.evaluate("i.focus();[document.activeElement===document.body,d.activeElement===i,d.hasFocus()].join()")? == "\"true,true,false\""
+    // Once the listener is removed, a different target reactivates the parent frame.
+    assert p.evaluate("i.onblur=null;b.focus();[document.activeElement===f,d.activeElement===b,d.hasFocus()].join()")? == "\"true,true,true\""
+}

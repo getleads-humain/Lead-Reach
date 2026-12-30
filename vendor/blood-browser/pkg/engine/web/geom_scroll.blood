@@ -1,0 +1,386 @@
+/// Scrolling: `scrollTop`, `scrollTo`, `scrollIntoView` and the `scroll` event. Offsets live in
+/// `Cssom.scrolls` (the viewport's in `View.scroll`) and in the boxes of the current layout.
+namespace web
+
+/// What scrolls: the viewport or a box.
+@derive(Copy, Eq)
+pub enum Scroller { Viewport, Box(base.NodeId) }
+
+priv fn axis(h: Host, o: css.Overflow, x: bool) -> bool { let _ = (h.at, x); o is .Hidden | .Scroll | .Auto }
+/// Whether an element's box is a scroll container of its own.
+pub fn scroll_container(h: Host, n: base.NodeId) -> bool {
+    if n.ix >= h.view.tree.of_node.len() { return false }
+    let b = h.view.tree.of_node[n.ix]
+    if !has_padding_box(h, b) { return false }
+    let id = h.view.tree.boxes[b].style
+    if id >= h.view.styles.pool.len() || viewport_takes(h, n) { return false }
+    let s: view css.ComputedStyle = h.view.styles.pool[id]
+    if input_scrolls(h.doc, n) { return true }
+    axis(h, s.overflow_x, true) || axis(h, s.overflow_y, false)
+}
+priv fn scrolls(h: Host, n: base.NodeId) -> bool { scroll_container(h,n) }
+/// The viewport uses the `overflow` of the root element, or of the body if the root has none.
+priv fn viewport_takes(h: Host, n: base.NodeId) -> bool {
+    let root = root_element(h.doc)
+    if n == root { return true }
+    if !h.doc.is_element(n, base.atom.BODY) || h.doc.at(n).parent != root { return false }
+    let id = css.style_id(h.view.styles, root, .None)
+    id != css.NO_STYLE && h.view.styles.pool[id].overflow_x is .Visible && h.view.styles.pool[id].overflow_y is .Visible
+}
+priv fn size_of(h: Host, s: Scroller) -> (base.Size, base.Size) {
+    match s {
+        .Viewport => {
+            let port = h.view.size
+            let width = std.f32.max(h.view.tree.page.w, port.w)
+            // The output page includes any stable viewport gutter. The
+            // scrollable area and its port both exclude that space.
+            if !h.view.tree.boxes.is_empty() {
+                let viewport: view layout.LBox = h.view.tree.boxes[0]
+                let edges = viewport.border.l + viewport.border.r
+                if edges > 0.0 {
+                    port.w = std.f32.max(0.0,port.w - edges)
+                    width = std.f32.max(viewport.scroll_w.round(),port.w)
+                }
+            }
+            (base.Size { w: width, h: std.f32.max(h.view.tree.page.h, port.h) }, port)
+        }
+        .Box(n) => {
+            let x: view layout.LBox = h.view.tree.boxes[h.view.tree.of_node[n.ix]]
+            let port = base.Size { w: x.client_width(), h: x.h - x.border.t - x.border.b }
+            (base.Size { w: std.f32.max(x.scroll_w, port.w), h: std.f32.max(x.scroll_h, port.h) }, port)
+        }
+    }
+}
+/// An offset kept inside the content. Where content runs over to the left or top, offsets are 0 and below.
+priv fn within_range(h: Host, s: Scroller, to: base.Point) -> base.Point {
+    let (whole, port) = size_of(h, s)
+    let mx = std.f32.max(whole.w - port.w, 0.0)
+    let my = std.f32.max(whole.h - port.h, 0.0)
+    let b = match s { .Viewport => 0, .Box(n) => h.view.tree.of_node[n.ix] }
+    let back: u8 = if b < h.view.tree.boxes.len() { h.view.tree.boxes[b].scroll_back } else { 0 }
+    base.Point {
+        x: if back & 1 != 0 { std.num.clamp(to.x, 0.0 - mx, 0.0) } else { std.num.clamp(to.x, 0.0, mx) }
+        y: if back & 2 != 0 { std.num.clamp(to.y, 0.0 - my, 0.0) } else { std.num.clamp(to.y, 0.0, my) }
+    }
+}
+pub fn scroll_offset(h: Host, s: Scroller) -> base.Point {
+    match s {
+        .Viewport => h.view.scroll
+        .Box(n) => h.cssom.scrolls.lookup((h.at, n.ix)) ?? base.Point { x: 0.0, y: 0.0 }
+    }
+}
+/// Scroll to an offset, kept inside the content. A `scroll` event follows in the next frame.
+pub fn scroll_to(mut h: Host, s: Scroller, to: base.Point) -> bool {
+    if s is .Viewport { h.view.scroll_pending = .None }
+    let p = within_range(h, s, base.Point { x: if to.x.is_finite() { to.x } else { 0.0 }, y: if to.y.is_finite() { to.y } else { 0.0 } })
+    let x = p.x
+    let y = p.y
+    let old = scroll_offset(h, s)
+    if old.x == x && old.y == y { return false }
+    let_place_go(mut h)
+    match s {
+        .Viewport => h.view.scroll = base.Point { x, y }
+        .Box(n) => {
+            h.cssom.scrolls.insert((h.at, n.ix), base.Point { x, y })
+            let b = h.view.tree.of_node[n.ix]
+            h.view.tree.boxes[b].scroll_x = x
+            h.view.tree.boxes[b].scroll_y = y
+        }
+    }
+    h.view.tree.repin(h.view.scroll)
+    h.cssom.moves += 1
+    for a in h.cssom.anims {
+        if a.doc == h.at && a.scroll.is_some() { h.cssom.motion_dirty = true; break }
+    }
+    let target = (h.at, match s { .Viewport => h.doc.root, .Box(n) => n })
+    if !h.cssom.scrolled.contains(target) { h.cssom.scrolled.push(target) }
+    true
+}
+/// After a layout: put scroll offsets back, inside what there is to scroll now.
+pub fn restore_scroll(mut h: Host) {
+    put_back(mut h)
+    snap_again(mut h)
+    if h.view.scroll_pending is .Some(to) { apply_reload_scroll(mut h, to) }
+}
+priv fn put_back(mut h: Host) {
+    h.cssom.moves += 1
+    let zero = base.Point { x: 0.0, y: 0.0 }
+    keep_place(mut h)
+    if h.view.scroll != zero {
+        h.view.scroll = within_range(h, .Viewport, h.view.scroll)
+    }
+    if h.cssom.scrolls.is_empty() {
+        if h.view.scroll != zero { h.view.tree.repin(h.view.scroll) }
+        return
+    }
+    let mine: Vec<(u32, base.Point)> = []
+    let doc = h.at
+    h.cssom.scrolls.for_each { k, p => if k.0 == doc { mine.push((k.1, p)) } }
+    for m in mine {
+        let n = base.NodeId { ix: m.0 }
+        if !scroll_container(h, n) {
+            // Hidden for now or no longer a scroll container: it starts again at 0.
+            h.cssom.scrolls.remove((doc, m.0))
+            continue
+        }
+        measure_control_scroll(mut h, n)
+        let p = within_range(h, .Box(n), m.1)
+        h.cssom.scrolls.insert((doc, m.0), p)
+        let b = h.view.tree.of_node[n.ix]
+        h.view.tree.boxes[b].scroll_x = p.x
+        h.view.tree.boxes[b].scroll_y = p.y
+    }
+    h.view.tree.repin(h.view.scroll)
+}
+
+/// What `scrollTop` and friends of an element scroll.
+priv fn scroller_of(mut h: Host, n: base.NodeId) -> Option<Scroller> {
+    h.layout_for("scroll")
+    if !connected(h.doc, n) { return .None }
+    let quirks = h.doc.quirks is .Yes
+    if n == root_element(h.doc) { return if quirks { .None } else { .Some(.Viewport) } }
+    if quirks && h.doc.is_element(n, base.atom.BODY) && !scroll_container(h, n) { return .Some(.Viewport) }
+    measure_control_scroll(mut h, n)
+    if scroll_container(h, n) { .Some(.Box(n)) } else { .None }
+}
+
+/// Layout may clamp or forget an existing offset but cannot create an
+/// offset from zero, except by snapping or a pending reload. Avoid flushing the entire document for every element
+/// during a DOM snapshot, even if the script dirties styles between reads.
+priv fn at_scroll_origin(h: Host) -> bool {
+    h.view.scroll_pending.is_none() && h.view.scroll.x == 0.0 && h.view.scroll.y == 0.0 && h.cssom.scrolls.is_empty() && h.view.snaps.ports.is_empty()
+}
+
+pub fn Element_scroll_top(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+    if at_scroll_origin(rt.host) { return 0.0 }
+    if scroller_of(mut rt.host, this) is .Some(s) { scroll_offset(rt.host, s).y.to_f64() } else { 0.0 }
+}
+pub fn Element_scroll_left(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+    if at_scroll_origin(rt.host) { return 0.0 }
+    if scroller_of(mut rt.host, this) is .Some(s) { scroll_offset(rt.host, s).x.to_f64() } else { 0.0 }
+}
+pub fn Element_set_scroll_top(mut rt: js.Runtime, this: base.NodeId, v: f64) {
+    if scroller_of(mut rt.host, this) is .Some(s) {
+        let p = scroll_offset(rt.host, s)
+        set_offset(mut rt, s, base.Point { x: p.x, y: finite(v) })
+    }
+}
+pub fn Element_set_scroll_left(mut rt: js.Runtime, this: base.NodeId, v: f64) {
+    if scroller_of(mut rt.host, this) is .Some(s) {
+        let p = scroll_offset(rt.host, s)
+        set_offset(mut rt, s, base.Point { x: finite(v), y: p.y })
+    }
+}
+/// The properties return no promise. Avoid a promise on ordinary writes
+/// unless a smooth request must be started or interrupted.
+priv fn set_offset(mut rt: js.Runtime, s: Scroller, p: base.Point) {
+    if rt.host.cssom.smooth.is_empty() && !smooth_for(rt.host, s, .Auto) {
+        let end = snapped_end(mut rt.host, s, p, false)
+        let _ = scroll_to(mut rt.host, s, end)
+        return
+    }
+    let _ = start_scroll(mut rt, [(s, p)], .Auto)
+}
+priv fn finite(v: f64) -> f32 { if v.is_finite() { std.num.clamp(v, -1.0e9, 1.0e9).to_f32() } else { 0.0 } }
+
+pub fn Element_scroll_width(mut rt: js.Runtime, this: base.NodeId) -> i32 { scroll_size(mut rt.host, this).0 }
+pub fn Element_scroll_height(mut rt: js.Runtime, this: base.NodeId) -> i32 { scroll_size(mut rt.host, this).1 }
+priv fn scroll_size(mut h: Host, n: base.NodeId) -> (i32, i32) {
+    let b = fresh_box(mut h, n)
+    if scroller_of(mut h, n) is .Some(.Viewport) {
+        let (all, _) = size_of(h, .Viewport)
+        return (whole(all.w), whole(all.h))
+    }
+    if !has_padding_box(h, b) { return (0, 0) }
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    let z = local_zoom(h,n)
+    (whole(std.f32.max(x.scroll_w, x.client_width())/z), whole(std.f32.max(x.scroll_h, x.h - x.border.t - x.border.b)/z))
+}
+
+priv fn scroll_by_options(mut rt: js.Runtime, s: Scroller, o: ScrollToOptions, by: bool) -> js.Value {
+    let p = scroll_offset(rt.host, s)
+    let to = p
+    if o.left is .Some(x) { to.x = if by { p.x + finite(x) } else { finite(x) } }
+    if o.top is .Some(y) { to.y = if by { p.y + finite(y) } else { finite(y) } }
+    if by { to = snapped_end(mut rt.host, s, to, true) }
+    start_scroll(mut rt, [(s, to)], o.base.behavior)
+}
+priv fn pair(x: f64, y: f64) -> ScrollToOptions { ScrollToOptions { left: .Some(x), top: .Some(y), ..ScrollToOptions {} } }
+
+pub fn Window_scroll(mut rt: js.Runtime, options: ScrollToOptions) -> js.Value { Window_scroll_to(mut rt, options) }
+pub fn Window_scroll_2(mut rt: js.Runtime, x: f64, y: f64) -> js.Value { Window_scroll_to(mut rt, pair(x, y)) }
+pub fn Window_scroll_to(mut rt: js.Runtime, options: ScrollToOptions) -> js.Value {
+    rt.host.layout_for("scroll")
+    scroll_by_options(mut rt, .Viewport, options, false)
+}
+pub fn Window_scroll_to_2(mut rt: js.Runtime, x: f64, y: f64) -> js.Value { Window_scroll_to(mut rt, pair(x, y)) }
+pub fn Window_scroll_by(mut rt: js.Runtime, options: ScrollToOptions) -> js.Value {
+    rt.host.layout_for("scroll")
+    scroll_by_options(mut rt, .Viewport, options, true)
+}
+pub fn Window_scroll_by_2(mut rt: js.Runtime, x: f64, y: f64) -> js.Value { Window_scroll_by(mut rt, pair(x, y)) }
+
+pub fn Element_scroll(mut rt: js.Runtime, this: base.NodeId, options: ScrollToOptions) -> js.Value { Element_scroll_to(mut rt, this, options) }
+pub fn Element_scroll_2(mut rt: js.Runtime, this: base.NodeId, x: f64, y: f64) -> js.Value { Element_scroll_to(mut rt, this, pair(x, y)) }
+pub fn Element_scroll_to(mut rt: js.Runtime, this: base.NodeId, options: ScrollToOptions) -> js.Value {
+    if scroller_of(mut rt.host, this) is .Some(s) { return scroll_by_options(mut rt, s, options, false) }
+    scroll_done(mut rt)
+}
+pub fn Element_scroll_to_2(mut rt: js.Runtime, this: base.NodeId, x: f64, y: f64) -> js.Value { Element_scroll_to(mut rt, this, pair(x, y)) }
+pub fn Element_scroll_by(mut rt: js.Runtime, this: base.NodeId, options: ScrollToOptions) -> js.Value {
+    if scroller_of(mut rt.host, this) is .Some(s) { return scroll_by_options(mut rt, s, options, true) }
+    scroll_done(mut rt)
+}
+pub fn Element_scroll_by_2(mut rt: js.Runtime, this: base.NodeId, x: f64, y: f64) -> js.Value { Element_scroll_by(mut rt, this, pair(x, y)) }
+
+/// The offset that shows `from..to` (in the scroller's content) in a port of length `port` at `now`.
+priv fn aligned(from: f32, to: f32, port: f32, now: f32, how: ScrollLogicalPosition) -> f32 {
+    match how {
+        .Start => from
+        .End => to - port
+        .Center => (from + to - port) / 2.0
+        .Nearest => {
+            let above = from < now
+            let below = to > now + port
+            if above && below || !above && !below { return now }
+            // Too tall for the port: the edge that is nearer.
+            if above == (to - from <= port) { from } else { to - port }
+        }
+    }
+}
+/// `.Nearest` keeps what shows and moves the least for a part. What doesn't show at all goes where asked.
+priv fn gentler(from: f32, to: f32, port: f32, now: f32, how: ScrollLogicalPosition) -> ScrollLogicalPosition {
+    if to > now && from < now + port { .Nearest } else { how }
+}
+/// Scroll every scroll container around `n` so that it shows, inner ones first.
+pub fn scroll_into_view(mut h: Host, n: base.NodeId, block: ScrollLogicalPosition, inline: ScrollLogicalPosition, nearest_only: bool) {
+    scroll_to_show(mut h, n, .None, block, inline, nearest_only, false)
+}
+/// `part` of it is a rectangle of the document in frame element `n`, all of `n` otherwise.
+priv fn target_rect(mut h: Host, n: base.NodeId, part: Option<base.Rect>) -> base.Rect {
+    let .Some(p) = part else { return bounding_rect(mut h, n) }
+    let m = frame_matrix(mut h, n) ?? return bounding_rect(mut h, n)
+    map_bounds(m, p)
+}
+priv fn scroll_to_show(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block: ScrollLogicalPosition, inline: ScrollLogicalPosition, nearest_only: bool, needed: bool) {
+    for step in scroll_plan(mut h, n, part, block, inline, nearest_only, needed) {
+        let end = snapped_end(mut h, step.0, step.1, false)
+        let _ = scroll_to(mut h, step.0, end)
+    }
+}
+/// Show in every page around this frame the part of it that `n` is in.
+priv fn scroll_frames(mut h: Host, n: base.NodeId, block: ScrollLogicalPosition, inline: ScrollLogicalPosition) {
+    let back = h.at
+    let part = bounding_rect(mut h, n)
+    for _i in 0..32 {
+        let up = h.view.parent
+        let owner = h.view.owner
+        if up == NO_SLOT { break }
+        h.enter(up)
+        if !connected(h.doc, owner) { break }
+        scroll_to_show(mut h, owner, .Some(part), block, inline, false, false)
+        part = target_rect(mut h, owner, .Some(part))
+    }
+    h.enter(back)
+}
+
+/// Compute inner destinations before outer ones, without exposing transient
+/// offsets or scroll events when the caller wants a smooth scroll.
+/// With `needed`, a port that shows all of it stays, one that shows a part scrolls to its nearer edge,
+/// and only one that shows nothing puts it where asked.
+priv fn scroll_plan(mut h: Host, n: base.NodeId, part: Option<base.Rect>, block: ScrollLogicalPosition, inline: ScrollLogicalPosition, nearest_only: bool, needed: bool) -> Vec<(Scroller, base.Point)> {
+    let plan: Vec<(Scroller, base.Point)> = []
+    if fresh_box(mut h, n) == layout.NONE { return plan }
+    let id = style_of(h, n)
+    let (across, down) = physical_ends(h, id, block, inline)
+    let margin = base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 }
+    if id != css.NO_STYLE {
+        margin.t = css_px(h, n, css.prop.SCROLL_MARGIN_TOP)
+        margin.r = css_px(h, n, css.prop.SCROLL_MARGIN_RIGHT)
+        margin.b = css_px(h, n, css.prop.SCROLL_MARGIN_BOTTOM)
+        margin.l = css_px(h, n, css.prop.SCROLL_MARGIN_LEFT)
+    }
+    // Running animations make every question lay out again, with other box numbers. Below, nothing asks.
+    let r = grown(target_rect(mut h, n, part), margin)
+    let b = h.view.tree.of_node[n.ix]
+    if b == layout.NONE { return plan }
+    let at = if h.view.tree.boxes[b].kind is .Inline { line_owner(h, b) } else { h.view.tree.boxes[b].origin }
+    let fixed = is_fixed(h, b)
+    while at != layout.NONE && at != 0 {
+        let m = h.view.tree.boxes[at].node
+        if m.is_some() && h.view.tree.boxes[at].pseudo is .None && scroll_container(h, m) {
+            let c = rect_of_box(h, at)
+            let x: view layout.LBox = h.view.tree.boxes[at]
+            let port = base.Size { w: x.client_width(), h: x.h - x.border.t - x.border.b }
+            let now = scroll_offset(h, .Box(m))
+            let left = r.x - c.x - x.scroll_edges().l + now.x
+            let top = r.y - c.y - x.border.t + now.y
+            let pad = scroll_padding(h, m, port)
+            let to = base.Point {
+                x: aligned(left - pad.l, left + r.w - pad.l, port.w - pad.l - pad.r, now.x, if needed { gentler(left - pad.l, left + r.w - pad.l, port.w - pad.l - pad.r, now.x, across) } else { across })
+                y: aligned(top - pad.t, top + r.h - pad.t, port.h - pad.t - pad.b, now.y, if needed { gentler(top - pad.t, top + r.h - pad.t, port.h - pad.t - pad.b, now.y, down) } else { down })
+            }
+            let dest = within_range(h, .Box(m), to)
+            plan.push((Scroller.Box(m), dest))
+            if nearest_only { return plan }
+            let matrix = box_matrix(h, at, layout.NONE)
+            let dx = now.x - dest.x
+            let dy = now.y - dest.y
+            r = r.offset(matrix.a * dx + matrix.c * dy, matrix.b * dx + matrix.d * dy)
+        }
+        if is_fixed(h, at) { fixed = true }
+        at = h.view.tree.boxes[at].origin
+    }
+    if fixed { return plan }
+    let now = h.view.scroll
+    let root = root_element(h.doc)
+    let pad = if root.is_some() { scroll_padding(h, root, h.view.size) } else { base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 } }
+    let to = base.Point {
+        x: aligned(r.x + now.x - pad.l, r.x + now.x + r.w - pad.l, h.view.size.w - pad.l - pad.r, now.x,
+            if needed { gentler(r.x + now.x - pad.l, r.x + now.x + r.w - pad.l, h.view.size.w - pad.l - pad.r, now.x, across) } else { across })
+        y: aligned(r.y + now.y - pad.t, r.y + now.y + r.h - pad.t, h.view.size.h - pad.t - pad.b, now.y,
+            if needed { gentler(r.y + now.y - pad.t, r.y + now.y + r.h - pad.t, h.view.size.h - pad.t - pad.b, now.y, down) } else { down })
+    }
+    plan.push((Scroller.Viewport, to))
+    plan
+}
+/// The alignment along x and y that `block` and `inline` mean in the writing mode of a style.
+priv fn physical_ends(h: Host, id: u32, block: ScrollLogicalPosition, inline: ScrollLogicalPosition) -> (ScrollLogicalPosition, ScrollLogicalPosition) {
+    if id == css.NO_STYLE { return (inline, block) }
+    let t: view css.TextStyle = h.view.styles.texts[h.view.styles.pool[id].text]
+    let rtl = t.direction is .Rtl
+    match t.writing_mode {
+        .HorizontalTb => (if rtl { turned_end(inline) } else { inline }, block)
+        .VerticalRl | .SidewaysRl => (turned_end(block), if rtl { turned_end(inline) } else { inline })
+        .VerticalLr => (block, if rtl { turned_end(inline) } else { inline })
+        .SidewaysLr => (block, if rtl { inline } else { turned_end(inline) })
+    }
+}
+priv fn turned_end(p: ScrollLogicalPosition) -> ScrollLogicalPosition { match p { .Start => .End, .End => .Start, _ => p } }
+priv fn grown(r: base.Rect, m: base.Edges) -> base.Rect { base.Rect { x: r.x - m.l, y: r.y - m.t, w: r.w + m.l + m.r, h: r.h + m.t + m.b } }
+/// `scroll-padding` of a scroll container whose port has this size.
+priv fn scroll_padding(h: Host, n: base.NodeId, port: base.Size) -> base.Edges {
+    base.Edges { t: css_part(h, n, css.prop.SCROLL_PADDING_TOP, port.h), r: css_part(h, n, css.prop.SCROLL_PADDING_RIGHT, port.w)
+        b: css_part(h, n, css.prop.SCROLL_PADDING_BOTTOM, port.h), l: css_part(h, n, css.prop.SCROLL_PADDING_LEFT, port.w) }
+}
+priv fn css_part(h: Host, n: base.NodeId, p: u16, whole: f32) -> f32 {
+    let t = css.computed_text(h.view.styles, n, .None, css.PROP_NAMES[p])
+    if t.ends_with("%") { return ((std.num.parse_f64(t[0..t.len() - 1]) ?? 0.0) / 100.0).to_f32() * whole }
+    if t.ends_with("px") { (std.num.parse_f64(t[0..t.len() - 2]) ?? 0.0).to_f32() } else { 0.0 }
+}
+/// A computed length in px, 0 when it's something else.
+priv fn css_px(h: Host, n: base.NodeId, p: u16) -> f32 {
+    let t = css.computed_text(h.view.styles, n, .None, css.PROP_NAMES[p])
+    if !t.ends_with("px") { return 0.0 }
+    (std.num.parse_f64(t[0..t.len() - 2]) ?? 0.0).to_f32()
+}
+pub fn Element_scroll_into_view(mut rt: js.Runtime, this: base.NodeId, arg: js.Value) -> js.Value fails { js.Throw } {
+    let o = ScrollIntoViewOptions {}
+    if arg == js.FALSE { o.block = .End }
+    else if arg.is_object() { o = ScrollIntoViewOptions.from_js(mut rt, arg)? }
+    let plan = scroll_plan(mut rt.host, this, .None, o.block, o.inline, o.container is .Nearest, false)
+    let outer = !(o.container is .Nearest) && rt.host.view.parent != NO_SLOT
+    let done = start_scroll(mut rt, plan, o.base.behavior)
+    if outer { scroll_frames(mut rt.host, this, o.block, o.inline) }
+    done
+}

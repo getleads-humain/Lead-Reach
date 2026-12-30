@@ -1,0 +1,18 @@
+namespace jsnum
+
+priv fn date_case(c: Case, op: str, z: js.date.Zone, mut out: std.bytes.Bytes) -> bool {
+    match op {
+        "diso" => out.push_str(js.date.iso_string(c.num(1)) ?? "invalid")
+        "dutc" => out.push_str(js.date.utc_string(c.num(1)))
+        "dstr" => out.push_str(js.date.to_string(c.num(1), z))
+        "dparse" => put_num(mut out, js.date.parse_in(c.text(1), z))
+        "dlocal" => put_num(mut out, js.date.local_time(c.num(1), z))
+        "dmake" | "dwall" => {
+            let days = js.date.make_day(js.date.full_year(c.num(1)), c.num(2), c.num(3))
+            let t = js.date.make_date(days, js.date.make_time(c.num(4), c.num(5), c.num(6), c.num(7)))
+            put_num(mut out, js.date.clip(if op == "dwall" { js.date.utc(t, z) } else { t }))
+        }
+        _ => return false
+    }
+    true
+}

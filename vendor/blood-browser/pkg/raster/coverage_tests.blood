@@ -1,0 +1,14 @@
+namespace raster
+
+test "coverage preserves matching foreground and background at every alpha" {
+    let c = Canvas.new(259,1)
+    let color = base.Color {r:44,g:128,b:233,a:255}
+    c.fill_rect(base.Rect{x:0.0,y:0.0,w:259.0,h:1.0},color)
+    let m = Mask {x:0,y:0,w:259,h:1,a:[]}
+    for i in 0..259 { m.a.push((i % 256).to_u8()) }
+    c.draw_coverage(m,0,0,color)
+    let bm = c.finish()
+    for i in 0..259 {
+        assert bm.px[i*4] == 44 && bm.px[i*4+1] == 128 && bm.px[i*4+2] == 233 && bm.px[i*4+3] == 255
+    }
+}

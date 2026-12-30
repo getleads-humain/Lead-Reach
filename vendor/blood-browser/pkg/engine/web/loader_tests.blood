@@ -1,0 +1,363 @@
+namespace web
+
+priv fn urls(text: str) -> str {
+    let out: str = ""
+    for c in parse_srcset(text) { out.push("${c.url}|${(c.w * 10.0).to_u32()}|${(c.x * 10.0).to_u32()} ") }
+    out
+}
+
+test "srcset entries" {
+    assert urls("a.png, b.png 2x,c.png 1.5x") == "a.png|0|0 b.png|0|20 c.png|0|15 "
+    assert urls("a.png 100w , b,c.png 300w") == "a.png|1000|0 b,c.png|3000|0 "
+    assert urls("data:image/png;base64,AA== 1x, b.png -2x, c.png foo") == "data:image/png;base64,AA==|0|10 "
+    assert urls(",, a.png,") == "a.png|0|0 "
+    assert urls("") == "" && urls(" , ") == ""
+}
+
+priv fn picked(text: str, size: f32, dppx: f32) -> str {
+    let list = parse_srcset(text)
+    if pick_candidate(list, size, dppx) is .Some(p) { list[p.0].url.clone() } else { "none" }
+}
+
+test "srcset choice follows Chrome" {
+    let xs = "a 1x, b 2x, c 3x"
+    assert picked(xs, 0.0, 1.0) == "a" && picked(xs, 0.0, 2.0) == "b" && picked(xs, 0.0, 4.0) == "c"
+    // Under the geometric mean of 1 and 2 the smaller one is close enough.
+    assert picked(xs, 0.0, 1.3) == "a" && picked(xs, 0.0, 1.5) == "b"
+    assert picked("s 400w, m 800w, l 1600w", 800.0, 1.0) == "m" && picked("s 400w, m 800w, l 1600w", 800.0, 2.0) == "l"
+    assert picked("s 400w, m 800w", 500.0, 1.0) == "s" == false
+    assert picked("", 0.0, 1.0) == "none"
+}
+
+priv fn refresh(text: str) -> str { if parse_refresh(text) is .Some(r) { "${r.seconds.to_u32()}|${r.url}" } else { "none" } }
+
+test "meta refresh" {
+    assert refresh("5") == "5|" && refresh("0; url=/next") == "0|/next" && refresh("3,URL='a b'x") == "3|a b"
+    assert refresh(" 1.9 ;  url = http://x/ ") == "1|http://x/" && refresh("0;/bare") == "0|/bare"
+    assert refresh("soon") == "none" && refresh("") == "none" && refresh("5x") == "none"
+}
+
+test "types" {
+    assert essence("Text/HTML; Charset=\"UTF-8\"") == "text/html" && charset_of("Text/HTML; Charset=\"UTF-8\"") == "UTF-8"
+    assert charset_of("text/html") == "" && charset_of("text/html;charset=gbk ;x=y") == "gbk"
+    assert shape_of("application/ld+json") is .Some(.Text) && shape_of("application/pdf") is .None
+    assert sniff("  <!doctype html>") == "text/html" && sniff("plain words") == "text/plain" && sniff([0, 1, 2]) == "application/octet-stream"
+}
+
+test "words in a list" {
+    assert has_word("Preload  STYLESHEET", "stylesheet") && !has_word("stylesheets", "stylesheet") && !has_word("", "x")
+}
+
+test "premultiplied and back" {
+    let px: Vec<u8> = [200, 100, 0, 128, 9, 9, 9, 255, 50, 50, 50, 0]
+    premultiply(mut px)
+    assert px[0] == 100 && px[1] == 50 && px[4] == 9 && px[8] == 0
+    unpremultiply(mut px)
+    assert px[0] == 199 && px[1] == 100 && px[3] == 128
+}
+
+test "addresses as people type them" {
+    assert absolute("example.com")? == "https://example.com/" && absolute(" localhost:80/a b")? == "http://localhost/a%20b"
+    assert absolute("file:///tmp/x")? == "file:///tmp/x" && absolute("about:blank")? == "about:blank"
+    assert try { let _ = absolute("http://")?; false } catch { LoadError { .. } => true }
+}
+
+test "large timeouts saturate instead of overflowing" {
+    assert deadline_in(std.u64.MAX) == std.u64.MAX
+}
+
+test "web fonts keep source order, unicode ranges, variations, media and display" {
+    let rules = face_rules(r#"/* @font-face{} */ @media print { @font-face {
+        font-family: My Face; font-weight: 100 800; font-style: italic;
+        src: local('My Face'), url("../font.woff2") format("woff2"), url(f.ttf);
+        unicode-range: U+0-7F, U+4??; size-adjust: 80%; font-display: optional
+    }}"#, "https://x.test/css/main.css")
+    assert rules.len() == 1
+    assert rules[0].face.family == "My Face" && rules[0].display is .Optional && rules[0].media.len() == 1
+    assert rules[0].face.weight_min == 100.0 && rules[0].face.weight_max == 800.0 && rules[0].face.slant is .Italic
+    assert rules[0].face.ranges == [0, 127, 1024, 1279] && rules[0].face.size_adjust == 0.8
+    assert rules[0].sources.len() == 3 && rules[0].sources[0].local == "My Face"
+    assert rules[0].sources[1].url == "https://x.test/font.woff2" && rules[0].sources[2].url == "https://x.test/css/f.ttf"
+}
+
+test "srcset rejects duplicate, mixed and fractional width descriptors" {
+    assert urls("a 2x 2x,b 2x 4w,c 2.5w,d 3h,e 1w 2h") == "e|10|0 "
+    assert picked("first 2x, low 1x, last 2x", 1.0, 1.9) == "first"
+}
+
+test "imports honor quoted URLs, media and ancestor cycles" {
+    let urls = import_urls(r#"@charset "utf-8"; @import url("a.css") print; @import 'b.css'; p{} @import 'invalid';"#)
+    assert urls.len() == 2 && urls[0].0 == "a.css" && urls[0].1 == "print" && urls[1].0 == "b.css"
+    let a = new_slot(base.NO_NODE, "https://e.test/a", "", 0)
+    let b = new_slot(base.NO_NODE, "https://e.test/b", "", 1)
+    b.importer = 0
+    let slots = [move a, move b]
+    assert import_cycle(slots, 1, "https://e.test/a#loop")
+    assert !import_cycle(slots, 0, "https://e.test/b")
+}
+
+test "speculative requests pass the blocking script without advancing the document" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.o.visuals = true
+    h.set_content("<!doctype html><script src='block.js'></script><base href='/assets/'><link rel=stylesheet href='screen.css'><img src='hero.png'><script defer src='next.js'></script>", "https://example.test/a/page")
+    assert h.view.scripts.blocking == 0 && h.view.spec.entries.len() == 3
+    assert h.doc.find(h.doc.root, base.atom.IMG).is_none() && h.doc.base_url.is_empty()
+    assert h.view.spec.entries[0].url == "https://example.test/assets/screen.css"
+    let style_id = h.view.spec.entries[0].id
+    h.on_event(.Done { id: style_id, bytes: std.bytes.of_str("img{width:7px}") })
+    h.view.scripts.blocking = NO_SLOT
+    h.parse_more()
+    assert h.view.spec.entries[0].used && h.view.spec.entries[1].used && h.view.spec.entries[2].used
+    assert h.io.next_id == 4 && h.backlog.len() == 1
+    let ev = h.backlog.pop()?
+    h.on_event(move ev)
+    assert h.view.sheets[0].state is .Done && h.view.spec.buffered == 0
+}
+
+test "scripts at the end are asked for ahead however many pictures and scripts come first" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.o.visuals = true
+    let page = "<!doctype html><script src=block.js></script>"
+    for i in 0..60 { page.push("<img src=p$i.png><script src=s$i.js></script>") }
+    page.push("<script src=last.js></script>")
+    h.set_content(page, "https://example.test/")
+    let last = h.view.spec.entries.len() - 1
+    assert h.view.spec.entries[last].url == "https://example.test/last.js"
+    let pictures: u64 = 0
+    for e in h.view.spec.entries { if e.dest is .Image { pictures += 1 } }
+    assert pictures == PICTURE_LIMIT && last == 60 + pictures
+}
+
+test "font answers that a script's own wait put aside are not waited for again" {
+    let h = Host.offline()?
+    defer h.close()
+    h.font.phase = .Listing
+    h.loads.insert(7, Pending { doc: 0, what: .FontIndex })
+    h.backlog.push(.Failed { id: net.ReqId { raw: 3 }, kind: .Aborted, message: "someone else's" })
+    h.backlog.push(.Fonts { id: net.ReqId { raw: 7 }, files: [] })
+    let start = std.perf.now_ns()
+    h.fonts_ready()
+    assert h.font.phase is .Ready && std.perf.now_ns() - start < 1_000_000_000
+    assert h.notes.is_empty() && h.backlog.len() == 1
+}
+
+test "an incomplete font index sample gets one full read even if layout stopped waiting" {
+    for late in [false, true] {
+        let h = Host.offline()?
+        defer h.close()
+        h.fonts_listed([net.FontFile { path: "large.ttc", size: FONT_HEAD + FONT_TAIL + 1, mtime: 0 }], [], false)
+        if late {
+            h.deadline = 0
+            h.fonts_ready()
+        }
+        let sample = net.ReqId { raw: net.LOCAL_ID + h.io.next_id }
+        h.on_event(.Done { id: sample, bytes: [0] })
+        assert !h.db.has_file("large.ttc") && h.font.reading == 1
+        let full = net.ReqId { raw: net.LOCAL_ID + h.io.next_id }
+        assert full.raw != sample.raw
+        // A short full read must not start another retry.
+        h.on_event(.Done { id: full, bytes: [0] })
+        assert h.font.phase is .Ready && h.font.reading == 0
+        assert net.LOCAL_ID + h.io.next_id == full.raw
+    }
+}
+
+test "late font replies cannot seed the next page's font cache" {
+    let h = Host.offline()?
+    defer h.close()
+    let file = net.FontFile { path: "large.ttc", size: FONT_HEAD + FONT_TAIL + 1, mtime: 0, ino: 1, ctime: 1 }
+    h.fonts_listed([file.clone()], [move file], false)
+    h.deadline = 0
+    h.fonts_ready()
+    assert h.font.watch.is_empty()
+    let id = net.ReqId { raw: net.LOCAL_ID + h.io.next_id }
+    h.on_event(.Failed { id, kind: .NotFound, message: "changed" })
+    let full = net.ReqId { raw: net.LOCAL_ID + h.io.next_id }
+    assert full.raw != id.raw && h.font.reading == 1
+    h.on_event(.Failed { id: full, kind: .NotFound, message: "gone" })
+    assert h.font.reading == 0 && net.LOCAL_ID + h.io.next_id == full.raw
+    let cache = WorkerFonts.new(true)
+    h.return_fonts(mut cache)
+    assert cache.previous.is_empty()
+}
+
+test "resource hints transfer the fetched bytes and media changes reuse the slot" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.styles = true
+    h.o.scripts = true
+    h.set_content("<link rel=preload as=style href='style.css'><link rel=stylesheet media=print href='style.css'>", "https://example.test/a")
+    assert h.io.next_id == 1 && h.view.spec.entries[0].used
+    let node = h.view.sheets[0].owner
+    assert !blocked(h)
+    h.doc.set_attr(node, base.atom.MEDIA, "screen")
+    h.attr_changed(node, base.atom.MEDIA)
+    assert h.io.next_id == 1 && h.view.sheets.len() == 1 && blocked(h)
+}
+
+test "idle2 starts at the three to two transition, not the last completion" {
+    let h = Host.offline()?
+    defer h.close()
+    let req = net.Request { url: "https://example.test/" }
+    let a = h.fetch(req.clone(), 1, 0)
+    let b = h.fetch(req.clone(), 1, 1)
+    let c = h.fetch(req.clone(), 1, 2)
+    h.quiet_two_since = 0
+    h.on_event(.Done { id: a, bytes: [] })
+    let start = h.quiet_two_since
+    assert start > 0 && h.active == 2
+    h.on_event(.Done { id: b, bytes: [] })
+    h.on_event(.Done { id: c, bytes: [] })
+    assert h.active == 0 && h.quiet_two_since == start && h.quiet_since >= start
+}
+
+test "loader: XML documents keep namespaces, case and CDATA, and name their encoding" {
+    let h = Host.offline()?
+    h.doc.content_type = "application/xhtml+xml"
+    assert xml_document(mut h, "<html xmlns='http://www.w3.org/1999/xhtml'><Body><![CDATA[a < b]]></Body></html>")
+    let top = h.doc.at(h.doc.root).first
+    assert h.doc.is_element(top, base.atom.HTML) && h.doc.text_content(top) == "a < b"
+    assert h.doc.atoms.text(h.doc.at(h.doc.at(top).first).name) == "Body"
+    assert !xml_document(mut h, "<a><b></a>")
+    assert xml_encoding("<?xml version='1.0' encoding='iso-8859-1'?><a/>") == "iso-8859-1" && xml_encoding("<a/>") == "utf-8"
+    h.close()
+}
+
+test "XHTML inline styles combine character references and CDATA before parsing CSS" {
+    assert style_chars("p::before { content:'&amp;' }<![CDATA[ a>b{color:red} ]]>") == "p::before { content:'&' } a>b{color:red} "
+}
+
+test "CSSOM owner sync does not reparse XHTML character data as raw CSS" {
+    // Well-formed XML has its own parser; the rest goes through the HTML parser. The second page
+    // lacks an end tag.
+    for source in ["<html xmlns='http://www.w3.org/1999/xhtml'><head><style><![CDATA[div { color: green }]]></style></head><body><div></div></body></html>"
+        "<html><head><style><![CDATA[div { color: green }]]></style></head><body><div></body></html>"] {
+        let h = Host.offline()?
+        h.view.shape = .Xml
+        h.o.styles = true
+        h.doc.content_type = "application/xhtml+xml"
+        h.doc.url = "https://example.test/doc.xhtml"
+        h.view.body.push_str(source)
+        build_document(mut h)
+        assert h.view.malformed == !source.contains("</div>")
+        h.ensure_style()
+        let node = h.doc.find(h.doc.root, base.atom.DIV)
+        assert css.computed_text(h.view.styles, node, .None, "color") == "rgb(0, 128, 0)"
+        h.close()
+    }
+}
+
+test "nearby lazy image is not a load blocker until an eager consumer needs it" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.set_content("<!doctype html><div style='height:1000px'></div><img loading=lazy style='display:block;width:40px;height:40px' src='test.png'>", "https://example.test/a")
+    let _ = h.start_late_loads()
+    assert h.active == 1 && h.view.pending == 0 && h.view.passive_images.len() == 1
+    let _ = h.want_image("https://example.test/test.png")
+    assert h.active == 1 && h.view.pending == 1 && h.view.passive_images.len() == 0
+}
+
+test "settlement ignores idle documents, far timers and event sources" {
+    let h = Host.offline()?
+    defer h.close()
+    let heaps = Vec.new_linear<js.Runtime>()
+    defer heaps.drain_with { move rt => rt.close() }
+    h.o.scripts = true
+    let at = now()
+    assert !hydration_task(h, at) && h.scheduler.data_activity == 0
+    h.schedule(.Timer, 1, 20000, false)
+    assert !hydration_task(h, at)
+    let _ = h.fetch(net.Request { url: "https://example.test/events", dest: .Fetch }, API_SSE, 1)
+    assert h.scheduler.data_activity == 0
+    h.schedule(.Timer, 2, 20, false)
+    assert hydration_task(h, now())
+    let id = h.fetch(net.Request { url: "https://example.test/data", dest: .Fetch }, API_FETCH, 2)
+    assert h.scheduler.data_activity > 0 && data_wake(h, 0, heaps) >= at + DATA_PATIENCE
+    h.on_event(.Done { id, bytes: [] })
+    assert data_wake(h, 0, heaps) == h.scheduler.data_activity + DATA_QUIET
+}
+
+test "a page has at most ten thousand requests under way, and the rest fail at once" {
+    let h = Host.offline()?
+    defer h.close()
+    for i in 0..10_002 { let _ = h.fetch(net.Request { url: "https://example.test/$i" }, 1, 0) }
+    assert h.backlog.len() == 2 && h.active == 10_002
+    assert h.backlog[0] is .Failed { message, .. } && message == "too many requests at once"
+    let ev = h.backlog.pop()?
+    h.on_event(move ev)
+    assert h.active == 10_001
+}
+
+test "stylesheet imports keep scope and layer separate from media" {
+    let urls = import_urls("@import 'box.css' layer(foo) supports(display:grid) scope((.box) to (.end)) screen;")
+    assert urls.len() == 1
+    assert urls[0].0 == "box.css" && urls[0].1 == "screen"
+    assert urls[0].2.layer == .Some("foo") && urls[0].2.scope == .Some("(.box) to (.end)")
+    assert urls[0].2.supports == .Some("display:grid")
+}
+
+test "the settle horizon stops when the last possible producer is gone" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    let heaps = Vec.new_linear<js.Runtime>()
+    defer heaps.drain_with { move rt => rt.close() }
+    let horizon = deadline_in(200)
+    h.schedule(.Timer, 1, 20000, false)
+    let _ = h.fetch(net.Request { url: "https://example.test/metrics", dest: .Fetch }, API_BEACON, 0)
+    assert !output_pending(h, horizon, heaps)
+    h.schedule(.Idle, 2, 0, false)
+    assert output_pending(h, horizon, heaps)
+    h.cancel_callback(.Idle, 2)
+    h.schedule(.Timer, 3, 10, true)
+    assert output_pending(h, horizon, heaps)
+    h.cancel_callback(.Timer, 3)
+    let id = h.fetch(net.Request { url: "https://example.test/data", dest: .Fetch }, API_FETCH, 1)
+    assert output_pending(h, horizon, heaps)
+    h.on_event(.Done { id, bytes: [] })
+    assert output_pending(h, horizon, heaps)
+    h.bound.clear()
+    assert !output_pending(h, horizon, heaps)
+    h.o.observe_wait = true
+    assert output_pending(h, horizon, heaps)
+}
+
+test "repeated writes and detached trees are not output changes but insertion is" {
+    let d = dom.Document.new()
+    d.log_mutations = true
+    let element = d.create_element("p")
+    let text = d.create_text("first")
+    let mark = d.version
+    d.append(element, text)
+    d.set_attr(element, base.atom.ID, "title")
+    assert !output_changed(d, mark, 0)
+    let at = d.changes.len()
+    mark = d.version
+    d.append(d.root, element)
+    assert output_changed(d, mark, at)
+    at = d.changes.len()
+    mark = d.version
+    d.set_attr(element, base.atom.ID, "title")
+    d.set_text(text, "first")
+    assert !output_changed(d, mark, at)
+    d.set_text(text, "second")
+    assert output_changed(d, mark, at)
+    d.log_restyle()
+    assert output_changed(d, mark, at)
+}
+
+test "imports are looked for only where they may stand" {
+    for text in ["@import 'a.css';p{}", " /* x */\n@CHARSET 'utf-8';@import url(a.css);", "@layer a,b;@import 'a.css';", "/**/@\\69mport 'a.css';", "@import/**/'a.css'"] {
+        assert may_import(text) && import_urls(text).len() == 1 && import_urls(text)[0].0 == "a.css"
+    }
+    for text in ["", "p{}@import 'a.css';", "@media print{@import 'a.css';}", "/* @import 'a.css'; */", "/* open @import 'a.css';", ".a{}@layer b{}"] {
+        assert !may_import(text) && import_urls(text).is_empty()
+    }
+    // What tokens alone can tell goes to the tokens.
+    assert may_import("<!-- @import 'a.css';") && may_import("\u{FEFF}@import 'a.css';")
+}

@@ -1,0 +1,251 @@
+namespace app
+
+test "page options and parallel URLs" {
+    provide { std.sys.Host } {
+        let m = cli.matches(page_spec(), ["localhost:3000", "example.com", "--no-js", "--dark", "--viewport=300x200", "--scale", "2", "-j2", "--timeout-ms", "120", "-H", "A: b", "-b", "c=d", "--block", "image,font"])?
+        let b = batch(.Screenshot, m)?
+        assert b.urls == ["http://localhost:3000", "https://example.com"] && b.width == 2 && b.json
+        assert b.job.dark && !b.job.scripts && b.job.width == 300 && b.job.height == 200 && b.job.scale == 2.0
+        assert b.job.headers[0].name == "A" && b.job.cookies[0].value == "c=d; Path=/" && b.job.timeout_ms == 120
+        assert b.job.block == ["image","font"]
+    }
+}
+
+test "blocked hosts mean the same as over HTTP" {
+    provide { std.sys.Host } {
+        let b = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--block-hosts", "Ads.example, stats.example,", "--block", "image", "--block-hosts", "*.cdn.example"])?)?
+        assert b.job.block_hosts == ["Ads.example", "stats.example", "*.cdn.example"] && b.job.block == ["image"]
+        let r = read_request(.Markdown, r#"{"url":"example.test","block_hosts":["Ads.example","stats.example","*.cdn.example"]}"#, "")?
+        assert r.job.block_hosts == b.job.block_hosts && net_config(b.job)?.block_hosts == b.job.block_hosts
+        let plain = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--block", "image"])?)?
+        assert plain.job.block_hosts.is_empty()
+    }
+}
+
+test "cookie files" {
+    let r = ApiRequest { job: Job {} }
+    cookies_from(mut r, "a=b\n#HttpOnly_example.com\tTRUE\t/\tTRUE\t0\tx\ty")?
+    cookies_from(mut r, r#"{"c":"d"}"#)?
+    assert r.job.cookies.len() == 3 && r.job.cookies[1].value == "x=y; Domain=example.com; Path=/; Secure; HttpOnly"
+}
+
+test "only results that come from the layout warn about a page that was cut short" {
+    let cut = Output { notes: ["page did not settle", web.CUT_NOTE.clone()] }
+    let whole = Output { notes: ["page did not settle"] }
+    for what in [What.Screenshot, What.Pdf, What.Evaluate, What.Render] {
+        assert cut_short(Job { what }, cut) && !cut_short(Job { what }, whole)
+    }
+    for what in [What.Text, What.Markdown, What.Html, What.Links, What.Metadata, What.Extract, What.Tables] {
+        assert !cut_short(Job { what }, cut)
+    }
+    assert cut_short(Job { what: .Render, outputs: [.Text, .Evaluate] }, cut)
+    assert !cut_short(Job { what: .Render, outputs: [.Text, .Html] }, cut)
+}
+
+test "URL lists skip comments and empty lines and accept Windows text files" {
+    let urls: Vec<str> = ["https://first.test"]
+    listed_urls(mut urls, "\u{feff}# Shops\r\n\r\n  example.com/a#top \r\n\t# later\r\nlocalhost:3000\r\nhttp://b.test/?q=1#x")?
+    assert urls == ["https://first.test", "https://example.com/a#top", "http://localhost:3000", "http://b.test/?q=1#x"]
+    listed_urls(mut urls, "\u{feff}last.test\n")?
+    assert urls.len() == 5 && urls[4] == "https://last.test"
+}
+
+priv fn list_error(text: str) -> str {
+    let urls: Vec<str> = ["https://first.test"]
+    listed_urls(mut urls, text) catch { ApiError { message, .. } => return message.clone() }
+    ""
+}
+
+test "URL lists without an address or with a bad one are usage errors" {
+    for text in ["", "\u{feff}", "\r\n \n# https://a.test\n"] { assert list_error(text) == "no URLs in --urls-file" }
+    assert list_error("# Mail\na.test\nmailto:a@b.test\n") == "--urls-file line 3: can't open mailto: URLs, only http, https, data and file"
+    assert list_error("# Pages\n\ndata:text/plain,first\nhttps://[bad/\n") == "--urls-file line 4: invalid URL"
+}
+
+test "--urls-file adds to the URLs on the command line" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-urls")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("urls.txt")?
+        std.sys.Fs.write(path, b"b.test\r\nc.test\r\n")?
+        let b = parse_batch(.Markdown, ["markdown", "--urls-file", path.clone(), "a.test", "-j2"])?
+        let plain = parse_batch(.Markdown, ["markdown", "a.test", "b.test", "c.test", "-j2"])?
+        assert b.urls == ["https://a.test", "https://b.test", "https://c.test"] && b.json && b.width == 2
+        assert b.urls == plain.urls && b.job.encode() == plain.job.encode() && b.json == plain.json
+        let script = parse_batch(.Evaluate, ["eval", "a.test", "1+1", "--urls-file", path.clone()])?
+        assert script.urls == b.urls && script.job.source == "1+1"
+        // Several addresses need {n} in the output path and can't share a cookie jar.
+        let one_output: Option<Batch> = try parse_batch(.Text, ["text", "--urls-file", path.clone(), "-o", "page.txt"])
+        let jar: Option<Batch> = try parse_batch(.Text, ["text", "--urls-file", path.clone(), "--cookie-jar", "jar.json"])
+        assert one_output.is_none() && jar.is_none()
+        std.sys.Fs.write(path, b"only.test\n")?
+        let one = parse_batch(.Text, ["text", "--urls-file", path.clone()])?
+        assert one.urls == ["https://only.test"] && one.job.url == "https://only.test" && !one.json
+        let absent = tmp.join("missing")?
+        let missing: Option<Batch> = try parse_batch(.Text, ["text", "--urls-file", absent])
+        assert missing.is_none()
+    }
+}
+
+test "CLI publishes whole files in both modes and propagates save errors" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-cli")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("result-1")?
+        let pattern = tmp.join("result-{n}")?
+        let b = batch(.Screenshot, cli.matches(page_spec(), ["localhost", "-o", pattern.clone()])?)?
+        assert !b.synced && emit(b, 1, Output { body: b"first" })? == 0
+        assert std.sys.Fs.read_text(path)? == "first"
+        let synced = batch(.Screenshot, cli.matches(page_spec(), ["localhost", "--sync", "-o", pattern.clone()])?)?
+        assert synced.synced && emit(synced, 1, Output { body: b"next" })? == 0
+        assert std.sys.Fs.read_text(path)? == "next"
+        b.output = tmp.path()
+        assert (try emit(b, 1, Output { body: b"bad" })).is_err()
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+    }
+}
+
+test "a bare URL keeps the full parser defaults and validates missing script operands" {
+    provide { std.sys.Host } {
+        for url in ["localhost:8246", "example.test", "file:///tmp/one", "data:text/html,hi"] {
+            let b = parse_batch(.Markdown, ["markdown",url.clone()])?
+            let full = batch(.Markdown, cli.matches(page_spec(), [url.clone()])?)?
+            assert b.job.encode() == full.job.encode() && b.urls == full.urls
+            assert b.json == full.json && b.synced == full.synced && b.output == full.output && b.width == full.width
+        }
+        let missing: Option<Batch> = try parse_batch(.Evaluate, ["eval","localhost"])
+        let unknown: Option<Batch> = try parse_batch(.Screenshot, ["screenshot","--unknown"])
+        assert missing.is_none() && unknown.is_none()
+    }
+}
+
+test "CLI uses service action grammar and preserves order" {
+    provide { std.sys.Host } {
+        let m = cli.matches(page_spec(), ["--html","<button>ok</button>","--actions",r#"[{"hover":"button"},{"click":"button"},{"scroll":{"y":15}}]"#,"--outputs","markdown,html"])?
+        let b = batch(.Render, m)?
+        assert b.job.actions.len() == 3 && b.job.actions[0] is .Hover(_) && b.job.actions[2] is .Scroll { y, .. } && y == 15.0
+        assert b.job.outputs == [What.Markdown, What.Html]
+    }
+}
+
+test "default screenshot text is grayscale; LCD is an explicit option" {
+    provide { std.sys.Host } {
+        let normal = batch(.Screenshot, cli.matches(page_spec(), ["example.test"])?)?
+        let lcd = batch(.Screenshot, cli.matches(page_spec(), ["example.test","--text-aa","lcd"])?)?
+        assert !normal.job.lcd_text && lcd.job.lcd_text
+        let invalid = cli.matches(page_spec(), ["example.test","--text-aa","auto"])?
+        let parsed: Option<Batch> = try batch(.Screenshot, invalid)
+        assert parsed.is_none()
+    }
+}
+
+test "CLI and API agree on the explicit grayscale and LCD policies" {
+    provide { std.sys.Host } {
+        let gray = parse_batch(.Screenshot, ["screenshot","--text-aa=grayscale","example.test"])?
+        assert !gray.job.lcd_text
+        assert read_request(.Screenshot,"","url=example.test&text_aa=lcd")?.job.lcd_text
+        assert refusal(.Screenshot,"","url=example.test&text_aa=auto").contains("grayscale or lcd")
+    }
+}
+
+
+test "CLI passes timezone to the job" {
+    provide { std.sys.Host } {
+        let b = batch(.Evaluate, cli.matches(page_spec(), ["--html","<p>x","--script","1","--timezone","Asia/Tokyo"])?)?
+        assert b.job.timezone == "Asia/Tokyo"
+    }
+}
+
+test "pdf text tagging is opt-in on the command line" {
+    provide { std.sys.Host } {
+        let plain = batch(.Pdf, cli.matches(page_spec(), ["example.com"])?)?
+        let tagged = batch(.Pdf, cli.matches(page_spec(), ["--tagged-pdf", "example.com"])?)?
+        assert !plain.job.tagged_pdf && tagged.job.tagged_pdf
+    }
+}
+
+test "network limits reach the job and refuse local files" {
+    provide { std.sys.Host } {
+        let open = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--dark"])?)?
+        assert open.job.allow_private && open.job.allow_file && open.job.allow_origins.is_empty()
+        let public = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--block-private-networks"])?)?
+        assert !public.job.allow_private && !public.job.allow_file && public.job.allow_origins.is_empty()
+        let listed = batch(.Markdown, cli.matches(page_spec(), ["example.test", "--allow-origin", "https://EXAMPLE.test:443", "--allow-origin=http://127.0.0.1:5000/"])?)?
+        assert listed.job.allow_private && !listed.job.allow_file
+        assert listed.job.allow_origins == ["https://example.test", "http://127.0.0.1:5000"]
+        // Pages of a batch get their job over a pipe.
+        let c = net_config(Job.decode(listed.job.encode())?)?
+        assert c.allow_origins == listed.job.allow_origins && !c.allow_file
+        assert !net_config(Job.decode(public.job.encode())?)?.allow_private
+        for origin in ["example.test", "https://example.test/shop", "https://example.test/?q", "https://user@example.test", "ftp://example.test", "https://a.test,https://b.test"] {
+            let m = cli.matches(page_spec(), ["example.test", "--allow-origin", origin.clone()])?
+            let parsed: Option<Batch> = try batch(.Markdown, m)
+            assert parsed.is_none()
+        }
+    }
+}
+
+test "Chrome print-to-pdf flags translate to native PDF defaults" {
+    let .Some(translated) = chrome_pdf_args(["--headless", "--no-sandbox", "--no-pdf-header-footer", "--print-to-pdf=invoice.pdf", "file:///tmp/invoice.html"])? else { assert false; return }
+    assert translated == ["pdf", "-o", "invoice.pdf", "file:///tmp/invoice.html", "--print-background"]
+    let .Some(default_path) = chrome_pdf_args(["--print-to-pdf", "--disable-gpu", "file:///tmp/invoice.html"])? else { assert false; return }
+    assert default_path == ["pdf", "-o", "output.pdf", "file:///tmp/invoice.html", "--header-footer", "--print-background"]
+    assert chrome_pdf_args(["--headless", "file:///tmp/invoice.html"])?.is_none()
+    assert (try chrome_pdf_args(["--print-to-pdf="])).is_err()
+    assert chrome_pdf_args(["pdf", "--html", "--print-to-pdf"])?.is_none()
+    assert chrome_pdf_args(["--headless", "--", "--print-to-pdf"])?.is_none()
+    assert chrome_pdf_args(["--user-data-dir", "--print-to-pdf", "file:///tmp/invoice.html"])? == .Some(default_path.clone())
+    assert chrome_pdf_args(["--remote-debugging-address", "--", "--print-to-pdf"])?.is_none()
+    assert chrome_pdf_args(["--remote-debugging-port=0", "--print-to-pdf", "file:///tmp/invoice.html"])? == .Some(default_path.clone())
+    assert chrome_pdf_args(["--remote-debugging-port", "0", "--print-to-pdf", "--window-size", "800,600", "file:///tmp/invoice.html"])? == .Some(default_path)
+    assert chrome_pdf_args(["--user-agent", "--print-to-pdf", "about:blank"])?.is_none()
+    assert (try chrome_pdf_args(["--headless", "--print-to-pdf=", "--remote-debugging-port=0", "about:blank"])).is_err()
+}
+
+test "Chrome PDF launches keep the network flags" {
+    let job = Job {}
+    set_network(mut job, chrome_network(["--headless", "--proxy-server=http://p.test:80", "--proxy-bypass-list=a.test;b.test", "--user-agent", "X/1", "--lang=id", "--host-resolver-rules=MAP a.test 127.0.0.1", "--ignore-certificate-errors", "--print-to-pdf", "about:blank"])?)
+    assert job.proxy == "http://p.test:80" && job.no_proxy == ["a.test", "b.test"] && job.user_agent == "X/1"
+    assert job.accept_language == "" && job.host_rules == "MAP a.test 127.0.0.1" && job.insecure
+    assert net_config(job)?.browser_proxy && !net_config(Job {})?.browser_proxy
+    assert (try chrome_network(["--proxy-server=bogus://x", "--print-to-pdf"])).is_err()
+    assert chrome_network(["--no-proxy-server", "--proxy-server=bogus://x", "--print-to-pdf"])?.proxy == ""
+    assert chrome_network(["--window-size", "--proxy-server=bogus://x", "--print-to-pdf", "--", "--proxy-server=bogus://x"])?.proxy == ""
+    assert chrome_network(["--remote-debugging-address=0.0.0.0", "--print-to-pdf"])?.proxy == ""
+}
+
+test "Chrome PDF launches take a time budget and a file's path" {
+    let .Some(late) = chrome_pdf_args(["--print-to-pdf", "--no-pdf-header-footer", "--virtual-time-budget=5000", "/tmp/50% #1?.html"])? else { assert false; return }
+    assert late == ["pdf", "-o", "output.pdf", "--advance-ms=5000", "file:///tmp/50%25%20%231%3F.html", "--print-background"]
+    let .Some(long) = chrome_pdf_args(["--print-to-pdf", "--no-pdf-header-footer", "--virtual-time-budget=1000000", "about:blank"])? else { assert false; return }
+    assert long == ["pdf", "-o", "output.pdf", "--advance-ms=600000", "about:blank", "--print-background"]
+    assert (try chrome_pdf_args(["--print-to-pdf", "--virtual-time-budget=soon", "about:blank"])).is_err()
+    assert chrome_pdf_args(["--remote-debugging-port=0", "--virtual-time-budget=soon"])?.is_none()
+    let .Some(host) = chrome_pdf_args(["--print-to-pdf", "--no-pdf-header-footer", "//a.test/"])? else { assert false; return }
+    assert host == ["pdf", "-o", "output.pdf", "//a.test/", "--print-background"]
+}
+
+test "Chrome PDF preserves the exact local filename before URL cleanup" {
+    let .Some(args) = chrome_pdf_args(["--print-to-pdf", "/tmp/report.html ", "/tmp/a\tb\nc%2F.html", "file:///tmp/report%20one.html"])? else { assert false; return }
+    assert tidy_url(args[3])? == "file:///tmp/report.html%20"
+    assert tidy_url(args[4])? == "file:///tmp/a%09b%0Ac%252F.html"
+    assert args[5] == "file:///tmp/report%20one.html"
+}
+
+test "root help presents the complete guided workflow" {
+    let help = root_help(false, false)
+    assert help.starts_with("blood-browser COMMAND [OPTIONS] URL ...")
+    assert help.contains("START HERE") && help.contains("AUTOMATE A WORKFLOW") && help.contains("CONNECT & OPERATE")
+    for command in ["html URL", "links URL", "metadata URL", "tables URL", "run FILE.js", "serve --mcp"] {
+        assert help.contains(command)
+    }
+    assert !help.contains("\u{1b}")
+}
+
+test "root help decorates only color terminals" {
+    let decorated = root_help(true, true)
+    assert decorated.contains("BLOOD BROWSER") && decorated.contains("\u{1b}")
+    assert decorated.contains("\u{1b}[1;38;5;160mSTART HERE\u{1b}[0m")
+    assert decorated.contains("\n\u{1b}[38;5;160m    ▀███▀\u{1b}[0m\n\n\u{1b}[1mBLOOD BROWSER\u{1b}[0m\nCapture, inspect and automate web pages.\n")
+    assert root_help(true, false) == INTRO && root_help(false, true) == INTRO
+}

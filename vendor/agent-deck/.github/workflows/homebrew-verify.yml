@@ -1,0 +1,61 @@
+name: homebrew-verify
+
+# Regression gate for #873 - users on Mac/Linux/WSL run
+# `brew install asheshgoplani/tap/agent-deck` from README and release notes.
+# That path silently broke once when goreleaser's brews block was misconfigured;
+# this workflow probes the live tap so the next break is caught in CI.
+
+on:
+  pull_request:
+    paths:
+      - 'README.md'
+      - '.goreleaser.yml'
+      - 'scripts/verify-homebrew-install.sh'
+      - '.github/workflows/homebrew-verify.yml'
+  # Runs after the Release workflow finishes, NOT on the tag push (#1759).
+  # On the tag push the release is mid-flight: the tap formula still holds the
+  # previous version while the API may already advertise the new tag, so the
+  # version-match check below failed on a race rather than on a real break —
+  # and it was verifying the previous release, not the one being cut.
+  workflow_run: # zizmor: ignore[dangerous-triggers] read-only token, no secrets; checks out the default branch, never the triggering run's code or artifacts
+    workflows: ['Release']
+    types:
+      - completed
+  # A release published by hand (the documented recovery when the Release run
+  # failed after the assets were verified, e.g. a Sigstore outage) ends no
+  # successful Release run, so workflow_run above never verifies it. The
+  # normal path does not double-run: release.yml publishes with GITHUB_TOKEN,
+  # and events caused by GITHUB_TOKEN never start workflows.
+  release:
+    types:
+      - published
+  schedule:
+    # Weekly probe so a broken tap is detected even without commits.
+    - cron: '0 9 * * 1'
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify-formula:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # A failed release deliberately leaves the previous version published and
+    # the tap untouched, which is a consistent state — nothing to verify, and
+    # verifying it would just add a second red check to an already-red release.
+    # A hand-published pre-release does not move /releases/latest or the tap,
+    # so there is nothing new to verify for it.
+    if: >-
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+      && (github.event_name != 'release' || !github.event.release.prerelease)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify homebrew tap publishes a working formula
+        run: bash scripts/verify-homebrew-install.sh

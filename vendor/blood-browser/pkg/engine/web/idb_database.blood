@@ -1,0 +1,414 @@
+namespace web
+
+pub struct IDBRequest {
+    priv work: Option<IdbWork> = .None
+    priv store: u32 = NO_SLOT
+    priv advance: Option<u64> = .None
+    priv result: js.Value = js.UNDEFINED
+    priv error: js.Value = js.NULL
+    priv tx: js.Value = js.NULL
+    priv source: js.Value = js.NULL
+    priv done: bool = false
+    priv name: str = ""
+    priv version: u64 = 0
+    priv deleting: bool = false
+}
+
+pub struct IDBDatabase {
+    priv transactions: Vec<js.Value> = []
+    priv opens: Vec<js.Value> = []
+    priv name: str = ""
+    priv version: u64 = 0
+    priv stores: Vec<IdbStore> = []
+    priv upgrade: js.Value = js.NULL
+    priv closed: bool = false
+    priv image_chain: u64 = 0
+    priv image_revision: u64 = 0
+}
+
+priv struct IdbStore {
+    name: str
+    path: Option<TextOrTextList> = .None
+    auto: bool = false
+    next: u64 = 1
+    rows: Vec<IdbRow> = []
+    indexes: Vec<IdbIndexDef> = []
+    deleted: bool = false
+}
+priv struct IdbRow { key: js.Value, bytes: Vec<u8>, value: js.Value }
+priv struct IdbIndexDef { name: str, path: TextOrTextList, unique: bool, multi: bool }
+
+pub struct IDBTransaction {
+    priv undo: Map<u32,IdbStore> = Map.new()
+    priv waiting: bool = false
+    priv queue: Vec<js.Value> = []
+    priv turn: u64 = 0
+    priv cloning: bool = false
+    priv changed: bool = false
+    priv restored: bool = false
+    priv database: js.Value = js.NULL
+    priv db: u32 = 0
+    priv names: Vec<str> = []
+    priv mode: str = ""
+    priv pending: u32 = 0
+    priv done: bool = false
+    priv abort: bool = false
+    priv error: js.Value = js.NULL
+    priv durability: IDBTransactionDurability = .Default
+    priv committing: bool = false
+    priv open: js.Value = js.NULL
+    priv before: Vec<IdbStore> = []
+    priv version: u64 = 0
+    priv wrappers: Map<u32, js.Value> = Map.new()
+}
+pub struct IDBObjectStore {
+    priv indexes: Vec<js.Value> = []
+    priv tx: js.Value = js.NULL
+    priv db: u32 = 0
+    priv store: u32 = 0
+}
+
+pub fn IDBObjectStore.trace(s: IDBObjectStore, mut m: Trace) { m.value(s.tx); for index in s.indexes { m.value(index) } }
+pub fn IDBRequest.trace(r: IDBRequest, mut m: Trace) {
+    if r.work is .Some(action) {
+        match action {
+            .Put { data,key,.. } => { m.value(data); m.value(key) }
+            .Erase(range) => IDBKeyRange.trace(range,mut m)
+            .Read { range,.. } => IDBKeyRange.trace(range,mut m)
+            .Clear => {}
+        }
+    }
+    m.value(r.result)
+    m.value(r.error)
+    m.value(r.tx)
+    m.value(r.source)
+}
+priv fn trace_stores(stores: Vec<IdbStore>, mut m: Trace) {
+    for s in stores { for row in s.rows { m.value(row.key); m.value(row.value) } }
+}
+pub fn IDBDatabase.trace(db: IDBDatabase, mut m: Trace) {
+    for v in db.transactions { m.value(v) }
+    for v in db.opens { m.value(v) }
+    m.value(db.upgrade)
+    trace_stores(db.stores,mut m)
+}
+pub fn IDBTransaction.trace(tx: IDBTransaction, mut m: Trace) {
+    for v in tx.queue { m.value(v) }
+    for store in tx.undo.values_view() { for row in store.rows { m.value(row.key); m.value(row.value) } }
+    m.value(tx.database)
+    m.value(tx.open)
+    m.value(tx.error)
+    trace_stores(tx.before, mut m)
+    for v in tx.wrappers.values_view() { m.value(v) }
+}
+
+pub fn IDBRequest_result(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if !rt.host.slots.idb_request.at[this.ix].done { fail win_error(mut rt, "InvalidStateError", "Request pending") }
+    rt.host.slots.idb_request.at[this.ix].result
+}
+pub fn IDBRequest_error(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if !rt.host.slots.idb_request.at[this.ix].done { fail win_error(mut rt, "InvalidStateError", "Request pending") }
+    rt.host.slots.idb_request.at[this.ix].error
+}
+pub fn IDBRequest_source(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_request.at[this.ix].source }
+pub fn IDBRequest_transaction(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_request.at[this.ix].tx }
+pub fn IDBRequest_ready_state(rt: js.Runtime, this: Handle) -> IDBRequestReadyState {
+    if rt.host.slots.idb_request.at[this.ix].done { .Done } else { .Pending }
+}
+priv fn check_idb_origin(mut rt: js.Runtime) fails { js.Throw } {
+    let i = rt.host.platform.realm.worker_ix
+    let origin = if i < rt.host.platform.workers.len() { rt.host.platform.workers[i].origin.clone() } else { Window_origin(rt) }
+    if origin == "null" || origin.is_empty() { fail win_error(mut rt,"SecurityError","IndexedDB requires a non-opaque origin") }
+}
+
+pub fn IDBFactory_open(mut rt: js.Runtime, move name: str, version: Option<u64>) -> Handle fails { js.Throw } {
+    check_idb_origin(mut rt)?
+    if version is .Some(0) { fail rt.type_error("The version provided must not be 0.") }
+    let h = rt.host.slots.idb_request.add(IDBRequest { name: move name, version: version ?? 0 }, CLS_IDB_OPEN_DB_REQUEST)
+    let v = wrap_idb_request(mut rt, h)
+    win_job(mut rt, 6, [v], 0)
+    h
+}
+pub fn IDBFactory_delete_database(mut rt: js.Runtime, move name: str) -> Handle fails { js.Throw } {
+    let h = IDBFactory_open(mut rt, move name, .None)?
+    rt.host.slots.idb_request.at[h.ix].deleting = true
+    h
+}
+pub fn IDBFactory_databases(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    check_idb_origin(mut rt)?
+    restore_databases(mut rt)
+    let out = rt.new_array([])
+    for i in 0..rt.host.platform.realm.databases.len() {
+        let v = rt.rooted(rt.host.platform.realm.databases.values_view()[i])
+        let db = unwrap(rt, v).ix
+        let o = rt.new_object()
+        let name = rt.host.slots.idb_database.at[db].name.clone()
+        win_text(mut rt, o, "name", name)
+        win_put(mut rt, o, "version", js.Value.uint(rt.host.slots.idb_database.at[db].version))
+        rt.array_push(out, o)
+    }
+    out
+}
+
+priv fn idb_fire(mut rt: js.Runtime, v: js.Value, name: str) -> bool {
+    let h = new_event(mut rt, CLS_EVENT, name, EventInit { bubbles: name == "error" || name == "abort", cancelable: name == "error" })
+    dispatch_event(mut rt, unwrap(rt, v), h, true)
+}
+priv fn idb_changed(mut rt: js.Runtime, target: js.Value, name: str, old: u64, next: js.Value) {
+    let h = new_event(mut rt, CLS_IDB_VERSION_CHANGE_EVENT, name, EventInit {})
+    event_field(mut rt, h, "oldVersion", js.Value.uint(old))
+    event_field(mut rt, h, "newVersion", next)
+    let _ = dispatch_event(mut rt, unwrap(rt, target), h, true)
+}
+priv fn store_names(db: IDBDatabase) -> Vec<str> {
+    let names: Vec<str> = []
+    for s in db.stores { if !s.deleted { names.push(s.name.clone()) } }
+    names.sort()
+    names
+}
+
+priv fn new_transaction(mut rt: js.Runtime, db: u32, move names: Vec<str>, mode: str, open: js.Value) -> Handle {
+    let database = wrap_idb_database(mut rt, Handle { ix: db })
+    let version = rt.host.slots.idb_database.at[db].version
+    let before: Vec<IdbStore> = if mode != "versionchange" { [] } else { rt.host.slots.idb_database.at[db].stores.clone() }
+    let h = add_idb_transaction(mut rt, IDBTransaction { turn:rt.host.platform.realm.idb_turn, database, db, names: move names, mode: base.own(mode), open, before: move before, version })
+    let v = wrap_idb_transaction(mut rt, h)
+    let start = can_begin(rt,db,h.ix)
+    rt.host.slots.idb_database.at[db].transactions.push(v)
+    if start { win_job(mut rt,8,[v],0) }
+    else { rt.host.slots.idb_transaction.at[h.ix].waiting = true }
+    h
+}
+
+priv fn open_idb(mut rt: js.Runtime, request: js.Value) {
+    restore_databases(mut rt)
+    let i = unwrap(rt, request).ix
+    let name = rt.host.slots.idb_request.at[i].name.clone()
+    let version = rt.host.slots.idb_request.at[i].version
+    if rt.host.platform.realm.databases.lookup(name) is .Some(root) {
+        let db = unwrap(rt,rt.rooted(root)).ix
+        refresh_database(mut rt, db)
+        if !rt.host.slots.idb_database.at[db].transactions.is_empty() &&
+            (rt.host.slots.idb_request.at[i].deleting || version > rt.host.slots.idb_database.at[db].version ||
+             rt.host.slots.idb_database.at[db].upgrade.is_object()) {
+            rt.host.slots.idb_database.at[db].opens.push(request)
+            return
+        }
+    }
+    rt.host.slots.idb_request.at[i].done = true
+    if rt.host.slots.idb_request.at[i].deleting {
+        let old: u64 = 0
+        if rt.host.platform.realm.databases.remove(name) is .Some(root) {
+            let v = rt.rooted(root)
+            let db = unwrap(rt, v).ix
+            old = rt.host.slots.idb_database.at[db].version
+            publish_database(mut rt, db, true)
+            if !rt.host.slots.idb_database.at[db].closed { idb_changed(mut rt, v, "versionchange", old, js.NULL) }
+            rt.host.slots.idb_database.at[db].closed = true
+            rt.unroot(root)
+        }
+        idb_changed(mut rt, request, "success", old, js.NULL)
+        return
+    }
+    let v = js.NULL
+    if rt.host.platform.realm.databases.lookup(name) is .Some(root) { v = rt.rooted(root) }
+    else {
+        let h = add_idb_database(mut rt, IDBDatabase { name: name.clone() })
+        v = wrap_idb_database(mut rt, h)
+        let root = rt.root(v)
+        rt.host.platform.realm.databases.insert(name.clone(), root)
+    }
+    let db = unwrap(rt, v).ix
+    let old = rt.host.slots.idb_database.at[db].version
+    if version == 0 { version = std.num.max(old, 1) }
+    if version < old {
+        let err = win_error(mut rt, "VersionError", "Version is lower than existing database")
+        rt.host.slots.idb_request.at[i].error = err.v
+        let _ = idb_fire(mut rt, request, "error")
+        return
+    }
+    if old > 0 && version != old && !rt.host.slots.idb_database.at[db].closed { idb_changed(mut rt, v, "versionchange", old, js.Value.uint(version)) }
+    rt.host.slots.idb_request.at[i].result = v
+    rt.host.slots.idb_database.at[db].closed = false
+    if version == old { let _ = idb_fire(mut rt, request, "success"); return }
+    let names = store_names(rt.host.slots.idb_database.at[db])
+    let h = new_transaction(mut rt, db, move names, "versionchange", request)
+    let tx = wrap_idb_transaction(mut rt, h)
+    rt.host.slots.idb_database.at[db].version = version
+    rt.host.slots.idb_database.at[db].upgrade = tx
+    rt.host.slots.idb_request.at[i].tx = tx
+    idb_changed(mut rt, request, "upgradeneeded", old, js.Value.uint(version))
+    // The upgrade remains active through requests issued by the versionchange transaction.
+}
+
+priv fn finish_transaction(mut rt: js.Runtime, tx: js.Value) {
+    let i = unwrap(rt, tx).ix
+    if rt.host.slots.idb_transaction.at[i].done || rt.host.slots.idb_transaction.at[i].pending != 0 { return }
+    let db: u32 = rt.host.slots.idb_transaction.at[i].db
+    let open: js.Value = rt.host.slots.idb_transaction.at[i].open
+    let abort: bool = rt.host.slots.idb_transaction.at[i].abort
+    let version: u64 = rt.host.slots.idb_transaction.at[i].version
+    let restore: bool = abort && !rt.host.slots.idb_transaction.at[i].restored && open.is_object()
+    rt.host.slots.idb_transaction.at[i].done = true
+    let before = std.mem.take(mut rt.host.slots.idb_transaction.at[i].before)
+    if restore {
+        rt.host.slots.idb_database.at[db].stores = move before
+        rt.host.slots.idb_database.at[db].version = version
+    }
+    let undo = std.mem.replace(mut rt.host.slots.idb_transaction.at[i].undo,Map.new())
+    if abort {
+        for s in undo.keys() {
+            if s < rt.host.slots.idb_database.at[db].stores.len() && undo.remove(s) is .Some(old) {
+                rt.host.slots.idb_database.at[db].stores[s] = old.clone()
+            }
+        }
+    }
+    // A readwrite transaction may only read, or have all writes fail with
+    // canceled errors. Publishing its unchanged replica can overwrite a
+    // newer image committed by another realm. Upgrades also change metadata.
+    if !abort && (rt.host.slots.idb_transaction.at[i].changed || rt.host.slots.idb_transaction.at[i].mode == "versionchange") { publish_database(mut rt, db, false) }
+    if open.is_object() { rt.host.slots.idb_database.at[db].upgrade = js.NULL }
+    unlock_idb(mut rt,db,tx)
+    let _ = idb_fire(mut rt, tx, if abort { "abort" } else { "complete" })
+    if open.is_object() {
+        let r = unwrap(rt, open).ix
+        rt.host.slots.idb_request.at[r].done = true
+        rt.host.slots.idb_request.at[r].tx = js.NULL
+        if abort {
+            let err = win_error(mut rt, "AbortError", "Upgrade aborted")
+            rt.host.slots.idb_request.at[r].error = err.v
+            rt.host.slots.idb_request.at[r].result = js.UNDEFINED
+            if version == 0 {
+                let name = rt.host.slots.idb_database.at[db].name.clone()
+                if rt.host.platform.realm.databases.remove(name) is .Some(root) { rt.unroot(root) }
+            }
+        }
+        let _ = idb_fire(mut rt, open, if abort { "error" } else { "success" })
+    }
+}
+
+priv fn idb_job(mut rt: js.Runtime, kind: u32, value: js.Value) fails { js.Throw } {
+    if kind == 6 { open_idb(mut rt, value); return }
+    if kind == 8 { finish_transaction(mut rt, value); return }
+    let i = unwrap(rt, value).ix
+    let tx = rt.host.slots.idb_request.at[i].tx
+    let t = unwrap(rt, tx).ix
+    let work = std.mem.replace(mut rt.host.slots.idb_request.at[i].work,.None)
+    if !rt.host.slots.idb_transaction.at[t].abort && move work is .Some(op) {
+        let result = execute_idb(mut rt,t,value,move op) catch {
+            js.Throw { v } => { rt.host.slots.idb_request.at[i].error = v; js.UNDEFINED }
+        }
+        rt.host.slots.idb_request.at[i].result = result
+    }
+    if rt.host.slots.idb_transaction.at[t].abort {
+        let err = win_error(mut rt, "AbortError", "Transaction aborted")
+        rt.host.slots.idb_request.at[i].error = err.v
+        rt.host.slots.idb_request.at[i].result = js.UNDEFINED
+    }
+    if rt.host.slots.idb_request.at[i].advance is .Some(next) {
+        let c = unwrap(rt,rt.host.slots.idb_request.at[i].result)
+        if c.cls == CLS_IDB_CURSOR || c.cls == CLS_IDB_CURSOR_WITH_VALUE {
+            rt.host.slots.idb_cursor.at[c.ix].at = next
+            rt.host.slots.idb_cursor.at[c.ix].cache = [js.EMPTY;3]
+            if next >= rt.host.slots.idb_cursor.at[c.ix].results.len() { rt.host.slots.idb_request.at[i].result = js.NULL }
+        }
+        rt.host.slots.idb_request.at[i].advance = .None
+    }
+    rt.host.slots.idb_request.at[i].done = true
+    let failed = rt.host.slots.idb_request.at[i].error != js.NULL
+    rt.host.slots.idb_transaction.at[t].turn = rt.host.platform.realm.idb_turn
+    let ok = idb_fire(mut rt, value, if failed { "error" } else { "success" })
+    if failed && ok && !rt.host.slots.idb_transaction.at[t].abort {
+        rt.host.slots.idb_transaction.at[t].error = rt.host.slots.idb_request.at[i].error
+        rt.host.slots.idb_transaction.at[t].abort = true
+    }
+    if rt.host.slots.idb_transaction.at[t].pending > 0 { rt.host.slots.idb_transaction.at[t].pending -= 1 }
+    if rt.host.slots.idb_transaction.at[t].pending == 0 { win_job(mut rt, 8, [tx], 0) }
+}
+
+pub fn IDBDatabase_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.idb_database.at[this.ix].name.clone() }
+pub fn IDBDatabase_version(rt: js.Runtime, this: Handle) -> u64 { rt.host.slots.idb_database.at[this.ix].version }
+pub fn IDBDatabase_close(mut rt: js.Runtime, this: Handle) { rt.host.slots.idb_database.at[this.ix].closed = true }
+
+priv fn idb_names(mut rt: js.Runtime, names: Vec<str>) -> js.Value {
+    let h = add_dom_string_list(mut rt, DOMStringList { values: names.clone() })
+    wrap_dom_string_list(mut rt, h)
+}
+pub fn IDBDatabase_object_store_names(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let names = store_names(rt.host.slots.idb_database.at[this.ix])
+    idb_names(mut rt, names)
+}
+pub fn IDBDatabase_transaction(mut rt: js.Runtime, this: Handle, stores: js.Value, mode: IDBTransactionMode, opts: IDBTransactionOptions) -> Handle fails { js.Throw } {
+    if mode is .Versionchange { fail rt.type_error("Invalid transaction mode") }
+    let names: Vec<str> = []
+    if stores.is_object() {
+        let items = rt.iterate_to_vec(stores)?
+        for item in items { names.push(rt.to_text(item)?) }
+    } else { names.push(rt.to_text(stores)?) }
+    if names.is_empty() { fail win_error(mut rt, "InvalidAccessError", "Empty transaction scope") }
+    refresh_database(mut rt, this.ix)
+    let db: view IDBDatabase = rt.host.slots.idb_database.at[this.ix]
+    if db.closed || db.upgrade.is_object() { fail win_error(mut rt, "InvalidStateError", "Database is not ready") }
+    let available = store_names(db)
+    for name in names { if !available.contains(name) { fail win_error(mut rt, "NotFoundError", "Unknown store") } }
+    let selected: Vec<str> = []
+    for n in available { if names.contains(n) { selected.push(n.clone()) } }
+    let h = new_transaction(mut rt, this.ix, move selected, mode.text(), js.NULL)
+    rt.host.slots.idb_transaction.at[h.ix].durability = opts.durability
+    h
+}
+
+pub fn IDBTransaction_db(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_transaction.at[this.ix].database }
+pub fn IDBTransaction_mode(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let mode = rt.host.slots.idb_transaction.at[this.ix].mode.clone()
+    rt.str(mode)
+}
+pub fn IDBTransaction_error(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_transaction.at[this.ix].error }
+pub fn IDBTransaction_durability(rt: js.Runtime, this: Handle) -> IDBTransactionDurability { rt.host.slots.idb_transaction.at[this.ix].durability }
+pub fn IDBTransaction_object_store_names(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let names = rt.host.slots.idb_transaction.at[this.ix].names.clone()
+    names.sort()
+    idb_names(mut rt, names)
+}
+pub fn IDBTransaction_abort(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    let tx: view IDBTransaction = rt.host.slots.idb_transaction.at[this.ix]
+    if tx.done || tx.abort || tx.committing { fail win_error(mut rt, "InvalidStateError", "Transaction inactive") }
+    let db = tx.db
+    let version = tx.version
+    let upgrading = tx.mode == "versionchange"
+    rt.host.slots.idb_transaction.at[this.ix].abort = true
+    if upgrading {
+        // Version-change metadata reverts synchronously, before abort events.
+        let before = std.mem.take(mut rt.host.slots.idb_transaction.at[this.ix].before)
+        rt.host.slots.idb_database.at[db].stores = move before
+        rt.host.slots.idb_database.at[db].version = version
+        rt.host.slots.idb_database.at[db].upgrade = js.NULL
+        let names = store_names(rt.host.slots.idb_database.at[db])
+        rt.host.slots.idb_transaction.at[this.ix].names = move names
+        rt.host.slots.idb_transaction.at[this.ix].restored = true
+    }
+}
+pub fn IDBTransaction_commit(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    let tx: view IDBTransaction = rt.host.slots.idb_transaction.at[this.ix]
+    if tx.done || tx.abort || tx.committing { fail win_error(mut rt, "InvalidStateError", "Transaction inactive") }
+    if tx.cloning || tx.turn != rt.host.platform.realm.idb_turn { fail win_error(mut rt,"InvalidStateError","Inactive transaction") }
+    rt.host.slots.idb_transaction.at[this.ix].committing = true
+}
+
+/// Internal request events have a non-DOM path: request -> transaction ->
+/// connection. An uncaught listener exception aborts even a canceled request.
+priv fn idb_parent(rt: js.Runtime, r: Ref) -> Ref {
+    if r.cls == CLS_IDB_REQUEST || r.cls == CLS_IDB_OPEN_DB_REQUEST {
+        return unwrap(rt, rt.host.slots.idb_request.at[r.ix].tx)
+    }
+    if r.cls == CLS_IDB_TRANSACTION { return unwrap(rt, rt.host.slots.idb_transaction.at[r.ix].database) }
+    NO_REF
+}
+priv fn idb_listener_exception(mut rt: js.Runtime, target: Ref) {
+    if target.cls != CLS_IDB_REQUEST && target.cls != CLS_IDB_OPEN_DB_REQUEST { return }
+    let tx = idb_parent(rt, target)
+    if tx.cls != CLS_IDB_TRANSACTION || rt.host.slots.idb_transaction.at[tx.ix].done { return }
+    let error = win_error(mut rt, "AbortError", "Request listener threw")
+    rt.host.slots.idb_transaction.at[tx.ix].error = error.v
+    rt.host.slots.idb_transaction.at[tx.ix].abort = true
+}

@@ -1,0 +1,66 @@
+namespace paint
+
+test "mask and filter fragments in an external stylesheet refer to local SVG resources" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    d.append(d.root,h)
+    let n = d.create_element("div")
+    d.append(h,n)
+    let svg = element(mut d,h,"svg",[("width","0"),("height","0")])
+    let mask = element(mut d,svg,"mask",[("id","half")])
+    let _ = element(mut d,mask,"rect",[("width","24"),("height","20"),("fill","white")])
+    let filter = element(mut d,svg,"filter",[("id","move")])
+    let _ = element(mut d,filter,"feOffset",[("dx","12")])
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div{background:red;width:48px;height:20px;mask:url(#half);filter:url(#move)}","https://example.test/a.css")])
+    let st = e.style_all(mut d)
+    let s = st.pool[st.of_node[n.ix]]
+    assert s.mask_layers.len() == 1 && s.mask_layers[0].image is .Url("#half")
+    assert s.filters.len() == 1 && s.filters[0] is .Reference(_)
+    let db = fonts.FontDb.new()
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:64.0,h:30.0 } })
+    let bm = render(t,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,64.0,30.0) })
+    assert pixel(bm,6,6) == base.WHITE
+    assert pixel(bm,18,6) == rgb(255,0,0)
+    assert pixel(bm,30,6) == base.WHITE
+}
+
+test "SVG clip uses translated referenced geometry and skips hidden children and loops" {
+    let pg = page(64.0,40.0)
+    let b = add_box(mut pg,1,"img",rect(0.0,0.0,64.0,40.0),base.TRANSPARENT)
+    pg.t.boxes[b].kind = .Replaced
+    let d = dom.Document.new()
+    let root = d.root
+    let svg = element(mut d,root,"svg",[("viewBox","0 0 64 40")])
+    let defs = element(mut d,svg,"defs",[])
+    let _ = element(mut d,defs,"rect",[("id","tile"),("width","12"),("height","10")])
+    let clip = element(mut d,defs,"clipPath",[("id","cut")])
+    let _ = element(mut d,clip,"use",[("x","19"),("transform","translate(0 6)"),("href","#tile")])
+    let _ = element(mut d,clip,"rect",[("width","64"),("height","40"),("display","none")])
+    let _ = element(mut d,clip,"use",[("id","cycle"),("href","#cycle")])
+    let _ = element(mut d,svg,"rect",[("width","64"),("height","40"),("clip-path","url(#cut)"),("fill","red")])
+    let _ = pg.im.add_node(pg.t.boxes[b].node,.Vector(move d))
+    let bm = shot(mut pg)
+    assert pixel(bm,20,7) == rgb(255,0,0)
+    assert pixel(bm,20,4) == base.WHITE && pixel(bm,33,7) == base.WHITE
+}
+
+test "user space mask region clips its larger contents; non-mask ids do not erase shapes" {
+    let pg = page(64.0,40.0)
+    let b = add_box(mut pg,1,"img",rect(0.0,0.0,64.0,40.0),base.TRANSPARENT)
+    pg.t.boxes[b].kind = .Replaced
+    let d = dom.Document.new()
+    let root = d.root
+    let svg = element(mut d,root,"svg",[("viewBox","0 0 64 40")])
+    let defs = element(mut d,svg,"defs",[])
+    let mask = element(mut d,defs,"mask",[("id","cut"),("maskUnits","userSpaceOnUse"),("x","25%"),("width","16"),("height","24")])
+    let _ = element(mut d,mask,"rect",[("width","64"),("height","40"),("fill","white")])
+    let _ = element(mut d,defs,"rect",[("id","other"),("width","1"),("height","1")])
+    let _ = element(mut d,svg,"rect",[("width","64"),("height","40"),("mask","url(#cut)"),("fill","red")])
+    let _ = element(mut d,svg,"rect",[("x","48"),("width","16"),("height","40"),("mask","url(#other)"),("fill","blue")])
+    let _ = pg.im.add_node(pg.t.boxes[b].node,.Vector(move d))
+    let bm = shot(mut pg)
+    assert pixel(bm,20,7) == rgb(255,0,0) && pixel(bm,55,7) == rgb(0,0,255)
+    assert pixel(bm,9,7) == base.WHITE && pixel(bm,40,7) == base.WHITE
+    assert pixel(bm,20,21) == base.WHITE
+}

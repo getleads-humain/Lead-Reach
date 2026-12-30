@@ -1,0 +1,288 @@
+/// Mutation observers and the microtask that serves them and `slotchange`.
+namespace web
+
+pub struct MutationObserver {
+    callback: js.Value = js.NULL
+    queue: Vec<Handle> = []
+    /// They are served in the order they were made.
+    number: u64 = 0
+    /// Keeps its object alive while it watches something.
+    root: Option<js.Root> = .None
+}
+
+pub fn MutationObserver.trace(o: MutationObserver, mut m: Trace) { m.value(o.callback) }
+
+/// One observer on one node.
+pub struct Watch {
+    on: base.NodeId
+    observer: Handle
+    children: bool
+    attributes: bool
+    text: bool
+    subtree: bool
+    old_attr: bool
+    old_text: bool
+    /// Empty for all attributes.
+    filter: Vec<str>
+    filtered: bool
+    /// For a transient watch on a removed subtree: the node whose watch it continues.
+    source: base.NodeId = base.NO_NODE
+}
+
+pub struct MutationRecord {
+    kind: u8 = 0
+    target: base.NodeId = base.NO_NODE
+    added: Vec<base.NodeId> = []
+    removed: Vec<base.NodeId> = []
+    prev: base.NodeId = base.NO_NODE
+    next: base.NodeId = base.NO_NODE
+    name: base.Atom = base.NO_ATOM
+    ns: Option<dom.Namespace> = .None
+    old: Option<str> = .None
+}
+
+const REC_CHILDREN: u8 = 0
+const REC_ATTR: u8 = 1
+const REC_TEXT: u8 = 2
+
+pub fn MutationObserver_new(mut rt: js.Runtime, callback: js.Value) -> Handle {
+    rt.host.dom.observers += 1
+    add_mutation_observer(mut rt, MutationObserver { callback, number: rt.host.dom.observers })
+}
+
+pub fn MutationObserver_observe(mut rt: js.Runtime, this: Handle, target: base.NodeId, options: MutationObserverInit) fails { js.Throw } {
+    let filtered = options.attribute_filter.is_some()
+    let attributes = options.attributes ?? (options.attribute_old_value.is_some() || filtered)
+    let text = options.character_data ?? options.character_data_old_value.is_some()
+    if !options.child_list && !attributes && !text { fail rt.type_error("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.") }
+    if !attributes && (options.attribute_old_value ?? false || filtered) { fail rt.type_error("attributeOldValue and attributeFilter need attributes") }
+    if !text && (options.character_data_old_value ?? false) { fail rt.type_error("characterDataOldValue needs characterData") }
+    if options.child_list { rt.host.view.scripts.watch_parser = true }
+    let w = Watch {
+        on: target, observer: this, children: options.child_list, attributes, text, subtree: options.subtree
+        old_attr: options.attribute_old_value ?? false, old_text: options.character_data_old_value ?? false
+        filter: if options.attribute_filter is .Some(f) { f.clone() } else { [] }, filtered
+    }
+    for i in 0..rt.host.dom.watched.len() {
+        let x: view Watch = rt.host.dom.watched[i]
+        if x.on != target || x.observer != this || x.source.is_some() { continue }
+        rt.host.dom.watched[i] = move w
+        rt.host.dom.watched.retain { t => !(t.observer == this && t.source == target) }
+        return
+    }
+    rt.host.dom.watched.push(move w)
+    rt.host.dom.watch_prefix = rt.host.dom.watched.len()
+    rt.host.doc.nodes[target.ix].flags |= dom.F_WATCHED
+    if rt.host.slots.mutation_observer.at[this.ix].root is .None {
+        let o = wrap_mutation_observer(mut rt, this)
+        let r = rt.root(o)
+        rt.host.slots.mutation_observer.at[this.ix].root = .Some(r)
+    }
+}
+
+pub fn MutationObserver_disconnect(mut rt: js.Runtime, this: Handle) {
+    if !rt.host.html_api.bridge.twins.is_empty() { let o = wrap_mutation_observer(mut rt, this); far_disconnect(mut rt, o, CLS_MUTATION_OBSERVER) }
+    let gone: Vec<base.NodeId> = []
+    for w in rt.host.dom.watched { if w.observer == this { gone.push(w.on) } }
+    rt.host.dom.watched.retain { w => w.observer != this }
+    for n in gone { unflag(mut rt.host, n) }
+    if rt.host.dom.watched.is_empty() { rt.host.view.scripts.watch_parser = false }
+    let _ = std.mem.take(mut rt.host.slots.mutation_observer.at[this.ix].queue)
+    if rt.host.slots.mutation_observer.at[this.ix].root is .Some(r) {
+        rt.unroot(r)
+        rt.host.slots.mutation_observer.at[this.ix].root = .None
+    }
+}
+
+// Every watch after the last ordinary registration is on a removed
+// node. Retaining a subset can only move entries earlier. A node below
+// the lowest removed ID thus only needs the original prefix, even if a
+// whole list of siblings was detached before the observer microtask.
+@inline
+priv fn watch_limit(s: DomState, n: base.NodeId) -> u64 {
+    let count = s.watched.len()
+    if s.watch_prefix < count && n.ix < s.transient_floor { return s.watch_prefix }
+    count
+}
+
+priv fn unflag(mut h: Host, n: base.NodeId) {
+    for i in 0..watch_limit(h.dom, n) { if h.dom.watched[i].on == n { return } }
+    h.doc.nodes[n.ix].flags &= ~dom.F_WATCHED
+}
+
+pub fn MutationObserver_take_records(mut rt: js.Runtime, this: Handle) -> Vec<Handle> {
+    std.mem.take(mut rt.host.slots.mutation_observer.at[this.ix].queue)
+}
+
+// Recording
+
+@derive(Copy)
+priv struct Interested { observer: Handle, old: bool }
+
+/// The observers that want to hear of a change at `target`, each once.
+priv fn interested(h: Host, target: base.NodeId, kind: u8, name: base.Atom, plain: bool) -> Vec<Interested> {
+    let out: Vec<Interested> = []
+    let at = target
+    while at.is_some() {
+        if h.doc.nodes[at.ix].flags & dom.F_WATCHED != 0 {
+            for j in 0..watch_limit(h.dom, at) {
+                let w: view Watch = h.dom.watched[j]
+                if w.on != at || (at != target && !w.subtree) { continue }
+                let wants = match kind { REC_CHILDREN => w.children, REC_ATTR => w.attributes, _ => w.text }
+                if !wants { continue }
+                if kind == REC_ATTR && w.filtered && (!plain || !w.filter.contains(h.doc.atoms.text(name))) { continue }
+                let old = if kind == REC_ATTR { w.old_attr } else { kind == REC_TEXT && w.old_text }
+                let known = false
+                for i in 0..out.len() {
+                    if out[i].observer == w.observer {
+                        known = true
+                        if old { out[i].old = true }
+                    }
+                }
+                if !known { out.push(Interested { observer: w.observer, old }) }
+            }
+        }
+        at = h.doc.nodes[at.ix].parent
+    }
+    out
+}
+
+priv fn enqueue_record(mut rt: js.Runtime, observer: Handle, move r: MutationRecord) {
+    let h = add_mutation_record(mut rt, move r)
+    rt.host.slots.mutation_observer.at[observer.ix].queue.push(h)
+    if !rt.host.dom.notify.contains(observer) { rt.host.dom.notify.push(observer) }
+    queue_notify(mut rt)
+}
+
+priv fn queue_notify(mut rt: js.Runtime) {
+    if rt.host.dom.notify_queued { return }
+    rt.host.dom.notify_queued = true
+    let m = dom_module(mut rt)
+    let f = rt.new_native(m, JOB_NOTIFY, "", 0)
+    rt.enqueue(f)
+}
+
+priv fn record_children(mut rt: js.Runtime, target: base.NodeId, added: [base.NodeId], removed: [base.NodeId], prev: base.NodeId, next: base.NodeId) {
+    if rt.host.observe {
+        journal_children(mut rt.host, target, removed, "remove")
+        journal_children(mut rt.host, target, added, "insert")
+        if rt.host.dom.watched.is_empty() { return }
+    }
+    let who = interested(rt.host, target, REC_CHILDREN, base.NO_ATOM, true)
+    for w in who {
+        enqueue_record(mut rt, w.observer, MutationRecord { kind: REC_CHILDREN, target, added: nodes_of(added), removed: nodes_of(removed), prev, next })
+    }
+}
+
+priv fn nodes_of(list: [base.NodeId]) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = Vec.with_capacity(list.len())
+    for n in list { out.push(n) }
+    out
+}
+
+priv fn record_attr(mut rt: js.Runtime, target: base.NodeId, name: base.Atom, ns: dom.Namespace, old: Option<str>) {
+    let who = interested(rt.host, target, REC_ATTR, name, ns.ns is .None)
+    for w in who {
+        let was: Option<str> = if w.old && old is .Some(o) { .Some(base.own(o)) } else { .None }
+        enqueue_record(mut rt, w.observer, MutationRecord { kind: REC_ATTR, target, name, ns: .Some(ns), old: move was })
+    }
+}
+
+/// The text of `target` is about to change.
+priv fn record_text(mut rt: js.Runtime, target: base.NodeId) {
+    let who = interested(rt.host, target, REC_TEXT, base.NO_ATOM, true)
+    for w in who {
+        let was: Option<str> = if w.old { .Some(rt.host.doc.at(target).text.clone()) } else { .None }
+        enqueue_record(mut rt, w.observer, MutationRecord { kind: REC_TEXT, target, old: move was })
+    }
+}
+
+/// `n` leaves `parent`: whoever watched the subtree goes on watching it until the microtask.
+priv fn transient_watches(mut rt: js.Runtime, n: base.NodeId, parent: base.NodeId) {
+    let made: Vec<Watch> = []
+    let at = parent
+    while at.is_some() {
+        if rt.host.doc.nodes[at.ix].flags & dom.F_WATCHED != 0 {
+            for i in 0..watch_limit(rt.host.dom, at) {
+                let w: view Watch = rt.host.dom.watched[i]
+                if w.on != at || !w.subtree { continue }
+                let c: Watch = rt.host.dom.watched[i].clone()
+                c.on = n
+                if !c.source.is_some() { c.source = at }
+                made.push(move c)
+            }
+        }
+        at = rt.host.doc.nodes[at.ix].parent
+    }
+    if made.is_empty() { return }
+    rt.host.doc.nodes[n.ix].flags |= dom.F_WATCHED
+    // They end with the next microtask, whether or not anything is recorded.
+    for w in made { if !rt.host.dom.notify.contains(w.observer) { rt.host.dom.notify.push(w.observer) } }
+    // A retain may have emptied the transient suffix and shortened the prefix.
+    if rt.host.dom.watched.len() <= rt.host.dom.watch_prefix {
+        rt.host.dom.watch_prefix = rt.host.dom.watched.len()
+        rt.host.dom.transient_floor = std.u32.MAX
+    }
+    if n.ix < rt.host.dom.transient_floor { rt.host.dom.transient_floor = n.ix }
+    rt.host.dom.watched.append_move(move made)
+    queue_notify(mut rt)
+}
+
+/// "Notify mutation observers".
+priv fn notify_observers(mut rt: js.Runtime) {
+    rt.host.dom.notify_queued = false
+    let list = std.mem.take(mut rt.host.dom.notify)
+    list.sort_by { a, b => rt.host.slots.mutation_observer.at[a.ix].number.cmp(rt.host.slots.mutation_observer.at[b.ix].number) }
+    let signals = std.mem.take(mut rt.host.dom.signals)
+    for o in list {
+        let records = std.mem.take(mut rt.host.slots.mutation_observer.at[o.ix].queue)
+        let ended: Vec<base.NodeId> = []
+        for w in rt.host.dom.watched { if w.observer == o && w.source.is_some() { ended.push(w.on) } }
+        if !ended.is_empty() {
+            rt.host.dom.watched.retain { w => !(w.observer == o && w.source.is_some()) }
+            for n in ended { unflag(mut rt.host, n) }
+        }
+        if records.is_empty() { continue }
+        let items: Vec<js.Value> = Vec.with_capacity(records.len())
+        for r in records {
+            let v = wrap_mutation_record(mut rt, r)
+            items.push(v)
+        }
+        let array = rt.new_array(items)
+        let this = wrap_mutation_observer(mut rt, o)
+        let f = rt.host.slots.mutation_observer.at[o.ix].callback
+        if rt.host.o.trace_turns { mark_turn(mut rt.host, "mutation-observer", o.ix.to_u64()) }
+        let _ = call_reporting(mut rt, f, this, [array, this])
+    }
+    for n in signals { fire_slotchange(mut rt, n) }
+}
+
+// Records
+
+pub fn MutationRecord_type(rt: js.Runtime, this: Handle) -> str {
+    match rt.host.slots.mutation_record.at[this.ix].kind { REC_CHILDREN => "childList", REC_ATTR => "attributes", _ => "characterData" }
+}
+pub fn MutationRecord_target(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.slots.mutation_record.at[this.ix].target }
+pub fn MutationRecord_added_nodes(mut rt: js.Runtime, this: Handle) -> Handle {
+    let list = rt.host.slots.mutation_record.at[this.ix].added.clone()
+    static_list(mut rt, move list)
+}
+pub fn MutationRecord_removed_nodes(mut rt: js.Runtime, this: Handle) -> Handle {
+    let list = rt.host.slots.mutation_record.at[this.ix].removed.clone()
+    static_list(mut rt, move list)
+}
+pub fn MutationRecord_previous_sibling(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.slots.mutation_record.at[this.ix].prev }
+pub fn MutationRecord_next_sibling(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.slots.mutation_record.at[this.ix].next }
+pub fn MutationRecord_attribute_name(rt: js.Runtime, this: Handle) -> Option<str> {
+    let r: view MutationRecord = rt.host.slots.mutation_record.at[this.ix]
+    if r.kind != REC_ATTR { return .None }
+    .Some(base.own(rt.host.doc.atoms.text(r.name)))
+}
+pub fn MutationRecord_attribute_namespace(rt: js.Runtime, this: Handle) -> Option<str> {
+    if rt.host.slots.mutation_record.at[this.ix].ns is .Some(ns) {
+        let t = base.own(rt.host.doc.ns_uri(ns.ns, ns.uri))
+        if !t.is_empty() { return .Some(move t) }
+    }
+    .None
+}
+pub fn MutationRecord_old_value(rt: js.Runtime, this: Handle) -> Option<str> { rt.host.slots.mutation_record.at[this.ix].old.clone() }

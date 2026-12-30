@@ -1,0 +1,29 @@
+namespace web
+
+test "innerText copies only the first direct summary of closed details" {
+    let m = "<details id=d>lead<div><summary>nested</summary><b>secret</b></div><summary>one<i>!</i></summary>tail<summary>two</summary></details><div>end</div>"
+    verify_page(m, "doc.body.innerText.replace(/\\n/g,'|')", "one!|end")?
+    verify_page(m, "doc.querySelector('b').innerText", "")?
+    verify_page(m, "doc.querySelector('i').innerText", "!")?
+    verify_page(m, "let d=doc.getElementById('d'); d.open=true; d.innerText.includes('secret') && d.innerText.includes('two')", "true")?
+    verify_page("<details>no heading</details>", "doc.body.innerText", "")?
+}
+
+test "content visibility suppresses innerText but display none keeps its fallback" {
+    let m = "<div style='content-visibility:hidden'>skip<b>also</b></div><div style='display:none'>ghost</div>seen"
+    verify_page(m, "doc.body.innerText", "seen")?
+    verify_page(m, "doc.querySelector('div').innerText", "")?
+    verify_page(m, "doc.querySelector('b').innerText", "")?
+    verify_page(m, "doc.querySelectorAll('div')[1].innerText", "ghost")?
+}
+
+test "content visibility skips table cells but not tables or captions" {
+    verify_page("<table style='content-visibility:hidden'><caption>Caption</caption><tr><td>Table text</td></tr></table>", "doc.body.innerText", "Caption\nTable text")?
+    verify_page("<table><caption style='content-visibility:hidden'>Caption</caption><tr><td style='content-visibility:hidden'>Cell text</td></tr></table>", "doc.body.innerText", "Caption")?
+    verify_page("<div style='content-visibility:hidden'>Plan USD 19</div>", "doc.body.innerText", "")?
+}
+
+
+test "content visibility CSSOM preserves table and inline values" {
+    verify_page("<table id=t style='content-visibility:auto'><caption id=c style='content-visibility:hidden'>Caption</caption><tr><td id=cell style='content-visibility:auto'>Cell</td></tr></table><span id=i style='content-visibility:hidden'>Inline</span><div id=contents style='display:contents;content-visibility:auto'>Contents</div><div id=div style='content-visibility:auto'>Div</div><div id=unset>Unset</div>", "[t,c,cell,i,contents,div,unset].map(x=>getComputedStyle(x).contentVisibility).join(',')+'|'+doc.body.innerText", "auto,hidden,auto,hidden,auto,auto,visible|Caption\nCell\nInlineContents\nDiv\nUnset")?
+}

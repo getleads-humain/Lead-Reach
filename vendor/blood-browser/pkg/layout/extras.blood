@@ -1,0 +1,517 @@
+namespace layout
+
+pub fn Ctx.gap(c: Ctx, d: css.Dim, size: f32, normal: f32) -> f32 { fmax(or_else(c.dim(d, size), normal), 0.0) }
+
+priv const W_FILL_AUTO:u32 = 33554432
+
+/// Balance at line and block boundaries, or fill sequentially into a definite height.
+pub fn Ctx.layout_columns(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32) -> f32 {
+    // It may have been laid out before, and what it did then still shows.
+    if c.resuming { c.unsure = true }
+    let gap = c.gap(c.st(b).column_gap,w,c.tx(b).size)
+    let width = c.dim(c.st(b).column_width,w)
+    let n = fmin(1024.0,c.st(b).column_count.to_f32())
+    if !width.is_nan() {
+        let fit = fmax(((w + gap) / (fmax(width,1.0) + gap)).floor(),1.0)
+        n = if n > 0.0 { fmin(n,fit) } else { fit }
+    }
+    n = fmax(n,1.0)
+    let cw = (fmax((w + gap) / n - gap,0.0) * 64.0).floor() / 64.0
+    let top = c.top_edge(b)
+    let f = Bfc { y:top }
+    let k = Cont { b,bx:0.0,x:c.left_edge(b),w:cw,ph,resolved:true,top:0.0 }
+    if !c.has(b,W_INLINE) {
+        let x = c.t.boxes[b].first
+        while x != NONE {
+            k.w = if spanner(c,x) { w } else { cw }
+            c.flow_child(mut f,mut k,x)
+            x = c.t.boxes[x].next
+        }
+    } else { c.flow_children(mut f,mut k) }
+    c.resolve(mut f,mut k)
+    // The margin after the last block and floats that reach further are part of what the columns share.
+    let end = fmax(f.y,f.low)
+    for x in f.floats { end = fmax(end,x.y1) }
+    c.settle(b,0.0,0.0)
+    let target = or_else(h,(end - top) / n)
+    let start = top
+    let dx:f32 = 0.0
+    let step = if c.tx(b).rtl { -cw - gap } else { cw + gap }
+    if c.tx(b).rtl { dx = w - cw }
+    let used:f32 = 0.0
+    if c.has(b,W_INLINE) {
+        let from = c.t.boxes[b].lines_from
+        let to = c.t.boxes[b].lines_to
+        if to > from && (h.is_nan() || !c.has(b,W_FILL_AUTO)) {
+            target = fmin(((to - from).to_f32() / n).ceil() * c.t.lines[from].h,or_else(h,std.f32.INFINITY))
+        }
+        for i in from..to {
+            let l = c.t.lines[i]
+            if l.y > start && l.y + l.h - start > target + EPS { start = l.y
+                dx += step
+            }
+            c.t.lines[i].x += dx
+            c.t.lines[i].y -= start - top
+            used = fmax(used,l.y + l.h - start)
+            for j in l.from..l.to {
+                c.t.frags[j].x += dx
+                c.t.frags[j].y -= start - top
+                let x = c.t.frags[j].box
+                if !(c.t.boxes[x].kind is .Text | .Inline | .Break) {
+                    c.t.boxes[x].x = c.t.frags[j].x
+                    c.t.boxes[x].y = c.t.frags[j].y
+                }
+            }
+        }
+        c.fragment_bounds(b,true)
+        if n == 1.0 { used = fmax(used,end - top) }
+    } else {
+        // A wrapper around all of it breaks where its children do.
+        let host = b
+        let base:f32 = 0.0
+        loop {
+            let inner = wrapper(c,host)
+            if inner == NONE { break }
+            base += c.t.boxes[inner].y
+            host = inner
+        }
+        top -= base
+        end -= base
+        let first = c.t.boxes[host].first
+        let cursor = top
+        while first != NONE {
+            let at = first
+            let last = cursor
+            let minimum:f32 = 0.0
+            // Where the margin of the last one before a spanner ends: it doesn't collapse with the spanner's.
+            let edge = cursor
+            while at != NONE && !spanner(c,at) {
+                let box = c.t.boxes[at]
+                if !c.has(at,W_OOF) {
+                    last = fmax(last,box.y + box.h)
+                    if !c.has(at,W_FLOAT) { edge = box.y + box.h + box.margin.b }
+                    // The margin above the first box stays in the first column with it.
+                    let above = if at == first { fmax(box.y - cursor,0.0) } else { 0.0 }
+                    if c.has(at,W_INLINE) {
+                        for i in box.lines_from..box.lines_to { minimum = fmax(minimum,above + c.t.lines[i].h) }
+                    } else { minimum = fmax(minimum,above + box.h) }
+                }
+                at = box.next
+            }
+            if at != NONE { last = fmax(edge,fmax(last,c.t.boxes[at].y - c.t.boxes[at].margin.t)) }
+            else { last = fmax(last,end) }
+            let limit = fmax(minimum,(last - cursor) / n)
+            // Whole blocks often cannot pack into the average height. Find
+            // the first feasible height without laying out any contents again.
+            if n > 1.0 && first != at && c.t.boxes[first].next != at {
+                // Search integral layout units so a feasible exact boundary
+                // is used both for the fragments and their bounding box.
+                limit = (limit * 64.0).ceil() / 64.0
+                let hi = ((last - cursor) * 64.0).ceil() / 64.0
+                for pass in 0..24 {
+                    if hi <= limit { break }
+                    let trial = ((limit + hi) * 32.0).floor() / 64.0
+                    if fits_columns(c,first,at,cursor,trial,n) { hi = trial } else { limit = trial + 0.015625 }
+                }
+                limit = fmax(limit,hi)
+            }
+            if !h.is_nan() && h > used {
+                limit = if at == NONE && c.has(b,W_FILL_AUTO) { h - used } else { fmin(limit,h - used) }
+            }
+            used += column_set(mut c,first,at,cursor,top + used,limit,step,dx,end)
+            if at == NONE { break }
+            let m = c.t.boxes[at].margin
+            cursor = c.t.boxes[at].y + c.t.boxes[at].h + m.b
+            c.t.boxes[at].y = top + used + m.t
+            used += m.t + c.t.boxes[at].h + m.b
+            first = c.t.boxes[at].next
+            // Margins don't collapse across a spanner: what follows keeps its own.
+            if first != NONE && !c.has(first,W_OOF | W_FLOAT) && !spanner(c,first) {
+                cursor = fmin(cursor,c.t.boxes[first].y - c.t.boxes[first].margin.t)
+            }
+        }
+        // The wrappers' boxes go around all their parts.
+        while host != b {
+            if n > 1.0 {
+                c.t.boxes[host].h = fmax(top + used,0.0)
+                if step < 0.0 { c.t.boxes[host].x = c.t.boxes[host].x - dx }
+                c.t.boxes[host].w = fmax(c.t.boxes[host].w,w)
+            }
+            if c.w[host].measure != NONE { c.measures[c.w[host].measure].out = std.f32.NAN }
+            top += c.t.boxes[host].y
+            host = c.t.boxes[host].parent
+        }
+    }
+    // Export the first baseline after fragmentation, not the baseline of
+    // the first line in the original (unfragmented) flow thread.
+    if !c.has(b,W_INLINE) {
+        let baseline = std.f32.NAN
+        let child = c.t.boxes[b].first
+        while child != NONE {
+            let at = c.t.boxes[child]
+            if !at.baseline.is_nan() && !c.has(child,W_OOF | W_FLOAT) {
+                let v = at.y + at.baseline
+                if baseline.is_nan() || v < baseline { baseline = v }
+            }
+            child = at.next
+        }
+        c.t.boxes[b].baseline = baseline
+    }
+    used
+}
+
+/// The only child in the flow, when it's a plain block around other blocks.
+priv fn wrapper(c:Ctx,b:u32) -> u32 {
+    let only = NONE
+    let x = c.t.boxes[b].first
+    while x != NONE {
+        if !c.has(x,W_OOF) {
+            if only != NONE { return NONE }
+            only = x
+        }
+        x = c.t.boxes[x].next
+    }
+    if only == NONE || !(c.t.boxes[only].kind is .Block) || c.has(only,W_INLINE | W_ROOT | W_FLOAT) || spanner(c,only) { return NONE }
+    if !(c.st(only).height is .Auto) || c.bp_y(only) != 0.0 || c.t.boxes[only].first == NONE { return NONE }
+    x = c.t.boxes[only].first
+    while x != NONE {
+        if spanner(c,x) { return NONE }
+        x = c.t.boxes[x].next
+    }
+    only
+}
+
+priv fn spanner(c:Ctx,x:u32) -> bool { c.st(x).span_all && !c.has(x,W_OOF | W_FLOAT) }
+
+/// A spanner ends one independent set of columns. Track the flow-thread
+/// origin separately from the height already consumed by previous sets.
+priv fn column_set(mut c:Ctx,first:u32,end:u32,origin:f32,y:f32,limit:f32,step:f32,initial:f32,tail:f32) -> f32 {
+    let x = first
+    let start = origin
+    let used:f32 = 0.0
+    let dx = initial
+    while x != end && x != NONE {
+        let old = c.t.boxes[x].y
+        let height = c.t.boxes[x].h
+        if !c.has(x,W_OOF) {
+            if old > start + EPS && old + height > start + limit + 0.001 {
+                let split = break_inside(c,x,start + limit - old)
+                if split != NONE {
+                    let before = c.t.lines[split].y
+                    let part = old - start
+                    let shift = if step < 0.0 { -step } else { 0.0 }
+                    c.t.boxes[x].x += dx - shift
+                    c.t.boxes[x].y = y
+                    c.t.boxes[x].w += step.abs()
+                    // Even when widows move the last line to the next
+                    // column, the first fragment reaches the fragmentainer edge.
+                    c.t.boxes[x].h = fmax(limit,fmax(part + before,height - before))
+                    for i in c.t.boxes[x].lines_from..c.t.boxes[x].lines_to {
+                        let across = shift + (if i >= split { step } else { 0.0 })
+                        let down = if i >= split { -before } else { part }
+                        c.t.lines[i].x += across
+                        c.t.lines[i].y += down
+                        for j in c.t.lines[i].from..c.t.lines[i].to {
+                            c.t.frags[j].x += across
+                            c.t.frags[j].y += down
+                        }
+                    }
+                    c.fragment_bounds(x,true)
+                    let marker = c.t.boxes[x].first
+                    if marker != NONE && c.has(marker,W_MARKER_OUT) {
+                        c.t.boxes[marker].x += shift
+                        c.t.boxes[marker].y += part
+                    }
+                    used = fmax(used,c.t.boxes[x].h)
+                    start = old + before
+                    dx += step
+                    x = c.t.boxes[x].next
+                    continue
+                }
+                start = old
+                dx += step
+            }
+            c.t.boxes[x].x += dx
+            c.t.boxes[x].y = y + old - start
+            if height > limit + EPS && limit > EPS && c.has(x,W_INLINE) {
+                // A fixed-height leaf can fragment even after its final line.
+                let extra = fmin((height / limit).ceil() - 1.0,1023.0)
+                c.t.boxes[x].h = limit
+                c.t.boxes[x].w += extra * step.abs()
+                if step < 0.0 { c.t.boxes[x].x += extra * step }
+                // What follows stands below the lines of the last part.
+                let part:f32 = 0.0
+                let breaks:f32 = 0.0
+                for i in c.t.boxes[x].lines_from..c.t.boxes[x].lines_to {
+                    let l = c.t.lines[i]
+                    if l.y > part + EPS && l.y + l.h > part + limit + EPS { part = l.y; breaks += 1.0 }
+                }
+                split_columns(mut c,x,limit,extra,step)
+                // The public box now represents a union of fragments and
+                // cannot serve as a cached, unfragmented measurement.
+                if c.w[x].measure != NONE { c.measures[c.w[x].measure].out = std.f32.NAN }
+                dx += step * extra
+                start += if breaks == extra { part } else { limit * extra }
+                used = fmax(used,limit)
+            }
+            used = fmax(used,old + height - start)
+            if c.t.boxes[x].next == end && end == NONE { used = fmax(used,fmin(limit,tail - start)) }
+        }
+        x = c.t.boxes[x].next
+    }
+    used
+}
+
+
+/// Ruby: pairs of a base and the annotation after it, side by side. Box generation collects each base's text in
+/// an anonymous block. The annotation's em box stands on the base's, inside the line's spacing as far as it fits,
+/// and the narrower of the two is centred over the pair's width. A ruby element doesn't break between its pairs.
+priv fn ruby(mut c:Ctx,b:u32,w:f32) -> f32 {
+    // It may have been laid out before, and what it did then still shows.
+    if c.resuming { c.unsure = true }
+    let pairs = ruby_pairs(c,b)
+    // First where every line sits, counted from the base line's top.
+    let rise:f32 = 0.0
+    let below:f32 = 0.0
+    let first = std.f32.NAN
+    for (base,note) in pairs {
+        let top:f32 = 0.0
+        if base != NONE {
+            c.layout_box(base,fmin(w,c.intrinsic(base).1),std.f32.NAN,false,w,std.f32.NAN)
+            let line = or_else(c.t.boxes[base].baseline,c.t.boxes[base].h)
+            if first.is_nan() { first = line }
+            below = fmax(below,c.t.boxes[base].h)
+            top = line-em_ascent(c,b,base)
+        }
+        if note != NONE {
+            c.layout_box(note,fmin(w,c.intrinsic(note).1),std.f32.NAN,false,w,std.f32.NAN)
+            if c.t.boxes[note].h > 0.0 { rise = fmax(rise,(c.tx(note).size-top).ceil()) }
+        }
+    }
+    let over = ruby_overhang(c,b)
+    let x = c.left_edge(b)-over.0
+    let y = c.top_edge(b)+rise
+    for (base,note) in pairs {
+        let bw = if base == NONE { 0.0 } else { c.t.boxes[base].w }
+        let nw = if note == NONE { 0.0 } else { c.t.boxes[note].w }
+        let wide = fmax(bw,nw)
+        let top:f32 = 0.0
+        if base != NONE {
+            c.t.boxes[base].x = x+(wide-bw)/2.0
+            c.t.boxes[base].y = y
+            top = or_else(c.t.boxes[base].baseline,c.t.boxes[base].h)-em_ascent(c,b,base)
+        }
+        if note != NONE {
+            let size = c.tx(note).size
+            let up = c.tx(note).ascent
+            let tall = if c.t.boxes[note].h > 0.0 { up+c.tx(note).descent } else { 0.0 }
+            // Where the annotation's letters have their baseline, from the top of the pair's base.
+            let line = top-size+em_ascent(c,note,note)
+            let sink = up-or_else(c.t.boxes[note].baseline,up)
+            c.shift_contents(note,(wide-nw)/2.0,sink)
+            if c.has(note,W_INLINE) { c.inline_bounds(note) }
+            c.t.boxes[note].x = x
+            c.t.boxes[note].y = (y+line-up).floor()
+            c.t.boxes[note].w = wide
+            c.t.boxes[note].h = tall
+            // The contents have moved: measure them again next time.
+            let slot = c.w[note].measure
+            if slot != NONE { c.measures[slot].out = std.f32.NAN }
+        }
+        x += wide
+    }
+    let baseline = if first.is_nan() { first } else { y+first }
+    c.t.boxes[b].baseline = baseline
+    c.t.boxes[b].last_baseline = baseline
+    rise+below
+}
+
+/// How much of a font size is above the baseline: more of it for CJK letters, whichever font leads the list.
+priv fn em_ascent(c:Ctx,styled:u32,x:u32) -> f32 {
+    let size = c.tx(styled).size
+    let from = c.t.boxes[x].lines_from
+    if from < c.t.boxes[x].lines_to {
+        let l = c.t.lines[from]
+        for j in l.from..l.to {
+            let r = c.t.frags[j]
+            if !(c.t.boxes[r.box].kind is .Text) || r.text_from >= r.text_to { continue }
+            // Every letter from U+2E80 on starts with a byte this high in UTF-8.
+            return size*(if c.t.text.view_of()[r.text_from] >= 0xE2 { 0.88 } else { 0.77 })
+        }
+    }
+    size*0.77
+}
+
+/// How far a wide annotation reaches over the text beside its ruby, at either end: half of its size at most, and
+/// half the width of that text.
+priv fn ruby_overhang(c:Ctx,b:u32) -> (f32,f32) {
+    let pairs = ruby_pairs(c,b)
+    if pairs.is_empty() { return (0.0,0.0) }
+    (overhang(c,b,pairs[0],true),overhang(c,b,pairs[pairs.len()-1],false))
+}
+
+priv fn overhang(c:Ctx,b:u32,pair:(u32,u32),back:bool) -> f32 {
+    let (base,note) = pair
+    if base == NONE || note == NONE || c.tx(note).ruby_apart { return 0.0 }
+    let spare = (c.w[note].max_w-c.w[base].max_w)/2.0
+    if spare <= 0.0 { return 0.0 }
+    let beside = text_beside(c,b,back)
+    if beside == NONE { return 0.0 }
+    let most = c.tx(note).size/2.0
+    let x = c.t.boxes[beside]
+    let blank = true
+    for byte in c.t.text.view_of()[x.text_from..x.text_to] { if byte != ' ' { blank = false; break } }
+    if blank {
+        // A space at the edge of a line isn't there.
+        if text_beside(c,beside,back) == NONE { return 0.0 }
+        most = fmin(most,or_else(c.tx(beside).space,c.tx(beside).size/4.0)/2.0)
+    }
+    fmin(spare,most)
+}
+
+/// The text before or after a box in the same run of inline content, whatever elements it is in.
+priv fn text_beside(c:Ctx,b:u32,back:bool) -> u32 {
+    let at = b
+    loop {
+        let next = beside(c,at,back)
+        while next == NONE {
+            at = c.t.boxes[at].parent
+            if at == NONE || !(c.t.boxes[at].kind is .Inline) { return NONE }
+            next = beside(c,at,back)
+        }
+        at = next
+        while c.t.boxes[at].kind is .Inline {
+            let inner = if back { c.t.boxes[at].last } else { c.t.boxes[at].first }
+            if inner == NONE { break }
+            at = inner
+        }
+        if c.t.boxes[at].kind is .Text { if c.t.boxes[at].text_to > c.t.boxes[at].text_from { return at } }
+        else if !(c.t.boxes[at].kind is .Inline) && !c.has(at,W_FLOAT | W_OOF) { return NONE }
+    }
+}
+
+priv fn beside(c:Ctx,b:u32,back:bool) -> u32 {
+    if !back { return c.t.boxes[b].next }
+    let p = c.t.boxes[b].parent
+    if p == NONE { return NONE }
+    let prev = NONE
+    let at = c.t.boxes[p].first
+    while at != NONE && at != b { prev = at; at = c.t.boxes[at].next }
+    prev
+}
+
+priv fn ruby_pairs(c:Ctx,b:u32) -> Vec<(u32,u32)> {
+    let out:Vec<(u32,u32)> = []
+    let base = NONE
+    let at = c.t.boxes[b].first
+    while at != NONE {
+        if !c.has(at,W_OOF) {
+            if c.has(at,W_ANNOTATION) { out.push((base,at)); base = NONE }
+            else {
+                if base != NONE { out.push((base,NONE)) }
+                base = at
+            }
+        }
+        at = c.t.boxes[at].next
+    }
+    if base != NONE { out.push((base,NONE)) }
+    out
+}
+
+/// Every pair is as wide as the wider of its two parts.
+priv fn ruby_width(mut c:Ctx,b:u32) -> f32 {
+    let sum:f32 = 0.0
+    for (base,note) in ruby_pairs(c,b) {
+        let bw = if base == NONE { 0.0 } else { c.intrinsic(base).1 }
+        let nw = if note == NONE { 0.0 } else { c.intrinsic(note).1 }
+        sum += fmax(bw,nw)
+    }
+    let over = ruby_overhang(c,b)
+    fmax(sum-over.0-over.1,0.0)
+}
+
+priv fn fits_columns(c:Ctx,first:u32,end:u32,origin:f32,height:f32,n:f32) -> bool {
+    let count:f32 = 1.0
+    let at = first
+    let top = origin
+    while at != end && at != NONE {
+        let item = c.t.boxes[at]
+        if !c.has(at,W_OOF) && item.y > top + EPS && item.y + item.h > top + height + 0.001 {
+            // A long paragraph can need more than one more column.
+            loop {
+                count += 1.0
+                if count > n { return false }
+                let split = break_inside(c,at,top + height - item.y)
+                let next = if split == NONE { item.y } else { item.y + c.t.lines[split].y }
+                let stuck = next <= top + EPS
+                top = next
+                if stuck || split == NONE || item.y + item.h <= top + height + 0.001 { break }
+            }
+        }
+        at = item.next
+    }
+    true
+}
+
+/// Prefer the last legal in-paragraph break to moving the entire block.
+/// Prefer two lines on each side. In a three-line block relax widows first.
+priv fn break_inside(c:Ctx,b:u32,remaining:f32) -> u32 {
+    if !c.has(b,W_INLINE) || c.has(b,W_ROOT) || remaining <= 0.0 { return NONE }
+    if !(c.st(b).height is .Auto) || c.bp_y(b) != 0.0 { return NONE }
+    let from = c.t.boxes[b].lines_from
+    let to = c.t.boxes[b].lines_to
+    if to - from < 3 || c.ifcs[c.w[b].ifc].has_boxes { return NONE }
+    let line = from + 2
+    if c.t.lines[line].y > remaining + 0.001 { return NONE }
+    while line < to - 2 && c.t.lines[line + 1].y <= remaining + 0.001 { line += 1 }
+    line
+}
+
+/// Reflow the existing lines of a nested column set into the available
+/// outer fragments, retaining intra-line alignment and avoiding reshaping.
+priv fn split_columns(mut c:Ctx,x:u32,limit:f32,extra:f32,step:f32) {
+    let count = fmax(1.0,fmin(c.st(x).column_count.to_f32(),1024.0))
+    let width = fmax(0.0,c.t.boxes[x].w - extra * step.abs() - c.bp_x(x))
+    let gap = c.gap(c.st(x).column_gap,width,c.tx(x).size)
+    let pitch = (width + gap) / count
+    let from = c.t.boxes[x].lines_from
+    let to = c.t.boxes[x].lines_to
+    let old_col:f32 = 0.0
+    let old_end:f32 = 0.0
+    let outer:f32 = 0.0
+    let inner:f32 = 0.0
+    let top = c.top_edge(x)
+    let current = top
+    let capacity = limit
+    let rtl = c.tx(x).rtl
+    for i in from..to {
+        let line = c.t.lines[i]
+        if line.y < old_end - EPS { old_col += 1.0 }
+        old_end = line.y + line.h
+        if current > top && current + line.h > capacity + EPS {
+            inner += 1.0
+            current = top
+            if inner >= count && outer < extra { outer += 1.0; inner = 0.0 }
+        }
+        if current == top && inner == 0.0 && count > 1.0 && !c.has(x,W_FILL_AUTO) {
+            let even = ((to - i).to_f32() / count).ceil() * line.h
+            capacity = fmin(limit,top + even)
+        }
+        let across = if step < 0.0 { (outer - extra) * step } else { outer * step }
+        let shift = across + (inner - old_col) * (if rtl { -pitch } else { pitch })
+        let down = current - line.y
+        c.t.lines[i].x += shift
+        c.t.lines[i].y = current
+        for j in line.from..line.to {
+            c.t.frags[j].x += shift
+            c.t.frags[j].y += down
+            let bi = c.t.frags[j].box
+            if !(c.t.boxes[bi].kind is .Inline | .Text | .Break) {
+                c.t.boxes[bi].x = c.t.frags[j].x
+                c.t.boxes[bi].y = c.t.frags[j].y
+            }
+        }
+        current += line.h
+    }
+    c.fragment_bounds(x,true)
+}

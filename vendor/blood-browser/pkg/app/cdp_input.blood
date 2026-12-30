@@ -1,0 +1,263 @@
+/// The `Input` domain, files for inputs, and the pieces of `Emulation` that scripts can see.
+namespace app
+
+priv struct InputState {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// A release with no changed button can still end a pending gesture.
+    pressed_doc: Option<u32> = .None
+    /// The document the pointer was over last.
+    over: u32 = 0
+    /// Moves and presses of the mouse come as a finger's.
+    touch_mouse: bool = false
+    /// The session that carries on with drags itself.
+    dragger: u32 = 0
+    /// The client wants mouse, keys and touch to do nothing.
+    ignore: bool = false
+}
+
+priv const MOD_ALT: u64 = 1
+priv const MOD_CTRL: u64 = 2
+priv const MOD_META: u64 = 4
+priv const MOD_SHIFT: u64 = 8
+
+priv fn button_number(name: str) -> i16 fails { CdpError } {
+    match name {
+        "none" => -1, "left" => 0, "middle" => 1, "right" => 2, "back" => 3, "forward" => 4
+        _ => fail cdp_params("Invalid mouse button")
+    }
+}
+
+priv fn button_mask(n: i16) -> u16 { match n { 0 => 1, 1 => 4, 2 => 2, 3 => 8, _ => 16 } }
+
+priv fn whole(v: std.json.Value, key: str) -> Option<i32> { let x = j_at(v, key).as_f64()?; .Some(x.to_i32()) }
+
+// Distinct from CDP touch point IDs, including the default point 0.
+priv const MOUSE_CONTACT: str = "cdp mouse"
+
+priv fn mouse_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { CdpError } {
+    let kind = j_str(v, "type")
+    let x = j_num(v, "x", 0.0).to_f32()
+    let y = j_num(v, "y", 0.0).to_f32()
+    if !x.is_finite() || !y.is_finite() { fail cdp_params("Invalid coordinates") }
+    let button = button_number(j_at(v, "button").as_str() ?? "none")?
+    // A move can have no changed button, but a buttonless down/up pair
+    // must not turn into a left click (or a tap under touch emulation).
+    if (kind is "mousePressed" | "mouseReleased") && button < 0 {
+        if kind == "mouseReleased" && j_num(v, "buttons", 0.0) == 0.0 {
+            if c.driver.input.contacts.find_index({ f => f.active && f.source == MOUSE_CONTACT }) is .Some(i) {
+                touch_step(mut c, mut p, i, "pointerCancel", .Null)
+            }
+            if c.input.pressed_doc is .Some(doc) && doc < p.host.documents() {
+                if p.open_heap(doc) is .Some(h) {
+                    web.user_cancel_press(mut p.runtimes[h.ix])
+                    p.close_heap(h)
+                }
+            }
+            c.input.pressed_doc = .None
+        }
+        return
+    }
+    let (a, at) = hit_at(mut p, x, y)
+    if c.input.touch_mouse && kind is "mousePressed" | "mouseMoved" | "mouseReleased" {
+        if kind != "mousePressed" && !c.driver.input.contacts.any({ f => f.active && f.source == MOUSE_CONTACT }) { return }
+        let text = "{\"type\":\"${match kind { "mousePressed" => "touchStart", "mouseMoved" => "touchMove", _ => "touchEnd" }}\",\"touchPoints\":[${if kind == "mouseReleased" { "" } else { "{\"x\":${num(x.to_f64())},\"y\":${num(y.to_f64())}}" }}]}"
+        touch_command(mut c, mut p, std.json.Value.parse(text) ?? .Null, true)?
+        return
+    }
+    let mods = j_num(v, "modifiers", 0.0).to_u64()
+    // Mouse moves with no button change report MouseEvent.button = 0.
+    if button < 0 { button = 0 }
+    let q = web.Pointer {
+        at, button, buttons: j_num(v, "buttons", if kind == "mousePressed" { button_mask(button).to_f64() } else { 0.0 }).to_u16()
+        count: j_num(v, "clickCount", 0.0).to_i32()
+        shift: mods & MOD_SHIFT != 0, ctrl: mods & MOD_CTRL != 0, alt: mods & MOD_ALT != 0, meta: mods & MOD_META != 0
+        pen: if j_str(v, "pointerType") == "pen" { .Some(web.PenState {
+            pressure: j_num(v, "force", 0.5).to_f32(), tangential: j_num(v, "tangentialPressure", 0.0).to_f32(), twist: j_num(v, "twist", 0.0).to_i32()
+            tilt_x: whole(v, "tiltX"), tilt_y: whole(v, "tiltY"), altitude: j_at(v, "altitudeAngle").as_f64(), azimuth: j_at(v, "azimuthAngle").as_f64()
+        }) } else { .None }
+    }
+    c.input.x = x
+    c.input.y = y
+    if c.input.over != a.doc && c.input.over < p.host.documents() {
+        // The pointer leaves one document for another.
+        if p.open_heap(c.input.over) is .Some(h) { web.user_move(mut p.runtimes[h.ix], base.NO_NODE, q); p.close_heap(h) }
+    }
+    c.input.over = a.doc
+    // Coordinates are in the top viewport. open_heap lends its host to the runtime.
+    let viewport = p.host.inner_size()
+    let h = p.open_heap(a.doc) ?? return
+    let wheeled = true
+    // Outside the window the pointer is over nothing, unless it's dragging from inside.
+    if kind == "mouseMoved" && q.buttons == 0 && (x < 0.0 || y < 0.0 || x >= viewport.w || y >= viewport.h) {
+        web.user_move(mut p.runtimes[h.ix], base.NO_NODE, q)
+        p.close_heap(h)
+        return
+    }
+    match kind {
+        "mouseMoved" => web.user_move(mut p.runtimes[h.ix], a.node, q)
+        "mousePressed" => {
+            c.touched = true
+            c.input.pressed_doc = .Some(a.doc)
+            web.user_down(mut p.runtimes[h.ix], a.node, q)
+        }
+        "mouseReleased" => {
+            c.input.pressed_doc = .None
+            web.user_up(mut p.runtimes[h.ix], a.node, q)
+        }
+        "mouseWheel" => wheeled = web.user_wheel(mut p.runtimes[h.ix], a.node, q, j_num(v, "deltaX", 0.0).to_f32(), j_num(v, "deltaY", 0.0).to_f32())
+        _ => {}
+    }
+    p.close_heap(h)
+    if !wheeled { p.wheel_outer(a.doc, j_num(v, "deltaX", 0.0).to_f32(), j_num(v, "deltaY", 0.0).to_f32()) }
+}
+
+/// The document that has the keyboard: the innermost frame whose element has the focus.
+priv fn key_doc(mut p: web.Page) -> u32 {
+    let doc: u32 = p.top
+    for _i in 0..8 {
+        p.host.enter(doc)
+        let n = p.host.html_api.focused.lookup(doc) ?? base.NO_NODE
+        let next: Option<u32> = if n.is_some() { p.host.view.frames.lookup(n.ix) } else { .None }
+        p.host.enter(p.top)
+        let .Some(d) = next else { break }
+        doc = d
+    }
+    doc
+}
+
+/// Put the keyboard in the frame a click or a focus went to.
+priv fn follow_focus(mut p: web.Page, doc: u32) {
+    let d = doc
+    for _i in 0..8 {
+        if d == 0 { break }
+        p.host.enter(d)
+        let owner = p.host.view.owner
+        let up = p.host.view.parent
+        p.host.enter(p.top)
+        if up == web.NO_SLOT { break }
+        p.host.html_api.focused.insert(up, owner)
+        d = up
+    }
+}
+
+priv fn key_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) {
+    let mods = j_num(v, "modifiers", 0.0).to_u64()
+    let k = web.Key {
+        key: j_str(v, "key"), code: j_str(v, "code"), vk: j_num(v, "windowsVirtualKeyCode", 0.0).to_u32(), text: j_str(v, "text")
+        location: if j_num(v, "location", 0.0) > 0.0 { j_num(v, "location", 0.0).to_u32() } else if j_bool(v, "isKeypad", false) { 3 } else { 0 }
+        repeat: j_bool(v, "autoRepeat", false)
+        shift: mods & MOD_SHIFT != 0, ctrl: mods & MOD_CTRL != 0, alt: mods & MOD_ALT != 0, meta: mods & MOD_META != 0
+    }
+    c.touched = true
+    let doc = c.key_target(mut p)
+    let h = p.open_heap(doc) ?? return
+    match j_str(v, "type") {
+        // Without text, keyDown is only the physical key. A separate char
+        // event can still supply the text (including Enter's line break).
+        "keyDown" => web.user_key_down(mut p.runtimes[h.ix], k, k.text.is_empty())
+        "rawKeyDown" => web.user_key_down(mut p.runtimes[h.ix], k, true)
+        "char" => web.user_char(mut p.runtimes[h.ix], k)
+        "keyUp" => web.user_key_up(mut p.runtimes[h.ix], k)
+        _ => {}
+    }
+    p.close_heap(h)
+    p.follow_tab(doc, k.shift)
+}
+
+/// Where keys go: the innermost frame that has the focus.
+pub fn Cdp.key_target(mut c: Cdp, mut p: web.Page) -> u32 {
+    let _ = c.home
+    key_doc(mut p)
+}
+
+/// Fingers are the same as WebDriver's (`control_touch.blood`). A start or a move adds to those that are
+/// down; an end names the ones that go, or none for all of them.
+priv fn touch_command(mut c: Cdp, mut p: web.Page, v: std.json.Value, mouse: bool = false) fails { CdpError } {
+    let points = j_at(v, "touchPoints")
+    let kind = j_str(v, "type")
+    let mods = c.driver.input.modifiers
+    c.driver.input.modifiers = j_num(v, "modifiers", 0.0).to_u64()
+    defer { c.driver.input.modifiers = mods }
+    if !(kind is "touchStart" | "touchMove" | "touchEnd" | "touchCancel") { fail cdp_params("Unexpected event type '$kind'") }
+    let ending = kind is "touchEnd" | "touchCancel"
+    if !ending && points.len() == 0 { fail cdp_params("TouchStart and TouchMove must have at least one touch point.") }
+    if !c.driver.input.contacts.any({ f => f.active }) { c.driver.input.contacts.clear() }
+    let how: str = if kind == "touchCancel" { "pointerCancel" } else { "pointerUp" }
+    if ending && points.len() == 0 {
+        for i in 0..c.driver.input.contacts.len() {
+            if (c.driver.input.contacts[i].source == MOUSE_CONTACT) == mouse { touch_step(mut c, mut p, i, how, .Null) }
+        }
+        return
+    }
+    for i in 0..points.len() {
+        let .Some(t) = points.at_view(i) else { continue }
+        let source = if mouse { MOUSE_CONTACT } else { "cdp ${if j_has(t, "id") { num(j_num(t, "id", 0.0)) } else { "$i" }}" }
+        let slot = contact_slot(mut c.driver.input, source) catch { DriverError { .. } => fail cdp_params("Too many touch points") }
+        if ending { touch_step(mut c, mut p, slot, how, .Null); continue }
+        let x = j_num(t, "x", 0.0)
+        let y = j_num(t, "y", 0.0)
+        let f = c.driver.input.contacts[slot].clone()
+        if f.active && f.x == x && f.y == y { continue }
+        c.driver.input.contacts[slot].x = x
+        c.driver.input.contacts[slot].y = y
+        // Emulation uses a negative DOM identifier, distinct from both
+        // explicit nonnegative IDs and the positive pointer-ID fallback.
+        let touch = if j_has(t, "id") { j_num(t, "id", 0.0).to_i32() } else { i.to_i32() }
+        c.driver.input.contacts[slot].touch = if mouse { .Some(-1) } else if touch >= 0 { .Some(touch) } else { .None }
+        let shape = "{\"width\":${num(j_num(t, "radiusX", 1.0) * 2.0)},\"height\":${num(j_num(t, "radiusY", 1.0) * 2.0)},\"pressure\":${num(j_num(t, "force", 1.0))},\"twist\":${num(j_num(t, "twist", 0.0))},\"tangentialPressure\":${num(j_num(t, "tangentialPressure", 0.0))}}"
+        touch_step(mut c, mut p, slot, if f.active { "pointerMove" } else { "pointerDown" }, std.json.Value.parse(shape) ?? .Null)
+    }
+}
+
+/// A finger whose frame has gone does nothing.
+priv fn touch_step(mut c: Cdp, mut p: web.Page, i: u64, kind: str, shape: std.json.Value) {
+    contact_action(mut c, mut p, i, kind, shape) catch { DriverError { .. } => c.driver.input.contacts[i].active = false }
+}
+
+/// Drags that started since the last turn, for the session that wants to carry on with them.
+priv fn tell_drags(mut c: Cdp, mut p: web.Page) {
+    let drags = std.mem.take(mut p.host.tools.drags)
+    for d in drags {
+        let items: Vec<str> = []
+        for x in d.items { items.push("{\"mimeType\":${q(x.0)},\"data\":${q(x.1)}}") }
+        c.emit_to(c.input.dragger, "Input.dragIntercepted", "{\"data\":{\"items\":[${std.text.join(items, ",")}],\"files\":[],\"dragOperationsMask\":${d.mask}}}")
+    }
+}
+
+/// A step of a drag that the client carries on with, after `Input.dragIntercepted`.
+priv fn drag_command(mut c: Cdp, mut p: web.Page, v: std.json.Value) fails { CdpError } {
+    let kind = j_str(v, "type")
+    if !(kind is "dragEnter" | "dragOver" | "drop" | "dragCancel") { fail cdp_params("Unexpected event type '$kind'") }
+    let at = base.Point { x: j_num(v, "x", 0.0).to_f32(), y: j_num(v, "y", 0.0).to_f32() }
+    drag_step(mut c, mut p, kind, at, j_num(v, "modifiers", 0.0).to_u64())
+}
+
+priv fn drag_step(mut c: Cdp, mut p: web.Page, kind: str, to: base.Point, mods: u64) {
+    let (a, at) = hit_at(mut p, to.x, to.y)
+    let h = p.open_heap(a.doc) ?? return
+    web.user_drag(mut p.runtimes[h.ix], a.node, kind, web.Pointer { at, buttons: 1, shift: mods & MOD_SHIFT != 0, ctrl: mods & MOD_CTRL != 0, alt: mods & MOD_ALT != 0, meta: mods & MOD_META != 0 })
+    p.close_heap(h)
+}
+
+priv fn input_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    if c.input.ignore && method is "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" | "Input.dispatchTouchEvent" { return .Some("{}") }
+    match method {
+        "Input.dispatchMouseEvent" | "Input.emulateTouchFromMouseEvent" => mouse_command(mut c, mut p, v)?
+        "Input.dispatchKeyEvent" => key_command(mut c, mut p, v)
+        "Input.insertText" => {
+            let doc = c.key_target(mut p)
+            if p.open_heap(doc) is .Some(h) { web.user_text(mut p.runtimes[h.ix], j_str(v, "text")); p.close_heap(h) }
+        }
+        "Input.dispatchTouchEvent" => touch_command(mut c, mut p, v)?
+        "Input.dispatchDragEvent" => drag_command(mut c, mut p, v)?
+        "Input.setInterceptDrags" => {
+            p.host.tools.hold_drags = j_bool(v, "enabled", false)
+            c.input.dragger = session
+        }
+        "Input.cancelDragging" => drag_step(mut c, mut p, "dragCancel", base.Point { x: c.input.x, y: c.input.y }, 0)
+        "Input.setIgnoreInputEvents" => c.input.ignore = j_bool(v, "ignore", false)
+        _ => fail unknown(method)
+    }
+    .Some("{}")
+}

@@ -1,0 +1,33 @@
+namespace css
+
+test "switching to monospace rescales default sizes but preserves absolute inherited sizes" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let e = Engine.new(Media {})
+    for (size,want) in [("",13.0f32),("16px",16.0),("1.25em",16.25),("large",16.0)] {
+        let p = d.create_element("p")
+        d.append(root,p)
+        d.set_attr(p,base.atom.STYLE,"font-size:$size")
+        let code = d.create_element("code")
+        d.append(p,code)
+        let s = e.style_all(mut d)
+        assert s.texts[s.pool[s.of_node[code.ix]].text].size == want
+    }
+}
+
+test "font names are written back as Chrome does" {
+    let d = dom.Document.new()
+    let x = d.create_element("p")
+    d.append(d.root,x)
+    let e = Engine.new(Media {})
+    for c in [
+        ("Open Sans,\"Helvetica Neue\",Arial","\"Open Sans\", \"Helvetica Neue\", Arial"), ("\"Roboto\",serif","Roboto, serif"), ("\"serif\",sans-serif","\"serif\", sans-serif")
+        ("\"3D Font\",\"-x\",\"a.b\",a\\.b","\"3D Font\", -x, \"a.b\", \"a.b\""), ("\"DM  Sans\",DM   Sans","\"DM  Sans\", \"DM Sans\""), ("\"--v\",x","\"--v\", x")
+    ] {
+        d.set_attr(x,base.atom.STYLE,"font-family:${c.0}")
+        let s = e.style_all(mut d)
+        assert computed_text(s,x,.None,"font-family") == c.1
+    }
+    assert computed_text(e.style_all(mut d),x,.None,"font-size") == "16px"
+}

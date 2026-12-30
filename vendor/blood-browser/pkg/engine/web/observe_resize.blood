@@ -1,0 +1,152 @@
+/// `ResizeObserver`.
+namespace web
+
+@derive(Copy)
+priv struct ResizeTarget { node: base.NodeId, how: ResizeObserverBoxOptions, w: f64, h: f64 }
+pub struct ResizeObserver {
+    pub callback: js.Value = js.UNDEFINED
+    priv targets: Vec<ResizeTarget> = []
+}
+pub fn ResizeObserver.trace(o: ResizeObserver, mut m: Trace) { m.value(o.callback) }
+pub struct ResizeObserverEntry {
+    pub target: base.NodeId = base.NO_NODE
+    pub rect: js.Value = js.UNDEFINED
+    pub border: js.Value = js.UNDEFINED
+    pub content: js.Value = js.UNDEFINED
+    pub device: js.Value = js.UNDEFINED
+}
+pub fn ResizeObserverEntry.trace(e: ResizeObserverEntry, mut m: Trace) {
+    m.value(e.rect)
+    m.value(e.border)
+    m.value(e.content)
+    m.value(e.device)
+}
+pub struct ResizeObserverSize { pub inline_size: f64 = 0.0, pub block_size: f64 = 0.0 }
+pub fn ResizeObserverSize_inline_size(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.resize_observer_size.at[this.ix].inline_size }
+pub fn ResizeObserverSize_block_size(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.resize_observer_size.at[this.ix].block_size }
+
+pub fn ResizeObserver_new(mut rt: js.Runtime, callback: js.Value) -> Handle { add_resize_observer(mut rt, ResizeObserver { callback }) }
+/// No size at all is as good as "not reported yet": the first look always differs.
+const UNSEEN: f64 = -1.0
+pub fn ResizeObserver_observe(mut rt: js.Runtime, this: Handle, target: base.NodeId, options: ResizeObserverOptions) {
+    for t in mut rt.host.slots.resize_observer.at[this.ix].targets {
+        if t.node == target {
+            if t.how == options.box { return }
+            t = ResizeTarget { node: base.NO_NODE, how: options.box, w: UNSEEN, h: UNSEEN }
+        }
+    }
+    rt.host.slots.resize_observer.at[this.ix].targets.retain { t => t.node.is_some() }
+    rt.host.slots.resize_observer.at[this.ix].targets.push(ResizeTarget { node: target, how: options.box, w: UNSEEN, h: UNSEEN })
+    watch(mut rt, .Resize, this, true)
+    observed(mut rt)
+}
+pub fn ResizeObserver_unobserve(mut rt: js.Runtime, this: Handle, target: base.NodeId) {
+    rt.host.slots.resize_observer.at[this.ix].targets.retain { t => t.node != target }
+    if rt.host.slots.resize_observer.at[this.ix].targets.is_empty() { watch(mut rt, .Resize, this, false) }
+}
+pub fn ResizeObserver_disconnect(mut rt: js.Runtime, this: Handle) {
+    if !rt.host.html_api.bridge.twins.is_empty() { let o = wrap_resize_observer(mut rt, this); far_disconnect(mut rt, o, CLS_RESIZE_OBSERVER) }
+    rt.host.slots.resize_observer.at[this.ix].targets.clear()
+    watch(mut rt, .Resize, this, false)
+}
+
+/// Content and border box of a target as the observer reports them, from the current layout.
+priv struct Measured { rect: base.Rect, border: base.Size, vertical: bool }
+priv fn measure(h: Host, n: base.NodeId) -> Measured {
+    let none = Measured { rect: base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, border: base.Size { w: 0.0, h: 0.0 }, vertical: false }
+    if n.ix >= h.view.tree.of_node.len() || !connected(h.doc, n) { return none }
+    let b = h.view.tree.of_node[n.ix]
+    if !has_padding_box(h, b) { return none }
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    let id = style_of(h, n)
+    let vertical = id != css.NO_STYLE && !(h.view.styles.texts[h.view.styles.pool[id].text].writing_mode is .HorizontalTb)
+    Measured {
+        rect: base.Rect {
+            x: x.padding.l, y: x.padding.t
+            w: std.f32.max(x.w - x.border.l - x.border.r - x.gutter_l - x.gutter_r - x.padding.l - x.padding.r, 0.0)
+            h: std.f32.max(x.h - x.border.t - x.border.b - x.padding.t - x.padding.b, 0.0)
+        }
+        border: base.Size { w: x.w, h: x.h }, vertical
+    }
+}
+priv fn reported(h: Host, m: Measured, how: ResizeObserverBoxOptions) -> (f64, f64) {
+    let k = h.o.scale
+    let w = match how { .BorderBox => m.border.w, .ContentBox => m.rect.w, .DevicePixelContentBox => std.f32.round(m.rect.w * k) }
+    let t = match how { .BorderBox => m.border.h, .ContentBox => m.rect.h, .DevicePixelContentBox => std.f32.round(m.rect.h * k) }
+    if m.vertical { (snapped(t), snapped(w)) } else { (snapped(w), snapped(t)) }
+}
+priv fn depth_of(d: dom.Document, n: base.NodeId) -> u32 {
+    let at = flat_parent(d, n)
+    let k: u32 = 0
+    while at.is_some() { k += 1; at = flat_parent(d, at) }
+    k
+}
+priv fn size_list(mut rt: js.Runtime, s: (f64, f64)) -> js.Value {
+    let h = add_resize_observer_size(mut rt, ResizeObserverSize { inline_size: s.0, block_size: s.1 })
+    let v = wrap_resize_observer_size(mut rt, h)
+    web.bind.array(mut rt, [v], true)
+}
+
+/// Report sizes until none changes, each round only deeper in the tree than the one before.
+priv fn resize_step(mut rt: js.Runtime) {
+    let list = watchers_of(rt.host, .Resize)
+    if list.is_empty() { return }
+    let above: Option<u32> = .None
+    loop {
+        rt.host.layout_for("resize")
+        let next: Option<u32> = .None
+        let skipped = false
+        let calls: Vec<(Handle, js.Value)> = []
+        for o in list {
+            let entries: Vec<js.Value> = []
+            for i in 0..rt.host.slots.resize_observer.at[o.ix].targets.len() {
+                let t = rt.host.slots.resize_observer.at[o.ix].targets[i]
+                let m = measure(rt.host, t.node)
+                let now = reported(rt.host, m, t.how)
+                if now.0 == t.w && now.1 == t.h { continue }
+                let depth = depth_of(rt.host.doc, t.node)
+                if above is .Some(d) && depth <= d { skipped = true; continue }
+                if next is .Some(d) { if depth < d { next = .Some(depth) } } else { next = .Some(depth) }
+                rt.host.slots.resize_observer.at[o.ix].targets[i].w = now.0
+                rt.host.slots.resize_observer.at[o.ix].targets[i].h = now.1
+                entries.push(resize_entry(mut rt, t.node, m))
+            }
+            if !entries.is_empty() { calls.push((o, rt.new_array(entries))) }
+        }
+        if calls.is_empty() {
+            if skipped {
+                resize_loop_error(mut rt)
+                observed(mut rt)
+                rt.host.request_frame(0.0)
+            }
+            return
+        }
+        above = next
+        for c in calls {
+            let f = rt.host.slots.resize_observer.at[c.0.ix].callback
+            let me = wrap_resize_observer(mut rt, c.0)
+            if rt.host.o.trace_turns { mark_turn(mut rt.host, "resize", c.0.ix.to_u64()) }
+            let _ = rt.call(f, me, [c.1, me]) catch { js.Throw { v } => { report_event_error(mut rt, v); js.UNDEFINED } }
+            settle(mut rt)
+        }
+        if rt.terminated { return }
+    }
+}
+priv fn resize_entry(mut rt: js.Runtime, target: base.NodeId, m: Measured) -> js.Value {
+    let r = new_rect(mut rt, m.rect, CLS_DOM_RECT_READ_ONLY)
+    let rect = wrap_dom_rect_read_only(mut rt, r)
+    let border = size_list(mut rt, reported(rt.host, m, .BorderBox))
+    let content = size_list(mut rt, reported(rt.host, m, .ContentBox))
+    let device = size_list(mut rt, reported(rt.host, m, .DevicePixelContentBox))
+    let h = add_resize_observer_entry(mut rt, ResizeObserverEntry { target, rect, border, content, device })
+    wrap_resize_observer_entry(mut rt, h)
+}
+priv fn resize_loop_error(mut rt: js.Runtime) {
+    let h = ErrorEvent_new(mut rt, "error", ErrorEventInit { message: "ResizeObserver loop completed with undelivered notifications.", ..ErrorEventInit {} })
+    let _ = dispatch_event(mut rt, WINDOW, h, true)
+}
+pub fn ResizeObserverEntry_target(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.slots.resize_observer_entry.at[this.ix].target }
+pub fn ResizeObserverEntry_content_rect(rt: js.Runtime, this: Handle) -> Handle { Handle { ix: unwrap(rt, rt.host.slots.resize_observer_entry.at[this.ix].rect).ix } }
+pub fn ResizeObserverEntry_border_box_size(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.resize_observer_entry.at[this.ix].border }
+pub fn ResizeObserverEntry_content_box_size(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.resize_observer_entry.at[this.ix].content }
+pub fn ResizeObserverEntry_device_pixel_content_box_size(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.resize_observer_entry.at[this.ix].device }

@@ -1,0 +1,326 @@
+namespace web
+
+priv fn worker_wait(mut p: Page, expected: str) -> bool {
+    p.wait(.Function(base.own(expected)), 500) catch { LoadError { .. } => {
+        for note in p.host.notes { let _ = dbg(note.clone()) }
+        return false
+    } }
+    true
+}
+
+/// Keep the predicate deadline and page settle cutoff aligned: either bound may otherwise stop a slow heap result early.
+priv const WORKER_HEAP_COMPLETION_MS: u64 = 10_000
+
+priv fn worker_heap_wait(mut p: Page, expected: str) -> bool {
+    p.wait(.Function(base.own(expected)), WORKER_HEAP_COMPLETION_MS) catch { LoadError { .. } => {
+        for note in p.host.notes { let _ = dbg(note.clone()) }
+        return false
+    } }
+    !p.host.unsettled
+}
+
+test "dedicated worker isolates globals and transfers a graph with a subview" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var url=URL.createObjectURL(new Blob(['var secret=4; self.onmessage=function(e){var x=e.data;postMessage([x===x.loop,x.v[0]+secret,typeof document,self.name])}'],{type:'text/javascript'})); var w=new Worker(url,{name:'a'}); URL.revokeObjectURL(url); var hit;w.onmessage=function(e){hit=e.data};var b=new ArrayBuffer(8),obj={v:new Uint8Array(b,3,2)};obj.loop=obj;obj.v[0]=10;w.postMessage(obj,[b])")?
+    assert worker_wait(mut p, "hit && hit[0] && hit[1]===14 && hit[2]==='undefined' && hit[3]==='a' && b.byteLength===0 && typeof secret==='undefined'")
+}
+test "shared worker reuses a runtime and connects independent ports" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var url=URL.createObjectURL(new Blob(['var total=0; self.onconnect=function(e){var p=e.ports[0];p.onmessage=function(m){total+=m.data;p.postMessage(total)}}'],{type:'text/javascript'}));var a=new SharedWorker(url), b=new SharedWorker(url), first,second; a.port.onmessage=function(e){first=e.data}; b.port.onmessage=function(e){second=e.data}; a.port.postMessage(2);b.port.postMessage(3)")?
+    assert worker_wait(mut p, "first===2 && second===5")
+}
+
+test "classic worker imports and module worker entry run without the window global" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var a=new Worker('data:text/javascript,importScripts(%22data:text/javascript,var%2520answer=6%22);postMessage(answer);close()');var b=new Worker('data:text/javascript,postMessage(typeof%20window)',{type:'module'});var m,n;a.onmessage=function(e){m=e.data};b.onmessage=function(e){n=e.data}")?
+    assert worker_wait(mut p, "m===6 && n==='undefined'")
+}
+
+test "module workers link imported bindings and have their own time origin" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var url=URL.createObjectURL(new Blob([\"import { x } from 'data:text/javascript,export%20const%20x=6';postMessage([x,performance.timeOrigin])\"],{type:'text/javascript'})); var w=new Worker(url,{type:'module'}), report; w.onmessage=function(e){report=e.data}")?
+    assert worker_wait(mut p, "report && report[0]===6 && report[1]>=performance.timeOrigin")
+}
+
+test "classic and module workers have 128 MiB headroom" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false, settle_ms: WORKER_HEAP_COMPLETION_MS })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var source=URL.createObjectURL(new Blob([\"var keep=[];for(var i=0;i<128;i++)keep.push(new Array(16384).fill(i));postMessage('ok')\"],{type:'text/javascript'})),classicResult,moduleResult;{const worker=new Worker(source);worker.onmessage=e=>classicResult=e.data;worker.onerror=e=>classicResult=e.message}{const worker=new Worker(source,{type:'module'});worker.onmessage=e=>moduleResult=e.data;worker.onerror=e=>moduleResult=e.message}")?
+    assert worker_heap_wait(mut p, "classicResult!==undefined && moduleResult!==undefined")
+    assert p.evaluate("classicResult==='ok'")? == "true"
+    assert p.evaluate("moduleResult==='ok'")? == "true"
+}
+
+test "classic worker heap overflow remains bounded" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false, settle_ms: WORKER_HEAP_COMPLETION_MS })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var source=URL.createObjectURL(new Blob([\"var keep=[];for(var i=0;i<1024;i++)keep.push(new Array(16384).fill(i));postMessage('unexpected')\"],{type:'text/javascript'})),result;const worker=new Worker(source);worker.onmessage=e=>result=e.data;worker.onerror=e=>result=e.message")?
+    assert worker_heap_wait(mut p, "result!==undefined")
+    assert p.evaluate("result.includes('heap limit')")? == "true"
+}
+
+test "concurrent worker heaps remain independently bounded" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false, settle_ms: WORKER_HEAP_COMPLETION_MS })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var source=URL.createObjectURL(new Blob([\"var keep=[];for(var i=0;i<128;i++)keep.push(new Array(16384).fill(i));postMessage('ok')\"],{type:'text/javascript'})),results=[];for(const type of ['classic','module','classic','module']){const worker=new Worker(source,{type});worker.onmessage=e=>results.push(e.data);worker.onerror=e=>results.push(e.message)}")?
+    assert worker_heap_wait(mut p, "results.length===4")
+    assert p.evaluate("results.every(x=>x==='ok')")? == "true"
+}
+
+test "retiring workers releases pending mail but preserves messages to the page" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate(r#"var src=URL.createObjectURL(new Blob(["postMessage('kept');close()"],{type:'text/javascript'}));
+        for(let i=0;i<8;i++){let w=new Worker(src);w.postMessage('pending');w.terminate()}"#)?
+    assert p.host.platform.mail.len() == 0
+    assert p.host.platform.mail_bytes == 0
+    let _ = p.evaluate("var delivered='',live=new Worker(src);live.onmessage=e=>delivered=e.data")?
+    assert worker_wait(mut p, "delivered==='kept'")
+    assert p.host.platform.mail.len() == 0
+    assert p.host.platform.mail_bytes == 0
+}
+
+test "stopped worker heaps are reclaimed before sequential replacements" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var source=URL.createObjectURL(new Blob([\"postMessage('ready')\"],{type:'text/javascript'})),round=0;function next(){const worker=new Worker(source);worker.onmessage=()=>{worker.terminate();setTimeout(()=>{round++;if(round<8)next()},0)}}next()")?
+    assert worker_wait(mut p, "round===8")
+    let stopped: u32 = 0
+    let gone: u32 = 0
+    for w in p.host.platform.workers {
+        if w.stopped {
+            stopped += 1
+            if w.doc < p.host.documents() && p.host.parked[w.doc].view.gone { gone += 1 }
+        }
+    }
+    assert stopped == 8 && gone == stopped
+}
+
+test "broadcast channel crosses a worker heap without exposing sender objects" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var b=new BroadcastChannel('t'), hit; b.onmessage=function(e){hit=e.data};var u=URL.createObjectURL(new Blob([\"var c=new BroadcastChannel('t');c.onmessage=function(e){c.postMessage(e.data.n+1)};postMessage('ready')\"],{type:'text/javascript'})); var w=new Worker(u); w.onmessage=function(){b.postMessage({n:5})}")?
+    assert worker_wait(mut p, "hit===6")
+}
+
+test "worker clone backreferences and non-JSON values survive a round trip" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var w=new Worker('data:text/javascript,onmessage=e=>postMessage(e.data)'),a=new Map(),hit; a.set(a,7n);w.onmessage=e=>{hit=e.data};w.postMessage([a,new Number(8),/xyz/gi,new Blob(['one']),new TypeError('no')])")?
+    assert worker_wait(mut p, "hit && hit[0].get(hit[0])===7n && hit[1].valueOf()===8 && hit[2].test('XYZ') && hit[3].size===3 && hit[4].message==='no'")
+}
+test "denied worker URLs and mismatched shared options report asynchronously" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var n=0,w=new Worker('https://b.test/hello');w.onerror=function(){n++};var u=URL.createObjectURL(new Blob(['onconnect=function(){}']));var a=new SharedWorker(u),b=new SharedWorker(u,{type:'module'});b.onerror=function(){n++}")?
+    assert worker_wait(mut p, "n===2")
+}
+
+test "port transferred to a worker keeps identity and talks to its old peer" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var ch=new MessageChannel(),result=0;var w=new Worker('data:text/javascript,onmessage=e=>{let p=e.data.port;if(p===e.ports[0])p.onmessage=m=>p.postMessage(m.data+1)}');ch.port1.onmessage=e=>result=e.data;w.postMessage({port:ch.port2},[ch.port2]);ch.port1.postMessage(40)")?
+    assert worker_wait(mut p, "result===41")
+}
+
+test "a worker can reply on a port transferred alongside a stream" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        var answer, channel = new MessageChannel();
+        channel.port1.onmessage = e => answer = e.data;
+        var worker = new Worker(URL.createObjectURL(new Blob([
+          'onmessage=e=>e.data.getReader().read().then(v=>e.ports[0].postMessage(v.value))'
+        ])));
+        var stream = new ReadableStream({start(c){c.enqueue(7); c.close()}});
+        worker.postMessage(stream, [stream, channel.port2]);
+        """)?
+    p.wait(.Function("answer===7"),1000)?
+    assert p.evaluate("stream.locked")? == "true"
+}
+
+test "debugger can hold a worker entry point without blocking its parent" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<body>","https://a.test/p")
+    p.host.platform.pause_workers = true
+    let _ = p.evaluate("var hit=0,w=new Worker('data:text/javascript,onmessage=e=>postMessage(e.data*2)'); w.onmessage=e=>hit=e.data; w.postMessage(3)")?
+    let targets = p.host.worker_targets()
+    assert targets.len()==1 && targets[0].paused
+    let serial = targets[0].serial
+    assert p.host.worker_document(serial) == .Some(targets[0].doc)
+    assert p.evaluate("hit")? == "0"
+    assert p.host.resume_worker(serial)
+    assert worker_wait(mut p,"hit===6")
+    let _ = p.set_content("<body>","https://a.test/b")
+    let _ = p.evaluate("new Worker('data:text/javascript,void%200');true")?
+    assert !p.host.resume_worker(serial)
+    let more = p.host.worker_targets()
+    assert more.len()==1 && more[0].serial!=serial
+    assert p.host.stop_worker(more[0].serial)
+    assert p.host.worker_targets().is_empty()
+}
+
+test "worker clones geometry references, resizable buffers and absent error messages" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>hi","https://a.test/p")
+    let _ = p.evaluate("var url=URL.createObjectURL(new Blob(['onmessage=e=>postMessage(e.data)'],{type:'text/javascript'})),w=new Worker(url),hit; w.onmessage=e=>{hit=e.data;hit[2].resize(10)};var q=new DOMQuad({x:4}),b=new ArrayBuffer(4,{maxByteLength:12});w.postMessage([q,q.p1,b,new Uint8Array(b),new Error(),new DOMMatrix([2,0,0,1,1,1])])")?
+    assert worker_wait(mut p,"hit && hit[0].p1===hit[1] && hit[1].x===4 && hit[2].maxByteLength===12 && hit[3].length===10 && !Object.hasOwn(hit[4],'message') && hit[5].a===2")
+}
+
+test "worker UA hints match the window without exposing XHR document attributes" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>hi","https://a.test/p")
+    let _ = p.evaluate("var url=URL.createObjectURL(new Blob([\"navigator.userAgentData.getHighEntropyValues(['fullVersionList']).then(x=>postMessage([x.fullVersionList[0].brand,'responseXML' in XMLHttpRequest.prototype]))\"],{type:'text/javascript'})),w=new Worker(url),hit; w.onmessage=e=>hit=e.data")?
+    assert worker_wait(mut p,"hit && hit[0]===navigator.userAgentData.brands[0].brand && !hit[1] && !navigator.windowControlsOverlay.visible && navigator.windowControlsOverlay.getTitlebarAreaRect().width===0")
+}
+
+test "worker receives FileList and ImageData graph references and transferred offscreen surfaces" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<input type=file>", "https://a.test/p")
+    let _ = p.evaluate("var url=URL.createObjectURL(new Blob(['onmessage=e=>postMessage(e.data,[e.data[3]])'],{type:'text/javascript'})),w=new Worker(url),hit; w.onmessage=e=>hit=e.data;var d=new ImageData(2,1),c=new OffscreenCanvas(2,3);d.data[0]=42;w.postMessage([d,d.data,document.querySelector('input').files,c],[c])")?
+    assert worker_wait(mut p,"hit && hit[0].data===hit[1] && hit[1][0]===42 && hit[2] instanceof FileList && hit[2].length===0 && hit[3].height===3 && c.height===0")
+}
+
+test "postMessage transfers a channel to a sandboxed frame with event.ports identity and reply" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<iframe sandbox=allow-scripts srcdoc='<script>onmessage=e=>e.ports[0].postMessage([e.data.port===e.ports[0], e.data.buf.byteLength, e.origin])</script>'></iframe>","https://first.test/p")
+    let _ = p.evaluate("var ch=new MessageChannel(),buf=new ArrayBuffer(17),answer;ch.port1.onmessage=e=>answer=e.data;frames[0].postMessage({port:ch.port2,buf},'*',[ch.port2,buf])")?
+    assert worker_wait(mut p,"answer && answer[0] && answer[1]===17 && answer[2]==='https://first.test' && buf.byteLength===0")
+}
+
+test "frame channel setup supports options and commits transfers only after successful serialization" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<iframe srcdoc='<script>onmessage=e=>e.ports[0].postMessage(e.data)</script>'></iframe>","https://first.test/p")
+    let _ = p.evaluate("var ch=new MessageChannel(),answer,err;ch.port1.onmessage=e=>answer=e.data;try{frames[0].postMessage({x:()=>1},'*',[ch.port2])}catch(e){err=e.name}frames[0].postMessage('ready',{targetOrigin:'/',transfer:[ch.port2]})")?
+    assert worker_wait(mut p,"err==='DataCloneError' && answer==='ready'")
+}
+
+test "fragmented blob workers survive immediate revoke and import a second blob with a fragment" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>hi","https://a.test/p")
+    let _ = p.evaluate("""
+       function script(s){return URL.createObjectURL(new Blob([s],{type:'text/javascript'}))}
+       var imported=script("self.answer=42"), url=script("importScripts('"+imported+"#part'); postMessage([answer,location.hash])");
+       var result,w=new Worker(url+'#entry');
+       URL.revokeObjectURL(url);
+       w.onmessage=e=>result=e.data;
+       """)?
+    assert worker_wait(mut p,"result && result[0]===42 && result[1]==='#entry'")
+}
+
+test "classic import parses the entire URL list before executing scripts" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>hi","https://a.test/p")
+    let _ = p.evaluate("""
+       var result,w=new Worker(URL.createObjectURL(new Blob([
+       "try{importScripts('data:text/javascript,self.changed=1','http://[')}catch(e){postMessage([e.name,typeof self.changed])}"
+       ],{type:'text/javascript'})));
+       w.onmessage=e=>result=e.data;
+       """)?
+    assert worker_wait(mut p,"result && result[0]==='SyntaxError' && result[1]==='undefined'")
+}
+
+test "srcdoc worker URLs use inherited origins, never a base URL or opaque sibling" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<script>var hit;onmessage=e=>hit=e.data</script><iframe srcdoc='<base href=https://other.test/><script>var u=URL.createObjectURL(new Blob([\"postMessage(42)\"],{type:\"text/javascript\"}));var w=new Worker(u);w.onmessage=e=>parent.postMessage([u,e.data],\"*\")</script>'></iframe>","https://first.test/p")
+    assert worker_wait(mut p,"hit && hit[0].startsWith('blob:https://first.test/') && hit[1]===42")
+}
+
+test "opaque blob creator identity is not shared with a different opaque frame" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<iframe sandbox=allow-scripts srcdoc='<script>onmessage=e=>parent.postMessage(URL.createObjectURL(new Blob([\"postMessage(42)\"],{type:\"text/javascript\"})),\"*\")</script>'></iframe><iframe sandbox=allow-scripts srcdoc='<script>onmessage=e=>{let w=new Worker(e.data);w.onerror=()=>parent.postMessage(\"blocked\",\"*\");w.onmessage=()=>parent.postMessage(\"bad\",\"*\")}</script>'></iframe>","https://first.test/p")
+    let _ = p.evaluate("var result;onmessage=e=>{if(e.source===frames[0])frames[1].postMessage(e.data,'*');else result=e.data};frames[0].postMessage(1,'*')")?
+    assert worker_wait(mut p,"result==='blocked'")
+}
+
+test "classic data workers need no MIME and cannot reuse the parent origin" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://first.test/")
+    let _ = p.evaluate("var a=new Worker('data:,postMessage(self.origin)'),b=new SharedWorker('data:,onconnect=e=>e.ports[0].postMessage(self.origin)'),first,second;a.onmessage=e=>first=e.data;b.port.onmessage=e=>second=e.data")?
+    assert worker_wait(mut p,"first==='null' && second==='null'")
+}
+
+test "errors that a worker does not handle reach its Worker object" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>hi","https://a.test/p")
+    let _ = p.evaluate("""
+        var log = [], make = s => {
+            const w = new Worker(URL.createObjectURL(new Blob([s], {type: 'text/javascript'})));
+            w.onerror = e => { e.preventDefault(); log.push([e.constructor.name, e.message, e.lineno, e.colno > 0, e.filename.startsWith('blob:'), e.error].join()) };
+            w.onmessage = e => log.push(e.data);
+            return w;
+        };
+        make("onmessage = () => postMessage('alive');\\nthrow new TypeError('top')").postMessage(1)
+        """)?
+    assert worker_wait(mut p,"log.length===2")
+    assert p.evaluate("log.join('|')==='ErrorEvent,Uncaught TypeError: top,2,true,true,|alive'")? == "true"
+    let _ = p.evaluate("log = []; make(\"setTimeout(() => {\\n null.x }, 0)\")")?
+    assert worker_wait(mut p,"log.length===1")
+    assert p.evaluate("log[0].startsWith('ErrorEvent,Uncaught TypeError: ') && log[0].endsWith(',2,true,true,')")? == "true"
+    let _ = p.evaluate("log = []; make(\"onmessage = () => { throw new Error('later') }\").postMessage(1)")?
+    assert worker_wait(mut p,"log.length===1")
+    assert p.evaluate("log[0].startsWith('ErrorEvent,Uncaught Error: later,1,')")? == "true"
+}
+
+test "an error handled inside a worker stays there" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>hi","https://a.test/p")
+    let _ = p.evaluate("var log=[],w=new Worker(URL.createObjectURL(new Blob([\"onerror=(m,f,l)=>{postMessage(m+' '+l);setTimeout(()=>postMessage('done'),20);return true};throw new Error('z')\"],{type:'text/javascript'})));w.onerror=e=>log.push('escaped');w.onmessage=e=>log.push(e.data)")?
+    assert worker_wait(mut p,"log.includes('done')")
+    assert p.evaluate("log.join('|')==='Uncaught Error: z 1|done'")? == "true"
+}
+
+test "a module worker that could not be loaded is over, one whose code throws is not" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>hi","https://a.test/p")
+    let _ = p.evaluate("""
+        var log = [], make = s => {
+            const w = new Worker(URL.createObjectURL(new Blob([s], {type: 'text/javascript'})), {type: 'module'});
+            w.onerror = e => { e.preventDefault(); log.push('error ' + e.message) };
+            w.onmessage = e => log.push(e.data);
+            w.postMessage(1);
+        };
+        make("import 'data:text/javascript,let let =';onmessage = () => postMessage('ran')")
+        """)?
+    assert worker_wait(mut p,"log.length===1")
+    assert p.host.running_workers().is_empty()
+    let _ = p.evaluate("log = []; make(\"import 'https://a.test/missing.js';onmessage = () => postMessage('ran')\")")?
+    assert worker_wait(mut p,"log.length===1")
+    assert p.host.running_workers().is_empty()
+    let _ = p.evaluate("log = []; make(\"onmessage = () => postMessage('ran');throw new Error('top')\")")?
+    assert worker_wait(mut p,"log.length===2")
+    assert p.evaluate("log.join('|')")? == "\"error Uncaught Error: top|ran\""
+    assert p.host.running_workers().len() == 1
+}

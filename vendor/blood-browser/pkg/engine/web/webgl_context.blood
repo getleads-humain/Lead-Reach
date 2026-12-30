@@ -1,0 +1,248 @@
+/// A WebGL canvas reuses the ordinary canvas's lifetime, resize path and
+/// presentation surface. The backing wrapper is private, not a second API.
+namespace web
+
+priv const GL_CLASS: u8 = 60
+priv const GL_OBJECT: u8 = 61
+priv const GL_EXTENSION: u8 = 62
+priv const GL_TYPES: [str;17] = [
+    "WebGLObject","WebGLBuffer","WebGLShader","WebGLProgram","WebGLUniformLocation",
+    "WebGLVertexArrayObject","WebGLTexture","WebGLFramebuffer","WebGLRenderbuffer",
+    "WebGLRenderingContext","WebGL2RenderingContext","WebGLActiveInfo","WebGLShaderPrecisionFormat",
+    "WebGLQuery","WebGLSampler","WebGLSync","WebGLTransformFeedback"
+]
+priv struct GLDrawing {
+    wrapper: js.Value
+    state: webgl.Context
+    objects: Map<u64,js.Value> = Map.new()
+}
+priv fn trace_gl(g: GLDrawing, mut m: Trace) {
+    m.value(g.wrapper)
+    for k in g.objects.keys_view() {
+        if g.objects.lookup(k) is .Some(v) { m.value(v) }
+    }
+}
+priv fn gl_existing(c: Drawing, gl: bool, two: bool) -> js.Value {
+    if !gl || c.gl.is_empty() || c.gl[0].state.settings.two != two { return js.NULL }
+    c.gl[0].wrapper
+}
+priv fn gl_option(mut rt: js.Runtime, o: js.Value, key: str, def: bool) -> bool fails { js.Throw } {
+    if !o.is_object() { return def }
+    let v = rt.get_str(o,key)?
+    if v.is_undefined() { def } else { rt.truthy(v) }
+}
+priv fn gl_attributes(mut rt: js.Runtime, gl: bool, two: bool, o: js.Value) -> webgl.Attributes fails { js.Throw } {
+    if !gl { return webgl.Attributes {} }
+    webgl.Attributes {
+        two, alpha:gl_option(mut rt,o,"alpha",true)?,depth:gl_option(mut rt,o,"depth",true)?,
+        stencil:gl_option(mut rt,o,"stencil",false)?,premultiplied:gl_option(mut rt,o,"premultipliedAlpha",true)?,
+        preserve:gl_option(mut rt,o,"preserveDrawingBuffer",false)?
+    }
+}
+priv fn gl_set(mut rt: js.Runtime, o: js.Value, name: str, v: js.Value) {
+    let k = rt.key(name)
+    rt.define(o,k,v)
+}
+priv fn gl_report(mut rt: js.Runtime, settings: webgl.Attributes) -> js.Value {
+    let v = rt.new_object()
+    gl_set(mut rt,v,"alpha",js.Value.bool(settings.alpha))
+    gl_set(mut rt,v,"depth",js.Value.bool(settings.depth))
+    gl_set(mut rt,v,"stencil",js.Value.bool(settings.stencil))
+    gl_set(mut rt,v,"premultipliedAlpha",js.Value.bool(settings.premultiplied))
+    gl_set(mut rt,v,"preserveDrawingBuffer",js.Value.bool(settings.preserve))
+    for k in ["antialias","desynchronized","failIfMajorPerformanceCaveat","xrCompatible"] { gl_set(mut rt,v,k,js.FALSE) }
+    let pref = rt.str("default")
+    gl_set(mut rt,v,"powerPreference",pref)
+    v
+}
+
+/// Some callers feature-test the constructor or consult enum constants
+/// before acquiring a canvas. Only install lazy global property hooks here;
+/// no GL classes, state, surfaces or compiler until actually requested.
+priv fn gl_names(mut rt: js.Runtime) {
+    let m = rt.add_mod(js.NativeMod { f:gl_dispatch })
+    rt.host.bindings.singletons.insert(64999,js.Value.int(m.to_i32()))
+    for id in 9u32..11 {
+        let name = GL_TYPES[id]
+        let key = rt.key(name)
+        let get = rt.new_native(m,1100+id,"get $name",0)
+        let set = rt.new_native(m,1200+id,"set $name",1)
+        let _ = rt.ordinary_define(rt.global().ix(),key,js.Desc.accessor(get,set,js.CONFIGURABLE))
+    }
+}
+priv fn gl_module(mut rt: js.Runtime) -> u32 {
+    if rt.host.bindings.singletons.lookup(64999) is .Some(m) { return m.ix() }
+    let mod_id = rt.add_mod(js.NativeMod { f:gl_dispatch })
+    rt.host.bindings.singletons.insert(64999,js.Value.int(mod_id.to_i32()))
+    mod_id
+}
+priv fn gl_dispatch(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base,argc }
+    rt.ret = gl_native(mut rt,id,a) catch { js.Throw { v } => return rt.threw(v) }
+    true
+}
+priv fn gl_prototype(mut rt: js.Runtime, id: u32) -> js.Value {
+    sync_world(mut rt)
+    let key: u16 = 65000+id.to_u16()
+    if rt.host.bindings.singletons.lookup(key) is .Some(proto) { return proto }
+    let name = GL_TYPES[id]
+    let m = gl_module(mut rt)
+    let parent = if id > 0 && id < 9 && id != webgl.LOCATION { gl_prototype(mut rt,0) } else { rt.proto(js.P_OBJECT) }
+    let p = rt.new_object_with(parent,js.CLASS_OBJECT,0)
+    rt.set_tag(p,name)
+    let ctor = rt.new_ctor(m,1000,name,0,p)
+    let _ = rt.root(ctor)
+    if id < 9 || id > 10 { rt.define_global(name,ctor) }
+    else { rt.host.bindings.singletons.insert(65100+id.to_u16(),ctor) }
+    rt.host.bindings.singletons.insert(key,p)
+    if id == 9 || id == 10 {
+        for j in 0..GL_CONSTANT_NAMES.len() {
+            if id == 9 && j >= GL1_CONSTANTS { break }
+            let k = rt.key(GL_CONSTANT_NAMES[j])
+            let v = js.Value.uint(GL_CONSTANT_VALUES[j].to_u64())
+            rt.define_flags(p,k,v,js.ENUMERABLE)
+            rt.define_flags(ctor,k,v,js.ENUMERABLE)
+        }
+        for j in 0..GL_METHOD_NAMES.len() {
+            if id == 9 && j >= GL1_METHODS { break }
+            let f = rt.new_native(m,j.to_u32(),GL_METHOD_NAMES[j],GL_METHOD_VALUES[j])
+            gl_set(mut rt,p,GL_METHOD_NAMES[j],f)
+        }
+        rt.install(p,m,[
+            js.Def { name:"drawingBufferWidth",id:1001,kind:.Getter }
+            js.Def { name:"drawingBufferHeight",id:1002,kind:.Getter }
+            js.Def { name:"canvas",id:1003,kind:.Getter }
+        ])
+        let srgb = rt.str("srgb")
+        gl_set(mut rt,p,"drawingBufferColorSpace",srgb)
+        gl_set(mut rt,p,"unpackColorSpace",srgb)
+        gl_set(mut rt,p,"drawingBufferFormat",js.Value.int(32856))
+    }
+    p
+}
+priv fn gl_context(mut rt: js.Runtime, backing: js.Value, owner: js.Value, attrs: webgl.Attributes) -> js.Value {
+    let proto = gl_prototype(mut rt,if attrs.two { 10 } else { 9 })
+    let wrapper = rt.new_object_with(proto,GL_CLASS,4)
+    rt.set_hidden(wrapper,0,backing)
+    rt.set_hidden(wrapper,1,owner)
+    rt.set_hidden(wrapper,2,js.Value.int(0))
+    let r = unwrap(rt,backing)
+    edit_cv(mut rt.host.slots,r) { mut c =>
+        c.gl.push(GLDrawing { wrapper,state:webgl.Context.new(attrs,c.surface.w,c.surface.h) })
+    }
+    wrapper
+}
+priv fn gl_apply(mut c: Drawing, name: str, args: webgl.Args, deadline: u64, pool: Option<webgl.Pool>) -> webgl.Reply {
+    c.gl[0].state.deadline_ns = deadline
+    let result = if pool is .Some(p) { webgl.execute_with_pool(mut c.gl[0].state,name,args,p) }
+        else { webgl.execute(mut c.gl[0].state,name,args) }
+    if c.gl[0].state.dirty() {
+        let state: view webgl.Context = c.gl[0].state
+        c.surface.edit_pixels() { mut px => state.present(mut px) }
+        c.gl[0].state.presented()
+    }
+    move result
+}
+priv fn gl_run(mut rt: js.Runtime, r: Ref, name: str, args: webgl.Args) -> webgl.Reply {
+    let result = if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
+        gl_apply(mut rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx,name,args,rt.deadline_ns,rt.host.gl_pool)
+    } else {
+        gl_apply(mut rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx,name,args,rt.deadline_ns,rt.host.gl_pool)
+    }
+    if gl_of(rt,r).state.draw_cut_off && !gl_of(rt,r).state.warned_draw_cut_off {
+        let limit = if gl_of(rt,r).state.generous_draw_limit { "1.2 s" } else { "350 ms" }
+        let text = "WebGL draw was cut off by the $limit renderer safety limit; partial output may be visible"
+        // Report through both the browser console and the inspector. This is not
+        // a JS call, so page code cannot intercept or suppress the warning.
+        console_line(mut rt,"warn",text)
+        if rt.host.tools.on && rt.host.tools.events.len() < 10_000 {
+            let value = rt.str(text)
+            let args: Vec<js.Root> = [rt.root(value)]
+            let stack = stack_here(mut rt)
+            let doc = rt.host.at
+            let world = world_key(rt)
+            let at = rt.host.io.now_ms()
+            rt.host.tools.events.push(.Console { doc, world, kind:"warn", args, stack, at })
+        }
+        edit_cv(mut rt.host.slots,r) { mut c => c.gl[0].state.warned_draw_cut_off = true }
+    }
+    result
+}
+priv fn gl_key(kind: u32, id: u32) -> u64 { (kind.to_u64()<<32) | id.to_u64() }
+priv fn gl_remember(mut rt: js.Runtime, r: Ref, key: u64, v: js.Value) {
+    edit_cv(mut rt.host.slots,r) { mut c => c.gl[0].objects.insert(key,v) }
+}
+priv fn gl_result(mut rt: js.Runtime, r: Ref, context: js.Value, a: js.Args, result: webgl.Reply) -> js.Value fails { js.Throw } {
+    match result {
+        .Null => return js.NULL
+        .Void => return js.UNDEFINED
+        .Bool(v) => return js.Value.bool(v)
+        .UInt(v) => return js.Value.uint(v.to_u64())
+        .Int(v) => return js.Value.int(v)
+        .Float(v) => return js.Value.num(v.to_f64())
+        .Text(v) => return rt.str(v)
+        .New(kind,id) => {
+            let proto = gl_prototype(mut rt,kind)
+            let v = rt.new_object_with(proto,GL_OBJECT,8)
+            rt.set_hidden(v,5,rt.hidden(context,2))
+            rt.set_hidden(v,0,context)
+            rt.set_hidden(v,1,js.Value.int(kind.to_i32()))
+            rt.set_hidden(v,2,js.Value.int(id.to_i32()))
+            if kind == webgl.LOCATION {
+                let parent = rt.arg(a,0)
+                rt.set_hidden(v,3,parent)
+                rt.set_hidden(v,7,rt.hidden(parent,7))
+            } else { gl_remember(mut rt,r,gl_key(kind,id),v) }
+            return v
+        }
+        .Bound(kind,id) => return gl_of(rt,r).objects.lookup(gl_key(kind,id)) ?? js.NULL
+        .Info(name,kind,count) => {
+            let proto = gl_prototype(mut rt,11)
+            let obj = rt.new_object_with(proto,js.CLASS_OBJECT,0)
+            let text = rt.str(name)
+            gl_set(mut rt,obj,"name",text)
+            gl_set(mut rt,obj,"type",js.Value.int(kind.to_i32()))
+            gl_set(mut rt,obj,"size",js.Value.int(count.to_i32()))
+            return obj
+        }
+        .Shaders(vs,fs) => {
+            let objects: Vec<js.Value> = []
+            for id in [vs,fs] {
+                if id != 0 && gl_of(rt,r).objects.lookup(gl_key(webgl.SHADER,id)) is .Some(v) { objects.push(v) }
+            }
+            return rt.new_array(objects)
+        }
+        .Copy(bytes,off) => {
+            let v = rt.arg(a,2)
+            if js.gl_write_view(rt,v) && js.platform_span(rt,v) is .Some(s) && off+bytes.len() <= s.2 {
+                let _ = std.slice.copy_bytes(mut rt.buffers[s.0][s.1+off..s.1+off+bytes.len()],bytes)
+            }
+            return js.UNDEFINED
+        }
+        .Bytes(bytes) => {
+            let v = rt.arg(a,6)
+            if js.platform_span(rt,v) is .Some(s) && bytes.len() <= s.2 {
+                let _ = std.slice.copy_bytes(mut rt.buffers[s.0][s.1..s.1+bytes.len()],bytes)
+            }
+            return js.UNDEFINED
+        }
+        .Formats => return js.gl_uints(mut rt,[])?
+        .Indices(v) => return js.gl_uints(mut rt,v)?
+        .List(v,flags) => {
+            let out: Vec<js.Value> = []
+            for item in v {
+                out.push(if flags { js.Value.bool(item != 0) } else { js.Value.int(item) })
+            }
+            return rt.new_array(out)
+        }
+        .Ints(v) => return js.gl_array(mut rt,v,[])?
+        .Floats(v) => return js.gl_array(mut rt,[],v)?
+        .Truths(v) => {
+            let out: Vec<js.Value> = []
+            for item in v { out.push(js.Value.bool(item)) }
+            return rt.new_array(out)
+        }
+        .Flags(v) => return rt.new_array([js.Value.bool(v[0]),js.Value.bool(v[1]),js.Value.bool(v[2]),js.Value.bool(v[3])])
+    }
+}
+

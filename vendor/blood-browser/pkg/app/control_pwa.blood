@@ -1,0 +1,144 @@
+/// Installed web apps live only in the launching browser's default
+/// context. Installation uses the same restricted I/O as the page, in
+/// a short-lived process with no scripts, file access or inherited jar.
+namespace app
+
+priv struct WebApp { id:str, start:str, scope:str, standalone:bool }
+priv struct InstallJob { peer:u64, call:i64, id:str, url:str }
+
+priv fn app_url(url:str) -> bool {
+    let u = std.url.parse(url) ?? return false
+    u.host != "" && u.username() == "" && u.password() == "" &&
+        (u.scheme == "https" || u.scheme == "http" && is_loopback_name(u.host))
+}
+
+priv fn app_in_scope(url:str,scope:str) -> bool {
+    let u = std.url.parse(url) ?? return false
+    let s = std.url.parse(scope) ?? return false
+    app_url(url) && u.origin() == s.origin() && u.path.starts_with(s.path)
+}
+
+priv fn install_start(mut f:Front,peer:u64,call:i64,params:std.json.Value) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { CdpError } {
+    let id = j_str(params,"manifestId")
+    let url = j_str(params,"installUrlOrBundleUrl")
+    if url == "" { url = id.clone() }
+    if !app_url(id) || !app_url(url) || origin_of(id) != origin_of(url) { fail cdp_params("Need secure same-origin application URLs") }
+    if f.installed.len() >= 128 || f.targets.any({ x => x.install.is_some() }) { fail cdp_fail("Application installer busy or full") }
+    let job = InstallJob {peer,call,id:id.clone(),url:url.clone()}
+    let t = f.targets.len()
+    let installer = Target {id:hex_id(),tab:hex_id(),ctx:"",live:false,install:.Some(move job),rx:std.bytes.Bytes.new(),tx:std.bytes.Bytes.new()}
+    if f.free_targets.len() > 256 {
+        t = (f.free_targets.remove(0) ?? t.to_u32()).to_u64()
+        f.targets[t] = move installer
+    } else { f.targets.push(move installer) }
+    start_page(mut f,t) catch {
+        std.os.Errno { .. } => {
+            f.targets[t].install = .None
+            f.free_targets.push(t.to_u32())
+            fail cdp_fail("Could not start the installer")
+        }
+    }
+    let config = f.cfg.page.clone()
+    config.files = false
+    control(mut f,t,"{\"op\":\"install\",\"url\":${q(url)},\"id\":${q(id)},\"config\":${std.json.encode<CdpPageConfig>(config)}}")
+}
+
+priv fn install_finish(mut f:Front,t:u64,body:[u8]) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    let job = std.mem.replace(mut f.targets[t].install,.None) ?? return
+    stop_page(mut f,t)
+    f.free_targets.push(t.to_u32())
+    if (try std.json.decode_value_bytes(body,8)) is .Ok(v) {
+        let start = j_str(v,"start")
+        let scope = j_str(v,"scope")
+        if app_in_scope(start,scope) && origin_of(job.url) == origin_of(start) {
+            f.installed.retain { a => a.id != job.id }
+            f.installed.push(WebApp {id:job.id.clone(),start,scope,standalone:j_bool(v,"standalone",false)})
+            reply(mut f,job.peer,job.call,"",.Ok("{}"))
+            return
+        }
+    }
+    reply(mut f,job.peer,job.call,"",.Err(cdp_fail("Could not fetch a valid matching web app manifest")))
+}
+
+priv fn app_command(mut f:Front,method:str,params:std.json.Value) -> str needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { CdpError } {
+    let id = j_str(params,"manifestId")
+    let i = f.installed.find_index({ a => a.id == id }) ?? fail cdp_fail("No installed application with that manifest ID")
+    match method {
+        "PWA.uninstall" => { let _ = try f.installed.remove(i); "{}" }
+        "PWA.getOsAppState" => "{\"badgeCount\":0,\"fileHandlers\":[]}"
+        "PWA.changeAppUserSettings" => {
+            let mode = j_str(params,"displayMode")
+            if !(mode is "standalone" | "browser") { fail cdp_params("Unsupported display mode") }
+            f.installed[i].standalone = mode == "standalone"
+            "{}"
+        }
+        "PWA.launch" => {
+            let url = j_str(params,"url")
+            if url == "" { url = f.installed[i].start.clone() }
+            if !app_in_scope(url,f.installed[i].scope) { fail cdp_params("Launch URL outside application scope") }
+            let ctx = f.contexts[0].id.clone()
+            let standalone = f.installed[i].standalone
+            let t = start_target(mut f,ctx,url,"",AddonStart {},"",standalone) ?? fail cdp_fail("Could not start application")
+            "{\"targetId\":\"${f.targets[t].tab}\"}"
+        }
+        _ => fail cdp_fail("Unsupported application command")
+    }
+}
+
+priv fn app_resource(mut io:net.Handle,url:str) -> Option<str> {
+    let _ = io.start(net.Request {url:base.own(url),mode:.SameOrigin,referrer:base.own(url),redirect:.Error,credentials:.Omit,timeout_ms:5000})
+    let end = std.perf.now_ns()+5_000_000_000
+    let ok = false
+    loop {
+        let now = std.perf.now_ns()
+        if now >= end { return .None }
+        let event = io.next(end-now) ?? return .None
+        match move event {
+            .Head {head,..} => ok = head.status >= 200 && head.status < 300 && !head.opaque
+            .Done {bytes,..} => {
+                if !ok || bytes.len()>1048576 { return .None }
+                return .Some(std.text.from_utf8_lossy(bytes))
+            }
+            .Failed {..} => return .None
+            _ => {}
+        }
+    }
+}
+
+priv fn app_manifest(url:str,manifest:str,expected:str,body:str) -> Option<str> {
+    let v = std.json.Value.parse(body) ?? return .None
+    if j_str(v,"name") == "" && j_str(v,"short_name") == "" { return .None }
+    let start = if j_str(v,"start_url") == "" { std.url.parse(url) ?? return .None }
+        else { std.url.resolve(manifest,j_str(v,"start_url")) ?? return .None }
+    if !app_url(start.text) || start.origin() != origin_of(url) { return .None }
+    let id = if j_str(v,"id") == "" { start.text.clone() } else {
+        let u = std.url.resolve("${start.origin()}/",j_str(v,"id")) ?? return .None
+        u.text.clone()
+    }
+    if id[..(id.find("#") ?? id.len())] != expected { return .None }
+    let scope = if j_str(v,"scope") == "" { std.url.resolve(start.text,".") ?? return .None }
+        else { std.url.resolve(manifest,j_str(v,"scope")) ?? return .None }
+    if !app_in_scope(start.text,scope.text) { return .None }
+    let standalone = j_str(v,"display") == "standalone"
+    .Some("{\"start\":${q(start.text)},\"scope\":${q(scope.text)},\"standalone\":$standalone}")
+}
+
+priv fn app_install(mut io:net.Handle,open:std.json.Value) -> Option<str> {
+    let url = j_str(open,"url")
+    let html = app_resource(mut io,url) ?? return .None
+    let link = web.manifest_link(html,url) ?? return .None
+    if !app_url(link) || origin_of(link) != origin_of(url) { return .None }
+    let body = app_resource(mut io,link) ?? return .None
+    app_manifest(url,link,j_str(open,"id"),body)
+}
+
+test "application ID is based at the start origin and launch stays in scope" {
+    let a = "https://a.test/p/index.html"
+    let m = "https://a.test/p/app.json"
+    let json = "{\"id\":\"app\",\"name\":\"A\",\"start_url\":\"index.html\",\"display\":\"standalone\"}"
+    assert app_manifest(a,m,"https://a.test/app",json).is_some()
+    assert app_manifest(a,m,"https://a.test/p/app",json).is_none()
+    assert !app_in_scope("https://a.test/p/../q","https://a.test/p/")
+    assert !app_in_scope("https://other.test/p/","https://a.test/p/")
+    assert !app_url("http://a.test/insecure")
+}

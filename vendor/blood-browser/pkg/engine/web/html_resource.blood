@@ -1,0 +1,157 @@
+namespace web
+
+pub fn Image_new(mut d: dom.Document, width: Option<u32>, height: Option<u32>) -> base.NodeId {
+    let n = d.create_element("img")
+    if width is .Some(w) { d.set_attr(n, base.atom.WIDTH, "$w") }
+    if height is .Some(h) { d.set_attr(n, base.atom.HEIGHT, "$h") }
+    n
+}
+
+pub fn HTMLImageElement_set_src(mut rt: js.Runtime, this: base.NodeId, value: str) {
+    html_attr(mut rt, this, "src", .Some(base.own(value)))
+}
+
+pub fn HTMLImageElement_complete(rt: js.Runtime, this: base.NodeId) -> bool {
+    if undecided_image(rt.host, this) { return source_of(rt.host, this).is_none() }
+    if !rt.host.view.images.contains(this.ix) && nowhere(rt.host, this) { return true }
+    if rt.host.view.images.get_view(this.ix) is .Some(pic) { return !(rt.host.images[pic.ix].state is .Loading) }
+    ha(rt.host.doc, this, "src") == "" && !has_html(rt.host.doc, this, "srcset")
+}
+/// Chrome names a picture once it knows its size, or that there is none. What a `data:` address holds it knows at once.
+pub fn HTMLImageElement_current_src(rt: js.Runtime, this: base.NodeId) -> str {
+    if rt.host.view.images.get_view(this.ix) is .Some(pic) {
+        let x: view ImageSlot = rt.host.images[pic.ix]
+        return if x.state is .Loading && !x.url.starts_with("data:") { "" } else { x.url.clone() }
+    }
+    if !undecided_image(rt.host, this) && nowhere(rt.host, this) && source_of(rt.host, this) is .Some(s) { return s.0.clone() }
+    ""
+}
+
+priv fn html_natural(h: Host, n: base.NodeId, width: bool) -> u32 {
+    let .Some(pic) = h.view.images.get_view(n.ix) else { return 0 }
+    let img = h.images[pic.ix]
+    if !(img.state is .Done) || !(pic.density > 0.0) { return 0 }
+    if img.svg {
+        // HTML exposes a concrete natural size even when an SVG supplies
+        // only an aspect ratio. Fit it inside the default 300 by 150 box.
+        let w = img.w
+        let height = img.h
+        if img.ratio > 0.0 {
+            if w == 0.0 && height == 0.0 { w = std.num.min(300.0f32,150.0f32*img.ratio) }
+            if height == 0.0 { height = w/img.ratio }
+            if w == 0.0 { w = height*img.ratio }
+        }
+        return ((if width { w } else { height }).round()/pic.density).to_u32()
+    }
+    ((if width { img.w } else { img.h }) / pic.density).to_u32()
+}
+/// How wide a picture is by itself, 0 for one that isn't there.
+pub fn picture_width(h: Host, n: base.NodeId) -> u32 { html_natural(h, n, true) }
+pub fn HTMLImageElement_natural_width(rt: js.Runtime, this: base.NodeId) -> u32 { html_natural(rt.host, this, true) }
+pub fn HTMLImageElement_natural_height(rt: js.Runtime, this: base.NodeId) -> u32 { html_natural(rt.host, this, false) }
+priv fn html_dimension(mut h: Host, n: base.NodeId, width: bool) -> u32 {
+    if connected(h.doc, n) {
+        h.ensure_layout()
+        if h.content_box(n) is .Some(r) { return (if width { r.w } else { r.h }).round().to_u32() }
+    }
+    if web.bind.integer(ha(h.doc, n, if width { "width" } else { "height" })) is .Some(x) && x >= 0 { return x.to_u32() }
+    html_natural(h, n, width)
+}
+pub fn HTMLImageElement_width(mut rt: js.Runtime, this: base.NodeId) -> u32 { html_dimension(mut rt.host, this, true) }
+pub fn HTMLImageElement_height(mut rt: js.Runtime, this: base.NodeId) -> u32 { html_dimension(mut rt.host, this, false) }
+pub fn HTMLInputElement_width(mut rt: js.Runtime, this: base.NodeId) -> u32 {
+    if input_type(rt.host.doc, this) == "image" { html_dimension(mut rt.host, this, true) } else { 0 }
+}
+pub fn HTMLInputElement_height(mut rt: js.Runtime, this: base.NodeId) -> u32 {
+    if input_type(rt.host.doc, this) == "image" { html_dimension(mut rt.host, this, false) } else { 0 }
+}
+
+pub fn HTMLEmbedElement_set_src(mut rt: js.Runtime, this: base.NodeId, value: str) { html_attr(mut rt, this, "src", .Some(base.own(value))) }
+pub fn HTMLObjectElement_set_data(mut rt: js.Runtime, this: base.NodeId, value: str) { html_attr(mut rt, this, "data", .Some(base.own(value))) }
+pub fn HTMLObjectElement_set_code_base(mut rt: js.Runtime, this: base.NodeId, value: str) { html_attr(mut rt, this, "codebase", .Some(base.own(value))) }
+pub fn HTMLIFrameElement_set_srcdoc(mut rt: js.Runtime, this: base.NodeId, value: str) { html_attr(mut rt, this, "srcdoc", .Some(base.own(value))) }
+pub fn HTMLScriptElement_set_src(mut rt: js.Runtime, this: base.NodeId, value: str) {
+    html_attr(mut rt, this, "src", .Some(base.own(value)))
+}
+
+pub fn HTMLScriptElement_text(d: dom.Document, this: base.NodeId) -> str {
+    let out = ""
+    let c = d.at(this).first
+    while c.is_some() {
+        if d.at(c).kind is .Text | .CData { out.push(d.at(c).text) }
+        c = d.at(c).next
+    }
+    out
+}
+pub fn HTMLScriptElement_set_text(mut rt: js.Runtime, this: base.NodeId, value: str) {
+    // Use the ordinary child mutation path: an inline classic script can
+    // run synchronously here, before the setter returns.
+    if !rt.host.view.csp.is_empty() { rt.host.html_api.trusted_scripts.insert(this.ix, base.own(value)) }
+    set_text_content(mut rt, this, value)
+}
+pub fn HTMLScriptElement_inner_text(d: dom.Document, this: base.NodeId) -> str { d.text_content(this) }
+pub fn HTMLScriptElement_set_inner_text(mut rt: js.Runtime, this: base.NodeId, value: str) { HTMLScriptElement_set_text(mut rt, this, value) }
+pub fn HTMLScriptElement_text_content(d: dom.Document, this: base.NodeId) -> Option<str> { .Some(d.text_content(this)) }
+pub fn HTMLScriptElement_set_text_content(mut rt: js.Runtime, this: base.NodeId, value: Option<str>) { HTMLScriptElement_set_text(mut rt, this, value ?? "") }
+pub fn HTMLScriptElement_async(d: dom.Document, this: base.NodeId) -> bool {
+    d.at(this).flags & dom.F_FORCE_ASYNC != 0 || has_html(d, this, "async")
+}
+pub fn HTMLScriptElement_set_async(mut rt: js.Runtime, this: base.NodeId, v: bool) {
+    html_flag(mut rt.host.doc, this, dom.F_FORCE_ASYNC, false)
+    html_attr(mut rt, this, "async", if v { .Some("") } else { .None })
+}
+pub fn HTMLScriptElement_supports(t: str) -> bool { t is "classic" | "module" | "importmap" }
+
+pub fn HTMLBaseElement_href(d: dom.Document, this: base.NodeId) -> str {
+    let v: view str = ha(d, this, "href")
+    if url_resolve(d.url,v) is .Some(u) { return u.text.clone() }
+    base.own(v)
+}
+pub fn HTMLAnchorElement_text(d: dom.Document, this: base.NodeId) -> str { d.text_content(this) }
+pub fn HTMLAnchorElement_set_text(mut d: dom.Document, this: base.NodeId, value: str) { html_text(mut d, this, value) }
+pub fn HTMLHyperlinkElementUtils_href(mut rt: js.Runtime, this: base.NodeId) -> str {
+    if !has_html(rt.host.doc, this, "href") { return "" }
+    legacy_href(mut rt,this)
+}
+
+priv fn hyperlink(mut rt: js.Runtime, n: base.NodeId, part: str) -> str {
+    let href = HTMLHyperlinkElementUtils_href(mut rt, n)
+    let .Some(u) = url_read(href,.None) else { return if part == "protocol" { ":" } else { "" } }
+    match part {
+        "origin" => u.origin()
+        "protocol" => "${u.scheme}:"
+        "username" => base.own(u.username())
+        "password" => base.own(u.password())
+        "host" => if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() }
+        "hostname" => u.host.clone()
+        "port" => if u.port is .Some(p) { "$p" } else { "" }
+        "pathname" => u.path.clone()
+        "search" => if u.query is .Some(q) && q != "" { "?$q" } else { "" }
+        _ => if u.fragment is .Some(f) && f != "" { "#$f" } else { "" }
+    }
+}
+
+priv fn set_hyperlink(mut rt: js.Runtime, n: base.NodeId, part: str, v: str) {
+    let href = HTMLHyperlinkElementUtils_href(mut rt, n)
+    let .Some(u) = url_read(href,.None) else { return }
+    if url_edit(u, part, v) is .Some(out) { html_attr(mut rt, n, "href", .Some(out.text.clone())) }
+}
+pub fn HyperlinkElementUtils_origin(mut rt: js.Runtime, this: base.NodeId) -> str { hyperlink(mut rt, this, "origin") }
+pub fn HyperlinkElementUtils_protocol(mut rt: js.Runtime, this: base.NodeId) -> str { hyperlink(mut rt, this, "protocol") }
+pub fn HyperlinkElementUtils_set_protocol(mut rt: js.Runtime, this: base.NodeId, v: str) { set_hyperlink(mut rt, this, "protocol", v) }
+pub fn HyperlinkElementUtils_username(mut rt: js.Runtime, this: base.NodeId) -> str { hyperlink(mut rt, this, "username") }
+pub fn HyperlinkElementUtils_set_username(mut rt: js.Runtime, this: base.NodeId, v: str) { set_hyperlink(mut rt, this, "username", v) }
+pub fn HyperlinkElementUtils_password(mut rt: js.Runtime, this: base.NodeId) -> str { hyperlink(mut rt, this, "password") }
+pub fn HyperlinkElementUtils_set_password(mut rt: js.Runtime, this: base.NodeId, v: str) { set_hyperlink(mut rt, this, "password", v) }
+pub fn HyperlinkElementUtils_host(mut rt: js.Runtime, this: base.NodeId) -> str { hyperlink(mut rt, this, "host") }
+pub fn HyperlinkElementUtils_set_host(mut rt: js.Runtime, this: base.NodeId, v: str) { set_hyperlink(mut rt, this, "host", v) }
+pub fn HyperlinkElementUtils_hostname(mut rt: js.Runtime, this: base.NodeId) -> str { hyperlink(mut rt, this, "hostname") }
+pub fn HyperlinkElementUtils_set_hostname(mut rt: js.Runtime, this: base.NodeId, v: str) { set_hyperlink(mut rt, this, "hostname", v) }
+pub fn HyperlinkElementUtils_port(mut rt: js.Runtime, this: base.NodeId) -> str { hyperlink(mut rt, this, "port") }
+pub fn HyperlinkElementUtils_set_port(mut rt: js.Runtime, this: base.NodeId, v: str) { set_hyperlink(mut rt, this, "port", v) }
+pub fn HyperlinkElementUtils_pathname(mut rt: js.Runtime, this: base.NodeId) -> str { hyperlink(mut rt, this, "pathname") }
+pub fn HyperlinkElementUtils_set_pathname(mut rt: js.Runtime, this: base.NodeId, v: str) { set_hyperlink(mut rt, this, "pathname", v) }
+pub fn HyperlinkElementUtils_search(mut rt: js.Runtime, this: base.NodeId) -> str { hyperlink(mut rt, this, "search") }
+pub fn HyperlinkElementUtils_set_search(mut rt: js.Runtime, this: base.NodeId, v: str) { set_hyperlink(mut rt, this, "search", v) }
+pub fn HyperlinkElementUtils_hash(mut rt: js.Runtime, this: base.NodeId) -> str { hyperlink(mut rt, this, "hash") }
+pub fn HyperlinkElementUtils_set_hash(mut rt: js.Runtime, this: base.NodeId, v: str) { set_hyperlink(mut rt, this, "hash", v) }

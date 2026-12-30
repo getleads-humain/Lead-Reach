@@ -1,0 +1,40 @@
+/// Worker processes are recycled. Store only a small recent slice in the
+/// supervisor, never a path based on a caller-supplied session name. Reuse
+/// the normal Vary (including Cookie), expiry, CORS and revalidation checks.
+namespace net
+
+@derive(std.Json)
+priv struct SavedResponse { meta: Metadata, body: str }
+
+priv const SESSION_LIMIT: u64 = 524288
+
+priv fn snapshot_http(cache: Cache) -> Vec<u8> {
+    let list: Vec<SavedResponse> = []
+    let cost: u64 = 2
+    let cur = cache.tail
+    while cur != NONE && list.len() < 64 {
+        let ci = cur.to_u64()
+        cur = cache.slots[ci].prev
+        let .Some(e) = cache.slots[ci].keep else { continue }
+        if cache.slots[ci].cost > SESSION_LIMIT - cost { continue }
+        if has_header(e.meta.vary, "authorization") && !header_all(e.meta.vary, "authorization").is_empty() { continue }
+        let item = SavedResponse { meta: e.meta.clone(), body: std.enc.base64_str(e.bytes, .Standard) }
+        let size = std.json.encode<SavedResponse>(item).len() + 1
+        if size > SESSION_LIMIT - cost { continue }
+        cost += size
+        list.push(move item)
+    }
+    if list.is_empty() { return [] }
+    list.reverse()
+    std.bytes.of_str(std.json.encode<Vec<SavedResponse>>(list))
+}
+
+priv fn restore_http(mut cache: Cache, text: str) needs { std.sys.Fs } {
+    if text.len() > SESSION_LIMIT { return }
+    let list = std.json.decode<Vec<SavedResponse>>(text) catch { std.json.Bad { .. } => return }
+    for entry in move list {
+        let SavedResponse { meta, body } = move entry
+        let bytes = std.enc.base64_decode_vec(body, .Standard) catch { std.Malformed { .. } => continue }
+        restore_entry(mut cache, CacheKeep { meta: move meta, bytes: move bytes })
+    }
+}

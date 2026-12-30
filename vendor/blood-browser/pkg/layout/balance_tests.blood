@@ -1,0 +1,68 @@
+namespace layout
+
+test "balanced text minimizes unevenness even if the longest line becomes slightly wider" {
+    let p = page()
+    p.s.texts[0].balance = true
+    let s = style(.Block)
+    s.width = px(90.0)
+    let b = add(mut p,0,move s)
+    let _ = words(mut p,b,"aa aa aaa aa aaaaa aaa")
+    let t = solve(p)
+    assert t.lines.len() == 3
+    assert t.lines[0].w < 42.0 && t.lines[1].w < 52.0
+    assert t.lines[2].w > 74.0
+}
+
+test "balanced inline blocks keep their percentage of the real containing width" {
+    let p = page()
+    p.s.texts[0].balance = true
+    let s = style(.Block)
+    s.width = px(120.0)
+    let b = add(mut p,0,move s)
+    let _ = words(mut p,b,"word word word ")
+    let item = style(.InlineBlock)
+    item.width = .Len(.Pct(35.0))
+    item.height = px(14.0)
+    let atom = add(mut p,b,move item)
+    let t = solve(p)
+    assert t.lines.len() == 2 && t.lines[0].w < 80.0
+    assert t.lines[1].w > 78.0 && rect(t,atom).w == 42.0
+}
+
+test "a preceding float stops suppressing balance once cleared" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let icon = sized(40.0,30.0)
+    icon.float = .Left
+    let _ = add(mut p,root,move icon)
+    let heading = element(mut p,root,"h1",style(.Block))
+    let tx = text_style()
+    tx.balance = true
+    p.s.texts.push(move tx)
+    let s = style(.Block)
+    s.text = 1
+    s.width = px(210.0)
+    s.clear = .Both
+    let b = element(mut p,heading,"span",move s)
+    let _ = words(mut p,b,"aa aaa aaaa aa aaa aaaaaaaaaa aaaaaaa aaa aaaaaaaaaa")
+    let t = solve(p)
+    assert rect(t,b).y == 30.0 && t.lines.len() == 3
+    assert t.lines[1].w < 160.0 && t.lines[2].w > 110.0
+}
+
+test "a float still beside a balanced paragraph constrains the first line" {
+    let p = page()
+    p.s.texts[0].balance = true
+    let root = add(mut p,0,style(.Block))
+    let icon = sized(80.0,20.0)
+    icon.float = .Left
+    let _ = add(mut p,root,move icon)
+    let s = style(.Block)
+    s.width = px(160.0)
+    let b = add(mut p,root,move s)
+    let _ = words(mut p,b,"word word word word word")
+    let t = solve(p)
+    assert t.lines.len() == 2
+    assert t.lines[0].x == 80.0 && t.lines[0].w <= 80.0
+    assert t.lines[1].x == 0.0 && t.lines[1].w > 100.0
+}

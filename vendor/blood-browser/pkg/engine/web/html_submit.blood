@@ -1,0 +1,279 @@
+namespace web
+
+pub fn HTMLFormElement_reset(mut rt: js.Runtime, this: base.NodeId) {
+    let i = field_ix(mut rt.host, this)
+    if rt.host.html_api.data[i].resetting { return }
+    rt.host.html_api.data[i].resetting = true
+    defer { rt.host.html_api.data[i].resetting = false }
+    if !html_event(mut rt, this, "reset", true, true) { return }
+    let list = html_list(rt.host.doc, this, .Controls, "")
+    for n in list {
+        if n == rt.host.events.input.edited { rt.host.events.input.edited = base.NO_NODE }
+        if html_custom_control(rt.host.doc, n) { enqueue_call(mut rt, n, CB_FORM_RESET); continue }
+        if rt.host.html_api.fields.get_view(html_key(rt.host, n)) is .Some(ix) {
+            let k = ix.to_owned()
+            clear_files(mut rt, n)
+            if html_tag(rt.host.doc, n) == "output" && rt.host.html_api.data[k].dirty {
+                let s = std.mem.take(mut rt.host.html_api.data[k].value)
+                html_text(mut rt.host.doc, n, s)
+            }
+            rt.host.html_api.data[k].dirty = false
+            rt.host.html_api.data[k].user_edited = false
+            rt.host.html_api.data[k].bad_input = false
+            rt.host.html_api.data[k].value = ""
+            rt.host.html_api.data[k].start = 0
+            rt.host.html_api.data[k].end = 0
+            rt.host.html_api.data[k].direction = "none"
+        }
+        html_flag(mut rt.host.doc, n, dom.F_CHECKED_DIRTY | dom.F_CHECKED, false)
+        if html_tag(rt.host.doc, n) == "select" {
+            let opts = select_items(rt.host.doc, n)
+            for o in opts { html_flag(mut rt.host.doc, o, dom.F_CHECKED_DIRTY | dom.F_CHECKED, false) }
+            sync_choice(mut rt.host.doc, n, false)
+        }
+    }
+    rt.host.doc.note_state(this)
+}
+
+priv fn action_url(d: dom.Document, n: base.NodeId, key: str) -> str {
+    let v: view str = ha(d, n, key)
+    if v == "" { return d.url.clone() }
+    web.bind.resolve_url(d, v)
+}
+pub fn HTMLFormElement_action(d: dom.Document, this: base.NodeId) -> str { action_url(d, this, "action") }
+pub fn HTMLInputElement_form_action(d: dom.Document, this: base.NodeId) -> str { action_url(d, this, "formaction") }
+pub fn HTMLButtonElement_form_action(d: dom.Document, this: base.NodeId) -> str { action_url(d, this, "formaction") }
+
+priv fn submit_control(d: dom.Document, n: base.NodeId) -> bool {
+    if html_tag(d, n) == "button" { return HTMLButtonElement_type(d, n) == "submit" }
+    html_tag(d, n) == "input" && input_type(d, n) is "submit" | "image"
+}
+priv fn check_submitter(mut rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) fails { js.Throw } {
+    if submitter.is_none() { return }
+    if !submit_control(rt.host.doc, submitter) { fail rt.type_error("Not a submit button") }
+    if form_owner(rt.host.doc, submitter) != form { fail html_error(mut rt, "NotFoundError") }
+}
+
+/// Successful controls are in tree order, including controls outside the form.
+/// Use current values/checkedness, not the content attributes.
+pub struct HtmlEntry { pub key: str, pub value: str, pub file: base.NodeId = base.NO_NODE, pub custom: js.Value = js.UNDEFINED }
+pub fn html_entries(rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) -> Vec<HtmlEntry> {
+    let out: Vec<HtmlEntry> = []
+    let root = html_tree_root(rt.host.doc, form)
+    let at = root
+    while at.is_some() {
+        let n = at
+        at = rt.host.doc.next_in(at, root)
+        let tag: view str = html_tag(rt.host.doc, n)
+        if (!(tag is "input" | "textarea" | "select" | "button") && !html_custom_control(rt.host.doc, n)) || form_owner(rt.host.doc, n) != form { continue }
+        if control_disabled(rt.host.doc, n) || html_ancestor(rt.host.doc, n, "datalist").is_some() { continue }
+        let name: view str = ha(rt.host.doc, n, "name")
+        if html_custom_control(rt.host.doc, n) {
+            if rt.host.html_api.fields.get_view(html_key(rt.host, n)) is .Some(i) {
+                if rt.host.html_api.data[i.to_owned()].form_value is .Some(r) {
+                    let v = rt.rooted(r)
+                    if !v.is_nullish() && (name != "" || unwrap(rt, v).cls == CLS_FORM_DATA) {
+                        out.push(HtmlEntry { key: base.own(name), value: "", custom: v })
+                    }
+                }
+            }
+            continue
+        }
+        let t = if tag == "input" { input_type(rt.host.doc, n) } else { base.own(tag) }
+        if t is "button" | "image" | "submit" | "reset" {
+            if n != submitter { continue }
+            if t == "image" {
+                let prefix = if name.is_empty() { "" } else { "$name." }
+                let x = 0i32
+                let y = 0i32
+                if rt.host.html_api.fields.get_view(html_key(rt.host, n)) is .Some(i) {
+                    x = rt.host.html_api.data[i.to_owned()].spot_x
+                    y = rt.host.html_api.data[i.to_owned()].spot_y
+                }
+                out.push(HtmlEntry { key: "${prefix}x", value: "$x" })
+                out.push(HtmlEntry { key: "${prefix}y", value: "$y" })
+                continue
+            }
+        }
+        if name.is_empty() { continue }
+        if (t is "checkbox" | "radio") && !HTMLInputElement_checked(rt.host.doc, n) { continue }
+        if tag == "select" {
+            for o in selected_items(rt.host.doc, n) {
+                if !option_disabled(rt.host.doc, o) { out.push(HtmlEntry { key: base.own(name), value: HTMLOptionElement_value(rt.host.doc, o) }) }
+            }
+            continue
+        }
+        let value = if tag == "textarea" { HTMLTextAreaElement_value(rt, n) }
+            else if tag == "button" { base.own(ha(rt.host.doc, n, "value")) }
+            else if t == "hidden" && std.text.eq_ignore_ascii_case(name, "_charset_") { "UTF-8" }
+            else { HTMLInputElement_value(rt, n) }
+        out.push(HtmlEntry { key: base.own(name), value: move value, file: if t == "file" { n } else { base.NO_NODE } })
+        let dir: view str = ha(rt.host.doc, n, "dirname")
+        if dir != "" && (t is "text" | "textarea" | "search" | "url" | "tel" | "email" | "hidden") {
+            let rtl = std.text.eq_ignore_ascii_case(ha(rt.host.doc, n, "dir"), "rtl")
+            out.push(HtmlEntry { key: base.own(dir), value: if rtl { "rtl" } else { "ltr" } })
+        }
+    }
+    out
+}
+
+priv fn form_event(mut rt: js.Runtime, form: base.NodeId, cls: u16, name: str, key: str, value: js.Value, cancelable: bool) -> bool {
+    let target = Ref { cls: CLS_HTML_FORM_ELEMENT, ix: form.ix }
+    let h = new_event(mut rt, cls, name, EventInit { bubbles: true, cancelable })
+    event_field(mut rt, h, key, value)
+    dispatch_event(mut rt, target, h, true)
+}
+
+priv fn html_form_data(mut rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) -> Handle fails { js.Throw } {
+    check_submitter(mut rt, form, submitter)?
+    let i = field_ix(mut rt.host, form)
+    if rt.host.html_api.data[i].constructing { fail html_error(mut rt, "InvalidStateError") }
+    rt.host.html_api.data[i].constructing = true
+    defer { rt.host.html_api.data[i].constructing = false }
+    let data = FormData {}
+    let entries = html_entries(rt, form, submitter)
+    for e in entries {
+        if !e.custom.is_undefined() {
+            let ref = unwrap(rt, e.custom)
+            if ref.cls == CLS_FORM_DATA {
+                for pair in rt.host.slots.form_data.at[ref.ix].fields { data.fields.push((pair.0.clone(), pair.1)) }
+            } else { data.fields.push((e.key.clone(), e.custom)) }
+        } else if e.file.is_some() {
+            let files = input_files(rt, e.file)
+            if files.is_some() && FileList_length(rt, files) > 0 {
+                for file in rt.host.slots.file_list.at[files.ix].files { data.fields.push((e.key.clone(), file)) }
+            } else {
+                let empty = rt.host.slots.blob.add(Blob { mime: "application/octet-stream" }, CLS_FILE)
+                data.fields.push((e.key.clone(), wrap_blob(mut rt, empty)))
+            }
+        } else { data.fields.push((e.key.clone(), rt.str(e.value))) }
+    }
+    let h = add_form_data(mut rt, move data)
+    let obj = wrap_form_data(mut rt, h)
+    let _ = form_event(mut rt, form, CLS_FORM_DATA_EVENT, "formdata", "formData", obj, false)
+    h
+}
+
+priv fn submission_body(mut rt: js.Runtime, h: Handle, enc: str, index: u32) -> (Vec<u8>, str) fails { js.Throw } {
+    if enc == "multipart/form-data" { return multipart(mut rt, h)? }
+    let out = ""
+    for e in rt.host.slots.form_data.at[h.ix].fields {
+        let v = if e.1.is_string() { rt.to_utf8(e.1) } else { File_name(rt, Handle { ix: unwrap(rt, e.1).ix }) }
+        if enc == "text/plain" {
+            out.push(form_lines(e.0))
+            out.push("=")
+            out.push(form_lines(v))
+            out.push("\r\n")
+        } else {
+            if !out.is_empty() { out.push("&") }
+            if index != NO_SLOT {
+                out.push(legacy_encode(rt.host.network.encodings[index],form_lines(e.0),true))
+                out.push("=")
+                out.push(legacy_encode(rt.host.network.encodings[index],form_lines(v),true))
+            } else {
+                std.url.encode_form(mut out,form_lines(e.0))
+                out.push("=")
+                std.url.encode_form(mut out,form_lines(v))
+            }
+        }
+        if out.len() > rt.heap_limit { fail rt.range_error("Form data too large") }
+    }
+    (std.bytes.of_str(out), if enc == "text/plain" { "text/plain" } else { "application/x-www-form-urlencoded" })
+}
+
+priv fn submit_setting(d: dom.Document, form: base.NodeId, button: base.NodeId, key: str) -> str {
+    let alt = "form$key"
+    if button.is_some() && has_html(d, button, alt) { return lower(ha(d, button, alt)) }
+    lower(ha(d, form, key))
+}
+
+/// Leave navigation to the page loop. A submission must not replace the arena
+/// while a native or a script still holds wrappers for the submitting document.
+priv fn submit_form(mut rt: js.Runtime, form: base.NodeId, button: base.NodeId, validate: bool) {
+    if !connected(rt.host.doc, form) { return }
+    let i = field_ix(mut rt.host, form)
+    if validate {
+        if rt.host.html_api.data[i].submitting { return }
+        rt.host.html_api.data[i].submitting = true
+        let skip = has_html(rt.host.doc, form, "novalidate") || (button.is_some() && has_html(rt.host.doc, button, "formnovalidate"))
+        let who = wrap_node(mut rt, button)
+        let ok = (skip || form_valid(mut rt, form, true)) && form_event(mut rt, form, CLS_SUBMIT_EVENT, "submit", "submitter", who, true)
+        rt.host.html_api.data[i].submitting = false
+        if !ok || !connected(rt.host.doc, form) { return }
+    }
+    let action = if button.is_some() && has_html(rt.host.doc, button, "formaction") { action_url(rt.host.doc, button, "formaction") } else { HTMLFormElement_action(rt.host.doc, form) }
+    let method = submit_setting(rt.host.doc, form, button, "method")
+    if method == "dialog" {
+        let dlg = html_ancestor(rt.host.doc, form, "dialog")
+        if dlg.is_some() {
+            let value: Option<str> = if button.is_some() { .Some(base.own(ha(rt.host.doc, button, "value"))) } else { .None }
+            HTMLDialogElement_close(mut rt, dlg, value)
+        }
+        return
+    }
+    if is_script_url(action) { submit_script(mut rt, form, button, action); return }
+    let .Ok(url) = try std.url.parse(action) else { return }
+    if !(url.scheme is "http" | "https") && !(url.scheme == "file" && rt.host.doc.url.starts_with("file:")) { return }
+    if mixed_http(mixed_client(rt.host), url) {
+        rt.host.note("Mixed Content: the page at '${rt.host.doc.url}' was loaded over HTTPS, but requested an insecure form action '${action}'. This request has been blocked; the content must be served over HTTPS.")
+        return
+    }
+    let enc = if method == "post" { submit_setting(rt.host.doc, form, button, "enctype") } else { "" }
+    let .Ok(entries) = try html_form_data(mut rt, form, button) else { return }
+    if !connected(rt.host.doc, form) { return }
+    let encoding = form_encoding(mut rt.host,form)
+    let .Ok(body) = try submission_body(mut rt, entries, enc, encoding) else { return }
+    let form_policy = form_navigation_referrer_policy(rt.host.doc, form, button, rt.host.view.referer_policy.clone())
+    let req = net.Request { url: base.own(action), dest: .Document, mode: .Navigate, stream: true, referrer: rt.host.doc.url.clone(), referer_policy: form_policy,
+        chain: net.Chain { form_submission: true, secure_context: mixed_client(rt.host).starts_with("https:") } }
+    if method == "post" {
+        req.method = "POST"
+        req.body = body.0.clone()
+        if enc == "multipart/form-data" && std.mem.take(mut rt.host.network.body_files) is .Some(parts) { req.blob_upload = true; req.disk_parts = move parts }
+        req.headers.push(net.Header { name: "content-type", value: body.1.clone() })
+    } else {
+        let end = action.find("#") ?? action.len()
+        let stop = std.num.min(end, action.find("?") ?? end)
+        let query = std.text.from_utf8(body.0) ?? ""
+        req.url = "${action[..stop]}?$query${action[end..]}"
+    }
+    if rt.host.tools.out.is_some() && submit_setting(rt.host.doc, form, button, "target") == "_blank" {
+        if rt.host.view.no_popups || !rt.host.o.scripts || rt.host.tops.len() >= MAX_WINDOWS { return }
+        let rel = lower(ha(rt.host.doc, form, "rel"))
+        let quiet = has_word(rel, "noreferrer")
+        let linked = has_word(rel, "opener") && !quiet && !has_word(rel, "noopener")
+        let size = frame_view(rt.host, frame_top(rt.host, rt.host.at)).size
+        let context = open_top(mut rt.host, linked, "", size)
+        if top_index(rt.host, context) is .Some(k) { rt.host.tops[k].submission = .Some(move req) }
+        return
+    }
+    let frame = form_frame(rt.host,form,button)
+    if frame != NO_SLOT {
+        if req.method != "POST" && decides_itself(rt.host, frame) { let to = req.url.clone(); let policy = req.referer_policy.clone(); send_to(mut rt.host, frame, to, policy) } else { form_to_frame(mut rt.host,frame,move req) }
+        return
+    }
+    if nav_object(rt).is_some() {
+        let form_data = if method == "post" { let h = FormData_new(mut rt, form, button) catch { js.Throw { .. } => return }; wrap_form_data(mut rt, h) } else { js.NULL }
+        let ask = NavAsk { kind: if req.url == rt.host.doc.url || !rt.host.view.load_over { .Replace } else { .Push }, url: req.url.clone(), user: validate, source: if button.is_some() { button } else { form }, form: form_data }
+        if !(navigate_turn(mut rt, ask) ?? false) { return }
+    }
+    rt.host.html_api.nav_doc = rt.host.at
+    rt.host.html_api.navigation = .Some(move req)
+    rt.host.view.arrival = .Auto
+}
+/// `action="javascript:…"` runs in the window the form is for, and takes no form data.
+priv fn submit_script(mut rt: js.Runtime, form: base.NodeId, button: base.NodeId, action: str) {
+    // A frame without scripts of its own can't have them run elsewhere.
+    if rt.host.view.sandbox_scripts || !csp_url(mut rt.host, "form-action", action, form, false, false) { return }
+    let target = if button.is_some() && has_html(rt.host.doc, button, "formtarget") { base.own(ha(rt.host.doc, button, "formtarget")) } else { base.own(ha(rt.host.doc, form, "target")) }
+    let doc = if target.is_empty() { rt.host.at } else { find_window(rt.host, target) }
+    if doc != NO_SLOT { send_script_url(mut rt.host, doc, action) }
+}
+/// A form that a script submits before the page has loaded leaves no step in the history.
+priv fn early_submit(mut rt: js.Runtime) { if rt.host.html_api.navigation.is_some() && !rt.host.view.load_over { rt.host.view.arrival = .Replace } }
+pub fn HTMLFormElement_submit(mut rt: js.Runtime, this: base.NodeId) { submit_form(mut rt, this, base.NO_NODE, false); early_submit(mut rt) }
+pub fn HTMLFormElement_request_submit(mut rt: js.Runtime, this: base.NodeId, submitter: base.NodeId) fails { js.Throw } {
+    check_submitter(mut rt, this, submitter)?
+    submit_form(mut rt, this, submitter, true)
+    early_submit(mut rt)
+}

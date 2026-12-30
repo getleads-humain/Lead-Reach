@@ -1,0 +1,18 @@
+namespace css
+
+test "paint-order preserves its sequence through parsing and inheritance" {
+    let d = dom.Document.new()
+    let h = d.create_element("span")
+    d.append(d.root,h)
+    let n = d.create_element_ns(base.atom.SVG,.Svg)
+    d.append(h,n)
+    d.set_attr(h,base.atom.STYLE,"paint-order:markers stroke fill")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s,n,.None,"paint-order") == "markers stroke"
+    for pair in [("stroke fill markers","stroke"),("fill stroke","fill"),
+                 ("markers fill","markers"),("stroke markers fill","stroke markers")] {
+        assert parse_value(prop.PAINT_ORDER,pair.0) is .Some(v) && val_text(v) == pair.1
+    }
+    assert parse_value(prop.PAINT_ORDER,"stroke stroke") is .None
+}

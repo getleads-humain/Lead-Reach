@@ -1,0 +1,59 @@
+---
+title: Choosing a command
+description: Choose one output or collect several from the same page.
+---
+
+Use a quoted URL to fetch a page or `--html` for literal input.
+
+| Goal | Command | Result |
+| --- | --- | --- |
+| [Read an article](/docs/guides/scraping) | `markdown` | Formatted text |
+| Read words | `text` | Plain text |
+| Inspect the live DOM | `html` | Serialized markup |
+| List destinations | `links` | JSON array |
+| Read document details | `metadata` | JSON object |
+| [Collect records](/docs/guides/extraction) | `extract` | JSON shaped by the spec |
+| Export tables | `tables` | JSON or CSV |
+| [Run JavaScript](/docs/cli) | `eval` or `evaluate` | JSON value |
+| [Capture a picture](/docs/guides/screenshots) | `screenshot` | PNG or JPEG |
+| Print a document | `pdf` | PDF |
+| Combine outputs | `render` | JSON object |
+
+## Load once
+
+```sh
+blood-browser render --outputs markdown,html --selector h1 \
+  --html '<h1>Draft</h1>' \
+  --actions '[{"evaluate":"document.querySelector(\"h1\").textContent=\"Final\""}]'
+```
+
+The action runs once. Both `markdown` and `html` contain `Final`.
+Omit `--outputs` to include a screenshot with dimensions, content type
+and base64 data.
+
+```sh
+blood-browser render --outputs text,data \
+  --html '<p>Tea</p><p>Coffee</p>' \
+  --script 'document.querySelectorAll("p").length'
+```
+
+Look for both names under `text` and `2` under `data`. The script for
+`data` runs last. Use an `evaluate` action to change all outputs.
+The HTTP equivalent takes an `outputs` array at `/v1/render`.
+
+Use `--json` for a result envelope or `--timings` to include microseconds
+per stage. For [multiple URLs](/docs/guides/parallel) read ordered JSON
+Lines. Check stderr and the [exit code](/docs/errors).
+
+## Inspect or serve
+
+Use `version` to identify the binary, `doctor` to check the host, `help`
+for [flags](/docs/flags) and `reference` for environment settings and
+errors as JSON.
+
+Choose `serve` for [HTTP jobs](/docs/service), `serve --cdp` for
+[DevTools](/docs/cdp) or `serve --webdriver` for [Selenium](/docs/webdriver).
+For [MCP](/docs/mcp-server), use `mcp` over standard I/O or
+`serve --mcp` for Streamable HTTP.
+Use `agent` for [interactive commands](/docs/agent) or
+`run` for [saved JavaScript files](/docs/saved-scripts).

@@ -1,0 +1,22 @@
+namespace html
+
+/// Warm up once. Include sniffing, decoding, DOM allocation and teardown; exclude disk I/O.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    for path in args {
+        let .Some(b) = (try std.sys.Fs.read(path)).ok() else { return 2 }
+        if b.len() == 0 { return 2 }
+        let warm = parse(b, Options {})
+        let count = std.num.max(3, 50000000 / b.len())
+        let nodes: u64 = 0
+        let start = std.sys.Clock.now()
+        for _ in 0..count {
+            let d = parse(b, Options {})
+            nodes += d.nodes.len()
+        }
+        let ns = std.sys.Clock.now() - start
+        let rate = b.len().to_f64() * count.to_f64() * 1000.0 / ns.to_f64()
+        std.sys.Stdio.write_out("$path ${b.len()} bytes, ${warm.encoding}, ${nodes / count} nodes, $count iterations, $ns ns, $rate MB/s\n") ?? ()
+    }
+    0
+}

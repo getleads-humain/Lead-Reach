@@ -1,0 +1,139 @@
+namespace web
+
+/// A large library loaded in several frames normally keeps a full parse
+/// tree per heap for lazy compilation. Only one heap can run at a time.
+/// Park identical, immutable arrays once on the page, lending them to
+/// the executing heap. Do not share source, URLs, JS values, bytecode,
+/// name caches or globals. Each heap still pays its full script budget.
+@derive(Eq)
+priv struct Syntax {
+    nodes: Vec<js.ast.Node> = []
+    lists: Vec<u32> = []
+    refs: Vec<js.ast.Ref> = []
+    scopes: Vec<js.ast.Scope> = []
+    bindings: Vec<js.ast.Binding> = []
+}
+
+priv struct SyntaxLoans {
+    heap: u32 = 0
+    visited: u64 = 0
+    slots: Vec<(u32,u32)> = []
+}
+
+priv struct FrameSyntax {
+    heaps: Vec<SyntaxLoans> = []
+    pool: Vec<Syntax> = []
+    free: Vec<u32> = []
+}
+
+/// This operation is its own inverse. The source and function ranges
+/// remain in the unit even while parked, for inspector and stack traces.
+priv fn exchange_syntax(mut a: Syntax, mut t: js.ast.Program) {
+    std.mem.swap(mut a.nodes,mut t.nodes)
+    std.mem.swap(mut a.lists,mut t.lists)
+    std.mem.swap(mut a.refs,mut t.refs)
+    std.mem.swap(mut a.scopes,mut t.scopes)
+    std.mem.swap(mut a.bindings,mut t.bindings)
+}
+
+/// A retired frame can leave a fresh runtime in the same slot. A syntax
+/// loan names a unit of the old heap, not a document or a reusable slot.
+priv fn forget_syntax(mut store:FrameSyntax, ix:u32) {
+    let old = std.mem.replace(mut store.heaps[ix],SyntaxLoans {})
+    if old.slots.is_empty() { return }
+    let used = [false;128]
+    for heap in store.heaps {
+        for pair in heap.slots { used[pair.1] = true }
+    }
+    for pair in old.slots {
+        if !used[pair.1] {
+            store.pool[pair.1] = Syntax {}
+            store.free.push(pair.1)
+        }
+    }
+}
+
+priv fn switch_syntax(mut rt: js.Runtime, ix: u32) {
+    let store: view FrameSyntax = rt.host.html_api.bridge.syntax
+    if ix >= store.heaps.len() { return }
+    if store.heaps[ix].heap != rt.serial || store.heaps[ix].visited > rt.units.len() {
+        forget_syntax(mut rt.host.html_api.bridge.syntax,ix)
+        return
+    }
+    let count = store.heaps[ix].slots.len()
+    for i in 0..count {
+        let (unit,slot) = rt.host.html_api.bridge.syntax.heaps[ix].slots[i]
+        exchange_syntax(mut rt.host.html_api.bridge.syntax.pool[slot],mut rt.units[unit].tree)
+    }
+}
+
+/// Register a unit only after the outermost task returns. A synchronous
+/// peer switch in the middle of a task must never change its set of loans.
+/// Bound both comparisons and per-switch work. Equal lengths are only a
+/// filter: compare every field before discarding any array.
+priv fn park_new_syntax(mut store: FrameSyntax, ix: u32, heap:u32, mut units: Vec<js.Unit>) {
+    while store.heaps.len() <= ix { store.heaps.push(SyntaxLoans {}) }
+    store.heaps[ix].heap = heap
+    let start = store.heaps[ix].visited
+    store.heaps[ix].visited = units.len()
+    for i in start..units.len() {
+        if store.pool.len() >= 128 && store.free.is_empty() { break }
+        if units[i].tree.nodes.len() + units[i].tree.refs.len() < 16384 || units[i].tree.is_module { continue }
+        let part = Syntax {}
+        exchange_syntax(mut part,mut units[i].tree)
+        let slot = for j in 0..store.pool.len() {
+            if store.pool[j].nodes.len() == part.nodes.len() && store.pool[j] == part { break j.to_u32() }
+        } else { store.pool.len().to_u32() }
+        if slot == store.pool.len() {
+            if (try store.free.pop()).ok() is .Some(reusable) {
+                slot = reusable
+                store.pool[slot] = move part
+            } else { store.pool.push(move part) }
+        } else {
+            // Two copies in one heap can execute in the same task.
+            let here = for pair in store.heaps[ix].slots { if pair.1 == slot { break true } } else { false }
+            if here {
+                exchange_syntax(mut part,mut units[i].tree)
+                continue
+            }
+        }
+        // At page close the vectors are in the frame pool, not the unit.
+        // Never hand the worker cache a partial tree for another page.
+        units[i].reusable = false
+        // The last local compile must not retire another heap's input.
+        units[i].syntax_loan = true
+        store.heaps[ix].slots.push((i.to_u32(),slot))
+    }
+}
+
+/// Only between tasks, after replacing a retired heap. A reused heap
+/// starts at unit zero again. It must not swap a sibling's arena into an
+/// old unit number, or keep the departed document's library alive.
+priv fn forget_frame_syntax(mut p: Page, ix: u32) {
+    if ix < p.host.html_api.bridge.syntax.heaps.len() {
+        forget_syntax(mut p.host.html_api.bridge.syntax, ix)
+    }
+    let n = p.host.html_api.bridge.programs.len()
+    if n == 0 { return }
+    let slots = Vec.filled(n, NO_SLOT)
+    for i in 0..p.runtimes.len_linear() {
+        for u in p.runtimes[i].units {
+            if u.frame_program != NO_SLOT { slots[u.frame_program] = 0 }
+        }
+    }
+    let old = std.mem.take(mut p.host.html_api.bridge.programs)
+    let j: u64 = 0
+    for t in move old {
+        if slots[j] != NO_SLOT {
+            slots[j] = p.host.html_api.bridge.programs.len().to_u32()
+            p.host.html_api.bridge.programs.push(move t)
+        }
+        j += 1
+    }
+    if p.host.html_api.bridge.programs.len() == n { return }
+    for i in 0..p.runtimes.len_linear() {
+        for u in mut p.runtimes[i].units {
+            if u.frame_program != NO_SLOT { u.frame_program = slots[u.frame_program] }
+        }
+    }
+}

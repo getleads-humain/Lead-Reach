@@ -1,0 +1,627 @@
+/// What a page keeps besides the JavaScript heap. `js.Runtime.host` is one of these, so every
+/// native can reach the document, styles, layout and the I/O thread through the runtime it is given.
+///
+/// For whoever writes a binding against it:
+/// - `h.doc` is the current document. Change it with the functions of dom_mutate.blood (`pre_insert`,
+///   `remove_node`, `replace_all`, `put_attr`, `set_data`): they tell everyone who has to know, the
+///   loader included. The `dom.Document` methods alone are for nodes no script has seen yet.
+///   Styles and layout notice `doc.version` themselves.
+/// - Before reading a computed style call `h.ensure_style()` and read `h.view.styles`. Before reading
+///   geometry call `h.ensure_layout()` and read `h.view.tree`. Both cost nothing when nothing changed.
+/// - To load something for a script, `h.fetch(move request, api, token)`: every event for it comes
+///   back through `h.bound`, which the event loop hands to that API.
+namespace web
+
+@derive(Copy, Eq)
+pub enum PointingDevice { Mouse, Touch, None }
+
+/// Current keeps the existing paint patch and measured-run cache.
+/// Incremental enables verified local edits and structural reuse on
+/// growth. Broad also retains arbitrary edits and defers idle refreshes.
+/// Batch is the default. Broad remains opt-in.
+@derive(Copy, Eq)
+pub enum LayoutMode {
+    Current, Incremental, Broad
+    /// Incremental plus partial reads and resource invalidation.
+    Demand
+    /// Demand plus coalesced paint journals and independent box reads.
+    Batch
+}
+
+pub struct PageOptions {
+    /// How deep natives and the scripts they call may nest, as in `list.forEach(walk)`: see `js.Runtime.native_limit`.
+    pub native_depth: u32 = 92
+    pub standalone: bool = false
+    /// The time between two frames of a page: its animation callbacks, animations and observers.
+    pub frame_ns: u64 = FRAME_NS
+    pub pointing: PointingDevice = .Mouse
+    /// Optional replay seed for Math.random only. WebCrypto still needs fresh entropy.
+    pub random_seed: str = ""
+    /// Stable tie breaking for runnable alarms, for recorded loads.
+    pub replay_tasks: bool = false
+    pub width: f32 = 1280.0
+    pub height: f32 = 720.0
+    pub scale: f32 = 1.0
+    pub dark: bool = false
+    pub reduced_motion: bool = false
+    pub more_contrast: bool = false
+    pub forced_colors: bool = false
+    pub less_transparency: bool = false
+    pub less_data: bool = false
+    /// The colours a screen can show: 0 for sRGB, 1 for P3, 2 for Rec. 2020.
+    pub gamut: u8 = 0
+    /// The screen for `device-width`; without one it is the viewport.
+    pub screen: base.Size = base.Size { w: 0.0, h: 0.0 }
+    /// Laid out as on a phone: the screen is as large as the window then, whatever the layout's width.
+    pub phone: bool = false
+    /// Opt in only for a known RGB stripe output. Default screenshots are grayscale.
+    pub lcd_text: bool = false
+    /// Optional installed family for the generic monospace preference.
+    pub fixed_font: str = ""
+    pub print: bool = false
+    pub scripts: bool = false
+    /// Off when only the text matters: no image, font or frame is loaded, and with `styles` off no
+    /// stylesheet either.
+    pub visuals: bool = true
+    pub styles: bool = true
+    /// Styles are for the extractors alone (css/reader.blood): no page or caller script runs, and nothing is laid out.
+    pub reader: bool = false
+    /// Load `loading=lazy` images wherever they are, for a picture of the whole page.
+    pub load_lazy: bool = false
+    pub timings: bool = false
+    pub layout_mode: LayoutMode = .Batch
+    /// Test probes only: compare with a cold solve, record one row per pass.
+    pub check_layout: bool = false
+    pub trace_layout: bool = false
+    pub settle_ms: u64 = 5000
+    /// A later action or explicit wait can observe the passage of time.
+    pub observe_wait: bool = false
+    pub replay_io: bool = false
+    pub trace_turns: bool = false
+    /// How long a page that shows something is given for answers, and again each time it gained in it, in ms.
+    pub data_cap_ms: u64 = 150
+    /// Process resident-memory ceiling for this page. Defaults to the 768 MiB engine guard.
+    pub memory_limit: u64 = js.PAGE_LIMIT
+}
+
+/// How far a document has got: `document.readyState`, with the time before its first byte split off.
+@derive(Copy, Eq, Show)
+pub enum Phase { Empty, Requested, Loading, Interactive, Complete, Failed }
+
+/// Work done for the page so far, for `Performance.getMetrics`. Times in ns.
+pub struct WorkCount {
+    pub layouts: u64 = 0, pub layout_ns: u64 = 0, pub styles: u64 = 0, pub style_ns: u64 = 0
+    pub script_ns: u64 = 0, pub task_ns: u64 = 0
+    /// Frames from elsewhere whose scripts were stopped because one task took too long.
+    pub frames_cut: u32 = 0
+}
+
+/// Why a page can't be shown or a wait didn't end.
+@derive(Copy, Eq, Show)
+pub enum LoadFail {
+    Net(net.ErrorKind)
+    /// A type this browser doesn't show: `LoadError.message` names it.
+    Unsupported
+    Timeout, NoSuchElement, BadSelector, Script
+}
+
+pub struct LoadError { pub kind: LoadFail, pub message: str }
+
+@derive(Copy, Eq, Show)
+pub enum Ready { Loading, Done, Failed }
+
+/// A stylesheet of the document: a `<style>`, a `<link>`, or one of their `@import`s.
+pub struct SheetSlot {
+    /// The `<style>` or `<link>` element; imports carry their importer's.
+    pub owner: base.NodeId
+    /// Absolute, "" for `<style>`.
+    pub url: str
+    pub media: str
+    pub state: Ready
+    pub sheet: css.Sheet
+    /// During matching the parsed data lives here in the cascade, not twice.
+    pub cascade_index: u32 = NO_SLOT
+    /// `css.Sheet.edition` of its rules.
+    pub edition: u64 = 0
+    /// The text of a `<style>` when it was read, to see whether it changed.
+    pub text: str = ""
+    pub faces: Vec<FaceRule> = []
+    /// Slots of its imports in order; `NO_SLOT` for one that was refused.
+    pub imports: Vec<u32>
+    /// How deep in imports it is: loops end at `MAX_IMPORT_DEPTH`.
+    pub depth: u32
+    pub importer: u32 = NO_SLOT
+    /// A `<style>` that tells its element only when its imports have ended, and whether one failed.
+    pub waits: bool = false
+    pub broken: bool = false
+    pub import_scopes: Vec<str> = []
+    pub import_layer: str = ""
+    /// The `disabled` attribute, or set by a script.
+    pub disabled: bool
+    /// The parser made it, so scripts after it wait for it.
+    pub blocking: bool
+    /// The slot whose request brings this one's text too.
+    pub twin: u32 = NO_SLOT
+    /// Its element has gone or its `href` changed.
+    pub dead: bool
+}
+
+pub const NO_SLOT: u32 = 0xFFFF_FFFF
+pub const MAX_IMPORT_DEPTH: u32 = 16
+/// Frames deeper than this stay empty, and so do those past the count.
+pub const MAX_FRAME_DEPTH: u32 = 8
+pub const MAX_FRAMES: u32 = 256
+
+/// Everything about one document except the tree itself.
+pub struct View {
+    pub phase: Phase = .Empty
+    /// The viewport of a phone: geom_phone.blood.
+    pub phone: Option<Phone> = .None
+    pub phone_dirty: bool = true
+    pub scripts: Scripts = Scripts {}
+    /// The debugger of this document's target needs script source records.
+    pub debug_evals: bool = false
+    pub autofocus: FocusQueue = FocusQueue {}
+    priv labels: LabelIndex = LabelIndex {}
+    pub dialogs: DialogList = DialogList {}
+    priv svg_clocks: Map<u32,SvgClock> = Map.new()
+    pub spec: Speculation = Speculation {}
+    /// Response of the document: status, headers, final URL. `None` until it came.
+    pub head: Option<net.Head> = .None
+    /// Already filtered for this document, independent of its own response policy.
+    pub referrer: str = ""
+    pub stopped: bool = false
+    pub referer_policy: str = ""
+    /// Index of the document that has this one in a frame, and the frame's element there.
+    pub parent: u32 = NO_SLOT
+    pub owner: base.NodeId = base.NO_NODE
+    pub sandbox_scripts: bool = false
+    /// Lazy frames of this document that have come near enough to load.
+    awake: Set<u32> = Set.new()
+    /// This document stands in for a lazy frame's own, which nobody has asked for yet.
+    pub asleep: bool = false
+    /// The address this frame was to show and a policy kept out.
+    pub refused: str = ""
+    /// The `<base>` that counts, and the address relative ones went by before it.
+    base_node: base.NodeId = base.NO_NODE
+    base_before: str = ""
+    /// In a sandbox: it may send only itself and its own frames elsewhere, and the page only with
+    /// `allow-top-navigation`.
+    boxed: bool = false
+    no_top: bool = false
+    pub opaque_origin: bool = false
+    pub context: u32 = NO_SLOT
+    /// Of a popup's blank document: the document that opened it, whose origin it has.
+    pub creator: u32 = NO_SLOT
+    /// The number this document has as a service worker's client: that of
+    /// the request that brought it, or one drawn when first asked. 0 is none yet.
+    pub client: u64 = 0
+    /// Its Content Security Policies, and what broke them.
+    csp: Vec<CspPolicy> = []
+    csp_told: Vec<CspBreach> = []
+    /// Who sent this document's successor on its way: a blank one has that origin.
+    pub initiator: u32 = NO_SLOT
+    /// What the navigation that ends this document does to the history, and whether it's the empty one
+    /// a frame or window begins with.
+    pub arrival: Arrival = .Auto
+    pub blank: bool = false
+    /// The frame was created with a script URL, not a navigation to its blank document.
+    pub initial_script_url: bool = false
+    /// Its `load` event has been and gone: navigations from here on add to the history.
+    pub load_over: bool = false
+    /// A print request made while this document was loading.
+    pub print_pending: bool = false
+    /// A print lifecycle is in progress for this document.
+    pub printing: bool = false
+    /// Sandboxed without `allow-modals`.
+    pub no_modals: bool = false
+    /// `history.state` as it came from the history, until a script asks; `scrollRestoration`.
+    priv restore: Option<WireGraph> = .None
+    /// Form state from the matching same-origin session-history entry.
+    pub form_restore: Vec<FormState> = []
+    /// Original URL of the history entry that supplied `form_restore`.
+    pub form_restore_url: str = ""
+    pub manual_scroll: bool = false
+    /// Where the page was scrolled before it was loaded again, until it has loaded.
+    scroll_due: Option<base.Point> = .None
+    /// A reload restore that was clamped while late content is still settling.
+    scroll_pending: Option<base.Point> = .None
+    /// It hears `beforeunload` or `unload` now, and has heard that it goes: win_unload.blood.
+    /// `javascript:` addresses it was sent to.
+    script_urls: Vec<(str, NavigationSource)> = []
+    /// The frame has been laid out by its parent; until then its size is a guess.
+    sized: bool = false
+    /// What scripts have written so far to documents without a window, by the document.
+    pub written: Map<u32, str> = Map.new()
+    leaving: bool = false
+    departed: bool = false
+    hidden: bool = false
+    /// `document.domain` once a script has set it, and whether that does anything: not in an agent
+    /// cluster keyed by origin.
+    pub domain: str = ""
+    /// Retired for so long that its tree and heap were given back.
+    pub gone: bool = false
+    pub origin_keyed: bool = false
+    /// Sandboxed without `allow-popups`; with `allow-popups-to-escape-sandbox`.
+    pub no_popups: bool = false
+    pub free_popups: bool = false
+    pub retired: bool = false
+    pub redirects: u32 = 0
+    pub depth: u32 = 0
+    /// Whether this frame inherited HTTPS mixed-content restrictions through an inline document.
+    pub secure_context: bool = false
+
+    /// One while the document is being parsed, else none.
+    pub parser: Vec<html.Parser> = []
+    /// Nodes below this index have been looked at for things to load.
+    pub seen: u32 = 0
+    /// Bytes of a document that isn't parsed as it comes: images, text, JSON.
+    pub body: std.bytes.Bytes
+    pub shape: Shape = .Html
+    /// XML that had to be parsed as HTML.
+    pub malformed: bool = false
+    pub charset: str = ""
+    /// No content type came: decide by the first bytes.
+    pub sniffing: bool = false
+    pub error: Option<LoadError> = .None
+    /// It came, but its site doesn't allow it in this frame.
+    pub barred: bool = false
+
+    /// The layout viewport in CSS px.
+    pub size: base.Size
+    pub css: css.Engine
+    pub sheets: Vec<SheetSlot> = []
+    pub sheets_dirty: bool = true
+    /// Cascade order and tree scopes, last checked at this Document.elements revision.
+    priv sheet_order_stamp: u64 = 0
+    priv sheet_elements: u64 = 0
+    /// The title of the first sheet that has one: other titled sheets are off until a script turns them on.
+    pub preferred: str = ""
+    /// `<link>` elements whose `disabled` attribute was taken away: they apply though alternates.
+    pub enabled_links: Set<u32> = Set.new()
+    /// `dom.Document.style_edits` the `<style>` sheets were read at.
+    pub style_edits: u64 = 0
+    pub styles: css.Styles
+    /// False until the first style pass.
+    pub styled: bool = false
+    pub tree: layout.Tree
+    priv inline_reads: InlineReads = InlineReads {}
+    priv row_reads: RowReads = RowReads {}
+    priv solved: LayoutStamp = LayoutStamp {}
+    /// Styles that take part in scroll snapping.
+    pub snaps: SnapStyles = SnapStyles {}
+    priv layout_fonts: u64 = 0
+    /// The document changed in more than styles since the last solve.
+    priv layout_other: bool = false
+    /// Nodes that came, went or changed otherwise. They don't matter as long as they have no boxes.
+    priv layout_touched: Vec<layout.Touched> = []
+    priv cut_noted: bool = false
+    pub layout_dirty: bool = true
+    /// The document is the browser's own, made to show a text, a picture or a feed.
+    pub self_made: bool = false
+    /// Where the boxes in view are, chosen before the next layout (geom_anchor.blood).
+    pub held: bool = false
+    pub anchors: Vec<Anchor> = []
+
+    /// By `NodeId.ix`: the image an element shows, and how many image px make a CSS px.
+    pub images: Map<u32, ImageUse>
+    /// SVG use instances share the image loader, but not img layout or events.
+    pub sprites: Map<u32,u32> = Map.new()
+    /// By `NodeId.ix` of the `<iframe>`: the index of its document.
+    pub frames: Map<u32, u32>
+    /// Pictures of those frames in `Host.pictures`, by the same key.
+    pub frame_pictures: Map<u32, u32>
+    /// `loading=lazy` images that nothing has asked for yet.
+    pub lazy: Vec<base.NodeId> = []
+    /// Images that scripts changed: images_decide.blood. The second says that `load` is due again even for the picture it has.
+    priv undecided: Vec<(base.NodeId, bool)> = []
+    priv undecided_ix: Set<u32> = Set.new()
+    priv deciding: bool = false
+    /// When the document was ready, and whether its lazy images were looked at between that and its load event.
+    priv ready_at: u64 = 0
+    priv lazy_looked: bool = false
+    /// Successful images already available to this document. Do not
+    /// let cache choices reveal which images another frame requested.
+    pub ready_images: Set<u32> = Set.new()
+    /// Nearby, off-screen lazy images count for network idle, not load.
+    pub passive_images: Set<u32> = Set.new()
+    /// Scroll position of the viewport.
+    pub scroll: base.Point = base.Point { x: 0.0, y: 0.0 }
+    /// Counts style passes, and the one whose images were last looked for.
+    pub style_pass: u64 = 0
+    /// Continuous document versions already checked by a synchronous
+    /// style read without any effective tree change.
+    priv inert_start: u64 = 0
+    priv inert_end: u64 = 0
+    /// Where scripts have written since load, by node and part (`dom.Place`): see `stirred`.
+    priv stirs: Map<u64, Stir> = Map.new()
+    priv swarms: Map<Kin, Swarm> = Map.new()
+    pub selected_range: Option<AbstractRange> = .None
+    pub style_images_at: u64 = 0
+    /// Nodes with `content-visibility: auto` that are near what shows. Whether all are, for a picture of the whole page.
+    pub sections: Set<u32> = Set.new()
+    pub sections_all: bool = false
+    /// The custom properties of the style asked for last, as computed styles list them.
+    pub custom_names: CustomNames = CustomNames {}
+    /// Loads that hold back this document's `load` event.
+    pub pending: u32 = 0
+    /// Where the page goes by itself: seconds, absolute URL and initiator.
+    pub refresh: Option<(f64, str, NavigationSource)> = .None
+    /// What `<meta http-equiv=refresh>` or the `Refresh` header asks for. It counts from the end of the load.
+    pub declared: Option<(f64, str, NavigationSource)> = .None
+}
+
+@derive(Copy)
+pub struct ImageUse {
+    pub ix: u32
+    pub density: f32
+    /// How often a script gave it the picture it had: `show_image`.
+    pub repeats: u32 = 0
+    /// What its `referrerpolicy` was then: `rule_code`.
+    pub rule: u32 = 0
+}
+
+/// How a document's bytes become a tree.
+@derive(Copy, Eq, Show)
+pub enum Shape { Html, Xml, Svg, Image, Text }
+
+/// What a request is for.
+pub enum Load {
+    Document
+    Sheet(u32)
+    Image(u32)
+    /// `FontWant` index.
+    Font(u32)
+    Script(u32)
+    Media { ix: u32, generation: u64 }
+    Preload(u32)
+    /// The list of system fonts or the saved index of them; then one of the files.
+    FontIndex
+    FontFile(FontRead)
+    /// Started by a script API, which gets the events.
+    Bound { api: u32, token: u32 }
+}
+
+pub struct Pending {
+    pub cause: Cause = Cause {}
+    pub doc: u32
+    pub what: Load
+    pub head: Option<net.Head> = .None
+    /// Fetch, XHR or module start. Zero for resources unrelated to settlement.
+    pub data_start: u64 = 0
+    /// Its answer can't tell a script anything: it was sent to outlive the page, or it's opaque.
+    pub mute: bool = false
+}
+
+pub struct BoundEvent { pub cause: Cause = Cause {}, pub doc: u32, pub api: u32, pub token: u32, pub event: net.Event }
+
+/// An image by URL, shared by every document of the page. Its pixels are decoded only when an
+/// output shows it: `Host.pictures`.
+pub struct ImageSlot {
+    /// Monotone: even one element use anywhere in the group rules out
+    /// the paint-only image-completion shortcut.
+    pub element_use: bool = false
+    /// A style names it as well.
+    pub style_use: bool = false
+    /// A redirect to a different origin must not expose referenced elements.
+    pub sprite_ok: bool = false
+    pub opaque: bool = false
+    /// Asked for with the `crossorigin` attribute by this origin, "" for any other request. When the
+    /// server agreed, scripts of that origin may read the pixels.
+    pub reader: str = ""
+    /// What `image_ix` and `Host.pictures` know it by, if not its URL: the same URL with and without
+    /// `crossorigin` are two requests, and one of them can fail.
+    pub key: str = ""
+    pub url: str
+    pub state: Ready
+    /// Natural size in image px, 0 for a side it doesn't have.
+    pub w: f32
+    pub h: f32
+    pub ratio: f32
+    pub svg: bool
+    /// Documents to lay out again when it arrives.
+    pub users: Vec<u32>
+}
+
+pub fn ImageSlot.name(s: ImageSlot) -> view str { if s.key.is_empty() { s.url } else { s.key } }
+
+priv struct Parked { doc: dom.Document, view: View }
+
+pub linear struct Host {
+    pub observe: bool = false
+    pub observation: u32 = 0
+    pub cause: Cause = Cause {}
+    pub changes: ChangeLog = ChangeLog {}
+    pub script_cache: js.ScriptCache = js.ScriptCache.new()
+    pub doc: dom.Document
+    pub bindings: Bindings = Bindings {}
+    pub slots: Slots = Slots {}
+    /// The DOM bindings' own state (dom_state.blood).
+    pub dom: DomState = DomState {}
+    pub network: NetworkState = NetworkState {}
+    pub services: ServiceState = ServiceState {}
+    pub work: WorkCount = WorkCount {}
+    pub canvases: CanvasBook = CanvasBook {}
+    pub platform: Platform = Platform {}
+    pub events: Events = Events {}
+    pub html_api: HtmlState = HtmlState {}
+    pub io: net.Handle
+    pub jit_stats: Vec<u64> = []
+    pub jit: Option<jsjit.Port> = .None
+    pub gl_pool: Option<webgl.Pool> = .None
+    pub view: View
+    pub o: PageOptions
+    /// Index of the document now in `doc` and `view`: 0 is the page itself, others are frames.
+    pub at: u32
+    /// Every other document, by index. The entry at `at` holds nothing of use.
+    priv parked: Vec<Parked>
+    /// Windows of this process, once there is more than the page itself: win_popup.blood.
+    pub tops: Vec<Top> = []
+    /// How many documents there will be when old ones are looked for again.
+    pub sweep_at: u32 = 32
+    /// The session history of each window, by context, and the journeys to make in them.
+    priv journals: Map<u32, Journal> = Map.new()
+    /// By browsing context: how its document came, and what the next one is to have as its state.
+    priv came: Map<u32, Came> = Map.new()
+    priv carry: Option<(u32, WireGraph)> = .None
+    /// The page wants to stay where it is: `ask_pages`.
+    priv stay: bool = false
+    /// `window.name` of frames and of the page itself, by context: it outlives documents.
+    window_names: Map<u32, str> = Map.new()
+    /// Window, steps, and the document whose script asked, or `NO_SLOT`.
+    pub travels: Vec<(u32, i64, u32)> = []
+    /// The context whose document hears `unload` now: nothing sends it elsewhere meanwhile.
+    unloading: u32 = NO_SLOT
+    /// Documents that went while a script ran, and whether another took their place: win_unload.blood.
+    leaving: Vec<u64> = []
+    telling: bool = false
+    objected: bool = false
+    /// Heaps of such documents, made new and waiting for a document.
+    pub free_heaps: Vec<u32> = []
+    /// How agent clusters of each origin are keyed in this group: the first document decides.
+    pub clusters: Map<str, bool> = Map.new()
+    pub loads: Map<u64, Pending>
+    /// Requests still running, and when that number last changed, for network idle.
+    pub active: u32
+    pub quiet_since: u64
+    /// Page time is being advanced: frames come further apart.
+    pub hurry: bool = false
+    pub quiet_two_since: u64
+    pub images: Vec<ImageSlot>
+    pub image_ix: Map<str, u32>
+    /// The pictures asked for now are those of style sheets.
+    pub css_pictures: bool = false
+    pub pictures: paint.Images
+    pub paint_cache: paint.Cache
+    pub db: fonts.FontDb
+    pub font: FontState
+    /// Events that came while something waited for others: handled first.
+    pub backlog: Vec<net.Event>
+    pub bound: Vec<BoundEvent>
+    /// Things a person debugging the page would want to know: failed loads, script errors.
+    pub notes: Vec<str>
+    priv rejection_counts: Map<str, u64> = Map.new()
+    pub task: Task = .None
+    pub result: str = ""
+    /// The promise `Page.evaluate` waits for, and the heap it's in.
+    priv awaited: Option<(u32, js.Root)> = .None
+    pub scheduler: Scheduler
+    pub tools: Tools
+    pub deadline: u64 = std.u64.MAX
+    pub settle_until: u64 = 0
+    pub settling: bool = false
+    pub settle_barrier: Option<u64> = .None
+    pub unsettled: bool = false
+    /// Time is up and the rest of the document is being read: its scripts are only markup now.
+    pub closing: bool = false
+    /// CSSOM, geometry, observers and animations: css_state.blood.
+    pub cssom: Cssom
+    pub clock: Stages
+}
+
+pub fn Host.new(move io: net.Handle, move o: PageOptions) -> Host {
+    let size = base.Size { w: o.width, h: o.height }
+    let clock = Stages.new()
+    let css = css.Engine.deferred(media_of(o, size))
+    let offline = io.offline
+    let view = fresh_view(move css, size)
+    let db = fonts.FontDb.new()
+    if !o.fixed_font.is_empty() { db.set_fixed_family(o.fixed_font) }
+    Host {
+        doc: dom.Document.new(), io: move io, view: move view, o: move o, at: 0
+        parked: []
+        loads: Map.new(), active: 0, quiet_since: now(), quiet_two_since: now(), images: [], image_ix: Map.new()
+        pictures: paint.Images.new(), paint_cache: paint.Cache.new(), db: move db, font: FontState {}, backlog: [], bound: [], notes: []
+        scheduler: Scheduler { epoch: now() }, tools: Tools { offline }, clock, cssom: Cssom.new()
+    }
+}
+
+pub fn View.new(o: PageOptions, size: base.Size) -> View {
+    fresh_view(css.Engine.deferred(media_of(o, size)), size)
+}
+
+priv fn fresh_view(move engine: css.Engine, size: base.Size) -> View {
+    View {
+        body: std.bytes.Bytes.new(), size, css: move engine
+        styles: css.Styles { of_node: [], pool: [], texts: [], pseudos: Map.new(), exprs: [], strings: [], version: 0 }
+        tree: empty_tree(size), images: Map.new(), frames: Map.new(), frame_pictures: Map.new()
+    }
+}
+
+priv fn empty_tree(size: base.Size) -> layout.Tree {
+    layout.Tree { boxes: [], lines: [], frags: [], runs: [], text: std.bytes.Bytes.new(), of_node: [], viewport: size, page: size, version: 0 }
+}
+
+pub fn media_of(o: PageOptions, size: base.Size) -> css.Media {
+    let screen = if o.phone && o.screen.w <= 0.0 { base.Size { w: o.width, h: o.height } } else { o.screen }
+    css.Media { device_width: screen.w, device_height: screen.h, standalone:o.standalone, scripting: o.scripts, width: size.w, height: size.h, resolution: o.scale, hover: o.pointing is .Mouse, pointer_none: o.pointing is .None, dark: o.dark, reduced_motion: o.reduced_motion, contrast: o.more_contrast, forced_colors: o.forced_colors, reduced_transparency: o.less_transparency, reduced_data: o.less_data, gamut: o.gamut, print: o.print }
+}
+
+/// Make document `ix` the current one. Cheap: two structs trade places.
+pub fn Host.enter(mut h: Host, ix: u32) {
+    if ix == h.at { return }
+    platform_enter(mut h.platform, h.at, ix)
+    // By way of the current document's own place, whose entry is of no use while it is away.
+    for i in [h.at, ix] {
+        std.mem.swap(mut h.doc, mut h.parked[i].doc)
+        std.mem.swap(mut h.view, mut h.parked[i].view)
+    }
+    h.at = ix
+    h.db.enter_document(ix)
+}
+
+/// Change the view of document `ix` without entering it.
+pub fn Host.view_at(mut h: Host, ix: u32, f: (mut View) -> ()) {
+    if ix == h.at { f(mut h.view) } else { f(mut h.parked[ix].view) }
+}
+
+/// A new empty document, not entered. Its index stays valid as long as the page.
+pub fn Host.add_document(mut h: Host, move view: View) -> u32 {
+    // Only frames need a spare slot. Avoid building a second UA cascade
+    // and DOM for every top-level page and offline runtime.
+    if h.parked.is_empty() { h.parked.push(Parked { doc: dom.Document.new(), view: View.new(h.o, h.view.size) }) }
+    let ix = h.parked.len().to_u32()
+    h.parked.push(Parked { doc: dom.Document.new(), view: move view })
+    ix
+}
+
+pub fn Host.documents(h: Host) -> u32 { std.num.max(h.parked.len().to_u32(), 1) }
+
+/// `reference` made absolute the way the current document does it, or `None` when it's not a URL.
+pub fn Host.resolve(h: Host, reference: str) -> Option<str> { resolve(h.doc, reference) }
+
+pub fn resolve(d: dom.Document, reference: str) -> Option<str> {
+    let from: view str = if d.base_url.is_empty() { d.url } else { d.base_url }
+    match try std.url.resolve(from, reference) {
+        .Ok(u) => .Some(u.text.clone())
+        .Err(_) => .None
+    }
+}
+
+/// Where the time went, in microseconds, for `--timings`. A stage may run several times: its times
+/// add up. `mark` costs one clock read.
+pub struct Stages { pub turns: Vec<(str,u64)> = [], priv birth: u64 = 0, pub layouts: Vec<LayoutPass> = [], pub names: Vec<str>, pub us: Vec<u64>, priv last: u64 }
+
+pub fn Stages.new() -> Stages { let t = std.perf.now_ns(); Stages { names: [], us: [], last: t, birth: t } }
+
+/// Start timing now, forgetting the time since the last mark.
+pub fn Stages.start(mut s: Stages) { s.last = std.perf.now_ns() }
+
+/// Count the time since the last mark or start as `name`.
+pub fn Stages.mark(mut s: Stages, name: str) {
+    let now = std.perf.now_ns()
+    let took = (now - s.last) / 1000
+    s.last = now
+    s.add(name, took)
+}
+
+pub fn Stages.add(mut s: Stages, name: str, us: u64) {
+    for i in 0..s.names.len() {
+        if s.names[i] == name {
+            s.us[i] += us
+            return
+        }
+    }
+    s.names.push(base.own(name))
+    s.us.push(us)
+}

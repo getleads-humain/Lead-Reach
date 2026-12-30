@@ -1,0 +1,96 @@
+namespace web
+
+/// What a page with `body` wrote to `L`, once there are `count` entries and a little later.
+priv fn handler_page(body: str, count: u32) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("<script>var L=[]</script>$body")?
+    defer p.close()
+    let _ = p.wait_for_function("L.length>=$count", 1500) catch { LoadError { .. } => {} }
+    let _ = p.evaluate("new Promise(r=>setTimeout(r,20))")?
+    p.evaluate("L.join(' ')")?
+}
+
+test "handler attributes: a frameset hears load in a document without scripts" {
+    assert handler_page("<iframe srcdoc=\"<frameset onload='parent.L.push(event.type)'></frameset>\"></iframe>", 1)? == "\"load\""
+}
+
+test "handler attributes: a body hears storage in a document without scripts" {
+    assert handler_page("<iframe srcdoc=\"<body onstorage='parent.L.push(event.type,event.newValue)'>\" onload='localStorage.x=1'></iframe>", 2)? == "\"storage 1\""
+}
+
+test "handler attributes: print() is announced before and after" {
+    assert handler_page("<script>onbeforeprint=()=>L.push('before');onafterprint=()=>L.push('after');print();L.push('done')</script>", 3)? == "\"done before after\""
+}
+
+
+test "handler attributes: print during parse waits for load, then preserves event order" {
+    assert handler_page("<script>print();L.push('script')</script><script>onbeforeprint=()=>L.push('before');onafterprint=()=>L.push('after')</script>", 3)? == "\"script before after\""
+}
+
+test "handler attributes: printing a page reaches embedded documents" {
+    assert handler_page("<iframe srcdoc=\"<script>onbeforeprint=()=>parent.L.push('child-before');onafterprint=()=>parent.L.push('child-after')</script>\"></iframe><script>onbeforeprint=()=>L.push('parent-before');onafterprint=()=>L.push('parent-after');setTimeout(print,0)</script>", 4)? == "\"parent-before child-before parent-after child-after\""
+}
+
+test "handler attributes: a nested frame prints itself and its descendants" {
+    assert handler_page("<iframe srcdoc=\"<iframe srcdoc=&quot;&lt;script&gt;onbeforeprint=()=>parent.parent.L.push('grand-before');onafterprint=()=>parent.parent.L.push('grand-after')&lt;/script&gt;&quot;></iframe><script>onbeforeprint=()=>parent.L.push('child-before');onafterprint=()=>parent.L.push('child-after');setTimeout(print,0)</script>\"></iframe>", 4)? == "\"child-before grand-before child-after grand-after\""
+}
+
+test "handler attributes: sandboxed caller without allow-modals does not print" {
+    assert handler_page("<script>onmessage=e=>L.push(e.data)</script><iframe sandbox=allow-scripts srcdoc=\"<script>onbeforeprint=()=>parent.postMessage('before','*');onafterprint=()=>parent.postMessage('after','*');setTimeout(print,0)</script>\"></iframe>", 0)? == "\"\""
+}
+
+test "handler attributes: sandboxed caller with allow-modals prints" {
+    assert handler_page("<script>onmessage=e=>L.push(e.data)</script><iframe sandbox=\"allow-scripts allow-modals\" srcdoc=\"<script>onbeforeprint=()=>parent.postMessage('before','*');onafterprint=()=>parent.postMessage('after','*');setTimeout(print,0)</script>\"></iframe>", 2)? == "\"before after\""
+}
+
+test "handler attributes: nested child cannot reenter an active print" {
+    assert handler_page("<iframe srcdoc=\"<iframe srcdoc=&quot;&lt;script&gt;onbeforeprint=()=>{parent.parent.L.push('grand-before');print()};onafterprint=()=>parent.parent.L.push('grand-after')&lt;/script&gt;&quot;></iframe><script>onbeforeprint=()=>parent.L.push('child-before');onafterprint=()=>parent.L.push('child-after');setTimeout(print,0)</script>\"></iframe>", 4)? == "\"child-before grand-before child-after grand-after\""
+}
+
+test "handler attributes: reentrant print is ignored" {
+    assert handler_page("<script>onbeforeprint=()=>{L.push('before');print()};onafterprint=()=>L.push('after');print()</script>", 2)? == "\"before after\""
+}
+
+test "handler attributes: printing child cannot start an overlapping parent print" {
+    assert handler_page("<script>onbeforeprint=()=>L.push('parent')</script><iframe srcdoc=\"<script>let once=false;onbeforeprint=()=>{parent.L.push('before');if(!once){once=true;parent.print();print()}};onafterprint=()=>parent.L.push('after');setTimeout(print,0)</script>\"></iframe>", 2)? == "\"before after\""
+}
+
+test "handler attributes: policy-denied print is inert" {
+    let p = input_page("<script>var L=[];onbeforeprint=()=>L.push('before');onafterprint=()=>L.push('after')</script>")?
+    defer p.close()
+    p.host.view.no_modals = true
+    assert p.evaluate("print();L.join(' ')")? == "\"\""
+}
+
+test "handler attributes: allowed print remains observable" {
+    let p = input_page("<script>var L=[];onbeforeprint=()=>L.push('before');onafterprint=()=>L.push('after')</script>")?
+    defer p.close()
+    assert p.evaluate("print();L.join(' ')")? == "\"before after\""
+}
+
+test "handler attributes: popup print follows every enforced response sandbox" {
+    let permit = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox"
+    let restrict = "sandbox allow-scripts allow-popups"
+    for policy in [permit.clone(), restrict.clone(), "$permit, $restrict", "$restrict, $permit"] {
+        let p = input_page("<p>opener</p>")?
+        defer p.close()
+        let head = net.Head { status: 200, status_text: "OK", url: "https://events.test/", redirected: false, protocol: "h2",
+            headers: [net.Header { name: "content-security-policy", value: policy.clone() }] }
+        csp_document(mut p.host, head)
+        assert p.host.view.no_modals
+        let popup = open_top(mut p.host, true, "", base.Size { w: 300.0, h: 200.0 })
+        assert p.host.parked[popup].view.no_modals == (policy != permit)
+    }
+}
+
+test "handler attributes: globals named d and f are the page's own" {
+    let p = input_page("<script>var L=[],d={go(){L.push('go')}};function f(){L.push('f')}</script><button id=a onclick='f();d.go()'>a</button><form name=q><input name=n value=v><button id=b type=button onclick='f();d.go();L.push(n.value,method,readyState.length>0)'>b</button></form>")?
+    defer p.close()
+    assert p.evaluate("document.querySelector('#a').click();L.join(' ')")? == "\"f go\""
+    assert p.evaluate("L=[];document.querySelector('#b').click();L.join(' ')")? == "\"f go v get true\""
+}
+
+test "handler attributes: a page's own property called arguments is not in the way" {
+    let p = input_page("<script>var L=[];document.arguments=[];</script><form name=q><input name=n value=v><button id=b type=button onclick='L.push(n.value,method,this.id,arguments.length,document.arguments.length)'>b</button></form><button id=a onclick='L.push(this.id,arguments[0].type)'>a</button>")?
+    defer p.close()
+    assert p.evaluate("document.querySelector('#b').click();document.querySelector('#a').click();L.join(' ')")? == "\"v get b 1 0 a click\""
+}

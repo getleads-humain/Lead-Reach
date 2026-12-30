@@ -1,0 +1,570 @@
+namespace js
+
+priv fn install_array(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: array_dispatch })
+    let p = rt.proto(P_ARRAY)
+    let ctor = rt.new_ctor(m, 0, "Array", 1, p)
+    rt.set_intrinsic(F_ARRAY, ctor)
+    rt.define_global("Array", ctor)
+    rt.install(ctor, m, [
+        Def { name: "isArray", id: 1, len: 1 }, Def { name: "of", id: 2 }
+        Def { name: "from", id: 3, len: 1 }, Def { name: "@@species", id: 4, kind: .Getter }
+    ])
+    rt.install(p, m, [
+        Def { name: "toString", id: 5 }, Def { name: "join", id: 6, len: 1 }
+        Def { name: "push", id: 7, len: 1 }, Def { name: "pop", id: 8 }
+        Def { name: "slice", id: 9, len: 2 }, Def { name: "at", id: 10, len: 1 }
+        Def { name: "indexOf", id: 11, len: 1 }, Def { name: "includes", id: 12, len: 1 }
+        Def { name: "lastIndexOf", id: 13, len: 1 }, Def { name: "fill", id: 14, len: 1 }
+        Def { name: "concat", id: 15, len: 1 }, Def { name: "reverse", id: 16 }
+        Def { name: "shift", id: 17 }, Def { name: "unshift", id: 18, len: 1 }
+        Def { name: "sort", id: 19, len: 1 }, Def { name: "map", id: 20, len: 1 }
+        Def { name: "filter", id: 21, len: 1 }, Def { name: "some", id: 22, len: 1 }
+        Def { name: "every", id: 23, len: 1 }, Def { name: "forEach", id: 24, len: 1 }
+        Def { name: "find", id: 25, len: 1 }, Def { name: "findIndex", id: 26, len: 1 }
+        Def { name: "reduce", id: 27, len: 1 }, Def { name: "reduceRight", id: 28, len: 1 }
+        Def { name: "findLast", id: 29, len: 1 }, Def { name: "findLastIndex", id: 30, len: 1 }
+        Def { name: "splice", id: 31, len: 2 }, Def { name: "copyWithin", id: 32, len: 2 }
+        Def { name: "toSorted", id: 33, len: 1 }, Def { name: "toReversed", id: 34 }
+        Def { name: "with", id: 35, len: 2 }, Def { name: "toSpliced", id: 36, len: 2 }
+    ])
+}
+
+priv fn array_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = array_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = result
+    true
+}
+
+priv fn array_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let this = rt.this(a)
+    let x = rt.arg(a, 0)
+    let y = rt.arg(a, 1)
+    let z = rt.arg(a, 2)
+    if id == 1 { return Value.bool(rt.is_array(x)?) }
+    if id == 4 { return this }
+    if id == 2 && this != rt.proto(F_ARRAY) { return lib_array_of(mut rt, this, a)? }
+    if id == 0 || id == 2 {
+        let proto = if id == 0 { rt.proto_from_new_target(P_ARRAY)? } else { rt.proto(P_ARRAY) }
+        let result = rt.new_array([])
+        if proto != rt.proto(P_ARRAY) { rt.change_proto(result.ix(), proto.ix()) }
+        if id == 0 && a.argc == 1 && x.is_number() {
+            let len = x.as_num().to_u32()
+            if len.to_f64() != x.as_num() { fail rt.range_error("Invalid array length") }
+            rt.set_array_len(result.ix(), len)
+        } else {
+            for i in 0u32..a.argc {
+                let v = rt.arg(a, i)
+                rt.array_push(result, v)
+            }
+        }
+        return result
+    }
+    if id == 3 { return lib_array_from(mut rt, this, x, y, z)? }
+    if id == 19 || id == 33 {
+        if !x.is_undefined() && !rt.is_callable(x) { fail rt.type_error("Invalid compare function") }
+    }
+    let o = rt.to_object(this)?
+    if id == 5 {
+        let f = rt.get(o, js.sym.JOIN)?
+        if rt.is_callable(f) { return rt.call(f, o, [])? }
+        return object_string(mut rt, o)?
+    }
+    if id == 15 { return lib_array_concat(mut rt, o, a)? }
+    let n = rt.length_of(o)?
+    if id == 6 { return array_join(mut rt, o, n, x)? }
+    if id == 7 {
+        if n + a.argc.to_u64() > 9007199254740991 { fail rt.type_error("Invalid array length") }
+        if rt.class_of(o) == CLASS_ARRAY && n + a.argc.to_u64() <= 0xFFFF_FFFF && !rt.inherits_elements(o.ix()) &&
+            rt.heap[o.ix()] & (HF_FIXED_LENGTH | HF_NO_EXTEND) == 0 {
+            for i in 0u32..a.argc {
+                let v = rt.arg(a, i)
+                rt.array_push(o, v)
+            }
+        } else {
+            for i in 0u32..a.argc {
+                let key = rt.key_at(n + i.to_u64())
+                let v = rt.arg(a, i)
+                rt.set(o, key, v)?
+            }
+            rt.set(o, js.sym.LENGTH, Value.uint(n + a.argc.to_u64()))?
+        }
+        return Value.uint(n + a.argc.to_u64())
+    }
+    if id == 8 {
+        if n == 0 { rt.set(o, js.sym.LENGTH, Value.int(0))?; return UNDEFINED }
+        let list = free_list(rt, o, n)
+        if list != 0 {
+            let last = rt.list_get(list, n.to_u32() - 1)
+            rt.list_set(list, n.to_u32() - 1, EMPTY)
+            rt.set_array_len(o.ix(), n.to_u32() - 1)
+            return if last.is_empty() { UNDEFINED } else { last }
+        }
+        let k = rt.key_at(n - 1)
+        let result = rt.get(o, k)?
+        delete_required(mut rt, o, k)?
+        rt.set(o, js.sym.LENGTH, Value.uint(n - 1))?
+        return result
+    }
+    if id == 10 || id == 35 {
+        let rel = rt.to_integer(x)?
+        let pos = if rel < 0.0 { n.to_f64() + rel } else { rel }
+        if pos < 0.0 || pos >= n.to_f64() {
+            if id == 10 { return UNDEFINED }
+            fail rt.range_error("Index out of range")
+        }
+        if id == 10 {
+            let k = rt.key_at(pos.to_u64())
+            return rt.get(o, k)?
+        }
+        if n > 0xFFFF_FFFF { fail rt.range_error("Invalid array length") }
+        let out = rt.new_array([])
+        for i in 0..n {
+            if i % 256 == 0 { rt.poll()? }
+            let v = if i == pos.to_u64() { y } else { rt.get(o, Key.index(i.to_u32()))? }
+            rt.array_push(out, v)
+        }
+        return out
+    }
+    if id >= 11 && id <= 13 {
+        let miss = if id == 12 { FALSE } else { Value.int(-1) }
+        if n == 0 { return miss }
+        let from = if id == 13 && a.argc < 2 { n.to_f64() - 1.0 } else { rt.to_integer(y)? }
+        let start = if from < 0.0 { n.to_f64() + from } else { from }
+        if id == 13 && start < 0.0 { return miss }
+        let lo = if id == 13 { 0 } else { start.to_u64() }
+        let hi = if id == 13 { std.num.min(n - 1, start.to_u64()) + 1 } else { n }
+        let quick = find_dense(mut rt, o, n, id, x, lo, hi)
+        if !quick.is_empty() { return quick }
+        for j in lo..hi {
+            if j % 256 == 0 { rt.poll()? }
+            let i = if id == 13 { hi - 1 - j } else { j }
+            let k = rt.key_at(i)
+            if id != 12 && !rt.has(o, k)? { continue }
+            let v = rt.get(o, k)?
+            if id == 12 {
+                if rt.same_value_zero(v, x) { return TRUE }
+            } else if rt.strict_eq(v, x) { return Value.uint(i) }
+        }
+        return miss
+    }
+    if id == 9 || id == 14 {
+        let lo = rt.to_position(if id == 9 { x } else { y }, n, 0)?
+        let hi = rt.to_position(if id == 9 { y } else { z }, n, n)?
+        if id == 9 { return array_slice(mut rt, o, lo, hi)? }
+        let list = free_list(rt, o, n)
+        if list != 0 {
+            for i in lo..hi { rt.list_set(list, i.to_u32(), x) }
+            return o
+        }
+        for i in lo..hi {
+            if i % 256 == 0 { rt.poll()? }
+            let key = rt.key_at(i)
+            rt.set(o, key, x)?
+        }
+        return o
+    }
+    if id == 16 || id == 34 {
+        let result = if id == 34 { rt.new_array([]) } else { o }
+        if id == 34 && n > 0xFFFF_FFFF { fail rt.range_error("Invalid array length") }
+        let count = if id == 34 { n } else { n / 2 }
+        let list = if id == 16 { free_list(rt, o, n) } else { 0 }
+        if list != 0 {
+            for i in 0u32..count.to_u32() {
+                let v = rt.list_get(list, i)
+                rt.list_set(list, i, rt.list_get(list, n.to_u32() - 1 - i))
+                rt.list_set(list, n.to_u32() - 1 - i, v)
+            }
+            return o
+        }
+        for i in 0..count {
+            if i % 256 == 0 { rt.poll()? }
+            let l = rt.key_at(i)
+            let r = rt.key_at(n - 1 - i)
+            if id == 34 {
+                let value = rt.get(o, r)?
+                rt.array_push(result, value)
+            } else {
+                let left = maybe_element(mut rt, o, l)?
+                let right = maybe_element(mut rt, o, r)?
+                if left.is_empty() && right.is_empty() { continue }
+                write_element(mut rt, o, l, right)?
+                write_element(mut rt, o, r, left)?
+            }
+        }
+        return result
+    }
+    if id == 19 && n < 2 { return o }
+    if id == 19 || id == 33 { return array_sort(mut rt, o, n, x, id == 33)? }
+    if id == 17 || id == 18 || id >= 31 { return rearrange(mut rt, o, n, id, a)? }
+    array_callback(mut rt, o, n, id, a)?
+}
+
+priv fn array_join(mut rt: Runtime, o: Value, n: u64, sep: Value) -> Value fails { Throw } {
+    let s = if sep.is_undefined() { rt.str_unit(44) } else { rt.to_string(sep)? }
+    if rt.joining.contains(o) { return EMPTY_STRING }
+    if n >= 4 && n <= 4096 && rt.class_of(o) == CLASS_ARRAY {
+        let fast = join_bytes(mut rt,o,n.to_u32(),s)?
+        if !fast.is_empty() { return fast }
+    }
+    rt.joining.push(o)
+    defer { rt.joining.truncate(rt.joining.len() - 1) }
+    let buf = StrBuf.new()
+    for i in 0..n {
+        if i % 256 == 0 { rt.poll()? }
+        if i > 0 { buf.push_value(mut rt, s) }
+        let v = element(mut rt, o, i)?
+        if !v.is_nullish() {
+            let text = rt.to_string(v)?
+            buf.push_value(mut rt, text)
+        }
+        if buf.len() > MAX_STRING || buf.len() > rt.heap_limit / 2 { fail rt.range_error("Invalid string length") }
+    }
+    rt.build(move buf)
+}
+
+priv fn array_slice(mut rt: Runtime, o: Value, lo: u64, hi: u64) -> Value fails { Throw } {
+    let count = hi.saturating_sub(lo)
+    let ctor = array_species_ctor(mut rt, o)?
+    let result = array_alloc(mut rt, ctor, count)?
+    if ctor.is_undefined() && count > 0 && count <= 1048576 && rt.is_dense(o) && hi <= rt.array_len(o.ix()) && !rt.inherits_elements(o.ix()) {
+        let from = rt.elems(o.ix()).to_u64() + lo + 1
+        let to = rt.elems(result.ix()).to_u64() + 1
+        rt.heap.copy_within(to, from, count)
+        return result
+    }
+    for i in lo..hi {
+        if i % 256 == 0 { rt.poll()? }
+        let k = rt.key_at(i)
+        if rt.has(o, k)? {
+            let value = rt.get(o, k)?
+            rt.create(result, rt.key_at(i - lo), value)?
+        }
+    }
+    rt.set(result, js.sym.LENGTH, Value.uint(count))?
+    result
+}
+
+priv fn array_callback(mut rt: Runtime, o: Value, n: u64, id: u32, a: Args) -> Value fails { Throw } {
+    let f = rt.arg(a, 0)
+    if !rt.is_callable(f) { fail rt.type_error("Invalid callback") }
+    let receiver = rt.arg(a, 1)
+    let reduce = id == 27 || id == 28
+    let acc = if a.argc >= 2 { receiver } else { EMPTY }
+    let species = if id == 20 || id == 21 { array_species_ctor(mut rt, o)? } else { UNDEFINED }
+    let dense = rt.class_of(o) == CLASS_ARRAY
+    let batch = dense && n >= 16 && n <= jsjit.BATCH && rt.host.jit.is_some() && rt.class_of(f) == CLASS_FUNCTION &&
+        rt.funcs[rt.hidden(f, 0).ix()].batch != 0
+    // A private output needs holes only on fallback. No species code
+    // or element read may run while the length is provisional.
+    let delayed = batch && id == 20 && species.is_undefined()
+    let result = if id == 20 || id == 21 { array_alloc(mut rt, species, if id == 20 && !delayed { n } else { 0 })? } else { UNDEFINED }
+    // A custom species can expose the output, even alias the input.
+    let list_out = if id == 20 && species.is_undefined() { rt.elems(result.ix()) } else { 0 }
+    let output: u64 = 0
+    let predicate = if n >= 64 && id >= 21 && id <= 26 && receiver.is_undefined() && rt.host.jit.is_some() {
+        string_predicate(rt, f)
+    } else { Predicate {} }
+    // For `call_rooted`. The callback, its receiver and what `acc` was are arguments.
+    let _ = rt.push(o)
+    let _ = rt.push(result)
+    let item = rt.push(UNDEFINED)
+    if batch && (delayed || (id == 21 && species.is_undefined()) || (id == 27 && acc.is_int())) {
+        let v = batch_callback(mut rt, f, o, result, id, receiver, n.to_u32())?
+        if !v.is_empty() { return v }
+        if delayed {
+            list_out = rt.new_list(n.to_u32())
+            set_elems(mut rt, result.ix(), list_out)
+            rt.set_array_len(result.ix(), n.to_u32())
+        }
+    }
+    let begin = if batch && id == 24 && receiver.is_undefined() {
+        update_prefix(mut rt, f, o, n.to_u32(), item)?.to_u64()
+    } else { 0u64 }
+    for j in begin..n {
+        if j % 256 == 0 { rt.poll()? }
+        let i = if id >= 28 { n - j - 1 } else { j }
+        // The callback can shrink or reallocate the source, remove an
+        // element or replace it with an accessor. Reload the list each time.
+        let v = EMPTY
+        if dense {
+            let list = rt.elems(o.ix())
+            if i < rt.list_cap(list) { v = rt.list_get(list, i.to_u32()) }
+        }
+        if v.is_empty() {
+            let key = rt.key_at(i)
+            if (id < 25 || reduce) && !rt.has(o, key)? { continue }
+            v = rt.get(o, key)?
+        }
+        if reduce {
+            if acc.is_empty() { acc = v }
+            else { acc = rt.call_rooted(f, UNDEFINED, [acc, v, Value.uint(i), o])? }
+            continue
+        }
+        rt.put(item, v)
+        let x = if predicate.method == NIL { EMPTY } else { predicate_value(mut rt, predicate, f, v) }
+        if x.is_empty() { x = rt.call_rooted(f, receiver, [v, Value.uint(i), o])? }
+        let yes = rt.truthy(x)
+        match id {
+            20 => {
+                if list_out != 0 { rt.list_set(list_out, i.to_u32(), x) }
+                else { rt.create(result, rt.key_at(i), x)? }
+            }
+            21 => {
+                if yes {
+                    if species.is_undefined() && output < 0xFFFF_FFFF { rt.array_push(result, v) }
+                    else { rt.create(result, rt.key_at(output), v)? }
+                    output += 1
+                }
+            }
+            22 => { if yes { return TRUE } }
+            23 => { if !yes { return FALSE } }
+            25 | 29 => { if yes { return v } }
+            26 | 30 => { if yes { return Value.uint(i) } }
+            _ => {}
+        }
+    }
+    if reduce {
+        if acc.is_empty() { fail rt.type_error("Reduce of empty array with no initial value") }
+        return acc
+    }
+    match id { 22 => FALSE, 23 => TRUE, 26 | 30 => Value.int(-1), _ => result }
+}
+
+priv fn delete_required(mut rt: Runtime, o: Value, k: Key) fails { Throw } {
+    if !rt.delete(o, k)? { fail rt.type_error("Cannot delete array element") }
+}
+
+priv fn maybe_element(mut rt: Runtime, o: Value, k: Key) -> Value fails { Throw } {
+    if rt.has(o, k)? { rt.get(o, k)? } else { EMPTY }
+}
+
+priv fn write_element(mut rt: Runtime, o: Value, k: Key, v: Value) fails { Throw } {
+    if v.is_empty() { delete_required(mut rt, o, k)? } else { rt.set(o, k, v)? }
+}
+
+priv fn rearrange(mut rt: Runtime, o: Value, n: u64, id: u32, a: Args) -> Value fails { Throw } {
+    let lo = if id < 19 { 0 } else { rt.to_position(rt.arg(a, 0), n, 0)? }
+    if id == 32 {
+        let from = rt.to_position(rt.arg(a, 1), n, 0)?
+        let end = rt.to_position(rt.arg(a, 2), n, n)?
+        let count = std.num.min(n - lo, end.saturating_sub(from))
+        if count == 0 { return o }
+        // Argument conversion can change the array. Check it afterwards, then move holes
+        // with the values, in the same direction and polling intervals as the loop below.
+        let list = free_list(rt, o, n)
+        if list != 0 {
+            if lo == from { return o }
+            let first = list.to_u64() + 1
+            let done = 0u64
+            while done < count {
+                rt.poll()?
+                let size = std.num.min(count - done, 256)
+                let i = if lo > from { count - done - size } else { done }
+                rt.heap.copy_within(first + lo + i, first + from + i, size)
+                done += size
+            }
+            return o
+        }
+        for j in 0..count {
+            if j % 256 == 0 { rt.poll()? }
+            let i = if lo > from { count - j - 1 } else { j }
+            let src = rt.key_at(from + i)
+            let dest = rt.key_at(lo + i)
+            let v = maybe_element(mut rt, o, src)?
+            write_element(mut rt, o, dest, v)?
+        }
+        return o
+    }
+    let remove = if id == 17 { std.num.min(n, 1) } else if id == 18 || a.argc == 0 { 0 }
+        else if a.argc == 1 { n - lo } else { std.num.min(n - lo, rt.to_integer(rt.arg(a, 1))?.to_u64()) }
+    let add = if id == 18 { a.argc.to_u64() } else if id == 17 { 0 } else { a.argc.to_u64().saturating_sub(2) }
+    let len = n - remove + add
+    if len > 9007199254740991 { fail rt.type_error("Invalid length") }
+    if id == 36 {
+        if len > 0xFFFF_FFFF { fail rt.range_error("Invalid array length") }
+        let out = rt.new_array([])
+        for i in 0..len {
+            if i % 256 == 0 { rt.poll()? }
+            let value = if i >= lo && i < lo + add { rt.arg(a, (i - lo).to_u32() + 2) }
+                else { rt.get(o, rt.key_at(if i < lo { i } else { i - add + remove }))? }
+            rt.array_push(out, value)
+        }
+        return out
+    }
+    let result = if id == 17 && n > 0 { rt.get(o, Key.index(0))? } else if id == 31 { array_slice(mut rt, o, lo, lo + remove)? }
+        else if id == 18 { Value.uint(len) } else { UNDEFINED }
+    if open_gap(mut rt, o, n, lo, remove, add) {
+        let list = rt.elems(o.ix())
+        for i in 0..add { rt.list_set(list, (lo + i).to_u32(), rt.arg(a, i.to_u32() + (if id == 18 { 0 } else { 2 }))) }
+        return result
+    }
+    if remove != add {
+        let count = n - lo - remove
+        for j in 0..count {
+            if j % 256 == 0 { rt.poll()? }
+            let i = lo + (if add > remove { count - j - 1 } else { j })
+            let from = rt.key_at(i + remove)
+            let to = rt.key_at(i + add)
+            let v = maybe_element(mut rt, o, from)?
+            write_element(mut rt, o, to, v)?
+        }
+        for j in 0..n.saturating_sub(len) {
+            if j % 256 == 0 { rt.poll()? }
+            let k = rt.key_at(n - 1 - j)
+            delete_required(mut rt, o, k)?
+        }
+    }
+    for i in 0..add {
+        let k = rt.key_at(lo + i)
+        let v = rt.arg(a, i.to_u32() + (if id == 18 { 0 } else { 2 }))
+        rt.set(o, k, v)?
+    }
+    rt.set(o, js.sym.LENGTH, Value.uint(len))?
+    result
+}
+
+/// Collect first, then stable bottom-up merges. Comparator calls may change the original.
+priv fn array_sort(mut rt: Runtime, o: Value, n: u64, compare: Value, copy: bool) -> Value fails { Throw } {
+    if n > rt.heap_limit / 16 { fail rt.range_error("Array too large to sort") }
+    if !compare.is_undefined() && n <= 131072 && rt.class_of(o) == CLASS_ARRAY {
+        let f = sort_callback(rt, compare)
+        if f.numbers {
+            let list = if copy {
+                let oh = rt.heap[o.ix()]
+                let l = rt.elems(o.ix())
+                if oh & HF_LAZY == 0 && rt.shapes[oh.to_u32()].flags & SF_INDEXES == 0 && n <= rt.list_cap(l) { l } else { 0 }
+            } else { free_list(rt, o, n) }
+            if list != 0 {
+                if n < 2 {
+                    if !copy { return o }
+                    let out = rt.new_array_sized(n.to_u32())
+                    if n == 1 {
+                        let v = rt.list_get(list, 0)
+                        if !v.is_empty() { rt.list_set(rt.elems(out.ix()), 0, v); return out }
+                    } else { return out }
+                } else if !copy {
+                    if sort_dense_ints(mut rt, list, n, f.descending)? { return o }
+                } else {
+                    let all_ints = true
+                    let first = list.to_u64() + 1
+                    for i in 0..n { if rt.heap[first + i] >> 48 != TAG_INT { all_ints = false; break } }
+                    if all_ints {
+                        let out = rt.new_array_sized(n.to_u32())
+                        let dst = rt.elems(out.ix())
+                        std.buf.copy_within<u64>(mut rt.heap.items, dst.to_u64() + 1, first, n)
+                        if sort_dense_ints(mut rt, dst, n, f.descending)? { return out }
+                    }
+                }
+            }
+        }
+    }
+    let items: Vec<Value> = []
+    for i in 0..n {
+        if i % 256 == 0 { rt.poll()? }
+        let list = if rt.class_of(o) == CLASS_ARRAY { rt.elems(o.ix()) } else { 0 }
+        let v = if i < rt.list_cap(list) { rt.list_get(list, i.to_u32()) } else { EMPTY }
+        if !v.is_empty() { items.push(v); continue }
+        let k = rt.key_at(i)
+        if copy || rt.has(o, k)? { items.push(rt.get(o, k)?) }
+    }
+    let size = items.len()
+    // With a comparator `undefined` takes no part and comes last.
+    let known = size
+    if !compare.is_undefined() {
+        known = 0
+        for i in 0..size { if !items[i].is_undefined() { items[known] = items[i]; known += 1 } }
+        for i in known..size { items[i] = UNDEFINED }
+    }
+    // For `call_rooted`: sorting only moves them about.
+    let held = rt.new_list(size.to_u32())
+    for i in 0..size { rt.list_set(held, i.to_u32(), items[i]) }
+    let _ = rt.push(o)
+    let _ = rt.push(Value.cell(held))
+    if !compare.is_undefined() {
+        items.truncate(known)
+        tim_sort(mut rt, compare, mut items)?
+        for _k in known..size { items.push(UNDEFINED) }
+    }
+    let temp = if compare.is_undefined() { Vec.filled(size, UNDEFINED) } else { [] }
+    let width: u64 = if compare.is_undefined() { 1 } else { size }
+    while width < size {
+        let start: u64 = 0
+        while start < size {
+            let mid = std.num.min(start + width, size)
+            let end = std.num.min(mid + width, size)
+            let l = start
+            let r = mid
+            for i in start..end {
+                if i % 256 == 0 { rt.poll()? }
+                let take_left = if r == end { true } else if l == mid { false }
+                    else { in_order(mut rt, items[l], items[r])? }
+                if take_left { temp[i] = items[l]; l += 1 } else { temp[i] = items[r]; r += 1 }
+            }
+            start = end
+        }
+        std.mem.swap(mut temp, mut items)
+        width *= 2
+    }
+    if copy { return rt.new_array(items) }
+    let list = free_list(rt, o, n)
+    if list != 0 {
+        for i in 0..n { rt.list_set(list, i.to_u32(), if i < size { items[i] } else { EMPTY }) }
+        return o
+    }
+    for i in 0..n {
+        if i % 256 == 0 { rt.poll()? }
+        let k = rt.key_at(i)
+        if i < size { rt.set(o, k, items[i])? } else { delete_required(mut rt, o, k)? }
+    }
+    o
+}
+
+/// The order without a comparator: as text.
+priv fn in_order(mut rt: Runtime, a: Value, b: Value) -> bool fails { Throw } {
+    if b.is_undefined() { return true }
+    if a.is_undefined() { return false }
+    let x = rt.to_string(a)?
+    let y = rt.to_string(b)?
+    !(rt.str_cmp(x, y) is .Greater)
+}
+
+/// A dense list of flat strings has no coercions or user code. Size
+/// the result once, then append in the existing Latin-1 arena. No view
+/// crosses a potential growth of that arena.
+priv fn join_bytes(mut rt: Runtime, array: Value, n: u32, separator: Value) -> Value fails { Throw } {
+    let list = rt.elems(array.ix())
+    if rt.heap[separator.ix()] & (HF_WIDE|HF_ROPE) != 0 ||
+        n != rt.array_len(array.ix()) || n > rt.list_cap(list) { return EMPTY }
+    let width = rt.str_len(separator).to_u64()
+    let len = width*(n-1).to_u64()
+    let first = list.to_u64()+1
+    for bits in rt.heap[first..first+n.to_u64()] {
+        if bits>>48 != TAG_STRING { return EMPTY }
+        let h = rt.heap[bits.to_u32()]
+        if h & (HF_WIDE|HF_ROPE) != 0 { return EMPTY }
+        len += h.to_u32().to_u64()
+    }
+    if len < 2 || len > 262144 || len > rt.heap_limit/2 ||
+        rt.live_bytes+rt.debt+len+4096 > rt.heap_limit || rt.latin.len()+len > 0x7FFF_FFFF { return EMPTY }
+    let start = rt.latin.len()
+    let off = rt.heap[separator.ix()+1].to_u32().to_u64()
+    let sep = if width == 1 { rt.latin[off] } else { 0u8 }
+    latin_room(mut rt,len)
+    for i in 0u32..n {
+        if i != 0 && i&255 == 0 { rt.poll()? }
+        if i != 0 {
+            if width == 1 { rt.latin.push(sep) }
+            else if width != 0 {
+                let to = rt.latin.len()
+                std.buf.copy_within<u8>(mut rt.latin.items,to,off,width)
+            }
+        }
+        let v = rt.heap[list+1+i].to_u32()
+        let at = rt.heap[v+1].to_u32().to_u64()
+        let count = rt.heap[v].to_u32().to_u64()
+        let to = rt.latin.len()
+        if count > 0 { std.buf.copy_within<u8>(mut rt.latin.items,to,at,count) }
+    }
+    string_cell(mut rt,start.to_u32(),len.to_u32(),false)
+}

@@ -1,0 +1,103 @@
+namespace app
+
+/// These exercise the same service boundary as the CDP page. On systems
+/// without executable mappings, the same programs run in the interpreter.
+test "loop tier reloads captures across collection and respects stop and deadline" {
+    provide { jsjit.Native, std.tasks.PoolTasks } {
+        if jsjit.enabled() {
+            let rt = js.Runtime.new()?
+            let (jobs, back, port) = jsjit.open()
+            defer jobs.release()
+            defer back.release()
+            scope {
+                let task = fork { jsjit.serve(jobs, back) }
+                defer {
+                    jobs.close()
+                    let _ = std.tasks.Task.join_ok(move task)
+                }
+                let page = move rt
+                defer page.close()
+                page.host.attach_jit(.Some(move port))
+                let sum = page.eval_script("""
+                    function make(x){return function(n) {
+                        let s=0; for(let i=0;i<n;++i)s+=(i^x); return s
+                    }}
+                    let a=make(7), b=make(11);
+                    a(8192)
+                    """, "one")?
+                assert sum == js.Value.int(33550336)
+                let before = jsjit.stat_iterations(page.host.jit_stats)
+                assert before > 0 || jsjit.stat_refused(page.host.jit_stats) != 0
+                page.collect()
+                assert page.eval_script("b(257)", "another")? == js.Value.int(32907)
+                page.gc_stress = true
+                let after = jsjit.stat_iterations(page.host.jit_stats)
+                assert page.eval_script("a(257)", "gc")? == js.Value.int(32903)
+                assert jsjit.stat_iterations(page.host.jit_stats) == after
+                page.gc_stress = false
+                page.set_deadline(std.perf.now_ns() + 10000000)
+                assert (try page.eval_script("a(2147483647)", "timeout")).is_err()
+                assert page.terminated
+                page.set_deadline(0)
+                let _ = page.eval_script("""
+                    function offset(x){
+                        let t=0; for(let j=0;j<21;j++)t+=j+x; return t
+                    }
+                    function repeated(n) {
+                        let s=0; for(let i=0;i<n;i++)s^=offset(i&127);return s
+                    }
+                    repeated(1024)
+                    """, "warm-nested")?
+                page.set_deadline(std.perf.now_ns() + 10000000)
+                assert (try page.eval_script("repeated(2147483647)", "nested-timeout")).is_err()
+                assert page.terminated
+            }
+        }
+    }
+}
+
+test "transform chains reload the active capture and stop on the original tick budget" {
+    provide { jsjit.Native, std.tasks.PoolTasks } {
+        if jsjit.enabled() {
+            let rt = js.Runtime.new()?
+            let (jobs, back, port) = jsjit.open()
+            defer jobs.release()
+            defer back.release()
+            scope {
+                let task = fork { jsjit.serve(jobs, back) }
+                defer {
+                    jobs.close()
+                    let _ = std.tasks.Task.join_ok(move task)
+                }
+                let page = move rt
+                defer page.close()
+                page.host.attach_jit(.Some(move port))
+                let v = page.eval_script("""
+                    "use strict";
+                    function make(x) {
+                        const rows = Array.from({length:89}, (_,i)=>i);
+                        return function (q) {
+                            const a = rows.map(y=>y+q).map(y=>y<x?x:y).map(y=>y%13);
+                            return a[32];
+                        }
+                    }
+                    const f=make(40),g=make(77);
+                    for(let i=0;i<16;++i)f(i);
+                    f(2)
+                    """, "transform")?
+                assert v == js.Value.int(1)
+                assert jsjit.stat_iterations(page.host.jit_stats) > 0 || jsjit.stat_refused(page.host.jit_stats) != 0
+                page.collect()
+                assert page.eval_script("g(3)", "different")? == js.Value.int(12)
+                page.gc_stress = true
+                let before = jsjit.stat_iterations(page.host.jit_stats)
+                assert page.eval_script("f(10)", "forced")? == js.Value.int(3)
+                assert jsjit.stat_iterations(page.host.jit_stats) == before
+                page.gc_stress = false
+                page.set_deadline(std.perf.now_ns() + 10000000)
+                assert (try page.eval_script("for(;;) g(4)", "interrupted")).is_err()
+                assert page.terminated
+            }
+        }
+    }
+}

@@ -1,0 +1,320 @@
+/// What each script needs beyond the lookups: Arabic joining, Hangul, Thai, and the syllable
+/// shapers for Indic scripts.
+namespace fonts
+
+/// Changes to the characters themselves, before they become glyphs.
+priv fn before_shaping(d: [u8], f: Font, p: Plan, mut b: Buf) {
+    if p.shaper == .Thai { split_sara_am(mut b) }
+    if p.shaper == .Hangul { hangul_syllables(d, f, mut b) }
+}
+
+/// SARA AM is a ring over the consonant and a vowel after it; the ring goes below tone marks.
+priv fn split_sara_am(mut b: Buf) {
+    let any = false
+    for g in b.items { if g.ch == 0xE33 || g.ch == 0xEB3 { any = true } }
+    if !any { return }
+    let src = std.mem.take(mut b.items)
+    for g in src {
+        if g.ch != 0xE33 && g.ch != 0xEB3 {
+            b.items.push(g)
+            continue
+        }
+        let cluster = if b.items.is_empty() { g.cluster } else { b.items[b.items.len() - 1].cluster }
+        let lao = g.ch - 0xE33
+        let ring = Item { ch: 0xE4D + lao, word: char_props(0xE4D + lao), cluster, ..g }
+        let at = b.items.len()
+        while at > 0 && above_base(b.items[at - 1].ch) { at -= 1 }
+        b.items.push(ring)
+        let j = b.items.len() - 1
+        while j > at {
+            b.items[j] = b.items[j - 1]
+            j -= 1
+        }
+        b.items[at] = ring
+        b.items.push(Item { ch: 0xE32 + lao, word: char_props(0xE32 + lao), cluster, ..g })
+    }
+}
+
+priv fn above_base(c: u32) -> bool {
+    let u = c & 0xFFFF_FF7F
+    c >= 0xE00 && c < 0xF00 && ((u >= 0xE34 && u <= 0xE37) || (u >= 0xE47 && u <= 0xE4E) || u == 0xE31 || u == 0xE3B)
+}
+
+// ---- Hangul
+
+priv fn hangul_features(mut w: Wish) {
+    wish_own(mut w, "ljmo", true, false)
+    wish_own(mut w, "vjmo", true, false)
+    wish_own(mut w, "tjmo", true, false)
+}
+
+priv fn jamo(c: u32) -> u32 {
+    if (c >= 0x1100 && c <= 0x115F) || (c >= 0xA960 && c <= 0xA97C) { return 1 }
+    if (c >= 0x1160 && c <= 0x11A7) || (c >= 0xD7B0 && c <= 0xD7C6) { return 2 }
+    if (c >= 0x11A8 && c <= 0x11FF) || (c >= 0xD7CB && c <= 0xD7FB) { return 3 }
+    0
+}
+
+/// Whole syllables when the font has them, letters when it doesn't.
+priv fn hangul_syllables(d: [u8], f: Font, mut b: Buf) {
+    let src = std.mem.take(mut b.items)
+    let i: u64 = 0
+    while i < src.len() {
+        let g = src[i]
+        let c = g.ch
+        let c1: u32 = if i + 1 < src.len() { src[i + 1].ch } else { 0 }
+        let c2: u32 = if i + 2 < src.len() { src[i + 2].ch } else { 0 }
+        if jamo(c) == 1 && jamo(c1) == 2 {
+            let n: u64 = if jamo(c2) == 3 { 3 } else { 2 }
+            let s = compose(c, c1)
+            if s != 0 && n == 3 { s = compose(s, c2) }
+            if s != 0 && glyph_for(d, f, s) != 0 { b.items.push(Item { ch: s, word: char_props(s), ..g }) } else {
+                for j in i..i + n { b.items.push(Item { cluster: g.cluster, cat: jamo(src[j].ch), ..src[j] }) }
+            }
+            i += n
+            continue
+        }
+        if c >= 0xAC00 && c <= 0xD7A3 {
+            let lv = (c - 0xAC00) % 28 == 0
+            if lv && jamo(c1) == 3 {
+                let s = compose(c, c1)
+                if s != 0 && glyph_for(d, f, s) != 0 {
+                    b.items.push(Item { ch: s, word: char_props(s), ..g })
+                    i += 2
+                    continue
+                }
+            }
+            let s = c - 0xAC00
+            let parts: [u32; 3] = [0x1100 + s / 588, 0x1161 + (s % 588) / 28, 0x11A7 + s % 28]
+            let have = glyph_for(d, f, parts[0]) != 0 && glyph_for(d, f, parts[1]) != 0 && (lv || glyph_for(d, f, parts[2]) != 0)
+            if glyph_for(d, f, c) == 0 && have {
+                let count: u64 = if lv { 2 } else { 3 }
+                for j in 0..count {
+                    b.items.push(Item { ch: parts[j], word: char_props(parts[j]), cat: (j + 1).to_u32(), ..g })
+                }
+                i += 1
+                continue
+            }
+        }
+        b.items.push(g)
+        i += 1
+    }
+}
+
+priv fn hangul_masks(p: Plan, mut b: Buf) {
+    let bits: [u32; 4] = [0, plan_bit(p, 0x6C6A6D6F), plan_bit(p, 0x766A6D6F), plan_bit(p, 0x746A6D6F)]
+    for g in mut b.items { if g.cat < 4 { g.mask |= bits[g.cat.to_u64()] } }
+}
+
+// ---- Arabic and the other joining scripts
+
+priv const ISOL: u32 = 0
+priv const FINA: u32 = 1
+priv const FIN2: u32 = 2
+priv const FIN3: u32 = 3
+priv const MEDI: u32 = 4
+priv const MED2: u32 = 5
+priv const INIT: u32 = 6
+priv const NO_FORM: u32 = 7
+
+priv const FORMS: [u32; 7] = [0x69736F6C, 0x66696E61, 0x66696E32, 0x66696E33, 0x6D656469, 0x6D656432, 0x696E6974]
+
+/// For each state and joining class: what becomes of the letter before, the form of this one, and
+/// the next state. Classes: U, L, R, D, Alaph, Dalath Rish.
+priv const JOIN: [[u32; 3]; 42] = [
+    [7, 7, 0], [7, 0, 2], [7, 0, 1], [7, 0, 2], [7, 0, 1], [7, 0, 6]
+    [7, 7, 0], [7, 0, 2], [7, 0, 1], [7, 0, 2], [7, 2, 5], [7, 0, 6]
+    [7, 7, 0], [7, 0, 2], [6, 1, 1], [6, 1, 3], [6, 1, 4], [6, 1, 6]
+    [7, 7, 0], [7, 0, 2], [4, 1, 1], [4, 1, 3], [4, 1, 4], [4, 1, 6]
+    [7, 7, 0], [7, 0, 2], [5, 0, 1], [5, 0, 2], [5, 2, 5], [5, 0, 6]
+    [7, 7, 0], [7, 0, 2], [0, 0, 1], [0, 0, 2], [0, 2, 5], [0, 0, 6]
+    [7, 7, 0], [7, 0, 2], [7, 0, 1], [7, 0, 2], [7, 3, 5], [7, 0, 6]
+]
+
+priv fn arabic_features(script: u32, mut w: Wish) {
+    wish_on(mut w, "stch")
+    wish_pause(mut w, .None)
+    wish_on_manual(mut w, "ccmp", true, false, false)
+    wish_on_manual(mut w, "locl", true, false, false)
+    wish_pause(mut w, .None)
+    for t in ["isol", "fina", "fin2", "fin3", "medi", "med2", "init"] {
+        wish_own(mut w, t, false, false)
+        for f in mut w.feats { if f.tag == tag4(t) { f.zwnj = true } }
+        wish_pause(mut w, .None)
+    }
+    wish_on_manual(mut w, "rlig", true, false, false)
+    if script == SC_ARAB { wish_pause(mut w, .None) }
+    wish_on_manual(mut w, "calt", true, false, false)
+    wish_pause(mut w, .None)
+    wish_on_manual(mut w, "rclt", true, false, false)
+    wish_on_manual(mut w, "liga", true, false, false)
+    wish_on_manual(mut w, "clig", true, false, false)
+    wish_on_manual(mut w, "mset", true, false, false)
+}
+
+priv fn arabic_masks(p: Plan, mut b: Buf) {
+    let prev = NONE
+    let state: u32 = 0
+    for i in 0..b.items.len() {
+        b.items[i].cat = NO_FORM
+        let j = w_join(b.items[i].word)
+        if j == 5 { continue }
+        let col: u32 = match j { 2 => 1, 1 => 2, 3 | 4 => 3, 6 => 4, 7 => 5, _ => 0 }
+        let e = JOIN[(state * 6 + col).to_u64()]
+        if e[0] != NO_FORM && prev != NONE { b.items[prev].cat = e[0] }
+        b.items[i].cat = e[1]
+        prev = i
+        state = e[2]
+    }
+    for i in 0..b.items.len() {
+        let c = b.items[i].ch
+        // A Mongolian variation selector takes the form of its letter.
+        if i > 0 && ((c >= 0x180B && c <= 0x180D) || c == 0x180F) { b.items[i].cat = b.items[i - 1].cat }
+        let a = b.items[i].cat
+        if a < NO_FORM { b.items[i].mask |= plan_bit(p, FORMS[a.to_u64()]) }
+    }
+}
+
+// ---- Syllable shapers
+
+priv fn uses_use(script: u32) -> bool {
+    script == SC_SINH || script == SC_TIBT || script == SC_BALI || script == SC_JAVA
+}
+
+/// Apply the Indic basic forms one feature at a time, before presentation forms.
+/// This is a conservative syllable model, not full script-specific reordering.
+priv fn indic_features(mut w: Wish) {
+    for name in ["locl", "ccmp", "nukt", "akhn"] { wish_on_manual(mut w, name, false, false, true) }
+    wish_pause(mut w, .Reorder)
+    wish_own(mut w, "rphf", false, true)
+    wish_pause(mut w, .None)
+    for name in ["rkrf", "pref", "blwf", "abvf", "half", "pstf", "vatu", "cjct"] {
+        if name == "half" { wish_own(mut w, name, false, true) }
+        else { wish_on_manual(mut w, name, false, false, true) }
+        wish_pause(mut w, .None)
+    }
+    wish_pause(mut w, .FinalReorder)
+    for name in ["pres", "abvs", "blws", "psts", "haln"] { wish_on_manual(mut w, name, false, false, true) }
+}
+
+priv fn syllable_base(c: u32) -> bool {
+    c == ISC_CONSONANT || c == ISC_VOWEL || c == ISC_VOWEL_INDEPENDENT || c == ISC_CONSONANT_PLACEHOLDER
+}
+
+priv fn indic_ra(c: u32) -> bool {
+    c == 0x930 || c == 0x9B0 || c == 0xA30 || c == 0xAB0 || c == 0xB30 || c == 0xBB0
+        || c == 0xC30 || c == 0xCB0 || c == 0xD30 || c == 0x179A
+}
+
+/// A halant connects consonants. Keep all components on the same byte cluster
+/// so moving the vowel or forming a half form doesn't introduce caret breaks.
+priv fn indic_masks(p: Plan, mut b: Buf) {
+    let n = b.items.len()
+    let i: u64 = 0
+    let half = plan_bit(p, tag4("half"))
+    let reph = plan_bit(p, tag4("rphf"))
+    while i < n {
+        let start = i
+        let cluster = b.items[i].cluster
+        let base_at = i
+        i += 1
+        let linked = false
+        if syllable_base(w_isc(b.items[start].word)) || b.items[start].ch == 0x25CC {
+            while i < n && i - start < 64 {
+                let w = b.items[i].word
+                let cat = w_isc(w)
+                if syllable_base(cat) {
+                    if !linked || b.items[i].ch == 0x25CC { break }
+                    // Bengali YA following a virama takes the post-base form.
+                    // Consuming that virama in a half form would strand YA.
+                    if !(p.script == SC_BENG && b.items[i].ch == 0x9AF && b.items[i-1].ch == 0x9CD) {
+                        base_at = i
+                    }
+                    linked = false
+                } else if cat == ISC_VIRAMA || cat == ISC_INVISIBLE_STACKER { linked = true }
+                else if cat == ISC_NON_JOINER { linked = false }
+                else if cat != ISC_JOINER && w_mark(w) == 0 && cat != ISC_VOWEL_DEPENDENT { break }
+                i += 1
+            }
+        }
+        let ra = base_at >= start + 2 && indic_ra(b.items[start].ch) && w_isc(b.items[start + 1].word) == ISC_VIRAMA
+            && b.items[start + 2].ch != 0x200D && reph != 0
+        for j in start..i {
+            b.items[j].syll = start.to_u32() + 1
+            b.items[j].cluster = cluster
+            if ra && j < start + 2 { b.items[j].mask |= reph; b.items[j].place = 1 }
+            else if j < base_at { b.items[j].mask |= half }
+            if w_ipc(b.items[j].word) == IPC_LEFT { b.items[j].place = 2 }
+        }
+    }
+}
+
+priv fn run_pause(d: [u8], f: Font, p: Plan, mut b: Buf, what: Pause) {
+    if what != .FinalReorder && !(what == .Reorder && p.shaper is .Khmer | .Myanmar) { return }
+    let i: u64 = 0
+    while i < b.items.len() {
+        let first = i
+        i += 1
+        while i < b.items.len() && b.items[i].syll == b.items[first].syll { i += 1 }
+        if i - first > 128 { continue }
+        if what == .Reorder {
+            if i > first+1 { sea_reorder(mut b,first,i,p.shaper,plan_bit(p,tag4("rphf"))) }
+            continue
+        }
+        if p.script == SC_TELU || p.script == SC_KNDA {
+            // Telugu and Kannada matras are attached to the main consonant,
+            // before any below-base forms produced from halant+consonant.
+            for j in first+1..i {
+                let v = b.items[j]
+                if w_isc(v.word) != ISC_VOWEL_DEPENDENT { continue }
+                let k = j
+                while k > first && (b.items[k-1].props & G_LIGATED) != 0 && w_isc(b.items[k-1].word) == ISC_VIRAMA {
+                    b.items[k] = b.items[k-1]
+                    k -= 1
+                }
+                b.items[k] = v
+            }
+        }
+        let ra = b.items[first]
+        if ra.place == 1 && (ra.props & G_LIGATED) != 0 {
+            for j in first..i - 1 { b.items[j] = b.items[j + 1] }
+            b.items[i - 1] = ra
+        }
+        let front = first
+        for j in first..i {
+            if b.items[j].place != 2 { continue }
+            let vowel = b.items[j]
+            let q = j
+            while q > front { b.items[q] = b.items[q - 1]; q -= 1 }
+            b.items[front] = vowel
+            front += 1
+        }
+    }
+}
+
+/// A combining mark without anchors: position from the ink bounds, above or below
+/// the base. TrueType stores these bounds without needing to unpack any points.
+priv fn place_marks_by_shape(d: [u8], f: Font, mut b: Buf) {
+    let base_at: u64 = 0
+    let above: f32 = 0.0
+    let below: f32 = 0.0
+    for i in 0..b.items.len() {
+        let g = b.items[i]
+        if (g.props & G_MARK) == 0 { base_at = i; above = 0.0; below = 0.0; continue }
+        if i == base_at || w_mark(g.word) != 1 { continue }
+        let a = glyf_at(d, f, b.items[base_at].id)
+        let m = glyf_at(d, f, g.id)
+        if a.len < 10 || m.len < 10 { continue }
+        let x = rdi16(d, a.at + 2) + rdi16(d, a.at + 6) - rdi16(d, m.at + 2) - rdi16(d, m.at + 6)
+        b.places[i].dx = x.to_f32() * 0.5 - (if b.rtl { 0.0 } else { b.places[base_at].adv })
+        let gap = f.upem.to_f32() / 16.0
+        let c = w_ccc(g.word)
+        if c == 220 || c == 202 || w_ipc(g.word) == IPC_BOTTOM {
+            b.places[i].dy = (rdi16(d, a.at + 4) - rdi16(d, m.at + 8)).to_f32() - below - gap
+            below += (rdi16(d, m.at + 8) - rdi16(d, m.at + 4)).to_f32() + gap
+        } else {
+            b.places[i].dy = (rdi16(d, a.at + 8) - rdi16(d, m.at + 4)).to_f32() + above + gap
+            above += (rdi16(d, m.at + 8) - rdi16(d, m.at + 4)).to_f32() + gap
+        }
+    }
+}

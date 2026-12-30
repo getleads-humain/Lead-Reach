@@ -1,0 +1,54 @@
+namespace app
+
+priv fn hint_text(v: std.json.Value, key: str) fails { DriverError } {
+    let value = wd_string(v,key)?
+    if value.len() > 1024 { fail invalid_arg("Client hint too long") }
+    for ch in octets(value) { if ch < 32 || ch > 126 { fail invalid_arg("Invalid client hint") } }
+}
+
+priv fn validate_hints(v: std.json.Value) fails { DriverError } {
+    let .Some(hints) = v.get_view("clientHints") else { fail invalid_arg("Missing clientHints") }
+    if hints.is_null() { return }
+    if !hints.is_object() { fail invalid_arg("Expected client hints") }
+    for key in ["architecture","bitness","model","platform","platformVersion","uaFullVersion"] {
+        if hints.get_view(key).is_some() { hint_text(hints,key)? }
+    }
+    for key in ["mobile","wow64"] {
+        if hints.get_view(key).is_some() && !j_at(hints,key).is_bool() { fail invalid_arg("Invalid $key") }
+    }
+    for key in ["brands","fullVersionList","formFactors"] {
+        let .Some(items) = hints.get_view(key) else { continue }
+        if !items.is_array() || items.len() > 128 { fail invalid_arg("Invalid $key") }
+        for i in 0..items.len() {
+            let .Some(x) = items.at_view(i) else { fail invalid_arg("Missing client hint") }
+            if key == "formFactors" {
+                if !x.is_str() { fail invalid_arg("Invalid form factor") }
+            } else {
+                hint_text(x,"brand")?
+                hint_text(x,"version")?
+            }
+        }
+    }
+}
+
+/// Only the explicitly overridden low-entropy values go on the wire.
+/// The high-entropy fields are available from navigator.userAgentData.
+priv fn hint_headers(mut headers: Vec<net.Header>, hints: std.json.Value) {
+    if !hints.is_object() {
+        put_header(mut headers,"Sec-CH-UA","\"blood-browser\";v=\"0\"")
+        put_header(mut headers,"Sec-CH-UA-Mobile","?0")
+        put_header(mut headers,"Sec-CH-UA-Platform","\"Linux\"")
+        return
+    }
+    if hints.get_view("brands") is .Some(brands) {
+        let entries: Vec<str> = []
+        for i in 0..brands.len() {
+            if brands.at_view(i) is .Some(item) {
+                entries.push("${q(j_str(item,"brand"))};v=${q(j_str(item,"version"))}")
+            }
+        }
+        put_header(mut headers,"Sec-CH-UA",std.text.join(entries,", "))
+    }
+    if j_has(hints,"mobile") { put_header(mut headers,"Sec-CH-UA-Mobile",if j_bool(hints,"mobile",false) { "?1" } else { "?0" }) }
+    if j_has(hints,"platform") { put_header(mut headers,"Sec-CH-UA-Platform",q(j_str(hints,"platform"))) }
+}

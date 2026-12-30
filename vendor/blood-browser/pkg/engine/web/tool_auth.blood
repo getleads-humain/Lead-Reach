@@ -1,0 +1,245 @@
+namespace web
+
+pub fn test_key_algorithm(bytes: [u8]) -> Option<str> {
+    if (try webcrypto.parse_der("P-256",bytes,true)).is_ok() { return .Some("P-256") }
+    if (try webcrypto.parse_der("RSA",bytes,true)).is_ok() { return .Some("RSA") }
+    .None
+}
+
+/// Opt-in local testing only. No platform authenticator or persisted keys.
+/// These methods run inside the inspected realm and use the same WebCrypto
+/// key formats, entropy stream and signing primitives as SubtleCrypto.
+priv fn auth_error(mut rt: js.Runtime, kind: str) -> js.Throw {
+    let h = web.DOMException_new(mut rt,"Virtual authenticator request failed",kind)
+    js.Throw { v: web.wrap_dom_exception(mut rt,h) }
+}
+
+priv fn auth_field(mut rt: js.Runtime, object: js.Value, key: str, value: js.Value) {
+    let k = rt.key(key)
+    rt.define(object,k,value)
+}
+
+priv fn auth_buffer(mut rt: js.Runtime, v: js.Value, limit: u64) -> Vec<u8> fails { js.Throw } {
+    let span = js.platform_span(rt,v) ?? fail rt.type_error("Expected BufferSource")
+    if span.2 == 0 || span.2 > limit { fail rt.type_error("Invalid BufferSource length") }
+    rt.buffers[span.0].slice(span.1,span.1+span.2)
+}
+
+priv fn auth_list(mut rt: js.Runtime, options: js.Value, field: str) -> Vec<str> fails { js.Throw } {
+    let result: Vec<str> = []
+    let list = rt.get_str(options,field)?
+    if list.is_undefined() { return result }
+    if rt.class_of(list) != js.CLASS_ARRAY || rt.array_len(list.ix()) > 256 { fail rt.type_error("Expected credential list") }
+    for i in 0..rt.array_len(list.ix()) {
+        let item = rt.get(list,js.Key.index(i))?
+        let id = rt.get_str(item,"id")?
+        let raw = auth_buffer(mut rt,id,1023)?
+        result.push(std.enc.base64_str(raw,.UrlNoPad))
+    }
+    result
+}
+
+priv fn auth_client_data(kind: str, origin: str, challenge: [u8]) -> str {
+    "{\"type\":\"webauthn.$kind\",\"challenge\":${std.json.encode(std.enc.base64_str(challenge,.UrlNoPad))},\"origin\":${std.json.encode(origin)},\"crossOrigin\":false}"
+}
+
+/// RP ID hash, flags and counter. For none attestation, include the
+/// credential ID and COSE EC2 key and omit any vendor-specific identifier.
+priv fn authenticator_data(r: web.TestRegistration, uv: bool, point: [u8], id: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(std.crypto.sha256(r.rp))
+    let flags: u8 = 1
+    if uv { flags |= 4 }
+    if r.eligible { flags |= 8 }
+    if r.eligible && r.backup { flags |= 16 }
+    if point.len() == 65 { flags |= 64 }
+    bytes.push_byte(flags)
+    bytes.push_u32_be(r.counter ?? 0)
+    if point.len() == 65 {
+        for _n in 0..16 { bytes.push_byte(0) }
+        bytes.push_u16_be(id.len().to_u16())
+        bytes.push_bytes(id)
+        // {1:2, 3:-7, -1:1, -2:x, -3:y}
+        bytes.push_bytes([0xa5u8,1,2,3,0x26,0x20,1,0x21,0x58,32])
+        bytes.push_bytes(point[1..33])
+        bytes.push_bytes([0x22u8,0x58,32])
+        bytes.push_bytes(point[33..65])
+    }
+    bytes.into_vec()
+}
+
+priv fn attestation_none(data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0xa3u8,0x63])
+    b.push_str("fmt")
+    b.push_byte(0x64)
+    b.push_str("none")
+    b.push_byte(0x67)
+    b.push_str("attStmt")
+    b.push_bytes([0xa0u8,0x68])
+    b.push_str("authData")
+    // A P-256 registration with a 32-byte ID fits one length octet.
+    b.push_byte(0x58)
+    b.push_byte(data.len().to_u8())
+    b.push_bytes(data)
+    b.into_vec()
+}
+
+priv fn test_signature(mut rt: js.Runtime, r: web.TestRegistration, data: [u8], client: str) -> Vec<u8> fails { js.Throw } {
+    let key = webcrypto.parse_der(r.algorithm,r.key,true) ?? fail auth_error(mut rt,"OperationError")
+    let message = std.bytes.Bytes.new()
+    message.push_bytes(data)
+    message.push_bytes(std.crypto.sha256(client))
+    if r.algorithm == "RSA" {
+        let seed = random_bytes(mut rt,32)?
+        return webcrypto.sign_rsa(key,"SHA-256",false,message.view_of(),[],seed) ?? fail auth_error(mut rt,"OperationError")
+    }
+    if key.secret.len() != 32 { fail auth_error(mut rt,"OperationError") }
+    let scalar: [u8;32] = [0;32]
+    for i in 0..32 { scalar[i] = key.secret[i] }
+    webcrypto.ecdsa_p256_sign(scalar,std.crypto.sha256(message.view_of()))
+}
+
+priv fn credential_object(mut rt: js.Runtime, record: web.TestRegistration, raw: [u8], client: str, response: js.Value) -> js.Value fails { js.Throw } {
+    let result = rt.new_object()
+    rt.set_tag(result,"PublicKeyCredential")
+    let id = rt.str(record.id)
+    let kind = rt.str("public-key")
+    let bytes = js.platform_buffer(mut rt,raw)?
+    let json = js.platform_buffer(mut rt,client)?
+    auth_field(mut rt,result,"id",id)
+    auth_field(mut rt,result,"type",kind)
+    auth_field(mut rt,result,"rawId",bytes)
+    auth_field(mut rt,response,"clientDataJSON",json)
+    auth_field(mut rt,result,"response",response)
+    result
+}
+
+priv fn create_test_key(mut rt: js.Runtime, options: js.Value, win: u32, rp: str, client: str) -> js.Value fails { js.Throw } {
+    let params = rt.get_str(options,"pubKeyCredParams")?
+    if rt.class_of(params) != js.CLASS_ARRAY || rt.array_len(params.ix()) > 256 { fail rt.type_error("Expected credential parameters") }
+    let supported = false
+    for i in 0..rt.array_len(params.ix()) {
+        let pair = rt.get(params,js.Key.index(i))?
+        let alg = rt.get_str(pair,"alg")?
+        let kind = rt.get_str(pair,"type")?
+        if alg.is_number() && alg.as_num() == -7.0 && kind.is_string() && rt.to_utf8(kind) == "public-key" { supported = true }
+    }
+    if !supported { fail auth_error(mut rt,"NotSupportedError") }
+    let user = rt.get_str(options,"user")?
+    let uid = rt.get_str(user,"id")?
+    let bytes = auth_buffer(mut rt,uid,64)?
+    let selection = rt.get_str(options,"authenticatorSelection")?
+    let required = false
+    let resident = false
+    let attachment = ""
+    if selection.is_object() {
+        let verify = rt.get_str(selection,"userVerification")?
+        required = verify.is_string() && rt.to_utf8(verify) == "required"
+        let rk = rt.get_str(selection,"residentKey")?
+        resident = if rk.is_string() { rt.to_utf8(rk) == "required" } else { rt.get_str(selection,"requireResidentKey")? == js.TRUE }
+        let target = rt.get_str(selection,"authenticatorAttachment")?
+        if target.is_string() { attachment = rt.to_utf8(target) }
+    }
+    let excluded = auth_list(mut rt,options,"excludeCredentials")?
+    let at = rt.host.tools.test_devices.find_index({ a => a.window == win && a.consent && (!required || a.verification && a.verified)
+        && (!resident || a.resident && a.protocol != "ctap1/u2f") && (attachment == "" || (attachment == "platform") == (a.transport == "internal")) }) ?? fail auth_error(mut rt,"NotAllowedError")
+    if rt.host.tools.test_devices[at].records.any({ r => r.rp == rp && excluded.contains(r.id) }) { fail auth_error(mut rt,"InvalidStateError") }
+    if rt.host.tools.test_devices[at].records.len() >= 128 { fail auth_error(mut rt,"NotAllowedError") }
+    let verified = rt.host.tools.test_devices[at].verification && rt.host.tools.test_devices[at].verified
+    let transport = rt.host.tools.test_devices[at].transport.clone()
+    let raw = random_bytes(mut rt,32)?
+    let seed = random_bytes(mut rt,32)?
+    let key = webcrypto.Key { curve: "P-256", secret: move seed }
+    if !webcrypto.validate(mut key) || key.point.len() != 65 { fail auth_error(mut rt,"OperationError") }
+    let record = web.TestRegistration {
+        id: std.enc.base64_str(raw,.UrlNoPad), rp: base.own(rp), algorithm: "P-256", key: webcrypto.encode_der(key)
+        resident, user: if resident { std.enc.base64_str(bytes,.UrlNoPad) } else { "" }, counter: .Some(1)
+    }
+    let data = authenticator_data(record,verified,key.point,raw)
+    let reply = rt.new_object()
+    rt.set_tag(reply,"AuthenticatorAttestationResponse")
+    let attestation = js.platform_buffer(mut rt,attestation_none(data))?
+    auth_field(mut rt,reply,"attestationObject",attestation)
+    let text = rt.str(transport)
+    let m = auth_module(mut rt)
+    let transports = rt.new_native_with(m,3,"getTransports",0,[text])
+    auth_field(mut rt,reply,"getTransports",transports)
+    let output = credential_object(mut rt,record,raw,client,reply)?
+    rt.host.tools.test_devices[at].records.push(move record)
+    output
+}
+
+priv fn get_test_key(mut rt: js.Runtime, options: js.Value, win: u32, rp: str, client: str) -> js.Value fails { js.Throw } {
+    let verify = rt.get_str(options,"userVerification")?
+    let required = verify.is_string() && rt.to_utf8(verify) == "required"
+    let discouraged = verify.is_string() && rt.to_utf8(verify) == "discouraged"
+    let allowed = auth_list(mut rt,options,"allowCredentials")?
+    for i in 0..rt.host.tools.test_devices.len() {
+        let device: view web.TestAuthenticator = rt.host.tools.test_devices[i]
+        let uv = device.verification && device.verified
+        if device.window != win || !device.consent || required && !uv { continue }
+        if device.verification && !discouraged && !device.verified { continue }
+        let at = device.records.find_index({ r => r.rp == rp && (if allowed.is_empty() { r.resident } else { allowed.contains(r.id) }) }) ?? continue
+        let record = device.records[at].clone()
+        if record.counter is .Some(n) { record.counter = .Some(n.wrapping_add(1)) }
+        let raw = std.enc.base64_decode_vec(record.id,.UrlNoPad) ?? fail auth_error(mut rt,"OperationError")
+        let data = authenticator_data(record,uv,[],raw)
+        let signature = test_signature(mut rt,record,data,client)?
+        let reply = rt.new_object()
+        rt.set_tag(reply,"AuthenticatorAssertionResponse")
+        let auth = js.platform_buffer(mut rt,data)?
+        let sig = js.platform_buffer(mut rt,signature)?
+        let user = if !record.resident { js.NULL } else {
+            let uid = std.enc.base64_decode_vec(record.user,.UrlNoPad) ?? fail auth_error(mut rt,"OperationError")
+            js.platform_buffer(mut rt,uid)?
+        }
+        auth_field(mut rt,reply,"authenticatorData",auth)
+        auth_field(mut rt,reply,"signature",sig)
+        auth_field(mut rt,reply,"userHandle",user)
+        let result = credential_object(mut rt,record,raw,client,reply)?
+        rt.host.tools.test_devices[i].records[at].counter = record.counter
+        return result
+    }
+    fail auth_error(mut rt,"NotAllowedError")
+}
+
+priv fn test_credentials(mut rt: js.Runtime, id: u32, arg: js.Value) -> js.Value fails { js.Throw } {
+    let url = std.url.parse(rt.host.doc.url) ?? fail auth_error(mut rt,"SecurityError")
+    if !web.WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) || !(url.host is "localhost" | "127.0.0.1" | "[::1]" || url.host.ends_with(".localhost"))
+        || rt.host.view.opaque_origin || rt.host.view.parent != web.NO_SLOT { fail auth_error(mut rt,"SecurityError") }
+    let win = rt.host.window_of(rt.host.at)
+    if id == 2 && rt.host.tools.local_identity {
+        let identity = rt.get_str(arg,"identity")?
+        if !identity.is_undefined() { return identity_request(mut rt,identity,url.origin())? }
+    }
+    let opts = rt.get_str(arg,"publicKey")?
+    if !opts.is_object() { fail auth_error(mut rt,"NotSupportedError") }
+    let rp = if id == 1 {
+        let entity = rt.get_str(opts,"rp")?
+        rt.get_str(entity,"id")?
+    } else { rt.get_str(opts,"rpId")? }
+    if !rp.is_undefined() && (!rp.is_string() || rt.to_utf8(rp).ascii_lower_str() != url.host) { fail auth_error(mut rt,"SecurityError") }
+    let challenge = rt.get_str(opts,"challenge")?
+    let bytes = auth_buffer(mut rt,challenge,65536)?
+    let client = auth_client_data(if id == 1 { "create" } else { "get" },url.origin(),bytes)
+    if id == 1 { create_test_key(mut rt,opts,win,url.host,client)? }
+    else { get_test_key(mut rt,opts,win,url.host,client)? }
+}
+
+priv fn virtual_auth_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let args = js.Args { base,argc }
+    if id == 3 {
+        let transport = rt.hidden(rt.callee(args),2)
+        rt.ret = rt.new_array([transport])
+        return true
+    }
+    let arg = rt.arg(args,0)
+    let promise = rt.new_promise()
+    match try test_credentials(mut rt,id,arg) {
+        .Ok(result) => rt.resolve(promise,result)
+        .Err(e) => rt.reject(promise,e.v)
+    }
+    rt.ret = promise
+    true
+}

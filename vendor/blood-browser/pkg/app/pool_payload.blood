@@ -1,0 +1,72 @@
+/// For a non-JSON large body, splice directly from the page socket into
+/// a supervisor-only anonymous file. Do not send HTTP success until the
+/// complete frame has passed the same timeout/RSS/protocol checks as small
+/// results. A slow client never holds a page slot or a writable descriptor
+/// to the new response. On other platforms use the ordinary byte path.
+namespace app
+
+priv const RELAY_MIN:u64 = 131072
+
+@repr(C)
+pub struct RawPipe { input:i32 = -1, output:i32 = -1 }
+
+priv struct Relay {
+    file:i32 = -1
+    length:u64 = 0
+    transferred:u64 = 0
+    pipe:RawPipe = RawPipe {}
+}
+
+priv fn release_pipe(mut r:Relay) needs { Sys } {
+    if r.pipe.input >= 0 { let _ = Sys.close(r.pipe.input) }
+    if r.pipe.output >= 0 { let _ = Sys.close(r.pipe.output) }
+    r.pipe = RawPipe {}
+}
+
+priv fn release_relay(mut r:Relay) needs { Sys } {
+    release_pipe(mut r)
+    if r.file >= 0 { let _ = Sys.close(r.file) }
+    r = Relay {}
+}
+
+priv fn open_relay(length:u64) -> Relay needs { Sys } {
+    if !(std.os.target() is .Linux) { return Relay {} }
+    let pipe = RawPipe {}
+    let _ = Sys.relay_pipe(mut pipe,0x80800) catch { std.os.Errno { .. } => return Relay {} }
+    let file = Sys.memfd_create(c"browser-body",1) catch { std.os.Errno { .. } => {
+        let _ = Sys.close(pipe.input)
+        let _ = Sys.close(pipe.output)
+        return Relay {}
+    } }
+    Relay {file,length,pipe}
+}
+
+/// Positive count, 0 for EOF and -1 for no progress. Drain the pipe before
+/// returning to the poller. Never share a pipe between different requests.
+priv fn relay_read(mut r:Relay,socket:i32) -> i64 needs { Sys } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let n = Sys.splice(socket,0,r.pipe.output,0,r.length-r.transferred,2) catch {
+        std.os.Errno {code} => return if code==std.os.EAGAIN || code==std.os.EINTR { -1 } else { 0 }
+    }
+    if n <= 0 { return 0 }
+    let left = n.to_u64()
+    while left > 0 {
+        let m = Sys.splice(r.pipe.input,0,r.file,0,left,0) catch {
+            std.os.Errno {code} => if code == std.os.EINTR { continue } else { return 0 }
+        }
+        if m <= 0 { return 0 }
+        left -= m.to_u64()
+    }
+    r.transferred += n.to_u64()
+    n
+}
+
+priv fn relay_write(mut r:Relay,socket:i32) -> i64 needs { Sys } {
+    if !(std.os.target() is .Linux) { return 0 }
+    let off = r.transferred.to_i64()
+    let n = Sys.sendfile(socket,r.file,mut off,std.num.min(1048576,r.length-r.transferred)) catch {
+        std.os.Errno {code} => return if code==std.os.EAGAIN || code==std.os.EINTR { -1 } else { 0 }
+    }
+    if n > 0 { r.transferred += n.to_u64() }
+    n
+}

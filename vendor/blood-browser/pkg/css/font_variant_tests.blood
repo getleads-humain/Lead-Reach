@@ -1,0 +1,24 @@
+namespace css
+
+priv fn variant_text(s: Styles, n: base.NodeId) -> str {
+    let out: str = ""
+    for x in s.texts[s.pool[s.of_node[n.ix]].text].variants { out.push(" ${x.1}${x.2}") }
+    out
+}
+
+test "font-variant keywords become font features, each property for itself" {
+    let d = dom.Document.new()
+    let outer = d.create_element("div")
+    let inner = d.create_element("div")
+    d.append(d.root, outer)
+    d.append(outer, inner)
+    d.set_attr(outer, base.atom.STYLE, "font-variant-numeric:lining-nums tabular-nums;font-variant-ligatures:no-contextual")
+    d.set_attr(inner, base.atom.STYLE, "font-variant-numeric:slashed-zero;font-feature-settings:'tnum' 0")
+    let e = Engine.new(Media {})
+    e.set_sheets([])
+    let s = e.style_all(mut d)
+    let first = variant_text(s, outer)
+    assert first.contains(" lnum1") && first.contains(" tnum1") && first.contains(" calt0")
+    let second = variant_text(s, inner)
+    assert second.contains(" zero1") && second.contains(" calt0") && !second.contains("tnum")
+}

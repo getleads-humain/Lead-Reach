@@ -1,0 +1,185 @@
+/// `::first-line`. The page's text is prepared twice where the first line has type of its own:
+/// once in the line's style and once in its usual one. The first line is filled from one copy,
+/// and the place where it ends is found again in the other.
+namespace layout
+
+/// A `::first-line` style, by its number in the pool, and the text style of the block it belongs to.
+@derive(Copy)
+pub struct Leading { pub look:u32 = NONE, pub block:u32 = NONE }
+
+/// The style of the first formatted line of `b`, and the box whose `::first-line` it is. Preceding
+/// floats and positioned boxes don't count, but an empty block does.
+pub fn first_line_of(t:Tree,s:css.Styles,b:u32) -> Option<(u32,u32)> {
+    if s.pseudos.is_empty() { return .None }
+    let at = b
+    let steps:u32 = 0
+    while at != 0 && at != NONE && steps < 512 {
+        let box = t.boxes[at]
+        // Items of a grid or flex container aren't its lines, nor any block's around it.
+        if box.kind is .Flex | .Grid { break }
+        if box.node.is_some() && box.pseudo is .None {
+            if s.pseudos.lookup((box.node.ix,css.Pseudo.FirstLine)) is .Some(id) { return .Some((id,at)) }
+        }
+        let parent = box.parent
+        if parent == NONE || box.inline_level || !(box.kind is .Block) { break }
+        // A float has lines of its own. Only a dropped initial belongs to this one.
+        if box.style < s.pool.len() && !(box.pseudo is .FirstLetter) {
+            let own = s.pool[box.style]
+            if !(own.float is .None) || own.position is .Absolute | .Fixed { break }
+        }
+        let j = t.boxes[parent].first
+        while j != NONE && j != at {
+            let item = t.boxes[j]
+            if item.style >= s.pool.len() { return .None }
+            let style = s.pool[item.style]
+            if !(item.kind is .Marker) && style.float is .None && !(style.position is .Absolute | .Fixed) { return .None }
+            j = item.next
+        }
+        at = parent
+        steps += 1
+    }
+    .None
+}
+
+/// A text style by number: the page's own come first, then the ones made for first lines.
+priv fn text_at(c:Ctx,s:css.Styles,i:u32) -> view css.TextStyle from { c,s } {
+    if i < s.texts.len() { s.texts[i] } else { c.line_texts[i.to_u64() - s.texts.len() - 1] }
+}
+
+/// What `own` looks like inside a first line: whatever it only inherited from `block` comes from `line`.
+priv fn in_line(own:css.TextStyle,block:css.TextStyle,line:css.TextStyle) -> css.TextStyle {
+    let t = own.clone()
+    if own.size == block.size { t.size = line.size }
+    if own.weight == block.weight { t.weight = line.weight }
+    if own.slant == block.slant { t.slant = line.slant }
+    if own.stretch == block.stretch { t.stretch = line.stretch }
+    if own.families == block.families { t.families = line.families.clone() }
+    if own.line_height == block.line_height { t.line_height = line.line_height }
+    if own.letter_spacing == block.letter_spacing { t.letter_spacing = line.letter_spacing }
+    if own.word_spacing == block.word_spacing { t.word_spacing = line.word_spacing }
+    if own.transform == block.transform { t.transform = line.transform }
+    if own.small_caps == block.small_caps && own.all_small == block.all_small {
+        t.small_caps = line.small_caps
+        t.all_small = line.all_small
+    }
+    if own.kerning == block.kerning { t.kerning = line.kerning }
+    if own.ligatures == block.ligatures { t.ligatures = line.ligatures }
+    if own.variants == block.variants { t.variants = line.variants.clone() }
+    if own.features == block.features { t.features = line.features.clone() }
+    if own.variations == block.variations { t.variations = line.variations.clone() }
+    t
+}
+
+/// A colour or an underline alone needs no text of its own.
+priv fn sets_type(a:css.TextStyle,b:css.TextStyle) -> bool {
+    !same_font(a,b) || a.line_height != b.line_height || a.transform != b.transform || a.small_caps != b.small_caps || a.all_small != b.all_small
+}
+
+/// The text style of box `b`, on the first line if that's what is being prepared or placed.
+pub fn Ctx.tx_of(c:Ctx,b:u32) -> u32 {
+    let own = c.ls[c.w[b].ls].text
+    if c.leading.look == NONE { return own }
+    c.line_styles.lookup((c.leading.look,c.leading.block,own)) ?? own
+}
+
+pub fn Ctx.make_line_style(mut c:Ctx,s:css.Styles,own:u32) {
+    let key = (c.leading.look,c.leading.block,own)
+    if key.0 == NONE || own >= s.texts.len() || key.1 >= s.texts.len() || c.line_styles.contains(key) { return }
+    let made = in_line(s.texts[own],s.texts[key.1],s.texts[s.pool[key.0].text])
+    c.line_texts.push(move made)
+    let at = s.texts.len().to_u32() + c.line_texts.len().to_u32()
+    while c.ts.len() <= at { c.ts.push(TStyle {}) }
+    c.line_styles.insert(key,at)
+}
+
+/// The letters `ch` becomes when only the first line is in capitals.
+priv fn grown(ch:u32,upper:bool) -> u32 {
+    if !upper || ch < 128 { return 1 }
+    let one:str = ""
+    one.push_char(std.text.Char(ch))
+    let n:u32 = 0
+    for _ in unorm.upper(one).chars() { n += 1 }
+    n
+}
+
+/// Find the place `p` of one copy of an inline context in the other. Boxes and breaks come in the
+/// same order in both, but fonts can cut the text between them differently.
+priv fn carry(c:Ctx,p:Pos,from:Ifc,to:Ifc) -> Pos {
+    if p.i >= from.to { return c.start_of(to.to,to) }
+    // `to` is the plain copy when it comes later.
+    let forth = to.from < from.from
+    let marks:u32 = 0
+    let start = from.from
+    for i in from.from..p.i {
+        if !(c.items[i].k is .Text) { marks += 1; start = i + 1 }
+    }
+    let j = to.from
+    while j < to.to && marks > 0 {
+        if !(c.items[j].k is .Text) { marks -= 1 }
+        j += 1
+    }
+    if !(c.items[p.i].k is .Text) {
+        while j < to.to && c.items[j].k is .Text { j += 1 }
+        return c.start_of(j,to)
+    }
+    let text = c.t.text.view_of()
+    let upper = false
+    if j < to.to {
+        let plain = c.ts[c.items[if forth { start } else { j }].tx].transform
+        let line = c.ts[c.items[if forth { j } else { start }].tx].transform
+        upper = line is .Uppercase && !(plain is .Uppercase)
+    }
+    let left:u32 = 0
+    let at = c.items[start].from
+    while at < p.t {
+        let d = letter(text,at)
+        left += grown(d.0,upper && forth)
+        at += d.1
+    }
+    while j < to.to && c.items[j].k is .Text {
+        let it = c.items[j]
+        let t = it.from
+        while left > 0 && t < it.to {
+            let d = letter(text,t)
+            left = left.saturating_sub(grown(d.0,upper && !forth))
+            t += d.1
+        }
+        if t < it.to { return within_item(c,j,t) }
+        j += 1
+        if left == 0 { return c.start_of(j,to) }
+    }
+    c.start_of(j,to)
+}
+
+priv fn letter(text:[u8],at:u32) -> (u32,u32) {
+    let b = text[at]
+    if b < 128 { return (b.to_u32(),1) }
+    let n:u32 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+    let v = b.to_u32() & (if n == 4 { 7 } else if n == 3 { 15 } else { 31 })
+    for i in 1..n { if (at + i).to_u64() < text.len() { v = (v << 6) | (text[at + i].to_u32() & 63) } }
+    (v,n)
+}
+
+/// The segment and glyph at text offset `t` of item `i`.
+priv fn within_item(c:Ctx,i:u32,t:u32) -> Pos {
+    let it = c.items[i]
+    let s = it.s0
+    while s + 1 < it.s1 && c.segs[s].to <= t { s += 1 }
+    let gl:[fonts.Glyph] = c.runs[it.run].glyphs
+    let n = gl.len()
+    let g:u64 = 0
+    while g < n && it.from + (if c.runs[it.run].rtl { gl[n - 1 - g] } else { gl[g] }).cluster < t { g += 1 }
+    Pos { i,s,g:g.to_u32(),t }
+}
+
+/// The fragments of a first line point into the page's own text, not into the line's copy.
+pub fn Ctx.return_text(mut c:Ctx,line:Line,from:Ifc,to:Ifc) {
+    for pc in c.pieces.clone() {
+        if pc.frag == NONE || !(pc.kind is .Text) || pc.frag < line.from { continue }
+        let f = c.t.frags[pc.frag]
+        let a = carry(c,Pos { i:pc.item,s:0,g:0,t:f.text_from },from,to)
+        let z = carry(c,Pos { i:pc.item,s:0,g:0,t:f.text_to },from,to)
+        c.t.frags[pc.frag].text_from = a.t
+        c.t.frags[pc.frag].text_to = if z.t < a.t { a.t } else { z.t }
+    }
+}

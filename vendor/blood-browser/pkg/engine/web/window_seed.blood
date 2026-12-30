@@ -1,0 +1,78 @@
+/// An immutable offline HTML Window for an automation process. Contains
+/// neither a client nor a connected handle. Never replenish it from a page.
+namespace web
+
+pub linear struct WindowSeed {
+    priv ready: Vec<js.Runtime>
+    priv ua: css.UaCache
+}
+
+pub fn WindowSeed.empty() -> WindowSeed {
+    WindowSeed { ready: Vec.new_linear<js.Runtime>(), ua: css.UaCache.empty() }
+}
+
+pub fn WindowSeed.prepare() -> WindowSeed fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    install_window_core(mut rt)
+    let seed = WindowSeed { ready: Vec.new_linear<js.Runtime>(), ua: css.UaCache.parse() }
+    seed.ready.push_linear(move rt)
+    move seed
+}
+
+pub fn WindowSeed.close(move seed: WindowSeed) {
+    let WindowSeed { ready, .. } = move seed
+    ready.drain_with { move rt => rt.close() }
+}
+
+pub fn Page.seed_window(mut p: Page, mut seed: WindowSeed) {
+    frame_exchange(mut p.seed, mut seed)
+}
+
+/// Match the prepared document wrapper exactly. Tools, preloads, clocks,
+/// emulation and per-realm random state still come from the actual page
+/// in execute_task. Neither workers nor XML use an HTML Window template.
+priv fn use_window_seed(mut p: Page) -> bool {
+    if p.runtimes.is_empty_linear() && !p.seed.ready.is_empty_linear() && p.host.at == 0 && p.host.platform.realm.worker_cls == 0
+        && p.host.doc.root == dom.PAGE && node_class(p.host.doc, dom.PAGE) == CLS_HTML_DOCUMENT {
+        // The template has desktop, secure-context bindings with WebMCP
+        // disabled. Recheck even for a copy made before options arrived.
+        if p.host.tools.touch || p.host.platform.model_context { return false }
+        if p.host.doc.url.starts_with("http:") && !WindowOrWorkerGlobalScope_is_secure_context(p.host.doc) { return false }
+        frame_exchange(mut p.runtimes, mut p.seed.ready)
+        // Prepared before anybody knew how deep this page may go.
+        limit_depth(mut p.runtimes[0], p.host.o.native_depth)
+        return true
+    }
+    false
+}
+
+/// Make a one-shot private copy. The template never enters a Page and
+/// receives nothing from the current heap, including on redirects.
+pub fn WindowSeed.instantiate(source: WindowSeed, mut dest: WindowSeed) {
+    if source.ready.is_empty_linear() || !dest.ready.is_empty_linear() { return }
+    let _ = js.copy_window(mut dest.ready, source.ready[0])
+}
+
+/// The built-in style sheet never changes, so there is one in a process, and it goes from document to
+/// document instead of being copied: the page has it from here until `return_sheet`. A document
+/// that finds none, a frame or a second window, makes its own as before.
+pub fn Page.lend_sheet(mut p: Page, mut source: WindowSeed) { p.host.view.css.borrow_ua(mut source.ua) }
+
+pub fn Page.return_sheet(mut p: Page, mut source: WindowSeed) {
+    if source.ua.ready() || p.top >= p.host.documents() { return }
+    p.host.enter(p.top)
+    source.ua = take_sheet(mut p.host)
+}
+
+/// The built-in sheet of a document that is about to go. Never one of the page's own sheets.
+priv fn take_sheet(mut h: Host) -> css.UaCache {
+    let blank = css.Engine.deferred(h.view.css.media)
+    let engine = std.mem.replace(mut h.view.css, move blank)
+    css.Engine.release_ua(move engine)
+}
+
+/// Refill at most once while waiting for a top-level response. Recheck
+/// document type, origin and device settings at use, not at request time.
+pub fn Page.prepare_navigation(mut p: Page, source: WindowSeed) {
+    if p.top == 0 && !p.host.tools.touch && !p.host.platform.model_context { source.instantiate(mut p.seed) }
+}

@@ -1,0 +1,172 @@
+namespace print
+
+// Text runs from one DOM element, including inline descendants, share a
+// structure element. A split element can reference several selected pages.
+priv struct TextElement { id: u64, parent: u64, role: str, attrs: str = "", kids: str = "" }
+priv struct Tags {
+    by_node: Map<u32,u64> = Map.new()
+    elements: Vec<TextElement> = []
+    top: str = ""
+    spans: bool = false
+    page: u64 = 0
+    key: u64 = 0
+    mcid: u64 = 0
+    parents: str = ""
+    nums: str = ""
+}
+
+priv fn text_role(tag: base.Atom) -> str {
+    if tag == base.atom.P { return "P" }
+    if tag == base.atom.H1 { return "H1" }
+    if tag == base.atom.H2 { return "H2" }
+    if tag == base.atom.H3 { return "H3" }
+    if tag == base.atom.H4 { return "H4" }
+    if tag == base.atom.H5 { return "H5" }
+    if tag == base.atom.H6 { return "H6" }
+    if tag == base.atom.TABLE { return "Table" }
+    if tag == base.atom.TR { return "TR" }
+    if tag == base.atom.TH { return "TH" }
+    if tag == base.atom.TD { return "TD" }
+    if tag == base.atom.CAPTION { return "Caption" }
+    ""
+}
+
+priv fn add_tag(mut p: Pdf, ix: u32, parent: u64, role: str) -> u64 {
+    let id = reserve(mut p.w)
+    let up: u64 = 0
+    if parent == std.u64.MAX {
+        p.tags.top.push("$id 0 R ")
+    } else {
+        up = p.tags.elements[parent].id
+        p.tags.elements[parent].kids.push("$id 0 R ")
+    }
+    let at = p.tags.elements.len()
+    p.tags.by_node.insert(ix,at)
+    p.tags.elements.push(TextElement { id,parent:up,role:role.clone() })
+    at
+}
+
+// A row enters the structure when its first run is printed. Reserve every
+// laid-out cell in row order at that point, including cells with no text.
+// Use the resolved grid spans (rowspan=0 only spans its own row group).
+priv fn add_cells(mut p: Pdf, d: dom.Document, tree: layout.Tree, row: u32, parent: u64) {
+    if row >= tree.of_node.len() { return }
+    let b = tree.of_node[row]
+    if b >= tree.boxes.len() || !(tree.boxes[b].kind is .TableRow) { return }
+    let x = tree.boxes[b].first
+    while x < tree.boxes.len() {
+        let cell: view layout.LBox = tree.boxes[x]
+        let n = cell.node
+        if cell.kind is .TableCell && cell.pseudo is .None && n.ix < d.nodes.len()
+            && (d.at(n).name == base.atom.TH || d.at(n).name == base.atom.TD)
+            && (p.tags.by_node.get(n.ix) ?? std.u64.MAX) == std.u64.MAX {
+            if cell.row_span > 1 || cell.col_span > 1 { p.tags.spans = true }
+            let _ = add_tag(mut p,n.ix,parent,text_role(d.at(n).name))
+        }
+        x = cell.next
+    }
+}
+
+// Build ancestors on first use, not for pages outside the selected range.
+priv fn text_parent(mut p: Pdf, d: dom.Document, tree: layout.Tree, node: base.NodeId) -> u64 {
+    let path: Vec<u32> = []
+    let n = node
+    let depth: u32 = 0
+    let parent = std.u64.MAX
+    while n.is_some() && n.ix < d.nodes.len() && depth < 64 {
+        parent = p.tags.by_node.get(n.ix) ?? std.u64.MAX
+        if parent != std.u64.MAX { break }
+        if d.at(n).kind is .Element && !text_role(d.at(n).name).is_empty() { path.push(n.ix) }
+        n = d.at(n).parent
+        depth += 1
+    }
+    // A generic text run still belongs in the reading order.
+    if path.is_empty() && parent == std.u64.MAX { path.push(node.ix) }
+    while !path.is_empty() {
+        let ix = path.pop() ?? break
+        let reserved = p.tags.by_node.get(ix) ?? std.u64.MAX
+        if reserved != std.u64.MAX { parent = reserved; continue }
+        let name = text_role(d.nodes[ix].name)
+        let role = if name.is_empty() { "Span" } else { name }
+        parent = add_tag(mut p,ix,parent,role)
+        if role == "TR" { add_cells(mut p,d,tree,ix,parent) }
+    }
+    parent
+}
+
+priv fn mark_text(mut p: Pdf, mut s: str, d: dom.Document, tree: layout.Tree, node: base.NodeId) -> bool {
+    if node.ix >= d.nodes.len() { return false }
+    let at = text_parent(mut p,d,tree,node)
+    let mcid = p.tags.mcid
+    let page = p.tags.page
+    let id = p.tags.elements[at].id
+    p.tags.elements[at].kids.push("<< /Type /MCR /Pg $page 0 R /MCID $mcid >> ")
+    p.tags.parents.push("$id 0 R ")
+    p.tags.mcid += 1
+    s.push("/${p.tags.elements[at].role} << /MCID $mcid >> BDC\n")
+    true
+}
+
+priv fn close_tag_page(mut tags: Tags) -> str {
+    tags.page = 0
+    if tags.mcid == 0 { return "" }
+    let key = tags.key
+    tags.nums.push("$key [${tags.parents}] ")
+    tags.key += 1
+    tags.mcid = 0
+    tags.parents = ""
+    " /StructParents $key"
+}
+
+// A layout row with no tagged content (blank, or outside the selected
+// pages) consumes no row in the PDF. Count only emitted rows in each
+// resolved span. Prefix counts keep the work linear for long spans.
+priv fn table_spans(mut tags: Tags, tree: layout.Tree) {
+    for group in tree.boxes {
+        if !(group.kind is .Table | .TableGroup) { continue }
+        let rows: Vec<u32> = []
+        let prefix: Vec<u32> = [0]
+        let r = group.first
+        while r < tree.boxes.len() {
+            let row: view layout.LBox = tree.boxes[r]
+            if row.kind is .TableRow {
+                let emitted = (tags.by_node.get(row.node.ix) ?? std.u64.MAX) != std.u64.MAX
+                let count = prefix[rows.len()]
+                prefix.push(if emitted { count+1 } else { count })
+                rows.push(r)
+            }
+            r = row.next
+        }
+        for i in 0..rows.len() {
+            if prefix[i+1] == prefix[i] { continue }
+            let x = tree.boxes[rows[i]].first
+            while x < tree.boxes.len() {
+                let cell: view layout.LBox = tree.boxes[x]
+                x = cell.next
+                if !(cell.kind is .TableCell) || !(cell.pseudo is .None) { continue }
+                let at = tags.by_node.get(cell.node.ix) ?? continue
+                let end = std.num.min(rows.len(),i+cell.row_span.to_u64())
+                let covered = prefix[end] - prefix[i]
+                let span = ""
+                if covered > 1 { span.push(" /RowSpan $covered") }
+                if cell.col_span > 1 && cell.col_span != layout.NONE { span.push(" /ColSpan ${cell.col_span}") }
+                if !span.is_empty() { tags.elements[at].attrs = " /A << /O /Table$span >>" }
+            }
+        }
+    }
+}
+
+priv fn finish_tags(mut p: Pdf, tree: layout.Tree) -> str {
+    if p.tags.spans { table_spans(mut p.tags,tree) }
+    if p.tags.elements.is_empty() { return "" }
+    let root = reserve(mut p.w)
+    let doc = reserve(mut p.w)
+    for e in p.tags.elements {
+        let parent = if e.parent == 0 { doc } else { e.parent }
+        define(mut p.w,e.id,"<< /Type /StructElem /S /${e.role} /P $parent 0 R${e.attrs} /K [${e.kids}] >>")
+    }
+    define(mut p.w,doc,"<< /Type /StructElem /S /Document /P $root 0 R /K [${p.tags.top}] >>")
+    let parents = obj(mut p.w,"<< /Nums [${p.tags.nums}] >>")
+    define(mut p.w,root,"<< /Type /StructTreeRoot /K [$doc 0 R] /ParentTree $parents 0 R /ParentTreeNextKey ${p.tags.key} >>")
+    " /MarkInfo << /Marked true >> /StructTreeRoot $root 0 R"
+}

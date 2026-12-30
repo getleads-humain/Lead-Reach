@@ -1,0 +1,484 @@
+/// What painting needs to know about a layout tree before it draws: where every box is on the page,
+/// which stacking item paints it, and how far its ink reaches.
+namespace paint
+
+priv const NONE: u32 = layout.NONE
+
+/// Everything painting reads. It's borrowed for the whole render, so passing it around is free.
+@derive(Copy)
+priv struct View {
+    tree: view layout.Tree
+    doc: view dom.Document
+    css: view css.Styles
+    images: view Images
+    scene: view Scene
+    scale: f32
+}
+
+/// A box that's painted on its own in stacking order: a stacking context, or a positioned box with
+/// `z-index: auto`, which only orders its own content.
+priv struct Item {
+    box: u32
+    z: i32
+    context: bool
+    /// Transform, opacity, filter, mask or clip-path: it changes the canvas for everything inside.
+    changes_canvas: bool
+    /// Blend descendants sample only this stacking context's backdrop.
+    blend_backdrop: bool = false
+    /// The items inside a context, sorted: negative `z` first, then document order.
+    kids: Vec<u32>
+    /// Where an inline item's fragments are.
+    frags: Vec<FragAt>
+    /// Ink of the item with everything inside it, after its own transform.
+    reach: base.Rect
+}
+
+@derive(Copy)
+priv struct FragAt { block: u32, line: u32, frag: u32 }
+
+priv struct Scene {
+    spatial: Map<u32,Spatial> = Map.new()
+    projections: Map<u32,Projection> = Map.new()
+    overrides: Map<u32,css.ComputedStyle>
+    inherited: Map<u32,css.TextStyle>
+    /// Page position of each border box, before transforms.
+    at: Vec<base.Point>
+    /// Index in `items` of the item that paints each box, `NONE` for a box outside the tree.
+    layer: Vec<u32>
+    items: Vec<Item>
+    /// Ink of each box and the boxes below it that belong to the same item.
+    ink: Vec<base.Rect>
+    /// Boxes in tree order.
+    order: Vec<u32>
+    /// Boxes whose background was moved to the canvas, and whose `overflow` was moved to the viewport.
+    dark_canvas: bool = false
+    canvas_bg: u32
+    viewport_overflow: u32
+}
+
+priv const EMPTY: base.Rect = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+@inline
+priv fn style(v: View, b: u32) -> view css.ComputedStyle { used_style(v.scene,v.css,v.tree.boxes[b].style) }
+
+@inline
+priv fn used_style(sc: Scene, st: css.Styles, ix: u32) -> view css.ComputedStyle from { sc, st } {
+    if !sc.overrides.is_empty() && sc.overrides.get_view(ix) is .Some(s) { return s }
+    st.pool[ix]
+}
+
+@inline
+priv fn text_style(v: View, b: u32) -> view css.TextStyle {
+    used_text(v.scene,v.css,v.css.pool[v.tree.boxes[b].style].text)
+}
+
+@inline
+priv fn used_text(sc: Scene, st: css.Styles, ix: u32) -> view css.TextStyle from { sc, st } {
+    if !sc.inherited.is_empty() && sc.inherited.get_view(ix) is .Some(t) { return t }
+    st.texts[ix]
+}
+
+/// The border box on the page, before transforms.
+@inline
+priv fn border_box(v: View, b: u32) -> base.Rect {
+    base.Rect { x: v.scene.at[b].x, y: v.scene.at[b].y, w: v.tree.boxes[b].w, h: v.tree.boxes[b].h }
+}
+
+priv fn padding_box(v: View, b: u32) -> base.Rect { inset(border_box(v, b), v.tree.boxes[b].border) }
+
+priv fn content_box(v: View, b: u32) -> base.Rect { inset(padding_box(v, b), v.tree.boxes[b].padding) }
+
+priv fn is_flex_item(tree: layout.Tree, b: u32) -> bool {
+    let p = tree.boxes[b].parent
+    p != NONE && tree.boxes[p].kind is .Flex | .Grid
+}
+
+priv fn makes_context(tree: layout.Tree, s: css.ComputedStyle, b: u32) -> bool {
+    if s.position is .Fixed | .Sticky { return true }
+    if s.z_index.is_some() && (!(s.position is .Static) || is_flex_item(tree, b)) { return true }
+    // Static inline boxes do not establish a transform stacking context: their
+    // transform is not applied. Like hit testing, table rows and columns do
+    // not establish a context from masks or containment.
+    let inline = tree.boxes[b].kind is .Inline
+    let row = tree.boxes[b].kind is .TableGroup | .TableRow | .TableColumn
+    let transformed = !s.transform.is_empty() && !(inline && s.position is .Static)
+    let contained = s.contain & 6 != 0 && !row && !inline
+    transformed || contained || s.opacity < 1.0 || !s.filters.is_empty() || !s.clip_path.is_empty()
+        || (!row && has_mask(s)) || s.isolate || s.will_change_stacking || !s.backdrop_filters.is_empty() || s.blend != 0
+}
+
+priv fn changes_canvas(s: css.ComputedStyle) -> bool {
+    !s.backdrop_filters.is_empty() || s.isolate || s.opacity < 1.0 || s.transform.len() > 0 || s.filters.len() > 0 || s.blend != 0
+        || !s.clip_path.is_empty() || has_mask(s)
+}
+
+priv fn has_mask(s: css.ComputedStyle) -> bool {
+    for l in s.mask_layers { if !(l.image is .None) { return true } }
+    false
+}
+
+@inline
+priv fn clips_overflow(s: css.ComputedStyle) -> bool { !(s.overflow_x is .Visible) || !(s.overflow_y is .Visible) }
+
+/// `overflow` applies to block containers, flex, grid and replaced boxes, not to inline ones or
+/// table parts.
+priv fn clips(v: View, b: u32) -> bool {
+    if b == v.scene.viewport_overflow || b == 0 { return false }
+    if v.tree.boxes[b].node.is_none() && v.tree.boxes[b].pseudo is .None { return false }
+    if v.tree.boxes[b].kind is .Inline | .Text | .Table | .TableRow | .TableGroup | .TableColumn { return false }
+    clips_overflow(style(v, b))
+}
+
+priv fn build(tree: layout.Tree, doc: dom.Document, st: css.Styles) -> Scene {
+    let n = tree.boxes.len()
+    let sc = Scene {
+        overrides: Map.new(), inherited: Map.new()
+        at: std.Vec.with_capacity(n), layer: std.Vec.with_capacity(n), items: [], ink: std.Vec.with_capacity(n), order: std.Vec.with_capacity(n)
+        canvas_bg: NONE, viewport_overflow: NONE
+    }
+    for i in 0..st.resolved.len() {
+        let ix = i.to_u32()
+        if ix >= st.pool.len() || st.pool[ix].text >= st.texts.len() { continue }
+        if lower_paint(st,ix) is .Some(s) { sc.overrides.insert(ix,move s) }
+        let tx = st.pool[ix].text
+        if resolved(st,ix,css.prop.TEXT_SHADOW) is .Some(v) && st.texts[tx].shadows.is_empty() {
+            let t = st.texts[tx].clone()
+            t.shadows = shadows(v,t.color)
+            sc.inherited.insert(tx,move t)
+        }
+    }
+    for i in 0..n {
+        sc.at.push(base.Point { x: 0.0, y: 0.0 })
+        sc.layer.push(NONE)
+        sc.ink.push(EMPTY)
+    }
+    if n == 0 { return sc }
+    place_boxes(tree, mut sc)
+    find_canvas(tree, doc, st, mut sc)
+    stack_items(tree, doc, st, mut sc)
+    index_inline_items(tree, mut sc)
+    plan_depth(mut sc,tree,st)
+    measure_ink(tree, st, mut sc)
+    sc
+}
+
+/// Page positions. A box hangs off its `origin`, which may come later in the array, so follow each
+/// chain to the first box that's already known.
+priv fn place_boxes(tree: layout.Tree, mut sc: Scene) {
+    let n = tree.boxes.len().to_u32()
+    let done: Vec<bool> = [false for _ in 0..n]
+    let chain: Vec<u32> = []
+    for i in 0..n {
+        let at = i
+        while at != NONE && !done[at] {
+            done[at] = true
+            chain.push(at)
+            at = tree.boxes[at].origin
+        }
+        while (try chain.pop()).ok() is .Some(b) {
+            let o = tree.boxes[b].origin
+            let x = tree.boxes[b].x
+            let y = tree.boxes[b].y
+            if o != NONE {
+                x += sc.at[o].x - tree.boxes[o].scroll_x
+                y += sc.at[o].y - tree.boxes[o].scroll_y
+            }
+            sc.at[b] = base.Point { x: sane(x), y: sane(y) }
+        }
+    }
+}
+
+/// The root element's background covers the whole canvas, or `<body>`'s when the root has none
+/// (css-backgrounds 2.11.2). The same goes for `overflow` and the viewport.
+priv fn find_canvas(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc: Scene) {
+    let html = doc.nodes[doc.root.ix].first
+    while html.is_some() && !(doc.nodes[html.ix].kind is .Element) { html = doc.nodes[html.ix].next }
+    if html.is_none() || html.ix >= tree.of_node.len() { return }
+    let hb = tree.of_node[html.ix]
+    if hb == 0 || hb >= tree.boxes.len() { return }
+    let bb = NONE
+    if doc.is_element(html, base.atom.HTML) {
+        let c = doc.nodes[html.ix].first
+        while c.is_some() && !doc.is_element(c, base.atom.BODY) { c = doc.nodes[c.ix].next }
+        if c.is_some() && c.ix < tree.of_node.len() { bb = tree.of_node[c.ix]; if bb == 0 || bb >= tree.boxes.len() { bb = NONE } }
+    }
+    let hs: view css.ComputedStyle = used_style(sc,st,tree.boxes[hb].style)
+    let dark = st.texts[hs.text].dark
+    let clips = clips_overflow(hs)
+    sc.canvas_bg = if has_background(hs) || bb == NONE { hb } else { bb }
+    sc.dark_canvas = dark
+    sc.viewport_overflow = if clips || bb == NONE { hb } else { bb }
+}
+
+priv fn has_background(s: css.ComputedStyle) -> bool {
+    if s.background.a != 0 { return true }
+    for l in s.bg_layers { if !(l.image is .None) { return true } }
+    false
+}
+
+/// Walk the tree once, giving every box its item and sorting items into their contexts.
+priv fn stack_items(tree: layout.Tree, doc: dom.Document, st: css.Styles, mut sc: Scene) {
+    let overlays: Vec<(u64,u32)> = []
+    sc.items.push(Item { box: 0, z: 0, context: true, changes_canvas: false, kids: [], frags: [], reach: EMPTY })
+    // (box, item that paints it unless it starts its own, context its items belong to)
+    let todo: Vec<(u32, u32, u32)> = [(0, 0, 0)]
+    let seen: u64 = 0
+    while (try todo.pop()).ok() is .Some(t) {
+        let b = t.0
+        let item = t.1
+        let ctx = t.2
+        seen += 1
+        if seen > tree.boxes.len() { return }
+        sc.order.push(b)
+        if b != 0 && (tree.boxes[b].node.is_some() || !(tree.boxes[b].pseudo is .None)) && !(tree.boxes[b].kind is .Text | .Marker) {
+            let s: view css.ComputedStyle = used_style(sc,st,tree.boxes[b].style)
+            let top = if tree.boxes[b].parent == 0 && !doc.top_layer.is_empty() {
+                doc.top_layer.lookup(tree.boxes[b].node.ix) ?? 0
+            } else { 0 }
+            let own = top != 0 || makes_context(tree, s, b) || preserve_depth(st,tree.boxes[b].style,s) || hides_back(st,tree.boxes[b].style)
+            if own || !(s.position is .Static) {
+                let ix = sc.items.len().to_u32()
+                let z = if s.z_index is .Some(z) && (!(s.position is .Static) || is_flex_item(tree,b)) { z } else { 0 }
+                let blends = s.blend != 0
+                sc.items.push(Item { box: b, z, context: own, changes_canvas: changes_canvas(s), kids: [], frags: [], reach: EMPTY })
+                if top != 0 {
+                    sc.items[ix].z = 0
+                    overlays.push((top,ix))
+                } else {
+                    sc.items[ctx].kids.push(ix)
+                    // The root already paints into the canvas. For other
+                    // contexts only allocate a surface when a direct item
+                    // blends, not for every transform or non-auto z-index.
+                    if ctx != 0 && blends {
+                        sc.items[ctx].blend_backdrop = true
+                        sc.items[ctx].changes_canvas = true
+                    }
+                }
+                item = ix
+                if own { ctx = ix }
+            }
+        }
+        sc.layer[b] = item
+        // Children go on the stack in reverse, so they come off in order.
+        let mark = todo.len()
+        let c = tree.boxes[b].first
+        while c != NONE {
+            todo.push((c, item, ctx))
+            c = tree.boxes[c].next
+        }
+        reverse_from(mut todo, mark)
+    }
+    for i in 0..sc.items.len() {
+        if sc.items[i].kids.len() > 1 {
+            let keyed: Vec<(i32, u32)> = [(sc.items[k].z, k) for k in sc.items[i].kids]
+            keyed.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+            sc.items[i].kids = [k.1 for k in keyed]
+        }
+    }
+    // Append after sorting the ordinary z-index contexts. For equal
+    // opening ranks the earlier item is the element's ::backdrop.
+    if !overlays.is_empty() {
+        overlays.sort_by { a,b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+        for item in overlays { sc.items[0].kids.push(item.1) }
+    }
+}
+
+priv fn reverse_from(mut v: Vec<(u32, u32, u32)>, from: u64) {
+    let i = from
+    let j = v.len()
+    while i + 1 < j {
+        j -= 1
+        let t = v[i]
+        v[i] = v[j]
+        v[j] = t
+        i += 1
+    }
+}
+
+priv fn index_inline_items(tree: layout.Tree, mut sc: Scene) {
+    let any = false
+    for it in sc.items { if tree.boxes[it.box].kind is .Inline { any = true } }
+    if !any { return }
+    for b in 0u32..tree.boxes.len().to_u32() {
+        for l in tree.boxes[b].lines_from..tree.boxes[b].lines_to {
+            for f in tree.lines[l].from..tree.lines[l].to {
+                let ix = sc.layer[tree.frags[f].box]
+                if ix != NONE && ix != 0 && tree.boxes[sc.items[ix].box].kind is .Inline {
+                    sc.items[ix].frags.push(FragAt { block: b, line: l, frag: f })
+                }
+            }
+        }
+    }
+}
+
+/// How far a box's own decoration reaches past its border box.
+priv fn own_ink(s: css.ComputedStyle, r: base.Rect) -> base.Rect {
+    let out = r
+    for sh in s.box_shadows {
+        if !sh.inset {
+            let by = sh.blur * 1.5 + sh.spread
+            out = out.union(grow(r.offset(sh.dx, sh.dy), by))
+        }
+    }
+    if !(s.outline.style is .None | .Hidden) && s.outline.width > 0.0 {
+        out = out.union(grow(r, s.outline.width + max2(s.outline_offset, 0.0) + 1.0))
+    }
+    out
+}
+
+/// Glyphs, decorations and shadows may leave the line's fragments: allow for tall accents,
+/// italics and text shadows.
+priv fn text_ink(ts: css.TextStyle, r: base.Rect) -> base.Rect {
+    let out = grow(r, ts.size * 0.75)
+    for sh in ts.shadows { out = out.union(grow(out.offset(sh.dx, sh.dy), sh.blur * 1.5)) }
+    out
+}
+
+priv fn measure_ink(tree: layout.Tree, st: css.Styles, mut sc: Scene) {
+    let i = sc.order.len()
+    while i > 0 {
+        i -= 1
+        let b = sc.order[i]
+        // The viewport has no computed style. Item zero is always visited.
+        if b == 0 { continue }
+        let r = base.Rect { x: sc.at[b].x, y: sc.at[b].y, w: tree.boxes[b].w, h: tree.boxes[b].h }
+        let inner = EMPTY
+        let ox = sc.at[b].x - tree.boxes[b].scroll_x
+        let oy = sc.at[b].y - tree.boxes[b].scroll_y
+        for l in tree.boxes[b].lines_from..tree.boxes[b].lines_to {
+            for f in tree.lines[l].from..tree.lines[l].to {
+                let fr = tree.frags[f]
+                let q = base.Rect { x: ox + fr.x, y: oy + fr.y, w: fr.w, h: fr.h }
+                let fs: view css.ComputedStyle = used_style(sc,st,tree.boxes[fr.box].style)
+                let reach = if fr.run != NONE { text_ink(used_text(sc,st,fs.text), q) } else { own_ink(fs, q) }
+                // Inline boxes have no geometry of their own: theirs is the sum of their fragments.
+                inner = inner.union(reach)
+                sc.ink[fr.box] = sc.ink[fr.box].union(reach)
+            }
+        }
+        let c = tree.boxes[b].first
+        while c != NONE {
+            if sc.layer[c] == sc.layer[b] { inner = inner.union(sc.ink[c]) }
+            c = tree.boxes[c].next
+        }
+        let s: view css.ComputedStyle = used_style(sc,st,tree.boxes[b].style)
+        let boxed = !(tree.boxes[b].kind is .Inline | .Text)
+        if boxed && b != 0 && b != sc.viewport_overflow && clips_overflow(s) { inner = clip_axes(s, inner, r) }
+        if tree.boxes[b].kind is .Marker | .Replaced { inner = inner.union(grow(r, st.texts[s.text].size)) }
+        let own = if boxed { own_ink(s, r) } else { EMPTY }
+        sc.ink[b] = sc.ink[b].union(own).union(inner)
+    }
+    // A context's items come after it, so going backwards sees them first.
+    let k = sc.items.len()
+    while k > 0 {
+        k -= 1
+        let b = sc.items[k].box
+        let reach = sc.ink[b]
+        for f in sc.items[k].frags {
+            let fr = tree.frags[f.frag]
+            let q = base.Rect { x: sc.at[f.block].x + fr.x, y: sc.at[f.block].y + fr.y, w: fr.w, h: fr.h }
+            reach = reach.union(text_ink(st.texts[used_style(sc,st,tree.boxes[fr.box].style).text], q))
+        }
+        let spatial = sc.spatial.lookup(k.to_u32())
+        let separate = spatial is .Some(group) && group.preserve
+        if !separate { for c in sc.items[k].kids { reach = reach.union(sc.items[c].reach) } }
+        if sc.items[k].changes_canvas {
+            let s: view css.ComputedStyle = used_style(sc,st,tree.boxes[b].style)
+            let r = base.Rect { x: sc.at[b].x, y: sc.at[b].y, w: tree.boxes[b].w, h: tree.boxes[b].h }
+            reach = grow(reach, filter_reach(s))
+            if spatial is .Some(plane) {
+                let q = z_plane(plane.matrix,reach)
+                sc.projections.insert(k.to_u32(),q)
+                reach = plane_bounds(q)
+            } else if s.transform.len() > 0 && !(tree.boxes[b].kind is .Inline) {
+                if css.spatial(s.transform) {
+                    let q = plane_map(st,s,r,reach)
+                    if q.m[6] != 0.0 || q.m[7] != 0.0 {
+                        sc.projections.insert(k.to_u32(),q)
+                        reach = plane_bounds(q)
+                    } else { reach = map_rect(box_transform(st,s,r),reach) }
+                } else { reach = map_rect(box_transform(st,s,r),reach) }
+            }
+        }
+        if separate { for c in sc.items[k].kids { reach = reach.union(sc.items[c].reach) } }
+        sc.items[k].reach = reach
+    }
+}
+
+/// `overflow-x` and `overflow-y` clip one axis each when the other is `visible` or `clip`.
+priv fn clip_axes(s: css.ComputedStyle, r: base.Rect, to: base.Rect) -> base.Rect {
+    if r.is_empty() { return r }
+    let l = if s.overflow_x is .Visible { r.x } else { max2(r.x, to.x) }
+    let rt = if s.overflow_x is .Visible { r.right() } else { min2(r.right(), to.right()) }
+    let t = if s.overflow_y is .Visible { r.y } else { max2(r.y, to.y) }
+    let b = if s.overflow_y is .Visible { r.bottom() } else { min2(r.bottom(), to.bottom()) }
+    ltrb(l, t, rt, b)
+}
+
+priv fn filter_reach(s: css.ComputedStyle) -> f32 {
+    let by: f32 = 0.0
+    for f in s.filters {
+        match f {
+            // The referenced graph may include both offsets and blurs;
+            // filters_of bounds their accumulated device-space halo.
+            .Reference(_) => by += 1024.0
+            .Blur(sigma) => by += sigma * 3.0
+            .DropShadow(sh) => by += abs1(sh.dx) + abs1(sh.dy) + sh.blur * 3.0
+            _ => {}
+        }
+    }
+    min2(by, 10_000.0)
+}
+
+/// The box's own transform about its origin, in page coordinates.
+priv fn box_transform(st: css.Styles, s: css.ComputedStyle, r: base.Rect) -> base.Affine {
+    let ox = r.x + st.resolve(s.transform_origin.0, r.w)
+    let oy = r.y + st.resolve(s.transform_origin.1, r.h)
+    let m = translate(ox, oy)
+    if css.spatial(s.transform) { m = m.mul(css.transform_matrix(st,s.transform,r.w,r.h)) }
+    else { for op in s.transform { m = m.mul(op_matrix(st, op, r.w, r.h)) } }
+    m.mul(translate(0.0 - ox, 0.0 - oy))
+}
+
+priv fn op_matrix(st: css.Styles, op: css.TransformOp, w: f32, h: f32) -> base.Affine {
+    match op {
+        .Translate(x, y) => translate(st.resolve(x, w), st.resolve(y, h))
+        .Scale(x, y) => scaling(x, y)
+        .Rotate(d) => rotation(d)
+        .Skew(x, y) => skewing(x, y)
+        .Matrix(m) => m
+        .Matrix3d(m) => css.flat_matrix(m)
+    }
+}
+
+/// Check arena links before the four paint passes. Layout may leave detached
+/// boxes and unused fragments after a reflow; only live ranges need runs.
+priv fn valid_links(t: layout.Tree, d: dom.Document, st: css.Styles) -> bool {
+    if d.root.ix >= d.nodes.len() { return false }
+    let n = t.boxes.len()
+    let edges: u64 = 0
+    let linked: Vec<bool> = Vec.filled(n,false)
+    for i in 0..n {
+        let b: view layout.LBox = t.boxes[i]
+        if b.origin != NONE && b.origin >= n || b.parent != NONE && b.parent >= n { return false }
+        if b.node.is_some() && b.node.ix >= d.nodes.len() { return false }
+        if i != 0 && (b.style >= st.pool.len() || st.pool[b.style].text >= st.texts.len()) { return false }
+        let child = b.first
+        while child != NONE {
+            edges += 1
+            if edges >= n || child == 0 || child >= n || child == i || linked[child] { return false }
+            linked[child] = true
+            child = t.boxes[child].next
+        }
+        if b.lines_to > t.lines.len() || b.lines_from > b.lines_to { return false }
+        for j in b.lines_from..b.lines_to {
+            let line = t.lines[j]
+            if line.to > t.frags.len() || line.from > line.to { return false }
+            for k in line.from..line.to {
+                let f = t.frags[k]
+                if f.box == 0 || f.box >= n || f.run != NONE && f.run >= t.runs.len() { return false }
+            }
+        }
+    }
+    true
+}

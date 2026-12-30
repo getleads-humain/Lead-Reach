@@ -1,0 +1,23 @@
+namespace app
+
+test "individual transform resets do not trap a fixed overlay behind later content" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for reset in ["translate:none","rotate:none","scale:none","all:initial","all:unset","translate:0","rotate:0deg"] {
+            let o = render(Job { width:80,height:60,html:.Some("""
+                <!doctype html><style>
+                body{margin:0;overflow:hidden}
+                #host{$reset;display:block;width:80px;height:60px}
+                #shade{position:fixed;inset:0;display:flex;overflow:auto;z-index:5;background:lime}
+                #below{position:fixed;inset:0;z-index:1;background:red}
+                </style><div id=host><div id=shade></div></div><div id=below></div>
+                """) })
+            assert o.ok()
+            let png = image.decode(o.body,image.Caps.default())?
+            if reset == "translate:0" || reset == "rotate:0deg" {
+                assert png.pixels[0] == 255 && png.pixels[1] == 0
+            } else {
+                assert png.pixels[0] == 0 && png.pixels[1] == 255
+            }
+        }
+    }
+}

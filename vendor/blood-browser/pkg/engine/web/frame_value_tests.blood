@@ -1,0 +1,98 @@
+namespace web
+
+test "same-origin frame proxies preserve distinct symbol keys and BigInts through a third realm" {
+    let p = input_page("<iframe></iframe><iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0], v=frames[1], k=Symbol('key'), other=Symbol('key');
+        w.box=w.eval('({})');
+        w.box[k]=-(1n<<101n);
+        w.box[other]=2n;
+        w.key=k;
+        v.key=w.key;
+        v.box=w.box;
+        w.key===k && v.key===k && w.box[k]===-(1n<<101n) && w.box[other]===2n &&
+          w.eval('box[key]===-(1n<<101n)') && v.eval('box[key]===-(1n<<101n)') &&
+          Object.getOwnPropertySymbols(w.box)[0]===k && Object.getOwnPropertySymbols(w.box)[1]===other
+        """)? == "true"
+    assert p.evaluate("""
+        var fresh=w.eval('Symbol()'), shared=w.eval('Symbol.for("shared")');
+        w.eval('Symbol.for=()=>{throw 0}');
+        w.second=Symbol.for('second');
+        fresh.description===undefined && shared===Symbol.for('shared') &&
+        w.eval('Symbol.keyFor(second)')==='second' && w.eval('Symbol.iterator')===Symbol.iterator
+        """)? == "true"
+}
+
+test "frame symbol access still obeys origin checks; symbols still cannot be posted" {
+    let p = input_page("<iframe sandbox=allow-scripts></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0], k=Symbol('x'), out=[];
+        try{w[k]=42}catch(e){out.push(e.name)}
+        try{w.postMessage(k,'*')}catch(e){out.push(e.name)}
+        out.join()
+        """)? == "\"SecurityError,DataCloneError\""
+}
+
+test "own properties of another frame's objects are described as they are, without a handle for each" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0];
+        w.eval("var box={n:1,s:'é😀',b:2n,o:{x:[1,{y:2}]},f(){return 7},get g(){return this.n+1},set only(v){this.n=v}};"+
+          "Object.defineProperty(box,'fixed',{value:3});Object.defineProperty(box,'hid',{value:4,enumerable:false,writable:true,configurable:true});"+
+          "var list=[5,,6]; var trap=new Proxy({},{ownKeys(){return ['a']},getOwnPropertyDescriptor(){throw new RangeError('no')}})");
+        var d=k=>{var x=Object.getOwnPropertyDescriptor(w.box,k);return x&&Object.keys(x).join()+':'+[x.writable,x.enumerable,x.configurable].join()};
+        var r=[d('n'),d('g'),d('only'),d('fixed'),d('hid'),d('none')];
+        var g=Object.getOwnPropertyDescriptor(w.box,'g'),o=Object.getOwnPropertyDescriptor(w.box,'only'),v=Object.getOwnPropertyDescriptor(w.box,'o');
+        r.push(typeof g.get,g.set===undefined,g.get.call(w.box),o.get===undefined,typeof o.set,v.value===w.box.o,Object.getPrototypeOf(v)===Object.prototype);
+        r.push(Object.getOwnPropertyDescriptor(w.box,'s').value,Object.getOwnPropertyDescriptor(w.box,'b').value===2n);
+        r.push(d.call(0,'n'),JSON.stringify(Object.getOwnPropertyDescriptor(w.list,'length')),Object.keys(w.list).join(),Object.keys(w.box).join());
+        delete w.box.b; r.push(JSON.stringify(w.box),JSON.stringify(w.list),JSON.stringify({...w.box.o}));
+        try{Object.keys(w.trap)}catch(e){r.push(e.message,e instanceof w.RangeError)}
+        r.join('|')
+        """)? == std.json.encode<str>("value,writable,enumerable,configurable:true,true,true|get,set,enumerable,configurable:,true,true|get,set,enumerable,configurable:,true,true|value,writable,enumerable,configurable:false,false,false|value,writable,enumerable,configurable:true,false,true||function|true|2|true|function|true|true|é😀|true|value,writable,enumerable,configurable:true,true,true|{\"value\":3,\"writable\":true,\"enumerable\":false,\"configurable\":false}|0,2|n,s,b,o,f,g,only|{\"n\":1,\"s\":\"é😀\",\"o\":{\"x\":[1,{\"y\":2}]},\"g\":2}|[5,null,6]|{\"x\":[1,{\"y\":2}]}|no|true")
+    let handles = p.host.html_api.bridge.refs.len()
+    assert p.evaluate("w.eval('var many={};for(let i=0;i<500;i++)many[\"k\"+i]=i');Object.keys(w.many).length+JSON.stringify(w.many).length")? == "5781"
+    assert p.host.html_api.bridge.refs.len() - handles < 10
+}
+
+test "whether anybody listens doesn't depend on which names share a bit" {
+    let e = Events {}
+    let i = listener_list(mut e, WINDOW)
+    assert !e.hears("animationend") && !e.hears("")
+    for name in ["animationend", "load", "transitionend"] { listen(mut e, i, EventListenerRecord { name: base.own(name), callback: js.EMPTY }) }
+    assert e.hears("animationend") && e.hears("load") && e.hears("transitionend") && !e.hears("animationstart") && !e.hears("unload")
+}
+
+test "reading another frame's plain properties needs no trip there, and what isn't plain still makes one" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0];
+        w.eval("var plain={n:1.5,s:'text',w:'Ω',b:true,u:undefined,z:null,o:{k:1},f:function named(a,b){return a+b}};plain.self=plain;"+
+          "var hits=0,got={get g(){hits++;return hits}};var child=Object.create(got,{own:{value:'mine'}});"+
+          "var list=[10,,30,'x'];Array.prototype[1]='hole';var rope='';for(var i=0;i<40;i++)rope+='part'+i;"+
+          "var typed=new Uint8Array([7,8]),text=new String('abc'),args=(function(){return arguments})(4,5),px=new Proxy({},{get(t,k){return 'via '+String(k)}});"+
+          "document.body.innerHTML='<b id=named>n</b><form id=f><input name=field></form>'");
+        var bad=[],same=(a,b,what)=>{if(!Object.is(a,b))bad.push(what)};
+        for(var round=0;round<3;round++){
+            for(var k of ['n','s','w','b','u','z','missing','toString','constructor'])same(typeof w.plain[k],w.eval('typeof plain.'+k),k);
+            same(w.plain.n,1.5,'number');same(w.plain.s,'text','string');same(w.plain.w,'Ω','wide');same(w.plain.b,true,'bool');same(w.plain.z,null,'null');
+            same(w.plain.o,w.plain.o,'identity');same(w.plain.self,w.plain,'cycle');same(w.plain.o.k,1,'nested');same(w.plain.f(2,3),5,'call');
+            same(w.plain.f.name,'named','name');same(w.plain.f.length,2,'length');same(w.plain.f.prototype.constructor,w.plain.f,'prototype');
+            same(w.got.g,round*2+1,'getter');same(w.child.g,round*2+2,'inherited getter');same(w.child.own,'mine','own');
+            same(w.list.length,4,'list length');same(w.list[0],10,'element');same(w.list[1],'hole','hole');same(w.list['2'],30,'by text');same(w.list[9],undefined,'past the end');
+            same(w.rope.length,w.eval('rope.length'),'rope');same(w.typed[1],8,'typed');same(w.typed.length,2,'typed length');same(w.text[1],'b','boxed');same(w.text.length,3,'boxed length');
+            same(w.args[1],5,'arguments');same(w.px.anything,'via anything','proxy');
+            same(w.named.textContent,'n','named element');same(w.f.field.name,'field','form field');same(w.neverDefined,undefined,'absent');
+            same(w.Array.isArray([1]),true,'clean built-in');same(w.Array.isArray({}),false,'clean built-in');same(w.Function.prototype.toString.call(w.Array),'function Array() { [native code] }','toString');
+            same(w.String(12),'12','String');same(w.document,document.querySelector('iframe').contentDocument,'document');
+        }
+        w.plain.n=2;same(w.plain.n,2,'changed from here');w.eval('plain.n=3');same(w.plain.n,3,'changed there');
+        w.eval("Object.defineProperty(plain,'n',{get(){return 4}})");same(w.plain.n,4,'became a getter');delete w.plain.s;same(w.plain.s,undefined,'deleted');
+        w.eval("Object.prototype.late='added'");same(w.plain.late,'added','on the prototype');w.eval('Array=5');same(w.Array,5,'replaced built-in');
+        bad.join()
+        """)? == "\"\""
+}

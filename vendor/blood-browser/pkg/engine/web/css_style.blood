@@ -1,0 +1,301 @@
+/// `CSSStyleDeclaration`: `element.style`, `rule.style` and `getComputedStyle`.
+namespace web
+
+@derive(Copy, Eq)
+pub enum StyleOf {
+    None
+    Inline(base.NodeId)
+    Computed { node: base.NodeId, pseudo: css.Pseudo }
+    /// `getComputedStyle` of a pseudo-element that doesn't exist: everything is "".
+    Nothing
+    /// A rule with declarations: its place in `Cssom.rules`.
+    Rule(u32)
+}
+
+pub struct CSSStyleDeclaration {
+    pub of: StyleOf = .None
+    /// The declarations, and the text of the attribute or rule they were read from.
+    pub decls: css.Decls = css.Decls {}
+    pub text: str = ""
+    /// `RuleNode.version` they were read at.
+    pub seen: u64 = 0
+}
+
+pub fn ElementCSSInlineStyle_style(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    add_css_style_declaration_as(mut rt, CSSStyleDeclaration { of: .Inline(this) }, CLS_CSS_STYLE_PROPERTIES)
+}
+pub fn add_css_style_declaration_as(mut rt: js.Runtime, move d: CSSStyleDeclaration, cls: u16) -> Handle {
+    let h = add_css_style_declaration(mut rt, move d)
+    rt.host.slots.css_style_declaration.cls[h.ix] = cls
+    h
+}
+
+/// `:before`, `::before` and the rest; `None` when it isn't a pseudo-element with styles.
+pub fn pseudo_named(name: str) -> Option<css.Pseudo> {
+    let t: view str = if name.starts_with("::") { name[2..] } else if name.starts_with(":") { name[1..] } else { "" }
+    if t == "before" { return .Some(.Before) }
+    if t == "after" { return .Some(.After) }
+    if !name.starts_with("::") {
+        if t == "first-line" { return .Some(.FirstLine) }
+        if t == "first-letter" { return .Some(.FirstLetter) }
+        return .None
+    }
+    if t == "marker" { return .Some(.Marker) }
+    if t == "first-line" { return .Some(.FirstLine) }
+    if t == "first-letter" { return .Some(.FirstLetter) }
+    if t == "placeholder" { return .Some(.Placeholder) }
+    if t == "selection" { return .Some(.Selection) }
+    if t == "backdrop" { return .Some(.Backdrop) }
+    if t == "details-content" { return .Some(.DetailsContent) }
+    if t == "-webkit-scrollbar" { return .Some(.Scrollbar) }
+    if t == "file-selector-button" { return .Some(.FileSelectorButton) }
+    .None
+}
+
+pub fn Window_get_computed_style(mut rt: js.Runtime, elt: base.NodeId, pseudo_elt: Option<str>) -> Handle {
+    let of = StyleOf.Computed { node: elt, pseudo: .None }
+    if pseudo_elt is .Some(p) {
+        if p.starts_with(":") {
+            of = if pseudo_named(p) is .Some(x) { StyleOf.Computed { node: elt, pseudo: x } } else { StyleOf.Nothing }
+        }
+    }
+    add_css_style_declaration_as(mut rt, CSSStyleDeclaration { of }, CLS_CSS_STYLE_PROPERTIES)
+}
+
+/// Read the declarations again if the attribute or rule they come from has another text now.
+priv fn fresh(mut h: Host, ix: u32) {
+    match h.slots.css_style_declaration.at[ix].of {
+        .Inline(n) => {
+            let old: view str = h.slots.css_style_declaration.at[ix].text
+            let same = if h.doc.attr(n, base.atom.STYLE) is .Some(t) { t == old } else { old.is_empty() }
+            if same { return }
+            let text = match h.doc.attr(n, base.atom.STYLE) { .Some(t) => base.own(t), .None => "" }
+            h.slots.css_style_declaration.at[ix].decls = css.Decls.parse(text)
+            h.slots.css_style_declaration.at[ix].text = move text
+        }
+        .Rule(r) => rule_decls(mut h, ix, r)
+        _ => {}
+    }
+}
+/// Write the declarations back to where they came from.
+priv fn store(mut rt: js.Runtime, ix: u32) {
+    let text = rt.host.slots.css_style_declaration.at[ix].decls.serialize()
+    match rt.host.slots.css_style_declaration.at[ix].of {
+        .Inline(n) => {
+            rt.host.slots.css_style_declaration.at[ix].text = text.clone()
+            // Scripts may set styles one by one whatever the policy.
+            let rules = std.mem.take(mut rt.host.view.csp)
+            hook_change_attribute(mut rt, n, base.atom.STYLE, .Some(text))
+            rt.host.view.csp = move rules
+            if !rt.host.doc.unstyled.is_empty() { let _ = rt.host.doc.unstyled.remove(n.ix) }
+        }
+        .Rule(r) => rule_store(mut rt.host, ix, r)
+        _ => {}
+    }
+}
+priv fn writable(mut rt: js.Runtime, ix: u32) fails { js.Throw } {
+    if rt.host.slots.css_style_declaration.at[ix].of is .Computed { .. } | .Nothing {
+        fail dom_error(mut rt, "NoModificationAllowedError", "These styles are computed, and therefore the property is read-only.")
+    }
+}
+
+/// The value of CSS property `p` in style object `ix`.
+pub fn style_get(mut h: Host, ix: u32, p: u16) -> str {
+    match h.slots.css_style_declaration.at[ix].of {
+        .Computed { node, pseudo } => resolved(mut h, node, pseudo, p)
+        .Nothing | .None => ""
+        _ => {
+            fresh(mut h, ix)
+            h.slots.css_style_declaration.at[ix].decls.get_id(p)
+        }
+    }
+}
+/// Set a property as `style.name = value` does.
+pub fn style_set(mut rt: js.Runtime, ix: u32, name: str, value: str, important: bool) fails { js.Throw } {
+    writable(mut rt, ix)?
+    fresh(mut rt.host, ix)
+    let changed = if value.is_empty() {
+        rt.host.slots.css_style_declaration.at[ix].decls.remove(name)
+    } else {
+        rt.host.slots.css_style_declaration.at[ix].decls.set(name, value, important)
+    }
+    if changed { store(mut rt, ix) }
+}
+
+pub fn CSSStyleDeclaration_css_text(mut rt: js.Runtime, this: Handle) -> str {
+    if rt.host.slots.css_style_declaration.at[this.ix].of is .Computed { .. } | .Nothing { return "" }
+    fresh(mut rt.host, this.ix)
+    rt.host.slots.css_style_declaration.at[this.ix].decls.serialize()
+}
+pub fn CSSStyleDeclaration_set_css_text(mut rt: js.Runtime, this: Handle, text: str) fails { js.Throw } {
+    writable(mut rt, this.ix)?
+    rt.host.slots.css_style_declaration.at[this.ix].decls = css.Decls.parse(text)
+    store(mut rt, this.ix)
+}
+pub fn CSSStyleDeclaration_length(mut rt: js.Runtime, this: Handle) -> u32 {
+    match rt.host.slots.css_style_declaration.at[this.ix].of {
+        .Computed { node, pseudo } => if computed_list(rt.host, node) { css.COMPUTED_COUNT + (if list_custom(mut rt.host, node, pseudo) { rt.host.view.custom_names.names.len().to_u32() } else { 0 }) } else { 0 }
+        .Nothing => 0
+        _ => {
+            fresh(mut rt.host, this.ix)
+            rt.host.slots.css_style_declaration.at[this.ix].decls.items.len().to_u32()
+        }
+    }
+}
+/// Custom properties with a value come after the listed ones. Copying a style asks for them one by one, so
+/// the last list is kept.
+priv fn list_custom(mut h: Host, n: base.NodeId, pseudo: css.Pseudo) -> bool {
+    h.ensure_style()
+    let id = pseudo_id(mut h, n, pseudo)
+    if id == css.NO_STYLE { return false }
+    if h.view.custom_names.id == id && h.view.custom_names.pass == h.view.style_pass { return true }
+    h.view.custom_names = CustomNames { id, pass: h.view.style_pass, names: css.custom_props(h.view.styles, id) }
+    true
+}
+pub struct CustomNames { id: u32 = css.NO_STYLE, pass: u64 = 0, names: Vec<str> = [] }
+pub fn CSSStyleDeclaration_item(mut rt: js.Runtime, this: Handle, i: u32) -> str { CSSStyleDeclaration_indexed_get(mut rt, this, i) ?? "" }
+pub fn CSSStyleDeclaration_indexed_get(mut rt: js.Runtime, this: Handle, i: u32) -> Option<str> {
+    if rt.host.slots.css_style_declaration.at[this.ix].of is .Computed { node, pseudo } {
+        if !computed_list(rt.host, node) { return .None }
+        if i < css.COMPUTED_COUNT { return .Some(css.computed_name(i)) }
+        return if list_custom(mut rt.host, node, pseudo) { rt.host.view.custom_names.names.get_cloned((i - css.COMPUTED_COUNT).to_u64()) } else { .None }
+    }
+    if i >= CSSStyleDeclaration_length(mut rt, this) { return .None }
+    .Some(rt.host.slots.css_style_declaration.at[this.ix].decls.item(i))
+}
+pub fn CSSStyleDeclaration_get_property_value(mut rt: js.Runtime, this: Handle, property: str) -> str {
+    if property.starts_with("--") {
+        match rt.host.slots.css_style_declaration.at[this.ix].of {
+            .Computed { node, pseudo } => {
+                rt.host.ensure_style()
+                let _ = pseudo_id(mut rt.host, node, pseudo)
+                return css.computed_text(rt.host.view.styles, node, pseudo, property)
+            }
+            .Nothing => return ""
+            _ => {}
+        }
+        fresh(mut rt.host, this.ix)
+        return rt.host.slots.css_style_declaration.at[this.ix].decls.get(property)
+    }
+    style_get(mut rt.host, this.ix, css.prop_find(property))
+}
+pub fn CSSStyleDeclaration_get_property_priority(mut rt: js.Runtime, this: Handle, property: str) -> str {
+    if rt.host.slots.css_style_declaration.at[this.ix].of is .Computed { .. } | .Nothing { return "" }
+    fresh(mut rt.host, this.ix)
+    if rt.host.slots.css_style_declaration.at[this.ix].decls.important(property) { "important" } else { "" }
+}
+pub fn CSSStyleDeclaration_set_property(mut rt: js.Runtime, this: Handle, property: str, value: str, priority: str) fails { js.Throw } {
+    writable(mut rt, this.ix)?
+    if !property.starts_with("--") && css.prop_find(property) == 0 { return }
+    let important = same_ascii(priority, "important")
+    if !priority.is_empty() && !important { return }
+    style_set(mut rt, this.ix, property, value, important)?
+}
+pub fn CSSStyleDeclaration_remove_property(mut rt: js.Runtime, this: Handle, property: str) -> str fails { js.Throw } {
+    writable(mut rt, this.ix)?
+    let old = CSSStyleDeclaration_get_property_value(mut rt, this, property)
+    fresh(mut rt.host, this.ix)
+    if rt.host.slots.css_style_declaration.at[this.ix].decls.remove(property) { store(mut rt, this.ix) }
+    old
+}
+pub fn CSSStyleDeclaration_parent_rule(mut rt: js.Runtime, this: Handle) -> Handle {
+    if rt.host.slots.css_style_declaration.at[this.ix].of is .Rule(r) { rule_handle(mut rt, r) } else { NO_HANDLE }
+}
+pub fn CSSStyleProperties_css_float(mut rt: js.Runtime, this: Handle) -> str { style_get(mut rt.host, this.ix, css.prop.FLOAT) }
+pub fn CSSStyleProperties_set_css_float(mut rt: js.Runtime, this: Handle, value: str) fails { js.Throw } {
+    style_set(mut rt, this.ix, "float", value, false)?
+}
+
+/// `backgroundColor`, `webkitTransform`, `background-color` as the property they name, 0 for none.
+pub fn style_name(name: str) -> u16 {
+    if name.is_empty() || name.starts_with("--") { return 0 }
+    let upper = false
+    for i in 0..name.len() { if name.byte(i) >= 'A' && name.byte(i) <= 'Z' { upper = true } }
+    if !upper {
+        if name.starts_with("webkit") { return 0 }
+        return css.prop_find(name)
+    }
+    if name.contains("-") { return 0 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 8)
+    let b: [u8] = name
+    if name.starts_with("webkit") { out.push_byte('-') }
+    for i in 0..b.len() {
+        if b[i] >= 'A' && b[i] <= 'Z' {
+            out.push_byte('-')
+            out.push_byte(b[i] + 32)
+        } else { out.push_byte(b[i]) }
+    }
+    css.prop_find(out)
+}
+/// The property as scripts spell it: `background-color` as `backgroundColor`.
+pub fn script_name(name: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len())
+    let b: [u8] = name
+    let i: u64 = 0
+    if name.starts_with("-webkit-") { i = 1 }
+    while i < b.len() {
+        if b[i] == '-' && i + 1 < b.len() {
+            i += 1
+            out.push_byte(if b[i] >= 'a' && b[i] <= 'z' { b[i] - 32 } else { b[i] })
+        } else { out.push_byte(b[i]) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn CSSStyleProperties_named_get(mut rt: js.Runtime, this: Handle, name: str) -> Option<str> {
+    let p = style_name(name)
+    if p == 0 { return .None }
+    .Some(style_get(mut rt.host, this.ix, p))
+}
+pub fn CSSStyleProperties_named_set(mut rt: js.Runtime, this: Handle, name: str, value: str) fails { js.Throw } {
+    let p = style_name(name)
+    if p != 0 { style_set(mut rt, this.ix, css.prop_name(p), value, false)? }
+}
+pub fn CSSStyleProperties_named_keys(this: Handle) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..css.PROP_NAMES.len() { out.push(script_name(css.PROP_NAMES[i])) }
+    out
+}
+
+/// Names seen once are answered from a table by key, without making text of them. The key's string
+/// is rooted, so its number can't come to mean another name.
+priv fn style_key(mut rt: js.Runtime, key: js.Key) -> u16 {
+    if rt.host.bindings.style_names.get_view(key.bits) is .Some(p) { return p.to_owned() }
+    let p = style_name(rt.key_text(key))
+    if p != 0 || rt.host.bindings.style_names.len() < 4096 {
+        let _ = rt.root(rt.key_value(key))
+        rt.host.bindings.style_names.insert(key.bits, p)
+    }
+    p
+}
+/// Named properties of style objects, before the general rules of `web.bind.exotic`: reading and
+/// writing `el.style.width` is the hottest thing scripts do here.
+pub fn style_exotic(mut rt: js.Runtime, op: u32, ix: u32, key: js.Key, v: js.Value) -> bool fails { js.Throw } {
+    if op != js.EXOTIC_GET && op != js.EXOTIC_DEFINE || !key.is_string() { return false }
+    let p = style_key(mut rt, key)
+    if p == 0 { return false }
+    if op == js.EXOTIC_GET {
+        let t = style_get(mut rt.host, ix, p)
+        let s = rt.str(t)
+        rt.desc = js.Desc.data(s, js.PLAIN)
+        return true
+    }
+    if rt.desc.is_accessor() { rt.ret = js.FALSE; return true }
+    let text = if v == js.NULL { "" } else { rt.to_text(v)? }
+    // A custom element hears of it now, before the script goes on.
+    let ce = web.bind.ce_enter(mut rt)
+    let done = try style_set(mut rt, ix, css.PROP_NAMES[p], text, false)
+    web.bind.ce_leave(mut rt, ce)
+    done?
+    rt.ret = js.TRUE
+    true
+}
+
+// -- `CSS` ------------------------------------------------------------------------------------------
+
+pub fn CSS_escape(ident: str) -> str { css.escape(ident) }
+pub fn CSS_supports(property: str, value: str) -> bool { css.supports_value(property, value) }
+pub fn CSS_supports_2(condition_text: str) -> bool {
+    css.supports(condition_text) || css.supports("($condition_text)")
+}

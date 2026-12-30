@@ -1,0 +1,17 @@
+namespace layout
+
+test "single select without appearance uses the specified line height" {
+    for line in [9.0f32,32.0f32] {
+        let p = page()
+        p.s.texts[0].line_height = .Px(line)
+        let root = add(mut p,0,style(.Block))
+        let custom = style(.InlineBlock)
+        custom.appearance_none = true
+        custom.padding = [css.Len.Px(3.0);4]
+        let n = element(mut p,root,"select",move custom)
+        let native = element(mut p,root,"select",style(.InlineBlock))
+        let t = solve(p)
+        assert rect(t,n).h == line + 6.0
+        assert rect(t,native).h > 9.0 && rect(t,native).h < 32.0
+    }
+}

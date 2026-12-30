@@ -1,0 +1,423 @@
+/// The parser as its users see it: bytes in, `document.write` in, steps out.
+///
+/// A page's loop looks like this:
+///
+///     p.feed(mut doc, bytes)                 // as they come; `finish` after the last
+///     match p.run(mut doc) {
+///         .NeedInput => ...                  // wait for more bytes
+///         .Script(n) => ...                  // run the script, then call `run` again
+///         .Done => ...
+///     }
+///
+/// While a script runs, `document.write` calls `write`, which parses what it is given and can
+/// itself answer `Script`: run that one too and then call `run`, which goes on with the written
+/// text and answers `NeedInput` when it's used up. A nested script that has to wait for its bytes
+/// can't run yet: call `suspend_script` and return to the outer script. When its bytes are there and the
+/// outer script is over, call `resume_script`, run it, and call `run`.
+namespace html
+
+/// Text waiting to be tokenized. The network's is at the bottom; each nested `document.write` puts
+/// its own on top.
+priv struct Segment { text: str = "", at: u64 = 0 }
+
+pub struct Parser {
+    priv o: Options
+    // Input.
+    priv segments: Vec<Segment>
+    /// The insertion points of the scripts now running, innermost last: how many segments lie
+    /// below what they write.
+    priv marks: Vec<u64> = []
+    /// A nested script waits, so written text is only stored.
+    priv blocked: bool = false
+    priv ended: bool = false
+    priv done: bool = false
+    priv written_cr: bool = false
+    priv source: Source
+    // The tokenizer.
+    priv state: State = .Data
+    priv raw_state: State = .Data
+    priv ref_state: State = .Data
+    priv at: u64 = 0
+    /// Makes the tokenizer stop after the token it is at.
+    priv pause: bool = false
+    /// The script to run next.
+    priv stop: base.NodeId = base.NO_NODE
+    priv tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv name: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv val: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv ref_buf: str = ""
+    priv comment: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv naming_tag: bool = false
+    priv attr_open: bool = false
+    priv pi_target: str = ""
+    priv doctype: DoctypeToken = DoctypeToken {}
+    priv names: Vec<CachedName> = []
+    /// Per attribute atom, the last tag that had it.
+    priv seen: Vec<u32> = []
+    priv tag_serial: u32 = 0
+    // The current tag.
+    priv tag_name: base.Atom = base.NO_ATOM
+    priv is_end: bool = false
+    priv self_closing: bool = false
+    priv attrs: Vec<dom.Attr> = []
+    priv last_start: base.Atom = base.NO_ATOM
+    // The tree builder.
+    priv mode: Mode = .Initial
+    /// Where "text" and "in table text" go back to.
+    priv back: Mode = .Initial
+    priv templates: Vec<Mode> = []
+    priv open: Vec<Open> = []
+    priv counts: Vec<u32> = []
+    priv fmt: Vec<Fmt> = []
+    priv kept: Vec<Vec<dom.Attr>> = []
+    priv context: Open = NO_CONTEXT
+    priv head: base.NodeId = base.NO_NODE
+    priv form: base.NodeId = base.NO_NODE
+    priv frameset_ok: bool = true
+    priv clone_budget: u64 = CLONE_LIMIT
+    priv foster: bool = false
+    priv skip_lf: bool = false
+    priv table_text: str = ""
+    priv spell: Spellings = Spellings {}
+    /// Lines before byte `rows_at` of the network's text, and the bytes of the line that is there.
+    priv rows: u32 = 0
+    priv rows_at: u64 = 0
+    priv line_at: u64 = 0
+    /// How many nodes the arena may have: `Options.max_nodes` more than at the start.
+    priv max_len: u64 = 0
+    priv cut: bool = false
+}
+
+const NO_CONTEXT: Open = Open { node: base.NO_NODE, name: base.NO_ATOM, tag: .Other, ns: .None, flags: 0 }
+const NAME_SLOTS: u64 = 512
+
+pub fn Parser.new(options: Options) -> Parser {
+    let charset = base.own(options.charset)
+    let o = Options { scripting: options.scripting, charset: "", shadow_roots: options.shadow_roots, srcdoc: options.srcdoc, max_nodes: options.max_nodes }
+    Parser { o, segments: [Segment {}], source: Source.new(charset, options.guess, options.around) }
+}
+
+priv fn ensure_name_cache(mut p: Parser) {
+    if !p.names.is_empty() { return }
+    let names: Vec<CachedName> = Vec.with_capacity(NAME_SLOTS)
+    for _ in 0..NAME_SLOTS { names.push(CachedName {}) }
+    p.names = move names
+}
+
+/// The document reached `Options.max_nodes` and holds only the beginning of the input.
+/// Whether `n` has begun and not ended: more children may come.
+pub fn Parser.is_open(p: Parser, n: base.NodeId) -> bool {
+    for e in p.open { if e.node == n { return true } }
+    false
+}
+pub fn Parser.is_cut(p: Parser) -> bool { p.cut }
+
+/// Forget all input, so that the document ends here in the usual way.
+priv fn cut_input(mut p: Parser) {
+    p.cut = true
+    p.ended = true
+    for i in 0..p.segments.len() {
+        p.segments[i].text.clear()
+        p.segments[i].at = 0
+    }
+}
+
+/// Bytes from the network, in the order they came.
+pub fn Parser.feed(mut p: Parser, mut doc: dom.Document, bytes: [u8]) {
+    if p.cut { return }
+    // A closing tag usually accompanies a text node. Counting delimiters
+    // gives a cheap size hint for a large initial buffer, without doubling
+    // an arena for a huge script or stylesheet. Never rely on this count.
+    if doc.nodes.len() == 1 && bytes.len() >= 32768 {
+        let tags = std.bytes.count_byte(bytes[..std.num.min(bytes.len(), 2097152)], '<')
+        doc.nodes.reserve(std.num.min(tags + tags / 8, 262144))
+    }
+    p.source.push(bytes)
+    take_source(mut p, mut doc)
+}
+
+/// Text that needs no decoding, such as `srcdoc` or what `DOMParser` gets.
+pub fn Parser.feed_text(mut p: Parser, mut doc: dom.Document, text: str) {
+    p.source.set_text()
+    push_newlines(mut p.segments[0].text, text, mut p.source.cr)
+}
+
+/// There is no more input. `run` finishes the document.
+pub fn Parser.finish(mut p: Parser) { p.ended = true }
+
+/// Move what can be decoded by now to the bottom segment.
+priv fn take_source(mut p: Parser, mut doc: dom.Document) {
+    if p.cut { return }
+    if p.source.take(mut p.segments[0].text, p.ended) { doc.encoding = p.source.name(); doc.encoding_named = p.source.named }
+}
+
+/// Go on until input or a script is needed. After a `Script` step this also means that the script
+/// is over.
+pub fn Parser.run(mut p: Parser, mut doc: dom.Document) -> Step {
+    if p.done { return .Done }
+    if p.marks.len() > 0 { p.marks.truncate(p.marks.len() - 1) }
+    pump(mut p, mut doc)
+}
+
+priv fn pump(mut p: Parser, mut doc: dom.Document) -> Step {
+    // The arena may hold older documents.
+    if p.max_len == 0 { p.max_len = doc.nodes.len().saturating_add(p.o.max_nodes) }
+    let floor = if p.marks.len() > 0 { p.marks[p.marks.len() - 1] } else { 0 }
+    loop {
+        let n = p.segments.len()
+        if n <= floor { return .NeedInput }
+        if n == 1 && p.segments[0].at >= p.segments[0].text.len() {
+            let done = std.mem.take(mut p.segments[0].text)
+            if p.o.scripting {
+                count_rows(mut p, done, done.len())
+                // Bytes of the unfinished line count on.
+                p.line_at = p.line_at.wrapping_sub(done.len())
+                p.rows_at = 0
+            }
+            p.segments[0].at = 0
+            take_source(mut p, mut doc)
+            if p.segments[0].text.len() == 0 {
+                if !p.ended { return .NeedInput }
+                tokenize_end(mut p, mut doc)
+                on_end(mut p, mut doc)
+                p.done = true
+                return .Done
+            }
+        }
+        let text = std.mem.take(mut p.segments[n - 1].text)
+        p.at = p.segments[n - 1].at
+        if p.names.is_empty() && text.len() >= 256 { ensure_name_cache(mut p) }
+        tokenize(mut p, mut doc, text)
+        if p.source.wanted.is_some() {
+            // Only ever while the network's text is being parsed.
+            if p.source.switch(text, p.at) {
+                doc.encoding = p.source.name()
+                doc.encoding_named = true
+                p.at = text.len()
+            }
+            p.pause = false
+        }
+        if p.stop.is_some() { place_script(mut p, mut doc, text, n == 1) }
+        if p.at >= text.len() && n > 1 { p.segments.truncate(n - 1) } else {
+            p.segments[n - 1].text = move text
+            p.segments[n - 1].at = p.at
+        }
+        if doc.nodes.len() > p.max_len && !p.cut { cut_input(mut p) }
+        if p.stop.is_some() {
+            let script = p.stop
+            p.stop = base.NO_NODE
+            p.pause = false
+            keep_fmt_attrs(mut p, doc)
+            p.marks.push(p.segments.len())
+            return .Script(script)
+        }
+    }
+}
+
+priv fn count_rows(mut p: Parser, text: str, to: u64) {
+    let b: [u8] = text
+    let end = std.num.min(to, b.len())
+    if p.rows_at >= end { return }
+    p.rows += std.bytes.count_byte(b[p.rows_at..end], 10).to_u32()
+    let i = end
+    while i > p.rows_at { if b[i - 1] == 10 { p.line_at = i; break }; i -= 1 }
+    p.rows_at = end
+}
+
+/// Note where the text of the script that just ended starts, for the places in its errors.
+priv fn place_script(mut p: Parser, mut doc: dom.Document, text: str, network: bool) {
+    let node = p.stop
+    doc.script_node = node
+    doc.script_row = 0
+    doc.script_column = 0
+    let first = doc.nodes[node.ix].first
+    if !network || first.is_none() { return }
+    let len = doc.nodes[first.ix].text.len()
+    // Back over the end tag.
+    let b: [u8] = text
+    let i = std.num.min(p.at, b.len())
+    while i > 0 && b[i - 1] != '<' { i -= 1 }
+    if i == 0 || i - 1 < len { return }
+    let start = i - 1 - len
+    if start < p.rows_at { return }
+    count_rows(mut p, text, start)
+    doc.script_row = p.rows
+    doc.script_column = start.wrapping_sub(p.line_at).to_u32()
+}
+
+/// `document.write`: parse `text` at the insertion point. `NeedInput` means that all of it has been
+/// used, or stored when a script waits. Without a running script the text goes after all other
+/// input, as a parser made by `document.open` wants it.
+pub fn Parser.write(mut p: Parser, mut doc: dom.Document, text: str) -> Step {
+    if p.done { return .Done }
+    if p.cut { return .NeedInput }
+    let level = if p.marks.len() > 0 { p.marks[p.marks.len() - 1] } else { 0 }
+    if level == p.segments.len() { p.segments.push(Segment {}) }
+    if level == 0 { p.source.set_text() }
+    push_newlines(mut p.segments[level].text, text, mut p.written_cr)
+    if p.blocked { return .NeedInput }
+    pump(mut p, mut doc)
+}
+
+/// The script of the last `Script` step can't run yet. See the top of this file.
+pub fn Parser.suspend_script(mut p: Parser) {
+    if p.marks.len() > 0 { p.marks.truncate(p.marks.len() - 1) }
+    p.blocked = p.marks.len() > 0
+}
+
+/// The waiting script runs now, with its insertion point where the parser stopped.
+pub fn Parser.resume_script(mut p: Parser) {
+    p.blocked = false
+    p.marks.clear()
+    p.marks.push(p.segments.len())
+}
+
+/// Whether `document.write` has a place to write to. If not, it opens the document anew.
+pub fn Parser.has_insertion_point(p: Parser) -> bool { p.marks.len() > 0 }
+
+/// The encoding a `<meta>` asked for too late: text had been decoded with another one that reads
+/// it differently. The standard loads the page again with this one as `Options.charset`; "" when
+/// there's no need.
+pub fn Parser.late_encoding(p: Parser) -> str { base.own(p.source.late) }
+
+/// Add text with CR LF and lone CR as LF. `cr` says that the text before ended in a CR.
+priv fn push_newlines(mut out: str, text: str, mut cr: bool) {
+    let b: [u8] = text
+    if b.len() == 0 { return }
+    let i: u64 = if cr && b[0] == '\n' { 1 } else { 0 }
+    cr = false
+    while i < b.len() {
+        let j = scan1(b, i, '\r')
+        if j > i { out.push(text[i..j]) }
+        if j == b.len() { return }
+        out.push("\n")
+        i = j + 1
+        if i == b.len() { cr = true } else if b[i] == '\n' { i += 1 }
+    }
+}
+
+/// A `<meta>` that may name the encoding.
+priv fn on_meta(mut p: Parser, doc: dom.Document, n: base.NodeId) {
+    if !p.source.tentative || p.context.node.is_some() { return }
+    let label: str = ""
+    if doc.attr(n, base.atom.CHARSET) is .Some(s) { label = base.own(s) }
+    if label.len() == 0 && attr_lower(doc, n, base.atom.HTTP_EQUIV) == "content-type" {
+        label = charset_in(doc.attr(n, base.atom.CONTENT) ?? "")
+    }
+    p.source.change(label)
+    if p.source.wanted is .Some(e) {
+        if p.segments.len() > 1 {
+            // The token came from a write. Its offset isn't a position in the byte stream.
+            p.source.late = ENCODINGS[e].clone()
+            p.source.wanted = .None
+            p.source.tentative = false
+        } else { p.pause = true }
+    }
+}
+
+// ---- Whole documents and fragments ----------------------------------------------------------
+
+/// Parse a whole document at once. Scripts are not run, but see `Options.scripting` for `<noscript>`.
+pub fn parse(bytes: [u8], options: Options) -> dom.Document {
+    let doc = dom.Document.new()
+    let p = Parser.new(options)
+    p.feed(mut doc, bytes)
+    p.finish()
+    while !(p.run(mut doc) is .Done) {}
+    // When the prefix already decoded differently, a complete input can be replayed.
+    // The header override makes the second parse certain, so it cannot ask again.
+    if p.source.late.len() > 0 {
+        return parse(bytes, Options { charset: p.late_encoding(), scripting: options.scripting,
+            shadow_roots: options.shadow_roots, srcdoc: options.srcdoc, max_nodes: options.max_nodes })
+    }
+    doc
+}
+
+/// Like `parse`, for text that is decoded already.
+pub fn parse_text(text: str, options: Options) -> dom.Document {
+    let doc = dom.Document.new()
+    if text.len() >= 1024 {
+        let b: [u8] = text
+        let tags = std.bytes.count_byte(b[..std.num.min(b.len(), 2097152)], '<')
+        doc.nodes.reserve(std.num.min(tags + tags / 8, 262144))
+    }
+    let p = Parser.new(options)
+    if !options.scripting && scan1(text, 0, '\r') == text.len() {
+        p.source.set_text()
+        p.max_len = doc.nodes.len().saturating_add(p.o.max_nodes)
+        if text.len() >= 256 { ensure_name_cache(mut p) }
+        tokenize(mut p, mut doc, text)
+        if doc.nodes.len() > p.max_len && !p.cut { cut_input(mut p) }
+        tokenize_end(mut p, mut doc)
+        on_end(mut p, mut doc)
+        p.done = true
+        return doc
+    }
+    p.feed_text(mut doc, text)
+    p.finish()
+    while !(p.run(mut doc) is .Done) {}
+    doc
+}
+
+/// `innerHTML`: parse `text` as the content of `context` and give it as a new fragment in the same
+/// document. Scripts in it are marked as started, so they never run. For pages with scripting.
+pub fn parse_fragment(mut doc: dom.Document, context: base.NodeId, text: str) -> base.NodeId {
+    parse_fragment_with(mut doc, context, text, Options { scripting: true, shadow_roots: false })
+}
+
+pub fn parse_fragment_with(mut doc: dom.Document, context: base.NodeId, text: str, options: Options) -> base.NodeId {
+    // Nothing here is in the tree yet, so nobody has to hear of it, and nothing goes stale.
+    let logging = doc.log_mutations
+    let version = doc.version
+    let quirks = doc.quirks
+    doc.log_mutations = false
+    let p = Parser.new(options)
+    let ctx = context
+    if doc.nodes[ctx.ix].kind is .Fragment && doc.nodes[ctx.ix].host.is_some() { ctx = doc.nodes[ctx.ix].host }
+    if doc.nodes[ctx.ix].kind is .Element {
+        p.context = describe(doc, ctx)
+    } else {
+        p.context = Open { node: ctx, name: base.atom.BODY, tag: .Body, ns: .Html, flags: tag_info(base.atom.BODY).flags }
+    }
+    let root = doc.create_element_ns(base.atom.HTML, .Html)
+    let e = describe(doc, root)
+    push_open(mut p, mut doc, e)
+    match p.context.tag {
+        .Title | .Textarea => { p.state = .Rcdata }
+        .Style | .Xmp | .Iframe | .Noembed | .Noframes => { p.state = .Rawtext }
+        .Script => { p.state = .Script }
+        .Noscript if options.scripting => { p.state = .Rawtext }
+        .Plaintext => { p.state = .Plaintext }
+        .Template => { p.templates.push(.InTemplate) }
+        _ => {}
+    }
+    p.mode = mode_for(p)
+    let f = ctx
+    while f.is_some() && !doc.is_element(f, base.atom.FORM) { f = doc.nodes[f.ix].parent }
+    p.form = f
+    if text.len() >= 1024 {
+        let b: [u8] = text
+        let tags = std.bytes.count_byte(b[..std.num.min(b.len(), 2097152)], '<')
+        doc.nodes.reserve(std.num.min(tags + tags / 8, 262144))
+    }
+    if scan1(text, 0, '\r') == text.len() {
+        p.source.set_text()
+        p.max_len = doc.nodes.len().saturating_add(p.o.max_nodes)
+        if text.len() >= 256 { ensure_name_cache(mut p) }
+        tokenize(mut p, mut doc, text)
+        if doc.nodes.len() > p.max_len && !p.cut { cut_input(mut p) }
+        tokenize_end(mut p, mut doc)
+        on_end(mut p, mut doc)
+        p.done = true
+    } else {
+        p.feed_text(mut doc, text)
+        p.finish()
+        while !(p.run(mut doc) is .Done) {}
+    }
+    let out = doc.create_fragment()
+    move_children(mut doc, root, out)
+    doc.log_mutations = logging
+    doc.version = version
+    doc.quirks = quirks
+    out
+}

@@ -1,0 +1,11 @@
+namespace web
+
+test "ISO-2022-JP errors keep Roman state but leave JIS0208 before a reference" {
+    let h = Host.offline()?
+    defer h.close()
+    let i = legacy_index(mut h,"iso-2022-jp")
+    let index: view LegacyIndex = h.network.encodings[i]
+    assert legacy_encode(index,"¥\u{1b}a‾",false) == "%1B(J\\%26%2365533%3Ba~%1B(B"
+    assert legacy_encode(index,"¥🙂a",true) == "%1B%28J%5C%26%23128578%3Ba%1B%28B"
+    assert legacy_encode(index,"あ🙂a",true) == "%1B%24B%24%22%1B%28B%26%23128578%3Ba"
+}

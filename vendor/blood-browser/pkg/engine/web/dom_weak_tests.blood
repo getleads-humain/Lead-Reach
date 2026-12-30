@@ -1,0 +1,55 @@
+namespace web
+
+/// Run `source` in a document with a body, collect, and give what `after` says then.
+priv fn collected(source: str, after: str) -> str fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let html = rt.host.doc.create_element("html")
+    let body = rt.host.doc.create_element("body")
+    let root = rt.host.doc.root
+    rt.host.doc.append(root, html)
+    rt.host.doc.append(html, body)
+    let first = in_world(mut rt, "", source)
+    // References in registers of the last script are gone by the second time.
+    rt.collect()
+    rt.collect()
+    "$first ${in_world(mut rt, "", after)}"
+}
+
+test "wrappers: a detached tree nobody can reach goes, listeners and all" {
+    assert collected("var gone = []; (() => { const d = document.createElement('div'); d.innerHTML = '<p><b></b></p>'; d.onclick = () => d; document.body.append(d); gone.push(new WeakRef(d), new WeakRef(d.firstChild.firstChild)); d.remove() })(); gone.length",
+        "gone.map(r => r.deref() === undefined).join()")? == "2 true,true"
+}
+
+test "wrappers: one reachable node keeps its whole tree, both ways" {
+    assert collected("var kept = (() => { const d = document.createElement('div'); d.innerHTML = '<p><b></b></p>'; d.mark = 1; d.firstChild.mark = 2; return d.querySelector('b') })(); 1",
+        "[kept.parentNode.mark, kept.parentNode.parentNode.mark].join()")? == "1 2,1"
+}
+
+test "wrappers: the document's nodes, shadow trees and templates keep what scripts put on them" {
+    assert collected("(() => { const d = document.createElement('div'); d.mark = 1; document.body.append(d); const s = d.attachShadow({ mode: 'closed' }); s.innerHTML = '<i></i>'; s.firstChild.mark = 2; d.inner = () => s.firstChild.mark; const t = document.createElement('template'); t.innerHTML = '<u></u>'; t.content.firstChild.mark = 3; document.body.append(t) })(); 1",
+        "const [d, t] = document.body.children; [d.mark, d.inner(), t.content.firstChild.mark].join()")? == "1 1,2,3"
+}
+
+test "wrappers: lists, ranges, records and walkers hold their nodes" {
+    assert collected("var list, range = document.createRange(), walker, map = new WeakMap; (() => { const make = m => { const d = document.createElement('div'); d.append(document.createElement('a')); d.firstChild.mark = m; map.set(d.firstChild, m); return d }; list = make(1).querySelectorAll('a'); range.selectNode(make(2).firstChild); walker = document.createTreeWalker(make(3)) })(); 1",
+        "[list[0].mark, range.startContainer.firstChild.mark, walker.nextNode().mark, map.get(list[0])].join()")? == "1 1,2,3,1"
+}
+
+test "wrappers: each node's root is found once, whatever the order, through shadow trees" {
+    let d = dom.Document.new()
+    let rng = std.rand.seeded(3)
+    let all: Vec<base.NodeId> = [d.root]
+    for i in 0u64..400 {
+        let n = d.create_element("p")
+        // A few start trees of their own; most hang deep under an earlier one.
+        if rng.below(20) != 0 { d.append(all[all.len() - 1 - rng.below(std.num.min(all.len(), 3))], n) }
+        all.push(n)
+    }
+    let a = Alive {}
+    for _i in 0..800 {
+        let n = all[rng.below(all.len())]
+        assert a.root(d, n) == d.root_of(n).ix
+    }
+}

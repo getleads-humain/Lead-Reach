@@ -1,0 +1,19 @@
+namespace css
+
+test "computed translate, rotate and scale say no more than they need" {
+    let cases: Vec<(str, str, str)> = [
+        ("scale", "110% 110%", "1.1"), ("scale", "50%", "0.5"), ("scale", "2 2 1", "2"), ("scale", "1 2 1", "1 2"), ("scale", "-1 1", "-1 1"), ("scale", "2 2 3", "2 2 3"), ("scale", "none", "none")
+        ("translate", "0 -50%", "0px -50%"), ("translate", "10px 0", "10px"), ("translate", "0 0 0", "0px"), ("translate", "10px 0 5px", "10px 0px 5px"), ("translate", "10px 0%", "10px 0%")
+        ("rotate", "0.25turn", "90deg"), ("rotate", "z 45deg", "45deg"), ("rotate", "0 0 -2 45deg", "-45deg"), ("rotate", "5 0 0 45deg", "x 45deg"), ("rotate", "0 -1 0 45deg", "y -45deg")
+        ("rotate", "1 1 0 45deg", "1 1 0 45deg"), ("rotate", "0 0 0 45deg", "0 0 0 45deg"), ("rotate", "x 45deg", "x 45deg")
+    ]
+    for c in cases {
+        let d = dom.Document.new()
+        let a = d.create_element("div")
+        d.append(d.root, a)
+        d.set_attr(a, base.atom.STYLE, "${c.0}:${c.1}")
+        let e = Engine.new(Media {})
+        let s = e.style_all(mut d)
+        assert computed_text(s, a, .None, c.0) == c.2
+    }
+}

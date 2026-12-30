@@ -1,0 +1,319 @@
+namespace app
+
+priv const AGENT_HELP:str = """
+blood-browser agent [--no-llm] [--url URL] [--task TEXT] [--save [FILE.js]]
+  --provider NAME   anthropic, openai, gemini, openrouter, compatible, ollama or llama.cpp
+  --model NAME   Model ID for the selected provider
+  --base-url URL   Trusted API prefix, HTTPS or loopback HTTP
+  --list-models   List model IDs from the selected provider
+  --effort LEVEL   none, minimal, low, medium, high, xhigh or max, if supported
+  --verbosity LEVEL   quiet, normal or verbose
+  --stream   Display text deltas while the model responds
+  --no-stream   Request one JSON response
+  --attach FILE   Explicit UTF-8 or image attachment (repeatable)
+  --system-prompt TEXT   Additional model instructions
+  --max-steps N   Limit model rounds and tool calls (25 each)
+  --context-bytes N   Summarize older messages when the conversation passes N bytes
+  --max-tokens N   Per-task token budget (200000, estimated if missing)
+  --timeout MS   Deadline per model request (180000)
+  --allow-actions   Permit model-selected writes and JavaScript
+  --search-engine NAME   web, context.dev, tavily or brave
+  --search-base-url URL   Override the chosen search API endpoint
+  --search-url URL   Prefix for browser-based search
+  --window-size WxH   Tab viewport in CSS pixels (alias: --viewport)
+  --download-dir DIR   permit leaf files here for /load, /save and screenshots
+  --allow-origin URL   Restrict browser requests to this exact origin (repeatable)
+  --allow-private-networks   allow trusted sites on the private network
+  --secret NAME=https://site   grant an environment variable for fill
+  --tools LIST   comma-separated tool allowlist
+  --trace   write argument-free step JSON to stderr
+
+One slash command per browser tool. Use /help NAME for a schema.
+At a terminal the model asks before it changes anything or opens an address
+you didn't name. Without one, such calls are refused unless --allow-actions.
+  /goto https://example.org        /tree        /elements
+  /click #send                     /fill #q mint tea
+  /click the sign in button        /fill selector=#q value="mint tea"
+  /click {"role":"button","name":"Go"}          /wait 100
+  /extract {"title":"h1"}          !document.title
+Session: /provider /model /effort /verbosity /stream /search-engine /usage
+         /save /load /clear /reset /quit    Helpers: /login /logout /accept-cookies
+"""
+
+priv struct AgentOptions {
+    no_llm:bool = false
+    trace:bool = false
+    task:str = ""
+    url:str = ""
+    save:str = ""
+    provider:str = ""
+    model:str = ""
+    endpoint:str = ""
+    effort:str = ""
+    verbosity:str = ""
+    stream:str = ""
+    search:str = ""
+    search_url:str = ""
+    system_prompt:str = ""
+    attachments:Vec<str> = []
+    max_steps:u64 = 25
+    context_bytes:u64 = 0
+    max_tokens:u64 = 200000
+    timeout:u64 = 180000
+    list:bool = false
+    actions:bool = false
+    flags:Vec<str> = ["mcp"]
+}
+
+priv fn agent_options(args:Vec<str>,start:u64) -> AgentOptions fails { ApiError } {
+    let o = AgentOptions {}
+    let i = start
+    while i < args.len() {
+        let s = args[i].clone()
+        i += 1
+        match s {
+            "--trace" => { o.trace = true; continue }
+            "--no-llm" => { o.no_llm = true; continue }
+            "--allow-actions" => { o.actions = true; continue }
+            "--list-models" => { o.list = true; continue }
+            "--stream" => { o.stream = "on"; continue }
+            "--no-stream" => { o.stream = "off"; continue }
+            "--allow-private-networks" => { o.flags.push(s); continue }
+            "--save" if i >= args.len() || args[i].starts_with("--") => { o.save = "-"; continue }
+            _ => {}
+        }
+        let eq = s.find("=") ?? s.len()
+        let key = base.own(s[..eq])
+        if !key.starts_with("--") { fail bad("Expected an option; use --task TEXT.") }
+        let value = ""
+        if eq < s.len() { value = base.own(s[eq+1..]) }
+        else if i < args.len() { value = args[i].clone(); i += 1 }
+        if value == "" { fail bad("$key needs a value. See --help.") }
+        match key {
+            "--task" => o.task = value
+            "--url" => o.url = value
+            "--provider" => o.provider = value
+            "--model" => o.model = value
+            "--base-url" => o.endpoint = value
+            "--search-base-url" => o.search_url = value
+            "--effort" => o.effort = value
+            "--verbosity" => o.verbosity = value
+            "--search-engine" => o.search = value
+            "--system-prompt" => o.system_prompt = value
+            "--save" => o.save = value
+            "--attach" => o.attachments.push(value)
+            "--max-steps" => o.max_steps = number_in(key,value,100)?
+            "--context-bytes" => {
+                o.context_bytes = number_in(key,value,8388608)?
+                if o.context_bytes < 4096 { fail bad("Choose at least 4096 context bytes.") }
+            }
+            "--max-tokens" => o.max_tokens = number_in(key,value,1000000)?
+            "--timeout" => o.timeout = number_in(key,value,600000)?
+            "--tools" | "--secret" | "--allow-origin" | "--download-dir" | "--search-url" | "--window-size" => o.flags.push("$key=$value")
+            "--viewport" => o.flags.push("--window-size=$value")
+            _ => fail bad("Unknown option ${tool_short(key,60)}. See --help.")
+        }
+    }
+    if o.stream != "" && !(o.stream is "on" | "off") { fail bad("Invalid stream setting") }
+    if o.verbosity != "" && !(o.verbosity is "quiet" | "normal" | "verbose") { fail bad("Use quiet, normal or verbose") }
+    if o.effort != "" && !AGENT_EFFORTS.split(" ").contains(o.effort) { fail bad("Use one of: $AGENT_EFFORTS") }
+    if o.max_steps == 0 || o.max_tokens == 0 || o.timeout == 0 { fail bad("Limits must be positive") }
+    o
+}
+
+priv struct AgentInput { name:str, tail:str }
+
+priv fn agent_split(line:str) -> AgentInput {
+    let s = line.trim()
+    if s.starts_with("!") { return AgentInput { name:"!",tail:base.own(s[1..].trim()) } }
+    if !s.starts_with("/") { return AgentInput { name:"",tail:base.own(s) } }
+    let i:u64 = 1
+    while i < s.len() && s.byte(i) > 32 { i += 1 }
+    AgentInput { name:base.own(s[1..i]),tail:base.own(s[i..].trim()) }
+}
+
+priv fn agent_key(s:str) -> u64 {
+    let k:u64 = 0
+    while k < s.len() {
+        let b = s.byte(k)
+        if b == '=' && k > 0 { return k }
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_') { break }
+        k += 1
+    }
+    0
+}
+
+priv fn agent_argument(key:str) -> bool {
+    key == "timeoutMs" || browser_tools().any({ t => t.fields.replace("!","").split(" ").contains(key) })
+}
+
+/// Quotes and JSON objects may contain spaces. Never invoke a shell.
+priv fn agent_pairs(s:str) -> std.json.Value fails { ApiError } {
+    let i:u64 = 0
+    let out = std.json.object()
+    let keys:Set<str> = Set.new()
+    while i < s.len() {
+        while i < s.len() && s.byte(i) <= 32 { i += 1 }
+        if i >= s.len() { break }
+        let n = agent_key(s[i..])
+        if n == 0 { fail bad("Expected key=value here: ${tool_short(s[i..],40)}") }
+        let key = base.own(s[i..i+n])
+        if keys.contains(key) { fail bad("Repeated argument") }
+        let _ = keys.insert(key.clone())
+        i += n+1
+        let start = i
+        let quote:u8 = 0
+        let depth:u32 = 0
+        while i < s.len() {
+            let b = s.byte(i)
+            if quote != 0 {
+                if b == quote { quote = 0 }
+                else if b == '\\' && i+1 < s.len() { i += 1 }
+            } else if b == '"' || b == 39 { quote = b }
+            else if b == '{' || b == '[' { depth += 1 }
+            else if b == '}' || b == ']' { if depth > 0 { depth -= 1 } }
+            else if b <= 32 && depth == 0 {
+                // selector=main form value=mint tea: a text value runs until
+                // the next argument.
+                if tool_type(key) != "string" { break }
+                let j = i
+                while j < s.len() && s.byte(j) <= 32 { j += 1 }
+                let m = if j < s.len() { agent_key(s[j..]) } else { 0 }
+                if j >= s.len() || m > 0 && agent_argument(s[j..j+m]) { break }
+                i = j
+                continue
+            }
+            i += 1
+        }
+        if quote != 0 || depth != 0 { fail bad("Unclosed quote or bracket") }
+        let raw = base.own(s[start..i])
+        let v = std.json.Value.Str(raw.clone())
+        if raw.starts_with("'") && raw.ends_with("'") && raw.len() >= 2 { v = .Str(base.own(raw[1..raw.len()-1])) }
+        else if raw.starts_with("\"") || tool_type(key) != "string" { v = std.json.Value.parse(raw) ?? fail bad("Expected a JSON value") }
+        out.push(key,v)
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn agent_args(name:str,s:str) -> std.json.Value fails { ApiError } {
+    if name != "!" && s.starts_with("{") {
+        let obj = std.json.Value.parse(s) ?? fail bad("Invalid JSON object")
+        if name != "extract" || j_has(obj,"schema") { return obj }
+        let out = std.json.object()
+        out.push("schema",obj)
+        return std.json.ObjectBuilder.finish(move out)
+    }
+    if name != "!" && agent_key(s) != 0 && !(name == "evaluate" && !s.starts_with("expression=")) { return agent_pairs(s)? }
+    let out = std.json.object()
+    if s != "" {
+        if name is "fill" | "select" && agent_place(s) is .Some(n) {
+            let value = base.own(s[n..].trim())
+            if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { value = (std.json.Value.parse(value) ?? .Null).as_str() ?? value.clone() }
+            out.push(if agent_ref(s[..n]) { "ref" } else { "selector" },.Str(base.own(s[..n])))
+            out.push("value",.Str(value))
+            return std.json.ObjectBuilder.finish(move out)
+        }
+        if name == "extract" {
+            if !agent_css(s) { fail bad("/extract takes fields and selectors, such as {\"title\":\"h1\"}. A description needs a model.") }
+            let field = std.json.object()
+            field.push("value",.Str(base.own(s)))
+            out.push("schema",std.json.ObjectBuilder.finish(move field))
+            return std.json.ObjectBuilder.finish(move out)
+        }
+        let delay = (std.num.parse_u64(s) ?? std.u64.MAX) != std.u64.MAX
+        let key = match name {
+            "goto" => "url", "evaluate" | "!" => "expression", "search" => "query", "press" => "key"
+            "tabs" | "cookies" => "action","scroll" => "y"
+            "wait" if delay => "ms"
+            "click" | "hover" | "check" | "wait" | "find" if !agent_ref(s) && !agent_css(s) => "text"
+            _ => if agent_ref(s) { "ref" } else { "selector" }
+        }
+        if key is "ms" | "y" { out.push(key,std.json.Value.parse(s) ?? fail bad("Expected a number")) }
+        else if name == "goto" { out.push(key,.Str(agent_address(s))) }
+        else { out.push(key,.Str(base.own(s))) }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// `example.org` is fine to type. Other schemes are refused later.
+priv fn agent_address(s:str) -> str {
+    if s.contains("://") || s.contains(" ") || lower_ascii(s) is "about:blank" { return base.own(s) }
+    let host = s[..s.find("/") ?? s.len()]
+    let port = host.find(":") ?? host.len()
+    if scheme_of(s) != "" && (std.num.parse_u64(host[std.num.min(port+1,host.len())..]) ?? 0) == 0 { return base.own(s) }
+    if is_loopback_name(host) { "http://$s" } else { "https://$s" }
+}
+
+priv fn agent_ref(s:str) -> bool { s.starts_with("e") && s.len() < 12 && (std.num.parse_u64(s[1..]) ?? 0) > 0 }
+
+/// The length of a leading ref or one-word selector with a value after it.
+priv fn agent_place(s:str) -> Option<u64> {
+    let n:u64 = 0
+    while n < s.len() && s.byte(n) > 32 { n += 1 }
+    if n >= s.len() { return .None }
+    let word = base.own(s[..n])
+    if agent_ref(word) || word is "input" | "textarea" | "select" || agent_mark(word) { .Some(n) } else { .None }
+}
+
+priv const AGENT_TAGS:str = " a article aside audio body button canvas caption dd details dialog div dl dt em fieldset figure footer form h1 h2 h3 h4 h5 h6 header iframe img input label legend li main nav ol option output p picture pre section select span strong summary svg table tbody td textarea tfoot th thead title tr ul video "
+
+priv fn agent_tag(s:str) -> bool { s != "" && AGENT_TAGS.contains(" ${lower_ascii(s)} ") }
+
+/// One word with punctuation only a selector has: `#id`, `div.item`, `a[href]`.
+/// A sentence can hold `example.com` or `v1.2`, so the part before must be a tag.
+priv fn agent_mark(s:str) -> bool {
+    let k:u64 = 0
+    while k < s.len() && !(s.byte(k) is '#' | '.' | '[' | ':') { k += 1 }
+    if k+1 >= s.len() || s.byte(k+1) <= 32 { return false }
+    k == 0 || agent_tag(s[..k]) || s[..k] == "*" || s[..k].contains("-")
+}
+
+priv fn agent_css(s:str) -> bool {
+    if s == "*" || s.starts_with("*") { return true }
+    if s.contains(" > ") || s.contains(" + ") || s.contains(" ~ ") { return true }
+    let all = true
+    let words:u64 = 0
+    for w in s.split(" ") {
+        if w == "" { continue }
+        words += 1
+        let word = if w.ends_with(",") { base.own(w[..w.len()-1]) } else { w.clone() }
+        if agent_mark(word) { return true }
+        if !agent_tag(word) { all = false }
+    }
+    // "a button" is English, "ul a" is a selector.
+    all && (words == 1 || !s.starts_with("a "))
+}
+
+/// Does this read as a description rather than a selector or code?
+priv fn agent_prose(input:AgentInput) -> bool {
+    if !(input.name is "click" | "hover" | "fill" | "select" | "check" | "evaluate" | "extract") { return false }
+    let s = input.tail.clone()
+    if s == "" || s.starts_with("{") || agent_key(s) != 0 && agent_argument(s[..agent_key(s)]) { return false }
+    if input.name == "evaluate" {
+        // Anything that parses is code. "count the links" doesn't.
+        return s.contains(" ") && (try js.parse.parse(octets(s),.Script,js.parse.Options {})).is_err() && !agent_codelike(s)
+    }
+    if agent_ref(s) { return false }
+    if input.name is "fill" | "select" { return agent_place(s).is_none() }
+    !agent_css(s)
+}
+
+/// Code with a typing mistake should get a syntax error, not a model.
+priv fn agent_codelike(s:str) -> bool {
+    for mark in ["(","{","=>","==",";","document.","window.","const ","let ","return "] { if s.contains(mark) { return true } }
+    false
+}
+
+/// A pasted list of commands is several entries. A pasted script isn't.
+priv fn agent_commands(text:str) -> Vec<str> {
+    let lines:Vec<str> = []
+    for line in text.split("\n") { if line.trim() != "" { lines.push(line.clone()) } }
+    let list = lines.len() > 1
+    for line in lines {
+        let s = line.trim()
+        if !(s.starts_with("!") || s.len() > 1 && s.starts_with("/") && s.byte(1) >= 'a' && s.byte(1) <= 'z') { list = false }
+    }
+    if list { return lines }
+    if text.trim() == "" { return [] }
+    [base.own(text)]
+}

@@ -1,0 +1,11 @@
+namespace css
+
+test "select retains the button background when only the border is styled" {
+    let d = dom.Document.new()
+    let a = d.create_element("select")
+    d.append(d.root,a)
+    d.set_attr(a,base.atom.STYLE,"border:2px solid")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.pool[s.of_node[a.ix]].background == base.Color { r:239,g:239,b:239,a:255 }
+}

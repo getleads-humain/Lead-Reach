@@ -1,0 +1,131 @@
+/// What a model may do without asking. Every check runs on the call itself,
+/// not on what the model was offered. Once a page, a search result or an
+/// attachment is in the conversation, the model may be repeating somebody
+/// else's words, so new destinations and queries must come from the user.
+namespace app
+
+priv struct AgentGuard {
+    /// One tool, picked by a command such as /click DESCRIPTION.
+    forced:str = ""
+    refs:Vec<str> = []
+    literal:Option<str> = .None
+    uncheck:bool = false
+    /// login, logout or accept-cookies.
+    helper:str = ""
+    buttons:Vec<str> = []
+    fields:Vec<str> = []
+    grants:Vec<str> = []
+    /// --allow-actions, or "always" at the prompt.
+    actions:bool = false
+    tainted:bool = false
+    /// Everything the user typed in this conversation.
+    asked:str = ""
+    /// Text shown by the search tool or on the search engine's own pages.
+    results:str = ""
+}
+
+priv enum Permit { Yes, Ask(str), No(str) }
+
+priv fn agent_allowed(policy:ToolPolicy,name:str) -> bool {
+    policy.allow.is_empty() || policy.allow.contains(name)
+}
+
+priv fn agent_url_byte(b:u8) -> bool {
+    b > 127 || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b is '-' | '_' | '~' | '/' | '?' | '#' | '@' | '%' | '&' | '=' | '+' | ':' | '$' | '*'
+}
+
+/// Is `url` in the text as a whole address, not as part of a longer one?
+priv fn agent_mentions(text:str,url:str) -> bool {
+    if url == "" { return false }
+    let at:u64 = 0
+    while at < text.len() {
+        let k = at + (text[at..].find(url) ?? return false)
+        let end = k+url.len()
+        let left = k == 0 || !(agent_url_byte(text.byte(k-1)) || text.byte(k-1) == '.')
+        // A full stop ends a sentence unless more of an address follows it.
+        let right = end >= text.len() || !agent_url_byte(text.byte(end)) && !(text.byte(end) == '.' && end+1 < text.len() && agent_url_byte(text.byte(end+1)))
+        if left && right { return true }
+        at = k+1
+        while at < text.len() && text.byte(at) & 0xC0 == 0x80 { at += 1 }
+    }
+    false
+}
+
+/// A person writes `example.org`; a model asks for `https://example.org/`.
+priv fn agent_supplied(text:str,url:str) -> bool {
+    let bare = if url.ends_with("/") { base.own(url[..url.len()-1]) } else { base.own(url) }
+    if agent_mentions(text,url) || agent_mentions(text,bare) || agent_mentions(text,"$bare/") { return true }
+    if !bare.starts_with("https://") { return false }
+    let host = base.own(bare[8..])
+    agent_mentions(text,host) || agent_mentions(text,"$host/") || host.starts_with("www.") && agent_mentions(text,host[4..])
+}
+
+priv fn agent_words(s:str) -> Set<str> {
+    let out:Set<str> = Set.new()
+    let word = ""
+    for ch in lower_ascii(s).chars() {
+        if ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch > 127 { word.push_scalar(ch) }
+        else if word != "" { let _ = out.insert(word); word = "" }
+    }
+    if word != "" { let _ = out.insert(word) }
+    out
+}
+
+/// A query may reorder or drop the user's words, not bring in others.
+priv fn agent_own_words(asked:str,query:str) -> bool {
+    let known = agent_words(asked)
+    let words = agent_words(query)
+    if words.is_empty() { return false }
+    for w in words.items_view() { if !known.contains(w) { return false } }
+    true
+}
+
+priv fn agent_helper_tool(helper:str,name:str) -> bool {
+    if name is "elements" | "tree" | "find" | "forms" | "click" | "wait" | "markdown" { return true }
+    helper == "login" && name is "fill" | "press" | "select" | "check"
+}
+
+/// Small models put a ref from the tree in `selector`, and add what they read
+/// next to it. No element is called e4, so that can only mean the ref.
+priv fn agent_refit(args:std.json.Value) -> std.json.Value {
+    let sel = j_str(args,"selector")
+    let ref = if j_has(args,"ref") { j_str(args,"ref") } else if agent_ref(sel) { sel } else { "" }
+    let out = std.json.object()
+    if ref != "" { out.push("ref",.Str(ref.clone())) }
+    for k in j_keys(args) {
+        if k == "browser" || ref != "" && k is "ref" | "selector" | "text" | "role" | "name" | "frame" { continue }
+        out.push(k,j_at(args,k))
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// Which tools the model is told about. `person` is there to be asked.
+priv fn agent_offer(policy:ToolPolicy,g:AgentGuard,t:Tool,person:bool) -> bool {
+    if !agent_allowed(policy,t.name) { return false }
+    if g.forced != "" { return t.name == g.forced }
+    if g.helper != "" { return agent_helper_tool(g.helper,t.name) }
+    g.actions || person || t.read || t.name is "goto" | "search" | "scroll"
+}
+
+priv fn agent_permit(policy:ToolPolicy,g:AgentGuard,t:Tool,args:std.json.Value,start:str) -> Permit {
+    if !agent_allowed(policy,t.name) { return .No("Tool disabled by --tools.") }
+    if j_has(args,"secret") && g.helper != "login" {
+        return .No("Credential use denied. Only /login lets a model fill a credential.")
+    }
+    if g.forced != "" { return if t.name == g.forced { .Yes } else { .No("Not authorized: only ${g.forced} was requested.") } }
+    if g.helper != "" { return if agent_helper_tool(g.helper,t.name) { .Yes } else { .No("Not authorized during /${g.helper}.") } }
+    if g.actions || t.read || t.name == "scroll" { return .Yes }
+    match t.name {
+        "goto" => {
+            let url = j_str(args,"url")
+            if !g.tainted || url == start || agent_supplied(g.asked,url) || agent_mentions(g.results,url) { return .Yes }
+            .Ask("The user did not name this address. It may come from a page.")
+        }
+        "search" => {
+            if !g.tainted || agent_own_words(g.asked,j_str(args,"query")) { return .Yes }
+            .Ask("This query has words the user did not write. They may come from a page.")
+        }
+        "tabs" | "cookies" if j_str(args,"action") is "" | "list" => .Yes
+        _ => .Ask("This can change the page or send data.")
+    }
+}

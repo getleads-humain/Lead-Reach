@@ -1,0 +1,339 @@
+namespace js
+
+/// Durations retain their units (PT60S and PT1M have distinct fields).
+/// Exact elapsed-time arithmetic uses integer day and sub-day parts.
+priv struct TpDuration { parts: [f64; 10] = [0.0; 10] }
+
+priv fn tp_unit(mut rt: Runtime, name: str) -> u32 fails { Throw } {
+    for i in 0u32..10 {
+        let plural = TP_UNITS[i]
+        if name == plural || name == plural[..plural.len() - 1] { return i }
+    }
+    fail rt.range_error("Invalid Temporal unit")
+}
+
+priv fn tp_sign(d: TpDuration) -> i32 {
+    for x in d.parts {
+        if x > 0.0 { return 1 }
+        if x < 0.0 { return -1 }
+    }
+    0
+}
+
+priv fn tp_check_duration(mut rt: Runtime, d: TpDuration) fails { Throw } {
+    let sign = tp_sign(d).to_f64()
+    let limit: i64 = 9007199254740992
+    for i in 0..10 {
+        let n = d.parts[i]
+        if !n.is_finite() || n.trunc() != n || sign * n < 0.0 { fail rt.range_error("Invalid duration") }
+        if i < 3 {
+            if n.abs() >= 4294967296.0 { fail rt.range_error("Duration too large") }
+        } else {
+            // Bound each component before decomposing: even a very large
+            // finite Number must not wrap its day quotient into i64.
+            let scale = std.num.max(1i64, TP_SEC / TP_SCALE[i])
+            if n.abs() >= limit.to_f64() * scale.to_f64() { fail rt.range_error("Duration too large") }
+        }
+    }
+    // A double sum rounds the final nanosecond below 2^53 seconds up
+    // to the limit. Compare exact normalized parts, including for -d.
+    let t = tp_elapsed(mut rt, d, 3)?
+    let magnitude = if t.day < 0 { tp_balance(TpTime { day: 0 - t.day, ns: 0 - t.ns }) } else { t }
+    let bound = TpTime { day: limit / 86400, ns: limit % 86400 * TP_SEC }
+    if tp_cmp(magnitude, bound) >= 0 { fail rt.range_error("Duration too large") }
+}
+
+priv fn tp_store_duration(mut rt: Runtime, d: TpDuration, construct: bool) -> Value fails { Throw } {
+    tp_check_duration(mut rt, d)?
+    let p = if construct { rt.proto_from_new_target(TP_PROTO + 7)? } else { rt.proto(TP_PROTO + 7) }
+    let slots: [Value; 10] = [UNDEFINED; 10]
+    for i in 0..10 { slots[i] = Value.num(d.parts[i] + 0.0) }
+    rt.new_state_object(p, TP_STATE + 7, slots)
+}
+
+priv fn tp_load_duration(rt: Runtime, o: Value) -> TpDuration {
+    let d = TpDuration {}
+    for i in 0u32..10 { d.parts[i] = rt.hidden(o, 1 + i).as_num() }
+    d
+}
+
+priv fn tp_duration_fields(mut rt: Runtime, o: Value, move initial: TpDuration) -> TpDuration fails { Throw } {
+    if !o.is_object() { fail rt.type_error("Expected a duration-like object") }
+    let d = initial
+    let any = false
+    // Alphabetical property access is observable.
+    for i in [3u32,4,8,7,5,1,9,6,2,0] {
+        let v = rt.get_str(o, TP_UNITS[i])?
+        if !v.is_undefined() {
+            let n = rt.to_number(v)?
+            if !n.is_finite() || n.trunc() != n { fail rt.range_error("Expected an integral field") }
+            d.parts[i] = n
+            any = true
+        }
+    }
+    if !any { fail rt.type_error("Missing duration fields") }
+    tp_check_duration(mut rt, d)?
+    d
+}
+
+priv fn tp_parse_duration(text: str) -> Option<TpDuration> {
+    let b: [u8] = text
+    let i: u64 = 0
+    let neg = b.len() > 0 && b[0] == '-'
+    if neg || (b.len() > 0 && b[0] == '+') { i += 1 }
+    if i == b.len() || (b[i] | 32) != 'p' { return .None }
+    i += 1
+    let d = TpDuration {}
+    let time = false
+    let next: u64 = 0
+    while i < b.len() {
+        if (b[i] | 32) == 't' {
+            if time { return .None }
+            time = true
+            i += 1
+        }
+        let start = i
+        let n: f64 = 0.0
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            n = n * 10.0 + (b[i] - '0').to_f64()
+            i += 1
+        }
+        if start == i || i == b.len() { return .None }
+        let frac: i64 = 0
+        let partial = b[i] == '.' || b[i] == ','
+        if partial {
+            if !time { return .None }
+            i += 1
+            let scale: i64 = 100000000
+            while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+                if scale == 0 { return .None }
+                frac += (b[i] - '0').to_i64() * scale
+                scale /= 10
+                i += 1
+            }
+            if scale == 100000000 || i + 1 != b.len() { return .None }
+        }
+        let index: u64 = match b[i] | 32 {
+            'y' => 0, 'm' => if time { 5 } else { 1 }, 'w' => 2, 'd' => 3
+            'h' => 4, 's' => 6, _ => return .None
+        }
+        if index < next || time != (index >= 4) { return .None }
+        d.parts[index] = n
+        next = index + 1
+        i += 1
+        if frac != 0 {
+            let ns = frac * (TP_SCALE[index] / TP_SEC)
+            for j in next..10 {
+                d.parts[j] = (ns / TP_SCALE[j]).to_f64()
+                ns %= TP_SCALE[j]
+            }
+        }
+    }
+    if next == 0 { return .None }
+    if neg { for j in 0..10 { d.parts[j] = -d.parts[j] } }
+    .Some(d)
+}
+
+priv fn tp_duration(mut rt: Runtime, v: Value) -> TpDuration fails { Throw } {
+    if rt.is_state(v, TP_STATE + 7) { return tp_load_duration(rt, v) }
+    if !v.is_string() { return tp_duration_fields(mut rt, v, TpDuration {})? }
+    let .Some(d) = tp_parse_duration(rt.to_utf8(v)) else { fail rt.range_error("Invalid duration string") }
+    tp_check_duration(mut rt, d)?
+    d
+}
+
+priv fn tp_elapsed(mut rt: Runtime, d: TpDuration, first: u64) -> TpTime fails { Throw } {
+    let t = TpTime {}
+    for i in first..10 {
+        let x = d.parts[i]
+        if x == 0.0 { continue }
+        if i < 3 { fail rt.range_error("A calendar unit requires relativeTo") }
+        let per_day = TP_DAY / TP_SCALE[i]
+        if x.abs() < 9007199254740992.0 {
+            t.day += x.to_i64() / per_day
+            t.ns += x.to_i64() % per_day * TP_SCALE[i]
+        } else {
+            let .Some(b) = js.big.from_f64(x) else { fail rt.range_error("Duration overflow") }
+            let qr = b.div_rem(js.big.from_i64(per_day)) ?? (js.big.from_i64(0), js.big.from_i64(0))
+            t.day += qr.0.to_i64_wrapping()
+            t.ns += qr.1.to_i64_wrapping() * TP_SCALE[i]
+        }
+    }
+    tp_balance(t)
+}
+
+priv fn tp_split(t: TpTime, largest: u32) -> TpDuration {
+    let d = TpDuration {}
+    let sign: i64 = if t.day < 0 { -1 } else { 1 }
+    let pos = tp_balance(TpTime { day: sign * t.day, ns: sign * t.ns })
+    let ns = pos.ns
+    for i in largest..10 {
+        let scale = TP_SCALE[i]
+        let n = ns / scale
+        if i == largest {
+            let per_day = TP_DAY / scale
+            // Compute the entire integer before the one rounding to Number.
+            let count = if pos.day <= (std.i64.MAX - n) / per_day { (pos.day * per_day + n).to_f64() }
+                else { js.big.from_i64(pos.day).mul(js.big.from_i64(per_day)).add(js.big.from_i64(n)).to_f64() }
+            d.parts[i] = count * sign.to_f64()
+        } else { d.parts[i] = (n * sign).to_f64() }
+        ns %= scale
+    }
+    d
+}
+
+priv fn tp_duration_text(mut rt: Runtime, input: TpDuration, o: Value) -> str fails { Throw } {
+    let count = tp_precision(mut rt, o)?
+    let mode = tp_option(mut rt, o, "roundingMode", "trunc")?
+    let unit = tp_option(mut rt, o, "smallestUnit", "")?
+    if unit != "" {
+        let idx = tp_unit(mut rt, unit)?
+        if idx < 6 { fail rt.range_error("Invalid smallestUnit") }
+        count = (idx.to_i64() - 6) * 3
+    }
+    // Round the time portion on the exact timeline, then carry into
+    // the largest input unit, never past days into calendar units.
+    let d = TpDuration { parts: input.parts }
+    let step: i64 = 1
+    if count >= 0 { for i in count.to_u64()..9 { step *= 10 } }
+    let rounded = tp_round_time(mut rt, tp_elapsed(mut rt, input, 3)?, step, mode, 7)?
+    if step != 1 {
+        let largest = std.num.clamp(tp_largest(input), 3, 6)
+        let balanced = tp_split(rounded, largest)
+        for i in 3..10 { d.parts[i] = balanced.parts[i] }
+        tp_check_duration(mut rt, d)?
+    }
+    let s = if tp_sign(d) < 0 { "-P" } else { "P" }
+    let letters: [str; 6] = ["Y","M","W","D","H","M"]
+    let time = false
+    for i in 0..6 {
+        if d.parts[i] == 0.0 { continue }
+        if i >= 4 && !time { s.push("T"); time = true }
+        s.push(js.num.to_text(d.parts[i].abs()))
+        s.push(letters[i])
+    }
+    let t = tp_elapsed(mut rt, d, 6)?
+    let sign: i64 = if t.day < 0 { -1 } else { 1 }
+    let pos = tp_balance(TpTime { day: sign * t.day, ns: sign * t.ns })
+    if pos.day != 0 || pos.ns != 0 || count >= 0 || tp_sign(d) == 0 {
+        if !time { s.push("T") }
+        s.push("${pos.day * 86400 + pos.ns / TP_SEC}${tp_fraction(pos.ns, count)}S")
+    }
+    s
+}
+
+priv fn tp_duration_call(mut rt: Runtime, op: u32, a: Args) -> Value fails { Throw } {
+    let x = rt.arg(a, 0)
+    if op == 0 {
+        let d = TpDuration {}
+        for i in 0u32..10 {
+            let v = rt.arg(a, i)
+            if !v.is_undefined() {
+                let n = rt.to_number(v)?
+                if !n.is_finite() || n != n.trunc() { fail rt.range_error("Expected an integral duration") }
+                d.parts[i] = n
+            }
+        }
+        return tp_store_duration(mut rt, d, true)?
+    }
+    let d = if op < 3 { tp_duration(mut rt, x)? } else { tp_load_duration(rt, rt.this(a)) }
+    if op == 1 { return tp_store_duration(mut rt, d, false)? }
+    if op >= 40 { return Value.num(d.parts[op - 40]) }
+    if op == 38 { return Value.int(tp_sign(d)) }
+    if op == 39 { return Value.bool(tp_sign(d) == 0) }
+    if op == 15 {
+        let result = tp_duration_fields(mut rt, x, move d)?
+        return tp_store_duration(mut rt, result, false)?
+    }
+    if op == 35 || op == 36 {
+        for i in 0..10 { d.parts[i] = if op == 35 { d.parts[i].abs() } else { -d.parts[i] } }
+        return tp_store_duration(mut rt, d, false)?
+    }
+    if op >= 5 && op <= 7 {
+        let text = tp_duration_text(mut rt, d, if op == 5 { x } else { UNDEFINED })?
+        return rt.str(text)
+    }
+    if op == 37 || op == 14 { return tp_duration_round(mut rt, d, x, op == 37)? }
+    let other = tp_duration(mut rt, if op == 2 { rt.arg(a, 1) } else { x })?
+    if op == 2 {
+        let relative = tp_relative(mut rt, rt.arg(a, 2))?
+        if relative is .Some(start) {
+            let left = tp_add(mut rt, if start.zone.is_string() { 6 } else { 3 }, start, d, 1, true)?
+            let right = tp_add(mut rt, if start.zone.is_string() { 6 } else { 3 }, start, other, 1, true)?
+            return Value.int(tp_cmp(left, right))
+        }
+    }
+    let left = tp_elapsed(mut rt, d, 0)?
+    let right = tp_elapsed(mut rt, other, 0)?
+    if op == 2 { return Value.int(tp_cmp(left, right)) }
+    let sign: i64 = if op == 10 { 1 } else { -1 }
+    let total = tp_balance(TpTime { day: left.day + sign * right.day, ns: left.ns + sign * right.ns })
+    tp_store_duration(mut rt, tp_split(total, std.num.min(tp_largest(d), tp_largest(other))), false)?
+}
+
+priv fn tp_largest(d: TpDuration) -> u32 {
+    for i in 0u32..10 { if d.parts[i] != 0.0 { return i } }
+    9
+}
+
+priv fn tp_relative(mut rt: Runtime, opts: Value) -> Option<TpTime> fails { Throw } {
+    if opts.is_undefined() { return .None }
+    if !opts.is_object() { fail rt.type_error("Expected options") }
+    let x = rt.get_str(opts, "relativeTo")?
+    if x.is_undefined() { return .None }
+    if rt.is_state(x, TP_STATE + 6) { return .Some(tp_load(rt, x)) }
+    let zoned = if x.is_string() {
+        let text = rt.to_utf8(x)
+        tp_parse(text, 6).is_some()
+    } else if x.is_object() { !rt.get_str(x, "timeZone")?.is_undefined() } else { false }
+    .Some(tp_read(mut rt, if zoned { 6 } else { 1 }, x, UNDEFINED)?)
+}
+
+priv fn tp_duration_round(mut rt: Runtime, d: TpDuration, opts: Value, total: bool) -> Value fails { Throw } {
+    if opts.is_undefined() { fail rt.type_error("Missing options") }
+    let string = opts.is_string()
+    let max = if total || string { "auto" } else { tp_option(mut rt, opts, "largestUnit", "auto")? }
+    let relative: Option<TpTime> = if string { .None } else { tp_relative(mut rt, opts)? }
+    let name = if string { rt.to_utf8(opts) } else { tp_option(mut rt, opts, if total { "unit" } else { "smallestUnit" }, "")? }
+    if name == "" && (string || total || max == "auto") { fail rt.range_error("Missing unit") }
+    let unit: u32 = if name == "" { 9 } else { tp_unit(mut rt, name)? }
+    let big = if max == "auto" { std.num.min(unit, tp_largest(d)) } else { tp_unit(mut rt, max)? }
+    let start = relative ?? TpTime {}
+    let end = if relative.is_some() { tp_add(mut rt, if start.zone.is_string() { 6 } else { 3 }, start, d, 1, true)? } else {
+        if unit < 3 || (!total && big < 3) { fail rt.range_error("Calendar unit needs relativeTo") }
+        tp_elapsed(mut rt, d, 0)?
+    }
+    if total {
+        if unit < 2 {
+            let span = tp_whole(mut rt, start, end, unit == 0, true)
+            let n = if unit == 0 { span.0 } else { span.1 }
+            let base_time = tp_anchor(mut rt, start, span.0, if unit == 0 { 0 } else { n })?
+            if tp_cmp(base_time, end) == 0 { return Value.num(n.to_f64()) }
+            let sign: i64 = if tp_cmp(start,end) > 0 { -1 } else { 1 }
+            let other = tp_anchor(mut rt, start, if unit == 0 { n + sign } else { 0 }, if unit == 0 { 0 } else { n + sign })?
+            return Value.num(n.to_f64() + tp_distance(base_time,end) / tp_distance(base_time,other).abs())
+        }
+        let diff = tp_delta(start,end)
+        return Value.num(tp_total_ratio(diff, TP_SCALE[unit]))
+    }
+    let mode = if string { "halfExpand" } else { tp_option(mut rt, opts, "roundingMode", "halfExpand")? }
+    let inc = tp_read_inc(mut rt, opts)?
+    tp_valid_inc(mut rt, inc, unit)?
+    let result = tp_diff(mut rt, start, end, big, unit, inc, mode)?
+    tp_store_duration(mut rt, result, false)?
+}
+
+// Round the rational total only once. The denominator is at most a
+// week (< 2^50 ns), so 110 fractional bits leave at least six guard
+// bits even for one nanosecond. Fold the remainder into the low bit
+// to distinguish an exact halfway case from a value just above it.
+priv fn tp_total_ratio(diff: TpTime, scale: i64) -> f64 {
+    let n = tp_epoch(diff)
+    if n.bit_len() <= 53 { return n.to_f64() / scale.to_f64() }
+    let magnitude = if n.is_neg() { n.neg() } else { n.clone() }
+    let qr = magnitude.shl(110).div_rem(js.big.from_i64(scale)) ?? (js.big.from_i64(0), js.big.from_i64(0))
+    let sticky = !qr.1.is_zero() && (qr.0.to_u64_wrapping() & 1) == 0
+    let bits = if sticky { qr.0.add(js.big.from_i64(1)) } else { qr.0.clone() }
+    let result = bits.to_f64() * std.f64.from_bits((1023u64 - 110) << 52)
+    if n.is_neg() { -result } else { result }
+}

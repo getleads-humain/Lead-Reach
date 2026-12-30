@@ -1,0 +1,185 @@
+namespace js
+
+/// Operation numbers 0..31 on Map, +32 on Set, +64 on WeakMap, +96 on WeakSet.
+priv fn install_lib(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: collection_dispatch })
+    install_collection(mut rt, m, "Map", 0)
+    install_collection(mut rt, m, "Set", 32)
+    install_set_ops(mut rt, m)
+    install_collection(mut rt, m, "WeakMap", 64)
+    install_collection(mut rt, m, "WeakSet", 96)
+    install_weak(mut rt)
+    install_helpers(mut rt)
+    install_proxy(mut rt)
+    install_disposable(mut rt)
+    install_lib_async(mut rt)
+    install_lib_array(mut rt)
+    install_lib_fundamentals(mut rt)
+    install_uri_functions(mut rt)
+    let obj = rt.get(rt.proto(P_OBJECT), js.sym.CONSTRUCTOR) ?? UNDEFINED
+    if obj.is_object() { rt.install(obj, m, [Def { name: "groupBy", id: 23, len: 2 }]) }
+}
+
+priv fn install_collection(mut rt: Runtime, m: u32, name: str, offset: u32) {
+    let set = offset & 32 != 0
+    let proto = rt.proto(P_MAP + offset / 32)
+    let ctor = rt.new_ctor(m, offset, name, 0, proto)
+    rt.define_global(name, ctor)
+    rt.set_tag(proto, name)
+    rt.install(proto, m, [
+        Def { name: "delete", id: offset + 1, len: 1 }
+        Def { name: "has", id: offset + 2, len: 1 }
+    ])
+    if set {
+        rt.install(proto, m, [Def { name: "add", id: offset + 3, len: 1 }])
+    } else {
+        rt.install(proto, m, [
+            Def { name: "set", id: offset + 3, len: 2 }
+            Def { name: "get", id: offset + 4, len: 1 }
+            Def { name: "getOrInsert", id: offset + 5, len: 2 }
+            Def { name: "getOrInsertComputed", id: offset + 6, len: 2 }
+        ])
+    }
+    if offset >= 64 { return }
+    if !set { rt.install(ctor, m, [Def { name: "groupBy", id: 22, len: 2 }]) }
+    rt.install(ctor, m, [Def { name: "@@species", id: 7, kind: .Getter }])
+    rt.install(proto, m, [
+        Def { name: "clear", id: offset + 8 }
+        Def { name: "size", id: offset + 9, kind: .Getter }
+        Def { name: "forEach", id: offset + 10, len: 1, safe: true }
+    ])
+    let entries = rt.new_native(m, offset + 11, "entries", 0)
+    let values = rt.new_native(m, offset + 12, "values", 0)
+    let keys = if set { values } else { rt.new_native(m, offset + 13, "keys", 0) }
+    rt.define_flags(proto, rt.key("entries"), entries, HIDDEN)
+    rt.define_flags(proto, rt.key("values"), values, HIDDEN)
+    rt.define_flags(proto, js.sym.KEYS, keys, HIDDEN)
+    rt.define_flags(proto, js.sym.AT_ITERATOR, if set { values } else { entries }, HIDDEN)
+    let ip = rt.proto(if set { P_SET_ITERATOR } else { P_MAP_ITERATOR })
+    rt.set_tag(ip, "$name Iterator")
+    let next = rt.new_native(m, offset + 14, "next", 0)
+    rt.define_flags(ip, js.sym.NEXT, next, HIDDEN)
+    rt.set_intrinsic(if set { F_SET_ITERATOR_NEXT } else { F_MAP_ITERATOR_NEXT }, next)
+}
+
+priv fn collection_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = collection_call(mut rt, id, Args { base, argc }) catch {
+        Throw { v } => { return rt.threw(v) }
+    }
+    rt.ret = result
+    true
+}
+
+priv fn add_collection_item(mut rt: Runtime, o: Value, adder: Value, item: Value, set: bool) fails { Throw } {
+    if set {
+        let _ = rt.call(adder, o, [item])?
+    } else {
+        if !item.is_object() { fail rt.type_error("Map iterator value is not an entry object") }
+        let k = rt.get(item, Key.index(0))?
+        let v = rt.get(item, Key.index(1))?
+        let _ = rt.call(adder, o, [k, v])?
+    }
+}
+
+priv fn fill_collection(mut rt: Runtime, o: Value, input: Value, set: bool) -> Value fails { Throw } {
+    if input.is_nullish() { return o }
+    let add = rt.get(o, if set { js.sym.ADD } else { js.sym.SET })?
+    if !rt.is_callable(add) { fail rt.type_error("Collection adder is not callable") }
+    let it = rt.iterate(input)?
+    while rt.step(it)? is .Some(x) {
+        add_collection_item(mut rt, o, add, x, set) catch {
+            e => {
+                close_after_throw(mut rt, it)
+                fail e
+            }
+        }
+    }
+    o
+}
+
+/// The next value of a map or set iterator.
+priv fn collection_next(mut rt: Runtime, this: Value, kind: u32) -> Option<Value> fails { Throw } {
+    if !rt.is_state(this, kind) { fail rt.type_error("Incompatible iterator receiver") }
+    let o = rt.hidden(this, 1)
+    if !o.is_undefined() {
+        let cursor = OrderedCursor { index: rt.hidden(this, 2).ix(), serial: rt.hidden(this, 3).bits }
+        let p = ordered_next(rt, o, mut cursor)
+        if p != 0 {
+            rt.set_hidden(this, 2, Value.raw(cursor.index.to_u64()))
+            rt.set_hidden(this, 3, Value.raw(cursor.serial))
+            let k = rt.val(p)
+            let v = rt.val(p + 1)
+            return .Some(match rt.hidden(this, 4).bits {
+                11 => rt.new_array([k, v])
+                12 => v
+                _ => k
+            })
+        }
+        rt.set_hidden(this, 1, UNDEFINED)
+    }
+    .None
+}
+
+priv fn collection_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let op = id & 31
+    let set = id & 32 != 0
+    let class = if set { CLASS_SET } else { CLASS_MAP }
+    let kind = if set { STATE_SET_ITERATOR } else { STATE_MAP_ITERATOR }
+    let this = rt.this(a)
+    let x = rt.arg(a, 0)
+    let y = rt.arg(a, 1)
+    if id >= 64 { return weak_call(mut rt, op, set, this, x, y)? }
+    if op == 0 {
+        if rt.new_target.is_undefined() { fail rt.type_error("Collection requires new") }
+        let proto = rt.proto_from_new_target(P_MAP + id / 32)?
+        let o = ordered_new(mut rt, proto, class)
+        return fill_collection(mut rt, o, x, set)?
+    }
+    if op == 22 || op == 23 { return group_items(mut rt, x, y, op == 22)? }
+    if op == 7 { return this }
+    if op == 14 {
+        return match collection_next(mut rt, this, kind)? {
+            .Some(v) => rt.iter_result(v, false)
+            .None => rt.iter_result(UNDEFINED, true)
+        }
+    }
+    if rt.class_of(this) != class { fail rt.type_error("Incompatible collection receiver") }
+    if op == 8 {
+        let old = rt.hidden(this, 0).ix()
+        if old != 0 { rt.retire(old, old + 1 + rt.list_cap(old)) }
+        for i in 0u32..4 { rt.set_hidden(this, i, Value.raw(0)) }
+        return UNDEFINED
+    }
+    if op == 9 { return Value.uint(ordered_size(rt, this).to_u64()) }
+    if op == 10 {
+        if !rt.is_callable(x) { fail rt.type_error("Callback is not callable") }
+        let cursor = OrderedCursor {}
+        loop {
+            let at = ordered_next(rt, this, mut cursor)
+            if at == 0 { break }
+            let _ = rt.call_open(x, y, [rt.val(at + 1), rt.val(at), this])?
+        }
+        return UNDEFINED
+    }
+    if op >= 15 { return set_op(mut rt, op, this, x)? }
+    if op >= 11 {
+        let ip = rt.proto(if set { P_SET_ITERATOR } else { P_MAP_ITERATOR })
+        return rt.new_state_object(ip, kind, [this, Value.raw(0), Value.raw(0), Value.raw(op.to_u64())])
+    }
+    if op == 6 && !rt.is_callable(y) { fail rt.type_error("Callback is not callable") }
+    let k = collection_key(x)
+    let p = ordered_find(mut rt, this, k)
+    if op <= 2 {
+        if op == 1 && p != 0 { ordered_remove(mut rt, this, p) }
+        return Value.bool(p != 0)
+    }
+    if op != 3 && p != 0 { return rt.val(p + 1) }
+    if op == 4 { return UNDEFINED }
+    let v = if set { k } else { y }
+    if op == 6 {
+        v = rt.call(y, UNDEFINED, [k])?
+        p = ordered_find(mut rt, this, k)
+    }
+    if p == 0 { ordered_insert(mut rt, this, k, v)? } else { rt.set_val(p + 1, v) }
+    if op == 3 { this } else { v }
+}

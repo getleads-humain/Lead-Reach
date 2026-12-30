@@ -1,0 +1,500 @@
+/// Temporal ISO core. Only the namespace is allocated at realm creation.
+/// A date/time is two exact integers, day and nanosecond within the day.
+/// They fit in Number separately, unlike epoch nanoseconds. Zoned times
+/// use the UTC instant and retain the zone identifier in a traced slot.
+namespace js
+
+priv const TP_PROTO: u32 = 80
+priv const TP_STATE: u32 = 300
+priv const TP_NAMES: [str; 9] = ["Instant","PlainDate","PlainTime","PlainDateTime","PlainYearMonth","PlainMonthDay","ZonedDateTime","Duration","Now"]
+priv const TP_DAY: i64 = 86400000000000
+priv const TP_SEC: i64 = 1000000000
+priv const TP_CLOCK: [str; 6] = ["hour","minute","second","millisecond","microsecond","nanosecond"]
+priv const TP_UNITS: [str; 10] = ["years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"]
+priv const TP_SCALE: [i64; 10] = [0,0,604800000000000,86400000000000,3600000000000,60000000000,1000000000,1000000,1000,1]
+
+@derive(Copy)
+priv struct TpTime { day: i64 = 0, ns: i64 = 0, zone: Value = UNDEFINED, cal: u32 = 0 }
+
+priv fn install_temporal(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: tp_dispatch })
+    let ns = rt.new_state_object(rt.proto(P_OBJECT), TP_STATE + 8, [Value.uint(m.to_u64()), Value.uint(rt.realm.to_u64())])
+    rt.set_tag(ns, "Temporal")
+    rt.define_global("Temporal", ns)
+    rt.set_intrinsic(TP_PROTO + 8, ns)
+    rt.heap[ns.ix()] |= HF_LAZY
+    rt.install(rt.proto(P_DATE), m, [Def { name: "toTemporalInstant", id: 899 }])
+}
+
+priv fn tp_def(mut rt: Runtime, target: Value, m: u32, name: str, id: u32, len: u32) {
+    let key = rt.key(name)
+    let f = rt.new_native(m, id, name, len)
+    rt.define_flags(target, key, f, HIDDEN)
+}
+
+priv fn tp_getter(mut rt: Runtime, target: Value, m: u32, name: str, id: u32) {
+    let key = rt.key(name)
+    let f = rt.new_native(m, id, "get $name", 0)
+    let _ = rt.ordinary_define(target.ix(), key, Desc.accessor(f, UNDEFINED, CONFIGURABLE))
+}
+
+priv fn tp_init(mut rt: Runtime, ns: Value) {
+    let saved_realm = rt.realm
+    rt.realm = rt.hidden(ns, 2).ix()
+    defer { rt.realm = saved_realm }
+    let m = rt.hidden(ns, 1).ix()
+    let lengths: [u32; 8] = [1,3,0,3,2,2,2,0]
+    for k in 0u32..9 {
+        let name = TP_NAMES[k]
+        let code = k * 100
+        let p = rt.new_object()
+        let key = rt.key(name)
+        rt.set_tag(p, "Temporal.$name")
+        if k == 8 {
+            rt.define_flags(ns, key, p, HIDDEN)
+            let now: [str; 6] = ["instant","plainDateISO","plainTimeISO","plainDateTimeISO","zonedDateTimeISO","timeZoneId"]
+            for i in 0u32..6 { tp_def(mut rt, p, m, now[i], code + i, 0) }
+            continue
+        }
+        rt.set_intrinsic(TP_PROTO + k, p)
+        let f = rt.new_ctor(m, code, name, lengths[k], p)
+        rt.define_flags(ns, key, f, HIDDEN)
+        tp_def(mut rt, f, m, "from", code + 1, 1)
+        if k != 5 { tp_def(mut rt, f, m, "compare", code + 2, 2) }
+        if k == 0 {
+            tp_def(mut rt, f, m, "fromEpochMilliseconds", 3, 1)
+            tp_def(mut rt, f, m, "fromEpochNanoseconds", 4, 1)
+        }
+        let methods: [str; 21] = ["toString","toJSON","toLocaleString","valueOf","equals","add","subtract","until","since","round",
+            "with","withCalendar","withPlainTime","withTimeZone","toPlainDate","toPlainTime","toPlainDateTime",
+            "toPlainYearMonth","toPlainMonthDay","toZonedDateTime","toZonedDateTimeISO"]
+        for i in 0u32..21 {
+            let yes = match i {
+                4 => k != 7
+                5 | 6 => k != 5
+                7 | 8 => k != 5 && k != 7
+                9 => k != 1 && k != 4 && k != 5
+                10 => k != 0
+                11 => k == 1 || k == 3 || k == 6
+                12 => k == 3 || k == 6
+                13 => k == 6
+                14 => k >= 3 && k <= 6
+                15 => k == 3 || k == 6
+                16 => k == 1 || k == 6
+                17 | 18 => k == 1
+                19 => k == 1 || k == 3
+                20 => k == 0
+                _ => true
+            }
+            if yes {
+                let arity: u32 = if i < 4 || i == 12 || i == 15 || i == 16 || i == 17 || i == 18 || (i == 14 && k != 4 && k != 5) { 0 } else { 1 }
+                tp_def(mut rt, p, m, methods[i], code + 5 + i, arity)
+            }
+        }
+        if k == 6 {
+            tp_def(mut rt, p, m, "toInstant", code + 26, 0)
+            tp_def(mut rt, p, m, "startOfDay", code + 27, 0)
+            tp_def(mut rt, p, m, "getTimeZoneTransition", code + 28, 1)
+            tp_getter(mut rt, p, m, "timeZoneId", code + 29)
+            tp_getter(mut rt, p, m, "offset", code + 30)
+            tp_getter(mut rt, p, m, "offsetNanoseconds", code + 31)
+            tp_getter(mut rt, p, m, "hoursInDay", code + 32)
+        }
+        if k == 0 || k == 6 {
+            tp_getter(mut rt, p, m, "epochMilliseconds", code + 33)
+            tp_getter(mut rt, p, m, "epochNanoseconds", code + 34)
+        }
+        if k == 7 {
+            tp_def(mut rt, p, m, "abs", code + 35, 0)
+            tp_def(mut rt, p, m, "negated", code + 36, 0)
+            tp_def(mut rt, p, m, "total", code + 37, 1)
+            tp_getter(mut rt, p, m, "sign", code + 38)
+            tp_getter(mut rt, p, m, "blank", code + 39)
+            for i in 0u32..10 { tp_getter(mut rt, p, m, TP_UNITS[i], code + 40 + i) }
+        }
+        if k == 2 || k == 3 || k == 6 {
+            for i in 0u32..6 { tp_getter(mut rt, p, m, TP_CLOCK[i], code + 50 + i) }
+        }
+        if k == 1 || (k >= 3 && k <= 6) {
+            let fields: [str; 15] = ["calendarId","monthCode","day","year","month","era","eraYear","daysInMonth","daysInYear","monthsInYear","inLeapYear","dayOfWeek","dayOfYear","weekOfYear","yearOfWeek"]
+            for i in 0u32..15 {
+                if (k == 5 && i > 2) || (k == 4 && (i == 2 || i > 10)) { continue }
+                tp_getter(mut rt, p, m, fields[i], code + 60 + i)
+            }
+            if k != 4 && k != 5 { tp_getter(mut rt, p, m, "daysInWeek", code + 75) }
+        }
+    }
+}
+
+priv fn tp_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let v = tp_call(mut rt, id / 100, id % 100, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn tp_balance(t: TpTime) -> TpTime {
+    let ns = (t.ns % TP_DAY + TP_DAY) % TP_DAY
+    TpTime { day: t.day + (t.ns - ns) / TP_DAY, ns, ..t }
+}
+
+priv fn tp_ms(t: TpTime) -> i64 { t.day * 86400000 + t.ns / 1000000 }
+priv fn tp_epoch(t: TpTime) -> std.bigint.BigInt {
+    js.big.from_i64(t.day).mul(js.big.from_i64(TP_DAY)).add(js.big.from_i64(t.ns))
+}
+
+priv fn tp_from_big(mut rt: Runtime, x: Value) -> TpTime fails { Throw } {
+    let b = to_big(mut rt, x, false)?
+    let n = runtime_big(rt, b)
+    if n.bit_len() > 73 { fail rt.range_error("Instant out of range") }
+    let q = n.div_rem(js.big.from_i64(TP_DAY)) ?? (js.big.from_i64(0), js.big.from_i64(0))
+    let t = tp_balance(TpTime { day: q.0.to_i64_wrapping(), ns: q.1.to_i64_wrapping() })
+    tp_valid(mut rt, t, 0)?
+}
+
+priv fn tp_from_ms(mut rt: Runtime, x: f64) -> TpTime fails { Throw } {
+    if !(x.abs() <= js.date.LIMIT) || x.trunc() != x { fail rt.range_error("Invalid epoch milliseconds") }
+    tp_balance(TpTime { day: x.to_i64() / 86400000, ns: x.to_i64() % 86400000 * 1000000 })
+}
+
+priv fn tp_valid(mut rt: Runtime, t: TpTime, k: u32) -> TpTime fails { Throw } {
+    if k == 2 { return TpTime { ns: t.ns } }
+    let instant = k == 0 || k == 6
+    let min: i64 = if instant { -100000000 } else if k == 4 { -100000019 } else { -100000001 }
+    let max: i64 = if k == 4 { 100000017 } else { 100000000 }
+    if t.day < min || t.day > max || (instant && t.day == max && t.ns != 0)
+        || (k == 3 && t.day == min && t.ns == 0) { fail rt.range_error("Temporal value outside supported range") }
+    TpTime { day: t.day, ns: if k == 1 || k == 4 || k == 5 { 0 } else { t.ns }, zone: if k == 6 { t.zone } else { UNDEFINED }, cal: if k == 0 { 0 } else { t.cal } }
+}
+
+priv fn tp_store(mut rt: Runtime, k: u32, t: TpTime, construct: bool) -> Value fails { Throw } {
+    let u = tp_valid(mut rt, t, k)?
+    let proto = if construct { rt.proto_from_new_target(TP_PROTO + k)? } else { rt.proto(TP_PROTO + k) }
+    rt.new_state_object(proto, TP_STATE + k, [Value.int(u.day.to_i32()), Value.uint(u.ns.to_u64()), u.zone, Value.uint(u.cal.to_u64())])
+}
+
+priv fn tp_load(rt: Runtime, v: Value) -> TpTime {
+    TpTime { day: rt.hidden(v, 1).as_int().to_i64(), ns: rt.hidden(v, 2).as_num().to_i64(), zone: rt.hidden(v, 3), cal: rt.hidden(v, 4).ix() }
+}
+
+priv fn tp_offset(mut rt: Runtime, t: TpTime) -> i64 {
+    if !t.zone.is_string() { return 0 }
+    let name = rt.to_utf8(t.zone)
+    if name == rt.date_zone.name { return rt.date_zone.offset_at((tp_ms(t).to_f64() / 1000.0).floor().to_i64()).to_i64() * TP_SEC }
+    ic_offset(ic_zone_id(name), tp_ms(t)) * 60 * TP_SEC
+}
+
+priv fn tp_wall(mut rt: Runtime, t: TpTime) -> TpTime {
+    tp_balance(TpTime { ns: t.ns + tp_offset(mut rt, t), ..t })
+}
+
+priv fn tp_local(mut rt: Runtime, wall: TpTime) -> TpTime {
+    let before = tp_offset(mut rt, TpTime { day: wall.day - 1, ..wall })
+    let a = tp_balance(TpTime { ns: wall.ns - before, ..wall })
+    let offset = tp_offset(mut rt, a)
+    if before == offset { return a }
+    let b = tp_balance(TpTime { ns: wall.ns - offset, ..wall })
+    if tp_offset(mut rt, b) == offset { b } else { a }
+}
+
+priv fn tp_zone(mut rt: Runtime, x: Value) -> Value fails { Throw } {
+    if rt.is_state(x, TP_STATE + 6) { return rt.hidden(x, 3) }
+    if !x.is_string() { fail rt.type_error("Expected a time zone string") }
+    let text = rt.to_utf8(x)
+    let id = x
+    if text.contains("[") || (text.len() > 8 && text.byte(0) >= '0' && text.byte(0) <= '9') {
+        let parsed = tp_parse(text, 0)
+        if parsed.is_none() { parsed = tp_parse(text, 6) }
+        let .Some(s) = parsed else { fail rt.range_error("Invalid time zone") }
+        if s.zone != "" { id = rt.str(s.zone) }
+        else if s.z { id = rt.str("UTC") }
+        else if s.subminute { fail rt.range_error("Invalid offset") }
+        else if s.offset is .Some(off) { id = rt.str(ic_offset_name(off / 60000000000, true)) }
+    }
+    let o = rt.new_object()
+    let key = rt.key("timeZone")
+    rt.define(o, key, id)
+    let name = ic_zone(mut rt, o)?
+    rt.str(name)
+}
+
+priv fn tp_call(mut rt: Runtime, k: u32, op: u32, a: Args) -> Value fails { Throw } {
+    let v = rt.this(a)
+    let x = rt.arg(a, 0)
+    let y = rt.arg(a, 1)
+    if k == 8 {
+        if op == 99 {
+            if rt.class_of(v) != CLASS_DATE { fail rt.type_error("Expected a Date") }
+            let ns = rt.proto(TP_PROTO + 8)
+            rt.unlazy(ns.ix())
+            let t = tp_from_ms(mut rt, rt.hidden(v, 0).as_num())?
+            return tp_store(mut rt, 0, t, false)?
+        }
+        if op == 5 { return rt.str(rt.date_zone.name) }
+        let t = tp_from_ms(mut rt, rt.host.page_time_ms().floor())?
+        if op != 0 {
+            t.zone = if x.is_undefined() { rt.str(rt.date_zone.name) } else { tp_zone(mut rt, x)? }
+            if op != 4 { t = tp_wall(mut rt, t) }
+        }
+        return tp_store(mut rt, if op == 4 { 6 } else { op }, t, false)?
+    }
+    if op == 0 && rt.new_target.is_undefined() { fail rt.type_error("Temporal constructor requires new") }
+    if op >= 5 && !rt.is_state(v, TP_STATE + k) { fail rt.type_error("Incompatible Temporal receiver") }
+    if op == 8 { fail rt.type_error("Temporal objects have no primitive numeric value") }
+    if op == 7 && k <= 3 { return tp_locale_string(mut rt, k, v, x, y)? }
+    if k == 7 { return tp_duration_call(mut rt, op, a)? }
+    if op < 5 {
+        let t = match op {
+            0 => tp_ctor(mut rt, k, a)?
+            3 => tp_from_ms(mut rt, rt.to_number(x)?)?
+            4 => tp_from_big(mut rt, x)?
+            _ => tp_read(mut rt, k, x, if op == 1 && k != 0 { y } else { UNDEFINED })?
+        }
+        if op == 2 {
+            let other = tp_read(mut rt, k, y, UNDEFINED)?
+            return Value.int(tp_cmp(t, other))
+        }
+        return tp_store(mut rt, k, t, op == 0)?
+    }
+    let t = tp_load(rt, v)
+    if op == 33 { return Value.num(tp_ms(t).to_f64()) }
+    if op == 34 { return store_big(mut rt, tp_epoch(t)) }
+    if op == 29 { return t.zone }
+    let wall = tp_wall(mut rt, t)
+    if op >= 50 { return tp_field(mut rt, wall, op) }
+    if op <= 7 {
+        let text = tp_format(mut rt, k, t, if op == 5 { x } else { UNDEFINED })?
+        return rt.str(text)
+    }
+    if op == 9 {
+        let other = tp_read(mut rt, k, x, UNDEFINED)?
+        return Value.bool(tp_cmp(t, other) == 0 && t.cal == other.cal && (k != 6 || rt.str_eq(t.zone, other.zone)))
+    }
+    if op >= 10 && op <= 14 { return tp_math(mut rt, k, op, t, x, y)? }
+    if op == 15 {
+        let result = tp_fields(mut rt, k, x, y, .Some(t))?
+        return tp_store(mut rt, k, result, false)?
+    }
+    if op == 16 {
+        if x.is_undefined() { fail rt.type_error("Expected a calendar") }
+        let cal = tp_calendar(mut rt, x)?
+        return tp_store(mut rt, k, TpTime { cal, ..t }, false)?
+    }
+    if op == 17 || op == 27 {
+        let ns = if op == 27 || x.is_undefined() { 0 } else { tp_read(mut rt, 2, x, UNDEFINED)?.ns }
+        let z = TpTime { ns, ..wall }
+        return tp_store(mut rt, k, tp_local(mut rt, z), false)?
+    }
+    if op == 18 || op == 25 {
+        let z = tp_zone(mut rt, x)?
+        return tp_store(mut rt, 6, TpTime { zone: z, ..t }, false)?
+    }
+    if op == 19 || op == 20 || op == 21 {
+        let u = wall
+        if op == 19 && (k == 4 || k == 5) {
+            if !x.is_object() { fail rt.type_error("Expected a date field") }
+            let date = tp_date(t.cal, t.day)
+            let f = TpFields { code: tp_year_code(date.year, date.m), d: date.d }
+            if k == 4 {
+                let field = rt.get_str(x, "day")?
+                if field.is_undefined() { fail rt.type_error("Missing day") }
+                f.d = tp_number(mut rt, field)?
+                if f.d < 1 { fail rt.range_error("Invalid day") }
+                f.y = .Some(date.year.y)
+            } else {
+                if tp_has_era(t.cal) { tp_read_era(mut rt, x, mut f)? }
+                let year = rt.get_str(x, "year")?
+                if !year.is_undefined() { f.y = .Some(tp_number(mut rt, year)?) }
+            }
+            u.day = tp_resolve_date(mut rt, t.cal, 1, f, true)?
+        }
+        if op == 21 && k == 1 && !x.is_undefined() { u.ns = tp_read(mut rt, 2, x, UNDEFINED)?.ns }
+        return tp_store(mut rt, op - 18, u, false)?
+    }
+    if op == 22 || op == 23 {
+        let d = tp_date(t.cal, t.day)
+        let day = if op == 22 { t.day - d.d + 1 } else { tp_reference(mut rt, t.cal, tp_year_code(d.year, d.m), d.d, true)? }
+        return tp_store(mut rt, op - 18, TpTime { day, cal: t.cal }, false)?
+    }
+    if op == 24 {
+        let zone = x
+        let ns = t.ns
+        if k == 1 && x.is_object() && !rt.is_state(x, TP_STATE + 6) {
+            zone = rt.get_str(x, "timeZone")?
+            let time = rt.get_str(x, "plainTime")?
+            if !time.is_undefined() { ns = tp_read(mut rt, 2, time, UNDEFINED)?.ns }
+        }
+        let name = tp_zone(mut rt, zone)?
+        let dis = if k == 3 { tp_disambiguation(mut rt, y)? } else { "compatible" }
+        let z = tp_resolve(mut rt, TpTime { day: t.day, ns, zone: name, cal: t.cal }, .None, "ignore", dis)?
+        return tp_store(mut rt, 6, z, false)?
+    }
+    if op == 26 { return tp_store(mut rt, 0, t, false)? }
+    if op == 28 { return tp_transition(mut rt, t, x)? }
+    let offset = tp_offset(mut rt, t)
+    if op == 30 { return rt.str(ic_offset_name(offset / (TP_SEC * 60), true)) }
+    if op == 31 { return Value.num(offset.to_f64()) }
+    let start = tp_local(mut rt, TpTime { ns: 0, ..wall })
+    let end = tp_local(mut rt, TpTime { day: wall.day + 1, ns: 0, ..wall })
+    Value.num((tp_ms(end) - tp_ms(start)).to_f64() / 3600000.0)
+}
+
+priv fn tp_cmp(a: TpTime, b: TpTime) -> i32 {
+    if a.day < b.day || (a.day == b.day && a.ns < b.ns) { -1 }
+    else if a.day == b.day && a.ns == b.ns { 0 } else { 1 }
+}
+
+priv fn tp_weekday(day: i64) -> i64 { (day % 7 + 10) % 7 + 1 }
+
+priv fn tp_field(mut rt: Runtime, t: TpTime, op: u32) -> Value {
+    if op < 56 {
+        let divisor = TP_SCALE[op - 46]
+        return Value.int((t.ns / divisor % (if op == 50 { 24 } else if op <= 52 { 60 } else { 1000 })).to_i32())
+    }
+    if op == 60 { return rt.str(TP_CALS[t.cal]) }
+    let d = tp_date(t.cal, t.day)
+    let year = d.year
+    match op {
+        61 => {
+            let code = tp_year_code(year, d.m)
+            if code < 0 { rt.str("M${tp_pad(0 - code, 2)}L") } else { rt.str("M${tp_pad(code, 2)}") }
+        }
+        62 => Value.int(d.d.to_i32())
+        63 => Value.int(year.y.to_i32())
+        64 => Value.int(d.m.to_i32())
+        65 | 66 => {
+            if !tp_has_era(t.cal) { return UNDEFINED }
+            let era = tp_era(d)
+            if op == 65 { rt.str(era.0) } else { Value.int(era.1.to_i32()) }
+        }
+        67 => Value.int(tp_year_length(year, d.m).to_i32())
+        68 => Value.int(year.days.to_i32())
+        69 => Value.int(year.count.to_i32())
+        70 => Value.bool(year.days == 366 || (year.days == 355 && t.cal >= TP_CAL_CIVIL) || year.leap != 0)
+        71 => Value.int(tp_weekday(t.day).to_i32())
+        72 => Value.int((t.day - year.first + 1).to_i32())
+        75 => Value.int(7)
+        _ => {
+            if t.cal != 0 { return UNDEFINED }
+            let thursday = t.day + 4 - tp_weekday(t.day)
+            let year = std.time.civil_from_days(thursday).year
+            if op == 74 { Value.int(year) } else { Value.int(((thursday - tp_day(year.to_i64(), 1, 1)) / 7 + 1).to_i32()) }
+        }
+    }
+}
+
+priv fn tp_pad(n: i64, width: u64) -> str {
+    let digits = "$n"
+    let s = ""
+    for i in digits.len()..width { s.push("0") }
+    s.push(digits)
+    s
+}
+
+priv fn tp_fraction(ns: i64, count: i64) -> str {
+    if count == 0 { return "" }
+    let digits = tp_pad(ns % TP_SEC, 9)
+    let n: u64 = 9
+    if count < 0 { while n != 0 && digits.byte(n - 1) == '0' { n -= 1 } }
+    else { n = std.num.min(count.to_u64(), 9) }
+    if n == 0 { "" } else { ".${digits[..n]}" }
+}
+
+priv fn tp_precision(mut rt: Runtime, o: Value) -> i64 fails { Throw } {
+    if o.is_undefined() { return -1 }
+    if !o.is_object() { fail rt.type_error("Expected options") }
+    let v = rt.get_str(o, "fractionalSecondDigits")?
+    if v.is_undefined() || (!v.is_number() && rt.to_text(v)? == "auto") { return -1 }
+    if !v.is_number() || !(v.as_num() >= 0.0 && v.as_num() < 10.0) { fail rt.range_error("Invalid fractionalSecondDigits") }
+    v.as_num().to_i64()
+}
+
+priv fn tp_format(mut rt: Runtime, k: u32, instant: TpTime, opts: Value) -> str fails { Throw } {
+    let t = instant
+    if k == 0 && !opts.is_undefined() {
+        if !opts.is_object() { fail rt.type_error("Expected options") }
+        let zone = rt.get_str(opts, "timeZone")?
+        if !zone.is_undefined() { t.zone = tp_zone(mut rt, zone)? }
+    }
+    let date = k != 0 && k != 2
+    let time = k == 0 || k == 2 || k == 3 || k == 6
+    let cal = if date { tp_option(mut rt, opts, "calendarName", "auto")? } else { "auto" }
+    if cal != "never" && cal != "auto" && cal != "always" && cal != "critical" { fail rt.range_error("Invalid calendarName") }
+    let show_cal = cal == "always" || cal == "critical" || (cal == "auto" && t.cal != 0)
+    let full_date = show_cal || t.cal != 0
+    let count = if time { tp_precision(mut rt, opts)? } else { -1 }
+    if time {
+        let unit = tp_option(mut rt, opts, "smallestUnit", "")?
+        if unit != "" {
+            let index = tp_unit(mut rt, unit)?
+            if index < 5 { fail rt.range_error("Invalid smallestUnit") }
+            count = if index == 5 { -2 } else { (index.to_i64() - 6) * 3 }
+        }
+        let step: i64 = 1
+        if count == -2 { step = TP_SCALE[5] }
+        else if count >= 0 { for i in count.to_u64()..9 { step *= 10 } }
+        let mode = tp_option(mut rt, opts, "roundingMode", "trunc")?
+        t = tp_round_time(mut rt, t, step, mode, k)?
+    }
+    let wall = tp_wall(mut rt, t)
+    let s = ""
+    if k != 2 {
+        let d = std.time.civil_from_days(wall.day)
+        let y = d.year.to_i64()
+        if k != 5 || full_date {
+            if y < 0 { s.push("-${tp_pad(0 - y, 6)}") } else if y > 9999 { s.push("+${tp_pad(y, 6)}") } else { s.push(tp_pad(y, 4)) }
+            s.push("-")
+        }
+        s.push(tp_pad(d.month.to_i64(), 2))
+        if k != 4 || full_date { s.push("-${tp_pad(d.day.to_i64(), 2)}") }
+        if time { s.push("T") }
+    }
+    if time {
+        s.push("${tp_pad(wall.ns / TP_SCALE[4], 2)}:${tp_pad(wall.ns / TP_SCALE[5] % 60, 2)}")
+        if count != -2 { s.push(":${tp_pad(wall.ns / TP_SEC % 60, 2)}${tp_fraction(wall.ns, count)}") }
+    }
+    if k == 0 && !t.zone.is_string() { s.push("Z") }
+    if t.zone.is_string() {
+        let offset = if k == 6 { tp_option(mut rt, opts, "offset", "auto")? } else { "auto" }
+        if offset == "auto" { s.push(ic_offset_name(tp_offset(mut rt, t) / 60000000000, true)) }
+        else if offset != "never" { fail rt.range_error("Invalid offset option") }
+        if k == 6 {
+            let show = tp_option(mut rt, opts, "timeZoneName", "auto")?
+            if show == "auto" || show == "critical" {
+                s.push(if show == "critical" { "[!" } else { "[" })
+                s.push(rt.to_utf8(t.zone))
+                s.push("]")
+            } else if show != "never" { fail rt.range_error("Invalid timeZoneName") }
+        }
+    }
+    if show_cal {
+        s.push(if cal == "critical" { "[!u-ca=" } else { "[u-ca=" })
+        s.push(TP_CALS[t.cal])
+        s.push("]")
+    }
+    s
+}
+
+priv fn tp_transition(mut rt: Runtime, t: TpTime, arg: Value) -> Value fails { Throw } {
+    let direction = if arg.is_string() { rt.to_utf8(arg) } else { tp_option(mut rt, arg, "direction", "")? }
+    if direction == "" { fail rt.type_error("Missing direction") }
+    if direction != "next" && direction != "previous" { fail rt.range_error("Invalid direction") }
+    let sign: i64 = if direction == "next" { 1 } else { -1 }
+    let base_ms = tp_ms(t) - (if sign < 0 && t.ns % 1000000 == 0 { 1 } else { 0 })
+    let zone = ic_zone_id(rt.to_utf8(t.zone))
+    if zone < 2000 { return NULL }
+    let current = ic_offset(zone, base_ms)
+    let lo: i64 = 0
+    for i in 1..=104 {
+        let hi = i.to_i64() * 604800000
+        if ic_offset(zone, base_ms + sign * hi) != current {
+            while hi - lo > 1 {
+                let mid = (hi + lo) / 2
+                if ic_offset(zone, base_ms + sign * mid) == current { lo = mid } else { hi = mid }
+            }
+            let u = tp_from_ms(mut rt, (base_ms + (if sign > 0 { hi } else { 0 - lo })).to_f64())?
+            return tp_store(mut rt, 6, TpTime { zone: t.zone, ..u }, false)?
+        }
+        lo = hi
+    }
+    NULL
+}

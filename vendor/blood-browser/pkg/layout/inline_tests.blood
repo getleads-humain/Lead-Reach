@@ -1,0 +1,461 @@
+namespace layout
+
+test "mixed direction text has an RTL run in visual order" {
+    let p = page()
+    let x = add(mut p,0,style(.Block))
+    let text = words(mut p,x,"ab אבג cd")
+    let t = solve(p)
+    let rtl = false
+    for r in t.runs {
+        if r.rtl {
+            rtl = true
+            assert r.glyphs[0].cluster > r.glyphs[r.glyphs.len() - 1].cluster
+        }
+    }
+    assert rtl && rect(t,text).w > 0.0
+}
+
+test "pre keeps hard breaks and advances to explicit tab stops" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    p.s.texts[0].tab_size_px = true
+    p.s.texts[0].tab_size = 50.0
+    let x = add(mut p,0,style(.Block))
+    let text = words(mut p,x,"a\tb\nc")
+    let t = solve(p)
+    assert t.lines.len() == 2 && rect(t,text).w > 50.0
+    assert t.frags[2].x == 50.0
+}
+
+test "anywhere splits a long word and clamp bounds height" {
+    let p = page()
+    p.s.texts[0].overflow_wrap = .Anywhere
+    let s = style(.Block)
+    s.width = px(21.0)
+    s.line_clamp = 2
+    s.overflow_y = .Hidden
+    let x = add(mut p,0,move s)
+    let text = words(mut p,x,"abcdefghijklm")
+    let t = solve(p)
+    assert rect(t,x).h == 40.0
+    assert rect(t,text).w <= 21.0
+}
+
+test "soft hyphen adds visible advance only when broken" {
+    let p = page()
+    let s = style(.Block)
+    s.width = px(26.0)
+    let x = add(mut p,0,move s)
+    let text = words(mut p,x,"ab\u{ad}cd")
+    let t = solve(p)
+    assert t.lines.len() == 2
+    assert t.lines[0].w > 22.0 && t.lines[0].w < 24.0
+    assert rect(t,text).h == 37.0
+}
+
+test "br gets a caret rectangle at the end of the line" {
+    let p = page()
+    p.s.texts[0].align = .Right
+    let x = add(mut p,0,style(.Block))
+    let text = words(mut p,x,"line")
+    let br = element(mut p,x,"br",style(.Inline))
+    let t = solve(p)
+    assert rect(t,br).x == rect(t,text).right()
+    assert rect(t,br).h == rect(t,text).h
+}
+
+test "ellipsis trims painted clusters without changing scroll width or source" {
+    let p = page()
+    p.s.texts[0].white_space = .NoWrap
+    let s = style(.Block)
+    s.overflow_x = .Hidden
+    s.width = px(65.0)
+    s.text_overflow_ellipsis = true
+    let root = add(mut p,0,move s)
+    let text = words(mut p,root,"The long line of text")
+    let t = solve(p)
+    assert t.runs[0].width <= 65.0
+    assert rect(t,text).w > 65.0
+    assert t.boxes[t.of_node[root]].scroll_w > 65.0
+    assert (t.text.to_str() ?? "") == "The long line of text"
+    assert t.elisions.lookup(t.lines[0].from) is .Some(cut) && cut > 0 && cut < t.text.len()
+    let db = fonts.FontDb.new()
+    let face = db.select(fonts.Query { families:[] },32)
+    let dots = db.shape("…",face,fonts.ShapeOptions { size:16.0 })
+    assert t.runs[0].glyphs[t.runs[0].glyphs.len() - 1].id == dots.glyphs[0].id
+}
+
+test "ruby annotation occupies space above the base and shares its centre" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let container = element(mut p,root,"ruby",style(.Ruby))
+    let base_text = words(mut p,container,"long base")
+    let rt = element(mut p,container,"rt",style(.RubyText))
+    let annotation = words(mut p,rt,"a")
+    let t = solve(p)
+    // Chrome sets em box on em box, so the two content areas overlap a little.
+    assert rect(t,annotation).y < rect(t,base_text).y && rect(t,annotation).bottom() < rect(t,base_text).y + 8.0
+    assert rect(t,annotation).x > rect(t,base_text).x
+    assert rect(t,container).h > 30.0 && rect(t,container).h <= 40.0
+}
+
+test "vertical rl block progression and top to bottom inline geometry" {
+    let p = page()
+    p.s.texts[0].writing_mode = .VerticalRl
+    let root = add(mut p,0,sized(150.0,100.0))
+    let a = add(mut p,root,sized(55.0,80.0))
+    let text = words(mut p,a,"abc")
+    let b = add(mut p,root,sized(45.0,90.0))
+    let t = solve(p)
+    assert rect(t,a).x == 95.0 && rect(t,b).x == 50.0
+    assert rect(t,text).y == 0.0 && rect(t,text).h > rect(t,text).w
+}
+
+test "a soft hyphen which would overflow does not displace an earlier break" {
+    let p = page()
+    let s = style(.Block)
+    s.width = px(25.0)
+    let root = add(mut p,0,move s)
+    let text = words(mut p,root,"a a\u{ad}bc")
+    let t = solve(p)
+    assert t.lines.len() == 3
+    assert rect(t,text).w <= 25.0
+}
+
+test "vertical automatic size uses text advance as physical height" {
+    let p = page()
+    p.s.texts[0].writing_mode = .VerticalRl
+    let x = add(mut p,0,style(.Block))
+    let text = words(mut p,x,"abc")
+    let t = solve(p)
+    assert rect(t,x).w == 20.0
+    assert rect(t,text).h == rect(t,x).h
+}
+
+test "a forced break at the clamp boundary carries the ellipsis" {
+    let p = page()
+    let s = style(.Block)
+    s.line_clamp = 1
+    s.overflow_y = .Hidden
+    let x = add(mut p,0,move s)
+    let _ = words(mut p,x,"abc")
+    let br = element(mut p,x,"br",style(.Inline))
+    let _ = words(mut p,x,"def")
+    let t = solve(p)
+    assert rect(t,x).h == 20.0
+    assert rect(t,br).w > 0.0
+    assert t.runs[0].glyphs.len() == 4
+}
+
+test "empty ruby and phantom inline boxes have zero height without a line" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let ruby = element(mut p,root,"ruby",style(.Ruby))
+    let span = add(mut p,root,style(.Inline))
+    let t = solve(p)
+    assert rect(t,ruby).h == 0.0 && rect(t,span).h == 0.0
+    assert rect(t,root).h == 0.0
+}
+
+test "first-letter includes punctuation graphemes and Dutch IJ but not currency suffixes" {
+    assert letter_span(" “IJ!” rest","nl-NL",.Normal) == .Some((1u64,10u64))
+    assert letter_span("“IJ”","en",.Normal) == .Some((0u64,4u64))
+    assert letter_span("$10","",.Normal) == .Some((0u64,1u64))
+    assert letter_span("!T\u{300}.b","",.Normal) == .Some((0u64,5u64))
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    let text = d.create_text("Abc")
+    d.append(h,text)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div::first-letter { color:green;font-size:30px }","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:300.0,h:200.0 } })
+    let letters:u32 = 0
+    for b in t.boxes {
+        if b.pseudo is .FirstLetter {
+            letters += 1
+            assert s.texts[s.pool[b.style].text].size == 30.0
+        }
+    }
+    assert letters == 1
+}
+
+test "full-size kana preserves script and halfwidth forms" {
+    let p = page()
+    p.s.texts[0].transform = .FullSizeKana
+    let x = add(mut p,0,style(.Block))
+    let _ = words(mut p,x,"ぁっょヵㇰｧｬｯか")
+    let t = solve(p)
+    assert (t.text.to_str() ?? "") == "あつよカクｱﾔﾂか"
+}
+
+test "line clamp counts lines in nested in-flow blocks" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let s = style(.Block)
+    s.overflow_y = .Hidden
+    s.line_clamp = 3
+    let root = add(mut p,0,move s)
+    let _ = words(mut p,root,"one\ntwo")
+    let child = add(mut p,root,style(.Block))
+    let _ = words(mut p,child,"three\nfour")
+    let t = solve(p)
+    assert rect(t,child).h == 20.0
+    assert rect(t,root).h == 60.0
+}
+
+test "checkbox baseline is at its border bottom before the trailing margin" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let s = style(.InlineBlock)
+    s.margin = [css.LenAuto.Len(.Px(3.0));4]
+    let check = element(mut p,root,"input",move s)
+    p.doc.set_attr(base.NodeId { ix:check },base.atom.TYPE,"checkbox")
+    let _ = words(mut p,root,"label")
+    let t = solve(p)
+    assert rect(t,check).bottom() == t.lines[0].baseline
+}
+
+test "standard clamp truncates line boxes without an overflow clip" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let s = style(.Block)
+    s.standard_clamp = true
+    s.line_clamp = 2
+    let x = add(mut p,0,move s)
+    let _ = words(mut p,x,"one\ntwo\nthree")
+    let t = solve(p)
+    assert t.lines.len() == 2 && rect(t,x).h == 40.0
+    assert t.runs[1].glyphs.len() == 4
+}
+
+test "automatic line clamp stops before a partially fitting line" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let s = style(.Block)
+    s.standard_clamp = true
+    s.line_clamp = NONE
+    s.max_height = px(55.0)
+    let x = add(mut p,0,move s)
+    let _ = words(mut p,x,"one\ntwo\nthree")
+    let t = solve(p)
+    assert t.lines.len() == 2 && rect(t,x).h == 40.0
+    assert t.runs[1].glyphs.len() == 4
+}
+
+test "RTL lines put br at the trailing edge even before a Latin number" {
+    let p = page()
+    p.s.texts[0].direction = .Rtl
+    let x = add(mut p,0,style(.Block))
+    let label = words(mut p,x,"abc")
+    let br = element(mut p,x,"br",style(.Inline))
+    let _ = words(mut p,x,"123")
+    let t = solve(p)
+    assert rect(t,br).x == rect(t,label).x
+}
+
+test "opposite-direction closing edge stays with text inside its span" {
+    let p = page()
+    p.s.texts[0].direction = .Rtl
+    let x = add(mut p,0,style(.Block))
+    let _ = words(mut p,x,"title ")
+    let span = add(mut p,x,style(.Inline))
+    let text = words(mut p,span,"value")
+    let t = solve(p)
+    assert rect(t,span) == rect(t,text)
+}
+
+test "disclosure symbol reserves a compact inline marker cell" {
+    let p = page()
+    p.s.texts[0].list_type = .DisclosureOpen
+    p.s.texts[0].list_inside = true
+    let summary = element(mut p,0,"summary",style(.ListItem))
+    let text = words(mut p,summary,"Read more")
+    let t = solve(p)
+    assert rect(t,text).x == 16.953125
+}
+
+test "balanced lines keep the containing width for centring" {
+    let p = page()
+    p.s.texts[0].balance = true
+    p.s.texts[0].align = .Center
+    let s = style(.Block)
+    s.width = px(125.0)
+    let root = add(mut p,0,move s)
+    let _ = words(mut p,root,"word word ")
+    let e = element(mut p,root,"em",style(.Inline))
+    let _ = words(mut p,e,"word word")
+    let t = solve(p)
+    assert t.lines.len() == 2
+    assert (t.lines[0].w - t.lines[1].w).abs() < EPS
+    assert (t.lines[0].x * 2.0 + t.lines[0].w - 125.0).abs() < EPS
+}
+
+test "a preserved final newline does not reopen a closing span on the following line" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let x = add(mut p,0,style(.Block))
+    let label = element(mut p,x,"span",style(.Inline))
+    let _ = words(mut p,label,"first\n")
+    let _ = words(mut p,x,"second")
+    let t = solve(p)
+    assert t.lines.len() == 2
+    for i in t.lines[1].from..t.lines[1].to { assert t.frags[i].box != t.of_node[label] }
+}
+
+test "inline end padding contributes to the widest internal min-content segment" {
+    let p = page()
+    let s = style(.Block)
+    s.width = .MinContent
+    let bare = add(mut p,0,s.clone())
+    let _ = words(mut p,bare,"a-longword-z")
+    let padded = add(mut p,0,move s)
+    let inner = style(.Inline)
+    inner.padding[1] = .Px(10.0)
+    inner.padding[3] = .Px(6.0)
+    let tag = element(mut p,padded,"code",move inner)
+    let _ = words(mut p,tag,"a-longword-z")
+    let t = solve(p)
+    assert (rect(t,padded).w - rect(t,bare).w - 10.0).abs() < EPS
+}
+
+test "auto clamp reserves nested border padding and collapses the trailing margins" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let s = style(.Block)
+    s.standard_clamp = true
+    s.line_clamp = NONE
+    s.max_height = px(72.0)
+    let root = add(mut p,0,move s)
+    let box = style(.Block)
+    box.margin[2] = .Len(.Px(4.0))
+    let outer = add(mut p,root,box.clone())
+    box.padding[2] = .Px(8.0)
+    let child = add(mut p,outer,move box)
+    let _ = words(mut p,child,"one\ntwo\nthree\nfour")
+    let t = solve(p)
+    assert t.lines.len() == 3 && rect(t,child).h == 68.0
+    assert rect(t,root).h == 72.0
+}
+
+test "auto clamp respects a larger minimum and drops a partial first line" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let s = style(.Block)
+    s.standard_clamp = true
+    s.line_clamp = NONE
+    s.max_height = px(10.0)
+    let empty = add(mut p,0,s.clone())
+    let _ = words(mut p,empty,"a\nb")
+    s.min_height = px(40.0)
+    let two = add(mut p,0,move s)
+    let _ = words(mut p,two,"a\nb\nc")
+    let t = solve(p)
+    assert rect(t,empty).h == 0.0 && rect(t,two).h == 40.0
+    assert t.lines.len() == 2
+}
+
+test "collapsed spaces after a small inline do not raise a quirks line" {
+    let p = page()
+    p.doc.quirks = .Yes
+    p.s.texts[0].line_height = .Px(30.0)
+    let small = text_style()
+    small.line_height = .Px(14.0)
+    small.size = 12.0
+    p.s.texts.push(move small)
+    let root = add(mut p,0,style(.Block))
+    let body = add(mut p,root,style(.InlineBlock))
+    let s = style(.Inline)
+    s.text = 1
+    let label = add(mut p,body,move s)
+    let _ = words(mut p,label,"notes")
+    let _ = words(mut p,body," ")
+    let t = solve(p)
+    assert rect(t,body).h == 14.0
+}
+
+test "inline-block takes a nested scroll container's bottom margin edge for its baseline" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let outer = style(.InlineBlock)
+    outer.padding[2] = .Px(12.0)
+    let ib = add(mut p,root,move outer)
+    let mid = add(mut p,ib,style(.Block))
+    let child = sized(72.0,40.0)
+    child.overflow_y = .Hidden
+    child.margin[2] = .Len(.Px(5.0))
+    let scroll = add(mut p,mid,move child)
+    let _ = words(mut p,scroll,"inner")
+    let _ = words(mut p,root," next")
+    let t = solve(p)
+    let line = t.lines[t.boxes[t.of_node[root]].lines_from]
+    assert line.baseline == 45.0
+}
+
+test "vertical atomic inlines advance by height and center on the column baseline" {
+    for mode in [css.WritingMode.VerticalLr,css.WritingMode.VerticalRl] {
+        let p = page()
+        p.s.texts[0].writing_mode = mode
+        let outer = style(.Block)
+        outer.width = px(80.0)
+        let root = add(mut p,0,move outer)
+        let atom = style(.InlineBlock)
+        atom.width = px(12.0)
+        atom.height = px(32.0)
+        let a = add(mut p,root,atom.clone())
+        let b = add(mut p,root,move atom)
+        let t = solve(p)
+        assert rect(t,root).h == 64.0
+        assert rect(t,a).x == (if mode is .VerticalRl { 64.0 } else { 4.0 })
+        assert rect(t,b).y == 32.0
+    }
+}
+
+/// How much narrower a ruby gets when `before` and `after` stand beside it.
+priv fn ruby_reach(before: str, after: str) -> f32 {
+    let widths: [f32; 2] = [0.0; 2]
+    for i in 0u64..2 {
+        let p = page()
+        let root = add(mut p,0,style(.Block))
+        if i == 1 && before != "" { let _ = words(mut p,root,before) }
+        let ruby = element(mut p,root,"ruby",style(.Ruby))
+        let _ = words(mut p,ruby,"a")
+        let rt = element(mut p,ruby,"rt",style(.RubyText))
+        let _ = words(mut p,rt,"a much longer note")
+        if i == 1 && after != "" { let _ = words(mut p,root,after) }
+        widths[i] = rect(solve(p),ruby).w
+    }
+    widths[0] - widths[1]
+}
+
+test "a wide annotation reaches over the text beside its ruby, but not over a space at the line's edge" {
+    let one = ruby_reach("some text","")
+    assert one > 1.0 && std.f32.abs(ruby_reach("some text","more text") - 2.0 * one) < 0.1
+    assert ruby_reach(""," ") == 0.0 && ruby_reach(" ","") == 0.0
+}
+
+test "every line of a list item in quirks mode has the height of the item's own font, of another block only what is in it" {
+    for item in [true,false] {
+        let p = page()
+        p.doc.quirks = .Yes
+        p.s.texts[0].line_height = .Px(30.0)
+        let small = text_style()
+        small.line_height = .Px(14.0)
+        small.size = 12.0
+        p.s.texts.push(move small)
+        let root = add(mut p,0,style(.Block))
+        let holder = style(if item { .ListItem } else { .Block })
+        let body = add(mut p,root,move holder)
+        for i in 0..2 {
+            let s = style(.Inline)
+            s.text = 1
+            let link = add(mut p,body,move s)
+            let _ = words(mut p,link,"notes")
+            if i == 0 { let _ = element(mut p,body,"br",style(.Inline)) }
+        }
+        let t = solve(p)
+        assert rect(t,body).h == (if item { 60.0 } else { 28.0 })
+    }
+}

@@ -1,0 +1,98 @@
+/// Binary inputs from check.mjs preserve lone surrogates. One answer per line.
+namespace rxcheck
+
+priv fn number(data: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..4u64 {
+        n = n | (data[at].to_u64() << (8 * i))
+        at += 1
+    }
+    n
+}
+
+priv fn units(data: [u8], mut at: u64) -> Vec<u16> {
+    let n = number(data, mut at)
+    let v: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(data[at].to_u16() | (data[at + 1].to_u16() << 8))
+        at += 2
+    }
+    v
+}
+
+priv fn answer<T: js.regexp.Unit>(r: js.regexp.Regex, x: [T], start: u64, mut s: js.regexp.Scratch, mut caps: Vec<i64>) -> str {
+    match r.exec(x, start, mut caps, mut s, 2_000_000) {
+        .NoMatch => "N",
+        .Budget => "B",
+        .Match => {
+            let result: str = "M"
+            for c in caps { result.push(" $c") }
+            result
+        },
+    }
+}
+
+priv fn run(r: js.regexp.Regex, x: [u8], reps: u64, mut s: js.regexp.Scratch, mut caps: Vec<i64>) -> u64 {
+    let sum: u64 = 0
+    for _ in 0..reps {
+        let start: u64 = 0
+        loop {
+            let result = r.exec(x, start, mut caps, mut s, js.regexp.STEPS)
+            assert result != .Budget
+            if result != .Match { break }
+            sum += caps[1].to_u64()
+            if !r.flags.global { break }
+            start = caps[1].to_u64()
+            if caps[0] == caps[1] { start += 1 }
+        }
+    }
+    sum
+}
+
+priv fn compare(p: [u16], f: str, x: [u16], start: u64, reps: u64, mut s: js.regexp.Scratch, mut caps: Vec<i64>) -> str needs { std.sys.Clock } {
+    let r = js.regexp.compile(p, f) catch { js.regexp.Error { .. } => { return "E" } }
+    let bytes: Vec<u8> = []
+    for c in x {
+        if c > 255 { break }
+        bytes.push(c.to_u8())
+    }
+    if reps != 0 {
+        assert bytes.len() == x.len()
+        let _ = run(r, bytes, 500, mut s, mut caps)
+        let before = std.sys.Clock.now()
+        let sum = run(r, bytes, reps, mut s, mut caps)
+        let elapsed = std.sys.Clock.now() - before
+        return "$elapsed $sum"
+    }
+    let result = answer(r, x, start, mut s, mut caps)
+    if bytes.len() == x.len() {
+        let other = answer(r, bytes.view_of(), start, mut s, mut caps)
+        if other != result { return "utf16=$result latin1=$other" }
+    }
+    result
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let s = js.regexp.Scratch.new()
+    let caps: Vec<i64> = []
+    try {
+        let data = std.sys.Fs.read(args[0])?
+        let at: u64 = 0
+        let out: str = ""
+        while at < data.len() {
+            let start = number(data, mut at)
+            let reps = number(data, mut at)
+            let p = units(data, mut at)
+            let f = std.utf16.utf16_to_utf8_lossy(units(data, mut at))
+            let x = units(data, mut at)
+            let line = compare(p, f, x, start, reps, mut s, mut caps)
+            out.push("$line\n")
+        }
+        std.sys.write_text(args[1], out)?
+        0
+    } catch { std.sys.IoError { path, .. } => {
+        std.sys.Stdio.eprintln("I/O error: $path")
+        1
+    } }
+}

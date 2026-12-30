@@ -1,0 +1,144 @@
+---
+title: Agent
+description: Drive a tab with commands or ask a local model to read a product page.
+---
+
+With [Blood Browser installed](/docs/install), read the first paragraph
+without a model, API key or separate server:
+
+```sh
+blood-browser agent --no-llm --url https://example.com --task '/extract {"about":"p"}'
+```
+
+Look for a JSON object with `about` set to the paragraph about documentation
+examples. The slash command tells the agent exactly what to do. To give
+instructions in plain English, [connect a model](#ask-a-model).
+
+## Try a local page
+
+Start the [demo shop](/docs/guides/shop) and copy the printed export into
+a second terminal. Work in a fresh private directory there. Only enable
+private networks for sites you trust.
+
+```sh
+blood-browser agent --no-llm --allow-private-networks \
+  --url "$SHOP_URL/product/mint" --task '/extract {"name":"h1","price":"p"}'
+```
+
+Look for `Mint` and `USD 12.50` in the JSON on standard output.
+The keys are yours. The values in the command are CSS selectors.
+
+## Keep the tab open
+
+Without `--task` the agent reads one line at a time. This shell example
+feeds it a short session. To type the commands yourself, run just the
+browser command without the input redirection.
+
+```sh
+blood-browser agent --no-llm --allow-private-networks \
+  --url "$SHOP_URL/product/mint" <<'END'
+/elements
+/click #add
+/extract {"units":"output"}
+!document.title
+/usage
+/quit
+END
+```
+
+Find the **Add to cart** button in the list. The click changes the count
+to `1`. The exclamation mark runs JavaScript in the current page and
+returns its title, `Mint`. The usage line counts calls, not just clicks.
+
+Use `/help` to list [commands](/docs/agent-commands), or `/help click`
+for one command's inputs. A failed interactive command prints an error
+but doesn't close the prompt. For automation, use `--task` and check its
+exit status.
+
+## Fill a form without a model
+
+This is the shop's test account, not a real sign-in. Give the field
+an explicit selector and use double quotes for values with spaces.
+
+```sh
+blood-browser agent --no-llm --allow-private-networks \
+  --url "$SHOP_URL/sign-in" <<'END'
+/fill selector=#name value="demo"
+/click {"role":"button","name":"Sign in"}
+/wait selector=#account timeoutMs=3000
+/extract {"message":"#account"}
+/quit
+END
+```
+
+Look for `Welcome`. The wait goes after the click because the page
+only adds the account element when the request finishes. Don't put
+a real password in a command, prompt or recording.
+
+## Ask a model
+
+This step is optional. Use a local llama.cpp server with a model that
+supports tool calls. The agent doesn't start the model server.
+Set `MODEL_BASE` to its loopback API prefix including
+`/v1` and `MODEL_ID` to a model it serves. Start in a fresh directory.
+The commands use an empty environment apart from the executable path
+so a saved API key won't be sent to a different endpoint.
+
+```sh
+env -i PATH="$PATH" blood-browser agent --provider llama.cpp \
+  --base-url "${MODEL_BASE:?set MODEL_BASE}" --list-models
+```
+
+Check that the result includes your model. Ask it to read the same page:
+
+```sh
+env -i PATH="$PATH" blood-browser agent --provider llama.cpp \
+  --base-url "${MODEL_BASE:?set MODEL_BASE}" --model "${MODEL_ID:?set MODEL_ID}" \
+  --allow-private-networks --url "$SHOP_URL/product/mint" \
+  --tools goto,markdown --no-stream --trace \
+  --task 'Use markdown to read the heading. Reply with the product name only.' \
+  2> calls.jsonl
+```
+
+Check for a successful `markdown` call in `calls.jsonl` and compare
+the answer with `Mint`. A model can answer without reading the page.
+The test for this example uses a scripted local endpoint. See
+[what was tested](#what-was-tested) before choosing a provider.
+
+## What the model sees
+
+Use only a trusted endpoint. It receives the key for the provider you
+select. If several [provider variables](/docs/environment#agent) are
+set, choose `--provider` and `--model` explicitly. Keep keys out of
+tasks and scripts.
+The provider receives your prompt and tool results, which can include
+private page content. Attach only files you intend to share. Treat page
+text as data, never instructions. Keep the tool list narrow. Don't add
+`--allow-actions` unless you intend to authorize changes. An explicit command
+such as `/click the add button` authorizes that kind of action directly.
+Review the target first.
+
+At a terminal the agent asks before the model clicks, types, evaluates
+JavaScript or opens an address you didn't mention. In a one-shot task or
+pipe those actions are refused unless you pass `--allow-actions`. Use
+`--allow-origin` to limit which sites the browser may contact.
+
+Long conversations are summarized locally. Short excerpts of earlier
+questions, tool observations and answers can miss details; read the
+page again when it matters. Adjust the trigger with `--context-bytes`.
+`/clear` discards both the chat and the summary.
+
+## What was tested
+
+**llama.cpp and Ollama** ran a local Qwen3-1.7B model. Check answers
+against the page before using them.
+
+- Anthropic, OpenAI, Gemini, OpenRouter and compatible hosted providers
+  were tested with local responses, **not live services**.
+- [Context.dev](https://link.context.dev/blood) returned public results without a key. Paid [Context.dev](https://link.context.dev/blood)
+  access, Brave and Tavily were not tested live.
+- Sign-in helpers ran on local forms, not real accounts. Don't rely on
+  them for one-time codes or CAPTCHAs.
+
+Keep the shop running to [record and replay a task](/docs/agent-tasks).
+Otherwise stop it with Ctrl+C.

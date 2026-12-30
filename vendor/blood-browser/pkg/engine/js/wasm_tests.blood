@@ -1,0 +1,158 @@
+namespace js.wasm
+
+test "binary boundaries, trailing bytes, signed and unsigned LEB padding" {
+    let empty: Vec<u8> = [0,97,115,109,1,0,0,0]
+    assert (try decode(empty.clone())).is_ok()
+    let x = empty.clone()
+    x.append_copy([0,2,1,255])
+    assert (try decode(move x)).is_err()
+    let y = empty.clone()
+    y.append_copy([0,128,128,128,128,16])
+    assert (try decode(move y)).is_err()
+    let r = Reader { bytes: [255,255,255,255,127,255,255,255,255,15], end: 10 }
+    assert leb(mut r,32,true)? == std.u64.MAX
+    assert (try leb(mut r,32,true)).is_err()
+}
+
+test "validate stack results and lazy register lowering" {
+    let bytes: Vec<u8> = [0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,10,9,1,7,0,32,0,65,1,106,11]
+    let m = decode(bytes.clone())?
+    assert m.funcs[0].body.code.is_empty()
+    let body = translate(m,0,true)?
+    assert body.regs == 3 && body.code.len() == 2
+    let add = body.code[0]
+    assert add.op == 106 && add.a == 1 && add.b == 0 && add.c == NONE && add.imm == 1
+    bytes[29] = 124
+    assert (try decode(move bytes)).is_err()
+}
+
+test "integer and conversion traps are ordinary failures" {
+    assert number(106,0xffffffff,1)? == 0
+    assert number(129,0x8000000000000000,std.u64.MAX)? == 0
+    assert (try number(127,0x8000000000000000,std.u64.MAX)).is_err()
+    assert (try number(110,1,0)).is_err()
+    assert (try number(170,0x7ff8000000000000,0)).is_err()
+    assert number(258,0x7ff8000000000000,0)? == 0
+}
+
+test "JS links callable exports, shares memory, catches traps and keeps references through GC" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let bytes: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0, 1, 25, 5, 96, 1, 127, 1, 127, 96, 2, 126, 126, 1, 126, 96, 2, 127, 127, 0, 96, 0, 2, 127, 125, 96, 0, 0, 2, 11, 1, 3, 101, 110, 118, 3, 105, 110, 99, 0, 0, 3, 8, 7, 0, 1, 0, 2, 3, 4, 0, 4, 4, 1, 112, 0, 1, 5, 4, 1, 1, 1, 2, 6, 6, 1, 127, 1, 65, 5, 11, 7, 69, 10, 6, 109, 101, 109, 111, 114, 121, 2, 0, 5, 116, 97, 98, 108, 101, 1, 0, 1, 103, 3, 0, 3, 97, 100, 100, 0, 1, 3, 109, 117, 108, 0, 2, 4, 108, 111, 97, 100, 0, 3, 4, 115, 97, 118, 101, 0, 4, 5, 109, 117, 108, 116, 105, 0, 5, 4, 116, 114, 97, 112, 0, 6, 3, 115, 117, 109, 0, 7, 9, 7, 1, 0, 65, 0, 11, 1, 1, 10, 80, 7, 9, 0, 32, 0, 35, 0, 106, 16, 0, 11, 7, 0, 32, 0, 32, 1, 126, 11, 7, 0, 32, 0, 40, 2, 0, 11, 9, 0, 32, 0, 32, 1, 54, 2, 0, 11, 9, 0, 65, 9, 67, 0, 0, 192, 63, 11, 3, 0, 0, 11, 28, 1, 1, 127, 3, 64, 32, 0, 32, 1, 106, 33, 1, 32, 0, 65, 1, 107, 34, 0, 65, 0, 74, 13, 0, 11, 32, 1, 11]
+    let bin = rt.bytes_object(move bytes,true)?
+    rt.define_global("bin",bin)
+    let src = """
+        let W=WebAssembly, m=new W.Module(bin);
+        let e=new W.Instance(m,{env:{inc:n=>n+1}}).exports;
+        let old=e.memory.buffer, view=new Uint8Array(old);
+        e.save(1,258); e.g.value=10;
+        let checks=[W.validate(bin),e.add(4),e.table.get(0)(1),e.sum(100),e.mul(-3n,4n),e.multi(),e.load(1),view[2]];
+        let t=new W.Table({element:'externref',initial:1});
+        t.set(0,{id:'kept'});
+        let reject=0;
+        W.instantiate(new Uint8Array(0)).catch(x=>reject=x instanceof W.CompileError)
+        """
+    let _ = rt.eval_script(src,"wasm")?
+    rt.collect()
+    rt.run_jobs()?
+    let v = rt.eval_script("""
+        checks.push(e.memory.grow(1),old.byteLength,e.load(1),t.get(0).id,reject);
+        for(let f of [e.trap,()=>e.load(-1),()=>e.save(131071,42)]){
+            try { f() } catch(err){ checks.push(err instanceof W.RuntimeError) }
+        }
+        checks.join(':')
+        ""","check")?
+    assert rt.to_text(v)? == "true:15:12:5050:-12:9,1.5:258:1:1:0:258:kept:true:true:true:true"
+}
+
+test "packed vector lanes wrap, saturate, narrow and select" {
+    let a = Slot { lo: 0xff80, hi: 0x7f }
+    let b = Slot { lo: 0xffff, hi: 1 }
+    let z = Slot {}
+    assert vector_math(110,a,b,z).lo == 0xfe7f
+    assert vector_math(111,a,b,z).lo == 0xfe80
+    assert vector_math(111,a,b,z).hi == 127
+    assert vector_math(102,a,b,z).lo == 0x7f00000000
+    assert vector_math(82,a,b,Slot { lo: 255 }).lo == 0xff80
+    assert vector_math(164,a,b,z).lo == 0
+}
+
+/// Deterministic mutations start beyond the preamble so most exercise
+/// section, immediate and body checks rather than just magic/version.
+test "decoder and validator mutation corpus" {
+    let seeds: Vec<Vec<u8>> = [
+        [0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,10,9,1,7,0,32,0,65,1,106,11]
+        [0,97,115,109,1,0,0,0,5,4,1,1,1,4,11,8,1,0,65,0,11,2,9,8]
+        [0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,10,13,1,11,0,2,127,65,1,12,0,0,1,11,11]
+        [0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,22,1,20,0,253,12,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,11]
+    ]
+    let state: u32 = 234
+    let bad: u32 = 0
+    for seed in seeds {
+        assert (try decode(seed.clone())).is_ok()
+        for i in 0..seed.len() { let _ = try decode(seed.slice(0,i)) }
+        for i in 0u32..10000 {
+            let input = seed.clone()
+            for _ in 0u32..1+(i%4) {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+                let at = 8u64 + state.to_u64()%(input.len()-8)
+                input[at] ^= (state >> 24).to_u8()
+            }
+            if (try decode(move input)) is .Ok(m) {
+                for j in m.imported..m.funcs.len().to_u32() { let _ = translate(m,j,true)? }
+            } else { bad += 1 }
+        }
+    }
+    assert bad > 20000
+}
+
+test "nearest quiets signaling NaNs" {
+    assert floating(144,0x7fa00000,0) == 0x7fe00000
+    assert floating(158,0xfff4000000000000,0) == 0xfffc000000000000
+}
+
+test "scalar local operands keep their order and never fold across a branch target" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let value = rt.eval_script("""
+        (() => {
+            // Two i32 arguments, one i32 result. Keep the body small enough for one-byte lengths.
+            const fn = (...ops) => {
+                const body = [0,...ops,11];
+                const bytes = new Uint8Array([0,97,115,109,1,0,0,0,
+                    1,7,1,96,2,127,127,1,127, 3,2,1,0, 7,5,1,1,102,0,0,
+                    10,body.length+2,1,body.length,...body]);
+                return new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f;
+            };
+            const sub = fn(32,1,32,0,107);
+            const join = fn(32,0,4,127,65,10,5,32,1,11,65,2,107);
+            const clz = fn(32,1,103);
+            const div = fn(32,0,65,0,109);
+            let trapped = false;
+            try { div(1,0); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }
+            return [sub(7,2),join(1,7),join(0,7),clz(2,1),trapped].join();
+        })()
+        """, "scalar")?
+    assert rt.to_text(value)? == "-5,8,5,31,true"
+}
+
+test "register dispatch yields at the fuel boundary and before a runtime operation" {
+    let code:Vec<Ins> = [
+        Ins { op:65, imm:9 }
+        Ins { op:32, a:1, b:0 }
+        Ins { op:15 }
+    ]
+    let slots:Vec<Slot> = [Slot {},Slot {},Slot {}]
+    let pc:u32 = 0
+    let fuel:u32 = 1
+    run_registers(code,1,mut pc,mut slots,mut fuel)?
+    assert pc == 1 && fuel == 0 && slots[1].lo == 9 && slots[2].lo == 0
+    fuel = 10
+    run_registers(code,1,mut pc,mut slots,mut fuel)?
+    assert pc == 2 && fuel == 9 && slots[2].lo == 9
+    // A register-only loop must still return to the caller for polling.
+    let branch:Vec<Ins> = [Ins { op:12, imm:0 }]
+    pc = 0
+    run_registers(branch,1,mut pc,mut slots,mut fuel)?
+    assert pc == 0 && fuel == 0
+}

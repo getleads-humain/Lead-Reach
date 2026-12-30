@@ -1,0 +1,379 @@
+namespace web
+
+/// Install once per realm, after the JS intrinsics. No prototype except the global's chain is eager.
+pub fn install_bindings(mut rt: js.Runtime, worker: bool) {
+    if !rt.host.bindings.proto.is_empty() { return }
+    rt.web_error_stacks()
+    rt.host.bindings.iterators = Vec.filled(PAIR_ITERS.len(), js.UNDEFINED)
+    rt.host.bindings.proto = Vec.filled(IFACES.len(), js.UNDEFINED)
+    rt.host.bindings.wrapper_shapes = Vec.filled(IFACES.len(), 0)
+    rt.host.bindings.ctor = Vec.filled(IFACES.len(), js.UNDEFINED)
+    if rt.host.bindings.modules.is_empty() {
+        for i in 0u32..MODULES {
+            let m = rt.add_mod(module_fn(i))
+            rt.host.bindings.modules.push(m)
+        }
+    }
+    rt.exotic_mod = js.ExoticMod { f: web.bind.exotic }
+    let mask = if worker { IN_WORKER } else { IN_WINDOW }
+    let g = rt.global()
+    let m = rt.host.bindings.modules[0]
+    let insecure = rt.host.doc.url.starts_with("http:") && !WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc)
+    for i in 1..IFACES.len() {
+        let flags = IFACES[i].flags
+        if flags & mask == 0 || flags & VISIBLE == 0 || insecure && flags & SECURE != 0 { continue }
+        let name = IFACES[i].name
+        if i == CLS_MODEL_CONTEXT && !rt.host.platform.model_context { continue }
+        let key = rt.key(name)
+        // Without names: there are over a thousand of these on every page, gone at the first use.
+        let get = rt.new_native(m, 0x4000 | i.to_u32(), "", 0)
+        let set = rt.new_native(m, 0x8000 | i.to_u32(), "", 1)
+        let _ = rt.ordinary_define(g.ix(), key, js.Desc.accessor(get, set, js.CONFIGURABLE))
+    }
+    // A legacy factory shares its interface prototype. Don't eagerly create that
+    // entire inheritance chain (or expose Window factories inside workers).
+    for i in 0..FACTORIES.len() {
+        let f = FACTORIES[i]
+        if IFACES[f.cls].flags & mask == 0 || worker && f.native == 0 { continue }
+        let key = rt.key(f.name)
+        let get = rt.new_native(m, 0xc000 | i.to_u32(), "", 0)
+        let set = rt.new_native(m, 0xe000 | i.to_u32(), "", 1)
+        let _ = rt.ordinary_define(g.ix(), key, js.Desc.accessor(get, set, js.CONFIGURABLE))
+    }
+    gl_names(mut rt)
+    install_console(mut rt)
+    if !worker {
+        let p = prototype(mut rt, CLS_WINDOW)
+        install_window_names(mut rt, p)
+        rt.change_proto(g.ix(), p.ix())
+        web.bind.members(mut rt, CLS_WINDOW, g, js.UNDEFINED, true)
+    }
+}
+
+/// A script looks at the descriptor of a global that hasn't been made yet: it is made now, and seen as the plain
+/// property it is. Libraries that wrap a class look for its `value`.
+pub fn lazy_global(mut rt: js.Runtime, o: u32, key: js.Key, d: js.Desc) -> Option<js.Desc> fails { js.Throw } {
+    if o != rt.global().ix() || rt.host.bindings.modules.is_empty() || rt.class_of(d.get) != js.CLASS_NATIVE { return .None }
+    let raw = rt.hidden(d.get, 0).bits
+    if raw & 4095 != rt.host.bindings.modules[0].to_u64() || (raw >> 12) & 65535 < 0x4000 { return .None }
+    let _ = rt.call(d.get, js.UNDEFINED, [])?
+    rt.get_own(o, key)?
+}
+
+pub fn prototype(mut rt: js.Runtime, cls: u16) -> js.Value {
+    sync_world(mut rt)
+    let old = rt.host.bindings.proto[cls]
+    if old.is_object() { return old }
+    let parent = IFACES[cls].parent
+    let flags = IFACES[cls].flags
+    let base_proto = if parent != 0 { prototype(mut rt, parent) } else { rt.proto(if flags & ERROR_PROTO != 0 { js.P_ERROR } else { js.P_OBJECT }) }
+    let p = rt.new_object_with(base_proto, js.CLASS_OBJECT, 0)
+    rt.set_tag(p, IFACES[cls].name)
+    let id = IFACES[cls].ctor
+    let c = p
+    if flags & NAMESPACE == 0 {
+        c = rt.new_ctor(rt.host.bindings.modules[id >> 16], id & 65535, IFACES[cls].name, IFACES[cls].ctor_len, p)
+        if parent != 0 { rt.change_proto(c.ix(), rt.host.bindings.ctor[parent].ix()) }
+    }
+    rt.host.bindings.proto[cls] = p
+    rt.host.bindings.ctor[cls] = c
+    let _ = rt.root(c)
+    web.bind.members(mut rt, cls, p, c, false)
+    p
+}
+
+/// `node_class`, remembering what the names of HTML tags mean.
+priv fn wrapper_class(mut h: Host, n: base.NodeId) -> u16 {
+    let e: view dom.Node = h.doc.nodes[n.ix]
+    if !(e.kind is .Element) || !(e.ns is .Html) || e.flags & dom.F_CUSTOM_UNKNOWN != 0 { return node_class(h.doc, n) }
+    let tag = e.name.ix.to_u64()
+    if tag < h.bindings.tags.len() && h.bindings.tags[tag] != 0 { return h.bindings.tags[tag] }
+    let c = node_class(h.doc, n)
+    if tag < 65536 {
+        while h.bindings.tags.len() <= tag { h.bindings.tags.push(0) }
+        h.bindings.tags[tag] = c
+    }
+    c
+}
+
+@inline
+pub fn wrap_node(mut rt: js.Runtime, n: base.NodeId) -> js.Value {
+    sync_world(mut rt)
+    if n.ix < rt.host.bindings.nodes.len() {
+        let o = rt.host.bindings.nodes[n.ix]
+        if o != NO_OBJ { return js.Value.object(o) }
+    }
+    if n.ix >= rt.host.doc.nodes.len() { return js.NULL }
+    let cls = wrapper_class(mut rt.host, n)
+    let made = web.bind.new_wrapper(mut rt, cls, n.ix)
+    let need = n.ix.to_u64() + 1
+    if need > rt.host.bindings.nodes.len() {
+        rt.host.bindings.nodes.reserve(need - rt.host.bindings.nodes.len())
+        while rt.host.bindings.nodes.len() < need { rt.host.bindings.nodes.push(NO_OBJ) }
+    }
+    // Not rooted: `mark_trees` decides how long it lives.
+    rt.host.bindings.nodes[n.ix] = made
+    js.Value.object(made)
+}
+
+pub fn wrap(mut rt: js.Runtime, r: Ref) -> js.Value {
+    if r.cls == 0 || r.cls >= IFACES.len() { return js.NULL }
+    if IFACES[r.cls].flags & NODE != 0 { return wrap_node(mut rt, r.as_node()) }
+    if r.cls == CLS_WINDOW || r.cls == CLS_SERVICE_WORKER_GLOBAL_SCOPE || r.cls == CLS_DEDICATED_WORKER_GLOBAL_SCOPE || r.cls == CLS_SHARED_WORKER_GLOBAL_SCOPE { return rt.global() }
+    if IFACES[r.cls].store == 0 {
+        sync_world(mut rt)
+        return rt.host.bindings.singletons.lookup(r.cls) ?? js.NULL
+    }
+    slot_wrap(mut rt, IFACES[r.cls].store, Handle { ix: r.ix })
+}
+
+@inline
+pub fn unwrap(rt: js.Runtime, v: js.Value) -> Ref {
+    let k = rt.class_of(v)
+    if k == js.CLASS_HOST || k == js.CLASS_HOST_EXOTIC || k == js.CLASS_HOST_ALL {
+        let bits = rt.hidden(v, 0).bits
+        return Ref { cls: (bits >> 32).to_u16() & CLASS_MASK, ix: bits.to_u32() }
+    }
+    if k != js.CLASS_GLOBAL { return NO_REF }
+    let global = rt.host.platform.realm.worker_cls
+    if global != 0 { Ref { cls: global, ix: 0 } } else { WINDOW }
+}
+
+/// GC bridge: trace hidden host state when a host cell is marked, retire it before reuse.
+pub fn trace_binding(mut rt: js.Runtime, o: u32) {
+    let r = unwrap(rt, js.Value.object(o))
+    if r.cls == 0 { return }
+    let m = Trace {}
+    slot_trace(rt.host, IFACES[r.cls].store, r.ix, mut m)
+    hook_target_trace(rt.host, r, mut m)
+    for v in m.work { rt.mark(v) }
+}
+
+pub fn free_binding(mut rt: js.Runtime, o: u32) {
+    let r = unwrap(rt, js.Value.object(o))
+    if r.cls == 0 { return }
+    hook_target_free(mut rt.host, r)
+    slot_free(mut rt.host, IFACES[r.cls].store, r.ix)
+}
+
+/// Was the state behind host object `o` made after `clock` (`std.perf.heap_bytes`)?
+pub fn made_since(rt: js.Runtime, o: u32, clock: u64) -> bool {
+    let r = unwrap(rt, js.Value.object(o))
+    r.cls != 0 && slot_born(rt.host, IFACES[r.cls].store, r.ix) > clock
+}
+
+/// Invoke a callback, including single-operation callback interfaces such as EventListener.
+/// Callable objects take precedence over a property of the same name.
+pub fn invoke_callback(mut rt: js.Runtime, callback: js.Value, receiver: js.Value,
+                       operation: str, args: [js.Value]) -> js.Value fails { js.Throw } {
+    if rt.is_callable(callback) { return rt.call(callback, receiver, args)? }
+    if !callback.is_object() || operation.is_empty() { fail rt.type_error("Not callable") }
+    let method = rt.get_str(callback, operation)?
+    if !rt.is_callable(method) { fail rt.type_error("$operation is not callable") }
+    rt.call(method, callback, args)?
+}
+
+namespace web.bind
+
+priv fn native(mut rt: js.Runtime, id: u32, name: str, len: u32) -> js.Value {
+    if id == 0xffffffff { return js.UNDEFINED }
+    rt.new_native(rt.host.bindings.modules[id >> 16], id & 65535, name, len)
+}
+
+/// LegacyUnforgeable accessors live on every instance but their function
+/// objects are shared across the realm (including Event.isTrusted).
+priv fn accessor_native(mut rt: js.Runtime, id: u32, name: str, len: u32, fixed: bool) -> js.Value {
+    // A read-only property has no setter. Don't build its function name
+    // (or that of a shared accessor we've already installed).
+    if id == 0xffffffff { return js.UNDEFINED }
+    if fixed && rt.host.bindings.unforgeable.lookup(id) is .Some(v) { return v }
+    let label = if len == 0 { "get $name" } else { "set $name" }
+    let f = native(mut rt, id, label, len)
+    if !fixed { return f }
+    let _ = rt.root(f)
+    rt.host.bindings.unforgeable.insert(id, f)
+    f
+}
+
+pub fn members(mut rt: js.Runtime, cls: u16, p: js.Value, c: js.Value, own: bool) {
+    let global = web.IFACES[cls].flags & web.GLOBAL != 0
+    // Indexed getters imply @@iterator even without an explicit iterable<>
+    // declaration (e.g. HTMLCollection). Do not add named Array methods.
+    if !own && web.IFACES[cls].flags & web.INDEXED != 0 {
+        rt.define_flags(p, js.sym.AT_ITERATOR, rt.proto(js.F_ARRAY_VALUES), js.HIDDEN)
+    }
+    let unscopables = js.UNDEFINED
+    let insecure: Option<bool> = .None
+    for i in web.IFACES[cls].from..web.IFACES[cls].to {
+        let d = web.member_at(web.IFACES[cls].area, i)
+        // TouchEvent is constructible on desktop, but the touch-handler
+        // attributes themselves are a capability signal for touch screens.
+        if !rt.host.tools.touch && d.name.starts_with("ontouch") { continue }
+        // Pages ask `'modelContext' in document` and then use it. It is there only for an embedder that takes the tools.
+        if !rt.host.platform.model_context && d.name == "modelContext" { continue }
+        if d.flags & 128 != 0 {
+            if insecure.is_none() {
+                insecure = .Some(rt.host.doc.url.starts_with("http:") && !web.WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc))
+            }
+            if insecure == .Some(true) { continue }
+        }
+        let fixed = d.flags & 2 != 0
+        if d.kind == 2 {
+            let v = if d.flags & 64 != 0 { js.Value.num(-d.get.to_f64()) } else { js.Value.uint(d.get.to_u64()) }
+            let key = rt.key(d.name)
+            if !own { rt.define_flags(c, key, v, js.ENUMERABLE) }
+            if global == own { rt.define_flags(p, key, v, js.ENUMERABLE) }
+            continue
+        }
+        let stat = d.flags & 1 != 0
+        if own != (!stat && (fixed || global)) { continue }
+        let dest = if stat { c } else { p }
+        if d.kind == 3 {
+            for name in ["keys", "values", "entries", "forEach"] {
+                let key = rt.key(name)
+                let f = rt.get(rt.proto(js.P_ARRAY), key) ?? js.UNDEFINED
+                if !f.is_object() && name == "forEach" {
+                    f = native(mut rt, 0x3fffd, name, 1)
+                }
+                if f.is_object() {
+                    rt.define(dest, key, f)
+                    if name == "values" { rt.define_flags(dest, js.sym.AT_ITERATOR, f, js.HIDDEN) }
+                }
+            }
+            continue
+        }
+        let key = rt.key(d.name)
+        if d.flags & 16 != 0 {
+            if !unscopables.is_object() { unscopables = rt.new_object_with(js.NULL, js.CLASS_OBJECT, 0) }
+            rt.define(unscopables, key, js.TRUE)
+        }
+        let flags = if fixed { js.ENUMERABLE } else { js.ENUMERABLE | js.CONFIGURABLE }
+        if d.kind == 1 {
+            let projection = if cls == web.CLS_NODE && !stat && !fixed && d.get != 0xffffffff {
+                getter_projection(d.name)
+            } else if cls == web.CLS_HTML_INPUT_ELEMENT && !stat && !fixed && d.get != 0xffffffff && d.name == "labels" { 11 }
+            else if cls == web.CLS_WINDOW && (d.name == "window" || d.name == "self" || d.name == "frames") { 9 } else { 0 }
+            let get = if projection != 0 {
+                rt.node_getter(rt.host.bindings.modules[d.get >> 16], d.get & 65535, "get ${d.name}", projection)
+            } else { accessor_native(mut rt, d.get, d.name, 0, fixed) }
+            let set = accessor_native(mut rt, d.set, d.name, 1, fixed)
+            let _ = rt.ordinary_define(dest.ix(), key, js.Desc.accessor(get, set, flags))
+        } else {
+            let m_op = if !stat && !fixed && d.get != 0xffffffff { method_projection(cls, d.name) } else { 0 }
+            let f = if m_op != 0 {
+                rt.node_method(rt.host.bindings.modules[d.get >> 16], d.get & 65535, d.name, d.len, m_op)
+            } else { native(mut rt, d.get, d.name, d.len) }
+            if d.get >> 16 == 3 && d.name == "values" && d.flags & 4 != 0 {
+                let keys = rt.key("keys")
+                rt.define(dest, keys, f)
+            }
+            rt.define_flags(dest, key, f, if fixed { flags } else { js.PLAIN })
+            if d.flags & 4 != 0 { rt.define_flags(dest, js.sym.AT_ITERATOR, f, js.HIDDEN) }
+            if d.flags & 8 != 0 { rt.define_flags(dest, js.sym.AT_ASYNC_ITERATOR, f, js.HIDDEN) }
+        }
+    }
+    // Whatever has indexed properties can be iterated, whether or not its IDL says `iterable`.
+    if !own && web.IFACES[cls].flags & web.INDEXED != 0 && rt.find_prop(rt.shape_of(p.ix()), js.sym.AT_ITERATOR) == 0xffffffff {
+        let f = rt.proto(js.F_ARRAY_VALUES)
+        if f.is_object() { rt.define_flags(p, js.sym.AT_ITERATOR, f, js.HIDDEN) }
+    }
+    if unscopables.is_object() { rt.define_flags(p, js.sym.AT_UNSCOPABLES, unscopables, js.CONFIGURABLE) }
+}
+
+pub fn call_ctor(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    if id >= 0xc000 {
+        web.sync_world(mut rt)
+        let f = web.FACTORIES[id & 0x1fff]
+        let v = js.UNDEFINED
+        if id < 0xe000 {
+            let p = web.prototype(mut rt, f.cls)
+            // `webkitURL` is `URL` itself; `Image` is a function of its own.
+            if f.native == 0 { v = rt.host.bindings.ctor[f.cls] } else {
+                v = rt.new_ctor(rt.host.bindings.modules[f.native >> 16], f.native & 65535, f.name, f.len, js.UNDEFINED)
+                rt.define_flags(v, js.sym.PROTOTYPE, p, 0)
+            }
+        } else if argc != 0 { v = rt.stack[base] }
+        rt.define_global(f.name, v)
+        rt.ret = v
+        return true
+    }
+    let cls = (id & 0x3fff).to_u16()
+    if id >= 0x4000 {
+        let v = js.UNDEFINED
+        if id < 0x8000 {
+            let _ = web.prototype(mut rt, cls)
+            v = rt.host.bindings.ctor[cls]
+        } else if argc != 0 { v = rt.stack[base] }
+        rt.define_global(web.IFACES[cls].name, v)
+        rt.ret = v
+        return true
+    }
+    if web.IFACES[cls].flags & web.HTML_CTOR != 0 && rt.new_target.is_object() {
+        let target = rt.new_target
+        if target != rt.host.bindings.ctor[cls] {
+            rt.ret = try {
+                let element = web.hook_html_construct(mut rt, target, cls)?
+                construct_value(mut rt, target, cls, element)?
+            } catch { js.Throw { v } => { return rt.threw(v) } }
+            return true
+        }
+    }
+    let e = illegal_constructor(mut rt, cls)
+    rt.threw(e.v)
+}
+
+pub fn illegal_constructor(mut rt: js.Runtime, cls: u16) -> js.Throw {
+    rt.type_error("Failed to construct '${web.IFACES[cls].name}': Illegal constructor")
+}
+pub fn missing(mut rt: js.Runtime) fails { js.Throw } { fail rt.type_error("Unknown native") }
+
+pub fn new_wrapper(mut rt: js.Runtime, cls: u16, ix: u32) -> u32 {
+    web.sync_world(mut rt)
+    let cached = rt.host.bindings.wrapper_shapes[cls]
+    let ref = js.Value.raw((rt.host.bindings.world.to_u64() << web.WORLD_SHIFT) | (cls.to_u64() << 32) | ix.to_u64())
+    if cached != 0 {
+        let o = rt.new_cell(cached)
+        rt.set_hidden(js.Value.object(o), 0, ref)
+        return o
+    }
+    let p = web.prototype(mut rt, cls)
+    let flags = web.IFACES[cls].flags
+    let kind = if cls == web.CLS_HTML_ALL_COLLECTION { js.CLASS_HOST_ALL } else if flags & (web.INDEXED | web.NAMED) != 0 { js.CLASS_HOST_EXOTIC } else { js.CLASS_HOST }
+    let o = rt.new_object_with(p, kind, 2)
+    rt.set_hidden(o, 0, ref)
+    let k = cls
+    let simple = true
+    while k != 0 {
+        if web.IFACES[k].flags & web.UNFORGEABLE != 0 {
+            simple = false
+            members(mut rt, k, o, js.UNDEFINED, true)
+        }
+        k = web.IFACES[k].parent
+    }
+    if simple { rt.host.bindings.wrapper_shapes[cls] = rt.shape_of(o.ix()) }
+    o.ix()
+}
+
+pub fn need_new(mut rt: js.Runtime, a: js.Args, name: str) fails { js.Throw } {
+    if !rt.new_target.is_object() { fail rt.type_error("Failed to construct '$name': Please use the 'new' operator, this DOM object constructor cannot be called as a function.") }
+}
+pub fn construct_value(mut rt: js.Runtime, target: js.Value, cls: u16, o: js.Value) -> js.Value fails { js.Throw } {
+    if !o.is_object() { fail illegal_constructor(mut rt, cls) }
+    let proto = rt.get(target, js.sym.PROTOTYPE)?
+    if proto.is_object() && !rt.set_proto_of(o.ix(), proto)? { fail rt.type_error("Invalid prototype") }
+    o
+}
+pub fn construct_slot(mut rt: js.Runtime, target: js.Value, cls: u16, h: web.Handle) -> js.Value fails { js.Throw } {
+    if h.is_none() { fail illegal_constructor(mut rt, cls) }
+    // A constructor may have needed its object already.
+    let o = web.slot_object(mut rt, web.IFACES[cls].store, h.ix, cls)
+    construct_value(mut rt, target, cls, o)?
+}
+pub fn construct_node(mut rt: js.Runtime, target: js.Value, cls: u16, n: base.NodeId) -> js.Value fails { js.Throw } {
+    let o = web.wrap_node(mut rt, n)
+    construct_value(mut rt, target, cls, o)?
+}
+pub fn construct_ref(mut rt: js.Runtime, target: js.Value, cls: u16, r: web.Ref) -> js.Value fails { js.Throw } {
+    let o = web.wrap(mut rt, r)
+    construct_value(mut rt, target, cls, o)?
+}

@@ -1,0 +1,68 @@
+namespace layout
+
+// Boxes whose text runs across that of their container.
+
+test "a vertical flex container in horizontal text is as wide as all its lines" {
+    let p = page()
+    p.s.texts[0].writing_mode = .HorizontalTb
+    let turned = p.s.texts[0].clone()
+    turned.writing_mode = .VerticalRl
+    p.s.texts.push(move turned)
+    let tx = (p.s.texts.len() - 1).to_u32()
+    let one = 0.0f32
+    for lines in 1u32..4 {
+        let s = style(.Flex)
+        s.text = tx
+        let root = add(mut p,0,move s)
+        let i = style(.Block)
+        i.text = tx
+        let item = add(mut p,root,move i)
+        for _ in 0..lines {
+            let b = style(.Block)
+            b.text = tx
+            let row = add(mut p,item,move b)
+            let _ = words(mut p,row,"abc")
+        }
+        let t = solve(p)
+        if lines == 1 { one = rect(t,root).w }
+        assert one > 0.0 && rect(t,root).w == one * lines.to_f32()
+    }
+}
+
+test "turned grid items stand on their border edge in a baseline row" {
+    let p = page()
+    p.s.texts[0].writing_mode = .HorizontalTb
+    let turned = p.s.texts[0].clone()
+    turned.writing_mode = .VerticalLr
+    p.s.texts.push(move turned)
+    let tx = (p.s.texts.len() - 1).to_u32()
+    let spec = grid_spec([.Size(px(30.0)),.Size(px(30.0)),.Size(px(30.0))])
+    let g = grid_box(move spec)
+    g.align_items = .Baseline
+    let root = add(mut p,0,move g)
+    let made: Vec<u32> = []
+    for h in [40.0f32,15.0,25.0] {
+        let s = sized(20.0,h)
+        s.text = tx
+        let x = add(mut p,root,move s)
+        let _ = words(mut p,x,"abc")
+        made.push(x)
+    }
+    let t = solve(p)
+    for x in made { assert rect(t,x).y + rect(t,x).h == 40.0 }
+}
+
+test "rows of a vertical grid start at the bottom when its text runs from right to left" {
+    let p = page()
+    p.s.texts[0].writing_mode = .VerticalLr
+    p.s.texts[0].direction = .Rtl
+    let g = grid_box(grid_spec([.Size(px(30.0))]))
+    g.width = px(100.0)
+    g.height = px(75.0)
+    let root = add(mut p,0,move g)
+    let s = sized(20.0,30.0)
+    s.align_self = .Start
+    let a = add(mut p,root,move s)
+    let t = solve(p)
+    assert rect(t,a).y + rect(t,a).h == 75.0
+}

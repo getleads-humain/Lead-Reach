@@ -1,0 +1,310 @@
+namespace css
+
+@derive(Copy)
+priv struct Units {
+    zero: f32 = -1.0
+    ex: f32 = -1.0
+    cap: f32 = -1.0
+    root_zero: f32 = -1.0
+    root_ex: f32 = -1.0
+    root_cap: f32 = -1.0
+    media: Media
+    em: f64 = 16.0
+    rem: f64 = 16.0
+    lh: f64 = 19.2
+    rlh: f64 = 19.2
+    vertical: bool = false
+    mono: bool = false
+    percent: f64 = -1.0
+}
+priv fn convert_unit(x: f64, unit: Unit, u: Units) -> (f64, Unit) {
+    if unit is .Pct && u.percent >= 0.0 { return (x * u.percent / 100.0, Unit.Px) }
+    if canonical(x, unit) is .Some(pair) { return pair }
+    let w = u.media.width.to_f64() / 100.0
+    let h = u.media.height.to_f64() / 100.0
+    let cw = if u.media.container_width > 0.0 { u.media.container_width.to_f64() / 100.0 } else { w }
+    let ch = if u.media.container_height > 0.0 { u.media.container_height.to_f64() / 100.0 } else { h }
+    let scale = match unit {
+        .Em | .Ic => u.em
+        .Rem | .Ric => u.rem
+        .Ex => if u.ex >= 0.0 { u.ex.to_f64() } else { u.em * 0.5 }
+        .Ch => if u.zero >= 0.0 { u.zero.to_f64() } else { u.em * (if u.mono { 0.6 } else { 0.5 }) }
+        .Rex => if u.root_ex >= 0.0 { u.root_ex.to_f64() } else { u.rem * 0.5 }
+        .Rch => if u.root_zero >= 0.0 { u.root_zero.to_f64() } else { u.rem * 0.5 }
+        .Cap => if u.cap >= 0.0 { u.cap.to_f64() } else { u.em * 0.7 }
+        .Rcap => if u.root_cap >= 0.0 { u.root_cap.to_f64() } else { u.rem * 0.7 }
+        .Lh => u.lh
+        .Rlh => u.rlh
+        .Vw | .Svw | .Lvw | .Dvw => w
+        .Vh | .Svh | .Lvh | .Dvh => h
+        .Vi | .Svi | .Lvi | .Dvi => if u.vertical { h } else { w }
+        .Vb | .Svb | .Lvb | .Dvb => if u.vertical { w } else { h }
+        .Vmin | .Svmin | .Lvmin | .Dvmin => std.num.min(w, h)
+        .Vmax | .Svmax | .Lvmax | .Dvmax => std.num.max(w, h)
+        .Cqw => cw
+        .Cqh => ch
+        .Cqi => if u.vertical { ch } else { cw }
+        .Cqb => if u.vertical { cw } else { ch }
+        .Cqmin => std.num.min(cw, ch)
+        .Cqmax => std.num.max(cw, ch)
+        _ => return (x, unit)
+    }
+    (x * scale, Unit.Px)
+}
+priv fn convert_calc(c: Calc, ctx: Units) -> Calc {
+    match c {
+        .Dim { v, u } => {
+            let p = convert_unit(v, u, ctx)
+            .Dim { v: p.0, u: p.1 }
+        }
+        .Sum(xs) => .Sum([convert_calc(x, ctx) for x in xs])
+        .Prod(xs) => .Prod([convert_calc(x, ctx) for x in xs])
+        .Inv(x) => .Inv(convert_calc(x, ctx))
+        .Fn { name, args } => .Fn { name, args: [convert_calc(x, ctx) for x in args] }
+        _ => c.clone()
+    }
+}
+priv fn normalized(v: Val, ctx: Units) -> Val {
+    match v {
+        .Kw(k) => if (k > 0 && k <= N_COLORS) || k == kw.TRANSPARENT { color_kw(k) ?? v.clone() } else { Val.Kw(k) }
+        .Dim { v: x, u } => {
+            let p = convert_unit(x, u, ctx)
+            .Dim { v: p.0, u: p.1 }
+        }
+        .Calc(c) => {
+            let f = simplify(convert_calc(c, ctx))
+            if f is .Dim { v: x, u } { return Val.Dim { v: x, u } }
+            if f is .Num(x) { return Val.Num(x) }
+            .Calc(move f)
+        }
+        .Seq(xs) => .Seq([normalized(x, ctx) for x in xs])
+        .Commas(xs) => .Commas([normalized(x, ctx) for x in xs])
+        // Color functions retain Calc channel nodes until currentColor,
+        // scheme and font/container-relative calculations can be resolved.
+        .Fn { .. } if color_value(v) => normalized_channels(v,ctx)
+        .Fn { name, args } => .Fn { name, args: [normalized(x, ctx) for x in args] }
+        _ => v.clone()
+    }
+}
+priv fn bounded(x: f64) -> f32 {
+    if !(x == x) { return 0.0 }
+    std.num.clamp(x, -1000000000.0, 1000000000.0).to_f32()
+}
+/// Stacking and flex order are signed integers, not geometry. Converting
+/// through bounded f32 loses both high values and adjacent integer levels.
+priv fn signed_order(x:f64) -> i32 {
+    if x.is_nan() { return 0 }
+    std.num.clamp(std.f64.floor(x+0.5),-2147483648.0,2147483647.0).to_i32()
+}
+priv fn scalar(v: Val) -> f32 {
+    match v {
+        .Num(x) => bounded(x)
+        .Dim { v: x, u: .Pct } => bounded(x / 100.0)
+        .Dim { v: x, .. } => bounded(x)
+        .Kw(kw.THIN) => 1.0
+        .Kw(kw.MEDIUM) => 3.0
+        .Kw(kw.THICK) => 5.0
+        _ => 0.0
+    }
+}
+priv fn key(v: Val) -> u16 {
+    if v is .Kw(k) { return k }
+    if v is .Seq(xs) && !xs.is_empty() { return key(xs[0]) }
+    0
+}
+priv fn pick(v: Val, i: u64) -> view Val {
+    if v is .Seq(xs) && i < xs.len() { return xs[i] }
+    v
+}
+/// The two lengths of a `transform-origin` or `perspective-origin`. A third stands beside the pair.
+pub fn origin_of(mut st: Styles, v: Val) -> (Len, Len) {
+    let pair = if v is .Seq(xs) && !xs.is_empty() && xs[0] is .Seq(_) { xs[0].clone() } else { v.clone() }
+    (length(mut st, pick(pair, 0)), length(mut st, pick(pair, 1)))
+}
+/// Equal expressions share a number: every frame of an animation asks for the same ones again.
+priv fn expr(mut st: Styles, move e: LenExpr) -> u32 {
+    let p = Print {}
+    press_expr(mut p, e)
+    let key = (p.a, p.b)
+    if st.expr_ids.lookup(key) is .Some(ids) {
+        for i in ids { if st.exprs[i] == e { return i } }
+    }
+    let i = st.exprs.len().to_u32()
+    let ids = st.expr_ids.remove(key) ?? []
+    ids.push(i)
+    st.expr_ids.insert(key, move ids)
+    st.exprs.push(move e)
+    i
+}
+priv fn press_ids(mut p: Print, kind: u64, ids: [u32]) {
+    press(mut p, kind)
+    press(mut p, ids.len())
+    for i in ids { press(mut p, i.to_u64()) }
+}
+priv fn press_expr(mut p: Print, e: LenExpr) {
+    match e {
+        .Leaf(.Px(v)) => { press(mut p, 1); press(mut p, std.f32.to_bits(v).to_u64()) }
+        .Leaf(.Pct(v)) => { press(mut p, 2); press(mut p, std.f32.to_bits(v).to_u64()) }
+        .Leaf(.Calc { px, pct }) => { press(mut p, 3); press(mut p, std.f32.to_bits(px).to_u64() << 32 | std.f32.to_bits(pct).to_u64()) }
+        .Leaf(.Expr(i)) => press_ids(mut p, 4, [i])
+        .Add(a, b) => press_ids(mut p, 5, [a, b])
+        .Mul(a, k) => press_ids(mut p, 6, [a, std.f32.to_bits(k)])
+        .Min(xs) => press_ids(mut p, 7, xs)
+        .Max(xs) => press_ids(mut p, 8, xs)
+        .Sum(xs) => press_ids(mut p, 9, xs)
+        .Clamp { lo, val, hi } => press_ids(mut p, 10, [lo, val, hi])
+        .Math { name, method, args } => { press(mut p, name.to_u64() << 16 | method.to_u64()); press_ids(mut p, 11, args) }
+        .Sized { basis, formula } => {
+            let text = "$basis "
+            push_calc(mut text, formula, false)
+            press(mut p, 12)
+            press_text(mut p, text)
+        }
+    }
+}
+priv fn leaf(mut st: Styles, l: Len) -> u32 {
+    if l is .Expr(i) { return i }
+    expr(mut st, LenExpr.Leaf(l))
+}
+priv fn linear(px: f32, pct: f32) -> Len {
+    if pct == 0.0 { .Px(px) } else if px == 0.0 { .Pct(pct) } else { .Calc { px, pct } }
+}
+priv fn calc_len(mut st: Styles, c: Calc) -> Len {
+    match c {
+        .Dim { v, u: .Pct } => .Pct(bounded(v))
+        .Dim { v, .. } | .Num(v) => .Px(bounded(v))
+        .Sum(xs) => {
+            let a: f32 = 0.0
+            let b: f32 = 0.0
+            let acc: Vec<u32> = []
+            let percent = false
+            for x in xs {
+                match calc_len(mut st, x) {
+                    .Px(v) => a += v
+                    .Pct(v) => { b += v; percent = true }
+                    .Calc { px, pct } => { a += px; b += pct }
+                    .Expr(i) => acc.push(i)
+                }
+            }
+            // A zero percent term still depends on the containing block.
+            let l = if percent && b == 0.0 { Len.Calc { px: a, pct: b } } else { linear(a, b) }
+            if !acc.is_empty() {
+                acc.push(leaf(mut st, l))
+                return Len.Expr(expr(mut st, LenExpr.Sum(move acc)))
+            }
+            l
+        }
+        .Prod(xs) => {
+            let factor: f32 = 1.0
+            let l = Len.Px(1.0)
+            for x in xs {
+                if x is .Num(v) { factor *= bounded(v) } else { l = calc_len(mut st, x) }
+            }
+            let i = leaf(mut st, l)
+            .Expr(expr(mut st, LenExpr.Mul(i, factor)))
+        }
+        .Fn { name, args } => {
+            let ids: Vec<u32> = []
+            let method = kw.NEAREST
+            for x in args {
+                if name == kw.ROUND && x is .Kw(k) { method = k; continue }
+                if name == kw.CLAMP && x is .Kw(kw.NONE) {
+                    let extreme: f32 = if ids.is_empty() { -1.0e30 } else { 1.0e30 }
+                    ids.push(leaf(mut st, Len.Px(extreme)))
+                    continue
+                }
+                let l = calc_len(mut st, x)
+                ids.push(leaf(mut st, l))
+            }
+            if ids.is_empty() { return Len.Px(0.0) }
+            if name == kw.CLAMP && ids.len() == 3 { return Len.Expr(expr(mut st, LenExpr.Clamp { lo: ids[0], val: ids[1], hi: ids[2] })) }
+            if name == kw.MAX { return Len.Expr(expr(mut st, LenExpr.Max(move ids))) }
+            if name == kw.MIN { return Len.Expr(expr(mut st, LenExpr.Min(move ids))) }
+            .Expr(expr(mut st, LenExpr.Math { name, method, args: move ids }))
+        }
+        _ => .Px(0.0)
+    }
+}
+priv fn length(mut st: Styles, v: Val) -> Len {
+    match v {
+        .Dim { v: x, u: .Pct } => .Pct(bounded(x))
+        .Calc(c) => calc_len(mut st, c)
+        .Kw(kw.CENTER) => .Pct(50.0)
+        .Kw(kw.RIGHT) | .Kw(kw.BOTTOM) => .Pct(100.0)
+        .Kw(kw.LEFT) | .Kw(kw.TOP) => .Pct(0.0)
+        _ => .Px(scalar(v))
+    }
+}
+priv fn auto_len(mut st: Styles, v: Val) -> LenAuto {
+    if key(v) == kw.AUTO { .Auto } else { .Len(length(mut st, v)) }
+}
+priv fn dimension(mut st: Styles, v: Val) -> Dim {
+    if v is .Fn { name: kw.CALC_SIZE, args } { return size_dimension(mut st,args) }
+    if v is .Fn { name: kw.FIT_CONTENT, args } && !args.is_empty() { return Dim.FitContentLen(length(mut st, args[0])) }
+    match key(v) {
+        kw.AUTO | kw.NORMAL => .Auto
+        kw.NONE => .None
+        kw.CONTENT => .Content
+        kw.STRETCH | kw.WEBKIT_FILL_AVAILABLE => .Stretch
+        kw.MIN_CONTENT | kw.WEBKIT_MIN_CONTENT => .MinContent
+        kw.MAX_CONTENT | kw.WEBKIT_MAX_CONTENT => .MaxContent
+        kw.FIT_CONTENT | kw.WEBKIT_FIT_CONTENT => .FitContent
+        _ => .Len(length(mut st, v))
+    }
+}
+
+/// These physical longhands accept only nonnegative lengths and percentages.
+/// The grammar rejects negative literals, but calculations have to wait until
+/// after unit conversion. In particular, do not clamp terms of a mixed calc.
+priv fn nonnegative_dimensions(p: u16) -> bool {
+    if p >= prop.WIDTH && p <= prop.MAX_HEIGHT || p >= prop.PADDING_TOP && p <= prop.PADDING_LEFT ||
+        p >= prop.BORDER_TOP_WIDTH && p <= prop.BORDER_LEFT_WIDTH ||
+        p >= prop.BORDER_TOP_LEFT_RADIUS && p <= prop.BORDER_BOTTOM_LEFT_RADIUS ||
+        p >= prop.SCROLL_PADDING_BOTTOM && p <= prop.SCROLL_PADDING_TOP { return true }
+    match p {
+        prop.BACKGROUND_SIZE | prop.MASK_SIZE | prop.FLEX_BASIS | prop.COLUMN_WIDTH | prop.COLUMN_GAP | prop.ROW_GAP => true
+        prop.GRID_TEMPLATE_COLUMNS | prop.GRID_TEMPLATE_ROWS | prop.GRID_AUTO_COLUMNS | prop.GRID_AUTO_ROWS => true
+        prop.BORDER_IMAGE_WIDTH | prop.BORDER_IMAGE_OUTSET | prop.OUTLINE_WIDTH | prop.COLUMN_RULE_WIDTH | prop.ROW_RULE_WIDTH => true
+        prop.WEBKIT_BORDER_HORIZONTAL_SPACING | prop.WEBKIT_BORDER_VERTICAL_SPACING => true
+        prop.LINE_HEIGHT | prop.TAB_SIZE | prop.FONT_STRETCH | prop.SHAPE_MARGIN | prop.PERSPECTIVE => true
+        _ => false
+    }
+}
+
+priv fn clamp_components(move xs: Vec<Val>) -> Vec<Val> {
+    for x in mut xs { x = clamp_dimensions(std.mem.replace(mut x, Val.Comma)) }
+    xs
+}
+
+priv fn clamp_dimensions(move v: Val) -> Val {
+    match move v {
+        .Dim { v: n, u } if n < 0.0 => Val.Dim { v: 0.0, u }
+        .Seq(xs) => .Seq(clamp_components(move xs))
+        .Commas(xs) => .Commas(clamp_components(move xs))
+        .Fn { name, args } if name is kw.MINMAX | kw.REPEAT | kw.FIT_CONTENT => {
+            .Fn { name, args: clamp_components(move args) }
+        }
+        other => move other
+    }
+}
+
+priv fn computed_range(p: u16, move v: Val) -> Val {
+    if v is .Num(x) {
+        if p is prop.ORDER | prop.Z_INDEX | prop.COLUMN_COUNT | prop.WEBKIT_LINE_CLAMP | prop.ORPHANS | prop.WIDOWS {
+            let r = std.f64.floor(x + 0.5)
+            if p is prop.ORDER | prop.Z_INDEX { return Val.Num(r) }
+            return Val.Num(std.f64.max(1.0, r))
+        }
+        if p is prop.TAB_SIZE | prop.FLEX_GROW | prop.FLEX_SHRINK | prop.LINE_HEIGHT { return Val.Num(std.f64.max(0.0, x)) }
+    }
+    if nonnegative_dimensions(p) { return clamp_dimensions(move v) }
+    v
+}
+
+/// Resolve a parsed standalone value such as a Canvas font or filter, without
+/// synthesizing declarations in the document or modifying the computed tree.
+pub fn canvas_value(v: Val, media: Media, em: f32, rem: f32, font_size: bool) -> Val {
+    let n = normalized(v, Units { media, em:em.to_f64(), rem:rem.to_f64(), percent:if font_size { em.to_f64() } else { -1.0 } })
+    if font_size { return .Dim { v:font_px(n,em).to_f64(), u:.Px } }
+    n
+}

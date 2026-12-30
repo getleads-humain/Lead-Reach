@@ -1,0 +1,117 @@
+/// `fontcheck measure CASES`: one line per case, `families;size;weight;style;stretch;text` with
+/// tabs between, answered with width, ascent, descent, line gap and the faces used.
+/// tools/fonts/compare.mjs feeds it and compares with Chrome.
+namespace fontcheck
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.is_empty() {
+        std.sys.Stdio.eprintln("usage: fontcheck measure FILE, fontcheck faces FILE, fontcheck positions FONT FILE or fontcheck bench")
+        return 2
+    }
+    try { run(a)? } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("can't read $path")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("not UTF-8")
+            1
+        }
+    }
+}
+
+priv fn run(a: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    if a[0] == "positions" && a.len() == 3 { return positions(a[1],a[2])? }
+    let db = fonts.FontDb.new()
+    let paths: Vec<str> = []
+    if std.sys.Env.var("FONTDIR") is .Some(dir) { walk(dir, mut paths)? }
+    else if std.os.target() is .MacOs {
+        let home = std.sys.Env.var("HOME") ?? ""
+        for dir in ["/System/Library/Fonts", "/Library/Fonts", "$home/Library/Fonts"] {
+            if std.sys.Fs.exists(dir) ?? false { walk(dir, mut paths)? }
+        }
+    } else { walk("/usr/share/fonts", mut paths)? }
+    paths.sort()
+    let t0 = std.perf.now_ns()
+    for p in paths { db.index_file(p, 0, 0, std.sys.Fs.read(p)?) }
+    std.sys.Stdio.eprintln("${paths.len()} files indexed in ${(std.perf.now_ns() - t0) / 1000} us")
+    if a[0] == "bench" { bench(mut db)? }
+    if (a[0] == "measure" || a[0] == "faces") && a.len() > 1 {
+        let out = std.bytes.Bytes.new()
+        let text = std.sys.Fs.read_text(a[1])?
+        for line in text.split("\n") { if !line.is_empty() { measure(mut db, line, a[0] == "faces", mut out)? } }
+        std.sys.Stdio.write_out(out)?
+    }
+    0
+}
+
+priv fn load(mut db: fonts.FontDb) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let any = false
+    for p in db.missing() {
+        db.add_file(p, std.sys.Fs.read(p)?)
+        any = true
+    }
+    any
+}
+
+priv fn number(s: str) -> f32 { (std.num.parse_f64(s) ?? 0.0).to_f32() }
+
+priv fn measure(mut db: fonts.FontDb, line: str, faces: bool, mut out: std.bytes.Bytes) needs { std.sys.Host } fails { std.sys.IoError } {
+    let f = line.split("\t")
+    if f.len() < 6 { return }
+    let q = fonts.Query {
+        families: f[0].split(",")
+        weight: number(f[2]).to_u16()
+        slant: if f[3] == "italic" { .Italic } else if f[3] == "oblique" { .Oblique } else { .Normal }
+        stretch: number(f[4])
+    }
+    if faces {
+        for c in f[5].chars() {
+            let id = db.select(q, c)
+            out.push_str("${db.info(id).postscript}\t${db.has_glyph(id, c)}\n")
+        }
+        return
+    }
+    let size = number(f[1])
+    let face = db.select(q, ' ')
+    let _ = db.metrics(face, size)
+    let _ = load(mut db)?
+    let m = db.metrics(face, size)
+    let r = db.shape(f[5], face, fonts.ShapeOptions { size })
+    out.push_str("${r.width}\t${m.ascent}\t${m.descent}\t${m.line_gap}\t${db.info(face).postscript}\n")
+}
+
+priv fn walk(dir: str, mut out: Vec<str>) needs { std.sys.Host } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let p = std.path.join(dir, e.name)
+        if e.kind == .Dir { walk(p, mut out)? } else {
+            let l = fonts.fold_name(p)
+            if l.ends_with(".ttf") || l.ends_with(".otf") || l.ends_with(".ttc") || l.ends_with(".otc") || l.ends_with(".dfont") { out.push(p.clone()) }
+        }
+    }
+}
+
+priv fn bench(mut db: fonts.FontDb) needs { std.sys.Host } fails { std.sys.IoError } {
+    let text = "The quick brown fox jumps over the lazy dog. AVATAR, Toffee! 0123456789. "
+    for family in ["Arial", "monospace", "system-ui"] {
+        let f = db.select(fonts.Query { families: [family.clone()] }, ' ')
+        let o = fonts.ShapeOptions { size: 16.0 }
+        let _ = db.metrics(f, 16.0)
+        let _ = load(mut db)?
+        let _ = db.shape(text, f, o)
+        for cached in [false, true] {
+            let sum: u64 = 0
+            let n: u64 = 100000
+            let start = std.perf.now_ns()
+            for i in 0..n {
+                // Cycle through more sizes than fit in the short-run cache.
+                let size: f32 = if cached { 16.0 } else { 10.0 + (i % 64).to_f32() * 0.25 }
+                let r = db.shape(text, f, fonts.ShapeOptions { size })
+                sum += r.width.to_u64() + r.glyphs[i % r.glyphs.len()].id.to_u64()
+            }
+            let elapsed = std.perf.now_ns() - start
+            std.sys.Stdio.eprintln("$family (cache hits: $cached): ${n * text.len() * 1000 / elapsed} Mchar/s ($elapsed ns, checksum $sum)")
+        }
+    }
+}

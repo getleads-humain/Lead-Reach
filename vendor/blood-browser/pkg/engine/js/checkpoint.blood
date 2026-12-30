@@ -1,0 +1,144 @@
+namespace js
+
+/// At a page task boundary the heap contains only indices. Copy the arenas
+/// and root table together, including the four fields kept back by lend_host.
+/// The connected Host, external channels and the page's peer heaps stay out.
+/// Observation-local response_cells and response_epoch expire at the boundary.
+pub fn copy_checkpoint(move source: Runtime, move h: web.Host, mut originals: Vec<Runtime>, mut copies: Vec<Runtime>) {
+    h.bindings = source.host.bindings.clone()
+    h.slots = source.host.slots.clone()
+    h.dom = source.host.dom.clone()
+    h.events = source.host.events.clone()
+    let rt = uninitialized(move h)
+    rt.wasm = source.wasm.clone()
+    rt.ret = source.ret
+    rt.exc = source.exc
+    rt.new_target = source.new_target
+    rt.desc = source.desc
+    rt.keys = source.keys.clone()
+    rt.stack = source.stack.clone()
+    rt.top = source.top
+    rt.base = source.base
+    rt.pc = source.pc
+    rt.frames = source.frames.clone()
+    rt.code = source.code.clone()
+    // Plans are pure descriptions. Never copy a native slot into a new heap.
+    rt.kernels = source.kernels.clone()
+    clear_kernel_slots(mut rt)
+    // Keep an independent mailbox buffer to match the copied heap charge.
+    // These are scratch words, not roots. Never retain old lane data.
+    rt.packet = source.packet.clone()
+    for i in 0..rt.packet.len() { rt.packet[i] = 0 }
+    rt.call_positions = source.call_positions.clone()
+    rt.sites = source.sites.clone()
+    rt.handlers = source.handlers.clone()
+    rt.consts = source.consts.clone()
+    rt.funcs = source.funcs.clone()
+    // Precise coverage hit epochs are runtime state, not session state. Copy
+    // them so a checkpoint restore preserves interval observations; a session's
+    // precise_since remains in CDP and still selects the correct epoch.
+    rt.coverage_hits = source.coverage_hits.clone()
+    rt.units = source.units.clone()
+    rt.sync_hook = source.sync_hook.clone()
+    rt.module_loader = source.module_loader.clone()
+    rt.modules = source.modules.clone()
+    rt.scope_infos = source.scope_infos.clone()
+    rt.epoch = source.epoch
+    rt.absent = source.absent
+    rt.depth = source.depth
+    rt.recursion_guard = source.recursion_guard
+    rt.native_limit = source.native_limit
+    rt.max_depth = source.max_depth
+    rt.nesting = source.nesting
+    rt.origin_row = source.origin_row
+    rt.origin_column = source.origin_column
+    rt.max_stack = source.max_stack
+    rt.fuel = source.fuel
+    rt.deadline_ns = source.deadline_ns
+    rt.terminated = source.terminated
+    rt.mods = source.mods.clone()
+    rt.core_mods = source.core_mods
+    rt.quick = source.quick.clone()
+    rt.mod_next = source.mod_next
+    rt.regexp_cache = source.regexp_cache.clone()
+    rt.realm = source.realm
+    rt.worlds = source.worlds
+    rt.intrinsics = source.intrinsics.clone()
+    rt.realms = source.realms.clone()
+    rt.heap = source.heap.clone()
+    rt.bump = source.bump
+    rt.bump_end = source.bump_end
+    rt.entry = source.entry.clone()
+    rt.young = source.young.clone()
+    rt.handed = source.handed
+    rt.sifted_from = source.sifted_from
+    rt.sifted_to = source.sifted_to
+    rt.free_lists = source.free_lists.clone()
+    rt.runs = source.runs.clone()
+    rt.max_run = source.max_run
+    rt.latin = source.latin.clone()
+    rt.wide = source.wide.clone()
+    rt.buffers = source.buffers.clone()
+    rt.free_buffers = source.free_buffers.clone()
+    rt.buffer_bytes = source.buffer_bytes
+    rt.atoms = source.atoms.clone()
+    rt.atom_count = source.atom_count
+    rt.shapes = source.shapes.clone()
+    rt.tables = source.tables.clone()
+    rt.transitions = source.transitions.clone()
+    rt.transition_count = source.transition_count
+    rt.index_protos = source.index_protos
+    rt.scratch = source.scratch.clone()
+    rt.no_gc = source.no_gc
+    rt.open = source.open
+    rt.weighed = source.weighed
+    rt.unweighed = source.unweighed
+    rt.gc_size = source.gc_size
+    rt.over = source.over
+    rt.trimmed_pressure = source.trimmed_pressure
+    rt.asked = source.asked
+    rt.read_heap = source.read_heap
+    rt.read_rss = source.read_rss
+    rt.gc_stress = source.gc_stress
+    rt.gc_due = source.gc_due
+    rt.full_due = source.full_due
+    rt.debt = source.debt
+    rt.gc_at = source.gc_at
+    rt.gc_min = source.gc_min
+    rt.metadata_bytes = source.metadata_bytes
+    rt.shed_at = source.shed_at
+    rt.live_bytes = source.live_bytes
+    rt.heap_limit = source.heap_limit
+    rt.out_of_memory = source.out_of_memory
+    rt.gc_count = source.gc_count
+    rt.gc_ns = source.gc_ns
+    rt.marks = source.marks.clone()
+    rt.weak = source.weak.clone()
+    rt.kept = source.kept.clone()
+    rt.live_chars = source.live_chars.clone()
+    rt.live_wide = source.live_wide.clone()
+    rt.roots = source.roots.clone()
+    rt.serial = source.serial
+    rt.free_roots = source.free_roots.clone()
+    rt.jobs = source.jobs.clone()
+    rt.promise_mod = source.promise_mod
+    rt.private_slots = source.private_slots.clone()
+    rt.class_mod = source.class_mod
+    rt.next_job = source.next_job
+    rt.count_jobs = source.count_jobs
+    rt.job_then = source.job_then
+    rt.job_assimilate = source.job_assimilate
+    rt.job_call = source.job_call
+    rt.unhandled = source.unhandled.clone()
+    rt.exotic_mod = source.exotic_mod.clone()
+    rt.symbol_registry = source.symbol_registry.clone()
+    rt.joining = source.joining.clone()
+    rt.made = source.made
+    rt.thrown = source.thrown
+    rt.thrown_at = source.thrown_at.clone()
+    rt.made_at = source.made_at
+    rt.random = source.random
+    rt.date_zone = source.date_zone.clone()
+    originals.push_linear(move source)
+    copies.push_linear(move rt)
+}

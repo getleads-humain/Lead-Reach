@@ -11,6 +11,8 @@
 - [The 8 Pipeline Agents](#the-8-pipeline-agents)
 - [The 15-Agent AI Workforce](#the-15-agent-ai-workforce)
 - [Email Ops: Agentic Email System](#email-ops-agentic-email-system)
+- [Agent Comms: SMS & Voice (AgenticMail)](#agent-comms-sms--voice-agenticmail)
+- [Platform Superpowers: Blood Browser & Agent Deck](#platform-superpowers-blood-browser--agent-deck)
 - [Knowledge Base Admin & Auto-Pilot Curation](#knowledge-base-admin--auto-pilot-curation)
 - [17+ Internet Channels](#17-internet-channels)
 - [Platform Architecture](#platform-architecture)
@@ -189,6 +191,17 @@ The platform vendors and integrates [AgenticMail](https://github.com/agenticmail
 - **The Comms Ops Console (`/comms-ops`)** — founder-only (same session guard as Email Ops): capability status, one-click per-agent account provisioning, SMS composer + feed, voice dialer + mission feed with transcripts, and the call-skill library browser. Reachable from the landing hero and the Email Ops header.
 - **Agent-native tools** — `agenticmail_send_sms`, `agenticmail_start_voice_call`, `agenticmail_call_skills`, `agenticmail_check_inbox`, `agenticmail_call_status` are registered for the workforce at boot; every send/dial is audit-logged. Env-gated: with `AGENTICMAIL_*` unset the whole layer degrades cleanly to "not configured".
 - **Compliance-first** — SMS/calls only to opted-in prospects; the call-skill library's disclaimer (no mass cold-calling without per-prospect authorization) is enforced policy, documented in the SMS & Voice playbook and the DevOps KB.
+
+---
+
+## Platform Superpowers: Blood Browser & Agent Deck
+
+Two upstream agent tools are vendored into the codebase (`vendor/blood-browser`, `vendor/agent-deck` — both MIT, provenance in each directory) so the platform, its user-serving agents, and the agents that build the platform all benefit:
+
+- **[Blood Browser](https://github.com/context-dot-dev/blood-browser)** — a headless browser written from scratch in Blood: HTML, Markdown, screenshots, PDFs, link extraction, plus Playwright/Puppeteer (CDP), Selenium (WebDriver) and MCP in one 26 MB file, **no Chromium inside**. Wired into `webRead()` (`src/lib/agent-reach-bridge.ts` → `src/lib/blood-browser.ts`) as the JS-rendered fallback between direct fetch and Jina — client-rendered SPA pages that used to come back empty now return real content for every research, crawl and verification pipeline. browser-service (port 5330) exposes `POST /blood` as a fast no-Chromium render path beside the Puppeteer pool. Runbook: `docs/blood-browser-integration.md`; CLI wrapper: `scripts/blood`.
+- **[Agent Deck](https://github.com/asheshgoplani/agent-deck)** — terminal session manager for AI coding agents: Claude Code, Codex, Gemini CLI, OpenCode or plain shells side by side in tmux sessions, one TUI/CLI/web UI, with agent-to-agent work handoff (`session send`, `session handoff`, `session output`, `session wait`). `scripts/deck-setup.sh` boots the `leadreach` fleet profile; `scripts/agent-deck` wraps the binary (with a vendored static tmux for root-less hosts). Runbook: `docs/agent-deck-integration.md`.
+
+One-time setup on any checkout: `scripts/install-superpowers.sh` (downloads release binaries to `vendor/local/bin`, gitignored).
 
 ---
 

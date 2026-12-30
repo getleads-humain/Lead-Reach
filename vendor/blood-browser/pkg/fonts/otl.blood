@@ -1,0 +1,483 @@
+/// What GSUB and GPOS share: the glyph buffer, coverage, classes, lookup flags and matching.
+///
+/// The rules for skipping, ligature components and nested lookups follow HarfBuzz, whose results
+/// Chrome shows. Substitution works in place: a glyph that a ligature swallowed is only marked
+/// as gone, and the buffer is packed after each lookup.
+namespace fonts
+
+priv const G_BASE: u32 = 2
+priv const G_LIG: u32 = 4
+priv const G_MARK: u32 = 8
+priv const G_SUBST: u32 = 0x10
+priv const G_LIGATED: u32 = 0x20
+priv const G_MULTI: u32 = 0x40
+/// Swallowed by a ligature or deleted.
+priv const G_GONE: u32 = 0x80
+
+/// One glyph while it is being shaped.
+@derive(Copy)
+priv struct Item {
+    id: u32
+    cluster: u32
+    /// The character it began as.
+    ch: u32
+    /// Which features apply.
+    mask: u32
+    /// `G_*`, with the mark attachment class in bits 8-15.
+    props: u32
+    /// `char_props` of `ch`.
+    word: u32
+    /// Ligature the glyph is, or is attached to; 0 for none.
+    lig: u32
+    /// For a ligature the number of components; for a mark the component it sits on, from 1.
+    comp: u32
+    lig_base: bool
+    syll: u32
+    /// Script-specific category and position.
+    cat: u32
+    place: u32
+}
+
+@derive(Copy)
+priv struct Place {
+    /// Linear advance before OpenType positioning, scaled separately from the design-unit deltas.
+    nominal: f32 = 0.0
+    adv: f32 = 0.0
+    adv_y: f32 = 0.0
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    /// Distance to the glyph this one is attached to; 0 for none.
+    chain: i32 = 0
+    cursive: bool = false
+}
+
+priv struct Buf {
+    items: Vec<Item>
+    places: Vec<Place>
+    /// Ligature ids handed out so far.
+    serial: u32
+    /// Lookup work still allowed; a font can ask for a lot of it.
+    fuel: u64
+    rtl: bool
+    gone: bool
+    has_chain: bool = false
+    /// May grow to this many glyphs.
+    max: u64
+}
+
+priv fn new_buf() -> Buf { Buf { items: [], places: [], serial: 0, fuel: 0, rtl: false, gone: false, has_chain: false, max: 0 } }
+
+/// How one lookup is being applied.
+@derive(Copy)
+priv struct Cx {
+    flag: u32
+    /// Offset of the coverage table of the mark filtering set, 0 for none.
+    set_at: u64
+    mask: u32
+    /// Which alternate a GSUB 3 lookup takes, from 1.
+    value: u32
+    zwnj: bool
+    zwj: bool
+    per_syll: bool
+    pos: bool
+    depth: u32
+}
+
+/// Index of `g` in a coverage table, -1 when it isn't there.
+priv fn cover(d: [u8], at: u64, g: u32) -> i32 {
+    let fmt = rd16(d, at)
+    let lo: u64 = 0
+    let hi = off16(d, at + 2)
+    if fmt == 1 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let x = rd16(d, at + 4 + mid * 2)
+            if g < x { hi = mid } else if g > x { lo = mid + 1 } else { return mid.to_i32() }
+        }
+    } else if fmt == 2 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let r = at + 4 + mid * 6
+            let a = rd16(d, r)
+            if g < a { hi = mid } else if g > rd16(d, r + 2) { lo = mid + 1 } else {
+                return (rd16(d, r + 4) + (g - a)).to_i32()
+            }
+        }
+    }
+    0 - 1
+}
+
+priv fn class_of(d: [u8], at: u64, g: u32) -> u32 {
+    let fmt = rd16(d, at)
+    if fmt == 1 {
+        let first = rd16(d, at + 2)
+        return if g >= first && g - first < rd16(d, at + 4) { rd16(d, at + 6 + (g - first).to_u64() * 2) } else { 0 }
+    }
+    if fmt == 2 {
+        let lo: u64 = 0
+        let hi = off16(d, at + 2)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let r = at + 4 + mid * 6
+            if g < rd16(d, r) { hi = mid } else if g > rd16(d, r + 2) { lo = mid + 1 } else { return rd16(d, r + 4) }
+        }
+    }
+    0
+}
+
+/// What GDEF says about every glyph, looked up once: `G_*` bits with the mark class above them.
+priv fn read_classes(d: [u8], f: Font) -> Vec<u16> {
+    let t = f.tabs.gdef
+    if t.len < 12 { return [] }
+    let kinds = off16(d, t.at + 4)
+    if kinds == 0 { return [] }
+    let out = Vec.filled<u16>(f.n_glyphs.to_u64(), 0)
+    fill_classes(d, t.at + kinds, false, mut out)
+    let marks = off16(d, t.at + 10)
+    if marks != 0 { fill_classes(d, t.at + marks, true, mut out) }
+    out
+}
+
+priv fn fill_classes(d: [u8], at: u64, marks: bool, mut out: Vec<u16>) {
+    let fmt = rd16(d, at)
+    if fmt == 1 {
+        let first = off16(d, at + 2)
+        for i in 0..off16(d, at + 4) { put_class(rd16(d, at + 6 + i * 2), first + i, marks, mut out) }
+    } else if fmt == 2 {
+        let next: u64 = 0
+        for i in 0..off16(d, at + 2) {
+            let r = at + 4 + i * 6
+            let a = off16(d, r)
+            let b = off16(d, r + 2)
+            if a < next || b < a { continue }
+            next = b + 1
+            for g in a..=b { put_class(rd16(d, r + 4), g, marks, mut out) }
+        }
+    }
+}
+
+priv fn put_class(c: u32, g: u64, marks: bool, mut out: Vec<u16>) {
+    if g >= out.len() { return }
+    if marks { out[g] = (out[g] & 0xFF) | ((c & 0xFF) << 8).to_u16() } else {
+        let v: u32 = if c == 1 { G_BASE } else if c == 2 { G_LIG } else if c == 3 { G_MARK } else { 0 }
+        out[g] = v.to_u16()
+    }
+}
+
+/// Properties of glyph `g` from GDEF, or guessed from its character when the font has no classes.
+priv fn glyph_props(f: Font, g: u32, word: u32) -> u32 {
+    if f.classes.is_empty() {
+        return if w_mark(word) == 1 && !w_ignorable(word) { G_MARK } else { G_BASE }
+    }
+    let i = g.to_u64()
+    if i < f.classes.len() { f.classes[i].to_u32() } else { 0 }
+}
+
+/// Is a glyph seen by a lookup with these flags?
+@inline
+priv fn sees(d: [u8], cx: Cx, g: Item) -> bool {
+    if (g.props & cx.flag & 0xE) != 0 { return false }
+    if (g.props & G_MARK) != 0 {
+        if (cx.flag & 0x10) != 0 { return cx.set_at != 0 && cover(d, cx.set_at, g.id) >= 0 }
+        if (cx.flag & 0xFF00) != 0 { return (cx.flag & 0xFF00) == (g.props & 0xFF00) }
+    }
+    true
+}
+
+/// What the next glyph must be.
+@derive(Copy)
+priv enum Want { Any, Glyph(u32), Class { at: u64, class: u32 }, Cover(u64) }
+
+@inline
+priv fn wanted(d: [u8], w: Want, g: u32) -> bool {
+    match w {
+        .Any => true
+        .Glyph(x) => g == x
+        .Class { at, class } => class_of(d, at, g) == class
+        .Cover(at) => cover(d, at, g) >= 0
+    }
+}
+
+priv const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// How many glyphs in a row a lookup may skip.
+priv const SKIPS: i64 = 512
+
+/// The next glyph after (or before) `from` that the lookup sees, if it is what `w` asks for.
+/// `context` is true for backtrack and lookahead, which look past the feature's range.
+priv fn step(d: [u8], b: Buf, cx: Cx, from: u64, back: bool, context: bool, w: Want, syll: u32) -> u64 {
+    let n = b.items.len()
+    let i = from
+    loop {
+        // Real text has a few marks in a row. A page can have a million, each looking for its base.
+        if i.to_i64() - from.to_i64() > SKIPS || from.to_i64() - i.to_i64() > SKIPS { return NONE }
+        if back {
+            if i == 0 { return NONE }
+            i -= 1
+        } else {
+            i += 1
+            if i >= n { return NONE }
+        }
+        let g = b.items[i]
+        if (g.props & G_GONE) != 0 { continue }
+        if !sees(d, cx, g) { continue }
+        let may_skip = w_ignorable(g.word) && (g.props & (G_SUBST | G_MULTI)) == 0
+            && (cx.pos || (context && cx.zwnj) || g.ch != 0x200C) && (cx.pos || context || cx.zwj || g.ch != 0x200D)
+            && (cx.pos || !((g.ch >= 0x180B && g.ch <= 0x180F) || g.ch == 0x034F || (g.ch >= 0xE0020 && g.ch <= 0xE007F)))
+        let ok = (context || (g.mask & cx.mask) != 0) && (syll == 0 || syll == g.syll) && wanted(d, w, g.id)
+        if ok && (w is .Any == false || !may_skip) { return i }
+        if !may_skip { return NONE }
+    }
+}
+
+/// Look at `count` glyphs before or after `from`. `items` are 16-bit values at `at`: glyphs, classes
+/// of `classes`, or coverage offsets from `base`.
+@derive(Copy)
+priv enum Kind { Glyphs, Classes(u64), Covers(u64) }
+
+@inline
+priv fn want_at(d: [u8], k: Kind, at: u64) -> Want {
+    match k {
+        .Glyphs => .Glyph(rd16(d, at))
+        .Classes(t) => .Class { at: t, class: rd16(d, at) }
+        .Covers(origin) => .Cover(origin + off16(d, at))
+    }
+}
+
+priv fn match_side(d: [u8], b: Buf, cx: Cx, from: u64, back: bool, k: Kind, at: u64, count: u64) -> bool {
+    let i = from
+    for j in 0..count {
+        i = step(d, b, cx, i, back, true, want_at(d, k, at + j * 2), 0)
+        if i == NONE { return false }
+    }
+    true
+}
+
+priv const MAX_INPUT: u64 = 64
+
+/// Positions a lookup matched.
+priv struct Hit { at: [u64; 64], n: u64, end: u64, comps: u32 }
+
+/// Match the input sequence whose first glyph is at `i`; `count` includes it. The other wants are at `at`.
+priv fn match_input(d: [u8], b: Buf, cx: Cx, i: u64, k: Kind, at: u64, count: u64, mut h: Hit) -> bool {
+    if count == 0 || count > MAX_INPUT { return false }
+    h.at[0] = i
+    h.n = count
+    let first = b.items[i]
+    h.comps = lig_comps(first)
+    let syll = if cx.per_syll { first.syll } else { 0 }
+    let base_ok: u32 = 0
+    let p = i
+    for j in 1..count {
+        p = step(d, b, cx, p, false, false, want_at(d, k, at + (j - 1) * 2), syll)
+        if p == NONE { return false }
+        h.at[j] = p
+        let g = b.items[p]
+        let gc = lig_comp(g)
+        if first.lig != 0 && lig_comp(first) != 0 {
+            // Marks on one ligature component only join marks on the same one, unless the
+            // lookup doesn't see the ligature.
+            if first.lig != g.lig || lig_comp(first) != gc {
+                if base_ok == 0 { base_ok = if base_unseen(d, b, cx, i, first.lig) { 1 } else { 2 } }
+                if base_ok == 2 { return false }
+            }
+        } else if g.lig != 0 && gc != 0 && g.lig != first.lig { return false }
+        h.comps += lig_comps(g)
+    }
+    h.end = p + 1
+    true
+}
+
+priv fn base_unseen(d: [u8], b: Buf, cx: Cx, i: u64, lig: u32) -> bool {
+    let j = i
+    while j > 0 {
+        let g = b.items[j - 1]
+        if g.lig != lig { return false }
+        j -= 1
+        if lig_comp(g) == 0 { return !sees(d, cx, g) }
+    }
+    false
+}
+
+/// The component a mark is on, 0 for a glyph that isn't on one.
+@inline
+priv fn lig_comp(g: Item) -> u32 { if g.lig_base { 0 } else { g.comp } }
+
+@inline
+priv fn lig_comps(g: Item) -> u32 { if (g.props & G_LIG) != 0 && g.lig_base { g.comp } else { 1 } }
+
+/// One lookup of the lookup list.
+@derive(Copy)
+priv struct Lookup { at: u64, kind: u32, flag: u32, set_at: u64, subs: u64 }
+
+/// Lookup `index` of the GSUB or GPOS table at `t`.
+priv fn lookup_at(d: [u8], f: Font, t: Tab, index: u32) -> Option<Lookup> {
+    if t.len < 10 { return .None }
+    let list = t.at + off16(d, t.at + 8)
+    if index >= rd16(d, list) { return .None }
+    let at = list + off16(d, list + 2 + index.to_u64() * 2)
+    let flag = rd16(d, at + 2)
+    let subs = off16(d, at + 4)
+    if subs > 4096 || at + 6 + subs * 2 > t.at + t.len { return .None }
+    let set_at: u64 = 0
+    if (flag & 0x10) != 0 && f.tabs.gdef.len >= 14 && rd16(d, f.tabs.gdef.at + 2) >= 2 {
+        let sets = off16(d, f.tabs.gdef.at + 12)
+        let s = f.tabs.gdef.at + sets
+        let k = off16(d, at + 6 + subs * 2)
+        if sets != 0 && k < off16(d, s + 2) { set_at = s + off32(d, s + 4 + k * 4) }
+    }
+    .Some(Lookup { at, kind: rd16(d, at), flag, set_at, subs })
+}
+
+/// Subtable `i` of a lookup with its real type, looking through extensions.
+priv fn subtable(d: [u8], l: Lookup, i: u64, pos: bool) -> (u32, u64) {
+    let at = l.at + off16(d, l.at + 6 + i * 2)
+    let ext: u32 = if pos { 9 } else { 7 }
+    if l.kind != ext { return (l.kind, at) }
+    let kind = rd16(d, at + 2)
+    if kind == ext { return (0, at) }
+    (kind, at + off32(d, at + 4))
+}
+
+/// A small summary of a set of glyphs, to skip lookups that can't match.
+@derive(Copy)
+priv struct Digest { a: u64 = 0, b: u64 = 0, c: u64 = 0 }
+
+@inline
+priv fn bit6(x: u32) -> u64 {
+    let one: u64 = 1
+    one << (x & 63)
+}
+
+priv fn digest_add(mut s: Digest, g: u32) {
+    s.a |= bit6(g)
+    s.b |= bit6(g >> 4)
+    s.c |= bit6(g >> 9)
+}
+
+priv fn Digest.add_range(mut s: Digest, lo: u32, hi: u32) {
+    if hi < lo { return }
+    s.a |= bits_between(lo, hi)
+    s.b |= bits_between(lo >> 4, hi >> 4)
+    s.c |= bits_between(lo >> 9, hi >> 9)
+}
+
+priv fn bits_between(lo: u32, hi: u32) -> u64 {
+    if hi - lo >= 63 { return 0xFFFF_FFFF_FFFF_FFFF }
+    let v: u64 = 0
+    for x in lo..=hi { v |= bit6(x) }
+    v
+}
+
+@inline
+priv fn may_have(s: Digest, g: u32) -> bool {
+    (s.a & bit6(g)) != 0 && (s.b & bit6(g >> 4)) != 0 && (s.c & bit6(g >> 9)) != 0
+}
+
+@inline
+priv fn may_meet(s: Digest, t: Digest) -> bool { (s.a & t.a) != 0 && (s.b & t.b) != 0 && (s.c & t.c) != 0 }
+
+priv fn digest_cover(d: [u8], at: u64, mut s: Digest) {
+    let n = off16(d, at + 2)
+    if rd16(d, at) == 1 { for i in 0..n { digest_add(mut s, rd16(d, at + 4 + i * 2)) } } else {
+        for i in 0..n { s.add_range(rd16(d, at + 4 + i * 6), rd16(d, at + 6 + i * 6)) }
+    }
+}
+
+/// The coverage a subtable starts with. Context format 3 has one per input glyph; the first counts.
+priv fn first_cover(d: [u8], kind: u32, at: u64, pos: bool) -> u64 {
+    let ctx: u32 = if pos { 7 } else { 5 }
+    if kind == ctx && rd16(d, at) == 3 { return at + off16(d, at + 6) }
+    if kind == ctx + 1 && rd16(d, at) == 3 {
+        let back = off16(d, at + 2)
+        return at + off16(d, at + 6 + back * 2)
+    }
+    at + off16(d, at + 2)
+}
+
+priv fn lookup_digest(d: [u8], l: Lookup, pos: bool, mut budget: u64) -> Digest {
+    let s = Digest {}
+    for i in 0..l.subs {
+        let (kind, at) = subtable(d, l, i, pos)
+        let coverage = first_cover(d, kind, at, pos)
+        let count = off16(d, coverage + 2)
+        // Many records can alias one large coverage. Stop summarizing and let
+        // the normal binary search decide rather than expanding that product.
+        if count > budget {
+            budget = 0
+            return Digest { a: std.u64.MAX, b: std.u64.MAX, c: std.u64.MAX }
+        }
+        budget -= count
+        digest_cover(d, coverage, mut s)
+    }
+    s
+}
+
+/// Contextual lookups: find the rule that matches at `i` and give back its nested lookups as
+/// (offset of the records, how many), with the matched positions in `h`.
+priv fn match_context(d: [u8], b: Buf, cx: Cx, at: u64, chained: bool, i: u64, mut h: Hit) -> Option<(u64, u64)> {
+    let g = b.items[i].id
+    let fmt = rd16(d, at)
+    if fmt == 3 {
+        if !chained {
+            let n = off16(d, at + 2)
+            let m = off16(d, at + 4)
+            if n == 0 || cover(d, at + off16(d, at + 6), g) < 0 { return .None }
+            return if match_input(d, b, cx, i, .Covers(at), at + 8, n, mut h) { .Some((at + 6 + n * 2, m)) } else { .None }
+        }
+        let nb = off16(d, at + 2)
+        let p = at + 4 + nb * 2
+        let n = off16(d, p)
+        let q = p + 2 + n * 2
+        let na = off16(d, q)
+        if n == 0 || cover(d, at + off16(d, p + 2), g) < 0 { return .None }
+        if !match_input(d, b, cx, i, .Covers(at), p + 4, n, mut h) { return .None }
+        if !match_side(d, b, cx, h.end - 1, false, .Covers(at), q + 2, na) { return .None }
+        if !match_side(d, b, cx, i, true, .Covers(at), at + 4, nb) { return .None }
+        let r = q + 2 + na * 2
+        return .Some((r + 2, off16(d, r)))
+    }
+    if fmt != 1 && fmt != 2 { return .None }
+    let ci = cover(d, at + off16(d, at + 2), g)
+    if ci < 0 { return .None }
+    let (kb, ki, ka) = (Kind.Glyphs, Kind.Glyphs, Kind.Glyphs)
+    let row = ci.to_u32().to_u64()
+    let head = at + 4
+    if fmt == 2 {
+        if chained {
+            kb = .Classes(at + off16(d, at + 4))
+            ki = .Classes(at + off16(d, at + 6))
+            ka = .Classes(at + off16(d, at + 8))
+            row = class_of(d, at + off16(d, at + 6), g).to_u64()
+            head = at + 10
+        } else {
+            ki = .Classes(at + off16(d, at + 4))
+            row = class_of(d, at + off16(d, at + 4), g).to_u64()
+            head = at + 6
+        }
+    }
+    if row >= off16(d, head) { return .None }
+    let rel = off16(d, head + 2 + row * 2)
+    if rel == 0 { return .None }
+    let set = at + rel
+    for r in 0..std.num.min(off16(d, set), 4096) {
+        let rule = set + off16(d, set + 2 + r * 2)
+        if !chained {
+            let n = off16(d, rule)
+            if n > 0 && match_input(d, b, cx, i, ki, rule + 4, n, mut h) {
+                return .Some((rule + 4 + (n - 1) * 2, off16(d, rule + 2)))
+            }
+            continue
+        }
+        let nb = off16(d, rule)
+        let p = rule + 2 + nb * 2
+        let n = off16(d, p)
+        if n == 0 { continue }
+        let q = p + 2 + (n - 1) * 2
+        let na = off16(d, q)
+        let z = q + 2 + na * 2
+        if match_input(d, b, cx, i, ki, p + 2, n, mut h) && match_side(d, b, cx, h.end - 1, false, ka, q + 2, na)
+            && match_side(d, b, cx, i, true, kb, rule + 2, nb) { return .Some((z + 2, off16(d, z))) }
+    }
+    .None
+}

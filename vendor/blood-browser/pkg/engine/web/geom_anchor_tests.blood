@@ -1,0 +1,28 @@
+namespace web
+
+priv const PAGE: str = """
+    <!doctype html><style>body{margin:0}.s{height:100px;overflow:auto}</style><div id=a style="height:500px"></div><div id=b style="height:3000px">x<p id=p>mark</p></div>
+    <div class=s id=s><div id=c style="height:200px"></div><div id=d style="height:800px">y</div></div>
+    """
+
+test "what is in view stays there when something above it changes its size" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, PAGE)
+    let _ = run(mut rt, "scrollTo(0,800);s.scrollTop=300;at=()=>scrollY+' '+s.scrollTop")
+    assert run(mut rt, "at()") == "800 300"
+    assert run(mut rt, "a.style.height='700px';c.style.height='260px';at()") == "1000 360"
+    assert run(mut rt, "a.style.height='400px';at()") == "700 360"
+    // Nothing is scrolled: nothing is held.
+    assert run(mut rt, "scrollTo(0,0);a.style.height='900px';at()") == "0 360"
+}
+
+test "nothing is held where overflow-anchor or the page's own moves say so" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, PAGE)
+    let _ = run(mut rt, "scrollTo(0,800);at=()=>scrollY+' '+s.scrollTop")
+    assert run(mut rt, "document.documentElement.style.overflowAnchor='none';a.style.height='700px';at()") == "800 0"
+    assert run(mut rt, "document.documentElement.style.overflowAnchor='';b.style.paddingTop='50px';at()") == "800 0"
+    assert run(mut rt, "a.remove();at()") == "100 0"
+}

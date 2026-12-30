@@ -1,0 +1,469 @@
+/// Both protocols use the page heap directly. Never splice JSON argument data into
+/// source. Resolve references in the active document, not against a page-visible map.
+namespace app
+
+/// Values nested deeper than this are refused: a client would get them cut short without knowing.
+/// Each object is three levels of JSON, and `std.json` reads 256.
+priv const DEEPEST_VALUE: u64 = 80
+
+priv struct ScriptMode {
+    frame: u32
+    nodes: NodeOptions = NodeOptions {}
+    world: u32
+    bidi: bool
+    own: bool
+    depth: u64
+}
+
+priv struct ScriptPending { s: u32, id: i64, deadline: u64, mode: ScriptMode, root: js.Root }
+
+priv fn script_error(msg: str) -> DriverError { wd_error("javascript error", msg) }
+priv fn script_timeout() -> DriverError { wd_error("script timeout", "Script timed out") }
+
+priv fn script_arg(c: Cdp, mut rt: js.Runtime, mode: ScriptMode, v: std.json.Value, depth: u32) -> js.Value fails { DriverError } {
+    if depth > 48 { fail invalid_arg("Argument nesting too deep") }
+    if mode.bidi {
+        if j_has(v, "sharedId") {
+            let n = known_node(c, rt.host.doc, mode.frame, wd_string(v, "sharedId")?, false) ?? fail wd_error("no such node", "Unknown node")
+            return web.wrap_node(mut rt, n)
+        }
+        if j_has(v, "handle") {
+            let id = wd_string(v, "handle")?
+            let missing = wd_error("no such handle", "Unknown handle")
+            let .Some(r) = c.objects.get_view(object_number(id)) else { fail missing }
+            if r.ctx != mode.world || !(r.group is "bidi" | "console") || id != "${c.id}.${r.ctx}.${object_number(id)}" { fail missing }
+            return rt.rooted(r.root)
+        }
+        let value = j_at(v, "value")
+        match wd_string(v, "type")? {
+            "channel" => return channel_arg(c, mut rt, mode, value)?
+            "map" | "set" | "date" | "regexp" => return local_special(c, mut rt, mode, j_str(v,"type"), value, depth)?
+            "undefined" => return js.UNDEFINED
+            "null" => return js.NULL
+            "number" => {
+                if value.is_number() { return from_json(mut rt, value) }
+                let s = wd_string(v, "value")?
+                if !(s is "Infinity" | "-Infinity" | "-0" | "NaN") { fail invalid_arg("Expected number") }
+                return arg_value(mut rt, .Odd(s))
+            }
+            "string" => return rt.str(wd_string(v, "value")?)
+            "boolean" => return js.Value.bool(value.as_bool() ?? fail invalid_arg("Expected boolean"))
+            "bigint" => return arg_value(mut rt, .Odd(wd_string(v, "value")?))
+            "array" => {
+                let arr = rt.new_array([])
+                if !value.is_array() { fail invalid_arg("Expected array") }
+                for i in 0..value.len() {
+                    let .Some(x) = value.at_view(i) else { fail invalid_arg("Invalid array member") }
+                    let y = script_arg(c, mut rt, mode, x, depth + 1)?
+                    rt.array_push(arr, y)
+                }
+                return arr
+            }
+            "object" => {
+                if !value.is_array() { fail invalid_arg("Expected entries") }
+                let obj = rt.new_object()
+                for i in 0..value.len() {
+                    let .Some(pair) = value.at_view(i) else { fail invalid_arg("Invalid entry") }
+                    let .Some(key) = pair.at_view(0) else { fail invalid_arg("Missing key") }
+                    let .Some(x) = pair.at_view(1) else { fail invalid_arg("Missing value") }
+                    let y = script_arg(c, mut rt, mode, x, depth + 1)?
+                    let k = if key.is_str() { rt.key(key.as_str() ?? "") } else {
+                        let value_key = script_arg(c,mut rt,mode,key,depth + 1)?
+                        rt.to_key(value_key) ?? fail invalid_arg("Expected property key")
+                    }
+                    rt.define(obj, k, y)
+                }
+                return obj
+            }
+            _ => fail invalid_arg("Invalid local value type")
+        }
+    }
+    for k in ["window-fcc6-11e5-b4f8-330a88ab9d7f", "frame-075b-4da1-b6ba-e579c2d3230a"] {
+        if v.get_view(k).is_some() {
+            let id = wd_string(v,k)?
+            let window = k.starts_with("window-")
+            if window {
+                for link in c.driver.related {
+                    if link.id != id { continue }
+                    let doc = rt.host.window_doc(link.context)
+                    if doc == web.NO_SLOT { fail no_window() }
+                    return web.tool_window(mut rt,doc) ?? fail no_window()
+                }
+            }
+            let missing = if window { no_window() } else { no_frame() }
+            let frame = c.frame_of(id) ?? fail missing
+            if id == "" || c.frames[frame].worker != 0 || window != (frame == 0) { fail missing }
+            if frame == mode.frame { return rt.global() }
+            return web.tool_window(mut rt,c.frames[frame].doc) ?? fail missing
+        }
+    }
+    for k in [ELEMENT, SHADOW] {
+        if v.get_view(k).is_some() {
+            let n = control_node(c, rt.host.doc, mode.frame, wd_string(v, k)?, k == SHADOW)?
+            return web.wrap_node(mut rt, n)
+        }
+    }
+    match v {
+        .List { .. } => {
+            let arr = rt.new_array([])
+            for i in 0..v.len() {
+                if v.at_view(i) is .Some(x) {
+                    let y = script_arg(c, mut rt, mode, x, depth + 1)?
+                    rt.array_push(arr, y)
+                }
+            }
+            arr
+        }
+        .Object { keys, values } => {
+            let obj = rt.new_object()
+            for i in 0..keys.len() {
+                let y = script_arg(c, mut rt, mode, values.get(i), depth + 1)?
+                let k = rt.key(keys.get(i))
+                rt.define(obj, k, y)
+            }
+            obj
+        }
+        _ => from_json(mut rt, v)
+    }
+}
+
+/// Only duplicate references receive internalId, including the first
+/// occurrence. We cannot discover aliases by traversing properties twice:
+/// accessors and iterators can have side effects. Leave a NUL-delimited
+/// slot outside the JSON strings (q always escapes control characters).
+priv struct ScriptGraph { ids: Map<u64,u64>, shared: Set<u64>, next: u64 = 0 }
+
+priv fn script_value(mut c: Cdp, mut rt: js.Runtime, mode: ScriptMode, x: js.Value, mut seen: Vec<u64>, mut budget: u64) -> str fails { DriverError } {
+    let graph = ScriptGraph { ids: Map.new(), shared: Set.new() }
+    let raw = script_nested(mut c,mut rt,mode,x,mut seen,mut budget,mut graph)?
+    if graph.next == 0 { return raw }
+    let parts = raw.split("\0")
+    let out = ""
+    for i in 0..parts.len() {
+        if i % 2 == 0 { out.push(parts[i]); continue }
+        let id = std.num.parse_u64(parts[i]) ?? fail script_error("Invalid object identity")
+        if graph.shared.contains(id) { out.push(",\"internalId\":\"$id\"") }
+    }
+    out
+}
+
+/// Objects of several frames can meet in one value.
+priv fn object_key(rt: js.Runtime, x: js.Value) -> u64 { (rt.host.at.to_u64() << 32) | x.ix().to_u64() }
+
+priv fn script_nested(mut c: Cdp, mut rt: js.Runtime, mode: ScriptMode, x: js.Value, mut seen: Vec<u64>, mut budget: u64, mut graph: ScriptGraph) -> str fails { DriverError } {
+    if seen.len() > DEEPEST_VALUE { fail wd_error("unknown error","Value nested too deep: stack limit exceeded") }
+    if budget == 0 { fail script_error("Result too large") }
+    budget -= 1
+    let bidi = mode.bidi
+    if !x.is_object() {
+        if bidi {
+            if x.is_undefined() { return "{\"type\":\"undefined\"}" }
+            if x.is_null() { return "{\"type\":\"null\"}" }
+            if x.is_symbol() {
+                if !mode.own || !seen.is_empty() { return "{\"type\":\"symbol\"}" }
+                c.next_object += 1
+                let seq = c.next_object
+                c.objects.insert(seq, Remote { root: rt.root(x), doc: rt.host.at, ctx: mode.world, group: "bidi" })
+                return "{\"type\":\"symbol\",\"handle\":\"${c.id}.${mode.world}.$seq\"}"
+            }
+            if x.is_bigint() { return "{\"type\":\"bigint\",\"value\":${q(rt.to_text(x) ?? "0")}}" }
+            if x.is_number() {
+                let n = x.as_num()
+                let val = if n != n { q("NaN") } else if n == 0.0 && 1.0 / n < 0.0 { q("-0") } else if n.is_finite() { num(n) } else if n > 0.0 { q("Infinity") } else { q("-Infinity") }
+                return "{\"type\":\"number\",\"value\":$val}"
+            }
+            if x.is_bool() { return "{\"type\":\"boolean\",\"value\":${x == js.TRUE}}" }
+            return "{\"type\":\"string\",\"value\":${q(rt.to_utf8(x))}}"
+        }
+        let b = std.bytes.Bytes.new()
+        let most: u32 = 0
+        by_value(mut rt, x, mut b, 0, mut most) ?? fail script_error("Not JSON serializable")
+        return b.to_str() ?? "null"
+    }
+    if bidi && !(mode.own && seen.is_empty()) && web.far_open(mut rt, x) is .Some(visit) {
+        // Described where it lives, with nodes of that frame.
+        let frame = c.frame_of_doc(rt.host.at)
+        let there = mode.clone()
+        if c.frames[frame].doc == rt.host.at { there.frame = frame }
+        budget += 1
+        let result = try script_nested(mut c, mut rt, there, visit.value, mut seen, mut budget, mut graph)
+        web.far_close(mut rt, visit)
+        match result { .Ok(text) => return text.clone(), .Err(e) => fail wd_error(e.code,e.message) }
+    }
+    let handle: str = ""
+    if bidi && mode.own && seen.is_empty() {
+        c.next_object += 1
+        let seq = c.next_object
+        c.objects.insert(seq, Remote { root: rt.root(x), doc: rt.host.at, ctx: mode.world, group: "bidi" })
+        handle = ",\"handle\":\"${c.id}.${mode.world}.$seq\""
+    }
+    let repeated = false
+    if bidi {
+        let key = object_key(rt,x)
+        if graph.ids.lookup(key) is .Some(id) {
+            graph.shared.insert(id)
+            repeated = true
+        } else {
+            graph.next += 1
+            graph.ids.insert(key,graph.next)
+        }
+        let id = graph.ids.lookup(key) ?? fail script_error("Missing remote identity")
+        handle.push("\0$id\0")
+    }
+    let node = web.unwrap(rt, x).as_node()
+    if node.is_some() && node.ix < rt.host.doc.nodes.len() {
+        if bidi {
+            return remote_node(mut c,mut rt,mode.frame,node,handle,mode.nodes,mode.nodes.depth,mut budget)?
+        }
+        if rt.host.doc.at(node).kind is .Element || rt.host.doc.at(node).flags & dom.F_SHADOW_ROOT != 0 {
+            return element_ref(mut c, mut rt, mode.frame, node)?
+        }
+    }
+    if bidi {
+        if bidi_special(mut c, mut rt, mode, x, handle, mut seen, mut budget, mut graph, repeated)? is .Some(json) { return json.clone() }
+    }
+    if !bidi {
+        let doc: Option<u32> = if x == rt.global() || web.unwrap(rt,x) == web.WINDOW { .Some(c.frames[mode.frame].doc) } else { web.tool_window_doc(rt,x) }
+        if doc is .Some(at) {
+            let (id,top) = control_window_id(mut c,rt.host,at)?
+            let k = if top { "window-fcc6-11e5-b4f8-330a88ab9d7f" } else { "frame-075b-4da1-b6ba-e579c2d3230a" }
+            return "{\"$k\":\"$id\"}"
+        }
+    }
+    // Objects of the platform have no value: their properties are accessors. Lists of nodes do.
+    let ref = web.unwrap(rt,x)
+    let nodes = ref.cls >= web.CLS_NODE_LIST && ref.cls <= web.CLS_NODE_LIST_END
+    let collection = ref.cls >= web.CLS_HTML_COLLECTION && ref.cls <= web.CLS_HTML_COLLECTION_END
+    let class = rt.class_of(x)
+    if bidi && (class == js.CLASS_HOST_ALL || web.far_location(rt,x) || !ref.is_none() && !nodes && !collection) { return "{\"type\":\"object\"$handle}" }
+    // Classic clones indexed collections as arrays, including proxies of arrays.
+    // BiDi keeps its own remote value types.
+    let array = if bidi { class == js.CLASS_ARRAY } else { rt.is_array(x) ?? fail script_error("Checking array") }
+    let list_like = nodes || collection || !bidi && (class is js.CLASS_HOST_ALL | js.CLASS_ARGUMENTS | js.CLASS_PLAIN_ARGUMENTS
+        || ref.cls is web.CLS_DOM_TOKEN_LIST | web.CLS_FILE_LIST)
+    let kind: str = if array { "array" } else if nodes { "nodelist" } else if collection { "htmlcollection" } else if rt.is_callable(x) { "function" } else if rt.class_of(x) == js.CLASS_PROMISE { "promise" } else { "object" }
+    if bidi && (repeated || seen.len() >= mode.depth || seen.contains(object_key(rt,x)) || kind is "function" | "promise") { return "{\"type\":\"$kind\"$handle}" }
+    if seen.contains(object_key(rt,x)) { fail script_error("Cyclic object value") }
+    seen.push(object_key(rt,x))
+    // Classic JSON clone honors the object's toJSON hook (including
+    // platform types such as DOMRect); BiDi uses its own typed format.
+    if !bidi && !array && !list_like {
+        let hook = rt.get_str(x,"toJSON") ?? fail script_error("Reading toJSON")
+        if rt.is_callable(hook) {
+            let raw = rt.call(hook,x,[]) ?? fail script_error("Calling toJSON")
+            if raw != x {
+                let item = script_nested(mut c,mut rt,mode,raw,mut seen,mut budget,mut graph)?
+                seen.truncate(seen.len()-1)
+                return item
+            }
+        }
+    }
+    let out: Vec<str> = []
+    let size: u64 = 0
+    if array || list_like {
+        let count = if !bidi {
+            let length = rt.length_of(x) ?? fail script_error("Reading collection length")
+            if length > budget { fail script_error("Result too large") }
+            length.to_u32()
+        } else if array { rt.array_len(x.ix()) } else {
+            let length = rt.get_str(x, "length") ?? js.UNDEFINED
+            if !length.is_number() || !(length.as_num() >= 0.0 && length.as_num() <= 100000.0) { fail script_error("Invalid collection length") }
+            length.as_num().to_u32()
+        }
+        for i in 0..count {
+            let y = rt.get(x, js.Key.index(i)) ?? fail script_error("Reading array")
+            let item = script_nested(mut c, mut rt, mode, y, mut seen, mut budget, mut graph)?
+            size += item.len()
+            if size > 16777216 { fail script_error("Result too large") }
+            out.push(item)
+        }
+    } else {
+        let keys = rt.own_keys(x.ix()) ?? fail script_error("Reading object keys")
+        let own = keys.len()
+        // A File's public metadata lives on the File and Blob prototypes.
+        // Include it alongside expandos, never the backing path or bytes.
+        if !bidi && ref.cls == web.CLS_FILE {
+            for field in ["name", "lastModified", "size", "type", "webkitRelativePath"] {
+                let k = rt.key(field)
+                if !keys.contains(k) && (rt.has(x, k) ?? fail script_error("Checking file property")) { keys.push(k) }
+            }
+        }
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k.is_symbol() { continue }
+            if i < own {
+                let desc = rt.get_own(x.ix(), k) ?? fail script_error("Reading property descriptor")
+                let .Some(a) = desc else { continue }
+                if a.flags & js.ENUMERABLE == 0 { continue }
+            }
+            let y = rt.get(x, k) ?? fail script_error("Reading property")
+            let value = script_nested(mut c, mut rt, mode, y, mut seen, mut budget, mut graph)?
+            let name = q(rt.key_text(k))
+            size += name.len() + value.len()
+            if size > 16777216 { fail script_error("Result too large") }
+            out.push(if bidi { "[$name,$value]" } else { "$name:$value" })
+        }
+    }
+    seen.truncate(seen.len() - 1)
+    let list = std.text.join(out, ",")
+    if bidi { "{\"type\":\"$kind\"$handle,\"value\":[$list]}" } else if array || list_like { "[$list]" } else { "{$list}" }
+}
+
+priv fn script_result(mut c: Cdp, mut rt: js.Runtime, mode: ScriptMode, value: js.Value, thrown: bool) -> str fails { DriverError } {
+    let realm = "${c.id}.${mode.world}"
+    if thrown {
+        let text = rt.to_text(value) ?? "JavaScript exception"
+        if !mode.bidi { fail script_error(text) }
+        let stack: Vec<u64> = []
+        let left: u64 = 100000
+        let exception = script_value(mut c, mut rt, mode, value, mut stack, mut left) ?? {
+            // What can't be described in full is still of some type.
+            let brief = mode.clone()
+            brief.depth = 0
+            let none: Vec<u64> = []
+            let few: u64 = 1000
+            script_value(mut c, mut rt, brief, value, mut none, mut few) ?? "{\"type\":\"error\"}"
+        }
+        // Lines and columns as in the text the client sent.
+        let trace = if rt.class_of(value) == js.CLASS_ERROR { rt.format_uncaught(value) } else { "" }
+        let frames = std.json.Value.parse("{\"callFrames\":${call_frames(trace)}}") ?? .Null
+        let first = j_item(j_at(frames,"callFrames"),0)
+        return "{\"type\":\"exception\",\"realm\":\"$realm\",\"exceptionDetails\":{\"text\":${q(text)},\"exception\":$exception,\"lineNumber\":${num(j_num(first,"lineNumber",0.0))},\"columnNumber\":${num(j_num(first,"columnNumber",0.0))},\"stackTrace\":${bidi_stack(frames)}}}"
+    }
+    let seen: Vec<u64> = []
+    let budget: u64 = 100000
+    let json = script_value(mut c, mut rt, mode, value, mut seen, mut budget)?
+    if mode.bidi { "{\"type\":\"success\",\"realm\":\"$realm\",\"result\":$json}" } else { json }
+}
+
+priv fn script_eval(mut c: Cdp, mut rt: js.Runtime, mode: ScriptMode, op: str, v: std.json.Value) -> Result<js.Value, js.Value> fails { DriverError } {
+    if op == "script.evaluate" { let expr = wd_string(v, "expression")?; return match try rt.eval_script(expr, source_name(expr)) { .Ok(x) => .Ok(x), .Err(e) => .Err(e.v) } }
+    let source = if mode.bidi { wd_string(v, "functionDeclaration")? } else {
+        let body = wd_string(v, "script")?
+        if op == "POST execute/async" { "function(...args){ return new Promise((resolve,reject)=>{(function(){\n$body\n}).apply(window,args.concat([resolve]))}) }" }
+        else { "function(){\n$body\n}" }
+    }
+    let args = j_at(v, if mode.bidi { "arguments" } else { "args" })
+    if !args.is_array() && !(mode.bidi && args.is_null()) { fail invalid_arg("Expected script arguments") }
+    if args.len() > 65536 { fail invalid_arg("Too many arguments") }
+    let values: Vec<js.Value> = []
+    for i in 0..args.len() {
+        if args.at_view(i) is .Some(x) { values.push(script_arg(c, mut rt, mode, x, 0)?) }
+    }
+    let this = if !mode.bidi { rt.global() } else if j_has(v, "this") { script_arg(c, mut rt, mode, j_at(v, "this"), 0)? } else { js.UNDEFINED }
+    let func = rt.eval_script("($source\n)", source_name(source)) catch { e => return .Err(e.v) }
+    match try rt.call(func, this, values) { .Ok(x) => .Ok(x), .Err(e) => .Err(e.v) }
+}
+
+priv fn script_run(mut c: Cdp, mut rt: js.Runtime, s: u32, id: i64, deadline: u64, mode: ScriptMode, op: str, v: std.json.Value) -> Option<str> fails { DriverError } {
+    let result = script_eval(mut c, mut rt, mode, op, v)?
+    if rt.terminated { fail script_timeout() }
+    match result {
+        .Err(e) => .Some(script_result(mut c, mut rt, mode, e, true)?)
+        .Ok(x) => {
+            if (!mode.bidi || j_bool(v, "awaitPromise", false)) && x.is_object() && is_thenable(mut rt, x) {
+                if wait_for(mut rt, x) is .Wait(root) {
+                    c.driver.scripts.push(ScriptPending { s, id, deadline, mode: mode.clone(), root })
+                    return .None
+                }
+            }
+            .Some(script_result(mut c, mut rt, mode, x, false)?)
+        }
+    }
+}
+
+/// The world a script target names, `None` for a sandbox that doesn't exist yet.
+priv fn script_world(c: Cdp, target: std.json.Value) -> Option<u32> fails { DriverError } {
+    if !j_has(target,"context") {
+        let realm = wd_string(target,"realm")?
+        let i = c.worlds.find_index({ w => w.live && realm == "${c.id}.${w.id}" }) ?? fail wd_error("no such frame","Realm not found")
+        return .Some(c.worlds[i].id)
+    }
+    let f = c.frame_of(j_str(target,"context")) ?? fail no_frame()
+    let sandbox = j_str(target,"sandbox")
+    if sandbox == "" { return .Some(main_world(c,f)) }
+    let i = c.worlds.find_index({ w => w.live && w.frame == f && w.name == sandbox }) ?? return .None
+    .Some(c.worlds[i].id)
+}
+
+priv fn script_start(mut c: Cdp, mut p: web.Page, s: u32, id: i64, deadline: u64, op: str, v: std.json.Value) -> Option<str> fails { DriverError } {
+    let bidi = op.starts_with("script.")
+    let f = if bidi { c.frame_of(j_str(j_at(v,"target"),"context")) ?? fail no_frame() } else { c.frame_of(c.driver.frame) ?? fail no_window() }
+    let world = main_world(c, f)
+    let target = j_at(v, "target")
+    let sandbox = j_str(target, "sandbox")
+    if bidi && sandbox != "" {
+        let found = c.worlds.find_index({ w => w.live && w.frame == f && w.name == sandbox })
+        if found is .Some(i) { world = c.worlds[i].id }
+        else { world = c.add_world(f, sandbox, false) }
+    }
+    if bidi && j_has(target, "realm") && !j_has(target, "context") {
+        let realm = j_str(target, "realm")
+        let i = c.worlds.find_index({ w => w.live && realm == "${c.id}.${w.id}" }) ?? fail wd_error("no such frame", "Realm not found")
+        world = c.worlds[i].id
+        f = c.worlds[i].frame
+    }
+    if op == "script.callFunction" {
+        let args = j_at(v,"arguments")
+        let channel = j_str(j_at(v,"this"),"type") == "channel"
+        for i in 0..args.len() {
+            if args.at_view(i) is .Some(x) && j_str(x, "type") == "channel" { channel = true }
+        }
+        if channel {
+            let at = c.worlds.find_index({ w => w.id == world }) ?? fail no_frame()
+            let key = c.worlds[at].name.clone()
+            let _ = channel_install(mut c, mut p, key)?
+        }
+    }
+    let opt = j_at(v, "serializationOptions")
+    let depth = j_at(opt, "maxObjectDepth").as_u64() ?? 0xFFFF_FFFF
+    let mode = ScriptMode { frame: f, world, bidi, nodes: node_options(v), own: j_str(v, "resultOwnership") == "root", depth }
+    let worker = c.frames[f].worker
+    if worker != 0 && p.host.worker_document(worker) != .Some(c.frames[f].doc) { fail no_frame() }
+    if j_bool(v,"userActivation",false) { p.user_gesture() }
+    // The document of a frame that is just being replaced has gone; the next is there in a moment.
+    let h = open_context(c,mut p,world) ?? fail wd_error(if bidi { BETWEEN } else { "no such window" }, "Browsing context is closed")
+    p.runtimes[h.ix].set_deadline(deadline)
+    p.runtimes[h.ix].host.tools.asked = true
+    let result = try script_run(mut c, mut p.runtimes[h.ix], s, id, deadline, mode, op, v)
+    p.runtimes[h.ix].host.tools.asked = false
+    let late = p.runtimes[h.ix].terminated
+    p.runtimes[h.ix].set_deadline(0)
+    p.close_heap(h)
+    if late { fail script_timeout() }
+    match result { .Ok(r) => r.clone(), .Err(e) => fail wd_error(e.code, e.message) }
+}
+
+priv fn script_check(mut c: Cdp, mut p: web.Page) {
+    let n = c.driver.scripts.len()
+    while n > 0 {
+        n -= 1
+        let w = c.driver.scripts[n].clone()
+        let .Some(_) = find_world(c, w.mode.world) else {
+            let _ = try c.driver.scripts.swap_remove(n)
+            control_fail(mut c, w.s, w.id, if w.mode.bidi { wd_error("unknown error","Execution context was destroyed.") } else { script_error("Document changed") })
+            continue
+        }
+        let h = open_context(c,mut p,w.mode.world) ?? continue
+        let promise = p.runtimes[h.ix].rooted(w.root)
+        let state = p.runtimes[h.ix].hidden(promise, 0).bits
+        if state == 0 && std.perf.now_ns() < w.deadline { p.close_heap(h); continue }
+        let _ = try c.driver.scripts.swap_remove(n)
+        let x = p.runtimes[h.ix].hidden(promise, 1)
+        p.runtimes[h.ix].unroot(w.root)
+        if state == 0 { control_fail(mut c, w.s, w.id, script_timeout()) }
+        else {
+            // Cloning a fulfilled value may run getters and toJSON code.
+            p.runtimes[h.ix].set_deadline(w.deadline)
+            let result = try script_result(mut c, mut p.runtimes[h.ix], w.mode, x, state != 1)
+            let late = p.runtimes[h.ix].terminated
+            p.runtimes[h.ix].set_deadline(0)
+            if late { control_fail(mut c,w.s,w.id,script_timeout()) }
+            else { match result {
+                .Ok(value) => control_ok(mut c, w.s, w.id, value)
+                .Err(e) => control_fail(mut c, w.s, w.id, e)
+            } }
+        }
+        p.close_heap(h)
+    }
+}

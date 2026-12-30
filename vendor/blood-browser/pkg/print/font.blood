@@ -1,0 +1,110 @@
+namespace print
+
+priv struct Glyph { path: raster.Path, unicode: str, width: i32 }
+priv struct Subset {
+    id: u64
+    face: fonts.FaceId
+    glyphs: Vec<Glyph> = []
+    codes: Map<(u32,str),u32>
+    cubic: bool = false
+}
+
+priv fn cid(mut sub: Subset, mut db: fonts.FontDb, g: fonts.Glyph, size: f32, move text: str) -> u32 {
+    let key = (g.id,move text)
+    if sub.codes.get_cloned(key) is .Some(code) { return code }
+    let code = sub.glyphs.len().to_u32()+1
+    if code > 65533 { return 0 }
+    let path = db.outline(sub.face,g.id)
+    if path.verbs.contains(.Cubic) { sub.cubic = true }
+    let width = std.num.max(0,coord(g.advance / size))
+    sub.glyphs.push(Glyph { path:move path, unicode:unicode_hex(key.1), width })
+    sub.codes.insert(move key,code)
+    code
+}
+
+priv fn cmap(glyphs: [Glyph]) -> str {
+    let s = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+    let chunk = ""
+    let count: u64 = 0
+    for i in 0..glyphs.len() {
+        if !glyphs[i].unicode.is_empty() {
+            chunk.push("<${hex_word(i.to_u32()+1)}> <${glyphs[i].unicode}>\n")
+            count += 1
+        }
+        if count == 100 || (i+1 == glyphs.len() && count > 0) {
+            s.push("$count beginbfchar\n")
+            s.push(chunk)
+            s.push("endbfchar\n")
+            count = 0
+            chunk = ""
+        }
+    }
+    s.push("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    s
+}
+priv fn embed(mut w: Writer, sub: Subset) {
+    let prefix = ""
+    let n = sub.id
+    for _ in 0..6 {
+        let v = n%26
+        prefix.push("ABCDEFGHIJKLMNOPQRSTUVWXYZ"[v..v+1])
+        n /= 26
+    }
+    let name = "$prefix+BloodFace${sub.face.ix}"
+    let cm = stream(mut w,"",cmap(sub.glyphs))
+    let file = if sub.cubic {
+        let bytes = cff(sub.glyphs,name)
+        let id = stream(mut w,"/Subtype /CIDFontType0C",bytes)
+        "FontFile3 $id 0 R"
+    } else {
+        let bytes = truetype(sub.glyphs,name)
+        let id = stream(mut w,"/Length1 ${bytes.len()}",bytes)
+        "FontFile2 $id 0 R"
+    }
+    let descriptor = obj(mut w,"<< /Type /FontDescriptor /FontName /$name /Flags 4 /FontBBox [-2000 -2000 3000 3000] /ItalicAngle 0 /Ascent 900 /Descent -250 /CapHeight 700 /StemV 80 /$file >>")
+    let kind = if sub.cubic { "CIDFontType0" } else { "CIDFontType2 /CIDToGIDMap /Identity" }
+    let widths = ""
+    for g in sub.glyphs { widths.push("${g.width} ") }
+    let child = obj(mut w,"<< /Type /Font /Subtype /$kind /BaseFont /$name /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor $descriptor 0 R /W [1 [$widths]] >>")
+    define(mut w,sub.id,"<< /Type /Font /Subtype /Type0 /BaseFont /$name /Encoding /Identity-H /DescendantFonts [$child 0 R] /ToUnicode $cm 0 R >>")
+}
+
+/// Clusters point to bytes, not scalars. A ligature receives its entire
+/// source string; subsequent glyphs for the same cluster get no mapping.
+priv fn cluster(run: fonts.Run, i: u64, text: [u8]) -> str {
+    let lo = run.glyphs[i].cluster.to_u64()
+    if lo >= text.len() || (i > 0 && run.glyphs[i-1].cluster == lo) { return "" }
+    let hi = text.len()
+    if run.rtl {
+        if i > 0 { hi = run.glyphs[i-1].cluster.to_u64() }
+    } else {
+        let j = i+1
+        while j < run.glyphs.len() && run.glyphs[j].cluster == lo { j += 1 }
+        if j < run.glyphs.len() { hi = run.glyphs[j].cluster.to_u64() }
+    }
+    if hi <= lo || hi > text.len() || hi-lo > 128 { return "" }
+    std.text.from_utf8_slice(text[lo..hi]) ?? ""
+}
+priv fn show_run(mut p: Pdf, mut s: str, mut db: fonts.FontDb, run: fonts.Run, text: [u8], x: f32, y: f32, c: base.Color) {
+    if run.glyphs.is_empty() || !(run.size > 0.001 && run.size < 100000.0) || c.a == 0 { return }
+    let ix = p.by_face.get(run.face.ix) ?? p.fonts.len()
+    if ix == p.fonts.len() {
+        let id = reserve(mut p.w)
+        p.fonts.push(Subset { id,face:run.face,codes:Map.new() })
+        p.by_face.insert(run.face.ix,ix)
+    }
+    s.push("q\n")
+    color(mut p,mut s,c,false)
+    if run.synth_bold { color(mut p,mut s,c,true); s.push("${num(run.size/34.0)} w\n") }
+    s.push("BT /F${p.fonts[ix].id} ${num(run.size)} Tf\n")
+    if run.synth_bold { s.push("2 Tr\n") }
+    let tilt = if run.synth_italic { "0.25" } else { "0" }
+    let pen = x
+    for i in 0..run.glyphs.len() {
+        let g = run.glyphs[i]
+        let code = cid(mut p.fonts[ix],mut db,g,run.size,cluster(run,i,text))
+        s.push("1 0 $tilt -1 ${num(pen+g.dx)} ${num(y-g.dy)} Tm <${hex_word(code)}> Tj\n")
+        pen += g.advance
+    }
+    s.push("ET\nQ\n")
+}

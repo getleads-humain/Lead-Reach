@@ -1,0 +1,53 @@
+namespace app
+
+test "Markdown negotiation is opt in and survives the worker protocol" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let normal = parse_batch(.Markdown, ["markdown","example.test"])?
+        assert !net_config(normal.job)?.prefer_markdown
+        let b = parse_batch(.Markdown, ["markdown","--prefer-markdown","example.test"])?
+        assert net_config(Job.decode(b.job.encode())?)?.prefer_markdown
+        let body = r#"{"url":"data:text/markdown,%23%20Title%0A%0A**text**","prefer_markdown":true}"#
+        let r = read_request(.Markdown, body, "")?
+        assert r.job.prefer_markdown
+        let response = render(r.job)
+        assert response.ok() && std.bytes.to_str(response.body)? == "# Title\n\n**text**"
+        let fallback = render(Job { what:.Markdown, prefer_markdown:true, url:"data:text/html,%3Ch1%3ETitle%3C/h1%3E" })
+        assert fallback.ok() && std.bytes.to_str(fallback.body)?.trim() == "# Title"
+        assert (try read_request(.Screenshot, body, "")).is_err()
+    }
+}
+
+test "a static extraction doesn't request geometry but a script can force it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let job = Job { html:.Some("<style>.hidden{display:none}</style><p>shown</p><p class=hidden>lost</p>"), what:.Markdown, timings:true }
+        let plain = render(job)
+        assert plain.ok() && std.bytes.to_str(plain.body)?.trim() == "shown"
+        assert plain.timings.find_index({ t => t.stage == "extraction style" }).is_some()
+        for name in ["layout","paint","font files","font scan span","realm"] {
+            assert plain.timings.find_index({ t => t.stage == name }).is_none()
+        }
+        job.html = .Some("<p id=x style='width:73px'>text</p><script>x.textContent=x.offsetWidth</script>")
+        let forced = render(job)
+        assert forced.ok() && std.bytes.to_str(forced.body)?.trim() == "73"
+        assert forced.timings.find_index({ t => t.stage == "layout" }).is_some()
+        assert forced.timings.find_index({ t => t.stage == "paint" }).is_none()
+    }
+}
+
+test "label textContent slice honors UTF-16 code units for non-ASCII labels" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<label for=a>é12</label><input id=a><label for=b>é34</label><input id=b><p id=out></p><script>'use strict';const b=document.querySelectorAll('input');function sum(s){let t=0;for(let i=0;i<b.length;i++)t+=Number(b[i].labels[0].textContent.slice(2))+s;return t}let acc=0;for(let k=0;k<40;k++)acc+=sum(k%2);document.getElementById('out').textContent=sum(0)+':'+acc;</script>"
+        let r = render(Job { what:.Text, html:.Some(html) })
+        assert r.ok() && std.bytes.to_str(r.body)?.contains("6:280")
+    }
+}
+
+test "the reader projection cannot affect JS style queries or a later evaluation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<style>p{margin-left:39px}</style><p id=x>before</p><script>x.textContent=getComputedStyle(x).marginLeft</script>"
+        let r = render(Job { what:.Markdown, html:.Some(html) })
+        assert r.ok() && std.bytes.to_str(r.body)?.trim() == "39px"
+        let bundle = render(Job { what:.Render, outputs:[.Text,.Evaluate], html:.Some("<p id=x style='margin-left:39px'>a</p>"), source:"getComputedStyle(x).marginLeft" })
+        assert bundle.ok() && std.bytes.to_str(bundle.body)?.contains("39px")
+    }
+}

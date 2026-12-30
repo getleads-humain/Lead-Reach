@@ -1,0 +1,863 @@
+namespace js
+
+test "inherited cache invalidation and assignment" {
+    verify_script("""
+        let p={x:1}, q=Object.create(p), o=Object.create(q);
+        function read(){return o.x}
+        let a=read(); p.x=2; a+=read();
+        q.x=3; a+=read(); delete q.x; a+=read();
+        Object.defineProperty(p,'x',{get(){return 4}});
+        a+read()
+        """, "12")?
+    verify_script("let p={x:1},o=Object.create(p); function inc(){o.x++} inc();inc();o.x+':'+p.x", "3:1")?
+    verify_script("let a=[]; function f(){return a.push(2)} f(); a.push=()=>4; f()+a.length", "5")?
+}
+
+test "dense stores respect holes, negative keys and frozen elements" {
+    verify_script("let a=[1,,3]; Array.prototype[1]=7; a[-1]=4; a[0]=5; a[-1]+a[0]+a[1]", "16")?
+    verify_script("let a=[1];Object.freeze(a);a[0]=2;a[0]", "1")?
+    verify_script("'use strict';let a=[1];Object.freeze(a);try{a[0]=2}catch(e){e.name}", "TypeError")?
+}
+
+test "native stack window survives callbacks and exceptions" {
+    verify_script("let a=[1,2];a.map(x=>Math.max(3,x)+a.push(x)).join(',')", "6,7")?
+    verify_script("try{[1].map(x=>{throw x})}catch(x){Math.max(3,x)}", "3")?
+}
+
+test "numeric bytecodes preserve coercion, signed zero, NaN and overflow" {
+    verify_script("[2147483647+1, 0-2147483647-2, 100000*100000, 1/(0 * -1), 1/(-4%2), 1/(-2147483648%-1)].join()", "2147483648,-2147483649,10000000000,-Infinity,-Infinity,-Infinity")?
+    verify_script("let i=0; if(0/0>=1) i++; if(0/0<1) i++; if(0/0!==1) i++;i", "1")?
+    verify_script("function f(x){return x+(x=3)} f(4)", "7")?
+    verify_script("let o={valueOf(){return 2}}; (o+1)+':'+(o<3?'y':'n')+':'+(o+'!')", "3:y:2!")?
+    verify_script("function f(){let x='1';for(;x<4;x++){} return x+1}f()", "5")?
+    verify_script("function f(){let x=2n;for(;x<4;x++){} return x+1n}f()", "5")?
+    verify_script("let i=0; for(let x=0;x<5;x++){i+=x} i", "10")?
+    verify_script("let a=[];for(let i=0;i<3;i++){a.push(()=>i)}a[0]()+':'+a[2]()", "0:2")?
+}
+
+test "wide binary register and immediate encodings are disjoint" {
+    let source = "function f(){"
+    for i in 0..180 { source.push("let v$i=$i;") }
+    source.push("if(v179<180)return v130+v127+v128+128+127+2147483647}f()")
+    verify_script(source, "2147484287")?
+}
+
+test "name caches guard the environment, TDZ, writeability and global accessors" {
+    verify_script("var x=2;function f(){return x} f(); x=3; f()", "3")?
+    verify_script("globalThis.x=2;function f(){return x} f(); Object.defineProperty(globalThis,'x',{get(){return 9}});f()", "9")?
+    verify_script("let x=2; function f(){let x=3;return ()=>x} x+f()()+x", "7")?
+    verify_script("var x=1;function f(o){with(o){return x}} f({})+f({x:4})", "5")?
+    verify_script("function f(){const x=2;return ()=>{try{x=3}catch(e){return e.name}}} f()()", "TypeError")?
+    verify_script("function f(x=y,y=4){return x}try{f()}catch(e){e.name}", "ReferenceError")?
+    verify_script("function f(x,x){return x} f(1,2)", "2")?
+}
+
+test "global cache does not hide a later lexical declaration" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("globalThis.x=1; function read(){return x} read()", "one")?
+    rt.collect()
+    assert rt.eval_script("let x=7; read()", "two")? == Value.int(7)
+}
+
+test "descending counted backedge reloads the limit, polls and preserves conversions" {
+    verify_script("function f(lo){let s=0;for(let i=8;i>lo;--i){lo++;if(i===7)continue;s+=i}return s}f(0)", "19")?
+    verify_script("function f(){let s=0;for(let i=-2147483647;i>-2147483649;i--)s++;return s}f()", "2")?
+    verify_script("function f(){let s=0;for(let i=5;i>0;i--){if(i===5)i='3';s++}return s}f()", "3")?
+    verify_script("function f(){let x=2n;for(;x>0;x--){} return x-1n}f()", "-1")?
+    verify_script("function f(n){let s=0;for(let i=n;i>0;--i)s+=i;return s}f(0)+':'+f(3)", "0:6")?
+    verify_script("function f(){let n=0,b={valueOf(){return n++}};for(let i=4;i>b;--i){}return n}f()", "3")?
+    // The ascending form still uses the compact opcode.
+    verify_script("function f(){let s=0;for(let i=0;i<5;++i)s+=i;return s}f()", "10")?
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns() + 10000000)
+    assert (try rt.eval_script("(function(){for(let i=2;i>0;--i){i=2}})()", "loop")).is_err()
+    assert rt.terminated
+}
+
+test "counted backedge reloads the limit, polls and preserves conversions" {
+    verify_script("function f(n){let s=0; for(let i=0;i<n;++i){n--;if(i===2)continue;s+=i}return s}f(10)", "8")?
+    verify_script("function f(){let s=0;for(let i=2147483646;i<2147483649;i++)s++;return s}f()", "3")?
+    verify_script("function f(){let s=0;for(let i=0;i<5;i++){if(!i)i='2';s++}return s}f()", "3")?
+    verify_script("function f(){let s=0;for(let i=0;i<3;i++){s+=(s=2)}return s}f()", "6")?
+    verify_script("function f(){let a=[3],b=a;a[0]=(a=[1]);return b[0][0]}f()", "1")?
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns() + 10000000)
+    assert (try rt.eval_script("(function(){for(let i=0;i<2;++i){i=0}})()", "loop")).is_err()
+    assert rt.terminated
+}
+
+test "record shapes keep own attributes, key order and value evaluation order" {
+    verify_script("let i=0,o={b:++i,a:++i,n:{x:++i},i};JSON.stringify(o)", "{\"b\":1,\"a\":2,\"n\":{\"x\":3},\"i\":3}")?
+    verify_script("let i=0,o={a:i++,a:i++};o.a+i", "3")?
+    verify_script("let p={x:7},o={__proto__:p,'2':5,y:1};o.x+o[2]+o.y", "13")?
+    verify_script("Object.defineProperty(Object.prototype,'x',{set(v){throw 1}});let o={x:1,y:2};o.x=4;delete o.y;Object.keys(o)+':'+o.x", "x:4")?
+}
+
+test "leaf callbacks guard inputs, parameters, side effects and coercion" {
+    verify_script("let a=[1,2,'3',4];a.map(x=>x+1).join(':')", "2:3:31:5")?
+    verify_script("[1,2,3].map((x,i)=>i-x).join(':')", "-1:-1:-1")?
+    verify_script("let a=0; [1,2,3].map(x=>{a++;return x+1});a", "3")?
+    verify_script("let a=[1,2,{valueOf(){throw 7}}];try{a.map(x=>x*2)}catch(e){e}", "7")?
+    verify_script("let a=[2,4,3,1];a.sort((x,y)=>y-x);a.join('')", "4321")?
+}
+
+test "array callbacks recheck holes and accessors; native constructors see new.target" {
+    verify_script("""
+        let a=[1,2,3];
+        let b=a.map((x,i)=>{
+            if (!i) { delete a[1]; Object.defineProperty(a,'2',{get(){return 7}}) }
+            return 2*x;
+        });
+        b.join(':')+':'+(1 in b)
+        """, "2::14:false")?
+    verify_script("let p={A:Array};new p.A(1,2,3).join(':')", "1:2:3")?
+    verify_script("try {new Math.abs(-2)} catch(e){e.name}", "TypeError")?
+}
+
+test "argument prefix, receiver snapshots and cache replacement" {
+    verify_script("function f(x,y,z){return [x,y,z].join(':')}f(1,2,3)+' '+f(4)+' '+f()", "1:2:3 4:: ::")?
+    verify_script("let p={v:2,m(x){return this.v+x}};p.m((p={v:1},3))", "5")?
+    verify_script("function f(o){return o.x}let a={x:1};f(a);delete a.x;a.y=2;a.x=3;f(a)", "3")?
+    verify_script("function C(x){this.x=x} C.prototype.f=function(){return this.x};new C(4).f()", "4")?
+}
+
+test "cached property additions stop for new setters or non-extensible receivers" {
+    verify_script("""
+        function C(x){this.x=x}
+        let a=new C(1), b=new C(2), n=0;
+        Object.defineProperty(C.prototype,'x',{set(v){n=v}});
+        let c=new C(7);
+        [a.x,b.x,n,c.x].join(':')
+        """, "1:2:7:")?
+    verify_script("function set(o){'use strict';o.y=3}set({});set({});try{set(Object.preventExtensions({}))}catch(e){e.name}", "TypeError")?
+    verify_script("""
+        function set(o){o.y=3}
+        let p={y:1},mid=Object.create(p),o=Object.create(mid);
+        function read(){return o.y}
+        let first=read(); set(Object.create(p)); set(mid); first+read()
+        """, "4")?
+}
+
+test "receiverless calls do not retain previous receivers" {
+    verify_script("function f(){'use strict';return this} let o={f};o.f();f()===undefined", "true")?
+    verify_script("function f(){'use strict';return this} let o={f};o.f();f(...[1,2])===undefined", "true")?
+    verify_script("function f(){return this}f()===globalThis", "true")?
+}
+
+test "shape snapshots and array iterator windows" {
+    verify_script("let p={a:1,b:2},s='';for(let k in p){s+=k;p.c=3} s", "ab")?
+    verify_script("let o=Object.create({z:3});o.b=1;o[3]=2;let s='';for(let k in o)s+=k;s", "3bz")?
+    verify_script("let a=[1,2],s='';for(let v of a){if(v===1)a.push(3);s+=v} s", "123")?
+    verify_script("let a=[1,,3],s='';Array.prototype[1]=7;for(let v of a)s+=v;s", "173")?
+    verify_script("let it=[1,2,3].values();for(let x of it)break;it.next().value", "2")?
+    verify_script("let a=[1,2],n=0; a[Symbol.iterator]=function(){return {next(){n++;return {done:true}}}}; for(let x of a)n+=9;n", "1")?
+}
+
+test "built-in iterators stepped in place: replaced next, getters, live changes, exhaustion" {
+    verify_script("""
+        let r=[],t=f=>{try{r.push(f())}catch(e){r.push(e.name)}};
+        let ap=Object.getPrototypeOf([].values()),mp=Object.getPrototypeOf(new Map().entries()),sp=Object.getPrototypeOf(new Set().values()),cp=Object.getPrototypeOf(''[Symbol.iterator]());
+        t(()=>{let i=[1,2,3].values();i.next();return [...i]+'|'+[...i]+'|'+i.next().done});
+        t(()=>{let a=[1,,3];Object.defineProperty(Array.prototype,1,{get(){a.push(4);return 9},configurable:true});try{return [...a]+'|'+a.length}finally{delete Array.prototype[1]}});
+        t(()=>{let a=[1,2,3];Object.defineProperty(a,1,{get(){a.length=2;return 7}});return [...a].join()});
+        for(let [p,make] of [[ap,()=>[1,2]],[mp,()=>new Map([[1,2],[3,4]])],[sp,()=>new Set([1,2])],[cp,()=>'xy']])
+            t(()=>{let n=0,old=p.next;p.next=function(){n++;return old.call(this)};try{let [a,,b]=make();return [...make()].join('/')+n+a+b}finally{p.next=old}});
+        t(()=>{let i=[1,2,3].values();i.next=()=>({done:true});return [...i].length});
+        t(()=>{let m=new Map([[1,1],[2,2]]),s='';for(let [k,v] of m){s+=k;if(k<4){m.delete(k);m.set(k+2,v)}}return s+[...m.keys()]+'|'+[...m.values()]});
+        t(()=>{let s=new Set([1,2,3]),i=s.values();i.next();s.clear();s.add(5);return [...i]+'|'+[...i]});
+        t(()=>[...('a'+String.fromCodePoint(0x1F600)+'b'+String.fromCharCode(0xD800))].map(c=>c.length).join());
+        t(()=>{let b=new ArrayBuffer(4,{maxByteLength:8}),u=new Uint8Array(b),s=0;for(let x of u){s+=x+1;if(s===2)b.resize(6)}return s});
+        t(()=>{let b=new ArrayBuffer(4),u=new Uint8Array(b);for(let x of u)structuredClone(b,{transfer:[b]})});
+        t(()=>{let s='';for(let x of new Float32Array([1.5,NaN,-0]))s+=Object.is(x,-0)?'z':x;for(let x of new BigInt64Array([-1n]))s+=typeof x+x;return s});
+        t(()=>{let n=0,p=new Proxy([1,2],{get(o,k,q){n++;return Reflect.get(o,k,q)}});return [...p]+'|'+n});
+        t(()=>{let [,a,,...b]=[1,2,3,4,,6];return a+'|'+b.length+(1 in b)+b});
+        t(()=>[...[5,6].entries()].join('/')+[...[5,6].keys()]+[...(function(){return arguments})(7,8)]);
+        t(()=>{let i=[1,2,3].values(),[a]=i;return a+[...i].join()});
+        t(()=>[...ap].length);
+        r.join(';')
+        ""","2,3||true;1,9,3,4|4;1,7;1/261undefined;1,2/3,461,2undefined;1/261undefined;x/y6xundefined;0;123454,5|2,1;5|;1,2,1,1;6;TypeError;1.5NaNzbigint-1;1,2|6;2|3true4,,6;0,5/1,60,17,8;12,3;TypeError")?
+}
+
+test "inline expression guards: changed method receiver, missing fields, new getter and string addition" {
+    verify_script("""
+        function f(){return this.x+this.y}
+        let o={x:1,y:2,f}, z={x:'x',y:'y',f};
+        let n=o.f()+o.f(); Object.defineProperty(o,'y',{get(){return 10}});
+        n+':'+o.f()+':'+z.f()
+        ""","6:11:xy")?
+    verify_script("let o={x:1,m(){return this.x+1}};o.m();delete o.x;String(o.m())", "NaN")?
+    verify_script("function make(n){return x=>n+=x}let a=make(3),b=make(7); a(1)+a(1)+b(1)+':'+a('!')", "17:5!")?
+    verify_script("function f(x,y){return x+y}f(1,2);f(2,3);f(3,'a')", "3a")?
+    verify_script("function f(x,y){return x-y}f(1,2);f(2,3);f(4)", "NaN")?
+}
+
+test "inherited accessors keep receiver, side effects, replacements and strict write errors" {
+    verify_script("""
+        let p={get x(){return ++this.count},set x(v){this.count=v}}, o=Object.create(p);
+        function read(){return o.x}
+        function put(v){o.x=v}
+        put(1); let s=read()+read();put(6);s+=read();
+        Object.defineProperty(p,'x',{get(){return 100}});
+        s+read()
+        """, "112")?
+    verify_script("""
+        'use strict';let p={get x(){return 4}},o=Object.create(p);
+        function inc(){o.x++} try{inc()}catch(e){e.name}
+        """, "TypeError")?
+    verify_script("let p={get x(){return 3}},o=Object.create(p);function f(){return o.x} f();Object.defineProperty(o,'x',{value:7});f()", "7")?
+}
+
+test "scalar calls preserve recursion, overflow, call target changes and ordinary coercion" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let v = rt.eval_script("function sum(x){if(x<1)return 0;return x+sum(x-1)} sum(12)", "sum")?
+    assert v == Value.int(78)
+    assert rt.funcs[1].scalar != 0
+    assert rt.eval_script("let old=sum;sum=x=>7;old(4)", "reassigned")? == Value.int(11)
+    assert rt.eval_script("sum=old;old({valueOf(){return 3}})", "coercion")? == Value.int(6)
+    assert rt.eval_script("function prod(x){if(x<2)return 1;return x*prod(x-1)}prod(14)", "wide")?.as_num() == 87178291200.0
+    assert rt.eval_script("function rec(n,x){if(n==0)return x;return rec(n-1,x+1)}rec(250,10)", "deep")? == Value.int(260)
+    assert rt.eval_script("function alt(n){return n<=0 ? 1 : alt(n-1)+2}alt(5)", "branch")? == Value.int(11)
+}
+
+test "unbounded scalar recursion still hits stack or deadline" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns() + 100000000)
+    assert (try rt.eval_script("function spin(n){return spin(n+1)}spin(0)", "recursive")).is_err()
+    assert rt.frames.is_empty() && rt.top == 0
+}
+
+test "inline prototype address and atom-key reads recheck changes" {
+    verify_script("""
+        let p={x:1},o=Object.create(p);function get(){return o.x}
+        let a=get();p.x=2;a+=get();delete p.x;p.x=5;a+get()
+        """, "8")?
+    verify_script("""
+        function sum(o){let n=0;for(let key in o)n+=o[key];return n}
+        let v={a:1,b:2,get c(){return this.a+this.b}};
+        sum(v)+sum({a:5,b:7})
+        """, "18")?
+}
+
+test "all fused comparisons coexist with class and resource opcodes" {
+    verify_script("""
+        class A {}
+        class B extends A { constructor(){super()} }
+        function compare(a,b) {
+            using item = null;
+            let n=0;
+            if(a==b)n+=1; if(a!=b)n+=2; if(a===b)n+=4; if(a!==b)n+=8;
+            if(a<b)n+=16; if(a<=b)n+=32; if(a>b)n+=64; if(a>=b)n+=128;
+            return n;
+        }
+        new B(); [compare(1,2),compare(2,1),compare(1,1),compare(1,"1")].join()
+        """, "58,202,165,169")?
+}
+
+
+test "shape enumeration rechecks deleted properties and keeps the original source" {
+    verify_script("let o={a:1,b:2,c:3},s='';for(let k in o){s+=k;delete o.b;o={}}s", "ac")?
+}
+
+test "discarded compound assignments preserve snapshots across callees, eval and arguments" {
+    verify_script("function id(x){return x}function f(){let i=2;i+=id(i=4);return i} f()", "6")?
+    verify_script("function f(){let i=2;function change(){i=4;return 7} i+=change();return i} f()", "9")?
+    verify_script("function f(){let i=2;i+=eval('i=4;7');return i} f()", "9")?
+    verify_script("function f(){let i=2;let o={get m(){i=5;return ()=>7}}; i+=o.m();return i} f()", "9")?
+    verify_script("function id(x){return x}function f(){let a=[3],b=a;a[0]=id(a=[1]);return b[0][0]}f()", "1")?
+}
+
+test "receiver calls reload inherited data, overflow slots and accessor results" {
+    verify_script("""
+        function C(){this.x=3}
+        C.prototype.m=function(){return this.x};
+        function call(o){return o.m()}
+        let o=new C, s=call(o)+call(o);
+        C.prototype.m=function(){return this.x*2};
+        s+=call(o);
+        Object.defineProperty(C.prototype,'m',{get(){this.x++;return function(){return this.x}}});
+        [s,call(o),call(o)].join(':')
+        """, "12:4:5")?
+    verify_script("""
+        function call(o){return o.m()}
+        let a={x:1,m(){return this.x}},b={a:1,b:2,c:3,d:4,m(){return this.c}};
+        let sum=call(a)+call(b);b.e=5;b.f=6;b.g=7;b.h=8;call(b)+sum
+        ""","7")?
+    verify_script("function f(o){return o.m?.()}f({})", "undefined")?
+    verify_script("function f(o){return o.m()} f({m:()=>4})", "4")?
+}
+
+test "enum exhaustion preserves direct targets on both snapshot and descriptor paths" {
+    verify_script("""
+        function keys(o){let k='none';for(k in o){}return k}
+        [keys({}),keys({a:1,b:2}),keys(Object.create({z:3})),keys([10,20])].join(':')
+        """, "none:b:z:1")?
+    verify_script("function f(){for(var k in {a:1,b:2}){}return k} f()", "b")?
+    verify_script("let a=[];for(let k in {a:1,b:2})a.push(()=>k);a[0]()+a[1]()", "ab")?
+    verify_script("function f(o){let i=0;for(let k in o){delete o.b;i++}return i}f({a:1,b:2})","1")?
+}
+
+test "watched spill addresses survive replacement and prototype growth" {
+    verify_script("""
+        let p={a:1,b:2,c:3,d:4,m(){return 1},get z(){return this.a}}, o=Object.create(p);
+        function read(){return o.m()+o.z}
+        let n=read()+read();
+        for(let i=0;i<100;i++)p["e"+i]=i;
+        n+=read();p.m=()=>3;
+        Object.defineProperty(p,"z",{get(){return 5}});
+        n+read()
+        """, "14")?
+}
+
+test "packed literals include high pool indexes and template sites" {
+    verify_script("function f(x){return 21+x}f(1)+f(2)", "45")?
+    verify_script("function tag(t){return t}function f(){return tag`abc`}f()===f()", "true")?
+    let s = "function f(){let total=0;"
+    for _ in 0..66000 { s.push("7;") }
+    s.push("return 12345}f()")
+    verify_script(s,"12345")?
+}
+
+test "native text conversion handles int limits, Latin-1, non-BMP and lone surrogate" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.to_text(Value.int(std.i32.MIN))? == "-2147483648"
+    assert rt.to_text(Value.int(std.i32.MAX))? == "2147483647"
+    assert rt.to_text(rt.str("x-api"))? == "x-api"
+    assert rt.to_text(rt.str("é"))? == "é"
+    assert rt.to_text(rt.str("😀"))? == "😀"
+    assert rt.to_text(rt.str_unit(0xD800))? == "�"
+}
+
+test "watched accessor spill slots survive a collection and prototype shadowing" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("""
+        let p={a:1,b:2,c:3,d:4,get z(){return this.a},set z(v){this.a=v}};
+        let q=Object.create(p),o=Object.create(q);
+        function read(){return o.z} function put(v){o.z=v}
+        read();put(6);read()
+        """, "one")?
+    rt.collect()
+    assert rt.eval_script("read()", "gc")? == Value.int(6)
+    assert rt.eval_script("for(let i=0;i<60;i++)p['q'+i]=i;put(9); read()", "grow")? == Value.int(9)
+    assert rt.eval_script("Object.defineProperty(q,'z',{value:11});read()", "shadow")? == Value.int(11)
+}
+
+test "receiver and argument evaluation order across fused calls" {
+    verify_script("""
+        function pass(o,x){return o.inner.get(x)}
+        let obj={inner:{v:3,get(x){return this.v+x}}};
+        pass(obj,1)+pass(obj,2)
+        ""","9")?
+    verify_script("""
+        function pass(o,x){return o.push(x)}
+        let a=[];pass(a,3);pass(a,7);a.join(':')
+        ""","3:7")?
+    verify_script("""
+        function pass(){let x=2;let o={get m(){x=3;return a=>a}}; return o.m(x)}
+        pass()
+        ""","3")?
+    verify_script("""
+        function pass(o){let a=o;return a.m(a={x:7})}
+        pass({x:3,m(b){return this.x+b.x}})
+        ""","10")?
+}
+
+test "function-local cache indexes survive lazy compilation and generator resumption" {
+    let source = "let p={x:2,y:3,m(a){return this.x+a}},r=0;"
+    for _ in 0..290 { source.push("r+=p.m(p.y);") }
+    source.push("function* g(o){yield o.x;yield o.m(o.y)}let it=g(p);r+=it.next().value;p.x=4;r+=it.next().value;r")
+    verify_script(source,"1459")?
+    verify_script("let p={x:3,y:7,m(){return this.x+this.y}};p.m()+p.m()", "20")?
+}
+
+test "argument field projections use the current slot or fall back to a normal call" {
+    verify_script("""
+        let read = row => row.id, a = {id: 1}, out = [read(a)], calls = 0;
+        a.id = 2; out.push(read(a)); a.more = 3; out.push(read(a));
+        Object.defineProperty(a, "id", {get(){ calls++; return 4 }});
+        out.push(read(a), read(new Proxy({id: 5}, {get(o,k){calls++;return o[k]}})), calls);
+        for(let v of [3, {}, null]) try { out.push(String(read(v))) } catch(e) { out.push(e.name) }
+        out.join(":")
+        """, "1:2:2:4:5:2:undefined:undefined:TypeError")?
+    verify_script("""
+        function pick(a,b){return b.id}
+        let a = {id: 1}, b = {id: 2}, s = pick(a,b) + ":" + pick(b,a);
+        try { pick(a) } catch(e) { s += ":" + e.name }
+        s
+        """, "2:1:TypeError")?
+    verify_script("""
+        let calls = 0, o = {get touch(){calls++}, read(row){this.touch; return row.id}};
+        o.read({id: 1}); o.read({id: 2}); calls
+        """, "2")?
+}
+
+test "projection calls recheck shapes, array holes, length and getters" {
+    verify_script("""
+        function Box(a){this.a=a}
+        Box.prototype.size=function(){return this.a.length};
+        Box.prototype.at=function(i){return this.a[i]};
+        Box.prototype.get=function(){return this.a};
+        let b=new Box([1,2]),n=b.size()+b.at(1)+b.get()[1];
+        b.get().push(3);n+=b.size()+b.at(2);
+        delete b.a[1];Array.prototype[1]=7;n+=b.at(1);
+        let calls=0;Object.defineProperty(b,'a',{get(){calls++;return [4]}});
+        n+=b.size()+b.at(0);n+':'+calls
+        ""","24:2")?
+    verify_script("let a={x:1,get y(){return 4}},b={x:2,y:5};function f(o,p){let s=0;for(let k in o)s+=p[k];return s}f(a,a)+f(a,b)","12")?
+}
+
+test "equality branches distinguish strict null from loose nullish" {
+    verify_script("""
+        function classify(x) {
+          let n=0;if(x==null)n+=1;if(x!=null)n+=2;
+          if(x===null)n+=4;if(x!==null)n+=8;return n;
+        }
+        [classify(null),classify(undefined),classify({valueOf(){throw 1}}),classify(0)].join()
+        ""","5,9,10,10")?
+}
+
+test "shape prefixes and ordinary enumeration do not read getters or lose shadows" {
+    verify_script("""
+        let proto={shadow:1,tail:1}, o=Object.create(proto), reads=0;
+        Object.defineProperty(o,'shadow',{get(){++reads}});
+        Object.defineProperty(o,'own',{get(){++reads},enumerable:true});
+        o[Symbol()]=true; o.removed=true; o.last=true; delete o.removed;
+        let s='';for(let k in o)s+=k+':';
+        [s,reads,'shadow' in o,'removed' in o,'tail' in o].join()
+        """, "own:last:tail:,0,true,false,true")?
+    verify_script("""
+        function make(n){let a={};for(let i=0;i<n;++i)a['p'+i]=i;return a}
+        let a=make(3), b=make(9), c=make(20);
+        [a.p3,b.p9,c.p9,'p9' in b,'p3' in a,'p8' in b].join()
+        """, ",,9,false,false,true")?
+    verify_script("""
+        let hits=0,p=new Proxy({b:2},{has(){++hits;return true}});
+        let o=Object.create(p);o.a=1;
+        ['a' in o,'other' in o,hits,'length' in [],0 in [7]].join()
+        """, "true,true,1,true,true")?
+}
+
+test "regexp cache compares both string widths and retains the original pattern" {
+    verify_script("""
+        let a=[];
+        for (const s of ['café','ca文é','café','ca文é','ca文x','café']) {
+            let r=new RegExp(s,'i');a.push(r.test('CAFÉ')+':'+r.source);
+        }
+        a.join()
+        """, "true:café,false:ca文é,true:café,false:ca文é,false:ca文x,true:café")?
+}
+
+test "polymorphic method sites guard every inherited slot through mutation and collection" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("""
+        function send(o){return o.m()}
+        let p={m(){return 1}}, q={m(){return 2}}, mid=Object.create(p);
+        let a=Object.create(mid), b=Object.create(q), c={m(){return 3}};
+        for(let i=0;i<50;i++) if(send(a)+send(b)+send(c)!==6)throw 'miss';
+        """, "warm.js")?
+    rt.collect()
+    assert rt.eval_script("""
+        p.m=()=>4;
+        let s=send(a)+send(b);
+        Object.defineProperty(mid,'m',{get(){return ()=>5},configurable:true});
+        s+=send(b)+send(a);delete mid.m;
+        s+=send(a);Object.setPrototypeOf(a,q);
+        s+send(a)+send(c)
+        ""","changed.js")? == Value.int(22)
+}
+
+test "repeated method frames preserve missing arguments, exceptions and borrowed windows" {
+    verify_script("""
+        const obj={total:0, inc(a,b=2) {
+          this.total+=a+b;if(this.total>10)throw this.total;
+          return arguments.length;
+        }};
+        let s=0;for(let i=0;i<5;i++){try{s+=obj.inc(1)}catch(n){s+=n}}
+        s+':'+obj.total
+        ""","30:15")?
+    verify_script("""
+        let calls=0;
+        function f(n){'use strict';calls++;return n?this.run(n-1):this.x}
+        let a={run:f,x:4};a.run(5)+a.run(7)+calls
+        ""","22")?
+    verify_script("""
+        let a={m(x,y){return [this.v,x,y,arguments.length].join(':')},v:9};
+        a.m(1,2);a.m(3);a.m()
+        ""","9:::0")?
+}
+
+test "one-hop name hits re-read both environments, including after direct eval" {
+    verify_script("""
+        function factory(x){
+          return function(n){
+            let t=1;
+            return function(){ t+=n; x+=t; return x }
+          }
+        }
+        let a=factory(1)(2), b=factory(10)(3);
+        [a(),b(),a(),b()].join()
+        ""","4,14,9,21")?
+    verify_script("""
+        function make(x){
+          return function(){
+            let t=0;
+            function read(){t++;return x}
+            let before=read();
+            eval('var x=7');
+            return before+':'+read()+':'+t
+          }
+        }
+        make(3)()
+        """, "3:7:2")?
+    verify_script("""
+        function f(){
+          let o={x:11}, x=1;
+          with(o){let y=2;function g(){return x+y}
+            let first=g();o[Symbol.unscopables]={x:true};return first+':'+g()}
+        }
+        f()
+        ""","13:3")?
+    verify_script("""
+        function a(){const x=9;return function(){let y=0;
+          function inc(){y++;x++}
+          try{inc()}catch(e){try{inc()}catch(f){return f.name+':'+y}}
+        }}
+        a()()
+        ""","TypeError:2")?
+}
+
+test "lookup distinguishes short prefixes from table extensions at every length" {
+    verify_script("""
+        function make(n){let a={};for(let i=0;i<n;++i)a['k'+i]=i;return a}
+        let objects=[];
+        for(let i=0;i<=12;++i)objects.push(make(i));
+        let good=true;
+        for(let i=0;i<=12;++i)for(let k=0;k<=12;++k){
+          const key='k'+k,o=objects[i];
+          if((key in o)!==(k<i)||o[key]!== (k<i?k:undefined))good=false
+        }
+        good
+        ""","true")?
+}
+
+test "constants fold and operate like the expressions they replace" {
+    verify_script("""
+        let o={a:1}, r=[];
+        r.push(void 0===undefined, !0, !1, -1, 1/-0, typeof -1, !5, 3-(-1), 'x'==='x', o.zz===void 0);
+        r.push([1,,2].length, [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17].length, [[],[1,[2]]].length, 1 in [1,,3], 0 in [1]);
+        let i=1; r.push([i++,i++,i].join('-'));
+        function tag(s,...v){return s.raw.join('|')+v}
+        r.push(tag`a$${void 0}b$${1}c`, tag`q`);
+        r.join()
+        ""","true,true,false,-1,-Infinity,number,false,4,true,true,3,17,2,false,true,1-2-3,a|b|c,1,q")?
+}
+
+test "wide object literals keep key order, function names and distinct objects" {
+    verify_script("""
+        function make(v){return {a:1,b:function(){return this.a+v},c:()=>v,d:function named(){},e:{f:[v]},g:'x',h:null}}
+        let x=make(1), y=make(2);
+        y.e.f.push(3); x.i=9; delete y.g;
+        [Object.keys(x).join(''),Object.keys(y).join(''),x.b.name,x.c.name,x.d.name,x.b(),y.b(),y.c(),x.e.f.length,y.e.f.length].join()
+        ""","abcdeghi,abcdeh,b,c,named,2,3,2,1,2")?
+}
+
+test "a remembered absent property appears once any object of the chain gets it" {
+    verify_script("""
+        class A{} class B extends A{}
+        let b=new B(), r=[];
+        function read(o){return o.late}
+        for(let i=0;i<3;i++)r.push(read(b));
+        A.prototype.late=1; r.push(read(b));
+        delete A.prototype.late; r.push(read(b));
+        Object.prototype.late=2; r.push(read(b)); delete Object.prototype.late; r.push(read(b));
+        Object.setPrototypeOf(A.prototype,{late:3}); r.push(read(b));
+        let d={}; for(let i=0;i<600;i++)d['k'+i]=i; delete d.k3;
+        r.push(read(d),read(d)); d.late=4; r.push(read(d));
+        b.late=5; r.push(read(b));
+        r.map(String).join()
+        ""","undefined,undefined,undefined,1,undefined,2,undefined,3,undefined,undefined,4,5")?
+}
+
+test "methods of strings are looked up again after a change" {
+    verify_script("""
+        let r=[];
+        function first(s){return s.first&&s.first()}
+        function up(s){return s.trim().length+s.length}
+        r.push(first('a'),first('b'));
+        String.prototype.first=function(){return typeof this+this[0]};
+        r.push(first('cd'));
+        String.prototype.first=function(){'use strict';return typeof this};
+        r.push(first('cd'),first({first(){return 'own'}}),first('e'));
+        delete String.prototype.first; Object.prototype.first=()=>7; r.push(first('x'),first(3));
+        delete Object.prototype.first; r.push(first('x'),up(' ab '),up('é€'));
+        r.map(String).join()
+        ""","undefined,undefined,objectc,string,own,string,7,7,undefined,6,4")?
+}
+
+test "indexed reads and writes off the dense path" {
+    verify_script("""
+        let r=[],a=[1,,3];
+        r.push(a[1],a[9],a[-1],'héllo'[1],'a'[5],'x'[-1],'x'['length']);
+        a[3]=4; a[4]=5; a[1]=2; r.push(a.join(''),a.length);
+        let f=Object.freeze([1]); f[1]=2; f[0]=9; r.push(f.join());
+        let n=Object.preventExtensions([1,,]); n[1]=1; n[2]=2; r.push(n.length,1 in n);
+        let l=[1]; Object.defineProperty(l,'length',{writable:false}); l[1]=2; r.push(l.length);
+        let t=new Uint8Array(2); t[0]=257; t[5]=1; t['1.5']=3; r.push(t[0],t[1],t[5],t['1.5']);
+        let o={x:1,get y(){return this.x+1}}, k='y'; r.push(o[k]); k='x'; o[k]=5; k='y'; r.push(o[k],o['no']);
+        let ro=Object.freeze({q:1}), q='q'; ro[q]=2; r.push(ro[q]);
+        Array.prototype[7]='p'; let h=[]; h[8]=1; r.push(h[7],[][7]); delete Array.prototype[7];
+        Object.defineProperty(Array.prototype,'2',{set(v){r.push('set'+v)},configurable:true}); let s=[0,1]; s[2]=8; r.push(s.length); delete Array.prototype[2];
+        (function(){arguments[0]=6;r.push(arguments[0],arguments[1])})(1);
+        r.map(String).join()
+        ""","undefined,undefined,undefined,é,undefined,undefined,1,12345,5,1,2,false,1,1,0,undefined,undefined,2,6,undefined,1,p,p,set8,2,6,undefined")?
+}
+
+test "equality and unary shortcuts agree with the rules" {
+    verify_script("""
+        let v=[undefined,null,true,false,0,-0,NaN,1,1.5,'','1','a',1n,0n,{},[]], out='';
+        function se(a,b){return a===b} function le(a,b){return a==b}
+        for(let x of v)for(let y of v)out+=+se(x,y)+''+ +le(x,y);
+        let h=0;for(let c of out)h=(h*31+c.charCodeAt(0))|0;
+        let s='a'; s+='b'; let w='ab';
+        [h===(()=>{let g=0;for(let x of v)for(let y of v)for(let c of [Object.is(x,y)&&x===x||x===0&&y===0?1:0,[x].findIndex(z=>z==y)+1])g=(g*31+String(c).charCodeAt(0))|0;return g})(),s===w,s!=w,-s,+'3',!'',~'2',-(-2147483648),typeof null,typeof se,-0===0,1/-(0)].join()
+        ""","true,true,false,NaN,3,true,-3,2147483648,object,function,true,-Infinity")?
+}
+
+test "a symbol as the key of a failed read is named, not read as text" {
+    verify_script("""
+        class A{#x=1;static r(o){return o.#x} static w(o){o.#x=2}}
+        let r=[];
+        for(let f of [()=>A.r(null),()=>A.w(undefined),()=>null[Symbol('zz')],()=>{undefined[Symbol()]=1}])try{f()}catch(e){r.push(e.name+e.message.includes('zz'))}
+        r.join()
+        ""","TypeErrorfalse,TypeErrorfalse,TypeErrortrue,TypeErrorfalse")?
+}
+
+test "own property cache reads and writes across shapes" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let got = rt.eval_script("""
+      let a={x:1,y:2}, b={z:4,x:3};
+      function bump(o){ for(let i=0;i<200;i++){ o.x=o.x+1; o.x } return o.x }
+      [bump(a),bump(b)].join(',')
+      """, "own-cache.js")?
+    assert rt.to_utf8(got) == "201,203"
+}
+
+test "own property cache falls back after an inherited accessor replaces it" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let got = rt.eval_script("""
+      let o={x:1,y:2}; function write(v){o.x=v;return o.x}; write(3);
+      delete o.x; Object.setPrototypeOf(o,{get x(){return 9},set x(v){this.y=v}});
+      [write(7),o.y].join(',')
+      """, "own-cache-accessor.js")?
+    assert rt.to_utf8(got) == "9,7"
+}
+
+test "a cached typed array length follows its buffer and any replaced getter" {
+    let read = "function read(a){let n;for(let i=0;i<3;i++)n=a.length;return n}"
+    verify_script("${read}[new Uint8Array(5),new Uint16Array(4),new Float64Array(3),new Uint8Array(new ArrayBuffer(8),2,3),new Uint8ClampedArray(0)].map(read).join()", "5,4,3,3,0")?
+    verify_script("${read}let b=new ArrayBuffer(8,{maxByteLength:16}),a=new Uint8Array(b,4,4),w=new Uint16Array(b),r=[read(a),read(w)];b.resize(6);r.push(read(a),read(w));b.resize(16);r.push(read(a),read(w));r.join()", "4,4,0,3,4,8")?
+    verify_script("${read}let a=new Uint8Array(4),r=[read(a)];a.buffer.transfer();r.push(read(a));r.join()", "4,0")?
+    verify_script("${read}let a=new Uint8Array(4),b=new Uint8Array(6);Object.defineProperty(b,'length',{get(){return 'own'}});[read(a),read(b),read(a)].join()", "4,own,4")?
+    verify_script("${read}let a=new Uint8Array(4),p=Object.getPrototypeOf(Uint8Array.prototype),r=[read(a)];Object.defineProperty(p,'length',{get(){return 'new'}});r.push(read(a));r.join()", "4,new")?
+    verify_script("${read}class T extends Uint8Array{get length(){return super.length*2}};[read(new Uint8Array(4)),read(new T(4)),read([1,2]),read('abc')].join()", "4,8,2,3")?
+    verify_script("${read}let a=new Uint8Array(4),b=new Uint8Array(4),c=new Uint8Array(4),r=[read(a)];Object.setPrototypeOf(a,[1,2]);Object.setPrototypeOf(b,function(x,y,z){});Object.setPrototypeOf(c,null);r.push(read(a),read(b),read(c));r.join()", "4,2,3,")?
+}
+
+test "switches over constants choose what comparing one by one would" {
+    verify_script("""
+        function f(x){switch(x){case 1:return 'a';case 2:case 3:return 'b';case 'x':return 'c';case '7':return 'd';
+            case null:return 'e';case void 0:return 'f';case true:return 'g';case 1.5:return 'h';case -0:return 'i';case 1:return 'z';default:return '-'}}
+        let half='x7'; [1,2,3,'x',half[0],half.slice(0,1),7,'7',half[1],null,undefined,true,false,1.5,0,-0,NaN,1n,{},'1',3*0.5,Symbol(),''+(3+4)].map(f).join('')
+        """, "abbccc-ddefg-hii----h-d")?
+    // Default in the middle, falling through, and tests that run code: only up to the one that matches.
+    verify_script("""
+        let log=''; function t(n){log+=n;return n}
+        function f(x){let s='';switch(x){case 1:s+=1;case 2:s+=2;break;default:s+='d';case 3:s+=3;case 4:s+=4;break;case t(5):s+=5;case 6:s+=6;case 7:case 8:case 9:s+=9;break;case t(10):s+='t'}return s}
+        [1,2,3,4,5,6,9,10,11,'a'].map(f).join()+' '+log
+        """, "12,2,34,4,569,69,9,t,d34,d34 555510510510")?
+    // Integers that arrive as sums of doubles, and strings put together at run time.
+    verify_script("""
+        function f(x){switch(x){case 'ab':return 1;case 'cd':return 2;case 3:return 3;case 4:return 4;case 3e9:return 5}return 0}
+        let a='a',n=1.5; [f(a+'b'),f('c'+'d'.slice(0)),f(n+n),f(n*2+1),f(2e9+1e9),f(a+'c')].join()
+        """, "1,2,3,4,5,0")?
+}
+
+test "switches with large tables can start probing throughout the table" {
+    // Check the distribution without compiling a script with hundreds of thousands of cases.
+    let size = case_slots(300_000)
+    let regions: u32 = 0
+    for i in 0..128 {
+        let slot = case_hash(Value.int(i.to_i32()).bits) & (size - 1)
+        regions |= 1u32 << (slot / (size / 8))
+    }
+    assert regions == 255
+}
+
+test "constructors size instances for the names they set, whatever happens to them later" {
+    verify_script("""
+        function Node(kind) {
+            this.a=this.b=this.c=null; this.d=1; this.e=2; this.f=3; this.g=4; this.kind=kind; this.d=5
+        }
+        Node.prototype.sum=function(){return this.d+this.e+this.f+this.g}
+        let list=[]; for(let i=0;i<20;i++) list.push(new Node(i));
+        list[3].later='x'; delete list[4].e; list[5].z=1;
+        let other=new Node('o'); Object.setPrototypeOf(other,{sum(){return 'moved'+this.g}});
+        [Object.keys(list[0]).join(''), list[19].sum()+list[19].kind, list[3].later, list[4].e, other.sum()].join()
+        """, "cbadefgkind,33,x,,moved4")?
+    // A setter of the prototype still decides, also once the site knows the shape.
+    verify_script("""
+        let seen=[]; function P(){this.a=1;this.b=2;this.c=3;this.d=4;this.e=5;this.f=6}
+        new P; new P; Object.defineProperty(P.prototype,'f',{set(v){seen.push(v)}});
+        let o=new P; [Object.keys(o).length, seen.join(), o.f].join()
+        """, "5,6,")?
+    verify_script("""
+        class A{constructor(){this.a=1;this.b=2;this.c=3}} class B extends A{x=9;constructor(){super();this.d=4;this.e=5;this.f=6}}
+        let o=new B; Object.entries(new B).join(';')+(o instanceof A)
+        """, "a,1;b,2;c,3;x,9;d,4;e,5;f,6true")?
+    verify_script("""
+        function S(k){this.a=1;switch(k){case 0:this.b=1;break;case 1:this.c=2;break;case 'two':this.d=3;break;case 3:this.e=4;break;case 4:this.f=5;break;default:this.g=6}this.h=7}
+        [0,1,'two',3,4,5].map(k=>Object.entries(new S(k)).join(':')).join(';')
+        """, "a,1:b,1:h,7;a,1:c,2:h,7;a,1:d,3:h,7;a,1:e,4:h,7;a,1:f,5:h,7;a,1:g,6:h,7")?
+    // Numbers of cases and constants that look like instructions to whoever counts the names.
+    let many = "function M(k){switch(k){"
+    for i in 0..400 { many.push("case ${i * 7919}:this.v=$i;break;") }
+    many.push("}this.w=1} let r=0; for(let i=0;i<400;i++) r+=new M(i*7919).v; r+':'+Object.keys(new M(-1))")
+    verify_script(many, "79800:w")?
+    verify_script("function F(){this.n=1;this.n+=2;this.n++;this.m=this.n=this.n*2} let f=new F; f.n+':'+f.m", "8:8")?
+    let source = "function Big(){"
+    for i in 0..200 { source.push("this.p$i=$i;") }
+    source.push("} let o=new Big; o=new Big; Object.keys(o).length+':'+o.p0+':'+o.p119+':'+o.p120+':'+o.p199")
+    verify_script(source, "200:0:119:120:199")?
+}
+
+test "derived constructors reserve inline slots for distinct writes after super" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let o = rt.eval_script("""
+        class A { constructor() { this.a=this.b=this.c=this.d=this.e=this.f=this.g=this.h=0 } }
+        class B extends A {
+            constructor(flag) {
+                super();
+                this.i=1; this.i++;
+                if (flag) this.j=2;
+                let other={}; other.k=this.l;
+            }
+        }
+        new B(false)
+        """, "derived-slots.js")?
+    assert rt.shapes[rt.shape_of(o.ix())].inline_slots == 10
+}
+
+test "constructors cap inline slots for conditional writes" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let source = "class Base { constructor() {} } class Big extends Base { constructor(flag) { super(); if (flag) {"
+    for i in 0..130 { source.push("this.p$i=$i;") }
+    source.push("} } } new Big(false)")
+    let o = rt.eval_script(source, "conditional-slots.js")?
+    assert rt.shapes[rt.shape_of(o.ix())].inline_slots == 120
+}
+
+test "derived constructors reserve inline slots when the base class has no constructor" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let o = rt.eval_script("""
+        class A { x=0 }
+        class B extends A {}
+        class C extends B { constructor() { super(); this.a=this.b=this.c=this.d=this.e=this.f=1 } }
+        new C
+        """, "implicit-base.js")?
+    assert rt.shapes[rt.shape_of(o.ix())].inline_slots >= 6
+}
+
+test "rooted callbacks reload captures, guard fields and bail out without replaying effects" {
+    verify_script("""
+        function run(s) {
+            let a=[1,2,,4], calls=0;
+            Object.defineProperty(a,1,{get(){ s++; calls++; return 2 }});
+            let b=a.map(x=>x+s);
+            return b.join()+':'+calls+':'+b.reduce((n,x)=>n+x+s,0);
+        }
+        run(3)
+        """, "4,6,,8:1:30")?
+    verify_script("""
+        let calls=0, o={n:1}, a=[o,o,{get n(){ calls++; return 7 }},o];
+        let before=a.map(x=>x.n).join();
+        Object.defineProperty(o,'n',{get(){calls++; throw 'stop'}});
+        try {a.map(x=>x.n)} catch(e) {before+':'+calls+':'+e}
+        """, "1,1,7,1:2:stop")?
+    verify_script("""
+        function run(k) {
+            let a=[2,3,{valueOf(){k++;return 4}},5];
+            return a.map(x=>x+k).join()
+        }
+        run(1)
+        """, "3,4,5,7")?
+    verify_script("let a=[2,3]; a.map(function(x){return this.k+x},{k:4}).join()", "6,7")?
+}
+
+test "the callback tier uses the current closure and exits for coercion and polling" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let f = rt.eval_script("function make(n){return x=>x+n} let f=make(5); f(1); f", "callbacks")?
+    let n = rt.hidden(f, 0).ix()
+    assert rt.funcs[n].callback
+    assert callback_value(rt, n, f, [Value.int(7)]) == Value.int(12)
+    assert callback_value(rt, n, f, [NULL]).is_empty()
+    let g = rt.eval_script("let g=make(9);g", "second")?
+    assert callback_value(rt, n, g, [Value.int(7)]) == Value.int(16)
+    rt.gc_stress = true
+    assert rt.eval_script("[1,2,3].map(g).reduce((a,b)=>a+b)", "stress")? == Value.int(33)
+    rt.set_deadline(1)
+    rt.unweighed = 0
+    assert (try rt.call_rooted(g, UNDEFINED, [Value.int(7)])).is_err()
+    assert rt.terminated
+}
+
+test "captured loop bounds change, coerce and throw on the next test" {
+    verify_script("""
+        function run(n) {
+            function count() {
+                let t=0;
+                for(let i=0;i<n;i++){ if(i===2){n=4; continue} t+=i }
+                return t
+            }
+            return count()
+        }
+        run(9)+':'+run(0)
+        """, "4:0")?
+    verify_script("""
+        function run(n) {
+            let hits=0;
+            function count() {
+                let t=0;
+                try { for(let i=0;i<n;i++){ t+=i; if(i===2)n={valueOf(){ if(++hits===2)throw 9;return 8 }} } }
+                catch(e) { return t+':'+hits+':'+e }
+            }
+            return count()
+        }
+        run(8)
+        """, "6:2:9")?
+    verify_script("function run(n){return (()=>{let s=0;for(let i=2147483646;i<n;i++)s++;return s})()}run(2147483649)", "3")?
+    verify_script("function run(n){return (()=>{let s=0;for(let i=0n;i<n;i++)s++;return s})()}run(4n)", "4")?
+}
+
+test "the captured-bound backedge still polls and collects" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.gc_stress = true
+    let x = rt.eval_script("function run(n){return (()=>{let s=0;for(let i=0;i<n;i++)s+=i;return s})()}run(10000)", "sum")?
+    assert x == Value.int(49995000)
+    rt.set_deadline(std.perf.now_ns() + 10000000)
+    assert (try rt.eval_script("function spin(n){return (()=>{for(let i=0;i<n;i++)i=0})()}spin(2)", "loop")).is_err()
+    assert rt.terminated
+}

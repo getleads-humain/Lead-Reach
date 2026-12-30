@@ -1,0 +1,304 @@
+/// CacheStorage is shared by same-origin realms. Only snapshots cross
+/// heaps; a match materializes new immutable headers, signal and body.
+namespace web
+
+pub struct Cache {
+    priv id: u32 = NO_SLOT
+    priv staging: Vec<CacheItem> = []
+}
+priv struct ObjectCache {
+    origin: str
+    name: Vec<u16>
+    live: bool = true
+    entries: Vec<CacheItem> = []
+}
+priv struct CacheItem {
+    url: str
+    request: Vec<net.Header>
+    vary: Vec<str>
+    response: SavedResponse
+}
+priv struct SavedResponse {
+    status: u16
+    text: str
+    url: str
+    redirected: bool
+    kind: ResponseType
+    fields: Vec<net.Header>
+    present: bool
+    bytes: Vec<u8> = []
+}
+
+priv fn saved_response(rt: js.Runtime, h: Handle) -> SavedResponse {
+    let r: view Response = rt.host.slots.response.at[h.ix]
+    let fields = rt.host.slots.headers.at[value_handle(rt,r.headers).ix].list.clone()
+    SavedResponse { status:r.status,text:r.text.clone(),url:r.url.clone(),redirected:r.redirected,
+        kind:r.kind,fields:move fields,present:r.body.is_object() }
+}
+priv fn restore_response(mut rt: js.Runtime, move x: SavedResponse) -> js.Value fails { js.Throw } {
+    let SavedResponse {status,text,url,redirected,kind,fields,present,bytes} = move x
+    let h = add_headers(mut rt,Headers { guard:"immutable",list:move fields })
+    let headers = wrap_headers(mut rt,h)
+    let body = if present {
+        let s = bytes_stream(mut rt,move bytes)?
+        wrap_readable_stream(mut rt,s)
+    } else { js.NULL }
+    let r = add_response(mut rt,Response {status,text:move text,url:move url,redirected,kind,headers,body})
+    wrap_response(mut rt,r)
+}
+
+pub fn WindowOrWorkerGlobalScope_caches(mut rt: js.Runtime) -> js.Value { win_object(mut rt,CLS_CACHE_STORAGE) }
+/// Cache names are DOMStrings, not USVStrings. Keep the UTF-16 units,
+/// including unpaired surrogates, without retaining a realm's Value.
+priv fn cache_name(mut rt:js.Runtime, value:js.Value) -> Vec<u16> fails { js.Throw } {
+    let v = rt.to_string(value)?
+    let chars = rt.chars(v)
+    let name:Vec<u16> = []
+    for i in 0u32..chars.len { name.push(rt.unit(chars,i).to_u16()) }
+    name
+}
+priv fn object_cache_id(rt: js.Runtime, name: Vec<u16>) -> u32 {
+    let origin = Window_origin(rt)
+    for i in 0..rt.host.services.caches.len() {
+        let c: view ObjectCache = rt.host.services.caches[i]
+        if c.live && c.origin == origin && c.name == name { return i.to_u32() }
+    }
+    NO_SLOT
+}
+pub fn CacheStorage_has(mut rt: js.Runtime, value: js.Value) -> js.Value fails { js.Throw } {
+    let name = cache_name(mut rt,value)?
+    js.Value.bool(object_cache_id(rt,name) != NO_SLOT)
+}
+pub fn CacheStorage_open(mut rt: js.Runtime, value: js.Value) -> js.Value fails { js.Throw } {
+    let name = cache_name(mut rt,value)?
+    let origin = Window_origin(rt)
+    if origin == "null" || rt.host.view.opaque_origin { fail dom_error(mut rt,"SecurityError","Opaque origin") }
+    let id = object_cache_id(rt,name)
+    if id == NO_SLOT {
+        id = rt.host.services.caches.len().to_u32()
+        if id >= 512 { fail dom_error(mut rt,"QuotaExceededError","Too many caches") }
+        rt.host.services.caches.push(ObjectCache { origin:move origin,name:name.clone() })
+    }
+    // Each open gets a new wrapper over the same backing collection.
+    let h = add_cache(mut rt,Cache { id })
+    wrap_cache(mut rt,h)
+}
+pub fn CacheStorage_delete(mut rt: js.Runtime, value: js.Value) -> js.Value fails { js.Throw } {
+    let name = cache_name(mut rt,value)?
+    let id = object_cache_id(rt,name)
+    if id == NO_SLOT { return js.FALSE }
+    rt.host.services.caches[id].live = false
+    js.TRUE
+}
+pub fn CacheStorage_keys(mut rt: js.Runtime) -> js.Value {
+    let origin = Window_origin(rt)
+    let out = rt.new_array([])
+    for i in 0..rt.host.services.caches.len() {
+        if rt.host.services.caches[i].live && rt.host.services.caches[i].origin == origin {
+            let name = rt.host.services.caches[i].name.clone()
+            let v = rt.str_utf16(name)
+            rt.array_push(out,v)
+        }
+    }
+    out
+}
+
+priv struct CacheKey { url:str, method:str, headers:Vec<net.Header> }
+priv fn cache_key(mut rt: js.Runtime, value: RequestInfo) -> CacheKey fails { js.Throw } {
+    match value {
+        .Request(h) => {
+            let r: view Request = rt.host.slots.request.at[h.ix]
+            let headers = rt.host.slots.headers.at[value_handle(rt,r.headers).ix].list.clone()
+            CacheKey { url:r.url.clone(),method:r.method.clone(),headers:move headers }
+        }
+        .Usv(s) => CacheKey { url:request_url(mut rt,s)?,method:"GET",headers:[] }
+    }
+}
+priv fn cache_entry_matches(item: CacheItem, q: CacheKey, opts: CacheQueryOptions) -> bool {
+    if !opts.ignore_method && q.method != "GET" { return false }
+    let a = item.url.find("#") ?? item.url.len()
+    let b = q.url.find("#") ?? q.url.len()
+    if opts.ignore_search {
+        a = item.url[..a].find("?") ?? a
+        b = q.url[..b].find("?") ?? b
+    }
+    if item.url[..a] != q.url[..b] { return false }
+    if !opts.ignore_vary {
+        for key in item.vary {
+            if fetch_header(q.headers,key) != fetch_header(item.request,key) { return false }
+        }
+    }
+    true
+}
+priv fn cache_query(mut rt: js.Runtime, id: u32, query: Option<CacheKey>, opts: CacheQueryOptions, all: bool, keys: bool) -> js.Value fails { js.Throw } {
+    let out = if all { rt.new_array([]) } else { js.UNDEFINED }
+    if id >= rt.host.services.caches.len() { return out }
+    for i in 0..rt.host.services.caches[id].entries.len() {
+        if query is .Some(q) && !cache_entry_matches(rt.host.services.caches[id].entries[i],q,opts) { continue }
+        let obj = if keys {
+            let url = rt.host.services.caches[id].entries[i].url.clone()
+            let list = rt.host.services.caches[id].entries[i].request.clone()
+            let h = add_headers(mut rt,Headers { guard:"immutable",list:move list })
+            let headers = wrap_headers(mut rt,h)
+            let signal = fetch_signal(mut rt,NO_HANDLE)
+            let item = add_request(mut rt,Request { url:move url,headers,signal })
+            wrap_request(mut rt,item)
+        } else {
+            let copy = rt.host.services.caches[id].entries[i].response.clone()
+            restore_response(mut rt,move copy)?
+        }
+        if !all { return obj }
+        rt.array_push(out,obj)
+    }
+    out
+}
+pub fn CacheStorage_match(mut rt: js.Runtime, request: RequestInfo, options: js.Value) -> js.Value fails { js.Throw } {
+    let opts = CacheQueryOptions.from_js(mut rt,options)?
+    let raw = if options.is_nullish() { js.UNDEFINED } else { rt.get_str(options,"cacheName")? }
+    let selected:Option<Vec<u16>> = if raw.is_undefined() { .None } else { .Some(cache_name(mut rt,raw)?) }
+    let query = Option.Some(cache_key(mut rt,request)?)
+    let origin = Window_origin(rt)
+    for i in 0..rt.host.services.caches.len() {
+        if !rt.host.services.caches[i].live || rt.host.services.caches[i].origin != origin { continue }
+        if selected is .Some(name) && rt.host.services.caches[i].name != name { continue }
+        let v = cache_query(mut rt,i.to_u32(),query,opts,false,false)?
+        if !v.is_undefined() { return v }
+    }
+    js.UNDEFINED
+}
+pub fn Cache_match(mut rt: js.Runtime, this: Handle, request: RequestInfo, opts: CacheQueryOptions) -> js.Value fails { js.Throw } {
+    let id = rt.host.slots.cache.at[this.ix].id
+    let q = cache_key(mut rt,request)?
+    cache_query(mut rt,id,.Some(move q),opts,false,false)?
+}
+priv fn cache_list(mut rt: js.Runtime, h: Handle, request: Option<RequestInfo>, opts: CacheQueryOptions, keys: bool) -> js.Value fails { js.Throw } {
+    let id = rt.host.slots.cache.at[h.ix].id
+    let query: Option<CacheKey> = if request is .Some(r) { .Some(cache_key(mut rt,r)?) } else { .None }
+    cache_query(mut rt,id,query,opts,true,keys)?
+}
+pub fn Cache_match_all(mut rt: js.Runtime, this: Handle, request: Option<RequestInfo>, opts: CacheQueryOptions) -> js.Value fails { js.Throw } {
+    cache_list(mut rt,this,request,opts,false)?
+}
+pub fn Cache_keys(mut rt: js.Runtime, this: Handle, request: Option<RequestInfo>, opts: CacheQueryOptions) -> js.Value fails { js.Throw } {
+    cache_list(mut rt,this,request,opts,true)?
+}
+priv fn cache_remove(mut store: ObjectCache, q: CacheKey, opts: CacheQueryOptions) -> bool {
+    let n = store.entries.len()
+    store.entries.retain { entry => !cache_entry_matches(entry,q,opts) }
+    store.entries.len() != n
+}
+pub fn Cache_delete(mut rt: js.Runtime, this: Handle, request: RequestInfo, opts: CacheQueryOptions) -> js.Value fails { js.Throw } {
+    let id = rt.host.slots.cache.at[this.ix].id
+    let q = cache_key(mut rt,request)?
+    js.Value.bool(cache_remove(mut rt.host.services.caches[id],q,opts))
+}
+priv fn cache_commit(mut rt: js.Runtime, dest: Handle, move batch: Vec<CacheItem>) fails { js.Throw } {
+    let id = rt.host.slots.cache.at[dest.ix].id
+    if id == NO_SLOT {
+        // Only earlier responses determine the Vary fields to compare.
+        // Discover conflicts before modifying the actual cache.
+        for e in batch {
+            let q = CacheKey {url:e.url.clone(),method:"GET",headers:e.request.clone()}
+            if rt.host.slots.cache.at[dest.ix].staging.any({ item => cache_entry_matches(item,q,CacheQueryOptions {}) }) {
+                fail win_error(mut rt,"InvalidStateError","Duplicate request")
+            }
+        }
+        rt.host.slots.cache.at[dest.ix].staging.append_move(move batch)
+        return
+    }
+    let size:u64 = 0
+    for cache in rt.host.services.caches {
+        for e in cache.entries { size += e.response.bytes.len()+e.url.len()+256 }
+    }
+    for e in batch { size += e.response.bytes.len()+e.url.len()+256 }
+    if size > 134217728 || batch.len()+rt.host.services.caches[id].entries.len() > 4096 {
+        fail dom_error(mut rt,"QuotaExceededError","Cache limit exceeded")
+    }
+    for e in move batch {
+        let q = CacheKey {url:e.url.clone(),method:"GET",headers:e.request.clone()}
+        let _ = cache_remove(mut rt.host.services.caches[id],q,CacheQueryOptions {})
+        rt.host.services.caches[id].entries.push(move e)
+    }
+}
+pub fn Cache_put(mut rt: js.Runtime, this: Handle, request: RequestInfo, response: Handle) -> js.Value fails { js.Throw } {
+    let key = cache_key(mut rt,request)?
+    let CacheKey {url,method,headers} = move key
+    if method != "GET" || !(url.starts_with("https://") || url.starts_with("http://")) || Response_status(rt,response) == 206 {
+        fail rt.type_error("Response cannot be cached")
+    }
+    let saved = saved_response(rt,response)
+    let vary:Vec<str> = []
+    if fetch_header(saved.fields,"vary") is .Some(list) {
+        for part in list.split(",") {
+            let name = std.text.ascii_lower_str(part.trim())
+            if name == "*" { fail rt.type_error("Vary cannot include *") }
+            vary.push(move name)
+        }
+    }
+    let item = CacheItem { url:move url,request:move headers,vary:move vary,response:move saved }
+    let p = consume_body(mut rt,Ref {cls:CLS_RESPONSE,ix:response.ix},2)?
+    let temp = add_cache(mut rt,Cache { staging:[move item] })
+    let snapshot = wrap_cache(mut rt,temp)
+    let target = wrap_cache(mut rt,this)
+    let cb = stream_native(mut rt,100,[target,snapshot])
+    rt.then(p,cb,js.UNDEFINED)
+}
+priv fn cache_put_done(mut rt: js.Runtime, h: Handle, cb: js.Value, value: js.Value) fails { js.Throw } {
+    let temp = value_handle(rt,rt.hidden(cb,3))
+    let bytes = source_bytes(mut rt,value)?
+    let batch = std.mem.take(mut rt.host.slots.cache.at[temp.ix].staging)
+    if batch.len() != 1 { fail rt.type_error("No pending cache write") }
+    batch[0].response.bytes = move bytes
+    cache_commit(mut rt,h,move batch)?
+}
+
+/// Populate a staging cache first; a failed fetch leaves the destination
+/// unchanged. Promise continuations keep the staging cache and request list live.
+pub fn Cache_add_all(mut rt: js.Runtime, this: Handle, requests: Vec<RequestInfo>) -> js.Value fails { js.Throw } {
+    let list = rt.new_array([])
+    for r in requests {
+        let q = Request_new(mut rt, r, RequestInit {})?
+        let url = strip_fragment(rt.host.slots.request.at[q.ix].url)
+        if Request_method(rt, q) != "GET" || !(url.starts_with("https://") || url.starts_with("http://")) {
+            fail rt.type_error("Only HTTP GET requests can be cached")
+        }
+        let v = wrap_request(mut rt, q)
+        rt.array_push(list, v)
+    }
+    let h = add_cache(mut rt, Cache {})
+    let staged = wrap_cache(mut rt, h)
+    let target = wrap_cache(mut rt, this)
+    cache_step(mut rt, target, staged, list, 0)?
+}
+pub fn Cache_add(mut rt: js.Runtime, this: Handle, move request: RequestInfo) -> js.Value fails { js.Throw } {
+    Cache_add_all(mut rt, this, [move request])?
+}
+priv fn cache_step(mut rt: js.Runtime, dest: js.Value, stage: js.Value, list: js.Value, i: u32) -> js.Value fails { js.Throw } {
+    if i == rt.array_len(list.ix()) {
+        let target = Handle { ix: unwrap(rt, dest).ix }
+        let from = unwrap(rt, stage).ix
+        let entries = std.mem.take(mut rt.host.slots.cache.at[from].staging)
+        cache_commit(mut rt,target,move entries)?
+        return js.UNDEFINED
+    }
+    let v = rt.get(list, js.Key.index(i))?
+    let req = Handle { ix: unwrap(rt, v).ix }
+    let p = WindowOrWorkerGlobalScope_fetch(mut rt, .Request(req), RequestInit {})?
+    if rt.host.platform.realm.task_mod == NO_SLOT { rt.host.platform.realm.task_mod = rt.add_mod(js.NativeMod { f: win_run_job }) }
+    let cb = rt.new_native_with(rt.host.platform.realm.task_mod, 9, "", 1, [dest, stage, list, js.Value.uint(i.to_u64())])
+    rt.then(p, cb, js.UNDEFINED)
+}
+priv fn cache_fetched(mut rt: js.Runtime, f: js.Value, response: js.Value) -> js.Value fails { js.Throw } {
+    let r = unwrap(rt, response)
+    let handle = Handle { ix: r.ix }
+    if r.cls != CLS_RESPONSE || !Response_ok(rt, handle) { fail rt.type_error("Fetch failed") }
+    let target = rt.hidden(f, 2)
+    let staged = rt.hidden(f, 3)
+    let list = rt.hidden(f, 4)
+    let i = rt.hidden(f, 5).as_num().to_u32()
+    let v = rt.get(list, js.Key.index(i))?
+    let req = Handle { ix: unwrap(rt, v).ix }
+    let p = Cache_put(mut rt, Handle { ix: unwrap(rt, staged).ix }, .Request(req), handle)?
+    let done = stream_native(mut rt,101,[target,staged,list,js.Value.uint(i.to_u64()+1)])
+    rt.then(p,done,js.UNDEFINED)
+}

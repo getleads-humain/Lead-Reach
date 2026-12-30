@@ -1,0 +1,14 @@
+/// Shared by request headers, CDP and navigator. Use the frozen desktop
+/// compatibility strings even on ARM; don't probe the CPU from page code.
+///
+/// The string names this browser, at the end. What stands before it is what sites read to choose between their
+/// current scripts and the ones for browsers of ten years ago; without a `Chrome/` version many give the old
+/// ones or none. The client hints (`Sec-CH-UA`, `navigator.userAgentData`) say `blood-browser` and nothing else.
+namespace net
+
+pub const DEFAULT_PLATFORM: str = if std.os.target() is .MacOs { "MacIntel" } else { "Linux x86_64" }
+pub const DEFAULT_USER_AGENT: str = if std.os.target() is .MacOs {
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 blood-browser/0.1"
+} else {
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 blood-browser/0.1"
+}

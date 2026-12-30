@@ -1,0 +1,92 @@
+namespace app
+
+priv struct PromptState { answered: bool = false, frame: str, kind: str, message: str, text: str }
+
+/// The engine is suspended inside ask_dialog. Answer here, not on the page queue,
+/// which cannot run until the user prompt has been handled.
+priv fn dialog_send(mut f: Front, t: u32, accept: bool, text: str) needs { std.sys.Poll, Sys } {
+    let s = control_session(mut f, t)
+    let msg = "{\"id\":0,\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":$accept,\"promptText\":${q(text)}}}"
+    to_page(mut f, t.to_u64(), FRAME_CDP, s, msg)
+    if f.targets[t].prompt is .Some(previous) {
+        let saved = previous.clone()
+        saved.answered = true
+        f.targets[t].prompt = .Some(saved)
+    }
+}
+
+priv fn dialog_open(mut f: Front, t: u64, v: std.json.Value) needs { std.sys.Poll, Sys } {
+    let kind = j_str(v, "type")
+    let d = f.drivers.find_index({ driver => driver.contexts.contains(f.targets[t].ctx) }) ?? return
+    let unload = kind == "beforeunload"
+    let handler = driver_handler(f.drivers[d],f.targets[t].ctx,if unload { "beforeUnload" } else { kind.clone() })
+    if handler == "" || handler.ends_with("notify") || !unload && !f.drivers[d].socket {
+        handler = if unload && !(f.drivers[d].socket && f.drivers[d].behavior == "ignore") { "accept" } else { "ignore" }
+    }
+    // In BiDi default notifications are automatic, while a classic
+    // command that opened a dialog must leave it available to alert/*.
+    let classic = f.calls.any({ call => call.target == t && call.client < 0 })
+    if !unload && !classic && f.drivers[d].socket && handler == "ignore" &&
+        driver_handler(f.drivers[d],f.targets[t].ctx,kind) == "" {
+        let fallback = f.drivers[d].behavior.clone()
+        if fallback.starts_with("dismiss") { handler = "dismiss" }
+        if fallback.starts_with("accept") { handler = "accept" }
+    }
+    // Classic navigation always accepts beforeunload, even when a BiDi
+    // observer has an ignore policy. The observer still gets both events.
+    if unload && f.calls.any({ call => call.target == t && call.classic_navigation }) { handler = "accept" }
+    let message = j_str(v, "message")
+    let text = j_str(v, "defaultPrompt")
+    // A frame's prompt is the frame's, though it holds up the whole page.
+    let ctx = j_str(v, "frameId")
+    if !f.drivers[d].frames.any({ x => x.t == t && x.id == ctx }) { ctx = f.targets[t].id.clone() }
+    let extra = if kind == "prompt" { ",\"defaultValue\":${q(text)}" } else { "" }
+    let params = "{\"context\":\"$ctx\",\"type\":${q(kind)},\"message\":${q(message)},\"handler\":\"$handler\"$extra}"
+    f.targets[t].prompt = .Some(PromptState { kind, message, text, frame: ctx.clone() })
+    bidi_emit(mut f, t, "browsingContext.userPromptOpened", params)
+    if handler != "ignore" {
+        dialog_send(mut f,t.to_u32(),handler == "accept",j_str(v,"defaultPrompt"))
+        return
+    }
+    // Classic execute and click return when a dialog opens. The script can
+    // continue after accept/dismiss; its eventual reply has no client waiting.
+    let ix = f.calls.find_index({ call => call.target == t && call.client < 0 }) ?? return
+    let x = f.calls.swap_remove(ix) ?? return
+    if f.peers[x.peer].tag == x.tag { driver_reply(mut f, x.peer, x.client, "null") }
+}
+
+priv fn handle_dialog(mut f: Front, t: u32, d: u64, op: str, v: std.json.Value) -> Option<str> needs { std.sys.Poll, Sys } fails { DriverError } {
+    let bidi = op == "browsingContext.handleUserPrompt"
+    let current = f.targets[t].prompt.clone()
+    if current is .Some(prompt) && prompt.answered { current = .None }
+    let .Some(dialog) = current else {
+        if bidi { fail wd_error("no such alert", "No user prompt") }
+        if op.starts_with("GET alert/") || op.starts_with("POST alert/") { fail wd_error("no such alert", "No dialog is showing") }
+        return .None
+    }
+    let kind = dialog.kind.clone()
+    match op {
+        "GET alert/text" => .Some(q(dialog.message))
+        "POST alert/text" => {
+            if kind != "prompt" { fail wd_error("element not interactable", "Dialog cannot receive text") }
+            let text = wd_string(v, "text")?
+            f.targets[t].prompt = .Some(PromptState { kind, text, message: dialog.message.clone(), frame: dialog.frame.clone() })
+            .Some("null")
+        }
+        "POST alert/accept" | "POST alert/dismiss" | "browsingContext.handleUserPrompt" => {
+            let accept = if bidi { j_bool(v, "accept", true) } else { op == "POST alert/accept" }
+            let text = if bidi { j_str(v, "userText") } else { dialog.text.clone() }
+            dialog_send(mut f, t, accept, text)
+            .Some(if bidi { "{}" } else { "null" })
+        }
+        _ => {
+            let behavior = f.drivers[d].behavior.clone()
+            if j_has(f.drivers[d].prompt_handlers, kind) { behavior = j_str(f.drivers[d].prompt_handlers, kind) }
+            if behavior != "ignore" { dialog_send(mut f, t, behavior.starts_with("accept"), dialog.text) }
+            if behavior == "ignore" || behavior.ends_with("notify") {
+                fail DriverError { code: "unexpected alert open", message: "Unexpected user prompt", data: "{\"text\":${q(dialog.message)}}" }
+            }
+            .None
+        }
+    }
+}

@@ -1,0 +1,34 @@
+/// Unicode properties used by the URL parser. Reuse the shaping and
+/// bidi tables without exposing their bit layout or shaping subclasses.
+namespace fonts
+
+@derive(Copy, Eq)
+pub enum JoiningType { Other, Right, Left, Dual, Transparent }
+
+pub fn joining_type(c: u32) -> JoiningType {
+    match w_join(char_props(c)) {
+        1 | 6 | 7 => .Right // includes Syriac Alaph and Dalath Rish
+        2 => .Left
+        3 => .Dual
+        5 => .Transparent
+        _ => .Other
+    }
+}
+
+pub fn combining_class(c: u32) -> u32 { w_ccc(char_props(c)) }
+
+@derive(Copy, Eq)
+pub enum LabelDirection { L, R, EN, AN, NSM, Neutral, Invalid }
+
+/// Group bidi classes that play the same role in RFC 5893.
+pub fn label_direction(c: u32) -> LabelDirection {
+    match bidi_of(c) & 31 {
+        BC_L => .L
+        BC_R | BC_AL => .R
+        BC_EN => .EN
+        BC_AN => .AN
+        BC_NSM => .NSM
+        BC_ES | BC_CS | BC_ET | BC_ON | BC_BN => .Neutral
+        _ => .Invalid
+    }
+}

@@ -1,0 +1,130 @@
+/// Cues a script adds to a text track. Nothing plays, so none is ever active, and none is drawn.
+namespace web
+
+/// VTTCue is the only kind there is.
+pub struct TextTrackCue {
+    priv track: js.Value = js.NULL
+    priv id: str = ""
+    priv start: f64 = 0.0
+    priv end: f64 = 0.0
+    priv pause: bool = false
+    priv text: str = ""
+    priv area: js.Value = js.NULL
+    priv vertical: DirectionSetting = .Empty
+    priv snap: bool = true
+    /// A number, or undefined for "auto".
+    priv line: js.Value = js.UNDEFINED
+    priv line_align: LineAlignSetting = .Start
+    priv position: js.Value = js.UNDEFINED
+    priv position_align: PositionAlignSetting = .Auto
+    priv size: f64 = 100.0
+    priv align: AlignSetting = .Center
+}
+pub fn TextTrackCue.trace(c: TextTrackCue, mut m: Trace) { for v in [c.track, c.area, c.line, c.position] { m.value(v) } }
+pub struct TextTrackCueList { priv track: js.Value = js.UNDEFINED }
+pub fn TextTrackCueList.trace(l: TextTrackCueList, mut m: Trace) { m.value(l.track) }
+
+pub fn VTTCue_new(mut rt: js.Runtime, start: f64, end: f64, text: str) -> Handle {
+    rt.host.slots.text_track_cue.add(TextTrackCue { start, end, text: base.own(text) }, CLS_VTT_CUE)
+}
+pub fn TextTrackCue_track(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.text_track_cue.at[this.ix].track }
+pub fn TextTrackCue_id(rt: js.Runtime, this: Handle) -> str { rt.host.slots.text_track_cue.at[this.ix].id.clone() }
+pub fn TextTrackCue_set_id(mut rt: js.Runtime, this: Handle, v: str) { rt.host.slots.text_track_cue.at[this.ix].id = base.own(v) }
+pub fn TextTrackCue_start_time(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_track_cue.at[this.ix].start }
+pub fn TextTrackCue_set_start_time(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.text_track_cue.at[this.ix].start = v }
+pub fn TextTrackCue_end_time(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_track_cue.at[this.ix].end }
+pub fn TextTrackCue_set_end_time(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.text_track_cue.at[this.ix].end = v }
+pub fn TextTrackCue_pause_on_exit(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.text_track_cue.at[this.ix].pause }
+pub fn TextTrackCue_set_pause_on_exit(mut rt: js.Runtime, this: Handle, v: bool) { rt.host.slots.text_track_cue.at[this.ix].pause = v }
+pub fn VTTCue_text(rt: js.Runtime, this: Handle) -> str { rt.host.slots.text_track_cue.at[this.ix].text.clone() }
+pub fn VTTCue_set_text(mut rt: js.Runtime, this: Handle, v: str) { rt.host.slots.text_track_cue.at[this.ix].text = base.own(v) }
+pub fn VTTCue_region(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.text_track_cue.at[this.ix].area }
+pub fn VTTCue_set_region(mut rt: js.Runtime, this: Handle, v: js.Value) { rt.host.slots.text_track_cue.at[this.ix].area = v }
+pub fn VTTCue_vertical(rt: js.Runtime, this: Handle) -> DirectionSetting { rt.host.slots.text_track_cue.at[this.ix].vertical }
+pub fn VTTCue_set_vertical(mut rt: js.Runtime, this: Handle, v: DirectionSetting) { rt.host.slots.text_track_cue.at[this.ix].vertical = v }
+pub fn VTTCue_snap_to_lines(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.text_track_cue.at[this.ix].snap }
+pub fn VTTCue_set_snap_to_lines(mut rt: js.Runtime, this: Handle, v: bool) { rt.host.slots.text_track_cue.at[this.ix].snap = v }
+priv fn number_or_auto(mut rt: js.Runtime, v: js.Value) -> js.Value fails { js.Throw } {
+    if v.is_string() && rt.to_utf8(v) == "auto" { return js.UNDEFINED }
+    js.Value.num(rt.to_number(v)?)
+}
+pub fn VTTCue_line(mut rt: js.Runtime, this: Handle) -> js.Value { let v = rt.host.slots.text_track_cue.at[this.ix].line; if v.is_undefined() { rt.str("auto") } else { v } }
+pub fn VTTCue_set_line(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { let x = number_or_auto(mut rt, v)?; rt.host.slots.text_track_cue.at[this.ix].line = x }
+pub fn VTTCue_line_align(rt: js.Runtime, this: Handle) -> LineAlignSetting { rt.host.slots.text_track_cue.at[this.ix].line_align }
+pub fn VTTCue_set_line_align(mut rt: js.Runtime, this: Handle, v: LineAlignSetting) { rt.host.slots.text_track_cue.at[this.ix].line_align = v }
+pub fn VTTCue_position(mut rt: js.Runtime, this: Handle) -> js.Value { let v = rt.host.slots.text_track_cue.at[this.ix].position; if v.is_undefined() { rt.str("auto") } else { v } }
+pub fn VTTCue_set_position(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } {
+    let x = number_or_auto(mut rt, v)?
+    if x.is_number() && !(x.as_num() >= 0.0 && x.as_num() <= 100.0) { let said = rt.to_text(x)?; fail win_error(mut rt, "IndexSizeError", "The value provided ($said) is outside the range [0, 100].") }
+    rt.host.slots.text_track_cue.at[this.ix].position = x
+}
+pub fn VTTCue_position_align(rt: js.Runtime, this: Handle) -> PositionAlignSetting { rt.host.slots.text_track_cue.at[this.ix].position_align }
+pub fn VTTCue_set_position_align(mut rt: js.Runtime, this: Handle, v: PositionAlignSetting) { rt.host.slots.text_track_cue.at[this.ix].position_align = v }
+pub fn VTTCue_size(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_track_cue.at[this.ix].size }
+pub fn VTTCue_set_size(mut rt: js.Runtime, this: Handle, v: f64) fails { js.Throw } {
+    if !(v >= 0.0 && v <= 100.0) { fail win_error(mut rt, "IndexSizeError", "The value provided ($v) is outside the range [0, 100].") }
+    rt.host.slots.text_track_cue.at[this.ix].size = v
+}
+pub fn VTTCue_align(rt: js.Runtime, this: Handle) -> AlignSetting { rt.host.slots.text_track_cue.at[this.ix].align }
+pub fn VTTCue_set_align(mut rt: js.Runtime, this: Handle, v: AlignSetting) { rt.host.slots.text_track_cue.at[this.ix].align = v }
+/// WebVTT's tags mostly are HTML's.
+pub fn VTTCue_get_cue_as_html(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } {
+    let text = VTTCue_text(rt, this)
+    let root = rt.host.doc.root
+    let context = body_context(mut rt, root)
+    parse_markup(mut rt, context, text, false, false, true)?
+}
+
+priv fn cue_list(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let old = rt.host.slots.text_track.at[this.ix].list
+    if old.is_object() { return old }
+    let track = wrap_text_track(mut rt, this)
+    let h = add_text_track_cue_list(mut rt, TextTrackCueList { track })
+    let v = wrap_text_track_cue_list(mut rt, h)
+    rt.host.slots.text_track.at[this.ix].list = v
+    v
+}
+pub fn TextTrack_cues(mut rt: js.Runtime, this: Handle) -> js.Value { if TextTrack_mode(rt, this) is .Disabled { js.NULL } else { cue_list(mut rt, this) } }
+pub fn TextTrack_active_cues(mut rt: js.Runtime, this: Handle) -> js.Value {
+    if TextTrack_mode(rt, this) is .Disabled { return js.NULL }
+    let h = add_text_track_cue_list(mut rt, TextTrackCueList {})
+    wrap_text_track_cue_list(mut rt, h)
+}
+pub fn TextTrack_add_cue(mut rt: js.Runtime, this: Handle, cue: Handle) {
+    let v = wrap_text_track_cue(mut rt, cue)
+    let old = rt.host.slots.text_track_cue.at[cue.ix].track
+    if old.is_object() { let i = unwrap(rt, old).ix; rt.host.slots.text_track.at[i].cues.retain { x => x != v } }
+    let track = wrap_text_track(mut rt, this)
+    rt.host.slots.text_track_cue.at[cue.ix].track = track
+    let c: view TextTrackCue = rt.host.slots.text_track_cue.at[cue.ix]
+    let i = rt.host.slots.text_track.at[this.ix].cues.len()
+    while i > 0 {
+        let b: view TextTrackCue = rt.host.slots.text_track_cue.at[unwrap(rt, rt.host.slots.text_track.at[this.ix].cues[i - 1]).ix]
+        if b.start < c.start || b.start == c.start && b.end >= c.end { break }
+        i -= 1
+    }
+    rt.host.slots.text_track.at[this.ix].cues.insert(i, v) catch { _ => () }
+}
+pub fn TextTrack_remove_cue(mut rt: js.Runtime, this: Handle, cue: Handle) fails { js.Throw } {
+    let v = wrap_text_track_cue(mut rt, cue)
+    if !rt.host.slots.text_track.at[this.ix].cues.contains(v) { fail win_error(mut rt, "NotFoundError", "Failed to execute 'removeCue' on 'TextTrack': The specified cue is not listed in the TextTrack's list of cues.") }
+    rt.host.slots.text_track.at[this.ix].cues.retain { x => x != v }
+    rt.host.slots.text_track_cue.at[cue.ix].track = js.NULL
+}
+priv fn listed_cues(rt: js.Runtime, this: Handle) -> Vec<js.Value> {
+    let t = rt.host.slots.text_track_cue_list.at[this.ix].track
+    if t.is_object() { rt.host.slots.text_track.at[unwrap(rt, t).ix].cues.clone() } else { [] }
+}
+pub fn TextTrackCueList_length(rt: js.Runtime, this: Handle) -> u32 { listed_cues(rt, this).len().to_u32() }
+pub fn TextTrackCueList_indexed_get(rt: js.Runtime, this: Handle, i: u32) -> js.Value { listed_cues(rt, this).get_cloned(i.to_u64()) ?? js.EMPTY }
+pub fn TextTrackCueList_get_cue_by_id(rt: js.Runtime, this: Handle, id: str) -> js.Value {
+    for v in listed_cues(rt, this) { if !id.is_empty() && rt.host.slots.text_track_cue.at[unwrap(rt, v).ix].id == id { return v } }
+    js.NULL
+}
+pub fn TrackEvent_new(mut rt: js.Runtime, name: str, init: TrackEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_TRACK_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn TrackEvent_track(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "track", js.NULL) }

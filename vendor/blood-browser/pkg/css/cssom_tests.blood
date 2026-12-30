@@ -1,0 +1,160 @@
+namespace css
+
+priv fn round(text: str) -> str { Decls.parse(text).serialize() }
+
+test "CSSOM: cssText uses canonical values and shorthands" {
+    assert round("color:RED;  width : 10PX") == "color: red; width: 10px;"
+    assert round("margin:1px 2px 1px 2px") == "margin: 1px 2px;"
+    assert round("margin-top:1px;margin-right:1px;margin-bottom:1px;margin-left:1px") == "margin: 1px;"
+    assert round("border:1px solid red") == "border: 1px solid red;"
+    assert round("border:none") == "border: none;"
+    assert round("flex:1") == "flex: 1 1 0%;"
+    assert round("--a: b ;color:var(--a)") == "--a: b; color: var(--a);"
+    assert round("overflow:hidden") == "overflow: hidden;"
+    assert round("transition:opacity 1s") == "transition: opacity 1s;"
+    assert round("transition:opacity .3s ease-in 1s, width 2s") == "transition: opacity 0.3s ease-in 1s, width 2s;"
+    assert round("animation:3s linear 1s infinite running slidein") == "animation: 3s linear 1s infinite slidein;"
+    assert round("background:red") == "background: red;"
+    assert round("background:url(\"a.png\") 10px 20px / cover no-repeat") == "background: url(\"a.png\") 10px 20px / cover no-repeat;"
+    assert round("font:italic bold 12px/30px Georgia, serif") == "font: italic bold 12px / 30px Georgia, serif;"
+    assert round("border-radius:1px 2px / 3px") == "border-radius: 1px 2px / 3px;"
+    assert round("grid-area:a") == "grid-area: a;"
+    assert round("white-space:pre-wrap") == "white-space: pre-wrap;"
+    assert round("color:red;color:blue !important;color:green") == "color: blue !important;"
+}
+
+test "CSSOM: get, set and remove longhands and shorthands" {
+    let d = Decls.parse("margin: 1px 2px; color: red")
+    assert d.get("margin-left") == "2px"
+    assert d.get("margin") == "1px 2px"
+    assert d.items.len() == 5
+    assert d.item(0) == "margin-top"
+    assert !d.set("color", "red", false)
+    assert !d.set("color", "12px", false)
+    assert d.set("color", "blue", true)
+    assert d.important("color")
+    assert d.get("color") == "blue"
+    assert d.set("margin-left", "3px", false)
+    assert d.get("margin") == "1px 2px 1px 3px"
+    assert d.remove("margin")
+    assert d.serialize() == "color: blue !important;"
+    assert d.set("padding", "var(--x)", false)
+    assert d.get("padding-top") == ""
+    assert d.get("padding") == "var(--x)"
+    assert Decls.parse("background: red").get("background-image") == "none"
+}
+
+test "CSSOM: rules as a tree with normal selectors and media queries" {
+    assert normal_selector(" a>b  ~ c , D.x[href = 'y' i]:HOVER:not( .a , .b )::BEFORE ") == "a > b ~ c, D.x[href=\"y\" i]:hover:not(.a, .b)::before"
+    assert media_text("SCREEN and (min-width:10px),(400px<=width<700px)") == "screen and (min-width: 10px), (400px <= width < 700px)"
+    assert media_text("all and (color)") == "(color)"
+    assert media_text("screen, @bad, print") == "screen, not all, print"
+    assert media_text("(min-width:10PX) and SCREEN") == "not all"
+    let r = parse_rules("a{color:red;b{c:d}margin:0} @media print{p{color:blue} q{}} @keyframes k{from{left:0}50%,to{left:1px}} @font-face{font-family:X;src:url(a.woff)} junk{ @import 'x.css';")
+    // The end of input closes the last rule, and `@import` has no place inside it.
+    assert r.len() == 5 && r[4].prelude == "junk" && r[4].kids.is_empty()
+    assert r[0].prelude == "a" && r[0].decls.serialize() == "color: red;"
+    assert r[1].name == "media" && r[1].kids.len() == 2
+    assert r[2].kids.len() == 2 && r[2].kids[1].prelude == "50%, 100%"
+    assert r[3].descs.len() == 2 && r[3].descs[1].1 == "url(\"a.woff\")"
+    assert parse_rule("a{} b{}", "").is_none()
+    assert parse_rule("a", "").is_none()
+    assert parse_rule("a{color:red", "").is_some()
+    assert parse_rule("[bad{}", "").is_none()
+    let i = import_parts("url('x.css') layer(a.b) supports(display: grid) screen")
+    assert i.url == "x.css" && i.layer == .Some("a.b") && i.supports == .Some("display: grid") && i.media == "screen"
+}
+
+test "nested CSSOM uses an explicit anchor for relative selectors and each implicit arm" {
+    let r = parse_rules(".x { > .a, .b, .c & { color:red } }")
+    assert r[0].kids[0].prelude == "& > .a, & .b, .c &"
+    assert normal_selector("[foo='bar'I]") == "[foo=\"bar\" i]"
+    assert media_text("not layer, not or, only not") == "not all, not all, not all"
+    assert media_text("(resolution: 1x)") == "(resolution: 1x)"
+}
+
+test "scope bodies expose nested declarations without a nesting selector prefix" {
+    let rules = parse_rules("@scope (.x) { color: red; > b { margin: 0 } padding: 1em; }")
+    assert rules.len() == 1 && rules[0].kids.len() == 3
+    assert rules[0].kids[0].name == "&" && rules[0].kids[0].decls.get("color") == "red"
+    assert rules[0].kids[1].prelude == "> b"
+}
+
+test "layer names require adjacent identifiers in CSSOM, sheets and imports" {
+    for text in ["@layer 123{}", "@layer foo.123{}", "@layer a .b;", "@layer - {}", "@layer a,b {}", "@layer;"] {
+        assert parse_rule(text,"").is_none()
+        assert parse_sheet(text,"").at_rules.is_empty()
+    }
+    assert parse_rules("@layer A,B.C; @layer { } @layer foo.bar { p{color:red} }").len() == 3
+    for name in ["","a, b","a b","a .b"] {
+        let imp = import_parts("'x.css' layer($name)")
+        assert imp.layer.is_none() && imp.media != ""
+    }
+}
+
+test "scope CSSOM checks both bounds and formats relative selectors" {
+    for text in ["@scope (){}", "@scope (.a) to (p::before){}", "@scope a{}", "@scope (.a) to (){}"] {
+        assert parse_rule(text,"").is_none()
+    }
+    let rules = parse_rules("@scope (.a)to (> .b){} @scope to (+ .c){}")
+    assert rules.len() == 2 && rules[0].prelude == "(.a) to (> .b)" && rules[1].prelude == "to (+ .c)"
+}
+
+test "typed numbers: types, sums, conversion and text" {
+    let px = Tree.Unit { v: 10.0, u: .Px }
+    let pct = Tree.Unit { v: 5.0, u: .Pct }
+    let s = Tree.Unit { v: 1.0, u: .S }
+    let one = Tree.Unit { v: 2.0, u: .None }
+    assert tree_add([px.clone(), Tree.Unit { v: 5.0, u: .Px }]) == .Some(.Unit { v: 15.0, u: .Px })
+    let mixed = tree_add([px.clone(), pct.clone()]) ?? s.clone()
+    assert mixed.text() == "calc(10px + 5%)"
+    // A percentage added to a length stands for a length from then on.
+    assert mixed.kind() == .Some(NumType { e: [1, 0, 0, 0, 0, 0, 0], hint: 0 })
+    assert tree_add([px.clone(), s.clone()]) == .None
+    assert tree_multiply([px.clone(), one.clone()]) == .Some(.Unit { v: 20.0, u: .Px })
+    assert tree_invert(Tree.Unit { v: 0.0, u: .None }) == .None
+    assert Tree.Sum([Tree.Unit { v: 1.0, u: .In }, Tree.Unit { v: 4.0, u: .Px }]).to_unit(.Px) == .Some(100.0)
+    assert mixed.to_unit(.Px) == .None
+    assert Tree.Product([px.clone(), Tree.Invert(Tree.Unit { v: 2.0, u: .Px })]).to_unit(.None) == .Some(5.0)
+    assert Tree.Sum([Tree.Negate(one.clone()), Tree.Negate(px.clone())]).text() == "calc((-2) - 10px)"
+    assert (parse_numeric("calc(1px - min(0px, 2 * max(1em, 1px)))") ?? s.clone()).text() == "calc(1px - min(0px, 2 * max(1em, 1px)))"
+    assert parse_numeric("1px 2px") == .None && parse_numeric("auto") == .None && parse_numeric("") == .None
+    assert unit_named("PERCENT") == .Some(.Pct) && unit_named("%").is_none() && unit_named("lemon").is_none()
+}
+
+test "CSSOM round trips zero-width solid borders without restoring medium or currentColor" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    let e = Engine.new(Media {})
+    for name in ["border","border-top","border-block"] {
+        let decls = Decls.parse("color:red;$name:solid rgb(0,0,0) 0")
+        assert decls.set("display","block",false)
+        d.set_attr(h,base.atom.STYLE,decls.serialize())
+        let st = e.style_all(mut d)
+        assert computed_text(st,h,.None,"border-top-style") == "solid"
+        assert computed_text(st,h,.None,"border-top-width") == "0px"
+        assert computed_text(st,h,.None,"border-top-color") == "rgb(0, 0, 0)"
+    }
+}
+
+test "getComputedStyle lists longhands and position pairs, by name" {
+    // The list holds indexes: a property added to the table must not shift it.
+    let all: Set<str> = Set.new()
+    for i in 0..COMPUTED_COUNT { all.insert(computed_name(i)) }
+    for name in ["background-position","text-decoration","overscroll-behavior-block","border-image-source","width"] { assert all.contains(name) }
+    for name in ["background","mask","font","border-image","line-clamp"] { assert !all.contains(name) }
+}
+
+test "computed scroll-snap-type omits default proximity" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root, h)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("div { scroll-snap-type: inline proximity }", "")])
+    let st = e.style_all(mut d)
+    assert computed_text(st, h, .None, "scroll-snap-type") == "inline"
+    e.set_sheets([parse_sheet("div { scroll-snap-type: y mandatory }", "")])
+    st = e.style_all(mut d)
+    assert computed_text(st, h, .None, "scroll-snap-type") == "y mandatory"
+}

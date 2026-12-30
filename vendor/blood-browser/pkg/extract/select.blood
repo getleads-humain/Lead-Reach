@@ -1,0 +1,152 @@
+/// Field extraction. Specs are JSON data, not code. See docs/extract.md.
+namespace extract
+
+pub fn select(d: dom.Document, spec: str) -> str { select_styled(d, .None, spec) }
+
+pub fn select_styled(d: dom.Document, styles: Option<view css.Styles>, spec: str) -> str {
+    select_styled_at(d, styles, spec, d.root)
+}
+
+pub fn select_styled_at(d: dom.Document, styles: Option<view css.Styles>, spec: str, root: base.NodeId) -> str {
+    if root.ix >= d.nodes.len() { return "null" }
+    let v = std.json.Value.parse(spec) ?? return "null"
+    if !v.is_object() { return "null" }
+    let out = std.bytes.Bytes.new()
+    let state = Selection {}
+    fields(d, styles, root, v, mut out, 0, mut state)
+    out.into_str_lossy()
+}
+
+priv fn option(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+
+priv fn enabled(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { return x.as_bool() ?? false }
+    false
+}
+
+priv struct Selection {
+    budget: u64 = 100_000
+    text: TextLookup = TextLookup {}
+    base: Option<Base> = .None
+    pattern: str = ""
+    matcher: Option<regex.Matcher> = .None
+}
+
+priv fn fields(d: dom.Document, styles: Option<view css.Styles>, root: base.NodeId, obj: std.json.Value, mut out: std.bytes.Bytes, depth: u64, mut state: Selection) {
+    if depth > 24 || state.budget == 0 { out.push_str("null"); return }
+    let .Object { keys, values } = obj else { out.push_str("null"); return }
+    out.push_byte('{')
+    for i in 0..keys.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode(keys.get(i)))
+        out.push_byte(':')
+        let v = values.get(i)
+        let sel = v.as_str() ?? option(v, "selector")
+        let all = enabled(v, "all") || enabled(v, "list")
+        let hits: Vec<base.NodeId> = []
+        if state.budget > 0 {
+            state.budget -= 1
+            if sel == ":scope" || (sel.is_empty() && v.is_object()) { hits.push(root) }
+            else if (try css.parse_selector(sel)).ok() is .Some(q) { hits = css.query(d, root, q, !all) }
+            else { out.push_str("null"); continue }
+        }
+        if all { out.push_byte('[') } else if hits.len() == 0 { out.push_str("null") }
+        for j in 0..hits.len() {
+            if j > 0 { out.push_byte(',') }
+            if state.budget == 0 { out.push_str("null"); break }
+            state.budget -= 1
+            if v.get_view("fields") is .Some(sub) {
+                fields(d, styles, hits[j], sub, mut out, depth + 1, mut state)
+            } else {
+                out.push_str(field_value(d, styles, hits[j], v, mut state))
+            }
+        }
+        if all { out.push_byte(']') }
+    }
+    out.push_byte('}')
+}
+
+/// Extract a capture, or replace matches, advancing on scalar boundaries even for empty matches.
+priv fn clean_field(value: str, re: regex.Matcher, v: std.json.Value) -> Option<str> {
+    if v.get_view("replace").is_none() {
+        let c = re.captures(value) ?? return .None
+        let group: u64 = if v.get_view("group") is .Some(g) { g.as_u64() ?? 0 } else { 0 }
+        return c.text(value, group)
+    }
+    let replacement = option(v, "replace")
+    let buf = std.bytes.Bytes.new()
+    let bytes: [u8] = value
+    let at: u64 = 0
+    let start: u64 = 0
+    while start <= bytes.len() {
+        let .Some(c) = re.captures_at(value, start) else { break }
+        let .Some(span) = c.get(0) else { break }
+        if span.lo < start || span.hi > bytes.len() || span.hi < span.lo { return .None }
+        buf.push_bytes(bytes[at..span.lo])
+        regex.expand_template_into(replacement, bytes, c, mut buf)
+        if buf.len() > 16_777_216 { return .None }
+        at = span.hi
+        start = at
+        if span.hi == span.lo {
+            start += 1
+            while start < bytes.len() && bytes[start] & 192 == 128 { start += 1 }
+        }
+    }
+    buf.push_bytes(bytes[at..])
+    .Some(buf.into_str_lossy())
+}
+
+priv fn field_value(d: dom.Document, styles: Option<view css.Styles>, n: base.NodeId, v: std.json.Value, mut state: Selection) -> str {
+    let kind = option(v, "type")
+    let key = option(v, "attr")
+    let s: str = ""
+    if !key.is_empty() {
+        let node: view dom.Node = d.nodes[n.ix]
+        let a = if node.ns is .Html && d.is_html(node.owner) {
+            d.atoms.find(std.text.ascii_lower_str(key))
+        } else { d.atoms.find(key) } ?? return "null"
+        let attr = d.attr(n, a) ?? return "null"
+        s = base.own(attr)
+        if enabled(v, "absolute") {
+            // Nested fields share the document base, even when it is unusable.
+            if state.base.is_none() { state.base = .Some(base_of(d, "")) }
+            let .Some(b) = state.base else { return "null" }
+            // A missing attribute returned null above. An empty reference still names the document.
+            let out = std.bytes.Bytes.new()
+            if resolve(mut out, b, s) is .Inert { s = "" }
+            else { s = out.into_str_lossy() }
+        }
+    } else if kind == "html" || kind == "outer_html" {
+        s = html.serialize(d, n, kind == "outer_html")
+    } else if kind == "markdown" {
+        s = markdown_at(d, styles, Options {}, n)
+    } else if kind == "text" || kind == "number" || kind.is_empty() {
+        let node: view dom.Node = d.nodes[n.ix]
+        if node.kind is .Element && node.name == base.atom.TITLE {
+            s = collapse(d.text_content(n))
+        } else {
+            s = text_with_lookup(d, styles, Options {}, n, mut state.text)
+        }
+    } else { return "null" }
+    let pattern = option(v, "regex")
+    if !pattern.is_empty() {
+        // One entry also covers repeated subfields without retaining every pattern in the spec.
+        if state.pattern != pattern {
+            state.matcher = (try regex.Matcher.compile(pattern, regex.CompileOptions {})).ok()
+            state.pattern = move pattern
+        }
+        let .Some(re) = state.matcher else { return "null" }
+        s = clean_field(s, re, v) ?? return "null"
+    }
+    if kind == "number" {
+        let value = s.trim()
+        if (try std.num.parse_i64(value)).ok() is .Some(i) { return std.json.encode(i) }
+        if (try std.num.parse_u64(value)).ok() is .Some(u) { return std.json.encode(u) }
+        let f = std.num.parse_f64(value) ?? return "null"
+        return std.json.Value.from_f64(f).encode()
+    }
+    std.json.encode(s)
+}

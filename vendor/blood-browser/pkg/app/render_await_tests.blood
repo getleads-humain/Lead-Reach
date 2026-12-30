@@ -1,0 +1,25 @@
+namespace app
+
+priv fn awaited(script: str) -> Output needs { std.sys.Host, std.tasks.Tasks } {
+    render(Job { what: .Evaluate, timeout_ms: 3000, source: base.own(script), html: .Some("<!doctype html><p>x") })
+}
+
+test "eval waits for a promise while the page goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (script, want) in [("Promise.resolve(7)","7"),("new Promise(r=>setTimeout(()=>r({a:[1]}),60))","{\"a\":[1]}"),
+            ("(async()=>{await 0;return document.querySelector('p').textContent})()","\"x\""),("Promise.resolve(Promise.resolve(undefined))","null"),
+            ("fetch('data:text/plain,hi').then(r=>r.text())","\"hi\""),("({then:1})","{\"then\":1}")] {
+            let o = awaited(script)
+            assert o.ok() && std.text.from_utf8_lossy(o.body) == want
+        }
+    }
+}
+
+test "eval reports a rejected promise and one that never settles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bad = awaited("Promise.reject(new TypeError('no luck'))")
+        assert bad.fail is .Script && bad.message.contains("no luck")
+        let never = render(Job { what: .Evaluate, timeout_ms: 400, source: "new Promise(()=>{})", html: .Some("<p>x") })
+        assert !never.ok() && never.message.contains("in time")
+    }
+}

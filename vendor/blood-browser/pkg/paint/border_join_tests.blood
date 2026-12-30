@@ -1,0 +1,14 @@
+namespace paint
+
+test "transparent adjacent edges still cut mitres into solid borders" {
+    let pg = page(40.0,40.0)
+    let b = add_box(mut pg,1,"div",rect(4.0,4.0,28.0,14.0),base.TRANSPARENT)
+    pg.t.boxes[b].border = base.Edges { t:14.0,r:14.0,b:0.0,l:14.0 }
+    pg.s.pool[b].border[0] = css.BorderSide { width:14.0,style:.Solid,color:base.BLACK }
+    for i in [1u64,3] {
+        pg.s.pool[b].border[i] = css.BorderSide { width:14.0,style:.Solid,color:base.TRANSPARENT }
+    }
+    let bm = shot(mut pg)
+    assert pixel(bm,18,14) == base.BLACK
+    assert pixel(bm,6,14) == base.WHITE && pixel(bm,29,14) == base.WHITE
+}

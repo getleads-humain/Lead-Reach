@@ -1,0 +1,161 @@
+/// Referrer policies on navigations and document.referrer.
+namespace web
+
+priv fn navigation_rule(markup: str, policy: str, action: str) -> str fails { std.sys.IoError, LoadError, ScriptError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content(markup, "https://events.test/dir/page")
+    p.wait(.Load, 2000)?
+    p.host.view.referer_policy = base.own(policy)
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("$action; 1")?
+    if !pending_navigation(mut p) { return "" }
+    for r in p.host.io.tap.held { return r.1.referer_policy.clone() }
+    "missing"
+}
+
+test "referrer: links, rel=noreferrer, referrerpolicy, location and forms choose the navigation policy" {
+    assert navigation_rule("<a id=a href='https://other.test/next'>go</a>", "no-referrer", "a.click()")? == "no-referrer"
+    assert navigation_rule("<a id=a rel=noreferrer href='https://other.test/next'>go</a>", "unsafe-url", "a.click()")? == "no-referrer"
+    assert navigation_rule("<a id=a referrerpolicy=origin href='https://other.test/next'>go</a>", "no-referrer", "a.click()")? == "origin"
+    assert navigation_rule("<a id=a referrerpolicy=bogus href='https://other.test/next'>go</a>", "origin", "a.click()")? == "origin"
+    assert navigation_rule("<form rel='opener NoReferrer' action='/next'><button id=b referrerpolicy=unsafe-url>go</button></form>", "origin", "b.click()")? == "no-referrer"
+    assert navigation_rule("<p>x</p>", "origin", "location.href='https://other.test/location'")? == "origin"
+    assert navigation_rule("<form id=f action='https://other.test/post' method=post referrerpolicy=origin><input name=k value=v></form>", "no-referrer", "f.submit()")? == "origin"
+    assert navigation_rule("<form id=f action='https://other.test/plain' method=post><input name=k value=v></form>", "no-referrer", "f.submit()")? == "no-referrer"
+}
+
+test "referrer: frame navigations use the embedder policy and iframe attribute, and srcdoc inherits it" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.o.visuals = true
+    h.view.referer_policy = "no-referrer"
+    h.io.tap.mode = .Hold
+    h.set_content("<iframe src='https://frame.test/a' referrerpolicy='origin'></iframe><iframe src='https://frame.test/b'></iframe>", "https://events.test/page")
+    let a = false
+    let b = false
+    for r in h.io.tap.held {
+        if r.1.url == "https://frame.test/a" { assert r.1.referer_policy == "origin"; a = true }
+        if r.1.url == "https://frame.test/b" { assert r.1.referer_policy == "no-referrer"; b = true }
+    }
+    assert a && b
+    let h2 = Host.offline()?
+    defer h2.close()
+    h2.o.scripts = true
+    h2.o.visuals = true
+    h2.view.referer_policy = "no-referrer"
+    h2.set_content("<iframe srcdoc='<p>x</p>'></iframe>", "https://events.test/page")
+    h2.enter(1)
+    assert h2.view.referer_policy == "no-referrer"
+}
+
+test "referrer: explicit about:blank keeps the creator policy for subsequent requests" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    let page = "https://events.test/dir/page?q"
+    h.view.referer_policy = "no-referrer"
+    h.set_content("<iframe src='about:blank' referrerpolicy='unsafe-url'></iframe>", page)
+    h.enter(1)
+    assert h.view.referrer == page
+    assert h.view.referer_policy == "no-referrer"
+    h.io.tap.mode = .Hold
+    let req = net.Request { url: "https://other.test/data", dest: .Fetch, mode: .Cors, referrer: h.doc.url.clone() }
+    let _ = h.fetch(move req, 0, 0)
+    assert h.io.tap.held.len() == 1
+    assert h.io.tap.held[0].1.referrer == page
+    assert h.io.tap.held[0].1.referer_policy == "no-referrer"
+}
+
+test "referrer: document.referrer and policy rules are computed per policy" {
+    assert document_referrer_policy("https://user:pw@news.test/dir/page?x=1#f", "https://news.test/other", "same-origin") == "https://news.test/dir/page?x=1"
+    assert document_referrer_policy("https://news.test/dir/page?x=1#f", "https://other.test/", "") == "https://news.test/"
+    assert document_referrer_policy("https://news.test/dir/page", "https://other.test/", "origin") == "https://news.test/"
+    assert document_referrer_policy("https://news.test/dir/page", "https://other.test/", "no-referrer") == ""
+    assert document_referrer_policy("https://news.test/dir/page", "https://other.test/", "unsafe-url") == "https://news.test/dir/page"
+    assert document_referrer_policy("https://news.test/dir/page", "https://other.test/", "same-origin") == ""
+    assert document_referrer_policy("https://news.test/dir/page", "https://other.test/", "origin-when-cross-origin") == "https://news.test/"
+    assert document_referrer_policy("https://news.test/dir/page", "http://other.test/", "strict-origin") == ""
+    assert document_referrer_policy("https://news.test/dir/page", "http://news.test/", "strict-origin-when-cross-origin") == ""
+    assert document_referrer_policy("https://news.test/dir/page", "http://news.test/", "no-referrer-when-downgrade") == ""
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("<p>x</p>", "https://events.test/dir/page")
+    p.host.view.referrer = document_referrer_policy("https://events.test/dir/page?x=1#frag", p.host.doc.url, "origin")
+    assert p.evaluate("document.referrer")? == "\"https://events.test/\""
+    p.host.view.referrer = ""
+    assert p.evaluate("document.referrer")? == "\"\""
+}
+
+test "referrer: a queued frame navigation keeps its sender and never uses the target as source" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("<iframe srcdoc='<script>var ready=true</script>'></iframe>", "https://events.test/start")
+    p.wait(.Load, 2000)?
+    p.host.enter(1)
+    p.host.doc.url = "https://frame.test/page"
+    assert decides_itself(p.host, 1)
+    p.host.enter(0)
+    send_to(mut p.host, 1, "https://events.test/next", "unsafe-url")
+    p.host.doc.url = "https://events.test/later"
+    p.host.enter(1)
+    assert run_script_urls(mut p)
+    p.host.io.tap.mode = .Hold
+    assert pending_navigation(mut p)
+    let req = p.host.io.tap.held[0].1
+    assert req.referrer == "https://events.test/start"
+    assert req.referer_policy == "unsafe-url"
+}
+
+test "referrer: DevTools receives the original source and policy for delayed and immediate refreshes" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    p.host.view.referer_policy = "no-referrer"
+    let _ = p.set_content("<meta http-equiv=refresh content='60; url=/later'><iframe></iframe>", "https://events.test/start")
+    p.wait(.Load, 2000)?
+    let .Some(meta) = p.take_refresh(0) else { assert false; return }
+    assert meta.2.url == "https://events.test/start" && meta.2.policy == "no-referrer"
+    let _ = p.evaluate("location.href='/next'; 1")?
+    let .Some(here) = p.take_refresh(0) else { assert false; return }
+    assert here.2.url == meta.2.url && here.2.policy == "no-referrer"
+    send_to(mut p.host, 1, "https://frame.test/next", "origin")
+    let .Some(frame) = p.take_refresh(1) else { assert false; return }
+    assert frame.2.url == meta.2.url && frame.2.policy == "origin"
+    p.host.view.referer_policy = "unsafe-url"
+    let _ = p.evaluate("window.open('/quiet', '_self', 'noreferrer'); 1")?
+    assert run_script_urls(mut p)
+    let .Some(quiet) = p.take_refresh(0) else { assert false; return }
+    assert quiet.2.policy == "no-referrer"
+}
+
+test "referrer: inline documents filter before scripts and blob documents retain creator policy" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    p.host.view.referer_policy = "no-referrer"
+    let _ = p.set_content("<body><iframe></iframe><iframe srcdoc='<script>var seen=document.referrer</script>'></iframe>", "https://events.test/start")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("[frames[0].document.referrer,frames[1].seen]")? == "[\"\",\"\"]"
+    let _ = p.evaluate("""
+        var loaded=false, child=document.createElement('iframe');
+        child.onload=()=>loaded=true;
+        child.src=URL.createObjectURL(new Blob(['<p>child'],{type:'text/html'}));
+        document.body.append(child); 1
+        """)?
+    p.wait(.Function("loaded"), 2000)?
+    assert frame_view(p.host, 3).referer_policy == "no-referrer"
+}
+
+test "referrer: the last hop's filtered value survives document commit independently of response policy" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    p.host.navigate("https://events.test/start", "https://events.test/from?q", false, "unsafe-url")
+    let id = net.ReqId { raw: p.host.io.next_id }
+    p.host.on_event(.Head { id, head: net.Head { url: "https://events.test/final", status: 200, status_text: "OK", protocol: "h2",
+        redirected: true, navigation_referrer: .Some(""), headers: [net.Header { name: "content-type", value: "text/html" },
+            net.Header { name: "referrer-policy", value: "unsafe-url" }] } })
+    p.host.on_event(.Done { id, bytes: [] })
+    p.wait(.Load, 2000)?
+    assert p.host.view.referer_policy == "unsafe-url"
+    assert p.evaluate("document.referrer")? == "\"\""
+}

@@ -1,0 +1,101 @@
+namespace raster
+
+test "linear matrix averages straight RGB before re-encoding and premultiplying" {
+    let b = Bitmap { w: 2,h: 1,px: [128,0,0,128,0,0,0,0] }
+    let m: [f32;20] = [0.0;20]
+    m[0] = 0.5
+    m[18] = 1.0
+    let out = apply_filter(move b, .LinearMatrix(m))
+    assert out.px[0] == 94 && out.px[3] == 128 && out.px[4] == 0 && out.px[7] == 0
+}
+
+priv fn max_ch_diff(a: u32, b: u32) -> i32 {
+    let m: i32 = 0
+    for sh in [0u32, 8, 16, 24] {
+        let d = ((a >> sh) & 255).to_i32() - ((b >> sh) & 255).to_i32()
+        let ad = if d < 0 { 0 - d } else { d }
+        if ad > m { m = ad }
+    }
+    m
+}
+
+test "linear matrix LUT matches exact pow path on opaque and translucent pixels" {
+    let lut = make_linear_lut()
+    // Identity-like saturate(0.5) matrix in linearRGB.
+    let s: f32 = 0.5
+    let m: [f32; 20] = [
+        0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0
+        0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0
+        0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0
+        0.0, 0.0, 0.0, 1.0, 0.0
+    ]
+    // All 256 opaque greyscale values match byte-for-byte.
+    for v in 0..256u32 {
+        assert lut.to_lin[v.to_u64()] == to_linear(v.to_f32() * (1.0 / 255.0))
+        let p = v | (v << 8) | (v << 16) | 0xFF00_0000
+        assert matrix_pixel_lut(p, m, lut) == matrix_pixel(p, m, true)
+    }
+    // Diverse opaque and premultiplied translucent colors stay within 1 LSB.
+    let seed: u32 = 0x9E3779B9
+    let exact_opaque: u32 = 0
+    for _ in 0..4096 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        let a = if seed & 3 == 0 { (seed >> 24) | 1 } else { 255 }
+        let r = ((seed >> 8) & 255) * a / 255
+        let g = ((seed >> 16) & 255) * a / 255
+        let bl = (seed & 255) * a / 255
+        let p = r | (g << 8) | (bl << 16) | (a << 24)
+        let got = matrix_pixel_lut(p, m, lut)
+        let want = matrix_pixel(p, m, true)
+        assert max_ch_diff(got, want) <= 1
+        if a == 255 && got == want { exact_opaque += 1 }
+    }
+    assert exact_opaque >= 3000
+    // Exercise both sides of the cache-miss threshold, including runs
+    // of equal pixels and transparent pixels that bypass the cache.
+    let bm = Bitmap.new(32, 32)
+    let expected: [u32; 1024] = [0; 1024]
+    for i in 0..1024u64 {
+        let v = (i & 255).to_u32()
+        let p = v | ((255 - v) << 8) | (((v * 3) & 255) << 16) | 0xFF00_0000
+        if i % 8 == 0 { p = 0 }
+        if i % 8 == 1 || i % 8 == 2 { p = 0x8040_207F }
+        std.bytes.store_u32_le_slice(mut bm.px, i * 4, p)
+        expected[i] = matrix_pixel(p, m, true)
+    }
+    let out = apply_filter(move bm, .LinearMatrix(m))
+    assert out.px.len() == 4096
+    for i in 0..1024u64 {
+        let got = std.bytes.load_u32_le(out.px, i * 4)
+        // Only the final linear-to-sRGB conversion may round by one byte step.
+        assert (got >> 24) == (expected[i] >> 24)
+        assert max_ch_diff(got, expected[i]) <= 1
+    }
+}
+
+test "steep linear matrix preserves the scalar red channel" {
+    let m: [f32; 20] = [0.0; 20]
+    m[0] = 1000.0
+    m[4] = -214.04
+    m[19] = 1.0
+    let p: u32 = 0xFE00_007F
+    let want = matrix_pixel(p, m, true)
+    assert (want & 255) == 4
+    let bm = Bitmap.new(16, 16)
+    for i in 0..256u64 { std.bytes.store_u32_le_slice(mut bm.px, i * 4, p) }
+    let out = apply_filter(move bm, .LinearMatrix(m))
+    assert std.bytes.load_u32_le(out.px, 0) == want
+    assert matrix_pixel_lut(p, m, make_linear_lut()) == want
+}
+
+test "solid linear matrix fill reuses the scalar result" {
+    let m: [f32; 20] = [0.0; 20]
+    m[0] = 1.0
+    m[18] = 1.0
+    let bm = Bitmap.new(32, 32)
+    let p: u32 = 0xFE00_007F
+    for i in 0..1024u64 { std.bytes.store_u32_le_slice(mut bm.px, i * 4, p) }
+    let out = apply_filter(move bm, .LinearMatrix(m))
+    let want = matrix_pixel(p, m, true)
+    for i in 0..1024u64 { assert std.bytes.load_u32_le(out.px, i * 4) == want }
+}

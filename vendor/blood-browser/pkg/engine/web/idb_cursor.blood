@@ -1,0 +1,356 @@
+namespace web
+
+pub struct IDBIndex {
+    priv store: js.Value = js.UNDEFINED
+    priv name: str = ""
+    priv path: TextOrTextList = .Text("")
+    priv unique: bool = false
+    priv multi: bool = false
+}
+pub fn IDBIndex.trace(i: IDBIndex, mut m: Trace) { m.value(i.store) }
+pub fn IDBIndex_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.idb_index.at[this.ix].name.clone() }
+pub fn IDBIndex_key_path(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let path = rt.host.slots.idb_index.at[this.ix].path.clone()
+    TextOrTextList.to_js(mut rt, path)
+}
+pub fn IDBIndex_unique(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.idb_index.at[this.ix].unique }
+pub fn IDBIndex_multi_entry(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.idb_index.at[this.ix].multi }
+pub fn IDBIndex_object_store(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_index.at[this.ix].store }
+pub fn IDBObjectStore_index_names(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let names: Vec<str> = []
+    if idb_store(rt, this) is .Some(s) { for idx in s.indexes { names.push(idx.name.clone()) } }
+    names.sort()
+    idb_names(mut rt, names)
+}
+pub fn IDBObjectStore_index(mut rt: js.Runtime, this: Handle, name: str) -> Handle fails { js.Throw } {
+    let _ = check_store(mut rt, this, false)?
+    let store = wrap_idb_object_store(mut rt, this)
+    for v in rt.host.slots.idb_object_store.at[this.ix].indexes {
+        let i = unwrap(rt,v).ix
+        if rt.host.slots.idb_index.at[i].name == name { return Handle { ix:i } }
+    }
+    if idb_store(rt, this) is .Some(s) {
+        for idx in s.indexes {
+            if idx.name == name {
+                let item = IDBIndex { store, name: idx.name.clone(), path: idx.path.clone(), unique: idx.unique, multi: idx.multi }
+                let h = add_idb_index(mut rt, move item)
+                let wrapper = wrap_idb_index(mut rt,h)
+                rt.host.slots.idb_object_store.at[this.ix].indexes.push(wrapper)
+                return h
+            }
+        }
+    }
+    fail win_error(mut rt, "NotFoundError", "Unknown index")
+}
+pub fn IDBObjectStore_create_index(mut rt: js.Runtime, this: Handle, name: str, path: TextOrTextList, opts: IDBIndexParameters) -> Handle fails { js.Throw } {
+    let (db, i) = check_store(mut rt, this, true)?
+    if rt.host.slots.idb_database.at[db].upgrade != IDBObjectStore_transaction(rt, this) { fail win_error(mut rt, "InvalidStateError", "Upgrade required") }
+    if opts.multi_entry && path is .TextList(_) { fail win_error(mut rt, "InvalidAccessError", "Compound multi-entry index") }
+    idb_validate_path(mut rt, path)?
+    for idx in rt.host.slots.idb_database.at[db].stores[i].indexes {
+        if idx.name == name { fail win_error(mut rt, "ConstraintError", "Duplicate index") }
+    }
+    rt.host.slots.idb_database.at[db].stores[i].indexes.push(IdbIndexDef { name: base.own(name), path: path.clone(), unique: opts.unique, multi: opts.multi_entry })
+    IDBObjectStore_index(mut rt, this, name)?
+}
+pub fn IDBObjectStore_delete_index(mut rt: js.Runtime, this: Handle, name: str) fails { js.Throw } {
+    let (db, i) = check_store(mut rt, this, true)?
+    if rt.host.slots.idb_database.at[db].upgrade != IDBObjectStore_transaction(rt, this) { fail win_error(mut rt, "InvalidStateError", "Upgrade required") }
+    let n = rt.host.slots.idb_database.at[db].stores[i].indexes.len()
+    rt.host.slots.idb_database.at[db].stores[i].indexes.retain { idx => idx.name != name }
+    let previous = std.mem.take(mut rt.host.slots.idb_object_store.at[this.ix].indexes)
+    for v in previous {
+        let k = unwrap(rt,v).ix
+        if rt.host.slots.idb_index.at[k].name != name { rt.host.slots.idb_object_store.at[this.ix].indexes.push(v) }
+    }
+    if rt.host.slots.idb_database.at[db].stores[i].indexes.len() == n { fail win_error(mut rt, "NotFoundError", "Unknown index") }
+}
+
+priv struct IdbHit { key: js.Value, primary: js.Value, value: js.Value, bytes: Vec<u8>, ordinal: u64 }
+pub struct IDBCursor {
+    priv cache: [js.Value;3] = [js.EMPTY;3]
+    priv source: js.Value = js.NULL
+    priv store: js.Value = js.NULL
+    priv request: js.Value = js.NULL
+    priv at: u64 = 0
+    priv results: Vec<IdbHit> = []
+    priv direction: str = "next"
+}
+pub fn IDBCursor.trace(c: IDBCursor, mut m: Trace) {
+    for v in c.cache { if !v.is_empty() { m.value(v) } }
+    m.value(c.source)
+    m.value(c.store)
+    m.value(c.request)
+    for r in c.results { m.value(r.key); m.value(r.primary); m.value(r.value) }
+}
+pub fn IDBCursor_request(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_cursor.at[this.ix].request }
+pub fn IDBCursor_source(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_cursor.at[this.ix].source }
+pub fn IDBCursor_direction(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let d = rt.host.slots.idb_cursor.at[this.ix].direction.clone()
+    rt.str(d)
+}
+priv fn cursor_field(mut rt: js.Runtime, h: Handle, field: u32) -> js.Value fails { js.Throw } {
+    let c: view IDBCursor = rt.host.slots.idb_cursor.at[h.ix]
+    if c.at >= c.results.len() { return js.UNDEFINED }
+    if !c.cache[field].is_empty() { return c.cache[field] }
+    let row: view IdbHit = c.results[c.at]
+    let value = if field == 0 { row.key } else if field == 1 { row.primary } else { row.value }
+    let copy = clone_value(mut rt, value)?
+    rt.host.slots.idb_cursor.at[h.ix].cache[field] = copy
+    copy
+}
+pub fn IDBCursor_key(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { cursor_field(mut rt, this, 0)? }
+pub fn IDBCursor_primary_key(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { cursor_field(mut rt, this, 1)? }
+pub fn IDBCursorWithValue_value(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { cursor_field(mut rt, this, 2)? }
+
+priv fn cursor_move(mut rt: js.Runtime, h: Handle, step: u32, key: js.Value) fails { js.Throw } {
+    if step == 0 { fail rt.type_error("Expected a positive count") }
+    let store = Handle { ix: unwrap(rt, rt.host.slots.idb_cursor.at[h.ix].store).ix }
+    let t = unwrap(rt,IDBObjectStore_transaction(rt,store)).ix
+    let active: view IDBTransaction = rt.host.slots.idb_transaction.at[t]
+    if active.abort || active.done || active.committing || active.cloning || active.turn != rt.host.platform.realm.idb_turn {
+        fail win_error(mut rt,"TransactionInactiveError","Inactive transaction")
+    }
+    let _ = check_store(mut rt, store, false)?
+    let bytes: Vec<u8> = if key.is_undefined() { [] } else { idb_bytes(mut rt, key)? }
+    let req = IDBCursor_request(rt, h)
+    let i = unwrap(rt, req).ix
+    let c: view IDBCursor = rt.host.slots.idb_cursor.at[h.ix]
+    if c.at >= c.results.len() || !rt.host.slots.idb_request.at[i].done { fail win_error(mut rt, "InvalidStateError", "Not positioned") }
+    let at = c.at + step.to_u64()
+    if !bytes.is_empty() {
+        let reverse = c.direction.starts_with("prev")
+        let order = key_order(bytes, c.results[c.at].bytes)
+        if (!reverse && order <= 0) || (reverse && order >= 0) { fail win_error(mut rt, "DataError", "Invalid continue key") }
+        while at < c.results.len() {
+            let cmp = key_order(c.results[at].bytes, bytes)
+            if (reverse && cmp <= 0) || (!reverse && cmp >= 0) { break }
+            at += 1
+        }
+    }
+    // The request becomes pending immediately; key and value do not
+    // change until its next success event.
+    rt.host.slots.idb_request.at[i].advance = .Some(at)
+    rt.host.slots.idb_request.at[i].done = false
+    let tx = unwrap(rt, IDBObjectStore_transaction(rt, store)).ix
+    rt.host.slots.idb_transaction.at[tx].pending += 1
+    win_job(mut rt, 7, [req], 0)
+}
+pub fn IDBCursor_continue(mut rt: js.Runtime, this: Handle, key: js.Value) fails { js.Throw } { cursor_move(mut rt, this, 1, key)? }
+pub fn IDBCursor_advance(mut rt: js.Runtime, this: Handle, count: u32) fails { js.Throw } { cursor_move(mut rt, this, count, js.UNDEFINED)? }
+pub fn IDBCursor_delete(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
+    let store = Handle { ix: unwrap(rt, rt.host.slots.idb_cursor.at[this.ix].store).ix }
+    let key = IDBCursor_primary_key(mut rt, this)?
+    let req = IDBObjectStore_delete(mut rt, store, key)?
+    let source = wrap_idb_cursor(mut rt,this)
+    rt.host.slots.idb_request.at[req.ix].source = source
+    req
+}
+pub fn IDBCursor_update(mut rt: js.Runtime, this: Handle, value: js.Value) -> Handle fails { js.Throw } {
+    let store = Handle { ix: unwrap(rt, rt.host.slots.idb_cursor.at[this.ix].store).ix }
+    let key = IDBCursor_primary_key(mut rt, this)?
+    let x = if IDBObjectStore_key_path(mut rt, store).is_null() { key } else { js.UNDEFINED }
+    let req = IDBObjectStore_put(mut rt, store, value, x)?
+    let source = wrap_idb_cursor(mut rt,this)
+    rt.host.slots.idb_request.at[req.ix].source = source
+    req
+}
+
+@derive(Copy)
+priv enum IdbRead { One, Key, All, Keys, Records, Count, Cursor, KeyCursor }
+priv fn idb_read(mut rt: js.Runtime, source: js.Value, query: js.Value, kind: IdbRead, count: Option<u32>, direction: str) -> Handle fails { js.Throw } {
+    let r = unwrap(rt, source)
+    let index = r.cls == CLS_IDB_INDEX
+    let store = if index { rt.host.slots.idb_index.at[r.ix].store } else { source }
+    let h = Handle { ix: unwrap(rt, store).ix }
+    if index {
+        let name = IDBIndex_name(rt, Handle { ix: r.ix })
+        let alive = false
+        if idb_store(rt, h) is .Some(data) {
+            for idx in data.indexes { if idx.name == name { alive = true; break } }
+        }
+        if !alive { fail win_error(mut rt, "InvalidStateError", "Deleted index") }
+    }
+    let _ = check_store(mut rt,h,false)?
+    if kind is .All | .Keys && rt.class_of(query) == js.CLASS_OBJECT {
+        let opts = IDBGetAllOptions.from_js(mut rt, query)?
+        return idb_read_options(mut rt, source, kind, opts)?
+    }
+    let range = idb_range(mut rt, query, !(kind is .One | .Key))?
+    let _ = check_store(mut rt,h,false)?
+    enqueue_idb(mut rt,h,source,.Read { range:move range,kind,count,direction:base.own(direction) })
+}
+
+priv fn apply_read(mut rt:js.Runtime, db:u32, s:u32, request:js.Value, source:js.Value, range:IDBKeyRange, kind:IdbRead, count:Option<u32>, direction:str) -> js.Value fails { js.Throw } {
+    let r = unwrap(rt,source)
+    let index = r.cls == CLS_IDB_INDEX
+    let store = if index { rt.host.slots.idb_index.at[r.ix].store } else { source }
+    let path: TextOrTextList = if index { rt.host.slots.idb_index.at[r.ix].path.clone() } else { .Text("") }
+    let rows: Vec<IdbHit> = []
+    let n = rt.host.slots.idb_database.at[db].stores[s].rows.len()
+    for i in 0..n {
+        let primary = rt.host.slots.idb_database.at[db].stores[s].rows[i].key
+        let value = rt.host.slots.idb_database.at[db].stores[s].rows[i].value
+        if index {
+            let multi = rt.host.slots.idb_index.at[r.ix].multi
+            let keys = index_keys(mut rt, value, path, multi)?
+            for item in move keys {
+                if idb_contains(range,item.1) {
+                    if rows.len() >= 262144 { fail rt.range_error("Index scan too large") }
+                    rows.push(IdbHit { key: item.0, primary, value, bytes: move item.1, ordinal: i })
+                }
+            }
+        } else {
+            let bytes = rt.host.slots.idb_database.at[db].stores[s].rows[i].bytes.clone()
+            if idb_contains(range,bytes) { rows.push(IdbHit { key: primary, primary, value, bytes: move bytes, ordinal: i }) }
+        }
+    }
+    if index {
+        rows.sort_by { a, b =>
+            let c = std.slice.cmp(a.bytes, b.bytes)
+            if c is .Equal { a.ordinal.cmp(b.ordinal) } else { c }
+        }
+    }
+    if index && direction.ends_with("unique") {
+        let prev: Vec<u8> = []
+        rows.retain { row =>
+            let keep = prev != row.bytes
+            if keep { prev = row.bytes.clone() }
+            keep
+        }
+    }
+    if direction.starts_with("prev") { rows.reverse() }
+    let result = js.UNDEFINED
+    match kind {
+        .One | .Key => {
+            if !rows.is_empty() {
+                let v = if kind is .Key { rows[0].primary } else { rows[0].value }
+                result = clone_value(mut rt, v)?
+            }
+        }
+        .All | .Keys | .Records => {
+            result = rt.new_array([])
+            for row in rows {
+                if count is .Some(limit) && limit != 0 && rt.array_len(result.ix()) >= limit { break }
+                let v = if kind is .Keys { row.primary } else { row.value }
+                let copy = clone_value(mut rt, v)?
+                if kind is .Records {
+                    let primary = clone_value(mut rt, row.primary)?
+                    let key = idb_key_copy(mut rt, row.key)?
+                    let rec = add_idb_record(mut rt, IDBRecord { key, primary, value: copy })
+                    copy = wrap_idb_record(mut rt, rec)
+                }
+                rt.array_push(result, copy)
+            }
+        }
+        .Count => result = js.Value.uint(rows.len())
+        .Cursor | .KeyCursor => {
+            if rows.is_empty() { result = js.NULL }
+            else {
+                let cls = if kind is .Cursor { CLS_IDB_CURSOR_WITH_VALUE } else { CLS_IDB_CURSOR }
+                let c = rt.host.slots.idb_cursor.add(IDBCursor { store, source, direction: base.own(direction), results: move rows }, cls)
+                result = wrap_idb_cursor(mut rt, c)
+                rt.host.slots.idb_cursor.at[c.ix].request = request
+            }
+        }
+    }
+    result
+}
+pub fn IDBIndex_get(mut rt: js.Runtime, this: Handle, query: js.Value) -> Handle fails { js.Throw } {
+    let src = wrap_idb_index(mut rt, this)
+    idb_read(mut rt, src, query, .One, .None, "next")?
+}
+pub fn IDBIndex_get_key(mut rt: js.Runtime, this: Handle, query: js.Value) -> Handle fails { js.Throw } {
+    let src = wrap_idb_index(mut rt, this)
+    idb_read(mut rt, src, query, .Key, .None, "next")?
+}
+pub fn IDBIndex_get_all(mut rt: js.Runtime, this: Handle, query: js.Value, count: Option<u32>) -> Handle fails { js.Throw } {
+    let src = wrap_idb_index(mut rt, this)
+    idb_read(mut rt, src, query, .All, count, "next")?
+}
+pub fn IDBIndex_get_all_keys(mut rt: js.Runtime, this: Handle, query: js.Value, count: Option<u32>) -> Handle fails { js.Throw } {
+    let src = wrap_idb_index(mut rt, this)
+    idb_read(mut rt, src, query, .Keys, count, "next")?
+}
+pub fn IDBIndex_count(mut rt: js.Runtime, this: Handle, query: js.Value) -> Handle fails { js.Throw } {
+    let src = wrap_idb_index(mut rt, this)
+    idb_read(mut rt, src, query, .Count, .None, "next")?
+}
+pub fn IDBIndex_open_cursor(mut rt: js.Runtime, this: Handle, query: js.Value, direction: IDBCursorDirection) -> Handle fails { js.Throw } {
+    let src = wrap_idb_index(mut rt, this)
+    idb_read(mut rt, src, query, .Cursor, .None, direction.text())?
+}
+pub fn IDBIndex_open_key_cursor(mut rt: js.Runtime, this: Handle, query: js.Value, direction: IDBCursorDirection) -> Handle fails { js.Throw } {
+    let src = wrap_idb_index(mut rt, this)
+    idb_read(mut rt, src, query, .KeyCursor, .None, direction.text())?
+}
+pub fn IDBObjectStore_get(mut rt: js.Runtime, this: Handle, query: js.Value) -> Handle fails { js.Throw } {
+    let src = wrap_idb_object_store(mut rt, this)
+    idb_read(mut rt, src, query, .One, .None, "next")?
+}
+pub fn IDBObjectStore_get_key(mut rt: js.Runtime, this: Handle, query: js.Value) -> Handle fails { js.Throw } {
+    let src = wrap_idb_object_store(mut rt, this)
+    idb_read(mut rt, src, query, .Key, .None, "next")?
+}
+pub fn IDBObjectStore_get_all(mut rt: js.Runtime, this: Handle, query: js.Value, count: Option<u32>) -> Handle fails { js.Throw } {
+    let src = wrap_idb_object_store(mut rt, this)
+    idb_read(mut rt, src, query, .All, count, "next")?
+}
+pub fn IDBObjectStore_get_all_keys(mut rt: js.Runtime, this: Handle, query: js.Value, count: Option<u32>) -> Handle fails { js.Throw } {
+    let src = wrap_idb_object_store(mut rt, this)
+    idb_read(mut rt, src, query, .Keys, count, "next")?
+}
+pub fn IDBObjectStore_count(mut rt: js.Runtime, this: Handle, query: js.Value) -> Handle fails { js.Throw } {
+    let src = wrap_idb_object_store(mut rt, this)
+    idb_read(mut rt, src, query, .Count, .None, "next")?
+}
+pub fn IDBObjectStore_open_cursor(mut rt: js.Runtime, this: Handle, query: js.Value, direction: IDBCursorDirection) -> Handle fails { js.Throw } {
+    let src = wrap_idb_object_store(mut rt, this)
+    idb_read(mut rt, src, query, .Cursor, .None, direction.text())?
+}
+pub fn IDBObjectStore_open_key_cursor(mut rt: js.Runtime, this: Handle, query: js.Value, direction: IDBCursorDirection) -> Handle fails { js.Throw } {
+    let src = wrap_idb_object_store(mut rt, this)
+    idb_read(mut rt, src, query, .KeyCursor, .None, direction.text())?
+}
+
+/// Continue in (index key, primary key) order. Duplicate index keys are
+/// permitted; reaching the same pair or moving backwards is not.
+pub fn IDBCursor_continue_primary_key(mut rt: js.Runtime, this: Handle, key: js.Value, primary: js.Value) fails { js.Throw } {
+    let source = unwrap(rt,IDBCursor_source(rt,this))
+    let store = Handle { ix: unwrap(rt,rt.host.slots.idb_cursor.at[this.ix].store).ix }
+    let transaction = unwrap(rt,IDBObjectStore_transaction(rt,store))
+    let tx: view IDBTransaction = rt.host.slots.idb_transaction.at[transaction.ix]
+    if tx.abort || tx.done || tx.committing { fail win_error(mut rt,"TransactionInactiveError","Inactive transaction") }
+    let _ = check_store(mut rt,store,false)?
+    if source.cls != CLS_IDB_INDEX { fail win_error(mut rt,"InvalidAccessError","Expected index cursor") }
+    let index = IDBIndex_name(rt,Handle { ix: source.ix })
+    let alive = false
+    if idb_store(rt,store) is .Some(data) {
+        for idx in data.indexes { if idx.name == index { alive = true; break } }
+    }
+    if !alive { fail win_error(mut rt,"InvalidStateError","Deleted index") }
+    if rt.host.slots.idb_cursor.at[this.ix].direction.ends_with("unique") {
+        fail win_error(mut rt,"InvalidAccessError","Unique cursor")
+    }
+    let request = unwrap(rt,IDBCursor_request(rt,this))
+    if !rt.host.slots.idb_request.at[request.ix].done { fail win_error(mut rt,"InvalidStateError","Iteration pending") }
+    let by = idb_bytes(mut rt,key)?
+    let sub = idb_bytes(mut rt,primary)?
+    let start = rt.host.slots.idb_cursor.at[this.ix].at
+    let end = rt.host.slots.idb_cursor.at[this.ix].results.len()
+    if start >= end { fail win_error(mut rt,"InvalidStateError","Cursor exhausted") }
+    let reverse = rt.host.slots.idb_cursor.at[this.ix].direction == "prev"
+    let pos = start
+    while pos < end {
+        let cmp = key_order(rt.host.slots.idb_cursor.at[this.ix].results[pos].bytes,by)
+        if cmp == 0 {
+            let pk = rt.host.slots.idb_cursor.at[this.ix].results[pos].primary
+            let bytes = idb_bytes(mut rt,pk)?
+            cmp = key_order(bytes,sub)
+        }
+        if (reverse && cmp <= 0) || (!reverse && cmp >= 0) { break }
+        pos += 1
+    }
+    if pos == start { fail win_error(mut rt,"DataError","Invalid continue key") }
+    cursor_move(mut rt,this,(pos-start).to_u32(),js.UNDEFINED)?
+}

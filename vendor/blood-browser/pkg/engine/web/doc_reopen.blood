@@ -1,0 +1,75 @@
+/// `document.open` and `document.close`: a script empties a finished document and writes a new one
+/// into it. The window, its globals and the address stay.
+namespace web
+
+pub fn document_open(mut rt: js.Runtime) {
+    // While the parser runs a script of its own document, `open` does nothing.
+    if !rt.host.view.parser.is_empty() && !rt.host.view.scripts.opened { return }
+    // Listeners of the window and of all that is in the document go with it.
+    let gone: Vec<Ref> = []
+    for key in rt.host.events.index.keys_view() {
+        let r = Ref { cls: (key >> 32).to_u16(), ix: key.to_u32() }
+        let n = r.as_node()
+        if r == WINDOW || (n.is_some() && n.ix < rt.host.doc.nodes.len() && connected(rt.host.doc, n)) { gone.push(r) }
+    }
+    for r in gone { target_free(mut rt.host, r) }
+    reopen(mut rt.host)
+}
+
+priv fn reopen(mut h: Host) {
+    let doc = h.at
+    let gone: Vec<u64> = []
+    h.loads.for_each { id, l => if l.doc == doc && !(l.what is .FontFile(_) | .FontIndex | .Bound { .. }) { gone.push(id) } }
+    for id in gone {
+        h.io.cancel(net.ReqId { raw: id })
+        let _ = h.loads.remove(id)
+        if h.active > 0 { h.active -= 1 }
+    }
+    let root = h.doc.root
+    while h.doc.at(root).first.is_some() {
+        let n = h.doc.at(root).first
+        h.doc.remove(n)
+    }
+    dialogs_removed(mut h)
+    forget_slots(mut h)
+    h.view.sheets.clear()
+    h.view.preferred = ""
+    h.view.sheets_dirty = true
+    h.view.images = Map.new()
+    let frames: Vec<u32> = []
+    for ix in h.view.frames.keys_view() { frames.push(ix) }
+    for ix in frames { retire_frame(mut h, base.NodeId { ix }) }
+    h.view.frame_pictures = Map.new()
+    h.view.lazy.clear()
+    h.view.undecided.clear()
+    h.view.undecided_ix.clear()
+    h.view.ready_at = 0
+    h.view.lazy_looked = false
+    h.view.refresh = .None
+    h.view.declared = .None
+    // A queued javascript: navigation belongs to the document being replaced.
+    h.view.script_urls.clear()
+    h.view.pending = 0
+    h.view.seen = h.doc.nodes.len().to_u32()
+    h.view.scroll_due = .None
+    h.view.scroll_pending = .None
+    h.view.scroll = base.Point { x: 0.0, y: 0.0 }
+    let s = std.mem.replace(mut h.view.scripts, Scripts {})
+    h.view.scripts.realm = s.realm
+    h.view.scripts.watch_parser = s.watch_parser
+    h.view.scripts.callbacks = std.mem.replace(mut s.callbacks, Map.new())
+    h.view.scripts.write_depth = s.write_depth
+    h.view.scripts.opened = true
+    h.view.scripts.opens = s.opens + 1
+    h.view.scripts.moves = s.moves
+    begin_parse(mut h, "utf-8")
+}
+
+/// No more will be written: what waits runs, then the document loads as any other.
+pub fn document_close(mut rt: js.Runtime) {
+    if !rt.host.view.scripts.opened || rt.host.view.parser.is_empty() { return }
+    rt.host.view.scripts.opened = false
+    rt.host.view.parser[0].finish()
+    rt.host.parse_more()
+    publish_parser_edits(mut rt)
+}

@@ -1,0 +1,414 @@
+/// Values crossing between a page's heap and a client: remote objects, previews, JSON, exceptions.
+namespace app
+
+/// A JavaScript value a client holds by name.
+priv struct Remote { root: js.Root, doc: u32, ctx: u32, group: str, session: u32 = 0 }
+
+priv struct CachedFn { root: js.Root, doc: u32 }
+
+/// What came out of running code in the page, on its way out of the heap's closure.
+priv enum Got { Json(str), Failed(CdpError), Wait(js.Root) }
+
+/// Objects a call made nameable: they get their ids once the heap is closed again.
+priv struct Book { threw: bool = false, next: u64, made: Vec<(u64, js.Root)> }
+
+/// `v.constructor.name`, without running getters.
+priv fn class_name(mut rt: js.Runtime, v: js.Value) -> str {
+    let r = web.unwrap(rt, v)
+    if !r.is_none() { return web.IFACES[r.cls].name.clone() }
+    if web.far_node(rt, v) is .Some(far) { return web.IFACES[far.1.cls].name.clone() }
+    if rt.is_callable(v) { return "Function" }
+    let tag = rt.get_own(v.ix(), js.sym.AT_TO_STRING_TAG) catch { js.Throw { .. } => .None }
+    if tag is .Some(t) && t.value.is_string() { return rt.to_utf8(t.value) }
+    let o = v
+    for _i in 0..100 {
+        let d = rt.get_own(o.ix(), js.sym.CONSTRUCTOR) catch { js.Throw { .. } => return "Object" }
+        if d is .Some(x) && x.value.is_object() {
+            let n = rt.get(x.value, js.sym.NAME) ?? js.UNDEFINED
+            if n.is_string() && rt.str_len(n) > 0 { return rt.to_utf8(n) }
+        }
+        let p = rt.proto_of(o.ix()) catch { js.Throw { .. } => return "Object" }
+        if !p.is_object() { break }
+        o = p
+    }
+    "Object"
+}
+
+/// The class shown for a value: `class_name`, but not fooled by what stands in for others.
+priv fn shown_class(mut rt: js.Runtime, v: js.Value) -> str {
+    match rt.class_of(v) {
+        js.CLASS_PROXY => if web.far_node(rt, v) is .Some(far) { web.IFACES[far.1.cls].name.clone() } else if rt.is_callable(v) { "Function" } else { "Object" }
+        js.CLASS_GENERATOR => "Generator"
+        js.CLASS_ARGUMENTS | js.CLASS_PLAIN_ARGUMENTS => "Arguments"
+        _ => class_name(mut rt, v)
+    }
+}
+
+/// The two kinds of weak collections share a class.
+priv fn is_weak_set(rt: js.Runtime, v: js.Value) -> bool {
+    let o = v
+    let set = rt.proto(js.P_WEAK_SET)
+    for _i in 0..64 { o = rt.plain_proto(o); if o == set { return true }; if !o.is_object() { return false } }
+    false
+}
+
+priv fn subtype_of(rt: js.Runtime, v: js.Value) -> str {
+    let r = web.unwrap(rt, v)
+    if r.as_node().is_some() { return "node" }
+    if web.far_node(rt, v).is_some() { return "node" }
+    if !r.is_none() {
+        let name = web.IFACES[r.cls].name.clone()
+        if name is "NodeList" | "HTMLCollection" { return "array" }
+        if name == "DOMException" { return "error" }
+    }
+    match rt.class_of(v) {
+        js.CLASS_ARGUMENTS | js.CLASS_PLAIN_ARGUMENTS => "array"
+        js.CLASS_ARRAY => "array", js.CLASS_ERROR => "error", js.CLASS_REGEXP => "regexp", js.CLASS_DATE => "date"
+        js.CLASS_MAP => "map", js.CLASS_SET => "set", js.CLASS_WEAK_MAP => if is_weak_set(rt, v) { "weakset" } else { "weakmap" }, js.CLASS_PROMISE => "promise"
+        js.CLASS_PROXY => "proxy", js.CLASS_GENERATOR => "generator", js.CLASS_TYPED_ARRAY => "typedarray"
+        js.CLASS_ARRAY_BUFFER => "arraybuffer", js.CLASS_DATA_VIEW => "dataview"
+        _ => ""
+    }
+}
+
+/// `a#id.class`, as Chrome names elements.
+priv fn describe_node(d: dom.Document, n: base.NodeId) -> str {
+    let x: view dom.Node = d.at(n)
+    match x.kind {
+        .Element => {
+            let t = base.own(d.atoms.text(x.name))
+            if d.attr(n, base.atom.ID) is .Some(i) && !i.is_empty() { t.push("#$i") }
+            for k in x.classes { t.push("."); t.push(d.atoms.text(k)) }
+            t
+        }
+        .Text => "#text", .Comment => "#comment", .Document => "#document", .Doctype => "<!DOCTYPE html>"
+        .Fragment => "#document-fragment"
+        _ => "#node"
+    }
+}
+
+/// How a number that JSON can't write is spelled, "" for the others.
+priv fn odd_number(x: f64) -> str {
+    if x != x { "NaN" } else if x == 0.0 && 1.0 / x < 0.0 { "-0" } else if x.is_finite() { "" } else if x > 0.0 { "Infinity" } else { "-Infinity" }
+}
+
+/// A `Runtime.RemoteObject`. Objects are put in `b` under the id written here.
+priv fn remote(mut rt: js.Runtime, v: js.Value, ctx: u32, mut b: Book) -> str {
+    if v.is_undefined() { return "{\"type\":\"undefined\"}" }
+    if v.is_null() { return "{\"type\":\"object\",\"subtype\":\"null\",\"value\":null}" }
+    if v.is_bool() { return "{\"type\":\"boolean\",\"value\":${v == js.TRUE}}" }
+    if v.is_string() { return "{\"type\":\"string\",\"value\":${q(rt.to_utf8(v))}}" }
+    if v.is_number() {
+        let x = v.as_num()
+        let odd = odd_number(x)
+        if odd != "" { return "{\"type\":\"number\",\"unserializableValue\":\"$odd\",\"description\":\"$odd\"}" }
+        return "{\"type\":\"number\",\"value\":${num(x)},\"description\":\"${rt.to_text(v) ?? ""}\"}"
+    }
+    if v.is_bigint() {
+        let t = rt.to_text(v) ?? "0"
+        return "{\"type\":\"bigint\",\"unserializableValue\":\"${t}n\",\"description\":\"${t}n\"}"
+    }
+    b.next += 1
+    let id = "1.$ctx.${b.next}"
+    b.made.push((b.next, rt.root(v)))
+    if v.is_symbol() { let t = rt.key_text(js.Key { bits: v.bits }); return "{\"type\":\"symbol\",\"description\":${q(t)},\"objectId\":\"$id\"}" }
+    let class = shown_class(mut rt, v)
+    if rt.is_callable(v) && rt.class_of(v) != js.CLASS_PROXY {
+        let t = rt.to_text(v) ?? "function () { [native code] }"
+        return "{\"type\":\"function\",\"className\":${q(class)},\"description\":${q(t)},\"objectId\":\"$id\"}"
+    }
+    let sub = subtype_of(rt, v)
+    let text = describe(mut rt, v, sub, class)
+    let st = if sub == "" { "" } else { ",\"subtype\":\"$sub\"" }
+    "{\"type\":\"object\"$st,\"className\":${q(class)},\"description\":${q(text)},\"objectId\":\"$id\"}"
+}
+
+/// The line that stands for an object.
+priv fn describe(mut rt: js.Runtime, v: js.Value, sub: str, class: str) -> str {
+    match sub {
+        "node" => {
+            let n = web.unwrap(rt, v).as_node()
+            if n.is_some() { return describe_node(rt.host.doc, n) }
+            if web.far_node(rt, v) is .Some(far) { describe_node(rt.host.tree_of(far.0), far.1.as_node()) } else { base.own(class) }
+        }
+        "array" => {
+            if rt.class_of(v) == js.CLASS_ARRAY { return "$class(${rt.array_len(v.ix())})" }
+            let n = rt.get_str(v, "length") ?? js.UNDEFINED
+            if n.is_number() { "$class(${num(n.as_num())})" } else { base.own(class) }
+        }
+        "error" => error_text(mut rt, v, class)
+        "regexp" | "date" => rt.to_text(v) ?? base.own(class)
+        "map" | "set" | "typedarray" | "arraybuffer" | "dataview" => {
+            let n = rt.get_str(v, match sub { "typedarray" => "length", "map" | "set" => "size", _ => "byteLength" }) ?? js.UNDEFINED
+            if n.is_number() { "$class(${num(n.as_num())})" } else { base.own(class) }
+        }
+        "proxy" => {
+            let t = v
+            while rt.class_of(t) == js.CLASS_PROXY { t = rt.hidden(t, 0) }
+            if t.is_object() { "Proxy(${shown_class(mut rt, t)})" } else { "Proxy" }
+        }
+        _ => base.own(class)
+    }
+}
+
+/// An error by its name and message as they are now, with the calls from when it was made.
+priv fn error_text(mut rt: js.Runtime, v: js.Value, class: str) -> str {
+    let own = rt.get_own(v.ix(), js.sym.NAME) catch { js.Throw { .. } => .None }
+    let name = base.own(class)
+    if own is .Some(d) && d.value.is_string() && rt.str_len(d.value) != 0 { name = rt.to_utf8(d.value) }
+    let is_dom = rt.class_of(v) != js.CLASS_ERROR
+    if is_dom { let n = rt.get(v, js.sym.NAME) ?? js.UNDEFINED; if n.is_string() { name = rt.to_utf8(n) } }
+    let m = rt.get(v, js.sym.MESSAGE) ?? js.UNDEFINED
+    let message = if m.is_string() { rt.to_utf8(m) } else { "" }
+    let head = if message == "" { name } else { "$name: $message" }
+    if is_dom { return head }
+    let s = rt.get(v, js.sym.STACK) ?? js.UNDEFINED
+    let stack = if s.is_string() { rt.to_utf8(s) } else { "" }
+    let calls = stack.find("\n    at ") ?? {
+        // One that a script wrote itself stays as it is.
+        return if stack == "" || stack == rt.error_summary(v) { head } else { stack }
+    }
+    "$head${stack[calls..]}"
+}
+
+/// The remote object `made` for `v`, with the preview consoles show: a line of what's in it.
+priv fn with_preview(mut rt: js.Runtime, v: js.Value, made: str) -> str {
+    if !v.is_object() || rt.is_callable(v) { return base.own(made) }
+    let sub = subtype_of(rt, v)
+    let props: Vec<str> = []
+    let more = false
+    let keys = rt.own_keys(v.ix()) catch { js.Throw { .. } => [] }
+    let most: u64 = if sub == "array" { 100 } else { 5 }
+    for k in keys {
+        if k.is_symbol() { continue }
+        let d = rt.get_own(v.ix(), k) catch { js.Throw { .. } => .None }
+        let .Some(x) = d else { continue }
+        if x.flags & js.ENUMERABLE == 0 { continue }
+        if props.len() >= most { more = true; break }
+        let name = rt.key_text(k)
+        if x.is_accessor() { props.push("{\"name\":${q(name)},\"type\":\"accessor\"}"); continue }
+        props.push("{\"name\":${q(name)},${preview_value(mut rt, x.value)}}")
+    }
+    let class = shown_class(mut rt, v)
+    let text = describe(mut rt, v, sub, class)
+    let st = if sub == "" { "" } else { "\"subtype\":\"$sub\"," }
+    "${made[..made.len() - 1]},\"preview\":{\"type\":\"object\",$st\"description\":${q(text)},\"overflow\":$more,\"properties\":[${std.text.join(props, ",")}]}}"
+}
+
+priv fn preview_value(mut rt: js.Runtime, v: js.Value) -> str {
+    if v.is_undefined() { return "\"type\":\"undefined\",\"value\":\"undefined\"" }
+    if v.is_null() { return "\"type\":\"object\",\"subtype\":\"null\",\"value\":\"null\"" }
+    if rt.is_callable(v) { return "\"type\":\"function\",\"value\":\"\"" }
+    if v.is_object() {
+        let sub = subtype_of(rt, v)
+        let class = shown_class(mut rt, v)
+        let text = if sub is "array" | "map" | "set" | "typedarray" | "proxy" { describe(mut rt, v, sub, class) } else { class }
+        let st = if sub == "" { "" } else { "\"subtype\":\"$sub\"," }
+        return "\"type\":\"object\",$st\"value\":${q(text)}"
+    }
+    let kind = if v.is_string() { "string" } else if v.is_bool() { "boolean" } else if v.is_bigint() { "bigint" } else if v.is_symbol() { "symbol" } else { "number" }
+    let text = if v.is_symbol() { rt.key_text(js.Key { bits: v.bits }) } else { rt.to_text(v) ?? "" }
+    if v.is_string() && text.len() > 100 { let cut = base.own(text[..text.floor_char_boundary(99)]); text = "$cut…" }
+    "\"type\":\"$kind\",\"value\":${q(text)}"
+}
+
+/// A value as JSON for `returnByValue`. Unlike `JSON.stringify` it calls no `toJSON`.
+priv fn by_value(mut rt: js.Runtime, v: js.Value, mut out: std.bytes.Bytes, depth: u32, mut most: u32) fails { CdpError } {
+    most = std.num.max(most, depth)
+    if depth > 1000 || out.len() > 536_870_912 { fail cdp_fail("Object reference chain is too long") }
+    if v.is_string() { std.json.push_str(mut out, rt.to_utf8(v)); return }
+    if v.is_number() { let x = v.as_num(); out.push_str(if x.is_finite() { num(x) } else { "null" }); return }
+    if v.is_bool() { out.push_str(if v == js.TRUE { "true" } else { "false" }); return }
+    if v.is_bigint() || v.is_symbol() { fail cdp_fail("Object couldn't be returned by value") }
+    if !v.is_object() { out.push_str("null"); return }
+    if web.is_far(rt, v) { fail cdp_fail("Object reference chain is too long") }
+    if rt.class_of(v) == js.CLASS_ARRAY {
+        let n = rt.array_len(v.ix())
+        out.push_byte('[')
+        for i in 0..n {
+            if i > 0 { out.push_byte(',') }
+            let x = rt.get(v, js.Key.index(i)) catch { js.Throw { .. } => js.NULL }
+            by_value(mut rt, x, mut out, depth + 1, mut most)?
+        }
+        out.push_byte(']')
+        return
+    }
+    let keys = rt.own_keys(v.ix()) catch { js.Throw { .. } => [] }
+    out.push_byte('{')
+    let any = false
+    for k in keys {
+        if k.is_symbol() { continue }
+        let d = rt.get_own(v.ix(), k) catch { js.Throw { .. } => .None }
+        let .Some(x) = d else { continue }
+        if x.flags & js.ENUMERABLE == 0 { continue }
+        let y = rt.get(v, k) catch { js.Throw { .. } => js.UNDEFINED }
+        if y.is_undefined() { continue }
+        if any { out.push_byte(',') }
+        any = true
+        let name = rt.key_text(k)
+        std.json.push_str(mut out, name)
+        out.push_byte(':')
+        by_value(mut rt, y, mut out, depth + 1, mut most)?
+    }
+    out.push_byte('}')
+}
+
+/// Take `:12` off the end of `s`.
+priv fn cut_number(mut s: str) -> Option<u64> {
+    let at = s.rfind(":") ?? return .None
+    let n: Option<u64> = try std.num.parse_u64(s[at + 1..])
+    if n.is_some() { s = base.own(s[..at]) }
+    n
+}
+
+/// Where the bracket opens that the last character of `t` closes. Brackets that don't match are taken as
+/// they come: the last one.
+priv fn opening(t: str) -> Option<u64> {
+    let depth: u64 = 0
+    let i = t.len()
+    while i > 0 {
+        i -= 1
+        if t.byte(i) == ')' { depth += 1 }
+        else if t.byte(i) == '(' { depth -= 1; if depth == 0 { return .Some(i) } }
+    }
+    (try t.rfind("(")).ok()
+}
+
+/// One line of an error's `stack`: `    at name (url:line:column)`.
+priv fn call_frame(line: str) -> str {
+    let t = base.own(line.trim())
+    if !t.starts_with("at ") { return "" }
+    t = base.own(t[3..])
+    let name = ""
+    let place = t.clone()
+    // Addresses may have brackets of their own.
+    if t.ends_with(")") && opening(t) is .Some(open) {
+        name = base.own(t[..open].trim())
+        place = base.own(t[open + 1..t.len() - 1])
+    }
+    let col: u64 = 0
+    let row: u64 = 0
+    // Built-in functions have no place.
+    if place == "<anonymous>" { return "" }
+    if cut_number(mut place) is .Some(n) {
+        col = n
+        if cut_number(mut place) is .Some(m) { row = m } else { row = col; col = 1 }
+    }
+    // What `eval` ran, and scripts without a name, have no address.
+    if place.contains("<anonymous>") || place == "<eval>" { place = "" }
+    // A data URL embeds the entire script, not a source location.
+    if place.starts_with("data:") { place = "" }
+    "{\"functionName\":${q(name)},\"scriptId\":\"0\",\"url\":${q(place)},\"lineNumber\":${if row > 0 { row - 1 } else { 0 }},\"columnNumber\":${if col > 0 { col - 1 } else { 0 }}}"
+}
+
+priv fn call_frames(stack: str) -> str {
+    let out: Vec<str> = []
+    for line in stack.lines() {
+        let f = call_frame(line)
+        if f != "" { out.push(f) }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// `full` for events, which show what the thrown thing has; answers to `Runtime.evaluate` do so for
+/// anything but errors.
+priv fn exception_json(mut rt: js.Runtime, v: js.Value, ctx: u32, n: u64, promise: bool, mut b: Book, full: bool = false) -> str {
+    let error = rt.class_of(v) == js.CLASS_ERROR
+    let stack = if error { rt.format_uncaught(v) } else { "" }
+    let frames: Vec<str> = []
+    for line in stack.lines() { let f = call_frame(line); if f != "" { frames.push(f) } }
+    let object = remote(mut rt, v, ctx, mut b)
+    if v.is_object() && (full || !error) { object = with_preview(mut rt, v, object) }
+    let row: u64 = 0
+    let col: u64 = 0
+    let place = ""
+    if !frames.is_empty() {
+        let f = std.json.Value.parse(frames[0]) ?? .Null
+        row = j_num(f, "lineNumber", 0.0).to_u64()
+        col = j_num(f, "columnNumber", 0.0).to_u64()
+        place = j_str(f, "url")
+    } else if rt.error_place(v) is .Some(at) {
+        row = at.1.to_u64().saturating_sub(1)
+        col = at.2.to_u64().saturating_sub(1)
+        if !(at.0 is "" | "<anonymous>" | "<eval>") { place = at.0.clone() }
+    }
+    let url = if place == "" { "" } else { ",\"url\":${q(place)}" }
+    let trace = if frames.is_empty() { "" } else { ",\"stackTrace\":{\"callFrames\":[${std.text.join(frames, ",")}]}" }
+    let what = if promise && error && !full { let class = shown_class(mut rt, v); let t = error_text(mut rt, v, class); " ${t[..t.find("\n") ?? t.len()]}" } else { "" }
+    "{\"exceptionId\":$n,\"text\":${q("Uncaught${if promise { " (in promise)" } else { "" }}$what")},\"lineNumber\":$row,\"columnNumber\":$col,\"scriptId\":\"0\"$url$trace,\"exception\":$object,\"executionContextId\":$ctx}"
+}
+
+priv fn from_json(mut rt: js.Runtime, v: std.json.Value) -> js.Value {
+    match v {
+        .Null => js.NULL
+        .Bool(x) => js.Value.bool(x)
+        .Str(s) => rt.str(s)
+        .List { .. } => {
+            let a = rt.new_array([])
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { let y = from_json(mut rt, x); rt.array_push(a, y) } }
+            a
+        }
+        .Object { keys, values } => {
+            let o = rt.new_object()
+            for i in 0..keys.len() {
+                let y = from_json(mut rt, values.get(i))
+                let k = rt.key(keys.get(i))
+                rt.define(o, k, y)
+            }
+            o
+        }
+        _ => js.Value.num(v.as_f64() ?? 0.0)
+    }
+}
+
+/// A `Runtime.CallArgument`. Objects were looked up before the heap was opened.
+priv enum Arg { Plain(std.json.Value), Odd(str), Held(js.Root), Missing }
+
+priv fn arg_value(mut rt: js.Runtime, a: Arg) -> js.Value {
+    match a {
+        .Missing => js.UNDEFINED
+        .Held(r) => rt.rooted(r)
+        .Plain(v) => from_json(mut rt, v)
+        .Odd(s) => match s {
+            "NaN" => js.NAN, "-0" => js.Value.num(-0.0), "Infinity" => js.Value.num(std.f64.INFINITY), "-Infinity" => js.Value.num(-std.f64.INFINITY)
+            _ => {
+                let f = rt.get_str(rt.global(), "BigInt") ?? js.UNDEFINED
+                let t = rt.str(if s.ends_with("n") { s[..s.len() - 1] } else { s })
+                rt.call(f, js.UNDEFINED, [t]) ?? js.UNDEFINED
+            }
+        }
+    }
+}
+
+priv fn object_number(id: str) -> u64 { let at = id.rfind(".") ?? return 0; std.num.parse_u64(id[at + 1..]) ?? 0 }
+
+priv fn find_object(c: Cdp, id: str) -> Remote fails { CdpError } {
+    if id == "" || !id.starts_with("1.") { fail cdp_params("Invalid remote object id") }
+    let part = id.split(".")
+    if part.len() == 3 {
+        let ctx = std.num.parse_u64(part[1]) ?? 0
+        if !c.worlds.any({ w => w.id == ctx }) { fail cdp_fail("Cannot find context with specified id") }
+    }
+    if c.objects.get_view(object_number(id)) is .Some(r) && in_target(c, r.ctx) { return r.to_owned() }
+    fail cdp_fail("Could not find object with given id")
+}
+
+pub fn Cdp.keep(mut c: Cdp, b: Book, doc: u32, ctx: u32, group: str, session: u32 = 0) {
+    if b.threw { c.damaged = true }
+    c.next_object = b.next
+    for m in b.made { c.objects.insert(m.0, Remote { root: m.1, doc, ctx, group: base.own(group), session }) }
+}
+
+priv enum ObjectCleanup { CurrentTarget, AllTargets, HeapGone }
+
+/// Commands are target-scoped. Detach cleans up by owner across targets,
+/// and a discarded heap needs only its handle records removed.
+priv fn forget_objects(mut c: Cdp, mut p: web.Page, gone: view Remote -> bool from { gone }, scope: ObjectCleanup) {
+    let ids: Vec<u64> = []
+    c.objects.for_each { k, r => if gone(r) && (!(scope is .CurrentTarget) || in_target(c, r.ctx)) { ids.push(k) } }
+    for id in ids {
+        if c.objects.remove(id) is .Some(r) {
+            if !(scope is .HeapGone) { p.unroot(r.doc, r.root) }
+        }
+    }
+}

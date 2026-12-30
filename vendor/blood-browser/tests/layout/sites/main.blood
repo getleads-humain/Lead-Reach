@@ -1,0 +1,28 @@
+/// Load generated sites with the same resources as screenshots. CLI eval
+/// deliberately skips visual assets and cannot measure image or font layouts.
+namespace layout.sites
+
+priv fn visit(move io:net.Handle, url:str, width:f32, height:f32, full:bool, expr:str) -> str {
+    let p = web.Page.open(move io,web.PageOptions { width,height,scripts:true,visuals:true,load_lazy:true })
+    defer p.close()
+    let loaded = p.goto_timed(url,10000) catch { web.LoadError { .. } => return "" }
+    if loaded.status != 200 { return "" }
+    p.wait(.Load,10000) catch { web.LoadError { .. } => return "" }
+    p.host.ensure_layout()
+    let geometry = p.evaluate(expr) catch { web.ScriptError { .. } => return "" }
+    let bitmap = p.screenshot(web.ShotOptions { full_page:full }) catch { web.LoadError { .. } => return "" }
+    "[${bitmap.w},${bitmap.h},$geometry]"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.len() != 5 { return 2 }
+        let w = std.num.parse_u64(a[1]) ?? return 2
+        let h = std.num.parse_u64(a[2]) ?? return 2
+        let data = net.with_io(net.Config { allow_file:false }, { move io => visit(move io,a[0],w.to_f32(),h.to_f32(),a[3] == "full",a[4]) })
+        if data.is_empty() { return 1 }
+        std.sys.Stdio.write_out(data) ?? return 3
+        0
+    }
+}

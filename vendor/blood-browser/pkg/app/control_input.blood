@@ -1,0 +1,282 @@
+namespace app
+
+priv fn wd_key(ch: u32, mods: u64) -> web.Key {
+    let name: str = match ch {
+        0xe000 => "Unidentified", 0xe001 => "Cancel", 0xe002 => "Help", 0xe005 => "Clear", 0xe00b => "Pause"
+        0xe018 => ";", 0xe019 => "=", 0xe024 => "*", 0xe025 => "+", 0xe026 => ",", 0xe027 => "-", 0xe028 => ".", 0xe029 => "/"
+        0xe040 => "ZenkakuHankaku", 0xe050 => "Shift", 0xe051 => "Control", 0xe052 => "Alt", 0xe053 => "Meta"
+        0xe054 => "PageUp", 0xe055 => "PageDown", 0xe056 => "End", 0xe057 => "Home"
+        0xe058 => "ArrowLeft", 0xe059 => "ArrowUp", 0xe05a => "ArrowRight", 0xe05b => "ArrowDown"
+        0xe05c => "Insert", 0xe05d => "Delete"
+        _ if ch >= 0xe01a && ch <= 0xe023 => "${ch - 0xe01a}"
+        _ if ch >= 0xe031 && ch <= 0xe03c => "F${ch - 0xe030}"
+        0xe003 => "Backspace", 0xe004 => "Tab", 0xe006 | 0xe007 | 10 | 13 => "Enter"
+        0xe008 => "Shift", 0xe009 => "Control", 0xe00a => "Alt", 0xe00c => "Escape"
+        0xe00d => " ", 0xe00e => "PageUp", 0xe00f => "PageDown", 0xe010 => "End"
+        0xe011 => "Home", 0xe012 => "ArrowLeft", 0xe013 => "ArrowUp", 0xe014 => "ArrowRight"
+        0xe015 => "ArrowDown", 0xe016 => "Insert", 0xe017 => "Delete", 0xe03d => "Meta"
+        _ => ""
+    }
+    let text: str = ""
+    if name == "" {
+        std.text.push_scalar(mut text, ch)
+        if mods & MOD_SHIFT != 0 { text = text.ascii_upper_str() }
+        name = text.clone()
+    } else if name.len() == 1 { text = name.clone() } else if name == "Enter" { text = "\r" }
+    let code = if ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' { "Key${name.ascii_upper_str()}" }
+        else if ch >= '0' && ch <= '9' { "Digit$name" } else if name == " " { "Space" } else { name.clone() }
+    code = match ch {
+        0xe000 | 0xe001 | 0xe005 | 0xe018 | 0xe040 => ""
+        0xe019 => "NumpadEqual"
+        0xe007 => "NumpadEnter"
+        '!' => "Digit1", '@' => "Digit2", '#' => "Digit3", '$' => "Digit4", '%' => "Digit5"
+        '^' => "Digit6", '&' => "Digit7", '*' => "Digit8", '(' => "Digit9", ')' => "Digit0"
+        96 | '~' => "Backquote", 92 | '|' => "Backslash", 39 | 34 => "Quote"
+        0xe008 | 0xe009 | 0xe00a | 0xe03d => "${name}Left"
+        0xe050 | 0xe051 | 0xe052 | 0xe053 => "${name}Right"
+        0xe024 => "NumpadMultiply", 0xe025 => "NumpadAdd", 0xe026 => "NumpadComma", 0xe027 => "NumpadSubtract"
+        0xe028 | 0xe05d => "NumpadDecimal", 0xe029 => "NumpadDivide", 0xe05c => "Numpad0"
+        0xe054 => "Numpad9", 0xe055 => "Numpad3", 0xe056 => "Numpad1", 0xe057 => "Numpad7"
+        0xe058 => "Numpad4", 0xe059 => "Numpad8", 0xe05a => "Numpad6", 0xe05b => "Numpad2"
+        _ if ch >= 0xe01a && ch <= 0xe023 => "Numpad$name"
+        ';' | ':' => "Semicolon", '=' | '+' => "Equal", '.' | '>' => "Period", ',' | '<' => "Comma"
+        '/' | '?' => "Slash", '-' | '_' => "Minus", '[' | '{' => "BracketLeft", ']' | '}' => "BracketRight"
+        _ => if ch > 127 && (ch < 0xe000 || ch > 0xe05d) { "" } else { code.clone() }
+    }
+    let vk: u32 = match name {
+        "Backspace" => 8, "Tab" => 9, "Enter" => 13, "Shift" => 16, "Control" => 17, "Alt" => 18, "Escape" => 27
+        "ArrowLeft" => 37, "ArrowUp" => 38, "ArrowRight" => 39, "ArrowDown" => 40, "Delete" => 46
+        _ => if name.len() == 1 { name.ascii_upper_str().byte(0).to_u32() } else { 0 }
+    }
+    if ch >= 0xe01a && ch <= 0xe029 { vk = ch - 0xe01a + 96 }
+    if ch >= 0xe031 && ch <= 0xe03c { vk = ch - 0xe031 + 112 }
+    web.Key { location: if ch == 0xe007 { 1 } else { 0 }, key: name, code, text, vk, ctrl: mods & MOD_CTRL != 0, shift: mods & MOD_SHIFT != 0, alt: mods & MOD_ALT != 0, meta: mods & MOD_META != 0 }
+}
+
+priv fn wd_modifier(ch: u32) -> u64 {
+    match ch { 0xe008 | 0xe050 => MOD_SHIFT, 0xe009 | 0xe051 => MOD_CTRL, 0xe00a | 0xe052 => MOD_ALT, 0xe03d | 0xe053 => MOD_META, _ => 0 }
+}
+
+priv fn send_keys(mut rt: js.Runtime, text: str) {
+    let mods: u64 = 0
+    for ch in text.chars() {
+        let mask = wd_modifier(ch)
+        if ch == 0xe000 { mods = 0; continue }
+        mods ^= mask
+        let key = wd_key(ch, mods)
+        if mask == 0 || mask & mods != 0 { web.user_key_down(mut rt, key) }
+        if mask == 0 || mask & mods == 0 { web.user_key_up(mut rt, key) }
+    }
+    for ch in [0xe008u32, 0xe009, 0xe00a, 0xe03d] {
+        let mask = wd_modifier(ch)
+        if mask & mods != 0 { mods ^= mask; web.user_key_up(mut rt, wd_key(ch, mods)) }
+    }
+}
+
+priv fn element_center(mut p: web.Page, a: NodeAt) -> base.Point fails { DriverError } {
+    let boxes = node_rects(mut p, a)
+    // An inline split around a block can start with an empty continuation.
+    // Pick the first real fragment before clipping so offscreen targets
+    // still go through scrolling and covered targets through hit testing.
+    for fragment in boxes {
+        if fragment.is_empty() { continue }
+        let r = fragment.intersect(base.Rect { x: 0.0, y: 0.0, w: p.host.o.width, h: p.host.o.height })
+        if r.is_empty() { fail inactive() }
+        return base.Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }
+    }
+    fail inactive()
+}
+
+/// A pointer over a shadow descendant can click the host, too.
+priv fn click_contains(d: dom.Document, root: base.NodeId, target: base.NodeId) -> bool {
+    let at = target
+    while at.is_some() {
+        if at == root { return true }
+        at = web.flat_parent(d, at)
+    }
+    false
+}
+
+/// Check the intended frame path, not just the innermost hit. A covering
+/// iframe in any of these documents is an overlay, not a frame to enter.
+priv fn click_reachable(mut p: web.Page, a: NodeAt, center: base.Point) -> bool fails { DriverError } {
+    defer { p.host.enter(p.top) }
+    let path: Vec<NodeAt> = [a]
+    let doc = a.doc
+    while doc != p.top {
+        if path.len() > 32 { return false }
+        p.host.enter(doc)
+        doc = p.host.view.parent
+        if doc == web.NO_SLOT { return false }
+        path.push(NodeAt { doc, node: p.host.view.owner })
+    }
+    let local = center
+    let covered = false
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let expected = path[i]
+        p.host.enter(expected.doc)
+        let target = web.pointer_hit(mut p.host, local.x, local.y)
+        if !click_contains(p.host.doc, expected.node, target) {
+            // A modal and its backdrop suppress all lower hits.
+            let underneath = false
+            let at = target
+            while at.is_some() {
+                if p.host.doc.at(at).flags & dom.F_MODAL != 0 && !click_contains(p.host.doc, at, expected.node) {
+                    underneath = true
+                    break
+                }
+                at = web.flat_parent(p.host.doc, at)
+            }
+            if !underneath {
+                for n in web.hit_list(mut p.host, local.x, local.y) {
+                    if click_contains(p.host.doc, expected.node, n) { underneath = true; break }
+                }
+            }
+            if !underneath { return false }
+            covered = true
+        }
+        // Even a covered frame may have a clipped target inside it. Give
+        // scrolling a chance to expose that target before reporting an overlay.
+        if i != 0 { local = web.into_frame(mut p.host, expected.node, local) ?? return false }
+    }
+    if covered { fail wd_error("element click intercepted", "Another element covers the center") }
+    true
+}
+
+/// Intersecting the viewport isn't enough: an ancestor's scrollport can
+/// still clip the target. Recompute the center after scrolling.
+priv fn click_center(mut p: web.Page, a: NodeAt) -> base.Point fails { DriverError } {
+    for attempt in 0..2 {
+        if attempt != 0 { control_scroll(mut p, a) }
+        let .Some(center) = (try element_center(mut p, a)).ok() else { continue }
+        if click_reachable(mut p, a, center)? { return center }
+    }
+    fail inactive()
+}
+
+priv fn element_input(mut c: Cdp, mut p: web.Page, a: NodeAt, action: str, v: std.json.Value) -> str fails { DriverError } {
+    let n = a.node
+    p.host.enter(a.doc)
+    let tag = tag_of(p.host.doc, n)
+    let file = tag == "input" && lower_ascii(attr_text(p.host.doc, n, "type")) == "file"
+    let disabled = web.control_disabled(p.host.doc,n)
+    let kind = lower_ascii(attr_text(p.host.doc,n,"type"))
+    let cannot_clear = tag == "input" && kind is "button" | "hidden" | "submit" | "image" | "checkbox" | "radio" | "reset"
+    let readonly = attr_of(p.host.doc, n, "readonly").is_some()
+    if action == "click" && tag == "option" { p.host.enter(p.top); option_click(mut p,a)?; return "null" }
+    if action != "click" { control_scroll(mut p,a) }
+    p.host.enter(p.top)
+    if file && action == "click" { fail invalid_arg("Cannot click a file input") }
+    // A pending file selection must never type the path into a control
+    // whose type changed while waiting for keyboard interactability.
+    if c.driver.retry_file && !file { fail invalid_arg("Not a file input") }
+    if file && action == "value" {
+        let files = wd_string(v, "text")?.split("\n")
+        if c.driver.strict_files || c.driver.retry_file {
+            p.host.enter(a.doc)
+            // Skipped subtrees have no boxes. A keyboard target need not
+            // intersect the viewport, unlike a pointer target.
+            let ready = !disabled && web.user_focusable(mut p.host, n) && !web.node_boxes(mut p.host, n).is_empty()
+            p.host.enter(p.top)
+            if !ready {
+                fail DriverError { code: "element not interactable", message: "File input is not focusable", retry_file: true }
+            }
+            follow_focus(mut p, a.doc)
+            let h = p.open_heap(a.doc) ?? fail no_window()
+            // Focus listeners can legitimately hand focus to another control.
+            web.user_focus(mut p.runtimes[h.ix], n)
+            p.close_heap(h)
+            // Closing the heap runs jobs queued by the focus listeners.
+            if a.doc >= p.host.documents() { fail stale() }
+            p.host.enter(a.doc)
+            let connected = !p.host.view.gone && n.ix < p.host.doc.nodes.len() && p.host.doc.is_connected(n)
+            p.host.enter(p.top)
+            if !connected { fail stale() }
+        }
+        set_files(mut p, a, files, c.config.files, true) catch { e => fail invalid_arg(e.message) }
+        return "null"
+    }
+    let editable = if action == "clear" {
+        p.host.enter(a.doc)
+        let yes = web.ElementContentEditable_is_content_editable(p.host.doc, n)
+        p.host.enter(p.top)
+        yes
+    } else { false }
+    if action == "clear" && (cannot_clear || disabled || readonly || !(tag is "input" | "textarea") && !editable) { fail wd_error("invalid element state", "Not editable") }
+    if action == "click" {
+        let center = click_center(mut p, a)?
+        for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+            let msg = "{\"type\":\"$kind\",\"x\":${num(center.x.to_f64())},\"y\":${num(center.y.to_f64())},\"button\":\"left\",\"clickCount\":1}"
+            mouse_command(mut c, mut p, std.json.Value.parse(msg) ?? .Null) ?? fail inactive()
+        }
+        return "null"
+    }
+    let _ = element_center(mut p, a)?
+    if disabled { fail inactive() }
+    let text = if action == "value" { wd_string(v, "text")? } else { "" }
+    follow_focus(mut p, a.doc)
+    let h = p.open_heap(a.doc) ?? fail no_window()
+    if action == "clear" && ((tag == "input" && web.HTMLInputElement_value(p.runtimes[h.ix], n) == "") || (tag == "textarea" && web.HTMLTextAreaElement_value(p.runtimes[h.ix], n) == "")) {
+        p.close_heap(h)
+        return "null"
+    }
+    web.user_focus(mut p.runtimes[h.ix], n)
+    if action == "clear" {
+        if tag == "textarea" { web.HTMLTextAreaElement_set_value(mut p.runtimes[h.ix], n, "") }
+        else if editable { web.set_text_content(mut p.runtimes[h.ix], n, "") }
+        else { let _ = try web.HTMLInputElement_set_value(mut p.runtimes[h.ix], n, "") }
+        let target = web.node_target(p.runtimes[h.ix].host.doc, n)
+        if !editable { let _ = web.fire_event(mut p.runtimes[h.ix], target, "change", true, false, false) }
+        web.HTMLOrSVGOrMathMLElement_blur(mut p.runtimes[h.ix], n)
+    } else if tag == "input" && kind == "color" {
+        // No key types a color. The standard has its value set as it is.
+        c.touched = true
+        let _ = try web.HTMLInputElement_set_value(mut p.runtimes[h.ix], n, text)
+    } else { c.touched = true; send_keys(mut p.runtimes[h.ix], text) }
+    p.close_heap(h)
+    "null"
+}
+
+/// Scrolling a node in a child frame is not enough if the frame itself is
+/// outside the top viewport. Recompute the offsets only after scrolling.
+priv fn control_scroll(mut p: web.Page, a: NodeAt) {
+    let at = a
+    for _i in 0..16 {
+        p.host.enter(at.doc)
+        if at.node.ix >= p.host.doc.nodes.len() { break }
+        web.scroll_to_node(mut p.host, at.node)
+        if at.doc == p.top || p.host.view.parent == web.NO_SLOT { break }
+        at = NodeAt { doc: p.host.view.parent, node: p.host.view.owner }
+    }
+    p.host.enter(p.top)
+}
+
+priv fn option_click(mut p: web.Page, a: NodeAt) fails { DriverError } {
+    p.host.enter(a.doc)
+    let select = p.host.doc.at(a.node).parent
+    if select.is_some() && tag_of(p.host.doc,select) == "optgroup" { select = p.host.doc.at(select).parent }
+    if select.is_none() || tag_of(p.host.doc,select) != "select" { fail inactive() }
+    let multi = attr_of(p.host.doc,select,"multiple").is_some()
+    let disabled = web.option_disabled(p.host.doc,a.node) || attr_of(p.host.doc,select,"disabled").is_some()
+    p.host.enter(p.top)
+    let owner = NodeAt { doc: a.doc, node: select }
+    control_scroll(mut p,owner)
+    let _ = element_center(mut p,owner)?
+    if disabled { return }
+    let h = p.open_heap(a.doc) ?? fail no_window()
+    let rt = h.ix
+    let target = web.node_target(p.runtimes[rt].host.doc,select)
+    let _ = web.fire_event(mut p.runtimes[rt],target,"mousedown",true,true,true)
+    web.user_focus(mut p.runtimes[rt],select)
+    let selected = web.HTMLOptionElement_selected(p.runtimes[rt].host.doc,a.node)
+    if multi || !selected {
+        web.HTMLOptionElement_set_selected(mut p.runtimes[rt].host.doc,a.node,!selected)
+        let _ = web.fire_event(mut p.runtimes[rt],target,"input",true,false,true)
+        let _ = web.fire_event(mut p.runtimes[rt],target,"change",true,false,false)
+    }
+    let _ = web.fire_event(mut p.runtimes[rt],target,"mouseup",true,true,true)
+    let _ = web.fire_event(mut p.runtimes[rt],target,"click",true,true,true)
+    p.close_heap(h)
+}

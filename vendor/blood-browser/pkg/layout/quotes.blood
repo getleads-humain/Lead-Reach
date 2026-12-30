@@ -1,0 +1,37 @@
+/// Quotation marks of `quotes: auto`, by language, from Unicode's CLDR.
+namespace layout
+
+/// The outer opening and closing marks, then the inner ones.
+priv fn language_quotes(lang:str) -> [str;4] {
+    let part = lang.lower()
+    let end = part.find("-") ?? part.len()
+    match part[..end] {
+        "de" | "cs" | "sk" | "sl" | "bg" | "lt" | "et" | "is" => ["„","“","‚","‘"]
+        "fr" => ["«","»","«","»"]
+        "es" | "it" | "ca" | "gl" => ["«","»","“","”"]
+        "pt" => if part == "pt-pt" { ["«","»","“","”"] } else { ["“","”","‘","’"] }
+        "ru" | "be" => ["«","»","„","“"]
+        "uk" => ["«","»","„","“"]
+        "no" | "nb" | "nn" => ["«","»","‘","’"]
+        "el" | "fa" | "hy" => ["«","»","“","”"]
+        "pl" | "ro" => ["„","”","«","»"]
+        "hu" => ["„","”","»","«"]
+        "hr" => ["„","“","‚","‘"]
+        "sv" | "fi" => ["”","”","’","’"]
+        "ar" => ["”","“","’","‘"]
+        "he" => ["”","”","’","’"]
+        "ja" => ["「","」","『","』"]
+        "zh" => if part == "zh-tw" || part == "zh-hk" || part.starts_with("zh-hant") { ["「","」","『","』"] } else { ["“","”","‘","’"] }
+        _ => ["“","”","‘","’"]
+    }
+}
+
+/// The mark at a nesting `depth`, counted from 0: the last pair serves every deeper level.
+priv fn quote_mark(t:css.TextStyle,depth:u32,close:bool) -> str {
+    let side:u64 = if close { 1 } else { 0 }
+    let pairs = t.quotes.len() / 2
+    if pairs > 0 { return t.quotes[std.num.min(depth.to_u64(),pairs - 1) * 2 + side].clone() }
+    let marks = language_quotes(t.lang)
+    let level:u64 = if depth > 0 { 2 } else { 0 }
+    base.own(marks[level + side])
+}

@@ -1,0 +1,54 @@
+namespace web
+
+test "inline client rects, range bounds and hit testing include the line owner's scroll" {
+    let p = input_page("<div style='width:160px;height:60px;line-height:20px;overflow:auto'>one<br>two<br>three<br>four<br>five<br>six<br><a href='#'>seven</a></div>")?
+    defer p.close()
+    let actual = p.evaluate("""
+    let a=document.querySelector('a'),box=a.parentElement,r=document.createRange();
+    r.selectNodeContents(a);
+    let initial=a.getBoundingClientRect().top,y=r.getBoundingClientRect().top;
+    box.scrollTop=80;
+    let b=a.getBoundingClientRect();
+    initial-b.top===80&&y-r.getBoundingClientRect().top===80&&document.elementFromPoint(b.x+3,b.y+5)===a
+    """)?
+    assert actual == "true"
+}
+
+test "scroll moves text inside a CSS transform, not the border box or offsetTop" {
+    let p = input_page("<div style='transform:scale(2);transform-origin:top left;width:100px;height:40px;line-height:20px;overflow:auto'>one<br>two<br>three<br>four<br><span>five</span></div>")?
+    defer p.close()
+    let actual = p.evaluate("""
+    let s=document.querySelector('span'),box=s.parentElement;
+    let initial=s.getBoundingClientRect().top,y=s.offsetTop,originY=box.getBoundingClientRect().top;
+    box.scrollTop=30;
+    initial-s.getBoundingClientRect().top===60&&box.getBoundingClientRect().top===originY&&s.offsetTop===y
+    """)?
+    assert actual == "true"
+}
+
+test "client and scroll geometry exclude stable gutters on both sides" {
+    let p = input_page("<div style='width:180px;overflow:auto;scrollbar-width:thin;scrollbar-gutter:stable both-edges'><section style='width:240px;height:20px'></section></div>")?
+    defer p.close()
+    let actual = p.evaluate("""
+    let box=document.querySelector('div');
+    box.scrollLeft=500;
+    box.clientWidth===160&&box.clientLeft===10&&box.offsetWidth===180&&box.scrollWidth===240&&box.scrollLeft===80
+    """)?
+    assert actual == "true"
+}
+
+test "a range is measured from its first node to its last, whatever is around it" {
+    let p = input_page("<div id=box style='line-height:20px'><p>ab</p><p>cd<b>ef</b>gh</p><!--c--><p></p><p>ij</p></div>")?
+    defer p.close()
+    // How many rectangles: one for each element that's inside as a whole, but not for those in it, and one for each text.
+    let actual = p.evaluate("""
+    let r = document.createRange(), k = box.children, out = [];
+    let at = (a, i, b, j) => { r.setStart(a, i); r.setEnd(b, j); out.push(r.getClientRects().length) };
+    at(box, 0, box, 5); at(box, 0, box, 1); at(box, 1, box, 2); at(box, 2, box, 3); at(box, 3, box, 4);
+    at(k[0], 0, k[0], 1); at(k[0].firstChild, 1, k[0].firstChild, 2);
+    at(k[0].firstChild, 1, k[1].firstChild, 1); at(k[0].firstChild, 0, k[1], 2); at(k[0], 1, k[1], 0);
+    at(k[1], 1, k[1], 2); at(k[1].children[0].firstChild, 1, k[3].firstChild, 1); at(k[0], 1, box, 5); at(document, 0, document, document.childNodes.length);
+    out.join() === '9,2,4,0,1,1,1,2,4,0,2,4,7,6'
+    """)?
+    assert actual == "true"
+}

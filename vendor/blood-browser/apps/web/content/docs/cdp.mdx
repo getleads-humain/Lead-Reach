@@ -1,0 +1,83 @@
+---
+title: DevTools connections
+description: Find the browser WebSocket and run JavaScript in an isolated world.
+---
+
+Use the Chrome DevTools Protocol to control live tabs with
+[Playwright](/docs/playwright) or [Puppeteer](/docs/puppeteer).
+
+## Find the WebSocket
+
+On a private machine without a token, start the listener:
+
+```sh
+blood-browser serve --cdp --port "${CDP_PORT:-9222}"
+```
+
+In another terminal with the same port setting:
+
+```sh
+curl -fsS "http://127.0.0.1:${CDP_PORT:-9222}/json/version"
+```
+
+Use `webSocketDebuggerUrl` for the browser. Discover it again after a
+restart. The Chrome product identifier is for client compatibility.
+Use the binary's `version` command to identify it.
+
+- If `/ready` works but `/json/version` doesn't, check for the
+  [HTTP rendering service](/docs/service) on that port.
+- The server gives each browser WebSocket client its own context.
+  Disconnecting disposes of that client's contexts. `/json/list` shows
+  shared targets, not another client's private tabs.
+- Use `--shared` only if clients should see each other's pages.
+  Use [authentication](/docs/security) on shared machines. A listener
+  with both a token and `--webdriver` rejects `--shared`.
+- Chrome launchers can pass flags that have no effect. `serve --cdp`
+  rejects unknown options. Check [flags](/docs/flags) and
+  [CDP support](/docs/cdp-support).
+
+## Keep script globals separate
+
+An isolated world has its own globals and built-ins but shares the DOM.
+Run this Node module with Puppeteer and the listener above:
+
+```js
+import puppeteer from 'puppeteer-core';
+
+const port = process.env.CDP_PORT || 9222;
+const browser = await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}` });
+try {
+  const page = await browser.newPage();
+  await page.setContent('<p>Draft</p>');
+  await page.evaluate(() => { window.label = 'page'; });
+
+  const client = await page.createCDPSession();
+  const { frameTree } = await client.send('Page.getFrameTree');
+  const { executionContextId } = await client.send('Page.createIsolatedWorld', {
+    frameId: frameTree.frame.id,
+    worldName: 'reader'
+  });
+  const reply = await client.send('Runtime.evaluate', {
+    contextId: executionContextId,
+    expression: "window.label = 'reader'; document.querySelector('p').textContent = window.label",
+    returnByValue: true
+  });
+  if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.text);
+  console.log(await page.evaluate(() => window.label),
+              await page.$eval('p', el => el.textContent));
+  await page.close();
+} finally {
+  await browser.disconnect();
+}
+```
+
+Expect `page reader`. The page kept its own variable but saw the new
+paragraph text. After navigation, get a context for the new document.
+Never put secrets in the shared DOM.
+
+## Network and files
+
+[Intercept a request or response](/docs/guides/interception),
+[replay a HAR](/docs/guides/har) or
+[save a download](/docs/guides/files). To print an open tab, use
+`Page.printToPDF`.

@@ -1,0 +1,60 @@
+namespace platformprobe
+
+priv fn run(move io: net.Handle, html: str, url: str, wait: u64, navigate: bool, budget:u64) -> str {
+    let overall = if budget == 0 { std.u64.MAX } else { web.deadline_in(budget) }
+    let settle = if budget == 0 { 5000 } else { budget }
+    let p = web.Page.open(move io, web.PageOptions { scripts: true, visuals: false, styles: false, settle_ms:settle })
+    defer p.close()
+    p.host.deadline = if budget == 0 { web.deadline_in(6000) } else { overall }
+    if navigate {
+        let _ = p.goto_timed(url, 6000) catch { web.LoadError { message, .. } => return "navigation: $message" }
+    } else { let _ = p.set_content(html, url) }
+    let stop = if budget == 0 { web.deadline_in(wait) } else { overall }
+    p.host.deadline = if budget == 0 { web.deadline_in(wait + 1500) } else { overall }
+    while std.perf.now_ns() < stop {
+        if (p.evaluate("typeof __bbDone") ?? "") == "\"object\"" { break }
+        if !p.pump(stop) { break }
+    }
+    p.host.deadline = web.deadline_in(500)
+    let result = p.evaluate("typeof __bbDone==='object' ? __bbDone : null") ?? "null"
+    if result == "null" && !p.host.notes.is_empty() { return "incomplete: ${p.host.notes[0]}" }
+    result
+}
+
+priv fn window_case(parts: Vec<str>, wait: u64, budget:u64) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.tasks.Tasks, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let html = std.sys.Fs.read_text(parts[1])?
+    if parts.len() == 2 {
+        let io = net.Handle.offline()?
+        io.seed = [42; 32]
+        return run(move io, html, "https://web-platform.test/${parts[0]}", wait, false, budget)
+    }
+    let cfg = net.Config {
+        allow_file: false, timeout_ms: 2500, max_time_ms: 6000, connect_timeout_ms: 1000
+        proxy: (try net.parse_proxy("http://127.0.0.1:1")).ok()
+        no_proxy: ["127.0.0.1", "localhost"]
+    }
+    if std.sys.Env.var("WEBPROBE_CA") is .Some(path) { cfg.ca_files.push(path.clone()) }
+    let url = parts[2].clone()
+    let navigate = parts.len() > 3 && parts[3] == "navigate"
+    net.with_io(cfg, { move h => run(move h, html, url, wait, navigate, budget) })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() { return 2 }
+        let wait = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 250 } else { 250 }
+        let budget:u64 = if args.len() < 3 { 0 } else if args[2] == "long" { 60000 } else { 10000 }
+        let manifest = std.sys.Fs.read_text(args[0]) catch { _ => return 2 }
+        for line in manifest.lines() {
+            if line.is_empty() { continue }
+            let parts = line.split("\t")
+            if parts.len() < 2 { return 2 }
+            let start = std.perf.now_ns()
+            let status = window_case(parts, wait, budget) catch { _ => "fixture read failed" }
+            let ns = std.perf.now_ns() - start
+            let _ = try std.sys.Stdio.write_out("$ns\t${std.json.encode(status)}\n")
+        }
+        0
+    }
+}

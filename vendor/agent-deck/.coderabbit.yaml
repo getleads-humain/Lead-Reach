@@ -1,0 +1,150 @@
+# CodeRabbit config — agent-deck (public OSS Go repo)
+# Docs: https://docs.coderabbit.ai/reference/configuration
+# Schema: https://coderabbit.ai/integrations/schema.v2.json (every key here is in it;
+# an unknown key is ignored silently, which is how the old bot ignore list never applied).
+#
+# CodeRabbit reviews outside contributions. The maintainer's own PRs are skipped
+# (auto_review.ignore_usernames): they get a separate review, and they used up the
+# rate limit that outside PRs need.
+
+language: en
+
+reviews:
+  profile: chill                    # less nitpicky, ship-friendly
+  auto_approvals:                   # never block merge with "Request Changes", never approve
+    enabled: false
+  # Never edit the PR body: the summary goes in the walkthrough comment instead.
+  # A body edit re-runs every workflow that listens for `edited`.
+  high_level_summary: false
+  high_level_summary_in_walkthrough: true
+  poem: false                       # save tokens; the bunny is cute but eats budget
+  review_status: true
+  collapse_walkthrough: true
+
+  # Surface the PR scope + scoring up-front
+  changed_files_summary: true       # file-by-file change summary
+  sequence_diagrams: false          # default is on; off to keep the walkthrough short
+  estimate_code_review_effort: true  # review-time estimate badge
+  assess_linked_issues: true         # check PR ↔ issue alignment
+  related_issues: true               # surface related open issues
+  related_prs: true                  # surface related open/recent PRs
+  suggested_labels: true             # auto-label proposal
+  suggested_reviewers: false         # default is on; there is one maintainer
+
+  # No generated unit tests (default is on): a test must come from the author.
+  finishing_touches:
+    unit_tests:
+      enabled: false
+
+  # Pre-merge checks. All in warning mode: they comment, they never block a merge.
+  pre_merge_checks:
+    title:
+      mode: warning
+      requirements: "Conventional Commits format (feat:, fix:, chore:, etc.)"
+    description:
+      mode: warning
+    issue_assessment:
+      mode: warning                 # PR must address what linked issue actually asks
+    custom_checks:
+      - name: "remote_parity"
+        mode: warning
+        instructions: |
+          If this PR changes TUI behavior in internal/ui/ or cmd/agent-deck/,
+          verify it also handles RemoteSession (or has an explicit t.Skip
+          documenting why). See ~/.agent-deck/skills/pool/agent-deck-tdd-feature/SKILL.md.
+      - name: "test_coverage_per_surface"
+        mode: warning
+        instructions: |
+          Any new feature must have tests for every applicable surface
+          (TUI / Web / CLI / remote). Stubs in Web UI are not acceptable for new features.
+
+  auto_review:
+    enabled: true
+    drafts: false                   # don't review draft PRs (RFCs etc.)
+    base_branches:
+      - main
+    ignore_title_keywords:
+      - "[skip ci]"
+      - "[no-review]"
+      - "WIP"
+    # Skipped authors (exact login match). Bots, and the maintainer, whose PRs
+    # get their own review. Outside contributors are still reviewed.
+    ignore_usernames:
+      - asheshgoplani
+      - dependabot[bot]
+      - github-actions[bot]
+      - renovate[bot]
+
+  # Don't review pure dependency bumps or pure-docs churn (CI tools already cover):
+  path_filters:
+    - "!.github/dependabot.yml"
+    - "!**/*.md"
+    - "!CHANGELOG.md"
+    - "!**/testdata/**"
+    - "!documentation/**"           # design docs don't need code review
+
+  # Path-specific instructions — extra scrutiny on hot paths
+  path_instructions:
+    - path: "internal/session/**"
+      instructions: |
+        This is the core session lifecycle. Pay extra attention to:
+        - signal handling (SIGINT, SIGTERM teardown)
+        - SQLite write atomicity
+        - RemoteSession vs LocalSession parity
+        - race conditions (this code runs with -race in CI)
+    - path: "internal/web/**"
+      instructions: |
+        Web backend. Verify:
+        - new endpoints update tests/web/PARITY_MATRIX.md
+        - mutator parity with TUI (any state change in TUI must work in Web too)
+        - handlers have a corresponding _test.go
+    - path: "internal/tmux/**"
+      instructions: |
+        tmux integration. Verify:
+        - tmux command construction uses slice args (not shell strings)
+        - controlling-tty assumptions documented (see #1114 for the failure mode)
+    - path: "cmd/agent-deck/**"
+      instructions: |
+        CLI surface. Verify:
+        - flags follow existing pattern (--listen, --no-tui, etc.)
+        - --help output reflects the new behavior
+    - path: ".github/workflows/**"
+      instructions: |
+        CI workflows. Verify:
+        - third-party actions pinned to a full commit SHA with a `# vX` comment
+        - timeouts on every test/build step (we hit a 3hr hang earlier)
+        - permissions block follows least-privilege
+
+  tools:
+    # Go-specific linters already run in CI; CodeRabbit can summarize their output
+    golangci-lint:
+      enabled: true
+    yamllint:
+      enabled: true
+    shellcheck:
+      enabled: true
+    actionlint:                     # GitHub Actions linting
+      enabled: true
+    hadolint:                       # if we ever add Dockerfiles
+      enabled: true
+    biome:                          # for the tests/web TypeScript
+      enabled: true
+    markdownlint:
+      enabled: false                # noisy on docs-heavy repos
+
+chat:
+  auto_reply: true                  # respond to @coderabbitai mentions
+  integrations:
+    jira:
+      usage: auto                   # if we ever wire jira
+    linear:
+      usage: auto
+
+knowledge_base:
+  opt_out: false                    # share learnings (OSS is public anyway)
+  learnings:
+    scope: auto                     # learn this repo's patterns over time
+  issues:
+    scope: local                    # link related issues for context
+  pull_requests:
+    scope: local                    # link related PRs for context

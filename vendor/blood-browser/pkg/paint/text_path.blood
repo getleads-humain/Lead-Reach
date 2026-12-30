@@ -1,0 +1,129 @@
+/// SVG text on a local path. Distances are in the text element's user
+/// coordinates, including the referenced shape's own transform.
+namespace paint
+
+@derive(Copy)
+priv struct BaselineSegment {
+    start:f32
+    end:f32
+    point:base.Point
+    dx:f32
+    dy:f32
+}
+
+priv fn baseline(q:raster.Path, transform:base.Affine, tolerance:f32 = 0.05) -> Vec<BaselineSegment> {
+    let path = q.flattened(tolerance)
+    let segments:Vec<BaselineSegment> = []
+    let i:u64 = 0
+    let at = base.Point { x:0.0, y:0.0 }
+    let first = at
+    let distance:f32 = 0.0
+    for v in path.verbs {
+        let next = first
+        if !(v is .Close) {
+            if i >= path.pts.len() { return [] }
+            next = transform.apply(path.pts[i].x,path.pts[i].y)
+            i += 1
+        }
+        if v is .Move {
+            first = next
+        } else {
+            let dx = next.x-at.x
+            let dy = next.y-at.y
+            let len = std.f32.sqrt(dx*dx+dy*dy)
+            if !len.is_finite() || !(distance+len).is_finite() { return [] }
+            if distance+len > distance {
+                segments.push(BaselineSegment { start:distance,end:distance+len,point:at,dx:dx/len,dy:dy/len })
+                distance += len
+            }
+        }
+        at = next
+    }
+    move segments
+}
+
+/// Locate the midpoint of the advance, not the glyph's ink bounds. A move
+/// to another subpath takes no distance and must not create a chord.
+priv fn baseline_at(segments:[BaselineSegment], distance:f32) -> Option<base.Affine> {
+    if !distance.is_finite() || distance < 0.0 { return .None }
+    let lo:u64 = 0
+    let hi = segments.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if segments[mid].end < distance { lo = mid+1 } else { hi = mid }
+    }
+    if lo == segments.len() { return .None }
+    let s = segments[lo]
+    let t = distance-s.start
+    .Some(base.Affine { a:s.dx,b:s.dy,c:0.0-s.dy,d:s.dx,e:s.point.x+t*s.dx,f:s.point.y+t*s.dy })
+}
+
+/// Collapse XML whitespace across tspan boundaries without losing
+/// non-breaking spaces, which occupy real advances along the path.
+priv fn path_text(raw:str) -> str {
+    let text = ""
+    let space = false
+    for ch in raw.chars() {
+        if ch is ' ' | '\n' | '\r' | '\t' {
+            space = !text.is_empty()
+        } else {
+            if space { text.push(" "); space = false }
+            text.push_char(ch)
+        }
+    }
+    move text
+}
+
+/// Cache the transformed baseline once across all spans and fallback fonts.
+priv struct Guide { route: Vec<BaselineSegment> = [], start: f32 = 0.0 }
+
+priv fn guide_of(g: Svg, n: base.NodeId, a: Pen) -> Guide {
+    let d = g.d
+    let href = attr(d,n,"href")
+    if href.is_empty() { href = attr(d,n,"xlink:href") }
+    let shape = if href.starts_with("#") { by_id(d,href[1..],n) } else { base.NO_NODE }
+    let path = attr(d,n,"path")
+    let m = base.IDENTITY
+    let q = raster.Path.new()
+    if !path.is_empty() { q = read_path(path) }
+    else if shape.is_some() {
+        q = svg_shape(g,shape,a.size)
+        m = read_transforms(svg_property(g,shape,css.prop.TRANSFORM,"transform")) ?? base.IDENTITY
+    } else { return Guide {} }
+    let route = baseline(q,m)
+    if route.is_empty() { return Guide {} }
+    let total = route[route.len()-1].end
+    let start = attr(d,n,"startOffset")
+    let pos = length(start,total,0.0)
+    if shape.is_some() && !start.ends_with("%") {
+        let declared = length(attr(d,shape,"pathLength"),total,0.0)
+        if declared > 0.0 { pos *= total/declared }
+    }
+    Guide { route: move route, start: pos }
+}
+
+priv fn paint_on_curve(mut p: Painter, mut db: fonts.FontDb, g: Svg, part: TextPart, r: TextRun, line: Guide, depth: u32, mut budget: u32) {
+    let a = part.pen
+    let run: view fonts.Run = r.run
+    if line.route.is_empty() || !(run.size > 0.0 && run.size < 20000.0) { return }
+    let pos = line.start+r.x
+    let scale = r.scale
+    let spacing = r.spacing
+    let ink = raster.Path.new()
+    for glyph in run.glyphs {
+        let half = glyph.advance*scale/2.0
+        let mid = pos+half
+        pos += 2.0*half+spacing
+        let .Some(axis) = baseline_at(line.route,mid) else { continue }
+        let outline = glyph_shape(mut db,run.face,glyph.id,run.synth_bold)
+        if ink.pts.len()+outline.pts.len() > 1000000 { break }
+        let local = base.Affine { a:run.size*scale,b:0.0,c:if run.synth_italic { run.size*scale*SLANT } else { 0.0 },
+            d:0.0-run.size,e:glyph.dx*scale-half,f:r.y-glyph.dy }
+        let tx = axis.mul(local)
+        for v in outline.verbs { ink.verbs.push(v) }
+        for pt in outline.pts { ink.pts.push(tx.apply(pt.x,pt.y)) }
+    }
+    if ink.pts.is_empty() { return }
+    let bounds = path_bounds(ink)
+    svg_text_ink(mut p,mut db,g,part.node,a,ink,bounds,depth,mut budget)
+}

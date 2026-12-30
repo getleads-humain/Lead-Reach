@@ -1,0 +1,23 @@
+namespace raster
+
+/// The first pixels over white, as Chrome draws them.
+priv fn over_white(n: Noise, x: u64, y: u64) -> [i32; 3] {
+    let b = Bitmap.new(64, 64)
+    fill_noise(mut b, n, 0, 0)
+    let at = (y * 64 + x) * 4
+    let a = b.px[at + 3].to_i32()
+    [b.px[at].to_i32() + 255 - a, b.px[at + 1].to_i32() + 255 - a, b.px[at + 2].to_i32() + 255 - a]
+}
+priv fn close(a: [i32; 3], b: [i32; 3]) -> bool {
+    for i in 0..3 { if a[i] - b[i] > 2 || b[i] - a[i] > 2 { return false } }
+    true
+}
+
+test "noise has the grain that Chrome draws" {
+    let n = Noise { fx: 0.1, fy: 0.1, octaves: 1, seed: 0, fractal: true, linear: false, stitch: false, within: base.Rect { x: 0.0, y: 0.0, w: 64.0, h: 64.0 }, inv: base.IDENTITY }
+    assert close(over_white(n, 0, 0), [192, 184, 180]) && close(over_white(n, 1, 0), [192, 176, 182]) && close(over_white(n, 3, 3), [208, 181, 202])
+    let fine = Noise { fx: 0.75, fy: 0.75, octaves: 3, seed: 0, fractal: true, linear: true, stitch: true, within: n.within, inv: base.IDENTITY }
+    assert close(over_white(fine, 0, 0), [231, 223, 235]) && close(over_white(fine, 1, 0), [223, 216, 233])
+    let rough = Noise { fx: 0.05, fy: 0.1, octaves: 2, seed: 5, fractal: false, linear: false, stitch: false, within: n.within, inv: base.IDENTITY }
+    assert close(over_white(rough, 0, 0), [218, 221, 217]) && close(over_white(rough, 3, 3), [223, 214, 201])
+}

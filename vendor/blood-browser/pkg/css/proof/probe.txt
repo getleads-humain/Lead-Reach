@@ -1,0 +1,63 @@
+namespace probe
+
+priv fn bench(distinct: bool) needs { std.sys.Host } {
+    let source = ""
+    for i in 0..5000 {
+        let green = if distinct { i / 256 } else { 20 }
+        source.push(".c$i { color: rgb(${i % 256} $green 60); margin: ${i % 12}px; }")
+    }
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet(source, "")])
+    for count in [20u64, 5000u64] {
+        let d = dom.Document.new()
+        let root = d.root
+        let a = d.create_element("main")
+        d.append(root, a)
+        for i in 0..10000 {
+            let b = d.create_element("div")
+            d.set_attr(b, base.atom.CLASS, "c${i % count}")
+            d.append(a, b)
+        }
+        let times: Vec<u64> = []
+        let styles: u64 = 0
+        for pass in 0..7 {
+            let start = std.sys.Clock.now()
+            let st = e.style_all(mut d)
+            times.push(std.sys.Clock.now() - start)
+            styles = st.pool.len()
+        }
+        times.sort()
+        std.sys.Stdio.eprintln("10000 siblings, 5000 rules, $count used classes: median ${times[3]} ns; $styles styles")
+    }
+}
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "--distinct" { bench(!args.is_empty()); return 0 }
+    try {
+        let input = std.sys.Fs.read_text(args[0])?
+        let lines = input.lines()
+        if lines.len() < 2 { return 1 }
+        let names = lines[0].split(" ")
+        let e = css.Engine.new(css.Media {})
+        let out = ""
+        for i in 1..lines.len() {
+            let d = dom.Document.new()
+            let root = d.root
+            let html = d.create_element("html")
+            let body = d.create_element("body")
+            let n = d.create_element("div")
+            d.append(root, html)
+            d.append(html, body)
+            d.append(body, n)
+            d.set_attr(n, base.atom.ID, "target")
+            e.set_sheets([css.parse_sheet(lines[i], "")])
+            let st = e.style_all(mut d)
+            let row: Vec<str> = []
+            for name in names { row.push(css.computed_text(st, n, .None, name)) }
+            out.push(std.json.encode(row))
+            out.push("\n")
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch { std.sys.IoError { .. } => 2, std.Malformed { .. } => 3 }
+}

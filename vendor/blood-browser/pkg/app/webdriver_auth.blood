@@ -1,0 +1,129 @@
+namespace app
+
+/// The testing device belongs to an inspected top-level context. Its
+/// registrations survive document replacement, not a closed page.
+priv fn test_bytes(input: str, limit: u64) -> Vec<u8> fails { DriverError } {
+    if input.len() > limit*2+4 { fail invalid_arg("Field too long") }
+    let text = input.replace("-", "+").replace("_", "/")
+    while text.len() % 4 != 0 { text.push("=") }
+    let bytes = std.enc.base64_decode_vec(text,.Standard) ?? fail invalid_arg("Expected base64url")
+    if bytes.len() > limit { fail invalid_arg("Field too long") }
+    bytes
+}
+
+priv fn credential_id(text: str) -> str fails { DriverError } {
+    let bytes = test_bytes(text,1023)?
+    if bytes.is_empty() { fail invalid_arg("Empty credential ID") }
+    std.enc.base64_str(bytes,.UrlNoPad)
+}
+
+priv fn device_bool(v: std.json.Value, k: str, fallback: bool) -> bool fails { DriverError } {
+    if v.get_view(k).is_none() { return fallback }
+    j_at(v,k).as_bool() ?? fail invalid_arg("Expected boolean $k")
+}
+
+priv fn registration_properties(mut r: web.TestRegistration, v: std.json.Value) fails { DriverError } {
+    let backup = device_bool(v,"backupState",r.backup)?
+    let eligible = device_bool(v,"backupEligibility",r.eligible)?
+    if v.get_view("signCount").is_some() {
+        let n = j_at(v,"signCount")
+        if n.is_null() { r.counter = .None }
+        else {
+            if !wd_integer(n,0.0,4294967295.0) { fail invalid_arg("Invalid signCount") }
+            r.counter = .Some((n.as_u64() ?? fail invalid_arg("Invalid signCount")).to_u32())
+        }
+    }
+    r.backup = backup
+    r.eligible = eligible
+}
+
+priv fn import_registration(device: web.TestAuthenticator, v: std.json.Value) -> web.TestRegistration fails { DriverError } {
+    let id = credential_id(wd_string(v,"credentialId")?)?
+    let resident = j_at(v,"isResidentCredential").as_bool() ?? fail invalid_arg("Expected isResidentCredential")
+    if resident && (!device.resident || device.protocol == "ctap1/u2f") { fail invalid_arg("Resident credentials not enabled") }
+    let rp = wd_string(v,"rpId")?
+    if rp == "" || rp.len() > 253 { fail invalid_arg("Invalid rpId") }
+    if v.get_view("signCount").is_none() { fail invalid_arg("Missing signCount") }
+    let user = if j_has(v,"userHandle") { std.enc.base64_str(test_bytes(wd_string(v,"userHandle")?,64)?,.UrlNoPad) } else { "" }
+    if resident && user == "" { fail invalid_arg("Missing user handle") }
+    let blob = if j_has(v,"largeBlob") { std.enc.base64_str(test_bytes(wd_string(v,"largeBlob")?,16384)?,.UrlNoPad) } else { "" }
+    let key = test_bytes(wd_string(v,"privateKey")?,8192)?
+    let algorithm = web.test_key_algorithm(key) ?? fail invalid_arg("Expected supported PKCS8 key")
+    let record = web.TestRegistration { id, rp, resident, key, algorithm, user, blob }
+    registration_properties(mut record,v)?
+    record
+}
+
+priv fn registration_json(r: web.TestRegistration) -> str {
+    let n = if r.counter is .Some(x) { "$x" } else { "null" }
+    let extra = if r.user == "" { "" } else { ",\"userHandle\":${q(r.user)}" }
+    if r.blob != "" { extra.push(",\"largeBlob\":${q(r.blob)}") }
+    "{\"credentialId\":${q(r.id)},\"isResidentCredential\":${r.resident},\"rpId\":${q(r.rp)},\"privateKey\":${q(std.enc.base64_str(r.key,.UrlNoPad))},\"signCount\":$n,\"backupEligibility\":${r.eligible},\"backupState\":${r.backup}$extra}"
+}
+
+priv fn device_command(mut c: Cdp, mut p: web.Page, op: str, v: std.json.Value) -> str fails { DriverError } {
+    if !c.config.private_networks { fail wd_error("unsupported operation","Testing devices require a local driver") }
+    if op == "POST webauthn/authenticator" {
+        let protocol = wd_string(v,"protocol")?
+        let transport = wd_string(v,"transport")?
+        if !(protocol is "ctap1/u2f" | "ctap2" | "ctap2_1") { fail invalid_arg("Unknown authenticator protocol") }
+        if !(transport is "usb" | "nfc" | "ble" | "internal" | "hybrid" | "smart-card") { fail invalid_arg("Unknown authenticator transport") }
+        let resident = device_bool(v,"hasResidentKey",false)?
+        let verification = device_bool(v,"hasUserVerification",false)?
+        let consent = device_bool(v,"isUserConsenting",true)?
+        let verified = device_bool(v,"isUserVerified",false)?
+        if p.host.tools.test_devices.len() >= 16 { fail wd_error("unknown error","Virtual device limit") }
+        let id = c.fresh_id()
+        p.host.tools.test_devices.push(web.TestAuthenticator { id: id.clone(), window: c.window, protocol, transport, resident, verification, consent, verified })
+        if p.open_heap(p.top) is .Some(h) {
+            web.expose_test_credentials(mut p.runtimes[h.ix])
+            p.close_heap(h)
+        }
+        return q(id)
+    }
+    let parts = op.split("/")
+    if parts.len() < 3 || parts[1] != "authenticator" { fail wd_error("unknown command",op) }
+    let at = p.host.tools.test_devices.find_index({ a => a.window == c.window && a.id == parts[2] }) ?? fail invalid_arg("Unknown authenticator")
+    if parts.len() == 3 && parts[0] == "DELETE webauthn" {
+        let _ = try p.host.tools.test_devices.remove(at)
+        return "null"
+    }
+    if parts.len() == 4 {
+        if parts[3] == "uv" && parts[0] == "POST webauthn" {
+            let yes = j_at(v,"isUserVerified").as_bool() ?? fail invalid_arg("Expected isUserVerified")
+            p.host.tools.test_devices[at].verified = yes
+            return "null"
+        }
+        if parts[3] == "credential" && parts[0] == "POST webauthn" {
+            let record = import_registration(p.host.tools.test_devices[at],v)?
+            if p.host.tools.test_devices[at].records.len() >= 128 { fail wd_error("unknown error","Registration limit") }
+            if p.host.tools.test_devices[at].records.any({ r => r.id == record.id }) { fail invalid_arg("Credential already registered") }
+            p.host.tools.test_devices[at].records.push(move record)
+            return "null"
+        }
+        if parts[3] == "credentials" {
+            if parts[0] == "GET webauthn" {
+                let items: Vec<str> = []
+                for item in p.host.tools.test_devices[at].records { items.push(registration_json(item)) }
+                return "[${std.text.join(items,",")}]"
+            }
+            if parts[0] == "DELETE webauthn" {
+                p.host.tools.test_devices[at].records = []
+                return "null"
+            }
+        }
+    }
+    if parts.len() >= 5 && parts[3] == "credentials" {
+        let id = credential_id(percent_decoded(parts[4]))?
+        let i = p.host.tools.test_devices[at].records.find_index({ r => r.id == id }) ?? fail invalid_arg("No such credential")
+        if parts.len() == 5 && parts[0] == "DELETE webauthn" {
+            let _ = try p.host.tools.test_devices[at].records.remove(i)
+            return "null"
+        }
+        if parts.len() == 6 && parts[5] == "props" && parts[0] == "POST webauthn" {
+            registration_properties(mut p.host.tools.test_devices[at].records[i],v)?
+            return "null"
+        }
+    }
+    fail wd_error("unknown command",op)
+}

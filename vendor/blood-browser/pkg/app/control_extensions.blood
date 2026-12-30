@@ -1,0 +1,270 @@
+/// Unpacked, local Manifest V3 extensions. The trusted launcher alone can
+/// load a directory. Page processes get selected file contents, never
+/// filesystem authority or a manifest-provided path to open.
+namespace app
+
+priv struct Addon {
+    scripts:Vec<AddonScript>
+    id:str
+    path:str
+    name:str
+    version:str
+    incognito:bool
+    worker:str
+    module:bool
+    popup:str
+    html:str
+    /// The browser context it was installed in.
+    home:str = ""
+}
+
+priv struct AddonStart {
+    id:str = ""
+    background:bool = false
+    module:bool = false
+    source:str = ""
+}
+
+priv fn addon_id(seed:[u8]) -> str {
+    let digest = std.crypto.sha256(seed)
+    let out = std.bytes.Bytes.new()
+    for i in 0..16 {
+        out.push_byte(97 + (digest[i] >> 4))
+        out.push_byte(97 + (digest[i] & 15))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn addon_path(name:str) -> bool {
+    if name.is_empty() || name.len() > 1024 || name.contains("\\") || name.contains(":") || name.contains("?") || name.contains("#") { return false }
+    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { return false } }
+    for part in name.split("/") { if part is "" | "." | ".." { return false } }
+    true
+}
+
+priv fn addon_text(root:str, name:str, limit:u64) -> str needs { std.sys.Fs } fails { CdpError } {
+    if !addon_path(name) { fail cdp_params("Invalid extension resource path") }
+    let file = std.path.join(root,name)
+    // Reject links inside the package and non-regular files (including
+    // FIFOs); bound reads even if a file changes after the size check.
+    let actual = std.sys.Fs.resolve(file) ?? fail cdp_fail("Extension resource not found")
+    if actual != file { fail cdp_fail("Extension resources may not be symlinks") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,limit) ?? fail cdp_fail("Cannot read extension resource")
+    bytes.to_str() ?? fail cdp_fail("Extension resource is not UTF-8")
+}
+
+priv fn read_addon(v:std.json.Value) -> (Addon,str) needs { std.sys.Fs } fails { CdpError } {
+    let raw = j_str(v,"path")
+    if !raw.starts_with("/") || raw.len() > 4096 || raw.contains("\0") { fail cdp_params("An absolute extension directory is required") }
+    let path = std.sys.Fs.resolve(raw) ?? fail cdp_params("Extension directory not found")
+    let text = addon_text(path,"manifest.json",262144)?
+    let m = std.json.Value.parse(text) ?? fail cdp_params("Invalid extension manifest")
+    let name = j_str(m,"name")
+    let version = j_str(m,"version")
+    if j_num(m,"manifest_version",0.0) != 3.0 || name.is_empty() || version.is_empty() { fail cdp_params("Expected a Manifest V3 extension") }
+    let id = addon_id(path)
+    if j_has(m,"key") {
+        let bytes = std.enc.base64_decode_vec(j_str(m,"key"),.Standard) ?? fail cdp_params("Invalid manifest key")
+        if bytes.is_empty() { fail cdp_params("Empty manifest key") }
+        id = addon_id(bytes)
+    }
+    let bg = j_at(m,"background")
+    let worker = j_str(bg,"service_worker")
+    let module = j_str(bg,"type") == "module"
+    let source = if worker == "" { "" } else { addon_text(path,worker,2097152)? }
+    let popup = j_str(j_at(m,"action"),"default_popup")
+    let html = if popup == "" { "" } else { addon_text(path,popup,1048576)? }
+    let incognito = j_bool(v,"enableInIncognito",false)
+    let scripts = addon_scripts(j_at(m,"content_scripts"),path,id,name)?
+    (Addon { scripts, id, path, name, version, incognito, worker, module, popup, html }, move source)
+}
+
+priv fn drop_addon(mut f:Front, id:str) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    f.addons.retain { a => a.id != id }
+    for i in 0..f.targets.len() {
+        if f.targets[i].live && f.targets[i].addon == id { close_target(mut f,i.to_u32()) }
+    }
+}
+
+/// Install an unpacked extension for the pages of `context`, in place of an older copy.
+priv fn load_addon(mut f:Front, context:str, v:std.json.Value) -> str
+    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { CdpError } {
+    let (addon,source) = read_addon(v)?
+    let id = addon.id.clone()
+    addon.home = base.own(context)
+    if f.addons.len() >= 16 && !f.addons.any({ a => a.id == id }) { fail cdp_fail("Too many extensions") }
+    drop_addon(mut f,id)
+    if addon.worker != "" {
+        let url = "chrome-extension://$id/${addon.worker}"
+        let start = AddonStart { id:id.clone(), background:true, module:addon.module, source:move source }
+        let _ = start_target(mut f,context,url,"",start) ?? fail cdp_fail("Could not start extension worker")
+    }
+    f.addons.push(move addon)
+    send_addon_config(mut f)
+    id
+}
+
+/// `webExtension.install` and `webExtension.uninstall`, for a browser on the client's own machine.
+priv fn bidi_addon(mut f:Front, d:u64, op:str, v:std.json.Value) -> str
+    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { DriverError } {
+    if !f.cfg.page.files || f.cfg.token != "" { fail wd_error("unsupported operation","Extensions need a browser that may use local files") }
+    if op == "webExtension.install" {
+        let data = j_at(v,"extensionData")
+        let kind = j_str(data,"type")
+        let path = j_str(data,"path")
+        if kind != "base64" && !path.starts_with("/") { fail wd_error("unknown error","Expected an absolute path") }
+        if kind != "path" { fail wd_error("unsupported operation","Only unpacked extensions can be installed") }
+        let context = f.drivers[d].contexts[0].clone()
+        let id = load_addon(mut f,context,std.json.Value.parse("{\"path\":${q(path)}}") ?? .Null) catch { e => fail wd_error("invalid web extension",e.message) }
+        if !f.drivers[d].addons.contains(id) { f.drivers[d].addons.push(id.clone()) }
+        return "{\"extension\":${q(id)}}"
+    }
+    let id = wd_string(v,"extension")?
+    if !f.drivers[d].addons.contains(id) { fail wd_error("no such web extension",id) }
+    f.drivers[d].addons.retain { x => x != id }
+    drop_addon(mut f,id)
+    send_addon_config(mut f)
+    "{}"
+}
+
+priv fn addon_command(mut f:Front, s:u32, method:str, v:std.json.Value) -> str
+    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { CdpError } {
+    if !f.cfg.addons || !f.cfg.page.files || f.cfg.private_clients || f.cfg.token != "" || !(f.sessions[s].kind is .Browser) {
+        fail cdp_fail("Unpacked extensions require a local automation launch with extensions enabled")
+    }
+    if method == "Extensions.getExtensions" {
+        let list:Vec<str> = []
+        for a in f.addons {
+            list.push("{\"id\":${q(a.id)},\"path\":${q(a.path)},\"version\":${q(a.version)},\"name\":${q(a.name)},\"enabled\":true}")
+        }
+        return "{\"extensions\":[${std.text.join(list,",")}]}"
+    }
+    if method == "Extensions.loadUnpacked" {
+        let context = f.peers[f.sessions[s].peer].home.clone()
+        return "{\"id\":\"${load_addon(mut f,context,v)?}\"}"
+    }
+    let id = j_str(v,"id")
+    let i = f.addons.find_index({ a => a.id == id }) ?? fail cdp_params("Unknown extension")
+    if method == "Extensions.uninstall" { drop_addon(mut f,id); send_addon_config(mut f); return "{}" }
+    if method != "Extensions.triggerAction" { fail unknown(method) }
+    let t = need_target(f,s,v)?
+    let ctx = f.targets[t].ctx.clone()
+    if ctx != f.peers[f.sessions[s].peer].home && !f.addons[i].incognito { fail cdp_fail("Extension not enabled in this context") }
+    if f.addons[i].popup != "" {
+        let url = "chrome-extension://$id/${f.addons[i].popup}"
+        let start = AddonStart { id, source:f.addons[i].html.clone() }
+        let _ = start_target(mut f,ctx,url,"",start) ?? fail cdp_fail("Could not open extension popup")
+    } else {
+        for k in 0..f.targets.len() {
+            if f.targets[k].live && f.targets[k].addon == id && f.targets[k].background {
+                let body = "{\"op\":\"addonClick\",\"url\":${q(f.targets[t].url)},\"index\":$t}"
+                control(mut f,k,body)
+            }
+        }
+    }
+    "{}"
+}
+
+/// Only HTTP(S) documents get content worlds. A manifest match is a
+/// scheme and host permission plus a path glob, not a prefix of a URL.
+@derive(std.Json)
+priv struct AddonScript {
+    id:str
+    name:str
+    matches:Vec<str>
+    exclude:Vec<str>
+    sources:Vec<str>
+    frames:bool
+}
+
+priv fn addon_matches(pattern:str, url:std.url.Url) -> bool {
+    if !(url.scheme is "https" | "http") { return false }
+    if pattern == "<all_urls>" { return true }
+    let cut = pattern.find("://") ?? return false
+    let scheme = pattern[..cut]
+    if scheme != "*" && scheme != url.scheme { return false }
+    let start = cut+3
+    let slash = pattern.find_from("/",start) ?? return false
+    let host = lower_ascii(pattern[start..slash])
+    if host == "*" {
+    } else if host.starts_with("*.") {
+        if url.host != host[2..] && !url.host.ends_with(host[1..]) { return false }
+    } else if host != url.host { return false }
+    let path = url.path.clone()
+    if url.query is .Some(q) { path.push("?$q") }
+    net.route_match(pattern[slash..],path)
+}
+
+priv fn addon_strings(v:std.json.Value) -> Vec<str> fails { CdpError } {
+    let list:Vec<str> = []
+    if v.len()>128 { fail cdp_params("Extension list too long") }
+    for i in 0..v.len() {
+        let item = v.at_view(i) ?? fail cdp_params("Expected string list")
+        let s = item.as_str() ?? fail cdp_params("Expected extension string")
+        list.push(base.own(s))
+    }
+    list
+}
+
+priv fn addon_scripts(v:std.json.Value, path:str, id:str, name:str) -> Vec<AddonScript> needs { std.sys.Fs } fails { CdpError } {
+    let scripts:Vec<AddonScript> = []
+    let size:u64 = 0
+    if v.len()>32 { fail cdp_params("Too many content scripts") }
+    for i in 0..v.len() {
+        let x = v.at_view(i) ?? fail cdp_params("Invalid content script")
+        let matches = addon_strings(j_at(x,"matches"))?
+        let exclude = addon_strings(j_at(x,"exclude_matches"))?
+        if j_has(x,"include_globs") || j_has(x,"exclude_globs") { fail cdp_params("Match globs are not supported") }
+        let frames = j_bool(x,"all_frames",false)
+        let names = addon_strings(j_at(x,"js"))?
+        let sources:Vec<str> = []
+        for file in names {
+            let code = addon_text(path,file,524288-size)?
+            size += code.len()
+            sources.push(move code)
+        }
+        if !sources.is_empty() { scripts.push(AddonScript { id:base.own(id),name:base.own(name),matches,exclude,sources,frames }) }
+    }
+    scripts
+}
+
+priv fn addon_config(mut f:Front, t:u64) needs { std.sys.Poll, Sys } {
+    if !f.targets[t].live || f.targets[t].addon != "" || f.contexts.is_empty() { return }
+    let scripts:Vec<str> = []
+    for a in f.addons {
+        if a.home != f.targets[t].ctx && (!a.incognito || f.cfg.webdriver && !f.drivers.any({ d => d.addons.contains(a.id) && d.contexts.contains(f.targets[t].ctx) })) { continue }
+        for r in a.scripts { scripts.push(std.json.encode<AddonScript>(r)) }
+    }
+    let msg = "{\"op\":\"addonConfig\",\"scripts\":[${std.text.join(scripts,",")}]}"
+    control(mut f,t,msg)
+}
+
+priv fn send_addon_config(mut f:Front) needs { std.sys.Poll, Sys } {
+    for i in 0..f.targets.len() { addon_config(mut f,i) }
+}
+
+priv fn addon_content(mut c:Cdp, mut p:web.Page, frame:u32) {
+    if c.addon_scripts.is_empty() || p.host.tools.scripts_off { return }
+    let addr = std.url.parse(c.frames[frame].url) ?? return
+    let doc = c.frames[frame].doc
+    for i in 0..c.addon_scripts.len() {
+        let s:view AddonScript = c.addon_scripts[i]
+        if frame != 0 && !s.frames { continue }
+        if !s.matches.any({ pat => addon_matches(pat,addr) }) || s.exclude.any({ pat => addon_matches(pat,addr) }) { continue }
+        let key = "chrome-extension://${s.id}"
+        let heap = p.open_world(doc,key) ?? continue
+        p.runtimes[heap.ix].set_deadline(web.deadline_in(3000))
+        for source in s.sources {
+            let _ = p.runtimes[heap.ix].eval_script(source,key) catch {
+                js.Throw { v } => { web.tools_exception(mut p.runtimes[heap.ix],v,false); js.UNDEFINED }
+            }
+        }
+        p.close_heap(heap)
+        if c.worlds.any({ w => w.live && w.frame == frame && w.addon == key }) { continue }
+        c.next_ctx += 1
+        let w = World { id:c.next_ctx, frame, name:base.own(s.name), main:false, addon:key }
+        let event = context_json(c,w)
+        c.worlds.push(move w)
+        c.emit_in(frame,.Runtime,"Runtime.executionContextCreated",event)
+    }
+}

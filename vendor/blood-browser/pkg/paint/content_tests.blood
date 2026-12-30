@@ -1,0 +1,40 @@
+namespace paint
+
+test "CSS images replace element children and size anonymous before content" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let a = d.create_element("div")
+    let child = d.create_element("span")
+    d.append(root,a)
+    d.append(a,child)
+    let b = d.create_element("section")
+    d.append(root,b)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div{content:url(dot);width:20px}section::before{content:'' url(dot)}","")])
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let opts = layout.Options { viewport:base.Size { w:80.0,h:60.0 } }
+    let images = Images.new()
+    let size = layout.Replaced { w:14.0,h:7.0,ratio:2.0 }
+    for i in 0..st.pool.len().to_u32() {
+        for j in 0..st.pool[i].content.len().to_u32() {
+            if st.pool[i].content[j] is .Url(u) {
+                opts.generated.insert((i,j),size)
+                let _ = images.add(u,.Pixels(raster.Bitmap { w:1,h:1,px:[0,0,0,255] }))
+            }
+        }
+    }
+    let t = layout.run(d,st,mut db,Map.new(),opts)
+    let box = t.boxes[t.of_node[a.ix]]
+    assert box.kind is .Replaced && box.w == 20.0 && box.h == 10.0 && t.of_node[child.ix] == layout.NONE
+    assert t.generated.len() == 2
+    let bm = render(t,d,st,mut db,images,Options { clip:rect(0.0,0.0,80.0,60.0) })
+    assert pixel(bm,19,9) == base.BLACK
+    for i in t.generated.keys_view() {
+        if t.boxes[i].node.is_none() {
+            let r = t.page_rect(i)
+            assert r.w == 14.0 && r.h == 7.0 && pixel(bm,5,r.y.to_u32()+2) == base.BLACK
+        }
+    }
+}

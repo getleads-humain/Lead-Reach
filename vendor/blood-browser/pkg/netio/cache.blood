@@ -1,0 +1,526 @@
+namespace net
+
+/// Complete responses and exact single-range variants. No credential-bearing entries
+/// cross runs. Variants are selected against the headers actually sent.
+@derive(std.Json)
+priv struct Metadata {
+    url: str
+    reason: str
+    status: u16 = 200
+    partition: str = ""
+    stored: i64 = 0
+    age: i64 = 0
+    absent: Vec<str> = []
+    headers: Vec<Header>
+    vary: Vec<Header>
+    until: i64
+    disk: bool
+}
+priv struct CacheKeep { meta: Metadata, bytes: Vec<u8> = [] }
+priv struct CacheSlot {
+    keep: Option<CacheKeep> = .None
+    has_nvs: bool = false
+    seq: u64 = 0
+    cost: u64 = 0
+    prev: u32 = NONE
+    next: u32 = NONE
+}
+pub struct Cache {
+    limit: u64
+    dir: str
+    slots: Vec<CacheSlot> = []
+    free: Vec<u32> = []
+    head: u32 = NONE
+    tail: u32 = NONE
+    count: u64 = 0
+    used: u64 = 0
+    seq: u64 = 0
+    by_url: Map<str, Vec<u32>> = Map.new()
+    nvs_slots: Vec<u32> = []
+}
+
+pub fn Cache.new(n: u64, dir: str) -> Cache { Cache { limit: n, dir: net.own(dir) } }
+
+/// A malformed or repeated freshness directive is not a freshness grant.
+priv fn cache_seconds(cc: str, key: str) -> Option<i64> {
+    let n: Option<i64> = .None
+    for part in cc.split(",") {
+        let d = part.trim()
+        if !d.starts_with("$key=") { continue }
+        if n.is_some() { return .Some(0) }
+        let raw = net.own(d[key.len()+1..])
+        if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") { raw = net.own(raw[1..raw.len()-1]) }
+        n = .Some(std.num.clamp(std.num.parse_i64(raw) ?? 0,0,315360000))
+    }
+    n
+}
+
+priv fn can_estimate(status: u16) -> bool {
+    status is 200 | 203 | 204 | 206 | 300 | 301 | 308 | 404 | 405 | 410 | 414 | 501
+}
+
+priv fn response_date(headers: Vec<Header>, now: i64) -> i64 {
+    if http.parse_date(header_all(headers,"date")) is .Some(t) { return t.ns/1000000000 }
+    now
+}
+
+priv fn response_age(headers: Vec<Header>, now: i64) -> i64 {
+    let age = std.num.clamp(std.num.parse_i64(header_all(headers,"age")) ?? 0,0,315360000)
+    std.num.max(age,now.saturating_sub(response_date(headers,now)))
+}
+
+priv fn lifetime(headers: Vec<Header>, status: u16, now: i64) -> i64 {
+    let cc = net.lower(header_all(headers,"cache-control"))
+    if header_has(cc,"no-cache") || cc.contains("no-cache=") { return 0 }
+    let age = response_age(headers,now)
+    let date = response_date(headers,now)
+    let duration:i64 = 0
+    if cache_seconds(cc,"max-age") is .Some(n) { duration = n }
+    else if has_header(headers,"expires") {
+        if http.parse_date(header_all(headers,"expires")) is .Some(t) { duration = t.ns/1000000000-date }
+    } else if can_estimate(status) || header_has(cc,"public") || header_has(cc,"private") {
+        if http.parse_date(header_all(headers,"last-modified")) is .Some(t) {
+            duration = std.num.clamp((date-t.ns/1000000000)/10,0,86400)
+        }
+    }
+    now.saturating_sub(age).saturating_add(duration)
+}
+
+priv fn cache_reusable(m: Metadata, req: Request, mode: CacheMode, now: i64) -> bool {
+    let response = net.lower(header_all(m.headers,"cache-control"))
+    let request = net.lower(header_all(req.headers,"cache-control"))
+    if mode == .NoCache || header_has(request,"no-cache") || header_has(response,"no-cache") { return false }
+    let age = m.age.saturating_add(std.num.max(now.saturating_sub(m.stored),0))
+    if cache_seconds(request,"max-age") is .Some(n) && (n == 0 || age > n) { return false }
+    let fresh = cache_seconds(request,"min-fresh") ?? 0
+    if m.until > now.saturating_add(fresh) { return true }
+    if header_has(response,"must-revalidate") || fresh != 0 { return false }
+    if cache_seconds(request,"max-stale") is .Some(n) { return now.saturating_sub(m.until) <= n }
+    mode == .OnlyIfCached || mode == .ForceCache || header_has(request,"max-stale")
+}
+
+priv fn cache_partition(io: Io, j: u64) -> str {
+    let origin = if io.jobs[j].page is .Some(p) { p.origin() } else { "" }
+    let top = if (try std.url.parse(io.jobs[j].req.top)) is .Ok(t) { t.origin() } else { origin.clone() }
+    let credentials = io.sends_cookies(j)
+    "$top $origin $credentials"
+}
+
+priv fn cache_range(raw: str, length:u64) -> Option<(u64,u64)> {
+    if length==0 || !raw.starts_with("bytes=") || raw.contains(",") { return .None }
+    let .Ok(k) = try raw.find("-") else { return .None }
+    let first = net.own(raw[6..k])
+    let last = net.own(raw[k+1..])
+    if first.is_empty() && last.is_empty() { return .None }
+    for i in 6..raw.len() { if i != k && !(raw.byte(i) >= 48 && raw.byte(i) <= 57) { return .None } }
+    let n = std.num.parse_u64(last) ?? std.u64.MAX
+    let a = if first.is_empty() { length.saturating_sub(n) } else { std.num.parse_u64(first) ?? std.u64.MAX }
+    let b = if first.is_empty() { length } else { std.num.min(length,n.saturating_add(1)) }
+    if a < b { .Some((a,b)) } else { .None }
+}
+
+priv fn matches_vary(meta: Metadata, h: Vec<Header>) -> bool {
+    for key in meta.absent { if has_header(h,key) { return false } }
+    for v in meta.vary { if header_all(h, v.name) != v.value { return false } }
+    true
+}
+
+priv fn cache_path(dir: str, url: str) -> str {
+    std.path.join(dir, "${std.enc.hex_32(std.hash.blake3(url))}.response")
+}
+
+priv fn cache_load(dir: str, url: str, limit: u64) -> Option<CacheKeep> needs { std.sys.Fs } {
+    let path = cache_path(dir, url)
+    let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { return .None }
+    if !(s.kind is .File) || (s.len > limit && s.len - limit > 524288) { return .None }
+    let .Some(blob) = (try std.sys.Fs.read_regular_bounded_nofollow(path, s.len)).ok() else { return .None }
+    let raw = std.bytes.Bytes.into_vec(move blob)
+    let n = std.bytes.find_byte(raw, 0, raw.len(), '\n')
+    if n >= raw.len() || n > 524288 || raw.len() - n - 1 > limit { return .None }
+    let .Some(meta) = (try std.json.decode<Metadata>(std.bytes.to_str(raw.view_of()[0..n]) ?? "")).ok() else { return .None }
+    if meta.url != url || !meta.disk { return .None }
+    .Some(CacheKeep { meta: move meta, bytes: raw.slice(n + 1, raw.len()) })
+}
+
+priv fn charge(k: CacheKeep) -> u64 {
+    let n = k.meta.partition.len() + k.bytes.len() + k.meta.url.len() + k.meta.reason.len() + 256
+    for h in k.meta.headers { n += h.name.len() + h.value.len() + 48 }
+    for h in k.meta.vary { n += h.name.len() + h.value.len() + 48 }
+    n
+}
+
+priv fn Cache.unlink_slot(mut cache: Cache, s: u32) -> Option<CacheKeep> {
+    let si = s.to_u64()
+    let prev = cache.slots[si].prev
+    let next = cache.slots[si].next
+    if prev != NONE { cache.slots[prev.to_u64()].next = next } else { cache.head = next }
+    if next != NONE { cache.slots[next.to_u64()].prev = prev } else { cache.tail = prev }
+    cache.slots[si].prev = NONE
+    cache.slots[si].next = NONE
+    cache.used -= cache.slots[si].cost
+    cache.slots[si].cost = 0
+    if cache.slots[si].has_nvs {
+        cache.slots[si].has_nvs = false
+        cache.nvs_slots.retain({ x => x != s })
+    }
+    cache.count -= 1
+    cache.free.push(s)
+    let item = std.mem.replace(mut cache.slots[si].keep, .None)
+    if item is .Some(k) {
+        let remove_key = false
+        if cache.by_url.index_of_opt(k.meta.url) is .Some(idx) {
+            cache.by_url.with_value_mut(idx, { mut v =>
+                let j: u64 = 0
+                while j < v.len() {
+                    if v[j] == s { let _ = try v.remove(j) } else { j += 1 }
+                }
+                if v.is_empty() { remove_key = true }
+            })
+        }
+        if remove_key { let _ = cache.by_url.remove(k.meta.url) }
+    }
+    move item
+}
+
+priv fn Cache.evict_oldest(mut cache: Cache) {
+    if cache.head != NONE { let _ = cache.unlink_slot(cache.head) }
+}
+
+priv fn Cache.save(mut cache: Cache, move k: CacheKeep, write: bool) needs { std.sys.Fs } {
+    let n = charge(k)
+    if n > cache.limit { return }
+    if write && k.meta.disk && !cache.dir.is_empty() {
+        let data = std.bytes.of_str(std.json.encode(k.meta))
+        data.push_byte('\n')
+        data.push_bytes(k.bytes)
+        let _ = try std.sys.Fs.make_dir_all(cache.dir)
+        let _ = try std.sys.Fs.write_atomic(cache_path(cache.dir, k.meta.url), data)
+    }
+    let dup: Vec<u32> = []
+    if cache.by_url.get_view(k.meta.url) is .Some(list) {
+        for idx in 0..list.len() {
+            let s = list[idx]
+            if cache.slots[s.to_u64()].keep is .Some(old) {
+                if old.meta.partition == k.meta.partition && old.meta.vary == k.meta.vary && old.meta.absent == k.meta.absent {
+                    dup.push(s)
+                }
+            }
+        }
+    }
+    for s in dup { let _ = cache.unlink_slot(s) }
+    while cache.used > cache.limit - n || cache.count >= 1024 { cache.evict_oldest() }
+    let has_nvs = has_header(k.meta.headers, "no-vary-search")
+    let url = k.meta.url.clone()
+    cache.seq += 1
+    let seq = cache.seq
+    let s: u32 = if (try cache.free.pop()).ok() is .Some(id) {
+        cache.slots[id.to_u64()] = CacheSlot { keep: .Some(move k), has_nvs, seq, cost: n, prev: cache.tail, next: NONE }
+        id
+    } else {
+        let id = cache.slots.len().to_u32()
+        cache.slots.push(CacheSlot { keep: .Some(move k), has_nvs, seq, cost: n, prev: cache.tail, next: NONE })
+        id
+    }
+    if cache.tail != NONE { cache.slots[cache.tail.to_u64()].next = s } else { cache.head = s }
+    cache.tail = s
+    if cache.by_url.index_of_opt(url) is .Some(idx) {
+        cache.by_url.with_value_mut(idx, { mut v => v.push(s) })
+    } else {
+        cache.by_url.insert(move url, [s])
+    }
+    if has_nvs { cache.nvs_slots.push(s) }
+    cache.used += n
+    cache.count += 1
+}
+
+priv fn disk_ok(io: Io, h: Vec<Header>) -> bool {
+    !io.config.insecure && io.config.allow_private && !has_header(h, "authorization") && !has_header(h, "cookie")
+}
+
+priv fn cache_redirect(status:u16,headers:Vec<Header>) -> bool {
+    status is 301 | 302 | 303 | 307 | 308 && has_header(headers,"location")
+}
+
+/// The HTTP directive asks for a gateway timeout response. Fetch's
+/// only-if-cached option, in contrast, specifies a network error on miss.
+priv fn cache_miss(mut io:Io,j:u32) needs { std.sys.Net,std.sys.Poll } {
+    let i = j.to_u64()
+    let fields = header_all(io.jobs[i].req.headers,"cache-control")
+    if !io.jobs[i].cors && header_has(fields,"only-if-cached") {
+        let id = io.jobs[i].id
+        io.emit_head(i,504,"Gateway Timeout",[],"cache")
+        io.emit(.Done {id,bytes:[]})
+        io.job_free(j)
+    } else { io.job_fail(j,.NotFound,"no cached response") }
+}
+
+pub fn Io.cache_try(mut io: Io, j: u32) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    let mode = fetch_cache_mode(io.jobs[ji].req)
+    io.jobs[ji].req.cache = mode
+    if mode == .Reload || mode == .NoStore {
+        io.jobs[ji].extra.push(Header { name: "pragma", value: "no-cache" })
+        io.jobs[ji].extra.push(Header { name: "cache-control", value: "no-cache" })
+    } else if mode == .NoCache {
+        io.jobs[ji].extra.push(Header { name: "cache-control", value: "max-age=0" })
+    }
+    if io.jobs[ji].preflight { return false }
+    if mode == .NoStore || mode == .Reload || !(io.jobs[ji].method is "GET" | "HEAD") ||
+        has_header(io.jobs[ji].req.headers, "if-none-match") || has_header(io.jobs[ji].req.headers, "if-modified-since") {
+        if mode == .OnlyIfCached { cache_miss(mut io,j); return true }
+        return false
+    }
+    if io.cache.limit > 0 && !has_header(io.jobs[ji].req.headers, "if-range") && (io.cache.count > 0 || !io.cache.dir.is_empty()) {
+        let has_nvs = !io.cache.nvs_slots.is_empty()
+        let exact_idx = io.cache.by_url.index_of_opt(io.jobs[ji].url.text)
+        if exact_idx.is_some() || has_nvs || !io.cache.dir.is_empty() {
+            let url = io.jobs[ji].url.text.clone()
+            let partition = cache_partition(io,ji)
+            let sent = io.job_headers(ji, false)
+            let item: Option<CacheKeep> = .None
+            let best_slot: u32 = NONE
+            let best_seq: u64 = 0
+            if io.cache.by_url.get_view(url) is .Some(bucket) {
+                let i = bucket.len()
+                while i > 0 {
+                    i -= 1
+                    let s = bucket[i]
+                    let si = s.to_u64()
+                    if io.cache.slots[si].seq > best_seq && io.cache.slots[si].keep is .Some(entry) {
+                        if entry.meta.partition == partition && matches_vary(entry.meta, sent) {
+                            best_slot = s
+                            best_seq = io.cache.slots[si].seq
+                            break
+                        }
+                    }
+                }
+            }
+            if has_nvs {
+                let i = io.cache.nvs_slots.len()
+                while i > 0 {
+                    i -= 1
+                    let s = io.cache.nvs_slots[i]
+                    let si = s.to_u64()
+                    if io.cache.slots[si].seq <= best_seq { break }
+                    if io.cache.slots[si].keep is .Some(entry) {
+                        if entry.meta.partition == partition &&
+                           search_match(entry.meta.url, url, entry.meta.headers) &&
+                           matches_vary(entry.meta, sent) &&
+                           (entry.meta.url == url || cache_reusable(entry.meta, io.jobs[ji].req, mode, io.unix)) {
+                            best_slot = s
+                            best_seq = io.cache.slots[si].seq
+                            break
+                        }
+                    }
+                }
+            }
+            if best_slot != NONE { item = io.cache.unlink_slot(best_slot) }
+            if item is .None && !io.cache.dir.is_empty() && disk_ok(io, sent) {
+                let disk = cache_load(io.cache.dir, url, std.num.min(io.cache.limit, io.config.max_body))
+                if disk is .Some(d) && d.meta.partition == partition && matches_vary(d.meta, sent) { item = move disk }
+            }
+            if move item is .Some(k) {
+                // The body of a followed redirect is never read. A manual
+                // redirect, however, may need it and must use the network.
+                if cache_redirect(k.meta.status,k.meta.headers) && (io.jobs[ji].req.redirect == .Manual || io.jobs[ji].hops >= 32) {
+                    io.cache.save(move k,false)
+                    if mode == .OnlyIfCached { cache_miss(mut io,j); return true }
+                    return false
+                }
+                let range = header_all(sent,"range")
+                if cache_reusable(k.meta,io.jobs[ji].req,mode,io.unix) {
+                    if k.meta.status == 200 && !range.is_empty() {
+                        let span = cache_range(range,k.bytes.len())
+                        if has_header(k.meta.headers,"content-encoding") || span.is_none() {
+                            io.cache.save(move k,false)
+                            if mode == .OnlyIfCached { cache_miss(mut io,j); return true }
+                            return false
+                        }
+                    }
+                    io.cache_answer(j, move k, false)
+                    return true
+                }
+                if mode == .OnlyIfCached || !range.is_empty() {
+                    io.cache.save(move k,false)
+                    if mode == .OnlyIfCached { cache_miss(mut io,j); return true }
+                    return false
+                }
+                let validators: Vec<Header> = []
+                for h in k.meta.headers {
+                    if h.name == "etag" { validators.push(Header { name: "if-none-match", value: h.value.clone() }) }
+                    if h.name == "last-modified" { validators.push(Header { name: "if-modified-since", value: h.value.clone() }) }
+                }
+                if !validators.is_empty() {
+                    io.jobs[ji].extra.append_move(move validators)
+                    io.jobs[ji].keep.push(move k)
+                }
+            }
+        }
+    }
+    if mode == .OnlyIfCached { cache_miss(mut io,j); return true }
+    false
+}
+
+priv fn Io.cache_answer(mut io: Io, j: u32, move k: CacheKeep, write: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    if io.jobs[ji].cors && cors_refusal(k.meta.headers, io.job_origin(ji), io.jobs[ji].req.credentials) is .Some(why) {
+        io.job_fail(j, .Cors, why)
+        return
+    }
+    io.jobs[ji].hollow = false
+    if !io.check_opaque(j,k.meta.status,k.meta.headers) {
+        io.cache.save(move k,false)
+        return
+    }
+    if cache_redirect(k.meta.status,k.meta.headers) {
+        let status = k.meta.status
+        let reason = k.meta.reason.clone()
+        let fields = k.meta.headers.clone()
+        if write && (header_has(header_all(fields,"cache-control"),"no-store") || header_has(header_all(fields,"vary"),"*")) {
+            io.cache.invalidate(k.meta.url)
+        } else { io.cache.save(move k,write) }
+        // Repeat the normal redirect checks, including origin, method,
+        // referrer, credentials, the configured hop limit and cache mode.
+        let _ = io.job_head(j,status,reason,fields,"cache")
+        return
+    }
+    // A validated hit has a 304 on the wire and a usable 200 for the
+    // consumer. Only inspector metadata reports the validation exchange.
+    let protocol = io.jobs[ji].validation_protocol.clone()
+    let mut_headers = k.meta.headers.clone()
+    let age = k.meta.age.saturating_add(std.num.max(io.unix.saturating_sub(k.meta.stored),0))
+    mut_headers.retain { h => h.name != "age" }
+    mut_headers.push(Header { name:"age",value:"$age" })
+    let range = header_all(io.jobs[ji].req.headers,"range")
+    let bytes = if k.meta.status == 200 && cache_range(range,k.bytes.len()) is .Some(pair) {
+        mut_headers.retain { h => h.name != "content-length" && h.name != "content-range" }
+        mut_headers.push(Header { name:"content-length",value:"${pair.1-pair.0}" })
+        mut_headers.push(Header { name:"content-range",value:"bytes ${pair.0}-${pair.1-1}/${k.bytes.len()}" })
+        io.emit_head(ji,206,"Partial Content",mut_headers,if protocol == "" { "cache" } else { protocol })
+        k.bytes.slice(pair.0,pair.1)
+    } else {
+        io.emit_head(ji,k.meta.status,k.meta.reason,mut_headers,if protocol == "" { "cache" } else { protocol })
+        k.bytes.clone()
+    }
+    let id = io.jobs[ji].id
+    if io.jobs[ji].method == "HEAD" || io.jobs[ji].hollow { io.emit(.Done { id,bytes:[] }) }
+    else if io.jobs[ji].req.stream {
+        if !bytes.is_empty() { io.emit(.Data { id, bytes:move bytes }) }
+        io.emit(.Done { id, bytes: [] })
+    } else { io.emit(.Done { id, bytes:move bytes }) }
+    if write && (header_has(header_all(k.meta.headers, "cache-control"), "no-store") || header_has(header_all(k.meta.headers, "vary"), "*")) {
+        io.cache.invalidate(k.meta.url)
+    } else { io.cache.save(move k, write) }
+    io.job_free(j)
+}
+
+pub fn Io.cache_revalidated(mut io: Io, j: u32, headers: Vec<Header>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let .Ok(k) = move (try io.jobs[j.to_u64()].keep.pop()) else { io.job_fail(j, .Protocol, "missing validator"); return }
+    let replaced:Set<str> = Set.new()
+    for h in headers {
+        if h.name == "content-length" || h.name == "set-cookie" || h.name == "content-encoding" { continue }
+        if replaced.insert(h.name.clone()) { k.meta.headers.retain({ old => old.name != h.name }) }
+        k.meta.headers.push(h.clone())
+    }
+    if header_has(header_all(headers, "cache-control"), "private") || has_header(headers, "set-cookie") {
+        k.meta.disk = false
+        io.cache.invalidate(k.meta.url)
+    }
+    k.meta.until = lifetime(k.meta.headers,k.meta.status,io.unix)
+    k.meta.age = response_age(k.meta.headers,io.unix)
+    k.meta.stored = io.unix
+    io.cache_answer(j, move k, true)
+}
+
+priv fn Cache.invalidate(mut cache: Cache, url: str) needs { std.sys.Fs } {
+    if cache.by_url.get_cloned(url) is .Some(list) {
+        for s in list { let _ = cache.unlink_slot(s) }
+    }
+    if !cache.nvs_slots.is_empty() {
+        let drop: Vec<u32> = []
+        for s in cache.nvs_slots {
+            if cache.slots[s.to_u64()].keep is .Some(e) && search_match(e.meta.url, url, e.meta.headers) {
+                drop.push(s)
+            }
+        }
+        for s in drop { let _ = cache.unlink_slot(s) }
+    }
+    if !cache.dir.is_empty() { let _ = try std.sys.Fs.remove(cache_path(cache.dir, url)) }
+}
+
+pub fn Io.cache_begin(mut io: Io, ji: u64, status: u16, reason: str, headers: Vec<Header>) needs { std.sys.Fs } {
+    if io.cache.limit == 0 || status < 200 || status == 304 || status >= 600 { return }
+    let method: view str = io.jobs[ji].method
+    if method == "GET" {
+        if io.jobs[ji].req.cache == .NoStore || cache_redirect(status,headers) && io.jobs[ji].req.redirect == .Manual { return }
+    } else {
+        if method is "OPTIONS" | "HEAD" | "TRACE" || status >= 400 { return }
+        let url = io.jobs[ji].url.text.clone()
+        io.cache.invalidate(url)
+        let representation = false
+        for key in ["location","content-location"] {
+            if header_get(headers,key) is .Some(v) && (try io.jobs[ji].url.resolve(v)) is .Ok(target) && site_rel(target,io.jobs[ji].url) == .Same {
+                io.cache.invalidate(target.text)
+                if key == "content-location" && target.text == url { representation = true }
+            }
+        }
+        if !representation || status != 200 || !(method is "POST" | "PATCH") { return }
+        if io.jobs[ji].req.cache == .NoStore || cache_redirect(status,headers) && io.jobs[ji].req.redirect == .Manual { return }
+    }
+    if status == 206 && (!has_header(io.jobs[ji].sent,"range") || !has_header(headers,"content-range")) { return }
+    let cc = header_all(headers, "cache-control")
+    let names = net.lower(header_all(headers, "vary"))
+    let url = io.jobs[ji].url.text.clone()
+    if header_has(cc, "no-store") || header_has(names, "*") || io.jobs[ji].req.cache == .Reload {
+        io.cache.invalidate(url)
+        if header_has(cc, "no-store") || header_has(names, "*") { return }
+    }
+    let until = lifetime(headers,status,io.unix)
+    if until <= io.unix && cache_seconds(net.lower(cc),"max-age").is_none() && !has_header(headers, "expires") && !has_header(headers, "etag") && !has_header(headers, "last-modified") { return }
+    let sent = std.mem.take(mut io.jobs[ji].sent)
+    let disk = disk_ok(io, sent) && !header_has(cc, "private") && !has_header(headers, "set-cookie")
+    let vary: Vec<Header> = []
+    let absent: Vec<str> = []
+    let range_key = if status == 206 { ",range" } else { "" }
+    for key in "$names,cookie,authorization$range_key".split(",") {
+        let name = key.trim()
+        if name.is_empty() { continue }
+        if vary.len() > 64 || name == "priority" { return }
+        if !has_header(sent,name) { absent.push(name.clone()) }
+        vary.push(Header { name: name.clone(), value: header_all(sent, name) })
+    }
+    let h = headers.clone()
+    h.retain({ field => field.name != "set-cookie" })
+    let partition = cache_partition(io,ji)
+    let age = response_age(headers,io.unix)
+    io.jobs[ji].keep.push(CacheKeep { meta: Metadata { partition:move partition,stored:io.unix,age,absent:move absent,status,url: move url, reason: net.own(reason), headers: move h, vary: move vary, until, disk } })
+}
+
+pub fn Io.cache_body(mut io: Io, j: u64, bytes: [u8]) {
+    if io.jobs[j].keep.is_empty() { return }
+    if io.jobs[j].total > io.cache.limit { io.jobs[j].keep = []; return }
+    io.jobs[j].keep[0].bytes.push_bytes(bytes)
+}
+
+pub fn Io.cache_end(mut io: Io, j: u64) needs { std.sys.Fs } {
+    if move (try io.jobs[j].keep.pop()) is .Ok(k) { io.cache.save(move k, true) }
+}
+
+/// Restore without writing to disk or bypassing eviction.
+priv fn restore_entry(mut cache: Cache, move item: CacheKeep) needs { std.sys.Fs } {
+    cache.save(move item, false)
+}
+
+/// Conditional requests are author-controlled validations. Do not mix
+/// their validators or response with the browser's own cached copy.
+priv fn fetch_cache_mode(r: Request) -> CacheMode {
+    if r.cache == .Default {
+        let cc = header_all(r.headers,"cache-control")
+        if header_has(cc,"no-store") { return .NoStore }
+        if header_has(cc,"only-if-cached") { return .OnlyIfCached }
+        for h in r.headers {
+            if net.lower(h.name) is "if-modified-since" | "if-none-match" | "if-unmodified-since" | "if-match" | "if-range" { return .NoStore }
+        }
+    }
+    r.cache
+}

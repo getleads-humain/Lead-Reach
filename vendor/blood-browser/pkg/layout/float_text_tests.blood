@@ -1,0 +1,82 @@
+namespace layout
+
+/// The width a float gives itself with these children: `f` a float of 100, `i` text of a word, `b` a block, `a` taken out of flow, `n` a new line.
+priv fn shrunk(kids: str) -> f32 {
+    let p = page()
+    let s = style(.Block)
+    s.float = .Left
+    let root = add(mut p,0,move s)
+    let bytes: [u8] = kids
+    for k in bytes {
+        match k {
+            'f' => { let x = sized(100.0,20.0); x.float = .Left; let _ = add(mut p,root,move x) }
+            'b' => { let x = sized(10.0,20.0); let _ = add(mut p,root,move x) }
+            'a' => { let x = sized(10.0,20.0); x.position = .Absolute; let _ = add(mut p,root,move x) }
+            _ => { let x = sized(40.0,20.0); x.display = .InlineBlock; let _ = add(mut p,root,move x) }
+        }
+    }
+    let t = solve(p)
+    rect(t,root).w
+}
+
+test "text beside floats makes its box as wide as both, whatever else is in it, as in Chrome" {
+    for x in [("fi", 140.0f32), ("fib", 140.0), ("afib", 140.0), ("bfi", 140.0), ("bfib", 140.0), ("bifb", 140.0), ("fb", 100.0), ("ffib", 240.0), ("fbi", 100.0), ("ibfi", 140.0), ("afifb", 240.0)] {
+        assert shrunk(x.0) == x.1
+    }
+}
+
+/// The narrowest a box goes with a picture of 50 and these around it: `t` text that may break anywhere, `s` a space.
+priv fn narrowest(kids: str) -> f32 {
+    let p = page()
+    p.s.texts[0].word_break = .BreakWord
+    let s = style(.Block)
+    s.width = .MinContent
+    let root = add(mut p,0,move s)
+    let bytes: [u8] = kids
+    for k in bytes {
+        if k == 'i' {
+            let img = style(.Inline)
+            let n = element(mut p,root,"img",move img)
+            p.images.insert(n,Replaced { w:50.0,h:10.0,ratio:5.0 })
+        } else { let _ = words(mut p,root,if k == 's' { " " } else { "ab" }) }
+    }
+    let t = solve(p)
+    rect(t,root).w
+}
+
+test "a picture holds its box open beside text that may break anywhere" {
+    for x in ["i","is","it","ti","sis","tit"] { assert narrowest(x) == 50.0 }
+    assert narrowest("t") < 20.0
+}
+
+test "a picture's share of a height looks past the box that a clearing block puts around its line" {
+    for clear in [false,true] {
+        let p = page()
+        let f = style(.Block)
+        f.float = .Left
+        f.height = px(40.0)
+        let root = add(mut p,0,move f)
+        let i = style(.Inline)
+        i.height = .Len(.Pct(100.0))
+        let img = element(mut p,root,"img",move i)
+        p.images.insert(img,Replaced { w:80.0,h:20.0,ratio:4.0 })
+        if clear { let _ = add(mut p,root,sized(0.0,0.0)) }
+        let t = solve(p)
+        assert rect(t,img).w == 160.0 && rect(t,root).w == 160.0
+    }
+}
+
+test "a picture's share of a stretched flex item's height counts in what the item asks for" {
+    let p = page()
+    let f = style(.Flex)
+    f.float = .Left
+    f.height = px(40.0)
+    let root = add(mut p,0,move f)
+    let item = add(mut p,root,style(.Block))
+    let i = style(.Inline)
+    i.height = .Len(.Pct(100.0))
+    let img = element(mut p,item,"img",move i)
+    p.images.insert(img,Replaced { w:80.0,h:20.0,ratio:4.0 })
+    let t = solve(p)
+    assert rect(t,img).w == 160.0 && rect(t,item).w == 160.0 && rect(t,root).w == 160.0
+}

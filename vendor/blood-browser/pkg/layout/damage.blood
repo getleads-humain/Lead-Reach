@@ -1,0 +1,204 @@
+namespace layout
+
+/// Damage from an isolated inline restyle. The CSS pass guarantees the
+/// old pool is still addressable. Geometry edits preserve measured inputs;
+/// other edits must revalidate them from the rebuilt tree.
+priv enum Damage { Paint, Place, Geometry, Rebuild }
+
+priv fn damage(t:Tree,d:dom.Document,s:css.Styles) -> Damage {
+    if !eligible(t,d,s,true) { return .Rebuild }
+    let b = t.of_node[s.local_edit.ix]
+    let old = t.boxes[b].style
+    let next = s.of_node[s.local_edit.ix]
+    if s.same_layout(old,next,false) { return .Paint }
+    let a = s.pool[old]
+    let z = s.pool[next]
+    for m in s.metric_sizes { if m.style == old || m.style == next { return .Geometry } }
+    if a.width != z.width || a.height != z.height ||
+        a.min_width != z.min_width || a.min_height != z.min_height ||
+        a.max_width != z.max_width || a.max_height != z.max_height ||
+        a.margin != z.margin || a.padding != z.padding { return .Geometry }
+    if z.position is .Static { return .Paint }
+    if z.position is .Fixed | .Absolute { return .Place }
+    .Geometry
+}
+
+/// A definite out-of-flow block doesn't affect sibling layout. It can
+/// still change overflow: unless viewport-fixed, prove that both old and
+/// new extents are covered by the containing block's padding box. Fall
+/// back for transformed projection, grid areas and shrink-to-fit sizing.
+priv fn place_only(mut t:Tree,s:css.Styles,b:u32,id:u32,scroll:base.Point) -> bool {
+    let a = t.boxes[b]
+    let p = a.origin
+    let z = s.pool[id]
+    if !(a.kind is .Block) || p == NONE || !(t.boxes[p].kind is .Viewport | .Block) ||
+        !(z.width is .Len(css.Len.Px(_))) || !(z.min_width is .Auto | .None) || !(z.max_width is .Auto | .None) ||
+        !(z.inset[1] is .Auto) || !(z.inset[2] is .Auto) || !z.transform.is_empty() { return false }
+    let old = s.pool[a.style]
+    // Used margins can include free space distributed between two
+    // definite insets. Releasing either end has to recompute them.
+    if !(old.inset[1] is .Auto) || !(old.inset[2] is .Auto) { return false }
+    let .Len(css.Len.Px(l)) = z.inset[3] else { return false }
+    let .Len(css.Len.Px(top)) = z.inset[0] else { return false }
+    let port = t.boxes[p]
+    if port.scroll_back != 0 || a.scroll_back != 0 || port.scrolls_left || a.scrolls_left { return false }
+    let edge = port.scroll_edges()
+    let x = edge.l + a.margin.l + sane(l)
+    let y = port.border.t + a.margin.t + sane(top)
+    if p == 0 && z.position is .Fixed {
+        for i in 0..t.pins.len() {
+            if t.pins[i].box == b && t.pins[i].fixed {
+                t.pins[i].x = x
+                t.pins[i].y = y
+                t.repin(scroll)
+                return true
+            }
+        }
+        return false
+    }
+    // Negative overflow through a visible ancestor can reach a reversed
+    // scroller. The private start-side extent isn't in the output tree.
+    if fmin(x,a.x) < edge.l || fmin(y,a.y) < port.border.t ||
+        (a.first != NONE && (z.overflow_x is .Visible || z.overflow_y is .Visible)) { return false }
+    let w = if z.overflow_x is .Visible { fmax(a.w,a.scroll_w+a.border.l) } else { a.w }
+    let h = if z.overflow_y is .Visible { fmax(a.h,a.scroll_h+a.border.t) } else { a.h }
+    if fmax(x,a.x) + w - edge.l > port.w - edge.l - edge.r ||
+        fmax(y,a.y) + h - port.border.t > port.h - port.border.t - port.border.b { return false }
+    t.boxes[b].x = x
+    t.boxes[b].y = y
+    true
+}
+
+/// Walk the old box tree and new DOM together. Accept only one-to-one
+/// ordinary subtrees: even an extra anonymous wrapper requires a new
+/// build. Validate everything before changing a single index.
+priv fn rebind_branch(mut t:Tree,d:dom.Document,s:css.Styles) -> bool {
+    let n = s.local_edit
+    if t.cut || !s.font_lengths.is_empty() || n.ix >= t.of_node.len() || t.of_node.len() != d.nodes.len() || d.shadows != 0 ||
+        d.version != s.version || s.version.wrapping_sub(t.version) != s.local_delta ||
+        !s.containers.is_empty() || !s.pseudos.is_empty() { return false }
+    let root = t.of_node[n.ix]
+    if root >= t.boxes.len() || t.boxes[root].first == NONE { return false }
+    let changes:Vec<(u32,u32)> = []
+    let at = n
+    while at.is_some() {
+        let b = t.of_node[at.ix]
+        if b >= t.boxes.len() || t.boxes[b].node != at || !(t.boxes[b].pseudo is .None) { return false }
+        let old = t.boxes[b].style
+        if d.at(at).kind is .Text {
+            let p = d.at(at).parent
+            if !(t.boxes[b].kind is .Text) || t.boxes[b].parent != t.of_node[p.ix] ||
+                old != t.boxes[t.boxes[b].parent].style { return false }
+            changes.push((b,s.of_node[p.ix]))
+        } else {
+            if at.ix >= s.of_node.len() || !(t.boxes[b].kind is .Block | .Inline | .Flex | .TableCell) { return false }
+            let id = s.of_node[at.ix]
+            if id >= s.pool.len() || s.pool[id].display is .ListItem | .Contents | .None { return false }
+            if at == n {
+                if !s.same_layout(old,id,false) { return false }
+            } else {
+                let p = d.at(at).parent
+                let up = t.boxes[b].parent
+                if up != t.of_node[p.ix] || !s.same_child_layout(old,id,t.boxes[up].style,s.of_node[p.ix]) { return false }
+            }
+            let child = d.at(at).first
+            let x = t.boxes[b].first
+            while child.is_some() {
+                if x == NONE || t.of_node[child.ix] != x { return false }
+                x = t.boxes[x].next
+                child = d.at(child).next
+            }
+            if x != NONE { return false }
+            changes.push((b,id))
+        }
+        at = d.next_in(at,n)
+    }
+    for pair in changes { t.boxes[pair.0].style = pair.1 }
+    t.version = s.version
+    if !t.retained.is_empty() { t.retained[0].rebound = true; t.retained[0].prefix.clear() }
+    true
+}
+
+/// Check that neither intrinsic sizing nor post-layout shifts in an
+/// ancestor can observe this block's horizontal extent. No table, flex,
+/// grid, multicol, inline-block, orthogonal or shrink-to-fit ancestors.
+priv fn ordinary_chain(t:Tree,d:dom.Document,s:css.Styles,b:u32) -> bool {
+    let i = b
+    while i != 0 {
+        let a = t.boxes[i]
+        if !(a.kind is .Block) || a.node.is_none() || a.inline_level || a.origin != a.parent ||
+            a.style >= s.pool.len() || !(a.pseudo is .None) ||
+            d.is_element(a.node,base.atom.BUTTON) || d.is_element(a.node,base.atom.FIELDSET) { return false }
+        let z = s.pool[a.style]
+        let tx = s.texts[z.text]
+        if !(z.display is .Block | .FlowRoot) || !(z.position is .Static) || !(z.float is .None) ||
+            !(z.overflow_x is .Visible) || !(z.overflow_y is .Visible) ||
+            z.line_clamp != 0 || z.column_count != 0 || !(z.column_width is .Auto) ||
+            !z.transform.is_empty() || !(tx.writing_mode is .HorizontalTb) || !(tx.direction is .Ltr) ||
+            !(tx.align is .Start | .Left | .WebkitLeft) || !(tx.align_last is .Start) ||
+            !(z.min_width is .Auto | .None) || !(z.max_width is .Auto | .None) ||
+            !(z.width is .Auto | .Len(css.Len.Px(_))) { return false }
+        i = a.parent
+        if i >= t.boxes.len() { return false }
+    }
+    true
+}
+
+/// Changing horizontal padding on a definite content-box block often
+/// leaves the entire line-breaking problem unchanged. A verified leaf
+/// has one unshifted run, no floats and no cooperating clamp. Recompute
+/// the exact BFC coordinates (not a delta), and stop at its parent if
+/// neither the old nor the new extent can enlarge the padding box.
+priv fn horizontal_edges(mut t:Tree,d:dom.Document,s:css.Styles,b:u32,id:u32) -> bool {
+    if !s.metric_sizes.is_empty() || t.retained.is_empty() || b >= t.retained[0].leaves.index.len() { return false }
+    let i = t.retained[0].leaves.index[b]
+    if i == NONE || !ordinary_chain(t,d,s,b) { return false }
+    let a = t.boxes[b]
+    let was = s.pool[a.style]
+    let z = s.pool[id]
+    let .Len(css.Len.Px(width)) = z.width else { return false }
+    let .Px(left) = z.padding[3] else { return false }
+    let .Px(right) = z.padding[1] else { return false }
+    let tx = s.texts[z.text]
+    if tx.zoom != 1.0 || z.width != was.width || z.min_width != was.min_width || z.max_width != was.max_width ||
+        z.height != was.height || z.min_height != was.min_height || z.max_height != was.max_height ||
+        z.margin != was.margin || z.margin[1] is .Auto || z.margin[3] is .Auto ||
+        z.padding[0] != was.padding[0] || z.padding[2] != was.padding[2] ||
+        z.box_sizing is .BorderBox || z.text_overflow_ellipsis || tx.balance || tx.pretty ||
+        tx.indent != css.Len.Px(0.0) || a.parent == 0 { return false }
+    let pad = a.padding
+    pad.l = (fmax(sane(left),0.0)*64.0).floor()/64.0
+    pad.r = (fmax(sane(right),0.0)*64.0).floor()/64.0
+    let bp = a.border.l + a.border.r + pad.l + pad.r
+    let w = fmax(sane(width),0.0) + bp
+    let leaf = t.retained[0].leaves.entries[i]
+    let x = leaf.bx + (a.border.l + pad.l)
+    if leaf.to == leaf.from || a.lines_to - a.lines_from != leaf.to - leaf.from ||
+        w - bp != leaf.width || (x + leaf.width) - x != (leaf.x + leaf.width) - leaf.x { return false }
+    let local = x - leaf.bx
+    let text = a.first
+    let bounds = base.Rect { x:0.0,y:0.0,w:0.0,h:0.0 }
+    for j in a.lines_from..a.lines_to {
+        let line = t.lines[j]
+        if line.to != line.from + 1 { return false }
+        let f = t.frags[line.from]
+        if f.box != text || f.x != line.x || f.w <= 0.0 || f.h <= 0.0 { return false }
+        let r = base.Rect { x:local,y:f.y,w:f.w,h:f.h }
+        bounds = if j == a.lines_from { r } else { r.union(bounds) }
+    }
+    let scroll = fmax(fmax(0.0,w-a.border.l-a.border.r),bounds.x + bounds.w - a.border.l)
+    let p = t.boxes[a.parent]
+    let extent = fmax(fmax(w,scroll+a.border.l),fmax(a.w,a.scroll_w+a.border.l))
+    if a.x + extent - p.border.l > p.w - p.border.l - p.border.r { return false }
+    for j in a.lines_from..a.lines_to {
+        t.lines[j].x = local
+        t.frags[t.lines[j].from].x = local
+    }
+    t.boxes[b].padding = pad
+    t.boxes[b].w = w
+    t.boxes[b].scroll_w = scroll
+    t.boxes[text].x = bounds.x
+    t.boxes[text].w = bounds.w
+    t.boxes[text].scroll_w = bounds.w
+    true
+}

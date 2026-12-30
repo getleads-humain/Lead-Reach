@@ -1,0 +1,310 @@
+/// Isolated worlds: several sets of globals and built-ins over one document.
+///
+/// A world is a realm in the document's heap with its own `Bindings`: its own prototypes, constructors,
+/// `window` and wrappers. The tree, listeners, observers and every other piece of page state are shared
+/// and exist once. World 0 is the page itself; the others are DevTools worlds and BiDi sandboxes.
+///
+/// ## Which world runs
+///
+/// `rt.realm` says it: a function runs in the realm that made it, natives included. `sync_world` puts
+/// the bindings of that realm into `rt.host.bindings`, and everything that reads those calls it first.
+///
+/// ## What crosses
+///
+/// Scripts of two worlds never see each other's objects. Page state can hold a value of one world and
+/// be read by another, or call a function of another, so `rt.worlds` turns on a check at the few places
+/// every such value passes (`apply`, `invoke_native`, `Runtime.resolve`). They call `into_world`:
+///
+/// | Value | Becomes |
+/// |---|---|
+/// | primitive | itself |
+/// | platform object, `window` | the same thing's object in the other world |
+/// | array, plain object | a copy, with each value translated |
+/// | promise | a promise of that world that settles with it |
+/// | function | null |
+/// | other data (`Map`, `Error`, buffers) | a structured clone, null if it has none |
+///
+/// An object without any prototype has no built-ins to protect and says nothing about its realm: it
+/// passes as it is, as do the proxies that stand for another frame's objects.
+namespace web
+
+pub struct World { pub key: str, pub realm: u32 }
+
+/// A wrapper's first hidden slot is node or slot number, class (10 bits), world (6 bits).
+pub const WORLD_SHIFT: u64 = 42
+pub const CLASS_MASK: u16 = 0x3FF
+pub const MAX_WORLDS: u64 = 64
+/// Memo ids of a wrapper's counterparts in other worlds. They keep each other alive.
+priv const TWIN: u32 = 0x0200_0000
+priv const NO_REALM: u32 = 0xFFFF_FFFF
+priv const MAX_CROSSING: u32 = 64
+
+/// Make `rt.host.bindings` those of the world that runs.
+@inline(always)
+pub fn sync_world(mut rt: js.Runtime) { if rt.realm != rt.host.bindings.realm { switch_world(mut rt) } }
+
+@inline(never)
+priv fn switch_world(mut rt: js.Runtime) {
+    // Realms that aren't worlds (ShadowRealm) have no bindings: whoever called stays.
+    let w = world_index(rt, rt.realm)
+    if w == NO_SLOT { return }
+    use_world(mut rt.host.bindings, w)
+}
+
+priv fn use_world(mut b: Bindings, w: u32) {
+    if w == b.world { return }
+    let from = b.world
+    let worlds = std.mem.take(mut b.worlds)
+    let parked = std.mem.take(mut b.parked)
+    std.mem.swap(mut b, mut parked[w])
+    // What the heap shares goes along.
+    std.mem.swap(mut b.tags, mut parked[w].tags)
+    std.mem.swap(mut b.style_names, mut parked[w].style_names)
+    b.ce_depth = parked[w].ce_depth
+    parked.swap(w.to_u64(), from.to_u64())
+    b.worlds = move worlds
+    b.parked = move parked
+}
+
+priv fn world_index(rt: js.Runtime, realm: u32) -> u32 {
+    let list: view Vec<World> = rt.host.bindings.worlds
+    for i in 0..list.len() { if list[i].realm == realm { return i.to_u32() } }
+    if list.is_empty() && realm == 0 { 0 } else { NO_SLOT }
+}
+
+/// The number of the world that runs, 0 for the page's own.
+pub fn world_number(rt: js.Runtime) -> u32 {
+    if !rt.worlds { return 0 }
+    let w = world_index(rt, rt.realm)
+    if w == NO_SLOT { rt.host.bindings.world } else { w }
+}
+
+/// The key the world that runs was made with, "" for the page's own.
+pub fn world_key(rt: js.Runtime) -> str {
+    let w = world_number(rt)
+    if w == 0 { "" } else { rt.host.bindings.worlds[w].key.clone() }
+}
+
+/// Run what follows in the page's own world. Put the answer back into `rt.realm` afterwards.
+pub fn page_world(mut rt: js.Runtime) -> u32 {
+    let back = rt.realm
+    if rt.worlds { rt.realm = 0 }
+    back
+}
+
+/// The realm of the world with this key, made now if there is none. `None` past the limit.
+pub fn open_world(mut rt: js.Runtime, key: str) -> Option<u32> {
+    if key.is_empty() { return .Some(0) }
+    for i in 1..rt.host.bindings.worlds.len() {
+        if rt.host.bindings.worlds[i].key == key { return .Some(rt.host.bindings.worlds[i].realm) }
+    }
+    if rt.host.bindings.worlds.len() >= MAX_WORLDS || rt.host.bindings.proto.is_empty() { return .None }
+    let back = rt.realm
+    rt.realm = 0
+    sync_world(mut rt)
+    let made = try rt.new_realm()
+    let .Ok(realm) = made else { rt.realm = back; return .None }
+    if rt.host.bindings.worlds.is_empty() {
+        rt.host.bindings.worlds.push(World { key: "", realm: 0 })
+        rt.host.bindings.parked.push(Bindings {})
+    }
+    let world = rt.host.bindings.worlds.len().to_u32()
+    let modules = rt.host.bindings.modules.clone()
+    rt.host.bindings.worlds.push(World { key: base.own(key), realm })
+    rt.host.bindings.parked.push(Bindings { world, realm, modules: move modules })
+    rt.worlds = true
+    rt.realm = realm
+    sync_world(mut rt)
+    install_bindings(mut rt, false)
+    let root = rt.host.doc.root
+    let doc = wrap_node(mut rt, root)
+    install_loop(mut rt, doc)
+    tools_world(mut rt)
+    rt.realm = back
+    .Some(realm)
+}
+
+/// Whether going from the realm that runs to `realm` is going to another world.
+pub fn crosses(rt: js.Runtime, realm: u32) -> bool {
+    world_index(rt, realm) != NO_SLOT && world_index(rt, rt.realm) != NO_SLOT
+}
+
+/// Call `f`, a function of the world `realm`, from another one.
+pub fn world_call(mut rt: js.Runtime, f: js.Value, this: js.Value, args: [js.Value], target: js.Value, realm: u32) -> js.Value fails { js.Throw } {
+    let back = rt.realm
+    let there: Vec<js.Value> = Vec.with_capacity(args.len())
+    for x in args { there.push(into_world(mut rt, x, realm)) }
+    let receiver = into_world(mut rt, this, realm)
+    rt.realm = realm
+    let r = try rt.apply_here(f, receiver, there, target)
+    rt.realm = back
+    match r {
+        .Ok(v) => into_world(mut rt, v, back)
+        .Err(e) => {
+            let v = into_world(mut rt, e.v, back)
+            if e.v.is_object() { remember_thrown(mut rt, Thrown { seen: v, was: e.v, realm }) }
+            fail js.Throw { v }
+        }
+    }
+}
+
+/// The last exception that crossed: whoever reports it should name the original and its world.
+@derive(Copy)
+pub struct Thrown { pub seen: js.Value = js.EMPTY, pub was: js.Value = js.EMPTY, pub realm: u32 = 0 }
+
+priv fn remember_thrown(mut rt: js.Runtime, t: Thrown) {
+    rt.host.dom.thrown = t
+    let pair = rt.new_array([t.seen, t.was])
+    if rt.host.dom.thrown_root is .Some(r) { rt.set_root(r, pair) } else { rt.host.dom.thrown_root = .Some(rt.root(pair)) }
+}
+
+/// Enter the world exception `v` was thrown in, and give the value as it was there. Put the first
+/// answer back into `rt.realm` afterwards.
+priv fn thrown_world(mut rt: js.Runtime, v: js.Value) -> (u32, js.Value) {
+    let back = rt.realm
+    if !rt.worlds || !v.is_object() { return (back, v) }
+    let t = rt.host.dom.thrown
+    if t.seen != v {
+        rt.realm = home_or(rt, v, back)
+        return (back, v)
+    }
+    rt.realm = t.realm
+    (back, t.was)
+}
+
+/// Whether a listener may hear an event that belongs to one world, as errors do.
+priv fn hears(rt: js.Runtime, only: u32, callback: js.Value) -> bool {
+    if only == NO_SLOT || !rt.worlds { return true }
+    let w = if callback.is_empty() { 0 } else { world_index(rt, home_or(rt, callback, 0)) }
+    w == only
+}
+
+/// What promise `p` is settled with, as its world may see it.
+pub fn world_settle(mut rt: js.Runtime, p: js.Value, v: js.Value) -> js.Value {
+    if !v.is_object() { return v }
+    let realm = home_of(rt, p)
+    if realm == NO_REALM { v } else { into_world(mut rt, v, realm) }
+}
+
+/// The realm of `v`, or `other` when it doesn't tell.
+pub fn home_or(rt: js.Runtime, v: js.Value, other: u32) -> u32 {
+    let r = home_of(rt, v)
+    if r == NO_REALM { other } else { r }
+}
+
+/// The world's realm an object belongs to. Classes of a page inherit from its `Object.prototype` in
+/// the end; one that doesn't isn't known.
+priv fn home_of(rt: js.Runtime, v: js.Value) -> u32 {
+    if !v.is_object() { return NO_REALM }
+    match rt.class_of(v) {
+        js.CLASS_HOST | js.CLASS_HOST_EXOTIC => {
+            let w = rt.hidden(v, 0).bits >> WORLD_SHIFT
+            return if w < rt.host.bindings.worlds.len() { rt.host.bindings.worlds[w].realm } else { NO_REALM }
+        }
+        js.CLASS_NATIVE => return (rt.hidden(v, 0).bits >> 40).to_u32()
+        js.CLASS_FUNCTION => return rt.units[rt.funcs[rt.hidden(v, 0).ix()].unit].realm
+        js.CLASS_PROXY => return NO_REALM
+        _ => {}
+    }
+    let at = v.ix()
+    // Longer chains than this are nobody's plain data.
+    for _i in 0..1000 {
+        for w in rt.host.bindings.worlds {
+            let o = w.realm * js.INTRINSICS
+            if rt.intrinsics[o + js.P_OBJECT].ix() == at || rt.intrinsics[o + js.P_GLOBAL].ix() == at { return w.realm }
+        }
+        let up = rt.shapes[rt.shape_of(at)].proto
+        if up == 0 || rt.kind_of(at) == js.CLASS_PROXY { break }
+        at = up
+    }
+    NO_REALM
+}
+
+/// `v` as the world `realm` may see it: itself if it's at home there. Never throws.
+pub fn into_world(mut rt: js.Runtime, v: js.Value, realm: u32) -> js.Value {
+    if !v.is_object() { return v }
+    let home = home_of(rt, v)
+    if home == realm || home == NO_REALM || world_index(rt, realm) == NO_SLOT || world_index(rt, home) == NO_SLOT { return v }
+    let back = rt.realm
+    rt.realm = realm
+    let seen: Map<u32, js.Value> = Map.new()
+    let made = cross(mut rt, v, realm, mut seen, 0)
+    rt.realm = back
+    made
+}
+
+priv fn cross(mut rt: js.Runtime, v: js.Value, realm: u32, mut seen: Map<u32, js.Value>, depth: u32) -> js.Value {
+    if !v.is_object() { return v }
+    let home = home_of(rt, v)
+    if home == realm || home == NO_REALM { return v }
+    if seen.lookup(v.ix()) is .Some(done) { return done }
+    if depth >= MAX_CROSSING || seen.len() >= 100_000 { return js.NULL }
+    match rt.class_of(v) {
+        js.CLASS_HOST | js.CLASS_HOST_EXOTIC => {
+            let r = unwrap(rt, v)
+            if r.cls != 0 && IFACES[r.cls].store == 0 && IFACES[r.cls].flags & NODE == 0 { return win_object(mut rt, r.cls) }
+            return wrap(mut rt, r)
+        }
+        js.CLASS_GLOBAL => return rt.global()
+        js.CLASS_PROMISE => {
+            let p = rt.new_promise()
+            seen.insert(v.ix(), p)
+            let m = world_module(mut rt)
+            let yes = rt.new_native_with(m, 0, "", 1, [p])
+            let no = rt.new_native_with(m, 1, "", 1, [p])
+            let _ = rt.then(v, yes, no)
+            return p
+        }
+        js.CLASS_ARRAY | js.CLASS_OBJECT => {
+            let list = rt.class_of(v) == js.CLASS_ARRAY
+            let out = if list { rt.new_array([]) } else { rt.new_object() }
+            seen.insert(v.ix(), out)
+            let keys = rt.own_keys(v.ix()) catch { js.Throw { .. } => return js.NULL }
+            for k in keys {
+                if k.is_symbol() { continue }
+                let d = rt.get_own(v.ix(), k) catch { js.Throw { .. } => .None }
+                let .Some(x) = d else { continue }
+                // Running a getter of the other world here would let it in.
+                if x.is_accessor() || x.flags & js.ENUMERABLE == 0 { continue }
+                let y = cross(mut rt, x.value, realm, mut seen, depth + 1)
+                rt.define(out, k, y)
+            }
+            return out
+        }
+        _ => {}
+    }
+    if rt.is_callable(v) { return js.NULL }
+    let copy = clone_part(mut rt, v, mut seen, depth) catch { js.Throw { .. } => js.NULL }
+    copy
+}
+
+priv fn world_module(mut rt: js.Runtime) -> u32 {
+    if rt.host.dom.crossing == 0 { rt.host.dom.crossing = rt.add_mod(js.NativeMod { f: world_native }) }
+    rt.host.dom.crossing
+}
+
+/// The two ends of a promise that was translated: settle the copy.
+priv fn world_native(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base, argc }
+    let p = rt.hidden(rt.callee(a), 2)
+    let v = rt.arg(a, 0)
+    if id == 0 { rt.resolve(p, v) } else { rt.reject(p, v) }
+    rt.ret = js.UNDEFINED
+    true
+}
+
+/// The object `o` of an arena slot, or its counterpart in the world that runs.
+pub fn seen_by_world(mut rt: js.Runtime, o: u32) -> js.Value {
+    sync_world(mut rt)
+    let first = js.Value.object(o)
+    let bits = rt.hidden(first, 0).bits
+    let world = rt.host.bindings.world
+    let of = (bits >> WORLD_SHIFT).to_u32()
+    if of == world { return first }
+    let twin = web.bind.memo_of(rt, first, TWIN | world)
+    if !twin.is_empty() { return twin }
+    let made = js.Value.object(web.bind.new_wrapper(mut rt, (bits >> 32).to_u16() & CLASS_MASK, bits.to_u32()))
+    web.bind.put_memo(mut rt, first, TWIN | world, made)
+    web.bind.put_memo(mut rt, made, TWIN | of, first)
+    made
+}

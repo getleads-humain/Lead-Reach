@@ -1,0 +1,472 @@
+namespace js
+
+priv fn verify_script(src: str, expected: str) fails { std.sys.IoError } {
+    verify_script_with_deadline(src, expected, 2_000_000_000)?
+}
+
+priv fn verify_script_with_deadline(src: str, expected: str, deadline_ns: u64) fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns() + deadline_ns)
+    let actual = try { let v = rt.eval_script(src, "test.js")?; rt.to_text(v)? } catch {
+        Throw { v } => rt.format_uncaught(v)
+    }
+    assert actual == expected
+}
+
+test "script arithmetic and assignment order" {
+    verify_script("let i = 3; i++ + i * 2", "11")?
+    verify_script("var a = 1; if (a) {a += 2; a} else 7", "3")?
+    verify_script("1n + 0xffn", "256")?
+}
+
+test "closures, hoisting and register calls" {
+    verify_script("let f = make(10); function make(n){return x => n += x} f(1) + f(3)", "25")?
+    verify_script("function fib(n){return n<2?n:fib(n-1)+fib(n-2)} fib(12)", "144")?
+}
+
+test "objects, methods, constructors and arrays" {
+    verify_script("let a=[1,,3]; let o={x:2, f(n){return this.x+n}}; o.f(a[2]) + a.length", "8")?
+    verify_script("function C(x){this.x=x} C.prototype.y=4; let c=new C(3); c.x+c.y", "7")?
+    verify_script("let a={x:1,get twice(){return this.x*2}}; a.twice", "2")?
+}
+
+test "errors unwind across calls" {
+    verify_script("let msg; try { f() } catch(e) { msg=e.message } function f(){throw new Error('oops')} msg", "oops")?
+    verify_script("try { let x = x; } catch (e) { e.name }", "ReferenceError")?
+    verify_script("try {throw 42} catch(x){x+1} finally {7}", "43")?
+}
+
+test "object patterns collect excluded keys only for rest" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.eval_script("""
+        function plain({a,b}) { return a+b }
+        function rest({a,b,...r}) { return a+b+r.c }
+        let source={a:5,b:7,c:18};
+        plain(source)+rest(source)
+        """, "patterns")? == Value.int(42)
+    for i in 1u32..3 {
+        let f = rt.funcs[i]
+        let pc = f.start
+        let arrays: u32 = 0
+        let appends: u32 = 0
+        while pc < f.end {
+            let ins = rt.code[pc]
+            if ins & 127 == ARRAY { arrays += 1 }
+            if ins & 127 == APPEND { appends += 1 }
+            pc += if ins & 128 == 0 { 1 } else { 4 }
+        }
+        assert arrays == i - 1
+        assert appends == 2 * (i - 1)
+    }
+}
+
+test "object patterns preserve key conversion, defaults, holes and nested rest" {
+    verify_script("""
+        let log='', key={toString(){log+='k'; return 'a'}};
+        let obj=new Proxy(Object.create({b:7}), {
+            get(t,k){log+=k;return t[k]},
+            ownKeys(){throw 1}
+        });
+        let {[key]:x=(log+='d',2),b}=obj;
+        let y;
+        ({[key]:y=3}=obj);
+        try { let {}=null } catch(e) { if(e instanceof TypeError) log+='n' }
+        try { let [{[key]:z}]=[,] } catch(e) { if(e instanceof TypeError) log+='h' }
+        let s=Symbol(), {inner:{[s]:v,...r},p}={inner:{[s]:4,q:6},p:8};
+        let {inner:{u},...tail}={inner:{u:5},w:9};
+        [log,x,b,y,v,r.q,s in r,p,u,Object.keys(tail),tail.w].join('|')
+        """, "kadbkanh|2|7|3|4|6|false|8|5|w|9")?
+}
+
+test "loops, spread, destructuring and templates" {
+    verify_script("let sum=0; for(let i=0;i<10;i++){ if(i===2) continue; sum+=i } sum", "43")?
+    verify_script("let xs=[1,2,3]; let s=0; for(const x of xs){s+=x} s", "6")?
+    verify_script("let [a,b=3,...xs]=[1,,4,5]; let {q}={q:2}; a+b+q+xs[0]", "10")?
+    verify_script("let a=[1,...[2,3]]; let f=(...xs)=>xs[2]; `x=$${f(...a)}`", "x=3")?
+}
+
+test "a deadline stops inside a dense prefix" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let input = rt.eval_script("Array(300000).fill(1)", "setup")?
+    let it = rt.iterate(input)?
+    let out = rt.new_array([])
+    let live = rt.root(it.object)
+    defer rt.unroot(live)
+    let target = rt.root(out)
+    defer rt.unroot(target)
+    rt.set_deadline(std.perf.now_ns() - 1)
+    // Reserve 255 iterations before the next mandatory clock read.
+    rt.fuel = 1024
+    rt.unweighed = 0
+    let result = try append_rest(mut rt, out, it)
+    assert result.is_err() && rt.terminated
+    assert rt.array_len(out.ix()) == 255
+}
+
+test "heap pressure stops inside a dense prefix" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let input = rt.eval_script("Array(300000).fill(1)", "setup")?
+    let it = rt.iterate(input)?
+    let out = rt.new_array([])
+    let live = rt.root(it.object)
+    defer rt.unroot(live)
+    let target = rt.root(out)
+    defer rt.unroot(target)
+    rt.set_heap_limit(rt.live_bytes + rt.debt + 65536)
+    let result = try append_rest(mut rt, out, it)
+    assert result.is_err() && rt.terminated
+    assert rt.array_len(out.ix()) > 0 && rt.array_len(out.ix()) < rt.array_len(input.ix())
+}
+
+test "global lexical survives GC, deadline is uncatchable" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("let f=(()=>{let a=1;return ()=>++a})();", "first")?
+    rt.collect()
+    assert rt.eval_script("f()", "second")? == Value.int(2)
+    rt.set_deadline(std.perf.now_ns() + 10000000)
+    assert (try rt.eval_script("try {while(true){}} catch(e){42}", "last")).is_err()
+    assert rt.terminated
+}
+
+test "the time limit holds however fast a script allocates" {
+    // Weighing the process starts the count of polls again: a clock read only every so many polls must not wait for that.
+    for source in ["for(;;){let a=new Array(3000000).fill(1);a.map(x=>x)}", "for(;;){'x'.repeat(9000000).indexOf('y')}", "for(;;)[3,1,2].map(x=>x+1).sort()"] {
+        let rt = Runtime.new()?
+        defer rt.close()
+        let start = std.perf.now_ns()
+        rt.set_deadline(start + 100000000)
+        assert (try rt.eval_script("try{$source}catch(e){1}", "busy")).is_err()
+        assert rt.terminated
+        assert std.perf.now_ns() - start < 5000000000
+    }
+}
+
+test "core intrinsics and direct eval" {
+    verify_script("let p={x:1}, o=Object.create(p); Object.defineProperty(o,'y',{value:2}); o.x + o.y", "3")?
+    verify_script("let o={a:1}; Object.freeze(o); o.a=2; Object.isFrozen(o) && o.a===1", "true")?
+    verify_script("function f(x,y){return this.n+x+y} f.bind({n:1},2)(3)", "6")?
+    verify_script("function f(x){return eval('x += 2; x')} f(3)", "5")?
+    verify_script("Function('a','return a * 2')(11)", "22")?
+}
+
+test "array callbacks, mutation and stable sort" {
+    verify_script("[3,1,2].sort((a,b)=>a-b).map(x=>2*x).join('-')", "2-4-6")?
+    verify_script("let a=[1,2,3]; a.splice(1,1,4,5); a.slice(1).reduce((x,y)=>x+y,0)", "12")?
+    verify_script("let a=[]; a.push(a); a.join('')", "")?
+    verify_script("[1,2,3].filter(x=>x!==2).concat([4,5]).reverse().join('')", "5431")?
+    verify_script("Array.from('abc').length", "3")?
+    verify_script("/abc/.test('abc')", "true")?
+}
+
+test "switch tests stop after the match and finally runs on nonlocal exits" {
+    verify_script("let i=0; switch(2){case ++i: 0; break; default: 42; break; case ++i: 4;case ++i: i}", "2")?
+    verify_script("let s=0; outer:for(let i=0;i<5;i++){try{if(i>2) break outer;continue}finally{s++}} s", "4")?
+    verify_script("function f(){try{return 1}finally{return 2}} f()", "2")?
+    verify_script("let i=0;function f(){try{try{return 42}finally{i++}}finally{i++}} f()+i", "44")?
+}
+
+test "class methods, private fields, super and derived constructors" {
+    verify_script("class C{#x=3; inc(){return ++this.#x}} let c=new C; c.inc()+c.inc()", "9")?
+    verify_script("class A{constructor(n){this.x=n} f(){return this.x}} class B extends A{constructor(){super(2)} f(){return super.f()+1}} new B().f()", "3")?
+    verify_script("class A { static x=7; static { this.x++ } get name(){return 'A'} } new A().name+A.x", "A8")?
+}
+
+test "tagged templates cache frozen raw and cooked arrays by site" {
+    verify_script("let o={x:2,tag(t,n){return this.x+n+t[1]}};o.tag`a$${3}b`", "5b")?
+    verify_script("function f(){return (x=>x)`a\\n`} let a=f(); f()===a && a.raw[0].length===3 && Object.isFrozen(a.raw) && Object.isFrozen(a)", "true")?
+    verify_script("(x=>x[0]===undefined)`\\u{Z}`", "true")?
+}
+
+test "inferred names and unreferenced private declarations" {
+    verify_script("let [a=()=>1, b=class {}, c=(function(){})]=[];a.name+b.name+c.name", "abc")?
+    verify_script("let o={get x(){}, [Symbol('y')]:()=>0}; Object.getOwnPropertyDescriptor(o,'x').get.name+o[Object.getOwnPropertySymbols(o)[0]].name", "get x[y]")?
+    verify_script("class Unused{#x=1} Object.keys(new Unused()).length", "0")?
+}
+
+test "mapped arguments, duplicate names, detached slots and restricted callee" {
+    verify_script("function f(x){x++;arguments[0]+=2;return x} f(4)", "7")?
+    verify_script("function f(x,x){x=5;return arguments[0]+arguments[1]} f(1,2)", "6")?
+    verify_script("function f(x){x=4;Object.defineProperty(arguments,'0',{writable:false});x=7;return arguments[0]} f(2)", "4")?
+    verify_script("function f(x){'use strict';x=4;return arguments[0]} f(2)", "2")?
+    verify_script("function f(x=3){return arguments.callee} try {f()} catch(e){e.name}", "TypeError")?
+    verify_script("function f(x){return [arguments,a=>x=a]} let [args,set]=f(1); set(5); args[0]", "5")?
+    verify_script("try {let {}=null} catch(e){e.name}", "TypeError")?
+}
+
+test "uncaught errors use script source positions" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let value = rt.eval_script("let i = 3;\n  nope()", "location.js") catch { Throw { v } => v }
+    assert rt.format_uncaught(value).contains("location.js:2:3")
+}
+
+test "reference base survives side effects and property keys convert once" {
+    verify_script("let i=0,k={toString(){++i;return 'x'}},o={x:2}; o[k]*=2; i+o.x", "5")?
+    verify_script("let x=0, o={get x(){delete this.x; return 2}}; with(o){x+=1} o.x+x", "3")?
+    verify_script("let o={x:3,f(){return this.x}};with(o){f()}", "3")?
+    verify_script("try {null[{toString(){throw 1}}] *= 2} catch(e){e.name}", "TypeError")?
+    verify_script("function f(x){return delete arguments} f(1)", "false")?
+}
+
+test "direct and indirect eval isolate lexical declarations, preserve variable scopes" {
+    verify_script("function f(){eval('var x=3;let y=2'); return x+typeof y} f()", "3undefined")?
+    verify_script("function f(a=eval('var arguments')){}try{f()}catch(e){e.name}", "SyntaxError")?
+    verify_script("let x=1;function f(){let x=3;return (0,eval)('x')} f()", "1")?
+    verify_script("let x=3; function f(){x *= (eval('var x=2'),4);return x} f()+x", "14")?
+    verify_script("function C(){this.ok=eval('new.target')===C} new C().ok", "true")?
+    verify_script("class A{#x=5; f(){return eval('this.#x')}} new A().f()", "5")?
+}
+
+test "private members are instance brands, not inherited or affected by freeze" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("class A{#n=1;#m(){return ++this.#n} f(){return this.#m()} static has(o){return #m in o}} let a=Object.freeze(new A())", "a")?
+    rt.collect()
+    assert rt.eval_script("a.f()", "b")? == Value.int(2)
+    assert rt.eval_script("A.has(Object.create(a))", "c")? == FALSE
+    verify_script("class A{#f(){} set(){this.#f = 2}}try{new A().set()}catch(e){e.name}", "TypeError")?
+    verify_script("class A{set #n(v){} read(){return this.#n}}try{new A().read()}catch(e){e.name}", "TypeError")?
+    verify_script("class A{static #n=()=>1;static f(){return A.#n.name}} A.f()", "#n")?
+}
+
+test "left ToNumeric happens before coercing the right operand" {
+    verify_script("let i=0;try{Symbol() * {valueOf(){i++;return 1}}}catch(e){} i", "0")?
+}
+
+test "private slots disappear before swept cell reuse" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("class X {#a=42} new X(); 0", "slots")?
+    assert rt.private_slots.len() == 1
+    rt.collect()
+    assert rt.private_slots.is_empty()
+}
+
+test "static private method brand is on the constructor itself" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let cls = rt.eval_script("class A {static #f(){return 2} static test(){return #f in this}} A", "brand.js")?
+    rt.collect()
+    assert rt.private_slots.contains(cls.ix())
+    assert rt.eval_script("A.test()", "test.js")? == TRUE
+}
+
+test "strict write to a vanished with binding fails" {
+    verify_script("let o={get x(){delete this.x; return 2}};with(o){try{(function(){'use strict';x+=1})()}catch(e){e.name}}", "ReferenceError")?
+}
+
+test "IteratorClose preserves throws, crosses returns and evaluates references first" {
+    verify_script("let i=0; function* g(){try{yield 1}finally{i++}} function f(){for(let x of g())return x} f()+i", "2")?
+    verify_script("let i=0;function* g(){i++;yield 2}function fail(){throw 1}try{[{}[fail()]]=g()}catch(e){}i", "0")?
+    verify_script("let it={[Symbol.iterator](){return this},next(){return {value:1}},return(){throw 7}}; try{for(let i of it){throw 3}}catch(e){e}", "3")?
+    verify_script("let n=0; let it={[Symbol.iterator](){return this},next(){return {get value(){n++}}}};let [,]=it;n", "0")?
+    verify_script("let i=0; function* g(){try{yield 1;yield 2}finally{i++}} for(const x of g()){continue} i", "1")?
+}
+
+test "reference evaluation order, super and optional receivers" {
+    verify_script("let o={x:1,f(){return this.x}}; (o?.f)()", "1")?
+    verify_script("let n=0,s={get x(){n=n*10+2}},t={}; ({x:t[(n=1)]}=s); n", "12")?
+    verify_script("let o={__proto__:{x:1},f(){return ++super[k]}},k={toString(){Object.setPrototypeOf(o,{x:9});return 'x'}};o.f()", "2")?
+    verify_script("let o={f(){delete super.x}};try{o.f()}catch(e){e.name}", "ReferenceError")?
+    verify_script("class A{}class B extends A{constructor(){(()=>super())()}} new B instanceof A", "true")?
+    verify_script("class C extends Function{}new C instanceof C", "true")?
+    verify_script("try{1n**(-1n)}catch(e){e.name}", "RangeError")?
+}
+
+test "loop label sets, finally and with completion, direct spread eval" {
+    verify_script("let n=0;a:b:for(let i=0;i<3;i++){n++;continue a}n", "3")?
+    verify_script("do { try { 39 } finally { break } } while(false)", "undefined")?
+    verify_script("1; with({}) {}", "undefined")?
+    verify_script("function f(){let x=2;eval(...['x=3']);return x} f()", "3")?
+    verify_script("let o={x:1};with(o){var x=delete o.x}o.x", "true")?
+}
+
+test "realm intrinsics and globals follow calls, returns and catches" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let g = rt.create_realm()?
+    rt.define_global("other", g)
+    let v = rt.eval_script("let f=other.eval('var x=2; ()=>[x]'); f() instanceof other.Array && !(f() instanceof Array) && typeof x==='undefined'", "realms")?
+    assert v == TRUE
+    rt.collect()
+    assert rt.eval_script("try {other.eval('throw new TypeError()')}catch(e){e instanceof other.TypeError && !(e instanceof TypeError)}", "catch")? == TRUE
+    assert rt.realm == 0
+}
+
+test "conflicting declarations do not leak earlier script bindings" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("let taken=1", "first")?
+    assert (try rt.eval_script("var leak; var taken;", "bad")).is_err()
+    assert !rt.has(rt.global(), rt.key("leak"))?
+    assert (try rt.eval_script("let x;let undefined;", "bad")).is_err()
+    assert rt.eval_script("let x=2;x", "third")? == Value.int(2)
+}
+
+test "for-in rechecks deleted entries without using Array.prototype iterator" {
+    verify_script("let o={a:1,b:2,c:3},s='';Array.prototype[Symbol.iterator]=null; for(let k in o){delete o.b;s+=k}s", "ac")?
+    verify_script("let name;var C=class{static x=(name=this.name)};name", "C")?
+    verify_script("class A{}class B extends A{constructor(){super();this.again=()=>super()}}try{new B().again()}catch(e){e.name}", "ReferenceError")?
+    verify_script("Object.defineProperty(this,'x',{configurable:true,get(){delete this.x;return 3}});try{(function(){'use strict';x++})()}catch(e){e.name}", "ReferenceError")?
+}
+
+test "resource failures unwind all frames; only running out of stack can be caught" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.max_stack = 1024
+    // As in browsers: pages probe for it, and one that recurses too deep goes on with its other scripts.
+    assert rt.eval_script("function dive(){return dive()} try{dive()}catch(e){0}", "deep")? == Value.int(0)
+    let result = rt.eval_script("dive()", "deep") catch { Throw { v } => v }
+    assert !rt.terminated
+    assert rt.format_uncaught(result).starts_with("RangeError:")
+    assert rt.frames.is_empty() && rt.handlers.is_empty() && rt.top == 0
+    assert rt.eval_script("2+2", "fresh")? == Value.int(4)
+    rt.collect()
+    rt.set_heap_limit(rt.live_bytes + 100000)
+    // Retain results explicitly. A primitive eval need not allocate a script.
+    assert (try rt.eval_script("let live=[];try {while(true)live.push(eval('1'))}catch(e){42}", "heap")).is_err()
+    assert rt.terminated
+}
+
+test "metadata stays charged across collections and ropes cannot bypass the heap limit" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.collect()
+    let before = rt.metadata_bytes
+    let _ = rt.eval_script("let p=()=>42;p()", "metadata")?
+    rt.collect()
+    assert rt.live_bytes >= rt.metadata_bytes && rt.metadata_bytes > before
+    rt.set_heap_limit(rt.live_bytes + 1048576)
+    assert (try rt.eval_script("let s='ab';for(let i=0;i<24;i++)s=s+s", "rope")).is_err()
+    assert rt.terminated
+}
+
+test "empty eval leaves no compilation unit behind" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let v = rt.eval_script("for(let i=0;i<100;i++)eval('//'+i)", "comments")?
+    assert v.is_undefined()
+    assert rt.units.len() == 1
+}
+
+test "sloppy block var keeps its function independently of the block binding" {
+    verify_script("{ function foo(){foo=2;return 5} } foo()+foo()", "10")?
+    verify_script("eval('{function f(){f=2;return 5}}f()+f()')", "10")?
+    verify_script("let i=0;for(var k=++i in {}){} i", "1")?
+    verify_script("try{throw 0}catch(e){eval('var e=3');e}", "3")?
+}
+
+test "HTMLDDA is falsy but not nullish and remains callable" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let o = rt.new_object_with(rt.proto(P_OBJECT), CLASS_HOST_ALL, 2)
+    rt.set_hidden(o, 0, Value.raw(0))
+    rt.define_global("all", o)
+    assert rt.eval_script("!all && all==null && all!==undefined && typeof all==='undefined' && all()===null && (all??3)===all", "dda")? == TRUE
+}
+
+test "sloppy block aliases implicit arguments but not a formal parameter" {
+    verify_script("function f(){let before=typeof arguments;{function arguments(){}}return before+typeof arguments}f()", "objectfunction")?
+    verify_script("function f(arguments){{function arguments(){}}return arguments}f(23)", "23")?
+    verify_script("function f(){let get=()=>arguments;{function arguments(){return 2}}return get()()} f()", "2")?
+}
+
+test "literal eval does not retain bytecode or share regexp state" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let n = rt.units.len()
+    assert rt.eval_script("eval('/x/g')!==eval('/x/g') && eval('/a/i').test('A')", "literal")? == TRUE
+    assert rt.units.len() == n+1
+}
+
+test "direct eval preserves lone surrogates in regexp source" {
+    verify_script("let s=String.fromCharCode(55296);eval('/'+s+'/').source===s", "true")?
+}
+
+/// Checked against Node 24.
+test "this, new.target and super in arrow functions and evals inside a direct eval" {
+    verify_script("var out=[];\nclass E{#x=7; m(){return eval('(()=>this)()')===this} n(){return eval('this')===this} o(){return eval('(()=>eval(\"this\"))()')===this} p(){let f=()=>eval('(()=>this)()');return f()===this}}\nvar e=new E();for(let k of ['m','n','o','p'])out.push(e[k]());\nfunction F(){return eval('(()=>this)()')} out.push(F.call(e)===e, new F()!==globalThis);\nclass G extends E{constructor(){super();this.v=eval('(()=>this)()')===this}} out.push(new G().v);\nfunction H(){return eval('(()=>new.target)()')} out.push(new H() instanceof H, H()===undefined);\nfunction I(){return eval('\"use strict\";(()=>this)()')} out.push(I.call(5)===5);\nout.join()", "true,true,true,true,true,true,true,false,true,false")?
+    verify_script("var out=[];function F(){var a=()=>this;return eval('(()=>this)()')===this} out.push(F.call(e={}),new F()!==0);\nclass G{f=eval('(()=>this)()')===this; static s=eval('(()=>this)()')===G; m(){return (()=>eval('(()=>this)()')===this)()}} out.push(new G().f,G.s,new G().m());\nvar e; out.push(eval('(()=>this)()')===this,(0,eval)('(()=>this)()')===this);\nclass H extends G{constructor(){try{eval('(()=>this)()');out.push('no')}catch(x){out.push(x.name)} super();out.push(eval('(()=>this)()')===this)}} new H();\nfunction N(){return eval('(()=>new.target)()')===N} out.push(new N().constructor===N);\nfunction* Q(){yield eval('(()=>()=>this)()()')} out.push(Q.call(e).next().value===e);\nfunction P(a=eval('(()=>this)()')){return a} out.push(P.call(e)===e);\nout.push(eval('(()=>eval(\"(()=>this)()\"))()')===this);\nvar O={m(){return eval('(()=>super.toString)()')===Object.prototype.toString}}; out.push(O.m());\nout.join()", "true,true,true,true,true,true,true,ReferenceError,true,true,true,true,true,true")?
+    verify_script("class P{constructor(){this.a=1}} class Q extends P{constructor(){eval('(()=>super())()'); this.b=eval('this.a+1')} m(){return eval('eval(\"super.toString===Object.prototype.toString\")')}} function R(){return eval('eval(\"new.target\")')===R} var q=new Q(); [q.a,q.b,q.m(),new R()!==null,function(){return eval('var w=()=>this;w')()}.call(q)===q].join()", "1,2,true,true,true")?
+}
+
+test "the source text of a class without a constructor" {
+    verify_script("class A{x=1} class B extends A{} var C=class{},D=eval('(class { static z = 1 })'); var out=[A,B,C,D,new Proxy(B,{})].map(String); out.push(A.bind().toString()); out.join('|')", "class A{x=1}|class B extends A{}|class{}|class { static z = 1 }|function () { [native code] }|function () { [native code] }")?
+}
+
+test "an object keyed by powers of two keeps no list up to the largest" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // What TypeScript makes of an enum of flags.
+    let flags = rt.eval_script("var F = {}; for (let i = 0; i < 28; i++) F[F['f' + i] = 1 << i] = 'f' + i; F", "test.js")?
+    assert rt.list_cap(rt.elems(flags.ix())) <= 2048
+    let seen = rt.eval_script("[Object.keys(F).length, Object.keys(F).slice(9, 13), Object.keys(F)[28], F[1], F[1024], F[2048], F[134217728], F.f27, F[3], 4096 in F, 4097 in F, delete F[4096], F[4096]].join()", "test.js")?
+    assert rt.to_text(seen)? == "56,512,1024,2048,4096,f0,f0,f10,f11,f27,134217728,,true,false,true,"
+    // Keys without large gaps still share one, in whatever steps they come.
+    let near = rt.eval_script("var N = {}; for (let i = 0; i < 5000; i++) N[i * 3] = i; N", "test.js")?
+    assert rt.list_cap(rt.elems(near.ix())) >= 14998
+}
+
+test "direct eval of immediate primitives does not retain code" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let units = rt.units.len()
+    let funcs = rt.funcs.len()
+    let v = rt.eval_script("let sum=0;for(let i=0;i<128;i++)sum+=eval('1');sum", "direct")?
+    assert v == Value.int(128)
+    assert rt.units.len() == units + 1
+    assert rt.funcs.len() == funcs + 1
+    let mixed = rt.eval_script("[eval('\"hi\"'),eval('true'),eval('false'),eval('null')===null].join()", "mixed")?
+    assert rt.to_utf8(mixed) == "hi,true,false,true"
+    assert rt.units.len() == units + 2
+}
+
+test "direct eval of immediate primitives keeps observable scripts" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let units = rt.units.len()
+    rt.host.view.debug_evals = true
+    assert rt.eval_script("eval('1')", "debug")? == Value.int(1)
+    rt.host.view.debug_evals = false
+    rt.host.tools.recording_coverage = true
+    assert rt.eval_script("eval('2')", "coverage")? == Value.int(2)
+    rt.host.tools.recording_coverage = false
+    assert rt.eval_script("eval('3//# sourceURL=visible.js')", "source")? == Value.int(3)
+    assert rt.eval_script("(0,eval)('4')", "indirect")? == Value.int(4)
+    assert rt.units.len() == units + 8
+    assert (try rt.eval_script("eval('let =')", "syntax")).is_err()
+    assert rt.eval_script("function local(x){'use strict';return eval('()=>x')}local(7)()", "capture")? == Value.int(7)
+    assert rt.eval_script("1/eval('-0')===-Infinity", "negative-zero")? == TRUE
+}
+
+test "direct eval counts the parsed source even for a small primitive result" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let env = rt.realms[rt.realm].lexical
+    let receiver = rt.global()
+    let padding = std.text.repeat(" ", 262144)
+    let source = "1$padding"
+    assert source.len() == 262145
+    // Supply the bytes to the direct eval parser, not to an enclosing script
+    // whose own compilation could exhaust the budget before reaching eval.
+    rt.set_heap_limit(rt.live_bytes + rt.debt + 65536)
+    assert evaluate_string(mut rt, "1", env, receiver, js.parse.Options { direct:true })? == Value.int(1)
+    let result = try evaluate_string(mut rt, source, env, receiver, js.parse.Options { direct:true })
+    assert result.is_err() && rt.terminated
+}
+
+test "a small unnamed primitive keeps its separate source and result budgets" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let padding = std.text.repeat("x", 8192)
+    let source = "1/*$padding*/"
+    rt.set_heap_limit(rt.live_bytes + rt.debt + 1024)
+    assert source.len() > 8192 && source.len() < rt.heap_limit
+    assert rt.eval_script(source, "")? == Value.int(1)
+    assert !rt.terminated
+}

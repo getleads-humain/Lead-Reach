@@ -1,0 +1,304 @@
+/// AV1 5.5 and 5.9. Bit positions are relative to the start of the item.
+/// No speculative read past the OBU. Header fields never drive an unbounded loop.
+namespace avif
+
+priv struct Bits { b:Vec<u8>, at:u64 = 0, end:u64 = 0, bad:bool = false }
+priv fn get(mut r:Bits,n:u64) -> u64 {
+    if n > r.end-r.at { r.bad = true; return 0 }
+    let v:u64 = 0
+    for j in 0..n {
+        v = (v<<1) | ((r.b[r.at>>3].to_u64() >> (7-(r.at&7)))&1)
+        r.at += 1
+    }
+    v
+}
+priv fn flag(mut r:Bits) -> bool { get(mut r,1)==1 }
+priv fn signed(mut r:Bits,n:u64) -> i32 {
+    let v = get(mut r,n).to_i32()
+    if v >= (1 << (n-1).to_i32()) { v-(1<<n.to_i32()) } else { v }
+}
+@inline
+priv fn lg(n:u64) -> u64 { 63-(n|1).leading_zeros() }
+priv fn ceil_log(n:u64) -> u64 { if n <= 1 { 0 } else { lg(n-1)+1 } }
+priv fn bit(b:bool) -> u64 { if b { 1 } else { 0 } }
+priv fn ns(mut r:Bits,n:u64) -> u64 {
+    let w = lg(n)
+    let m = (2u64<<w)-n
+    let v = get(mut r,w)
+    if v<m { v } else { 2*v-m+get(mut r,1) }
+}
+priv struct Seq {
+    reduced:bool = false, wb:u64 = 0,hb:u64 = 0,w:u64 = 0,h:u64 = 0
+    id:u64 = 0,sb:u64 = 64, filter:bool = false, edge:bool = false
+    screen:u64 = 2, integer:u64 = 2, order:u64 = 0
+    superres:bool = false,cdef:bool = false,restore:bool = false,grain:bool = false
+    depth:u64 = 8,planes:u64 = 3,sx:u64 = 1,sy:u64 = 1,separate:bool = false
+    color:Colour = Colour {}
+    presentation:u64 = 0, removal:u64 = 0, ops:Vec<u64> = []
+}
+priv fn sequence(mut r:Bits) -> Seq fails { Bad } {
+    let p = get(mut r,3)
+    let still = flag(mut r)
+    let s = Seq { reduced:flag(mut r) }
+    if p > 2 || (s.reduced && !still) { fail .Invalid }
+    if s.reduced { let _ = get(mut r,5) }
+    else {
+        let timing_bits:u64 = 0
+        if flag(mut r) {
+            let _ = get(mut r,64)
+            let equal = flag(mut r)
+            if equal {
+                let i:u64 = 0
+                while !flag(mut r) { i += 1; if i > 31 { fail .Invalid } }
+                let _ = get(mut r,i)
+            }
+            if flag(mut r) {
+                timing_bits = 1+get(mut r,5)
+                let _ = get(mut r,32)
+                s.removal = 1+get(mut r,5)
+                let pts = 1+get(mut r,5)
+                if !equal { s.presentation = pts }
+            }
+        }
+        let delay = flag(mut r)
+        let n = get(mut r,5)+1
+        for i in 0..n {
+            let idc = get(mut r,12)
+            if get(mut r,5)>7 { let _ = flag(mut r) }
+            if timing_bits!=0 && flag(mut r) {
+                s.ops.push(idc)
+                let _ = get(mut r,timing_bits*2)
+                let _ = flag(mut r)
+            }
+            if delay && flag(mut r) { let _ = get(mut r,4) }
+        }
+    }
+    s.wb = get(mut r,4)+1
+    s.hb = get(mut r,4)+1
+    s.w = get(mut r,s.wb)+1
+    s.h = get(mut r,s.hb)+1
+    if !s.reduced && flag(mut r) { s.id = get(mut r,4)+get(mut r,3)+3 }
+    if flag(mut r) { s.sb = 128 }
+    s.filter = flag(mut r)
+    s.edge = flag(mut r)
+    if !s.reduced {
+        let _ = get(mut r,4)
+        let order = flag(mut r)
+        if order { let _ = get(mut r,2) }
+        if !flag(mut r) { s.screen = get(mut r,1) }
+        if s.screen > 0 && !flag(mut r) { s.integer = get(mut r,1) }
+        if order { s.order = get(mut r,3)+1 }
+    }
+    s.superres = flag(mut r)
+    s.cdef = flag(mut r)
+    s.restore = flag(mut r)
+    if flag(mut r) { s.depth = if p==2 && flag(mut r) { 12 } else { 10 } }
+    if p != 1 && flag(mut r) { s.planes = 1 }
+    if flag(mut r) {
+        s.color.prim = get(mut r,8)
+        s.color.transfer = get(mut r,8)
+        s.color.matrix = get(mut r,8)
+    }
+    if s.planes == 1 { s.color.full = flag(mut r) }
+    else {
+        if s.color.prim == 1 && s.color.transfer == 13 && s.color.matrix == 0 {
+            s.color.full = true
+            s.sx = 0
+            s.sy = 0
+        } else {
+            s.color.full = flag(mut r)
+            if p == 1 { s.sx = 0; s.sy = 0 }
+            if p == 2 {
+                if s.depth == 12 { s.sx = get(mut r,1) }
+                s.sy = bit(s.depth == 12 && s.sx == 1 && flag(mut r))
+            }
+            if s.sx+s.sy == 2 { let _ = get(mut r,2) }
+        }
+        s.separate = flag(mut r)
+    }
+    s.grain = flag(mut r)
+    if r.bad || !flag(mut r) { fail .Invalid }
+    s
+}
+
+priv struct Frame {
+    w:u64,h:u64,up:u64,denom:u64 = 8
+    screen:bool = false,bc:bool = false,update:bool = true
+    xs:Vec<u64> = [],ys:Vec<u64> = [],tile_bits:u64 = 0,size_bytes:u64 = 0
+    q:u64 = 0,dc:[i32;3] = [0;3],ac:[i32;3] = [0;3],qm:[u64;3] = [15;3]
+    seg:bool = false,features:[i32;64] = [0;64],last:u64 = 0,pre:bool = false
+    loss:[bool;8] = [false;8],delta:u64 = 0,delta_lf:u64 = 0,multi:bool = false
+    level:[i32;4] = [0;4],sharp:u64 = 0,ref_delta:i32 = 0
+    c_bits:u64 = 0,damp:u64 = 0,strength:[u64;16] = [0;16]
+    lr:[u64;3] = [0;3],unit:[u64;3] = [0;3]
+    select_tx:bool = false,reduced:bool = false
+    grain:Grain = Grain {}
+}
+priv fn tiles(mut r:Bits,s:Seq,mut f:Frame) fails { Bad } {
+    let nx = (f.w+s.sb-1)/s.sb
+    let ny = (f.h+s.sb-1)/s.sb
+    let mw = 4096/s.sb
+    let ma = mw*(2304/s.sb)
+    let a = ceil_log((nx+mw-1)/mw)
+    let minbits = std.num.max(a,ceil_log((nx*ny+ma-1)/ma))
+    let uniform = flag(mut r)
+    let widest:u64 = 1
+    for dir in 0u64..2 {
+        let len = if dir == 0 { nx } else { ny }
+        let size:u64 = 0
+        if uniform {
+            let count = if dir == 0 { a } else { std.num.max(minbits,f.tile_bits)-f.tile_bits }
+            while count < ceil_log(std.num.min(len,64)) && flag(mut r) { count += 1 }
+            size = 1+((len-1)>>count)
+            f.tile_bits += count
+        }
+        let starts:Vec<u64> = []
+        let pos:u64 = 0
+        let limit = if dir == 0 { mw } else { std.num.max(1,ma/widest) }
+        while pos < len {
+            if starts.len() >= 64 { fail .Invalid }
+            starts.push(pos*s.sb)
+            if !uniform { size = 1+ns(mut r,std.num.min(limit,len-pos)) }
+            widest = std.num.max(widest,size)
+            pos += size
+        }
+        if !uniform { f.tile_bits += ceil_log(starts.len()) }
+        starts.push((((if dir == 0 { f.w } else { f.h })+7)/8)*8)
+        if dir == 0 {
+            f.xs = move starts
+            ma = if minbits == 0 { nx*ny } else { (nx*ny)>>(minbits+1) }
+        } else { f.ys = move starts }
+    }
+    let count = (f.xs.len()-1)*(f.ys.len()-1)
+    if count > 512 { fail .Invalid }
+    if f.tile_bits > 0 {
+        if get(mut r,f.tile_bits) >= count { fail .Invalid }
+        f.size_bytes = get(mut r,2)+1
+    }
+}
+priv fn delta_q(mut r:Bits) -> i32 { if flag(mut r) { signed(mut r,7) } else { 0 } }
+priv fn quant(mut r:Bits,s:Seq,mut f:Frame) -> bool {
+    f.q = get(mut r,8)
+    f.dc[0] = delta_q(mut r)
+    if s.planes > 1 {
+        let diff = s.separate && flag(mut r)
+        f.dc[1] = delta_q(mut r)
+        f.ac[1] = delta_q(mut r)
+        f.dc[2] = if diff { delta_q(mut r) } else { f.dc[1] }
+        f.ac[2] = if diff { delta_q(mut r) } else { f.ac[1] }
+    }
+    if flag(mut r) {
+        f.qm[0] = get(mut r,4)
+        f.qm[1] = get(mut r,4)
+        f.qm[2] = if s.separate { get(mut r,4) } else { f.qm[1] }
+    }
+    f.seg = flag(mut r)
+    if f.seg {
+        for i in 0u64..64 {
+            if flag(mut r) {
+                f.last = i/8
+                let j = i%8
+                if j >= 5 { f.pre = true }
+                f.features[i] = if j == 0 { std.num.max(-255,signed(mut r,9)) }
+                    else if j < 5 { std.num.max(-63,signed(mut r,7)) }
+                    else if j == 5 { get(mut r,3).to_i32() } else { 1 }
+            }
+        }
+    }
+    if f.q > 0 && flag(mut r) {
+        f.delta = 1 << get(mut r,2)
+        if !f.bc && flag(mut r) {
+            f.delta_lf = 1 << get(mut r,2)
+            f.multi = flag(mut r)
+        }
+    }
+    let loss = true
+    for i in 0u64..8 {
+        let zero = f.q.to_i32()+f.features[8*i] <= 0
+        for p in 0..s.planes { if f.dc[p]!=0 || f.ac[p]!=0 { zero = false } }
+        f.loss[i] = zero
+        loss = loss && zero
+    }
+    loss
+}
+priv fn filters(mut r:Bits,s:Seq,mut f:Frame,loss:bool) {
+    if f.bc { return }
+    if !loss {
+        f.level[0] = get(mut r,6).to_i32()
+        f.level[1] = get(mut r,6).to_i32()
+        if s.planes > 1 && f.level[0]+f.level[1]>0 {
+            f.level[2] = get(mut r,6).to_i32()
+            f.level[3] = get(mut r,6).to_i32()
+        }
+        f.sharp = get(mut r,3)
+        if flag(mut r) {
+            f.ref_delta = 1
+            if flag(mut r) {
+                for j in 0u64..10 {
+                    if flag(mut r) {
+                        let d = signed(mut r,7)
+                        if j == 0 { f.ref_delta = d }
+                    }
+                }
+            }
+        }
+        if s.cdef {
+            f.damp = get(mut r,2)+3
+            f.c_bits = get(mut r,2)
+            for i in 0..(1u64<<f.c_bits) {
+                f.strength[i] = get(mut r,6)
+                if s.planes > 1 { f.strength[i+8] = get(mut r,6) }
+            }
+        }
+    }
+    if (!loss || f.w != f.up) && s.restore {
+        for i in 0..s.planes { f.lr[i] = get(mut r,2) }
+        if f.lr[0]+f.lr[1]+f.lr[2] > 0 {
+            f.unit[0] = if s.sb==128 || flag(mut r) { 128<<get(mut r,1) } else { 64 }
+            f.unit[1] = f.unit[0] >> bit(s.sx+s.sy==2 && f.lr[1]+f.lr[2]>0 && flag(mut r))
+            f.unit[2] = f.unit[1]
+        }
+    }
+}
+priv fn header(mut r:Bits,s:Seq,extension:u64) -> Frame fails { Bad } {
+    let intra_only = false
+    if !s.reduced {
+        if flag(mut r) { fail .Invalid } // no stored frames
+        let kind = get(mut r,2)
+        if (kind!=0 && kind!=2) || !flag(mut r) { fail .Invalid }
+        let _ = get(mut r,s.presentation)
+        intra_only = kind==2
+        if intra_only && !flag(mut r) { fail .Invalid } // needs a primary reference
+    }
+    let f = Frame { w:s.w,h:s.h,up:s.w,update:!flag(mut r) }
+    f.screen = s.screen == 1 || (s.screen == 2 && flag(mut r))
+    if f.screen && s.integer == 2 { let _ = flag(mut r) }
+    let _ = get(mut r,s.id)
+    let resize = !s.reduced && flag(mut r)
+    let _ = get(mut r,s.order)
+    if s.removal!=0 && flag(mut r) {
+        let temporal = extension>>5
+        let spatial = 8+((extension>>3)&3)
+        for idc in s.ops {
+            if idc==0 || ((idc>>temporal)&(idc>>spatial)&1)==1 { let _ = get(mut r,s.removal) }
+        }
+    }
+    if intra_only && get(mut r,8)!=255 {
+        for i in 0u64..8 { let _ = get(mut r,s.order) }
+    }
+    if resize { f.up = get(mut r,s.wb)+1; f.h = get(mut r,s.hb)+1 }
+    if !dimensions(f.up,f.h) || f.up > s.w || f.h > s.h { fail .Invalid }
+    if s.superres && flag(mut r) { f.denom = get(mut r,3)+9 }
+    f.w = (f.up*8+f.denom/2)/f.denom
+    if flag(mut r) { let _ = get(mut r,32) }
+    f.bc = f.screen && f.w == f.up && flag(mut r)
+    if !s.reduced && f.update { let _ = flag(mut r) }
+    tiles(mut r,s,mut f)?
+    let loss = quant(mut r,s,mut f)
+    filters(mut r,s,mut f,loss)
+    f.select_tx = !loss && flag(mut r)
+    f.reduced = flag(mut r)
+    if s.grain && flag(mut r) { grain_header(mut r,s,mut f.grain)? }
+    if r.bad { fail .Invalid }
+    f
+}

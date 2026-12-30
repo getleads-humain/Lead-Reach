@@ -1,0 +1,47 @@
+namespace app
+
+test "setup, teardown and conditional realm clocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = render(Job { html: .Some("<p>hi"), what: .Markdown, timings: true })
+        assert r.ok()
+        for name in ["io start", "io join", "page setup", "page close", "ua sheet", "total"] {
+            assert r.timings.find_index({ t => t.stage == name }).is_some()
+        }
+        assert r.timings.find_index({ t => t.stage == "realm" }).is_none()
+        let s = render(Job { html: .Some("<script>var a=1</script>"), what: .Markdown, timings: true })
+        assert s.ok() && s.timings.find_index({ t => t.stage == "realm" }).is_some()
+    }
+}
+
+test "failed navigation does not start font discovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { url:"file:///path-that-is-not-available", allow_file:false, timings:true })
+        assert !o.ok()
+        assert o.timings.find_index({ t => t.stage == "font scan span" }).is_none()
+    }
+}
+
+test "the worker can reuse installed fonts without keeping text, CSS or script state" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cache = web.WorkerFonts.new(true)
+        let a = Job { html:.Some("<style>p{color:red}</style><p>one</p>"), width:240, height:120, timings:true }
+        let b = Job { html:.Some("<p>other</p>"), width:240, height:120, timings:true }
+        let first = render_worker(a, mut cache)
+        let second = render_worker(b, mut cache)
+        let plain = render(b)
+        let again = render_worker(a, mut cache)
+        assert first.ok() && second.ok() && plain.ok() && again.ok()
+        assert first.body != second.body && second.body == plain.body && first.body == again.body
+    }
+}
+
+test "built-in sheet reuse preserves UA rules without leaking author CSS" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cache = web.WorkerFonts.new(true)
+        let a = Job { html:.Some("<style>p{display:none}</style><p>hidden</p>"), what:.Markdown }
+        let b = Job { html:.Some("<p>visible</p><script>void 0</script>"), what:.Markdown }
+        assert render_worker(a,mut cache).body.is_empty()
+        let warm = render_worker(b,mut cache)
+        assert warm.ok() && warm.body == render(b).body && !warm.body.is_empty()
+    }
+}

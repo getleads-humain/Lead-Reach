@@ -1,0 +1,32 @@
+namespace fonts
+
+test "Bengali post-base YA retains its halant while an ordinary consonant gets half" {
+    let db = fix_db(FIX_SYLLABLES)
+    let id = db.select(Query { families:["Fix Syllables"] },32)
+    let a = db.shape("ক্য",id,ShapeOptions { size:16.0 })
+    assert a.glyphs.len() == 2 && a.glyphs[0].id == 2 && a.glyphs[1].id == 8
+    let b = db.shape("ক্স",id,ShapeOptions { size:16.0 })
+    assert b.glyphs.len() == 2 && b.glyphs[0].id == 7
+}
+
+test "Telugu vowel reaches its base across a subjoined consonant" {
+    let db = fix_db(FIX_SYLLABLES)
+    let id = db.select(Query { families:["Fix Syllables"] },32)
+    let a = db.shape("క్యా",id,ShapeOptions { size:16.0 })
+    assert a.glyphs.len() == 2 && a.glyphs[0].id == 7 && a.glyphs[1].id == 8
+    assert a.glyphs[1].cluster == 0
+}
+
+test "Myanmar medial RA moves before the base" {
+    let db = fix_db(FIX_SYLLABLES)
+    let id = db.select(Query { families:["Fix Syllables"] },32)
+    let a = db.shape("ကြ",id,ShapeOptions { size:16.0 })
+    assert a.glyphs.len() == 2 && a.glyphs[0].id == 3 && a.glyphs[1].id == 2
+}
+
+test "Khmer applies contextual ligatures to subscript and vowel" {
+    let db = fix_db(FIX_SYLLABLES)
+    let id = db.select(Query { families:["Fix Syllables"] },32)
+    let a = db.shape("ក្សា",id,ShapeOptions { size:16.0 })
+    assert a.glyphs.len() == 2 && a.glyphs[1].id == 9
+}

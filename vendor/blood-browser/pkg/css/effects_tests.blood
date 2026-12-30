@@ -1,0 +1,119 @@
+namespace css
+
+test "image layers and visual effects reach paint in order" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let root = d.root
+    d.append(root, a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    div { background: linear-gradient(to right, red, blue 70%) center/cover no-repeat, url(../img.png) #eee;
+          box-shadow: inset 1px 2px 3px #444, 0 0 1em red;
+          text-shadow: 1px 0 black; filter: blur(2px) contrast(125%); opacity:50%;
+          transform: translate(10%, 3px) rotate(0.5turn); scale: 2; }
+    """, "https://example.test/a/style.css")])
+    let st = e.style_all(mut d)
+    let b = st.pool[st.of_node[a.ix]]
+    assert b.bg_layers.len() == 2
+    assert b.bg_layers[0].image is .Linear { angle, stops, .. } && angle == 90.0 && stops.len() == 2 && stops[1].at == .Some(Len.Pct(70.0))
+    assert b.bg_layers[0].size is .Cover && b.bg_layers[0].repeat_x is .NoRepeat
+    assert b.bg_layers[1].image is .Url(u) && u == "https://example.test/img.png"
+    assert b.box_shadows.len() == 2 && b.box_shadows[0].inset && b.box_shadows[1].blur == 16.0
+    assert st.texts[b.text].shadows.len() == 1
+    assert b.opacity == 0.5 && b.filters.len() == 2 && b.filters[1] == Filter.Contrast(1.25)
+    assert b.transform.len() == 3 && b.transform[0] == TransformOp.Scale(2.0,2.0)
+    assert b.transform[1] == TransformOp.Translate(Len.Pct(10.0), Len.Px(3.0))
+    assert b.transform[2] == TransformOp.Rotate(180.0)
+}
+
+test "named grid lines, areas, minmax, repeat and generated counters" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let root = d.root
+    d.append(root, a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    div { display:grid; grid-template-columns:[start] repeat(2, minmax(40px, 1fr)) [end];
+          grid-template-areas:"foo foo" "bar ."; grid-row: 2 / span 3; counter-reset:chapter 2 }
+    div::after { content: counter(chapter) "!" }
+    """, "")])
+    let st = e.style_all(mut d)
+    let b = st.pool[st.of_node[a.ix]]
+    assert b.grid_row.0 == GridLine.Line(2) && b.grid_row.1 == GridLine.Span(3)
+    assert b.grid is .Some(g) && g.view().columns.tracks.len() == 2 && g.view().columns.tracks[0] is .MinMax { .. }
+    assert b.grid is .Some(g) && g.view().areas[1][1] == base.NO_ATOM && g.view().columns.names[2].len() == 1
+    assert b.counter_reset.len() == 1 && b.counter_reset[0].1 == 2
+    let p = st.pseudos.get((a.ix, Pseudo.After))?
+    assert st.pool[p].content.len() == 2 && st.pool[p].content[0] is .Counter { .. }
+}
+
+test "computed effects retain wide color, flatten absolute transforms and order shadow components" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    d.set_attr(a, base.atom.STYLE, "color:color(srgb 0.25 0 0.75); transform:translateX(10px) rotate(90deg); box-shadow:1px 2px red")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    assert computed_text(st, a, .None, "border-top-color") == "color(srgb 0.25 0 0.75)"
+    assert computed_text(st, a, .None, "transform") == "matrix(0, 1, -1, 0, 10, 0)"
+    assert computed_text(st, a, .None, "box-shadow") == "rgb(255, 0, 0) 1px 2px 0px 0px"
+}
+
+test "canonical background layers and nonnegative shadow blur" {
+    let b = Decls.parse("background-size:2px,auto auto; background-repeat:round round; box-shadow:inset 1px 2px red")
+    assert b.get("background-size") == "2px, auto"
+    assert b.get("background-repeat") == "round"
+    assert b.get("box-shadow") == "red 1px 2px inset"
+    assert !supports_value("box-shadow","1px 1px -1px")
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root,a)
+    d.set_attr(a,base.atom.STYLE,"background-position-x:center, right -10px, left 15%")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    assert computed_text(st,a,.None,"background-position-x") == "50%, calc(100% + 10px), 15%"
+}
+
+test "background clipping lists and immediate slash grammar" {
+    assert Decls.parse("background-clip:text border-area, content-box").get("background-clip") == "border-area text, content-box"
+    assert !supports_value("background-clip","text text")
+    assert !supports_value("background","black 0 url(test.png) / cover")
+    assert supports_value("background","black url(test.png) 0 / cover")
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root,a)
+    d.set_attr(a,base.atom.STYLE,"background-size:2px calc(5px - 10px)")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s,a,.None,"background-size") == "2px 0px"
+}
+
+test "none for a single transform property, written out or as the initial value, moves nothing" {
+    let d = html.parse(std.bytes.of_str("<p id=a style='translate:none'><p id=b style='rotate:none;scale:none'><p id=c style='all:initial'><p id=d style='translate:0px'>"), html.Options {})
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    let n: Vec<u64> = []
+    for i in 0..d.nodes.len() {
+        if d.is_element(base.NodeId { ix: i.to_u32() }, base.atom.P) { n.push(st.pool[st.of_node[i]].transform.len()) }
+    }
+    assert n == [0, 0, 0, 1]
+}
+
+test "the rotate property turns about the axis it names" {
+    let cases: Vec<(str, [f32; 4])> = [
+        ("y 60deg", [0.5, 0.0, 0.0, 1.0]), ("60deg y", [0.5, 0.0, 0.0, 1.0]), ("x 180deg", [1.0, 0.0, 0.0, -1.0]), ("0 1 0 180deg", [-1.0, 0.0, 0.0, 1.0])
+        ("z 90deg", [0.0, 1.0, -1.0, 0.0]), ("0 0 -1 90deg", [0.0, -1.0, 1.0, 0.0]), ("90deg", [0.0, 1.0, -1.0, 0.0]), ("0 0 0 90deg", [1.0, 0.0, 0.0, 1.0])
+        // The turn keeps its depth for the transforms after it: two of 60 degrees make 120.
+        ("y 60deg;transform:rotateY(60deg)", [-0.5, 0.0, 0.0, 1.0]), ("x 40deg;transform:rotateY(60deg)", [0.5, 0.55667, 0.0, 0.76604])
+    ]
+    for c in cases {
+        let d = dom.Document.new()
+        let a = d.create_element("div")
+        d.append(d.root, a)
+        d.set_attr(a, base.atom.STYLE, "rotate:${c.0}")
+        let e = Engine.new(Media {})
+        let st = e.style_all(mut d)
+        let m = transform_matrix(st, st.pool[st.of_node[a.ix]].transform, 0.0, 0.0)
+        assert (m.a - c.1[0]).abs() < 0.0001 && (m.b - c.1[1]).abs() < 0.0001 && (m.c - c.1[2]).abs() < 0.0001 && (m.d - c.1[3]).abs() < 0.0001
+    }
+}

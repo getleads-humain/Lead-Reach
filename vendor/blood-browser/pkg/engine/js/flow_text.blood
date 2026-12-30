@@ -1,0 +1,93 @@
+/// Fuse a sequence of string additions under the same short loop
+/// guard as a numeric reduction. Only a *string* accumulator and dense
+/// primitive strings: no coercions with observable side effects.
+namespace js
+
+priv fn plan_append(mut k: Kernel) -> bool {
+    if k.array == NIL || k.calls != 0 || k.field != NIL || k.dynamic != NIL ||
+        k.descending || k.inclusive || k.factor || k.length == 0 { return false }
+    let a = k.ops[0]
+    if k.length == 1 { return k.count == 1 && a == (2<<16) }
+    if k.length != 2 { return false }
+    // Both (acc + item) + suffix and acc + (item + suffix) have the
+    // same flat text when all operands are strings or suffix is an int.
+    let b = k.ops[1]
+    let suffix = if a == (2<<16) && (b&65535) == (11<<8) { b>>16 }
+        else if b == (11<<16) && (a&65535) == (2<<8) { a>>16 }
+        else { return false }
+    if suffix >= 128 && k.count == 1 { k.shift = suffix; return true }
+    if k.count != 2 || suffix < 3 || suffix > 4 || suffix == k.array { return false }
+    k.shift = k.inputs[suffix-3]
+    true
+}
+
+@inline(never)
+priv fn append_chunk(mut rt: Runtime, frame: Frame, k: Kernel) -> bool {
+    if rt.fuel < 6 || rt.host.tools.recording_coverage || rt.bump_end-rt.bump < 4 ||
+        rt.live_bytes+rt.debt+4096 > rt.heap_limit || rt.debt+4096 > rt.gc_at { return false }
+    let out = rt.stack[frame.base+k.acc]
+    let index = rt.stack[frame.base+k.counter]
+    let array = kernel_input(rt,frame,k.inputs[k.array-3])
+    if rt.class_of(array) != CLASS_ARRAY || !index.is_int() || index.as_int() < 0 ||
+        !out.is_string() || rt.heap[out.ix()] & (HF_ROPE|HF_WIDE) != 0 { return false }
+    let limit = kernel_input(rt,frame,k.limit)
+    if k.length_site != NIL {
+        if limit != array || rt.sites[k.length_site].key != js.sym.LENGTH { return false }
+        limit = Value.uint(rt.array_len(array.ix()).to_u64())
+    }
+    let first = index.ix()
+    if !limit.is_int() || limit.as_int() <= index.as_int() { return false }
+    let n = std.num.min(limit.ix()-first,rt.fuel.to_u32())
+    let list = rt.elems(array.ix())
+    if n < 2 || first+n > rt.array_len(array.ix()) || first+n > rt.list_cap(list) { return false }
+    let suffix = if k.shift == NIL { EMPTY_STRING } else { kernel_input(rt,frame,k.shift) }
+    if !suffix.is_int() && (!suffix.is_string() || rt.heap[suffix.ix()] & (HF_WIDE|HF_ROPE) != 0) { return false }
+    let size = 0u64
+    let at = list.to_u64()+first.to_u64()+1
+    for bits in rt.heap[at..at+n.to_u64()] {
+        if bits>>48 != TAG_STRING { return false }
+        let h = rt.heap[bits.to_u32()]
+        if h & (HF_WIDE|HF_ROPE) != 0 { return false }
+        size += h.to_u32().to_u64()
+    }
+    let before = rt.str_len(out).to_u64()
+    // Bound the text work between original polls. Integer formatting
+    // makes at most eleven bytes; keep room for both the cell and text.
+    let width = if suffix.is_int() { 11u64 } else { rt.str_len(suffix).to_u64() }
+    let cap = size+before+n.to_u64()*width+16
+    if cap > 65536 || rt.latin.len()+cap > 0x7FFF_FFFF ||
+        rt.live_bytes+rt.debt+cap+4096 > rt.heap_limit || rt.debt+cap+4096 > rt.gc_at { return false }
+    if suffix.is_int() {
+        let sv = suffix.as_int()
+        suffix = if sv >= 0 && sv <= 9 { rt.str_unit(48 + sv.to_u32()) } else { rt.number_to_string(suffix) }
+    }
+    width = rt.str_len(suffix).to_u64()
+    let extra = size+n.to_u64()*width
+    let result = out
+    if extra != 0 {
+        let start = rt.latin.len()
+        let old = rt.heap[out.ix()+1].to_u32().to_u64()
+        let contiguous = old+before == start
+        let off = rt.heap[suffix.ix()+1].to_u32().to_u64()
+        let sep = if width == 1 { rt.latin[off] } else { 0u8 }
+        latin_room(mut rt,if contiguous { extra } else { extra+before })
+        if before > 0 && !contiguous { std.buf.copy_within<u8>(mut rt.latin.items,start,old,before) }
+        for i in 0u32..n {
+            let item = rt.heap[at+i.to_u64()].to_u32()
+            let len = rt.heap[item].to_u32().to_u64()
+            let src = rt.heap[item+1].to_u32().to_u64()
+            let to = rt.latin.len()
+            if len > 0 { std.buf.copy_within<u8>(mut rt.latin.items,to,src,len) }
+            if width == 1 { rt.latin.push(sep) }
+            else if width != 0 { std.buf.copy_within<u8>(mut rt.latin.items,to+len,off,width) }
+        }
+        result = string_cell(mut rt,if contiguous { old.to_u32() } else { start.to_u32() },(before+extra).to_u32(),false)
+    }
+    // n-1 backedges, then the original increment and poll if due.
+    rt.fuel -= n.to_i32()-1
+    rt.stack[frame.base+k.acc] = result
+    rt.stack[frame.base+k.counter] = Value.uint((first+n-1).to_u64())
+    jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, n.to_u64())
+    if rt.host.o.timings { rt.host.clock.add("js appended strings #n",n.to_u64()) }
+    true
+}

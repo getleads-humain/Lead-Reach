@@ -1,0 +1,138 @@
+/// Small helpers for reading DevTools commands and writing answers.
+namespace app
+
+/// `s` as a JSON string, quotes included.
+priv fn q(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+/// Members of a JSON object that may be missing: a wrong type counts as missing.
+priv fn j_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn j_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? fallback } else { fallback }
+}
+
+priv fn j_num(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(x) { x.as_f64() ?? fallback } else { fallback }
+}
+
+priv fn j_has(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { !x.is_null() } else { false }
+}
+
+/// A member of any type as a value of its own: null when it's missing.
+priv fn j_at(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+/// The names of an object's members.
+priv fn j_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(base.own(keys.get(i))) } }
+    out
+}
+
+/// Numbers as JSON writes them. JSON has no NaN or infinity.
+priv fn num(x: f64) -> str {
+    if !x.is_finite() { return "0" }
+    let i = x.to_i64()
+    if i.to_f64() == x && i < 9_007_199_254_740_992 && i > -9_007_199_254_740_992 { return "$i" }
+    std.json.Value.encode(std.json.Value.from_f64(x))
+}
+
+/// Errors as Chrome numbers them.
+priv const E_METHOD: i64 = -32601
+priv const E_PARAMS: i64 = -32602
+priv const E_SERVER: i64 = -32000
+priv const E_SESSION: i64 = -32001
+
+priv struct CdpError { code: i64, message: str }
+
+priv fn cdp_fail(message: str) -> CdpError { CdpError { code: E_SERVER, message: base.own(message) } }
+priv fn cdp_params(message: str) -> CdpError { CdpError { code: E_PARAMS, message: base.own(message) } }
+
+/// The session part every message carries, "" at the root.
+priv fn sid_member(sid: str) -> str { if sid == "" { "" } else { ",\"sessionId\":\"$sid\"" } }
+
+priv fn cdp_result(id: i64, sid: str, result: str) -> str { "{\"id\":$id,\"result\":$result${sid_member(sid)}}" }
+
+priv fn cdp_error(id: i64, sid: str, e: CdpError) -> str {
+    "{\"id\":$id,\"error\":{\"code\":${e.code},\"message\":${q(e.message)}}${sid_member(sid)}}"
+}
+
+priv fn cdp_event(sid: str, method: str, params: str) -> str { "{\"method\":\"$method\",\"params\":$params${sid_member(sid)}}" }
+
+// Between the front process and a page process: a length, a kind, a session number, a body.
+
+/// A client's message for a session, or an answer or event of one.
+priv const FRAME_CDP: u8 = 1
+/// Something the two processes tell each other, as JSON with an `op`.
+priv const FRAME_CTL: u8 = 2
+priv const FRAME_HEAD: u64 = 9
+
+priv fn push_frame(mut b: std.bytes.Bytes, kind: u8, session: u32, body: [u8]) {
+    b.push_u32_le((body.len() + 5).to_u32())
+    b.push_byte(kind)
+    b.push_u32_le(session)
+    b.push_bytes(body)
+}
+
+priv struct Frame5 { kind: u8, session: u32, body: Vec<u8> }
+
+/// The next whole frame at the front of `rx`, if there is one.
+priv fn take_frame(mut rx: std.bytes.Bytes) -> Option<Frame5> {
+    if rx.len() < FRAME_HEAD { return .None }
+    let n = std.bytes.load_u32_le(rx, 0).to_u64()
+    if n < 5 || rx.len() < 4 + n { return .None }
+    let head = rx.view_range(4, 9)
+    let kind = head[0]
+    let session = head[1].to_u32() | (head[2].to_u32() << 8) | (head[3].to_u32() << 16) | (head[4].to_u32() << 24)
+    let body = std.slice.to_vec(rx.view_range(9, 4 + n))
+    rx.consume(4 + n)
+    .Some(Frame5 { kind, session, body })
+}
+
+/// A screenshot, PDF or evaluation can be many megabytes. Put the
+/// envelope around the payload directly in the outgoing frame, and the
+/// length once it is known: a page sends about 160 of these for one load.
+priv fn open_frame(mut b: std.bytes.Bytes, session: u32, room: u64) -> u64 {
+    b.reserve(room + 160)
+    let at = b.len()
+    b.push_u32_le(0)
+    b.push_byte(FRAME_CDP)
+    b.push_u32_le(session)
+    at
+}
+
+priv fn close_frame(mut b: std.bytes.Bytes, at: u64, sid: str) {
+    if sid != "" {
+        b.push_str(",\"sessionId\":\"")
+        b.push_str(sid)
+        b.push_byte('"')
+    }
+    b.push_byte('}')
+    b.put_u32_le(at, (b.len() - at - 4).to_u32())
+}
+
+priv fn page_event_frame(mut b: std.bytes.Bytes, session: u32, sid: str, method: str, params: str) {
+    let at = open_frame(mut b, session, params.len())
+    b.push_str("{\"method\":\"")
+    b.push_str(method)
+    b.push_str("\",\"params\":")
+    b.push_str(params)
+    close_frame(mut b, at, sid)
+}
+
+priv fn page_result_frame(mut b: std.bytes.Bytes, session: u32, sid: str, id: i64, result: str) {
+    let at = open_frame(mut b, session, result.len())
+    b.push_str("{\"id\":")
+    b.push_i64(id)
+    b.push_str(",\"result\":")
+    b.push_str(result)
+    close_frame(mut b, at, sid)
+}

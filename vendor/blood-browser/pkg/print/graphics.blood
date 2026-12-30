@@ -1,0 +1,205 @@
+namespace print
+
+priv struct Pdf {
+    w: Writer
+    tags: Tags = Tags {}
+    sampled: u64 = 0
+    shadows: Vec<ShadowImage> = []
+    until: u64 = std.u64.MAX
+    fonts: Vec<Subset> = []
+    by_face: Map<u32,u64>
+    images: Map<u32,u64>
+    states: Map<str,u64>
+    objects: str = ""
+    shading: str = ""
+    gs: str = ""
+}
+priv fn resources(p: Pdf) -> str {
+    let list = ""
+    for sub in p.fonts { list.push("/F${sub.id} ${sub.id} 0 R ") }
+    "<< /Font << $list >> /XObject << ${p.objects} >> /Shading << ${p.shading} >> /ExtGState << ${p.gs} >> >>"
+}
+priv fn matrix(m: base.Affine) -> str {
+    "${num(m.a)} ${num(m.b)} ${num(m.c)} ${num(m.d)} ${num(m.e)} ${num(m.f)} cm\n"
+}
+priv fn rect(r: base.Rect) -> str { "${num(r.x)} ${num(r.y)} ${num(r.w)} ${num(r.h)} re\n" }
+priv fn xy(q: base.Point) -> str { "${num(q.x)} ${num(q.y)}" }
+priv fn path(mut s: str, a: raster.Path) {
+    let i: u64 = 0
+    let prev = base.Point { x:0.0,y:0.0 }
+    for v in a.verbs {
+        if v is .Close { s.push("h\n"); continue }
+        let count: u64 = match v { .Quad => 2, .Cubic => 3, _ => 1 }
+        if i+count > a.pts.len() { return }
+        let q = a.pts[i]
+        let end = a.pts[i+count-1]
+        match v {
+            .Move => s.push("${xy(q)} m\n")
+            .Line => s.push("${xy(q)} l\n")
+            .Quad => {
+                let c = base.Point { x:(prev.x+2.0*q.x)/3.0, y:(prev.y+2.0*q.y)/3.0 }
+                let d = base.Point { x:(end.x+2.0*q.x)/3.0, y:(end.y+2.0*q.y)/3.0 }
+                s.push("${xy(c)} ${xy(d)} ${xy(end)} c\n")
+            }
+            .Cubic => s.push("${xy(q)} ${xy(a.pts[i+1])} ${xy(end)} c\n")
+            .Close => {}
+        }
+        i += count
+        prev = end
+    }
+}
+priv fn rgb(c: base.Color) -> str {
+    "${num(c.r.to_f32()/255.0)} ${num(c.g.to_f32()/255.0)} ${num(c.b.to_f32()/255.0)}"
+}
+priv fn opacity(mut p: Pdf, mut s: str, a: f32, blend: raster.Blend) {
+    let mode = match blend {
+        .Multiply => "Multiply", .Screen => "Screen", .Overlay => "Overlay", .Darken => "Darken", .Lighten => "Lighten"
+        .ColorDodge => "ColorDodge", .ColorBurn => "ColorBurn", .HardLight => "HardLight", .SoftLight => "SoftLight"
+        .Difference => "Difference", .Exclusion => "Exclusion", .Hue => "Hue", .Saturation => "Saturation"
+        .Color => "Color", .Luminosity => "Luminosity", _ => "Normal"
+    }
+    if a >= 1.0 && mode == "Normal" { return }
+    let val = num(std.num.clamp(a,0.0,1.0))
+    let key = "$val$mode"
+    let id = p.states.get(key) ?? 0
+    if id == 0 {
+        id = obj(mut p.w,"<< /Type /ExtGState /ca $val /CA $val /BM /$mode >>")
+        p.states.insert(move key,id)
+        p.gs.push("/G$id $id 0 R ")
+    }
+    s.push("/G$id gs\n")
+}
+priv fn color(mut p: Pdf, mut s: str, c: base.Color, stroke: bool) {
+    opacity(mut p,mut s,c.a.to_f32()/255.0,.SrcOver)
+    s.push(rgb(c))
+    s.push(if stroke { " RG\n" } else { " rg\n" })
+}
+
+priv fn gradient(mut p: Pdf, mut s: str, kind: u32, coords: str, stops: [raster.Stop], m: base.Affine) {
+    if stops.is_empty() { return }
+    let fs = ""
+    let bounds = ""
+    let encode = ""
+    let last: f32 = 0.0
+    let c = stops[0].color
+    let first = c
+    let count: u32 = 0
+    for i in 0..=stops.len() {
+        let t = if i < stops.len() { std.num.clamp(stops[i].at,last,1.0) } else { 1.0 }
+        let next = if i < stops.len() { stops[i].color } else { c }
+        if t > last + 0.0001 {
+            if count > 0 { bounds.push("${num(last)} ") }
+            fs.push("<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [${rgb(c)}] /C1 [${rgb(next)}] >> ")
+            encode.push("0 1 ")
+            last = t
+            count += 1
+        }
+        c = next
+        if last >= 0.99995 { break }
+    }
+    if count == 0 { return }
+    let f = "<< /FunctionType 3 /Domain [0 1] /Functions [$fs] /Bounds [$bounds] /Encode [$encode] >>"
+    let id = obj(mut p.w,"<< /ShadingType $kind /ColorSpace /DeviceRGB /Coords [$coords] /Function $f /Extend [true true] >>")
+    p.shading.push("/S$id $id 0 R ")
+    opacity(mut p,mut s,first.a.to_f32()/255.0,.SrcOver)
+    if !m.is_identity() { s.push(matrix(m)) }
+    s.push("/S$id sh\n")
+}
+priv fn fill(mut p: Pdf, mut s: str, q: raster.Path, rule: raster.FillRule, src: raster.Source) {
+    if needs_pixels(src) { sample(mut p,mut s,q,rule,src,0.0,.None); return }
+    s.push("q\n")
+    path(mut s,q)
+    if src is .Solid(c) {
+        color(mut p,mut s,c,false)
+        s.push(if rule is .EvenOdd { "f*\n" } else { "f\n" })
+    } else {
+        s.push(if rule is .EvenOdd { "W* n\n" } else { "W n\n" })
+        match src {
+            .Linear { from,to,stops,.. } => gradient(mut p,mut s,2,"${xy(from)} ${xy(to)}",stops,base.IDENTITY)
+            .Radial { c0,r0,c1,r1,stops,map,.. } => gradient(mut p,mut s,3,"${xy(c0)} ${num(r0)} ${xy(c1)} ${num(r1)}",stops,map)
+            _ => {}
+        }
+    }
+    s.push("Q\n")
+}
+priv fn stroke_path(mut p: Pdf, mut s: str, q: raster.Path, st: raster.Stroke, src: raster.Source) {
+    let .Solid(c) = src else { sample(mut p,mut s,q,.NonZero,src,0.0,.Some(st)); return }
+    s.push("q\n")
+    color(mut p,mut s,c,true)
+    let cap: u32 = match st.cap { .Butt => 0,.Round => 1,.Square => 2 }
+    let join: u32 = match st.join { .Miter => 0,.Round => 1,.Bevel => 2 }
+    s.push("${num(st.width)} w $cap J $join j ${num(std.num.max(1.0,st.miter))} M\n")
+    if !st.dash.is_empty() {
+        let dash = ""
+        let sum: f32 = 0.0
+        for d in st.dash { sum += d; dash.push("${num(std.num.max(0.0,d))} ") }
+        if sum > 0.001 { s.push("[$dash] ${num(st.dash_offset)} d\n") }
+    }
+    path(mut s,q)
+    s.push("S\nQ\n")
+}
+
+/// Sample only the primitive when PDF axial/radial shadings cannot
+/// represent it. Its surrounding clip, transforms and text stay vector.
+priv fn needs_pixels(src: raster.Source) -> bool {
+    match src {
+        .Solid(_) => false
+        .Conic { .. } => true
+        .Linear { stops,spread,.. } => !(spread is .Pad) || varying_alpha(stops)
+        .Radial { stops,spread,.. } => !(spread is .Pad) || varying_alpha(stops)
+    }
+}
+priv fn varying_alpha(stops: [raster.Stop]) -> bool {
+    for st in stops { if st.color.a != stops[0].color.a { return true } }
+    false
+}
+/// Page bands replay the same shadow in absolute layout coordinates.
+/// Cache its PDF object, not its pixels. Compare full small paths so two
+/// shapes with the same bounds but different corners never alias.
+priv struct ShadowImage {
+    path:raster.Path
+    sigma:f32
+    color:base.Color
+    id:u64
+    dst:base.Rect
+}
+
+priv fn sample(mut p: Pdf, mut s: str, q: raster.Path, rule: raster.FillRule, src: raster.Source, blur: f32, stroke: Option<view raster.Stroke>) {
+    let cacheable = blur > 0.0 && stroke.is_none() && q.verbs.len() <= 128 && q.pts.len() <= 128
+    if cacheable && src is .Solid(c) {
+        for entry in p.shadows {
+            if entry.sigma == blur && entry.color == c && entry.path.verbs == q.verbs && entry.path.pts == q.pts {
+                let id = entry.id
+                let dst = entry.dst
+                place_bitmap(mut p,mut s,id,dst,1.0)
+                return
+            }
+        }
+    }
+    let b = q.bounds()
+    let pad = if stroke is .Some(st) { st.width } else { std.f32.ceil(blur*3.0) }
+    let x = std.f32.floor(b.x-pad)
+    let y = std.f32.floor(b.y-pad)
+    let w = std.f32.ceil(b.right()+pad)-x
+    let h = std.f32.ceil(b.bottom()+pad)-y
+    if !(w > 0.0 && h > 0.0 && w < 1.0e6 && h < 1.0e6) { return }
+    let k = std.num.min(1.0f32,2048.0/std.num.max(w,h))
+    let rw = std.f32.ceil(k*w).to_u32()
+    let rh = std.f32.ceil(k*h).to_u32()
+    if rw == 0 || rh == 0 || p.sampled > 64_000_000 || std.perf.now_ns() > p.until { return }
+    p.sampled += rw.to_u64()*rh.to_u64()
+    let canvas = raster.Canvas.new(rw,rh)
+    canvas.concat(base.Affine { a:k,b:0.0,c:0.0,d:k,e:-x*k,f:-y*k })
+    if stroke is .Some(st) { canvas.stroke(q,st,src,.SrcOver) }
+    else if blur > 0.0 && src is .Solid(c) { canvas.shadow(q,blur,c) }
+    else { canvas.fill(q,rule,src,.SrcOver) }
+    let target = base.Rect { x,y,w:rw.to_f32()/k,h:rh.to_f32()/k }
+    let id = pixels(mut p.w,canvas.finish())
+    if id == 0 { return }
+    p.objects.push("/X$id $id 0 R ")
+    if cacheable && src is .Solid(c) {
+        if p.shadows.len() == 32 { let _ = try p.shadows.remove(0) }
+        p.shadows.push(ShadowImage { path:q.clone(),sigma:blur,color:c,id,dst:target })
+    }
+    place_bitmap(mut p,mut s,id,target,1.0)
+}

@@ -1,0 +1,72 @@
+namespace layout
+
+test "inline SVG attributes contribute to a shrink-wrapped flex box despite percentage CSS" {
+    let d = dom.Document.new()
+    let root = d.create_element("main")
+    d.append(d.root,root)
+    for width in ["24","24px","1.5em","18pt","50%"] {
+        let row = d.create_element("section")
+        d.set_attr(row,base.atom.STYLE,"display:flex")
+        d.append(root,row)
+        let group = d.create_element("div")
+        d.set_attr(group,base.atom.STYLE,"display:flex")
+        d.append(row,group)
+        let icon = d.create_element_ns(base.atom.SVG,.Svg)
+        d.set_attr(icon,base.atom.WIDTH,width)
+        d.set_attr(icon,base.atom.STYLE,"width:100%;height:auto")
+        d.set_attr(icon,base.atom.VIEW_BOX,"0 0 8 4")
+        d.append(group,icon)
+    }
+    let e = css.Engine.new(css.Media {})
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:960.0,h:720.0 } })
+    let row = d.at(root).first
+    while row.is_some() {
+        let group = d.at(row).first
+        let r = rect(t,d.at(group).first.ix)
+        let w:f32 = if row == d.at(root).last { 300.0 } else { 24.0 }
+        assert rect(t,group.ix).w == w && r.w == w && r.h == w / 2.0
+        row = d.at(row).next
+    }
+}
+
+test "outer SVG dimensions take precedence over a different viewBox ratio" {
+    let p = page()
+    let s = style(.Block)
+    s.width = px(72.0)
+    let n = element(mut p,0,"svg",move s)
+    p.doc.nodes[n].ns = .Svg
+    let id = base.NodeId { ix:n }
+    p.doc.set_attr(id,base.atom.WIDTH,"36")
+    p.doc.set_attr(id,base.atom.HEIGHT,"12")
+    p.doc.set_attr(id,base.atom.VIEW_BOX,"0 0 8 8")
+    let t = solve(p)
+    assert rect(t,n).w == 72.0 && rect(t,n).h == 24.0
+}
+
+test "auto SVG contributes its natural width inside nested flex items" {
+    let p = page()
+    let row = style(.Flex)
+    row.align_items = .Center
+    let outer = add(mut p,0,row.clone())
+    let inner = add(mut p,outer,move row)
+    let n = element(mut p,inner,"svg",style(.Inline))
+    p.doc.nodes[n].ns = .Svg
+    let id = base.NodeId { ix:n }
+    p.doc.set_attr(id,base.atom.VIEW_BOX,"0 0 90 30")
+    p.doc.set_attr(id,base.atom.WIDTH,"66")
+    p.doc.set_attr(id,base.atom.HEIGHT,"14px")
+    let t = solve(p)
+    assert rect(t,n).w == 66.0 && rect(t,n).h == 14.0
+    assert rect(t,inner).w == 66.0 && rect(t,outer).h == 14.0
+    p.doc.set_attr(id,base.atom.HEIGHT,"100%")
+    let one = solve(p)
+    assert rect(one,n).w == 66.0 && rect(one,n).h == 22.0
+    p.doc.set_attr(id,base.atom.WIDTH,"3em")
+    let natural = control_size(p.doc,id,11.0)
+    assert natural.w == 33.0 && natural.ratio == 3.0
+    p.doc.set_attr(id,base.atom.WIDTH,"100%")
+    let ratio = control_size(p.doc,id,11.0)
+    assert ratio.w == 0.0 && ratio.h == 0.0 && ratio.ratio == 3.0
+}

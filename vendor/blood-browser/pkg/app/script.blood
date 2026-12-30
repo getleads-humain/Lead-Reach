@@ -1,0 +1,172 @@
+/// A saved program runs in a plain Blood JS realm. No web bindings, module
+/// loader, files, timers, environment, subprocesses or native JS libraries.
+/// Its only effects are the JSON requests validated by the tool broker.
+namespace app
+
+priv const SCRIPT_BRIDGE:str = """
+(function(names, main) {
+  'use strict';
+  const parse=JSON.parse, stringify=JSON.stringify, queue=[], page=Object.create(null);
+  let done=false, error='', result, last, pending;
+  function request(name, args, image) {
+    return new Promise((resolve,reject) => {
+      queue.push({msg:stringify({name,args,image}), resolve, reject, name});
+    });
+  }
+  for(const name of names) {
+    page[name]=function(x,y) {
+      let args=x, image;
+      if(name==='evaluate' && typeof x==='function') x='('+String(x)+')()';
+      if(name==='extract' && x && !x.schema) args={schema:x};
+      else if(name==='wait' && typeof x==='number') args={ms:x};
+      else if(name==='scroll' && typeof x==='number') args={y:x};
+      else if(typeof x==='string') {
+        if(name==='screenshot') { image=x; args={}; }
+        else if(name==='goto') args={url:x};
+        else if(name==='search') args={query:x};
+        else if(name==='evaluate') args={expression:x};
+        else if(name==='press') args={key:x};
+        else if(name==='tabs'||name==='cookies') args={action:x};
+        else {
+          args={selector:x};
+          if(name==='fill'||name==='select') args.value=y;
+          if(name==='check') args.checked=y;
+        }
+      }
+      return request(name,args===undefined?{}:args,image);
+    };
+  }
+  Object.freeze(page);
+  const logs=[];
+  const console=Object.freeze({log(...values){if(logs.length<100)logs.push(values.map(String).join(' '))}});
+  main(page,console).then(v=>{done=true;result=v},e=>{done=true;error=String(e&&e.stack||e)||'Error'});
+  return function(reply) {
+    if(reply!==undefined) {
+      const r=parse(reply), step=pending;
+      pending=undefined;
+      if(r.failed) step.reject(new Error(step.name+': '+r.text));
+      else {
+        last=r.text;
+        if(['extract','links','structured_data','evaluate'].includes(step.name)) {
+          try {last=parse(last)} catch {}
+        }
+        step.resolve(last);
+      }
+      return '';
+    }
+    if(error) return stringify({error});
+    if(queue.length) {
+      pending=queue.shift();
+      return pending.msg;
+    }
+    if(!done) return stringify({error:'Pending promise with no page work. Await a page operation.'});
+    const v=result===undefined?last:result;
+    return stringify({done:true,text:typeof v==='string'?v:(stringify(v)||''),logs});
+  };
+})
+"""
+
+priv fn script_names() -> str {
+    let names:Vec<str> = []
+    for t in browser_tools() { names.push(q(t.name)) }
+    "[${std.text.join(names,",")}]"
+}
+
+priv fn script_tick(mut rt:js.Runtime,root:js.Root,response:str) -> str fails { js.Throw } {
+    let next = rt.rooted(root)
+    if response != "" {
+        let v = rt.str(response)
+        let _ = rt.call(next,js.UNDEFINED,[v])?
+    }
+    rt.run_jobs()?
+    let s = rt.call(next,js.UNDEFINED,[])?
+    if !s.is_string() || rt.str_len(s) > 2097152 { fail rt.range_error("Script message must be under 2 MiB") }
+    rt.to_utf8(s)
+}
+
+priv fn script_readonly(name:str,args:std.json.Value) -> bool {
+    if name is "goto" | "search" { return true }
+    if name is "tabs" | "cookies" { return j_str(args,"action") is "" | "list" }
+    if tool_named(name) is .Some(t) { return t.read }
+    false
+}
+
+priv fn script_image(f:Front,leaf:str,png:str) -> ToolResult needs { std.sys.Fs } {
+    if leaf == "" { return ToolResult { text:base.own(png) } }
+    let dir = f.cfg.tool_policy.downloads.clone()
+    if dir == "" || leaf != safe_name(leaf) || leaf.contains(":") || !leaf.ends_with(".png") {
+        return tool_bad("Choose --download-dir DIR and a plain .png filename")
+    }
+    let bytes = std.enc.base64_decode_vec(png,.Standard) ?? return tool_bad("Invalid PNG")
+    let path = save_download(dir,leaf,bytes)
+    if path == "" { return tool_bad("Could not save PNG") }
+    ToolResult { text:path }
+}
+
+priv fn script_run_local(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,source:str,verify:bool) -> str needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+    if source.len() > 1048576 { fail bad("Scripts are limited to 1 MiB") }
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.set_heap_limit(67108864)
+    rt.set_deadline(web.deadline_in(3000))
+    let body = "$SCRIPT_BRIDGE(${script_names()}, async function(page,console){ 'use strict';\n$source\n})"
+    let controller = rt.eval_script(body,"saved-script.js") catch {
+        js.Throw { v } => fail bad("Script: ${agent_safe(tool_mask(tool_short(rt.format_uncaught(v),512),a.hidden))}")
+    }
+    let root = rt.root(controller)
+    let reply = ""
+    for step in 0..1001 {
+        rt.set_deadline(web.deadline_in(3000))
+        let msg = script_tick(mut rt,root,reply) catch {
+            js.Throw { v } => fail bad("Script step $step: ${agent_safe(tool_mask(tool_short(rt.format_uncaught(v),512),a.hidden))}")
+        }
+        let v = std.json.Value.parse(msg) ?? fail bad("Invalid page API request")
+        if j_has(v,"error") { fail bad("Script step $step: ${agent_safe(tool_mask(tool_short(j_str(v,"error"),700),a.hidden))}") }
+        if j_bool(v,"done",false) {
+            if !verify && !a.trace {
+                let logs = j_at(v,"logs")
+                for i in 0..logs.len() {
+                    if logs.at_view(i) is .Some(line) { std.sys.Stdio.eprintln(agent_safe(tool_mask(tool_short(line.as_str() ?? "",4096),a.hidden))) }
+                }
+            }
+            return tool_mask(tool_mask(j_str(v,"text"),a.browser.masks),a.hidden)
+        }
+        if step >= 1000 { break }
+        let name = j_str(v,"name")
+        let args = j_at(v,"args")
+        if name == "upload" && j_has(args,"attachment") {
+            args = script_attached(a,args)?
+        }
+        if verify && !script_readonly(name,args) { fail bad("Refusing to verify a state-changing call") }
+        let r = agent_whole(mut f,mut a,signals,name,args,1900000)?
+        if a.cancelled { fail bad("Cancelled") }
+        if !r.failed && r.png != "" {
+            if verify { r = ToolResult { text:"PNG" } }
+            else { r = script_image(f,j_str(v,"image"),r.png) }
+        }
+        reply = "{\"failed\":${r.failed},\"text\":${q(r.text)}}"
+    }
+    fail bad("Script exceeded 1000 steps")
+}
+
+/// Rebind a recorded upload only from explicitly attached inputs. The
+/// program can choose a basename, never a path. No implicit folder scan.
+priv fn script_attached(a:Agent,args:std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { ApiError } {
+    let name = j_str(args,"attachment")
+    if name == "" || name != safe_name(name) || name != j_str(args,"filename") || j_has(args,"data") {
+        fail bad("Expected the original upload filename as the attachment name.")
+    }
+    let path = ""
+    for item in a.opts.attachments {
+        let start = if (try item.rfind("/")) is .Ok(i) { i+1 } else { 0 }
+        if item[start..] != name { continue }
+        if path != "" { fail bad("Two attachments have that name. Supply just one.") }
+        path = item.clone()
+    }
+    if path == "" { fail bad("Missing upload. Supply --attach PATH with basename $name.") }
+    let b = std.sys.Fs.read_regular_bounded_nofollow(path,1048576) ?? fail bad("Upload needs a regular file up to 1 MiB.")
+    let obj = std.json.object()
+    for k in j_keys(args) { if k != "attachment" { obj.push(k,j_at(args,k)) } }
+    obj.push("data",.Str(std.enc.base64_str(b.view_of(),.Standard)))
+    std.json.ObjectBuilder.finish(move obj)
+}

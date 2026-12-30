@@ -1,0 +1,481 @@
+namespace app
+
+priv const INTRO: str = """
+blood-browser COMMAND [OPTIONS] URL ...
+
+START HERE
+  screenshot URL -o page.png        Capture a page you can inspect
+  markdown URL                      Read a page as clean Markdown
+  text URL                          Extract plain text for a quick pass
+  html URL                          Save page markup
+  links URL                         List links as JSON
+  metadata URL                      Read document metadata as JSON
+  tables URL --format csv           Export tables as JSON or CSV
+
+AUTOMATE A WORKFLOW
+  render URL --outputs LIST         Produce JSON output from one visit
+  extract URL --spec JSON           Pull structured data with CSS selectors
+  eval URL --script JS              Run JavaScript in the page
+  pdf URL -o page.pdf               Print a page to PDF
+  run FILE.js                       Execute a page script without a model
+
+CONNECT & OPERATE
+  serve                             Run the HTTP API
+  serve --cdp --port 9222           Drive the browser through DevTools
+  serve --webdriver                 Run a WebDriver-compatible server
+  mcp                               Offer browser tools over stdio
+  serve --mcp                       Offer Streamable HTTP MCP
+  agent                             Browse interactively or run one task
+
+UTILITY
+  doctor                            Check this host
+  version                           Print the version
+  reference                         Print environment and job errors as JSON
+  help                              Show this guide
+
+URLs default to https:// (http:// for localhost). Use --html for literal HTML.
+Next: blood-browser screenshot https://example.com -o page.png
+More: blood-browser COMMAND --help · safe first step: blood-browser doctor
+"""
+
+priv const TTY_MARK: str = "\u{1b}[38;5;160m      ▄\n     ▟█▙\n    ▟███▙\u{1b}[0m\n\u{1b}[38;5;196m   ▟█▀████\u{1b}[0m\n\u{1b}[38;5;203m   ██▄████\u{1b}[0m\n\u{1b}[38;5;160m    ▀███▀\u{1b}[0m\n\n\u{1b}[1mBLOOD BROWSER\u{1b}[0m\nCapture, inspect and automate web pages.\n"
+
+
+priv fn root_help(tty: bool, color: bool) -> str {
+    if !tty || !color { return INTRO.clone() }
+    let red = "\u{1b}[1;38;5;160m"
+    let reset = "\u{1b}[0m"
+    let help = INTRO.replace("START HERE", "${red}START HERE$reset")
+        .replace("AUTOMATE A WORKFLOW", "${red}AUTOMATE A WORKFLOW$reset")
+        .replace("CONNECT & OPERATE", "${red}CONNECT & OPERATE$reset")
+        .replace("UTILITY", "${red}UTILITY$reset")
+    "$TTY_MARK\n$help"
+}
+
+priv fn color_help() -> str needs { std.sys.Stdio, std.sys.Env } {
+    root_help(std.sys.Stdio.is_tty(1), !std.sys.Env.var("NO_COLOR").is_some() && std.sys.Env.var("TERM") != .Some("dumb"))
+}
+
+priv const EXIT_HELP: str = """
+Multiple URLs: stdout is ordered JSON Lines, or put {n} in the output path (1-based).
+Exit: 0 success, 2 usage, 3 I/O, 4 load or policy, 5 timeout, 6 render or worker.
+For several URLs the highest error code wins.
+"""
+
+priv fn option(mut s: cli.Spec, name: str, short: str, help: str) {
+    let kind: cli.Kind = if name is "header" | "cookie" | "block" | "block-hosts" | "allow-origin" { .Many } else { .Maybe }
+    let _ = cli.arg(mut s, cli.ROOT_CMD, name.clone(), kind, cli.Attrs {
+        role: .Option { long: name.clone(), short: short.clone(), aliases: match name { "timeout" => ["timeout-ms"], "wait-for" => ["wait-selector"], _ => [] } }, help: help.clone()
+    })
+}
+
+priv fn flag(mut s: cli.Spec, name: str, help: str) {
+    let _ = cli.arg(mut s, cli.ROOT_CMD, name.clone(), .Flag, cli.Attrs {
+        role: .Flag { long: name.clone(), aliases: if name == "no-javascript" { ["no-js"] } else { [] } }, help: help.clone()
+    })
+}
+
+priv fn page_spec_with_intro(move intro: str) -> cli.Spec {
+    let s = cli.root("blood-browser", move intro)
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "url", .Many, cli.Attrs { role: .Positional { value_name: "URL" } })
+    option(mut s, "output", "o", "File, or - for stdout (default)")
+    flag(mut s, "sync", "Flush output files and parent directories for power-loss durability")
+    option(mut s, "concurrency", "j", "Parallel pages, 1..64 (default 4)")
+    option(mut s, "urls-file", "", "More URLs from a text file, one per line, or - for stdin; lines starting with # are skipped")
+    option(mut s, "html", "", "Use literal HTML; URL sets the base")
+    option(mut s, "viewport", "", "WIDTHxHEIGHT in CSS pixels (1280x720)")
+    option(mut s, "width", "", "Viewport width")
+    option(mut s, "height", "", "Viewport height")
+    option(mut s, "scale", "", "Device scale, 0.1..8 (1)")
+    option(mut s, "paper", "", "PDF: letter (default), legal, A4, A3, or CSS dimensions")
+    option(mut s, "margin", "", "PDF: 1 to 4 CSS lengths (default 28pt)")
+    option(mut s, "page-ranges", "", "PDF: one-based pages, e.g. 1,3-5,8-")
+    flag(mut s, "landscape", "PDF: turn paper sideways")
+    flag(mut s, "print-background", "PDF: include backgrounds")
+    flag(mut s, "header-footer", "PDF: document title and page numbers in margins")
+    flag(mut s, "tagged-pdf", "PDF: tag headings, paragraphs and table cells")
+    flag(mut s, "full-page", "Capture the whole page")
+    option(mut s, "selector", "", "Limit output to a CSS selector")
+    option(mut s, "format", "", "Screenshot: png or jpeg (default png unless .jpg/.jpeg); tables: json or csv")
+    option(mut s, "fixed-font", "", "Installed family to prefer for generic monospace")
+    option(mut s, "text-aa", "", "Screenshot text antialiasing: grayscale (default) or lcd")
+    option(mut s, "quality", "", "JPEG quality 1..100 (80)")
+    flag(mut s, "transparent", "Keep transparent background")
+    option(mut s, "animations", "", "Screenshot: run, finish (default) or freeze CSS animations")
+    flag(mut s, "no-links", "Omit link destinations from Markdown")
+    flag(mut s, "no-images", "Omit images from Markdown")
+    flag(mut s, "prefer-markdown", "markdown: request text/markdown first, with HTML fallback")
+    flag(mut s, "main-only", "Extract just the main content")
+    option(mut s, "wait-until", "", "settled (default), load, domcontentloaded, networkidle0 or networkidle2")
+    option(mut s, "wait-for", "", "Wait for a selector")
+    option(mut s, "wait-function", "", "Wait for a truthy JavaScript expression")
+    option(mut s, "delay-ms", "", "Extra wait in milliseconds")
+    option(mut s, "advance-ms", "", "Let this much page time pass after loading, without waiting for it: timers and script animations run")
+    option(mut s, "settle-ms", "", "Soft limit on script settling, in milliseconds (5000)")
+    option(mut s, "timeout", "", "Total timeout in milliseconds (30000)")
+    option(mut s, "header", "H", "Name: value (repeatable)")
+    option(mut s, "cookie", "b", "name=value (repeatable)")
+    option(mut s, "cookie-file", "", "JSON object or array, Netscape file or name=value lines")
+    option(mut s, "user-agent", "A", "User-Agent header")
+    option(mut s, "language", "", "Accept-Language header")
+    option(mut s, "proxy", "", "HTTP(S) or SOCKS5 proxy URL")
+    option(mut s, "no-proxy", "", "Comma-separated hosts to bypass proxy")
+    flag(mut s, "block-private-networks", "Refuse private, loopback and link-local addresses, and local files")
+    option(mut s, "allow-origin", "", "Contact only this exact origin, and no local files: https://example.org (repeatable)")
+    flag(mut s, "insecure", "Skip TLS certificate verification")
+    flag(mut s, "no-javascript", "Disable page scripts")
+    flag(mut s, "dark", "Prefer dark mode")
+    option(mut s, "block-hosts", "", "Hosts not to contact, subdomains included: ads.example,stats.example (repeatable)")
+    option(mut s, "block", "", "image,font,style,script,media (repeatable)")
+    option(mut s, "script", "", "JavaScript source for eval, or @FILE (@- for stdin)")
+    option(mut s, "spec", "", "Extraction specification as JSON, or @FILE (@- for stdin)")
+    option(mut s, "actions", "", "Ordered actions as a JSON array, or @FILE (@- for stdin)")
+    option(mut s, "outputs", "", "render: comma-separated screenshot,markdown,html,text,data (data is what --script gives)")
+    option(mut s, "cookie-jar", "", "Read and update a JSON cookie jar (one URL)")
+    option(mut s, "clock-ms", "", "The date pages see, in Unix milliseconds, for repeatable runs")
+    option(mut s, "seed", "", "Text that fixes Math.random, for repeatable runs")
+    option(mut s, "timezone", "", "Time zone for Date and Intl: UTC or numeric offsets always work; named IANA zones need host zoneinfo")
+    flag(mut s, "json", "JSON envelope with data, content or base64")
+    flag(mut s, "timings", "Include stage timings in JSON")
+    cli.with_after_help(move s, EXIT_HELP)
+}
+
+priv fn page_spec() -> cli.Spec { page_spec_with_intro(INTRO.clone()) }
+
+priv fn values(m: cli.Matches, key: str) -> Vec<str> { cli.texts(m, cli.ROOT_CMD, key) }
+priv fn has(m: cli.Matches, key: str) -> bool { cli.count_hits(m, cli.ROOT_CMD, key) > 0 }
+priv fn value(m: cli.Matches, key: str, fallback: str) -> str {
+    let v = values(m, key)
+    if v.len() > 0 { v[0].clone() } else { base.own(fallback) }
+}
+
+priv fn number(m: cli.Matches, key: str, fallback: u64, lo: u64, hi: u64) -> u64 fails { ApiError } {
+    want_u64(key, .Str(value(m, key, "$fallback")), true, lo, hi)?
+}
+
+priv fn cookies_from(mut r: ApiRequest, text: str) fails { ApiError } {
+    if text.trim().starts_with("{") || text.trim().starts_with("[") {
+        let v = std.json.decode_value_bytes(text, 16) ?? fail bad("invalid JSON in cookie file")
+        set_field(mut r, "cookies", v, false)?
+        return
+    }
+    for line in text.lines() {
+        let http = line.starts_with("#HttpOnly_")
+        if line.trim() == "" || (line.starts_with("#") && !http) { continue }
+        if !line.contains("\t") { r.job.cookies.push(cookie_text(line)?); continue }
+        let fields = line.split("\t")
+        if fields.len() != 7 { fail bad("expected seven tab-separated fields in cookie file") }
+        let host = if http { base.own(fields[0][10..]) } else { fields[0].clone() }
+        if fields[1] == "TRUE" && !host.starts_with(".") { host = ".$host" }
+        r.job.cookies.push(cookie_pair(CookieSpec {
+            domain: host, path: fields[2].clone(), secure: fields[3] == "TRUE", http_only: http
+            expires: std.num.parse_i64(fields[4]) ?? fail bad("invalid cookie expiry")
+            name: fields[5].clone(), value: fields[6].clone()
+        })?)
+    }
+}
+
+/// One URL per line. Tolerates what Windows editors and shells add: a byte order mark and CRLF.
+priv fn listed_urls(mut urls: Vec<str>, text: str) fails { ApiError } {
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let before = urls.len()
+    let n: u64 = 0
+    for line in text[start..].lines() {
+        n += 1
+        let url = line.trim()
+        if url == "" || url.starts_with("#") { continue }
+        let address = tidy_url(url) catch { ApiError { message, .. } => fail bad("--urls-file line $n: $message") }
+        let _ = std.url.parse(address) ?? fail bad("--urls-file line $n: invalid URL")
+        urls.push(move address)
+    }
+    if urls.len() == before { fail bad("no URLs in --urls-file") }
+}
+
+priv fn read_urls_file(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path != "-" { return std.sys.Fs.read(path)? }
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv struct Batch {
+    job: Job
+    urls: Vec<str>
+    output: str
+    synced: bool
+    jar: str = ""
+    json: bool
+    width: u64
+}
+
+priv fn batch(what: What, m: cli.Matches) -> Batch needs { std.sys.Fs, std.sys.Stdio } fails { ApiError, std.sys.IoError } {
+    let r = ApiRequest { job: Job { what, native_depth: NATIVE_DEPTH } }
+    let stdin = ""
+    for name in ["paper","margin","page-ranges","html","width","height","scale","selector","format","text-aa","fixed-font","quality","animations","wait-until","wait-for","wait-function","delay-ms","advance-ms","settle-ms","timeout","header","cookie","user-agent","language","proxy","no-proxy","script","spec","clock-ms","seed","timezone"] {
+        let key = if name == "timeout" { "timeout_ms" } else { name.replace("-", "_") }
+        for v in values(m, name) {
+            let text = if name is "script" | "spec" { option_text(name, v, mut stdin)? } else { v.clone() }
+            set_field(mut r, key, .Str(text), true)?
+        }
+    }
+    for name in ["landscape","print-background","header-footer","tagged-pdf","dark","full-page","transparent","main-only","prefer-markdown","insecure","json","timings"] {
+        if has(m, name) { set_field(mut r, name.replace("-", "_"), .Bool(true), true)? }
+    }
+    if has(m, "viewport") {
+        if has(m, "width") || has(m, "height") { fail bad("choose --viewport or --width and --height") }
+        let dims = value(m, "viewport", "").ascii_lower_str().split("x")
+        if dims.len() != 2 { fail bad("write --viewport as WIDTHxHEIGHT") }
+        set_field(mut r, "width", .Str(dims[0].clone()), true)?
+        set_field(mut r, "height", .Str(dims[1].clone()), true)?
+    }
+    if has(m, "actions") {
+        let v = std.json.decode_value_bytes(option_text("actions", value(m, "actions", ""), mut stdin)?, 16) ?? fail bad("invalid actions JSON")
+        set_field(mut r, "actions", v, false)?
+    }
+    if has(m, "outputs") {
+        for name in value(m, "outputs", "").split(",") { add_output(mut r.job, name.trim_view())? }
+    }
+    if has(m, "cookie-file") {
+        let bytes = std.sys.Fs.read(value(m, "cookie-file", ""))?
+        cookies_from(mut r, std.text.from_utf8_slice(bytes) ?? fail bad("cookie file isn't UTF-8"))?
+    }
+    if has(m, "block") { set_field(mut r, "block", .Str(std.text.join(values(m, "block"), ",")), true)? }
+    if has(m, "block-hosts") { set_field(mut r, "block_hosts", .Str(std.text.join(values(m, "block-hosts"), ",")), true)? }
+    for v in values(m, "allow-origin") {
+        let site = exact_origin(v)?
+        if r.job.allow_origins.len() >= 128 { fail bad("At most 128 allowed origins") }
+        r.job.allow_origins.push(site)
+    }
+    if has(m, "block-private-networks") { r.job.allow_private = false }
+    // A file: URL has neither a network address nor an origin to check, so either limit refuses it.
+    r.job.allow_file = r.job.allow_private && r.job.allow_origins.is_empty()
+    r.job.links = !has(m, "no-links")
+    r.job.images = !has(m, "no-images")
+    r.job.scripts = !has(m, "no-javascript")
+    let urls: Vec<str> = []
+    let operands = values(m, "url")
+    if operands.len() >= 2 {
+        if what is .Evaluate && r.job.source == "" { r.job.source = option_text("script", operands.pop() ?? "", mut stdin)? }
+        if what is .Extract && r.job.spec == "" { r.job.spec = option_text("spec", operands.pop() ?? "", mut stdin)? }
+    }
+    for url in operands { urls.push(tidy_url(url)?) }
+    if has(m, "urls-file") {
+        let bytes = read_urls_file(value(m, "urls-file", ""))?
+        listed_urls(mut urls, std.text.from_utf8_slice(bytes) ?? fail bad("--urls-file isn't UTF-8"))?
+    }
+    if urls.len() == 0 { urls.push("") }
+    r.job.url = urls[0].clone()
+    check_job(r.job)?
+    let output = value(m, "output", "-")
+    if !has(m, "format") && (output.ascii_lower_str().ends_with(".jpg") || output.ascii_lower_str().ends_with(".jpeg")) {
+        r.job.format = .Jpeg
+    }
+    if urls.len() > 1 && output != "-" && !output.contains("{n}") { fail bad("use {n} in --output for multiple URLs") }
+    let width = number(m, "concurrency", 4, 1, 64)?
+    let json = r.json || r.job.timings || (urls.len() > 1 && output == "-")
+    Batch { job: move r.job, urls, output, synced: has(m, "sync"), json, width }
+}
+
+priv fn page_exit(kind: FailKind) -> u8 {
+    match kind {
+        .None => 0
+        .BadJob | .BadUrl => 2
+        .Timeout => 5
+        .Script | .NoSuchElement | .Unsupported | .Internal => 6
+        _ => 4
+    }
+}
+
+priv fn emit(b: Batch, n: u64, move o: Output) -> u8 needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    let code = page_exit(o.fail)
+    if !b.json {
+        for note in o.notes {
+            if note == "page did not settle" { std.sys.Stdio.eprintln("blood-browser: $note") }
+        }
+        let pending = pending_request_note(o.pending_requests)
+        if pending != "" { std.sys.Stdio.eprintln("blood-browser: $pending") }
+        if cut_short(b.job, o) { std.sys.Stdio.eprintln("blood-browser: page $n: ${web.CUT_NOTE}") }
+    }
+    if code != 0 {
+        std.sys.Stdio.eprintln("blood-browser: page $n: ${fail_code(o.fail)}: ${o.message}")
+        if !b.json { return code }
+    }
+    let data = if !o.ok() { std.bytes.Bytes.into_vec(error_body(fail_code(o.fail), o.message, "$n")) }
+        else if b.json { std.bytes.Bytes.into_vec(output_json(o, "$n")) }
+        else { std.mem.take(mut o.body) }
+    if b.output == "-" {
+        std.sys.Stdio.write_out(data)?
+    } else {
+        // Keep private staging, permission preservation and atomic publication.
+        // Generated files need not stall on two disk flushes unless requested.
+        let path = b.output.replace("{n}", "$n")
+        std.os.replace_file(path, data, if b.synced { .Synced } else { .RenameOnly }) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path)
+        }
+    }
+    code
+}
+
+/// Whether the end of the page is missing from the result. Text, Markdown and the like are read from the document,
+/// so they are complete even if a script had such a page laid out.
+priv fn cut_short(job: Job, o: Output) -> bool {
+    let laid_out = match job.what {
+        .Screenshot | .Pdf | .Evaluate => true
+        .Render => job.outputs.is_empty() || job.outputs.contains(.Screenshot) || job.outputs.contains(.Evaluate)
+        _ => false
+    }
+    laid_out && o.notes.any({ note => note == web.CUT_NOTE })
+}
+
+/// A bare URL needs neither the option grammar nor a copy of the arguments.
+/// Use the ordinary validations and job defaults, including for errors.
+priv fn parse_batch(what: What, args: Vec<str>) -> Batch needs { std.sys.Fs, std.sys.Stdio } fails { ApiError, cli.Usage, std.sys.IoError } {
+    if args.len() == 2 && !args[1].starts_with("-") {
+        let job = Job { what, url: tidy_url(args[1])?, native_depth: NATIVE_DEPTH }
+        check_job(job)?
+        let urls: Vec<str> = [job.url.clone()]
+        return Batch { job: move job, urls, output: "-", synced: false, json: false, width: 4 }
+    }
+    let m = cli.matches(page_spec(), args.slice(1, args.len()))?
+    let b = batch(what, m)?
+    let jar = value(m, "cookie-jar", "")
+    if has(m, "cookie-jar") {
+        if jar == "" || jar == "-" || jar == b.output.replace("{n}", "1") || b.urls.len() != 1 { fail bad("use a separate cookie jar path with one URL") }
+        b.job.session_jar = .Some([])
+        if std.sys.Fs.exists(jar)? {
+            let bytes = std.sys.Fs.read(jar)?
+            b.job.session_jar = .Some(std.json.decode_bytes<Vec<net.Cookie>>(bytes) ?? fail bad("invalid cookie jar"))
+        }
+    }
+    b.jar = move jar
+    move b
+}
+
+/// Translate one-shot Chrome PDF launches before remote-debugging flags
+/// can start a server. A native command may contain a flag as a literal.
+priv fn chrome_pdf_args(args: Vec<str>) -> Option<Vec<str>> fails { ApiError } {
+    let first = args.get(0) ?? return .None
+    if what_of(first).is_some() || first is "serve" | "help" | "doctor" | "version" | "reference" { return .None }
+    let output: Option<str> = .None
+    let header = true
+    let flag = "--print-to-pdf="
+    let budget_flag = "--virtual-time-budget="
+    let budget: str = ""
+    let urls: Vec<str> = []
+    let options = true
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") {
+            if a.starts_with("/") && !a.starts_with("//") {
+                // Escape the filename before URL trimming or parsing. Only path separators stay literal.
+                let path: str = ""
+                std.url.encode_component(mut path, a)
+                let escaped = path.replace("%2F", "/")
+                urls.push("file://$escaped")
+            } else { urls.push(a) }
+            continue
+        }
+        if !options { continue }
+        if a == "--" { options = false; continue }
+        // Do not treat a launcher's next argument as either a URL or a switch.
+        if launch_takes_value(a) {
+            if i < args.len() { i += 1 }
+            continue
+        }
+        if a == "--print-to-pdf" { output = .Some("output.pdf") }
+        if a.starts_with(flag) {
+            if a.len() == flag.len() { fail bad("--print-to-pdf needs a nonempty output path after =") }
+            output = .Some(base.own(a[flag.len()..]))
+        }
+        if a == "--no-pdf-header-footer" { header = false }
+        if a.starts_with(budget_flag) { budget = base.own(a[budget_flag.len()..]) }
+    }
+    let .Some(path) = output else { return .None }
+    let out: Vec<str> = ["pdf", "-o", path]
+    if budget != "" {
+        let ms = std.num.min(number_in("--virtual-time-budget", budget, std.u64.MAX)?, 600_000)
+        out.push("--advance-ms=$ms")
+    }
+    for url in urls { out.push(url.clone()) }
+    if header { out.push("--header-footer") }
+    out.push("--print-background")
+    .Some(out)
+}
+
+/// Only the network flags of a Chrome launch. One for a server must not stop a one-shot PDF,
+/// and Chrome on Linux and macOS leaves `--lang` out of Accept-Language.
+priv fn chrome_network(args: Vec<str>) -> CdpPageConfig fails { ApiError } {
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() && args[i] != "--" {
+        let a = args[i].clone()
+        i += 1
+        let name = base.own(a[..a.find("=") ?? a.len()])
+        let network = name is "--user-agent" | "--proxy-server" | "--no-proxy-server" | "--proxy-bypass-list" | "--host-resolver-rules" | "--ignore-certificate-errors"
+        if network { kept.push(a.clone()) }
+        if launch_takes_value(a) && i < args.len() {
+            if network { kept.push(args[i].clone()) }
+            i += 1
+        }
+    }
+    let c = cdp_config(kept, "")?
+    c.page.clone()
+}
+
+priv fn command(args: Vec<str>, entered: u64) -> u8 needs { jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, cli.Usage, std.sys.IoError } {
+    let cmd = args.get(0) ?? "help"
+    match cmd {
+        "version" | "--version" | "-V" => { std.sys.Stdio.write_out("blood-browser $VERSION\n")?; return 0 }
+        "serve" => {
+            if std.os.target() is .Windows { std.sys.Stdio.eprintln("blood-browser: serve is not available in the experimental Windows build. Use WSL: https://github.com/context-dot-dev/blood-browser/blob/main/docs/WINDOWS.md"); return 2 }
+            return serve(config(cli.matches(service_spec(), args.slice(1, args.len()))?)?)?
+        }
+        "reference" => { std.sys.Stdio.write_out(reference_json())?; return 0 }
+        "doctor" => return doctor()?
+        "help" | "--help" | "-h" => { let _ = cli.matches(page_spec_with_intro(color_help()), ["--help"])?; return 0 }
+        _ => ()
+    }
+    let what = what_of(cmd) ?? fail bad("unknown command: $cmd")
+    run_batch(parse_batch(what, args)?, entered)?
+}
+
+priv fn run_batch(b: Batch, entered: u64) -> u8 needs { jsjit.Native, std.sys.Host, std.tasks.Tasks, Sys, std.os.Libc, std.sys.ProcSys } fails { ApiError, std.sys.IoError } {
+    let jar: view str = b.jar
+    if b.urls.len() == 1 {
+        let setup_us = (std.perf.now_ns() - entered) / 1000
+        let out = render_cli(b.job)
+        if out.ok() && !jar.is_empty() {
+            let .Some(cookies) = out.session_jar else { fail bad("could not save cookie jar") }
+            let f = std.sys.AtomicFile.create(jar, 384)?
+            f.write_all(std.json.encode<Vec<net.Cookie>>(cookies)) catch {
+                err => { f.abort(); fail err }
+            }
+            f.commit()?
+        }
+        if b.job.timings { out.timings.push(Timing { stage: "cli setup", us: setup_us }) }
+        let code = emit(b, 1, move out)?
+        // Opt-in CLI-only monotonic timestamps. Keep absolute clocks out
+        // of the service and out of the usual JSON duration fields.
+        if b.job.timings && std.sys.Env.var("BLOOD_TRACE_CLI") == .Some("1") {
+            std.sys.Stdio.eprintln("cli-ns $entered ${std.perf.now_ns()}")
+        }
+        return code
+    }
+    if std.os.target() is .Windows {
+        let code:u8 = 0
+        for i in 0..b.urls.len() {
+            let job = b.job.clone()
+            job.url = b.urls[i].clone()
+            // Unlike Unix workers, the in-process renderer cannot be killed at the deadline.
+            // Discard a late result even if encoding finished successfully.
+            let deadline = std.perf.now_ns() + job.timeout_ms * 1_000_000
+            let out = render(job)
+            if std.perf.now_ns() >= deadline { out = Output.failed(.Timeout, "page deadline exceeded") }
+            code = std.num.max(code, emit(b, i + 1, move out)?)
+        }
+        return code
+    }
+    many(b)?
+}

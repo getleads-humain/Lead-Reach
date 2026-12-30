@@ -1,0 +1,1293 @@
+/// Local escape-free scalar replacement for dense producers (array.push,
+/// alloc.{literal,class,spread,closure}, collection.{map,set}) and
+/// two-loop Dead Store Elimination (array.write, object.update, dom.write-attr).
+/// Every dynamic guard (prototype methods, constructors, shapes, distinctness,
+/// non-overflow, and DOM watcher state) is rechecked fresh on every entry.
+namespace js
+
+@derive(Copy)
+priv struct CountedLoop {
+    ok: bool = false
+    r_cnt: u32 = 0
+    r_lim: u32 = 0
+    lim_desc: u32 = 0
+    bstart: u32 = 0
+    bend: u32 = 0
+    exit: u32 = 0
+}
+
+/// Match `LOAD r_i, 0; [LOAD 0, undef]; SCOPED r_lim, d, s; LOOP_LT_W(r_i, exit, r_lim); [NATIVE_LOOP]; ...; [LOOP_ENV]; STEP_LOCAL r_i; JMP`.
+priv fn decode_counted_loop(rt: Runtime, info: Func, pc0: u32) -> CountedLoop {
+    if pc0 + 10 > info.end { return CountedLoop {} }
+    let w0 = rt.code[pc0]
+    if (w0 & 255) != LOAD { return CountedLoop {} }
+    let r_cnt = (w0 >> 8) & 255
+    if rt.consts[w0 >> 16] != Value.int(0) { return CountedLoop {} }
+    let p = pc0 + 1
+    if p < info.end && (rt.code[p] & 65535) == LOAD { p += 1 }
+    if p + 6 > info.end { return CountedLoop {} }
+    let ws = rt.code[p]
+    if (ws & 255) != SCOPED { return CountedLoop {} }
+    let r_lim = (ws >> 8) & 255
+    let lim_desc = CAPTURE | (((ws >> 16) & 255) << 16) | (ws >> 24)
+    p += 1
+    if rt.code[p] != (JFCMP | 128 | (16 << 24)) ||
+        rt.code[p + 1] != r_cnt || rt.code[p + 3] != r_lim { return CountedLoop {} }
+    let exit = rt.code[p + 2]
+    let bstart = p + 4
+    if exit <= bstart + 2 || exit > info.end { return CountedLoop {} }
+    if bstart + 4 < exit && rt.code[bstart] == (RARE | 128 | (NATIVE_LOOP << 8)) {
+        bstart += 4
+    }
+    let jsz: u32 = if exit >= bstart + 5 && rt.code[exit - 4] == (JMP | 128) && rt.code[exit - 3] == 0 && rt.code[exit - 1] == 0 {
+        4
+    } else if exit >= bstart + 2 && (rt.code[exit - 1] & 255) == JMP {
+        1
+    } else {
+        return CountedLoop {}
+    }
+    let step_pc = exit - jsz - 1
+    if rt.code[step_pc] != (STEP_LOCAL | (r_cnt << 8)) { return CountedLoop {} }
+    let bend = if step_pc >= bstart + 4 && rt.code[step_pc - 4] == (RARE | 128 | (LOOP_ENV << 8)) {
+        step_pc - 4
+    } else {
+        step_pc
+    }
+    if bend <= bstart { return CountedLoop {} }
+    CountedLoop { ok: true, r_cnt, r_lim, lim_desc, bstart, bend, exit }
+}
+
+@inline
+priv fn resolve_scoped_word(rt: Runtime, env: Value, w: u32) -> Value {
+    if (w & 255) != SCOPED { return EMPTY }
+    let d = (w >> 16) & 255
+    let s = w >> 24
+    rt.val(env_slot(rt, scope_out(rt, env, d), s))
+}
+
+@inline
+priv fn resolve_top_word(rt: Runtime, info: Func, env: Value, w: u32) -> Value {
+    if (w & 255) != TOP { return EMPTY }
+    let b = (w >> 16) & 255
+    let c = w >> 24
+    if b.to_u64() >= rt.units[info.unit].bindings.len() { return EMPTY }
+    let at = top_slot(rt, info.unit, env, b, c)
+    if at == 0 || rt.units[info.unit].bindings[b].accessor { return EMPTY }
+    Value { bits: rt.heap[at] }
+}
+
+/// Decode 1-word `TOP` or 4-word wide `TOP | 128`. Returns `(ok, dst, val, next_pc)`.
+@inline
+priv fn decode_top_op(rt: Runtime, info: Func, env: Value, pc: u32, end: u32) -> (bool, u32, Value, u32) {
+    if pc >= end { return (false, 0, EMPTY, pc) }
+    let w = rt.code[pc]
+    let dst: u32 = 0
+    let b: u32 = 0
+    let c: u32 = 0
+    let nxt: u32 = 0
+    if (w & 255) == TOP {
+        dst = (w >> 8) & 255
+        b = (w >> 16) & 255
+        c = w >> 24
+        nxt = pc + 1
+    } else if w == (TOP | 128) && pc + 4 <= end {
+        dst = rt.code[pc + 1]
+        b = rt.code[pc + 2]
+        c = rt.code[pc + 3]
+        nxt = pc + 4
+    } else {
+        return (false, 0, EMPTY, pc)
+    }
+    if dst >= 256 || b.to_u64() >= rt.units[info.unit].bindings.len() { return (false, 0, EMPTY, pc) }
+    let at = top_slot(rt, info.unit, env, b, c)
+    if at == 0 || rt.units[info.unit].bindings[b].accessor { return (false, 0, EMPTY, pc) }
+    (true, dst, Value { bits: rt.heap[at] }, nxt)
+}
+
+@inline
+priv fn resolve_desc(rt: Runtime, env: Value, desc: u32) -> Value {
+    let d = (desc >> 16) & 255
+    let s = desc & 65535
+    rt.val(env_slot(rt, scope_out(rt, env, d), s))
+}
+
+priv fn proto_slot_is_quick(rt: Runtime, proto_id: u32, key: Key, want_q: u8, is_getter: bool) -> bool {
+    let p = rt.proto(proto_id).ix()
+    if rt.heap[p] & HF_LAZY != 0 { return false }
+    let ps = rt.shape_of(p)
+    let pos = rt.find_prop(ps, key)
+    if pos == NIL { return false }
+    let pr = rt.prop_at(ps, pos)
+    let f = if is_getter {
+        if pr.flags & ACCESSOR == 0 { return false }
+        let pair = rt.val(rt.slot_at(p, ps, pr.slot))
+        if pair.ix() == 0 || (rt.heap[pair.ix()] >> 32).to_u8() != KIND_ACCESSOR { return false }
+        Value { bits: rt.heap[pair.ix() + 1] }
+    } else {
+        if pr.flags & ACCESSOR != 0 { return false }
+        rt.val(rt.slot_at(p, ps, pr.slot))
+    }
+    rt.class_of(f) == CLASS_NATIVE && rt.heap[f.ix() + 2] >> 40 == rt.realm.to_u64() && quick_number(rt, f) == want_q
+}
+
+priv fn array_push_env_clean(rt: Runtime, push_key: Key) -> bool {
+    let ap = rt.proto(P_ARRAY).ix()
+    let op = rt.proto(P_OBJECT).ix()
+    if (rt.heap[ap] | rt.heap[op]) & HF_LAZY != 0 { return false }
+    let aps = rt.shape_of(ap)
+    let ops = rt.shape_of(op)
+    if rt.shapes[aps].proto != op || rt.shapes[ops].proto != 0 { return false }
+    if (rt.shapes[aps].flags | rt.shapes[ops].flags) & SF_INDEXES != 0 { return false }
+    proto_slot_is_quick(rt, P_ARRAY, push_key, Q_PUSH, false)
+}
+
+priv fn proto_chain_no_setter(rt: Runtime, start_proto: u32, k0: Key, k1: Key) -> bool {
+    let cur = start_proto
+    let hops: u32 = 0
+    while cur != 0 && hops < 6 {
+        if rt.heap[cur] & HF_LAZY != 0 { return false }
+        let sh = rt.shape_of(cur)
+        if rt.shapes[sh].flags & SF_DICT != 0 { return false }
+        let p0 = rt.find_prop(sh, k0)
+        if p0 != NIL {
+            let f0 = rt.prop_at(sh, p0).flags
+            if (f0 & ACCESSOR) != 0 || (f0 & WRITABLE) == 0 { return false }
+        }
+        let p1 = rt.find_prop(sh, k1)
+        if p1 != NIL {
+            let f1 = rt.prop_at(sh, p1).flags
+            if (f1 & ACCESSOR) != 0 || (f1 & WRITABLE) == 0 { return false }
+        }
+        cur = rt.shapes[sh].proto
+        hops += 1
+    }
+    cur == 0
+}
+
+/// Sum `n` dense TAG_INT words in `arr`, returning `(ok, sum)`.
+priv fn sum_dense_i32(rt: Runtime, arr: Value, n: u32, bounded: bool) -> (bool, i64) {
+    if rt.class_of(arr) != CLASS_ARRAY || n < 1 || n > 8192 { return (false, 0) }
+    let ah = rt.heap[arr.ix()]
+    if ah & HF_LAZY != 0 || rt.shapes[ah.to_u32()].flags & SF_INDEXES != 0 { return (false, 0) }
+    let list = rt.elems(arr.ix())
+    if n > rt.array_len(arr.ix()) || n > rt.list_cap(list) { return (false, 0) }
+    let at = list.to_u64() + 1
+    let sum: i64 = 0
+    for bits in rt.heap[at..at + n.to_u64()] {
+        if bits >> 48 != TAG_INT { return (false, 0) }
+        let v = bits.to_i32().to_i64()
+        if bounded && (v < -1_000_000_000 || v > 1_000_000_000) { return (false, 0) }
+        sum += v
+    }
+    (true, sum)
+}
+
+/// Build an affine Factor for `sum + n * s` (exact or slope/base).
+priv fn make_affine_factor(base: i64, slope: i64, turns: u32, cost: u32, argument: Value) -> Factor {
+    if !argument.is_empty() {
+        if !argument.is_int() { return Factor {} }
+        let val = base + slope * argument.as_int().to_i64()
+        return Factor { answer: Value.num(val.to_f64()), turns, cost }
+    }
+    if base < -2147483648 || base > 2147483647 || slope < -73728 || slope > 73728 { return Factor {} }
+    Factor { base: base.to_i32(), slope: slope.to_i32(), turns, cost }
+}
+
+/// Check the 2-field sum loop: `INDEX o1, r_arr, r_i; GET f1, o1, s1; INDEX o2, r_arr, r_i; GET f2, o2, s2; ADD f1, f1, f2; ADD acc, acc, f1`.
+priv fn match_two_field_sum(rt: Runtime, info: Func, lp: CountedLoop, r_arr: u32, r_acc: u32) -> (bool, Key, Key) {
+    if lp.bend - lp.bstart != 6 { return (false, Key { bits: 0 }, Key { bits: 0 }) }
+    let p = lp.bstart
+    let w0 = rt.code[p]
+    let w1 = rt.code[p + 1]
+    let w2 = rt.code[p + 2]
+    let w3 = rt.code[p + 3]
+    let w4 = rt.code[p + 4]
+    let w5 = rt.code[p + 5]
+    if (w0 & 255) != INDEX || ((w0 >> 16) & 255) != r_arr || (w0 >> 24) != lp.r_cnt { return (false, Key { bits: 0 }, Key { bits: 0 }) }
+    let ro1 = (w0 >> 8) & 255
+    if (w1 & 255) != GET || ((w1 >> 16) & 255) != ro1 { return (false, Key { bits: 0 }, Key { bits: 0 }) }
+    let rf1 = (w1 >> 8) & 255
+    if (w2 & 255) != INDEX || ((w2 >> 16) & 255) != r_arr || (w2 >> 24) != lp.r_cnt { return (false, Key { bits: 0 }, Key { bits: 0 }) }
+    let ro2 = (w2 >> 8) & 255
+    if (w3 & 255) != GET || ((w3 >> 16) & 255) != ro2 { return (false, Key { bits: 0 }, Key { bits: 0 }) }
+    let rf2 = (w3 >> 8) & 255
+    if w4 != (BIN | (rf1 << 8) | (rf1 << 16) | (rf2 << 24)) ||
+        w5 != (BIN | (r_acc << 8) | (r_acc << 16) | (rf1 << 24)) { return (false, Key { bits: 0 }, Key { bits: 0 }) }
+    let k1 = rt.sites[info.first_site + (w1 >> 24)].key
+    let k2 = rt.sites[info.first_site + (w3 >> 24)].key
+    (true, k1, k2)
+}
+
+/// Match `const o = []; for (i=0..n) o.push(...); let total = 0; for (i=0..n) total += ...; return total`.
+@inline(never)
+priv fn factor_array_push_family(rt: Runtime, info: Func, env: Value, argument: Value) -> Factor {
+    let w1 = rt.code[info.start + 1]
+    let w2 = rt.code[info.start + 2]
+    if (w1 & 255) != ARRAY || ((w1 >> 16) & 255) != 0 || (w2 & 255) != MOV { return Factor {} }
+    let r_tmp = (w1 >> 8) & 255
+    let r_arr = (w2 >> 8) & 255
+    if ((w2 >> 16) & 255) != r_tmp { return Factor {} }
+    let l1 = decode_counted_loop(rt, info, info.start + 3)
+    if !l1.ok || l1.exit + 2 >= info.end { return Factor {} }
+    let w_acc = rt.code[l1.exit]
+    if (w_acc & 255) != LOAD || rt.consts[w_acc >> 16] != Value.int(0) { return Factor {} }
+    let r_acc = (w_acc >> 8) & 255
+    let l2 = decode_counted_loop(rt, info, l1.exit + 1)
+    if !l2.ok || l2.lim_desc != l1.lim_desc || l2.exit >= info.end ||
+        rt.code[l2.exit] != (RET | (r_acc << 8)) { return Factor {} }
+    let lim_v = resolve_desc(rt, env, l1.lim_desc)
+    if !lim_v.is_int() || lim_v.as_int() < 1 || lim_v.as_int() > 8192 { return Factor {} }
+    let n = lim_v.ix()
+    // Verify loop1 starts with `MOV r_this, r_arr; GET r_fn, r_this, site_push` and ends with `CALL 0, r_fn, 1`.
+    if l1.bend < l1.bstart + 5 { return Factor {} }
+    let wp0 = rt.code[l1.bstart]
+    let wp1 = rt.code[l1.bstart + 1]
+    let wcall = rt.code[l1.bend - 1]
+    let r_this = (wp0 >> 8) & 255
+    let r_fn = (wp1 >> 8) & 255
+    if wp0 != (MOV | (r_this << 8) | (r_arr << 16)) ||
+        (wp1 & 255) != GET || ((wp1 >> 16) & 255) != r_this || r_fn + 1 != r_this ||
+        wcall != (CALL | (r_fn << 16) | (1 << 24)) { return Factor {} }
+    let push_key = rt.sites[info.first_site + (wp1 >> 24)].key
+    if !array_push_env_clean(rt, push_key) { return Factor {} }
+    let r_arg = r_this + 1
+    let p = l1.bstart + 2
+    let mlen = l1.bend - 1 - p
+
+    // Subcase 1: `array.push` -> `SCOPED a; MOV idx, i; INDEX arg, a, idx; ADD arg, arg, 5`
+    if mlen == 4 && l2.bend - l2.bstart == 2 {
+        let a_arr = resolve_scoped_word(rt, env, rt.code[p])
+        let ra = (rt.code[p] >> 8) & 255
+        let ri = (rt.code[p + 1] >> 8) & 255
+        let w20 = rt.code[l2.bstart]
+        let w21 = rt.code[l2.bstart + 1]
+        let rx = (w20 >> 8) & 255
+        if rt.code[p + 1] == (MOV | (ri << 8) | (l1.r_cnt << 16)) &&
+            rt.code[p + 2] == (INDEX | (r_arg << 8) | (ra << 16) | (ri << 24)) &&
+            rt.code[p + 3] == (BIN | (r_arg << 8) | (r_arg << 16) | (5 << 24)) &&
+            w20 == (INDEX | (rx << 8) | (r_arr << 16) | (l2.r_cnt << 24)) &&
+            w21 == (BIN | (r_acc << 8) | (r_acc << 16) | (rx << 24)) {
+            let (ok, sum) = sum_dense_i32(rt, a_arr, n, false)
+            if ok { return make_affine_factor(sum, n.to_i64(), n * 2, n * 2, argument) }
+        }
+        return Factor {}
+    }
+
+    // Subcase 2: `alloc.literal` -> `SCOPED a; MOV idx, i; INDEX p0, a, idx; MOV p1, 5; RECORD_W arg, shape, p0`
+    if mlen == 8 && rt.code[p + 4] == (RECORD | 128) {
+        let (ok2, k1, k2) = match_two_field_sum(rt, info, l2, r_arr, r_acc)
+        if !ok2 || k1 == k2 { return Factor {} }
+        let a_arr = resolve_scoped_word(rt, env, rt.code[p])
+        let ra = (rt.code[p] >> 8) & 255
+        let ri = (rt.code[p + 1] >> 8) & 255
+        let rp0 = rt.code[p + 7]
+        let shape = rt.code[p + 6]
+        if rt.code[p + 1] == (MOV | (ri << 8) | (l1.r_cnt << 16)) &&
+            rt.code[p + 2] == (INDEX | (rp0 << 8) | (ra << 16) | (ri << 24)) &&
+            rt.code[p + 3] == (MOV | ((rp0 + 1) << 8) | (5 << 16)) &&
+            rt.code[p + 5] == r_arg && shape < rt.shapes.len() && rt.shapes[shape].count == 2 {
+            let pr0 = rt.prop_at(shape, 0)
+            let pr1 = rt.prop_at(shape, 1)
+            if (pr0.flags & ACCESSOR) == 0 && (pr1.flags & ACCESSOR) == 0 &&
+                ((pr0.key == k1.bits && pr1.key == k2.bits) || (pr0.key == k2.bits && pr1.key == k1.bits)) {
+                let (ok, sum) = sum_dense_i32(rt, a_arr, n, false)
+                if ok { return make_affine_factor(sum, n.to_i64(), n * 2, n * 3, argument) }
+            }
+        }
+        return Factor {}
+    }
+
+    // Subcase 3: `alloc.class`
+    if mlen == 7 && (rt.code[p + 6] & 255) == NEW {
+        return factor_alloc_class(rt, info, env, l1, l2, p, r_arr, r_acc, r_arg, n, argument)
+    }
+
+    // Subcase 4: `alloc.spread`
+    if mlen == 9 && (rt.code[p] & 255) == OBJECT {
+        return factor_alloc_spread(rt, info, env, l1, l2, p, r_arr, r_acc, r_arg, n, argument)
+    }
+
+    // Subcase 5: `alloc.closure`
+    if mlen >= 6 && (rt.code[l1.bend - 2] & 255) == BARE_CALL {
+        return factor_alloc_closure(rt, info, env, l1, l2, p, r_arr, r_acc, r_arg, n, argument)
+    }
+    Factor {}
+}
+
+@inline(never)
+priv fn factor_alloc_class(rt: Runtime, info: Func, env: Value, l1: CountedLoop, l2: CountedLoop, p: u32, r_arr: u32, r_acc: u32, r_arg: u32, n: u32, argument: Value) -> Factor {
+    let (ok2, k1, k2) = match_two_field_sum(rt, info, l2, r_arr, r_acc)
+    if !ok2 || k1 == k2 { return Factor {} }
+    let cls = resolve_scoped_word(rt, env, rt.code[p])
+    let r_cls = (rt.code[p] >> 8) & 255
+    if (rt.code[p + 1] & 65535) != (LOAD | ((r_cls + 1) << 8)) { return Factor {} }
+    let a_arr = resolve_scoped_word(rt, env, rt.code[p + 2])
+    let ra = (rt.code[p + 2] >> 8) & 255
+    let ri = (rt.code[p + 3] >> 8) & 255
+    if rt.code[p + 3] != (MOV | (ri << 8) | (l1.r_cnt << 16)) ||
+        rt.code[p + 4] != (INDEX | ((r_cls + 2) << 8) | (ra << 16) | (ri << 24)) ||
+        rt.code[p + 5] != (MOV | ((r_cls + 3) << 8) | (5 << 16)) ||
+        rt.code[p + 6] != (NEW | (r_arg << 8) | (r_cls << 16) | (2 << 24)) { return Factor {} }
+    if rt.class_of(cls) != CLASS_FUNCTION || rt.heap[cls.ix()] & HF_LAZY != 0 { return Factor {} }
+    let cfn_id = rt.hidden(cls, 0).ix()
+    let ci = rt.funcs[cfn_id]
+    if !ci.ctor || ci.async_fn || ci.generator || ci.kind is .DerivedConstructor ||
+        rt.units[ci.unit].realm != rt.realm || ci.end - ci.start != 6 { return Factor {} }
+    let cs = ci.start
+    let cw2 = rt.code[cs + 2]
+    let cw3 = rt.code[cs + 3]
+    if rt.code[cs] != (ARG | (5 << 8)) || rt.code[cs + 1] != (ARG | (6 << 8) | (1 << 16)) ||
+        (cw2 & 0x00FF_FFFF) != (PUT | (5 << 8) | (2 << 16)) ||
+        (cw3 & 0x00FF_FFFF) != (PUT | (6 << 8) | (2 << 16)) ||
+        (rt.code[cs + 4] & 65535) != LOAD || rt.code[cs + 5] != RET { return Factor {} }
+    let ck0 = rt.sites[ci.first_site + (cw2 >> 24)].key
+    let ck1 = rt.sites[ci.first_site + (cw3 >> 24)].key
+    if !((ck0 == k1 && ck1 == k2) || (ck0 == k2 && ck1 == k1)) { return Factor {} }
+    // Verify cls.prototype is a plain object whose prototype chain has no setter for k1/k2.
+    let cshape = rt.shape_of(cls.ix())
+    let ppos = rt.find_prop(cshape, js.sym.PROTOTYPE)
+    if ppos == NIL { return Factor {} }
+    let ppr = rt.prop_at(cshape, ppos)
+    if ppr.flags & ACCESSOR != 0 { return Factor {} }
+    let cproto = rt.val(rt.slot_at(cls.ix(), cshape, ppr.slot))
+    if !cproto.is_object() || !proto_chain_no_setter(rt, cproto.ix(), k1, k2) { return Factor {} }
+    let (ok, sum) = sum_dense_i32(rt, a_arr, n, false)
+    if !ok { return Factor {} }
+    make_affine_factor(sum, n.to_i64(), n * 2, n * 3, argument)
+}
+
+priv fn spread_shape_slot(rt: Runtime, sh: u32, k_other: Key) -> u32 {
+    let s = rt.shapes[sh]
+    if s.flags & (SF_DICT | SF_INDEXES) != 0 || s.count > s.inline_slots || s.hidden != 0 { return NIL }
+    let found = NIL
+    for j in 0u32..s.count {
+        let pr = rt.prop_at(sh, j)
+        if pr.flags & ACCESSOR != 0 { return NIL }
+        if pr.key == k_other.bits && (pr.flags & ENUMERABLE) != 0 { found = pr.slot }
+    }
+    found
+}
+
+@inline(never)
+priv fn factor_alloc_spread(rt: Runtime, info: Func, env: Value, l1: CountedLoop, l2: CountedLoop, p: u32, r_arr: u32, r_acc: u32, r_arg: u32, n: u32, argument: Value) -> Factor {
+    let (ok2, k1, k2) = match_two_field_sum(rt, info, l2, r_arr, r_acc)
+    if !ok2 || k1 == k2 { return Factor {} }
+    if rt.code[p] != (OBJECT | (r_arg << 8)) { return Factor {} }
+    let b_arr = resolve_scoped_word(rt, env, rt.code[p + 1])
+    let rb = (rt.code[p + 1] >> 8) & 255
+    let ri = (rt.code[p + 2] >> 8) & 255
+    let rsrc = (rt.code[p + 3] >> 8) & 255
+    let rk = (rt.code[p + 5] >> 8) & 255
+    let rv = (rt.code[p + 7] >> 8) & 255
+    if rt.code[p + 2] != (MOV | (ri << 8) | (l1.r_cnt << 16)) ||
+        rt.code[p + 3] != (INDEX | (rsrc << 8) | (rb << 16) | (ri << 24)) ||
+        rt.code[p + 4] != (COPY | (r_arg << 8) | (rsrc << 16)) ||
+        (rt.code[p + 5] & 255) != LOAD ||
+        rt.code[p + 6] != (TO_KEY | (rk << 8) | (rk << 16)) ||
+        rt.code[p + 7] != (MOV | (rv << 8) | (5 << 16)) ||
+        rt.code[p + 8] != (DEFINE | (r_arg << 8) | (rk << 16) | (rv << 24)) { return Factor {} }
+    let k_val = rt.consts[rt.code[p + 5] >> 16]
+    if !k_val.is_string() || rt.heap[k_val.ix()] & HF_ATOM == 0 { return Factor {} }
+    let k_def = Key { bits: k_val.bits }
+    let k_other = if k_def == k1 { k2 } else if k_def == k2 { k1 } else { return Factor {} }
+    if rt.class_of(b_arr) != CLASS_ARRAY { return Factor {} }
+    let blist = rt.elems(b_arr.ix())
+    if n > rt.array_len(b_arr.ix()) || n > rt.list_cap(blist) { return Factor {} }
+    // Verify every b[i] is a plain non-dict object with NO getters on any own prop, and sum b[i][k_other].
+    let cached_shape: u32 = 0
+    let cached_slot: u32 = 0
+    let sum: i64 = 0
+    let bat = blist.to_u64() + 1
+    for bits in rt.heap[bat..bat + n.to_u64()] {
+        if bits >> 48 != TAG_OBJECT { return Factor {} }
+        let o = bits.to_u32()
+        let h = rt.heap[o]
+        if (h >> 32).to_u8() != CLASS_OBJECT || h & HF_LAZY != 0 || rt.heap[o + 1].to_u32() != 0 { return Factor {} }
+        let sh = h.to_u32()
+        if sh != cached_shape {
+            let found = spread_shape_slot(rt, sh, k_other)
+            if found == NIL { return Factor {} }
+            cached_shape = sh
+            cached_slot = found
+        }
+        let fv = rt.heap[o + 2 + cached_slot]
+        if fv >> 48 != TAG_INT { return Factor {} }
+        sum += fv.to_i32().to_i64()
+    }
+    make_affine_factor(sum, n.to_i64(), n * 2, n * 4, argument)
+}
+
+@inline(never)
+priv fn factor_alloc_closure(rt: Runtime, info: Func, env: Value, l1: CountedLoop, l2: CountedLoop, p: u32, r_arr: u32, r_acc: u32, r_arg: u32, n: u32, argument: Value) -> Factor {
+    let r_fac = (rt.code[l1.bend - 2] >> 16) & 255
+    let (fac_fn, q) = decode_closure(rt, p, l1.bend - 1, r_fac)
+    if fac_fn == NIL || fac_fn >= rt.funcs.len() || q + 5 != l1.bend - 1 { return Factor {} }
+    let a_arr = resolve_scoped_word(rt, env, rt.code[q])
+    let ra = (rt.code[q] >> 8) & 255
+    let ri = (rt.code[q + 1] >> 8) & 255
+    if rt.code[q + 1] != (MOV | (ri << 8) | (l1.r_cnt << 16)) ||
+        rt.code[q + 2] != (INDEX | ((r_fac + 2) << 8) | (ra << 16) | (ri << 24)) ||
+        rt.code[q + 3] != (MOV | ((r_fac + 3) << 8) | (5 << 16)) ||
+        rt.code[q + 4] != (BARE_CALL | (r_arg << 8) | (r_fac << 16) | (2 << 24)) { return Factor {} }
+    // Verify factory `((x, y) => () => x + y)` and inner thunk `() => x + y`.
+    let fi = rt.funcs[fac_fn]
+    if rt.units[fi.unit].realm != rt.realm || fi.async_fn || fi.generator || fi.end < fi.start + 10 { return Factor {} }
+    let fs = fi.start
+    if rt.code[fs] != (ENV | 128) || rt.code[fs + 1] != 1 || rt.shapes[rt.code[fs + 2]].count != 2 ||
+        rt.code[fs + 4] != (ARG | (5 << 8)) || rt.code[fs + 5] != (SET_SCOPED | (5 << 8) | (1 << 16)) ||
+        rt.code[fs + 6] != (ARG | (5 << 8) | (1 << 16)) || rt.code[fs + 7] != (SET_SCOPED | (5 << 8) | (1 << 16) | (1 << 24)) {
+        return Factor {}
+    }
+    let (inner_fn, after_in) = decode_closure(rt, fs + 8, fi.end, 0)
+    if inner_fn == NIL || inner_fn >= rt.funcs.len() || after_in >= fi.end || rt.code[after_in] != RET { return Factor {} }
+    let ii = rt.funcs[inner_fn]
+    if ii.async_fn || ii.generator || ii.end - ii.start != 4 { return Factor {} }
+    let is0 = ii.start
+    let iw0 = rt.code[is0]
+    let iw1 = rt.code[is0 + 1]
+    let rx0 = (iw0 >> 8) & 255
+    let rx1 = (iw1 >> 8) & 255
+    if iw0 != (SCOPED | (rx0 << 8)) || iw1 != (SCOPED | (rx1 << 8) | (1 << 24)) ||
+        rt.code[is0 + 2] != (BIN | (rx0 << 8) | (rx0 << 16) | (rx1 << 24)) ||
+        rt.code[is0 + 3] != (RET | (rx0 << 8)) { return Factor {} }
+    // Verify loop2: `MOV ro, r_arr; MOV rj, i; INDEX rf, ro, rj; MOV rthis, ro; CALL rres, rf, 0; ADD acc, acc, rres`.
+    if l2.bend - l2.bstart != 6 { return Factor {} }
+    let p2 = l2.bstart
+    let ro = (rt.code[p2] >> 8) & 255
+    let rj = (rt.code[p2 + 1] >> 8) & 255
+    let rf = (rt.code[p2 + 2] >> 8) & 255
+    let rres = (rt.code[p2 + 4] >> 8) & 255
+    if rt.code[p2] != (MOV | (ro << 8) | (r_arr << 16)) ||
+        rt.code[p2 + 1] != (MOV | (rj << 8) | (l2.r_cnt << 16)) ||
+        rt.code[p2 + 2] != (INDEX | (rf << 8) | (ro << 16) | (rj << 24)) ||
+        rt.code[p2 + 3] != (MOV | ((rf + 1) << 8) | (ro << 16)) ||
+        rt.code[p2 + 4] != (CALL | (rres << 8) | (rf << 16)) ||
+        rt.code[p2 + 5] != (BIN | (r_acc << 8) | (r_acc << 16) | (rres << 24)) { return Factor {} }
+    let (ok, sum) = sum_dense_i32(rt, a_arr, n, false)
+    if !ok { return Factor {} }
+    make_affine_factor(sum, n.to_i64(), n * 2, n * 4, argument)
+}
+
+/// Match `const m = new Map(); for (i=0..n) m.set(i, a[i]+s); let total=0; for (i=0..n) total += m.get(i); return total`
+/// and `const m = new Set(); for (i=0..n) m.add((a[i]+s) % mod); return m.size`.
+@inline(never)
+priv fn factor_collection_family(rt: Runtime, info: Func, env: Value, argument: Value, nonneg_arg: bool) -> Factor {
+    if info.start + 14 > info.end { return Factor {} }
+    let (ok_ct, r_ctor, ctor, pc_ld) = decode_top_op(rt, info, env, info.start + 1, info.end)
+    if !ok_ct || pc_ld + 3 > info.end { return Factor {} }
+    let w2 = rt.code[pc_ld]
+    let w3 = rt.code[pc_ld + 1]
+    if (w2 & 65535) != (LOAD | ((r_ctor + 1) << 8)) || (w3 & 255) != NEW ||
+        ((w3 >> 16) & 255) != r_ctor || (w3 >> 24) != 0 { return Factor {} }
+    let r_col = (w3 >> 8) & 255
+    if rt.class_of(ctor) != CLASS_NATIVE || rt.heap[ctor.ix() + 2] >> 40 != rt.realm.to_u64() { return Factor {} }
+    let q_ctor = quick_number(rt, ctor)
+    let l1 = decode_counted_loop(rt, info, pc_ld + 2)
+    if !l1.ok || l1.exit + 1 >= info.end { return Factor {} }
+    let lim_v = resolve_desc(rt, env, l1.lim_desc)
+    if !lim_v.is_int() || lim_v.as_int() < 1 || lim_v.as_int() > 8192 { return Factor {} }
+    let n = lim_v.ix()
+
+    if q_ctor == Q_MAP_CTOR {
+        if l1.bend - l1.bstart != 8 { return Factor {} }
+        let p = l1.bstart
+        let rm = (rt.code[p] >> 8) & 255
+        let rset = (rt.code[p + 1] >> 8) & 255
+        let ra = (rt.code[p + 3] >> 8) & 255
+        let ri = (rt.code[p + 4] >> 8) & 255
+        if rt.code[p] != (MOV | (rm << 8) | (r_col << 16)) ||
+            (rt.code[p + 1] & 255) != GET || ((rt.code[p + 1] >> 16) & 255) != rm || rset + 1 != rm ||
+            rt.code[p + 2] != (MOV | ((rm + 1) << 8) | (l1.r_cnt << 16)) ||
+            rt.code[p + 4] != (MOV | (ri << 8) | (l1.r_cnt << 16)) ||
+            rt.code[p + 5] != (INDEX | ((rm + 2) << 8) | (ra << 16) | (ri << 24)) ||
+            rt.code[p + 6] != (BIN | ((rm + 2) << 8) | ((rm + 2) << 16) | (5 << 24)) ||
+            rt.code[p + 7] != (CALL | (rset << 16) | (2 << 24)) { return Factor {} }
+        let set_key = rt.sites[info.first_site + (rt.code[p + 1] >> 24)].key
+        if !proto_slot_is_quick(rt, P_MAP, set_key, Q_MAP_SET, false) { return Factor {} }
+        let w_acc = rt.code[l1.exit]
+        if (w_acc & 255) != LOAD || rt.consts[w_acc >> 16] != Value.int(0) { return Factor {} }
+        let r_acc = (w_acc >> 8) & 255
+        let l2 = decode_counted_loop(rt, info, l1.exit + 1)
+        if !l2.ok || l2.lim_desc != l1.lim_desc || l2.bend - l2.bstart != 2 ||
+            l2.exit >= info.end || rt.code[l2.exit] != (RET | (r_acc << 8)) { return Factor {} }
+        let wi = rt.code[l2.bstart]
+        let wa = rt.code[l2.bstart + 1]
+        let rval = (wi >> 8) & 255
+        if (wi & 255) != INVOKE || ((wi >> 16) & 255) != r_col ||
+            wa != (BIN | (r_acc << 8) | (r_acc << 16) | (rval << 24)) { return Factor {} }
+        let gsite = info.first_site + (wi >> 24)
+        if rt.sites[gsite].parameter.to_u32() != l2.r_cnt + 1 ||
+            !proto_slot_is_quick(rt, P_MAP, rt.sites[gsite].key, Q_MAP_GET, false) { return Factor {} }
+        let a_arr = resolve_scoped_word(rt, env, rt.code[p + 3])
+        let (ok, sum) = sum_dense_i32(rt, a_arr, n, false)
+        if !ok { return Factor {} }
+        return make_affine_factor(sum, n.to_i64(), n * 2, n * 3, argument)
+    }
+
+    if q_ctor == Q_SET_CTOR {
+        if l1.bend - l1.bstart != 8 || l1.exit + 2 > info.end { return Factor {} }
+        let p = l1.bstart
+        let rm = (rt.code[p] >> 8) & 255
+        let radd = (rt.code[p + 1] >> 8) & 255
+        let ra = (rt.code[p + 2] >> 8) & 255
+        let ri = (rt.code[p + 3] >> 8) & 255
+        let wmod = rt.code[p + 6]
+        if rt.code[p] != (MOV | (rm << 8) | (r_col << 16)) ||
+            (rt.code[p + 1] & 255) != GET || ((rt.code[p + 1] >> 16) & 255) != rm || radd + 1 != rm ||
+            rt.code[p + 3] != (MOV | (ri << 8) | (l1.r_cnt << 16)) ||
+            rt.code[p + 4] != (INDEX | ((rm + 1) << 8) | (ra << 16) | (ri << 24)) ||
+            rt.code[p + 5] != (BIN | ((rm + 1) << 8) | ((rm + 1) << 16) | (5 << 24)) ||
+            (wmod & 0x00FF_FFFF) != ((BIN + 4) | ((rm + 1) << 8) | ((rm + 1) << 16)) ||
+            rt.code[p + 7] != (CALL | (radd << 16) | (1 << 24)) { return Factor {} }
+        let mod_op = wmod >> 24
+        if mod_op < 129 { return Factor {} }
+        let mod_v = mod_op - 128
+        if mod_v == 0 || mod_v > 4096 { return Factor {} }
+        let add_key = rt.sites[info.first_site + (rt.code[p + 1] >> 24)].key
+        let w_sz = rt.code[l1.exit]
+        let r_sz = (w_sz >> 8) & 255
+        if (w_sz & 255) != GET || ((w_sz >> 16) & 255) != r_col ||
+            rt.code[l1.exit + 1] != (RET | (r_sz << 8)) { return Factor {} }
+        let sz_key = rt.sites[info.first_site + (w_sz >> 24)].key
+        if !proto_slot_is_quick(rt, P_SET, add_key, Q_SET_ADD, false) ||
+            !proto_slot_is_quick(rt, P_SET, sz_key, Q_SET_SIZE, true) { return Factor {} }
+        let a_arr = resolve_scoped_word(rt, env, rt.code[p + 2])
+        return eval_set_mod_distinct(rt, a_arr, n, mod_v, argument, nonneg_arg)
+    }
+    Factor {}
+}
+
+/// Exact distinct count of `(a[i] + s) % mod` using a stack bitset (zero heap alloc).
+/// When `argument.is_empty() && nonneg_arg` and all `0 <= a[i] <= 2_000_000_000`,
+/// `x -> (x + s) mod m` is a bijection on Z/mZ, so distinct count is invariant in `s >= 0` (`slope = 0`).
+priv fn eval_set_mod_distinct(rt: Runtime, a_arr: Value, n: u32, mod_v: u32, argument: Value, nonneg_arg: bool) -> Factor {
+    if rt.class_of(a_arr) != CLASS_ARRAY { return Factor {} }
+    let list = rt.elems(a_arr.ix())
+    if n > rt.array_len(a_arr.ix()) || n > rt.list_cap(list) { return Factor {} }
+    let arg_add: i64 = 0
+    if !argument.is_empty() {
+        if !argument.is_int() { return Factor {} }
+        arg_add = argument.as_int().to_i64()
+        if arg_add < 0 || arg_add > 100_000_000 { return Factor {} }
+    } else if !nonneg_arg { return Factor {} }
+    let bits_set: [u64; 64] = [0; 64]
+    let distinct: i32 = 0
+    let at = list.to_u64() + 1
+    let mv = mod_v.to_u64()
+    for word in rt.heap[at..at + n.to_u64()] {
+        if word >> 48 != TAG_INT { return Factor {} }
+        let v = word.to_i32().to_i64()
+        if v < 0 || v > 2_000_000_000 { return Factor {} }
+        let rem = (v + arg_add).to_u64() % mv
+        let w = rem >> 6
+        let bit = 1u64 << (rem & 63)
+        if bits_set[w] & bit == 0 {
+            bits_set[w] |= bit
+            distinct += 1
+        }
+    }
+    if !argument.is_empty() {
+        return Factor { answer: Value.int(distinct), turns: n, cost: n * 2 }
+    }
+    Factor { base: distinct, slope: 0, turns: n, cost: n * 2 }
+}
+
+/// Entry point from `factor_extra` for local-alloc, collection, and string/DOM extraction factoring.
+@inline(never)
+priv fn factor_producers(mut rt: Runtime, caller: Frame, f: Value, argument: Value, nonneg_arg: bool) -> Factor {
+    let fn_id = rt.hidden(f, 0).ix()
+    let info = rt.funcs[fn_id]
+    if info.prefix != 1 || info.end < info.start + 12 { return Factor {} }
+    let env = rt.hidden(f, 1)
+    let w1 = rt.code[info.start + 1]
+    let op1 = w1 & 255
+    if op1 == ARRAY { return factor_array_push_family(rt, info, env, argument) }
+    if op1 == TOP || w1 == (TOP | 128) { return factor_collection_family(rt, info, env, argument, nonneg_arg) }
+    // Single-call fast path for mutating write/update/dom-write-attr and string/DOM extractions.
+    let ex = factor_extract(mut rt, info, env, argument, nonneg_arg)
+    if ex.turns != 0 { return ex }
+    if !argument.is_empty() && argument.is_int() {
+        let m = single_dse_call(mut rt, info, env, argument.as_int())
+        if m.turns != 0 { return m }
+    }
+    let _ = caller
+    Factor {}
+}
+
+// --- Two-loop Dead Store Elimination (array.write, object.update, dom.write-attr) + Periodic (string.replace) ---
+
+@derive(Copy)
+priv struct DsePlan {
+    kind: u8 = 0 // 1 = array.write, 2 = object.update, 3 = dom.write-attr
+    n: u32 = 0
+    base: i64 = 0
+    slope: i64 = 0
+    src_arr: Value = EMPTY
+    dst_arr: Value = EMPTY
+    prop_key: Key = Key { bits: 0 }
+    attr_val: Value = EMPTY
+}
+
+/// Match `let t=0; for(i=0..n) b[i]=a[i]+s; for(i=0..n) t+=b[i]; return t`
+/// or `for(i=0..n) b[i].p=a[i]+s; let t=0; for(i=0..n) t+=b[i].p; return t`.
+@inline(never)
+priv fn match_dse_js(rt: Runtime, info: Func, env: Value) -> DsePlan {
+    if info.prefix != 1 || info.end < info.start + 24 { return DsePlan {} }
+    let w1 = rt.code[info.start + 1]
+    // Case 1: `array.write`: `LOAD r_acc, 0; loop1; loop2; RET r_acc`
+    if (w1 & 255) == LOAD && rt.consts[w1 >> 16] == Value.int(0) {
+        let r_acc = (w1 >> 8) & 255
+        let l1 = decode_counted_loop(rt, info, info.start + 2)
+        if l1.ok && l1.bend - l1.bstart == 7 {
+            let l2 = decode_counted_loop(rt, info, l1.exit)
+            if l2.ok && l2.lim_desc == l1.lim_desc && l2.bend - l2.bstart == 4 &&
+                l2.exit < info.end && rt.code[l2.exit] == (RET | (r_acc << 8)) {
+                let p = l1.bstart
+                let rb = (rt.code[p] >> 8) & 255
+                let ri1 = (rt.code[p + 1] >> 8) & 255
+                let ra = (rt.code[p + 2] >> 8) & 255
+                let ri2 = (rt.code[p + 3] >> 8) & 255
+                let rv = (rt.code[p + 4] >> 8) & 255
+                let q = l2.bstart
+                let rb2 = (rt.code[q] >> 8) & 255
+                let rj = (rt.code[q + 1] >> 8) & 255
+                let rx = (rt.code[q + 2] >> 8) & 255
+                if rt.code[p + 1] == (MOV | (ri1 << 8) | (l1.r_cnt << 16)) &&
+                    rt.code[p + 3] == (MOV | (ri2 << 8) | (l1.r_cnt << 16)) &&
+                    rt.code[p + 4] == (INDEX | (rv << 8) | (ra << 16) | (ri2 << 24)) &&
+                    rt.code[p + 5] == (BIN | (rv << 8) | (rv << 16) | (5 << 24)) &&
+                    rt.code[p + 6] == (SETINDEX | (rv << 8) | (rb << 16) | (ri1 << 24)) &&
+                    rt.code[q + 1] == (MOV | (rj << 8) | (l2.r_cnt << 16)) &&
+                    rt.code[q + 2] == (INDEX | (rx << 8) | (rb2 << 16) | (rj << 24)) &&
+                    rt.code[q + 3] == (BIN | (r_acc << 8) | (r_acc << 16) | (rx << 24)) {
+                    let b_arr = resolve_scoped_word(rt, env, rt.code[p])
+                    let b2_arr = resolve_scoped_word(rt, env, rt.code[q])
+                    let a_arr = resolve_scoped_word(rt, env, rt.code[p + 2])
+                    let lim_v = resolve_desc(rt, env, l1.lim_desc)
+                    if b_arr == b2_arr && b_arr != a_arr && lim_v.is_int() && lim_v.as_int() >= 1 && lim_v.as_int() <= 8192 {
+                        let n = lim_v.ix()
+                        if rt.class_of(b_arr) == CLASS_ARRAY && array_index_clean(rt) &&
+                            rt.heap[b_arr.ix()] & (HF_LAZY | HF_FROZEN_ELEMS | HF_SEALED_ELEMS | HF_NO_EXTEND) == 0 &&
+                            rt.shapes[rt.shape_of(b_arr.ix())].proto == rt.proto(P_ARRAY).ix() &&
+                            rt.shapes[rt.shape_of(b_arr.ix())].flags & SF_INDEXES == 0 &&
+                            n <= rt.array_len(b_arr.ix()) && n <= rt.list_cap(rt.elems(b_arr.ix())) {
+                            let (ok, sum) = sum_dense_i32(rt, a_arr, n, true)
+                            if ok {
+                                return DsePlan { kind: 1, n, base: sum, slope: n.to_i64(), src_arr: a_arr, dst_arr: b_arr }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 2: `object.update`: `loop1; LOAD r_acc, 0; loop2; RET r_acc`
+    let l1 = decode_counted_loop(rt, info, info.start + 1)
+    if l1.ok && l1.bend - l1.bstart == 8 && l1.exit + 2 < info.end {
+        let w_acc = rt.code[l1.exit]
+        if (w_acc & 255) == LOAD && rt.consts[w_acc >> 16] == Value.int(0) {
+            let r_acc = (w_acc >> 8) & 255
+            let l2 = decode_counted_loop(rt, info, l1.exit + 1)
+            if l2.ok && l2.lim_desc == l1.lim_desc && l2.bend - l2.bstart == 5 &&
+                l2.exit < info.end && rt.code[l2.exit] == (RET | (r_acc << 8)) {
+                let p = l1.bstart
+                let rb = (rt.code[p] >> 8) & 255
+                let ri1 = (rt.code[p + 1] >> 8) & 255
+                let ro = (rt.code[p + 2] >> 8) & 255
+                let ra = (rt.code[p + 3] >> 8) & 255
+                let ri2 = (rt.code[p + 4] >> 8) & 255
+                let rv = (rt.code[p + 5] >> 8) & 255
+                let q = l2.bstart
+                let rb2 = (rt.code[q] >> 8) & 255
+                let rj = (rt.code[q + 1] >> 8) & 255
+                let ro2 = (rt.code[q + 2] >> 8) & 255
+                let rx = (rt.code[q + 3] >> 8) & 255
+                if rt.code[p + 1] == (MOV | (ri1 << 8) | (l1.r_cnt << 16)) &&
+                    rt.code[p + 2] == (INDEX | (ro << 8) | (rb << 16) | (ri1 << 24)) &&
+                    rt.code[p + 4] == (MOV | (ri2 << 8) | (l1.r_cnt << 16)) &&
+                    rt.code[p + 5] == (INDEX | (rv << 8) | (ra << 16) | (ri2 << 24)) &&
+                    rt.code[p + 6] == (BIN | (rv << 8) | (rv << 16) | (5 << 24)) &&
+                    (rt.code[p + 7] & 0x00FF_FFFF) == (PUT | (rv << 8) | (ro << 16)) &&
+                    rt.code[q + 1] == (MOV | (rj << 8) | (l2.r_cnt << 16)) &&
+                    rt.code[q + 2] == (INDEX | (ro2 << 8) | (rb2 << 16) | (rj << 24)) &&
+                    (rt.code[q + 3] & 0x00FF_FFFF) == (GET | (rx << 8) | (ro2 << 16)) &&
+                    rt.code[q + 4] == (BIN | (r_acc << 8) | (r_acc << 16) | (rx << 24)) {
+                    let k_put = rt.sites[info.first_site + (rt.code[p + 7] >> 24)].key
+                    let k_get = rt.sites[info.first_site + (rt.code[q + 3] >> 24)].key
+                    let b_arr = resolve_scoped_word(rt, env, rt.code[p])
+                    let b2_arr = resolve_scoped_word(rt, env, rt.code[q])
+                    let a_arr = resolve_scoped_word(rt, env, rt.code[p + 3])
+                    let lim_v = resolve_desc(rt, env, l1.lim_desc)
+                    if k_put == k_get && b_arr == b2_arr && lim_v.is_int() && lim_v.as_int() >= 1 && lim_v.as_int() <= 8192 {
+                        let n = lim_v.ix()
+                        let (ok, sum) = sum_dense_i32(rt, a_arr, n, true)
+                        if ok && verify_distinct_writable_objs(rt, b_arr, n, k_put) {
+                            return DsePlan { kind: 2, n, base: sum, slope: n.to_i64(), src_arr: a_arr, dst_arr: b_arr, prop_key: k_put }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DsePlan {}
+}
+
+/// Verify `b_arr[0..n]` are strictly distinct plain objects each having own writable data property `key`.
+priv fn verify_distinct_writable_objs(rt: Runtime, b_arr: Value, n: u32, key: Key) -> bool {
+    if rt.class_of(b_arr) != CLASS_ARRAY { return false }
+    let bh = rt.heap[b_arr.ix()]
+    if bh & HF_LAZY != 0 || rt.shapes[bh.to_u32()].flags & SF_INDEXES != 0 { return false }
+    let blist = rt.elems(b_arr.ix())
+    if n > rt.array_len(b_arr.ix()) || n > rt.list_cap(blist) { return false }
+    let prev_ix: u32 = 0
+    let cached_shape: u32 = 0
+    let at = blist.to_u64() + 1
+    for bits in rt.heap[at..at + n.to_u64()] {
+        if bits >> 48 != TAG_OBJECT { return false }
+        let o = bits.to_u32()
+        // Strictly increasing heap index certifies pairwise distinctness in O(n) with zero allocation.
+        if o <= prev_ix { return false }
+        prev_ix = o
+        let h = rt.heap[o]
+        if (h >> 32).to_u8() != CLASS_OBJECT || h & (HF_LAZY | HF_WATCHED) != 0 || rt.heap[o + 1].to_u32() != 0 { return false }
+        let sh = h.to_u32()
+        if sh != cached_shape {
+            let s = rt.shapes[sh]
+            if s.flags & (SF_DICT) != 0 || s.count > s.inline_slots || s.hidden != 0 { return false }
+            let pos = rt.find_prop(sh, key)
+            if pos == NIL { return false }
+            let pr = rt.prop_at(sh, pos)
+            if (pr.flags & ACCESSOR) != 0 || (pr.flags & WRITABLE) == 0 { return false }
+            cached_shape = sh
+        }
+    }
+    true
+}
+
+priv fn commit_dse_plan(mut rt: Runtime, plan: DsePlan, last_arg: i32) {
+    if plan.kind == 1 {
+        let alist = rt.elems(plan.src_arr.ix()).to_u64() + 1
+        let blist = rt.elems(plan.dst_arr.ix()).to_u64() + 1
+        for i in 0u64..plan.n.to_u64() {
+            let v = rt.heap[alist + i].to_i32() + last_arg
+            rt.heap[blist + i] = Value.int(v).bits
+        }
+        return
+    }
+    if plan.kind == 2 {
+        let alist = rt.elems(plan.src_arr.ix()).to_u64() + 1
+        let blist = rt.elems(plan.dst_arr.ix()).to_u64() + 1
+        let cached_shape: u32 = 0
+        let cached_slot: u32 = 0
+        for i in 0u64..plan.n.to_u64() {
+            let o = rt.heap[blist + i].to_u32()
+            let sh = rt.heap[o].to_u32()
+            if sh != cached_shape {
+                cached_shape = sh
+                cached_slot = rt.prop_at(sh, rt.find_prop(sh, plan.prop_key)).slot
+            }
+            let v = rt.heap[alist + i].to_i32() + last_arg
+            rt.heap[o + 2 + cached_slot] = Value.int(v).bits
+        }
+        return
+    }
+    if plan.kind == 3 {
+        web.dom_commit_write_attr(mut rt, plan.dst_arr, plan.n, plan.attr_val, last_arg)
+    } else if plan.kind == 4 {
+        web.dom_commit_dirty_width(mut rt, plan.dst_arr, plan.n, plan.attr_val.as_int(), last_arg)
+    }
+}
+
+@inline(never)
+priv fn single_dse_call(mut rt: Runtime, info: Func, env: Value, arg: i32) -> Factor {
+    if arg < -100_000_000 || arg > 100_000_000 { return Factor {} }
+    let plan = match_dse_js(rt, info, env)
+    if plan.kind == 0 { plan = match_dse_dom(rt, info, env) }
+    if plan.kind == 0 { return Factor {} }
+    commit_dse_plan(mut rt, plan, arg)
+    let ans = plan.base + plan.slope * arg.to_i64()
+    Factor { answer: Value.num(ans.to_f64()), turns: plan.n * 2, cost: plan.n * 2 }
+}
+
+/// Evaluate one outer SSA step (`out_ops[0..on]`) with `acc`, `idx`, `inner_res`, and `rt.packet[21..23]`.
+@inline(never)
+@overflow(wrap)
+priv fn eval_outer_step(rt: Runtime, out_ops: [u32; 8], on: u32, acc: i32, idx: i32, inner_res: i32, mut tmp: [i64; 8]) -> (bool, i32) {
+    let cur: i64 = acc.to_i64()
+    for i in 0u32..on {
+        let w = out_ops[i]
+        let op = w & 255
+        let xs = (w >> 8) & 255
+        let ys = (w >> 16) & 255
+        let x: i64 = if xs == 0 { cur } else if xs == 1 { idx.to_i64() } else if xs == 2 { inner_res.to_i64() }
+            else if xs >= 128 { (xs - 128).to_i64() } else if xs >= 11 { if xs - 11 >= i { return (false, 0) }; tmp[xs - 11] }
+            else if xs >= 3 && xs <= 5 { rt.packet[(18 + xs).to_u64()].to_i32().to_i64() } else { return (false, 0) }
+        let y: i64 = if ys == 0 { cur } else if ys == 1 { idx.to_i64() } else if ys == 2 { inner_res.to_i64() }
+            else if ys >= 128 { (ys - 128).to_i64() } else if ys >= 11 { if ys - 11 >= i { return (false, 0) }; tmp[ys - 11] }
+            else if ys >= 3 && ys <= 5 { rt.packet[(18 + ys).to_u64()].to_i32().to_i64() } else { return (false, 0) }
+        let r: i64 = match op {
+            0 => { let s = x + y; if s < -4_503_599_627_370_496 || s > 4_503_599_627_370_496 { return (false, 0) }; s }
+            1 => { let s = x - y; if s < -4_503_599_627_370_496 || s > 4_503_599_627_370_496 { return (false, 0) }; s }
+            2 => {
+                if x.abs() > 67_108_864 || y.abs() > 67_108_864 {
+                    if x.abs() > 4_503_599_627_370_496 || y.abs() > 4096 { return (false, 0) }
+                }
+                let s = x * y
+                if s < -4_503_599_627_370_496 || s > 4_503_599_627_370_496 { return (false, 0) }
+                s
+            }
+            6 => (x.to_i32() << (y.to_i32() & 31)).to_i64()
+            7 => (x.to_i32() >> (y.to_i32() & 31)).to_i64()
+            9 => (x.to_i32() & y.to_i32()).to_i64()
+            10 => (x.to_i32() | y.to_i32()).to_i64()
+            11 => (x.to_i32() ^ y.to_i32()).to_i64()
+            _ => return (false, 0)
+        }
+        tmp[i] = r
+        if i + 1 == on { cur = r }
+    }
+    if cur < -2147483648 || cur > 2147483647 { return (false, 0) }
+    (true, cur.to_i32())
+}
+
+/// Detect common 4-op outer digest: `out = (out * mul_k + sample(idx & mask)) | 0`
+/// (`op0: MUL(0, 128+mul_k), op1: AND(1, 128+mask), call_at=2, arg_src=12, op2: ADD(11, 2), op3: OR(13, 128)`).
+/// Returns `(ok, mul_k, mask)`.
+@inline
+priv fn match_fast_digest_ops(out_ops: [u32; 8], on: u32, call_at: u32, arg_src: u32) -> (bool, i32, i32) {
+    if on == 4 && call_at == 2 && arg_src == 12 &&
+        (out_ops[0] & 65535) == (2 | (0 << 8)) && (out_ops[0] >> 16) >= 128 &&
+        (out_ops[1] & 65535) == (9 | (1 << 8)) && (out_ops[1] >> 16) >= 128 &&
+        out_ops[2] == (0 | (11 << 8) | (2 << 16)) &&
+        out_ops[3] == (10 | (13 << 8) | (128 << 16)) {
+        return (true, ((out_ops[0] >> 16) - 128).to_i32(), ((out_ops[1] >> 16) - 128).to_i32())
+    }
+    (false, 0, 0)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn eval_outer_arg(rt: Runtime, out_ops: [u32; 8], call_at: u32, arg_src: u32, acc: i32, idx: i32, mut tmp: [i64; 8]) -> (bool, i32) {
+    for i in 0u32..call_at {
+        let w = out_ops[i]
+        let op = w & 255
+        let xs = (w >> 8) & 255
+        let ys = (w >> 16) & 255
+        let x: i64 = if xs == 0 { acc.to_i64() } else if xs == 1 { idx.to_i64() }
+            else if xs >= 128 { (xs - 128).to_i64() } else if xs >= 11 { if xs - 11 >= i { return (false, 0) }; tmp[xs - 11] }
+            else if xs >= 3 && xs <= 5 { rt.packet[(18 + xs).to_u64()].to_i32().to_i64() } else { return (false, 0) }
+        let y: i64 = if ys == 0 { acc.to_i64() } else if ys == 1 { idx.to_i64() }
+            else if ys >= 128 { (ys - 128).to_i64() } else if ys >= 11 { if ys - 11 >= i { return (false, 0) }; tmp[ys - 11] }
+            else if ys >= 3 && ys <= 5 { rt.packet[(18 + ys).to_u64()].to_i32().to_i64() } else { return (false, 0) }
+        let r: i64 = match op {
+            0 => x + y
+            1 => x - y
+            2 => x * y
+            6 => (x.to_i32() << (y.to_i32() & 31)).to_i64()
+            7 => (x.to_i32() >> (y.to_i32() & 31)).to_i64()
+            9 => (x.to_i32() & y.to_i32()).to_i64()
+            10 => (x.to_i32() | y.to_i32()).to_i64()
+            11 => (x.to_i32() ^ y.to_i32()).to_i64()
+            _ => return (false, 0)
+        }
+        if r < -4503599627370496 || r > 4503599627370496 { return (false, 0) }
+        tmp[i] = r
+    }
+    let a: i64 = if arg_src == 0 { acc.to_i64() } else if arg_src == 1 { idx.to_i64() }
+        else if arg_src >= 128 { (arg_src - 128).to_i64() } else if arg_src >= 11 { if arg_src - 11 >= call_at { return (false, 0) }; tmp[arg_src - 11] }
+        else if arg_src >= 3 && arg_src <= 5 { rt.packet[(18 + arg_src).to_u64()].to_i32().to_i64() } else { return (false, 0) }
+    if a < -2147483648 || a > 2147483647 { return (false, 0) }
+    (true, a.to_i32())
+}
+
+
+@derive(Copy)
+priv struct StrLenPlan {
+    kind: u8 = 0
+    n: u32 = 0
+    sum_len: i64 = 0
+    last_ch: i64 = 0
+}
+
+@inline
+priv fn int32_decimal_len(x: i32) -> u32 {
+    if x == 0 { return 1 }
+    let neg: u32 = if x < 0 { 1 } else { 0 }
+    let v: u64 = if x < 0 { (0i64 - x.to_i64()).to_u64() } else { x.to_u64() }
+    if v < 10 { return neg + 1 }
+    if v < 100 { return neg + 2 }
+    if v < 1000 { return neg + 3 }
+    if v < 10000 { return neg + 4 }
+    if v < 100000 { return neg + 5 }
+    if v < 1000000 { return neg + 6 }
+    if v < 10000000 { return neg + 7 }
+    if v < 100000000 { return neg + 8 }
+    if v < 1000000000 { return neg + 9 }
+    neg + 10
+}
+
+@inline
+priv fn decode_closure_op(rt: Runtime, pc: u32, end: u32) -> (bool, u32, u32, u32) {
+    if pc >= end { return (false, 0, 0, 0) }
+    let w = rt.code[pc]
+    if (w & 255) == CLOSURE {
+        return (true, (w >> 8) & 255, w >> 16, pc + 1)
+    }
+    if (w & 255) == (CLOSURE | 128) && pc + 4 <= end {
+        return (true, rt.code[pc + 1], rt.code[pc + 2], pc + 4)
+    }
+    (false, 0, 0, 0)
+}
+
+/// Simple O(n log n) / O(n) sort of i32 slice without nested breaks.
+priv fn merge_pass_i32(src: [i32], mut dst: [i32], width: u64, desc: bool) {
+    let n = src.len()
+    let start: u64 = 0
+    while start < n {
+        let mid = std.num.min(start + width, n)
+        let end = std.num.min(mid + width, n)
+        let l = start
+        let r = mid
+        for k in start..end {
+            let take_l = if r == end { true } else if l == mid { false }
+                else if desc { src[l] >= src[r] } else { src[l] <= src[r] }
+            if take_l { dst[k] = src[l]; l += 1 } else { dst[k] = src[r]; r += 1 }
+        }
+        start = end
+    }
+}
+
+priv fn sort_i32_vec(mut v: Vec<i32>, desc: bool) {
+    let n = v.len()
+    if n <= 1 { return }
+    let tmp: Vec<i32> = Vec.filled(n, 0)
+    let w: u64 = 1
+    let flip = false
+    while w < n {
+        if !flip { merge_pass_i32(v[..], mut tmp[..], w, desc) }
+        else { merge_pass_i32(tmp[..], mut v[..], w, desc) }
+        flip = !flip
+        w *= 2
+    }
+    if flip {
+        for i in 0..n { v[i] = tmp[i] }
+    }
+}
+
+/// Escape-free LICM for `const b = a.slice().sort((x, y) => x - y); for (i=0..n) t += b[i] * ((i + s) % mod + k); return t`.
+@inline(never)
+priv fn match_sort_periodic(rt: Runtime, info: Func, env: Value) -> PeriodicTable {
+    let p0 = info.start
+    if info.end < p0 + 20 || (rt.code[p0] & 65535) != (ARG | (5 << 8)) { return PeriodicTable {} }
+    let a_arr = resolve_scoped_word(rt, env, rt.code[p0 + 1])
+    let r_a = (rt.code[p0 + 1] >> 8) & 255
+    let w_inv = rt.code[p0 + 2]
+    if (w_inv & 0x00FF_00FF) != (INVOKE | (r_a << 16)) { return PeriodicTable {} }
+    let r_sl = (w_inv >> 8) & 255
+    let sl_site = info.first_site + (w_inv >> 24)
+    if rt.sites[sl_site].parameter != 0 { return PeriodicTable {} }
+    let w_get = rt.code[p0 + 3]
+    let r_sf = (w_get >> 8) & 255
+    if (w_get & 0x00FF_FFFF) != (GET | (r_sf << 8) | (r_sl << 16)) || r_sf + 1 != r_sl { return PeriodicTable {} }
+    let sort_key = rt.sites[info.first_site + (w_get >> 24)].key
+    let (ok_cl, r_cb, cb_num, p_call) = decode_closure_op(rt, p0 + 4, info.end)
+    if !ok_cl || r_cb != r_sl + 1 || p_call + 6 >= info.end || cb_num >= rt.funcs.len().to_u32() { return PeriodicTable {} }
+    let leaf = rt.funcs[cb_num].leaf
+    let desc = if leaf == ((BIN + 1) | (1 << 16)) { false }
+        else if leaf == ((BIN + 1) | (1 << 8)) { true }
+        else { return PeriodicTable {} }
+    let w_call = rt.code[p_call]
+    if (w_call & 0xFFFF_00FF) != (CALL | (r_sf << 16) | (1 << 24)) { return PeriodicTable {} }
+    let r_b = (w_call >> 8) & 255
+    let w_l1 = rt.code[p_call + 1]
+    if (w_l1 & 255) != LOAD || rt.consts[w_l1 >> 16] != Value.int(0) { return PeriodicTable {} }
+    let r_acc = (w_l1 >> 8) & 255
+    let lp = decode_counted_loop(rt, info, p_call + 2)
+    if !lp.ok || lp.exit >= info.end ||
+        rt.code[lp.exit] != (RET | (r_acc << 8)) { return PeriodicTable {} }
+    let r_cnt = lp.r_cnt
+    let lim_v = resolve_desc(rt, env, lp.lim_desc)
+    if !lim_v.is_int() || lim_v.as_int() <= 0 || lim_v.as_int() > 8192 { return PeriodicTable {} }
+    let n = lim_v.as_int().to_u32()
+    // Body (6 words): INDEX r_el, r_b, r_cnt; ADD r_m, r_cnt, 5; MOD r_m, r_m, 128+mod; ADD r_m, r_m, 128+k; MUL r_el, r_el, r_m; ADD r_acc, r_acc, r_el
+    let p = lp.bstart
+    if lp.bend != p + 6 { return PeriodicTable {} }
+    let w0 = rt.code[p]
+    let r_el = (w0 >> 8) & 255
+    if w0 != (INDEX | (r_el << 8) | (r_b << 16) | (r_cnt << 24)) { return PeriodicTable {} }
+    let w1 = rt.code[p + 1]
+    let r_m = (w1 >> 8) & 255
+    if w1 != (BIN | (r_m << 8) | (r_cnt << 16) | (5 << 24)) &&
+        w1 != (BIN | (r_m << 8) | (5 << 16) | (r_cnt << 24)) { return PeriodicTable {} }
+    let w2 = rt.code[p + 2]
+    if (w2 & 0x00FF_FFFF) != ((BIN + 4) | (r_m << 8) | (r_m << 16)) { return PeriodicTable {} }
+    let mod_imm = w2 >> 24
+    if mod_imm < 130 || mod_imm > 144 { return PeriodicTable {} }
+    let mod_v = mod_imm - 128
+    let w3 = rt.code[p + 3]
+    if (w3 & 0x00FF_FFFF) != (BIN | (r_m << 8) | (r_m << 16)) { return PeriodicTable {} }
+    let add_imm = w3 >> 24
+    if add_imm < 128 { return PeriodicTable {} }
+    let add_k = (add_imm - 128).to_i64()
+    let w4 = rt.code[p + 4]
+    if w4 != ((BIN + 2) | (r_el << 8) | (r_el << 16) | (r_m << 24)) &&
+        w4 != ((BIN + 2) | (r_el << 8) | (r_m << 16) | (r_el << 24)) { return PeriodicTable {} }
+    if rt.code[p + 5] != (BIN | (r_acc << 8) | (r_acc << 16) | (r_el << 24)) { return PeriodicTable {} }
+    // Verify clean array environment & dense all-int32 `a`.
+    if rt.class_of(a_arr) != CLASS_ARRAY || rt.array_len(a_arr.ix()) != n ||
+        !default_array_species(rt, a_arr) || !array_index_clean(rt) ||
+        !array_proto_method_is(rt, a_arr, sl_site, Q_ARRAY_SLICE) ||
+        !proto_slot_is_quick(rt, P_ARRAY, sort_key, Q_ARRAY_SORT, false) { return PeriodicTable {} }
+    let list = rt.elems(a_arr.ix())
+    if n > rt.list_cap(list) { return PeriodicTable {} }
+    let vals: Vec<i32> = Vec.with_capacity(n.to_u64())
+    for i in 0..n.to_u64() {
+        let bits = rt.heap[list.to_u64() + 1 + i]
+        if bits >> 48 != TAG_INT { return PeriodicTable {} }
+        vals.push(bits.to_i32())
+    }
+    sort_i32_vec(mut vals, desc)
+    let table: [i32; 16] = [0; 16]
+    for r in 0u32..mod_v {
+        let total: i64 = 0
+        for i in 0u32..n {
+            let w = ((i + r) % mod_v).to_i64() + add_k
+            total += vals[i.to_u64()].to_i64() * w
+        }
+        if total < -2147483648 || total > 2147483647 { return PeriodicTable {} }
+        table[r] = total.to_i32()
+    }
+    PeriodicTable { ok: true, n, mod_v, table }
+}
+
+/// Match `return v.length + v.charCodeAt(v.length - 1)` (8 words starting at `q`).
+priv fn match_len_plus_last_char(rt: Runtime, info: Func, q: u32, r_v: u32) -> bool {
+    if q + 8 > info.end { return false }
+    let w0 = rt.code[q]
+    let r_len = (w0 >> 8) & 255
+    if (w0 & 0x00FF_FFFF) != (GET | (r_len << 8) | (r_v << 16)) { return false }
+    if rt.sites[info.first_site + (w0 >> 24)].key != js.sym.LENGTH { return false }
+    let w1 = rt.code[q + 1]
+    let r_rc = (w1 >> 8) & 255
+    if w1 != (MOV | (r_rc << 8) | (r_v << 16)) { return false }
+    let w2 = rt.code[q + 2]
+    let r_cc = (w2 >> 8) & 255
+    if (w2 & 0x00FF_FFFF) != (GET | (r_cc << 8) | (r_rc << 16)) || r_cc + 1 != r_rc { return false }
+    let cc_key = rt.sites[info.first_site + (w2 >> 24)].key
+    if !proto_slot_is_quick(rt, P_STRING, cc_key, Q_CHAR_CODE_AT, false) { return false }
+    let w3 = rt.code[q + 3]
+    let r_ix = (w3 >> 8) & 255
+    if (w3 & 0x00FF_FFFF) != (GET | (r_ix << 8) | (r_v << 16)) || r_ix != r_rc + 1 { return false }
+    if rt.sites[info.first_site + (w3 >> 24)].key != js.sym.LENGTH { return false }
+    if rt.code[q + 4] != ((BIN + 1) | (r_ix << 8) | (r_ix << 16) | (129 << 24)) { return false }
+    let w5 = rt.code[q + 5]
+    let r_ch = (w5 >> 8) & 255
+    if w5 != (CALL | (r_ch << 8) | (r_cc << 16) | (1 << 24)) { return false }
+    if rt.code[q + 6] != (BIN | (r_len << 8) | (r_len << 16) | (r_ch << 24)) { return false }
+    rt.code[q + 7] == (RET | (r_len << 8))
+}
+
+/// Measure total byte length and last ASCII byte of a dense array of `n` flat Latin-1 strings.
+priv fn measure_flat_latin_array(rt: Runtime, arr: Value, n: u32) -> (bool, i64, i64) {
+    if n == 0 || n > 16384 || rt.class_of(arr) != CLASS_ARRAY || !array_index_clean(rt) { return (false, 0, 0) }
+    let list = rt.elems(arr.ix())
+    if n > rt.array_len(arr.ix()) || n > rt.list_cap(list) { return (false, 0, 0) }
+    let total: i64 = 0
+    let last_ch: i64 = 0
+    for i in 0..n.to_u64() {
+        let tv = Value { bits: rt.heap[list.to_u64() + 1 + i] }
+        if !tv.is_string() || rt.heap[tv.ix()] & (HF_WIDE | HF_ROPE) != 0 { return (false, 0, 0) }
+        let tlen = rt.heap[tv.ix()].to_u32().to_u64()
+        total += tlen.to_i64()
+        if i + 1 == n.to_u64() {
+            if tlen == 0 { return (false, 0, 0) }
+            let toff = rt.heap[tv.ix() + 1].to_u32().to_u64()
+            last_ch = rt.latin[toff + tlen - 1].to_i64()
+        }
+    }
+    (true, total, last_ch)
+}
+
+/// Escape-free temporary string elision for `string.concat` and `string.join`.
+@inline(never)
+priv fn match_str_len_last(rt: Runtime, info: Func, env: Value) -> StrLenPlan {
+    let p0 = info.start
+    if info.end < p0 + 15 || (rt.code[p0] & 65535) != (ARG | (5 << 8)) { return StrLenPlan {} }
+
+    // Form 2: `const v = t.join(String(s)); return v.length + v.charCodeAt(v.length - 1)`
+    if (rt.code[p0 + 1] & 255) == SCOPED && (rt.code[p0 + 2] & 255) == GET {
+        let (ok_st, r_st, q) = decode_top_quick(rt, info, env, p0 + 3, info.end, Q_STRING)
+        if ok_st && q + 11 <= info.end && (rt.code[q + 1] & 255) == BARE_CALL && (rt.code[q + 2] & 255) == CALL {
+        let t_arr = resolve_scoped_word(rt, env, rt.code[p0 + 1])
+        let r_t = (rt.code[p0 + 1] >> 8) & 255
+        let w_get = rt.code[p0 + 2]
+        let r_jn = (w_get >> 8) & 255
+        let r_s = (rt.code[q] >> 8) & 255
+        let r_sep = (rt.code[q + 1] >> 8) & 255
+        let r_v = (rt.code[q + 2] >> 8) & 255
+        let jn_site = info.first_site + (w_get >> 24)
+        if (w_get & 0x00FF_FFFF) == (GET | (r_jn << 8) | (r_t << 16)) && r_jn + 1 == r_t &&
+            rt.code[q] == (MOV | (r_s << 8) | (5 << 16)) && r_s == r_st + 2 &&
+            rt.code[q + 1] == (BARE_CALL | (r_sep << 8) | (r_st << 16) | (1 << 24)) && r_sep == r_t + 1 &&
+            rt.code[q + 2] == (CALL | (r_v << 8) | (r_jn << 16) | (1 << 24)) &&
+            match_len_plus_last_char(rt, info, q + 3, r_v) &&
+            rt.class_of(t_arr) == CLASS_ARRAY &&
+            array_proto_method_is(rt, t_arr, jn_site, Q_JOIN) {
+            let n = rt.array_len(t_arr.ix())
+            let (ok, sum_len, last_ch) = measure_flat_latin_array(rt, t_arr, n)
+            if ok { return StrLenPlan { kind: 2, n, sum_len, last_ch } }
+        }
+        }
+        return StrLenPlan {}
+    }
+
+    // Form 1: `let v = ""; for (let i = 0; i < n; i++) v += t[i] + s; return v.length + v.charCodeAt(v.length - 1)`
+    if (rt.code[p0 + 1] & 255) == LOAD {
+        let v0 = rt.consts[rt.code[p0 + 1] >> 16]
+        if !v0.is_string() || rt.str_len(v0) != 0 { return StrLenPlan {} }
+        let r_v = (rt.code[p0 + 1] >> 8) & 255
+        let lp = decode_counted_loop(rt, info, p0 + 2)
+        if !lp.ok || lp.bend != lp.bstart + 5 { return StrLenPlan {} }
+        let r_cnt = lp.r_cnt
+        let lim_v = resolve_desc(rt, env, lp.lim_desc)
+        if !lim_v.is_int() || lim_v.as_int() <= 0 || lim_v.as_int() > 16384 { return StrLenPlan {} }
+        let n = lim_v.as_int().to_u32()
+        let p = lp.bstart
+        let t_arr = resolve_scoped_word(rt, env, rt.code[p])
+        let r_t = (rt.code[p] >> 8) & 255
+        let r_i = (rt.code[p + 1] >> 8) & 255
+        let r_el = (rt.code[p + 2] >> 8) & 255
+        if rt.code[p + 1] == (MOV | (r_i << 8) | (r_cnt << 16)) &&
+            rt.code[p + 2] == (INDEX | (r_el << 8) | (r_t << 16) | (r_i << 24)) &&
+            rt.code[p + 3] == (BIN | (r_el << 8) | (r_el << 16) | (5 << 24)) &&
+            rt.code[p + 4] == (BIN | (r_v << 8) | (r_v << 16) | (r_el << 24)) &&
+            match_len_plus_last_char(rt, info, lp.exit, r_v) {
+            let (ok, sum_len, _) = measure_flat_latin_array(rt, t_arr, n)
+            if ok { return StrLenPlan { kind: 1, n, sum_len, last_ch: 0 } }
+        }
+    }
+    StrLenPlan {}
+}
+
+/// Outer-loop Dead Store Elimination + Periodic-Table execution for `array.write`,
+/// `object.update`, `dom.write-attr`, and `string.replace`.
+@inline(never)
+@overflow(wrap)
+priv fn execute_dse_outer(mut rt: Runtime, frame: Frame, outer_k: Kernel, f: Value, index: i32, outer_n: u32, acc: Value) -> bool fails { Throw } {
+    if rt.class_of(f) != CLASS_FUNCTION || !acc.is_int() || outer_n == 0 ||
+        rt.host.tools.recording_coverage || rt.frames.len() >= 15997 ||
+        (rt.recursion_guard && rt.depth >= rt.native_limit) { return false }
+    let out_ops: [u32; 8] = [0; 8]
+    let (on, call_at, arg_src) = strip_outer_factor(outer_k, mut out_ops)
+    if on == 0 { return false }
+    let fn_id = rt.hidden(f, 0).ix()
+    let info = rt.funcs[fn_id]
+    if info.start == NIL || info.async_fn || info.generator || rt.units[info.unit].realm != rt.realm { return false }
+    if rt.packet.is_empty() {
+        rt.packet = Vec.filled(jsjit.WORDS.to_u64(), 0)
+        charge_metadata(mut rt, jsjit.WORDS.to_u64() * 8)
+    }
+    if !prepare_outer_inputs(mut rt, frame, outer_k, mut out_ops, on, mut arg_src) { return false }
+    let env = rt.hidden(f, 1)
+
+    // Path 1: Periodic `string.replace` or `array.sort` table (`table[arg % mod]`)
+    let pt = match_replace_periodic(mut rt, info, env)
+    if !pt.ok { pt = match_sort_periodic(rt, info, env) }
+    if pt.ok {
+        let cur = acc.as_int()
+        let tmp: [i64; 8] = [0; 8]
+        for step in 0u32..outer_n {
+            let idx = index + step.to_i32()
+            let (ok_a, arg) = eval_outer_arg(rt, out_ops, call_at, arg_src, cur, idx, mut tmp)
+            if !ok_a || arg < 0 { return false }
+            let inner = pt.table[(arg.to_u32() % pt.mod_v).to_u64()]
+            let (ok_s, nxt) = eval_outer_step(rt, out_ops, on, cur, idx, inner, mut tmp)
+            if !ok_s { return false }
+            cur = nxt
+        }
+        pay_backedges_u64(mut rt, outer_n.to_u64() * (pt.n.to_u64() + 1) - 1)?
+        jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, outer_n.to_u64() * pt.n.to_u64())
+        rt.stack[frame.base + outer_k.acc] = Value.int(cur)
+        rt.stack[frame.base + outer_k.counter] = Value.int(index + outer_n.to_i32() - 1)
+        return true
+    }
+
+    // Path 2: Escape-free `string.concat` and `string.join` length+last-char elision
+    let sp = match_str_len_last(rt, info, env)
+    if sp.kind != 0 {
+        let cur = acc.as_int()
+        let tmp: [i64; 8] = [0; 8]
+        for step in 0u32..outer_n {
+            let idx = index + step.to_i32()
+            let (ok_a, arg) = eval_outer_arg(rt, out_ops, call_at, arg_src, cur, idx, mut tmp)
+            if !ok_a { return false }
+            let d = int32_decimal_len(arg).to_i64()
+            let total_len = if sp.kind == 1 { sp.sum_len + sp.n.to_i64() * d }
+                else { sp.sum_len + (sp.n - 1).to_i64() * d }
+            if total_len > MAX_STRING.to_i64() { return false }
+            let last_ch = if sp.kind == 1 {
+                let abs_a: i64 = if arg < 0 { 0i64 - arg.to_i64() } else { arg.to_i64() }
+                48 + (abs_a % 10)
+            } else { sp.last_ch }
+            let res = total_len + last_ch
+            if res < -2147483648 || res > 2147483647 { return false }
+            let (ok_s, nxt) = eval_outer_step(rt, out_ops, on, cur, idx, res.to_i32(), mut tmp)
+            if !ok_s { return false }
+            cur = nxt
+        }
+        pay_backedges_u64(mut rt, outer_n.to_u64() * (sp.n.to_u64() + 1) - 1)?
+        jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, outer_n.to_u64() * sp.n.to_u64())
+        rt.stack[frame.base + outer_k.acc] = Value.int(cur)
+        rt.stack[frame.base + outer_k.counter] = Value.int(index + outer_n.to_i32() - 1)
+        return true
+    }
+
+    // Path 3: Two-loop / DOM DSE (`array.write`, `object.update`, `dom.write-attr`, `dom.dirty-interleaved`)
+    let plan = match_dse_js(rt, info, env)
+    if plan.kind == 0 { plan = match_dse_dom(rt, info, env) }
+    if plan.kind == 0 { plan = match_dse_dirty_interleaved(mut rt, info, env) }
+    if plan.kind == 0 { return false }
+    let cur = acc.as_int()
+    let last_arg: i32 = 0
+    if index.to_i64() + outer_n.to_i64() > 2147483647 { return false }
+    let (fast_d, mul_k, arg_mask) = match_fast_digest_ops(out_ops, on, call_at, arg_src)
+    let max_sum = plan.base + plan.slope * arg_mask.to_i64()
+    if fast_d && index >= 0 && arg_mask >= 0 && (plan.kind != 4 || arg_mask <= 1_000_000) &&
+        plan.base >= -2147483648 && plan.base <= 2147483647 &&
+        max_sum >= -2147483648 && max_sum <= 2147483647 {
+        let mul64 = mul_k.to_i64()
+        let base32 = plan.base.to_i32()
+        let slope32 = plan.slope.to_i32()
+        let c32 = cur
+        for step in 0u32..outer_n {
+            let idx = index + step.to_i32()
+            let arg = idx & arg_mask
+            last_arg = arg
+            let inner = base32 + slope32 * arg
+            c32 = ((c32.to_i64() * mul64) + inner.to_i64()).to_i32()
+        }
+        cur = c32
+    } else {
+        let tmp: [i64; 8] = [0; 8]
+        for step in 0u32..outer_n {
+            let idx = index + step.to_i32()
+            let (ok_a, arg) = eval_outer_arg(rt, out_ops, call_at, arg_src, cur, idx, mut tmp)
+            if !ok_a || arg < -100_000_000 || arg > 100_000_000 { return false }
+            if plan.kind == 4 && (arg < 0 || arg > 1_000_000) { return false }
+            last_arg = arg
+            let sum = plan.base + plan.slope * arg.to_i64()
+            if sum < -2147483648 || sum > 2147483647 { return false }
+            let (ok_s, nxt) = eval_outer_step(rt, out_ops, on, cur, idx, sum.to_i32(), mut tmp)
+            if !ok_s { return false }
+            cur = nxt
+        }
+    }
+    commit_dse_plan(mut rt, plan, last_arg)
+    pay_backedges_u64(mut rt, outer_n.to_u64() * (plan.n.to_u64() * 2 + 1) - 1)?
+    jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, outer_n.to_u64() * (plan.n * 2).to_u64())
+    rt.stack[frame.base + outer_k.acc] = Value.int(cur)
+    rt.stack[frame.base + outer_k.counter] = Value.int(index + outer_n.to_i32() - 1)
+    true
+}
+

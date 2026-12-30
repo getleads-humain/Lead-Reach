@@ -1,0 +1,338 @@
+/// Syntax only while it's needed.
+///
+/// The parser reads every function, so that early errors and captured variables are known at once. But
+/// most functions of a page's scripts never run, and their nodes would be the largest thing in its heap.
+/// So when a function ends, its nodes, lists and numbers go again. What stays are its `Func`, its scopes,
+/// bindings and refs, and in a `Span` where its text and its numbers in all those arrays begin and end.
+///
+/// `reparse` brings the syntax of one function back when it's compiled: the same parser over the same
+/// text, counting refs, scopes, functions, classes and members from where it did the first time, and
+/// writing none of them. Functions inside are stepped over by their spans, so no text is read more than
+/// twice for a function that runs, and once for one that doesn't. `forget` undoes it after the compiler.
+///
+/// Nothing may look at nodes or lists of a function outside its compilation. All that could lead there says
+/// `js.ast.GONE` meanwhile. What asks about a function later is noted while it's compiled (`js.keep_facts`).
+namespace js.parse
+
+@derive(Copy, Eq, Show)
+pub struct Counts { pub refs: u32, pub scopes: u32, pub funcs: u32, pub classes: u32, pub members: u32, pub bindings: u32 }
+
+@derive(Copy, Show)
+pub struct Span {
+    /// Where to begin reading: the `(` of the parameters, an arrow function's first token, a field's value,
+    /// the `{` of a static block.
+    pub open: u32
+    pub first: Counts
+    pub end: Counts
+    /// Its nodes aren't there.
+    pub absent: bool
+}
+
+/// Shorter functions keep their nodes, unless one around them goes.
+priv const KEEP_BELOW: u32 = 120
+
+priv fn counts(p: Parser) -> Counts {
+    if p.replay { return p.cur }
+    Counts {
+        refs: p.refs.len().to_u32(), scopes: p.scopes.len().to_u32(), funcs: p.funcs.len().to_u32()
+        classes: p.classes.len().to_u32(), members: p.members.len().to_u32(), bindings: p.bindings.len().to_u32()
+    }
+}
+
+@inline
+priv fn scope_count(p: Parser) -> u64 { if p.replay { p.cur.scopes.to_u64() } else { p.scopes.len() } }
+
+@inline
+priv fn func_count(p: Parser) -> u64 { if p.replay { p.cur.funcs.to_u64() } else { p.funcs.len() } }
+
+/// Where an arrow function began, before what is now known to be its parameters.
+priv fn arrow_start(p: Parser, from: u32, refs: u32, scopes: u64, funcs: u64) -> Counts {
+    let c = counts(p)
+    c.refs = refs
+    c.scopes = scopes.to_u32()
+    c.funcs = funcs.to_u32()
+    while c.classes > 0 && p.classes[c.classes.to_u64() - 1].from >= from {
+        c.classes -= 1
+        c.members = std.num.min(c.members, p.classes[c.classes.to_u64()].first_member)
+    }
+    c
+}
+
+/// Whether the function that comes next is only stepped over.
+@inline
+priv fn skipping(p: Parser) -> bool { p.replay && p.cur.funcs != p.target }
+
+/// Step over function `cur.funcs`, or over the arrow function `f`. Leaves the token after it.
+priv fn step_over(mut p: Parser, f: u32) fails { Bad } {
+    p.cur = p.spans[f.to_u64()].end
+    let to = p.funcs[f.to_u64()].to
+    p.at = to.to_u64()
+    p.tok.to = to
+    next_token(mut p)?
+}
+
+@derive(Copy)
+priv struct Marks { nodes: u64, lists: u64, nums: u64 }
+
+@inline
+priv fn marks(p: Parser) -> Marks { Marks { nodes: p.nodes.len(), lists: p.lists.len(), nums: p.nums.len() } }
+
+/// Function `f` is over, and the token after it is at hand. Let its syntax go, unless it's called on the
+/// spot or too short to matter.
+priv fn settle(mut p: Parser, f: u32, before: Marks) {
+    if p.replay { return }
+    let end = counts(p)
+    p.spans[f.to_u64()].end = end
+    if !p.options.lazy || p.funcs[f.to_u64()].to - p.funcs[f.to_u64()].from < KEEP_BELOW { return }
+    // `(function(){})()`, `(function(){}.call(this))`, and the last argument of a call, like the factory that
+    // libraries are wrapped in: likely to run as soon as what is around it does. If that goes, so does this.
+    if p.tok.kind is T_LPAREN | T_RPAREN | T_DOT { return }
+    p.nodes.truncate(before.nodes)
+    p.lists.truncate(before.lists)
+    p.nums.truncate(before.nums)
+    let first = p.spans[f.to_u64()].first
+    for g in first.funcs.to_u64()..p.spans.len() { p.spans[g].absent = true }
+    part_with(mut p.funcs, mut p.scopes, mut p.classes, mut p.members, first)
+}
+
+/// Whatever was counted since `from` leads to no list or node any more.
+priv fn part_with(mut funcs: Vec<js.ast.Func>, mut scopes: Vec<js.ast.Scope>, mut classes: Vec<js.ast.Class>, mut members: Vec<js.ast.Member>, from: Counts) {
+    for i in from.funcs.to_u64()..funcs.len() {
+        if funcs[i].params != 0 { funcs[i].params = js.ast.GONE }
+        funcs[i].body = js.ast.GONE
+    }
+    for i in from.scopes.to_u64()..scopes.len() {
+        if scopes[i].bindings != 0 { scopes[i].bindings = js.ast.GONE }
+        if scopes[i].hoisted != 0 { scopes[i].hoisted = js.ast.GONE }
+    }
+    for i in from.classes.to_u64()..classes.len() { if classes[i].heritage != NIL { classes[i].heritage = js.ast.GONE } }
+    // A private name is a string, not a node.
+    for i in from.members.to_u64()..members.len() { if !members[i].private && members[i].key != NIL { members[i].key = js.ast.GONE } }
+}
+
+/// `close_scope` while replaying: what the scope declares is known. Its list follows in `relist`.
+priv fn reclose_scope(mut p: Parser) -> bool {
+    let top = p.open.len() - 1
+    let sid = p.open[top].scope.to_u64()
+    let hoisted = p.open[top].hoisted.to_u64()
+    p.scopes[sid].hoisted = 0
+    if hoisted < p.hoisted.len() {
+        p.scopes[sid].hoisted = p.lists.len().to_u32()
+        p.lists.push((p.hoisted.len() - hoisted).to_u32())
+        for i in hoisted..p.hoisted.len() { p.lists.push(p.hoisted[i]) }
+        p.hoisted.truncate(hoisted)
+    }
+    p.open.truncate(top)
+    p.cx.scope = p.scopes[sid].parent
+    p.scopes[sid].bindings != 0
+}
+
+/// Lists of the bindings of the scopes that were opened, in the order they were declared.
+priv fn relist(mut p: Parser, first: u32, end: u32) {
+    if first == end { return }
+    let ns = p.undo.scopes.len()
+    // A flat function needs neither a scope search per binding nor
+    // scratch vectors. Exclude bindings in skipped nested functions.
+    if ns == 1 {
+        let sid = p.undo.scopes[0].0
+        let list = p.lists.len()
+        for b in first..end {
+            if p.bindings[b].scope != sid { continue }
+            if p.lists.len() == list {
+                p.scopes[sid].bindings = list.to_u32()
+                p.lists.push(0)
+            }
+            p.lists.push(b)
+            p.lists[list] += 1
+        }
+        return
+    }
+    if ns <= 16 {
+        let at: [u32; 16] = [0; 16]
+        for b in first.to_u64()..end.to_u64() {
+            let sid = p.bindings[b].scope
+            for k in 0..ns {
+                if p.undo.scopes[k].0 == sid {
+                    at[k] += 1
+                    break
+                }
+            }
+        }
+        for k in 0..ns {
+            let n = at[k]
+            if n == 0 { continue }
+            let list = p.lists.len().to_u32()
+            p.scopes[p.undo.scopes[k].0.to_u64()].bindings = list
+            p.lists.push(n)
+            for _ in 0u32..n { p.lists.push(0) }
+            at[k] = list + 1
+        }
+        for b in first.to_u64()..end.to_u64() {
+            let sid = p.bindings[b].scope
+            for k in 0..ns {
+                if p.undo.scopes[k].0 == sid {
+                    p.lists[at[k].to_u64()] = b.to_u32()
+                    at[k] += 1
+                    break
+                }
+            }
+        }
+        return
+    }
+    let at: Vec<u32> = Vec.filled(ns, 0)
+    let find = Vec.with_capacity<u32>((end - first).to_u64())
+    for b in first.to_u64()..end.to_u64() {
+        let sid = p.bindings[b].scope
+        // They were opened in the order of their numbers.
+        let lo: u64 = 0
+        let hi = p.undo.scopes.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if p.undo.scopes[mid].0 < sid { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < p.undo.scopes.len() && p.undo.scopes[lo].0 == sid {
+            at[lo] += 1
+            find.push(lo.to_u32())
+        } else { find.push(NIL) }
+    }
+    for k in 0..at.len() {
+        let n = at[k]
+        if n == 0 { continue }
+        let list = p.lists.len().to_u32()
+        p.scopes[p.undo.scopes[k].0.to_u64()].bindings = list
+        p.lists.push(n)
+        for _ in 0u32..n { p.lists.push(0) }
+        at[k] = list + 1
+    }
+    for i in 0..find.len() {
+        let k = find[i]
+        if k == NIL { continue }
+        p.lists[at[k].to_u64()] = first + i.to_u32()
+        at[k] += 1
+    }
+}
+
+/// The number in `copies` for the declaration with ref `r`, or NIL.
+priv fn copy_ref(p: Parser, r: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = p.copies.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.copies[mid].0 < r { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < p.copies.len() && p.copies[lo].0 == r { p.copies[lo].1 } else { NIL }
+}
+
+/// What `reparse` changed besides adding nodes at the end.
+pub struct Undo {
+    func: u32 = 0
+    params: u32 = 0
+    body: u32 = 0
+    nodes: u64 = 0
+    lists: u64 = 0
+    nums: u64 = 0
+    /// Number, list of bindings, list of functions.
+    scopes: Vec<(u32, u32, u32)> = []
+    classes: Vec<(u32, u32)> = []
+    members: Vec<(u32, u32)> = []
+}
+
+/// Whether `reparse` is needed before function `f` of `t` can be compiled.
+pub fn is_absent(t: js.ast.Program, f: u32) -> bool { f.to_u64() < t.spans.len() && t.spans[f.to_u64()].absent }
+
+/// Bring back the syntax of function `f`. None can only mean a fault in here: the text was parsed before.
+pub fn reparse(mut t: js.ast.Program, f: u32) -> Option<Undo> {
+    let span = t.spans[f.to_u64()]
+    let func = t.funcs[f.to_u64()]
+    let src = std.mem.take(mut t.source)
+    let nscopes = std.num.min((span.end.scopes - span.first.scopes).to_u64() + 1, 16)
+    let p = Parser {
+        end: src.len() - js.ast.PADDING, src: move src, at: span.open.to_u64()
+        tok: Token { kind: T_EOF, nl: false, esc: false, from: span.open, to: span.open, val: 0, prev_to: span.open, num: 0.0 }
+        // Whatever the surroundings allowed was used rightly.
+        cx: Cx {
+            strict: func.strict, is_async: false, is_generator: false, in_params: false, can_return: true
+            new_target: true, super_property: true, super_call: true, no_arguments: false, static_block: false
+            in_loop: false, in_switch: false, no_in: false, labels: 0, func: func.parent
+            scope: t.scopes[func.scope.to_u64()].parent, var_open: 0, body_ref: 0
+        }
+        is_module: t.is_module, goal: if t.is_module { .Module } else { .Script }, options: Options { web_compat: true }
+        depth: 0, cover_err: NIL, cover_proto: false, last_yield: 0, last_await: 0, last_await_name: 0, last_eval: NIL
+        sloppy_evals: [], strict_bad: NIL, octal_at: NIL, dup_param: NIL, share_params: false, has_top_await: false
+        err_msg: "", err_pos: 0, one: [0; 128], buf: [], raw: []
+        names: std.mem.replace(mut t.names, Names {}), extra: std.mem.take(mut t.extra), nodes: std.mem.take(mut t.nodes)
+        lists: std.mem.take(mut t.lists), nums: std.mem.take(mut t.nums), funcs: std.mem.take(mut t.funcs)
+        classes: std.mem.take(mut t.classes), members: std.mem.take(mut t.members), scopes: std.mem.take(mut t.scopes)
+        bindings: std.mem.take(mut t.bindings), refs: std.mem.take(mut t.refs), spans: std.mem.take(mut t.spans)
+        copies: std.mem.take(mut t.copies), binds: [], requests: [], imports: [], exports: [], local_exports: []
+        tmp: Vec.with_capacity(32), tmp_members: [], open: Vec.with_capacity(std.num.min(nscopes, 8)), hoisted: [], annex: [], labels: []
+        replay: true, target: f, cur: span.first
+        undo: Undo { func: f, params: func.params, body: func.body, scopes: Vec.with_capacity(nscopes) }
+    }
+    p.undo.nodes = p.nodes.len()
+    p.undo.lists = p.lists.len()
+    p.undo.nums = p.nums.len()
+    std.mem.swap(mut p.names.strs, mut t.strs)
+    let done = try {
+        scan(mut p)?
+        match func.kind {
+            .Arrow => assign_inner(mut p)?
+            .FieldInit => initializer(mut p, func.from, false)?
+            .StaticBlock => initializer(mut p, func.from, true)?
+            _ => function_rest(mut p, func.kind, func.name, func.from, func.is_async, func.is_generator, func.is_expr, func.from)?
+        }
+        p.funcs[f.to_u64()].to
+    } catch { Bad { .. } => NIL }
+    // What it does itself is all it may have stepped through.
+    let right = done == func.to && p.open.is_empty() && !p.astray
+    if right { relist(mut p, span.first.bindings, span.end.bindings) }
+    let Parser { src: source, names, extra, nodes, lists, nums, funcs, classes, members, scopes, bindings, refs, spans, copies, undo, .. } = move p
+    t.source = move source
+    t.names = move names
+    std.mem.swap(mut t.names.strs, mut t.strs)
+    t.extra = move extra
+    t.nodes = move nodes
+    t.lists = move lists
+    t.nums = move nums
+    t.funcs = move funcs
+    t.classes = move classes
+    t.members = move members
+    t.scopes = move scopes
+    t.bindings = move bindings
+    t.refs = move refs
+    t.spans = move spans
+    t.copies = move copies
+    if !right { forget(mut t, move undo); return .None }
+    .Some(move undo)
+}
+
+/// Undo `reparse`. Two copies of one tree are equal again afterwards, which frames rely on to share them.
+pub fn forget(mut t: js.ast.Program, move u: Undo) {
+    t.funcs[u.func.to_u64()].params = u.params
+    t.funcs[u.func.to_u64()].body = u.body
+    for s in u.scopes {
+        t.scopes[s.0.to_u64()].bindings = s.1
+        t.scopes[s.0.to_u64()].hoisted = s.2
+    }
+    for c in u.classes { t.classes[c.0.to_u64()].heritage = c.1 }
+    for m in u.members { t.members[m.0.to_u64()].key = m.1 }
+    t.nodes.truncate(u.nodes)
+    t.lists.truncate(u.lists)
+    t.nums.truncate(u.nums)
+}
+
+/// Let all nodes of a program go whose top level has been compiled. Returns the bytes. What is left serves
+/// this unit only: nobody can link it again (`Program.is_whole`).
+pub fn shed(mut t: js.ast.Program) -> u64 {
+    if t.spans.len() != t.funcs.len() || t.nodes.is_empty() { return 0 }
+    let freed = t.nodes.len() * 24 + t.lists.len() * 4 + t.nums.len() * 8
+    t.nodes = []
+    // List 0 is the empty one of every scope without bindings.
+    t.lists = [0]
+    t.nums = []
+    for i in 1..t.spans.len() { t.spans[i].absent = true }
+    part_with(mut t.funcs, mut t.scopes, mut t.classes, mut t.members, Counts { refs: 0, scopes: 0, funcs: 0, classes: 0, members: 0, bindings: 0 })
+    for r in mut t.requests { if r.attributes != 0 { r.attributes = js.ast.GONE } }
+    t.body = js.ast.GONE
+    freed
+}

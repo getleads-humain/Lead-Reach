@@ -1,0 +1,26 @@
+namespace stylespeed
+
+priv fn encode(bm:raster.Bitmap,count:u64) -> u8 needs { std.sys.Clock,std.sys.Stdio } {
+    let source = image.Image { w:bm.w,h:bm.h,pixels:bm.px.clone() }
+    for method in ["image","fast","balanced"] {
+        let times:Vec<u64> = []
+        let size:u64 = 0
+        for i in 0..=count {
+            let input = bm.clone()
+            let a = std.sys.Clock.now()
+            let png = if method == "image" { image.png_encode(source) ?? return 10 }
+                else if method == "fast" { paint.png_encode(move input) ?? return 10 }
+                else { paint.png_balanced(move input) ?? return 10 }
+            let elapsed = std.sys.Clock.now()-a
+            size = png.len()
+            if i != 0 || count == 0 { times.push(elapsed) }
+            if i == 0 {
+                let out = image.decode(png,image.Caps { max_pixels:16777216,max_chunks:1024 }) ?? return 11
+                if out.w != bm.w || out.h != bm.h || out.pixels != bm.px { return 12 }
+            }
+        }
+        times.sort()
+        std.sys.Stdio.write_out("png $method ${times[times.len()/2]} $size\n") ?? return 6
+    }
+    0
+}

@@ -1,0 +1,24 @@
+namespace app
+
+/// The log path is a service argument, never a capability. Do not copy
+/// capabilities, URLs, credentials or command arguments into this log.
+priv fn driver_start_log(args: [str], port: u16) needs { std.sys.Host } fails { std.sys.IoError } {
+    let append = false
+    let path: str = ""
+    for i in 0..args.len() {
+        let arg = args[i].clone()
+        if arg == "--silent" || arg == "--log-level=OFF" { return }
+        if arg == "--append-log" { append = true }
+        if arg.starts_with("--log-path=") { path = base.own(arg[11..]) }
+        if arg == "--log-path" && i+1 < args.len() { path = args[i+1].clone() }
+    }
+    let message = "Starting ChromeDriver-compatible service: blood-browser $VERSION on port $port\n"
+    if path == "" { std.sys.Stdio.write_out(message)?; return }
+    if !append { std.sys.write_text(path,message)?; return }
+    let file = std.sys.Fs.open(path,std.sys.OpenHow.Append)?
+    let failed: Option<std.sys.IoError> = try { std.sys.Fs.write_all(file,message)?; .None } catch {
+        std.sys.IoError { kind, path } => .Some(std.sys.io(kind,path))
+    }
+    std.sys.Fs.close(move file)?
+    if failed is .Some(e) { fail e }
+}

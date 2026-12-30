@@ -1,0 +1,107 @@
+namespace app
+
+priv struct ServerConfig {
+    host: str, port: u16, token: str
+    private_networks: bool
+    pool: PoolConfig
+    in_flight:u64
+    queue: u64, connections: u64, body_limit: u64
+    timeout_ms: u64, io_ns: u64
+}
+
+priv fn service_spec() -> cli.Spec {
+    let s = cli.root("blood-browser serve", "HTTP/1.1 page service. See / and /openapi.json. Use a bearer token and a private transport for remote access.")
+    option(mut s, "host", "", "Listen IP (127.0.0.1). Other addresses require authentication")
+    option(mut s, "port", "", "Port (9222, conventional browser automation port)")
+    flag(mut s,"warm-workers","Use persistent I/O tasks, session connection affinity and Linux response relay (default)")
+    flag(mut s,"cold-workers","New I/O task per page, buffered responses, default four fixed workers")
+    option(mut s, "workers", "j", "Resident page processes (online CPUs up to 8); fixes size unless --in-flight is set")
+    option(mut s, "in-flight", "", "Maximum isolated renders including burst workers (default: 3x automatic Linux pool, otherwise resident count)")
+    option(mut s, "queue", "", "Waiting jobs (64)")
+    option(mut s, "connections", "", "Simultaneous connections (512)")
+    option(mut s, "max-pages", "", "Replace worker after N pages (200)")
+    option(mut s, "memory-mb", "", "Per-worker RSS limit in MiB (1024)")
+    option(mut s, "max-body", "", "Request body limit in bytes (1048576)")
+    option(mut s, "max-output", "", "Render output limit in bytes (33554432)")
+    option(mut s, "timeout", "", "Queue plus render deadline in ms (30000)")
+    option(mut s, "io-timeout", "", "Read, keep-alive or write deadline in ms (10000)")
+    option(mut s, "token", "", "Bearer token (prefer BLOOD_BROWSER_TOKEN or --token-file)")
+    option(mut s, "token-file", "", "Read bearer token from file")
+    flag(mut s, "block-private-networks", "Refuse private destinations and per-job proxies even without authentication")
+    flag(mut s, "allow-private-networks", "Allow private destinations even with authentication")
+    s
+}
+
+priv fn config(m: cli.Matches) -> ServerConfig needs { std.sys.Host, std.os.Libc } fails { ApiError, std.sys.IoError } {
+    let host = value(m, "host", "127.0.0.1")
+    if host == "localhost" { host = "127.0.0.1" }
+    if has(m, "token") && has(m, "token-file") { fail bad("choose --token or --token-file") }
+    let env = std.sys.Env.var("BLOOD_BROWSER_TOKEN")
+    let token = value(m, "token", env ?? "")
+    if has(m, "token-file") {
+        let bytes = std.sys.Fs.read(value(m, "token-file", ""))?
+        token = (std.text.from_utf8_slice(bytes) ?? fail bad("invalid token file")).trim()
+    }
+    if token == "" && (host != "127.0.0.1" || has(m, "token") || has(m, "token-file") || env.is_some()) {
+        fail bad("a nonempty bearer token is required")
+    }
+    if token.len() > 4096 { fail bad("token too long") }
+    for c in octets(token) { if c < 33 || c > 126 { fail bad("token must be printable ASCII without spaces") } }
+    if has(m, "allow-private-networks") && has(m, "block-private-networks") { fail bad("choose --allow-private-networks or --block-private-networks") }
+    // net_config propagates both Job policy bits. All direct hops (including subresources
+    // and redirects) go through net.Io.conn_resolved; refuse remote-DNS proxies below.
+    let private_networks = has(m, "allow-private-networks") || (token == "" && !has(m, "block-private-networks"))
+    let cpus = std.num.max(1u64,std.os.cpu_count())
+    let warm = !has(m,"cold-workers")
+    if !warm && has(m,"warm-workers") { fail bad("choose --warm-workers or --cold-workers") }
+    let resident = number(m,"workers",if warm { std.num.min(8,cpus) } else { 4 },1,64)?
+    // Only the automatic pool can grow implicitly. An explicit process
+    // budget (including -j) is a hard limit. Linux can observe CPU stalls.
+    let elastic = warm && !has(m,"workers") && std.os.target() is .Linux
+    let in_flight = number(m,"in-flight",if elastic { 3*resident } else { resident },resident,64)?
+    ServerConfig {
+        in_flight, host, port: number(m, "port", 9222, 1, 65535)?.to_u16(), token, private_networks
+        pool: PoolConfig {
+            size: resident, warm, max_pages: number(m, "max-pages", 200, 1, 1_000_000)?
+            memory: number(m, "memory-mb", 1024, 1, 65_536)? * 1_048_576
+            max_output: number(m, "max-output", 33_554_432, 1, 268_435_456)?
+        }
+        queue: number(m, "queue", 64, 0, 4096)?, connections: number(m, "connections", 512, 1, 4096)?
+        body_limit: number(m, "max-body", 1_048_576, 1, 16_777_216)?
+        timeout_ms: number(m, "timeout", 30_000, 1, 3_600_000)?, io_ns: number(m, "io-timeout", 10_000, 10, 600_000)? * 1_000_000
+    }
+}
+
+priv fn authorized(h: ReqHead, token: str) -> bool {
+    if token == "" { return true }
+    let a: view str = h.authorization
+    if a.len() <= 7 || !same_name(octets(a)[..7], "bearer ") { return false }
+    std.crypto.ct_eq(octets(a)[7..], token)
+}
+
+/// Refuse obvious local targets early. This does not replace checking the actual destination at
+/// connect time. Use the same literal address policy as the I/O thread.
+priv fn local_target(url: str) -> bool {
+    if url == "" || scheme_of(url) is "about" | "data" { return false }
+    let at = (url.find("://") ?? return true) + 3
+    let end = url.len()
+    for i in at..url.len() { if url.byte(i) is '/' | '?' | '#' { end = i; break } }
+    let authority = base.own(url[at..end])
+    if authority.contains("@") || authority.contains("%") || authority.contains("\\") { return true }
+    let h = host_only(authority)
+    if net.host_ip(h) is .Some(ip) { return !net.is_public(ip) }
+    if h == "" || h.starts_with("[") || h.ends_with(".") || is_loopback_name(h) { return true }
+    let labels = h.split(".")
+    let last = labels[labels.len() - 1].clone()
+    let numeric: Option<u64> = try std.num.parse_u64(last)
+    numeric.is_some() || last.starts_with("0x")
+}
+
+priv fn policy(mut r: ApiRequest, private_networks: bool) fails { ApiError } {
+    r.job.allow_file = false
+    r.job.allow_private = private_networks
+    if scheme_of(r.job.url) == "file" { fail ApiError { status: 403, code: "blocked", message: "file: is not available over HTTP" } }
+    if !private_networks && (r.job.proxy != "" || local_target(r.job.url)) {
+        fail ApiError { status: 403, code: "blocked", message: "private targets and proxies are disabled" }
+    }
+}

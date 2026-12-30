@@ -1,0 +1,168 @@
+namespace css
+
+priv fn one_shadow(xs: [Val], cc: ColorCtx) -> Shadow {
+    let v: [f32; 4] = [0.0; 4]
+    let i: u64 = 0
+    let inset = false
+    let color = cc.cur.c
+    for x in xs {
+        if color_value(x) { color = resolve_color(x, cc).c }
+        else if key(x) == kw.INSET { inset = true }
+        else if i < 4 { v[i] = scalar(x); i += 1 }
+    }
+    Shadow { dx: v[0], dy: v[1], blur: std.num.max(v[2], 0.0), spread: v[3], color, inset }
+}
+priv fn shadows(v: Val, cc: ColorCtx) -> Vec<Shadow> {
+    let out: Vec<Shadow> = []
+    if v is .Commas(xs) {
+        for x in xs { if x is .Seq(ys) { out.push(one_shadow(ys, cc)) } }
+    } else if v is .Seq(ys) { out.push(one_shadow(ys, cc)) }
+    out
+}
+priv fn style_filters(mut st:Styles,mut out:Vec<Filter>,v:Val,cc:ColorCtx) {
+    if v is .Seq(xs) { for x in xs { style_filters(mut st,mut out,x,cc) }; return }
+    if v is .Url(u) && u.starts_with("#") && u.len() > 1 {
+        out.push(.Reference(st.strings.len().to_u32()))
+        st.strings.push(base.own(u[1..]))
+    } else { add_filter(mut out,v,cc) }
+}
+
+pub fn add_filter(mut out: Vec<Filter>, v: Val, cc: ColorCtx) {
+    if v is .Seq(xs) { for x in xs { add_filter(mut out, x, cc) }; return }
+    let .Fn { name, args } = v else { return }
+    let x: f32 = if args.is_empty() { if name is kw.BLUR | kw.HUE_ROTATE { 0.0 } else { 1.0 } } else { scalar(args[0]) }
+    match name {
+        kw.BLUR => out.push(.Blur(x))
+        kw.BRIGHTNESS => out.push(.Brightness(x))
+        kw.CONTRAST => out.push(.Contrast(x))
+        kw.GRAYSCALE => out.push(.Grayscale(x))
+        kw.HUE_ROTATE => out.push(.HueRotate(x))
+        kw.INVERT => out.push(.Invert(x))
+        kw.OPACITY => out.push(.Opacity(x))
+        kw.SATURATE => out.push(.Saturate(x))
+        kw.SEPIA => out.push(.Sepia(x))
+        kw.DROP_SHADOW => out.push(.DropShadow(one_shadow(args, cc)))
+        _ => {}
+    }
+}
+priv fn blend_id(k: u16) -> u8 {
+    let modes: [u16; 17] = [kw.NORMAL, kw.MULTIPLY, kw.SCREEN, kw.OVERLAY, kw.DARKEN, kw.LIGHTEN, kw.COLOR_DODGE, kw.COLOR_BURN, kw.HARD_LIGHT, kw.SOFT_LIGHT, kw.DIFFERENCE, kw.EXCLUSION, kw.HUE, kw.SATURATION, kw.COLOR, kw.LUMINOSITY, kw.PLUS_LIGHTER]
+    for i in 0..modes.len() { if modes[i] == k { return i.to_u8() } }
+    0
+}
+priv fn containment(v: Val) -> u8 {
+    if v is .Seq(xs) {
+        let mask: u8 = 0
+        for x in xs { mask |= containment(x) }
+        return mask
+    }
+    match key(v) {
+        kw.STRICT => 15
+        kw.CONTENT => 14
+        kw.SIZE => 1
+        kw.INLINE_SIZE => 16
+        kw.LAYOUT => 2
+        kw.PAINT => 4
+        kw.STYLE => 8
+        _ => 0
+    }
+}
+priv fn transform_fn(mut st: Styles, mut ops: Vec<TransformOp>, name: u16, xs: [Val]) {
+    let nums: [f32; 16] = [0.0; 16]
+    let lens: [Len; 2] = [Len.Px(0.0); 2]
+    let n: u64 = 0
+    for x in xs {
+        if x is .Comma { continue }
+        if n >= 16 { break }
+        nums[n] = scalar(x)
+        if n < 2 { lens[n] = length(mut st, x) }
+        n += 1
+    }
+    if n == 0 { return }
+    let x = nums[0]
+    let y = nums[1]
+    match name {
+        kw.TRANSLATE | kw.TRANSLATEX => ops.push(.Translate(lens[0], lens[1]))
+        kw.TRANSLATE3D | kw.TRANSLATEZ => {
+            if name == kw.TRANSLATE3D { ops.push(.Translate(lens[0],lens[1])) }
+            let m = UNIT_3D
+            m[14] = if name == kw.TRANSLATEZ { x } else { nums[2] }
+            if m[14] != 0.0 || name == kw.TRANSLATEZ { ops.push(.Matrix3d(m)) }
+        }
+        kw.PERSPECTIVE if x >= 0.0 => {
+            let m = UNIT_3D
+            m[11] = -1.0f32/std.num.max(1.0f32,x)
+            ops.push(.Matrix3d(m))
+        }
+        kw.TRANSLATEY => ops.push(.Translate(.Px(0.0), lens[0]))
+        kw.ROTATEX => ops.push(plane_rotation(1.0,0.0,0.0,x))
+        kw.ROTATEY => ops.push(plane_rotation(0.0,1.0,0.0,x))
+        kw.ROTATE3D if n == 4 => ops.push(plane_rotation(x,y,nums[2],nums[3]))
+        kw.ROTATE | kw.ROTATEZ => ops.push(.Rotate(nums[n - 1]))
+        kw.SCALE => ops.push(.Scale(x, if n > 1 { y } else { x }))
+        kw.SCALEZ | kw.SCALE3D => {
+            let m = UNIT_3D
+            if name == kw.SCALE3D { m[0] = x; m[5] = y; m[10] = nums[2] } else { m[10] = x }
+            ops.push(.Matrix3d(m))
+        }
+        kw.SCALEX => ops.push(.Scale(x, 1.0))
+        kw.SCALEY => ops.push(.Scale(1.0, x))
+        kw.SKEW | kw.SKEWX => ops.push(.Skew(x, y))
+        kw.SKEWY => ops.push(.Skew(0.0, x))
+        kw.MATRIX => ops.push(.Matrix(base.Affine { a: x, b: y, c: nums[2], d: nums[3], e: nums[4], f: nums[5] }))
+        kw.MATRIX3D if n == 16 => ops.push(.Matrix3d(nums))
+        _ => {}
+    }
+}
+priv fn add_transform(mut st: Styles, mut ops: Vec<TransformOp>, v: Val, k: u16) {
+    if v is .Kw(kw.NONE) { return }
+    if v is .Seq(xs) {
+        if k == kw.TRANSFORM { for x in xs { add_transform(mut st, mut ops, x, k) } }
+        else if k == kw.ROTATE { ops.push(axis_turn(xs)) }
+        else { transform_fn(mut st, mut ops, k, xs) }
+    } else if v is .Fn { name, args } {
+        if args.len() == 1 && args[0] is .Commas(items) { transform_fn(mut st, mut ops, name, items) }
+        else { transform_fn(mut st, mut ops, name, args) }
+    } else {
+        let one: Vec<Val> = [v.clone()]
+        transform_fn(mut st, mut ops, k, one)
+    }
+}
+
+/// The `rotate` property with an axis: a letter or three numbers, and the angle before or after it.
+priv fn axis_turn(xs: [Val]) -> TransformOp {
+    let axis: [f32; 3] = [0.0; 3]
+    let n: u64 = 0
+    let angle: f32 = 0.0
+    for x in xs {
+        match x {
+            .Kw(kw.X) => axis[0] = 1.0
+            .Kw(kw.Y) => axis[1] = 1.0
+            .Kw(kw.Z) => axis[2] = 1.0
+            .Num(_) if n < 3 => { axis[n] = scalar(x); n += 1 }
+            _ => angle = scalar(x)
+        }
+    }
+    if axis[0] != 0.0 || axis[1] != 0.0 { return plane_rotation(axis[0], axis[1], axis[2], angle) }
+    .Rotate(if axis[2] > 0.0 { angle } else if axis[2] < 0.0 { -angle } else { 0.0 })
+}
+
+/// Rotation about a normalized axis, including its out-of-plane components.
+priv fn plane_rotation(x: f32, y: f32, z: f32, degrees: f32) -> TransformOp {
+    let len = std.f32.hypot(std.f32.hypot(x,y),z)
+    if !(len > 0.0) || !len.is_finite() { return .Matrix(base.IDENTITY) }
+    let a = x/len
+    let b = y/len
+    let c = z/len
+    let angle = std.f32.rem_euclid(degrees,360.0)
+    let (sin,cos) = std.f32.sin_cos(angle * (std.f32.PI / 180.0))
+    if angle == 90.0 || angle == 270.0 { cos = 0.0 }
+    if angle == 180.0 { sin = 0.0 }
+    let k = 1.0-cos
+    .Matrix3d([
+        cos+a*a*k, a*b*k+c*sin, a*c*k-b*sin, 0.0,
+        a*b*k-c*sin, cos+b*b*k, b*c*k+a*sin, 0.0,
+        a*c*k+b*sin, b*c*k-a*sin, cos+c*c*k, 0.0,
+        0.0,0.0,0.0,1.0
+    ])
+}

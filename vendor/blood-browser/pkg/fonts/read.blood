@@ -1,0 +1,73 @@
+/// Reading big-endian font data. A read past the end answers 0, so a broken font gives wrong
+/// glyphs rather than a trap. Offsets are absolute in the file and `u64`: sums of 32-bit file
+/// values can't overflow them.
+namespace fonts
+
+@inline
+priv fn rd8(d: [u8], at: u64) -> u32 { if at < d.len() { d[at].to_u32() } else { 0 } }
+
+@inline
+priv fn rd16(d: [u8], at: u64) -> u32 {
+    let n = d.len()
+    if at < n && at + 1 < n { (d[at].to_u32() << 8) | d[at + 1].to_u32() } else { 0 }
+}
+
+@inline
+priv fn rdi16(d: [u8], at: u64) -> i32 { rd16(d, at).to_i16().to_i32() }
+
+@inline
+priv fn rdi8(d: [u8], at: u64) -> i32 { rd8(d, at).to_i8().to_i32() }
+
+@inline
+priv fn rd24(d: [u8], at: u64) -> u32 { (rd8(d, at) << 16) | rd16(d, at + 1) }
+
+@inline
+priv fn rd32(d: [u8], at: u64) -> u32 { (rd16(d, at) << 16) | rd16(d, at + 2) }
+
+/// An offset or a count, ready for address arithmetic.
+@inline
+priv fn off16(d: [u8], at: u64) -> u64 { rd16(d, at).to_u64() }
+
+@inline
+priv fn off32(d: [u8], at: u64) -> u64 { rd32(d, at).to_u64() }
+
+/// F2Dot14 as a number.
+@inline
+priv fn rd_f2dot14(d: [u8], at: u64) -> f32 { rdi16(d, at).to_f32() / 16384.0 }
+
+/// 16.16 as a number.
+@inline
+priv fn rd_fixed(d: [u8], at: u64) -> f32 { (rd32(d, at).to_i32().to_f64() / 65536.0).to_f32() }
+
+/// A table inside a file. `len == 0` when the font has none.
+@derive(Copy, Eq, Show)
+priv struct Tab { at: u64 = 0, len: u64 = 0 }
+
+@inline
+priv fn has(t: Tab) -> bool { t.len > 0 }
+
+/// The code point at `at` and how many bytes it takes. Text is always valid UTF-8 here; anything
+/// else reads as U+FFFD, one byte long.
+@inline
+priv fn char_at(b: [u8], at: u64) -> (u32, u64) {
+    let n = b.len()
+    if at >= n { return (0xFFFD, 1) }
+    let c = b[at].to_u32()
+    if c < 0x80 { return (c, 1) }
+    if c < 0xE0 && at + 1 < n { return (((c & 0x1F) << 6) | (b[at + 1].to_u32() & 0x3F), 2) }
+    if c < 0xF0 && at + 2 < n {
+        return (((c & 0xF) << 12) | ((b[at + 1].to_u32() & 0x3F) << 6) | (b[at + 2].to_u32() & 0x3F), 3)
+    }
+    if at + 3 < n {
+        return (((c & 7) << 18) | ((b[at + 1].to_u32() & 0x3F) << 12) | ((b[at + 2].to_u32() & 0x3F) << 6)
+            | (b[at + 3].to_u32() & 0x3F), 4)
+    }
+    (0xFFFD, 1)
+}
+
+priv fn tag4(s: str) -> u32 {
+    let b: [u8] = s
+    let t: u32 = 0
+    for i in 0..4 { t = (t << 8) | (if i < b.len() { b[i].to_u32() } else { 0x20 }) }
+    t
+}

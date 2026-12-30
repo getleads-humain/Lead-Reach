@@ -1,0 +1,13 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+if [[ ${1:-} == wpt && ${2:-} == --css ]]; then shift; exec node tests/lab/wpt-css.mjs "$@"; fi
+case ${1:-} in
+  refs) shift; tests/lab/setup.sh; [[ -f "${BB_LAB:-$HOME/.cache/bb-lab}/corpus/apps/index.json" ]] || tests/corpus/apps/build.sh; exec node tests/lab/chrome.mjs "$@" ;;
+  lab) shift; exec node --test "$@" tests/lab/*.test.mjs ;;
+  wpt|test262|report|culprit|guard|chrome|server|proxy|minima|triage) tool=$1; shift; exec node "tests/lab/$tool.mjs" "$@" ;;
+  compare) shift; exec tests/lab/compare "$@" ;;
+  apps) shift; exec tests/corpus/apps/build.sh "$@" ;;
+  record) exec python3 tests/corpus/record.py ;;
+  *) echo 'usage: tests/run refs|lab|wpt|test262|report|culprit|culprit|chrome|compare|apps|record|server|proxy|minima|triage [options]' >&2; exit 2 ;;
+esac

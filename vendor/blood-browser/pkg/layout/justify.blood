@@ -1,0 +1,54 @@
+/// CSS automatic justification: spaces, and the boundaries either
+/// side of East Asian ideographs and kana. Hangul uses word spacing.
+/// Work on shaped clusters so combining marks and ligatures stay whole.
+namespace layout
+
+priv fn ideograph_at(t:[u8], at:u64) -> bool {
+    if at+2 >= t.len() || t[at] < 0xE2 { return false }
+    let a = t[at].to_u32()
+    let b = t[at+1].to_u32() & 63
+    let d = t[at+2].to_u32() & 63
+    if a >= 0xF0 {
+        if at+3 >= t.len() { return false }
+        let ch = ((a & 7) << 18) | (b << 12) | (d << 6) | (t[at+3].to_u32() & 63)
+        return ch >= 0x20000 && ch <= 0x323AF
+    }
+    let ch = ((a & 15) << 12) | (b << 6) | d
+    ch >= 0x2E80 && ch <= 0x312F || ch >= 0x31A0 && ch <= 0x31FF ||
+    ch >= 0x3400 && ch <= 0x9FFF || ch >= 0xF900 && ch <= 0xFAFF ||
+    ch >= 0xFF01 && ch <= 0xFF60
+}
+
+/// Use the same opportunity both when reserving space on a line and
+/// when emitting its glyphs. No expansion at the line's final ideograph.
+priv fn justify_gap(t:[u8], glyphs:[fonts.Glyph], i:u64, origin:u64, rtl:bool) -> bool {
+    let at = origin + glyphs[i].cluster.to_u64()
+    if at >= t.len() { return false }
+    if i+1 < glyphs.len() && glyphs[i+1].cluster == glyphs[i].cluster { return false }
+    if t[at] == ' ' || (t[at] == 0xC2 && at+1 < t.len() && t[at+1] == 0xA0) { return true }
+    if rtl || i+1 >= glyphs.len() { return false }
+    ideograph_at(t,at) || ideograph_at(t,origin + glyphs[i+1].cluster.to_u64())
+}
+
+priv fn justify_count(mut c:Ctx) -> u32 {
+    let total:u32 = 0
+    for j in 0..c.pieces.len() {
+        let pc = c.pieces[j]
+        if !(pc.kind is .Text) || pc.frag == NONE { continue }
+        let cut = c.cuts[pc.frag]
+        if cut.run == NONE || cut.g0 == cut.g1 { continue }
+        let r = c.runs[cut.run]
+        let n = r.glyphs.len().to_u32()
+        let lo = if r.rtl { n - cut.g1 } else { cut.g0 }
+        let hi = if r.rtl { n - cut.g0 } else { cut.g1 }
+        let part:[fonts.Glyph] = r.glyphs.view_of()[lo..hi]
+        let origin = c.items[pc.item].from.to_u64()
+        let count:u32 = 0
+        for i in 0..part.len() {
+            if justify_gap(c.t.text.view_of(),part,i,origin,r.rtl) { count += 1 }
+        }
+        c.pieces[j].spaces = count
+        total += count
+    }
+    total
+}

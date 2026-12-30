@@ -1,0 +1,153 @@
+namespace web
+
+/// A classic import is fetched as a script, not as the worker entry
+/// point. Cross-origin code can execute, but exceptions are muted.
+@derive(Copy)
+priv enum WorkerLoad { Entry, Classic, Module, Json }
+priv struct WorkerText { source:str, muted:bool = false }
+
+priv fn worker_javascript(mime:str) -> bool {
+    if mime.is_empty() { return false }
+    classic_type(mime) || mime is "application/x-ecmascript" | "text/x-ecmascript" | "text/javascript1.0" |
+        "text/javascript1.1" | "text/javascript1.2" | "text/javascript1.3" | "text/javascript1.4" | "text/javascript1.5"
+}
+
+priv fn worker_mime(kind:WorkerLoad, mime:str) -> bool {
+    if kind is .Json {
+        let .Ok(slash) = try mime.find("/") else { return false }
+        if !http_token(mime[..slash]) || !http_token(mime[slash+1..]) { return false }
+        return mime == "application/json" || mime == "text/json" || mime.ends_with("+json")
+    }
+    worker_javascript(mime)
+}
+
+/// Carry the worker's enforced script policies across both ordinary and
+/// inspected redirects. The initial URL has already passed the full check.
+priv fn worker_redirect_policy(h: Host, policy_origin: str) -> Option<net.CspRedirectPolicy> {
+    if h.view.csp.is_empty() { return .None }
+    let policy = net.CspRedirectPolicy { own: net.csp_origin(policy_origin) ?? net.CspOrigin {} }
+    for p in h.view.csp {
+        if p.report { continue }
+        let k = csp_rule(p, "script-src") ?? continue
+        let rule: view CspRule = p.rules[k]
+        if csp_strict(rule, "script-src") { continue }
+        let sources: Vec<str> = []
+        for s in rule.sources {
+            let from = if (try s.find("://")) is .Ok(i) { i + 3 } else { 0 }
+            let end = s.find_from("/", from) ?? s.len()
+            sources.push(base.own(s[..end]))
+        }
+        policy.sources.push(move sources)
+    }
+    if policy.sources.is_empty() { .None } else { .Some(move policy) }
+}
+
+/// Only the I/O thread fetches external bytes. Defer unrelated events
+/// while a synchronous import is waiting, just as for document.cookie.
+priv fn worker_source(mut h: Host, address: str, kind: WorkerLoad, hook:Option<SyncHook>) -> Option<WorkerText> {
+    let ix = h.platform.realm.worker_ix
+    if ix >= h.platform.workers.len() { return .None }
+    let url = strip_fragment(address)
+    let policy_origin = h.platform.workers[ix].policy_origin.clone()
+    // A data worker is opaque, but inherits its creator's policy and its
+    // origin for 'self'. Its imports and redirect checks must keep that origin.
+    if !(kind is .Entry) && !csp_url_from(mut h, "script-src", url, net.csp_origin(policy_origin) ?? net.CspOrigin {}, base.NO_NODE, false, false) { return .None }
+    if url.starts_with("data:") {
+        let comma = url.find(",") catch { NotFound {} => return .None }
+        if comma < 5 || url.len() > 33554432 { return .None }
+        let header_text = lower(url[5..comma].trim_view())
+        // Classic data URL entry points can omit a MIME type. This
+        // does not relax the type check for importScripts or modules.
+        let classic = kind is .Entry && !h.platform.workers[ix].module
+        if !classic && !worker_mime(kind,essence(header_text)) { return .None }
+        let s = ""
+        std.enc.push_percent_decode_lossy(mut s, url[comma+1..])
+        if header_text.ends_with(";base64") {
+            let b = std.enc.base64_decode_vec(s, .Standard) catch { std.Malformed {} => return .None }
+            if b.len() > 8388608 { return .None }
+            return .Some(WorkerText { source:std.text.from_utf8_lossy(b) })
+        }
+        if s.len() > 8388608 { return .None }
+        return .Some(WorkerText { source:move s })
+    }
+    let worker: view WorkerInfo = h.platform.workers[ix]
+    let origin = worker.origin.clone()
+    if url.starts_with("blob:") {
+        if !blob_access(h,url) { return .None }
+        let .Some(b) = h.network.objects.get_view(url) else { return .None }
+        if b.data.len() > 8388608 || !worker_mime(kind,essence(b.mime)) { return .None }
+        return .Some(WorkerText { source:std.text.from_utf8_lossy(b.data) })
+    }
+    if h.io.waker.is_none() || !(url.starts_with("https://") || url.starts_with("http://")) { return .None }
+    if kind is .Entry && fetch_origin(url) != origin { return .None }
+    if kind is .Classic && origin.starts_with("https:") && url.starts_with("http:") { return .None }
+    let credentials: net.Credentials = if kind is .Classic { .Include }
+        else if worker.module { match worker.credentials { .Omit => .Omit, .Include => .Include, _ => .SameOrigin } }
+        else { .SameOrigin }
+    let mode: net.Mode = match kind { .Entry => .SameOrigin, .Classic => .NoCors, _ => .Cors }
+    let dest: net.Dest = if kind is .Entry { .Worker } else { .Script }
+    let referrer = if h.doc.url.starts_with("blob:") { "$origin/" } else { h.doc.url.clone() }
+    let policy: Option<net.CspRedirectPolicy> = if kind is .Entry { .None } else { worker_redirect_policy(h, policy_origin) }
+    let id = h.io.start(net.Request { url: move url, dest, mode, credentials, referrer: move referrer, worker_policy: move policy,
+        referer_policy: "no-referrer", timeout_ms: 5000 })
+    let stop = std.num.min(h.deadline, now() + 5000000000)
+    inspect_sync(mut h,hook,id.raw,stop)
+    let ok = false
+    let muted = false
+    loop {
+        let t = now()
+        if t >= stop { h.io.send(.Cancel(id)); return .None }
+        let .Some(ev) = xhr_next(mut h,id.raw,stop) else { h.io.send(.Cancel(id)); return .None }
+        match move ev {
+            .Head { head, .. } => {
+                if kind is .Entry { h.platform.script_url = head.url.clone(); csp_document(mut h, head) }
+                let mime = essence(header(head,"content-type"))
+                let cross = head.opaque || fetch_origin(head.url) != origin
+                muted = kind is .Classic && cross
+                let allowed = match kind {
+                    .Entry => !cross
+                    .Module | .Json => !head.opaque
+                    .Classic => !head.corp_blocked && !(origin.starts_with("https:") && head.url.starts_with("http:"))
+                }
+                ok = allowed && head.status >= 200 && head.status < 300 && worker_mime(kind,mime)
+            }
+            .Done { bytes, .. } => {
+                if !ok || bytes.len() > 8388608 { return .None }
+                return .Some(WorkerText { source:std.text.from_utf8_lossy(bytes),muted })
+            }
+            .Failed { kind: .Blocked, blocked_url, .. } => {
+                if blocked_url != "" {
+                    // The network layer already stopped the redirect. Report it in this worker.
+                    let _ = csp_url_from(mut h, "script-src", blocked_url, net.csp_origin(policy_origin) ?? net.CspOrigin {}, base.NO_NODE, false, false, true)
+                }
+                return .None
+            }
+            .Failed { .. } => return .None
+            _ => ()
+        }
+    }
+}
+
+pub fn WorkerGlobalScope_import_scripts(mut rt: js.Runtime, urls: Vec<str>) fails { js.Throw } {
+    let ix = rt.host.platform.realm.worker_ix
+    if ix >= rt.host.platform.workers.len() || rt.host.platform.workers[ix].module { fail rt.type_error("Classic worker required") }
+    let resolved: Vec<str> = []
+    for s in urls {
+        let .Some(url) = rt.host.resolve(s) else { fail win_error(mut rt, "SyntaxError", "Invalid URL") }
+        resolved.push(url.clone())
+    }
+    for url in resolved {
+        let .Some(text) = worker_source(mut rt.host,url,.Classic,rt.sync_hook) else { fail win_error(mut rt,"NetworkError","Could not import script") }
+        let _ = rt.eval_script(text.source,url) catch {
+            js.Throw { v } => {
+                if text.muted { fail win_error(mut rt,"NetworkError","Could not import script") }
+                fail js.Throw { v }
+            }
+        }
+    }
+}
+
+priv fn worker_dependency(mut h: Host, url: str, json: bool) -> Option<str> {
+    let .Some(text) = worker_source(mut h,url,if json { .Json } else { .Module },.None) else { return .None }
+    .Some(text.source.clone())
+}

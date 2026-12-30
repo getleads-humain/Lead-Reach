@@ -1,0 +1,74 @@
+namespace app
+
+test "an explicit pool remains fixed unless a larger in-flight cap is requested" {
+    provide { std.sys.Host, std.os.Libc } {
+        let default = config(cli.matches(service_spec(),[])?)?
+        assert default.pool.warm && default.pool.size>=1 && default.pool.size<=8
+        if std.os.target() is .Linux { assert default.in_flight==3*default.pool.size }
+        else { assert default.in_flight==default.pool.size }
+        let opted = config(cli.matches(service_spec(),["--warm-workers"])?)?
+        assert opted.pool.warm && opted.in_flight==default.in_flight
+        let cold = config(cli.matches(service_spec(),["--cold-workers"])?)?
+        assert !cold.pool.warm && cold.pool.size==4 && cold.in_flight==4
+        let conflict = cli.matches(service_spec(),["--warm-workers","--cold-workers"])?
+        assert try { let _ = config(conflict)?; false } catch { ApiError { .. } | std.sys.IoError { .. } => true }
+        let short = config(cli.matches(service_spec(),["-j","1"])?)?
+        assert short.pool.warm && short.pool.size==1 && short.in_flight==1
+        let fixed = config(cli.matches(service_spec(),["--workers","2"])?)?
+        assert fixed.pool.size==2 && fixed.in_flight==2
+        let burst = config(cli.matches(service_spec(),["--workers","2","--in-flight","6"])?)?
+        assert burst.pool.size==2 && burst.in_flight==6
+        let small = cli.matches(service_spec(),["--workers","4","--in-flight","2"])?
+        assert try { let _ = config(small)?; false } catch { ApiError { .. } | std.sys.IoError { .. } => true }
+    }
+}
+
+test "disconnecting from the middle and reusing a slot preserves FIFO order and charges" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let cfg = config(cli.matches(service_spec(),["--workers","1","--in-flight","3"])?)?
+        let pool = Pool.new(cfg.pool.clone())
+        let s = Server {cfg:move cfg,pool,poller:std.sys.Poll.open()?,scratch:std.bytes.Bytes.new()}
+        defer { s.pool.stop(mut s.poller); std.sys.Poll.close(mut s.poller) ?? () }
+        for i in 0..3 {
+            s.clients.push(empty_client())
+            s.clients[i].job="abc"
+            enqueue(mut s,i)
+            account(mut s,i)
+        }
+        assert s.retained==9 && s.queued==3
+        unlink(mut s,1)
+        s.clients[1].job=""
+        account(mut s,1)
+        enqueue(mut s,1)
+        assert s.front==0 && s.back==1 && s.retained==6
+        unlink(mut s,0)
+        assert s.front==2
+        adjust_capacity(mut s,std.perf.now_ns())
+        assert s.pool.config.size==1
+        s.fetching=1
+        s.next_sample=std.u64.MAX
+        s.spare=2
+        adjust_capacity(mut s,std.perf.now_ns())
+        assert s.pool.config.size==3
+        unlink(mut s,1); unlink(mut s,2)
+        assert s.queued==0 && s.front==UNLINKED && s.back==UNLINKED
+        adjust_capacity(mut s,std.perf.now_ns())
+        assert s.pool.config.size==1
+    }
+}
+
+test "burst admission excludes new tickets, busy work and stale or missing process clocks" {
+    let a=Activity {ticket:1,at:100,cpu:12}
+    let b=Activity {ticket:1,at:100+SAMPLE_NS,cpu:12000}
+    assert stalled(a,b)
+    b.ticket=2
+    assert !stalled(a,b)
+    b.ticket=1
+    b.cpu=SAMPLE_NS
+    assert !stalled(a,b)
+    b.cpu=0
+    assert !stalled(a,b)
+    b.cpu=12000
+    b.at=100000000
+    assert !stalled(a,b)
+}

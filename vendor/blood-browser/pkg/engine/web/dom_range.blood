@@ -1,0 +1,389 @@
+/// `Range`, `StaticRange` and how live ranges follow changes of the tree.
+namespace web
+
+@derive(Copy, Eq)
+pub struct Bound { pub node: base.NodeId = base.NO_NODE, pub at: u32 = 0 }
+
+/// State of `Range` and `StaticRange`. Live ones are looked through on every change of the tree, so
+/// `DomState.live_ranges` counts them.
+@derive(Copy)
+pub struct AbstractRange { start: Bound = Bound {}, end: Bound = Bound {}, live: bool = false }
+
+priv fn range_at(rt: js.Runtime, h: Handle) -> AbstractRange { rt.host.slots.abstract_range.at[h.ix] }
+
+pub fn new_range(mut rt: js.Runtime, start: Bound, end: Bound) -> Handle {
+    let h = add_abstract_range(mut rt, AbstractRange { start, end, live: true })
+    rt.host.slots.abstract_range.cls[h.ix] = CLS_RANGE
+    rt.host.dom.live_ranges = rt.host.slots.abstract_range.at.len().to_u32()
+    h
+}
+pub fn Range_new(mut rt: js.Runtime) -> Handle { let b = Bound { node: dom.PAGE }; new_range(mut rt, b, b) }
+pub fn Document_create_range(mut rt: js.Runtime, this: base.NodeId) -> Handle { let b = Bound { node: this }; new_range(mut rt, b, b) }
+pub fn StaticRange_new(mut rt: js.Runtime, init: StaticRangeInit) -> Handle fails { js.Throw } {
+    for n in [init.start_container, init.end_container] {
+        if rt.host.doc.nodes[n.ix].kind is .Doctype | .Attribute { fail dom_error(mut rt, "InvalidNodeTypeError", "A range can't be in this node") }
+    }
+    let h = add_abstract_range(mut rt, AbstractRange { start: Bound { node: init.start_container, at: init.start_offset }, end: Bound { node: init.end_container, at: init.end_offset } })
+    rt.host.slots.abstract_range.cls[h.ix] = CLS_STATIC_RANGE
+    h
+}
+
+pub fn AbstractRange_start_offset(rt: js.Runtime, this: Handle) -> u32 { range_at(rt, this).start.at }
+pub fn AbstractRange_end_offset(rt: js.Runtime, this: Handle) -> u32 { range_at(rt, this).end.at }
+pub fn AbstractRange_collapsed(rt: js.Runtime, this: Handle) -> bool { range_at(rt, this).start == range_at(rt, this).end }
+pub fn NodeRange_start_container(rt: js.Runtime, this: Handle) -> base.NodeId { range_at(rt, this).start.node }
+pub fn NodeRange_end_container(rt: js.Runtime, this: Handle) -> base.NodeId { range_at(rt, this).end.node }
+
+/// "Length" of a node: units of text or number of children.
+pub fn node_length(d: dom.Document, n: base.NodeId) -> u32 {
+    match d.nodes[n.ix].kind {
+        .Doctype | .Attribute => 0
+        .Text | .CData | .Comment | .ProcessingInstruction => units(d.nodes[n.ix].text)
+        _ => d.child_count(n)
+    }
+}
+
+/// -1, 0 or 1 as `a` is before, at or after `b`, which are in one tree.
+pub fn compare_bounds(d: dom.Document, a: Bound, b: Bound) -> i32 {
+    if a.node == b.node { return if a.at < b.at { -1 } else if a.at > b.at { 1 } else { 0 } }
+    if d.is_inclusive_ancestor(a.node, b.node) { return if d.index_of(child_towards(d, a.node, b.node)) < a.at { 1 } else { -1 } }
+    if d.is_inclusive_ancestor(b.node, a.node) { return if d.index_of(child_towards(d, b.node, a.node)) < b.at { -1 } else { 1 } }
+    if d.precedes(a.node, b.node) { -1 } else { 1 }
+}
+
+/// The child of `top` that contains `n`.
+priv fn child_towards(d: dom.Document, top: base.NodeId, n: base.NodeId) -> base.NodeId {
+    let at = n
+    while d.nodes[at.ix].parent != top { at = d.nodes[at.ix].parent }
+    at
+}
+
+priv fn check_bound(mut rt: js.Runtime, n: base.NodeId, at: u32) fails { js.Throw } {
+    if rt.host.doc.nodes[n.ix].kind is .Doctype { fail dom_error(mut rt, "InvalidNodeTypeError", "A range can't be in a doctype") }
+    if at > node_length(rt.host.doc, n) {
+        let k = rt.host.doc.nodes[n.ix].kind
+        let why = if k is .Text | .CData | .Comment | .ProcessingInstruction { "The offset $at is larger than the node's length (${node_length(rt.host.doc, n)})." } else { "There is no child at offset $at." }; fail dom_error(mut rt, "IndexSizeError", why)
+    }
+}
+
+/// Give a live range one end; the other follows when they'd be the wrong way round.
+priv fn set_bound(mut rt: js.Runtime, h: Handle, b: Bound, start: bool) {
+    let other = if start { range_at(rt, h).end } else { range_at(rt, h).start }
+    let apart = rt.host.doc.root_of(b.node) != rt.host.doc.root_of(other.node)
+    let cross = apart || (if start { compare_bounds(rt.host.doc, b, other) > 0 } else { compare_bounds(rt.host.doc, b, other) < 0 })
+    if start || cross { rt.host.slots.abstract_range.at[h.ix].start = b }
+    if !start || cross { rt.host.slots.abstract_range.at[h.ix].end = b }
+    selection_range_changed(mut rt, h)
+}
+
+pub fn Range_set_start(mut rt: js.Runtime, this: Handle, n: base.NodeId, at: u32) fails { js.Throw } { check_bound(mut rt, n, at)?; set_bound(mut rt, this, Bound { node: n, at }, true) }
+pub fn Range_set_end(mut rt: js.Runtime, this: Handle, n: base.NodeId, at: u32) fails { js.Throw } { check_bound(mut rt, n, at)?; set_bound(mut rt, this, Bound { node: n, at }, false) }
+
+/// The place just before `n` (or after it) in its parent.
+priv fn beside(mut rt: js.Runtime, n: base.NodeId, after: u32) -> Bound fails { js.Throw } {
+    let p = rt.host.doc.nodes[n.ix].parent
+    if p.is_none() { fail dom_error(mut rt, "InvalidNodeTypeError", "The node has no parent") }
+    Bound { node: p, at: rt.host.doc.index_of(n) + after }
+}
+pub fn Range_set_start_before(mut rt: js.Runtime, this: Handle, n: base.NodeId) fails { js.Throw } { let b = beside(mut rt, n, 0)?; set_bound(mut rt, this, b, true) }
+pub fn Range_set_start_after(mut rt: js.Runtime, this: Handle, n: base.NodeId) fails { js.Throw } { let b = beside(mut rt, n, 1)?; set_bound(mut rt, this, b, true) }
+pub fn Range_set_end_before(mut rt: js.Runtime, this: Handle, n: base.NodeId) fails { js.Throw } { let b = beside(mut rt, n, 0)?; set_bound(mut rt, this, b, false) }
+pub fn Range_set_end_after(mut rt: js.Runtime, this: Handle, n: base.NodeId) fails { js.Throw } { let b = beside(mut rt, n, 1)?; set_bound(mut rt, this, b, false) }
+
+priv fn set_both(mut rt: js.Runtime, h: Handle, start: Bound, end: Bound) {
+    rt.host.slots.abstract_range.at[h.ix].start = start
+    rt.host.slots.abstract_range.at[h.ix].end = end
+    selection_range_changed(mut rt, h)
+}
+pub fn Range_collapse(mut rt: js.Runtime, this: Handle, to_start: bool) {
+    let b = if to_start { range_at(rt, this).start } else { range_at(rt, this).end }
+    set_both(mut rt, this, b, b)
+}
+pub fn Range_select_node(mut rt: js.Runtime, this: Handle, n: base.NodeId) fails { js.Throw } {
+    let b = beside(mut rt, n, 0)?
+    set_both(mut rt, this, b, Bound { node: b.node, at: b.at + 1 })
+}
+pub fn Range_select_node_contents(mut rt: js.Runtime, this: Handle, n: base.NodeId) fails { js.Throw } {
+    check_bound(mut rt, n, 0)?
+    set_both(mut rt, this, Bound { node: n }, Bound { node: n, at: node_length(rt.host.doc, n) })
+}
+
+priv fn common(d: dom.Document, r: AbstractRange) -> base.NodeId {
+    let c = r.start.node
+    while !d.is_inclusive_ancestor(c, r.end.node) { c = d.nodes[c.ix].parent }
+    c
+}
+pub fn Range_common_ancestor_container(rt: js.Runtime, this: Handle) -> base.NodeId { common(rt.host.doc, range_at(rt, this)) }
+
+pub fn Range_compare_boundary_points(mut rt: js.Runtime, this: Handle, how: u16, source: Handle) -> i16 fails { js.Throw } {
+    if how > 3 { fail dom_error(mut rt, "NotSupportedError", "The comparison method must be 0 to 3") }
+    let a = range_at(rt, this)
+    let b = range_at(rt, source)
+    if rt.host.doc.root_of(a.start.node) != rt.host.doc.root_of(b.start.node) { fail dom_error(mut rt, "WrongDocumentError", "The ranges are in different trees") }
+    let x = if how == 0 || how == 3 { a.start } else { a.end }
+    let y = if how == 0 || how == 1 { b.start } else { b.end }
+    compare_bounds(rt.host.doc, x, y).to_i16()
+}
+
+pub fn Range_compare_point(mut rt: js.Runtime, this: Handle, n: base.NodeId, at: u32) -> i16 fails { js.Throw } {
+    let r = range_at(rt, this)
+    if rt.host.doc.root_of(n) != rt.host.doc.root_of(r.start.node) { fail dom_error(mut rt, "WrongDocumentError", "The node is in another tree") }
+    check_bound(mut rt, n, at)?
+    let b = Bound { node: n, at }
+    if compare_bounds(rt.host.doc, b, r.start) < 0 { return -1 }
+    if compare_bounds(rt.host.doc, b, r.end) > 0 { 1 } else { 0 }
+}
+pub fn Range_is_point_in_range(mut rt: js.Runtime, this: Handle, n: base.NodeId, at: u32) -> bool fails { js.Throw } {
+    if rt.host.doc.root_of(n) != rt.host.doc.root_of(range_at(rt, this).start.node) { return false }
+    Range_compare_point(mut rt, this, n, at)? == 0
+}
+pub fn Range_intersects_node(rt: js.Runtime, this: Handle, n: base.NodeId) -> bool {
+    let d: view dom.Document = rt.host.doc
+    let r = range_at(rt, this)
+    if d.root_of(n) != d.root_of(r.start.node) { return false }
+    let p = d.nodes[n.ix].parent
+    if p.is_none() { return true }
+    let i = d.index_of(n)
+    compare_bounds(d, Bound { node: p, at: i }, r.end) < 0 && compare_bounds(d, Bound { node: p, at: i + 1 }, r.start) > 0
+}
+pub fn Range_clone_range(mut rt: js.Runtime, this: Handle) -> Handle { let r = range_at(rt, this); new_range(mut rt, r.start, r.end) }
+pub fn Range_detach(this: Handle) {}
+
+pub fn range_text(d: dom.Document, r: AbstractRange) -> str {
+    let s = r.start
+    let e = r.end
+    let is_text = d.nodes[s.node.ix].kind is .Text | .CData
+    if s.node == e.node && is_text { return units_slice(d.nodes[s.node.ix].text, s.at, e.at) }
+    let out = if is_text { units_slice(d.nodes[s.node.ix].text, s.at, std.u32.MAX) } else { "" }
+    let top = d.root_of(s.node)
+    let at = after_bound(d, s, top)
+    let stop = after_bound(d, e, top)
+    while at.is_some() && at != stop && at != e.node {
+        if d.nodes[at.ix].kind is .Text | .CData { out.push(d.nodes[at.ix].text) }
+        at = d.next_in(at, top)
+    }
+    if at.is_some() && at == e.node && at != stop {
+        // The end is inside this node: go on through its children before the end.
+        if d.nodes[at.ix].kind is .Text | .CData { out.push(units_slice(d.nodes[at.ix].text, 0, e.at)) } else {
+            at = d.next_in(at, top)
+            while at.is_some() && at != stop {
+                if d.nodes[at.ix].kind is .Text | .CData { out.push(d.nodes[at.ix].text) }
+                at = d.next_in(at, top)
+            }
+        }
+    }
+    out
+}
+
+/// The first node in tree order that starts after a bound.
+priv fn after_bound(d: dom.Document, b: Bound, top: base.NodeId) -> base.NodeId {
+    let c = if d.nodes[b.node.ix].kind is .Element | .Fragment | .Document { d.child_at(b.node, b.at) } else { base.NO_NODE }
+    if c.is_some() { c } else { d.next_skipping(b.node, top) }
+}
+pub fn Range_to_string(rt: js.Runtime, this: Handle) -> str { range_text(rt.host.doc, range_at(rt, this)) }
+
+// Contents
+
+priv fn has_data(k: dom.Kind) -> bool { k is .Text | .CData | .Comment | .ProcessingInstruction }
+
+@derive(Copy, Eq)
+priv enum Take { Delete, Extract, Clone }
+
+/// What `deleteContents`, `extractContents` and `cloneContents` share. The fragment is empty for
+/// `Delete`. Partly selected ends are done by an inner pass over the part of the range in them.
+priv fn take_range(mut rt: js.Runtime, s: Bound, e: Bound, how: Take, depth: u32) -> base.NodeId fails { js.Throw } {
+    let owner = doc_of(rt.host.doc, s.node)
+    let out = rt.host.doc.create_fragment()
+    rt.host.doc.nodes[out.ix].owner = owner
+    if s == e { return out }
+    if depth > 4096 { fail rt.range_error("The range is too deep") }
+    if s.node == e.node && has_data(rt.host.doc.nodes[s.node.ix].kind) {
+        take_text(mut rt, s.node, s.at, e.at, how, out)?
+        return out
+    }
+    let top = common(rt.host.doc, AbstractRange { start: s, end: e })
+    let first = if s.node == top { base.NO_NODE } else { child_towards(rt.host.doc, top, s.node) }
+    let last = if e.node == top { base.NO_NODE } else { child_towards(rt.host.doc, top, e.node) }
+    let whole: Vec<base.NodeId> = []
+    let at = if first.is_some() { rt.host.doc.nodes[first.ix].next } else { rt.host.doc.child_at(top, s.at) }
+    let stop = if last.is_some() { last } else { rt.host.doc.child_at(top, e.at) }
+    while at.is_some() && at != stop {
+        if !(how is .Delete) && rt.host.doc.nodes[at.ix].kind is .Doctype { fail cannot_insert(mut rt, "The range contains a doctype") }
+        whole.push(at)
+        at = rt.host.doc.nodes[at.ix].next
+    }
+    if first.is_some() {
+        if has_data(rt.host.doc.nodes[first.ix].kind) { take_text(mut rt, first, s.at, node_length(rt.host.doc, first), how, out)? }
+        else { take_part(mut rt, first, s, Bound { node: first, at: node_length(rt.host.doc, first) }, how, depth, out)? }
+    }
+    for n in whole {
+        match how {
+            .Delete => if rt.host.doc.nodes[n.ix].parent.is_some() { remove_node(mut rt, n) }
+            .Extract => insert_node(mut rt, out, n, base.NO_NODE)
+            .Clone => { let c = clone_into(mut rt, n, true, owner); insert_node(mut rt, out, c, base.NO_NODE) }
+        }
+    }
+    if last.is_some() {
+        if has_data(rt.host.doc.nodes[last.ix].kind) { take_text(mut rt, last, 0, e.at, how, out)? }
+        else { take_part(mut rt, last, Bound { node: last }, e, how, depth, out)? }
+    }
+    out
+}
+
+priv fn take_part(mut rt: js.Runtime, n: base.NodeId, s: Bound, e: Bound, how: Take, depth: u32, out: base.NodeId) fails { js.Throw } {
+    let shell = base.NO_NODE
+    if !(how is .Delete) {
+        shell = clone_into(mut rt, n, false, doc_of(rt.host.doc, n))
+        insert_node(mut rt, out, shell, base.NO_NODE)
+    }
+    let inner = take_range(mut rt, s, e, how, depth + 1)?
+    if shell.is_some() { insert_node(mut rt, shell, inner, base.NO_NODE) }
+}
+
+priv fn take_text(mut rt: js.Runtime, n: base.NodeId, from: u32, to: u32, how: Take, out: base.NodeId) fails { js.Throw } {
+    if !(how is .Delete) {
+        let c = clone_into(mut rt, n, false, doc_of(rt.host.doc, n))
+        let part = units_slice(rt.host.doc.nodes[n.ix].text, from, to)
+        rt.host.doc.nodes[c.ix].text = move part
+        insert_node(mut rt, out, c, base.NO_NODE)
+    }
+    if !(how is .Clone) { replace_data(mut rt, n, from, to - from, "")? }
+}
+
+/// Where the range collapses to once its contents are gone.
+priv fn left_place(d: dom.Document, s: Bound, e: Bound) -> Bound {
+    if d.is_inclusive_ancestor(s.node, e.node) { return s }
+    let n = s.node
+    while !d.is_inclusive_ancestor(d.nodes[n.ix].parent, e.node) { n = d.nodes[n.ix].parent }
+    Bound { node: d.nodes[n.ix].parent, at: d.index_of(n) + 1 }
+}
+
+priv fn cut(mut rt: js.Runtime, this: Handle, how: Take) -> base.NodeId fails { js.Throw } {
+    let r = range_at(rt, this)
+    let place = left_place(rt.host.doc, r.start, r.end)
+    let out = take_range(mut rt, r.start, r.end, how, 0)?
+    if r.start != r.end { set_both(mut rt, this, place, place) }
+    out
+}
+pub fn Range_delete_contents(mut rt: js.Runtime, this: Handle) fails { js.Throw } { let _ = cut(mut rt, this, .Delete)? }
+pub fn Range_extract_contents(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } { cut(mut rt, this, .Extract)? }
+pub fn Range_clone_contents(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } {
+    let r = range_at(rt, this)
+    take_range(mut rt, r.start, r.end, .Clone, 0)?
+}
+
+pub fn Range_insert_node(mut rt: js.Runtime, this: Handle, node: base.NodeId) fails { js.Throw } {
+    let s = range_at(rt, this).start
+    let k = rt.host.doc.nodes[s.node.ix].kind
+    let text = k is .Text | .CData
+    if k is .Comment | .ProcessingInstruction || (text && rt.host.doc.nodes[s.node.ix].parent.is_none()) || node == s.node { fail cannot_insert(mut rt, "Nothing can be inserted here") }
+    let ref = if text { s.node } else if k is .Attribute { base.NO_NODE } else { rt.host.doc.child_at(s.node, s.at) }
+    let parent = if ref.is_some() { rt.host.doc.nodes[ref.ix].parent } else { s.node }
+    check_insert(mut rt, parent, node, ref, false)?
+    if text { ref = split_text(mut rt, s.node, s.at)? }
+    if ref == node { ref = rt.host.doc.nodes[ref.ix].next }
+    if rt.host.doc.nodes[node.ix].parent.is_some() { remove_node(mut rt, node) }
+    let at = if ref.is_none() { node_length(rt.host.doc, parent) } else { rt.host.doc.index_of(ref) }
+    at += if rt.host.doc.nodes[node.ix].kind is .Fragment { node_length(rt.host.doc, node) } else { 1 }
+    pre_insert(mut rt, parent, node, ref)?
+    let r = range_at(rt, this)
+    if r.start == r.end { set_both(mut rt, this, r.start, Bound { node: parent, at }) }
+}
+
+pub fn Range_surround_contents(mut rt: js.Runtime, this: Handle, node: base.NodeId) fails { js.Throw } {
+    let r = range_at(rt, this)
+    let d: view dom.Document = rt.host.doc
+    // A node other than text that only one end is in would be torn.
+    let top = common(d, r)
+    let torn = false
+    for b in [r.start, r.end] {
+        let n = if d.nodes[b.node.ix].kind is .Text | .CData { d.nodes[b.node.ix].parent } else { b.node }
+        if b.node != top && n != top { torn = true }
+    }
+    if torn { fail dom_error(mut rt, "InvalidStateError", "The range selects part of a node") }
+    if rt.host.doc.nodes[node.ix].kind is .Document | .Doctype | .Fragment { fail dom_error(mut rt, "InvalidNodeTypeError", "This node can't surround anything") }
+    let f = cut(mut rt, this, .Extract)?
+    if rt.host.doc.nodes[node.ix].first.is_some() { replace_all(mut rt, node, base.NO_NODE) }
+    Range_insert_node(mut rt, this, node)?
+    pre_insert(mut rt, node, f, base.NO_NODE)?
+    Range_select_node(mut rt, this, node)?
+}
+
+pub fn Range_create_contextual_fragment(mut rt: js.Runtime, this: Handle, text: str) -> base.NodeId fails { js.Throw } {
+    let n = range_at(rt, this).start.node
+    let e = if rt.host.doc.nodes[n.ix].kind is .Element { n } else { Node_parent_element(rt.host.doc, n) }
+    if e.is_none() || (rt.host.doc.is_element(e, base.atom.HTML) && is_html_in_html(rt.host.doc, e)) { e = body_context(mut rt, doc_of(rt.host.doc, n)) }
+    let f = parse_markup(mut rt, e, text, false, true)?
+    rt.host.doc.adopt(f, doc_of(rt.host.doc, n))
+    // Unlike innerHTML, scripts in it run once inserted.
+    let at = f
+    while at.is_some() {
+        rt.host.doc.nodes[at.ix].flags &= ~(dom.F_SCRIPT_STARTED | dom.F_PARSER_INSERTED)
+        at = rt.host.doc.next_in(at, f)
+    }
+    f
+}
+
+// Following changes
+
+/// Move the ends of every live range by `f`.
+priv fn each_bound(mut rt: js.Runtime, f: Bound -> Bound) {
+    for i in 0..rt.host.slots.abstract_range.at.len() {
+        if !rt.host.slots.abstract_range.at[i].live { continue }
+        let s = f(rt.host.slots.abstract_range.at[i].start)
+        let e = f(rt.host.slots.abstract_range.at[i].end)
+        rt.host.slots.abstract_range.at[i].start = s
+        rt.host.slots.abstract_range.at[i].end = e
+    }
+}
+
+/// Every child of `n` left at once.
+priv fn ranges_children_gone(mut rt: js.Runtime, n: base.NodeId) {
+    let c = rt.host.doc.nodes[n.ix].first
+    while c.is_some() {
+        let next = rt.host.doc.nodes[c.ix].next
+        ranges_removing(mut rt, c)
+        iterators_removing(mut rt, c)
+        c = next
+    }
+    each_bound(mut rt, { b => if b.node == n { Bound { node: n } } else { b } })
+}
+priv fn ranges_inserted(mut rt: js.Runtime, parent: base.NodeId, before: base.NodeId, count: u32) {
+    let i = rt.host.doc.index_of(before)
+    each_bound(mut rt, { b => if b.node == parent && b.at > i { Bound { node: parent, at: b.at + count } } else { b } })
+}
+priv fn ranges_removing(mut rt: js.Runtime, n: base.NodeId) {
+    let parent = rt.host.doc.nodes[n.ix].parent
+    let i = rt.host.doc.index_of(n)
+    for k in 0..rt.host.slots.abstract_range.at.len() {
+        if !rt.host.slots.abstract_range.at[k].live { continue }
+        let s = pulled(rt.host.doc, rt.host.slots.abstract_range.at[k].start, n, parent, i)
+        let e = pulled(rt.host.doc, rt.host.slots.abstract_range.at[k].end, n, parent, i)
+        rt.host.slots.abstract_range.at[k].start = s
+        rt.host.slots.abstract_range.at[k].end = e
+    }
+}
+priv fn pulled(d: dom.Document, b: Bound, n: base.NodeId, parent: base.NodeId, i: u32) -> Bound {
+    if b.node == parent { return if b.at > i { Bound { node: parent, at: b.at - 1 } } else { b } }
+    if d.is_inclusive_ancestor(n, b.node) { Bound { node: parent, at: i } } else { b }
+}
+priv fn ranges_data(mut rt: js.Runtime, n: base.NodeId, offset: u32, removed: u32, added: u32) {
+    each_bound(mut rt, { b =>
+        if b.node != n || b.at <= offset { b } else if b.at <= offset + removed { Bound { node: n, at: offset } } else { Bound { node: n, at: b.at + added - removed } }
+    })
+}
+/// `normalize` joins `from` to the end of `to`, which had `len` units.
+priv fn ranges_merge(mut rt: js.Runtime, from: base.NodeId, to: base.NodeId, len: u32) {
+    let parent = rt.host.doc.nodes[from.ix].parent
+    let i = rt.host.doc.index_of(from)
+    each_bound(mut rt, { b =>
+        if b.node == from { Bound { node: to, at: b.at + len } } else if b.node == parent && b.at == i { Bound { node: to, at: len } } else { b }
+    })
+}
+priv fn ranges_split(mut rt: js.Runtime, n: base.NodeId, made: base.NodeId, offset: u32) {
+    let parent = rt.host.doc.nodes[n.ix].parent
+    let i = rt.host.doc.index_of(n)
+    each_bound(mut rt, { b =>
+        if b.node == n && b.at > offset { Bound { node: made, at: b.at - offset } } else if b.node == parent && b.at == i + 1 { Bound { node: parent, at: b.at + 1 } } else { b }
+    })
+}

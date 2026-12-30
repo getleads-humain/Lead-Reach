@@ -1,0 +1,432 @@
+/// The server's certificate: the checks of `pkg/tls`, and a reason a person can act on when they fail.
+namespace tls12
+
+priv const MAX_CERTS: u64 = 32
+
+/// Certificate, in either version's form (RFC 5246 7.4.2, RFC 8446 4.4.2).
+priv fn on_certificate(mut c: Conn, cl: Client, msg: [u8]) fails { Error } {
+    let r = Reader_over(msg, 4)
+    if c.v13 {
+        let context = get_vec(mut r, msg, 1)?
+        if left(context) != 0 { fail broken(AL_ILLEGAL, "The server sent a certificate with a context during the handshake.") }
+    }
+    let list = get_vec(mut r, msg, 3)?
+    done(r)?
+    let certs: Vec<std.bytes.Span> = Vec.with_capacity(4)
+    while list.at < list.end {
+        if certs.len() >= MAX_CERTS { fail Error { kind: .BadCertificate, message: "The server sent more than $MAX_CERTS certificates.", answer: AL_BAD_CERT } }
+        let one = get_vec(mut list, msg, 3)?
+        if left(one) == 0 { fail broken(AL_DECODE, "The server sent an empty certificate.") }
+        if c.v13 {
+            let exts = get_vec(mut list, msg, 2)?
+            if left(exts) != 0 { fail broken(AL_UNSUPPORTED_EXT, "The server answered a TLS extension nobody offered.") }
+        }
+        certs.push(std.bytes.Span { off: one.at.to_u32(), len: left(one).to_u32() })
+    }
+    if certs.len() == 0 { fail broken(AL_DECODE, "The server sent no certificate.") }
+    let first = certs[0]
+    let leaf = msg[first.off.to_u64()..first.off.to_u64() + first.len.to_u64()]
+    c.leaf = std.slice.to_vec(leaf)
+    if c.insecure {
+        // Old and odd forms the strict parser refuses still have a key, and nobody vouches for it here.
+        let cert = try { tls.Cert.parse_anchor(c.leaf)? } catch {
+            tls.CertRejected { .. } => {
+                let unread = Error { kind: .BadCertificate, message: "The server's certificate can't be read.", answer: AL_BAD_CERT }
+                c.leaf = rewrapped(leaf) ?? fail unread
+                try { tls.Cert.parse_anchor(c.leaf)? } catch { tls.CertRejected { .. } => fail unread }
+            }
+        }
+        c.key = .Some(cert.key)
+        c.not_after = cert.not_after
+    } else {
+        let v = verify(cl, msg, certs, c.name, c.host, c.now)?
+        c.key = .Some(v.leaf.key)
+        c.not_after = v.leaf.not_after
+    }
+    absorb(mut c.transcript, msg)
+    if !c.v13 && SUITES[c.suite].sealed { seal12(mut c)? }
+    c.step = if c.v13 { .Verify13 } else if SUITES[c.suite].sealed { .Done12 } else { .Key12 }
+}
+
+priv fn verify(cl: Client, msg: [u8], certs: Vec<std.bytes.Span>, name: tls.ServerName, host: str, now: i64) -> tls.Verified fails { Error } {
+    let when = std.time.Timestamp { ns: now * 1000000000 }
+    let first: Result<tls.Verified, tls.CertRejected> = try tls.verify_server_chain(cl.roots, msg, certs, name, when)
+    match first {
+        .Ok(v) => return v
+        .Err(e) => {
+            if cl.extra.is_empty() || !(e.fault is .UnknownIssuer) { fail explain(e, msg, certs, host, now) }
+        }
+    }
+    // Again with the certificates that were fetched for servers that forget them.
+    let all = std.bytes.Bytes.with_capacity(msg.len + 4096)
+    all.push_bytes(msg)
+    let more: Vec<std.bytes.Span> = certs.clone()
+    for der in cl.extra {
+        more.push(std.bytes.Span { off: all.len().to_u32(), len: der.len().to_u32() })
+        all.push_bytes(der.view_of())
+    }
+    try { tls.verify_server_chain(cl.roots, all.view_of(), more, name, when)? } catch {
+        tls.CertRejected { fault, depth } => fail explain(tls.CertRejected { fault, depth }, all.view_of(), more, host, now)
+    }
+}
+
+/// What a certificate says, read leniently: this only words error messages and finds issuers,
+/// and works on certificates the strict parser refuses.
+@derive(Copy)
+priv struct Peek { priv issuer: Reader, priv subject: Reader, priv from: i64, priv until: i64, priv exts: Reader }
+
+@derive(Copy)
+priv struct Tlv { priv tag: u8, priv body: Reader, priv whole: Reader }
+
+/// A plain version 3 certificate around the public key of `src`, which may be of any version and say
+/// anything. Only for connections that check nothing.
+priv fn rewrapped(src: [u8]) -> Option<Vec<u8>> {
+    let r = Reader { at: 0, end: src.len }
+    let outer = (tlv(src, mut r)?).body
+    let tbs = (tlv(src, mut outer)?).body
+    let first = tlv(src, mut tbs)?
+    if first.tag == 0xa0 { let _ = tlv(src, mut tbs)? }
+    // Signature algorithm, issuer, dates, subject.
+    for _ in 0..4 { let _ = tlv(src, mut tbs)? }
+    let key = tlv(src, mut tbs)?
+    if key.tag != 0x30 { return .None }
+    // sha256WithRSAEncryption.
+    let how: [u8] = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00]
+    // CN=unchecked.
+    let name: [u8] = [0x30, 0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x09, 0x75, 0x6e, 0x63, 0x68, 0x65, 0x63, 0x6b, 0x65, 0x64]
+    let body = std.bytes.Bytes.with_capacity(src.len + 128)
+    body.push_bytes([0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01])
+    body.push_bytes(how)
+    body.push_bytes(name)
+    let dates = std.bytes.Bytes.new()
+    put_der(mut dates, 0x17, "200101000000Z")
+    put_der(mut dates, 0x17, "491231235959Z")
+    put_der(mut body, 0x30, dates.view_of())
+    body.push_bytes(name)
+    body.push_bytes(of(src, key.whole))
+    let all = std.bytes.Bytes.new()
+    put_der(mut all, 0x30, body.view_of())
+    all.push_bytes(how)
+    let none: [u8; 257] = [0; 257]
+    put_der(mut all, 0x03, none)
+    let out = std.bytes.Bytes.new()
+    put_der(mut out, 0x30, all.view_of())
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn put_der(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    let n = body.len
+    if n < 128 { out.push_byte(n.to_u8()) }
+    else if n < 256 { out.push_byte(0x81); out.push_byte(n.to_u8()) }
+    else if n < 65536 { out.push_byte(0x82); out.push_byte((n >> 8).to_u8()); out.push_byte((n & 255).to_u8()) }
+    else { out.push_byte(0x83); out.push_byte((n >> 16 & 255).to_u8()); out.push_byte((n >> 8 & 255).to_u8()); out.push_byte((n & 255).to_u8()) }
+    out.push_bytes(body)
+}
+
+/// The next DER value in `r`, or `None` at the end or at anything odd.
+priv fn tlv(src: [u8], mut r: Reader) -> Option<Tlv> {
+    let start = r.at
+    if r.end - r.at < 2 { return .None }
+    let tag = src[r.at]
+    let n = src[r.at + 1].to_u64()
+    let at = r.at + 2
+    if n >= 0x80 {
+        let k = n - 0x80
+        if k == 0 || k > 4 || r.end - at < k { return .None }
+        n = 0
+        for i in 0..k { n = (n << 8) | src[at + i].to_u64() }
+        at += k
+    }
+    if r.end - at < n { return .None }
+    r.at = at + n
+    .Some(Tlv { tag, body: Reader { at, end: at + n }, whole: Reader { at: start, end: at + n } })
+}
+
+priv fn peek(src: [u8], cert: Reader) -> Option<Peek> {
+    let r = cert
+    let outer = (tlv(src, mut r)?).body
+    let tbs = (tlv(src, mut outer)?).body
+    let first = tlv(src, mut tbs)?
+    // An explicit version comes before the serial number.
+    if first.tag == 0xa0 { let _ = tlv(src, mut tbs)? }
+    let _ = tlv(src, mut tbs)?
+    let issuer = (tlv(src, mut tbs)?).whole
+    let dates = (tlv(src, mut tbs)?).body
+    let from = der_time(src, tlv(src, mut dates)?)
+    let until = der_time(src, tlv(src, mut dates)?)
+    let subject = (tlv(src, mut tbs)?).whole
+    let _ = tlv(src, mut tbs)?
+    let exts = Reader { at: 0, end: 0 }
+    while tlv(src, mut tbs) is .Some(t) {
+        if t.tag == 0xa3 {
+            let w = t.body
+            if tlv(src, mut w) is .Some(list) { exts = list.body }
+        }
+    }
+    .Some(Peek { issuer, subject, from, until, exts })
+}
+
+/// UTCTime or GeneralizedTime as Unix seconds; 0 when it can't be read.
+priv fn der_time(src: [u8], t: Tlv) -> i64 {
+    let b = of(src, t.body)
+    let wide = t.tag == 0x18
+    let n: u64 = if wide { 14 } else { 12 }
+    if b.len < n { return 0 }
+    for i in 0..n { if b[i] < '0' || b[i] > '9' { return 0 } }
+    let at: u64 = if wide { 4 } else { 2 }
+    let year = two(b, 0)
+    year = if wide { year * 100 + two(b, 2) } else if year < 50 { year + 2000 } else { year + 1900 }
+    let days = days_from_civil(year, two(b, at), two(b, at + 2))
+    days * 86400 + two(b, at + 4) * 3600 + two(b, at + 6) * 60 + two(b, at + 8)
+}
+
+priv fn two(b: [u8], at: u64) -> i64 { (b[at] - '0').to_i64() * 10 + (b[at + 1] - '0').to_i64() }
+
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y2 = if m <= 2 { y - 1 } else { y }
+    let era = y2 / 400
+    let yoe = y2 - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// "2026-12-24".
+priv fn day_text(unix: i64) -> str {
+    let z = unix / 86400 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let pad_m = if m < 10 { "0" } else { "" }
+    let pad_d = if d < 10 { "0" } else { "" }
+    "$y-$pad_m$m-$pad_d$d"
+}
+
+/// A name's common name, or its organization, or "an unnamed authority".
+priv fn dn_text(src: [u8], name: Reader) -> str {
+    let best = ""
+    let r = name
+    if tlv(src, mut r) is .Some(seq) {
+        let sets = seq.body
+        while tlv(src, mut sets) is .Some(set) {
+            let atvs = set.body
+            while tlv(src, mut atvs) is .Some(atv) {
+                let f = atv.body
+                let .Some(oid) = tlv(src, mut f) else { continue }
+                let .Some(val) = tlv(src, mut f) else { continue }
+                let o = of(src, oid.body)
+                if o.len != 3 || o[0] != 0x55 || o[1] != 4 { continue }
+                if o[2] == 3 { return clean(of(src, val.body)) }
+                if o[2] == 10 { best = clean(of(src, val.body)) }
+            }
+        }
+    }
+    if best.is_empty() { "an unnamed authority" } else { best }
+}
+
+/// Text from a certificate, fit for a message: short, and without control characters.
+priv fn clean(b: [u8]) -> str {
+    let out: str = ""
+    for i in 0..std.num.min<u64>(b.len, 100) {
+        let ch = b[i]
+        out.push_byte(if ch >= 0x20 && ch < 0x7f { ch } else { '?' })
+    }
+    out
+}
+
+/// The body of an extension, by the contents of its OID.
+priv fn extension(src: [u8], p: Peek, oid: [u8]) -> Option<Reader> {
+    let r = p.exts
+    while tlv(src, mut r) is .Some(e) {
+        let f = e.body
+        let .Some(id) = tlv(src, mut f) else { continue }
+        if !std.bytes.eq(of(src, id.body), oid) { continue }
+        while tlv(src, mut f) is .Some(v) { if v.tag == 0x04 { return .Some(v.body) } }
+    }
+    .None
+}
+
+/// Where the issuer's certificate can be fetched (authorityInfoAccess, caIssuers over HTTP).
+priv fn issuer_url(src: [u8], p: Peek) -> str {
+    let .Some(body) = extension(src, p, [0x2b, 6, 1, 5, 5, 7, 1, 1]) else { return "" }
+    let .Some(seq) = tlv(src, mut body) else { return "" }
+    let list = seq.body
+    while tlv(src, mut list) is .Some(d) {
+        let f = d.body
+        let .Some(method) = tlv(src, mut f) else { continue }
+        let .Some(place) = tlv(src, mut f) else { continue }
+        if place.tag != 0x86 || !std.bytes.eq(of(src, method.body), [0x2b, 6, 1, 5, 5, 7, 0x30, 2]) { continue }
+        let url = of(src, place.body)
+        if url.len > 2048 || !std.bytes.starts_with(url, "http://") { continue }
+        let ok = true
+        for ch in url { if ch <= 0x20 || ch >= 0x7f { ok = false } }
+        if ok { return std.text.from_utf8_slice(url) ?? "" }
+    }
+    ""
+}
+
+/// The names a certificate is for, a few of them.
+priv fn names_text(src: [u8], p: Peek) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    if extension(src, p, [0x55, 0x1d, 0x11]) is .Some(body) {
+        let b = body
+        if tlv(src, mut b) is .Some(seq) {
+            let list = seq.body
+            while tlv(src, mut list) is .Some(g) {
+                if g.tag != 0x82 { continue }
+                n += 1
+                if n > 3 { continue }
+                if n > 1 { out.push(", ") }
+                out.push(clean(of(src, g.body)))
+            }
+        }
+    }
+    if n > 3 { out.push(" and ${n - 3} more") }
+    if n == 0 { "no host name at all" } else { out }
+}
+
+priv fn reader_of(s: std.bytes.Span) -> Reader { Reader { at: s.off.to_u64(), end: s.off.to_u64() + s.len.to_u64() } }
+
+@cold
+priv fn explain(e: tls.CertRejected, src: [u8], certs: Vec<std.bytes.Span>, host: str, now: i64) -> Error {
+    let answer = e.fault.alert().code()
+    let .Some(leaf) = peek(src, reader_of(certs[0])) else {
+        return Error { kind: .BadCertificate, message: "The server's certificate can't be read.", answer }
+    }
+    let own_issuer = std.bytes.eq(of(src, leaf.issuer), of(src, leaf.subject))
+    let whose = if e.depth == 0 { "The certificate of $host" } else { "A certificate that vouches for $host" }
+    match e.fault {
+        .Expired => {
+            if e.depth == 0 {
+                return Error { kind: .Expired, message: "The certificate of $host expired on ${day_text(leaf.until)}.", answer }
+            }
+            return Error { kind: .Expired, message: "$whose has expired.", answer }
+        }
+        .NotYetValid => {
+            let hint = if e.depth == 0 { " before ${day_text(leaf.from)}" } else { " yet" }
+            return Error { kind: .NotYetValid, message: "$whose isn't valid$hint. Is this computer's clock right?", answer }
+        }
+        .NameMismatch => return Error { kind: .WrongHost, message: "The certificate is for ${names_text(src, leaf)}, not for $host.", answer }
+        _ => ()
+    }
+    if own_issuer && (e.fault is .UnknownIssuer | .CaAsLeaf | .BadEncoding | .NotVersion3) {
+        return Error { kind: .SelfSigned, message: "The certificate of $host is self-signed: nobody vouches for it.", answer: AL_UNKNOWN_CA }
+    }
+    if e.fault is .UnknownIssuer { return no_issuer(src, certs, leaf, host, answer) }
+    // A root nobody trusts is often badly made too. That it isn't trusted is what matters.
+    if e.depth > 0 && (e.fault is .BadEncoding | .NotVersion3 | .UnsupportedKey | .UnsupportedSignature) {
+        let why = no_issuer(src, certs, leaf, host, AL_UNKNOWN_CA)
+        if why.kind is .UnknownIssuer { return why }
+    }
+    Error { kind: .BadCertificate, message: "$whose was refused: ${fault_text(e.fault)}.", answer }
+}
+
+/// Walk from the leaf as far as the certificates reach, to tell a missing one from an untrusted one.
+priv fn no_issuer(src: [u8], certs: Vec<std.bytes.Span>, leaf: Peek, host: str, answer: u8) -> Error {
+    let top = leaf
+    let chain: Vec<std.bytes.Span> = [certs[0]]
+    for _ in 0..8 {
+        let next: Option<Peek> = .None
+        let tip = certs[0]
+        for i in 1u64..certs.len() {
+            if peek(src, reader_of(certs[i])) is .Some(p) && std.bytes.eq(of(src, p.subject), of(src, top.issuer)) { next = .Some(p); tip = certs[i] }
+        }
+        let .Some(p) = next else {
+            let untrusted_chain = windows_chain(src, chain)
+            let who = dn_text(src, top.issuer)
+            let url = issuer_url(src, top)
+            if url.is_empty() {
+                return Error { kind: .UnknownIssuer, untrusted_chain, message: "The certificate of $host leads to \"$who\", which isn't a trusted authority. The server may have omitted an intermediate certificate.", answer }
+            }
+            return Error {
+                kind: .MissingIntermediate
+                message: "The server of $host doesn't send the certificate of \"$who\", which signed its own, and it isn't a known authority. The server's certificate chain is incomplete."
+                issuer_url: url, untrusted_chain
+                answer
+            }
+        }
+        chain.push(tip)
+        if std.bytes.eq(of(src, p.issuer), of(src, p.subject)) {
+            return Error { kind: .UnknownIssuer, untrusted_chain: windows_chain(src, chain), message: "The certificate of $host was issued by \"${dn_text(src, p.subject)}\", which isn't a trusted authority.", answer }
+        }
+        top = p
+    }
+    Error { kind: .UnknownIssuer, message: "The certificate of $host leads to no trusted authority.", answer }
+}
+
+/// Encode only the attempted chain, including any issuer added by the browser's
+/// intermediate fetch. The Windows helper treats the entire chain as untrusted.
+priv fn windows_chain(src: [u8], spans: Vec<std.bytes.Span>) -> Vec<u8> {
+    if !(std.os.target() is .Windows) { return [] }
+    let out: Vec<u8> = []
+    for span in spans {
+        if out.len() + 4 + span.len.to_u64() > 16384 { return [] }
+        let start = span.off.to_u64()
+        out.push_u32_be(span.len)
+        out.push_bytes(src[start..start + span.len.to_u64()])
+    }
+    move out
+}
+
+priv fn fault_text(f: tls.CertError) -> str {
+    match f {
+        .BadEncoding => "it isn't well formed"
+        .NotVersion3 => "it isn't an X.509 version 3 certificate"
+        .UnsupportedKey => "its key is too weak or of an unknown kind"
+        .UnsupportedSignature => "it is signed with an algorithm that is too old or unknown"
+        .BadSignature => "its signature is wrong"
+        .NotCa => "its issuer isn't an authority"
+        .CaAsLeaf => "it is an authority's certificate, not a server's"
+        .PathLenExceeded | .ChainTooDeep => "the chain is longer than allowed"
+        .KeyUsage | .ExtendedKeyUsage => "it isn't meant for servers"
+        .UnknownCriticalExtension => "it has a critical extension this browser doesn't know"
+        .NameConstraints => "its issuer may not issue for this name"
+        .ConstraintBudget | .SignatureBudget => "it takes too much work to check"
+        .NotYetValid | .Expired => "it isn't valid now"
+        .UnknownIssuer => "its issuer isn't trusted"
+        .NameMismatch => "it is for another host"
+    }
+}
+
+/// The certificates in `bytes`: one in DER, or every one in a PEM text. Only what the strict parser
+/// takes counts.
+priv fn certificates_in(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    let begin: [u8] = "-----BEGIN CERTIFICATE-----"
+    let end: [u8] = "-----END"
+    if bytes.len > 0 && bytes[0] == 0x30 {
+        if parses(bytes) { out.push(std.slice.to_vec(bytes)) }
+        return out
+    }
+    while at < bytes.len && out.len() < 64 {
+        let from = find(bytes, begin, at) + begin.len
+        if from >= bytes.len { break }
+        let to = find(bytes, end, from)
+        let text = std.bytes.Bytes.with_capacity(to - from)
+        for i in from..to { if bytes[i] > 0x20 { text.push_byte(bytes[i]) } }
+        let der: buf<u8> = std.buf.new<u8>()
+        let ok = try { let _ = std.enc.base64_decode(text.view_of(), std.enc.Base64.Standard, mut der)?; true } catch { std.Malformed { .. } => false }
+        if ok && parses(der.view_of()) { out.push(std.slice.to_vec(der.view_of())) }
+        at = to
+    }
+    out
+}
+
+priv fn parses(der: [u8]) -> bool { try { let _ = tls.Cert.parse(der)?; true } catch { tls.CertRejected { .. } => false } }
+
+/// Where `what` starts in `b` at or after `from`, or `b.len`.
+priv fn find(b: [u8], what: [u8], from: u64) -> u64 {
+    let i = from
+    while i + what.len <= b.len {
+        if b[i] == what[0] && std.bytes.eq(b[i..i + what.len], what) { return i }
+        i += 1
+    }
+    b.len
+}

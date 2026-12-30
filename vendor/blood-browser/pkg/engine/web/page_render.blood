@@ -1,0 +1,854 @@
+/// Styles, layout and paint of the current document, computed when something asks for them.
+namespace web
+
+/// The note of a page with more boxes or text than a layout may have.
+pub const CUT_NOTE: str = "the page is too large to lay out: the end of it was left out"
+
+/// Add a style pass to `--timings`, by what it was about: `why CAUSE #us`, `#n` and how many elements were matched.
+pub fn note_pass(mut h: Host, us: u64) {
+    let (cause,tally) = h.view.css.explain(mut h.view.styles)
+    h.clock.add("why $cause #us",us)
+    h.clock.add("why $cause #n",1)
+    let names = ["whole","name","place","heir","itself"]
+    for i in 0..5 { if tally[i] != 0 { h.clock.add("why $cause #${names[i]}",tally[i]) } }
+}
+
+/// All logged mutations happened in detached trees. Their current styles
+/// cannot affect the document until a later insertion records that insertion.
+priv fn detached_changes(d: dom.Document) -> bool {
+    if d.changes.is_empty() { return false }
+    for change in d.changes {
+        let n = match change {
+            .Text { target,.. } | .State { target,.. } | .Attr { target,.. } | .Children { target,.. } => target
+        }
+        if n.ix >= d.nodes.len() || d.is_connected(n) { return false }
+    }
+    true
+}
+
+/// Bring `h.view.styles` up to date.
+pub fn Host.ensure_style(mut h: Host) {
+    hold_place(mut h)
+    if h.view.styles.version != h.doc.version { sync_owners(mut h) }
+    if h.o.reader { h.view.css.reader = true }
+    if h.view.css.reader && !h.view.css.inline_vars && h.view.styles.version != h.doc.version && css.inline_vars(h.doc) {
+        h.view.css.inline_vars = true
+        h.view.sheets_dirty = true
+    }
+    let whole = h.view.sheets_dirty || !h.view.styled
+    if !whole && h.view.styles.version != h.doc.version {
+        let version = h.view.styles.version
+        if h.view.css.unchanged(h.doc,mut h.view.styles) {
+            // A geometry read can consume the journal in the middle of
+            // a callback. Remember only a complete, verified inert span.
+            if h.settling && !output_changed(h.doc, version, 0) {
+                if h.view.inert_end != version { h.view.inert_start = version }
+                h.view.inert_end = h.doc.version
+            }
+            h.doc.changes.clear()
+            if !h.view.layout_dirty && h.view.tree.version == version {
+                while h.view.tree.of_node.len() < h.doc.nodes.len() { h.view.tree.of_node.push(layout.NONE) }
+                h.view.tree.version = h.doc.version
+            }
+        }
+    }
+    if whole || h.view.styles.version != h.doc.version {
+        h.clock.start()
+        h.view.css.prepare_ua()
+        if !h.view.styled && h.o.timings { h.clock.mark("ua sheet") }
+        if h.o.trace_layout { let v = h.view.styles.version; trace_journal(mut h,v) }
+        // Before the log is read and cleared below.
+        note_changes(mut h)
+        let before = styles_before(mut h)
+        let logged = h.doc.changes.len() == h.doc.version.wrapping_sub(h.view.styles.version)
+        let at = if h.o.timings { now() } else { 0 }
+        h.view.css.explaining = h.o.timings
+        let started = at
+        let incremental = false
+        if whole {
+            incremental = rebuild_sheets(mut h)
+            if h.o.timings {
+                h.clock.add("sheet index",(now()-at)/1000)
+                at = now()
+            }
+            h.view.sheets_dirty = false
+            if h.view.styled {
+                if h.doc.changes.len() != h.doc.version.wrapping_sub(h.view.styles.version) { h.doc.log_restyle() }
+                h.view.css.restyle(mut h.doc, mut h.view.styles)
+            } else { h.view.styles = h.view.css.style_all(mut h.doc) }
+        } else {
+            // Every step of the version has to be in the log, or it doesn't say what to style.
+            let steps = h.doc.version.wrapping_sub(h.view.styles.version)
+            if h.doc.changes.len() != steps { h.doc.log_restyle() }
+            h.view.css.restyle(mut h.doc, mut h.view.styles)
+        }
+        if h.o.timings {
+            h.clock.add(if whole { "style sheets" } else if h.view.styles.local_edit.is_some() { "style local" } else { "style other" },(now()-at)/1000)
+            at = now()
+            note_pass(mut h,(at-started)/1000)
+        }
+        let batch = !whole && !h.view.layout_dirty && h.o.layout_mode is .Batch &&
+            h.view.layout_fonts == h.db.version && attribute_journal(h)
+        let quiet_journal = logged && h.view.styled && h.o.layout_mode is .Demand | .Batch && no_layout_input(h.doc)
+        // A script may replace a whole detached subtree (as virtual-DOM
+        // libraries do while preparing their next view). Such mutations do
+        // not affect style, layout or resources until the subtree is
+        // connected. Do not mark the published tree dirty for them.
+        let detached_journal = logged && h.view.styled && !whole && !h.view.sheets_dirty &&
+            h.cssom.anims.is_empty() && detached_changes(h.doc)
+        h.doc.changes.clear()
+        h.view.styled = true
+        h.view.style_pass += 1
+        let clean = !whole && !h.view.layout_dirty && h.cssom.anims.is_empty()
+        let quiet = !h.view.layout_dirty && quiet_journal && h.view.layout_fonts == h.db.version && !faces_wait(h)
+        let detached = !h.view.layout_dirty && detached_journal && h.view.layout_fonts == h.db.version && !faces_wait(h)
+        h.view.layout_dirty = !detached
+        // Without a script there are no frames to move the clock.
+        let alone = h.view.scripts.realm == NO_SLOT
+        if alone { tick(mut h, true) }
+        let retained_pool = styles_changed(mut h, before, whole && !incremental)
+        if alone && !h.cssom.anims.is_empty() { begin_pending(mut h) }
+        if quiet && h.view.styles.size_parents.is_empty() && h.view.styles.epoch == before.epoch &&
+            rebind(mut h, before.of_node, before.pseudos) {
+            // Not one box comes out different.
+            h.view.layout_dirty = false
+            if h.o.trace_layout { trace_solved(mut h) }
+            if h.o.check_layout { check_pass(h,true) }
+        } else if h.view.styles.size_parents.is_empty() &&
+            ((clean && h.cssom.anims.is_empty() && patch_layout(mut h)) ||
+            (batch && retained_pool &&
+                h.view.tree.try_attributes(h.doc,h.view.styles,before.of_node,before.pseudos))) {
+            h.view.layout_dirty = false
+            if h.o.trace_layout { trace_solved(mut h) }
+            if h.o.check_layout { check_pass(h,true) }
+        }
+        if h.o.timings { h.clock.add("style motion",(now()-at)/1000) }
+        h.clock.mark("style")
+    }
+    if !h.cssom.anims.is_empty() { sample_motion(mut h) }
+}
+
+/// Bring `h.view.tree` up to date, styles first.
+pub fn Host.ensure_layout(mut h: Host) { h.layout_for("geometry") }
+
+pub fn Host.layout_for(mut h: Host, reason: str) {
+    let _ = request_layout(mut h,reason,base.NO_NODE)
+}
+
+/// Only a reader asking about one element can accept an absent box
+/// instead of a current tree. Never expose a stale index on that path.
+priv fn request_layout(mut h:Host,reason:str,target:base.NodeId) -> bool {
+    // Resource discovery and frame painting already visit parents first
+    // and call size_frames. Re-entering them here resamples animations
+    // and can lay out the whole parent once per embedded frame.
+    if h.view.parent != NO_SLOT && reason != "resources" && reason != "frame" {
+        sync_frame_viewport(mut h)
+    }
+    // Don't reuse measurements across font, viewport, resource or sheet
+    // invalidation, even if an isolated style edit happened as well.
+    let clean = !h.view.layout_dirty && h.view.styled && !h.view.sheets_dirty && h.cssom.anims.is_empty()
+    phone_fit(mut h)
+    let passes = h.view.style_pass
+    let t0 = now()
+    h.ensure_style()
+    let t1 = now()
+    if h.view.style_pass != passes { h.work.styles += 1; h.work.style_ns += t1 - t0 }
+    let dirty = h.view.layout_dirty
+    let there = solve_requested(mut h,reason,target,clean)
+    if dirty && !h.view.layout_dirty {
+        h.work.layouts += 1
+        h.work.layout_ns += now() - t1
+        phone_zoom(mut h)
+    }
+    there
+}
+
+priv fn solve_requested(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> bool {
+    let clean = clean
+    if !h.view.layout_dirty { return true }
+    let absent = target.is_some() && h.o.layout_mode is .Demand | .Batch && no_box(h,target)
+    if absent && !h.o.check_layout { return false }
+    h.paint_cache.forget_scene()
+    if h.view.inline_reads.candidate != layout.NONE { h.view.inline_reads = InlineReads {} }
+    h.fonts_ready()
+    register_faces(mut h)
+    // Each round loads the fonts the last one found missing; fallbacks can need another.
+    for _round in 0..5 {
+        h.clock.start()
+        let sizes = natural_sizes(h)
+        // Bound feedback independently of font fallback. Never change styles
+        // after the last pass: the tree holds indices into this exact pool.
+        for pass in 0..6 {
+            if pass < 5 && !h.view.styles.size_parents.is_empty() {
+                let metrics = layout.measure_size_parents(h.view.styles,mut h.db)
+                if h.view.css.font_feedback(h.view.styles,metrics) {
+                    h.view.styles = h.view.css.style_all(mut h.doc)
+                    h.view.style_pass += 1
+                    clean = false
+                    continue
+                }
+            }
+            layout.resolve_font_lengths(mut h.view.styles, mut h.db)
+            let opts = layout_options(h)
+            let trace = h.o.trace_layout && h.clock.layouts.len() < 10000
+            let boxes: Vec<layout.LBox> = []
+            let nodes: Vec<u32> = []
+            if trace {
+                boxes = h.view.tree.boxes.clone()
+                nodes = h.view.tree.of_node.clone()
+            }
+            let cause = if trace { solve_cause(h) } else { "" }
+            let start = if trace { std.perf.now_ns() } else { 0 }
+            let how = ""
+            let before = h.view.tree.republished
+            if h.view.layout_other { how = "unlogged" }
+            if h.o.layout_mode is .Batch && !h.view.layout_other && h.view.tree.try_restyle(h.doc,h.view.styles,mut h.db,sizes,opts,h.view.layout_touched) { how = "resumed" }
+            else if !clean || !h.cssom.anims.is_empty() || _round != 0 || pass != 0 || !h.view.tree.try_reflow(h.doc,h.view.styles,mut h.db,sizes,opts) {
+                // Structural reuse pays for repeated append/read loops. A
+                // growth hint selects the cache, never proves a hit: all
+                // text and layout constraints must still match. A page with
+                // scripts keeps one generation of inputs from the first
+                // solve on (Batch), whatever changes next.
+                let growing = h.o.layout_mode is .Incremental | .Demand && clean && h.doc.nodes.len() > h.view.tree.of_node.len()
+                let again = (growing || h.o.layout_mode is .Broad) && _round == 0 && pass == 0 &&
+                    h.view.tree.version != h.doc.version && h.view.styles.containers.is_empty() ||
+                    h.o.layout_mode is .Batch && h.view.tree.has_inputs()
+                if how.is_empty() { how = base.own(h.view.tree.refused) }
+                if again && !h.view.tree.boxes.is_empty() {
+                    h.view.tree.relayout(h.doc,h.view.styles,mut h.db,sizes,opts)
+                } else {
+                    // Neither the local reflow nor the structural cache
+                    // needs this generation during the full solve.
+                    h.view.tree = empty_tree(h.view.size)
+                    h.view.tree = layout.run(h.doc,h.view.styles,mut h.db,sizes,opts)
+                }
+            }
+            if trace {
+                let ns = std.perf.now_ns() - start
+                if h.view.tree.republished > before { how.push(" same") }
+                let why = if pass > 0 { "container" } else if _round > 0 { "font" } else { reason }
+                trace_solved(mut h)
+                h.clock.layouts.push(LayoutPass { reason:base.own(why), cause:move cause, ns, boxes:h.view.tree.boxes.len(),
+                    changed:h.view.tree.changed_boxes(boxes,nodes), first:boxes.is_empty(), how:move how })
+            }
+            h.view.layout_fonts = h.db.version
+            h.view.layout_other = false
+            h.view.layout_touched.clear()
+            if h.o.check_layout { check_pass(h,false) }
+            if pass == 5 || h.view.styles.containers.is_empty() { break }
+            let measured: Map<u32, base.Size> = Map.new()
+            for node in h.view.styles.containers {
+                let box = h.view.tree.of_node[node.ix]
+                if box == layout.NONE { continue }
+                let b = h.view.tree.boxes[box]
+                let w = b.client_width() - b.padding.l - b.padding.r
+                let height = b.h - b.border.t - b.border.b - b.padding.t - b.padding.b
+                // Queries and cq units see an inline-size container's other
+                // axis nowhere. Its content changes that all the time: don't
+                // style the whole document again for it.
+                let id = h.view.styles.of_node[node.ix]
+                let style: view css.ComputedStyle = h.view.styles.pool[id]
+                let vertical = !(h.view.styles.texts[style.text].writing_mode is .HorizontalTb)
+                let both = style.container_type == 2
+                measured.insert(node.ix, base.Size {
+                    w: if both || !vertical { std.num.max(w, 0.0) } else { 0.0 }
+                    h: if both || vertical { std.num.max(height, 0.0) } else { 0.0 }
+                })
+            }
+            if !h.view.css.feedback(move measured) { break }
+            h.view.css.restyle_sized(mut h.doc,mut h.view.styles)
+            h.view.style_pass += 1
+        }
+        // Layout uses NONE for the anonymous viewport. Paint indexes every box,
+        // including that viewport, so point it at the initial style.
+        if !h.view.tree.boxes.is_empty() && h.view.tree.boxes[0].style == layout.NONE && !h.view.styles.pool.is_empty() {
+            h.view.tree.boxes[0].style = 0
+        }
+        h.clock.mark("layout")
+        let more = h.load_missing_fonts()
+        h.view.layout_dirty = false
+        // Whoever draws or looks for resources asks for fonts later, with everything else.
+        if !(reason is "resources" | "frame" | "paint" | "output") && fonts_at_hand(mut h) { more = true }
+        if !more { break }
+    }
+    if h.view.tree.cut && !h.view.cut_noted {
+        h.view.cut_noted = true
+        note_once(mut h, CUT_NOTE)
+    }
+    h.view.layout_dirty = false
+    restore_scroll(mut h)
+    if absent { assert target.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[target.ix] == layout.NONE }
+    true
+}
+
+priv fn box_limit(h:Host) -> u64 {
+    // A tree that scripts made huge has used most of what a page may have.
+    if h.doc.nodes.len() > 600_000 { 100_000 } else { 250_000 }
+}
+
+priv fn layout_options(h:Host) -> layout.Options {
+    let max_boxes = box_limit(h)
+    let opts = layout.Options { viewport:h.view.size, scale:h.o.scale, max_boxes, cache_prefix:h.o.layout_mode is .Batch, retain:h.o.layout_mode is .Batch && h.view.scripts.realm != NO_SLOT, cache_lines:!(h.o.layout_mode is .Current), awake:h.view.sections.clone(), all_awake:awake_all(h) }
+    if !h.images.is_empty() {
+        for s in 0..h.view.styles.pool.len().to_u32() {
+            let style: view css.ComputedStyle = h.view.styles.pool[s]
+            for k in 0..style.content.len().to_u32() {
+                if style.content[k] is .Url(url) && h.image_ix.lookup(url) is .Some(i) {
+                    let slot: view ImageSlot = h.images[i]
+                    if slot.state is .Done {
+                        opts.generated.insert((s,k),layout.Replaced { w:slot.w,h:slot.h,ratio:slot.ratio })
+                    }
+                }
+            }
+        }
+    }
+    opts
+}
+
+/// Natural sizes of images, frames and other replaced elements, by node.
+priv fn natural_sizes(h: Host) -> Map<u32, layout.Replaced> {
+    let out: Map<u32, layout.Replaced> = Map.new()
+    h.view.images.for_each { node, use =>
+        let s: view ImageSlot = h.images[use.ix]
+        if s.state is .Done {
+            let k: f32 = if use.density > 0.0 { use.density } else { 1.0 }
+            out.insert(node, layout.Replaced { w: s.w / k, h: s.h / k, ratio: s.ratio })
+        }
+    }
+    // An image that is still to come isn't a broken one: no label and no icon, but no size of its own either.
+    // Auto-sized lazy images choose a candidate from the first layout, in the default object size.
+    for n in h.view.lazy {
+        if n.ix < h.doc.nodes.len() && !out.contains(n.ix) {
+            let auto = automatic_slot(attr_or_empty(h.doc,n,base.atom.SIZES))
+            out.insert(n.ix,layout.Replaced { w:if auto { 300.0 } else { 0.0 },h:if auto { 150.0 } else { 0.0 },ratio:0.0 })
+        }
+    }
+    h.view.images.for_each { node, use =>
+        if h.images[use.ix].state is .Loading && !out.contains(node) { out.insert(node,layout.Replaced { w:0.0,h:0.0,ratio:0.0 }) }
+    }
+    for x in h.view.undecided {
+        if !out.contains(x.0.ix) && h.view.images.lookup(x.0.ix).is_none() && source_of(h, x.0).is_some() { out.insert(x.0.ix, layout.Replaced { w: 0.0, h: 0.0, ratio: 0.0 }) }
+    }
+    h.view.frames.for_each { node, _ => out.insert(node, layout.Replaced { w: 300.0, h: 150.0, ratio: 0.0 }) }
+    cv_sizes(h, mut out)
+    out
+}
+
+/// Start what only styles and layout show the need for, in every document: images that styles name,
+/// lazy images near the viewport, and web fonts that text uses. True when anything was started.
+pub fn Host.start_late_loads(mut h: Host) -> bool {
+    if !h.o.visuals { return false }
+    let any = false
+    let back = h.at
+    // Parents come before their frames, so frames have their size by now.
+    for d in 0..h.documents() {
+        if inactive_frame(h, d) { continue }
+        h.enter(d)
+        if h.view.phase is .Failed | .Empty | .Requested { continue }
+        if style_images(mut h) { any = true }
+        // A cold system font index can take longer than the script
+        // deadline. Before window.load, wait for layout only if it can
+        // discover more resources. A handler reading geometry (or the
+        // subsequent screenshot) will still demand an up-to-date layout.
+        // A page a client drives is not laid out after it either: it may
+        // never be asked for geometry or a picture, and both ask first.
+        if (!h.view.scripts.loaded || h.tools.on) && h.o.scripts && h.documents() == 1
+            && (h.view.lazy.is_empty() || !drawn(h)) && h.view.styles.containers.is_empty()
+            && h.font.wants.is_empty() && !has_face_rules(h.view) { continue }
+        if h.o.layout_mode is .Broad && !needs_resource_layout(h) { continue }
+        h.layout_for("resources")
+        h.size_frames()
+        if lazy_images(mut h) { any = true }
+        paint.want_svg_fonts(h.doc, h.view.styles, mut h.db)
+        let _ = h.load_missing_fonts()
+        if h.load_wanted_fonts() { any = true }
+    }
+    h.enter(back)
+    any
+}
+
+priv fn has_face_rules(v: View) -> bool {
+    for s in v.sheets { if !s.faces.is_empty() { return true } }
+    false
+}
+
+priv fn style_images(mut h: Host) -> bool {
+    h.ensure_style()
+    if h.view.style_images_at == h.view.style_pass { return false }
+    h.view.style_images_at = h.view.style_pass
+    let urls: Vec<str> = []
+    let seen: Set<u32> = Set.new()
+    for i in 0..h.view.styles.of_node.len() {
+        let s = h.view.styles.of_node[i]
+        if s != css.NO_STYLE && seen.insert(s) {
+            let style: view css.ComputedStyle = h.view.styles.pool[s]
+            image_urls(style,mut urls)
+            if s < h.view.styles.resolved.len() && h.view.styles.resolved[s].props.get_view(css.prop.BORDER_IMAGE_SOURCE) is .Some(.Url(url)) {
+                urls.push(base.own(url))
+            }
+            if style.display is .ListItem && h.view.styles.texts[style.text].list_image is .Url(url) {
+                urls.push(base.own(url))
+            }
+        }
+    }
+    h.view.styles.pseudos.for_each { _, s => image_urls(h.view.styles.pool[s], mut urls) }
+    let before = h.images.len()
+    h.css_pictures = true
+    for i in 0..urls.len() { let _ = h.want_image(urls[i]) }
+    h.css_pictures = false
+    h.images.len() > before
+}
+
+/// Chrome starts lazy images this far below the viewport, in CSS px.
+const LAZY_MARGIN: f32 = 1250.0
+
+/// A frame still waiting for its `src` was navigated by a link, a form or a script: that's where it goes.
+priv fn sent_elsewhere(h: Host, n: base.NodeId) -> bool {
+    let .Some(ix) = h.view.frames.lookup(n.ix) else { return true }
+    let v = frame_view(h, ix)
+    !v.asleep || v.refresh is .Some(_) || (h.html_api.nav_doc == ix && h.html_api.navigation is .Some(_))
+}
+
+/// Load what a lazy frame was given, if it still waits for that.
+priv fn wake_frame(mut h: Host, n: base.NodeId) {
+    if (try h.view.lazy.index_of(n)) is .Ok(i) { let _ = try h.view.lazy.remove(i) }
+    if sent_elsewhere(h, n) { return }
+    let _ = h.view.awake.insert(n.ix)
+    replace_child_frame(mut h, n)
+}
+
+priv fn lazy_images(mut h: Host) -> bool {
+    if h.view.lazy.is_empty() || !drawn(h) { return false }
+    h.view.lazy_looked = true
+    let list = std.mem.take(mut h.view.lazy)
+    let any = false
+    for i in 0..list.len() {
+        let n = list[i]
+        let b = if n.ix < h.view.tree.of_node.len() { h.view.tree.of_node[n.ix] } else { layout.NONE }
+        let near = false
+        let visible = false
+        if b != layout.NONE {
+            // Where it shows, with the transforms and scrolling around it: a slider moves its pictures into view so.
+            let r = map_bounds(box_matrix(h, b, layout.NONE), own_rect(h, b))
+            let far = LAZY_MARGIN
+            near = r.y < h.view.size.h + far && r.x < h.view.size.w + far && r.bottom() >= 0.0 - far && r.right() >= 0.0 - far
+            visible = r.y < h.view.size.h && r.x < h.view.size.w && r.bottom() >= 0.0 && r.right() >= 0.0
+        }
+        if near || h.o.load_lazy {
+            if h.doc.is_element(n, base.atom.IFRAME) {
+                wake_frame(mut h, n)
+                any = true
+                continue
+            }
+            let before = h.view.pending
+            image_element(mut h, n)
+            if !visible && !h.o.load_lazy && h.view.pending > before {
+                if h.view.images.lookup(n.ix) is .Some(use) && h.view.passive_images.insert(use.ix) {
+                    h.view.pending -= 1
+                }
+            }
+            any = true
+        } else {
+            h.view.lazy.push(n)
+        }
+    }
+    any
+}
+
+/// The border box of a node in page coordinates, from the last layout.
+pub fn Host.box_of(h: Host, n: base.NodeId) -> Option<base.Rect> {
+    if n.ix >= h.view.tree.of_node.len() { return .None }
+    let b = h.view.tree.of_node[n.ix]
+    if b == layout.NONE { return .None }
+    .Some(h.view.tree.page_rect(b))
+}
+
+/// The content box of a node's box, relative to the page.
+pub fn Host.content_box(h: Host, n: base.NodeId) -> Option<base.Rect> {
+    if n.ix >= h.view.tree.of_node.len() { return .None }
+    let b = h.view.tree.of_node[n.ix]
+    if b == layout.NONE { return .None }
+    let r = h.view.tree.page_rect(b)
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    .Some(base.Rect {
+        x: r.x + x.border.l + x.padding.l, y: r.y + x.border.t + x.padding.t
+        w: r.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: r.h - x.border.t - x.border.b - x.padding.t - x.padding.b
+    })
+}
+
+/// A script in a child can ask for geometry before the parent's next
+/// rendering opportunity. Resolve the chain of embedding boxes first.
+/// Changing the viewport schedules events; it must not run JS here.
+priv fn sync_frame_viewport(mut h:Host) {
+    let parent = h.view.parent
+    let owner = h.view.owner
+    if parent == NO_SLOT || owner.is_none() || parent >= h.documents() || parent == h.at ||
+        h.view.retired || h.view.gone || frame_view(h,parent).frames.lookup(owner.ix) != .Some(h.at) { return }
+    let child = h.at
+    h.enter(parent)
+    h.ensure_layout()
+    let content = h.content_box(owner)
+    h.enter(child)
+    // A frame that hasn't been shown yet has no room at all. One that is hidden later keeps its size.
+    if content.is_none() && h.view.sized { return }
+    let size = if content is .Some(box) { frame_viewport(box) } else { base.Size { w:0.0,h:0.0 } }
+    if size == h.view.size { return }
+    if h.view.scripts.realm != NO_SLOT && content.is_some() {
+        frame_state(mut h)
+        h.request_frame(0.0)
+    }
+    set_frame_size(mut h.view,h.o,size)
+}
+
+priv fn frame_viewport(r:base.Rect) -> base.Size {
+    base.Size { w:std.num.max(0.0,r.w),h:std.num.max(0.0,r.h) }
+}
+
+priv fn set_frame_size(mut v:View,o:PageOptions,size:base.Size) {
+    v.sized = size.w > 0.0 || size.h > 0.0
+    if v.size == size { return }
+    v.size = size
+    v.css.media = media_of(o,size)
+    v.styled = false
+    v.layout_dirty = true
+}
+
+/// Give each frame of the current document the viewport its box leaves it.
+pub fn Host.size_frames(mut h: Host, notify: bool = false) {
+    let sizes: Vec<(u32, base.Size)> = []
+    h.view.frames.for_each { node, d =>
+        if h.content_box(base.NodeId { ix: node }) is .Some(r) {
+            sizes.push((d,frame_viewport(r)))
+        }
+    }
+    let o = h.o.clone()
+    for i in 0..sizes.len() {
+        let size = sizes[i].1
+        let child = sizes[i].0
+        // Capture can be the first consumer of the new layout. Remember
+        // the old viewport before changing it, just as a geometry read
+        // does, so the child's next rendering turn still sees the resize.
+        if notify && frame_view(h, child).size != size && frame_view(h, child).scripts.realm != NO_SLOT {
+            let parent = h.at
+            h.enter(child)
+            frame_state(mut h)
+            h.request_frame(0.0)
+            h.enter(parent)
+        }
+        h.view_at(child) { mut v =>
+            set_frame_size(mut v,o,size)
+        }
+    }
+}
+
+priv fn image_urls(s: css.ComputedStyle, mut out: Vec<str>) {
+    for i in 0..s.bg_layers.len() {
+        if s.bg_layers[i].image is .Url(u) { out.push(base.own(u)) }
+    }
+    for i in 0..s.mask_layers.len() {
+        if s.mask_layers[i].image is .Url(u) && !u.starts_with("#") { out.push(base.own(u)) }
+    }
+    for i in 0..s.content.len() {
+        if s.content[i] is .Alt { break }
+        if s.content[i] is .Url(u) { out.push(base.own(u)) }
+    }
+}
+
+/// Whether any document still waits for something it needs to be shown.
+pub fn Host.waiting(mut h: Host) -> bool {
+    for d in 0u32..h.documents() {
+        if frame_view(h, d).pending > 0 && !inactive_frame(h, d) { return true }
+    }
+    false
+}
+
+/// A replaced frame keeps its old document for script references. It no
+/// longer participates in presentation or blocks the active page's load.
+/// This includes nested frames whose parent has been detached.
+priv fn inactive_frame(h: Host, doc: u32) -> bool {
+    let at = doc
+    for _i in 0..MAX_FRAME_DEPTH {
+        if at == 0 { return false }
+        let v = frame_view(h, at)
+        if v.retired || v.phase is .Empty { return true }
+        if v.parent == NO_SLOT { return false }
+        at = v.parent
+    }
+    false
+}
+
+/// Paint part of the current document, frames included. Needs a fresh layout.
+pub fn Host.paint(mut h: Host, clip: base.Rect, backdrop: base.Color) -> raster.Bitmap {
+    if h.view.styles.pool.is_empty() {
+        let w = std.f32.ceil(clip.w * h.o.scale)
+        let height = std.f32.ceil(clip.h * h.o.scale)
+        let c = raster.Canvas.new(w.to_u32(), height.to_u32())
+        c.fill_rect(base.Rect { x: 0.0, y: 0.0, w, h: height }, backdrop)
+        return c.finish()
+    }
+    h.prepare_pictures(clip)
+    let out = paint_bands(mut h, clip, backdrop)
+    h.clock.mark("paint")
+    out
+}
+
+/// Shared by the screen and paged paint devices after layout.
+pub fn Host.prepare_pictures(mut h: Host, clip: base.Rect) {
+    tree_in_order(mut h)
+    paint_frames(mut h, clip)
+    h.paint_cache.scene_for(h.at, h.view.style_pass)
+    h.clock.start()
+    h.pictures.by_node.clear()
+    // Like frame pictures these belong to one document. Keep authored
+    // value attributes and textarea children unchanged for forms and JS.
+    h.pictures.editors.clear()
+    for key in h.html_api.fields.keys_view() {
+        if key >> 32 != h.at { continue }
+        let n = base.NodeId { ix:key.to_u32() }
+        if n.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[n.ix] == layout.NONE { continue }
+        let .Some(ix) = h.html_api.fields.lookup(key) else { continue }
+        if !h.html_api.data[ix].dirty { continue }
+        let text: view str = h.html_api.data[ix].value
+        if h.doc.is_element(n,base.atom.TEXTAREA) {
+            h.pictures.editors.insert(n.ix,base.own(text))
+        } else if h.doc.is_element(n,base.atom.INPUT) {
+            let kind = input_type(h.doc,n)
+            if input_default_mode(kind) || kind == "file" { continue }
+            let value = input_clean(h.doc,n,kind,h.html_api.data[ix].value)
+            if kind == "password" {
+                let masked = ""
+                for _ in value.chars() { masked.push("•") }
+                value = move masked
+            }
+            h.pictures.editors.insert(n.ix,move value)
+        }
+    }
+    let shown: Vec<(u32, u32)> = []
+    let density: Map<u32,f32> = Map.new()
+    h.view.images.for_each { node, use =>
+        if h.pictures.by_url.get_view(h.images[use.ix].name()) is .Some(at) {
+            shown.push((node, at.to_owned()))
+            if use.density != 1.0 { density.insert(node,use.density) }
+        }
+    }
+    h.pictures.density = move density
+    h.view.sprites.for_each { node,ix =>
+        if ix < h.images.len() && h.images[ix].sprite_ok && h.images[ix].svg && h.pictures.find(h.images[ix].name()) is .Some(at) {
+            shown.push((node,at))
+        }
+    }
+    h.view.frame_pictures.for_each { node, at => shown.push((node, at)) }
+    for i in 0..shown.len() { h.pictures.by_node.insert(shown[i].0, shown[i].1) }
+    cv_pictures(mut h)
+    h.clock.mark("image map")
+}
+
+/// Paint the frames of the current document that show in `clip`, each into a picture of its own.
+priv fn paint_frames(mut h: Host, clip: base.Rect) {
+    if h.view.frames.is_empty() { return }
+    h.size_frames(true)
+    let todo: Vec<(u32, u32)> = []
+    h.view.frames.for_each { node, d =>
+        if h.content_box(base.NodeId { ix: node }) is .Some(r) {
+            if !r.intersect(clip).is_empty() { todo.push((node, d)) }
+        }
+    }
+    let me = h.at
+    for i in 0..todo.len() {
+        h.enter(todo[i].1)
+        let sad = shows_failure(h)
+        if !sad && h.view.phase is .Failed | .Empty | .Requested {
+            h.enter(me)
+            continue
+        }
+        if !sad { h.layout_for("frame") }
+        let area = base.Rect { x: 0.0, y: 0.0, w: h.view.size.w, h: h.view.size.h }
+        // Scroll offsets belong to the frame's own document.
+        area.x = h.view.scroll.x
+        area.y = h.view.scroll.y
+        if !paintable(area, h.o.scale) {
+            h.note("frame too big to paint")
+            h.enter(me)
+            continue
+        }
+        let map = if sad { failure_picture(area.w, area.h, h.o.scale) } else { h.paint(area, base.TRANSPARENT) }
+        h.enter(me)
+        if h.view.frame_pictures.lookup(todo[i].0) is .Some(at) {
+            h.pictures.items[at] = .Pixels(move map)
+        } else {
+            let at = h.pictures.items.len().to_u32()
+            h.pictures.items.push(.Pixels(move map))
+            h.view.frame_pictures.insert(todo[i].0, at)
+        }
+    }
+}
+
+/// Forget the page and its frames, keeping system fonts and options: the start of a navigation.
+pub fn Host.reset(mut h: Host) {
+    h.settle_until = 0
+    h.settle_barrier = .None
+    h.unsettled = false
+    h.closing = false
+    h.enter(0)
+    let ids: Vec<u64> = []
+    h.loads.for_each { id, p =>
+        if !(p.what is .FontFile(_) | .FontIndex) { ids.push(id) }
+    }
+    for i in 0..ids.len() {
+        if !h.network.persistent.contains(ids[i]) { h.io.cancel(net.ReqId { raw: ids[i] }) }
+        let _ = h.loads.remove(ids[i])
+        if h.active > 0 { h.active -= 1 }
+    }
+    clear_web_fonts(mut h)
+    h.tops.clear()
+    h.leaving.clear()
+    h.travels.clear()
+    h.clusters = Map.new()
+    h.html_api = HtmlState {}
+    h.scheduler = Scheduler { epoch: now() }
+    h.cssom = Cssom.new()
+    h.bound.clear()
+    h.network = NetworkState {}
+    service_reset(mut h.services)
+    h.slots = Slots {}
+    h.images.clear()
+    h.image_ix.clear()
+    h.pictures = paint.Images.new()
+    h.canvases = CanvasBook {}
+    h.paint_cache = paint.Cache.new()
+    h.quiet_since = now()
+    h.quiet_two_since = h.quiet_since
+    h.parked.clear()
+    h.sweep_at = 32
+    h.free_heaps.clear()
+    platform_reset(mut h.platform)
+    h.doc = dom.Document.new()
+    h.view = View.new(h.o, base.Size { w: h.o.width, h: h.o.height })
+}
+
+/// Explicitly requested horizontal RGB antialiasing is only safe on opaque
+/// page surfaces. Transparent frames and print do not know their backdrop.
+/// The painter still rejects subpixel masks on layers, non-solid clips
+/// and transformed or large type.
+pub fn screen_paint(clip: base.Rect, scale: f32, backdrop: base.Color, print: bool, lcd_text: bool = false) -> paint.Options {
+    let lcd = lcd_text && !print && backdrop.a == 255
+    paint.Options { clip, scale, backdrop, lcd }
+}
+
+/// Painting can be the first to need a system font: for text in a picture, say. Fetch it and paint again,
+/// without the blank glyphs that the first round left in the cache.
+priv fn paint_bands(mut h: Host, clip: base.Rect, backdrop: base.Color) -> raster.Bitmap {
+    for _round in 0..3 {
+        let out = bands_once(mut h, clip, backdrop)
+        if !h.repaint_for_fonts() { return out }
+    }
+    bands_once(mut h, clip, backdrop)
+}
+
+pub fn Host.repaint_for_fonts(mut h: Host) -> bool {
+    if !h.load_missing_fonts() { return false }
+    h.paint_cache = paint.Cache.new()
+    true
+}
+
+/// A raster surface is at most 2^26 pixels and 131072 rows. Paint taller
+/// outputs in device-aligned bands with a shared glyph and bitmap cache.
+priv fn bands_once(mut h: Host, clip: base.Rect, backdrop: base.Color) -> raster.Bitmap {
+    paint_selection(mut h)
+    let scale = h.o.scale
+    let w = std.num.max(std.f32.ceil(clip.w * scale - 0.01).to_u32(), 1)
+    let rows = std.num.max(std.f32.ceil(clip.h * scale - 0.01).to_u32(), 1)
+    if rows <= 131072 && w.to_u64() * rows.to_u64() <= 67108864 {
+        return paint.render_with(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, screen_paint(clip,scale,backdrop,h.o.print,h.o.lcd_text))
+    }
+    let stride = w.to_u64() * 4
+    let px: Vec<u8> = Vec.with_capacity((stride + 1) * rows.to_u64())
+    let band = std.num.min(16_777_216u32 / w, 65536)
+    let start: u32 = 0
+    while start < rows {
+        let n = std.num.min(rows - start, band)
+        let r = base.Rect { x: clip.x, y: clip.y + start.to_f32() / scale, w: clip.w, h: n.to_f32() / scale }
+        let part = paint.render_with(mut h.paint_cache, h.view.tree, h.doc, h.view.styles, mut h.db, h.pictures, screen_paint(r,scale,backdrop,h.o.print,h.o.lcd_text))
+        if part.w != w || part.h != n { return raster.Bitmap { w: 0, h: 0, px: [] } }
+        px.append_copy(part.px)
+        start += n
+    }
+    raster.Bitmap { w, h: rows, px: move px }
+}
+/// As with canvases, the live wrappers are parked on the owning heap
+/// between tasks. Copy only the range endpoints before entering frames.
+priv fn snapshot_ranges(mut p: Page) {
+    for doc in 0..p.host.documents() {
+        let realm = if doc == p.host.at { p.host.view.scripts.realm } else { p.host.parked[doc].view.scripts.realm }
+        let selected: Option<AbstractRange> = .None
+        if realm < p.runtimes.len_linear() {
+            let handle = p.runtimes[realm].host.dom.selection.range
+            if handle.is_some() && handle.ix < p.runtimes[realm].host.slots.abstract_range.at.len() {
+                selected = .Some(p.runtimes[realm].host.slots.abstract_range.at[handle.ix])
+            }
+        }
+        if doc == p.host.at { p.host.view.selected_range = selected }
+        else { p.host.parked[doc].view.selected_range = selected }
+    }
+}
+
+/// Convert UTF-16 DOM range endpoints once for paint's byte-indexed glyphs.
+/// A range never crosses document boundaries, even during frame painting.
+pub fn paint_selection(mut h: Host) {
+    h.paint_cache.selection.clear()
+    let handle = h.dom.selection.range
+    let selected = h.view.selected_range
+    if handle.is_some() && handle.ix < h.slots.abstract_range.at.len() { selected = .Some(h.slots.abstract_range.at[handle.ix]) }
+    let .Some(r) = selected else { return }
+    let start = r.start
+    let end = r.end
+    if start == end || start.node.ix >= h.doc.nodes.len() || end.node.ix >= h.doc.nodes.len() { return }
+    if h.doc.root_of(start.node) != h.doc.root || h.doc.root_of(end.node) != h.doc.root { return }
+    let n = if h.doc.at(start.node).kind is .Text | .CData { start.node } else { after_bound(h.doc,start,h.doc.root) }
+    let stop = after_bound(h.doc,end,h.doc.root)
+    while n.is_some() && n != stop {
+        let x = h.doc.at(n)
+        if x.kind is .Text | .CData {
+            let from:u32 = if n == start.node { units_slice(x.text,0,start.at).len().to_u32() } else { 0 }
+            let to = if n == end.node { units_slice(x.text,0,end.at).len().to_u32() } else { x.text.len().to_u32() }
+            if to > from { h.paint_cache.selection.insert(n.ix,(from,to)) }
+            if n == end.node { break }
+        }
+        n = h.doc.next_in(n,h.doc.root)
+    }
+    // Their `::selection` styles are made only now.
+    let seen: Set<u32> = Set.new()
+    for i in h.paint_cache.selection.keys_view().to_vec() {
+        let up = base.NodeId { ix: i }
+        while up.is_some() && !seen.contains(up.ix) {
+            seen.insert(up.ix)
+            if h.doc.at(up).kind is .Element { let _ = h.view.css.ask_pseudo(mut h.doc, mut h.view.styles, up, .Selection) }
+            up = h.doc.at(up).parent
+        }
+    }
+}
+
+/// What a browser does between tasks when it draws: work out styles that scripts changed, so that
+/// transitions start from them, and tell frames when their size is another. Returns whether a script
+/// ran for that.
+pub fn Page.present(mut p: Page) -> bool {
+    let back = p.host.at
+    let resized: Vec<u32> = []
+    for d in 0u32..p.host.documents() {
+        if inactive_frame(p.host, d) { continue }
+        p.host.enter(d)
+        if !(p.host.view.phase is .Interactive | .Complete) || p.host.view.size.w <= 0.0 { continue }
+        if p.host.view.frames.is_empty() { p.host.ensure_style(); continue }
+        let before: Vec<(u32, base.Size)> = []
+        p.host.view.frames.for_each { _, f => if f < p.host.parked.len() { before.push((f, p.host.parked[f].view.size)) } }
+        p.host.ensure_layout()
+        p.host.size_frames()
+        for x in before { if p.host.parked[x.0].view.size != x.1 && p.host.parked[x.0].view.phase is .Complete { resized.push(x.0) } }
+    }
+    p.host.enter(back)
+    // Pictures and fonts that only styles name are asked for once something would show them.
+    if p.host.view.phase is .Interactive | .Complete { let _ = p.host.start_late_loads() }
+    p.host.enter(back)
+    for d in resized { if p.open_heap(d) is .Some(h) { user_resized(mut p.runtimes[h.ix]); p.close_heap(h) } }
+    !resized.is_empty()
+}

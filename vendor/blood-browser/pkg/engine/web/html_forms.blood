@@ -1,0 +1,239 @@
+namespace web
+
+priv fn html_named(d: dom.Document, nodes: [base.NodeId], name: str) -> base.NodeId {
+    if !name.is_empty() {
+        for n in nodes {
+            if ha(d, n, "name") == name || ha(d, n, "id") == name { return n }
+        }
+    }
+    base.NO_NODE
+}
+priv fn html_names(d: dom.Document, nodes: [base.NodeId]) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen: Set<base.Atom> = Set.new()
+    for n in nodes {
+        for key in ["id", "name"] {
+            let v: view str = ha(d, n, key)
+            if v != "" {
+                if d.atoms.find(v) is .Some(a) {
+                    if !seen.insert(a) { continue }
+                } else if names.contains(v) { continue }
+                names.push(base.own(v))
+            }
+        }
+    }
+    names
+}
+
+priv fn labelable(d: dom.Document, n: base.NodeId) -> bool {
+    if html_custom_control(d, n) { return true }
+    match html_tag(d, n) {
+        "input" => input_type(d, n) != "hidden"
+        "button" | "meter" | "output" | "progress" | "select" | "textarea" => true
+        _ => false
+    }
+}
+pub fn HTMLLabelElement_control(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    if has_html(d, this, "for") {
+        let n = html_by_id(d, this, ha(d, this, "for"))
+        if labelable(d, n) { return n }
+    } else {
+        let at = d.at(this).first
+        while at.is_some() {
+            if labelable(d, at) { return at }
+            at = d.next_in(at, this)
+        }
+    }
+    base.NO_NODE
+}
+
+/// Looking up every control's labels used to walk the same tree once per control.
+/// Keep only the last tree asked about in this view. A shadow root or a detached
+/// subtree is its own search scope, even when it shares ids with the document.
+priv struct LabelIndex {
+    root: base.NodeId = base.NO_NODE
+    version: u64 = 0
+    by_control: Map<u32, Vec<base.NodeId>> = Map.new()
+}
+
+priv fn labels_for(d: dom.Document, mut index: LabelIndex, owner: base.NodeId) -> Vec<base.NodeId> {
+    let root = d.root_of(owner)
+    if index.version != d.version || index.root != root {
+        index = LabelIndex { root, version: d.version }
+        // Include the root: it may itself be a detached, wrapping label.
+        let n = root
+        while n.is_some() {
+            if d.is_element(n, base.atom.LABEL) {
+                let control = HTMLLabelElement_control(d, n)
+                if control.is_some() {
+                    if index.by_control.index_of_opt(control.ix) is .Some(i) {
+                        index.by_control.with_value_mut(i, { mut list => list.push(n) })
+                    } else { index.by_control.insert(control.ix, [n]) }
+                }
+            }
+            n = d.next_in(n, root)
+        }
+    }
+    index.by_control.get_cloned(owner.ix) ?? []
+}
+
+pub fn HTMLLabelElement_form(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let c = HTMLLabelElement_control(d, this)
+    if c.is_none() || html_tag(d, c) is "meter" | "progress" { return base.NO_NODE }
+    form_owner(d, c)
+}
+pub fn HTMLLegendElement_form(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let p = d.at(this).parent
+    if html_tag(d, p) == "fieldset" { form_owner(d, p) } else { base.NO_NODE }
+}
+priv fn html_custom_control(d: dom.Document, n: base.NodeId) -> bool {
+    n.is_some() && d.at(n).flags & dom.F_FORM_ASSOCIATED != 0
+}
+priv fn listed(d: dom.Document, n: base.NodeId) -> bool {
+    html_custom_control(d, n) || html_tag(d, n) is "button" | "input" | "select" | "textarea" | "fieldset" | "object" | "output"
+}
+priv fn html_list(d: dom.Document, owner: base.NodeId, kind: HtmlList, name: str) -> Vec<base.NodeId> {
+    if kind == .Rows { return table_rows(d, owner) }
+    if kind == .Options { return select_items(d, owner) }
+    if kind == .Selected { return selected_items(d, owner) }
+    // Every property read on a form comes here first, `form.addEventListener` too.
+    if name != "" && kind is .Radio | .NamedImages {
+        let .Some(a) = d.atoms.find(name) else { return [] }
+        if !d.names.contains(a.ix) { return [] }
+    }
+    let top = if kind is .Controls | .Radio | .NamedImages { html_tree_root(d, owner) } else { owner }
+    let result: Vec<base.NodeId> = []
+    let n = top
+    // Every property read on a form comes here first (`form.addEventListener`). Comparing the name is
+    // cheap and nearly always decides; finding a control's form is neither.
+    let by_name = name != "" && kind is .Radio | .NamedImages
+    let id = if by_name { d.atoms.find(name) ?? base.NO_ATOM } else { base.NO_ATOM }
+    while n.is_some() {
+        if by_name && (id == base.NO_ATOM || d.at(n).id != id) && !(d.attr(n, base.atom.NAME) is .Some(v) && v == name) {
+            n = d.next_in(n, top)
+            continue
+        }
+        let ok = match kind {
+            .Controls | .Radio => listed(d, n) && !(html_tag(d, n) == "input" && input_type(d, n) == "image") && form_owner(d, n) == owner && (kind != .Radio || ha(d, n, "name") == name || ha(d, n, "id") == name)
+            .NamedImages => d.is_element(n, base.atom.IMG) && form_owner(d, n) == owner && (name == "" || ha(d, n, "name") == name || ha(d, n, "id") == name)
+            .FieldSet => n != owner && listed(d, n)
+            .DataList => html_tag(d, n) == "option"
+            .Areas => html_tag(d, n) == "area"
+            .Bodies => d.at(n).parent == owner && html_tag(d, n) == "tbody"
+            .SectionRows => d.at(n).parent == owner && html_tag(d, n) == "tr"
+            .Cells => d.at(n).parent == owner && html_tag(d, n) is "th" | "td"
+            _ => false
+        }
+        if ok { result.push(n) }
+        n = d.next_in(n, top)
+    }
+    result
+}
+pub fn HTMLFormElement_elements(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_collection(mut rt, this, .Controls) }
+pub fn HTMLFieldSetElement_elements(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_collection(mut rt, this, .FieldSet) }
+pub fn HTMLFieldSetElement_type() -> str { "fieldset" }
+pub fn HTMLFormElement_length(d: dom.Document, this: base.NodeId) -> u32 { html_list(d, this, .Controls, "").len().to_u32() }
+pub fn HTMLFormElement_indexed_get(d: dom.Document, this: base.NodeId, i: u32) -> base.NodeId { html_list(d, this, .Controls, "").get(i.to_u64()) ?? base.NO_NODE }
+pub fn HTMLFormElement_named_keys(d: dom.Document, this: base.NodeId) -> Vec<str> {
+    let nodes = html_list(d, this, .Controls, "")
+    let images = html_list(d, this, .NamedImages, "")
+    nodes.append_copy(images)
+    html_names(d, nodes)
+}
+
+priv fn form_named(mut rt: js.Runtime, form: base.NodeId, name: str, missing: js.Value) -> js.Value {
+    if name.is_empty() { return missing }
+    let nodes = html_list(rt.host.doc, form, .Radio, name)
+    let kind = HtmlList.Radio
+    if nodes.is_empty() && missing == js.EMPTY {
+        nodes = html_list(rt.host.doc, form, .NamedImages, name)
+        kind = .NamedImages
+    }
+    let id = html_key(rt.host, form)
+    let key = (id, base.own(name))
+    if nodes.is_empty() {
+        // Only the form itself, not its elements collection, remembers
+        // controls that used to have this name.
+        if missing == js.EMPTY && rt.host.html_api.past_names.get_view(key) is .Some(old) {
+            let item = old.to_owned()
+            if form_owner(rt.host.doc, item) == form { return wrap_node(mut rt, item) }
+            let _ = rt.host.html_api.past_names.remove(key)
+        }
+        return missing
+    }
+    if nodes.len() == 1 {
+        if missing == js.EMPTY && rt.host.html_api.past_names.len() < 16384 && name.len() <= 4096 {
+            rt.host.html_api.past_names.insert(move key, nodes[0])
+        }
+        return wrap_node(mut rt, nodes[0])
+    }
+    if rt.host.html_api.radio_lists.get_view(key) is .Some(r) { return rt.rooted(r.to_owned()) }
+    let h = html_nodes(mut rt, form, kind, name)
+    let list = wrap_node_list(mut rt, h)
+    if rt.host.html_api.radio_lists.len() < 16384 && name.len() <= 4096 {
+        let r = rt.root(list)
+        rt.host.html_api.radio_lists.insert(move key, r)
+    }
+    list
+}
+pub fn HTMLFormElement_named_get(mut rt: js.Runtime, this: base.NodeId, name: str) -> js.Value {
+    form_named(mut rt, this, name, js.EMPTY)
+}
+pub fn HTMLFormControlsCollection_named_item(mut rt: js.Runtime, this: Handle, name: str) -> Option<js.Value> {
+    let n = collection_owner(rt, this)
+    let v = form_named(mut rt, n, name, js.NULL)
+    if v.is_null() { .None } else { .Some(v) }
+}
+pub fn RadioNodeList_value(mut rt: js.Runtime, this: Handle) -> str {
+    let len = NodeList_length(mut rt, this)
+    for i in 0u32..len {
+        let n = NodeList_item(mut rt, this, i)
+        if input_type(rt.host.doc, n) == "radio" && HTMLInputElement_checked(rt.host.doc, n) { return HTMLInputElement_value(rt, n) }
+    }
+    ""
+}
+pub fn RadioNodeList_set_value(mut rt: js.Runtime, this: Handle, value: str) {
+    let len = NodeList_length(mut rt, this)
+    for i in 0u32..len {
+        let n = NodeList_item(mut rt, this, i)
+        if input_type(rt.host.doc, n) == "radio" && HTMLInputElement_value(rt, n) == value {
+            HTMLInputElement_set_checked(mut rt.host.doc, n, true)
+            break
+        }
+    }
+}
+
+pub fn HTMLOutputElement_type() -> str { "output" }
+pub fn HTMLOutputElement_value(d: dom.Document, this: base.NodeId) -> str { d.text_content(this) }
+pub fn HTMLOutputElement_default_value(rt: js.Runtime, this: base.NodeId) -> str {
+    if rt.host.html_api.fields.get_view(html_key(rt.host, this)) is .Some(ix) {
+        let f = rt.host.html_api.data[ix.to_owned()]
+        if f.dirty { return f.value.clone() }
+    }
+    rt.host.doc.text_content(this)
+}
+pub fn HTMLOutputElement_set_default_value(mut rt: js.Runtime, this: base.NodeId, value: str) {
+    let i = field_ix(mut rt.host, this)
+    if rt.host.html_api.data[i].dirty { rt.host.html_api.data[i].value = base.own(value) }
+    else { html_text(mut rt.host.doc, this, value) }
+}
+pub fn HTMLOutputElement_set_value(mut rt: js.Runtime, this: base.NodeId, value: str) {
+    let i = field_ix(mut rt.host, this)
+    if !rt.host.html_api.data[i].dirty {
+        let v = rt.host.doc.text_content(this)
+        rt.host.html_api.data[i].value = move v
+        rt.host.html_api.data[i].dirty = true
+    }
+    html_text(mut rt.host.doc, this, value)
+}
+
+pub fn HTMLInputElement_labels(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    if input_type(rt.host.doc, this) == "hidden" { return NO_HANDLE }
+    html_nodes(mut rt, this, .Labels, "")
+}
+pub fn HTMLSelectElement_labels(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_nodes(mut rt, this, .Labels, "") }
+pub fn HTMLTextAreaElement_labels(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_nodes(mut rt, this, .Labels, "") }
+pub fn HTMLButtonElement_labels(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_nodes(mut rt, this, .Labels, "") }
+pub fn HTMLProgressElement_labels(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_nodes(mut rt, this, .Labels, "") }
+pub fn HTMLMeterElement_labels(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_nodes(mut rt, this, .Labels, "") }
+pub fn HTMLOutputElement_labels(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_nodes(mut rt, this, .Labels, "") }

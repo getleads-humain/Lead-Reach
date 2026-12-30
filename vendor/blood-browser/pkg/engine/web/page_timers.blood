@@ -1,0 +1,163 @@
+/// The JS function and arguments of a timer stay rooted across tasks.
+namespace web
+
+pub struct Timer { pub cause: Cause = Cause {}, pub ours: bool = false, pub timeout: u64 = std.u64.MAX, pub fn_root: js.Root, pub args: Vec<js.Root>, pub repeat: bool, pub kind: Callback }
+priv fn install_loop(mut rt: js.Runtime, doc: js.Value) {
+    let m = rt.add_mod(js.NativeMod { f: loop_call })
+    let g = rt.global()
+    rt.install(g, m, [
+        js.Def { name: "setTimeout", id: 1, len: 1 }, js.Def { name: "setInterval", id: 2, len: 1 }
+        js.Def { name: "clearTimeout", id: 3, len: 1 }, js.Def { name: "clearInterval", id: 3, len: 1 }
+    ])
+    if !doc.is_object() { return }
+    // Leave generated members in charge once the corresponding IDL handlers land.
+    let ready = rt.key("readyState")
+    if !(rt.has(doc, ready) ?? false) {
+        rt.install(doc, m, [js.Def { name: "readyState", kind: .Getter, id: 12 }])
+    }
+}
+
+priv fn loop_call(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let v = loop_native(mut rt, id, js.Args { base, argc }) catch { js.Throw { v } => return rt.threw(v) }
+    rt.ret = v
+    true
+}
+
+priv fn loop_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { js.Throw } {
+    let f = rt.arg(a, 0)
+    if id == 12 {
+        let s: str = match rt.host.view.phase { .Interactive => "interactive", .Complete => "complete", _ => "loading" }
+        return rt.str(s)
+    }
+    let kind: Callback = .Timer
+    if id == 3 {
+        let handle = rt.to_number(f)?.to_u32()
+        if rt.host.view.scripts.callbacks.get_view(handle) is .Some(t) && t.kind == kind {
+            rt.host.cancel_callback(kind, handle)
+            release_timer(mut rt, handle)
+        }
+        return js.UNDEFINED
+    }
+    // A timer takes whatever isn't a function as the text of a script, `undefined` too.
+    if !rt.is_callable(f) && (a.argc == 0 || !(kind is .Timer)) {
+        let name = if kind is .Timer { "setTimeout" } else if kind is .Animation { "requestAnimationFrame" } else { "requestIdleCallback" }
+        fail rt.type_error(if a.argc == 0 { "Failed to execute '$name' on 'Window': 1 argument required, but only 0 present." } else { "Failed to execute '$name' on 'Window': parameter 1 is not of type 'Function'." })
+    }
+    if !rt.is_callable(f) {
+        let text = trusted(mut rt, f, .Script, "${if rt.host.platform.realm.worker_cls == 0 { "Window" } else { "WorkerGlobalScope" }} ${if id == 2 { "setInterval" } else { "setTimeout" }}")?
+        f = rt.str(text)
+    }
+    let delay = if kind is .Timer && a.argc > 1 { rt.to_number(rt.arg(a, 1))?.to_u32() } else { 0 }
+    let args: Vec<js.Root> = []
+    if kind is .Timer && a.argc > 2 {
+        for i in 2..a.argc { args.push(rt.root(rt.arg(a, i))) }
+    }
+    let fn_root = rt.root(f)
+    rt.host.scheduler.next = rt.host.scheduler.next.wrapping_add(1)
+    let handle = rt.host.scheduler.next
+    let repeat = id == 2
+    rt.host.view.scripts.callbacks.insert(handle, Timer { cause: rt.host.cause, fn_root, args, repeat, kind })
+    rt.host.schedule(kind, handle, delay, repeat)
+    js.Value.num(handle.to_f64())
+}
+
+/// Call `f` in a task of its own.
+pub fn run_later(mut rt: js.Runtime, f: js.Value) {
+    let fn_root = rt.root(f)
+    rt.host.scheduler.next = rt.host.scheduler.next.wrapping_add(1)
+    let handle = rt.host.scheduler.next
+    rt.host.view.scripts.callbacks.insert(handle, Timer { cause: rt.host.cause, ours: true, fn_root, args: [], repeat: false, kind: .Timer })
+    rt.host.schedule(.Timer, handle, 0, false)
+}
+
+priv fn release_timer(mut rt: js.Runtime, handle: u32) {
+    if rt.host.view.scripts.callbacks.remove(handle) is .Some(t) {
+        rt.unroot(t.fn_root)
+        for arg in t.args { rt.unroot(arg) }
+    }
+}
+
+priv fn timer_call(mut rt: js.Runtime, kind: Callback, handle: u32, stamp: f64) fails { js.Throw } {
+    let .Some(t) = rt.host.view.scripts.callbacks.get_view(handle) else { return }
+    let previous = rt.host.cause
+    defer { rt.host.cause = previous }
+    rt.host.cause = rt.host.live_cause(t.cause)
+    let timeout = t.timeout
+    let f = rt.rooted(t.fn_root)
+    let args: Vec<js.Value> = []
+    for arg in t.args { args.push(rt.rooted(arg)) }
+    if !t.repeat { release_timer(mut rt, handle) }
+    // While a client keeps scripts off, intervals go on without being called, and a timeout is lost.
+    // Those of a client's own world still run.
+    if rt.host.tools.scripts_off && (!rt.worlds || !rt.is_callable(f) || js.target_realm(mut rt, f)? == 0) { return }
+    if kind is .Animation { args.push(js.Value.num(stamp)) }
+    if kind is .Idle { args.push(win_idle_deadline(mut rt, timeout)) }
+    if f.is_string() {
+        let source = rt.to_utf8(f)
+        if csp_eval(mut rt) is .Some(_) { return }
+        let place = rt.host.doc.url.clone()
+        let _ = rt.eval_script(source, place)?
+    } else {
+        let _ = rt.call_open(f, rt.global(), args)?
+    }
+}
+
+/// Parse at the current insertion point. Inline scripts from the written
+/// string run before write returns; an external one suspends the parser.
+pub fn document_write(mut rt: js.Runtime, text: str) fails { js.Throw } {
+    if rt.host.view.parser.is_empty() {
+        if rt.host.view.scripts.ignore_destructive_writes { return }
+        document_open(mut rt)
+    }
+    if rt.host.view.parser.is_empty() || !(rt.host.view.scripts.opened || rt.host.view.parser[0].has_insertion_point()) { return }
+    markup_room(mut rt, text)?
+    if rt.host.view.scripts.write_depth >= 16 { fail rt.range_error("document.write nesting limit") }
+    rt.host.view.scripts.write_depth += 1
+    defer { rt.host.view.scripts.write_depth -= 1 }
+    let first = rt.host.doc.changes.len()
+    let made = rt.host.doc.nodes.len()
+    let step = rt.host.view.parser[0].write(mut rt.host.doc, text)
+    loop {
+        parser_edits(mut rt.host, first)
+        parser_made(mut rt.host, made)
+        publish_parser_edits(mut rt)
+        scan(mut rt.host, false)
+        let .Script(n) = step else { return }
+        queue_script(mut rt.host, n, true)
+        let ix = rt.host.view.scripts.blocking
+        if ix != NO_SLOT {
+            if rt.host.view.scripts.items[ix].state is .Loading || blocked(rt.host) {
+                rt.host.view.parser[0].suspend_script()
+                rt.host.view.scripts.suspended = true
+                return
+            }
+            rt.host.view.scripts.blocking = NO_SLOT
+            rt.host.view.scripts.items[ix].ran = true
+            let src = std.mem.take(mut rt.host.view.scripts.items[ix].src)
+            let saved = rt.host.view.scripts.current
+            let generation = rt.host.view.scripts.opens
+            rt.host.view.scripts.current = n
+            // The page's own code, whichever world put it there.
+            let back = page_world(mut rt)
+            defer { rt.realm = back }
+            let place = rt.host.doc.url.clone()
+            let _ = rt.eval_script(src, place) catch { js.Throw { v } => {
+                if rt.terminated { let why = rt.format_uncaught(v); rt.host.note(why) } else { report_script_error(mut rt, v, ix) }
+                js.UNDEFINED
+            } }
+            // A written script can open a replacement document or close this parser.
+            if rt.host.view.scripts.opens != generation { return }
+            rt.host.view.scripts.current = saved
+            load_ended(mut rt.host)
+        }
+        if rt.host.view.parser.is_empty() { return }
+        first = rt.host.doc.changes.len()
+        made = rt.host.doc.nodes.len()
+        step = rt.host.view.parser[0].run(mut rt.host.doc)
+    }
+}
+
+/// Set by a script of the page, not by the browser for something it does.
+priv fn page_timer(h: Host, handle: u32) -> bool {
+    if h.view.scripts.callbacks.get_view(handle) is .Some(t) { !t.ours } else { false }
+}

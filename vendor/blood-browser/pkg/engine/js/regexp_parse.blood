@@ -1,0 +1,1047 @@
+/// From pattern text to a syntax tree: the grammar of ES2026 with Annex B.
+///
+/// Everything that depends on flags is settled here. A character that ignores case becomes the set
+/// of characters it matches, classes become plain sets, and `^`, `$`, `\b` carry their flag, so
+/// code generation and matching never ask which modifiers were in force.
+namespace js.regexp
+
+/// Why a pattern or its flags are refused, in V8's words. `pos` is a UTF-16 offset in the pattern.
+@derive(Show)
+pub struct Error { pub message: str, pub pos: u64 }
+
+/// One `(?<name>...)`. The same name can stand for several groups in different alternatives.
+pub struct GroupName { pub name: str, pub group: u32 }
+
+/// `peek` past the end.
+priv const EOF: u32 = 0xFFFF_FFFF
+/// No upper bound on a quantifier.
+priv const INF: u32 = 0xFFFF_FFFF
+/// Nesting beyond this is refused, because the parser and the code generator recurse.
+priv const MAX_DEPTH: u32 = 1000
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Empty
+    /// a: code point (a code unit without `u` or `v`)
+    Char
+    /// a, b: either of two characters
+    Pair
+    /// a: index into `sets`
+    Set
+    /// a: index into `strings`, none of them empty; tried longest first
+    Strings
+    /// a: first index in `kids`, b: count
+    Seq, Alt
+    /// a: group number, b: node
+    Group
+    /// a: group number
+    BackRef
+    /// a: index into `names`
+    NameRef
+    /// a: node, b, c: the groups inside, `b..c`; flags
+    Look
+    /// a: node, b: least, c: most, d, e: the groups inside, `d..e`; flags
+    Repeat
+    Bol, Eol, EolFinal, Word, NotWord
+}
+
+/// Ignore case (BackRef, NameRef, Strings, Word) or multiline (Bol, Eol).
+priv const F_ON: u8 = 1
+/// Lazy (Repeat).
+priv const F_LAZY: u8 = 2
+/// Lookbehind, or a negative one (Look).
+priv const F_BEHIND: u8 = 4
+priv const F_NOT: u8 = 8
+
+@derive(Copy)
+priv struct Node { kind: Kind, flags: u8 = 0, a: u32 = 0, b: u32 = 0, c: u32 = 0, d: u32 = 0, e: u32 = 0 }
+
+priv struct Tree {
+    // Limit expansion and repeated set operations independently of the source length.
+    work: u64 = 32_000_000
+    at: u64
+    unicode: bool
+    sets_mode: bool
+    icase: bool
+    multiline: bool
+    dotall: bool
+    /// Whether the pattern names any group, which makes `\k` special without `u`.
+    named: bool
+    /// Groups in the whole pattern, counted before parsing because `\2` may come first.
+    total: u32
+    groups: u32
+    nodes: Vec<Node>
+    kids: Vec<u32>
+    sets: Vec<Vec<u32>>
+    strings: Vec<Vec<Vec<u32>>>
+    /// Distinct names, and which groups have them.
+    names: Vec<str>
+    named_groups: Vec<GroupName>
+    /// Names that could take part in the same match as the term being read.
+    visible: Vec<u32>
+    backrefs: bool
+    has_cases: bool
+    cases: CaseMap
+}
+
+priv fn spend(mut p: Tree, n: u64) fails { Error } {
+    if n > p.work { refuse("Regular expression too large", p.at)? }
+    p.work -= n
+}
+
+priv fn refuse(message: str, pos: u64) fails { Error } {
+    fail Error { message: base.own(message), pos }
+}
+
+@inline
+priv fn peek(src: [u16], at: u64) -> u32 {
+    if at < src.len() { src[at].to_u32() } else { EOF }
+}
+
+@inline
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+@overflow(wrap)
+priv fn hex_value(c: u32) -> u32 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    let l: u32 = c | 32
+    if l >= 'a' && l <= 'f' { return l - 'a' + 10 }
+    16
+}
+
+/// A code point at `at`, joining a surrogate pair when `pairs`.
+@inline
+@overflow(wrap)
+priv fn point(src: [u16], at: u64, pairs: bool) -> u32 {
+    let c: u32 = peek(src, at)
+    if pairs && c >= 0xD800 && c < 0xDC00 {
+        let d: u32 = peek(src, at + 1)
+        if d >= 0xDC00 && d < 0xE000 { return 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00) }
+    }
+    c
+}
+
+@inline
+priv fn width(c: u32) -> u64 { if c >= 0x10000 && c != EOF { 2 } else { 1 } }
+
+@derive(Copy)
+priv struct Counted { groups: u32, named: bool }
+
+/// How many capture groups the pattern has, and whether any is named.
+@overflow(wrap)
+priv fn count_groups(src: [u16], nested: bool) -> Counted {
+    let n: u32 = 0
+    let named: bool = false
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < src.len() {
+        let c: u16 = src[i]
+        if c == '\\' {
+            i += 1
+        } else if c == '[' {
+            if depth == 0 || nested { depth += 1 }
+        } else if c == ']' {
+            if depth > 0 { depth -= 1 }
+        } else if c == '(' && depth == 0 {
+            if peek(src, i + 1) != '?' {
+                n += 1
+            } else if peek(src, i + 2) == '<' {
+                let d: u32 = peek(src, i + 3)
+                if d != '=' && d != '!' {
+                    n += 1
+                    named = true
+                }
+            }
+        }
+        i += 1
+    }
+    Counted { groups: n, named }
+}
+
+priv fn parse(src: [u16], unicode: bool, sets_mode: bool, icase: bool, multiline: bool, dotall: bool) -> Tree fails { Error } {
+    if src.len() > 1_048_576 { refuse("Regular expression too large", 0)? }
+    let k: Counted = count_groups(src, sets_mode)
+    let p: Tree = Tree {
+        at: 0, unicode, sets_mode, icase, multiline, dotall
+        named: k.named, total: k.groups, groups: 0
+        nodes: [], kids: [], sets: [], strings: [], names: [], named_groups: [], visible: []
+        backrefs: false, has_cases: false, cases: CaseMap { from: [], to: [] }
+    }
+    if k.groups > 0xFFFF { refuse("Too many captures", 0)? }
+    let _ = disjunction(mut p, src, 0)?
+    if p.at < src.len() { refuse("Unmatched ')'", p.at)? }
+    let bad: bool = false
+    for i in 0..p.nodes.len() {
+        let n = p.nodes[i]
+        if n.kind == .NameRef {
+            // Code generation also visits every matching name to build refs.
+            spend(mut p, 4 * p.named_groups.len())?
+            if !p.named_groups.any({ g => g.name == p.names[n.a.to_u64()] }) { bad = true }
+        }
+    }
+    if bad { refuse("Invalid named capture referenced", src.len())? }
+    p
+}
+
+@overflow(wrap)
+priv fn add(mut p: Tree, n: Node) -> u32 {
+    p.nodes.push(n)
+    (p.nodes.len() - 1).to_u32()
+}
+
+@overflow(wrap)
+priv fn list(mut p: Tree, kind: Kind, items: Vec<u32>) -> u32 {
+    if items.len() == 1 { return items[0] }
+    if items.is_empty() { return add(mut p, Node { kind: .Empty }) }
+    let a: u32 = p.kids.len().to_u32()
+    for x in items { p.kids.push(x) }
+    add(mut p, Node { kind, a, b: items.len().to_u32() })
+}
+
+@overflow(wrap)
+priv fn disjunction(mut p: Tree, src: [u16], depth: u32) -> u32 fails { Error } {
+    if depth > MAX_DEPTH { refuse("Regular expression too large", p.at)? }
+    let first: u64 = p.visible.len()
+    let done: Vec<u32> = []
+    let alts: Vec<u32> = []
+    loop {
+        let items: Vec<u32> = []
+        loop {
+            let c: u32 = peek(src, p.at)
+            if c == EOF || c == '|' || c == ')' { break }
+            items.push(term(mut p, src, depth)?)
+        }
+        alts.push(list(mut p, .Seq, items))
+        // Names of one alternative don't clash with those of the next.
+        for i in first..p.visible.len() { done.push(p.visible[i]) }
+        p.visible.truncate(first)
+        if peek(src, p.at) != '|' { break }
+        p.at += 1
+    }
+    for n in done { p.visible.push(n) }
+    list(mut p, .Alt, alts)
+}
+
+@overflow(wrap)
+priv fn term(mut p: Tree, src: [u16], depth: u32) -> u32 fails { Error } {
+    let from: u64 = p.at
+    let before: u32 = p.groups
+    let c: u32 = point(src, p.at, p.unicode)
+    let node: u32 = 0
+    if c == '^' || c == '$' {
+        p.at += 1
+        let kind: Kind = if c == '^' { Kind.Bol } else { Kind.Eol }
+        return add(mut p, Node { kind, flags: if p.multiline { F_ON } else { 0 } })
+    } else if c == '(' {
+        let look: u32 = if peek(src, p.at + 1) == '?' { peek(src, p.at + 2) } else { 0 }
+        let next: u32 = peek(src, p.at + 3)
+        let behind: bool = look == '<' && (next == '=' || next == '!')
+        if look == '=' || look == '!' || behind {
+            p.at += if behind { 4 } else { 3 }
+            let not: bool = if behind { next == '!' } else { look == '!' }
+            let body: u32 = disjunction(mut p, src, depth + 1)?
+            close(mut p, src)?
+            let flags: u8 = (if behind { F_BEHIND } else { 0 }) | (if not { F_NOT } else { 0 })
+            node = add(mut p, Node { kind: .Look, flags, a: body, b: before + 1, c: p.groups + 1 })
+            if behind || p.unicode {
+                let q: u32 = peek(src, p.at)
+                if q == '*' || q == '+' || q == '?' || (q == '{' && interval(src, p.at).ok) { refuse("Invalid quantifier", p.at)? }
+                return node
+            }
+        } else {
+            node = group(mut p, src, depth)?
+        }
+    } else if c == '.' {
+        p.at += 1
+        node = if p.dotall { set_node(mut p, [0, END]) } else { set_node(mut p, [0, 10, 11, 13, 14, 0x2028, 0x202A, END]) }
+    } else if c == '[' {
+        p.at += 1
+        node = class(mut p, src)?
+    } else if c == '\\' {
+        let d: u32 = peek(src, p.at + 1)
+        if d == 'b' || d == 'B' {
+            p.at += 2
+            let kind: Kind = if d == 'b' { Kind.Word } else { Kind.NotWord }
+            return add(mut p, Node { kind, flags: if p.icase && p.unicode { F_ON } else { 0 } })
+        }
+        if p.unicode && (d == 'A' || d == 'z' || d == 'Z') {
+            p.at += 2
+            // Buffer assertions never inherit multiline, even in a modifier group.
+            let kind: Kind = match d { 'A' => .Bol, 'z' => .Eol, _ => .EolFinal }
+            return add(mut p, Node { kind })
+        }
+        node = atom_escape(mut p, src)?
+    } else if c == '*' || c == '+' || c == '?' {
+        refuse("Nothing to repeat", from)?
+    } else if c == '{' && interval(src, p.at).ok {
+        refuse("Nothing to repeat", from)?
+    } else if p.unicode && (c == '{' || c == '}' || c == ']') {
+        refuse("Lone quantifier brackets", from)?
+    } else {
+        p.at += width(c)
+        node = char_node(mut p, c)
+    }
+    quantifier(mut p, src, node, before)?
+}
+
+@derive(Copy)
+priv struct Interval { ok: bool, least: u64, most: u64, end: u64 }
+
+@overflow(wrap)
+priv fn decimal(src: [u16], from: u64) -> Number {
+    let n: u64 = 0
+    let at: u64 = from
+    while is_digit(peek(src, at)) {
+        n = n * 10 + (src[at] - '0').to_u64()
+        if n > 1 << 53 { n = 1 << 53 }
+        at += 1
+    }
+    Number { n, at }
+}
+
+@derive(Copy)
+priv struct Number { n: u64, at: u64 }
+
+/// `{n}`, `{n,}` or `{n,m}` at `at`.
+@overflow(wrap)
+priv fn interval(src: [u16], at: u64) -> Interval {
+    let none: Interval = Interval { ok: false, least: 0, most: 0, end: at }
+    if peek(src, at) != '{' { return none }
+    let a: Number = decimal(src, at + 1)
+    if a.at == at + 1 { return none }
+    let c: u32 = peek(src, a.at)
+    if c == '}' { return Interval { ok: true, least: a.n, most: a.n, end: a.at + 1 } }
+    if c != ',' { return none }
+    let b: Number = decimal(src, a.at + 1)
+    if peek(src, b.at) != '}' { return none }
+    let most: u64 = if b.at == a.at + 1 { std.u64.MAX } else { b.n }
+    Interval { ok: true, least: a.n, most, end: b.at + 1 }
+}
+
+@overflow(wrap)
+priv fn quantifier(mut p: Tree, src: [u16], node: u32, before: u32) -> u32 fails { Error } {
+    let c: u32 = peek(src, p.at)
+    let least: u64 = 0
+    let most: u64 = std.u64.MAX
+    if c == '*' {
+        p.at += 1
+    } else if c == '+' {
+        p.at += 1
+        least = 1
+    } else if c == '?' {
+        p.at += 1
+        most = 1
+    } else if c == '{' {
+        let i: Interval = interval(src, p.at)
+        if !i.ok {
+            if p.unicode { refuse("Incomplete quantifier", p.at)? }
+            return node
+        }
+        if i.least > i.most { refuse("numbers out of order in {} quantifier", p.at)? }
+        p.at = i.end
+        least = i.least
+        most = i.most
+    } else {
+        return node
+    }
+    let lazy: bool = peek(src, p.at) == '?'
+    if lazy { p.at += 1 }
+    // No text is long enough to tell a bound past 2^31 from none.
+    let huge: u64 = 0x7FFF_FFFF
+    add(mut p, Node {
+        kind: .Repeat, flags: if lazy { F_LAZY } else { 0 }, a: node
+        b: std.num.min(least, huge).to_u32(), c: if most >= huge { INF } else { most.to_u32() }
+        d: before + 1, e: p.groups + 1
+    })
+}
+
+priv fn close(mut p: Tree, src: [u16]) fails { Error } {
+    if peek(src, p.at) != ')' { refuse("Unterminated group", p.at)? }
+    p.at += 1
+}
+
+/// Every other `(`: captures, `(?:` and modifiers.
+@overflow(wrap)
+priv fn group(mut p: Tree, src: [u16], depth: u32) -> u32 fails { Error } {
+    p.at += 1
+    if peek(src, p.at) != '?' {
+        p.groups += 1
+        return capture(mut p, src, depth, p.groups)?
+    }
+    p.at += 1
+    if peek(src, p.at) == '<' {
+        p.at += 1
+        p.groups += 1
+        let index: u32 = p.groups
+        let from: u64 = p.at
+        let name: str = group_name(mut p, src)?
+        spend(mut p, p.names.len() + p.visible.len())?
+        let id: u32 = name_id(mut p, name)
+        if p.visible.contains(id) { refuse("Duplicate capture group name", from)? }
+        p.visible.push(id)
+        p.named_groups.push(GroupName { name, group: index })
+        return capture(mut p, src, depth, index)?
+    }
+    // Modifiers: letters to turn on, then `-` and letters to turn off.
+    let seen: u32 = 0
+    let any: bool = false
+    let off: bool = false
+    let icase: bool = p.icase
+    let multiline: bool = p.multiline
+    let dotall: bool = p.dotall
+    loop {
+        let c: u32 = peek(src, p.at)
+        if c == ':' { break }
+        if c == '-' {
+            if off { refuse("Multiple dashes in flag group", p.at)? }
+            off = true
+        } else if c == 'i' || c == 'm' || c == 's' {
+            let bit: u32 = 1 << (c - 'a')
+            if (seen & bit) != 0 { refuse("Repeated flag in flag group", p.at)? }
+            seen = seen | bit
+            any = true
+            if c == 'i' { icase = !off } else if c == 'm' { multiline = !off } else { dotall = !off }
+        } else {
+            refuse("Invalid group", p.at)?
+        }
+        p.at += 1
+    }
+    if off && !any { refuse("Invalid flag group", p.at)? }
+    p.at += 1
+    let old_i: bool = p.icase
+    let old_m: bool = p.multiline
+    let old_s: bool = p.dotall
+    p.icase = icase
+    p.multiline = multiline
+    p.dotall = dotall
+    let body: u32 = disjunction(mut p, src, depth + 1)?
+    p.icase = old_i
+    p.multiline = old_m
+    p.dotall = old_s
+    close(mut p, src)?
+    // A sequence inside a sequence stays its own node, so that a quantifier takes all of it.
+    body
+}
+
+priv fn capture(mut p: Tree, src: [u16], depth: u32, index: u32) -> u32 fails { Error } {
+    let body: u32 = disjunction(mut p, src, depth + 1)?
+    close(mut p, src)?
+    add(mut p, Node { kind: .Group, a: index, b: body })
+}
+
+@overflow(wrap)
+priv fn name_id(mut p: Tree, name: str) -> u32 {
+    for i in 0..p.names.len() {
+        if p.names[i] == name { return i.to_u32() }
+    }
+    p.names.push(base.own(name))
+    (p.names.len() - 1).to_u32()
+}
+
+/// A name up to and including its `>`, with `at` just after the `<`.
+@overflow(wrap)
+priv fn group_name(mut p: Tree, src: [u16]) -> str fails { Error } {
+    let from: u64 = p.at
+    let name: str = ""
+    let starts: Vec<u32> = []
+    let parts: Vec<u32> = []
+    loop {
+        let c: u32 = point(src, p.at, true)
+        p.at += width(c)
+        if c == '>' && !name.is_empty() { return name }
+        if c == '\\' {
+            if peek(src, p.at) != 'u' { refuse("Invalid Unicode escape", p.at)? }
+            p.at += 1
+            c = unicode_escape(mut p, src, true)
+            if c == EOF { refuse("Invalid Unicode escape", p.at)? }
+        }
+        let ok: bool = if c == '$' || c == '_' || (c < 128 && is_letter(c)) {
+            true
+        } else if c < 128 {
+            is_digit(c) && !name.is_empty()
+        } else if c == EOF || (c >= 0xD800 && c < 0xE000) {
+            false
+        } else if name.is_empty() {
+            if starts.is_empty() { starts = property_set("ID_Start", "", false) ?? [] }
+            set_has(starts, c)
+        } else {
+            if parts.is_empty() { parts = property_set("ID_Continue", "", false) ?? [] }
+            c == 0x200C || c == 0x200D || set_has(parts, c)
+        }
+        if !ok { refuse("Invalid capture group name", from)? }
+        std.text.push_scalar(mut name, c)
+    }
+}
+
+/// An ASCII letter.
+priv fn is_letter(c: u32) -> bool {
+    let l: u32 = c | 32
+    l >= 'a' && l <= 'z'
+}
+
+// -- Escapes -----------------------------------------------------------------------------------
+
+/// After `\u`: the code point, or `EOF` with `at` where it was.
+@overflow(wrap)
+priv fn unicode_escape(mut p: Tree, src: [u16], braces: bool) -> u32 {
+    let from: u64 = p.at
+    if braces && peek(src, p.at) == '{' {
+        let c: u32 = 0
+        let at: u64 = p.at + 1
+        let digits: u64 = 0
+        while hex_value(peek(src, at)) < 16 {
+            c = c * 16 + hex_value(peek(src, at))
+            if c >= END { return EOF }
+            at += 1
+            digits += 1
+        }
+        if digits == 0 || peek(src, at) != '}' { return EOF }
+        p.at = at + 1
+        return c
+    }
+    let c: u32 = hex_digits(src, p.at, 4)
+    if c == EOF { return EOF }
+    p.at += 4
+    if braces && c >= 0xD800 && c < 0xDC00 && peek(src, p.at) == '\\' && peek(src, p.at + 1) == 'u' {
+        let d: u32 = hex_digits(src, p.at + 2, 4)
+        if d != EOF && d >= 0xDC00 && d < 0xE000 {
+            p.at = from + 10
+            return 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00)
+        }
+    }
+    c
+}
+
+@overflow(wrap)
+priv fn hex_digits(src: [u16], at: u64, n: u64) -> u32 {
+    let c: u32 = 0
+    for i in 0..n {
+        let d: u32 = hex_value(peek(src, at + i))
+        if d == 16 { return EOF }
+        c = c * 16 + d
+    }
+    c
+}
+
+/// Annex B's `\1` to `\377`, at the first digit.
+@overflow(wrap)
+priv fn octal(mut p: Tree, src: [u16]) -> u32 {
+    let c: u32 = 0
+    let n: u64 = 0
+    loop {
+        let d: u32 = peek(src, p.at)
+        if n == 3 || d < '0' || d > '7' || c * 8 + (d - '0') > 255 { return c }
+        c = c * 8 + (d - '0')
+        p.at += 1
+        n += 1
+    }
+}
+
+/// The escapes that stand for one character, with `at` after the backslash.
+@overflow(wrap)
+priv fn character_escape(mut p: Tree, src: [u16], in_class: bool) -> u32 fails { Error } {
+    let c: u32 = point(src, p.at, p.unicode)
+    if c == EOF { refuse("\\ at end of pattern", p.at)? }
+    let from: u64 = p.at
+    p.at += width(c)
+    if c == 't' { return 9 }
+    if c == 'n' { return 10 }
+    if c == 'v' { return 11 }
+    if c == 'f' { return 12 }
+    if c == 'r' { return 13 }
+    if c == 'c' {
+        let d: u32 = peek(src, p.at)
+        if d != EOF && (is_letter(d) || (in_class && !p.unicode && (is_digit(d) || d == '_'))) {
+            p.at += 1
+            return d & 31
+        }
+        if p.unicode { refuse("Invalid Unicode escape", from)? }
+        // The backslash stands for itself, and the `c` is read next.
+        p.at = from
+        return '\\'
+    }
+    if c == 'x' {
+        let d: u32 = hex_digits(src, p.at, 2)
+        if d != EOF {
+            p.at += 2
+            return d
+        }
+        if p.unicode { refuse("Invalid escape", from)? }
+        return c
+    }
+    if c == 'u' {
+        let d: u32 = unicode_escape(mut p, src, p.unicode)
+        if d != EOF { return d }
+        if p.unicode { refuse("Invalid Unicode escape", from)? }
+        return c
+    }
+    if is_digit(c) {
+        if p.unicode {
+            if c != '0' || is_digit(peek(src, p.at)) { refuse(if in_class || c == '0' { "Invalid decimal escape" } else { "Invalid escape" }, from)? }
+            return 0
+        }
+        if c >= '8' { return c }
+        p.at = from
+        return octal(mut p, src)
+    }
+    if p.unicode {
+        if is_syntax(c) || c == '/' || (in_class && c == '-') { return c }
+        refuse("Invalid escape", from)?
+    }
+    if c == 'k' && p.named { refuse("Invalid escape", from)? }
+    c
+}
+
+priv fn is_syntax(c: u32) -> bool {
+    match c {
+        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => true,
+        _ => false,
+    }
+}
+
+priv fn atom_escape(mut p: Tree, src: [u16]) -> u32 fails { Error } {
+    p.at += 1
+    let from: u64 = p.at
+    let c: u32 = peek(src, p.at)
+    if class_letter(p, c) {
+        let set: ClassSet = class_escape(mut p, src, false)?
+        return class_node(mut p, move set)
+    }
+    if c >= '1' && c <= '9' {
+        let n: Number = decimal(src, p.at)
+        if n.n <= p.total.to_u64() {
+            p.at = n.at
+            p.backrefs = true
+            return add(mut p, Node { kind: .BackRef, flags: if p.icase { F_ON } else { 0 }, a: n.n.to_u32() })
+        }
+    }
+    if c == 'k' && (p.unicode || p.named) {
+        p.at += 1
+        if peek(src, p.at) != '<' { refuse("Invalid named reference", from)? }
+        p.at += 1
+        let name: str = group_name(mut p, src) ?? ""
+        if name.is_empty() { refuse("Invalid named reference", from)? }
+        spend(mut p, p.names.len() + p.visible.len())?
+        let id: u32 = name_id(mut p, name)
+        p.backrefs = true
+        return add(mut p, Node { kind: .NameRef, flags: if p.icase { F_ON } else { 0 }, a: id })
+    }
+    let d: u32 = character_escape(mut p, src, false)?
+    char_node(mut p, d)
+}
+
+// -- Sets --------------------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn set_node(mut p: Tree, move s: Vec<u32>) -> u32 {
+    if s.len() == 2 && s[1] == s[0] + 1 { return add(mut p, Node { kind: .Char, a: s[0] }) }
+    // The same few classes come again and again in one pattern.
+    let n: u64 = p.sets.len()
+    for i in 0..n {
+        if i == 32 { break }
+        if p.sets[i].len() == s.len() && p.sets[i].view_of().eq(s) { return add(mut p, Node { kind: .Set, a: i.to_u32() }) }
+    }
+    p.sets.push(s)
+    add(mut p, Node { kind: .Set, a: n.to_u32() })
+}
+
+priv fn load_cases(mut p: Tree) {
+    if !p.has_cases {
+        p.has_cases = true
+        p.cases = load_case_map(p.unicode)
+    }
+}
+
+/// One literal character, or everything that equals it when case is ignored.
+@overflow(wrap)
+priv fn char_node(mut p: Tree, c: u32) -> u32 {
+    if !p.icase { return add(mut p, Node { kind: .Char, a: c }) }
+    if c < 128 {
+        if !is_letter(c) { return add(mut p, Node { kind: .Char, a: c }) }
+        let l: u32 = c | 32
+        if !p.unicode || (l != 'k' && l != 's') { return add(mut p, Node { kind: .Pair, a: l - 32, b: l }) }
+        return set_node(mut p, case_closure_ascii([c, c + 1], true))
+    }
+    load_cases(mut p)
+    let to: u32 = canon(p.cases.from, p.cases.to, c)
+    let same: Vec<u32> = [c, to]
+    for i in 0..p.cases.to.len() {
+        if p.cases.to[i] == to { same.push(p.cases.from[i]) }
+    }
+    let s: Vec<u32> = set_of_points(mut same)
+    if s.len() == 4 && s[1] == s[0] + 1 && s[3] == s[2] + 1 && s[2] < 0xD800 { return add(mut p, Node { kind: .Pair, a: s[0], b: s[2] }) }
+    set_node(mut p, move s)
+}
+
+/// Everything that matches a member of `s` under the flags in force.
+priv fn closed(mut p: Tree, move s: Vec<u32>) -> Vec<u32> {
+    if !p.icase || s.is_empty() { return s }
+    if s[s.len() - 1] <= 128 { return case_closure_ascii(s, p.unicode) }
+    load_cases(mut p)
+    case_closure(p.cases, move s)
+}
+
+/// A finished class: its strings of two or more characters, then its characters, then nothing.
+priv fn class_node(mut p: Tree, move c: ClassSet) -> u32 {
+    if c.strs.is_empty() { return set_node(mut p, closed(mut p, move c.set)) }
+    let longer: Vec<Vec<u32>> = []
+    let empty: bool = false
+    let last: Vec<u32> = []
+    let strs: Vec<Vec<u32>> = move c.strs
+    sort_strings(mut strs)
+    for s in strs {
+        if s.is_empty() {
+            empty = true
+        } else if !last.view_of().eq(s) {
+            longer.push(s.clone())
+            last = s.clone()
+        }
+    }
+    let alts: Vec<u32> = []
+    if !longer.is_empty() {
+        let a: u32 = p.strings.len().to_u32()
+        p.strings.push(longer)
+        if p.icase { load_cases(mut p) }
+        alts.push(add(mut p, Node { kind: .Strings, a, flags: if p.icase { F_ON } else { 0 } }))
+    }
+    if !c.set.is_empty() {
+        let set: Vec<u32> = closed(mut p, move c.set)
+        alts.push(set_node(mut p, move set))
+    }
+    if empty { alts.push(add(mut p, Node { kind: .Empty })) }
+    list(mut p, .Alt, alts)
+}
+
+priv fn sort_strings(mut v: Vec<Vec<u32>>) {
+    v.sort_by { (a: Vec<u32>, b: Vec<u32>) -> Ordering => std.slice.cmp(a, b) }
+}
+
+priv fn digits() -> Vec<u32> { ['0', '9' + 1] }
+
+priv fn spaces() -> Vec<u32> {
+    [9, 14, 32, 33, 0xA0, 0xA1, 0x1680, 0x1681, 0x2000, 0x200B, 0x2028, 0x202A, 0x202F, 0x2030, 0x205F, 0x2060, 0x3000, 0x3001, 0xFEFF, 0xFF00]
+}
+
+priv fn words(extra: bool) -> Vec<u32> {
+    if extra { return ['0', '9' + 1, 'A', 'Z' + 1, '_', '_' + 1, 'a', 'z' + 1, 0x17F, 0x180, 0x212A, 0x212B] }
+    ['0', '9' + 1, 'A', 'Z' + 1, '_', '_' + 1, 'a', 'z' + 1]
+}
+
+/// Whether `\c` names a class.
+priv fn class_letter(p: Tree, c: u32) -> bool {
+    match c {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => true,
+        'p' | 'P' => p.unicode,
+        _ => false,
+    }
+}
+
+/// `\d`, `\s`, `\w`, `\p{..}` and their opposites, at the letter. With `v` and `i` the answer holds
+/// canonical characters only, so that set operations compare what would match.
+priv fn class_escape(mut p: Tree, src: [u16], in_class: bool) -> ClassSet fails { Error } {
+    let c: u32 = peek(src, p.at)
+    p.at += 1
+    let out: ClassSet = ClassSet { set: [], strs: [], may: false }
+    let not: bool = c < 'a'
+    match c | 32 {
+        'd' => { out.set = digits() },
+        's' => { out.set = spaces() },
+        'w' => { out.set = words(p.icase && p.unicode) },
+        _ => { property(mut p, src, not, in_class, mut out)? },
+    }
+    if p.sets_mode && p.icase { fold_class(mut p, mut out) }
+    if not { out.set = complement(mut p, move out.set) }
+    out
+}
+
+/// Everything but `s`; with `v` and `i`, every canonical character but those.
+priv fn complement(mut p: Tree, move s: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = set_not(s)
+    if !p.sets_mode || !p.icase { return out }
+    load_cases(mut p)
+    let gone: Vec<u32> = p.cases.from.clone()
+    set_op(out, set_of_points(mut gone), SetOp.Minus)
+}
+
+priv fn fold_class(mut p: Tree, mut c: ClassSet) {
+    load_cases(mut p)
+    c.set = canon_set(p.cases, c.set)
+    for s in mut c.strs {
+        for i in 0..s.len() { s[i] = canon(p.cases.from, p.cases.to, s[i]) }
+    }
+}
+
+@overflow(wrap)
+priv fn property(mut p: Tree, src: [u16], not: bool, in_class: bool, mut out: ClassSet) fails { Error } {
+    let bad: str = if in_class { "Invalid property name in character class" } else { "Invalid property name" }
+    let from: u64 = p.at
+    if peek(src, p.at) != '{' { refuse(bad, from)? }
+    p.at += 1
+    let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    let value: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_value: bool = false
+    loop {
+        let c: u32 = peek(src, p.at)
+        p.at += 1
+        if c == '}' { break }
+        if c == '=' && !has_value {
+            has_value = true
+        } else if c < 128 && (is_letter(c) || is_digit(c) || c == '_') {
+            if has_value { value.push_byte(c.to_u8()) } else { name.push_byte(c.to_u8()) }
+        } else {
+            refuse(bad, from)?
+        }
+    }
+    spend(mut p, 8192)?
+    let n: str = name.to_str() ?? ""
+    if property_set(n, value.to_str() ?? "", has_value) is .Some(s) {
+        out.set = s
+        return
+    }
+    if !p.sets_mode || not || has_value || !property_strings(n, mut out) { refuse(bad, from)? }
+    spend(mut p, out.strs.len() * 128)?
+}
+
+// -- Classes -----------------------------------------------------------------------------------
+
+/// After `[`, to the node of the whole class.
+priv fn class(mut p: Tree, src: [u16]) -> u32 fails { Error } {
+    if p.sets_mode {
+        let c: ClassSet = class_v(mut p, src, 0)?
+        return class_node(mut p, move c)
+    }
+    let not: bool = peek(src, p.at) == '^'
+    if not { p.at += 1 }
+    let s: Vec<u32> = []
+    loop {
+        let c: u32 = peek(src, p.at)
+        if c == EOF { refuse("Unterminated character class", p.at)? }
+        if c == ']' { break }
+        let from: u64 = p.at
+        spend(mut p, s.len())?
+        let a: Atom = class_atom(mut p, src)?
+        if peek(src, p.at) != '-' {
+            add_atom(mut s, a)
+            continue
+        }
+        p.at += 1
+        let after: u32 = peek(src, p.at)
+        if after == EOF { refuse("Unterminated character class", p.at)? }
+        if after == ']' {
+            add_atom(mut s, a)
+            set_add(mut s, '-', '-')
+            break
+        }
+        let b: Atom = class_atom(mut p, src)?
+        if a.is_set || b.is_set {
+            if p.unicode { refuse("Invalid character class", from)? }
+            add_atom(mut s, a)
+            set_add(mut s, '-', '-')
+            add_atom(mut s, b)
+        } else {
+            if a.c > b.c { refuse("Range out of order in character class", from)? }
+            set_add(mut s, a.c, b.c)
+        }
+    }
+    p.at += 1
+    s = closed(mut p, move s)
+    set_node(mut p, if not { set_not(s) } else { s })
+}
+
+priv struct Atom { is_set: bool, c: u32, set: Vec<u32> }
+
+priv fn add_atom(mut s: Vec<u32>, a: Atom) {
+    if a.is_set { s = set_op(s, a.set, SetOp.Or) } else { set_add(mut s, a.c, a.c) }
+}
+
+priv fn class_atom(mut p: Tree, src: [u16]) -> Atom fails { Error } {
+    let c: u32 = point(src, p.at, p.unicode)
+    p.at += width(c)
+    if c != '\\' { return Atom { is_set: false, c, set: [] } }
+    let d: u32 = peek(src, p.at)
+    if class_letter(p, d) {
+        let s: ClassSet = class_escape(mut p, src, true)?
+        return Atom { is_set: true, c: 0, set: move s.set }
+    }
+    if d == 'b' {
+        p.at += 1
+        return Atom { is_set: false, c: 8, set: [] }
+    }
+    Atom { is_set: false, c: character_escape(mut p, src, true)?, set: [] }
+}
+
+/// The characters that need a backslash in a `v` class.
+priv fn is_class_syntax(c: u32) -> bool {
+    match c {
+        '(' | ')' | '[' | ']' | '{' | '}' | '/' | '-' | '\\' | '|' => true,
+        _ => false,
+    }
+}
+
+/// The characters that `v` classes reserve in pairs.
+priv fn is_class_double(c: u32) -> bool {
+    match c {
+        '&' | '!' | '#' | '$' | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '=' | '>' | '?' | '@' | '^' | '`' | '~' => true,
+        _ => false,
+    }
+}
+
+/// The punctuation that a backslash may stand before in a `v` class only.
+priv fn is_class_punctuator(c: u32) -> bool {
+    match c {
+        '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~' => true,
+        _ => false,
+    }
+}
+
+/// One character of a `v` class.
+priv fn class_char(mut p: Tree, src: [u16]) -> u32 fails { Error } {
+    let from: u64 = p.at
+    let c: u32 = point(src, p.at, true)
+    if c == EOF { refuse("Unterminated character class", from)? }
+    if c == '\\' {
+        p.at += 1
+        let d: u32 = peek(src, p.at)
+        if d == 'b' {
+            p.at += 1
+            return 8
+        }
+        if d != EOF && is_class_punctuator(d) {
+            p.at += 1
+            return d
+        }
+        return character_escape(mut p, src, true)?
+    }
+    if is_class_double(c) && peek(src, p.at + 1) == c { refuse("Invalid set operation in character class", from)? }
+    if is_class_syntax(c) { refuse("Invalid character in character class", from)? }
+    p.at += width(c)
+    c
+}
+
+/// A `v` class operand: a character, which can begin a range, or a set.
+priv struct Operand { is_char: bool, c: u32, class: ClassSet }
+
+priv fn class_operand(mut p: Tree, src: [u16], depth: u32) -> Operand fails { Error } {
+    let c: u32 = peek(src, p.at)
+    if c == '[' {
+        p.at += 1
+        return Operand { is_char: false, c: 0, class: class_v(mut p, src, depth + 1)? }
+    }
+    if c == '\\' {
+        let d: u32 = peek(src, p.at + 1)
+        if class_letter(p, d) {
+            p.at += 1
+            return Operand { is_char: false, c: 0, class: class_escape(mut p, src, true)? }
+        }
+        if d == 'q' && peek(src, p.at + 2) == '{' {
+            p.at += 3
+            return Operand { is_char: false, c: 0, class: class_strings(mut p, src)? }
+        }
+    }
+    let k: u32 = class_char(mut p, src)?
+    Operand { is_char: true, c: k, class: ClassSet { set: [], strs: [], may: false } }
+}
+
+/// After `\q{`.
+priv fn class_strings(mut p: Tree, src: [u16]) -> ClassSet fails { Error } {
+    let out: ClassSet = ClassSet { set: [], strs: [], may: false }
+    let now: Vec<u32> = []
+    loop {
+        let c: u32 = peek(src, p.at)
+        if c == '|' || c == '}' {
+            p.at += 1
+            if now.len() == 1 {
+                spend(mut p, out.set.len())?
+                set_add(mut out.set, now[0], now[0])
+            } else {
+                out.may = true
+                out.strs.push(now.clone())
+            }
+            now.clear()
+            if c == '}' { break }
+        } else {
+            now.push(class_char(mut p, src)?)
+        }
+    }
+    if p.icase { fold_class(mut p, mut out) }
+    out
+}
+
+/// After the `[` of a `v` class, through its `]`.
+priv fn class_v(mut p: Tree, src: [u16], depth: u32) -> ClassSet fails { Error } {
+    if depth > MAX_DEPTH { refuse("Regular expression too large", p.at)? }
+    let from: u64 = p.at
+    let not: bool = peek(src, p.at) == '^'
+    if not { p.at += 1 }
+    let out: ClassSet = ClassSet { set: [], strs: [], may: false }
+    let first: bool = true
+    // 0 for a union, else the character that is doubled between operands.
+    let mode: u32 = 0
+    loop {
+        let c: u32 = peek(src, p.at)
+        if c == EOF { refuse("Unterminated character class", p.at)? }
+        if c == ']' { break }
+        spend(mut p, out.set.len() + out.strs.len())?
+        let next: u32 = peek(src, p.at + 1)
+        if mode != 0 {
+            if c != mode || next != mode { refuse("Invalid set operation in character class", p.at)? }
+            p.at += 2
+            if peek(src, p.at) == '&' && mode == '&' { refuse("Invalid character in character class", p.at)? }
+            if peek(src, p.at) == ']' { refuse("Invalid character in character class", p.at)? }
+            let b: Operand = class_operand(mut p, src, depth)?
+            combine(mut p, mut out, move b, if mode == '&' { SetOp.And } else { SetOp.Minus })
+            continue
+        }
+        let a: Operand = class_operand(mut p, src, depth)?
+        let d: u32 = peek(src, p.at)
+        let e: u32 = peek(src, p.at + 1)
+        if d == e && (d == '-' || d == '&') {
+            if !first { refuse("Invalid set operation in character class", p.at)? }
+            mode = d
+        } else if d == '-' {
+            if !a.is_char { refuse("Invalid character class", p.at)? }
+            p.at += 1
+            let b: Operand = class_operand(mut p, src, depth)?
+            if !b.is_char { refuse("Invalid character class", p.at)? }
+            if a.c > b.c { refuse("Range out of order in character class", p.at)? }
+            let range: ClassSet = ClassSet { set: [a.c, b.c + 1], strs: [], may: false }
+            if p.icase { fold_class(mut p, mut range) }
+            out.set = set_op(out.set, range.set, SetOp.Or)
+            first = false
+            continue
+        }
+        combine(mut p, mut out, move a, SetOp.Or)
+        first = false
+    }
+    p.at += 1
+    if not {
+        if out.may { refuse("Negated character class may contain strings", from)? }
+        out.set = complement(mut p, move out.set)
+        out.strs.clear()
+    }
+    out
+}
+
+priv fn combine(mut p: Tree, mut a: ClassSet, move o: Operand, op: SetOp) {
+    let b: ClassSet = move o.class
+    if o.is_char {
+        b.set = [o.c, o.c + 1]
+        if p.icase { fold_class(mut p, mut b) }
+    }
+    a.set = set_op(a.set, b.set, op)
+    if op == .Or {
+        a.may = a.may || b.may
+        for s in b.strs { a.strs.push(s.clone()) }
+        return
+    }
+    if op == .And { a.may = a.may && b.may }
+    if a.strs.is_empty() { return }
+    sort_strings(mut b.strs)
+    let keep: Vec<Vec<u32>> = []
+    for s in a.strs {
+        let lo: u64 = b.strs.view_of().partition_point { t => std.slice.cmp(t, s) == .Less }
+        let found: bool = lo < b.strs.len() && b.strs[lo].view_of().eq(s)
+        if found == (op == .And) { keep.push(s.clone()) }
+    }
+    a.strs = keep
+}

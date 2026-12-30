@@ -1,0 +1,57 @@
+namespace js
+
+/// Instantiate the heap of a built-in HTML Window, not a live realm.
+/// All references inside the bootstrap image are arena indices. Copy
+/// the backing stores, including the nested property tables, as owners.
+/// No host handles, clocks, scripts, jobs, RNG, GC worklists or heap
+/// serial are shared. The only caller supplies web.WindowSeed's offline
+/// template, which never executes client code.
+pub fn copy_window(mut heaps: Vec<Runtime>, source: Runtime) -> bool {
+    if source.host.io.waker.is_some() || !source.units.is_empty() || source.worlds
+        || !source.jobs.is_empty() || !source.frames.is_empty() || source.realms.len() != 1
+        || !source.peer_heaps.is_empty_linear() || !source.buffers.is_empty() { return false }
+    let h = web.Host.offline() ?? return false
+    h.bindings = source.host.bindings.clone()
+    let rt = uninitialized(move h)
+    rt.recursion_guard = source.recursion_guard
+    rt.native_limit = source.native_limit
+    rt.max_depth = source.max_depth
+    rt.module_loader = source.module_loader.clone()
+    rt.exotic_mod = source.exotic_mod
+    rt.mods = source.mods.clone()
+    rt.core_mods = source.core_mods
+    rt.mod_next = source.mod_next
+    rt.class_mod = source.class_mod
+    rt.wasm = source.wasm.bootstrap()
+    rt.promise_mod = source.promise_mod
+    rt.epoch = source.epoch
+    rt.consts = source.consts.clone()
+    rt.intrinsics = source.intrinsics.clone()
+    rt.realms = source.realms.clone()
+    rt.heap = source.heap.clone()
+    rt.bump = source.bump
+    rt.bump_end = source.bump_end
+    rt.free_lists = source.free_lists.clone()
+    rt.runs = source.runs.clone()
+    rt.max_run = source.max_run
+    rt.latin = source.latin.clone()
+    rt.wide = source.wide.clone()
+    rt.atoms = source.atoms.clone()
+    rt.atom_count = source.atom_count
+    rt.shapes = source.shapes.clone()
+    rt.tables = source.tables.clone()
+    rt.transitions = source.transitions.clone()
+    rt.transition_count = source.transition_count
+    rt.index_protos = source.index_protos
+    rt.quick = source.quick.clone()
+    rt.absent = source.absent
+    rt.debt = source.debt
+    rt.live_bytes = source.live_bytes
+    rt.metadata_bytes = source.metadata_bytes
+    rt.gc_due = source.gc_due
+    rt.roots = source.roots.clone()
+    rt.free_roots = source.free_roots.clone()
+    rt.symbol_registry = source.symbol_registry.clone()
+    heaps.push_linear(move rt)
+    true
+}

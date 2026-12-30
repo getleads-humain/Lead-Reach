@@ -1,0 +1,88 @@
+namespace web
+
+test "geometry: trailing forced breaks do not extend an inline client bounding box" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><pre><span id=a>label\n\n</span><span id=b>label</span></pre>")
+    assert run(mut rt, "a.getBoundingClientRect().height === b.getBoundingClientRect().height") == "true"
+    assert run(mut rt, "a.getClientRects().length > 1") == "true"
+}
+
+/// Width and height of what `sel` finds, with a tenth of a pixel.
+priv fn sizes(mut rt: js.Runtime, sel: str) -> str {
+    run(mut rt, "[...document.querySelectorAll('$sel')].map(e => { let r = e.getBoundingClientRect(); return [r.width, r.height].map(v => +v.toFixed(1)).join('x') }).join(' ')")
+}
+
+test "geometry: percentage columns don't widen a table inside flex containers and cells, only where it's laid out" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><style>body{margin:0}table{border-spacing:0}td{padding:0;height:10px}i{display:inline-block;width:20px}</style>
+        <div style="display:flex;width:200px"><table class=a><tr><td style="width:100%"><i></i></td><td><i></i></td></tr></table></div>
+        <div style="display:flex;width:100px"><div style="flex-grow:1;flex-shrink:0"><table class=b><tr><td style="width:100%"><i></i></td><td><i></i></td></tr></table></div></div>
+        <table class=c><tr><td><table class=d><tr><td style="width:100%"><i></i></td><td><i></i></td></tr></table></td></tr></table>
+        <div style="float:left"><table class=e><tr><td style="width:50%"><i></i></td><td><i style="width:60px"></i></td></tr></table></div>
+    """)
+    let widths = "['.a','.b','.c','.d','.e'].map(s => document.querySelector(s).offsetWidth).join()"
+    assert run(mut rt, widths) == "40,100,40,40,120"
+}
+
+test "geometry: a spanning cell over a column that nothing fills keeps its width" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>table{border-collapse:collapse}td{height:50px;border:10px solid;padding:0}col{width:50px}</style><table><col><col><col><td colspan=4></td></table>")
+    assert run(mut rt, "document.querySelector('td').offsetWidth") == "150"
+}
+
+test "geometry: empty cells with a height stand on their lower edge" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>body{margin:0;font:16px/20px Arial}</style><div id=t style='display:inline-table'><div style='display:table-cell;height:48px'></div></div>")
+    assert run(mut rt, "document.querySelector('#t').getBoundingClientRect().y") == "0"
+}
+
+test "geometry: limits of a replaced flex item's width hold after flexing, and shares of a placed height reach inside" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><style>.f{display:flex;width:300px;align-items:flex-start}.f>*{min-width:0}
+        .p{position:relative;width:90px;height:90px}.g{position:absolute;display:flex;width:100%;height:100%}.g div{height:100%;flex-basis:content}.g canvas{width:100%;height:100%}</style>
+        <div class=f><canvas width=300 height=30 style="max-width:100px"></canvas><div><p style="width:300px;margin:0">x</p></div></div>
+        <div class=p><div class=g><div><canvas width=10 height=10></canvas></div></div></div>
+    """)
+    assert sizes(mut rt, "canvas") == "100x10 90x90"
+}
+
+test "geometry: a grid container's first line isn't one" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>body{line-height:20px}.x::first-line{line-height:100px}</style><div class=x><div class=x style='display:grid'><div class=i>a</div></div></div>")
+    assert run(mut rt, "document.querySelector('.i').offsetHeight") == "20"
+}
+
+test "geometry: a first line's style stays off the text of a box standing in it" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>body{line-height:20px}.x::first-line{line-height:100px}</style><div class=x>\n  <div class=i style='display:inline-grid'>\n    Some text.\n  </div>\n</div>")
+    assert run(mut rt, "document.querySelector('.i').offsetHeight + ' ' + document.querySelector('.x').offsetHeight") == "20 100"
+}
+
+test "geometry: zoom scales a canvas" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><canvas width=30 height=10 style='zoom:2'></canvas><canvas width=30 height=10></canvas>")
+    // Its own box is told in its own pixels; what follows it on the line starts after sixty.
+    assert run(mut rt, "let c = document.querySelectorAll('canvas'); c[1].getBoundingClientRect().x - c[0].parentNode.getBoundingClientRect().x") == "60"
+}
+
+test "geometry: a first line with its own type comes, changes and goes between layouts" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>body{font:16px/20px Arial}.x::first-line{line-height:60px}</style><div id=a>some words</div><p id=b>others</p>")
+    assert run(mut rt, "a.offsetHeight") == "20"
+    assert run(mut rt, "a.className = 'x'; a.offsetHeight") == "60"
+    assert run(mut rt, "b.textContent = 'changed'; a.offsetHeight") == "60"
+    assert run(mut rt, "a.firstChild.data = 'one'; a.innerHTML += '<br>two'; a.offsetHeight") == "80"
+    assert run(mut rt, "a.className = ''; a.offsetHeight") == "40"
+    assert run(mut rt, "b.textContent = 'again'; a.offsetHeight") == "40"
+}

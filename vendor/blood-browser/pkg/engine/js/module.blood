@@ -1,0 +1,814 @@
+namespace js
+
+/// Set rt.module_loader = .Some(js.ModuleLoader { load: ... }) once per page.
+/// The hook receives an absolute URL and whether JSON was requested. Return
+/// None on refusal or fetch failure. The host owns network policy and decoding.
+/// Optional import-map resolver arguments: host, referrer URL, specifier.
+@derive(Copy)
+pub struct ModuleLoader {
+    pub load: fn(mut web.Host, str, bool) -> Option<str>
+    pub resolve: Option<fn(web.Host, str, str) -> Option<str>> = .None
+    /// Optional nonblocking import() fetch. Return a token (NIL for refusal)
+    /// and call finish_imports(token, final_url, ok) when its graph is ready.
+    pub request: Option<fn(mut web.Host, str, bool) -> u32> = .None
+}
+
+/// How many modules a runtime takes. Walks through their graph keep their own stack, so a chain can be as long as this.
+pub const MAX_MODULES: u64 = 8192
+
+priv const IMPORT_META: u32 = 96
+priv const IMPORT_CALL: u32 = 97
+
+@derive(Copy)
+priv struct ImportWait { promise: Root, json: bool, phase: u32, realm: u32 }
+
+priv struct ModuleMap {
+    waiting: Map<u32, Vec<ImportWait>> = Map.new()
+    entries: Vec<ModuleRecord> = []
+    ids: Map<str, u32> = Map.new()
+    referrers: Map<u32, u32> = Map.new()
+    by_unit: Map<u32, u32> = Map.new()
+    source_objects: Map<str, Value> = Map.new()
+    binary: Map<str, Vec<u8>> = Map.new()
+    sources: Map<str, str> = Map.new()
+    parsed: Map<str, js.ast.Program> = Map.new()
+    dispatcher: u32 = NIL
+}
+
+@derive(Copy, Eq)
+priv struct ExportSlot { target: u32, key: Key }
+
+priv struct ModuleRecord {
+    unit: u32
+    env: Value
+    deferred: Value = UNDEFINED
+    ns: Value
+    meta: Value
+    promise: Value
+    json: bool
+    deps: Vec<u32> = []
+    explicit: Map<u64, u32> = Map.new()
+    stars: Vec<u32> = []
+    exports: Map<u64, ExportSlot> = Map.new()
+    names: Vec<Key> = []
+    linked: bool = false
+    started: bool = false
+    visiting: bool = false
+    ancestor: u32 = NIL
+    cycle_root: u32 = NIL
+    pending: u32 = 0
+    failure: Value = EMPTY
+}
+
+/// Supply a prefetched dependency without needing a callback. The map is
+/// local to this Runtime; neither form of loading gives JS file authority.
+pub fn Runtime.add_module_source(mut rt: Runtime, url: str, move source: str) {
+    rt.charge(source.len() + url.len())
+    rt.modules.sources.insert(base.own(url), move source)
+}
+
+/// A page that already parsed the static dependencies while fetching can
+/// transfer them here, then call eval_program once on the root.
+pub fn Runtime.add_module_program(mut rt: Runtime, url: str, move program: js.ast.Program) {
+    if program.is_module { rt.modules.parsed.insert(base.own(url), move program) }
+}
+
+/// The entry source has already been fetched. Pass its final URL (the document
+/// base URL for inline scripts). Returns the evaluation promise; as with
+/// eval_script, the caller runs jobs. Parse and link errors throw synchronously.
+pub fn Runtime.run_module(mut rt: Runtime, source: str, url: str) -> Value fails { Throw } {
+    rt.poll()?
+    let id = load_graph(mut rt, url, false, .Some(source), false)?
+    evaluate_graph(mut rt, id)?
+}
+
+/// Parsed entry point for the HTML loader. Each inline script has a
+/// distinct identity even though several can share a base URL.
+pub fn Runtime.run_module_program(mut rt: Runtime, move tree: js.ast.Program, url: str, inline: bool) -> Value fails { Throw } {
+    if !tree.is_module { fail rt.type_error("Not a module") }
+    rt.add_module_program(if inline { "" } else { url }, move tree)
+    let id = load_graph(mut rt, url, false, .None, inline)?
+    evaluate_graph(mut rt, id)?
+}
+
+priv fn resolve_import(rt:Runtime, unit:u32, name:str) -> Option<str> {
+    if rt.units[unit].referrer is .Some(from) { return resolve_url(rt,from,name) }
+    resolve_url(rt,rt.units[unit].name,name)
+}
+
+priv fn resolve_url(rt: Runtime, from: str, name: str) -> Option<str> {
+    if rt.module_loader is .Some(hook) && hook.resolve is .Some(f) {
+        let .Some(s) = f(rt.host, from, name) else { return .None }
+        return .Some(base.own(s))
+    }
+    if !name.starts_with("/") && !name.starts_with("./") && !name.starts_with("../") {
+        let .Ok(u) = try std.url.parse(name) else { return .None }
+        return .Some(u.text.clone())
+    }
+    let .Ok(u) = try std.url.resolve(from, name) else { return .None }
+    .Some(u.text.clone())
+}
+
+priv fn module_source(mut rt: Runtime, url: str, json: bool) -> str fails { Throw } {
+    if rt.modules.sources.get_view(url) is .Some(src) { return base.own(src) }
+    if rt.module_loader is .Some(hook) {
+        let load = hook.load
+        if load(mut rt.host, url, json) is .Some(src) { return src.clone() }
+    }
+    fail rt.type_error("Failed to fetch dynamically imported module: $url")
+}
+
+priv fn parse_module(mut rt: Runtime, src: str, url: str, json: bool) -> u32 fails { Throw } {
+    let tree = js.parse.parse(if json { "" } else { src }, .Module, js.parse.Options {}) catch {
+        js.ast.SyntaxError { message, pos } => fail source_error(mut rt, message, src, url, pos)
+    }
+    record_module(mut rt, move tree, url, json, src)?
+}
+
+priv fn record_module(mut rt: Runtime, move tree: js.ast.Program, url: str, json: bool, src: str) -> u32 fails { Throw } {
+    let unit = rt.units.len().to_u32()
+    let program = move tree
+    program.funcs[0].is_async = program.has_top_await
+    let _ = link_unit(mut rt, move program, url)
+    let id = rt.modules.entries.len().to_u32()
+    let lexical = rt.realms[rt.realm].lexical
+    let env = rt.new_object_with(NULL, CLASS_ENV, 3)
+    rt.set_hidden(env, 0, lexical)
+    let ns = rt.new_object_with(NULL, CLASS_MODULE, 1)
+    rt.set_hidden(ns, 0, Value.raw(id.to_u64()))
+    rt.stop_extending(ns.ix())
+    let meta = rt.new_object_with(NULL, CLASS_OBJECT, 0)
+    let location = rt.str(url)
+    rt.define(meta, js.sym.URL, location)
+    let resolver = rt.new_native_with(rt.modules.dispatcher, 5, "resolve", 1, [Value.raw(unit.to_u64())])
+    let resolve = rt.key("resolve")
+    rt.define(meta, resolve, resolver)
+    let promise = rt.new_promise()
+    // Like each unit's literals, the module graph lives until realm teardown.
+    for obj in [env, ns, meta, promise] { rt.consts.push(obj) }
+    rt.modules.entries.push(ModuleRecord { unit, env, ns, meta, json, promise })
+    rt.modules.by_unit.insert(unit, id)
+    // Index explicit exports once. Linear scans on every namespace member
+    // are quadratic for the large export lists used by bundled libraries.
+    for i in 0..rt.units[unit].tree.exports.len() {
+        let e = rt.units[unit].tree.exports[i]
+        if e.name == NIL { rt.modules.entries[id].stars.push(e.module) }
+        else { rt.modules.entries[id].explicit.insert(rt.units[unit].keys[e.name].bits, i.to_u32()) }
+    }
+    if json {
+        js.json.validate(src) catch { js.json.Bad { at } => fail rt.syntax_error("Invalid JSON module at byte $at") }
+        let value = json_parse(mut rt, src, UNDEFINED)?
+        rt.define_flags(env, js.sym.DEFAULT, value, 0)
+    }
+    id
+}
+
+priv fn module_key(realm: u32, url: str, json: bool) -> str {
+    if json { "$realm:json:$url" } else { "$realm:js:$url" }
+}
+
+/// The record of one module, without its dependencies, and whether it was made just now.
+priv fn open_module(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> (u32, bool) fails { Throw } {
+    let key = module_key(rt.realm, url, json)
+    if !inline && rt.modules.ids.lookup(key) is .Some(id) {
+        let error = rt.modules.entries[id].failure
+        if !error.is_empty() { fail Throw { v: error } }
+        return (id, false)
+    }
+    if rt.modules.entries.len() >= MAX_MODULES { fail rt.range_error("Module graph limit") }
+    rt.poll()?
+    let address: view str = if inline { "" } else { url }
+    let id = if entry is .Some(src) { parse_module(mut rt, src, url, json)? }
+        else if !json && rt.modules.parsed.contains(address) {
+            match move rt.modules.parsed.remove(address) {
+                .Some(tree) => {
+                    let reusable = !inline && eligible(rt.host, tree.text().len()) && !url.starts_with("data:")
+                    let result = record_module(mut rt, move tree, url, false, "")?
+                    if reusable { rt.units[rt.modules.entries[result].unit].reusable = true }
+                    result
+                }
+                .None => fail rt.type_error("Missing module")
+            }
+        } else {
+            let text = module_source(mut rt, url, json)?
+            parse_module(mut rt, text, url, json)?
+        }
+    if !inline { rt.modules.ids.insert(move key, id) }
+    (id, true)
+}
+
+// Publish a record before descending. Cyclic edges then name exactly the
+// same environment, even before a single declaration has executed.
+priv fn fetch_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> u32 fails { Throw } {
+    let (root, made) = open_module(mut rt, url, json, entry, inline)?
+    if !made { return root }
+    // The importers from the root down to the module at hand. Each takes a dependency only once that is complete, so
+    // `deps` says how far it is, and load_graph sees by it which ones failed.
+    let path: Vec<u32> = [root]
+    while !path.is_empty() {
+        let id = path[path.len() - 1]
+        let unit = rt.modules.entries[id].unit
+        let i = rt.modules.entries[id].deps.len()
+        if i == rt.units[unit].tree.requests.len() {
+            path.truncate(path.len() - 1)
+            if !path.is_empty() { rt.modules.entries[path[path.len() - 1]].deps.push(id) }
+            continue
+        }
+        let req = rt.units[unit].tree.requests[i]
+        let name = rt.to_utf8(rt.units[unit].names[req.specifier])
+        if req.phase == js.ast.F_SOURCE {
+            let .Some(source) = rt.modules.source_objects.lookup(name) else { fail rt.syntax_error("Source unavailable for JavaScript module") }
+            let cache = "${rt.realm}:source:$name"
+            let dep = if rt.modules.ids.lookup(cache) is .Some(old) { old } else {
+                let fresh = parse_module(mut rt, "", name, false)?
+                rt.modules.ids.insert(move cache, fresh)
+                rt.modules.entries[fresh].ns = source
+                fresh
+            }
+            rt.modules.entries[id].deps.push(dep)
+            continue
+        }
+        let .Some(child) = resolve_import(rt, unit, name) else { fail rt.type_error("Cannot resolve $name") }
+        let attrs = rt.units[unit].tree.list(req.attributes)
+        if attrs.len() == 2 && rt.units[unit].tree.str(attrs[0]).eq("type") {
+            let kind = rt.units[unit].tree.str(attrs[1])
+            if kind.eq("text") || kind.eq("bytes") {
+                let binary = kind.eq("bytes")
+                let dep = data_module(mut rt, child, binary)?
+                rt.modules.entries[id].deps.push(dep)
+                continue
+            }
+        }
+        let as_json = !attrs.is_empty()
+        if as_json && (attrs.len() != 2 || !rt.units[unit].tree.str(attrs[0]).eq("type") || !rt.units[unit].tree.str(attrs[1]).eq("json")) {
+            fail rt.syntax_error("Unsupported import attributes")
+        }
+        let (dep, fresh) = open_module(mut rt, child, as_json, .None, false)?
+        if fresh { path.push(dep) } else { rt.modules.entries[id].deps.push(dep) }
+    }
+    root
+}
+
+priv fn load_graph(mut rt: Runtime, url: str, json: bool, entry: Option<view str>, inline: bool) -> u32 fails { Throw } {
+    if rt.modules.dispatcher == NIL {
+        let m = rt.add_mod(NativeMod { f: module_dispatch })
+        rt.modules.dispatcher = m
+    }
+    let first = rt.modules.entries.len()
+    let id = fetch_graph(mut rt, url, json, entry, inline) catch {
+        Throw { v } => {
+            // Only incomplete records failed to fetch. A valid dependency
+            // of a broken importer can still be imported independently.
+            let keep = false
+            for i in first..rt.modules.entries.len() {
+                let unit = rt.modules.entries[i].unit
+                if rt.modules.entries[i].deps.len() != rt.units[unit].tree.requests.len() {
+                    rt.modules.entries[i].failure = v
+                    keep = true
+                }
+            }
+            if keep { rt.consts.push(v) }
+            fail Throw { v }
+        }
+    }
+    if rt.modules.entries[id].linked { return id }
+    let order = link_order(rt, id)?
+    for i in order {
+        make_namespace(mut rt, i)?
+    }
+    // A previous attempt can have prepared a cycle but failed to resolve
+    // one import. Do not publish any of it for evaluation until all link.
+    for i in order {
+        instantiate(mut rt, i) catch {
+            Throw { v } => {
+                rt.modules.entries[i].failure = v
+                rt.consts.push(v)
+                fail Throw { v }
+            }
+        }
+    }
+    for i in order { rt.modules.entries[i].linked = true }
+    id
+}
+
+priv struct LinkFrame { id: u32, next: u64 = 0 }
+
+priv fn start_link(rt: Runtime, id: u32, mut seen: Set<u32>, mut path: Vec<LinkFrame>) fails { Throw } {
+    if rt.modules.entries[id].linked || !seen.insert(id) { return }
+    let failure = rt.modules.entries[id].failure
+    if !failure.is_empty() { fail Throw { v: failure } }
+    path.push(LinkFrame { id })
+}
+
+/// The modules to link, each after those it imports.
+priv fn link_order(rt: Runtime, root: u32) -> Vec<u32> fails { Throw } {
+    let order: Vec<u32> = []
+    let seen: Set<u32> = []
+    // Keep only the active path, not a pending entry for every shared import.
+    let path: Vec<LinkFrame> = []
+    start_link(rt, root, mut seen, mut path)?
+    while !path.is_empty() {
+        let top = path.len() - 1
+        let id = path[top].id
+        let i = path[top].next
+        if i == rt.modules.entries[id].deps.len() {
+            order.push(id)
+            path.truncate(top)
+        } else {
+            path[top].next += 1
+            start_link(rt, rt.modules.entries[id].deps[i], mut seen, mut path)?
+        }
+    }
+    order
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ResolvePair { id: u32, name: u64 }
+
+// NIL target means ambiguous. Key zero means the namespace itself and
+// cannot collide with an interned key, even the empty string or index 0.
+priv fn resolve_export(rt: Runtime, id: u32, key: Key, mut seen: Set<ResolvePair>, depth: u32) -> Option<ExportSlot> {
+    if depth > 256 || !seen.insert(ResolvePair { id, name: key.bits }) { return .None }
+    let rec: view ModuleRecord = rt.modules.entries[id]
+    if rec.json {
+        if key == js.sym.DEFAULT { return .Some(ExportSlot { target: id, key }) }
+        return .None
+    }
+    let u = rec.unit
+    if rec.explicit.lookup(key.bits) is .Some(i) {
+        let e = rt.units[u].tree.exports[i]
+        if e.module == NIL {
+            let name = rt.units[u].tree.bindings[e.binding].name
+            return .Some(ExportSlot { target: id, key: rt.units[u].keys[name] })
+        }
+        let target = rec.deps[e.module]
+        if e.whole {
+            let deferred = rt.units[u].tree.requests[e.module].phase == js.ast.F_DEFER
+            return .Some(ExportSlot { target, key: Key { bits: if deferred { 1 } else { 0 } } })
+        }
+        return resolve_export(rt, target, rt.units[u].keys[e.import_name], mut seen, depth + 1)
+    }
+    if key == js.sym.DEFAULT { return .None }
+    let result: Option<ExportSlot> = .None
+    for star in rec.stars {
+        let target = rec.deps[star]
+        if resolve_export(rt, target, key, mut seen, depth + 1) is .Some(slot) {
+            if result is .Some(prev) && prev != slot { return .Some(ExportSlot { target: NIL, key }) }
+            result = .Some(slot)
+        }
+    }
+    result
+}
+
+priv fn collect_exports(rt: Runtime, id: u32, mut seen: Set<u32>, mut names: Set<u64>, depth: u32) {
+    if depth > 256 || !seen.insert(id) { return }
+    let u = rt.modules.entries[id].unit
+    if depth == 0 && rt.modules.entries[id].json { let _ = names.insert(js.sym.DEFAULT.bits) }
+    for e in rt.units[u].tree.exports {
+        if e.name == NIL {
+            collect_exports(rt, rt.modules.entries[id].deps[e.module], mut seen, mut names, depth + 1)
+        } else {
+            let k = rt.units[u].keys[e.name]
+            if depth == 0 || k != js.sym.DEFAULT { let _ = names.insert(k.bits) }
+        }
+    }
+}
+
+/// The scope and name behind the getter of an imported name; 0 for anything else.
+priv fn import_source(rt: Runtime, pair: Value) -> (u32, Key) {
+    let none: (u32, Key) = (0, Key { bits: 0 })
+    let f = Value { bits: rt.heap[pair.ix() + 1] }
+    if rt.class_of(f) != CLASS_NATIVE || (rt.heap[f.ix() + 2] & 0xFFF_FFFF).to_u32() != rt.modules.dispatcher { return none }
+    let ns = rt.hidden(f, 2)
+    if rt.class_of(ns) != CLASS_MODULE { return none }
+    let id = rt.hidden(ns, 0).ix()
+    if rt.modules.entries[id].deferred == ns { return none }
+    let .Some(slot) = rt.modules.entries[id].exports.lookup(rt.hidden(f, 3).bits) else { return none }
+    if slot.target == NIL || slot.key.bits < 2 { return none }
+    (rt.modules.entries[slot.target].env.ix(), slot.key)
+}
+
+priv fn make_namespace(mut rt: Runtime, id: u32) fails { Throw } {
+    let seen: Set<u32> = []
+    let names: Set<u64> = []
+    collect_exports(rt, id, mut seen, mut names, 0)
+    let keys: Vec<Key> = []
+    for bits in names.items_view() {
+        if keys.len() % 256 == 0 { rt.poll()? }
+        let key = Key { bits }
+        let path: Set<ResolvePair> = []
+        if resolve_export(rt, id, key, mut path, 0) is .Some(slot) && slot.target != NIL {
+            rt.modules.entries[id].exports.insert(bits, slot)
+            keys.push(key)
+        }
+    }
+    keys.sort_by { a, b =>
+        let x = rt.key_value(a)
+        let y = rt.key_value(b)
+        rt.str_cmp(x, y)
+    }
+    rt.charge(keys.len() * 48)
+    rt.modules.entries[id].names = move keys
+}
+
+priv fn module_get(mut rt: Runtime, o: u32, key: Key) -> Option<Desc> fails { Throw } {
+    let id = rt.hidden(Value.object(o), 0).ix()
+    if rt.modules.entries[id].deferred == Value.object(o) {
+        if key == js.sym.AT_TO_STRING_TAG { return .Some(Desc.data(rt.str("Deferred Module"), 0)) }
+        if key.is_symbol() || key == js.sym.THEN { return .None }
+        demand_namespace(mut rt, o)?
+    } else if key == js.sym.AT_TO_STRING_TAG { return .Some(Desc.data(rt.str("Module"), 0)) }
+    let .Some(slot) = rt.modules.entries[id].exports.lookup(key.bits) else { return .None }
+    let value = if slot.key.bits == 0 { rt.modules.entries[slot.target].ns }
+        else if slot.key.bits == 1 { deferred_namespace(mut rt, slot.target) }
+        else { rt.get(rt.modules.entries[slot.target].env, slot.key)? }
+    if value.is_empty() { fail rt.reference_error("Uninitialized module binding") }
+    .Some(Desc.data(value, ENUMERABLE | WRITABLE))
+}
+
+priv fn module_has(mut rt: Runtime, o: u32, key: Key) -> bool fails { Throw } {
+    if !key.is_symbol() && key != js.sym.THEN { demand_namespace(mut rt, o)? }
+    let id = rt.hidden(Value.object(o), 0).ix()
+    if key == js.sym.THEN && rt.modules.entries[id].deferred == Value.object(o) { return false }
+    key == js.sym.AT_TO_STRING_TAG || rt.modules.entries[id].exports.contains(key.bits)
+}
+
+priv fn instantiate(mut rt: Runtime, id: u32) fails { Throw } {
+    let u = rt.modules.entries[id].unit
+    let env = rt.modules.entries[id].env
+    let scope = rt.units[u].tree.scopes[0]
+    for i in 0..rt.units[u].tree.list(scope.bindings).len() {
+        let ix = rt.units[u].tree.list(scope.bindings)[i]
+        let bind = rt.units[u].tree.bindings[ix]
+        if bind.kind is .Import { continue }
+        let key = rt.units[u].keys[bind.name]
+        let value = if bind.kind is .Var | .Function { UNDEFINED } else { EMPTY }
+        rt.define_flags(env, key, value, if bind.kind is .Const { CONFIGURABLE } else { HIDDEN })
+    }
+    for i in 0..rt.units[u].tree.list(scope.hoisted).len() {
+        let ix = rt.units[u].tree.list(scope.hoisted)[i]
+        let node = rt.units[u].tree.nodes[ix]
+        let name = rt.units[u].tree.refs[node.b].name
+        let key = rt.units[u].keys[name]
+        let f = closure(mut rt, rt.units[u].first + node.a, env)
+        if rt.units[u].tree.funcs[node.a].name == NIL { rt.set_hidden(f, 4, Value { bits: js.sym.DEFAULT.bits }) }
+        rt.define_flags(env, key, f, HIDDEN)
+    }
+    for i in 0..rt.units[u].tree.exports.len() {
+        let e = rt.units[u].tree.exports[i]
+        if e.module != NIL && !e.whole && !rt.modules.entries[id].exports.contains(rt.units[u].keys[e.name].bits) {
+            fail rt.syntax_error("Unresolved re-export")
+        }
+    }
+    for i in 0..rt.units[u].tree.imports.len() {
+        let imp = rt.units[u].tree.imports[i]
+        let dep = rt.modules.entries[id].deps[imp.module]
+        let local = rt.units[u].keys[rt.units[u].tree.bindings[imp.binding].name]
+        let ns = if rt.units[u].tree.requests[imp.module].phase == js.ast.F_DEFER { deferred_namespace(mut rt, dep) } else { rt.modules.entries[dep].ns }
+        if imp.whole { rt.define_flags(env, local, ns, 0); continue }
+        let key = rt.units[u].keys[imp.name]
+        if !rt.modules.entries[dep].exports.contains(key.bits) {
+            let text = rt.key_text(key)
+            let from = std.text.from_utf8_lossy(rt.units[u].tree.str(rt.units[u].tree.requests[imp.module].specifier))
+            fail rt.syntax_error("The requested module '$from' does not provide an export named '$text'")
+        }
+        let getter = rt.new_native_with(rt.modules.dispatcher, 0, "", 0, [ns, Value { bits: key.bits }])
+        let _ = rt.ordinary_define(env.ix(), local, Desc.accessor(getter, UNDEFINED, 0))
+    }
+}
+
+priv fn module_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    let f = rt.callee(a)
+    let obj = rt.hidden(f, 2)
+    rt.ret = UNDEFINED
+    if id == 0 {
+        let key = Key { bits: rt.hidden(f, 3).bits }
+        let result = rt.get(obj, key) catch { Throw { v } => { return rt.threw(v) } }
+        rt.ret = result
+    } else if id == 1 || id == 2 {
+        let module = obj.ix()
+        let p = rt.modules.entries[module].promise
+        if id == 2 { rt.reject(p, rt.arg(a, 0)) }
+        else if rt.hidden(p, 0).bits == 0 {
+            rt.modules.entries[module].pending -= 1
+            if rt.modules.entries[module].pending == 0 { execute_module(mut rt, module) }
+        }
+        rt.ret = UNDEFINED
+    } else if id == 3 {
+        let url = rt.to_utf8(rt.hidden(f, 3))
+        let json = rt.hidden(f, 4) == TRUE
+        let phase = rt.hidden(f, 5).ix()
+        import_job(mut rt, obj, url, json, phase) catch { Throw { v } => rt.reject(obj, v) }
+        rt.ret = UNDEFINED
+    } else if id == 6 {
+        let left = rt.hidden(f, 4).bits - 1
+        rt.set_hidden(f, 4, Value.raw(left))
+        if left == 0 { rt.resolve(obj, rt.hidden(f, 3)) }
+        rt.ret = UNDEFINED
+    } else if id == 7 {
+        rt.reject(obj, rt.arg(a, 0))
+        rt.ret = UNDEFINED
+    } else if id == 5 {
+        let arg = rt.arg(a, 0)
+        let name = rt.to_text(arg) catch { Throw { v } => { return rt.threw(v) } }
+        let .Some(url) = resolve_import(rt, obj.ix(), name) else {
+            let error = rt.type_error("Cannot resolve $name")
+            return rt.threw(error.v)
+        }
+        let result = rt.str(url)
+        rt.ret = result
+    } else { rt.ret = obj }
+    true
+}
+
+priv fn execute_module(mut rt: Runtime, id: u32) {
+    let p = rt.modules.entries[id].promise
+    let unit = rt.modules.entries[id].unit
+    if !rt.modules.entries[id].json {
+        let f = closure(mut rt, rt.units[unit].first, rt.modules.entries[id].env)
+        let result = rt.call_open(f, UNDEFINED, []) catch {
+            Throw { v } => { rt.reject(p, v); return }
+        }
+        if rt.units[unit].tree.has_top_await {
+            react(mut rt, result, UNDEFINED, UNDEFINED, p)
+            return
+        }
+    }
+    rt.resolve(p, UNDEFINED)
+}
+
+// One evaluation per record. The DFS stack identifies strongly connected
+// components. Back edges never block, but a later import of any member
+// waits on the component root (including its recorded evaluation error).
+priv fn evaluate_graph(mut rt: Runtime, id: u32) -> Value fails { Throw } {
+    visit_modules(mut rt, id)?
+    let root = rt.modules.entries[id].cycle_root
+    let p = rt.modules.entries[if root == NIL { id } else { root }].promise
+    if rt.terminated && rt.hidden(p, 0).bits == 2 {
+        fail Throw { v: rt.hidden(p, 1) }
+    }
+    rt.poll()?
+    p
+}
+
+/// A module whose dependencies are being evaluated, and how many of them are through.
+priv struct Visit { id: u32, index: u32, deps: Vec<u32>, next: u64 = 0 }
+
+priv fn start_visit(mut rt: Runtime, id: u32, mut stack: Vec<u32>) -> Visit fails { Throw } {
+    rt.poll()?
+    rt.modules.entries[id].started = true
+    rt.modules.entries[id].visiting = true
+    let index = stack.len().to_u32()
+    rt.modules.entries[id].ancestor = index
+    stack.push(id)
+    let deps: Vec<u32> = []
+    let seen: Set<u32> = []
+    let unit = rt.modules.entries[id].unit
+    for i in 0..rt.modules.entries[id].deps.len() {
+        let dep = rt.modules.entries[id].deps[i]
+        if rt.units[unit].tree.requests[i].phase == js.ast.F_DEFER {
+            async_deps(rt, dep, mut deps, mut seen)
+        } else { deps.push(dep) }
+    }
+    Visit { id, index, deps }
+}
+
+priv fn visit_modules(mut rt: Runtime, first: u32) fails { Throw } {
+    if rt.modules.entries[first].started { return }
+    let stack: Vec<u32> = []
+    let path: Vec<Visit> = []
+    path.push(start_visit(mut rt, first, mut stack)?)
+    while !path.is_empty() {
+        let top = path.len() - 1
+        let id = path[top].id
+        let p = rt.modules.entries[id].promise
+        if path[top].next < path[top].deps.len() {
+            let dep = path[top].deps[path[top].next]
+            if !rt.modules.entries[dep].started {
+                // Once it is through, this one goes on with what became of it.
+                path.push(start_visit(mut rt, dep, mut stack)?)
+                continue
+            }
+            path[top].next += 1
+            let root = rt.modules.entries[dep].cycle_root
+            if root == NIL {
+                let ancestor = std.num.min(rt.modules.entries[id].ancestor, rt.modules.entries[dep].ancestor)
+                rt.modules.entries[id].ancestor = ancestor
+                if rt.modules.entries[dep].visiting { continue }
+            }
+            let q = rt.modules.entries[if root == NIL { dep } else { root }].promise
+            let state = rt.hidden(q, 0).bits
+            if state == 2 {
+                let reason = rt.hidden(q, 1)
+                let handled = rt.new_native_with(rt.modules.dispatcher, 4, "", 1, [UNDEFINED])
+                let _ = rt.then(q, UNDEFINED, handled)
+                rt.reject(p, reason)
+                path[top].next = path[top].deps.len()
+            } else if state == 0 {
+                rt.modules.entries[id].pending += 1
+                let key = Value.raw(id.to_u64())
+                let yes = rt.new_native_with(rt.modules.dispatcher, 1, "", 0, [key])
+                let no = rt.new_native_with(rt.modules.dispatcher, 2, "", 1, [key])
+                let _ = rt.then(q, yes, no)
+            }
+            continue
+        }
+        let index = path[top].index
+        path.truncate(top)
+        if rt.modules.entries[id].pending == 0 && rt.hidden(p, 0).bits == 0 { execute_module(mut rt, id) }
+        rt.modules.entries[id].visiting = false
+        if rt.modules.entries[id].ancestor == index {
+            for i in index.to_u64()..stack.len() {
+                rt.modules.entries[stack[i]].cycle_root = id
+            }
+            stack.truncate(index.to_u64())
+        }
+    }
+}
+
+priv fn dynamic_import(mut rt: Runtime, unit: u32, x: Value, options: Value, phase: u32) -> Value {
+    let p = rt.new_promise()
+    rt.no_gc += 1
+    defer { rt.no_gc -= 1 }
+    schedule_import(mut rt, unit, x, options, phase, p) catch { Throw { v } => rt.reject(p, v) }
+    p
+}
+
+priv fn schedule_import(mut rt: Runtime, unit: u32, x: Value, options: Value, phase: u32, p: Value) fails { Throw } {
+    let name = rt.to_text(x)?
+    let json = false
+    let data: u32 = 0
+    if !options.is_undefined() {
+        if !options.is_object() { fail rt.type_error("Invalid import options") }
+        let attrs = rt.get_str(options, "with")?
+        if !attrs.is_undefined() {
+            if !attrs.is_object() { fail rt.type_error("Invalid import attributes") }
+            let valid = true
+            for key in rt.own_keys(attrs.ix())? {
+                if key.is_symbol() { continue }
+                if rt.get_own(attrs.ix(), key)? is .Some(d) && d.flags & ENUMERABLE != 0 {
+                    let v = rt.get(attrs, key)?
+                    if !v.is_string() { fail rt.type_error("Expected string import attribute") }
+                    if key == js.sym.TYPE && rt.to_utf8(v) == "json" { json = true }
+                    else if key == js.sym.TYPE && rt.to_utf8(v) == "text" { data = 1 }
+                    else if key == js.sym.TYPE && rt.to_utf8(v) == "bytes" { data = 2 }
+                    else { valid = false }
+                }
+            }
+            if !valid { fail rt.type_error("Unsupported import attribute") }
+        }
+    }
+    if phase == js.ast.F_SOURCE.to_u32() {
+        let .Some(source) = rt.modules.source_objects.lookup(name) else { fail rt.syntax_error("Source unavailable for JavaScript module") }
+        rt.resolve(p, source)
+        return
+    }
+    let referrer = rt.modules.referrers.get(unit) ?? unit
+    let .Some(url) = resolve_import(rt, referrer, name) else { fail rt.type_error("Failed to resolve module specifier '$name'") }
+    if rt.modules.dispatcher == NIL {
+        let m = rt.add_mod(NativeMod { f: module_dispatch })
+        rt.modules.dispatcher = m
+    }
+    let address = rt.str(url)
+    let job = rt.new_native_with(rt.modules.dispatcher, 3, "", 0, [p, address, Value.bool(json), Value.raw((phase | data).to_u64())])
+    rt.enqueue(job)
+}
+
+priv fn import_job(mut rt: Runtime, p: Value, url: str, json: bool, phase: u32) fails { Throw } {
+    if !rt.modules.ids.contains(module_key(rt.realm, url, json)) && rt.module_loader is .Some(hook) && hook.request is .Some(request) {
+        let token = request(mut rt.host, url, json)
+        if token == NIL { fail rt.type_error("Failed to fetch dynamically imported module: $url") }
+        let promise = rt.root(p)
+        rt.modules.waiting.push_entry(token, ImportWait { promise, json, phase, realm: rt.realm })
+        return
+    }
+    fulfill_import(mut rt, p, url, json, phase)?
+}
+
+pub fn Runtime.finish_imports(mut rt: Runtime, token: u32, url: str, ok: bool) {
+    let .Some(requests) = rt.modules.waiting.remove(token) else { return }
+    for item in requests {
+        let previous_realm = rt.realm
+        rt.realm = item.realm
+        defer { rt.realm = previous_realm }
+        let p = rt.rooted(item.promise)
+        if ok {
+            fulfill_import(mut rt, p, url, item.json, item.phase) catch { Throw { v } => rt.reject(p, v) }
+        } else {
+            let e = rt.type_error("Failed to fetch dynamically imported module: $url")
+            rt.reject(p, e.v)
+        }
+        rt.unroot(item.promise)
+    }
+}
+
+priv fn fulfill_import(mut rt: Runtime, p: Value, url: str, json: bool, phase: u32) fails { Throw } {
+    let id = if phase & 3 != 0 { data_module(mut rt, url, phase & 3 == 2)? } else { load_graph(mut rt, url, json, .None, false)? }
+    if phase & js.ast.F_DEFER.to_u32() != 0 {
+        let ns = deferred_namespace(mut rt, id)
+        let deps: Vec<u32> = []
+        let seen: Set<u32> = []
+        async_deps(rt, id, mut deps, mut seen)
+        if deps.is_empty() { rt.resolve(p, ns); return }
+        let ok = rt.new_native_with(rt.modules.dispatcher, 6, "", 0, [p, ns, Value.raw(deps.len())])
+        let err = rt.new_native_with(rt.modules.dispatcher, 7, "", 1, [p])
+        for dep in deps {
+            let evaluation = evaluate_graph(mut rt, dep)?
+            let _ = rt.then(evaluation, ok, err)
+        }
+        return
+    }
+    let evaluation = evaluate_graph(mut rt, id)?
+    let ns = rt.modules.entries[id].ns
+    let provide_ns = rt.new_native_with(rt.modules.dispatcher, 4, "", 0, [ns])
+    react(mut rt, evaluation, provide_ns, UNDEFINED, p)
+}
+
+/// Supply the original bytes for type: "bytes". Text remains keyed separately.
+pub fn Runtime.add_module_bytes(mut rt: Runtime, url: str, move data: Vec<u8>) {
+    rt.charge(data.len() + url.len())
+    rt.modules.binary.insert(base.own(url), move data)
+}
+
+priv fn data_module(mut rt: Runtime, url: str, binary: bool) -> u32 fails { Throw } {
+    let key = if binary { "${rt.realm}:bytes:$url" } else { "${rt.realm}:text:$url" }
+    if rt.modules.ids.lookup(key) is .Some(id) { return id }
+    if rt.modules.entries.len() >= MAX_MODULES { fail rt.range_error("Module graph limit") }
+    let value = if binary {
+        let .Some(data) = rt.modules.binary.get_cloned(url) else { fail rt.type_error("Missing binary module") }
+        let array = rt.bytes_object(move data, true)?
+        rt.set_hidden(rt.hidden(array, 0), 3, TRUE)
+        array
+    } else {
+        let text = module_source(mut rt, url, false)?
+        rt.str(text)
+    }
+    let id = parse_module(mut rt, "", url, false)?
+    rt.modules.entries[id].json = true
+    let env = rt.modules.entries[id].env
+    rt.define_flags(env, js.sym.DEFAULT, value, 0)
+    make_namespace(mut rt, id)?
+    rt.modules.entries[id].linked = true
+    rt.modules.ids.insert(move key, id)
+    id
+}
+
+priv fn deferred_namespace(mut rt: Runtime, id: u32) -> Value {
+    if rt.modules.entries[id].deferred.is_undefined() {
+        let ns = rt.new_object_with(NULL, CLASS_MODULE, 1)
+        rt.set_hidden(ns, 0, Value.raw(id.to_u64()))
+        rt.stop_extending(ns.ix())
+        rt.consts.push(ns)
+        rt.modules.entries[id].deferred = ns
+    }
+    rt.modules.entries[id].deferred
+}
+
+// Flatten only paths through synchronous modules. A TLA node evaluates
+// its own dependencies in the ordinary DFS, preserving source order.
+priv fn async_deps(rt: Runtime, root: u32, mut out: Vec<u32>, mut seen: Set<u32>) {
+    let todo: Vec<u32> = [root]
+    while !todo.is_empty() {
+        let id = todo.pop() ?? root
+        if !seen.insert(id) { continue }
+        let unit = rt.modules.entries[id].unit
+        if rt.units[unit].tree.has_top_await { out.push(id); continue }
+        let i = rt.modules.entries[id].deps.len()
+        while i > 0 {
+            i -= 1
+            todo.push(rt.modules.entries[id].deps[i])
+        }
+    }
+}
+
+priv fn ready_sync(rt: Runtime, root: u32) -> bool {
+    let seen: Set<u32> = []
+    let todo: Vec<u32> = [root]
+    while !todo.is_empty() {
+        let id = todo.pop() ?? root
+        if !seen.insert(id) { continue }
+        let rec: view ModuleRecord = rt.modules.entries[id]
+        if rec.started {
+            if rt.hidden(rec.promise, 0).bits == 0 { return false }
+            continue
+        }
+        if rt.units[rec.unit].tree.has_top_await { return false }
+        for child in rec.deps { todo.push(child) }
+    }
+    true
+}
+
+priv fn demand_namespace(mut rt: Runtime, o: u32) fails { Throw } {
+    let id = rt.hidden(Value.object(o), 0).ix()
+    if rt.modules.entries[id].deferred != Value.object(o) { return }
+    if !ready_sync(rt, id) { fail rt.type_error("Module is not ready for synchronous evaluation") }
+    let p = evaluate_graph(mut rt, id)?
+    if rt.hidden(p, 0).bits == 2 { fail Throw { v: rt.hidden(p, 1) } }
+}
+
+/// Host-provided source objects, distinct from executable source text.
+pub fn Runtime.add_module_object(mut rt: Runtime, specifier: str, source: Value) {
+    rt.consts.push(source)
+    rt.modules.source_objects.insert(base.own(specifier), source)
+}

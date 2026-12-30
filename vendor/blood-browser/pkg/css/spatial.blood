@@ -1,0 +1,48 @@
+/// Spatial transforms are column-major as in matrix3d(). Keep depth until
+/// the whole transform list has been multiplied, then project its z=0 plane.
+namespace css
+
+pub const UNIT_3D: [f32;16] = [
+    1.0,0.0,0.0,0.0,
+    0.0,1.0,0.0,0.0,
+    0.0,0.0,1.0,0.0,
+    0.0,0.0,0.0,1.0
+]
+
+pub fn mul_3d(a:[f32;16], b:[f32;16]) -> [f32;16] {
+    let c = UNIT_3D
+    for j in [0u32,4,8,12] {
+        for i in 0..4u32 {
+            c[j+i] = a[i]*b[j]+a[4+i]*b[j+1]+a[8+i]*b[j+2]+a[12+i]*b[j+3]
+        }
+    }
+    c
+}
+
+pub fn spatial(ops:[TransformOp]) -> bool {
+    for op in ops { if op is .Matrix3d(_) { return true } }
+    false
+}
+
+pub fn spatial_matrix(st:Styles,ops:[TransformOp],w:f32,h:f32) -> [f32;16] {
+    let m = UNIT_3D
+    for op in ops {
+        if op is .Matrix3d(v) { m = mul_3d(m,v) }
+        else {
+            let a = affine_step(st,op,w,h)
+            m = mul_3d(m,[a.a,a.b,0.0,0.0,a.c,a.d,0.0,0.0,0.0,0.0,1.0,0.0,a.e,a.f,0.0,1.0])
+        }
+    }
+    m
+}
+
+/// Nothing leaves the plane: `matrix()` says all of it.
+pub fn in_plane(m:[f32;16]) -> bool {
+    m[2] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0 && m[8] == 0.0 && m[9] == 0.0 && m[10] == 1.0 && m[11] == 0.0 && m[14] == 0.0 && m[15] == 1.0
+}
+
+/// Affine projection for consumers which cannot represent the homogeneous divide.
+pub fn flat_matrix(m:[f32;16]) -> base.Affine {
+    let k = if m[15] > 0.0 { 1.0f32/m[15] } else { 0.0 }
+    base.Affine { a:m[0]*k,b:m[1]*k,c:m[4]*k,d:m[5]*k,e:m[12]*k,f:m[13]*k }
+}

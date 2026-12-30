@@ -1,0 +1,17 @@
+namespace app
+
+test "inspector shows handshake fields without treating the request target as a header" {
+    let raw = "GET /ws?s=a:b HTTP/1.1\r\nConnection: Upgrade\r\nHost: localhost:8000\r\nSec-WebSocket-Protocol: x\r\n\r\n"
+    let got = ws_fields(raw)
+    assert got.contains("\"Connection\":\"Upgrade\"")
+    assert got.contains("localhost:8000") && !got.contains("GET")
+}
+
+test "replaying a header override after redirect cannot restore dropped upload headers" {
+    let old = net.Request {url:"https://a.test/p",method:"POST",body:[1]}
+    let next = net.Request {url:"https://a.test/get"}
+    redirect_upload(mut next,old,302)
+    next.headers = [net.Header {name:"Content-Type",value:"text/plain"},net.Header {name:"X-Keep",value:"yes"}]
+    strip_redirect_fields(mut next)
+    assert next.headers.len() == 1 && next.headers[0].name == "X-Keep"
+}

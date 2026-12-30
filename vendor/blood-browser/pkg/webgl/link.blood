@@ -1,0 +1,160 @@
+namespace webgl
+
+priv struct Shader {
+    vertex: bool = false
+    source: str = ""
+    log: str = ""
+    compiled: bool = false
+    stage: Stage = Stage { vertex:false }
+}
+
+priv fn compile_shader(mut s: Shader) {
+    match try compile(s.source,s.vertex) {
+        .Ok(v) => { s.stage = move v; s.log = ""; s.compiled = true }
+        .Err(e) => { s.log = e.log.clone(); s.compiled = false }
+    }
+}
+
+priv struct Entry {
+    array: bool = false
+    flat: bool = false
+    block: i32 = -1
+    offset: i32 = -1
+    stride: i32 = -1
+    name: str
+    kind: u32
+    n: u32
+    count: u32
+    loc: u32
+    vs: u32 = 0
+    fs: u32 = 0
+}
+priv struct Program {
+    vs: u32 = 0
+    fs: u32 = 0
+    linked: bool = false
+    valid: bool = false
+    log: str = ""
+    bindings: Map<str,u32> = Map.new()
+    vertex: Stage = Stage { vertex:true }
+    fragment: Stage = Stage { vertex:false }
+    blocks: Vec<BlockBinding> = []
+    attrs: Vec<Entry> = []
+    uniforms: Vec<Entry> = []
+    vary: Vec<Entry> = []
+    components: u32 = 0
+    requested: Vec<str> = []
+    outputs: Vec<Entry> = []
+    separate: bool = false
+    out_words: u32 = 0
+}
+priv fn find_entry(table: [Entry], name: str) -> i32 {
+    for i in 0..table.len() {
+        if table[i].name == name { return i.to_i32() }
+    }
+    -1
+}
+priv fn add_uniforms(mut p: Program, s: Stage) fails { Bad } {
+    for v in s.vars {
+        if !v.used || v.kind / 100000 != 1 { continue }
+        let k = v.kind % 100000
+        let i = find_entry(p.uniforms,v.name)
+        if i >= 0 {
+            if p.uniforms[i.to_u32()].kind != k || p.uniforms[i.to_u32()].count != v.v.count { fail Bad { why:"uniform type mismatch" } }
+            p.uniforms[i.to_u32()].fs = v.v.at
+        } else {
+            if p.uniforms.len() >= 512 { fail Bad { why:"too many uniforms" } }
+            let loc = p.uniforms.len().to_u32()
+            p.uniforms.push(Entry { name:v.name.clone(),kind:k,n:v.v.n,count:v.v.count,loc,array:v.v.array,
+                vs:if s.vertex { v.v.at } else { 0 },fs:if s.vertex { 0 } else { v.v.at } })
+        }
+    }
+}
+priv fn link_stages(mut p: Program, shaders: [Shader]) fails { Bad } {
+    if p.vs == 0 || p.fs == 0 || !shaders[p.vs].compiled || !shaders[p.fs].compiled {
+        fail Bad { why:"both shader stages must compile" }
+    }
+    let vs: view Stage = shaders[p.vs].stage
+    let fs: view Stage = shaders[p.fs].stage
+    p.blocks.clear()
+    link_feedback(mut p,vs)?
+    p.attrs.clear()
+    p.uniforms.clear()
+    p.vary.clear()
+    p.components = 0
+    add_uniforms(mut p,vs)?
+    add_uniforms(mut p,fs)?
+    add_blocks(mut p,vs)?
+    add_blocks(mut p,fs)?
+    let taken: u32 = 0
+    for explicit in [true,false] {
+        for v in vs.vars {
+            if !v.used || v.kind / 100000 != 2 { continue }
+            let loc = if v.loc >= 0 { v.loc.to_u32() } else { p.bindings.lookup(v.name) ?? 0xffffffff }
+            if explicit != (loc != 0xffffffff) { continue }
+            if !explicit {
+                loc = 0
+                while loc < 16 && (taken & (1 << loc)) != 0 { loc += 1 }
+            }
+            if loc >= 16 || loc + v.v.cols > 16 { fail Bad { why:"too many vertex attributes" } }
+            let mask = ((1u32 << v.v.cols)-1) << loc
+            if (taken & mask) != 0 { fail Bad { why:"overlapping attribute locations" } }
+            taken |= mask
+            p.attrs.push(Entry { name:v.name.clone(),kind:v.kind%100000,n:v.v.n,count:1,loc,vs:v.v.at })
+        }
+    }
+    for f in fs.vars {
+        if !f.used || f.kind / 100000 != 3 { continue }
+        if p.components + f.v.total() > 64 { fail Bad { why:"too many varying components" } }
+        let found = false
+        for v in vs.vars {
+            if v.name == f.name && v.kind == f.kind && v.v.count == f.v.count {
+                p.vary.push(Entry { name:f.name.clone(),kind:v.kind%100000,n:v.v.n,count:v.v.count,flat:f.flat,loc:p.components,vs:v.v.at,fs:f.v.at })
+                p.components += v.v.total()
+                found = true
+                break
+            }
+        }
+        if !found { fail Bad { why:"FRAGMENT varying ${f.name} does not match any VERTEX varying" } }
+    }
+    p.vertex = shaders[p.vs].stage.clone()
+    p.fragment = shaders[p.fs].stage.clone()
+}
+priv fn link(mut p: Program, shaders: [Shader]) {
+    match try link_stages(mut p,shaders) {
+        .Ok(_) => { p.linked = true; p.log = "" }
+        .Err(e) => { p.linked = false; p.log = e.why.clone() }
+    }
+}
+/// What a call of `uniform` gives: numbers as f64, and the family and size its name says.
+priv fn uniform(mut p: Program, location: u32, values: [f64], given: u32, size: u32, transpose: bool) -> u32 {
+    let index = location & 1023
+    if !p.linked || index == 0 || index > p.uniforms.len() { return 1282 }
+    let u: view Entry = p.uniforms[index-1]
+    let element = location>>10
+    if element >= u.count { return 1282 }
+    let kind = family(u.kind)
+    let picks = is_sampler(kind)
+    // Bools take any kind, samplers only ints.
+    if size != 0 && (size != u.n || !(given == kind || kind == BOOL || (picks && given == INT))) { return 1282 }
+    if values.len() < u.n || values.len() % u.n.to_u64() != 0 { return 1281 }
+    if !u.array && values.len() > u.n { return 1282 }
+    let len = std.num.min(values.len(),(u.n*(u.count-element)).to_u64())
+    for i in 0..len.to_u32() {
+        let j = element*u.n+i
+        let rows = u.n/cols(u.kind)
+        let local = i%u.n
+        let source = if transpose { i-local + local/rows + (local%rows)*cols(u.kind) } else { i }
+        let x = values[source]
+        let v = if kind == FLOAT { x.to_f32() } else if kind == BOOL { truth(x != 0.0) } else { as_bits(wrapped(x)) }
+        if picks && wrapped(x) >= 32 { return 1281 }
+        if u.vs != 0 { p.vertex.seed[u.vs+j] = v }
+        if u.fs != 0 { p.fragment.seed[u.fs+j] = v }
+    }
+    0
+}
+/// ToUint32 of a number.
+priv fn wrapped(x: f64) -> u32 {
+    if !x.is_finite() || x.abs() > 9007199254740992.0 { return 0 }
+    (x.to_i64() & 0xffffffff).to_u32()
+}

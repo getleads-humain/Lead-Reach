@@ -1,0 +1,68 @@
+{
+  "engineOnlyFuzzCases": [
+    {
+      "pattern": "(a+)+$",
+      "flags": "v",
+      "input": "a",
+      "repeat": 5000
+    },
+    {
+      "pattern": "(a+)+\\1$",
+      "flags": "v",
+      "input": "a",
+      "repeat": 5000
+    },
+    {
+      "pattern": "((a|aa)+)+$",
+      "flags": "v",
+      "input": "a",
+      "repeat": 5000
+    },
+    {
+      "pattern": "(a?){999999999999}",
+      "flags": "v",
+      "input": "a",
+      "repeat": 5000
+    },
+    {
+      "pattern": "(?=(a+)+$)",
+      "flags": "v",
+      "input": "a",
+      "repeat": 5000
+    },
+    {
+      "pattern": "(?:[\\q{a|aa|aaa}])+$",
+      "flags": "v",
+      "input": "a",
+      "repeat": 5000
+    },
+    {
+      "pattern": "(?:a+?)+$",
+      "flags": "v",
+      "input": "a",
+      "repeat": 5000
+    },
+    {
+      "pattern": "(?:aa)+$",
+      "flags": "v",
+      "input": "a",
+      "repeat": 5000
+    },
+    {
+      "pattern": "(?:(a?){1048576}){1048576}",
+      "flags": "v",
+      "input": "a",
+      "repeat": 5000
+    }
+  ],
+  "fixedExpectationCases": [
+    {
+      "pattern": "(a|aa)+$",
+      "flags": "",
+      "input": "a",
+      "repeat": 22,
+      "suffix": "!aa",
+      "expected": "M 23 25 24 25"
+    }
+  ]
+}

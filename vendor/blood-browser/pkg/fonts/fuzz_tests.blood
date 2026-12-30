@@ -1,0 +1,49 @@
+namespace fonts
+
+@overflow(wrap)
+priv fn font_random(mut s: u64) -> u64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    s >> 16
+}
+
+/// Drive the public interface on arbitrary input and on mostly-valid fonts. Keeping
+/// offsets intact most of the time reaches shaping, outlines, blends and paint graphs.
+priv fn exercise_font(move bytes: Vec<u8>) -> bool {
+    let db = FontDb.new()
+    db.add_file("input", move bytes)
+    for i in 0..db.entries.len() {
+        let coords = style_coords(db.entries[i].info, 600.0, 100.0, .Normal)
+        let id = db_face(mut db, i.to_u32(), false, false, coords)
+        let _ = db.metrics(id, 17.0)
+        let text = "AVfiB́Áبتकि"
+        let r = db.shape(text, id, ShapeOptions { size: 15.0 })
+        for g in r.glyphs {
+            if g.cluster >= text.len() || !text.is_char_boundary(g.cluster.to_u64()) { return false }
+        }
+        for g in 0..11 {
+            let _ = db.outline(id, g.to_u32())
+            let _ = db.color_ops(id, g.to_u32(), 1, base.BLACK)
+            let _ = db.bitmap(id, g.to_u32(), 13.0)
+        }
+    }
+    true
+}
+
+test "font fuzz: bytes, truncated tables and mutations do not trap" (seed: u64) {
+    let state = seed
+    let x = Vec.new<u8>()
+    for _ in 0..font_random(mut state) % 2048 { x.push(font_random(mut state).to_u8()) }
+    assert exercise_font(move x)
+    let bytes = match seed % 11 {
+        0 => fix(FIX_SIMPLE), 1 => fix(FIX_VARIABLE), 2 => fix(FIX_V_METRICS)
+        3 => fix(FIX_KERNED), 4 => fix(FIX_CFF), 5 => fix(FIX_CFF2)
+        6 => fix(FIX_COLOR), 7 => fix(FIX_CBDT), 8 => fix(FIX_SBIX)
+        9 => fix(FIX_SCRIPTS), _ => fix(FIX_TTC)
+    }
+    assert exercise_font(bytes.slice(0, font_random(mut state) % bytes.len()))
+    for _ in 0..1 + font_random(mut state) % 8 {
+        let at = font_random(mut state) % bytes.len()
+        bytes[at] ^= font_random(mut state).to_u8()
+    }
+    assert exercise_font(move bytes)
+}

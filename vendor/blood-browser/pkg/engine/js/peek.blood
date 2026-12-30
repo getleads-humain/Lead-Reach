@@ -1,0 +1,63 @@
+/// Reading a property of a heap that isn't running, for frames that use each other's objects.
+///
+/// Pages take clean built-ins from an empty frame, `w.Array.isArray` or `w.Function.prototype.toString`, and then ask for them again
+/// at every use: on real pages that is most of what crosses between frames. Entering a heap for each trades some hundred
+/// fields twice. A plain data property needs none of that. What would run code, make something first or belongs to an object with rules of
+/// its own is `Ask`: enter that heap and get it there.
+namespace js
+
+pub enum Peek {
+    /// A number, a boolean, `null` or `undefined`: the same in every heap.
+    Plain(Value)
+    /// A string, in Latin-1.
+    Text(Vec<u8>)
+    /// An object of that heap.
+    Object(u32)
+    Ask
+}
+
+/// What `get_prop` would give for an ASCII `name`, or for element `index` when that is given.
+pub fn Runtime.peek(rt: Runtime, o: u32, index: Option<u32>, name: [u8]) -> Peek {
+    if rt.worlds || rt.terminated { return .Ask }
+    let key = if index is .Some(i) { Key.index(i) } else {
+        // A name this heap has never seen is no property of an ordinary object here, but a window or a collection may have its own idea.
+        let .Some(k) = rt.find_key(name) else { return .Ask }
+        k
+    }
+    let at = o
+    for _ in 0..64 {
+        let class = rt.kind_of(at)
+        if class == CLASS_ARRAY {
+            if key.bits == js.sym.LENGTH.bits { return peeked(rt, rt.val(at + 2)) }
+        } else if is_exotic(class) { return .Ask }
+        if rt.heap[at] & HF_LAZY != 0 && (class == CLASS_STATE || is_lazy_key(key)) { return .Ask }
+        if key.is_index() {
+            let list = rt.elems(at)
+            if key.ix() < rt.list_cap(list) {
+                let v = rt.list_get(list, key.ix())
+                if !v.is_empty() { return peeked(rt, v) }
+            }
+        }
+        let shape = rt.shape_of(at)
+        let pos = rt.find_prop(shape, key)
+        if pos != NIL {
+            let p = rt.prop_at(shape, pos)
+            if p.flags & ACCESSOR != 0 { return .Ask }
+            return peeked(rt, rt.val(rt.slot_at(at, shape, p.slot)))
+        }
+        at = rt.shapes[shape].proto
+        if at == 0 { return .Plain(UNDEFINED) }
+    }
+    .Ask
+}
+
+priv fn peeked(rt: Runtime, v: Value) -> Peek {
+    if v.is_object() { return .Object(v.ix()) }
+    if v.is_string() {
+        let h = rt.heap[v.ix()]
+        if h & (HF_ROPE | HF_WIDE) != 0 { return .Ask }
+        return .Text(std.slice.to_vec(rt.narrow(Chars { off: rt.heap[v.ix() + 1].to_u32(), len: h.to_u32(), wide: false })))
+    }
+    if v.is_symbol() || v.is_bigint() || v.is_empty() { return .Ask }
+    .Plain(v)
+}

@@ -1,0 +1,274 @@
+namespace web
+
+test "full page notes keep both layout and settle warnings once" {
+    for cut_first in [true, false] {
+        let h = Host.offline()?
+        defer h.close()
+        for _ in 0..201 { h.note("alert: x") }
+        assert h.notes.len() == 200
+        if cut_first { note_once(mut h, CUT_NOTE) }
+        stop_scripts(mut h)
+        note_once(mut h, CUT_NOTE)
+        assert h.notes.len() == 202 && h.notes.contains(CUT_NOTE) && h.notes.contains("page did not settle")
+    }
+}
+
+/// `.Settled` on a page of its own: real time it took in ms, page time jumped over in ms, whether it was cut off, and `probe`.
+priv fn finished(markup: str, probe: str) -> (u64, u64, bool, str) fails { LoadError, ScriptError, std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true, width: 800.0, height: 640.0 })
+    defer p.close()
+    p.host.o.settle_ms = 5000
+    let _ = p.set_content("<!doctype html>$markup", "https://example.test/")
+    let t = now()
+    p.wait(.Settled, 20000)?
+    let out = ((now() - t) / 1_000_000, p.host.scheduler.skipped / 1_000_000, p.host.unsettled, p.evaluate(probe)?)
+    move out
+}
+
+test "settle: timers and frames run to the end of an entrance without being waited for" {
+    let r = finished("""
+        <p id=a>0</p><script>
+        let t0; function f(t) { t0 ??= t; let k = Math.min(1, (t - t0) / 1900); a.textContent = Math.round(k * 1234); if (k < 1) requestAnimationFrame(f) }
+        requestAnimationFrame(f)
+        </script>
+        """, "a.textContent")?
+    assert !r.2 && r.3 == "\"1234\"" && r.1 >= 1500 && r.0 < 1500
+    let steps = finished("""
+        <p id=a>0</p><script>
+        const t = Date.now(), p = performance.now(), o = performance.timeOrigin;
+        onload = () => { let n = 0; (function f() { a.textContent = ++n; if (n < 8) setTimeout(f, 150) })() }
+        </script>
+        """, "[a.textContent, Date.now() - t >= 1050, Math.abs(Date.now() - t - performance.now() + p) < 5, performance.timeOrigin == o]")?
+    assert steps.3 == "[\"8\",true,true,true]" && steps.0 < 700
+}
+
+test "settle: places that change for ever end the wait after two seconds of page time" {
+    for body in ["<input id=a><script>let s='What to build today?',i=0,d=1;setInterval(()=>{i+=d;if(i==s.length||!i)d=-d;a.placeholder=s.slice(0,i)},45)</script>",
+                 "<svg><circle id=a r=5 /></svg><script>let n=0;function f(){a.setAttribute('cx',++n%99);requestAnimationFrame(f)}f()</script>",
+                 "<p id=a>x</p><script>let n=0;function f(){a.style.transform='translateX('+(++n)+'px)';a.getBoundingClientRect();requestAnimationFrame(f)}f()</script>",
+                 "<p id=a style='transition:width .3s;width:9px'>x</p><script>let n=0;setInterval(()=>{a.style.width=(n++%2?9:99)+'px'},150)</script>",
+                 "<p id=a></p><script>let n=0;setInterval(()=>{a.innerHTML='<b>'+(++n%10)+'</b>';a.firstChild.style.color=n%2?'red':'blue'},60)</script>",
+                 "<p id=a></p><script>setInterval(()=>{let e=document.createElement('i');e.style.left='9px';a.append(e);setTimeout(()=>e.remove(),420)},50)</script>"] {
+        let r = finished(body, "1")?
+        assert !r.2 && r.1 < 3200
+    }
+}
+
+test "settle: new content is waited for beside endless motion and however long it takes to arrive" {
+    let list = finished("""
+        <p id=m>x</p><ul id=a></ul><script>
+        let n = 0; setInterval(() => { m.title = ++n % 9 }, 50);
+        let h = setInterval(() => { a.appendChild(document.createElement('li')); if (a.children.length == 30) clearInterval(h) }, 100)
+        </script>
+        """, "a.children.length")?
+    assert !list.2 && list.3 == "30"
+    // Something else changes just before the ticker alone would have ended it.
+    let late = finished("""
+        <p id=m>x</p><p id=a></p><script>
+        let n = 0; setInterval(() => { m.title = ++n % 9 }, 50);
+        setTimeout(() => { a.textContent = 'one'; setTimeout(() => { a.className = 'two' }, 150) }, 2050)
+        </script>
+        """, "a.textContent + a.className")?
+    assert !late.2 && late.3 == "\"onetwo\""
+}
+
+test "settle: page time doesn't jump while an answer is due, and does beside a beacon" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    let heaps = Vec.new_linear<js.Runtime>()
+    defer heaps.drain_with { move rt => rt.close() }
+    h.schedule(.Timer, 1, 40, false)
+    let t = now()
+    let _ = h.fetch(net.Request { url: "https://example.test/metrics", dest: .Fetch }, API_BEACON, 0)
+    let id = h.fetch(net.Request { url: "https://example.test/data", dest: .Fetch }, API_FETCH, 1)
+    assert !advance_gap(mut h, t, t + 30_000_000, heaps) && h.scheduler.skipped == 0
+    h.on_event(.Done { id, bytes: [] })
+    // Its event hasn't been given yet.
+    assert !advance_gap(mut h, t, t + 30_000_000, heaps)
+    h.bound.clear()
+    let at = h.scheduler.alarms[0].at
+    assert advance_gap(mut h, t, t + 30_000_000, heaps) && h.scheduler.skipped == 30_000_000 && h.scheduler.alarms[0].at == at - 30_000_000
+    assert !advance_gap(mut h, t, t, heaps)
+}
+
+test "settle: a request nobody hears doesn't hold the page" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.o.visuals = true
+    let heaps = Vec.new_linear<js.Runtime>()
+    defer heaps.drain_with { move rt => rt.close() }
+    let id = h.fetch(net.Request { url: "https://example.test/metrics", dest: .Fetch }, API_BEACON, 0)
+    data_request(mut h, id)
+    let quiet = h.scheduler.data_activity + DATA_QUIET
+    assert data_wake(h, 0, heaps) == quiet
+    let _ = h.fetch(net.Request { url: "https://example.test/data", dest: .Fetch }, API_FETCH, 1)
+    assert data_wake(h, 0, heaps) >= quiet + DATA_PATIENCE - DATA_QUIET
+}
+
+test "settle: a page that works in slices is waited for though nothing shows meanwhile" {
+    let r = finished("""
+        <p id=a></p><script>
+        let c = new MessageChannel(), n = 0;
+        c.port1.onmessage = () => { let t = performance.now(); while (performance.now() - t < 6); if (++n < 70) c.port2.postMessage(0); else a.textContent = 'done' };
+        onload = () => c.port2.postMessage(0)
+        </script>
+        """, "a.textContent")?
+    assert !r.2 && r.3 == "\"done\""
+    // One that never shows anything isn't.
+    let never = finished("""
+        <p id=a></p><script>
+        let c = new MessageChannel();
+        c.port1.onmessage = () => { let t = performance.now(); while (performance.now() - t < 6); c.port2.postMessage(0) };
+        c.port2.postMessage(0)
+        </script>
+        """, "1")?
+    assert !never.2 && never.0 < 3000
+}
+
+test "settle: half a second of page time is quiet enough, unless it takes real time" {
+    let soon = finished("<p id=a></p><script>onload=()=>{let n=0,h=setInterval(()=>{if(++n==21){clearInterval(h);a.textContent='shown'}},20)}</script>", "a.textContent")?
+    assert soon.3 == "\"shown\"" && soon.0 < 400
+    let costly = finished("""
+        <p id=a></p><script>
+        let n = 0; function f() { n++; let t = performance.now(); while (performance.now() - t < 25); requestAnimationFrame(f) } f()
+        </script>
+        """, "n < 14")?
+    assert !costly.2 && costly.3 == "true"
+}
+
+test "settle: a field of dots that flicker at random is motion, letters that come in one by one aren't" {
+    let field = "let n=0,g=document.querySelector('g');for(let i=0;i<300;i++)g.append(document.createElementNS('http://www.w3.org/2000/svg','circle'));let seed=7;"
+    let dots = finished("""
+        <svg><g></g></svg><script>$field
+        setInterval(() => { seed = seed * 48271 % 2147483647; g.children[seed % 300].style.fillOpacity = (seed % 7) / 7 }, 40)
+        </script>
+        """, "1")?
+    assert !dots.2 && dots.1 < 3200
+    let wave = finished("""
+        <svg><g></g></svg><script>$field
+        setInterval(() => { g.children[n++ % 20].setAttribute('r', n % 9) }, 40)
+        </script>
+        """, "1")?
+    assert !wave.2 && wave.1 < 3800
+    let letters = finished("""
+        <h1></h1><script>
+        let h = document.querySelector('h1'); for (let i = 0; i < 70; i++) { let s = document.createElement('span'); s.style.opacity = 0; h.append(s) }
+        onload = () => {
+            for (let s of h.children) s.style.top = '9px';
+            let n = 0, t = setInterval(() => { h.children[n].style.opacity = .5; if (n) h.children[n - 1].style.opacity = 1; if (++n == 70) { clearInterval(t); h.className = 'in' } }, 50)
+        }
+        </script>
+        """, "h.className")?
+    assert !letters.2 && letters.3 == "\"in\""
+}
+
+/// A page with a request under way that began long ago, at the point where load has fired.
+priv fn waiting_page(markup: str, visuals: bool) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals, scripts: true, width: 800.0, height: 640.0 })
+    let _ = p.set_content("<!doctype html>$markup", "https://example.test/")
+    p.wait(.Load, 5000) catch { LoadError { .. } => {} }
+    assert p.host.view.phase is .Complete
+    p.host.scheduler.sprint = true
+    p.host.scheduler.shown = page_shows(mut p.host)
+    p.host.scheduler.shown_wall = now()
+    p.host.scheduler.wait_wall = now()
+    p.host.scheduler.shown_idle = 0
+    p.host.scheduler.idle = 1_000_000_000
+    move p
+}
+
+test "settle: a page that says something isn't held by an answer that is out, an empty one or a cover is" {
+    let words = "Enough words to call this a page with something on it, twice as many as a heading has, and then a few more. "
+    for (markup, waits) in [("<p>$words$words</p>", false), ("", true), ("<div id=app></div><script>1</script>", true), ("<p>$words$words</p><div class='page-loader' style='position:fixed;inset:0;background:#fff'><i></i></div>", true)
+        ("<p>$words$words</p><div style='position:fixed;inset:0;background:#fff'></div>", true), ("<p>$words$words</p><div class=loader style='width:20px;height:20px'></div>", true)
+        ("<p>$words$words</p><div class=loader style='width:20px;height:20px;visibility:hidden'></div><img class=lazyloading>", false), ("<p>$words$words</p><div aria-busy=true>1</div>", true)] {
+        let p = waiting_page(markup, true)?
+        defer p.close()
+        assert stands(mut p.host, now()) == !waits
+    }
+    let plain = waiting_page("<p>$words$words</p>", false)?
+    defer plain.close()
+    assert stands(mut plain.host, now())
+    // Not before it has stood a while.
+    plain.host.scheduler.standing = false
+    plain.host.scheduler.shown_idle = plain.host.scheduler.idle
+    assert !stands(mut plain.host, now())
+    let shell = waiting_page("<div>Loading</div><noscript>$words$words</noscript>", false)?
+    defer shell.close()
+    assert !stands(mut shell.host, now())
+}
+
+test "settle: requests that tell nobody anything and pictures nobody can see aren't answers" {
+    let p = waiting_page("<p>x</p><img id=seen>", true)?
+    defer p.close()
+    let _ = p.evaluate("""
+        fetch('https://a.test/log', {method:'POST', body:'1', keepalive:true}).then(r => { window.sent = r.status });
+        fetch('https://b.test/pixel', {mode:'no-cors'}).then(() => {});
+        new Image().src = 'https://c.test/count.gif'; 1
+        """)?
+    let quiet: u32 = 0
+    for id in p.host.loads.keys_view() { if p.host.loads.get_view(id) is .Some(r) { assert !audible(p.host, id, r, p.runtimes); quiet += 1 } }
+    assert quiet == 3 && p.host.loads.len() == 3 && p.host.scheduler.data_activity == 0
+    assert !pictures_due(p.host, p.runtimes)
+    let _ = p.evaluate("fetch('https://d.test/data').then(r => r.json()); fetch('/own', {mode:'no-cors'}).then(r => r.text()); 1")?
+    let _ = p.evaluate("let i = new Image(); i.onload = () => {}; i.src = 'https://e.test/heard.gif'; document.querySelector('#seen').src = 'https://e.test/shown.png'; 1")?
+    let heard: u32 = 0
+    for id in p.host.loads.keys_view() { if p.host.loads.get_view(id) is .Some(r) && audible(p.host, id, r, p.runtimes) { heard += 1 } }
+    assert heard == 4 && pictures_due(p.host, p.runtimes)
+}
+
+test "settle: a page that gains what can be seen is given more time, a button or something hidden isn't a gain" {
+    let words = "Enough words to call this a page with something on it, twice as many as a heading has, and then a few more. "
+    for visuals in [true, false] {
+        for (what, more) in [("<p>$words</p>", true), ("<button>Log in</button>", false), ("<p style='margin-top:3000px'>$words</p>", true), ("<p style='display:none'>$words</p>", !visuals), ("<script>/* $words */</script>", false)] {
+            let p = waiting_page("<p>$words$words</p><main></main>", visuals)?
+            defer p.close()
+            let _ = p.evaluate("document.querySelector('main').innerHTML = `$what`; 1")?
+            assert stands(mut p.host, now()) == !more
+            // Nothing else comes.
+            p.host.scheduler.idle += 1_000_000_000
+            assert stands(mut p.host, now())
+        }
+    }
+}
+
+test "settle: a page that still fetches its own scripts goes on, one that fetches others' doesn't" {
+    assert own_site("https://www.a.test/x.js", "https://a.test/") && own_site("https://cdn.a.test:8/x.js", "https://www.a.test/p?q")
+    assert !own_site("https://ba.test/x.js", "https://a.test/") && !own_site("https://other.test/a.test", "https://a.test/") && !own_site("data:,1", "https://a.test/")
+    let words = "Enough words to call this a page with something on it, twice as many as a heading has, and then a few more. "
+    for (from, waits) in [("https://static.example.test/next.js", true), ("https://count.test/tag.js", false)] {
+        let p = waiting_page("<p>$words$words</p>", true)?
+        defer p.close()
+        p.host.scheduler.wait_wall = now()
+        let _ = p.evaluate("let s = document.createElement('script'); s.src = '$from'; document.body.append(s); 1")?
+        assert stands(mut p.host, now()) == !waits
+    }
+}
+
+test "settle: content that came late has to stand longer" {
+    let h = Host.offline()?
+    defer h.close()
+    let t = now()
+    h.scheduler.wait_wall = t
+    h.scheduler.shown_wall = t + 10_000_000
+    assert calm_ns(h) == 150_000_000
+    h.scheduler.shown_wall = t + 900_000_000
+    assert calm_ns(h) == 450_000_000
+    h.scheduler.shown_wall = t + 9_000_000_000
+    assert calm_ns(h) == 1_000_000_000
+}
+
+test "settle: a page that stopped its own load is done, not started anew" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true, width: 800.0, height: 640.0 })
+    defer p.close()
+    p.host.o.settle_ms = 5000
+    p.host.io.tap.mode = .Hold
+    let _ = p.set_content("<!doctype html><p id=a>0</p><img src=/held.png><script>setTimeout(() => { stop(); setTimeout(() => a.textContent = 1, 20) }, 20)</script>", "https://example.test/")
+    let t = now()
+    p.wait(.Settled, 20000)?
+    assert p.host.view.phase is .Failed
+    assert !p.host.unsettled && now() - t < 3_000_000_000
+    assert p.evaluate("a.textContent")? == "\"1\""
+}

@@ -1,0 +1,92 @@
+namespace js
+
+/// Opt-in, per worker. Only the successful parse of an external web
+/// script can cross a page boundary. Neither a URL nor a JS value lives here.
+/// Taking rather than copying the vectors also keeps the live page's memory
+/// accounting identical to a cold load.
+pub struct ScriptCache {
+    pub enabled: bool = false
+    priv trees: Vec<js.ast.Program> = []
+    priv bytes: u64 = 0
+}
+
+pub fn ScriptCache.new() -> ScriptCache { ScriptCache {} }
+
+priv const TREE_LIMIT: u64 = 32 * 1024 * 1024
+
+priv fn tree_bytes(t: js.ast.Program) -> u64 {
+    std.mem.size_of<js.ast.Program>() + t.source.cap() + t.extra.cap()
+        + t.nodes.cap() * std.mem.size_of<js.ast.Node>()
+        + t.lists.cap() * 4 + t.nums.cap() * 8
+        + t.strs.cap() * std.mem.size_of<js.ast.StrRange>()
+        + t.funcs.cap() * std.mem.size_of<js.ast.Func>()
+        + t.classes.cap() * std.mem.size_of<js.ast.Class>()
+        + t.members.cap() * std.mem.size_of<js.ast.Member>()
+        + t.scopes.cap() * std.mem.size_of<js.ast.Scope>()
+        + t.bindings.cap() * std.mem.size_of<js.ast.Binding>()
+        + t.refs.cap() * std.mem.size_of<js.ast.Ref>()
+        + t.requests.cap() * std.mem.size_of<js.ast.Request>()
+        + t.imports.cap() * std.mem.size_of<js.ast.ImportEntry>()
+        + t.exports.cap() * std.mem.size_of<js.ast.ExportEntry>() + t.spans.cap() * std.mem.size_of<js.parse.Span>()
+        + t.copies.cap() * 8 + js.parse.names_bytes(t.names)
+}
+
+/// Length nearly always distinguishes bundles. Always verify every source
+/// byte on a hit (without the parser's trailing padding).
+priv fn matching_tree(c: ScriptCache, source: [u8], module: bool) -> Option<u64> {
+    for i in 0..c.trees.len() {
+        if c.trees[i].is_module != module { continue }
+        let bytes = c.trees[i].text()
+        if bytes.len() == source.len() && bytes.eq(source) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_tree(mut c: ScriptCache, index: u64) -> js.ast.Program fails { NotFound } {
+    let t = c.trees.remove(index)?
+    c.bytes -= tree_bytes(t)
+    move t
+}
+
+priv fn keep_tree(mut c: ScriptCache, move t: js.ast.Program) {
+    let size = tree_bytes(t)
+    if !t.is_whole() { return }
+    if size > TREE_LIMIT || matching_tree(c, t.text(), t.is_module).is_some() { return }
+    while c.trees.len() >= 96 || c.bytes + size > TREE_LIMIT {
+        let _ = take_tree(mut c, 0) catch { NotFound {} => return }
+    }
+    // record_module sets this linker bit for top-level await.
+    if t.is_module { t.funcs[0].is_async = false }
+    c.bytes += size
+    c.trees.push(move t)
+}
+
+pub fn Runtime.close_reusing(move rt: Runtime, mut c: ScriptCache) {
+    if !rt.terminated && c.enabled {
+        let units = std.mem.take(mut rt.units)
+        for u in move units {
+            if u.reusable { keep_tree(mut c, move u.tree) }
+        }
+    }
+    rt.close()
+}
+
+priv fn eligible(h: web.Host, size: u64) -> bool {
+    h.script_cache.enabled && h.o.scripts && size >= 4096 && size <= 2 * 1024 * 1024
+}
+
+/// The module loader needs the tree before a realm exists. Always resolve
+/// requests from scratch against this document's base URL and import map.
+pub fn parse_web(mut h: web.Host, source: str, external: bool, module: bool) -> js.ast.Program fails { js.ast.SyntaxError } {
+    let started = if h.o.timings { std.perf.now_ns() } else { 0 }
+    if external && eligible(h, source.len()) && matching_tree(h.script_cache, source, module) is .Some(i) {
+        if move (try take_tree(mut h.script_cache, i)) is .Ok(cached) {
+            if h.o.timings { h.clock.add("js reuse", (std.perf.now_ns() - started) / 1000) }
+            return move cached
+        }
+    }
+    let tree = js.parse.parse(source, if module { .Module } else { .Script },
+        js.parse.Options { web_compat: !module && h.o.scripts, lazy: source.len() >= 8192 })?
+    if h.o.timings { h.clock.add("js parse", (std.perf.now_ns() - started) / 1000) }
+    move tree
+}

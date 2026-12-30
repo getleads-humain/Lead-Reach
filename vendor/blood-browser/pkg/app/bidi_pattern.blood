@@ -1,0 +1,98 @@
+namespace app
+
+/// An omitted component is a wildcard. An explicitly empty path or
+/// search component is not: it names the root or no query respectively.
+priv struct InterceptUrl {
+    scheme: Option<str> = .None
+    host: Option<str> = .None
+    port: Option<u16> = .None
+    path: Option<str> = .None
+    search: Option<str> = .None
+}
+
+priv fn effective_port(scheme: str, port: Option<u16>) -> u16 {
+    if port is .Some(n) { return n }
+    match scheme { "http" | "ws" => 80, "https" | "wss" => 443, "ftp" => 21, _ => 0 }
+}
+
+priv fn literal_part(v: std.json.Value, key: str) -> str fails { DriverError } {
+    let source = wd_string(v,key)?
+    let escaped = false
+    let s = ""
+    for ch in source.chars() {
+        if escaped { escaped = false }
+        else if ch == '\\' { escaped = true; continue }
+        else if ch is '*' | '(' | ')' | '{' | '}' { fail invalid_arg("Unescaped URL pattern character") }
+        if ch < 32 || ch == 127 { fail invalid_arg("Control character in URL pattern") }
+        s.push_scalar(ch)
+    }
+    if escaped { fail invalid_arg("Unfinished escape in URL pattern") }
+    s
+}
+
+priv fn intercept_pattern(v: std.json.Value) -> InterceptUrl fails { DriverError } {
+    let kind = wd_string(v,"type")?
+    if kind == "string" {
+        let url = literal_part(v,"pattern")?
+        let u = std.url.parse(url) ?? fail invalid_arg("Invalid URL pattern")
+        return InterceptUrl {
+            scheme: .Some(u.scheme.clone()), host: .Some(u.host.clone()), port: .Some(effective_port(u.scheme,u.port))
+            path: .Some(if u.path == "" { "/" } else { u.path.clone() }), search: .Some(u.query.clone() ?? "")
+        }
+    }
+    if kind != "pattern" { fail invalid_arg("Invalid pattern type") }
+    let out = InterceptUrl {}
+    if v.get_view("protocol").is_some() {
+        let scheme = lower_ascii(literal_part(v,"protocol")?)
+        if scheme.ends_with(":") { scheme = base.own(scheme[..scheme.len()-1]) }
+        if scheme == "" || scheme.byte(0) < 'a' || scheme.byte(0) > 'z' { fail invalid_arg("Invalid protocol") }
+        for b in octets(scheme) {
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b is '-' | '.' | '+') { fail invalid_arg("Invalid protocol") }
+        }
+        out.scheme = .Some(scheme)
+    }
+    if v.get_view("hostname").is_some() {
+        let host = literal_part(v,"hostname")?
+        if out.scheme == .Some("file") || host == "" || host.contains("/") || host.contains("?") || host.contains("#") || host.contains("@") || (host.contains(":") && !(host.starts_with("[") && host.ends_with("]"))) { fail invalid_arg("Invalid hostname") }
+        let u = std.url.parse("http://$host/") ?? fail invalid_arg("Invalid hostname")
+        out.host = .Some(u.host.clone())
+    }
+    if v.get_view("port").is_some() {
+        let port = literal_part(v,"port")?
+        if port == "" { fail invalid_arg("Empty port") }
+        for b in octets(port) { if b < '0' || b > '9' { fail invalid_arg("Invalid port") } }
+        let n = std.num.parse_u64(port) ?? fail invalid_arg("Invalid port")
+        if n > 65535 { fail invalid_arg("Invalid port") }
+        out.port = .Some(n.to_u16())
+    }
+    if v.get_view("pathname").is_some() {
+        let path = literal_part(v,"pathname")?
+        if path.contains("?") || path.contains("#") { fail invalid_arg("Invalid pathname") }
+        if !path.starts_with("/") { path = "/$path" }
+        let u = std.url.parse("http://example.test$path") ?? fail invalid_arg("Invalid pathname")
+        out.path = .Some(u.path.clone())
+    }
+    if v.get_view("search").is_some() {
+        let search = literal_part(v,"search")?
+        if search.contains("#") { fail invalid_arg("Invalid search") }
+        if search.starts_with("?") { search = base.own(search[1..]) }
+        let u = std.url.parse("http://example.test/?$search") ?? fail invalid_arg("Invalid search")
+        out.search = .Some(u.query.clone() ?? "")
+    }
+    out
+}
+
+priv fn request_matches(patterns: [InterceptUrl], url: str) -> bool {
+    if patterns.len() == 0 { return true }
+    let u = std.url.parse(url) ?? return false
+    let query = u.query.clone() ?? ""
+    for p in patterns {
+        if p.scheme is .Some(s) && s != u.scheme { continue }
+        if p.host is .Some(h) && h != u.host { continue }
+        if p.port is .Some(n) && n != effective_port(u.scheme,u.port) { continue }
+        if p.path is .Some(path) && path != u.path && !(path == "/" && u.path == "") { continue }
+        if p.search is .Some(search) && search != query { continue }
+        return true
+    }
+    false
+}

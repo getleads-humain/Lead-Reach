@@ -1,0 +1,42 @@
+namespace app
+
+/// Session identifiers stay private to WebDriver. Never forward a client-supplied
+/// CDP sessionId or allow a command to address a different browser context.
+priv fn bridge_reply(result: str, t: Target, bidi: bool) -> str {
+    if bidi { "{\"session\":${q(t.id)},\"result\":$result}" } else { base.own(result) }
+}
+
+priv fn bridge_command(mut f: Front, i: u64, d: u64, id: i64, v: std.json.Value) -> Option<str> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { DriverError } {
+    let bidi = id >= 0
+    let ctx = if bidi { wd_string(v, "session")? } else { f.drivers[d].current.clone() }
+    let t = driver_target(f, d, ctx)?
+    let name = wd_string(v, if bidi { "method" } else { "cmd" })?
+    let params = j_at(v, "params")
+    if !params.is_object() || params.get_view("browserContextId").is_some() { fail invalid_arg("Invalid bridge params") }
+    let s = control_session(mut f, t)
+    match name {
+        "Browser.getVersion" | "Network.getCookies" | "Network.getAllCookies" | "Network.setCookie" | "Network.setCookies"
+        | "Network.clearBrowserCookies" | "Network.deleteCookies" => {
+            let result = front_command(mut f, s, name, params) catch { e => fail invalid_arg(e.message) }
+            return .Some(bridge_reply(result, f.targets[t], bidi))
+        }
+        "Page.getFrameTree" | "Page.getNavigationHistory" | "Page.getLayoutMetrics" | "Page.captureScreenshot" | "Page.printToPDF"
+        | "Page.addScriptToEvaluateOnNewDocument" | "Page.removeScriptToEvaluateOnNewDocument"
+        | "Network.enable" | "Network.getResponseBody" | "Network.getRequestPostData" | "Network.setExtraHTTPHeaders"
+        | "Network.setUserAgentOverride" | "Network.emulateNetworkConditions" | "Network.setBlockedURLs"
+        | "Runtime.enable" | "Runtime.evaluate" | "Runtime.callFunctionOn" | "Runtime.getProperties" | "Runtime.releaseObject"
+        | "Accessibility.enable" | "Accessibility.disable" | "Accessibility.getFullAXTree" | "Accessibility.getRootAXNode"
+        | "Accessibility.getPartialAXTree" | "Accessibility.queryAXTree" | "DOM.describeNode" | "DOM.resolveNode"
+        | "Performance.getMetrics" | "DOM.getDocument" | "DOM.querySelector" | "DOM.querySelectorAll"
+        | "Emulation.setDeviceMetricsOverride" | "Emulation.clearDeviceMetricsOverride" | "Emulation.setGeolocationOverride"
+        | "Emulation.setLocaleOverride" | "Emulation.setTimezoneOverride" | "Emulation.setUserAgentOverride"
+        | "Emulation.setEmulatedMedia" | "Emulation.setTouchEmulationEnabled" => {}
+        _ => fail wd_error("unsupported operation", "Unsupported CDP command $name")
+    }
+    if f.calls.len() >= MAX_CALLS { fail wd_error("unknown error", "Too many pending commands") }
+    f.sequence += 1
+    let seq = f.sequence
+    f.calls.push(DriverCall { peer: i, tag: f.peers[i].tag, target: t, seq, client: id, deadline: std.perf.now_ns() + 30000000000, timeout: "timeout", raw: true })
+    to_page(mut f,t.to_u64(),FRAME_CDP,s,"{\"id\":$seq,\"method\":${q(name)},\"params\":${params.encode()}}")
+    .None
+}

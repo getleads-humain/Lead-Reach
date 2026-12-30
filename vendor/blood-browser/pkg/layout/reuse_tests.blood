@@ -1,0 +1,23 @@
+namespace layout
+
+test "repeated text can share shaping across colors but not letter spacings or sizes" {
+    let p = page()
+    let parent = add(mut p,0,style(.Block))
+    let ids: Vec<u32> = []
+    for i in 0..140 {
+        let t = text_style()
+        if i % 4 == 1 { t.color = base.WHITE }
+        if i % 4 == 2 { t.letter_spacing = 2.0 }
+        if i % 4 == 3 { t.size = 20.0 }
+        let s = style(.Block)
+        s.text = p.s.texts.len().to_u32()
+        p.s.texts.push(move t)
+        let b = add(mut p,parent,move s)
+        ids.push(words(mut p,b,"word"))
+    }
+    let tree = solve(p)
+    let w = rect(tree,ids[0]).w
+    assert rect(tree,ids[137]).w == w
+    assert rect(tree,ids[138]).w > w + 7.0
+    assert rect(tree,ids[139]).w > w
+}

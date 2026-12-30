@@ -1,0 +1,283 @@
+namespace js
+
+test "regexp constructor, named captures, statics, indices and lastIndex" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ctor = rt.get_str(rt.global(), "RegExp")?
+    let p = rt.str("(?<word>a)|(?<word>b)")
+    let f = rt.str("gd")
+    let o = rt.construct(ctor, [p, f])?
+    let root = rt.root(o)
+    rt.collect()
+    assert rt.call(ctor, UNDEFINED, [o])? == o
+    assert rt.to_text(rt.get(o, js.sym.FLAGS)?)? == "dg"
+    let x = rt.str("😀b")
+    let result = rt.invoke(o, js.sym.EXEC, [x])?
+    assert rt.get(result, js.sym.INDEX)? == Value.int(2)
+    assert rt.get(o, js.sym.LAST_INDEX)? == Value.int(3)
+    let groups = rt.get(result, js.sym.GROUPS)?
+    assert rt.to_text(rt.get_str(groups, "word")?)? == "b"
+    let d = rt.get(result, js.sym.INDICES)?
+    let pair = rt.get_str(rt.get(d, js.sym.GROUPS)?, "word")?
+    assert pair == rt.get(d, Key.index(2))?
+    assert rt.get(pair, Key.index(1))? == Value.int(3)
+    assert rt.to_text(rt.get_str(ctor, "$$2")?)? == "b"
+    assert rt.to_text(rt.get_str(ctor, "leftContext")?)? == "😀"
+    assert rt.invoke(o, js.sym.EXEC, [x])?.is_null()
+    assert rt.get(o, js.sym.LAST_INDEX)? == Value.int(0)
+    rt.unroot(root)
+}
+
+test "regexp escape and printable source" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ctor = rt.proto(F_REGEXP)
+    let k = rt.key("escape")
+    let x = rt.str("a- /.\n😃")
+    assert rt.to_text(rt.invoke(ctor, k, [x])?)? == r"\x61\x2d\x20\/\.\n😃"
+    let lone = rt.str_unit(0xD800)
+    assert rt.to_text(rt.invoke(ctor, k, [lone])?)? == r"\ud800"
+    let p = rt.str("a/[/]\n")
+    let o = rt.construct(ctor, [p])?
+    assert rt.to_text(rt.get(o, js.sym.SOURCE)?)? == r"a\/[/]\n"
+    assert (try rt.construct(ctor, [rt.str("(")])).is_err()
+}
+
+test "regexp String match, search, split and matchAll use symbol protocols" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let x = rt.str("a1b22c")
+    let o = rt.new_regexp(rt.str(r"(\d+)"), rt.str("g"))?
+    let matches = rt.invoke(x, rt.key("match"), [o])?
+    assert rt.length_of(matches)? == 2
+    assert rt.to_text(rt.get(matches, Key.index(1))?)? == "22"
+    rt.set(o, js.sym.LAST_INDEX, Value.int(2))?
+    assert rt.invoke(x, rt.key("search"), [o])? == Value.int(1)
+    assert rt.get(o, js.sym.LAST_INDEX)? == Value.int(2)
+    let parts = rt.invoke(x, rt.key("split"), [o])?
+    assert rt.length_of(parts)? == 5
+    assert rt.to_text(rt.get(parts, Key.index(3))?)? == "22"
+    let it = rt.invoke(x, rt.key("matchAll"), [o])?
+    let first = rt.invoke(it, js.sym.NEXT, [])?
+    let m = rt.get(first, js.sym.VALUE)?
+    assert rt.get(m, js.sym.INDEX)? == Value.int(3)
+    let second = rt.invoke(it, js.sym.NEXT, [])?
+    assert rt.get(second, js.sym.DONE)? == TRUE
+    assert rt.get(o, js.sym.LAST_INDEX)? == Value.int(2)
+    let empty = rt.new_regexp(EMPTY_STRING, rt.str("gu"))?
+    let emoji = rt.str("😀😀")
+    assert rt.length_of(rt.invoke(emoji, rt.key("match"), [empty])?)? == 3
+    assert rt.length_of(rt.invoke(emoji, rt.key("split"), [empty])?)? == 2
+}
+
+priv fn rx_test_callback(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    rt.ret = if id == 0 { rt.arg(a, 2) } else if id == 1 { TRUE } else { NULL }
+    true
+}
+
+test "regexp split skips misses across poll boundaries and keeps captures and limits" {
+    verify_script("""
+        let r=/([?#])/g, s='a'.repeat(255)+'?'+ 'b'.repeat(256)+'#end';
+        r.lastIndex=7;
+        let a=s.split(r,4);
+        [a[0].length,a[1],a[2].length,a[3],a.length,r.lastIndex,RegExp.$$1,
+         'plain'.split(/[?#]/,1),'文文#字'.split(/#/).join('|')].join(':')
+        """, "255:?:256:#:4:7:#:plain:文文|字")?
+    verify_script("""
+        let a='😀a😀b'.split(/(?=😀)/u);
+        a.join('|')+':'+'ab'.split(/(?:)/).join('|')+':'+'a--b'.split(/--/).join('|')
+        """, "😀a|😀b:a|b:a|b")?
+}
+
+test "regexp split observes species, exec accessors and limit coercion" {
+    verify_script("""
+        let calls=[], exec=RegExp.prototype.exec;
+        let limit={valueOf(){
+          Object.defineProperty(RegExp.prototype,'exec',{get(){calls.push(this.lastIndex);return exec}});
+          return 2;
+        }};
+        'abc#x'.split(/[?#]/,limit).join('|')+':'+calls.join(',')
+        """, "abc|x:0,1,2,3,4")?
+    verify_script("""
+        let r=/x/, splitter;
+        r.constructor={ [Symbol.species]: function(){return splitter=/a/y} };
+        'aab'.split(r).join('|')+':'+splitter.lastIndex
+        """, "||b:0")?
+    verify_script("""
+        let limit={valueOf(){for(let i=0;i<600;i++) new RegExp('x'+i); return 1}};
+        'page?key'.split(/[?#]/,limit)[0]
+        """, "page")?
+}
+
+test "regexp replacements, custom exec and string fallback" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let x = rt.str("a1b2c")
+    let o = rt.new_regexp(rt.str(r"(?<n>\d)"), rt.str("g"))?
+    let replace = rt.key("replace")
+    let all = rt.key("replaceAll")
+    let sub = rt.str(r"<$<n>:$1:$01:$&:$$>")
+    assert rt.to_text(rt.invoke(x, replace, [o, sub])?)? == "a<1:1:1:1:$$>b<2:2:2:2:$$>c"
+    let m = rt.add_mod(NativeMod { f: rx_test_callback })
+    let cb = rt.new_native(m, 0, "offset", 3)
+    assert rt.to_text(rt.invoke(x, all, [o, cb])?)? == "a1b3c"
+    let single = rt.new_regexp(rt.str("a"), EMPTY_STRING)?
+    assert (try rt.invoke(x, all, [single, sub])).is_err()
+    let a = rt.str("aba")
+    let sep = rt.str("a")
+    let dash = rt.str("-")
+    assert rt.to_text(rt.invoke(a, all, [sep, dash])?)? == "-b-"
+    assert rt.to_text(rt.invoke(a, all, [EMPTY_STRING, dash])?)? == "-a-b-a-"
+    assert rt.to_text(rt.invoke(a, replace, [rt.str("b"), rt.str(r"$&$'")])?)? == "abaa"
+    assert rt.length_of(rt.invoke(a, rt.key("split"), [sep])?)? == 3
+    let bad = rt.new_native(m, 1, "bad", 1)
+    rt.set(o, js.sym.EXEC, bad)?
+    let k = rt.key("test")
+    assert (try rt.invoke(o, k, [x])).is_err()
+    let miss = rt.new_native(m, 2, "miss", 1)
+    rt.set(o, js.sym.EXEC, miss)?
+    assert rt.invoke(o, k, [x])? == FALSE
+}
+
+test "regexp matchAll inherits iterator behavior and survives cache eviction" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let o = rt.new_regexp(rt.str("a"), rt.str("g"))?
+    let text = rt.str("aba")
+    let iter = rt.invoke(text, rt.key("matchAll"), [o])?
+    let it = rt.iterate(iter)?
+    assert rt.get_own(rt.proto(P_REGEXP_STRING_ITERATOR).ix(), js.sym.AT_ITERATOR)?.is_none()
+    assert rt.step(it)?.is_some()
+    for i in 0..12u64 { let _ = rt.new_regexp(rt.str_uint(i), EMPTY_STRING)? }
+    let more = rt.step(it)?
+    assert more.is_some()
+    assert rt.get(more ?? NULL, js.sym.INDEX)? == Value.int(2)
+    assert rt.step(it)?.is_none()
+    assert rt.get(o, js.sym.LAST_INDEX)? == Value.int(0)
+}
+
+test "regexp sticky failure, readonly lastIndex and compile" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let o = rt.new_regexp(rt.str("a"), rt.str("y"))?
+    let s = rt.str("ab")
+    rt.set(o, js.sym.LAST_INDEX, Value.int(1))?
+    assert rt.invoke(o, js.sym.EXEC, [s])?.is_null()
+    assert rt.get(o, js.sym.LAST_INDEX)? == Value.int(0)
+    assert rt.invoke(o, rt.key("compile"), [rt.str("b"), rt.str("g")])? == o
+    assert rt.get(rt.invoke(o, js.sym.EXEC, [s])?, js.sym.INDEX)? == Value.int(1)
+    assert rt.define_own(o.ix(), js.sym.LAST_INDEX, Desc.data(Value.int(0), 0))?
+    assert (try rt.invoke(o, js.sym.EXEC, [s])).is_err()
+}
+
+test "many patterns in turn are compiled once each, and literals when they are used" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("var made=[], n=0; for(let i=0;i<40;i++)made.push(new RegExp('^x'+i+'(a|b)$$','i')); function unused(){return /never|used/} unused(); unused()", "a.js")?
+    assert rt.regexp_cache.ticket == 40
+    let v = rt.eval_script("for(let r=0;r<50;r++)for(let i=0;i<40;i++){if(made[i].test('X'+i+'B'))n++;if(/lit(eral)?/.exec('literal')[1])n++} n", "b.js")?
+    assert v == Value.int(4000) && rt.regexp_cache.ticket == 41
+    // More than there is room for, and back to the first ones.
+    let w = rt.eval_script("for(let i=0;i<700;i++)if(!new RegExp('q'+i).test('q'+i))n=-1; for(let i=0;i<40;i++)if(!made[i].test('x'+i+'a')||made[i].test('x'))n=-2; unused().test('used')&&n", "c.js")?
+    assert w == Value.int(4000) && rt.regexp_cache.programs.len() <= RX_KEPT
+    let big = rt.eval_script("let ok=0;for(let i=0;i<60;i++)if(new RegExp('^\\\\p{L}{'+(i+1)+'}','iu').test('é'.repeat(i+1)))ok++; try{'a'.match('[')}catch(e){ok=e.name+ok} ok", "d.js")?
+    assert rt.to_text(big)? == "SyntaxError60" && rt.regexp_cache.weight <= RX_BYTES
+}
+
+test "regexp programs can be shared but lastIndex cannot" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let o = rt.new_regexp(rt.str("a"), rt.str("g"))?
+    let other = rt.construct(rt.proto(F_REGEXP), [o])?
+    assert o != other && rt.regexp_cache.programs.len() == 1
+    let x = rt.str("a")
+    let _ = rt.invoke(o, js.sym.EXEC, [x])?
+    assert rt.get(o, js.sym.LAST_INDEX)? == Value.int(1)
+    assert rt.get(other, js.sym.LAST_INDEX)? == Value.int(0)
+    let ctor = rt.proto(F_REGEXP)
+    rt.set_str(ctor, "input", rt.str("changed"))?
+    assert rt.to_text(rt.get_str(ctor, "$$_")?)? == "changed"
+}
+
+test "regexp literals create fresh objects and run callbacks through the interpreter" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let fresh = rt.eval_script("function make(){return /a/g} let r=make(); r.test('a'); make().lastIndex", "rx.js")?
+    assert fresh == Value.int(0)
+    let pair = rt.eval_script(r"/(?<face>.)/du.exec('😀').indices.groups.face[1]", "rx.js")?
+    assert pair == Value.int(2)
+    let replaced = rt.eval_script(r"'a23b4'.replace(/(\d+)/g, (s,n)=>'['+n+']')", "rx.js")?
+    assert rt.to_text(replaced)? == "a[23]b[4]"
+}
+
+test "regexp legacy state excludes subclass receivers and recovers after a normal match" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let x = rt.str("a")
+    let o = rx_create(mut rt, rt.proto(P_REGEXP), x, EMPTY_STRING, false)?
+    let _ = rt.invoke(o, js.sym.EXEC, [x])?
+    assert (try rt.get_str(rt.proto(F_REGEXP), "lastMatch")).is_err()
+    assert (try rt.invoke(o, rt.key("compile"), [])).is_err()
+    let normal = rt.new_regexp(x, EMPTY_STRING)?
+    let _ = rt.invoke(normal, js.sym.EXEC, [x])?
+    assert rt.get_str(rt.proto(F_REGEXP), "lastMatch")? == x
+}
+
+test "regexp unterminated named substitutions are literal but later dollars expand" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let result = rt.eval_script(r"'a'.replace(/(?<n>a)/, '$<$<$&')", "rx.js")?
+    assert rt.to_text(result)? == r"$<$<a"
+}
+
+test "regexp test preserves exec lookup, lastIndex and legacy captures without a match array" {
+    verify_script("""
+        let r=/(a)?(b)/dg;
+        let found=r.test('xbz');
+        [found,r.lastIndex,RegExp.leftContext,RegExp.lastMatch,RegExp.rightContext,
+         RegExp.$$1,RegExp.$$2,RegExp.lastParen,r.test('xbz'),r.lastIndex].join(':')
+        """, "true:2:x:b:z::b:b:false:0")?
+    verify_script("""
+        let n=0,r=/a/;
+        Object.defineProperty(r,'exec',{get(){n++;return function(s){return {}}}});
+        r.test('xx')+':'+n
+        """, "true:1")?
+    verify_script("let r=/()/g;Object.freeze(r);try{r.test('')}catch(e){e.name}", "TypeError")?
+    verify_script("let r=/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/;r.test('abcdefghij');RegExp.lastParen+RegExp.$$9", "ji")?
+}
+
+test "regexp String methods skip primitive symbol getters but dispatch on wrappers" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let v = rt.eval_script("""
+        let reads = 0;
+        for (const key of [Symbol.match, Symbol.matchAll, Symbol.search, Symbol.replace, Symbol.split]) {
+            Object.defineProperty(Number.prototype, key, {
+                get() { ++reads; return function () { return this.valueOf() }; }
+            });
+        }
+        let s = 'x7y7';
+        s.match(7).index === 1 && Array.from(s.matchAll(7)).length === 2 &&
+            s.search(7) === 1 && s.replace(7, '-') === 'x-y7' &&
+            s.replaceAll(7, '-') === 'x-y-' && s.split(7).join('/') === 'x/y/' &&
+            reads === 0 && s.search(Object(7)) === 7 && reads === 1
+        """, "rx.js")?
+    assert v == TRUE
+}
+
+test "regexp results keep fresh captures, writable metadata and group indices" {
+    verify_script("""
+        let r=/(?<x>a)(b)?(c)(d)(e)/d;
+        let a=r.exec('!acde'), keys=Object.keys(a).join();
+        a.index=5; a.groups.x='edit'; a.indices[1][0]=42;
+        let b=r.exec('!acde');
+        [keys,a.index,b.index,b.input,b.groups.x,b.indices.groups.x===b.indices[1],
+         b.indices[1][0],b[2]===undefined,2 in b.indices,RegExp.lastParen].join('/')
+        """, "0,1,2,3,4,5,index,input,groups,indices/5/1/!acde/a/true/1/true/true/e")?
+    verify_script("""
+        let r=/(a)/g, log=[];
+        let out='aba'.replace(r, (m,c,i)=>{log.push(c+i+':'+r.lastIndex);return 'x'});
+        out+' '+log
+        """, "xbx a0:0,a2:0")?
+}

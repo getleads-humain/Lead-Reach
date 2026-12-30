@@ -1,0 +1,145 @@
+namespace web
+
+test "template contents share an inert owner per document, including nested templates" {
+    verify_page("", """
+        let a = doc.implementation.createHTMLDocument();
+        let b = doc.implementation.createHTMLDocument();
+        a.body.innerHTML = '<template><template><b>hello</b></template></template>';
+        let t = a.body.firstChild, inner = t.content.firstChild, text = inner.content.firstChild.firstChild;
+        let old = t.content.ownerDocument;
+        let target = b.createElement('template').content.ownerDocument;
+        b.adoptNode(t);
+        J(old !== a, old !== target, target !== b, t.ownerDocument === b,
+          inner.ownerDocument === target, text.ownerDocument === target,
+          old.createElement('template').content.ownerDocument === old,
+          Object.prototype.toString.call(old), old.createElement('DIV').localName)
+        """, "true,true,true,true,true,true,true,[object Document],div")?
+}
+
+test "direct adoption of template contents keeps the fragment and host distinct" {
+    verify_page("<template><em title=x>content</em></template>", """
+        let t = doc.body.firstChild, f = t.content, em = f.firstChild;
+        let other = doc.implementation.createHTMLDocument();
+        let same = doc.adoptNode(f) === f && em.ownerDocument === doc;
+        other.adoptNode(f);
+        let direct = f.ownerDocument === other && em.ownerDocument === other &&
+                     t.ownerDocument === doc && f.firstChild === em;
+        let cycle;
+        try { em.appendChild(t) } catch (e) { cycle = e.name }
+        other.adoptNode(t);
+        J(same, direct, cycle, f === t.content, f.ownerDocument !== other,
+          f.ownerDocument === other.createElement('template').content.ownerDocument)
+        """, "true,true,HierarchyRequestError,true,true,true")?
+}
+
+test "removing a child from template contents does not adopt it" {
+    verify_page("", """
+        let host = doc.implementation.createHTMLDocument().createElement('template');
+        host.innerHTML = '<div>hello</div>';
+        let f = host.content, child = f.firstChild, text = child.firstChild;
+        let owner = child.ownerDocument;
+        f.removeChild(child);
+        J(owner !== host.ownerDocument, child.ownerDocument === owner, text.ownerDocument === owner)
+        """, "true,true,true")?
+}
+
+test "adopting template contents reports the actual old document to custom elements" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        let calls = [];
+        customElements.define('x-moved', class extends HTMLElement {
+            adoptedCallback(a, b) { calls.push([a, b]) }
+        });
+        let result = true;
+        for (let dest of [document, document.implementation.createHTMLDocument()]) {
+            let f = document.createElement('template').content, old = f.ownerDocument;
+            let el = f.appendChild(document.createElement('x-moved'));
+            calls.length = 0;
+            dest.adoptNode(f);
+            result = result && calls.length === 1 && calls[0][0] === old &&
+                     calls[0][1] === dest && el.ownerDocument === dest;
+        }
+        result
+        """)? == "true"
+}
+
+test "upgraded elements retain their internals eligibility in template contents" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        customElements.define('x-ready', class extends HTMLElement {});
+        customElements.define('x-off', class extends HTMLElement {
+            static get disabledFeatures() { return ['internals', 'shadow'] }
+        });
+        let f = document.createElement('template').content;
+        let ready = f.appendChild(document.createElement('x-ready'));
+        let off = f.appendChild(document.createElement('x-off'));
+        function refused(el) {
+            try { el.attachInternals() } catch (e) { return e.name === 'NotSupportedError' }
+            return false;
+        }
+        let shadowRefused = false;
+        try { off.attachShadow({mode:'open'}) } catch (e) { shadowRefused = e.name === 'NotSupportedError' }
+        shadowRefused && ready.attachInternals() instanceof ElementInternals && refused(ready) && refused(off)
+        """)? == "true"
+}
+
+test "a scoped registry initialized on template contents supplies feature opt-outs" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        customElements.define('x-allowed', class extends HTMLElement {});
+        let el = document.createElement('x-allowed');
+        let f = document.createElement('template').content;
+        f.append(el);
+        let registry = new CustomElementRegistry();
+        registry.define('x-allowed', class extends HTMLElement {
+            static get disabledFeatures() { return ['shadow', 'internals'] }
+        });
+        registry.initialize(f);
+        let errors = [];
+        try { el.attachInternals() } catch (e) { errors.push(e.name) }
+        try { el.attachShadow({mode: 'open'}) } catch (e) { errors.push(e.name) }
+        el.customElementRegistry === registry &&
+            errors.join() === 'NotSupportedError,NotSupportedError'
+        """)? == "true"
+}
+
+test "initializing the template owner document does not initialize its fragments" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        customElements.define('x-on', class extends HTMLElement {});
+        customElements.define('x-no-shadow', class extends HTMLElement {
+            static get disabledFeatures() { return ['shadow'] }
+        });
+        let f = document.createElement('template').content;
+        let el = f.appendChild(document.createElement('x-on'));
+        let off = f.appendChild(document.createElement('x-no-shadow'));
+        let registry = new CustomElementRegistry();
+        registry.initialize(f.ownerDocument);
+        let refused = false;
+        try { off.attachShadow({mode:'open'}) } catch (e) { refused = e.name === 'NotSupportedError' }
+        let detached = el.customElementRegistry === null && off.customElementRegistry === null;
+        let attached = el.attachInternals() instanceof ElementInternals;
+        registry.initialize(f);
+        detached && attached && refused && el.customElementRegistry === registry
+        """)? == "true"
+}
+
+test "ordinary imports into an initialized template owner use its registry" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        let dest = document.createElement('template').content.ownerDocument;
+        let registry = new CustomElementRegistry();
+        registry.initialize(dest);
+        let source = document.querySelector('iframe').contentDocument;
+        let f = source.createElement('template').content;
+        let el = f.appendChild(source.createElement('x-label'));
+        let copy = dest.importNode(el, true);
+        el.customElementRegistry === null && copy.ownerDocument === dest &&
+            copy.customElementRegistry === registry
+        """)? == "true"
+}

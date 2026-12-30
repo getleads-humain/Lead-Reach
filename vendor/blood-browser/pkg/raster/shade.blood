@@ -1,0 +1,323 @@
+/// Turns a `Source` into rows of premultiplied pixels.
+namespace raster
+
+/// A `Source` made ready for one canvas transform.
+struct Shader {
+    kind: Kind
+    /// The colour of a `Solid`, premultiplied.
+    solid: u32 = 0
+    /// Device pixels to the shader's own space.
+    inv: base.Affine = base.IDENTITY
+    spread: Spread = .Pad
+    straight: bool = false
+    /// Interval `i` runs from `at[i]` to `at[i + 1]`; its colour at `t` is `f * t + b`.
+    at: Vec<f32> = []
+    f: Vec<Rgba> = []
+    b: Vec<Rgba> = []
+    /// Geometry left after `inv`; see each kind.
+    p0: f32 = 0.0
+    p1: f32 = 0.0
+    p2: f32 = 0.0
+    p3: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+enum Kind {
+    /// Paints nothing: a degenerate gradient or an unusable transform.
+    Nothing
+    Solid
+    /// t = x
+    Linear
+    /// t = |p| * p0 + p1
+    Circles
+    /// Two circles with different centres, solved per pixel: p0 = distance of the centres,
+    /// p1 = r0, p2 = r1 - r0, all after the first centre moved to the origin.
+    Cone
+    /// t = angle / 2pi after the start ray has been rotated to +x.
+    Conic
+    /// An image; geometry is in `Texture`.
+    Image
+}
+
+@derive(Copy, Show)
+struct Rgba { r: f32, g: f32, b: f32, a: f32 }
+
+fn Shader.nothing() -> Shader { Shader { kind: .Nothing } }
+
+fn shader(s: Source, m: base.Affine) -> Shader {
+    match s {
+        .Solid(c) => Shader { kind: .Solid, solid: premul(c) }
+        .Linear { from, to, stops, spread, straight } => {
+            let dx = to.x - from.x
+            let dy = to.y - from.y
+            let l = dx * dx + dy * dy
+            if !(l > 0.0) || stops.len() == 0 { return Shader.nothing() }
+            // The space where `from` is 0 and `to` is 1 along x.
+            let g = base.Affine { a: dx, b: dy, c: 0.0 - dy, d: dx, e: from.x, f: from.y }
+            let .Some(inv) = invert(m.mul(g)) else { return Shader.nothing() }
+            with_stops(Shader { kind: .Linear, inv, spread, straight }, stops)
+        }
+        .Radial { c0, r0, c1, r1, stops, spread, map, straight } => {
+            if stops.len() == 0 || !(r0 >= 0.0) || !(r1 >= 0.0) { return Shader.nothing() }
+            let shift = base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: c0.x, f: c0.y }
+            let .Some(inv) = invert(m.mul(map).mul(shift)) else { return Shader.nothing() }
+            let cx = c1.x - c0.x
+            let cy = c1.y - c0.y
+            let dist = (cx * cx + cy * cy).sqrt()
+            let dr = r1 - r0
+            if dist == 0.0 {
+                if dr == 0.0 { return Shader.nothing() }
+                return with_stops(Shader { kind: .Circles, inv, spread, straight, p0: 1.0 / dr, p1: 0.0 - r0 / dr }, stops)
+            }
+            // Turn the second centre onto the x axis.
+            let turn = base.Affine { a: cx / dist, b: 0.0 - cy / dist, c: cy / dist, d: cx / dist, e: 0.0, f: 0.0 }
+            with_stops(Shader { kind: .Cone, inv: turn.mul(inv), spread, straight, p0: dist, p1: r0, p2: dr }, stops)
+        }
+        .Conic { center, angle, stops, spread, straight } => {
+            if stops.len() == 0 { return Shader.nothing() }
+            let shift = base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: center.x, f: center.y }
+            let .Some(inv) = invert(m.mul(shift)) else { return Shader.nothing() }
+            // Place the seam before approximating atan. An angular error
+            // across the wrap can otherwise switch the first and last stops.
+            if !angle.is_finite() { return Shader.nothing() }
+            let (sn, cs) = (1.570796327 - angle).sin_cos()
+            let turn = base.Affine { a: cs, b: sn, c: -sn, d: cs, e: 0.0, f: 0.0 }
+            with_stops(Shader { kind: .Conic, inv: turn.mul(inv), spread, straight }, stops)
+        }
+    }
+}
+
+/// `None` when the transform squashes the plane or isn't finite.
+pub fn invert(m: base.Affine) -> Option<base.Affine> {
+    let a = m.a.to_f64()
+    let b = m.b.to_f64()
+    let c = m.c.to_f64()
+    let d = m.d.to_f64()
+    let e = m.e.to_f64()
+    let f = m.f.to_f64()
+    let det = a * d - b * c
+    if !(det.abs() > 1.0e-30) || !det.is_finite() || !e.is_finite() || !f.is_finite() { return .None }
+    let k = 1.0 / det
+    let r = base.Affine {
+        a: (d * k).to_f32()
+        b: (0.0 - b * k).to_f32()
+        c: (0.0 - c * k).to_f32()
+        d: (a * k).to_f32()
+        e: ((c * f - d * e) * k).to_f32()
+        f: ((b * e - a * f) * k).to_f32()
+    }
+    if (r.a + r.b + r.c + r.d + r.e + r.f).is_finite() { .Some(r) } else { .None }
+}
+
+priv fn stop_color(c: base.Color, straight: bool) -> Rgba {
+    let a = c.a.to_f32() / 255.0
+    let k = if straight { 1.0 / 255.0 } else { a / 255.0 }
+    Rgba { r: c.r.to_f32() * k, g: c.g.to_f32() * k, b: c.b.to_f32() * k, a }
+}
+
+/// Builds the intervals. Offsets are clamped and made to rise, as CSS and canvas both ask.
+priv fn with_stops(move s: Shader, stops: Vec<Stop>) -> Shader {
+    let first = stop_color(stops[0].color, s.straight)
+    // Before the first stop: its colour, for everything below.
+    s.at.push(-3.0e38)
+    s.f.push(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+    s.b.push(first)
+    let pc = first
+    let pt = clamp32(stops[0].at, 0.0, 1.0)
+    for i in 1..stops.len() {
+        let t = max32(pt, clamp32(stops[i].at, 0.0, 1.0))
+        let c = stop_color(stops[i].color, s.straight)
+        if t > pt {
+            let k = 1.0 / (t - pt)
+            let f = Rgba { r: (c.r - pc.r) * k, g: (c.g - pc.g) * k, b: (c.b - pc.b) * k, a: (c.a - pc.a) * k }
+            s.at.push(pt)
+            s.b.push(Rgba { r: pc.r - f.r * pt, g: pc.g - f.g * pt, b: pc.b - f.b * pt, a: pc.a - f.a * pt })
+            s.f.push(f)
+        }
+        pt = t
+        pc = c
+    }
+    s.at.push(pt)
+    s.f.push(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+    s.b.push(pc)
+    s.at.push(3.0e38)
+    s
+}
+
+/// Writes device pixels `x..` of row `y` into `out`, which holds whole pixels and has room for
+/// a multiple of eight.
+fn shade_row(s: Shader, x: i32, y: i32, n: u64, mut out: [u8]) {
+    // At the pixel's centre.
+    let px = x.to_f32() + 0.5
+    let py = y.to_f32() + 0.5
+    let gx = s.inv.a * px + s.inv.c * py + s.inv.e
+    let gy = s.inv.b * px + s.inv.d * py + s.inv.f
+    let step = std.simd.f32x8.from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let sx = step * splat8(s.inv.a)
+    let sy = step * splat8(s.inv.b)
+    let dith = dither8(x.to_u32(), y.to_u32())
+    let at: u64 = 0
+    let near: u64 = 0
+    while at < n {
+        let o = at.to_f32()
+        let vx = splat8(gx + o * s.inv.a) + sx
+        let vy = splat8(gy + o * s.inv.b) + sy
+        // Pixels outside a cone get NaN, which comes out transparent.
+        let t = match s.kind {
+            .Linear => vx
+            .Circles => vsqrt(vx * vx + vy * vy) * splat8(s.p0) + splat8(s.p1)
+            .Cone => cone8(vx, vy, s.p0, s.p1, s.p2)
+            _ => fract8(unit_angle(vx, vy))
+        }
+        let t = match s.spread {
+            .Pad => t
+            .Repeat => fract8(t)
+            .Reflect => {
+                let u = t - splat8(1.0)
+                let w = u - splat8(2.0) * floor8(u * splat8(0.5)) - splat8(1.0)
+                vmax(w, splat8(0.0) - w)
+            }
+        }
+        store_grad(s, t, dith, mut near, mut out, at * 4)
+        at += 8
+    }
+}
+
+/// Looks up colours for eight positions. `near` remembers the last interval.
+@inline
+priv fn store_grad(s: Shader, t: simd<f32, 8>, dith: simd<f32, 8>, mut near: u64, mut out: [u8], at: u64) {
+    let hit = (t >= splat8(s.at[near])) & (t < splat8(s.at[near + 1]))
+    if !std.simd.boolx8.all(hit) {
+        near = interval(s.at, std.simd.f32x8.lane(t, 0))
+        hit = (t >= splat8(s.at[near])) & (t < splat8(s.at[near + 1]))
+    }
+    if std.simd.boolx8.all(hit) {
+        let f = s.f[near]
+        let b = s.b[near]
+        let p = Px8 {
+            r: splat8(f.r) * t + splat8(b.r)
+            g: splat8(f.g) * t + splat8(b.g)
+            b: splat8(f.b) * t + splat8(b.b)
+            a: splat8(f.a) * t + splat8(b.a)
+        }
+        finish_grad(s.straight, p, dith, mut out, at)
+        return
+    }
+    let ts = std.simd.f32x8.to_array(t)
+    let r: [f32; 8] = [0.0; 8]
+    let g: [f32; 8] = [0.0; 8]
+    let b: [f32; 8] = [0.0; 8]
+    let a: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        let v = ts[i]
+        if v != v { continue }
+        let k = interval(s.at, v)
+        let f = s.f[k]
+        let c = s.b[k]
+        r[i] = f.r * v + c.r
+        g[i] = f.g * v + c.g
+        b[i] = f.b * v + c.b
+        a[i] = f.a * v + c.a
+    }
+    let p = Px8 {
+        r: std.simd.f32x8.from_array(r), g: std.simd.f32x8.from_array(g)
+        b: std.simd.f32x8.from_array(b), a: std.simd.f32x8.from_array(a)
+    }
+    finish_grad(s.straight, p, dith, mut out, at)
+}
+
+@inline
+priv fn finish_grad(straight: bool, p: Px8, dith: simd<f32, 8>, mut out: [u8], at: u64) {
+    let q = if straight { Px8 { r: p.r * p.a, g: p.g * p.a, b: p.b * p.a, a: p.a } } else { p }
+    // Never brighter than its alpha, or the pixel wouldn't be a colour.
+    let z = splat8(0.0)
+    let d = Px8 { r: vmax(z, vmin(q.r + dith, q.a)), g: vmax(z, vmin(q.g + dith, q.a)), b: vmax(z, vmin(q.b + dith, q.a)), a: q.a }
+    store_px8(d, mut out, at)
+}
+
+/// The interval holding `t`; the last one for NaN.
+priv fn interval(at: Vec<f32>, t: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = at.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if at[mid] <= t { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Skia's 8x8 ordered dither, less than half a level either way, for the eight pixels from `x`.
+@overflow(wrap)
+priv fn dither8(x: u32, y: u32) -> simd<f32, 8> {
+    let v: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        let ix: u64 = i
+        let a = x + ix.to_u32()
+        let b = y ^ a
+        let m = ((b & 1) << 5) | ((a & 1) << 4) | ((b & 2) << 2) | ((a & 2) << 1) | ((b & 4) >> 1) | ((a & 4) >> 2)
+        v[ix] = (m.to_f32() * (2.0 / 128.0) - 63.0 / 128.0) * (1.0 / 255.0)
+    }
+    std.simd.f32x8.from_array(v)
+}
+
+@inline(always)
+priv fn floor8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(v)
+    std.simd.f32x8.from_array([a[0].floor(), a[1].floor(), a[2].floor(), a[3].floor(), a[4].floor(), a[5].floor(), a[6].floor(), a[7].floor()])
+}
+
+@inline(always)
+priv fn fract8(v: simd<f32, 8>) -> simd<f32, 8> { v - floor8(v) }
+
+/// The angle of (x, y) in turns, clockwise from +x on a y-down canvas. Skia's polynomial.
+@inline
+priv fn unit_angle(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let z = splat8(0.0)
+    let ax = vmax(x, z - x)
+    let ay = vmax(y, z - y)
+    let s = vmin(ax, ay) / vmax(ax, ay)
+    let q = s * s
+    let p = s * (splat8(0.159_121_170_639_991_76) + q * (splat8(-0.051_853_969_693_183_9) + q * (splat8(0.024_761_019_274_592_4) + q * splat8(-0.007_054_738_234_728_57))))
+    let p = sel(ax < ay, splat8(0.25) - p, p)
+    let p = sel(x < z, splat8(0.5) - p, p)
+    let p = sel(y < z, splat8(1.0) - p, p)
+    // At the centre itself.
+    sel(p == p, p, z)
+}
+
+/// The larger t whose circle passes through each point, as the canvas standard defines it.
+priv fn cone8(vx: simd<f32, 8>, vy: simd<f32, 8>, dist: f32, r0: f32, dr: f32) -> simd<f32, 8> {
+    let xs = std.simd.f32x8.to_array(vx)
+    let ys = std.simd.f32x8.to_array(vy)
+    let out: [f32; 8] = [0.0; 8]
+    let d = dist.to_f64()
+    let r = r0.to_f64()
+    let k = dr.to_f64()
+    let a = d * d - k * k
+    for i in 0..8 {
+        let x = xs[i].to_f64()
+        let y = ys[i].to_f64()
+        let b = x * d + r * k
+        let c = x * x + y * y - r * r
+        out[i] = cone_t(a, b, c, r, k, d).to_f32()
+    }
+    std.simd.f32x8.from_array(out)
+}
+
+priv fn cone_t(a: f64, b: f64, c: f64, r0: f64, dr: f64, d: f64) -> f64 {
+    let nan = std.f64.from_bits(0x7FF8_0000_0000_0000)
+    if a.abs() < 1.0e-7 * d * d {
+        let t = c / (2.0 * b)
+        return if r0 + t * dr >= 0.0 { t } else { nan }
+    }
+    let disc = b * b - a * c
+    if !(disc >= 0.0) { return nan }
+    let q = disc.sqrt()
+    let t0 = (b + q) / a
+    let t1 = (b - q) / a
+    let hi = if t0 > t1 { t0 } else { t1 }
+    let lo = if t0 > t1 { t1 } else { t0 }
+    if r0 + hi * dr >= 0.0 { return hi }
+    if r0 + lo * dr >= 0.0 { return lo }
+    nan
+}

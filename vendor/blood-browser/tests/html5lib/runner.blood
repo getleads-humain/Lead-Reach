@@ -1,0 +1,258 @@
+/// Test-only sink compiled beside the tokenizer in a disposable copy of the package.
+namespace html
+
+priv fn capture_tag(mut p: Parser, doc: dom.Document) {
+    let name = base.own(doc.atoms.text(p.tag_name))
+    if p.is_end {
+        p.tokens.push(["EndTag", move name])
+    } else {
+        p.last_start = p.tag_name
+        let fields: Vec<str> = ["StartTag", move name, if p.self_closing { "1" } else { "0" }]
+        for a in p.attrs {
+            fields.push(base.own(doc.atoms.text(a.name)))
+            fields.push(base.own(a.value))
+        }
+        p.tokens.push(move fields)
+    }
+}
+
+priv fn optional(v: Option<str>) -> str {
+    if v is .Some(s) { return "+$s" }
+    ""
+}
+
+priv fn capture_doctype(mut p: Parser, d: DoctypeToken) {
+    p.tokens.push(["DOCTYPE", optional(d.name), optional(d.public_id), optional(d.system_id), if d.quirks { "0" } else { "1" }])
+}
+
+priv fn token_output(a: Vec<str>) -> str {
+    let p = Parser.new(Options {})
+    let doc = dom.Document.new()
+    p.capture = true
+    p.state = match a[2] {
+        "RCDATA state" => .Rcdata
+        "RAWTEXT state" => .Rawtext
+        "Script data state" => .Script
+        "PLAINTEXT state" => .Plaintext
+        "CDATA section state" => .Cdata
+        _ => .Data
+    }
+    p.last_start = doc.atoms.intern(a[3])
+    let text: str = ""
+    let cr = false
+    push_newlines(mut text, a[1], mut cr)
+    let width = std.num.parse_u64(a[4]) ?? 0
+    if width == 0 { tokenize(mut p, mut doc, text) } else {
+        let start: u64 = 0
+        while start < text.len() {
+            let end = std.num.min(start + width, text.len())
+            while !text.is_char_boundary(end) { end += 1 }
+            p.at = 0
+            tokenize(mut p, mut doc, text[start..end])
+            start = end
+        }
+    }
+    tokenize_end(mut p, mut doc)
+    std.json.encode(p.tokens)
+}
+
+priv fn ns_label(ns: dom.Ns) -> str {
+    match ns {
+        .Svg => "svg "
+        .MathMl => "math "
+        .XLink => "xlink "
+        .Xml => "xml "
+        .XmlNs => "xmlns "
+        _ => ""
+    }
+}
+
+priv fn dump_children(mut out: str, d: dom.Document, parent: base.NodeId, prefix: str) {
+    let id = d.at(parent).first
+    while id.is_some() {
+        let n = d.at(id)
+        let name = d.atoms.text(n.name)
+        out.push(prefix)
+        match n.kind {
+            .Element => {
+                out.push("<${ns_label(n.ns)}$name>\n")
+                let attrs: Vec<str> = []
+                for a in n.attrs {
+                    attrs.push("${ns_label(a.ns)}${d.atoms.text(a.name)}=\"${a.value}\"")
+                }
+                attrs.sort()
+                for attr in attrs { out.push("$prefix  $attr\n") }
+                if n.content.is_some() {
+                    out.push("$prefix  content\n")
+                    dump_children(mut out, d, n.content, "$prefix    ")
+                } else { dump_children(mut out, d, id, "$prefix  ") }
+            }
+            .Comment => { out.push("<!-- ${n.text} -->\n") }
+            .ProcessingInstruction => { out.push("<?$name ${n.text}?>\n") }
+            .Doctype => {
+                out.push("<!DOCTYPE $name")
+                if n.text != "\0" {
+                    let ids = n.text.split("\0")
+                    out.push(" \"${ids[0]}\" \"${ids[1]}\"")
+                }
+                out.push(">\n")
+            }
+            _ => { out.push("\"${n.text}\"\n") }
+        }
+        id = n.next
+    }
+}
+
+// Scripted fixtures supply literal writes and simple attribute mutations. Only run an
+// operation when the parser really stops for a script with the corresponding source.
+priv fn scripts(mut p: Parser, mut d: dom.Document, cases: Vec<Vec<str>>, eof: bool) {
+    if eof { p.finish() }
+    let step = p.run(mut d)
+    while !(step is .Done) {
+        if step is .NeedInput && !p.has_insertion_point() { break }
+        let wrote = false
+        if step is .Script(id) {
+            let child = d.at(id).first
+            if child.is_some() {
+                let vars: Map<str, base.NodeId> = Map.new()
+                for j in 1..cases.len() {
+                    let op = cases[j]
+                    if op[0] != d.at(child).text { continue }
+                    if op[1] == "pick" {
+                        let n = d.at(d.root).first
+                        while n.is_some() {
+                            if d.at(n).kind is .Element && d.atoms.text(d.at(n).name) == op[3] {
+                                vars.insert(base.own(op[2]), n)
+                                break
+                            }
+                            n = d.next_in(n, d.root)
+                        }
+                    } else if op[1] == "remove-root" {
+                        let n = d.at(d.root).first
+                        while n.is_some() && !(d.at(n).kind is .Element) { n = d.at(n).next }
+                        if n.is_some() { d.remove(n) }
+                    } else if op[1] == "append" {
+                        let n = vars.get(op[2]) ?? base.NO_NODE
+                        let root = d.root
+                        if n.is_some() { d.append(root, n) }
+                    } else if op[1] == "write" {
+                        step = p.write(mut d, op[2])
+                        wrote = true
+                    } else {
+                        let key = d.atoms.intern(op[4])
+                        let index = std.num.parse_u64(op[3]) ?? 0
+                        for i in 0..d.nodes.len() {
+                            if !(d.nodes[i].kind is .Element) { continue }
+                            let a = if op[1] == "id" { d.nodes[i].id } else { d.nodes[i].name }
+                            if d.atoms.text(a) != op[2] { continue }
+                            if index == 0 {
+                                d.set_attr(base.NodeId { ix: i.to_u32() }, key, op[5])
+                                break
+                            }
+                            index -= 1
+                        }
+                    }
+                }
+            }
+        }
+        if !wrote { step = p.run(mut d) }
+    }
+}
+
+priv fn tree_output(cases: Vec<Vec<str>>) -> str {
+    let a = cases[0]
+    let d = dom.Document.new()
+    let p = Parser.new(Options { scripting: a[2] == "1", shadow_roots: false })
+    if a[0] == "encoding" {
+        let b: Vec<u8> = []
+        for c in a[1].chars() { b.push(c.to_u8()) }
+        p.feed(mut d, b)
+        scripts(mut p, mut d, cases, true)
+        if p.late_encoding().len() > 0 {
+            let retry = Parser.new(Options { scripting: a[2] == "1", charset: p.late_encoding() })
+            let fresh = dom.Document.new()
+            retry.feed(mut fresh, b)
+            scripts(mut retry, mut fresh, cases, true)
+            return lowered(fresh.encoding)
+        }
+        return lowered(d.encoding)
+    }
+    let root = d.root
+    if a[3] != "" {
+        let ctx = d.atoms.intern(a[3])
+        let ns: dom.Ns = if a[4] == "svg" { .Svg } else if a[4] == "math" { .MathMl } else { .Html }
+        let context = d.create_element_ns(ctx, ns)
+        root = parse_fragment_with(mut d, context, a[1], Options { scripting: a[2] == "1", shadow_roots: false })
+    } else {
+        let width = std.num.parse_u64(a[5]) ?? 0
+        if width == 0 {
+            p.feed_text(mut d, a[1])
+            scripts(mut p, mut d, cases, true)
+        } else {
+            // Use explicit UTF-8 for tree fixtures, including split multibyte scalars.
+            let stream = Parser.new(Options { scripting: a[2] == "1", shadow_roots: false, charset: "utf-8" })
+            let b: [u8] = a[1]
+            let i: u64 = 0
+            while i < b.len() {
+                let end = std.num.min(i + width, b.len())
+                stream.feed(mut d, b[i..end])
+                i = end
+                scripts(mut stream, mut d, cases, false)
+            }
+            scripts(mut stream, mut d, cases, true)
+        }
+    }
+    let out: str = ""
+    dump_children(mut out, d, root, "| ")
+    out
+}
+
+/// html5lib supplies partial token streams, not DOMs. Use the same markup writers as serialize.
+priv fn serialize_tokens(cases: Vec<Vec<str>>) -> str {
+    let d = dom.Document.new()
+    let out: str = ""
+    let parent = d.root
+    for i in 1..cases.len() {
+        let a = cases[i]
+        let kind: view str = a[0]
+        if kind == "StartTag" || kind == "EndTag" || kind == "EmptyTag" {
+            let name = d.atoms.intern(a[1])
+            let ns = xml_ns(a[2])
+            let n = d.create_element_ns(name, ns)
+            let j: u64 = 3
+            while j + 2 < a.len() {
+                let key = d.atoms.intern(a[j])
+                d.set_attr_ns(n, key, xml_ns(a[j + 1]), base.NO_ATOM, a[j + 2])
+                j += 3
+            }
+            let closing = kind == "EndTag"
+            tag_markup(mut out, d, d.at(n), closing, false)
+            if !closing { out.push(">") }
+            if closing { parent = d.root } else if kind == "StartTag" { parent = n }
+        } else {
+            let id = if kind == "Doctype" { d.create_doctype(a[1], a[2], a[3]) }
+                else if kind == "Comment" { d.create_comment(a[1]) } else { d.create_text(a[1]) }
+            d.append(parent, id)
+            leaf_markup(mut out, d, d.at(id), true, false)
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf) ?? 0) > 0 {}
+    let lines = (buf.to_str() ?? "").lines()
+    for line in lines {
+        if line.len() == 0 { continue }
+        let cases: Vec<Vec<str>> = std.json.decode(line) ?? []
+        if cases.len() == 0 { return 2 }
+        let output = match cases[0][0] {
+            "tokenizer" => token_output(cases[0])
+            "serializer" => serialize_tokens(cases)
+            _ => tree_output(cases)
+        }
+        std.sys.Stdio.write_out("${std.json.encode(output)}\n") ?? ()
+    }
+    0
+}

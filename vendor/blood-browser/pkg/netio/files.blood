@@ -1,0 +1,215 @@
+namespace net
+
+priv fn read_local_file(path: str, sample: Option<FileSample>) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let limit: u64 = 268435456
+    let .Some(s) = sample else { return std.sys.Fs.read_regular_bounded(path, limit)? }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len > limit || st.len != s.size || s.head > st.len || s.tail > st.len - s.head {
+        fail std.sys.io(.Invalid, path)
+    }
+    let data = std.bytes.Bytes.with_capacity(s.head + s.tail)
+    let _ = std.sys.Fs.read_at(fd, 0, s.head, mut data)?
+    let _ = std.sys.Fs.read_at(fd, st.len - s.tail, s.tail, mut data)?
+    if data.len() != s.head + s.tail { fail std.sys.io(.Invalid, path) }
+    move data
+}
+
+/// Capture host defaults on the owning thread before calling run or run_cycle.
+pub fn host_paths(config: Config) -> Config needs { std.sys.Env } {
+    let c = config.clone()
+    if std.os.target() is .Windows {
+        if c.home.is_empty() { c.home = std.sys.Env.var("USERPROFILE") ?? "" }
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        if c.data_home.is_empty() { c.data_home = local.clone() }
+        if c.profile_dir.is_empty() && !local.is_empty() { c.profile_dir = std.path.join(local, "blood-browser") }
+        if c.font_dirs.is_empty() {
+            let system = std.sys.Env.var("SystemRoot") ?? "C:/Windows"
+            c.font_dirs.push(std.path.join(system, "Fonts"))
+            if !local.is_empty() { c.font_dirs.push(std.path.join(local, "Microsoft/Windows/Fonts")) }
+        }
+        return c
+    }
+    if c.home.is_empty() { c.home = std.sys.Env.var("HOME") ?? "" }
+    if c.data_home.is_empty() { c.data_home = std.sys.Env.var("XDG_DATA_HOME") ?? "${c.home}/.local/share" }
+    if c.font_config.is_empty() { c.font_config = std.sys.Env.var("FONTCONFIG_FILE") ?? "/etc/fonts/fonts.conf" }
+    if c.profile_dir.is_empty() && !c.home.is_empty() {
+        let root = std.sys.Env.var("XDG_CACHE_HOME") ?? (if std.os.target() is .MacOs { "${c.home}/Library/Caches" } else { "${c.home}/.cache" })
+        c.profile_dir = std.path.join(root, "blood-browser")
+    }
+    c
+}
+
+priv fn profile_name(c: Config, name: str) -> bool {
+    !c.profile_dir.is_empty() && !name.is_empty() && !name.starts_with(".") && !name.contains("/") && !name.contains("\0")
+        && (!(std.os.target() is .Windows) || (!name.contains("\\") && !name.contains(":")))
+}
+
+priv fn load_profile(c: Config, name: str) -> Vec<u8> needs { std.sys.Fs } {
+    if !profile_name(c, name) { return [] }
+    let path = std.path.join(c.profile_dir, name)
+    let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { return [] }
+    if !(s.kind is .File) || s.len > 64_000_000 { return [] }
+    std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow(path, 64_000_000) ?? std.bytes.Bytes.new())
+}
+
+priv fn save_profile(c: Config, name: str, bytes: [u8]) needs { std.sys.Fs } {
+    if !profile_name(c, name) || bytes.len() > 64_000_000 { return }
+    let _ = try std.sys.Fs.make_dir_all(c.profile_dir)
+    let _ = try std.sys.Fs.write_atomic(std.path.join(c.profile_dir, name), bytes)
+}
+
+/// Retain the discovery inputs, not just the resulting files. Directory
+/// identity/ctime catches additions and replacements. Missing paths are
+/// negative probes. Never reuse a partial scan or an ambiguous timestamp.
+priv struct Watch {
+    entries: Vec<FontFile> = []
+    valid: bool = true
+}
+
+priv fn watched_stat(mut w: Watch, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { w.entries.push(FontFile { path:path.clone(), size:0, mtime:0 }) }
+            else { w.valid = false }
+            return .None
+        }
+    }
+    if st.inode == 0 || st.changed.ns == 0 { w.valid = false }
+    w.entries.push(FontFile { path:path.clone(), size:st.len, mtime:st.modified.ns,
+        dev:st.dev, ino:st.inode, ctime:st.changed.ns })
+    .Some(st)
+}
+
+priv fn unchanged(files: Vec<FontFile>) -> bool needs { std.sys.Fs } {
+    for f in files {
+        let st = std.sys.Fs.stat(f.path) catch {
+            std.sys.IoError { kind, .. } => {
+                if f.ino == 0 && kind is .NotFound { continue }
+                return false
+            }
+        }
+        if f.ino == 0 || f.ino != st.inode || f.dev != st.dev || f.ctime != st.changed.ns
+            || f.size != st.len || f.mtime != st.modified.ns { return false }
+    }
+    true
+}
+
+/// Read the directory and include elements of a fontconfig file. Do not expand
+/// entities or execute external tools. Bound includes, symlink cycles and tree depth.
+priv fn font_config(c: Config, path: str, mut dirs: Vec<str>, mut seen: Set<str>, mut watch: Watch, depth: u64) needs { std.sys.Fs } {
+    if depth > 8 || seen.len() >= 512 || !seen.insert(path.clone()) { return }
+    let .Some(s) = watched_stat(mut watch,path) else { return }
+    if s.kind is .Dir {
+        let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => { watch.valid = false; return } }
+        for entry in entries {
+            if entry.name.ends_with(".conf") { font_config(c, std.path.join(path, entry.name), mut dirs, mut seen, mut watch, depth + 1) }
+        }
+        return
+    }
+    if !(s.kind is .File) || s.len > 1_000_000 { return }
+    let xml = std.sys.Fs.read_text(path) catch { _ => { watch.valid = false; return } }
+    let parent = std.path.parent(path) ?? "/etc/fonts"
+    let pos: u64 = 0
+    while (try xml.find_from("<", pos)).ok() is .Some(i) {
+        if xml[i..].starts_with("<!--") {
+            let .Some(end) = (try xml.find_from("-->", i + 4)).ok() else { break }
+            pos = end + 3
+            continue
+        }
+        let .Some(end) = (try xml.find_from(">", i + 1)).ok() else { break }
+        pos = end + 1
+        let tag = net.own(xml[i + 1..end])
+        let include = tag.starts_with("include")
+        if !include && !tag.starts_with("dir") { continue }
+        let .Some(stop) = (try xml.find_from("<", pos)).ok() else { break }
+        let val = net.own(xml[pos..stop]).trim()
+        if val.is_empty() { continue }
+        if val.starts_with("~/") { val = "${c.home}${val[1..]}" }
+        else if !val.starts_with("/") {
+            if !tag.contains("xdg") { val = std.path.join(parent, val) }
+            else if include { val = std.path.join("${c.home}/.config", val) }
+            else { val = std.path.join(c.data_home, val) }
+        }
+        if include { font_config(c, val, mut dirs, mut seen, mut watch, depth + 1) } else { dirs.push(move val) }
+    }
+}
+
+priv fn list_fonts(c: Config, mut watch: Watch) -> Vec<FontFile> needs { std.sys.Fs } {
+    let dirs = c.font_dirs.clone()
+    let seen: Set<str> = Set.new()
+    if dirs.is_empty() && !(std.os.target() is .Windows) {
+        if std.os.target() is .MacOs {
+            dirs = ["/System/Library/Fonts", "/Library/Fonts", "/Network/Library/Fonts", "${c.home}/Library/Fonts"]
+        } else {
+            font_config(c, c.font_config, mut dirs, mut seen, mut watch, 0)
+            if dirs.is_empty() { dirs = ["/usr/share/fonts", "/usr/local/share/fonts", "${c.home}/.fonts", "${c.data_home}/fonts"] }
+        }
+    }
+    let visited: Set<str> = Set.new()
+    let files: Vec<FontFile> = []
+    while (try dirs.pop()).ok() is .Some(dir) && visited.len() < 16384 && files.len() < 100000 {
+        let .Some(st) = watched_stat(mut watch,dir) else { continue }
+        if !(st.kind is .Dir) || !visited.insert("${st.dev}:${st.inode}") { continue }
+        let items = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { watch.valid = false; continue } }
+        for item in items {
+            if item.name.starts_with(".") { continue }
+            let n = net.lower(item.name)
+            let supported = n.ends_with(".ttf") || n.ends_with(".otf") || n.ends_with(".ttc") || n.ends_with(".otc") || n.ends_with(".woff") || n.ends_with(".woff2")
+                || n.ends_with(".pfb") || n.ends_with(".pfa") || n.ends_with(".t1") || n.ends_with(".dfont")
+            // Recheck ambiguous entries and symlinks. Skip the stat only for
+            // ordinary files we know we could not use (e.g. X11 bitmaps).
+            if !supported && item.kind is .File { continue }
+            let path = std.path.join(dir, item.name)
+            let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { watch.valid = false; continue }
+            if s.kind is .Dir { dirs.push(move path); continue }
+            if supported && s.kind is .File {
+                files.push(FontFile { path: move path, size: s.len, mtime: s.modified.ns, dev:s.dev, ino:s.inode, ctime:s.changed.ns })
+            }
+        }
+    }
+    if !dirs.is_empty() || watch.entries.len() > 32768 { watch.valid = false }
+    files.sort_by({ a, b => a.path.cmp(b.path) })
+    files
+}
+
+/// Check the same system sources used for pages, without making a network
+/// request or giving the rendering packages any access to them.
+pub fn system_resources() -> (u64, u64) needs { std.sys.Env, std.sys.Fs, std.sys.TlsRoots } {
+    let count: u64 = 0
+    let watch = Watch {}
+    for f in list_fonts(host_paths(Config {}),mut watch) {
+        let path = lower(f.path)
+        if path.ends_with(".ttf") || path.ends_with(".ttc") || path.ends_with(".otf")
+            || path.ends_with(".otc") || path.ends_with(".dfont") { count += 1 }
+    }
+    let store = tls.TrustStore.system() ?? tls.TrustStore.new()
+    (count, store.len())
+}
+
+/// A file by itself, or every regular file below a folder: at most 10,000 of them and 256 MiB.
+priv fn read_upload(path: str) -> Option<Vec<net.UploadFile>> needs { std.sys.Fs } {
+    let top = (try std.sys.Fs.stat(path)).ok() ?? return .None
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let trimmed = base.own(path[..end])
+    let name = base.own(trimmed[(if (try trimmed.rfind("/")) is .Ok(i) { i + 1 } else { 0 })..])
+    let out: Vec<net.UploadFile> = []
+    let room: u64 = 268435456
+    let work: Vec<(str, str)> = [(base.own(path), name)]
+    let single = !(top.kind is .Dir)
+    while (try work.pop()).ok() is .Some(at) {
+        let st = (try std.sys.Fs.stat(at.0)).ok() ?? continue
+        if st.kind is .Dir {
+            let items = std.sys.Fs.list(at.0) catch { std.sys.IoError { .. } => continue }
+            for item in items { if work.len() + out.len() < 10000 { work.push((std.path.join(at.0, item.name), "${at.1}/${item.name}")) } }
+            continue
+        }
+        if !(st.kind is .File) { continue }
+        let data = std.sys.Fs.read_regular_bounded(at.0, room) catch { _ => return .None }
+        room -= data.len()
+        out.push(net.UploadFile { path: at.1.clone(), single, modified_ms: st.modified.ns / 1_000_000, data: std.bytes.Bytes.into_vec(move data) })
+    }
+    .Some(move out)
+}

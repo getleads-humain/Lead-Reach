@@ -1,0 +1,26 @@
+namespace web
+
+test "stable root gutters narrow fixed and in-flow boxes without resizing the viewport" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><style>
+          html{scrollbar-gutter:stable;overflow:hidden}
+          body{margin:0} header{position:fixed;inset:0}
+        </style><header id=bar></header><main id=flow></main>
+        """)
+    assert run(mut rt, """
+        const root=document.documentElement, full=root.clientWidth;
+        function fits(space,start) {
+          const fixed=bar.getBoundingClientRect(), normal=flow.getBoundingClientRect();
+          return full>30 && root.clientWidth===full && root.scrollWidth===full-space &&
+            fixed.width===full-space && normal.width===fixed.width &&
+            fixed.x===start && normal.x===start;
+        }
+        fits(15,0)
+        """) == "true"
+    assert run(mut rt, "root.style.scrollbarGutter='stable both-edges'; fits(30,15)") == "true"
+    assert run(mut rt, "root.style.scrollbarWidth='thin'; fits(20,10)") == "true"
+    assert run(mut rt, "root.style.scrollbarWidth='none'; fits(0,0)") == "true"
+    assert run(mut rt, "root.style.cssText='scrollbar-gutter:auto';document.body.style.scrollbarGutter='stable';fits(0,0)") == "true"
+}

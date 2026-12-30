@@ -1,0 +1,84 @@
+#!/bin/bash
+# Linux x86-64 or arm64, Docker. Do not mount HOME, the Git directory,
+# cached dependencies, or the host's compiler into the container.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+name="docs-clean-$$"
+trap 'timeout 15 docker rm -f "$name" >/dev/null 2>&1 || :; rm -rf "$work"' EXIT
+git archive HEAD > "$work/checkout.tar"
+# Node is only for the clients and test harness. Install it after testing
+# that the browser builds with no JS environment present.
+timeout 180 docker run --rm node:24-bookworm-slim tar -C /usr/local -cf - \
+  bin/node bin/npm lib/node_modules/npm >"$work/node.tar"
+# Only committed inputs, including the code inside MDX.
+tar -C "$work" -xf "$work/checkout.tar" apps/web/content/docs
+cat > "$work/walk" <<'WALK'
+set -eu
+mkdir /home/ubuntu/browser
+cd /home/ubuntu/browser
+tar xf /input/checkout.tar
+chown -R ubuntu:ubuntu .
+mkdir -p /tmp/samples
+cp /input/*.sh /input/*.py /input/browser /input/driver /tmp/samples/
+chmod 644 /tmp/samples/*
+# No compiler, fonts or certificates are expected on a minimal image.
+if su ubuntu -c 'sh -e /tmp/samples/install-1.sh'; then
+  echo 'Expected missing prerequisites' >&2
+  exit 1
+fi
+apt-get -o Acquire::Retries=2 update -qq
+export DEBIAN_FRONTEND=noninteractive
+apt-get install -y --no-install-recommends clang-18 lld-18 curl git ca-certificates fonts-liberation > /tmp/apt.log
+su ubuntu -c 'sh -e /tmp/samples/browser'
+# Only the Selenium client needs Python.
+apt-get install -y --no-install-recommends python3-venv >> /tmp/apt.log
+su ubuntu -c 'sh -e /tmp/samples/driver'
+tar -C /usr/local -xf /input/node.tar
+apt-get install -y --no-install-recommends imagemagick poppler-utils openssl >> /tmp/apt.log
+su ubuntu -c 'set -e
+. "$HOME/try/.venv/bin/activate"
+npm ci --prefix tests/cdp --ignore-scripts --no-audit --no-fund
+timeout 120 tests/docs/sdk
+timeout 240 tests/docs/run --mcp-clients-on-host --bin "$HOME/.local/bin/blood-browser"
+'
+WALK
+cat > "$work/browser" <<'BROWSER'
+set -eu
+. /tmp/samples/install-1.sh
+. /tmp/samples/install-2.sh
+test "$(command -v blood-browser)" = "$HOME/.local/bin/blood-browser"
+mkdir "$HOME/try"
+cd "$HOME/try"
+test "$(sh -e /tmp/samples/cli-1.sh)" = Final
+test "$(sh -e /tmp/samples/cli-2.sh)" = Draft
+test "$(sh -e /tmp/samples/cli-3.sh)" = "$(printf '# Field notes\n\nTake **care**.')"
+sh -e /tmp/samples/cli-4.sh
+test -s notes.png
+test "$(sh -e /tmp/samples/cli-5.sh)" = 2
+echo 'CLI: 5/5'
+BROWSER
+cat > "$work/driver" <<'DRIVER'
+set -eu
+cd "$HOME/try"
+export PATH="$HOME/.local/bin:$PATH"
+python3 -m venv .venv
+. .venv/bin/activate
+pip -q install selenium==4.55.0
+test "$(timeout 30 python /tmp/samples/selenium-1.py)" = 'Search café'
+test -s results.png
+echo 'Selenium: passed'
+DRIVER
+for page in install cli selenium; do
+  awk -v dir="$work" -v page="$page" '
+    /^```(sh|python)$/ { out=dir "/" page "-" ++n ($0=="```sh" ? ".sh" : ".py"); next }
+    /^```$/ { close(out); out=""; next }
+    out { print >out }
+  ' "$work/apps/web/content/docs/$page.mdx"
+done
+timeout 1900 docker run --name "$name" --mount "type=bind,src=$work,dst=/input,readonly" \
+  ubuntu:24.04 sh /input/walk
+# Proprietary client CLIs stay outside the clean image. Test all setup
+# commands on the host against the exact binary just installed inside it.
+timeout 20 docker cp "$name:/home/ubuntu/.local/bin/blood-browser" "$work/blood-browser"
+timeout 120 python3 tests/docs/mcp-live.py --bin "$work/blood-browser" --clients-only

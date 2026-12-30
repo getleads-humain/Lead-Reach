@@ -1,0 +1,50 @@
+/// Offline JS shell. Only files on the manifest supplied by the supervisor
+/// can be opened. Test code has no access to the filesystem or network.
+namespace wasmprobe
+
+priv fn clock(mut rt: js.Runtime, _id: u32, _base: u32, _argc: u32) -> bool {
+    rt.ret = js.Value.num(std.perf.now_ns().to_f64()/1000000.0)
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.is_empty() { return 2 }
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns()+15000000000)
+    rt.set_heap_limit(536870912)
+    let m = rt.add_mod(js.NativeMod { f: clock })
+    rt.define_global("__clock",rt.new_native(m,0,"clock",0))
+    let inputs = rt.new_array([])
+    rt.define_global("__bin",inputs)
+    let report = try {
+        for file in std.sys.Fs.read_text(args[0])?.lines() {
+            if file.is_empty() { continue }
+            if file == "@bindings" {
+                rt.host.doc.url = "https://example.test/"
+                web.install_bindings(mut rt,false)
+                continue
+            }
+            if file.ends_with(".js") {
+                let src = std.sys.Fs.read_text(file)?
+                let _ = rt.eval_script(src,file)?
+            } else {
+                let data = std.sys.Fs.read(file)?
+                let input = rt.bytes_object(move data,true)?
+                rt.array_push(inputs,input)
+            }
+        }
+        rt.run_jobs()?
+        let data = rt.eval_script("JSON.stringify(globalThis.__report)","report")?
+        rt.to_text(data)?
+    } catch {
+        js.Throw { v } => {
+            let msg = if rt.terminated { "limit" } else { rt.format_uncaught(v) }
+            std.json.encode(msg)
+        }
+        _ => ?
+    }
+    std.sys.Stdio.write_out("$report\n")?
+    0
+}

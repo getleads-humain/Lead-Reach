@@ -1,0 +1,61 @@
+namespace web
+
+test "parser additions reach child-list observers before the next script and DOM ready" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html><body><script>
+        var phases=[],o=new MutationObserver(changes=>{
+          for(const r of changes)phases.push(r.addedNodes[0].nodeName)
+        });
+        o.observe(document.body,{childList:true});
+        </script><div><b></b></div><script>
+        phases.push("script");
+        document.write("<p>more</p>");
+        phases.push(o.takeRecords().length);
+        document.addEventListener("DOMContentLoaded",()=>phases.push("ready"))
+        </script><i>apple</i>
+        """.trim_view(),"https://example.test/")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("phases.join(',')")? == "\"DIV,SCRIPT,script,1,I,ready\""
+}
+
+test "a subtree observer can reveal parser content and disconnect without duplicate records" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html><script>
+        var count=0, watcher=new MutationObserver(list=>{
+          for(const r of list)for(const e of r.addedNodes)if(e.id==='card'){
+            count++;e.hidden=false;watcher.disconnect()
+          }
+        }); watcher.observe(document,{subtree:true,childList:true})
+        </script><main><div id=card hidden>seen</div></main><script>document.body.append('!')</script>
+        ""","https://example.test/")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("count===1 && !card.hidden && document.body.innerText.includes('seen')")? == "true"
+}
+
+test "an observer that sets the address of a script again or moves it leaves it to the parser, which waits for it" {
+    // Consent managers do the first to every script that they let through.
+    for change in ["", "s.src=s.src", "s.remove();document.head.append(s)"] {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+        defer p.close()
+        let _ = p.set_content("""
+            <!doctype html><head><script>
+            var log=[];document.addEventListener("DOMContentLoaded",()=>log.push("ready"));
+            new MutationObserver(list=>{
+              for(const r of list)for(const s of r.addedNodes)if(s.src&&!s.seen){s.seen=1;log.push("seen");$change}
+            }).observe(document,{subtree:true,childList:true})
+            </script><script src="consent.js"></script><script>log.push("inline")</script><p>x</p>
+            ""","https://example.test/")
+        for i in 0..5 { let _ = p.pump(deadline_in(20)) }
+        // The script is on its way, and nothing after it has run.
+        assert p.evaluate("log.join(',')")? == "\"seen\""
+        for i in 0..p.host.view.scripts.items.len() {
+            if p.host.view.scripts.items[i].external { script_response(mut p.host, i.to_u32(), 200, "text/javascript", "log.push('outside')", .None) }
+        }
+        p.wait(.Load, 2000)?
+        assert p.evaluate("log.join(',')")? == "\"seen,outside,inline,ready\""
+    }
+}

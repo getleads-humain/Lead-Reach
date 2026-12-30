@@ -1,0 +1,18 @@
+namespace web
+
+/// What a page with `body` wrote to `L`, once there are `count` entries and a little later.
+priv fn names_page(body: str, count: u32) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("<script>var L=[]</script>$body")?
+    defer p.close()
+    let _ = p.wait_for_function("L.length>=$count", 1500) catch { LoadError { .. } => {} }
+    let _ = p.evaluate("new Promise(r=>setTimeout(r,20))")?
+    p.evaluate("L.join(' ')")?
+}
+
+test "window: elements that share a name are a collection" {
+    assert names_page("<a id=q></a><a id=q name=u href='x:y'></a><a id=one></a><script>c=q;L.push(q.length, q.u.href, one.tagName, q instanceof HTMLCollection);q[0].remove();L.push(c.length,q.name)</script>", 6)? == "\"2 x:y A true 1 u\""
+}
+
+test "window: one id and name is one property, and disconnected and shadow nodes do not count" {
+    assert names_page("<form id=q name=q></form><div id=h></div><script>let f=q;for(let i=0;i<20;i++)L.push(q===f);let off=document.createElement('form');off.id='q';off.name='q';let s=h.attachShadow({mode:'open'});s.innerHTML='<form id=q name=q></form>';L.push(q===f, q instanceof HTMLCollection)</script>", 22)? == "\"true true true true true true true true true true true true true true true true true true true true true false\""
+}

@@ -1,0 +1,29 @@
+namespace css
+
+test "nested shadow rem follows the document root while em follows the host" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    let outer = d.create_element("x-frame")
+    d.append(html,outer)
+    let shadow = d.create_shadow(outer,0)
+    let inner = d.create_element("x-modal")
+    d.append(shadow,inner)
+    let nested = d.create_shadow(inner,0)
+    let label = d.create_element("span")
+    d.append(nested,label)
+    d.set_attr(html,base.atom.STYLE,"font-size:20px")
+    d.set_attr(outer,base.atom.STYLE,"font-size:18px")
+    d.set_attr(inner,base.atom.STYLE,"font-size:1.5em;width:2rem;--step:.75rem")
+    d.set_attr(label,base.atom.STYLE,"font-size:var(--step);height:2em")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    assert computed_text(st,inner,.None,"width") == "40px"
+    assert computed_text(st,inner,.None,"font-size") == "27px"
+    assert computed_text(st,label,.None,"font-size") == "15px"
+    assert computed_text(st,label,.None,"height") == "30px"
+    d.set_attr(html,base.atom.STYLE,"font-size:16px")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,inner,.None,"width") == "32px"
+    assert computed_text(st,label,.None,"font-size") == "12px"
+}

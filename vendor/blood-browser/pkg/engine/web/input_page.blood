@@ -1,0 +1,208 @@
+namespace web
+
+/// Where Tab went when it left the document.
+@derive(Copy)
+priv enum Leap { None, Out, Into(base.NodeId) }
+
+priv struct InputState {
+    leap: Leap = .None
+    /// Formatting elements the last deletion emptied, the innermost first.
+    styles: Vec<base.NodeId> = []
+    /// The keys held down, by `code`, and how the pointer got where it is.
+    keys: Vec<str> = []
+    moved: bool = false
+    step: base.Point = base.Point { x: 0.0, y: 0.0 }
+    /// A press on text: the place, and what a word or paragraph press selected.
+    press: Option<(Bound, Bound)> = .None
+    silent: bool = false
+    /// While mouse events stand for a tap: the pointer's id, and whether the page asked for no mouse events.
+    finger: i32 = 0
+    finger_only: bool = false
+    /// An element whose corner is being dragged.
+    sizing: Option<Sizing> = .None
+    pen: Option<PenState> = .None
+    over: base.NodeId = base.NO_NODE
+    captured: base.NodeId = base.NO_NODE
+    transfer: Handle = NO_HANDLE
+    down: bool = false
+    /// The last focus-changing input modality. Scripted focus during a click inherits this.
+    pointer_focus: bool = false
+    /// A keyboard event is being dispatched; script focus during it shows a ring.
+    keyboard_focus: bool = false
+    /// Set by `user_input.blood`: the button of this step, those held, the modifier keys, and what the
+    /// press hit.
+    button: i16 = 0
+    mask: u16 = 0
+    mods: u32 = 0
+    pressed: base.NodeId = base.NO_NODE
+    /// The topmost modal whose backdrop received this primary pointerdown.
+    backdrop_press: base.NodeId = base.NO_NODE
+    pop_light_down: base.NodeId = base.NO_NODE
+    pop_light_primary: bool = false
+    compat: bool = false
+    /// A press may become a drag: where it was, what would be dragged, and the drag's state.
+    from: base.Point = base.Point { x: 0.0, y: 0.0 }
+    grabbed: base.NodeId = base.NO_NODE
+    dragging: bool = false
+    accepts: bool = false
+    /// A client carries on with it: see `Tools.hold_drags`.
+    caught: bool = false
+    point: base.Point = base.Point { x: 0.0, y: 0.0 }
+    edited: base.NodeId = base.NO_NODE
+}
+
+pub struct Upload {
+    pub name: str
+    pub mime: str = ""
+    pub data: Vec<u8>
+    pub modified_ms: i64 = 0
+    pub path: str = ""
+    pub gone: bool = false
+    pub place: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum InputKind { Move, Click, Double, Drag, Wheel, Key, Text, Fill, Select, Upload }
+
+pub struct InputAction {
+    pub kind: InputKind
+    pub node: base.NodeId = base.NO_NODE
+    pub at: base.Point = base.Point { x: 0.0, y: 0.0 }
+    pub to: base.Point = base.Point { x: 0.0, y: 0.0 }
+    pub text: str = ""
+    pub uploads: Vec<Upload> = []
+}
+
+priv fn perform_input(mut rt: js.Runtime, move a: InputAction) -> bool {
+    rt.host.events.input.silent = !rt.host.o.scripts
+    // Whole gestures use the primary button, independent of the last individual release.
+    if a.kind is .Click | .Double | .Drag { rt.host.events.input.button = 0 }
+    match a.kind {
+        .Key | .Text => return input_key(mut rt, a.node, a.text)
+        .Fill => return input_fill(mut rt, a.node, a.text)
+        .Move => input_move(mut rt, a.node, a.at)
+        .Click | .Double => {
+            input_move(mut rt, a.node, a.at)
+            input_click(mut rt, a.node, 1)
+            if a.kind is .Double {
+                let to = pointer_hit(mut rt.host, a.at.x, a.at.y)
+                if to.is_some() { input_click(mut rt, to, 2) }
+            }
+        }
+        .Drag => input_drag(mut rt, a.node, a.at, a.to)
+        .Wheel => input_wheel(mut rt, a.node, a.at, a.to)
+        .Select => return input_select(mut rt, a.node, a.text)
+        .Upload => {
+            let InputAction { node, uploads, .. } = move a
+            return input_upload(mut rt, node, move uploads)
+        }
+    }
+    true
+}
+
+priv fn send_input(mut p: Page, move a: InputAction) fails { LoadError } {
+    p.host.deadline = std.num.min(p.action_deadline, deadline_in(input_time(p)))
+    if p.host.deadline <= now() { fail late("input") }
+    if !dispatch(mut p, .Input(move a)) {
+        fail LoadError { kind: .Unsupported, message: "Input could not be delivered" }
+    }
+    if pending_navigation(mut p) {
+        while p.host.view.phase is .Requested {
+            let until = p.host.deadline
+            if !p.pump(until) { fail late("navigation") }
+        }
+        let t = now()
+        if t >= p.host.deadline { fail late("navigation") }
+        p.wait(.Load, (p.host.deadline - t) / 1_000_000)?
+    }
+}
+
+priv fn input_coordinate(mut p: Page, x: f32, y: f32) -> base.NodeId fails { LoadError } {
+    let n = pointer_hit(mut p.host, x, y)
+    if n.is_none() { fail LoadError { kind: .NoSuchElement, message: "No target at ($x,$y)" } }
+    n
+}
+
+pub fn Page.click_timed(mut p: Page, selector: str, timeout_ms: u64) fails { LoadError } {
+    let (node, at) = input_ready(mut p, selector, timeout_ms)?
+    send_input(mut p, InputAction { kind: .Click, node, at })?
+}
+pub fn Page.click(mut p: Page, selector: str) fails { LoadError } {
+    let (node, at) = input_target(mut p, selector)?
+    send_input(mut p, InputAction { kind: .Click, node, at })?
+}
+pub fn Page.double_click(mut p: Page, selector: str) fails { LoadError } {
+    let (node, at) = input_target(mut p, selector)?
+    send_input(mut p, InputAction { kind: .Double, node, at })?
+}
+pub fn Page.hover(mut p: Page, selector: str) fails { LoadError } {
+    let (node, at) = input_target(mut p, selector)?
+    send_input(mut p, InputAction { kind: .Move, node, at })?
+}
+pub fn Page.click_at(mut p: Page, x: f32, y: f32) fails { LoadError } {
+    let node = input_coordinate(mut p, x, y)?
+    send_input(mut p, InputAction { kind: .Click, node, at: base.Point { x, y } })?
+}
+pub fn Page.double_click_at(mut p: Page, x: f32, y: f32) fails { LoadError } {
+    let node = input_coordinate(mut p, x, y)?
+    send_input(mut p, InputAction { kind: .Double, node, at: base.Point { x, y } })?
+}
+pub fn Page.hover_at(mut p: Page, x: f32, y: f32) fails { LoadError } {
+    let node = input_coordinate(mut p, x, y)?
+    send_input(mut p, InputAction { kind: .Move, node, at: base.Point { x, y } })?
+}
+pub fn Page.drag(mut p: Page, from: str, dest: str) fails { LoadError } {
+    let (node, at) = input_target(mut p, from)?
+    let (_, to) = input_target(mut p, dest)?
+    send_input(mut p, InputAction { kind: .Drag, node, at, to })?
+}
+pub fn Page.drag_at(mut p: Page, x: f32, y: f32, end_x: f32, end_y: f32) fails { LoadError } {
+    let node = input_coordinate(mut p, x, y)?
+    let _ = input_coordinate(mut p, end_x, end_y)?
+    send_input(mut p, InputAction { kind: .Drag, node, at: base.Point { x, y }, to: base.Point { x: end_x, y: end_y } })?
+}
+pub fn Page.scroll(mut p: Page, dx: f32, dy: f32) fails { LoadError } {
+    let size = p.host.view.size
+    p.scroll_at(size.w * 0.5, size.h * 0.5, dx, dy)?
+}
+pub fn Page.scroll_at(mut p: Page, x: f32, y: f32, dx: f32, dy: f32) fails { LoadError } {
+    let node = hit_test(mut p.host, x, y)
+    let target = if node.is_some() { node } else { p.host.doc.root }
+    send_input(mut p, InputAction { kind: .Wheel, node: target, at: base.Point { x, y }, to: base.Point { x: dx, y: dy } })?
+}
+pub fn Page.scroll_on(mut p: Page, selector: str, dx: f32, dy: f32) fails { LoadError } {
+    let (node, at) = input_target(mut p, selector)?
+    send_input(mut p, InputAction { kind: .Wheel, node, at, to: base.Point { x: dx, y: dy } })?
+}
+pub fn Page.set_checked(mut p: Page, selector: str, checked: bool) fails { LoadError } {
+    // What holds already, or never can, needs no wait until the control can be clicked.
+    let there = input_present(p, selector)?
+    if there.is_some() && input_checked(p.host.doc, there, checked)? { return }
+    let (node, at) = input_target(mut p, selector)?
+    input_check(mut p, node, at, checked)?
+}
+pub fn Page.check_at(mut p: Page, x: f32, y: f32, checked: bool) fails { LoadError } {
+    let node = input_coordinate(mut p, x, y)?
+    input_check(mut p, node, base.Point { x, y }, checked)?
+}
+/// Whether the control is in that state already. Fails for what a click can't bring there.
+priv fn input_checked(d: dom.Document, node: base.NodeId, checked: bool) -> bool fails { LoadError } {
+    if !d.is_element(node, base.atom.INPUT) || !(input_type(d, node) is "checkbox" | "radio") {
+        fail LoadError { kind: .Unsupported, message: "Expected a checkbox or radio button" }
+    }
+    if HTMLInputElement_checked(d, node) == checked { return true }
+    if !checked && input_type(d, node) == "radio" {
+        fail LoadError { kind: .Unsupported, message: "A radio button can't be unchecked. Check another one in its group" }
+    }
+    false
+}
+priv fn input_check(mut p: Page, node: base.NodeId, at: base.Point, checked: bool) fails { LoadError } {
+    if input_checked(p.host.doc, node, checked)? { return }
+    let hops = p.hops
+    send_input(mut p, InputAction { kind: .Click, node, at })?
+    // The click led to another document, as with a filter that submits its form. The control is gone.
+    if p.hops != hops { return }
+    if node.ix >= p.host.doc.nodes.len() || HTMLInputElement_checked(p.host.doc, node) != checked {
+        fail LoadError { kind: .Unsupported, message: "The control did not change state" }
+    }
+}

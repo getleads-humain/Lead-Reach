@@ -1,0 +1,67 @@
+namespace web
+
+test "input: Tab stays inside the newest modal dialog" {
+    let p = input_page("<a id=before href=#before>before</a><dialog id=one><button id=first>first</button><button id=second>second</button></dialog><a id=after href=#after>after</a><dialog id=two><button id=top>top</button></dialog>")?
+    defer p.close()
+    let _ = p.evaluate("one.showModal()")?
+    assert p.evaluate("document.activeElement.id")? == "\"first\""
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"second\""
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement === document.body")? == "true"
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"first\""
+    p.press("Shift+Tab")?
+    assert p.evaluate("document.activeElement === document.body")? == "true"
+    p.press("Shift+Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"second\""
+    let _ = p.evaluate("two.showModal()")?
+    assert p.evaluate("document.activeElement.id")? == "\"top\""
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement === document.body")? == "true"
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"top\""
+    let _ = p.evaluate("two.close()")?
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement === document.body")? == "true"
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"first\""
+
+}
+
+test "input: modal Tab ignores detached dialogs, follows rendered ancestry and keeps reachable radios" {
+    let p = input_page("<a id=page href=#page>page</a><dialog id=under><button id=under_button>under</button></dialog><div id=gone><dialog id=removed><button>removed</button></dialog></div><dialog id=modal><input id=inside type=radio name=g><x-controls id=host></x-controls></dialog><input id=outside type=radio name=g checked><script>customElements.define('x-controls',class extends HTMLElement {constructor(){super().attachShadow({mode:'open'}).innerHTML='<button id=shadow>shadow</button>'}});under.showModal();removed.showModal();gone.remove()</script>")?
+    defer p.close()
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"under_button\""
+    let _ = p.evaluate("modal.showModal()")?
+    assert p.evaluate("document.activeElement.id")? == "\"inside\""
+    p.press("Tab")?
+    assert p.evaluate("host.shadowRoot.activeElement.id")? == "\"shadow\""
+    let _ = p.evaluate("modal.remove()")?
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"under_button\""
+}
+
+test "input: detached modals reset and rendered inert slots are skipped" {
+    let p = input_page("<a id=page href=#page>page</a><dialog id=under><button id=under_button>under</button></dialog><div id=holder><dialog id=removed><button>removed</button></dialog></div><dialog id=modal><div id=host><button id=slotted>slotted</button></div><button id=ok>ok</button></dialog>")?
+    defer p.close()
+    let _ = p.evaluate("globalThis.saved=removed;under.showModal();removed.showModal();holder.remove()")?
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"under_button\""
+    assert p.evaluate("saved.open && !saved.matches(':modal')")? == "true"
+    let _ = p.evaluate("host.attachShadow({mode:'open'}).innerHTML='<div inert><slot></slot></div>';modal.showModal();ok.focus()")?
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement === document.body")? == "true"
+    p.press("Shift+Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"ok\""
+}
+
+test "input: replacing a subtree clears modal status and negative radio stops cannot suppress others" {
+    let p = input_page("<div id=holder><dialog id=dlg><button>inside</button></dialog></div><dialog id=m><button id=start>start</button><input id=free name=g type=radio><input name=g type=radio tabindex=-1 checked><button>end</button></dialog>")?
+    defer p.close()
+    assert p.evaluate("const d=dlg;d.showModal();holder.replaceChildren();holder.append(d);d.open && !d.matches(':modal')")? == "true"
+    let _ = p.evaluate("m.showModal();start.focus()")?
+    p.press("Tab")?
+    assert p.evaluate("document.activeElement.id")? == "\"free\""
+}

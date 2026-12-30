@@ -1,0 +1,101 @@
+namespace web
+
+pub struct PerformanceServerTiming {
+    priv name: str = ""
+    priv duration: f64 = 0.0
+    priv description: str = ""
+}
+
+pub fn PerformanceServerTiming_name(rt: js.Runtime, this: Handle) -> str {
+    rt.host.slots.performance_server_timing.at[this.ix].name.clone()
+}
+pub fn PerformanceServerTiming_description(rt: js.Runtime, this: Handle) -> str {
+    rt.host.slots.performance_server_timing.at[this.ix].description.clone()
+}
+pub fn PerformanceServerTiming_duration(rt: js.Runtime, this: Handle) -> f64 {
+    rt.host.slots.performance_server_timing.at[this.ix].duration
+}
+pub fn PerformanceServerTiming_to_json(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let o = rt.new_object()
+    win_text(mut rt, o, "name", PerformanceServerTiming_name(rt, this))
+    win_put(mut rt, o, "duration", js.Value.num(PerformanceServerTiming_duration(rt, this)))
+    win_text(mut rt, o, "description", PerformanceServerTiming_description(rt, this))
+    o
+}
+
+/// Consume one HTTP token or quoted-string, leaving separators for the
+/// caller. A comma in a quoted description does not start a new metric.
+priv fn metric_value(s: str, mut i: u64, quoted: bool) -> str {
+    while i < s.len() && s.byte(i) is 9 | 32 { i += 1 }
+    if quoted && i < s.len() && s.byte(i) == '"' {
+        let out = std.bytes.Bytes.new()
+        i += 1
+        while i < s.len() {
+            let b = s.byte(i)
+            i += 1
+            if b == '"' { return out.to_str() ?? "" }
+            if b == '\\' {
+                if i == s.len() { return "" }
+                b = s.byte(i)
+                i += 1
+            }
+            out.push_byte(b)
+        }
+        return ""
+    }
+    let from = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 33 || b > 126 || std.bytes.count_byte("()<>@,;:\\\"/[]?={}", b) > 0 { break }
+        i += 1
+    }
+    base.own(s[from..i])
+}
+
+priv fn parse_server_timing(s: str) -> Vec<PerformanceServerTiming> {
+    let out: Vec<PerformanceServerTiming> = []
+    let i: u64 = 0
+    while i < s.len() && out.len() < 256 {
+        let entry = PerformanceServerTiming { name: metric_value(s, mut i, false) }
+        let duration = false
+        let description = false
+        while i < s.len() {
+            let sep = s.byte(i)
+            i += 1
+            if sep == ',' { break }
+            if sep != ';' { continue }
+            let key = metric_value(s, mut i, false)
+            while i < s.len() && s.byte(i) is 9 | 32 { i += 1 }
+            let value = ""
+            if i < s.len() && s.byte(i) == '=' {
+                i += 1
+                value = metric_value(s, mut i, true)
+            }
+            if !duration && std.text.eq_ignore_ascii_case(key, "dur") {
+                duration = true
+                let ms = std.num.parse_f64(value) ?? 0.0
+                if ms.is_finite() { entry.duration = ms }
+            }
+            if !description && std.text.eq_ignore_ascii_case(key, "desc") {
+                description = true
+                entry.description = move value
+            }
+        }
+        if !entry.name.is_empty() { out.push(move entry) }
+    }
+    out
+}
+
+/// Each read makes a new frozen array but its elements keep their
+/// identity. Save the wrappers on the entry, not in the loader.
+pub fn PerformanceResourceTiming_server_timing(mut rt: js.Runtime, this: Handle) -> Vec<js.Value> {
+    let items = rt.host.slots.performance_entry.at[this.ix].metrics.clone()
+    if !items.is_empty() { return items }
+    let list = parse_server_timing(rt.host.slots.performance_entry.at[this.ix].clock.server)
+    for item in move list {
+        let h = add_performance_server_timing(mut rt, move item)
+        items.push(wrap_performance_server_timing(mut rt, h))
+    }
+    if !items.is_empty() { rt.host.slots.performance_entry.at[this.ix].metrics = items.clone() }
+    items
+}

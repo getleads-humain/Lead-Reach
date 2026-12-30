@@ -1,0 +1,223 @@
+namespace web
+
+pub fn IDBDatabase_create_object_store(mut rt: js.Runtime, this: Handle, name: str, opts: IDBObjectStoreParameters) -> Handle fails { js.Throw } {
+    let tx = rt.host.slots.idb_database.at[this.ix].upgrade
+    if !tx.is_object() { fail win_error(mut rt, "InvalidStateError", "Upgrade required") }
+    if store_names(rt.host.slots.idb_database.at[this.ix]).contains(name) { fail win_error(mut rt, "ConstraintError", "Store already exists") }
+    let path = opts.key_path.clone()
+    if path is .Some(k) {
+        idb_validate_path(mut rt, k)?
+        if opts.auto_increment {
+            let .Text(s) = k else { fail win_error(mut rt, "InvalidAccessError", "Compound key path") }
+            if s.is_empty() { fail win_error(mut rt, "InvalidAccessError", "Cannot generate inline key") }
+        }
+    }
+    let t = unwrap(rt, tx).ix
+    rt.host.slots.idb_database.at[this.ix].stores.push(IdbStore { name: base.own(name), path: move path, auto: opts.auto_increment })
+    rt.host.slots.idb_transaction.at[t].names.push(base.own(name))
+    IDBTransaction_object_store(mut rt, Handle { ix: t }, name)?
+}
+pub fn IDBDatabase_delete_object_store(mut rt: js.Runtime, this: Handle, name: str) fails { js.Throw } {
+    let tx = rt.host.slots.idb_database.at[this.ix].upgrade
+    if !tx.is_object() { fail win_error(mut rt, "InvalidStateError", "Upgrade required") }
+    let t = unwrap(rt, tx).ix
+    for s in mut rt.host.slots.idb_database.at[this.ix].stores {
+        if !s.deleted && s.name == name {
+            s.deleted = true
+            rt.host.slots.idb_transaction.at[t].names.retain { n => n != name }
+            return
+        }
+    }
+    fail win_error(mut rt, "NotFoundError", "Unknown store")
+}
+pub fn IDBTransaction_object_store(mut rt: js.Runtime, this: Handle, name: str) -> Handle fails { js.Throw } {
+    let tx: view IDBTransaction = rt.host.slots.idb_transaction.at[this.ix]
+    if tx.done || tx.abort { fail win_error(mut rt, "InvalidStateError", "Transaction finished") }
+    if !tx.names.contains(name) { fail win_error(mut rt, "NotFoundError", "Outside transaction scope") }
+    let db: u32 = tx.db
+    let store = NO_SLOT
+    for i in 0..rt.host.slots.idb_database.at[db].stores.len() {
+        let s: view IdbStore = rt.host.slots.idb_database.at[db].stores[i]
+        if !s.deleted && s.name == name { store = i.to_u32(); break }
+    }
+    if store == NO_SLOT { fail win_error(mut rt, "NotFoundError", "Unknown store") }
+    if tx.wrappers.lookup(store) is .Some(v) { return Handle { ix: unwrap(rt, v).ix } }
+    let v = wrap_idb_transaction(mut rt, this)
+    let h = add_idb_object_store(mut rt, IDBObjectStore { tx: v, db, store })
+    let wrapper = wrap_idb_object_store(mut rt, h)
+    rt.host.slots.idb_transaction.at[this.ix].wrappers.insert(store, wrapper)
+    h
+}
+pub fn IDBObjectStore_transaction(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_object_store.at[this.ix].tx }
+
+priv fn idb_store(rt: js.Runtime, h: Handle) -> Option<view IdbStore> from { rt } {
+    let s: view IDBObjectStore = rt.host.slots.idb_object_store.at[h.ix]
+    rt.host.slots.idb_database.at[s.db].stores.get_view(s.store.to_u64())
+}
+pub fn IDBObjectStore_name(rt: js.Runtime, this: Handle) -> str {
+    if idb_store(rt, this) is .Some(s) { s.name.clone() } else { "" }
+}
+pub fn IDBObjectStore_key_path(mut rt: js.Runtime, this: Handle) -> js.Value {
+    if idb_store(rt, this) is .Some(s) && s.path is .Some(path) {
+        let text = path.clone()
+        return TextOrTextList.to_js(mut rt, text)
+    }
+    js.NULL
+}
+pub fn IDBObjectStore_auto_increment(rt: js.Runtime, this: Handle) -> bool {
+    if idb_store(rt, this) is .Some(s) { s.auto } else { false }
+}
+
+priv fn check_store(mut rt: js.Runtime, h: Handle, write: bool) -> (u32, u32) fails { js.Throw } {
+    let .Some(s) = idb_store(rt, h) else { fail win_error(mut rt, "InvalidStateError", "Deleted store") }
+    if s.deleted { fail win_error(mut rt, "InvalidStateError", "Deleted store") }
+    let tx = unwrap(rt, IDBObjectStore_transaction(rt, h)).ix
+    let t: view IDBTransaction = rt.host.slots.idb_transaction.at[tx]
+    if t.cloning || t.turn != rt.host.platform.realm.idb_turn || t.abort || t.done || t.committing { fail win_error(mut rt, "TransactionInactiveError", "Inactive transaction") }
+    if write && t.mode == "readonly" { fail win_error(mut rt, "ReadOnlyError", "Read only") }
+    (t.db, rt.host.slots.idb_object_store.at[h.ix].store)
+}
+
+priv fn idb_field(mut rt: js.Runtime, data: js.Value, path: str) -> js.Value fails { js.Throw } {
+    if path.is_empty() { return data }
+    let v = data
+    for field in path.split(".") {
+        if v.is_string() && field == "length" { v = js.Value.uint(rt.str_len(v).to_u64()); continue }
+        if !v.is_object() { return js.UNDEFINED }
+        let r = unwrap(rt,v)
+        if r.cls == CLS_BLOB || r.cls == CLS_FILE {
+            let h = Handle { ix:r.ix }
+            if field == "size" { v = js.Value.uint(Blob_size(rt,h)); continue }
+            if field == "type" { let text = Blob_type(rt,h); v = rt.str(text); continue }
+            if r.cls == CLS_FILE && field == "name" { let text = File_name(rt,h); v = rt.str(text); continue }
+            if r.cls == CLS_FILE && field == "lastModified" { v = js.Value.num(File_last_modified(rt,h).to_f64()); continue }
+        }
+        let k = rt.key(field)
+        let .Some(d) = rt.get_own(v.ix(), k)? else { return js.UNDEFINED }
+        v = d.value
+    }
+    v
+}
+
+priv fn put_record(mut rt: js.Runtime, h: Handle, value: js.Value, key: js.Value, add: bool) -> Handle fails { js.Throw } {
+    let _ = check_store(mut rt, h, true)?
+    // Serialization can invoke arbitrary getters. They must not be able
+    // to queue other requests in this transaction, even if cloning fails.
+    let tx = unwrap(rt, IDBObjectStore_transaction(rt,h)).ix
+    rt.host.slots.idb_transaction.at[tx].cloning = true
+    let copied = try clone_value(mut rt,value)
+    rt.host.slots.idb_transaction.at[tx].cloning = false
+    let data = match copied { .Ok(v) => v, .Err(e) => fail js.Throw { v:e.v } }
+    let (db, store) = check_store(mut rt, h, true)?
+    let path = rt.host.slots.idb_database.at[db].stores[store].path.clone()
+    let x = key
+    if path is .Some(p) {
+        if !x.is_undefined() { fail win_error(mut rt, "DataError", "Inline keys only") }
+        x = path_value(mut rt, data, p)?
+    }
+    let auto = rt.host.slots.idb_database.at[db].stores[store].auto
+    if x.is_undefined() && auto {
+        // Test that injection is possible now, but assign the real key
+        // only after previous writers have committed or rolled back.
+        if path is .Some(p) {
+            let .Text(field) = p else { fail win_error(mut rt,"DataError","Compound key") }
+            inject_key(mut rt,data,field,js.UNDEFINED)?
+        }
+    } else {
+        let _ = idb_bytes(mut rt,x)?
+        x = idb_key_copy(mut rt,x)?
+    }
+    let _ = check_store(mut rt,h,true)?
+    let src = wrap_idb_object_store(mut rt,h)
+    enqueue_idb(mut rt,h,src,.Put { data,key:x,add })
+}
+
+priv fn apply_put(mut rt:js.Runtime, db:u32, store:u32, data:js.Value, key:js.Value, add:bool) -> js.Value fails { js.Throw } {
+    let auto = rt.host.slots.idb_database.at[db].stores[store].auto
+    let next = rt.host.slots.idb_database.at[db].stores[store].next
+    let x = key
+    if x.is_undefined() && auto {
+        if next > 9007199254740992 { fail win_error(mut rt,"ConstraintError","Generator exhausted") }
+        x = js.Value.uint(next)
+        let path = rt.host.slots.idb_database.at[db].stores[store].path.clone()
+        if path is .Some(.Text(field)) { inject_key(mut rt,data,field,x)? }
+    }
+    let bytes = idb_bytes(mut rt,x)?
+    let stored_key = x
+    let n = rt.host.slots.idb_database.at[db].stores[store].rows.len()
+    let pos: u64 = 0
+    while pos < n && key_order(rt.host.slots.idb_database.at[db].stores[store].rows[pos].bytes, bytes) < 0 { pos += 1 }
+    let exists = pos < n && key_order(rt.host.slots.idb_database.at[db].stores[store].rows[pos].bytes, bytes) == 0
+    if exists && add {
+        fail win_error(mut rt, "ConstraintError", "Duplicate key")
+    }
+    let indexes = rt.host.slots.idb_database.at[db].stores[store].indexes.clone()
+    for idx in indexes {
+        if !idx.unique { continue }
+        let keys = index_keys(mut rt,data,idx.path,idx.multi)?
+        if keys.is_empty() { continue }
+        let wanted: Set<str> = Set.new()
+        for pair in keys { let _ = wanted.insert(std.enc.hex_str(pair.1)) }
+        for j in 0..n {
+            if exists && j == pos { continue }
+            let old = rt.host.slots.idb_database.at[db].stores[store].rows[j].value
+            let existing = index_keys(mut rt,old,idx.path,idx.multi)?
+            for pair in existing {
+                if wanted.contains(std.enc.hex_str(pair.1)) {
+                    fail win_error(mut rt, "ConstraintError", "Duplicate index key")
+                }
+            }
+        }
+    }
+    if !exists && n >= 65536 { fail win_error(mut rt, "QuotaExceededError", "Store full") }
+    let row = IdbRow { key: stored_key, bytes: move bytes, value: data }
+    if exists { rt.host.slots.idb_database.at[db].stores[store].rows[pos] = move row }
+    else { let _ = try rt.host.slots.idb_database.at[db].stores[store].rows.insert(pos, move row) }
+    if auto && x.is_number() && x.as_num() >= next.to_f64() {
+        rt.host.slots.idb_database.at[db].stores[store].next = std.num.min(x.as_num().to_u64(), 9007199254740992) + 1
+    }
+    clone_value(mut rt,stored_key)?
+}
+pub fn IDBObjectStore_put(mut rt: js.Runtime, this: Handle, value: js.Value, key: js.Value) -> Handle fails { js.Throw } {
+    put_record(mut rt, this, value, key, false)?
+}
+pub fn IDBObjectStore_add(mut rt: js.Runtime, this: Handle, value: js.Value, key: js.Value) -> Handle fails { js.Throw } {
+    put_record(mut rt, this, value, key, true)?
+}
+priv fn idb_range(mut rt: js.Runtime, query: js.Value, optional: bool) -> IDBKeyRange fails { js.Throw } {
+    if optional && query.is_nullish() { return IDBKeyRange {} }
+    let r = unwrap(rt, query)
+    if r.cls == CLS_IDB_KEY_RANGE { return rt.host.slots.idb_key_range.at[r.ix].clone() }
+    let bytes = idb_bytes(mut rt, query)?
+    IDBKeyRange { lo: bytes.clone(), hi: move bytes, open_lo: false, open_hi: false }
+}
+pub fn IDBObjectStore_delete(mut rt: js.Runtime, this: Handle, query: js.Value) -> Handle fails { js.Throw } {
+    let range = idb_range(mut rt, query, false)?
+    let _ = check_store(mut rt,this,true)?
+    let src = wrap_idb_object_store(mut rt,this)
+    enqueue_idb(mut rt,this,src,.Erase(move range))
+}
+pub fn IDBObjectStore_clear(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
+    let _ = check_store(mut rt,this,true)?
+    let src = wrap_idb_object_store(mut rt,this)
+    enqueue_idb(mut rt,this,src,.Clear)
+}
+
+priv fn index_keys(mut rt: js.Runtime, data: js.Value, path: TextOrTextList, multi: bool) -> Vec<(js.Value,Vec<u8>)> fails { js.Throw } {
+    let v = path_value(mut rt,data,path)?
+    let out: Vec<(js.Value,Vec<u8>)> = []
+    if multi && rt.class_of(v) == js.CLASS_ARRAY {
+        let n = rt.array_len(v.ix())
+        if n > 65536 { fail rt.range_error("Too many index keys") }
+        let seen: Set<str> = Set.new()
+        for i in 0u32..n {
+            let .Some(prop) = rt.get_own(v.ix(),js.Key.index(i))? else { continue }
+            let bytes = idb_bytes(mut rt,prop.value) catch { js.Throw { .. } => continue }
+            if seen.insert(std.enc.hex_str(bytes)) { out.push((prop.value,move bytes)) }
+        }
+    } else {
+        let bytes = idb_bytes(mut rt,v) catch { js.Throw { .. } => return out }
+        out.push((v,move bytes))
+    }
+    out
+}

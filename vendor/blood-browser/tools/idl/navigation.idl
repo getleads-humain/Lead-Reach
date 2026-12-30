@@ -1,0 +1,194 @@
+// The Navigation API (HTML), trusted types, close watchers, prioritized tasks and the window's old names.
+
+// ---- navigation ----
+partial interface Window {
+  [Replaceable] readonly attribute Navigation navigation;
+  // Old names. WebKitMutationObserver and the other aliases of whole interfaces are LegacyWindowAlias.
+  unsigned long webkitRequestAnimationFrame(FrameRequestCallback callback);
+  undefined webkitCancelAnimationFrame(unsigned long handle);
+  const unsigned short TEMPORARY = 0;
+  const unsigned short PERSISTENT = 1;
+  attribute EventHandler onappinstalled;
+  attribute EventHandler onbeforeinstallprompt;
+};
+[Exposed=Window]
+interface Navigation : EventTarget {
+  sequence<NavigationHistoryEntry> entries();
+  readonly attribute NavigationHistoryEntry? currentEntry;
+  undefined updateCurrentEntry(NavigationUpdateCurrentEntryOptions options);
+  readonly attribute NavigationTransition? transition;
+  readonly attribute NavigationActivation? activation;
+  readonly attribute boolean canGoBack;
+  readonly attribute boolean canGoForward;
+  object navigate(USVString url, optional NavigationNavigateOptions options = {});
+  object reload(optional NavigationReloadOptions options = {});
+  object traverseTo(DOMString key, optional NavigationOptions options = {});
+  object back(optional NavigationOptions options = {});
+  object forward(optional NavigationOptions options = {});
+  attribute EventHandler onnavigate;
+  attribute EventHandler onnavigatesuccess;
+  attribute EventHandler onnavigateerror;
+  attribute EventHandler oncurrententrychange;
+};
+dictionary NavigationUpdateCurrentEntryOptions { required any state; };
+dictionary NavigationOptions { any info; };
+dictionary NavigationNavigateOptions : NavigationOptions {
+  any state;
+  NavigationHistoryBehavior history = "auto";
+};
+dictionary NavigationReloadOptions : NavigationOptions { any state; };
+[Exposed=Window]
+interface NavigationHistoryEntry : EventTarget {
+  readonly attribute USVString? url;
+  readonly attribute DOMString key;
+  readonly attribute DOMString id;
+  readonly attribute long long index;
+  readonly attribute boolean sameDocument;
+  any getState();
+  attribute EventHandler ondispose;
+};
+[Exposed=Window]
+interface NavigationActivation {
+  readonly attribute NavigationHistoryEntry? from;
+  readonly attribute NavigationHistoryEntry entry;
+  readonly attribute NavigationType navigationType;
+};
+[Exposed=Window]
+interface NavigationTransition {
+  readonly attribute NavigationType navigationType;
+  readonly attribute NavigationHistoryEntry from;
+  readonly attribute NavigationDestination to;
+  readonly attribute Promise<undefined> committed;
+  readonly attribute Promise<undefined> finished;
+};
+[Exposed=Window]
+interface NavigateEvent : Event {
+  constructor(DOMString type, NavigateEventInit eventInitDict);
+  readonly attribute NavigationType navigationType;
+  readonly attribute NavigationDestination destination;
+  readonly attribute boolean canIntercept;
+  readonly attribute boolean userInitiated;
+  readonly attribute boolean hashChange;
+  readonly attribute any signal;
+  readonly attribute any formData;
+  readonly attribute any downloadRequest;
+  readonly attribute any info;
+  readonly attribute boolean hasUAVisualTransition;
+  readonly attribute any sourceElement;
+  undefined intercept(optional NavigationInterceptOptions options = {});
+  undefined scroll();
+};
+dictionary NavigateEventInit : EventInit {
+  NavigationType navigationType = "push";
+  required any destination;
+  boolean canIntercept = false;
+  boolean userInitiated = false;
+  boolean hashChange = false;
+  required any signal;
+  any formData = null;
+  any downloadRequest = null;
+  any info;
+  boolean hasUAVisualTransition = false;
+  any sourceElement = null;
+};
+callback NavigationInterceptHandler = Promise<undefined> ();
+callback NavigationPrecommitHandler = Promise<undefined> (NavigationPrecommitController controller);
+[Exposed=Window]
+interface NavigationPrecommitController {
+  undefined redirect(USVString url, optional NavigationNavigateOptions options = {});
+  undefined addHandler(NavigationInterceptHandler handler);
+};
+dictionary NavigationInterceptOptions {
+  NavigationPrecommitHandler precommitHandler;
+  NavigationInterceptHandler handler;
+  NavigationFocusReset focusReset;
+  NavigationScrollBehavior scroll;
+};
+enum NavigationFocusReset { "after-transition", "manual" };
+enum NavigationScrollBehavior { "after-transition", "manual" };
+[Exposed=Window]
+interface NavigationDestination {
+  readonly attribute USVString url;
+  readonly attribute DOMString key;
+  readonly attribute DOMString id;
+  readonly attribute long long index;
+  readonly attribute boolean sameDocument;
+  any getState();
+};
+[Exposed=Window]
+interface NavigationCurrentEntryChangeEvent : Event {
+  constructor(DOMString type, NavigationCurrentEntryChangeEventInit eventInitDict);
+  readonly attribute NavigationType? navigationType;
+  readonly attribute any from;
+};
+dictionary NavigationCurrentEntryChangeEventInit : EventInit {
+  NavigationType? navigationType = null;
+  required any from;
+};
+
+// ---- trusted-types ----
+partial interface mixin WindowOrWorkerGlobalScope {
+  [SameObject] readonly attribute TrustedTypePolicyFactory trustedTypes;
+};
+[Exposed=(Window,Worker)] interface TrustedHTML { stringifier; DOMString toJSON(); };
+[Exposed=(Window,Worker)] interface TrustedScript { stringifier; DOMString toJSON(); };
+[Exposed=(Window,Worker)] interface TrustedScriptURL { stringifier; USVString toJSON(); };
+[Exposed=(Window,Worker)]
+interface TrustedTypePolicyFactory {
+  TrustedTypePolicy createPolicy(DOMString policyName, optional TrustedTypePolicyOptions policyOptions = {});
+  boolean isHTML(any value);
+  boolean isScript(any value);
+  boolean isScriptURL(any value);
+  [SameObject] readonly attribute TrustedHTML emptyHTML;
+  [SameObject] readonly attribute TrustedScript emptyScript;
+  DOMString? getAttributeType(DOMString tagName, DOMString attribute, optional DOMString? elementNs = "", optional DOMString? attrNs = "");
+  DOMString? getPropertyType(DOMString tagName, DOMString property, optional DOMString? elementNs = "");
+  readonly attribute TrustedTypePolicy? defaultPolicy;
+};
+[Exposed=(Window,Worker)]
+interface TrustedTypePolicy {
+  readonly attribute DOMString name;
+  TrustedHTML createHTML(DOMString input, any... arguments);
+  TrustedScript createScript(DOMString input, any... arguments);
+  TrustedScriptURL createScriptURL(DOMString input, any... arguments);
+};
+dictionary TrustedTypePolicyOptions {
+  CreateTrustedTypeCallback createHTML;
+  CreateTrustedTypeCallback createScript;
+  CreateTrustedTypeCallback createScriptURL;
+};
+callback CreateTrustedTypeCallback = DOMString? (DOMString input, any... arguments);
+
+// ---- close-watcher ----
+[Exposed=Window]
+interface CloseWatcher : EventTarget {
+  constructor(optional CloseWatcherOptions options = {});
+  undefined requestClose();
+  undefined close();
+  undefined destroy();
+  attribute EventHandler oncancel;
+  attribute EventHandler onclose;
+};
+dictionary CloseWatcherOptions { AbortSignal signal; };
+
+// ---- scheduling-apis ----
+enum TaskPriority { "user-blocking", "user-visible", "background" };
+[Exposed=(Window,Worker)]
+interface TaskController : AbortController {
+  constructor(optional TaskControllerInit init = {});
+  undefined setPriority(TaskPriority priority);
+};
+dictionary TaskControllerInit { TaskPriority priority = "user-visible"; };
+[Exposed=(Window,Worker)]
+interface TaskSignal : AbortSignal {
+  [NewObject] static TaskSignal _any(sequence<AbortSignal> signals, optional TaskSignalAnyInit init = {});
+  readonly attribute TaskPriority priority;
+  attribute EventHandler onprioritychange;
+};
+dictionary TaskSignalAnyInit { any priority; };
+[Exposed=(Window,Worker)]
+interface TaskPriorityChangeEvent : Event {
+  constructor(DOMString type, TaskPriorityChangeEventInit priorityChangeEventInitDict);
+  readonly attribute TaskPriority previousPriority;
+};
+dictionary TaskPriorityChangeEventInit : EventInit { required TaskPriority previousPriority; };

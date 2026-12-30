@@ -1,0 +1,316 @@
+/// Sampling bitmaps: mipmaps, filtering, tiling.
+namespace raster
+
+/// Where a `Kind.Image` shader reads: `Shader.inv` maps device pixels to bitmap pixels, and
+/// samples stay inside `x0..x1`, `y0..y1`.
+@derive(Copy)
+struct Texture {
+    x0: i32 = 0
+    y0: i32 = 0
+    x1: i32 = 0
+    y1: i32 = 0
+    q: Sampling = .Nearest
+    /// How far apart copies are, in bitmap pixels; 0 when it doesn't repeat that way and what's
+    /// outside is transparent (`clamp` off) or the nearest edge (`clamp` on).
+    step_x: f32 = 0.0
+    step_y: f32 = 0.0
+    clamp: bool = true
+}
+
+fn Bitmap.is_sane(b: Bitmap) -> bool { b.w > 0 && b.h > 0 && b.w <= 1000000000 && b.h <= 1000000000 && b.px.len() / 4 >= b.w.to_u64() * b.h.to_u64() }
+
+/// Half the size each way, averaging. Odd sizes round down, with three-pixel windows weighted
+/// 1 2 1 so that nothing is lost.
+@overflow(wrap)
+fn halve(b: Bitmap) -> Bitmap {
+    let w = if b.w > 1 { b.w / 2 } else { 1 }
+    let h = if b.h > 1 { b.h / 2 } else { 1 }
+    let out = Bitmap { w, h, px: Vec.filled(w.to_u64() * h.to_u64() * 4, 0) }
+    // Up to three weights along each axis.
+    let wx: [u32; 3] = if b.w == 1 { [1, 0, 0] } else if b.w % 2 == 0 { [1, 1, 0] } else { [1, 2, 1] }
+    let wy: [u32; 3] = if b.h == 1 { [1, 0, 0] } else if b.h % 2 == 0 { [1, 1, 0] } else { [1, 2, 1] }
+    let nx: u64 = if b.w == 1 { 1 } else if b.w % 2 == 0 { 2 } else { 3 }
+    let ny: u64 = if b.h == 1 { 1 } else if b.h % 2 == 0 { 2 } else { 3 }
+    let total = (wx[0] + wx[1] + wx[2]) * (wy[0] + wy[1] + wy[2])
+    let shift = total.trailing_zeros()
+    let stride = b.w.to_u64() * 4
+    for y in 0..h {
+        for x in 0..w {
+            let rb: u64 = 0
+            let ga: u64 = 0
+            for j in 0..ny {
+                let row = (y.to_u64() * 2 + j) * stride + x.to_u64() * 8
+                for i in 0..nx {
+                    let p = std.bytes.load_u32_le(b.px, row + i * 4).to_u64()
+                    let k = (wx[i] * wy[j]).to_u64()
+                    rb += (p & 0x00FF_00FF) * k
+                    ga += ((p >> 8) & 0x00FF_00FF) * k
+                }
+            }
+            let o = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let r = (rb >> shift) & 0x00FF_00FF
+            let g = (ga >> shift) & 0x00FF_00FF
+            std.bytes.store_u32_le_slice(mut out.px, o, (r | (g << 8)).to_u32())
+        }
+    }
+    out
+}
+
+/// The Chrome software canvas's medium-quality transition between
+/// adjacent mip levels: log of the geometric mean shrink, biased by -1/2.
+fn mip_level(m: base.Affine, w: u32, h: u32) -> f32 {
+    let area = (m.a * m.d - m.b * m.c).abs()
+    if !(area > 0.0 && area < 0.5) { return 0.0 }
+    let limit = (31 - std.num.max(1, std.num.max(w, h)).leading_zeros()).to_f32()
+    min32(limit, -0.5 * area.log2() - 0.5)
+}
+
+@inline
+fn fetch(b: Bitmap, t: Texture, x: i32, y: i32) -> u32 {
+    let u = x
+    let v = y
+    if t.step_x > 0.0 {
+        if u >= t.x1 || u < t.x0 {
+            // A neighbour across the seam, when copies touch.
+            if t.step_x > (t.x1 - t.x0).to_f32() { return 0 }
+            u = if u < t.x0 { t.x1 - 1 } else { t.x0 }
+        }
+    } else if u < t.x0 {
+        if !t.clamp { return 0 }
+        u = t.x0
+    } else if u >= t.x1 {
+        if !t.clamp { return 0 }
+        u = t.x1 - 1
+    }
+    if t.step_y > 0.0 {
+        if v >= t.y1 || v < t.y0 {
+            if t.step_y > (t.y1 - t.y0).to_f32() { return 0 }
+            v = if v < t.y0 { t.y1 - 1 } else { t.y0 }
+        }
+    } else if v < t.y0 {
+        if !t.clamp { return 0 }
+        v = t.y0
+    } else if v >= t.y1 {
+        if !t.clamp { return 0 }
+        v = t.y1 - 1
+    }
+    std.bytes.load_u32_le(b.px, (v.to_u32().to_u64() * b.w.to_u64() + u.to_u32().to_u64()) * 4)
+}
+
+@inline
+@overflow(wrap)
+priv fn mix_px(a: u32, b: u32, t: u32) -> u32 {
+    let s = 256 - t
+    let rb = (((a & 0x00FF_00FF) * s + (b & 0x00FF_00FF) * t + 0x0080_0080) >> 8) & 0x00FF_00FF
+    let ga = (((a >> 8) & 0x00FF_00FF) * s + ((b >> 8) & 0x00FF_00FF) * t + 0x0080_0080) & 0xFF00_FF00
+    rb | ga
+}
+
+@inline
+priv fn wrap_into(v: f32, lo: i32, step: f32) -> f32 {
+    if step <= 0.0 { return v }
+    let l = lo.to_f32()
+    let u = v - l
+    u - (u / step).floor() * step + l
+}
+
+/// Four fractional bits per coordinate for canvas low quality, full
+/// precision for smooth. Accumulate all four taps before rounding.
+@inline
+@overflow(wrap)
+priv fn bilinear(b: Bitmap, t: Texture, u: f32, v: f32) -> u32 {
+    let x = to_px(u.floor())
+    let y = to_px(v.floor())
+    let a = fetch(b, t, x, y)
+    let b0 = fetch(b, t, x + 1, y)
+    let c = fetch(b, t, x, y + 1)
+    let d = fetch(b, t, x + 1, y + 1)
+    let fx = u - u.floor()
+    let fy = v - v.floor()
+    if t.q is .Linear {
+        let i = (fx * 16.0).to_u32()
+        let j = (fy * 16.0).to_u32()
+        let m: u32 = 0x00ff00ff
+        let wa = (16 - i) * (16 - j)
+        let wb = i * (16 - j)
+        let wc = (16 - i) * j
+        let wd = i * j
+        let rb = (a & m) * wa + (b0 & m) * wb + (c & m) * wc + (d & m) * wd
+        let ga = ((a >> 8) & m) * wa + ((b0 >> 8) & m) * wb + ((c >> 8) & m) * wc + ((d >> 8) & m) * wd
+        return ((rb >> 8) & m) | (ga & 0xff00ff00)
+    }
+    let wx = (fx * 256.0 + 0.5).to_u32()
+    let wy = (fy * 256.0 + 0.5).to_u32()
+    mix_px(mix_px(a, b0, wx), mix_px(c, d, wx), wy)
+}
+
+/// Exact ties go to the preceding pixel. Allow a few ulps for matrix inversion.
+@inline
+priv fn nearest(x: f32) -> i32 { to_px((x - max32(0.000001, x.abs() * 0.0000003)).floor()) }
+
+/// The row when its samples are the bitmap's own pixels: a layer, a canvas or a picture at its size, at a whole
+/// position. False when it isn't so simple.
+priv fn same_row(s: Shader, t: Texture, b: Bitmap, u0: f32, v0: f32, n: u64, mut out: [u8]) -> bool {
+    if s.inv.a != 1.0 || s.inv.b != 0.0 || s.inv.c != 0.0 || s.inv.d != 1.0 || t.step_x > 0.0 || t.step_y > 0.0 || t.q is .Cubic { return false }
+    let u = u0 - 0.5
+    let v = v0 - 0.5
+    if u != u.floor() || v != v.floor() || u.abs() > 1000000.0 || v.abs() > 1000000.0 || n > 1000000 { return false }
+    let x = to_px(u)
+    let y = to_px(v)
+    let z = x + n.to_i32()
+    let from = imin(imax(x, t.x0), z)
+    let to = imax(imin(z, t.x1), from)
+    if y < t.y0 || y >= t.y1 { to = from }
+    if t.clamp && (from != x || to != z) { return false }
+    if from != x || to != z { fill_span(mut out[0..n * 4], 0) }
+    if to > from {
+        let at = (y.to_u32().to_u64() * b.w.to_u64() + from.to_u32().to_u64()) * 4
+        let len = (to - from).to_u64() * 4
+        let start = (from - x).to_u64() * 4
+        let _ = std.slice.copy_from(mut out[start..start + len], b.px[at..at + len])
+    }
+    true
+}
+
+/// Axis-aligned bilinear row with precomputed vertical taps and cached
+/// source pixels for horizontal upscaling. Edge samples fall back to
+/// `bilinear` so results match it byte for byte.
+@overflow(wrap)
+priv fn bilinear_row(s: Shader, t: Texture, b: Bitmap, u0: f32, v0: f32, n: u64, mut out: [u8]) -> bool {
+    if s.inv.b != 0.0 || s.inv.c != 0.0 || t.step_x > 0.0 || t.step_y > 0.0 { return false }
+    if t.q is .Nearest | .Cubic { return false }
+    if !s.inv.a.is_finite() || !u0.is_finite() || !v0.is_finite() || s.inv.a < 0.0 { return false }
+    if t.x0 < 0 || t.y0 < 0 || t.x1 <= t.x0 || t.y1 <= t.y0 { return false }
+    if t.x1 > b.w.to_i32() || t.y1 > b.h.to_i32() { return false }
+    let v = v0 - 0.5
+    if v.abs() > 1000000.0 { return false }
+    let vf = v.floor()
+    let iy = to_px(vf)
+    let fy = v - vf
+    let y0_ok = iy >= t.y0 && iy < t.y1
+    let y1_ok = iy + 1 >= t.y0 && iy + 1 < t.y1
+    if !t.clamp && !y0_ok && !y1_ok {
+        fill_span(mut out[0..n * 4], 0)
+        return true
+    }
+    let y0_px = imax(t.y0, imin(t.y1 - 1, iy)).to_u32().to_u64()
+    let y1_px = imax(t.y0, imin(t.y1 - 1, iy + 1)).to_u32().to_u64()
+    let stride = b.w.to_u64() * 4
+    let row0 = y0_px * stride
+    let row1 = y1_px * stride
+    let both_y = t.clamp || (y0_ok && y1_ok)
+    if !both_y { return false }
+    let is_linear = t.q is .Linear
+    let wy: u32 = if is_linear { (fy * 16.0).to_u32() } else { (fy * 256.0 + 0.5).to_u32() }
+    let x_lo = t.x0
+    let x_hi = t.x1 - 1
+    let have = false
+    let prev_ix: i32 = 0
+    let a: u32 = 0
+    let b0: u32 = 0
+    let c: u32 = 0
+    let d: u32 = 0
+    let m: u32 = 0x00ff00ff
+    for i in 0..n {
+        let u = (u0 + i.to_f32() * s.inv.a) - 0.5
+        let uf = u.floor()
+        let ix = to_px(uf)
+        let px: u32 = if ix >= x_lo && ix < x_hi {
+            if !have || ix != prev_ix {
+                let ux = ix.to_u32().to_u64() * 4
+                a = std.bytes.load_u32_le(b.px, row0 + ux)
+                b0 = std.bytes.load_u32_le(b.px, row0 + ux + 4)
+                c = std.bytes.load_u32_le(b.px, row1 + ux)
+                d = std.bytes.load_u32_le(b.px, row1 + ux + 4)
+                prev_ix = ix
+                have = true
+            }
+            let fx = u - uf
+            if is_linear {
+                let ii = (fx * 16.0).to_u32()
+                let wa = (16 - ii) * (16 - wy)
+                let wb = ii * (16 - wy)
+                let wc = (16 - ii) * wy
+                let wd = ii * wy
+                let rb = (a & m) * wa + (b0 & m) * wb + (c & m) * wc + (d & m) * wd
+                let ga = ((a >> 8) & m) * wa + ((b0 >> 8) & m) * wb + ((c >> 8) & m) * wc + ((d >> 8) & m) * wd
+                ((rb >> 8) & m) | (ga & 0xff00ff00)
+            } else {
+                let wx = (fx * 256.0 + 0.5).to_u32()
+                mix_px(mix_px(a, b0, wx), mix_px(c, d, wx), wy)
+            }
+        } else {
+            bilinear(b, t, u, v)
+        }
+        std.bytes.store_u32_le_slice(mut out, i * 4, px)
+    }
+    true
+}
+
+fn image_row(s: Shader, t: Texture, b: Bitmap, mip: Bitmap, fraction: u32, x: i32, y: i32, n: u64, mut out: [u8]) {
+    let px = x.to_f32() + 0.5
+    let py = y.to_f32() + 0.5
+    let u0 = s.inv.a * px + s.inv.c * py + s.inv.e
+    let v0 = s.inv.b * px + s.inv.d * py + s.inv.f
+    if fraction == 0 && same_row(s, t, b, u0, v0, n, mut out) { return }
+    if fraction == 0 && bilinear_row(s, t, b, u0, v0, n, mut out) { return }
+    let half = if t.q is .Nearest { 0.0 } else { 0.5 }
+    let sx = mip.w.to_f32() / b.w.to_f32()
+    let sy = mip.h.to_f32() / b.h.to_f32()
+    let mt = Texture { x1: mip.w.to_i32(), y1: mip.h.to_i32(), step_x: t.step_x * sx, step_y: t.step_y * sy, clamp: t.clamp, q: .Smooth }
+    for i in 0..n {
+        let k = i.to_f32()
+        let u = wrap_into(u0 + k * s.inv.a, t.x0, t.step_x) - half
+        let v = wrap_into(v0 + k * s.inv.b, t.y0, t.step_y) - half
+        let c = match t.q {
+            .Nearest => fetch(b, t, nearest(u), nearest(v))
+            .Cubic => cubic_px(b, t, u, v)
+            _ => {
+                let fine = bilinear(b, t, u, v)
+                if fraction == 0 { fine } else {
+                    let coarse = bilinear(mip, mt, (u + 0.5) * sx - 0.5, (v + 0.5) * sy - 0.5)
+                    mix_px(fine, coarse, fraction)
+                }
+            }
+        }
+        std.bytes.store_u32_le_slice(mut out, i * 4, c)
+    }
+}
+
+/// Mitchell-Netravali with B = C = 1/3, at -1, 0, 1 and 2.
+priv fn mitchell(f: f32) -> [f32; 4] {
+    let g = 1.0 - f
+    [
+        (1.0 + f * (-9.0 + f * (15.0 - 7.0 * f))) / 18.0
+        (16.0 + f * f * (21.0 * f - 36.0)) / 18.0
+        (16.0 + g * g * (21.0 * g - 36.0)) / 18.0
+        (1.0 + g * (-9.0 + g * (15.0 - 7.0 * g))) / 18.0
+    ]
+}
+
+priv fn cubic_px(b: Bitmap, t: Texture, u: f32, v: f32) -> u32 {
+    let fu = u.floor()
+    let fv = v.floor()
+    let wx = mitchell(u - fu)
+    let wy = mitchell(v - fv)
+    let ix = to_px(fu)
+    let iy = to_px(fv)
+    let acc: [f32; 4] = [0.0; 4]
+    for j in 0..4 {
+        for i in 0..4 {
+            let jj: u64 = j
+            let ii: u64 = i
+            let p = fetch(b, t, ix + ii.to_i32() - 1, iy + jj.to_i32() - 1)
+            let k = wx[ii] * wy[jj]
+            acc[0] += k * (p & 255).to_f32()
+            acc[1] += k * ((p >> 8) & 255).to_f32()
+            acc[2] += k * ((p >> 16) & 255).to_f32()
+            acc[3] += k * (p >> 24).to_f32()
+        }
+    }
+    let a = clamp32(acc[3], 0.0, 255.0)
+    let r = clamp32(acc[0], 0.0, a)
+    let g = clamp32(acc[1], 0.0, a)
+    let bl = clamp32(acc[2], 0.0, a)
+    (r + 0.5).to_u32() | ((g + 0.5).to_u32() << 8) | ((bl + 0.5).to_u32() << 16) | ((a + 0.5).to_u32() << 24)
+}

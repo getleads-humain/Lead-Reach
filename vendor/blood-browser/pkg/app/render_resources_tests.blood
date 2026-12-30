@@ -1,0 +1,12 @@
+namespace app
+
+test "evaluate waits for visual resources that scripts can measure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            what: .Evaluate
+            html: .Some("<img src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='>")
+            source: "document.querySelector('img').naturalWidth"
+        })
+        assert o.ok() && std.text.from_utf8(o.body)? == "1"
+    }
+}

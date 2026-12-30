@@ -1,0 +1,18 @@
+/// The browser engine: the JavaScript engine (`js`), the web platform it sees (`web`) and pages.
+/// One package, because natives need both the JavaScript heap and the page. Holds no capability.
+Package {
+    name: "engine"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "jsjit" }
+        Dep { name: "base" }, Dep { name: "dom" }, Dep { name: "html" }, Dep { name: "css" }, Dep { name: "fonts" }
+        Dep { name: "raster" }, Dep { name: "layout" }, Dep { name: "paint" }, Dep { name: "net" }
+        Dep { name: "unorm" }
+        Dep { name: "webcrypto" }
+        Dep { name: "webgl" }
+        Dep { name: "vp8" }
+        Dep { name: "brotli", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+}

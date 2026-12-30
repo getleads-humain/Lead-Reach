@@ -1,0 +1,402 @@
+/// Convert the shared page traffic stream at the front. Commands that release a
+/// hold bypass classic navigation waits. Never wait here for the next event.
+namespace app
+
+/// `by` is the tag of the client that asked.
+priv struct NetRule { by: u64, id: str, contexts: Vec<str>, phases: Vec<str>, urls: Vec<InterceptUrl> }
+priv struct Collector { by: u64, id: str, types: Vec<str>, limit: u64, contexts: Vec<str>, users: Vec<str> }
+priv struct Traffic {
+    id: str, t: u64, request: str, url: str, nav: str
+    frame: str, started: f64, initiator: str
+    cookie_override: bool = false
+    revalidated: bool = false
+    response: str = ""
+    job: str = ""
+    auth: bool = false
+    response_hold: bool = false
+    redirects: u64 = 0
+    complete: bool = false
+    collectors: Vec<str> = []
+}
+
+/// Headers added to every request, for all pages, those of a user context, or one tab.
+priv struct ExtraHeaders { user: str = "", tab: str = "", headers: str }
+
+priv fn extra_headers(d: Driver, user: str, tab: str) -> str {
+    let names: Vec<str> = []
+    let out: Vec<str> = []
+    // The nearest layer first: a name it has is not taken from the others.
+    for level in 0..3 {
+        for h in d.headers {
+            let mine = match level { 0 => h.tab != "" && h.tab == tab, 1 => h.tab == "" && h.user != "" && h.user == user, _ => h.tab == "" && h.user == "" }
+            if !mine { continue }
+            let list = std.json.Value.parse(h.headers) ?? .Null
+            for name in j_keys(list) {
+                let key = lower_ascii(name)
+                if names.contains(key) { continue }
+                names.push(key)
+                out.push("${q(name)}:${q(j_str(list,name))}")
+            }
+        }
+    }
+    "{${std.text.join(out,",")}}"
+}
+
+priv fn send_extra_headers(mut f: Front, d: u64, t: u32) needs { std.sys.Poll, Sys } {
+    let headers = extra_headers(f.drivers[d],user_context(f.drivers[d],f.targets[t].ctx),f.targets[t].id)
+    net_raw(mut f,t,"Network.setExtraHTTPHeaders","{\"headers\":$headers}")
+}
+
+priv fn net_targets(f: Front, d: u64, list: [str]) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for t in 0..f.targets.len() {
+        if !f.targets[t].live || f.targets[t].addon != "" || !f.drivers[d].contexts.contains(f.targets[t].ctx) { continue }
+        if list.len() == 0 { ids.push(t.to_u32()) }
+        else { for id in list { if id == f.targets[t].id { ids.push(t.to_u32()); break } } }
+    }
+    ids
+}
+
+priv fn net_contexts(f: Front, d: u64, v: std.json.Value) -> Vec<str> fails { DriverError } {
+    if v.get_view("contexts").is_none() { return [] }
+    let ids = bidi_list(v, "contexts")?
+    for id in ids {
+        let t = bidi_target(f,d,id)?
+        if f.targets[t].id != id { fail invalid_arg("Expected top-level context") }
+    }
+    ids
+}
+
+priv fn net_raw(mut f: Front, t: u32, op: str, params: str) needs { std.sys.Poll, Sys } {
+    let s = control_session(mut f, t)
+    to_page(mut f, t.to_u64(), FRAME_CDP, s, "{\"id\":0,\"method\":${q(op)},\"params\":$params}")
+}
+
+priv fn net_setup(mut f: Front, d: u64, t: u32) needs { std.sys.Poll, Sys } {
+    if !f.drivers[d].network { return }
+    net_raw(mut f, t, "Network.enable", "{\"enableDurableMessages\":${!f.drivers[d].collectors.is_empty()}}")
+    let request = false
+    let response = false
+    let auth = false
+    for rule in f.drivers[d].rules {
+        if !rule.contexts.is_empty() && !rule.contexts.contains(f.targets[t].id) { continue }
+        if rule.phases.contains("responseStarted") { response = true }
+        if rule.phases.contains("authRequired") { auth = true }
+        if rule.phases.contains("beforeRequestSent") { request = true }
+    }
+    if auth || request || response {
+        let list: Vec<str> = []
+        if request { list.push("{\"urlPattern\":\"*\"}") }
+        if response { list.push("{\"urlPattern\":\"*\",\"requestStage\":\"Response\"}") }
+        let patterns = "[${std.text.join(list,",")}]"
+        net_raw(mut f, t, "Fetch.enable", "{\"patterns\":$patterns,\"handleAuthRequests\":$auth}")
+    } else { net_raw(mut f, t, "Fetch.disable", "{}") }
+}
+
+priv fn net_listen(mut f: Front, d: u64) needs { std.sys.Poll, Sys } {
+    f.drivers[d].network = true
+    let tabs = net_targets(f, d, [])
+    for t in tabs { net_setup(mut f, d, t) }
+}
+
+priv fn wire_headers(h: std.json.Value) -> str {
+    let entries: Vec<str> = []
+    for k in j_keys(h) {
+        for val in j_str(h, k).split("\n") { entries.push("{\"name\":${q(k)},\"value\":{\"type\":\"string\",\"value\":${q(val)}}}") }
+    }
+    "[${std.text.join(entries, ",")}]"
+}
+
+priv fn read_headers(v: std.json.Value, object: bool, last: bool = false) -> str fails { DriverError } {
+    if !v.is_array() { fail invalid_arg("Expected headers array") }
+    let out: Vec<str> = []
+    // As an object, values of one name are one line.
+    let names: Vec<str> = []
+    let keys: Vec<str> = []
+    let texts: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(h) = v.at_view(i) else { fail invalid_arg("Invalid header") }
+        let name = wd_string(h, "name")?
+        let value = bytes_value(j_at(h, "value"))?
+        if !is_token(name) || value.contains("\r") || value.contains("\n") || value.contains("\0") || value.trim() != value { fail invalid_arg("Invalid header") }
+        if object {
+            let key = lower_ascii(name)
+            if keys.find_index({ x => x == key }) is .Some(at) { if last { texts[at] = value } else { texts[at].push(", $value") }; continue }
+            keys.push(key)
+            texts.push(value)
+            names.push(name)
+            continue
+        }
+        out.push("{\"name\":${q(name)},\"value\":${q(value)}}")
+    }
+    for i in 0..names.len() { out.push("${q(names[i])}:${q(texts[i])}") }
+    if object { "{${std.text.join(out, ",")}}" } else { "[${std.text.join(out, ",")}]" }
+}
+
+/// Uncompressed field section, including the final CRLF.
+priv fn wire_header_size(h: std.json.Value) -> u64 {
+    let total: u64 = 2
+    for name in j_keys(h) {
+        for val in j_str(h,name).split("\n") { total += name.len() + val.len() + 4 }
+    }
+    total
+}
+
+/// The cookies of a request as BiDi lists them: those of the jar that fit its address, and once the
+/// request is out only those that its Cookie header had.
+priv fn request_cookies(f: Front, t: u64, url: str, line: Option<str>, now: i64, part: bool = false) -> str {
+    let c = find_context(f,f.targets[t].ctx) ?? return "[]"
+    let sent: Vec<str> = []
+    if line is .Some(text) { for pair in text.split(";") { sent.push(base.own(pair.trim())) } }
+    let out: Vec<str> = []
+    for ck in jar_of(f,c) {
+        if ck.expires is .Some(end) && end <= now || !cookie_applies(ck,url,f.targets[t].url) { continue }
+        let away = part && net.cookie_site(url) != net.cookie_site(f.targets[t].url)
+        if away && !(ck.same_site == "None" && ck.secure) { continue }
+        if line.is_some() && !sent.contains("${ck.name}=${ck.value}") { continue }
+        out.push(wd_cookie(ck,true))
+    }
+    "[${std.text.join(out,",")}]"
+}
+
+/// continueRequest can replace a cookie's value on the wire without
+/// changing the stored cookie. Only report names from this request's
+/// original cookie snapshot that are still present in the Cookie header.
+priv fn overridden_cookies(request: str, line: str) -> str {
+    let names: Set<str> = Set.new()
+    for pair in line.split(";") {
+        let eq = pair.find("=") ?? continue
+        let _ = names.insert(base.own(pair[..eq].trim()))
+    }
+    let old = std.json.Value.parse(request) ?? return "[]"
+    let stored = j_at(old, "cookies")
+    let kept: Vec<str> = []
+    for i in 0..stored.len() {
+        let ck = j_item(stored, i)
+        if names.contains(j_str(ck, "name")) { kept.push(ck.encode()) }
+    }
+    "[${std.text.join(kept,",")}]"
+}
+
+priv fn header_value(headers: std.json.Value, name: str) -> str {
+    for k in j_keys(headers) { if lower_ascii(k) == name { return j_str(headers,k) } }
+    ""
+}
+
+priv fn bidi_request(v: std.json.Value, id: str, now: i64, cookies: str, framed: bool) -> str {
+    let r = j_at(v, "request")
+    let url = j_str(r,"url")
+    url.push(j_str(r,"urlFragment"))
+    let headers = wire_headers(j_at(r, "headers"))
+    let times = "{\"timeOrigin\":$now,\"requestTime\":0,\"redirectStart\":0,\"redirectEnd\":0,\"fetchStart\":0,\"dnsStart\":0,\"dnsEnd\":0,\"connectStart\":0,\"connectEnd\":0,\"tlsStart\":0,\"requestStart\":0,\"responseStart\":0,\"responseEnd\":0}"
+    let by: str = match j_str(v, "type") {
+        "Document" => if framed { "\"iframe\"" } else { "null" }, "Image" => if j_bool(v,"fromStyle",false) { "\"css\"" } else { "\"img\"" }, "Stylesheet" => "\"link\"", "Script" => "\"script\""
+        "Font" => "\"css\"", "Fetch" => "\"fetch\"", "XHR" => "\"xmlhttprequest\"", _ => "null"
+    }
+    let dest: str = match j_str(v, "type") { "Document" => if framed { "iframe" } else { "document" }, "Image" => "image", "Stylesheet" => "style", "Script" => "script", "Font" => "font", _ => "" }
+    let body = if j_has(r,"postData") { j_str(r,"postData").len() } else { j_num(r,"postDataSize",0.0).to_u64() }
+    // What Chrome's own BiDi adds.
+    let more = ",\"goog:resourceType\":${q(j_str(v,"type"))},\"goog:resourceInitiator\":${j_at(v,"initiator").encode()},\"goog:hasPostData\":${j_bool(r,"hasPostData",false)}${if j_has(r,"postData") { ",\"goog:postData\":${q(j_str(r,"postData"))}" } else { "" }}"
+    "{\"request\":${q(id)},\"url\":${q(url)},\"method\":${q(j_str(r,"method"))},\"headers\":$headers,\"cookies\":$cookies,\"headersSize\":${wire_header_size(j_at(r,"headers"))},\"bodySize\":$body,\"timings\":$times,\"destination\":\"$dest\",\"initiatorType\":$by$more}"
+}
+
+/// `size` is what came over the wire with the head, `body` of it the content, `whole` the content when decoded.
+priv fn bidi_response(v: std.json.Value, size: u64, body: u64 = 0, whole: u64 = 0) -> str {
+    let hs = wire_headers(j_at(v, "headers"))
+    "{\"url\":${q(j_str(v,"url"))},\"protocol\":${q(j_str(v,"protocol"))},\"status\":${num(j_num(v,"status",0.0))},\"statusText\":${q(j_str(v,"statusText"))},\"fromCache\":${j_bool(v,"fromDiskCache",false)},\"headers\":$hs,\"mimeType\":${q(j_str(v,"mimeType"))},\"bytesReceived\":$size,\"headersSize\":${wire_header_size(j_at(v,"headers"))},\"bodySize\":$body,\"content\":{\"size\":$whole}${auth_challenges(v)}}"
+}
+
+/// What a 401 or 407 asks for, in the order of its headers.
+priv fn auth_challenges(response: std.json.Value) -> str {
+    let status = j_num(response,"status",0.0)
+    if status != 401.0 && status != 407.0 { return "" }
+    let line = header_value(j_at(response,"headers"),if status == 401.0 { "www-authenticate" } else { "proxy-authenticate" })
+    let out: Vec<str> = []
+    for one in line.split("\n") {
+        let text = base.own(one.trim())
+        if text == "" { continue }
+        let cut = text.find(" ") ?? text.len()
+        let at = text.find("realm=") ?? text.len()
+        let realm = base.own(text[std.num.min(at + 6,text.len())..])
+        if realm.starts_with("\"") { let tail = base.own(realm[1..]); realm = base.own(tail[..tail.find("\"") ?? tail.len()]) }
+        else { realm = base.own(realm[..realm.find(",") ?? realm.len()]) }
+        out.push("{\"scheme\":${q(lower_ascii(text[..cut]))},\"realm\":${q(realm)}}")
+    }
+    ",\"authChallenges\":[${std.text.join(out,",")}]"
+}
+
+priv fn rule_matches(rule: NetRule, phase: str, url: str, ctx: str) -> bool {
+    // net.Tap does not hold data URLs. Do not suppress the only
+    // request event waiting for a Fetch pause that will never arrive.
+    if url.starts_with("data:") { return false }
+    if !rule.phases.contains(phase) || !rule.contexts.is_empty() && !rule.contexts.contains(ctx) { return false }
+    request_matches(rule.urls,url)
+}
+
+/// Actual request headers arrive with the response head. Never delay a
+/// beforeRequestSent event (or an interception decision) for this update.
+priv fn wire_request(mut record: Traffic, headers: std.json.Value, phase: str, at: f64, cookies: str = "") {
+    let old = std.json.Value.parse(record.request) ?? return
+    let fields = std.json.object()
+    for name in j_keys(old) {
+        if name == "headers" && !headers.is_null() {
+            fields.push(name,std.json.Value.parse(wire_headers(headers)) ?? return)
+        } else if name == "headersSize" && !headers.is_null() {
+            fields.push(name,std.json.Value.parse("${wire_header_size(headers)}") ?? return)
+        } else if name == "cookies" && cookies != "" {
+            fields.push(name,std.json.Value.parse(cookies) ?? return)
+        } else if name == "timings" && phase != "" {
+            let prev = j_at(old,"timings")
+            let times = std.json.object()
+            let delta = if at > record.started { (at-record.started)*1000.0 } else { 0.0 }
+            for key in j_keys(prev) {
+                if key == phase { times.push(key,std.json.Value.parse(num(delta)) ?? return) }
+                else { times.push(key,j_at(prev,key)) }
+            }
+            fields.push(name,std.json.ObjectBuilder.finish(move times))
+        } else { fields.push(name,j_at(old,name)) }
+    }
+    record.request = std.json.ObjectBuilder.finish(move fields).encode()
+}
+
+/// For a revalidated cached entry, report the network response, not the
+/// merged entity that is delivered to the renderer.
+priv fn response_metadata(record: Traffic, v: std.json.Value) -> std.json.Value {
+    let response = j_at(v,"response")
+    let adjusted = record.revalidated && !record.response_hold
+    let fragment = record.url.find("#") ?? record.url.len()
+    let restore = fragment < record.url.len() && record.url[..fragment] == j_str(response,"url")
+    if !adjusted && !restore { return response }
+    let out = std.json.object()
+    for key in j_keys(response) {
+        if key == "url" && restore { out.push(key,.Str(record.url.clone())) }
+        else if key == "status" && adjusted { out.push(key,std.json.Value.parse("304") ?? .Null) }
+        else if key == "statusText" && adjusted { out.push(key,.Str("Not Modified")) }
+        else { out.push(key,j_at(response,key)) }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn net_event(mut f: Front, t: u64, method: str, v: std.json.Value, now: i64) needs { std.sys.Poll, Sys } {
+    let d = f.drivers.find_index({ x => x.network && x.contexts.contains(f.targets[t].ctx) }) ?? return
+    let ctx = f.targets[t].id.clone()
+    let id = j_str(v, "requestId")
+    let phase: str = ""
+    let extra: str = ""
+    let rules: Vec<str> = []
+    let index: u64 = 0
+    if method == "Network.requestWillBeSent" {
+        let url = j_str(j_at(v,"request"),"url")
+        url.push(j_str(j_at(v,"request"),"urlFragment"))
+        let nav = if j_str(v, "type") == "Document" { q(j_str(v, "loaderId")) } else { "null" }
+        let request = bidi_request(v, id, now, request_cookies(f,t,url,.None,now/1000,j_str(v,"type") != "Document" || j_str(v,"frameId") != ctx),j_str(v,"frameId") != ctx)
+        let frame_id = j_str(v,"frameId")
+        let frame = if f.drivers[d].frames.any({ child => child.t == t && child.id == frame_id }) { frame_id } else { ctx.clone() }
+        let started = j_num(v,"timestamp",mono())
+        let initiator = j_at(v,"initiator").encode()
+        let collectors: Vec<str> = []
+        let user = user_context(f.drivers[d], f.targets[t].ctx)
+        for col in f.drivers[d].collectors {
+            if !col.contexts.is_empty() && !col.contexts.contains(ctx) || !col.users.is_empty() && !col.users.contains(user) { continue }
+            for kind in col.types { collectors.push("${col.id}:$kind") }
+        }
+        if f.drivers[d].traffic.len() >= 1024 {
+            let at = f.drivers[d].traffic.find_index({ x => x.complete }) ?? 0
+            let _ = try f.drivers[d].traffic.remove(at)
+        }
+        let redirects: u64 = 0
+        if j_has(v, "redirectResponse") {
+            // CDP attaches the previous response to the next hop; BiDi
+            // finishes that hop before announcing the next request.
+            if f.drivers[d].traffic.find_index({ old => old.t == t && old.id == id }) is .Some(prev) {
+                let old = f.drivers[d].traffic[prev].clone()
+                redirects = old.redirects + 1
+                let finished = old.complete
+                let started = old.response_hold || old.response != ""
+                let hop = j_at(v,"redirectResponse")
+                let response = bidi_response(hop,j_at(hop,"encodedDataLength").as_u64() ?? 0)
+                let data = "{\"context\":\"${old.frame}\",\"navigation\":${old.nav},\"timestamp\":$now,\"request\":${old.request},\"isBlocked\":false,\"redirectCount\":${old.redirects},\"response\":$response}"
+                if !started { bidi_emit(mut f,t,"network.responseStarted",data) }
+                if !finished { bidi_emit(mut f,t,"network.responseCompleted",data) }
+            }
+        }
+        f.drivers[d].traffic.retain { r => r.t != t || r.id != id }
+        index = f.drivers[d].traffic.len()
+        f.drivers[d].traffic.push(Traffic { id: id.clone(), t, frame, started, initiator, url: url.clone(), nav, request, collectors, redirects })
+        phase = "beforeRequestSent"
+        for rule in f.drivers[d].rules { if rule_matches(rule, phase, url, ctx) { return } }
+    } else if method is "Fetch.requestPaused" | "Fetch.authRequired" {
+        let auth = method == "Fetch.authRequired"
+        let url = j_str(j_at(v, "request"), "url")
+        let rid = j_str(v, "networkId")
+        let response = !auth && j_has(v, "responseStatusCode")
+        phase = if auth { "authRequired" } else if response { "responseStarted" } else { "beforeRequestSent" }
+        let found = f.drivers[d].traffic.find_index({ r => r.t == t && (r.id == rid || auth && !r.complete && r.url == url) })
+        for rule in f.drivers[d].rules { if rule_matches(rule, phase, url, ctx) { rules.push(q(rule.id)) } }
+        let user = user_context(f.drivers[d],f.targets[t].ctx)
+        let listening = f.peers.any({ peer => peer.driver == f.drivers[d].id && bidi_listens(peer,ctx,user,"network.$phase") })
+        if rules.is_empty() || found.is_none() || !listening {
+            let params = "{\"requestId\":${q(id)},\"authChallengeResponse\":{\"response\":\"Default\"}}"
+            net_raw(mut f, t.to_u32(), if auth { "Fetch.continueWithAuth" } else { "Fetch.continueRequest" }, params)
+            return
+        }
+        index = found ?? return
+        f.drivers[d].traffic[index].job = id.clone()
+        f.drivers[d].traffic[index].auth = auth
+        if response {
+            let hs = header_list(j_at(v, "responseHeaders")) ?? []
+            let info = "{\"url\":${q(url)},\"status\":${num(j_num(v,"responseStatusCode",0.0))},\"statusText\":${q(j_str(v,"responseStatusText"))},\"headers\":${headers_json(hs)}}"
+            f.drivers[d].traffic[index].response_hold = true
+            f.drivers[d].traffic[index].response = info.clone()
+            extra = ",\"response\":${bidi_response(std.json.Value.parse(info) ?? .Null,0)}"
+        } else if auth {
+            let challenge = j_at(v, "authChallenge")
+            let ask = "${j_str(challenge,"scheme")} realm=\"${j_str(challenge,"realm")}\""
+            let way: str = if j_str(challenge,"source") == "Proxy" { "407,\"statusText\":\"Proxy Authentication Required\",\"headers\":{\"proxy-authenticate\"" } else { "401,\"statusText\":\"Unauthorized\",\"headers\":{\"www-authenticate\"" }
+            let info = "{\"url\":${q(url)},\"status\":$way:${q(ask)}}}"
+            extra = ",\"response\":${bidi_response(std.json.Value.parse(info) ?? .Null,0)}"
+        }
+    } else {
+        index = f.drivers[d].traffic.find_index({ r => r.id == id && r.t == t }) ?? return
+        match method {
+            "Network.requestWillBeSentExtraInfo" => {
+                let line = header_value(j_at(v,"headers"),"cookie")
+                let record: view Traffic = f.drivers[d].traffic[index]
+                let cookies = if record.cookie_override { overridden_cookies(record.request, line) }
+                    else { request_cookies(f,t,record.url,.Some(line),now/1000) }
+                wire_request(mut f.drivers[d].traffic[index],j_at(v,"headers"),"",0.0,cookies)
+                return
+            }
+            "Network.responseReceivedExtraInfo" => {
+                f.drivers[d].traffic[index].revalidated = j_num(v,"statusCode",0.0) == 304.0
+                return
+            }
+            "Network.responseReceived" => {
+                wire_request(mut f.drivers[d].traffic[index],.Null,"responseStart",j_num(v,"timestamp",mono()))
+                let response = response_metadata(f.drivers[d].traffic[index],v)
+                f.drivers[d].traffic[index].response = response.encode()
+                if f.drivers[d].traffic[index].response_hold { return }
+                extra = ",\"response\":${bidi_response(response,0)}"
+                phase = "responseStarted"
+            }
+            "Network.loadingFinished" => {
+                wire_request(mut f.drivers[d].traffic[index],.Null,"responseEnd",j_num(v,"timestamp",mono()))
+                f.drivers[d].traffic[index].complete = true
+                let response = std.json.Value.parse(f.drivers[d].traffic[index].response) ?? return
+                extra = ",\"response\":${bidi_response(response,j_num(v,"encodedDataLength",0.0).to_u64(),j_num(v,"bodyLength",0.0).to_u64(),j_num(v,"contentLength",0.0).to_u64())}"
+                phase = "responseCompleted"
+            }
+            "Network.loadingFailed" => {
+                f.drivers[d].traffic[index].complete = true
+                extra = ",\"errorText\":${q(j_str(v,"errorText"))}"
+                phase = "fetchError"
+            }
+            _ => return
+        }
+    }
+    if !rules.is_empty() { extra.push(",\"intercepts\":[${std.text.join(rules,",")}]") }
+    let r: view Traffic = f.drivers[d].traffic[index]
+    if phase == "beforeRequestSent" && r.initiator != "null" { extra.push(",\"initiator\":${r.initiator}") }
+    let params = "{\"context\":\"${r.frame}\",\"navigation\":${r.nav},\"timestamp\":$now,\"request\":${r.request},\"isBlocked\":${!rules.is_empty()},\"redirectCount\":${r.redirects}$extra}"
+    bidi_emit(mut f, t, "network.$phase", params)
+}

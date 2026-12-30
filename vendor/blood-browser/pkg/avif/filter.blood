@@ -1,0 +1,209 @@
+/// AV1 §§7.14–15. Filter all vertical edges before horizontal edges.
+/// CDEF reads the deblocked picture, never another CDEF output sample.
+namespace avif
+
+priv fn lf_level(f:Frame,t:Tile,b:Block,i:u64) -> u8 {
+    let base = std.num.clamp(f.level[i]+t.lf[if f.multi { i } else { 0 }],0,63)
+    let seg = std.num.clamp(base+f.features[b.seg*8+1+i],0,63)
+    std.num.clamp(seg+(f.ref_delta<<(seg>>5)),0,63).to_u8()
+}
+@overflow(wrap)
+priv fn edge_filter(mut px:[i32],k:u64,step:u64,len:u64,limit:i32,blimit:i32,thresh:i32,scale:i32) {
+    let p = px[k-step]
+    let q = px[k]
+    let l = px[k-step*2]
+    let r = px[k+step]
+    if 2*absolute(p-q)+absolute(l-r)/2>blimit { return }
+    let flat = len>4
+    for i in 1u64..std.num.min(4,len/2) {
+        let a = px[k-(i+1)*step]
+        let b = px[k+i*step]
+        if absolute(a-px[k-i*step])>limit || absolute(b-px[k+(i-1)*step])>limit { return }
+        if absolute(a-p)>scale || absolute(b-q)>scale { flat = false }
+    }
+    if flat {
+        let n:u64 = if len==6 { 2 } else { 3 }
+        if len==16 {
+            n = 6
+            for i in 4u64..7 {
+                if absolute(px[k-(i+1)*step]-p)>scale || absolute(px[k+i*step]-q)>scale { n = 3; break }
+            }
+        }
+        // Move the box sum one sample at a time. The central one
+        // (or three) samples have double weight. Stage inputs first,
+        // since a just-written pixel must not enter the moving sum.
+        let row:[i32;14] = [0;14]
+        let start = k-(n+1)*step
+        for i in 0..2*n+2 { row[i] = px[start+i*step] }
+        let box = n.to_i32()*row[0]
+        for i in 1..n+2 { box += row[i] }
+        for i in 0..2*n {
+            let sum = box+row[i+1]
+            if n!=3 { sum += row[i]+row[i+2] }
+            px[start+(i+1)*step] = if n==6 { (sum+8)>>4 } else { (sum+4)>>3 }
+            box += row[std.num.min(2*n+1,n+i+2)]-row[std.num.max(n,i+1)-n]
+        }
+    } else {
+        let hev = absolute(l-p)>thresh || absolute(r-q)>thresh
+        let m = scale*128
+        let f = if hev { std.num.clamp(l-r,-m,m-1) } else { 0 }
+        f = std.num.clamp(f+3*(q-p),-m,m-1)
+        let f1 = std.num.min(f+4,m-1)>>3
+        let f2 = std.num.min(f+3,m-1)>>3
+        px[k] = std.num.clamp(q-f1,0,2*m-1)
+        px[k-step] = std.num.clamp(p+f2,0,2*m-1)
+        if !hev {
+            let v = (f1+1)>>1
+            px[k+step] = std.num.clamp(r-v,0,2*m-1)
+            px[k-2*step] = std.num.clamp(l+v,0,2*m-1)
+        }
+    }
+}
+priv fn deblock(mut pl:Plane,p:u64,f:Frame,scale:i32) {
+    if (p>0 && f.level[1+p]==0) || (f.level[0]==0 && f.level[1]==0) { return }
+    for pass in 0u64..2 {
+        let across = pass==0
+        let step = if across { 1u64 } else { pl.stride }
+        let along = if across { pl.stride } else { 1u64 }
+        for i in 0..pl.h/4 {
+            if (i*4<<pl.sy)>=f.h { break }
+            for j in 0..pl.w/4 {
+                if (j*4<<pl.sx)>=f.w { break }
+                let pos = if across { j*4 } else { i*4 }
+                if pos==0 { continue }
+                let k = i*pl.pitch+j
+                let a = pl.mark[k]
+                let size = (if across { a.w } else { a.h }).to_u64()
+                if size==0 || pos%size!=0 { continue }
+                let b = pl.mark[k-(if across { 1 } else { pl.pitch })]
+                let prev = (if across { b.w } else { b.h }).to_u64()
+                let level = if across { a.lf0 } else { a.lf1 }
+                if level==0 { level = if across { b.lf0 } else { b.lf1 } }
+                if level==0 || prev==0 { continue }
+                let lvl = level.to_i32()
+                let shift = (bit(f.sharp>0)+bit(f.sharp>4)).to_i32()
+                let lim = std.num.clamp(lvl>>shift,1,if f.sharp==0 { 63 } else { 9-f.sharp.to_i32() })
+                let len = std.num.min(std.num.min(size,prev),if p==0 { 16 } else { 6 })
+                if pos<std.num.min(len/2,7) { continue }
+                for u in 0u64..4 {
+                    edge_filter(mut pl.px,4*(i*pl.stride+j)+u*along,step,len,lim*scale,(2*(lvl+2)+lim)*scale,(lvl>>4)*scale,scale)
+                }
+            }
+        }
+    }
+}
+@overflow(wrap)
+priv fn direction(pl:Plane,x:u64,y:u64,shift:i32) -> (u64,u64) {
+    let partial:[i32;120] = [0;120]
+    for i in 0u64..8 {
+        for j in 0u64..8 {
+            let v = (pl.px[(y+i)*pl.stride+x+j]>>shift)-128
+            partial[i+j] += v
+            partial[15+i+j/2] += v
+            partial[30+i] += v
+            partial[48+i-j/2] += v
+            partial[67+i-j] += v
+            partial[78+j-i/2] += v
+            partial[90+j] += v
+            partial[105+j+i/2] += v
+        }
+    }
+    // 840 / number of pixels on each line, by direction family.
+    let weight:[i32;45] = [
+        840,420,280,210,168,140,120,105,120,140,168,210,280,420,840,
+        420,210,140,105,105,105,105,105,140,210,420,0,0,0,0,
+        105,105,105,105,105,105,105,105,0,0,0,0,0,0,0,
+    ]
+    let cost:[i32;8] = [0;8]
+    let best:u64 = 0
+    for d in 0u64..8 {
+        let off = if d%4==0 { 0u64 } else if d%2==1 { 15 } else { 30 }
+        for j in 0u64..15 {
+            let v = partial[d*15+j]
+            cost[d] += v*v*weight[off+j]
+        }
+        if cost[d]>cost[best] { best = d }
+    }
+    (best,((cost[best]-cost[(best+4)%8])>>10).to_u64())
+}
+@overflow(wrap)
+priv fn cdef_block(pl:Plane,mut dst:[i32],x:u64,y:u64,dir:u64,pri:i32,sec:i32,damp:i32,shift:i32) {
+    let odd = ((pri>>shift)&1)!=0
+    let dp = std.num.max(0,damp-lg(pri.to_u64()).to_i32())
+    let ds = std.num.max(0,damp-lg(sec.to_u64()).to_i32())
+    let w = 8u64>>pl.sx
+    let h = 8u64>>pl.sy
+    if x>=2 && x+w+2<=pl.w && y>=2 && y+h+2<=pl.h {
+        cdef8(pl.px,mut dst,pl.stride,y*pl.stride+x,w,h,dir,pri,sec,dp,ds,odd)
+        return
+    }
+    // Give the SIMD path a two-sample halo, even on frame edges.
+    // An unavailable tap must affect neither the sum nor the extrema.
+    let patch:[i32;144] = [16384;144]
+    let out:[i32;144] = [0;144]
+    for i in std.num.max(2u64,y)-2..std.num.min(y+h+2,pl.h) {
+        let row = (i+2-y)*12
+        for j in std.num.max(2u64,x)-2..std.num.min(x+w+2,pl.w) {
+            patch[row+j+2-x] = pl.px[i*pl.stride+j]
+        }
+    }
+    cdef8(patch,mut out,12,26,w,h,dir,pri,sec,dp,ds,odd)
+    for i in 0..h {
+        for j in 0..w { dst[(y+i)*pl.stride+x+j] = out[26+i*12+j] }
+    }
+}
+priv fn postprocess(mut planes:Vec<Plane>,s:Seq,f:Frame,indices:[u8]) {
+    let shift = s.depth.to_i32()-8
+    for p in 0..s.planes { deblock(mut planes[p],p,f,1<<shift) }
+    for p in 0..s.planes { if f.lr[p]!=0 { planes[p].before = planes[p].px.clone() } }
+    if f.damp==0 { return }
+    // Compute directions once, before replacing Y. Avoid filtering or even
+    // copying a plane whose strengths are all zero.
+    let cols = planes[0].w/8
+    let rows = planes[0].h/8
+    let dirs:Vec<u32> = Vec.with_capacity(cols*rows)
+    for i in 0..rows {
+        for j in 0..cols {
+            let id = indices[(i/8)*((f.w+63)/64)+j/8].to_u64()
+            let pitch = planes[0].pitch
+            let at = i*2*pitch+j*2
+            if id>=8 || (f.strength[id]==0 && f.strength[id+8]==0) ||
+                (planes[0].mark[at].skip && planes[0].mark[at+1].skip && planes[0].mark[at+pitch].skip && planes[0].mark[at+pitch+1].skip) {
+                dirs.push(0)
+            } else {
+                let dir = direction(planes[0],8*j,8*i,shift)
+                dirs.push((1+id+8*dir.0+64*dir.1).to_u32())
+            }
+        }
+    }
+    for pass in 0..s.planes {
+        let p = s.planes-1-pass
+        let uv_off = 8*bit(p!=0)
+        let active = false
+        for k in 0..(1u64<<f.c_bits) { if f.strength[k+uv_off]!=0 { active = true } }
+        if !active { continue }
+        let pl = planes[p]
+        let out = pl.px.clone()
+        for i in 0..rows {
+            for j in 0..cols {
+                let entry = dirs[i*cols+j].to_u64()
+                if entry==0 { continue }
+                let code = f.strength[((entry-1)&7)+uv_off]
+                if code==0 { continue }
+                let dir = (((entry-1)>>3)&7,(entry-1)>>6)
+                let pri = (code/4).to_i32()<<shift
+                let sec = ((code%4)+bit(code%4==3)).to_i32()<<shift
+                let d = if pri==0 { 0 } else { dir.0 }
+                if p==0 {
+                    let strength = std.num.min(lg(dir.1>>6),12).to_i32()
+                    pri = if dir.1==0 { 0 } else { (pri*(4+strength)+8)>>4 }
+                } else if pl.sx!=pl.sy && pri!=0 {
+                    let uv:[u64;8] = [7,0,2,4,5,6,6,6]
+                    d = uv[d]
+                }
+                cdef_block(pl,mut out,(8*j)>>pl.sx,(8*i)>>pl.sy,d,pri,sec,f.damp.to_i32()+shift-bit(p>0).to_i32(),shift)
+            }
+        }
+        planes[p].px = move out
+    }
+}

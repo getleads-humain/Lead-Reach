@@ -1,0 +1,93 @@
+/// Text in text, 16 or 32 units at a time: places where the first and the last unit of the pattern fit are
+/// compared in full. Texts that fit at every step would take quadratic time, so those go to `search_linear`.
+namespace js
+
+/// Where to find it, nowhere, or how far one got before there were too many near misses.
+priv enum Find { At(u32), Nowhere, Slow(u32) }
+
+priv fn find_bytes(h: [u8], n: [u8], from: u32) -> Find {
+    let m = n.len()
+    let len = h.len()
+    let i = from.to_u64()
+    if m == 0 { return .At(from) }
+    if i + m > len { return .Nowhere }
+    let a: simd<u8, 32> = std.simd.u8x32.splat(n[0])
+    let z: simd<u8, 32> = std.simd.u8x32.splat(n[m - 1])
+    let spent: u64 = 0
+    while i + m + 31 <= len {
+        let fits = ((std.simd.u8x32.load(h, i) == a) & (std.simd.u8x32.load(h, i + m - 1) == z)).bitmask()
+        while fits != 0 {
+            let at = i + fits.trailing_zeros().to_u64()
+            if m <= 2 || h[at..at + m].eq(n) { return .At(at.to_u32()) }
+            spent += m
+            fits &= fits - 1
+        }
+        i += 32
+        if spent > (i - from.to_u64()) * 8 + 8192 { return .Slow(i.to_u32()) }
+    }
+    while i + m <= len {
+        if h[i] == n[0] && h[i..i + m].eq(n) { return .At(i.to_u32()) }
+        i += 1
+    }
+    .Nowhere
+}
+
+priv fn find_wide(h: [u16], n: [u16], from: u32) -> Find {
+    let m = n.len()
+    let len = h.len()
+    let i = from.to_u64()
+    if m == 0 { return .At(from) }
+    if i + m > len { return .Nowhere }
+    let a: simd<u16, 16> = std.simd.u16x16.splat(n[0])
+    let z: simd<u16, 16> = std.simd.u16x16.splat(n[m - 1])
+    let spent: u64 = 0
+    while i + m + 15 <= len {
+        let fits = ((std.simd.u16x16.load_slice(h, i) == a) & (std.simd.u16x16.load_slice(h, i + m - 1) == z)).bitmask()
+        while fits != 0 {
+            let at = i + fits.trailing_zeros().to_u64()
+            if m <= 2 || h[at..at + m].eq(n) { return .At(at.to_u32()) }
+            spent += m
+            fits &= fits - 1
+        }
+        i += 16
+        if spent > (i - from.to_u64()) * 8 + 8192 { return .Slow(i.to_u32()) }
+    }
+    while i + m <= len {
+        if h[i] == n[0] && h[i..i + m].eq(n) { return .At(i.to_u32()) }
+        i += 1
+    }
+    .Nowhere
+}
+
+/// The first place at or after `from` where `pat` stands in `text`.
+priv fn find_text(rt: Runtime, text: Chars, pat: Chars, from: u32) -> Find {
+    if pat.len > text.len { return .Nowhere }
+    if text.wide == pat.wide { return if text.wide { find_wide(rt.units(text), rt.units(pat), from) } else { find_bytes(rt.narrow(text), rt.narrow(pat), from) } }
+    if text.wide { return find_wide(rt.units(text), widened(rt, pat), from) }
+    if narrowed(rt, pat) is .Some(own) { find_bytes(rt.narrow(text), own, from) } else { .Nowhere }
+}
+priv fn widened(rt: Runtime, c: Chars) -> Vec<u16> { [b.to_u16() for b in rt.narrow(c)] }
+priv fn narrowed(rt: Runtime, c: Chars) -> Option<Vec<u8>> {
+    let own: Vec<u8> = []
+    for u in rt.units(c) { if u > 255 { return .None }; own.push(u.to_u8()) }
+    .Some(move own)
+}
+
+/// Every place where `pat`, which isn't empty, stands in `text`, none reaching into the next, up to `limit`.
+/// The second answer is where to go on with a method that doesn't mind near misses.
+priv fn find_places(rt: Runtime, text: Chars, pat: Chars, limit: u32) -> (Vec<u32>, Option<u32>) {
+    let out: Vec<u32> = []
+    let wide: Vec<u16> = if text.wide && !pat.wide { widened(rt, pat) } else { [] }
+    let thin: Vec<u8> = if text.wide || !pat.wide { [] } else if narrowed(rt, pat) is .Some(own) { own.clone() } else { return (move out, .None) }
+    let at: u32 = 0
+    while out.len() < limit {
+        let next = if text.wide { find_wide(rt.units(text), if pat.wide { rt.units(pat) } else { wide.view_of() }, at) }
+            else { find_bytes(rt.narrow(text), if pat.wide { thin.view_of() } else { rt.narrow(pat) }, at) }
+        match next {
+            .At(i) => { out.push(i); at = i + pat.len }
+            .Nowhere => break
+            .Slow(from) => return (move out, .Some(from))
+        }
+    }
+    (move out, .None)
+}

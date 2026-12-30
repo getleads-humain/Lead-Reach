@@ -1,0 +1,138 @@
+---
+title: Troubleshooting
+description: Match an error to its cause and try a specific fix.
+---
+
+First check the installation:
+
+```sh
+blood-browser doctor
+blood-browser text --json --html '<p>Local check</p>'
+```
+
+Look for fonts and trusted roots, then `Local check` in `content`.
+The remaining examples **fail on purpose**. Each shows the exit code
+and the message on standard error. Run them individually in a new
+directory. See [errors and exit codes](/docs/errors) for the full list.
+
+## The page is empty
+
+```sh
+blood-browser text --selector main --html '<article>News</article>'
+```
+
+Exit 6: `blood-browser: page 1: no_such_element: nothing matches main`
+
+Remove the selector and inspect the rendered HTML. Here the element is
+`article`, not `main`. On a site, check the final URL, `status` and
+`notes` with `--json`. A consent form or a 404 page can render successfully.
+
+## The element never arrives
+
+```sh
+blood-browser text --wait-for '#missing' --timeout 500 --html '<p>Ready</p>'
+```
+
+Exit 6: `blood-browser: page 1: no_such_element: nothing matched #missing in time`
+
+Check spelling before increasing the timeout. A top-level wait runs
+before actions. If the element appears after a click, put a
+[wait after the click](/docs/guides/forms).
+
+## A click times out
+
+```sh
+blood-browser text --html '<button>Save</button>' \
+  --actions '[{"click":"#submit"}]' --timeout 500
+```
+
+Exit 5: `blood-browser: page 1: timeout: gave up waiting for an actionable #submit`
+
+The button has no ID. Select `button` here. If your selector does
+match, check whether the control is visible, enabled and unobstructed
+at the chosen viewport.
+
+## Extraction needs a specification
+
+```sh
+blood-browser extract --html '<h1>Tea</h1>'
+```
+
+Exit 2: `blood-browser: "spec" is needed: what to extract (see --help)`
+
+Supply `--spec` with a JSON object mapping names to selectors. Use
+[the extraction guide](/docs/guides/extraction) for nested records.
+
+```sh
+blood-browser extract --html '<h1>Tea</h1>' --spec '{"title":}'
+```
+
+Exit 2: `blood-browser: page 1: bad_request: spec must be a JSON object`
+
+Here the value after the colon is missing. Quote both the key and
+selector with double quotes, then protect the JSON from shell expansion.
+
+## The screenshot won't open
+
+```sh
+blood-browser screenshot --format webp --html '<h1>Tea</h1>'
+```
+
+Exit 2: `blood-browser: "format" is png or jpeg (see --help)`
+
+Choose PNG or JPEG. If a command succeeds but the file contains JSON,
+remove `--json` and `--timings` for native [images and PDFs](/docs/guides/screenshots).
+
+```sh
+blood-browser screenshot --viewport 800,600 --html '<h1>Tea</h1>'
+```
+
+Exit 2: `blood-browser: write --viewport as WIDTHxHEIGHT (see --help)`
+
+Use `800x600`, not a comma or a multiplication sign.
+
+## A file wasn't written
+
+```sh
+blood-browser text --html '<p>News</p>' -o no-dir/file
+```
+
+Exit 3: `blood-browser: I/O error: No such file or directory no-dir/file`
+
+Create the parent directory first. Check write permissions and the
+exit code before opening an existing file.
+
+```sh
+blood-browser text 'data:text/plain,N' 'data:text/plain,S' -o one.txt
+```
+
+Exit 2: `blood-browser: use {n} in --output for multiple URLs (see --help)`
+
+Use a template such as `'item-{n}.txt'`. The first file number is 1.
+See [parallel jobs](/docs/guides/parallel).
+
+## A client can't connect
+
+```sh
+blood-browser serve --cdp --workers 2
+```
+
+Exit 2: `blood-browser: unknown option for serve --cdp: --workers (see --help)`
+
+`--workers` belongs to the [HTTP service](/docs/service). Remove it
+for [DevTools](/docs/cdp). If the listener starts but the client
+can't connect, check the port and [container networking](/docs/server).
+For a 401 check the bearer header. For a 403 check
+[network policy](/docs/security).
+
+## An MCP tool is missing
+
+```sh
+blood-browser mcp --tools go
+```
+
+Exit 2: `blood-browser: unknown tool: go (see --help)`
+
+The tool is `goto`. Check [tool names](/docs/mcp-tools) and restart
+the client after editing its list. Don't remove the entire allowlist
+to fix a typo.

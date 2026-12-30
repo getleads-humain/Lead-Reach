@@ -1,0 +1,107 @@
+/// Same-document View Transitions. Blood Browser has no visual snapshot compositor yet,
+/// but keeps the observable API lifecycle: callbacks run, promises settle, and replacing
+/// or skipping a transition rejects its `ready` promise while allowing page updates through.
+namespace web
+
+pub struct ViewTransition {
+    pub update: js.Value = js.UNDEFINED
+    pub ready: js.Value = js.UNDEFINED
+    pub finished: js.Value = js.UNDEFINED
+    pub doc: base.NodeId = base.NO_NODE
+    pub active: bool = true
+}
+pub fn ViewTransition.trace(v: ViewTransition, mut m: Trace) {
+    m.value(v.update)
+    m.value(v.ready)
+    m.value(v.finished)
+}
+
+priv fn transition_error(mut rt: js.Runtime) -> js.Value {
+    dom_error(mut rt, "AbortError", "Transition was skipped").v
+}
+
+pub fn Document_start_view_transition(mut rt: js.Runtime, this: base.NodeId, options: js.Value) -> Handle fails { js.Throw } {
+    let callback = if options == js.UNDEFINED || options == js.NULL { js.NULL }
+        else if rt.is_callable(options) { options }
+        else if options.is_object() {
+            let key = rt.key("update")
+            let update = rt.get(options, key)?
+            if update.is_nullish() { js.NULL } else { web.bind.to_callback(mut rt, update)? }
+        } else { fail rt.type_error("The callback must be a function") }
+    // A newer transition aborts the visual phase of the prior active one.
+    for i in 0..rt.host.slots.view_transition.at.len() {
+        if rt.host.slots.view_transition.cls[i] != 0 && rt.host.slots.view_transition.at[i].active && rt.host.slots.view_transition.at[i].doc == this {
+            ViewTransition_skip_transition(mut rt, Handle { ix: i.to_u32() })
+        }
+    }
+    let h = add_view_transition(mut rt, ViewTransition { update: rt.new_promise(), ready: rt.new_promise(), finished: rt.new_promise(), doc: this })
+    // A document without a browsing context still runs the callback,
+    // but has no visual phase and cannot replace the visible page's transition.
+    if this != rt.host.doc.root { ViewTransition_skip_transition(mut rt, h) }
+    let me = wrap_view_transition(mut rt, h)
+    // This runs in a later platform task, after the initiating task's microtasks.
+    win_job(mut rt, 33, [me, callback], 0)
+    h
+}
+
+priv fn transition_start(mut rt: js.Runtime, callee: js.Value) {
+    let me = rt.hidden(callee, 2)
+    let h = Handle { ix: unwrap(rt, me).ix }
+    if h.ix < rt.host.slots.view_transition.at.len() {
+        let callback = rt.hidden(callee, 3)
+        transition_update(mut rt, me, callback) catch { js.Throw { v } => transition_fail(mut rt, h, v) }
+    }
+}
+
+priv fn transition_update(mut rt: js.Runtime, me: js.Value, callback: js.Value) fails { js.Throw } {
+    let result = if callback == js.NULL { js.UNDEFINED } else { rt.call(callback, js.UNDEFINED, [])? }
+    let callback_done = rt.promise_of(result)?
+    let m = rt.host.platform.realm.task_mod
+    let yes = rt.new_native_with(m, 34, "", 1, [me])
+    let no = rt.new_native_with(m, 35, "", 1, [me])
+    let _ = rt.then(callback_done, yes, no)
+}
+
+priv fn transition_settle(mut rt: js.Runtime, id: u32, callee: js.Value, result: js.Value) {
+    let me = rt.hidden(callee, 2)
+    let h = Handle { ix: unwrap(rt, me).ix }
+    if h.ix < rt.host.slots.view_transition.at.len() {
+        if id == 34 { transition_done(mut rt, h) }
+        else { transition_fail(mut rt, h, result) }
+    }
+}
+
+priv fn transition_done(mut rt: js.Runtime, h: Handle) {
+    let v = rt.host.slots.view_transition.at[h.ix]
+    rt.resolve(v.update, js.UNDEFINED)
+    if v.active { rt.resolve(v.ready, js.UNDEFINED) } else { rt.reject(v.ready, transition_error(mut rt)); rt.mark_promise_handled(v.ready) }
+    rt.resolve(v.finished, js.UNDEFINED)
+    rt.host.slots.view_transition.at[h.ix].active = false
+}
+priv fn transition_fail(mut rt: js.Runtime, h: Handle, error: js.Value) {
+    let v = rt.host.slots.view_transition.at[h.ix]
+    rt.reject(v.update, error)
+    rt.reject(v.ready, error)
+    rt.reject(v.finished, error)
+    rt.mark_promise_handled(v.ready)
+    rt.mark_promise_handled(v.finished)
+    rt.host.slots.view_transition.at[h.ix].active = false
+}
+
+pub fn ViewTransition_update_callback_done(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.view_transition.at[this.ix].update }
+pub fn ViewTransition_ready(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.view_transition.at[this.ix].ready }
+pub fn ViewTransition_finished(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.view_transition.at[this.ix].finished }
+pub fn ViewTransition_skip_transition(mut rt: js.Runtime, this: Handle) {
+    let v = rt.host.slots.view_transition.at[this.ix]
+    if !v.active { return }
+    rt.host.slots.view_transition.at[this.ix].active = false
+    rt.reject(v.ready, transition_error(mut rt))
+    rt.mark_promise_handled(v.ready)
+}
+pub fn Document_active_view_transition(rt: js.Runtime, this: base.NodeId) -> Handle {
+    if this != rt.host.doc.root { return NO_HANDLE }
+    for i in 0..rt.host.slots.view_transition.at.len() {
+        if rt.host.slots.view_transition.cls[i] != 0 && rt.host.slots.view_transition.at[i].active && rt.host.slots.view_transition.at[i].doc == this { return Handle { ix: i.to_u32() } }
+    }
+    NO_HANDLE
+}

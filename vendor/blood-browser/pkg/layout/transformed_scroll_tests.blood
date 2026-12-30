@@ -1,0 +1,38 @@
+namespace layout
+
+priv fn transformed_port(move child: css.ComputedStyle) -> base.Size {
+    let p = page()
+    let port = sized(200.0,100.0)
+    port.position = .Relative
+    port.overflow_x = .Auto
+    port.overflow_y = .Auto
+    let a = add(mut p,0,move port)
+    let _ = add(mut p,a,move child)
+    let t = solve(p)
+    let box = t.boxes[t.of_node[a]]
+    base.Size { w:box.scroll_w,h:box.scroll_h }
+}
+
+test "relative centering and absolute translation contribute their final position to scroll width" {
+    let c = sized(200.0,100.0)
+    c.position = .Relative
+    c.inset[3] = .Len(.Pct(50.0))
+    c.transform = [.Translate(.Pct(-50.0),.Px(0.0))]
+    assert transformed_port(c.clone()).w == 200.0
+    c.position = .Absolute
+    c.inset[3] = .Len(.Px(450.0))
+    c.transform = [.Translate(.Pct(-150.0),.Px(0.0))]
+    assert transformed_port(move c).w == 350.0
+}
+
+test "scroll extent includes transformed corners but preserves an in-flow slot" {
+    let c = sized(200.0,100.0)
+    c.transform_origin = (.Pct(50.0),.Pct(50.0))
+    c.transform = [.Rotate(90.0)]
+    assert transformed_port(c.clone()) == base.Size { w:200.0,h:150.0 }
+    c.transform = [.Scale(1.5,1.5)]
+    assert transformed_port(c.clone()) == base.Size { w:250.0,h:125.0 }
+    c.width = px(300.0)
+    c.transform = [.Scale(0.5,0.5)]
+    assert transformed_port(move c).w == 300.0
+}

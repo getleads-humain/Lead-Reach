@@ -1,0 +1,45 @@
+/// Bitmap glyphs (including Apple Color Emoji sbix) share the outline
+/// pass, so a filter, shadow or 'copy' applies to the whole fillText.
+namespace web
+
+priv struct CvStamp { image: raster.Bitmap, left: f32, top: f32, scale: f32 }
+@derive(Copy)
+priv struct CvPlacement { index: u32, dst: base.Rect }
+priv struct CvStrikes {
+    stamps: Vec<CvStamp> = []
+    placements: Vec<CvPlacement> = []
+    remaining: u64 = 4_194_304
+    encoded: u64 = 16_777_216
+}
+
+priv fn cv_stamp(mut strikes: CvStrikes, b: fonts.GlyphBitmap, size: f32) -> Option<u32> {
+    if b.ppem == 0 || strikes.remaining == 0 { return .None }
+    if b.png.len() > strikes.encoded { strikes.encoded = 0; return .None }
+    strikes.encoded -= b.png.len()
+    let caps = image.Caps { max_pixels:strikes.remaining, max_chunks:4096 }
+    let .Some(img) = (try image.decode(b.png,caps)).ok() else { return .None }
+    let pixels = img.w.to_u64()*img.h.to_u64()
+    if pixels == 0 || pixels > strikes.remaining { return .None }
+    strikes.remaining -= pixels
+    let px = move img.pixels
+    paint.premultiply(mut px)
+    let image = raster.Bitmap { w:img.w,h:img.h,px:move px }
+    let index = strikes.stamps.len().to_u32()
+    strikes.stamps.push(CvStamp { image:move image,left:b.left.to_f32(),top:b.top.to_f32(),scale:size/b.ppem.to_f32() })
+    .Some(index)
+}
+
+priv fn cv_place_stamp(mut strikes: CvStrikes, index: u32, x: f32, y: f32) {
+    let stamp = strikes.stamps[index]
+    let k = stamp.scale
+    let dst = base.Rect { x:x+stamp.left*k,y:y-stamp.top*k,w:stamp.image.w.to_f32()*k,h:stamp.image.h.to_f32()*k }
+    strikes.placements.push(CvPlacement { index,dst })
+}
+
+priv fn cv_draw_stamps(mut surface: raster.Canvas, strikes: Option<view CvStrikes>, alpha: f32, mode: raster.Blend) {
+    let .Some(s) = strikes else { return }
+    for p in s.placements {
+        let bm = s.stamps[p.index].image
+        surface.image(bm,cv_image_rect(bm),p.dst,.Smooth,alpha,mode)
+    }
+}

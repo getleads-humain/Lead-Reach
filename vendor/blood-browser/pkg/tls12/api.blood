@@ -1,0 +1,343 @@
+/// UNAUDITED: see `package.blood`.
+///
+/// A TLS client for browsing: TLS 1.3 and TLS 1.2 on one connection, whichever the server picks.
+/// It does no I/O. Bytes from the socket go into `Conn.receive`; bytes for the socket come out of
+/// `wire`.
+///
+/// ```blood
+/// let client = tls12.Client.new(tls.TrustStore.system()?, tls12.Options {})      // one per I/O thread
+/// let c = tls12.Conn.new(mut client, "example.com", ["h2", "http/1.1"], seed, now_s, mut wire)
+/// // send `wire`, then for each read:
+/// match c.receive(mut client, bytes, mut plain, mut wire) {
+///     .Handshaking => ()           // send `wire`, read more
+///     .Open => ()                  // send `wire`, use `plain`; `c.send(data, mut wire)` works now
+///     .Closed => ()                // the peer said goodbye; `plain` may still hold its last bytes
+///     .Failed => { let _ = c.error() }         // send `wire` (it may hold an alert), then close the socket
+/// }
+/// // when the socket ends:
+/// let _ = c.eof()
+/// ```
+///
+/// Why both versions live here. `pkg/tls` speaks only TLS 1.3 and seals its handshake state, so it
+/// can't go on from a ClientHello written elsewhere. The other way out was to try 1.3 and reconnect
+/// with 1.2 after a `protocol_version` alert: that costs two round trips on every 1.2 server, and an
+/// attacker can forge the alert. So the 1.3 client is here too, on the same public primitives.
+namespace tls12
+
+/// What the caller may do with a connection.
+@derive(Copy, Eq, Show)
+pub enum State {
+    Handshaking
+    /// The server's Finished has been verified. Application data may flow.
+    Open
+    /// Ended by the peer's `close_notify`, by `Conn.close`, or by `Conn.eof`.
+    Closed
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum Version { Tls12, Tls13 }
+
+@derive(Copy, Eq, Show)
+pub enum Versions { Both, Only12, Only13 }
+
+@derive(Copy)
+pub struct Options {
+    /// Skip chain, time and name validation. Still require proof of key possession.
+    pub insecure: bool = false
+    pub versions: Versions = .Both
+    /// Cache session tickets per host. Disabled if insecure.
+    pub resume: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// Not a name or address TLS can check.
+    BadHost
+    /// The certificate kinds, down to `BadCertificate`: `ErrorKind.is_certificate`.
+    Expired
+    NotYetValid
+    WrongHost
+    SelfSigned
+    /// The chain ends at an issuer nobody here trusts.
+    UnknownIssuer
+    /// A likely missing issuer. Treat `Error.issuer_url` as untrusted network input; only use
+    /// it under the caller's URL, address, redirect and size policies. Never trust it as a root.
+    MissingIntermediate
+    BadCertificate
+    /// No version, suite or group in common.
+    Unsupported
+    /// The server ended the handshake or the connection with an alert.
+    Alert
+    /// The server broke the protocol, or something on the way changed the bytes.
+    Protocol
+    /// The transport ended before the handshake did.
+    Truncated
+}
+
+/// Whether the certificate was the problem (`net.ErrorKind.Certificate` rather than `.Tls`).
+pub fn ErrorKind.is_certificate(k: ErrorKind) -> bool {
+    match k {
+        .Expired | .NotYetValid | .WrongHost | .SelfSigned | .UnknownIssuer | .MissingIntermediate | .BadCertificate => true
+        _ => false
+    }
+}
+
+pub struct Error {
+    pub kind: ErrorKind
+    /// One sentence a person can act on.
+    pub message: str
+    /// Where the missing issuer can be downloaded, or "".
+    pub issuer_url: str = ""
+    /// The attempted chain, including fetched intermediates.
+    /// Untrusted input for Windows root discovery. Never a trust anchor.
+    pub untrusted_chain: Vec<u8> = []
+    /// The alert the peer sent, when `kind` is `Alert`.
+    pub code: u8 = 0
+    /// The alert to answer with; 255 for none.
+    priv answer: u8 = 255
+}
+
+/// What was agreed. Meaningful once the state has been `Open`.
+@derive(Eq, Show)
+pub struct Info {
+    pub version: Version
+    /// The IANA name, such as "TLS_AES_128_GCM_SHA256".
+    pub suite: str
+    /// "x25519", "secp256r1", "secp384r1", or "" for a TLS 1.2 resumption, which exchanges no keys.
+    pub group: str
+    pub resumed: bool
+    /// The leaf's last valid second, Unix time. 0 when it wasn't read.
+    pub not_after: i64
+}
+
+/// What connections share: trusted roots, extra intermediates, session tickets. One per I/O
+/// thread; loading the system's roots takes a few milliseconds.
+pub struct Client {
+    pub options: Options
+    priv roots: tls.TrustStore
+    priv extra: Vec<Vec<u8>>
+    priv tickets: Vec<Ticket>
+}
+
+pub fn Client.new(move roots: tls.TrustStore, move options: Options) -> Client {
+    Client { options, roots, extra: [], tickets: [] }
+}
+
+/// Add a certificate (DER or PEM) that may help build a chain. It is not trusted by itself: it must
+/// still lead to a root. False when it isn't one.
+pub fn Client.add_intermediate(mut cl: Client, bytes: [u8]) -> bool {
+    if bytes.len > 1048576 { return false }
+    let ders = certificates_in(bytes)
+    let added = false
+    for der in move ders {
+        if cl.extra.len() >= 256 { break }
+        if der.len() > 65536 { continue }
+        let known = false
+        for e in cl.extra { if std.bytes.eq(e.view_of(), der.view_of()) { known = true } }
+        if !known { cl.extra.push(move der) }
+        added = true
+    }
+    added
+}
+
+/// Forget every session, as when a page's profile is cleared.
+pub fn Client.forget_sessions(mut cl: Client) {
+    for t in mut cl.tickets { wipe(mut t.secret) }
+    cl.tickets.clear()
+}
+
+/// Wipe all session tickets and fetched intermediate certificates while keeping
+/// the immutable trust store, for stateless worker reuse.
+pub fn Client.reset_sessions(mut cl: Client) {
+    cl.forget_sessions()
+    cl.extra.clear()
+}
+
+/// One TLS connection. Never clone a live connection: its record counters must have one owner.
+/// Call `close` to say goodbye and wipe the connection keys before dropping it.
+pub struct Conn {
+    priv state: State
+    priv step: Step
+    priv error: Error
+    priv host: str
+    priv name: tls.ServerName
+    priv versions: Versions
+    priv insecure: bool
+    priv resume: bool
+    priv now: i64
+    priv offered: Vec<str>
+    priv alpn: str
+    /// Every random byte of the handshake is expanded from this.
+    priv seed: [u8; 32]
+    priv client_random: [u8; 32]
+    priv server_random: [u8; 32]
+    priv session_id: [u8; 32]
+    /// Part of a record that hasn't fully arrived.
+    priv inbox: std.bytes.Bytes
+    /// Handshake content that isn't a whole message yet.
+    priv hs: std.bytes.Bytes
+    /// The handshake so far as bytes, until ServerHello says which hash to use.
+    priv raw: std.bytes.Bytes
+    priv transcript: Transcript
+    priv v13: bool
+    priv suite: u64
+    /// The group of the key share sent, later the one used.
+    priv group: u16
+    priv retried: bool
+    priv read: Half
+    priv write: Half
+    /// The next stage of the TLS 1.3 key schedule, or the TLS 1.2 master secret.
+    priv secret: [u8; 48]
+    priv read_secret: [u8; 48]
+    priv write_secret: [u8; 48]
+    priv resumption: [u8; 48]
+    /// Our (EC)DHE result in TLS 1.2, between the server's key and our flight.
+    priv shared: [u8; 48]
+    priv shared_len: u64
+    priv share: Vec<u8>
+    priv extended: bool
+    priv wants_ticket: bool
+    priv asked_cert: bool
+    priv offer: Option<Ticket>
+    priv resumed: bool
+    priv leaf: Vec<u8>
+    /// Ranges of `leaf`, once parsed.
+    priv key: Option<tls.PublicKey>
+    priv not_after: i64
+    priv truncated: bool
+    priv idle: u32
+}
+
+/// Start a connection and append its ClientHello to `wire`.
+///
+/// `host` is the name or address in the URL, already in A-label form. `alpn` lists protocols by
+/// preference; empty offers none. `seed` must be fresh random bytes, never used twice. `now` is Unix
+/// time in seconds.
+pub fn Conn.new(mut cl: Client, host: str, alpn: [str], seed: [u8; 32], now: i64, mut wire: std.bytes.Bytes) -> Conn {
+    let name: Option<tls.ServerName> = try { .Some(tls.ServerName.parse(host)?) } catch { tls.BadServerName { .. } => .None }
+    let bad = name is .None
+    let offered: Vec<str> = []
+    // An ALPN name is 1 to 255 bytes (RFC 7301 3.1); the list has a 16-bit length.
+    for p in alpn { if p.len() > 0 && p.len() < 256 && offered.len() < 64 { offered.push(own(p)) } }
+    let c = Conn {
+        state: .Handshaking, step: .Hello, error: Error { kind: .Protocol, message: "" },
+        host: own(host), name: name ?? tls.ServerName.Ip4 { addr: 0 },
+        versions: cl.options.versions, insecure: cl.options.insecure, resume: cl.options.resume && !cl.options.insecure, now,
+        offered, alpn: "", seed,
+        client_random: expand(seed, "client random"), server_random: [0; 32], session_id: expand(seed, "session id"),
+        inbox: std.bytes.Bytes.new(), hs: std.bytes.Bytes.new(), raw: std.bytes.Bytes.with_capacity(512),
+        transcript: transcript_new(.Sha256), v13: false, suite: 0, group: G_X25519, retried: false,
+        read: half_off(), write: half_off(), secret: [0; 48], read_secret: [0; 48], write_secret: [0; 48],
+        resumption: [0; 48], shared: [0; 48], shared_len: 0, share: [], extended: false, wants_ticket: false,
+        asked_cert: false, offer: .None, resumed: false, leaf: [], key: .None, not_after: 0, truncated: false, idle: 0,
+    }
+    if now < -9223372036 || now > 9223372036 {
+        c.state = .Failed
+        c.error = Error { kind: .BadCertificate, message: "The clock is out of range for certificate checks." }
+        wipe_all(mut c)
+        return c
+    }
+    if bad {
+        c.state = .Failed
+        c.error = Error { kind: .BadHost, message: "\"$host\" isn't a host name or address TLS can check." }
+        wipe_all(mut c)
+        return c
+    }
+    if c.resume { c.offer = take_ticket(mut cl, host, now) }
+    write_hello(mut c, "", mut wire)
+    c
+}
+
+/// Take in bytes from the socket, using the same Client as `new`. Application data is appended
+/// to `plain`, and bytes to send to `wire`: send those even when the answer is `Failed`.
+pub fn Conn.receive(mut c: Conn, mut cl: Client, bytes: [u8], mut plain: std.bytes.Bytes, mut wire: std.bytes.Bytes) -> State {
+    if c.state is .Failed | .Closed { return c.state }
+    try { feed(mut c, mut cl, bytes, mut plain, mut wire)? } catch { Error { kind, message, issuer_url, untrusted_chain, code, answer } => {
+        fail_with(mut c, Error { kind, message, issuer_url, untrusted_chain, code, answer }, mut wire)
+    } }
+    c.state
+}
+
+/// Encrypt `plain` for the peer. Only an Open connection can send. On key exhaustion returns
+/// false, appends no application bytes and leaves an error in the connection.
+pub fn Conn.send(mut c: Conn, plain: [u8], mut wire: std.bytes.Bytes) -> bool {
+    if !(c.state is .Open) { return false }
+    let count = plain.len / MAX_PLAIN + (if plain.len % MAX_PLAIN == 0 { 0 } else { 1 })
+    if !c.v13 && c.write.seq + count >= RECORD_LIMIT {
+        fail_with(mut c, key_limit(), mut wire)
+        return false
+    }
+    wire.reserve(plain.len + (plain.len / MAX_PLAIN + 1) * 32)
+    let at: u64 = 0
+    while at < plain.len {
+        let n = std.num.min<u64>(plain.len - at, MAX_PLAIN)
+        if c.write.seq >= REKEY_AFTER && c.v13 { update_keys(mut c, false, mut wire) }
+        half_seal(mut c.write, REC_DATA, plain[at..at + n], mut wire)
+        at += n
+    }
+    true
+}
+
+/// Say goodbye and wipe the keys. The state becomes `Closed`.
+pub fn Conn.close(mut c: Conn, mut wire: std.bytes.Bytes) {
+    if c.state is .Open | .Handshaking { push_alert(mut c, 1, AL_CLOSE, mut wire) }
+    if !(c.state is .Failed) { c.state = .Closed }
+    wipe_all(mut c)
+}
+
+/// The socket ended. During the handshake that is a failure; afterwards the state becomes `Closed`,
+/// and `truncated` tells whether the peer left without a goodbye.
+pub fn Conn.eof(mut c: Conn) -> State {
+    match c.state {
+        .Handshaking => {
+            c.error = Error { kind: .Truncated, message: "The server closed the connection during the TLS handshake." }
+            c.state = .Failed
+            wipe_all(mut c)
+        }
+        .Open => {
+            c.truncated = true
+            c.state = .Closed
+            wipe_all(mut c)
+        }
+        _ => ()
+    }
+    c.state
+}
+
+pub fn Conn.state(c: Conn) -> State { c.state }
+
+/// The server's Finished has been checked. Also true after an orderly close.
+pub fn Conn.confirmed(c: Conn) -> bool { c.step is .Connected && !(c.state is .Failed) }
+
+/// `cl` holds a session for this connection's host.
+pub fn Conn.has_ticket(c: Conn, cl: Client) -> bool {
+    for t in cl.tickets { if t.host == c.host { return true } }
+    false
+}
+
+/// The socket ended without `close_notify`. Harmless when HTTP knew the length of the body;
+/// otherwise the body may have been cut.
+pub fn Conn.truncated(c: Conn) -> bool { c.truncated }
+
+/// Why the state is `Failed`.
+pub fn Conn.error(c: Conn) -> view Error { c.error }
+
+/// The protocol the server chose, or "".
+pub fn Conn.alpn(c: Conn) -> str { c.alpn.clone() }
+
+pub fn Conn.info(c: Conn) -> Info {
+    Info {
+        version: if c.v13 { .Tls13 } else { .Tls12 }
+        suite: suite_name(SUITES[c.suite].code)
+        group: if c.resumed && !c.v13 { "" } else { group_name(c.group) }
+        resumed: c.resumed
+        not_after: c.not_after
+    }
+}
+
+/// The server's own certificate, in DER. Empty after a resumption.
+pub fn Conn.certificate(c: Conn) -> [u8] { c.leaf.view_of() }
+
+/// Keep cached intermediates when the system store changes.
+pub fn Client.replace_roots(mut cl: Client, move store: tls.TrustStore) { cl.roots = move store }

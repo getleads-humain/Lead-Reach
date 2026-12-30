@@ -1,0 +1,728 @@
+/// Light vertical fitting of TrueType outlines, by the rules of FreeType's autofitter that Chrome uses on Linux.
+/// Flat runs of an outline become edges. Edges near an alignment zone go to the zone, the others to the nearest
+/// good place, stems keep their thickness, and all other points follow. Widths and bearings stay as they are.
+/// Integers throughout, 26.6 pixels and 16.16 scales, because ties decide which way an edge goes.
+namespace fonts
+
+const NO_EDGE: u32 = 0xFFFF_FFFF
+const NO_ZONE: i64 = -2147483648
+
+/// Directions along x, opposite ones with opposite signs. Up and down only matter as "not flat".
+const FLAT_NONE: i8 = 0
+const GO_RIGHT: i8 = 1
+const GO_LEFT: i8 = -1
+const GO_UP: i8 = 2
+const GO_DOWN: i8 = -2
+
+const ZONE_TOP: u8 = 1
+/// The height of small letters: the scale is changed so that it is a whole number of pixels.
+const ZONE_SCALES: u8 = 2
+const ZONE_NEUTRAL: u8 = 4
+
+priv struct FitScript { sample: str, zones: Vec<(str, u8)>, ranges: Vec<(u32, u32)>, marks: Vec<(u32, u32)> }
+
+/// The scripts with zones of their own, in the order in which they claim a glyph that several of them share.
+priv fn fit_scripts() -> Vec<FitScript> {
+    [
+        FitScript { sample: "\u{644}\u{62D}\u{640}"
+            zones: [("\u{627}\u{625}\u{644}\u{643}\u{637}\u{638}", ZONE_TOP), ("\u{62A}\u{62B}\u{637}\u{638}\u{643}", 0), ("\u{640}", ZONE_NEUTRAL)]
+            ranges: [(0x600,0x6FF),(0x750,0x77F),(0x8A0,0x8FF),(0xFB50,0xFDFF),(0xFE70,0xFEFF)]
+            marks: [(0x600,0x605),(0x610,0x61A),(0x64B,0x65F),(0x670,0x670),(0x6D6,0x6DC),(0x6DF,0x6E4),(0x6E7,0x6E8),(0x6EA,0x6ED),(0x8D3,0x8FF),(0xFBB2,0xFBC1)] }
+        FitScript { sample: "\u{43E}"
+            zones: [("БВЕПЗОСЭ", ZONE_TOP), ("БВЕШЗОСЭ", 0), ("хпншезос", ZONE_TOP | ZONE_SCALES), ("хпншезос", 0), ("руф", 0)]
+            ranges: [(0x400,0x52F),(0x1C80,0x1C8F),(0xA640,0xA69F)], marks: [(0x483,0x489),(0xA66F,0xA67F),(0xA69E,0xA69F)] }
+        FitScript { sample: "ο"
+            zones: [("ΓΒΕΖΘΟΩ", ZONE_TOP), ("ΒΔΖΞΘΟ", 0), ("βθδζλξ", ZONE_TOP), ("αειοπστω", ZONE_TOP | ZONE_SCALES), ("αειοπστω", 0), ("βγημρφχψ", 0)]
+            ranges: [(0x370,0x3FF),(0x1F00,0x1FFF)], marks: [(0x37A,0x37A),(0x384,0x385),(0x1FBD,0x1FC1),(0x1FCD,0x1FCF),(0x1FDD,0x1FDF),(0x1FED,0x1FEF),(0x1FFD,0x1FFE)] }
+        FitScript { sample: "\u{5DD}"
+            zones: [("\u{5D1}\u{5D3}\u{5D4}\u{5D7}\u{5DA}\u{5DB}\u{5DD}\u{5E1}", ZONE_TOP), ("\u{5D1}\u{5D8}\u{5DB}\u{5DD}\u{5E1}\u{5E6}", 0), ("\u{5E7}\u{5DA}\u{5DF}\u{5E3}\u{5E5}", 0)]
+            ranges: [(0x590,0x5FF),(0xFB1D,0xFB4F)], marks: [(0x591,0x5BF),(0x5C1,0x5C2),(0x5C4,0x5C5),(0x5C7,0x5C7),(0xFB1E,0xFB1E)] }
+        FitScript { sample: "o"
+            zones: [("THEZOCQS", ZONE_TOP), ("HEZLOCUS", 0), ("fijkdbh", ZONE_TOP), ("uvxzoesc", ZONE_TOP | ZONE_SCALES), ("nrxzoesc", 0), ("pqgjy", 0)]
+            ranges: [(0x20,0x7F),(0xA0,0xA9),(0xAB,0xB1),(0xB4,0xB8),(0xBB,0x2AF),(0x2B9,0x2DF),(0x2E5,0x36F),(0x1E00,0x1EFF),(0x2000,0x206F),(0x20A0,0x20CF),(0x2150,0x218F),(0x2C60,0x2C7F),(0xA720,0xA7FF),(0xFB00,0xFB06)]
+            marks: [(0x5E,0x60),(0x7E,0x7E),(0xA8,0xA9),(0xAC,0xAC),(0xAF,0xAF),(0xB4,0xB4),(0xB8,0xB8),(0x2B9,0x2DF),(0x2E5,0x36F),(0x2017,0x2017),(0x203E,0x203E),(0xA788,0xA788)] }
+        FitScript { sample: "\u{1001}"
+            zones: [("\u{1001}\u{1002}\u{1004}\u{1012}\u{101D}\u{1065}\u{104A}\u{104B}", ZONE_TOP | ZONE_SCALES), ("\u{1004}\u{100E}\u{1012}\u{1015}\u{1017}\u{1018}\u{104A}\u{104B}", 0)
+                ("\u{1029}\u{103C}\u{104D}\u{104F}\u{1046}\u{102B}\u{102D}", ZONE_TOP), ("\u{1009}\u{100A}\u{1025}\u{1029}\u{1028}\u{1042}\u{1045}\u{1049}", 0)]
+            ranges: [(0x1000,0x109F),(0xA9E0,0xA9FF),(0xAA60,0xAA7F)], marks: [(0x102D,0x1030),(0x1032,0x1037),(0x103A,0x103A),(0x103D,0x103E)] }
+        FitScript { sample: "\u{BE6}"
+            zones: [("\u{B89}\u{B92}\u{B93}\u{BB1}\u{B88}\u{B95}\u{B99}\u{B9A}", ZONE_TOP), ("\u{B95}\u{B9A}\u{BB2}\u{BB6}\u{B89}\u{B99}\u{B9F}\u{BAA}", 0)]
+            ranges: [(0xB80,0xBFF)], marks: [(0xB82,0xB82),(0xBC0,0xBC2),(0xBCD,0xBCD)] }
+        FitScript { sample: "\u{C66}"
+            zones: [("\u{C07}\u{C0C}\u{C19}\u{C1E}\u{C23}\u{C31}\u{C6F}", ZONE_TOP), ("\u{C05}\u{C15}\u{C1A}\u{C30}\u{C3D}\u{C68}\u{C6C}", 0)]
+            ranges: [(0xC00,0xC7F)], marks: [(0xC00,0xC00),(0xC04,0xC04),(0xC3E,0xC40),(0xC46,0xC56),(0xC62,0xC63)] }
+    ]
+}
+
+@derive(Copy)
+priv struct FitZone { flat: i64, round: i64, kind: u8 }
+
+/// What one script's letters have in common in one face, in font units.
+priv struct FitMetrics { zones: Vec<FitZone> = [], stem: i64 = 0, widest: i64 = 0 }
+
+/// A face's glyphs by script, and each script's metrics once a glyph of it is drawn.
+pub struct Fitter {
+    /// Script number, plus 128 for a mark, which the zones don't hold.
+    priv scripts: Map<u32, u8> = Map.new()
+    priv metrics: Map<u32, FitMetrics> = Map.new()
+    /// The script of glyphs without a character: ligatures, positional forms.
+    priv main: u8 = 255
+}
+
+@derive(Copy)
+priv struct FitPoint {
+    x: i64, y: i64, off: bool, prev: u32, next: u32
+    /// The neighbours that aren't too near to count.
+    before: u32, after: u32
+    into: i8 = 0, out: i8 = 0, weak: bool = false, held: bool = false
+    /// Scaled, and fitted.
+    old: i64 = 0, new: i64 = 0
+}
+
+@derive(Copy)
+priv struct FitRun {
+    dir: i8, first: u32, last: u32
+    low: i64, high: i64, left: i64, right: i64, on_left: i64 = 32000, on_right: i64 = -32000
+    off_left: bool, off_right: bool
+    score: i64 = 32000, link: u32 = NO_EDGE, serif: u32 = NO_EDGE, edge: u32 = NO_EDGE
+}
+
+@derive(Copy)
+priv struct FitEdge {
+    at: i64, dir: i8, old: i64, new: i64, link: u32 = NO_EDGE, serif: u32 = NO_EDGE
+    zone: i64 = NO_ZONE, neutral: bool = false, done: bool = false, round: bool = false
+}
+
+priv struct FitGlyph { points: Vec<FitPoint> = [], ends: Vec<u32> = [], runs: Vec<FitRun> = [], major: i8 = GO_LEFT }
+
+priv fn FitRun.at(r: FitRun) -> i64 { (r.low + r.high) >> 1 }
+/// Round when it starts or ends in a curve and has no long straight part.
+priv fn is_round_run(r: FitRun, upem: i64) -> bool { (r.off_left || r.off_right) && r.on_right - r.on_left < upem / 14 }
+
+priv fn fit_direction(dx: i64, dy: i64) -> i8 {
+    let dir = GO_DOWN
+    let long = 0 - dy
+    let short = dx
+    if dy >= dx {
+        if dy >= 0 - dx { dir = GO_UP; long = dy } else { dir = GO_LEFT; long = 0 - dx; short = dy }
+    } else if dy >= 0 - dx { dir = GO_RIGHT; long = dx; short = dy }
+    if long <= 14 * i_abs(short) { FLAT_NONE } else { dir }
+}
+
+priv fn is_flat(dir: i8) -> bool { dir == GO_LEFT || dir == GO_RIGHT }
+
+priv fn hypot(x: i64, y: i64) -> i64 {
+    let a = i_abs(x)
+    let b = i_abs(y)
+    if a > b { a + ((3 * b) >> 3) } else { b + ((3 * a) >> 3) }
+}
+
+/// Whether the outline hardly turns between two vectors.
+priv fn is_straight(ax: i64, ay: i64, bx: i64, by: i64) -> bool {
+    let whole = hypot(ax + bx, ay + by)
+    hypot(ax, ay) + hypot(bx, by) - whole < whole >> 4
+}
+
+priv fn read_fit_glyph(d: [u8], f: Font, g: u32, mut c: Contours) -> FitGlyph {
+    let budget = MAX_PARTS
+    glyf_points(d, f, g, 0, mut budget, mut c)
+    let out = FitGlyph {}
+    let first: u32 = 0
+    let area: i64 = 0
+    for e in c.ends {
+        if e.to_u64() >= c.xs.len() || e < first { continue }
+        for i in first..e + 1 {
+            let p = FitPoint {
+                x: std.f32.round(c.xs[i]).to_i64(), y: std.f32.round(c.ys[i]).to_i64(), off: !c.on[i]
+                prev: if i == first { e } else { i - 1 }, next: if i == e { first } else { i + 1 }, before: 0, after: 0
+            }
+            p.before = p.prev
+            p.after = p.next
+            out.points.push(p)
+        }
+        for i in first..e + 1 {
+            let p = out.points[i]
+            let q = out.points[p.next]
+            area += p.x * q.y - q.x * p.y
+        }
+        out.ends.push(e)
+        first = e + 1
+    }
+    if area > 0 { out.major = GO_RIGHT }
+    first = 0
+    for e in out.ends {
+        if e > first { fit_directions(mut out, first, f.upem.to_i64()); find_runs(mut out, first) }
+        first = e + 1
+    }
+    weaken(mut out)
+    out
+}
+
+/// The direction in and out of every point of the contour at `start`. Steps too small to have one are added up.
+priv fn fit_directions(mut g: FitGlyph, start: u32, upem: i64) {
+    let near = 20 * upem / 2048
+    let point = start
+    let prev = g.points[point].prev
+    while prev != point {
+        let a = g.points[point]
+        let b = g.points[prev]
+        if i_abs(a.x - b.x) + i_abs(a.y - b.y) >= 2 * near - 1 { break }
+        point = prev
+        prev = g.points[prev].prev
+        if point == start { break }
+    }
+    let first = point
+    let cur = first
+    g.points[cur].after = first
+    g.points[first].before = cur
+    let dx: i64 = 0
+    let dy: i64 = 0
+    let next = first
+    loop {
+        point = next
+        next = g.points[point].next
+        dx += g.points[next].x - g.points[point].x
+        dy += g.points[next].y - g.points[point].y
+        if i_abs(dx) + i_abs(dy) < near {
+            g.points[next].weak = true
+            if next == first { break }
+            continue
+        }
+        g.points[cur].after = next
+        g.points[next].before = cur
+        let dir = fit_direction(dx, dy)
+        g.points[cur].out = dir
+        cur = g.points[cur].next
+        while cur != next {
+            g.points[cur].into = dir
+            g.points[cur].out = dir
+            cur = g.points[cur].next
+        }
+        g.points[next].into = dir
+        g.points[cur].after = first
+        g.points[first].before = cur
+        dx = 0
+        dy = 0
+        if next == first { break }
+    }
+}
+
+/// Points that say nothing about the shape follow their neighbours: controls, middles of lines, gentle turns.
+priv fn weaken(mut g: FitGlyph) {
+    let n = g.points.len()
+    for i in 0..n {
+        let p = g.points[i]
+        if p.weak || p.into != FLAT_NONE || p.out != FLAT_NONE { continue }
+        let a = g.points[p.before]
+        let b = g.points[p.after]
+        if ((p.x - a.x) ^ (b.x - p.x)) >= 0 && ((p.y - a.y) ^ (b.y - p.y)) >= 0 { skip_point(mut g, i) }
+    }
+    for i in 0..n {
+        let p = g.points[i]
+        if p.weak { continue }
+        if p.off || p.into == 0 - p.out && p.out != FLAT_NONE || p.into == p.out && p.out != FLAT_NONE { g.points[i].weak = true; continue }
+        if p.into != p.out { continue }
+        let a = g.points[p.before]
+        let b = g.points[p.after]
+        if is_straight(p.x - a.x, p.y - a.y, b.x - p.x, b.y - p.y) { skip_point(mut g, i) }
+    }
+}
+
+priv fn skip_point(mut g: FitGlyph, i: u64) {
+    let p = g.points[i]
+    g.points[i].weak = true
+    g.points[p.before].after = p.after
+    g.points[p.after].before = p.before
+}
+
+priv fn run_from(p: FitPoint, i: u32) -> FitRun {
+    let r = FitRun { dir: p.out, first: i, last: i, low: p.y, high: p.y, left: p.x, right: p.x, off_left: p.off, off_right: p.off }
+    if !p.off { r.on_left = p.x; r.on_right = p.x }
+    r
+}
+
+/// The flat runs of one contour.
+priv fn find_runs(mut g: FitGlyph, start: u32) {
+    let point = start
+    let last = g.points[point].prev
+    if is_flat(g.points[last].out) && is_flat(g.points[point].out) {
+        // In the middle of one: go back to where it starts.
+        last = point
+        loop {
+            point = g.points[point].prev
+            if !is_flat(g.points[point].out) { point = g.points[point].next; break }
+            if point == last { break }
+        }
+    }
+    last = point
+    let passed = false
+    let open = false
+    let have = false
+    let r = run_from(g.points[point], point)
+    loop {
+        let p = g.points[point]
+        if open {
+            r.low = i_min(r.low, p.y)
+            r.high = i_max(r.high, p.y)
+            if p.x < r.left { r.left = p.x; r.off_left = p.off }
+            if p.x > r.right { r.right = p.x; r.off_right = p.off }
+            if !p.off { r.on_left = i_min(r.on_left, p.x); r.on_right = i_max(r.on_right, p.x) }
+            if p.out != r.dir || point == last {
+                r.last = point
+                let k = g.runs.len()
+                if have && g.runs[k - 1].last == r.first { join_runs(mut g.runs[k - 1], r, g.points[r.first].into == p.into) }
+                else { g.runs.push(r) }
+                have = true
+                open = false
+            }
+        }
+        if point == last {
+            if passed { break }
+            passed = true
+        }
+        if !open && is_flat(p.out) { r = run_from(p, point); open = true }
+        point = p.next
+    }
+}
+
+/// A run that starts where the one before it ends is part of it, or the other way round.
+priv fn join_runs(mut a: FitRun, b: FitRun, same_way: bool) {
+    let low = i_min(a.low, b.low)
+    let high = i_max(a.high, b.high)
+    if same_way {
+        if b.left < a.left { a.left = b.left; a.off_left = b.off_left }
+        if b.right > a.right { a.right = b.right; a.off_right = b.off_right }
+        a.on_left = i_min(a.on_left, b.on_left)
+        a.on_right = i_max(a.on_right, b.on_right)
+    } else if a.right - a.left <= b.right - b.left {
+        let first = a.first
+        a = b
+        a.first = first
+    }
+    a.last = b.last
+    a.low = low
+    a.high = high
+}
+
+/// Pair up the two sides of each stem: opposite runs that overlap, near ones first.
+priv fn link_runs(mut g: FitGlyph, upem: i64, widest: i64) {
+    let least = i_max(8 * upem / 2048, 1)
+    let weight = 6000 * upem / 2048
+    let n = g.runs.len()
+    for i in 0..n {
+        if g.runs[i].dir != g.major { continue }
+        for j in 0..n {
+            let a = g.runs[i]
+            let b = g.runs[j]
+            if a.dir + b.dir != 0 || b.at() <= a.at() { continue }
+            let overlap = i_min(a.right, b.right) - i_max(a.left, b.left)
+            if overlap < least { continue }
+            let far = b.at() - a.at()
+            if widest > 0 {
+                let over = (far << 10) / widest - 1024
+                far = if over > 10000 { 32000 } else if over > 0 { over * over / 3000 } else { 0 }
+            }
+            let score = far + weight / overlap
+            if score < a.score { g.runs[i].score = score; g.runs[i].link = j.to_u32() }
+            if score < b.score { g.runs[j].score = score; g.runs[j].link = i.to_u32() }
+        }
+    }
+    for i in 0..n {
+        let other = g.runs[i].link
+        if other == NO_EDGE || g.runs[other].link == i.to_u32() { continue }
+        g.runs[i].link = NO_EDGE
+        g.runs[i].serif = g.runs[other].link
+    }
+}
+
+/// The highest or lowest point of a letter, and whether it is on a curve.
+priv fn fit_extreme(c: Contours, top: bool, upem: i64) -> Option<(i64, bool)> {
+    let best: u64 = 0
+    let from: u64 = 0
+    let to: u64 = 0
+    let found = false
+    let first: u64 = 0
+    for e in c.ends {
+        let last = e.to_u64()
+        if last >= c.xs.len() { break }
+        if last >= first + 1 {
+            for i in first..last + 1 {
+                if !found || (if top { c.ys[i] > c.ys[best] } else { c.ys[i] < c.ys[best] }) { found = true; best = i; from = first; to = last }
+            }
+        }
+        first = last + 1
+    }
+    if !found { return .None }
+    let y = c.ys[best]
+    let on_first = if c.on[best] { best } else { std.u64.MAX }
+    let on_last = on_first
+    let ends: [u64; 2] = [best, best]
+    for side in 0u64..2 {
+        let i = best
+        loop {
+            i = if side == 0 { if i > from { i - 1 } else { to } } else { if i < to { i + 1 } else { from } }
+            let dy = std.f32.abs(c.ys[i] - y)
+            if dy > 5.0 && std.f32.abs(c.xs[i] - c.xs[best]) <= 20.0 * dy { break }
+            ends[side] = i
+            if c.on[i] {
+                if side == 0 { on_first = i; if on_last == std.u64.MAX { on_last = i } }
+                else { on_last = i; if on_first == std.u64.MAX { on_first = i } }
+            }
+            if i == best { break }
+        }
+    }
+    let long = on_first != std.u64.MAX && std.f32.abs(c.xs[on_last] - c.xs[on_first]).to_i64() > upem / 14
+    .Some((std.f32.round(y).to_i64(), !long && (!c.on[ends[0]] || !c.on[ends[1]])))
+}
+
+priv fn fit_metrics(d: [u8], f: Font, script: FitScript) -> FitMetrics {
+    let out = FitMetrics {}
+    let upem = f.upem.to_i64()
+    for ch in script.sample.chars() {
+        let g = glyph_for(d, f, ch)
+        if g == 0 { continue }
+        let c = Contours {}
+        let shape = read_fit_glyph(d, f, g, mut c)
+        link_runs(mut shape, upem, 0)
+        let widths: Vec<i64> = []
+        for r in shape.runs { if r.link != NO_EDGE { widths.push(i_abs(r.at() - shape.runs[r.link].at())) } }
+        widths.sort()
+        // Nearly equal widths count as one, their average.
+        let i: u64 = 0
+        while i < widths.len() {
+            let j = i
+            let sum: i64 = 0
+            while j < widths.len() && widths[j] - widths[i] <= upem / 100 { sum += widths[j]; j += 1 }
+            out.widest = sum / (j - i).to_i64()
+            if out.stem == 0 { out.stem = out.widest }
+            i = j
+        }
+        break
+    }
+    if out.stem == 0 { out.stem = 50 * upem / 2048 }
+    for (letters, kind) in script.zones {
+        let rounds: Vec<i64> = []
+        let flats: Vec<i64> = []
+        let top = kind & ZONE_TOP != 0
+        for ch in letters.chars() {
+            let g = glyph_for(d, f, ch)
+            if g == 0 { continue }
+            let c = Contours {}
+            let budget = MAX_PARTS
+            glyf_points(d, f, g, 0, mut budget, mut c)
+            if fit_extreme(c, top, upem) is .Some(x) {
+                if !x.1 { flats.push(x.0) } else if kind & ZONE_NEUTRAL == 0 { rounds.push(x.0) }
+            }
+        }
+        rounds.sort()
+        flats.sort()
+        if rounds.is_empty() && flats.is_empty() { continue }
+        let flat = if flats.is_empty() { rounds[rounds.len() / 2] } else { flats[flats.len() / 2] }
+        let round = if rounds.is_empty() { flat } else { rounds[rounds.len() / 2] }
+        if flat != round && top != (round > flat) { flat = (flat + round) / 2; round = flat }
+        out.zones.push(FitZone { flat, round, kind })
+    }
+    out
+}
+
+/// A zone at one size: its heights in the font, and the pixel lines for flat edges and for round ones.
+@derive(Copy)
+priv struct ZoneLine { flat: i64, round: i64, kind: u8, flat_at: i64, round_at: i64 }
+
+priv fn pixel_round(x: i64) -> i64 { (x + 32) >> 6 << 6 }
+
+/// The outline of a glyph fitted at `size` pixels per em, in ems. `.None` when its script has no zones here.
+pub fn FontDb.autofit(mut db: FontDb, f: FaceId, mut fitter: Fitter, glyph: u32, size: f32) -> Option<raster.Path> {
+    if !db_ready(mut db, f) { return .None }
+    let face = db.faces[f.ix.to_u64()]
+    if !has(face.font.tabs.glyf) || size <= 0.0 { return .None }
+    let d: [u8] = db.files[face.file.to_u64()].data
+    let list = fit_scripts()
+    if fitter.scripts.is_empty() {
+        fitter.scripts.insert(0, 255)
+        let most: u32 = 0
+        for i in 0..list.len() {
+            let count: u32 = 0
+            for r in list[i].ranges {
+                for ch in r.0..r.1 + 1 {
+                    let g = glyph_for(d, face.font, ch)
+                    if g == 0 || fitter.scripts.contains(g) { continue }
+                    let mark = false
+                    for m in list[i].marks { if ch >= m.0 && ch <= m.1 { mark = true } }
+                    fitter.scripts.insert(g, i.to_u8() | (if mark { 128 } else { 0 }))
+                    count += 1
+                }
+            }
+            if count > most { most = count; fitter.main = i.to_u8() }
+        }
+        // Characters of scripts without zones here. If there are more of them, the other glyphs are theirs too.
+        let others: u32 = 0
+        for ch in 0x530u32..0x2FFF {
+            let g = glyph_for(d, face.font, ch)
+            if g != 0 && !fitter.scripts.contains(g) { fitter.scripts.insert(g, 255); others += 1 }
+        }
+        if others > most { fitter.main = 255 }
+    }
+    let which = fitter.scripts.lookup(glyph) ?? fitter.main
+    if which == 255 { return .None }
+    let script = (which & 127).to_u32()
+    if !fitter.metrics.contains(script) { fitter.metrics.insert(script, fit_metrics(d, face.font, list[script])) }
+    let c = Contours {}
+    let g = read_fit_glyph(d, face.font, glyph, mut c)
+    let .Some(m) = fitter.metrics.get_view(script) else { return .None }
+    let upem = face.font.upem.to_i64()
+    let scale = fixed_div(std.f64.round(size.to_f64() * face.size_adjust.to_f64() * 64.0).to_i64(), upem)
+    let up = fit_heights(mut g, m, upem, scale, which & 128 != 0)
+    for i in 0..g.points.len() {
+        c.xs[i] = fixed_mul(g.points[i].x, scale).to_f32()
+        c.ys[i] = (if up { g.points[i].new } else { fixed_mul(g.points[i].y, scale) }).to_f32()
+    }
+    let out = raster.Path.new()
+    contours_to_path(c, 1.0 / (64.0 * size), mut out)
+    .Some(out)
+}
+
+priv fn fit_heights(mut g: FitGlyph, m: FitMetrics, upem: i64, plain: i64, mark: bool) -> bool {
+    let scale = plain
+    for z in m.zones {
+        if z.kind & ZONE_SCALES == 0 { continue }
+        let tall = fixed_mul(z.round, scale)
+        let whole = (tall + 40) >> 6 << 6
+        if tall > 0 && whole != tall { scale = (scale * whole + tall / 2) / tall }
+    }
+    let zones: Vec<ZoneLine> = []
+    if !mark {
+        for z in m.zones {
+            // A zone too tall for its size holds nothing.
+            let tall = fixed_mul(i_abs(z.flat - z.round), scale)
+            if tall > 48 { continue }
+            let over = if tall < 32 { 0 } else if tall < 48 { 32 } else { 64 }
+            let flat_at = pixel_round(fixed_mul(z.flat, scale))
+            zones.push(ZoneLine { flat: z.flat, round: z.round, kind: z.kind, flat_at, round_at: if z.round < z.flat { flat_at - over } else { flat_at + over } })
+        }
+    }
+    for p in mut g.points {
+        p.old = fixed_mul(p.y, scale)
+        p.new = p.old
+    }
+    link_runs(mut g, upem, m.widest)
+    let edges: Vec<FitEdge> = []
+    let order: Vec<u32> = []
+    fit_edges(mut g, mut edges, mut order, m, upem, scale)
+    if edges.is_empty() { return true }
+    for e in mut edges { hold_edge(mut e, zones, g.major, upem, scale) }
+    move_edges(mut edges, order)
+    for r in g.runs {
+        if r.edge == NO_EDGE { continue }
+        let i = r.first
+        loop {
+            g.points[i].new = edges[r.edge].new
+            g.points[i].held = true
+            if i == r.last { break }
+            i = g.points[i].next
+        }
+    }
+    let low = edges[order[0]]
+    let high = edges[order[order.len() - 1]]
+    for p in mut g.points {
+        if p.held || p.weak { continue }
+        p.held = true
+        if low.at >= p.y { p.new = low.new - (low.old - p.old); continue }
+        if high.at <= p.y { p.new = high.new + (p.old - high.old); continue }
+        let k: u64 = 0
+        while edges[order[k]].at < p.y { k += 1 }
+        let b = edges[order[k]]
+        if b.at == p.y { p.new = b.new; continue }
+        let a = edges[order[k - 1]]
+        p.new = a.new + fixed_mul(p.y - a.at, fixed_div(b.new - a.new, b.at - a.at))
+    }
+    let first: u32 = 0
+    for e in g.ends { follow(mut g, first, e); first = e + 1 }
+    true
+}
+
+/// Runs at the same height and in the same direction make an edge. `order` has the edges from below.
+priv fn fit_edges(mut g: FitGlyph, mut edges: Vec<FitEdge>, mut order: Vec<u32>, m: FitMetrics, upem: i64, scale: i64) {
+    if scale <= 0 { return }
+    let wide = fixed_div(32, scale)
+    let near = fixed_div(i_min(fixed_mul(m.stem / 5, scale), 16), scale)
+    for i in 0..g.runs.len() {
+        let r = g.runs[i]
+        if (r.high - r.low) >> 1 > wide { continue }
+        let at = r.at()
+        let found = NO_EDGE
+        for k in order { if i_abs(at - edges[k].at) < near && edges[k].dir == r.dir { found = k; break } }
+        if found == NO_EDGE {
+            found = edges.len().to_u32()
+            let old = fixed_mul(at, scale)
+            edges.push(FitEdge { at, dir: r.dir, old, new: old })
+            let k = order.len()
+            while k > 0 {
+                let e = edges[order[k - 1]]
+                if e.at < at || e.at == at && r.dir == g.major { break }
+                k -= 1
+            }
+            let _ = try order.insert(k, found)
+        }
+        g.runs[i].edge = found
+    }
+    for k in 0..edges.len() {
+        let rounds: u32 = 0
+        let flats: u32 = 0
+        for r in g.runs {
+            if r.edge != k.to_u32() { continue }
+            if is_round_run(r, upem) { rounds += 1 } else { flats += 1 }
+            let serif = r.serif != NO_EDGE && g.runs[r.serif].edge != NO_EDGE && g.runs[r.serif].edge != k.to_u32()
+            if !serif && (r.link == NO_EDGE || g.runs[r.link].edge == NO_EDGE) { continue }
+            let other = g.runs[if serif { r.serif } else { r.link }]
+            let old = if serif { edges[k].serif } else { edges[k].link }
+            // The nearest of several partners.
+            if old != NO_EDGE && i_abs(r.at() - other.at()) >= i_abs(edges[k].at - edges[old].at) { continue }
+            if serif { edges[k].serif = other.edge } else { edges[k].link = other.edge }
+        }
+        edges[k].round = rounds > 0 && rounds >= flats
+        if edges[k].link != NO_EDGE { edges[k].serif = NO_EDGE }
+    }
+}
+
+/// Find the zone an edge belongs to: less than half a pixel, and a fortieth of an em, away.
+priv fn hold_edge(mut e: FitEdge, zones: Vec<ZoneLine>, major: i8, upem: i64, scale: i64) {
+    let best = i_min(fixed_mul(upem / 40, scale), 32)
+    for z in zones {
+        let top = z.kind & ZONE_TOP != 0
+        let neutral = z.kind & ZONE_NEUTRAL != 0
+        if top == (e.dir == major) && !neutral { continue }
+        let far = fixed_mul(i_abs(e.at - z.flat), scale)
+        if far < best { best = far; e.zone = z.flat_at; e.neutral = neutral }
+        if !e.round || far == 0 || neutral || top == (e.at < z.flat) { continue }
+        far = fixed_mul(i_abs(e.at - z.round), scale)
+        if far < best { best = far; e.zone = z.round_at; e.neutral = false }
+    }
+}
+
+/// The middle of a thin stem goes to where most of it covers one row of pixels.
+priv fn stem_middle(middle: i64, width: i64) -> i64 {
+    let at = pixel_round(middle)
+    let below: i64 = if width <= 64 { 32 } else { 38 }
+    let above: i64 = if width <= 64 { 32 } else { 26 }
+    if i_abs(middle - (at - below)) < i_abs(middle - (at + above)) { at - below } else { at + above }
+}
+
+priv fn move_edges(mut edges: Vec<FitEdge>, order: Vec<u32>) {
+    let anchor = NO_EDGE
+    // First what the zones hold, each with the other side of its stem.
+    for k in order {
+        if edges[k].done { continue }
+        let other = edges[k].link
+        if other != NO_EDGE && edges[k].zone != NO_ZONE && edges[other].zone != NO_ZONE {
+            if edges[other].neutral && !edges[k].neutral { edges[other].zone = NO_ZONE; edges[other].neutral = false }
+            else if edges[k].neutral && !edges[other].neutral { edges[k].zone = NO_ZONE; edges[k].neutral = false }
+        }
+        let held = k
+        let free = other
+        if edges[k].zone == NO_ZONE {
+            if other == NO_EDGE || edges[other].zone == NO_ZONE { continue }
+            held = other
+            free = k
+        }
+        edges[held].new = edges[held].zone
+        edges[held].done = true
+        if free != NO_EDGE && edges[free].zone == NO_ZONE {
+            edges[free].new = edges[held].new + (edges[free].old - edges[held].old)
+            edges[free].done = true
+        }
+        if anchor == NO_EDGE { anchor = k }
+    }
+    // Then the other stems, from below, relative to the first one that was placed.
+    let left = false
+    for i in 0..order.len() {
+        let k = order[i]
+        if edges[k].done { continue }
+        let other = edges[k].link
+        if other == NO_EDGE { left = true; continue }
+        let e = edges[k]
+        let o = edges[other]
+        let width = o.old - e.old
+        if o.zone != NO_ZONE { edges[k].new = o.new - width; edges[k].done = true; continue }
+        if anchor == NO_EDGE {
+            edges[k].new = if width < 96 { stem_middle(e.old + (width >> 1), width) - width / 2 } else { pixel_round(e.old) }
+            edges[other].new = edges[k].new + width
+            anchor = k
+        } else {
+            let at = edges[anchor].new + (e.old - edges[anchor].old)
+            let middle = at + (width >> 1)
+            if o.done { edges[k].new = o.new - width }
+            else if width < 96 {
+                let m = stem_middle(middle, width)
+                edges[k].new = m - width / 2
+                edges[other].new = m + width / 2
+            } else {
+                let a = pixel_round(at)
+                let b = pixel_round(at + width) - width
+                edges[k].new = if i_abs(a + (width >> 1) - middle) < i_abs(b + (width >> 1) - middle) { a } else { b }
+                edges[other].new = edges[k].new + width
+            }
+            if i > 0 {
+                let below = edges[order[i - 1]].new
+                if edges[k].new < below && i_abs(edges[other].new - below) > 16 { edges[k].new = below }
+            }
+        }
+        edges[k].done = true
+        edges[other].done = true
+    }
+    if left || anchor == NO_EDGE { move_rest(mut edges, order, mut anchor) }
+}
+
+/// Serifs go with their stem, and single edges stay between their neighbours.
+priv fn move_rest(mut edges: Vec<FitEdge>, order: Vec<u32>, mut anchor: u32) {
+    for i in 0..order.len() {
+        let k = order[i]
+        if edges[k].done { continue }
+        let e = edges[k]
+        if e.serif != NO_EDGE && i_abs(edges[e.serif].old - e.old) < 80 { edges[k].new = edges[e.serif].new + (e.old - edges[e.serif].old) }
+        else if anchor == NO_EDGE { edges[k].new = pixel_round(e.old); anchor = k }
+        else {
+            let a = NO_EDGE
+            let b = NO_EDGE
+            for j in 0..i { if edges[order[j]].done { a = order[j] } }
+            for j in i + 1..order.len() { if b == NO_EDGE && edges[order[j]].done { b = order[j] } }
+            edges[k].new = if a != NO_EDGE && b != NO_EDGE {
+                let x = edges[a]
+                let y = edges[b]
+                if x.old == y.old { x.new } else { x.new + (e.old - x.old) * (y.new - x.new) / (y.old - x.old) }
+            } else { edges[anchor].new + ((e.old - edges[anchor].old + 16) >> 5 << 5) }
+        }
+        edges[k].done = true
+        let clear = e.link == NO_EDGE || i == 0 || i_abs(edges[e.link].new - edges[order[i - 1]].new) > 16
+        if i > 0 && clear && edges[k].new < edges[order[i - 1]].new { edges[k].new = edges[order[i - 1]].new }
+        if i + 1 < order.len() && clear && edges[order[i + 1]].done && edges[k].new > edges[order[i + 1]].new { edges[k].new = edges[order[i + 1]].new }
+    }
+}
+
+/// Points between two placed ones keep their share of the way, those outside keep their distance.
+priv fn follow(mut g: FitGlyph, first: u32, last: u32) {
+    let start = NO_EDGE
+    for i in first..last + 1 { if g.points[i].held { start = i; break } }
+    if start == NO_EDGE { return }
+    let a = start
+    loop {
+        let b = g.points[a].next
+        while !g.points[b].held { b = g.points[b].next }
+        let low = g.points[a]
+        let high = g.points[b]
+        if low.old > high.old { low = g.points[b]; high = g.points[a] }
+        let i = g.points[a].next
+        while i != b {
+            let p = g.points[i]
+            g.points[i].new = if p.old <= low.old { p.old + low.new - low.old }
+                else if p.old >= high.old { p.old + high.new - high.old }
+                else if low.new == high.new { low.new }
+                else { low.new + fixed_mul(p.old - low.old, fixed_div(high.new - low.new, high.old - low.old)) }
+            i = p.next
+        }
+        a = b
+        if a == start { break }
+    }
+}
+
+pub fn new_fitter() -> Fitter { Fitter {} }

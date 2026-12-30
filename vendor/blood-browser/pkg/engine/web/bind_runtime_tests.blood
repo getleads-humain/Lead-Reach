@@ -1,0 +1,134 @@
+namespace web
+
+test "IDL: lazy globals, descriptors, node identity and reflected content" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let g = rt.global()
+    assert rt.host.bindings.proto[CLS_HTML_IMAGE_ELEMENT] == js.UNDEFINED
+    let img = rt.get_str(g, "HTMLImageElement")?
+    let p = rt.get(img, js.sym.PROTOTYPE)?
+    assert rt.get(p, js.sym.CONSTRUCTOR)? == img
+    assert rt.to_utf8(rt.get(p, js.sym.AT_TO_STRING_TAG)?) == "HTMLImageElement"
+    assert rt.proto_of(img.ix())? == rt.get_str(g, "HTMLElement")?
+    let key = rt.key("alt")
+    let .Some(d) = rt.get_own(p.ix(), key)? else { fail rt.type_error("missing alt") }
+    assert d.flags & 7 == 6
+    assert rt.to_utf8(rt.get(d.get, js.sym.NAME)?) == "get alt"
+    assert rt.get(d.set, js.sym.LENGTH)? == js.Value.int(1)
+    assert (try rt.call(d.get, p, [])).is_err()
+    let node = rt.host.doc.create_element("img")
+    let o = wrap_node(mut rt, node)
+    assert rt.proto_of(o.ix())? == p
+    assert wrap_node(mut rt, node) == o
+    let s = rt.str("Moon")
+    rt.set_str(o, "alt", s)?
+    assert rt.to_utf8(rt.get_str(o, "alt")?) == "Moon"
+    let src = rt.str("../pic.png")
+    rt.host.doc.url = "https://example.test/a/page"
+    rt.set_str(o, "src", src)?
+    assert rt.to_utf8(rt.get_str(o, "src")?) == "https://example.test/pic.png"
+    // Chrome says neither "eager" nor "" for a picture that doesn't say when to load.
+    assert rt.to_utf8(rt.get_str(o, "loading")?) == "auto"
+    let lazy = rt.str("LAZY")
+    rt.set_str(o, "loading", lazy)?
+    assert rt.to_utf8(rt.get_str(o, "loading")?) == "lazy"
+    rt.set_str(o, "isMap", js.TRUE)?
+    assert rt.get_str(o, "isMap")? == js.TRUE
+    rt.set_str(o, "isMap", js.FALSE)?
+    assert rt.get_str(o, "isMap")? == js.FALSE
+    // A collection keeps what scripts can reach.
+    let _ = rt.root(o)
+    rt.collect()
+    assert wrap_node(mut rt, node) == o
+    assert rt.to_utf8(rt.get_str(o, "alt")?) == "Moon"
+}
+
+test "IDL: scripts see the HTML prototype chain, not forged receivers" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let id = rt.host.doc.create_element("input")
+    let o = wrap_node(mut rt, id)
+    rt.define_global("field", o)
+    let v = rt.eval_script("field.className = 'card'; field.id = 'title'; field.className", "element.js")?
+    assert rt.to_utf8(v) == "card"
+    assert rt.host.doc.atoms.text(rt.host.doc.at(id).id) == "title"
+    let c = rt.eval_script("field.constructor === HTMLInputElement", "element.js")?
+    assert c == js.TRUE
+    assert (try rt.eval_script("Element.prototype.className", "brand.js")).is_err()
+    assert (try rt.eval_script("new Node()", "illegal.js")).is_err()
+}
+
+test "IDL: numeric reflections parse HTML prefixes, clamp and reject negatives" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let id = rt.host.doc.create_element("input")
+    let o = wrap_node(mut rt, id)
+    let max = rt.host.doc.atoms.intern("maxlength")
+    rt.host.doc.set_attr(id, max, "  80 characters")
+    assert rt.get_str(o, "maxLength")? == js.Value.int(80)
+    assert (try rt.set_str(o, "maxLength", js.Value.int(-1))).is_err()
+    assert rt.get_str(o, "maxLength")? == js.Value.int(80)
+    let td = rt.host.doc.create_element("td")
+    let cell = wrap_node(mut rt, td)
+    rt.set_str(cell, "colSpan", js.Value.int(5000))?
+    assert rt.get_str(cell, "colSpan")? == js.Value.int(1000)
+}
+
+test "IDL: strict assignment can shadow a Window named property, deletion reveals the element" {
+    verify_page("<script type=application/json id=initialState>{}</script>", """
+        'use strict';
+        const names = Object.getPrototypeOf(Window.prototype)
+        const d = Object.getOwnPropertyDescriptor(names, 'initialState')
+        const element = window.initialState
+        window.initialState = JSON.parse(element.textContent)
+        const own = Object.hasOwn(window, 'initialState') && window.initialState !== element
+        delete window.initialState
+        J(d.writable, d.enumerable, d.configurable, own, window.initialState === element)
+        """, "true,false,true,true,true")?
+}
+
+test "cached wrapper shapes never share JS state and retain node identity across GC" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let id = rt.host.doc.create_element("span")
+    let a = wrap_node(mut rt, id)
+    let cls = unwrap(rt, a).cls
+    assert rt.host.bindings.wrapper_shapes[cls] != 0
+    rt.set_str(a, "extra", js.TRUE)?
+    let proto = rt.proto_of(a.ix())?
+    let _ = rt.root(a)
+    rt.collect()
+    let other = rt.host.doc.create_element("span")
+    let b = wrap_node(mut rt, other)
+    assert a != b && b == wrap_node(mut rt, other)
+    assert rt.proto_of(b.ix())? == proto
+    assert rt.get_str(b, "extra")?.is_undefined()
+    assert rt.get_str(a, "extra")? == js.TRUE
+    assert unwrap(rt, b).ix == other.ix
+}
+
+test "node getter cache retains branding, identity and live mutations" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let o = rt.host.doc.create_element("div")
+    rt.define_global("root", wrap_node(mut rt, o))
+    let v = rt.eval_script("""
+        function first(o){return o.firstChild}
+        function kind(o){return o.nodeType}
+        let a=document.createElement('span'),b=document.createTextNode('test');
+        root.appendChild(a); root.appendChild(b);
+        let ok=first(root)===a && first(root)===a && kind(a)===1 && kind(a)===1;
+        root.removeChild(a);
+        ok = ok && first(root)===b && b.parentNode===root && kind(b)===3;
+        let g=Object.getOwnPropertyDescriptor(Node.prototype,'nodeType').get;
+        Object.defineProperty(Node.prototype,'nodeType',{get(){return 42}});
+        ok && kind(a)===42 && g.call(a)===1
+        ""","test.js")?
+    assert v == js.TRUE
+    assert (try rt.eval_script("let fake=Object.create(Node.prototype);first(fake)", "brand.js")).is_err()
+}

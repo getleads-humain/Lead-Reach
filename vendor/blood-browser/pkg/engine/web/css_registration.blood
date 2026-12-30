@@ -1,0 +1,10 @@
+namespace web
+
+pub fn CSS_register_property(mut rt: js.Runtime, definition: PropertyDefinition) fails { js.Throw } {
+    let result = rt.host.view.css.register_property(definition.name, definition.syntax, definition.inherits, definition.initial_value)
+    match result {
+        .BadSyntax => fail dom_error(mut rt, "SyntaxError", "Invalid custom property definition")
+        .Duplicate => fail dom_error(mut rt, "InvalidModificationError", "Property was already registered")
+        .Applied => rt.host.view.sheets_dirty = true
+    }
+}

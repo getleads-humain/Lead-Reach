@@ -1,0 +1,729 @@
+/// The css-syntax-3 tokenizer. Tokens are spans of the source text; escapes are decoded only when a
+/// token's text is asked for.
+namespace css
+
+@derive(Copy, Eq, Show)
+pub enum TK {
+    Eof, Ws, Ident, Func, At, Hash, HashId, Str, BadStr, Url, BadUrl, Delim, Num, Pct, Dim
+    Cdo, Cdc, Colon, Semi, Comma, LBrk, RBrk, LPar, RPar, LBrace, RBrace
+}
+
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    None, Pct
+    Px, Cm, Mm, Q, In, Pc, Pt
+    Em, Rem, Ex, Rex, Ch, Rch, Cap, Rcap, Ic, Ric, Lh, Rlh
+    Vw, Vh, Vi, Vb, Vmin, Vmax, Svw, Svh, Svi, Svb, Svmin, Svmax, Lvw, Lvh, Lvi, Lvb, Lvmin, Lvmax
+    Dvw, Dvh, Dvi, Dvb, Dvmin, Dvmax
+    Cqw, Cqh, Cqi, Cqb, Cqmin, Cqmax
+    Deg, Grad, Rad, Turn
+    S, Ms
+    Hz, Khz
+    Dpi, Dpcm, Dppx, X
+    Fr
+    Bad
+}
+
+/// What a unit measures.
+@derive(Copy, Eq, Show)
+pub enum Dimn { Number, Percent, Length, Angle, Time, Freq, Res, Flex, Bad }
+
+@derive(Copy)
+pub struct Tok {
+    pub kind: TK
+    /// The byte of a `Delim`.
+    pub ch: u8 = 0
+    /// The span has escapes (or NUL), so its text isn't simply the source.
+    pub esc: bool = false
+    /// The number was written without `.` or exponent.
+    pub int: bool = false
+    /// It had an explicit sign, which An+B cares about.
+    pub signed: bool = false
+    pub unit: Unit = .None
+    /// The name, string contents or URL without its delimiters; a number's whole text.
+    pub from: u32
+    pub to: u32
+    /// Where a dimension's unit starts, and for the rest where the whole token starts.
+    pub ufrom: u32 = 0
+    pub num: f64 = 0.0
+}
+
+/// Source text and its tokens. The last token is always `Eof`.
+pub struct Src {
+    priv header_end: u32 = 0
+    priv size_math: bool = false
+    priv prefixes: Map<str,str> = Map.new()
+    pub text: str
+    pub toks: Vec<Tok>
+    pub quirks: bool = false
+    /// Leave out declarations no extractor reads: reader.blood.
+    priv reader: bool = false
+}
+
+@inline
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+@inline
+priv fn is_name_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128 || c == 0 }
+@inline
+priv fn is_name(c: u8) -> bool { is_name_start(c) || is_digit(c) || c == '-' }
+@inline
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+@inline
+priv fn is_nl(c: u8) -> bool { c == '\n' || c == '\r' || c == 12 }
+
+@inline
+priv fn byte_at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 1 } }
+
+priv fn valid_escape(b: [u8], i: u64) -> bool { i + 1 < b.len() && b[i] == '\\' && !is_nl(b[i + 1]) }
+
+/// Whether an identifier starts at `i`. `1` stands for the end of input: it's in no class.
+priv fn ident_starts(b: [u8], i: u64) -> bool {
+    let c = byte_at(b, i)
+    if c == '-' {
+        let d = byte_at(b, i + 1)
+        return is_name_start(d) || d == '-' || valid_escape(b, i + 1)
+    }
+    is_name_start(c) || valid_escape(b, i)
+}
+
+priv fn number_starts(b: [u8], i: u64) -> bool {
+    let c = byte_at(b, i)
+    if is_digit(c) { return true }
+    if c == '.' { return is_digit(byte_at(b, i + 1)) }
+    if c == '+' || c == '-' {
+        let d = byte_at(b, i + 1)
+        return is_digit(d) || (d == '.' && is_digit(byte_at(b, i + 2)))
+    }
+    false
+}
+
+/// Past the name at `i`; sets `esc` when it has an escape or a NUL.
+priv fn skip_name(b: [u8], i: u64, mut esc: bool) -> u64 {
+    let at = i
+    while at < b.len() {
+        let c = b[at]
+        if is_name(c) {
+            if c == 0 { esc = true }
+            at += 1
+        } else if c == '\\' && valid_escape(b, at) {
+            esc = true
+            at = skip_escape(b, at + 1)
+        } else { break }
+    }
+    at
+}
+
+/// `i` is just past the backslash.
+priv fn skip_escape(b: [u8], i: u64) -> u64 {
+    let at = i
+    if at >= b.len() { return at }
+    if !is_hex(b[at]) {
+        at += 1
+        // Whole characters, so slices stay on UTF-8 boundaries.
+        while at < b.len() && b[at] >= 128 && b[at] < 192 { at += 1 }
+        return at
+    }
+    let n: u64 = 0
+    while at < b.len() && n < 6 && is_hex(b[at]) {
+        at += 1
+        n += 1
+    }
+    if at < b.len() && is_ws(b[at]) {
+        if b[at] == '\r' && byte_at(b, at + 1) == '\n' { at += 1 }
+        at += 1
+    }
+    at
+}
+
+const POW10: [f64; 23] = [
+    1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7, 1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15,
+    1.0e16, 1.0e17, 1.0e18, 1.0e19, 1.0e20, 1.0e21, 1.0e22
+]
+
+/// Reads the number at `i`. Answers where it ends; the value goes to `out`.
+priv fn read_number(text: str, b: [u8], i: u64, mut out: f64, mut int: bool) -> u64 {
+    let at = i
+    let neg = false
+    if b[at] == '-' || b[at] == '+' {
+        neg = b[at] == '-'
+        at += 1
+    }
+    let mant: u64 = 0
+    let digits: u64 = 0
+    let frac: u64 = 0
+    int = true
+    while at < b.len() && is_digit(b[at]) {
+        if digits < 18 { mant = mant * 10 + (b[at] - '0').to_u64() }
+        if mant > 0 { digits += 1 }
+        at += 1
+    }
+    if byte_at(b, at) == '.' && is_digit(byte_at(b, at + 1)) {
+        int = false
+        at += 1
+        while at < b.len() && is_digit(b[at]) {
+            if digits < 18 {
+                mant = mant * 10 + (b[at] - '0').to_u64()
+                frac += 1
+            }
+            if mant > 0 { digits += 1 }
+            at += 1
+        }
+    }
+    let exp = false
+    let c = byte_at(b, at)
+    if c == 'e' || c == 'E' {
+        let d = byte_at(b, at + 1)
+        if is_digit(d) || ((d == '+' || d == '-') && is_digit(byte_at(b, at + 2))) {
+            exp = true
+            int = false
+            at += 2
+            while at < b.len() && is_digit(b[at]) { at += 1 }
+        }
+    }
+    if !exp && digits <= 18 && frac < 23 {
+        out = mant.to_f64() / POW10[frac]
+        if neg { out = - out }
+    } else {
+        let from = if b[i] == '+' { i + 1 } else { i }
+        out = std.num.parse_f64(text[from..at]) ?? 0.0
+        if !out.is_finite() { out = if neg { -3.4028234663852886e38 } else { 3.4028234663852886e38 } }
+    }
+    at
+}
+
+priv fn u32_of4(b: [u8]) -> u32 {
+    let w: u32 = 0
+    for i in 0..b.len() { w = (w << 8) | lower(b[i]).to_u32() }
+    w
+}
+
+/// The unit called `b`, in any case.
+priv fn unit_of(b: [u8]) -> Unit {
+    if b.len() == 0 || b.len() > 5 { return .Bad }
+    if b.len() == 5 {
+        if lower(b[4]) == 'n' {
+            return match u32_of4(b[0..4]) {
+                0x73766D69 => .Svmin
+                0x6C766D69 => .Lvmin
+                0x64766D69 => .Dvmin
+                0x63716D69 => .Cqmin
+                _ => .Bad
+            }
+        }
+        if lower(b[4]) == 'x' {
+            return match u32_of4(b[0..4]) {
+                0x73766D61 => .Svmax
+                0x6C766D61 => .Lvmax
+                0x64766D61 => .Dvmax
+                0x63716D61 => .Cqmax
+                _ => .Bad
+            }
+        }
+        return .Bad
+    }
+    match u32_of4(b) {
+        0x7078 => .Px
+        0x656D => .Em
+        0x72656D => .Rem
+        0x73 => .S
+        0x6D73 => .Ms
+        0x7677 => .Vw
+        0x7668 => .Vh
+        0x646567 => .Deg
+        0x6672 => .Fr
+        0x7074 => .Pt
+        0x6368 => .Ch
+        0x6578 => .Ex
+        0x636D => .Cm
+        0x6D6D => .Mm
+        0x71 => .Q
+        0x696E => .In
+        0x7063 => .Pc
+        0x726578 => .Rex
+        0x726368 => .Rch
+        0x636170 => .Cap
+        0x72636170 => .Rcap
+        0x6963 => .Ic
+        0x726963 => .Ric
+        0x6C68 => .Lh
+        0x726C68 => .Rlh
+        0x7669 => .Vi
+        0x7662 => .Vb
+        0x766D696E => .Vmin
+        0x766D6178 => .Vmax
+        0x737677 => .Svw
+        0x737668 => .Svh
+        0x737669 => .Svi
+        0x737662 => .Svb
+        0x6C7677 => .Lvw
+        0x6C7668 => .Lvh
+        0x6C7669 => .Lvi
+        0x6C7662 => .Lvb
+        0x647677 => .Dvw
+        0x647668 => .Dvh
+        0x647669 => .Dvi
+        0x647662 => .Dvb
+        0x637177 => .Cqw
+        0x637168 => .Cqh
+        0x637169 => .Cqi
+        0x637162 => .Cqb
+        0x67726164 => .Grad
+        0x726164 => .Rad
+        0x7475726E => .Turn
+        0x687A => .Hz
+        0x6B687A => .Khz
+        0x647069 => .Dpi
+        0x6470636D => .Dpcm
+        0x64707078 => .Dppx
+        0x78 => .X
+        _ => .Bad
+    }
+}
+
+pub const UNIT_NAMES: [str; 58] = [
+    "", "%", "px", "cm", "mm", "q", "in", "pc", "pt", "em", "rem", "ex", "rex", "ch", "rch", "cap", "rcap", "ic", "ric", "lh", "rlh",
+    "vw", "vh", "vi", "vb", "vmin", "vmax", "svw", "svh", "svi", "svb", "svmin", "svmax", "lvw", "lvh", "lvi", "lvb", "lvmin", "lvmax",
+    "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax", "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax", "deg", "grad", "rad", "turn", "s", "ms", "hz"
+]
+
+priv fn unit_name(u: Unit) -> str {
+    match u {
+        .Khz => "khz"
+        .Dpi => "dpi"
+        .Dpcm => "dpcm"
+        .Dppx | .X => "dppx"
+        .Fr => "fr"
+        .Bad => ""
+        _ => {
+            for i in 0..UNIT_NAMES.len() { if unit_at(i) == u { return UNIT_NAMES[i].clone() } }
+            ""
+        }
+    }
+}
+
+priv fn unit_at(i: u64) -> Unit { if i == 0 { .None } else if i == 1 { .Pct } else { unit_of(UNIT_NAMES[i]) } }
+
+priv fn dimn(u: Unit) -> Dimn {
+    match u {
+        .None => .Number
+        .Pct => .Percent
+        .Deg | .Grad | .Rad | .Turn => .Angle
+        .S | .Ms => .Time
+        .Hz | .Khz => .Freq
+        .Dpi | .Dpcm | .Dppx | .X => .Res
+        .Fr => .Flex
+        .Bad => .Bad
+        _ => .Length
+    }
+}
+
+const MOST_CSS: u64 = 16_777_216
+
+/// Splits `text` into tokens. Every input gives tokens: there's no error, only `Bad*` kinds.
+/// Tokens take some twenty times the room of their text, so of a text beyond any real sheet only the beginning counts.
+pub fn tokenize(whole: str) -> Src {
+    let text = whole
+    if whole.len() > MOST_CSS {
+        let end = MOST_CSS
+        while !whole.is_char_boundary(end) { end -= 1 }
+        text = whole[..end]
+    }
+    let src = Src { text: base.own(text), toks: [] }
+    let toks: Vec<Tok> = Vec.with_capacity(text.len() / 3 + 8)
+    let b: [u8] = text
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        let at = i.to_u32()
+        if is_ws(c) {
+            while i < n && is_ws(b[i]) { i += 1 }
+            toks.push(Tok { kind: .Ws, from: at, to: i.to_u32(), ufrom: at })
+            continue
+        }
+        if is_name_start(c) || (c == '-' && !number_starts(b, i) && ident_starts(b, i)) || (c == '\\' && valid_escape(b, i)) {
+            if c == '-' && byte_at(b, i + 1) == '-' && byte_at(b, i + 2) == '>' {
+                i += 3
+                toks.push(Tok { kind: .Cdc, from: at, to: i.to_u32(), ufrom: at })
+                continue
+            }
+            i = ident_like(text, b, i, mut toks)
+            continue
+        }
+        if is_digit(c) || ((c == '.' || c == '+' || c == '-') && number_starts(b, i)) {
+            let num: f64 = 0.0
+            let int = false
+            i = read_number(text, b, i, mut num, mut int)
+            let signed = c == '+' || c == '-'
+            if byte_at(b, i) == '%' {
+                i += 1
+                toks.push(Tok { kind: .Pct, int, signed, unit: .Pct, from: at, to: i.to_u32(), ufrom: (i - 1).to_u32(), num })
+            } else if ident_starts(b, i) {
+                let from = i
+                let esc = false
+                i = skip_name(b, i, mut esc)
+                let unit = if esc { unit_of(unescape(text, from, i)) } else { unit_of(b[from..i]) }
+                toks.push(Tok { kind: .Dim, esc, int, signed, unit, from: at, to: i.to_u32(), ufrom: from.to_u32(), num })
+            } else {
+                toks.push(Tok { kind: .Num, int, signed, from: at, to: i.to_u32(), ufrom: at, num })
+            }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            i = string(b, i, mut toks)
+            continue
+        }
+        if c == '/' && byte_at(b, i + 1) == '*' {
+            i += 2
+            while i < n && !(b[i] == '*' && byte_at(b, i + 1) == '/') { i += 1 }
+            i = if i < n { i + 2 } else { n }
+            continue
+        }
+        if c == '#' {
+            if is_name(byte_at(b, i + 1)) || valid_escape(b, i + 1) {
+                let kind: TK = if ident_starts(b, i + 1) { .HashId } else { .Hash }
+                let esc = false
+                i = skip_name(b, i + 1, mut esc)
+                toks.push(Tok { kind, esc, from: at + 1, to: i.to_u32(), ufrom: at })
+                continue
+            }
+        }
+        if c == '@' && ident_starts(b, i + 1) {
+            let esc = false
+            i = skip_name(b, i + 1, mut esc)
+            toks.push(Tok { kind: .At, esc, from: at + 1, to: i.to_u32(), ufrom: at })
+            continue
+        }
+        if c == '<' && byte_at(b, i + 1) == '!' && byte_at(b, i + 2) == '-' && byte_at(b, i + 3) == '-' {
+            i += 4
+            toks.push(Tok { kind: .Cdo, from: at, to: i.to_u32(), ufrom: at })
+            continue
+        }
+        let kind: TK = match c {
+            ':' => .Colon
+            ';' => .Semi
+            ',' => .Comma
+            '[' => .LBrk
+            ']' => .RBrk
+            '(' => .LPar
+            ')' => .RPar
+            '{' => .LBrace
+            '}' => .RBrace
+            _ => .Delim
+        }
+        i += 1
+        toks.push(Tok { kind, ch: c, from: at, to: i.to_u32(), ufrom: at })
+    }
+    toks.push(Tok { kind: .Eof, from: n.to_u32(), to: n.to_u32(), ufrom: n.to_u32() })
+    src.toks = move toks
+    src
+}
+
+priv fn ident_like(text: str, b: [u8], i: u64, mut toks: Vec<Tok>) -> u64 {
+    let esc = false
+    let at = skip_name(b, i, mut esc)
+    if byte_at(b, at) != '(' {
+        toks.push(Tok { kind: .Ident, esc, from: i.to_u32(), to: at.to_u32(), ufrom: i.to_u32() })
+        return at
+    }
+    let is_url = if esc { eq_lower(unescape(text, i, at), "url") } else { eq_lower(b[i..at], "url") }
+    if is_url {
+        let j = at + 1
+        while j < b.len() && is_ws(b[j]) { j += 1 }
+        let c = byte_at(b, j)
+        if c != '"' && c != '\'' { return url(b, i, j, mut toks) }
+    }
+    toks.push(Tok { kind: .Func, esc, from: i.to_u32(), to: at.to_u32(), ufrom: i.to_u32() })
+    at + 1
+}
+
+/// An unquoted URL: `start` is the `u`, `i` the first byte after `(` and blanks.
+priv fn url(b: [u8], start: u64, i: u64, mut toks: Vec<Tok>) -> u64 {
+    let at = i
+    let esc = false
+    let bad = false
+    let end = i
+    while at < b.len() {
+        let c = b[at]
+        if c == ')' {
+            end = at
+            break
+        }
+        if is_ws(c) {
+            end = at
+            while at < b.len() && is_ws(b[at]) { at += 1 }
+            if at < b.len() && b[at] != ')' { bad = true }
+            break
+        }
+        if c == '"' || c == '\'' || c == '(' || c < 9 && c > 0 || c == 11 || (c > 13 && c < 32) || c == 127 {
+            bad = true
+            break
+        }
+        if c == '\\' {
+            if !valid_escape(b, at) {
+                bad = true
+                break
+            }
+            esc = true
+            at = skip_escape(b, at + 1)
+        } else {
+            if c == 0 { esc = true }
+            at += 1
+        }
+        end = at
+    }
+    if bad {
+        while at < b.len() && b[at] != ')' { at = if valid_escape(b, at) { skip_escape(b, at + 1) } else { at + 1 } }
+        if at < b.len() { at += 1 }
+        toks.push(Tok { kind: .BadUrl, from: start.to_u32(), to: at.to_u32(), ufrom: start.to_u32() })
+        return at
+    }
+    if at < b.len() { at += 1 }
+    toks.push(Tok { kind: .Url, esc, from: i.to_u32(), to: end.to_u32(), ufrom: start.to_u32() })
+    at
+}
+
+priv fn string(b: [u8], i: u64, mut toks: Vec<Tok>) -> u64 {
+    let q = b[i]
+    let at = i + 1
+    let esc = false
+    while at < b.len() {
+        let c = b[at]
+        if c == q {
+            toks.push(Tok { kind: .Str, esc, from: (i + 1).to_u32(), to: at.to_u32(), ufrom: i.to_u32() })
+            return at + 1
+        }
+        if is_nl(c) {
+            toks.push(Tok { kind: .BadStr, from: (i + 1).to_u32(), to: at.to_u32(), ufrom: i.to_u32() })
+            return at
+        }
+        if c == '\\' {
+            esc = true
+            at += 1
+            if at < b.len() {
+                if b[at] == '\r' && byte_at(b, at + 1) == '\n' { at += 2 }
+                else if is_nl(b[at]) { at += 1 }
+                else { at = skip_escape(b, at) }
+            }
+        } else {
+            if c == 0 { esc = true }
+            at += 1
+        }
+    }
+    toks.push(Tok { kind: .Str, esc, from: (i + 1).to_u32(), to: at.to_u32(), ufrom: i.to_u32() })
+    at
+}
+
+priv fn push_char(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) }
+    else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// `text[from..to]` with its escapes decoded.
+priv fn unescape(text: str, from: u64, to: u64) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let c = b[i]
+        if c == 0 {
+            push_char(mut out, 0xFFFD)
+            i += 1
+        } else if c != '\\' {
+            out.push_byte(c)
+            i += 1
+        } else {
+            let end = i + 1
+            if end >= to { break }
+            if is_nl(b[end]) {
+                end += 1
+                if b[end - 1] == '\r' && end < to && b[end] == '\n' { end += 1 }
+            } else {
+                end = skip_escape(b, i + 1)
+                if end > to { end = to }
+                if is_hex(b[i + 1]) {
+                    let v: u32 = 0
+                    let j = i + 1
+                    while j < end && is_hex(b[j]) {
+                        v = v * 16 + hex_val(b[j]).to_u32()
+                        j += 1
+                    }
+                    if v == 0 || v > 0x10FFFF || (v >= 0xD800 && v < 0xE000) { v = 0xFFFD }
+                    push_char(mut out, v)
+                } else { out.push_bytes(b[i + 1..end]) }
+            }
+            i = end
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_val(c: u8) -> u8 { if is_digit(c) { c - '0' } else { lower(c) - 'a' + 10 } }
+
+/// Whether `a` is `low` ignoring ASCII case; `low` is already lower case.
+priv fn eq_lower(a: [u8], low: [u8]) -> bool {
+    if a.len() != low.len() { return false }
+    for i in 0..a.len() { if lower(a[i]) != low[i] { return false } }
+    true
+}
+
+priv fn starts_lower(a: [u8], low: [u8]) -> bool { a.len() >= low.len() && eq_lower(a[0..low.len()], low) }
+
+priv fn to_lower(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(lower(s[i])) }
+    out.to_str() ?? ""
+}
+
+priv fn has_upper(s: [u8]) -> bool {
+    for i in 0..s.len() { if s[i] >= 'A' && s[i] <= 'Z' { return true } }
+    false
+}
+
+/// The name, string or URL of token `i`, decoded.
+pub fn tok_text(s: Src, i: u32) -> str {
+    let t = s.toks[i]
+    if t.esc && !(t.kind is .Dim) { return unescape(s.text, t.from.to_u64(), t.to.to_u64()) }
+    base.own(s.text[t.from..t.to])
+}
+
+/// Whether token `i` is named `low`, ignoring case.
+priv fn tok_is(s: Src, i: u32, low: str) -> bool {
+    let t = s.toks[i]
+    if t.esc { return eq_lower(unescape(s.text, t.from.to_u64(), t.to.to_u64()), low) }
+    let b: [u8] = s.text
+    eq_lower(b[t.from..t.to], low)
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_lower(b: [u8]) -> u32 {
+    let h: u32 = 2166136261
+    for i in 0..b.len() { h = (h ^ lower(b[i]).to_u32()) * 16777619 }
+    h ^ (h >> 15)
+}
+
+/// The keyword id of a name in any case, or 0.
+pub fn kw_find(b: [u8]) -> u16 {
+    if b.len() == 0 { return 0 }
+    let i = hash_lower(b).to_u64() & 8191
+    while KW_HASH[i] != 0 {
+        if eq_lower(b, KW_NAMES[KW_HASH[i]]) { return KW_HASH[i] }
+        i = (i + 1) & 8191
+    }
+    0
+}
+
+/// The property id of a name in any case, or 0. Aliases answer the property they stand for.
+pub fn prop_find(b: [u8]) -> u16 {
+    if b.len() == 0 { return 0 }
+    let i = hash_lower(b).to_u64() & 4095
+    while PROP_HASH[i] != 0 {
+        let e: view (str, u16) = PROP_LOOKUP[PROP_HASH[i]]
+        if eq_lower(b, e.0) { return e.1 }
+        i = (i + 1) & 4095
+    }
+    0
+}
+
+priv fn tok_kw(s: Src, i: u32) -> u16 {
+    let t = s.toks[i]
+    if t.esc { return kw_find(unescape(s.text, t.from.to_u64(), t.to.to_u64())) }
+    let b: [u8] = s.text
+    kw_find(b[t.from..t.to])
+}
+
+/// The index after the bracket, function or block that opens at `i`, or after the token itself.
+pub fn skip_one(s: Src, i: u32, end: u32) -> u32 {
+    if !(s.toks[i].kind is .Func | .LPar | .LBrk | .LBrace) { return i + 1 }
+    // Mismatched closers inside a block belong to it, so the kinds have to be tracked.
+    // Two bits per expected closer. Most blocks fit in a word; on
+    // deeper input restart with the unbounded stack.
+    let bits: u64 = 0
+    let at = i
+    while at < end {
+        let kind = s.toks[at].kind
+        if kind is .Func | .LPar | .LBrk | .LBrace {
+            if bits >> 62 != 0 { return skip_deep(s,i,end) }
+            let closer: u64 = if kind is .LBrk { 2 } else if kind is .LBrace { 3 } else { 1 }
+            bits = (bits << 2) | closer
+        } else if kind is .RPar | .RBrk | .RBrace {
+            let closer: u64 = if kind is .RBrk { 2 } else if kind is .RBrace { 3 } else { 1 }
+            if bits & 3 == closer {
+                bits >>= 2
+                if bits == 0 { return at + 1 }
+            }
+        }
+        at += 1
+    }
+    end
+}
+
+@cold
+priv fn skip_deep(s: Src, i: u32, end: u32) -> u32 {
+    let stack: Vec<u8> = []
+    let at = i
+    while at < end {
+        match s.toks[at].kind {
+            .Func | .LPar => stack.push(')')
+            .LBrk => stack.push(']')
+            .LBrace => stack.push('}')
+            .RPar | .RBrk | .RBrace => {
+                if stack[stack.len() - 1] == s.toks[at].ch {
+                    stack.truncate(stack.len() - 1)
+                    if stack.is_empty() { return at + 1 }
+                }
+            }
+            _ => {}
+        }
+        at += 1
+    }
+    end
+}
+
+/// The source of tokens `from..to`, without blanks at either end.
+priv fn span_text(s: Src, from: u32, to: u32) -> str {
+    let a = from
+    let z = to
+    while a < z && s.toks[a].kind is .Ws { a += 1 }
+    while z > a && s.toks[z - 1].kind is .Ws { z -= 1 }
+    if a >= z { return "" }
+    // Trailing comments aren't tokens, so cut back to the end of the last one.
+    let end = tok_end(s, z - 1)
+    base.own(s.text[s.toks[a].ufrom_start()..end])
+}
+
+/// Where a token starts in the source, with its delimiter.
+pub fn Tok.ufrom_start(t: Tok) -> u32 { if t.kind is .Dim | .Pct { t.from } else { t.ufrom } }
+
+priv fn tok_end(s: Src, i: u32) -> u32 {
+    let b: [u8] = s.text
+    let t = s.toks[i]
+    let n = s.text.len().to_u32()
+    match t.kind {
+        .Func => t.to + 1
+        .Str => if t.to < n { t.to + 1 } else { n }
+        .Url => {
+            let at = t.to
+            while at < n && b[at] != ')' { at += 1 }
+            if at < n { at + 1 } else { n }
+        }
+        _ => t.to
+    }
+}

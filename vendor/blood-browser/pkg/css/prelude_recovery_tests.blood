@@ -1,0 +1,17 @@
+namespace css
+
+test "a stray top-level delimiter invalidates the following selector but no later rules" {
+    let d = dom.Document.new()
+    let a = d.create_element("article")
+    d.append(d.root,a)
+    let e = Engine.new(Media {})
+    for bad in ["}",";",""] {
+        let sheet = "article{display:block}$bad article{display:flex}article{font-size:24px}"
+        e.set_sheets([parse_sheet(sheet,"")])
+        let s = e.style_all(mut d)
+        let box = s.pool[s.of_node[a.ix]]
+        assert s.texts[box.text].size == 24.0
+        if bad.is_empty() { assert box.display is .Flex && parse_rules(sheet).len() == 3 }
+        else { assert box.display is .Block && parse_rules(sheet).len() == 2 }
+    }
+}

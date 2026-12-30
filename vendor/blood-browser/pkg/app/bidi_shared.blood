@@ -1,0 +1,139 @@
+/// A browser started with Chrome's flags speaks WebDriver BiDi too, on `/session` of the port it opens for
+/// DevTools. A session of the WebDriver service has a browser to itself. Here there is one browser: whoever
+/// connects, over either protocol, finds the same tabs and user contexts, and may leave without ending it.
+///
+/// All BiDi clients share one `Driver`, made when the first comes and dropped when the last goes. What a client
+/// subscribed to is its own; its intercepts, collectors and preload scripts go with it.
+namespace app
+
+priv fn shared_driver(f: Front) -> Option<u64> { f.drivers.find_index({ d => d.shared }) }
+
+/// The session that has context `ctx` to itself.
+priv fn sole_driver(f: Front, ctx: str) -> Option<u64> { f.drivers.find_index({ d => !d.shared && d.contexts.contains(ctx) }) }
+
+/// The answer to `session.new`, or `None` while the pages that are there tell of their frames.
+priv fn join_shared(mut f: Front, i: u64, client: i64, caps: std.json.Value) -> Option<str> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { DriverError } {
+    let id = uuid()
+    if id == "" { fail wd_error("session not created", "Random source unavailable") }
+    let (made, proxy) = driver_match(f, caps, Driver { id: id.clone(), contexts: [], config: f.cfg.page.clone(), shared: true, socket: true })?
+    let insecure = made.config.insecure
+    let result = driver_answer(f, made, id, proxy, "")
+    if insecure { for ctx in 0..f.contexts.len() { browser_tls(mut f, ctx, true) } }
+    if shared_driver(f) is .Some(d) {
+        f.peers[i].driver = f.drivers[d].id.clone()
+        return .Some(result)
+    }
+    for ctx in f.contexts { if sole_driver(f, ctx.id).is_none() { made.contexts.push(ctx.id.clone()) } }
+    f.peers[i].driver = id
+    let d = f.drivers.len()
+    f.drivers.push(move made)
+    let tabs = net_targets(f, d, [])
+    if f.calls.len() + tabs.len() > MAX_CALLS { fail wd_error("session not created", "Command limit") }
+    let batch = f.sequence + 1
+    // A page that is busy or blocked doesn't keep the client waiting for long.
+    let deadline = std.perf.now_ns() + 3_000_000_000
+    for t in tabs {
+        if f.drivers[d].current == "" { f.drivers[d].current = f.targets[t].id.clone() }
+        driver_opened(mut f, d, t)
+        let s = control_session(mut f, t)
+        f.sequence += 1
+        let seq = f.sequence
+        f.calls.push(DriverCall { frames: true, opening: result.clone(), batch, peer: i, tag: f.peers[i].tag, target: t, seq, client, deadline, timeout: "unknown error" })
+        to_page(mut f, t.to_u64(), FRAME_CDP, s, "{\"id\":$seq,\"method\":\"Page.getFrameTree\",\"params\":{}}")
+    }
+    if tabs.is_empty() { .Some(result) } else { .None }
+}
+
+/// One of the pages has told, or didn't in time.
+priv fn page_adopted(mut f: Front, call: DriverCall) needs { std.sys.Poll, Sys } {
+    if f.peers[call.peer].tag == call.tag && !f.calls.any({ other => other.batch == call.batch }) {
+        driver_reply(mut f, call.peer, call.client, call.opening)
+    }
+}
+
+priv fn adopted_frames(mut f: Front, t: u64, tree: std.json.Value) needs { std.sys.Poll, Sys } {
+    let d = shared_driver(f) ?? return
+    let nodes = j_at(tree, "childFrames")
+    for n in 0..nodes.len() {
+        let .Some(child) = nodes.at_view(n) else { return }
+        let frame = j_at(child, "frame")
+        let id = j_str(frame, "id")
+        let known = f.drivers[d].frames.find_index({ x => x.t == t && x.id == id })
+        let committed_loader = j_str(child, "committedLoaderId")
+        if known is .Some(k) {
+            f.drivers[d].frames[k].url = j_str(frame, "url")
+            f.drivers[d].frames[k].committed_loader = committed_loader
+        } else if id != "" && f.drivers[d].frames.len() < 4096 {
+            f.drivers[d].frames.push(DriverFrame { t, id: id.clone(), parent: j_str(frame, "parentId"), url: j_str(frame, "url"), committed_loader })
+            if (try tree_item(f, d, t, id, 0, true)).ok() is .Some(info) { bidi_emit(mut f, t, "browsingContext.contextCreated", info) }
+        }
+        adopted_frames(mut f, t, child)
+    }
+}
+
+/// Certificate errors of the browser's own contexts are passed over from now on, or no longer.
+priv fn browser_tls(mut f: Front, ctx: u64, ignore: bool) needs { std.sys.Poll, Sys } {
+    let id = f.contexts[ctx].id.clone()
+    if sole_driver(f, id).is_some() { return }
+    f.contexts[ctx].browser_insecure = ignore
+    for t in 0..f.targets.len() {
+        if f.targets[t].live && (f.targets[t].fd >= 0 || f.targets[t].waiting) && f.targets[t].ctx == id {
+            control(mut f, t, "{\"op\":\"browserTls\",\"ignore\":$ignore}")
+        }
+    }
+}
+
+/// Client `i` is gone. The browser stays, without what only this client asked of it.
+priv fn leave_shared(mut f: Front, i: u64, d: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let by = f.peers[i].tag
+    let id = f.drivers[d].id.clone()
+    f.peers[i].driver = ""
+    f.peers[i].subscriptions = []
+    f.calls.retain { call => call.tag != by }
+    let last = !f.peers.any({ p => p.driver == id })
+    let tabs = net_targets(f, d, [])
+    let scripts: Vec<str> = []
+    for r in f.drivers[d].preloads { if r.by == by { scripts.push(r.id.clone()) } }
+    f.drivers[d].preloads.retain { r => r.by != by }
+    f.drivers[d].collectors.retain { r => r.by != by }
+    let rules = f.drivers[d].rules.len()
+    f.drivers[d].rules.retain { r => r.by != by }
+    if last {
+        // One layer after the other, so that nothing below shows again.
+        let ops: Vec<str> = []
+        for o in f.drivers[d].overrides { if !ops.contains(o.op) { ops.push(o.op.clone()) } }
+        f.drivers[d].overrides.clear()
+        f.drivers[d].headers.clear()
+        for t in tabs {
+            let session = control_session(mut f, t)
+            for op in ops { to_page(mut f, t.to_u64(), FRAME_DRIVER, session, "{\"id\":0,\"op\":${q(op)},\"params\":${no_override(op)}}") }
+            send_extra_headers(mut f, d, t)
+        }
+    }
+    for t in tabs {
+        let session = control_session(mut f, t)
+        for script in scripts { to_page(mut f, t.to_u64(), FRAME_DRIVER, session, "{\"id\":0,\"op\":\"script.removePreloadScript\",\"params\":{\"script\":${q(script)}}}") }
+        if rules != f.drivers[d].rules.len() { net_setup(mut f, d, t) }
+        if last { end_session(mut f, session, false) }
+    }
+    if last { let _ = try f.drivers.remove(d) }
+}
+
+/// The parameters with which an override ends.
+priv fn no_override(op: str) -> str {
+    match op {
+        "network.setCacheBehavior" => "{\"cacheBehavior\":\"default\"}"
+        "browsingContext.setViewport" => "{\"viewport\":null,\"devicePixelRatio\":null}"
+        "userAgentClientHints.setClientHintsOverride" => "{\"clientHints\":null}"
+        "emulation.setNetworkConditions" => "{\"networkConditions\":null}"
+        "emulation.setScreenOrientationOverride" => "{\"screenOrientation\":null}"
+        "emulation.setTouchOverride" => "{\"maxTouchPoints\":null}"
+        "emulation.setLocaleOverride" => "{\"locale\":null}"
+        "emulation.setTimezoneOverride" => "{\"timezone\":null}"
+        "emulation.setUserAgentOverride" => "{\"userAgent\":null}"
+        "emulation.setScriptingEnabled" => "{\"enabled\":null}"
+        "emulation.setScreenSettingsOverride" => "{\"screenArea\":null}"
+        "emulation.setGeolocationOverride" => "{\"coordinates\":null}"
+        _ => "{}"
+    }
+}

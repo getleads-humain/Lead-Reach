@@ -1,0 +1,31 @@
+/// The messages were taken from Chrome 151.
+namespace js
+
+test "what is wrong with a text that isn't JSON, in V8's words" {
+    let cases: Vec<(str, str)> = [
+        ("x", "Unexpected token 'x', \"x\" is not valid JSON")
+        ("", "Unexpected end of JSON input")
+        ("{\"a\":", "Unexpected end of JSON input")
+        ("nul", "Unexpected end of JSON input")
+        ("{\"a\":1,}", "Expected double-quoted property name in JSON at position 7 (line 1 column 8)")
+        ("[1,2", "Expected ',' or ']' after array element in JSON at position 4 (line 1 column 5)")
+        ("{a:1}", "Expected property name or '}' in JSON at position 1 (line 1 column 2)")
+        ("\"a", "Unterminated string in JSON at position 2 (line 1 column 3)")
+        ("1 2", "Unexpected non-whitespace character after JSON at position 2 (line 1 column 3)")
+        ("<!doctype html><p>", "Unexpected token '<', \"<!doctype html><p>\" is not valid JSON")
+        ("[1,]", "Unexpected token ']', \"[1,]\" is not valid JSON")
+        ("\"\\x\"", "Bad escaped character in JSON at position 2 (line 1 column 3)")
+        ("01", "Unexpected number in JSON at position 1 (line 1 column 2)")
+        ("-", "No number after minus sign in JSON at position 1 (line 1 column 2)")
+        ("{\"a\" 1}", "Expected ':' after property name in JSON at position 5 (line 1 column 6)")
+        ("{\"a\":1 \"b\":2}", "Expected ',' or '}' after property value in JSON at position 7 (line 1 column 8)")
+        ("undefined", "\"undefined\" is not valid JSON")
+        ("[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,x,20,21,22,23,24,25,26,27,28,29]", "Unexpected token 'x', ...\",16,17,18,x,20,21,22\"... is not valid JSON")
+        ("\"a\nb\"", "Bad control character in string literal in JSON at position 2 (line 1 column 3)")
+    ]
+    for c in cases {
+        let got = json_message(std.bytes.of_str(c.0))
+        if got != c.1 { let _ = dbg(got.clone()) }
+        assert got == c.1
+    }
+}

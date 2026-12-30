@@ -1,0 +1,30 @@
+/// Parse the installation document without ever executing it.
+namespace web
+
+pub fn manifest_link(text:str,url:str) -> Option<str> {
+    let d = html.parse_text(text,html.Options {})
+    let n = d.root
+    let base_url = base.own(url)
+    let link = ""
+    let seen_base = false
+    while n != base.NO_NODE {
+        if d.nodes[n.ix].name == base.atom.BASE && !seen_base && d.attr(n,base.atom.HREF).is_some() {
+            if (try std.url.resolve(url,attr_or_empty(d,n,base.atom.HREF))) is .Ok(u) { base_url = u.text.clone() }
+            seen_base = true
+        }
+        if d.nodes[n.ix].name == base.atom.LINK && link == "" {
+            for rel in split_tokens(attr_or_empty(d,n,base.atom.REL)) {
+                if std.text.eq_ignore_ascii_case(rel,"manifest") { link = base.own(attr_or_empty(d,n,base.atom.HREF)) }
+            }
+        }
+        n = d.next_in(n,d.root)
+    }
+    if link == "" { return .None }
+    let u = std.url.resolve(base_url,link) ?? return .None
+    .Some(u.text.clone())
+}
+
+test "manifest link resolves against the document base without running scripts" {
+    let text = "<base href='/demo/'><link rel='other MANIFEST' href='a.json'><script>throw 1</script>"
+    assert manifest_link(text,"https://a.test/p/") == .Some("https://a.test/demo/a.json")
+}

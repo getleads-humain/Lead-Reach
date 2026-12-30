@@ -1,0 +1,114 @@
+/// `Page.startScreencast`: pictures of the viewport while it changes, for videos and live views.
+namespace app
+
+priv struct Cast {
+    session: u32
+    jpeg: bool
+    quality: u32
+    /// Pictures are scaled down to fit, 0 for any size.
+    width: f64 = 0.0
+    height: f64 = 0.0
+    /// Take every so many pictures.
+    every: u64 = 1
+    /// Pictures the client hasn't acknowledged, and how many it takes before.
+    waiting: u64 = 0
+    most: u64 = 2
+    sent: u64 = 0
+    seen: u64 = 0
+    /// What the last one showed, and when it was taken.
+    marks: u64 = 0
+    hash: u64 = 0
+    at: u64 = 0
+}
+
+/// Pictures are at least this far apart. Slower than a screen, and enough for any video.
+priv const CAST_GAP: u64 = 33_000_000
+/// Drawing on a canvas leaves no trace in the document, so look again this often.
+priv const CAST_LOOK: u64 = 250_000_000
+
+priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -> str fails { CdpError } {
+    match method {
+        "Page.startScreencast" => {
+            let format = j_str(v, "format")
+            if !(format is "" | "png" | "jpeg") { fail cdp_params("Invalid screencast format: $format") }
+            c.casts.retain { x => x.session != session }
+            if c.casts.len() >= 16 { fail cdp_fail("Too many screencasts") }
+            c.casts.push(Cast {
+                session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
+                width: j_num(v, "maxWidth", 0.0), height: j_num(v, "maxHeight", 0.0)
+                every: std.f64.max(1.0, j_num(v, "everyNthFrame", 1.0)).to_u64(), most: std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64()
+            })
+        }
+        "Page.stopScreencast" => c.casts.retain { x => x.session != session }
+        _ => for x in mut c.casts { if x.session == session && x.waiting > 0 { x.waiting -= 1 } }
+    }
+    "{}"
+}
+
+/// A number that changes when a document's content, styles or scroll position do.
+priv fn page_marks(mut p: web.Page) -> u64 {
+    let back = p.host.at
+    let h = std.bytes.Bytes.new()
+    for d in 0u32..p.host.documents() {
+        p.host.enter(d)
+        if p.host.view.retired { continue }
+        h.push_u64_le(p.host.doc.version)
+        h.push_u32_le(p.host.view.style_pass.to_u32())
+        h.push_u32_le(p.host.view.scroll.x.to_bits())
+        h.push_u32_le(p.host.view.scroll.y.to_bits())
+        h.push_u32_le(p.host.view.size.w.to_bits())
+        h.push_u32_le(p.host.view.size.h.to_bits())
+        h.push_u32_le(p.host.view.images.len().to_u32())
+        if !p.host.cssom.anims.is_empty() { h.push_u64_le(std.perf.now_ns()) }
+    }
+    p.host.enter(back)
+    std.bytes.load_u64_le(std.hash.blake3(h), 0)
+}
+
+/// Take the pictures that are due. Returns when to look again, `std.u64.MAX` when nobody watches.
+priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } {
+    if c.casts.is_empty() { return std.u64.MAX }
+    let now = std.perf.now_ns()
+    if !c.frames[0].seen.commit { return now + CAST_GAP }
+    let marks = page_marks(mut p)
+    for i in 0..c.casts.len() {
+        let x: view Cast = c.casts[i]
+        if x.waiting >= x.most || now < x.at + CAST_GAP { continue }
+        if x.sent > 0 && x.marks == marks && now < x.at + CAST_LOOK { continue }
+        cast_one(mut c, mut p, i, marks)
+    }
+    now + CAST_GAP
+}
+
+priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks } {
+    // A turn may have changed the DOM without reading geometry. The
+    // renderer consumes an existing layout; don't paint the last one and
+    // then mark the new version as seen.
+    p.host.enter(p.top)
+    p.host.ensure_layout()
+    let (size, zoom) = p.host.shown_size()
+    let was = p.host.o.scale
+    let fit = zoom.to_f64()
+    if c.casts[i].width > 0.0 { fit = std.f64.min(fit, c.casts[i].width / (size.w * was).to_f64()) }
+    if c.casts[i].height > 0.0 { fit = std.f64.min(fit, c.casts[i].height / (size.h * was).to_f64()) }
+    p.host.o.scale = was * fit.to_f32()
+    let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: size.w, h: size.h }
+    let shot = try screenshot(mut p, clip, false)
+    p.host.o.scale = was
+    c.casts[i].at = std.perf.now_ns()
+    c.casts[i].marks = marks
+    let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => return }
+    let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
+    if c.casts[i].sent > 0 && hash == c.casts[i].hash { return }
+    c.casts[i].hash = hash
+    c.casts[i].seen += 1
+    if (c.casts[i].seen - 1) % c.casts[i].every != 0 { return }
+    let img = image.Image { w, h, pixels: move px }
+    let bytes = try { if c.casts[i].jpeg { image.jpeg_encode(img, c.casts[i].quality)? } else { image.png_encode(img)? } } catch { _ => return }
+    c.casts[i].sent += 1
+    c.casts[i].waiting += 1
+    let session = c.casts[i].session
+    let at = p.host.io.now_ms() / 1000.0
+    let meta = "{\"offsetTop\":0,\"pageScaleFactor\":1,\"deviceWidth\":${num(size.w.to_f64())},\"deviceHeight\":${num(size.h.to_f64())},\"scrollOffsetX\":${num(clip.x.to_f64())},\"scrollOffsetY\":${num(clip.y.to_f64())},\"timestamp\":${num(at)}}"
+    c.emit_to(session, "Page.screencastFrame", "{\"data\":\"${std.enc.base64_str(bytes, .Standard)}\",\"metadata\":$meta,\"sessionId\":${c.casts[i].sent}}")
+}

@@ -1,0 +1,247 @@
+/// One-pass bitset plan for simple child and descendant XPath expressions.
+/// dom_xpath_parse validates syntax and supplies the general fallback.
+namespace web
+
+priv struct SimplePath {
+    absolute: bool = false
+    steps: Vec<PathStep> = []
+    deep: u64 = 0
+}
+
+priv struct PathStep {
+    name: str
+    tests: Vec<PathTest> = []
+}
+
+priv struct PathTest {
+    attr: str
+    terms: Vec<PathTerm> = []
+}
+
+@derive(Copy)
+priv enum PathOp { Equal, Starts, Contains }
+
+priv struct PathTerm {
+    op: PathOp
+    name: bool
+    value: str
+}
+
+priv struct PathParser { src: str, i: u64 = 0 }
+@derive(Copy)
+priv struct InvalidPath {}
+
+priv fn PathParser.skip(mut p: PathParser) {
+    while p.i < p.src.len() {
+        let c = p.src.byte(p.i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { break }
+        p.i += 1
+    }
+}
+
+priv fn PathParser.take(mut p: PathParser, token: str) -> bool {
+    p.skip()
+    let tail: view str = p.src[p.i..]
+    if !tail.starts_with(token) { return false }
+    p.i += token.len()
+    true
+}
+
+priv fn PathParser.need(mut p: PathParser, token: str) fails { InvalidPath } {
+    if !p.take(token) { fail InvalidPath {} }
+}
+
+priv fn PathParser.name(mut p: PathParser) -> str fails { InvalidPath } {
+    if p.take("*") { return "*" }
+    let start = p.i
+    while p.i < p.src.len() {
+        let c = p.src.byte(p.i)
+        if !alpha(c) && c != '_' && !(p.i > start && ((c >= '0' && c <= '9') || c == '-' || c == '.')) { break }
+        p.i += 1
+    }
+    if p.i == start { fail InvalidPath {} }
+    base.own(p.src[start..p.i])
+}
+
+priv fn PathParser.literal(mut p: PathParser) -> str fails { InvalidPath } {
+    p.skip()
+    if p.i >= p.src.len() { fail InvalidPath {} }
+    let q = p.src.byte(p.i)
+    if q != '\'' && q != '"' { fail InvalidPath {} }
+    p.i += 1
+    let start = p.i
+    while p.i < p.src.len() && p.src.byte(p.i) != q { p.i += 1 }
+    if p.i == p.src.len() { fail InvalidPath {} }
+    p.i += 1
+    base.own(p.src[start..p.i - 1])
+}
+
+priv fn PathParser.op(mut p: PathParser) -> PathOp {
+    if p.take("starts-with") { return .Starts }
+    if p.take("contains") { return .Contains }
+    .Equal
+}
+
+priv fn PathParser.term(mut p: PathParser, op: PathOp, by_name: bool) -> PathTerm fails { InvalidPath } {
+    if op is .Equal { p.need("=")? } else { p.need(",")? }
+    let value = p.literal()?
+    if !(op is .Equal) { p.need(")")? }
+    PathTerm { op, name: by_name, value: move value }
+}
+
+/// Attribute tests: existence, comparisons, string functions, and a
+/// disjunction over the name or value of one attribute, including @*.
+priv fn PathParser.predicate(mut p: PathParser) -> PathTest fails { InvalidPath } {
+    let op = p.op()
+    if !(op is .Equal) { p.need("(")? }
+    p.need("@")?
+    let rule = PathTest { attr: p.name()? }
+    // Case folding and string conversion of a node set depend on context.
+    if rule.attr != lower(rule.attr) || (!(op is .Equal) && rule.attr == "*") { fail InvalidPath {} }
+    if op is .Equal && p.take("[") {
+        loop {
+            let f = p.op()
+            if !(f is .Equal) { p.need("(")? }
+            let by_name = p.take("name")
+            if by_name { p.need("(")?; p.need(")")? } else { p.need(".")? }
+            rule.terms.push(p.term(f, by_name)?)
+            if !p.take("or") { break }
+        }
+        p.need("]")?
+    } else if op is .Equal && p.take("]") {
+        return rule
+    } else {
+        rule.terms.push(p.term(op, false)?)
+    }
+    p.need("]")?
+    rule
+}
+
+priv fn parse_path(source: str) -> SimplePath fails { InvalidPath } {
+    if source.len() > 16384 { fail InvalidPath {} }
+    let p = PathParser { src: base.own(source) }
+    let path = SimplePath {}
+    let relative = p.take(".")
+    let deep = p.take("//")
+    let slash = deep || p.take("/")
+    path.absolute = !relative && slash
+    p.skip()
+    if !deep && (relative != slash) && p.i == p.src.len() { return path }
+    if relative && !slash { fail InvalidPath {} }
+    loop {
+        if path.steps.len() >= 63 { fail InvalidPath {} }
+        if p.take("descendant::") { deep = true } else { let _ = p.take("child::") }
+        if deep { path.deep |= 1u64 << path.steps.len() }
+        let step = PathStep { name: p.name()? }
+        if p.take("(") {
+            if step.name != "text" && step.name != "comment" && step.name != "node" { fail InvalidPath {} }
+            p.need(")")?
+            step.name.push("()")
+        }
+        while p.take("[") { step.tests.push(p.predicate()?) }
+        path.steps.push(move step)
+        if p.i == p.src.len() { break }
+        deep = p.take("//")
+        if !deep { p.need("/")? }
+    }
+    path
+}
+
+/// Charge both the traversal and repeated predicate scans. In particular a
+/// short disjunction can otherwise rescan one huge attribute many times
+/// without reaching another JS safepoint.
+@derive(Copy)
+priv struct PathLimit {}
+@derive(Copy)
+priv struct PathBudget { left: u64 = 268435456, deadline: u64 }
+
+priv fn path_spend(mut b: PathBudget, amount: u64) fails { PathLimit } {
+    if amount > b.left { fail PathLimit {} }
+    let old = b.left
+    b.left -= amount
+    if old >> 16 != b.left >> 16 && b.deadline != 0 && std.perf.now_ns() >= b.deadline { fail PathLimit {} }
+}
+
+priv fn path_term(mut b: PathBudget, t: PathTerm, v: str) -> bool fails { PathLimit } {
+    path_spend(mut b, v.len() + 1)?
+    match t.op {
+        .Starts => v.starts_with(t.value)
+        .Contains => v.contains(t.value)
+        .Equal => v == t.value
+    }
+}
+
+priv fn path_attr(mut b: PathBudget, d: dom.Document, attrs: [dom.Attr], rule: PathTest) -> bool fails { PathLimit } {
+    path_spend(mut b, attrs.len() + 1)?
+    for a in attrs {
+        let name = d.atoms.text(a.name)
+        if rule.attr != "*" && (a.ns != .None || name != rule.attr) { continue }
+        if rule.terms.is_empty() { return true }
+        for t in rule.terms {
+            if !t.name {
+                if path_term(mut b, t, a.value)? { return true }
+            } else if a.prefix == base.NO_ATOM {
+                if path_term(mut b, t, name)? { return true }
+            } else if path_term(mut b, t, qualified(d, a.prefix, a.name))? { return true }
+        }
+    }
+    false
+}
+
+priv fn path_matches(mut b: PathBudget, d: dom.Document, id: base.NodeId, step: PathStep) -> bool fails { PathLimit } {
+    let n: view dom.Node = d.nodes[id.ix]
+    if step.name == "text()" {
+        if !(n.kind is .Text | .CData) { return false }
+    } else if step.name == "comment()" {
+        if !(n.kind is .Comment) { return false }
+    } else if step.name != "node()" {
+        if !(n.kind is .Element) { return false }
+        if step.name != "*" {
+            if is_html_in_html(d, id) {
+                if !std.text.eq_ignore_ascii_case(d.atoms.text(n.name), step.name) { return false }
+            } else if !(n.ns is .None) || d.atoms.text(n.name) != step.name { return false }
+        }
+    } else if n.kind is .Doctype { return false }
+    for rule in step.tests {
+        if !path_attr(mut b, d, n.attrs, rule)? { return false }
+    }
+    true
+}
+
+/// One document-order pass. A set bit means the corresponding step can
+/// match here. Descendant steps remain candidates for each level below;
+/// a node reached via several ancestors still appears just once.
+priv fn path_result(d: dom.Document, path: SimplePath, context: base.NodeId, kind: u16, deadline: u64) -> XPathResult fails { PathLimit } {
+    let budget = PathBudget { deadline }
+    let r = XPathResult { version: d.version, kind: if kind == 0 { 4 } else { kind } }
+    let root = if path.absolute { d.root_of(context) } else { context }
+    let end = 1u64 << path.steps.len()
+    if end == 1 { r.nodes.push(root) }
+    let n = if end == 1 { base.NO_NODE } else { d.nodes[root.ix].first }
+    let stack: Vec<u64> = [1]
+    while n.is_some() {
+        path_spend(mut budget, path.steps.len())?
+        let candidates = stack[stack.len() - 1]
+        let below = candidates & path.deep
+        for i in 0..path.steps.len() {
+            let bit = 1u64 << i
+            if candidates & bit != 0 && path_matches(mut budget, d, n, path.steps[i])? { below |= bit << 1 }
+        }
+        if below & end != 0 {
+            r.nodes.push(n)
+            if kind >= 8 { break }
+        }
+        if below & (end - 1) != 0 && d.nodes[n.ix].first.is_some() {
+            stack.push(below)
+            n = d.nodes[n.ix].first
+        } else {
+            while n != root && d.nodes[n.ix].next.is_none() {
+                stack.truncate(stack.len() - 1)
+                n = d.nodes[n.ix].parent
+            }
+            if n == root { break }
+            n = d.nodes[n.ix].next
+        }
+    }
+    r
+}

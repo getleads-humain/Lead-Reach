@@ -1,0 +1,61 @@
+namespace js
+
+test "generator sends values through catch and finally" {
+    verify_script("function* g(a){try{yield a;return 3}catch(e){yield e}finally{yield 7}} let x=g(2); x.next().value+x.throw(4).value+x.return(8).value+x.next().value", "21")?
+    verify_script("function* g(){return (yield 1)+(yield 2)} let i=g();i.next(100);i.next(4);i.next(5).value", "9")?
+    verify_script("let i=(function*(){try{yield 42}finally{yield 2}})(); i.next(); i.throw(5); try{i.next()}catch(e){e}", "5")?
+}
+
+test "yield delegation and generator state" {
+    verify_script("function* h(){yield 1;return 10} function* g(){yield* [2,3]; yield yield* h()} [...g()].join(',')", "2,3,1,10")?
+    verify_script("function* g(){try{yield* [1]}finally{yield 42}} let i=g();i.next();i.return(5).value+i.next().value", "47")?
+    verify_script("let x=0;function* g(a=++x){x++}let i=g();i.return();x", "1")?
+    verify_script("let g=(function*(){yield g.next()})();try{g.next()}catch(e){e.name}", "TypeError")?
+    verify_script("let G=(function*(){}).constructor;new G('x','yield x')(6).next().value", "6")?
+}
+
+test "return during binding closes iterators, pending throws take precedence" {
+    verify_script("let o={[Symbol.iterator](){return this},next(){return {}},return(){throw 'close'}};function* g(){let [x=yield 0]=o}let i=g();i.next();try{i.return()}catch(e){e}", "close")?
+    verify_script("let o={[Symbol.iterator](){return this},next(){return {}},return(){throw 'close'}};function* g(){let [x=yield 0]=o}let i=g();i.next();try{i.throw('sent')}catch(e){e}", "sent")?
+    verify_script("let out=0;function* inner(){try{yield 2}finally{out++}}function* g(){for(let v of inner())yield v}let i=g();i.next();i.return();out", "1")?
+}
+
+test "paused storage follows the live prefix, not unrelated argument windows" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let args = "0"
+    for _ in 0..300 { args.push(",0") }
+    let src = "function* f(){yield 1;return ((...a)=>a.length)($args)}let g=f();g.next();g"
+    let g = rt.eval_script(src, "wide.js")?
+    assert rt.list_cap(rt.hidden(g, G_DATA).ix()) < 16
+    rt.collect()
+    assert rt.eval_script("g.next().value", "resume.js")? == Value.int(301)
+}
+
+test "dynamic functions parse before prototype lookup and have no implicit anonymous binding" {
+    verify_script("let anonymous=42; let f=Function('return [anonymous,(function g(){return g.name})()]'); f.name+':'+f()", "anonymous:42,g")?
+    verify_script("let seen=false; let t=new Proxy(function(){},{get(){seen=true}}); try{Reflect.construct(Function,['bad+'],t)}catch(e){e.name+':'+seen}", "SyntaxError:false")?
+    verify_script("try{Function('/*','*/) {')}catch(e){e.name}", "SyntaxError")?
+    verify_script("let F=(function*(){}).constructor; F('yield typeof anonymous')().next().value", "undefined")?
+}
+
+test "dynamic functions retire syntax and preserve web parser policy per constructor" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.host.o.scripts = true
+    assert rt.eval_script("Function('if(false) f() = 1; return 42')()", "generated")? == Value.int(42)
+    assert rt.units[1].tree.nodes.is_empty()
+    assert rt.eval_script("""
+        let seen=false;
+        let target=new Proxy(function(){},{get(){seen=true}});
+        [function*(){},async function(){},async function*(){}].every(f=>{
+            try { Reflect.construct(f.constructor,['if(false) f() = 1'],target); return false }
+            catch(e) { return e instanceof SyntaxError && !seen }
+        })
+        """, "early")? == TRUE
+}
+
+test "dynamic functions can be called after shedding uncompiled bodies" {
+    runs_late("let anonymous=40; const f=Function('x','return ()=>anonymous+x'); const g=(function*(){}).constructor('yield anonymous');",
+        "f(2)()+':'+g().next().value+':'+f.name", "42:40:anonymous")?
+}

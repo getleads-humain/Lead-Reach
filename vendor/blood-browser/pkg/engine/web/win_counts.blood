@@ -1,0 +1,35 @@
+/// `performance.eventCounts` and `interactionCount`: input that reached the page, whether or not somebody listened.
+namespace web
+
+/// In Chrome's order, which `keys()` shows.
+priv const COUNTED_EVENTS: [str; 36] = ["pointerdown", "touchend", "input", "keydown", "mouseleave", "mouseenter", "drop", "beforeinput", "pointerenter", "dragend"
+    "pointercancel", "compositionupdate", "mousedown", "dragleave", "dragover", "mouseup", "pointerover", "lostpointercapture", "mouseover", "gotpointercapture"
+    "dblclick", "keyup", "keypress", "pointerup", "compositionstart", "auxclick", "dragstart", "touchstart", "compositionend", "pointerout"
+    "dragenter", "touchcancel", "click", "contextmenu", "mouseout", "pointerleave"]
+priv fn counted_event(name: str) -> Option<u64> {
+    for i in 0..COUNTED_EVENTS.len() { if COUNTED_EVENTS[i] == name { return .Some(i) } }
+    .None
+}
+/// Called for trusted events of the UIEvent classes only.
+priv fn count_event(mut rt: js.Runtime, name: str) {
+    let i = counted_event(name) ?? return
+    if rt.host.platform.realm.event_counts.is_empty() { rt.host.platform.realm.event_counts = Vec.filled(COUNTED_EVENTS.len(), 0) }
+    rt.host.platform.realm.event_counts[i] = rt.host.platform.realm.event_counts[i].saturating_add(1)
+}
+priv fn event_count(rt: js.Runtime, i: u64) -> u64 {
+    if i < rt.host.platform.realm.event_counts.len() { rt.host.platform.realm.event_counts[i].to_u64() } else { 0 }
+}
+pub fn Performance_event_counts(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_EVENT_COUNTS) }
+/// Taps and key presses.
+pub fn Performance_interaction_count(rt: js.Runtime) -> u64 {
+    let n: u64 = 0
+    for name in ["click", "keydown"] { if counted_event(name) is .Some(i) { n += event_count(rt, i) } }
+    n
+}
+pub fn EventCounts_size() -> u32 { COUNTED_EVENTS.len().to_u32() }
+pub fn EventCounts_has(name: str) -> bool { counted_event(name).is_some() }
+pub fn EventCounts_get(rt: js.Runtime, name: str) -> js.Value { if counted_event(name) is .Some(i) { js.Value.uint(event_count(rt, i)) } else { js.UNDEFINED } }
+pub fn EventCounts_pair_at(rt: js.Runtime, this: Ref, i: u32) -> Option<(str, u64)> {
+    let _ = this
+    if i.to_u64() >= COUNTED_EVENTS.len() { .None } else { .Some((base.own(COUNTED_EVENTS[i]), event_count(rt, i.to_u64()))) }
+}

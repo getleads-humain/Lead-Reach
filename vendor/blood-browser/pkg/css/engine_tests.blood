@@ -1,0 +1,405 @@
+namespace css
+
+test "UA, author, inline, importance, inheritance and flex blockification" {
+    let d = dom.Document.new()
+    let root = d.root
+    let html = d.create_element("html")
+    d.append(root, html)
+    let body = d.create_element("body")
+    d.append(html, body)
+    let a = d.create_element("span")
+    d.append(body, a)
+    d.set_attr(a, base.atom.STYLE, "color:blue; width:50%; flex:2; border: 2px solid")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("body { display:flex; font-size:20px } body > span { color:red!important; padding: 1em }", "")])
+    let st = e.style_all(mut d)
+    let b = st.pool[st.of_node[body.ix]]
+    assert b.margin[0] == LenAuto.Len(Len.Px(8.0))
+    assert b.display is .Flex
+    let child = st.pool[st.of_node[a.ix]]
+    assert child.display is .Block
+    assert st.texts[child.text].size == 20.0
+    assert child.width == Dim.Len(Len.Pct(50.0))
+    assert child.flex_grow == 2.0
+    assert child.border[0].width == 2.0
+    assert child.padding[1] == Len.Px(20.0)
+    assert st.texts[child.text].color == base.Color { r:255, g:0, b:0, a:255 }
+}
+
+test "logical rollback, substitution, fallback cycles and nonlinear lengths" {
+    let d = dom.Document.new()
+    let root = d.root
+    let a = d.create_element("div")
+    d.append(root, a)
+    d.set_attr(a, base.atom.ID, "test")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @layer low, high;
+    @layer low { div { color: red; background: green !important } }
+    @layer high { #test { color: revert-layer; background: blue !important } }
+    div { direction:rtl; --pad:2em; --a:var(--b); --b:var(--a);
+        margin-inline-start:var(--a, 11px); padding:var(--pad) 1px;
+        height:min(50%, calc(4em + 10%)); width:calc(10vw + env(safe-area-inset-left)); }
+    div::before { content:attr(id) }
+    """, "")])
+    let st = e.style_all(mut d)
+    assert computed_text(st, a, .None, "color") == "rgb(255, 0, 0)"
+    assert computed_text(st, a, .None, "background-color") == "rgb(0, 128, 0)"
+    assert computed_text(st, a, .None, "margin-right") == "11px"
+    assert computed_text(st, a, .None, "padding") == "32px 1px"
+    assert computed_text(st, a, .None, "width") == "128px"
+    assert computed_text(st, a, .Before, "content") == "\"test\""
+    let b = st.pool[st.of_node[a.ix]]
+    assert b.height is .Len(l) && st.resolve(l, 200.0) == 84.0
+}
+
+test "share equivalent siblings, invalidate changed subtree and drop detached styles" {
+    let d = dom.Document.new()
+    let root = d.root
+    let a = d.create_element("div")
+    d.append(root, a)
+    let b = d.create_element("p")
+    let c = d.create_element("p")
+    d.append(a, b)
+    d.append(a, c)
+    d.log_mutations = true
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("div > .x { color: teal }", "")])
+    let st = e.style_all(mut d)
+    let old = st.of_node[b.ix]
+    assert old == st.of_node[c.ix]
+    d.set_attr(c, base.atom.CLASS, "x")
+    e.restyle(mut d, mut st)
+    assert st.of_node[b.ix] == old && st.of_node[c.ix] != old
+    assert computed_text(st, c, .None, "color") == "rgb(0, 128, 128)"
+    d.remove(c)
+    e.restyle(mut d, mut st)
+    assert st.of_node[c.ix] == NO_STYLE
+}
+
+test "anonymous viewport, inherited custom-property scope and text features" {
+    let d = dom.Document.new()
+    let a = d.create_element("html")
+    let b = d.create_element("p")
+    let c = d.create_element("span")
+    d.append(d.root, a)
+    d.append(a, b)
+    d.append(b, c)
+    d.set_attr(a, base.atom.LANG, "fr")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    html { background:blue; --space: 7px; }
+    p { font-feature-settings: "smcp" on, "liga" 0; font-stretch:condensed }
+    span { display:inline flex; align-items:safe center; padding:var(--space); }
+    """, "")])
+    let st = e.style_all(mut d)
+    assert st.pool[0].background == base.TRANSPARENT
+    assert st.pool[st.of_node[a.ix]].background.b == 255
+    let box = st.pool[st.of_node[c.ix]]
+    let t = st.texts[box.text]
+    assert box.display is .InlineFlex && box.align_items is .Center
+    assert t.lang == "fr" && t.features.len() == 2 && t.stretch == 75.0
+    assert computed_text(st, c, .None, "--space") == "7px"
+    assert box.padding[2] == Len.Px(7.0)
+}
+
+test "normal and important origin reversal with inline and user sheets" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    d.set_attr(a, base.atom.STYLE, "color:blue!important; padding:2px; margin:revert")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("#x,div{margin:8px; border:solid 3px; padding:9px}", "")])
+    e.set_user_sheets([parse_sheet("div{color:teal!important; margin:7px; padding:4px}", "")])
+    let st = e.style_all(mut d)
+    assert computed_text(st, a, .None, "margin") == "7px"
+    assert computed_text(st, a, .None, "color") == "rgb(0, 128, 128)"
+    assert computed_text(st, a, .None, "border-top-width") == "3px"
+    assert computed_text(st, a, .None, "padding") == "2px"
+    e.set_sheets([])
+    e.restyle(mut d, mut st)
+    assert computed_text(st, a, .None, "margin") == "7px"
+    assert computed_text(st, a, .None, "border-top-width") == "0px"
+}
+
+test "dense property index retains all physical winners" {
+    let fields = Fields {}
+    assert N_LONG <= fields.bits.len() * 64
+    for p in 1..N_LONG { write_field(mut fields, p, Val.Num(p.to_f64())) }
+    for p in 1..N_LONG { assert read_field(fields, p) is .Some(Val.Num(x)) && x == p.to_f64() }
+}
+
+test "content keeps what is to be said instead of what is shown, behind the slash" {
+    let d = dom.Document.new()
+    let a = d.create_element("p")
+    d.append(d.root, a)
+    d.set_attr(a, base.atom.TITLE, "q")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("p::before{content:'v' / 'say ' attr(title)}", "")])
+    let st = e.style_all(mut d)
+    let c: [Content] = st.pool[style_id(st, a, .Before)].content
+    assert c.len() == 4 && c[0] == .Str("v") && c[1] is .Alt && c[2] == .Str("say ") && c[3] == .Str("q")
+}
+
+test "content box feedback, style queries and per-container relative units" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("span")
+    d.append(d.root, a)
+    d.append(a,b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    div { container: card / inline-size; --dense: yes; font-size: 20px }
+    @container card (inline-size >= 15em) { span { padding: 10cqw } }
+    @container style(--dense: yes) { span { color: red } }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert st.containers.len() == 1
+    assert computed_text(st,b,.None,"padding") == "0px"
+    assert computed_text(st,b,.None,"color") == "rgb(255, 0, 0)"
+    let sizes: Map<u32,base.Size> = Map.new()
+    sizes.insert(a.ix, base.Size { w: 360.0, h: 40.0 })
+    assert e.feedback(sizes.clone())
+    e.restyle(mut d, mut st)
+    assert computed_text(st,b,.None,"padding") == "36px"
+    assert !e.feedback(move sizes)
+}
+
+test "script registrations outlive sheet replacement and inherit computed lengths" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("span")
+    d.append(d.root,a)
+    d.append(a,b)
+    let e = Engine.new(Media {})
+    assert e.register_property("--x","<length>",true,.Some("1em")) == RegisterResult.BadSyntax
+    assert e.register_property("--x","<length>",true,.Some("1px")) == RegisterResult.Applied
+    assert e.register_property("--x","*",false,.None) == RegisterResult.Duplicate
+    assert e.register_property("--no","<number>",false,.None) == RegisterResult.Applied
+    e.set_sheets([parse_sheet("div{font-size:10px;--x:2em}span{font-size:40px;width:var(--x);--no:red;padding:var(--no,5px)}","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,b,.None,"width") == "20px"
+    assert computed_text(st,b,.None,"padding") == "5px"
+}
+
+test "nested layers stay below parent declarations, including later sublayers and registrations" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root,a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @layer a,b;
+    @layer a { div { color:green; margin:4px!important } }
+    @property --x { syntax:"<length>"; inherits:false; initial-value:5px }
+    """,""),parse_sheet("""
+    @layer a.sub { div { color:red; margin:6px!important } }
+    @layer b { @property --x { syntax:"<length>"; inherits:false; initial-value:10px } }
+    @media print { @property --x { syntax:"<length>"; inherits:false; initial-value:20px } }
+    div { padding:var(--x) }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,a,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(st,a,.None,"padding") == "5px"
+    assert computed_text(st,a,.None,"margin") == "6px"
+}
+
+test "registered variables distinguish inheritance, initial, invalid and rollback" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("span")
+    d.append(d.root,a)
+    d.append(a,b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @property --x { syntax:"<length>"; inherits:false; initial-value:0px }
+    @property --y { syntax:"<length>"; inherits:true; initial-value:2px }
+    @layer low { span { --z: 4px } }
+    div { --x:12px; --y:15px; --z:8px }
+    span { --x:inherit; --y:wrong; --z:revert-layer }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,b,.None,"--x") == "12px"
+    assert computed_text(st,b,.None,"--y") == "15px"
+    assert computed_text(st,b,.None,"--z") == "4px"
+    d.set_attr(b,base.atom.STYLE,"--y:initial; --z:revert")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,b,.None,"--y") == "2px"
+    assert computed_text(st,b,.None,"--z") == "8px"
+}
+
+test "registered length with unitless zero initial-value substitutes 0px into calc and custom properties" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root,a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @property --w { syntax:"<length>"; inherits:false; initial-value:0 }
+    div { --tw: 0 0 0 calc(1px + var(--w)); margin-left: calc(10px + var(--w)); box-shadow: var(--tw) #dcdfe3 }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,a,.None,"--w") == "0px"
+    assert computed_text(st,a,.None,"--tw") == "0 0 0 calc(1px + 0px)"
+    assert computed_text(st,a,.None,"margin-left") == "10px"
+    assert computed_text(st,a,.None,"box-shadow") == "rgb(220, 223, 227) 0px 0px 0px 1px"
+}
+
+test "zero percentages stay indefinite for auto height and content none removes markers" {
+    let d = dom.Document.new()
+    let a = d.create_element("li")
+    d.append(d.root,a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("li{height:calc(0% + 0px)} li::marker{content:none}","")])
+    let st = e.style_all(mut d)
+    assert st.pool[st.of_node[a.ix]].height is .Len(Len.Calc { .. })
+    let id = style_id(st,a,.Marker)
+    assert id != NO_STYLE && st.pool[id].content[0] is .None
+}
+
+test "revert-rule rolls back one whole rule across importance, shorthand and custom declarations" {
+    let d = dom.Document.new()
+    let h = d.create_element("p")
+    d.append(d.root,h)
+    d.set_attr(h,base.atom.STYLE,"margin:2px; margin:revert-rule")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @layer theme {
+        p { color:green; --x:5px; margin:10px }
+        p { color:red; color:revert-rule!important; --x:1px; --x:revert-rule }
+        p { padding:var(--x) }
+    }
+    ""","")])
+    let s = e.style_all(mut d)
+    assert supports("(color:revert-rule)")
+    assert computed_text(s,h,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(s,h,.None,"padding") == "5px"
+    assert computed_text(s,h,.None,"margin") == "10px"
+}
+
+test "named and boolean style queries, typed ranges, and pseudo origins" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    let c = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,c)
+    d.set_attr(h,base.atom.TITLE,"match")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @property --w { syntax:"<length>"; inherits:false; initial-value:0px }
+    div { container:card / inline-size; width:150px; font-size:12px; --w:24px; --word:"match" }
+    @container card (style(--w: 2em)) and (width > 100px) { span { padding: 3px } }
+    @container style(--word:attr(title)) { span { margin: 4px } }
+    @container style(1em < --w <= 30px) { span { color: green } }
+    @container (width = 150px) { div::before { content:"ok" } }
+    ""","")])
+    let s = e.style_all(mut d)
+    assert computed_text(s,c,.None,"padding") == "3px"
+    assert computed_text(s,c,.None,"margin") == "4px"
+    assert computed_text(s,c,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(s,h,.Before,"content") == "\"ok\""
+    d.set_attr(h,base.atom.TITLE,"different")
+    e.restyle(mut d,mut s)
+    assert computed_text(s,c,.None,"margin") == "0px"
+}
+
+test "size features and relative units have separate reference boxes" {
+    let d = dom.Document.new()
+    let h = d.create_element("main")
+    let a = d.create_element("div")
+    let n = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(a,n)
+    let e = Engine.new(Media { width:1000.0 })
+    e.set_sheets([parse_sheet("""
+    main { container-type:size; width:200px; height:400px; font-size:10px }
+    div { container-type:size; width:100px; height:100px; font-size:20px; --active:yes }
+    span { width:10cqw }
+    @container (width = 50cqw) and (height = 25cqh) { span { padding:1px } }
+    @container (width = 10vw) and (width = 10rem) { span { margin:2px } }
+    @container not (width < 10px) { span { color:red } }
+    @container style(--active:yes) { span { height:33px } }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,n,.None,"width") == "10px"
+    assert computed_text(st,n,.None,"padding") == "1px"
+    assert computed_text(st,n,.None,"margin") == "2px"
+    for display in ["table","contents","none","inline"] {
+        d.set_attr(a,base.atom.STYLE,"display:$display")
+        st = e.style_all(mut d)
+        assert computed_text(st,n,.None,"width") == "20px"
+        assert computed_text(st,n,.None,"color") == "rgb(0, 0, 0)"
+        assert computed_text(st,n,.None,"height") == "33px"
+    }
+}
+
+test "SVG inner graphics cannot answer CSS box size queries" {
+    let d = dom.Document.new()
+    let svg = d.create_element_ns(base.atom.SVG,.Svg)
+    let tag = d.atoms.intern("foreignObject")
+    let fo = d.create_element_ns(tag,.Svg)
+    let n = d.create_element("div")
+    d.append(d.root,svg)
+    d.append(svg,fo)
+    d.append(fo,n)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    foreignObject { display:block; container-type:size; width:100px }
+    @container (width:100px) { div { color:red } }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,n,.None,"color") == "rgb(0, 0, 0)"
+}
+
+test "optical sizing and signed variation coordinates inherit independently" {
+    let d = dom.Document.new()
+    let a = d.create_element("p")
+    let b = d.create_element("span")
+    d.append(d.root, a)
+    d.append(a, b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    p {font-variation-settings: "slnt" -12.5; font-optical-sizing:none}
+    span {font-optical-sizing:auto}
+    ""","")])
+    let st = e.style_all(mut d)
+    assert !st.texts[st.pool[st.of_node[a.ix]].text].optical_sizing
+    let t = st.texts[st.pool[st.of_node[b.ix]].text]
+    assert t.optical_sizing && t.variations.len() == 1
+    assert t.variations[0].0 == "slnt" && t.variations[0].1 == -12.5
+}
+
+test "inherited currentColor text fill tracks the child's foreground, unlike an explicit color" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("b")
+    d.append(d.root,a)
+    d.append(a,b)
+    let e = Engine.new(Media {})
+    for fill in ["currentColor", "initial", "green"] {
+        e.set_sheets([parse_sheet("div{color:navy;-webkit-text-fill-color:$fill} b{color:white}","")])
+        let s = e.style_all(mut d)
+        let t = s.texts[s.pool[s.of_node[b.ix]].text]
+        if fill == "green" { assert t.fill.is_some() }
+        else {
+            assert (t.fill ?? t.color) == base.WHITE
+            assert computed_text(s,b,.None,"-webkit-text-fill-color") == "rgb(255, 255, 255)"
+        }
+    }
+}
+
+test "pretty wrapping inherits but a new wrap style replaces it rather than combining" {
+    let d = dom.Document.new()
+    let a = d.create_element("article")
+    let b = d.create_element("p")
+    let c = d.create_element("aside")
+    d.append(d.root,a)
+    d.append(a,b)
+    d.append(a,c)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("article{text-wrap:pretty} aside{text-wrap-style:balance}","")])
+    let s = e.style_all(mut d)
+    let x = s.texts[s.pool[s.of_node[b.ix]].text]
+    let y = s.texts[s.pool[s.of_node[c.ix]].text]
+    assert x.pretty && !x.balance
+    assert y.balance && !y.pretty
+}

@@ -1,0 +1,20 @@
+#!/bin/bash
+# New, delegated cgroup and loopback-only network. No changes to the host.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+if [[ $1 != --inside ]]; then
+    exec sudo systemd-run --quiet --pipe --collect --wait --uid="$(id -u)" \
+        --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=TZ=UTC \
+        --setenv=BB_LAB="${BB_LAB:-$HOME/.cache/bb-lab}" \
+        -p PrivateNetwork=yes -p Delegate=yes -p RuntimeMaxSec=2400 -p TimeoutStopSec=3 \
+        /bin/bash bench/memory/run --inside "$@"
+fi
+shift
+cg=/sys/fs/cgroup$(cut -d : -f3 /proc/self/cgroup)
+test "$(ls /sys/class/net)" = lo
+mkdir "$cg"/driver
+echo 0 >"$cg/driver/cgroup.procs"
+echo '+cpu +memory' >"$cg/cgroup.subtree_control"
+export BB_CGROUP=$cg
+if [[ $1 == --warm ]];then shift; exec node bench/memory/warm.mjs "$@";fi
+exec node bench/memory/rank.mjs "$@"

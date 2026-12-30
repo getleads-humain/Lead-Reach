@@ -1,0 +1,29 @@
+namespace web
+
+test "the initial pageshow follows the load checkpoint and the frame element's load" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("""
+        <body><script>
+          var log=[];
+          onload=e=>{log.push('load');queueMicrotask(()=>log.push('checkpoint'))};
+          onpageshow=e=>log.push('show',e.isTrusted,e instanceof PageTransitionEvent,
+              e.target===document,e.currentTarget===window,e.bubbles,e.cancelable,e.composed,e.persisted)
+        </script>
+        <iframe srcdoc="<script>onload=()=>parent.log.push('cload');onpageshow=()=>parent.log.push('cshow')</script>"
+          onload="log.push('frame')"></iframe>
+        """, "https://outer.test/")
+    p.wait(.Load, 1000)?
+    p.wait(.Load, 1000)?
+    assert p.evaluate("log.join()")? == "\"cload,frame,cshow,load,checkpoint,show,true,true,true,true,true,true,false,false\""
+}
+
+test "a synthetic pageshow has no document target override" {
+    let p = input_page("<p>hi")?
+    defer p.close()
+    assert p.evaluate("""
+        var seen=false;
+        addEventListener('pageshow', event=>{seen=event.target===window && !event.isTrusted && event.persisted});
+        dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true})); seen
+        """)? == "true"
+}

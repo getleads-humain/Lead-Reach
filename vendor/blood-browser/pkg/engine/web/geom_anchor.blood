@@ -1,0 +1,167 @@
+/// Scroll anchoring: when something above what one looks at grows or shrinks, the scroll offset goes along,
+/// so that what is in view stays there. Before the boxes change, remember for each scrolled box the first
+/// element that is wholly in view, or the innermost one partly in view; afterwards see how far it went.
+namespace web
+
+/// What decides about the place of a box on the way from an anchor to its scroller. Whoever changes one of
+/// these moves things on purpose.
+@derive(Eq)
+priv struct PlacedBy {
+    position: css.Position
+    inset: [css.LenAuto; 4]
+    margin: [css.LenAuto; 4]
+    padding: [css.Len; 4]
+    dims: [css.Dim; 6]
+    transform: Vec<css.TransformOp>
+}
+pub struct Anchor { priv at: Scroller, priv node: base.NodeId, priv y: f32, priv way: Vec<(u32, PlacedBy)> }
+
+priv fn placed_by(h: Host, b: u32) -> Option<PlacedBy> {
+    let id = h.view.tree.boxes[b].style
+    if id >= h.view.styles.pool.len() { return .None }
+    let s: view css.ComputedStyle = h.view.styles.pool[id]
+    .Some(PlacedBy { position: s.position, inset: s.inset, margin: s.margin, padding: s.padding, dims: [s.width, s.height, s.min_width, s.min_height, s.max_width, s.max_height], transform: s.transform.clone() })
+}
+
+/// The boxes are about to change: choose anchors in those there are, unless that was done.
+priv fn hold_place(mut h: Host) {
+    if h.view.held || h.view.tree.boxes.len() < 2 || at_scroll_origin(h) { return }
+    if !h.view.layout_dirty && !h.view.sheets_dirty && h.view.styles.version == h.doc.version && h.cssom.anims.is_empty() { return }
+    h.view.held = true
+    h.view.anchors.clear()
+    let list: Vec<Scroller> = []
+    if h.view.scroll.y != 0.0 { list.push(.Viewport) }
+    let doc = h.at
+    h.cssom.scrolls.for_each { k, p => if k.0 == doc && p.y != 0.0 { list.push(.Box(base.NodeId { ix: k.1 })) } }
+    for s in list {
+        if anchor_in(h, s) is .Some(a) { h.view.anchors.push(move a) }
+    }
+}
+/// Someone scrolled: what was in view before doesn't matter any more.
+priv fn let_place_go(mut h: Host) { h.view.held = false; h.view.anchors.clear() }
+
+/// The box that scrolls, the first one inside to look at, and what is in view, in the coordinates of the box.
+priv fn port_of(h: Host, s: Scroller) -> Option<(u32, u32, base.Rect)> {
+    match s {
+        .Viewport => {
+            let root = root_element(h.doc)
+            if root.is_none() || root.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[root.ix] == layout.NONE { return .None }
+            .Some((layout.NONE, h.view.tree.of_node[root.ix], base.Rect { x: h.view.scroll.x, y: h.view.scroll.y, w: h.view.size.w, h: h.view.size.h }))
+        }
+        .Box(n) => {
+            if !scrolls(h, n) { return .None }
+            let b = h.view.tree.of_node[n.ix]
+            let x: view layout.LBox = h.view.tree.boxes[b]
+            if css.keeps_no_anchor(h.view.styles, x.style) { return .None }
+            let e = x.scroll_edges()
+            let to = scroll_offset(h, s)
+            .Some((b, x.first, base.Rect { x: to.x + e.l, y: to.y + e.t, w: x.client_width(), h: std.f32.max(x.h - e.t - e.b, 0.0) }))
+        }
+    }
+}
+
+priv fn anchor_in(h: Host, s: Scroller) -> Option<Anchor> {
+    let .Some((top, first, port)) = port_of(h, s) else { return .None }
+    let best = layout.NONE
+    let left: u32 = 20_000
+    let at = first
+    while at != layout.NONE {
+        if seek_anchor(h, at, top, port, 0, mut best, mut left) || top == layout.NONE { break }
+        at = h.view.tree.boxes[at].next
+    }
+    if best == layout.NONE { return .None }
+    let y = spot(h, best, top)?.y - port.y
+    let way: Vec<(u32, PlacedBy)> = []
+    let up = best
+    while up != layout.NONE {
+        let n = h.view.tree.boxes[up].node
+        if n.is_some() && h.doc.at(n).kind is .Element && placed_by(h, up) is .Some(p) { way.push((n.ix, move p)) }
+        if up == top { break }
+        up = h.view.tree.boxes[up].parent
+    }
+    .Some(Anchor { at: s, node: h.view.tree.boxes[best].node, y, way: move way })
+}
+
+/// True when the search is over. `best` gets boxes from the outside in.
+priv fn seek_anchor(h: Host, b: u32, top: u32, port: base.Rect, depth: u32, mut best: u32, mut left: u32) -> bool {
+    if left == 0 || depth > 200 { return true }
+    left -= 1
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    if css.keeps_no_anchor(h.view.styles, x.style) && !(x.kind is .Text) { return false }
+    let found = false
+    let inside = true
+    if x.node.is_some() && x.pseudo is .None && !(x.kind is .Inline | .Break) {
+        if !(x.kind is .Text) {
+            let position = if x.style < h.view.styles.pool.len() { h.view.styles.pool[x.style].position } else { css.Position.Static }
+            if position is .Fixed | .Sticky { return false }
+            if position is .Absolute && top != layout.NONE && !within(h, b, top) { return false }
+            // What scrolls by itself is one thing to those outside.
+            if scrolls(h, x.node) && b != top { inside = false }
+        }
+        let .Some(r) = spot(h, b, top) else { return false }
+        if r.w <= 0.0 || r.h <= 0.0 || r.x >= port.right() || r.right() <= port.x || r.y >= port.bottom() || r.bottom() <= port.y { return false }
+        best = b
+        found = true
+        if r.x >= port.x && r.right() <= port.right() && r.y >= port.y && r.bottom() <= port.bottom() { return true }
+    }
+    let at = if inside { x.first } else { layout.NONE }
+    while at != layout.NONE {
+        if seek_anchor(h, at, top, port, depth + 1, mut best, mut left) { return true }
+        at = h.view.tree.boxes[at].next
+    }
+    found
+}
+priv fn within(h: Host, b: u32, top: u32) -> bool {
+    let at = h.view.tree.boxes[b].origin
+    while at != layout.NONE && at != top { at = h.view.tree.boxes[at].origin }
+    at == top
+}
+
+/// A box, or the lines of a text, from the corner of box `top` or of the page, as if nothing were scrolled.
+priv fn spot(h: Host, b: u32, top: u32) -> Option<base.Rect> {
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    if x.kind is .Text {
+        let owner = line_owner(h, b)
+        if owner == layout.NONE { return .None }
+        let rects = frag_rects(h, b, owner)
+        if rects.is_empty() { return .None }
+        let r = bounds_of(rects)
+        let p = flow_offset(h, owner, top)
+        return .Some(base.Rect { x: r.x + p.x, y: r.y + p.y, w: r.w, h: r.h })
+    }
+    let p = flow_offset(h, b, top)
+    // Floats and other things that hang out below belong to it, unless it cuts them off.
+    let hangs = if x.node.is_some() && scrolls(h, x.node) { x.h } else { std.f32.max(x.h, x.border.t + x.scroll_h) }
+    .Some(base.Rect { x: p.x, y: p.y, w: x.w, h: hangs })
+}
+
+/// The boxes are new. Offsets are brought into range after this.
+priv fn keep_place(mut h: Host) {
+    if !h.view.held { return }
+    h.view.held = false
+    let list = std.mem.take(mut h.view.anchors)
+    for a in list {
+        if a.node.is_none() || a.node.ix >= h.view.tree.of_node.len() { continue }
+        let b = h.view.tree.of_node[a.node.ix]
+        let .Some((top, _first, port)) = port_of(h, a.at) else { continue }
+        if b == layout.NONE { continue }
+        let moved_by_hand = false
+        for w in a.way {
+            let c = if w.0 < h.view.tree.of_node.len() { h.view.tree.of_node[w.0] } else { layout.NONE }
+            if c == layout.NONE || css.keeps_no_anchor(h.view.styles, h.view.tree.boxes[c].style) || !(placed_by(h, c) is .Some(p) && p == w.1) { moved_by_hand = true; break }
+        }
+        if moved_by_hand { continue }
+        let .Some(r) = spot(h, b, top) else { continue }
+        let by = (r.y - port.y).round() - a.y.round()
+        if by == 0.0 { continue }
+        let root = match a.at {
+            .Viewport => { h.view.scroll.y += by; h.doc.root }
+            .Box(n) => {
+                let old = scroll_offset(h, a.at)
+                h.cssom.scrolls.insert((h.at, n.ix), base.Point { x: old.x, y: old.y + by })
+                n
+            }
+        }
+        if !h.cssom.scrolled.contains((h.at, root)) { h.cssom.scrolled.push((h.at, root)) }
+    }
+}

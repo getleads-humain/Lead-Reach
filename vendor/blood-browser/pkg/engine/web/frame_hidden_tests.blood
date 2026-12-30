@@ -1,0 +1,13 @@
+namespace web
+
+test "a frame that was never shown has no size, one that is hidden keeps its size" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, width: 800.0, height: 600.0 })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html><style>iframe { width: 400px; height: 300px; border: 0 }</style>
+        <iframe style="display:none" srcdoc="<p>a"></iframe><iframe srcdoc="<p>b"></iframe>
+        """, "https://frames.test/")
+    assert p.evaluate("[...document.querySelectorAll('iframe')].map(f => f.contentWindow.innerWidth + 'x' + f.contentWindow.innerHeight).join()")? == "\"0x0,400x300\""
+    let _ = p.evaluate("document.querySelectorAll('iframe')[0].style.display = 'block'; document.querySelectorAll('iframe')[1].style.display = 'none'")?
+    assert p.evaluate("[...document.querySelectorAll('iframe')].map(f => f.contentWindow.innerWidth).join()")? == "\"400,400\""
+}

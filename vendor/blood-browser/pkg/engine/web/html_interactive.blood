@@ -1,0 +1,103 @@
+namespace web
+
+priv fn html_toggle_event(mut rt: js.Runtime, n: base.NodeId, before: bool, opening: bool) -> bool {
+    if !before {
+        queue_toggle(mut rt.host, n, opening, base.NO_NODE)
+        return true
+    }
+    toggle_event(mut rt, HtmlToggle { node: n, was: !opening, now: opening }, true)
+}
+
+pub fn HTMLDialogElement_return_value(rt: js.Runtime, this: base.NodeId) -> str {
+    let .Some(ix) = rt.host.html_api.fields.get_view(html_key(rt.host, this)) else { return "" }
+    rt.host.html_api.data[ix.to_owned()].return_value.clone()
+}
+pub fn HTMLDialogElement_set_return_value(mut rt: js.Runtime, this: base.NodeId, value: str) {
+    let i = field_ix(mut rt.host, this)
+    rt.host.html_api.data[i].return_value = base.own(value)
+}
+pub fn HTMLDialogElement_closed_by(rt: js.Runtime, this: base.NodeId) -> str {
+    let key = lower(ha(rt.host.doc, this, "closedby"))
+    if key is "any" | "none" | "closerequest" { return key }
+    if rt.host.html_api.fields.get_view(html_key(rt.host, this)) is .Some(i) && rt.host.html_api.data[i.to_owned()].modal && has_html(rt.host.doc, this, "open") { return "closerequest" }
+    "none"
+}
+priv fn dialog_show(mut rt: js.Runtime, n: base.NodeId, modal: bool) fails { js.Throw } {
+    let i = field_ix(mut rt.host, n)
+    if has_html(rt.host.doc, n, "open") {
+        if rt.host.html_api.data[i].modal != modal { fail dom_error(mut rt, "InvalidStateError", if modal { "The dialog is already open as a non-modal dialog, and therefore cannot be opened as a modal dialog." } else { "The dialog is already open as modal, and therefore cannot be opened as non-modal." }) }
+        return
+    }
+    if modal && (!connected(rt.host.doc, n) || pop_open(rt.host.doc, n)) { let why = if connected(rt.host.doc, n) { "The dialog is already open as a Popover, and therefore cannot be opened as a modal dialog." } else { "The element is not in a Document." }; fail dom_error(mut rt, "InvalidStateError", why) }
+    if !html_toggle_event(mut rt, n, true, true) || has_html(rt.host.doc, n, "open") || (modal && !connected(rt.host.doc, n)) { return }
+    let old = rt.host.html_api.focused.get(rt.host.at) ?? base.NO_NODE
+    rt.host.html_api.data[i].restore_focus = old
+    rt.host.html_api.data[i].modal = modal
+    html_flag(mut rt.host.doc, n, dom.F_MODAL, modal)
+    html_attr(mut rt, n, "open", .Some(""))
+    // The first thing in it that takes the focus, a scrolling region too, unless one asks for it.
+    let dest = n
+    let at = rt.host.doc.at(n).first
+    while at.is_some() {
+        if rt.host.doc.at(at).kind is .Element {
+            let wants = has_html(rt.host.doc, at, "autofocus")
+            if (wants || dest == n) && focus_target(mut rt.host, at).is_some() { dest = at }
+            if wants && dest == at { break }
+        }
+        at = rt.host.doc.next_in(at, n)
+    }
+    HTMLOrSVGOrMathMLElement_focus(mut rt, dest, FocusOptions {})
+    let _ = html_toggle_event(mut rt, n, false, true)
+}
+pub fn HTMLDialogElement_show(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } { dialog_show(mut rt, this, false)? }
+pub fn HTMLDialogElement_show_modal(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } { dialog_show(mut rt, this, true)? }
+pub fn HTMLDialogElement_close(mut rt: js.Runtime, this: base.NodeId, value: Option<str>) {
+    if !has_html(rt.host.doc, this, "open") { return }
+    let i = field_ix(mut rt.host, this)
+    let _ = html_toggle_event(mut rt, this, true, false)
+    html_attr(mut rt, this, "open", .None)
+    if value is .Some(v) { rt.host.html_api.data[i].return_value = base.own(v) }
+    rt.host.html_api.data[i].modal = false
+    html_flag(mut rt.host.doc, this, dom.F_MODAL, false)
+    let old = rt.host.html_api.data[i].restore_focus
+    if old.is_some() { HTMLOrSVGOrMathMLElement_focus(mut rt, old, FocusOptions {}) }
+    let _ = html_toggle_event(mut rt, this, false, false)
+    let _ = html_event(mut rt, this, "close", false, false)
+}
+pub fn HTMLDialogElement_request_close(mut rt: js.Runtime, this: base.NodeId, value: Option<str>) {
+    if has_html(rt.host.doc, this, "open") && html_event(mut rt, this, "cancel", false, true) { HTMLDialogElement_close(mut rt, this, value) }
+}
+
+/// A backdrop pointer request is only allowed for closedby=any.
+priv fn dialog_light_dismiss(mut rt: js.Runtime, n: base.NodeId) {
+    if HTMLDialogElement_closed_by(rt, n) == "any" { HTMLDialogElement_request_close(mut rt, n, .None) }
+}
+
+pub fn PopoverTargetAttributes_popover_target_element(rt: js.Runtime, this: base.NodeId) -> base.NodeId {
+    if !has_html(rt.host.doc, this, "popovertarget") { return base.NO_NODE }
+    let id: view str = ha(rt.host.doc, this, "popovertarget")
+    if id == "" && rt.host.html_api.fields.get_view(html_key(rt.host, this)) is .Some(i) { return rt.host.html_api.data[i.to_owned()].pop_target }
+    html_by_id(rt.host.doc, this, id)
+}
+pub fn PopoverTargetAttributes_set_popover_target_element(mut rt: js.Runtime, this: base.NodeId, v: base.NodeId) {
+    let i = field_ix(mut rt.host, this)
+    html_attr(mut rt, this, "popovertarget", if v.is_some() { .Some("") } else { .None })
+    rt.host.html_api.data[i].pop_target = v
+}
+
+pub fn HTMLDetailsElement_set_open(mut rt: js.Runtime, this: base.NodeId, value: bool) {
+    let was = has_html(rt.host.doc, this, "open")
+    if was == value { return }
+    html_attr(mut rt, this, "open", if value { .Some("") } else { .None })
+    let name = base.own(ha(rt.host.doc, this, "name"))
+    if value && name != "" {
+        let top = html_tree_root(rt.host.doc, this)
+        let n = top
+        while n.is_some() {
+            if n != this && html_tag(rt.host.doc, n) == "details" && ha(rt.host.doc, n, "name") == name && has_html(rt.host.doc, n, "open") {
+                html_attr(mut rt, n, "open", .None)
+            }
+            n = rt.host.doc.next_in(n, top)
+        }
+    }
+}

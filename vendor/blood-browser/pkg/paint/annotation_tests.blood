@@ -1,0 +1,13 @@
+namespace paint
+
+test "annotation bounds compose box and ancestor transforms about their own origins" {
+    let pg = page(300.0,240.0)
+    let parent = add_box(mut pg,1,"div",rect(0.0,0.0,200.0,120.0),base.TRANSPARENT)
+    let link = add_box(mut pg,parent,"a",rect(10.0,5.0,60.0,20.0),base.TRANSPARENT)
+    pg.s.pool[parent].transform = [.Translate(.Px(40.0),.Px(30.0))]
+    pg.s.pool[link].transform_origin = (.Px(0.0),.Px(0.0))
+    pg.s.pool[link].transform = [.Scale(1.5,1.5)]
+    assert transformed_bounds(pg.t,pg.s,link) == rect(50.0,35.0,90.0,30.0)
+    pg.s.pool[link].transform = [.Scale(0.0,1.0)]
+    assert transformed_bounds(pg.t,pg.s,link).is_empty()
+}

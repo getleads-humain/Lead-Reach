@@ -1,0 +1,73 @@
+/// Context-wide control settings live in the front. Send them to existing
+/// pages as well as future ones, including already-created permission status
+/// objects; this never grants access to the machine's devices.
+namespace app
+
+priv fn permission_names(name: str) -> Vec<str> {
+    match name {
+        "audioCapture" => ["microphone"]
+        "videoCapture" => ["camera"]
+        "clipboardReadWrite" => ["clipboard-read", "clipboard-write"]
+        "clipboardSanitizedWrite" => ["clipboard-write"]
+        "midiSysex" => ["midi"]
+        "backgroundSync" => ["background-sync"]
+        "persistentStorage" => ["persistent-storage"]
+        "idleDetection" => ["idle-detection"]
+        "sensors" => ["accelerometer", "gyroscope", "magnetometer", "ambient-light-sensor"]
+        "localFonts" => ["local-fonts"]
+        "storageAccess" => ["storage-access"]
+        "windowManagement" => ["window-management"]
+        _ => [base.own(name)]
+    }
+}
+
+priv fn permission_rules(old: str, method: str, params: std.json.Value) -> str fails { CdpError } {
+    if method == "Browser.resetPermissions" { return "[]" }
+    let rules = std.json.decode<Vec<web.PermissionOverride>>(old) ?? []
+    let origin = j_str(params, "origin")
+    if !origin.is_empty() {
+        let u = std.url.parse(origin) ?? fail cdp_params("Invalid origin")
+        if u.host.is_empty() { fail cdp_params("Invalid origin") }
+        origin = u.origin()
+    }
+    let names: Vec<str> = []
+    let state: str = "granted"
+    if method == "Browser.grantPermissions" {
+        let list = j_at(params, "permissions")
+        if !list.is_array() || list.len() > 128 { fail cdp_params("Expected a list of permissions") }
+        for i in 0..list.len() {
+            let item = list.at_view(i) ?? fail cdp_params("Invalid permission")
+            let name = item.as_str() ?? fail cdp_params("Invalid permission")
+            if name.is_empty() { fail cdp_params("Invalid permission") }
+            names.append_move(permission_names(name))
+        }
+        rules.retain { r => r.origin != origin }
+        rules.push(web.PermissionOverride { origin: origin.clone(), name: "", state: "denied" })
+    } else {
+        let name = j_str(j_at(params, "permission"), "name")
+        state = j_str(params, "setting")
+        if name.is_empty() || !(state is "granted" | "denied" | "prompt") { fail cdp_params("Invalid permission or setting") }
+        names = permission_names(name)
+    }
+    for name in names {
+        rules.retain { r => r.origin != origin || r.name != name }
+        rules.push(web.PermissionOverride { origin: origin.clone(), name: name.clone(), state: state.clone() })
+    }
+    if rules.len() > 1024 { fail cdp_params("Too many permission overrides") }
+    std.json.encode(rules)
+}
+
+priv fn apply_grants(mut f: Front, ctx: u64, method: str, params: std.json.Value) needs { std.sys.Poll, Sys } fails { CdpError } {
+    let rules = permission_rules(f.contexts[ctx].grants, method, params)?
+    let message = "{\"op\":\"permissions\",\"grants\":$rules}"
+    f.contexts[ctx].grants = move rules
+    for i in 0..f.targets.len() {
+        if f.targets[i].live && f.targets[i].ctx == f.contexts[ctx].id { control(mut f, i, message) }
+    }
+}
+
+priv fn load_grants(mut p: web.Page, v: std.json.Value) {
+    p.host.tools.grants = std.json.decode<Vec<web.PermissionOverride>>(j_at(v, "grants").encode()) ?? []
+    // Whoever holds a status hears that it changed.
+    for f in 0..p.host.documents() { if p.has_heap(f) { if p.open_heap(f) is .Some(h) { web.permissions_changed(mut p.runtimes[h.ix]); p.close_heap(h) } } }
+}

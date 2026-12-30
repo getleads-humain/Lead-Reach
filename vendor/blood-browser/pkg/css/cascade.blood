@@ -1,0 +1,397 @@
+namespace css
+
+/// Visit declarations strongest first. A rollback blocks further candidates of that
+/// origin or layer instead of resetting to initial (even across important/normal).
+priv struct Winners {
+    reader: bool = false
+    styled_frame: bool = false
+    author_frame: bool = false
+    ua_margin_top: bool = false
+    ua_margin_bottom: bool = false
+    props: Fields
+    vars: Map<str,Option<str>>
+    tainted:Set<str> = Set.new()
+    url_sources:Map<str,u32> = Map.new()
+    owner: u32 = NO_STYLE
+    inherited_owner: u32 = NO_STYLE
+    rule_id: u64 = 0
+    reverted: Vec<(u64,u16)> = []
+    reverted_names: Vec<(u64,str)> = []
+    rollback: Vec<(str,u8,u32)> = []
+    raw: bool = false
+    blocked: Set<(u16, u8, u32)>
+    custom: Set<str>
+    saw_attr: bool = false
+    rtl: bool = false
+    wm: WritingMode = .HorizontalTb
+}
+priv fn win(mut w: Winners, fields: [Field], origin: u8, layer_id: u32, phase: u64, base_url:str) {
+    for f in fields {
+        let early = f.id is prop.DIRECTION | prop.WRITING_MODE
+        if early != (phase == 1) { continue }
+        let p = physical(f.id, w.rtl, w.wm)
+        if w.reader && !reader_long(p) { continue }
+        if has_field(w.props, p) || (!w.blocked.is_empty() && (w.blocked.contains((p, origin, layer_id)) || w.blocked.contains((p, origin, 0)))) { continue }
+        if !w.reverted.is_empty() && w.reverted.contains((w.rule_id,p)) { continue }
+        if f.v is .Global(kw.REVERT_RULE) { w.reverted.push((w.rule_id,p)); continue }
+        if f.v is .Global(kw.REVERT) { w.blocked.insert((p, origin, 0)); continue }
+        if f.v is .Global(kw.REVERT_LAYER) { w.blocked.insert((p, origin, layer_id)); continue }
+        if origin != 0 && ((p >= prop.BORDER_TOP_STYLE && p <= prop.BORDER_BOTTOM_LEFT_RADIUS)
+            || (p >= prop.BACKGROUND_COLOR && p <= prop.BACKGROUND_CLIP && p != prop.BACKGROUND_REPEAT) || (p >= prop.BORDER_IMAGE_OUTSET && p <= prop.BORDER_IMAGE_WIDTH) || p == prop.BOX_SHADOW && !(f.v is .Kw(kw.NONE))
+            // Asking for a menu's button draws it as a styled one, whatever else the page sets.
+            || p == prop.APPEARANCE && f.v is .Kw(kw.MENULIST_BUTTON)) {
+            w.styled_frame = true
+            // A shadow alone leaves buttons as they are.
+            if p != prop.BOX_SHADOW && p != prop.APPEARANCE { w.author_frame = true }
+        }
+        if origin == 0 && p == prop.MARGIN_TOP { w.ua_margin_top = true }
+        if origin == 0 && p == prop.MARGIN_BOTTOM { w.ua_margin_bottom = true }
+        // Static fields were resolved when parsing the sheet. Dynamic
+        // expansions can be reused across sheets, so keep the cached fields
+        // relative and resolve only the winner against its use site.
+        let v = if base_url.is_empty() { f.v.clone() } else { absolutize(f.v,base_url) }
+        write_field(mut w.props, p, move v)
+    }
+}
+priv fn pass_block(mut cache: VarCache, st: Styles, d: dom.Document, n: base.NodeId, b: Block, important: bool, mut w: Winners, phase: u64, origin: u8, layer_id: u32, rule_id:u64, base_url:str) {
+    w.rule_id = rule_id
+    let i = b.declarations.len()
+    while i != 0 {
+        i -= 1
+        let decl = b.declarations[i]
+        if decl.important != important { continue }
+        if phase == 0 {
+            if decl.id != 0 { continue }
+            let blocked = false
+            for lock in w.reverted_names {
+                if lock.0 == rule_id && lock.1 == decl.name { blocked = true; break }
+            }
+            for lock in w.rollback {
+                if lock.0 == decl.name && lock.1 == origin && (lock.2 == 0 || lock.2 == layer_id) { blocked = true; break }
+            }
+            if blocked || w.custom.contains(decl.name) { continue }
+            let v = decl.value
+            if eq_lower(v,"revert-rule") {
+                w.reverted_names.push((rule_id,decl.name.clone()))
+                continue
+            }
+            if eq_lower(v,"revert") || eq_lower(v,"revert-layer") {
+                w.rollback.push((decl.name.clone(),origin,if eq_lower(v,"revert") { 0 } else { layer_id }))
+                continue
+            }
+            w.custom.insert(decl.name.clone())
+            if !eq_lower(v,"inherit") && !eq_lower(v,"unset") { w.tainted.remove(decl.name) }
+            if eq_lower(v,"initial") { w.vars.insert(decl.name.clone(),.None) }
+            else if eq_lower(v,"inherit") {
+                if inherited_var(st,w.inherited_owner,decl.name) is .Some(raw) {
+                    if inherited_taint(st,w.inherited_owner,decl.name) { w.tainted.insert(decl.name.clone()) }
+                    w.vars.insert(decl.name.clone(),.Some(base.own(raw)))
+                }
+            } else if !eq_lower(v,"unset") {
+                if w.url_sources.contains(decl.name) { w.url_sources.insert(decl.name.clone(),(rule_id >> 32).to_u32()) }
+                w.vars.insert(decl.name.clone(),.Some(v.clone()))
+            }
+            continue
+        }
+        if (decl.dynamic || decl.counting) && decl.id != 0 {
+            if phase == 1 && !(decl.id is prop.DIRECTION | prop.WRITING_MODE | prop.ALL) { continue }
+            if decl.id < N_LOGICAL_END && has_field(w.props, physical(decl.id,w.rtl,w.wm)) { continue }
+            // Inherited variable maps are immutable. Reuse an expansion only
+            // under the very same map and after checking the exact source.
+            let reusable = !decl.counting && w.owner != NO_STYLE && decl.value.len() <= 512
+            let k = (w.owner, w.raw, decl.id, if reusable { hash_lower(decl.value) } else { 0u32 })
+            if reusable && cache.parsed.get_view(k) is .Some(old) && old.value == decl.value {
+                win(mut w, old.fields, origin, layer_id, phase, base_url)
+                continue
+            }
+            let saw_attr = false
+            let owner = if w.owner == NO_STYLE { NO_STYLE } else { variable_owner(st,w.owner) }
+            let bindings = if owner == NO_STYLE { Bindings { st,source:w.inherited_owner,base:w.vars } }
+                else { Bindings { st,source:st.resolved[owner].var_parent,base:st.resolved[owner].vars,
+                    raw:if w.raw { cache.raw.get_view(w.owner) } else { .None } } }
+            let fields = if w.owner == NO_STYLE { dynamic_fields(d,n,decl,bindings,w.tainted,mut saw_attr) }
+                else { dynamic_fields(d,n,decl,bindings,st.resolved[variable_owner(st,w.owner)].tainted,mut saw_attr) }
+            win(mut w, fields, origin, layer_id, phase, base_url)
+            if saw_attr { w.saw_attr = true }
+            else if reusable && fields.len() <= 32 && cache.parsed.len() < 2048 {
+                cache.parsed.insert(k, ParsedFields { value:decl.value.clone(), fields:move fields })
+            }
+        } else { win(mut w, decl.fields, origin, layer_id, phase, "") }
+    }
+}
+
+/// Avoid repeated sorting and scanning when none of the matched declarations
+/// affect custom properties, logical axes or the important origin.
+priv fn phases_of(b: Block) -> u8 {
+    let mask: u8 = 0
+    for d in b.declarations {
+        if d.id == 0 { mask |= 1 }
+        if d.id is prop.DIRECTION | prop.WRITING_MODE | prop.ALL { mask |= 2 }
+        if d.important { mask |= 4 }
+        if d.counting { mask |= 8 }
+        if d.id is prop.CONTENT | prop.ALL { mask |= CONTENT_RULE }
+    }
+    mask
+}
+
+// Within one walk, applying the same ordered set of custom declarations
+// to the same inherited map produces the same map. Cache only stylesheet
+// declarations, and only if substitution didn't consult the element.
+priv struct VarEntry { rules: Vec<Hit>, source: u32, raw: bool }
+priv struct ParsedFields { value: str, fields: Vec<Field> }
+priv struct VarCache {
+    entries: Map<(u32,u32,bool),VarEntry> = Map.new()
+    parsed: Map<(u32,bool,u16,u32),ParsedFields> = Map.new()
+    // Registration conversion follows substitution. Keep its input separate
+    // from the computed style: descendants inherit the latter, not the former.
+    raw: Map<u32,Map<str,str>> = Map.new()
+    fixed:Map<u32,u32> = Map.new()
+    units: Map<(u32,u64,u64,u64),u32> = Map.new()
+    remaining: u64 = 65536
+    pending: u32 = NO_STYLE
+}
+
+/// What `display: k` comes to on elements that can't have it: a form field is a box in the line or on its own, and
+/// what stands for something outside the page has no contents to show without it.
+priv fn element_display(d: dom.Document, n: base.NodeId, k: u16) -> Option<u16> {
+    if !(k is kw.CONTENTS | kw.INLINE | kw.TABLE | kw.INLINE_TABLE | kw.LIST_ITEM | kw.RUBY || k >= kw.TABLE_ROW_GROUP && k <= kw.TABLE_CAPTION) { return .None }
+    let x: view dom.Node = d.at(n)
+    if !(x.ns is .Html) { return if k == kw.CONTENTS && x.ns is .Svg && x.name == base.atom.SVG && !(d.at(x.parent).ns is .Svg) { .Some(kw.NONE) } else { .None } }
+    let a = x.name
+    let button = a == base.atom.BUTTON
+    let field = button || a == base.atom.INPUT || a == base.atom.SELECT || a == base.atom.TEXTAREA || a == base.atom.PROGRESS || a == base.atom.METER
+    if k == kw.CONTENTS {
+        let shown = field && !button || a == base.atom.IMG || a == base.atom.CANVAS || a == base.atom.VIDEO || a == base.atom.IFRAME || a == base.atom.OBJECT
+            || a == base.atom.BR || a == base.atom.AUDIO || a == base.atom.EMBED || a == base.atom.WBR
+        return if shown { .Some(kw.NONE) } else { .None }
+    }
+    if !field { return .None }
+    .Some(if k is kw.TABLE | kw.LIST_ITEM { kw.BLOCK } else { kw.INLINE_BLOCK })
+}
+
+priv fn cascade(mut cache: VarCache, e: Engine, d: dom.Document, n: base.NodeId, mut hits: Vec<Hit>, pseudo: Pseudo, st: Styles, parent: u32, mut saw_attr: bool) -> Resolved {
+    let document_base:view str = if d.base_url != "" { d.base_url } else { d.url }
+    let inline = Block {}
+    let hint = Block {}
+    if pseudo is .None {
+        if d.attr(n, base.atom.STYLE) is .Some(v) && (d.unstyled.is_empty() || !d.unstyled.contains(n.ix)) { inline = document_declarations(v, d.quirks, e.reader) }
+        hint = hints(d, n, e.media)
+        // The anonymous disclosure slot is not in the DOM. Mirror its
+        // skipped state on the contents for text and extraction callers.
+        let up = d.at(n).parent
+        if up.is_some() && d.is_element(up,base.atom.DETAILS) && !d.is_element(n,base.atom.SUMMARY) {
+            let slot = style_id(st,up,.DetailsContent)
+            if slot < st.pool.len() && st.pool[slot].content_visibility_hidden {
+                let _ = hint.set_property("content-visibility","hidden",false)
+            }
+        }
+        if d.has_attr(n, base.atom.BACKGROUND) { resolve_urls(mut hint, document_base) }
+        if d.attr(n, base.atom.LANG) is .Some(lang) {
+            let quoted = ""
+            push_quoted(mut quoted, lang)
+            let _ = hint.set_property("-webkit-locale", quoted, false)
+        }
+        resolve_urls(mut inline, document_base)
+    }
+    let w = Winners { reader: e.reader, vars: Map.new(), props: Fields {}, custom: Set.new(), blocked: Set.new() }
+    if parent != NO_STYLE {
+        let owner = st.resolved[parent].var_source
+        w.owner = if owner == NO_STYLE { parent } else { owner }
+        let t = st.texts[st.pool[parent].text]
+        // HTML tables drop legacy block alignment, not an ordinary
+        // inherited CSS text-align. Author declarations can override this.
+        if pseudo is .None && t.align is .WebkitCenter | .WebkitLeft | .WebkitRight && d.is_element(n,base.atom.TABLE) {
+            let _ = hint.set_property("text-align", "start", false)
+        }
+        w.rtl = t.direction is .Rtl
+        w.wm = t.writing_mode
+    }
+    let phases = phases_of(inline) | phases_of(hint)
+    let convert = !e.registrations.is_empty() && pseudo is .None
+    cache.pending = NO_STYLE
+    let can_share = phases & 1 == 0 && hits.len() <= 128 && !e.anims.contains((n.ix,pseudo))
+    let rules: Vec<Hit> = []
+    let hash: u32 = 0
+    let fields: u64 = 0
+    for hit in hits {
+        if hit.pseudo != pseudo { continue }
+        if can_share && hit.r.phases & 1 != 0 {
+            rules.push(hit)
+            hash = hash.wrapping_mul(65537).wrapping_add(hit.r.rule)
+        }
+        phases |= hit.r.phases
+        fields = std.num.min(fields + hit.r.fields.to_u64(), N_LONG.to_u64())
+    }
+    w.inherited_owner = w.owner
+    if phases & 8 != 0 { can_share = false }
+    let key_id = (w.owner,hash,convert)
+    let reused = false
+    if can_share && (!e.registrations.is_empty() || phases & 1 != 0) {
+        if cache.entries.get_view(key_id) is .Some(entry) && entry.rules == rules {
+            w.owner = entry.source
+            w.raw = entry.raw
+            if entry.raw { cache.pending = entry.source }
+            phases &= ~1u8
+            reused = true
+        }
+    }
+    // A registration alone does not force a private copy. If applying all
+    // initial values would be a no-op, keep borrowing the parent's map.
+    let local = phases & 1 != 0 || w.owner == NO_STYLE
+    if !local && !reused {
+        for reg in e.registrations {
+            let .Some(v) = inherited_var(st,w.owner,reg.name) else { local = true; break }
+            if !reg.inherits && !is_default(reg, v) { local = true; break }
+        }
+    }
+    if local {
+        w.owner = NO_STYLE
+        // A non-inheriting registration is reset at every element, but
+        // does not need a local entry if the effective value already is
+        // the reset spelling (including guaranteed-invalid absence).
+        for reg in e.registrations {
+            if reg.syntax.contains("<url>") { w.url_sources.insert(reg.name.clone(),std.u32.MAX) }
+            let from = inherited_var(st,w.inherited_owner,reg.name)
+            if from is .Some(v) {
+                if reg.inherits || is_default(reg, v) { continue }
+            } else if reg.initial.is_none() { continue }
+            set_default(mut w.vars,reg)
+        }
+    }
+    if phases & 1 == 0 && !w.url_sources.is_empty() { resolve_registered_urls(mut w,e,document_base) }
+    if fields != 0 { w.props.keys.reserve(fields); w.props.values.reserve(fields) }
+    let sorted = false
+    for phase in 0..3 {
+        if (phase == 0 && phases & 1 == 0) || (phase == 1 && phases & 2 == 0) { continue }
+        for pass in 0..2 {
+            let imp = pass == 0
+            if imp && phases & 4 == 0 { continue }
+            // All phases use the same ranking except for the importance
+            // reversal. Keep the order across skipped important passes.
+            if imp || !sorted { hits.sort_by { a, b => rank(b, a, imp) } }
+            sorted = !imp
+            let inlined = false
+            let hinted = false
+            for h in hits {
+                if h.pseudo != pseudo { continue }
+                if !inlined && ((!imp && h.encapsulation >= LOCAL_TREE) || (imp && h.r.origin == 2 && h.encapsulation <= LOCAL_TREE)) {
+                    pass_block(mut cache, st, d, n, inline, imp, mut w, phase, 2, 1, std.u64.MAX, document_base)
+                    inlined = true
+                }
+                if !imp && !hinted && h.r.origin != 2 {
+                    pass_block(mut cache, st, d, n, hint, false, mut w, phase, 2, 2, std.u64.MAX-1, document_base)
+                    hinted = true
+                }
+                let origin = h.r.origin
+                // Unlayered declarations in different encapsulation contexts
+                // have distinct rollback boundaries, just like named layers.
+                let layer = if h.r.layer_id == std.u32.MAX { std.u32.MAX - h.encapsulation.to_u32() } else { h.r.layer_id }
+                let sheet = e.sheets[holder(e.sheets,h.r.sheet,e.author_start)]
+                let base_url:view str = if sheet.base_url.is_empty() { document_base } else { sheet.base_url }
+                pass_block(mut cache,st,d,n,sheet.rules[h.r.rule].block,imp,mut w,phase,origin,layer,(h.r.sheet.to_u64() << 32) | h.r.rule.to_u64(),base_url)
+            }
+            if !inlined { pass_block(mut cache, st, d, n, inline, imp, mut w, phase, 2, 1, std.u64.MAX, document_base) }
+            if !imp && !hinted { pass_block(mut cache, st, d, n, hint, false, mut w, phase, 2, 2, std.u64.MAX-1, document_base) }
+        }
+        if phase == 0 && !w.url_sources.is_empty() { resolve_registered_urls(mut w,e,document_base) }
+        if phase == 0 && !w.custom.is_empty() {
+            // Apply explicit initial before substitution. An invalid computed
+            // value below instead behaves like unset, which can inherit.
+            for reg in e.registrations {
+                if w.custom.contains(reg.name) && lookup_var(st,w.inherited_owner,w.vars,reg.name).is_none() { set_default(mut w.vars, reg) }
+            }
+            let keyword = resolve_vars(d, n, st,w.inherited_owner,mut w.vars, mut w.tainted, mut w.saw_attr)
+            if keyword { var_keywords(mut w,st,e.registrations) }
+            if !w.url_sources.is_empty() { resolve_registered_urls(mut w,e,document_base) }
+            for reg in e.registrations {
+                if lookup_var(st,w.inherited_owner,w.vars,reg.name) is .Some(v) {
+                    if reg.syntax == "*" || is_default(reg, v) || (reg.initial is .Some(raw) && v == raw) || typed_custom(reg.syntax,v).is_some() { continue }
+                }
+                if reg.inherits && inherited_var(st,w.inherited_owner,reg.name) is .Some(inherited) {
+                    w.vars.insert(reg.name.clone(),.Some(base.own(inherited)))
+                    if inherited_taint(st,w.inherited_owner,reg.name) { w.tainted.insert(reg.name.clone()) }
+                    else { w.tainted.remove(reg.name) }
+                } else { w.tainted.remove(reg.name); set_default(mut w.vars,reg) }
+            }
+        }
+        if read_field(w.props, prop.DIRECTION) is .Some(v) { w.rtl = key(v) == kw.RTL }
+        if read_field(w.props, prop.WRITING_MODE) is .Some(v) { w.wm = as_writingmode(key(v)) }
+    }
+    if !reused && can_share && !w.saw_attr && w.tainted.is_empty() && (!e.registrations.is_empty() || phases & 1 != 0) {
+        // compute keeps exactly this entry before the next cascade.
+        let source = if w.owner == NO_STYLE { next_slot(st) } else { w.owner }
+        let raw = convert && w.owner == NO_STYLE
+        if cache.entries.len() < 4096 && (!raw || (parent != NO_STYLE && w.vars.len() < cache.remaining)) {
+            if raw {
+                cache.remaining -= w.vars.len() + 1
+                cache.pending = source
+            }
+            cache.entries.insert(key_id, VarEntry { rules:move rules, source, raw })
+        }
+    }
+    // Header cells center only when the inherited alignment is the
+    // initial "start". A declaration on the cell itself always wins.
+    if pseudo is .None && d.is_element(n,base.atom.TH) && !has_field(w.props,prop.TEXT_ALIGN)
+        && (parent == NO_STYLE || st.texts[st.pool[parent].text].align is .Start) {
+        write_field(mut w.props,prop.TEXT_ALIGN,.Kw(kw.CENTER))
+    }
+    if pseudo is .None && read_field(w.props, prop.DISPLAY) is .Some(v) {
+        if element_display(d, n, key(v)) is .Some(k) { write_field(mut w.props, prop.DISPLAY, .Kw(k)) }
+    }
+    if w.saw_attr { saw_attr = true }
+    // Chrome discards the UA end margin of paragraphs and preformatted
+    // text, not the end margin of every block with a UA start margin.
+    let trim_end = w.ua_margin_bottom && d.quirks is .Yes && (d.is_element(n,base.atom.P) || d.is_element(n,base.atom.PRE))
+    Resolved { parent, styled_frame:w.styled_frame, author_frame:w.author_frame, tainted:std.mem.take(mut w.tainted),
+        ua_margin_top: w.ua_margin_top && !(d.is_element(n,base.atom.HR) || d.is_element(n,base.atom.FIGURE)), ua_margin_bottom: trim_end, var_source: w.owner, var_parent:w.inherited_owner, props: std.mem.replace(mut w.props, Fields {}), vars: std.mem.take(mut w.vars) }
+}
+
+/// CSS-wide keywords can first appear after var() or attr() expands. Handle them
+/// before registration syntax checks, including explicit inheritance across
+/// a non-inheriting registration.
+priv fn var_keywords(mut w:Winners, st:Styles, regs:Vec<Registration>) {
+    let changes:Vec<(str,bool)> = []
+    for name in w.vars.keys_view() {
+        if !w.custom.contains(name) { continue }
+        let .Some(raw) = lookup_var(st,w.inherited_owner,w.vars,name) else { continue }
+        let val = std.text.trim_view(raw)
+        if global_word(val) {
+            let inherit = !eq_lower(val,"initial")
+            if !eq_lower(val,"inherit") && inherit {
+                for reg in regs { if reg.name == name { inherit = reg.inherits; break } }
+            }
+            changes.push((name.clone(),inherit))
+        }
+    }
+    for change in changes {
+        let name = change.0
+        w.tainted.remove(name)
+        if change.1 && inherited_var(st,w.inherited_owner,name) is .Some(v) {
+            if inherited_taint(st,w.inherited_owner,name) { w.tainted.insert(name.clone()) }
+            w.vars.insert(name.clone(),.Some(base.own(v)))
+        } else {
+            w.vars.insert(name.clone(),.None)
+            for reg in regs { if reg.name == name { set_default(mut w.vars,reg); break } }
+        }
+    }
+}
+
+/// Ordinary custom properties are token streams; their URL tokens acquire
+/// a base only when consumed. A registered <url> is itself a typed value:
+/// freeze its URL at declaration time, before inheritance or substitution.
+priv fn resolve_registered_urls(mut w:Winners,e:Engine,document_base:str) {
+    for reg in e.registrations {
+        let .Some(source) = w.url_sources.lookup(reg.name) else { continue }
+        let sheet = if source < e.sheets.len() { holder(e.sheets,source,e.author_start) } else { source }
+        let .Some(entry) = w.vars.get_view(reg.name) else { continue }
+        let .Some(raw) = entry else { continue }
+        let .Some(v) = typed_custom(reg.syntax,raw) else { continue }
+        if w.tainted.contains(reg.name) {
+            w.vars.insert(reg.name.clone(),.None)
+            continue
+        }
+        let base_url:view str = if sheet < e.sheets.len() && !e.sheets[sheet].base_url.is_empty() { e.sheets[sheet].base_url } else { document_base }
+        let text = val_text(absolutize(v,base_url))
+        if text != raw { w.vars.insert(reg.name.clone(),.Some(move text)) }
+    }
+}

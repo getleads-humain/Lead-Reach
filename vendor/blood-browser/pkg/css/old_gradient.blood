@@ -1,0 +1,90 @@
+/// `-webkit-gradient(linear | radial, point [, radius], point [, radius], stops)`, the first form that gradients had.
+/// Pages from before 2012 still have it behind the form of their day, and browsers take what comes last.
+namespace css
+
+priv fn old_axis(v: Val, low: u16, high: u16) -> Option<Val> {
+    match v {
+        .Num(_) => .Some(v.clone())
+        .Dim { u: .Pct, .. } => .Some(v.clone())
+        .Kw(k) if k == low => .Some(Val.Dim { v: 0.0, u: .Pct })
+        .Kw(kw.CENTER) => .Some(Val.Dim { v: 50.0, u: .Pct })
+        .Kw(k) if k == high => .Some(Val.Dim { v: 100.0, u: .Pct })
+        _ => .None
+    }
+}
+
+priv fn old_share(v: Val) -> Option<Val> {
+    match v {
+        .Num(_) => .Some(v.clone())
+        .Dim { v: x, u: .Pct } => .Some(Val.Num(x / 100.0))
+        _ => .None
+    }
+}
+
+/// `args` as `any_value` reads them, checked, with percentages for the words. `None` where Chrome takes it for an error.
+priv fn old_gradient(args: Vec<Val>) -> Option<Vec<Val>> {
+    let groups: Vec<Vec<Val>> = [[]]
+    for a in args {
+        if a is .Comma { groups.push([]) } else { groups[groups.len() - 1].push(a.clone()) }
+    }
+    if groups[0].len() != 1 { return .None }
+    let radial = match groups[0][0] {
+        .Kw(kw.LINEAR) => false
+        .Ident(word) => if to_lower(word) == "radial" { true } else { return .None }
+        _ => return .None
+    }
+    let first: u64 = if radial { 5 } else { 3 }
+    if groups.len() < first { return .None }
+    let out: Vec<Val> = [groups[0][0].clone()]
+    for i in 1..groups.len() {
+        out.push(.Comma)
+        let g: view Vec<Val> = groups[i]
+        if i < first && !(radial && i % 2 == 0) {
+            if g.len() != 2 { return .None }
+            out.push(old_axis(g[0], kw.LEFT, kw.RIGHT)?)
+            out.push(old_axis(g[1], kw.TOP, kw.BOTTOM)?)
+            continue
+        }
+        if g.len() != 1 { return .None }
+        if i < first {
+            if !(g[0] is .Num(_)) { return .None }
+            out.push(g[0].clone())
+            continue
+        }
+        let .Fn { name, args: stop } = g[0] else { return .None }
+        let color: u64 = if name == kw.COLOR_STOP { 2 } else { 0 }
+        if !(name is kw.FROM | kw.TO | kw.COLOR_STOP) || stop.len() != color + 1 || !color_value(stop[color]) || stop[color] is .Kw(kw.CURRENTCOLOR) { return .None }
+        if color == 0 { out.push(g[0].clone()); continue }
+        if !(stop[1] is .Comma) { return .None }
+        out.push(.Fn { name, args: [old_share(stop[0])?, .Comma, stop[2].clone()] })
+    }
+    .Some(move out)
+}
+
+/// The picture of what `old_gradient` let through.
+priv fn old_picture(args: Vec<Val>, cc: ColorCtx) -> Image {
+    let nums: Vec<Len> = []
+    let stops: Vec<(f32, base.Color)> = []
+    for a in args {
+        match a {
+            .Num(x) => nums.push(.Px(x.to_f32()))
+            .Dim { v: x, .. } => nums.push(.Pct(x.to_f32()))
+            .Fn { name, args: stop } if !stop.is_empty() => {
+                let at: f32 = if name == kw.TO { 1.0 } else if name == kw.COLOR_STOP && stop[0] is .Num(x) { x.to_f32() } else { 0.0 }
+                let c = resolve_color(stop[stop.len() - 1], cc).c
+                // In the order of their places, equal ones as written.
+                stops.push((at, c))
+                let i = stops.len() - 1
+                while i > 0 && stops[i - 1].0 > at { stops[i] = stops[i - 1]; i -= 1 }
+                stops[i] = (at, c)
+            }
+            _ => {}
+        }
+    }
+    let radial = nums.len() == 6
+    if stops.is_empty() || !(radial || nums.len() == 4) { return Image.None }
+    if radial { return Image.Between { x0: nums[0], y0: nums[1], r0: scalar_px(nums[2]), x1: nums[3], y1: nums[4], r1: scalar_px(nums[5]), radial, stops: move stops } }
+    Image.Between { x0: nums[0], y0: nums[1], r0: 0.0, x1: nums[2], y1: nums[3], r1: 0.0, radial, stops: move stops }
+}
+
+priv fn scalar_px(l: Len) -> f32 { if l is .Px(x) { std.num.max(x, 0.0) } else { 0.0 } }

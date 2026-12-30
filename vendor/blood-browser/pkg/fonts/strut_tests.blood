@@ -1,0 +1,16 @@
+namespace fonts
+
+test "missing space falls back for shaping but not for primary metrics" {
+    let q = Query { families:["Symbols","Fix Sans"] }
+    for limited in [false,true] {
+        let db = fix_db(FIX_SIMPLE)
+        let web = WebFace { family:"Symbols" }
+        if limited { web.ranges = ['A','Z'] }
+        assert db.add_web(move web,fix(FIX_CFF))
+        let glyph = db.select(q,'A')
+        let space = db.select(q,' ')
+        assert glyph != space && !db.has_glyph(glyph,32)
+        assert db.primary_face(q,"") == (if limited { space } else { glyph })
+        assert db.select(q,32) == space
+    }
+}

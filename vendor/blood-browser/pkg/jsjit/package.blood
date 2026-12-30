@@ -1,0 +1,11 @@
+/// Only host entry points wire the native service. A page has a typed
+/// channel, never a native address or permission to create mappings.
+Package {
+    name: "jsjit"
+    caps: []
+    test_caps: [.Scheduler]
+    ffi: Ffi {
+        symbols: ["bb_kernel_build", "bb_kernel_run", "bb_kernel_free", "bb_kernel_supported", "bb_kernel_permitted"]
+        common: Link { c_sources: ["kernel.c"] }
+    }
+}

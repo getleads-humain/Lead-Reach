@@ -1,0 +1,111 @@
+namespace app
+
+priv fn wd_clip(mut p: web.Page, a: NodeAt, scroll: bool) -> base.Rect fails { DriverError } {
+    if scroll { control_scroll(mut p,a) }
+    let boxes = node_rects(mut p, a)
+    let r = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for b in boxes { r = if r.is_empty() { b } else { r.union(b) } }
+    if r.is_empty() { fail wd_error("unable to capture screen", "Element has no box") }
+    r.offset(p.host.view.scroll.x, p.host.view.scroll.y)
+}
+
+priv fn shot_config(mut p: web.Page, clip: Option<base.Rect>, document: bool, format: str, quality: f64) -> std.json.Value fails { DriverError } {
+    let extra: str = ""
+    if clip is .Some(rect) {
+        let port = if document {
+            p.host.ensure_layout()
+            base.Rect { x: 0.0, y: 0.0, w: std.f32.max(p.host.view.tree.page.w, p.host.o.width), h: std.f32.max(p.host.view.tree.page.h, p.host.o.height) }
+        } else { base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: p.host.o.width, h: p.host.o.height } }
+        let r = port.intersect(rect)
+        if r.is_empty() || !(r.w > 0.0 && r.h > 0.0) { fail wd_error("unable to capture screen", "Empty clip rectangle") }
+        extra = ",\"clip\":{\"x\":${num(r.x.to_f64())},\"y\":${num(r.y.to_f64())},\"width\":${num(r.w.to_f64())},\"height\":${num(r.h.to_f64())},\"scale\":1}"
+    }
+    std.json.Value.parse("{\"format\":${q(format)},${if quality < 0.0 { "" } else { "\"quality\":${num(quality)}," }}\"captureBeyondViewport\":$document$extra}") ?? fail invalid_arg("Invalid clip")
+}
+
+priv fn shot_element(c: Cdp, mut p: web.Page, op: str) -> std.json.Value fails { DriverError } {
+    let parts = op.split("/")
+    if parts.len() != 3 { fail wd_error("unknown command", op) }
+    let frame = c.frame_of(c.driver.frame) ?? fail no_window()
+    let doc = c.frames[frame].doc
+    p.host.enter(doc)
+    let node = control_node(c, p.host.doc, frame, parts[1], false)?
+    p.host.enter(p.top)
+    let r = wd_clip(mut p, NodeAt { doc, node }, true)?
+    shot_config(mut p, .Some(r), false, "png", 100.0)?
+}
+
+priv fn bidi_shot(c: Cdp, mut p: web.Page, v: std.json.Value) -> std.json.Value fails { DriverError } {
+    let origin = if v.get_view("origin").is_some() { wd_string(v, "origin")? } else { "viewport" }
+    if !(origin is "viewport" | "document") { fail invalid_arg("Invalid origin") }
+    let document = origin == "document"
+    let format = j_at(v, "format")
+    let name = if v.get_view("format").is_some() { wd_string(format, "type")? } else { "image/png" }
+    let mime: str = match name { "image/jpeg" => "jpeg", "image/webp" => "webp", _ => "png" }
+    action_range(format, "quality", 0.0, 1.0, false)?
+    // WebP keeps every pixel unless asked otherwise.
+    let quality = j_num(format, "quality", if mime == "webp" { -1.0 } else { 0.92 }) * 100.0
+    let clip: Option<base.Rect> = .None
+    if v.get_view("clip").is_some() {
+        let box = j_at(v, "clip")
+        match wd_string(box, "type")? {
+            "box" => {
+                for k in ["x","y","width","height"] {
+                    if !j_at(box,k).is_number() { fail invalid_arg("Expected clip $k") }
+                    action_range(box, k, -1000000000.0, 1000000000.0, false)?
+                }
+                let x = j_num(box, "x", 0.0).to_f32()
+                let y = j_num(box, "y", 0.0).to_f32()
+                let w = j_num(box, "width", 0.0).to_f32()
+                let h = j_num(box, "height", 0.0).to_f32()
+                if !document { x += p.host.view.scroll.x; y += p.host.view.scroll.y }
+                if w < 0.0 { x += w; w = -w }
+                if h < 0.0 { y += h; h = -h }
+                clip = .Some(base.Rect { x, y, w, h })
+            }
+            "element" => {
+                let key = wd_string(j_at(box, "element"), "sharedId")?
+                let node = control_node(c, p.host.doc, 0, key, false) ?? fail wd_error("no such node", key)
+                clip = .Some(wd_clip(mut p, NodeAt { doc: p.top, node }, false)?)
+            }
+            _ => fail invalid_arg("Invalid clip type")
+        }
+    }
+    shot_config(mut p, clip, document, mime, quality)?
+}
+
+priv fn wd_print(v: std.json.Value) -> std.json.Value fails { DriverError } {
+    let orientation = if v.get_view("orientation").is_some() { wd_string(v, "orientation")? } else { "portrait" }
+    if !(orientation is "portrait" | "landscape") { fail invalid_arg("Invalid orientation") }
+    for k in ["shrinkToFit", "background"] {
+        if v.get_view(k).is_some() && !j_at(v,k).is_bool() { fail invalid_arg("Invalid $k") }
+    }
+    action_range(v, "scale", 0.1, 2.0, false)?
+    let margin = j_at(v, "margin")
+    let page = j_at(v, "page")
+    for k in ["margin", "page"] { if v.get_view(k).is_some() && !j_at(v,k).is_object() { fail invalid_arg("Invalid $k") } }
+    for k in ["width", "height"] { action_range(page, k, 0.0352777778, 1000.0, false)? }
+    for k in ["top", "bottom", "left", "right"] { action_range(margin, k, 0.0, 1000.0, false)? }
+    let width = j_num(page,"width",21.59)
+    let height = j_num(page,"height",27.94)
+    let l = j_num(margin,"left",1.0)
+    let r = j_num(margin,"right",1.0)
+    let t = j_num(margin,"top",1.0)
+    let b = j_num(margin,"bottom",1.0)
+    if l + r >= width || t + b >= height { fail wd_error("unsupported operation","Margins leave no room for content") }
+    let list = j_at(v, "pageRanges")
+    if v.get_view("pageRanges").is_some() && !list.is_array() { fail invalid_arg("Invalid page ranges") }
+    let ranges: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { fail invalid_arg("Invalid page range") }
+        let range = x.as_str() ?? x.encode()
+        let parts = range.split("-")
+        if parts.len() > 2 || range.is_empty() { fail invalid_arg("Invalid page range") }
+        let lo = if parts[0] == "" { 1 } else { std.num.parse_u64(parts[0]) ?? fail invalid_arg("Invalid page number") }
+        if lo == 0 { fail invalid_arg("Invalid page number") }
+        if parts.len() == 2 && parts[1] != "" && (std.num.parse_u64(parts[1]) ?? 0) < lo { fail invalid_arg("Invalid page range") }
+        ranges.push(range)
+    }
+    let params = "{\"paperWidth\":${num(width/2.54)},\"paperHeight\":${num(height/2.54)},\"marginTop\":${num(t/2.54)},\"marginBottom\":${num(b/2.54)},\"marginLeft\":${num(l/2.54)},\"marginRight\":${num(r/2.54)},\"scale\":${num(j_num(v,"scale",1.0))},\"printBackground\":${j_bool(v,"background",false)},\"landscape\":${orientation == "landscape"},\"pageRanges\":${q(std.text.join(ranges, ","))}}"
+    std.json.Value.parse(params) ?? fail invalid_arg("Invalid print settings")
+}

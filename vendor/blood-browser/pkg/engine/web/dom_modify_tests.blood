@@ -1,0 +1,15 @@
+namespace web
+
+test "Selection.modify: characters, words, paragraphs and the whole text" {
+    let p = input_page("<p id=a>One  two, <b>three</b></p>\n<script>var hidden</script><p id=b>four \u{1F468}\u{200D}\u{1F469} five</p>")?
+    defer p.close()
+    let _ = p.evaluate("var s = getSelection(), t = a.firstChild; var go = (...m) => { for (const x of m) s.modify(...x.split(' ')); return s.toString() + '|' + s.focusNode.data + '|' + s.focusOffset }; s.collapse(t, 0); 1")?
+    assert p.evaluate("go('extend forward word')")? == "\"One|One  two, |3\""
+    assert p.evaluate("go('extend forward word', 'extend forward word')")? == "\"One  two, three|three|5\""
+    assert p.evaluate("go('extend backward word')")? == "\"One  two, |three|0\""
+    assert p.evaluate("s.collapse(b.firstChild, 4); go('extend forward character', 'extend forward character'); var long = s.toString().length; go('extend backward character'); long - s.toString().length")? == "5"
+    assert p.evaluate("s.collapse(t, 1); go('move forward paragraphboundary').split('|').slice(1).join()")? == "\"three,5\""
+    assert p.evaluate("go('move forward character').split('|')[2]")? == "\"0\""
+    assert p.evaluate("go('extend backward documentboundary').split('|').slice(1).join()")? == "\"One  two, ,0\""
+    assert p.evaluate("s.collapse(t, 1); go('move left character', 'bad left character', 'move up character').split('|')[2]")? == "\"0\""
+}

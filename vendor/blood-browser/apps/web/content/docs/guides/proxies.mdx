@@ -1,0 +1,41 @@
+---
+title: Proxies
+description: Route page traffic through a proxy and check the route.
+---
+
+`--proxy` applies to the browser's outgoing requests, not your client's
+connection to the rendering service.
+
+## Verify the route
+
+Set `PROXY_URL` to a test proxy you control, including scheme and port.
+Set `PAGE_URL` to a page it can reach. Use no credentials for this test.
+
+```sh
+blood-browser text --proxy "$PROXY_URL" --timeout 5000 "$PAGE_URL"
+```
+
+Check the proxy log. For an HTTP proxy and HTTP destination, look for
+the full URL. For HTTPS, look for CONNECT to the host and port.
+The page text alone doesn't prove the route.
+
+## Choose a scheme
+
+| Scheme | Behavior |
+| --- | --- |
+| `http` | Plain HTTP to the proxy. |
+| `https` | TLS to the proxy. |
+| `socks5` | Browser resolves the destination. |
+| `socks5h` | Proxy resolves the destination. |
+
+Bypass selected hosts with a comma-separated `--no-proxy` list.
+A star bypasses all hosts.
+
+## Use the HTTP service
+
+Send `proxy` as a string and `no_proxy` as an array in the POST body.
+With a token, the service refuses per-job proxies by default.
+Check [server policy](/docs/security) before changing it.
+
+Keep proxy credentials out of process arguments, history, logs and URLs
+in query strings.

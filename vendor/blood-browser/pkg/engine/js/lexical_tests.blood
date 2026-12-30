@@ -1,0 +1,183 @@
+namespace js
+
+/// One line per case, checked against Node 24.
+test "captured variables, scopes and top-level names" {
+    verify_script("""
+        var out=[], G=1; let L=2; const C=3;
+        function t(name,f){let v;try{v=f()}catch(e){v=e.name+':'+(e.message.length>0)}out.push(name+'='+v)}
+        t('loop',()=>{let fs=[];for(let i=0,k=10;i<4;i++){fs.push(()=>i+k);k+=i}return fs.map(f=>f()).join()});
+        t('forof',()=>{let fs=[];for(const [a,b] of [[1,2],[3,4]])fs.push(()=>a*b);for(let k in {x:1,y:2})fs.push(()=>k);return fs.map(f=>f()).join()});
+        t('tdz',()=>{let f=()=>x;try{f()}catch(e){out.push(e.name)}let x=5;return f()});
+        t('tdzw',()=>{let f=()=>{x=1};try{f()}catch(e){out.push(e.name)}let x=5;f();return x});
+        t('const',()=>{const x=1;let f=()=>{x=2};f()});
+        t('constT',()=>{let r='';let f=()=>{x=2};try{f()}catch(e){r=e.name}const x=1;return r});
+        t('fname',()=>{let f=function g(){(()=>{g=1})();return typeof g};return f()});
+        t('fnames',()=>{let f=function g(){'use strict';(()=>{g=1})();return typeof g};return f()});
+        t('params',()=>{function f(a,b=()=>a,c=b()){a=9;return [a,b(),c].join()}return f(1)});
+        t('paramvar',()=>{function f(a,b=()=>a){var a;let q=a;a=5;return [q,a,b(),(()=>a)()].join()}return f(1)});
+        t('paramtdz',()=>{function f(a=b,b=2){return ()=>a+b}return f()});
+        t('args',()=>{function f(a,b){let g=()=>a;arguments[0]=7;b=8;return [g(),arguments[1],(()=>arguments[0])(),b].join()}return f(1,2)});
+        t('argss',()=>{function f(a){'use strict';let g=()=>[a,arguments[0]];arguments[0]=7;return g().join()}return f(1,2)});
+        t('dup',()=>{function f(arguments){return (()=>arguments)()}return f(4)});
+        t('dup2',()=>{function f(a=()=>arguments){var arguments=3;return [a()[0],(()=>arguments)()].join()}return f(undefined)});
+        t('dup3',()=>{function f(){var arguments;let g=()=>arguments.length;return g()}return f(1,2,3)});
+        t('eval',()=>{function f(x){eval('var y=x+1;var x2=()=>y++');x2();return (()=>y+x)()}return f(1)});
+        t('evalstrict',()=>{function f(x){'use strict';let z=4;return eval('let q=x;(()=>q+z)()')}return f(1)});
+        t('evalshadow',()=>{let v='o';function f(){let g=()=>v;let a=g();eval("var v='i'");return a+g()+(()=>v)()}return f()});
+        t('with',()=>{let a=1,o={b:2};with(o){let c=3;var g=()=>a+b+c;b=5}a=10;return g()});
+        t('catch',()=>{let fs=[];for(let i=0;i<2;i++)try{throw i}catch(e){fs.push(()=>e++);fs.push(()=>e)}fs[0]();return fs.map(f=>f()).join()});
+        t('switch',()=>{let r=[];for(let i=0;i<3;i++)switch(i){case 0:let z;z=1;r.push(()=>z);break;case 1:r.push(()=>{try{return z}catch(e){return e.name}});break;default:function h(){return z===undefined?'u':z}try{r.push(h())}catch(e){r.push(e.name)}}return r.map(f=>typeof f=='function'?f():f).join()});
+        t('break',()=>{let fs=[];o:for(let i=0;i<3;i++){let j=i*2;{let k=j+1;fs.push(()=>i+j+k);if(i==1)break o;if(i==0)continue o}}let after=100;fs.push(()=>after);return fs.map(f=>f()).join()});
+        t('finally',()=>{let r=[];function f(){let a=1;try{let b=2;r.push(()=>a+b);return (()=>a)()}finally{let c=3;a=4;r.push(()=>a+c)}}r.push(f());return r.map(x=>typeof x=='function'?x():x).join()});
+        t('class',()=>{let n=0;class A{#p=++n;static s=()=>A.name+n;get p(){return (()=>this.#p)()}static #q(){return 'q'+n}static q(){return (()=>A.#q())()}has(o){return #p in o}}let a=new A,b=new A;return [a.p,b.p,A.s(),A.q(),a.has(b),a.has({})].join()});
+        t('classtdz',()=>{let r;try{class B extends (()=>B)(){}}catch(e){r=e.name}return r});
+        t('derived',()=>{class A{constructor(){this.a=1}}class B extends A{constructor(){let f=()=>this;let g=()=>super();try{f()}catch(e){out.push(e.name)}g();this.b=f().a+1}}return new B().b});
+        t('newt',()=>{function F(){return {t:(()=>new.target===F)()}}return new F().t+''+F().t});
+        t('gen',()=>{function* g(n){let i=0;let inc=()=>i++;while(i<n){yield inc()*10}}return [...g(3)].join()});
+        t('annex',()=>{let r=[];r.push(typeof q);{r.push(typeof q);function q(){return q}let k=()=>q;q=1;r.push(typeof k())}r.push(typeof q,(()=>typeof q)());return r.join()});
+        t('annexargs',()=>{function f(){{function arguments(){}}let g=()=>typeof arguments;return g()+typeof arguments}return f(1)});
+        t('global',()=>{G++;L++;let r=[G,L,C,(()=>G+L)()];try{C=1}catch(e){r.push(e.name)}try{zz}catch(e){r.push(e.message)}zz1=3;r.push(typeof zz2,zz1,globalThis.zz1);delete globalThis.zz1;r.push(typeof zz1);return r.join()});
+        t('globalstrict',()=>{'use strict';qq9=1});
+        t('globalget',()=>{let n=0;Object.defineProperty(globalThis,'gg',{get(){return ++n},set(v){n=v*10},configurable:true});let r=[gg,gg];gg=5;r.push(gg,gg);delete globalThis.gg;r.push(typeof gg);globalThis.gg=1;r.push(gg);return r.join()});
+        t('globalro',()=>{Object.defineProperty(globalThis,'ro',{value:1,configurable:true});ro=2;let r=[ro];Object.defineProperty(globalThis,'ro',{value:3,writable:true});r.push(ro);ro=4;r.push(ro);return r.join()});
+        t('inherit',()=>{Object.prototype.inh=5;let r=[typeof inh,inh];delete Object.prototype.inh;r.push(typeof inh);return r.join()});
+        t('many',()=>{let s='';for(let i=0;i<700;i++)s+='let v'+i+'='+i+';';let f=Function(s+'return [()=>v0+v120+v121+v122+v699,x=>{v121=x;v699++},()=>v699]');let [a,b,c]=f();let q=[a()];b(1000);q.push(a(),c());return q.join()});
+        t('manyloop',()=>{let s='';for(let i=0;i<150;i++)s+=',v'+i+'='+i;let f=Function('let r=[];for(let k=0'+s+';k<3;k++){v149++;r.push(()=>k+v149+v120+v121);v121+=100}return r.map(f=>f()).join()');return f()});
+        t('counter',()=>{function mk(){let n=0;return {inc:()=>++n,dec:()=>n--,get:()=>n,add(k){n+=k;return n}}}let a=mk(),b=mk();a.inc();a.inc();b.dec();a.add(.5);return [a.get(),b.get()].join()});
+        t('deep',()=>{let a=1;return (()=>{let b=2;return (()=>{let c=3;return (()=>{let d=4;return (()=>{a++;b++;c++;d++;return [a,b,c,d,(()=>a+b+c+d)()].join()})()})()})()})()});
+        t('rec',()=>{function fib(n){return n<2?n:fib(n-1)+fib(n-2)}let g=fib(12);let old=fib;fib=n=>n;return g+','+old(5)});
+        t('fact',()=>{let fact=n=>n<=1?1:n*fact(n-1);return fact(20)});
+        t('classconst',()=>{class A{static w(){A=1} static r(){return (()=>A===B)()}}let B=A,r=[A.r()];try{A.w()}catch(e){r.push(e.name)}A=2;r.push(A,B.r());return r.join()});
+        t('names',()=>{let e=1;let r=[];for(let n of [1,2]){let e=n;r.push((e=>e*2)(e),(()=>e)())}r.push((()=>e)());return r.join()});
+        t('mapped',()=>{function f(a){return [()=>a,()=>{a=5},()=>arguments[0]]}let [x,y,z]=f(1);y();return x()+z()});
+        out.join('\\n')
+        """, """
+        loop=10,12,15,19
+        forof=2,12,x,y
+        ReferenceError
+        tdz=5
+        ReferenceError
+        tdzw=1
+        const=TypeError:true
+        constT=ReferenceError
+        fname=function
+        fnames=TypeError:true
+        params=9,9,1
+        paramvar=1,5,1,5
+        paramtdz=ReferenceError:true
+        args=7,8,7,8
+        argss=1,7
+        dup=4
+        dup2=,3
+        dup3=3
+        eval=4
+        evalstrict=5
+        evalshadow=oii
+        with=18
+        catch=1,2,1,2
+        switch=1,ReferenceError,ReferenceError
+        break=1,6,100
+        finally=6,7,1
+        class=1,2,A2,q2,true,false
+        classtdz=ReferenceError
+        ReferenceError
+        derived=2
+        newt=truefalse
+        gen=0,10,20
+        annex=undefined,function,number,function,function
+        annexargs=functionfunction
+        global=2,3,3,5,TypeError,zz is not defined,undefined,3,3,undefined
+        globalstrict=ReferenceError:true
+        globalget=1,2,51,52,undefined,1
+        globalro=1,3,4
+        inherit=number,5,undefined
+        many=1062,1942,700
+        manyloop=491,593,695
+        counter=2.5,-1
+        deep=2,3,4,5,14
+        rec=144,7
+        fact=2432902008176640000
+        classconst=true,TypeError,2,true
+        names=2,1,4,2,1
+        mapped=10
+        """)?
+}
+
+test "conditions, effects and initializers without values in between" {
+    verify_script("""
+        var out=[];
+        function t(name,f){let v;try{v=f()}catch(e){v=e.name+':'+(e.message.length>0)}out.push(name+'='+v)}
+        t('and',()=>{let r='';for(const a of [0,1,NaN,'',null])for(const b of [0,2,undefined]){if(a&&b)r+='A';if(a||b)r+='O';if(!(a&&b))r+='N';if(!a&&!b)r+='B';if(!(!a||b))r+='C';if((a||b)&&!(a&&b))r+='X';r+=a&&b?1:2;r+=!(a||b)?3:4;r+='.'}return r});
+        t('cmp',()=>{let r='';const v=[NaN,0,-0,1,'1',null,undefined,'a'];for(let a of v)for(let b of v){if(!(a<b))r+=1;if(!(a>=b))r+=2;if(!(a==b))r+=3;if(!(a!==b))r+=4;if(a<b||a===b)r+=5;if(!(a<=b&&b<=a))r+=6;if(a==null||b!=null)r+=7;if(!(a==null)&&!(b===null))r+=8}let h=0;for(let c of r)h=(h*31+c.charCodeAt(0))|0;return h+':'+r.length});
+        t('order',()=>{let l=[];let f=(n,v)=>{l.push(n);return v};f(1,1)&&f(2,0)||f(3,1);f(4,0)?f(5):f(6);!f(7,1)&&f(8);if(f(9,0)||f(10,1)&&f(11,0))f(12);else f(13);void f(14);(f(15),f(16));while(f(17,l.length<20)&&f(18,1));return l.join()});
+        t('self',()=>{let g=()=>3;var x=5;var x=g()+x;x=x*2;x=x+g()*x;let y=[x,x=x-1,x].join();var z=z===undefined?1:z;return [x,y,z].join()});
+        t('throwkeeps',()=>{let x=1;let f=()=>{throw 1};try{x=2+f()}catch(e){}let a=x;try{x=f()}catch(e){}try{x={a:f()}}catch(e){}try{x=null.y}catch(e){}return [a,x].join()});
+        t('letself',()=>{let r=[];try{let q=q+1}catch(e){r.push(e.name)}try{let q=(q)}catch(e){r.push(e.name)}try{const {w=w}={};}catch(e){r.push(e.name)}return r.join()});
+        t('names',()=>{let a=function(){},b=()=>1,c;c=function(){};let d=(function(){}),e=class{};var f=async()=>{};return [a,b,c,d,e,f].map(x=>x.name).join()});
+        t('loopvar',()=>{let r=[];for(var i=0,j=5;i<j;i++,j--){var k=i*j;let m=k+1;const n=m+k;r.push(n)}do{i--}while(i>0&&j);while(i<3)i+=2;return r.join()+':'+i+':'+j});
+        t('nestedternary',()=>{let f=n=>n<0?'neg':n===0?'zero':n>10&&n<20?'teen':!(n%2)?'even':'odd';return [-1,0,12,4,5].map(f).join()});
+        t('opt',()=>{let o={a:{b:()=>1}},n=null;let r=[o?.a?.b?.(),n?.a.b.c,n?.a()];if(n?.x)r.push('bad');if(!n?.x&&o.a?.b)r.push('ok');return r.join()});
+        t('assignchain',()=>{let a,b,c;a=b=c=3;a=(b=4,c);let o={};o.x=o.y=a;a=o.x+=2;a||=9;b&&=7;c??=1;return [a,b,c,o.x,o.y].join()});
+        t('assigncond',()=>{let a=0,b;if(b=a)return 'no';while(a<3&&(b=++a));if((a=5)&&b)return a+','+b});
+        t('gen',()=>{function* g(){let x=yield 1;x=(yield x+1)*2;let y=yield x&&x+1;if((yield 0)||y)return [x,y].join()}let i=g();return [i.next(),i.next(1),i.next(5),i.next(8),i.next(1)].map(v=>v.value).join()});
+        t('const',()=>{const s=x=>x===void 0?'u':x===!0?'t':x===!1?'f':x==='str'?'s':x===-1?'m':x===1.5?'d':'?';return [undefined,true,false,'st'+'r',-1,1.5,0].map(s).join('')});
+        t('typeofs',()=>{let a=1,f=()=>{};return [typeof a==='number',typeof f!='function',typeof nope==='undefined',typeof a,!a,-a,~a,+a].join()});
+        t('delete',()=>{let o={a:1};if(delete o.a&&!('a' in o))return 'gone'});
+        t('comma',()=>{var x=1;for(x=2,x++;x<5;x++,x);return x});
+        t('inst',()=>{class A{}let a=new A;if(!(a instanceof A))return 0;if(!('q' in a)&&a instanceof Object)return 1});
+        t('update',()=>{let o={n:1,s:'5'},a=[1,2];o.n++;++o.n;o.s++;a[0]--;let q=o.n++ + ++o.n;o['n']+=1;a[1]*=3;return [o.n,o.s,a,q,o.s--,-o.s].join()});
+        t('try',()=>{function f(x){try{if(x)return 'r';x=1}finally{if(!x)return 'f';x=2}return x}return [f(1),f(0)].join()});
+        t('label',()=>{let r='';a:for(let i=0;i<3;i++){for(let j=0;j<3;j++){if(j==1&&i==1)continue a;if(i==2||j==9)break a;r+=i+''+j+' '}}return r});
+        out.join('\\n')
+        """, """
+        and=NB23.ONX24.NB23.ONCX24.AO14.ONCX24.NB23.ONX24.NB23.NB23.ONX24.NB23.NB23.ONX24.NB23.
+        cmp=728001506:320
+        order=1,2,3,4,6,7,9,10,11,13,14,15,16,17,18,17,18,17,18,17,18,17
+        self=63,64,63,63,1
+        throwkeeps=1,1
+        letself=ReferenceError,ReferenceError,ReferenceError
+        names=a,b,c,d,e,f
+        loopvar=1,9,13:4:2
+        nestedternary=neg,zero,teen,even,odd
+        opt=1,,,ok
+        assignchain=5,7,3,5,3
+        assigncond=5,3
+        gen=1,2,11,0,10,8
+        const=utfsmd?
+        typeofs=true,false,true,number,false,-1,-2,1
+        delete=gone
+        comma=5
+        inst=1
+        update=6,6,0,6,8,6,-5
+        try=r,2
+        label=00 01 02 10 
+        """)?
+}
+
+priv fn load_names(mut _h: web.Host, url: str, json: bool) -> Option<str> {
+    if url.ends_with("/b.js") { return .Some("import {mine} from './a.js'; export let late=4; let e; try{mine}catch(x){e=x.name} export const reach=()=>e+mine") }
+    if url.ends_with("/c.js") { return .Some("export let count=0; export function bump(){count++} export default 'dd'; export {late} from './b.js'") }
+    .None
+}
+
+test "names of modules are live, checked for initialization and read-only for importers" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.module_loader = .Some(ModuleLoader { load: load_names, resolve: .Some(fixture_module) })
+    let actual = try {
+        let _ = rt.run_module("""
+    import {late, reach} from './b.js'; import * as ns from './b.js'; import d, {count as n, bump} from './c.js';
+    export let mine=1; export const get=()=>mine; let r=[];
+    function read(){return n}
+    r.push(read(),(bump(),read()),(bump(),read()));
+    mine++; mine+=5; r.push(get(),(()=>mine)(),reach());
+    try{n=5}catch(e){r.push(e.name)} r.push(d,ns.late===late);
+    for(let i=0;i<3;i++){let k=i;r.push((()=>k+mine)())}
+    globalThis.out=r.join()
+    """, "https://example.org/a.js")?
+        rt.run_jobs()?
+        let v = rt.eval_script("out", "after.js")?
+        rt.to_text(v)?
+    } catch { Throw { v } => rt.format_uncaught(v) }
+    assert actual == "0,1,2,7,7,ReferenceError7,TypeError,dd,true,7,8,9"
+}

@@ -1,0 +1,51 @@
+namespace web
+
+test "portable local font types and navigator identity" {
+    assert is_font_path("/Library/Fonts/Example.DFONT")
+    assert is_font_path("/System/Library/Fonts/Helvetica.ttc")
+    assert !is_font_path("/Library/Fonts/other.txt")
+    assert "Mozilla/${app_version_of(net.DEFAULT_USER_AGENT)}" == net.DEFAULT_USER_AGENT
+    assert app_version_of("mine") == "mine"
+    assert app_version_of("foo/bar") == "bar"
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    assert "Mozilla/${NavigatorID_app_version(rt)}" == net.DEFAULT_USER_AGENT
+    if std.os.target() is .MacOs {
+        assert net.DEFAULT_PLATFORM == "MacIntel"
+        assert net.DEFAULT_USER_AGENT.contains("Macintosh")
+    }
+}
+
+test "load need not wait for system font layout unless layout can start a load" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.o.styles = true
+    h.o.scripts = true
+    h.set_content("<body onload='done()'>text", "https://example.test/")
+    h.view.phase = .Complete
+    h.view.scripts.loaded = false
+    assert !h.start_late_loads()
+    assert h.view.styled && h.view.layout_dirty && h.view.tree.boxes.is_empty()
+    h.view.scripts.loaded = true
+    assert !h.start_late_loads()
+    assert !h.view.layout_dirty && !h.view.tree.boxes.is_empty()
+}
+
+test "a page a client drives is laid out when somebody asks, or when layout can start a load" {
+    for font in [false, true] {
+        let h = Host.offline()?
+        defer h.close()
+        h.o.visuals = true
+        h.o.styles = true
+        h.o.scripts = true
+        h.tools.on = true
+        h.set_content(if font { "<style>@font-face{font-family:x;src:url(x.woff)}</style><body>text" } else { "<body>text" }, "https://example.test/")
+        h.view.phase = .Complete
+        h.view.scripts.loaded = true
+        let _ = h.start_late_loads()
+        assert h.view.styled && h.view.layout_dirty != font
+        h.ensure_layout()
+        assert !h.view.layout_dirty && !h.view.tree.boxes.is_empty()
+    }
+}

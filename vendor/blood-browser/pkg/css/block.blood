@@ -1,0 +1,488 @@
+namespace css
+
+pub struct Block { pub declarations: Vec<Declaration> = [] }
+pub struct Declaration {
+    pub name: str
+    pub value: str
+    pub important: bool
+    pub id: u16
+    priv dynamic: bool = false
+    priv counting: bool = false
+    priv fields: Vec<Field> = []
+}
+priv struct Field { id: u16, v: Val }
+
+priv fn end_trim(s: Src, start: u32, stop: u32) -> u32 {
+    let z = stop
+    while z > start && s.toks[z - 1].kind is .Ws { z -= 1 }
+    z
+}
+priv fn parse_decl(s: Src, start: u32, stop: u32) -> Option<Declaration> {
+    let a = start
+    skip_ws(s, mut a, stop)
+    if a >= stop || !(s.toks[a].kind is .Ident) { return .None }
+    let name = tok_text(s, a)
+    let custom = name.starts_with("--") && name.len() > 2
+    let id = if custom { 0u16 } else { prop_find(name) }
+    if id == prop.WEBKIT_WRITING_MODE { id = prop.WRITING_MODE }
+    if !custom && (id == 0 || s.reader && !reader_prop(id)) { return .None }
+    a += 1
+    skip_ws(s, mut a, stop)
+    if a >= stop || !(s.toks[a].kind is .Colon) { return .None }
+    a += 1
+    skip_ws(s, mut a, stop)
+    let z = end_trim(s, a, stop)
+    let important = false
+    if z > a && s.toks[z - 1].kind is .Ident && tok_is(s,z-1,"important") {
+        let j = end_trim(s, a, z - 1)
+        if j > a && is_delim(s, j - 1, '!') {
+            important = true
+            z = end_trim(s, a, j - 1)
+        }
+    }
+    if z == a && !custom { return .None }
+    if !custom && has_upper(name) { name = to_lower(name) }
+    let decl = Declaration { id, name:move name, value:span_text(s,a,z), important }
+    for i in a..z {
+        if s.toks[i].kind is .BadStr | .BadUrl { return .None }
+        if s.toks[i].kind is .Func {
+            let k = tok_kw(s,i)
+            if k is kw.SIBLING_INDEX | kw.SIBLING_COUNT { decl.counting = true }
+            if k is kw.VAR | kw.ENV | kw.ATTR { decl.dynamic = true }
+            if k is kw.VAR | kw.ENV && !reference_ok(s,i,z,k) { return .None }
+        }
+    }
+    if custom || decl.dynamic {
+        if !declaration_tokens(s,a,z,0,true) { return .None }
+        close_components(s,a,z,mut decl.value)
+    }
+    if !custom && !decl.dynamic { decl.fields = expand(s, id, a, z)? }
+    .Some(move decl)
+}
+pub fn parse_declarations(text: str) -> Block { document_declarations(text, .No, false) }
+
+priv fn document_declarations(text: str, mode: dom.Quirks, reader: bool) -> Block {
+    // CSSOM serializes one legacy color longhand exactly this way. Avoid tokenizing
+    // the attribute again after a script just wrote it; reader mode stays generic.
+    if !reader {
+        for pair in [("background-color: ", "background-color"), ("color: ", "color")] {
+            if text.starts_with(pair.0) && text.ends_with(";") {
+                let value = text[pair.0.len()..text.len() - 1]
+                if fast_rgb_property(pair.1, value) is .Some(d) { return Block { declarations:[move d] } }
+            }
+        }
+    }
+    let s = tokenize(text)
+    s.reader = reader
+    s.quirks = mode is .Yes
+    let b = Block {}
+    let i: u32 = 0
+    let z = end_of(s)
+    while i < z {
+        let a = i
+        while i < z && !(s.toks[i].kind is .Semi) { i = skip_one(s, i, z) }
+        let one = parse_decl(s, a, i)
+        if move one is .Some(decl) { b.declarations.push(move decl) }
+        i += 1
+    }
+    b
+}
+priv fn rgb_byte(v: str, mut at: u64) -> Option<u8> {
+    let n: u64 = 0
+    let first = at
+    while at < v.len() && v.byte(at) >= '0' && v.byte(at) <= '9' && at - first < 3 { n = n * 10 + (v.byte(at) - '0').to_u64(); at += 1 }
+    if at == first || n > 255 { return .None }
+    .Some(n.to_u8())
+}
+
+priv fn fast_rgb_property(name: str, value: str) -> Option<Declaration> {
+    let id = if name == "color" { prop.COLOR } else if name == "background-color" { prop.BACKGROUND_COLOR } else { return .None }
+    if !value.starts_with("rgb(") { return .None }
+    let at:u64 = 4
+    let .Some(r) = rgb_byte(value,mut at) else { return .None }
+    if at >= value.len() || value.byte(at) != ',' { return .None }; at += 1
+    while at < value.len() && value.byte(at) == ' ' { at += 1 }
+    let .Some(g) = rgb_byte(value,mut at) else { return .None }
+    if at >= value.len() || value.byte(at) != ',' { return .None }; at += 1
+    while at < value.len() && value.byte(at) == ' ' { at += 1 }
+    let .Some(b) = rgb_byte(value,mut at) else { return .None }
+    while at < value.len() && value.byte(at) == ' ' { at += 1 }
+    if at + 1 != value.len() || value.byte(at) != ')' { return .None }
+    .Some(Declaration { id, name:base.own(name), value:base.own(value), important:false, dynamic:false, counting:false, fields:[Field { id, v:.Color(base.Color { r,g,b,a:255 }) }] })
+}
+
+pub fn parse_property(name: str, value: str) -> Option<Declaration> {
+    if fast_rgb_property(name,value) is .Some(d) { return .Some(d) }
+    let src = tokenize("$name:$value")
+    let z = end_of(src)
+    if z < 2 || !(src.toks[0].kind is .Ident) || !(src.toks[1].kind is .Colon) || tok_text(src, 0).len() != name.len() { return .None }
+    let i: u32 = 2
+    while i < z {
+        if src.toks[i].kind is .Semi | .RBrace | .RBrk | .RPar || is_delim(src, i, '!') { return .None }
+        i = skip_one(src, i, z)
+    }
+    parse_decl(src, 0, z)
+}
+priv fn same_name(a: str, b: str) -> bool { if a.starts_with("--") { a == b } else { eq_lower(b, a) } }
+
+pub fn Block.get_property_value(b: Block, name: str) -> str {
+    let id = prop_find(name)
+    let value = ""
+    let priority = false
+    for d in b.declarations {
+        if priority && !d.important { continue }
+        if same_name(d.name, name) || (id != 0 && id == d.id) {
+            value = d.value.clone()
+            priority = d.important
+        } else {
+            for f in d.fields { if f.id == id { value = val_text(f.v); priority = d.important } }
+        }
+    }
+    value
+}
+pub fn Block.get_property_priority(b: Block, name: str) -> str {
+    let id = prop_find(name)
+    for d in b.declarations {
+        if !d.important { continue }
+        if same_name(d.name, name) || (id != 0 && id == d.id) { return "important" }
+        for f in d.fields { if f.id == id { return "important" } }
+    }
+    ""
+}
+priv fn covers(p: u16, id: u16) -> bool {
+    if p == id { return p != 0 }
+    if p < N_LOGICAL_END || id == 0 { return false }
+    if p == prop.ALL { return id < N_LONG && !(id is prop.UNICODE_BIDI | prop.DIRECTION) }
+    let sh = SHORTS[p - N_LOGICAL_END]
+    for i in 0..sh.n { if SHORT_LONGS[sh.from + i] == id { return true } }
+    false
+}
+pub fn Block.remove_property(mut b: Block, name: str) -> str {
+    let old = b.get_property_value(name)
+    let id = prop_find(name)
+    let decls = std.mem.take(mut b.declarations)
+    for d in move decls {
+        if same_name(d.name, name) || covers(id, d.id) { continue }
+        let split = false
+        for f in d.fields { if covers(id, f.id) { split = true; break } }
+        if !split { b.declarations.push(move d); continue }
+        // Removing a component of a shorthand must keep its other components.
+        for f in d.fields {
+            if covers(id, f.id) { continue }
+            b.declarations.push(Declaration { name: PROP_NAMES[f.id].clone(), id: f.id, value: val_text(f.v),
+                important: d.important, fields: [f.clone()] })
+        }
+    }
+    old
+}
+pub fn Block.set_css_text(mut b: Block, text: str) { b = parse_declarations(text) }
+pub fn Declaration.serialize(d: Declaration) -> str {
+    let out = ""
+    push_ident(mut out, d.name)
+    out.push(": ")
+    out.push(d.value)
+    if d.important { out.push(" !important") }
+    out.push(";")
+    out
+}
+pub fn Block.set_property(mut b: Block, name: str, value: str, important: bool) -> bool {
+    if value.is_empty() { b.remove_property(name); return true }
+    let one = parse_property(name, value)
+    if move one is .Some(d) {
+        d.important = important
+        b.remove_property(name)
+        b.declarations.push(move d)
+        return true
+    }
+    false
+}
+pub fn Block.serialize(b: Block) -> str {
+    let out = ""
+    for d in b.declarations {
+        if !out.is_empty() { out.push(" ") }
+        out.push(d.serialize())
+    }
+    out
+}
+
+priv fn four_ix(n: u64, i: u64) -> u64 {
+    if i < n { i } else if i == 3 && n > 1 { 1 } else { 0 }
+}
+/// Unitless pixels are a quirk of particular physical declarations.
+/// Do not enable them in functions or in a different shorthand that
+/// happens to use one of the same longhands (font, border, inset).
+priv fn quirky_pixels(p: u16, v: f64) -> bool {
+    (p >= prop.MARGIN_TOP && p <= prop.MARGIN_LEFT) ||
+    (p >= prop.TOP && p <= prop.LEFT) ||
+    p is prop.VERTICAL_ALIGN | prop.TEXT_INDENT | prop.WORD_SPACING | prop.LETTER_SPACING ||
+    (v >= 0.0 && ((p >= prop.WIDTH && p <= prop.MAX_HEIGHT) ||
+        (p >= prop.PADDING_TOP && p <= prop.PADDING_LEFT) ||
+        (p >= prop.BORDER_TOP_WIDTH && p <= prop.BORDER_LEFT_WIDTH) ||
+        p == prop.FONT_SIZE))
+}
+
+priv fn quad(s: Src, p: u16, mut i: u32, end: u32, radius: bool) -> Option<Vec<Val>> {
+    let vs: Vec<Val> = []
+    while i < end && vs.len() < 4 && !is_delim(s, i, '/') {
+        if radius { vs.push(parse_type(s, ty.LP0, mut i, end, 0)?) }
+        else if s.quirks && s.toks[i].kind is .Num && p is prop.MARGIN_TOP | prop.PADDING_TOP | prop.BORDER_TOP_WIDTH &&
+            quirky_pixels(p, s.toks[i].num) {
+            vs.push(.Dim { v: s.toks[i].num, u: .Px })
+            i += 1
+        } else { vs.push(parse_part(s, p, mut i, end)?) }
+        skip_ws(s, mut i, end)
+    }
+    if vs.is_empty() { return .None }
+    .Some(move vs)
+}
+
+priv fn expand(s: Src, p: u16, a: u32, z: u32) -> Option<Vec<Field>> {
+    if a >= z || p == 0 || p >= N_PROPS { return .None }
+    let global: u16 = if z == a + 1 && s.toks[a].kind is .Ident && is_wide(tok_kw(s, a)) { tok_kw(s, a) } else { 0 }
+    let out: Vec<Field> = []
+    if p < N_LOGICAL_END {
+        let v = if global != 0 { Val.Global(global) }
+            else if s.quirks && z == a + 1 && s.toks[a].kind is .Num && quirky_pixels(p, s.toks[a].num) {
+                Val.Dim { v: s.toks[a].num, u: .Px }
+            } else { parse_longhand(s, p, a, z)? }
+        out.reserve(1)
+        out.push(Field { id: p, v: move v })
+        return .Some(move out)
+    }
+    let sh = SHORTS[p - N_LOGICAL_END]
+    if sh.kind is .All {
+        if global == 0 { return .None }
+        for j in 1..N_LONG {
+            if j != prop.DIRECTION && j != prop.UNICODE_BIDI { out.push(Field { id: j, v: .Global(global) }) }
+        }
+        return .Some(move out)
+    }
+    for j in 0..sh.n { out.push(Field { id: SHORT_LONGS[sh.from + j], v: .Global(if global != 0 { global } else { kw.INITIAL }) }) }
+    if global != 0 { return .Some(move out) }
+    let i = a
+    match sh.kind {
+        .ListStyle => {
+            // "none" sets both image and type unless another component
+            // explicitly supplies one of them. Defer that choice until the end.
+            let none: u32 = 0
+            while i < z {
+                if s.toks[i].kind is .Ident && tok_kw(s, i) == kw.NONE {
+                    none += 1
+                    i += 1
+                } else {
+                    let before = i
+                    for j in 0..out.len() {
+                        if !(out[j].v is .Global(_)) { continue }
+                        if parse_part(s, out[j].id, mut i, z) is .Some(v) { out[j].v = v.clone(); break }
+                    }
+                    if i == before { return .None }
+                }
+                skip_ws(s, mut i, z)
+            }
+            if none != 0 {
+                let set: u32 = 0
+                for f in mut out {
+                    if f.id != prop.LIST_STYLE_POSITION && f.v is .Global(_) {
+                        f.v = .Kw(kw.NONE)
+                        set += 1
+                    }
+                }
+                if set < none { return .None }
+            }
+        }
+        .Box4 | .Radius => {
+            let r = sh.kind is .Radius
+            let x = quad(s, out[0].id, mut i, z, r)?
+            let y: Vec<Val> = []
+            if r && i < z && is_delim(s, i, '/') {
+                i += 1
+                skip_ws(s, mut i, z)
+                y = quad(s, out[0].id, mut i, z, true)?
+            }
+            for j in 0..4 {
+                let v = x[four_ix(x.len(), j)].clone()
+                if y.is_empty() { out[j].v = move v }
+                else { out[j].v = .Seq([move v, y[four_ix(y.len(), j)].clone()]) }
+            }
+        }
+        .Pair | .Both | .Range => {
+            let v = parse_part(s, out[0].id, mut i, z)?
+            skip_ws(s, mut i, z)
+            for f in mut out { f.v = v.clone() }
+            if i < z && !(sh.kind is .Both) { out[1].v = parse_part(s, out[1].id, mut i, z)? }
+            else if p == prop.PLACE_CONTENT && key(v) is kw.BASELINE | kw.LAST {
+                // A baseline position cannot be copied to justify-content.
+                out[1].v = .Kw(kw.START)
+            }
+        }
+        .WhiteSpace => {
+            let k = tok_kw(s, a)
+            if z == a + 1 && k is kw.NORMAL | kw.PRE | kw.NOWRAP | kw.PRE_LINE | kw.PRE_WRAP | kw.BREAK_SPACES {
+                out[0].v = .Kw(match k {
+                    kw.PRE | kw.PRE_WRAP => kw.PRESERVE
+                    kw.PRE_LINE => kw.PRESERVE_BREAKS
+                    kw.BREAK_SPACES => kw.BREAK_SPACES
+                    _ => kw.COLLAPSE
+                })
+                out[1].v = .Kw(if k is kw.PRE | kw.NOWRAP { kw.NOWRAP } else { kw.WRAP })
+                i = z
+            } else { any_short(s, mut out, mut i, z, sh.kind)? }
+        }
+        .TextBox => {
+            if z == a + 1 && tok_is(s, a, "normal") { i = z }
+            else {
+                any_short(s, mut out, mut i, z, sh.kind)?
+                // Whoever names an edge, or anything, wants to trim to it.
+                let named = false
+                for j in a..z { if tok_kw(s, j) is kw.NONE | kw.TRIM_START | kw.TRIM_END | kw.TRIM_BOTH { named = true } }
+                if !named { out[0].v = .Kw(kw.TRIM_BOTH) }
+            }
+        }
+        .Flex => {
+            if z == a + 1 && tok_is(s, a, "none") {
+                out[0].v = .Num(0.0)
+                out[1].v = .Num(0.0)
+                out[2].v = .Kw(kw.AUTO)
+                i = z
+            } else {
+                any_short(s, mut out, mut i, z, sh.kind)?
+                if out[0].v is .Global(_) { out[0].v = .Num(1.0) }
+                if out[1].v is .Global(_) { out[1].v = .Num(1.0) }
+                if out[2].v is .Global(_) { out[2].v = .Dim { v: 0.0, u: .Pct } }
+            }
+        }
+        .Font => {
+            while i < z {
+                if parse_part(s, prop.FONT_SIZE, mut i, z) is .Some(sz) { out[4].v = sz.clone(); break }
+                let old = i
+                for j in 0..4 {
+                    if !(out[j].v is .Global(_)) { continue }
+                    if parse_part(s, out[j].id, mut i, z) is .Some(v) { out[j].v = v.clone(); break }
+                }
+                if old == i { return .None }
+                skip_ws(s, mut i, z)
+            }
+            skip_ws(s, mut i, z)
+            if i < z && is_delim(s, i, '/') {
+                i += 1
+                out[5].v = parse_part(s, prop.LINE_HEIGHT, mut i, z)?
+            }
+            if out[4].v is .Global(_) { return .None }
+            out[6].v = parse_part(s, prop.FONT_FAMILY, mut i, z)?
+        }
+        .Grid | .GridTemplate => { grid_template(s, mut out, mut i, z)? }
+        .BorderImage => { border_image(s, mut out, mut i, z)? }
+        .FontSynthesis => { synthesize(s, mut out, mut i, z)? }
+        .SlashPairs => { slash_pairs(s, mut out, mut i, z)? }
+        .GridLines | .SlashPair => {
+            for j in 0..out.len() {
+                if j != 0 {
+                    if i >= z {
+                        if sh.kind is .GridLines {
+                            let src: u64 = if j == 3 { 1 } else { 0 }
+                            if out[src].v is .Ident(_) { out[j].v = out[src].v.clone() }
+                        }
+                        continue
+                    }
+                    if !is_delim(s, i, '/') { return .None }
+                    i += 1
+                }
+                out[j].v = parse_part(s, out[j].id, mut i, z)?
+                skip_ws(s, mut i, z)
+            }
+        }
+        .Background | .Mask | .Position | .Animation | .Transition | .Layers => {
+            layered(s, mut out, a, z, sh.kind)?
+            i = z
+        }
+        _ => { any_short(s, mut out, mut i, z, sh.kind)? }
+    }
+    skip_ws(s, mut i, z)
+    if i != z { return .None }
+    .Some(move out)
+}
+priv fn any_short(s: Src, mut out: Vec<Field>, mut i: u32, z: u32, kind: ShortKind) -> Option<bool> {
+    let border = kind is .Border | .BorderPair
+    let n: u64 = if border { 3 } else { out.len() }
+    while i < z {
+        let old = i
+        for slot in 0..n {
+            let j = if kind is .Transition { (slot + 1) % n } else { slot }
+            if !(out[j].v is .Global(_)) { continue }
+            // Both outline color and style admit auto. In the shorthand
+            // the first auto denotes the focus ring, not its color.
+            if out[j].id == prop.OUTLINE_COLOR && s.toks[i].kind is .Ident && tok_kw(s,i) == kw.AUTO {
+                let pending = false
+                for f in out { if f.id == prop.OUTLINE_STYLE && f.v is .Global(_) { pending = true } }
+                if pending { continue }
+            }
+            if kind is .Background | .Position | .Mask {
+                if (j == 1 && !(kind is .Position)) || (j == 0 && kind is .Position) {
+                    let save = i
+                    if parse_pos(s, mut i, z, 4, true, 0) is .Some(Val.Seq(pair)) {
+                        out[j].v = pair[0].clone()
+                        out[j + 1].v = pair[1].clone()
+                        skip_ws(s,mut i,z)
+                        if !(kind is .Position) && i < z && is_delim(s,i,'/') {
+                            i += 1
+                            let size = parse_part(s,out[3].id,mut i,z)?
+                            out[3].v = canonical_layer(out[3].id,size)?
+                        }
+                        break
+                    }
+                    i = save
+                }
+                if kind is .Position || j == 1 || j == 2 { continue }
+                if j == 3 { continue }
+            }
+            if kind is .Offset && j == 4 {
+                if !is_delim(s, i, '/') { continue }
+                i += 1
+                out[j].v = parse_part(s, out[j].id, mut i, z)?
+                break
+            }
+            if parse_part(s, out[j].id, mut i, z) is .Some(v) { out[j].v = v.clone(); break }
+        }
+        if i == old { return .None }
+        skip_ws(s, mut i, z)
+    }
+    if border {
+        let count: u64 = if kind is .Border { 12 } else { 6 }
+        for j in 3..count { out[j].v = out[j % 3].v.clone() }
+    }
+    .Some(true)
+}
+priv fn layered(s: Src, mut out: Vec<Field>, a: u32, z: u32, kind: ShortKind) -> Option<bool> {
+    let i = a
+    let layers: Vec<Vec<Val>> = []
+    for f in out { layers.push([]) }
+    while i < z {
+        let end = i
+        while end < z && !(s.toks[end].kind is .Comma) { end = skip_one(s, end, z) }
+        skip_ws(s, mut i, end)
+        if i == end || end + 1 == z { return .None }
+        any_short(s, mut out, mut i, end, kind)?
+        if kind is .Background | .Mask {
+            let index: u64 = if kind is .Background { 6 } else { 5 }
+            if !(out[index].v is .Global(_)) && out[index + 1].v is .Global(_) { out[index + 1].v = out[index].v.clone() }
+        }
+        for j in 0..out.len() {
+            if out[j].id == prop.BACKGROUND_COLOR {
+                if end < z && !(out[j].v is .Global(_)) { return .None }
+                continue
+            }
+            let v = std.mem.replace(mut out[j].v, Val.Global(kw.INITIAL))
+            // A list has no place for the word `initial`: what a layer leaves out is the value itself.
+            if v is .Global(kw.INITIAL) { v = initial_value(out[j].id) }
+            if v is .Commas(xs) && !xs.is_empty() { layers[j].push(xs[0].clone()) }
+            else { layers[j].push(move v) }
+        }
+        i = end + 1
+    }
+    for j in 0..out.len() {
+        if layers[j].is_empty() { continue }
+        if layers[j].len() == 1 { out[j].v = layers[j][0].clone() }
+        else { out[j].v = .Commas(std.mem.take(mut layers[j])) }
+    }
+    .Some(true)
+}

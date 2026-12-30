@@ -1,0 +1,245 @@
+namespace web
+
+pub struct Request {
+    pub destination: RequestDestination = .Empty
+    pub snapshot: js.Value = js.NULL
+    pub method: str = "GET"
+    pub url: str = ""
+    pub headers: js.Value = js.UNDEFINED
+    pub body: js.Value = js.NULL
+    pub referrer: str = "about:client"
+    pub policy: ReferrerPolicy = .Empty
+    pub mode: RequestMode = .Cors
+    pub credentials: RequestCredentials = .SameOrigin
+    pub cache: RequestCache = .Default
+    pub redirect: RequestRedirect = .Follow
+    pub integrity: str = ""
+    pub keepalive: bool = false
+    pub signal: js.Value = js.NULL
+    pub promise: js.Value = js.UNDEFINED
+    pub received: js.Value = js.UNDEFINED
+    pub id: u64 = 0
+    pub streaming: bool = false
+    pub blob_upload: bool = false
+    /// See `net.Request.disk_parts`.
+    pub disk_parts: Vec<(u64, u64)> = []
+    pub uploading: bool = false
+    pub listener: js.Value = js.UNDEFINED
+    pub quota: u64 = 0
+    pub held_head: Option<net.Head> = .None
+    pub held_data: Vec<u8> = []
+}
+pub fn Request.trace(r: Request, mut m: Trace) {
+    m.value(r.headers)
+    m.value(r.body)
+    m.value(r.snapshot)
+    m.value(r.signal)
+    m.value(r.promise)
+    m.value(r.listener)
+    m.value(r.received)
+}
+pub struct Response {
+    pub status: u16 = 200
+    pub text: str = ""
+    pub url: str = ""
+    pub redirected: bool = false
+    pub kind: ResponseType = .Default
+    pub headers: js.Value = js.UNDEFINED
+    pub body: js.Value = js.NULL
+}
+pub fn Response.trace(r: Response, mut m: Trace) { m.value(r.headers); m.value(r.body) }
+
+priv fn request_url(mut rt: js.Runtime, raw: str) -> str fails { js.Throw } {
+    // On its way to the network a URL is there several times, resolved, parsed and in the request.
+    rt.room(raw.len() * 8)?
+    let .Some(s) = rt.host.resolve(raw) else { fail rt.type_error("Failed to parse URL from $raw") }
+    if (try std.url.parse(s)) is .Ok(u) && !u.userinfo.is_empty() { fail rt.type_error("Request cannot be constructed from a URL that includes credentials: $raw") }
+    s
+}
+priv fn request_method(mut rt: js.Runtime, method: str) -> str fails { js.Throw } {
+    if !http_token(method) { fail rt.type_error("'$method' is not a valid HTTP method.") }
+    let upper = std.text.ascii_upper_str(method)
+    if upper is "CONNECT" | "TRACE" | "TRACK" { fail rt.type_error("'$method' HTTP method is unsupported.") }
+    if upper is "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" { return upper }
+    base.own(method)
+}
+priv fn copy_headers(mut rt: js.Runtime, v: js.Value, guard: str) -> js.Value {
+    let h = value_handle(rt,v)
+    let list: Vec<net.Header> = []
+    for field in rt.host.slots.headers.at[h.ix].list { header_change(mut list,guard,field.name,field.value,true) }
+    let names = rt.host.slots.headers.at[h.ix].names.clone()
+    let c = add_headers(mut rt,Headers { list:move list,guard:base.own(guard),names:move names })
+    wrap_headers(mut rt,c)
+}
+priv fn body_unusable(rt: js.Runtime, body: js.Value) -> bool {
+    if body.is_nullish() { return false }
+    let h = value_handle(rt,body)
+    ReadableStream_locked(rt,h) || rt.host.slots.readable_stream.at[h.ix].disturbed
+}
+priv fn extract_bytes(mut rt: js.Runtime, body: BodyInit) -> (Vec<u8>,str) fails { js.Throw } {
+    rt.host.network.body_files = .None
+    match body {
+        .Blob(h) => (rt.host.slots.blob.at[h.ix].data.clone(),Blob_type(rt,h))
+        .BufferSource(v) => {
+            // BodyInit does not opt in to [AllowShared]. Check the backing
+            // store even for views, before taking the byte snapshot.
+            let .Some(s) = js.platform_span(rt,v) else { fail rt.type_error("Invalid or shared BufferSource") }
+            (rt.buffers[s.0].slice(s.1,s.1+s.2),"")
+        }
+        .FormData(h) => multipart(mut rt,h)?
+        .URLSearchParams(h) => (std.bytes.of_str(URLSearchParams_to_string(rt,h)),"application/x-www-form-urlencoded;charset=UTF-8")
+        .Usv(s) => (std.bytes.of_str(s),"text/plain;charset=UTF-8")
+        .ReadableStream(_) => fail rt.type_error("Unexpected ReadableStream")
+    }
+}
+priv fn extract_body(mut rt: js.Runtime, body: BodyInit, headers: js.Value) -> js.Value fails { js.Throw } {
+    if body is .ReadableStream(h) {
+        let v = wrap_readable_stream(mut rt,h)
+        if body_unusable(rt,v) { fail rt.type_error("Stream is locked or disturbed") }
+        return v
+    }
+    let (b,mime) = extract_bytes(mut rt,body)?
+    let h = value_handle(rt,headers)
+    if !mime.is_empty() && !Headers_has(mut rt,h,"content-type")? { Headers_set(mut rt,h,"content-type",mime)? }
+    let s = bytes_stream(mut rt,move b)?
+    wrap_readable_stream(mut rt,s)
+}
+
+pub fn Request_new(mut rt: js.Runtime, input: RequestInfo, init: RequestInit) -> Handle fails { js.Throw } {
+    let r = match input {
+        .Request(h) => rt.host.slots.request.at[h.ix].clone()
+        .Usv(url) => Request { url:request_url(mut rt,url)? }
+    }
+    if !init.window.is_nullish() { fail rt.type_error("Only null is allowed for window") }
+    if init.method is .Some(m) { r.method = request_method(mut rt,m)? }
+    r.mode = init.mode ?? r.mode
+    r.credentials = init.credentials ?? r.credentials
+    r.cache = init.cache ?? r.cache
+    r.redirect = init.redirect ?? r.redirect
+    r.keepalive = init.keepalive ?? r.keepalive
+    r.policy = init.referrer_policy ?? r.policy
+    let parent = init.signal ?? value_handle(rt,r.signal)
+    if init.integrity is .Some(s) { r.integrity = s.clone() }
+    if init.referrer is .Some(s) {
+        if s.is_empty() { r.referrer = "" }
+        else {
+            let .Some(url) = rt.host.resolve(s) else { fail rt.type_error("Invalid referrer") }
+            r.referrer = if fetch_origin(url) == frame_origin(rt.host, rt.host.at) { url.clone() } else { "about:client" }
+        }
+    }
+    if r.mode is .Navigate && init.mode.is_none() { r.mode = .SameOrigin }
+    if r.mode is .Navigate { fail rt.type_error("Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.") }
+    if r.cache is .OnlyIfCached && !(r.mode is .SameOrigin) { fail rt.type_error("only-if-cached requires same-origin") }
+    if r.mode is .NoCors && !(r.method is "GET" | "HEAD" | "POST") { fail rt.type_error("Invalid no-cors method") }
+    let guard = if r.mode is .NoCors { "request-no-cors" } else { "request" }
+    if init.headers.is_some() || !r.headers.is_object() {
+        let h = make_headers(mut rt,init.headers,guard)?
+        r.headers = wrap_headers(mut rt,h)
+    } else { r.headers = copy_headers(mut rt,r.headers,guard) }
+    if (init.body.is_some() || r.body.is_object()) && r.method is "GET" | "HEAD" { fail rt.type_error("Request with GET/HEAD method cannot have body.") }
+    if init.body is .Some(b) {
+        r.streaming = b is .ReadableStream(_)
+        r.blob_upload = b is .Blob(_)
+        if r.streaming && (r.keepalive || init.duplex.is_none() || r.mode is .NoCors) { fail rt.type_error("Stream requires duplex: half, CORS or same-origin and no keepalive") }
+        r.body = extract_body(mut rt,b,r.headers)?
+        if std.mem.take(mut rt.host.network.body_files) is .Some(parts) { r.blob_upload = true; r.disk_parts = move parts }
+    } else if r.body.is_object() {
+        if body_unusable(rt,r.body) { fail rt.type_error("Body already used") }
+        let source = value_handle(rt,r.body)
+        let out = stream_fork(mut rt,source,false,false)?
+        r.body = out.0
+    }
+    if input is .Usv(_) { r.snapshot = blob_snapshot(mut rt,r.url) }
+    r.signal = fetch_signal(mut rt,parent)
+    add_request(mut rt,move r)
+}
+pub fn Request_method(rt: js.Runtime, this: Handle) -> str { rt.host.slots.request.at[this.ix].method.clone() }
+pub fn Request_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.request.at[this.ix].url.clone() }
+pub fn Request_headers(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.request.at[this.ix].headers }
+pub fn Request_destination(rt:js.Runtime, this:Handle) -> RequestDestination { rt.host.slots.request.at[this.ix].destination }
+pub fn Request_duplex() -> RequestDuplex { .Half }
+pub fn Request_referrer(rt: js.Runtime, this: Handle) -> str { rt.host.slots.request.at[this.ix].referrer.clone() }
+pub fn Request_referrer_policy(rt: js.Runtime, this: Handle) -> ReferrerPolicy { rt.host.slots.request.at[this.ix].policy }
+pub fn Request_mode(rt: js.Runtime, this: Handle) -> RequestMode { rt.host.slots.request.at[this.ix].mode }
+pub fn Request_credentials(rt: js.Runtime, this: Handle) -> RequestCredentials { rt.host.slots.request.at[this.ix].credentials }
+pub fn Request_cache(rt: js.Runtime, this: Handle) -> RequestCache { rt.host.slots.request.at[this.ix].cache }
+pub fn Request_redirect(rt: js.Runtime, this: Handle) -> RequestRedirect { rt.host.slots.request.at[this.ix].redirect }
+pub fn Request_integrity(rt: js.Runtime, this: Handle) -> str { rt.host.slots.request.at[this.ix].integrity.clone() }
+pub fn Request_keepalive(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.request.at[this.ix].keepalive }
+pub fn Request_is_reload_navigation() -> bool { false }
+pub fn Request_is_history_navigation() -> bool { false }
+pub fn Request_signal(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.request.at[this.ix].signal }
+pub fn Request_clone(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
+    let r = rt.host.slots.request.at[this.ix].clone()
+    if body_unusable(rt,r.body) { fail rt.type_error("Body already used") }
+    if r.body.is_object() {
+        let h = value_handle(rt,r.body)
+        let pair = stream_fork(mut rt,h,true,true)?
+        rt.host.slots.request.at[this.ix].body = pair.0
+        r.body = pair.1
+    }
+    r.headers = copy_headers(mut rt,r.headers,if r.mode is .NoCors { "request-no-cors" } else { "request" })
+    let parent = value_handle(rt,r.signal)
+    r.signal = fetch_signal(mut rt,parent)
+    add_request(mut rt,move r)
+}
+
+priv fn null_status(status: u16) -> bool { status is 101 | 103 | 204 | 205 | 304 }
+priv fn response_init(mut rt: js.Runtime, init: ResponseInit, has_body: bool) -> Response fails { js.Throw } {
+    if init.status < 200 || init.status > 599 { fail rt.range_error("The status provided (${init.status}) is outside the range [200, 599].") }
+    for i in 0..init.status_text.len() {
+        let b = init.status_text.byte(i)
+        if b == 127 || b < 32 && b != 9 { fail rt.type_error("Invalid status text") }
+    }
+    if has_body && null_status(init.status) { fail rt.type_error("Response with null body status cannot have body") }
+    let h = make_headers(mut rt,init.headers,"response")?
+    Response { status:init.status,text:init.status_text.clone(),headers:wrap_headers(mut rt,h) }
+}
+pub fn Response_new(mut rt: js.Runtime, body: Option<BodyInit>, init: ResponseInit) -> Handle fails { js.Throw } {
+    let r = response_init(mut rt,init,body.is_some())?
+    if body is .Some(b) { r.body = extract_body(mut rt,b,r.headers)? }
+    add_response(mut rt,move r)
+}
+pub fn Response_json_static(mut rt: js.Runtime, data: js.Value, init: ResponseInit) -> Handle fails { js.Throw } {
+    let v = rt.write_json(data)?
+    if v.is_undefined() { fail rt.type_error("Data is not JSON serializable") }
+    let r = response_init(mut rt,init,true)?
+    let h = value_handle(rt,r.headers)
+    if !Headers_has(mut rt,h,"content-type")? { Headers_set(mut rt,h,"content-type","application/json")? }
+    let text = rt.to_utf8(v)
+    let stream = bytes_stream(mut rt,std.bytes.of_str(text))?
+    r.body = wrap_readable_stream(mut rt,stream)
+    add_response(mut rt,move r)
+}
+pub fn Response_error(mut rt: js.Runtime) -> Handle {
+    let h = add_headers(mut rt,Headers { guard:"immutable" })
+    let headers = wrap_headers(mut rt,h)
+    add_response(mut rt,Response { status:0,kind:.Error,headers })
+}
+pub fn Response_redirect(mut rt: js.Runtime, url: str, status: u16) -> Handle fails { js.Throw } {
+    let .Some(value) = rt.host.resolve(url) else { fail rt.type_error("Invalid redirect URL") }
+    if !(status is 301 | 302 | 303 | 307 | 308) { fail rt.range_error("Invalid redirect status") }
+    let h = add_headers(mut rt,Headers { guard:"immutable",list:[net.Header { name:"location",value:value.clone() }] })
+    let headers = wrap_headers(mut rt,h)
+    add_response(mut rt,Response { status,headers })
+}
+pub fn Response_type(rt: js.Runtime, this: Handle) -> ResponseType { rt.host.slots.response.at[this.ix].kind }
+pub fn Response_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.response.at[this.ix].url.clone() }
+pub fn Response_redirected(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.response.at[this.ix].redirected }
+pub fn Response_status(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.response.at[this.ix].status }
+pub fn Response_ok(rt: js.Runtime, this: Handle) -> bool { let n = Response_status(rt,this); n >= 200 && n <= 299 }
+pub fn Response_status_text(rt: js.Runtime, this: Handle) -> str { rt.host.slots.response.at[this.ix].text.clone() }
+pub fn Response_headers(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.response.at[this.ix].headers }
+pub fn Response_clone(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
+    let r = rt.host.slots.response.at[this.ix].clone()
+    if body_unusable(rt,r.body) { fail rt.type_error("Body already used") }
+    if r.body.is_object() {
+        let h = value_handle(rt,r.body)
+        let pair = stream_fork(mut rt,h,true,true)?
+        rt.host.slots.response.at[this.ix].body = pair.0
+        r.body = pair.1
+    }
+    let guard = rt.host.slots.headers.at[value_handle(rt,r.headers).ix].guard.clone()
+    r.headers = copy_headers(mut rt,r.headers,guard)
+    add_response(mut rt,move r)
+}

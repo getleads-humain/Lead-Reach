@@ -1,0 +1,26 @@
+namespace layout
+
+test "percentage height chains constrain the intrinsic flex basis of images" {
+    for display in [css.Display.Block,css.Display.Flex] {
+        let p = page()
+        let row = style(.Flex)
+        row.width = px(300.0)
+        row.height = px(80.0)
+        row.align_items = .Center
+        let outer = add(mut p,0,move row)
+        let wrap = style(display)
+        wrap.height = .Len(.Pct(100.0))
+        wrap.max_height = .Len(.Pct(50.0))
+        wrap.align_items = .Center
+        let link = add(mut p,outer,move wrap)
+        let img = style(.Block)
+        img.height = .Len(.Pct(100.0))
+        img.max_width = .Len(.Pct(100.0))
+        let image = element(mut p,link,"img",move img)
+        p.images.insert(image,Replaced { w:360.0,h:120.0,ratio:3.0 })
+        let t = solve(p)
+        assert rect(t,link).w == 120.0
+        assert rect(t,link).h == 40.0
+        assert rect(t,image) == rect(t,link)
+    }
+}

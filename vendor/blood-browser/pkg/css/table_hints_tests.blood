@@ -1,0 +1,81 @@
+namespace css
+
+test "table border attribute supplies a cell frame but author style wins" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    let body = d.create_element("tbody")
+    let row = d.create_element("tr")
+    let cell = d.create_element("td")
+    let plain = d.create_element("td")
+    d.append(d.root,table)
+    d.append(table,body)
+    d.append(body,row)
+    d.append(row,cell)
+    d.append(row,plain)
+    d.set_attr(table,base.atom.BORDER,"1")
+    d.set_attr(plain,base.atom.STYLE,"border:none")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.pool[s.of_node[cell.ix]].border[0].width == 1.0
+    assert s.pool[s.of_node[plain.ix]].border[0].width == 0.0
+}
+
+test "range controls have no text-field frame" {
+    let d = dom.Document.new()
+    let node = d.create_element("input")
+    d.append(d.root,node)
+    d.set_attr(node,base.atom.TYPE,"range")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    let control = s.pool[s.of_node[node.ix]]
+    assert control.border[0].width == 0.0 && control.padding[0] == Len.Px(0.0)
+}
+
+test "checkable controls take their own UA margins" {
+    let d = dom.Document.new()
+    let node = d.create_element("input")
+    d.append(d.root,node)
+    d.set_attr(node,base.atom.TYPE,"checkbox")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    let v = s.pool[s.of_node[node.ix]]
+    assert v.margin[2] == LenAuto.Len(.Px(3.0)) && v.margin[3] == LenAuto.Len(.Px(4.0))
+}
+
+test "cell padding comes from the nearest table and respects cascade" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let cells:Vec<base.NodeId> = []
+    for padding in ["0","6"] {
+        let table = d.create_element("table")
+        d.append(root,table)
+        d.set_attr(table,base.atom.CELLPADDING,padding)
+        let tr = d.create_element("tr")
+        d.append(table,tr)
+        let td = d.create_element("td")
+        d.append(tr,td)
+        d.set_attr(td,base.atom.STYLE,"padding-left:12px")
+        cells.push(td)
+    }
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.pool[s.of_node[cells[0].ix]].padding[0] == Len.Px(0.0)
+    assert s.pool[s.of_node[cells[1].ix]].padding[0] == Len.Px(6.0)
+    assert s.pool[s.of_node[cells[1].ix]].padding[3] == Len.Px(12.0)
+}
+
+test "group rules request collapsed separators without an outer frame" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    let body = d.create_element("tbody")
+    d.append(d.root,table)
+    d.append(table,body)
+    let rules = d.atoms.intern("rules")
+    d.set_attr(table,rules,"groups")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    let group = s.pool[s.of_node[body.ix]]
+    assert s.texts[group.text].border_collapse is .Collapse
+    assert group.border[2].width == 1.0 && group.border[0].width == 1.0
+}

@@ -1,0 +1,222 @@
+/// Vertical and sideways writing in block containers. Lines are filled in the
+/// line's own coordinates, along and across, then turned into physical ones.
+/// Painting turns the glyphs.
+namespace layout
+
+/// Does this box lay out lines or blocks that run down (or up) the page?
+pub fn Ctx.turned(c:Ctx,b:u32) -> bool {
+    !(c.tx(b).mode is .HorizontalTb) && c.t.boxes[b].kind is .Block | .TableCell | .TableCaption && !c.has(b,W_RUBY)
+}
+
+/// Letters keep their heads up only in `vertical-*` text; `sideways-*` is a turned page.
+pub fn vertical_mode(m:css.WritingMode) -> bool { m is .VerticalRl | .VerticalLr }
+
+/// Margin, border and padding of an inline box as its line sees them.
+@derive(Copy)
+priv struct Sides { margin:base.Edges, border:base.Edges, padding:base.Edges }
+
+/// The start of a line that runs down is a box's top, and its upper side is the right one.
+priv fn along(m:css.WritingMode,e:base.Edges) -> base.Edges {
+    match m {
+        .HorizontalTb => e
+        .SidewaysLr => base.Edges { l:e.b,r:e.t,t:e.l,b:e.r }
+        _ => base.Edges { l:e.t,r:e.b,t:e.r,b:e.l }
+    }
+}
+
+priv fn sides(c:Ctx,b:u32,mode:css.WritingMode) -> Sides {
+    let x:view LBox = c.t.boxes[b]
+    if mode is .HorizontalTb { return Sides { margin:x.margin,border:x.border,padding:x.padding } }
+    Sides { margin:along(mode,x.margin),border:along(mode,x.border),padding:along(mode,x.padding) }
+}
+
+/// The border box height a vertical box chooses for itself: its text on one
+/// line if there is room, for otherwise it would never wrap.
+pub fn Ctx.turned_height(mut c:Ctx,b:u32,ch:f32) -> f32 {
+    let lim = c.height_limits(b,ch)
+    let own = c.height_of(b,c.st(b).height,ch)
+    if !own.is_nan() { return within(own,lim) }
+    let n = c.inline_measure(b)
+    let m = c.t.boxes[b].margin
+    let bp = c.bp_y(b)
+    let room = or_else(ch,c.t.viewport.h) - m.t - m.b - bp
+    within(fmax(n.0,fmin(n.1,room)) + bp,lim)
+}
+
+/// Shortest and longest a vertical box's lines can be.
+pub fn Ctx.inline_measure(mut c:Ctx,b:u32) -> (f32,f32) {
+    if c.line_spans.get_view(b) is .Some(v) { return v.to_owned() }
+    // A cycle through percentages finds nothing here.
+    if c.resuming { c.unsure = true }
+    c.line_spans.insert(b,(0.0,0.0))
+    let out = (0.0f32,0.0f32)
+    if c.has(b,W_INLINE) { out = c.lines_intrinsic(b) }
+    else {
+        let x = c.t.boxes[b].first
+        while x != NONE {
+            if !c.has(x,W_OOF | W_MARKER_OUT) {
+                let r = c.down(x)
+                out.0 = fmax(out.0,r.0)
+                out.1 = fmax(out.1,r.1)
+            }
+            x = c.t.boxes[x].next
+        }
+    }
+    out.1 = fmax(out.0,out.1)
+    c.line_spans.insert(b,out)
+    out
+}
+
+/// What a box adds to the length of a vertical line: its margin box's height.
+pub fn Ctx.down(mut c:Ctx,x:u32) -> (f32,f32) {
+    c.edges(x,0.0)
+    let m = c.t.boxes[x].margin
+    let own = c.height_of(x,c.st(x).height,std.f32.NAN)
+    if c.turned(x) && own.is_nan() {
+        let n = c.inline_measure(x)
+        let bp = c.bp_y(x)
+        let lim = c.height_limits(x,std.f32.NAN)
+        return (fmax(within(n.0 + bp,lim) + m.t + m.b,0.0),fmax(within(n.1 + bp,lim) + m.t + m.b,0.0))
+    }
+    if own.is_nan() || c.t.boxes[x].kind is .Replaced {
+        let sides = m.l + m.r
+        let w = c.contribution(x).1 - sides
+        // It wraps at the width its container has, if that is known.
+        let p = c.t.boxes[x].parent
+        if p != NONE {
+            let i = c.w[p].ls
+            let given = c.width_of(p,c.ls[i].width,std.f32.NAN,std.f32.NAN)
+            if !given.is_nan() { w = fmin(w,given - c.bp_x(p) - sides) }
+        }
+        w = fmax(0.0,w)
+        own = c.height_at(x,w,std.f32.NAN,std.f32.NAN)
+    }
+    let size = fmax(within(own,c.height_limits(x,std.f32.NAN)) + m.t + m.b,0.0)
+    (size,size)
+}
+
+/// How far the lines or blocks of `b` reach across the page when they are `h` long.
+pub fn Ctx.reach(mut c:Ctx,b:u32,h:f32) -> f32 {
+    let key = (b,std.f32.to_bits(h))
+    if c.reaches.get_view(key) is .Some(v) { return v.to_owned() }
+    if c.resuming { c.unsure = true }
+    c.reaches.insert(key,0.0)
+    let out = if c.has(b,W_INLINE) { c.turned_lines(b,h) } else { c.turned_blocks(b,std.f32.NAN,h) }
+    c.reaches.insert(key,out)
+    out
+}
+
+/// The used border box width of a vertical box whose `width` is auto.
+pub fn Ctx.turned_width(mut c:Ctx,b:u32,ch:f32) -> f32 {
+    let p = c.t.boxes[b].parent
+    let m = c.t.boxes[b].margin
+    let bp = c.bp_y(b)
+    let fills = !ch.is_nan() && c.st(b).height is .Auto && p != NONE && c.turned(p) && !c.has(b,W_OOF | W_FLOAT) && !c.t.boxes[b].inline_level
+    let h = if fills { within(ch - m.t - m.b,c.height_limits(b,ch)) } else { c.turned_height(b,ch) }
+    c.reach(b,fmax(0.0,h - bp)) + c.bp_x(b)
+}
+
+/// How wide a flex container is whose items stand one below the other in vertical text. NaN when something else is in it,
+/// or when it wraps: `intrinsic` answers for those.
+pub fn Ctx.turned_row(mut c:Ctx,b:u32) -> f32 {
+    if !(c.t.boxes[b].kind is .Flex) || !row_axis(c.st(b).flex_direction) || !(c.st(b).flex_wrap is .NoWrap) { return std.f32.NAN }
+    let w:f32 = std.f32.NAN
+    let x = c.t.boxes[b].first
+    while x != NONE {
+        if !c.has(x,W_OOF) {
+            if !c.turned(x) { return std.f32.NAN }
+            c.edges(x,0.0)
+            let m = c.t.boxes[x].margin
+            let i = c.w[x].ls
+            let own = c.width_of(x,c.ls[i].width,std.f32.NAN,std.f32.NAN)
+            if own.is_nan() { own = c.turned_width(x,std.f32.NAN) }
+            w = fmax(or_else(w,0.0),own + m.l + m.r)
+        }
+        x = c.t.boxes[x].next
+    }
+    if w.is_nan() { w } else { w + c.bp_x(b) }
+}
+
+pub fn Ctx.turned_lines(mut c:Ctx,b:u32,h:f32) -> f32 {
+    let f = Bfc { y:0.0 }
+    let k = Cont { b,bx:0.0,x:0.0,w:h,ph:std.f32.NAN,resolved:true,top:0.0 }
+    c.layout_lines(mut f,mut k)
+    f.y
+}
+
+/// Stack blocks across the page. With a width that isn't known yet, only measure.
+pub fn Ctx.turned_blocks(mut c:Ctx,b:u32,w:f32,h:f32) -> f32 {
+    let reverse = c.tx(b).mode is .VerticalRl | .SidewaysRl
+    let left = c.left_edge(b)
+    let top = c.top_edge(b)
+    let inline_reverse = axis_reverse(c,b,false)
+    let offset:f32 = 0.0
+    // The margin of the block before, which collapses with the next.
+    let kept:f32 = 0.0
+    let x = c.t.boxes[b].first
+    while x != NONE {
+        if c.has(x,W_OOF) {
+            c.w[x].sx = left + (if reverse { or_else(w,0.0) - offset } else { offset })
+            c.w[x].sy = top + (if inline_reverse { h } else { 0.0 })
+            c.w[x].ey = if inline_reverse { 2 } else { 0 }
+            c.w[x].ex = if reverse { 2 } else { 0 }
+        } else {
+            c.edges(x,w)
+            let m = c.t.boxes[x].margin
+            let before = if reverse { m.r } else { m.l }
+            let after = if reverse { m.l } else { m.r }
+            // Only a box that runs the same way fills the length of the line; a horizontal one is as high as its text.
+            let auto = c.st(x).height is .Auto && !(c.t.boxes[x].kind is .Replaced) && !(c.tx(x).mode is .HorizontalTb)
+            let width = c.auto_width(x,w,h,w - m.l - m.r,true)
+            offset += if kept > 0.0 && before > 0.0 { fmax(kept,before) - kept } else { before }
+            if !w.is_nan() {
+                let height = if auto { within(h - m.t - m.b,c.height_limits(x,h)) } else { std.f32.NAN }
+                c.layout_box(x,width,height,auto,w,h)
+                c.set_relative(x,w,h)
+                c.t.boxes[x].x = left + (if reverse { w - offset - width } else { offset }) + c.w[x].rx
+                c.t.boxes[x].y = top + (if inline_reverse { h - m.b - c.t.boxes[x].h } else { m.t }) + c.w[x].ry
+            }
+            offset += width + after
+            kept = after
+        }
+        x = c.t.boxes[x].next
+    }
+    offset
+}
+
+/// A vertical block container `w` across and `h` down.
+priv fn vertical(mut c:Ctx,b:u32,w:f32,h:f32) -> f32 {
+    // It may have been laid out before, and what it did then still shows.
+    if c.resuming { c.unsure = true }
+    if !c.has(b,W_INLINE) {
+        let _reach = c.turned_blocks(b,w,h)
+        return h
+    }
+    let mode = c.tx(b).mode
+    let left = c.left_edge(b)
+    let top = c.top_edge(b)
+    let _reach = c.turned_lines(b,h)
+    c.settle(b,0.0,0.0)
+    for i in c.t.boxes[b].lines_from..c.t.boxes[b].lines_to {
+        let l = c.t.lines[i]
+        let x = left + (if mode is .VerticalRl | .SidewaysRl { w - l.y - l.h } else { l.y })
+        c.t.lines[i].x = x
+        c.t.lines[i].y = if mode is .SidewaysLr { top + h - l.x - l.w } else { top + l.x }
+        c.t.lines[i].w = l.h
+        c.t.lines[i].h = l.w
+        for j in l.from..l.to {
+            let r = c.t.frags[j]
+            // The upper side of a line that runs down is on its right.
+            c.t.frags[j].x = x + (if mode is .SidewaysLr { r.y - l.y } else { l.h - (r.y - l.y) - r.h })
+            c.t.frags[j].y = if mode is .SidewaysLr { top + h - r.x - r.w } else { top + r.x }
+            c.t.frags[j].w = r.h
+            c.t.frags[j].h = r.w
+            if !(c.t.boxes[r.box].kind is .Inline | .Text | .Break) {
+                c.t.boxes[r.box].x = c.t.frags[j].x
+                c.t.boxes[r.box].y = c.t.frags[j].y
+            }
+        }
+    }
+    c.inline_bounds(b)
+    h
+}

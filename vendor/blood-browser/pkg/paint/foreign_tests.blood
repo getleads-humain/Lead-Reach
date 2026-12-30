@@ -1,0 +1,91 @@
+namespace paint
+
+test "foreignObject paints HTML in a clipped translated viewport" {
+    let pg = page(100.0,60.0)
+    let b = add_box(mut pg,1,"img",rect(0.0,0.0,100.0,60.0),base.TRANSPARENT)
+    pg.t.boxes[b].kind = .Replaced
+    let d = dom.Document.new()
+    let root = d.root
+    let svg = element(mut d,root,"svg",[("viewBox","0 0 100 60")])
+    let foreign = element(mut d,svg,"foreignObject",[("x","10"),("y","20"),("width","40"),("height","10")])
+    let div = d.create_element("div")
+    d.append(foreign,div)
+    d.set_attr(div,base.atom.STYLE,"background:lime;height:30px;width:50%")
+    let _ = pg.im.add_node(pg.t.boxes[b].node,.Vector(move d))
+    let bm = shot(mut pg)
+    assert pixel(bm,11,21) == rgb(0,255,0)
+    assert pixel(bm,31,21) == base.WHITE && pixel(bm,11,31) == base.WHITE
+}
+
+test "foreignObject text survives recording independently of outer fragment IDs" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    let svg = element(mut d,html,"svg",[("width","180"),("height","80")])
+    let foreign = element(mut d,svg,"foreignObject",[("width","180"),("height","80")])
+    let div = d.create_element("div")
+    d.append(foreign,div)
+    let text = d.create_text("Inside")
+    d.append(div,text)
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media { print:true })
+    let st = e.style_all(mut d)
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:240.0,h:120.0 } })
+    let list = display_list(tree,d,st,mut db,Images.new(),rect(0.0,0.0,240.0,120.0))
+    let label = false
+    for op in list {
+        assert !(op is .Text(_,_,_,_))
+        if op is .Label(_,s,_,_,_,owner) && s == "Inside" { assert owner.is_none(); label = true }
+    }
+    assert label
+}
+
+test "record elided runs with a visible prefix and the ellipsis cluster" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    let div = d.create_element("div")
+    d.append(html,div)
+    d.set_attr(div,base.atom.STYLE,"width:72px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis")
+    let text = d.create_text("visible prefix hidden tail")
+    d.append(div,text)
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media { print:true })
+    let st = e.style_all(mut d)
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:240.0,h:120.0 } })
+    let ops = display_list(t,d,st,mut db,Images.new(),rect(0.0,0.0,240.0,120.0))
+    let found = false
+    for op in ops {
+        if op is .Label(run,label,_,_,_,owner) && label.starts_with("vis") {
+            assert owner == text
+            assert label.ends_with("…") && !label.contains("hidden")
+            assert run.glyphs[run.glyphs.len()-1].cluster == label.len()-3
+            found = true
+        }
+    }
+    assert found
+}
+
+test "foreignObject uses author geometry over presentation attributes" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    let svg = element(mut d,html,"svg",[("width","120"),("height","80")])
+    let foreign = element(mut d,svg,"foreignObject",[("width","1"),("height","1")])
+    let div = d.create_element("div")
+    d.append(foreign,div)
+    d.set_attr(div,base.atom.STYLE,"background:lime;height:40px")
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("""
+    svg { display:block }
+    foreignObject { display:block; font-size:10px; x:1em; y:20px; width:4em; height:10px; container-type:size }
+    @container (width:40px) { div { background:red!important } }
+    ""","")])
+    let st = e.style_all(mut d)
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:140.0,h:100.0 } })
+    let bm = render(tree,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,140.0,100.0) })
+    assert pixel(bm,11,21) == rgb(0,255,0)
+    assert pixel(bm,49,29) == rgb(0,255,0)
+    assert pixel(bm,51,21) == base.WHITE && pixel(bm,11,31) == base.WHITE
+}

@@ -1,0 +1,28 @@
+namespace web
+
+/// The expected texts are Chrome's.
+test "a space beside generated content stays, though the content itself adds no text" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <style>.b::before{content:'X'}.i::before{content:'';display:inline-block;width:5px}.e::before{content:''}.a::after{content:'|'}
+        .ab::after{content:'';position:absolute}.f::before{content:'';float:left}.sp::before{content:'x '}li{display:inline-block}</style>
+        <ul><li><a class=b> <span>One</span> </a></li><li><a class=b> <span>Two</span> </a></li></ul>
+        <ul><li><a class=i> <span>One</span> </a></li><li><a class=i> <span>Two</span> </a></li></ul>
+        <ul><li><a class=e> <span>One</span> </a></li><li><a class=e> <span>Two</span> </a></li></ul>
+        <ul><li class=a><a>One</a> </li><li class=a><a>Two</a> </li></ul>
+        <ul><li class=ab><a>One</a> </li><li class=ab><a>Two</a> </li></ul>
+        <ul><li class=f> <a>One</a> </li><li class=f> <a>Two</a> </li></ul>
+        <ul><li class=sp> <a>One</a> </li><li class=sp> <a>Two</a> </li></ul>
+        <ul>One <b class=b> Two</b> <i class=a>Three </i> Four</ul>
+        """)
+    assert run(mut rt, "Array.from(document.querySelectorAll('ul'),n=>n.innerText).join('/')") ==
+        " One Two/ One Two/OneTwo/One Two /OneTwo/OneTwo/OneTwo/One  Two Three  Four"
+}
+
+test "upper case follows the element's language" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<body style='text-transform:uppercase'><p lang=az>təlim piyada</p><p lang=el>μάιος</p><p lang=en>təlim</p>")
+    assert run(mut rt, "Array.from(document.querySelectorAll('p'),n=>n.innerText).join('/')") == "TƏLİM PİYADA/ΜΑΪΟΣ/TƏLIM"
+}

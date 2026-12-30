@@ -1,0 +1,58 @@
+namespace html
+
+test "labels, BOM precedence, single-byte and replacement decoders" {
+    assert decode(b"\x80\x91", " ASCII\t") == "€‘"
+    assert decode(b"\xC0\xE1", "windows-1251") == "Аб"
+    assert decode(b"\x80\xff", "x-user-defined") == "\u{f780}\u{f7ff}"
+    assert decode(b"abc", "iso-2022-kr") == "�"
+    assert decode(b"\xFE\xFF\x00a\xD8\x3D\xDE\x00", "utf-8") == "a😀"
+    assert decode(b"\x61\x00\x3D\xD8\x00\xDE", "utf-16le") == "a😀"
+    assert decode(b"\xE2\x82!", "utf-8") == "�!"
+    for i in 0..LABELS.len() { assert (encoding_name(LABELS[i]) ?? "") == ENCODINGS[LABEL_OF[i]] }
+}
+
+test "legacy multibyte indexes, state transitions and malformed input" {
+    assert decode(b"\xD6\xD0\xCE\xC4", "gbk") == "中文"
+    assert decode(b"\x90\x30\x81\x30", "gb18030") == "\u{10000}"
+    assert decode(b"\x81\x30\x81!", "gb18030") == "�0�!"
+    assert decode(b"\xA4\xA4\xA4\xE5", "big5") == "中文"
+    assert decode(b"\x88\x62", "big5") == "Ê\u{304}"
+    assert decode(b"\xC6\xFC\xCB\xDC", "euc-jp") == "日本"
+    assert decode(b"\x93\xFA\x96\x7B", "shift_jis") == "日本"
+    assert decode(b"\x1B\x24\x42\x46\x7C\x4B\x5C\x1B\x28\x42!", "iso-2022-jp") == "日本!"
+    assert decode(b"\x1B\x28\x42\x1B\x28\x42A", "iso-2022-jp") == "�A"
+    assert decode(b"\xC7\xD1\xB1\xDB", "euc-kr") == "한글"
+}
+
+test "stateful late charset changes must replay even ASCII prefixes" {
+    let source = "<!--"
+    for _ in 0..1200 { source.push(" ") }
+    source.push("--><meta charset=iso-2022-jp>")
+    let d = parse(source, Options {})
+    assert d.encoding == "ISO-2022-JP"
+}
+
+/// `\u{e6}` is the letter that the byte 0xBF stands for in ISO-8859-2 as `ż`.
+test "a late meta in a long head counts for the title before it, and one behind the head doesn't" {
+    let pad: str = ""
+    for _ in 0..1100 { pad.push("x") }
+    let head = "<html><head><script>var s='</b><p>$pad'</script><!-- <body> --><title>"
+    let late = "</title><link rel=icon href=x><META http-equiv=Content-Type content='text/html; charset=iso-8859-2'></head><body>"
+    let bytes: Vec<u8> = std.bytes.of_str(head)
+    bytes.push(0xBF)
+    bytes.push_bytes(std.bytes.of_str(late))
+    // In pieces, as they come from the network.
+    let p = Parser.new(Options {})
+    let doc = dom.Document.new()
+    for i in 0..bytes.len() / 300 + 1 {
+        p.feed(mut doc, bytes.view_of()[std.num.min(i * 300, bytes.len())..std.num.min((i + 1) * 300, bytes.len())])
+        let _ = p.run(mut doc)
+    }
+    p.finish()
+    while !(p.run(mut doc) is .Done) {}
+    assert doc.text_content(doc.root).contains("ż") && p.late_encoding() == ""
+    // Behind the first tag of the body the page is read as it comes.
+    assert head_scan("<head><title>x</title><p>$pad<meta charset=iso-8859-2>") is .Over
+    assert head_scan("<head><title>x</title></head><meta charset=iso-8859-2>") is .Over
+    assert head_scan("<head><style>$pad") is .More && head_scan("<head><meta name=a content=b><meta charset") is .More
+}

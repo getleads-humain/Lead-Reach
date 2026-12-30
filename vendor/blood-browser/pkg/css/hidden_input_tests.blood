@@ -1,0 +1,21 @@
+namespace css
+
+test "a form-wide display rule cannot create a line box for a hidden input" {
+    let d = dom.Document.new()
+    let form = d.create_element("form")
+    let token = d.create_element("input")
+    let plain = d.create_element("input")
+    d.append(d.root,form)
+    d.append(form,token)
+    d.append(form,plain)
+    d.set_attr(token,base.atom.TYPE,"HiDdEn")
+    d.set_attr(plain,base.atom.HIDDEN,"")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("input{display:inline-block!important}","")])
+    let s = e.style_all(mut d)
+    assert s.pool[s.of_node[token.ix]].display is .None
+    assert s.pool[s.of_node[plain.ix]].display is .InlineBlock
+    d.set_attr(token,base.atom.TYPE,"text")
+    e.restyle(mut d,mut s)
+    assert s.pool[s.of_node[token.ix]].display is .InlineBlock
+}

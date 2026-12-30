@@ -1,0 +1,367 @@
+namespace web
+
+pub struct PerformanceEntry {
+    priv clock: ResourceClock = ResourceClock {}
+    priv metrics: Vec<js.Value> = []
+    priv name: str = ""
+    priv kind: str = ""
+    priv start: f64 = 0.0
+    priv duration: f64 = 0.0
+    priv detail: js.Value = js.NULL
+    /// What entries of win_vitals.blood have besides.
+    priv numbers: Vec<f64> = []
+    priv texts: Vec<str> = []
+}
+pub fn PerformanceEntry.trace(e: PerformanceEntry, mut m: Trace) {
+    m.value(e.detail)
+    for v in e.metrics { m.value(v) }
+}
+
+pub fn PerformanceEntry_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.performance_entry.at[this.ix].name.clone() }
+pub fn PerformanceEntry_entry_type(rt: js.Runtime, this: Handle) -> str { rt.host.slots.performance_entry.at[this.ix].kind.clone() }
+pub fn PerformanceEntry_start_time(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.performance_entry.at[this.ix].start }
+pub fn PerformanceEntry_duration(rt: js.Runtime, this: Handle) -> f64 {
+    let entry: view PerformanceEntry = rt.host.slots.performance_entry.at[this.ix]
+    if entry.kind == "navigation" { rt.host.platform.realm.timing.load_end } else { entry.duration }
+}
+pub fn PerformanceEntry_navigation_id() -> u64 { 0 }
+pub fn PerformanceMark_detail(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.performance_entry.at[this.ix].detail }
+pub fn PerformanceMeasure_detail(rt: js.Runtime, this: Handle) -> js.Value { PerformanceMark_detail(rt, this) }
+
+pub fn PerformanceEntry_to_json(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let o = rt.new_object()
+    let kind = PerformanceEntry_entry_type(rt, this)
+    win_text(mut rt, o, "name", PerformanceEntry_name(rt, this))
+    win_text(mut rt, o, "entryType", kind)
+    win_put(mut rt, o, "startTime", js.Value.num(PerformanceEntry_start_time(rt, this)))
+    win_put(mut rt, o, "duration", js.Value.num(PerformanceEntry_duration(rt, this)))
+    if kind == "navigation" || kind == "resource" {
+        win_text(mut rt, o, "initiatorType", PerformanceResourceTiming_initiator_type(rt, this))
+        win_text(mut rt, o, "nextHopProtocol", PerformanceResourceTiming_next_hop_protocol(rt, this))
+        let times: Vec<(str, f64)> = [
+            ("workerStart", 0.0), ("redirectStart", 0.0), ("redirectEnd", 0.0), ("fetchStart", PerformanceResourceTiming_fetch_start(rt, this))
+            ("domainLookupStart", resource_start(rt, this)), ("domainLookupEnd", resource_start(rt, this)), ("connectStart", resource_start(rt, this)), ("connectEnd", resource_start(rt, this))
+            ("secureConnectionStart", PerformanceResourceTiming_secure_connection_start(rt, this)), ("requestStart", resource_start(rt, this))
+            ("firstInterimResponseStart", 0.0), ("finalResponseHeadersStart", PerformanceResourceTiming_final_response_headers_start(rt, this))
+            ("responseStart", PerformanceResourceTiming_response_start(rt, this)), ("responseEnd", PerformanceResourceTiming_response_end(rt, this))
+            ("transferSize", PerformanceResourceTiming_transfer_size(rt, this).to_f64()), ("encodedBodySize", PerformanceResourceTiming_encoded_body_size(rt, this).to_f64())
+            ("decodedBodySize", PerformanceResourceTiming_decoded_body_size(rt, this).to_f64()), ("responseStatus", PerformanceResourceTiming_response_status(rt, this).to_f64())
+        ]
+        for x in times { win_put(mut rt, o, x.0, js.Value.num(x.1)) }
+        let entries = PerformanceResourceTiming_server_timing(mut rt, this)
+        let metrics = rt.new_array(entries)
+        win_put(mut rt, o, "serverTiming", metrics)
+    }
+    if kind == "navigation" {
+        win_put(mut rt,o,"unloadEventStart",js.Value.num(PerformanceNavigationTiming_unload_event_start()))
+        win_put(mut rt,o,"unloadEventEnd",js.Value.num(PerformanceNavigationTiming_unload_event_end()))
+        win_put(mut rt,o,"redirectCount",js.Value.uint(PerformanceNavigationTiming_redirect_count(rt).to_u64()))
+        win_text(mut rt, o, "type", "navigate")
+        win_put(mut rt, o, "domInteractive", js.Value.num(PerformanceNavigationTiming_dom_interactive(rt)))
+        win_put(mut rt, o, "domContentLoadedEventStart", js.Value.num(PerformanceNavigationTiming_dom_content_loaded_event_start(rt)))
+        win_put(mut rt, o, "domContentLoadedEventEnd", js.Value.num(PerformanceNavigationTiming_dom_content_loaded_event_end(rt)))
+        win_put(mut rt, o, "domComplete", js.Value.num(PerformanceNavigationTiming_dom_complete(rt)))
+        win_put(mut rt, o, "loadEventStart", js.Value.num(PerformanceNavigationTiming_load_event_start(rt)))
+        win_put(mut rt, o, "loadEventEnd", js.Value.num(PerformanceNavigationTiming_load_event_end(rt)))
+    }
+    if kind == "mark" || kind == "measure" { win_put(mut rt, o, "detail", PerformanceMark_detail(rt, this)) }
+    // Scripts that report these read the fields from here, and map over `attribution` without looking.
+    let more: [str] = match kind {
+        "longtask" => ["attribution"]
+        "taskattribution" => ["containerType", "containerSrc", "containerId", "containerName"]
+        "event" | "first-input" => ["interactionId", "processingStart", "processingEnd", "cancelable"]
+        "largest-contentful-paint" => ["renderTime", "loadTime", "size", "id", "url"]
+        _ => []
+    }
+    if !more.is_empty() {
+        let me = wrap_performance_entry(mut rt, this)
+        for name in more {
+            let v = rt.get_str(me, name) catch { js.Throw { .. } => js.UNDEFINED }
+            win_put(mut rt, o, name, v)
+        }
+    }
+    o
+}
+pub fn Performance_to_json(mut rt: js.Runtime) -> js.Value {
+    let o = rt.new_object()
+    win_put(mut rt, o, "timeOrigin", js.Value.num(Performance_time_origin(rt)))
+    if rt.host.platform.realm.worker_cls == 0 {
+        let timing = PerformanceTiming_to_json(mut rt)
+        let navigation = PerformanceNavigation_to_json(mut rt)
+        win_put(mut rt, o, "timing", timing)
+        win_put(mut rt, o, "navigation", navigation)
+    }
+    o
+}
+
+priv fn timing_reserved(s: str) -> bool {
+    match s {
+        "navigationStart" | "unloadEventStart" | "unloadEventEnd" | "redirectStart" | "redirectEnd" |
+        "fetchStart" | "domainLookupStart" | "domainLookupEnd" | "connectStart" | "connectEnd" |
+        "secureConnectionStart" | "requestStart" | "responseStart" | "responseEnd" | "domLoading" |
+        "domInteractive" | "domContentLoadedEventStart" | "domContentLoadedEventEnd" |
+        "domComplete" | "loadEventStart" | "loadEventEnd" => true
+        _ => false
+    }
+}
+
+priv fn timing_detail(mut rt: js.Runtime, detail: js.Value) -> js.Value fails { js.Throw } {
+    if detail.is_undefined() { js.NULL } else { clone_value(mut rt, detail)? }
+}
+
+pub fn PerformanceMark_new(mut rt: js.Runtime, move name: str, opts: PerformanceMarkOptions) -> Handle fails { js.Throw } {
+    if timing_reserved(name) { fail win_error(mut rt, "SyntaxError", "Reserved performance timing name") }
+    let start = opts.start_time ?? Performance_now(rt)
+    if start < 0.0 { fail rt.type_error("Negative start time") }
+    let detail = timing_detail(mut rt, opts.detail)?
+    rt.host.slots.performance_entry.add(PerformanceEntry { name: move name, start, detail, kind: "mark" }, CLS_PERFORMANCE_MARK)
+}
+
+priv fn publish_entry(mut rt: js.Runtime, h: Handle) {
+    let v = wrap_performance_entry(mut rt, h)
+    let root = rt.root(v)
+    let time = PerformanceEntry_start_time(rt, h)
+    let i = rt.host.platform.realm.timeline.len()
+    while i > 0 && PerformanceEntry_start_time(rt, rt.host.platform.realm.timeline[i-1].0) > time { i -= 1 }
+    let _ = try rt.host.platform.realm.timeline.insert(i, (h, root))
+    let kind = PerformanceEntry_entry_type(rt, h)
+    for j in 0..rt.host.slots.performance_observer.at.len() {
+        if rt.host.slots.performance_observer.at[j].kinds.contains(kind) && !(kind == "event" && rt.host.slots.performance_entry.at[h.ix].duration < rt.host.slots.performance_observer.at[j].least) {
+            rt.host.slots.performance_observer.at[j].queue.push(v)
+            schedule_observer(mut rt, j.to_u32())
+        }
+    }
+}
+
+pub fn Performance_mark(mut rt: js.Runtime, move name: str, opts: PerformanceMarkOptions) -> Handle fails { js.Throw } {
+    if rt.host.platform.realm.timeline.len() >= 65536 { fail rt.range_error("Performance timeline full") }
+    let h = PerformanceMark_new(mut rt, move name, opts)?
+    publish_entry(mut rt, h)
+    h
+}
+
+priv fn mark_time(mut rt: js.Runtime, v: js.Value) -> f64 fails { js.Throw } {
+    if v.is_number() {
+        let n = v.as_num()
+        if n < 0.0 || !n.is_finite() { fail rt.type_error("Invalid timestamp") }
+        return n
+    }
+    let name = rt.to_text(v)?
+    if name == "navigationStart" { return 0.0 }
+    let stamp = match name {
+        "domInteractive" => PerformanceNavigationTiming_dom_interactive(rt)
+        "domContentLoadedEventStart" => PerformanceNavigationTiming_dom_content_loaded_event_start(rt)
+        "domContentLoadedEventEnd" => PerformanceNavigationTiming_dom_content_loaded_event_end(rt)
+        "domComplete" => PerformanceNavigationTiming_dom_complete(rt)
+        "loadEventStart" => PerformanceNavigationTiming_load_event_start(rt)
+        "loadEventEnd" => PerformanceNavigationTiming_load_event_end(rt)
+        _ => 0.0
+    }
+    if stamp > 0.0 { return stamp }
+    let index = rt.host.platform.realm.timeline.len()
+    while index > 0 {
+        index -= 1
+        let e: view PerformanceEntry = rt.host.slots.performance_entry.at[rt.host.platform.realm.timeline[index].0.ix]
+        if e.kind == "mark" && e.name == name { return e.start }
+    }
+    if timing_reserved(name) { fail win_error(mut rt, "InvalidAccessError", "Timing not available") }
+    fail win_error(mut rt, "SyntaxError", "The mark '$name' does not exist.")
+}
+
+pub fn Performance_measure(mut rt: js.Runtime, move name: str, options: js.Value, end_mark: Option<str>) -> Handle fails { js.Throw } {
+    let start = 0.0
+    let end = Performance_now(rt)
+    let detail = js.NULL
+    if options.is_object() {
+        let data = rt.get_str(options, "detail")?
+        let d = rt.get_str(options, "duration")?
+        let b = rt.get_str(options, "end")?
+        let a = rt.get_str(options, "start")?
+        if !data.is_undefined() || !d.is_undefined() || !a.is_undefined() || !b.is_undefined() {
+            if end_mark.is_some() || (a.is_undefined() && b.is_undefined()) || (!a.is_undefined() && !b.is_undefined() && !d.is_undefined()) {
+                fail rt.type_error("Invalid measure options")
+            }
+        }
+        if !b.is_undefined() { end = mark_time(mut rt, b)? }
+        if !a.is_undefined() { start = mark_time(mut rt, a)? }
+        if !d.is_undefined() {
+            let duration = rt.to_number(d)?
+            if !duration.is_finite() || duration < 0.0 { fail rt.type_error("Invalid duration") }
+            if a.is_undefined() { start = end - duration } else { end = start + duration }
+        }
+        detail = timing_detail(mut rt, data)?
+    } else if !options.is_nullish() {
+        let s = rt.to_string(options)?
+        start = mark_time(mut rt, s)?
+    }
+    if end_mark is .Some(s) {
+        let v = rt.str(s)
+        end = mark_time(mut rt, v)?
+    }
+    if rt.host.platform.realm.timeline.len() >= 65536 { fail rt.range_error("Performance timeline full") }
+    let h = rt.host.slots.performance_entry.add(PerformanceEntry { name: move name, kind: "measure", start, duration: end - start, detail }, CLS_PERFORMANCE_MEASURE)
+    publish_entry(mut rt, h)
+    h
+}
+
+priv fn matches_entry(e: PerformanceEntry, name: Option<str>, kind: Option<str>) -> bool {
+    if name is .Some(s) && s != e.name { return false }
+    if kind is .Some(s) && s != e.kind { return false }
+    true
+}
+
+priv fn clear_entries(mut rt: js.Runtime, name: Option<str>, kind: str) {
+    let old = std.mem.take(mut rt.host.platform.realm.timeline)
+    let filter = Option.Some(base.own(kind))
+    for item in old {
+        if matches_entry(rt.host.slots.performance_entry.at[item.0.ix], name, filter) { rt.unroot(item.1) }
+        else { rt.host.platform.realm.timeline.push(item) }
+    }
+}
+
+pub fn Performance_clear_marks(mut rt: js.Runtime, name: Option<str>) { clear_entries(mut rt, name, "mark") }
+pub fn Performance_clear_measures(mut rt: js.Runtime, name: Option<str>) { clear_entries(mut rt, name, "measure") }
+pub fn Performance_clear_resource_timings(mut rt: js.Runtime) {
+    sync_timing(mut rt)
+    clear_entries(mut rt, .None, "resource")
+    rt.host.platform.realm.timing.full = false
+    rt.host.platform.realm.timing.count = 0
+}
+
+priv fn perf_list(mut rt: js.Runtime, from: Handle, name: Option<str>, kind: Option<str>) -> js.Value {
+    sync_timing(mut rt)
+    let out: Vec<js.Value> = []
+    if from.is_none() {
+        for item in rt.host.platform.realm.timeline {
+            // Those only observers get.
+            if rt.host.slots.performance_entry.at[item.0.ix].kind is "event" | "largest-contentful-paint" | "longtask" { continue }
+            if matches_entry(rt.host.slots.performance_entry.at[item.0.ix], name, kind) { out.push(rt.rooted(item.1)) }
+        }
+    } else {
+        for v in rt.host.slots.performance_observer_entry_list.at[from.ix].entries {
+            if matches_entry(rt.host.slots.performance_entry.at[unwrap(rt, v).ix], name, kind) { out.push(v) }
+        }
+    }
+    rt.new_array(out)
+}
+pub fn Performance_get_entries(mut rt: js.Runtime) -> js.Value { perf_list(mut rt, NO_HANDLE, .None, .None) }
+pub fn Performance_get_entries_by_type(mut rt: js.Runtime, move kind: str) -> js.Value { perf_list(mut rt, NO_HANDLE, .None, .Some(move kind)) }
+pub fn Performance_get_entries_by_name(mut rt: js.Runtime, move name: str, kind: Option<str>) -> js.Value { perf_list(mut rt, NO_HANDLE, .Some(move name), kind) }
+
+pub struct PerformanceObserver {
+    priv callback: js.Value = js.UNDEFINED
+    priv kinds: Vec<str> = []
+    priv queue: Vec<js.Value> = []
+    priv scheduled: bool = false
+    priv root: Option<js.Root> = .None
+    priv mode: u8 = 0
+    /// How long an event must take to be told.
+    priv least: f64 = 104.0
+}
+pub struct PerformanceObserverEntryList { priv entries: Vec<js.Value> = [] }
+pub fn PerformanceObserver.trace(o: PerformanceObserver, mut m: Trace) {
+    m.value(o.callback)
+    for v in o.queue { m.value(v) }
+}
+pub fn PerformanceObserverEntryList.trace(l: PerformanceObserverEntryList, mut m: Trace) {
+    for v in l.entries { m.value(v) }
+}
+pub fn PerformanceObserverEntryList_get_entries(mut rt: js.Runtime, this: Handle) -> js.Value { perf_list(mut rt, this, .None, .None) }
+pub fn PerformanceObserverEntryList_get_entries_by_type(mut rt: js.Runtime, this: Handle, move kind: str) -> js.Value { perf_list(mut rt, this, .None, .Some(move kind)) }
+pub fn PerformanceObserverEntryList_get_entries_by_name(mut rt: js.Runtime, this: Handle, move name: str, kind: Option<str>) -> js.Value { perf_list(mut rt, this, .Some(move name), kind) }
+
+pub fn PerformanceObserver_new(mut rt: js.Runtime, cb: js.Value) -> Handle fails { js.Throw } {
+    if !rt.is_callable(cb) { fail rt.type_error("Expected a callback") }
+    add_performance_observer(mut rt, PerformanceObserver { callback: cb })
+}
+priv fn entry_types() -> Vec<str> { ["event", "first-input", "largest-contentful-paint", "longtask", "mark", "measure", "navigation", "paint", "resource", "visibility-state"] }
+
+priv fn schedule_observer(mut rt: js.Runtime, i: u32) {
+    if rt.host.slots.performance_observer.at[i].scheduled { return }
+    rt.host.slots.performance_observer.at[i].scheduled = true
+    let v = wrap_performance_observer(mut rt, Handle { ix: i })
+    win_job(mut rt, 4, [v], 0)
+}
+pub fn PerformanceObserver_observe(mut rt: js.Runtime, this: Handle, opts: PerformanceObserverInit) fails { js.Throw } {
+    sync_timing(mut rt)
+    let single = opts.r#type.is_some()
+    if single == opts.entry_types.is_some() {
+        fail rt.type_error("An observe() call must include either entryTypes or type arguments.")
+    }
+    let i = this.ix
+    let mode: u8 = if single { 1 } else { 2 }
+    let old = rt.host.slots.performance_observer.at[i].mode
+    if old != 0 && old != mode { fail win_error(mut rt, "InvalidModificationError", "Cannot change observer mode") }
+    rt.host.slots.performance_observer.at[i].mode = mode
+    let supported = entry_types()
+    if opts.entry_types is .Some(types) {
+        let selected: Vec<str> = []
+        for t in types { if supported.contains(t) { selected.push(t.clone()) } }
+        if selected.is_empty() { return }
+        for k in selected { vitals_wanted(mut rt, k) }
+        rt.host.slots.performance_observer.at[i].kinds = move selected
+    }
+    if opts.r#type is .Some(kind) {
+        if !supported.contains(kind) { return }
+        if !rt.host.slots.performance_observer.at[i].kinds.contains(kind) {
+            rt.host.slots.performance_observer.at[i].kinds.push(kind.clone())
+        }
+        if kind == "event" { rt.host.slots.performance_observer.at[i].least = std.num.max(opts.duration_threshold ?? 104.0, 16.0) }
+        vitals_wanted(mut rt, kind)
+        if opts.buffered ?? false {
+            for pair in rt.host.platform.realm.timeline {
+                if rt.host.slots.performance_entry.at[pair.0.ix].kind == kind && !(kind == "event" && rt.host.slots.performance_entry.at[pair.0.ix].duration < rt.host.slots.performance_observer.at[i].least) {
+                    let v = rt.rooted(pair.1)
+                    rt.host.slots.performance_observer.at[i].queue.push(v)
+                }
+            }
+            if !rt.host.slots.performance_observer.at[i].queue.is_empty() { schedule_observer(mut rt, i) }
+        }
+    }
+    if rt.host.slots.performance_observer.at[i].root.is_none() {
+        let v = wrap_performance_observer(mut rt, this)
+        let root = rt.root(v)
+        rt.host.slots.performance_observer.at[i].root = .Some(root)
+    }
+}
+pub fn PerformanceObserver_disconnect(mut rt: js.Runtime, this: Handle) {
+    if rt.host.slots.performance_observer.at[this.ix].root is .Some(root) { rt.unroot(root) }
+    rt.host.slots.performance_observer.at[this.ix].root = .None
+    rt.host.slots.performance_observer.at[this.ix].kinds.clear()
+    rt.host.slots.performance_observer.at[this.ix].queue.clear()
+}
+pub fn PerformanceObserver_take_records(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let list = std.mem.take(mut rt.host.slots.performance_observer.at[this.ix].queue)
+    rt.new_array(list)
+}
+
+priv fn deliver_performance(mut rt: js.Runtime, observer: js.Value) fails { js.Throw } {
+    let i = unwrap(rt, observer).ix
+    rt.host.slots.performance_observer.at[i].scheduled = false
+    let entries = std.mem.take(mut rt.host.slots.performance_observer.at[i].queue)
+    if entries.is_empty() { return }
+    // Sort only the delivered list. takeRecords drains in queue order.
+    entries.sort_by { a, b =>
+        let start = rt.host.slots.performance_entry.at[unwrap(rt,a).ix].start
+        let other = rt.host.slots.performance_entry.at[unwrap(rt,b).ix].start
+        if start < other { Ordering.Less } else if start > other { Ordering.Greater } else { Ordering.Equal }
+    }
+    let f = rt.host.slots.performance_observer.at[i].callback
+    let h = add_performance_observer_entry_list(mut rt, PerformanceObserverEntryList { entries: move entries })
+    let list = wrap_performance_observer_entry_list(mut rt, h)
+    let options = rt.new_object()
+    win_put(mut rt, options, "droppedEntriesCount", js.Value.int(0))
+    let _ = rt.call(f, observer, [list, observer, options])?
+}
+
+pub fn PerformanceObserver_supported_entry_types(mut rt: js.Runtime) -> js.Value {
+    let v = rt.host.platform.realm.supported_types
+    if v.is_object() { return v }
+    let names = entry_types()
+    let values: Vec<js.Value> = []
+    for name in names { values.push(rt.str(name)) }
+    let a = web.bind.array(mut rt,move values,true)
+    let _ = rt.root(a)
+    rt.host.platform.realm.supported_types = a
+    a
+}

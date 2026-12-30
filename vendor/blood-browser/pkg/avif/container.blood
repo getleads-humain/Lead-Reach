@@ -1,0 +1,357 @@
+/// ISO BMFF item model. Offsets are absolute even in nested boxes; an item
+/// can have discontiguous extents and can share its data with another item.
+namespace avif
+
+@derive(Copy)
+priv enum Bad { Invalid }
+@derive(Copy)
+priv struct Span { pos:u64 = 0, end:u64 = 0 }
+@derive(Copy)
+priv struct BoxInfo { kind:u64, body:Span }
+priv fn read(mut s:Span,b:[u8],n:u64) -> u64 fails { Bad } {
+    if n > 8 || n > s.end - s.pos { fail .Invalid }
+    let x:u64 = 0
+    for i in 0..n { x = (x << 8) | b[s.pos+i].to_u64() }
+    s.pos += n
+    x
+}
+priv fn next_box(mut s:Span,b:[u8]) -> BoxInfo fails { Bad } {
+    let start = s.pos
+    let size = read(mut s,b,4)?
+    let kind = read(mut s,b,4)?
+    if size == 1 { size = read(mut s,b,8)? }
+    else if size == 0 { size = s.end-start }
+    if size < s.pos-start || size > s.end-start { fail .Invalid }
+    let body = Span { pos:s.pos, end:start+size }
+    s.pos = body.end
+    BoxInfo { kind,body }
+}
+
+@derive(Copy)
+priv struct Colour {
+    prim:u64 = 2, transfer:u64 = 2, matrix:u64 = 2, full:bool = false
+    nclx:bool = false, peak:u64 = 0, icc:Span = Span {}
+}
+priv struct Item {
+    kind:u64 = 0, w:u64 = 0,h:u64 = 0
+    idat:bool = false, parts:Vec<Span> = [], props:Vec<u64> = [], tiles:Vec<u64> = []
+    aux:Vec<u64> = [], prem:u64 = 0,alpha:u64 = 4096
+}
+priv struct File {
+    items:Vec<Item> = [], ids:Map<u64,u64> = Map.new<u64,u64>()
+    props:Vec<BoxInfo> = [], primary:u64 = 0, idat:Span = Span {}
+    budget:u64 = 65536
+}
+priv fn charge(mut f:File,n:u64) fails { Bad } {
+    if n > f.budget { fail .Invalid }
+    f.budget -= n
+}
+priv fn item(mut f:File,id:u64) -> u64 fails { Bad } {
+    if id == 0 { fail .Invalid }
+    if f.ids.get_view(id) is .Some(k) { return k.to_owned() }
+    let i = f.items.len()
+    if i >= 4096 { fail .Invalid }
+    f.items.push(Item {})
+    f.ids.insert(id,i)
+    i
+}
+priv fn locations(mut f:File,b:[u8],v:u64,move s:Span) fails { Bad } {
+    if v > 2 { fail .Invalid }
+    let sizes = read(mut s,b,2)?
+    let width:u64 = if v == 2 { 4 } else { 2 }
+    let n = read(mut s,b,width)?
+    charge(mut f,n)?
+    for i in 0..n {
+        let id = read(mut s,b,width)?
+        let k = item(mut f,id)?
+        let method = if v > 0 { read(mut s,b,2)? } else { 0 }
+        if method > 1 || read(mut s,b,2)? != 0 || !f.items[k].parts.is_empty() { fail .Invalid }
+        f.items[k].idat = method == 1
+        let base = read(mut s,b,(sizes>>4)&15)?
+        let count = read(mut s,b,2)?
+        charge(mut f,count)?
+        if base > b.len() { fail .Invalid }
+        for j in 0..count {
+            if v > 0 { let _ = read(mut s,b,sizes&15)? }
+            let off = read(mut s,b,sizes>>12)?
+            let len = read(mut s,b,(sizes>>8)&15)?
+            if off > b.len()-base || len > b.len()-base-off { fail .Invalid }
+            f.items[k].parts.push(Span { pos:base+off,end:base+off+len })
+        }
+    }
+}
+priv fn properties(mut f:File,b:[u8],move boxes:Span) fails { Bad } {
+    while boxes.pos < boxes.end {
+        charge(mut f,1)?
+        let x = next_box(mut boxes,b)?
+        let s = x.body
+        if x.kind == 0x6970636f { // ipco
+            while s.pos < s.end {
+                charge(mut f,1)?
+                f.props.push(next_box(mut s,b)?)
+            }
+        } else if x.kind == 0x69706d61 { // ipma
+            let flags = read(mut s,b,4)?
+            let n = read(mut s,b,4)?
+            charge(mut f,n)?
+            for i in 0..n {
+                let k = item(mut f,read(mut s,b,if flags>>24 == 0 { 2 } else { 4 })?)?
+                let count = read(mut s,b,1)?
+                charge(mut f,count)?
+                for j in 0..count {
+                    let essential:u64 = if (flags&1)==1 { 32768 } else { 128 }
+                    let v = read(mut s,b,1+(flags&1))?
+                    let p = v&(essential-1)
+                    // Carry the non-essential bit until ipco has been read.
+                    if p != 0 { f.items[k].props.push(p-1+bit(v<essential)*65536) }
+                }
+            }
+        }
+    }
+}
+priv fn meta(mut f:File,b:[u8],move m:Span) fails { Bad } {
+    if read(mut m,b,4)? != 0 { fail .Invalid }
+    while m.pos < m.end {
+        charge(mut f,1)?
+        let x = next_box(mut m,b)?
+        let s = x.body
+        if x.kind==0x6772706c {
+            while s.pos<s.end { charge(mut f,1)?; let _ = next_box(mut s,b)? }
+            continue
+        }
+        if x.kind == 0x69646174 { f.idat = s; continue }
+        if x.kind == 0x69707270 { properties(mut f,b,s)?; continue }
+        if x.kind != 0x7069746d && x.kind != 0x696c6f63 && x.kind != 0x69696e66 && x.kind != 0x69726566 { continue }
+        let v = read(mut s,b,4)? >> 24
+        let width:u64 = if v == 0 { 2 } else { 4 }
+        if x.kind == 0x7069746d { f.primary = read(mut s,b,width)? }
+        else if x.kind == 0x696c6f63 { locations(mut f,b,v,s)? }
+        else if x.kind == 0x69696e66 {
+            let n = read(mut s,b,width)?
+            charge(mut f,n)?
+            for i in 0..n {
+                let inf = next_box(mut s,b)?
+                let t = inf.body
+                let vers = read(mut t,b,4)? >> 24
+                if inf.kind != 0x696e6665 || vers < 2 { continue }
+                let k = item(mut f,read(mut t,b,if vers == 2 { 2 } else { 4 })?)?
+                if read(mut t,b,2)? == 0 { f.items[k].kind = read(mut t,b,4)? }
+            }
+        } else {
+            while s.pos < s.end {
+                let r = next_box(mut s,b)?
+                let t = r.body
+                let k = item(mut f,read(mut t,b,width)?)?
+                let n = read(mut t,b,2)?
+                charge(mut f,n+1)?
+                for i in 0..n {
+                    let id = read(mut t,b,width)?
+                    if r.kind == 0x64696d67 { f.items[k].tiles.push(id) }
+                    if r.kind == 0x6175786c { f.items[k].aux.push(id) }
+                    if r.kind == 0x7072656d { f.items[k].prem = id }
+                }
+            }
+        }
+    }
+}
+priv fn parse(b:[u8]) -> File fails { Bad } {
+    if b.len() > 134217728 { fail .Invalid }
+    let top = Span { end:b.len() }
+    let brand = next_box(mut top,b)?
+    if brand.kind != 0x66747970 { fail .Invalid }
+    let t = brand.body
+    let anim = false
+    let ok = false
+    while t.pos < t.end && t.pos < 4096 {
+        let code = read(mut t,b,4)?
+        if t.pos==brand.body.pos+4 && code==0x61766973 { anim = true }
+        if t.pos != brand.body.pos+8 && (code == 0x61766966 || code == 0x61766973) { ok = true }
+    }
+    if !ok { fail .Invalid }
+    let f = File {}
+    let poster = Span {}
+    while top.pos < top.end {
+        charge(mut f,1)?
+        let x = next_box(mut top,b)?
+        if x.kind == 0x6d657461 { poster = x.body; if !anim { break } }
+        if anim && x.kind==0x6d6f6f76 { movie(mut f,b,x.body)?; break }
+    }
+    if f.primary==0 && poster.end!=0 { meta(mut f,b,poster)? }
+    if !f.ids.contains(f.primary) { fail .Invalid }
+    for i in 0..f.items.len() {
+        let linked = false
+        for j in 0..f.items[i].props.len() {
+            let slot = f.items[i].props[j]
+            let p = slot&65535
+            if p >= f.props.len() { fail .Invalid }
+            let kind = f.props[p].kind
+            if slot>=65536 && (kind==0x636c6170 || kind==0x69726f74 || kind==0x696d6972) { fail .Invalid }
+            f.items[i].props[j] = p
+            // Ignore ambiguous auxiliary images (multiple targets), like Chrome.
+            if !linked && f.items[i].aux.len()==1 && f.props[p].kind == 0x61757843 {
+                let span = f.props[p].body
+                if span.end-span.pos>=5 && span.end-span.pos<=132 && b[span.pos+4..span.end].eq(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\x00") {
+                    for id in f.items[i].aux {
+                        if f.ids.lookup(id) is .Some(target) { f.items[target].alpha = i }
+                    }
+                    linked = true
+                }
+            }
+            if f.props[p].kind == 0x69737065 {
+                let s = f.props[p].body
+                let _ = read(mut s,b,4)?
+                f.items[i].w = read(mut s,b,4)?
+                f.items[i].h = read(mut s,b,4)?
+            }
+        }
+        if f.items[i].idat {
+            for j in 0..f.items[i].parts.len() {
+                if f.items[i].parts[j].end > f.idat.end-f.idat.pos { fail .Invalid }
+                f.items[i].parts[j].pos += f.idat.pos
+                f.items[i].parts[j].end += f.idat.pos
+            }
+        }
+    }
+    f
+}
+
+@derive(Copy)
+pub struct Info {
+    pub w:u32, pub h:u32, pub alpha:bool = false
+    priv x:u64 = 0,priv y:u64 = 0,priv angle:u64 = 0,priv mirror:u64 = 2
+    priv web:bool = false
+    priv color:Colour = Colour {},priv a:u64 = 0,priv main:u64 = 0,priv prem:bool = false
+}
+
+priv fn aperture(length:u64,n:u64,d:u64,onum:u64,oden:u64) -> (u64,u64) fails { Bad } {
+    if d == 0 || n % d != 0 || oden == 0 || n == 0 || n/d > length { fail .Invalid }
+    let rest = length-n/d
+    let offset = onum.to_i32().to_i64()
+    let start = rest.to_i64()*oden.to_i64()+2*offset
+    if start < 0 || start.to_u64() % (2*oden) != 0 || start.to_u64()/(2*oden) > rest { fail .Invalid }
+    (start.to_u64()/(2*oden),n/d)
+}
+
+priv fn dimensions(w:u64,h:u64) -> bool {
+    w > 0 && h > 0 && w <= 16384 && h <= 16384 && w*h <= 50331648
+}
+
+priv fn describe(f:File,b:[u8],web:bool) -> Info fails { Bad } {
+    let .Some(k) = f.ids.lookup(f.primary) else { fail .Invalid }
+    let w = f.items[k].w
+    let h = f.items[k].h
+    if !dimensions(w,h) || (f.items[k].kind != 0x61763031 && f.items[k].kind != 0x67726964) { fail .Invalid }
+    let info = Info { w:w.to_u32(),h:h.to_u32(),main:k,web }
+    if f.items[k].alpha<4096 {
+        info.alpha = true
+        info.a = f.items[k].alpha
+        if f.items[info.a].w!=w || f.items[info.a].h!=h { fail .Invalid }
+        info.prem = f.ids.lookup(f.items[k].prem) is .Some(index) && index == info.a
+    } else if f.items[k].kind==0x67726964 && !f.items[k].tiles.is_empty() {
+        // Auxiliary items may target the individual inputs of a grid.
+        let all = true
+        for id in f.items[k].tiles {
+            let .Some(target) = f.ids.lookup(id) else { fail .Invalid }
+            if f.items[target].alpha==4096 { all = false; break }
+        }
+        if all { info.alpha = true; info.a = k }
+    }
+    for j in f.items[k].props {
+        let p = f.props[j]
+        let s = p.body
+        if p.kind == 0x69726f74 { info.angle = read(mut s,b,1)? & 3 }
+        if p.kind == 0x696d6972 { info.mirror = read(mut s,b,1)? & 1 }
+        if p.kind == 0x636c6170 {
+            let a:[u64;8] = [0;8]
+            for i in 0u64..8 { a[i] = read(mut s,b,4)? }
+            // Chrome 151 only crops from the upper-left. Invalid or
+            // shifted apertures retain the full extent in its image API.
+            let hor = aperture(w,a[0],a[1],a[4],a[5]) catch {
+                Bad.Invalid => { if web { continue }; fail .Invalid }
+            }
+            let ver = aperture(h,a[2],a[3],a[6],a[7]) catch {
+                Bad.Invalid => { if web { continue }; fail .Invalid }
+            }
+            if web && (hor.0!=0 || ver.0!=0) { continue }
+            info.x = hor.0
+            info.y = ver.0
+            info.w = hor.1.to_u32()
+            info.h = ver.1.to_u32()
+        }
+        if p.kind == 0x636c6c69 { info.color.peak = read(mut s,b,2)? }
+        if p.kind == 0x636f6c72 {
+            let kind = read(mut s,b,4)?
+            if kind == 0x6e636c78 {
+                info.color.prim = read(mut s,b,2)?
+                info.color.transfer = read(mut s,b,2)?
+                info.color.matrix = read(mut s,b,2)?
+                info.color.full = read(mut s,b,1)? >= 128
+                info.color.nclx = true
+            } else if kind == 0x70726f66 || kind == 0x72494343 { info.color.icc = s }
+        }
+    }
+    if (info.angle&1) == 1 { let old = info.w; info.w = info.h; info.h = old }
+    info
+}
+pub fn probe(b:[u8]) -> Option<Info> {
+    let f = parse(b) catch { Bad.Invalid => return .None }
+    .Some(describe(f,b,false) catch { Bad.Invalid => return .None })
+}
+
+/// Probe with the same clean-aperture policy as decode_web.
+pub fn probe_web(b:[u8]) -> Option<Info> {
+    let f = parse(b) catch { Bad.Invalid => return .None }
+    .Some(describe(f,b,true) catch { Bad.Invalid => return .None })
+}
+
+priv fn payload(b:[u8],it:Item,mut remaining:u64) -> Vec<u8> fails { Bad } {
+    let before = remaining
+    for s in it.parts {
+        let size = s.end-s.pos
+        if size > remaining || size == 0 { fail .Invalid }
+        remaining -= size
+    }
+    if remaining==before { fail .Invalid }
+    let data = std.bytes.Bytes.with_capacity(before-remaining)
+    for s in it.parts { data.push_bytes(b[s.pos..s.end]) }
+    data.into_vec()
+}
+
+priv struct Grid {
+    cols:u64 = 1, rows:u64 = 1, width:u64, height:u64
+    items:Vec<u64> = []
+}
+
+/// Resolve only one level of dimg, so cyclic graphs never recurse.
+priv fn grid(f:File,b:[u8],k:u64,w:u64,h:u64) -> Grid fails { Bad } {
+    let it = f.items[k]
+    if (it.w != 0 && it.w != w) || (it.h != 0 && it.h != h) { fail .Invalid }
+    if it.kind == 0x61763031 { return Grid { width:w,height:h,items:[k] } }
+    if it.kind != 0x67726964 || it.tiles.is_empty() || it.tiles.len() > 1024 { fail .Invalid }
+    let budget:u64 = 12
+    let d = payload(b,it,mut budget)?
+    let s = Span { end:d.len() }
+    let flags = read(mut s,d,2)?
+    if flags > 1 { fail .Invalid }
+    let rows = read(mut s,d,1)? + 1
+    let cols = read(mut s,d,1)? + 1
+    let n = 2 + 2*flags
+    if rows*cols != it.tiles.len() || read(mut s,d,n)? != w || read(mut s,d,n)? != h { fail .Invalid }
+    let g = Grid { width:0,height:0,rows,cols }
+    let seen:Set<u64> = []
+    for id in it.tiles {
+        if !seen.insert(id) { fail .Invalid }
+        let .Some(i) = f.ids.lookup(id) else { fail .Invalid }
+        let cell = f.items[i]
+        if cell.kind != 0x61763031 || !dimensions(cell.w,cell.h) { fail .Invalid }
+        if g.items.is_empty() { g.width = cell.w; g.height = cell.h }
+        if cell.w != g.width || cell.h != g.height { fail .Invalid }
+        g.items.push(i)
+    }
+    // AVIF image-grid cells are at least 64x64. This also bounds
+    // work on padded rows for a grid of very thin input images.
+    if g.width<64 || g.height<64 { fail .Invalid }
+    if g.width*cols < w || g.height*rows < h || g.width*(cols-1) >= w || g.height*(rows-1) >= h ||
+        g.width*g.height*cols*rows > 33554432 { fail .Invalid }
+    g
+}

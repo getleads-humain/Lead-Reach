@@ -1,0 +1,29 @@
+namespace web
+
+/// What `script` wrote to `L`, with an element `x` that hears of its `style`.
+priv fn heard_styles(script: str) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("""
+    <script>
+      const L=[];let echo=false;
+      customElements.define('x-s',class extends HTMLElement{
+        static get observedAttributes(){return['style']}
+        attributeChangedCallback(name,old,now){L.push(old+'>'+now);if(echo&&old!==now&&L.length<9)this.style=now}
+      });
+    </script><x-s id=x></x-s>
+    """)?
+    defer p.close()
+    let _ = p.evaluate(script)?
+    p.evaluate("L.join('|')")?
+}
+
+test "a custom element hears of each style property before the script goes on" {
+    assert heard_styles("x.style.color='red';L.push(1);x.style['top']='0px';L.push(2);x.style.color=''")? ==
+        "\"null>color: red;|1|color: red;>color: red; top: 0px;|2|color: red; top: 0px;>top: 0px;\""
+    assert heard_styles("x.style.setProperty('color','red');L.push(1);x.style.cssFloat='left';L.push(2)")? ==
+        "\"null>color: red;|1|color: red;>color: red; float: left;|2\""
+}
+
+test "an element that writes its style back from the callback comes to rest" {
+    assert heard_styles("echo=true;x.style.color='red';x.style.opacity='.3'")? ==
+        "\"null>color: red;|color: red;>color: red;|color: red;>color: red; opacity: 0.3;|color: red; opacity: 0.3;>color: red; opacity: 0.3;\""
+}

@@ -1,0 +1,17 @@
+namespace layout
+
+test "RTL decimal marker puts the separating space and period before the digits visually" {
+    let p = page()
+    p.s.texts[0].list_type = .Decimal
+    p.s.texts[0].direction = .Rtl
+    let list = element(mut p,0,"ol",style(.Block))
+    let li = element(mut p,list,"li",style(.ListItem))
+    let _ = words(mut p,li,"item")
+    let t = solve(p)
+    let marker = t.boxes[t.of_node[li]].first
+    let l = t.lines[t.boxes[marker].lines_from]
+    assert l.to == l.from+2
+    assert t.frags[l.from+1].x == 0.0
+    assert t.frags[l.from].x == t.frags[l.from+1].w
+    assert !t.runs[t.frags[l.from].run].rtl
+}

@@ -1,0 +1,85 @@
+namespace app
+
+priv fn local_special(c: Cdp, mut rt: js.Runtime, mode: ScriptMode, kind: str, v: std.json.Value, depth: u32) -> js.Value fails { DriverError } {
+    let args: Vec<js.Value> = []
+    let proto: u32 = match kind {
+        "date" => {
+            args.push(rt.str(v.as_str() ?? fail invalid_arg("Expected date string")))
+            js.P_DATE
+        }
+        "regexp" => {
+            args.push(rt.str(wd_string(v, "pattern")?))
+            if j_has(v, "flags") { args.push(rt.str(wd_string(v, "flags")?)) }
+            js.P_REGEXP
+        }
+        "set" | "map" => {
+            if !v.is_array() { fail invalid_arg("Expected array") }
+            let items = rt.new_array([])
+            for i in 0..v.len() {
+                let .Some(x) = v.at_view(i) else { fail invalid_arg("Invalid array") }
+                if kind == "map" {
+                    let .Some(key) = x.at_view(0) else { fail invalid_arg("Missing key") }
+                    let .Some(val) = x.at_view(1) else { fail invalid_arg("Missing value") }
+                    let a = if key.is_str() { rt.str(key.as_str() ?? "") } else { script_arg(c, mut rt, mode, key, depth + 1)? }
+                    let b = script_arg(c, mut rt, mode, val, depth + 1)?
+                    let pair = rt.new_array([a, b])
+                    rt.array_push(items, pair)
+                } else {
+                    let y = script_arg(c, mut rt, mode, x, depth + 1)?
+                    rt.array_push(items, y)
+                }
+            }
+            args.push(items)
+            if kind == "map" { js.P_MAP } else { js.P_SET }
+        }
+        _ => fail invalid_arg("Unknown local value")
+    }
+    let ctor = rt.get(rt.proto(proto), js.sym.CONSTRUCTOR) ?? fail invalid_arg("Missing constructor")
+    rt.construct(ctor, args) ?? fail invalid_arg("Invalid $kind")
+}
+
+priv fn bidi_special(mut c: Cdp, mut rt: js.Runtime, mode: ScriptMode, x: js.Value, handle: str, mut seen: Vec<u64>, mut budget: u64, mut graph: ScriptGraph, repeated: bool) -> Option<str> fails { DriverError } {
+    if web.unwrap(rt, x) == web.WINDOW {
+        return .Some("{\"type\":\"window\"$handle,\"value\":{\"context\":\"${c.frames[mode.frame].id}\"}}")
+    }
+    if web.tool_window_doc(rt,x) is .Some(doc) {
+        let (id,_) = control_window_id(mut c,rt.host,doc)?
+        return .Some("{\"type\":\"window\"$handle,\"value\":{\"context\":${q(id)}}}")
+    }
+    let kind: str = match rt.class_of(x) {
+        js.CLASS_REGEXP => "regexp", js.CLASS_DATE => "date"
+        js.CLASS_MAP => "map", js.CLASS_SET => "set"
+        js.CLASS_WEAK_MAP => if (rt.proto_of(x.ix()) ?? js.NULL) == rt.proto(js.P_WEAK_SET) { "weakset" } else { "weakmap" }
+        js.CLASS_GENERATOR => "generator", js.CLASS_PROXY => "proxy"
+        js.CLASS_ERROR => "error", js.CLASS_TYPED_ARRAY => "typedarray", js.CLASS_ARRAY_BUFFER => "arraybuffer"
+        _ => return .None
+    }
+    if repeated { return .Some("{\"type\":\"$kind\"$handle}") }
+    let extra: str = ""
+    if kind == "regexp" {
+        let pattern = rt.get_str(x, "source") ?? js.UNDEFINED
+        let flags = rt.get_str(x, "flags") ?? js.UNDEFINED
+        if pattern.is_string() && flags.is_string() { extra = ",\"value\":{\"pattern\":${q(rt.to_utf8(pattern))},\"flags\":${q(rt.to_utf8(flags))}}" }
+    } else if kind == "date" {
+        if js.date.iso_string(rt.hidden(x,0).as_num()) is .Some(iso) { extra = ",\"value\":${q(iso)}" }
+    } else if kind is "set" | "map" && seen.len() < mode.depth && !seen.contains(object_key(rt,x)) {
+        seen.push(object_key(rt,x))
+        let out: Vec<str> = []
+        let size: u64 = 0
+        for item in rt.collection_entries(x) {
+            let k = item.0
+            let y = if kind == "set" { k } else { item.1 }
+            let value = script_nested(mut c, mut rt, mode, y, mut seen, mut budget, mut graph)?
+            if kind == "map" {
+                let key = if k.is_string() { q(rt.to_utf8(k)) } else { script_nested(mut c, mut rt, mode, k, mut seen, mut budget, mut graph)? }
+                value = "[$key,$value]"
+            }
+            size += value.len()
+            if size > 16777216 { fail script_error("Result too large") }
+            out.push(value)
+        }
+        seen.truncate(seen.len() - 1)
+        extra = ",\"value\":[${std.text.join(out,",")}]"
+    }
+    .Some("{\"type\":\"$kind\"$handle$extra}")
+}

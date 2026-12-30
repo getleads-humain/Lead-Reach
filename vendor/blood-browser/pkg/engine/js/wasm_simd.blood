@@ -1,0 +1,290 @@
+/// Portable SIMD128. The lane packing is explicitly little endian on
+/// both halves. A register may hold an entire vector; no boxing.
+namespace js.wasm
+
+priv fn vector_width(op: u32) -> u32 {
+    if op < 15 { return 8 }
+    if op <= 20 { return 8u32 << (if op > 18 { op-17 } else { op-15 }) }
+    if op <= 34 {
+        return if op <= 23 { 8 } else if op <= 26 { 16 } else if op <= 28 || op == 31 || op == 32 { 32 } else { 64 }
+    }
+    if op < 77 {
+        return if op <= 44 { 8 } else if op <= 54 { 16 } else if op <= 70 { 32 } else { 64 }
+    }
+    if op < 96 { return if op == 94 { 32 } else { 64 } }
+    if op >= 103 && op <= 106 { return 32 }
+    if op == 116 || op == 117 || op == 122 || op == 148 { return 64 }
+    if op >= 224 { return if op < 236 || op >= 248 && op <= 253 { 32 } else { 64 } }
+    if op >= 124 && op < 128 { return if op < 126 { 16 } else { 32 } }
+    8u32 << ((op-96)/32)
+}
+
+priv fn vector_scalar(op: u32) -> u8 {
+    match op {
+        18 | 29 | 30 => I64
+        19 | 31 | 32 => F32
+        20 | 33 | 34 => F64
+        _ => I32
+    }
+}
+
+priv fn vector_replace(op: u32) -> bool { op is 23 | 26 | 28 | 30 | 32 | 34 }
+priv fn vector_unary(op: u32) -> bool {
+    op is 77 | 83 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 103 | 104 | 105 | 106 | 116 | 117 | 122 |
+        124 | 125 | 126 | 127 | 128 | 129 | 131 | 132 | 135 | 136 | 137 | 138 | 148 |
+        160 | 161 | 163 | 164 | 167 | 168 | 169 | 170 | 192 | 193 | 195 | 196 | 199 | 200 | 201 | 202 |
+        224 | 225 | 227 | 236 | 237 | 239 || op >= 248
+}
+
+priv fn simd_op(mut r: Reader, mut s: Check, m: Module) fails { Bad } {
+    let sub = nat(mut r)?
+    if sub > 255 || sub is 154 | 162 | 165 | 166 | 175 | 176 | 178 | 179 | 180 | 187 | 194 | 197 | 198 |
+        207 | 208 | 210 | 211 | 212 | 226 | 238 { fail Bad {} }
+    let ins = Ins { op: 0 }
+    let result = V128
+    if sub <= 11 || sub >= 84 && sub <= 93 {
+        let w: u8 = if sub == 0 || sub == 11 { 4 } else if sub <= 6 { 3 }
+            else if sub < 11 { (sub-7).to_u8() } else if sub >= 92 { (sub-90).to_u8() } else { (sub & 3).to_u8() }
+        ins = memarg(mut r,m,w)?
+        if sub >= 84 && sub < 92 {
+            ins.c = byte(mut r)?.to_u32()
+            if ins.c >= (16u32 >> w) { fail Bad {} }
+            let _ = pop(mut s,V128)?
+        }
+        if sub == 11 { let _ = pop(mut s,V128)? }
+        if sub == 11 || sub >= 88 && sub < 92 { result = 0 }
+        let _ = pop(mut s,m.mem[ins.b].addr)?
+    } else if sub == 12 || sub == 13 {
+        let v = Slot { lo: fixed(mut r,8)?, hi: fixed(mut r,8)? }
+        if sub == 13 {
+            for i in 0u32..16 { if lane(v,i,8) >= 32 { fail Bad {} } }
+            consume(mut s,[V128,V128])?
+        }
+        ins.b = s.out.vectors.len().to_u32()
+        if s.emit { s.out.vectors.push(v) }
+    } else if sub >= 15 && sub <= 20 {
+        let _ = pop(mut s,vector_scalar(sub))?
+    } else if sub >= 21 && sub <= 34 {
+        ins.b = byte(mut r)?.to_u32()
+        if ins.b >= 128u32/vector_width(sub) { fail Bad {} }
+        if vector_replace(sub) { let _ = pop(mut s,vector_scalar(sub))? }
+        else { result = vector_scalar(sub) }
+        let _ = pop(mut s,V128)?
+    } else {
+        if sub is 83 | 99 | 100 | 131 | 132 | 163 | 164 | 195 | 196 { result = I32 }
+        if sub == 82 { let _ = pop(mut s,V128)? }
+        if sub >= 107 && sub < 224 && sub % 32 >= 11 && sub % 32 <= 13 { let _ = pop(mut s,I32)? }
+        else if !vector_unary(sub) { let _ = pop(mut s,V128)? }
+        let _ = pop(mut s,V128)?
+    }
+    ins.a = reg(s)
+    ins.op = sub+512
+    emit(mut s,ins)
+    if result != 0 { s.stack.push(result) }
+}
+
+priv fn mask(w: u32) -> u64 { std.u64.MAX >> (64u32-w) }
+
+priv fn lane(v: Slot, i: u32, w: u32) -> u64 {
+    let shift = i*w
+    ((if shift < 64 { v.lo } else { v.hi }) >> (shift & 63)) & mask(w)
+}
+
+priv fn put_lane(mut v: Slot, i: u32, w: u32, x: u64) {
+    let shift = i*w
+    let at = shift & 63
+    let clear = ~(mask(w) << at)
+    let bits = (x & mask(w)) << at
+    if shift < 64 { v.lo = v.lo & clear | bits } else { v.hi = v.hi & clear | bits }
+}
+
+priv fn signed_lane(x: u64, w: u32) -> i64 {
+    let n = 64u32-w
+    (x << n).to_i64() >> n.to_i64()
+}
+
+priv fn sat(x: i64, w: u32, signed: bool) -> u64 {
+    let m = mask(w).to_i64()
+    let max = if signed { m >> 1 } else { m }
+    let min: i64 = if signed { -max-1 } else { 0 }
+    std.num.clamp(x,min,max).to_u64()
+}
+
+@overflow(wrap)
+priv fn lane_int(op: u32, w: u32, a: u64, b: u64, count: u64) -> u64 {
+    let x = signed_lane(a,w)
+    let y = signed_lane(b,w)
+    let shift = count & (w.to_u64()-1)
+    match op % 32 {
+        0 => if x < 0 { (-x).to_u64() } else { a }
+        1 => 0-a
+        2 => if op == 98 { a.popcount() } else { sat((x*y+16384) >> 15,w,true) }
+        11 => a << shift
+        12 => (x >> shift.to_i64()).to_u64()
+        13 => a >> shift
+        14 => a+b
+        15 => sat(x+y,w,true)
+        16 => sat((a+b).to_i64(),w,false)
+        17 => a-b
+        18 => sat(x-y,w,true)
+        19 => a.saturating_sub(b)
+        21 => a*b
+        22 => std.num.min(x,y).to_u64()
+        23 => std.num.min(a,b)
+        24 => std.num.max(x,y).to_u64()
+        25 => std.num.max(a,b)
+        _ => (a+b+1)>>1
+    }
+}
+
+priv fn lane_compare(op: u32, w: u32, a: u64, b: u64) -> bool {
+    if op >= 214 {
+        let codes: [u32;6] = [81,82,83,85,87,89]
+        return compare(codes[op-214],a,b) != 0
+    }
+    if op >= 65 { return compare(op+26,a,b) != 0 }
+    let x = signed_lane(a,w)
+    let y = signed_lane(b,w)
+    match (op-35)%10 {
+        0 => a == b
+        1 => a != b
+        2 => x < y
+        3 => a < b
+        4 => x > y
+        5 => a > b
+        6 => x <= y
+        7 => a <= b
+        8 => x >= y
+        _ => a >= b
+    }
+}
+
+priv fn lane_float(op: u32, w: u32, a: u64, b: u64) -> u64 {
+    if op >= 103 && op <= 106 { return floating(op+38,a,b) }
+    if op is 116 | 117 | 122 | 148 {
+        let code: u32 = match op { 116 => 155, 117 => 156, 122 => 157, _ => 158 }
+        return floating(code,a,b)
+    }
+    let base: u32 = if w == 32 { 139 } else { 153 }
+    let sub = if w == 32 { op-224 } else { op-236 }
+    if sub >= 10 {
+        let cmp: u32 = if w == 32 { 93 } else { 99 }
+        return if compare(cmp + sub-10,b,a) == 1 { b } else { a }
+    }
+    floating(if sub <= 1 { base+sub } else { base+sub+3 },a,b)
+}
+
+priv fn wide_lane(v: Slot, j: u32, width: u32, signed: bool) -> u64 {
+    let x = lane(v,j,width)
+    if signed { signed_lane(x,width).to_u64() } else { x }
+}
+
+@overflow(wrap)
+priv fn vector_math(op: u32, a: Slot, b: Slot, c: Slot) -> Slot {
+    let w = vector_width(op)
+    let n = 128u32/w
+    let out = Slot {}
+    if op == 83 { return Slot { lo: bit(a.lo != 0 || a.hi != 0) } }
+    if op is 99 | 131 | 163 | 195 { out.lo = 1 }
+    for i in 0..n {
+        let x = lane(a,i,w)
+        let y = lane(b,i,w)
+        let z: u64 = 0
+        if op >= 35 && op <= 76 || op >= 214 && op <= 219 {
+            if lane_compare(op,w,x,y) { z = mask(w) }
+        } else if op >= 77 && op <= 82 {
+            let v = lane(c,i,w)
+            z = match op {
+                77 => ~x
+                78 => x & y
+                79 => x & ~y
+                80 => x | y
+                81 => x ^ y
+                _ => x & v | y & ~v
+            }
+        } else if op is 99 | 131 | 163 | 195 {
+            if x == 0 { out.lo = 0 }
+            continue
+        } else if op is 100 | 132 | 164 | 196 {
+            out.lo |= (x >> (w-1)) << i
+            continue
+        } else if op is 101 | 102 | 133 | 134 {
+            let value = lane(if i < n/2 { a } else { b },i%(n/2),w*2)
+            z = sat(signed_lane(value,w*2),w,op & 1 != 0)
+        } else if op >= 124 && op <= 127 || op == 186 {
+            let signed = op & 1 == 0
+            let l = wide_lane(a,i*2,w/2,signed)
+            let h = wide_lane(a,i*2+1,w/2,signed)
+            z = if op == 186 { l*wide_lane(b,i*2,w/2,true) + h*wide_lane(b,i*2+1,w/2,true) } else { l+h }
+        } else if op >= 135 && op < 224 && (op%32 >= 28 || op%32 >= 7 && op%32 <= 10) {
+            let sub = if op%32 >= 28 { op%32-28 } else { op%32-7 }
+            let j = i+(sub&1)*n
+            z = wide_lane(a,j,w/2,sub<2)
+            if op%32 >= 28 { z *= wide_lane(b,j,w/2,sub<2) }
+        } else if op == 94 || op == 95 || op >= 248 {
+            let code: u32 = match op {
+                94 => 182, 95 => 187, 248 => 256, 249 => 257, 250 => 178
+                251 => 179, 252 => 258, 253 => 259, 254 => 183, _ => 184
+            }
+            let src: u32 = if op == 94 || op == 252 || op == 253 { 64 } else { 32 }
+            if i*src < 128 { z = convert(code,lane(a,i,src)) ?? 0 }
+        } else if op >= 224 || op is 103 | 104 | 105 | 106 | 116 | 117 | 122 | 148 {
+            z = lane_float(op,w,x,y)
+        } else if op < 35 {
+            let j = if op == 13 { lane(c,i,8) } else { y }
+            if j < 16 { z = lane(a,j.to_u32(),8) }
+            else if op == 13 { z = lane(b,j.to_u32()-16,8) }
+        } else { z = lane_int(op,w,x,y,b.lo) }
+        put_lane(mut out,i,w,z)
+    }
+    out
+}
+
+priv fn vector_memory(mut data: Vec<u8>, op: u32, ins: Ins, address: u64, value: Slot) -> Slot fails { Trap } {
+    let result = Slot {}
+    if op == 0 || op == 11 {
+        let at = span(address,ins.imm,16,data.len())?
+        if op == 11 { write(mut data,at,8,value.lo); write(mut data,at+8,8,value.hi) }
+        else { result = Slot { lo: read(data,at,8), hi: read(data,at+8,8) } }
+    } else if op <= 6 {
+        let at = span(address,ins.imm,8,data.len())?
+        let w = 8u32 << ((op-1)/2)
+        let x = Slot { lo: read(data,at,8) }
+        for i in 0u32..64u32/w { put_lane(mut result,i,w*2,wide_lane(x,i,w,op & 1 != 0)) }
+    } else {
+        let shift = if op <= 10 { op-7 } else if op >= 92 { op-90 } else { op&3 }
+        let n = 1u64 << shift
+        let w = 8u32 << shift
+        let at = span(address,ins.imm,n,data.len())?
+        if op <= 10 {
+            let x = read(data,at,n)
+            for i in 0u32..128u32/w { put_lane(mut result,i,w,x) }
+        } else if op >= 92 { result.lo = read(data,at,n) }
+        else if op >= 88 { write(mut data,at,n,lane(value,ins.c,w)) }
+        else { result = value; put_lane(mut result,ins.c,w,read(data,at,n)) }
+    }
+    result
+}
+
+priv fn simd_execute(mut rt: js.Runtime, frame: Frame, ins: Ins, mut r: Vec<Slot>, a: u32) fails { Trap } {
+    let sub = ins.op-512
+    let x = r[a]
+    let y = r[a+1]
+    if sub <= 11 || sub >= 84 && sub <= 93 {
+        let index = mem_index(rt,frame.id,ins.b)
+        r[a] = vector_memory(mut rt.buffers[index],sub,ins,x.lo,y)?
+    } else if sub == 12 || sub == 13 {
+        let v = rt.wasm.modules[frame.m].funcs[frame.f].body.vectors[ins.b]
+        r[a] = if sub == 12 { v } else { vector_math(sub,x,y,v) }
+    } else if sub >= 15 && sub <= 34 {
+        let w = vector_width(sub)
+        if sub <= 20 {
+            for i in 0u32..128u32/w { put_lane(mut r[a],i,w,x.lo) }
+        } else if vector_replace(sub) {
+            put_lane(mut r[a],ins.b,w,y.lo)
+        } else {
+            let z = lane(x,ins.b,w)
+            r[a].lo = if sub == 21 || sub == 24 { signed_lane(z,w).to_u32().to_u64() } else { z }
+        }
+    } else { r[a] = vector_math(sub,x,y,r[a+2]) }
+}

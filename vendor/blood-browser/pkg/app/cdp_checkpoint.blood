@@ -1,0 +1,111 @@
+namespace app
+
+/// Remote handles name slots in the saved heap. Preserve the matching
+/// indices, but never roll the object id allocator back into the branch.
+priv struct CheckpointRefs {
+    owner: u32
+    loader: str
+    worlds: u32
+    refs: Map<u32, js.Root>
+    objects: Map<u64, Remote>
+    functions: Map<str, CachedFn>
+    input: InputState
+}
+
+priv fn clear_checkpoint(mut c: Cdp, mut p: web.Page) {
+    c.saved_checkpoint = .None
+    p.drop_checkpoint()
+}
+
+priv fn checkpoint_command(mut c: Cdp, mut p: web.Page, session: u32, method: str) -> str fails { CdpError } {
+
+    if c.saved_checkpoint is .Some(saved) && saved.owner != session {
+        fail cdp_fail("Another session owns this checkpoint")
+    }
+    if method == "Blood.checkpoint" && c.home == 0 && c.lead && c.nav.is_none() { p.prepare_checkpoint() }
+    let why = if c.home != 0 || !c.lead || c.frames.is_empty() { "not the top page" }
+        else if c.nav.is_some() { "navigation" }
+        else if !c.waits.is_empty() { "awaited promise" }
+        else if p.host.observe { "observation" }
+        else { p.checkpoint_blocker() }
+    if why != "" {
+        fail cdp_fail("A checkpoint needs one idle document without pending work or observation ($why)")
+    }
+    if method == "Blood.checkpoint" {
+        c.saved_checkpoint = .None
+        if !p.save_checkpoint() { fail cdp_fail("Cannot copy checkpoint") }
+        c.saved_checkpoint = .Some(CheckpointRefs {
+            owner: session, loader: c.frames[0].loader.clone(), worlds: c.next_ctx
+            refs: c.frames[0].refs.clone(), objects: c.objects.clone(), functions: c.functions.clone()
+            input: c.input.clone()
+        })
+    }
+    else if method == "Blood.restore" {
+        if p.checkpoint_database_changed() {
+            clear_checkpoint(mut c, mut p)
+            fail cdp_fail("Checkpoint invalidated by IndexedDB change")
+        }
+        let .Some(saved) = c.saved_checkpoint else { fail cdp_fail("Missing checkpoint") }
+        if p.checkpoint_options_changed() {
+            fail cdp_fail("Cannot restore checkpoint after a viewport or media emulation change. Restore the earlier settings first")
+        }
+        if saved.loader != c.frames[0].loader || saved.worlds != c.next_ctx || !p.restore_checkpoint() {
+            fail cdp_fail("Cannot restore checkpoint after document or world change")
+        }
+        let kept = CheckpointRefs {
+            owner: saved.owner, loader: saved.loader.clone(), worlds: saved.worlds
+            refs: saved.refs.clone(), objects: saved.objects.clone(), functions: saved.functions.clone()
+            input: saved.input.clone()
+        }
+        // New scripts can reuse the discarded branch's unit indices. Drop
+        // those records before the next sync assigns fresh script IDs.
+        let units = p.runtimes[0].units.len()
+        c.cover.scripts.retain { s => s.frame != 0 || s.unit < units }
+        c.frames[0].refs = saved.refs.clone()
+        c.objects = saved.objects.clone()
+        c.functions = saved.functions.clone()
+        c.input = saved.input.clone()
+        for s in mut c.sess {
+            s.expanded = []
+            s.dom_sent = Map.new()
+            s.tree_depth = 0
+            s.searches = Map.new()
+        }
+        c.emit_in(0, .Dom, "DOM.documentUpdated", "{}")
+        renew_worlds(mut c, mut p)
+        kept.worlds = c.next_ctx
+        c.saved_checkpoint = .Some(kept)
+    }
+    else { fail unknown(method) }
+    "{}"
+}
+
+/// A client caches objects per context, such as a library's injected
+/// script. Objects it made after the checkpoint are not in the restored
+/// heap, so replace the page's contexts, as a back-forward restore does,
+/// and release the remote objects of the old ones. Unnamed isolated worlds
+/// are keyed by context id in the engine and keep theirs.
+priv fn renew_worlds(mut c: Cdp, mut p: web.Page) {
+    let old: Vec<World> = []
+    let gone: Vec<u32> = []
+    for i in 0..c.worlds.len() {
+        let w: view World = c.worlds[i]
+        if !w.live || w.frame != 0 || (!w.main && w.addon == "" && w.name == "") { continue }
+        old.push(World { addon: w.addon.clone(), id: w.id, frame: 0, name: w.name.clone(), main: w.main })
+        gone.push(w.id)
+    }
+    if old.is_empty() { return }
+    let loader = c.frames[0].loader.clone()
+    for id in gone {
+        c.emit_in(0, .Runtime, "Runtime.executionContextDestroyed", "{\"executionContextId\":$id,\"executionContextUniqueId\":\"$id.$loader\"}")
+    }
+    forget_objects(mut c, mut p, { r => gone.contains(r.ctx) }, .CurrentTarget)
+    c.worlds.retain { w => !gone.contains(w.id) }
+    for w in old {
+        c.next_ctx += 1
+        let fresh = World { addon: w.addon.clone(), id: c.next_ctx, frame: 0, name: w.name.clone(), main: w.main }
+        let text = context_json(c, fresh)
+        c.worlds.push(move fresh)
+        c.emit_in(0, .Runtime, "Runtime.executionContextCreated", text)
+    }
+}

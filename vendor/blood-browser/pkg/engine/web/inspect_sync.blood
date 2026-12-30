@@ -1,0 +1,46 @@
+/// A synchronous XHR or worker import can only pump its own network job.
+/// The controller supplies a capability-free callback: no reference to
+/// a suspended page, runtime or socket crosses the native call boundary.
+namespace web
+
+@derive(Copy)
+pub struct SyncHook { pub run: fn(mut Host, u64, u64) -> () }
+
+pub struct SyncPolicy {
+    pub id: str
+    pub agent: str
+    pub auth: bool
+    pub blocked: Vec<str>
+    pub extra: Vec<net.Header>
+    pub sessions: Vec<SyncClient> = []
+    pub patterns: Vec<(str, str, bool)> = []
+}
+
+pub struct SyncClient {
+    pub ix: u32
+    pub sid: str
+    pub doc: u32
+    pub fetch: bool
+    pub network: bool
+    /// Hears of every worker's requests: the WebDriver side's own session.
+    pub all: bool = false
+}
+
+/// Whether the document being run is a worker's.
+pub fn Host.in_worker(h: Host) -> bool { h.platform.realm.worker_ix != NO_SLOT }
+
+pub struct SyncTraffic {
+    pub windows: Map<u32, SyncPolicy> = Map.new()
+    /// Current client frame and loader id by document, including workers.
+    pub frames: Map<u32, (str, str)> = Map.new()
+    /// Requests already announced on the wire, for the regular event loop.
+    pub reported: Map<u64, (u32, u32)> = Map.new()
+}
+
+priv fn inspect_sync(mut h: Host, hook: Option<SyncHook>, raw: u64, until: u64) {
+    if !h.tools.on || h.io.tap.mode is .Off { return }
+    if hook is .Some(cb) {
+        let run = cb.run
+        run(mut h, raw, until)
+    }
+}

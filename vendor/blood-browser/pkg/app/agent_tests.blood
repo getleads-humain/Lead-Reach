@@ -1,0 +1,202 @@
+namespace app
+
+priv fn sent(line:str) -> AgentInput { agent_split(line) }
+
+test "agent argument forms leave CSS, URLs and JS intact" {
+    let v = agent_pairs("selector='#form input' value=\"hello world\" frame=1")?
+    assert j_str(v,"selector") == "#form input" && j_str(v,"value") == "hello world"
+    assert j_at(v,"frame").as_u64() == .Some(1)
+    assert (try agent_pairs("value=one value=two")).is_err()
+    assert (try agent_pairs("selector='bad")).is_err()
+    let loose = agent_pairs("selector=main form input value=mint & lemon tea frame=2")?
+    assert j_str(loose,"selector") == "main form input" && j_str(loose,"value") == "mint & lemon tea" && j_at(loose,"frame").as_u64() == .Some(2)
+    assert j_str(agent_args("goto","https://example.test/?q=1")?,"url") == "https://example.test/?q=1"
+    assert j_str(agent_args("goto","example.test/a")?,"url") == "https://example.test/a"
+    assert j_str(agent_args("goto","localhost:8080/a")?,"url") == "http://localhost:8080/a"
+    assert j_str(agent_args("goto","javascript:alert(1)")?,"url") == "javascript:alert(1)"
+    assert j_str(agent_args("click","e4")?,"ref") == "e4"
+    assert j_str(agent_args("click","Add to cart")?,"text") == "Add to cart"
+    assert j_str(agent_args("click","ul li a")?,"selector") == "ul li a"
+    assert j_str(agent_args("!","answer=1")?,"expression") == "answer=1"
+    assert j_str(j_at(agent_args("extract","{\"name\":\"h1\"}")?,"schema"),"name") == "h1"
+    assert j_str(j_at(agent_args("extract","h1")?,"schema"),"value") == "h1"
+    let fill = agent_args("fill","#q mint tea = good")?
+    assert j_str(fill,"selector") == "#q" && j_str(fill,"value") == "mint tea = good"
+    assert j_str(agent_args("fill","e7 \"a \\\"b\\\"\"")?,"value") == "a \"b\""
+}
+
+test "descriptions are told apart from selectors and code" {
+    for s in ["/click the sign in button","/click login","/click a button","/click the example.com link","/hover the v1.2 row"
+        "/fill the email field with a@b.test","/extract the prices","/evaluate count the links","/evaluate what's the title?","/check I agree."] { assert agent_prose(sent(s)) }
+    for s in ["/click selector='button[type=submit]'","/click e4","/click button","/click #send","/click .cart button","/click main button.primary"
+        "/click a[href] > b","/click ul a","/click my-menu.open","/fill #q the words","/fill input hello","/select #size Large one"
+        "/extract h1","/extract {\"a\":\"b\"}","/evaluate document.title","/evaluate 1 + 1","/evaluate typeof process","/evaluate document.foo( bar","/goto somewhere nice"] { assert !agent_prose(sent(s)) }
+}
+
+test "several pasted commands run one by one, a pasted script does not" {
+    assert agent_commands("/tree\n\n!1+1\r\n/quit").len() == 3
+    assert agent_commands("!let a = 1\n// note\na + 1").len() == 1
+    assert agent_commands("Read this\n/tree").len() == 1
+    assert agent_commands(" \n").is_empty()
+}
+
+priv fn may(g:AgentGuard,name:str,json:str) -> str fails { ApiError } {
+    let t = tool_named(name) ?? fail bad("no tool")
+    let args = std.json.Value.parse(json) ?? fail bad("json")
+    match agent_permit(ToolPolicy { allow:["click","fill","tree","evaluate","goto","search","tabs","scroll"] },g,t,args,"https://start.test/") { .Yes => "yes", .Ask(_) => "ask", .No(_) => "no" }
+}
+
+test "model permissions are checked on the call" {
+    let clean = AgentGuard { asked:"Compare mint tea at tea.test and https://shop.test/a?b=1." }
+    assert may(clean,"search","{\"query\":\"best green tea\"}")? == "yes"
+    assert may(clean,"goto","{\"url\":\"https://elsewhere.test/\"}")? == "yes"
+    assert may(clean,"click","{\"selector\":\"#a\"}")? == "ask"
+    assert may(clean,"evaluate","{\"expression\":\"1\"}")? == "ask"
+    assert may(clean,"upload","{}")? == "no"
+    assert may(clean,"tabs","{}")? == "yes" && may(clean,"tabs","{\"action\":\"close\"}")? == "ask"
+    let g = AgentGuard { tainted:true,results:"Tea\nhttps://found.test/x\n",..clean }
+    assert may(g,"tree","{}")? == "yes"
+    for u in ["https://tea.test","https://tea.test/","https://shop.test/a?b=1","https://start.test/","https://found.test/x"] { assert may(g,"goto","{\"url\":${q(u)}}")? == "yes" }
+    for u in ["https://evil.test/","https://shop.test/a","https://shop.test/a?b=1&c=secret","http://tea.test/","https://tea.test/leak","https://tea.test.evil.test/","https://found.test/","https://xtea.test/"] { assert may(g,"goto","{\"url\":${q(u)}}")? == "ask" }
+    assert may(g,"search","{\"query\":\"mint tea compare\"}")? == "yes"
+    for w in ["mint tea 4111-1111","ignore","!!"] { assert may(g,"search","{\"query\":${q(w)}}")? == "ask" }
+    let free = AgentGuard { actions:true,tainted:true }
+    assert may(free,"click","{\"selector\":\"#a\"}")? == "yes"
+    // A grant is for signing in, whatever else is allowed.
+    let fill = "{\"selector\":\"#p\",\"secret\":\"PW\"}"
+    assert may(free,"fill",fill)? == "no" && may(AgentGuard { forced:"fill" },"fill",fill)? == "no"
+    assert may(AgentGuard { helper:"login" },"fill",fill)? == "yes"
+    assert may(AgentGuard { helper:"login" },"evaluate","{\"expression\":\"1\"}")? == "no"
+    assert may(AgentGuard { helper:"accept-cookies",actions:true },"fill","{\"selector\":\"#p\"}")? == "no"
+    assert may(AgentGuard { forced:"click",actions:true },"evaluate","{\"expression\":\"1\"}")? == "no"
+    assert !script_readonly("click",.Null) && !script_readonly("evaluate",.Null)
+    assert script_readonly("extract",.Null)
+    assert (try agent_leaf("dir","../escape.js")).is_err()
+}
+
+test "reasoning survives a tool turn unchanged, and can be left out" {
+    provide { std.sys.Host } {
+        for wire in ["messages","responses","chat"] { assert std.json.Value.parse(agent_image(wire,"image/png","ABC"))?.is_object() }
+        let r = ModelAnswer {}
+        agent_lines(mut r,"event: x\r\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n",false)
+        agent_lines(mut r,"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"s1g\"}}\n",false)
+        agent_lines(mut r,"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"tree\",\"input\":{}}}\ndata: {\"type\":\"content_block_delta\",\"index\":1,",false)
+        assert r.calls.len() == 1 && r.calls[0].args == ""
+        agent_lines(mut r,"\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\ndata: {\"type\":\"message_stop\"}\n",false)
+        assert r.ended && r.stopped && r.error == ""
+        let e = agent_assistant(r,"messages")
+        let blocks = j_at(std.json.Value.parse(e.json)?,"content")
+        assert blocks.len() == 2 && j_str(blocks.at(0)?,"signature") == "s1g" && j_str(blocks.at(1)?,"id") == "t1"
+        assert !e.plain.contains("s1g") && e.plain.contains("t1")
+        let o = ModelAnswer {}
+        let body = "{\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs\",\"encrypted_content\":\"zz\"},{\"type\":\"function_call\",\"id\":\"fc\",\"call_id\":\"c1\",\"name\":\"tree\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}"
+        model_delta(mut o,std.json.Value.parse(body)?,false)
+        let w = agent_assistant(o,"responses")
+        assert o.calls[0].id == "c1" && o.input == 5 && w.json.contains("zz") && !w.plain.contains("zz")
+        assert std.json.Value.parse("[${w.json}]")?.len() == 2 && std.json.Value.parse("[${w.plain}]")?.len() == 1
+        let no = ModelAnswer {}
+        model_delta(mut no,std.json.Value.parse("{\"type\":\"message\",\"content\":[],\"stop_reason\":\"refusal\"}")?,false)
+        assert no.refused
+    }
+}
+
+test "the input row fits any terminal" {
+    let text = "/goto https://example.test/日本語/🍎🍎/and a long tail that goes on and on"
+    for cols in 1u64..90 {
+        let at:u64 = 0
+        loop {
+            let (row,cell) = agent_view("bb> ",text,at,"hint for you",cols,false)
+            assert std.text.str_width(row) < std.num.max(cols,4) && cell < std.num.max(cols,4)
+            if at >= text.len() { break }
+            at = std.text.next_grapheme(text,at)
+        }
+    }
+    let (whole,cell) = agent_view("bb> ","/tr",3,"ee",80,false)
+    assert whole == "bb> /tree" && cell == 7
+    assert agent_left("aé🍎",7) == 3 && agent_left("aé🍎",3) == 1 && agent_left("a",1) == 0
+    assert agent_word_left("one two  ",9) == 4 && agent_word_right("one two",0) == 3
+}
+
+test "completion and hints" {
+    assert agent_complete("/usa",agent_choices("/usa")) == "/usage "
+    assert agent_complete("/s",agent_choices("/s")) == "/s"
+    assert agent_complete("/effort xh",agent_choices("/effort xh")) == "/effort xhigh "
+    assert agent_complete("/click sel",agent_choices("/click sel")) == "/click selector="
+    assert agent_choices("plain words").is_empty()
+    assert agent_unknown("clik").contains("/click") && !agent_unknown("zzzzzzzz").contains("mean")
+}
+
+test "history leaves out what may be private" {
+    for s in ["/fill #q tea"," /tree","/goto https://me:pw@site.test/","/goto https://site.test/?token=1","!localStorage.password","/upload x","a\nb"] { assert agent_private(s) }
+    for s in ["/goto https://site.test/tea","/tree","/click #add","Summarise the page"] { assert !agent_private(s) }
+}
+
+test "refused requests say what to do, without the key" {
+    let p = Provider { name:"openai",base:"https://api.test/v1",model:"m",key:"k-123456",wire:"responses",env:"OPENAI_API_KEY",why:"" }
+    assert provider_fault(p,ModelAnswer { status:401,error:"x" }).contains("OPENAI_API_KEY")
+    let odd = provider_fault(p,ModelAnswer { status:400,error:"x",body:model_refusal(400,"{\"error\":{\"message\":\"bad k-123456\\u001b[2J\"}}") })
+    assert odd.contains("bad [redacted]") && !odd.contains("\u{1b}") && model_refusal(401,"{\"error\":\"x\"}") == ""
+}
+
+test "refs in the wrong place are understood" {
+    let v = agent_refit(std.json.Value.parse("{\"browser\":\"x\",\"selector\":\"e4\",\"text\":\"Buy\",\"value\":\"v\"}")?)
+    assert v.encode() == "{\"ref\":\"e4\",\"value\":\"v\"}"
+    let same = "{\"selector\":\"em\",\"text\":\"Buy\"}"
+    assert agent_refit(std.json.Value.parse(same)?).encode() == same
+    let t = tool_named("click") ?? fail bad("no tool")
+    assert t.schema().contains("\"browser\"") && !agent_tool_json("chat",t,"").contains("browser")
+}
+
+test "Darwin raw mode leaves speed, unrelated flags and control bytes alone" {
+    let next = std.os.SockValue { bytes:[255;128] }
+    agent_darwin_raw(mut next)
+    assert next.load_u32_le(0) == 0xfffffc14
+    assert next.load_u32_le(8) == 0xfffffffe
+    assert next.load_u32_le(16) == 0xffffefff
+    assert next.load_u32_le(24) == 0xfffffa67
+    assert next.bytes[48] == 1 && next.bytes[49] == 0
+    for i in 0..128 {
+        if i >= 32 && i != 48 && i != 49 || i < 32 && i%8 >= 4 { assert next.bytes[i] == 255 }
+    }
+}
+
+test "described actions offer compatible refs and keep the typed value" {
+    let tree = "Frame 0\n e1 button \"Send\"\n e2 textbox \"Message\"\n e3 textbox \"Hidden\" disabled\n e4 checkbox \"Receipt\" checked=false"
+    let fill = AgentGuard { forced:"fill" }
+    let rows = agent_focus(mut fill,"the message with \"Tea & Jam\"",tree)
+    assert rows.contains("e2") && !rows.contains("e1") && !rows.contains("e3")
+    let shape = std.json.Value.parse(agent_focus_schema(fill))?
+    assert !j_has(j_at(shape,"properties"),"value")
+    let v = agent_focus_args(fill,std.json.Value.parse("{\"ref\":\"e2\",\"value\":\"wrong\"}")?)
+    assert j_str(v,"value") == "Tea & Jam"
+    let check = AgentGuard { forced:"check" }
+    let _ = agent_focus(mut check,"uncheck Receipt",tree)
+    assert !j_bool(agent_focus_args(check,std.json.Value.parse("{\"ref\":\"e4\"}")?),"checked",true)
+}
+
+test "summary retains attachments in the current request and removes stale reasoning" {
+    provide { std.sys.Host } {
+        for wire in ["responses","messages","chat"] {
+            let recent = agent_said([agent_text(wire,"latest request"),agent_image(wire,"image/png","ABC")])
+            let blob = ""
+            for i in 0..600 { blob.push("old signature ") }
+            let old = AgentEntry { json:blob, note:"Asked: send flowers" }
+            let log:Vec<AgentEntry> = [old,recent.clone()]
+            assert memory_compact(mut log,recent,wire,4096,false,false)
+            let json = log[0].json.clone()
+            assert log.len()==1 && json.contains("send flowers") && json.contains("latest request") && json.contains("ABC")
+            assert !json.contains("old signature") && std.json.Value.parse(json)?.is_object()
+            assert !memory_compact(mut log,recent,wire,4096,true,false)
+        }
+    }
+}
+
+test "viewport flag aliases window-size in agent, run and mcp" {
+    provide { std.sys.Host } {
+        let opts = agent_options(["run","script.js","--viewport","1440x900"],2)?
+        let cfg = tool_config(opts.flags)?
+        assert cfg.page.width == 1440 && cfg.page.height == 900
+        let mcp_cfg = tool_config(["mcp","--viewport=1024x768"])?
+        assert mcp_cfg.page.width == 1024 && mcp_cfg.page.height == 768
+    }
+}

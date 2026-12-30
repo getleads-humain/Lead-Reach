@@ -1,0 +1,37 @@
+namespace layout
+
+test "differential paint journals on ordinary, anonymous and shared boxes" (seed:u64) {
+    let rng = seed
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let nodes:Vec<base.NodeId> = []
+    let tags = ["div","span","i","p","table","td","strong","button"]
+    let props = ["color:red","opacity:0.6","padding-left:12px","background:#345","display:none",
+        "display:contents","width:15px","color:blue","float:left","display:flex",""]
+    for i in 0..18 {
+        let parent = if i == 0 { root } else { nodes[draw(mut rng,nodes.len())] }
+        let tag = tags[draw(mut rng,tags.len())]
+        nodes.push(add_label(mut d,parent,tag,if i%3 == 0 { " " } else { "label" }))
+    }
+    let e = css.Engine.new(css.Media {})
+    e.keep_old = true
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.25,h:200.0 } }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    d.log_mutations = true
+    for _ in 0..24 {
+        let was = s.of_node.clone()
+        let pseudos = s.pseudos.clone()
+        for _ in 0..3 {
+            let n = nodes[draw(mut rng,nodes.len())]
+            d.set_attr(n,base.atom.STYLE,props[draw(mut rng,props.len())])
+        }
+        e.restyle(mut d,mut s)
+        let old = e.take_old()
+        if old.is_some() || !t.try_attributes(d,s,was,pseudos) { t = run(d,s,mut db,Map.new(),o) }
+        assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+        d.changes.clear()
+    }
+}

@@ -1,0 +1,157 @@
+namespace css
+
+/// `shape-outside`: what lines beside a float keep clear of, instead of its margin box. Lengths are of the
+/// reference box, which only layout knows.
+pub struct FloatShape {
+    pub area: ShapeBox = .Margin
+    pub kind: ShapeKind = .Whole
+    pub margin: Len = .Px(0.0)
+    /// The float's own corners.
+    pub radius: [Radius; 4]
+}
+
+@derive(Copy, Eq)
+pub enum ShapeBox { Margin, Border, Padding, Content, HalfBorder }
+
+@derive(Copy)
+pub struct Spot { pub x: Len = .Pct(50.0), pub y: Len = .Pct(50.0) }
+
+/// How far a circle or ellipse reaches.
+@derive(Copy)
+pub enum Reach { Closest, Farthest, Size(Len) }
+
+pub enum ShapeKind {
+    /// The reference box itself, with the float's rounded corners.
+    Whole
+    Circle(Reach, Spot)
+    Ellipse(Reach, Reach, Spot)
+    /// Distances from the four edges.
+    Inset([Len; 4], [Len; 4], [Len; 4])
+    /// The four edges, from the top and the left. Automatic ones are the box's.
+    Rect([LenAuto; 4], [Len; 4], [Len; 4])
+    /// Left, top, width and height.
+    Xywh([Len; 4], [Len; 4], [Len; 4])
+    Polygon(Vec<Spot>)
+}
+
+priv const NO_LENS: [Len; 4] = [.Px(0.0),.Px(0.0),.Px(0.0),.Px(0.0)]
+
+priv fn is_length(v: Val) -> bool { v is .Dim { .. } | .Calc(_) | .Num(_) }
+
+priv fn float_shape(mut st: Styles, v: Val, props: Fields, radius: [Radius; 4]) -> Option<FloatShape> {
+    let out = FloatShape { radius }
+    let one: Vec<Val> = [v.clone()]
+    let parts: Vec<Val> = if v is .Seq(xs) { xs.clone() } else { move one }
+    for part in parts {
+        match key(part) {
+            kw.MARGIN_BOX => { out.area = .Margin; continue }
+            kw.BORDER_BOX => { out.area = .Border; continue }
+            kw.PADDING_BOX => { out.area = .Padding; continue }
+            kw.CONTENT_BOX => { out.area = .Content; continue }
+            kw.HALF_BORDER_BOX => { out.area = .HalfBorder; continue }
+            _ => {}
+        }
+        let .Fn { name, args } = part else { return .None }
+        let kind = shape_kind(mut st, name, args)
+        if move kind is .Some(k) { out.kind = move k } else { return .None }
+    }
+    if read_field(props, prop.SHAPE_MARGIN) is .Some(m) { out.margin = length(mut st, m) }
+    .Some(out)
+}
+
+priv fn shape_kind(mut st: Styles, name: u16, args: Vec<Val>) -> Option<ShapeKind> {
+    let i: u64 = 0
+    match name {
+        kw.CIRCLE => {
+            let r = shape_reach(mut st, args, mut i)
+            .Some(.Circle(r, shape_spot(mut st, args, i)))
+        }
+        kw.ELLIPSE => {
+            let a = shape_reach(mut st, args, mut i)
+            let b = shape_reach(mut st, args, mut i)
+            .Some(.Ellipse(a, b, shape_spot(mut st, args, i)))
+        }
+        kw.INSET | kw.XYWH => {
+            let e = four_lengths(mut st, args, mut i)
+            let r = shape_corners(mut st, args, i)
+            .Some(if name == kw.INSET { .Inset(e, r.0, r.1) } else { .Xywh(e, r.0, r.1) })
+        }
+        kw.RECT => {
+            let e: [LenAuto; 4] = [.Auto,.Auto,.Auto,.Auto]
+            while i < args.len() && i < 4 && key(args[i]) != kw.ROUND {
+                if is_length(args[i]) { e[i] = .Len(length(mut st, args[i])) }
+                i += 1
+            }
+            let r = shape_corners(mut st, args, i)
+            .Some(.Rect(e, r.0, r.1))
+        }
+        kw.POLYGON => {
+            let points: Vec<Spot> = []
+            while i < args.len() {
+                if is_length(args[i]) && i + 1 < args.len() && is_length(args[i + 1]) {
+                    points.push(Spot { x: length(mut st, args[i]), y: length(mut st, args[i + 1]) })
+                    i += 1
+                }
+                i += 1
+            }
+            .Some(.Polygon(points))
+        }
+        _ => .None
+    }
+}
+
+priv fn shape_reach(mut st: Styles, args: Vec<Val>, mut i: u64) -> Reach {
+    if i >= args.len() || key(args[i]) == kw.AT { return .Closest }
+    let v = args[i].clone()
+    i += 1
+    if key(v) == kw.FARTHEST_SIDE { .Farthest } else if is_length(v) { .Size(length(mut st, v)) } else { .Closest }
+}
+
+/// `at` and a position: keywords name a side, a length after one counts from it.
+priv fn shape_spot(mut st: Styles, args: Vec<Val>, from: u64) -> Spot {
+    let out = Spot {}
+    if from >= args.len() || key(args[from]) != kw.AT { return out }
+    let rest: Vec<Val> = args.slice(from + 1, args.len())
+    let vertical = rest.len() > 0 && key(rest[0]) is kw.TOP | kw.BOTTOM
+    let i: u64 = 0
+    let set_x = false
+    while i < rest.len() {
+        let k = key(rest[i])
+        let down = if k is kw.TOP | kw.BOTTOM { true } else if k is kw.LEFT | kw.RIGHT { false } else if vertical { i == 0 } else { set_x }
+        let v: Len = match k { kw.LEFT | kw.TOP => .Pct(0.0), kw.RIGHT | kw.BOTTOM => .Pct(100.0), kw.CENTER => .Pct(50.0), _ => length(mut st, rest[i]) }
+        // Two lengths after two sides, and never one after a side in the two-value form.
+        if k is kw.LEFT | kw.RIGHT | kw.TOP | kw.BOTTOM && rest.len() >= 3 && i + 1 < rest.len() && is_length(rest[i + 1]) {
+            i += 1
+            v = length(mut st, rest[i])
+            if k is kw.RIGHT | kw.BOTTOM {
+                v = match v { .Px(x) => .Calc { px: 0.0 - x, pct: 100.0 }, .Pct(x) => .Pct(100.0 - x), .Calc { px, pct } => .Calc { px: 0.0 - px, pct: 100.0 - pct }, _ => v }
+            }
+        }
+        if down { out.y = v } else { out.x = v; set_x = true }
+        i += 1
+    }
+    out
+}
+
+/// One to four lengths, filled in as for margins.
+priv fn four_lengths(mut st: Styles, args: Vec<Val>, mut i: u64) -> [Len; 4] {
+    let found: Vec<Len> = []
+    while i < args.len() && found.len() < 4 && is_length(args[i]) { found.push(length(mut st, args[i])); i += 1 }
+    let out = NO_LENS
+    let n = found.len()
+    if n == 0 { return out }
+    for k in 0u64..4 {
+        let from: u64 = if k < n { k } else if k == 3 && n >= 2 { 1 } else { 0 }
+        out[k] = found[from]
+    }
+    out
+}
+
+/// `round` and the corners: horizontal radii, and vertical ones after a slash.
+priv fn shape_corners(mut st: Styles, args: Vec<Val>, from: u64) -> ([Len; 4], [Len; 4]) {
+    if from >= args.len() || key(args[from]) != kw.ROUND { return (NO_LENS, NO_LENS) }
+    let i = from + 1
+    let x = four_lengths(mut st, args, mut i)
+    if i < args.len() && args[i] is .Slash { i += 1; return (x, four_lengths(mut st, args, mut i)) }
+    (x, x)
+}

@@ -1,0 +1,311 @@
+/// Tree construction: end tags.
+namespace html
+
+/// One mode's turn at an end tag. True when another mode has to look at it again.
+priv fn end_step(mut p: Parser, mut doc: dom.Document, t: Tag) -> bool {
+    match p.mode {
+        .InBody => { return end_body(mut p, mut doc, t) }
+        .Initial => {
+            no_doctype(mut p, mut doc)
+            return true
+        }
+        .BeforeHtml => {
+            if !(t is .Head | .Body | .Html | .Br) { return false }
+            make_html(mut p, mut doc)
+            return true
+        }
+        .BeforeHead => {
+            if !(t is .Head | .Body | .Html | .Br) { return false }
+            make_head(mut p, mut doc)
+            return true
+        }
+        .InHead => {
+            match t {
+                .Head => { leave_head(mut p, mut doc) }
+                .Body | .Html | .Br => {
+                    leave_head(mut p, mut doc)
+                    return true
+                }
+                .Template => { end_template(mut p, mut doc) }
+                _ => {}
+            }
+            return false
+        }
+        .InHeadNoscript => {
+            if !(t is .Noscript | .Br) { return false }
+            leave_noscript(mut p, mut doc)
+            return t is .Br
+        }
+        .AfterHead => {
+            if t is .Template { end_template(mut p, mut doc) }
+            if !(t is .Body | .Html | .Br) { return false }
+            make_body(mut p, mut doc)
+            return true
+        }
+        .Text => {
+            p.mode = p.back
+            if t is .Script { script_done(mut p, mut doc) } else { pop(mut p, mut doc) }
+            return false
+        }
+        .InTableText => { return false }
+        .InTable => { return end_table(mut p, mut doc, t) }
+        .InCaption => {
+            match t {
+                .Caption => {
+                    end_caption(mut p, mut doc)
+                    return false
+                }
+                .Table => { return end_caption(mut p, mut doc) }
+                .Body | .Col | .Colgroup | .Html | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => { return false }
+                _ => { return end_body(mut p, mut doc, t) }
+            }
+        }
+        .InColumnGroup => {
+            if t is .Template {
+                end_template(mut p, mut doc)
+                return false
+            }
+            if t is .Col || !top_is(p, .Colgroup) { return false }
+            pop(mut p, mut doc)
+            p.mode = .InTable
+            return !(t is .Colgroup)
+        }
+        .InTableBody => {
+            match t {
+                .Tbody | .Tfoot | .Thead => {
+                    if !in_table_scope(p, p.tag_name) { return false }
+                    clear_to_body(mut p, mut doc)
+                    pop(mut p, mut doc)
+                    p.mode = .InTable
+                    return false
+                }
+                .Table => { return end_table_body(mut p, mut doc) }
+                .Body | .Caption | .Col | .Colgroup | .Html | .Td | .Th | .Tr => { return false }
+                _ => { return end_table(mut p, mut doc, t) }
+            }
+        }
+        .InRow => {
+            match t {
+                .Tr => {
+                    end_row(mut p, mut doc)
+                    return false
+                }
+                .Table => { return end_row(mut p, mut doc) }
+                .Tbody | .Tfoot | .Thead => { return in_table_scope(p, p.tag_name) && end_row(mut p, mut doc) }
+                .Body | .Caption | .Col | .Colgroup | .Html | .Td | .Th => { return false }
+                _ => { return end_table(mut p, mut doc, t) }
+            }
+        }
+        .InCell => {
+            match t {
+                .Td | .Th => {
+                    if !in_table_scope(p, p.tag_name) { return false }
+                    implied_ends(mut p, mut doc, .Other)
+                    pop_through(mut p, mut doc, p.tag_name)
+                    clear_to_marker(mut p)
+                    p.mode = .InRow
+                    return false
+                }
+                .Body | .Caption | .Col | .Colgroup | .Html => { return false }
+                .Table | .Tbody | .Tfoot | .Thead | .Tr => {
+                    if !in_table_scope(p, p.tag_name) { return false }
+                    close_cell(mut p, mut doc)
+                    return true
+                }
+                _ => { return end_body(mut p, mut doc, t) }
+            }
+        }
+        .InTemplate => {
+            if t is .Template { end_template(mut p, mut doc) }
+            return false
+        }
+        .AfterBody => {
+            if t is .Html {
+                if p.context.node.is_none() { p.mode = .AfterAfterBody }
+                return false
+            }
+            p.mode = .InBody
+            return true
+        }
+        .AfterAfterBody => {
+            p.mode = .InBody
+            return true
+        }
+        .InFrameset => {
+            if t is .Frameset && p.open.len() > 1 {
+                pop(mut p, mut doc)
+                if p.context.node.is_none() && !top_is(p, .Frameset) { p.mode = .AfterFrameset }
+            }
+            return false
+        }
+        .AfterFrameset => {
+            if t is .Html { p.mode = .AfterAfterFrameset }
+            return false
+        }
+        .AfterAfterFrameset => { return false }
+    }
+}
+
+priv fn end_body(mut p: Parser, mut doc: dom.Document, t: Tag) -> bool {
+    match t {
+        .Template => { end_template(mut p, mut doc) }
+        .Body | .Html => {
+            if !in_scope(p, base.atom.BODY) { return false }
+            p.mode = .AfterBody
+            return t is .Html
+        }
+        .Address | .Article | .Aside | .Blockquote | .Button | .Center | .Details | .Dialog | .Dir | .Div | .Dl | .Fieldset
+            | .Figcaption | .Figure | .Footer | .Header | .Hgroup | .Listing | .Main | .Menu | .Nav | .Ol | .Pre | .Search
+            | .Section | .Select | .Summary | .Ul => { end_named(mut p, mut doc, SCOPE) }
+        .Form => {
+            if in_template(p) {
+                end_named(mut p, mut doc, SCOPE)
+                return false
+            }
+            let n = p.form
+            p.form = base.NO_NODE
+            if n.is_none() || !is_open(doc, n) { return false }
+            // The form may be open without being the nearest one.
+            let .Some(i) = open_index(p, n) else { return false }
+            for k in i + 1..p.open.len() {
+                if p.open[k].flags & SCOPE != 0 { return false }
+            }
+            implied_ends(mut p, mut doc, .Other)
+            if open_index(p, n) is .Some(k) { remove_open(mut p, mut doc, k) }
+        }
+        .P => {
+            if top(p).flags & HAS_P == 0 { insert_plain(mut p, mut doc, base.atom.P) }
+            close_p(mut p, mut doc)
+        }
+        .Li => { end_named(mut p, mut doc, SCOPE | LIST) }
+        .Dd | .Dt => { end_named(mut p, mut doc, SCOPE) }
+        .H1 | .H2 | .H3 | .H4 | .H5 | .H6 => {
+            let i = p.open.len()
+            while i > 0 {
+                i -= 1
+                if p.open[i].flags & HEADING != 0 {
+                    cut_open(mut p, mut doc, i)
+                    return false
+                }
+                if p.open[i].flags & SCOPE != 0 { return false }
+            }
+        }
+        .A | .B | .Big | .Code | .Em | .Font | .I | .Nobr | .S | .Small | .Strike | .Strong | .Tt | .U => {
+            adoption(mut p, mut doc, p.tag_name)
+        }
+        .Applet | .Marquee | .Object => { if end_named(mut p, mut doc, SCOPE) { clear_to_marker(mut p) } }
+        .Br => {
+            p.tag_name = base.atom.BR
+            p.attrs.clear()
+            return start_body(mut p, mut doc, .Br)
+        }
+        _ => { end_other(mut p, mut doc, p.tag_name) }
+    }
+    false
+}
+
+/// Close the nearest element named like the tag, if it's in scope. False when there is none.
+priv fn end_named(mut p: Parser, mut doc: dom.Document, limits: u32) -> bool {
+    let .Some(i) = find_in_scope(p, p.tag_name, limits) else { return false }
+    cut_open(mut p, mut doc, i)
+    true
+}
+
+/// "Any other end tag."
+priv fn end_other(mut p: Parser, mut doc: dom.Document, name: base.Atom) {
+    if !is_open_name(p, name) { return }
+    let i = p.open.len()
+    while i > 0 {
+        i -= 1
+        if p.open[i].name == name && p.open[i].ns is .Html {
+            // The root is never closed.
+            if i > 0 { cut_open(mut p, mut doc, i) }
+            return
+        }
+        if p.open[i].flags & SPECIAL != 0 { return }
+    }
+}
+
+priv fn end_template(mut p: Parser, mut doc: dom.Document) {
+    if !is_open_name(p, base.atom.TEMPLATE) { return }
+    pop_through(mut p, mut doc, base.atom.TEMPLATE)
+    clear_to_marker(mut p)
+    if p.templates.len() > 0 { p.templates.truncate(p.templates.len() - 1) }
+    p.mode = mode_for(p)
+}
+
+priv fn end_table(mut p: Parser, mut doc: dom.Document, t: Tag) -> bool {
+    match t {
+        .Table => {
+            if !in_table_scope(p, base.atom.TABLE) { return false }
+            pop_through(mut p, mut doc, base.atom.TABLE)
+            p.mode = mode_for(p)
+            return false
+        }
+        .Body | .Caption | .Col | .Colgroup | .Html | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => { return false }
+        .Template => {
+            end_template(mut p, mut doc)
+            return false
+        }
+        _ => {
+            p.foster = true
+            let again = end_body(mut p, mut doc, t)
+            p.foster = false
+            return again
+        }
+    }
+}
+
+/// False when there is no caption to close.
+priv fn end_caption(mut p: Parser, mut doc: dom.Document) -> bool {
+    if !in_table_scope(p, base.atom.CAPTION) { return false }
+    pop_through(mut p, mut doc, base.atom.CAPTION)
+    clear_to_marker(mut p)
+    p.mode = .InTable
+    true
+}
+
+priv fn end_table_body(mut p: Parser, mut doc: dom.Document) -> bool {
+    if !in_table_scope(p, base.atom.TBODY) && !in_table_scope(p, base.atom.THEAD) && !in_table_scope(p, base.atom.TFOOT) { return false }
+    clear_to_body(mut p, mut doc)
+    pop(mut p, mut doc)
+    p.mode = .InTable
+    true
+}
+
+priv fn end_row(mut p: Parser, mut doc: dom.Document) -> bool {
+    if !in_table_scope(p, base.atom.TR) { return false }
+    clear_to_row(mut p, mut doc)
+    pop(mut p, mut doc)
+    p.mode = .InTableBody
+    true
+}
+
+priv fn close_cell(mut p: Parser, mut doc: dom.Document) {
+    let i = p.open.len()
+    while i > 1 {
+        i -= 1
+        if p.open[i].tag is .Td | .Th { break }
+    }
+    cut_open(mut p, mut doc, i)
+    clear_to_marker(mut p)
+    p.mode = .InRow
+}
+
+/// The current node is a script whose end has come.
+priv fn script_done(mut p: Parser, mut doc: dom.Document) {
+    let n = top(p).node
+    pop(mut p, mut doc)
+    if p.o.scripting && p.context.node.is_none() {
+        // The contents of an ordinary template are inert. A declarative shadow
+        // root, unlike template contents, participates in the connected tree.
+        let at = n
+        while at != doc.root {
+            let node = doc.at(at)
+            if node.flags & dom.F_SHADOW_ROOT != 0 { at = node.host } else { at = node.parent }
+            if at.is_none() { return }
+        }
+        p.stop = n
+        p.pause = true
+    }
+}

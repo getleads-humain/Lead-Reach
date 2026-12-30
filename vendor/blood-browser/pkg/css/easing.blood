@@ -1,0 +1,194 @@
+/// Easing functions: css-easing-2.
+namespace css
+
+@derive(Copy, Eq, Show)
+pub enum StepAt { JumpStart, JumpEnd, JumpNone, JumpBoth }
+
+pub enum Easing {
+    Linear
+    /// Named or written out: the name is kept for the text.
+    Bezier { x1: f64, y1: f64, x2: f64, y2: f64, name: str }
+    Steps { n: u32, at: StepAt }
+    /// Points of `linear()`: input and output.
+    Points(Vec<(f64, f64)>)
+}
+
+pub fn ease_named(name: str) -> Easing { Easing.parse(name) ?? Easing.Linear }
+
+pub fn Easing.parse(text: str) -> Option<Easing> {
+    let s = tokenize(text)
+    let i: u32 = 0
+    let z = end_of(s)
+    skip_ws(s, mut i, z)
+    z = end_trim(s, i, z)
+    if i >= z { return .None }
+    let word = to_lower(tok_text(s, i))
+    if s.toks[i].kind is .Ident {
+        if i + 1 != z { return .None }
+        return match word {
+            "linear" => .Some(Easing.Linear)
+            "ease" => .Some(Easing.Bezier { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0, name: word })
+            "ease-in" => .Some(Easing.Bezier { x1: 0.42, y1: 0.0, x2: 1.0, y2: 1.0, name: word })
+            "ease-out" => .Some(Easing.Bezier { x1: 0.0, y1: 0.0, x2: 0.58, y2: 1.0, name: word })
+            "ease-in-out" => .Some(Easing.Bezier { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0, name: word })
+            "step-start" => .Some(Easing.Steps { n: 1, at: .JumpStart })
+            "step-end" => .Some(Easing.Steps { n: 1, at: .JumpEnd })
+            _ => .None
+        }
+    }
+    if !(s.toks[i].kind is .Func) || skip_one(s, i, z) != z || !(s.toks[z - 1].kind is .RPar) { return .None }
+    let parts = split_commas(span_text(s, i + 1, z - 1))
+    match word {
+        "cubic-bezier" => {
+            if parts.len() != 4 { return .None }
+            let v: [f64; 4] = [0.0; 4]
+            for k in 0..4 { v[k] = plain_number(parts[k])? }
+            if v[0] < 0.0 || v[0] > 1.0 || v[2] < 0.0 || v[2] > 1.0 { return .None }
+            .Some(Easing.Bezier { x1: v[0], y1: v[1], x2: v[2], y2: v[3], name: "" })
+        }
+        "steps" => {
+            if parts.is_empty() || parts.len() > 2 { return .None }
+            let n = plain_number(parts[0])?
+            if n != std.f64.floor(n) || n < 1.0 || n > 1.0e9 { return .None }
+            let at: StepAt = if parts.len() == 1 { .JumpEnd } else {
+                match to_lower(parts[1].trim()) {
+                    "start" | "jump-start" => .JumpStart, "end" | "jump-end" => .JumpEnd
+                    "jump-none" => .JumpNone, "jump-both" => .JumpBoth, _ => return .None
+                }
+            }
+            if at is .JumpNone && n < 2.0 { return .None }
+            .Some(Easing.Steps { n: n.to_u32(), at })
+        }
+        "linear" => points(parts)
+        _ => .None
+    }
+}
+priv fn plain_number(text: str) -> Option<f64> {
+    let s = tokenize(text)
+    let at: u32 = 0
+    let z = end_of(s)
+    skip_ws(s, mut at, z)
+    let v = numeric(s, mut at, z, M_NUM, true, 0)?
+    skip_ws(s, mut at, z)
+    if at != z { return .None }
+    match v { .Num(x) => .Some(x), .Calc(_) => calc_px(v, .None), _ => .None }
+}
+/// Fill in the inputs `linear()` leaves out: ends at 0 and 1, never going back, the rest spread evenly.
+priv fn points(parts: [str]) -> Option<Easing> {
+    let out: Vec<(Option<f64>, f64)> = []
+    for p in parts {
+        let words = p.split(" ")
+        words.retain { w => !w.is_empty() }
+        let y: Option<f64> = .None
+        let at: Vec<f64> = []
+        for w in words {
+            if w.ends_with("%") { at.push((std.num.parse_f64(w[0..w.len() - 1]) ?? std.f64.NAN) / 100.0) }
+            else if y is .None { y = plain_number(w) } else { return .None }
+        }
+        if y is .None || at.len() > 2 { return .None }
+        for a in at { if a.is_nan() { return .None } }
+        if at.is_empty() { out.push((.None, y ?? 0.0)) }
+        for a in at { out.push((.Some(a), y ?? 0.0)) }
+    }
+    if out.is_empty() { return .None }
+    let n = out.len()
+    if n == 1 { return .Some(Easing.Points([(0.0, out[0].1), (1.0, out[0].1)])) }
+    if out[0].0 is .None { out[0].0 = .Some(0.0) }
+    if out[n - 1].0 is .None { out[n - 1].0 = .Some(1.0) }
+    let top: f64 = std.f64.NEG_INFINITY
+    for i in 0..n {
+        if out[i].0 is .Some(x) {
+            if x < top { out[i].0 = .Some(top) } else { top = x }
+        }
+    }
+    let i: u64 = 0
+    while i < n {
+        if out[i].0 is .Some(_) { i += 1; continue }
+        let j = i
+        while j < n && out[j].0 is .None { j += 1 }
+        let a = out[i - 1].0 ?? 0.0
+        let b = out[j].0 ?? 1.0
+        for k in i..j { out[k].0 = .Some(a + (b - a) * (k - i + 1).to_f64() / (j - i + 1).to_f64()) }
+        i = j
+    }
+    let v: Vec<(f64, f64)> = []
+    for p in out { v.push((p.0 ?? 0.0, p.1)) }
+    .Some(Easing.Points(move v))
+}
+
+/// The output for input `x`. `before`: the animation hasn't started, where steps take the lower side.
+pub fn Easing.at(e: Easing, x: f64, before: bool) -> f64 {
+    match e {
+        .Linear => x
+        .Bezier { x1, y1, x2, y2, .. } => bezier(x1, y1, x2, y2, x)
+        .Steps { n, at } => {
+            let k = n.to_f64()
+            let step = std.f64.floor(x * k)
+            if at is .JumpStart | .JumpBoth { step += 1.0 }
+            if before && x * k == std.f64.floor(x * k) { step -= 1.0 }
+            if x >= 0.0 && step < 0.0 { step = 0.0 }
+            let jumps = match at { .JumpNone => k - 1.0, .JumpBoth => k + 1.0, _ => k }
+            if x <= 1.0 && step > jumps { step = jumps }
+            step / jumps
+        }
+        .Points(ps) => {
+            let n = ps.len()
+            let i: u64 = 0
+            // The last point at or before `x`, and the one after it.
+            while i + 2 < n && ps[i + 1].0 <= x { i += 1 }
+            let a = ps[i]
+            let b = ps[i + 1]
+            if a.0 == b.0 { return if x < a.0 { a.1 } else { b.1 } }
+            a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0)
+        }
+    }
+}
+priv fn curve(a: f64, b: f64, t: f64) -> f64 {
+    let c = 3.0 * a
+    let d = 3.0 * (b - a) - c
+    let e = 1.0 - c - d
+    ((e * t + d) * t + c) * t
+}
+priv fn bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+    // Beyond the ends the curve goes on along its tangent.
+    if x <= 0.0 {
+        if x1 > 0.0 { return x * y1 / x1 }
+        if y1 == 0.0 && x2 > 0.0 { return x * y2 / x2 }
+        return 0.0
+    }
+    if x >= 1.0 {
+        if x2 < 1.0 { return 1.0 + (x - 1.0) * (y2 - 1.0) / (x2 - 1.0) }
+        if y2 == 1.0 && x1 < 1.0 { return 1.0 + (x - 1.0) * (y1 - 1.0) / (x1 - 1.0) }
+        return 1.0
+    }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let t = x
+    for _ in 0..60 {
+        let v = curve(x1, x2, t)
+        if (v - x).abs() < 1.0e-12 { break }
+        if v < x { lo = t } else { hi = t }
+        t = (lo + hi) / 2.0
+    }
+    curve(y1, y2, t)
+}
+pub fn Easing.text(e: Easing) -> str {
+    match e {
+        .Linear => "linear"
+        .Bezier { x1, y1, x2, y2, name } => {
+            if !name.is_empty() { return name.clone() }
+            "cubic-bezier(${num_text(x1)}, ${num_text(y1)}, ${num_text(x2)}, ${num_text(y2)})"
+        }
+        .Steps { n, at } => match at {
+            .JumpStart => "steps($n, start)"
+            .JumpEnd => "steps($n)"
+            .JumpNone => "steps($n, jump-none)"
+            .JumpBoth => "steps($n, jump-both)"
+        }
+        .Points(ps) => {
+            let parts: Vec<str> = []
+            for p in ps { parts.push("${num_text(p.1)} ${num_text(p.0 * 100.0)}%") }
+            "linear(${std.text.join(parts, ", ")})"
+        }
+    }
+}

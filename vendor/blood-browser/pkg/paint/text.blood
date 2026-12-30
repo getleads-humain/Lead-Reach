@@ -1,0 +1,900 @@
+/// Text: cached glyph masks, decorations and shadows.
+namespace paint
+
+@derive(Copy, Eq, Hash)
+priv struct GlyphKey {
+    face: u32
+    glyph: u32
+    /// Bits of the size in device pixels.
+    size: u32
+    /// Quarter-pixel offset, then the contrast level, then synthetic bold and italic.
+    how: u32
+}
+
+/// Glyph coverage ready to blend, kept across renders.
+priv struct Glyphs {
+    zones: Map<u32,Zones> = Map.new()
+    fitters: Map<u32,fonts.Fitter> = Map.new()
+    index: Map<GlyphKey, u32>
+    masks: Vec<raster.Mask>
+    bytes: u64
+    /// Contrast tables by level, 256 entries each, made when first used.
+    curves: Vec<Vec<u8>>
+}
+
+/// Forget everything past this many bytes: a page that animates its font size would fill memory.
+priv const GLYPH_BYTES: u64 = 48_000_000
+
+priv fn new_glyphs() -> Glyphs { Glyphs { index: Map.new(), masks: [], bytes: 0, curves: [[] for _ in 0..8] } }
+
+/// Skia darkens light text a little less than dark text. This is its table for one of eight
+/// luminance levels, with the gamma (1.2) and contrast (0.2) Chrome uses on Linux.
+priv fn contrast_curve(level: u32) -> Vec<u8> {
+    let bits = (level << 5) | (level << 2) | (level >> 1)
+    let src = bits.to_f32() / 255.0
+    let dst = 1.0 - src
+    let lin_src = std.f32.pow(src, 1.2)
+    let lin_dst = std.f32.pow(dst, 1.2)
+    let contrast = 0.2 * lin_dst
+    let out: Vec<u8> = std.Vec.with_capacity(256)
+    for i in 0u32..256 {
+        let raw = i.to_f32() / 255.0
+        let a = raw + (1.0 - raw) * contrast * raw
+        let v = if abs1(dst - src) < 0.004 { a } else { (std.f32.pow(max2(lin_src * a + lin_dst * (1.0 - a), 0.0), 1.0 / 1.2) - dst) / (src - dst) }
+        out.push((clamp3(v, 0.0, 1.0) * 255.0 + 0.5).to_u8())
+    }
+    out
+}
+
+/// The contrast level of a text colour.
+priv fn contrast_level(c: base.Color) -> u32 {
+    let l = 0.2126 * std.f32.pow(c.r.to_f32() / 255.0, 1.2) + 0.7152 * std.f32.pow(c.g.to_f32() / 255.0, 1.2) + 0.0722 * std.f32.pow(c.b.to_f32() / 255.0, 1.2)
+    (std.f32.pow(l, 1.0 / 1.2) * 255.0 + 0.5).to_u32() >> 5
+}
+
+/// Slant of a made-up italic, as Skia's.
+priv const SLANT: f32 = 0.25
+
+/// The outline of a glyph in em units, with the made-up styles applied. `y` points up.
+pub fn glyph_shape(mut db: fonts.FontDb, face: fonts.FaceId, glyph: u32, bold: bool) -> raster.Path {
+    let q = db.outline(face, glyph)
+    if bold { embolden(mut q, 1.0 / 34.0) }
+    q
+}
+
+/// Faux weight grows about the center of the original stroke. Measured
+/// stem gain on upright bars tapers from ~1/24 em at small sizes to
+/// 1/32 em at 36px. Grow only after fitting the original outlines.
+priv fn synthetic_weight(mut q: raster.Path, size: f32) {
+    let strength = (4.0-clamp3((size-9.0)/27.0,0.0,1.0))/96.0
+    embolden(mut q,strength)
+    for point in mut q.pts {
+        point.x -= strength/2.0
+        point.y -= strength/2.0
+    }
+}
+
+/// Move every point of an outline out by half of `by`, then shift so the left and bottom edges stay:
+/// what FreeType's `FT_Outline_Embolden` does to the control points.
+priv fn embolden(mut q: raster.Path, by: f32) {
+    let half = by / 2.0
+    let area: f32 = 0.0
+    let from: u64 = 0
+    let ends: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for i in 0..q.verbs.len() {
+        match q.verbs[i] {
+            .Move => {
+                if at > from { ends.push((from, at)) }
+                from = at
+                at += 1
+            }
+            .Line => at += 1
+            .Quad => at += 2
+            .Cubic => at += 3
+            .Close => {}
+        }
+    }
+    if at > from { ends.push((from, at)) }
+    if at > q.pts.len() { return }
+    for e in ends { area += ring_area(q.pts, e.0, e.1) }
+    // Outer contours turn one way in TrueType and the other in CFF.
+    let turn: f32 = if area > 0.0 { 1.0 } else { -1.0 }
+    let old = q.pts.clone()
+    for e in ends {
+        let a = e.0
+        let b = e.1
+        // The last point often repeats the first.
+        let n = b - a
+        if n > 1 && old[b - 1] == old[a] { n -= 1 }
+        if n < 3 { continue }
+        for i in 0..n {
+            let c = old[a + i]
+            let j = i
+            let k = i
+            let inx: f32 = 0.0
+            let iny: f32 = 0.0
+            let outx: f32 = 0.0
+            let outy: f32 = 0.0
+            let lin: f32 = 0.0
+            let lout: f32 = 0.0
+            for step in 1..std.num.min(n,64) {
+                j = (i + n - step) % n
+                inx = c.x - old[a + j].x
+                iny = c.y - old[a + j].y
+                lin = std.f32.sqrt(inx * inx + iny * iny)
+                if lin > 1.0e-6 { break }
+            }
+            for step in 1..std.num.min(n,64) {
+                k = (i + step) % n
+                outx = old[a + k].x - c.x
+                outy = old[a + k].y - c.y
+                lout = std.f32.sqrt(outx * outx + outy * outy)
+                if lout > 1.0e-6 { break }
+            }
+            let dx: f32 = 0.0
+            let dy: f32 = 0.0
+            if lin > 1.0e-6 && lout > 1.0e-6 {
+                inx = inx / lin
+                iny = iny / lin
+                outx = outx / lout
+                outy = outy / lout
+                let d = 1.0 + inx * outx + iny * outy
+                if d > 0.0625 {
+                    let sx = (iny + outy) * turn
+                    let sy = (0.0 - inx - outx) * turn
+                    let cross = (outx * iny - outy * inx) * turn
+                    let l = min2(lin, lout)
+                    let k2 = if half * cross <= d * l { half / d } else if cross > 0.0 { l / cross } else { half / d }
+                    dx = sx * k2
+                    dy = sy * k2
+                }
+            }
+            q.pts[a + i] = base.Point { x: c.x + dx + half, y: c.y + dy + half }
+        }
+        if n < b - a { q.pts[b - 1] = q.pts[a] }
+    }
+}
+
+priv fn ring_area(pts: [base.Point], from: u64, to: u64) -> f32 {
+    let sum: f32 = 0.0
+    let prev = pts[to - 1]
+    for i in from..to {
+        sum += prev.x * pts[i].y - pts[i].x * prev.y
+        prev = pts[i]
+    }
+    sum
+}
+
+/// Subpixel filtering helps small stems, but expands both sides of
+/// pixel-aligned edges. Use coverage AA for display type, even on opaque
+/// surfaces. The threshold is in device pixels, independent of the face.
+priv fn lcd_size(size: f32) -> bool { size <= 48.0 }
+
+/// Draw the glyphs of a run with the baseline starting at `x`, `y`.
+priv fn draw_run(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, x: f32, y: f32, color: base.Color) {
+    if color.a == 0 || run.size <= 0.0 || run.size > 20_000.0 { return }
+    let upright = p.m.b == 0.0 && p.m.c == 0.0 && p.m.a == p.m.d && p.m.a > 0.0
+    let level = contrast_level(color)
+    let size = run.size * (if upright { p.m.a } else { scale_of(p.m) })
+    if !(size > 0.05) { return }
+    let style: u32 = (level << 2) | (if run.synth_bold { 32 } else { 0 }) | (if run.synth_italic { 64 } else { 0 })
+    let pen = x
+    // Large glyphs are drawn as shapes: caching them would only cost memory.
+    let cached = !p.c.record && upright && size <= 256.0
+    let rgb = cached && lcd_size(size) && p.lcd && !p.text_mask && color.a == 255
+    let lcd: Option<base.Rect> = if rgb { p.c.canvas.direct_clip() } else { .None }
+    if rgb { style |= 128 }
+    let lo = p.cull.x - run.size * 2.0
+    let hi = p.cull.right() + run.size * 2.0
+    for i in 0..run.glyphs.len() {
+        let g = run.glyphs[i]
+        let gx = pen + g.dx
+        pen += g.advance
+        if gx < lo || gx > hi { continue }
+        // DstIn text clips need the same color glyph alpha as normal paint.
+        // Falling back to an outline here also poisons later mask cache hits.
+        if !cached {
+            if draw_color(mut p,mut db,run,g.id,gx,y-g.dy,size,color) { continue }
+            // Whole 64ths, as in layout: the same text in one run or two then gives the same picture.
+            draw_shape(mut p, mut db, run, g.id, (gx * 64.0).round() / 64.0, y - g.dy, color)
+            continue
+        }
+        // Chrome places glyphs on quarter pixels across and whole pixels down.
+        let at = p.m.apply(gx, y - g.dy)
+        let ax = at.x + 0.125
+        let ix = std.f32.floor(ax)
+        let sub = ((ax - ix) * 4.0).to_u32() & 3
+        let key = GlyphKey { face: run.face.ix, glyph: g.id, size: std.f32.to_bits(size), how: sub | style }
+        let slot: u32 = NONE
+        if p.cache.glyphs.index.get_view(key) is .Some(s) { slot = s.to_owned() }
+        if slot == NONE && draw_color(mut p,mut db,run,g.id,gx,y-g.dy,size,color) { continue }
+        if slot == NONE { slot = add_glyph(mut p.cache.glyphs, mut db, key, run, size, sub, level) }
+        let iy = std.f32.floor(at.y + 0.5).to_i32()
+        if rgb {
+            let mask = p.cache.glyphs.masks[slot]
+            let left = ix.to_i32().to_i64()+mask.x.to_i64()
+            let top = iy.to_i64()+mask.y.to_i64()
+            if lcd.is_some() || p.c.canvas.direct_inside(left,top,mask.w/3,mask.h) {
+                let clip = lcd ?? p.c.canvas.clip_bounds()
+                draw_lcd(mut p.c.canvas,clip,mask,ix.to_i32(),iy,color)
+                continue
+            }
+            // Only the glyphs touching a soft edge need grayscale. Never
+            // bypass a mask or use a direct editor on a layer.
+            key.how &= ~128u32
+            slot = p.cache.glyphs.index.lookup(key) ?? NONE
+            if slot == NONE { slot = add_glyph(mut p.cache.glyphs,mut db,key,run,size,sub,level) }
+        }
+        p.c.canvas.draw_coverage(p.cache.glyphs.masks[slot],ix.to_i32(),iy,color)
+    }
+}
+
+@cold
+priv fn add_glyph(mut gs: Glyphs, mut db: fonts.FontDb, key: GlyphKey, run: fonts.Run, size: f32, sub: u32, level: u32) -> u32 {
+    if gs.bytes > GLYPH_BYTES {
+        gs.index = Map.new()
+        gs.masks.clear()
+        gs.bytes = 0
+    }
+    let q = db.outline(run.face,key.glyph)
+    // Slanted synthetic outlines are transformed before rasterization,
+    // without the axis-aligned hinter. Real italic faces still get fitted.
+    if !run.synth_italic && !q.pts.is_empty() && size <= 100.0 {
+        if !gs.zones.contains(run.face.ix) { gs.zones.insert(run.face.ix,read_zones(mut db,run.face)) }
+        if gs.zones.get_view(run.face.ix) is .Some(z) {
+            if z.unhinted_small && size <= 18.0 {} else if db.fitted_outline(run.face,key.glyph,size) is .Some(fitted) { q = move fitted }
+            else {
+                let fitter = gs.fitters.remove(run.face.ix) ?? fonts.new_fitter()
+                if db.autofit(run.face,mut fitter,key.glyph,size) is .Some(fitted) { q = move fitted } else { grid_fit(mut q,z,size) }
+                gs.fitters.insert(run.face.ix,move fitter)
+            }
+        }
+    }
+    if run.synth_bold { synthetic_weight(mut q,size) }
+    if size > 0.0 && key.how & 128 == 0 { sample_outline(mut q,size) }
+    let m = base.Affine { a: size, b: 0.0, c: if run.synth_italic { size * SLANT } else { 0.0 }, d: 0.0 - size, e: sub.to_f32() / 4.0, f: 0.0 }
+    let mask = if key.how & 128 != 0 { lcd_mask(q,m) } else { raster.mask(q, m) }
+    if gs.curves[level].is_empty() { gs.curves[level] = contrast_curve(level) }
+    if key.how & 128 != 0 {
+        for a in mut mask.a { a = lcd_coverage(gs.curves[level][a]) }
+    } else {
+        for a in mut mask.a { a = gs.curves[level][a] }
+    }
+    gs.bytes += mask.a.len() + 64
+    let slot = gs.masks.len().to_u32()
+    gs.masks.push(move mask)
+    gs.index.insert(key, slot)
+    slot
+}
+
+/// A glyph at any size and angle, straight from its outline.
+priv fn draw_shape(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, glyph: u32, x: f32, y: f32, color: base.Color) {
+    let q = glyph_shape(mut db, run.face, glyph, run.synth_bold)
+    if q.verbs.len() == 0 { return }
+    let m = base.Affine { a: run.size, b: 0.0, c: if run.synth_italic { run.size * SLANT } else { 0.0 }, d: 0.0 - run.size, e: x, f: y }
+    p.c.fill(transform_path(q, m), .NonZero, .Solid(color), .SrcOver)
+}
+
+/// The outlines of a whole run as one path, for blurred shadows and clips.
+priv fn run_path(mut db: fonts.FontDb, run: fonts.Run, x: f32, y: f32, mut out: raster.Path) {
+    let pen = x
+    for i in 0..run.glyphs.len() {
+        let g = run.glyphs[i]
+        let q = glyph_shape(mut db, run.face, g.id, run.synth_bold)
+        let m = base.Affine {
+            a: run.size, b: 0.0, c: if run.synth_italic { run.size * SLANT } else { 0.0 }, d: 0.0 - run.size, e: pen + g.dx, f: y - g.dy
+        }
+        for vb in q.verbs { out.verbs.push(vb) }
+        for pt in q.pts { out.pts.push(m.apply(pt.x, pt.y)) }
+        pen += g.advance
+    }
+}
+
+/// A decoration line that applies to some text, with the font size of the element that set it.
+@derive(Copy)
+priv struct DecoLine { d: css.Decoration, size: f32, text: u32 }
+
+/// Decorations reach text through its in-flow ancestors, but not into atomic inlines, floats or
+/// positioned boxes (css-text-decor 2.1).
+priv fn decorations(v: View, b: u32) -> Vec<DecoLine> {
+    let out: Vec<DecoLine> = []
+    let at = b
+    let steps: u32 = 0
+    while at != NONE && steps < MAX_DEPTH {
+        let bx: view layout.LBox = v.tree.boxes[at]
+        if !(bx.kind is .Text) && (bx.node.is_some() || !(bx.pseudo is .None)) {
+            let s = style(v, at)
+            if s.decoration.lines != 0 { out.push(DecoLine { d: s.decoration, size: v.css.texts[s.text].size, text:s.text }) }
+            if !(bx.kind is .Inline) && (bx.inline_level || !(s.float is .None) || s.position is .Absolute | .Fixed) { break }
+        }
+        at = bx.parent
+        steps += 1
+    }
+    out
+}
+
+priv fn deco_thickness(v: View, d: DecoLine) -> f32 {
+    match d.d.thickness {
+        .Len(l) => max2(v.css.resolve(l, d.size), 1.0 / v.scale)
+        _ => max2(d.size / 10.0, 1.0)
+    }
+}
+
+/// A text fragment: shadows, underlines, glyphs, then the line through it.
+priv fn paint_text(mut p: Painter, mut db: fonts.FontDb, v: View, f: u32, l: u32, block: u32, ox: f32, oy: f32) {
+    let fr = v.tree.frags[f]
+    let ts = text_style(v, fr.box)
+    if !visible(ts) { return }
+    let run: view fonts.Run = v.tree.runs[fr.run]
+    let x = ox + fr.x
+    let top = oy + fr.y
+    if !sees(p, text_ink(ts, rect(x, top, fr.w, fr.h))) { return }
+    let turned = !(ts.writing_mode is .HorizontalTb)
+    let stands = turned && layout.vertical_mode(ts.writing_mode) && !(ts.orientation is .Sideways)
+    if turned {
+        // From here on the line runs to the right, as in any other text.
+        save(mut p)
+        let level = p.m.b == 0.0 && p.m.c == 0.0 && p.m.a > 0.0
+        concat(mut p,line_turn(ts.writing_mode,rect(x,top,fr.w,fr.h)))
+        x = 0.0
+        top = 0.0
+        std.mem.swap(mut fr.w,mut fr.h)
+        // Layout centres vertical text; its letters still sit on their baseline.
+        if stands { fr.ascent = primary_metrics(mut db,ts).ascent.round() }
+        if level {
+            // The baseline is on a whole pixel, as it is in horizontal text.
+            let at = p.m.apply(0.0,fr.ascent).x
+            fr.ascent += (std.f32.floor(at + 0.5) - at) / p.m.c
+        }
+    }
+    let line = v.tree.lines[l]
+    let band = if turned { (0.0f32,fr.h) } else { (oy + line.y,line.h) }
+    paint_words(mut p,mut db,v,f,l,block,fr,x,top,band,stands)
+    if turned { restore(mut p) }
+}
+
+/// Takes a line that runs right, with its corner at the origin, to where it is
+/// on the page: down for most vertical text, up for `sideways-lr`.
+priv fn line_turn(mode:css.WritingMode,r:base.Rect) -> base.Affine {
+    if mode is .SidewaysLr { return base.Affine { a:0.0,b:-1.0,c:1.0,d:0.0,e:r.x,f:r.bottom() } }
+    base.Affine { a:0.0,b:1.0,c:-1.0,d:0.0,e:r.right(),f:r.y }
+}
+
+/// The character that begins at `at`: a space past the end, U+FFFD for what is no character. Text of a page can
+/// hold half a surrogate pair, so never clean it first: the positions of glyphs are those of the original.
+pub fn letter_at(bytes:[u8],at:u64) -> u32 {
+    if at >= bytes.len() { return 32 }
+    let b = bytes[at].to_u32()
+    if b < 0x80 { return b }
+    let more:u64 = if b >= 0xF0 && b < 0xF5 { 3 } else if b >= 0xE0 && b < 0xF0 { 2 } else if b >= 0xC2 && b < 0xE0 { 1 } else { 0 }
+    if more == 0 || at + more >= bytes.len() { return 0xFFFD }
+    let ch = b & (0x3F >> more.to_u32())
+    for i in 1..more + 1 {
+        let c = bytes[at + i].to_u32()
+        if c & 0xC0 != 0x80 { return 0xFFFD }
+        ch = (ch << 6) | (c & 0x3F)
+    }
+    if ch >= 0xD800 && ch < 0xE000 || ch > 0x10FFFF { 0xFFFD } else { ch }
+}
+
+/// Glyphs of a vertical line. Han, kana, Hangul and emoji are turned back to
+/// stand in the middle of the line; other letters lie on their side.
+priv fn draw_standing(mut p:Painter,mut db:fonts.FontDb,run:fonts.Run,bytes:[u8],all:bool,x:f32,y:f32,middle:f32,color:base.Color) {
+    let m = db.metrics(run.face,run.size)
+    let one = fonts.Run { face:run.face,size:run.size,rtl:false,synth_italic:run.synth_italic,synth_bold:run.synth_bold,glyphs:[] }
+    let pen = x
+    for g in run.glyphs {
+        let at = g.cluster.to_u64()
+        let ch = letter_at(bytes,at)
+        let stands = fonts.stands_upright(ch)
+        one.glyphs.clear()
+        one.glyphs.push(g)
+        if (all || stands) && g.advance > 0.0 {
+            save(mut p)
+            concat(mut p,base.Affine { a:0.0,b:-1.0,c:1.0,d:0.0,e:pen,f:middle })
+            let wide = db.advance(run.face,g.id,run.size)
+            // An ideograph fills its em box, whose top is 0.88 em above the baseline.
+            let base = if stands { run.size * 0.88 } else { m.ascent }
+            draw_run(mut p,mut db,one,-wide / 2.0,base,color)
+            restore(mut p)
+        } else { draw_run(mut p,mut db,one,pen,y,color) }
+        pen += g.advance
+    }
+}
+
+/// Spaces and punctuation go without marks, but not signs that are read aloud.
+priv fn takes_mark(ch:u32) -> bool {
+    if ch < 128 {
+        return ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch is '#' | '%' | '&' | '@' | '*' | '$' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~'
+    }
+    if unmarked(ch) { return false }
+    if ch >= 0xFF01 && ch <= 0xFF5E { return takes_mark(ch - 0xFEE0) }
+    if ch is 0xA0 | 0xA1 | 0xAB | 0xB7 | 0xBB | 0xBF | 0x3030 | 0x30FB { return false }
+    !(ch >= 0x2000 && ch <= 0x205F || ch >= 0x3000 && ch <= 0x3003 || ch >= 0x3008 && ch <= 0x301F || ch >= 0xFF5F && ch <= 0xFF65)
+}
+
+/// Controls, format characters, spaces outside the punctuation block and code points that will
+/// never be characters (Unicode categories Cc, Cf, Zs and noncharacters).
+priv fn unmarked(ch:u32) -> bool {
+    ch < 0xA0 || ch & 0xFFFE == 0xFFFE || ch >= 0xFDD0 && ch <= 0xFDEF || ch >= 0x600 && ch <= 0x605 || ch >= 0xFFF9 && ch <= 0xFFFB ||
+        ch is 0xAD | 0x61C | 0x6DD | 0x70F | 0x890 | 0x891 | 0x8E2 | 0x1680 | 0x180E | 0xFEFF | 0x110BD | 0x110CD | 0xE0001 ||
+        ch >= 0x2060 && ch <= 0x206F || ch >= 0x13430 && ch <= 0x1343F || ch >= 0x1BCA0 && ch <= 0x1BCA3 ||
+        ch >= 0x1D173 && ch <= 0x1D17A || ch >= 0xE0020 && ch <= 0xE007F
+}
+
+/// A mark at half size over (or under) the middle of every letter that isn't a space.
+priv fn paint_emphasis(mut p:Painter,mut db:fonts.FontDb,v:View,ts:css.TextStyle,fr:layout.Frag,run:fonts.Run,x:f32,top:f32,stands:bool,color:base.Color) {
+    if fr.text_from > fr.text_to || fr.text_to > v.tree.text.len() { return }
+    let text = v.tree.text.view_of()[fr.text_from..fr.text_to]
+    let small = ts.clone()
+    small.size = ts.size / 2.0
+    small.letter_spacing = 0.0
+    let mark = shape_line(mut db,small,ts.emphasis)
+    let m = primary_metrics(mut db,small)
+    let y = if ts.emphasis_under { top + fr.h + m.ascent.round() } else { top - m.descent.round() }
+    let pen = x
+    for i in 0..run.glyphs.len() {
+        let g = run.glyphs[i]
+        let from = pen
+        pen += g.advance
+        let at = g.cluster.to_u64()
+        if g.advance <= 0.0 || at >= text.len() || i > 0 && run.glyphs[i - 1].cluster == g.cluster { continue }
+        if v.tree.was_control(fr.text_from + g.cluster) || !takes_mark(letter_at(text,at)) { continue }
+        let left = from + (g.advance - ts.letter_spacing - mark.width) / 2.0
+        if stands { draw_standing(mut p,mut db,mark,ts.emphasis,true,left,y,y - m.ascent + small.size * 0.6,color) }
+        else { draw_run(mut p,mut db,mark,left,y,color) }
+    }
+}
+
+priv fn stroke_text(mut p:Painter,mut db:fonts.FontDb,run:fonts.Run,x:f32,y:f32,ts:css.TextStyle) {
+    let q = raster.Path.new()
+    run_path(mut db,run,x,y,mut q)
+    p.c.stroke(q,raster.Stroke { width:ts.stroke_width },.Solid(ts.stroke ?? ts.color),.SrcOver)
+}
+
+/// The text of a fragment whose corner is at `x` and `top`, in a line that covers `band`.
+priv fn paint_words(mut p:Painter,mut db:fonts.FontDb,v:View,f:u32,l:u32,block:u32,fr:layout.Frag,x:f32,top:f32,band:(f32,f32),stands:bool) {
+    let ts = text_style(v,fr.box)
+    let run:view fonts.Run = v.tree.runs[fr.run]
+    let y = top + fr.ascent
+    if p.text_mask { draw_run(mut p, mut db, run, x, y, base.BLACK); return }
+    let color = ts.fill ?? ts.color
+    let deco = decorations(v, fr.box)
+    let line_id = first_line_style(v.tree,v.css,block,l)
+    if line_id < v.css.pool.len() {
+        let st = v.css.pool[line_id]
+        if !inline_color(v,fr.box,block) && line_id < v.css.resolved.len() && v.css.resolved[line_id].props.get_view(css.prop.COLOR).is_some() {
+            color = v.css.texts[st.text].color
+        }
+        if st.background.a != 0 { p.c.fill_rect(rect(x,top,fr.w,fr.h),st.background) }
+        if st.decoration.lines != 0 { deco.push(DecoLine { d:st.decoration,size:run.size,text:st.text }) }
+    }
+    let box = v.tree.boxes[fr.box]
+    let span = (0.0f32,0.0f32)
+    let fg = base.WHITE
+    if !p.cache.selection.is_empty() && box.node.is_some() && p.cache.selection.lookup(box.node.ix) is .Some(bounds) {
+        span = selection_span(fr,box,run,bounds)
+        if span.1 > span.0 {
+            let pair = selection_colors(v.doc,v.css,box.node,color)
+            fg = pair.0
+            let bg = pair.1
+            if bg.a != 0 {
+                p.c.fill_rect(rect(x+span.0,band.0,span.1-span.0,band.1),bg)
+            }
+            if span.0 == 0.0 && span.1 == fr.w { color = fg }
+        }
+    }
+    if ts.shadows.len() > 0 { text_shadows(mut p, mut db, v, ts, run, deco, x, y, fr) }
+    for i in 0..deco.len() {
+        let d = deco[deco.len() - 1 - i]
+        if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, run, d, x, y, fr.w, d.d.color, ts.skip_ink) }
+        if (d.d.lines & 2) != 0 {
+            let t = deco_thickness(v, d)
+            deco_line(mut p, v, d, x, y - fr.ascent - line_height_px(t, v.scale), fr.w, t, d.d.color, 0.0 - 1.0)
+        }
+    }
+    if ts.stroke_width > 0.0 && ts.stroke_order == 0 { stroke_text(mut p,mut db,run,x,y,ts) }
+    if p.c.record {
+        // Ink culling is deliberately loose. PDF readers can extract even
+        // clipped glyphs, so assign each run to just one page at its centre.
+        if sees(p,rect(x,y-run.size*0.35,fr.w,0.001)) {
+            // The embedded viewport owns a temporary layout tree. A
+            // fragment index into it would address unrelated page text
+            // when the recorder is replayed after that tree is gone.
+            let cut = v.tree.elisions.lookup(f)
+            if p.in_foreign || cut.is_some() {
+                if fr.text_from <= fr.text_to && fr.text_to <= v.tree.text.len() {
+                    let bytes = v.tree.text.view_of()[fr.text_from..fr.text_to]
+                    let label = run.to_owned()
+                    let text = ""
+                    if cut is .Some(n) && n <= bytes.len() {
+                        // Only the visible prefix belongs in the ToUnicode
+                        // map. The original source includes the hidden tail.
+                        text = std.text.from_utf8_lossy(bytes[..n])
+                        for g in mut label.glyphs {
+                            if g.cluster == bytes.len() { g.cluster = n }
+                        }
+                        text.push("…")
+                    } else { text = std.text.from_utf8_lossy(bytes) }
+                    let owner = if !p.in_foreign && box.pseudo is .None { box.node } else { base.NO_NODE }
+                    p.c.ops.push(.Label(move label,move text,x,y,color,owner))
+                }
+            } else { p.c.ops.push(.Text(f, x, y, color)) }
+            // A colour strike is not part of a monochrome outline subset.
+            if run.face.ix < db.face_count() && db.info(run.face).color {
+                draw_run(mut p,mut db,run,x,y,color)
+            }
+        }
+    } else if stands && fr.text_from <= fr.text_to && fr.text_to <= v.tree.text.len() {
+        draw_standing(mut p,mut db,run,v.tree.text.view_of()[fr.text_from..fr.text_to],ts.orientation is .Upright,x,y,fr.h / 2.0,color)
+    } else { draw_run(mut p, mut db, run, x, y, color) }
+    if ts.stroke_width > 0.0 && ts.stroke_order != 0 { stroke_text(mut p,mut db,run,x,y,ts) }
+    if !ts.emphasis.is_empty() { paint_emphasis(mut p,mut db,v,ts,fr,run,x,top,stands,if p.text_mask { base.BLACK } else { ts.emphasis_color ?? ts.color }) }
+    if span.1 > span.0 && fg != color {
+        save(mut p)
+        clip_rect(mut p,rect(x+span.0,top,span.1-span.0,fr.h))
+        draw_run(mut p,mut db,run,x,y,fg)
+        restore(mut p)
+    }
+    for i in 0..deco.len() {
+        let d = deco[deco.len() - 1 - i]
+        if (d.d.lines & 4) != 0 {
+            let t = deco_thickness(v, d)
+            let ascent = if d.size == ts.size { fr.ascent } else { primary_metrics(mut db,v.css.texts[d.text]).ascent }
+            deco_line(mut p, v, d, x, strike_top(top,ascent,t,v.scale), fr.w, t, d.d.color, 0.0)
+        }
+    }
+}
+
+priv fn line_height_px(t: f32, scale: f32) -> f32 { max2(std.f32.floor(t * scale), 1.0) / scale }
+
+/// Where an underline goes below the baseline, as Chrome works it out.
+priv fn underline_gap(v: View, d: DecoLine, t: f32) -> f32 {
+    match d.d.offset {
+        .Len(l) => std.f32.floor(v.css.resolve(l, d.size) * v.scale + 0.5) / v.scale
+        _ => max2(std.f32.ceil(t / 2.0 * v.scale), 1.0) / v.scale
+    }
+}
+
+priv fn underline(mut p: Painter, mut db: fonts.FontDb, v: View, run: fonts.Run, d: DecoLine, x: f32, y: f32, w: f32, color: base.Color, skip: bool) {
+    let t = deco_thickness(v, d)
+    let top = y + underline_gap(v, d, t)
+    if color.a == 0 { return }
+    let height = line_height_px(t, v.scale)
+    let reach = if d.d.style is .Double { height * 2.0 + 1.0 } else if d.d.style is .Wavy { t * 4.0 + 2.0 } else { height }
+    let gaps: Vec<(f32, f32)> = if skip { ink_gaps(mut db, run, x, y, top, top + reach, min2(t, 13.0)) } else { [] }
+    if gaps.len() == 0 { deco_line(mut p, v, d, x, top, w, t, color, 1.0); return }
+    // Paint the pieces between descenders. Patterned lines keep their phase, so clip those instead.
+    let at = x
+    for i in 0..gaps.len() + 1 {
+        let to = if i < gaps.len() { min2(gaps[i].0, x + w) } else { x + w }
+        if to > at + 0.01 {
+            if d.d.style is .Solid | .Double { deco_line(mut p, v, d, at, top, to - at, t, color, 1.0) } else {
+                save(mut p)
+                clip_rect(mut p, rect(at, top - reach - 2.0, to - at, reach * 3.0 + 4.0))
+                deco_line(mut p, v, d, x, top, w, t, color, 1.0)
+                restore(mut p)
+            }
+        }
+        if i < gaps.len() { at = max2(at, gaps[i].1) }
+    }
+}
+
+priv fn wave_center(top: f32, height: f32, side: f32) -> f32 {
+    if side > 0.0 { top + height + 1.5 } else if side < 0.0 { top - height - 0.5 } else { top + 0.5 }
+}
+
+/// A propagated strike uses the decorating font's ascent even where
+/// the text below it changes size. The fragment still supplies the top.
+priv fn strike_top(top:f32,ascent:f32,thickness:f32,scale:f32) -> f32 {
+    // The decorating box snaps before applying its fractional font offset.
+    std.f32.floor(top*scale+0.5)/scale + ascent*2.0/3.0 - thickness/2.0
+}
+
+/// Small square dots have a fixed period. Distributing fractional gaps
+/// makes them progressively blurrier towards the end of a long line.
+priv fn decoration_gap(width:f32,dash:f32,nominal:f32,square:bool) -> f32 {
+    if square { nominal } else { best_gap(width,dash,nominal,false) }
+}
+
+/// Stroke-pattern underlines truncate their starting device point;
+/// solid fills, overlines and strikes snap to the nearest pixel instead.
+priv fn decoration_top(y:f32,scale:f32,style:css.LineStyle,side:f32) -> f32 {
+    let bias:f32 = if side > 0.0 && (style is .Dotted | .Dashed) { 0.0 } else { 0.5 }
+    std.f32.floor(y*scale+bias)/scale
+}
+
+/// One decoration line with its top at `y`. `side` is the direction a second line goes.
+priv fn deco_line(mut p: Painter, v: View, d: DecoLine, x: f32, y: f32, w: f32, t: f32, color: base.Color, side: f32) {
+    if color.a == 0 || w <= 0.0 { return }
+    let h = line_height_px(t, v.scale)
+    let top = decoration_top(y,v.scale,d.d.style,side)
+    match d.d.style {
+        .Solid => p.c.fill_rect(rect(x, top, w, h), color)
+        .Double => {
+            let far = std.f32.floor((y + side * (t + 1.0)) * v.scale + 0.5) / v.scale
+            p.c.fill_rect(rect(x, top, w, h), color)
+            p.c.fill_rect(rect(x, if side == 0.0 { top + h + 1.0 } else { far }, w, h), color)
+        }
+        .Dotted | .Dashed => {
+            let unit = max2(std.f32.floor(t * v.scale + 0.5), 1.0) / v.scale
+            let dotted = d.d.style is .Dotted
+            let size = if dotted { (unit, unit) } else if t >= 3.0 { (unit * 2.0, unit) } else { (unit * 3.0, unit * 2.0) }
+            let left = std.f32.floor(x*v.scale)/v.scale
+            let width = std.f32.floor(w*v.scale)/v.scale
+            let round = dotted && unit*v.scale > 3.0
+            let gap = decoration_gap(width,size.0,size.1,dotted && !round)
+            let q = raster.Path.new()
+            let step = size.0 + gap
+            let at = max2(std.f32.floor((p.cull.x - left) / step), 0.0) * step
+            let center = top + h / 2.0
+            let thickness = if dotted { t } else { h }
+            while q.pts.len() < 500_000 && at+step > at && at < width && at < p.cull.right() - left && step > 0.0 {
+                if round { add_ellipse(mut q, left + at + t / 2.0, center, t / 2.0, t / 2.0) }
+                else { q.rect(rect(left + at, center - thickness / 2.0, min2(size.0, width - at), thickness)) }
+                at += step
+            }
+            p.c.fill(q, .NonZero, .Solid(color), .SrcOver)
+        }
+        .Wavy => {
+            let wave = 1.0 + 2.0 * std.f32.floor(2.0 * t + 1.0)
+            let cp = 0.5 + std.f32.floor(3.0 * t + 1.0)
+            let mid = wave_center(top,h,side)
+            let q = raster.Path.new()
+            let at = x + max2(std.f32.floor((p.cull.x - x) / wave) - 1.0, 0.0) * wave
+            q.move_to(at, mid)
+            while q.pts.len() < 500_000 && at+wave > at && at < x + w && at < p.cull.right() + wave {
+                q.cubic_to(at + wave / 2.0, mid + cp, at + wave / 2.0, mid - cp, at + wave, mid)
+                at += wave
+            }
+            save(mut p)
+            clip_rect(mut p, rect(x, mid - cp - t, w, 2.0 * (cp + t)))
+            p.c.stroke(q, raster.Stroke { width: t }, .Solid(color), .SrcOver)
+            restore(mut p)
+        }
+    }
+}
+
+/// Where the glyphs cross the band `top..bottom`, widened by `pad`: an underline skips these.
+priv fn ink_gaps(mut db: fonts.FontDb, run: fonts.Run, x: f32, y: f32, top: f32, bottom: f32, pad: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    if run.size <= 0.0 { return out }
+    // The band in em units above the baseline, for the untransformed outlines.
+    let hi = (y - top) / run.size
+    let lo = (y - bottom) / run.size
+    let pen = x
+    for i in 0..run.glyphs.len() {
+        let g = run.glyphs[i]
+        let gx = pen + g.dx
+        pen += g.advance
+        let q = db.outline(run.face, g.id)
+        let l: f32 = FAR
+        let r: f32 = 0.0 - FAR
+        cross_band(q, lo - (0.0 - g.dy) / run.size, hi - (0.0 - g.dy) / run.size, mut l, mut r)
+        if l > r { continue }
+        if run.synth_italic { l += lo * SLANT; r += hi * SLANT }
+        let from = gx + l * run.size - pad
+        let to = gx + r * run.size + pad
+        let n = out.len()
+        if n > 0 && from <= out[n - 1].1 { out[n - 1] = (min2(out[n - 1].0, from), max2(out[n - 1].1, to)) } else { out.push((from, to)) }
+    }
+    out
+}
+
+/// Horizontal reach of the part of an outline between `lo` and `hi`.
+priv fn cross_band(q: raster.Path, lo: f32, hi: f32, mut l: f32, mut r: f32) {
+    let below = false
+    for pt in q.pts { if pt.y < hi { below = true; break } }
+    if !below { return }
+    let at: u64 = 0
+    let cur = base.Point { x: 0.0, y: 0.0 }
+    let start = cur
+    for vb in q.verbs {
+        match vb {
+            .Move => { cur = q.pts[at]; start = cur; at += 1 }
+            .Line => { band_line(cur, q.pts[at], lo, hi, mut l, mut r); cur = q.pts[at]; at += 1 }
+            .Quad => {
+                let c = q.pts[at]
+                let e = q.pts[at + 1]
+                let prev = cur
+                for k in 1u32..9 {
+                    let t = k.to_f32() / 8.0
+                    let u = 1.0 - t
+                    let n = base.Point { x: u * u * cur.x + 2.0 * u * t * c.x + t * t * e.x, y: u * u * cur.y + 2.0 * u * t * c.y + t * t * e.y }
+                    band_line(prev, n, lo, hi, mut l, mut r)
+                    prev = n
+                }
+                cur = e
+                at += 2
+            }
+            .Cubic => {
+                let a = q.pts[at]
+                let b = q.pts[at + 1]
+                let e = q.pts[at + 2]
+                let prev = cur
+                for k in 1u32..9 {
+                    let t = k.to_f32() / 8.0
+                    let u = 1.0 - t
+                    let n = base.Point {
+                        x: u * u * u * cur.x + 3.0 * u * u * t * a.x + 3.0 * u * t * t * b.x + t * t * t * e.x
+                        y: u * u * u * cur.y + 3.0 * u * u * t * a.y + 3.0 * u * t * t * b.y + t * t * t * e.y
+                    }
+                    band_line(prev, n, lo, hi, mut l, mut r)
+                    prev = n
+                }
+                cur = e
+                at += 3
+            }
+            .Close => { band_line(cur, start, lo, hi, mut l, mut r); cur = start }
+        }
+    }
+}
+
+priv fn band_line(a: base.Point, b: base.Point, lo: f32, hi: f32, mut l: f32, mut r: f32) {
+    if (a.y <= lo && b.y <= lo) || (a.y >= hi && b.y >= hi) { return }
+    let x0 = a.x
+    let x1 = b.x
+    let dy = b.y - a.y
+    if dy != 0.0 {
+        let t0 = clamp3((lo - a.y) / dy, 0.0, 1.0)
+        let t1 = clamp3((hi - a.y) / dy, 0.0, 1.0)
+        x0 = a.x + (b.x - a.x) * t0
+        x1 = a.x + (b.x - a.x) * t1
+    }
+    l = min2(l, min2(x0, x1))
+    r = max2(r, max2(x0, x1))
+}
+
+/// The first shadow is on top, so they go down in reverse.
+priv fn text_shadows(mut p: Painter, mut db: fonts.FontDb, v: View, ts: css.TextStyle, run: fonts.Run, deco: Vec<DecoLine>, x: f32, y: f32, fr: layout.Frag) {
+    let i = ts.shadows.len()
+    while i > 0 {
+        i -= 1
+        let sh = ts.shadows[i]
+        if sh.color.a == 0 { continue }
+        if sh.blur <= 0.0 {
+            draw_run(mut p, mut db, run, x + sh.dx, y + sh.dy, sh.color)
+            for d in deco { if (d.d.lines & 1) != 0 { underline(mut p, mut db, v, run, d, x + sh.dx, y + sh.dy, fr.w, sh.color, ts.skip_ink) } }
+            continue
+        }
+        let q = raster.Path.new()
+        run_path(mut db, run, x + sh.dx, y + sh.dy, mut q)
+        for d in deco {
+            if (d.d.lines & 1) != 0 {
+                let t = deco_thickness(v, d)
+                q.rect(rect(x + sh.dx, y + sh.dy + underline_gap(v, d, t), fr.w, line_height_px(t, v.scale)))
+            }
+        }
+        p.c.shadow(q, sh.blur / 2.0, sh.color)
+    }
+}
+
+/// Text belonging to an inline lives in its containing block's line
+/// array. Mask with those runs, not the (empty) lines of the inline box.
+/// Walk only the current line, with a work limit for many nested clips.
+priv fn inline_text_mask(mut p:Painter,mut db:fonts.FontDb,v:View,b:u32,l:u32,ox:f32,oy:f32) {
+    let line = v.tree.lines[l]
+    for f in line.from..line.to {
+        if p.mask_steps == 0 { return }
+        p.mask_steps -= 1
+        let fr = v.tree.frags[f]
+        if fr.run == NONE || !visible(text_style(v,fr.box)) { continue }
+        let at = fr.box
+        while at != NONE && at != b {
+            if p.mask_steps == 0 { return }
+            p.mask_steps -= 1
+            at = v.tree.boxes[at].parent
+        }
+        if at == b {
+            draw_run(mut p,mut db,v.tree.runs[fr.run],ox+fr.x,oy+fr.y+fr.ascent,base.BLACK)
+        }
+    }
+}
+
+/// Backgrounds and borders of an inline box on one line.
+priv fn paint_inline_box(mut p: Painter, mut db: fonts.FontDb, v: View, f: u32, l: u32, ox: f32, oy: f32) {
+    if p.text_mask { return }
+    let fr = v.tree.frags[f]
+    let s = style(v, fr.box)
+    let painted = has_background(s)
+    let bordered = has_border(s)
+    let outlined = has_outline(s)
+    if !painted && !bordered && !outlined && s.box_shadows.len() == 0 { return }
+    let ts = text_style(v, fr.box)
+    if !visible(ts) { return }
+    let bx: view layout.LBox = v.tree.boxes[fr.box]
+    let rtl = (ts.direction is .Rtl) != (ts.writing_mode is .SidewaysLr)
+    let starts = if rtl { fr.ends } else { fr.starts }
+    let ends = if rtl { fr.starts } else { fr.ends }
+    let vertical = !(ts.writing_mode is .HorizontalTb)
+    let whole = rect(ox + fr.x, oy + fr.y, fr.w, fr.h)
+    if !sees(p, own_ink(s, whole)) { return }
+    let r = snap(whole, v.scale)
+    let e = snapped_border(v, fr.box)
+    let pad = bx.padding
+    let shape = radii(v.css, s, whole, r)
+    // `shape` was fitted before we clear fragment sides. Keep the matching
+    // top/bottom sides in vertical writing modes.
+    if !starts {
+        if vertical { e.t = 0.0; pad.t = 0.0; shape.rx[0] = 0.0; shape.rx[1] = 0.0; shape.ry[0] = 0.0; shape.ry[1] = 0.0 }
+        else { e.l = 0.0; pad.l = 0.0; shape.rx[0] = 0.0; shape.rx[3] = 0.0; shape.ry[0] = 0.0; shape.ry[3] = 0.0 }
+    }
+    if !ends {
+        if vertical { e.b = 0.0; pad.b = 0.0; shape.rx[2] = 0.0; shape.rx[3] = 0.0; shape.ry[2] = 0.0; shape.ry[3] = 0.0 }
+        else { e.r = 0.0; pad.r = 0.0; shape.rx[1] = 0.0; shape.rx[2] = 0.0; shape.ry[1] = 0.0; shape.ry[2] = 0.0 }
+    }
+    let box = BgBox { r, border: e, padding: pad, shape }
+    paint_box(mut p, mut db, v, s, box, painted, bordered, fr.box,.Some((l,ox,oy)))
+    if outlined { outline_box(mut p, v.scale, s, shape) }
+}
+
+test "contrast curves" {
+    let dark = contrast_curve(0)
+    let light = contrast_curve(7)
+    assert dark[0] == 0 && dark[255] == 255
+    // Measured from Chrome's text: black keeps its coverage, white gains.
+    assert dark[67] == 66
+    assert light[121] > 135 && light[121] < 145
+    assert contrast_level(base.BLACK) == 0 && contrast_level(base.WHITE) == 7
+}
+
+test "embolden widens a square by the strength and keeps its corner" {
+    let q = raster.Path.new()
+    q.rect(rect(0.0, 0.0, 1.0, 1.0))
+    embolden(mut q, 0.1)
+    let b = path_bounds(q)
+    assert abs1(b.x) < 0.0001 && abs1(b.y) < 0.0001 && abs1(b.w - 1.1) < 0.0001
+}
+
+/// Find the last complete cluster that leaves room for an ellipsis. Use the
+/// block's font (not necessarily the font of the last visible fragment).
+priv fn elide(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, line: layout.Line, ox: f32, oy: f32) -> bool {
+    let s = style(v,b)
+    if !s.text_overflow_ellipsis || s.overflow_x is .Visible { return false }
+    let area = content_box(v,b)
+    let ts = text_style(v,b)
+    let rtl = ts.direction is .Rtl
+    let edge = if rtl { area.x } else { area.right() }
+    let overflow = false
+    for i in line.from..line.to {
+        let f = v.tree.frags[i]
+        if (rtl && ox+f.x < edge) || (!rtl && ox+f.x+f.w > edge) { overflow = true; break }
+    }
+    if !overflow { return false }
+    let dots = shape_line(mut db,ts,"…")
+    let at = if rtl { area.right() } else { area.x }
+    let limit = if rtl { edge+dots.width } else { edge-dots.width }
+    let baseline = oy+line.y+line.baseline
+    for i in line.from..line.to {
+        let f = v.tree.frags[i]
+        let x = ox+f.x
+        if f.run != NONE {
+            baseline = oy+f.y+f.ascent
+            let run: view fonts.Run = v.tree.runs[f.run]
+            for j in 0..run.glyphs.len() {
+                let g = run.glyphs[j]
+                if rtl && x >= limit { at = min2(at,x) }
+                x += g.advance
+                if j+1 < run.glyphs.len() && g.cluster == run.glyphs[j+1].cluster { continue }
+                if !rtl && x <= limit { at = max2(at,x) }
+            }
+        } else {
+            if rtl && x >= limit { at = min2(at,x) }
+            if !rtl && x+f.w <= limit { at = max2(at,x+f.w) }
+        }
+    }
+    if visible(ts) { draw_label(mut p,mut db,dots,"…",if rtl { at-dots.width } else { at },baseline,ts.fill ?? ts.color) }
+    save(mut p)
+    let clip = p.cull
+    clip_rect(mut p,if rtl { ltrb(at,clip.y,clip.right(),clip.bottom()) } else { ltrb(clip.x,clip.y,at,clip.bottom()) })
+    true
+}
+
+/// Carry the already displayed (e.g. password-masked) label into a vector output.
+priv fn draw_label(mut p: Painter, mut db: fonts.FontDb, run: fonts.Run, text: str, x: f32, y: f32, color: base.Color) {
+    if !p.c.record { draw_run(mut p,mut db,run,x,y,color); return }
+    if sees(p,rect(x,y-run.size*0.35,run.width,0.001)) {
+        p.c.ops.push(.Label(run.clone(),base.own(text),x,y,color,base.NO_NODE))
+    }
+}

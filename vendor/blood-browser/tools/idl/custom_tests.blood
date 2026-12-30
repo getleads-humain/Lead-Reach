@@ -1,0 +1,13 @@
+namespace web
+
+test "IDL: a registered HTML subclass and illegal unregistered construction" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert (try script(mut rt, "new HTMLElement()")).is_err()
+    assert (try script(mut rt, "class Bad extends HTMLElement {} new Bad()")).is_err()
+    let x = script(mut rt, "class X extends HTMLElement { constructor(){super(); this.id = 'x'} } var registered = X; new X()")?
+    let n = unwrap(rt, x).as_node()
+    assert n.is_some() && rt.host.doc.atoms.text(rt.host.doc.at(n).id) == "x"
+    assert rt.proto_of(x.ix())? == script(mut rt, "X.prototype")?
+}

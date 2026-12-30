@@ -1,0 +1,57 @@
+/// `javascript:` addresses. Going to one runs its code in the document that would be left, as a task of
+/// its own; a string that comes out is a new page, anything else changes nothing. They don't touch the
+/// history, or a navigation that has been asked for: `<a href="javascript:void(0)" onclick="location = …">`.
+namespace web
+
+priv fn is_script_url(url: str) -> bool { url.starts_with("javascript:") }
+
+/// Run `url` in the document `doc`, which the current one may reach.
+priv fn send_script_url(mut h: Host, doc: u32, url: str) {
+    if !h.o.scripts || is_unloading(h, doc) || !frame_access(h, h.at, doc) { return }
+    let u = base.own(url)
+    h.view_at(doc) { v => { if !v.sandbox_scripts && v.script_urls.len() < 64 { v.script_urls.push((u.clone(), NavigationSource {})) } } }
+}
+
+/// Run those the current document was sent to. True when there were any.
+priv fn run_script_urls(mut p: Page) -> bool {
+    if p.host.view.script_urls.is_empty() { return false }
+    let opens = p.host.view.scripts.opens
+    for url in std.mem.take(mut p.host.view.script_urls) {
+        if p.host.view.retired || p.host.view.scripts.opens != opens { break }
+        let _ = dispatch(mut p, .ScriptUrl(url.clone()))
+    }
+    true
+}
+
+priv fn script_url(mut rt: js.Runtime, task: (str, NavigationSource)) fails { js.Throw } {
+    let url = task.0.clone()
+    if !is_script_url(url) { sent_here(mut rt, url, task.1); return }
+    let code = ""
+    // Without a base, `#x` at the end is part of the code; `%zz` stays as it is.
+    std.url.decode_segment(url[11..], mut code) catch { std.Malformed { .. } => { code = base.own(url[11..]) } }
+    if !rt.host.view.csp.is_empty() { code = trusted_text(mut rt, code, .Script, "Location href") catch { js.Throw { .. } => return } }
+    if !csp_inline(mut rt.host, "script-src-elem", base.NO_NODE, code) { return }
+    // The page's own code, whichever world put it there.
+    let back = page_world(mut rt)
+    defer { rt.realm = back }
+    let v = rt.eval_script(code, "javascript:")?
+    if !v.is_string() || rt.host.view.retired { return }
+    let text = rt.to_utf8(v)
+    // The new page has the old one's address and window.
+    reopen(mut rt.host)
+    document_write(mut rt, text)?
+    document_close(mut rt)
+}
+
+/// Another window sent this one to `url`: `send_to`.
+priv fn sent_here(mut rt: js.Runtime, url: str, source: NavigationSource) {
+    if rt.host.view.retired || is_unloading(rt.host, rt.host.at) { return }
+    let from = source.doc
+    let old = rt.host.doc.url.clone()
+    let same = fragment_only(old, url)
+    let kind: NavigationType = if old == url || !rt.host.view.load_over { .Replace } else { .Push }
+    // A page doesn't hear where strangers send it.
+    let known = same || from >= rt.host.documents() || frame_access(rt.host, from, rt.host.at)
+    let go = !known || (navigate_turn(mut rt, NavAsk { kind, url: base.own(url), same, hash: same }) catch { js.Throw { v } => { report_event_error(mut rt, v); false } })
+    if go && !same { leave_for(mut rt, base.own(url), .Auto, source) }
+}

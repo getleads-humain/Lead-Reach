@@ -1,0 +1,128 @@
+/// Initial option selection when the parser closes a select, before later DOM updates.
+/// Do not let many selectedcontent targets amplify one large option without bound.
+namespace html
+
+const CLONE_LIMIT: u64 = 16777216
+
+priv fn finish_select(mut d: dom.Document, select: base.NodeId, mut budget: u64) {
+    if budget == 0 { return }
+    let ancestor = d.at(select).parent
+    while ancestor.is_some() {
+        if d.is_element(ancestor, base.atom.SELECT) || d.is_element(ancestor, base.atom.OPTION)
+            || d.is_element(ancestor, base.atom.SELECTEDCONTENT) { return }
+        ancestor = d.at(ancestor).parent
+    }
+    let multiple = d.has_attr(select, base.atom.MULTIPLE)
+    let size = std.num.parse_u64(d.attr(select, base.atom.SIZE) ?? "") ?? 1
+    let selected = base.NO_NODE
+    let options: Vec<base.NodeId> = []
+    let targets: Vec<base.NodeId> = []
+    let at = d.at(select).first
+    while at.is_some() {
+        if d.is_element(at, base.atom.SELECTEDCONTENT) {
+            targets.push(at)
+        } else if d.is_element(at, base.atom.OPTION) {
+            if multiple { options.push(at) }
+            else if d.has_attr(at, base.atom.SELECTED) || (selected.is_none() && size <= 1 && !disabled_option(d, at, select)) {
+                selected = at
+            }
+        } else if !d.is_element(at, base.atom.SELECT) && !d.is_element(at, base.atom.DATALIST) {
+            at = d.next_in(at, select)
+            continue
+        }
+        at = d.next_skipping(at, select)
+    }
+    for target in targets {
+        if !multiple { d.selected_sources.insert(target.ix, selected) }
+        while d.at(target).first.is_some() {
+            let child = d.at(target).first
+            d.remove(child)
+        }
+        if multiple {
+            for option in options {
+                if budget == 0 { return }
+                clone_option(mut d, option, target, true, mut budget)
+            }
+        } else if selected.is_some() { clone_option(mut d, selected, target, false, mut budget) }
+        if budget == 0 { return }
+    }
+}
+
+priv fn disabled_option(d: dom.Document, option: base.NodeId, select: base.NodeId) -> bool {
+    if d.has_attr(option, base.atom.DISABLED) { return true }
+    let at = d.at(option).parent
+    while at.is_some() && at != select {
+        if d.is_element(at, base.atom.OPTGROUP) { return d.has_attr(at, base.atom.DISABLED) }
+        at = d.at(at).parent
+    }
+    false
+}
+
+@derive(Copy)
+priv struct CopyWork { id: base.NodeId, parent: base.NodeId, siblings: bool }
+
+priv fn clone_option(mut d: dom.Document, option: base.NodeId, target: base.NodeId, whole: bool, mut budget: u64) {
+    let first = if whole { option } else { d.at(option).first }
+    let stack: Vec<CopyWork> = [CopyWork { id: first, parent: target, siblings: !whole }]
+    while (try stack.pop()).ok() is .Some(work) {
+        let id = work.id
+        if id.is_none() { continue }
+        let next = d.at(id).next
+        if work.siblings && next.is_some() { stack.push(CopyWork { id: next, parent: work.parent, siblings: true }) }
+        let ns = d.at(id).ns
+        let name = d.at(id).name
+        if ns is .Html && tag_info(name).tag is .Script | .Frame | .Iframe | .Embed | .Object { continue }
+        if ns is .Svg && name == base.atom.SCRIPT { continue }
+        let cost = 192 + d.at(id).text.len()
+        for a in d.at(id).attrs { cost += 48 + a.value.len() }
+        if cost > budget {
+            budget = 0
+            return
+        }
+        budget -= cost
+        let copy = base.NO_NODE
+        if d.at(id).kind is .Element {
+            let attrs = d.at(id).attrs.clone()
+            let prefix = d.at(id).prefix
+            copy = d.create_element_with(name, ns, prefix, move attrs)
+            let child = serial_first(d, d.at(id))
+            if child.is_some() {
+                let content = d.at(copy).content
+                stack.push(CopyWork { id: child, parent: if content.is_some() { content } else { copy }, siblings: true })
+            }
+        } else {
+            let text = base.own(d.at(id).text)
+            match d.at(id).kind {
+                .Text => { copy = d.create_text(text) }
+                .CData => { copy = d.create_cdata(text) }
+                .Comment => { copy = d.create_comment(text) }
+                .ProcessingInstruction => {
+                    let target_name = base.own(d.atoms.text(name))
+                    copy = d.create_pi(target_name, text)
+                }
+                _ => { continue }
+            }
+        }
+        d.append(work.parent, copy)
+    }
+}
+
+/// Reuse the parser's filtered clone algorithm for live selection changes.
+/// Callers enumerate only targets outside options: never clone into a source.
+pub fn refresh_content(mut d: dom.Document, target: base.NodeId, options: [base.NodeId], multiple: bool) {
+    if d.clone_bytes == 0 { return }
+    let choice = if options.is_empty() { base.NO_NODE } else { options[0] }
+    if !multiple && d.selected_sources.lookup(target.ix) is .Some(old) && old == choice { return }
+    let _ = d.selected_sources.remove(target.ix)
+    if !multiple { d.selected_sources.insert(target.ix, choice) }
+    while d.at(target).first.is_some() {
+        let c = d.at(target).first
+        d.remove(c)
+    }
+    let remaining = d.clone_bytes
+    for option in options {
+        if remaining == 0 { break }
+        clone_option(mut d, option, target, multiple, mut remaining)
+    }
+    d.clone_bytes = remaining
+}

@@ -1,0 +1,138 @@
+namespace print
+
+priv struct Mark {
+    title: str = ""
+    dest: str = ""
+    id: u64 = 0
+    level: u8 = 0
+    parent: u64 = 0
+    prev: u64 = 0
+    next: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+    count: u64 = 0
+}
+
+/// Index zero stands for the invisible outline root. All branches start
+/// open, so Count includes all descendants, not just immediate children.
+priv fn append_mark(mut list: Vec<Mark>, move mark: Mark) {
+    let parent = list.len()-1
+    while parent != 0 && list[parent].level >= mark.level { parent = list[parent].parent }
+    let prev = list[parent].last
+    let i = list.len()
+    if prev != 0 { list[prev].next = i } else { list[parent].first = i }
+    list[parent].last = i
+    mark.parent = parent
+    mark.prev = prev
+    list.push(move mark)
+    let ancestor = parent
+    loop {
+        list[ancestor].count += 1
+        if ancestor == 0 { break }
+        ancestor = list[ancestor].parent
+    }
+}
+priv struct Link { area: base.Rect, action: str, fixed: bool }
+
+priv fn destination(pages: [Page], paper: Paper, y: f32) -> str {
+    for pg in pages {
+        if pg.id == 0 || y < pg.top-0.01 || y >= pg.end-0.01 { continue }
+        let pos = paper.h-paper.margin.t-(pg.header.h+y-pg.top)*paper.scale
+        return "[${pg.id} 0 R /XYZ null ${num(pos*0.75)} null]"
+    }
+    ""
+}
+priv fn bookmarks(mut w: Writer, pages: [Page], paper: Paper, t: layout.Tree, d: dom.Document, st: css.Styles) -> str {
+    let list: Vec<Mark> = [Mark {}]
+    for i in 1..t.boxes.len() {
+        let n = t.boxes[i].node
+        if n.ix >= d.nodes.len() || !(t.boxes[i].pseudo is .None) { continue }
+        let tag = d.at(n).name
+        let level: u8 = if tag == base.atom.H1 { 1 } else if tag == base.atom.H2 { 2 }
+            else if tag == base.atom.H3 { 3 } else if tag == base.atom.H4 { 4 }
+            else if tag == base.atom.H5 { 5 } else if tag == base.atom.H6 { 6 } else { continue }
+        let dest = destination(pages,paper,paint.transformed_bounds(t,st,i.to_u32()).y)
+        if dest.is_empty() { continue }
+        let title = d.text_content(n).trim()
+        if title.is_empty() { continue }
+        let len = title.floor_char_boundary(std.num.min(title.len(),4096))
+        append_mark(mut list,Mark { title:unicode_hex(title[..len]),dest:move dest,id:reserve(mut w),level })
+        if list.len() > 8192 { break }
+    }
+    if list.len() == 1 { return "" }
+    let root = reserve(mut w)
+    list[0].id = root
+    for i in 0..list.len() {
+        let m = list[i]
+        let edges = ""
+        if m.prev != 0 { edges.push("/Prev ${list[m.prev].id} 0 R ") }
+        if m.next != 0 { edges.push("/Next ${list[m.next].id} 0 R ") }
+        if m.count > 0 {
+            edges.push("/Count ${m.count} /First ${list[m.first].id} 0 R /Last ${list[m.last].id} 0 R ")
+        }
+        let info = if i == 0 { "/Type /Outlines" }
+            else { "/Title <FEFF${m.title}> /Parent ${list[m.parent].id} 0 R /Dest ${m.dest}" }
+        define(mut w,m.id,"<< $info $edges >>")
+    }
+    "/Outlines $root 0 R"
+}
+
+priv fn links(pages: [Page], paper: Paper, t: layout.Tree, d: dom.Document, st: css.Styles, repeated: [bool]) -> Vec<Link> {
+    let ids: Map<u32,f32> = Map.new()
+    for i in 1..t.boxes.len() {
+        let n = t.boxes[i].node
+        if n.ix < d.nodes.len() && d.at(n).id != base.NO_ATOM && !ids.contains(d.at(n).id.ix) {
+            ids.insert(d.at(n).id.ix,paint.transformed_bounds(t,st,i.to_u32()).y)
+        }
+    }
+    let out: Vec<Link> = []
+    let base_url: view str = if d.base_url.is_empty() { d.url } else { d.base_url }
+    for i in 1..t.boxes.len() {
+        let n = t.boxes[i].node
+        if n.ix >= d.nodes.len() || d.at(n).name != base.atom.A { continue }
+        let href = d.attr(n,base.atom.HREF) ?? continue
+        if href.is_empty() || href.len() > 8192 { continue }
+        let area = paint.transformed_bounds(t,st,i.to_u32())
+        if area.is_empty() { continue }
+        let fixed = i < repeated.len() && repeated[i]
+        if href.starts_with("#") {
+            let atom = d.atoms.find(href[1..]) ?? continue
+            let y = ids.get(atom.ix) ?? continue
+            let dest = destination(pages,paper,y)
+            if !dest.is_empty() { out.push(Link { area,fixed,action:"/Dest $dest" }) }
+        } else {
+            let u = std.url.resolve(base_url,href) ?? continue
+            if !(u.scheme is "https" | "http" | "mailto" | "tel") || u.text.len() > 8192 { continue }
+            let hex = std.bytes.Bytes.new()
+            for j in 0..u.text.len() { hex_byte(mut hex,u.text.byte(j)) }
+            out.push(Link { area,fixed,action:"/A << /S /URI /URI <${hex.into_str_lossy()}> >>" })
+        }
+        if out.len() >= 50000 { break }
+    }
+    out
+}
+priv fn annotations(mut w: Writer, items: [Link], paper: Paper, pg: Page, clip: base.Rect) -> str {
+    let list = ""
+    if !pg.header.is_empty() { link_band(mut w,mut list,items,paper,pg.header,0.0,true) }
+    link_band(mut w,mut list,items,paper,clip,pg.header.h,false)
+    list
+}
+
+/// The annotation is in physical PDF points, with the same band origin
+/// and vertical offset used when replaying the repeated header or body.
+priv fn link_band(mut w: Writer, mut list: str, items: [Link], paper: Paper, clip: base.Rect, offset: f32, header: bool) {
+    let viewport = paper.viewport()
+    for item in items {
+        if header && item.fixed { continue }
+        let band = if item.fixed { base.Rect { x:0.0,y:0.0,w:viewport.w,h:viewport.h } } else { clip }
+        let r = item.area.intersect(band)
+        if r.is_empty() { continue }
+        let k = 0.75*paper.scale
+        let x = 0.75*paper.margin.l+r.x*k
+        let dy = if item.fixed { 0.0 } else { offset-band.y }
+        let y = 0.75*(paper.h-paper.margin.t)-(dy+r.bottom())*k
+        let coords = "${num(x)} ${num(y)} ${num(x+r.w*k)} ${num(y+r.h*k)}"
+        let id = obj(mut w,"<< /Type /Annot /Subtype /Link /Rect [$coords] /Border [0 0 0] ${item.action} >>")
+        list.push("$id 0 R ")
+    }
+}

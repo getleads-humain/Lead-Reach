@@ -1,0 +1,46 @@
+---
+title: Puppeteer
+description: Read a list from a page as JSON.
+---
+
+[Install Blood Browser](/docs/install) and use Node 24 with
+`puppeteer-core@26.3.0` installed through npm.
+
+Already using Chrome or Browserless? [Move an existing script](/docs/migrate).
+
+## Start the DevTools listener
+
+Use a private machine. Reuse an existing CDP listener or start one:
+
+```sh
+blood-browser serve --cdp --port "${CDP_PORT:-9222}"
+```
+
+This example assumes no token. Don't forward the port to other machines.
+
+## Read a list
+
+Save as `menu.mjs` and run with Node in another terminal. If you changed
+`CDP_PORT`, export the same value there.
+
+```js
+import puppeteer from 'puppeteer-core';
+
+const port = process.env.CDP_PORT || 9222;
+const browser = await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}` });
+try {
+  const page = await browser.newPage();
+  await page.setContent('<ul><li>Tea</li><li>Coffee</li></ul>');
+  const items = await page.evaluate(() =>
+    Array.from(document.querySelectorAll('li'), el => el.textContent)
+  );
+  console.log(JSON.stringify(items));
+  await page.close();
+} finally {
+  await browser.disconnect();
+}
+```
+
+Expect `["Tea","Coffee"]`. The function passed to `evaluate` runs in the
+page. Return plain data, not DOM nodes. Disconnecting leaves the listener
+running. Use Ctrl+C to stop it.

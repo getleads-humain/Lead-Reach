@@ -1,0 +1,12 @@
+namespace html
+
+test "packed token names respect mixed case, overlap and short streaming tails" {
+    let d = dom.Document.new()
+    let p = Parser.new(Options { charset:"utf-8" })
+    for name in ["a","td","AbcDEfGh","abcdefghi","abcdefghijklmno","AbcdeFGHiJKLMNOP","abcdefghijklmnopq","évêque"] {
+        let expected = d.atoms.intern(lowered(name))
+        let text = "<$name> padding"
+        assert intern_lower(mut p,mut d,text,1,1+name.len()) == expected
+        assert intern_lower(mut p,mut d,name,0,name.len()) == expected
+    }
+}

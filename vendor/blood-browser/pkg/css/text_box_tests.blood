@@ -1,0 +1,10 @@
+namespace css
+
+test "text-box: an edge without a trim means both ends" {
+    // As written, and as Chrome gives it back; "" for what it doesn't take.
+    for x in [("cap alphabetic", "cap alphabetic"), ("trim-both cap alphabetic", "cap alphabetic"), ("trim-start", "trim-start"), ("text", "text")
+        ("normal", "normal"), ("auto", "trim-both"), ("none", "normal"), ("trim-end ex text", "trim-end ex text"), ("none cap alphabetic", "none cap alphabetic")
+        ("trim-both", "trim-both"), ("cap", ""), ("ex", ""), ("text cap", "")] {
+        assert Decls.parse("text-box:${x.0}").get("text-box") == x.1
+    }
+}

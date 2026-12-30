@@ -1,0 +1,260 @@
+/// What the index knows about a face: enough to match and to pick fallbacks without its glyphs.
+namespace fonts
+
+/// One variation axis of a font. `tag` is the four letters as a number.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Axis { pub tag: u32, pub min: f32, pub default: f32, pub max: f32 }
+
+@derive(bind.Pack)
+pub struct FaceInfo {
+    /// Every family name the font carries, the typographic one first.
+    pub families: Vec<str> = []
+    pub full_name: str = ""
+    pub postscript: str = ""
+    /// CSS weights. The same twice unless the font has a `wght` axis.
+    pub weight_min: f32 = 400.0
+    pub weight_max: f32 = 400.0
+    /// Percent.
+    pub stretch_min: f32 = 100.0
+    pub stretch_max: f32 = 100.0
+    pub slant: base.Slant = .Normal
+    pub mono: bool = false
+    pub symbol: bool = false
+    /// Has COLR, CBDT, sbix or SVG glyphs.
+    pub color: bool = false
+    pub axes: Vec<Axis> = []
+    /// Pairs of first and last code point, in order.
+    pub coverage: Vec<u32> = []
+    pub upem: u32 = 1000
+    priv um: UnitMetrics = UnitMetrics {}
+}
+
+/// Does the index say this face has a glyph for `c`?
+pub fn FaceInfo.covers(i: FaceInfo, c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = i.coverage.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < i.coverage[mid * 2] { hi = mid } else if c > i.coverage[mid * 2 + 1] { lo = mid + 1 } else { return true }
+    }
+    false
+}
+
+priv fn read_info(d: [u8], base: u64, gap: IndexGap = IndexGap {}) -> Option<FaceInfo> {
+    let f = font_header(d, base, gap)
+    if !f.ok || f.cmap_at == 0 { return .None }
+    let t = f.tabs
+    let i = FaceInfo {}
+    i.upem = f.upem
+    i.um = f.um
+    read_names(d, t.name, mut i)
+    i.symbol = f.symbol
+    i.color = (t.color_flags & 1) != 0 || (t.color_flags & 6) == 6
+    let mac = rd16(d, t.head.at + 44)
+    let w: f32 = if has(t.head) && (mac & 1) != 0 { 700.0 } else { 400.0 }
+    let s: f32 = 100.0
+    let italic = has(t.head) && (mac & 2) != 0
+    if has(t.os2) {
+        let c = rd16(d, t.os2.at + 4)
+        // Some old fonts count weights from 1 to 9.
+        if c >= 1 && c <= 9 { w = (c * 100).to_f32() } else if c >= 10 && c <= 1000 { w = c.to_f32() }
+        s = width_percent(rd16(d, t.os2.at + 6))
+        let sel = rd16(d, t.os2.at + 62)
+        italic = (sel & 1) != 0
+        if (sel & 0x200) != 0 { i.slant = .Oblique }
+        // A bold face that forgot to say so in its class.
+        if (sel & 0x20) != 0 && w <= 400.0 { w = 700.0 }
+        i.mono = rd8(d, t.os2.at + 35) == 9 && rd8(d, t.os2.at + 32) == 2
+    }
+    if has(t.post) && rd32(d, t.post.at + 12) != 0 { i.mono = true }
+    if italic { i.slant = .Italic }
+    i.weight_min = w
+    i.weight_max = w
+    i.stretch_min = s
+    i.stretch_max = s
+    i.axes = read_axes(d, t.fvar)
+    for a in i.axes {
+        if a.tag == 0x77676874 {
+            i.weight_min = a.min
+            i.weight_max = a.max
+        }
+        if a.tag == 0x77647468 {
+            i.stretch_min = a.min
+            i.stretch_max = a.max
+        }
+    }
+    i.coverage = coverage_of(d, f)
+    .Some(move i)
+}
+
+priv fn width_percent(class: u32) -> f32 {
+    match class {
+        1 => 50.0, 2 => 62.5, 3 => 75.0, 4 => 87.5, 6 => 112.5, 7 => 125.0, 8 => 150.0, 9 => 200.0
+        _ => 100.0
+    }
+}
+
+priv fn read_axes(d: [u8], t: Tab) -> Vec<Axis> {
+    let out: Vec<Axis> = []
+    if t.len < 16 { return out }
+    let at = t.at + off16(d, t.at + 4)
+    let n = off16(d, t.at + 8)
+    let size = off16(d, t.at + 10)
+    if size < 20 || n > 64 { return out }
+    for i in 0..n {
+        let r = at + i * size
+        let lo = rd_fixed(d, r + 4)
+        let def = rd_fixed(d, r + 8)
+        let hi = rd_fixed(d, r + 12)
+        out.push(Axis { tag: rd32(d, r), min: std.f32.min(lo, def), default: def, max: std.f32.max(hi, def) })
+    }
+    out
+}
+
+/// The names the matcher uses. English (or any Unicode) records are read; a name in several
+/// languages is kept once per spelling, since pages use either.
+priv fn read_names(d: [u8], t: Tab, mut i: FaceInfo) {
+    if t.len < 6 { return }
+    let n = off16(d, t.at + 2)
+    let text = t.at + off16(d, t.at + 4)
+    let typo: Vec<str> = []
+    let plain: Vec<str> = []
+    for k in 0..std.num.min(n, 4096) {
+        let r = t.at + 6 + k * 12
+        if r + 12 > d.len() { break }
+        let id = rd16(d, r + 6)
+        if !(id == 1 || id == 4 || id == 6 || id == 16) { continue }
+        let plat = rd16(d, r)
+        let enc = rd16(d, r + 2)
+        let lang = rd16(d, r + 4)
+        let len = off16(d, r + 8)
+        let at = text + off16(d, r + 10)
+        if len > 4096 || at + len > t.at + t.len { continue }
+        let s = if plat == 0 || (plat == 3 && (enc == 0 || enc == 1 || enc == 10)) { utf16be(d[at..at + len]) }
+            else if plat == 1 && enc == 0 && lang == 0 { latin_text(d[at..at + len]) } else { "" }
+        if s.is_empty() { continue }
+        let english = plat != 3 || (lang & 0x3FF) == 9
+        if id == 16 { add_name(mut typo, move s) } else if id == 1 { add_name(mut plain, move s) } else if id == 4 {
+            if i.full_name.is_empty() || (plat == 3 && english) { i.full_name = move s }
+        } else if i.postscript.is_empty() || (plat == 3 && english) { i.postscript = move s }
+    }
+    for s in plain { if !typo.contains(s) { typo.push(base.own(s)) } }
+    i.families = move typo
+}
+
+priv fn add_name(mut v: Vec<str>, move s: str) { if v.len() < 128 && !v.contains(s) { v.push(move s) } }
+
+priv fn utf16be(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let c = rd16(b, i)
+        i += 2
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < b.len() {
+            let l = rd16(b, i)
+            if l >= 0xDC00 && l < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (l - 0xDC00)
+                i += 2
+            }
+        }
+        if c != 0 { push_utf8(mut out, if c >= 0xD800 && c < 0xE000 { 0xFFFD } else { c }) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Mac Roman, near enough: only names in ASCII matter here.
+priv fn latin_text(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in b { if c >= 32 { push_utf8(mut out, c.to_u32()) } }
+    out.to_str() ?? ""
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | ((c >> 18) & 7)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+priv fn add_range(mut v: Vec<u32>, a: u32, b: u32) {
+    let n = v.len()
+    if n > 0 && v[n - 1] + 1 >= a {
+        if b > v[n - 1] { v[n - 1] = b }
+    } else {
+        v.push(a)
+        v.push(b)
+    }
+}
+
+/// Every code point the character map gives a real glyph, as ranges.
+priv fn coverage_of(d: [u8], f: Font) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = f.cmap_at
+    if at == 0 { return out }
+    if f.cmap_fmt == 12 || f.cmap_fmt == 13 {
+        let n = off32(d, at + 12)
+        let fits = (d.len() - (if at + 16 < d.len() { at + 16 } else { d.len() })) / 12
+        let next: u32 = 0
+        for i in 0..(if n > fits { fits } else { n }) {
+            let r = at + 16 + i * 12
+            let a = rd32(d, r)
+            let b = rd32(d, r + 4)
+            if a < next || b < a || a > 0x10FFFF { continue }
+            if b > 0x10FFFF { b = 0x10FFFF }
+            next = b + 1
+            let g = rd32(d, r + 8)
+            if f.cmap_fmt == 13 {
+                if g != 0 && g < f.n_glyphs { add_range(mut out, a, b) }
+                continue
+            }
+            if g == 0 {
+                a += 1
+                g = 1
+            }
+            if g >= f.n_glyphs || a > b { continue }
+            let room = f.n_glyphs - 1 - g
+            if b - a > room { b = a + room }
+            add_range(mut out, a, b)
+        }
+        return out
+    }
+    let top: u32 = if f.cmap_fmt == 0 { 0xFF } else { 0xFFFF }
+    if f.cmap_fmt == 4 {
+        let sx2 = off16(d, at + 6) & 0xFFFE
+        let next: u32 = 0
+        for i in 0..sx2 / 2 {
+            let b = rd16(d, at + 14 + i * 2)
+            let a = rd16(d, at + 16 + sx2 + i * 2)
+            if a < next { a = next }
+            if b < a { continue }
+            next = b + 1
+            let ro = rd16(d, at + 16 + sx2 * 3 + i * 2)
+            let delta = rd16(d, at + 16 + sx2 * 2 + i * 2)
+            if ro == 0 && ((a + delta) & 0xFFFF) != 0 && ((a + delta) & 0xFFFF) + (b - a) < f.n_glyphs {
+                add_range(mut out, a, b)
+                continue
+            }
+            for c in a..=b { if cmap_lookup(d, f, c) != 0 { add_range(mut out, c, c) } }
+        }
+        return out
+    }
+    for c in 0..=top { if cmap_lookup(d, f, c) != 0 { add_range(mut out, c, c) } }
+    out
+}
+
+/// ASCII lower case, the way CSS and fontconfig compare family names.
+pub fn fold_name(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for c in b { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.to_str() ?? ""
+}

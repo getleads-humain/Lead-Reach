@@ -1,0 +1,26 @@
+namespace paint
+
+test "a large picture that is there to its end is whole without being decoded, one that was cut off is looked at" {
+    let made = raster.Bitmap.new(700,500)
+    let png = png_encode(made.clone())?
+    let jpeg = jpeg_encode(move made,80)?
+    for (file,is_jpeg) in [(png.clone(),false),(jpeg.clone(),true)] {
+        assert Encoded { bytes: file.clone(),w: 700,h: 500,jpeg: is_jpeg }.whole()
+        // Nobody looks at the middle of a large file.
+        let marred = file.clone()
+        for i in 40..60 { marred[i] = 0 }
+        assert Encoded { bytes: marred.clone(),w: 700,h: 500,jpeg: is_jpeg }.whole()
+        let cut = Encoded { bytes: file.view_of()[0..file.len() / 2].to_vec(),w: 700,h: 500,jpeg: is_jpeg }
+        assert cut.whole() == cut.decode(700.0,500.0).is_some()
+    }
+    assert !Encoded { bytes: png.view_of()[0..png.len() / 2].to_vec(),w: 700,h: 500 }.whole()
+    assert !Encoded { bytes: Vec.filled(100,0),w: 9000,h: 9000 }.whole()
+}
+
+test "the boxes of a picture say whether all of it came" {
+    let file: [u8] = [0,0,0,12,102,116,121,112,1,1,1,1,0,0,0,10,109,100,97,116,7,7]
+    assert boxes_end(file)
+    assert !boxes_end(file[0..21]) && !boxes_end(file[0..12])
+    let open: [u8] = [0,0,0,0,109,100,97,116,7]
+    assert boxes_end(open)
+}

@@ -1,0 +1,106 @@
+/// Instrumented builds only. Site numbers and DOM identities stay in memory.
+/// Only aggregate counters indexed by closed enums are exported.
+namespace web
+
+@derive(Copy)
+pub struct ReadSite {
+    pub op:u64 = 0
+    pub pc:u64 = 0
+    read_ix:u32 = NO_SLOT
+    pub node:base.NodeId = base.NO_NODE
+}
+@derive(Copy)
+priv struct PriorRead { turn:u64, loops:u64, node:base.NodeId }
+pub struct FlushProbe {
+    pub phase:u64 = 0
+    pub current:ReadSite = ReadSite {}
+    pub turn:u64 = 0
+    pub loops:u64 = 0
+    pub counts:Map<u64,u64> = Map.new()
+    priv last:Map<u64,PriorRead> = Map.new()
+    priv appended:u64 = 0
+    priv doc:u32 = NO_SLOT
+    priv appended_turn:u64 = 0
+}
+
+priv fn count_flush(mut h:Host, what:u64, amount:u64 = 1) {
+    let code = (h.probe.phase * 100000 + h.probe.current.op) * 100 + what
+    let x = h.probe.counts.lookup(code) ?? 0
+    h.probe.counts.insert(code,x+amount)
+}
+
+priv fn begin_read(mut rt:js.Runtime, op:u64, n:base.NodeId) -> ReadSite {
+    let pc:u64 = 0
+    if !rt.frames.is_empty() { pc = (rt.serial.to_u64()<<32) | rt.frames[rt.frames.len()-1].pc.to_u64() }
+    let old = rt.host.probe.current
+    rt.host.probe.current = ReadSite { op, node:n, pc }
+    count_flush(mut rt.host,1)
+    old
+}
+
+priv fn computed_read(mut rt:js.Runtime, ix:u32, prop:u64) -> ReadSite {
+    let .Computed { node, .. } = rt.host.slots.css_style_declaration.at[ix].of else { return rt.host.probe.current }
+    let previous = begin_read(mut rt, 10000+prop, node)
+    let reads = rt.host.slots.css_style_declaration.at[ix].reads
+    if reads == 0 {
+        count_flush(mut rt.host,13)
+        rt.host.slots.css_style_declaration.at[ix].first_key = (rt.host.probe.phase*100000 + 10000+prop)*100
+        rt.host.slots.css_style_declaration.at[ix].reads = 1
+        rt.host.probe.current.read_ix = ix
+    } else if reads == 1 {
+        let first = rt.host.slots.css_style_declaration.at[ix].first_key
+        let key = first+14
+        let old = rt.host.probe.counts.lookup(key) ?? 0
+        rt.host.probe.counts.insert(key,old+1)
+        if rt.host.slots.css_style_declaration.at[ix].forced {
+            let v = rt.host.probe.counts.lookup(first+16) ?? 0
+            rt.host.probe.counts.insert(first+16,v+1)
+        }
+        rt.host.slots.css_style_declaration.at[ix].reads = 2
+    }
+    previous
+}
+
+priv fn mark_flush(mut h:Host,whole:bool) {
+    count_flush(mut h,2)
+    if whole { count_flush(mut h,12) }
+    let site = h.probe.current
+    let repeated = false
+    if site.pc != 0 {
+        if h.probe.last.lookup(site.pc) is .Some(prev) && prev.turn == h.probe.turn {
+            count_flush(mut h,4)
+            if prev.loops != h.probe.loops {
+                repeated = true
+                count_flush(mut h,5)
+                if site.node.is_some() && prev.node == site.node { count_flush(mut h,6) }
+            }
+        }
+        if h.probe.last.len()<32768 {
+            h.probe.last.insert(site.pc,PriorRead {turn:h.probe.turn,loops:h.probe.loops,node:site.node})
+        }
+    }
+    if site.op>=10000 && site.read_ix != NO_SLOT {
+        h.slots.css_style_declaration.at[site.read_ix].forced = true
+        count_flush(mut h,15)
+    }
+    if h.doc.changes.is_empty() { count_flush(mut h,17); return }
+    if h.doc.changes.len()==1 { count_flush(mut h,18) }
+    match h.doc.changes[h.doc.changes.len()-1] {
+        .Attr { target,name,.. } => {
+            if name == base.atom.STYLE { count_flush(mut h,9) }
+            else if name == base.atom.CLASS { count_flush(mut h,10) }
+            else { count_flush(mut h,22) }
+            if target == site.node { count_flush(mut h,23) }
+        }
+        .Children { target,added,.. } => {
+            count_flush(mut h,11)
+            if h.probe.doc==h.at && h.probe.appended==h.doc.version && h.probe.appended_turn==h.probe.turn {
+                count_flush(mut h,7)
+                if repeated { count_flush(mut h,8) }
+                if target == site.node { count_flush(mut h,24) }
+                if added.contains(site.node) { count_flush(mut h,25) }
+            }
+        }
+        .Text { .. } => count_flush(mut h,26)
+    }
+}

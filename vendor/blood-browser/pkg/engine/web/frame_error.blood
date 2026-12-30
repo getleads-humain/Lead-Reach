@@ -1,0 +1,43 @@
+/// What a frame shows whose page didn't come or may not be shown there: Chrome's grey sheet with a sad face.
+namespace web
+
+/// A cell is three CSS pixels, or one where the frame is low.
+priv const SAD: [str; 14] = ["#########..", "#.....#..#.", "#.....#...#", "#..#..#...#", "#..#..#####", "#.........#", "#.........#",
+    "#.........#", "#.........#", "#...###...#", "#..#...#..#", "#.........#", "#.........#", "###########"]
+
+/// Whether frame `h.at` failed in a way that Chrome shows. One that was sent a download stays as it was.
+priv fn shows_failure(h: Host) -> bool { h.view.barred || (h.view.phase is .Failed || h.doc.url.starts_with("chrome-error:")) && h.view.error is .Some(e) && e.kind is .Net(k) && !(k is .Aborted) }
+
+/// `w` and `h` in CSS pixels, at most what `paintable` allows.
+priv fn failure_picture(w: f32, h: f32, scale: f32) -> raster.Bitmap {
+    let b = raster.Bitmap.new(std.num.max((w * scale).round(), 1.0).to_u32(), std.num.max((h * scale).round(), 1.0).to_u32())
+    let i: u64 = 0
+    while i + 4 <= b.px.len() { b.px[i] = 221; b.px[i + 1] = 221; b.px[i + 2] = 221; b.px[i + 3] = 255; i += 4 }
+    let large = h > 100.0
+    let cell: f32 = if large { 3.0 } else { 1.1 }
+    let x0 = (w / 2.0 - if large { 36.0 } else { 12.0 }).round()
+    // Below the face stands a message that nobody sees, and what is centred is both: 18 pixels a line, as many as it
+    // takes at this width. Frames up to 200 pixels wide have none.
+    let lines = if w <= 200.0 { 0.0f32 } else { std.num.min((770.0 / (w - 110.0)).ceil(), 6.0) }
+    let y0 = (h / 2.0 - if !large { 2.0 } else { 14.0 + 9.0 * lines }).round()
+    for row in 0u64..14 {
+        for column in 0u64..11 {
+            if SAD[row].byte(column) != '#' { continue }
+            let (top, bottom) = (((y0 + row.to_f32() * cell) * scale).round(), ((y0 + (row + 1).to_f32() * cell) * scale).round())
+            let (left, right) = (((x0 + column.to_f32() * cell) * scale).round(), ((x0 + (column + 1).to_f32() * cell) * scale).round())
+            let y = std.num.max(top, 0.0).to_u64()
+            while y.to_f32() < bottom && y < b.h.to_u64() {
+                let x = std.num.max(left, 0.0).to_u64()
+                while x.to_f32() < right && x < b.w.to_u64() {
+                    let at = (y * b.w.to_u64() + x) * 4
+                    b.px[at] = 83
+                    b.px[at + 1] = 83
+                    b.px[at + 2] = 83
+                    x += 1
+                }
+                y += 1
+            }
+        }
+    }
+    b
+}

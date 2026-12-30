@@ -1,0 +1,30 @@
+namespace app
+
+priv fn trigger_autofill(c:Cdp,mut p:web.Page,v:std.json.Value) -> str fails { CdpError } {
+    if c.home!=0 || c.extension_worker { fail cdp_fail("Expected a page") }
+    let field = j_num(v,"fieldId",0.0)
+    if !(field>0.0 && field<9007199254740992.0) { fail cdp_params("Invalid fieldId") }
+    let at = node_at(p,field.to_u64())?
+    let frame = c.frame_of(j_str(v,"frameId")) ?? fail cdp_params("Invalid frame")
+    if c.frames[frame].doc!=at.doc || c.frames[frame].worker!=0 { fail cdp_params("Field and frame do not match") }
+    let values:Map<str,str> = Map.new()
+    let card = j_at(v,"card")
+    let payment = card.is_object()
+    if payment {
+        for key in ["name","number","expiryMonth","expiryYear","cvc"] {
+            if j_has(card,key) { values.insert(key.clone(),j_str(card,key)) }
+        }
+    } else {
+        let fields = j_at(j_at(v,"address"),"fields")
+        if !fields.is_array() || fields.len()>256 { fail cdp_params("Invalid address") }
+        for i in 0..fields.len() {
+            if fields.at_view(i) is .Some(item) { values.insert(j_str(item,"name"),j_str(item,"value")) }
+        }
+    }
+    let heap = p.open_heap(at.doc) ?? fail cdp_fail("Scripts are disabled")
+    p.runtimes[heap.ix].set_deadline(web.deadline_in(3000))
+    let ok = web.user_autofill(mut p.runtimes[heap.ix],at.node,payment,values)
+    p.close_heap(heap)
+    if !ok { fail cdp_fail("Field is not autofillable") }
+    "{}"
+}

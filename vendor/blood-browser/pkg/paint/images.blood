@@ -1,0 +1,345 @@
+/// Decoded images by absolute URL, shared by `<img>`, CSS backgrounds and canvas.
+namespace paint
+
+pub enum Picture {
+    /// Already premultiplied pixels: a canvas, a frame, a video still. Its natural size is its size.
+    Pixels(raster.Bitmap)
+    /// A file whose header was read. It's decoded the first time something paints it.
+    Encoded(Encoded)
+    /// An SVG image: its own document, painted at the size it's used.
+    Vector(dom.Document)
+    Broken
+}
+
+/// An image file and what its header says. `w` and `h` are the size after EXIF orientation.
+pub struct Encoded {
+    pub bytes: Vec<u8>
+    pub w: u32
+    pub h: u32
+    /// EXIF orientation, 1 to 8. 1 is upright.
+    pub orientation: u8 = 1
+    pub jpeg: bool = false
+    pub is_avif: bool = false
+}
+
+/// Pictures only get better: an item may go from `Broken` to something else, but what was painted
+/// once stays, because a render cache remembers decoded files and styled SVG by index.
+pub struct Images {
+    /// For images that styles name, by absolute URL.
+    pub by_url: Map<str, u32>
+    /// What a replaced element shows, by `NodeId.ix`: an `<img>` after `srcset` and `<picture>`, an
+    /// SVG `<image>`, an `<input type=image>`, a video's poster, a `<canvas>`, or an `<iframe>` painted
+    /// at device scale to fill its content box. An element that isn't here has nothing to show.
+    pub by_node: Map<u32, u32> = Map.new()
+    /// Non-unit srcset densities, by NodeId.ix. Different elements can
+    /// select the same URL with different intrinsic CSS sizes.
+    pub density: Map<u32, f32> = Map.new()
+    /// Current editor values for the document being painted. An empty
+    /// string is a real edit, not permission to fall back to the markup.
+    pub editors: Map<u32,str> = Map.new()
+    pub items: Vec<Picture>
+}
+
+@derive(Copy)
+pub struct Options {
+    /// The part of the page to paint, in CSS px.
+    pub clip: base.Rect
+    /// Device pixels per CSS px.
+    pub scale: f32 = 1.0
+    /// Behind the page's own background.
+    pub backdrop: base.Color = base.WHITE
+    /// Opt in only for a known RGB stripe display. Offscreen and transparent surfaces use grayscale coverage.
+    pub lcd: bool = false
+}
+
+pub fn Images.new() -> Images { Images { by_url: Map.new(), items: [] } }
+
+/// Register `p` under `url`, replacing nothing that's already painted.
+pub fn Images.add(mut im: Images, url: str, move p: Picture) -> u32 {
+    let ix = im.items.len().to_u32()
+    im.items.push(move p)
+    im.by_url.insert(base.own(url), ix)
+    ix
+}
+
+pub fn Images.add_node(mut im: Images, n: base.NodeId, move p: Picture) -> u32 {
+    let ix = im.items.len().to_u32()
+    im.items.push(move p)
+    im.by_node.insert(n.ix, ix)
+    ix
+}
+
+pub fn Images.find(im: Images, url: str) -> Option<u32> {
+    if im.by_url.get_view(url) is .Some(i) { .Some(i.to_owned()) } else { .None }
+}
+
+/// The natural size of a picture, for `layout.run`. A broken one has none.
+pub fn Picture.natural(p: Picture) -> layout.Replaced {
+    match p {
+        .Pixels(b) => sized(b.w, b.h)
+        .Encoded(e) => sized(e.w, e.h)
+        .Vector(d) => if stretches(d, svg_root(d)) { sized(0, 0) } else { svg_natural(d, svg_root(d)) }
+        .Broken => layout.Replaced { w: 0.0, h: 0.0, ratio: 0.0 }
+    }
+}
+
+priv fn sized(w: u32, h: u32) -> layout.Replaced {
+    layout.Replaced { w: w.to_f32(), h: h.to_f32(), ratio: if h == 0 { 0.0 } else { w.to_f32() / h.to_f32() } }
+}
+
+priv const IMAGE_CAPS: image.Caps = image.Caps { max_pixels: 67_108_864, max_chunks: 65_536 }
+
+/// Read the header of an image file. Nothing is decoded yet. SVG isn't a file format this knows:
+/// parse it and use `Picture.Vector`.
+pub fn probe(move bytes: Vec<u8>) -> Picture {
+    if bytes.len() >= 6 && std.bytes.load_u32_le(bytes,0) == 65536 { return icon(bytes) }
+    if bytes.len() >= 12 && bytes.view_of()[4..8].eq(b"ftyp") {
+        if avif.probe_web(bytes) is .Some(info) {
+            return .Encoded(Encoded { bytes: move bytes, w: info.w, h: info.h, is_avif: true })
+        }
+    }
+    // RFC 9649 §2.7: readers ignore all three reserved fields in
+    // VP8X. The image library validates writer conformance too. Clear
+    // only those bits on our owned bytes for both probe and later decode.
+    if bytes.len() >= 30 && bytes.view_of()[0..4].eq(b"RIFF") &&
+        bytes.view_of()[8..16].eq(b"WEBPVP8X") && std.bytes.load_u32_le(bytes,16) == 10 {
+        bytes[20] &= 0x3E
+        bytes[21] = 0
+        bytes[22] = 0
+        bytes[23] = 0
+    }
+    // Adobe's encoder puts a restart marker after the last row too, right before the end. Browsers pass over it.
+    let n = bytes.len()
+    if n > 6 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[n - 2] == 0xFF && bytes[n - 1] == 0xD9 && bytes[n - 4] == 0xFF && bytes[n - 3] & 0xF8 == 0xD0 {
+        bytes[n - 3] = 0xD9
+        bytes.truncate(n - 2)
+    }
+    let .Some(h) = image.probe(bytes, IMAGE_CAPS) else { return .Broken }
+    if h.w == 0 || h.h == 0 { return .Broken }
+    let jpeg = h.format is .Jpeg
+    let o = raster_orientation(bytes, h.format)
+    let turned = o >= 5
+    .Encoded(Encoded { bytes: move bytes, w: if turned { h.h } else { h.w }, h: if turned { h.w } else { h.h }, orientation: o, jpeg })
+}
+
+/// Straight RGBA to premultiplied, in place. Opaque pixels are left alone.
+@overflow(wrap)
+pub fn premultiply(mut px: [u8]) {
+    let i: u64 = 0
+    let n = px.len()
+    while i + 4 <= n {
+        // Eight opaque pixels need no conversion (common in both
+        // photographs and screenshots). Only test alpha lanes.
+        if i+32 <= n && (std.simd.u8x32.load(px,i) == 255u8).bitmask() & 0x88888888 == 0x88888888 {
+            i += 32
+            continue
+        }
+        let a = px[i + 3].to_u32()
+        if a != 255 {
+            for k in 0u64..3 {
+                let t = px[i + k].to_u32() * a + 128
+                px[i + k] = ((t + (t >> 8)) >> 8).to_u8()
+            }
+        }
+        i += 4
+    }
+}
+
+/// The reverse of `premultiply`, for encoders that want straight alpha.
+@overflow(wrap)
+pub fn unpremultiply(mut px: [u8]) {
+    let i: u64 = 0
+    let n = px.len()
+    while i + 4 <= n {
+        // Eight opaque pixels need no conversion (common in both
+        // photographs and screenshots). Only test alpha lanes.
+        if i+32 <= n && (std.simd.u8x32.load(px,i) == 255u8).bitmask() & 0x88888888 == 0x88888888 {
+            i += 32
+            continue
+        }
+        let a = px[i + 3].to_u32()
+        if a != 255 && a != 0 {
+            for k in 0u64..3 {
+                let t = (px[i + k].to_u32() * 255 + a / 2) / a
+                px[i + k] = if t > 255 { 255 } else { t.to_u8() }
+            }
+        }
+        i += 4
+    }
+}
+
+/// Whether the boxes of an ISO media file, with the one that holds the picture among them, end where the file does.
+priv fn boxes_end(b: [u8]) -> bool {
+    let at: u64 = 0
+    let data = false
+    while at + 8 <= b.len() {
+        let size = (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+        if b[at + 4..at + 8].eq(b"mdat") { data = true }
+        if size == 0 { return data }
+        // 1: a size of 64 bits follows, which no picture on a page needs.
+        if size < 8 { return false }
+        at += size
+    }
+    data && at == b.len()
+}
+
+/// Whether the file can be shown, for a script that only asks. A small picture is decoded to find out. A large one costs
+/// up to a second, often for something nobody scrolls to: there it's enough that the file is there to its end, and only
+/// painting finds a fault in the middle of it.
+pub fn Encoded.whole(e: Encoded) -> bool {
+    let b = e.bytes.view_of()
+    if e.w.to_u64() * e.h.to_u64() > 262_144 && b.len() > 64 {
+        let n = b.len()
+        let head = b[0..12]
+        if e.is_avif {
+            if boxes_end(b) { return true }
+        } else if e.jpeg {
+            // Some cameras and servers write a little after the end mark.
+            let i = n - 1
+            while i > 0 && n - i < 64 { if b[i - 1] == 0xFF && b[i] == 0xD9 { return true }; i -= 1 }
+        } else if head[1..4].eq(b"PNG") {
+            if b[n - 8..n - 4].eq(b"IEND") { return true }
+        } else if head[0..4].eq(b"RIFF") && head[8..12].eq(b"WEBP") {
+            let size = head[4].to_u64() | (head[5].to_u64() << 8) | (head[6].to_u64() << 16) | (head[7].to_u64() << 24)
+            if size + 8 <= n { return true }
+        }
+    }
+    e.decode(e.w.to_f32(), e.h.to_f32()).is_some()
+}
+
+/// Decode for painting at about `need_w` by `need_h` device pixels. A photo many times larger is
+/// halved while decoding, which is most of the cost of a photo page.
+pub fn Encoded.decode(e: Encoded, need_w: f32, need_h: f32) -> Option<raster.Bitmap> {
+    let turned = e.orientation >= 5
+    let raw_w = (if turned { e.h } else { e.w }).to_f32()
+    let raw_h = (if turned { e.w } else { e.h }).to_f32()
+    let want_w = max2(if turned { need_h } else { need_w }, 1.0)
+    let want_h = max2(if turned { need_w } else { need_h }, 1.0)
+    let spare = min2(raw_w / want_w, raw_h / want_h)
+    let img = if e.is_avif {
+        let .Some(decoded) = avif.decode_web(e.bytes) else { return .None }
+        move decoded
+    } else { try {
+        if e.jpeg && spare >= 2.0 {
+            let eighths: u32 = if spare >= 8.0 { 1 } else if spare >= 4.0 { 2 } else { 4 }
+            image.jpeg_decode_with(e.bytes, IMAGE_CAPS, image.JpegOptions { scale: eighths })?
+        } else {
+            image.decode(e.bytes, IMAGE_CAPS)?
+        }
+    } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None } }
+    let w = img.w
+    let h = img.h
+    if w == 0 || h == 0 || img.pixels.len() < w.to_u64() * h.to_u64() * 4 { return .None }
+    let px = move img.pixels
+    if !e.is_avif { manage_raster(mut px, e.bytes) }
+    if e.bytes.len() >= 12 && e.bytes.view_of()[0..4].eq(b"RIFF") && e.bytes.view_of()[8..12].eq(b"WEBP") { webp_premultiply(mut px) }
+    else { premultiply(mut px) }
+    let bm = raster.Bitmap { w, h, px: move px }
+    // Box-halve the rest of the way: sampling a much larger image is slow and aliases.
+    while bm.w.to_f32() >= want_w * 2.0 && bm.h.to_f32() >= want_h * 2.0 && bm.w >= 2 && bm.h >= 2 { bm = halve(bm) }
+    .Some(orient(move bm, e.orientation))
+}
+
+@overflow(wrap)
+priv fn halve(b: raster.Bitmap) -> raster.Bitmap {
+    let w = b.w / 2
+    let h = b.h / 2
+    let out = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    let stride = b.w.to_u64() * 4
+    let src: [u8] = b.px
+    let dst = out.view_of_mut()
+    let pos: u64 = 0
+    for y in 0..h.to_u64() {
+        let r0 = y * 2 * stride
+        let r1 = r0 + stride
+        for x in 0..w.to_u64() {
+            let o = x * 8
+            let a = std.bytes.load_u64_le(src,r0+o)
+            let z = std.bytes.load_u64_le(src,r1+o)
+            // Independent 16-bit lanes. Sum rows, then columns and
+            // round only once, exactly as (a+b+c+d+2)/4 per byte.
+            let mask: u64 = 0x00ff00ff00ff00ff
+            let rb = (a & mask) + (z & mask)
+            let ga = ((a >> 8) & mask) + ((z >> 8) & mask)
+            let first = ((rb + (rb >> 32) + 0x20002) >> 2) & mask
+            let second = ((ga + (ga >> 32) + 0x20002) >> 2) & mask
+            std.bytes.store_u32_le_slice(mut dst,pos,(first | (second << 8)).to_u32())
+            pos += 4
+        }
+    }
+    raster.Bitmap { w, h, px: move out }
+}
+
+/// Turn pixels as EXIF orientation `o` asks.
+priv fn orient(move b: raster.Bitmap, o: u8) -> raster.Bitmap {
+    if o <= 1 || o > 8 { return b }
+    let sw = b.w.to_u64()
+    let sh = b.h.to_u64()
+    let dw = if o >= 5 { sh } else { sw }
+    let dh = if o >= 5 { sw } else { sh }
+    let out: Vec<u8> = std.Vec.with_capacity(dw * dh * 4)
+    let src: [u8] = b.px
+    for y in 0..dh {
+        for x in 0..dw {
+            let at = match o {
+                2 => (sw - 1 - x, y)
+                3 => (sw - 1 - x, sh - 1 - y)
+                4 => (x, sh - 1 - y)
+                5 => (y, x)
+                6 => (y, sh - 1 - x)
+                7 => (sw - 1 - y, sh - 1 - x)
+                _ => (sw - 1 - y, x)
+            }
+            let i = (at.1 * sw + at.0) * 4
+            for k in 0u64..4 { out.push(src[i + k]) }
+        }
+    }
+    raster.Bitmap { w: dw.to_u32(), h: dh.to_u32(), px: move out }
+}
+
+/// The orientation in a JPEG's EXIF block, 1 when there is none or it's damaged.
+pub fn exif_orientation(b: [u8]) -> u8 {
+    let n = b.len()
+    if n < 4 || b[0] != 0xFF || b[1] != 0xD8 { return 1 }
+    let at: u64 = 2
+    while at + 4 <= n {
+        if b[at] != 0xFF { return 1 }
+        let marker = b[at + 1]
+        if marker == 0xFF { at += 1; continue }
+        if marker == 0xDA || marker == 0xD9 { return 1 }
+        let len = b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+        if len < 2 || at + 2 + len > n { return 1 }
+        if marker == 0xE1 && len >= 16 && b[at + 4..at + 10].eq(b"Exif\x00\x00") {
+            return tiff_orientation(b[at + 10..at + 2 + len])
+        }
+        at += 2 + len
+    }
+    1
+}
+
+priv fn tiff_orientation(t: [u8]) -> u8 {
+    let n = t.len()
+    if n < 14 { return 1 }
+    let little = t[0] == 'I'
+    let ifd = tiff_int(t, 4, 4, little)
+    if ifd > n || n - ifd < 2 { return 1 }
+    let count = tiff_int(t, ifd, 2, little)
+    for i in 0..count {
+        let e = ifd + 2 + i * 12
+        if e + 12 > n { return 1 }
+        if tiff_int(t, e, 2, little) == 0x0112 {
+            let v = tiff_int(t, e + 8, 2, little)
+            return if v >= 1 && v <= 8 { v.to_u8() } else { 1 }
+        }
+    }
+    1
+}
+
+priv fn tiff_int(t: [u8], at: u64, len: u64, little: bool) -> u64 {
+    let v: u64 = 0
+    for i in 0..len {
+        let byte = t[at + (if little { len - 1 - i } else { i })].to_u64()
+        v = v * 256 + byte
+    }
+    v
+}

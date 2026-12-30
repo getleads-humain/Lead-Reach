@@ -1,0 +1,41 @@
+#!/bin/bash
+# Bounded foreground check of the committed docs against incoming main.
+# Never touch a working file, advance a branch, or push a change.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+rounds=${1:-1}
+[[ "$rounds" =~ ^[1-9][0-9]*$ ]] || { echo 'usage: tests/docs/recheck [hourly-check-count]' >&2; exit 2; }
+docs=$(git rev-parse HEAD)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+last=
+for ((i=0;i<rounds;i++)); do
+    if ((i)); then sleep 3600; fi
+    timeout 90 git fetch origin main
+    revision=$(git rev-parse origin/main)
+    if [[ $revision == "$last" ]]; then echo "Unchanged $revision"; continue; fi
+    echo "$(date -u +%FT%TZ) main=$revision docs=$docs"
+    # Stop on conflicts rather than testing a guessed resolution.
+    if ! tree=$(git merge-tree --write-tree "$docs" "$revision"); then
+        echo "$tree" >&2
+        exit 1
+    fi
+    mkdir "$tmp/$i"
+    git archive "$tree" | tar -xf - -C "$tmp/$i"
+    (
+        cd "$tmp/$i"
+        unset BLOOD_DB
+        timeout 120 npm ci --prefix tests/cdp --ignore-scripts --no-audit --no-fund
+        timeout 120 tests/docs/sdk
+        options=()
+        if [[ -f apps/web/package.json ]]; then
+            timeout 240 npm ci --prefix apps/web --no-audit --no-fund
+            timeout 300 npm --prefix apps/web run check
+            timeout 180 npm --prefix apps/web test
+            options=(--web apps/web)
+        fi
+        timeout 2300 tests/docs/run "${options[@]}"
+    )
+    rm -rf "$tmp/$i"
+    last=$revision
+done

@@ -1,0 +1,151 @@
+namespace web
+
+pub struct MessageChannel { priv first: js.Value = js.NULL, priv second: js.Value = js.NULL }
+pub struct MessagePort { priv route: u32 = NO_SLOT, priv worker: u32 = NO_SLOT, priv remote_doc: u32 = 0, priv remote: u32 = 0, priv peer: js.Value = js.NULL, priv closed: bool = false, priv started: bool = false, priv pending: Vec<js.Value> = [] }
+pub struct BroadcastChannel { priv name: str = "", priv closed: bool = false, priv id: u64 = 0 }
+
+pub fn MessageChannel.trace(c: MessageChannel, mut m: Trace) { m.value(c.first); m.value(c.second) }
+pub fn MessagePort.trace(p: MessagePort, mut m: Trace) {
+    m.value(p.peer)
+    for event in p.pending { m.value(event) }
+}
+
+pub fn MessageChannel_new(mut rt: js.Runtime) -> Handle {
+    let a = add_message_port(mut rt, MessagePort {})
+    let first = wrap_message_port(mut rt, a)
+    let b = add_message_port(mut rt, MessagePort { peer: first })
+    let second = wrap_message_port(mut rt, b)
+    rt.host.slots.message_port.at[a.ix].peer = second
+    add_message_channel(mut rt, MessageChannel { first, second })
+}
+pub fn MessageChannel_port1(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.message_channel.at[this.ix].first }
+pub fn MessageChannel_port2(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.message_channel.at[this.ix].second }
+
+priv fn message_object(mut rt: js.Runtime, data: js.Value, origin: str, source: js.Value, ports: js.Value) -> js.Value {
+    let event = rt.new_object()
+    win_put(mut rt, event, "data", data)
+    win_put(mut rt, event, "source", source)
+    win_put(mut rt, event, "ports", ports)
+    win_text(mut rt, event, "origin", origin)
+    win_text(mut rt, event, "lastEventId", "")
+    event
+}
+
+pub fn MessagePort_start(mut rt: js.Runtime, this: Handle) {
+    rt.host.slots.message_port.at[this.ix].started = true
+    let events = std.mem.take(mut rt.host.slots.message_port.at[this.ix].pending)
+    let target = wrap_message_port(mut rt, this)
+    for event in events { win_event(mut rt, target, "message", event) }
+}
+
+pub fn MessagePort_close(mut rt: js.Runtime, this: Handle) {
+    let route = rt.host.slots.message_port.at[this.ix].route
+    close_route(mut rt,route)
+    let other = unwrap(rt, rt.host.slots.message_port.at[this.ix].peer)
+    if other.cls == CLS_MESSAGE_PORT { rt.host.slots.message_port.at[other.ix].peer = js.NULL }
+    rt.host.slots.message_port.at[this.ix] = MessagePort { closed: true }
+}
+
+pub fn MessagePort_post_message(mut rt: js.Runtime, this: Handle, message: js.Value, transfer: Vec<js.Value>) fails { js.Throw } {
+    let source = wrap_message_port(mut rt, this)
+    if transfer.contains(source) { fail clone_error(mut rt) }
+    let route = rt.host.slots.message_port.at[this.ix].route
+    if route < rt.host.platform.routes.len() {
+        let target = route ^ 1
+        let doc = rt.host.platform.routes[target].doc
+        if doc == NO_SLOT { return }
+        let graph = worker_graph(mut rt,doc,message,transfer)?
+        post_worker(mut rt.host,doc,WorkerMail { kind: .Routed, target, worker: NO_SLOT, graph: move graph })
+        return
+    }
+    let worker = rt.host.slots.message_port.at[this.ix].worker
+    if worker != NO_SLOT {
+        let doc = rt.host.slots.message_port.at[this.ix].remote_doc
+        let remote = rt.host.slots.message_port.at[this.ix].remote
+        worker_send(mut rt, worker, doc, remote, message, transfer)?
+        return
+    }
+    let (data, ports) = transfer_message(mut rt, message, transfer)?
+    let target = rt.host.slots.message_port.at[this.ix].peer
+    if !target.is_object() || ports.contains(target) { return }
+    let list = web.bind.array(mut rt, move ports, true)
+    let e = message_object(mut rt, data, "", js.NULL, list)
+    win_event(mut rt, target, "message", e)
+}
+pub fn MessagePort_post_message_2(mut rt: js.Runtime, this: Handle, message: js.Value, opts: StructuredSerializeOptions) fails { js.Throw } {
+    MessagePort_post_message(mut rt, this, message, opts.transfer)?
+}
+
+pub fn BroadcastChannel_new(mut rt: js.Runtime, move name: str) -> Handle {
+    rt.host.platform.realm.broadcast_id = rt.host.platform.realm.broadcast_id.wrapping_add(1)
+    let id = rt.host.platform.realm.broadcast_id
+    rt.host.platform.realm.broadcasts.insert(name.clone(), id)
+    add_broadcast_channel(mut rt, BroadcastChannel { name: move name, id })
+}
+pub fn BroadcastChannel_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.broadcast_channel.at[this.ix].name.clone() }
+pub fn BroadcastChannel_close(mut rt: js.Runtime, this: Handle) { rt.host.slots.broadcast_channel.at[this.ix].closed = true }
+pub fn BroadcastChannel_post_message(mut rt: js.Runtime, this: Handle, message: js.Value) fails { js.Throw } {
+    if rt.host.slots.broadcast_channel.at[this.ix].closed { fail win_error(mut rt, "InvalidStateError", "Channel is closed") }
+    let data = clone_value(mut rt, message)?
+    let name = BroadcastChannel_name(rt, this)
+    let origin = doc_location_origin(rt.host.doc)
+    // Take the destination snapshot at send time. An object constructed
+    // while the delivery task waits must not see an older message.
+    let doc = rt.host.at
+    let destinations: Vec<(u32, u64)> = []
+    if origin != "null" {
+        for d in 0u32..rt.host.documents() {
+            if d == doc { continue }
+            rt.host.enter(d)
+            if rt.host.platform.realm.broadcasts.lookup(name) is .Some(limit) && doc_location_origin(rt.host.doc) == origin {
+                destinations.push((d, limit))
+            }
+        }
+        rt.host.enter(doc)
+    }
+    if !destinations.is_empty() {
+        let graph = WireGraph {}
+        let _ = wire_encode(mut rt, mut graph, data, 0)?
+        if graph.bytes * destinations.len() > 33554432 { fail clone_error(mut rt) }
+        for dest in destinations {
+            let mail = WorkerMail { kind: .Broadcast, worker: NO_SLOT, channel: name.clone(), origin: origin.clone(), before: dest.1, graph: graph.clone() }
+            post_worker(mut rt.host, dest.0, move mail)
+        }
+    }
+    broadcast_here(mut rt, data, name, origin, this.ix, rt.host.platform.realm.broadcast_id)?
+}
+
+priv fn broadcast_here(mut rt: js.Runtime, data: js.Value, name: str, origin: str, skip: u32, limit: u64) fails { js.Throw } {
+    let order: Vec<(u64, u32)> = []
+    for ix in 0u32..rt.host.slots.broadcast_channel.at.len().to_u32() {
+        let c: view BroadcastChannel = rt.host.slots.broadcast_channel.at[ix]
+        if ix == skip || c.name != name || c.id > limit || c.closed || rt.host.slots.broadcast_channel.obj[ix] == NO_OBJ { continue }
+        order.push((c.id, ix))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    for pair in order {
+        let ix = pair.1
+        let target = wrap_broadcast_channel(mut rt, Handle { ix })
+        let copy = clone_value(mut rt, data)?
+        let list = rt.new_array([])
+        let e = message_object(mut rt, copy, origin, js.NULL, list)
+        win_event(mut rt, target, "message", e)
+    }
+}
+
+pub fn Window_post_message(mut rt: js.Runtime, message: js.Value, target: str, transfer: Vec<js.Value>) fails { js.Throw } {
+    let origin = doc_location_origin(rt.host.doc)
+    let accepted = true
+    if target != "*" && target != "/" {
+        let parsed = std.url.parse(target) catch { std.Malformed {} => fail win_error(mut rt, "SyntaxError", "Invalid target origin '$target' in a call to 'postMessage'.") }
+        accepted = origin != "null" && parsed.origin() == origin
+    }
+    let (copy, ports) = transfer_message(mut rt, message, transfer)?
+    if !accepted { return }
+    let list = web.bind.array(mut rt, move ports, true)
+    let e = message_object(mut rt, copy, origin, rt.global(), list)
+    win_event(mut rt, rt.global(), "message", e)
+}
+pub fn Window_post_message_2(mut rt: js.Runtime, message: js.Value, opts: WindowPostMessageOptions) fails { js.Throw } {
+    Window_post_message(mut rt, message, opts.target_origin, opts.base.transfer)?
+}

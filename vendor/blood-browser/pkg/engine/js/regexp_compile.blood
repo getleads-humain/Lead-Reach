@@ -1,0 +1,829 @@
+/// From the syntax tree to instructions, and what can be known about a match before trying one.
+namespace js.regexp
+
+@derive(Copy, Eq, Show)
+priv enum Op {
+    /// a: code unit
+    Char, CharBack
+    /// a, b: code units
+    Pair
+    /// a: class, over code units
+    Set, SetBack
+    /// a: class, over code points
+    Point, PointBack
+    /// a: index into `text`, b: length
+    Text
+    /// a: register to put the position in
+    Save
+    /// a, b: registers `a..b` to forget
+    Clear
+    /// a: register. Fails if nothing was consumed since it was saved
+    Moved
+    /// a: position register, b: counter register, c: least. `Moved`, once the least is reached
+    MovedCount
+    Jump
+    /// a: tried first, b: tried second, c: index into `tables` or `EOF`
+    Split
+    /// a: register to set to 0
+    Zero
+    /// a: loop. At the head of a counted loop: falls through into the body or goes to its exit
+    Count
+    /// a: loop. Counts one more
+    Enter
+    /// a: loop. A greedy or lazy loop over one class
+    Run, RunLazy
+    /// a: group, or a: index into `refs` and b: count
+    BackRef, NameRef
+    Bol, BolLine, Eol, EolLine, EolFinal, Word, NotWord
+    /// a: register for the stack height, b: for the position, c: what follows the assertion
+    Look, LookEnd
+    /// a: register for the stack height, c: what follows
+    Not, NotEnd
+    /// a: index into `tries`
+    Strings
+    Match
+}
+
+@derive(Copy)
+priv struct Inst { op: Op, flags: u8 = 0, a: u32 = 0, b: u32 = 0, c: u32 = 0 }
+
+/// `Count` uses `reg`, `least`, `most`, `exit` and `lazy`; `Run` and `RunLazy` the rest.
+@derive(Copy)
+priv struct Loop {
+    least: u32, most: u32
+    reg: u32 = 0
+    exit: u32 = 0
+    lazy: bool = false
+    class: u32 = 0
+    /// Whether the class is over code points.
+    points: bool = false
+    /// Whether what follows can't start with a member of the class, so only the whole run will do.
+    whole: bool = false
+    /// The code unit that must follow, or `EOF`.
+    next: u32 = 0xFFFF_FFFF
+    /// The class without `next`.
+    skip: u32 = 0
+}
+
+/// Characters past 255 of a class: none of them, all, or those in `ranges[from..to]`, a list of
+/// boundaries like a set's.
+@derive(Copy)
+priv struct Wide { kind: u8, from: u32, to: u32 }
+
+/// Where matching may be asked to go on from a place it has failed from before. The place is
+/// `base` plus what else its future depends on: `live[from..to]`.
+@derive(Copy)
+priv struct Spot { base: u64, from: u32, to: u32, checks: u32 }
+
+/// A register that matters: a position compared with the current one (`dim` 0) or a counter.
+@derive(Copy)
+priv struct Live { reg: u32, dim: u32 }
+
+@derive(Copy, Eq, Show)
+priv enum Seek { Every, Start, Unit, Text, Class }
+
+/// Strings as a tree of characters, for classes such as `\p{RGI_Emoji}`.
+priv struct Trie { nodes: Vec<TrieNode>, chars: Vec<u32>, to: Vec<u32> }
+/// Children are `from..to` of `chars` (sorted) and `to`.
+@derive(Copy)
+priv struct TrieNode { from: u32, to: u32, end: bool }
+
+/// What code generation needs besides the result.
+priv struct Gen {
+    empty: Vec<bool>
+    /// Registers that matter where code is being generated, outermost first.
+    live: Vec<Live>
+    /// Whether states there may be remembered.
+    memo: bool
+    unicode: bool
+}
+
+/// Instructions beyond this are refused.
+priv const MAX_CODE: u64 = 4_000_000
+
+priv fn generate(move t: Tree, flags: Flags) -> Regex fails { Error } {
+    let r: Regex = Regex {
+        flags, group_count: t.groups, group_names: []
+        code: [], regs: (t.groups + 1) * 2, loops: [], text: [], refs: [], tries: []
+        bits: [], shuffle: [], wide: [], ranges: [], tables: [], canon_from: [], canon_to: []
+        seek: Seek.Every, seek_from: 0, seek_len: 0, seek_class: 0, seek_end: true, need: EOF, lead: 0
+        memo: [], spots: [], live: [], slots: 0
+    }
+    // Classes keep the numbers of the tree's sets.
+    for s in t.sets { let _ = add_class(mut r, s) }
+    let g: Gen = Gen { empty: nullable(t), live: [], memo: !t.backrefs, unicode: t.unicode }
+    let root: u32 = (t.nodes.len() - 1).to_u32()
+    gen(mut r, mut g, t, root, false)
+    emit(mut r, Inst { op: .Match })
+    if r.code.len() > MAX_CODE { refuse("Regular expression too large", 0)? }
+    plan(mut r, t, root)
+    if t.has_cases && r.code.any({ i => (i.op == .BackRef || i.op == .NameRef || i.op == .Strings) && i.flags != 0 }) {
+        r.canon_from = move t.cases.from
+        r.canon_to = move t.cases.to
+    } else if t.backrefs && !t.has_cases && r.code.any({ i => (i.op == .BackRef || i.op == .NameRef) && (i.flags & F_ON) != 0 }) {
+        let m: CaseMap = load_case_map(t.unicode)
+        r.canon_from = move m.from
+        r.canon_to = move m.to
+    }
+    r.group_names = move t.named_groups
+    r.linear = is_linear_latin(r)
+    r
+}
+
+/// True when the compiled regex can run linearly over Latin-1 bytes with no backtracking
+/// stack or Scratch buffer: no Alternation/Split, no BackRef, no Lookaround, no case-folding
+/// or Unicode mode, and every greedy class Run is disjoint from what follows (or exact count).
+priv fn is_linear_latin(r: Regex) -> bool {
+    if r.flags.ignore_case || r.flags.multiline || r.flags.unicode || r.flags.unicode_sets || r.group_count > 9 { return false }
+    if r.code.len() == 0 || r.code.len() > 64 { return false }
+    for inst in r.code {
+        match inst.op {
+            .Bol | .Eol | .Match => {}
+            .Char => if inst.a >= 256 { return false }
+            .Text => {
+                let from = inst.a.to_u64()
+                let len = inst.b.to_u64()
+                if from + len > r.text.len() { return false }
+                for k in from..from + len { if r.text[k] >= 256 { return false } }
+            }
+            .Set => {}
+            .Run => {
+                let l = r.loops[inst.a.to_u64()]
+                if l.points || (!l.whole && l.least != l.most) { return false }
+            }
+            .Save => if inst.a >= 20 { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn emit(mut r: Regex, i: Inst) -> u32 {
+    r.code.push(i)
+    r.memo.push(0)
+    (r.code.len() - 1).to_u32()
+}
+
+@inline
+priv fn here(r: Regex) -> u32 { r.code.len().to_u32() }
+
+@overflow(wrap)
+priv fn new_reg(mut r: Regex) -> u32 {
+    r.regs += 1
+    r.regs - 1
+}
+
+/// By node: whether it can match without consuming. Children come before their parents.
+priv fn nullable(t: Tree) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(t.nodes.len())
+    for n in t.nodes {
+        let e: bool = match n.kind {
+            .Char | .Pair | .Set | .Strings => false,
+            .Seq => {
+                let all: bool = true
+                for i in n.a..n.a + n.b { all = all && out[t.kids[i.to_u64()].to_u64()] }
+                all
+            },
+            .Alt => {
+                let any: bool = false
+                for i in n.a..n.a + n.b { any = any || out[t.kids[i.to_u64()].to_u64()] }
+                any
+            },
+            .Group => out[n.b.to_u64()],
+            .Repeat => n.b == 0 || out[n.a.to_u64()],
+            _ => true,
+        }
+        out.push(e)
+    }
+    out
+}
+
+/// By node: whether every match starts at the start of the input.
+priv fn anchored(t: Tree) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(t.nodes.len())
+    for n in t.nodes {
+        let e: bool = match n.kind {
+            .Bol => (n.flags & F_ON) == 0,
+            .Seq => out[t.kids[n.a.to_u64()].to_u64()],
+            .Alt => {
+                let all: bool = true
+                for i in n.a..n.a + n.b { all = all && out[t.kids[i.to_u64()].to_u64()] }
+                all
+            },
+            .Group => out[n.b.to_u64()],
+            .Repeat => n.b > 0 && out[n.a.to_u64()],
+            _ => false,
+        }
+        out.push(e)
+    }
+    out
+}
+
+// -- Classes -----------------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn add_class(mut r: Regex, s: [u32]) -> u32 {
+    let bits: [u64; 4] = [0, 0, 0, 0]
+    let i: u64 = 0
+    while i + 1 < s.len() && s[i] < 256 {
+        let hi: u32 = if s[i + 1] < 256 { s[i + 1] } else { 256 }
+        for c in s[i]..hi { bits[(c >> 6).to_u64()] = bits[(c >> 6).to_u64()] | (1u64 << (c & 63)) }
+        i += 2
+    }
+    let from: u32 = r.ranges.len().to_u32()
+    let odd: bool = false
+    for b in s {
+        if b <= 256 {
+            odd = !odd
+            continue
+        }
+        if odd && r.ranges.len().to_u32() == from { r.ranges.push(256) }
+        odd = false
+        r.ranges.push(b)
+    }
+    let to: u32 = r.ranges.len().to_u32()
+    let kind: u8 = if to == from { 0 } else if to == from + 2 && r.ranges[from.to_u64()] == 256 && r.ranges[from.to_u64() + 1] == END { 1 } else { 2 }
+    push_class(mut r, bits, Wide { kind, from, to })
+}
+
+@overflow(wrap)
+priv fn push_class(mut r: Regex, bits: [u64; 4], wide: Wide) -> u32 {
+    for w in bits { r.bits.push(w) }
+    // Row = low nibble, bit = high nibble; one table for each half of the byte range.
+    for half in 0..2u64 {
+        for _ in 0..2u64 {
+            for lo in 0..16u64 {
+                let m: u8 = 0
+                for hi in 0..8u64 {
+                    let c: u64 = half * 128 + hi * 16 + lo
+                    if ((bits[c >> 6] >> (c & 63)) & 1) == 1 { m = m | (1u8 << hi.to_u8()) }
+                }
+                r.shuffle.push(m)
+            }
+        }
+    }
+    r.wide.push(wide)
+    (r.wide.len() - 1).to_u32()
+}
+
+/// Whether a set needs the text read as code points.
+priv fn needs_points(g: Gen, s: [u32]) -> bool {
+    if !g.unicode || s.is_empty() { return false }
+    if s[s.len() - 1] > 0x10000 { return true }
+    for i in 0..s.len() {
+        if s[i] >= 0xD800 && s[i] < 0xE000 { return true }
+    }
+    // Surrogates sit wholly inside a range or outside of all.
+    set_has(s, 0xD800)
+}
+
+// -- Code --------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct OneClass { ok: bool, class: u32, points: bool }
+
+/// The class of a node that matches exactly one character.
+priv fn one_class(mut r: Regex, g: Gen, t: Tree, n: Node) -> OneClass {
+    match n.kind {
+        .Set => OneClass { ok: true, class: n.a, points: needs_points(g, t.sets[n.a.to_u64()]) },
+        .Char => {
+            let s: [u32; 2] = [n.a, n.a + 1]
+            OneClass { ok: true, class: add_class(mut r, s), points: needs_points(g, s) }
+        },
+        .Pair => {
+            let s: [u32; 4] = [n.a, n.a + 1, n.b, n.b + 1]
+            OneClass { ok: true, class: add_class(mut r, s), points: needs_points(g, s) }
+        },
+        _ => OneClass { ok: false, class: 0, points: false },
+    }
+}
+
+/// Whether a literal is matched as plain code units: a lone surrogate isn't, with `u`.
+priv fn is_plain(g: Gen, c: u32) -> bool { !g.unicode || c < 0xD800 || c >= 0xE000 }
+
+@overflow(wrap)
+priv fn push_units(mut v: Vec<u16>, c: u32) {
+    if c >= 0x10000 {
+        v.push((0xD7C0 + (c >> 10)).to_u16())
+        v.push((0xDC00 + (c & 0x3FF)).to_u16())
+    } else {
+        v.push(c.to_u16())
+    }
+}
+
+@overflow(wrap)
+priv fn gen(mut r: Regex, mut g: Gen, t: Tree, id: u32, back: bool) {
+    if r.code.len() > MAX_CODE { return }
+    let n: Node = t.nodes[id.to_u64()]
+    match n.kind {
+        .Empty => {},
+        .Char => {
+            if !is_plain(g, n.a) {
+                gen_one(mut r, g, t, n, back)
+            } else {
+                let units: Vec<u16> = []
+                push_units(mut units, n.a)
+                gen_text(mut r, units, back)
+            }
+        },
+        .Pair => {
+            if back || !is_plain(g, n.a) || !is_plain(g, n.b) {
+                gen_one(mut r, g, t, n, back)
+            } else {
+                let _ = emit(mut r, Inst { op: .Pair, a: n.a, b: n.b })
+            }
+        },
+        .Set => gen_one(mut r, g, t, n, back),
+        .Strings => {
+            let a: u32 = r.tries.len().to_u32()
+            r.tries.push(build_trie(t.strings[n.a.to_u64()], back))
+            let pc = emit(mut r, Inst { op: .Strings, a, flags: n.flags | (if back { F_BEHIND } else { 0 }) })
+            remember(mut r, g, pc)
+        },
+        .Seq => {
+            let run: Vec<u16> = []
+            for k in 0..n.b {
+                let i: u32 = if back { n.a + n.b - 1 - k } else { n.a + k }
+                let kid: u32 = t.kids[i.to_u64()]
+                let m: Node = t.nodes[kid.to_u64()]
+                if !back && m.kind == .Char && is_plain(g, m.a) {
+                    push_units(mut run, m.a)
+                    continue
+                }
+                gen_text(mut r, run, back)
+                run.clear()
+                gen(mut r, mut g, t, kid, back)
+            }
+            gen_text(mut r, run, back)
+        },
+        .Alt => {
+            let ends: Vec<u32> = []
+            for k in 0..n.b {
+                let kid: u32 = t.kids[(n.a + k).to_u64()]
+                if k + 1 == n.b {
+                    gen(mut r, mut g, t, kid, back)
+                    break
+                }
+                let split: u32 = emit(mut r, Inst { op: .Split, c: EOF })
+                remember(mut r, g, split)
+                gen(mut r, mut g, t, kid, back)
+                ends.push(emit(mut r, Inst { op: .Jump }))
+                r.code[split.to_u64()].a = split + 1
+                r.code[split.to_u64()].b = here(r)
+            }
+            for e in ends { r.code[e.to_u64()].a = here(r) }
+        },
+        .Group => {
+            let _ = emit(mut r, Inst { op: .Save, a: n.a * 2 + (if back { 1 } else { 0 }) })
+            gen(mut r, mut g, t, n.b, back)
+            let _ = emit(mut r, Inst { op: .Save, a: n.a * 2 + (if back { 0 } else { 1 }) })
+        },
+        .BackRef => {
+            let _ = emit(mut r, Inst { op: .BackRef, a: n.a, flags: n.flags | (if back { F_BEHIND } else { 0 }) })
+        },
+        .NameRef => {
+            let a: u32 = r.refs.len().to_u32()
+            for x in t.named_groups {
+                if x.name == t.names[n.a.to_u64()] { r.refs.push(x.group) }
+            }
+            let _ = emit(mut r, Inst { op: .NameRef, a, b: r.refs.len().to_u32() - a, flags: n.flags | (if back { F_BEHIND } else { 0 }) })
+        },
+        .Look => {
+            let not: bool = (n.flags & F_NOT) != 0
+            let height: u32 = new_reg(mut r)
+            let place: u32 = if not { 0 } else { new_reg(mut r) }
+            let at: u32 = emit(mut r, Inst { op: if not { .Not } else { .Look }, a: height, b: place })
+            // Reaching a place inside twice says nothing: the first time may have been a success.
+            let memo: bool = std.mem.replace(mut g.memo, false)
+            gen(mut r, mut g, t, n.a, (n.flags & F_BEHIND) != 0)
+            g.memo = memo
+            let _ = emit(mut r, Inst { op: if not { .NotEnd } else { .LookEnd }, a: height, b: place })
+            r.code[at.to_u64()].c = here(r)
+        },
+        .Repeat => gen_repeat(mut r, mut g, t, n, back),
+        .Bol => { let _ = emit(mut r, Inst { op: if (n.flags & F_ON) != 0 { .BolLine } else { .Bol } }) },
+        .Eol => { let _ = emit(mut r, Inst { op: if (n.flags & F_ON) != 0 { .EolLine } else { .Eol } }) },
+        .EolFinal => { let _ = emit(mut r, Inst { op: .EolFinal }) },
+        .Word => { let _ = emit(mut r, Inst { op: .Word, flags: n.flags }) },
+        .NotWord => { let _ = emit(mut r, Inst { op: .NotWord, flags: n.flags }) },
+    }
+}
+
+priv fn gen_one(mut r: Regex, g: Gen, t: Tree, n: Node, back: bool) {
+    let k: OneClass = one_class(mut r, g, t, n)
+    let op: Op = if k.points { if back { .PointBack } else { .Point } } else if back { .SetBack } else { .Set }
+    let _ = emit(mut r, Inst { op, a: k.class })
+}
+
+@overflow(wrap)
+priv fn gen_text(mut r: Regex, units: [u16], back: bool) {
+    if units.is_empty() { return }
+    if back {
+        let i: u64 = units.len()
+        while i > 0 {
+            i -= 1
+            let _ = emit(mut r, Inst { op: .CharBack, a: units[i].to_u32() })
+        }
+        return
+    }
+    if units.len() == 1 {
+        let _ = emit(mut r, Inst { op: .Char, a: units[0].to_u32() })
+        return
+    }
+    let a: u32 = r.text.len().to_u32()
+    for u in units { r.text.push(u) }
+    let _ = emit(mut r, Inst { op: .Text, a, b: units.len().to_u32() })
+}
+
+@overflow(wrap)
+priv fn gen_repeat(mut r: Regex, mut g: Gen, t: Tree, n: Node, back: bool) {
+    let least: u32 = n.b
+    let most: u32 = n.c
+    if most == 0 { return }
+    if least == 1 && most == 1 { return gen(mut r, mut g, t, n.a, back) }
+    let lazy: bool = (n.flags & F_LAZY) != 0
+    if !back {
+        let k: OneClass = one_class(mut r, g, t, t.nodes[n.a.to_u64()])
+        // Lazy loops over code points only know how to go on without counting.
+        if k.ok && (!lazy || !k.points || (most == INF && least <= 1)) {
+            r.loops.push(Loop { least, most, class: k.class, points: k.points, lazy })
+            let at: u32 = emit(mut r, Inst { op: if lazy { .RunLazy } else { .Run }, a: (r.loops.len() - 1).to_u32() })
+            return remember(mut r, g, at)
+        }
+    }
+    let empty: bool = g.empty[n.a.to_u64()]
+    let groups: bool = n.e > n.d
+    let place: u32 = if empty { new_reg(mut r) } else { 0 }
+    if least == 0 && most == 1 {
+        let split: u32 = emit(mut r, Inst { op: .Split, c: EOF })
+        remember(mut r, g, split)
+        gen_body(mut r, mut g, t, n, back, empty, place, false)
+        if empty { let _ = emit(mut r, Inst { op: .Moved, a: place }) }
+        return aim(mut r, split, split + 1, here(r), lazy)
+    }
+    if most == INF && least == 0 {
+        let split: u32 = emit(mut r, Inst { op: .Split, c: EOF })
+        remember(mut r, g, split)
+        gen_body(mut r, mut g, t, n, back, empty, place, groups)
+        if empty { let _ = emit(mut r, Inst { op: .Moved, a: place }) }
+        let _ = emit(mut r, Inst { op: .Jump, a: split })
+        return aim(mut r, split, split + 1, here(r), lazy)
+    }
+    if most == INF && least == 1 && !empty {
+        let top: u32 = here(r)
+        gen_body(mut r, mut g, t, n, back, false, 0, groups)
+        let split: u32 = emit(mut r, Inst { op: .Split, c: EOF })
+        remember(mut r, g, split)
+        return aim(mut r, split, top, here(r), lazy)
+    }
+    let reg: u32 = new_reg(mut r)
+    let id: u32 = r.loops.len().to_u32()
+    r.loops.push(Loop { least, most, reg, lazy })
+    let _ = emit(mut r, Inst { op: .Zero, a: reg })
+    let head: u32 = emit(mut r, Inst { op: .Count, a: id })
+    // The counter stops one past the least when there is no most.
+    let dim: u32 = if most == INF { least + 2 } else { most + 1 }
+    g.live.push(Live { reg, dim })
+    remember(mut r, g, head)
+    let _ = emit(mut r, Inst { op: .Enter, a: id })
+    gen_body(mut r, mut g, t, n, back, empty, place, groups)
+    g.live.truncate(g.live.len() - 1)
+    if empty { let _ = emit(mut r, Inst { op: .MovedCount, a: place, b: reg, c: least }) }
+    let _ = emit(mut r, Inst { op: .Jump, a: head })
+    r.loops[id.to_u64()].exit = here(r)
+}
+
+/// One turn of a loop: note the position if the turn must move, forget its captures, match.
+@overflow(wrap)
+priv fn gen_body(mut r: Regex, mut g: Gen, t: Tree, n: Node, back: bool, empty: bool, place: u32, groups: bool) {
+    if empty {
+        let _ = emit(mut r, Inst { op: .Save, a: place })
+        g.live.push(Live { reg: place, dim: 0 })
+    }
+    if groups { let _ = emit(mut r, Inst { op: .Clear, a: n.d * 2, b: n.e * 2 }) }
+    gen(mut r, mut g, t, n.a, back)
+    if empty { g.live.truncate(g.live.len() - 1) }
+}
+
+priv fn aim(mut r: Regex, split: u32, body: u32, exit: u32, lazy: bool) {
+    r.code[split.to_u64()].a = if lazy { exit } else { body }
+    r.code[split.to_u64()].b = if lazy { body } else { exit }
+}
+
+/// Gives instruction `at` room to remember where it has been.
+@overflow(wrap)
+priv fn remember(mut r: Regex, g: Gen, at: u32) {
+    if !g.memo || r.slots > MAX_SEEN { return }
+    // Deeply nested nullable loops can otherwise need depth * code size metadata.
+    if r.live.len() + g.live.len() > 2_000_000 {
+        r.slots = MAX_SEEN + 1
+        return
+    }
+    let from: u32 = r.live.len().to_u32()
+    let checks: u32 = 0
+    let size: u64 = 1
+    for l in g.live {
+        r.live.push(l)
+        if l.dim == 0 { checks += 1 } else { size = size * l.dim.to_u64() }
+        if size > 1 << 32 { size = 1 << 32 }
+    }
+    r.spots.push(Spot { base: r.slots, from, to: r.live.len().to_u32(), checks })
+    r.slots += size * (checks + 1).to_u64()
+    r.memo[at.to_u64()] = r.spots.len().to_u32()
+}
+
+/// `strs` is sorted and holds no string twice. With `back`, the tree reads them from the end.
+@overflow(wrap)
+priv fn build_trie(strs: Vec<Vec<u32>>, back: bool) -> Trie {
+    let t: Trie = Trie { nodes: [], chars: [], to: [] }
+    let all: Vec<Vec<u32>> = strs.clone()
+    if back {
+        for s in mut all { s.reverse() }
+        sort_strings(mut all)
+    }
+    // A queue of (node, first string, last string, depth); `nodes` grows in the same order.
+    let from: Vec<u64> = [0]
+    let to: Vec<u64> = [all.len()]
+    let deep: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < from.len() {
+        let lo: u64 = from[i]
+        let hi: u64 = to[i]
+        let d: u64 = deep[i]
+        let end: bool = lo < hi && all[lo].len() == d
+        if end { lo += 1 }
+        let first: u32 = t.chars.len().to_u32()
+        while lo < hi {
+            let c: u32 = all[lo][d]
+            let k: u64 = lo
+            while k < hi && all[k][d] == c { k += 1 }
+            t.chars.push(c)
+            t.to.push(from.len().to_u32())
+            from.push(lo)
+            to.push(k)
+            deep.push(d + 1)
+            lo = k
+        }
+        t.nodes.push(TrieNode { from: first, to: t.chars.len().to_u32(), end })
+        i += 1
+    }
+    t
+}
+
+// -- What a match can start with ---------------------------------------------------------------
+
+/// The code units that can come next where matching goes on and succeeds. `other` stands for every
+/// unit past 255, `end` for the end of the input.
+@derive(Copy)
+priv struct First { bits: [u64; 4], other: bool, end: bool, left: u32 }
+
+priv fn first_new(work: u32) -> First { First { bits: [0, 0, 0, 0], other: false, end: false, left: work } }
+
+@overflow(wrap)
+priv fn first_unit(mut f: First, c: u32) {
+    if c < 256 { f.bits[(c >> 6).to_u64()] = f.bits[(c >> 6).to_u64()] | (1u64 << (c & 63)) } else { f.other = true }
+}
+
+priv fn first_all(mut f: First) {
+    f.bits = [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX]
+    f.other = true
+    f.end = true
+}
+
+@overflow(wrap)
+priv fn first_class(mut f: First, r: Regex, class: u32) {
+    let at: u64 = class.to_u64() * 4
+    for i in 0..4u64 { f.bits[i] = f.bits[i] | r.bits[at + i] }
+    if r.wide[class.to_u64()].kind != 0 { f.other = true }
+}
+
+/// Adds what can come next from instruction `from`. Too much work ends in "anything".
+@overflow(wrap)
+priv fn first_from(mut f: First, r: Regex, from: u32) {
+    let todo: Vec<u32> = [from]
+    let seen: Vec<u32> = []
+    let k: u64 = 0
+    while k < todo.len() {
+        let pc: u32 = todo[k]
+        k += 1
+        if f.left == 0 { return first_all(mut f) }
+        f.left -= 1
+        if seen.contains(pc) { continue }
+        seen.push(pc)
+        let i: Inst = r.code[pc.to_u64()]
+        match i.op {
+            .Char => first_unit(mut f, i.a),
+            .Pair => {
+                first_unit(mut f, i.a)
+                first_unit(mut f, i.b)
+            },
+            .Set | .Point => first_class(mut f, r, i.a),
+            .Text => first_unit(mut f, r.text[i.a.to_u64()].to_u32()),
+            .Save | .Clear | .Moved | .MovedCount | .Zero | .Enter | .Bol | .BolLine | .Word | .NotWord => { todo.push(pc + 1) },
+            .Jump => { todo.push(i.a) },
+            .Split => {
+                todo.push(i.a)
+                todo.push(i.b)
+            },
+            .Count => {
+                todo.push(pc + 1)
+                todo.push(r.loops[i.a.to_u64()].exit)
+            },
+            .Run | .RunLazy => {
+                let l: Loop = r.loops[i.a.to_u64()]
+                first_class(mut f, r, l.class)
+                if l.least == 0 { todo.push(pc + 1) }
+            },
+            .Eol => { f.end = true },
+            .EolLine | .EolFinal => {
+                first_unit(mut f, 10)
+                first_unit(mut f, 13)
+                f.other = true
+                f.end = true
+            },
+            .Look | .Not => { todo.push(i.c) },
+            _ => { return first_all(mut f) },
+        }
+    }
+}
+
+/// Fills in what depends on the finished code: the loops that need no backtracking, the splits one
+/// character settles, and how to search.
+@overflow(wrap)
+priv fn plan(mut r: Regex, t: Tree, root: u32) {
+    let behind: Vec<bool> = inside_behind(r)
+    for pc in 0..r.code.len() {
+        let i: Inst = r.code[pc]
+        if i.op == .Run || i.op == .RunLazy {
+            plan_run(mut r, pc.to_u32(), i)
+        } else if i.op == .Split && !behind[pc] && r.tables.len() < 258 * 256 {
+            let a: First = first_new(64)
+            let b: First = first_new(64)
+            first_from(mut a, r, i.a)
+            first_from(mut b, r, i.b)
+            plan_split(mut r, pc, a, b)
+        }
+    }
+    plan_seek(mut r)
+    if anchored(t)[root.to_u64()] { r.seek = .Start }
+    let best: u32 = 0
+    if r.code.any({ i => i.op == .Run || i.op == .RunLazy || i.op == .Split || i.op == .Count }) {
+        plan_need(mut r, t, root, mut best, 0)
+    }
+    if t.backrefs || r.slots > MAX_SEEN { r.slots = 0 }
+}
+
+/// By instruction: whether it is in a lookbehind, where text is read backwards.
+@overflow(wrap)
+priv fn inside_behind(r: Regex) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(r.code.len())
+    let until: u32 = 0
+    for pc in 0..r.code.len() {
+        // Only the assertions know, so ask what they contain: a backward step anywhere makes the
+        // whole assertion count, which only costs speed.
+        let i: Inst = r.code[pc]
+        if pc.to_u32() >= until && (i.op == .Look || i.op == .Not) {
+            let back: bool = false
+            for k in pc..i.c.to_u64() {
+                let j: Inst = r.code[k]
+                back = back || j.op == .CharBack || j.op == .SetBack || j.op == .PointBack || (j.flags & F_BEHIND) != 0
+            }
+            if back { until = i.c }
+        }
+        out.push(pc.to_u32() < until)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn plan_run(mut r: Regex, pc: u32, i: Inst) {
+    let id: u64 = i.a.to_u64()
+    let l: Loop = r.loops[id]
+    let after: First = first_new(256)
+    first_from(mut after, r, pc + 1)
+    let at: u64 = l.class.to_u64() * 4
+    let meets: bool = after.other && r.wide[l.class.to_u64()].kind != 0
+    for k in 0..4u64 { meets = meets || (after.bits[k] & r.bits[at + k]) != 0 }
+    let next: Inst = r.code[pc.to_u64() + 1]
+    let unit: u32 = if next.op == .Char { next.a } else if next.op == .Text { r.text[next.a.to_u64()].to_u32() } else { EOF }
+    r.loops[id].whole = !meets || (!l.lazy && next.op == .Match)
+    if !meets {
+        // The first place a lazy loop could stop is also the last.
+        r.code[pc.to_u64()].op = .Run
+        r.loops[id].lazy = false
+        return
+    }
+    if unit == EOF || (l.lazy && l.points) { return }
+    r.loops[id].next = unit
+    if !l.lazy { return }
+    let bits: [u64; 4] = [r.bits[at], r.bits[at + 1], r.bits[at + 2], r.bits[at + 3]]
+    let wide: Wide = r.wide[l.class.to_u64()]
+    if unit < 256 {
+        bits[(unit >> 6).to_u64()] = bits[(unit >> 6).to_u64()] & ~(1u64 << (unit & 63))
+    } else {
+        let from: u64 = wide.from.to_u64()
+        let some: Vec<u32> = r.ranges.view_of()[from..wide.to.to_u64()].to_vec()
+        let one: [u32; 2] = [unit, unit + 1]
+        let less: Vec<u32> = set_op(some, one, SetOp.Minus)
+        let start: u32 = r.ranges.len().to_u32()
+        for x in less { r.ranges.push(x) }
+        let to: u32 = r.ranges.len().to_u32()
+        wide = Wide { kind: if to == start { 0 } else { 2 }, from: start, to }
+    }
+    r.loops[id].skip = push_class(mut r, bits, wide)
+}
+
+@overflow(wrap)
+priv fn plan_split(mut r: Regex, pc: u64, a: First, b: First) {
+    let useful: bool = a.end != b.end || !a.end || a.other != b.other || !a.other
+    for k in 0..4u64 { useful = useful || a.bits[k] != std.u64.MAX || b.bits[k] != std.u64.MAX }
+    if !useful { return }
+    r.code[pc].c = r.tables.len().to_u32()
+    for c in 0..256u64 {
+        let x: u64 = (a.bits[c >> 6] >> (c & 63)) & 1
+        let y: u64 = (b.bits[c >> 6] >> (c & 63)) & 1
+        r.tables.push((x + y * 2).to_u8())
+    }
+    r.tables.push((if a.other { 1u8 } else { 0 }) + (if b.other { 2u8 } else { 0 }))
+    r.tables.push((if a.end { 1u8 } else { 0 }) + (if b.end { 2u8 } else { 0 }))
+}
+
+@overflow(wrap)
+priv fn plan_seek(mut r: Regex) {
+    // The start of the code runs straight until the first choice.
+    let from: u32 = r.text.len().to_u32()
+    let units: Vec<u16> = []
+    let pc: u64 = 0
+    loop {
+        let i: Inst = r.code[pc]
+        pc += 1
+        if i.op == .Save { continue }
+        if i.op == .Char {
+            units.push(i.a.to_u16())
+            continue
+        }
+        if i.op == .Text {
+            for k in 0..i.b { units.push(r.text[(i.a + k).to_u64()]) }
+            continue
+        }
+        if units.is_empty() && (i.op == .Run || i.op == .RunLazy) && r.loops[i.a.to_u64()].most == INF && r.slots > 0 { r.lead = i.a + 1 }
+        break
+    }
+    // Limit the work per candidate when the prefix is very repetitive.
+    if units.len() > 64 { units.truncate(64) }
+    if units.len() > 1 {
+        for u in units { r.text.push(u) }
+        r.seek = .Text
+        r.seek_from = from
+        r.seek_len = units.len().to_u32()
+        r.seek_end = false
+        return
+    }
+    if units.len() == 1 {
+        r.seek = .Unit
+        r.seek_from = units[0].to_u32()
+        r.seek_end = false
+        return
+    }
+    let f: First = first_new(2000)
+    first_from(mut f, r, 0)
+    r.seek_end = f.end
+    let all: bool = f.other
+    let count: u64 = 0
+    for k in 0..4u64 {
+        all = all && f.bits[k] == std.u64.MAX
+        count += f.bits[k].popcount()
+    }
+    if all || (count > 200 && f.other) { return }
+    let bits: [u64; 4] = [~f.bits[0], ~f.bits[1], ~f.bits[2], ~f.bits[3]]
+    let at: u32 = r.ranges.len().to_u32()
+    r.ranges.push(256)
+    r.ranges.push(END)
+    r.seek_class = push_class(mut r, bits, if f.other { Wide { kind: 0, from: at, to: at } } else { Wide { kind: 1, from: at, to: at + 2 } })
+    r.seek = .Class
+}
+
+/// Picks the character least likely to be in text among those every match has.
+priv fn plan_need(mut r: Regex, t: Tree, id: u32, mut best: u32, depth: u32) {
+    if depth > 8 { return }
+    let n: Node = t.nodes[id.to_u64()]
+    match n.kind {
+        .Char => {
+            if n.a >= 0x10000 || (r.flags.unicode || r.flags.unicode_sets) && n.a >= 0xD800 && n.a < 0xE000 { return }
+            let c: u32 = n.a
+            let score: u32 = if c == ' ' || c == 'e' || c == 't' || c == 'a' { 1 } else if c >= 'a' && c <= 'z' { 2 } else if is_letter(c) || is_digit(c) { 3 } else if c < 128 { 4 } else { 5 }
+            if score > best {
+                best = score
+                r.need = c
+            }
+        },
+        .Seq => {
+            if n.b > 64 { return }
+            for i in n.a..n.a + n.b { plan_need(mut r, t, t.kids[i.to_u64()], mut best, depth + 1) }
+        },
+        .Group => plan_need(mut r, t, n.b, mut best, depth + 1),
+        .Repeat => { if n.b > 0 { plan_need(mut r, t, n.a, mut best, depth + 1) } },
+        _ => {},
+    }
+}

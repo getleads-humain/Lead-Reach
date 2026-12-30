@@ -1,0 +1,48 @@
+namespace app
+
+/// FedCM test UI. Only same-origin loopback providers are accepted. An
+/// account selection never submits on its own: wait for explicit consent.
+priv fn identity_command(mut c: Cdp, mut p: web.Page, op: str, v: std.json.Value) -> str fails { DriverError } {
+    if !p.host.tools.local_identity { fail wd_error("unsupported operation","No local identity provider") }
+    if op == "POST fedcm/setdelayenabled" {
+        c.driver.identity_delay = j_at(v,"enabled").as_bool() ?? fail invalid_arg("Expected enabled boolean")
+        return "null"
+    }
+    if op == "POST fedcm/resetcooldown" { p.host.identity_reset(); return "null" }
+    if !(op is "GET fedcm/gettitle" | "GET fedcm/getdialogtype" | "GET fedcm/accountlist" | "POST fedcm/canceldialog" | "POST fedcm/selectaccount" | "POST fedcm/clickdialogbutton") {
+        fail wd_error("unknown command",op)
+    }
+    let request = p.host.identity_dialog(c.driver.identity_delay) ?? fail wd_error("no such alert","No identity dialog")
+    if op == "GET fedcm/gettitle" {
+        let title = "Sign in to ${request.host} with ${request.host}"
+        return "{\"title\":${q(title)},\"subtitle\":null}"
+    }
+    if op == "GET fedcm/getdialogtype" { return q(if request.selected.is_none() { "AccountChooser" } else { "ConfirmIdpLogin" }) }
+    if op == "GET fedcm/accountlist" {
+        let out: Vec<str> = []
+        for account in request.accounts {
+            let state = if account.returning { "SignIn" } else { "SignUp" }
+            out.push("{\"accountId\":${q(account.id)},\"email\":${q(account.email)},\"name\":${q(account.name)},\"givenName\":${q(account.given)},\"pictureUrl\":${q(account.picture)},\"idpConfigUrl\":${q(request.config)},\"loginState\":\"$state\"}")
+        }
+        return "[${std.text.join(out,",")}]"
+    }
+    let index: u64 = 0
+    if op == "POST fedcm/selectaccount" {
+        index = j_at(v,"accountIndex").as_u64() ?? fail invalid_arg("Expected accountIndex")
+        if index >= request.accounts.len() { fail invalid_arg("Unknown account index") }
+    }
+    let confirm = op == "POST fedcm/clickdialogbutton"
+    if confirm {
+        if wd_string(v,"dialogButton")? != "ConfirmIdpLoginContinue" { fail invalid_arg("Unsupported dialog button") }
+        index = request.selected ?? fail invalid_arg("Select an account first")
+    }
+    let h = p.open_heap(p.top) ?? fail no_window()
+    if op == "POST fedcm/canceldialog" { web.identity_cancel(mut p.runtimes[h.ix]) }
+    else {
+        web.identity_choose(mut p.runtimes[h.ix],index,confirm) catch {
+            js.Throw { .. } => { p.close_heap(h); fail invalid_arg("No account available") }
+        }
+    }
+    p.close_heap(h)
+    "null"
+}

@@ -1,0 +1,57 @@
+namespace web
+
+/// Geometry has no enumerable JS coordinates to copy. Serialize its
+/// internal slots, including the is2D flag of a matrix. Quad corners are
+/// graph references, not just numbers: cloning [q,q.p1] preserves identity.
+priv enum WireGeometry {
+    Point(DOMPointReadOnly)
+    Rect(DOMRectReadOnly)
+    Matrix(DOMMatrixReadOnly)
+    Quad([u32;4])
+}
+
+priv fn geometry_class(cls: u16) -> bool {
+    cls is CLS_DOM_RECT | CLS_DOM_RECT_READ_ONLY | CLS_DOM_POINT | CLS_DOM_POINT_READ_ONLY | CLS_DOM_MATRIX | CLS_DOM_MATRIX_READ_ONLY | CLS_DOM_QUAD
+}
+
+priv fn encode_geometry(mut rt: js.Runtime, r: Ref, mut graph: WireGraph, depth: u32) -> u32 fails { js.Throw } {
+    let item: WireGeometry = match r.cls {
+        CLS_DOM_RECT | CLS_DOM_RECT_READ_ONLY => .Rect(rt.host.slots.dom_rect_read_only.at[r.ix].clone())
+        CLS_DOM_POINT | CLS_DOM_POINT_READ_ONLY => .Point(rt.host.slots.dom_point_read_only.at[r.ix].clone())
+        CLS_DOM_MATRIX | CLS_DOM_MATRIX_READ_ONLY => .Matrix(rt.host.slots.dom_matrix_read_only.at[r.ix])
+        CLS_DOM_QUAD => {
+            let ids: [u32;4] = [0;4]
+            for i in 0..4 {
+                let p = rt.host.slots.dom_quad.at[r.ix].p[i]
+                ids[i] = wire_encode(mut rt,mut graph,p,depth+1)?
+            }
+            .Quad(ids)
+        }
+        _ => fail clone_error(mut rt)
+    }
+    let index = graph.geometry.len().to_u32()
+    graph.geometry.push(move item)
+    graph.bytes += 144
+    index
+}
+
+priv fn decode_geometry(mut rt: js.Runtime, cls: u16, item: WireGeometry) -> js.Value {
+    match item {
+        .Point(p) => {
+            let h = rt.host.slots.dom_point_read_only.add(p.clone(),cls)
+            wrap_dom_point_read_only(mut rt,h)
+        }
+        .Rect(r) => {
+            let h = rt.host.slots.dom_rect_read_only.add(r.clone(),cls)
+            wrap_dom_rect_read_only(mut rt,h)
+        }
+        .Matrix(m) => {
+            let h = rt.host.slots.dom_matrix_read_only.add(m,cls)
+            wrap_dom_matrix_read_only(mut rt,h)
+        }
+        .Quad(_) => {
+            let h = add_dom_quad(mut rt,DOMQuad {})
+            wrap_dom_quad(mut rt,h)
+        }
+    }
+}

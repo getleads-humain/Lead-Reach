@@ -1,0 +1,10 @@
+namespace web
+
+test "IDL: script subclasses of platform constructors retain their state and prototype" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let v = script(mut rt, "class G extends Gauge { constructor() {super(3)} plus(){return this.add(4)} } var g = new G(); g.plus()")?
+    assert v == js.Value.int(9)
+    assert script(mut rt, "g instanceof G && g instanceof Gauge")? == js.TRUE
+}

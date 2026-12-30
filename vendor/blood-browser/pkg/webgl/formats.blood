@@ -1,0 +1,120 @@
+/// How the texels of an internal format are kept, and how client data is read into them.
+namespace webgl
+
+@derive(Copy)
+priv struct Format {
+    /// 0 bytes, 1 floats, 2 floats that are halves, 3 depth, 4 integers (their bits, in `fp`).
+    store: u8 = 0
+    /// Channels it has. The others read as 0, alpha as 1.
+    channels: u32 = 4
+    srgb: bool = false
+    /// The family of what a sampler reads.
+    kind: u32 = FLOAT
+    depth: u32 = 0
+    stencil: bool = false
+}
+priv fn format_of(internal: u32, kind: u32) -> Option<Format> {
+    let ints = Format { store:4,kind:INT }
+    let uints = Format { store:4,kind:UINT }
+    .Some(match internal {
+        // Unsized: the type of the data says.
+        6408 | 6407 | 6409 | 6410 | 6406 | 6403 | 33319 | 35904 | 35906 | 32993 => {
+            let store: u8 = if kind == 5126 { 1 } else if kind == 5131 || kind == 36193 { 2 } else { 0 }
+            Format { store,channels:match internal { 6407 | 35904 => 3, 6403 => 1, 33319 => 2, _ => 4 },srgb:internal == 35904 || internal == 35906 }
+        }
+        32856 | 32854 | 32855 | 32857 | 36759 => Format {}
+        32849 | 36194 | 36758 => Format { channels:3 }
+        33321 | 36756 => Format { channels:1 }
+        33323 | 36757 => Format { channels:2 }
+        35907 => Format { srgb:true }
+        35905 => Format { channels:3,srgb:true }
+        34836 => Format { store:1 }
+        34837 => Format { store:1,channels:3 }
+        33326 => Format { store:1,channels:1 }
+        33328 => Format { store:1,channels:2 }
+        34842 => Format { store:2 }
+        34843 | 35898 | 35901 => Format { store:2,channels:3 }
+        33325 => Format { store:2,channels:1 }
+        33327 => Format { store:2,channels:2 }
+        33189 => Format { store:3,channels:1,depth:16 }
+        33190 => Format { store:3,channels:1,depth:24 }
+        36012 => Format { store:3,channels:1,depth:32 }
+        35056 => Format { store:3,channels:1,depth:24,stencil:true }
+        36013 => Format { store:3,channels:1,depth:32,stencil:true }
+        6402 => Format { store:3,channels:1,depth:if kind == 5123 { 16 } else { 24 } }
+        34041 => Format { store:3,channels:1,depth:24,stencil:true }
+        33329 | 33331 | 33333 => Format { channels:1,..ints }
+        33330 | 33332 | 33334 => Format { channels:1,..uints }
+        33335 | 33337 | 33339 => Format { channels:2,..ints }
+        33336 | 33338 | 33340 => Format { channels:2,..uints }
+        36239 | 36233 | 36227 => Format { channels:3,..ints }
+        36221 | 36215 | 36209 => Format { channels:3,..uints }
+        36238 | 36232 | 36226 => ints
+        36220 | 36214 | 36208 | 36975 => uints
+        _ => return .None
+    })
+}
+priv fn channels(fmt: u32) -> u32 {
+    match fmt {
+        6406 | 6409 | 6403 | 6402 | 36244 | 34041 => 1
+        6410 | 33319 | 33320 => 2
+        6407 | 36248 | 35904 => 3
+        6408 | 36249 | 35906 => 4
+        _ => 0
+    }
+}
+/// Types that pack a whole texel, and its bytes.
+priv fn packed(kind: u32) -> u32 {
+    match kind {
+        33635 | 32819 | 32820 => 2
+        33640 | 35899 | 35902 | 34042 => 4
+        36269 => 8
+        _ => 0
+    }
+}
+priv fn small_float(v: u32, mantissa: u32) -> f32 {
+    let e = v>>mantissa
+    let m = (v&((1<<mantissa)-1)).to_f32()/(1u32<<mantissa).to_f32()
+    if e == 0 { return m*0.00006103515625 }
+    if e == 31 { return std.f32.from_bits(if m == 0.0 { 0x7f800000 } else { 0x7fc00000 }) }
+    (1.0+m)*(e.to_f32()-15.0).exp2()
+}
+/// One texel of client data. Integers come as their bits.
+priv fn decode_color(src: [u8], at: u64, fmt: u32, kind: u32, count: u32, size: u32) -> [f32;4] {
+    let v = bits(src,at,std.num.min(4u32,if packed(kind) != 0 { packed(kind) } else { size }))
+    match kind {
+        33635 => return [(v>>11).to_f32()/31.0,((v>>5)&63).to_f32()/63.0,(v&31).to_f32()/31.0,1.0]
+        32819 => return [(v>>12).to_f32()/15.0,((v>>8)&15).to_f32()/15.0,((v>>4)&15).to_f32()/15.0,(v&15).to_f32()/15.0]
+        32820 => return [(v>>11).to_f32()/31.0,((v>>6)&31).to_f32()/31.0,((v>>1)&31).to_f32()/31.0,(v&1).to_f32()]
+        33640 => {
+            if fmt == 36249 { return [as_bits(v&1023),as_bits((v>>10)&1023),as_bits((v>>20)&1023),as_bits(v>>30)] }
+            return [(v&1023).to_f32()/1023.0,((v>>10)&1023).to_f32()/1023.0,((v>>20)&1023).to_f32()/1023.0,(v>>30).to_f32()/3.0]
+        }
+        35899 => return [small_float(v&2047,6),small_float((v>>11)&2047,6),small_float(v>>22,5),1.0]
+        35902 => {
+            let scale = ((v>>27).to_f32()-24.0).exp2()
+            return [(v&511).to_f32()*scale,((v>>9)&511).to_f32()*scale,((v>>18)&511).to_f32()*scale,1.0]
+        }
+        34042 => return [(v>>8).to_f32()/16777215.0,as_bits(v&255),0.0,1.0]
+        36269 => return [as_bits(v),as_bits(src[at+4].to_u32()),0.0,1.0]
+        _ => {}
+    }
+    let int = fmt is 36244 | 33320 | 36248 | 36249
+    let c: [f32;4] = [0.0,0.0,0.0,if int { as_bits(1) } else { 1.0 }]
+    for j in 0u32..count {
+        let x = bits(src,at+(size*j).to_u64(),size)
+        c[j] = if int { as_bits(match kind { 5120 => x.to_i8().to_i32().to_u32(), 5122 => x.to_i16().to_i32().to_u32(), _ => x }) } else { unpack(kind,x,true) }
+    }
+    if fmt == 6406 { return [0.0,0.0,0.0,c[0]] }
+    if fmt == 6409 || fmt == 6410 { return [c[0],c[0],c[0],if fmt == 6410 { c[1] } else { 1.0 }] }
+    c
+}
+priv fn half(x: f32) -> f32 { x.to_f16().to_f32() }
+/// Depth as a buffer of so many bits keeps it.
+priv fn depth_kept(z: f32, bits: u32) -> f32 {
+    match bits {
+        16 => (clamp(z)*65535.0).round()/65535.0
+        24 => ((clamp(z).to_f64()*16777215.0).round()/16777215.0).to_f32()
+        _ => z
+    }
+}

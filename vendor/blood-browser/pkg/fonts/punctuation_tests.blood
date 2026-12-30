@@ -1,0 +1,18 @@
+namespace fonts
+
+test "contextual punctuation trims one side per pair, never both" {
+    let b = new_buf()
+    let text:[u8] = "字。」「（字・「…！「"
+    read_chars(text,0,text.len(),mut b)
+    punctuation_masks(mut b,8,0)
+    let marked:Vec<u32> = []
+    for i in 0..b.items.len() { if (b.items[i].mask & 8) != 0 { marked.push(i.to_u32()) } }
+    assert marked == [1,3,4,7]
+}
+
+test "localized full stops and colons need the right punctuation class" {
+    assert punctuation(0x3002,lang_tag("zh-TW")) == .Center
+    assert punctuation(0x3002,lang_tag("ja")) == .Close
+    assert punctuation(0xFF1A,lang_tag("zh-CN")) == .Close
+    assert punctuation(0xFF1A,lang_tag("ja")) == .Center
+}

@@ -1,0 +1,212 @@
+name: Publish
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+# Serialize version selection through the last registry update. Never cancel a publication.
+concurrency:
+  group: publish-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  statuses: read
+
+jobs:
+  gate:
+    if: github.repository == 'context-dot-dev/blood-browser' && github.ref == 'refs/heads/main'
+    runs-on: jog-4vcpu
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.gate.outputs.publish }}
+    steps:
+      - name: Publish only commits without a completed publication
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          status=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/status" --jq '.statuses[] | select(.context == "blood-browser/publish-complete" and .state == "success") | .state')
+          if [[ "$status" == success ]]; then
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  ci:
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
+    # The called workflow also defines a read-only PR access check.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/ci.yml
+
+  plan:
+    if: needs.gate.outputs.publish == 'true'
+    needs: [gate, ci]
+    runs-on: jog-4vcpu
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      resume: ${{ steps.plan.outputs.resume }}
+      previous: ${{ steps.plan.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh release view --json tagName --jq .tagName)
+          node packaging/version.mjs plan "$latest" >> "$GITHUB_OUTPUT"
+          echo "previous=$latest" >> "$GITHUB_OUTPUT"
+
+  archive:
+    needs: plan
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      resume: ${{ needs.plan.outputs.resume == 'true' }}
+
+  pack:
+    needs: [plan, archive]
+    runs-on: jog-4vcpu
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Pack and test the launcher without publishing credentials
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          RESUME: ${{ needs.plan.outputs.resume }}
+        run: |
+          (cd release && sha256sum -c SHA256SUMS)
+          # npm's dry run rejects already published versions. On retries the publisher checks integrity instead.
+          args=()
+          if [[ "$RESUME" = true ]]; then args+=(--no-dry-run); fi
+          node packaging/npm/pack.mjs --out npm --version "$VERSION" --sums release/SHA256SUMS \
+            --linux-x64 release/blood-browser-linux-x64.gz --linux-arm64 release/blood-browser-linux-arm64.gz \
+            --darwin-arm64 release/blood-browser-macos-arm64.gz \
+            --win32-x64 release/blood-browser-windows-x64.exe "${args[@]}"
+          (cd npm && sha256sum -c SHA256SUMS)
+          mkdir smoke && cd smoke
+          npm install --offline --ignore-scripts --no-audit --no-fund \
+            "../npm/context-dot-dev-blood-browser-linux-x64-$VERSION.tgz" "../npm/context-dot-dev-blood-browser-$VERSION.tgz"
+          test "$(npx --offline blood-browser version)" = "blood-browser $VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm
+          path: npm/*.tgz
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: [plan, pack]
+    runs-on: jog-4vcpu
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Publish the tested files for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+        run: |
+          latest=$(gh release view --json tagName --jq .tagName)
+          if [[ "$latest" = "v$VERSION" ]]; then
+            test "$(gh api "repos/$GH_REPO/commits/$latest" --jq .sha)" = "$GITHUB_SHA"
+          else
+            test "$latest" = "$PREVIOUS"
+            gh release create "v$VERSION" --target "$GITHUB_SHA" --title "Blood Browser $VERSION" \
+              --generate-notes --notes-start-tag "$PREVIOUS" release/*
+          fi
+
+  npm:
+    needs: [plan, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm
+          path: npm
+      - name: Publish native packages before the launcher with npm trusted publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          packaging/check-release.sh "$VERSION"
+          node packaging/npm/publish.mjs "$VERSION"
+
+  docker:
+    needs: [plan, release]
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      release: v${{ needs.plan.outputs.version }}
+      publish: true
+
+  mcp:
+    needs: [plan, npm]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/mcp-registry.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+
+  complete:
+    needs: [npm, docker, mcp]
+    if: >-
+      !cancelled() && needs.npm.result == 'success' && needs.docker.result == 'success' &&
+      needs.mcp.result == 'success' && github.repository == 'context-dot-dev/blood-browser' &&
+      github.ref == 'refs/heads/main'
+    runs-on: jog-4vcpu
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - name: Record this fully published commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state=success -f context='blood-browser/publish-complete' \
+            -f description='npm, Docker, and MCP publishing completed'

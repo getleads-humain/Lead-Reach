@@ -1,0 +1,871 @@
+/// Global declarations establish the interface. Functions that `main` reaches are lowered in the caller, carrying
+/// a lane mask through branch and loop bodies. Expressions are in expression.blood, types in types.blood.
+namespace webgl
+
+priv struct Param { name: str, v: Val, read: bool, write: bool }
+priv struct Func { name: str, v: Val, params: Vec<Param>, body: u64, early: bool = false }
+priv struct Local { name: str, v: Val }
+priv struct Record { name:str, fields:Vec<Local> = [], n:u32 = 0 }
+/// A value read through a subscript that isn't constant, and where a write to it has to go.
+@derive(Copy)
+priv struct Indexed { from:Val, temp:Val, index:u32, steps:Steps }
+struct C {
+    indexed: Vec<Indexed> = []
+    records: Vec<Record> = []
+    s: Stage
+    t: Vec<str>
+    lines: Vec<u32> = []
+    es3: bool = false
+    i: u64 = 0
+    locals: Vec<Local> = []
+    /// Names below `globals` are of the file, those from `frame` of the function being lowered.
+    globals: u64 = 0
+    frame: u64 = 0
+    /// Where the innermost scope starts, for redefinitions.
+    scope: u64 = 0
+    funcs: Vec<Func> = []
+    named: Map<str,Vec<u32>> = Map.new()
+    /// Registers that hold a constant, and constants by their bits.
+    known: Vec<bool> = [true,true]
+    pool: Map<u32,u32> = Map.new()
+    depth: u32 = 0
+    steps: i64 = 8000000
+    mask: u32 = 1
+    result: Val = Val { at:0,n:0 }
+    early: bool = false
+    live: u32 = 1
+    loop_mask: u32 = 0
+    body_mask: u32 = 0
+    in_switch: bool = false
+    /// Default precision of float and int.
+    float: u8 = 0
+    int: u8 = 3
+}
+fn C.peek(p: C) -> view str { tok(p.t,p.i) }
+fn C.eat(mut p: C, k: str) -> bool {
+    if p.peek() != k { return false }
+    p.i += 1
+    true
+}
+/// The token at which the grammar ends. It has been read then, so that the error gets its line.
+fn C.unexpected(mut p: C) -> Bad {
+    let at = base.own(p.peek())
+    p.i += 1
+    Bad { why:"syntax error",at:move at }
+}
+fn C.need(mut p: C, k: str) fails { Bad } {
+    if !p.eat(k) { fail p.unexpected() }
+}
+fn C.take(mut p: C) -> str fails { Bad } {
+    if p.i >= p.t.len() { fail p.unexpected() }
+    p.i += 1
+    p.t[p.i-1].clone()
+}
+/// Words that no program may use.
+priv fn reserved(k: str) -> bool {
+    k is "goto" | "union" | "enum" | "typedef" | "template" | "this" | "class" | "sizeof" | "namespace" | "using" | "extern" | "external" | "static"
+        | "inline" | "noinline" | "volatile" | "public" | "interface" | "long" | "short" | "double" | "unsigned" | "superp" | "asm" | "packed"
+        | "coherent" | "restrict" | "readonly" | "writeonly" | "resource" | "noperspective" | "patch" | "sample" | "subroutine" | "common"
+        | "partition" | "active" | "filter" | "input" | "output" | "half" | "fixed" | "cast"
+}
+fn C.name(mut p: C) -> str fails { Bad } {
+    let k = p.peek()
+    if k.is_empty() || !letter(k.byte(0)) || p.kind(k) != 0 { fail p.unexpected() }
+    if p.es3 && reserved(k) { p.i += 1; fail Bad { why:"Illegal use of reserved word",at:base.own(tok(p.t,p.i-1)) } }
+    p.take()?
+}
+fn C.enter(mut p: C) fails { Bad } {
+    p.depth += 1
+    p.steps -= 8
+    if p.depth > 128 || p.steps < 0 { fail Bad { why:"shader complexity limit" } }
+}
+fn C.skip(mut p: C, l: str, r: str) fails { Bad } {
+    let n: u32 = 1
+    while n > 0 {
+        if p.i >= p.t.len() { fail p.unexpected() }
+        if p.peek() == l { n += 1 }
+        if p.peek() == r { n -= 1 }
+        p.i += 1
+    }
+}
+fn C.lookup(mut p: C, name: str) -> Val fails { Bad } {
+    p.steps -= (p.locals.len()-p.frame).to_i64()/4 + p.s.vars.len().to_i64()/4
+    let i = p.locals.len()
+    while i > p.frame {
+        i -= 1
+        if p.locals[i].name == name { return p.locals[i].v }
+    }
+    i = std.num.min(p.globals,p.frame)
+    while i > 0 {
+        i -= 1
+        if p.locals[i].name == name { return p.locals[i].v }
+    }
+    for j in 0..p.s.vars.len() {
+        if p.s.vars[j].name == name {
+            p.s.vars[j].used = true
+            return p.s.vars[j].v
+        }
+    }
+    let limit: u32 = match name {
+        "gl_MaxVertexAttribs" | "gl_MaxTextureImageUnits" | "gl_MaxVertexTextureImageUnits" | "gl_MaxVaryingVectors" => 16
+        "gl_MaxVertexUniformVectors" | "gl_MaxFragmentUniformVectors" => 256
+        "gl_MaxCombinedTextureImageUnits" => 32
+        "gl_MaxVertexOutputVectors" => 16
+        "gl_MaxFragmentInputVectors" => 15
+        "gl_MinProgramTexelOffset" => 0xfffffff8
+        "gl_MaxProgramTexelOffset" => 7
+        "gl_MaxDrawBuffers" => 1
+        _ => 0
+    }
+    if limit != 0 { return p.integer(limit,INT)? }
+    fail Bad { why:"undeclared identifier",at:base.own(name) }
+}
+
+// -- types and declarations -------------------------------------------------------------------------------
+
+/// Qualifiers that change nothing here but the precision. Gives whether `const` was among them, and `flat`.
+@derive(Copy)
+priv struct Quals { constant: bool = false, flat: bool = false, prec: u8 = 0 }
+fn C.qual(mut p: C) -> Quals {
+    let q = Quals {}
+    loop {
+        if p.eat("const") { q.constant = true }
+        else if p.eat("lowp") { q.prec = 1 }
+        else if p.eat("mediump") { q.prec = 2 }
+        else if p.eat("highp") { q.prec = 3 }
+        else if p.eat("flat") { q.flat = true }
+        else if !(p.eat("invariant") || p.eat("smooth") || p.eat("centroid")) { return q }
+    }
+}
+/// `[n]` or `[]`, which has count 0.
+fn C.dims(mut p: C, mut v: Val) fails { Bad } {
+    if !p.eat("[") { return }
+    if v.array { fail Bad { why:"cannot declare arrays of arrays",at:"[]" } }
+    v.array = true
+    v.count = 0
+    if p.eat("]") { return }
+    let n = p.cond()?
+    p.need("]")?
+    if !whole(n.kind) || n.n != 1 || !p.fixed(n) { fail Bad { why:"array size must be a constant integer expression" } }
+    let count = p.s.seed[n.r(0)].to_bits()
+    if count.to_i32() <= 0 { fail Bad { why:if count == 0 { "array size must be greater than zero" } else { "array size must be a positive integer" } } }
+    if count > 4096 { fail Bad { why:"array size too large" } }
+    v.count = count
+}
+/// A type name or a struct, and its array length.
+fn C.type(mut p: C) -> Val fails { Bad } {
+    let q = p.qual()
+    let v = Val { at:0,n:0 }
+    if p.eat("struct") { v = p.structure()? }
+    else {
+        let name = p.take()?
+        if name != "void" {
+            let k = p.kind(name)
+            if k == 0 {
+                if reserved(name) { fail Bad { why:"Illegal use of reserved word",at:move name } }
+                if !letter(name.byte(0)) { p.i -= 1; fail p.unexpected() }
+                fail Bad { why:"undeclared identifier",at:move name }
+            }
+            v = p.shape(k)
+            v.prec = if q.prec != 0 { q.prec } else if v.kind == FLOAT { p.float } else if whole(v.kind) { p.int } else { 0 }
+        }
+    }
+    p.dims(mut v)?
+    v
+}
+fn C.structure(mut p: C) -> Val fails { Bad } {
+    let name = if p.peek() == "{" { "" } else { p.name()? }
+    p.need("{")?
+    let record = Record { name:move name }
+    while !p.eat("}") {
+        let ty = p.type()?
+        if ty.kind == 0 && ty.record == 0 { fail Bad { why:"illegal use of type 'void'",at:"void" } }
+        loop {
+            let field = p.name()?
+            let v = ty
+            p.dims(mut v)?
+            if v.count == 0 { fail Bad { why:"array size must be specified",at:move field } }
+            for f in record.fields { if f.name == field { fail Bad { why:"duplicate field name in structure",at:move field } } }
+            v.at = record.n
+            record.n += v.total()
+            if record.n > 8192 { fail Bad { why:"struct too large" } }
+            record.fields.push(Local { name:move field,v })
+            if !p.eat(",") { break }
+        }
+        p.need(";")?
+    }
+    if record.n == 0 { fail Bad { why:"empty structure" } }
+    if p.records.len() >= 256 { fail Bad { why:"struct limit" } }
+    let n = record.n
+    p.records.push(move record)
+    Val { at:0,n,record:p.records.len().to_u32() }
+}
+fn C.bind(mut p: C, name: str, v: Val) fails { Bad } {
+    for i in p.scope..p.locals.len() { if p.locals[i].name == name { fail Bad { why:"redefinition",at:base.own(name) } } }
+    p.locals.push(Local { name:base.own(name),v })
+}
+/// One declared name after its type: array length, initial value, place. `storage`: 0 none, 1 uniform, 2 attribute,
+/// 3 varying, 4 fragment output.
+fn C.declare(mut p: C, ty: Val, storage: u32, loc: i32, q: Quals) fails { Bad } {
+    let name = p.name()?
+    let v = ty
+    if v.kind == 0 && v.record == 0 { fail Bad { why:"illegal use of type 'void'",at:move name } }
+    p.dims(mut v)?
+    if p.eat("=") {
+        let value = p.assignment()?
+        if v.array && v.count == 0 && value.array { v.count = value.count }
+        if !same_type(v,value) { fail p.convert(v,value) }
+        if q.constant && p.fixed(value) {
+            value.lv = false
+            value.why = 0
+            p.bind(name,value)?
+            return
+        }
+        let prec = v.prec
+        v = p.room(v)?
+        v.prec = prec
+        v.lv = true
+        p.assign(v,value,1)?
+        v.lv = !q.constant
+        p.bind(name,v)?
+        return
+    }
+    if q.constant { fail Bad { why:"variables with qualifier 'const' must be initialized",at:move name } }
+    if v.count == 0 { fail Bad { why:"implicitly sized array must be initialized",at:move name } }
+    // Selectors and writes of fewer components leave room for the rest of an output.
+    let need = if storage == 4 && !v.array { 4u32 } else { v.total() }
+    v.at = p.alloc(need)?.at
+    if storage == 0 {
+        v.lv = true
+        // The machine keeps its registers from one quad to the next.
+        if !is_sampler(v.kind) { p.emit(.Fill,v.at,0,v.total(),0)? }
+        p.bind(name,v)?
+        return
+    }
+    if storage == 4 {
+        if v.record != 0 || v.cols > 1 || v.kind == BOOL { fail Bad { why:"cannot be used as a fragment output",at:move name } }
+        if loc <= 0 && !p.s.vars.any({ x => x.kind/100000 == 4 && x.loc <= 0 }) { p.s.output = v.at; p.s.output_kind = v.kind }
+    }
+    v.lv = storage == 4 || (storage == 3 && p.s.vertex)
+    v.why = if storage == 1 { 1 } else { 2 }
+    if storage == 3 && p.s.vertex { p.emit(.Fill,v.at,0,v.total(),0)? }
+    let kind = if v.record != 0 { 60000+v.record-1 } else { enum_of(v) }
+    p.s.vars.push(Var { name:move name,v,kind:storage*100000+kind,loc,flat:q.flat || whole(v.kind) })
+}
+/// Whether a declaration starts here rather than a constructor or another expression.
+fn C.declares(p: C) -> bool {
+    let k = p.peek()
+    if k is "const" | "lowp" | "mediump" | "highp" | "struct" | "invariant" { return true }
+    if p.kind(k) == 0 { return false }
+    let next = tok(p.t,p.i+1)
+    if next == "[" {
+        let j = p.i+2
+        while j < p.t.len() && p.t[j] != "]" { j += 1 }
+        next = tok(p.t,j+1)
+    }
+    next != "("
+}
+fn C.local(mut p: C) fails { Bad } {
+    let q = p.qual()
+    let ty = p.type()?
+    if ty.prec == 0 { ty.prec = q.prec }
+    if p.peek() == ";" { return }
+    loop {
+        p.declare(ty,0,-1,q)?
+        if !p.eat(",") { return }
+    }
+}
+fn C.precision(mut p: C) fails { Bad } {
+    let q = p.qual()
+    let ty = p.take()?
+    if ty == "float" { p.float = q.prec }
+    if ty == "int" { p.int = q.prec }
+    p.need(";")?
+}
+
+// -- statements -------------------------------------------------------------------------------------------
+
+/// A condition: one bool.
+fn C.truthy(mut p: C) -> u32 fails { Bad } {
+    let v = if p.declares() {
+        let q = p.qual()
+        let ty = p.type()?
+        let name = p.name()?
+        p.need("=")?
+        let value = p.assignment()?
+        if !same_type(ty,value) { fail p.convert(ty,value) }
+        let own = p.room(ty)?
+        own.lv = !q.constant
+        p.assign(own,value,1)?
+        p.bind(name,own)?
+        own
+    } else { p.expression()? }
+    if v.kind != BOOL || v.n != 1 || v.array { fail Bad { why:"boolean expression expected" } }
+    v.r(0)
+}
+/// Lanes of both masks.
+fn C.both(mut p: C, a: u32, b: u32) -> u32 fails { Bad } {
+    if a == 0 || b == 0 { return 0 }
+    if a == 1 { return b }
+    if b == 1 { return a }
+    p.tmp(.Mul,a,b)?
+}
+/// The lanes that go on after a statement that may have ended some.
+fn C.rejoin(mut p: C, prev: u32) fails { Bad } {
+    p.mask = p.both(prev,p.live)?
+    if p.body_mask != 0 { p.mask = p.both(p.mask,p.body_mask)? }
+}
+fn C.block_of(mut p: C) fails { Bad } {
+    let mark = p.locals.len()
+    let scope = p.scope
+    p.scope = mark
+    p.stmt()?
+    p.locals.truncate(mark)
+    p.scope = scope
+}
+/// A statement for the lanes in `mask`, passed over when there are none.
+fn C.guarded(mut p: C, mask: u32) fails { Bad } {
+    p.mask = mask
+    let start = p.s.code.len()
+    if mask != 1 && mask != 0 { p.emit(.Skip,0,mask,0,0)? }
+    p.block_of()?
+    if mask == 0 { p.s.code.truncate(start) }
+    else if mask != 1 {
+        if p.s.code.len() <= start+2 {
+            // Not worth the test.
+            p.s.code[start] = Ins { op:.Mov,dst:0,a:0 }
+        } else { p.s.code[start].dst = p.s.code.len().to_u32() }
+    }
+}
+fn C.stmt(mut p: C) fails { Bad } {
+    p.enter()?
+    let mark = p.locals.len()
+    let scope = p.scope
+    if p.eat("{") {
+        p.scope = mark
+        while !p.eat("}") { p.stmt()? }
+        p.locals.truncate(mark)
+        p.scope = scope
+    } else if p.eat("if") {
+        p.need("(")?
+        let cond = p.truthy()?
+        p.need(")")?
+        let prev = p.mask
+        let known = p.known[cond]
+        let yes = p.both(prev,cond)?
+        let no: u32 = if known { if cond == 0 || p.s.seed[cond] == 0.0 { prev } else { 0 } } else { 0 }
+        p.guarded(if known && no != 0 { 0 } else { yes })?
+        if p.eat("else") {
+            if !known {
+                let not = p.tmp(.Eq,cond,0)?
+                no = p.both(prev,not)?
+            }
+            // A return, break or continue in the first branch ended only lanes that aren't in this one.
+            p.guarded(no)?
+        }
+        p.rejoin(prev)?
+    } else if p.eat("switch") { p.switched(mark)? }
+    else if p.peek() == "break" || p.peek() == "continue" {
+        let out = p.take()? == "break"
+        if p.loop_mask == 0 || (!out && p.in_switch && p.body_mask == p.loop_mask) {
+            fail Bad { why:if out { "break statement only allowed in loops and switch statements" } else { "continue statement only allowed in loops" } }
+        }
+        if out { p.emit(.Sel,p.loop_mask,p.mask,0,p.loop_mask)? }
+        p.emit(.Sel,p.body_mask,p.mask,0,p.body_mask)?
+        p.mask = 0
+        p.need(";")?
+    } else if p.peek() == "for" || p.peek() == "while" { p.looped(mark)? }
+    else if p.eat("do") {
+        let prev = p.mask
+        let active = p.fresh(.Mov,prev)?
+        let top = p.s.code.len().to_u32()
+        let (outer,body,within) = (p.loop_mask,p.body_mask,p.in_switch)
+        p.loop_mask = active
+        p.body_mask = p.fresh(.Mov,active)?
+        p.in_switch = false
+        p.mask = p.body_mask
+        p.block_of()?
+        p.need("while")?
+        p.need("(")?
+        p.body_mask = 0
+        p.mask = active
+        let cond = p.truthy()?
+        p.need(")")?
+        p.need(";")?
+        p.emit(.Mul,active,active,cond,0)?
+        if p.live != 1 { p.emit(.Mul,active,active,p.live,0)? }
+        p.emit(.Repeat,top,active,0,0)?
+        p.loop_mask = outer
+        p.body_mask = body
+        p.in_switch = within
+        p.rejoin(prev)?
+    } else if p.eat("discard") {
+        if p.s.vertex { fail Bad { why:"supported in fragment shaders only",at:"discard" } }
+        p.emit(.Max,p.s.killed,p.s.killed,p.mask,0)?
+        p.emit(.Stop,0,p.s.killed,0,0)?
+        p.need(";")?
+    } else if p.eat("return") {
+        if p.peek() != ";" {
+            let v = p.expression()?
+            if p.result.n == 0 { fail Bad { why:"void function cannot return a value",at:"return" } }
+            if !same_type(p.result,v) { fail Bad { why:"function return is not matching type:",at:"return" } }
+            p.assign(p.result,v,p.mask)?
+        } else if p.result.n != 0 { fail Bad { why:"non-void function must return a value",at:"return" } }
+        if p.early { p.emit(.Sel,p.live,p.mask,0,p.live)? }
+        p.mask = 0
+        p.need(";")?
+    } else if p.eat("precision") { p.precision()? }
+    else if !p.eat(";") {
+        if p.declares() { p.local()? } else { let _ = p.expression()? }
+        p.need(";")?
+    }
+    p.depth -= 1
+}
+fn C.switched(mut p: C, mark: u64) fails { Bad } {
+    p.need("(")?
+    let cond = p.expression()?
+    if !whole(cond.kind) || cond.n != 1 { fail Bad { why:"init-expression in a switch statement must be a scalar integer",at:"switch" } }
+    p.need(")")?
+    p.need("{")?
+    let prev = p.mask
+    let (outer,body,within,scope) = (p.loop_mask,p.body_mask,p.in_switch,p.scope)
+    p.scope = mark
+    let active = p.fresh(.Mov,prev)?
+    // A `default` that isn't the last label takes the lanes that no label takes, so labels are looked at first.
+    let any: u32 = 0
+    let depth: u32 = 1
+    let j = p.i
+    let start = p.i
+    while depth > 0 {
+        if j >= p.t.len() { p.i = j; fail p.unexpected() }
+        if p.t[j] == "{" { depth += 1 }
+        if p.t[j] == "}" { depth -= 1 }
+        if depth == 1 && p.t[j] == "case" {
+            p.i = j+1
+            let x = p.cond()?
+            if x.kind != cond.kind || x.n != 1 { fail Bad { why:"case label type does not match switch init-expression type",at:"case" } }
+            let eq = p.tmp(.IEq,cond.r(0),x.r(0))?
+            any = if any == 0 { eq } else { p.tmp(.Max,any,eq)? }
+        }
+        j += 1
+    }
+    p.i = start
+    p.loop_mask = active
+    p.in_switch = true
+    // `continue` in a switch belongs to the loop around it.
+    let inner = p.fresh(.Mov,prev)?
+    p.body_mask = inner
+    let entered = p.fresh(.Mov,0)?
+    p.mask = 0
+    while !p.eat("}") {
+        let otherwise = p.eat("default")
+        if otherwise || p.eat("case") {
+            let hit = if otherwise { p.tmp(.Eq,any,0)? } else {
+                let x = p.cond()?
+                p.tmp(.IEq,cond.r(0),x.r(0))?
+            }
+            p.need(":")?
+            p.emit(.Max,entered,entered,hit,0)?
+            let on = p.tmp(.Mul,entered,active)?
+            on = p.both(on,inner)?
+            p.mask = p.both(on,p.live)?
+        } else { p.stmt()? }
+    }
+    p.locals.truncate(mark)
+    p.scope = scope
+    p.loop_mask = outer
+    p.body_mask = body
+    p.in_switch = within
+    if body != 0 {
+        // Lanes that left by `continue`: out of the body too, but still in the switch's `active`.
+        let left = p.tmp(.Eq,inner,0)?
+        let gone = p.tmp(.Mul,left,active)?
+        p.emit(.Sel,body,gone,0,body)?
+    }
+    p.rejoin(prev)?
+}
+fn C.looped(mut p: C, mark: u64) fails { Bad } {
+    let init = p.take()? == "for"
+    let scope = p.scope
+    p.scope = mark
+    p.need("(")?
+    if init {
+        if p.peek() != ";" { if p.declares() { p.local()? } else { let _ = p.expression()? } }
+        p.need(";")?
+    }
+    let prev = p.mask
+    let active = p.fresh(.Mov,prev)?
+    let top = p.s.code.len().to_u32()
+    let cond = if init && p.peek() == ";" { 1 } else { p.truthy()? }
+    p.emit(.Mul,active,active,cond,0)?
+    let leave = p.s.code.len()
+    p.emit(.Skip,0,active,0,0)?
+    let step = p.i+1
+    if init { p.need(";")?; p.skip("(",")")? }
+    else { p.need(")")? }
+    let (outer,body,within) = (p.loop_mask,p.body_mask,p.in_switch)
+    p.loop_mask = active
+    p.body_mask = p.fresh(.Mov,active)?
+    p.in_switch = false
+    p.mask = p.body_mask
+    p.block_of()?
+    p.loop_mask = outer
+    p.body_mask = body
+    p.in_switch = within
+    p.mask = active
+    if init {
+        let end = p.i
+        p.i = step
+        if p.peek() != ")" { let _ = p.expression()? }
+        p.need(")")?
+        p.i = end
+    }
+    if p.live != 1 { p.emit(.Mul,active,active,p.live,0)? }
+    p.emit(.Repeat,top,active,0,0)?
+    p.s.code[leave].dst = p.s.code.len().to_u32()
+    p.locals.truncate(mark)
+    p.scope = scope
+    p.rejoin(prev)?
+}
+
+// -- functions --------------------------------------------------------------------------------------------
+
+/// The user's function that takes these arguments, lowered here. Nothing if there is none.
+fn C.invoke(mut p: C, name: str, args: [Val]) -> Option<Val> fails { Bad } {
+    let picks: Vec<u32> = []
+    if p.named.get_view(name) is .Some(list) { for i in 0..list.len() { picks.push(list[i]) } } else { return .None }
+    let found: u32 = 0xffffffff
+    for i in picks {
+        p.steps -= 4
+        if p.funcs[i].params.len() != args.len() { continue }
+        let fits = true
+        for j in 0..args.len() { if !same_type(p.funcs[i].params[j].v,args[j]) { fits = false; break } }
+        // The last of several: prototypes come before their bodies.
+        if fits { found = i }
+    }
+    if found == 0xffffffff { return .None }
+    let i = found
+    if p.funcs[i].body == 0 { fail Bad { why:"function has no body",at:base.own(name) } }
+    p.enter()?
+    let back = p.i
+    let saved = p.mask
+    let (live,old,early) = (p.live,p.result,p.early)
+    let (frame,scope) = (p.frame,p.scope)
+    let (outer,body,within) = (p.loop_mask,p.body_mask,p.in_switch)
+    let mark = p.locals.len()
+    let bound: Vec<Local> = []
+    for j in 0..args.len() {
+        let q: view Param = p.funcs[i].params[j]
+        let v = args[j]
+        let (read,write) = (q.read,q.write)
+        let pname = q.name.clone()
+        if write && !v.lv { fail Bad { why:"constant value cannot be passed for 'out' or 'inout' parameters",at:base.own(name) } }
+        // Samplers and constants that the body can't change need no copy.
+        if !is_sampler(v.kind) {
+            let own = p.room(v)?
+            own.prec = p.funcs[i].params[j].v.prec
+            own.lv = true
+            if read { p.assign(own,v,1)? } else { p.emit(.Fill,own.at,0,own.total(),0)? }
+            own.lv = read || write
+            v = own
+        }
+        bound.push(Local { name:move pname,v })
+    }
+    for x in move bound { p.locals.push(x) }
+    p.frame = mark
+    p.scope = mark
+    p.i = p.funcs[i].body
+    let result = p.funcs[i].v
+    if result.n != 0 {
+        result = p.room(result)?
+        result.lv = true
+    }
+    p.result = result
+    p.early = p.funcs[i].early
+    p.loop_mask = 0
+    p.body_mask = 0
+    p.in_switch = false
+    p.live = if p.early { p.fresh(.Mov,saved)? } else { 1 }
+    p.mask = if p.early { p.live } else { saved }
+    p.stmt()?
+    let after: Vec<Val> = []
+    for j in 0..args.len() { after.push(p.locals[mark+j].v) }
+    p.locals.truncate(mark)
+    for j in 0..args.len() { if p.funcs[i].params[j].write { p.assign(args[j],after[j],saved)? } }
+    p.i = back
+    p.result = old
+    p.early = early
+    p.frame = frame
+    p.scope = scope
+    p.loop_mask = outer
+    p.body_mask = body
+    p.in_switch = within
+    p.live = live
+    p.mask = saved
+    p.depth -= 1
+    result.lv = false
+    result.why = 0
+    .Some(result)
+}
+/// After the name and `(`.
+fn C.function(mut p: C, ty: Val, move name: str) fails { Bad } {
+    let f = Func { name:move name,v:ty,params:[],body:0 }
+    if !(p.peek() == "void" && tok(p.t,p.i+1) == ")") {
+        if p.peek() != ")" {
+            loop {
+                let q = p.qual()
+                let read = true
+                let write = false
+                if p.eat("out") { read = false; write = true }
+                else if p.eat("inout") { write = true }
+                else { let _ = p.eat("in") }
+                let v = p.type()?
+                if v.prec == 0 { v.prec = q.prec }
+                let arg = if p.peek() is "," | ")" | "[" { "" } else { p.name()? }
+                p.dims(mut v)?
+                if v.n == 0 || v.count == 0 { fail Bad { why:"illegal use of type 'void'",at:move arg } }
+                f.params.push(Param { name:move arg,v,read,write })
+                if !p.eat(",") { break }
+            }
+        }
+    } else { p.i += 1 }
+    p.need(")")?
+    if !p.eat(";") {
+        f.body = p.i
+        p.need("{")?
+        let from = p.i
+        p.skip("{","}")?
+        // Only a return before the last statement leaves lanes that wait for the others.
+        for j in from..p.i {
+            if p.t[j] != "return" { continue }
+            let k = j
+            while k < p.i && p.t[k] != ";" { k += 1 }
+            if k+2 != p.i { f.early = true; break }
+        }
+    }
+    let at = p.funcs.len().to_u32()
+    let key = f.name.clone()
+    p.funcs.push(move f)
+    let list = p.named.remove(key) ?? []
+    list.push(at)
+    p.named.insert(move key,move list)
+}
+fn C.global(mut p: C) fails { Bad } {
+    if p.eat(";") { return }
+    if p.eat("precision") { p.precision()?; return }
+    let loc: i32 = -1
+    if p.eat("layout") {
+        p.need("(")?
+        while !p.eat(")") {
+            if p.eat("location") {
+                p.need("=")?
+                loc = std.num.parse_i32(p.peek()) ?? fail p.unexpected()
+            }
+            if p.i >= p.t.len() { fail p.unexpected() }
+            p.i += 1
+            if tok(p.t,p.i-1) == ")" { break }
+        }
+    }
+    let q = p.qual()
+    let storage: u32 = if p.eat("uniform") { 1 } else if p.eat("attribute") { 2 } else if p.eat("varying") { 3 }
+        else if p.eat("in") { if p.s.vertex { 2 } else { 3 } }
+        else if p.eat("out") { if p.s.vertex { 3 } else { 4 } } else { 0 }
+    let r = p.qual()
+    q = Quals { constant:q.constant || r.constant,flat:q.flat || r.flat,prec:if r.prec != 0 { r.prec } else { q.prec } }
+    if storage == 1 {
+        if p.eat(";") { return }
+        if tok(p.t,p.i+1) == "{" && p.peek() != "struct" {
+            let name = p.name()?
+            p.i += 1
+            p.block(name)?
+            return
+        }
+    }
+    // `invariant gl_Position;`
+    if storage == 0 && p.kind(p.peek()) == 0 && p.peek() != "struct" && p.peek() != "void" && tok(p.t,p.i+1) == ";" {
+        p.i += 2
+        return
+    }
+    let ty = p.type()?
+    if q.prec != 0 { ty.prec = q.prec }
+    if p.eat(";") { return }
+    if tok(p.t,p.i+1) == "(" && storage == 0 {
+        let name = p.name()?
+        p.i += 1
+        p.function(ty,move name)?
+        return
+    }
+    loop {
+        p.declare(ty,storage,loc,q)?
+        if !p.eat(",") { break }
+    }
+    p.need(";")?
+}
+fn C.program(mut p: C) fails { Bad } {
+    let _ = p.alloc(19)?
+    p.s.seed[11] = 1.0
+    p.s.seed[19] = 1.0
+    p.s.seed[20] = 1.0
+    p.records.push(Record { name:"gl_DepthRangeParameters",n:3,fields:[
+        Local { name:"near",v:single(0) },Local { name:"far",v:single(1) },Local { name:"diff",v:single(2) }
+    ] })
+    p.locals.push(Local { name:"gl_DepthRange",v:Val { at:18,n:3,record:1 } })
+    let vec = Val { at:2,n:4,kind:FLOAT,lv:true,prec:3 }
+    let read = Val { at:6,n:4,kind:FLOAT,why:2,prec:3 }
+    if p.s.vertex {
+        p.locals.push(Local { name:"gl_Position",v:vec })
+        p.locals.push(Local { name:"gl_PointSize",v:Val { at:11,kind:FLOAT,lv:true,prec:3 } })
+        if p.es3 {
+            p.locals.push(Local { name:"gl_VertexID",v:Val { at:12,kind:INT,why:2 } })
+            p.locals.push(Local { name:"gl_InstanceID",v:Val { at:13,kind:INT,why:2 } })
+        }
+    } else {
+        if !p.es3 {
+            p.locals.push(Local { name:"gl_FragColor",v:vec })
+            p.locals.push(Local { name:"gl_FragData",v:Val { array:true,..vec } })
+            p.locals.push(Local { name:"gl_FragDepthEXT",v:Val { at:17,kind:FLOAT,lv:true,prec:3 } })
+        } else { p.locals.push(Local { name:"gl_FragDepth",v:Val { at:17,kind:FLOAT,lv:true,prec:3 } }) }
+        p.locals.push(Local { name:"gl_FragCoord",v:read })
+        p.locals.push(Local { name:"gl_PointCoord",v:Val { at:15,n:2,..read } })
+        p.locals.push(Local { name:"gl_FrontFacing",v:Val { at:14,kind:BOOL,why:2 } })
+    }
+    p.float = if p.s.vertex { 3 } else { 0 }
+    p.scope = p.locals.len()
+    p.frame = 0
+    p.globals = 0
+    while p.i < p.t.len() { p.global()? }
+    p.globals = p.locals.len()
+    if p.invoke("main",[])? is .None { p.i = 0; fail Bad { why:"Missing main()" } }
+    p.leaves()?
+}
+/// Reflection names each leaf of a struct, through structs in structs and their arrays.
+fn C.leaves(mut p: C) fails { Bad } {
+    let i: u64 = 0
+    while i < p.s.vars.len() {
+        let v = p.s.vars[i].v
+        i += 1
+        if !p.s.vars[i-1].used || p.s.vars[i-1].kind/100000 != 1 || v.record == 0 { continue }
+        p.s.vars[i-1].used = false
+        if p.s.vars.len() > 4096 { fail Bad { why:"uniform limit" } }
+        for j in 0u32..v.count {
+            let prefix = if v.array { "${p.s.vars[i-1].name}[$j]" } else { p.s.vars[i-1].name.clone() }
+            for k in 0..p.records[v.record-1].fields.len() {
+                let f = p.records[v.record-1].fields[k].v
+                f.at += v.at+j*v.n
+                let kind = 100000+(if f.record != 0 { 60000+f.record-1 } else { enum_of(f) })
+                p.s.vars.push(Var { name:"$prefix.${p.records[v.record-1].fields[k].name}",kind,used:true,v:f })
+            }
+        }
+    }
+}
+/// Compiles, or says what is wrong the way Chrome does.
+priv fn compile(src: str, vertex: bool) -> Stage fails { Failed } {
+    let line: u32 = 1
+    let program = match try preprocess(src,mut line) {
+        .Ok(v) => v
+        .Err(e) => { fail Failed { log:report(e,line) } }
+    }
+    let p = C { t:move program.t,lines:move program.lines,es3:program.es3,s:Stage { vertex } }
+    match try p.program() {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.why == "Missing main()" { fail Failed { log:"ERROR: -1:-1: '' : Missing main()\n\0" } }
+            // Past the last token is the last line of the source.
+            fail Failed { log:report(e,if p.i > p.lines.len() { line } else if p.i == 0 { 1 } else { p.lines[p.i-1] }) }
+        }
+    }
+    optimize(mut p.s)
+    move p.s
+}
+priv struct Failed { log: str }
+priv fn report(e: Bad, line: u32) -> str { "ERROR: 0:$line: '${e.at}' : ${e.why}\n\0" }
+
+fn C.kind(p: C, name: str) -> u32 {
+    let k = gl_type(name)
+    if k != 0 { return k }
+    // A variable may hide the name of a struct, which nobody does.
+    let j = p.records.len()
+    while j > 0 {
+        j -= 1
+        if p.records[j].name == name && !name.is_empty() { return 60000+j.to_u32() }
+    }
+    0
+}
+fn C.shape(p: C, kind: u32) -> Val {
+    if kind >= 60000 { return Val { at:0,n:p.records[kind-60000].n,record:kind-59999 } }
+    type_of(kind)
+}
+
+// -- uniform blocks ---------------------------------------------------------------------------------------
+
+/// std140 offsets are in 32-bit words. Matrix columns, array elements and structs start at 16-byte
+/// boundaries, while shader registers are packed.
+fn C.block(mut p: C, name: str) fails { Bad } {
+    let b = Block { name:base.own(name) }
+    let rec = Record { name:"" }
+    while !p.eat("}") {
+        if p.eat("layout") { p.need("(")?; p.skip("(",")")? }
+        let ty = p.type()?
+        if is_sampler(ty.kind) || (ty.kind == 0 && ty.record == 0) { fail Bad { why:"opaque types can't be members of a block",at:base.own(name) } }
+        loop {
+            let field = p.name()?
+            let v = ty
+            p.dims(mut v)?
+            v.at = rec.n
+            v.why = 1
+            rec.n += v.total()
+            if rec.n > 16384 { fail Bad { why:"uniform block size",at:base.own(name) } }
+            rec.fields.push(Local { name:move field,v })
+            if !p.eat(",") { break }
+        }
+        p.need(";")?
+    }
+    if rec.n == 0 || p.s.blocks.len() >= 12 || p.records.len() >= 256 { fail Bad { why:"uniform block limit",at:base.own(name) } }
+    let place = p.alloc(rec.n)?.at
+    for f in rec.fields { p.laid(mut b,f.v,f.name,place)? }
+    b.words = ((b.words+3)/4)*4
+    if b.words > 4096 { fail Bad { why:"uniform block size",at:base.own(name) } }
+    if !p.eat(";") {
+        let instance = p.name()?
+        if p.peek() == "[" { fail Bad { why:"arrays of uniform blocks are not supported",at:move instance } }
+        b.named = true
+        p.need(";")?
+        let v = Val { at:place,n:rec.n,record:p.records.len().to_u32()+1,why:1 }
+        p.records.push(move rec)
+        p.bind(instance,v)?
+    } else {
+        for field in rec.fields {
+            let v = field.v
+            v.at += place
+            p.bind(field.name,v)?
+        }
+    }
+    p.s.blocks.push(move b)
+}
+/// Gives a member of a block, or each of its leaves, its offset. `v.at` counts from `place`.
+fn C.laid(mut p: C, mut b: Block, v: Val, name: str, place: u32) fails { Bad } {
+    p.enter()?
+    if v.record != 0 {
+        for i in 0u32..v.count {
+            b.words = ((b.words+3)/4)*4
+            let prefix = if v.array { "$name[$i]" } else { base.own(name) }
+            for j in 0..p.records[v.record-1].fields.len() {
+                let f = p.records[v.record-1].fields[j].v
+                let full = "$prefix.${p.records[v.record-1].fields[j].name}"
+                p.laid(mut b,f,full,place+v.at+i*v.n)?
+            }
+            b.words = ((b.words+3)/4)*4
+        }
+        p.depth -= 1
+        return
+    }
+    let align: u32 = if v.array || v.n >= 3 || v.cols > 1 { 4 } else { v.n }
+    b.words = ((b.words+align-1)/align)*align
+    let stride = if v.array || v.cols > 1 { v.cols*4 } else { v.n }
+    let own = v
+    own.at += place
+    b.fields.push(BlockField { name:base.own(name),v:own,offset:b.words,stride })
+    b.words += stride*v.count
+    if b.fields.len() > 1024 || b.words > 65536 { fail Bad { why:"uniform block size" } }
+    p.depth -= 1
+}

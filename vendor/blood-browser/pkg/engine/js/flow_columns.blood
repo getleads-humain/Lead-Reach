@@ -1,0 +1,189 @@
+/// For short, already-promoted flows, the cost of waking and waiting
+/// for another task can exceed the computation. Strip-mine the pure SSA
+/// prefix into small columns, within the *existing* private packet.
+/// A miss leaves all inputs and the main interpreter completely intact.
+namespace js
+
+priv const BLOCK_WIDTH: u32 = 48
+priv const BLOCK_BASE: u32 = jsjit.LANES+512
+priv const BLOCK_OUTPUT: u32 = BLOCK_BASE+(11+56)*BLOCK_WIDTH
+priv const SHORT_OUTPUT: u32 = 320
+
+@derive(Copy)
+priv struct Feedback {
+    end: u32 = 0
+    scale: u32 = 1
+    term: u32 = NIL
+    subtract: bool = false
+}
+
+/// Separate the recurrence from the independent portion of a dataflow.
+/// Require a single dependency chain, ending in explicit narrowing.
+/// At most one small multiply and an added or subtracted int32 term:
+/// the unnarrowed JS integer has <40 significant bits. Only the final
+/// consumer loses bits; this is not reassociation of floating point.
+priv fn feedback(k: Kernel) -> Feedback {
+    let v = Feedback {}
+    let previous = 0u32
+    let multiplied = false
+    for i in 0u32..k.length {
+        let w = k.ops[i]
+        let op = w&255
+        let a = (w>>8)&255
+        let b = (w>>16)&255
+        if previous == 0 {
+            if op == FLOW_LITERAL { continue }
+            if op == FLOW_KEEP {
+                if a == 0 { return Feedback {} }
+                continue
+            }
+            if a != 0 && b != 0 && (op != FLOW_SELECT || w>>24 != 0) { continue }
+            if i == 0 { return Feedback {} }
+            v.end = i
+        }
+        if i+1 == k.length {
+            if a != previous || b != 128 || !(op is 6 | 7 | 10 | 11) || v.term == NIL { return Feedback {} }
+            return v
+        }
+        if op == 2 && !multiplied && v.term == NIL && a == previous && b >= 128 {
+            multiplied = true
+            v.scale = b-128
+        } else if op <= 1 && v.term == NIL {
+            if a == previous { v.term = b; v.subtract = op == 1 }
+            else if b == previous && op == 0 { v.term = a }
+            else { return Feedback {} }
+            if v.term == 0 || v.term >= v.end+11 { return Feedback {} }
+        } else { return Feedback {} }
+        previous = i+11
+    }
+    Feedback {}
+}
+
+/// Operands and outputs are sign-extended int32. All offsets are
+/// derived from the checked SSA (67 columns, 48 words each). Dispatch
+/// once per column rather than once per JS operation per element.
+@inline(never)
+@overflow(wrap)
+priv fn fold_columns(mut packet: Vec<u64>, k: Kernel, n: u32, deadline: u64, materialize: bool) -> bool {
+    let plan = k.feedback
+    // Columns end at 544+67*48 = 3760. Reserve the tail of the same
+    // packet for at most 320 new results. On exit no input has changed.
+    if materialize {
+        if n > SHORT_OUTPUT || BLOCK_OUTPUT+n > jsjit.WORDS { return false }
+        plan.end = k.length
+        plan.term = k.length+10
+    }
+    if n > 512 || plan.end == 0 { return false }
+    let initial = packet[1].to_u32()
+    let acc = packet[0].to_u32()
+    let kept = 0u32
+    for r in 0u32..k.count {
+        let c = packet[3+r].to_i32().to_i64().to_u64()
+        let dst = BLOCK_BASE+(3+r)*BLOCK_WIDTH
+        for j in 0u32..BLOCK_WIDTH { packet[dst+j] = c }
+    }
+    let at = 0u32
+    while at < n {
+        if at%192 == 0 && deadline != 0 && std.perf.now_ns() >= deadline { return false }
+        let count = std.num.min(n-at,BLOCK_WIDTH)
+        let bad = 0u64
+        for j in 0u32..count {
+            let item = packet[jsjit.LANES+at+j]
+            bad |= (item ^ INT_BITS)>>32
+            packet[BLOCK_BASE+j] = 0
+            packet[BLOCK_BASE+BLOCK_WIDTH+j] = (initial+at+j).to_u64()
+            packet[BLOCK_BASE+2*BLOCK_WIDTH+j] = item.to_i32().to_i64().to_u64()
+        }
+        if bad != 0 { return false }
+        let keep = NIL
+        for i in 0u32..plan.end {
+            let w = k.ops[i]
+            let op = w&255
+            let lhs = (w>>8)&255
+            let rhs = (w>>16)&255
+            let dst = BLOCK_BASE+(11+i)*BLOCK_WIDTH
+            if op == FLOW_LITERAL {
+                for j in 0u32..count { packet[dst+j] = (w>>8).to_u64() }
+                continue
+            }
+            if lhs >= 67 && lhs != 128 { return false }
+            let x = if lhs == 128 { BLOCK_BASE } else { BLOCK_BASE+lhs*BLOCK_WIDTH }
+            if op == FLOW_KEEP { keep = x; continue }
+            if rhs >= 128 {
+                let b = (rhs-128).to_u64()
+                match op {
+                    0 | 1 | 2 => {
+                        let shift = if op == 0 { b } else if op == 1 { 0u64-b } else { 0u64 }
+                        let factor = if op == 2 { b } else { 1u64 }
+                        // A zero product of a negative might be -0.
+                        if factor == 0 { return false }
+                        for j in 0u32..count {
+                            let z = packet[x+j]*factor+shift
+                            bad |= z ^ z.to_i32().to_i64().to_u64()
+                            packet[dst+j] = z
+                        }
+                    }
+                    4 | 5 => {
+                        if b == 0 { return false }
+                        for j in 0u32..count {
+                            let u = packet[x+j].to_u32()
+                            bad |= (u>>31).to_u64()
+                            let q = u/b.to_u32()
+                            packet[dst+j] = if op == 4 { (u-q*b.to_u32()).to_u64() } else { q.to_u64() }
+                        }
+                    }
+                    6 => for j in 0u32..count { packet[dst+j] = (packet[x+j].to_u32() << (b.to_u32()&31)).to_i32().to_i64().to_u64() }
+                    7 => for j in 0u32..count { packet[dst+j] = (packet[x+j].to_i64() >> (b&31).to_i64()).to_u64() }
+                    9 => for j in 0u32..count { packet[dst+j] = packet[x+j] & b }
+                    10 => for j in 0u32..count { packet[dst+j] = packet[x+j] | b }
+                    11 => for j in 0u32..count { packet[dst+j] = packet[x+j] ^ b }
+                    12 | 14 => for j in 0u32..count { packet[dst+j] = if packet[x+j] == b { 1 } else { 0 } }
+                    13 | 15 => for j in 0u32..count { packet[dst+j] = if packet[x+j] != b { 1 } else { 0 } }
+                    16 => for j in 0u32..count { packet[dst+j] = if packet[x+j].to_i64() < b.to_i64() { 1 } else { 0 } }
+                    18 => for j in 0u32..count { packet[dst+j] = if packet[x+j].to_i64() > b.to_i64() { 1 } else { 0 } }
+                    _ => return false
+                }
+            } else {
+                if rhs >= 67 { return false }
+                let y = BLOCK_BASE+rhs*BLOCK_WIDTH
+                match op {
+                    0 | 1 => for j in 0u32..count {
+                        let z = if op == 0 { packet[x+j]+packet[y+j] } else { packet[x+j]-packet[y+j] }
+                        bad |= z ^ z.to_i32().to_i64().to_u64()
+                        packet[dst+j] = z
+                    }
+                    9 => for j in 0u32..count { packet[dst+j] = packet[x+j] & packet[y+j] }
+                    16 => for j in 0u32..count { packet[dst+j] = if packet[x+j].to_i64() < packet[y+j].to_i64() { 1 } else { 0 } }
+                    18 => for j in 0u32..count { packet[dst+j] = if packet[x+j].to_i64() > packet[y+j].to_i64() { 1 } else { 0 } }
+                    FLOW_SELECT => {
+                        if w>>24 >= 67 { return false }
+                        let flag = BLOCK_BASE+(w>>24)*BLOCK_WIDTH
+                        for j in 0u32..count {
+                            packet[dst+j] = if packet[flag+j] != 0 { packet[x+j] } else { packet[y+j] }
+                        }
+                    }
+                    _ => return false
+                }
+            }
+        }
+        if bad != 0 { return false }
+        let term = BLOCK_BASE+plan.term*BLOCK_WIDTH
+        for j in 0u32..count {
+            if keep != NIL && packet[keep+j] == 0 { continue }
+            let t = packet[term+j].to_u32()
+            if materialize { packet[BLOCK_OUTPUT+kept] = INT_BITS | t.to_u64() }
+            else { acc = acc*plan.scale+(if plan.subtract { 0u32-t } else { t }) }
+            kept += 1
+        }
+        at += count
+    }
+    if materialize {
+        for j in 0u32..kept { packet[jsjit.LANES+j] = packet[BLOCK_OUTPUT+j] }
+        for j in kept..n { packet[jsjit.LANES+j] = 0 }
+        packet[0] = kept.to_u64()
+    } else {
+        packet[0] = acc.to_u64()
+        packet[31] = kept.to_u64()
+    }
+    true
+}

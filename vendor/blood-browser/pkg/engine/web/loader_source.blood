@@ -1,0 +1,134 @@
+/// XML without a style sheet, opened as a page: it's shown as its source, one element to a line, as browsers do.
+/// Feeds are shown as plain text.
+namespace web
+
+priv fn is_feed(kind: str) -> bool { kind is "application/rss+xml" | "application/atom+xml" }
+
+/// Nothing in it says how to show it: no style sheet, and no element that has looks of its own.
+priv fn unstyled_xml(d: dom.Document) -> bool {
+    let at = d.next_in(d.root, d.root)
+    while at.is_some() {
+        let n: view dom.Node = d.nodes[at.ix]
+        if n.kind is .ProcessingInstruction && d.atoms.text(n.name).starts_with("xml-stylesheet") { return false }
+        if n.kind is .Element && n.ns is .Html | .Svg | .MathMl { return false }
+        at = d.next_in(at, d.root)
+    }
+    true
+}
+
+priv fn full_name(d: dom.Document, prefix: base.Atom, name: base.Atom) -> str {
+    if prefix == base.NO_ATOM { base.own(d.atoms.text(name)) } else { "${d.atoms.text(prefix)}:${d.atoms.text(name)}" }
+}
+
+/// Coloured pieces for the first elements, plain text for the rest of a huge file.
+priv const COLOURED: u32 = 20_000
+
+priv struct SourceView { pre: base.NodeId, plain: str = "", spans: u32 = 0 }
+
+priv fn SourceView.text(mut v: SourceView, s: str) { v.plain.push(s) }
+
+priv fn SourceView.flush(mut v: SourceView, mut d: dom.Document) {
+    if v.plain.is_empty() { return }
+    let t = d.create_text(v.plain)
+    d.append(v.pre, t)
+    v.plain = ""
+}
+
+priv fn SourceView.span(mut v: SourceView, mut d: dom.Document, class: str, s: str) {
+    if v.spans >= COLOURED { v.plain.push(s); return }
+    v.flush(mut d)
+    v.spans += 1
+    let e = d.create_element("span")
+    d.set_attr(e, base.atom.CLASS, class)
+    let t = d.create_text(s)
+    d.append(e, t)
+    d.append(v.pre, e)
+}
+
+priv fn SourceView.line(mut v: SourceView, depth: u32) {
+    v.plain.push("\n")
+    for _ in 0..depth { v.plain.push("\t") }
+}
+
+priv fn SourceView.start(mut v: SourceView, mut d: dom.Document, x: dom.Document, n: base.NodeId, empty: bool) {
+    let e: view dom.Node = x.nodes[n.ix]
+    v.span(mut d, "t", "<${full_name(x, e.prefix, e.name)}")
+    for a in e.attrs {
+        v.span(mut d, "n", " ${full_name(x, a.prefix, a.name)}")
+        v.span(mut d, "t", "=\"")
+        v.span(mut d, "v", a.value)
+        v.span(mut d, "t", "\"")
+    }
+    v.span(mut d, "t", if empty { "/>" } else { ">" })
+}
+
+/// The page for `x`, in the current document's place.
+priv fn xml_source(mut h: Host, x: dom.Document) {
+    h.view.self_made = true
+    let made = bare_document(mut h.doc, "")
+    let style = h.doc.create_element("style")
+    let rules = h.doc.create_text(":root{color-scheme:light dark}body{margin:0}p{margin:10px 10px 13px;padding-bottom:5px;border-bottom:2px solid}pre{margin:0 0 0 20px;font:13px monospace;tab-size:13px;white-space:pre-wrap;overflow-wrap:break-word}.t{color:light-dark(#881280,#5db0d7)}.n{color:light-dark(#994500,#9bbbdc)}.v{color:light-dark(#1a1aa6,#f29766)}.c{color:light-dark(#236e25,#7f7f7f)}")
+    h.doc.append(style, rules)
+    h.doc.append(made.0, style)
+    // As in Chrome, scripts and drivers still find the file's own elements, in a box that isn't shown.
+    let own = h.doc.create_element("div")
+    h.doc.set_attr(own, base.atom.ID, "webkit-xml-viewer-source-xml")
+    h.doc.set_attr(own, base.atom.HIDDEN, "")
+    let child = x.nodes[x.root.ix].first
+    while child.is_some() {
+        if !(x.nodes[child.ix].kind is .Doctype) {
+            let copy = h.doc.graft(x, child)
+            h.doc.append(own, copy)
+        }
+        child = x.nodes[child.ix].next
+    }
+    h.doc.append(made.1, own)
+    let note = h.doc.create_element("p")
+    let text = h.doc.create_text("This XML file does not appear to have any style information associated with it. The document tree is shown below.")
+    h.doc.append(note, text)
+    h.doc.append(made.1, note)
+    let pre = h.doc.create_element("pre")
+    h.doc.append(made.1, pre)
+    let v = SourceView { pre }
+    let depth: u32 = 0
+    let at = x.nodes[x.root.ix].first
+    let first = true
+    while at.is_some() {
+        let n: view dom.Node = x.nodes[at.ix]
+        let inside = base.NO_NODE
+        let blank = n.kind is .Text && n.text.trim_view().is_empty()
+        if !blank && !(n.kind is .Doctype) {
+            if !first { v.line(depth) }
+            first = false
+            match n.kind {
+                .Element => {
+                    let only = n.first
+                    if only.is_none() { v.start(mut h.doc, x, at, true) }
+                    else if x.nodes[only.ix].next.is_none() && x.nodes[only.ix].kind is .Text {
+                        v.start(mut h.doc, x, at, false)
+                        v.text(x.nodes[only.ix].text.trim_view())
+                        v.span(mut h.doc, "t", "</${full_name(x, n.prefix, n.name)}>")
+                    } else {
+                        v.start(mut h.doc, x, at, false)
+                        inside = only
+                    }
+                }
+                .Comment => v.span(mut h.doc, "c", "<!-- ${n.text} -->")
+                .CData => v.text("<![CDATA[ ${n.text} ]]>")
+                .ProcessingInstruction => v.span(mut h.doc, "c", "<?${x.atoms.text(n.name)} ${n.text}?>")
+                _ => v.text(n.text.trim_view())
+            }
+        }
+        if inside.is_some() { at = inside; depth += 1; continue }
+        while at.is_some() && x.nodes[at.ix].next.is_none() {
+            at = x.nodes[at.ix].parent
+            if at.is_none() || at == x.root { break }
+            depth -= 1
+            v.line(depth)
+            v.span(mut h.doc, "t", "</${full_name(x, x.nodes[at.ix].prefix, x.nodes[at.ix].name)}>")
+        }
+        if at.is_none() || at == x.root { break }
+        at = x.nodes[at.ix].next
+    }
+    v.flush(mut h.doc)
+}

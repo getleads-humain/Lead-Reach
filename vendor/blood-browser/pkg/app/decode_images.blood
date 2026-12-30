@@ -1,0 +1,53 @@
+namespace app
+
+/// The page is stationary during a screenshot. Workers borrow immutable
+/// resources; neither the font database nor the cache crosses threads.
+priv fn decode_stripe(images:paint.Images, jobs:Vec<paint.DecodeJob>, start:u64) -> Vec<paint.Decoded> {
+    let result:Vec<paint.Decoded> = []
+    let i = start
+    while i < jobs.len() {
+        result.push(paint.decode_job(images,jobs[i]))
+        i += 2
+    }
+    result
+}
+
+priv fn schedule_images(images:paint.Images,jobs:Vec<paint.DecodeJob>,mut out:Vec<paint.Decoded>) needs { std.tasks.Tasks } {
+    if jobs.is_empty() { return }
+    scope(max_concurrency=2) {
+        let a = fork { decode_stripe(images,jobs,0) }
+        if jobs.len() > 1 {
+            let b = fork { decode_stripe(images,jobs,1) }
+            out.append_move(std.tasks.Task.join_ok(move b))
+        }
+        out.append_move(std.tasks.Task.join_ok(move a))
+    }
+}
+
+priv fn screenshot(mut page:web.Page,clip:base.Rect,transparent:bool) -> raster.Bitmap needs { std.tasks.Tasks } fails { web.LoadError } {
+    let scale = page.host.o.scale
+    let (w,h) = shot_size(clip,scale)
+    if w.to_u64()*h.to_u64() > WHOLE_PIXELS { fail web.LoadError { kind:.Unsupported,message:"the picture would be $w by $h pixels, too big for this format" } }
+    let backdrop = if transparent { base.TRANSPARENT } else { base.WHITE }
+    // Oversized, banded output uses the existing per-band lazy path.
+    if page.host.pictures.items.is_empty() || page.host.view.styles.pool.is_empty() || std.tasks.Tasks.width() <= 1 ||
+        (clip.h*scale).ceil() > 131072.0 || (clip.w*scale).ceil() * (clip.h*scale).ceil() > 67108864.0 {
+        return page.host.paint(clip,backdrop)
+    }
+    page.host.prepare_pictures(clip)
+    web.paint_selection(mut page.host)
+    let options = web.screen_paint(clip,scale,backdrop,page.host.o.print,page.host.o.lcd_text)
+    let out = paint_prepared(mut page.host, options)
+    page.host.clock.mark("paint")
+    if page.host.repaint_for_fonts() { return page.host.paint(clip,backdrop) }
+    out
+}
+
+/// Borrow the Host directly, as in Host.paint. This keeps the cache
+/// and font database disjoint from the immutable render inputs.
+priv fn paint_prepared(mut h: web.Host, options: paint.Options) -> raster.Bitmap needs { std.tasks.Tasks } {
+    paint.render_jobs(mut h.paint_cache,h.view.tree,h.doc,h.view.styles,
+        mut h.db,h.pictures,options,true,{ images,jobs,mut ready =>
+            schedule_images(images,jobs,mut ready)
+        })
+}

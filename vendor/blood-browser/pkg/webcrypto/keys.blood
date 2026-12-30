@@ -1,0 +1,292 @@
+/// Key adapters for Web Crypto. DER input has a small, independent size cap.
+/// No input parsed here can introduce a file, socket or entropy capability.
+namespace webcrypto
+
+/// For RSA, CRT fields are stored in PKCS#1 order. For elliptic curves
+/// `point` is the complete raw public key and `secret` is the scalar or seed.
+pub struct Key {
+    pub curve: str = ""
+    pub point: Vec<u8> = []
+    pub secret: Vec<u8> = []
+    pub rsa: Vec<Vec<u8>> = []
+    pub prepared: Option<PreparedRsa> = .None
+}
+
+pub fn Key.is_private(k: Key) -> bool { k.rsa.len() == 8 || !k.secret.is_empty() }
+
+pub fn Key.public_part(k: Key) -> Key {
+    if k.rsa.len() >= 2 { return Key { curve: "RSA", rsa: [k.rsa[0].clone(), k.rsa[1].clone()] } }
+    Key { curve: k.curve.clone(), point: k.point.clone() }
+}
+
+pub fn curve_size(curve: str) -> u64 {
+    match curve { "P-256" | "Ed25519" | "X25519" => 32, "P-384" => 48, "P-521" => 66, _ => 0 }
+}
+
+pub fn public_point(curve: str, secret: [u8]) -> Vec<u8> fails { OperationError } {
+    if secret.len() != curve_size(curve) { fail OperationError {} }
+    if curve == "P-521" { return p521_key(secret,"",false)? }
+    let bytes = std.bytes.Bytes.new()
+    match curve {
+        "Ed25519" => bytes.push_bytes(std.crypto.ed25519_public_slice(secret))
+        "X25519" => bytes.push_bytes(std.crypto.x25519_public(array32(secret)))
+        "P-256" => {
+            if !p256_scalar_valid(array32(secret)) { fail OperationError {} }
+            p256_public(array32(secret), mut bytes)
+        }
+        "P-384" => {
+            if !p384_scalar_valid(array48(secret)) { fail OperationError {} }
+            p384_public(array48(secret), mut bytes)
+        }
+        _ => fail OperationError {}
+    }
+    bytes.into_vec()
+}
+
+/// A private operation still blinds and rechecks every output. The
+/// expensive CRT/prime validation belongs to key import, not each call.
+/// This record is sealed: only successfully validated components produce it.
+pub struct PreparedRsa {
+    priv tag: [u8;32]
+    priv mont: Vec<u8>
+}
+
+priv fn rsa_tag(parts: Vec<Vec<u8>>) -> [u8;32] {
+    let buf = std.bytes.Bytes.new()
+    defer buf.zeroize()
+    for part in parts {
+        buf.push_u64_be(part.len())
+        buf.push_bytes(part)
+    }
+    std.crypto.sha256(buf)
+}
+
+pub fn PreparedRsa.matches(p: PreparedRsa, tag: [u8;32]) -> bool { std.crypto.ct_eq_fixed(p.tag,tag) }
+pub fn validate(mut key: Key) -> bool { validate_with(mut key,{ _ => .None }) }
+
+/// Reuse only an exact match of all eight length-delimited fields. Never
+/// trust a caller-provided cache hit without checking it here.
+pub fn validate_with(mut key: Key, find: [u8;32] -> Option<PreparedRsa>) -> bool {
+    validate_before(mut key,std.u64.MAX,find)
+}
+
+pub fn validate_before(mut key: Key, deadline:u64, find: [u8;32] -> Option<PreparedRsa>) -> bool {
+    key.prepared = .None
+    if deadline != std.u64.MAX && std.perf.now_ns() >= deadline { return false }
+    if key.curve == "RSA" {
+        let v: view Vec<Vec<u8>> = key.rsa
+        if v.len() != 2 && v.len() != 8 { return false }
+        if !rsa_key_ok(v[0], v[1]) { return false }
+        if v.len() == 2 { return true }
+        for i in 0..v.len() { if v[i].len() > 512 { return false } }
+        let tag = rsa_tag(v)
+        if find(tag) is .Some(previous) && previous.matches(tag) {
+            key.prepared = .Some(previous.clone())
+            return true
+        }
+        let mont = std.bytes.Bytes.new()
+        defer mont.zeroize()
+        if !rsa_private_validate_until(v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],mut mont,deadline) { return false }
+        if deadline != std.u64.MAX && std.perf.now_ns() >= deadline { return false }
+        key.prepared = .Some(PreparedRsa { tag, mont: std.slice.to_vec(mont.view_of()) })
+        return true
+    }
+    if is_ec(key.curve) && !key.point.is_empty() && key.point[0] != 4 {
+        let point = expand_point(key.curve,key.point) catch { OperationError {} => return false }
+        key.point = move point
+    }
+    if !key.secret.is_empty() {
+        let computed = public_point(key.curve, key.secret) catch { OperationError {} => return false }
+        if !key.point.is_empty() && !std.crypto.ct_eq(computed, key.point) { return false }
+        key.point = move computed
+        return true
+    }
+    match key.curve {
+        "P-256" => ec_point_valid(.P256, key.point)
+        "P-384" => ec_point_valid(.P384, key.point)
+        "P-521" => p521_valid(key.point)
+        "X25519" | "Ed25519" => key.point.len() == 32
+        _ => false
+    }
+}
+
+pub fn agreement(k: Key, peer: Key) -> Vec<u8> fails { OperationError } {
+    if k.curve != peer.curve || k.secret.is_empty() || k.secret.len() != curve_size(k.curve) || peer.is_private() { fail OperationError {} }
+    if k.curve == "P-521" { return p521_key(k.secret,peer.point,true)? }
+    let out = std.bytes.Bytes.new()
+    match k.curve {
+        "X25519" => {
+            if peer.point.len() != 32 { fail OperationError {} }
+            let raw = std.crypto.x25519_shared(array32(k.secret), array32(peer.point)) catch { _ => fail OperationError {} }
+            out.push_bytes(raw)
+            std.mem.volatile_zero(mut raw)
+        }
+        "P-256" => {
+            if !p256_scalar_valid(array32(k.secret)) { fail OperationError {} }
+            let shared = p256_shared(array32(k.secret), peer.point) catch { _ => fail OperationError {} }
+            out.push_bytes(shared.bytes)
+            shared.wipe()
+        }
+        "P-384" => {
+            if !p384_scalar_valid(array48(k.secret)) { fail OperationError {} }
+            let shared = p384_shared(array48(k.secret), peer.point) catch { _ => fail OperationError {} }
+            out.push_bytes(shared.bytes)
+            shared.wipe()
+        }
+        _ => fail OperationError {}
+    }
+    out.into_vec()
+}
+
+priv fn oid(curve: str) -> Vec<u8> {
+    match curve {
+        "Ed25519" => b"\x2b\x65\x70"
+        "X25519" => b"\x2b\x65\x6e"
+        "P-256" => b"\x2a\x86\x48\xce\x3d\x03\x01\x07"
+        "P-384" => b"\x2b\x81\x04\x00\x22"
+        "P-521" => b"\x2b\x81\x04\x00\x23"
+        "RSA" => b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01"
+        "EC" => b"\x2a\x86\x48\xce\x3d\x02\x01"
+        _ => []
+    }
+}
+priv fn is_ec(curve: str) -> bool { curve == "P-256" || curve == "P-384" || curve == "P-521" }
+priv fn read_oid(mut r: DerReader, data: [u8], name: str) fails { BadDer } {
+    let v = r.expect(data, DER_OID)?
+    if !std.bytes.eq(span_bytes(data, v.body), oid(name)) { fail BadDer { at: 0 } }
+}
+priv fn read_point(mut r: DerReader, data: [u8]) -> Vec<u8> fails { BadDer } {
+    let bits = der_bits(data, r.expect(data, DER_BIT_STRING)?)?
+    if bits.unused != 0 { fail BadDer { at: 0 } }
+    std.slice.to_vec(span_bytes(data, bits.bytes))
+}
+priv fn read_seq(mut r: DerReader, data: [u8]) -> DerReader fails { BadDer } {
+    let item = r.expect(data, DER_SEQUENCE)?
+    r.enter(item)?
+}
+priv fn read_version(mut r: DerReader, data: [u8], n: u64) fails { BadDer } {
+    if der_u64(data, r.expect(data, DER_INTEGER)?)? != n { fail BadDer { at: 0 } }
+}
+
+/// Parse the algorithm identifier as well as the payload. A private key
+/// with an embedded public point must agree with that point.
+pub fn parse_der(curve: str, data: [u8], private: bool) -> Key fails { BadDer } {
+    parse_der_with(curve,data,private,{ _ => .None })?
+}
+
+pub fn parse_der_with(curve: str, data: [u8], private: bool, find: [u8;32] -> Option<PreparedRsa>) -> Key fails { BadDer } {
+    parse_der_before(curve,data,private,std.u64.MAX,find)?
+}
+
+pub fn parse_der_before(curve: str, data: [u8], private: bool, deadline:u64, find: [u8;32] -> Option<PreparedRsa>) -> Key fails { BadDer } {
+    if data.len() > 8192 || (curve_size(curve) == 0 && curve != "RSA") { fail BadDer { at: 0 } }
+    let top = DerReader.new(data)
+    let seq = read_seq(mut top, data)?
+    top.finish()?
+    if private { read_version(mut seq, data, 0)? }
+    let alg = read_seq(mut seq, data)?
+    if is_ec(curve) { read_oid(mut alg, data, "EC")? }
+    read_oid(mut alg, data, curve)?
+    if curve == "RSA" && !alg.done() { der_null(data, alg.expect(data, DER_NULL)?)? }
+    alg.finish()?
+    let body = if private {
+        let field = seq.expect(data, DER_OCTET_STRING)?
+        std.slice.to_vec(span_bytes(data, field.body))
+    } else { read_point(mut seq, data)? }
+    seq.finish()?
+    let key = Key { curve: curve.clone() }
+    let inner = DerReader.new(body)
+    if curve == "RSA" {
+        let r = read_seq(mut inner, body)?
+        if private { read_version(mut r, body, 0)? }
+        let count: u64 = if private { 8 } else { 2 }
+        for i in 0..count {
+            let item = r.expect(body, DER_INTEGER)?
+            let mag = der_uint(body, item)?
+            key.rsa.push(std.slice.to_vec(span_bytes(body, mag)))
+        }
+        r.finish()?
+    } else if !private {
+        key.point = body.clone()
+        if !validate(mut key) { fail BadDer { at: 0 } }
+        return key
+    } else if is_ec(curve) {
+        let r = read_seq(mut inner, body)?
+        read_version(mut r, body, 1)?
+        let scalar = r.expect(body, DER_OCTET_STRING)?
+        key.secret = std.slice.to_vec(span_bytes(body, scalar.body))
+        if r.peek(body) is .Some(0xa0) {
+            let params = r.expect(body, 0xa0)?
+            let reader = r.enter(params)?
+            read_oid(mut reader, body, curve)?
+            reader.finish()?
+        }
+        if !r.done() {
+            let item = r.expect(body, 0xa1)?
+            let point = r.enter(item)?
+            key.point = read_point(mut point, body)?
+            point.finish()?
+        }
+        r.finish()?
+    } else {
+        let scalar = inner.expect(body, DER_OCTET_STRING)?
+        key.secret = std.slice.to_vec(span_bytes(body, scalar.body))
+    }
+    inner.finish()?
+    if key.is_private() != private || !validate_before(mut key,deadline,find) { fail BadDer { at: 0 } }
+    key
+}
+
+priv fn tlv(mut b: std.bytes.Bytes, tag: u8, value: [u8]) {
+    b.push_byte(tag)
+    let n = value.len()
+    if n < 128 { b.push_byte(n.to_u8()) }
+    else if n < 256 { b.push_byte(0x81); b.push_byte(n.to_u8()) }
+    else { b.push_byte(0x82); b.push_u16_be(n.to_u16()) }
+    b.push_bytes(value)
+}
+priv fn write_point(mut b: std.bytes.Bytes, point: [u8]) {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0)
+    body.push_bytes(point)
+    tlv(mut b, DER_BIT_STRING, body)
+}
+pub fn encode_der(k: Key) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let alg = std.bytes.Bytes.new()
+    let encoded = std.bytes.Bytes.new()
+    if k.is_private() { tlv(mut body, DER_INTEGER, b"\0") }
+    if is_ec(k.curve) { tlv(mut alg, DER_OID, oid("EC")) }
+    tlv(mut alg, DER_OID, oid(k.curve))
+    if k.curve == "RSA" { tlv(mut alg, DER_NULL, "") }
+    tlv(mut body, DER_SEQUENCE, alg)
+    if k.curve == "RSA" {
+        let fields = std.bytes.Bytes.new()
+        if k.is_private() { tlv(mut fields, DER_INTEGER, b"\0") }
+        for mag in k.rsa {
+            let num = std.bytes.Bytes.new()
+            if !mag.is_empty() && mag[0] >= 128 { num.push_byte(0) }
+            num.push_bytes(mag)
+            tlv(mut fields, DER_INTEGER, num)
+        }
+        let data = std.bytes.Bytes.new()
+        tlv(mut data, DER_SEQUENCE, fields)
+        if k.is_private() { tlv(mut body, DER_OCTET_STRING, data) } else { write_point(mut body, data) }
+    } else if !k.is_private() {
+        write_point(mut body, k.point)
+    } else {
+        let inner = std.bytes.Bytes.new()
+        if is_ec(k.curve) {
+            let parts = std.bytes.Bytes.new()
+            tlv(mut parts, DER_INTEGER, b"\x01")
+            tlv(mut parts, DER_OCTET_STRING, k.secret)
+            let pubkey = std.bytes.Bytes.new()
+            write_point(mut pubkey, k.point)
+            tlv(mut parts, 0xa1, pubkey)
+            tlv(mut inner, DER_SEQUENCE, parts)
+        } else { tlv(mut inner, DER_OCTET_STRING, k.secret) }
+        tlv(mut body, DER_OCTET_STRING, inner)
+    }
+    tlv(mut encoded, DER_SEQUENCE, body)
+    encoded.into_vec()
+}

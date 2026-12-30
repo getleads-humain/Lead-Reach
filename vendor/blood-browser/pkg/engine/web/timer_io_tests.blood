@@ -1,0 +1,23 @@
+namespace web
+
+test "polling for the body cannot starve the script blocking the parser" {
+    let io = net.Handle.offline()?
+    let answer = io.rx.sink()
+    defer answer.release()
+    let p = Page.open(move io, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html><head>
+        <script>let n=0; function check(){ if(!document.body && n++ < 1000) setTimeout(check,0) } check()</script>
+        <script src="/next.js"></script></head><body>ready
+        """, "https://example.test/")
+    assert p.host.view.scripts.blocking != NO_SLOT
+    let id = net.ReqId { raw: p.host.io.next_id }
+    let _ = answer.send(.Failed { id, kind: .Blocked, message: "offline" })
+    for i in 0..10 {
+        if p.host.view.scripts.blocking == NO_SLOT { break }
+        let _ = p.pump(deadline_in(100))
+    }
+    assert p.host.view.scripts.blocking == NO_SLOT
+    assert p.host.doc.find(dom.PAGE, base.atom.BODY).is_some()
+}

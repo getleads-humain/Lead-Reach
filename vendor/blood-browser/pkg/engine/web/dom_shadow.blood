@@ -1,0 +1,236 @@
+/// Shadow roots and slots.
+namespace web
+
+priv const HOST_TAGS: str = "article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span"
+
+pub fn Element_attach_shadow(mut rt: js.Runtime, this: base.NodeId, init: ShadowRootInit) -> base.NodeId fails { js.Throw } {
+    let e: view dom.Node = rt.host.doc.nodes[this.ix]
+    let name = base.own(rt.host.doc.atoms.text(e.name))
+    if !(e.ns is .Html) || !(valid_custom_name(name) || has_word(HOST_TAGS, name)) { fail dom_error(mut rt, "NotSupportedError", "This element does not support attachShadow") }
+    let d = feature_definition(rt.host, this)
+    if d is .Some(i) { if rt.host.dom.custom.defs[i].no_shadow { fail dom_error(mut rt, "NotSupportedError", "Shadow roots are disabled for this element") } }
+    let flags = (if init.mode is .Closed { dom.F_SHADOW_CLOSED } else { 0 }) | (if init.delegates_focus { dom.F_SHADOW_DELEGATES_FOCUS } else { 0 })
+        | (if init.serializable { dom.F_SHADOW_SERIALIZABLE } else { 0 }) | (if init.clonable { dom.F_SHADOW_CLONABLE } else { 0 })
+        | (if init.slot_assignment is .Manual { dom.F_SHADOW_MANUAL_SLOTS } else { 0 })
+    let old = e.shadow
+    if old.is_some() {
+        let was = rt.host.doc.nodes[old.ix].flags
+        if was & dom.F_SHADOW_DECLARATIVE == 0 || was & dom.F_SHADOW_CLOSED != flags & dom.F_SHADOW_CLOSED { fail dom_error(mut rt, "NotSupportedError", "Shadow root cannot be created on a host which already hosts a shadow tree.") }
+        replace_all(mut rt, old, base.NO_NODE)
+        rt.host.doc.nodes[old.ix].flags &= ~dom.F_SHADOW_DECLARATIVE
+        return old
+    }
+    let s = rt.host.doc.create_shadow(this, flags)
+    let owner = rt.host.doc.nodes[this.ix].owner
+    rt.host.doc.nodes[s.ix].owner = owner
+    let registry = if init.custom_element_registry is .Some(r) { r.ix } else { registry_of(rt.host, owner) }
+    associate(mut rt.host, s, registry)
+    s
+}
+
+pub fn Element_shadow_root(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let s = d.nodes[this.ix].shadow
+    if s.is_some() && d.nodes[s.ix].flags & dom.F_SHADOW_CLOSED != 0 { base.NO_NODE } else { s }
+}
+
+priv fn has_flag(d: dom.Document, n: base.NodeId, f: u32) -> bool { d.nodes[n.ix].flags & f != 0 }
+pub fn ShadowRoot_mode(d: dom.Document, this: base.NodeId) -> ShadowRootMode { if has_flag(d, this, dom.F_SHADOW_CLOSED) { .Closed } else { .Open } }
+pub fn ShadowRoot_delegates_focus(d: dom.Document, this: base.NodeId) -> bool { has_flag(d, this, dom.F_SHADOW_DELEGATES_FOCUS) }
+pub fn ShadowRoot_serializable(d: dom.Document, this: base.NodeId) -> bool { has_flag(d, this, dom.F_SHADOW_SERIALIZABLE) }
+pub fn ShadowRoot_clonable(d: dom.Document, this: base.NodeId) -> bool { has_flag(d, this, dom.F_SHADOW_CLONABLE) }
+pub fn ShadowRoot_slot_assignment(d: dom.Document, this: base.NodeId) -> SlotAssignmentMode { if has_flag(d, this, dom.F_SHADOW_MANUAL_SLOTS) { .Manual } else { .Named } }
+pub fn ShadowRoot_host(d: dom.Document, this: base.NodeId) -> base.NodeId { d.nodes[this.ix].host }
+
+/// A clonable shadow root goes along with its host.
+priv fn clone_shadow(mut rt: js.Runtime, from: base.NodeId, to: base.NodeId) {
+    let s = rt.host.doc.nodes[from.ix].shadow
+    if s.is_none() || !has_flag(rt.host.doc, s, dom.F_SHADOW_CLONABLE) || rt.host.doc.nodes[to.ix].shadow.is_some() { return }
+    let owner = rt.host.doc.nodes[to.ix].owner
+    let kept = rt.host.doc.nodes[s.ix].flags & (dom.F_SHADOW_CLOSED | dom.F_SHADOW_DELEGATES_FOCUS | dom.F_SHADOW_SERIALIZABLE | dom.F_SHADOW_CLONABLE | dom.F_SHADOW_MANUAL_SLOTS)
+    let made = rt.host.doc.create_shadow(to, kept)
+    rt.host.doc.nodes[made.ix].owner = owner
+    let registry = registry_of(rt.host, s)
+    associate(mut rt.host, made, registry)
+    let c = rt.host.doc.nodes[s.ix].first
+    while c.is_some() {
+        let x = clone_into(mut rt, c, true, owner)
+        rt.host.doc.append(made, x)
+        c = rt.host.doc.nodes[c.ix].next
+    }
+}
+
+// Slots. Which nodes a slot has is worked out when asked; the number of them is remembered, to know
+// when a slot has to hear that they changed.
+
+priv fn is_slot(d: dom.Document, n: base.NodeId) -> bool { d.is_element(n, base.atom.SLOT) }
+priv fn is_slottable(d: dom.Document, n: base.NodeId) -> bool { d.nodes[n.ix].kind is .Element | .Text | .CData }
+
+/// "Find a slot", for closed roots too.
+priv fn slot_of(h: Host, n: base.NodeId) -> base.NodeId {
+    let p = h.doc.nodes[n.ix].parent
+    if p.is_none() || !is_slottable(h.doc, n) { return base.NO_NODE }
+    let s = h.doc.nodes[p.ix].shadow
+    if s.is_none() { return s }
+    if has_flag(h.doc, s, dom.F_SHADOW_MANUAL_SLOTS) {
+        let m = h.dom.manual_slot.lookup(n.ix) ?? base.NO_NODE
+        return if m.is_some() && h.doc.root_of(m) == s { m } else { base.NO_NODE }
+    }
+    first_slot(h.doc, s, slot_name(h.doc, n))
+}
+priv fn slot_name(d: dom.Document, n: base.NodeId) -> view str { if d.nodes[n.ix].kind is .Element { attr_or_empty(d, n, base.atom.SLOT) } else { "" } }
+priv fn first_slot(d: dom.Document, shadow: base.NodeId, name: str) -> base.NodeId {
+    let at = d.next_in(shadow, shadow)
+    while at.is_some() {
+        if is_slot(d, at) && attr_or_empty(d, at, base.atom.NAME) == name { return at }
+        at = d.next_in(at, shadow)
+    }
+    base.NO_NODE
+}
+
+/// The nodes assigned to `slot`, in order.
+priv fn slot_nodes(h: Host, slot: base.NodeId) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    let root = h.doc.root_of(slot)
+    if !has_flag(h.doc, root, dom.F_SHADOW_ROOT) { return out }
+    let host = h.doc.nodes[root.ix].host
+    if has_flag(h.doc, root, dom.F_SHADOW_MANUAL_SLOTS) {
+        if h.dom.manual.get_view(slot.ix) is .Some(list) {
+            for i in 0..list.len() { if h.doc.nodes[list[i].ix].parent == host { out.push(list[i]) } }
+        }
+        return out
+    }
+    let name: view str = attr_or_empty(h.doc, slot, base.atom.NAME)
+    if first_slot(h.doc, root, name) != slot { return out }
+    let c = h.doc.nodes[host.ix].first
+    while c.is_some() {
+        if is_slottable(h.doc, c) && slot_name(h.doc, c) == name { out.push(c) }
+        c = h.doc.nodes[c.ix].next
+    }
+    out
+}
+
+/// "Signal a slot change".
+priv fn signal_slot(mut rt: js.Runtime, slot: base.NodeId) {
+    if !rt.host.dom.signals.contains(slot) { rt.host.dom.signals.push(slot) }
+    queue_notify(mut rt)
+}
+priv fn fire_slotchange(mut rt: js.Runtime, n: base.NodeId) { let _ = fire_event(mut rt, node_target(rt.host.doc, n), "slotchange", true, false, false) }
+
+/// Look at all slots under `top` again and signal those with more or fewer nodes than before.
+priv fn reassign(mut rt: js.Runtime, top: base.NodeId) {
+    let at = top
+    while at.is_some() {
+        if is_slot(rt.host.doc, at) {
+            let now = slot_nodes(rt.host, at).len().to_u32()
+            let was = rt.host.dom.slot_counts.lookup(at.ix) ?? 0
+            if now != was {
+                rt.host.dom.slot_counts.insert(at.ix, now)
+                signal_slot(mut rt, at)
+            }
+        }
+        at = rt.host.doc.next_in(at, top)
+    }
+}
+
+priv fn holds_slot(d: dom.Document, n: base.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if is_slot(d, at) { return true }
+        at = d.next_in(at, n)
+    }
+    false
+}
+
+priv fn count_slot(mut rt: js.Runtime, slot: base.NodeId, more: bool) {
+    let was = rt.host.dom.slot_counts.lookup(slot.ix) ?? 0
+    rt.host.dom.slot_counts.insert(slot.ix, if more { was + 1 } else if was > 0 { was - 1 } else { 0 })
+    signal_slot(mut rt, slot)
+}
+
+/// A slot shows its own children while nothing is assigned to it, so their changes count.
+priv fn fallback_changed(mut rt: js.Runtime, parent: base.NodeId) {
+    if is_slot(rt.host.doc, parent) && has_flag(rt.host.doc, rt.host.doc.root_of(parent), dom.F_SHADOW_ROOT) && slot_nodes(rt.host, parent).is_empty() { signal_slot(mut rt, parent) }
+}
+
+priv fn slots_inserted(mut rt: js.Runtime, parent: base.NodeId, n: base.NodeId) {
+    if rt.host.doc.nodes[parent.ix].shadow.is_some() {
+        let s = slot_of(rt.host, n)
+        if s.is_some() { count_slot(mut rt, s, true) }
+    }
+    fallback_changed(mut rt, parent)
+    if holds_slot(rt.host.doc, n) {
+        let root = rt.host.doc.root_of(n)
+        if has_flag(rt.host.doc, root, dom.F_SHADOW_ROOT) { reassign(mut rt, root) }
+    }
+}
+priv fn slots_removed(mut rt: js.Runtime, parent: base.NodeId, n: base.NodeId, slot: base.NodeId) {
+    if slot.is_some() { count_slot(mut rt, slot, false) }
+    fallback_changed(mut rt, parent)
+    if holds_slot(rt.host.doc, n) {
+        let root = rt.host.doc.root_of(parent)
+        if has_flag(rt.host.doc, root, dom.F_SHADOW_ROOT) { reassign(mut rt, root) }
+        reassign(mut rt, n)
+    }
+}
+priv fn slots_attr(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, old: Option<str>, now: Option<str>) {
+    if (old ?? "") == (now ?? "") { return }
+    if name == base.atom.NAME && is_slot(rt.host.doc, n) {
+        let root = rt.host.doc.root_of(n)
+        if has_flag(rt.host.doc, root, dom.F_SHADOW_ROOT) { reassign(mut rt, root) }
+    } else if name == base.atom.SLOT {
+        let p = rt.host.doc.nodes[n.ix].parent
+        if p.is_some() && rt.host.doc.nodes[p.ix].shadow.is_some() { reassign(mut rt, rt.host.doc.nodes[p.ix].shadow) }
+    }
+}
+
+pub fn Slottable_assigned_slot(rt: js.Runtime, this: base.NodeId) -> base.NodeId {
+    let s = slot_of(rt.host, this)
+    if s.is_some() && has_flag(rt.host.doc, rt.host.doc.root_of(s), dom.F_SHADOW_CLOSED) { base.NO_NODE } else { s }
+}
+
+/// "Find flattened slottables": slots in slots are opened, and fallback content counts.
+priv fn flattened(h: Host, slot: base.NodeId, depth: u32, mut out: Vec<base.NodeId>) {
+    if depth > 256 || !has_flag(h.doc, h.doc.root_of(slot), dom.F_SHADOW_ROOT) { return }
+    let list = slot_nodes(h, slot)
+    if list.is_empty() {
+        let c = h.doc.nodes[slot.ix].first
+        while c.is_some() {
+            if is_slottable(h.doc, c) { list.push(c) }
+            c = h.doc.nodes[c.ix].next
+        }
+    }
+    for n in list {
+        if is_slot(h.doc, n) && has_flag(h.doc, h.doc.root_of(n), dom.F_SHADOW_ROOT) { flattened(h, n, depth + 1, mut out) } else { out.push(n) }
+    }
+}
+
+pub fn HTMLSlotElement_assigned_nodes(rt: js.Runtime, this: base.NodeId, options: AssignedNodesOptions) -> Vec<base.NodeId> {
+    if !options.flatten { return slot_nodes(rt.host, this) }
+    let out: Vec<base.NodeId> = []
+    flattened(rt.host, this, 0, mut out)
+    out
+}
+pub fn HTMLSlotElement_assigned_elements(rt: js.Runtime, this: base.NodeId, options: AssignedNodesOptions) -> Vec<base.NodeId> {
+    let list = HTMLSlotElement_assigned_nodes(rt, this, options)
+    list.retain { n => rt.host.doc.nodes[n.ix].kind is .Element }
+    list
+}
+
+pub fn HTMLSlotElement_assign(mut rt: js.Runtime, this: base.NodeId, nodes: Vec<ElementOrText>) {
+    for n in rt.host.dom.manual.remove(this.ix) ?? [] { rt.host.dom.manual_slot.remove(n.ix) }
+    let list: Vec<base.NodeId> = []
+    for i in 0..nodes.len() {
+        let n = match nodes[i] { .Element(x) => x, .Text(x) => x }
+        if list.contains(n) { continue }
+        if rt.host.dom.manual_slot.remove(n.ix) is .Some(other) {
+            let rest = rt.host.dom.manual.remove(other.ix) ?? []
+            rest.retain { x => x != n }
+            rt.host.dom.manual.insert(other.ix, move rest)
+        }
+        rt.host.dom.manual_slot.insert(n.ix, this)
+        list.push(n)
+    }
+    rt.host.dom.manual.insert(this.ix, move list)
+    let root = rt.host.doc.root_of(this)
+    if has_flag(rt.host.doc, root, dom.F_SHADOW_ROOT) { reassign(mut rt, root) }
+}

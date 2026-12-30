@@ -1,0 +1,60 @@
+namespace web
+
+test "input: clipboard representations resolve asynchronously, blobs retain identity" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    var value='',item=new ClipboardItem({'text/plain': Promise.resolve('hi'),'web test/type':'custom'});
+    navigator.clipboard.write([item]).then(()=>navigator.clipboard.readText()).then(v=>value=v);
+    """)?
+    p.wait_for_function("value==='hi'", 500)?
+    assert p.evaluate("ClipboardItem.supports('web test/type')&&!ClipboardItem.supports('text/plain;foo=1')")? == "true"
+    let _ = p.evaluate("""
+    var b=new Blob(['ok'],{type:'text/html'}), flag=false;
+    new ClipboardItem({'text/html': b}).getType('text/html').then(v=>flag=v===b)
+    """)?
+    p.wait_for_function("flag", 500)?
+}
+
+test "input: transfer snapshots and removed items" {
+    verify_events("""
+    const t=new DataTransfer(),before=t.types;
+    const a=t.items.add('a','text/plain'),types=t.types;
+    t.setData('text','b');
+    const replaced=types!==t.types&&a.kind===''&&a.type===''&&t.getData('text')==='b';
+    t.setData('url','#comment\\nhttps://example.test/a\\nhttps://example.test/b');
+    before!==types&&replaced&&t.types===t.types&&Object.isFrozen(types)&&t.getData(' URL ')==='https://example.test/a'
+    ""","true")?
+}
+
+test "browser clipboard reads require a grant for this origin, including after revocation" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/"
+    rt.host.tools.on = true
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, """
+        var results = [], clip = navigator.clipboard;
+        function read() {
+            clip.readText().then(s => results.push(s), e => results.push(e.name));
+            clip.read().then(items => results.push(items.length), e => results.push(e.name));
+        }
+        clip.writeText('private');
+        navigator.permissions.query({name:'clipboard-read'}).then(p => results.push(p.state));
+        read();
+    """)?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "results.join() === 'prompt,NotAllowedError,NotAllowedError'")? == js.TRUE
+    rt.host.tools.grants = [PermissionOverride { name: "clipboard-read", origin: "https://other.test", state: "granted" }]
+    let _ = win_eval(mut rt, "results = []; read()")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "results.join() === 'NotAllowedError,NotAllowedError'")? == js.TRUE
+    rt.host.tools.grants[0].origin = "https://example.test"
+    let _ = win_eval(mut rt, "results = []; read()")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "results.join() === 'private,1'")? == js.TRUE
+    rt.host.tools.grants.clear()
+    let _ = win_eval(mut rt, "results = []; read()")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "results.join() === 'NotAllowedError,NotAllowedError'")? == js.TRUE
+}

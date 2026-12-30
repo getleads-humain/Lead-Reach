@@ -1,0 +1,113 @@
+namespace web
+
+@derive(Copy)
+priv enum GradientKind { Linear, Radial, Conic }
+
+pub struct CanvasGradient {
+    priv kind: GradientKind = .Linear
+    priv a: base.Point = base.Point { x: 0.0, y: 0.0 }
+    priv b: base.Point = base.Point { x: 0.0, y: 0.0 }
+    priv r0: f32 = 0.0
+    priv r1: f32 = 0.0
+    priv stops: Vec<raster.Stop> = []
+}
+
+priv fn cv_pt(x: f64, y: f64) -> base.Point { base.Point { x: x.to_f32(), y: y.to_f32() } }
+
+pub fn CanvasFillStrokeStyles_create_linear_gradient(mut rt: js.Runtime, x0: f64, y0: f64, x1: f64, y1: f64) -> Handle {
+    add_canvas_gradient(mut rt, CanvasGradient { a: cv_pt(x0,y0), b: cv_pt(x1,y1) })
+}
+pub fn CanvasFillStrokeStyles_create_radial_gradient(mut rt: js.Runtime, x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64) -> Handle fails { js.Throw } {
+    if r0 < 0.0 || r1 < 0.0 { fail cv_error(mut rt,"IndexSizeError") }
+    add_canvas_gradient(mut rt, CanvasGradient { kind: .Radial, a: cv_pt(x0,y0), b: cv_pt(x1,y1), r0: r0.to_f32(), r1: r1.to_f32() })
+}
+pub fn CanvasFillStrokeStyles_create_conic_gradient(mut rt: js.Runtime, start: f64, x: f64, y: f64) -> Handle {
+    add_canvas_gradient(mut rt, CanvasGradient { kind: .Conic, a: cv_pt(x,y), r0: (start + CV_TAU / 4.0).to_f32() })
+}
+
+pub fn CanvasGradient_add_color_stop(mut rt: js.Runtime, this: Handle, offset: f64, text: str) fails { js.Throw } {
+    if offset < 0.0 || offset > 1.0 { fail dom_error(mut rt, "IndexSizeError", "The provided value ($offset) is outside the range (0.0, 1.0).") }
+    let .Some(color) = cv_color(text) else { fail dom_error(mut rt, "SyntaxError", "The value provided ('$text') could not be parsed as a color.") }
+    let at = offset.to_f32()
+    let i = rt.host.slots.canvas_gradient.at[this.ix].stops.len()
+    if i >= 4096 { return }
+    // Stable for coincident stops. Most callers append in increasing order.
+    while i > 0 && rt.host.slots.canvas_gradient.at[this.ix].stops[i-1].at > at { i -= 1 }
+    if (try rt.host.slots.canvas_gradient.at[this.ix].stops.insert(i, raster.Stop { at, color })).is_err() { fail rt.range_error("Gradient stop limit") }
+}
+priv fn cv_gradient(g: CanvasGradient, alpha: f64, space: PredefinedColorSpace) -> raster.Source {
+    let stops = g.stops.clone()
+    if !(space is .Srgb) { for s in mut stops { s.color = cv_pigment(s.color,.None,space) } }
+    if alpha != 1.0 {
+        for s in mut stops { s.color.a = (s.color.a.to_f64() * alpha).round().to_u8() }
+    }
+    match g.kind {
+        .Linear => .Linear { from: g.a, to: g.b, stops: move stops, straight: true, spread: .Pad }
+        .Radial => .Radial { c0: g.a, c1: g.b, r0: g.r0, r1: g.r1, map: base.IDENTITY, stops: move stops, straight: true, spread: .Pad }
+        .Conic => .Conic { center: g.a, angle: g.r0, stops: move stops, straight: true, spread: .Pad }
+    }
+}
+
+pub fn CanvasShadowStyles_shadow_color(rt: js.Runtime, this: Ref) -> str { cv_color_text(cv(rt,this).state.shadow) }
+pub fn CanvasShadowStyles_set_shadow_color(mut rt: js.Runtime, this: Ref, value: str) {
+    if cv_ink(mut rt,this,value) is .Some(paint) { edit_cv(mut rt.host.slots,this) { mut c => c.state.shadow = paint.c } }
+}
+pub fn CanvasShadowStyles_shadow_blur(rt: js.Runtime, this: Ref) -> f64 { cv(rt,this).state.blur }
+pub fn CanvasShadowStyles_set_shadow_blur(mut rt: js.Runtime, this: Ref, n: f64) {
+    if n >= 0.0 && n.is_finite() { edit_cv(mut rt.host.slots,this) { mut c => c.state.blur = n } }
+}
+pub fn CanvasShadowStyles_shadow_offset_x(rt: js.Runtime, this: Ref) -> f64 { cv(rt,this).state.dx }
+pub fn CanvasShadowStyles_set_shadow_offset_x(mut rt: js.Runtime, this: Ref, n: f64) {
+    if n.is_finite() { edit_cv(mut rt.host.slots,this) { mut c => c.state.dx = n } }
+}
+pub fn CanvasShadowStyles_shadow_offset_y(rt: js.Runtime, this: Ref) -> f64 { cv(rt,this).state.dy }
+pub fn CanvasShadowStyles_set_shadow_offset_y(mut rt: js.Runtime, this: Ref, n: f64) {
+    if n.is_finite() { edit_cv(mut rt.host.slots,this) { mut c => c.state.dy = n } }
+}
+
+pub fn CanvasFilters_filter(rt: js.Runtime, this: Ref) -> str { cv(rt,this).state.filter.clone() }
+pub fn CanvasFilters_set_filter(mut rt: js.Runtime, this: Ref, value: str) {
+    let .Some(fs) = cv_filters(mut rt,this,value) else { return }
+    edit_cv(mut rt.host.slots,this) { mut c =>
+        c.state.filter = base.own(value)
+        c.state.filters = fs.clone()
+    }
+}
+
+priv fn cv_filters(mut rt: js.Runtime, this: Ref, value: str) -> Option<Vec<raster.Filter>> {
+    if value.len() > 8192 { return .None }
+    let src = css.tokenize(value.trim())
+    let v = css.parse_longhand(src, css.prop.FILTER, 0, (src.toks.len()-1).to_u32())?
+    let filters: Vec<css.Filter> = []
+    let env = cv_env(mut rt,this)
+    let media = media_of(rt.host.o,rt.host.view.size)
+    let parsed = css.canvas_value(v,media,cv(rt,this).state.text.size,env.root,false)
+    css.add_filter(mut filters,parsed,css.ColorCtx { cur:css.Paint { c:env.color } })
+    if filters.len() > 64 { return .None }
+    let fs: Vec<raster.Filter> = []
+    for f in filters {
+        match f {
+            .Blur(x) => fs.push(.Blur { x, y:x })
+            .DropShadow(s) => fs.push(.DropShadow { dx:s.dx, dy:s.dy, sigma:s.blur, color:s.color })
+            _ => fs.push(.Matrix(paint.color_filter(f)))
+        }
+    }
+    .Some(move fs)
+}
+
+priv fn cv_opaque(mut c: Drawing) {
+    if c.layers.is_empty() && !c.settings.alpha && c.state.blend is .Copy | .SrcIn | .SrcOut | .DstIn | .DstAtop | .DstOut | .Xor {
+        c.surface.edit_channels { mut px, mut fp =>
+            for i in 0..(px.len()/4) { px[i*4+3] = 255 }
+            // The byte preview had to clamp premultiplied channels to
+            // the old alpha. Recompute them for the opaque destination.
+            for i in 0..(fp.len()/4) {
+                // Leave opaque pixels alone: a second quantization through
+                // half can change a byte even outside this draw's clip.
+                if fp[i*4+3].to_f32() == 1.0 { continue }
+                for k in 0u64..3 { px[i*4+k] = cv_byte(fp[i*4+k].to_f32()) }
+                fp[i*4+3] = 1.0f32.to_f16()
+            }
+        }
+    }
+}

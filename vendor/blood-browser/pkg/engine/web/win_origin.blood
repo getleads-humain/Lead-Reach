@@ -1,0 +1,71 @@
+/// The `Origin` interface: an origin as a value to compare.
+namespace web
+
+/// `text` is its serialization, "" for an opaque one, which only equals itself.
+pub struct Origin { priv text: str = "", priv nonce: u64 = 0 }
+
+priv fn opaque_origin(mut rt: js.Runtime) -> Origin {
+    rt.host.platform.origins += 1
+    Origin { nonce: rt.host.platform.origins }
+}
+
+pub fn Origin_new(mut rt: js.Runtime) -> Handle {
+    let o = opaque_origin(mut rt)
+    add_origin(mut rt, move o)
+}
+
+/// From another origin, something of the platform that has one, or a URL. Anything else is a TypeError.
+pub fn Origin_from(mut rt: js.Runtime, value: js.Value) -> Handle fails { js.Throw } {
+    let text: Option<str> = .None
+    let r = unwrap(rt, value)
+    match r.cls {
+        CLS_ORIGIN => {
+            let o = rt.host.slots.origin.at[r.ix].clone()
+            return add_origin(mut rt, move o)
+        }
+        CLS_WINDOW | CLS_DEDICATED_WORKER_GLOBAL_SCOPE | CLS_SHARED_WORKER_GLOBAL_SCOPE | CLS_SERVICE_WORKER_GLOBAL_SCOPE => text = .Some(WindowOrWorkerGlobalScope_origin(rt))
+        CLS_URL => text = .Some(URL_origin(rt, Handle { ix: r.ix }))
+        CLS_HTML_ANCHOR_ELEMENT | CLS_HTML_AREA_ELEMENT => {
+            let n = r.as_node()
+            if rt.host.doc.has_attr(n, base.atom.HREF) { text = .Some(fetch_origin(rt.host.resolve(ha(rt.host.doc, n, "href")) ?? fail rt.type_error("Not a valid URL"))) }
+        }
+        CLS_MESSAGE_EVENT => {
+            let v = MessageEvent_origin(mut rt, Handle { ix: r.ix })
+            if v.is_string() { text = .Some(rt.to_utf8(v)) }
+        }
+        _ => if value.is_string() {
+            let s = rt.to_utf8(value)
+            if (try std.url.parse(s)) is .Ok(_) { text = .Some(fetch_origin(s)) }
+        }
+    }
+    let .Some(t) = text else { fail rt.type_error("Failed to execute 'from' on 'Origin': the value has no origin") }
+    let o = if t is "null" | "" { opaque_origin(mut rt) } else { Origin { text: t.clone() } }
+    add_origin(mut rt, move o)
+}
+
+pub fn Origin_opaque(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.origin.at[this.ix].text.is_empty() }
+
+pub fn Origin_is_same_origin(rt: js.Runtime, this: Handle, other: Handle) -> bool {
+    let a: view Origin = rt.host.slots.origin.at[this.ix]
+    let b: view Origin = rt.host.slots.origin.at[other.ix]
+    a.text == b.text && a.nonce == b.nonce
+}
+
+/// Same scheme and registrable domain, as far as that shows without the list of public suffixes: the
+/// last two labels of the host.
+pub fn Origin_is_same_site(rt: js.Runtime, this: Handle, other: Handle) -> bool {
+    if Origin_is_same_origin(rt, this, other) { return true }
+    let a: view Origin = rt.host.slots.origin.at[this.ix]
+    let b: view Origin = rt.host.slots.origin.at[other.ix]
+    if a.text.is_empty() || b.text.is_empty() { return false }
+    let u = std.url.parse(a.text) catch { std.Malformed { .. } => return false }
+    let v = std.url.parse(b.text) catch { std.Malformed { .. } => return false }
+    u.scheme == v.scheme && site_labels(u.host) == site_labels(v.host)
+}
+
+priv fn site_labels(host: str) -> str {
+    let last = host.rfind(".") ?? return base.own(host)
+    if numeric_end(host) { return base.own(host) }
+    let next = host[..last].rfind(".") ?? return base.own(host)
+    base.own(host[next + 1..])
+}

@@ -1,0 +1,167 @@
+/// What a page shows, as far as waiting for more depends on it.
+namespace web
+
+/// A picture that only elements outside the tree, without a box or a pixel large have, and whose arrival nobody listens for:
+/// how visits are counted. It can come or not.
+priv fn unseen_picture(h: Host, doc: u32, ix: u32, heaps: Vec<js.Runtime>) -> bool {
+    if ix >= h.images.len() || !h.images[ix].element_use || h.images[ix].style_use { return false }
+    for user in h.images[ix].users { if user != doc { return false } }
+    let v: view View = frame_view(h, doc)
+    let d: view dom.Document = frame_tree(h, doc)
+    let any = false
+    for k in v.images.keys_view() {
+        let .Some(use) = v.images.get_view(k) else { continue }
+        if use.ix != ix { continue }
+        any = true
+        let n = base.NodeId { ix: k }
+        if n.ix >= d.nodes.len() || link_hears(h, heaps, doc, n) { return false }
+        if !connected(d, n) || pixel(d, n) { continue }
+        let s = css.style_id(v.styles, n, .None)
+        if !v.styled || s == css.NO_STYLE || !(v.styles.pool[s].display is .None) { return false }
+    }
+    any
+}
+
+priv fn pixel(d: dom.Document, n: base.NodeId) -> bool {
+    let small: u32 = 0
+    for a in [base.atom.WIDTH, base.atom.HEIGHT] { if attr_or_empty(d, n, a).trim_view() is "0" | "1" | "0px" | "1px" { small += 1 } }
+    small == 2
+}
+
+/// `Host.waiting`, but for pictures that can't be seen.
+priv fn pictures_due(h: Host, heaps: Vec<js.Runtime>) -> bool {
+    for d in 0u32..h.documents() {
+        let left = frame_view(h, d).pending
+        if left == 0 || inactive_frame(h, d) { continue }
+        for id in h.loads.keys_view() {
+            if h.loads.get_view(id) is .Some(r) && r.doc == d && r.what is .Image(i) && unseen_picture(h, d, i, heaps) { left = left.saturating_sub(1) }
+        }
+        if left > 0 { return true }
+    }
+    false
+}
+
+/// What there is to see on the first screen, or in the document when nothing is laid out. `below`: letters elsewhere on the page.
+@derive(Copy)
+pub struct Sight { letters: u64 = 0, pictures: f32 = 0.0, bare: bool = true, below: u64 = 0 }
+
+/// Letters from which on a page says something, on the first screen and in a document as a whole.
+priv const SAYS: u64 = 60
+priv const SAYS_ALL: u64 = 200
+/// A gain smaller than these is a button, a badge or a counter.
+priv const GAIN: u64 = 40
+priv const GAIN_AREA: f32 = 0.05
+/// Further down only what is content: it makes the text of a page, though not its picture.
+priv const GAIN_BELOW: u64 = 80
+
+/// More words or pictures than `before`, or others in their place.
+pub fn Sight.gained(s: Sight, before: Sight) -> bool {
+    let more = if s.letters > before.letters { s.letters - before.letters } else { before.letters - s.letters }
+    let further = if s.below > before.below { s.below - before.below } else { before.below - s.below }
+    more >= GAIN || further >= GAIN_BELOW || (s.pictures - before.pictures).abs() >= GAIN_AREA || before.bare && !s.bare
+}
+
+/// An empty shell, a cover or a sign on the first screen that something is loading is `bare`: such a page is worth waiting for
+/// longer.
+priv fn page_shows(mut h: Host) -> Sight {
+    let out = Sight {}
+    if !h.o.visuals {
+        let n = h.doc.root
+        while n.is_some() {
+            let x: view dom.Node = h.doc.at(n)
+            if x.kind is .Element && (names_code(x.name) || x.name == base.atom.HEAD || x.name == base.atom.NOSCRIPT || x.name == base.atom.TEMPLATE) { n = h.doc.next_skipping(n, h.doc.root); continue }
+            if x.kind is .Text { out.letters += x.text.trim_view().len() }
+            n = h.doc.next_in(n, h.doc.root)
+        }
+        // A shadow tree isn't looked into: then it says enough.
+        out.bare = out.letters < SAYS_ALL && h.doc.shadows == 0
+        return out
+    }
+    h.ensure_layout()
+    let screen = base.Rect { x: h.view.scroll.x, y: h.view.scroll.y, w: h.view.size.w, h: h.view.size.h }
+    let area = std.f32.max(1.0, screen.w * screen.h)
+    let sign = false
+    for b in 0..h.view.tree.boxes.len().to_u32() {
+        let x: view layout.LBox = h.view.tree.boxes[b]
+        if x.style >= h.view.styles.pool.len() { continue }
+        let t = h.view.styles.pool[x.style].text
+        if t < h.view.styles.texts.len() && !(h.view.styles.texts[t].visibility is .Visible) { continue }
+        if !(x.kind is .Text) && !sign && x.node.is_some() && x.pseudo is .None && loading(h.doc, x.node) {
+            let r = h.view.tree.page_rect(b).intersect(screen)
+            sign = r.w >= 4.0 && r.h >= 4.0
+        }
+        if !(x.kind is .Text | .Replaced) { continue }
+        if x.kind is .Text {
+            if x.text_to <= x.text_from + 1 { continue }
+            let owner = line_owner(h, b)
+            if owner == layout.NONE { continue }
+            let count = (x.text_to - x.text_from).to_u64()
+            if h.view.tree.page_rect(owner).intersect(screen).is_empty() { out.below += count } else { out.letters += count }
+        } else {
+            let r = h.view.tree.page_rect(b).intersect(screen)
+            if !r.is_empty() { out.pictures += r.w * r.h / area }
+        }
+    }
+    out.bare = sign || out.letters < SAYS && out.pictures < 0.15 || under_cover(mut h, area)
+    out
+}
+
+/// A script of the page's own site is on its way.
+priv fn own_code_due(h: Host) -> bool {
+    for id in h.loads.keys_view() {
+        let .Some(r) = h.loads.get_view(id) else { continue }
+        if !(r.what is .Script(_)) || r.doc >= h.documents() { continue }
+        let .Script(i) = r.what else { continue }
+        let v: view View = frame_view(h, r.doc)
+        if i < v.scripts.items.len().to_u32() && own_site(v.scripts.items[i].url, frame_tree(h, r.doc).url) { return true }
+    }
+    false
+}
+
+priv fn site_host(url: str) -> str {
+    let at = (url.find("://") ?? return "") + 3
+    let end = at
+    while end < url.len() && !(url.byte(end) is '/' | '?' | '#' | ':') { end += 1 }
+    let host = lower(url[at..end])
+    if host.starts_with("www.") { base.own(host[4..]) } else { host }
+}
+
+/// The same host, or one below the other.
+priv fn own_site(a: str, b: str) -> bool {
+    let x = site_host(a)
+    let y = site_host(b)
+    x != "" && y != "" && (x == y || x.ends_with(".$y") || y.ends_with(".$x"))
+}
+
+/// Something without words that lies over nearly all of the screen.
+priv fn under_cover(mut h: Host, area: f32) -> bool {
+    let hits: u32 = 0
+    for j in 0u32..3 {
+        for i in 0u32..4 {
+            let n = hit_test(mut h, h.view.size.w * (i.to_f32() + 0.5) / 4.0, h.view.size.h * (j.to_f32() + 0.5) / 3.0)
+            let at = n
+            for _ in 0..24 {
+                if at.is_none() || at.ix >= h.view.tree.of_node.len() { break }
+                let b = h.view.tree.of_node[at.ix]
+                if b != layout.NONE && h.view.tree.boxes[b].style < h.view.styles.pool.len() {
+                    let r = h.view.tree.page_rect(b)
+                    let fixed = h.view.styles.pool[h.view.tree.boxes[b].style].position is .Fixed | .Absolute
+                    if fixed && r.w * r.h >= area * 0.8 && h.doc.text_content(at).trim_view().len() < 40 { hits += 1; break }
+                }
+                at = h.doc.at(at).parent
+            }
+        }
+    }
+    hits >= 8
+}
+
+/// ARIA's word for it, or a name that says so.
+priv fn loading(d: dom.Document, n: base.NodeId) -> bool {
+    if d.atoms.find("aria-busy") is .Some(a) && attr_or_empty(d, n, a) == "true" { return true }
+    for a in [base.atom.CLASS, base.atom.ID] {
+        let name = lower(attr_or_empty(d, n, a))
+        if name.contains("lazy") { continue }
+        for word in ["skeleton", "spinner", "loading", "loader", "shimmer"] { if name.contains(word) { return true } }
+    }
+    false
+}

@@ -1,0 +1,35 @@
+namespace js.json
+
+test "JSON validates containers and strict numeric syntax" {
+    validate(" \r\n{\"x\": [true, false, null, {}, [], -0.02e+3], \"x\":1e999}\t")?
+    let bad: Vec<str> = ["", "01", ".1", "1.", "1e", "-.0", "Infinity", "[,]", "[1,]", "[1 2]", "true false",
+        "nullx", "{a:0}", "{\"x\":}", "{\"x\":0,}", "\"\\x00\"", "\"\\u123\"", "\"\n\"", "/*x*/0"]
+    for s in bad { assert (try validate(s)).is_err() }
+    let b = std.bytes.Bytes.new()
+    for i in 0..20000 { b.push_byte('[') }
+    for i in 0..20000 { b.push_byte(']') }
+    validate(b)?
+}
+
+test "JSON preserves escaped and raw lone surrogates and combines pairs" {
+    let v: Vec<u16> = []
+    unquote("\"\\uD800\\ud83d\\ude00\\uDC00\\u0000\\/\\n\"", mut v)?
+    let out = std.bytes.Bytes.new()
+    quote(mut out, v)
+    assert out.to_str()? == "\"\\ud800😀\\udc00\\u0000/\\n\""
+    let raw = std.utf16.utf16_to_wtf8([34, 0xd812, 34])
+    validate(raw)?
+    v.clear()
+    unquote(raw, mut v)?
+    assert v.len() == 1 && v[0] == 0xd812
+    assert (try validate(b"\"\xff\"")).is_err()
+}
+
+test "JSON token offsets include quotes and exclude whitespace" {
+    let b = "  \"雪\\u00ff\" "
+    let t = scan(b, 0)?
+    assert t.kind == .String && t.start == 2 && t.end == b.len() - 1 && t.escaped
+    let out = std.bytes.Bytes.new()
+    quote_latin1(mut out, b"\x01\xff\"")
+    assert out.to_str()? == "\"\\u0001ÿ\\\"\""
+}

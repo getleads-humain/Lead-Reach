@@ -1,0 +1,78 @@
+namespace layout
+
+test "stable viewport gutters narrow centered and fixed content even without a visible track" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    let a = d.create_element("aside")
+    d.append(d.root,root)
+    d.append(root,a)
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let cases:Vec<(str,f32)> = [("html{scrollbar-gutter:stable}",15.0),
+                 ("html{scrollbar-gutter:stable both-edges;scrollbar-width:thin}",20.0),
+                 ("html{scrollbar-gutter:stable}::-webkit-scrollbar{width:7px}",7.0),
+                 ("html{scrollbar-gutter:stable;scrollbar-width:none}",0.0)]
+    for pair in cases {
+        let css_text = pair.0
+        e.set_sheets([css.parse_sheet("$css_text aside{position:fixed;inset:0}","")])
+        let s = e.style_all(mut d)
+        let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:500.0,h:400.0 } })
+        assert rect(t,root.ix).w == 500.0 - pair.1
+        assert rect(t,a.ix).w == 500.0 - pair.1
+        assert rect(t,a.ix).x == (if pair.1 == 20.0 { 10.0 } else { 0.0 })
+        assert t.page.w == 500.0
+    }
+}
+
+test "stable viewport gutters narrow flow and fixed positioning, not viewport units" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let a = d.create_element("div")
+    let b = d.create_element("main")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(h,b)
+    d.set_attr(a,base.atom.STYLE,"position:fixed;inset:0")
+    d.set_attr(b,base.atom.STYLE,"width:100vw")
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media {width:300.0,height:200.0})
+    for sample in [("auto",300.0f32,0.0f32),("stable",285.0,0.0),("stable both-edges",270.0,15.0),
+                   ("stable;scrollbar-width:thin",290.0,0.0),("stable;scrollbar-width:none",300.0,0.0)] {
+        d.set_attr(h,base.atom.STYLE,"scrollbar-gutter:${sample.0}")
+        let s = e.style_all(mut d)
+        let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:300.0,h:200.0 } })
+        assert t.page_rect(t.of_node[h.ix]).w == sample.1
+        assert t.page_rect(t.of_node[a.ix]).w == sample.1
+        assert t.page_rect(t.of_node[a.ix]).x == sample.2
+        assert t.page_rect(t.of_node[b.ix]).w == 300.0
+        assert t.viewport.w == 300.0
+    }
+}
+
+test "nested stable gutters narrow percentage children without widening their border box" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let box = d.create_element("div")
+    let child = d.create_element("aside")
+    let overlay = d.create_element("section")
+    d.append(d.root,h)
+    d.append(h,box)
+    d.append(box,child)
+    d.append(box,overlay)
+    d.set_attr(child,base.atom.STYLE,"width:100%;height:20px")
+    d.set_attr(overlay,base.atom.STYLE,"position:absolute;inset:0")
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div::-webkit-scrollbar{width:7px}","")])
+    for sample in [("",0.0f32,173.0f32),("direction:rtl",7.0,173.0),
+        ("overflow:hidden;scrollbar-gutter:stable both-edges",7.0,166.0),
+        ("overflow:clip",0.0,180.0),("scrollbar-width:thin",0.0,170.0),("scrollbar-width:none",0.0,180.0)] {
+        d.set_attr(box,base.atom.STYLE,"position:relative;width:180px;overflow:auto;scrollbar-gutter:stable;${sample.0}")
+        let st = e.style_all(mut d)
+        let t = run(d,st,mut db,Map.new(),Options { viewport:base.Size { w:300.0,h:120.0 } })
+        assert rect(t,box.ix).w == 180.0
+        assert rect(t,child.ix).x == sample.1 && rect(t,child.ix).w == sample.2
+        assert rect(t,overlay.ix).x == sample.1 && rect(t,overlay.ix).w == sample.2
+        assert t.boxes[t.of_node[box.ix]].scroll_w == sample.2
+    }
+}

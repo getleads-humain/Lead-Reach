@@ -1,0 +1,17 @@
+namespace web
+
+/// The expected columns are Chrome's.
+test "areas name the lines around them, and the first line of a name counts" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><style>body{margin:0}.g{display:grid;grid-template-columns:repeat(4,50px);grid-template-areas:". a a b" "c a a b";width:300px;height:40px}i{display:block}</style>
+        <div class=g><i style="grid-area:a / a / a / a-end">1</i></div>
+        <div class=g><i style="grid-column:a-end / b-end">1</i></div>
+        <div class=g><i style="grid-column:1 / a-end">1</i></div>
+        <div class=g><i style="grid-column:c-start / a-start">1</i></div>
+        <div class=g style="grid-template-columns:50px [a-end] 50px 50px 50px"><i style="grid-column:1 / a-end">1</i></div>
+        <div class=g style="grid-template-columns:50px 50px 50px 50px [a-end]"><i style="grid-column:1 / a-end">1</i></div>
+        """)
+    assert run(mut rt, "Array.from(document.querySelectorAll('i'),e=>{const r=e.getBoundingClientRect();return r.x+'+'+r.width}).join(' ')") == "50+100 150+50 0+150 0+50 0+50 0+150"
+}

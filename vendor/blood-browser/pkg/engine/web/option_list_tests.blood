@@ -1,0 +1,28 @@
+namespace web
+
+test "HTML: select walks wrappers and a single optgroup in both directions" {
+    verify_page("<form><select></select></form>", """
+        let form = doc.body.firstChild, s = form.firstChild, options = s.options;
+        let wrap = s.appendChild(doc.createElement('div'));
+        let group = wrap.appendChild(doc.createElement('optgroup'));
+        let span = group.appendChild(doc.createElement('span'));
+        let a = span.appendChild(new Option('A')), b = s.appendChild(new Option('B'));
+        a.selected = true;
+        let nested = span.appendChild(doc.createElement('optgroup'));
+        let c = nested.appendChild(new Option('C'));
+        c.selected = true;
+        let blocked = J(options.length, a.form === form, b.index, c.form, s.value, c.selected);
+        wrap.appendChild(nested);
+        J(blocked, options.length, c.form === form, c.index, b.index)
+        """, "2,true,1,,A,true,3,true,1,2")?
+}
+
+test "HTML: only ungrouped first options can be placeholders through wrappers" {
+    verify_page("<select required></select>", """
+        let s = doc.body.firstChild, w = s.appendChild(doc.createElement('div'));
+        let o = w.appendChild(new Option('choose', ''));
+        let missing = s.validity.valueMissing;
+        w.appendChild(doc.createElement('optgroup')).appendChild(o);
+        J(missing, s.validity.valueMissing)
+        """, "true,false")?
+}

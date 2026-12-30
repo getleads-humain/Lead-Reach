@@ -1,0 +1,207 @@
+namespace html
+
+/// What a character reference stands for, and how much of its text it used.
+@derive(Copy, Eq)
+priv struct Ref {
+    /// Bytes used, counting the `&`. 0 when the text is no reference and stands for itself.
+    used: u64
+    c1: u32 = 0
+    /// Some names stand for two code points.
+    c2: u32 = 0
+}
+
+const NO_REF: Ref = Ref { used: 0 }
+
+@inline
+priv fn is_alpha(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_alnum(c: u8) -> bool { is_alpha(c) || is_digit(c) }
+
+/// Tab, LF, FF, CR and space.
+@inline
+priv fn is_space(c: u8) -> bool { (CHAR_CLASS[c] & C_SPACE) != 0 }
+
+@inline
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c | 32 } else { c } }
+
+/// No name is longer, so a longer run of letters needn't be kept.
+const MAX_REF_NAME: u64 = 32
+
+/// Read the reference at the start of `t`, which begins with `&` and holds at least everything up
+/// to the first byte that can't belong to it, or everything there is. `next` is the byte after
+/// `t`, 0 when there is none.
+priv fn read_ref(t: [u8], next: u8, in_attr: bool) -> Ref {
+    let n = t.len()
+    if n < 2 { return NO_REF }
+    if t[1] == '#' { return read_numeric(t) }
+    // Fast path for `;`-terminated named references (99.9% of HTML entities).
+    if t[n - 1] == ';' {
+        let m = n - 2
+        if m == 2 {
+            if t[1] == 'l' && t[2] == 't' { return Ref { used: 4, c1: '<' } }
+            if t[1] == 'g' && t[2] == 't' { return Ref { used: 4, c1: '>' } }
+        } else if m == 3 {
+            if t[1] == 'a' && t[2] == 'm' && t[3] == 'p' { return Ref { used: 5, c1: '&' } }
+        } else if m == 4 {
+            if t[1] == 'q' && t[2] == 'u' && t[3] == 'o' && t[4] == 't' { return Ref { used: 6, c1: '"' } }
+            if t[1] == 'n' && t[2] == 'b' && t[3] == 's' && t[4] == 'p' { return Ref { used: 6, c1: 0xA0 } }
+            if t[1] == 'a' && t[2] == 'p' && t[3] == 'o' && t[4] == 's' { return Ref { used: 6, c1: '\'' } }
+            if t[1] == 'c' && t[2] == 'o' && t[3] == 'p' && t[4] == 'y' { return Ref { used: 6, c1: 0xA9 } }
+        }
+        if m > 0 && m <= MAX_REF_NAME {
+            let h: u32 = 0
+            let ok = true
+            for k in 1..n - 1 {
+                if !is_alnum(t[k]) { ok = false; break }
+                h = h.wrapping_mul(31).wrapping_add(t[k].to_u32())
+            }
+            if ok {
+                let e = find_name(t[1..n - 1], h)
+                if e != 0 {
+                    let v = ENT_VALUE[e - 1]
+                    return Ref { used: n, c1: (v & 0xFF_FFFF).to_u32(), c2: ((v >> 24) & 0xFF_FFFF).to_u32() }
+                }
+            }
+        }
+    }
+    let best = NO_REF
+    let h: u32 = 0
+    let i: u64 = 1
+    while i < n && i <= MAX_REF_NAME && is_alnum(t[i]) {
+        h = h.wrapping_mul(31).wrapping_add(t[i].to_u32())
+        i += 1
+        let semi = i < n && t[i] == ';'
+        let e = find_name(t[1..i], h)
+        if e != 0 {
+            let v = ENT_VALUE[e - 1]
+            if semi || (v >> 48) != 0 {
+                best = Ref { used: if semi { i + 1 } else { i }, c1: (v & 0xFF_FFFF).to_u32(), c2: ((v >> 24) & 0xFF_FFFF).to_u32() }
+            }
+        }
+    }
+    if best.used == 0 { return best }
+    if in_attr && t[best.used - 1] != ';' {
+        let after = if best.used < n { t[best.used] } else { next }
+        if after == '=' || is_alnum(after) { return NO_REF }
+    }
+    best
+}
+
+/// Index + 1 in the table of names, or 0.
+priv fn find_name(name: [u8], h: u32) -> u64 {
+    let slot = (h.wrapping_mul(0x9E37_79B1) >> 19).to_u64()
+    while ENT_HASH[slot] != 0 {
+        let e = ENT_HASH[slot].to_u64()
+        let from = ENT_START[e - 1].to_u64()
+        let to = ENT_START[e].to_u64()
+        if to - from == name.len() && ENT_NAMES[from..to].eq(name) { return e }
+        slot = (slot + 1) & 8191
+    }
+    0
+}
+
+/// 0x80 to 0x9F as windows-1252 has them. 0 where the number stays as it is.
+const C1_FIX: [u32; 32] = [
+    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0,
+    0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
+]
+
+priv fn read_numeric(t: [u8]) -> Ref {
+    let i: u64 = 2
+    let n: u32 = 0
+    let hex = i < t.len() && (t[i] | 32) == 'x'
+    if hex { i += 1 }
+    let from = i
+    while i < t.len() {
+        let c = t[i]
+        let d: u8 = 0
+        if is_digit(c) { d = c - '0' } else if hex && (c | 32) >= 'a' && (c | 32) <= 'f' { d = (c | 32) - 'a' + 10 } else { break }
+        // Once out of range it stays out of range.
+        if n <= 0x10_FFFF { n = n * (if hex { 16 } else { 10 }) + d.to_u32() }
+        i += 1
+    }
+    if i == from { return NO_REF }
+    if i < t.len() && t[i] == ';' { i += 1 }
+    if n == 0 || n > 0x10_FFFF || (n >= 0xD800 && n <= 0xDFFF) { n = 0xFFFD }
+    if n >= 0x80 && n < 0xA0 && C1_FIX[n - 0x80] != 0 { n = C1_FIX[n - 0x80] }
+    Ref { used: i, c1: n }
+}
+
+/// How many bytes from `at`, where the `&` is, could belong to one reference. The answer reaches
+/// `b.len()` when more input could make it longer.
+priv fn ref_extent(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    if i < b.len() && b[i] == '#' {
+        i += 1
+        if i < b.len() && (b[i] | 32) == 'x' {
+            i += 1
+            while i < b.len() && (is_digit(b[i]) || ((b[i] | 32) >= 'a' && (b[i] | 32) <= 'f')) { i += 1 }
+        } else {
+            while i < b.len() && is_digit(b[i]) { i += 1 }
+        }
+    } else {
+        while i < b.len() && i - at <= MAX_REF_NAME && is_alnum(b[i]) { i += 1 }
+    }
+    if i < b.len() && b[i] == ';' { return i + 1 }
+    i
+}
+
+/// Add an attribute value or RCDATA text with its references resolved. All of it is here.
+priv fn push_decoded(mut out: str, text: str, in_attr: bool) {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let j = b.find_byte(i, b.len(), '&')
+        if j > i { out.push(text[i..j]) }
+        if j == b.len() { return }
+        let end = ref_extent(b, j)
+        let r = read_ref(b[j..end], if end < b.len() { b[end] } else { 0 }, in_attr)
+        if r.used == 0 {
+            out.push(text[j..end])
+            i = end
+        } else {
+            out.push_scalar(r.c1)
+            if r.c2 != 0 { out.push_scalar(r.c2) }
+            i = j + r.used
+        }
+    }
+}
+
+priv fn decoded(s: str, in_attr: bool) -> str {
+    let out: str = ""
+    push_decoded(mut out, s, in_attr)
+    out
+}
+
+test "character references" {
+    assert decoded("a &amp; b &lt;&#x41;&#66;&nbsp;", false) == "a & b <AB\u{a0}"
+    assert decoded("&notit; &notin; &not", false) == "\u{ac}it; \u{2209} \u{ac}"
+    assert decoded("&notit; &not=1 &not; &not", true) == "&notit; &not=1 \u{ac} \u{ac}"
+    assert decoded("&#0;&#x110000;&#xD800;&#128;&#99999999999999999999;", false) == "\u{fffd}\u{fffd}\u{fffd}\u{20ac}\u{fffd}"
+    assert decoded("&;&#;&#x;&bogus;&", false) == "&;&#;&#x;&bogus;&"
+    assert decoded("&NotEqualTilde;", false) == "\u{2242}\u{338}"
+}
+
+test "character references: numeric edge cases beyond the first test" {
+    assert decoded("&#x1F600;&#X41;&#x0a;", false) == "\u{1f600}A\n"
+    assert decoded("&#x3c;&#60;&#0000060;", false) == "<<<"
+    assert decoded("&#xD7FF;&#xE000;", false) == "\u{d7ff}\u{e000}"
+    assert decoded("&#x10FFFF;", false) == "\u{10ffff}"
+    assert decoded("&#129;&#141;&#143;&#144;&#157;", false) == "\u{81}\u{8d}\u{8f}\u{90}\u{9d}"
+    assert decoded("&#x;", false) == "&#x;"
+    assert decoded("&#xZ;", false) == "&#xZ;"
+}
+
+test "character references: named, ligatures and attribute rules" {
+    assert decoded("&frac12;&fjlig;", false) == "\u{bd}fj"
+    assert decoded("&amp", false) == "&"
+    assert decoded("&ampx", false) == "&x"
+    assert decoded("&ampx", true) == "&ampx"
+    assert decoded("&amp=1", true) == "&amp=1"
+    assert decoded("&NotEqualTilde;x", false) == "\u{2242}\u{338}x"
+    assert decoded("&;", false) == "&;"
+}

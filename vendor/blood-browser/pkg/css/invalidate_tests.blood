@@ -1,0 +1,558 @@
+namespace css
+
+test "batched class changes with unrelated relational rules stay local" {
+    let d = dom.Document.new()
+    let x = d.create_element("div")
+    let a = d.create_element("p")
+    let b = d.create_element("p")
+    d.append(d.root,x)
+    d.append(x,a)
+    d.append(x,b)
+    d.set_attr(a,base.atom.CLASS,"base")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    div:has(:is(.flag,[data-hit])) { width:80px }
+    .base + p { padding:5px }
+    .red { color:red }
+    ""","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let sibling = st.of_node[b.ix]
+    d.set_attr(a,base.atom.CLASS,"base small")
+    d.set_attr(a,base.atom.CLASS,"base red")
+    e.restyle(mut d,mut st)
+    assert st.local_edit == a && st.of_node[b.ix] == sibling
+    assert computed_text(st,a,.None,"color") == "rgb(255, 0, 0)"
+    d.set_attr(a,base.atom.CLASS,"flag")
+    e.restyle(mut d,mut st)
+    assert st.local_edit.is_none()
+    assert computed_text(st,x,.None,"width") == "80px"
+    assert computed_text(st,b,.None,"padding-left") == "0px"
+    d.set_attr(a,base.atom.CLASS,"red")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,x,.None,"width") == "auto"
+    let attr = d.atoms.intern("data-hit")
+    d.set_attr(a,attr,"x")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,x,.None,"width") == "80px"
+}
+
+test "a detached mutation batch needs no render but insertion and removal do" {
+    let d = dom.Document.new()
+    let parent = d.create_element("main")
+    d.append(d.root,parent)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("main:has(.on){width:72px}","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let child = d.create_element("span")
+    d.set_attr(child,base.atom.CLASS,"on")
+    let t = d.create_text("item")
+    d.append(child,t)
+    assert e.unchanged(d,mut st)
+    assert st.version == d.version && st.of_node[child.ix] == NO_STYLE
+    d.changes.clear()
+    d.append(parent,child)
+    assert !e.unchanged(d,mut st)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,parent,.None,"width") == "72px"
+    d.changes.clear()
+    d.set_attr(child,base.atom.CLASS,"on")
+    assert e.unchanged(d,mut st)
+    d.changes.clear()
+    d.remove(child)
+    d.set_text(t,"other")
+    assert !e.unchanged(d,mut st)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,parent,.None,"width") == "auto"
+}
+
+test "transition comparison retains changes from inheritance and conditional border width" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("span")
+    d.append(d.root,a)
+    d.append(a,b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("div{color:blue}span{border-width:5px;border-color:currentColor}div.x{color:red}div.x span{border-style:solid}","")])
+    let old = e.style_all(mut d)
+    let same = e.style_all(mut d)
+    assert changed_props(old,old.of_node[b.ix],same,same.of_node[b.ix]).is_empty()
+    d.set_attr(a,base.atom.CLASS,"x")
+    let now = e.style_all(mut d)
+    let ids = changed_props(old,old.of_node[b.ix],now,now.of_node[b.ix])
+    assert ids.contains(prop.COLOR)
+    assert ids.contains(prop.BORDER_TOP_COLOR)
+    assert ids.contains(prop.BORDER_LEFT_WIDTH)
+}
+
+test "relational invalidation distinguishes subject, sibling set and ancestor reads" {
+    let d = dom.Document.new()
+    let x = d.create_element("main")
+    let list = d.create_element("section")
+    let other = d.create_element("aside")
+    let a = d.create_element("i")
+    let b = d.create_element("i")
+    d.append(d.root,x)
+    d.append(x,list)
+    d.append(x,other)
+    d.append(list,a)
+    d.append(list,b)
+    let e = Engine.new(Media {})
+    e.set_selective_updates(true)
+    e.set_sheets([parse_sheet("""
+    section:has(.signal) + aside { width:42px }
+    i:first-child + i[class] { margin-left:3px }
+    i:is(.lead,.mark) ~ i { height:21px }
+    i:nth-child(2 of :not(.skip)) { padding-right:8px }
+    ""","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let original = st.of_node[other.ix]
+    d.set_attr(b,base.atom.CLASS,"plain")
+    e.restyle(mut d,mut st)
+    assert st.local_edit == b
+    assert computed_text(st,b,.None,"margin-left") == "3px"
+    d.set_attr(a,base.atom.CLASS,"lead")
+    e.restyle(mut d,mut st)
+    assert st.local_edit.is_none() && st.of_node[other.ix] == original
+    assert computed_text(st,b,.None,"height") == "21px"
+    assert computed_text(st,b,.None,"padding-right") == "8px"
+    d.set_attr(a,base.atom.CLASS,"skip")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,b,.None,"height") == "auto"
+    assert computed_text(st,b,.None,"padding-right") == "0px"
+    d.set_attr(a,base.atom.CLASS,"signal")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,other,.None,"width") == "42px"
+    d.remove_attr(a,base.atom.CLASS,.None)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,other,.None,"width") == "auto"
+}
+
+test "unused root measurement updates descendants' computed property without replacing their styles" {
+    let d = dom.Document.new()
+    let x = d.create_element("html")
+    let a = d.create_element("p")
+    d.append(d.root,x)
+    d.append(x,a)
+    let e = Engine.new(Media {})
+    e.set_selective_updates(true)
+    let st = e.style_all(mut d)
+    let id = st.of_node[a.ix]
+    d.log_mutations = true
+    for v in ["13px","21.5px","10%"] {
+        d.set_attr(x,base.atom.STYLE,"--measure:$v")
+        assert e.unchanged(d,mut st)
+        assert st.of_node[a.ix] == id
+        assert computed_text(st,a,.None,"--measure") == v
+        d.changes.clear()
+    }
+    d.set_attr(a,base.atom.STYLE,"width:var(--measure)")
+    e.restyle(mut d,mut st)
+    d.changes.clear()
+    d.set_attr(x,base.atom.STYLE,"--measure:44px")
+    assert !e.unchanged(d,mut st)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,a,.None,"width") == "44px"
+}
+
+test "root style consumers and registered properties reject direct measurement writes" {
+    let d = dom.Document.new()
+    let x = d.create_element("html")
+    d.append(d.root,x)
+    let e = Engine.new(Media {})
+    e.set_selective_updates(true)
+    d.log_mutations = true
+    for source in ["[style] { color:red }","p{--local:var(--v)}","html::after{content:attr(style)}",
+                   "p{--v:inherit}","@property --v { syntax:'<length>';initial-value:2px;inherits:false }"] {
+        e.set_sheets([parse_sheet(source,"")])
+        d.remove_attr(x,base.atom.STYLE,.None)
+        let st = e.style_all(mut d)
+        d.changes.clear()
+        d.set_attr(x,base.atom.STYLE,"--v:16px")
+        assert !e.unchanged(d,mut st)
+    }
+}
+
+test "switching journal handling invalidates the index" {
+    let d = dom.Document.new()
+    let x = d.create_element("html")
+    d.append(d.root,x)
+    let e = Engine.new(Media {})
+    assert e.selective_updates()
+    e.set_selective_updates(false)
+    assert !e.selective_updates()
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    d.set_attr(x,base.atom.STYLE,"--probe:3px")
+    assert !e.unchanged(d,mut st)
+    e.set_selective_updates(true)
+    assert !e.unchanged(d,mut st)
+    e.restyle(mut d,mut st)
+    d.changes.clear()
+    d.set_attr(x,base.atom.STYLE,"--probe:4px")
+    assert e.unchanged(d,mut st)
+    e.set_selective_updates(false)
+    assert !e.selective_updates()
+    d.changes.clear()
+    d.set_attr(x,base.atom.STYLE,"--probe:5px")
+    assert !e.unchanged(d,mut st)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,x,.None,"--probe") == "5px"
+}
+
+test "mixed journal uses the same escape checks for every connected target" {
+    let d = dom.Document.new()
+    let x = d.create_element("main")
+    let a = d.create_element("section")
+    let b = d.create_element("p")
+    let c = d.create_element("p")
+    d.append(d.root,x)
+    d.append(x,a)
+    d.append(x,b)
+    d.append(x,c)
+    let e = Engine.new(Media {})
+    e.set_selective_updates(true)
+    e.set_sheets([parse_sheet("""
+    section.hot { width:20px }
+    p[data-open] { margin-left:3px }
+    main:has([data-watch]) p { padding-right:11px }
+    section.trigger + p { padding-left:19px }
+    ""","")])
+    let st = e.style_all(mut d)
+    let spare = st.of_node[c.ix]
+    d.log_mutations = true
+    let detached = d.create_element("span")
+    d.set_attr(detached,base.atom.CLASS,"trigger")
+    d.set_attr(a,base.atom.CLASS,"hot")
+    let open = d.atoms.intern("data-open")
+    d.set_attr(b,open,"yes")
+    d.set_attr(b,base.atom.STYLE,"color:blue")
+    e.restyle(mut d,mut st)
+    assert st.local_edit.is_none() && st.of_node[c.ix] == spare
+    assert computed_text(st,a,.None,"width") == "20px"
+    assert computed_text(st,b,.None,"margin-left") == "3px"
+    assert computed_text(st,b,.None,"color") == "rgb(0, 0, 255)"
+    d.changes.clear()
+    d.set_attr(a,base.atom.CLASS,"trigger")
+    d.set_attr(b,base.atom.STYLE,"color:red")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,b,.None,"padding-left") == "19px"
+    d.changes.clear()
+    let watch = d.atoms.intern("data-watch")
+    d.set_attr(a,watch,"yes")
+    d.set_attr(b,base.atom.STYLE,"color:green")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,c,.None,"padding-right") == "11px"
+}
+
+test "root measurement cannot leak into a top-level sibling" {
+    let d = dom.Document.new()
+    let x = d.create_element("html")
+    let y = d.create_element("html")
+    d.append(d.root,x)
+    d.append(d.root,y)
+    let e = Engine.new(Media {})
+    e.set_selective_updates(true)
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    d.set_attr(x,base.atom.STYLE,"--measure:13px")
+    assert !e.unchanged(d,mut st)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,x,.None,"--measure") == "13px"
+    assert computed_text(st,y,.None,"--measure") == ""
+}
+
+test "id and attribute invalidation escape only through affected sibling selectors" {
+    let d = dom.Document.new()
+    let x = d.create_element("main")
+    let a = d.create_element("span")
+    let b = d.create_element("i")
+    d.append(d.root,x)
+    d.append(x,a)
+    d.append(x,b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("#key + i {width:17px} [title] ~ i {height:29px}","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let first = st.of_node[b.ix]
+    d.set_attr(a,base.atom.ID,"other")
+    e.restyle(mut d,mut st)
+    assert st.of_node[b.ix] == first
+    d.set_attr(a,base.atom.ID,"key")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,b,.None,"width") == "17px"
+    d.set_attr(a,base.atom.ID,"other")
+    d.set_attr(a,base.atom.TITLE,"tooltip")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,b,.None,"width") == "auto"
+    assert computed_text(st,b,.None,"height") == "29px"
+}
+
+test "position updates stay inside their list unless the parent state matters" {
+    let d = dom.Document.new()
+    let root = d.create_element("main")
+    let list = d.create_element("section")
+    let last = d.create_element("div")
+    let other = d.create_element("p")
+    d.append(d.root,root)
+    d.append(root,list)
+    d.append(list,last)
+    d.append(root,other)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("section > div:nth-child(even){width:14px}","")])
+    let s = e.style_all(mut d)
+    let outside = s.of_node[other.ix]
+    d.log_mutations = true
+    let first = d.create_element("div")
+    d.insert(list,first,last)
+    e.restyle(mut d,mut s)
+    assert computed_text(s,last,.None,"width") == "14px"
+    assert s.of_node[other.ix] == outside
+    e.set_sheets([parse_sheet("section:empty + p{height:81px}","")])
+    s = e.style_all(mut d)
+    d.remove(last)
+    d.remove(first)
+    e.restyle(mut d,mut s)
+    assert computed_text(s,other,.None,"height") == "81px"
+}
+
+test "mixed structure and attribute edits miss unrelated watchers but still reach old and new ancestors" {
+    let d = dom.Document.new()
+    let x = d.create_element("main")
+    let list = d.create_element("section")
+    let watched = d.create_element("aside")
+    let item = d.create_element("i")
+    let tail = d.create_element("i")
+    d.append(d.root,x)
+    d.append(x,list)
+    d.append(x,watched)
+    d.append(list,tail)
+    let e = Engine.new(Media {})
+    e.keep_old = true
+    e.set_sheets([parse_sheet("""
+    aside:has(> i) { height:33px }
+    .panel:focus-within { width:27px }
+    .entry + i { width:23px }
+    i:nth-child(even) { margin-top:12px }
+    ""","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    d.set_attr(item,base.atom.CLASS,"entry")
+    d.insert(list,item,tail)
+    d.set_attr(tail,base.atom.STYLE,"color:blue")
+    e.restyle(mut d,mut st)
+    assert e.take_old().is_none()
+    assert computed_text(st,tail,.None,"width") == "23px"
+    assert computed_text(st,tail,.None,"margin-top") == "12px"
+    d.changes.clear()
+    d.append(watched,item)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,watched,.None,"height") == "33px"
+    assert computed_text(st,tail,.None,"width") == "auto"
+    d.changes.clear()
+    d.append(list,item)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,watched,.None,"height") == "auto"
+}
+
+test "relative sibling and unkeyed ancestor watchers still see structural changes" {
+    let d = dom.Document.new()
+    let x = d.create_element("main")
+    let a = d.create_element("section")
+    let b = d.create_element("aside")
+    d.append(d.root,x)
+    d.append(x,a)
+    d.append(x,b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("section:has(+ aside i){width:53px}","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let i = d.create_element("i")
+    d.append(b,i)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,a,.None,"width") == "53px"
+    e.set_sheets([parse_sheet("*:has(i){height:44px}","")])
+    st = e.style_all(mut d)
+    assert computed_text(st,x,.None,"height") == "44px"
+    d.changes.clear()
+    d.remove(i)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,x,.None,"height") == "auto"
+    assert st.of_node[i.ix] == NO_STYLE
+}
+
+test "a class far above matters to :has(:is(.above .below))" {
+    let d = dom.Document.new()
+    let top = d.create_element("main")
+    let box = d.create_element("div")
+    let leaf = d.create_element("span")
+    d.append(d.root,top)
+    d.append(top,box)
+    d.append(box,leaf)
+    d.set_attr(leaf,base.atom.CLASS,"below")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("div:has(:is(.above .below)){width:72px}","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    d.set_attr(top,base.atom.CLASS,"above")
+    assert !e.unchanged(d,mut st)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,box,.None,"width") == "72px"
+}
+
+test "a node that comes into one element leaves others alone whose :has() has the same name" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let items:Vec<base.NodeId> = []
+    for _ in 0..50 {
+        let n = d.create_element("p")
+        d.set_attr(n,base.atom.CLASS,"a-pg")
+        d.append(root,n)
+        items.push(n)
+    }
+    let e = Engine.new(Media {})
+    e.explaining = true
+    e.set_sheets([parse_sheet("[class*=-pg]:not(:has(*)){width:5px}","")])
+    let s = e.style_all(mut d)
+    let _ = e.explain(mut s)
+    d.log_mutations = true
+    let b = d.create_element("b")
+    d.append(items[7],b)
+    e.restyle(mut d,mut s)
+    let (_,tally) = e.explain(mut s)
+    let sum:u64 = 0
+    for n in tally { sum += n }
+    assert sum <= 5
+    assert computed_text(s,items[7],.None,"width") == "auto" && computed_text(s,items[8],.None,"width") == "5px"
+    d.changes.clear()
+    d.remove(b)
+    e.restyle(mut d,mut s)
+    assert computed_text(s,items[7],.None,"width") == "5px"
+}
+
+test "a node that is named before it comes into the page restyles nobody else who has a class" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    for _ in 0..50 {
+        let n = d.create_element("p")
+        d.set_attr(n,base.atom.CLASS,"a")
+        d.append(root,n)
+    }
+    let e = Engine.new(Media {})
+    e.explaining = true
+    e.set_sheets([parse_sheet("[class*=b]{width:5px}[class] i{height:6px}","")])
+    let s = e.style_all(mut d)
+    let _ = e.explain(mut s)
+    d.log_mutations = true
+    let host = d.create_element("p")
+    let inner = d.create_element("i")
+    d.set_attr(host,base.atom.CLASS,"b")
+    d.append(host,inner)
+    d.append(root,host)
+    e.restyle(mut d,mut s)
+    let (_,tally) = e.explain(mut s)
+    let sum:u64 = 0
+    for n in tally { sum += n }
+    assert sum <= 8
+    assert computed_text(s,host,.None,"width") == "5px" && computed_text(s,inner,.None,"height") == "6px"
+}
+
+test "a :has() that speaks for elements without a name restyles inside of those that ask it" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let items:Vec<base.NodeId> = []
+    for i in 0..50 {
+        let n = d.create_element("p")
+        if i == 9 { d.set_attr(n,base.atom.CLASS,"box") }
+        d.append(n,d.create_element("u"))
+        d.append(root,n)
+        items.push(n)
+    }
+    let e = Engine.new(Media {})
+    e.explaining = true
+    e.set_sheets([parse_sheet(".box:has(> i + b) > :first-child{width:5px}","")])
+    let s = e.style_all(mut d)
+    let _ = e.explain(mut s)
+    d.log_mutations = true
+    d.append(items[7],d.create_element("b"))
+    e.restyle(mut d,mut s)
+    let (_,tally) = e.explain(mut s)
+    let sum:u64 = 0
+    for n in tally { sum += n }
+    assert sum <= 5
+    d.changes.clear()
+    d.append(items[9],d.create_element("i"))
+    d.append(items[9],d.create_element("b"))
+    e.restyle(mut d,mut s)
+    assert computed_text(s,d.at(items[9]).first,.None,"width") == "5px"
+}
+
+test "a hovered element concerns those inside of it by the name that the rule gives it" {
+    let d = dom.Document.new()
+    let x = d.create_element("main")
+    let row = d.create_element("p")
+    let cell = d.create_element("i")
+    d.append(d.root,x)
+    d.append(x,row)
+    d.append(row,cell)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("p:hover i { width:5px } .on:hover i { height:6px }","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    e.explaining = true
+    let _ = e.explain(mut st)
+    d.nodes[x.ix].flags |= dom.F_HOVER
+    d.note_state(x,true)
+    e.restyle(mut d,mut st)
+    // Only the hovered one was matched again.
+    assert e.explain(mut st).1 == [0u64,0,0,0,1]
+    d.nodes[row.ix].flags |= dom.F_HOVER
+    d.note_state(row,true)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,cell,.None,"width") == "5px"
+    d.set_attr(x,base.atom.CLASS,"on")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,cell,.None,"height") == "6px"
+    d.nodes[x.ix].flags &= ~dom.F_HOVER
+    d.note_state(x,true)
+    d.remove_attr(x,base.atom.CLASS,.None)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,cell,.None,"height") == "auto"
+}
+
+test "a text change before it does not hide from the slots that a child of the host came or went" {
+    let d = dom.Document.new()
+    let host = d.create_element("div")
+    d.append(d.root,host)
+    let text = d.create_text("a")
+    d.append(host,text)
+    let child = d.create_element("i")
+    d.set_attr(child,base.atom.SLOT,"s")
+    d.append(host,child)
+    let root = d.create_shadow(host,0)
+    let slot = d.create_element("slot")
+    d.set_attr(slot,base.atom.NAME,"s")
+    d.append(root,slot)
+    let sheet = parse_sheet("slot { width:1px } slot:has-slotted { width:5px }","")
+    sheet.in_tree(root)
+    let e = Engine.new(Media {})
+    e.discover_shadow_styles = false
+    e.set_sheets([move sheet])
+    let st = e.style_all(mut d)
+    assert computed_text(st,slot,.None,"width") == "5px"
+    d.log_mutations = true
+    for gone in [true,false] {
+        d.set_text(text,if gone { "b" } else { "c" })
+        if gone { d.remove(child) } else { d.append(host,child) }
+        e.restyle(mut d,mut st)
+        let fresh = e.style_all(mut d)
+        assert computed_text(fresh,slot,.None,"width") == (if gone { "1px" } else { "5px" })
+        assert first_difference(d,st,fresh) == ""
+        d.changes.clear()
+    }
+}

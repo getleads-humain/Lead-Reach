@@ -1,0 +1,247 @@
+/// When a script holds up the parser, run ahead without executing scripts
+/// or changing the tree seen by the page. A real request takes over either
+/// the in-flight response or the bytes already delivered to its preload.
+namespace web
+
+pub struct Speculation {
+    pub entries: Vec<Preload> = []
+    pub scan: Vec<Ahead> = []
+    pub buffered: u64 = 0
+    pub scanned: bool = false
+    pub fed:u64 = 0
+    /// Preload links whose load event comes with a request that isn't an owned `.Preload`: a second link for the same
+    /// file, or a link whose request a stylesheet or script took over.
+    pub waiting: Vec<(u64, base.NodeId)> = []
+    /// The address each prefetch link has had its event for: a link can be scanned more than once.
+    pub hinted: Map<u32, str> = Map.new()
+}
+
+pub struct Ahead { pub parser: html.Parser, pub doc: dom.Document, pub seen: u64, pub bytes: u64 = 0 }
+
+pub struct Preload {
+    pub url: str
+    pub dest: net.Dest
+    pub mode: net.Mode
+    pub credentials: net.Credentials
+    pub id: net.ReqId
+    pub csp_redirect: Option<net.CspRedirectPolicy> = .None
+    pub owner: base.NodeId = base.NO_NODE
+    pub used: bool = false
+    pub available: bool = false
+    pub failed: bool = false
+    pub head: Option<net.Head> = .None
+    pub body: Option<Vec<u8>> = .None
+}
+
+priv fn matches_request(e: Preload, req: net.Request) -> bool {
+    e.url == req.url && e.dest == req.dest && e.mode == req.mode && e.credentials == req.credentials
+}
+
+/// Guessing later requests must not use up the budget for a real link:
+/// its load handler may be what makes a stylesheet apply. Keep both
+/// sources bounded and share the existing cap on buffered response bytes.
+/// Scripts and stylesheets hold up the page, so most of them are asked for ahead; pictures have a smaller limit of their
+/// own, or a gallery would leave nothing for the scripts at the end of the document.
+priv const SCAN_LIMIT: u64 = 256
+priv const PICTURE_LIMIT: u64 = 48
+priv const LINK_LIMIT: u64 = 48
+
+/// Requests made ahead so far: scripts and stylesheets, pictures, and what the document's links declared.
+priv fn spent(spec: Speculation) -> (u64, u64, u64) {
+    let t = (0u64, 0u64, 0u64)
+    for e in spec.entries {
+        if e.owner.is_some() && !(e.dest is .Other) { t.2 += 1 }
+        else if e.dest is .Image { t.1 += 1 }
+        else { t.0 += 1 }
+    }
+    t
+}
+
+priv fn speculate(mut h: Host, move req: net.Request, declared: bool = false) {
+    if req.url.starts_with("blob:") { return }
+    let (files, pictures, links) = spent(h.view.spec)
+    if declared { if links >= LINK_LIMIT { return } }
+    else if req.dest is .Image { if pictures >= PICTURE_LIMIT { return } }
+    else if files >= SCAN_LIMIT { return }
+    for e in h.view.spec.entries { if matches_request(e, req) { return } }
+    let i = h.view.spec.entries.len().to_u32()
+    let item = Preload { url: req.url.clone(), dest: req.dest, mode: req.mode, credentials: req.credentials, id: net.ReqId { raw: 0 } }
+    h.view.spec.entries.push(move item)
+    let id = h.request(move req, .Preload(i))
+    h.view.spec.entries[i].id = id
+}
+
+priv fn claim(mut h: Host, req: net.Request, move what: Load, i: u64) -> net.ReqId {
+    let id = h.view.spec.entries[i].id
+    h.view.spec.entries[i].used = true
+    if h.loads.index_of_opt(id.raw) is .Some(k) {
+        let next = Pending { doc: h.at, what: move what }
+        h.loads.with_value_mut(k, { mut old => std.mem.swap(mut old.what, mut next.what) })
+        let owner = h.view.spec.entries[i].owner
+        if owner.is_some() { h.view.spec.waiting.push((id.raw, owner)) }
+        return id
+    }
+    if move std.mem.take(mut h.view.spec.entries[i].body) is .Some(bytes) {
+        let head = std.mem.take(mut h.view.spec.entries[i].head)
+        h.loads.insert(id.raw, Pending { doc: h.at, what: move what, head: move head })
+        h.active += 1
+        h.view.spec.buffered -= bytes.len()
+        h.backlog.push(.Done { id, bytes: move bytes })
+        return id
+    }
+    let other = h.io.start(req.clone())
+    h.loads.insert(other.raw, Pending { doc: h.at, what: move what })
+    h.active += 1
+    other
+}
+
+/// Bounded speculation. Pages without blocking scripts only walk the real tree.
+priv fn ahead(mut h: Host, more: [u8], finish: bool) {
+    let ix = h.view.scripts.blocking
+    if h.view.spec.scan.is_empty() {
+        if h.view.spec.scanned || ix == NO_SLOT || h.view.parser.is_empty() || h.doc.nodes.len() > 8192 || more.len() > 524288 { return }
+        if !(h.view.scripts.items[ix].state is .Loading) && !blocked(h) { return }
+        h.view.spec.scanned = true
+        h.view.spec.scan.push(Ahead { parser: h.view.parser[0].clone(), doc: h.doc.clone(), seen: h.doc.nodes.len() })
+    }
+    let a = h.view.spec.scan.pop() catch { NotFound {} => return }
+    if a.bytes > 524288 || spent(h.view.spec).0 >= SCAN_LIMIT { return }
+    if a.bytes != 0 && !more.is_empty() { a.parser.feed(mut a.doc, more) }
+    a.bytes = h.view.spec.fed.saturating_add(1)
+    if finish { a.parser.finish() }
+    while a.parser.run(mut a.doc) is .Script(_) {}
+    for i in a.seen..a.doc.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        if !(a.doc.at(n).kind is .Element) || !connected(a.doc, n) { continue }
+        let tag = a.doc.at(n).name
+        if tag == base.atom.BASE && a.doc.base_url.is_empty() {
+            if url_resolve(a.doc.url, attr_or_empty(a.doc, n, base.atom.HREF)) is .Some(u) { a.doc.base_url = u.text.clone() }
+            continue
+        }
+        let req = net.Request { url: "", referrer: h.doc.url.clone() }
+        let predicted: str = ""
+        let src: view str = attr_or_empty(a.doc, n, base.atom.SRC)
+        if tag == base.atom.LINK {
+            if !h.o.styles || a.doc.has_attr(n, base.atom.DISABLED) || !has_word(attr_or_empty(a.doc, n, base.atom.REL), "stylesheet")
+                || !media_ok(h, attr_or_empty(a.doc, n, base.atom.MEDIA)) { continue }
+            src = attr_or_empty(a.doc, n, base.atom.HREF)
+            req.dest = .Style
+            ask_with_cors(a.doc, n, mut req)
+        } else if tag == base.atom.SCRIPT {
+            let t = lower(attr_or_empty(a.doc, n, base.atom.TYPE).trim_view())
+            if !classic_type(t) && t != "module" { continue }
+            req.dest = .Script
+            if t == "module" || a.doc.has_attr(n, base.atom.CROSSORIGIN) {
+                req.mode = .Cors
+                if attr_or_empty(a.doc, n, base.atom.CROSSORIGIN) != "use-credentials" { req.credentials = .SameOrigin }
+            }
+        } else if tag == base.atom.IMG && h.o.visuals {
+            if a.doc.is_element(a.doc.at(n).parent, base.atom.PICTURE) { continue }
+            if !h.o.load_lazy && lower(attr_or_empty(a.doc, n, base.atom.LOADING)) == "lazy" { continue }
+            // Density selection needs only DPR. Do not guess layout
+            // widths or select a picture source before its media test.
+            if a.doc.attr(n,base.atom.SRCSET) is .Some(set) {
+                let (list,widths) = candidates(set,src.trim_view())
+                if widths { continue }
+                let .Some(best) = pick_candidate(list,0.0,h.o.scale) else { continue }
+                predicted = list[best.0].url.clone()
+                src = predicted
+            }
+            req.dest = .Image
+            if a.doc.has_attr(n, base.atom.CROSSORIGIN) {
+                req.mode = .Cors
+                if attr_or_empty(a.doc, n, base.atom.CROSSORIGIN) != "use-credentials" { req.credentials = .SameOrigin }
+            }
+        } else { continue }
+        if src.is_empty() { continue }
+        if resolve(a.doc, src) is .Some(url) {
+            req.url = url.clone()
+            let slow = tag == base.atom.SCRIPT && (a.doc.has_attr(n, base.atom.ASYNC) || a.doc.has_attr(n, base.atom.DEFER))
+            req.priority = fetch_priority(a.doc, n, if slow { .Low } else { .Auto })
+            speculate(mut h, move req)
+        }
+    }
+    a.seen = a.doc.nodes.len()
+    if !finish && a.seen < 16384 { h.view.spec.scan.push(move a) }
+}
+
+priv fn fetch_priority(d: dom.Document, n: base.NodeId, fallback: net.Priority) -> net.Priority {
+    if n.is_none() { return fallback }
+    let .Some(a) = d.atoms.find("fetchpriority") else { return fallback }
+    match lower(attr_or_empty(d, n, a)) {
+        "high" => .High, "low" => .Low, _ => fallback
+    }
+}
+
+/// A resource hint starts network work but doesn't itself delay load.
+/// Only speculate on destinations we can hand over with matching credentials.
+priv fn preload_link(mut h: Host, n: base.NodeId) {
+    let rel: view str = attr_or_empty(h.doc, n, base.atom.REL)
+    // A speculative navigation resource is useful to a long-lived
+    // browser, not a one-shot capture. Don't turn it into a load blocker.
+    if has_word(rel, "prefetch") && h.tools.out.is_some() && !h.view.opaque_origin {
+        let href = base.own(attr_or_empty(h.doc, n, base.atom.HREF))
+        if href.is_empty() || !media_ok(h, attr_or_empty(h.doc, n, base.atom.MEDIA)) { return }
+        let .Some(url) = h.resolve(href) else { return }
+        if !(url.starts_with("https://") || url.starts_with("http://")) || fetch_origin(h.doc.url) != fetch_origin(url) { return }
+        let req = net.Request { url: url.clone(), dest: .Other, referrer: h.doc.url.clone(), priority: .Low,
+            headers: [net.Header { name: "sec-purpose", value: "prefetch" }] }
+        let old = h.view.spec.entries.len()
+        speculate(mut h, move req)
+        if h.view.spec.entries.len() > old { h.view.spec.entries[old].owner = n }
+        return
+    }
+    let module = has_word(rel, "modulepreload")
+    if !module && !has_word(rel, "preload") {
+        // A hint for a page that a single capture never visits. Downloading it would be a waste, but scripts chain such
+        // links by their load events, so the event comes all the same.
+        if !has_word(rel,"prefetch") || !h.o.scripts || h.view.sandbox_scripts { return }
+        if !media_ok(h, attr_or_empty(h.doc,n,base.atom.MEDIA)) { return }
+        let href: view str = attr_or_empty(h.doc,n,base.atom.HREF)
+        if href.is_empty() { return }
+        let .Some(url) = h.resolve(href) else { return }
+        if !(url.starts_with("https://") || url.starts_with("http://")) || h.view.spec.hinted.get_view(n.ix) is .Some(old) && old == url { return }
+        h.view.spec.hinted.insert(n.ix, url)
+        h.view.scripts.resources.push((n, true))
+        return
+    }
+    if !media_ok(h, attr_or_empty(h.doc, n, base.atom.MEDIA)) { return }
+    let dest: net.Dest = if module { .Script } else {
+        let .Some(a) = h.doc.atoms.find("as") else { return }
+        match lower(attr_or_empty(h.doc, n, a)) {
+            "script" => .Script, "image" => .Image, "style" => .Style, "font" => .Font
+            _ => return
+        }
+    }
+    if (dest is .Image | .Font && !h.o.visuals) || (dest is .Script && (!h.o.scripts || h.view.sandbox_scripts)) { return }
+    let href: view str = attr_or_empty(h.doc, n, base.atom.HREF)
+    if href.is_empty() { return }
+    let .Some(url) = h.resolve(href) else { return }
+    let req = net.Request { url: url.clone(), dest, referrer: h.doc.url.clone(), priority: fetch_priority(h.doc, n, .Auto) }
+    if module || h.doc.has_attr(n, base.atom.CROSSORIGIN) {
+        req.mode = .Cors
+        if attr_or_empty(h.doc, n, base.atom.CROSSORIGIN) != "use-credentials" { req.credentials = .SameOrigin }
+    }
+    // A second link for the same file has a load event of its own: often the first only hurries, the second applies.
+    for i in 0..h.view.spec.entries.len() {
+        if !matches_request(h.view.spec.entries[i], req) { continue }
+        let id = h.view.spec.entries[i].id.raw
+        if h.loads.index_of_opt(id) is .Some(_) { h.view.spec.waiting.push((id, n)) }
+        else if h.o.scripts { h.view.scripts.resources.push((n, !h.view.spec.entries[i].failed)) }
+        return
+    }
+    let old = h.view.spec.entries.len()
+    speculate(mut h, move req, true)
+    if h.view.spec.entries.len() > old { h.view.spec.entries[old].owner = n }
+}
+
+/// Request `id` ended: the load events of the links that shared it.
+priv fn preload_heard(mut h: Host, id: u64, ok: bool) {
+    let i: u64 = 0
+    while i < h.view.spec.waiting.len() {
+        if h.view.spec.waiting[i].0 != id { i += 1; continue }
+        let owner = h.view.spec.waiting[i].1
+        let _ = try h.view.spec.waiting.remove(i)
+        if h.o.scripts { h.view.scripts.resources.push((owner, ok)) }
+    }
+}

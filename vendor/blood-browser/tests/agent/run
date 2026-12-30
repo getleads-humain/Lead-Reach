@@ -1,0 +1,20 @@
+#!/bin/bash
+# Python test drivers pass an explicit, empty (or synthetic) provider environment.
+# They share nothing, so they run side by side.
+set -u
+cd "$(dirname "$0")/../.."
+BIN=$(realpath "${1:?pass the blood-browser executable}")
+test -x "$BIN" || exit 2
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+names=(scripts prompt person providers hostile memory)
+for name in "${names[@]}"; do timeout 90 python3 tests/agent/$name.py "$BIN" >"$tmp/$name" 2>&1 & pids+=($!); done
+bad=0
+for i in "${!names[@]}"; do
+  if wait "${pids[$i]}"; then echo "ok ${names[$i]}: $(tail -1 "$tmp/${names[$i]}")"
+  else bad=1; echo "FAILED ${names[$i]}"; tail -40 "$tmp/${names[$i]}"; fi
+done
+if [ "${2:-}" = --local ] && [ $bad = 0 ]; then
+  timeout 240 python3 tests/agent/local.py "$BIN" out/local-llm/llama-server out/local-llm/qwen.gguf || bad=1
+fi
+exit $bad

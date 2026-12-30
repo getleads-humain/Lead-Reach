@@ -1,0 +1,40 @@
+namespace app
+
+priv fn print_page(mut page: web.Page, job: Job, until: u64, outline: bool = true) -> Output {
+    let title = page.title()
+    page.host.ensure_style()
+    let sheets = web.sheets_in_order(page.host)
+    let setup = print.page_setup(job.paper,job.margin,job.landscape,job.scale.to_f32(),sheets)
+        ?? return Output.failed(.BadJob,"bad paper, scale or margins")
+    let paper = setup.0
+    let size = paper.viewport()
+    if page.host.view.size != size {
+        page.host.view.size = size
+        page.host.view.css.media = web.media_of(page.host.o,size)
+        page.host.view.styled = false
+        // New viewport queries may have exposed another font or image. What was on its way before isn't
+        // waited for: it may never come, and Chrome prints without it.
+        page.host.ensure_style()
+        if page.host.start_late_loads() && page.host.view.phase is .Complete {
+            page.wait(.Load,left(until)) catch { web.LoadError { message,.. } => page.host.note(message) }
+        }
+    }
+    page.host.ensure_layout()
+    if job.header_footer || !setup.1.is_empty() {
+        // Furniture must also work on image-only pages and on documents
+        // whose first run uses an icon font.
+        let face = page.host.db.select(fonts.Query { families:["sans-serif"] },'0')
+        let _ = page.host.db.metrics(face,10.0)
+        let _ = page.host.load_missing_fonts()
+    }
+    let full = page.host.view.tree.page
+    page.host.prepare_pictures(base.Rect { x:0.0,y:0.0,w:full.w,h:full.h })
+    let options = print.Options { paper,outline,tagged:job.tagged_pdf,boxes:move setup.1,title:move title,ranges:job.page_ranges.clone(),header_footer:job.header_footer,background:job.print_background,until }
+    page.host.clock.start()
+    let bytes = print.pdf(mut page.host.view.tree,page.host.doc,mut page.host.view.styles,mut page.host.db,page.host.pictures,options) catch {
+        print.Error { message } => return Output.failed(.BadJob,message)
+    }
+    page.host.clock.mark("pdf")
+    if left(until) == 0 { page.host.note("time ran out while printing: later shadows and gradients are missing") }
+    Output { content_type:"application/pdf",body:move bytes }
+}

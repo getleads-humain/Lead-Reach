@@ -1,0 +1,678 @@
+/// The walk: stacking contexts, the painting order inside them, clips and layers.
+namespace paint
+
+/// What carries over from one render to the next: glyph masks, decoded images, and cached scene. Keep one per page.
+pub struct Cache {
+    /// Selected byte interval for each text node; refreshed by the page before painting.
+    pub selection: Map<u32,(u32,u32)> = Map.new()
+    priv glyphs: Glyphs
+    priv strikes: Map<GlyphKey,Strike> = Map.new()
+    priv strike_bytes: u64 = 0
+    /// Decoded pixels by index in `Images.items`.
+    priv decoded: Map<u32, raster.Bitmap>
+    priv pending: Map<u32,Decoded> = Map.new()
+    priv vectors: Map<u32, StyledVector> = Map.new()
+    priv cached_scene: Option<Scene> = .None
+    priv scene_key: u64 = 0
+    /// The document and style pass `cached_scene` was built from.
+    priv scene_doc: u32 = 0
+    priv scene_pass: u64 = 0
+    /// Only callers that invalidate via `scene_for` / `forget_scene` opt into Scene reuse.
+    priv scene_armed: bool = false
+}
+
+pub fn Cache.new() -> Cache { Cache { glyphs: new_glyphs(), decoded: Map.new() } }
+
+/// Layout can change without a new document version, as when an image or font arrives.
+pub fn Cache.forget_scene(mut c: Cache) {
+    c.cached_scene = .None
+    c.scene_armed = false
+}
+
+/// Documents share a cache, and animations restyle without a new version.
+/// Opts `c` into Scene reuse; direct `render_with` callers without layout/style
+/// invalidation leave the cache unarmed and rebuild the Scene on each call.
+pub fn Cache.scene_for(mut c: Cache, doc: u32, style_pass: u64) {
+    if c.scene_doc != doc || c.scene_pass != style_pass { c.cached_scene = .None }
+    c.scene_doc = doc
+    c.scene_pass = style_pass
+    c.scene_armed = true
+}
+
+@derive(Copy)
+priv struct State { m: base.Affine, cull: base.Rect }
+
+priv struct Painter {
+    mask_steps: u32 = 1_000_000
+    project_budget: u64 = 16_777_216
+    in_foreign: bool = false
+    foreign_budget: u64 = 524288
+    c: Device
+    cache: Cache
+    /// User space to device pixels.
+    m: base.Affine
+    /// What can still show, in user space: anything outside is skipped.
+    cull: base.Rect
+    states: Vec<State>
+    depth: u32
+    /// Drawing the mask for `background-clip: text`: text only, all of it black.
+    text_mask: bool
+    lcd: bool = false
+}
+
+/// Boxes nested deeper than this aren't painted, so a hostile page can't run the stack out.
+priv const MAX_DEPTH: u32 = 256
+
+/// The largest bitmap this makes, in pixels. A taller clip is cut off.
+priv const MAX_PIXELS: u64 = 67_108_864
+
+pub fn render(tree: layout.Tree, doc: dom.Document, styles: css.Styles, mut db: fonts.FontDb, images: Images, o: Options) -> raster.Bitmap {
+    let cache = Cache.new()
+    render_with(mut cache, tree, doc, styles, mut db, images, o)
+}
+
+/// Like `render`, keeping glyphs and decoded images in `cache` for the next one.
+pub fn render_with(mut cache: Cache, tree: layout.Tree, doc: dom.Document, styles: css.Styles, mut db: fonts.FontDb, images: Images, o: Options) -> raster.Bitmap {
+    render_jobs(mut cache,tree,doc,styles,mut db,images,o,false,{ _,_,mut _out => () })
+}
+
+/// Fast invariant fingerprint for reusing `Scene` across top-level scroll frames.
+/// Returns `0` when caching is unsafe (synthetic fixtures with `doc.version == 0` or active animations).
+priv fn scene_cache_key(tree: layout.Tree, doc: dom.Document, styles: css.Styles) -> u64 {
+    if doc.version == 0 || styles.motion != 0 { return 0 }
+    let h: u64 = 0x9E37_79B9_7F4A_7C15
+    h = (h ^ doc.version).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ doc.root.ix.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ styles.version).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ styles.local_edits.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ styles.pool.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ styles.texts.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ styles.resolved.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.boxes.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.lines.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.frags.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.version).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.viewport.w.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.viewport.h.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.page.w.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.page.h.to_bits().to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.awake.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ if tree.all_awake { 1u64 } else { 0u64 }).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.resumed.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.republished.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.resumed_boxes.to_u64()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    h = (h ^ tree.pins.len()).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    // A new intrinsic image size can move ordinary boxes without changing
+    // the document version, box count or page size. Include pinned boxes here too.
+    for i in 0..tree.boxes.len() {
+        let bx: view layout.LBox = tree.boxes[i]
+        h = (h ^ bx.origin.to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
+        h = (h ^ bx.x.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
+        h = (h ^ bx.y.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
+        h = (h ^ bx.w.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
+        h = (h ^ bx.h.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
+        if bx.scroll_x != 0.0 || bx.scroll_y != 0.0 {
+            h = (h ^ i).wrapping_mul(0x94D0_49BB_1331_11EB)
+            h = (h ^ bx.scroll_x.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
+            h = (h ^ bx.scroll_y.to_bits().to_u64()).wrapping_mul(0x94D0_49BB_1331_11EB)
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Give the caller a bounded visible decode batch. A scheduler may opt out
+/// of any job. Only exact-size requests can consume a result at draw time.
+pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.Styles,mut db:fonts.FontDb,images:Images,o:Options,
+    parallel:bool,schedule:(Images,Vec<DecodeJob>,mut Vec<Decoded>) -> ()) -> raster.Bitmap {
+    let scale = if o.scale > 0.01 && o.scale < 100.0 { o.scale } else { 1.0 }
+    let w = clamp3(std.f32.ceil(o.clip.w * scale - 0.01), 1.0, 65_535.0).to_u32()
+    let h = clamp3(std.f32.ceil(o.clip.h * scale - 0.01), 1.0, 131_072.0).to_u32()
+    if w.to_u64() * h.to_u64() > MAX_PIXELS { h = (MAX_PIXELS / w.to_u64()).to_u32() }
+    if !valid_links(tree,doc,styles) {
+        let c = raster.Canvas.new(w,h)
+        c.fill_rect(rect(0.0,0.0,w.to_f32(),h.to_f32()),o.backdrop)
+        return c.finish()
+    }
+    // A solid white viewport needs only one fill. Don't allocate and
+    // zero an RGBA surface, then blend an opaque rectangle over it.
+    let white = o.backdrop == base.WHITE
+    let canvas = if white {
+        raster.Canvas.over(raster.Bitmap { w, h, px: Vec.filled(w.to_u64() * h.to_u64() * 4, 255) })
+    } else { raster.Canvas.new(w, h) }
+    canvas.bound_work()
+    let key = if cache.scene_armed { scene_cache_key(tree, doc, styles) } else { 0 }
+    let scene = if key != 0 && key == cache.scene_key && cache.cached_scene.is_some() {
+        match std.mem.replace(mut cache.cached_scene, .None) {
+            .Some(sc) => move sc
+            .None => build(tree, doc, styles)
+        }
+    } else {
+        cache.cached_scene = .None
+        build(tree, doc, styles)
+    }
+    let v = View { tree, doc, css: styles, images, scene, scale }
+    let p = Painter {
+        c: Device { canvas: move canvas }, cache: std.mem.replace(mut cache, Cache.new()), m: base.IDENTITY
+        cull: rect(0.0, 0.0, w.to_f32(), h.to_f32()), states: [], depth: 0, text_mask: false, lcd:o.lcd && o.backdrop.a == 255
+    }
+    concat(mut p, scaling(scale, scale).mul(translate(0.0 - sane(o.clip.x), 0.0 - sane(o.clip.y))))
+    let page = p.cull
+    if parallel && !images.items.is_empty() {
+        let jobs = plan_decodes(p.cache,v,page)
+        if !jobs.is_empty() {
+            let ready:Vec<Decoded> = []
+            schedule(images,jobs,mut ready)
+            for item in move ready {
+                let key = item.job.index
+                p.cache.pending.insert(key,move item)
+            }
+        }
+    }
+    // A transparent or explicit non-white backdrop is a caller override.
+    let backdrop = if scene.dark_canvas && o.backdrop == base.WHITE {
+        css.resolve_color(.Kw(css.kw.CANVAS), css.ColorCtx { dark: true }).c
+    } else { o.backdrop }
+    if !white || scene.dark_canvas { p.c.fill_rect(grow(page, 1.0), backdrop) }
+    if tree.boxes.len() > 0 {
+        paint_canvas(mut p, mut db, v, page)
+        paint_item(mut p, mut db, v, 0, 0)
+    }
+    p.cache.pending.clear()
+    cache = move p.cache
+    if key != 0 {
+        cache.scene_key = key
+        cache.cached_scene = .Some(move scene)
+    }
+    p.c.canvas.finish()
+}
+
+priv fn save(mut p: Painter) {
+    p.c.save()
+    p.states.push(State { m: p.m, cull: p.cull })
+}
+
+priv fn restore(mut p: Painter) {
+    p.c.restore()
+    if (try p.states.pop()).ok() is .Some(s) {
+        p.m = s.m
+        p.cull = s.cull
+    }
+}
+
+priv fn concat(mut p: Painter, m: base.Affine) {
+    p.c.concat(m)
+    p.m = p.m.mul(m)
+    p.cull = if invert(m) is .Some(i) { map_rect(i, p.cull) } else { EMPTY }
+}
+
+priv fn clip_rect(mut p: Painter, r: base.Rect) {
+    p.c.clip_rect(r)
+    p.cull = p.cull.intersect(r)
+}
+
+priv fn clip_box(mut p: Painter, b: RBox) {
+    if is_round(b) { p.c.clip_path(path(b), .NonZero) } else { p.c.clip_rect(b.r) }
+    p.cull = p.cull.intersect(b.r)
+}
+
+@inline
+priv fn sees(p: Painter, r: base.Rect) -> bool {
+    r.x < p.cull.x + p.cull.w && p.cull.x < r.x + r.w && r.y < p.cull.y + p.cull.h && p.cull.y < r.y + r.h
+}
+
+@inline
+priv fn visible(ts: css.TextStyle) -> bool { ts.visibility is .Visible }
+
+/// The rounded padding box that `overflow` clips `b`'s content to.
+priv fn overflow_box(v: View, b: u32) -> RBox {
+    let s = style(v, b)
+    let r = snap(border_box(v, b), v.scale)
+    let edge = snapped_border(v,b)
+    edge.l += v.tree.boxes[b].gutter_l
+    edge.r += v.tree.boxes[b].gutter_r
+    let round = shrink(radii(v.css, s, border_box(v, b), r), edge)
+    if s.overflow_x is .Visible || s.overflow_y is .Visible {
+        return plain(clip_axes(s, rect(0.0 - FAR, 0.0 - FAR, 2.0 * FAR, 2.0 * FAR), round.r))
+    }
+    round
+}
+
+/// Apply the overflow clips between `b` and `base`, the box whose transform or layer the canvas is
+/// in. They follow containing blocks, so a fixed box escapes a clip its static ancestors have.
+priv fn clip_chain(mut p: Painter, v: View, b: u32, base_box: u32) {
+    if b == base_box { return }
+    let at = v.tree.boxes[b].origin
+    let steps: u32 = 0
+    while at != NONE && steps < MAX_DEPTH {
+        if clips(v, at) { clip_box(mut p, overflow_box(v, at)) }
+        if at != base_box { let _ = positioned_clip(mut p,v,at) }
+        if at == base_box { return }
+        at = v.tree.boxes[at].origin
+        steps += 1
+    }
+}
+
+/// Unlike overflow, clip:rect clips the box itself (including borders)
+/// and any independently painted descendants in its containing chain.
+priv fn positioned_clip(mut p:Painter,v:View,b:u32) -> bool {
+    let box = v.tree.boxes[b]
+    if v.css.position_clip(box.style,box.w,box.h) is .Some(r) {
+        clip_rect(mut p,r.offset(v.scene.at[b].x,v.scene.at[b].y))
+        return true
+    }
+    false
+}
+
+priv fn paint_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_box: u32) {
+    if ix != 0 && !sees(p, v.scene.items[ix].reach) { return }
+    if p.depth >= MAX_DEPTH { return }
+    p.depth += 1
+    let b = v.scene.items[ix].box
+    if v.scene.items[ix].changes_canvas {
+        let depth = v.scene.spatial.lookup(ix)
+        if depth is .Some(group) && group.preserve {
+            for i in 0..group.before { paint_item(mut p,mut db,v,v.scene.items[ix].kids[i],base_box) }
+        }
+        save(mut p)
+        clip_chain(mut p, v, b, base_box)
+        paint_effects(mut p, mut db, v, ix)
+        restore(mut p)
+        if depth is .Some(group) && group.preserve {
+            for i in group.before..v.scene.items[ix].kids.len() { paint_item(mut p,mut db,v,v.scene.items[ix].kids[i],base_box) }
+        }
+    } else if b != 0 && resolved(v.css,v.tree.boxes[b].style,css.prop.CLIP).is_some() {
+        save(mut p)
+        let _ = positioned_clip(mut p,v,b)
+        if !p.cull.is_empty() { paint_item_body(mut p, mut db, v, ix, base_box, true) }
+        restore(mut p)
+    } else {
+        paint_item_body(mut p, mut db, v, ix, base_box, true)
+    }
+    p.depth -= 1
+}
+
+priv fn paint_effects(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32) {
+    let b = v.scene.items[ix].box
+    let s = style(v, b)
+    let r = border_box(v, b)
+    let inline = v.tree.boxes[b].kind is .Inline
+    if inline { r = v.scene.ink[b] }
+    if turned_away(v,ix,r) { return }
+    if v.scene.projections.lookup(ix) is .Some(q) {
+        if q.m[6] != 0.0 || q.m[7] != 0.0 {
+            paint_projection(mut p,mut db,v,ix,r,q)
+            return
+        }
+        // Depth alone doesn't require an offscreen surface when every
+        // point in the plane has the same homogeneous divisor.
+        if !(q.m[8] > 0.0) { return }
+        let k = 1.0f32/q.m[8]
+        let m = base.Affine { a:q.m[0]*k,b:q.m[3]*k,c:q.m[1]*k,d:q.m[4]*k,e:q.m[2]*k,f:q.m[5]*k }
+        if invert(m).is_none() { return }
+        concat(mut p,m)
+    } else if s.transform.len() > 0 && !inline {
+        let m = box_transform(v.css, s, r)
+        if invert(m).is_none() { return }
+        concat(mut p, m)
+    }
+    paint_plane(mut p,mut db,v,ix,r)
+}
+
+priv fn paint_plane(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32,r:base.Rect) {
+    let b = v.scene.items[ix].box
+    let s = style(v,b)
+    if s.opacity <= 0.0 { return }
+    // A normal raster layer is composited with byte alpha. If that
+    // rounds to zero, its subtree (including filters) has no effect.
+    // Backdrops paint before the group, and PDF keeps float opacity.
+    if !p.c.record && s.blend == 0 && s.backdrop_filters.is_empty() &&
+        s.opacity * 255.0 + 0.5 < 1.0 { return }
+    if positioned_clip(mut p,v,b) && p.cull.is_empty() { return }
+    if !s.clip_path.is_empty() { clip_to_shape(mut p, v, b, r) }
+    if p.cull.is_empty() { return }
+    let masked = has_mask(s)
+    let group = s.isolate || s.opacity < 1.0 || s.blend != 0 || masked || v.scene.items[ix].blend_backdrop
+    if group || !s.filters.is_empty() {
+        let reach = v.scene.items[ix].reach
+        // The reach is in the parent coordinate system; the canvas
+        // already includes this item's transform. Reduce the surface even
+        // for translated content (e.g. promoted layers with translateZ(0)).
+        if v.scene.projections.lookup(ix) is .Some(q) { reach = q.src }
+        else if !s.transform.is_empty() && !(v.tree.boxes[b].kind is .Inline) {
+            if invert(box_transform(v.css,s,r)) is .Some(m) { reach = map_rect(m,reach) }
+        }
+        clip_rect(mut p,grow(reach,2.0))
+    }
+    if !s.backdrop_filters.is_empty() && v.css.texts[s.text].visibility is .Visible { backdrop(mut p, v, s, r) }
+    if group { p.c.push_layer(s.opacity, blend_mode(s.blend), []) }
+    let filtered = s.filters.len() > 0
+    let cull = p.cull
+    if filtered {
+        p.c.push_layer(1.0, .SrcOver, filters_of(p,v,s.filters,r))
+        p.cull = grow(cull, filter_reach(s))
+    }
+    paint_item_body(mut p, mut db, v, ix, b, false)
+    if filtered {
+        p.c.pop_layer()
+        p.cull = cull
+    }
+    if masked {
+        mask_box(mut p, mut db, v, b, s, r)
+    }
+    if group { p.c.pop_layer() }
+}
+
+/// Everything an item paints, in the order of CSS 2.1 appendix E. `chain` is false when the canvas
+/// already has the item's own clips.
+priv fn paint_item_body(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32, base_box: u32, chain: bool) {
+    let b = v.scene.items[ix].box
+    let inline = v.tree.boxes[b].kind is .Inline
+    let kids: [u32] = v.scene.items[ix].kids
+    let count = if v.scene.spatial.lookup(ix) is .Some(s) && s.preserve { 0u64 } else { kids.len() }
+    let own = inline || ix == 0 || sees(p, v.scene.ink[b])
+    if own && !inline {
+        save(mut p)
+        if chain { clip_chain(mut p, v, b, base_box) }
+        paint_decor(mut p, mut db, v, b)
+        restore(mut p)
+    }
+    let k: u64 = 0
+    while k < count && v.scene.items[kids[k]].z < 0 {
+        paint_item(mut p, mut db, v, kids[k], base_box)
+        k += 1
+    }
+    if own {
+        save(mut p)
+        if chain { clip_chain(mut p, v, b, base_box) }
+        if inline { paint_inline_item(mut p, mut db, v, ix) } else { paint_inside(mut p, mut db, v, b) }
+        restore(mut p)
+    }
+    while k < count {
+        paint_item(mut p, mut db, v, kids[k], base_box)
+        k += 1
+    }
+    if own && b != 0 && !inline && has_outline(style(v, b)) {
+        save(mut p)
+        if chain { clip_chain(mut p, v, b, base_box) }
+        paint_outline(mut p, v, b)
+        restore(mut p)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Blocks, Floats, Foreground, Outlines }
+
+/// The content of `b`, clipped by its `overflow`, without its own background and outline.
+priv fn paint_inside(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
+    let clip = clips(v, b)
+    if clip {
+        save(mut p)
+        clip_box(mut p, overflow_box(v, b))
+    }
+    if !p.cull.is_empty() {
+        if v.tree.boxes[b].kind is .Replaced { paint_replaced(mut p, mut db, v, b) }
+        if v.tree.boxes[b].kind is .Marker { paint_marker(mut p, mut db, v, b) }
+        walk(mut p, mut db, v, b, .Blocks)
+        if v.tree.boxes[b].kind is .Table { paint_collapsed(mut p, v, b) }
+        walk(mut p, mut db, v, b, .Floats)
+        paint_lines(mut p, mut db, v, b)
+        walk(mut p, mut db, v, b, .Foreground)
+        walk(mut p, mut db, v, b, .Outlines)
+    }
+    if clip { restore(mut p) }
+}
+
+/// A float, inline-block or flex item: painted as if it were a stacking context, except that items
+/// inside it belong to the real one.
+priv fn paint_atomic(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
+    if p.depth >= MAX_DEPTH || !sees(p, v.scene.ink[b]) { return }
+    p.depth += 1
+    paint_decor(mut p, mut db, v, b)
+    paint_inside(mut p, mut db, v, b)
+    paint_outline(mut p, v, b)
+    p.depth -= 1
+}
+
+/// One phase over the in-flow block-level descendants of `b` that belong to the same item.
+priv fn walk(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, phase: Phase) {
+    if p.depth >= MAX_DEPTH { return }
+    p.depth += 1
+    let mine = v.scene.layer[b]
+    let atomic_kids = v.tree.boxes[b].kind is .Flex | .Grid
+    let c = v.tree.boxes[b].first
+    while c != NONE {
+        let k = v.tree.boxes[c].kind
+        if v.scene.layer[c] == mine && !(k is .Text | .Break | .WordBreak) && sees(p, v.scene.ink[c]) {
+            if k is .Marker && !text_style(v,c).list_inside {
+                if phase is .Foreground { paint_atomic(mut p,mut db,v,c) }
+            } else if atomic_kids {
+                if phase is .Foreground { paint_atomic(mut p, mut db, v, c) }
+            } else if k is .Inline {
+                // Its text comes with the lines. Floats and blocks inside it don't.
+                if v.tree.boxes[c].first != NONE { walk(mut p, mut db, v, c, phase) }
+            } else if !(style(v, c).float is .None) && v.tree.boxes[c].node.is_some() {
+                if phase is .Floats { paint_atomic(mut p, mut db, v, c) }
+            } else if !v.tree.boxes[c].inline_level {
+                walk_block(mut p, mut db, v, c, phase)
+            }
+        }
+        c = v.tree.boxes[c].next
+    }
+    p.depth -= 1
+}
+
+priv fn walk_block(mut p: Painter, mut db: fonts.FontDb, v: View, c: u32, phase: Phase) {
+    if phase is .Blocks { paint_decor(mut p, mut db, v, c) }
+    let clip = clips(v, c)
+    if clip {
+        save(mut p)
+        clip_box(mut p, overflow_box(v, c))
+    }
+    if phase is .Foreground {
+        if v.tree.boxes[c].kind is .Replaced { paint_replaced(mut p, mut db, v, c) }
+        if v.tree.boxes[c].kind is .Marker { paint_marker(mut p, mut db, v, c) }
+        paint_lines(mut p, mut db, v, c)
+    }
+    if v.tree.boxes[c].first != NONE { walk(mut p, mut db, v, c, phase) }
+    if phase is .Blocks && v.tree.boxes[c].kind is .Table { paint_collapsed(mut p, v, c) }
+    if clip { restore(mut p) }
+    if phase is .Outlines { paint_outline(mut p, v, c) }
+}
+
+/// The inline content of `b` that belongs to the same item as `b`.
+priv fn paint_lines(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
+    let from = v.tree.boxes[b].lines_from
+    let to = v.tree.boxes[b].lines_to
+    if from >= to { return }
+    if v.tree.boxes[b].kind is .Marker && marker_symbol(v,b) { return }
+    let mine = v.scene.layer[b]
+    let ox = v.scene.at[b].x - v.tree.boxes[b].scroll_x
+    let oy = v.scene.at[b].y - v.tree.boxes[b].scroll_y
+    for l in from..to {
+        let line = v.tree.lines[l]
+        // Tall inline boxes can stick out of their line; half a screen of slack is plenty for text
+        // and `ink` has already dealt with the block as a whole.
+        let slack = 400.0 + line.h
+        if oy + line.y - slack > p.cull.bottom() || oy + line.y + line.h + slack < p.cull.y { continue }
+        let shortened = elide(mut p, mut db, v, b, line, ox, oy)
+        for f in line.from..line.to {
+            if v.scene.layer[v.tree.frags[f].box] == mine { paint_frag(mut p, mut db, v, f, l, b, ox, oy) }
+        }
+        if shortened { restore(mut p) }
+    }
+}
+
+priv fn paint_frag(mut p: Painter, mut db: fonts.FontDb, v: View, f: u32, l: u32, block: u32, ox: f32, oy: f32) {
+    let fr = v.tree.frags[f]
+    if fr.run != NONE {
+        paint_text(mut p, mut db, v, f, l, block, ox, oy)
+        return
+    }
+    match v.tree.boxes[fr.box].kind {
+        .Inline => paint_inline_box(mut p, mut db, v, f, l, ox, oy)
+        .Text | .Break | .WordBreak => {}
+        _ => paint_atomic(mut p, mut db, v, fr.box)
+    }
+}
+
+/// A positioned or see-through `<span>`: its fragments, wherever its block put them.
+priv fn paint_inline_item(mut p: Painter, mut db: fonts.FontDb, v: View, ix: u32) {
+    let b = v.scene.items[ix].box
+    walk(mut p, mut db, v, b, .Blocks)
+    walk(mut p, mut db, v, b, .Floats)
+    for f in v.scene.items[ix].frags {
+        let ox = v.scene.at[f.block].x - v.tree.boxes[f.block].scroll_x
+        let oy = v.scene.at[f.block].y - v.tree.boxes[f.block].scroll_y
+        paint_frag(mut p, mut db, v, f.frag, f.line, f.block, ox, oy)
+    }
+    walk(mut p, mut db, v, b, .Foreground)
+    walk(mut p, mut db, v, b, .Outlines)
+}
+
+/// `mix-blend-mode` in the order the `css` package numbers it.
+priv fn blend_mode(b: u8) -> raster.Blend {
+    match b {
+        1 => .Multiply
+        2 => .Screen
+        3 => .Overlay
+        4 => .Darken
+        5 => .Lighten
+        6 => .ColorDodge
+        7 => .ColorBurn
+        8 => .HardLight
+        9 => .SoftLight
+        10 => .Difference
+        11 => .Exclusion
+        12 => .Hue
+        13 => .Saturation
+        14 => .Color
+        15 => .Luminosity
+        16 => .Lighter
+        _ => .SrcOver
+    }
+}
+
+/// Filters in device pixels, for an element whose border box is `r`.
+priv fn filters_of(p: Painter,v:View, fs: Vec<css.Filter>,r: base.Rect) -> Vec<raster.Filter> {
+    let k = scale_of(p.m)
+    let out: Vec<raster.Filter> = []
+    // Bound the extra halo the rasterizer must allocate outside the clip.
+    let room: f32 = 1024.0
+    for f in fs {
+        if out.len() >= 64 { break }
+        match f {
+            .Blur(s) => {
+                let t = clamp3(k*s,0.0,room/3.0)
+                if t > 0.0 { out.push(.Blur { x: t, y: t }); room -= 3.0*t }
+            }
+            .DropShadow(sh) => {
+                let sigma = clamp3(sh.blur*k,0.0,room/3.0)
+                room = max2(room-3.0*sigma,0.0)
+                let dx = clamp3(sh.dx*k,-room,room)
+                let dy = clamp3(sh.dy*k,-room,room)
+                out.push(.DropShadow { dx, dy, sigma, color: sh.color })
+                room -= max2(abs1(dx),abs1(dy))
+            }
+            .Reference(id) => {
+                if id >= v.css.strings.len() { continue }
+                let node = if_rendered(v.doc,.Some(v.css),by_id(v.doc,v.css.strings[id]))
+                if node.is_none() || v.doc.atoms.text(v.doc.at(node).name) != "filter" { continue }
+                let g = Svg { d:v.doc,root:node,css:.Some(v.css),images:v.images }
+                for effect in svg_filters(g,node,k,.Some(Place { r:rect(0.0,0.0,r.w,r.h),size:base.Size { w:r.w,h:r.h },m:p.m.mul(translate(r.x,r.y)) })) {
+                    if out.len() >= 64 { break }
+                    let halo = match effect {
+                        .Blur { x,y } => 3.0*max2(x,y)
+                        .DropShadow { dx,dy,sigma,.. } => 3.0*sigma+max2(abs1(dx),abs1(dy))
+                        .Offset { dx,dy } => max2(abs1(dx),abs1(dy))
+                        _ => 0.0
+                    }
+                    if halo > room { break }
+                    room -= halo
+                    out.push(effect)
+                }
+            }
+            _ => out.push(.Matrix(color_filter(f)))
+        }
+    }
+    out
+}
+
+/// CSS Filter Effects: one row per straight RGBA component, with a bias column.
+pub fn color_filter(f: css.Filter) -> [f32; 20] {
+    let m: [f32; 20] = [0.0; 20]
+    m[18] = 1.0
+    let gain: f32 = 1.0
+    let bias: f32 = 0.0
+    let sat: f32 = 1.0
+    match f {
+        .Brightness(v) => gain = v
+        .Contrast(v) => { gain = v; bias = 0.5 - v/2.0 }
+        .Opacity(v) => m[18] = clamp3(v,0.0,1.0)
+        .Invert(v) => { bias = clamp3(v,0.0,1.0); gain = 1.0-2.0*bias }
+        .Saturate(v) => sat = v
+        .Grayscale(v) => sat = 1.0-clamp3(v,0.0,1.0)
+        .Sepia(v) => {
+            let t = clamp3(v,0.0,1.0)
+            return [1.0-0.607*t,0.769*t,0.189*t,0.0,0.0,
+                    0.349*t,1.0-0.314*t,0.168*t,0.0,0.0,
+                    0.272*t,0.534*t,1.0-0.869*t,0.0,0.0,
+                    0.0,0.0,0.0,1.0,0.0]
+        }
+        .HueRotate(v) => {
+            let (s,c) = std.f32.sin_cos(v*DEG)
+            return [0.213+0.787*c-0.213*s,0.715-0.715*c-0.715*s,0.072-0.072*c+0.928*s,0.0,0.0,
+                    0.213-0.213*c+0.143*s,0.715+0.285*c+0.140*s,0.072-0.072*c-0.283*s,0.0,0.0,
+                    0.213-0.213*c-0.787*s,0.715-0.715*c+0.715*s,0.072+0.928*c+0.072*s,0.0,0.0,
+                    0.0,0.0,0.0,1.0,0.0]
+        }
+        _ => {}
+    }
+    for i in 0u64..3 {
+        m[5*i] = 0.2126*(1.0-sat)
+        m[5*i+1] = 0.7152*(1.0-sat)
+        m[5*i+2] = 0.0722*(1.0-sat)
+        m[6*i] += gain*sat
+        m[5*i+4] = bias
+    }
+    m
+}
+
+/// Sample the already-painted backdrop, not the contents of the new group.
+/// Reflect the input at the border and round only the output clip.
+priv fn backdrop(mut p: Painter,v: View,s: css.ComputedStyle,r: base.Rect) {
+    if p.c.record || !sees(p,r) || p.c.canvas.pixels().px.len() > 64_000_000 { return }
+    let filters = filters_of(p,v,s.backdrop_filters,r)
+    save(mut p)
+    clip_box(mut p,radii(v.css,s,r,r))
+    // In a group of its own (`isolation`, an opacity) the canvas is clear where nothing was drawn. Laid over it, the
+    // blurred copy would let the sharp original through.
+    p.c.push_layer(s.opacity,if s.opacity >= 1.0 { .Copy } else { .SrcOver },move filters)
+    p.c.canvas.copy_backdrop(r)
+    p.c.pop_layer()
+    restore(mut p)
+}
+
+priv fn mask_box(mut p: Painter,mut db: fonts.FontDb,v: View,b: u32,s: css.ComputedStyle,r: base.Rect) {
+    if s.mask_layers.len() == 1 && s.mask_layers[0].image is .Url(url) && url.starts_with("#") {
+        let n = by_id(v.doc,url[1..])
+        if n.is_some() && if_rendered(v.doc,.Some(v.css),n).is_none() {
+            // On a box a mask that isn't rendered counts as one that failed to load: nothing shows through it.
+            p.c.push_layer(1.0,.DstIn,[])
+            p.c.pop_layer()
+            return
+        }
+        if n.is_some() && v.doc.atoms.text(v.doc.at(n).name) == "mask" {
+            let budget: u32 = 100_000
+            let g = Svg { d: v.doc,css: .Some(v.css),images: v.images,root: n }
+            save(mut p)
+            concat(mut p,translate(r.x,r.y))
+            svg_mask(mut p,mut db,g,n,rect(0.0,0.0,r.w,r.h),base.Size { w: r.w,h: r.h },0,mut budget)
+            restore(mut p)
+            return
+        }
+    }
+    p.c.push_layer(1.0,.DstIn,[])
+    let border = v.tree.boxes[b].border
+    paint_layers(mut p,mut db,v,s.mask_layers,BgBox { r,border,padding: v.tree.boxes[b].padding,shape: radii(v.css,s,r,r) })
+    p.c.pop_layer()
+}

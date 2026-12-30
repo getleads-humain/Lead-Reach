@@ -1,0 +1,593 @@
+/// The string protocol is deliberately generic. Read properties and call exec
+/// through the runtime: species constructors and overrides are observable.
+namespace js
+
+priv fn rx_string(mut rt: Runtime, id: u32, o: Value, x: Value, y: Value) -> Value fails { Throw } {
+    if o.is_nullish() { fail rt.type_error("String method called on null or undefined") }
+    let key = match id {
+        20 => js.sym.AT_MATCH, 21 => js.sym.AT_MATCH_ALL, 22 => js.sym.AT_SEARCH,
+        24 => js.sym.AT_SPLIT, _ => js.sym.AT_REPLACE,
+    }
+    // Only objects participate in the symbol protocol. Do not box primitives
+    // here: even looking up an inherited getter is observable.
+    if x.is_object() {
+        if id == 23 && o.is_string() && y.is_string() && rt.class_of(x) == CLASS_REGEXP &&
+            rt.shapes[rt.shape_of(x.ix())].count == 1 && rt.shapes[rt.shape_of(x.ix())].proto == rt.proto(P_REGEXP).ix() {
+            // Fast path when RegExp.prototype[Symbol.replace] is untouched and receiver+rep are strings.
+            let proto = rt.proto(P_REGEXP).ix()
+            let pshape = rt.shape_of(proto)
+            let pos = rt.find_prop(pshape, js.sym.AT_REPLACE)
+            if pos != NIL {
+                let pr = rt.prop_at(pshape, pos)
+                if pr.flags & ACCESSOR == 0 {
+                    let f = rt.val(rt.slot_at(proto, pshape, pr.slot))
+                    let m = rt.heap[rt.proto(F_REGEXP).ix() + 2] & 4095
+                    if rt.class_of(f) == CLASS_NATIVE && (rt.heap[f.ix() + 2] >> 40) == rt.realm.to_u64() &&
+                        (rt.heap[f.ix() + 2] & 0xFFF_FFFF) == (m | (13 << 12)) {
+                        if ordinary_exec(rt, x) && plain_flags(mut rt, x) is .Some(fl) {
+                            let global = rx_has(mut rt, fl, 'g')
+                            let unicode = rx_unicode(mut rt, fl)
+                            let fast_rep = rx_replace_fast_plain(mut rt, x, o, y, global, unicode)?
+                            if !fast_rep.is_empty() { return fast_rep }
+                        }
+                    }
+                }
+            }
+        }
+        if (id == 21 || id == 25) && rt.is_regexp(x)? {
+            let f = rt.get(x, js.sym.FLAGS)?
+            if f.is_nullish() || !rx_has(mut rt, rt.to_string(f)?, 'g') {
+                fail rt.type_error("Expected a global regular expression")
+            }
+        }
+        let method = rt.get_method(x, key)?
+        if !method.is_nullish() {
+            if id < 23 { return rt.call(method, x, [o])? }
+            return rt.call(method, x, [o, y])?
+        }
+    }
+    let text = rt.to_string(o)?
+    if id <= 22 {
+        let flags = if id == 21 { rt.str_unit('g') } else { UNDEFINED }
+        let re = rt.new_regexp(x, flags)?
+        return rt.invoke(re, key, [text])?
+    }
+    if id == 24 { return rx_plain_split(mut rt, text, x, y)? }
+    let needle = rt.to_string(x)?
+    rx_plain_replace(mut rt, text, needle, y, id == 25)?
+}
+
+priv fn rx_unicode(mut rt: Runtime, flags: Value) -> bool {
+    rx_has(mut rt, flags, 'u') || rx_has(mut rt, flags, 'v')
+}
+
+priv fn rx_symbol(mut rt: Runtime, id: u32, o: Value, text: Value, arg: Value) -> Value fails { Throw } {
+    if id == 12 {
+        let old = rt.get(o, js.sym.LAST_INDEX)?
+        if !rt.same_value(old, Value.int(0)) { rt.set(o, js.sym.LAST_INDEX, Value.int(0))? }
+        let m = rx_exec(mut rt, o, text)?
+        let now = rt.get(o, js.sym.LAST_INDEX)?
+        if !rt.same_value(now, old) { rt.set(o, js.sym.LAST_INDEX, old)? }
+        return if m.is_null() { Value.int(-1) } else { rt.get(m, js.sym.INDEX)? }
+    }
+    let ctor = if id == 11 || id == 14 { rx_species(mut rt, o)? } else { UNDEFINED }
+    let replacement = if id == 13 && !rt.is_callable(arg) { rt.to_string(arg)? } else { arg }
+    let flags = rt.to_string(rt.get(o, js.sym.FLAGS)?)?
+    let global = rx_has(mut rt, flags, 'g')
+    let unicode = rx_unicode(mut rt, flags)
+    if id == 11 {
+        let matcher = rt.construct(ctor, [o, flags])?
+        let index = rt.to_length(rt.get(o, js.sym.LAST_INDEX)?)?
+        rt.set(matcher, js.sym.LAST_INDEX, Value.uint(index))?
+        return rt.new_state_object(rt.proto(P_REGEXP_STRING_ITERATOR), STATE_REGEXP_ITERATOR,
+            [matcher, text, Value.bool(global), Value.bool(unicode), FALSE])
+    }
+    if id == 14 {
+        let f = if rx_has(mut rt, flags, 'y') { flags } else { rt.concat(flags, rt.str_unit('y'))? }
+        let splitter = rt.construct(ctor, [o, f])?
+        let limit = rx_limit(mut rt, arg)?
+        return rx_split(mut rt, splitter, text, unicode, limit, ctor == rt.proto(F_REGEXP))?
+    }
+    if id == 10 && !global { return rx_exec(mut rt, o, text)? }
+    if id == 13 && !rt.is_callable(arg) && ordinary_exec(rt, o) && plain_flags(mut rt, o).is_some() {
+        let fast_rep = rx_replace_fast_plain(mut rt, o, text, replacement, global, unicode)?
+        if !fast_rep.is_empty() { return fast_rep }
+    }
+    if global { rt.set(o, js.sym.LAST_INDEX, Value.int(0))? }
+    let results: Vec<Value> = []
+    loop {
+        rx_poll(mut rt, results.len())?
+        let m = rx_exec(mut rt, o, text)?
+        if m.is_null() { break }
+        if id == 13 { results.push(m) }
+        if !global { break }
+        let matched = rt.to_string(rt.get(m, Key.index(0))?)?
+        if id == 10 { results.push(matched) }
+        if rt.str_len(matched) == 0 { rx_bump(mut rt, o, text, unicode)? }
+    }
+    if id == 13 { return rx_replace(mut rt, text, results, replacement)? }
+    if results.is_empty() { NULL } else { rt.new_array(results) }
+}
+
+/// Reentrant user exec can report success forever without advancing.
+priv fn rx_poll(mut rt: Runtime, count: u64) fails { Throw } {
+    if (count & 255) == 0 {
+        rt.poll()?
+        if count >= 4_194_304 { fail rt.range_error("Too many regular expression results") }
+    }
+}
+
+priv fn rx_species(mut rt: Runtime, o: Value) -> Value fails { Throw } {
+    let c = rt.get(o, js.sym.CONSTRUCTOR)?
+    if c.is_undefined() { return rt.proto(F_REGEXP) }
+    if !c.is_object() { fail rt.type_error("Invalid RegExp constructor") }
+    let species = rt.get(c, js.sym.AT_SPECIES)?
+    if species.is_nullish() { return rt.proto(F_REGEXP) }
+    if !rt.is_constructor(species) { fail rt.type_error("RegExp species is not a constructor") }
+    species
+}
+
+priv fn rx_advance(rt: Runtime, c: Chars, i: u64, unicode: bool) -> u64 {
+    if unicode && i + 1 < c.len {
+        let a = rt.unit(c, i.to_u32())
+        let b = rt.unit(c, i.to_u32() + 1)
+        if a >= 0xD800 && a < 0xDC00 && b >= 0xDC00 && b < 0xE000 { return i + 2 }
+    }
+    i + 1
+}
+
+priv fn rx_bump(mut rt: Runtime, o: Value, text: Value, unicode: bool) fails { Throw } {
+    let index = rt.to_length(rt.get(o, js.sym.LAST_INDEX)?)?
+    let c = rt.chars(text)
+    rt.set(o, js.sym.LAST_INDEX, Value.uint(rx_advance(rt, c, index, unicode)))?
+}
+
+priv fn rx_next(mut rt: Runtime, o: Value) -> Value fails { Throw } {
+    if !rt.is_state(o, STATE_REGEXP_ITERATOR) { fail rt.type_error("Invalid RegExp String Iterator") }
+    let value = UNDEFINED
+    if rt.hidden(o, 5) != TRUE {
+        let matcher = rt.hidden(o, 1)
+        let text = rt.hidden(o, 2)
+        let m = rx_exec(mut rt, matcher, text)?
+        if m.is_null() {
+            rt.set_hidden(o, 5, TRUE)
+        } else {
+            value = m
+            if rt.hidden(o, 3) != TRUE {
+                rt.set_hidden(o, 5, TRUE)
+            } else {
+                let matched = rt.to_string(rt.get(m, Key.index(0))?)?
+                if rt.str_len(matched) == 0 { rx_bump(mut rt, matcher, text, rt.hidden(o, 4) == TRUE)? }
+            }
+        }
+    }
+    rt.iter_result(value, value.is_undefined())
+}
+
+priv fn rx_limit(mut rt: Runtime, v: Value) -> u32 fails { Throw } {
+    if v.is_undefined() { std.u32.MAX } else { rt.to_uint32(v)? }
+}
+
+/// Only the intrinsic constructor gives us a private splitter. Check exec
+/// and the program ticket after limit coercion, which can change either.
+priv fn rx_split_slot(mut rt: Runtime, o: Value) -> u64 {
+    let proto = rt.proto(P_REGEXP).ix()
+    let own = rt.shapes[rt.shape_of(o.ix())]
+    if own.count == 1 && own.proto == proto && ordinary_get_own(mut rt, proto, js.sym.EXEC) is .Some(d) {
+        if d.flags & ACCESSOR == 0 && d.value == rt.proto(F_RX_EXEC) { return rx_cached_slot(rt, o) }
+    }
+    RX_KEPT
+}
+
+priv fn rx_split(mut rt: Runtime, o: Value, text: Value, unicode: bool, limit: u32, intrinsic: bool) -> Value fails { Throw } {
+    let items: Vec<Value> = []
+    if limit == 0 { return rt.new_array([]) }
+    let c = rt.chars(text)
+    if c.len == 0 {
+        let m = rx_exec(mut rt, o, text)?
+        return if m.is_null() { rt.new_array([text]) } else { rt.new_array([]) }
+    }
+    // With surrogate pairs a step can consume two code units.
+    let slot = if intrinsic && !(unicode && c.wide) { rx_split_slot(mut rt, o) } else { RX_KEPT }
+    let p: u32 = 0
+    let q: u32 = 0
+    let steps: u64 = 0
+    while q < c.len {
+        rx_poll(mut rt, steps)?
+        if slot != RX_KEPT {
+            let r: view js.regexp.Regex = rt.regexp_cache.programs[slot].program
+            let from = q.to_u64()
+            let to = std.num.min(c.len.to_u64(), from + 256 - (steps & 255))
+            let next = if c.wide { r.skip_misses(rt.units(c), from, to) } else { r.skip_misses(rt.narrow(c), from, to) }
+            steps += next - from
+            q = next.to_u32()
+            if next == to { continue }
+        }
+        steps += 1
+        rt.set(o, js.sym.LAST_INDEX, Value.uint(q.to_u64()))?
+        let m = rx_exec(mut rt, o, text)?
+        if !m.is_null() {
+            let last = rt.to_length(rt.get(o, js.sym.LAST_INDEX)?)?
+            let end = std.num.min(last, c.len.to_u64()).to_u32()
+            if end != p {
+                items.push(rt.substring(text, p, q))
+                if items.len() >= limit { return rt.new_array(items) }
+                p = end
+                let n = rt.length_of(m)?
+                let i: u64 = 1
+                while i < n {
+                    rx_poll(mut rt, items.len())?
+                    items.push(rt.get(m, rt.key_at(i))?)
+                    if items.len() >= limit { return rt.new_array(items) }
+                    i += 1
+                }
+                q = p
+                continue
+            }
+        }
+        q = rx_advance(rt, c, q.to_u64(), unicode).to_u32()
+    }
+    items.push(rt.substring(text, p, c.len))
+    rt.new_array(items)
+}
+
+/// Where String split and replace find their text without a symbol hook. After too many near misses with a prefix function.
+priv fn rx_positions(mut rt: Runtime, text: Chars, needle: Chars, limit: u32) -> Vec<u32> fails { Throw } {
+    let out: Vec<u32> = []
+    if limit == 0 || needle.len > text.len { return out }
+    if needle.len == 0 {
+        for i in 0u32..=text.len {
+            rx_poll(mut rt, out.len())?
+            out.push(i)
+            if out.len() == limit { break }
+        }
+        return out
+    }
+    let (places, rest) = find_places(rt, text, needle, limit)
+    out = move places
+    rx_poll(mut rt, 0)?
+    let .Some(from) = rest else { return out }
+    let prefix: Vec<u32> = [0]
+    let k: u32 = 0
+    for i in 1u32..needle.len {
+        let u = rt.unit(needle, i)
+        while k > 0 && u != rt.unit(needle, k) { k = prefix[k - 1] }
+        if u == rt.unit(needle, k) { k += 1 }
+        prefix.push(k)
+    }
+    k = 0
+    for i in from..text.len {
+        let u = rt.unit(text, i)
+        while k > 0 && u != rt.unit(needle, k) { k = prefix[k - 1] }
+        if u == rt.unit(needle, k) { k += 1 }
+        if k == needle.len {
+            rx_poll(mut rt, out.len())?
+            out.push(i + 1 - k)
+            if out.len() == limit { break }
+            k = 0
+        }
+    }
+    out
+}
+
+priv fn rx_plain_split(mut rt: Runtime, text: Value, sep: Value, arg: Value) -> Value fails { Throw } {
+    let limit = rx_limit(mut rt, arg)?
+    let s = rt.to_string(sep)?
+    if limit == 0 { return rt.new_array([]) }
+    if sep.is_undefined() { return rt.new_array([text]) }
+    let c = rt.chars(text)
+    let needle = rt.chars(s)
+    if needle.len == 1 && c.len > 0 && c.len <= 256 && !c.wide {
+        let v = rt.unit(needle,0)
+        if v < 256 {
+            let result = split_byte(mut rt,text,c,v.to_u8(),limit)?
+            if !result.is_empty() { return result }
+        }
+    }
+    let items: Vec<Value> = []
+    if needle.len == 0 {
+        for i in 0u32..std.num.min(c.len, limit) {
+            rx_poll(mut rt, items.len())?
+            items.push(rt.str_unit(rt.unit(c, i)))
+        }
+    } else {
+        let from: u32 = 0
+        let positions = rx_positions(mut rt, c, needle, limit)?
+        for pos in positions {
+            items.push(rt.substring(text, from, pos))
+            from = pos + needle.len
+        }
+        if items.len() < limit { items.push(rt.substring(text, from, c.len)) }
+    }
+    rt.new_array(items)
+}
+
+/// Keep short split positions and values on the stack. Conversion,
+/// symbol dispatch and the limit have already run in their usual order.
+priv fn split_byte(mut rt: Runtime, text: Value, c: Chars, sep: u8, limit: u32) -> Value fails { Throw } {
+    let offsets: [u32;16] = [0;16]
+    let count = 0u32
+    let bytes = rt.narrow(c)
+    for i in 0u32..c.len {
+        if bytes[i] == sep {
+            if count == 16 { return EMPTY }
+            offsets[count] = i
+            count += 1
+            if count == limit { break }
+        }
+    }
+    rx_poll(mut rt, 0)?
+    let items:[Value;17] = [UNDEFINED;17]
+    let begin = 0u32
+    for i in 0u32..count {
+        items[i] = rt.substring(text,begin,offsets[i])
+        begin = offsets[i]+1
+    }
+    if count < limit {
+        items[count] = rt.substring(text,begin,c.len)
+        count += 1
+    }
+    rt.new_array(items[..count.to_u64()])
+}
+
+/// Elide a non-escaping split result, not a later read of an exposed
+/// array. Primitive string receivers/separators have no conversions or
+/// symbol dispatch in rx_string. A missing element must still perform
+/// the prototype lookup on a real result. Match split_byte's one poll.
+@inline(never)
+priv fn split_result(mut rt: Runtime, frame: Frame, pc: u32, dst: u32, at: u32) -> Value fails { Throw } {
+    if pc+5 > rt.funcs[frame.func].end || rt.code[pc+1] != PRIVATE_INDEX ||
+        rt.code[pc+3] != dst || rt.code[pc]&65535 != (LOAD | (rt.code[pc+4]<<8)) ||
+        rt.fuel <= 4 || rt.gc_due || rt.full_due || rt.gc_stress || rt.terminated ||
+        rt.out_of_memory || rt.host.jit.is_none() || rt.host.tools.recording_coverage ||
+        rt.bump_end-rt.bump < 2 || rt.live_bytes+rt.debt+4096 > rt.heap_limit ||
+        rt.depth >= rt.max_depth || rt.recursion_guard && rt.depth >= rt.native_limit ||
+        rt.heap[rt.stack[at].ix()+2]>>40 != rt.realm.to_u64() { return EMPTY }
+    let text = rt.stack[at+1]
+    let sep = rt.stack[at+2]
+    let index = rt.consts[rt.code[pc]>>16]
+    if !text.is_string() || !sep.is_string() || !index.is_int() || index.ix() > 16 ||
+        (rt.heap[text.ix()] | rt.heap[sep.ix()]) & (HF_WIDE|HF_ROPE) != 0 ||
+        rt.str_len(sep) != 1 || rt.str_len(text) > 256 || rt.str_len(text) == 0 { return EMPTY }
+    let byte = rt.latin[rt.heap[sep.ix()+1].to_u32()]
+    let off = rt.heap[text.ix()+1].to_u32()
+    let last = rt.str_len(text)
+    let begin = 0u32
+    let field = 0u32
+    for i in 0u32..last {
+        if rt.latin[off+i] == byte {
+            if field == index.ix() { last = i; break }
+            begin = i+1
+            field += 1
+        }
+    }
+    if field != index.ix() { return EMPTY }
+    rt.poll()?
+    let v = rt.substring(text,begin,last)
+    rt.fuel -= 4
+    if rt.host.o.timings { rt.host.clock.add("js elided splits #n",1) }
+    v
+}
+
+/// Fast RegExp.prototype[Symbol.replace] for an ordinary RegExp and a plain Latin-1 replacement
+/// string containing no `$` substitutions. Avoids allocating a JS match array per hit.
+priv fn rx_replace_fast_plain(mut rt: Runtime, o: Value, text: Value, rep: Value, global: bool, unicode: bool) -> Value fails { Throw } {
+    if rt.heap[text.ix()] & (HF_WIDE | HF_ROPE) != 0 || rt.heap[rep.ix()] & (HF_WIDE | HF_ROPE) != 0 { return EMPTY }
+    let rep_c = rt.chars(rep)
+    let rep_bytes = rt.narrow(rep_c)
+    for b in rep_bytes { if b == '$' { return EMPTY } }
+    let slot = rx_cached_slot(rt, o)
+    if slot == RX_KEPT {
+        slot = rx_compile(mut rt, o, rt.hidden(o, 0), rt.hidden(o, 1))?
+    }
+    if !rt.regexp_cache.programs[slot].program.linear { return EMPTY }
+    let shape = rt.shape_of(o.ix())
+    if rt.shapes[shape].count == 0 || rt.heap[o.ix()] & HF_LAZY != 0 { return EMPTY }
+    let pr = rt.prop_at(shape, 0)
+    if pr.key != js.sym.LAST_INDEX.bits || pr.flags & ACCESSOR != 0 || pr.flags & WRITABLE == 0 { return EMPTY }
+    let li_slot = rt.slot_at(o.ix(), shape, pr.slot)
+    let start_pos: u64 = 0
+    if global {
+        rt.set_val(li_slot, Value.int(0))
+    } else {
+        // RegExpBuiltinExec always performs ToLength(Get(R, "lastIndex")), even when neither
+        // global nor sticky is set. Fall back whenever lastIndex is not a plain non-negative int
+        // so user valueOf/toString conversions still run.
+        let lv = rt.val(li_slot)
+        if !lv.is_int() || lv.as_int() < 0 { return EMPTY }
+        if rt.regexp_cache.programs[slot].program.flags.sticky {
+            start_pos = lv.ix().to_u64()
+        }
+    }
+    let sticky = rt.regexp_cache.programs[slot].program.flags.sticky
+    let c = rt.chars(text)
+    let t_off = c.off.to_u64()
+    let t_len = c.len.to_u64()
+    let r_off = rep_c.off.to_u64()
+    let r_len = rep_c.len.to_u64()
+    if global && !sticky && rt.regexp_cache.programs[slot].program.group_count == 0 {
+        let clen = rt.regexp_cache.programs[slot].program.code.len()
+        let run_idx: u64 = if clen == 2 &&
+            rt.regexp_cache.programs[slot].program.code[0].op == .Run &&
+            rt.regexp_cache.programs[slot].program.code[1].op == .Match { 0 }
+        else if clen == 4 &&
+            rt.regexp_cache.programs[slot].program.code[0].op == .Save &&
+            rt.regexp_cache.programs[slot].program.code[1].op == .Run &&
+            rt.regexp_cache.programs[slot].program.code[2].op == .Save &&
+            rt.regexp_cache.programs[slot].program.code[3].op == .Match { 1 }
+        else { 99 }
+        if run_idx < 2 {
+            let fast_run = rx_replace_run_latin(mut rt, o, slot, run_idx, text, t_off, t_len, r_off, r_len, start_pos)?
+            if !fast_run.is_empty() { return fast_run }
+        }
+    }
+    let caps_arr: [i64; 20] = [-1; 20]
+    let last_caps: [i64; 20] = [-1; 20]
+    let out_start = rt.latin.len()
+    let from: u64 = 0
+    let at: u64 = start_pos
+    let any = false
+    let hits: u64 = 0
+    loop {
+        if hits & 255 == 0 { rx_poll(mut rt, hits) catch { e => { rt.latin.truncate(out_start); fail e } } }
+        // Re-slice rt.latin each step since output writes append to rt.latin.
+        let matched = rt.regexp_cache.programs[slot].program.exec_linear_latin(
+            rt.latin[t_off..t_off + t_len], at, sticky, mut caps_arr)
+        if !matched { break }
+        let m0 = caps_arr[0].to_u64()
+        let m1 = caps_arr[1].to_u64()
+        if !any {
+            any = true
+            latin_room(mut rt, t_len + r_len * 4)
+        }
+        hits += 1
+        last_caps = caps_arr
+        let prefix = m0 - from
+        if prefix > 0 {
+            let dst = rt.latin.len()
+            latin_room(mut rt, prefix)
+            std.buf.copy_within<u8>(mut rt.latin.items, dst, t_off + from, prefix)
+        }
+        if r_len > 0 {
+            let dst = rt.latin.len()
+            latin_room(mut rt, r_len)
+            std.buf.copy_within<u8>(mut rt.latin.items, dst, r_off, r_len)
+        }
+        from = m1
+        if !global {
+            if sticky { rt.set_val(li_slot, Value.uint(m1)) }
+            break
+        }
+        if m1 == m0 {
+            if m1 >= t_len { break }
+            at = m1 + 1
+        } else {
+            at = m1
+        }
+    }
+    if !any {
+        if global || sticky { rt.set_val(li_slot, Value.int(0)) }
+        return text
+    }
+    if global { rt.set_val(li_slot, Value.int(0)) }
+    let tail = t_len - from
+    if tail > 0 {
+        let dst = rt.latin.len()
+        latin_room(mut rt, tail)
+        std.buf.copy_within<u8>(mut rt.latin.items, dst, t_off + from, tail)
+    }
+    let out_len = rt.latin.len() - out_start
+    if out_len > MAX_STRING.to_u64() {
+        rt.latin.truncate(out_start)
+        fail rt.range_error("Invalid string length")
+    }
+    let owner = rt.hidden(o, 3)
+    let gcount = rt.regexp_cache.programs[slot].program.group_count
+    rx_statics_lazy(mut rt, gcount, text, last_caps, owner)
+    string_cell(mut rt, out_start.to_u32(), out_len.to_u32(), false)
+}
+
+@inline
+priv fn bitset_has(b0: u64, b1: u64, b2: u64, b3: u64, ch: u8) -> bool {
+    let w = if ch < 64 { b0 } else if ch < 128 { b1 } else if ch < 192 { b2 } else { b3 }
+    ((w >> (ch & 63).to_u64()) & 1) != 0
+}
+
+@inline(never)
+priv fn rx_replace_run_latin(mut rt: Runtime, o: Value, slot: u64, run_idx: u64, text: Value, t_off: u64, t_len: u64, r_off: u64, r_len: u64, start_pos: u64) -> Value fails { Throw } {
+    let lp = rt.regexp_cache.programs[slot].program.loops[rt.regexp_cache.programs[slot].program.code[run_idx].a.to_u64()]
+    if lp.least == 0 || lp.most != 0xFFFF_FFFF || lp.points { return EMPTY }
+    let row = lp.class.to_u64() * 4
+    let b0 = rt.regexp_cache.programs[slot].program.bits[row]
+    let b1 = rt.regexp_cache.programs[slot].program.bits[row + 1]
+    let b2 = rt.regexp_cache.programs[slot].program.bits[row + 2]
+    let b3 = rt.regexp_cache.programs[slot].program.bits[row + 3]
+    let least = lp.least.to_u64()
+    let out_start = rt.latin.len()
+    let from: u64 = 0
+    let i: u64 = start_pos
+    let any = false
+    let hits: u64 = 0
+    let last_m0: i64 = -1
+    let last_m1: i64 = -1
+    while i < t_len {
+        if !bitset_has(b0, b1, b2, b3, rt.latin[t_off + i]) { i += 1; continue }
+        let m0 = i
+        i += 1
+        while i < t_len && bitset_has(b0, b1, b2, b3, rt.latin[t_off + i]) { i += 1 }
+        if i - m0 < least { continue }
+        if hits & 255 == 0 { rx_poll(mut rt, hits) catch { e => { rt.latin.truncate(out_start); fail e } } }
+        hits += 1
+        if !any {
+            any = true
+            latin_room(mut rt, t_len + r_len * 4)
+        }
+        last_m0 = m0.to_i64()
+        last_m1 = i.to_i64()
+        let prefix = m0 - from
+        if prefix > 0 {
+            let dst = rt.latin.len()
+            if dst + prefix + r_len > rt.latin.cap() { latin_room(mut rt, prefix + r_len + 64) }
+            std.buf.copy_within<u8>(mut rt.latin.items, dst, t_off + from, prefix)
+        }
+        if r_len == 1 {
+            if rt.latin.len() + 1 > rt.latin.cap() { latin_room(mut rt, 64) }
+            rt.latin.push(rt.latin[r_off])
+        } else if r_len > 0 {
+            let dst = rt.latin.len()
+            if dst + r_len > rt.latin.cap() { latin_room(mut rt, r_len + 64) }
+            std.buf.copy_within<u8>(mut rt.latin.items, dst, r_off, r_len)
+        }
+        from = i
+    }
+    if !any { return text }
+    let tail = t_len - from
+    if tail > 0 {
+        let dst = rt.latin.len()
+        if dst + tail > rt.latin.cap() { latin_room(mut rt, tail) }
+        std.buf.copy_within<u8>(mut rt.latin.items, dst, t_off + from, tail)
+    }
+    let total = rt.latin.len() - out_start
+    if total > MAX_STRING.to_u64() {
+        rt.latin.truncate(out_start)
+        fail rt.range_error("Invalid string length")
+    }
+    let last_caps: [i64; 20] = [-1; 20]
+    last_caps[0] = last_m0
+    last_caps[1] = last_m1
+    rx_statics_lazy(mut rt, 0, text, last_caps, rt.hidden(o, 3))
+    string_cell(mut rt, out_start.to_u32(), total.to_u32(), false)
+}
+
+/// Direct String.prototype.replace(re, str) fast path bypassing native_window.
+@inline(never)
+priv fn quick_replace(mut rt: Runtime, at: u32, argc: u32) -> Value fails { Throw } {
+    if argc < 2 || rt.fuel <= 4 || rt.terminated || rt.out_of_memory ||
+        rt.live_bytes + rt.debt > rt.heap_limit || rt.depth >= rt.max_depth ||
+        (rt.recursion_guard && rt.depth >= rt.native_limit) ||
+        rt.heap[rt.stack[at].ix() + 2] >> 40 != rt.realm.to_u64() { return EMPTY }
+    let o = rt.stack[at + 1]
+    let x = rt.stack[at + 2]
+    let y = rt.stack[at + 3]
+    if !o.is_string() || !y.is_string() || rt.class_of(x) != CLASS_REGEXP { return EMPTY }
+    if rt.heap[o.ix()] & (HF_WIDE | HF_ROPE) != 0 || rt.heap[y.ix()] & (HF_WIDE | HF_ROPE) != 0 { return EMPTY }
+    let xshape = rt.shape_of(x.ix())
+    if rt.shapes[xshape].count != 1 || rt.shapes[xshape].proto != rt.proto(P_REGEXP).ix() { return EMPTY }
+    let proto = rt.proto(P_REGEXP).ix()
+    let pshape = rt.shape_of(proto)
+    let pos = rt.find_prop(pshape, js.sym.AT_REPLACE)
+    if pos == NIL { return EMPTY }
+    let pr = rt.prop_at(pshape, pos)
+    if pr.flags & ACCESSOR != 0 { return EMPTY }
+    let f = rt.val(rt.slot_at(proto, pshape, pr.slot))
+    let m = rt.heap[rt.proto(F_REGEXP).ix() + 2] & 4095
+    if rt.class_of(f) != CLASS_NATIVE || (rt.heap[f.ix() + 2] >> 40) != rt.realm.to_u64() ||
+        (rt.heap[f.ix() + 2] & 0xFFF_FFFF) != (m | (13 << 12)) { return EMPTY }
+    if !ordinary_exec(rt, x) { return EMPTY }
+    let .Some(fl) = plain_flags(mut rt, x) else { return EMPTY }
+    let global = rx_has(mut rt, fl, 'g')
+    let unicode = rx_unicode(mut rt, fl)
+    let res = rx_replace_fast_plain(mut rt, x, o, y, global, unicode)?
+    if !res.is_empty() { rt.fuel -= 4; rt.ret = UNDEFINED }
+    res
+}

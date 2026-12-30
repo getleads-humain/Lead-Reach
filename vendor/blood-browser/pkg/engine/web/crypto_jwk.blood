@@ -1,0 +1,67 @@
+namespace web
+
+priv fn jwk_algorithm(k: CryptoKey) -> str {
+    if k.name == "ChaCha20-Poly1305" { return "C20P" }
+    if aes_algorithm(k.name) { return "A${k.bytes.len()*8}${k.name[4..]}" }
+    if k.hash == "SHA-1" { return "HS1" }
+    "HS${crypto_hash_length(k.hash)*8}"
+}
+
+priv fn export_jwk(mut rt: js.Runtime, h: Handle) -> js.Value {
+    let k: view CryptoKey = rt.host.slots.crypto_key.at[h.ix]
+    let jwk = JsonWebKey {
+        kty: .Some("oct")
+        alg: .Some(jwk_algorithm(k))
+        k: .Some(std.enc.base64_str(k.bytes, .UrlNoPad))
+        key_ops: .Some(k.usages.clone())
+        ext: .Some(k.extractable)
+    }
+    JsonWebKey.to_js(mut rt, jwk)
+}
+
+priv fn import_jwk(mut rt: js.Runtime, data: js.Value, alg: js.Value, extractable: bool, usages: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    let jwk = JsonWebKey.from_js(mut rt, data)?
+    let name = algorithm_name(mut rt, alg)?
+    if name != "HMAC" && name != "ChaCha20-Poly1305" && !aes_algorithm(name) { fail win_error(mut rt, "NotSupportedError", "Unsupported JWK algorithm") }
+    if !(jwk.kty is .Some(kty) && kty == "oct") || extractable && jwk.ext is .Some(false) {
+        fail win_error(mut rt, "DataError", "Incompatible JWK")
+    }
+    if jwk.r#use is .Some(usage) && usage != (if name == "HMAC" { "sig" } else { "enc" }) {
+        fail win_error(mut rt, "DataError", "Incorrect JWK use")
+    }
+    if jwk.key_ops is .Some(ops) {
+        let seen: Set<str> = Set.new()
+        for op in ops {
+            if KeyUsage.parse(op).is_some() && !seen.insert(op.clone()) { fail win_error(mut rt, "DataError", "Duplicate JWK operation") }
+        }
+        for u in usages {
+            if !seen.contains(u.text()) { fail win_error(mut rt, "DataError", "JWK disallows usage") }
+        }
+    }
+    let .Some(s) = jwk.k else { fail win_error(mut rt, "DataError", "Missing JWK material") }
+    let bytes = std.enc.base64_decode_vec(s, .UrlNoPad) catch { std.Malformed {} => fail win_error(mut rt, "DataError", "Invalid base64url key") }
+    let key = raw_key(mut rt, alg, move name, move bytes, extractable, usages)?
+    if jwk.alg is .Some(id) && id != jwk_algorithm(rt.host.slots.crypto_key.at[unwrap(rt, key).ix]) {
+        fail win_error(mut rt, "DataError", "JWK algorithm mismatch")
+    }
+    key
+}
+
+pub fn SubtleCrypto_wrap_key(mut rt: js.Runtime, format: KeyFormat, key: Handle, wrapping: Handle, alg: js.Value) -> js.Value fails { js.Throw } {
+    let bytes = SubtleCrypto_export_key(mut rt, format, key)?
+    if format is .Jwk {
+        let encoded = rt.write_json(bytes)?
+        let raw = std.bytes.of_str(rt.to_utf8(encoded))
+        bytes = rt.bytes_object(move raw, false)?
+    }
+    crypt_buffer(mut rt, alg, wrapping, bytes, true, "wrapKey")?
+}
+pub fn SubtleCrypto_unwrap_key(mut rt: js.Runtime, format: KeyFormat, data: js.Value, wrapping: Handle, alg: js.Value, target: js.Value, extractable: bool, usages: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    let bytes = crypt_buffer(mut rt, alg, wrapping, data, false, "unwrapKey")?
+    if format is .Jwk {
+        let raw = crypto_bytes(mut rt, bytes)?
+        let text = std.text.from_utf8(raw) catch { _ => fail win_error(mut rt,"DataError","Invalid wrapped JSON") }
+        bytes = rt.read_json(text) catch { _ => fail win_error(mut rt,"DataError","Invalid wrapped JSON") }
+    }
+    SubtleCrypto_import_key(mut rt, format, bytes, target, extractable, usages)?
+}

@@ -1,0 +1,23 @@
+diff --git a/pkg/engine/web/host.blood b/pkg/engine/web/host.blood
+index 66fc6df..60761fe 100644
+--- a/pkg/engine/web/host.blood
++++ b/pkg/engine/web/host.blood
+@@ -217,3 +217,3 @@ pub fn Host.new(move io: net.Handle, move o: PageOptions) -> Host {
+         doc: dom.Document.new(), io: move io, view: move view, o: move o, at: 0
+-        parked: [Parked { doc: dom.Document.new(), view: View.new(PageOptions {}, size) }]
++        parked: []
+         loads: Map.new(), active: 0, quiet_since: now(), images: [], image_ix: Map.new()
+@@ -256,2 +256,7 @@ pub fn Host.view_at(mut h: Host, ix: u32, f: (mut View) -> ()) {
+ pub fn Host.add_document(mut h: Host, move view: View) -> u32 {
++    // A one-document page never switches slots. Don't build its spare
++    // Document and parse another complete UA sheet until the first frame.
++    if h.parked.is_empty() {
++        h.parked.push(Parked { doc: dom.Document.new(), view: View.new(PageOptions {}, h.view.size) })
++    }
+     let ix = h.parked.len().to_u32()
+@@ -261,4 +266,4 @@ pub fn Host.add_document(mut h: Host, move view: View) -> u32 {
+
+-pub fn Host.documents(h: Host) -> u32 { h.parked.len().to_u32() }
++pub fn Host.documents(h: Host) -> u32 { std.num.max(1, h.parked.len().to_u32()) }
+
+ /// `reference` made absolute the way the current document does it, or `None` when it's not a URL.

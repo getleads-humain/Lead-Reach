@@ -1,0 +1,114 @@
+namespace web
+
+test "view transitions run updates and expose their promise lifecycle" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    p.host.set_content("<!doctype html><p id=p>before</p>", "https://view-transition.test/")
+    let _ = p.evaluate("""
+        globalThis.result='';
+        let t=document.startViewTransition(()=>{result+='callback,';p.textContent='after'});
+        immediate = p.textContent + ',' + (t.ready instanceof Promise) + ',' + (t.finished instanceof Promise);
+        if (immediate !== 'before,true,true') throw new Error('update was synchronous');
+        Promise.all([t.updateCallbackDone,t.ready,t.finished]).then(()=>result += p.textContent + ',done');
+        """)?
+    p.wait(.Function("result==='callback,after,done'"), 1000)?
+}
+
+test "view transitions reject all lifecycle promises when the update throws" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.evaluate("""
+        globalThis.result='';let t=document.startViewTransition(()=>{throw new RangeError('x')});
+        Promise.all([t.updateCallbackDone,t.ready,t.finished].map(x=>x.then(()=>0,e=>e.name))).then(x=>result=x.join(','));
+        """)?
+    p.wait(.Function("result==='RangeError,RangeError,RangeError'"), 1000)?
+}
+
+test "view transitions skip rejects ready but finishes an async update" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.evaluate("""
+        globalThis.result='';let release;let gate=new Promise(r=>release=r);
+        let t=document.startViewTransition(()=>{result+='callback,';return gate});
+        t.skipTransition();Promise.resolve().then(()=>release());
+        Promise.all([t.updateCallbackDone.then(()=>1),t.ready.then(()=>0,e=>e.name),t.finished.then(()=>1)]).then(x=>result+=x.join(','));
+        """)?
+    p.wait(.Function("result==='callback,1,AbortError,1'"), 1000)?
+}
+
+
+test "view transitions supersede an earlier pending transition" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.evaluate("""
+        globalThis.result='';let release;let gate=new Promise(r=>release=r);
+        let a=document.startViewTransition(()=>{result+='a,';return gate});
+        let b=document.startViewTransition(()=>{result+='b,'});
+        Promise.resolve().then(()=>release());
+        Promise.all([a.ready.then(()=>0,e=>e.name),b.finished.then(()=>1)]).then(x=>result+=x.join(','));
+        """)?
+    p.wait(.Function("result==='a,b,AbortError,1'"), 1000)?
+}
+
+test "view transitions expose active identity only during their update" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.evaluate("""
+        globalThis.result='';let release;let gate=new Promise(r=>release=r);
+        let t=document.startViewTransition(()=>gate);
+        Promise.resolve().then(()=>{result += (document.activeViewTransition===t)+',';release()});
+        t.finished.then(()=>result += String(document.activeViewTransition));
+        """)?
+    p.wait(.Function("result==='true,null'"), 1000)?
+}
+
+
+test "view transitions update after initiating microtasks and accept options" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.evaluate("""
+        globalThis.result='';
+        document.startViewTransition({update:()=>result+='update,'});
+        queueMicrotask(()=>result+='micro,');
+        """)?
+    p.wait(.Function("result==='micro,update,'"), 1000)?
+}
+
+test "detached document view transitions do not supersede the page" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.evaluate("""
+        let t=document.startViewTransition(()=>new Promise(()=>{}));
+        let d=document.implementation.createHTMLDocument('x');
+        globalThis.result='';
+        let other=d.startViewTransition(()=>{result+='callback,'});
+        result+=String(d.activeViewTransition===null && document.activeViewTransition===t)+',';
+        Promise.all([other.ready.catch(e=>e.name),other.finished,other.updateCallbackDone]).then(x=>result+=x[0]);
+        t.skipTransition();
+        """)?
+    p.wait(.Function("result==='true,callback,AbortError'"), 1000)?
+}
+
+test "view transition supersession never invokes a promise's overridden then" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.evaluate("""
+        globalThis.result='';
+        let first=document.startViewTransition();
+        first.ready.then=()=>{result+='unexpected,'};
+        let second=document.startViewTransition({update:()=>{result+='updated,'}});
+        second.finished.then(()=>result+=String(document.activeViewTransition===null));
+        """)?
+    p.wait(.Function("result==='updated,true'"), 1000)?
+}
+
+test "view transitions with a null update have no callback" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.evaluate("""
+        globalThis.done=false;
+        const t=document.startViewTransition({update:null});
+        Promise.all([t.ready,t.updateCallbackDone,t.finished]).then(()=>done=true);
+        """)?
+    p.wait(.Function("done"), 1000)?
+}

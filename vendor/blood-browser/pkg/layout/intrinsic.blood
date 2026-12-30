@@ -1,0 +1,277 @@
+/// Min-content and max-content widths. They depend only on the box and its contents, never on where
+/// it is, so each is computed once.
+namespace layout
+
+/// Measuring an auto width makes the inline basis indefinite, not the
+/// block basis. A definite parent height can constrain a replaced child's
+/// intrinsic width via its aspect ratio, even for shrink-to-fit floats.
+priv fn replaced_basis(c:Ctx,b:u32) -> f32 {
+    let nan = std.f32.NAN
+    if !c.st(b).pct_height { return nan }
+    let parent = c.t.boxes[b].parent
+    // Lines beside blocks, as with a clearing `::after`, are in a box that nobody wrote: shares look past it.
+    while parent != NONE && parent != 0 && c.has(parent,W_ANON) && c.t.boxes[parent].kind is .Block { parent = c.t.boxes[parent].parent }
+    if parent == NONE || parent == 0 || !(c.t.boxes[parent].kind is .Block | .Flex) { return nan }
+    if !c.st(parent).pct_height {
+        let own = placed_basis(c,parent)
+        return if own.is_nan() { stretched_basis(c,parent) } else { own }
+    }
+    percent_chain(c,parent)
+}
+
+/// The content height of a box that asks for no share of another: its own, or for one placed between its
+/// container's edges the one it gets there.
+priv fn placed_basis(c:Ctx,b:u32) -> f32 {
+    if c.has(b,W_OOF) && c.placed_heights.lookup(b) is .Some(h) { return h }
+    content_basis(c,b,std.f32.NAN)
+}
+
+/// An absolutely placed box is about to be as wide as its contents, and its height is known already, NaN if not:
+/// pictures and other boxes with a ratio in it that ask for a share of that height are as wide as it makes them.
+pub fn Ctx.place_height(mut c:Ctx,b:u32,h:f32) {
+    let old = if c.placed_heights.lookup(b) is .Some(v) { v } else { std.f32.NAN }
+    if old == h || old.is_nan() && h.is_nan() { return }
+    if h.is_nan() { let _ = c.placed_heights.remove(b) } else { c.placed_heights.insert(b,h) }
+    // What was measured with another height doesn't hold.
+    let at = b
+    loop {
+        c.w[at].min_w = std.f32.NAN
+        c.w[at].max_w = std.f32.NAN
+        let next = if at != b && c.has(at,W_OOF) { NONE } else { c.t.boxes[at].first }
+        while next == NONE && at != b {
+            next = c.t.boxes[at].next
+            if next == NONE { at = c.t.boxes[at].parent }
+        }
+        if next == NONE { break }
+        at = next
+    }
+}
+
+/// The height that a stretched item has from the one line of a flex container whose height is known.
+priv fn stretched_basis(c:Ctx,b:u32) -> f32 {
+    let p = c.t.boxes[b].parent
+    if p == NONE || p == 0 || !(c.t.boxes[p].kind is .Flex) || c.has(b,W_OOF) { return std.f32.NAN }
+    let l = c.st(p)
+    if !(l.flex_direction is .Row | .RowReverse) || !(l.flex_wrap is .NoWrap) || !(c.st(b).height is .Auto) || c.margin_auto(b,0) || c.margin_auto(b,2) { return std.f32.NAN }
+    if !stretches(self_align(c.st(b).align_self,l.align_items)) { return std.f32.NAN }
+    let h = if l.pct_height { percent_chain(c,p) } else { placed_basis(c,p) }
+    if h.is_nan() { return h }
+    let m = c.t.boxes[b].margin
+    fmax(0.0,h - m.t - m.b - c.bp_y(b))
+}
+
+priv fn content_basis(c:Ctx,b:u32,ch:f32) -> f32 {
+    let h = c.height_of(b,c.st(b).height,ch)
+    if h.is_nan() { return h }
+    fmax(0.0,within(h,c.height_limits(b,ch)) - c.bp_y(b))
+}
+
+/// Resolve the block basis independently of any provisional used widths.
+/// An auto height breaks the chain, even if its max-height is definite.
+/// Do not infer the size of a grid area from the grid's outer height.
+@inline(never)
+priv fn percent_chain(c:Ctx,parent:u32) -> f32 {
+    let chain = [0u32;560] // MAX_DEPTH; array sizes must be literals.
+    let n:u64 = 0
+    let at = parent
+    let basis = std.f32.NAN
+    while at != NONE && at != 0 && n < chain.len() {
+        if c.has(at,W_OOF) && c.placed_heights.lookup(at) is .Some(h) { basis = h; break }
+        if !(c.t.boxes[at].kind is .Block | .Flex) || !(c.st(at).height is .Len(_)) { break }
+        chain[n] = at
+        n += 1
+        if !c.st(at).pct_height || c.has(at,W_OOF) { break }
+        at = c.t.boxes[at].parent
+    }
+    if at == 0 { basis = c.t.viewport.h }
+    while n > 0 {
+        n -= 1
+        basis = content_basis(c,chain[n],basis)
+    }
+    basis
+}
+
+/// Content box widths: the narrowest `b` goes without overflow, and the widest it wants.
+pub fn Ctx.intrinsic(mut c: Ctx, b: u32) -> (f32, f32) {
+    if !c.w[b].min_w.is_nan() { return (c.w[b].min_w, c.w[b].max_w) }
+    let kind = c.t.boxes[b].kind
+    // Break the dependency cycle when a replaced element itself has an intrinsic keyword.
+    c.w[b].min_w = c.w[b].nat.w
+    c.w[b].max_w = c.w[b].nat.w
+    let r = match kind {
+        .Replaced => {
+            let s = c.replaced_size(b, std.f32.NAN, replaced_basis(c,b), std.f32.NAN, true)
+            let v = fmax(s.0 - c.bp_x(b), 0.0)
+            (if c.alts.get_view(b) is .Some(a) { fmin(alt_widths(a).0, v) } else { v }, v)
+        }
+        .Marker => {
+            let v = marker_width(c, b)
+            (v, v)
+        }
+        .Flex => c.flex_intrinsic(b)
+        .Grid => c.grid_intrinsic(b)
+        .Table => {
+            // A fixed layout as wide as a share of its container takes all the room it's offered.
+            let n = c.table_intrinsic(b)
+            if c.st(b).table_fixed && dim_pct(c.st(b).width) { n.1 = fmax(n.1,1000000.0) }
+            n
+        }
+        _ => if c.turned(b) {
+            // Vertical flex and grid containers measure along the line.
+            let p = c.t.boxes[b].parent
+            if p != NONE && !c.turned(p) && !(c.tx(p).mode is .HorizontalTb) { c.inline_measure(b) } else {
+                probe_edges(mut c,b,0.0)
+                let v = c.turned_width(b,std.f32.NAN) - c.bp_x(b)
+                (v,v)
+            }
+        } else if c.has(b, W_RUBY) && !c.has(b, W_INLINE) {
+            let v = ruby_width(mut c, b)
+            (v, v)
+        } else if c.has(b, W_INLINE) { cached_intrinsic(mut c,b) } else { block_intrinsic(mut c, b) }
+    }
+    if c.has(b,W_FIELDSET) && kind is .Flex | .Grid {
+        let legend = c.legend(b)
+        if legend != NONE {
+            let label = c.contribution(legend)
+            r = (fmax(r.0,label.0),fmax(r.1,label.1))
+        }
+    }
+    let lo = sane(r.0)
+    let hi = fmax(sane(r.1), lo)
+    // A cyclic percentage on a replaced item contributes zero to its
+    // min-content width, without losing its natural max-content width.
+    if kind is .Replaced && squeezes(c,b) && !c.alts.contains(b) { lo = 0.0 }
+    // Size containment hides the contents.
+    if c.st(b).contain & 17 != 0 && !(kind is .Replaced | .Table | .TableCell) {
+        lo = 0.0
+        hi = 0.0
+    }
+    if !(kind is .Replaced | .Table | .TableCell) && c.contained(b) {
+        lo = c.st(b).room.w
+        hi = lo
+    }
+    let l = c.st(b)
+    if kind is .Block && (l.column_count > 0 || !(l.column_width is .Auto)) {
+        let n = fmax(l.column_count.to_f32(), 1.0)
+        let gap = c.gap(c.st(b).column_gap, 0.0, c.tx(b).size) * (n - 1.0)
+        let cw = or_else(c.dim(c.st(b).column_width, 0.0), hi)
+        lo = lo * n + gap
+        hi = fmax(cw * n + gap, lo)
+    }
+    c.w[b].min_w = lo
+    c.w[b].max_w = hi
+    (lo, hi)
+}
+
+/// Whether a share of its container's width lets a replaced box shrink to nothing. A limit does so for
+/// pictures and frames, not for form controls.
+priv fn squeezes(c: Ctx, b: u32) -> bool {
+    let l = c.st(b)
+    dim_pct(l.width) || dim_pct(l.max_width) && c.w[b].sign != SOLID && !c.has(b,W_FIELD) && (!c.has(b,W_FALLBACK) || c.has(b,W_IMAGE))
+}
+
+/// What `b` adds to its container's intrinsic widths: its margin box, with its own `width`,
+/// `min-width` and `max-width` taken into account and percentages as if `auto`.
+pub fn Ctx.contribution(mut c: Ctx, b: u32) -> (f32, f32) {
+    probe_edges(mut c,b, 0.0)
+    let i = c.w[b].ls
+    let bp = c.bp_x(b)
+    let m = c.t.boxes[b].margin
+    let nan = std.f32.NAN
+    let r = (0.0f32, 0.0f32)
+    let kind = c.t.boxes[b].kind
+    let w = c.width_of(b, c.ls[i].width, nan, nan)
+    if kind is .Replaced {
+        let s = c.replaced_size(b, nan, replaced_basis(c,b), nan)
+        // A percentage can shrink a replaced box to nothing.
+        let narrow = if squeezes(c,b) { bp } else { s.0 }
+        // Words that stand for a picture break: no share of a container makes them narrower than the longest.
+        if c.alts.get_view(b) is .Some(a) && (w.is_nan() || c.ls[i].display is .Inline) { narrow = fmin(alt_widths(a).0 + bp, s.0) }
+        r = (narrow, s.0)
+    } else if !w.is_nan() {
+        r = if c.ls[i].width is .FitContent | .Stretch {
+            let n = c.intrinsic(b)
+            (n.0 + bp, n.1 + bp)
+        } else {
+            (w, w)
+        }
+        if c.keyword_ratio(b, nan) {
+            let z = c.ratio_limits(b, nan)
+            r = (within(r.0, z), within(r.1, z))
+        }
+    } else {
+        let h = if c.ls[i].aspect > 0.0 { c.height_of(b, c.ls[i].height, replaced_basis(c,b)) } else { nan }
+        if !h.is_nan() {
+            let v = c.ratio_width(b, within(h, c.height_limits(b, nan)))
+            r = (v, v)
+        } else {
+            let n = c.intrinsic(b)
+            r = (n.0 + bp, n.1 + bp)
+            if c.ls[i].aspect > 0.0 {
+                let z = c.ratio_limits(b, nan)
+                r = (within(r.0, z), within(r.1, z))
+            }
+        }
+    }
+    let width = c.ls[i].width
+    if width is .Len(css.Len.Expr(_)) && c.exprs.size_basis(width) is .Some(basis) && basis is .Auto | .FitContent | .Stretch {
+        if basis is .FitContent | .Stretch {
+            let n = c.intrinsic(b)
+            r = (n.0+bp,n.1+bp)
+        }
+        r = (or_else(c.adjust_size(b,width,nan,r.0,bp),r.0),or_else(c.adjust_size(b,width,nan,r.1,bp),r.1))
+    }
+    let hi = c.width_of(b, c.ls[i].max_width, nan, nan)
+    let lo = c.width_of(b, c.ls[i].min_width, nan, nan)
+    if hi < r.0 { r.0 = hi }
+    if hi < r.1 { r.1 = hi }
+    if c.ls[i].min_width is .FitContent {
+        // As narrow as its contents where little room is assumed, as wide as they like where there's plenty.
+        let n = c.intrinsic(b)
+        r = (fmax(r.0,n.0 + bp),fmax(r.1,n.1 + bp))
+    } else {
+        if lo > r.0 { r.0 = lo }
+        if lo > r.1 { r.1 = lo }
+    }
+    if kind is .Table {
+        let n = c.intrinsic(b).0 + bp
+        r = (fmax(r.0, n), fmax(r.1, n))
+    }
+    (fmax(r.0 + m.l + m.r, 0.0), fmax(r.1 + m.l + m.r, 0.0))
+}
+
+priv fn block_intrinsic(mut c: Ctx, b: u32) -> (f32, f32) {
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    // Widths of the floats side by side so far.
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    let at = c.t.boxes[b].first
+    while at != NONE {
+        if c.has(at, W_OOF | W_MARKER_OUT) {
+            at = c.t.boxes[at].next
+            continue
+        }
+        let r = c.contribution(at)
+        lo = fmax(lo, r.0)
+        let i = c.w[at].ls
+        let clear = c.ls[i].clear
+        if clear is .Left | .Both { left = 0.0 }
+        if clear is .Right | .Both { right = 0.0 }
+        if c.has(at, W_FLOAT) {
+            if c.ls[i].float is .Right { right += r.1 } else { left += r.1 }
+            hi = fmax(hi, left + right)
+        } else {
+            hi = fmax(hi, if c.has(at, W_ROOT) { left + right + r.1 } else { r.1 })
+            // Text of `b` itself starts beside the floats before it. That of a block in it doesn't count so.
+            if left + right > 0.0 && c.has(at, W_ANON) && c.has(at, W_INLINE) && !c.has(at, W_ROOT) {
+                let line = c.lines_beside(at, left + right)
+                hi = fmax(hi, line)
+            }
+            left = 0.0
+            right = 0.0
+        }
+        at = c.t.boxes[at].next
+    }
+    (lo, hi)
+}

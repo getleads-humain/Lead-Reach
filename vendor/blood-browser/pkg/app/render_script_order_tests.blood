@@ -1,0 +1,19 @@
+namespace app
+
+test "an observer writes to a parsed script before it runs, and it stays in its place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Consent managers set the address of every script again, to the same.
+        for (case, want) in [("n.src=n.src", "a,i,ready"), ("n.textContent='x'", "a,i,ready"), ("n.type='x/y';n.type=''", "a,i,ready"), ("n.type='x/y'", "i,ready"),
+            ("if(!window.once){once=1;let p=n.parentNode;n.remove();p.append(n)}", "a,i,ready"), ("n.remove()", "i,ready")] {
+            let o = render(Job { what:.Evaluate, until:.Load, source:"o.join(',')", html:.Some("""
+                <!doctype html><script>
+                var o=[];
+                new MutationObserver(l=>{for(const r of l)for(const n of r.addedNodes)if(n.id==='t'){$case}}).observe(document,{childList:true,subtree:true});
+                document.addEventListener("DOMContentLoaded",()=>o.push("ready"))
+                </script><script id=t src="data:text/javascript,o.push('a')"></script><script>o.push('i')</script>
+                """) })
+            assert o.ok()
+            assert std.text.from_utf8(o.body)? == "\"$want\""
+        }
+    }
+}

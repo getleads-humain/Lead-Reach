@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+cache="${WEBGL_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/blood-browser/webgl}"
+mkdir -p "$cache"
+export NODE_PATH="$cache/node_modules"
+if [[ ! -e "$cache/.scenes-v2" ]]; then
+    timeout 240 npm install --prefix "$cache" --no-save --ignore-scripts --no-audit --no-fund \
+        three@0.180.0 esbuild@0.25.0 puppeteer-core@24.17.1 pngjs@7.0.0 \
+        pixi.js@7.4.3 regl@2.1.1 babylonjs@7.54.3 maplibre-gl@5.6.1 @deck.gl/core@9.1.14 @deck.gl/layers@9.1.14
+    touch "$cache/.scenes-v2"
+fi
+exec node tests/webgl/scenes.cjs "$@"

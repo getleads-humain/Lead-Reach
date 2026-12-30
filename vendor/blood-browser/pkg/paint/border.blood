@@ -1,0 +1,462 @@
+/// Borders, outlines and box shadows.
+namespace paint
+
+priv fn shows(s: css.BorderSide) -> bool { !(s.style is .None | .Hidden) && s.width > 0.0 && s.color.a != 0 }
+
+priv fn has_border(s: css.ComputedStyle) -> bool { shows(s.border[0]) || shows(s.border[1]) || shows(s.border[2]) || shows(s.border[3]) }
+
+priv fn has_outline(s: css.ComputedStyle) -> bool { shows(s.outline) }
+
+/// Chrome's thirds of a `double` line, and halves of `groove` and `ridge`.
+priv fn part(w: f32, k: f32, scale: f32) -> f32 { std.f32.floor(w * k * scale + 0.5) / scale }
+
+priv fn half_down(w: f32, scale: f32) -> f32 { std.f32.floor(w * 0.5 * scale) / scale }
+
+priv fn edge(e: base.Edges, i: u64) -> f32 { if i == 0 { e.t } else if i == 1 { e.r } else if i == 2 { e.b } else { e.l } }
+
+priv fn even_edges(w: f32) -> base.Edges { base.Edges { t: w, r: w, b: w, l: w } }
+
+priv fn map_edges(e: base.Edges, k: f32, scale: f32) -> base.Edges {
+    base.Edges { t: part(e.t, k, scale), r: part(e.r, k, scale), b: part(e.b, k, scale), l: part(e.l, k, scale) }
+}
+
+/// Paint the border whose outer edge is `shape` and whose used widths are `e`.
+priv fn paint_border(mut p: Painter, scale: f32, sides: [css.BorderSide; 4], shape: RBox, e: base.Edges) {
+    // Too thin to show two lines or two shades: one line in the plain colour.
+    let sides = sides
+    for i in 0u64..4 {
+        let w = edge(e, i) * scale
+        if sides[i].style is .Double && w < 2.5 || sides[i].style is .Groove | .Ridge && w < 1.5 { sides[i].style = .Solid }
+    }
+    let seen: [bool; 4] = [false; 4]
+    let count: u32 = 0
+    let first: u64 = 4
+    // A transparent adjacent side still owns its share of a corner.
+    // The rectangular fast path would paint straight across that wedge.
+    let transparent_edge = false
+    let same_color = true
+    let same_style = true
+    for i in 0u64..4 {
+        seen[i] = shows(sides[i]) && edge(e, i) > 0.0
+        if edge(e,i) > 0.0 && !seen[i] { transparent_edge = true }
+        if seen[i] {
+            count += 1
+            if first == 4 { first = i }
+            if sides[i].color != sides[first].color { same_color = false }
+            if sides[i].style != sides[first].style { same_style = false }
+        }
+    }
+    if count == 0 { return }
+    let one = sides[first]
+    if same_color && same_style && one.style is .Solid && !transparent_edge {
+        if is_round(shape) { fill_ring(mut p, shape, shrink(shape, e), one.color, count == 4) } else { solid_frame(mut p, shape.r, e, one.color) }
+        return
+    }
+    if count == 4 && same_color && same_style && one.style is .Double && min2(min2(e.l,e.r),min2(e.t,e.b))*scale >= 2.5 {
+        let third = map_edges(e, 1.0 / 3.0, scale)
+        let rest = base.Edges { t: e.t - third.t, r: e.r - third.r, b: e.b - third.b, l: e.l - third.l }
+        fill_ring(mut p, shape, shrink(shape, third), one.color, true)
+        fill_ring(mut p, shrink(shape, rest), shrink(shape, e), one.color, true)
+        return
+    }
+    if count == 4 && same_color && same_style && is_round(shape) && one.style is .Dashed | .Dotted && e.t == e.r && e.t == e.b && e.t == e.l {
+        stroke_dashes(mut p, shape, e.t, one)
+        return
+    }
+    let alike = count == 4 && same_color && same_style && e.t == e.r && e.t == e.b && e.t == e.l
+    for i in 0u64..4 {
+        if seen[i] { paint_side(mut p, scale, sides[i], shape, e, i, edge(e,(i+3)%4) > 0.0, edge(e,(i+1)%4) > 0.0, alike) }
+    }
+}
+
+/// Four rectangles that don't overlap, so a see-through border has even corners.
+priv fn solid_frame(mut p: Painter, r: base.Rect, e: base.Edges, color: base.Color) {
+    if e.t + e.b >= r.h || e.l + e.r >= r.w { p.c.fill_rect(r, color); return }
+    if e.t > 0.0 { p.c.fill_rect(rect(r.x, r.y, r.w, e.t), color) }
+    if e.b > 0.0 { p.c.fill_rect(rect(r.x, r.bottom() - e.b, r.w, e.b), color) }
+    let mid = r.h - e.t - e.b
+    if e.l > 0.0 { p.c.fill_rect(rect(r.x, r.y + e.t, e.l, mid), color) }
+    if e.r > 0.0 { p.c.fill_rect(rect(r.right() - e.r, r.y + e.t, e.r, mid), color) }
+}
+
+priv fn fill_ring(mut p: Painter, outer: RBox, inner: RBox, color: base.Color, whole: bool) {
+    if outer.r.is_empty() { return }
+    if whole && !is_round(outer) && !is_round(inner) {
+        solid_frame(mut p, outer.r, base.Edges {
+            t: inner.r.y - outer.r.y, r: outer.r.right() - inner.r.right(), b: outer.r.bottom() - inner.r.bottom(), l: inner.r.x - outer.r.x
+        }, color)
+        return
+    }
+    let q = raster.Path.new()
+    add_to(outer, mut q, false)
+    if !inner.r.is_empty() { add_to(inner, mut q, true) }
+    p.c.fill(q, .NonZero, .Solid(color), .SrcOver)
+}
+
+/// Lighter and darker shades for the 3D styles, by the same rule as Chrome's `Color::Light` and `Dark`.
+priv fn shade(c: base.Color, lighter: bool) -> base.Color {
+    let r = c.r.to_f32() / 255.0
+    let g = c.g.to_f32() / 255.0
+    let b = c.b.to_f32() / 255.0
+    let v = max2(r, max2(g, b))
+    if lighter && v == 0.0 { return base.Color { r: 84, g: 84, b: 84, a: c.a } }
+    if !lighter && c.r == 255 && c.g == 255 && c.b == 255 { return base.Color { r: 171, g: 171, b: 171, a: c.a } }
+    if v == 0.0 { return c }
+    let k = if lighter { min2(1.0, v + 0.33) / v } else { max2(0.0, v - 0.33) / v }
+    base.Color { r: (r * k * 255.99).to_u8(), g: (g * k * 255.99).to_u8(), b: (b * k * 255.99).to_u8(), a: c.a }
+}
+
+priv fn own_border_color(v: View, ix: u32, side: u64) -> bool {
+    match resolved(v.css, ix, css.prop.BORDER_TOP_COLOR + side.to_u16()) {
+        .Some(x) => !(x is .Kw(css.kw.CURRENTCOLOR | css.kw.INITIAL | css.kw.UNSET))
+        .None => false
+    }
+}
+
+/// The borders to paint. A 3D border whose colour the page didn't choose is shades of #eee, not of the text's
+/// colour. Tables and their cells do use the text's.
+priv fn border_sides(v: View, s: css.ComputedStyle, b: u32) -> [css.BorderSide; 4] {
+    let sides = s.border
+    if b == NONE { return sides }
+    let ix = v.tree.boxes[b].style
+    if v.tree.boxes[b].kind is .Table | .TableCell { return sides }
+    for i in 0u64..4 {
+        if !(sides[i].style is .Inset | .Outset | .Groove | .Ridge) { continue }
+        if !own_border_color(v, ix, i) { sides[i].color = rgb(238, 238, 238) }
+    }
+    sides
+}
+
+/// The colour of one side of an `inset` (or, when `outset`, of an `outset`) box.
+priv fn relief(c: base.Color, side: u64, outset: bool) -> base.Color {
+    let dark = (side == 0 || side == 3) != outset
+    let sq = c.r.to_u32() * c.r.to_u32() + c.g.to_u32() * c.g.to_u32() + c.b.to_u32() * c.b.to_u32()
+    // Nothing is darker than black: both sides of a very dark frame are lighter shades.
+    if sq <= 3 * 32 * 32 { return if dark { shade(c, true) } else { shade(shade(c, true), true) } }
+    if dark { return shade(c, false) }
+    let ir = 255 - c.r.to_u32()
+    let ig = 255 - c.g.to_u32()
+    let ib = 255 - c.b.to_u32()
+    if ir * ir + ig * ig + ib * ib > 3 * 20 * 20 { shade(c, true) } else { c }
+}
+
+/// The part of the frame that belongs to one side, cut at the mitres.
+priv fn side_shape(r: base.Rect, e: base.Edges, i: u64, reach: f32) -> raster.Path {
+    let l = r.x
+    let t = r.y
+    let rt = r.right()
+    let b = r.bottom()
+    // Past the inner corner the cut goes on in the same direction, for rounded inner edges.
+    let kl = max2(reach, 1.0)
+    let q = raster.Path.new()
+    if i == 0 {
+        q.move_to(l, t); q.line_to(rt, t); q.line_to(rt - e.r * kl, t + e.t * kl); q.line_to(l + e.l * kl, t + e.t * kl)
+    } else if i == 1 {
+        q.move_to(rt, t); q.line_to(rt, b); q.line_to(rt - e.r * kl, b - e.b * kl); q.line_to(rt - e.r * kl, t + e.t * kl)
+    } else if i == 2 {
+        q.move_to(rt, b); q.line_to(l, b); q.line_to(l + e.l * kl, b - e.b * kl); q.line_to(rt - e.r * kl, b - e.b * kl)
+    } else {
+        q.move_to(l, b); q.line_to(l, t); q.line_to(l + e.l * kl, t + e.t * kl); q.line_to(l + e.l * kl, b - e.b * kl)
+    }
+    q.close()
+    q
+}
+
+priv fn side_rect(r: base.Rect, e: base.Edges, i: u64) -> base.Rect {
+    match i {
+        0 => rect(r.x, r.y, r.w, e.t)
+        1 => rect(r.right() - e.r, r.y, e.r, r.h)
+        2 => rect(r.x, r.bottom() - e.b, r.w, e.b)
+        _ => rect(r.x, r.y, e.l, r.h)
+    }
+}
+
+priv fn paint_side(mut p: Painter, scale: f32, side: css.BorderSide, shape: RBox, e: base.Edges, i: u64, before: bool, after: bool, alike: bool) {
+    let w = edge(e, i)
+    let r = shape.r
+    if !sees(p, side_rect(r, e, i)) && !is_round(shape) { return }
+    if is_round(shape) {
+        // Clip to this side's wedge and paint whole rings through it.
+        let most = min2(r.w / max2(e.l + e.r, 0.01), r.h / max2(e.t + e.b, 0.01))
+        save(mut p)
+        p.c.clip_path(side_shape(r, e, i, min2(most, 1_000.0)), .NonZero)
+        match side.style {
+            .Dashed | .Dotted => stroke_dashes(mut p, shape, w, side)
+            .Double => {
+                let third = map_edges(e, 1.0 / 3.0, scale)
+                fill_ring(mut p, shape, shrink(shape, third), side.color, false)
+                fill_ring(mut p, shrink(shape, base.Edges { t: e.t - third.t, r: e.r - third.r, b: e.b - third.b, l: e.l - third.l }), shrink(shape, e), side.color, false)
+            }
+            .Groove | .Ridge => {
+                // An odd width gives its extra pixel to the inner half.
+                let half = base.Edges { t: half_down(e.t, scale), r: half_down(e.r, scale), b: half_down(e.b, scale), l: half_down(e.l, scale) }
+                let ridge = side.style is .Ridge
+                fill_ring(mut p, shape, shrink(shape, half), relief(side.color, i, ridge), false)
+                fill_ring(mut p, shrink(shape, half), shrink(shape, e), relief(side.color, i, !ridge), false)
+            }
+            .Inset => fill_ring(mut p, shape, shrink(shape, e), relief(side.color, i, false), false)
+            .Outset => fill_ring(mut p, shape, shrink(shape, e), relief(side.color, i, true), false)
+            _ => fill_ring(mut p, shape, shrink(shape, e), side.color, false)
+        }
+        restore(mut p)
+        return
+    }
+    let mitred = before || after
+    let thin = w * scale < 1.5
+    match side.style {
+        .Dashed | .Dotted => {
+            // Sides that are all alike share their corner dots. Cutting those at the mitre leaves a seam.
+            let cut = mitred && !(alike && side.color.a == 255)
+            if cut { save(mut p); p.c.clip_path(side_shape(r, e, i, 1.0), .NonZero) }
+            dash_line(mut p, side_rect(r, e, i), i == 0 || i == 2, w, side, scale)
+            if cut { restore(mut p) }
+        }
+        .Double if w * scale >= 2.5 => {
+            let third = map_edges(e, 1.0 / 3.0, scale)
+            let rest = base.Edges { t: e.t - third.t, r: e.r - third.r, b: e.b - third.b, l: e.l - third.l }
+            fill_side(mut p, r, third, i, side.color)
+            fill_side(mut p, inset(r, rest), third, i, side.color)
+        }
+        .Groove | .Ridge if !thin => {
+            let ridge = side.style is .Ridge
+            let half = map_edges(e, 0.5, scale)
+            // The split is on a whole pixel, rounded down the page, so it isn't symmetric.
+            if i == 1 || i == 2 { half = base.Edges { t: half.t, r: e.r - half.r, b: e.b - half.b, l: half.l } }
+            let rest = base.Edges { t: e.t - half.t, r: e.r - half.r, b: e.b - half.b, l: e.l - half.l }
+            fill_side(mut p, r, half, i, relief(side.color, i, ridge))
+            fill_side(mut p, inset(r, half), rest, i, relief(side.color, i, !ridge))
+        }
+        .Inset => fill_side(mut p, r, e, i, relief(side.color, i, false))
+        .Outset => fill_side(mut p, r, e, i, relief(side.color, i, true))
+        _ => fill_side(mut p, r, e, i, side.color)
+    }
+}
+
+priv fn fill_side(mut p: Painter, r: base.Rect, e: base.Edges, i: u64, color: base.Color) {
+    let square = if i == 0 || i == 2 { e.l == 0.0 && e.r == 0.0 } else { e.t == 0.0 && e.b == 0.0 }
+    if square { p.c.fill_rect(side_rect(r, e, i), color); return }
+    p.c.fill(side_shape(r, e, i, 1.0), .NonZero, .Solid(color), .SrcOver)
+}
+
+/// The gap nearest to `gap` that makes a whole number of dashes fill `len`. Chrome's rule.
+priv fn best_gap(len: f32, dash: f32, gap: f32, closed: bool) -> f32 {
+    let room = if closed { len } else { len + gap }
+    let few = std.f32.floor(room / (dash + gap))
+    let many = few + 1.0
+    let few_gaps = if closed { few } else { few - 1.0 }
+    let many_gaps = if closed { many } else { many - 1.0 }
+    let wide = if few_gaps > 0.0 { (len - few * dash) / few_gaps } else { len }
+    let tight = if many_gaps > 0.0 { (len - many * dash) / many_gaps } else { 0.0 }
+    if tight <= 0.0 || abs1(wide - gap) < abs1(tight - gap) { wide } else { tight }
+}
+
+/// Dash and gap lengths for a line `w` thick.
+priv fn dash_sizes(w: f32, dotted: bool, scale: f32) -> (f32, f32) {
+    if dotted { return (w, w) }
+    if w * scale >= 3.0 { (w * 2.0, w) } else { (w * 3.0, w * 2.0) }
+}
+
+/// Dashes or dots along one straight side. `r` is the strip they fill.
+priv fn dash_line(mut p: Painter, r: base.Rect, across: bool, w: f32, side: css.BorderSide, scale: f32) {
+    let len = if across { r.w } else { r.h }
+    let dotted = side.style is .Dotted
+    if len <= 0.0 || w <= 0.0 { return }
+    if dotted && w * scale < 3.5 { square_dots(mut p, r, across, side.color, scale); return }
+    let size = dash_sizes(w, dotted, scale)
+    let dash = size.0
+    let gap = best_gap(len, dash, size.1, false)
+    let step = dash + gap
+    if step <= 0.0 || len <= dash || len / step > 100_000.0 { p.c.fill_rect(r, side.color); return }
+    let round = dotted && w * scale > 3.0
+    // Only what shows: a border can be a million pixels long.
+    let from = if across { p.cull.x - r.x } else { p.cull.y - r.y }
+    let to = if across { p.cull.right() - r.x } else { p.cull.bottom() - r.y }
+    let at = max2(std.f32.floor(from / step) - 1.0, 0.0) * step
+    let q = raster.Path.new()
+    while at < len - 0.01 && at < to && q.pts.len() < 500_000 && at + step > at {
+        let d = min2(dash, len - at)
+        if !round {
+            q.rect(if across { rect(r.x + at, r.y, d, r.h) } else { rect(r.x, r.y + at, r.w, d) })
+        } else {
+            let c = at + w / 2.0
+            if across { add_ellipse(mut q, r.x + c, r.y + w / 2.0, w / 2.0, w / 2.0) } else { add_ellipse(mut q, r.x + w / 2.0, r.y + c, w / 2.0, w / 2.0) }
+        }
+        at += step
+    }
+    p.c.fill(q, .NonZero, .Solid(side.color), .SrcOver)
+}
+
+/// Where the first dot after the end dot starts, in device pixels: the whole-pixel pattern is
+/// centred between the two end dots. -1: a dot hangs on to each end dot, one pixel further in.
+priv fn first_dot(len: i32, w: i32) -> i32 {
+    if w == 1 { return if len % 2 == 0 { 1 } else { 2 } }
+    let two: [i32; 4] = [3,3,4,5]
+    let three: [i32; 6] = [-1,5,5,6,7,7]
+    if w == 2 { two[(len % 4).to_u64()] } else { three[(len % 6).to_u64()] }
+}
+
+priv fn add_dot(mut q: raster.Path, r: base.Rect, across: bool, scale: f32, from: i32, to: i32) {
+    let x = from.to_f32() / scale
+    let d = (to - from).to_f32() / scale
+    q.rect(if across { rect(r.x + x, r.y, d, r.h) } else { rect(r.x, r.y + x, r.w, d) })
+}
+
+/// Dots up to three pixels wide are squares on whole pixels, as Chrome draws them: always one at each end.
+priv fn square_dots(mut p: Painter, r: base.Rect, across: bool, color: base.Color, scale: f32) {
+    let len = std.f32.round((if across { r.w } else { r.h }) * scale).to_i32()
+    let w = max2(std.f32.round((if across { r.h } else { r.w }) * scale), 1.0).to_i32()
+    if len <= 2 * w { p.c.fill_rect(r, color); return }
+    let q = raster.Path.new()
+    let first = first_dot(len, w)
+    let lead = if first < 0 { w + 1 } else { w }
+    add_dot(mut q, r, across, scale, 0, lead)
+    add_dot(mut q, r, across, scale, len - lead, len)
+    let step = 2 * w
+    let at = if first < 0 { 1 + step } else { first }
+    // Only what shows: a border can be a million pixels long.
+    let from = ((if across { p.cull.x - r.x } else { p.cull.y - r.y }) * scale).to_i32()
+    let to = ((if across { p.cull.right() - r.x } else { p.cull.bottom() - r.y }) * scale).to_i32()
+    if from > at + step { at += (from - at) / step * step }
+    while at + w <= len - lead && at < to && q.pts.len() < 500_000 {
+        add_dot(mut q, r, across, scale, at, at + w)
+        at += step
+    }
+    p.c.fill(q, .NonZero, .Solid(color), .SrcOver)
+}
+
+/// Dashes or dots along the middle of a rounded border.
+priv fn stroke_dashes(mut p: Painter, shape: RBox, w: f32, side: css.BorderSide) {
+    let mid = shrink(shape, even_edges(w / 2.0))
+    if mid.r.is_empty() { return }
+    let len = round_length(mid)
+    let dotted = side.style is .Dotted
+    let size = dash_sizes(w, dotted, 1.0)
+    let gap = best_gap(len, size.0, size.1, true)
+    let round = dotted && w > 3.0
+    let st = raster.Stroke {
+        width: w, cap: if round { .Round } else { .Butt }
+        dash: if round { [0.0, size.0 + gap] } else { [size.0, gap] }
+    }
+    if !(size.0 + gap > 0.05) || len / (size.0 + gap) > 100_000.0 { st.dash = [] }
+    p.c.stroke(path(mid), st, .Solid(side.color), .SrcOver)
+}
+
+/// Circumference of a rounded box: straight runs plus quarter ellipses.
+priv fn round_length(b: RBox) -> f32 {
+    let len = 2.0 * (b.r.w + b.r.h)
+    for i in 0u64..4 {
+        let x = b.rx[i]
+        let y = b.ry[i]
+        if x > 0.0 && y > 0.0 {
+            // Ramanujan's approximation of a quarter of the ellipse.
+            let h = (x - y) * (x - y) / ((x + y) * (x + y))
+            len += 0.785_398_2 * (x + y) * (1.0 + 3.0 * h / (10.0 + std.f32.sqrt(4.0 - 3.0 * h))) - x - y
+        }
+    }
+    len
+}
+
+priv fn paint_outline(mut p: Painter, v: View, b: u32) {
+    if p.text_mask { return }
+    let k = v.tree.boxes[b].kind
+    if k is .Viewport | .Text | .Inline | .Marker { return }
+    if v.tree.boxes[b].node.is_none() && v.tree.boxes[b].pseudo is .None { return }
+    let s = style(v, b)
+    if !has_outline(s) || !visible(text_style(v, b)) { return }
+    let whole = border_box(v, b)
+    let r = snap(whole, v.scale)
+    outline_box(mut p, v.scale, s, radii(v.css, s, whole, r))
+}
+
+priv fn outline_box(mut p: Painter, scale: f32, s: css.ComputedStyle, shape: RBox) {
+    let w = snap_width(s.outline.width, scale)
+    let off = max2(s.outline_offset, 0.0 - min2(shape.r.w, shape.r.h) / 2.0)
+    let outer = spread(shape, off + w)
+    if !sees(p, outer.r) { return }
+    let side = css.BorderSide { width: w, style: s.outline.style, color: s.outline.color }
+    paint_border(mut p, scale, [side, side, side, side], outer, even_edges(w))
+}
+
+/// Shadows outside the border box, the last one listed first. Nothing is drawn under the box
+/// itself, which shows when its background is see-through.
+/// `filled`: the box's own background comes over it. That of the root or the body may be the canvas's instead.
+priv fn paint_outer_shadows(mut p: Painter, s: css.ComputedStyle, shape: RBox, filled: bool) {
+    let any = false
+    for sh in s.box_shadows { if !sh.inset && sh.color.a != 0 { any = true } }
+    if !any || p.text_mask { return }
+    let covered = filled && s.background.a == 255 && !is_round(shape) && (s.bg_layers.len() == 0 || s.bg_layers[s.bg_layers.len() - 1].clip is .BorderBox)
+    if !covered {
+        save(mut p)
+        let hole = raster.Path.new()
+        hole.rect(grow(p.cull, 2.0).union(grow(shape.r, 2.0)))
+        add_to(shape, mut hole, true)
+        p.c.clip_path(hole, .NonZero)
+    }
+    let i = s.box_shadows.len()
+    while i > 0 {
+        i -= 1
+        let sh = s.box_shadows[i]
+        if sh.inset || sh.color.a == 0 { continue }
+        let q = spread(shape, sh.spread)
+        q.r = q.r.offset(sh.dx, sh.dy)
+        if q.r.is_empty() || !sees(p, grow(q.r, sh.blur * 1.5 + 1.0)) { continue }
+        if sh.blur > 0.0 { p.c.shadow(path(q), sh.blur / 2.0, sh.color) } else { fill_box(mut p, q, sh.color) }
+    }
+    if !covered { restore(mut p) }
+}
+
+/// Shadows inside the padding box.
+priv fn paint_inset_shadows(mut p: Painter, s: css.ComputedStyle, shape: RBox) {
+    if p.text_mask || shape.r.is_empty() || !sees(p, shape.r) { return }
+    let i = s.box_shadows.len()
+    while i > 0 {
+        i -= 1
+        let sh = s.box_shadows[i]
+        if !sh.inset || sh.color.a == 0 { continue }
+        save(mut p)
+        clip_box(mut p, shape)
+        let hole = spread(shape, 0.0 - sh.spread)
+        hole.r = hole.r.offset(sh.dx, sh.dy)
+        let q = raster.Path.new()
+        q.rect(grow(shape.r.union(hole.r), sh.blur * 2.0 + 8.0))
+        if !hole.r.is_empty() { add_to(hole, mut q, true) }
+        if sh.blur > 0.0 { p.c.shadow(q, sh.blur / 2.0, sh.color) } else { p.c.fill(q, .NonZero, .Solid(sh.color), .SrcOver) }
+        restore(mut p)
+    }
+}
+
+
+test "dash gaps come out as Chrome's" {
+    assert abs1(best_gap(108.0, 8.0, 4.0, false) - 4.5) < 0.001
+    assert abs1(best_gap(106.0, 3.0, 3.0, false) - 3.0588) < 0.001
+}
+
+test "thin dots start where Chrome's do" {
+    // Lengths of 42 to 45 pixels, measured in Chrome 151.
+    assert [first_dot(42,1),first_dot(43,1)] == [1,2]
+    assert [first_dot(42,2),first_dot(43,2),first_dot(44,2),first_dot(45,2)] == [4,5,3,3]
+    assert [first_dot(42,3),first_dot(43,3),first_dot(44,3),first_dot(45,3)] == [-1,5,5,6]
+}
+
+test "relief shades" {
+    assert relief(rgb(128, 128, 128), 0, false) == rgb(44, 44, 44)
+    assert relief(rgb(128, 128, 128), 2, false) == rgb(212, 212, 212)
+    // Black can't be darkened: its two shades are both lighter.
+    assert relief(rgb(0, 0, 0), 0, false) == rgb(84, 84, 84)
+    assert relief(rgb(0, 0, 0), 0, true) == rgb(168, 168, 168)
+}
+
+priv fn legend_box(v: View, b: u32) -> Option<base.Rect> {
+    let n = v.tree.boxes[b].node
+    if n.is_none() || !v.doc.is_element(n,base.atom.FIELDSET) { return .None }
+    let child = v.tree.boxes[b].first
+    while child != NONE {
+        let id = v.tree.boxes[child].node
+        if id.is_some() && v.tree.boxes[child].kind is .Block && v.doc.is_element(id,base.atom.LEGEND) {
+            let s = style(v,child)
+            if s.float is .None && !(s.position is .Absolute | .Fixed) { return .Some(border_box(v,child)) }
+        }
+        child = v.tree.boxes[child].next
+    }
+    .None
+}

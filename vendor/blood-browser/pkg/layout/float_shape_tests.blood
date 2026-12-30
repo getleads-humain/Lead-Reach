@@ -1,0 +1,34 @@
+namespace layout
+
+test "inline lines meet the closest chord of a circular float plus shape-margin" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    let f = d.create_element("div")
+    d.append(d.root,root)
+    d.append(root,f)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div{font:16px/10px serif}div>div{float:left;width:100px;height:100px;shape-outside:circle(40%);shape-margin:10px}","")])
+    let text = d.create_text("first")
+    d.append(root,text)
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:300.0,h:200.0 } })
+    assert t.lines.len() > 0
+    assert t.lines[0].x == 80.0
+    let b = Bfc { y:0.0, floats:[Flt { left:false,x0:200.0,x1:300.0,y0:0.0,y1:100.0,shape:0 }], shapes:[ellipse(250.0,50.0,50.0,50.0,0.0)] }
+    assert b.line_interval(90.0,100.0,0.0,300.0).1 == 220.0
+    assert b.between(90.0,100.0,0.0,300.0).1 == 200.0
+}
+
+test "outlines of polygons with a margin, rounded boxes and nothing" {
+    let square: Vec<base.Point> = [base.Point { x:10.0,y:10.0 },base.Point { x:30.0,y:10.0 },base.Point { x:30.0,y:30.0 },base.Point { x:10.0,y:30.0 }]
+    assert outline_extent(.Edges(square.clone(),0.0),12.0,20.0) == .Some((10.0,30.0))
+    assert outline_extent(.Edges(square.clone(),5.0),12.0,20.0) == .Some((5.0,35.0))
+    // Above the corner by three: a circle of five leaves four to each side.
+    assert outline_extent(.Edges(square.clone(),5.0),0.0,7.0) == .Some((6.0,34.0))
+    assert outline_extent(.Edges(square.clone(),5.0),0.0,4.0).is_none() && outline_extent(.Edges([],0.0),0.0,9.0).is_none()
+    let r = base.Rect { x:0.0,y:0.0,w:100.0,h:50.0 }
+    let round: [f32; 4] = [0.0,10.0,0.0,0.0]
+    assert outline_extent(.Round(r,round,round),0.0,4.0) == .Some((0.0,98.0))
+    assert outline_extent(.Round(r,round,round),0.0,20.0) == .Some((0.0,100.0))
+}

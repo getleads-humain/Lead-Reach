@@ -1,0 +1,164 @@
+/// `querySelector` and family. Parsed selectors are kept by their text, and the ones frameworks use
+/// most, a single `#id`, `.class` or tag name, are answered without the CSS matcher.
+namespace web
+
+@derive(Copy, Eq)
+priv enum Simple { No, Id, Class, Tag, Any }
+
+pub struct Compiled { simple: Simple, atom: base.Atom, list: css.SelectorList, cacheable: bool = true }
+
+priv const MAX_COMPILED: u64 = 1024
+/// Cache node numbers only. Every querySelectorAll still gets its own
+/// static list and wrappers in the caller's world.
+priv struct QueryRead {
+    selector: u32
+    root: base.NodeId
+    version: u64
+    complete: bool
+    nodes: Vec<base.NodeId>
+}
+priv const QUERY_SLOTS: u32 = 16
+priv const QUERY_LIMIT: u64 = 4096
+
+priv fn plain_name(b: [u8]) -> bool {
+    if b.len() == 0 || !(alpha(b[0]) || b[0] == '_') { return false }
+    for c in b { if !(alpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false } }
+    true
+}
+
+/// The place in `compiled` of a parsed selector.
+priv fn compile(mut rt: js.Runtime, text: str) -> u32 fails { js.Throw } {
+    if rt.host.dom.selectors.get_view(text) is .Some(i) { return i.to_owned() }
+    let s = text.trim()
+    let c = Compiled { simple: .No, atom: base.NO_ATOM, list: css.SelectorList.empty() }
+    if s == "*" {
+        c.simple = .Any
+    } else if s.len() > 1 && (s.byte(0) == '#' || s.byte(0) == '.') && plain_name(s[1..]) && !(rt.host.doc.quirks is .Yes) {
+        // In quirks mode these ignore case, which the matcher does.
+        c.simple = if s.byte(0) == '#' { .Id } else { .Class }
+        c.atom = rt.host.doc.atoms.intern(s[1..])
+    } else if plain_name(s) && !has_upper(s) {
+        c.simple = .Tag
+        c.atom = rt.host.doc.atoms.intern(s)
+    } else {
+        c.list = css.parse_selector(text) catch { css.BadSelector {} => { fail dom_error(mut rt, "SyntaxError", "'$text' is not a valid selector.") } }
+        c.cacheable = c.list.tree_and_attributes()
+    }
+    if rt.host.dom.compiled.len() >= MAX_COMPILED {
+        rt.host.dom.compiled.clear()
+        rt.host.dom.selectors = Map.new()
+        rt.host.dom.query_reads.clear()
+    }
+    let ix = rt.host.dom.compiled.len().to_u32()
+    rt.host.dom.compiled.push(move c)
+    rt.host.dom.selectors.insert(base.own(text), ix)
+    ix
+}
+
+@inline
+priv fn simple_ok(d: dom.Document, n: base.NodeId, k: Simple, a: base.Atom) -> bool {
+    let e: view dom.Node = d.nodes[n.ix]
+    if !(e.kind is .Element) { return false }
+    match k {
+        .Id => e.id == a
+        .Class => e.classes.contains(a)
+        .Tag => e.name == a
+        .Any => true
+        .No => false
+    }
+}
+
+/// The CSS matcher takes `d.root` for the document of the tree it looks at: make that true for `n`.
+priv fn enter_tree(mut d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let back = d.root
+    let top = d.root_of(n)
+    if d.nodes[top.ix].kind is .Document { d.root = top }
+    back
+}
+
+pub fn select(mut rt: js.Runtime, root: base.NodeId, text: str, first: bool) -> Vec<base.NodeId> fails { js.Throw } {
+    let c = compile(mut rt, text)?
+    let k = rt.host.dom.compiled[c].simple
+    if rt.host.doc.nodes[root.ix].first.is_none() { return [] }
+    if !rt.host.dom.compiled[c].cacheable || (first && k is .Id) { return scan_query(mut rt, root, c, first) }
+    // As with live collections, attribute writes cannot change a list
+    // of tags. Check the full identity even when two selectors share a slot.
+    let version = if k is .Tag | .Any { rt.host.doc.shape } else { rt.host.doc.version }
+    let slot = c % QUERY_SLOTS
+    if slot < rt.host.dom.query_reads.len() && rt.host.dom.query_reads[slot] is .Some(read) &&
+        read.selector == c && read.root == root && read.version == version {
+        if first && !read.nodes.is_empty() { return [read.nodes[0]] }
+        if read.complete { return read.nodes.clone() }
+    }
+    let out = scan_query(mut rt, root, c, first)
+    if out.len() <= QUERY_LIMIT {
+        while rt.host.dom.query_reads.len() <= slot { rt.host.dom.query_reads.push(.None) }
+        rt.host.dom.query_reads[slot] = .Some(QueryRead { selector: c, root, version,
+            complete: !first || out.is_empty(), nodes: out.clone() })
+    }
+    out
+}
+
+priv fn scan_query(mut rt: js.Runtime, root: base.NodeId, c: u32, first: bool) -> Vec<base.NodeId> {
+    let k = rt.host.dom.compiled[c].simple
+    let a = rt.host.dom.compiled[c].atom
+    if k is .No {
+        let back = enter_tree(mut rt.host.doc, root)
+        let out = css.query(rt.host.doc, root, rt.host.dom.compiled[c].list, first)
+        rt.host.doc.root = back
+        return out
+    }
+    let d: view dom.Document = rt.host.doc
+    // With duplicate ids the index gives only the first match. Walk for all of them in tree order.
+    if k is .Id && (first || !d.has_duplicate_id(a)) {
+        let top = d.root_of(root)
+        let n = d.by_id(top, a)
+        if n.is_none() { return [] }
+        if n != root && (top == root || d.is_inclusive_ancestor(root, n)) { return [n] }
+        if !first { return [] }
+    }
+    let out: Vec<base.NodeId> = []
+    let at = d.next_in(root, root)
+    while at.is_some() {
+        if simple_ok(d, at, k, a) {
+            out.push(at)
+            if first { break }
+        }
+        at = d.next_in(at, root)
+    }
+    out
+}
+
+pub fn ParentNode_query_selector(mut rt: js.Runtime, this: base.NodeId, text: str) -> base.NodeId fails { js.Throw } {
+    let found = select(mut rt, this, text, true)?
+    if found.is_empty() { base.NO_NODE } else { found[0] }
+}
+pub fn ParentNode_query_selector_all(mut rt: js.Runtime, this: base.NodeId, text: str) -> Handle fails { js.Throw } {
+    let found = select(mut rt, this, text, false)?
+    static_list(mut rt, move found)
+}
+
+pub fn Element_matches(mut rt: js.Runtime, this: base.NodeId, text: str) -> bool fails { js.Throw } {
+    let c = compile(mut rt, text)?
+    let k = rt.host.dom.compiled[c].simple
+    if !(k is .No) { return simple_ok(rt.host.doc, this, k, rt.host.dom.compiled[c].atom) }
+    let back = enter_tree(mut rt.host.doc, this)
+    let ok = css.matches(rt.host.doc, this, rt.host.dom.compiled[c].list)
+    rt.host.doc.root = back
+    ok
+}
+pub fn Element_webkit_matches_selector(mut rt: js.Runtime, this: base.NodeId, text: str) -> bool fails { js.Throw } { Element_matches(mut rt, this, text)? }
+
+pub fn Element_closest(mut rt: js.Runtime, this: base.NodeId, text: str) -> base.NodeId fails { js.Throw } {
+    let c = compile(mut rt, text)?
+    let k = rt.host.dom.compiled[c].simple
+    if !(k is .No) {
+        let at = this
+        while at.is_some() && !simple_ok(rt.host.doc, at, k, rt.host.dom.compiled[c].atom) { at = rt.host.doc.nodes[at.ix].parent }
+        return at
+    }
+    let back = enter_tree(mut rt.host.doc, this)
+    let n = css.closest(rt.host.doc, this, rt.host.dom.compiled[c].list)
+    rt.host.doc.root = back
+    n
+}

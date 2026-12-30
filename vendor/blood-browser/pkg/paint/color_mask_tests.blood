@@ -1,0 +1,53 @@
+namespace paint
+
+test "background-clip text uses strike alpha and does not cache a monochrome outline" {
+    let p = Painter { c: Device { canvas: raster.Canvas.new(32,32) },cache: Cache.new(),m: base.IDENTITY,
+        cull: rect(0.0,0.0,32.0,32.0),states: [],depth: 0,text_mask: true }
+    let db = fonts.FontDb.new()
+    let run = fonts.Run { face: fonts.FaceId { ix: 0 },size: 16.0,
+        glyphs: [fonts.Glyph { id: 2,cluster: 0,advance: 10.0,dx: 0.0,dy: 0.0 }] }
+    let key = GlyphKey { face: 0,glyph: 2,size: std.f32.to_bits(run.size),how: 0 }
+    let bm = raster.Bitmap { w: 1,h: 1,px: [255,0,0,255] }
+    p.cache.strikes.insert(key,Strike { bm: move bm,left: -1.0,top: 4.0,ppem: 16.0 })
+    p.c.fill_rect(p.cull,base.WHITE)
+    p.c.push_layer(1.0,.DstIn,[])
+    draw_run(mut p,mut db,run,5.0,8.0,base.BLACK)
+    p.c.pop_layer()
+    p.text_mask = false
+    draw_run(mut p,mut db,run,5.0,18.0,base.BLACK)
+    let out = p.c.canvas.finish()
+    assert pixel(out,4,4) == base.WHITE && pixel(out,5,4) == base.TRANSPARENT
+    assert pixel(out,4,14) == base.Color { r:255,g:0,b:0,a:255 }
+}
+
+test "gradient text on a transparent inline uses descendant runs from the containing line" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    d.append(d.root,h)
+    let n = d.create_element("span")
+    d.append(h,n)
+    let sub = d.create_element("span")
+    d.append(n,sub)
+    let text = d.create_text("X")
+    d.append(sub,text)
+    d.set_attr(h,base.atom.STYLE,"opacity:.9")
+    d.set_attr(n,base.atom.STYLE,"background:linear-gradient(red,red);background-clip:text;color:transparent")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:48.0,h:30.0 } })
+    let cache = Cache.new()
+    for run in t.runs {
+        for g in run.glyphs {
+            let key = GlyphKey { face:run.face.ix,glyph:g.id,size:std.f32.to_bits(run.size),how:0 }
+            let bm = raster.Bitmap { w:1,h:1,px:[0,0,0,255] }
+            cache.strikes.insert(key,Strike { bm:move bm,left:1.0,top:4.0,ppem:run.size })
+        }
+    }
+    let bm = render_with(mut cache,t,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,48.0,30.0) })
+    let red:u32 = 0
+    for i in 0..bm.px.len()/4 {
+        if bm.px[i*4] > 200 && bm.px[i*4+1] < 128 { red += 1 }
+    }
+    assert red > 0 && red < 10
+}

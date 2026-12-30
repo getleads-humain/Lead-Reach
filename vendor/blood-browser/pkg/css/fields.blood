@@ -1,0 +1,190 @@
+namespace css
+
+/// A style usually sets only a handful of longhands. Keep the winners in contiguous
+/// key and value arrays, with a bit per property for fast negative tests. Only
+/// large blocks (including 'all') pay for a dense index. IDs are physical by now.
+pub struct Fields {
+    priv keys: Vec<u16> = []
+    priv values: Vec<Val> = []
+    priv bits: [u64; 7] = [0; 7]
+    priv slots: Vec<u8> = []
+}
+
+@inline
+priv fn has_field(f: Fields, p: u16) -> bool {
+    p < N_LONG && f.bits[p >> 6] & (1u64 << (p & 63)) != 0
+}
+
+priv fn field_slot(f: Fields, p: u16) -> u64 {
+    if !f.slots.is_empty() {
+        // Only reached for a set bit. A byte is enough for nearly all
+        // styles. For huge blocks (all), check the high part against keys.
+        let i = f.slots[p].to_u64()
+        if f.keys.len() > 256 {
+            while f.keys[i] != p { i += 256 }
+        }
+        return i
+    }
+    for i in 0..f.keys.len() { if f.keys[i] == p { return i } }
+    f.keys.len()
+}
+
+/// Computation visits longhands in dependency order. Enumerate the
+/// existing membership bits rather than sorting declaration order.
+priv fn ordered_keys(f:Fields) -> Vec<u16> {
+    let keys:Vec<u16> = Vec.with_capacity(f.keys.len())
+    for i in 0..f.bits.len() {
+        let mask = f.bits[i]
+        while mask != 0 {
+            keys.push(i.to_u16()*64 + mask.trailing_zeros().to_u16())
+            mask &= mask - 1
+        }
+    }
+    keys
+}
+
+pub fn Fields.keys_view(f: Fields) -> [u16] { f.keys.view_of() }
+pub fn Fields.get_view(f: Fields, p: u16) -> Option<view Val> { read_field(f, p) }
+priv fn read_field(f: Fields, p: u16) -> Option<view Val> {
+    if !has_field(f, p) { return .None }
+    .Some(f.values[field_slot(f, p)])
+}
+
+priv fn write_field(mut f: Fields, p: u16, move v: Val) {
+    if p >= N_LONG { return }
+    if has_field(f, p) {
+        let i = field_slot(f, p)
+        f.values[i] = move v
+        return
+    }
+    let i = f.keys.len()
+    if i == 16 {
+        f.slots = Vec.zeroed_u8(N_LONG.to_u64())
+        for j in 0..i { f.slots[f.keys[j]] = j.to_u8() }
+    }
+    if !f.slots.is_empty() { f.slots[p] = (i & 255).to_u8() }
+    f.bits[p >> 6] |= 1u64 << (p & 63)
+    f.keys.push(p)
+    f.values.push(move v)
+}
+
+/// Only ignore properties that can't change layout or generated content.
+/// Resolve the same parent and compare the actual cascade, not style text:
+/// a selector like [style*=red] could also have changed geometry.
+priv fn paint_only(p:u16) -> bool {
+    p is prop.BACKGROUND_COLOR | prop.COLOR | prop.OPACITY | prop.BOX_SHADOW | prop.TEXT_SHADOW |
+        prop.BORDER_TOP_COLOR | prop.BORDER_RIGHT_COLOR | prop.BORDER_BOTTOM_COLOR | prop.BORDER_LEFT_COLOR
+}
+
+priv fn preserved(p:u16, reflow:bool, batch:bool) -> bool {
+    if paint_only(p) { return true }
+    // A background shorthand writes all these longhands. Image
+    // discovery still runs on the rebound styles, independently of layout.
+    if batch && p is prop.BACKGROUND_IMAGE | prop.BACKGROUND_CLIP | prop.BACKGROUND_ORIGIN |
+        prop.BACKGROUND_ATTACHMENT | prop.BACKGROUND_POSITION_X | prop.BACKGROUND_POSITION_Y |
+        prop.BACKGROUND_REPEAT | prop.BACKGROUND_SIZE | prop.BACKGROUND_BLEND_MODE { return true }
+    reflow && (p is prop.WIDTH | prop.HEIGHT | prop.MIN_WIDTH | prop.MIN_HEIGHT | prop.MAX_WIDTH | prop.MAX_HEIGHT |
+        prop.LEFT | prop.TOP | prop.BOTTOM | prop.RIGHT ||
+        (p >= prop.MARGIN_TOP && p <= prop.MARGIN_LEFT) || (p >= prop.PADDING_TOP && p <= prop.PADDING_LEFT))
+}
+
+pub fn Styles.same_layout(st:Styles, old:u32, next:u32, reflow:bool) -> bool {
+    if old >= st.resolved.len() || next >= st.resolved.len() { return false }
+    if st.resolved[old].parent != st.resolved[next].parent { return false }
+    same_layout_fields(st,old,next,reflow,false)
+}
+
+/// While rebinding a subtree, the caller has already checked that the
+/// two parent styles are layout-equivalent. Check the actual inheritance
+/// edges as well: a DOM parent isn't necessarily a style parent.
+pub fn Styles.same_child_layout(st:Styles,old:u32,next:u32,was_parent:u32,parent:u32) -> bool {
+    if old >= st.resolved.len() || next >= st.resolved.len() { return false }
+    if st.resolved[old].parent != was_parent || st.resolved[next].parent != parent { return false }
+    same_layout_fields(st,old,next,false,false)
+}
+
+/// The caller checks every changed parent in the same append-only
+/// cascade. A shared ID alone is not proof after pool compaction.
+pub fn Styles.same_batch_layout(st:Styles,old:u32,next:u32,was_parent:u32,parent:u32) -> bool {
+    if old >= st.resolved.len() || next >= st.resolved.len() { return false }
+    if st.resolved[old].parent != st.resolved[next].parent &&
+        (st.resolved[old].parent != was_parent || st.resolved[next].parent != parent) { return false }
+    same_layout_fields(st,old,next,false,true)
+}
+
+priv fn same_layout_fields(st:Styles,old:u32,next:u32,reflow:bool,batch:bool) -> bool {
+    // A fallback px value may equal a literal size while the glyph-based
+    // value differs. Recompute the constraints in that case.
+    if !reflow {
+        for m in st.metric_sizes { if m.style == old || m.style == next { return false } }
+    }
+    let a = st.resolved[old].props
+    let b = st.resolved[next].props
+    for i in 0..a.keys.len() {
+        let p = a.keys[i]
+        if preserved(p,reflow,batch) { continue }
+        let .Some(v) = read_field(b,p) else { return false }
+        if v != a.values[i] { return false }
+    }
+    for p in b.keys { if !preserved(p,reflow,batch) && !has_field(a,p) { return false } }
+    true
+}
+
+/// What a changed style means for layout.
+pub enum LayoutChange { None, Transform, Some }
+
+/// Compare two styles of one pool. `pairs` has every (old, new) that takes part: a style that inherits from
+/// one of them has to be compared together with it.
+pub fn Styles.layout_change(st:Styles, old:u32, next:u32, pairs:Set<(u32,u32)>) -> LayoutChange {
+    if old >= st.resolved.len() || next >= st.resolved.len() { return .Some }
+    let a = st.resolved[old]
+    let b = st.resolved[next]
+    if a.parent != b.parent && family_of(st,a.parent) != family_of(st,b.parent) && !pairs.contains((a.parent,b.parent)) { return .Some }
+    if a.cw != b.cw || a.ch != b.ch || a.no_box_tree != b.no_box_tree || a.query_box != b.query_box ||
+        a.ua_margin_top != b.ua_margin_top || a.alternate_size != b.alternate_size { return .Some }
+    let x = st.pool[old]
+    let y = st.pool[next]
+    // Either makes a box the containing block of everything in it.
+    if (!x.transform.is_empty() || !x.filters.is_empty() || !x.backdrop_filters.is_empty() || x.will_change_contains) !=
+        (!y.transform.is_empty() || !y.filters.is_empty() || !y.backdrop_filters.is_empty() || y.will_change_contains) { return .Some }
+    for m in st.metric_sizes { if m.style == old || m.style == next { return .Some } }
+    let moved = false
+    for i in 0..a.props.keys.len() {
+        let p = a.props.keys[i]
+        if not_in_layout(p) { continue }
+        if read_field(b.props,p) is .Some(v) && v == a.props.values[i] { continue }
+        if !moves(p) { return .Some }
+        moved = true
+    }
+    for p in b.props.keys {
+        if not_in_layout(p) || has_field(a.props,p) { continue }
+        if !moves(p) { return .Some }
+        moved = true
+    }
+    if moved { .Transform } else { .None }
+}
+/// Layout looks at these for one thing only: how far a box reaches, for scrolling.
+priv fn moves(p:u16) -> bool { p is prop.TRANSFORM | prop.TRANSLATE | prop.ROTATE | prop.SCALE | prop.TRANSFORM_ORIGIN }
+priv fn not_in_layout(p:u16) -> bool {
+    preserved(p,false,true) || p is prop.OUTLINE_COLOR | prop.OUTLINE_STYLE | prop.OUTLINE_WIDTH | prop.OUTLINE_OFFSET | prop.CURSOR |
+        prop.POINTER_EVENTS | prop.USER_SELECT | prop.BORDER_TOP_LEFT_RADIUS | prop.BORDER_TOP_RIGHT_RADIUS |
+        prop.BORDER_BOTTOM_LEFT_RADIUS | prop.BORDER_BOTTOM_RIGHT_RADIUS | prop.TRANSITION_PROPERTY | prop.TRANSITION_DURATION |
+        prop.TRANSITION_DELAY | prop.TRANSITION_TIMING_FUNCTION | prop.TRANSITION_BEHAVIOR | prop.ANIMATION_NAME | prop.ANIMATION_DURATION |
+        prop.ANIMATION_DELAY | prop.ANIMATION_TIMING_FUNCTION | prop.ANIMATION_ITERATION_COUNT | prop.ANIMATION_DIRECTION |
+        prop.ANIMATION_FILL_MODE | prop.ANIMATION_PLAY_STATE | prop.ANIMATION_COMPOSITION | prop.ANIMATION_TIMELINE |
+        prop.FILTER | prop.BACKDROP_FILTER | prop.WILL_CHANGE | prop.Z_INDEX
+}
+
+/// Are these longhands declared the same, or neither set, in two styles of this pool?
+pub fn Styles.same_fields(st:Styles,old:u32,next:u32,props:[u16]) -> bool {
+    if old >= st.resolved.len() || next >= st.resolved.len() { return false }
+    let a = st.resolved[old].props
+    let b = st.resolved[next].props
+    for p in props {
+        let x = read_field(a,p)
+        let y = read_field(b,p)
+        if x is .Some(v) && y is .Some(w) { if v != w { return false } }
+        else if x.is_some() || y.is_some() { return false }
+    }
+    true
+}

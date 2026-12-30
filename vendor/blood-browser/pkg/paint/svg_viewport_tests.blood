@@ -1,0 +1,49 @@
+namespace paint
+
+test "inline SVG aligns the viewport origin without shifting internal edges" {
+    let pg = page(40.0,24.0)
+    let b = add_box(mut pg,1,"svg",rect(1.625,2.4375,30.0,15.0),base.TRANSPARENT)
+    pg.t.boxes[b].kind = .Replaced
+    let n = pg.t.boxes[b].node
+    pg.d.nodes[n.ix].ns = .Svg
+    pg.d.set_attr(n,base.atom.VIEW_BOX,"0 0 30 15")
+    let _ = element(mut pg.d,n,"rect",[("x","2"),("y","2"),("width","10"),("height","6")])
+    let bm = shot(mut pg)
+    assert pixel(bm,4,4) == base.BLACK
+    assert pixel(bm,3,6) == base.WHITE
+    assert pixel(bm,6,10) == base.WHITE
+}
+
+test "external SVG computes meet in the fractional object size before device fitting" {
+    let pg = page(120.0,20.0)
+    let b = add_box(mut pg,1,"img",rect(0.0,0.0,104.0,10.4),base.TRANSPARENT)
+    pg.t.boxes[b].kind = .Replaced
+    let d = dom.Document.new()
+    let root = d.root
+    let svg = element(mut d,root,"svg",[("viewBox","0 0 100 10")])
+    let _ = element(mut d,svg,"rect",[("width","100"),("height","10")])
+    let _ = pg.im.add_node(pg.t.boxes[b].node,.Vector(move d))
+    let bm = shot(mut pg)
+    assert pixel(bm,0,4) == base.BLACK
+    assert pixel(bm,103,4) == base.BLACK
+    assert pixel(bm,104,4) == base.WHITE
+}
+
+test "the SVG doctype supplies neither the intrinsic dimensions nor the painting root" {
+    let pg = page(64.0,28.0)
+    let b = add_box(mut pg,1,"img",rect(0.0,0.0,60.0,20.0),base.TRANSPARENT)
+    pg.t.boxes[b].kind = .Replaced
+    let d = dom.Document.new()
+    let root = d.root
+    let dt = d.create_doctype("svg","","")
+    d.append(root,dt)
+    let svg = element(mut d,root,"svg",[("width","45"),("height","15"),("viewBox","0 0 3 1")])
+    let _ = element(mut d,svg,"rect",[("width","3"),("height","1")])
+    let picture = Picture.Vector(move d)
+    let size = picture.natural()
+    assert size.w == 45.0 && size.h == 15.0 && size.ratio == 3.0
+    let _ = pg.im.add_node(pg.t.boxes[b].node,move picture)
+    let bm = shot(mut pg)
+    assert pixel(bm,59,19) == base.BLACK
+    assert pixel(bm,60,19) == base.WHITE
+}

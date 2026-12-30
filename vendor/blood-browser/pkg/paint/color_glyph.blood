@@ -1,0 +1,127 @@
+/// Colour fonts use the same em-space transform as monochrome outlines.
+/// Cache PNG strikes separately: changing the text colour doesn't recolour them.
+namespace paint
+
+priv struct Strike { bm: raster.Bitmap, left: f32, top: f32, ppem: f32 }
+
+/// Bitmap strikes are already in screen coordinates. Shear around
+/// the baseline, keeping the advance and the cached strike unchanged.
+priv fn strike_slant(y:f32) -> base.Affine {
+    base.Affine { a:1.0,b:0.0,c:-SLANT,d:1.0,e:y*SLANT,f:0.0 }
+}
+
+priv fn draw_color(mut p: Painter,mut db: fonts.FontDb,run: fonts.Run,glyph: u32,x: f32,y: f32,size: f32,color: base.Color) -> bool {
+    let key = GlyphKey { face: run.face.ix,glyph,size: std.f32.to_bits(size),how: 0 }
+    if !p.cache.strikes.contains(key) {
+        if db.bitmap(run.face,glyph,size) is .Some(b) && b.ppem > 0 {
+            let caps = image.Caps { max_pixels: 4_194_304, max_chunks: 4096 }
+            if (try image.decode(b.png,caps)).ok() is .Some(img) {
+                let px = move img.pixels
+                premultiply(mut px)
+                if p.cache.strike_bytes + px.len() > GLYPH_BYTES {
+                    p.cache.strikes = Map.new()
+                    p.cache.strike_bytes = 0
+                }
+                p.cache.strike_bytes += px.len()+64
+                let bm = raster.Bitmap { w: img.w,h: img.h,px: move px }
+                p.cache.strikes.insert(key,Strike { bm: move bm,left: b.left.to_f32(),top: b.top.to_f32(),ppem: b.ppem.to_f32() })
+            }
+        }
+    }
+    if p.cache.strikes.get_view(key) is .Some(s) {
+        let k = run.size/s.ppem
+        let src = rect(0.0,0.0,s.bm.w.to_f32(),s.bm.h.to_f32())
+        let dst = rect(x+s.left*k,y-s.top*k,src.w*k,src.h*k)
+        if run.synth_italic { p.c.save(); p.c.concat(strike_slant(y)) }
+        if p.c.record { p.c.ops.push(.Bitmap(s.bm.clone(),dst,color.a.to_f32()/255.0)) }
+        else { p.c.canvas.image(s.bm,src,dst,.Smooth,color.a.to_f32()/255.0,.SrcOver) }
+        if run.synth_italic { p.c.restore() }
+        return true
+    }
+    let ops = db.color_ops(run.face,glyph,0,color)
+    if ops.is_empty() { return false }
+    save(mut p)
+    if run.synth_italic { concat(mut p,strike_slant(y)) }
+    concat(mut p,translate(x,y).mul(scaling(run.size,-run.size)))
+    clip_rect(mut p,rect(-2.0,-2.0,5.0,5.0))
+    paint_ops(mut p,mut db,run.face,ops)
+    restore(mut p)
+    true
+}
+
+priv fn composite_mode(ops: Vec<fonts.ColorOp>, start: u64) -> u32 {
+    let depth: u32 = 0
+    for i in start..ops.len() {
+        match ops[i] {
+            .Begin => depth += 1
+            .End(mode) => { if depth == 0 { return mode }; depth -= 1 }
+            _ => {}
+        }
+    }
+    3
+}
+
+priv fn colr_blend(mode: u32) -> raster.Blend {
+    match mode {
+        0 | 1 => .Copy
+        4 => .DstOver
+        5 => .SrcIn
+        6 => .DstIn
+        7 => .SrcOut
+        8 => .DstOut
+        9 => .SrcAtop
+        10 => .DstAtop
+        11 => .Xor
+        12 => .Lighter
+        13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 => blend_mode((mode-11).to_u8())
+        23 => .Multiply
+        24 | 25 | 26 | 27 => blend_mode((mode-12).to_u8())
+        _ => .SrcOver
+    }
+}
+
+priv fn paint_ops(mut p: Painter,mut db: fonts.FontDb,face: fonts.FaceId,ops: Vec<fonts.ColorOp>) {
+    for i in 0..ops.len() {
+        match ops[i] {
+            .Clip(id) => {
+                save(mut p)
+                let q = db.outline(face,id)
+                p.c.clip_path(q,.NonZero)
+                p.cull = p.cull.intersect(path_bounds(q))
+            }
+            .Box(b) => { save(mut p); clip_rect(mut p,b) }
+            .Transform(m) => { save(mut p); concat(mut p,m) }
+            .Pop => restore(mut p)
+            .Solid(c) => p.c.fill_rect(grow(p.cull,0.1),c)
+            .Gradient { kind,coords,stops,spread } => {
+                let q = raster.Path.new()
+                q.rect(grow(p.cull,0.1))
+                p.c.fill(q,.NonZero,glyph_gradient(kind,coords,stops,spread),.SrcOver)
+            }
+            .Begin => p.c.push_layer(1.0,.SrcOver,[])
+            .Source => {
+                let mode = composite_mode(ops,i+1)
+                p.c.push_layer(if mode == 0 || mode == 2 { 0.0 } else { 1.0 },colr_blend(mode),[])
+            }
+            .End(_) => { p.c.pop_layer(); p.c.pop_layer() }
+        }
+    }
+}
+
+priv fn glyph_gradient(kind: u32,a: [f32;6],stops: Vec<raster.Stop>,spread: raster.Spread) -> raster.Source {
+    let from = base.Point { x: a[0],y: a[1] }
+    if kind == 4 {
+        let dx = a[4]-a[0]
+        let dy = a[5]-a[1]
+        let len = dx*dx+dy*dy
+        let t = if len > 0.0 { ((a[2]-a[0])*dx+(a[3]-a[1])*dy)/len } else { 0.0 }
+        let to = base.Point { x: a[2]-dx*t,y: a[3]-dy*t }
+        return .Linear { from,to,stops: stops.clone(),spread }
+    }
+    if kind == 6 {
+        return .Radial { c0: from,r0: a[2],c1: base.Point { x: a[3],y: a[4] },r1: a[5],map: base.IDENTITY,stops: stops.clone(),spread }
+    }
+    let mapped: Vec<raster.Stop> = []
+    for stop in stops { mapped.push(raster.Stop { at: stop.at*(a[3]-a[2])/6.2831853,color: stop.color }) }
+    .Conic { center: from,angle: a[2]+1.5707963,stops: move mapped,spread }
+}

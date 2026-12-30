@@ -1,0 +1,14 @@
+namespace app
+
+test "text-aa is opt-in and survives worker job encoding" {
+    provide { std.sys.Host } {
+        let gray = parse_batch(.Screenshot, ["screenshot","localhost"])?
+        assert !page_options(gray.job).lcd_text
+        let lcd = parse_batch(.Screenshot, ["screenshot","--text-aa","lcd","localhost"])?
+        assert page_options(Job.decode(lcd.job.encode())?).lcd_text
+        let explicit = parse_batch(.Screenshot, ["screenshot","--text-aa=grayscale","localhost"])?
+        assert !explicit.job.lcd_text
+        let bad: Option<Batch> = try parse_batch(.Screenshot, ["screenshot","--text-aa","auto","localhost"])
+        assert bad.is_none()
+    }
+}

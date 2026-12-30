@@ -1,0 +1,520 @@
+namespace layout
+
+test "block percentages, auto margins and collapse through empty siblings" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let a = sized(40.0,20.0)
+    a.margin[2] = .Len(.Px(30.0))
+    let first = add(mut p,root,move a)
+    let e = style(.Block)
+    e.margin[0] = .Len(.Px(-10.0))
+    let empty = add(mut p,root,move e)
+    let s = sized(10.0,30.0)
+    s.width = .Len(.Pct(50.0))
+    s.margin = [.Len(.Px(15.0)),.Auto,.Len(.Px(0.0)),.Auto]
+    let second = add(mut p,root,move s)
+    let t = solve(p)
+    assert rect(t,first).y == 0.0
+    assert rect(t,empty).h == 0.0
+    assert rect(t,second) == base.Rect { x:100.0,y:40.0,w:200.0,h:30.0 }
+    assert rect(t,root).h == 70.0
+}
+
+test "text wraps and inline fragments name shaped runs" {
+    let p = page()
+    let s = style(.Block)
+    s.width = px(36.0)
+    let root = add(mut p,0,move s)
+    let span = add(mut p,root,style(.Inline))
+    let text = words(mut p,span,"  abc   def ")
+    let t = solve(p)
+    assert rect(t,root).h == 40.0
+    assert t.lines.len() == 2 && t.runs.len() == 2
+    // "abc" in the embedded Liberation Sans at 16px: (1139 + 1139 + 1024) / 2048 em.
+    assert rect(t,span).w == 25.796875
+    // Second line starts at 20, and an inline box is 17 high: ascent 14.48 and descent 3.39, both rounded.
+    assert rect(t,text).h == 37.0
+    assert t.runs[1].glyphs.len() == 3
+}
+
+test "absolute uses padding box, fixed uses viewport" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let s = sized(200.0,100.0)
+    s.padding = [css.Len.Px(10.0);4]
+    s.position = .Relative
+    s.inset[3] = .Len(.Px(20.0))
+    let parent = add(mut p,root,move s)
+    let x = sized(30.0,10.0)
+    x.position = .Absolute
+    x.inset[1] = .Len(.Px(10.0))
+    x.inset[2] = .Len(.Pct(50.0))
+    let a = add(mut p,parent,x.clone())
+    x.position = .Fixed
+    let b = add(mut p,parent,move x)
+    let t = solve(p)
+    assert rect(t,a) == base.Rect { x:200.0,y:50.0,w:30.0,h:10.0 }
+    assert rect(t,b) == base.Rect { x:360.0,y:140.0,w:30.0,h:10.0 }
+}
+
+test "float narrows flow-root and clearance follows its bottom" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let a = sized(70.0,90.0)
+    a.float = .Left
+    let left = add(mut p,root,move a)
+    let middle = add(mut p,root,style(.FlowRoot))
+    let s = sized(20.0,10.0)
+    s.clear = .Both
+    let clear = add(mut p,root,move s)
+    let t = solve(p)
+    assert rect(t,left).y == 0.0
+    assert rect(t,middle).x == 70.0 && rect(t,middle).w == 330.0
+    assert rect(t,clear).y == 90.0
+}
+
+test "none, contents, generated text, anonymous blocks and outside marker" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let hidden = add(mut p,root,style(.None))
+    let pass = add(mut p,root,style(.Contents))
+    let text = words(mut p,pass,"first")
+    let li = element(mut p,root,"li",style(.ListItem))
+    let before = style(.Inline)
+    before.content = [.Str("generated")]
+    p.s.pseudos.insert((li,css.Pseudo.Before),p.s.pool.len().to_u32())
+    p.s.pool.push(move before)
+    let t = solve(p)
+    assert t.of_node[hidden] == NONE && t.of_node[pass] == NONE
+    assert t.boxes[t.boxes[t.of_node[text]].parent].node.is_none()
+    assert rect(t,li).y == 20.0
+    assert t.boxes[t.boxes[t.of_node[li]].first].kind is .Marker
+    assert (t.text.to_str() ?? "").contains("generated")
+}
+
+test "replaced natural ratio in an inline block" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let ib = add(mut p,root,style(.InlineBlock))
+    let s = style(.Inline)
+    s.max_width = px(80.0)
+    let image = element(mut p,ib,"img",move s)
+    p.images.insert(image,Replaced { w:200.0,h:100.0,ratio:2.0 })
+    let t = solve(p)
+    assert rect(t,ib).w == 80.0
+    assert rect(t,image).h == 40.0
+}
+
+test "ten thousand levels have bounded layout depth" {
+    let p = page()
+    let parent = add(mut p,0,style(.Block))
+    for i in 1..10000 {
+        let n = p.doc.create_element("div")
+        p.doc.append(base.NodeId { ix:parent },n)
+        p.s.of_node.push(0)
+        parent = n.ix
+    }
+    let text = words(mut p,parent,"last")
+    let t = solve(p)
+    assert rect(t,text).w == 24.8984375
+    // Flattening at the depth limit may introduce an anonymous inline context.
+    for i in 1..10001 { assert t.of_node[i] != NONE }
+}
+
+test "display contents on every element keeps an inline formatting root" {
+    let p = page()
+    let html = element(mut p,0,"html",style(.Contents))
+    let head = element(mut p,html,"head",style(.Contents))
+    let css_node = element(mut p,head,"style",style(.Contents))
+    let text = words(mut p,css_node,"*{display:contents}")
+    let body = element(mut p,html,"body",style(.Contents))
+    let t = solve(p)
+    assert t.of_node[head] == NONE && t.of_node[body] == NONE
+    assert t.boxes[t.of_node[html]].kind is .Block
+    assert t.lines.len() == 1
+    assert rect(t,text).w > 0.0
+}
+
+test "a break at the document root prepares viewport lines" {
+    let p = page()
+    let br = element(mut p,0,"br",style(.Inline))
+    let t = solve(p)
+    assert t.lines.len() == 1 && rect(t,br).h > 0.0
+}
+
+test "aspect ratio transfers fractional layout units" {
+    let p = page()
+    let root = add(mut p,0,sized(72.0,100.0))
+    let s = style(.Block)
+    s.width = .Len(.Pct(70.0))
+    s.aspect_ratio = 2.0
+    let x = add(mut p,root,move s)
+    let t = solve(p)
+    assert rect(t,x).h == 25.1875
+}
+
+test "marker of a list item with only an empty inline has a finite position" {
+    let p = page()
+    let item = element(mut p,0,"li",style(.ListItem))
+    let _ = add(mut p,item,style(.Inline))
+    let t = solve(p)
+    let marker = t.boxes[t.of_node[item]].first
+    assert t.boxes[marker].kind is .Marker
+    assert t.page_rect(marker).y == 0.0
+}
+
+test "deep alternating flex and grid reuse intrinsic measurements" {
+    let p = page()
+    let root = add(mut p,0,style(.Flex))
+    let parent = root
+    for i in 0..100 {
+        parent = add(mut p,parent,style(if i % 2 == 0 { .Grid } else { .Flex }))
+    }
+    let text = words(mut p,parent,"last")
+    let t = solve(p)
+    assert rect(t,text).h > 0.0
+    assert rect(t,root).h == 20.0
+    assert t.runs.len() == 1
+}
+
+test "scroll repositions fixed and sticky boxes and reverses without drift" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let section = add(mut p,root,sized(400.0,300.0))
+    let _ = add(mut p,section,sized(20.0,60.0))
+    let s = sized(40.0,20.0)
+    s.position = .Sticky
+    s.inset[0] = .Len(.Px(5.0))
+    let title = add(mut p,section,s.clone())
+    s.position = .Fixed
+    let fixed = add(mut p,section,move s)
+    let _ = add(mut p,root,sized(100.0,500.0))
+    let t = solve(p)
+    assert rect(t,title).y == 60.0
+    t.scroll_to(0,0.0,100.0)
+    assert rect(t,title).y == 5.0 && rect(t,fixed).y == 5.0
+    t.scroll_to(0,0.0,290.0)
+    assert rect(t,title).y == -10.0 && rect(t,fixed).y == 5.0
+    t.scroll_to(0,0.0,0.0)
+    assert rect(t,title).y == 60.0 && rect(t,fixed).y == 5.0
+}
+
+test "text controls reserve a final wide glyph and use the size attribute" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    p.s.texts[0].size = 13.3333
+    p.s.texts[0].line_height = .Normal
+    let n = element(mut p,root,"input",style(.InlineBlock))
+    p.doc.set_attr(base.NodeId { ix:n },base.atom.SIZE,"10")
+    let t = solve(p)
+    assert rect(t,n).w == 97.0 && rect(t,n).h == 15.0
+    p.s.texts[0].line_height = .Px(20.0)
+    assert rect(solve(p),n).h == 20.0
+}
+
+test "reversed lists count back to an explicit ordinal and apply non-unit increments" {
+    let p = page()
+    p.s.texts[0].list_type = .Decimal
+    let list = element(mut p,0,"ol",style(.Block))
+    p.doc.set_attr(base.NodeId { ix:list },base.atom.REVERSED,"")
+    let _ = element(mut p,list,"li",style(.ListItem))
+    let s = style(.ListItem)
+    s.counter_increment = [(p.doc.atoms.intern("list-item"),-2)]
+    let item = element(mut p,list,"li",move s)
+    p.doc.set_attr(base.NodeId { ix:item },base.atom.VALUE,"3")
+    let _ = element(mut p,list,"li",style(.ListItem))
+    let t = solve(p)
+    assert (t.text.to_str() ?? "") == "5. 3. 2. "
+}
+
+test "inside disc takes a symbol cell and separation without shifting the baseline" {
+    let p = page()
+    p.s.texts[0].list_inside = true
+    let li = element(mut p,0,"li",style(.ListItem))
+    let x = words(mut p,li,"item")
+    let t = solve(p)
+    assert rect(t,x).x == 22.0 && rect(t,li).h == 20.0
+}
+
+test "many floats beside a tall one find their places in linear time" {
+    let p = page()
+    let tall = sized(50.0, 100000.0)
+    tall.float = .Left
+    let _ = element(mut p, 0, "div", move tall)
+    let last: u32 = 0
+    for i in 0..40000 {
+        let s = sized(200.0, 10.0)
+        s.float = if i % 3 == 0 { .Right } else { .Left }
+        last = element(mut p, 0, "div", move s)
+    }
+    let start = std.perf.now_ns()
+    let t = solve(p)
+    assert std.perf.now_ns() - start < 5_000_000_000
+    // One a row beside the tall one, then two a row, even far down, where a float has little precision left.
+    assert rect(t, last).y == 249_990.0
+}
+
+test "duplicate slots distribute once; named cyclic counters use the active rule" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    let child = d.create_element("span")
+    d.append(h,child)
+    let root = d.create_shadow(h,0)
+    for i in 0..2 {
+        let slot = d.create_element("slot")
+        d.append(root,slot)
+    }
+    let engine = css.Engine.new(css.Media {})
+    engine.set_sheets([css.parse_sheet("@media all { @counter-style choice {system:cyclic; symbols:'a' 'b'} } @media print { @counter-style choice {system:cyclic;symbols:'no'} } div::before{content:counter(x,choice)}","")])
+    let s = engine.style_all(mut d)
+    let id = css.style_id(s,h,.Before)
+    let .Counter { style, .. } = s.pool[id].content[0] else { assert false; return }
+    let text = ""
+    push_counter(s,style,0,mut text)
+    push_counter(s,style,1,mut text)
+    assert text == "ba"
+    let db = fonts.FontDb.new()
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:400.0,h:300.0 } })
+    let copies: u64 = 0
+    for b in t.boxes { if b.node == child { copies += 1 } }
+    assert copies == 1
+}
+
+test "intrinsic height limits use actual child heights even with a definite height" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let small = sized(40.0,0.0)
+    small.min_height = .MaxContent
+    let x = add(mut p,root,move small)
+    let _ = add(mut p,x,sized(20.0,37.0))
+    let tall = sized(40.0,100.0)
+    tall.max_height = .MinContent
+    let y = add(mut p,root,move tall)
+    let _ = add(mut p,y,sized(20.0,14.0))
+    let t = solve(p)
+    assert rect(t,x).h == 37.0 && rect(t,y).h == 14.0
+}
+
+test "percentage range input can shrink below its natural size" {
+    let p = page()
+    let root = add(mut p,0,sized(60.0,40.0))
+    let s = style(.InlineBlock)
+    s.width = .Len(.Pct(50.0))
+    s.min_width = .MinContent
+    let x = element(mut p,root,"input",move s)
+    p.doc.set_attr(base.NodeId { ix:x },base.atom.TYPE,"range")
+    let t = solve(p)
+    assert rect(t,x).w == 30.0 && rect(t,x).h == 16.0
+}
+
+test "text beyond the limit is left out and the tree says so" {
+    let p = page()
+    let root = add(mut p, 0, style(.Block))
+    let long: str = ""
+    for _ in 0..500_000 { long.push("京 word\n") }
+    let _ = words(mut p, root, long)
+    let _ = words(mut p, root, "end")
+    let t = solve(p)
+    assert t.cut && t.text.len() <= 4_000_000 && t.text.len() > 3_900_000
+}
+
+test "layout stops at the box limit and closes what is open" {
+    let p = page()
+    let outer = element(mut p, 0, "div", style(.Block))
+    let first = element(mut p, outer, "p", sized(10.0, 10.0))
+    for _ in 0..50 { let _ = element(mut p, outer, "p", sized(10.0, 10.0)) }
+    let db = fonts.FontDb.new()
+    let t = run(p.doc, p.s, mut db, Map.new(), Options { viewport: base.Size { w: 400.0, h: 300.0 }, max_boxes: 12 })
+    assert t.cut && t.boxes.len() == 12 && rect(t, first).h == 10.0 && rect(t, outer).h == 100.0
+    // Allow allocator rounding, but do not reserve for the entire DOM.
+    assert t.boxes.cap() < 24
+    assert std.mem.size_of<Work>() <= 80
+}
+
+test "closed details provides child geometry without paint links or scroll overflow" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let details = element(mut p,root,"details",style(.Block))
+    let summary = element(mut p,details,"summary",sized(50.0,28.0))
+    let content = sized(150.0,500.0)
+    content.margin[0] = .Len(.Px(16.0))
+    content.content_visibility_hidden = true
+    let child = element(mut p,details,"p",move content)
+    let text = words(mut p,child,"hidden")
+    let next = add(mut p,root,sized(30.0,20.0))
+    let t = solve(p)
+    assert rect(t,next).y == rect(t,summary).bottom()
+    assert t.boxes[t.of_node[details]].last == t.of_node[summary]
+    assert rect(t,child).y == 44.0 && rect(t,text).w > 0.0
+    assert t.page.h == 300.0
+}
+
+test "preserved whitespace between flex and grid items does not create an extra item" {
+    for display in [css.Display.Flex,css.Display.Grid] {
+        let p = page()
+        p.s.texts[0].white_space = .Pre
+        let s = style(display)
+        s.flex_direction = .Column
+        s.row_gap = px(8.0)
+        let root = add(mut p,0,move s)
+        let _ = add(mut p,root,sized(50.0,24.0))
+        let blank = words(mut p,root,"\n")
+        let _ = words(mut p,root," \t")
+        let second = add(mut p,root,sized(50.0,24.0))
+        let t = solve(p)
+        assert t.of_node[blank] == NONE
+        assert rect(t,second).y == 32.0
+        assert rect(t,root).h == 56.0
+    }
+}
+
+test "scroll ports include padding and trailing in-flow margins but not their border" {
+    let p = page()
+    let s = sized(200.0,200.0)
+    s.box_sizing = .BorderBox
+    s.overflow_x = .Auto
+    s.overflow_y = .Auto
+    s.padding = [.Px(16.0);4]
+    s.border = [css.BorderSide { width:2.0,style:.Solid,color:base.BLACK };4]
+    let root = add(mut p,0,style(.Block))
+    let port = add(mut p,root,move s)
+    let inner = sized(440.0,932.0)
+    inner.margin[1] = .Len(.Px(5.0))
+    let _ = add(mut p,port,move inner)
+    let t = solve(p)
+    let b = t.of_node[port]
+    assert t.boxes[b].scroll_h == 964.0 && t.boxes[b].scroll_w == 477.0
+    t.scroll_to(b,1000.0,1000.0)
+    assert t.boxes[b].scroll_y == 768.0
+}
+
+test "scroll padding follows the normal flow rather than a positioned or overflowing descendant" {
+    let p = page()
+    let s = sized(120.0,100.0)
+    s.overflow_x = .Hidden
+    s.overflow_y = .Hidden
+    s.padding = [.Px(16.0);4]
+    let root = add(mut p,0,style(.Block))
+    let port = add(mut p,root,move s)
+    let child = sized(140.0,150.0)
+    child.position = .Relative
+    child.inset[0] = .Len(.Px(40.0))
+    let box = add(mut p,port,move child)
+    let _ = add(mut p,box,sized(400.0,50.0))
+    let t = solve(p)
+    let b = t.of_node[port]
+    assert t.boxes[b].scroll_h == 206.0 && t.boxes[b].scroll_w == 416.0
+}
+
+test "trailing float stays beside inline content before a clearing block" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let _ = add(mut p,root,sized(20.0,12.0))
+    let _ = words(mut p,root,"one")
+    let icon = sized(40.0,15.0)
+    icon.float = .Right
+    let x = add(mut p,root,move icon)
+    let stop = style(.Block)
+    stop.clear = .Both
+    let after = add(mut p,root,move stop)
+    let t = solve(p)
+    assert rect(t,x).y == 12.0 && rect(t,x).x == 360.0
+    assert rect(t,after).y == 32.0
+}
+
+test "shrink-to-fit containers honor percentage height limits on replaced content" {
+    for display in [css.Display.Block,css.Display.InlineBlock,css.Display.InlineFlex] {
+        let p = page()
+        let root = add(mut p,0,style(.Block))
+        let wrapper = style(display)
+        if display is .Block { wrapper.float = .Left }
+        wrapper.height = px(42.0)
+        wrapper.box_sizing = .BorderBox
+        wrapper.padding = [.Px(6.0);4]
+        let parent = add(mut p,root,move wrapper)
+        let s = style(.Block)
+        s.max_height = .Len(.Pct(50.0))
+        let item = element(mut p,parent,"img",move s)
+        p.images.insert(item,Replaced { w:600.0,h:400.0,ratio:1.5 })
+        let t = solve(p)
+        assert rect(t,item).w == 22.5 && rect(t,parent).w == 34.5
+    }
+}
+
+test "block alignment includes collapsed child margins and works with a minimum height" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let outer = style(.Block)
+    outer.align_content = .Center
+    outer.min_height = px(120.0)
+    let parent = add(mut p,root,move outer)
+    let child = sized(40.0,30.0)
+    child.margin[0] = .Len(.Px(6.0))
+    child.margin[2] = .Len(.Px(14.0))
+    let x = add(mut p,parent,move child)
+    let t = solve(p)
+    assert rect(t,parent).y == 0.0 && rect(t,parent).h == 120.0
+    assert rect(t,x).y == 41.0
+}
+
+test "block end alignment updates line fragments and their inline geometry" {
+    let p = page()
+    let s = sized(180.0,60.0)
+    s.align_content = .End
+    let x = add(mut p,0,move s)
+    let span = add(mut p,x,style(.Inline))
+    let text = words(mut p,span,"sample")
+    let t = solve(p)
+    assert t.lines[0].y == 40.0
+    assert rect(t,span).y >= 40.0 && rect(t,text).y == rect(t,span).y
+}
+
+test "percentage height skips the anonymous parent of an interrupted inline" {
+    let p = page()
+    let root = add(mut p,0,sized(240.0,160.0))
+    let label = add(mut p,root,style(.Inline))
+    let child = style(.Block)
+    child.height = .Len(.Pct(75.0))
+    let inner = add(mut p,label,move child)
+    let next = add(mut p,root,sized(40.0,20.0))
+    let t = solve(p)
+    assert rect(t,inner).h == 120.0
+    assert rect(t,next).y == 120.0
+}
+
+test "a tall atomic inline clears the widest overlapping float, not just the first" {
+    let p = page()
+    let x = add(mut p,0,style(.Block))
+    let f = sized(70.0,32.0)
+    f.float = .Left
+    let _ = add(mut p,x,f.clone())
+    f.width = px(130.0)
+    f.clear = .Left
+    let _ = add(mut p,x,move f)
+    let atom = style(.InlineBlock)
+    atom.width = px(180.0)
+    atom.height = px(50.0)
+    atom.vertical_align = .Top
+    let item = add(mut p,x,move atom)
+    let t = solve(p)
+    assert rect(t,item).x == 130.0 && rect(t,item).y == 0.0
+}
+
+// Switches: `padding-left: 80px`, and a control floated into it with `margin-left: -80px`.
+test "a float whose margins take back its width still gives its container height" {
+    let p = page()
+    let row = style(.Flex)
+    row.width = px(300.0)
+    let root = add(mut p,0,move row)
+    let box = style(.Block)
+    box.padding = [css.Len.Px(0.0),css.Len.Px(0.0),css.Len.Px(0.0),css.Len.Px(80.0)]
+    let n = add(mut p,root,move box)
+    let f = style(.Block)
+    f.float = .Left
+    f.width = px(64.0)
+    f.height = px(32.0)
+    f.margin = [css.LenAuto.Len(.Px(9.0)),css.LenAuto.Len(.Px(0.0)),css.LenAuto.Len(.Px(0.0)),css.LenAuto.Len(.Px(-80.0))]
+    let _ = add(mut p,n,move f)
+    assert rect(solve(p),n).h == 41.0
+}

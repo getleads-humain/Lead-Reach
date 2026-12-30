@@ -1,0 +1,258 @@
+namespace web
+
+priv fn clone_error(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "DataCloneError", "Value could not be cloned.") }
+/// The same, naming what it was: a function by its text, an object of the platform by its class.
+priv fn not_cloned(mut rt: js.Runtime, v: js.Value) -> js.Throw {
+    let r = if v.is_object() { unwrap(rt, v) } else { NO_REF }
+    let what = if r.cls != 0 { "${IFACES[r.cls].name} object" }
+        else if v.is_symbol() { let d = rt.get_str(v, "description") ?? js.UNDEFINED; "Symbol(${if d.is_string() { rt.to_utf8(d) } else { "" }})" }
+        else if rt.is_callable(v) { rt.to_text(v) ?? "function" }
+        else {
+            let c = rt.get_str(v, "constructor") ?? js.UNDEFINED
+            let name = if c.is_object() { rt.get_str(c, "name") ?? js.UNDEFINED } else { js.UNDEFINED }
+            "#<${if name.is_string() { rt.to_utf8(name) } else { "Object" }}>"
+        }
+    dom_error(mut rt, "DataCloneError", "$what could not be cloned.")
+}
+
+priv fn clone_part(mut rt: js.Runtime, v: js.Value, mut seen: Map<u32, js.Value>, depth: u32) -> js.Value fails { js.Throw } {
+    if v.is_symbol() { fail not_cloned(mut rt, v) }
+    if !v.is_object() { return v }
+    if seen.lookup(v.ix()) is .Some(copy) { return copy }
+    if depth >= 1000 || seen.len() >= 100000 { fail clone_error(mut rt) }
+    if far_object(rt, v).is_some() {
+        // `clone_tree` copies it and comes back. Not here: this function and the wire encoder are rings
+        // of calls each, and joining the two keeps `blood check` busy for minutes.
+        seen.insert(v.ix(), js.UNDEFINED)
+        seen.insert(NO_SLOT, js.UNDEFINED)
+        return js.UNDEFINED
+    }
+    let c = rt.class_of(v)
+    let out = js.UNDEFINED
+    match c {
+        js.CLASS_OBJECT | js.CLASS_ARRAY => {
+            out = if c == js.CLASS_ARRAY { rt.new_array_sized(rt.array_len(v.ix())) } else { rt.new_object() }
+            seen.insert(v.ix(), out)
+            let keys = rt.own_keys(v.ix())?
+            for key in keys {
+                if key.is_symbol() { continue }
+                let .Some(d) = rt.get_own(v.ix(), key)? else { continue }
+                if d.flags & js.ENUMERABLE == 0 { continue }
+                let x = rt.get(v, key)?
+                let copy = clone_part(mut rt, x, mut seen, depth + 1)?
+                rt.create(out, key, copy)?
+            }
+            return out
+        }
+        js.CLASS_MAP | js.CLASS_SET => {
+            out = js.clone_container(mut rt, c)
+            seen.insert(v.ix(), out)
+            let pairs = js.clone_pairs(rt, v)
+            for pair in pairs {
+                let key = clone_part(mut rt, pair.0, mut seen, depth + 1)?
+                let value = if c == js.CLASS_SET { key } else { clone_part(mut rt, pair.1, mut seen, depth + 1)? }
+                js.clone_insert(mut rt, out, key, value)?
+            }
+            return out
+        }
+        js.CLASS_ERROR => {
+            let name = rt.get_str(v, "name")?
+            let text = if name.is_string() { rt.to_utf8(name) } else { "" }
+            let proto = match text {
+                "TypeError" => js.P_TYPE_ERROR
+                "ReferenceError" => js.P_REFERENCE_ERROR
+                "RangeError" => js.P_RANGE_ERROR
+                "URIError" => js.P_URI_ERROR
+                "EvalError" => js.P_EVAL_ERROR
+                "SyntaxError" => js.P_SYNTAX_ERROR
+                _ => js.P_ERROR
+            }
+            if rt.get_own(v.ix(),js.sym.MESSAGE)? is .Some(d) && !d.is_accessor() {
+                let message = rt.to_text(d.value)?
+                out = rt.new_error(proto,message)
+            } else {
+                out = rt.new_error(proto,"")
+                let _ = rt.delete(out,js.sym.MESSAGE)?
+            }
+            seen.insert(v.ix(), out)
+            let cause = rt.key("cause")
+            if rt.get_own(v.ix(), cause)? is .Some(d) && !d.is_accessor() {
+                let copy = clone_part(mut rt, d.value, mut seen, depth + 1)?
+                rt.define_flags(out, cause, copy, js.HIDDEN)
+            }
+            return out
+        }
+        js.CLASS_HOST | js.CLASS_HOST_EXOTIC => {
+            let r = unwrap(rt, v)
+            if r.cls == CLS_DOM_EXCEPTION {
+                let err = rt.host.slots.dom_exception.at[r.ix].clone()
+                let h = add_dom_exception(mut rt, move err)
+                out = wrap_dom_exception(mut rt, h)
+            } else if r.cls == CLS_BLOB || r.cls == CLS_FILE {
+                let b = rt.host.slots.blob.at[r.ix].clone()
+                rt.charge(b.data.len())
+                let h = rt.host.slots.blob.add(move b, r.cls)
+                out = wrap_blob(mut rt, h)
+            } else if r.cls == CLS_CRYPTO_KEY {
+                let k = rt.host.slots.crypto_key.at[r.ix].clone()
+                let h = add_crypto_key(mut rt, move k)
+                out = wrap_crypto_key(mut rt, h)
+            } else if r.cls == CLS_FILE_LIST {
+                let h = add_file_list(mut rt,FileList {})
+                out = wrap_file_list(mut rt,h)
+                seen.insert(v.ix(),out)
+                let n = rt.host.slots.file_list.at[r.ix].files.len()
+                for j in 0..n {
+                    let file = rt.host.slots.file_list.at[r.ix].files[j]
+                    let copy = clone_part(mut rt,file,mut seen,depth+1)?
+                    rt.host.slots.file_list.at[h.ix].files.push(copy)
+                }
+                return out
+            } else if r.cls == CLS_DOM_QUAD {
+                let h = add_dom_quad(mut rt,DOMQuad {})
+                out = wrap_dom_quad(mut rt,h)
+                seen.insert(v.ix(),out)
+                for j in 0..4 {
+                    let p = rt.host.slots.dom_quad.at[r.ix].p[j]
+                    let copy = clone_part(mut rt,p,mut seen,depth+1)?
+                    rt.host.slots.dom_quad.at[h.ix].p[j] = copy
+                }
+                return out
+            } else {
+                out = geom_clone(mut rt, r)
+                if out.is_undefined() { out = cv_clone(mut rt, r, mut seen, depth) catch { js.Throw { .. } => fail not_cloned(mut rt, v) } }
+            }
+        }
+        js.CLASS_ARRAY_BUFFER => {
+            if js.platform_span(rt, v).is_none() { fail clone_error(mut rt) }
+            out = js.platform_copy_buffer(mut rt, v)?
+        }
+        js.CLASS_DATA_VIEW | js.CLASS_TYPED_ARRAY => {
+            if js.platform_span(rt, v).is_none() { fail clone_error(mut rt) }
+            let buf = clone_part(mut rt, rt.hidden(v, 0), mut seen, depth + 1)?
+            out = js.platform_copy_view(mut rt, v, buf)?
+        }
+        js.CLASS_DATE => {
+            out = rt.new_object_with(rt.proto(js.P_DATE), c, 1)
+            rt.set_hidden(out, 0, rt.hidden(v, 0))
+        }
+        js.CLASS_REGEXP => {
+            out = rt.new_object_with(rt.proto(js.P_REGEXP), c, 3)
+            for i in 0u32..3 { rt.set_hidden(out, i, rt.hidden(v, i)) }
+            rt.define_flags(out, js.sym.LAST_INDEX, js.Value.int(0), js.WRITABLE)
+        }
+        js.CLASS_NUMBER | js.CLASS_BOOLEAN | js.CLASS_STRING | js.CLASS_BIGINT => {
+            out = rt.to_object(rt.hidden(v, 0))?
+        }
+        _ => fail not_cloned(mut rt, v)
+    }
+    seen.insert(v.ix(), out)
+    out
+}
+
+/// A copy of `value`, with what `seen` has already. Objects of other frames are copied where they live,
+/// and then the rest again around them: getters beside such an object run twice.
+priv fn clone_tree(mut rt: js.Runtime, value: js.Value, mut seen: Map<u32, js.Value>) -> js.Value fails { js.Throw } {
+    let given = seen.clone()
+    // A getter can bring new ones each time.
+    for _round in 0..8 {
+        let out = clone_part(mut rt, value, mut seen, 0)?
+        if !seen.contains(NO_SLOT) { return out }
+        let far: Vec<u32> = []
+        for ix in seen.keys_view() { if ix != NO_SLOT && seen.lookup(ix) == .Some(js.UNDEFINED) { far.push(ix) } }
+        for ix in far {
+            let graph = WireGraph {}
+            let _ = wire_encode(mut rt, mut graph, js.Value.object(ix), 0)?
+            given.insert(ix, wire_decode(mut rt, mut graph)?)
+        }
+        seen = given.clone()
+    }
+    fail clone_error(mut rt)
+}
+
+priv fn clone_value(mut rt: js.Runtime, value: js.Value) -> js.Value fails { js.Throw } {
+    let seen: Map<u32, js.Value> = Map.new()
+    clone_tree(mut rt, value, mut seen)?
+}
+
+priv fn transfer_message(mut rt: js.Runtime, value: js.Value, transfer: [js.Value]) -> (js.Value, Vec<js.Value>) fails { js.Throw } {
+    let tickets = stream_tickets(mut rt,transfer)?
+    let ids: Set<u32> = Set.new()
+    let ports: Vec<js.Value> = []
+    let seen: Map<u32, js.Value> = Map.new()
+    for item in transfer {
+        if !ids.insert(item.ix()) { fail clone_error(mut rt) }
+        let r = unwrap(rt, item)
+        if item.is_object() && tickets.lookup(item.ix()) is .Some(t) {
+            seen.insert(item.ix(),receive_stream(mut rt,t)?)
+        } else if r.cls == CLS_MESSAGE_PORT {
+            if rt.host.slots.message_port.at[r.ix].closed { fail clone_error(mut rt) }
+            let h = add_message_port(mut rt, MessagePort {})
+            let v = wrap_message_port(mut rt, h)
+            seen.insert(item.ix(), v)
+            ports.push(v)
+        } else if r.cls == CLS_IMAGE_BITMAP || r.cls == CLS_OFFSCREEN_CANVAS {
+            seen.insert(item.ix(),cv_transfer_target(mut rt,r)?)
+        } else if rt.class_of(item) != js.CLASS_ARRAY_BUFFER || js.platform_span(rt, item).is_none() {
+            fail clone_error(mut rt)
+        }
+    }
+    let out = clone_tree(mut rt, value, mut seen)?
+    // No detach until every getter and validation has succeeded.
+    for item in transfer {
+        if item.is_object() && tickets.contains(item.ix()) { continue }
+        let r = unwrap(rt, item)
+        if r.cls == CLS_MESSAGE_PORT {
+            if rt.host.slots.message_port.at[r.ix].closed { fail clone_error(mut rt) }
+        } else if r.cls == CLS_IMAGE_BITMAP || r.cls == CLS_OFFSCREEN_CANVAS {
+            cv_transferable(rt,r) catch { NotFound {} => fail clone_error(mut rt) }
+        } else if js.platform_span(rt, item).is_none() { fail clone_error(mut rt) }
+    }
+    commit_streams(mut rt,transfer,tickets)?
+    let i: u64 = 0
+    for item in transfer {
+        if item.is_object() && tickets.contains(item.ix()) { continue }
+        let r = unwrap(rt, item)
+        if r.cls == CLS_IMAGE_BITMAP || r.cls == CLS_OFFSCREEN_CANVAS {
+            if seen.lookup(item.ix()) is .Some(target) { cv_detach(mut rt,r,target) }
+            continue
+        }
+        if r.cls != CLS_MESSAGE_PORT { js.platform_detach(mut rt, item); continue }
+        let peer = unwrap(rt, rt.host.slots.message_port.at[r.ix].peer)
+        if peer.cls == CLS_MESSAGE_PORT { rt.host.slots.message_port.at[peer.ix].peer = ports[i] }
+        let to = unwrap(rt, ports[i])
+        let port = std.mem.replace(mut rt.host.slots.message_port.at[r.ix], MessagePort { closed: true })
+        if port.route != NO_SLOT { own_route(mut rt,port.route,ports[i]) }
+        port.started = false
+        rt.host.slots.message_port.at[to.ix] = move port
+        i += 1
+    }
+    (out, move ports)
+}
+
+pub fn WindowOrWorkerGlobalScope_structured_clone(mut rt: js.Runtime, value: js.Value, opts: StructuredSerializeOptions) -> js.Value fails { js.Throw } {
+    let (data, _) = transfer_message(mut rt, value, opts.transfer)?
+    data
+}
+
+namespace js
+
+/// Snapshot entries before invoking any nested getter; that getter may mutate
+/// the collection. Never consult overridable Map/Set iteration methods.
+pub fn clone_pairs(rt: Runtime, v: Value) -> Vec<(Value, Value)> {
+    let pairs: Vec<(Value, Value)> = []
+    let cursor = OrderedCursor {}
+    loop {
+        let p = ordered_next(rt, v, mut cursor)
+        if p == 0 { break }
+        pairs.push((rt.val(p), rt.val(p+1)))
+    }
+    pairs
+}
+pub fn clone_container(mut rt: Runtime, kind: u8) -> Value {
+    let proto = rt.proto(if kind == CLASS_MAP { P_MAP } else { P_SET })
+    ordered_new(mut rt, proto, kind)
+}
+pub fn clone_insert(mut rt: Runtime, out: Value, k: Value, v: Value) fails { Throw } {
+    ordered_insert(mut rt, out, k, v)?
+}

@@ -1,0 +1,51 @@
+namespace layout
+
+@overflow(wrap)
+priv fn draw(mut state:u64,n:u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 32) % n
+}
+
+/// Cross formatting-context boundaries, including malformed table hierarchies,
+/// anonymous boxes and zero width lines. Check references as a consumer would.
+test "mixed layout arenas stay connected and indexable" (seed:u64) {
+    let displays:Vec<css.Display> = [.Contents,.None,.Block,.Inline,.InlineBlock,.InlineGrid,.Flex,.Grid,.InlineFlex,.Table,.TableCell,.TableRowGroup,.TableRow,.TableCaption,.TableColumn,.ListItem,.Ruby,.RubyText,.FlowRoot]
+    let texts = [" \n","abc\tdef","漢字🦀","a\u{ad}b\u{200b}c","abcd אבג def","abcdef ghijk lmno"]
+    let state = seed
+    let p = page()
+    p.s.texts[0].white_space = match draw(mut state,4) { 0 => .PreWrap, 1 => .BreakSpaces, 2 => .NoWrap, _ => .Normal }
+    p.s.texts[0].overflow_wrap = .Anywhere
+    p.s.texts[0].border_collapse = .Collapse
+    let parents:Vec<u32> = [0]
+    for i in 0..45 {
+        let parent = if i == 0 { 0 } else { parents[1 + draw(mut state,i)] }
+        let s = style(displays[draw(mut state,displays.len())])
+        s.width = match draw(mut state,5) { 0 => px(0.0), 1 => .MaxContent, 2 => .Len(.Pct(75.0)), _ => .Auto }
+        s.float = match draw(mut state,8) { 0 => .Right, 1 => .Left, _ => .None }
+        s.position = match draw(mut state,10) { 0 => .Absolute, 1 => .Fixed, 2 => .Sticky, 3 => .Relative, _ => .Static }
+        s.flex_direction = if draw(mut state,2) == 1 { .ColumnReverse } else { .Row }
+        s.flex_wrap = .Wrap
+        s.text_overflow_ellipsis = true
+        if draw(mut state,4) == 0 { s.overflow_x = .Hidden }
+        let n = add(mut p,parent,move s)
+        parents.push(n)
+        if draw(mut state,2) == 0 { let _ = words(mut p,n,texts[draw(mut state,texts.len())]) }
+    }
+    let tree = solve(p)
+    for i in 0..tree.boxes.len() {
+        let x = tree.boxes[i]
+        assert x.origin == NONE || x.origin < tree.boxes.len()
+        assert x.lines_from <= x.lines_to && x.lines_to <= tree.lines.len()
+        let r = tree.page_rect(i.to_u32())
+        assert r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()
+    }
+    for line in tree.lines {
+        assert line.from <= line.to && line.to <= tree.frags.len()
+        for i in line.from..line.to {
+            let f = tree.frags[i]
+            assert f.box < tree.boxes.len()
+            assert f.run == NONE || f.run < tree.runs.len()
+            assert f.text_from <= f.text_to && f.text_to <= tree.text.len()
+        }
+    }
+}

@@ -1,0 +1,608 @@
+namespace css
+
+priv fn attribute(d: dom.Document, n: base.NodeId, name: str) -> Option<view str> {
+    d.attr(n, d.atoms.find(name)?)
+}
+priv fn has(d: dom.Document, n: base.NodeId, name: str) -> bool { attribute(d, n, name).is_some() }
+
+priv fn word_in(s: str, word: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let start = i
+        while i < s.len() && !is_ws(s.byte(i)) { i += 1 }
+        if i > start && s[start..i] == word { return true }
+        i += 1
+    }
+    false
+}
+priv fn attr_op(v: str, op: u8, value: str) -> bool {
+    if op == '=' { return v == value }
+    if op == '|' { return v == value || (v.starts_with(value) && v.byte(value.len()) == '-') }
+    if value == "" { return false }
+    match op {
+        '~' => word_in(v, value)
+        '^' => v.starts_with(value)
+        '$' => v.ends_with(value)
+        '*' => v.contains(value)
+        _ => false
+    }
+}
+/// `attr_op` for the selectors that fold ASCII case, without making a lower-case
+/// copy of the element's value and of the selector's value for every element.
+priv fn attr_op_fold(v: str, op: u8, value: str) -> bool {
+    if op == '=' { return std.text.eq_ignore_ascii_case(v, value) }
+    if op == '|' {
+        return std.text.eq_ignore_ascii_case(v, value) ||
+            (v.len() > value.len() && v.byte(value.len()) == '-' &&
+                std.bytes.eq_ignore_ascii_case(v, 0, value.len(), value))
+    }
+    if value == "" { return false }
+    match op {
+        '~' => word_in_fold(v, value)
+        '^' => v.len() >= value.len() && std.bytes.eq_ignore_ascii_case(v, 0, value.len(), value)
+        '$' => v.len() >= value.len() && std.bytes.eq_ignore_ascii_case(v, v.len() - value.len(), v.len(), value)
+        '*' => (try std.text.find_fold_from(v, value, 0)).is_ok()
+        _ => false
+    }
+}
+priv fn word_in_fold(s: str, word: str) -> bool {
+    let b: [u8] = s
+    let n = word.len()
+    let i: u64 = 0
+    while i < b.len() {
+        let start = i
+        while i < b.len() && !is_ws(b[i]) { i += 1 }
+        if i > start && i - start == n && std.bytes.eq_ignore_ascii_case(b, start, i, word) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn nth_ok(d: dom.Document, n: base.NodeId, t: TestSel, scope: base.NodeId, depth: u32, mut budget: Work) -> bool {
+    let k = t.k
+    let typed = k is kw.FIRST_OF_TYPE | kw.LAST_OF_TYPE | kw.ONLY_OF_TYPE | kw.NTH_OF_TYPE | kw.NTH_LAST_OF_TYPE
+    let reverse = k is kw.LAST_CHILD | kw.LAST_OF_TYPE | kw.NTH_LAST_CHILD | kw.NTH_LAST_OF_TYPE
+    let steps: u32 = 0
+    if !t.sub.items.is_empty() && !any_sel(d, n, t.sub, scope, depth, mut budget) { return false }
+    if k is kw.ONLY_OF_TYPE | kw.ONLY_CHILD {
+        return beside(d, n, t, scope, depth, mut budget, typed, false, 1, Past {}, mut steps) == 0 &&
+            beside(d, n, t, scope, depth, mut budget, typed, true, 1, Past {}, mut steps) == 0
+    }
+    let stop = if t.a == 0 { t.b } else { std.i64.MAX }
+    // Short exact positions can stop at the first excess sibling. With no stable filter id we can't cache.
+    if stop <= LONG.to_i64() || (!t.sub.items.is_empty() && t.uid == 0) {
+        let count = beside(d, n, t, scope, depth, mut budget, typed, reverse, stop, Past {}, mut steps)
+        return count >= 0 && nth_index(t, count + 1)
+    }
+    let key = ListSpot { list:d.at(n).parent, reverse }
+    if typed { key.what = d.at(n).name.ix.to_u64(); key.ns = d.at(n).ns; key.at = 1 }
+    else if !t.sub.items.is_empty() {
+        key.what = t.uid
+        key.at = depth * 16384
+        key.scope = scope
+    }
+    let past = recall(budget, key)
+    if n == past.upto { return nth_index(t, past.count) }
+    // A reverse index can be counted from the end without ever visiting the prefix.
+    // In a forward walk, subtract the gap from the previous reverse index instead.
+    let gap = reverse && past.upto.is_some() && nearer_than_end(d, n, past.upto, budget.left)
+    let end = if gap { Past { upto:past.upto } } else { past }
+    let count = beside(d, n, t, scope, depth, mut budget, typed, reverse && !gap, std.i64.MAX, end, mut steps)
+    if count < 0 { return false }
+    let index = if gap { past.count - count - 1 } else { count + 1 }
+    if (steps >= LONG || past.upto.is_some()) && (reverse || index > past.count) {
+        remember(mut budget, key, Past { upto:n, count:index })
+    }
+    nth_index(t, index)
+}
+/// Probe links only, no farther than the count below will walk. The cache may be ahead of us.
+priv fn nearer_than_end(d: dom.Document, n: base.NodeId, upto: base.NodeId, left: u32) -> bool {
+    let prev = d.at(n).prev
+    let next = d.at(n).next
+    for _i in 0..left * 4 {
+        if prev == upto { return true }
+        if prev.is_none() || next.is_none() || next == upto { break }
+        prev = d.at(prev).prev
+        next = d.at(next).next
+    }
+    false
+}
+/// How many siblings before `n`, or after it, count for `t`. -1 as soon as there are `stop` or without work left.
+priv fn beside(d: dom.Document, n: base.NodeId, t: TestSel, scope: base.NodeId, depth: u32, mut budget: Work, typed: bool, after: bool, stop: i64, past: Past, mut steps: u32) -> i64 {
+    let count: i64 = 0
+    let j = n
+    loop {
+        j = if after { d.at(j).next } else { d.at(j).prev }
+        if j.is_none() { return count }
+        if j == past.upto { return count + past.count }
+        // Far cheaper than a match, but there can be one for each pair of siblings.
+        steps += 1
+        if steps & 3 == 0 {
+            if budget.left == 0 { return -1 }
+            budget.left -= 1
+        }
+        let el = d.at(j)
+        if !(el.kind is .Element) || (typed && (el.name != d.at(n).name || el.ns != d.at(n).ns)) { continue }
+        if !t.sub.items.is_empty() && !any_sel(d, j, t.sub, scope, depth, mut budget) { continue }
+        count += 1
+        if count >= stop { return -1 }
+    }
+}
+/// Whether a sibling before `n` matches `s` up to the compound in front of the `~` at `ix`.
+priv fn follows(d: dom.Document, n: base.NodeId, s: Selector, ix: u64, scope: base.NodeId, depth: u32, mut budget: Work) -> bool {
+    let key = ListSpot { what:s.uid, at:(depth * 128 + ix.to_u32()) * 128 + s.parts.len().to_u32(), list:d.at(n).parent, scope }
+    let past = recall(budget, key)
+    let first = d.at(n).prev
+    let j = first
+    let steps: u32 = 0
+    let found = false
+    let met = false
+    while j.is_some() && budget.left > 0 {
+        if j == past.upto { met = true; found = past.count != 0; break }
+        steps += 1
+        if d.at(j).kind is .Element && right(d, j, s, ix - 1, scope, depth + 1, mut budget) { found = true; break }
+        j = d.at(j).prev
+    }
+    // An older answer moves along, so that the way to it stays short.
+    if steps >= LONG || (steps != 0 && (met || found && past.upto.is_some())) {
+        remember(mut budget, key, Past { upto:first, count:if found { 1 } else { 0 } })
+    }
+    found
+}
+priv fn nth_index(t: TestSel, count: i64) -> bool {
+    let delta = count - t.b
+    delta == 0 || (t.a != 0 && delta % t.a == 0 && delta / t.a >= 0)
+}
+/// What goes along with a match: how many compounds may still be tried, and what `:has()` found out.
+priv struct Work {
+    left:u32 = 0
+    /// The tree that `has` is about, or none to keep nothing. It holds while the document stands still.
+    tree:base.NodeId = base.NO_NODE
+    has:Map<u64,Answers> = Map.new()
+    /// What was found out about long lists of siblings, so that the next one in the list needn't walk back
+    /// to the start. It holds as long as `has`: a `Work` never outlives a change of the document.
+    past:Map<ListSpot,Past> = Map.new()
+}
+/// A question about the siblings in one list.
+@derive(Copy, Eq, Hash)
+priv struct ListSpot {
+    /// The selector asked about (`uid`), the name for `of-type`, or 0 for every element.
+    what:u64 = 0
+    /// Where in the selector, and how deep. Tells the kinds of question apart, too.
+    at:u32 = 0
+    ns:dom.Ns = .None
+    reverse:bool = false
+    list:base.NodeId
+    scope:base.NodeId = base.NO_NODE
+}
+/// The answer from the chosen end through `upto`, itself included.
+@derive(Copy)
+priv struct Past {
+    upto:base.NodeId = base.NO_NODE
+    /// How many count. For `~` 1 if there is any.
+    count:i64 = 0
+}
+/// Shorter walks than this aren't worth remembering.
+const LONG: u32 = 16
+const MOST_PAST: u64 = 4096
+
+priv fn recall(budget: Work, key: ListSpot) -> Past {
+    if budget.past.is_empty() { return Past {} }
+    if budget.past.get_view(key) is .Some(p) { return Past { upto:p.upto, count:p.count } }
+    Past {}
+}
+priv fn remember(mut budget: Work, key: ListSpot, past: Past) {
+    // Running out of work looks like no match, so what came of that isn't an answer.
+    if budget.left == 0 { return }
+    if budget.past.len() >= MOST_PAST { budget.past.clear() }
+    budget.past.insert(key, past)
+}
+/// Where one argument of `:has()` is true. Made when looking below every asker has cost as much as
+/// looking through the tree once.
+priv struct Answers {
+    spent:u64 = 0
+    made:bool = false
+    /// Too dear to look for everywhere.
+    dear:bool = false
+    /// Of an argument of one compound: everyone for whom it is true.
+    whole:bool = false
+    yes:Set<u32> = Set.new()
+    /// Of others: the elements that its last compound matches.
+    ends:Vec<base.NodeId> = []
+}
+
+priv fn find_answers(d: dom.Document, s: Selector, depth: u32, mut budget: Work) {
+    let kept = budget.left
+    budget.left = 5_000_000
+    let out = Answers { made:true,whole:s.parts.len() == 2 }
+    let last = Selector { parts:[s.parts[s.parts.len()-1].clone()] }
+    let comb = s.parts[1].comb
+    let tree = budget.tree
+    let i = d.at(tree).first
+    while i.is_some() {
+        if d.at(i).kind is .Element && right(d, i, last, 0, base.NO_NODE, depth, mut budget) {
+            if !out.whole { out.ends.push(i) }
+            else if comb == '>' { out.yes.insert(d.at(i).parent.ix) }
+            else {
+                let at = i
+                loop {
+                    at = if comb is '+' | '~' { d.at(at).prev } else { d.at(at).parent }
+                    if at.is_none() { break }
+                    if comb is '+' | '~' && !(d.at(at).kind is .Element) { continue }
+                    if !out.yes.insert(at.ix) || comb == '+' { break }
+                }
+            }
+        }
+        i = d.next_in(i, tree)
+    }
+    // Without an end to its patience the answers would be wrong. Look below each asker again instead.
+    if budget.left == 0 { out = Answers { dear:true } }
+    budget.left = kept
+    budget.has.insert(s.uid, move out)
+}
+
+priv fn relative_ok(d: dom.Document, n: base.NodeId, sub: SelectorList, depth: u32, mut budget: Work) -> bool {
+    for s in sub.items {
+        if s.parts.len() < 2 { continue }
+        let sib = s.parts[1].comb is '+' | '~'
+        let keep = s.uid != 0 && budget.tree.is_some() && (d.shadows == 0 && budget.tree == d.root && d.is_inclusive_ancestor(d.root,n) || d.root_of(n) == budget.tree)
+        if keep && budget.has.get_view(s.uid) is .Some(a) && !a.made && !a.dear && a.spent > d.nodes.len() { find_answers(d, s, depth, mut budget) }
+        if keep && budget.has.get_view(s.uid) is .Some(a) && a.made {
+            if a.whole { if a.yes.contains(n.ix) { return true }; continue }
+            let count = a.ends.len()
+            let up = if sib { d.at(n).parent } else { n }
+            for k in 0..count {
+                let x = if budget.has.get_view(s.uid) is .Some(b) { b.ends[k] } else { base.NO_NODE }
+                if x == n || !d.is_inclusive_ancestor(up, x) { continue }
+                if right(d, x, s, s.parts.len() - 1, n, depth, mut budget) { return true }
+            }
+            continue
+        }
+        let root = if sib { d.at(n).parent } else { n }
+        let i = if sib { d.at(n).next } else { d.at(n).first }
+        let steps: u64 = 0
+        let found = false
+        while i.is_some() && budget.left > 0 {
+            steps += 1
+            if right(d, i, s, s.parts.len() - 1, n, depth, mut budget) { found = true; break }
+            i = d.next_in(i, root)
+        }
+        if keep {
+            let was = if budget.has.get_view(s.uid) is .Some(a) { if a.dear { std.u64.MAX } else { a.spent } } else { 0 }
+            if was != std.u64.MAX { budget.has.insert(s.uid, Answers { spent:was + steps }) }
+        }
+        if found { return true }
+    }
+    false
+}
+
+priv fn test_ok(d: dom.Document, n: base.NodeId, t: TestSel, scope: base.NodeId, depth: u32, mut budget: Work) -> bool {
+    let el = d.at(n)
+    let k = t.k
+    let name = d.atoms.text(el.name)
+    let input = name == "input" || name == "textarea" || name == "select"
+    let control = input || name == "button" || name == "fieldset" || name == "option" || name == "optgroup"
+    match k {
+        kw.IS | kw.WHERE | kw.NOT | kw.MATCHES | kw.WEBKIT_ANY => any_sel(d, n, t.sub, scope, depth, mut budget) != (k == kw.NOT)
+        kw.HAS => relative_ok(d, if scope.is_some() && scope == el.shadow { scope } else { n }, t.sub, depth, mut budget)
+        kw.HAS_SLOTTED => has_slotted(d,n)
+        kw.SCOPE => n == scope
+        kw.ROOT => el.parent == d.root
+        kw.FIRST_CHILD | kw.LAST_CHILD | kw.ONLY_CHILD | kw.FIRST_OF_TYPE | kw.LAST_OF_TYPE | kw.ONLY_OF_TYPE |
+        kw.NTH_CHILD | kw.NTH_LAST_CHILD | kw.NTH_OF_TYPE | kw.NTH_LAST_OF_TYPE => nth_ok(d, n, t, scope, depth, mut budget)
+        kw.EMPTY => {
+            let j = el.first
+            while j.is_some() {
+                let x = d.at(j)
+                if x.kind is .Element || (x.kind is .Text && !x.text.is_empty()) { return false }
+                j = x.next
+            }
+            true
+        }
+        kw.TARGET => {
+            let pos = d.url.find("#") ?? d.url.len()
+            pos < d.url.len() && el.id != base.NO_ATOM && d.atoms.text(el.id) == d.url[pos + 1..]
+        }
+        kw.HOST_CONTEXT => {
+            if el.shadow.is_none() { return false }
+            let at = n
+            while at.is_some() && budget.left > 0 {
+                if any_sel(d, at, t.sub, scope, depth, mut budget) { return true }
+                at = d.at(at).parent
+            }
+            false
+        }
+        kw.HOST => el.shadow.is_some() && (scope == el.shadow || scope == n) &&
+            (t.sub.items.is_empty() || any_sel(d,n,t.sub,d.root,depth,mut budget))
+        kw.PART => attribute(d, n, "part") is .Some(v) && word_in(v, t.arg)
+        kw.SLOTTED => el.parent.is_some() && d.at(el.parent).shadow.is_some() && any_sel(d, n, t.sub, scope, depth, mut budget)
+        kw.DEFINED => !name.contains("-") || el.flags & dom.F_CUSTOM_DEFINED != 0
+        kw.LANG => lang_test(d,n,t)
+        kw.DIR => (t.arg == "rtl" || t.arg == "ltr") && (t.arg == "rtl") == rtl_node(d,n)
+        kw.LINK | kw.ANY_LINK => (name == "a" || name == "area" || name == "link") && has(d, n, "href")
+        kw.HOVER => el.flags & dom.F_HOVER != 0
+        kw.ACTIVE => el.flags & dom.F_ACTIVE != 0
+        kw.FOCUS => el.flags & dom.F_FOCUS != 0
+        kw.FOCUS_VISIBLE => el.flags & (dom.F_FOCUS | dom.F_NO_RING) == dom.F_FOCUS
+        kw.FOCUS_WITHIN => {
+            has_focus(d,n,0,mut budget.left)
+        }
+        kw.REQUIRED | kw.OPTIONAL => input && has(d, n, "required") == (k == kw.REQUIRED)
+        kw.ENABLED | kw.DISABLED => control && disabled(d, n) == (k == kw.DISABLED)
+        kw.OPEN => has(d, n, "open")
+        kw.POPOVER_OPEN => el.flags & dom.F_POPOVER_OPEN != 0
+        kw.MODAL => el.flags & dom.F_MODAL != 0
+        kw.FULLSCREEN | kw.WEBKIT_FULL_SCREEN => el.flags & dom.F_FULLSCREEN != 0
+        kw.CHECKED | kw.DEFAULT => checked(d, n, k == kw.DEFAULT)
+        kw.INDETERMINATE => name == "progress" && !has(d, n, "value")
+        kw.IN_RANGE | kw.OUT_OF_RANGE => input && !has(d,n,"readonly") && !disabled(d, n) && range_state(d, n) == (if k == kw.IN_RANGE { 1 } else { 2 })
+        kw.READ_ONLY | kw.READ_WRITE => ((input && !has(d, n, "readonly") && !has(d, n, "disabled")) || has(d, n, "contenteditable")) == (k == kw.READ_WRITE)
+        kw.PLACEHOLDER_SHOWN => input && has(d, n, "placeholder") && !(attribute(d, n, "value") is .Some(v) && v != "")
+        kw.VALID | kw.INVALID => input && !disabled(d, n) && validates(d,n) && invalid_control(d, n) == (k == kw.INVALID)
+        _ => false
+    }
+}
+
+/// Only ID and class selectors fold ASCII case, not attribute selectors.
+priv fn selector_name(d: dom.Document, a: str, b: str) -> bool {
+    a == b || d.quirks is .Yes && std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn right(d: dom.Document, n: base.NodeId, s: Selector, ix: u64, scope: base.NodeId, depth: u32, mut budget: Work) -> bool {
+    right_at(d, n, s, ix, scope, depth, mut budget, 0,false)
+}
+priv fn right_at(d: dom.Document, n: base.NodeId, s: Selector, ix: u64, scope: base.NodeId, depth: u32, mut budget: Work, ordinal: u32, indexed:bool) -> bool {
+    if n.is_none() || depth >= 96 || budget.left == 0 { return false }
+    budget.left -= 1
+    let el = d.at(n)
+    let c = s.parts[ix]
+    if !(el.kind is .Element) {
+        if n != scope || ix != 0 || c.tests.len() != 1 || c.tag != "" || c.universal ||
+            !c.classes.is_empty() || !c.attrs.is_empty() || c.id != "" { return false }
+        let t = c.tests[0]
+        return t.k == kw.SCOPE || (t.k is kw.IS | kw.WHERE && any_sel(d,n,t.sub,scope,depth+1,mut budget))
+    }
+    // The featureless host cannot expose its ordinary tag, state or
+    // ancestors in a shadow sheet. :host(...) tests the argument in the
+    // outer tree; a separate :has(...) sees the shadow root's children.
+    if el.shadow.is_some() && el.shadow == scope {
+        if ix != 0 || c.tag != "" || c.universal || c.id != "" || !c.classes.is_empty() || !c.attrs.is_empty() { return false }
+        let allowed = false
+        for t in c.tests {
+            if exposes_host(t) { allowed = true }
+            else if t.k != kw.HAS { return false }
+        }
+        if !allowed { return false }
+    }
+    // Only the indexed subject has a proven key. Ancestors, nested
+    // predicates, projected elements and DOM queries still test every
+    // component. Case-sensitive foreign tag variants need a second check.
+    let tag_hit = indexed && c.id == "" && c.classes.is_empty() && c.foreign_tag == ""
+    if c.tag != "" && !tag_hit {
+        let name = d.atoms.text(el.name)
+        if c.foreign_tag != "" && (!(el.ns is .Html) || d.content_type != "text/html") {
+            if name != c.foreign_tag { return false }
+        } else if name != c.tag { return false }
+    }
+    if c.ns != "*" && !((c.ns == "svg" && el.ns is .Svg) || (c.ns == "html" && el.ns is .Html) || (c.ns == "" && el.ns is .None) || (c.ns == "math" && el.ns is .MathMl)) { return false }
+    if !indexed && c.id != "" && !selector_name(d, d.atoms.text(el.id), c.id) { return false }
+    let first:u64 = if indexed && c.id == "" && !c.classes.is_empty() { 1 } else { 0 }
+    for i in first..c.classes.len() {
+        let cl = c.classes[i]
+        // Most ancestor probes see zero or one class. For these a direct
+        // comparison is cheaper than probing the document's atom map.
+        if el.classes.len() <= 4 || d.quirks is .Yes {
+            let found = false
+            for atom in el.classes {
+                if selector_name(d, d.atoms.text(atom), cl) { found = true; break }
+            }
+            if !found { return false }
+        } else {
+            let .Some(atom) = d.atoms.find(cl) else { return false }
+            if !el.classes.contains(atom) { return false }
+        }
+    }
+    for a in c.attrs {
+        let .Some(v) = attribute(d, n, a.name) else { return false }
+        if a.op == 0 { continue }
+        if a.fold && (a.explicit || el.ns is .Html) {
+            if !attr_op_fold(v, a.op, a.val) { return false }
+        } else if !attr_op(v, a.op, a.val) { return false }
+    }
+    for t in c.tests {
+        // Only the subject of the style walk has a known sibling index.
+        if ordinal != 0 && t.k == kw.NTH_CHILD && t.sub.items.is_empty() {
+            if !nth_index(t, ordinal.to_i64()) { return false }
+        } else if !test_ok(d, n, t, scope, depth + 1, mut budget) { return false }
+    }
+    if ix == 0 { return true }
+    if c.comb == '~' && s.uid != 0 { return follows(d, n, s, ix, scope, depth, mut budget) }
+    let j = n
+    while budget.left > 0 {
+        j = if c.comb is '+' | '~' { d.at(j).prev } else { d.at(j).parent }
+        if j.is_none() { break }
+        if d.at(j).host.is_some() {
+            if host_test(s.parts[ix - 1]) || (d.at(j).host == scope && s.anchored) {
+                return right(d, d.at(j).host, s, ix - 1, scope, depth + 1, mut budget)
+            }
+            return j == scope && right(d, j, s, ix - 1, scope, depth + 1, mut budget)
+        }
+        if !(d.at(j).kind is .Element) && j != scope { continue }
+        if right(d, j, s, ix - 1, scope, depth + 1, mut budget) { return true }
+        if c.comb is '+' | '>' { break }
+    }
+    false
+}
+
+priv fn any_sel(d: dom.Document, n: base.NodeId, list: SelectorList, scope: base.NodeId, depth: u32, mut budget: Work) -> bool {
+    for s in list.items {
+        if s.pseudo is .None && right(d, n, s, s.parts.len() - 1, scope, depth, mut budget) { return true }
+    }
+    false
+}
+/// Compounds that may be tried for one selector on one element, and for all of them in one pass over the
+/// tree. A sheet that needs more, in spite of what `past` remembers, loses its far matches:
+/// each still gets `LEAST`, enough for any chain of ancestors the parser makes. With thousands of such rules on
+/// thousands of elements that is no bound either, so when `EXTRA` is gone too there is only `BARE`.
+const EACH: u32 = 200_000
+const ALL: u64 = 40_000_000
+const LEAST: u64 = 1024
+const EXTRA: u64 = 10_000_000
+const BARE: u32 = 16
+
+/// What one selector may use of `left`; `spent` takes it off.
+priv fn share(left: u64) -> u32 {
+    if left == 0 { return BARE }
+    std.num.min(EACH.to_u64(), std.num.max(left.saturating_sub(EXTRA), LEAST)).to_u32()
+}
+
+priv fn scoped(d: dom.Document, n: base.NodeId, list: SelectorList, scope: base.NodeId) -> bool {
+    let budget = Work { left:EACH }
+    any_sel(d, n, list, scope, 0, mut budget)
+}
+pub fn matches(doc: dom.Document, n: base.NodeId, list: SelectorList) -> bool { scoped(doc, n, list, n) }
+
+pub fn closest(doc: dom.Document, n: base.NodeId, list: SelectorList) -> base.NodeId {
+    let i = n
+    while i.is_some() {
+        if scoped(doc, i, list, n) { return i }
+        i = doc.at(i).parent
+    }
+    base.NO_NODE
+}
+/// What the element that a selector ends in must have, by number: looked at before anything is compared as text.
+priv struct Ending {
+    ix:u64
+    /// 0 anything, 1 this id, 2 this class, 3 an attribute of this name, 4 this tag name.
+    kind:u8 = 0
+    name:base.Atom = base.NO_ATOM
+    /// The tag name as written, for elements of XML.
+    other:base.Atom = base.NO_ATOM
+}
+/// False when no element of the document can match. Quirks compare without regard to case, so there it is any.
+priv fn ending(d:dom.Document, s:Selector, ix:u64, mut out:Vec<Ending>) -> bool {
+    if !(s.pseudo is .None) { return false }
+    let c = s.parts[s.parts.len()-1]
+    let e = Ending { ix }
+    if !(d.quirks is .Yes) {
+        if c.id != "" { e.kind = 1; e.name = d.atoms.find(c.id) ?? return false }
+        else if !c.classes.is_empty() { e.kind = 2; e.name = d.atoms.find(c.classes[0]) ?? return false }
+    }
+    if e.kind == 0 && !c.attrs.is_empty() { e.kind = 3; e.name = d.atoms.find(c.attrs[0].name) ?? return false }
+    if e.kind == 0 && c.tag != "" {
+        e.kind = 4
+        e.name = d.atoms.find(c.tag) ?? base.NO_ATOM
+        e.other = if c.foreign_tag == "" { e.name } else { d.atoms.find(c.foreign_tag) ?? base.NO_ATOM }
+        if e.name == base.NO_ATOM && e.other == base.NO_ATOM { return false }
+    }
+    out.push(e)
+    true
+}
+@inline
+priv fn ends_in(el:dom.Node, e:Ending) -> bool {
+    match e.kind {
+        1 => el.id == e.name
+        2 => el.classes.contains(e.name)
+        3 => { for a in el.attrs { if a.name == e.name { return true } }; false }
+        4 => el.name == e.name || el.name == e.other
+        _ => true
+    }
+}
+
+pub fn query(doc: dom.Document, root: base.NodeId, list: SelectorList, first: bool) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    let ends: Vec<Ending> = []
+    for k in 0..list.items.len() { let _ = ending(doc, list.items[k], k, mut ends) }
+    if ends.is_empty() { return out }
+    let i = doc.at(root).first
+    let scope = root
+    let left = ALL
+    let budget = Work { tree:if doc.at(root).parent.is_none() { root } else { base.NO_NODE } }
+    while i.is_some() {
+        let el = doc.at(i)
+        if el.kind is .Element {
+            if root == doc.root && scope == root { scope = i }
+            for e in ends {
+                if !ends_in(el, e) { continue }
+                let given = share(left)
+                budget.left = given
+                let s = list.items[e.ix]
+                let ok = right(doc, i, s, s.parts.len() - 1, scope, 0, mut budget)
+                left = left.saturating_sub((given - budget.left).to_u64())
+                if ok { out.push(i); break }
+            }
+            if first && !out.is_empty() { break }
+        }
+        i = doc.next_in(i, root)
+    }
+    out
+}
+
+/// Effective disabled state, including disabled fieldsets and their first legend.
+pub fn disabled(d: dom.Document, n: base.NodeId) -> bool {
+    if has(d, n, "disabled") { return true }
+    let i = d.at(n).parent
+    while i.is_some() {
+        let el = d.at(i)
+        let tag = d.atoms.text(el.name)
+        if tag == "optgroup" && has(d, i, "disabled") { return true }
+        if tag == "fieldset" && has(d, i, "disabled") {
+            let j = el.first
+            while j.is_some() && d.atoms.text(d.at(j).name) != "legend" { j = d.at(j).next }
+            if j.is_none() || !d.is_inclusive_ancestor(j, n) { return true }
+        }
+        i = el.parent
+    }
+    false
+}
+priv fn attr_number(d: dom.Document, n: base.NodeId, name: str) -> Option<f64> {
+    let v = attribute(d, n, name)?
+    (try std.num.parse_f64(v)).ok()
+}
+/// 0 no range constraint, 1 in range, 2 out of range.
+priv fn range_state(d: dom.Document, n: base.NodeId) -> u8 {
+    if !(attribute(d, n, "type") is .Some(t) && (t == "number" || t == "range")) { return 0 }
+    let lo = attr_number(d, n, "min")
+    let hi = attr_number(d, n, "max")
+    if lo.is_none() && hi.is_none() && !(attribute(d, n, "type") is .Some(t) && t == "range") { return 0 }
+    let .Some(v) = attr_number(d, n, "value") else { return 1 }
+    if (lo is .Some(x) && v < x) || (hi is .Some(y) && v > y) { return 2 }
+    1
+}
+priv fn checked(d: dom.Document, n: base.NodeId, original: bool) -> bool {
+    let el = d.at(n)
+    if !original && el.flags & dom.F_CHECKED_DIRTY != 0 { return el.flags & dom.F_CHECKED != 0 }
+    if d.atoms.text(el.name) == "option" { return has(d, n, "selected") }
+    d.atoms.text(el.name) == "input" && attribute(d, n, "type") is .Some(t) && (t == "checkbox" || t == "radio") && has(d, n, "checked")
+}
+priv fn validates(d: dom.Document, n: base.NodeId) -> bool {
+    if has(d,n,"readonly") && !(d.is_element(n,base.atom.SELECT)) { return false }
+    if d.is_element(n,base.atom.INPUT) && attribute(d,n,"type") is .Some(t) {
+        if t is "hidden" | "button" | "reset" { return false }
+    }
+    true
+}
+
+priv fn invalid_control(d: dom.Document, n: base.NodeId) -> bool {
+    if range_state(d, n) == 2 { return true }
+    if d.is_element(n,base.atom.INPUT) && attribute(d,n,"type") is .Some(kind) &&
+        attribute(d,n,"value") is .Some(raw) && !raw.is_empty() {
+        let v = raw.trim_view()
+        if std.text.eq_ignore_ascii_case(kind,"email") {
+            if v.is_empty() { return has(d,n,"required") }
+            if !has(d,n,"multiple") { return !dom.valid_mail(v) }
+            let start: u64 = 0
+            for i in 0..=v.len() {
+                if i == v.len() || v.byte(i) == ',' {
+                    if !dom.valid_mail(v[start..i].trim_view()) { return true }
+                    start = i+1
+                }
+            }
+        }
+        if std.text.eq_ignore_ascii_case(kind,"url") && !v.is_empty() { return (try std.url.parse(v)).is_err() }
+    }
+    if !has(d, n, "required") { return false }
+    if attribute(d, n, "type") is .Some(t) && (t == "checkbox" || t == "radio") { return !checked(d, n, false) }
+    if d.atoms.text(d.at(n).name) == "textarea" && d.at(n).first.is_some() { return false }
+    !(attribute(d, n, "value") is .Some(v) && v != "")
+}

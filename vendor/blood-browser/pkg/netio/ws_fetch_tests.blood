@@ -1,0 +1,15 @@
+namespace net
+
+test "WebSocket extra fields cannot replace handshake, credentials or origin" {
+    let hs:Vec<(str,str)> = [("Origin","https://a.test"),("User-Agent","first")]
+    ws_extra(mut hs,[
+        Header {name:"X-Extra",value:"yes"},
+        Header {name:"Origin",value:"no"},
+        Header {name:"SeC-WebSocket-key",value:"no"},
+        Header {name:"Cookie",value:"no"},
+        Header {name:"x-bad",value:"value\r\nWrong: no"},
+        Header {name:"user-AGENT",value:"second"}
+    ])
+    assert hs.len() == 3 && hs[0].1 == "https://a.test"
+    assert hs[1].1 == "second" && hs[2].1 == "yes"
+}

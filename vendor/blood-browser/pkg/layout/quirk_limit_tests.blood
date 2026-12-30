@@ -1,0 +1,30 @@
+namespace layout
+
+test "in quirks mode a picture's height limits don't look past an auto container, as its height does" {
+    let d = dom.Document.new()
+    d.quirks = .Yes
+    let html = d.create_element("html")
+    let body = d.create_element("body")
+    d.append(d.root, html)
+    d.append(html, body)
+    let sizes: Map<u32, Replaced> = Map.new()
+    let kept: Vec<base.NodeId> = []
+    for style in ["min-height:100%", "max-height:10%", "height:50%"] {
+        for nested in [true, false] {
+            let up = body
+            if nested { up = d.create_element("div"); d.append(body, up) }
+            let n = d.create_element("img")
+            d.set_attr(n, base.atom.SRC, "a.png")
+            d.set_attr(n, base.atom.STYLE, "display:block;$style")
+            d.append(up, n)
+            sizes.insert(n.ix, Replaced { w: 200.0, h: 100.0, ratio: 2.0 })
+            kept.push(n)
+        }
+    }
+    let e = css.Engine.new(css.Media {})
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d, s, mut db, sizes, Options { viewport: base.Size { w: 800.0, h: 616.0 } })
+    let want: [f32; 6] = [100.0, 600.0, 100.0, 60.0, 300.0, 300.0]
+    for i in 0..kept.len() { assert t.boxes[t.of_node[kept[i].ix]].h == want[i] }
+}

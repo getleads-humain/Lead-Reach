@@ -1,0 +1,105 @@
+namespace css
+
+test "background substitution resolves the image against its declaration sheet" {
+    let d = dom.Document.new()
+    let h = d.create_element("main")
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    let c = d.create_element("div")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(h,b)
+    d.append(h,c)
+    d.set_attr(a,base.atom.CLASS,"a")
+    d.set_attr(b,base.atom.CLASS,"b")
+    d.set_attr(c,base.atom.STYLE,"background:var(--tone) url(tile.png) center/cover no-repeat")
+    d.base_url = "https://example.test/doc/"
+    let e = Engine.new(Media {})
+    e.set_sheets([
+        parse_sheet("main { --tone: lime }","https://example.test/shared.css"),
+        parse_sheet(".a {background:var(--tone) url(tile.png) center/cover no-repeat}","https://example.test/one/a.css"),
+        parse_sheet(".b {background:var(--tone) url(tile.png) center/cover no-repeat}","https://example.test/two/b.css")
+    ])
+    let st = e.style_all(mut d)
+    for pair in [(a,"one"),(b,"two"),(c,"doc")] {
+        let expected = "https://example.test/${pair.1}/tile.png"
+        let box = st.pool[st.of_node[pair.0.ix]]
+        assert box.bg_layers.len() == 1
+        assert box.bg_layers[0].image is .Url(u) && u == expected
+        assert box.bg_layers[0].size is .Cover
+        assert computed_text(st,pair.0,.None,"background-color") == "rgb(0, 255, 0)"
+        assert computed_text(st,pair.0,.None,"background-image") == url_text(expected)
+    }
+}
+
+test "background images supplied by variables and fallbacks keep the use-site URL base" {
+    let d = dom.Document.new()
+    let h = d.create_element("main")
+    let a = d.create_element("div")
+    d.append(d.root,h)
+    d.append(h,a)
+    let e = Engine.new(Media {})
+    e.set_sheets([
+        parse_sheet("main { --tile:url('../tile.png') }","https://example.test/source/a.css"),
+        parse_sheet("div { background:var(--tile) left top, url(b.png) var(--pos, center) var(--color, blue) }","https://example.test/ui/css/b.css")
+    ])
+    let st = e.style_all(mut d)
+    let box = st.pool[st.of_node[a.ix]]
+    assert box.bg_layers.len() == 2
+    assert box.bg_layers[0].image is .Url(u) && u == "https://example.test/ui/tile.png"
+    assert box.bg_layers[1].image is .Url(u) && u == "https://example.test/ui/css/b.png"
+}
+
+test "root relative variable URLs reach mask, content and background as absolute URLs" {
+    let d = dom.Document.new()
+    d.url = "https://example.test/docs/index.html"
+    let root = d.create_element("html")
+    let b = d.create_element("b")
+    d.append(d.root,root)
+    d.append(root,b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet(":root{--i:url(/i.svg)} b{mask:var(--i);background:var(--i);content:var(--i)}","")])
+    let st = e.style_all(mut d)
+    let target = "https://example.test/i.svg"
+    let box = st.pool[st.of_node[b.ix]]
+    assert box.mask_layers[0].image is .Url(u) && u == target
+    assert box.bg_layers[0].image is .Url(u) && u == target
+    assert box.content[0] is .Url(u) && u == target
+    assert computed_text(st,b,.None,"--i") == "url(/i.svg)"
+}
+
+test "registered URL variables compute at the source, not at a later consumer" {
+    let d = dom.Document.new()
+    d.url = "https://example.test/docs/index.html"
+    let h = d.create_element("main")
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(h,b)
+    d.set_attr(b,base.atom.STYLE,"--pic:url(b.svg)")
+    let e = Engine.new(Media {})
+    e.set_sheets([
+        parse_sheet("@property --pic {syntax:'<url>'; inherits:true; initial-value:url(init.svg)} main{--pic:url(a.svg)}","https://example.test/defs/a.css"),
+        parse_sheet("div{mask:var(--pic)}","https://example.test/use/b.css")
+    ])
+    let st = e.style_all(mut d)
+    for pair in [(a,"defs/a.svg"),(b,"docs/b.svg")] {
+        let target = "https://example.test/${pair.1}"
+        assert computed_text(st,pair.0,.None,"--pic") == url_text(target)
+        assert st.pool[st.of_node[pair.0.ix]].mask_layers[0].image is .Url(u) && u == target
+    }
+}
+
+test "registered initial URLs with no author variables use the document base" {
+    let d = dom.Document.new()
+    d.base_url = "https://example.test/docs/"
+    let h = d.create_element("main")
+    d.append(d.root,h)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("@property --pic {syntax:'<url>'; inherits:false; initial-value:url(init.svg)} main{mask:var(--pic)}","https://example.test/css/a.css")])
+    let st = e.style_all(mut d)
+    let target = "https://example.test/docs/init.svg"
+    assert computed_text(st,h,.None,"--pic") == url_text(target)
+    assert st.pool[st.of_node[h.ix]].mask_layers[0].image is .Url(u) && u == target
+}

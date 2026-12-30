@@ -1,0 +1,168 @@
+namespace app
+
+test "redirect only replays the upload on a preserving hop" {
+    let old = net.Request {
+        url: "https://a.example/start", method: "POST", body: [1, 0, 3]
+        headers: [net.Header { name: "Content-Type", value: "text/plain" }, net.Header { name: "Authorization", value: "unused" }]
+    }
+    for status in [301u16,302u16,303u16,307u16,308u16] {
+        let next = net.Request { url: "https://b.example/end" }
+        redirect_upload(mut next, old, status)
+        if status >= 307 {
+            assert next.method == "POST" && next.body == old.body
+            assert next.headers.len() == 1 && next.headers[0].name == "Content-Type"
+        } else {
+            assert next.method == "GET" && next.body.is_empty() && next.headers.is_empty()
+        }
+        assert redirect_status(status)
+    }
+    assert !redirect_status(304)
+}
+
+test "same-document fragment navigation does not consume a form POST" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "http://127.0.0.1:8080/p" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p id=result>result", "http://127.0.0.1:8080/p")
+    let post = net.Request { url: "http://127.0.0.1:8080/p#result", method: "POST", body: std.bytes.of_str("a=1") }
+    c.form = .Some(post)
+    let answer = navigate(mut c, mut p, 0, "http://127.0.0.1:8080/p#result", "http://127.0.0.1:8080/p", 0, 0)?
+    assert c.frames[0].url == "http://127.0.0.1:8080/p"
+    let .Some(active) = c.nav else { assert false }
+    assert active.url == "http://127.0.0.1:8080/p#result"
+    c.form = .None
+    p.host.tools.scripts_off = true
+    let fragment = navigate(mut c, mut p, 0, "http://127.0.0.1:8080/p#other", "", 0, 0)?
+    assert fragment.is_some() && c.frames[0].url == "http://127.0.0.1:8080/p#other"
+
+    c.frames[0].url = "http://127.0.0.1:8080/p"
+    p.host.doc.url = "http://127.0.0.1:8080/p"
+    p.host.tools.scripts_off = false
+    let _ = p.evaluate("addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue='stay' }); true")?
+    c.touched = true
+    c.form = .Some(net.Request { url: "http://127.0.0.1:8080/p#result", method: "POST", body: std.bytes.of_str("a=1") })
+    let blocked = navigate(mut c, mut p, 0, "http://127.0.0.1:8080/p#result", "", 0, 0)?
+    assert blocked == .Some("{\"frameId\":\"target\",\"errorText\":\"net::ERR_ABORTED\"}") && c.nav.is_none()
+
+    // An attached CDP page session dismisses beforeunload during a tool goto.
+    c.form = .None
+    tool_enter(mut c, mut p, std.json.Value.parse("{\"seq\":1,\"name\":\"goto\",\"url\":\"http://127.0.0.1:8080/next\"}")?)
+    p.host.tools.sessions.push(web.ToolSession { window: c.window, ix: 1, sid: "page", page: true })
+    let reply = std.bytes.Bytes.new()
+    reply.push_byte(1)
+    reply.push_u32_le(1)
+    reply.push_str("{\"method\":\"Page.handleJavaScriptDialog\",\"params\":{\"accept\":false}}")
+    let tx = p.host.io.rx.sink()
+    let _ = tx.send(.WsMessage { id: net.WIRE, text: false, bytes: reply.into_vec() })
+    tx.release()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(result) = tool_step(mut c, mut p)? else { assert false }
+        assert result.failed && result.text.contains("net::ERR_ABORTED")
+        assert !c.tools.acted && c.nav.is_none()
+    }
+
+    // MCP/agent/run tools have no dialog prompt tool, so goto leaves a page with beforeunload.
+    p.host.tools.sessions.clear()
+    let allowed = navigate(mut c, mut p, 0, "http://127.0.0.1:8080/next", "", 0, 0)?
+    assert allowed.is_none() && c.nav.is_some()
+}
+
+
+test "an HTTPS form stays protected after the inspector rebuilds a navigation and follows a redirect" {
+    let form = net.Request { url: "https://a.example/submit", method: "POST", body: [1, 2, 3],
+        chain: net.Chain { secure_context: true, form_submission: true } }
+    let first = net.Request { url: form.url.clone(), method: form.method.clone(), mode: .Navigate, dest: .Document }
+    take_body(mut first, form)
+    assert first.chain.form_submission && first.chain.secure_context
+    for status in [302u16, 303u16, 307u16, 308u16] {
+        let next = net.Request { url: "http://a.example/result", mode: .Navigate, dest: .Document }
+        redirect_upload(mut next, first, status)
+        assert next.chain.form_submission && next.chain.secure_context
+        assert (next.method == "POST" && next.body == form.body) == (status >= 307)
+        assert net.blocks_mixed_content(next.mode, next.dest, .None, std.url.parse(next.url)?, next.chain)
+    }
+}
+
+test "document.open announces lifecycle init before its new completion" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "https://example.test/" })
+    c.sess.push(PageSess { ix: 1, sid: "", lifecycle: true })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    // The client has already seen the previous document finish. A fresh
+    // document.open has reached DOMContentLoaded, but an image is pending.
+    c.frames[0].seen = Steps { commit: true, dom: true, load: true }
+    p.host.view.scripts.opens = 1
+    p.host.view.scripts.dom_ready = true
+    p.host.view.scripts.loaded = false
+    sync_phases(mut c, mut p)
+    let events = std.text.from_utf8_lossy(c.tx)
+    assert events.contains("\"name\":\"init\"")
+    assert events.find("\"name\":\"init\"")? < events.find("\"name\":\"DOMContentLoaded\"")?
+    assert !events.contains("\"name\":\"load\"")
+    c.tx.clear()
+    p.host.view.scripts.loaded = true
+    sync_phases(mut c, mut p)
+    let done = std.text.from_utf8_lossy(c.tx)
+    assert done.contains("\"name\":\"load\"") && !done.contains("\"name\":\"init\"")
+
+    // A real navigation supplies its own init at commit. A stale opens
+    // counter on the surviving frame must not announce another one.
+    c.tx.clear()
+    replace_document(mut c, mut p,"https://example.test/next","second")
+    c.committed(p,0)
+    assert std.text.from_utf8_lossy(c.tx).contains("\"name\":\"init\"")
+    c.tx.clear()
+    sync_phases(mut c, mut p)
+    assert !std.text.from_utf8_lossy(c.tx).contains("\"name\":\"init\"")
+}
+
+test "a preload with nothing to run makes its named world only when it is to run at once" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.sess.push(PageSess { ix: 1, sid: "", runtime: true })
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "about:blank")
+    for (now, worlds) in [(false, 0u64), (true, 1u64), (true, 1u64)] {
+        let v = std.json.Value.parse("{\"source\":\"\",\"worldName\":\"utility\",\"runImmediately\":$now}")?
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            let _ = page_command(mut c, mut p, 1, 1, "Page.addScriptToEvaluateOnNewDocument", v)?
+        }
+        assert c.worlds.len() == worlds
+        assert std.text.from_utf8_lossy(c.tx).contains("Runtime.executionContextCreated") == now
+    }
+}
+
+test "referrer: controlled frames and redirects cannot restore stripped details" {
+    let link = net.Request { url: "https://a.test/next", referrer: "https://a.test/from?q", referer_policy: "no-referrer" }
+    let frame = net.Request { url: link.url.clone(), referrer: link.referrer.clone(), mode: .Navigate, dest: .Frame }
+    take_body(mut frame, link)
+    assert frame.referer_policy == "no-referrer" && net.inspector_referer(frame) == ""
+    let head = net.Head { url: link.url.clone(), status: 302, status_text: "Found", protocol: "h2", redirected: false,
+        headers: [net.Header { name: "referrer-policy", value: "origin, unsafe-url, unknown" }] }
+    let next = net.Request { url: "https://a.test/final", referrer: link.referrer.clone() }
+    redirect_referrer(mut next, link, head)
+    assert next.referer_policy == "unsafe-url" && net.inspector_referer(next) == ""
+    link.referer_policy = "origin"
+    redirect_referrer(mut next, link, head)
+    assert net.inspector_referer(next) == "https://a.test/"
+    head.headers[0].value = "no-referrer"
+    link.referer_policy = "unsafe-url"
+    redirect_referrer(mut next, link, head)
+    assert net.inspector_referer(next) == ""
+}

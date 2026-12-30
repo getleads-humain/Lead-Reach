@@ -1,0 +1,25 @@
+namespace web
+
+/// The expected sizes are Chrome's.
+test "a size container is as wide as it would be without its contents" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html>
+        <style>body{margin:0}.g{display:grid;grid-template-columns:1fr 1fr;width:400px;margin-bottom:5px}.c{container-type:inline-size}.x{width:300px;height:10px}.f{display:flex;width:400px}h1{font-size:clamp(5px,10cqw,64px);margin:0;line-height:1}</style>
+        <div class=g><div class="c t"><div class=x></div></div><div>b</div></div>
+        <div class=g><div class="t" style="contain:inline-size"><div class=x></div></div><div>b</div></div>
+        <div class=g><div class="t" style="contain:size"><div class=x></div></div><div>b</div></div>
+        <div class=g style="grid-template-columns:auto auto"><div class="c t"><div class=x></div></div><div>b</div></div>
+        <div class=f><div class="c t" style="flex:1"><div class=x></div></div><div style="flex:1">b</div></div>
+        <div class=f><div class="c t"><div class=x></div></div><div style="flex:1">b</div></div>
+        <div><div class="c t" style="float:left"><div class=x></div></div></div><br clear=all>
+        <div class=g><div class="c t"><h1>Longwordlongwordlongwordlongword</h1></div><div>b</div></div>
+        <div class=g><div class="c t" style="container-type:size;height:20px"><div class=x></div></div><div>b</div></div>
+        <div class=g><div class="t" style="container:foo / inline-size"><div class=x></div></div><div>b</div></div>
+        <div class=g><div class="t" style="container-type:inline-size;padding:0 7px"><div class=x></div></div><div>b</div></div>
+        <div class=f><div class="c t" style="position:relative;width:max-content"><div class=x></div></div></div>
+        """)
+    assert run(mut rt, "Array.from(document.querySelectorAll('.t'),e=>Math.round(e.getBoundingClientRect().width)).join(' ')") ==
+        "200 200 200 196 200 0 0 200 200 200 200 0"
+}

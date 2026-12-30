@@ -1,0 +1,61 @@
+namespace layout
+
+test "text box trims the outer leading without shortening the distance between lines" {
+    let d = dom.Document.new()
+    let h = d.create_element("section")
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(h,b)
+    let one = d.create_text("Ab")
+    let two = d.create_text("Ab")
+    let br = d.create_element("br")
+    let three = d.create_text("Ab")
+    d.append(a,one)
+    d.append(b,two)
+    d.append(b,br)
+    d.append(b,three)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("""
+    section { font:20px/36px sans-serif; text-box-edge:cap alphabetic }
+    div { text-box-trim:trim-both }
+    ""","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let cap = db.metrics(db.select(fonts.Query { families:["sans-serif"] },32),20.0).cap_height
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:600.0,h:400.0 } })
+    assert (rect(t,a.ix).h - cap).abs() <= 0.016
+    assert (rect(t,b.ix).h - cap - 36.0).abs() <= 0.016
+    let first = t.boxes[t.of_node[b.ix]].lines_from
+    assert (t.lines[first].baseline - cap).abs() <= 0.016
+    assert (t.lines[first+1].y + t.lines[first+1].baseline - cap - 36.0).abs() <= 0.016
+}
+
+test "text box shorthand trims only the requested edge and leaves untrimmed siblings alone" {
+    let d = dom.Document.new()
+    let h = d.create_element("section")
+    d.append(d.root,h)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("section{font:20px/38px sans-serif}","")])
+    let nodes:Vec<base.NodeId> = []
+    for value in ["none","trim-start","trim-end","trim-both","trim-both ex alphabetic"] {
+        let n = d.create_element("div")
+        d.set_attr(n,base.atom.STYLE,"text-box:$value")
+        d.append(h,n)
+        let text = d.create_text("Ab")
+        d.append(n,text)
+        nodes.push(n)
+    }
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let m = db.metrics(db.select(fonts.Query { families:["sans-serif"] },32),20.0)
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:600.0,h:400.0 } })
+    let start = rect(t,nodes[1].ix).h
+    let end = rect(t,nodes[2].ix).h
+    let both = rect(t,nodes[3].ix).h
+    assert rect(t,nodes[0].ix).h == 38.0
+    assert start < 38.0 && end < 38.0 && start + end == 38.0 + both
+    assert both == m.ascent + m.descent
+    assert (rect(t,nodes[4].ix).h - m.x_height).abs() <= 0.016
+}

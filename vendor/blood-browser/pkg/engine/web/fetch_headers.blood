@@ -1,0 +1,221 @@
+namespace web
+
+pub struct Headers {
+    pub list: Vec<net.Header> = []
+    pub guard: str = ""
+    pub names: Vec<net.Header> = []
+}
+
+priv fn http_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 33 || c > 126 || std.bytes.count_byte("()<>@,;:\\\"/[]?={}", c) > 0 { return false }
+    }
+    true
+}
+
+priv fn http_trim(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && s.byte(a) is 9 | 10 | 13 | 32 { a += 1 }
+    while b > a && s.byte(b-1) is 9 | 10 | 13 | 32 { b -= 1 }
+    base.own(s[a..b])
+}
+
+priv fn forbidden_header(n: str, v: str) -> bool {
+    if n.starts_with("sec-") || n.starts_with("proxy-") { return true }
+    if n is "x-http-method" | "x-http-method-override" | "x-method-override" {
+        for method in v.split(",") {
+            if std.text.ascii_lower_str(method.trim()) is "connect" | "trace" | "track" { return true }
+        }
+    }
+    n is "available-dictionary" | "dictionary-id" | "accept-charset" | "accept-encoding" | "access-control-request-headers" | "access-control-request-method" | "connection" | "content-length" | "cookie" | "cookie2" | "date" | "dnt" | "expect" | "host" | "keep-alive" | "origin" | "referer" | "set-cookie" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "via"
+}
+
+priv fn mime_essence(s: str) -> str { std.text.ascii_lower_str(base.own(s[..s.find(";") ?? s.len()])).trim() }
+
+priv fn no_cors_safe(n: str, v: str) -> bool {
+    if v.len() > 128 { return false }
+    if n is "accept-language" | "content-language" {
+        for i in 0..v.len() {
+            let b = std.text.ascii_lower(v.byte(i))
+            if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b is ' ' | '*' | ',' | '-' | '.' | ';' | '=') { return false }
+        }
+        return true
+    }
+    if n != "accept" && n != "content-type" { return false }
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b < 32 && b != 9 || b == 127 || std.bytes.count_byte("\"():<>?@[\\]{}", b) != 0 { return false }
+    }
+    n == "accept" || mime_essence(v) is "text/plain" | "application/x-www-form-urlencoded" | "multipart/form-data"
+}
+
+priv fn fetch_header(list: Vec<net.Header>, name: str) -> Option<str> {
+    let out: str = ""
+    let seen = false
+    for h in list {
+        if h.name != name { continue }
+        if seen { out.push(", ") }
+        out.push(h.value)
+        seen = true
+    }
+    if seen { .Some(move out) } else { .None }
+}
+
+/// Fetch's "extract a MIME type" on the combined Content-Type field.
+/// Ignore invalid entries and */*; the first charset of a run of like
+/// essences supplies a fallback for later entries in that run.
+priv fn fetch_mime(fields: Vec<net.Header>) -> Option<str> {
+    let .Some(raw) = fetch_header(fields,"content-type") else { return .None }
+    let previous = ""
+    let charset: Option<str> = .None
+    let selected = ""
+    let inherit = false
+    let start: u64 = 0
+    while start < raw.len() {
+        let end = start
+        let quoted = false
+        while end < raw.len() {
+            let b = raw.byte(end)
+            if b == ',' && !quoted { break }
+            if b == 34 { quoted = !quoted }
+            else if b == 92 && quoted && end + 1 < raw.len() { end += 1 }
+            end += 1
+        }
+        let value = base.own(raw[start..end])
+        start = end + 1
+        let .Some(mime) = net.normalized_mime(value) else { continue }
+        let essence = mime_essence(mime)
+        if essence == "*/*" { continue }
+        let label = mime_param(mime,"charset")
+        inherit = essence == previous && label.is_none()
+        if essence != previous {
+            previous = move essence
+            charset = move label
+        }
+        selected = mime.clone()
+    }
+    if selected.is_empty() { return .None }
+    if inherit && charset is .Some(label) {
+        selected.push(";charset=")
+        if net.mime_token(label) { selected.push(label) }
+        else {
+            selected.push("\"")
+            selected.push(label.replace("\\","\\\\").replace("\"","\\\""))
+            selected.push("\"")
+        }
+    }
+    .Some(move selected)
+}
+
+/// Store the sort-and-combine view directly. Set-Cookie is the one field
+/// whose multiple occurrences must remain distinct during iteration.
+priv fn header_change(mut list: Vec<net.Header>, guard: str, name: str, value: str, append: bool) {
+    if guard is "request" | "request-no-cors" && forbidden_header(name, value) { return }
+    if guard == "response" && name is "set-cookie" | "set-cookie2" { return }
+    let cookie = name == "set-cookie"
+    let combined = base.own(value)
+    if append && !cookie && fetch_header(list, name) is .Some(old) { combined = "$old, $value" }
+    if guard == "request-no-cors" && !no_cors_safe(name, combined) { return }
+    if !append || !cookie { list.retain { h => h.name != name } }
+    list.push(net.Header { name: base.own(name), value: move combined })
+    let i = list.len() - 1
+    while i > 0 && list[i-1].name > name { list.swap(i-1, i); i -= 1 }
+}
+
+priv fn header_validate(mut rt: js.Runtime, name: str, raw: str) -> (str, str) fails { js.Throw } {
+    if !http_token(name) { fail rt.type_error("Invalid name") }
+    let value = http_trim(raw)
+    if value.contains("\r") || value.contains("\n") || value.contains("\0") { fail rt.type_error("Invalid header value") }
+    (std.text.ascii_lower_str(name), move value)
+}
+
+priv fn header_put(mut rt: js.Runtime, h: Handle, name: str, raw: str, append: bool) fails { js.Throw } {
+    let pair = header_validate(mut rt, name, raw)?
+    let guard = rt.host.slots.headers.at[h.ix].guard.clone()
+    if guard == "immutable" { fail rt.type_error("Headers are immutable") }
+    let count = rt.host.slots.headers.at[h.ix].list.len()
+    header_change(mut rt.host.slots.headers.at[h.ix].list, guard, pair.0, pair.1, append)
+    if guard.starts_with("request") {
+        let added = rt.host.slots.headers.at[h.ix].list.len() > count
+        if added || guard == "request" && !forbidden_header(pair.0,pair.1) {
+            let item = net.Header {name:base.own(name),value:pair.1.clone()}
+            if !append {
+                for prev in rt.host.slots.headers.at[h.ix].names {
+                    if std.text.eq_ignore_ascii_case(prev.name,pair.0) { item.name = prev.name.clone(); break }
+                }
+                rt.host.slots.headers.at[h.ix].names.retain { v => !std.text.eq_ignore_ascii_case(v.name,pair.0) }
+            }
+            rt.host.slots.headers.at[h.ix].names.push(move item)
+        }
+    }
+}
+
+priv fn make_headers(mut rt: js.Runtime, init: Option<HeadersInit>, guard: str) -> Handle fails { js.Throw } {
+    let list: Vec<net.Header> = []
+    let names: Vec<net.Header> = []
+    if init is .Some(input) {
+        match input {
+            .BytesRecord(entries) => {
+                for e in entries {
+                    let p = header_validate(mut rt, e.0, e.1)?
+                    let count = list.len()
+                    header_change(mut list, guard, p.0, p.1, true)
+                    if guard.starts_with("request") && (list.len() > count || guard == "request" && !forbidden_header(p.0,p.1)) {
+                        names.push(net.Header {name:e.0.clone(),value:p.1.clone()})
+                    }
+                }
+            }
+            .BytesListList(entries) => {
+                for e in entries {
+                    if e.len() != 2 { fail rt.type_error("Invalid value") }
+                    let p = header_validate(mut rt, e[0], e[1])?
+                    let count = list.len()
+                    header_change(mut list, guard, p.0, p.1, true)
+                    if guard.starts_with("request") && (list.len() > count || guard == "request" && !forbidden_header(p.0,p.1)) {
+                        names.push(net.Header {name:e[0].clone(),value:p.1.clone()})
+                    }
+                }
+            }
+        }
+    }
+    add_headers(mut rt, Headers { list: move list, names:move names, guard: base.own(guard) })
+}
+
+pub fn Headers_new(mut rt: js.Runtime, init: Option<HeadersInit>) -> Handle fails { js.Throw } {
+    make_headers(mut rt, init, "")?
+}
+pub fn Headers_append(mut rt: js.Runtime, this: Handle, name: str, value: str) fails { js.Throw } {
+    header_put(mut rt, this, name, value, true)?
+}
+pub fn Headers_set(mut rt: js.Runtime, this: Handle, name: str, value: str) fails { js.Throw } {
+    header_put(mut rt, this, name, value, false)?
+}
+pub fn Headers_delete(mut rt: js.Runtime, this: Handle, name: str) fails { js.Throw } {
+    if !http_token(name) { fail rt.type_error("Invalid name") }
+    let n = std.text.ascii_lower_str(name)
+    let guard = rt.host.slots.headers.at[this.ix].guard.clone()
+    if guard == "immutable" { fail rt.type_error("Headers are immutable") }
+    rt.host.slots.headers.at[this.ix].list.retain { h => h.name != n }
+    rt.host.slots.headers.at[this.ix].names.retain { key => !std.text.eq_ignore_ascii_case(key.name,n) }
+}
+pub fn Headers_get(mut rt: js.Runtime, this: Handle, name: str) -> Option<str> fails { js.Throw } {
+    if !http_token(name) { fail rt.type_error("Invalid name") }
+    fetch_header(rt.host.slots.headers.at[this.ix].list, std.text.ascii_lower_str(name))
+}
+pub fn Headers_has(mut rt: js.Runtime, this: Handle, name: str) -> bool fails { js.Throw } {
+    Headers_get(mut rt, this, name)?.is_some()
+}
+pub fn Headers_get_set_cookie(rt: js.Runtime, this: Handle) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in rt.host.slots.headers.at[this.ix].list {
+        if h.name == "set-cookie" { out.push(h.value.clone()) }
+    }
+    out
+}
+pub fn Headers_pair_at(rt: js.Runtime, this: Handle, i: u32) -> Option<(str, str)> {
+    let .Some(h) = rt.host.slots.headers.at[this.ix].list.get_view(i.to_u64()) else { return .None }
+    .Some((h.name.clone(), h.value.clone()))
+}

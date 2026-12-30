@@ -1,0 +1,318 @@
+namespace css
+
+/// Substitution walks tokens (never string literals), with both a recursion bound and a
+/// cumulative byte budget. An invalid custom property stays invalid even when the cycle
+/// contains a fallback.
+priv struct Expansion {
+    saw_attr: bool = false
+    taint_count:u64 = 0
+    taint_spans:Vec<(u64,u64)> = []
+    stack: Vec<str> = []
+    cycles: Set<str>
+    left: u64 = 1048576
+}
+// Only these function names trigger substitution. Escapes can
+// spell any of them, so leave those strings to the tokenizer.
+priv fn may_expand(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] == 92 { return true }
+        if b[i] == '(' && i >= 3 {
+            if eq_lower(b[i-3..i], "var") || eq_lower(b[i-3..i], "env") { return true }
+            if i >= 4 && eq_lower(b[i-4..i], "attr") { return true }
+            if i >= 13 && (eq_lower(b[i-13..i],"sibling-count") || eq_lower(b[i-13..i],"sibling-index")) { return true }
+        }
+    }
+    false
+}
+
+/// Each link points to an earlier resolved style. Walk, don't recurse:
+/// deep trees can set a different variable on every element.
+priv fn inherited_var(st: Styles, source: u32, name: str) -> Option<view str> {
+    let i = source
+    while i != NO_STYLE {
+        if st.resolved[i].vars.get_view(name) is .Some(entry) {
+            if entry is .Some(v) { return .Some(v) }
+            return .None
+        }
+        i = st.resolved[i].var_parent
+    }
+    .None
+}
+
+/// A local definition (including an invalid value) masks both the
+/// inherited spelling and its attr() provenance.
+priv fn inherited_taint(st: Styles, source: u32, name: str) -> bool {
+    let i = source
+    while i != NO_STYLE {
+        if st.resolved[i].vars.contains(name) { return st.resolved[i].tainted.contains(name) }
+        i = st.resolved[i].var_parent
+    }
+    false
+}
+
+priv fn lookup_var(st: Styles, source: u32, vars: Map<str, Option<str>>, name: str) -> Option<view str> {
+    if vars.get_view(name) is .Some(entry) {
+        if entry is .Some(v) { return .Some(v) }
+        return .None
+    }
+    inherited_var(st, source, name)
+}
+
+/// Keep only the pre-conversion spellings of values changed by typed
+/// registration, rather than a second copy of all inherited variables.
+priv struct Bindings {
+    st:view Styles
+    source:u32
+    base:view Map<str,Option<str>>
+    raw:Option<view Map<str,str>> = .None
+}
+
+priv fn binding(vars:Bindings, name:str) -> Option<view str> from { vars } {
+    if vars.raw is .Some(overrides) {
+        if overrides.get_view(name) is .Some(v) { return .Some(v) }
+    }
+    lookup_var(vars.st,vars.source,vars.base,name)
+}
+
+priv fn replace_vars(d: dom.Document, n: base.NodeId, text: str, vars: Bindings, tainted:Set<str>, mut ex: Expansion, depth: u32) -> Option<str> {
+    if depth > 32 || text.len() >= ex.left { return .None }
+    ex.left -= text.len() + 1
+    // Charge the expansion budget above even on this fast path.
+    if !may_expand(text) { return .Some(base.own(text)) }
+    let s = tokenize(text)
+    let end = end_of(s)
+    let out = ""
+    let i: u32 = 0
+    let offset: u32 = 0
+    while i < end {
+        if !(s.toks[i].kind is .Func) || !(tok_kw(s, i) is kw.VAR | kw.ENV | kw.ATTR | kw.SIBLING_INDEX | kw.SIBLING_COUNT) { i += 1; continue }
+        let k = tok_kw(s, i)
+        let z = skip_one(s, i, end)
+        let stop = inner_end(s, z)
+        let a = i + 1
+        skip_ws(s, mut a, stop)
+        if k is kw.SIBLING_INDEX | kw.SIBLING_COUNT {
+            if a != stop { return .None }
+            let count: u64 = 1
+            for pass in 0..2 {
+                if pass == 1 && k == kw.SIBLING_INDEX { break }
+                let j = n
+                loop {
+                    j = if pass == 0 { d.at(j).prev } else { d.at(j).next }
+                    if j.is_none() { break }
+                    if d.at(j).kind is .Element { count += 1 }
+                }
+            }
+            append_piece(mut out,text[offset..s.toks[i].ufrom_start()])
+            out.push("calc($count)")
+            offset = tok_end(s, z - 1)
+            i = z
+            continue
+        }
+        if a >= stop || (k == kw.ENV && !(s.toks[a].kind is .Ident)) { return .None }
+        let count = ex.taint_count
+        let name = tok_text(s, a)
+        let comma = a
+        while comma < stop && !(s.toks[comma].kind is .Comma) { comma = skip_one(s, comma, stop) }
+        let kind = span_text(s, a + 1, comma)
+        let value: Option<str> = .None
+        if k == kw.VAR {
+            // The parser refuses these in a sheet; an attribute's text can still bring one.
+            if !(s.toks[a].kind is .Ident) || kind != "" || !name.starts_with("--") || name.len() == 2 { return .None }
+            if ex.stack.contains(name) {
+                let cycle = false
+                for item in ex.stack {
+                    if item == name { cycle = true }
+                    if cycle { ex.cycles.insert(item.clone()) }
+                }
+            } else if binding(vars,name) is .Some(raw) && !ex.cycles.contains(name) {
+                if tainted.contains(name) || (!vars.base.contains(name) && inherited_taint(vars.st,vars.source,name)) { ex.taint_count += 1 }
+                ex.stack.push(name.clone())
+                value = replace_vars(d, n, raw, vars, tainted, mut ex, depth + 1)
+                let size = ex.stack.len()
+                ex.stack.truncate(size - 1)
+                if ex.cycles.contains(name) { value = .None }
+            }
+        } else if k == kw.ATTR {
+            ex.saw_attr = true
+            ex.taint_count += 1
+            let spec = replace_vars(d,n,span_text(s,a,comma),vars,tainted,mut ex,depth+1) ?? ""
+            let arg = tokenize(spec.trim())
+            let end = end_of(arg)
+            if end != 0 && arg.toks[0].kind is .Ident {
+                name = tok_text(arg,0)
+                if d.at(n).ns is .Html { name = to_lower(name) }
+                let mark = "@$name"
+                if ex.stack.contains(mark) { return .None }
+                ex.stack.push(mark)
+                value = attr_value(d,n,name,arg,vars,tainted,mut ex,depth+1,comma == stop)
+                let size = ex.stack.len()
+                ex.stack.truncate(size-1)
+            }
+        } else if name.starts_with("safe-area-inset-") || name.starts_with("safe-area-max-inset-") || name.starts_with("keyboard-inset-") {
+            value = .Some("0px")
+        }
+        if value.is_none() && comma < stop {
+            let from = comma + 1
+            skip_ws(s,mut from,stop)
+            let to = end_trim(s,from,stop)
+            if k == kw.ATTR && from < to && s.toks[from].kind is .LBrace && s.toks[to-1].kind is .RBrace {
+                from += 1
+                to -= 1
+            }
+            let fallback = span_text(s, from, to)
+            value = replace_vars(d, n, fallback, vars, tainted, mut ex, depth + 1)
+        }
+        let piece = value?
+        if piece.len() >= ex.left { return .None }
+        ex.left -= piece.len()
+        append_piece(mut out,text[offset..s.toks[i].ufrom_start()])
+        append_piece(mut out,piece)
+        if depth == 0 && count != ex.taint_count { ex.taint_spans.push((out.len()-piece.len(),out.len())) }
+        offset = tok_end(s, z - 1)
+        i = z
+    }
+    append_piece(mut out,text[offset..])
+    .Some(move out)
+}
+priv fn substitute(d: dom.Document, n: base.NodeId, text: str, vars: Bindings, mut saw_attr: bool) -> Option<str> {
+    let ex = Expansion { cycles: Set.new() }
+    let out = replace_vars(d, n, text, vars, Set.new(), mut ex, 0)
+    if ex.saw_attr { saw_attr = true }
+    out
+}
+/// Answers whether what came out of a `var()` is a keyword like `inherit`, which is then what the property says.
+priv fn resolve_vars(d: dom.Document, n: base.NodeId, st:Styles, source:u32, mut vars: Map<str,Option<str>>, mut tainted:Set<str>, mut saw_attr: bool) -> bool {
+    if vars.is_empty() { return false }
+    // Resolve against the original map. Most inherited values are already
+    // literal; don't clone all keys and values into a second map for them.
+    let updates: Vec<(u64, Option<str>)> = []
+    let values = vars.values_view()
+    let keys = vars.keys_view()
+    for i in 0..keys.len() {
+        let .Some(text) = values[i] else { continue }
+        if text.len() < 1048576 && !may_expand(text) { continue }
+        let name = keys[i]
+        let ex = Expansion { cycles: Set.new(), stack: [name.clone()] }
+        let result = replace_vars(d, n, text, Bindings { st,source,base:vars }, tainted, mut ex, 0)
+        if ex.taint_count != 0 { tainted.insert(name.clone()) }
+        if ex.saw_attr { saw_attr = true }
+        if ex.cycles.contains(name) { result = .None }
+        updates.push((i, move result))
+    }
+    let keyword = false
+    let dest = vars.values_view_mut()
+    for pair in move updates {
+        if pair.1 is .Some(v) && global_word(v) { keyword = true }
+        dest[pair.0] = move pair.1
+    }
+    keyword
+}
+
+priv fn global_word(v: str) -> bool {
+    if v.len() < 5 || v.len() > 40 { return false }
+    let t = std.text.trim_view(v)
+    eq_lower(t,"inherit") || eq_lower(t,"initial") || eq_lower(t,"unset") || eq_lower(t,"revert") || eq_lower(t,"revert-layer")
+}
+priv fn dynamic_fields(d: dom.Document, n: base.NodeId, decl: Declaration, vars: Bindings, tainted:Set<str>, mut saw_attr: bool) -> Vec<Field> {
+    let ex = Expansion { cycles:Set.new() }
+    let expanded = replace_vars(d,n,decl.value,vars,tainted,mut ex,0)
+    if ex.saw_attr { saw_attr = true }
+    if move expanded is .Some(v) {
+        let s = tokenize(v)
+        if ex.taint_spans.is_empty() || !tainted_url(s,ex.taint_spans) {
+            let a: u32 = 0
+            skip_ws(s, mut a, end_of(s))
+            let fields = expand(s, decl.id, a, end_trim(s, a, end_of(s)))
+            if move fields is .Some(items) { return move items }
+        }
+    }
+    // Invalid at computed-value time wins the cascade, but computes as unset.
+    let unset = tokenize("unset")
+    expand(unset, decl.id, 0, 1) ?? []
+}
+/// Whether the arguments before the comma of the `var()` or `env()` at `i` are a name, and for `env()` maybe whole numbers from 0.
+/// Browsers drop a declaration that says anything else, so `--gutter: var(10px, 80px)` leaves the earlier gutter alone.
+priv fn reference_ok(s: Src, i: u32, end: u32, k: u16) -> bool {
+    let stop = inner_end(s, skip_one(s, i, end))
+    let a = i + 1
+    skip_ws(s, mut a, stop)
+    if a >= stop || !(s.toks[a].kind is .Ident) { return false }
+    if k == kw.VAR {
+        let name = tok_text(s, a)
+        if !name.starts_with("--") || name.len() == 2 { return false }
+    }
+    a += 1
+    while a < stop && !(s.toks[a].kind is .Comma) {
+        let t = s.toks[a]
+        if !(t.kind is .Ws) && !(k == kw.ENV && t.kind is .Num && t.int && t.num >= 0.0) { return false }
+        a += 1
+    }
+    true
+}
+
+/// Reject bad custom values before the cascade. An unused fallback is still
+/// part of the var() grammar, but nested blocks may contain their own ';'.
+priv fn declaration_tokens(s: Src, start: u32, z: u32, depth: u32, restricted: bool) -> bool {
+    if depth > MAX_DEPTH { return false }
+    let i = start
+    while i < z {
+        let t = s.toks[i]
+        if t.kind is .RPar | .RBrace | .RBrk | .BadStr | .BadUrl { return false }
+        if restricted && (t.kind is .Semi || is_delim(s,i,'!')) { return false }
+        if t.kind is .Func | .LPar | .LBrace | .LBrk {
+            let close = skip_one(s,i,z)
+            let end = close
+            let last = s.toks[close-1].kind
+            if (t.kind is .LBrace && last is .RBrace) || (t.kind is .LBrk && last is .RBrk) ||
+                (t.kind is .Func | .LPar && last is .RPar) { end -= 1 }
+            let j = i + 1
+            let variable = t.kind is .Func && tok_kw(s,i) == kw.VAR
+            if t.kind is .Func && tok_kw(s,i) == kw.ATTR {
+                let b = j
+                while b < end && !(s.toks[b].kind is .Comma) { b = skip_one(s,b,end) }
+                if b < end {
+                    b += 1
+                    skip_ws(s,mut b,end)
+                    if b < end && s.toks[b].kind is .LBrace && skip_one(s,b,end) != end_trim(s,b,end) { return false }
+                }
+            }
+            if !declaration_tokens(s,j,end,depth+1,variable) { return false }
+            i = close
+        } else { i += 1 }
+    }
+    true
+}
+
+/// Substitution operates on token lists. Retokenizing adjacent pieces must
+/// not turn two identifiers into one, or a number and a unit into a dimension.
+priv fn append_piece(mut out: str, piece: str) {
+    if !out.is_empty() && !piece.is_empty() {
+        let before = out.byte(out.len()-1)
+        let after = piece.byte(0)
+        if (is_name(before) || before == '#' || before == '.') && (is_name(after) || after == '%' || after == '(' || after == '.') { out.push("/**/") }
+    }
+    out.push(piece)
+}
+
+/// EOF implicitly closes component values. Preserve those closing tokens
+/// when CSSOM puts a raw value back before a semicolon or another rule.
+priv fn close_components(s:Src, a:u32, z:u32, mut value:str) {
+    let closers:Vec<u8> = []
+    for i in a..z {
+        match s.toks[i].kind {
+            .Func | .LPar => closers.push(')')
+            .LBrk => closers.push(']')
+            .LBrace => closers.push('}')
+            .RPar | .RBrk | .RBrace => {
+                if !closers.is_empty() && closers[closers.len()-1] == s.toks[i].ch { closers.truncate(closers.len()-1) }
+            }
+            _ => {}
+        }
+    }
+    let i = closers.len()
+    while i != 0 {
+        i -= 1
+        value.push(if closers[i] == ')' { ")" } else if closers[i] == ']' { "]" } else { "}" })
+    }
+}

@@ -1,0 +1,39 @@
+namespace raster.probe
+
+/// Time only drawing (or coverage generation), not allocation of the target or output.
+priv fn report(label: str, pixels: u64, reps: u64, start: u64, check: u64) needs { std.sys.Host } {
+    let elapsed = std.sys.Clock.now() - start
+    let speed = pixels.to_f64() * reps.to_f64() * 1000.0 / elapsed.to_f64()
+    std.sys.Stdio.eprintln("$label: $speed MP/s; ${elapsed / reps} ns/op; check $check")
+}
+
+priv fn bench() needs { std.sys.Host } {
+    let c = raster.Canvas.new(1920, 1080)
+    let r = base.Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }
+    let p = raster.Path.new()
+    p.ellipse(960.0, 540.0, 960.0, 540.0)
+    let half = base.Color { r: 255, g: 100, b: 42, a: 128 }
+    let glyph = raster.parse_svg_path("M1 0L5 -12H7L11 0H9L8 -3H4L3 0ZM4.5 -5H7.5L6 -10Z")
+    let m = raster.mask(glyph, base.IDENTITY)
+    let count = m.w.to_u64() * m.h.to_u64()
+    c.fill_rect(r, base.WHITE)
+    let t = std.sys.Clock.now()
+    for i in 0..300 { c.fill_rect(r, base.Color { r: i.to_u8(), ..base.BLACK }) }
+    report("opaque rectangle", 2073600, 300, t, c.pixels().px[0].to_u64())
+    t = std.sys.Clock.now()
+    for _ in 0..150 { c.fill_rect(r, half) }
+    report("alpha rectangle", 2073600, 150, t, c.pixels().px[1].to_u64())
+    t = std.sys.Clock.now()
+    for _ in 0..100 { c.fill(p, .NonZero, .Solid(half), .SrcOver) }
+    report("ellipse", 1628602, 100, t, c.pixels().px[3842].to_u64())
+    let check: u64 = 0
+    t = std.sys.Clock.now()
+    for i in 0..50000 {
+        let q = raster.mask(glyph, base.Affine { e: (i % 4).to_f32() * 0.25, ..base.IDENTITY })
+        check += q.a[4].to_u64()
+    }
+    report("make A mask", count, 50000, t, check)
+    t = std.sys.Clock.now()
+    for i in 0..200000 { c.draw_mask(m, (i % 150).to_i32() * 12, 16 + (i / 150 % 60).to_i32() * 16, base.BLACK) }
+    report("draw A mask", count, 200000, t, c.pixels().px[0].to_u64())
+}

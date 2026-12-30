@@ -1,0 +1,23 @@
+namespace web
+
+/// The expected sizes are Chrome's.
+test "a box with a preferred ratio grows with its content, whatever its display, unless min-height says otherwise" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <style>.t{width:300px;aspect-ratio:3/1}.c{height:160px}</style>
+        <div class=t><div class=c></div></div>
+        <div class=t style="display:flex"><div class=c></div></div>
+        <div class=t style="display:grid"><div class=c></div></div>
+        <div class=t style="display:flex;flex-direction:column"><div class=c></div></div>
+        <div class=t style="display:flex;max-height:120px"><div class=c></div></div>
+        <div class=t style="display:flex;overflow:hidden"><div class=c></div></div>
+        <div class=t style="display:flex;min-height:0"><div class=c></div></div>
+        <div class=t style="min-height:0"><div class=c></div></div>
+        <div class=t style="display:grid;min-height:0"><div class=c></div></div>
+        <div class=t style="display:flex"><div style="height:50%"></div></div>
+        <div class=t style="display:flex;flex-direction:column"><div style="flex:1"></div><div style="height:20px"></div></div>
+        """)
+    assert run(mut rt, "Array.from(document.querySelectorAll('.t'),e=>e.getBoundingClientRect().height+'/'+e.firstElementChild.getBoundingClientRect().height).join(' ')") ==
+        "160/160 160/160 160/160 160/160 120/160 100/160 100/160 100/160 100/160 100/50 100/80"
+}

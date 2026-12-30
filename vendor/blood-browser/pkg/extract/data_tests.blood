@@ -1,0 +1,267 @@
+namespace extract
+
+priv fn page(s: str) -> dom.Document {
+    let d = html.parse(s, html.Options { charset: "utf-8" })
+    d.url = "https://example.org/a/"
+    d
+}
+
+test "selector fields are scoped to each match, with captures and replacements" {
+    let d = page("<ul><li data-id='1'><a href='/b'>Buy</a> USD 23</li><li data-id='2'>USD 40</li></ul>")
+    let spec = "{\"rows\":{\"selector\":\"ul > li\",\"all\":true,\"fields\":{\"id\":{\"attr\":\"data-id\",\"type\":\"number\"},\"label\":\"a\",\"url\":{\"selector\":\"a\",\"attr\":\"href\",\"absolute\":true},\"price\":{\"type\":\"number\",\"regex\":\"USD ([0-9]+)\",\"group\":1}}},\"prices\":{\"selector\":\"li\",\"list\":true,\"regex\":\"[^0-9]+\",\"replace\":\"\"},\"missing\":\"#x\"}"
+    assert select(d, spec) == "{\"rows\":[{\"id\":1,\"label\":\"Buy\",\"url\":\"https://example.org/b\",\"price\":23},{\"id\":2,\"label\":null,\"url\":null,\"price\":40}],\"prices\":[\"23\",\"40\"],\"missing\":null}"
+}
+
+test "text fields keep their own visibility and styles across nested rows" {
+    let d = page(r#"<article><b class=up>one</b><i>2</i></article>
+        <article class=sr-only><b>skip</b><i>3</i></article>
+        <article><b>four<span hidden>skip</span></b><i class=gone>5</i></article>"#)
+    let spec = r#"{"rows":{"selector":"article","all":true,"fields":{"name":"b","amount":{"selector":"i","type":"number"}}}}"#
+    let st = styled(mut d, ".up{text-transform:uppercase}.gone{display:none}")
+    assert select_styled(d, .Some(st), spec) == r#"{"rows":[{"name":"ONE","amount":2},{"name":"","amount":null},{"name":"four","amount":null}]}"#
+    assert select(d, spec) == r#"{"rows":[{"name":"one","amount":2},{"name":"","amount":null},{"name":"four","amount":5}]}"#
+}
+
+test "repeated field patterns keep captures and replacements local to each value" {
+    let d = page("<p>abc 12</p><p>missing</p><p>xyz 34</p>")
+    let spec = r#"{"n":{"selector":"p","all":true,"regex":"([a-z]+) ([0-9]+)","group":2,"type":"number"},"flip":{"selector":"p","all":true,"regex":"([a-z]+) ([0-9]+)","replace":"$2 $1"},"bad":{"selector":"p","all":true,"regex":"["},"last":{"selector":"p","regex":"[a-z]+"}}"#
+    assert select(d, spec) == r#"{"n":[12,null,34],"flip":["12 abc","missing","34 xyz"],"bad":[null,null,null],"last":"abc"}"#
+}
+
+test "HTML, markdown, missing attributes and invalid specs" {
+    let d = page("<p><em>X</em></p>")
+    assert select(d, "{\"inner\":{\"selector\":\"p\",\"type\":\"html\"},\"md\":{\"selector\":\"p\",\"type\":\"markdown\"},\"missing\":{\"selector\":\"p\",\"attr\":\"title\"},\"bad\":\"[\"}") == "{\"inner\":\"<em>X</em>\",\"md\":\"*X*\\n\",\"missing\":null,\"bad\":null}"
+    assert select(d, "{") == "null"
+}
+
+test "absolute extraction distinguishes an empty URL from a missing attribute" {
+    let d = page("<a href=''>Again</a><a>Missing</a><a href='javascript:void(0)'>Inert</a>")
+    d.url = "https://shop.test/menu?q#top"
+    let spec = r#"{"urls":{"selector":"a","attr":"href","absolute":true,"all":true}}"#
+    assert select(d, spec) == r#"{"urls":["https://shop.test/menu?q",null,""]}"#
+    assert select(d, r#"{"raw":{"selector":"a","attr":"href"}}"#) == r#"{"raw":""}"#
+}
+
+test "nested absolute fields use the current document base on each selection" {
+    let d = page("<base href='../menu/'><li><a href='soup'>Soup</a><li><a href='#pie'>Pie</a>")
+    let spec = r#"{"rows":{"selector":"li","all":true,"fields":{"url":{"selector":"a","attr":"href","absolute":true},"raw":{"selector":"a","attr":"href"}}}}"#
+    assert select(d, spec) == r##"{"rows":[{"url":"https://example.org/menu/soup","raw":"soup"},{"url":"https://example.org/menu/#pie","raw":"#pie"}]}"##
+    d.base_url = "https://other.test/today/"
+    assert select(d, spec) == r##"{"rows":[{"url":"https://other.test/today/soup","raw":"soup"},{"url":"https://other.test/today/#pie","raw":"#pie"}]}"##
+}
+
+test "title selector extracts document title text even inside head" {
+    let d = page("<html><head><title>  Test   Title  </title></head><body><h1>Heading</h1><p>Paragraph</p></body></html>")
+    assert select(d, "{\"title\":\"title\",\"head_title\":\"head title\",\"h1\":\"h1\",\"p\":\"p\"}") == "{\"title\":\"Test Title\",\"head_title\":\"Test Title\",\"h1\":\"Heading\",\"p\":\"Paragraph\"}"
+}
+
+test "attribute fields fold ASCII case for HTML elements in HTML documents only" {
+    let d = page("<a HREF='/soup'>Soup</a><svg viewBox='0 0 10 10'></svg>")
+    let spec = r#"{"url":{"selector":"a[HREF]","attr":"HREF","absolute":true},"box":{"selector":"svg","attr":"viewBox"},"missing":{"selector":"svg","attr":"viewbox"}}"#
+    assert select(d, spec) == r#"{"url":"https://example.org/soup","box":"0 0 10 10","missing":null}"#
+    d.content_type = "application/xhtml+xml"
+    assert select(d, r#"{"url":{"selector":"a","attr":"HREF"}}"#) == r#"{"url":null}"#
+}
+
+test "number fields preserve unsigned integers through the full 64-bit range" {
+    let d = page("<i>9223372036854775807</i><i>9223372036854775808</i><i>9223372036854775809</i><i> 18446744073709551615 </i><i>-12</i><i>2.75</i><i>n/a</i>")
+    let spec = r#"{"ids":{"selector":"i","all":true,"type":"number"}}"#
+    assert select(d, spec) == r#"{"ids":[9223372036854775807,9223372036854775808,9223372036854775809,18446744073709551615,-12,2.75,null]}"#
+}
+
+test "data grids, spans and CSV quoting" {
+    let d = page("<table><tr><th>A<th>B<tr><td rowspan=2>one<td>a,b<tr><td>&quot;ok&quot;</table>")
+    assert tables(d, .None, .Json) == "[[[\"A\",\"B\"],[\"one\",\"a,b\"],[\"one\",\"\\\"ok\\\"\"]]]"
+    assert tables(d, .None, .Csv) == "A,B\r\none,\"a,b\"\r\none,\"\"\"ok\"\"\"\r\n"
+}
+
+test "microdata properties follow tree order across itemref and descendants" {
+    let d = page("<p id=a itemprop=recipeIngredient>salt</p><article itemscope itemref='b a c'><p id=c itemprop=recipeIngredient>peas</p></article><p id=b itemprop=recipeIngredient>water</p>")
+    let m = std.json.Value.parse(metadata(d))?
+    let props = m.get("microdata")?.at(0)?.get("properties")?
+    assert props.get("recipeIngredient")?.encode() == r#"["salt","peas","water"]"#
+
+    // Moving an existing node changes tree order without changing its ID.
+    let body = d.at(d.at(d.root).last).last
+    let first = d.at(body).first
+    d.append(body, first)
+    let moved = std.json.Value.parse(metadata(d))?
+    let after = moved.get("microdata")?.at(0)?.get("properties")?
+    assert after.get("recipeIngredient")?.encode() == r#"["peas","water","salt"]"#
+}
+
+test "microdata preserves foreign itemref behavior with HTML references" {
+    // Only the foreign nested item has itemref. Its two HTML references are
+    // deliberately reverse tree order, so this exercises the order index that
+    // `micro` reads after the HTML-only metadata scan.
+    let d = page("<p id=first itemprop=ingredient>first</p><article itemscope><svg><g itemprop=ingredient itemscope itemref='last first'><title>foreign</title></g></svg><p itemprop=ingredient>middle</p></article><p id=last itemprop=ingredient>last</p>")
+    let m = std.json.Value.parse(metadata(d))?
+    let props = m.get("microdata")?.at(0)?.get("properties")?
+    assert props.get("ingredient")?.encode() == r#"[{"types":[],"id":"","properties":{"ingredient":["first","last"]}},"middle"]"#
+}
+
+test "microdata itemref orders local multiple properties with references" {
+    let d = page("<p id=ref itemprop='a b'>first</p><article itemscope itemref=ref><p itemprop='a b'>second</p></article>")
+    let m = std.json.Value.parse(metadata(d))?
+    let props = m.get("microdata")?.at(0)?.get("properties")?
+    assert props.get("a")?.encode() == r#"["first","second"]"#
+    assert props.get("b")?.encode() == r#"["first","second"]"#
+}
+
+test "metadata, alternate links, JSON-LD and nested microdata" {
+    let d = page("<html lang=fr><title> Hello   there </title><link rel=canonical href=../b><meta property=og:description content=Hi><link rel=alternate type=application/rss+xml href=feed><script type=application/ld+json>{\"ok\":true}</script><article itemscope itemtype=Post itemref=date><a itemprop=url href=x>X</a><div itemscope itemprop=author><b itemprop=name>Sam</b></div></article><time id=date itemprop=datePublished datetime=2026></time>")
+    let m = std.json.Value.parse(metadata(d))?
+    assert option(m, "title") == "Hello there" && option(m, "description") == "Hi"
+    assert option(m, "language") == "fr" && option(m, "canonical") == "https://example.org/b"
+    assert m.get("feeds")?.len() == 1
+    assert m.get("json_ld")?.at(0)?.get("ok")?.as_bool() == .Some(true)
+    let p = m.get("microdata")?.at(0)?.get("properties")?
+    assert p.get("url")?.at(0)?.as_str() == .Some("https://example.org/a/x")
+    assert p.get("datePublished")?.at(0)?.as_str() == .Some("2026")
+    assert p.get("author")?.at(0)?.get("properties")?.get("name")?.at(0)?.as_str() == .Some("Sam")
+}
+
+test "microdata resolves present empty URL attributes but not missing ones" {
+    let d = page(r#"<base href="/menu?q#top"><article itemscope itemtype="https://schema.org/Recipe" itemid="">
+        <a itemprop=url href="">Here</a><a itemprop=url>Missing</a><a itemprop=url href="javascript:void(0)">Inert</a>
+        <img itemprop=image src=" "><img itemprop=image>
+        <object itemprop=video data=""></object><object itemprop=video></object>
+        </article><article itemscope></article>"#)
+    let m = std.json.Value.parse(metadata(d))?
+    let items = m.get("microdata")?
+    assert option(items.at(0)?, "id") == "https://example.org/menu?q"
+    assert option(items.at(1)?, "id") == ""
+    let props = items.at(0)?.get("properties")?
+    assert props.get("url")?.encode() == r#"["https://example.org/menu?q","",""]"#
+    for k in ["image", "video"] { assert props.get(k)?.encode() == r#"["https://example.org/menu?q",""]"# }
+    assert option(m, "canonical") == ""
+}
+
+test "JSON-LD script types match the MIME essence, not a substring" {
+    let d = page(r#"<script type=' application/LD+JSON ; charset=utf-8'>{"name":"Soup"}</script>
+        <script type='application/ld+json-extra'>{"name":"Suffix"}</script>
+        <script type='text/plain; note=application/ld+json'>{"name":"Parameter"}</script>
+        <script type='application/ld +json'>{"name":"Space"}</script>"#)
+    let m = std.json.Value.parse(metadata(d))?
+    assert m.get("json_ld")?.encode() == r#"[{"name":"Soup"}]"#
+}
+
+test "selective reading values prose over link lists, but not a tiny teaser over the page" {
+    let d = page("<main><a href='/'>Index of the available editions and all their supplements</a>:</main><section class=story>Few things are more useful in a workshop than good lighting and a solid table.</section><footer>End</footer>")
+    let o = Options { main_only: true }
+    assert text(d, .None, o) == "Few things are more useful in a workshop than good lighting and a solid table."
+    let short = page("<article>Teaser</article><p>The actual post goes here, outside any article or main wrapper.</p>")
+    assert text(short, .None, o).contains("actual post")
+}
+
+test "links compare numeric ports before deciding origin and duplicates" {
+    let d = page("<a href='https://example.org:0443/tea'>First</a><a href='/tea'>Second</a>")
+    let ls = links(d, .None, Options {})
+    assert ls.len() == 1 && ls[0].internal && ls[0].text == "First"
+    assert ls[0].url == "https://example.org/tea"
+    assert absolute("http://[::1]:00080/a", "") == "http://[::1]/a"
+    assert absolute("https://User:007@host:008080/", "") == "https://User:007@host:8080/"
+    assert absolute("https://[::1]:008080/", "") == "https://[::1]:8080/"
+    assert absolute("https://münchen.test:008080/", "") == "https://xn--mnchen-3ya.test:8080/"
+    assert absolute("https://host:000/", "") == "https://host:0/"
+}
+
+test "links distinguish a cross-origin base, deduplicate resolved URLs and skip inert schemes" {
+    let d = page("<base href='https://cdn.org/'><a href='about' rel='nofollow'>About</a><a href='/about'>duplicate</a><a href='https://example.org/'><img alt=Home></a><a href='java&#9;script:void(0)'>inert</a>")
+    let ls = links(d, .None, Options {})
+    assert ls.len() == 2
+    assert !ls[0].internal && ls[0].url == "https://cdn.org/about" && ls[0].rel == "nofollow"
+    assert ls[1].internal && ls[1].text == "Home"
+}
+
+test "alternate feed links match the media type and preserve the declared spelling" {
+    let d = page(r#"<link rel=alternate type="Application/RSS+XML" href=rss>
+        <link rel=alternate type=" application/atom+xml ; charset=UTF-8" href=atom>
+        <link rel=alternate type="application/feed+json;version=1" href=json>
+        <link rel=alternate type="application/rss+xml-extra" href=suffix>
+        <link rel=alternate type="text/plain; note=application/atom+xml" href=parameter>"#)
+    let m = std.json.Value.parse(metadata(d))?
+    let feeds = m.get("feeds")?
+    assert feeds.len() == 3
+    assert option(feeds.at(0)?, "mime") == "Application/RSS+XML"
+    assert option(feeds.at(1)?, "mime") == " application/atom+xml ; charset=UTF-8"
+    assert option(feeds.at(2)?, "url") == "https://example.org/a/json"
+    let other = m.get("alternates")?
+    assert other.len() == 2
+    assert option(other.at(0)?, "url") == "https://example.org/a/suffix"
+    assert option(other.at(1)?, "url") == "https://example.org/a/parameter"
+}
+
+test "repeated Open Graph, social fallback and alternate links" {
+    let d = page("<meta property=og:image content=a><meta property=og:image content=b><meta name=twitter:title content=Fallback><meta name=robots content=noindex><link rel=icon href=/i><link rel=alternate hreflang=fr href=fr><script type=application/ld+json>oops</script>")
+    let m = std.json.Value.parse(metadata(d))?
+    assert option(m, "title") == "Fallback" && option(m, "robots") == "noindex"
+    assert m.get("open_graph")?.get("image")?.encode() == r#"["a","b"]"#
+    assert m.get("json_ld")?.len() == 0
+    assert option(m.get("icons")?.at(0)?, "url") == "https://example.org/i"
+    assert option(m.get("alternates")?.at(0)?, "lang") == "fr"
+}
+
+test "rowspan ends when an appended row changes parent" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    d.append(d.root, table)
+    let head = d.create_element("thead")
+    d.append(table, head)
+    let first = d.create_element("tr")
+    d.append(head, first)
+    let a = d.create_element("th")
+    d.set_attr(a, base.atom.ROWSPAN, "2")
+    d.append(first, a)
+    d.append(a, d.create_text("A"))
+    let b = d.create_element("th")
+    d.append(first, b)
+    d.append(b, d.create_text("B"))
+    let row = d.create_element("tr")
+    d.append(table, row)
+    let one = d.create_element("td")
+    d.append(row, one)
+    d.append(one, d.create_text("1"))
+    let two = d.create_element("td")
+    d.append(row, two)
+    d.append(two, d.create_text("2"))
+    assert tables(d, .None, .Json) == "[[[\"A\",\"B\"],[\"1\",\"2\"]]]"
+}
+
+test "consecutive appended direct rows preserve rowspan" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    d.append(d.root, table)
+    let first = d.create_element("tr")
+    d.append(table, first)
+    let a = d.create_element("th")
+    d.set_attr(a, base.atom.ROWSPAN, "2")
+    d.append(first, a)
+    d.append(a, d.create_text("A"))
+    let b = d.create_element("th")
+    d.append(first, b)
+    d.append(b, d.create_text("B"))
+    let row = d.create_element("tr")
+    d.append(table, row)
+    let two = d.create_element("td")
+    d.append(row, two)
+    d.append(two, d.create_text("2"))
+    assert tables(d, .None, .Json) == "[[[\"A\",\"B\"],[\"A\",\"2\"]]]"
+}
+
+test "the date of publishing is the one that says so, or else the first on the page" {
+    let event = "<p>Open on <time datetime=2031-05-01>1 May</time>"
+    let named = std.json.Value.parse(metadata(page("$event<time itemprop=datePublished datetime=2026-01-02>2 January</time>")))?
+    assert option(named, "published") == "2026-01-02"
+    let tokens = std.json.Value.parse(metadata(page("$event<time itemprop='author datePublished' datetime=2026-01-03>3 January</time>")))?
+    assert option(tokens, "published") == "2026-01-03"
+    let plain = std.json.Value.parse(metadata(page(event)))?
+    assert option(plain, "published") == "2031-05-01"
+}
+
+test "dateModified time itemprop accepts token lists without becoming published" {
+    let modified = std.json.Value.parse(metadata(page("<time itemprop='author dateModified' datetime=2026-02-03>3 February</time>")))?
+    assert option(modified, "modified") == "2026-02-03" && option(modified, "published") == ""
+    let later = std.json.Value.parse(metadata(page("<time itemprop='author dateModified' datetime=2026-02-03>3 February</time><time datetime=2026-02-04>4 February</time>")))?
+    assert option(later, "modified") == "2026-02-03" && option(later, "published") == "2026-02-04"
+}

@@ -1,0 +1,276 @@
+/// Finding the encoding of a page that doesn't name one. Every encoding that pages were once written in is tried:
+/// how probable is the text that these bytes would be, in the languages written in it? The most probable one wins,
+/// and windows-1252 has a start. A language is known by which letters follow which in a few sentences of it.
+namespace html
+
+/// Where bytes come from decides what a guess may be. Chrome never takes UTF-8 for a page from the web, so that
+/// its author notices, but does for a file.
+@derive(Copy)
+pub enum Guess { Never, Web, File }
+
+/// Enough to tell encodings apart, and a bound on the work.
+const GUESS_WINDOW: u64 = 65536
+const GUESS_BYTES: u64 = 1500
+
+priv struct Lang {
+    /// Its own number for every letter, from 1. 0 is anything else.
+    ids: Map<u32, u32> = Map.new()
+    count: Vec<u32> = [0]
+    total: u32 = 0
+    /// How often one letter follows another, by both numbers.
+    pairs: Map<u32, u32> = Map.new()
+    /// Words of a single letter.
+    alone: Map<u32, bool> = Map.new()
+    /// Not written in Latin letters.
+    own: bool
+}
+
+/// Letters of the scripts that matter here, and Han.
+priv fn is_letter(c: u32) -> bool {
+    if c < 0x80 { return (c | 32) >= 'a' && (c | 32) <= 'z' }
+    if c < 0x250 { return c >= 0xC0 && c != 0xD7 && c != 0xF7 }
+    if c < 0x530 { return c == 0x386 || (c >= 0x388 && c <= 0x3CE) || c >= 0x400 }
+    if c < 0x700 { return (c >= 0x5D0 && c <= 0x5EA) || (c >= 0x620 && c <= 0x64A && c != 0x640) || (c >= 0x66E && c <= 0x6D3) }
+    if c < 0x3000 { return (c >= 0xE01 && c <= 0xE33 && c != 0xE31) || (c >= 0xE40 && c <= 0xE46) }
+    (c >= 0x3041 && c <= 0x3096) || (c >= 0x30A1 && c <= 0x30FC) || (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7A3)
+}
+
+/// Vowel signs and points, which need a letter before them.
+priv fn is_mark(c: u32) -> bool {
+    (c >= 0x5B0 && c <= 0x5C7) || (c >= 0x64B && c <= 0x65F) || c == 0xE31 || (c >= 0xE34 && c <= 0xE3A) || (c >= 0xE47 && c <= 0xE4E)
+}
+
+priv fn small(c: u32) -> u32 {
+    if c < 0x80 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    if c < 0xC0 { return c }
+    if c < 0xDF { return if c == 0xD7 { c } else { c + 32 } }
+    if c >= 0x100 && c < 0x180 {
+        if c == 0x130 || c == 0x131 || c == 0x138 || c == 0x149 || c == 0x17F { return if c == 0x130 { 'i' } else { c } }
+        if c == 0x178 { return 0xFF }
+        let odd = (c >= 0x139 && c <= 0x148) || c >= 0x179
+        return if (c % 2 == 1) == odd { c + 1 } else { c }
+    }
+    if c >= 0x386 && c <= 0x3AB {
+        return match c { 0x386 => 0x3AC, 0x388 | 0x389 | 0x38A => c + 37, 0x38C => 0x3CC, 0x38E | 0x38F => c + 63, _ => if c >= 0x391 { c + 32 } else { c } }
+    }
+    if c >= 0x400 && c < 0x410 { return c + 80 }
+    if c >= 0x410 && c < 0x430 { return c + 32 }
+    if c == 0x490 { 0x491 } else { c }
+}
+
+priv fn learn(texts: Vec<str>, own: bool) -> Lang {
+    let l = Lang { own }
+    for text in texts {
+        // Two loops, not one: release builds have miscompiled the fused single loop.
+        let small_ones: Vec<u32> = []
+        for ch in load_table(text) { small_ones.push(small(ch)) }
+        let before: u32 = 0
+        for c in small_ones {
+            let id = if is_letter(c) || is_mark(c) { letter_id(mut l, c) } else { 0 }
+            l.count[id] += 1
+            l.total += 1
+            let key = before << 16 | id
+            l.pairs.insert(key, (l.pairs.lookup(key) ?? 0) + 1)
+            before = id
+        }
+        for i in 1..small_ones.len() - 1 {
+            if is_letter(small_ones[i]) && !is_letter(small_ones[i - 1]) && !is_letter(small_ones[i + 1]) { l.alone.insert(small_ones[i], true) }
+        }
+    }
+    l
+}
+
+priv fn letter_id(mut l: Lang, c: u32) -> u32 {
+    if l.ids.lookup(c) is .Some(id) { return id }
+    let id = l.count.len().to_u32()
+    l.count.push(0)
+    l.ids.insert(c, id)
+    id
+}
+
+/// Text that reads the same in most of the encodings, and proves nothing.
+priv fn is_common(c: u32) -> bool {
+    match c {
+        0xA0 | 0xA9 | 0xAB | 0xAE | 0xB0 | 0xB7 | 0xBB | 0x2013 | 0x2014 | 0x2018 | 0x2019 | 0x201C | 0x201D | 0x201E | 0x2022 | 0x2026 | 0x20AC => true
+        _ => false
+    }
+}
+
+priv fn bits(p: f64) -> f64 { std.f64.ln(p) * 1.442_695_040_888_963 }
+
+/// How probable the bytes past ASCII are, in bits, never above 0. ASCII only counts as what stands beside them.
+priv fn score_single(b: [u8], runs: Vec<(u64, u64)>, table: Vec<u32>, western: bool, l: Lang) -> f64 {
+    let s: f64 = 0.0
+    for r in runs {
+        let last: u32 = if r.0 > 0 { b[r.0 - 1].to_u32() } else { ' ' }
+        let id = if is_letter(last) { l.ids.lookup(small(last)) ?? 0 } else { 0 }
+        // Letters of another script don't stand in one word with Latin ones.
+        if l.own && is_letter(last) && is_letter(table[b[r.0] - 128]) { s -= 12.0 }
+        for i in r.0..r.1 {
+            let c = table[b[i] - 128]
+            if is_common(c) { s -= 5.5; id = 0; last = c; continue }
+            let follows = i + 1 < b.len() && (b[i + 1] >= 128 || is_letter(b[i + 1].to_u32()))
+            // A sign such as £ or ½ is no surprise here, unless it stands inside a word.
+            if western && c >= 0xA1 && c < 0xC0 { s -= if is_letter(last) && follows { 16.0 } else { 8.0 }; id = 0; last = c; continue }
+            let letter = is_letter(c)
+            let mark = is_mark(c)
+            if !letter && !mark { s -= if c == BAD || c < 0xA0 { 18.0 } else { 14.0 }; id = 0; last = c; continue }
+            if l.own && mark && !(last >= 0x80 && (is_letter(last) || is_mark(last))) { s -= 12.0 }
+            let low = small(c)
+            let next = l.ids.lookup(low) ?? 0
+            if l.own && letter && !is_letter(last) && !follows && !l.alone.contains(low) { s -= 6.0 }
+            let p = 0.000_025
+            if next != 0 {
+                p += 0.25 * l.count[next].to_f64() / l.total.to_f64()
+                p += 0.7 * (l.pairs.lookup(id << 16 | next) ?? 0).to_f64() / std.num.max(l.count[id], 1).to_f64()
+            }
+            // Capitals start words, or fill them.
+            if c != low { p *= if is_letter(last) && small(last) == last && (last < 0x5D0) { 0.05 } else { 0.4 } }
+            s += bits(p)
+            id = next
+            last = c
+        }
+        if l.own && r.1 < b.len() && is_letter(last) && is_letter(b[r.1].to_u32()) { s -= 12.0 }
+    }
+    s
+}
+
+priv enum East { Japanese, Simplified, Traditional, Korean }
+
+/// The same for encodings with two bytes to a character. What isn't in the samples counts by how common its part
+/// of the character set is: the standards put everyday characters first.
+priv fn score_double(b: [u8], runs: Vec<(u64, u64)>, d: Decoder, east: East, l: Lang) -> f64 {
+    let s: f64 = 0.0
+    let i: u64 = 0
+    for r in runs {
+        if i < r.0 { i = r.0 }
+        while i < r.1 {
+            let h = b[i]
+            let c = d.read(b[i..])
+            if c.used == 0 { return s }
+            if c.c1 == BAD { s -= 30.0; i += 1; continue }
+            if c.used == 1 { s -= 11.0; i += 1; continue }
+            let t = b[i + 1]
+            let han = c.c1 >= 0x4E00 && c.c1 <= 0x9FFF
+            let mark = c.c1 >= 0x3000 && c.c1 <= 0x300F || c.c1 >= 0xFF01 && c.c1 <= 0xFF1F || c.c1 >= 0x2014 && c.c1 <= 0x2026
+            let p = 0.6 * (l.count[l.ids.lookup(c.c1) ?? 0]).to_f64() / l.total.to_f64()
+            if !l.ids.contains(c.c1) { p = 0.0 }
+            p += match east {
+                .Japanese => {
+                    let everyday = if d.kind is .ShiftJis { h < 0x98 } else { h >= 0xB0 && h < 0xD0 }
+                    if c.c1 >= 0x3041 && c.c1 <= 0x3096 { 0.18 / 83.0 } else if c.c1 >= 0x30A1 && c.c1 <= 0x30FC { 0.06 / 86.0 }
+                    else if han { if everyday { 0.13 / 2965.0 } else { 0.003 / 3500.0 } } else if mark { 0.02 / 12.0 } else { 0.000_002 }
+                }
+                .Simplified => {
+                    if han { if t < 0xA1 { 0.004 / 14000.0 } else if h < 0xD8 { 0.36 / 3755.0 } else { 0.01 / 3008.0 } }
+                    else if mark { 0.02 / 16.0 } else { 0.000_002 }
+                }
+                .Traditional => if han { if h < 0xC9 { 0.36 / 5401.0 } else { 0.01 / 7652.0 } } else if mark { 0.02 / 16.0 } else { 0.000_002 }
+                .Korean => {
+                    if c.c1 >= 0xAC00 && c.c1 <= 0xD7A3 { if t >= 0xA1 && h >= 0xB0 && h <= 0xC8 { 0.39 / 2350.0 } else { 0.0005 / 8800.0 } }
+                    else if han { 0.003 / 4888.0 } else { 0.000_002 }
+                }
+            }
+            s += bits(p)
+            // The ASCII bytes inside characters are explained here, and nowhere else.
+            for k in 1..c.used { if i + k < b.len() && b[i + k] < 128 { s += 5.0 } }
+            i += c.used
+        }
+    }
+    s
+}
+
+/// Whether the bytes are UTF-8, but for a rare bad one.
+priv fn reads_as_utf8(b: [u8]) -> bool {
+    let good: u64 = 0
+    let bad: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] < 128 { i += 1; continue }
+        let n: u64 = if b[i] >= 0xC2 && b[i] <= 0xDF { 2 } else if b[i] >= 0xE0 && b[i] <= 0xEF { 3 } else if b[i] >= 0xF0 && b[i] <= 0xF4 { 4 } else { 0 }
+        let k: u64 = 1
+        while k < n && i + k < b.len() && b[i + k] >= 0x80 && b[i + k] <= 0xBF { k += 1 }
+        if n > 0 && k == n { good += 1 } else if n > 0 && i + k == b.len() { break } else { bad += 1; k = 1 }
+        i += k
+    }
+    good > 0 && bad * 20 <= good
+}
+
+priv fn encoding_of(label: str) -> u64 { find_encoding(label) ?? E_WINDOWS_1252 }
+
+/// The most likely encoding of the start of a page, when it has bytes past ASCII and doesn't name one.
+fn guess_encoding(all: [u8], guess: Guess) -> u64 {
+    let runs: Vec<(u64, u64)> = []
+    let high: u64 = 0
+    let i: u64 = 0
+    let limit = std.num.min(all.len(), GUESS_WINDOW)
+    while i < limit && high < GUESS_BYTES {
+        if all[i] < 128 { i += 1; continue }
+        let from = i
+        while i < limit && all[i] >= 128 { i += 1 }
+        runs.push((from, i))
+        high += i - from
+    }
+    if runs.is_empty() || guess is .Never { return E_WINDOWS_1252 }
+    let b = all[..std.num.min(limit, i + 4)]
+    if reads_as_utf8(b) { return if guess is .File { E_UTF8 } else { E_WINDOWS_1252 } }
+    let latin = learn([SAMPLE_EN,SAMPLE_FR,SAMPLE_DE,SAMPLE_ES,SAMPLE_IT,SAMPLE_PT,SAMPLE_SV,SAMPLE_DA,SAMPLE_FI], false)
+    let groups: Vec<Vec<Lang>> = [
+        [move latin, learn([SAMPLE_EN],false), learn([SAMPLE_FR],false), learn([SAMPLE_DE],false), learn([SAMPLE_ES],false)
+            learn([SAMPLE_IT],false), learn([SAMPLE_PT],false), learn([SAMPLE_SV],false), learn([SAMPLE_DA],false), learn([SAMPLE_FI],false)]
+        [learn([SAMPLE_PL],false), learn([SAMPLE_CS],false), learn([SAMPLE_SK],false), learn([SAMPLE_HU],false), learn([SAMPLE_RO],false), learn([SAMPLE_HR],false)]
+        [learn([SAMPLE_RU],true), learn([SAMPLE_UK],true), learn([SAMPLE_BG],true)]
+        [learn([SAMPLE_EL],true)], [learn([SAMPLE_TR],false)], [learn([SAMPLE_HE],true)], [learn([SAMPLE_AR],true)], [learn([SAMPLE_TH],true)]
+        [learn([SAMPLE_LT],false), learn([SAMPLE_LV],false)]
+    ]
+    let best = E_WINDOWS_1252
+    let most: f64 = -1.0e18
+    // Of two that read alike the more usual one is a little ahead, and rare ones are behind.
+    let singles: Vec<(str, u32, f64)> = [("windows-1252",0,8.0),("windows-1250",1,0.5),("iso-8859-2",1,0.0),("windows-1251",2,0.0),("koi8-r",2,0.5),("koi8-u",2,0.0)
+        ("iso-8859-5",2,0.0),("ibm866",2,-4.0),("windows-1253",3,0.0),("iso-8859-7",3,0.5),("windows-1254",4,0.0),("windows-1255",5,0.0)
+        ("windows-1256",6,0.0),("iso-8859-6",6,0.0),("windows-874",7,0.0),("windows-1257",8,0.0)]
+    for (label, group, start) in singles {
+        let e = encoding_of(label)
+        let table = Decoder.new(e).table
+        for l in groups[group] {
+            let s = score_single(b, runs, table, group == 0, l) + start
+            if s > most { most = s; best = e }
+        }
+    }
+    // Two-byte text has its high bytes in pairs. Lone ones, in a page with many, are accents.
+    let lone: u64 = 0
+    for r in runs { if r.1 - r.0 == 1 { lone += 1 } }
+    if runs.len() < 8 || lone * 20 < runs.len() * 17 {
+        let japanese = learn([SAMPLE_JA], true)
+        let korean = learn([SAMPLE_KO], true)
+        let simple = learn([SAMPLE_ZH], true)
+        let traditional = learn([SAMPLE_ZT], true)
+        for k in 0u64..5 {
+            let e = encoding_of(match k { 0 => "shift_jis", 1 => "euc-jp", 2 => "gbk", 3 => "big5", _ => "euc-kr" })
+            let d = Decoder.new(e)
+            let s = match k {
+                0 | 1 => score_double(b, runs, d, .Japanese, japanese)
+                2 => score_double(b, runs, d, .Simplified, simple)
+                3 => score_double(b, runs, d, .Traditional, traditional)
+                _ => score_double(b, runs, d, .Korean, korean)
+            }
+            if s > most { most = s; best = e }
+        }
+    }
+    // Where it makes no difference to the text, nothing speaks against the default.
+    if best != E_WINDOWS_1252 && kind_of(best) is .Single {
+        let mine = Decoder.new(best).table
+        let plain = Decoder.new(E_WINDOWS_1252).table
+        let same = true
+        for r in runs { for j in r.0..r.1 { if mine[b[j] - 128] != plain[b[j] - 128] { same = false } } }
+        if same { return E_WINDOWS_1252 }
+    }
+    best
+}
+
+/// The text of a document that isn't markup, and the encoding it was read in.
+pub fn decode_guessed(bytes: [u8], guess: Guess) -> (str, str) {
+    let name = ENCODINGS[guess_encoding(bytes, guess)].clone()
+    let text = decode(bytes, name)
+    (move text, move name)
+}

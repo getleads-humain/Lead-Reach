@@ -1,0 +1,31 @@
+namespace web
+
+test "URL checks joiners in the mapped host, not in ASCII ACE labels or paths" {
+    assert !URL_can_parse("https://a\u{200c}b/",.None)
+    assert !URL_can_parse("https://a%E2%80%8Db/",.None)
+    assert !URL_can_parse("//a\u{200d}b/",.Some("https://example.test/"))
+    assert !URL_can_parse("relative",.Some("https://a\u{200d}b/"))
+    assert URL_can_parse("https://é@xn--ab-m1t/\u{200c}",.None)
+    assert URL_can_parse("custom://a\u{200c}b/",.None)
+    assert URL_can_parse("https://क्\u{200d}ष.example/",.None)
+    assert URL_can_parse("https://بَ\u{200c}ِا/",.None)
+}
+
+test "URL host setters reject invalid bidi labels without changing the URL" {
+    check_web("""
+        const u = new URL('https://example.org/');
+        u.hostname = 'يa';
+        u.host = 'ب1١:99';
+        [u.href, URL.canParse('https://ب1/'), URL.parse('https://ب-.org/') === null].join(',')
+        ""","https://example.org/,true,true")?
+}
+
+test "document base rejects invalid Unicode hosts before they become ASCII" {
+    let p = input_page("<base href='https://a&#x200D;b/'><a href='child'>link</a>")?
+    defer p.close()
+    assert p.evaluate("document.querySelector('a').href")? == "\"https://events.test/child\""
+    assert p.evaluate("""
+        document.querySelector('base').href = 'https://xn--ab-m1t/';
+        document.querySelector('a').href
+        """)? == "\"https://xn--ab-m1t/child\""
+}

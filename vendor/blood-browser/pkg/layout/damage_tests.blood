@@ -1,0 +1,131 @@
+namespace layout
+
+test "definite absolute, contained and viewport-fixed offsets stay local until overflow can escape" {
+    for sample in [("absolute",""),("absolute","scrollbar-gutter:stable both-edges;"),("fixed","")] {
+        let mode = sample.0
+        let d = dom.Document.new()
+        let root = d.create_element("div")
+        d.append(d.root,root)
+        let parent = d.create_element("section")
+        d.append(root,parent)
+        if mode == "absolute" {
+            d.set_attr(parent,base.atom.STYLE,"${sample.1}contain:layout;overflow:hidden;padding:7px;height:110px;border:3px solid")
+        }
+        let leaf = add_label(mut d,parent,"div","words to wrap")
+        let start = "position:$mode;width:80px;height:30px;overflow:hidden;margin:2px;top:3px"
+        d.set_attr(leaf,base.atom.STYLE,"$start;left:1px")
+        let e = css.Engine.new(css.Media {})
+        let s = e.style_all(mut d)
+        let db = fonts.FontDb.new()
+        let o = Options { viewport:base.Size { w:300.0,h:200.0 } }
+        let t = run(d,s,mut db,Map.new(),o)
+        for i in [3u32,55,77,402] {
+            d.set_attr(leaf,base.atom.STYLE,"$start;left:${i}px")
+            e.restyle(mut d,mut s)
+            let patched = t.try_update(d,s)
+            assert patched == (i < 402 || mode == "fixed")
+            if !patched { t.relayout(d,s,mut db,Map.new(),o) }
+            assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+        }
+    }
+}
+
+test "a selector introducing a first letter changes geometry even on a color edit" {
+    let d = dom.Document.new()
+    let leaf = add_label(mut d,d.root,"div","first")
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div[style]::first-letter{font-size:30px}","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.0,h:200.0 } }
+    let tree = run(d,s,mut db,Map.new(),o)
+    d.set_attr(leaf,base.atom.STYLE,"color:red")
+    e.restyle(mut d,mut s)
+    assert !tree.try_update(d,s)
+    assert !tree.try_reflow(d,s,mut db,Map.new(),o)
+}
+
+test "rebind changed inherited color only after proving the whole descendant chain" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let target = d.create_element("div")
+    d.append(root,target)
+    let nested = add_label(mut d,target,"span","inherited")
+    let _ = add_label(mut d,target,"span","also inherited")
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div[style*=blue] span{font-size:30px}","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.0,h:200.0 } }
+    let t = run(d,s,mut db,Map.new(),o)
+    d.set_attr(target,base.atom.STYLE,"color:red")
+    e.restyle(mut d,mut s)
+    assert t.try_update(d,s)
+    assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+    let old = t.boxes[t.of_node[nested.ix]].style
+    d.set_attr(target,base.atom.STYLE,"color:blue")
+    e.restyle(mut d,mut s)
+    assert !t.try_update(d,s)
+    assert t.boxes[t.of_node[nested.ix]].style == old
+}
+
+test "horizontal content-box edges replay wrapped lines in place until overflow would change" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let leaf = add_label(mut d,root,"div","words to wrap and some more words")
+    let _ = add_label(mut d,root,"p","unaffected")
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div div{border:3px solid;width:84px;margin-left:4.25px}","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.0,h:200.0 } }
+    let tree = run(d,s,mut db,Map.new(),o)
+    for i in [3u32,16,5,122,1,400] {
+        d.set_attr(leaf,base.atom.STYLE,"padding-left:${i}.5px")
+        e.restyle(mut d,mut s)
+        let patched = tree.try_update(d,s)
+        assert patched == (i != 3 && i != 400)
+        if !patched { assert tree.try_reflow(d,s,mut db,Map.new(),o) }
+        assert tree.matches_layout(run(d,s,mut db,Map.new(),o))
+    }
+}
+
+test "discarded whitespace still owns a style index in the box arena" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let target = add_label(mut d,root,"div","  ")
+    let e = css.Engine.new(css.Media {})
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.0,h:200.0 } }
+    let tree = run(d,s,mut db,Map.new(),o)
+    d.set_attr(target,base.atom.STYLE,"color:red")
+    e.restyle(mut d,mut s)
+    assert !tree.try_update(d,s)
+    tree.relayout(d,s,mut db,Map.new(),o)
+    assert tree.matches_layout(run(d,s,mut db,Map.new(),o))
+}
+
+test "releasing a definite right inset also releases the old used auto margins" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let leaf = add_label(mut d,root,"div","move")
+    let start = "position:fixed;top:3px;left:10px;width:80px;height:30px;margin:0 auto"
+    d.set_attr(leaf,base.atom.STYLE,"$start;right:10px")
+    let e = css.Engine.new(css.Media {})
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.0,h:200.0 } }
+    let tree = run(d,s,mut db,Map.new(),o)
+    let b = tree.of_node[leaf.ix]
+    assert tree.boxes[b].margin.l == 100.0
+    d.set_attr(leaf,base.atom.STYLE,start)
+    e.restyle(mut d,mut s)
+    if !tree.try_update(d,s) { tree.relayout(d,s,mut db,Map.new(),o) }
+    assert tree.boxes[b].margin.l == 0.0 && tree.boxes[b].x == 10.0
+    assert tree.matches_layout(run(d,s,mut db,Map.new(),o))
+}

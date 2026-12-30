@@ -1,0 +1,67 @@
+/// Fonts as layout and paint see them. Sizes are CSS px; advances and offsets come back in CSS px.
+namespace fonts
+
+/// One face (one font of one file, with fixed variation settings). An index into `FontDb`.
+@derive(Copy, Eq, Hash, Show)
+pub struct FaceId { pub ix: u32 }
+
+/// What CSS asks for. `families` holds the names in order, generic names (`sans-serif`) included.
+pub struct Query {
+    pub families: Vec<str>
+    pub weight: u16 = 400
+    pub slant: base.Slant = .Normal
+    /// Percent: 100 is normal.
+    pub stretch: f32 = 100.0
+}
+
+/// Vertical metrics at one size, in px. `descent` is positive.
+@derive(Copy, Eq, Show, Default)
+pub struct Metrics {
+    pub ascent: f32
+    pub descent: f32
+    pub line_gap: f32
+    pub x_height: f32
+    pub cap_height: f32
+    /// Advance of `0`, for `ch`.
+    pub zero_advance: f32
+    pub underline_offset: f32
+    pub underline_thickness: f32
+    pub strike_offset: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub id: u32
+    /// Byte offset in the shaped text of the cluster this glyph belongs to.
+    pub cluster: u32
+    pub advance: f32
+    pub dx: f32
+    pub dy: f32
+}
+
+/// A run of glyphs of one face, in visual order.
+pub struct Run {
+    pub face: FaceId
+    pub size: f32
+    pub rtl: bool = false
+    /// Slant or embolden the outlines because the family has no such face.
+    pub synth_italic: bool = false
+    pub synth_bold: bool = false
+    pub glyphs: Vec<Glyph>
+    pub width: f32 = 0.0
+}
+
+pub struct ShapeOptions {
+    pub size: f32
+    pub rtl: bool = false
+    /// BCP 47, "" when unknown.
+    pub lang: str = ""
+    pub letter_spacing: f32 = 0.0
+    pub word_spacing: f32 = 0.0
+    /// CSS contextual spacing of adjacent full-width punctuation.
+    pub spacing_trim: bool = false
+    pub ligatures: bool = true
+    pub kerning: bool = true
+    /// OpenType feature settings as written: tag and value.
+    pub features: Vec<(str, u32)> = []
+}

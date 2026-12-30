@@ -1,0 +1,34 @@
+namespace app
+
+test "completed evaluate tool replies follow their pending storage changes" {
+    let c = Cdp {
+        id:"target",config:CdpPageConfig {},objects:Map.new(),functions:Map.new()
+        net:NetLog {reqs:Map.new()},streams:Map.new(),cover:Coverage {used:Set.new()}
+        trace:Trace {events:std.bytes.Bytes.new(),before:Map.new()},tx:std.bytes.Bytes.new(),rng:0
+    }
+    c.frames.push(FrameRec {doc:0,id:"target",loader:"first",url:"https://example.test/"})
+    let p = web.Page.open(net.Handle.offline()?,web.PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("","https://example.test/")
+    c.worlds.push(World {id:1,frame:0,name:"",main:true})
+    let message = std.json.Value.parse("{\"seq\":1,\"name\":\"evaluate\",\"args\":{\"expression\":\"localStorage.setItem('key','new');true\"}}")?
+    tool_enter(mut c,mut p,message)
+    provide { std.tasks.PoolTasks } { tool_turn(mut c,mut p) }
+    let storage_seen = false
+    let reply_seen = false
+    loop {
+        let frame = take_frame(mut c.tx) ?? break
+        if frame.kind != FRAME_CTL { continue }
+        let value = std.json.decode_value_bytes(frame.body,32)?
+        if j_str(value,"op") == "storage_change" && j_str(value,"key") == "key" {
+            assert !reply_seen && j_str(value,"value") == "new"
+            storage_seen = true
+        }
+        if j_str(value,"op") == "tool" {
+            assert storage_seen && !j_bool(value,"failed",true)
+            reply_seen = true
+        }
+    }
+    assert storage_seen && reply_seen
+}

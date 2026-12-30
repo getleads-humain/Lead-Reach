@@ -1,0 +1,130 @@
+/// During style calculation installed files and author fonts may not
+/// have arrived yet. Keep only the box lengths needing actual metrics;
+/// layout can then replace the fallback without recascading the page.
+namespace css
+
+pub struct FontLength {
+    priv id: u32
+    priv prop_id: u16
+    priv raw: Val
+    priv units: Units
+}
+
+priv fn uses_font_calc(c: Calc, root: bool) -> bool {
+    match c {
+        .Dim { u, .. } => return if root { u is .Rch | .Rex | .Rcap } else { u is .Ch | .Ex | .Cap }
+        .Sum(xs) | .Prod(xs) | .Fn { args:xs, .. } => {
+            for x in xs { if uses_font_calc(x,root) { return true } }
+        }
+        .Inv(x) => return uses_font_calc(x,root)
+        _ => {}
+    }
+    false
+}
+
+priv fn uses_font_length(v: Val, root: bool = false) -> bool {
+    if v is .Dim { u, .. } { return if root { u is .Rch | .Rex | .Rcap } else { u is .Ch | .Ex | .Cap } }
+    if v is .Calc(c) { return uses_font_calc(c,root) }
+    if v is .Fn { name:kw.FIT_CONTENT, args } && !args.is_empty() { return uses_font_length(args[0],root) }
+    false
+}
+
+/// The same for any value: track lists, transforms, positions.
+priv fn mentions_font(v: Val, root: bool) -> bool {
+    match v {
+        .Dim { .. } | .Calc(_) => uses_font_length(v,root)
+        .Fn { args:xs, .. } | .Seq(xs) | .Commas(xs) => {
+            for x in xs { if mentions_font(x,root) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// What to measure `ch`, `ex` and `cap` (or `rch`, `rex` and `rcap`) with, once it is known: the face `tx`.
+/// Layout measures those that are asked for here, and the page is styled again.
+priv fn measured_units(mut st: Styles, e: Engine, base: Units, tx: u32, root: bool) -> Units {
+    if tx >= st.texts.len() { return base }
+    st.size_parents.insert(tx)
+    let .Some(sample) = font_sample(e,st.texts[tx]) else { return base }
+    let u = base
+    if root { u.root_zero = sample.0; u.root_ex = sample.1; u.root_cap = sample.2 }
+    else { u.zero = sample.0; u.ex = sample.1; u.cap = sample.2 }
+    u
+}
+
+priv fn box_length(p: u16) -> bool {
+    (p >= prop.WIDTH && p <= prop.MAX_HEIGHT) || (p >= prop.MARGIN_TOP && p <= prop.MARGIN_LEFT) ||
+    (p >= prop.PADDING_TOP && p <= prop.PADDING_LEFT) || (p >= prop.TOP && p <= prop.LEFT) ||
+    p is prop.FLEX_BASIS | prop.COLUMN_WIDTH | prop.COLUMN_GAP | prop.ROW_GAP | prop.VERTICAL_ALIGN
+}
+
+/// The text style to measure for each deferred box length, in order.
+pub fn Styles.font_texts(s: Styles) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for r in s.font_lengths {
+        if r.id < s.pool.len() && r.id < s.resolved.len() && !s.resolved[r.id].no_box_tree {
+            ids.push(s.pool[r.id].text)
+        } else { ids.push(NO_STYLE) }
+    }
+    ids
+}
+
+/// Use the same unit conversion, calc simplification and property clamps
+/// as the initial style pass. Retain the source across web font changes.
+pub fn Styles.set_font_units(mut s: Styles, index: u64, zero: f32, ex: f32, cap: f32) {
+    if index >= s.font_lengths.len() { return }
+    let id = s.font_lengths[index].id
+    if id >= s.pool.len() || id >= s.resolved.len() { return }
+    let units = s.font_lengths[index].units
+    if units.zero == zero && units.ex == ex && units.cap == cap { return }
+    units.zero = zero
+    units.ex = ex
+    units.cap = cap
+    s.font_lengths[index].units = units
+    let p = s.font_lengths[index].prop_id
+    let v = computed_range(p, normalized(s.font_lengths[index].raw, units))
+    let b = s.pool[id].clone()
+    apply_box(mut s, mut b, p, v, ColorCtx {})
+    s.pool[id] = move b
+    write_field(mut s.resolved[id].props, p, move v)
+}
+
+/// Font-size depends on the inherited face, not the face being sized.
+/// Feedback can span style passes. A text-pool index alone cannot
+/// identify a face after an edit or a switch to a new document.
+priv struct FontSample { parent:TextStyle, zero:f32, ex:f32, cap:f32 }
+
+priv fn same_face(a:TextStyle,b:TextStyle) -> bool {
+    a.size == b.size && a.zoom == b.zoom && a.weight == b.weight && a.slant == b.slant &&
+    a.stretch == b.stretch && a.lang == b.lang && a.families == b.families &&
+    a.adjust_ratio == b.adjust_ratio && a.adjust_metric == b.adjust_metric &&
+    a.optical_sizing == b.optical_sizing && a.variations == b.variations
+}
+
+/// What layout measured for the face of `t`. Styles come and go with
+/// every edit, and their indexes with them; the face is what counts.
+priv fn font_sample(e:Engine,t:TextStyle) -> Option<(f32,f32,f32)> {
+    for x in e.font_samples { if same_face(x.parent,t) { return .Some((x.zero,x.ex,x.cap)) } }
+    .None
+}
+
+/// Supply the metrics of the parent styles requested by the last cascade.
+/// A changed size must propagate through inheritance and em-dependent
+/// properties, unlike an isolated box length.
+pub fn Engine.font_feedback(mut e:Engine, s:Styles, values:Map<u32,(f32,f32,f32)>) -> bool {
+    let changed = false
+    if e.font_samples.len() > 256 { e.font_samples.clear() }
+    for tx in values.keys_view() {
+        if tx >= s.texts.len() { continue }
+        let .Some(m) = values.lookup(tx) else { continue }
+        if font_sample(e,s.texts[tx]) is .Some(old) {
+            if old == m { continue }
+            e.font_samples.retain { x => !same_face(x.parent,s.texts[tx]) }
+        }
+        e.font_samples.push(FontSample { parent:s.texts[tx].clone(),zero:m.0,ex:m.1,cap:m.2 })
+        changed = true
+    }
+    if changed { e.dirty = true; e.sheets_only = false }
+    changed
+}

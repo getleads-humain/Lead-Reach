@@ -1,0 +1,240 @@
+/// Lower a pure integer dataflow into the isolated worker's closed
+/// instruction set. Only frame-local scratch is renamed. No memory
+/// operand is ever an instruction, or an address sent to the worker.
+namespace js
+
+priv const FLOW_ARRAY: u32 = 256
+priv const FLOW_SELECT: u32 = 20
+priv const FLOW_LITERAL: u32 = 21
+priv const FLOW_KEEP: u32 = 22
+
+@derive(Copy)
+priv struct FlowRegisters {
+    reg: [u32;64] = [NIL;64]
+    scratch: u32 = 0
+    indexed: bool = false
+}
+
+priv fn flow_emit(mut k: Kernel, op: u32, x: u32, y: u32, z: u32 = 0) -> u32 {
+    if k.length >= 56 || x >= 256 || y >= 256 || z >= 256 { return NIL }
+    k.ops[k.length] = op | (x<<8) | (y<<16) | (z<<24)
+    k.length += 1
+    k.length+10
+}
+
+priv fn flow_operand(mut k: Kernel, loc: FlowRegisters, s: u32) -> u32 {
+    if s < 128 {
+        if s >= 64 { return NIL }
+        if loc.reg[s] != NIL { return loc.reg[s] }
+        if s < 5 || s >= loc.scratch { return NIL }
+    } else if s < RHS_CONST {
+        if s < 256 { return s }
+        if s >= 128+0x100_0000 || k.length >= 56 { return NIL }
+        k.ops[k.length] = FLOW_LITERAL | ((s-128)<<8)
+        k.length += 1
+        return k.length+10
+    }
+    if loc.scratch != 0 && s == k.limit { return FLOW_ARRAY }
+    for i in 0u32..k.count {
+        if k.inputs[i] == s { return 3+i }
+    }
+    input_lane(mut k,s)
+}
+
+/// Both arms are single effect-free values. A guard failure in either
+/// one still exits to the original branch. Captures are guarded at
+/// entry, including initialized numeric values in the skipped arm.
+priv fn flow_arm(mut k: Kernel, loc: FlowRegisters, w: u32) -> u32 {
+    let op = w&255
+    if op == LOAD { return flow_operand(mut k,loc,RHS_CONST | (w>>16)) }
+    if op == SCOPED { return flow_operand(mut k,loc,CAPTURE | (((w>>16)&255)<<16) | (w>>24)) }
+    let b = (w>>16)&255
+    if b >= 64 { return NIL }
+    let x = flow_operand(mut k,loc,b)
+    if op == MOV { return x }
+    if op < BIN || op > BIN+2 { return NIL }
+    let y = flow_operand(mut k,loc,w>>24)
+    flow_emit(mut k,op-BIN,x,y)
+}
+
+priv fn flow_branch(mut k: Kernel, mut loc: FlowRegisters, code: [u32], origin: u32, at: u32) -> u32 {
+    if at+4 > code.len() || code[at+1] >= 64 || code[at+3] >= CAPTURE { return NIL }
+    let rel = code[at]>>24
+    if rel < 12 || rel > 19 || (code[at]&0xFFFFFF) != (JFCMP|128) { return NIL }
+    let x = flow_operand(mut k,loc,code[at+1])
+    let y = flow_operand(mut k,loc,code[at+3])
+    let t = code[at+2]
+    let next = at+4
+    if loc.scratch != 0 && t == origin+code.len().to_u32() {
+        // A false guard skips the remaining dataflow for this index.
+        if k.filter { return NIL }
+        k.filter = true
+        let hit = flow_emit(mut k,rel,x,y)
+        if flow_emit(mut k,FLOW_KEEP,hit,0) == NIL { return NIL }
+        return next
+    }
+    if next+5 > code.len() || t != origin+next+5 { return NIL }
+    let a = (code[next]>>8)&255
+    if a >= 64 || (a != 0 && (a < loc.scratch || a < 6)) { return NIL }
+    if code[next] == (MOV | (a<<8) | (1<<16)) && code[next+1] == (EXIT | 128) {
+        // continue with no pending cleanup: restore the same environment
+        // and go straight to this loop's increment.
+        if k.filter || loc.scratch == 0 || a < loc.scratch || code[next+2] != a ||
+            code[next+3] != origin+code.len().to_u32() || code[next+4] != 0 { return NIL }
+        let inverse = if rel < 16 { rel^1 } else { rel^3 }
+        let hit = flow_emit(mut k,inverse,x,y)
+        if flow_emit(mut k,FLOW_KEEP,hit,0) == NIL { return NIL }
+        k.filter = true
+        return next+5
+    }
+    if next+6 > code.len() || code[next+1] != (JMP|128) || code[next+2] != 0 ||
+        code[next+3] != t+1 || code[next+4] != 0 || ((code[next+5]>>8)&255) != a { return NIL }
+    let flag = flow_emit(mut k,rel,x,y)
+    let yes = flow_arm(mut k,loc,code[next])
+    let no = flow_arm(mut k,loc,code[next+5])
+    let v = flow_emit(mut k,FLOW_SELECT,yes,no,flag)
+    if v == NIL { return NIL }
+    loc.reg[a] = v
+    next+6
+}
+
+/// The same expression compiler handles counted loops and the
+/// already-compiled body of a simple, unary, synchronous callback.
+@inline(never)
+priv fn lower_flow(mut k: Kernel, code: [u32], origin: u32, scratch: u32, item: u32 = NIL, predicate: bool = false) -> u32 {
+    let loc = FlowRegisters { scratch }
+    let callback = scratch == 0
+    if callback { loc.reg[5] = item }
+    else {
+        if k.counter >= 64 || k.acc >= 64 { return NIL }
+        loc.reg[k.counter] = 1
+        loc.reg[k.acc] = 0
+    }
+    let i = 0u32
+    let result = NIL
+    while i < code.len() {
+        let w = code[i]
+        let op = w&127
+        if op == JFCMP {
+            i = flow_branch(mut k,mut loc,code,origin,i)
+            if i == NIL { return NIL }
+            if i == code.len() {
+                if !callback || predicate { return NIL }
+                result = loc.reg[0]
+            }
+            continue
+        }
+        let a = (w>>8)&255
+        let l = (w>>16)&255
+        let r = w>>24
+        i += 1
+        if w&128 != 0 {
+            if i+3 > code.len() { return NIL }
+            a = code[i]
+            l = code[i+1]
+            r = code[i+2]
+            i += 3
+        }
+        if a >= 64 || (!callback && a != 0 && a < scratch && (a != k.acc || i != code.len())) ||
+            (callback && a >= 1 && a < 6) { return NIL }
+        let dst = a
+        let val = NIL
+        if op == LOAD && w&128 == 0 {
+            val = flow_operand(mut k,loc,RHS_CONST | (w>>16))
+        } else if op == SCOPED && w&128 == 0 {
+            val = flow_operand(mut k,loc,CAPTURE | (l<<16) | r)
+        } else {
+            if l >= 64 { return NIL }
+            let x = flow_operand(mut k,loc,l)
+            if x == NIL { return NIL }
+            if op == INDEX && !callback && x == FLOW_ARRAY && r < 64 && loc.reg[r] == 1 {
+                loc.indexed = true
+                val = 2
+            } else if op == MOV { val = x }
+            else if op == UN && r == 3 {
+                // ~x, exiting on checked subtraction overflow.
+                let negative = flow_emit(mut k,1,128,x)
+                val = flow_emit(mut k,1,negative,129)
+            } else if op >= BIN && op < BIN+20 && r < CAPTURE {
+                let y = flow_operand(mut k,loc,r)
+                let fn_id = op-BIN
+                if fn_id >= 12 {
+                    if !predicate || i != code.len() { return NIL }
+                } else if fn_id == 3 {
+                    // A fractional quotient may only be used by |0.
+                    // Kill its temporary, including when dst differs.
+                    if y <= 128 || y >= 256 || i >= code.len() ||
+                        (code[i]&0xFFFF_00FF) != ((BIN+10) | (a<<16) | (128<<24)) { return NIL }
+                    dst = (code[i]>>8)&255
+                    if dst >= 64 || (dst != 0 && dst < (if callback { 6 } else { scratch })) { return NIL }
+                    loc.reg[a] = NIL
+                    i += 1
+                    let quotient = flow_emit(mut k,5,x,y)
+                    val = flow_emit(mut k,10,quotient,128)
+                } else if fn_id == 5 || fn_id == 8 || fn_id == 4 && (y <= 128 || y >= 256) ||
+                    (fn_id == 6 || fn_id == 7) && y < 128 { return NIL }
+                if val == NIL { val = flow_emit(mut k,fn_id,x,y) }
+            }
+        }
+        if val == NIL { return NIL }
+        loc.reg[dst] = val
+        if i == code.len() {
+            if dst != (if callback { 0 } else { k.acc }) { return NIL }
+            result = val
+        }
+    }
+    if !callback && !loc.indexed { return NIL }
+    result
+}
+
+/// This instruction is at the latch: earlier jumps and continue
+/// destinations retain their original positions and meanings.
+priv fn plan_flow(mut b: Builder, start: u32, k: Kernel, scratch: u32) {
+    if b.tries != 0 || scratch >= 64 || b.high > 64 || k.descending || k.inclusive ||
+        k.length_site == NIL || k.acc < 5 || k.acc >= scratch { return }
+    let plan = k
+    let out = lower_flow(mut plan,b.code[start.to_u64()..],b.origin+start,scratch)
+    if out >= 256 || plan.length < 3 { return }
+    if out != plan.length+10 && flow_emit(mut plan,10,out,128) == NIL { return }
+    plan.stream = true
+    plan.feedback = feedback(plan)
+    b.emit(NATIVE_LOOP,k.counter,b.kernel_base-1+b.kernels.len().to_u32(),0)
+    b.kernels.push(plan)
+}
+
+@inline(never)
+priv fn fold_flow(mut rt: Runtime, frame: Frame, id: u32, k: Kernel) -> bool fails { Throw } {
+    if rt.handlers.len() != frame.handler || rt.host.tools.recording_coverage ||
+        rt.live_bytes+rt.debt+jsjit.WORDS.to_u64()*8+8192 > rt.heap_limit { return false }
+    let array = kernel_input(rt,frame,k.limit)
+    let index = rt.stack[frame.base+k.counter]
+    let acc = rt.stack[frame.base+k.acc]
+    if rt.class_of(array) != CLASS_ARRAY || rt.sites[k.length_site].key != js.sym.LENGTH ||
+        !index.is_int() || index.as_int() < 0 || !acc.is_int() {
+        set_kernel_heat(mut rt, id, 128)
+        return false
+    }
+    let first = index.ix()+1
+    let limit = rt.array_len(array.ix())
+    if limit <= first || limit > 0x7FFF_FFFF || limit-first < 24 { return false }
+    let n = std.num.min(limit-first,jsjit.BATCH)
+    let list = rt.elems(array.ix())
+    if first+n > rt.list_cap(list) { set_kernel_heat(mut rt, id, 128); return false }
+    if rt.packet.is_empty() {
+        rt.packet = Vec.filled(jsjit.WORDS.to_u64(),0)
+        charge_metadata(mut rt,jsjit.WORDS.to_u64()*8)
+    }
+    rt.packet[0] = acc.ix().to_u64()
+    rt.packet[1] = first.to_u64()
+    for i in 0u32..k.count {
+        let v = kernel_input(rt,frame,k.inputs[i])
+        if !v.is_int() { set_kernel_heat(mut rt, id, 128); return false }
+        rt.packet[3+i] = v.ix().to_u64()
+    }
+    std.buf.copy_from_slice<u64>(mut rt.packet.items,jsjit.LANES.to_u64(),rt.heap,list.to_u64()+1+first.to_u64(),n.to_u64())
+    if !execute_kernel(mut rt,id,n,4)? { return false }
+    pay_backedges(mut rt,n)?
+    rt.stack[frame.base+k.acc] = Value.int(rt.packet[0].to_i32())
+    rt.stack[frame.base+k.counter] = Value.int((index.ix()+n).to_i32())
+    true
+}

@@ -1,0 +1,44 @@
+namespace web
+
+test "navigation and resource timing fields stay numeric when a phase was skipped" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let url = "https://phase.test/"
+    p.host.platform.realm.timing.nav = ResourceClock {
+        url:url.clone(), initiator:"navigation", protocol:"h2", start:1.0, response:3.0, finish:4.0,
+        opaque:false, bytes:500, encoded:.Some(125), status:200
+    }
+    let _ = p.set_content("<body>",url)
+    p.wait(.Load,1000)?
+    assert p.evaluate("""
+        var nav=performance.getEntriesByType('navigation')[0];
+        var json=JSON.parse(JSON.stringify(nav));
+        var phases=['redirectStart','redirectEnd','workerStart','domainLookupStart','domainLookupEnd',
+          'connectStart','connectEnd','secureConnectionStart','requestStart','responseStart','responseEnd',
+          'fetchStart','finalResponseHeadersStart','firstInterimResponseStart','unloadEventStart','unloadEventEnd'];
+        phases.every(k=>Number.isSafeInteger(Math.round(nav[k]-nav.fetchStart)) && nav[k]===json[k]) &&
+          nav.redirectStart===0 && nav.redirectEnd===0 && nav.fetchStart===1 && nav.requestStart===1 &&
+          nav.responseStart===3 && nav.responseEnd===4 && json.encodedBodySize===125 &&
+          json.decodedBodySize===500 && json.transferSize===425 && json.responseStatus===200
+        """)? == "true"
+}
+
+test "opaque resource timing hides network phases and a cache hit has no transfer" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    p.host.platform.realm.timing.pending.push(ResourceClock {
+        url:"https://other.test/x", initiator:"script", start:2.0, response:5.0, finish:8.0
+    })
+    p.host.platform.realm.timing.pending.push(ResourceClock {
+        url:"https://phase.test/y", initiator:"img", protocol:"cache", start:3.0, response:4.0, finish:6.0,
+        opaque:false, bytes:37, status:200
+    })
+    let _ = p.set_content("<body>","https://phase.test/")
+    p.wait(.Load,1000)?
+    assert p.evaluate("""
+        var [x,y]=performance.getEntriesByType('resource');
+        x.fetchStart===2 && x.domainLookupStart===0 && x.connectEnd===0 && x.requestStart===0 &&
+          x.responseStart===0 && x.responseEnd===8 && x.transferSize===0 && x.encodedBodySize===0 &&
+          y.transferSize===0 && y.encodedBodySize===37 && y.toJSON().decodedBodySize===37
+        """)? == "true"
+}

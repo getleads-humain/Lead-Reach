@@ -1,0 +1,29 @@
+namespace paint
+
+test "functional CSS colors in SVG fill and stroke attributes" {
+    let c = svg_color("hsl(120 100% 50% / 50%)",base.BLACK,base.WHITE)
+    assert c.r == 0 && c.g == 255 && c.b == 0 && c.a == 128
+    assert svg_color("hsl(wrong)",base.BLACK,base.WHITE) == base.WHITE
+}
+
+test "SVG paint honors local scheme and inherits it through textPath" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    d.append(d.root,h)
+    let svg = element(mut d,h,"svg",[("width","120"),("height","80")])
+    let text = element(mut d,svg,"text",[])
+    let child = element(mut d,text,"textPath",[])
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("""
+    html {--ink:light-dark(red,lime)}
+    svg {color-scheme:dark}
+    text {fill:var(--ink);stroke:light-dark(white,blue)}
+    ""","")])
+    let st = e.style_all(mut d)
+    let images = Images.new()
+    let g = Svg { d,css:.Some(st),images,root:svg }
+    let base_pen = inherit(g,svg,Pen { size:base.Size { w:120.0,h:80.0 } })
+    let ink = inherit(g,child,inherit(g,text,base_pen))
+    assert ink.fill == rgb(0,255,0)
+    assert ink.stroke == rgb(0,0,255)
+}

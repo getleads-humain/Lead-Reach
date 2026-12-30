@@ -1,0 +1,67 @@
+---
+title: Command-line quickstart
+description: Run a page script, read the result and save a PNG.
+---
+
+After [installation](/docs/install), use a POSIX shell in a scratch directory.
+No server is needed.
+
+## See what the script changed
+
+```sh
+blood-browser text --html '<p>Draft</p><script>document.querySelector("p").textContent="Final"</script>'
+```
+
+Expect `Final`. If your prompt follows on the same line, that's because
+`text` adds no newline. Turn off page scripts to get `Draft` instead:
+
+```sh
+blood-browser text --no-js --html '<p>Draft</p><script>document.querySelector("p").textContent="Final"</script>'
+```
+
+## Use a URL
+
+```sh
+printf '%s' '<h1>Field notes</h1><p>Take <strong>care</strong>.</p>' > notes.html
+blood-browser markdown "file://$PWD/notes.html"
+```
+
+Look for `# Field notes` and bold `care`. Replace the file URL with a
+quoted HTTP or HTTPS address to fetch a site. With `--html`, the URL
+sets the document address instead of fetching the document.
+
+## Save a picture
+
+```sh
+blood-browser screenshot --viewport 640x360 --html '<h1>Field notes</h1>' -o notes.png
+```
+
+Open `notes.png` to see the viewport. Without `-o`, binary data goes to
+standard output. Use `--json` for metadata and a base64 picture.
+
+## Read a JavaScript value
+
+```sh
+blood-browser eval --script 'document.querySelectorAll("li").length' \
+  --html '<ul><li>Tea<li>Coffee</ul>'
+```
+
+The result is the JSON number `2`. See [commands](/docs/commands) and
+[flags](/docs/flags) for other outputs.
+
+## Keep scripts and JSON in files
+
+`--script`, `--spec` and `--actions` read a file if the value starts with
+`@`. So do the script or specification you give `eval` or `extract` as the
+last argument.
+
+```sh
+printf '%s\n' '{"drinks":{"selector":"li","all":true}}' > menu.json
+blood-browser extract --spec @menu.json --html '<ul><li>Tea<li>Coffee</ul>'
+```
+
+The result is `{"drinks":["Tea","Coffee"]}`. Use `@-` for standard input, in
+one option only. Files must be UTF-8, at most 1 MiB and not empty. To pass a
+script that itself starts with `@`, put a space before it.
+
+Next, [scrape a local shop](/docs/guides/shop) with a real HTTP origin.

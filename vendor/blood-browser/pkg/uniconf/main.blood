@@ -1,0 +1,107 @@
+/// `uniconf SUITE DIR`: every case of one Unicode test file, from the folder `tools/gen_unicode.py` fetched.
+namespace uniconf
+
+/// Cases run and failed. The first few failures are printed.
+pub struct Tally {
+    pub suite: str
+    pub run: u64 = 0
+    pub failed: u64 = 0
+}
+
+pub fn Tally.check(mut t: Tally, ok: bool, what: () -> str) needs { std.sys.Stdio } {
+    t.run += 1
+    if ok { return }
+    t.failed += 1
+    if t.failed <= 20 { std.sys.Stdio.eprintln("  FAIL ${t.suite}: ${what()}") }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args()
+    if a.len() == 1 && a[0] == "bench" {
+        throughput()
+        return 0
+    }
+    if a.len() < 2 {
+        std.sys.Stdio.eprintln("usage: uniconf SUITE DIR")
+        return 2
+    }
+    let t = Tally { suite: a[0].clone() }
+    let start = std.perf.now_ns()
+    try {
+        if a[0] == "font-bench" {
+            font_throughput(std.sys.Fs.read(a[1])?)
+            return 0
+        }
+        if a[0] == "unwrap" && a.len() == 3 {
+            let bytes = fonts.unwrap(std.sys.Fs.read(a[1])?)
+            if bytes.len() == 0 { return 1 }
+            std.sys.Fs.write(a[2], bytes)?
+            return 0
+        }
+        if a[0] == "dump-lines" && a.len() > 2 {
+            std.sys.Stdio.write_out(dump_line_breaks(std.sys.Fs.read_text(a[1])?, a[2]))?
+            return 0
+        } else if a[0] == "bidi" {
+            bidi_test(mut t, read(a[1], "BidiTest.txt")?)
+        } else if a[0] == "bidichar" {
+            bidi_character_test(mut t, read(a[1], "BidiCharacterTest.txt")?)
+        } else if a[0] == "variation" {
+            segment_test(mut t, read(a[1], "emoji-variation-sequences.txt")?)
+        } else if a[0] == "grapheme" || a[0] == "word" || a[0] == "emoji" {
+            let name = if a[0] == "grapheme" { "GraphemeBreakTest.txt" } else if a[0] == "word" { "WordBreakTest.txt" } else { "emoji-test.txt" }
+            segment_test(mut t, read(a[1], name)?)
+        } else if a[0] == "case" {
+            casing_test(mut t, read(a[1], "UnicodeData.txt")?, read(a[1], "SpecialCasing.txt")?)
+        } else if a[0] == "fold" {
+            folding_test(mut t, read(a[1], "CaseFolding.txt")?)
+        } else if a[0] == "norm" {
+            norm_test(mut t, read(a[1], "NormalizationTest.txt")?)
+        } else if a[0] == "line" {
+            line_break_test(mut t, read(a[1], "LineBreakTest.txt")?)
+        } else {
+            std.sys.Stdio.eprintln("no such suite: ${a[0]}")
+            return 2
+        }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            return 2
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("test file is not UTF-8")
+            return 2
+        }
+    }
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    std.sys.Stdio.eprintln("${t.suite}: ${t.run - t.failed} of ${t.run} passed, ${ms} ms")
+    if t.failed == 0 && t.run > 0 { 0 } else { 1 }
+}
+
+priv fn read(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("$dir/$name")?
+}
+
+/// A line without its comment and outer white space.
+pub fn body(line: str) -> str {
+    let end = line.find("#") catch { NotFound => line.len() }
+    line[0..end].trim()
+}
+
+pub fn hex(s: str) -> u32 {
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d = if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 }
+        v = v * 16 + d.to_u32()
+    }
+    v
+}
+
+/// The text of code points written in hex with spaces between.
+pub fn text_of(s: str) -> str {
+    let b: Vec<u8> = []
+    for w in s.split(" ") {
+        if w.len() > 0 { let _ = b.push_scalar(hex(w)) }
+    }
+    std.bytes.to_str(b) ?? ""
+}

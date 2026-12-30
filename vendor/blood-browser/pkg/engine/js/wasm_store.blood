@@ -1,0 +1,199 @@
+namespace js.wasm
+
+// No native pointers into JS arenas survive a host call. Reference slots
+// contain actual tagged JS values, including null and external primitives.
+@derive(Copy)
+priv struct Slot { lo: u64 = 0, hi: u64 = 0 }
+priv struct Instance {
+    module: u32
+    funcs: Vec<js.Value> = []
+    hosts: Vec<js.Value> = []
+    memory: Vec<u32> = []
+    tables: Vec<u32> = []
+    globals: Vec<u32> = []
+    tags: Vec<u32> = []
+    data: Vec<bool> = []
+    elements: Vec<Vec<Slot>> = []
+}
+priv struct Mem { limits: Limits, obj: js.Value, buffer: js.Value, index: u32 }
+priv struct Table { limits: Limits, obj: js.Value, items: Vec<Slot> }
+priv struct Cell { t: u8, writable: bool, obj: js.Value, value: Slot }
+priv struct Tag { obj: js.Value, sig: Sig }
+priv struct Realm { dispatcher: u32, proto: Vec<js.Value> }
+@derive(Copy)
+priv struct Target { instance: u32, func: u32 }
+
+pub struct Store {
+    realms: Vec<Realm> = []
+    modules: Vec<Module> = []
+    instances: Vec<Instance> = []
+    mem: Vec<Mem> = []
+    tables: Vec<Table> = []
+    globals: Vec<Cell> = []
+    tags: Vec<Tag> = []
+    functions: Map<u64, Target> = Map.new()
+}
+
+/// Like retained JS bytecode, module records and their instances are
+/// runtime-scoped. Trace mutable references in place, never a history of
+/// everything that passed through a global or a table.
+pub fn trace(mut rt: js.Runtime) {
+    for i in 0..rt.wasm.mem.len() {
+        rt.mark(rt.wasm.mem[i].buffer)
+        rt.mark(rt.wasm.mem[i].obj)
+    }
+    for i in 0..rt.wasm.globals.len() {
+        rt.mark(rt.wasm.globals[i].obj)
+        if reference(rt.wasm.globals[i].t) { rt.mark(js.Value { bits: rt.wasm.globals[i].value.lo }) }
+    }
+    for i in 0..rt.wasm.tags.len() { rt.mark(rt.wasm.tags[i].obj) }
+    for i in 0..rt.wasm.tables.len() {
+        rt.mark(rt.wasm.tables[i].obj)
+        for j in 0..rt.wasm.tables[i].items.len() { rt.mark(js.Value { bits: rt.wasm.tables[i].items[j].lo }) }
+    }
+    for i in 0..rt.wasm.instances.len() {
+        for j in 0..rt.wasm.instances[i].funcs.len() { rt.mark(rt.wasm.instances[i].funcs[j]) }
+        for j in 0..rt.wasm.instances[i].hosts.len() { rt.mark(rt.wasm.instances[i].hosts[j]) }
+        for j in 0..rt.wasm.instances[i].elements.len() {
+            for k in 0..rt.wasm.instances[i].elements[j].len() {
+                rt.mark(js.Value { bits: rt.wasm.instances[i].elements[j][k].lo })
+            }
+        }
+    }
+}
+
+priv fn account(mut rt: js.Runtime, bytes: u64) fails { js.Throw } {
+    rt.metadata_bytes += bytes
+    rt.charge(bytes)
+    rt.poll()?
+}
+
+priv fn proto(rt: js.Runtime, kind: u32) -> js.Value { rt.wasm.realms[rt.realm].proto[kind] }
+priv fn dispatcher(rt: js.Runtime) -> u32 { rt.wasm.realms[rt.realm].dispatcher }
+priv fn wrapper(mut rt: js.Runtime, kind: u32, ix: u32) -> js.Value {
+    rt.new_state_object(proto(rt,kind),800+kind,[js.Value.raw(ix.to_u64())])
+}
+priv fn unwrap(mut rt: js.Runtime, obj: js.Value, kind: u32) -> u32 fails { js.Throw } {
+    if !rt.is_state(obj,800+kind) { fail rt.type_error("Incompatible WebAssembly object") }
+    rt.hidden(obj,1).ix()
+}
+
+priv fn error(mut rt: js.Runtime, kind: u32, msg: str) -> js.Throw {
+    let v = rt.new_error(js.P_ERROR,msg)
+    rt.change_proto(v.ix(),proto(rt,kind).ix())
+    js.Throw { v }
+}
+priv fn trap(mut rt: js.Runtime, msg: str) -> js.Throw { error(mut rt,8,msg) }
+priv fn link_error(mut rt: js.Runtime) -> js.Throw { error(mut rt,7,"Incompatible WebAssembly import") }
+
+priv fn zero(t: u8) -> Slot { if reference(t) { Slot { lo: js.NULL.bits } } else { Slot {} } }
+
+priv fn from_js(mut rt: js.Runtime, t: u8, v: js.Value) -> Slot fails { js.Throw } {
+    let lo = match t {
+        I32 => rt.to_int32(v)?.to_u32().to_u64()
+        I64 => {
+            let b = js.to_big(mut rt,v,false)?
+            let d = rt.bigint_digits(b)
+            let n: u64 = if d.is_empty() { 0 } else { d[0] }
+            if rt.bigint_negative(b) { 0u64.wrapping_sub(n) } else { n }
+        }
+        F32 => rt.to_number(v)?.to_f32().to_bits().to_u64()
+        F64 => rt.to_number(v)?.to_bits()
+        EXTERN | 110 => v.bits
+        109 => {
+            if !v.is_null() && (!v.is_int() || v.as_int() < -1073741824 || v.as_int() > 1073741823) { fail rt.type_error("Expected eqref") }
+            v.bits
+        }
+        FUNC => {
+            if !v.is_null() && !rt.wasm.functions.contains(v.bits) { fail rt.type_error("Expected WebAssembly function") }
+            v.bits
+        }
+        _ => fail rt.type_error("No JavaScript representation for v128")
+    }
+    Slot { lo }
+}
+
+priv fn to_js(mut rt: js.Runtime, t: u8, x: Slot) -> js.Value fails { js.Throw } {
+    let a = x.lo
+    match t {
+        I32 => js.Value.int(a.to_i32())
+        I64 => {
+            if a == 0 { return rt.new_bigint(false,[]) }
+            let neg = a.to_i64() < 0
+            rt.new_bigint(neg,[if neg { 0u64.wrapping_sub(a) } else { a }])
+        }
+        F32 => js.Value.num(std.f32.from_bits(a.to_u32()).to_f64())
+        F64 => js.Value.num(std.f64.from_bits(a))
+        FUNC | EXTERN | 110 | 109 => js.Value { bits: a }
+        _ => fail rt.type_error("No JavaScript representation for v128")
+    }
+}
+
+priv fn space(rt: js.Runtime, n: u64) -> bool {
+    n <= 0x7fffffff && n <= rt.heap_limit.saturating_sub(rt.live_bytes+rt.debt)
+}
+
+priv fn memory(mut rt: js.Runtime, limits: Limits) -> u32 fails { js.Throw } {
+    if limits.min > 32767 || !space(rt,limits.min*PAGE) { fail rt.range_error("Memory too large") }
+    let i = rt.wasm.mem.len().to_u32()
+    let obj = wrapper(mut rt,2,i)
+    let buffer = js.wasm_buffer(mut rt,limits.min*PAGE,limits.shared)?
+    let index = rt.hidden(buffer,0).ix()
+    account(mut rt,96)?
+    rt.wasm.mem.push(Mem { limits, obj, buffer, index })
+    i
+}
+
+priv fn pages(rt: js.Runtime, i: u32) -> u64 { rt.buffers[rt.wasm.mem[i].index].len()/PAGE }
+
+priv fn grow(mut rt: js.Runtime, i: u32, n: u64) -> u64 {
+    let old = pages(rt,i)
+    let limits = rt.wasm.mem[i].limits
+    if n > 32767 || old+n > limits.max || old+n > 32767 || !space(rt,n*PAGE) { return std.u64.MAX }
+    let previous = rt.wasm.mem[i].buffer
+    let next = js.wasm_grow(mut rt,previous,n*PAGE) ?? js.UNDEFINED
+    if !next.is_object() { return std.u64.MAX }
+    rt.wasm.mem[i].buffer = next
+    rt.wasm.mem[i].index = rt.hidden(next,0).ix()
+    old
+}
+
+priv fn new_table(mut rt: js.Runtime, limits: Limits, value: Slot) -> u32 fails { js.Throw } {
+    if limits.min > 4000000 || !space(rt,limits.min*16) { fail rt.range_error("Table too large") }
+    let i = rt.wasm.tables.len().to_u32()
+    let obj = wrapper(mut rt,3,i)
+    account(mut rt,96+limits.min*16)?
+    rt.wasm.tables.push(Table { obj, limits, items: Vec.filled(limits.min,value) })
+    i
+}
+
+priv fn grow_table(mut rt: js.Runtime, i: u32, n: u64, x: Slot) -> u64 {
+    let old = rt.wasm.tables[i].items.len()
+    if n > 4000000 || old+n > rt.wasm.tables[i].limits.max || old+n > 4000000 || !space(rt,n*16) { return std.u64.MAX }
+    rt.metadata_bytes += n*16
+    rt.charge(n*16)
+    for _ in 0..n { rt.wasm.tables[i].items.push(x) }
+    old
+}
+
+priv fn global_cell(mut rt: js.Runtime, t: u8, writable: bool, value: Slot) -> u32 fails { js.Throw } {
+    account(mut rt,64)?
+    let i = rt.wasm.globals.len().to_u32()
+    let obj = wrapper(mut rt,4,i)
+    rt.wasm.globals.push(Cell { obj, t, writable, value })
+    i
+}
+
+priv fn tag(mut rt: js.Runtime, move sig: Sig) -> u32 fails { js.Throw } {
+    account(mut rt,96+sig.args.len())?
+    let i = rt.wasm.tags.len().to_u32()
+    let obj = wrapper(mut rt,5,i)
+    rt.wasm.tags.push(Tag { obj, sig: move sig })
+    i
+}
+
+/// Only the dispatch indices and prototypes belong to a Window image.
+/// Never duplicate module records or live instance state.
+pub fn Store.bootstrap(s: Store) -> Store {
+    Store { realms: s.realms.clone() }
+}

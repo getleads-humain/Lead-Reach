@@ -1,0 +1,15 @@
+namespace web
+
+test "page paint reads the parked document selection and drops stale ranges" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { width:160.0,height:60.0,scripts:true,visuals:false })
+    defer p.close()
+    p.host.set_content("<!doctype html><p id=para>test</p>","https://example.test/")
+    let _ = p.evaluate("let r=document.createRange(); r.selectNodeContents(document.getElementById('para')); getSelection().addRange(r)")?
+    let _ = p.screenshot(ShotOptions {})?
+    let n = p.host.doc.find(p.host.doc.root,base.atom.P)
+    let text = p.host.doc.at(n).first
+    assert p.host.paint_cache.selection.lookup(text.ix) == .Some((0u32,4u32))
+    let _ = p.evaluate("getSelection().removeAllRanges()")?
+    let _ = p.screenshot(ShotOptions {})?
+    assert p.host.paint_cache.selection.is_empty()
+}

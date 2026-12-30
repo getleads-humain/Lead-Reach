@@ -1,0 +1,208 @@
+/// WebSocket upgrades use a dedicated connection through the same address policy,
+/// dialer, proxy and TLS code as fetch. http.WsClient owns the frame state, not the socket.
+namespace net
+
+pub struct WsState {
+    live: bool = true
+    opened: bool = false
+    inspect: bool
+    id: ReqId
+    ci: u32 = 0xffff_ffff
+    url: std.url.Url
+    protocols: Vec<str>
+    origin: str
+    nonce: [u8; 16]
+    client: http.WsClient
+}
+
+priv fn Io.ws_find(io: Io, id: ReqId) -> Option<u64> {
+    for i in 0..io.sockets.len() { if io.sockets[i].live && io.sockets[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Io.ws_open(mut io: Io, inspect: bool, id: ReqId, url: str, protocols: Vec<str>, origin: str)
+    needs { std.sys.Fs, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(u) = (try std.url.parse(url)).ok() else { io.refuse(id, .BadUrl, "invalid WebSocket URL"); return }
+    let secure = u.scheme == "wss"
+    if (!secure && u.scheme != "ws") || u.host.is_empty() || u.fragment is .Some(_) || !u.userinfo.is_empty() {
+        io.refuse(id, .BadUrl, "invalid WebSocket URL")
+        return
+    }
+    let port = u.port ?? (if secure { 443 } else { 80 })
+    for b in BAD_PORTS { if b == port { io.refuse(id, .Blocked, "blocked port"); return } }
+    if !origin_allowed(io.config,u) || io.config.block.contains(.WebSocket) ||
+        host_in_list(bare_host(u.host), io.config.block_hosts) || request_blocked(io.config, u.host, "GET", .WebSocket) ||
+        io.open >= MAX_SOCKETS {
+        io.refuse(id, .Blocked, "WebSocket refused by policy")
+        return
+    }
+    if protocols.len() > 128 { io.refuse(id, .Protocol, "too many WebSocket protocols"); return }
+    for i in 0..protocols.len() {
+        if !header_ok(Header { name: protocols[i].clone(), value: "" }) { io.refuse(id, .Protocol, "invalid WebSocket protocol"); return }
+        for j in 0..i { if protocols[i] == protocols[j] { io.refuse(id, .Protocol, "duplicate WebSocket protocol"); return } }
+    }
+    if secure || io.config.proxy_to(secure) is .Some(_) { io.load_roots() }
+    let nonce: [u8; 16] = [0u8; 16]
+    io.rng.take(mut nonce)
+    let host = u.host.clone()
+    let state = WsState { inspect, id, url: move u, protocols: protocols.clone(), origin: net.own(origin), nonce, client: http.WsClient.closed() }
+    let slot = io.sockets.len()
+    for i in 0..slot { if !io.sockets[i].live { slot = i; break } }
+    if slot == io.sockets.len() { io.sockets.push(move state) } else { io.sockets[slot] = move state }
+    let ci = io.conn_open(NONE, host, port, secure, slot.to_u32())
+    io.sockets[slot].ci = ci
+}
+
+/// Let automation add application headers without overriding the handshake or cookie jar.
+priv fn ws_extra(mut headers: Vec<(str, str)>, extra: [Header]) {
+    for h in extra {
+        let name = std.text.ascii_lower_str(h.name)
+        if !header_ok(h) || header_reserved(name) || name == "cookie" || name.starts_with("sec-websocket-") { continue }
+        if headers.find_index({ v => std.text.eq_ignore_ascii_case(v.0, name) }) is .Some(i) {
+            headers[i] = (h.name.clone(), h.value.clone())
+        } else {
+            headers.push((h.name.clone(), h.value.clone()))
+        }
+    }
+}
+
+pub fn Io.ws_connected(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = ci.to_u64()
+    let i = io.conns[c].ws.to_u64()
+    let u = io.sockets[i].url.clone()
+    let origin = io.sockets[i].origin.clone()
+    let headers: Vec<(str, str)> = []
+    if !origin.is_empty() { headers.push(("Origin", origin.clone())) }
+    let page = (try std.url.parse(origin)).ok()
+    let rel: SiteRel = if page is .Some(p) && site_of(p.host) == site_of(u.host) && ((p.scheme == "https") == (u.scheme == "wss")) { .SameSite } else { .Cross }
+    let cookie = io.jar.header(u, rel, false, io.unix)
+    if !cookie.is_empty() { headers.push(("Cookie", move cookie)) }
+    headers.push(("User-Agent", if io.config.user_agent.is_empty() { DEFAULT_USER_AGENT } else { io.config.user_agent.clone() }))
+    ws_extra(mut headers, io.config.headers)
+    let scratch = std.bytes.Bytes.new()
+    let cfg = http.WsClientConfig { max_frame_bytes: io.config.max_body, max_message_bytes: io.config.max_body }
+    let res = try http.WsClient.connect_into(url_authority(u), url_target(u), io.sockets[i].nonce, headers, .None, cfg, mut scratch)
+    let .Ok(client) = move res else { io.conn_fail(ci, .Protocol, "could not construct WebSocket upgrade"); return }
+    io.sockets[i].client = move client
+    // The library takes a single offer. Send the list and bind the validator to
+    // the peer's selection (checked against the list) when the head arrives.
+    if !io.sockets[i].protocols.is_empty() {
+        scratch.truncate(scratch.len() - 2)
+        scratch.push_str("Sec-WebSocket-Protocol: ${std.text.join(io.sockets[i].protocols, ", ")}\r\n\r\n")
+    }
+    if io.sockets[i].inspect {
+        let id = io.sockets[i].id
+        io.emit(.WsHandshake { id, status: 0, reason: "", raw: header_text(scratch) })
+    }
+    io.conns[c].deadline_ns = io.now + std.num.min(io.config.timeout_ms, 1u64 << 40) * 1000000
+    io.soon(io.conns[c].deadline_ns)
+    io.conn_put(c, scratch)
+    let _ = io.conn_flush(ci)
+}
+
+priv fn Io.ws_flush(mut io: Io, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    while io.sockets[i].client.has_pending_reply() {
+        let mask = io.random4()
+        if !io.sockets[i].client.encode_next_reply(mask) { break }
+    }
+    let ci = io.sockets[i].ci
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(io.sockets[i].client.tx_view())
+    io.sockets[i].client.consume_tx(bytes.len())
+    io.conn_put(ci.to_u64(), bytes)
+    io.conn_flush(ci)
+}
+
+priv fn ws_head_text(bytes: [u8], end: u64) -> str { header_text(bytes[..end]) }
+
+pub fn Io.ws_read(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = ci.to_u64()
+    let i = io.conns[c].ws.to_u64()
+    let id = io.sockets[i].id
+    if !io.sockets[i].opened {
+        let result = try read_head(io.conns[c].rx, mut io.conns[c].scan)
+        if result is .Ok(.None) { return }
+        let .Ok(.Some((h, end))) = move result else { io.conn_fail(ci, .Protocol, "malformed upgrade"); return }
+        if io.sockets[i].inspect {
+            let raw = ws_head_text(io.conns[c].rx, end)
+            io.emit(.WsHandshake { id, status: h.status, reason: h.reason.clone(), raw: move raw })
+        }
+        if h.status != 101 {
+            io.conn_fail(ci, .Protocol, "Error during WebSocket handshake: Unexpected response code: ${h.status}")
+            return
+        }
+        let u = io.sockets[i].url.clone()
+        if header_get(h.headers, "sec-websocket-protocol") is .Some(p) {
+            if !io.sockets[i].protocols.contains(p) { io.conn_fail(ci, .Protocol, "unoffered protocol"); return }
+            let scratch = std.bytes.Bytes.new()
+            let cfg = http.WsClientConfig { max_frame_bytes: io.config.max_body, max_message_bytes: io.config.max_body }
+            let client = try http.WsClient.connect_into(url_authority(u), url_target(u), io.sockets[i].nonce, [], .Some(net.own(p)), cfg, mut scratch)
+            let .Ok(cl) = move client else { io.conn_fail(ci, .Protocol, "invalid protocol"); return }
+            io.sockets[i].client = move cl
+        }
+        if h.status == 101 {
+            for field in h.headers { if field.name == "set-cookie" { io.set_cookie(u, field.value, .Http, .Same, false, io.unix) } }
+        }
+    }
+    let events: Vec<http.WsEvent> = []
+    let rx = std.mem.replace(mut io.conns[c].rx, std.bytes.Bytes.new())
+    let r = try io.sockets[i].client.receive(rx, mut events)
+    if !io.ws_flush(i) { return }
+    if r is .Err(err) { io.conn_fail(ci, .Protocol, "WebSocket: $err"); return }
+    for ev in events {
+        match ev {
+            .Opened { protocol } => {
+                io.sockets[i].opened = true
+                io.conns[c].deadline_ns = std.u64.MAX
+                io.emit(.WsOpened { id, protocol: protocol.clone() ?? "" })
+            }
+            .Message(.Text(s)) => io.emit(.WsMessage { id, text: true, bytes: std.bytes.of_str(s) })
+            .Message(.Binary(v)) => io.emit(.WsMessage { id, text: false, bytes: v.clone() })
+            .Closed(close) => {
+                let (code, reason) = match close {
+                    .Clean(.Status { code, reason }) => (code, reason.clone())
+                    .Clean(.NoStatus) => (1005u16, "")
+                    .Abnormal => (1006u16, "")
+                }
+                io.emit(.WsClosed { id, code, reason, clean: code != 1006 })
+                io.sockets[i].live = false
+                io.conn_shut(ci, true)
+                return
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn Io.ws_broken(mut io: Io, ws: u32, kind: ErrorKind, msg: str) {
+    let i = ws.to_u64()
+    let id = io.sockets[i].id
+    if !io.sockets[i].opened { io.refuse(id, kind, msg) }
+    else { io.emit(.WsClosed { id, code: 1006, reason: "", clean: false }) }
+    io.sockets[i].live = false
+    io.sockets[i].client = http.WsClient.closed()
+}
+
+pub fn Io.ws_eof(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll } {
+    io.conn_fail(ci, .Protocol, "WebSocket disconnected")
+}
+
+pub fn Io.ws_send(mut io: Io, id: ReqId, text: bool, bytes: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(i) = io.ws_find(id) else { return }
+    let mask = io.random4()
+    let r = if text { try io.sockets[i].client.send_text(std.text.from_utf8_lossy(bytes), mask) }
+        else { try io.sockets[i].client.send_binary(bytes, mask) }
+    if r is .Err(_) { io.ws_eof(io.sockets[i].ci); return }
+    let _ = io.ws_flush(i)
+}
+
+pub fn Io.ws_close(mut io: Io, id: ReqId, code: u16, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(i) = io.ws_find(id) else { return }
+    let ci = io.sockets[i].ci
+    let mask = io.random4()
+    let close: http.WsClose = if code == 0 { .NoStatus } else { .Status { code, reason: net.own(reason) } }
+    if (try io.sockets[i].client.close(close, mask)) is .Err(_) { io.ws_eof(ci); return }
+    io.conns[ci.to_u64()].deadline_ns = io.now + 5000000000
+    io.soon(io.conns[ci.to_u64()].deadline_ns)
+    let _ = io.ws_flush(i)
+}

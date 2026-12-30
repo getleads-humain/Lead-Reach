@@ -1,0 +1,28 @@
+namespace css
+
+test "fractional border widths round down in device pixels before layout" {
+    let d = dom.Document.new()
+    let n = d.create_element("i")
+    d.append(d.root,n)
+    d.set_attr(n,base.atom.STYLE,"font-size:16px;border:.3em solid transparent;border-left-width:.1px")
+    for scale in [1.0f32,2.0] {
+        let e = Engine.new(Media { resolution:scale })
+        let st = e.style_all(mut d)
+        let edges = st.pool[st.of_node[n.ix]].border
+        assert edges[0].width == (if scale == 1.0 { 4.0 } else { 4.5 })
+        assert edges[3].width == 1.0/scale
+    }
+}
+
+test "fractional border lengths snap before intrinsic sizing, after unit conversion" {
+    let d = dom.Document.new()
+    let x = d.create_element("i")
+    d.append(d.root,x)
+    d.set_attr(x,base.atom.STYLE,"font-size:16px;border-style:solid;border-width:.3em .2px 0 calc(1px + 1.75px)")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s,x,.None,"border-top-width") == "4px"
+    assert computed_text(s,x,.None,"border-right-width") == "1px"
+    assert computed_text(s,x,.None,"border-bottom-width") == "0px"
+    assert computed_text(s,x,.None,"border-left-width") == "2px"
+}

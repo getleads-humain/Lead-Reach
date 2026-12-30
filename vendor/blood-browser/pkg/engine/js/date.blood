@@ -1,0 +1,132 @@
+/// ECMAScript time values are doubles in milliseconds. Use integers only after
+/// TimeClip; constructor and setter arguments can overflow or cancel.
+namespace js.date
+
+pub const LIMIT: f64 = 8640000000000000.0
+priv const DAY: i64 = 86400000
+
+pub fn clip(t: f64) -> f64 {
+    if t.abs() <= LIMIT { t.trunc() + 0.0 } else { js.num.NAN }
+}
+
+pub fn full_year(y: f64) -> f64 {
+    let n = y.trunc()
+    if n >= 0.0 && n <= 99.0 { n + 1900.0 } else { y }
+}
+
+pub fn make_day(y: f64, m: f64, d: f64) -> f64 {
+    if !(y.abs() <= 1000000.0 && m.abs() <= 10000000.0 && d.is_finite()) { return js.num.NAN }
+    let month = m.to_i64()
+    let mm = (month % 12 + 12) % 12
+    let year = y.to_i64() + (month - mm) / 12
+    let first = std.time.Date { year: year.to_i32(), month: std.time.Month((mm + 1).to_u8()), day: 1 }
+    (std.time.days_from_civil(first) - 1).to_f64() + d.trunc()
+}
+
+pub fn make_time(h: f64, m: f64, s: f64, ms: f64) -> f64 {
+    h.trunc() * 3600000.0 + m.trunc() * 60000.0 + s.trunc() * 1000.0 + ms.trunc()
+}
+
+pub fn make_date(days: f64, time: f64) -> f64 {
+    let result = days * 86400000.0 + time
+    if result.is_finite() { result } else { js.num.NAN }
+}
+
+/// Month is zero-based, Sunday is 0.
+@derive(Copy)
+pub struct Parts {
+    pub year: i32, pub month: u8, pub day: u8, pub weekday: u8
+    pub hour: u8, pub minute: u8, pub second: u8, pub ms: u16
+}
+
+pub fn parts(t: i64) -> Parts {
+    let clock = (t % DAY + DAY) % DAY
+    let days = t / DAY - (if t % DAY < 0 { 1 } else { 0 })
+    let d = std.time.civil_from_days(days)
+    Parts {
+        year: d.year, month: d.month - 1, day: d.day, weekday: ((days % 7 + 11) % 7).to_u8()
+        hour: (clock / 3600000).to_u8(), minute: (clock / 60000 % 60).to_u8()
+        second: (clock / 1000 % 60).to_u8(), ms: (clock % 1000).to_u16()
+    }
+}
+
+pub fn local_time(t: f64, zone: Zone) -> f64 {
+    if !(t.abs() <= LIMIT) { return js.num.NAN }
+    t + zone.offset_at((t / 1000.0).floor().to_i64()).to_f64() * 1000.0
+}
+
+/// Local -> UTC. Pick the earlier instant in an overlap and move forward
+/// by the gap when the clock jumps. Both use the offset before the change.
+pub fn utc(local: f64, zone: Zone) -> f64 {
+    if !(local.abs() <= LIMIT + 86400000.0) { return js.num.NAN }
+    let s = (local / 1000.0).floor().to_i64()
+    let early = zone.offset_at(s - 86400).to_i64()
+    let late = zone.offset_at(s + 86400).to_i64()
+    if early == late || zone.offset_at(s - early).to_i64() == early || zone.offset_at(s - late).to_i64() != late {
+        return local - early.to_f64() * 1000.0
+    }
+    local - late.to_f64() * 1000.0
+}
+
+priv fn pad(n: i64, width: u64) -> str {
+    let digits = std.text.show(n)
+    if digits.len() >= width { return digits }
+    let out = ""
+    for i in digits.len()..width { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn year_text(y: i32, iso: bool) -> str {
+    let v = y.to_i64()
+    if iso && (v < 0 || v > 9999) {
+        return if v < 0 { "-${pad(0 - v, 6)}" } else { "+${pad(v, 6)}" }
+    }
+    if v < 0 { "-${pad(0 - v, 4)}" } else { pad(v, 4) }
+}
+
+priv fn clock_text(p: Parts) -> str {
+    "${pad(p.hour.to_i64(), 2)}:${pad(p.minute.to_i64(), 2)}:${pad(p.second.to_i64(), 2)}"
+}
+
+priv fn weekday(p: Parts) -> str {
+    let names: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    names[p.weekday.to_u64()].clone()
+}
+
+priv fn month_name(p: Parts) -> str { std.time.month_short(std.time.Month(p.month + 1)) }
+
+/// None means toISOString must throw RangeError.
+pub fn iso_string(t: f64) -> Option<str> {
+    if !(t.abs() <= LIMIT) { return .None }
+    let p = parts(t.to_i64())
+    let date = "${year_text(p.year, true)}-${pad(p.month.to_i64() + 1, 2)}-${pad(p.day.to_i64(), 2)}"
+    .Some("${date}T${clock_text(p)}.${pad(p.ms.to_i64(), 3)}Z")
+}
+
+pub fn utc_string(t: f64) -> str {
+    if !(t.abs() <= LIMIT) { return "Invalid Date" }
+    let p = parts(t.to_i64())
+    "${weekday(p)}, ${pad(p.day.to_i64(), 2)} ${month_name(p)} ${year_text(p.year, false)} ${clock_text(p)} GMT"
+}
+
+pub fn date_string(t: f64, zone: Zone) -> str {
+    if !(t.abs() <= LIMIT) { return "Invalid Date" }
+    let p = parts(local_time(t, zone).to_i64())
+    "${weekday(p)} ${month_name(p)} ${pad(p.day.to_i64(), 2)} ${year_text(p.year, false)}"
+}
+
+pub fn time_string(t: f64, zone: Zone) -> str {
+    if !(t.abs() <= LIMIT) { return "Invalid Date" }
+    let offset = zone.offset_at((t / 1000.0).floor().to_i64()).to_i64()
+    let p = parts(t.to_i64() + offset * 1000)
+    let sign = if offset < 0 { "-" } else { "+" }
+    let minutes = (if offset < 0 { 0 - offset } else { offset }) / 60
+    let label = zone.label(offset)
+    "${clock_text(p)} GMT$sign${pad(minutes / 60, 2)}${pad(minutes % 60, 2)} ($label)"
+}
+
+pub fn to_string(t: f64, zone: Zone) -> str {
+    if !(t.abs() <= LIMIT) { return "Invalid Date" }
+    "${date_string(t, zone)} ${time_string(t, zone)}"
+}

@@ -1,0 +1,28 @@
+namespace paint
+
+test "individual transform resets do not trap a fixed overlay behind a lower sibling" {
+    for rule in ["translate:none","rotate:none","scale:none","all:initial;display:block","translate:0px","rotate:0deg"] {
+        let d = dom.Document.new()
+        let root = d.create_element("html")
+        let holder = d.create_element("div")
+        let overlay = d.create_element("div")
+        let sibling = d.create_element("div")
+        d.append(d.root,root)
+        d.append(root,holder)
+        d.append(holder,overlay)
+        d.append(root,sibling)
+        d.set_attr(holder,base.atom.STYLE,rule)
+        d.set_attr(overlay,base.atom.STYLE,"position:fixed;inset:0;background:lime;z-index:10")
+        d.set_attr(sibling,base.atom.STYLE,"position:relative;height:40px;background:red;z-index:3")
+        let e = css.Engine.new(css.Media {})
+        let st = e.style_all(mut d)
+        let db = fonts.FontDb.new()
+        let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:40.0,h:40.0 } })
+        let sc = build(t,d,st)
+        let root_kids = sc.items[0].kids
+        let last = sc.items[root_kids[root_kids.len()-1]].box
+        // Explicit identities, unlike none, do create stacking contexts.
+        let identity = rule == "translate:0px" || rule == "rotate:0deg"
+        assert last == t.of_node[if identity { sibling.ix } else { overlay.ix }]
+    }
+}

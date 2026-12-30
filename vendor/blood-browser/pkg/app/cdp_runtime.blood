@@ -1,0 +1,512 @@
+/// The `Runtime` domain: evaluation, remote objects, exceptions, console events and bindings.
+namespace app
+
+/// A command whose answer waits for a promise.
+priv struct PromiseWait { session: u32, id: i64, promise: js.Root, doc: u32, how: Give }
+
+/// How a client wants a value: by reference, or as JSON.
+@derive(Copy)
+priv struct How { by_value: bool = false, preview: bool = false }
+
+priv struct Give {
+    ctx: u32
+    by_value: bool
+    group: str
+    /// Milliseconds the code may run, 0 for as long as it likes.
+    limit: u64 = 0
+    deep: Option<Deep> = .None
+}
+
+/// Change one entry of a map where it is.
+priv fn edit<T>(mut m: Map<u64, T>, k: u64, f: (mut T) -> () from { f }) {
+    if m.index_of_opt(k) is .Some(i) { m.with_value_mut(i, f) }
+}
+
+/// The `result` of an evaluation.
+priv fn give(mut rt: js.Runtime, v: js.Value, how: Give, mut b: Book) -> Got {
+    if how.deep is .Some(o) {
+        let made = remote(mut rt, v, how.ctx, mut b)
+        let all = deep_text(mut rt, v, o)
+        return .Json("${made[..made.len() - 1]},\"deepSerializedValue\":$all}")
+    }
+    if !how.by_value || !(v.is_object() || v.is_symbol()) { return .Json(remote(mut rt, v, how.ctx, mut b)) }
+    if v.is_symbol() { return .Failed(cdp_fail("Object couldn't be returned by value")) }
+    let out = std.bytes.Bytes.new()
+    let most: u32 = 0
+    match try by_value(mut rt, v, mut out, 0, mut most) {
+        .Ok(_) => {}
+        .Err(e) => return .Failed(CdpError { code: e.code, message: e.message.clone() })
+    }
+    // Chrome's wire format gives up here, and libraries rely on its limit.
+    if most > MAX_NESTING { return .Failed(cdp_fail("Failed to convert response to JSON: CBOR: stack limit exceeded")) }
+    let kind = if rt.is_callable(v) { "function" } else { "object" }
+    .Json("{\"type\":\"$kind\",\"value\":${out.to_str() ?? "null"}}")
+}
+
+/// Something to run in a heap.
+priv enum Code {
+    Script { source: str, name: str }
+    /// Call the function `text` declares, compiled now unless `known`.
+    Call { text: str, known: Option<js.Root>, on: Arg, args: Vec<Arg> }
+    Held(js.Root)
+}
+
+priv fn run_code(mut rt: js.Runtime, code: Code, mut made: Option<js.Root>) -> js.Value fails { js.Throw } {
+    match code {
+        .Script { source, name } => { let held = rt.relax(); defer { rt.restrict(held) }; rt.eval_script(source, name)? }
+        .Held(r) => rt.rooted(r)
+        .Call { text, known, on, args } => {
+            let f = js.UNDEFINED
+            if known is .Some(k) { f = rt.rooted(k) } else {
+                f = rt.eval_script("($text\n)", source_name(text))?
+                if !rt.is_callable(f) { fail rt.type_error("Given expression does not evaluate to a function") }
+            }
+            let this = arg_value(mut rt, on)
+            let values: Vec<js.Value> = []
+            for a in args { values.push(arg_value(mut rt, a)) }
+            // The call keeps its function and arguments on the stack.
+            let held = rt.relax()
+            defer { rt.restrict(held) }
+            rt.call(f, this, values)?
+        }
+    }
+}
+
+priv fn result_of(mut rt: js.Runtime, v: js.Value, how: Give, mut b: Book) -> Got {
+    match give(mut rt, v, how, mut b) { .Json(t) => .Json("{\"result\":$t}"), .Failed(e) => .Failed(CdpError { code: e.code, message: e.message.clone() }), .Wait(r) => .Wait(r) }
+}
+
+priv fn threw_of(mut rt: js.Runtime, v: js.Value, how: Give, n: u64, promise: bool, mut b: Book) -> Got {
+    b.threw = true
+    let x = exception_json(mut rt, v, how.ctx, n, promise, mut b)
+    let o = remote(mut rt, v, how.ctx, mut b)
+    .Json("{\"result\":$o,\"exceptionDetails\":$x}")
+}
+
+priv fn run_got(mut rt: js.Runtime, code: Code, how: Give, await_it: bool, n: u64, mut made: Option<js.Root>, mut b: Book) -> Got {
+    match try run_code(mut rt, code, mut made) {
+        .Ok(v) => if await_it && v.is_object() && is_thenable(mut rt, v) { wait_for(mut rt, v) } else { result_of(mut rt, v, how, mut b) }
+        .Err(e) => threw_of(mut rt, e.v, how, n, false, mut b)
+    }
+}
+
+/// Run code in a world. The answer, or `None` when it waits for a promise.
+priv fn run_in(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, await_it: bool, code: Code) -> Option<str> fails { CdpError } {
+    let made: Option<js.Root> = .None
+    run_keep(mut c, mut p, session, id, how, await_it, code, mut made)?
+}
+
+priv fn run_keep(mut c: Cdp, mut p: web.Page, session: u32, id: i64, how: Give, await_it: bool, code: Code, mut made: Option<js.Root>) -> Option<str> fails { CdpError } {
+    let frame = find_world(c, how.ctx) ?? fail cdp_fail("Cannot find context with specified id")
+    let doc = c.frames[frame].doc
+    let b = Book { next: c.next_object, made: [] }
+    c.exceptions += 1
+    let h = open_context(c, mut p, how.ctx)?
+    if how.limit > 0 { p.runtimes[h.ix].set_deadline(std.perf.now_ns() + how.limit * 1_000_000) }
+    p.runtimes[h.ix].host.tools.asked = true
+    let got = run_got(mut p.runtimes[h.ix], code, how, await_it, c.exceptions, mut made, mut b)
+    p.runtimes[h.ix].host.tools.asked = false
+    if p.runtimes[h.ix].terminated { c.damaged = true }
+    if how.limit > 0 {
+        let late = p.runtimes[h.ix].terminated
+        // Jobs it left behind, and everything later, run free of the limit.
+        p.runtimes[h.ix].set_deadline(0)
+        if late {
+            p.close_heap(h)
+            c.keep(b, doc, how.ctx, how.group, session)
+            fail cdp_fail("Execution was terminated")
+        }
+    }
+    p.close_heap(h)
+    c.keep(b, doc, how.ctx, how.group, session)
+    match got {
+        .Json(t) => .Some(t.clone())
+        .Failed(e) => fail CdpError { code: e.code, message: e.message.clone() }
+        .Wait(r) => {
+            c.waits.push(PromiseWait { session, id, promise: r, doc, how: how.clone() })
+            .None
+        }
+    }
+}
+
+priv fn is_thenable(mut rt: js.Runtime, v: js.Value) -> bool {
+    if rt.class_of(v) == js.CLASS_PROMISE { return true }
+    let f = rt.get(v, js.sym.THEN) ?? js.UNDEFINED
+    rt.is_callable(f)
+}
+
+priv fn wait_for(mut rt: js.Runtime, v: js.Value) -> Got {
+    if rt.class_of(v) == js.CLASS_PROMISE {
+        rt.set_hidden(v, 4, js.TRUE)
+        return Got.Wait(rt.root(v))
+    }
+    let p = rt.new_promise()
+    rt.resolve(p, v)
+    // Whoever asked hears of a rejection; it isn't uncaught.
+    rt.set_hidden(p, 4, js.TRUE)
+    Got.Wait(rt.root(p))
+}
+
+/// What `promise` came to, or `Wait` while it hasn't.
+priv fn settled(mut rt: js.Runtime, promise: js.Root, how: Give, n: u64, mut b: Book) -> Got {
+    let v = rt.rooted(promise)
+    let state = rt.hidden(v, 0).bits
+    if state == 0 { return .Wait(promise) }
+    let r = rt.hidden(v, 1)
+    rt.unroot(promise)
+    if state == 1 { result_of(mut rt, r, how, mut b) } else { threw_of(mut rt, r, how, n, true, mut b) }
+}
+
+/// Answer the commands whose promises have settled.
+priv fn check_waits(mut c: Cdp, mut p: web.Page) {
+    let i: u64 = 0
+    while i < c.waits.len() {
+        let promise = c.waits[i].promise
+        let how = c.waits[i].how.clone()
+        let doc = c.waits[i].doc
+        let sess = c.waits[i].session
+        let b = Book { next: c.next_object, made: [] }
+        let n = c.exceptions + 1
+        let h = open_context(c, mut p, how.ctx) catch { CdpError { .. } => { i += 1; continue } }
+        let got = settled(mut p.runtimes[h.ix], promise, how, n, mut b)
+        p.close_heap(h)
+        c.keep(b, doc, how.ctx, how.group, sess)
+        if got is .Wait(_) { i += 1; continue }
+        let w = c.waits.remove(i) catch { NotFound {} => return }
+        match got {
+            .Json(t) => { c.exceptions = n; c.answer(w.session, w.id, .Ok(t.clone())) }
+            .Failed(e) => c.answer(w.session, w.id, .Err(CdpError { code: e.code, message: e.message.clone() }))
+            .Wait(_) => {}
+        }
+    }
+}
+
+priv fn event_doc(e: web.ToolEvent) -> u32 {
+    match e { .Refused { doc, .. } => doc, .History { doc, .. } => doc, .Console { doc, .. } => doc, .Exception { doc, .. } => doc, .Binding { doc, .. } => doc, .Chooser { doc, .. } => doc, .Log { doc, .. } => doc, .Issue { doc, .. } => doc }
+}
+
+/// Events of this window. A worker's document belongs to no window: its frame record tells.
+priv fn take_events(c: Cdp, mut p: web.Page) -> Vec<web.ToolEvent> {
+    if c.early { return [] }
+    let all = std.mem.take(mut p.host.tools.events)
+    if p.host.tops.is_empty() { return all }
+    let mine: Vec<web.ToolEvent> = []
+    for e in move all {
+        let doc = event_doc(e)
+        let own = if p.host.is_worker(doc) { c.frames.any({ f => f.live && f.doc == doc }) } else { p.host.window_of(doc) == c.window }
+        if own { mine.push(move e) } else { p.host.tools.events.push(move e) }
+    }
+    mine
+}
+
+/// Send a console call or an exception, and keep it for sessions that turn `Runtime` on later: Chrome
+/// tells them the last thousand of the page.
+pub fn Cdp.say_runtime(mut c: Cdp, doc: u32, method: str, params: str) {
+    let frame = c.frame_of_doc(doc)
+    let home = c.home_of(frame)
+    if params.starts_with("{\"type\":\"clear\"") { c.past.retain { x => x.home != home } }
+    if c.past.len() >= 1000 { let _ = try c.past.remove(0) }
+    c.past.push(Said { home, method: base.own(method), params: base.own(params) })
+    c.emit_in(frame, .Runtime, method, params)
+}
+
+/// Console calls, exceptions and binding calls since the last turn.
+/// True when the open heap holds these. If not, a navigation has replaced the document that made them.
+priv fn holds(rt: js.Runtime, held: [js.Root]) -> bool {
+    for r in held { if !rt.owns(r) { return false } }
+    true
+}
+
+priv fn runtime_events(mut c: Cdp, mut p: web.Page) {
+    if !p.host.tools.drags.is_empty() { tell_drags(mut c, mut p) }
+    let events = take_events(c, mut p)
+    for i in 0..events.len() {
+        match events[i] {
+            .History { doc,url } => if c.driver.session != 0 {
+                let frame = c.frame_of_doc(doc)
+                if frame < c.frames.len() && c.frames[frame].doc == doc {
+                    c.emit_to(c.driver.session,"Driver.historyUpdated","{\"context\":${q(c.frames[frame].id)},\"url\":${q(url)}}")
+                }
+            }
+            .Console { doc, world, kind, args, stack, at } => {
+                if kind == "timeStamp" {
+                    let title = ""
+                    if p.open_heap(doc) is .Some(h) {
+                        for k in 0..args.len() {
+                            if k == 0 && holds(p.runtimes[h.ix], args) { let v = p.runtimes[h.ix].rooted(args[0]); title = p.runtimes[h.ix].describe(v) }
+                            p.runtimes[h.ix].unroot(args[k])
+                        }
+                        p.close_heap(h)
+                    }
+                    let text = "{\"metrics\":${page_metrics(p)},\"title\":${q(title)}}"
+                    for k in 0..c.sess.len() { if c.sess[k].metrics { let to = c.sess[k].ix; c.emit_to(to, "Performance.metrics", text) } }
+                    continue
+                }
+                let ctx = world_by_key(mut c, c.frame_of_doc(doc), world)
+                let b = Book { next: c.next_object, made: [] }
+                let listed: Vec<str> = []
+                if p.open_heap(doc) is .Some(h) {
+                    if !holds(p.runtimes[h.ix], args) { p.close_heap(h); continue }
+                    if c.driver.session != 0 {
+                        let said = log_values(mut c, mut p.runtimes[h.ix], doc, ctx, args)
+                        c.emit_to(c.driver.session, "Driver.logArgs", said)
+                    }
+                    for a in args {
+                        let v = p.runtimes[h.ix].rooted(a)
+                        let made = remote(mut p.runtimes[h.ix], v, ctx, mut b)
+                        listed.push(with_preview(mut p.runtimes[h.ix], v, made))
+                        p.runtimes[h.ix].unroot(a)
+                    }
+                    p.close_heap(h)
+                }
+                c.keep(b, doc, ctx, "console")
+                let name: str = match kind { "warn" => "warning", "group" => "startGroup", "groupCollapsed" => "startGroupCollapsed", "groupEnd" => "endGroup", "timeLog" => "log", "countReset" => "warning", _ => kind.clone() }
+                c.say_runtime(doc, "Runtime.consoleAPICalled", "{\"type\":\"$name\",\"args\":[${std.text.join(listed, ",")}],\"executionContextId\":$ctx,\"timestamp\":${num(at)},\"stackTrace\":{\"callFrames\":${call_frames(stack)}}}")
+            }
+            .Refused { doc, url, kind, why } => {
+                if !c.wanted(.Network) { continue }
+                let f = c.frame_of_doc(doc)
+                c.refusals += 1
+                let id = "${c.id[..6]}.r${c.refusals}"
+                let req = net.Request { url: url.clone(), referrer: c.frames[f].url.clone(), dest: match kind { "Script" => .Script, "Stylesheet" => .Style, "Image" => .Image, "Font" => .Font, "Media" => .Media, "Fetch" => .Fetch, _ => .Other } }
+                let stamp = num(mono())
+                c.emit_in(f, .Network, "Network.requestWillBeSent", "{\"requestId\":\"$id\",\"loaderId\":${q(c.frames[f].loader)},\"documentURL\":${q(c.frames[f].url)},\"request\":${request_json(c, req)},\"timestamp\":$stamp,\"wallTime\":${num(p.host.io.now_ms() / 1000.0)},\"initiator\":{\"type\":\"script\"},\"redirectHasExtraInfo\":false,\"type\":\"$kind\",\"frameId\":\"${c.frames[frame_for_clients(c, f)].id}\"}")
+                c.emit_in(f, .Network, "Network.loadingFailed", "{\"requestId\":\"$id\",\"timestamp\":$stamp,\"type\":\"$kind\",\"errorText\":\"\",\"canceled\":false,\"blockedReason\":\"$why\"}")
+            }
+            .Exception { doc, world, value, promise, at, .. } => {
+                let ctx = world_by_key(mut c, c.frame_of_doc(doc), world)
+                let b = Book { next: c.next_object, made: [] }
+                c.damaged = true
+                c.exceptions += 1
+                let n = c.exceptions
+                let h = p.open_heap(doc) ?? continue
+                if !holds(p.runtimes[h.ix], [value]) { p.close_heap(h); continue }
+                let v = p.runtimes[h.ix].rooted(value)
+                let x = exception_json(mut p.runtimes[h.ix], v, ctx, n, promise, mut b, true)
+                p.runtimes[h.ix].unroot(value)
+                p.close_heap(h)
+                c.keep(b, doc, ctx, "")
+                c.say_runtime(doc, "Runtime.exceptionThrown", "{\"timestamp\":${num(at)},\"exceptionDetails\":$x}")
+            }
+            .Log { doc, source, level, text, url, failed } => {
+                if failed != 0 { request_failed(mut c, failed, "net::ERR_BLOCKED_BY_RESPONSE", false) }
+                let _ = doc
+                c.emit(.Log, "Log.entryAdded", "{\"entry\":{\"source\":\"$source\",\"level\":\"$level\",\"text\":${q(text)},\"timestamp\":${num(p.host.io.now_ms())},\"url\":${q(url)}}}")
+            }
+            .Issue { doc, directive, blocked, report } => {
+                let fid = c.frames[c.frame_of_doc(doc)].id.clone()
+                let how = if blocked == "inline" { "kInlineViolation" } else if blocked == "eval" { "kEvalViolation" } else { "kURLViolation" }
+                let url = if how == "kURLViolation" { "\"blockedURL\":${q(blocked)}," } else { "" }
+                let text = "{\"issue\":{\"code\":\"ContentSecurityPolicyIssue\",\"details\":{\"contentSecurityPolicyIssueDetails\":{$url\"violatedDirective\":${q(directive)},\"isReportOnly\":$report,\"contentSecurityPolicyViolationType\":\"$how\",\"frameAncestor\":{\"frameId\":\"$fid\"}}}}}"
+                for i in 0..c.sess.len() { if c.sess[i].issues { let s = c.sess[i].ix; c.emit_to(s, "Audits.issueAdded", text) } }
+            }
+            .Chooser { doc, node, many } => if c.wanted(.FileChooser) {
+                let fid = c.frames[c.frame_of_doc(doc)].id.clone()
+                c.emit_in(c.frame_of_doc(doc), .FileChooser, "Page.fileChooserOpened", "{\"frameId\":\"$fid\",\"mode\":\"${if many { "selectMultiple" } else { "selectSingle" }}\",\"backendNodeId\":${node_number(doc, node)}}")
+            }
+            .Binding { doc, world, name, payload } => {
+                let ctx = world_by_key(mut c, c.frame_of_doc(doc), world)
+                c.emit_in(c.frame_of_doc(doc), .Runtime, "Runtime.bindingCalled", "{\"name\":${q(name)},\"payload\":${q(payload)},\"executionContextId\":$ctx}")
+            }
+        }
+    }
+}
+
+/// Objects nested deeper than this don't fit in an answer.
+priv const MAX_NESTING: u32 = 297
+
+priv fn give_of(c: Cdp, v: std.json.Value, ctx: u32) -> Give {
+    let ser = j_at(v, "serializationOptions")
+    let deep: Option<Deep> = .None
+    if j_str(ser, "serialization") == "deep" && find_world(c, ctx) is .Some(f) {
+        let more = j_at(ser, "additionalParameters")
+        deep = .Some(Deep {
+            max: j_num(ser, "maxDepth", -1.0).to_i64(), nodes: j_num(more, "maxNodeDepth", 0.0).to_i64()
+            doc: c.frames[f].doc, loader: c.frames[f].loader.clone(), frame: c.frames[f].id.clone()
+        })
+    }
+    Give { ctx, by_value: j_bool(v, "returnByValue", false) || j_str(ser, "serialization") == "json", group: j_str(v, "objectGroup"), limit: std.num.min(j_num(v, "timeout", 0.0).to_u64(), 86_400_000), deep }
+}
+
+/// The `sourceURL` a script names itself by.
+priv fn source_name(text: str) -> str {
+    let at = text.rfind("//# sourceURL=") ?? return ""
+    let rest = base.own(text[at + 14..])
+    let end = rest.find("\n") ?? rest.len()
+    // A quoted eval source in the arguments of a function wrapper does
+    // not name the wrapper. Keep debugger labels containing spaces.
+    let name = rest[..end].trim()
+    if name.contains("'") || name.contains("\"") { return "" }
+    base.own(name)
+}
+
+priv fn runtime_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    if j_bool(v, "userGesture", false) { p.user_gesture() }
+    match method {
+        "Runtime.enable" => {
+            let was = false
+            for i in 0..c.sess.len() { if c.sess[i].ix == session { was = c.sess[i].runtime; c.sess[i].runtime = true } }
+            if !was {
+                for i in 0..c.worlds.len() {
+                    let f = c.worlds[i].frame
+                    if !c.reaches(c.home_of(f)) { continue }
+                    let t = context_json(c, c.worlds[i])
+                    c.emit_to(session, "Runtime.executionContextCreated", t)
+                }
+                for i in 0..c.past.len() {
+                    if !c.reaches(c.past[i].home) { continue }
+                    let method = c.past[i].method.clone()
+                    let params = c.past[i].params.clone()
+                    c.emit_to(session, method, params)
+                }
+            }
+        }
+        "Runtime.disable" => { for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].runtime = false } } }
+        "Runtime.evaluate" => {
+            let ctx = world_param(c, v, "contextId")?
+            let source = j_str(v, "expression")
+            let how = give_of(c, v, ctx)
+            let name = source_name(source)
+            let helpers = if j_bool(v, "includeCommandLineAPI", false) { add_helpers(mut c, mut p, ctx) } else { "" }
+            defer { drop_helpers(mut c, mut p, ctx, helpers) }
+            return run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Script { source, name })?
+        }
+        "Runtime.callFunctionOn" => return call_function(mut c, mut p, session, id, v)?
+        "Runtime.getProperties" => return .Some(get_properties(mut c, mut p, session, v)?)
+        "Runtime.releaseObject" => {
+            let o = j_str(v, "objectId")
+            let _ = find_object(c, o)?
+            let n = object_number(o)
+            if c.objects.remove(n) is .Some(r) { p.unroot(r.doc, r.root) }
+        }
+        "Runtime.releaseObjectGroup" => {
+            let g = j_str(v, "objectGroup")
+            forget_objects(mut c, mut p, { r => r.group == g && (r.session == session || r.session == 0) }, .CurrentTarget)
+        }
+        "Runtime.discardConsoleEntries" => {
+            let home = c.home
+            c.past.retain { x => x.home != home }
+            forget_objects(mut c, mut p, { r => r.group == "console" }, .CurrentTarget)
+        }
+        "Runtime.awaitPromise" => {
+            let r = find_object(c, j_str(v, "promiseObjectId"))?
+            let how = give_of(c, v, r.ctx)
+            if !j_has(v, "objectGroup") { how.group = r.group.clone() }
+            return run_in(mut c, mut p, session, id, how, true, .Held(r.root))?
+        }
+        "Runtime.addBinding" => {
+            let name = j_str(v, "name")
+            let world: Option<str> = .None
+            if j_has(v, "executionContextName") { world = .Some(j_str(v, "executionContextName")) }
+            let only = 0u32
+            if j_has(v, "executionContextId") { only = world_param(c, v, "executionContextId")? }
+            if only == 0 && !c.bindings.any({ b => b.name == name && (b.world.is_none() || b.world == world) }) {
+                c.bindings.push(BindingRec { name: name.clone(), world: world.clone() })
+                // It may be there from before the window's script went on.
+                if !p.host.tools.bindings.any({ b => b.window == c.window && b.name == name && b.world == world }) {
+                    p.host.tools.bindings.push(web.ToolBinding { window: c.window, name: name.clone(), world: world.clone() })
+                }
+            }
+            for i in 0..c.worlds.len() {
+                let w = c.worlds[i].id
+                let key = world_key(c.worlds[i])
+                if !c.worlds[i].live || (only != 0 && w != only) { continue }
+                if world is .Some(k) && k != key { continue }
+                let h = open_context(c, mut p, w) catch { CdpError { .. } => continue }
+                web.tools_bind(mut p.runtimes[h.ix], name)
+                p.close_heap(h)
+            }
+        }
+        "Runtime.removeBinding" => {
+            let name = j_str(v, "name")
+            c.bindings.retain { b => b.name != name }
+            p.host.tools.bindings.retain { b => b.name != name || b.window != c.window }
+        }
+        "Runtime.compileScript" => return .Some("{}")
+        "Runtime.globalLexicalScopeNames" => return .Some("{\"names\":[]}")
+        "Runtime.getIsolateId" => return .Some("{\"id\":\"0\"}")
+        "Runtime.getHeapUsage" => {
+            let doc = c.frames[c.home].doc
+            let used: u64 = 0
+            if p.open_heap(doc) is .Some(h) { used = p.runtimes[h.ix].live_bytes + p.runtimes[h.ix].debt; p.close_heap(h) }
+            return .Some("{\"usedSize\":$used,\"totalSize\":$used,\"embedderHeapUsedSize\":0,\"backingStorageSize\":0}")
+        }
+        "Runtime.queryObjects" => return .Some(query_objects(mut c, mut p, session, v)?)
+        "Runtime.setAsyncCallStackDepth" | "Runtime.setMaxCallStackSizeToCapture" | "Runtime.setCustomObjectFormatterEnabled" => {}
+        "Runtime.collectGarbage" => for f in 0..c.frames.len() { if c.frames[f].live { p.collect_garbage(c.frames[f].doc) } }
+        "Runtime.terminateExecution" | "Runtime.runIfWaitingForDebugger" => {}
+        _ => fail unknown(method)
+    }
+    .Some("{}")
+}
+
+priv fn call_function(mut c: Cdp, mut p: web.Page, session: u32, id: i64, v: std.json.Value) -> Option<str> fails { CdpError } {
+    let text = j_str(v, "functionDeclaration")
+    let on: Arg = .Missing
+    let ctx: u32 = 0
+    let inherited_group = ""
+    if j_has(v, "objectId") {
+        let r = find_object(c, j_str(v, "objectId"))?
+        ctx = r.ctx
+        inherited_group = r.group.clone()
+        on = .Held(r.root)
+    } else {
+        if !j_has(v, "executionContextId") && !j_has(v, "uniqueContextId") { fail cdp_params("Either objectId or executionContextId or uniqueContextId must be specified") }
+        ctx = world_param(c, v, "executionContextId")?
+    }
+    let _ = find_world(c, ctx) ?? fail cdp_fail("Cannot find context with specified id")
+    let args: Vec<Arg> = []
+    let list = j_at(v, "arguments")
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(a) {
+            if j_has(a, "objectId") {
+                let r = find_object(c, j_str(a, "objectId"))?
+                if r.ctx != ctx { fail cdp_fail("Argument should belong to the same JavaScript world as target object") }
+                args.push(.Held(r.root))
+            } else if j_has(a, "unserializableValue") { args.push(.Odd(j_str(a, "unserializableValue"))) }
+            else if a.get_view("value") is .Some(x) { args.push(.Plain(x.to_owned())) } else { args.push(.Missing) }
+        }
+    }
+    let how = give_of(c, v, ctx)
+    if !j_has(v, "objectGroup") && inherited_group != "" { how.group = inherited_group }
+    run_in(mut c, mut p, session, id, how, j_bool(v, "awaitPromise", false), .Call { text, known: .None, on, args })?
+}
+
+priv fn get_properties(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) -> str fails { CdpError } {
+    let r = find_object(c, j_str(v, "objectId"))?
+    let own = j_bool(v, "ownProperties", false)
+    let accessors = j_bool(v, "accessorPropertiesOnly", false)
+    let b = Book { next: c.next_object, made: [] }
+    let h = open_context(c, mut p, r.ctx)?
+    let o = p.runtimes[h.ix].rooted(r.root)
+    let text = properties(mut p.runtimes[h.ix], o, r.ctx, own, accessors, mut b)
+    p.close_heap(h)
+    c.keep(b, r.doc, r.ctx, r.group, if r.session != 0 { r.session } else { session })
+    text
+}
+
+priv fn properties(mut rt: js.Runtime, of: js.Value, ctx: u32, own: bool, accessors: bool, mut b: Book) -> str {
+    let out: Vec<str> = []
+    let seen: Set<u64> = Set.new()
+    let o = of
+    let first = true
+    while o.is_object() {
+        let keys = rt.own_keys(o.ix()) catch { js.Throw { .. } => [] }
+        for k in keys {
+            if !seen.insert(k.bits) { continue }
+            let d = rt.get_own(o.ix(), k) catch { js.Throw { .. } => .None }
+            let .Some(x) = d else { continue }
+            if accessors && !x.is_accessor() { continue }
+            let name = rt.key_text(k)
+            let what = if x.is_accessor() {
+                "\"get\":${remote(mut rt, x.get, ctx, mut b)},\"set\":${remote(mut rt, x.set, ctx, mut b)}"
+            } else { "\"value\":${remote(mut rt, x.value, ctx, mut b)},\"writable\":${x.flags & js.WRITABLE != 0}" }
+            let sym = if k.is_symbol() { ",\"symbol\":${remote(mut rt, js.Value { bits: k.bits }, ctx, mut b)}" } else { "" }
+            out.push("{\"name\":${q(name)},$what,\"configurable\":${x.flags & js.CONFIGURABLE != 0},\"enumerable\":${x.flags & js.ENUMERABLE != 0},\"isOwn\":$first$sym}")
+        }
+        if own { break }
+        first = false
+        o = rt.proto_of(o.ix()) ?? js.NULL
+    }
+    "{\"result\":[${std.text.join(out, ",")}]}"
+}

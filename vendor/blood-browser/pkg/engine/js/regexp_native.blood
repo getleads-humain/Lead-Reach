@@ -1,0 +1,757 @@
+/// RegExp objects keep their original source, original flags and a cache ticket in
+/// hidden slots 0..2. Slot 3 identifies the creating realm's intrinsic constructor
+/// for Annex B; subclass instances have no legacy privileges. The program
+/// cache holds no JS references and needs no GC hooks.
+namespace js
+
+priv struct RxEntry {
+    pattern: Vec<u16>
+    flags: str
+    program: js.regexp.Regex
+    ticket: u64
+    weight: u64
+}
+
+pub struct RegExpCache {
+    /// At most `RX_KEPT`, the oldest replaced first. A program's place and number are in the hidden slot of
+    /// the objects that use it, so one that was replaced is noticed.
+    programs: Vec<RxEntry>
+    /// Places by hash. What it says may be out of date.
+    places: Map<u64, u32>
+    weight: u64
+    ticket: u64
+    scratch: js.regexp.Scratch
+    caps: Vec<i64>
+}
+
+pub fn RegExpCache.new() -> RegExpCache {
+    RegExpCache { programs: [], places: Map.new(), weight: 0, ticket: 0, scratch: js.regexp.Scratch.new(), caps: [] }
+}
+
+priv const F_RX_EXEC: u32 = 122
+
+priv const RX_PROTO: [Def; 11] = [
+    Def { name: "exec", id: 1, len: 1 }
+    Def { name: "test", id: 2, len: 1 }
+    Def { name: "toString", id: 3 }
+    Def { name: "source", kind: .Getter, id: 4 }
+    Def { name: "flags", kind: .Getter, id: 5 }
+    Def { name: "compile", id: 6, len: 2 }
+    Def { name: "@@match", id: 10, len: 1 }
+    Def { name: "@@matchAll", id: 11, len: 1 }
+    Def { name: "@@search", id: 12, len: 1 }
+    Def { name: "@@replace", id: 13, len: 2 }
+    Def { name: "@@split", id: 14, len: 2 }
+]
+
+priv const RX_STR: [Def; 6] = [
+    Def { name: "match", id: 20, len: 1 }
+    Def { name: "matchAll", id: 21, len: 1 }
+    Def { name: "search", id: 22, len: 1 }
+    Def { name: "replace", id: 23, len: 2 }
+    Def { name: "split", id: 24, len: 2 }
+    Def { name: "replaceAll", id: 25, len: 2 }
+]
+
+priv const RX_FLAG_NAMES: [str; 8] = ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"]
+priv const RX_FLAG_KEYS: [Key; 8] = [
+    js.sym.HAS_INDICES, js.sym.GLOBAL, js.sym.IGNORE_CASE, js.sym.MULTILINE,
+    js.sym.DOT_ALL, js.sym.UNICODE, js.sym.UNICODE_SETS, js.sym.STICKY
+]
+priv const RX_LETTERS: str = "dgimsuvy"
+priv const RX_LEGACY: [str; 19] = [
+    "input", "lastMatch", "lastParen", "leftContext", "rightContext"
+    "$$1", "$$2", "$$3", "$$4", "$$5", "$$6", "$$7", "$$8", "$$9"
+    "$$_", "$$&", "$$+", "$$\x60", "$$'"
+]
+
+pub fn install_regexp(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: rx_dispatch })
+    let proto = rt.proto(P_REGEXP)
+    let ctor = rt.new_ctor(m, 0, "RegExp", 2, proto)
+    rt.set_intrinsic(F_REGEXP, ctor)
+    rt.define_global("RegExp", ctor)
+    rt.install(proto, m, RX_PROTO)
+    let exec = rt.get(proto, js.sym.EXEC) ?? UNDEFINED
+    rt.set_intrinsic(F_RX_EXEC, exec)
+    rt.install(ctor, m, [Def { name: "escape", id: 7, len: 1 }, Def { name: "@@species", kind: .Getter, id: 8 }])
+    rt.install(rt.proto(P_STRING), m, RX_STR)
+    let iter = rt.proto(P_REGEXP_STRING_ITERATOR)
+    rt.install(iter, m, [Def { name: "next", id: 15 }])
+    rt.set_tag(iter, "RegExp String Iterator")
+    for i in 0..RX_FLAG_NAMES.len() {
+        rt.install(proto, m, [Def { name: RX_FLAG_NAMES[i].clone(), id: 30 + i.to_u32(), kind: .Getter }])
+    }
+    let statics = rt.new_object_with(NULL, CLASS_OBJECT, 27)
+    rt.set_intrinsic(REGEXP_STATICS, statics)
+    for i in 14u32..27 { rt.set_hidden(statics, i, Value.raw(0)) }
+    for i in 0..RX_LEGACY.len() {
+        let k = (i % 14).to_u32()
+        rt.set_hidden(statics, k, EMPTY_STRING)
+        rt.install(ctor, m, [Def { name: RX_LEGACY[i].clone(), id: 40 + k, kind: .Getter }])
+        if k == 0 { rt.install(ctor, m, [Def { name: RX_LEGACY[i].clone(), id: 54, kind: .Setter }]) }
+    }
+}
+
+priv fn rx_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    let v = rx_call(mut rt, id, a) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+/// The flags of a regular expression that has no properties of its own, while the getters that spell them
+/// are the original ones. `replace`, `split` and `matchAll` ask for them on every call.
+priv fn plain_flags(mut rt: Runtime, o: Value) -> Option<Value> {
+    let proto = rt.proto(P_REGEXP).ix()
+    if rt.class_of(o) != CLASS_REGEXP { return .None }
+    let own = rt.shapes[rt.shape_of(o.ix())]
+    if own.count != 1 || own.proto != proto { return .None }
+    let m = rt.heap[rt.proto(F_REGEXP).ix() + 2] & 4095
+    let shape = rt.shape_of(proto)
+    for i in 0..RX_FLAG_KEYS.len() {
+        let pos = rt.find_prop(shape, RX_FLAG_KEYS[i])
+        if pos == NIL { return .None }
+        let p = rt.prop_at(shape, pos)
+        if p.flags & ACCESSOR == 0 { return .None }
+        let f = Value { bits: rt.heap[rt.heap[rt.slot_at(proto, shape, p.slot)].to_u32() + 1] }
+        if rt.class_of(f) != CLASS_NATIVE || rt.heap[f.ix() + 2] & 0xFFF_FFFF != m | ((30 + i) << 12) { return .None }
+    }
+    let flags = rt.hidden(o, 1)
+    if !flags.is_string() { return .None }
+    // They were given in any order, but are read in this one.
+    let c = rt.chars(flags)
+    for i in 1u32..c.len { if rt.unit(c, i - 1) >= rt.unit(c, i) { return .None } }
+    .Some(flags)
+}
+
+priv fn rx_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let o = rt.this(a)
+    let x = rt.arg(a, 0)
+    let y = rt.arg(a, 1)
+    if id == 0 { return rx_ctor(mut rt, x, y)? }
+    if id == 7 { return rx_escape(mut rt, x)? }
+    if id == 8 { return o }
+    if id >= 20 && id <= 25 { return rx_string(mut rt, id, o, x, y)? }
+    if id >= 40 {
+        if o != rt.proto(F_REGEXP) { fail rt.type_error("Invalid RegExp static receiver") }
+        let state = rt.proto(REGEXP_STATICS)
+        rx_materialize_statics(mut rt, state)
+        if id != 54 {
+            let value = rt.hidden(state, id - 40)
+            if value.is_undefined() { fail rt.type_error("Invalidated RegExp static property") }
+            return value
+        }
+        let text = rt.to_string(x)?
+        rt.set_hidden(state, 0, text)
+        return UNDEFINED
+    }
+    if !o.is_object() { fail rt.type_error("RegExp method requires an object") }
+    if id == 15 { return rx_next(mut rt, o)? }
+    if id >= 10 && id <= 14 { return rx_symbol(mut rt, id, o, rt.to_string(x)?, y)? }
+    if id == 2 { return Value.bool(!rx_dispatch_exec(mut rt, o, rt.to_string(x)?, true)?.is_null()) }
+    if id == 3 {
+        let s = rt.to_string(rt.get(o, js.sym.SOURCE)?)?
+        let flags = rt.to_string(rt.get(o, js.sym.FLAGS)?)?
+        let slash = rt.str_unit('/')
+        let left = rt.concat(slash, s)?
+        let right = rt.concat(slash, flags)?
+        return rt.concat(left, right)?
+    }
+    if id == 5 && plain_flags(mut rt, o) is .Some(v) { return v }
+    if id == 5 {
+        let b = StrBuf.new()
+        for i in 0..RX_FLAG_NAMES.len() {
+            let on = rt.get(o, RX_FLAG_KEYS[i])?
+            if rt.truthy(on) { b.push_unit(RX_LETTERS.byte(i).to_u32()) }
+        }
+        return rt.build(move b)
+    }
+    if rt.class_of(o) != CLASS_REGEXP {
+        if o == rt.proto(P_REGEXP) {
+            if id == 4 { return rt.str("(?:)") }
+            if id >= 30 { return UNDEFINED }
+        }
+        fail rt.type_error("Incompatible RegExp receiver")
+    }
+    if id == 1 { return rx_builtin_exec(mut rt, o, rt.to_string(x)?, false)? }
+    if id == 4 { return rx_source(mut rt, rt.hidden(o, 0))? }
+    if id == 6 {
+        if rt.hidden(o, 3) != rt.proto(F_REGEXP) { fail rt.type_error("Invalid RegExp.compile receiver") }
+        if rt.class_of(x) == CLASS_REGEXP {
+            if !y.is_undefined() { fail rt.type_error("Cannot supply flags when compiling a RegExp") }
+            return rx_init(mut rt, o, rt.hidden(x, 0), rt.hidden(x, 1))?
+        }
+        return rx_init(mut rt, o, x, y)?
+    }
+    Value.bool(rx_has(mut rt, rt.hidden(o, 1), RX_LETTERS.byte((id - 30).to_u64()).to_u32()))
+}
+
+priv fn rx_has(mut rt: Runtime, s: Value, flag: u32) -> bool {
+    let c = rt.chars(s)
+    for i in 0u32..c.len { if rt.unit(c, i) == flag { return true } }
+    false
+}
+
+/// IsRegExp, including objects opting in or out with Symbol.match.
+pub fn Runtime.is_regexp(mut rt: Runtime, v: Value) -> bool fails { Throw } {
+    if !v.is_object() { return false }
+    let m = rt.get(v, js.sym.AT_MATCH)?
+    if m.is_undefined() { rt.class_of(v) == CLASS_REGEXP } else { rt.truthy(m) }
+}
+
+priv fn rx_ctor(mut rt: Runtime, p: Value, f: Value) -> Value fails { Throw } {
+    let target = rt.new_target
+    let is_re = rt.is_regexp(p)?
+    if target.is_undefined() && is_re && f.is_undefined() && rt.get(p, js.sym.CONSTRUCTOR)? == rt.proto(F_REGEXP) { return p }
+    let pattern = p
+    let flags = f
+    if rt.class_of(p) == CLASS_REGEXP {
+        pattern = rt.hidden(p, 0)
+        if f.is_undefined() { flags = rt.hidden(p, 1) }
+    } else if is_re {
+        pattern = rt.get(p, js.sym.SOURCE)?
+        if f.is_undefined() { flags = rt.get(p, js.sym.FLAGS)? }
+    }
+    let proto = rt.proto_from_new_target(P_REGEXP)?
+    rx_create(mut rt, proto, pattern, flags, target.is_undefined() || target == rt.proto(F_REGEXP))?
+}
+
+pub fn Runtime.new_regexp(mut rt: Runtime, pattern: Value, flags: Value) -> Value fails { Throw } {
+    rx_create(mut rt, rt.proto(P_REGEXP), pattern, flags, true)?
+}
+
+/// Each evaluation of a literal makes an object of its own.
+priv fn regexp_literal(mut rt: Runtime, pattern: Value, flags: Value) -> Value {
+    // Cache the single-property shape with inline writable `lastIndex` in realm intrinsics.
+    let sv = rt.proto(I_RX_LITERAL_SHAPE)
+    let shape = if sv.is_int() { sv.as_int().to_u32() } else {
+        let base = rt.root_shape(rt.proto(P_REGEXP).ix(), CLASS_REGEXP, 4, 1)
+        let sh = rt.shape_with(base, js.sym.LAST_INDEX, WRITABLE)
+        rt.set_intrinsic(I_RX_LITERAL_SHAPE, Value.int(sh.to_i32()))
+        sh
+    }
+    let at = rt.new_cell(shape)
+    rt.heap[at + 2] = pattern.bits
+    rt.heap[at + 3] = flags.bits
+    rt.heap[at + 5] = rt.proto(F_REGEXP).bits
+    rt.heap[at + 6] = Value.int(0).bits
+    Value.object(at)
+}
+
+priv fn rx_create(mut rt: Runtime, proto: Value, p: Value, f: Value, legacy: bool) -> Value fails { Throw } {
+    let o = rt.new_object_with(proto, CLASS_REGEXP, 4)
+    if legacy { rt.set_hidden(o, 3, rt.proto(F_REGEXP)) }
+    rt.define_flags(o, js.sym.LAST_INDEX, Value.int(0), WRITABLE)
+    rx_init(mut rt, o, p, f)?
+}
+
+priv fn rx_init(mut rt: Runtime, o: Value, p: Value, f: Value) -> Value fails { Throw } {
+    let source = if p.is_undefined() { EMPTY_STRING } else { rt.to_string(p)? }
+    let flags = if f.is_undefined() { EMPTY_STRING } else { rt.to_string(f)? }
+    let _ = rx_compile(mut rt, o, source, flags)?
+    rt.set(o, js.sym.LAST_INDEX, Value.int(0))?
+    o
+}
+
+// A cache hit needs no temporary UTF-16 copy, even for Latin-1 subjects.
+priv fn same_pattern(rt: Runtime, c: Chars, pattern: [u16]) -> bool {
+    if pattern.len() != c.len { return false }
+    if c.wide { return pattern.eq(rt.units(c)) }
+    let bytes = rt.narrow(c)
+    for i in 0..bytes.len() { if bytes[i].to_u16() != pattern[i] { return false } }
+    true
+}
+
+/// Eight recent patterns, shared by copies, literals and species constructors.
+/// Cache by contents, never by the GC cell index (which can be recycled).
+priv fn rx_compile(mut rt: Runtime, o: Value, p: Value, f: Value) -> u64 fails { Throw } {
+    if rt.str_len(f) > 8 { fail rt.syntax_error("Invalid regular expression flags") }
+    let flags = rt.to_utf8(f)
+    let c = rt.chars(p)
+    if c.len > 1048576 { fail rt.syntax_error("Regular expression too large") }
+    let hash = pattern_hash(rt, c, flags)
+    if rt.regexp_cache.places.lookup(hash) is .Some(place) && place < rt.regexp_cache.programs.len() {
+        let entry: view RxEntry = rt.regexp_cache.programs[place]
+        if entry.flags == flags && same_pattern(rt, c, entry.pattern) {
+            let seal = rx_seal(entry.ticket, place)
+            rt.set_hidden(o, 0, p)
+            rt.set_hidden(o, 1, f)
+            rt.set_hidden(o, 2, seal)
+            return place.to_u64()
+        }
+    }
+    let units: Vec<u16> = Vec.with_capacity(c.len.to_u64())
+    for i in 0u32..c.len { units.push(rt.unit(c, i).to_u16()) }
+    let program = js.regexp.compile(units, flags) catch {
+        js.regexp.Error { message, .. } => { fail rt.syntax_error("Invalid regular expression: $message") }
+    }
+    let k = rt.regexp_cache.ticket + 1
+    rt.regexp_cache.ticket = k
+    let weight = units.len() * 2 + program.weight()
+    let count = rt.regexp_cache.programs.len()
+    let at = k % RX_KEPT
+    if count >= RX_KEPT { rt.regexp_cache.weight -= rt.regexp_cache.programs[at].weight }
+    // Property escapes expand far beyond their source.
+    if rt.regexp_cache.weight + weight > RX_BYTES {
+        rt.regexp_cache.programs.clear()
+        rt.regexp_cache.places = Map.new()
+        rt.regexp_cache.weight = 0
+        count = 0
+    }
+    rt.regexp_cache.weight += weight
+    let entry = RxEntry { pattern: units, flags, program, ticket: k, weight }
+    let slot = if count < RX_KEPT {
+        rt.regexp_cache.programs.push(entry)
+        count
+    } else {
+        rt.regexp_cache.programs[at] = entry
+        at
+    }
+    rt.regexp_cache.places.insert(hash, slot.to_u32())
+    rt.set_hidden(o, 0, p)
+    rt.set_hidden(o, 1, f)
+    rt.set_hidden(o, 2, rx_seal(k, slot.to_u32()))
+    slot
+}
+
+/// Pages use dozens of patterns in turn, and compiling one costs far more than using it.
+priv const RX_KEPT: u64 = 512
+priv const RX_BYTES: u64 = 4_194_304
+
+/// A program's number and place in one hidden slot. Numbers begin with 1.
+priv fn rx_seal(ticket: u64, place: u32) -> Value { Value.raw((ticket << 10) | place.to_u64()) }
+
+/// Of the length, the flags and both ends of a pattern. The rest is compared.
+@overflow(wrap)
+priv fn pattern_hash(rt: Runtime, c: Chars, flags: str) -> u64 {
+    let h: u64 = c.len.to_u64() + 1
+    for i in 0..flags.len() { h = (h ^ flags.byte(i).to_u64()) * 0x9E37_79B9_7F4A_7C15 }
+    let n = std.num.min(c.len, 24)
+    for i in 0u32..n {
+        h = (h ^ rt.unit(c, i).to_u64()) * 0x9E37_79B9_7F4A_7C15
+        h = ((h ^ (h >> 29)) ^ rt.unit(c, c.len - 1 - i).to_u64()) * 0xC2B2_AE3D_27D4_EB4F
+    }
+    h ^ (h >> 32)
+}
+
+/// RegExpExec respects any callable exec, even on a non-RegExp.
+priv fn rx_exec(mut rt: Runtime, o: Value, text: Value) -> Value fails { Throw } {
+    rx_dispatch_exec(mut rt, o, text, false)?
+}
+
+/// Only a single own lastIndex and a direct, live data property
+/// containing this realm's original exec can elide generic lookup.
+priv fn ordinary_exec(rt: Runtime, o: Value) -> bool {
+    if rt.class_of(o) != CLASS_REGEXP || rt.heap[o.ix()] & HF_LAZY != 0 { return false }
+    let shape = rt.shape_of(o.ix())
+    let p = rt.shapes[shape].proto
+    if p != rt.proto(P_REGEXP).ix() || rt.shapes[shape].count != 1 ||
+        rt.prop_at(shape, 0).key != js.sym.LAST_INDEX.bits || rt.heap[p] & HF_LAZY != 0 { return false }
+    let parent = rt.shape_of(p)
+    let i = rt.find_prop(parent, js.sym.EXEC)
+    if i == NIL { return false }
+    let prop = rt.prop_at(parent, i)
+    prop.flags & ACCESSOR == 0 && rt.val(rt.slot_at(p, parent, prop.slot)) == rt.proto(F_RX_EXEC)
+}
+
+/// Always do Get(exec), including getters. Only the original intrinsic
+/// can skip constructing a result array when the caller just needs a bit.
+priv fn rx_dispatch_exec(mut rt: Runtime, o: Value, text: Value, testing: bool) -> Value fails { Throw } {
+    if testing && ordinary_exec(rt, o) { return rx_builtin_exec(mut rt, o, text, true)? }
+    let exec = rt.get(o, js.sym.EXEC)?
+    if (!testing || exec != rt.proto(F_RX_EXEC)) && rt.is_callable(exec) {
+        let result = rt.call(exec, o, [text])?
+        if !result.is_object() && !result.is_null() { fail rt.type_error("RegExp exec must return an object or null") }
+        return result
+    }
+    if rt.class_of(o) != CLASS_REGEXP { fail rt.type_error("Incompatible RegExp receiver") }
+    rx_builtin_exec(mut rt, o, text, testing)?
+}
+
+priv fn rx_cached_slot(rt: Runtime, o: Value) -> u64 {
+    let seal = rt.hidden(o, 2)
+    let slot = if seal.is_undefined() { RX_KEPT } else { seal.bits & (RX_KEPT * 2 - 1) }
+    if slot >= rt.regexp_cache.programs.len() || rx_seal(rt.regexp_cache.programs[slot].ticket, slot.to_u32()) != seal { return RX_KEPT }
+    slot
+}
+
+priv fn rx_builtin_exec(mut rt: Runtime, o: Value, text: Value, testing: bool) -> Value fails { Throw } {
+    // Genuine RegExp has a non-configurable own lastIndex. A
+    // conversion can reenter JS: keep it before consulting the cache.
+    let shape = rt.shape_of(o.ix())
+    let last = EMPTY
+    if rt.shapes[shape].count != 0 && rt.heap[o.ix()] & HF_LAZY == 0 {
+        let p = rt.prop_at(shape, 0)
+        if p.key == js.sym.LAST_INDEX.bits && p.flags & ACCESSOR == 0 {
+            last = rt.val(rt.slot_at(o.ix(), shape, p.slot))
+        }
+    }
+    let index = rt.to_length(if last.is_empty() { rt.get(o, js.sym.LAST_INDEX)? } else { last })?
+    let slot = rx_cached_slot(rt, o)
+    if slot == RX_KEPT {
+        slot = rx_compile(mut rt, o, rt.hidden(o, 0), rt.hidden(o, 1))?
+    }
+    let c = rt.chars(text)
+    if !c.wide && rt.regexp_cache.programs[slot].program.linear {
+        let caps_arr: [i64; 20] = [-1; 20]
+        let f_global = rt.regexp_cache.programs[slot].program.flags.global
+        let f_sticky = rt.regexp_cache.programs[slot].program.flags.sticky
+        let f_indices = rt.regexp_cache.programs[slot].program.flags.indices
+        let update = f_global || f_sticky
+        let start = if update { index } else { 0 }
+        let matched = rt.regexp_cache.programs[slot].program.exec_linear_latin(rt.narrow(c), start, f_sticky, mut caps_arr)
+        if update {
+            let end = if matched { caps_arr[1].to_u64() } else { 0 }
+            rt.set(o, js.sym.LAST_INDEX, Value.uint(end))?
+        }
+        if !matched { return NULL }
+        let owner = rt.hidden(o, 3)
+        let gcount = rt.regexp_cache.programs[slot].program.group_count
+        if testing {
+            rx_statics_lazy(mut rt, gcount, text, caps_arr, owner)
+            return TRUE
+        }
+        if !f_indices && rt.regexp_cache.programs[slot].program.group_names.is_empty() {
+            return rx_result_fast(mut rt, gcount, text, caps_arr, owner)
+        }
+        let ncaps = (gcount.to_u64() + 1) * 2
+        let vec_caps: Vec<i64> = Vec.with_capacity(ncaps)
+        for ci in 0..ncaps { vec_caps.push(caps_arr[ci]) }
+        let programs = std.mem.take(mut rt.regexp_cache.programs)
+        defer { rt.regexp_cache.programs = move programs }
+        return rx_result(mut rt, programs[slot].program, text, vec_caps, owner)
+    }
+    // All conversions that can reenter us are done. No user code runs while using scratch:
+    // lastIndex is a non-configurable own data property of a genuine RegExp.
+    let programs = std.mem.take(mut rt.regexp_cache.programs)
+    let caps = std.mem.take(mut rt.regexp_cache.caps)
+    let scratch = std.mem.replace(mut rt.regexp_cache.scratch, js.regexp.Scratch.new())
+    defer {
+        rt.regexp_cache.programs = move programs
+        rt.regexp_cache.caps = move caps
+        rt.regexp_cache.scratch = move scratch
+    }
+    let r: view js.regexp.Regex = programs[slot].program
+    let update = r.flags.global || r.flags.sticky
+    let start = if update { index } else { 0 }
+    let result = if c.wide {
+        r.exec(rt.units(c), start, mut caps, mut scratch, js.regexp.STEPS)
+    } else {
+        r.exec(rt.narrow(c), start, mut caps, mut scratch, js.regexp.STEPS)
+    }
+    if result == .Budget {
+        rt.terminated = true
+        fail rt.range_error("Regular expression budget exceeded")
+    }
+    if update {
+        let end = if result == .Match { caps[1].to_u64() } else { 0 }
+        rt.set(o, js.sym.LAST_INDEX, Value.uint(end))?
+    }
+    if result != .Match { return NULL }
+    let owner = rt.hidden(o, 3)
+    if testing {
+        rx_statics(mut rt, r, text, caps, owner, 0)
+        return TRUE
+    }
+    rx_result(mut rt, r, text, caps, owner)
+}
+
+priv fn rx_result(mut rt: Runtime, r: js.regexp.Regex, text: Value, caps: [i64], owner: Value) -> Value {
+    let from = caps[0].to_u32()
+    // The result always has these three own data properties, in
+    // order. Use the same shape transitions as define, with inline
+    // room after the array length, and fill the elements directly.
+    let shape = rx_match_shape(mut rt)
+    let a = Value.object(rt.new_cell(shape))
+    let n = (caps.len() / 2).to_u32()
+    rt.set_array_len(a.ix(), n)
+    let items = rt.new_list(n)
+    set_elems(mut rt, a.ix(), items)
+    // Capture count is capped at 65535, so n fits a dense list.
+    let d = if r.flags.indices { rt.new_array_sized(n) } else { UNDEFINED }
+    let pairs = if r.flags.indices { rt.elems(d.ix()) } else { 0 }
+    for g in 0u32..n {
+        let start = caps[g * 2]
+        let end = caps[g * 2 + 1]
+        let part = if start < 0 { UNDEFINED } else { rt.substring(text, start.to_u32(), end.to_u32()) }
+        rt.list_set(items, g, part)
+        if r.flags.indices {
+            let pair = if start < 0 { UNDEFINED } else { rt.new_array([Value.uint(start.to_u64()), Value.uint(end.to_u64())]) }
+            rt.list_set(pairs, g, pair)
+        }
+    }
+    rx_statics(mut rt, r, text, caps, owner, items)
+    rt.set_val(rt.slot_at(a.ix(), shape, 0), Value.uint(from.to_u64()))
+    rt.set_val(rt.slot_at(a.ix(), shape, 1), text)
+    let groups = rx_groups(mut rt, r, items)
+    rt.set_val(rt.slot_at(a.ix(), shape, 2), groups)
+    if r.flags.indices {
+        rt.define(d, js.sym.GROUPS, rx_groups(mut rt, r, pairs))
+        rt.define(a, js.sym.INDICES, d)
+    }
+    a
+}
+
+priv fn rx_groups(mut rt: Runtime, r: js.regexp.Regex, items: u32) -> Value {
+    if r.group_names.is_empty() { return UNDEFINED }
+    let groups = rt.new_object_with(NULL, CLASS_OBJECT, 0)
+    for g in r.group_names {
+        let key = rt.key(g.name)
+        let item = rt.list_get(items, g.group)
+        if !item.is_undefined() || ordinary_get_own(mut rt, groups.ix(), key).is_none() {
+            rt.define(groups, key, item)
+        }
+    }
+    groups
+}
+
+priv fn rx_hex(mut b: StrBuf, c: u32, n: u32) {
+    let digits: str = "0123456789abcdef"
+    b.push_ascii(if n == 2 { "\\x" } else { "\\u" })
+    for i in 0u32..n {
+        b.push_unit(digits.byte(((c >> ((n - 1 - i) * 4)) & 15).to_u64()).to_u32())
+    }
+}
+
+priv fn rx_escape(mut rt: Runtime, x: Value) -> Value fails { Throw } {
+    if !x.is_string() { fail rt.type_error("RegExp.escape requires a string") }
+    let text = rt.chars(x)
+    let b = StrBuf.new()
+    let i: u32 = 0
+    while i < text.len {
+        let c = rt.unit(text, i)
+        let first = i == 0
+        i += 1
+        if first && ((c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z')) {
+            rx_hex(mut b, c, 2)
+        } else {
+            match c {
+                '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => {
+                    b.push_unit('\\')
+                    b.push_unit(c)
+                },
+                ',' | '-' | '=' | '<' | '>' | '#' | '&' | '!' | '%' | ':' | ';' | '@' | '~' | '\'' | '"' | 96 | 32 | 160 => rx_hex(mut b, c, 2),
+                9 => b.push_ascii("\\t"),
+                10 => b.push_ascii("\\n"),
+                11 => b.push_ascii("\\v"),
+                12 => b.push_ascii("\\f"),
+                13 => b.push_ascii("\\r"),
+                0x1680 | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 | 0xFEFF => rx_hex(mut b, c, 4),
+                _ => {
+                    if c >= 0xD800 && c < 0xDC00 && i < text.len && rt.unit(text, i) >= 0xDC00 && rt.unit(text, i) < 0xE000 {
+                        b.push_unit(c)
+                        b.push_unit(rt.unit(text, i))
+                        i += 1
+                    } else if (c >= 0xD800 && c < 0xE000) || (c >= 0x2000 && c <= 0x200A) {
+                        rx_hex(mut b, c, 4)
+                    } else { b.push_unit(c) }
+                },
+            }
+        }
+        if b.len() > MAX_STRING { fail rt.range_error("Invalid string length") }
+    }
+    rt.build(move b)
+}
+
+/// EscapeRegExpPattern: keep escapes and slashes in classes intact.
+priv fn rx_source(mut rt: Runtime, x: Value) -> Value fails { Throw } {
+    let text = rt.chars(x)
+    if text.len == 0 { return rt.str("(?:)") }
+    let b = StrBuf.new()
+    let escaped = false
+    let inside = false
+    for i in 0u32..text.len {
+        let c = rt.unit(text, i)
+        if c == 10 || c == 13 || c == 0x2028 || c == 0x2029 {
+            if !escaped { b.push_unit('\\') }
+            b.push_ascii(match c { 10 => "n", 13 => "r", 0x2028 => "u2028", _ => "u2029" })
+        } else {
+            if !escaped {
+                if c == '[' { inside = true }
+                if c == ']' { inside = false }
+                if c == '/' && !inside { b.push_unit('\\') }
+            }
+            b.push_unit(c)
+        }
+        escaped = !escaped && c == '\\'
+    }
+    if b.len() > MAX_STRING { fail rt.range_error("Invalid string length") }
+    rt.build(move b)
+}
+
+
+/// With test() there are no result items; materialize at most the groups
+/// observable through the legacy properties, even for /d.
+priv fn rx_match_shape(mut rt: Runtime) -> u32 {
+    let sv = rt.proto(I_RX_RESULT_SHAPE)
+    if sv.is_int() { return sv.as_int().to_u32() }
+    let shape = rt.root_shape(rt.proto(P_ARRAY).ix(), CLASS_ARRAY, 1, 3)
+    shape = rt.shape_with(shape, js.sym.INDEX, PLAIN)
+    shape = rt.shape_with(shape, js.sym.INPUT, PLAIN)
+    shape = rt.shape_with(shape, js.sym.GROUPS, PLAIN)
+    rt.set_intrinsic(I_RX_RESULT_SHAPE, Value.int(shape.to_i32()))
+    shape
+}
+
+priv fn rx_result_fast(mut rt: Runtime, group_count: u32, text: Value, caps: [i64; 20], owner: Value) -> Value {
+    let from = caps[0].to_u32()
+    let shape = rx_match_shape(mut rt)
+    let a = Value.object(rt.new_cell(shape))
+    let n = group_count + 1
+    rt.set_hidden(a, 0, Value.uint(n.to_u64()))
+    let items = rt.new_list(n)
+    rt.heap[a.ix() + 1] = items.to_u64()
+    for g in 0u32..n {
+        let start = caps[g.to_u64() * 2]
+        let end = caps[g.to_u64() * 2 + 1]
+        let v = if start < 0 { UNDEFINED } else { rt.substring(text, start.to_u32(), end.to_u32()) }
+        rt.list_set(items, g, v)
+    }
+    rx_statics_lazy(mut rt, group_count, text, caps, owner)
+    rt.set_val(a.ix() + 3, Value.uint(from.to_u64()))
+    rt.set_val(a.ix() + 4, text)
+    rt.set_val(a.ix() + 5, UNDEFINED)
+    a
+}
+
+@inline
+priv fn rx_pack_span(start: i64, end: i64) -> Value {
+    if start < 0 { Value.raw(0xFFFF_FFFF_FFFF) }
+    else { Value.raw(((start.to_u64() & 0xFF_FFFF) << 24) | (end.to_u64() & 0xFF_FFFF)) }
+}
+
+priv fn rx_statics_lazy(mut rt: Runtime, group_count: u32, text: Value, caps: [i64; 20], owner: Value) {
+    let statics = rt.proto(REGEXP_STATICS)
+    if owner.is_undefined() {
+        rt.set_hidden(statics, 14, Value.raw(0))
+        for i in 0u32..14 { rt.set_hidden(statics, i, UNDEFINED) }
+        return
+    }
+    if owner != rt.proto(F_REGEXP) { return }
+    let tlen = rt.str_len(text)
+    if tlen > 0xFF_FFFE {
+        // Long text (>16M) materializes eagerly so 24-bit offsets never truncate.
+        let n = std.num.min(group_count, 9)
+        rt.set_hidden(statics, 14, Value.raw(0))
+        rt.set_hidden(statics, 0, text)
+        rt.set_hidden(statics, 3, rt.substring(text, 0, caps[0].to_u32()))
+        rt.set_hidden(statics, 4, rt.substring(text, caps[1].to_u32(), tlen))
+        rt.set_hidden(statics, 1, rt.substring(text, caps[0].to_u32(), caps[1].to_u32()))
+        let lp = if group_count > 0 && caps[group_count.to_u64() * 2] >= 0 {
+            rt.substring(text, caps[group_count.to_u64() * 2].to_u32(), caps[group_count.to_u64() * 2 + 1].to_u32())
+        } else { EMPTY_STRING }
+        rt.set_hidden(statics, 2, lp)
+        for i in 1u32..10 {
+            let v = if i <= n && caps[i.to_u64() * 2] >= 0 {
+                rt.substring(text, caps[i.to_u64() * 2].to_u32(), caps[i.to_u64() * 2 + 1].to_u32())
+            } else { EMPTY_STRING }
+            rt.set_hidden(statics, i + 4, v)
+        }
+        return
+    }
+    rt.set_hidden(statics, 0, text)
+    rt.set_hidden(statics, 14, Value.raw(1 | (group_count.to_u64() << 8)))
+    rt.set_hidden(statics, 15, rx_pack_span(caps[0], caps[1]))
+    let lp_start = if group_count > 0 { caps[group_count.to_u64() * 2] } else { -1 }
+    let lp_end = if group_count > 0 { caps[group_count.to_u64() * 2 + 1] } else { -1 }
+    rt.set_hidden(statics, 16, rx_pack_span(lp_start, lp_end))
+    let max_g = std.num.min(group_count, 9)
+    for i in 1u32..=max_g {
+        rt.set_hidden(statics, 16 + i, rx_pack_span(caps[i.to_u64() * 2], caps[i.to_u64() * 2 + 1]))
+    }
+}
+
+priv fn rx_materialize_statics(mut rt: Runtime, statics: Value) {
+    let meta = rt.hidden(statics, 14).bits
+    if meta & 1 == 0 { return }
+    rt.set_hidden(statics, 14, Value.raw(0))
+    let text = rt.hidden(statics, 0)
+    let group_count = (meta >> 8).to_u32()
+    let m0 = rt.hidden(statics, 15).bits
+    let from = ((m0 >> 24) & 0xFF_FFFF).to_u32()
+    let to = (m0 & 0xFF_FFFF).to_u32()
+    rt.set_hidden(statics, 1, rt.substring(text, from, to))
+    rt.set_hidden(statics, 3, rt.substring(text, 0, from))
+    rt.set_hidden(statics, 4, rt.substring(text, to, rt.str_len(text)))
+    let lp = rt.hidden(statics, 16).bits
+    rt.set_hidden(statics, 2, if lp == 0xFFFF_FFFF_FFFF { EMPTY_STRING } else {
+        rt.substring(text, ((lp >> 24) & 0xFF_FFFF).to_u32(), (lp & 0xFF_FFFF).to_u32())
+    })
+    let max_g = std.num.min(group_count, 9)
+    for i in 1u32..10 {
+        let v = if i <= max_g {
+            let sp = rt.hidden(statics, 16 + i).bits
+            if sp == 0xFFFF_FFFF_FFFF { EMPTY_STRING }
+            else { rt.substring(text, ((sp >> 24) & 0xFF_FFFF).to_u32(), (sp & 0xFF_FFFF).to_u32()) }
+        } else { EMPTY_STRING }
+        rt.set_hidden(statics, i + 4, v)
+    }
+}
+
+priv fn rx_statics(mut rt: Runtime, r: js.regexp.Regex, text: Value, caps: [i64], owner: Value, items: u32) {
+    let statics = rt.proto(REGEXP_STATICS)
+    rt.set_hidden(statics, 14, Value.raw(0))
+    let from = caps[0].to_u32()
+    let to = caps[1].to_u32()
+    if owner.is_undefined() {
+        for i in 0u32..14 { rt.set_hidden(statics, i, UNDEFINED) }
+    } else if owner == rt.proto(F_REGEXP) {
+        rt.set_hidden(statics, 0, text)
+        rt.set_hidden(statics, 3, rt.substring(text, 0, from))
+        rt.set_hidden(statics, 4, rt.substring(text, to, rt.str_len(text)))
+        rt.set_hidden(statics, 1, if items == 0 { rt.substring(text, from, to) } else { rt.list_get(items, 0) })
+        for i in 0u32..10 {
+            let g = if i == 0 { r.group_count } else { i }
+            let v = UNDEFINED
+            if g > 0 && g <= r.group_count {
+                if items != 0 { v = rt.list_get(items, g) }
+                else if caps[g * 2] >= 0 {
+                    v = rt.substring(text, caps[g * 2].to_u32(), caps[g * 2 + 1].to_u32())
+                }
+            }
+            rt.set_hidden(statics, if i == 0 { 2 } else { i + 4 }, if v.is_undefined() { EMPTY_STRING } else { v })
+        }
+    }
+}
+
+/// Fast path for RegExp.prototype.test / exec called via quick.blood.
+@inline(never)
+priv fn quick_rx(mut rt: Runtime, q: u8, at: u32, argc: u32) -> Value fails { Throw } {
+    if rt.fuel <= 4 || rt.terminated || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit ||
+        rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) ||
+        rt.heap[rt.stack[at].ix() + 2] >> 40 != rt.realm.to_u64() { return EMPTY }
+    let o = rt.stack[at + 1]
+    let x = if argc > 0 { rt.stack[at + 2] } else { UNDEFINED }
+    if !x.is_string() || rt.heap[x.ix()] & (HF_WIDE | HF_ROPE) != 0 || rt.class_of(o) != CLASS_REGEXP { return EMPTY }
+    let testing = q == Q_RX_TEST
+    if testing && !ordinary_exec(rt, o) { return EMPTY }
+    let slot = rx_cached_slot(rt, o)
+    if slot == RX_KEPT { return EMPTY }
+    if !rt.regexp_cache.programs[slot].program.linear { return EMPTY }
+    let f_global = rt.regexp_cache.programs[slot].program.flags.global
+    let f_sticky = rt.regexp_cache.programs[slot].program.flags.sticky
+    if f_global || f_sticky { return EMPTY }
+    if !testing && (rt.regexp_cache.programs[slot].program.flags.indices || !rt.regexp_cache.programs[slot].program.group_names.is_empty()) { return EMPTY }
+    // Verify own lastIndex is a non-negative int data property (no getter / coercion).
+    let shape = rt.shape_of(o.ix())
+    if rt.shapes[shape].count == 0 || rt.heap[o.ix()] & HF_LAZY != 0 { return EMPTY }
+    let pr = rt.prop_at(shape, 0)
+    if pr.key != js.sym.LAST_INDEX.bits || pr.flags & ACCESSOR != 0 { return EMPTY }
+    let last = rt.val(rt.slot_at(o.ix(), shape, pr.slot))
+    if !last.is_int() || last.as_int() < 0 { return EMPTY }
+    let c = rt.chars(x)
+    if c.len > 65536 { return EMPTY }
+    let caps_arr: [i64; 20] = [-1; 20]
+    let matched = rt.regexp_cache.programs[slot].program.exec_linear_latin(rt.narrow(c), 0, false, mut caps_arr)
+    rt.fuel -= 4
+    rt.ret = UNDEFINED
+    if !matched { return if testing { FALSE } else { NULL } }
+    let owner = rt.hidden(o, 3)
+    let gcount = rt.regexp_cache.programs[slot].program.group_count
+    if testing {
+        rx_statics_lazy(mut rt, gcount, x, caps_arr, owner)
+        return TRUE
+    }
+    rx_result_fast(mut rt, gcount, x, caps_arr, owner)
+}

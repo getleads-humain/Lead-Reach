@@ -1,0 +1,160 @@
+/// Vector device for paged output. The list borrows no buffers: text and pictures
+/// refer to the layout and image store by index, so a client can subset fonts
+/// and reuse encoded images. Coordinates are CSS pixels, not relative to clip.
+namespace paint
+
+pub enum Draw {
+    Save, Restore, Concat(base.Affine), Clip(base.Rect), ClipPath(raster.Path, raster.FillRule)
+    Rect(base.Rect, base.Color)
+    Fill(raster.Path, raster.FillRule, raster.Source)
+    Stroke(raster.Path, raster.Stroke, raster.Source)
+    Shadow(raster.Path, f32, base.Color)
+    Layer(f32, raster.Blend, Vec<raster.Filter>), EndLayer
+    /// Fragment index, baseline origin and colour.
+    Text(u32, f32, f32, base.Color)
+    /// Text shaped at paint time rather than by the layout engine.
+    /// Only an elided page fragment has an owning node in the printed document.
+    Label(fonts.Run,str,f32,f32,base.Color,base.NodeId)
+    /// Picture index, destination, source as fractions of natural size, opacity.
+    Picture(u32, base.Rect, base.Rect, f32)
+    Pattern(raster.Path,raster.FillRule,raster.Bitmap,base.Affine,f32)
+    Bitmap(raster.Bitmap,base.Rect,f32)
+}
+
+pub struct Device {
+    canvas: raster.Canvas
+    record: bool = false
+    economy: bool = false
+    ops: Vec<Draw> = []
+}
+
+pub fn display_list(tree: layout.Tree, doc: dom.Document, styles: css.Styles, mut db: fonts.FontDb, images: Images, clip: base.Rect) -> Vec<Draw> {
+    print_list(tree, doc, styles, mut db, images, clip, true)
+}
+
+/// Omit backgrounds at recording time, after paint longhands have been
+/// resolved, without modifying styles shared with later outputs.
+pub fn print_list(tree: layout.Tree, doc: dom.Document, styles: css.Styles, mut db: fonts.FontDb, images: Images, clip: base.Rect, backgrounds: bool) -> Vec<Draw> {
+    print_part(tree,doc,styles,mut db,images,clip,backgrounds,[],false)
+}
+
+/// Top-level viewport-fixed overlays can be recorded once, independently
+/// of the document cuts. A fixed box under a transform or inside another
+/// stacking context stays with its enclosing item. Mark the descendants
+/// as well: neither their line boxes nor their anchors belong to the flow.
+pub fn repeated_boxes(tree: layout.Tree, doc: dom.Document, styles: css.Styles) -> Vec<bool> {
+    let found = false
+    for pin in tree.pins { if pin.fixed { found = true; break } }
+    if !found || tree.boxes.is_empty() || !valid_links(tree, doc, styles) { return [] }
+    let sc = build(tree,doc,styles)
+    let selected = Vec.filled(sc.items.len(),false)
+    for i in sc.items[0].kids {
+        let b = sc.items[i].box
+        if sc.items[i].z >= 0 && tree.boxes[b].origin == 0 && styles.pool[tree.boxes[b].style].position is .Fixed {
+            selected[i] = true
+        }
+    }
+    // stack_items allocates each parent before its children.
+    for i in 1..sc.items.len() {
+        if selected[i] { for child in sc.items[i].kids { selected[child] = true } }
+    }
+    let boxes = Vec.filled(tree.boxes.len(),false)
+    for i in 0..sc.layer.len() {
+        let ix = sc.layer[i]
+        if ix != NONE { boxes[i] = selected[ix] }
+    }
+    boxes
+}
+
+pub fn print_part(tree: layout.Tree, doc: dom.Document, styles: css.Styles, mut db: fonts.FontDb, images: Images,
+                  clip: base.Rect, backgrounds: bool, repeated: [bool], overlay: bool) -> Vec<Draw> {
+    if tree.boxes.is_empty() || !valid_links(tree, doc, styles) { return [] }
+    let scene = build(tree, doc, styles)
+    if !repeated.is_empty() {
+        let kids: Vec<u32> = []
+        for i in scene.items[0].kids {
+            let b = scene.items[i].box
+            if (b < repeated.len() && repeated[b]) == overlay { kids.push(i) }
+        }
+        scene.items[0].kids = move kids
+    } else if overlay { return [] }
+    let v = View { tree, doc, css: styles, images, scene, scale: 1.0 }
+    let p = Painter {
+        c: Device { canvas: raster.Canvas.new(1,1), record: true, economy: !backgrounds }, cache: Cache.new()
+        m: base.IDENTITY, cull: clip, states: [], depth: 0, text_mask: false
+    }
+    if overlay {
+        for i in scene.items[0].kids { paint_item(mut p,mut db,v,i,0) }
+    } else {
+        paint_canvas(mut p, mut db, v, clip)
+        paint_item(mut p, mut db, v, 0, 0)
+    }
+    move p.c.ops
+}
+
+pub fn Device.save(mut c: Device) {
+    if c.record { c.ops.push(.Save) } else { c.canvas.save() }
+}
+pub fn Device.restore(mut c: Device) {
+    if c.record { c.ops.push(.Restore) } else { c.canvas.restore() }
+}
+pub fn Device.concat(mut c: Device, m: base.Affine) {
+    if c.record { c.ops.push(.Concat(m)) } else { c.canvas.concat(m) }
+}
+pub fn Device.clip_rect(mut c: Device, r: base.Rect) {
+    if c.record { c.ops.push(.Clip(r)) } else { c.canvas.clip_rect(r) }
+}
+pub fn Device.clip_path(mut c: Device, p: raster.Path, rule: raster.FillRule) {
+    if c.record { c.ops.push(.ClipPath(p.clone(),rule)) } else { c.canvas.clip_path(p,rule) }
+}
+pub fn Device.fill_rect(mut c: Device, r: base.Rect, color: base.Color) {
+    if c.record { c.ops.push(.Rect(r,color)) } else { c.canvas.fill_rect(r,color) }
+}
+pub fn Device.fill(mut c: Device, p: raster.Path, rule: raster.FillRule, s: raster.Source, blend: raster.Blend) {
+    if c.record { c.ops.push(.Fill(p.clone(),rule,s.clone())) } else { c.canvas.fill(p,rule,s,blend) }
+}
+pub fn Device.stroke(mut c: Device, p: raster.Path, st: raster.Stroke, s: raster.Source, blend: raster.Blend) {
+    if c.record { c.ops.push(.Stroke(p.clone(),st.clone(),s.clone())) } else { c.canvas.stroke(p,st,s,blend) }
+}
+/// A stroke measured in the space of `host`; `m` is the current transform. A recording gets its outline.
+pub fn Device.stroke_fixed(mut c: Device, p: raster.Path, st: raster.Stroke, s: raster.Source, blend: raster.Blend, host: base.Affine, m: base.Affine) {
+    if !c.record { c.canvas.stroke_fixed(p,st,s,blend,host); return }
+    if invert(host) is .Some(out) && invert(m) is .Some(back) {
+        let o = raster.outline(p.transformed(out.mul(m)),st,scale_of(host))
+        c.ops.push(.Fill(o.transformed(back.mul(host)),.NonZero,s.clone()))
+    }
+}
+pub fn Device.shadow(mut c: Device, p: raster.Path, sigma: f32, color: base.Color) {
+    if c.record { c.ops.push(.Shadow(p.clone(),sigma,color)) } else { c.canvas.shadow(p,sigma,color) }
+}
+pub fn Device.push_layer(mut c: Device, alpha: f32, blend: raster.Blend, move filters: Vec<raster.Filter>) {
+    if c.record { c.ops.push(.Layer(alpha,blend,move filters)) } else { c.canvas.push_layer(alpha,blend,move filters) }
+}
+pub fn Device.pop_layer(mut c: Device) {
+    if c.record { c.ops.push(.EndLayer) } else { c.canvas.pop_layer() }
+}
+
+/// Ink-independent border bounds for annotations and named destinations.
+/// A child transform acts first, then its ancestors' transforms. Map the
+/// corners once so cancelling rotations don't inflate the hit target.
+pub fn transformed_bounds(t: layout.Tree, st: css.Styles, b: u32) -> base.Rect {
+    if b >= t.boxes.len() { return EMPTY }
+    let area = t.page_rect(b)
+    let m = base.IDENTITY
+    let at = b
+    for _ in 0..MAX_DEPTH {
+        if at == 0 || at >= t.boxes.len() { break }
+        let box = t.boxes[at]
+        if box.style < st.pool.len() && !(box.kind is .Inline | .Text) && (box.node.is_some() || !(box.pseudo is .None)) {
+            let style = st.pool[box.style]
+            if !style.transform.is_empty() {
+                let r = if at == b { area } else { t.page_rect(at) }
+                m = box_transform(st,style,r).mul(m)
+            }
+        }
+        at = box.parent
+    }
+    if m.is_identity() { return area }
+    if invert(m).is_none() { return EMPTY }
+    map_rect(m,area)
+}

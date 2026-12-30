@@ -1,0 +1,142 @@
+/// What is wrong with a text that isn't JSON, in V8's words: programs show these messages, and some look for
+/// "Unexpected token" or "Unexpected end of JSON input" in them. Reads the text again; only failures pay for it.
+namespace js
+
+/// The message for a text that `json.validate` refused.
+pub fn json_message(b: [u8]) -> str {
+    let i: u64 = 0
+    // What each open bracket is, innermost last.
+    let open: Vec<u8> = []
+    let want: u8 = JW_VALUE
+    let steps: u64 = 0
+    while steps <= b.len() {
+        steps += 1
+        while i < b.len() && b[i] is ' ' | '\n' | '\r' | '\t' { i += 1 }
+        let c: u8 = if i < b.len() { b[i] } else { 0 }
+        let after = if open.is_empty() { JW_END } else { JW_MORE }
+        if want == JW_VALUE || want == JW_ITEM {
+            if want == JW_ITEM && c == ']' { let _ = open.pop() ?? 0; i += 1; want = if open.is_empty() { JW_END } else { JW_MORE }; continue }
+            if c == '{' || c == '[' { open.push(c); want = if c == '{' { JW_KEY } else { JW_ITEM }; i += 1; continue }
+            if c == '"' {
+                if json_string_end(b, i) is .Bad(at, why) { return json_place(b, at, why) } else if json_string_end(b, i) is .End(at) { i = at }
+                want = after
+                continue
+            }
+            if c == '-' || c >= '0' && c <= '9' {
+                match json_number_end(b, i) { .Bad(at, why) => return json_place(b, at, why), .End(at) => i = at }
+                want = after
+                continue
+            }
+            let word = if c == 't' { "true" } else if c == 'f' { "false" } else if c == 'n' { "null" } else { "" }
+            if word.is_empty() { return json_token_message(b, i) }
+            let at: u64 = 0
+            while at < word.len() && i < b.len() && b[i] == word.byte(at) { i += 1; at += 1 }
+            if at < word.len() { return json_token_message(b, i) }
+            want = after
+            continue
+        }
+        if want == JW_KEY || want == JW_NEXT_KEY {
+            if want == JW_KEY && c == '}' { let _ = open.pop() ?? 0; i += 1; want = if open.is_empty() { JW_END } else { JW_MORE }; continue }
+            if c != '"' { return json_place(b, i, if want == JW_KEY { "Expected property name or '}' in" } else { "Expected double-quoted property name in" }) }
+            match json_string_end(b, i) { .Bad(at, why) => return json_place(b, at, why), .End(at) => i = at }
+            want = JW_COLON
+            continue
+        }
+        if want == JW_COLON {
+            if c != ':' { return json_place(b, i, "Expected ':' after property name in") }
+            i += 1
+            want = JW_VALUE
+            continue
+        }
+        if want == JW_END { return json_place(b, i, "Unexpected non-whitespace character after") }
+        let inner = if open.is_empty() { '{' } else { open[open.len() - 1] }
+        if c == ',' { i += 1; want = if inner == '{' { JW_NEXT_KEY } else { JW_VALUE }; continue }
+        if c == (if inner == '{' { '}' } else { ']' }) && i < b.len() { let _ = open.pop() ?? 0; i += 1; want = if open.is_empty() { JW_END } else { JW_MORE }; continue }
+        return json_place(b, i, if inner == '{' { "Expected ',' or '}' after property value in" } else { "Expected ',' or ']' after array element in" })
+    }
+    json_token_message(b, b.len())
+}
+priv const JW_VALUE: u8 = 0
+/// A value or the end of the array.
+priv const JW_ITEM: u8 = 1
+priv const JW_KEY: u8 = 2
+priv const JW_NEXT_KEY: u8 = 3
+priv const JW_COLON: u8 = 4
+priv const JW_MORE: u8 = 5
+priv const JW_END: u8 = 6
+
+priv enum JsonPiece { End(u64), Bad(u64, str) }
+priv fn json_string_end(b: [u8], from: u64) -> JsonPiece {
+    let i = from + 1
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { return .End(i + 1) }
+        if c < 32 { return .Bad(i, "Bad control character in string literal in") }
+        i += 1
+        if c != '\\' { continue }
+        if i >= b.len() { break }
+        if b[i] == 'u' {
+            for k in 1u64..5 {
+                if i + k >= b.len() { return .Bad(b.len(), "Bad Unicode escape in") }
+                let h = b[i + k]
+                if !(h >= '0' && h <= '9' || h >= 'a' && h <= 'f' || h >= 'A' && h <= 'F') { return .Bad(i + k, "Bad Unicode escape in") }
+            }
+            i += 5
+        } else if b[i] is '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' { i += 1 }
+        else { return .Bad(i, "Bad escaped character in") }
+    }
+    .Bad(b.len(), "Unterminated string in")
+}
+priv fn json_digit(b: [u8], i: u64) -> bool { i < b.len() && b[i] >= '0' && b[i] <= '9' }
+priv fn json_number_end(b: [u8], from: u64) -> JsonPiece {
+    let i = from
+    if b[i] == '-' { i += 1; if !json_digit(b, i) { return .Bad(i, "No number after minus sign in") } }
+    if b[i] == '0' { i += 1; if json_digit(b, i) { return .Bad(i, "Unexpected number in") } }
+    while json_digit(b, i) { i += 1 }
+    if i < b.len() && b[i] == '.' {
+        i += 1
+        if !json_digit(b, i) { return .Bad(i, "Unterminated fractional number in") }
+        while json_digit(b, i) { i += 1 }
+    }
+    if i < b.len() && b[i] is 'e' | 'E' {
+        i += 1
+        if i < b.len() && b[i] is '+' | '-' { i += 1 }
+        if !json_digit(b, i) { return .Bad(i, "Exponent part is missing a number in") }
+        while json_digit(b, i) { i += 1 }
+    }
+    .End(i)
+}
+
+/// "... JSON at position 7 (line 1 column 8)", counted as a script counts.
+priv fn json_place(b: [u8], at: u64, why: str) -> str {
+    let pos: u64 = 0
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..std.num.min(at, b.len()) {
+        if b[i] & 0xc0 != 0x80 { pos += if b[i] >= 0xf0 { 2 } else { 1 } }
+        if b[i] == '\n' { line += 1; start = pos }
+    }
+    "$why JSON at position $pos (line $line column ${pos - start + 1})"
+}
+/// A token that can't start a value, with what is around it.
+priv fn json_token_message(b: [u8], at: u64) -> str {
+    if at >= b.len() { return "Unexpected end of JSON input" }
+    if b.len() <= 20 {
+        let all = std.text.from_utf8_lossy(b)
+        if all is "undefined" | "NaN" | "Infinity" | "[object Object]" { return "\"$all\" is not valid JSON" }
+    }
+    let stop = at + 1
+    while stop < b.len() && b[stop] & 0xc0 == 0x80 { stop += 1 }
+    let token = std.text.from_utf8_lossy(b[at..stop])
+    if token == "\"" { return json_place(b, at, "Unexpected string in") }
+    let from = at
+    let to = at
+    // Ten characters either way, if there is more text than that.
+    let long = b.len() > 20
+    let n: u64 = 0
+    while from > 0 && (n < 10 || !long) { from -= 1; if b[from] & 0xc0 != 0x80 { n += 1 } }
+    n = 0
+    while to < b.len() && (n < 10 || !long) { to += 1; while to < b.len() && b[to] & 0xc0 == 0x80 { to += 1 }; n += 1 }
+    let around = std.text.from_utf8_lossy(b[from..to])
+    "Unexpected token '$token', ${if from > 0 { "..." } else { "" }}\"$around\"${if to < b.len() { "..." } else { "" }} is not valid JSON"
+}

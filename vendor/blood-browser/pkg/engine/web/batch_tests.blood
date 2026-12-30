@@ -1,0 +1,198 @@
+namespace web
+
+test "paint journals remap shared text, anonymous wrappers, and discarded whitespace atomically" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    assert rt.host.o.layout_mode is .Batch
+    rt.host.o.trace_layout = true
+    rt.host.o.check_layout = true
+    lab(mut rt,"""
+        <!doctype html><style>.hot{color:red}.on{background:blue}</style>
+        <main id=m>before <div id=a>child <span>inline</span></div>
+          <div id=b>child <span>inline</span></div> after</main>
+        """)
+    rt.host.doc.log_mutations = true
+    assert run(mut rt,"m.offsetHeight > 0") == "true"
+    assert run(mut rt,"m.className='hot'; a.className='on'; b.style.opacity='0.5'; m.offsetHeight > 0") == "true"
+    assert rt.host.clock.layouts.len() == 1
+    assert run(mut rt,"getComputedStyle(b.firstElementChild).color") == "rgb(255, 0, 0)"
+    assert run(mut rt,"a.style.width='44px'; b.className='hot'; a.offsetWidth") == "44"
+    assert rt.host.clock.layouts.len() == 2
+}
+
+test "attribute batching cannot hide generated content, descendant layout changes or input changes" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Batch
+    rt.host.o.trace_layout = true
+    rt.host.o.check_layout = true
+    lab(mut rt,"""
+        <!doctype html><style>.wide span{font-size:35px} .after::after{content:attr(data-caption)}</style>
+        <div id=a><span>one</span></div><div id=b>two</div><input id=x size=6>
+        """)
+    rt.host.doc.log_mutations = true
+    let _ = run(mut rt,"a.offsetWidth")
+    assert run(mut rt,"a.className='wide'; b.style.color='blue'; a.offsetHeight >= 35") == "true"
+    let _ = run(mut rt,"b.className='after'; b.setAttribute('data-caption','!'); b.offsetWidth")
+    let _ = run(mut rt,"x.size=10; x.offsetWidth")
+    assert rt.host.clock.layouts.len() == 4
+}
+
+test "offsetParent and definite sizes need the style chain, not every box in the page" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Batch
+    rt.host.o.trace_layout = true
+    lab(mut rt,"<!doctype html><main id=m><section id=q><div id=a style='width:100px;height:7px'>child</div></section></main>")
+    assert run(mut rt,"a.offsetParent === document.body") == "true"
+    assert run(mut rt,"q.style.position='relative'; a.offsetParent === q") == "true"
+    assert run(mut rt,"q.style.position='static'; a.offsetWidth+a.offsetHeight") == "107"
+    assert run(mut rt,"a.style.width='82.5px'; a.offsetWidth") == "83"
+    assert rt.host.clock.layouts.is_empty() && rt.host.view.layout_dirty
+    assert run(mut rt,"a.getBoundingClientRect().width") == "82.5"
+    assert rt.host.clock.layouts.len() == 1
+    assert run(mut rt,"m.style.display='none'; a.offsetWidth===0 && a.offsetParent===null") == "true"
+    assert run(mut rt,"m.style.display='block'; q.style.display='flex'; q.style.width='37px'; a.offsetWidth") == "37"
+    assert rt.host.clock.layouts.len() == 2
+}
+
+test "batch guard leaves the old prefix untouched on a nonlocal selector" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Batch
+    rt.host.o.check_layout = true
+    rt.host.doc.log_mutations = true
+    lab(mut rt,"<!doctype html><style>.x + #b{padding-left:10px}</style><div id=a></div><div id=b style='width:30px'>paint</div>")
+    assert run(mut rt,"b.offsetWidth") == "30"
+    assert run(mut rt,"a.className='x'; b.style.color='blue'; b.offsetWidth") == "40"
+    assert run(mut rt,"a.className=''; b.offsetWidth") == "30"
+}
+
+test "the page keeps a continuation across forced appends but not a style-changing insertion" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Batch
+    rt.host.o.check_layout = true
+    let html = "<!doctype html><main id=m>"
+    for _ in 0..40 { html.push("<div>plain line</div>") }
+    html.push("</main>")
+    lab(mut rt,html)
+    let _ = run(mut rt,"m.offsetHeight")
+    for _ in 0..3 {
+        assert run(mut rt,"m.insertAdjacentHTML('beforeend','<div>after</div>'); m.offsetHeight>0") == "true"
+    }
+    assert rt.host.view.tree.resumed == 42
+    assert run(mut rt,"m.firstElementChild.style.width='10px'; m.insertAdjacentHTML('beforeend','<div>after</div>'); m.offsetHeight>0") == "true"
+    assert rt.host.view.tree.resumed == 0
+}
+
+test "live animations and attribute changes are separate cascade proofs" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.trace_layout = true
+    rt.host.o.check_layout = true
+    lab(mut rt,"""
+        <!doctype html><style>.hot{color:red} #b:after{content:'end'} .wide span{font-size:32px}</style>
+        <main id=m>before <div id=a><span>child</span></div></main><p id=b>words</p>
+        """)
+    rt.host.doc.log_mutations = true
+    assert run(mut rt,"var anim=m.animate([{opacity:0},{opacity:1}],1000); anim.pause(); anim.currentTime=100; m.offsetHeight>0") == "true"
+    let count = rt.host.clock.layouts.len()
+    assert run(mut rt,"anim.currentTime=500; m.offsetHeight>0") == "true"
+    assert rt.host.clock.layouts.len() == count
+    assert run(mut rt,"a.className='hot'; a.style.background='blue'; m.offsetHeight>0") == "true"
+    assert rt.host.clock.layouts.len() == count
+    assert run(mut rt,"getComputedStyle(a.firstElementChild).color") == "rgb(255, 0, 0)"
+    assert run(mut rt,"a.className='wide'; m.offsetHeight>=32") == "true"
+    assert rt.host.clock.layouts.len() > count
+    count = rt.host.clock.layouts.len()
+    assert run(mut rt,"var size=m.animate([{width:'100px'},{width:'300px'}],1000);size.pause();size.currentTime=500;m.getBoundingClientRect().width") == "200"
+    assert rt.host.clock.layouts.len() > count
+}
+
+test "a provisional px width from the parent's font metrics still needs feedback" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.trace_layout = true
+    rt.host.o.check_layout = true
+    lab(mut rt,"""
+        <!doctype html><section id=outer style="font:20px/1.5 sans-serif">
+        <div style="font-size:calc(1ch + 1ex + 1cap)"><p id=a style="width:2em">a</p></div></section>
+        """)
+    assert run(mut rt,"var w=a.offsetWidth; w===Math.round(a.getBoundingClientRect().width)") == "true"
+    assert !rt.host.view.styles.size_parents.is_empty()
+    let count = rt.host.clock.layouts.len()
+    assert run(mut rt,"outer.style.fontSize='30px'; parseFloat(getComputedStyle(a).width)>w") == "true"
+    assert rt.host.clock.layouts.len() > count
+}
+
+test "detached mutation journals keep layout clean but connected, mixed and reparented trees invalidate" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Batch
+    rt.host.o.trace_layout = true
+    rt.host.o.check_layout = true
+    lab(mut rt,"<!doctype html><main id=m style='width:100px'><p id=a>shown</p></main>")
+    rt.host.doc.log_mutations = true
+    assert run(mut rt,"m.offsetHeight>0") == "true"
+    let count = rt.host.clock.layouts.len()
+    // Mutate a disconnected tree and consume styles without a geometry read.
+    assert run(mut rt,"var d=document.createElement('div');d.innerHTML='<p>detached</p>';d.firstChild.style.width='80px';d.firstChild.style.width") == "80px"
+    assert !rt.host.view.layout_dirty
+    assert rt.host.clock.layouts.len() == count
+    // Attaching it records a connected parent mutation and must publish its box.
+    assert run(mut rt,"m.appendChild(d);d.offsetWidth") == "100"
+    assert rt.host.clock.layouts.len() == count + 1
+    count = rt.host.clock.layouts.len()
+    // Removal is a connected parent mutation even though the child ends detached.
+    assert run(mut rt,"m.removeChild(d);m.offsetHeight>0") == "true"
+    assert rt.host.clock.layouts.len() == count + 1
+    count = rt.host.clock.layouts.len()
+    // A detached mutation mixed with a connected one cannot use the guard.
+    assert run(mut rt,"d.firstChild.style.height='40px';a.style.width='70px';a.offsetWidth") == "70"
+    assert rt.host.clock.layouts.len() == count + 1
+    count = rt.host.clock.layouts.len()
+    // Reparenting crosses connected parents and must update the geometry.
+    assert run(mut rt,"m.appendChild(d);a.appendChild(d);a.offsetHeight>d.offsetHeight") == "true"
+    assert rt.host.clock.layouts.len() == count + 1
+}
+
+test "detached changes never bypass stylesheet invalidation" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Batch
+    rt.host.o.trace_layout = true
+    rt.host.o.check_layout = true
+    lab(mut rt,"<!doctype html><style id=s>#a{width:30px}</style><main id=m><p id=a>shown</p></main>")
+    rt.host.doc.log_mutations = true
+    assert run(mut rt,"a.offsetWidth") == "30"
+    let count = rt.host.clock.layouts.len()
+    // A detached journal entry must not mask an author-sheet edit.
+    assert run(mut rt,"var d=document.createElement('div');d.setAttribute('data-detached','x');s.sheet.insertRule('#a{width:70px}',s.sheet.cssRules.length);a.offsetWidth") == "70"
+    assert rt.host.clock.layouts.len() == count + 1
+}
+
+test "hovering and focus ask for no layout unless a style says so" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Batch
+    rt.host.o.trace_layout = true
+    rt.host.o.check_layout = true
+    lab(mut rt,"""
+        <!doctype html><style>#a:hover{color:red} #b:hover{padding:9px}</style>
+        <main id=m><p id=a>one</p><p id=b>two</p><input id=c></main>
+        """)
+    rt.host.doc.log_mutations = true
+    assert run(mut rt,"m.offsetHeight > 0") == "true"
+    let count = rt.host.clock.layouts.len()
+    let a = rt.host.doc.find(rt.host.doc.root,base.atom.MAIN)
+    a = rt.host.doc.at(a).first
+    html_flag(mut rt.host.doc,a,dom.F_HOVER,true)
+    assert run(mut rt,"c.focus(); getComputedStyle(a).color + a.offsetHeight") == "rgb(255, 0, 0)${run(mut rt,"a.offsetHeight")}"
+    assert rt.host.clock.layouts.len() == count
+    let b = rt.host.doc.at(a).next
+    let before = run(mut rt,"b.offsetHeight")
+    html_flag(mut rt.host.doc,b,dom.F_HOVER,true)
+    assert run(mut rt,"b.offsetHeight - $before") == "18"
+    assert rt.host.clock.layouts.len() == count + 1
+}

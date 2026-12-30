@@ -1,0 +1,301 @@
+namespace avif
+
+@derive(Copy)
+priv struct Mark {
+    ty:u8 = 0,level:u8 = 0,sign:i8 = 0,w:u8 = 0,h:u8 = 0
+    lf0:u8 = 0,lf1:u8 = 0,mode:u8 = 0,skip:bool = false
+}
+priv struct Plane {
+    w:u64,h:u64,sx:u64,sy:u64,stride:u64,pitch:u64
+    px:Vec<i32>,mark:Vec<Mark>,scratch:Vec<i32> = []
+    lr:Vec<Unit> = [],before:Vec<i32> = []
+}
+@derive(Copy)
+priv struct Cell {
+    w:u8 = 0,h:u8 = 0,tw:u8 = 0,th:u8 = 0,mode:u8 = 0,seg:u8 = 0,skip:bool = false
+    palette:u32 = 0
+    bc:bool = false,dx:i16 = 0,dy:i16 = 0
+}
+priv struct Tile {
+    x0:u64,y0:u64,x1:u64,y1:u64,pitch:u64
+    q:i32,lf:[i32;4] = [0;4],first:bool = true
+    prev:[Unit;3] = [Unit {};3]
+    cells:Vec<Cell>,cdef:[u64;4] = [8;4]
+    palettes:Vec<Palette> = [Palette {}],maps:Vec<u8> = []
+}
+@derive(Copy)
+priv struct Block {
+    x:u64,y:u64,w:u64,h:u64,tw:u64 = 4,th:u64 = 4
+    q:i32 = 0,seg:u64 = 0,skip:bool = false,loss:bool = false
+    mode:u64 = 0,uv:u64 = 0,delta:[i32;2] = [0;2],filter:u64 = 5
+    chroma:bool = false,alpha:[i32;3] = [0;3]
+    palette:u32 = 0
+    bc:bool = false,dx:i16 = 0,dy:i16 = 0
+}
+@derive(Copy)
+priv struct Tx { x:u64,y:u64,w:u64,h:u64,p:u64,bw:u64,bh:u64 }
+
+priv fn block_index(w:u64,h:u64) -> u64 {
+    let a = lg(std.num.min(w,h))-2
+    if w==h { 3*a } else if w==2*h || h==2*w { 3*a+1+bit(w>h) } else { 16+2*a+bit(w>h) }
+}
+priv fn cell_index(t:Tile,x:u64,y:u64) -> u64 { ((y-t.y0)/4+1)*t.pitch+(x-t.x0)/4+1 }
+priv fn partition_symbol(mut d:Entropy,t:Tile,x:u64,y:u64,n:u64) -> u64 {
+    if n==4 { return 0 }
+    let row = y+n/2<t.y1
+    let col = x+n/2<t.x1
+    if !row && !col { return 3 }
+    let k = cell_index(t,x,y)
+    let a = bit(y>t.y0 && t.cells[k-t.pitch].w.to_u64()<n)
+    let l = bit(x>t.x0 && t.cells[k-1].h.to_u64()<n)
+    let ctx = 2*l+a
+    let base = match n { 8=>C_PARTITION_W8,16=>C_PARTITION_W16,32=>C_PARTITION_W32,64=>C_PARTITION_W64,_=>C_PARTITION_W128 }
+    let count:u64 = if n==8 { 4 } else if n==128 { 8 } else { 10 }
+    if row && col { return sym(mut d,base,ctx,count) }
+    let off = base+ctx*(count+1)
+    let prob:u64 = 0
+    for i in 1..count {
+        if i==3 || i==4 || i==6 || (row && (i==1 || i==5 || i==8)) || (col && (i==2 || i==7 || i==9)) {
+            prob += d.cdf[off+i].to_u64()-d.cdf[off+i-1].to_u64()
+        }
+    }
+    if binary(mut d,prob)==1 { 3 } else if row { 2 } else { 1 }
+}
+priv fn segment(mut d:Entropy,t:Tile,b:Block,last:u64) -> u64 fails { Bad } {
+    let k = cell_index(t,b.x,b.y)
+    let a = t.cells[k-t.pitch].seg.to_u64()
+    let l = t.cells[k-1].seg.to_u64()
+    let u = t.cells[k-t.pitch-1].seg.to_u64()
+    let pred = if b.y==t.y0 { l } else if b.x==t.x0 || u==a { a } else { l }
+    if b.skip { return pred }
+    let ctx:u64 = if b.x==t.x0 || b.y==t.y0 { 0 } else if u==a && a==l { 2 } else { bit(u==a || u==l || a==l) }
+    let diff = sym(mut d,C_SEGMENT_ID,ctx,8)
+    if diff>last || pred>last { fail .Invalid }
+    if diff<=2*std.num.min(pred,last-pred) {
+        if diff%2==1 { pred+(diff+1)/2 } else { pred-diff/2 }
+    } else if 2*pred<=last { diff } else { last-diff }
+}
+priv fn delta_value(mut d:Entropy,key:u64) -> i32 {
+    let v = sym(mut d,key,0,4)
+    if v==3 {
+        let k = literal(mut d,3)+1
+        v = literal(mut d,k)+(1u64<<k)+1
+    }
+    if v>0 && literal(mut d,1)==1 { -v.to_i32() } else { v.to_i32() }
+}
+priv fn modes(mut d:Entropy,s:Seq,f:Frame,mut t:Tile,mut b:Block) fails { Bad } {
+    let k = cell_index(t,b.x,b.y)
+    let a = t.cells[k-t.pitch]
+    let l = t.cells[k-1]
+    if f.pre { b.seg = segment(mut d,t,b,f.last)? }
+    b.skip = f.features[b.seg*8+6]!=0 || sym(mut d,C_SKIP,bit(a.skip)+bit(l.skip),2)!=0
+    if f.seg && !f.pre { b.seg = segment(mut d,t,b,f.last)? }
+    b.loss = f.loss[b.seg]
+    let cid = ((b.y%s.sb)/64)*2+(b.x%s.sb)/64
+    if !b.skip && t.cdef[cid]==8 {
+        let index = literal(mut d,f.c_bits)
+        for i in 0..1+bit(b.h>64) { for j in 0..1+bit(b.w>64) { t.cdef[cid+2*i+j] = index } }
+    }
+    if t.first && f.delta>0 && !(b.w==s.sb && b.h==s.sb && b.skip) {
+        t.q = std.num.clamp(t.q+delta_value(mut d,C_DELTA_Q)*f.delta.to_i32(),1,255)
+        if f.delta_lf>0 {
+            for i in 0..(if f.multi { s.planes+1 } else { 1u64 }) {
+                let base = if f.multi { COMMON.len()+MODEL0.len()+i*5 } else { C_DELTA_LF }
+                t.lf[i] = std.num.clamp(t.lf[i]+delta_value(mut d,base)*f.delta_lf.to_i32(),-63,63)
+            }
+        }
+    }
+    t.first = false
+    b.q = std.num.clamp(t.q+f.features[b.seg*8],0,255)
+    b.chroma = s.planes>1 && !(b.w==4 && s.sx==1 && b.x%8==0) && !(b.h==4 && s.sy==1 && b.y%8==0)
+    if f.bc && sym(mut d,C_INTRABC,0,2)==1 {
+        copy_mode(mut d,s,f,mut t,mut b)?
+        return
+    }
+    let context:[u64;13] = [0,1,2,3,4,4,4,4,3,0,1,2,0]
+    b.mode = sym(mut d,C_INTRA_FRAME_Y_MODE,5*context[a.mode]+context[l.mode],13)
+    let ix = block_index(b.w,b.h)
+    if ix>=3 && b.mode>0 && b.mode<=8 { b.delta[0] = sym(mut d,C_ANGLE_DELTA,b.mode-1,7).to_i32()-3 }
+    if b.chroma {
+        let allow = if b.loss { (b.w>>s.sx)<=4 && (b.h>>s.sy)<=4 } else { b.w<=32 && b.h<=32 }
+        b.uv = if allow { sym(mut d,C_UV_MODE_CFL_ALLOWED,b.mode,14) } else { sym(mut d,C_UV_MODE_CFL_NOT_ALLOWED,b.mode,13) }
+        if b.uv==13 {
+            let signs = sym(mut d,C_CFL_SIGN,0,8)+1
+            for p in 1u64..3 {
+                let x = if p==1 { signs/3 } else { signs%3 }
+                let y = if p==1 { signs%3 } else { signs/3 }
+                if x>0 {
+                    let v = sym(mut d,C_CFL_ALPHA,(x-1)*3+y,16).to_i32()+1
+                    b.alpha[p] = if x==1 { -v } else { v }
+                }
+            }
+        }
+        if ix>=3 && b.uv>0 && b.uv<=8 { b.delta[1] = sym(mut d,C_ANGLE_DELTA,b.uv-1,7).to_i32()-3 }
+    }
+    if ix>=3 && b.w<=64 && b.h<=64 && f.screen {
+        palette_info(mut d,s,mut t,mut b,a,l)
+    }
+    if s.filter && t.palettes[b.palette].n[0]==0 && b.mode==0 && b.w<=32 && b.h<=32 && sym(mut d,C_FILTER_INTRA,ix,2)!=0 {
+        b.filter = sym(mut d,C_FILTER_INTRA_MODE,0,5)
+    }
+    if b.palette!=0 { tokens(mut d,s,mut t,b) }
+    if !b.loss {
+        b.tw = std.num.min(64,b.w)
+        b.th = std.num.min(64,b.h)
+        if ix!=0 && f.select_tx {
+            let ctx = bit((if a.bc { a.w } else { a.tw }).to_u64()>=b.tw)+bit((if l.bc { l.h } else { l.th }).to_u64()>=b.th)
+            let maxdim = std.num.max(b.tw,b.th)
+            let base = match maxdim { 8=>C_TX_8X8,16=>C_TX_16X16,32=>C_TX_32X32,_=>C_TX_64X64 }
+            let depth = sym(mut d,base,ctx,if maxdim==8 { 2 } else { 3 })
+            for i in 0..depth {
+                let w = b.tw
+                if w>=b.th { b.tw /= 2 }
+                if b.th>=w { b.th /= 2 }
+            }
+        }
+    }
+    let c = Cell { w:b.w.to_u8(),h:b.h.to_u8(),tw:b.tw.to_u8(),th:b.th.to_u8(),mode:b.mode.to_u8(),seg:b.seg.to_u8(),skip:b.skip,palette:b.palette }
+    for y in 0..b.h/4 { for x in 0..b.w/4 { t.cells[k+y*t.pitch+x] = c } }
+}
+@overflow(wrap)
+priv fn tx_block(mut d:Entropy,s:Seq,f:Frame,t:Tile,b:Block,tr:Tx,mut planes:Vec<Plane>) fails { Bad } {
+    let p = tr.p
+    if tr.x>=planes[p].w || tr.y>=planes[p].h { return }
+    let mode = if p==0 { b.mode } else { b.uv }
+    let m = Mark { w:tr.w.to_u8(),h:tr.h.to_u8(),mode:mode.to_u8(),skip:b.skip }
+    m.lf0 = lf_level(f,t,b,if p==0 { 0 } else { p+1 })
+    m.lf1 = lf_level(f,t,b,if p==0 { 1 } else { p+1 })
+    if b.bc && p!=0 {
+        let xx = std.num.max(b.x,tr.x<<s.sx)
+        let yy = std.num.max(b.y,tr.y<<s.sy)
+        m.ty = planes[0].mark[yy/4*planes[0].pitch+xx/4].ty
+    }
+    let has = false
+    if !b.skip {
+        let ctx = tx_context(planes[p],t,tr)
+        has = coefficients(mut d,f,b,tr,s.depth,ctx,mut planes[p].scratch,mut m)?
+    }
+    if d.bad { fail .Invalid }
+    if b.bc { copy_prediction(t,b,tr,mut planes[p])? }
+    else if t.palettes[b.palette].n[bit(p>0)]!=0 { predict_palette(t,b,tr,mut planes[p]) }
+    else { predict(s,t,b,tr,mut planes) }
+    let stride = planes[p].stride
+    let pitch = planes[p].pitch
+    if has {
+        let max = (1i32<<s.depth.to_i32())-1
+        for i in 0..tr.h {
+            let off = (tr.y+i)*stride+tr.x
+            for j in 0..tr.w {
+                let y = if m.ty==4 || m.ty==6 || m.ty==8 || m.ty==14 { tr.h-1-i } else { i }
+                let x = if m.ty==5 || m.ty==6 || m.ty==7 || m.ty==15 { tr.w-1-j } else { j }
+                planes[p].px[off+j] = std.num.clamp(planes[p].px[off+j]+planes[p].scratch[y*tr.w+x],0,max)
+            }
+        }
+    }
+    for i in 0..tr.h/4 {
+        let off = (tr.y/4+i)*pitch+tr.x/4
+        for j in 0..tr.w/4 { planes[p].mark[off+j] = m }
+    }
+}
+priv fn block(mut d:Entropy,s:Seq,f:Frame,mut t:Tile,mut planes:Vec<Plane>,x:u64,y:u64,w:u64,h:u64) fails { Bad } {
+    if x>=t.x1 || y>=t.y1 { return }
+    let b = Block { x,y,w,h }
+    modes(mut d,s,f,mut t,mut b)?
+    for cy in 0..1+(h-1)/64 {
+        for cx in 0..1+(w-1)/64 {
+            for p in 0..(if b.chroma { 3u64 } else { 1u64 }) {
+                let sx = planes[p].sx
+                let sy = planes[p].sy
+                let bw = std.num.max(4,w>>sx)
+                let bh = std.num.max(4,h>>sy)
+                let tw = if p==0 { b.tw } else if b.loss { 4 } else { std.num.min(32,bw) }
+                let th = if p==0 { b.th } else if b.loss { 4 } else { std.num.min(32,bh) }
+                if tw>4*th || th>4*tw { fail .Invalid }
+                let left = ((x+64*cx)>>(2+sx))*4
+                let top = ((y+64*cy)>>(2+sy))*4
+                if b.bc && !b.loss && p==0 {
+                    copy_tree(mut d,s,f,t,b,mut planes,left,top,std.num.min(b.w,64),std.num.min(b.h,64))?
+                    continue
+                }
+                for i in 0..std.num.min(bh,64>>sy)/th {
+                    for j in 0..std.num.min(bw,64>>sx)/tw {
+                        let tr = Tx { x:left+j*tw,y:top+i*th,w:tw,h:th,p,bw,bh }
+                        tx_block(mut d,s,f,t,b,tr,mut planes)?
+                    }
+                }
+            }
+        }
+    }
+}
+priv fn partition(mut d:Entropy,s:Seq,f:Frame,mut t:Tile,mut planes:Vec<Plane>,x:u64,y:u64,n:u64) fails { Bad } {
+    if x>=t.x1 || y>=t.y1 { return }
+    let kind = partition_symbol(mut d,t,x,y,n)
+    let half = n/2
+    if kind==0 { block(mut d,s,f,mut t,mut planes,x,y,n,n)? }
+    else if kind==3 {
+        for i in 0u64..4 { partition(mut d,s,f,mut t,mut planes,x+(i%2)*half,y+(i/2)*half,half)? }
+    } else {
+        let horizontal = kind==1 || kind==4 || kind==5 || kind==8
+        let num:u64 = if kind>=8 { 4 } else { 2 }
+        for i in 0..num {
+            let divide = kind>=4 && kind<8 && (kind%2)==i
+            let short = n/num
+            let long = if divide { half } else { n }
+            for j in 0..1+bit(divide) {
+                if horizontal { block(mut d,s,f,mut t,mut planes,x+j*long,y+i*short,long,short)? }
+                else { block(mut d,s,f,mut t,mut planes,x+i*short,y+j*long,short,long)? }
+            }
+        }
+    }
+}
+priv fn decode_tiles(pic:PictureData) -> Vec<Plane> fails { Bad } {
+    let s = pic.seq
+    let f = pic.frame
+    let planes:Vec<Plane> = []
+    let w = ((f.w+7)/8)*8
+    let h = ((f.h+7)/8)*8
+    for p in 0..s.planes {
+        let sx = if p==0 { 0 } else { s.sx }
+        let sy = if p==0 { 0 } else { s.sy }
+        let stride = (w>>sx)+64
+        let len = stride*((h>>sy)+64)
+        let px:Vec<i32> = Vec.filled(len,0i32)
+        let mark = Vec.filled(len/16,Mark {})
+        let scratch:Vec<i32> = Vec.filled(4096,0i32)
+        planes.push(Plane { scratch:move scratch, w:w>>sx,h:h>>sy,sx,sy,stride,pitch:stride/4,px:move px,mark:move mark })
+    }
+    let cols = (f.w+63)/64
+    let indices:Vec<u8> = []
+    for i in 0..cols*((f.h+63)/64) { indices.push(8) }
+    for k in 0..pic.parts.len() {
+        let part = pic.parts[k]
+        let d = entropy(pic.bytes.view_of()[part.pos..part.end],f)?
+        let col = k%(f.xs.len()-1)
+        let row = k/(f.xs.len()-1)
+        let t = Tile { x0:f.xs[col],y0:f.ys[row],x1:f.xs[col+1],y1:f.ys[row+1],q:f.q.to_i32(),cells:[],pitch:0 }
+        if f.screen { t.maps = Vec.zeroed_u8(8192) }
+        t.pitch = (t.x1-t.x0)/4+33
+        let len = t.pitch*((t.y1-t.y0)/4+33)
+        t.cells = Vec.filled(len,Cell {})
+        let y = t.y0
+        while y<t.y1 {
+            let x = t.x0
+            while x<t.x1 {
+                t.cdef = [8;4]
+                t.first = true
+                lr_syntax(mut d,s,f,mut t,x,y,mut planes)
+                partition(mut d,s,f,mut t,mut planes,x,y,s.sb)?
+                for i in 0..s.sb/64 { for j in 0..s.sb/64 {
+                    if y+i*64<f.h && x+j*64<f.w { indices[(y/64+i)*cols+x/64+j] = t.cdef[i*2+j].to_u8() }
+                } }
+                x += s.sb
+            }
+            y += s.sb
+        }
+        if !finish(d) { fail .Invalid }
+    }
+    postprocess(mut planes,s,f,indices)
+    for p in 0..s.planes { restore(mut planes[p],f,p,s.depth) }
+    if f.grain.enabled { apply_grain(mut planes,s,f.grain) }
+    planes
+}

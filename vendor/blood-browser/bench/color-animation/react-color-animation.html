@@ -1,0 +1,97 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>React commit and rAF throughput</title>
+<style>
+  html,
+  body,
+  #root {
+    margin: 0;
+    width: 100%;
+    min-height: 100%;
+    background: #111;
+  }
+  #root {
+    display: grid;
+    grid-template-columns: repeat(50, 16px);
+    gap: 1px;
+    padding: 8px;
+  }
+  .tile {
+    width: 16px;
+    height: 16px;
+  }
+</style>
+<div id="root"></div>
+<script>
+  (() => {
+    const p = new URLSearchParams(location.search);
+    const mode = p.get("mode") || "react";
+    const count = Number(p.get("count") || 2000);
+    const unique = p.get("unique") !== "0";
+    const duration = Number(p.get("duration") || 5000);
+    const warmup = Number(p.get("warmup") || 500);
+    window.__count = count;
+    window.__color = (i, frame) => {
+      const x = unique
+        ? (i * 0x9e3779b1 + frame * 0x85ebca6b) >>> 0
+        : (frame * 0x85ebca6b) >>> 0;
+      return `rgb(${(x >>> 16) & 255}, ${(x >>> 8) & 255}, ${x & 255})`;
+    };
+    function finish(frames, elapsed, lastFrame) {
+      document.body.dataset.result = JSON.stringify({
+        mode,
+        count,
+        unique,
+        frames,
+        elapsedMs: elapsed,
+        fps: (frames * 1000) / elapsed,
+        lastFrame,
+      });
+    }
+    function start() {
+      const root = document.querySelector("#root");
+      const tiles = [];
+      if (mode === "dom")
+        for (let i = 0; i < count; i++) {
+          const node = document.createElement("div");
+          node.className = "tile";
+          root.append(node);
+          tiles.push(node);
+        }
+      window.renderFrame = (frame) => {
+        if (mode === "react")
+          return window.__reactRender(frame, window.__color);
+        if (mode === "react-one")
+          return window.__reactRender(frame, (i, f) =>
+            i === 0 ? window.__color(i, f) : "rgb(1, 2, 3)",
+          );
+        for (let i = 0; i < count; i++)
+          tiles[i].style.backgroundColor = window.__color(i, frame);
+      };
+      let first,
+        measuredAt,
+        frames = 0,
+        lastFrame = 0;
+      function tick(now) {
+        first ??= now;
+        const frame = ++lastFrame;
+        window.renderFrame(frame);
+        if (measuredAt === undefined) {
+          if (now - first >= warmup) measuredAt = performance.now();
+          return requestAnimationFrame(tick);
+        }
+        frames++;
+        const elapsed = performance.now() - measuredAt;
+        if (elapsed >= duration) return finish(frames, elapsed, lastFrame);
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    }
+    if (mode.startsWith("react")) {
+      const script = document.createElement("script");
+      script.src = "./react-bundle.js";
+      script.onload = start;
+      document.head.append(script);
+    } else start();
+  })();
+</script>

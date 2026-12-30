@@ -1,0 +1,125 @@
+namespace layout
+
+/// A continuation at the last sibling, before its parent's bottom
+/// margin collapses. Keep the two extrema separately: a later negative
+/// margin can cancel a positive one, so the sum alone isn't enough.
+priv struct Prefix {
+    parent:u32
+    chain:Vec<LStyle>
+    cuts:Vec<Cut> = []
+    top:f32 = 0.0
+    y:f32 = 0.0
+    positive:f32 = 0.0
+    negative:f32 = 0.0
+    first:f32 = 0.0
+    last:f32 = 0.0
+    ready:bool = false
+}
+
+priv fn plain_block(c:Ctx,b:u32,s:css.Styles) -> bool {
+    let a = c.st(b)
+    if a.text >= s.texts.len() || !basic_font_key(s.texts[a.text]) { return false }
+    let x = c.t.boxes[b]
+    x.kind is .Block && !x.inline_level && x.node.is_some() && x.pseudo is .None &&
+    a.display is .Block && a.position is .Static && a.float is .None && !a.transformed &&
+    a.overflow_x is .Visible && a.overflow_y is .Visible && a.column_width is .Auto &&
+    a.column_count == 0 && a.line_clamp == 0 && !a.ellipsis && a.contain == 0 &&
+    a.width is .Auto | .Len(css.Len.Px(_)) && a.height is .Auto | .Len(css.Len.Px(_)) &&
+    a.min_width is .Auto && a.max_width is .None && a.min_height is .Auto && a.max_height is .None &&
+    a.aspect == 0.0
+}
+
+/// A single chain of ordinary in-flow blocks ending in a flat list of
+/// text blocks. No float, parallel formatting context, intrinsic sizing,
+/// abspos pass, clamp, generated text, track sizing or post-layout shift
+/// may cross this checkpoint. The general leaf cache covers other trees.
+priv fn plan_prefix(mut c:Ctx,d:dom.Document,s:css.Styles) {
+    let n = c.t.boxes.len().to_u32()
+    if n < 66 || n > 80000 || c.t.cut || c.quirky_lines || d.shadows != 0 ||
+        !s.exprs.is_empty() || !s.pseudos.is_empty() || !s.containers.is_empty() ||
+        !s.font_lengths.is_empty() || !s.ch_sizes.is_empty() || !s.metric_sizes.is_empty() ||
+        !c.oof.is_empty() || !c.sticky.is_empty() || !c.t.generated.is_empty() { return }
+    let end = n-1
+    if !(c.t.boxes[end].kind is .Text) || c.t.boxes[end].parent != end-1 { return }
+    let p = c.t.boxes[end-1].parent
+    if p == 0 || p > 32 || n < p + 65 || (n-p-1) % 2 != 0 { return }
+    for i in 0..p+1 {
+        if i != 0 && (!plain_block(c,i,s) || c.w[i].flags & ~(W_ROOT|W_BODY|W_ROOT_ELEMENT) != 0) { return }
+        let x = c.t.boxes[i]
+        if x.first != i+1 || x.next != NONE || (i != p && x.last != i+1) { return }
+    }
+    let b = p+1
+    if !plain_block(c,b,s) { return }
+    while b < n {
+        if c.w[b].ls != c.w[p+1].ls || c.w[b].flags != W_INLINE ||
+            c.t.boxes[b].parent != p || c.t.boxes[b].first != b+1 ||
+            c.t.boxes[b].next != (if b+2 < n { b+2 } else { NONE }) ||
+            simple_child(c,b) != b+1 || c.w[b+1].flags != 0 { return }
+        b += 2
+    }
+    let chain:Vec<LStyle> = []
+    for i in 0..p+2 { chain.push(LStyle { style:NONE,..c.st(i).to_owned() }) }
+    c.prefix.push(Prefix { parent:p,chain:move chain })
+}
+
+/// Validate the old box identities and text bytes before taking any
+/// arenas. A change to :last-child, a moved sibling or a wider ancestor
+/// must invalidate even an otherwise append-only mutation journal.
+priv fn prefix_matches(mut c:Ctx,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,old:Tree) -> bool {
+    if c.prefix.is_empty() || old.viewport != c.t.viewport || old.boxes.len() >= c.t.boxes.len() { return false }
+    let held = old.retained[0]
+    if held.prefix.is_empty() || !held.prefix[0].ready || held.prefix[0].chain != c.prefix[0].chain { return false }
+    let p = c.prefix[0].parent
+    for b in 1..p+2 {
+        let tx = c.st(b).text
+        c.ready(s,mut db,tx)
+        if tx >= held.ts.len() || !same_metrics(c.ts[tx],held.ts[tx]) || old.boxes[b].node != c.t.boxes[b].node { return false }
+    }
+    let tx = c.st(p+1).text
+    let .Some(font) = held.leaves.fonts.get_view(tx) else { return false }
+    if !font_matches(font,s.texts[tx]) { return false }
+    let b = p+1
+    let bytes = old.text.view_of()
+    while b < old.boxes.len() {
+        let x = old.boxes[b+1]
+        if old.boxes[b].node != c.t.boxes[b].node || x.node != c.t.boxes[b+1].node ||
+            !bytes[x.text_from..x.text_to].eq(d.at(x.node).text) { return false }
+        b += 2
+    }
+    true
+}
+
+priv fn resume_prefix(mut c:Ctx,mut old:Tree) {
+    let held = old.retained.pop() ?? return
+    let saved = held.prefix.pop() ?? return
+    let p = saved.parent
+    saved.first = old.boxes[p].baseline
+    saved.last = old.boxes[p].last_baseline
+    c.cuts = std.mem.take(mut saved.cuts)
+    c.prefix[0] = move saved
+    c.start = old.boxes.len().to_u32()
+    // These records are already settled relative to the parent. The
+    // last child's new sibling and the fresh paint IDs come from build.
+    for i in p+1..c.start {
+        c.t.boxes[i] = LBox { next:c.t.boxes[i].next,style:c.t.boxes[i].style,..old.boxes[i] }
+    }
+    for i in 0..held.ifcs.len() { c.w[held.ifcs[i].b].ifc = i.to_u32() }
+    c.t.reused_text = held.ifcs.len().to_u32()
+    c.t.reused_lines = c.t.reused_text
+    c.t.resumed = c.t.reused_text
+    c.leaves = move held.leaves
+    c.leaves.in_place = false
+    c.leaves.index.reserve(c.w.len()-c.leaves.index.len())
+    while c.leaves.index.len() < c.w.len() { c.leaves.index.push(NONE) }
+    c.ifcs = move held.ifcs
+    c.items = move held.items
+    c.segs = move held.segs
+    c.runs = move held.runs
+    c.sources = std.mem.replace(mut held.sources,Sources {})
+    c.loans = move held.loans
+    c.t.text = std.mem.replace(mut old.text,std.bytes.Bytes.new())
+    c.t.controls = std.mem.take(mut old.controls)
+    c.t.lines = std.mem.take(mut old.lines)
+    c.t.frags = std.mem.take(mut old.frags)
+    c.t.runs = std.mem.take(mut old.runs)
+}

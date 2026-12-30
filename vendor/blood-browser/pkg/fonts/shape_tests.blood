@@ -1,0 +1,159 @@
+namespace fonts
+
+test "GSUB ligatures, GPOS pairs and explicit feature selection" {
+    let db = fix_db(FIX_KERNED)
+    let f = db.select(Query { families: ["Fix Kern"] }, 'A')
+    let a = db.shape("AVfi", f, ShapeOptions { size: 1000.0 })
+    assert a.glyphs.len() == 3
+    assert a.glyphs[2].id == 9 && a.glyphs[2].cluster == 2
+    assert a.width == 1600.0
+    let b = db.shape("AVfi", f, ShapeOptions { size: 1000.0, features: [("liga", 0), ("kern", 0)] })
+    assert b.glyphs.len() == 4 && b.width == 1700.0
+    let c = db.shape("ÁAV", f, ShapeOptions { size: 1000.0 })
+    assert c.glyphs[1].cluster == 2 && c.width == 1720.0
+}
+
+test "Arabic joining in visual order, Indic pre-base vowel and half form, Hangul, Thai" {
+    let db = fix_db(FIX_SCRIPTS)
+    let id = db.select(Query { families: ["Fix Scripts"] }, 'A')
+    let o = ShapeOptions { size: 20.0 }
+    let a = db.shape("ببب", id, ShapeOptions { size: 20.0, rtl: true })
+    assert a.glyphs[0].id == 4 && a.glyphs[1].id == 8 && a.glyphs[2].id == 7
+    assert a.glyphs[0].cluster == 4 && a.glyphs[2].cluster == 0
+    let i = db.shape("क्कि", id, o)
+    assert i.glyphs.len() == 3 && i.glyphs[0].id == 3 && i.glyphs[1].id == 7
+    assert i.glyphs[2].cluster == 0
+    let h = db.shape("가", id, o)
+    assert h.glyphs.len() == 1 && h.glyphs[0].id == 6
+    let t = db.shape("กำ", id, o)
+    assert t.glyphs.len() == 3 && t.glyphs[1].id == 10 && t.glyphs[2].id == 8
+}
+
+test "language, alternate choice, chaining, multiple substitution and stacked marks" {
+    let db = fix_db(FIX_SCRIPTS)
+    let id = db.select(Query { families: ["Fix Scripts"] }, 'B')
+    let o = ShapeOptions { size: 1000.0 }
+    assert db.shape("B", id, ShapeOptions { size: 20.0, lang: "tr-TR" }).glyphs[0].id == 4
+    assert db.shape("B", id, ShapeOptions { size: 20.0, features: [("salt", 2)] }).glyphs[0].id == 6
+    let a = db.shape("BAV", id, o)
+    assert a.glyphs.len() == 4 && a.glyphs[1].id == 5 && a.glyphs[3].cluster == 2
+    let m = db.shape("B́́", id, o)
+    assert m.glyphs[1].dx == -370.0 && m.glyphs[1].dy == 700.0
+    assert m.glyphs[2].dx == -370.0 && m.glyphs[2].dy == 820.0
+}
+
+test "fractional advances are scaled independently of positioning" {
+    let k = advance_scale(13.5, 2000)
+    let pair = scale_advance(1262.0, k) + scale_advance(-109.0, 13.5 / 2000.0) + scale_advance(1259.0, k)
+    assert pair > 16.28125 && pair < 16.2813
+    assert scale_advance(455.0, advance_scale(16.0, 2048)) == 3.5546875
+}
+
+priv fn with_feature(tag: str) -> ShapeOptions {
+    ShapeOptions { size: 1000.0, features: [(base.own(tag), 1)] }
+}
+
+test "extensions, context and reverse substitution, and legacy kern" {
+    let db = fix_db(FIX_LOOKUPS)
+    let id = db.select(Query { families: ["Fix Lookups"] }, 'A')
+    assert db.shape("AV", id, ShapeOptions { size: 1000.0 }).width == 1160.0
+    assert db.shape("AV", id, ShapeOptions { size: 1000.0, kerning: false }).width == 1200.0
+    assert db.shape("V", id, with_feature("ss01")).glyphs[0].id == 5
+    assert db.shape("ABV", id, with_feature("ss02")).glyphs[1].id == 5
+    let r = db.shape("AB", id, with_feature("ss03"))
+    assert r.glyphs.len() == 1 && r.glyphs[0].id == 9
+}
+
+test "extension and contextual positioning, cursive connection and ligature anchor" {
+    let db = fix_db(FIX_LOOKUPS)
+    let id = db.select(Query { families: ["Fix Lookups"] }, 'A')
+    let v = db.shape("V", id, with_feature("ss04"))
+    assert v.width == 630.0 && v.glyphs[0].dy == 20.0
+    let abv = db.shape("ABV", id, with_feature("ss05"))
+    assert abv.glyphs[1].dx == 10.0 && abv.glyphs[1].advance == 650.0
+    let ab = db.shape("AB", id, with_feature("ss06"))
+    assert ab.glyphs[0].dx == 10.0 && ab.glyphs[1].dy == 10.0
+    let c = db.shape("AB", id, with_feature("ss07"))
+    assert c.width == 1150.0 && c.glyphs[1].dy == 10.0
+    let mark = db.shape("AB́", id, ShapeOptions { size: 1000.0, features: [("ss03", 1), ("ss08", 1)] })
+    assert mark.glyphs.len() == 2 && mark.glyphs[1].dy == 700.0 && mark.glyphs[1].dx == -230.0
+}
+
+test "ASCII segmented fast path matches full shaping across ligatures, kerning and mixed scripts" {
+    let db = fix_db(FIX_KERNED)
+    let f = db.select(Query { families: ["Fix Kern"] }, 'A')
+    let o = ShapeOptions { size: 1000.0 }
+    // Ensure a ligature word only falls back for its own word, while surrounding kerning pairs match full shaping.
+    let seg = db.shape("AV fi AV", f, o)
+    assert seg.glyphs.len() == 7
+    assert seg.glyphs[0].cluster == 0 && seg.glyphs[2].cluster == 2 && seg.glyphs[3].id == 9 && seg.glyphs[3].cluster == 3
+    assert seg.glyphs[4].cluster == 5 && seg.glyphs[5].cluster == 6 && seg.glyphs[6].cluster == 7
+    let single = db.shape("AV", f, o)
+    let sp = db.shape(" ", f, o)
+    let lig = db.shape("fi", f, o)
+    assert seg.width == single.width * 2.0 + sp.width * 2.0 + lig.width
+    // Mixed ASCII and non-ASCII text falls back cleanly without changing clusters or widths.
+    let mixed = db.shape("AV ÁAV", f, o)
+    assert mixed.glyphs.len() == 6 && mixed.glyphs[3].cluster == 3 && mixed.glyphs[4].cluster == 5
+}
+
+test "language tag mapping matches BCP 47 subtags without allocation" {
+    assert lang_tag("") == 0 && lang_tag("x") == 0 && lang_tag("xxxx") == 0 && lang_tag("zz") == 0
+    assert lang_tag("en") == 0x454E4720 && lang_tag("EN-US") == 0x454E4720
+    assert lang_tag("tr-TR") == tag4("TRK") && lang_tag("crh-Latn") == tag4("CRT") && lang_tag("vi-VN") == tag4("VIT")
+    assert lang_tag("zh") == 0x5A485320 && lang_tag("zh-CN") == 0x5A485320
+    assert lang_tag("zh-Hant") == 0x5A485420 && lang_tag("zh-TW") == 0x5A485420
+    assert lang_tag("zh-HK") == 0x5A484820 && lang_tag("zh-MO") == 0x5A484820
+}
+
+test "space boundary: context can see a ligature across a space" {
+    let db = fix_db(FIX_BOUNDARY)
+    let id = db.select(Query { families: ["Fix Boundary"] }, 'A')
+    let run = db.shape("A fi", id, with_feature("ss01"))
+    assert run.width == 1350.0
+    assert run.glyphs.len() == 3 && run.glyphs[0].id == 3 && run.glyphs[2].id == 9
+}
+
+test "space boundary: an unmapped ligature starts another ligature" {
+    let db = fix_db(FIX_BOUNDARY)
+    let id = db.select(Query { families: ["Fix Boundary"] }, 'A')
+    let run = db.shape("fi A", id, with_feature("ss02"))
+    assert run.width == 620.0
+    assert run.glyphs.len() == 1 && run.glyphs[0].id == 3
+}
+
+test "space boundary: a contextual lookup skips a base-class space" {
+    let db = fix_db(FIX_BOUNDARY)
+    let id = db.select(Query { families: ["Fix Boundary"] }, 'A')
+    let run = db.shape("f i", id, with_feature("ss03"))
+    assert run.width == 1070.0
+    assert run.glyphs.len() == 3 && run.glyphs[0].id == 3
+}
+
+test "space boundary: pair positioning consumes a zero-adjustment second glyph" {
+    let db = fix_db(FIX_BOUNDARY)
+    let id = db.select(Query { families: ["Fix Boundary"] }, 'A')
+    let run = db.shape("fi A", id, with_feature("ss04"))
+    assert run.width == 1330.0
+    assert run.glyphs.len() == 3 && run.glyphs[0].id == 9 && run.glyphs[1].advance == 250.0
+}
+
+test "space boundary: shared rows and rules spend the same budget across lookups" {
+    // Chained format 2: two rows share a set, and both records share a
+    // rule with one backtrack, two input glyphs and one lookahead.
+    let d: [u8] = [
+        0,2, 0,0, 0,36, 0,36, 0,36, 0,2, 0,16, 0,16
+        0,2, 0,6, 0,6
+        0,1, 0,1, 0,2, 0,1, 0,1, 0,1, 0,0
+        0,2, 0,0
+    ]
+    // One subtable, two rows, four rules and sixteen glyph positions.
+    let budget: u64 = 46
+    assert space_free_context(d, 6, 0, false, 1, mut budget)
+    assert budget == 23
+    assert space_free_context(d, 8, 0, true, 1, mut budget)
+    assert budget == 0
+    assert !space_free_context(d, 6, 0, false, 1, mut budget)
+    budget = 22
+    assert !space_free_context(d, 6, 0, false, 1, mut budget)
+}

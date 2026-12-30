@@ -1,0 +1,2356 @@
+/// Register bytecode. Common form: opcode, destination, left, right, one byte each.
+/// Wide form: high bit of opcode set, then three u32 operands (also for jump fixups).
+/// Registers 0..4 hold completion, environment, this, callee and new.target.
+namespace js
+
+priv const MOV: u32 = 0
+priv const LOAD: u32 = 1
+priv const BIN: u32 = 2
+priv const UN: u32 = 24
+priv const JMP: u32 = 25
+priv const JF: u32 = 26
+priv const JT: u32 = 27
+priv const JNULL: u32 = 28
+priv const JDEF: u32 = 29
+priv const GET: u32 = 30
+priv const PUT: u32 = 31
+priv const INDEX: u32 = 32
+/// A wide INDEX, not a new opcode. Only a value read of an immediately
+/// preceding call's private temporary may elide the array. In particular
+/// place() for method receivers and assignment targets may not do this.
+priv const PRIVATE_INDEX: u32 = INDEX | 128 | (1 << 8)
+priv const SETINDEX: u32 = 33
+priv const DEL: u32 = 34
+priv const OBJECT: u32 = 35
+priv const ARRAY: u32 = 36
+priv const APPEND: u32 = 37
+priv const SPREAD: u32 = 38
+priv const DEFINE: u32 = 39
+priv const CLOSURE: u32 = 40
+priv const CALL: u32 = 41
+priv const NEW: u32 = 42
+priv const RET: u32 = 43
+priv const RAISE: u32 = 44
+priv const ARG: u32 = 45
+priv const REST: u32 = 46
+priv const SCOPE: u32 = 47
+priv const LEAVE: u32 = 48
+priv const DECLARE: u32 = 49
+priv const READ: u32 = 50
+priv const WRITE: u32 = 51
+priv const CHECK: u32 = 52
+priv const CONST_ERR: u32 = 53
+priv const TRY: u32 = 54
+priv const END_TRY: u32 = 55
+priv const ITER: u32 = 56
+priv const NEXT: u32 = 57
+priv const COPY: u32 = 58
+priv const UNPACK: u32 = 59
+priv const TO_TEXT: u32 = 60
+priv const TO_KEY: u32 = 61
+priv const PROTO: u32 = 62
+priv const DYNAMIC: u32 = 63
+priv const REENV: u32 = 64
+priv const ACCESS: u32 = 65
+priv const AS_NUM: u32 = 66
+priv const UPDATE: u32 = 67
+priv const TO_ARGS: u32 = 68
+priv const CALL_LIST: u32 = 69
+priv const NEW_LIST: u32 = 70
+priv const DEL_NAME: u32 = 71
+priv const CLOSE_ITER: u32 = 72
+priv const METHOD: u32 = 73
+
+@derive(Copy)
+pub struct Handler { pub frame: u32, pub pc: u32, pub env: Value, pub dst: u32, pub cleanup: bool }
+
+/// Four own slots plus one fact about the prototype chain, guarded
+/// by receiver shape and epoch. Nonzero holder is a watched slot address
+/// (data or accessor); with holder zero, a new property transition on PUT.
+@derive(Copy)
+pub struct Site {
+    pub key: Key
+    pub shapes: [u32; 4] = [0; 4]
+    pub slots: [u32; 4] = [0; 4]
+    pub next: u8 = 0
+    /// INVOKE's scratch window and optional argument are fixed per site.
+    pub scratch: u8 = 0
+    pub parameter: u8 = 0
+    /// Bits 0..4: watched prototype addresses. Bits 4..8: read-only own offsets.
+    pub watched: u8 = 0
+    pub inherited: u32 = 0
+    pub holder: u32 = 0
+    pub slot: u32 = 0
+    pub epoch: u32 = 0
+    pub inline_offset: u32 = 0
+}
+
+// An accessor hit returns NIL rather than a data address. Its pair is
+// fetched from the current holder slot, never cached by value.
+priv const ACCESS_SLOT: u32 = 0x8000_0000
+// Both the holder and its spill list are stable for the watched
+// epoch. add_prop calls shape_changes before growing spill storage.
+priv const DATA_SLOT: u32 = 0x4000_0000
+/// An accessor of the receiver itself, as bundlers export: the holder is where, like an own entry.
+priv const OWN_ACCESS: u32 = 0x8000_0001
+// Own cache entries are offsets from the cell or its live spill list.
+priv const OVERFLOW_OFFSET: u32 = 0x8000_0000
+
+@inline
+priv fn cached_slot(mut rt: Runtime, site: u32, v: Value, read: bool) -> u32 {
+    if !v.is_object() {
+        return if read && v.is_string() && rt.sites[site].inherited == OF_STRING && rt.sites[site].epoch == rt.epoch { rt.sites[site].holder } else { 0 }
+    }
+    let shape = rt.heap[v.ix()].to_u32()
+    if read && rt.sites[site].key == js.sym.LENGTH && rt.kind_of(v.ix()) == CLASS_ARRAY { return v.ix() + 2 }
+    if rt.sites[site].inherited == shape && rt.sites[site].epoch == rt.epoch {
+        let o = rt.sites[site].holder
+        if o != 0 && rt.sites[site].slot >= ACCESS_SLOT { return NIL }
+        if read && o != 0 { return o }
+        if !read && o == 0 && rt.heap[v.ix()] & (HF_WATCHED | HF_LAZY) == 0 {
+            rt.set_shape(v.ix(), rt.sites[site].slot)
+            return v.ix() + 2 + rt.shapes[shape].count
+        }
+    }
+    for i in 0u32..4 {
+        if rt.sites[site].shapes[i] == shape {
+            let off = rt.sites[site].slots[i]
+            if rt.sites[site].watched & (1u8 << i.to_u8()) != 0 {
+                if read && rt.sites[site].epoch == rt.epoch { return off }
+                return 0
+            }
+            if !read && rt.sites[site].watched & (16u8 << i.to_u8()) != 0 { return 0 }
+            return own_address(rt, v.ix(), off)
+        }
+    }
+    0
+}
+
+@inline(always)
+priv fn own_address(rt: Runtime, o: u32, offset: u32) -> u32 {
+    if offset & OVERFLOW_OFFSET == 0 { o + offset } else { (rt.heap[o + 1] >> 32).to_u32() + (offset & ~OVERFLOW_OFFSET) }
+}
+
+/// Where named properties are kept as ordinary objects keep them, though indexes aren't.
+priv fn ordinary_names(mut rt: Runtime, class: u8, key: Key) -> bool {
+    if class == CLASS_ARRAY || class == CLASS_ARGUMENTS { return true }
+    if class == CLASS_TYPED_ARRAY { return !(typed_index(mut rt, key) is .Some(_)) }
+    class != CLASS_STATE && !is_exotic(class)
+}
+
+priv fn fill_site(mut rt: Runtime, site: u32, o: Value, read: bool) {
+    let key = rt.sites[site].key
+    if key.is_index() { return }
+    if !o.is_object() {
+        if o.is_string() && key != js.sym.LENGTH { cache_string_method(mut rt, site, key) }
+        return
+    }
+    if !ordinary_names(mut rt, rt.kind_of(o.ix()), key) { return }
+    let shape = rt.shape_of(o.ix())
+    let pos = rt.find_prop(shape, key)
+    if pos == NIL {
+        let typed = key == js.sym.LENGTH && rt.kind_of(o.ix()) == CLASS_TYPED_ARRAY
+        if typed || (key != js.sym.LENGTH && key != js.sym.NAME && key != js.sym.PROTOTYPE) { cache_inherited(mut rt, site, shape, key) }
+        return
+    }
+    let prop = rt.prop_at(shape, pos)
+    let s = rt.shapes[shape]
+    let offset = if prop.slot < s.inline_slots { 2 + s.hidden.to_u32() + prop.slot }
+        else { OVERFLOW_OFFSET | (prop.slot - s.inline_slots.to_u32() + 1) }
+    if prop.flags & ACCESSOR != 0 {
+        if key == js.sym.CALLER || key == js.sym.ARGUMENTS { return }
+        remember_method(mut rt.sites[site], rt.epoch)
+        rt.sites[site].inherited = shape
+        rt.sites[site].holder = offset
+        rt.sites[site].slot = OWN_ACCESS
+        rt.sites[site].epoch = rt.epoch
+        if s.flags & SF_DICT != 0 { rt.shapes[shape].flags |= SF_CACHED }
+        return
+    }
+    // Cache non-writable own properties for reads only; writes never use a read-only entry.
+    let readonly = prop.flags & WRITABLE == 0
+    if readonly && !read { return }
+    let i = rt.sites[site].next
+    let bit = 1u8 << i
+    let ro = 16u8 << i
+    rt.sites[site].watched &= ~(bit | ro)
+    if readonly { rt.sites[site].watched |= ro }
+    rt.sites[site].shapes[i] = shape
+    rt.sites[site].slots[i] = offset
+    if i == 0 { rt.sites[site].inline_offset = if prop.slot < s.inline_slots { offset } else { 0 } }
+    rt.sites[site].next = (i + 1) & 3
+    if rt.shapes[shape].flags & SF_DICT != 0 { rt.shapes[shape].flags |= SF_CACHED }
+}
+
+@derive(Copy)
+priv struct Target { level: u32, tries: u32, label: u32, iteration: bool }
+@derive(Copy)
+priv struct Jump { at: u32, target: u32, again: bool }
+
+priv const FINALLY: u32 = 79
+priv const RESUME: u32 = 80
+priv const EXIT: u32 = 81
+
+// Keep the displaced monomorphic hit for reads and calls through several classes.
+// Epoch invalidation must discard ALL old addresses before the primary
+// hit updates the shared stamp. Own offsets don't depend on prototypes.
+priv fn remember_method(mut site: Site, epoch: u32) {
+    if site.epoch != epoch {
+        for i in 0u32..4 {
+            if site.watched & (1u8 << i.to_u8()) != 0 { site.shapes[i] = 0 }
+        }
+        site.watched &= 0xF0
+        return
+    }
+    if site.slot != DATA_SLOT || site.holder == 0 || site.inherited == OF_STRING { return }
+    let i = site.next
+    let bit = 1u8 << i
+    let ro = 16u8 << i
+    site.shapes[i] = site.inherited
+    site.slots[i] = site.holder
+    site.watched = (site.watched & ~ro) | bit
+    if i == 0 { site.inline_offset = 0 }
+    site.next = (i + 1) & 3
+}
+
+/// Stands for a string where a site remembers the receiver's shape. A site belongs to one realm, so
+/// there is one String.prototype.
+priv const OF_STRING: u32 = 0xFFFF_FFFE
+
+/// Remember where a method of strings is, relying on the epoch as for other prototypes.
+priv fn cache_string_method(mut rt: Runtime, site: u32, key: Key) {
+    let at = rt.proto(P_STRING).ix()
+    for _ in 0..2 {
+        if at == 0 || rt.heap[at] & HF_LAZY != 0 { return }
+        let class = rt.kind_of(at)
+        if class != CLASS_STRING && class != CLASS_OBJECT { return }
+        let s = rt.shape_of(at)
+        let pos = rt.find_prop(s, key)
+        rt.heap[at] |= HF_WATCHED
+        if pos != NIL {
+            let p = rt.prop_at(s, pos)
+            if p.flags & ACCESSOR != 0 { return }
+            remember_method(mut rt.sites[site], rt.epoch)
+            rt.sites[site].inherited = OF_STRING
+            rt.sites[site].holder = rt.slot_at(at, s, p.slot)
+            rt.sites[site].slot = DATA_SLOT
+            rt.sites[site].epoch = rt.epoch
+            return
+        }
+        at = rt.shapes[s].proto
+    }
+}
+
+/// Prototype identity is in the shape. Watch every object above the
+/// receiver through the holder for deletes, additions and reconfiguration.
+/// Cache the location, never the method value.
+priv fn cache_inherited(mut rt: Runtime, site: u32, shape: u32, key: Key) {
+    let at = rt.shapes[shape].proto
+    // The result depends on the receiver and its active frame.
+    if key == js.sym.CALLER || key == js.sym.ARGUMENTS { return }
+    for _ in 0..8 {
+        if at == 0 {
+            // No object of the chain has it. Reads find the cell that is always undefined.
+            if rt.shapes[shape].flags & SF_DICT != 0 { rt.shapes[shape].flags |= SF_CACHED_MISS }
+            remember_method(mut rt.sites[site], rt.epoch)
+            rt.sites[site].inherited = shape
+            rt.sites[site].holder = rt.absent
+            rt.sites[site].slot = DATA_SLOT
+            rt.sites[site].epoch = rt.epoch
+            return
+        }
+        let class = rt.kind_of(at)
+        if class == CLASS_STATE || (class != CLASS_ARRAY && is_exotic(class)) { return }
+        // Arrays and functions have a length that their shape doesn't show.
+        if key == js.sym.LENGTH && class != CLASS_OBJECT { return }
+        let s = rt.shape_of(at)
+        let pos = rt.find_prop(s, key)
+        rt.heap[at] |= HF_WATCHED
+        if pos != NIL {
+            let p = rt.prop_at(s, pos)
+            if rt.shapes[shape].flags & SF_DICT != 0 { rt.shapes[shape].flags |= SF_CACHED_MISS }
+            remember_method(mut rt.sites[site], rt.epoch)
+            rt.sites[site].inherited = shape
+            let address = rt.slot_at(at, s, p.slot)
+            rt.sites[site].holder = address
+            rt.sites[site].slot = if p.flags & ACCESSOR != 0 { ACCESS_SLOT } else { DATA_SLOT }
+            rt.sites[site].epoch = rt.epoch
+            return
+        }
+        at = rt.shapes[s].proto
+    }
+}
+
+// Opcodes 96..110 and 120..122 belong to modules and suspension.
+struct Builder {
+    previous_link: u32 = NIL
+    kernel_base: u32 = 0
+    kernels: Vec<Kernel> = []
+    ctor: bool
+    this_names: Vec<u32> = []
+    resource: u32 = NIL
+    call_positions: Vec<(u32, u32)> = []
+    code: Vec<u32> = []
+    sites: Vec<Site> = []
+    values: Vec<Value> = []
+    /// Constants below this one are filled in later (tagged templates), so nothing else may use them.
+    shared_values: u32 = 0
+    templates: Vec<(u32, u32)> = []
+    records: Vec<(u32, u32)> = []
+    /// Where the tables of `SWITCH` instructions begin, and how many cases they hold.
+    switches: Vec<(u32, u32)> = []
+    /// `ENV` instructions whose shape is still missing, with their scopes.
+    env_shapes: Vec<(u32, u32)> = []
+    /// The scopes that exist as cells here, and the one the function is written in.
+    envs: Vec<u32> = []
+    /// Length of `code` just after a `CLEAR`.
+    cleared: u64 = 0
+    outer: u32 = NIL
+    locals: Map<u32, u32>
+    jumps: Vec<Jump> = []
+    resumable: bool = false
+    async_gen: bool = false
+    script: bool = false
+    tries: u32 = 0
+    optional: Vec<u32> = []
+    loops: Vec<Target> = []
+    aliases: Vec<(u32, u32)> = []
+    next: u32 = 5
+    high: u32 = 5
+    depth: u32 = 0
+    scopes: u32 = 0
+    error: str = ""
+    first: u32
+    const_base: u32
+    site_base: u32
+    origin: u32
+}
+
+fn Builder.reg(mut b: Builder) -> u32 {
+    let n = b.next
+    b.next += 1
+    if b.next > b.high { b.high = b.next }
+    n
+}
+
+/// By default BIN takes two registers, including in wide form. Only
+/// binary_rhs supplies a pre-encoded immediate or register to emit_raw.
+fn Builder.emit(mut b: Builder, op: u32, x: u32, y: u32, z: u32) {
+    b.emit_raw(op, x, y, if op >= BIN && op < UN { rhs_reg(z) } else { z })
+}
+
+priv fn Builder.emit_raw(mut b: Builder, op: u32, x: u32, y: u32, z: u32) {
+    if op < 128 && (x | y | z) < 256 {
+        b.code.push(op | (x << 8) | (y << 16) | (z << 24))
+    } else {
+        b.code.push(if op >= 128 && op < 256 { RARE | 128 | (op << 8) } else { op | 128 })
+        b.code.push(x)
+        b.code.push(y)
+        b.code.push(z)
+    }
+}
+
+priv fn Builder.here(b: Builder) -> u32 { b.origin + b.code.len().to_u32() }
+
+priv fn Builder.jump(mut b: Builder, op: u32, x: u32) -> u32 {
+    b.emit(op, x, NIL, 0)
+    b.code.len().to_u32() - 2
+}
+
+priv fn Builder.patch(mut b: Builder, at: u32) { b.code[at] = b.here() }
+
+priv fn Builder.load(mut b: Builder, r: u32, v: Value) {
+    let n = b.constant(v)
+    // The intrinsic pool alone exceeds 255 entries. Use both free
+    // operand bytes for the index, rather than four words per literal.
+    b.emit(LOAD, r, n & 255, n >> 8)
+}
+
+/// The number of a constant. Recent ones are shared: undefined and small numbers come up all the time.
+priv fn Builder.constant(mut b: Builder, v: Value) -> u32 {
+    let n = b.values.len()
+    let i = n
+    while i > b.shared_values.to_u64() && n - i < 12 {
+        i -= 1
+        if b.values[i].bits == v.bits { return b.const_base + i.to_u32() }
+    }
+    b.values.push(v)
+    b.const_base + n.to_u32()
+}
+
+priv fn Builder.site(mut b: Builder, name: Value) -> u32 {
+    // Function-local indices keep instructions compact even late in a bundle.
+    let n = b.sites.len().to_u32()
+    b.sites.push(Site { key: Key { bits: name.bits } })
+    n
+}
+
+/// `b` registers from `a` on become undefined, or empty when c is 1.
+priv const CLEAR: u32 = 74
+priv const FOR_KEYS: u32 = 76
+priv const JEMPTY: u32 = 77
+priv const REGEXP_LITERAL: u32 = 119
+/// Rare instructions have numbers from 128 on, and share this one: always wide, with the number in the
+/// second byte of the first word.
+priv const RARE: u32 = 126
+priv const CLASS_NEW: u32 = 128
+priv const CLASS_MEMBER: u32 = 129
+priv const CLASS_INIT: u32 = 130
+priv const SUPER_CALL: u32 = 131
+priv const BIG: u32 = 132
+/// Jump to the case that is strictly equal to register a, or to b if there is none. A table of c + 1 pairs
+/// follows: number of the constant and address. For values that equality has to look into, go on behind it.
+priv const SWITCH: u32 = 133
+/// Use the extended opcode space to keep the ascending loop's fast path unchanged.
+priv const LOOP_GT: u32 = 134
+priv const LOOP_ENV: u32 = 135
+priv const NATIVE_LOOP: u32 = 136
+priv const NATIVE_MASK: u32 = 139
+priv const NATIVE_ITER: u32 = 137
+priv const SUPER_GET: u32 = 86
+priv const SUPER_SET: u32 = 87
+priv const PRIVATE_KEY: u32 = 88
+priv const BRAND: u32 = 89
+priv const HOME: u32 = 90
+priv const RESOLVE: u32 = 91
+priv const READ_AT: u32 = 92
+priv const WRITE_AT: u32 = 93
+priv const WITH_THIS: u32 = 94
+priv const PARAMETERS_DONE: u32 = 95
+priv const SUPER_BASE: u32 = 123
+priv const INIT_INSTANCE: u32 = 124
+priv const DIRECT_LIST: u32 = 125
+priv const ENUM_NEXT: u32 = 113
+priv const COERCIBLE: u32 = 112
+priv const NAME_VALUE: u32 = 111
+priv const DIRECT: u32 = 78
+priv const INVOKE: u32 = 114
+priv const BARE_CALL: u32 = 115
+
+@inline(never)
+priv fn compile(mut rt: Runtime, number: u32) fails { Throw } {
+    let info = rt.funcs[number]
+    if info.start != NIL { return }
+    let shared = rt.units[info.unit].frame_program
+    if shared != NIL { exchange_program(mut rt, info.unit, shared) }
+    defer { if shared != NIL { exchange_program(mut rt, info.unit, shared) } }
+    let again: Option<js.parse.Undo> = if js.parse.is_absent(rt.units[info.unit].tree, info.index) {
+        let syntax = js.parse.reparse(mut rt.units[info.unit].tree, info.index)
+        if syntax.is_none() { fail rt.syntax_error("Function text changed") }
+        move syntax
+    } else { Option.None }
+    let b = Builder { locals: Map.new(), ctor: info.ctor,
+        kernel_base: if rt.host.jit.is_some() { kernel_count(rt).to_u32() + 1 } else { 0 }
+        first: rt.units[info.unit].first, origin: rt.code.len().to_u32()
+        const_base: rt.consts.len().to_u32(), site_base: rt.sites.len().to_u32()
+    }
+    compile_body(mut b, rt.units[info.unit], info.index)
+    if !b.error.is_empty() {
+        if move again is .Some(undo) { js.parse.forget(mut rt.units[info.unit].tree, move undo) }
+        fail rt.syntax_error(b.error)
+    }
+    for i in 0..b.values.len() {
+        if is_unmade(b.values[i].bits) { b.values[i] = rt.unit_name(info.unit, b.values[i].bits.to_u32()) }
+    }
+    for i in 0..b.sites.len() {
+        if is_unmade(b.sites[i].key.bits) { b.sites[i].key = rt.unit_key(info.unit, b.sites[i].key.bits.to_u32()) }
+    }
+    // Build these once per syntactic site, not once per call or per closure.
+    for site in b.templates {
+        b.values[site.0] = template_object(mut rt, info.unit, site.1)
+    }
+    for record in b.records {
+        b.code[record.0] = literal_shape(mut rt, info.unit, record.1)
+    }
+    for table in b.switches { hash_cases(mut b.code, b.values, b.const_base, table.0, table.1) }
+    for env in b.env_shapes {
+        b.code[env.0] = scope_shape(mut rt, info.unit, env.1)
+    }
+    let ast = rt.units[info.unit].tree.funcs[info.index]
+    keep_facts(mut rt, number, ast)
+    if info.ctor { rt.funcs[number].slots = b.this_names.len().to_u8() }
+    if move again is .Some(undo) { js.parse.forget(mut rt.units[info.unit].tree, move undo) }
+    if ast.simple_params && !ast.is_async && !ast.is_generator && (ast.kind is .Normal | .Arrow | .Method | .Getter) {
+        rt.funcs[number].leaf = numeric_leaf(b.code, b.values, b.const_base)
+        let prefix: u32 = 0
+        while prefix < 8 && prefix < b.code.len() &&
+            b.code[prefix] == (ARG | ((prefix + 5) << 8) | (prefix << 16)) { prefix += 1 }
+        rt.funcs[number].prefix = prefix.to_u8()
+        if b.kernels.len() == 1 && (b.kernels[0].sum || b.kernels[0].stream) && !b.script && !b.resumable {
+            rt.funcs[number].reduction = b.kernel_base.to_u16()
+        }
+        if rt.funcs[number].leaf == 0 {
+            rt.funcs[number].callback = simple_callback(b.code, prefix, b.high)
+            if b.kernel_base != 0 && rt.funcs[number].callback && prefix == ast.arity {
+                rt.funcs[number].batch = plan_callback(mut b, prefix)
+            } else if b.kernel_base != 0 && prefix == 1 && ast.arity == 1 {
+                rt.funcs[number].batch = plan_update(mut b)
+            }
+            rt.funcs[number].expression = summarize(b.code, prefix, ast.kind is .Arrow, b.site_base)
+            if prefix == ast.arity && rt.funcs[number].expression.op == 0 {
+                let start = b.here()
+                let name = scalar_copy(mut b, prefix)
+                if name != NIL {
+                    rt.funcs[number].self_name = name
+                    rt.funcs[number].scalar = start
+                }
+            }
+        }
+    }
+    rt.funcs[number].first_site = b.site_base
+    rt.funcs[number].start = b.origin
+    rt.funcs[number].end = b.here()
+    rt.funcs[number].regs = b.high
+    charge_metadata(mut rt, b.code.len() * 4 + b.sites.len() * 64 + b.values.len() * 8 + b.call_positions.len() * 8)
+    if !b.kernels.is_empty() {
+        charge_metadata(mut rt, b.kernels.len() * 512)
+        append_kernels(mut rt, b.kernels)
+    }
+    rt.code.append_move(move b.code)
+    rt.call_positions.append_move(move b.call_positions)
+    rt.sites.append_move(move b.sites)
+    rt.consts.append_move(move b.values)
+    if shared != NIL { return }
+    let freed = retire_syntax(mut rt.units[info.unit])
+    release_syntax(mut rt, freed)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn case_hash(bits: u64) -> u32 {
+    // Mix high bits into small tables and keep the full width for large ones.
+    let h = (bits ^ (bits >> 32)).to_u32() * 0x9E37_79B1
+    h ^ (h >> 15)
+}
+
+/// Pairs for the table of a `SWITCH` with `n` cases: at most half of them are in use.
+priv fn case_slots(n: u32) -> u32 {
+    let size: u32 = 8
+    while size < n * 2 { size *= 2 }
+    size
+}
+
+/// The cases stand at the front in the order of the source. Move each to where its value will be looked for;
+/// of equal ones the first counts.
+priv fn hash_cases(mut code: Vec<u32>, values: [Value], first: u32, at: u32, n: u32) {
+    let size = case_slots(n)
+    let cases: Vec<(u32, u32)> = []
+    for i in 0u32..n { cases.push((code[at + i * 2], code[at + i * 2 + 1])) }
+    for i in 0u32..size * 2 { code[at + i] = NIL }
+    for x in cases {
+        let bits = values[x.0 - first].bits
+        let i = case_hash(bits) & (size - 1)
+        while code[at + i * 2] != NIL && values[code[at + i * 2] - first].bits != bits { i = (i + 1) & (size - 1) }
+        if code[at + i * 2] != NIL { continue }
+        code[at + i * 2] = x.0
+        code[at + i * 2 + 1] = x.1
+    }
+}
+
+/// What is asked about a function's syntax once it runs.
+priv fn keep_facts(mut rt: Runtime, number: u32, ast: js.ast.Func) {
+    let unit = rt.funcs[number].unit
+    if ast.kind is .FieldInit { rt.funcs[number].names_value = anonymous_node(rt.units[unit].tree, ast.body) }
+    if ast.kind is .DerivedConstructor && ast.scope != NIL {
+        for i in 0..rt.units[unit].tree.list(rt.units[unit].tree.scopes[ast.scope].bindings).len() {
+            let bind = rt.units[unit].tree.bindings[rt.units[unit].tree.list(rt.units[unit].tree.scopes[ast.scope].bindings)[i]]
+            if bind.kind is .This && bind.captured { rt.funcs[number].this_name = bind.name }
+        }
+    }
+    if mapped_arguments(ast) {
+        let names: Vec<u32> = []
+        for i in 0..rt.units[unit].tree.list(ast.params).len() {
+            names.push(rt.units[unit].tree.nodes[rt.units[unit].tree.list(ast.params)[i]].a)
+        }
+        rt.units[unit].shared_params.insert(rt.funcs[number].index, move names)
+    }
+}
+
+/// Keep lazy bodies and module linkage intact. Source, string ranges,
+/// functions and names survive for BigInt, stacks, toString and DevTools.
+/// Return precisely the charges in link_unit; GC reconciles live_bytes.
+priv fn retire_syntax(mut unit: Unit) -> u64 {
+    unit.compiled += 1
+    if unit.compiled != unit.tree.funcs.len() || unit.tree.is_module || unit.syntax_loan || unit.reusable { return 0 }
+    discard_body(mut unit)
+}
+
+priv fn discard_body(mut unit: Unit) -> u64 {
+    let freed = unit.tree.nodes.len() * 24 + unit.tree.lists.len() * 4
+    freed += unit.tree.refs.len() * 20 + unit.tree.nums.len() * 8
+    unit.tree.refs = []
+    unit.tree.nums = []
+    freed += unit.tree.bindings.len() * 20 + unit.tree.scopes.len() * 24
+    unit.tree.nodes = []
+    unit.tree.lists = []
+    unit.tree.bindings = []
+    unit.tree.scopes = []
+    freed += unit.tree.spans.len() * 60 + unit.tree.copies.len() * 8
+    unit.tree.spans = []
+    unit.tree.copies = []
+    unit.tree.names = js.parse.Names {}
+    freed
+}
+
+priv fn compile_body(mut b: Builder, u: Unit, index: u32) {
+    let f = u.tree.funcs[index]
+    b.resumable = f.is_async || f.is_generator
+    b.async_gen = f.is_async && f.is_generator
+    b.script = index == 0
+    if index == 0 {
+        if materialized(u, 0) { b.envs.push(0) }
+    } else if f.scope != NIL { b.outer = u.tree.scopes[f.scope].parent }
+    let reject = if f.is_async && !f.is_generator {
+        b.tries += 1
+        b.jump(TRY, 0)
+    } else { NIL }
+    let scope = if index == 0 { 0 } else { f.scope }
+    let module = index == 0 && u.tree.is_module
+    if !module { enter_scope(mut b, u, scope) }
+    if index != 0 {
+        let i: u32 = 0
+        for param in u.tree.list(f.params) {
+            let n = u.tree.nodes[param]
+            if n.op is .Ident && b.locals.lookup(u.tree.refs[n.b].binding) is .Some(dst) {
+                b.emit(ARG, dst, i, 0)
+                i += 1
+                continue
+            }
+            let r = b.reg()
+            b.emit(if n.op is .PatRest { REST } else { ARG }, r, i, 0)
+            pattern(mut b, u, param, r, true)
+            b.next = r
+            i += 1
+        }
+        if f.has_direct_eval { b.emit(PARAMETERS_DONE, 1, 0, 0) }
+        if f.body_scope != scope { enter_scope(mut b, u, f.body_scope) }
+    }
+    if !module { hoist(mut b, u, if index == 0 { scope } else { f.body_scope }) }
+    if f.is_generator {
+        let entry = b.jump(START_GEN, 0)
+        b.code[entry + 1] = b.next
+        b.emit(RET, 0, 0, 0)
+        b.patch(entry)
+    }
+    if f.expr_body {
+        expr(mut b, u, f.body, 0)
+    } else {
+        statements(mut b, u, if index == 0 { u.tree.body } else { f.body })
+        if index != 0 || module { b.load(0, UNDEFINED) }
+    }
+    b.emit(RET, 0, 0, 0)
+    if reject != NIL {
+        b.patch(reject)
+        b.emit(REJECT_ASYNC, 0, 0, 0)
+        b.emit(RET, 0, 0, 0)
+    }
+}
+
+/// Make register `r` undefined (0) or empty (1), together with the ones before it if that is what the last
+/// instruction did. Only for a run of code that nothing jumps into.
+priv fn clear(mut b: Builder, r: u32, how: u32) {
+    let n = b.code.len()
+    if b.cleared == n && n > 0 {
+        let last = b.code[n - 1]
+        let count = (last >> 16) & 255
+        if last >> 24 == how && ((last >> 8) & 255) + count == r && count < 255 { b.code[n - 1] = last + 0x1_0000; return }
+    }
+    if r > 255 { b.load(r, if how == 0 { UNDEFINED } else { EMPTY }); return }
+    b.emit(CLEAR, r, 1, how)
+    b.cleared = b.code.len()
+}
+
+priv fn enter_scope(mut b: Builder, u: Unit, scope: u32) {
+    if scope == NIL { return }
+    let s = u.tree.scopes[scope]
+    let fixed = addressed(u, scope)
+    if scope != 0 && materialized(u, scope) {
+        let marker: u32 = if s.kind is .Function { 1 } else if s.kind is .FunctionBody { 2 } else if s.kind is .Catch { 3 } else { 0 }
+        if fixed {
+            let lexical = false
+            for ix in u.tree.list(s.bindings) {
+                let bind = u.tree.bindings[ix]
+                if bind.captured && binding_mode(s.kind, bind.kind) is 0 | 2 { lexical = true }
+            }
+            b.emit(ENV, 1, NIL, if lexical { marker | 128 } else { marker })
+            b.env_shapes.push((b.code.len().to_u32() - 2, scope))
+        } else { b.emit(SCOPE, 1, marker, 0) }
+        b.scopes += 1
+        b.envs.push(scope)
+    }
+    for ix in u.tree.list(s.bindings) {
+        let binding = u.tree.bindings[ix]
+        let kind = binding.kind
+        if s.kind is .Eval && !u.tree.strict && (kind is .Var | .Function) { continue }
+        let heap = scope == 0 || binding.captured
+        // The new scope holds undefined, or nothing where it can't be read yet.
+        if heap && fixed && match kind {
+            .PrivateName | .This | .NewTarget | .Callee | .FunctionName | .Arguments => false
+            .Var => !(s.kind is .FunctionBody)
+            .Param => u.tree.funcs[s.func].simple_params
+            _ => true
+        } { continue }
+        if !heap && kind is .This && u.tree.funcs[s.func].kind != js.ast.FuncKind.DerivedConstructor {
+            b.locals.insert(ix, 2)
+            continue
+        }
+        let r = b.reg()
+        if !heap {
+            b.locals.insert(ix, r)
+            // Plain parameters are written by ARG before any expression.
+            if kind is .Param && u.tree.funcs[s.func].simple_params { continue }
+        }
+        match kind {
+            .PrivateName => b.emit(PRIVATE_KEY, r, binding.name, 0)
+            .This => b.emit(MOV, r, 2, 0)
+            .NewTarget => b.emit(MOV, r, 4, 0)
+            .Callee | .FunctionName => b.emit(MOV, r, 3, 0)
+            .Arguments => b.emit(TO_ARGS, r, 0, 0)
+            .Var if s.kind is .FunctionBody => {
+                let found = false
+                for other in u.tree.list(u.tree.scopes[s.parent].bindings) {
+                    let outer = u.tree.bindings[other]
+                    if outer.name != binding.name || !(outer.kind is .Param | .Arguments) { continue }
+                    if b.locals.lookup(other) is .Some(reg) { b.emit(MOV, r, reg, 0) }
+                    else {
+                        let (levels, slot) = address(b, u, other)
+                        if levels != NIL { b.emit(SCOPED, r, levels, slot) } else { b.emit(READ, r, binding.name, 0) }
+                    }
+                    found = true
+                    break
+                }
+                if !found { b.load(r, UNDEFINED) }
+            }
+            .Var | .Function => clear(mut b, r, 0)
+            // Nothing can read it before its declaration writes it.
+            .Let | .Const | .Class if !heap && !binding.tdz => {}
+            _ => clear(mut b, r, 1)
+        }
+        if heap {
+            if fixed { b.emit(SET_SCOPED, r, 1, binding.slot) }
+            else { b.emit(DECLARE, r, binding.name, binding_mode(s.kind, kind)) }
+            b.next = r
+        }
+    }
+}
+
+priv fn hoist(mut b: Builder, u: Unit, scope: u32) {
+    if scope == NIL { return }
+    for id in u.tree.list(u.tree.scopes[scope].hoisted) {
+        let n = u.tree.nodes[id]
+        let r = b.reg()
+        b.emit(CLOSURE, r, b.first + n.a, 0)
+        write_ref(mut b, u, n.b, r, true)
+        b.next = r
+    }
+}
+
+priv fn leave_scope(mut b: Builder, u: Unit, scope: u32) {
+    if scope != NIL && scope != 0 && u.tree.scopes[scope].heap {
+        b.emit(LEAVE, 1, 0, 0)
+        b.scopes -= 1
+        b.envs.truncate(b.envs.len() - 1)
+    }
+}
+
+priv fn read_ref(mut b: Builder, u: Unit, ref_id: u32, dst: u32, optional: bool) {
+    let ref = u.tree.refs[ref_id]
+    if b.locals.lookup(ref.binding) is .Some(r) {
+        if ref.tdz { b.emit(CHECK, r, ref.name, 0) }
+        if r != dst { b.emit(MOV, dst, r, 0) }
+    } else { read_name(mut b, u, ref, dst, optional) }
+}
+
+priv fn write_ref(mut b: Builder, u: Unit, ref_id: u32, src: u32, init: bool) {
+    let ref = u.tree.refs[ref_id]
+    if b.locals.lookup(ref.binding) is .Some(r) {
+        if !init && ref.tdz { b.emit(CHECK, r, ref.name, 0) }
+        if !init && (u.tree.bindings[ref.binding].kind is .Const | .Import | .FunctionName) {
+            b.emit(CONST_ERR, r, ref.name, if u.tree.bindings[ref.binding].kind is .FunctionName { 1 } else { 0 })
+        } else { b.emit(MOV, r, src, 0) }
+    } else { write_name(mut b, u, ref, src, init) }
+}
+
+@derive(Copy)
+priv struct Place { op: u32, base: u32, key: u32, this_name: u32 = NIL }
+
+/// Keep the receiver's identity even when a derived constructor reads `this` from a local or the environment.
+priv fn member_place(mut b: Builder, u: Unit, n: js.ast.Node, base: u32) -> Place {
+    let key = b.site(Value { bits: UNMADE | n.b.to_u64() })
+    let this_name = if u.tree.nodes[n.a].op is .This { n.b } else { NIL }
+    Place { op: GET, base, key, this_name }
+}
+
+priv fn place(mut b: Builder, u: Unit, id: u32) -> Place {
+    let n = u.tree.nodes[id]
+    if n.op is .Ident {
+        if u.tree.refs[n.b].dynamic || u.tree.refs[n.b].binding == NIL {
+            let at = b.reg()
+            b.emit(RESOLVE, at, n.a, 0)
+            return Place { op: READ_AT, base: at, key: n.a }
+        }
+        return Place { op: READ, base: 0, key: n.b }
+    }
+    if !(n.op is .Index | .Member | .Private) {
+        b.error = "Unsupported assignment target"
+        return Place { op: 0, base: 0, key: 0 }
+    }
+    let base = b.reg()
+    let obj = u.tree.nodes[n.a]
+    if obj.op is .Super {
+        read_ref(mut b, u, obj.a, base, false)
+        let home = b.reg()
+        read_ref(mut b, u, obj.b, home, false)
+        let key = b.reg()
+        if n.op is .Member { b.load(key, u.names[n.b]) } else { expr(mut b, u, n.b, key) }
+        b.emit(SUPER_BASE, home, 0, 0)
+        return Place { op: SUPER_GET, base, key }
+    }
+    // Nothing assigns to `this`, so its register needs no snapshot.
+    let this = if obj.op is .This && n.op is .Member && n.flags & js.ast.F_OPTIONAL == 0 { local_read(b, u, obj) } else { NIL }
+    if this != NIL {
+        return member_place(mut b, u, n, this)
+    }
+    expr(mut b, u, n.a, base)
+    if n.flags & js.ast.F_OPTIONAL != 0 {
+        let j = b.jump(JNULL, base)
+        b.optional.push(j)
+    }
+    if n.op is .Member {
+        return member_place(mut b, u, n, base)
+    }
+    let key = b.reg()
+    if n.op is .Private {
+        read_ref(mut b, u, n.c, key, false)
+    } else { expr(mut b, u, n.b, key) }
+    Place { op: INDEX, base, key }
+}
+
+priv fn read_place(mut b: Builder, u: Unit, p: Place, dst: u32) {
+    if p.op == READ { read_ref(mut b, u, p.key, dst, false) }
+    else { b.emit(p.op, dst, p.base, p.key) }
+}
+
+priv fn write_place(mut b: Builder, u: Unit, p: Place, src: u32, init: bool) {
+    if b.ctor && p.this_name != NIL && b.this_names.len() < 120 && !b.this_names.contains(p.this_name) {
+        b.this_names.push(p.this_name)
+    }
+    if p.op == READ { write_ref(mut b, u, p.key, src, init) }
+    else { b.emit(p.op + 1, src, p.base, p.key) }
+}
+
+priv fn pattern(mut b: Builder, u: Unit, id: u32, value: u32, init: bool) {
+    if !b.error.is_empty() { return }
+    let n = u.tree.nodes[id]
+    let saved = b.next
+    match n.op {
+        .PatRest => pattern(mut b, u, n.a, value, init)
+        .PatDefault => {
+            let j = b.jump(JDEF, value)
+            expr(mut b, u, n.b, value)
+            infer_binding_name(mut b, u, n.a, n.b, value)
+            b.patch(j)
+            pattern(mut b, u, n.a, value, init)
+        }
+        .PatObject => {
+            b.emit(COERCIBLE, value, 0, 0)
+            // Only a trailing rest property needs the list of excluded keys.
+            let items = u.tree.list(n.a)
+            let rest = !items.is_empty() && (u.tree.nodes[items[items.len() - 1]].op is .PatRest)
+            let used = if rest { b.reg() } else { NIL }
+            if rest { b.emit(ARRAY, used, 0, 0) }
+            for x in items {
+                let item = u.tree.nodes[x]
+                let r = b.reg()
+                if item.op is .PatRest {
+                    b.emit(UNPACK, r, value, used)
+                    pattern(mut b, u, item.a, r, init)
+                } else {
+                    let k = b.reg()
+                    expr(mut b, u, item.a, k)
+                    b.emit(TO_KEY, k, k, 0)
+                    if rest { b.emit(APPEND, used, k, 0) }
+                    let prop = u.tree.nodes[item.b]
+                    let target = if prop.op is .PatDefault { prop.a } else { item.b }
+                    if u.tree.nodes[target].op is .PatArray | .PatObject {
+                        b.emit(INDEX, r, value, k)
+                        pattern(mut b, u, item.b, r, init)
+                    } else {
+                        let p = place(mut b, u, target)
+                        b.emit(INDEX, r, value, k)
+                        if prop.op is .PatDefault {
+                            let j = b.jump(JDEF, r)
+                            expr(mut b, u, prop.b, r)
+                            infer_binding_name(mut b, u, target, prop.b, r)
+                            b.patch(j)
+                        }
+                        write_place(mut b, u, p, r, init)
+                    }
+                }
+                b.next = r
+            }
+        }
+        .PatArray => {
+            let it = b.reg()
+            b.emit(ITER, it, value, 0)
+            let pending = b.reg()
+            let close = iterator_guard(mut b, pending)
+            for x in u.tree.list(n.a) {
+                let r = b.reg()
+                if x == NIL { b.emit(NEXT, r, it, 3); b.next = r; continue }
+                let item = u.tree.nodes[x]
+                let rest = item.op is .PatRest
+                let target = if rest || item.op is .PatDefault { item.a } else { x }
+                let lhs = u.tree.nodes[target]
+                if lhs.op is .PatObject | .PatArray {
+                    b.emit(NEXT, r, it, if rest { 2 } else { 1 })
+                    pattern(mut b, u, x, r, init)
+                } else {
+                    // Evaluate a reference (including a computed key expression) before
+                    // advancing the iterator; the target may itself yield or throw.
+                    let p = place(mut b, u, target)
+                    b.emit(NEXT, r, it, if rest { 2 } else { 1 })
+                    if item.op is .PatDefault {
+                        let j = b.jump(JDEF, r)
+                        expr(mut b, u, item.b, r)
+                        infer_binding_name(mut b, u, target, item.b, r)
+                        b.patch(j)
+                    }
+                    write_place(mut b, u, p, r, init)
+                }
+                b.next = r
+            }
+            iterator_cleanup(mut b, pending, it, close)
+        }
+        _ => {
+            let p = place(mut b, u, id)
+            write_place(mut b, u, p, value, init)
+        }
+    }
+    b.next = saved
+}
+
+priv fn logic_jump(op: js.ast.Op) -> u32 {
+    if op is .And | .AssignAnd { JF } else if op is .Or | .AssignOr { JT } else { JNULL }
+}
+
+priv fn skip_logic(mut b: Builder, op: js.ast.Op, dst: u32) -> u32 {
+    let j = b.jump(logic_jump(op), dst)
+    if op is .Coalesce | .AssignCoalesce {
+        let end = b.jump(JMP, 0)
+        b.patch(j)
+        return end
+    }
+    j
+}
+
+priv fn expr(mut b: Builder, u: Unit, id: u32, dst: u32) {
+    if !b.error.is_empty() { return }
+    if id == NIL { b.load(dst, UNDEFINED); return }
+    if b.depth >= 384 { b.error = "Expression nesting limit"; return }
+    b.depth += 1
+    let saved = b.next
+    let n = u.tree.nodes[id]
+    match n.op {
+        .Num => b.load(dst, Value.num(u.tree.nums[n.a]))
+        .Str => b.load(dst, u.names[n.a])
+        .Regex => b.emit(REGEXP_LITERAL, dst, n.a, n.b)
+        .BigInt => b.emit(BIG, dst, n.a, 0)
+        .True => b.load(dst, TRUE)
+        .False => b.load(dst, FALSE)
+        .Null => b.load(dst, NULL)
+        .This | .NewTarget => {
+            if (n.op is .NewTarget || u.tree.in_function) && n.b != NIL && u.tree.scopes[0].kind is .Eval && u.tree.refs[n.b].binding == NIL {
+                read_ref(mut b, u, n.b, dst, n.op is .NewTarget)
+            } else if n.b == NIL || u.tree.refs[n.b].binding == NIL {
+                b.emit(MOV, dst, if n.op is .This { 2 } else { 4 }, 0)
+            } else { read_ref(mut b, u, n.b, dst, false) }
+        }
+        .Ident => read_ref(mut b, u, n.b, dst, false)
+        .Binary => {
+            // `a + b + c + …` leans to the left, and pages glue thousands of pieces together: from the innermost
+            // outwards, without going deeper for each.
+            let outer = left_spine(u, id, false)
+            let first = if outer.is_empty() { n } else { u.tree.nodes[u.tree.nodes[outer[outer.len() - 1]].a] }
+            let lhs = binary_left(mut b, u, first, dst)
+            let rhs = binary_rhs(mut b, u, first.b)
+            b.emit_raw(BIN + (first.flags.to_u32() & 31), dst, lhs, rhs)
+            let i = outer.len()
+            while i != 0 {
+                i -= 1
+                b.next = saved
+                let next = u.tree.nodes[outer[i]]
+                let right = binary_rhs(mut b, u, next.b)
+                b.emit_raw(BIN + (next.flags.to_u32() & 31), dst, dst, right)
+            }
+        }
+        .Unary => {
+            let arg = u.tree.nodes[n.a]
+            let flag = n.flags.to_u32() & 7
+            let folded = constant_value(u, id)
+            if !folded.is_empty() { b.load(dst, folded) }
+            else if flag == 6 && (arg.op is .Member | .Index) {
+                let obj = b.reg()
+                let k = b.reg()
+                if u.tree.nodes[arg.a].op is .Super {
+                    read_ref(mut b, u, u.tree.nodes[arg.a].a, obj, false)
+                    if arg.op is .Index { expr(mut b, u, arg.b, k) }
+                    b.emit(SUPER_BASE, obj, 1, 0)
+                } else {
+                    expr(mut b, u, arg.a, obj)
+                    if arg.op is .Member { b.load(k, u.names[arg.b]) } else { expr(mut b, u, arg.b, k) }
+                    b.emit(DEL, dst, obj, k)
+                }
+            } else if flag == 6 && arg.op is .Ident {
+                if b.locals.contains(u.tree.refs[arg.b].binding) { b.load(dst, FALSE) }
+                else { b.emit(DEL_NAME, dst, arg.a, 0) }
+            } else {
+                let from = local_read(b, u, arg)
+                if from == NIL {
+                    from = dst
+                    if flag == 4 && arg.op is .Ident { read_ref(mut b, u, arg.b, dst, true) }
+                    else { expr(mut b, u, n.a, dst) }
+                }
+                b.emit(UN, dst, from, flag)
+            }
+        }
+        .Cond => {
+            // `a ? b : c ? d : …` leans to the right.
+            let ends: Vec<u32> = []
+            let at = n
+            loop {
+                let other: Vec<u32> = []
+                branch(mut b, u, at.a, dst, false, mut other)
+                expr(mut b, u, at.b, dst)
+                ends.push(b.jump(JMP, 0))
+                for j in other { b.patch(j) }
+                b.next = saved
+                if !(u.tree.nodes[at.c].op is .Cond) || !b.error.is_empty() { break }
+                at = u.tree.nodes[at.c]
+            }
+            expr(mut b, u, at.c, dst)
+            for end in ends { b.patch(end) }
+        }
+        .And | .Or | .Coalesce => {
+            let outer = left_spine(u, id, true)
+            let first = if outer.is_empty() { n } else { u.tree.nodes[u.tree.nodes[outer[outer.len() - 1]].a] }
+            expr(mut b, u, first.a, dst)
+            let j = skip_logic(mut b, first.op, dst)
+            expr(mut b, u, first.b, dst)
+            b.patch(j)
+            let i = outer.len()
+            while i != 0 {
+                i -= 1
+                let next = u.tree.nodes[outer[i]]
+                let k = skip_logic(mut b, next.op, dst)
+                expr(mut b, u, next.b, dst)
+                b.patch(k)
+            }
+        }
+        .Seq => { for x in u.tree.list(n.a) { expr(mut b, u, x, dst) } }
+        .Function | .Arrow => b.emit(CLOSURE, dst, b.first + n.a, 0)
+        .Class => compile_class(mut b, u, n.a, dst, NIL)
+        .SuperCall => {
+            let sup = u.tree.nodes[n.b]
+            let f = b.reg()
+            read_ref(mut b, u, sup.b, f, false)
+            let target = b.reg()
+            read_ref(mut b, u, sup.c, target, false)
+            let args = b.reg()
+            b.emit(ARRAY, args, 0, 0)
+            array_items(mut b, u, n.a, args)
+            b.emit(SUPER_CALL, dst, f, args)
+            write_ref(mut b, u, sup.a, dst, true)
+            b.emit(INIT_INSTANCE, dst, f, 0)
+        }
+        .PrivateIn => {
+            let key = b.reg()
+            read_ref(mut b, u, n.c, key, false)
+            expr(mut b, u, n.b, dst)
+            b.emit(BRAND, dst, key, 1)
+        }
+        .Member | .Index | .Private => {
+            let p = direct_place(mut b, u, id)
+            if b.kernel_base != 0 && n.op is .Index && p.op == INDEX &&
+                n.flags & js.ast.F_OPTIONAL == 0 && u.tree.nodes[n.a].op is .Call &&
+                u.tree.nodes[n.b].op is .Num && p.base == saved && p.key == saved+1 {
+                b.code.push(PRIVATE_INDEX)
+                b.code.push(dst)
+                b.code.push(p.base)
+                b.code.push(p.key)
+            } else { read_place(mut b, u, p, dst) }
+        }
+        .Chain => {
+            let start = b.optional.len()
+            expr(mut b, u, n.a, dst)
+            let done = b.jump(JMP, 0)
+            for i in start..b.optional.len() { let j = b.optional[i]; b.patch(j) }
+            b.optional.truncate(start)
+            b.load(dst, UNDEFINED)
+            b.patch(done)
+        }
+        .Assign | .AssignOp | .AssignAnd | .AssignOr | .AssignCoalesce | .Update => assignment(mut b, u, n, dst)
+        .Call | .New | .Tagged => call_expr(mut b, u, n, dst)
+        .Object | .Array | .Template => literal(mut b, u, n, dst)
+        .ImportCall => {
+            expr(mut b, u, n.a, dst)
+            let options = b.reg()
+            expr(mut b, u, n.b, options)
+            b.emit(IMPORT_CALL, dst, options, (n.flags & (js.ast.F_SOURCE | js.ast.F_DEFER)).to_u32())
+        }
+        .ImportMeta => b.emit(IMPORT_META, dst, 0, 0)
+        .Await => {
+            expr(mut b, u, n.a, dst)
+            await_value(mut b, dst)
+        }
+        .Yield | .YieldStar => yield_expr(mut b, u, n, dst)
+        .Paren => expr(mut b, u, n.a, dst)
+        _ => { b.error = "Unsupported expression ${n.op}" }
+    }
+    if n.op is .Call | .New | .Member | .Index | .Tagged | .Ident | .Assign | .SuperCall {
+        b.call_positions.push((b.here(), n.pos))
+    }
+    b.next = saved
+    b.depth -= 1
+}
+
+priv fn assignment(mut b: Builder, u: Unit, n: js.ast.Node, dst: u32) {
+    if u.tree.nodes[n.a].op is .Call {
+        // A web-compatible invalid reference still evaluates its callee and
+        // arguments. The right-hand side is never reached.
+        expr(mut b, u, n.a, dst)
+        b.emit(RAISE, dst, 1, 0)
+        return
+    }
+    if u.tree.nodes[n.a].op is .PatObject | .PatArray {
+        expr(mut b, u, n.b, dst)
+        pattern(mut b, u, n.a, dst, false)
+        return
+    }
+    let p = place(mut b, u, n.a)
+    if n.op is .Assign {
+        expr(mut b, u, n.b, dst)
+        infer_binding_name(mut b, u, n.a, n.b, dst)
+        write_place(mut b, u, p, dst, false)
+        return
+    }
+    if p.op == INDEX || p.op == SUPER_GET {
+        b.emit(COERCIBLE, p.base, 0, 0)
+        b.emit(TO_KEY, p.key, p.key, 0)
+    }
+    read_place(mut b, u, p, dst)
+    if n.op is .Update {
+        b.emit(AS_NUM, dst, dst, 0)
+        let next = if n.flags & js.ast.F_PREFIX == 0 { b.reg() } else { dst }
+        b.emit(UPDATE, next, dst, if n.flags & js.ast.F_DEC == 0 { 0 } else { 1 })
+        write_place(mut b, u, p, next, false)
+    } else if n.op is .AssignOp {
+        let rhs = binary_rhs(mut b, u, n.b)
+        b.emit_raw(BIN + (n.flags.to_u32() & 31), dst, dst, rhs)
+        write_place(mut b, u, p, dst, false)
+    } else {
+        let end = skip_logic(mut b, n.op, dst)
+        expr(mut b, u, n.b, dst)
+        infer_binding_name(mut b, u, n.a, n.b, dst)
+        write_place(mut b, u, p, dst, false)
+        b.patch(end)
+    }
+}
+
+priv fn call_expr(mut b: Builder, u: Unit, n: js.ast.Node, dst: u32) {
+    let f = b.reg()
+    let this = b.reg()
+    let callee = u.tree.nodes[n.a]
+    let bare = false
+    if callee.op is .Chain && (u.tree.nodes[callee.a].op is .Member | .Index | .Private) {
+        let start = b.optional.len()
+        let p = place(mut b, u, callee.a)
+        read_place(mut b, u, p, f)
+        b.emit(MOV, this, p.base, 0)
+        let done = b.jump(JMP, 0)
+        for i in start..b.optional.len() { let jump = b.optional[i]; b.patch(jump) }
+        b.optional.truncate(start)
+        b.load(f, UNDEFINED)
+        b.load(this, UNDEFINED)
+        b.patch(done)
+        b.next = this + 1
+    } else if callee.op is .Member && callee.flags & js.ast.F_OPTIONAL == 0 && !(u.tree.nodes[callee.a].op is .Super) {
+        let receiver = local_read(b, u, u.tree.nodes[callee.a])
+        let arg = NIL
+        let fuse = n.op is .Call && n.flags & js.ast.F_OPTIONAL == 0 && this < 256
+        if fuse {
+            let args = u.tree.list(n.b)
+            if args.len() == 1 {
+                arg = local_read(b, u, u.tree.nodes[args[0]])
+                fuse = arg < 255
+            } else { fuse = args.is_empty() }
+        }
+        // Only a register read with no TDZ check can move across lookup.
+        // Keep the receiver live in its own register while getters run.
+        if !fuse || receiver >= 256 {
+            expr(mut b, u, callee.a, this)
+            receiver = this
+        }
+        let key = b.site(Value { bits: UNMADE | callee.b.to_u64() })
+        if fuse {
+            b.sites[key].scratch = f.to_u8()
+            if arg != NIL {
+                let _ = b.reg()
+                b.sites[key].parameter = (arg + 1).to_u8()
+            }
+            b.emit(INVOKE, dst, receiver, key)
+            return
+        }
+        if b.kernel_base != 0 && !b.resumable && !b.script &&
+            n.op is .Call && n.flags & js.ast.F_OPTIONAL == 0 && u.tree.nodes[callee.a].op is .Call &&
+            u.tree.list(n.b).len() == 1 && u.tree.nodes[u.tree.list(n.b)[0]].op is .Arrow {
+            // Do not charge a kernel plan or widen the property read
+            // for callbacks that cannot meet the unary flow contract.
+            let fn_info = u.tree.funcs[u.tree.nodes[u.tree.list(n.b)[0]].a]
+            if fn_info.arity == 1 && fn_info.simple_params && !fn_info.is_async && !fn_info.is_generator {
+                link_transform(mut b,f,this,key)
+            } else { b.emit(GET,f,this,key) }
+        } else { b.emit(GET, f, this, key) }
+    } else if (callee.op is .Member | .Index | .Private) || (callee.op is .Ident && u.tree.refs[callee.b].dynamic) {
+        let p = place(mut b, u, n.a)
+        read_place(mut b, u, p, f)
+        b.emit(if p.op == READ_AT { WITH_THIS } else { MOV }, this, p.base, 0)
+        b.next = this + 1
+    } else {
+        expr(mut b, u, n.a, f)
+        bare = n.op is .Call && n.flags & js.ast.F_EVAL == 0
+        if !bare { b.load(this, UNDEFINED) }
+    }
+    if n.flags & js.ast.F_OPTIONAL != 0 {
+        let j = b.jump(JNULL, f)
+        b.optional.push(j)
+    }
+    if n.op is .Tagged {
+        let template = u.tree.nodes[n.b]
+        let site = b.reg()
+        b.templates.push((b.values.len().to_u32(), n.b))
+        b.shared_values = b.values.len().to_u32()
+        b.load(site, UNDEFINED)
+        b.shared_values += 1
+        for x in u.tree.list(template.c) {
+            let arg = b.reg()
+            expr(mut b, u, x, arg)
+        }
+        b.emit(CALL, dst, f, u.tree.list(template.c).len().to_u32() + 1)
+        return
+    }
+    let spread = false
+    for x in u.tree.list(n.b) { if u.tree.nodes[x].op is .Spread { spread = true } }
+    if spread {
+        if bare { b.load(this, UNDEFINED) }
+        let list = b.reg()
+        b.emit(ARRAY, list, 0, 0)
+        array_items(mut b, u, n.b, list)
+        b.emit(if n.op is .New { NEW_LIST } else if n.flags & js.ast.F_EVAL != 0 { DIRECT_LIST } else { CALL_LIST }, dst, f, list)
+    } else {
+        for x in u.tree.list(n.b) {
+            let arg = b.reg()
+            expr(mut b, u, x, arg)
+        }
+        b.emit(if n.op is .New { NEW } else if n.flags & js.ast.F_EVAL != 0 { DIRECT } else if bare { BARE_CALL } else { CALL }, dst, f, u.tree.list(n.b).len().to_u32())
+    }
+}
+
+priv fn array_items(mut b: Builder, u: Unit, items: u32, dst: u32) {
+    let r = b.reg()
+    for x in u.tree.list(items) {
+        if x == NIL { b.load(r, EMPTY); b.emit(APPEND, dst, r, 0); continue }
+        let item = u.tree.nodes[x]
+        let spread = item.op is .Spread
+        expr(mut b, u, if spread { item.a } else { x }, r)
+        b.emit(if spread { SPREAD } else { APPEND }, dst, r, 0)
+    }
+}
+
+priv fn literal(mut b: Builder, u: Unit, n: js.ast.Node, dst: u32) {
+    if n.op is .Array {
+        let ids = u.tree.list(n.a)
+        let small = ids.len() <= 16 && b.next < 100
+        for x in ids { if x == NIL || u.tree.nodes[x].op is .Spread { small = false } }
+        if !small {
+            b.emit(ARRAY, dst, 0, 0)
+            array_items(mut b, u, n.a, dst)
+            return
+        }
+        // Evaluate the items side by side, then make the array at its final size.
+        let from = b.next
+        for x in ids { let r = b.reg(); expr(mut b, u, x, r) }
+        b.emit(ARRAY, dst, ids.len().to_u32(), from)
+    } else if n.op is .Object {
+        if record_literal(mut b, u, n.a, dst) { return }
+        b.emit(OBJECT, dst, 0, 0)
+        let k = b.reg()
+        let v = b.reg()
+        for x in u.tree.list(n.a) {
+            let p = u.tree.nodes[x]
+            if p.op is .Spread {
+                expr(mut b, u, p.a, v)
+                b.emit(COPY, dst, v, 0)
+                continue
+            }
+            expr(mut b, u, p.a, k)
+            b.emit(TO_KEY, k, k, 0)
+            expr(mut b, u, p.b, v)
+            if p.flags & (js.ast.F_METHOD | js.ast.F_GETTER | js.ast.F_SETTER) != 0 { b.emit(HOME, v, dst, k) }
+            else if anonymous(u, p.b) && p.flags & js.ast.F_PROTO == 0 { b.emit(NAME_VALUE, v, k, 1) }
+            let op = if p.flags & js.ast.F_PROTO != 0 { PROTO }
+                else if p.flags & js.ast.F_GETTER != 0 { ACCESS }
+                else if p.flags & js.ast.F_SETTER != 0 { METHOD }
+                else { DEFINE }
+            b.emit(op, dst, k, v)
+        }
+    } else {
+        let r = b.reg()
+        b.load(dst, u.names[u.tree.list(n.a)[0]])
+        let i: u64 = 1
+        for x in u.tree.list(n.c) {
+            expr(mut b, u, x, r)
+            b.emit(TO_TEXT, r, r, 0)
+            b.emit(BIN, dst, dst, r)
+            b.load(r, u.names[u.tree.list(n.a)[i]])
+            b.emit(BIN, dst, dst, r)
+            i += 1
+        }
+    }
+}
+
+priv const RECORD: u32 = 116
+
+/// Whether string `id` may be an array index as a key.
+priv fn looks_like_index(u: Unit, id: u32) -> bool {
+    let t = u.tree.str(id)
+    !t.is_empty() && t.len() <= 10 && t[0] >= '0' && t[0] <= '9'
+}
+
+/// Literals with known, distinct data keys fit in the inline slots
+/// of one object. Evaluate their values in order, then
+/// allocate with the final shape. No method can observe a partial object.
+priv fn record_literal(mut b: Builder, u: Unit, list: u32, dst: u32) -> bool {
+    let ids = u.tree.list(list)
+    if ids.len() == 0 || ids.len() > 32 || (ids.len() > 4 && b.next > 100) { return false }
+    for i in 0..ids.len() {
+        let p = u.tree.nodes[ids[i]]
+        if !(p.op is .Prop) || p.flags & ~js.ast.F_SHORTHAND != 0 { return false }
+        let k = u.tree.nodes[p.a]
+        if !(k.op is .Str) || looks_like_index(u, k.a) { return false }
+        if u.tree.nodes[p.b].op is .Class { return false }
+        for j in 0..i {
+            if u.tree.nodes[u.tree.nodes[ids[j]].a].a == k.a { return false }
+        }
+    }
+    let from = b.next
+    for id in ids {
+        let r = b.reg()
+        let p = u.tree.nodes[id]
+        expr(mut b, u, p.b, r)
+        if anonymous(u, p.b) { b.emit(NAME_VALUE, r, u.tree.nodes[p.a].a, 0) }
+    }
+    b.emit(RECORD, dst, NIL, from)
+    b.records.push((b.code.len().to_u32() - 2, list))
+    true
+}
+
+priv fn literal_shape(mut rt: Runtime, unit: u32, list: u32) -> u32 {
+    let n = rt.units[unit].tree.list(list).len()
+    let shape = rt.root_shape(rt.proto(P_OBJECT).ix(), CLASS_OBJECT, 0, std.num.max(4u64, n).to_u32())
+    for i in 0..n {
+        let id = rt.units[unit].tree.list(list)[i]
+        let key = rt.units[unit].tree.nodes[id].a
+        let name = rt.units[unit].tree.nodes[key].a
+        let k = rt.unit_key(unit, name)
+        shape = rt.shape_with(shape, k, PLAIN)
+    }
+    shape
+}
+
+priv fn statements(mut b: Builder, u: Unit, list: u32) {
+    let cleanup = ResourceScope {}
+    for x in u.tree.list(list) {
+        let n = u.tree.nodes[x]
+        if n.op is .VarDecl && n.flags >= 3 && cleanup.at == NIL {
+            cleanup = begin_resources(mut b)
+        }
+        stmt(mut b, u, x)
+    }
+    end_resources(mut b, cleanup)
+}
+
+priv fn stmt(mut b: Builder, u: Unit, id: u32) {
+    if id == NIL || !b.error.is_empty() { return }
+    if b.depth >= 384 { b.error = "Statement nesting limit"; return }
+    b.depth += 1
+    let saved = b.next
+    let n = u.tree.nodes[id]
+    match n.op {
+        .ExportDefault => {
+            let r = b.reg()
+            expr(mut b, u, n.a, r)
+            write_ref(mut b, u, n.b, r, true)
+        }
+        .ExprStmt => {
+            if b.script { expr(mut b, u, n.a, 0) } else { effect(mut b, u, n.a) }
+        }
+        .Empty | .Debugger => {}
+        .Block => {
+            enter_scope(mut b, u, n.b)
+            hoist(mut b, u, n.b)
+            statements(mut b, u, n.a)
+            leave_scope(mut b, u, n.b)
+        }
+        .VarDecl => {
+            let r = b.reg()
+            for item in u.tree.list(n.a) {
+                let d = u.tree.nodes[item]
+                if n.flags == 0 && d.b == NIL { continue }
+                let lhs = u.tree.nodes[d.a]
+                if n.flags < 3 && lhs.op is .Ident && !u.tree.refs[lhs.b].dynamic && d.b != NIL && u.tree.nodes[d.b].op is .Class && anonymous(u, d.b) {
+                    let before = b.next
+                    compile_class(mut b, u, u.tree.nodes[d.b].a, r, lhs.a)
+                    b.next = before
+                    write_ref(mut b, u, lhs.b, r, n.flags != 0)
+                    continue
+                }
+                if n.flags < 3 && lhs.op is .Ident && u.tree.refs[lhs.b].dynamic {
+                    let p = place(mut b, u, d.a)
+                    expr(mut b, u, d.b, r)
+                    infer_binding_name(mut b, u, d.a, d.b, r)
+                    write_place(mut b, u, p, r, n.flags != 0)
+                    b.next = r + 1
+                    continue
+                }
+                if n.flags < 3 && lhs.op is .Ident && b.locals.lookup(u.tree.refs[lhs.b].binding) is .Some(local) && into_local(mut b, u, d.b, local) {
+                    infer_binding_name(mut b, u, d.a, d.b, local)
+                    b.next = r + 1
+                    continue
+                }
+                expr(mut b, u, d.b, r)
+                infer_binding_name(mut b, u, d.a, d.b, r)
+                if n.flags >= 3 {
+                    if b.resource == NIL { b.error = "Missing disposal scope"; break }
+                    b.emit(ACQUIRE, b.resource, r, n.flags.to_u32())
+                }
+                pattern(mut b, u, d.a, r, n.flags != 0)
+            }
+        }
+        .ClassDecl => {
+            let r = b.reg()
+            compile_class(mut b, u, n.a, r, NIL)
+            write_ref(mut b, u, n.b, r, true)
+        }
+        .FunctionDecl => {
+            if n.c != NIL {
+                let r = b.reg()
+                read_ref(mut b, u, n.b, r, false)
+                // Annex B copies the block binding into a different var binding
+                // with the same spelling. A lookup starting at the block would
+                // just assign the function to itself.
+                let outside = u.tree.refs[n.c]
+                if !b.locals.contains(outside.binding) && !b.locals.contains(u.tree.refs[n.b].binding) && address(b, u, outside.binding).0 == NIL {
+                    b.emit(WRITE, r, outside.name, 3)
+                } else { write_ref(mut b, u, n.c, r, false) }
+            } else { assign_implicit_arguments(mut b, u, n) }
+        }
+        .If => {
+            // A chain of `else if` is a list, however long.
+            let ends: Vec<u32> = []
+            let at = n
+            loop {
+                b.next = saved
+                let r = b.reg()
+                if b.script { b.load(0, UNDEFINED) }
+                let other: Vec<u32> = []
+                branch(mut b, u, at.a, r, false, mut other)
+                stmt(mut b, u, at.b)
+                if at.c == NIL || !b.error.is_empty() { for j in other { b.patch(j) }; break }
+                ends.push(b.jump(JMP, 0))
+                for j in other { b.patch(j) }
+                if u.tree.nodes[at.c].op is .If { at = u.tree.nodes[at.c]; continue }
+                stmt(mut b, u, at.c)
+                break
+            }
+            for end in ends { b.patch(end) }
+        }
+        .Return | .Throw => {
+            let r = if n.a == NIL || b.async_gen { NIL } else { local_read(b, u, u.tree.nodes[n.a]) }
+            if r == NIL {
+                r = b.reg()
+                expr(mut b, u, n.a, r)
+            }
+            if b.async_gen && n.op is .Return && n.a != NIL { await_value(mut b, r) }
+            b.emit(if n.op is .Throw { RAISE } else { RET }, r, 0, 0)
+        }
+        .While | .DoWhile | .For | .ForOf | .ForIn => loop_stmt(mut b, u, n, NIL)
+        .Switch => switch_stmt(mut b, u, n)
+        .Break | .Continue => jump_out(mut b, n.a, n.op is .Continue)
+        .With => {
+            let r = b.reg()
+            expr(mut b, u, n.a, r)
+            b.emit(DYNAMIC, 1, r, 0)
+            b.load(0, UNDEFINED)
+            b.scopes += 1
+            b.envs.push(NIL)
+            stmt(mut b, u, n.b)
+            b.emit(LEAVE, 1, 0, 0)
+            b.scopes -= 1
+            b.envs.truncate(b.envs.len() - 1)
+        }
+        .Try => try_stmt(mut b, u, n)
+        .Labeled => {
+            let saved_labels = b.aliases.len()
+            let target = n.b
+            while u.tree.nodes[target].op is .Labeled {
+                b.aliases.push((u.tree.nodes[target].a, n.a))
+                target = u.tree.nodes[target].b
+            }
+            let item = u.tree.nodes[target]
+            if item.op is .While | .DoWhile | .For | .ForOf | .ForIn { loop_stmt(mut b, u, item, n.a) }
+            else {
+                push_target(mut b, n.a, false)
+                stmt(mut b, u, target)
+                finish_target(mut b)
+            }
+            b.aliases.truncate(saved_labels)
+        }
+        _ => { b.error = "Unsupported statement ${n.op}" }
+    }
+    b.next = saved
+    b.depth -= 1
+}
+
+/// Annex B.3.2: an existing implicit arguments binding needs no new var
+/// (hence no second declaration ref), but the block still copies into it.
+/// A formal parameter or intervening declaration vetoes the copy.
+priv fn assign_implicit_arguments(mut b: Builder, u: Unit, n: js.ast.Node) {
+    let ref = u.tree.refs[n.b]
+    if ref.binding == NIL { return }
+    let scope = u.tree.bindings[ref.binding].scope
+    let s = u.tree.scopes[scope]
+    if !(s.kind is .Block | .Switch) { return }
+    let f = u.tree.funcs[s.func]
+    if f.strict || !f.uses_arguments || !u.tree.str(ref.name).eq("arguments") { return }
+    let parent = s.parent
+    while parent != NIL {
+        for ix in u.tree.list(u.tree.scopes[parent].bindings) {
+            let outer = u.tree.bindings[ix]
+            if outer.name != ref.name { continue }
+            if !(outer.kind is .Arguments) { return }
+            let r = b.reg()
+            read_ref(mut b, u, n.b, r, false)
+            let (levels, slot) = address(b, u, ix)
+            if b.locals.lookup(ix) is .Some(dst) { b.emit(MOV, dst, r, 0) }
+            else if levels != NIL { b.emit(SET_SCOPED, r, levels * 2 + 1, slot) }
+            else { b.emit(WRITE, r, ref.name, if u.tree.bindings[ref.binding].captured { 3 } else { 0 }) }
+            return
+        }
+        if parent == f.scope { break }
+        parent = u.tree.scopes[parent].parent
+    }
+}
+
+priv fn try_stmt(mut b: Builder, u: Unit, n: js.ast.Node) {
+    let r = b.reg()
+    if n.c != NIL {
+        // Four registers carry the pending completion through one shared finally body.
+        for _ in 0u32..4 { let _ = b.reg() }
+    }
+    let outer = if n.c != NIL { b.tries += 1; b.jump(FINALLY, r) } else { NIL }
+    let handler = if n.b != NIL { b.tries += 1; b.jump(TRY, r) } else { NIL }
+    b.load(0, UNDEFINED)
+    stmt(mut b, u, n.a)
+    if n.b != NIL {
+        b.tries -= 1
+        b.emit(END_TRY, 0, 0, 0)
+        let end = b.jump(JMP, 0)
+        b.patch(handler)
+        let c = u.tree.nodes[n.b]
+        enter_scope(mut b, u, c.c)
+        if c.a != NIL { pattern(mut b, u, c.a, r, true) }
+        b.load(0, UNDEFINED)
+        stmt(mut b, u, c.b)
+        leave_scope(mut b, u, c.c)
+        b.patch(end)
+    }
+    if n.c != NIL {
+        b.tries -= 1
+        b.emit(END_TRY, 0, 0, 0)
+        b.emit(MOV, r, 0, 0)
+        b.load(r + 1, UNDEFINED)
+        b.patch(outer)
+        b.load(0, UNDEFINED)
+        stmt(mut b, u, n.c)
+        b.emit(RESUME, r, 0, 0)
+    }
+}
+
+priv fn push_target(mut b: Builder, label: u32, iteration: bool) {
+    b.loops.push(Target { level: b.scopes, tries: b.tries, label, iteration })
+}
+
+priv fn jump_out(mut b: Builder, label: u32, again: bool) {
+    let actual = label
+    for alias in b.aliases { if alias.0 == label { actual = alias.1 } }
+    let i = b.loops.len()
+    while i != 0 {
+        i -= 1
+        let t = b.loops[i]
+        if (again && !t.iteration) || (actual != NIL && t.label != actual) { continue }
+        let count = b.scopes - t.level
+        let saved = b.reg()
+        b.emit(MOV, saved, 1, 0)
+        for _ in 0u32..count { b.emit(LEAVE, saved, 0, 0) }
+        b.emit(EXIT, saved, NIL, t.tries)
+        let at = b.code.len().to_u32() - 2
+        b.jumps.push(Jump { at, target: i.to_u32(), again })
+        return
+    }
+    b.error = "Invalid jump"
+}
+
+priv fn patch_jumps(mut b: Builder, again: bool) {
+    let i: u64 = 0
+    while i < b.jumps.len() {
+        let j = b.jumps[i]
+        if j.target == b.loops.len() - 1 && j.again == again {
+            b.patch(j.at)
+            let _ = try b.jumps.swap_remove(i)
+        } else { i += 1 }
+    }
+}
+
+priv fn finish_target(mut b: Builder) {
+    patch_jumps(mut b, false)
+    b.loops.truncate(b.loops.len() - 1)
+}
+
+priv fn switch_stmt(mut b: Builder, u: Unit, n: js.ast.Node) {
+    let value = b.reg()
+    expr(mut b, u, n.a, value)
+    b.load(0, UNDEFINED)
+    enter_scope(mut b, u, n.c)
+    hoist(mut b, u, n.c)
+    push_target(mut b, NIL, false)
+    let jumps: Vec<u32> = []
+    let entries: Vec<u32> = []
+    let arms = u.tree.list(n.b)
+    // Constants next to each other are looked up at once, up to `ends`. The comparisons one by one stay behind
+    // the table, for numbers that aren't integers and strings that were just put together.
+    let ends: u64 = 0
+    let miss = NIL
+    for at in 0..arms.len() {
+        let item = u.tree.nodes[arms[at]]
+        if at == ends && miss != NIL { b.patch(miss); miss = NIL }
+        if at >= ends {
+            ends = at
+            let count: u32 = 0
+            while ends < arms.len() && (u.tree.nodes[arms[ends]].a == NIL || !constant_value(u, u.tree.nodes[arms[ends]].a).is_empty()) {
+                if u.tree.nodes[arms[ends]].a != NIL { count += 1 }
+                ends += 1
+            }
+            if count >= 4 {
+                let size = case_slots(count)
+                b.emit(SWITCH, value, NIL, size - 1)
+                miss = b.code.len().to_u32() - 2
+                let table = b.code.len().to_u32()
+                b.switches.push((table, count))
+                for _ in 0u32..size * 2 { b.code.push(NIL) }
+                let k = table
+                for i in at..ends {
+                    let probe = u.tree.nodes[arms[i]].a
+                    if probe == NIL { entries.push(NIL); continue }
+                    let known = constant_value(u, probe)
+                    // `case -0` is also the case of 0.
+                    b.code[k] = b.constant(if known.is_double() && known.as_num() == 0.0 { Value.int(0) } else { known })
+                    entries.push(k + 1)
+                    k += 2
+                }
+            } else {
+                // Too few: compare them, and look again behind them.
+                if ends == at { ends += 1 }
+                for _ in at..ends { entries.push(NIL) }
+            }
+        }
+        if item.a == NIL { jumps.push(NIL); continue }
+        let saved = b.next
+        let probe = binary_rhs(mut b, u, item.a)
+        // The branch is taken when `!==` is false.
+        b.emit_raw(JFCMP | (15 << 24), value, NIL, probe)
+        b.next = saved
+        jumps.push(b.code.len().to_u32() - 2)
+    }
+    if miss != NIL { b.patch(miss) }
+    let other = b.jump(JMP, 0)
+    let i: u64 = 0
+    for arm in u.tree.list(n.b) {
+        if jumps[i] == NIL { b.patch(other); other = NIL } else { b.patch(jumps[i]) }
+        if entries[i] != NIL { b.patch(entries[i]) }
+        statements(mut b, u, u.tree.nodes[arm].b)
+        i += 1
+    }
+    if other != NIL { b.patch(other) }
+    finish_target(mut b)
+    leave_scope(mut b, u, n.c)
+}
+
+/// Keep the same five registers used by finally. An abrupt completion while
+/// closing replaces any completion except an existing throw.
+priv fn iterator_guard(mut b: Builder, pending: u32) -> u32 {
+    for _ in 0u32..4 { let _ = b.reg() }
+    b.tries += 1
+    b.jump(FINALLY, pending)
+}
+
+priv fn iterator_cleanup(mut b: Builder, pending: u32, it: u32, close: u32) {
+    b.tries -= 1
+    b.emit(END_TRY, 0, 0, 0)
+    b.emit(MOV, pending, 0, 0)
+    b.load(pending + 1, UNDEFINED)
+    b.patch(close)
+    b.emit(CLOSE_ITER, it, pending + 1, 1)
+    b.emit(RESUME, pending, 0, 0)
+}
+
+priv fn loop_stmt(mut b: Builder, u: Unit, n: js.ast.Node, label: u32) {
+    if n.op is .ForOf {
+        let lhs = u.tree.nodes[u.tree.nodes[n.a].a]
+        if b.resumable || n.flags & js.ast.F_AWAIT != 0 || (lhs.op is .VarDecl && lhs.flags >= 3) {
+            for_await(mut b, u, n, label)
+            return
+        }
+    }
+    let cleanup = ResourceScope {}
+    let scope = if n.op is .For | .ForIn | .ForOf { n.c } else { NIL }
+    let iter = n.op is .ForIn | .ForOf
+    enter_scope(mut b, u, scope)
+    let cond_reg = b.reg()
+    let cond = n.a
+    let body = n.b
+    let step = NIL
+    let it = b.reg()
+    let source = if n.op is .ForIn { b.reg() } else { cond_reg }
+    if n.op is .For {
+        let head = u.tree.nodes[n.a]
+        if head.a != NIL {
+            if u.tree.nodes[head.a].op is .VarDecl {
+                if u.tree.nodes[head.a].flags >= 3 { cleanup = begin_resources(mut b) }
+                stmt(mut b, u, head.a)
+            }
+            else { expr(mut b, u, head.a, cond_reg) }
+        }
+        if scope != NIL && u.tree.scopes[scope].heap { b.emit(REENV, 1, 0, 0) }
+        cond = head.b
+        step = head.c
+    } else if iter {
+        let head = u.tree.nodes[n.a]
+        if n.op is .ForIn && u.tree.nodes[head.a].op is .VarDecl && u.tree.nodes[head.a].flags == 0 {
+            stmt(mut b, u, head.a)
+        }
+        expr(mut b, u, head.b, source)
+        b.emit(if n.op is .ForIn { FOR_KEYS } else { ITER }, it, source, 0)
+    } else if n.op is .DoWhile {
+        body = n.a
+        cond = n.b
+    }
+    b.load(0, UNDEFINED)
+    let start = b.here()
+    let end = NIL
+    let ends: Vec<u32> = []
+    let close = NIL
+    let pending = b.next
+    if iter {
+        let target = u.tree.nodes[n.a].a
+        let lhs = u.tree.nodes[target]
+        if lhs.op is .VarDecl { target = u.tree.nodes[u.tree.list(lhs.a)[0]].a }
+        let direct = NIL
+        if n.op is .ForIn {
+            let item = u.tree.nodes[target]
+            if item.op is .Ident {
+                direct = if lhs.op is .VarDecl { local_read(b, u, item) } else { mutable_local(b, u, item) }
+            }
+            // ENUM_NEXT owns the forward exit. it-1 is scratch for the
+            // general enumerator and it+1 keeps the original receiver.
+            b.emit(ENUM_NEXT, if direct == NIL { cond_reg } else { direct }, NIL, it)
+            end = b.code.len().to_u32() - 2
+        } else {
+            b.emit(NEXT, cond_reg, it, 0)
+            end = b.jump(JEMPTY, cond_reg)
+            pending = b.reg()
+            close = iterator_guard(mut b, pending)
+        }
+        if scope != NIL && u.tree.scopes[scope].heap { b.emit(REENV, 1, 0, 0) }
+        if direct == NIL { pattern(mut b, u, target, cond_reg, lhs.op is .VarDecl) }
+    } else if cond != NIL && n.op != js.ast.Op.DoWhile {
+        branch(mut b, u, cond, cond_reg, false, mut ends)
+        if ends.len() == 1 { end = ends[0]; ends = [] }
+    }
+    push_target(mut b, label, true)
+    stmt(mut b, u, body)
+    patch_jumps(mut b, true)
+    if close != NIL { b.emit(END_TRY, 0, 0, 0) }
+    if !iter && scope != NIL && u.tree.scopes[scope].heap { b.emit(REENV, 1, 0, 0) }
+    if b.kernel_base != 0 && step != NIL && !b.resumable && !b.script && b.error.is_empty() {
+        plan_loop(mut b, u, step, start, end, cond_reg)
+    }
+    if b.kernel_base != 0 && n.op is .ForOf && !b.resumable && !b.script && b.error.is_empty() {
+        plan_iteration(mut b,start,end,close,it,cond_reg)
+    }
+    let latch = step != NIL && counted_loop(mut b, u, step, start, end)
+    if !latch && step != NIL { loop_step(mut b, u, step, cond_reg) }
+    if n.op is .DoWhile {
+        expr(mut b, u, cond, cond_reg)
+        b.emit(JT, cond_reg, start, 0)
+    } else if !latch { b.emit(JMP, 0, start, 0) }
+    finish_target(mut b)
+    if close != NIL { iterator_cleanup(mut b, pending, it, close) }
+    if end != NIL { b.patch(end) }
+    for j in ends { b.patch(j) }
+    end_resources(mut b, cleanup)
+    leave_scope(mut b, u, scope)
+}
+
+priv fn compile_class(mut b: Builder, u: Unit, id: u32, dst: u32, inferred: u32) {
+    let cl = u.tree.classes[id]
+    enter_scope(mut b, u, cl.scope)
+    let parent = b.reg()
+    expr(mut b, u, cl.heritage, parent)
+    b.emit(CLASS_NEW, dst, parent, id)
+    if inferred != NIL { b.emit(NAME_VALUE, dst, inferred, 0) }
+    let key = b.reg()
+    for i in cl.first_member..cl.first_member + cl.member_count {
+        let m = u.tree.members[i]
+        if m.private {
+            if b.locals.lookup(m.binding) is .Some(r) { b.emit(MOV, key, r, 0) }
+            else {
+                let (levels, slot) = address(b, u, m.binding)
+                if levels != NIL { b.emit(SCOPED, key, levels, slot) } else { b.emit(READ, key, m.key, 0) }
+            }
+        }
+        else { expr(mut b, u, m.key, key) }
+        b.emit(CLASS_MEMBER, dst, key, i)
+    }
+    if cl.binding != NIL {
+        if b.locals.lookup(cl.binding) is .Some(r) { b.emit(MOV, r, dst, 0) }
+        else {
+            let (levels, slot) = address(b, u, cl.binding)
+            if levels != NIL { b.emit(SET_SCOPED, dst, levels * 2 + 1, slot) } else { b.emit(WRITE, dst, cl.name, 1) }
+        }
+    }
+    b.emit(CLASS_INIT, dst, 0, 0)
+    leave_scope(mut b, u, cl.scope)
+}
+
+priv fn template_object(mut rt: Runtime, unit: u32, node: u32) -> Value {
+    let n = rt.units[unit].tree.nodes[node]
+    let raw = rt.new_array([])
+    let cooked = rt.new_array([])
+    for i in 0..rt.units[unit].tree.list(n.a).len() {
+        let r = rt.units[unit].tree.list(n.b)[i]
+        let c = rt.units[unit].tree.list(n.a)[i]
+        let text = rt.unit_name(unit, r)
+        let value = if c == NIL { UNDEFINED } else { rt.unit_name(unit, c) }
+        rt.array_push(raw, text)
+        rt.array_push(cooked, value)
+    }
+    rt.define_flags(cooked, js.sym.RAW, raw, 0)
+    for o in [raw, cooked] {
+        rt.stop_extending(o.ix())
+        rt.lock_elems(o.ix(), true)
+        rt.heap[o.ix()] |= HF_FIXED_LENGTH
+    }
+    cooked
+}
+
+/// A literal, or the `void 0`, `!0`, `!1` and `-1` that minifiers write. EMPTY for all else.
+priv fn constant_value(u: Unit, id: u32) -> Value {
+    let n = u.tree.nodes[id]
+    match n.op {
+        .Num => Value.num(u.tree.nums[n.a])
+        .Str => u.names[n.a]
+        .True => TRUE
+        .False => FALSE
+        .Null => NULL
+        .Unary => {
+            let arg = u.tree.nodes[n.a]
+            let flag = n.flags.to_u32() & 7
+            if arg.op is .Num {
+                let v = u.tree.nums[arg.a]
+                if flag == 5 { UNDEFINED } else if flag == 2 { Value.bool(v == 0.0) } else if flag == 0 { Value.num(-v) } else { EMPTY }
+            } else { EMPTY }
+        }
+        _ => EMPTY
+    }
+}
+
+/// Set in the wide right-hand side of an operator: the rest is the number of a constant.
+priv const RHS_CONST: u32 = 0x4000_0000
+
+priv fn local_read(b: Builder, u: Unit, n: js.ast.Node) -> u32 {
+    if !(n.op is .Ident | .This) || n.b == NIL { return NIL }
+    let ref = u.tree.refs[n.b]
+    if ref.tdz || ref.dynamic { return NIL }
+    b.locals.lookup(ref.binding) ?? NIL
+}
+
+/// Do not delay reading the left operand past an expression that might
+/// assign to it. An uncaptured register cannot be changed by a getter.
+priv fn simple_rhs(u: Unit, id: u32) -> bool {
+    u.tree.nodes[id].op is .Ident | .This || !constant_value(u, id).is_empty()
+}
+
+/// The operators whose left side is one of their kind again, from `id` inwards; the innermost isn't among them.
+priv fn left_spine(u: Unit, id: u32, logic: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = id
+    loop {
+        let left = u.tree.nodes[at].a
+        if left == NIL { break }
+        let op = u.tree.nodes[left].op
+        if !(if logic { op is .And | .Or | .Coalesce } else { op is .Binary }) { break }
+        out.push(at)
+        at = left
+    }
+    out
+}
+
+priv fn binary_rhs(mut b: Builder, u: Unit, id: u32) -> u32 {
+    let n = u.tree.nodes[id]
+    if n.op is .Num {
+        let v = Value.num(u.tree.nums[n.a])
+        if v.is_int() && v.ix() < 0x3FFF_FF80 { return v.ix() + 128 }
+    }
+    let known = constant_value(u, id)
+    if !known.is_empty() { return RHS_CONST | b.constant(known) }
+    let local = local_read(b, u, n)
+    if local != NIL { return rhs_reg(local) }
+    let r = b.reg()
+    expr(mut b, u, id, r)
+    rhs_reg(r)
+}
+
+priv fn binary_left(mut b: Builder, u: Unit, n: js.ast.Node, dst: u32) -> u32 {
+    if simple_rhs(u, n.b) {
+        let r = local_read(b, u, u.tree.nodes[n.a])
+        if r != NIL { return r }
+    }
+    expr(mut b, u, n.a, dst)
+    dst
+}
+
+/// Forward-only jump on false. The spare upper byte of the wide prefix
+/// encodes the comparison, leaving room for suspension and class opcodes.
+/// Same patch slot as a regular JF; no backward edge can skip polling.
+priv const JFCMP: u32 = 127
+priv const STEP_LOCAL: u32 = 118
+
+/// Jumps to be patched for when the condition is `when`; control falls through otherwise. No value is
+/// made of `&&`, `||` and `!`.
+priv fn branch(mut b: Builder, u: Unit, id: u32, tmp: u32, when: bool, mut to: Vec<u32>) {
+    if !b.error.is_empty() { return }
+    if b.depth >= 384 { b.error = "Expression nesting limit"; return }
+    let n = u.tree.nodes[id]
+    let op = n.flags.to_u32() & 31
+    b.depth += 1
+    defer { b.depth -= 1 }
+    match n.op {
+        .Paren => { branch(mut b, u, n.a, tmp, when, mut to); return }
+        .Unary if op & 7 == 2 => { branch(mut b, u, n.a, tmp, !when, mut to); return }
+        .And | .Or if b.depth > 128 && left_spine(u, id, true).len() > 64 => {}
+        .And | .Or => {
+            if when == (n.op is .Or) {
+                branch(mut b, u, n.a, tmp, when, mut to)
+                branch(mut b, u, n.b, tmp, when, mut to)
+            } else {
+                let past: Vec<u32> = []
+                branch(mut b, u, n.a, tmp, !when, mut past)
+                branch(mut b, u, n.b, tmp, when, mut to)
+                for j in past { b.patch(j) }
+            }
+            return
+        }
+        .Binary if op >= 12 && op < (if when { 16 } else { 20 }) => {
+            // Only equality has an opposite: with NaN neither `<` nor `>=` holds.
+            let relation = if when { op ^ 1 } else { op }
+            let saved = b.next
+            let lhs = binary_left(mut b, u, n, tmp)
+            // The wide branch has room for a null sentinel; no LOAD or
+            // coercion is needed for either equality relation with null.
+            let rhs = if op <= 15 && u.tree.nodes[n.b].op is .Null { NIL } else { binary_rhs(mut b, u, n.b) }
+            b.emit_raw(JFCMP | (relation << 24), lhs, NIL, rhs)
+            b.next = saved
+            to.push(b.code.len().to_u32() - 2)
+            return
+        }
+        _ => {}
+    }
+    let from = local_read(b, u, n)
+    if from == NIL { expr(mut b, u, id, tmp); from = tmp }
+    to.push(b.jump(if when { JT } else { JF }, from))
+}
+
+/// Evaluate into the register of a variable, if that can be done without touching it before the end:
+/// the expression may still read the old value, or throw.
+priv fn into_local(mut b: Builder, u: Unit, id: u32, local: u32) -> bool {
+    if id == NIL { return false }
+    let n = u.tree.nodes[id]
+    match n.op {
+        .Num | .Str | .True | .False | .Null | .Ident | .Function | .Arrow | .Regex | .Call | .New => expr(mut b, u, id, local)
+        .Member | .Index if n.flags & js.ast.F_OPTIONAL == 0 && !(u.tree.nodes[n.a].op is .Super) => expr(mut b, u, id, local)
+        .Binary => {
+            let left = b.reg()
+            let lhs = binary_left(mut b, u, n, left)
+            let rhs = binary_rhs(mut b, u, n.b)
+            b.emit_raw(BIN + (n.flags.to_u32() & 31), local, lhs, rhs)
+        }
+        .Object => { return record_literal(mut b, u, n.a, local) }
+        _ => { return false }
+    }
+    true
+}
+
+/// An expression whose value nobody wants.
+priv fn effect(mut b: Builder, u: Unit, id: u32) {
+    if !b.error.is_empty() { return }
+    if b.depth >= 384 { b.error = "Expression nesting limit"; return }
+    b.depth += 1
+    let n = u.tree.nodes[id]
+    let saved = b.next
+    match n.op {
+        .Paren => effect(mut b, u, n.a)
+        .Seq => { for x in u.tree.list(n.a) { effect(mut b, u, x) } }
+        .Unary if n.flags & 7 == 2 || n.flags & 7 == 5 => effect(mut b, u, n.a)
+        .And | .Or => {
+            let end: Vec<u32> = []
+            let tmp = b.reg()
+            branch(mut b, u, n.a, tmp, n.op is .Or, mut end)
+            effect(mut b, u, n.b)
+            for j in end { b.patch(j) }
+        }
+        .Cond => {
+            let other: Vec<u32> = []
+            let tmp = b.reg()
+            branch(mut b, u, n.a, tmp, false, mut other)
+            effect(mut b, u, n.b)
+            let end = b.jump(JMP, 0)
+            for j in other { b.patch(j) }
+            effect(mut b, u, n.c)
+            b.patch(end)
+        }
+        .Assign if u.tree.nodes[n.a].op is .Ident => {
+            let r = mutable_local(b, u, u.tree.nodes[n.a])
+            if r != NIL && into_local(mut b, u, n.b, r) { infer_binding_name(mut b, u, n.a, n.b, r) }
+            else { expr(mut b, u, id, 0) }
+        }
+        _ => { if !discarded(mut b, u, id) { expr(mut b, u, id, 0) } }
+    }
+    b.next = saved
+    b.depth -= 1
+}
+
+/// For-step discards its result; combine read, ToNumeric, ++/-- and write.
+priv fn loop_step(mut b: Builder, u: Unit, id: u32, tmp: u32) {
+    let n = u.tree.nodes[id]
+    if n.op is .Update {
+        let arg = u.tree.nodes[n.a]
+        let r = mutable_local(b, u, arg)
+        if r != NIL {
+            b.emit(STEP_LOCAL, r, 0, if n.flags & js.ast.F_DEC == 0 { 0 } else { 1 })
+            return
+        }
+    }
+    if b.script { expr(mut b, u, id, tmp) } else { effect(mut b, u, id) }
+}
+
+priv fn anonymous(u: Unit, value: u32) -> bool {
+    anonymous_node(u.tree, value)
+}
+
+priv fn anonymous_node(tree: js.ast.Program, value: u32) -> bool {
+    if value == NIL { return false }
+    let n = tree.nodes[value]
+    match n.op {
+        .Class => tree.classes[n.a].name == NIL
+        .Function | .Arrow => tree.funcs[n.a].name == NIL
+        _ => false
+    }
+}
+
+priv fn infer_binding_name(mut b: Builder, u: Unit, target: u32, value: u32, dst: u32) {
+    let n = u.tree.nodes[target]
+    if n.op is .Ident && n.flags & js.ast.F_PARENED == 0 && anonymous(u, value) {
+        b.emit(NAME_VALUE, dst, n.a, 0)
+    }
+}
+
+// Resume writes the sent value and the completion kind. Reuse normal
+// RAISE/RET so both go through exactly the same catch and finally paths.
+priv fn yield_expr(mut b: Builder, u: Unit, n: js.ast.Node, dst: u32) {
+    expr(mut b, u, n.a, dst)
+    let mode = b.reg()
+    if n.op is .YieldStar {
+        let missing = b.reg()
+        let it = b.reg()
+        let done = b.reg()
+        b.emit(if b.async_gen { ASYNC_ITER } else { ITER }, it, dst, 0)
+        b.load(dst, UNDEFINED)
+        b.load(mode, UNDEFINED)
+        let start = b.here()
+        if b.async_gen {
+            b.emit(ASYNC_DELEGATE, dst, it, mode)
+            await_value(mut b, dst)
+            let normal = b.jump(JNULL, missing)
+            let close = b.jump(JF, missing)
+            b.emit(RET, dst, 0, 0)
+            b.patch(close)
+            b.emit(NO_THROW, 0, 0, 0)
+            b.patch(normal)
+        } else { b.emit(DELEGATE, dst, it, mode) }
+        b.emit(UNWRAP_ITER, dst, done, if b.async_gen { 1 } else { 0 })
+        let end = b.jump(JT, done)
+        b.emit(PAUSE_DELEGATE, dst, mode, b.next)
+        b.emit(JMP, 0, start, 0)
+        b.patch(end)
+    } else {
+        if b.async_gen { await_value(mut b, dst) }
+        b.emit(PAUSE, dst, mode, b.next)
+        let ok = b.jump(JNULL, mode)
+        let ret = b.jump(JT, mode)
+        b.emit(RAISE, dst, 0, 0)
+        b.patch(ret)
+        b.emit(RET, dst, 0, 0)
+        b.patch(ok)
+        return
+    }
+    let ok = b.jump(JF, mode)
+    b.emit(RET, dst, 0, 0)
+    b.patch(ok)
+}
+
+priv fn await_value(mut b: Builder, dst: u32) {
+    let mode = b.reg()
+    b.emit(AWAIT_VALUE, dst, mode, b.next)
+    let ok = b.jump(JNULL, mode)
+    b.emit(RAISE, dst, 0, 0)
+    b.patch(ok)
+    b.next = mode
+}
+
+
+/// A simple read needs no snapshot of the base if both operands are
+/// already registers. Assignment targets in general still need place().
+priv fn direct_place(mut b: Builder, u: Unit, id: u32) -> Place {
+    let n = u.tree.nodes[id]
+    if n.flags & js.ast.F_OPTIONAL == 0 && (n.op is .Member | .Index) {
+        let obj = local_read(b, u, u.tree.nodes[n.a])
+        if obj != NIL {
+            if n.op is .Member {
+                return member_place(mut b, u, n, obj)
+            }
+            let k = local_read(b, u, u.tree.nodes[n.b])
+            if k != NIL { return Place { op: INDEX, base: obj, key: k } }
+        }
+    }
+    place(mut b, u, id)
+}
+
+/// Can evaluation change an uncaptured local? Use a small fixed budget
+/// even for left-associated binary chains. Getters can only see heap names.
+priv fn preserves_locals(u: Unit, id: u32, budget: u32) -> bool {
+    if simple_rhs(u, id) { return true }
+    if budget == 0 { return false }
+    let n = u.tree.nodes[id]
+    if n.op is .Member { return preserves_locals(u, n.a, budget - 1) }
+    // A callee can only see captured names. Evaluating its reference
+    // and arguments can still reassign a register (and eval is special).
+    if n.op is .Call | .New {
+        if n.flags & js.ast.F_EVAL != 0 || !preserves_locals(u, n.a, budget - 1) { return false }
+        for arg in u.tree.list(n.b) {
+            if !preserves_locals(u, arg, budget - 1) { return false }
+        }
+        return true
+    }
+    if n.op is .Binary | .Index {
+        return preserves_locals(u, n.a, budget - 1) && preserves_locals(u, n.b, budget - 1)
+    }
+    false
+}
+
+priv fn mutable_local(b: Builder, u: Unit, arg: js.ast.Node) -> u32 {
+    let r = local_read(b, u, arg)
+    if r != NIL && (u.tree.bindings[u.tree.refs[arg.b].binding].kind is .Let | .Var | .Param | .CatchParam) { return r }
+    NIL
+}
+
+/// Expression statements in a function need not set script completion.
+/// No early clobber: BIN writes only after both inputs and coercions.
+priv fn discarded(mut b: Builder, u: Unit, id: u32) -> bool {
+    let n = u.tree.nodes[id]
+    if n.op is .AssignOp | .Update {
+        let r = mutable_local(b, u, u.tree.nodes[n.a])
+        if r == NIL { return false }
+        if n.op is .Update {
+            b.emit(STEP_LOCAL, r, 0, if n.flags & js.ast.F_DEC == 0 { 0 } else { 1 })
+            return true
+        }
+        if !preserves_locals(u, n.b, 5) { return false }
+        let rhs = binary_rhs(mut b, u, n.b)
+        b.emit_raw(BIN + (n.flags.to_u32() & 31), r, r, rhs)
+        return true
+    }
+    if n.op is .Assign && (u.tree.nodes[n.a].op is .Member | .Index) && preserves_locals(u, n.b, 5) {
+        let p = direct_place(mut b, u, n.a)
+        let src = local_read(b, u, u.tree.nodes[n.b])
+        if src == NIL {
+            src = b.reg()
+            expr(mut b, u, n.b, src)
+        }
+        write_place(mut b, u, p, src, false)
+        return true
+    }
+    false
+}
+
+priv const LOOP_LT: u32 = 117
+/// Keep the entry test (zero iterations), then fuse ++ with < or -- with >
+/// on the backedge. Return true only if this replaces the whole latch.
+/// The guarded form for a captured bound still needs the ordinary latch.
+priv fn counted_loop(mut b: Builder, u: Unit, step: u32, start: u32, end: u32) -> bool {
+    let i = start - b.origin
+    if end == NIL || (end != i + 2 && end != i + 3) { return false }
+    let n = u.tree.nodes[step]
+    if !(n.op is .Update) { return false }
+    let dec = n.flags & js.ast.F_DEC != 0
+    let relation = if dec { 18 } else { 16 }
+    if b.code[end - 2] != (JFCMP | (relation << 24) | 128) { return false }
+    let r = mutable_local(b, u, u.tree.nodes[n.a])
+    if r == NIL || r != b.code[end - 1] { return false }
+    let rhs = b.code[end + 1]
+    if end == i + 3 {
+        // SCOPED tmp, levels, slot; JFCMP i, exit, tmp. Keep the
+        // ordinary step and jump immediately after the guarded path.
+        let read = b.code[i]
+        if !dec && read & 255 == SCOPED && rhs < 128 && rhs != r && rhs == ((read >> 8) & 255) {
+            b.emit(LOOP_ENV, r, start, read)
+        }
+        return false
+    }
+    b.emit(if dec { LOOP_GT } else { LOOP_LT }, r, start + 4, rhs)
+    true
+}
+
+// Only binding and body are protected by AsyncIteratorClose. A normal
+// continue pops the handler; break falls into it. If close also throws,
+// preserve a pending throw but replace other completions.
+priv fn for_await(mut b: Builder, u: Unit, n: js.ast.Node, label: u32) {
+    enter_scope(mut b, u, n.c)
+    let head = u.tree.nodes[n.a]
+    let value = b.reg()
+    let it = b.reg()
+    let done = b.reg()
+    let r = b.reg()
+    for _ in 0u32..4 { let _ = b.reg() }
+    expr(mut b, u, head.b, value)
+    let async = n.flags & js.ast.F_AWAIT != 0
+    b.emit(if async { ASYNC_ITER } else { ITER }, it, value, 0)
+    b.load(0, UNDEFINED)
+    let start = b.here()
+    let end = if async {
+        b.emit(ASYNC_NEXT, value, it, 0)
+        await_value(mut b, value)
+        b.emit(UNWRAP_ITER, value, done, 2)
+        b.jump(JT, done)
+    } else {
+        b.emit(NEXT, value, it, 0)
+        b.jump(JEMPTY, value)
+    }
+    let close = b.jump(FINALLY, r)
+    b.tries += 1
+    if n.c != NIL && u.tree.scopes[n.c].heap { b.emit(REENV, 1, 0, 0) }
+    let target = head.a
+    let lhs = u.tree.nodes[target]
+    if lhs.op is .VarDecl { target = u.tree.nodes[u.tree.list(lhs.a)[0]].a }
+    push_target(mut b, label, true)
+    let cleanup = ResourceScope {}
+    if lhs.op is .VarDecl && lhs.flags >= 3 {
+        cleanup = begin_resources(mut b)
+        b.emit(ACQUIRE, b.resource, value, lhs.flags.to_u32())
+    }
+    pattern(mut b, u, target, value, lhs.op is .VarDecl)
+    stmt(mut b, u, n.b)
+    end_resources(mut b, cleanup)
+    patch_jumps(mut b, true)
+    b.emit(END_TRY, 0, 0, 0)
+    b.emit(JMP, 0, start, 0)
+    finish_target(mut b)
+    b.tries -= 1
+    b.emit(END_TRY, 0, 0, 0)
+    b.emit(MOV, r, 0, 0)
+    b.load(r + 1, UNDEFINED)
+    b.patch(close)
+    let failed = b.jump(TRY, value)
+    if async {
+        b.emit(ASYNC_CLOSE, value, it, 0)
+        let absent = b.jump(JEMPTY, value)
+        await_value(mut b, value)
+        b.emit(CHECK_RESULT, value, 0, 0)
+        b.patch(absent)
+    } else { b.emit(CLOSE_ITER, it, 0, 0) }
+    b.emit(END_TRY, 0, 0, 0)
+    let resume = b.jump(JMP, 0)
+    b.patch(failed)
+    b.load(done, FALSE)
+    b.emit(BIN + 14, done, done, r + 1)
+    let preserve = b.jump(JT, done)
+    b.emit(RAISE, value, 0, 0)
+    b.patch(preserve)
+    b.patch(resume)
+    b.emit(RESUME, r, 0, 0)
+    b.patch(end)
+    leave_scope(mut b, u, n.c)
+}
+
+@derive(Copy)
+priv struct ResourceScope { at: u32 = NIL, outer: u32 = NIL }
+
+priv fn begin_resources(mut b: Builder) -> ResourceScope {
+    let outer = b.resource
+    let head = b.reg()
+    b.resource = head
+    b.load(head, UNDEFINED)
+    let flag = b.reg()
+    b.load(flag, FALSE)
+    let r = b.reg()
+    for _ in 0u32..4 { let _ = b.reg() }
+    b.tries += 1
+    ResourceScope { at: b.jump(FINALLY, r), outer }
+}
+
+priv fn end_resources(mut b: Builder, cleanup: ResourceScope) {
+    if cleanup.at == NIL { return }
+    let head = b.resource
+    let r = head + 2
+    b.tries -= 1
+    b.emit(END_TRY, 0, 0, 0)
+    b.emit(MOV, r, 0, 0)
+    b.load(r + 1, UNDEFINED)
+    b.patch(cleanup.at)
+    let value = b.reg()
+    let start = b.here()
+    let failed = b.jump(TRY, value)
+    b.emit(DISPOSE_NEXT, value, head, 0)
+    let done = b.jump(JEMPTY, value)
+    await_value(mut b, value)
+    b.emit(END_TRY, 0, 0, 0)
+    b.emit(JMP, 0, start, 0)
+    b.patch(failed)
+    b.emit(SUPPRESS, r, value, 0)
+    b.emit(JMP, 0, start, 0)
+    b.patch(done)
+    b.emit(END_TRY, 0, 0, 0)
+    b.emit(RESUME, r, 0, 0)
+    b.resource = cleanup.outer
+    b.next = head
+}

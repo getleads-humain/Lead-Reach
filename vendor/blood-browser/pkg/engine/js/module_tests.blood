@@ -1,0 +1,195 @@
+namespace js
+
+priv fn fixture_module(_h: web.Host, from: str, name: str) -> Option<str> {
+    if name == "pkg" { return .Some("https://example.org/a.js") }
+    let .Ok(url) = try std.url.resolve(from, name) else { return .None }
+    .Some(url.text.clone())
+}
+
+priv fn fixture_load(mut _h: web.Host, url: str, json: bool) -> Option<str> {
+    if json && url == "https://example.org/data.json" { return .Some("{\"x\":3}") }
+    if url == "https://example.org/a.js" { return .Some("export let n=1; export function inc(){n++} export default import.meta.url") }
+    if url == "https://example.org/tla.js" { return .Some("export const x = await Promise.resolve(37)") }
+    if url == "https://example.org/error.js" { return .Some("throw await 42") }
+    if url == "https://example.org/b.js" { return .Some("import {twice} from './root.js'; export const num=twice(21); export * from './a.js'") }
+    .None
+}
+
+priv fn verify_module(src: str, expected: str) fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.module_loader = .Some(ModuleLoader { load: fixture_load, resolve: .Some(fixture_module) })
+    rt.set_deadline(std.perf.now_ns() + 2000000000)
+    let actual = try {
+        let p = rt.run_module(src, "https://example.org/root.js")?
+        rt.collect()
+        rt.run_jobs()?
+        if rt.hidden(p, 0).bits == 2 { fail Throw { v: rt.hidden(p, 1) } }
+        if rt.hidden(p, 0).bits == 0 { fail rt.type_error("pending") }
+        let v = rt.eval_script("out", "after.js")?
+        rt.to_text(v)?
+    } catch { Throw { v } => rt.format_uncaught(v) }
+    assert actual == expected
+}
+
+test "module cycles, live imports, re-exports, meta and namespace" {
+    verify_module("import {num,n} from './b.js'; import url,* as a from 'pkg'; export function twice(x){return 2*x} a.inc();globalThis.out=[num,n,a.n,url,Object.keys(a).join(':'),this===undefined].join(',')", "42,2,2,https://example.org/a.js,default:inc:n,true")?
+    verify_module("import * as a from 'pkg'; try{a.n=5}catch(e){globalThis.out=e.name+':'+a.n}", "TypeError:1")?
+    verify_module("import data from './data.json' with {type:'json'}; globalThis.out=data.x", "3")?
+}
+
+test "module async dependencies and dynamic imports" {
+    verify_module("import {x} from './tla.js';globalThis.out=await x+5", "42")?
+    verify_module("import * as a from 'pkg'; let b=await import('./a.js');globalThis.out=a===b", "true")?
+    verify_module("let a=await import('./data.json',{with:{type:'json'}});globalThis.out=a.default.x", "3")?
+    verify_module("try{await import('./error.js')}catch(e){globalThis.out=e}", "42")?
+    // The words that bundlers look for before they load a page again.
+    verify_module("try{await import('./gone.js')}catch(e){globalThis.out=e.name+e.message.startsWith('Failed to fetch dynamically imported module: ')}", "TypeErrortrue")?
+}
+
+test "default export names and import from eval" {
+    verify_module("export default (async function(){});import f from './root.js';globalThis.out=f.name", "default")?
+    verify_module("export default class {static x=this.name};import C from './root.js';globalThis.out=C.x", "default")?
+    verify_module("globalThis.out=(await eval(\"import('./a.js')\")).n", "1")?
+    verify_module("globalThis.out=(await new Function('u','return import(u)')('./a.js')).n", "1")?
+}
+
+priv fn fixture_request(mut _h: web.Host, _url: str, _json: bool) -> u32 { 4 }
+
+test "delayed host imports root promises through collection" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.module_loader = .Some(ModuleLoader { load: fixture_load, request: .Some(fixture_request) })
+    let _ = rt.eval_script("let out=0; for(let i=0;i<2;i++)import('./a.js').then(a=>out+=a.n)", "https://example.org/root.js")?
+    rt.run_jobs()?
+    rt.collect()
+    assert rt.eval_script("out", "after.js")? == Value.int(0)
+    rt.finish_imports(4, "https://example.org/a.js", true)
+    rt.run_jobs()?
+    assert rt.eval_script("out", "after.js")? == Value.int(2)
+}
+
+test "failed graphs cannot run on retry or poison independent imports" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let url = "https://example.org/root.js"
+    rt.add_module_source("https://example.org/dep.js", "export const x=import.meta.resolve('./ok.js')")
+    rt.add_module_source("https://example.org/bad.js", "import {missing} from './dep.js'")
+    let src = "import './bad.js'; globalThis.ran=true"
+    assert (try rt.run_module(src, url)).is_err()
+    assert (try rt.run_module(src, url)).is_err()
+    let _ = rt.run_module("import {x} from './dep.js';globalThis.path=x", "https://example.org/other.js")?
+    assert rt.to_text(rt.eval_script("typeof ran+':'+path", "check")?)? == "undefined:https://example.org/ok.js"
+}
+
+test "linking visits shared imports once in depth-first postorder" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.run_module("", "https://example.org/done.js")?
+    // Each importer also needs all the dependencies of its first import.
+    for i in 0..32 {
+        let src = ""
+        for j in (i + 1)..32 { src.push("import './m${j}.js';") }
+        src.push("import './done.js'; import './m0.js';")
+        rt.add_module_source("https://example.org/m${i}.js", move src)
+    }
+    let root = fetch_graph(mut rt, "https://example.org/m0.js", false, .None, false)?
+    let order = link_order(rt, root)?
+    assert order.len() == 32
+    for i in 0..32 {
+        let unit = rt.modules.entries[order[i]].unit
+        assert rt.units[unit].name == "https://example.org/m${31 - i}.js"
+    }
+}
+
+test "a chain of thousands of imports runs from its end, in a cycle, after an await and deferred" {
+    // The last module imports the first again, waits for a promise, or is only wanted later.
+    for (first, last) in [("import './m0.js'", "import './m0.js'; globalThis.ran = []"), ("import './m0.js'", "globalThis.ran = []; await null"),
+        ("import defer * as d from './m0.js'; globalThis.early = typeof ran; d.x", "globalThis.ran = []")] {
+        let rt = Runtime.new()?
+        defer rt.close()
+        for i in 0..3000 { rt.add_module_source("https://example.org/m${i}.js", "import './m${i + 1}.js'; ran.push(${i})") }
+        rt.add_module_source("https://example.org/m3000.js", "${last}")
+        let p = rt.run_module("${first}; globalThis.out = [ran.length, ran[0], ran[2999], globalThis.early].join()", "https://example.org/root.js")?
+        rt.run_jobs()?
+        assert rt.hidden(p, 0).bits == 1
+        let early = if first.contains("defer") { "undefined" } else { "" }
+        assert rt.to_text(rt.eval_script("out", "check")?)? == "3000,2999,0,${early}"
+    }
+}
+
+test "a graph with too many modules is an error" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let src = ""
+    for i in 0..MAX_MODULES {
+        src.push("import './m${i}.js';")
+        rt.add_module_source("https://example.org/m${i}.js", "")
+    }
+    let .Err(e) = try rt.run_module(src, "https://example.org/root.js") else { assert false; return }
+    assert rt.format_uncaught(e.v).contains("Module graph limit")
+}
+
+test "deferred namespaces run once, on non-symbol access, even through re-export" {
+    verify_module("import defer * as d from './a.js'; import * as a from './a.js';globalThis.out=[d!==a,d===await import.defer('./a.js'),d.n,Object.prototype.toString.call(d)].join(',')", "true,true,1,[object Deferred Module]")?
+    verify_module("import defer * as d from './error.js';globalThis.out='not reached'", "42")?
+    verify_module("import txt from './a.js' with {type:'text'};globalThis.out=txt.startsWith('export')", "true")?
+    verify_module("try{await import.source('./a.js')}catch(e){globalThis.out=e.name}", "SyntaxError")?
+}
+
+test "module source is reusable but module environments belong to a realm" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let source = "globalThis.visits = (globalThis.visits || 0) + 1; export const marker = {};"
+    let url = "https://example.test/a.js"
+    let _ = rt.run_module(source, url)?
+    rt.run_jobs()?
+    assert rt.get_str(rt.global(), "visits")? == Value.int(1)
+    let other = rt.new_realm()?
+    rt.realm = other
+    let _ = rt.run_module(source, url)?
+    rt.run_jobs()?
+    assert rt.get_str(rt.global(), "visits")? == Value.int(1)
+}
+
+test "a debugger sourceURL cannot relocate static or dynamic imports" {
+    verify_module("import {n} from './a.js';globalThis.out=n\n//# sourceURL=/local/path.js","1")?
+    verify_module("globalThis.out=(await import('./a.js')).n\n//# sourceURL=https://other.test/x.js","1")?
+}
+
+test "module evaluation preserves heap limit termination errors" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.collect()
+    rt.set_heap_limit(rt.live_bytes + 8_000_000)
+    rt.set_deadline(std.perf.now_ns() + 5_000_000_000)
+    let src = "const keep = []; for (let i = 0; i < 128; i++) keep.push(new Array(16384).fill(i))"
+    let .Err(e) = try rt.run_module(src, "https://example.org/oom.js") else { assert false; return }
+    let text = rt.format_uncaught(e.v)
+    assert rt.terminated
+    assert text.contains("JavaScript heap limit exceeded")
+    assert !text.contains("Script execution timed out")
+}
+
+test "dependency module heap limit errors are not masked as timeouts" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.collect()
+    rt.set_heap_limit(rt.live_bytes + 8_000_000)
+    rt.set_deadline(std.perf.now_ns() + 5_000_000_000)
+    rt.add_module_source("https://example.org/oom-dep.js", "const keep = []; for (let i = 0; i < 128; i++) keep.push(new Array(16384).fill(i))")
+    let .Err(e) = try rt.run_module("import './oom-dep.js'", "https://example.org/entry.js") else { assert false; return }
+    let text = rt.format_uncaught(e.v)
+    assert rt.terminated
+    assert text.contains("JavaScript heap limit exceeded")
+    assert !text.contains("Script execution timed out")
+}
+
+test "normal thrown errors in modules still return rejected promises" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let p = rt.run_module("throw new Error('boom')", "https://example.org/throw.js")?
+    assert !rt.terminated
+    assert rt.hidden(p, 0).bits == 2
+    assert rt.format_uncaught(rt.hidden(p, 1)).contains("boom")
+}

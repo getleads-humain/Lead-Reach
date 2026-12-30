@@ -1,0 +1,154 @@
+/// Screenshots and PDF.
+namespace app
+
+priv fn capture(mut c: Cdp, mut p: web.Page, v: std.json.Value) -> str needs { std.tasks.Tasks } fails { CdpError } {
+    capture_background(mut p, v, c.transparent)?
+}
+
+priv fn capture_background(mut p: web.Page, v: std.json.Value, alpha: bool) -> str needs { std.tasks.Tasks } fails { CdpError } {
+    let clip: Option<base.Rect> = .None
+    let scale: f64 = 1.0
+    if j_has(v, "clip") {
+        let k = j_at(v, "clip")
+        scale = j_num(k, "scale", 1.0)
+        clip = .Some(base.Rect { x: j_num(k, "x", 0.0).to_f32(), y: j_num(k, "y", 0.0).to_f32(), w: j_num(k, "width", 0.0).to_f32(), h: j_num(k, "height", 0.0).to_f32() })
+    } else if j_bool(v, "captureBeyondViewport", false) {
+        p.host.ensure_layout()
+        let page = p.host.view.tree.page
+        clip = .Some(base.Rect { x: 0.0, y: 0.0, w: std.f32.max(page.w, p.host.view.size.w), h: std.f32.max(page.h, p.host.view.size.h) })
+    } else {
+        // Without a clip a client means what the viewport shows now.
+        p.host.ensure_layout()
+        let (shown, zoom) = p.host.shown_size()
+        scale = zoom.to_f64()
+        clip = .Some(base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: shown.w, h: shown.h })
+    }
+    let format = j_str(v, "format")
+    if !(format is "" | "png" | "jpeg" | "webp") { fail cdp_params("Invalid image format: $format") }
+    let quality = j_num(v, "quality", 80.0)
+    let was = p.host.o.scale
+    // A phone's page zoomed out is the page as laid out and painted, made smaller: its hairlines get thinner.
+    let small = p.host.view.phone.is_some() && scale > 0.0 && scale < 1.0 && (scale - p.host.shown_size().1.to_f64()).abs() < 0.001
+    if scale != 1.0 && scale > 0.0 && !small { p.host.o.scale = was * scale.to_f32() }
+    let transparent = alpha && format != "jpeg"
+    let shot = try {
+        let area = p.screenshot_clip(web.ShotOptions { clip, transparent })?
+        if !small && format != "jpeg" && move tall_shot(mut p, area, transparent) is .Some(tall) {
+            p.host.o.scale = was
+            return "{\"data\":\"${std.enc.base64_str(tall.png, .Standard)}\"}"
+        }
+        screenshot(mut p, area, transparent)?
+    }
+    p.host.o.scale = was
+    match move shot {
+        .Ok(m) => {
+            if small {
+                let w = std.num.max((m.w.to_f64() * scale).round().to_u32(), 1)
+                let h = std.num.max((m.h.to_f64() * scale).round().to_u32(), 1)
+                return finish_shot(alpha, format, v, quality, smaller(m, w, h))?
+            }
+            finish_shot(alpha, format, v, quality, move m)?
+        }
+        .Err(e) => fail cdp_fail("Unable to capture screenshot: ${e.message}")
+    }
+}
+
+priv fn finish_shot(transparent: bool, format: str, v: std.json.Value, quality: f64, move m: raster.Bitmap) -> str needs { std.tasks.Tasks } fails { CdpError } {
+    if !(format is "jpeg" | "webp") && m.px.len() <= 67108864 {
+        let bytes = delivery_png(move m,transparent) catch { _ => fail cdp_fail("Unable to capture screenshot") }
+        return "{\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"}"
+    }
+    let raster.Bitmap { w, h, px } = move m
+    if transparent { web.unpremultiply(mut px) }
+    if format == "webp" && j_has(v, "quality") { coarsen(mut px, quality) }
+    let img = image.Image { w, h, pixels: move px }
+    let bytes = try { if format == "jpeg" { image.jpeg_encode(img, std.f64.clamp(quality, 1.0, 100.0).to_u32())? } else if format == "webp" { image.webp_encode(img)? } else { image.png_encode(img)? } } catch { _ => fail cdp_fail("Unable to capture screenshot") }
+    "{\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"}"
+}
+
+/// A picture made smaller: each pixel is the mean of the area it covers.
+priv fn smaller(m: raster.Bitmap, w: u32, h: u32) -> raster.Bitmap {
+    let out: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
+    let sx = m.w.to_f32() / w.to_f32()
+    let sy = m.h.to_f32() / h.to_f32()
+    for y in 0..h {
+        let y0 = y.to_f32() * sy
+        let y1 = std.f32.min(y0 + sy, m.h.to_f32())
+        for x in 0..w {
+            let x0 = x.to_f32() * sx
+            let x1 = std.f32.min(x0 + sx, m.w.to_f32())
+            let sum: [f32; 4] = [0.0; 4]
+            let area: f32 = 0.0
+            let j = y0.to_u32()
+            while j < m.h && j.to_f32() < y1 {
+                let high = std.f32.min(y1, j.to_f32() + 1.0) - std.f32.max(y0, j.to_f32())
+                let i = x0.to_u32()
+                while i < m.w && i.to_f32() < x1 {
+                    let part = high * (std.f32.min(x1, i.to_f32() + 1.0) - std.f32.max(x0, i.to_f32()))
+                    let at = (j.to_u64() * m.w.to_u64() + i.to_u64()) * 4
+                    for k in 0..4 { sum[k] += part * m.px[at + k].to_f32() }
+                    area += part
+                    i += 1
+                }
+                j += 1
+            }
+            let to = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            for k in 0..4 { out[to + k] = std.f32.clamp(sum[k] / std.f32.max(area, 0.000001) + 0.5, 0.0, 255.0).to_u8() }
+        }
+    }
+    raster.Bitmap { w, h, px: move out }
+}
+
+/// The WebP encoder keeps every pixel. A `quality` below 100 leaves out the finest shades first, which
+/// makes files smaller, though not as small as the format's lossy half would.
+priv fn coarsen(mut px: Vec<u8>, quality: f64) {
+    let bits = ((100.0 - std.f64.clamp(quality, 0.0, 100.0)) / 20.0).ceil().to_u32()
+    if bits == 0 { return }
+    let mask = (0xffu32 >> bits) << bits
+    for i in 0..px.len() {
+        if i % 4 == 3 { continue }
+        let x = px[i].to_u32()
+        // White stays white and black stays black.
+        px[i] = ((x & mask) | ((x & mask) >> (8 - bits))).to_u8()
+    }
+}
+
+/// Paper sides and margins come in inches.
+priv fn inches(v: std.json.Value, key: str, fallback: f64) -> str fails { CdpError } {
+    let x = j_num(v, key, fallback)
+    if !(x >= 0.0 && x <= 1000.0) { fail cdp_params("invalid print parameters: $key") }
+    "${num(x)}in"
+}
+
+priv fn print_pdf(mut c: Cdp, mut p: web.Page, v: std.json.Value, outline: bool = true) -> str fails { CdpError } {
+    let w = inches(v, "paperWidth", 8.5)?
+    let h = inches(v, "paperHeight", 11.0)?
+    let margin = "${inches(v, "marginTop", 0.4)?} ${inches(v, "marginRight", 0.4)?} ${inches(v, "marginBottom", 0.4)?} ${inches(v, "marginLeft", 0.4)?}"
+    let job = Job {
+        native_depth: NATIVE_DEPTH
+        what: .Pdf, paper: "$w $h", margin, landscape: j_bool(v, "landscape", false), scale: j_num(v, "scale", 1.0)
+        tagged_pdf: j_bool(v, "generateTaggedPDF", false)
+        page_ranges: j_str(v, "pageRanges"), header_footer: j_bool(v, "displayHeaderFooter", false), print_background: j_bool(v, "printBackground", false)
+    }
+    let print = p.host.o.print
+    let size = p.host.view.size
+    p.host.o.print = true
+    media_changed(mut c, mut p)
+    let until = std.perf.now_ns() + 5_000_000_000
+    if p.host.start_late_loads() { p.wait(.Load, left(until)) catch { web.LoadError { message, .. } => p.host.note(message) } }
+    let out = print_page(mut p, job, until, outline)
+    // Back to the screen: another viewport, other styles.
+    p.host.enter(p.top)
+    p.host.o.print = print
+    p.host.view.size = size
+    p.host.view.styled = false
+    media_changed(mut c, mut p)
+    if !out.ok() { fail cdp_fail("Printing failed: ${out.message}") }
+    if j_str(v, "transferMode") == "ReturnAsStream" {
+        c.next_stream += 1
+        let name = "${c.next_stream}"
+        c.streams.insert(name.clone(), std.mem.take(mut out.body))
+        return "{\"data\":\"\",\"stream\":\"$name\"}"
+    }
+    "{\"data\":\"${std.enc.base64_str(out.body, .Standard)}\"}"
+}

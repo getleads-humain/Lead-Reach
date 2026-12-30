@@ -1,0 +1,52 @@
+namespace css
+
+priv fn kinds(s: str) -> str {
+    let src = tokenize(s)
+    let out: str = ""
+    for t in src.toks { out.push("${t.kind} ".replace("TK.", "")) }
+    out
+}
+
+test "tokens of a rule" {
+    assert kinds("a.b{c:1px 50%}") == "Ident Delim Ident LBrace Ident Colon Dim Ws Pct RBrace Eof "
+    assert kinds("@media #a #1 <!-- --> url( x ) url('a')") == "At Ws HashId Ws Hash Ws Cdo Ws Cdc Ws Url Ws Func Str RPar Eof "
+    assert kinds("url(a b) 'a\nb") == "BadUrl Ws BadStr Ws Ident Eof "
+}
+
+test "numbers, units and escapes" {
+    let s = tokenize("+1.5e2 -.5em 3E-1 1e3px --x \\31 a 'a\\26 b\\\nc' 1x")
+    assert s.toks[0].num == 150.0 && s.toks[2].num == -0.5 && s.toks[2].unit is .Em && s.toks[4].num == 0.3
+    assert s.toks[6].num == 1000.0 && s.toks[6].unit is .Px
+    assert s.toks[8].kind is .Ident && tok_text(s, 8) == "--x"
+    assert tok_text(s, 10) == "1a" && tok_text(s, 12) == "a&bc" && s.toks[14].unit is .X
+}
+
+test "names are found in any case" {
+    assert KW_NAMES[kw_find("AuTo")] == "auto" && kw_find("nonsense-word") == 0
+    assert PROP_NAMES[prop_find("Word-Wrap")] == "overflow-wrap" && prop_find("x-y") == 0
+    assert unit_name(.Dvmax) == "dvmax" && unit_name(.Q) == "q"
+}
+
+test "blocks are skipped with their nesting" {
+    let s = tokenize("f(a [ ) ] b) c")
+    assert tok_text(s, skip_one(s, 0, 12) + 1) == "c"
+}
+
+test "inline and deep block stacks agree at the word boundary" {
+    for n in 29..36 {
+        let text = ""
+        for _ in 0..n { text.push("[") }
+        text.push("f(a } b)")
+        for _ in 0..n { text.push("]") }
+        text.push("end")
+        let s = tokenize(text)
+        assert tok_text(s,skip_one(s,0,end_of(s))) == "end"
+    }
+}
+
+test "unexpanded selectors reuse sheet tokens across media and nested selectors" {
+    let sh = parse_sheet("/*lead*/ .x:hover, [title='x'] /**/ { width:5px; @media screen {color:red} & > i {height:3px} }","")
+    assert sh.rules.len() == 3
+    assert sh.rules[0].selectors.items.len() == 2 && sh.rules[1].selectors.items.len() == 2
+    assert sh.rules[2].selector_text.starts_with(":is(")
+}

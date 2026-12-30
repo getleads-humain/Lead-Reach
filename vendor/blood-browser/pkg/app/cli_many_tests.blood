@@ -1,0 +1,16 @@
+namespace app
+
+test "finished pages are printed in order before giving up on new workers" {
+    provide { std.sys.Host, std.sys.ProcSys, Sys } {
+        let p = Pool.new(PoolConfig { size: 2 })
+        p.stats.spawn_failed = 3
+        // Page 2 was answered while page 1 was still loading, and then page 1's worker died.
+        p.finished.push(Finished { ticket: 2, end: .TimedOut, pid: 0 })
+        p.finished.push(Finished { ticket: 1, end: .Crashed("it exited"), pid: 0 })
+        assert batch_step(mut p, 0) is .Print(f) && f.ticket == 1
+        assert batch_step(mut p, 1) is .Print(f) && f.ticket == 2
+        assert batch_step(mut p, 2) is .GiveUp
+        p.workers[0].state = .Starting
+        assert batch_step(mut p, 2) is .Wait
+    }
+}

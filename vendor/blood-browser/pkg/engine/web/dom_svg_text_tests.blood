@@ -1,0 +1,8 @@
+namespace web
+
+test "innerText skips bare SVG data but keeps SVG text runs and foreign content" {
+    let source = "<main>left<svg><symbol>data</symbol>raw<desc>other</desc><tspan>outside</tspan><text>one<tspan>two</tspan><a>three</a></text><text><textPath>four</textPath></text><foreignObject>five</foreignObject></svg>right</main>"
+    verify_page(source, "doc.body.innerText.replace(/\\n/g,'|')", "left|onetwothree|four|five|right")?
+    verify_page(source, "doc.querySelector('symbol').textContent", "data")?
+    verify_page("<main>X<svg><symbol>unpainted</symbol><g>hidden</g></svg>Y</main>", "doc.body.innerText", "XY")?
+}

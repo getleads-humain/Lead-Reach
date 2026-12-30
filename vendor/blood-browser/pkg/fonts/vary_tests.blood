@@ -1,0 +1,30 @@
+namespace fonts
+
+test "avar remaps CSS weights; gvar interpolates sparse contours, component positions and advances" {
+    let db = fix_db(FIX_VARIABLE)
+    let id = db.select(Query { families: ["Fix Variable"], weight: 600 }, 'A')
+    let p = db.outline(id, 2)
+    assert near(p.pts[3], 0.675, 0.0)
+    assert near(db.outline(id, 6).pts[4], 0.2375, 0.7)
+    assert db.shape("A", id, ShapeOptions { size: 1000.0 }).width == 660.0
+    let heavy = db.instance(id, [("wght", 900.0)])
+    assert db.shape("A", heavy, ShapeOptions { size: 1000.0 }).width == 680.0
+}
+
+test "HVAR replaces phantom deltas and MVAR adjusts x height" {
+    let db = fix_db(FIX_V_METRICS)
+    let id = db.select(Query { families: ["Fix Variable"], weight: 600 }, 'A')
+    assert db.shape("A", id, ShapeOptions { size: 1000.0 }).width == 690.0
+    assert db.metrics(id, 1000.0).x_height == 530.0
+}
+
+test "optical sizing varies with CSS size unless disabled or overridden" {
+    let db = fix_db(FIX_VARIABLE)
+    // Reuse the fixture's single interpolated axis as a 10..50 optical axis.
+    db.entries[0].info.axes[0] = Axis { tag: tag4("opsz"), min: 10.0, default: 10.0, max: 50.0 }
+    let id = db.select(Query { families: ["Fix Variable"] }, 'A')
+    let mid = db.css_instance(id, 30.0, [])
+    assert db.css_instance(id, 0.0, []) == id && db.css_instance(id, 8.0, []) == id
+    assert mid != id && db.css_instance(id, 42.0, [("opsz", 30.0)]) == mid
+    assert db.shape("A", mid, ShapeOptions { size: 1000.0 }).width == 660.0
+}

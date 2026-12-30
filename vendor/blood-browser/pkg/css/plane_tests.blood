@@ -1,0 +1,31 @@
+namespace css
+
+test "axis rotations project onto the plane around the transform origin" {
+    let d = dom.Document.new()
+    let n = d.create_element("div")
+    d.append(d.root,n)
+    d.set_attr(n,base.atom.STYLE,"transform:rotateX(60deg) rotateY(.25turn) rotate3d(1,1,0,180deg)")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    let ops = st.pool[st.of_node[n.ix]].transform
+    assert ops.len() == 3
+    let x = transform_matrix(st,[ops[0]],1.0,1.0)
+    assert x.d > 0.499 && x.d < 0.501 && x.a == 1.0
+    let y = transform_matrix(st,[ops[1]],1.0,1.0)
+    assert y.a == 0.0 && y.d == 1.0
+    let diag = transform_matrix(st,[ops[2]],1.0,1.0)
+    assert diag.b > 0.999 && diag.c > 0.999
+}
+
+test "perspective divides after composition and opposite rotations cancel" {
+    let d = dom.Document.new()
+    let n = d.create_element("div")
+    d.append(d.root,n)
+    d.set_attr(n,base.atom.STYLE,"transform:perspective(200px) rotateY(90deg) rotateY(-90deg) translateZ(100px)")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    let ops = st.pool[st.of_node[n.ix]].transform
+    assert ops.len() == 4 && spatial(ops)
+    let m = spatial_matrix(st,ops,10.0,10.0)
+    assert m[15] == 0.5 && flat_matrix(m).a == 2.0
+}

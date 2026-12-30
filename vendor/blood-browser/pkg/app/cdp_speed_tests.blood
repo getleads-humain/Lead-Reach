@@ -1,0 +1,106 @@
+namespace app
+
+test "several replies in one write keep their WebSocket and pipe boundaries" {
+    let p = new_peer(3, 10)
+    queue_message(mut p, "one")
+    queue_message(mut p, "two")
+    assert p.tx.view_of().eq(b"\x81\x03one\x81\x03two")
+    p.tx.clear()
+    p.pipe = true
+    queue_message(mut p, "one")
+    queue_message(mut p, "two")
+    assert p.tx.view_of().eq(b"one\0two\0")
+}
+
+test "the first response buffer and later chunks form a single retained body" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.net.reqs.insert(1, ReqRec {
+        id: "r", frame: 0, loader: "l", url: "https://example.test/", kind: "Image"
+        req: net.Request { url: "https://example.test/" }, body: std.bytes.Bytes.new(), streaming: true
+    })
+    c.sess.push(PageSess { ix: 1, sid: "", network: true })
+    body_came(mut c, 1, [1, 0, 3])
+    body_came(mut c, 1, [4, 5])
+    let r = c.net.reqs.get(1)?
+    assert r.body.view_of().eq(b"\x01\x00\x03\x04\x05") && c.net.kept == 5 && r.size == 5
+    let text = std.text.from_utf8_lossy(c.tx)
+    assert text.contains("\"dataLength\":3,") && text.contains("\"data\":\"AQAD\"")
+    assert text.contains("\"dataLength\":2,") && text.contains("\"data\":\"BAU=\"")
+}
+
+test "direct envelopes match ordinary JSON with and without a session" {
+    let rx = std.bytes.Bytes.new()
+    for sid in ["", "987ABC"] {
+        let data = "{\"value\":\"café\"}"
+        page_event_frame(mut rx, 23, sid, "Page.test", data)
+        page_result_frame(mut rx, 23, sid, -42, data)
+        for expected in [cdp_event(sid, "Page.test", data), cdp_result(-42, sid, data)] {
+            if take_frame(mut rx) is .Some(fr) {
+                assert fr.kind == FRAME_CDP && fr.session == 23
+                assert std.text.from_utf8_lossy(fr.body) == expected
+            } else { assert false }
+        }
+        assert rx.is_empty()
+    }
+}
+
+test "the front receives storage in the reply turn, before a client can dispose the page" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.sess.push(PageSess { ix: 1, sid: "" })
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("", "https://example.test/")
+    let _ = p.evaluate("localStorage.setItem('x','y')")?
+    settle_until(mut c, mut p, false)
+    c.answer(1, 2, .Ok("{}"))
+    let text = std.text.from_utf8_lossy(c.tx)
+    let change = storage_change_frame("https://example.test",.Some("x"),.None,.Some("y"),"https://example.test/")
+    assert text.find(change)? < text.find("\"id\":2")?
+}
+
+test "routed headers validate skipped data and select the same last keys as the page" {
+    let text = "{\"sessionId\":\"aa\",\"id\":12,\"params\":{\"sessionId\":0},\"method\":\"Page.enable\",\"i\\u0064\":-2,\"sessionId\":\"bb\"}"
+    let found = command_header(text)?
+    let h = found ?? CommandHeader {}
+    assert h.id == .Some(-2) && h.sid == "bb" && h.method == "Page.enable"
+    assert (command_header("$text {}") ?? .None).is_none()
+    assert (command_header(text.replace(":0}",":[,]}")) ?? .None).is_none()
+    assert (command_header(text.replace("-2","1.5")) ?? .None).is_none()
+    assert (command_header(text.replace("Page.enable","Target.closeTarget")) ?? .None).is_none()
+}
+
+test "only commands that turn something on let an earlier answer wait" {
+    assert brief_command(b"\x01\x01\0\0\0{\"id\":3,\"method\":\"Network.enable\",\"params\":{}}")
+    assert brief_command(b"\x01\x01\0\0\0{\"id\":3,\"method\":\"Page.setLifecycleEventsEnabled\",\"params\":{\"enabled\":true}}")
+    assert !brief_command(b"\x01\x01\0\0\0{\"id\":3,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"for(;;);\"}}")
+    assert !brief_command([]) && !brief_command(b"\xF1\x01\0\0\0.enable\"")
+}
+
+test "commands are cut from the wire whole, and what has only begun is left" {
+    let data = std.bytes.Bytes.new()
+    push_frame(mut data, FRAME_CDP, 7, "one")
+    push_frame(mut data, FRAME_CTL, 0, "two")
+    let whole = data.len()
+    push_frame(mut data, FRAME_CDP, 7, "three")
+    for cut in whole..data.len() {
+        let wire: Vec<Vec<u8>> = []
+        assert wire_commands(data.view_range(0, cut), mut wire) == .Some(whole) && wire.len() == 2
+        assert wire[0].view_of() == b"\x01\x07\0\0\0one"
+    }
+    // Nothing may follow the ticket that ends an assignment.
+    let ticket = turn_marker(9, FRAME_RETIRE)
+    let wire: Vec<Vec<u8>> = []
+    assert wire_commands(ticket, mut wire) == .Some(17) && wire.len() == 1
+    ticket.push_byte(0)
+    assert wire_commands(ticket, mut wire).is_none() && wire_commands([1, 0, 0, 0], mut wire).is_none()
+}

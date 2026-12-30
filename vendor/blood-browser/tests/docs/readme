@@ -1,0 +1,37 @@
+#!/bin/bash
+# Every command of README.md, word for word, on a clean Ubuntu 24.04 (a container with nothing but the tools the README
+# asks for: gh, docker, node, python3, claude, codex). It installs and clones what GitHub's main branch holds now,
+# so run it after a push. It needs Docker and a GitHub login (or GITHUB_TOKEN), which goes into the container's environment only.
+#   tests/docs/readme [README.md]
+# At the same time a second clean container builds the browser as the README says: 20 GB of memory, 5 to 20 minutes.
+# BUILD=no leaves that out, UNIT_TESTS=1 runs the unit tests on top, with nothing but the packages and fonts the README names.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+readme=$(realpath "${1:-README.md}")
+export GH_TOKEN=${GITHUB_TOKEN:-$(gh auth token)}
+unset GITHUB_TOKEN
+name="bb-readme-$$"
+before=$(docker ps -q)
+# The README's containers belong to the host's Docker, so a run that stops halfway has to take them along.
+log=$(mktemp)
+trap 'rm -f "$log"; docker rm -f "$name" "$name-build" $(docker ps -q --filter publish=9222 --filter publish=9223 | grep -vxF "${before:-none}") >/dev/null 2>&1 || :' EXIT
+docker build -q -t bb-readme-machine - <<'D' >/dev/null
+FROM docker:29-cli AS docker
+FROM node:24-slim AS node
+FROM ubuntu:24.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --no-install-recommends ca-certificates curl git gh python3 python3-venv sudo >/dev/null
+COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && npm install -g --silent @anthropic-ai/claude-code @openai/codex && useradd -m -s /bin/bash me && echo 'me ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/me
+D
+clean() { # NAME ARGUMENTS: a new container that runs a part of the test
+  docker run --rm --init --name "$1" "${@:2}" --user me -w /home/me -e HOME=/home/me -e GH_TOKEN -v "$readme":/README.md:ro -v "$PWD/tests/docs/readme.py":/readme.py:ro bb-readme-machine python3 -u /readme.py
+}
+build=
+if [[ ${BUILD:-} != no ]]; then clean "$name-build" -e PART=build -e UNIT_TESTS >"$log" 2>&1 & build=$!; fi
+# The host's Docker and network: `docker run -p 127.0.0.1:...` is then on this container's loopback, as for a person at one machine.
+clean "$name" -e PART=use --network host -v /var/run/docker.sock:/var/run/docker.sock --group-add "$(stat -c %g /var/run/docker.sock)"
+if [[ $build ]]; then r=0; wait "$build" || r=$?; cat "$log"; exit $r; fi
+echo 'not run: the build from source'

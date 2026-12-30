@@ -1,0 +1,123 @@
+namespace extract
+
+test "a paragraph with emphasis and whitespace" {
+    let d = dom.Document.new()
+    let p = d.create_element("p")
+    let root = d.root
+    d.append(root, p)
+    let hello = d.create_text(" Hello  ")
+    d.append(p, hello)
+    let em = d.create_element("em")
+    d.append(p, em)
+    let world = d.create_text(" world ")
+    d.append(em, world)
+    assert markdown(d, .None, Options {}) == "Hello *world*\n"
+}
+
+priv fn el(mut d: dom.Document, p: base.NodeId, name: str, s: str) -> base.NodeId {
+    let n = d.create_element(name)
+    d.append(p, n)
+    if !s.is_empty() {
+        let t = d.create_text(s)
+        d.append(n, t)
+    }
+    n
+}
+
+test "blank and data image placeholders do not hide a lazy URL" {
+    for t in [
+        (r#"<img alt=x src=" " data-src="pear.jpg">"#, "pear.jpg"),
+        (r#"<img alt=x src="  DaTa:image/png;base64,AA==" data-src="apple.jpg">"#, "apple.jpg"),
+        (r#"<img alt=x data-src="&#9;" data-original="plum.jpg">"#, "plum.jpg"),
+        (r#"<img alt=x src="da&#10;ta:,x" data-srcset="lime.jpg 2x">"#, "lime.jpg"),
+        (r#"<img alt=x srcset="small.jpg 1x, DATA:image/png;base64,AA== 2x">"#, "small.jpg"),
+        (r#"<picture><source srcset="large.jpg 2x"><img alt=x src=" "></picture>"#, "large.jpg"),
+        (r#"<img alt=x src="data-photo.jpg" data-src="other.jpg">"#, "data-photo.jpg"),
+    ] {
+        let d = html.parse(t.0, html.Options { charset: "utf-8" })
+        d.url = "https://example.org/fruit/"
+        assert markdown(d, .None, Options {}) == "![x](https://example.org/fruit/${t.1})\n"
+    }
+}
+
+test "main, text, unique links and math" {
+    let d = dom.Document.new()
+    d.url = "https://a.org/"
+    let root = d.root
+    let _ = el(mut d, root, "nav", "Menu")
+    let article = el(mut d, root, "article", "Hello ")
+    for _ in 0..2 {
+        let a = el(mut d, article, "a", "here ")
+        d.set_attr(a, base.atom.HREF, "home")
+    }
+    let _ = el(mut d, article, "aside", "Ads")
+    let o = Options { main_only: true }
+    assert text(d, .None, o) == "Hello here here"
+    let l = links(d, .None, o)
+    assert l.len() == 1 && l[0].url == "https://a.org/home" && l[0].internal && l[0].text == "here"
+    let m = el(mut d, article, "math", "")
+    let frac = el(mut d, m, "mfrac", "")
+    let _ = el(mut d, frac, "mi", "x")
+    let _ = el(mut d, frac, "mn", "2")
+    assert markdown(d, .None, o).contains(r"$\frac{x}{2}$")
+}
+
+test "slots replace fallback only once and reorder the light children" {
+    let d = dom.Document.new()
+    let root = d.root
+    let h = el(mut d, root, "div", "a")
+    let b = el(mut d, h, "span", "b")
+    d.set_attr(b, base.atom.SLOT, "b")
+    let sh = d.create_fragment()
+    d.nodes[h.ix].shadow = sh
+    d.nodes[sh.ix].host = h
+    d.nodes[sh.ix].flags = dom.F_SHADOW_ROOT
+    let slot = el(mut d, sh, "slot", "no")
+    d.set_attr(slot, base.atom.NAME, "b")
+    let _ = el(mut d, sh, "slot", "no")
+    let _ = el(mut d, sh, "slot", "c")
+    assert markdown(d, .None, Options {}) == "bac\n"
+    assert text(d, .None, Options {}) == "bac"
+}
+
+test "an apparent link definition at byte zero is literal" {
+    let d = dom.Document.new()
+    let root = d.root
+    let _ = el(mut d, root, "p", "[one]: two")
+    assert markdown(d, .None, Options {}) == "[one]\\: two\n"
+}
+
+test "deep wrappers are not call frames" {
+    let d = dom.Document.new()
+    let n = d.root
+    for _ in 0..50_000 { n = el(mut d, n, "div", "") }
+    let _ = el(mut d, n, "span", "deep")
+    assert markdown(d, .None, Options { main_only: true }) == "deep\n"
+    assert text(d, .None, Options {}) == "deep"
+}
+
+test "markdown ends a rowspan when an appended row changes parent" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    d.append(d.root, table)
+    let head = d.create_element("thead")
+    d.append(table, head)
+    let first = d.create_element("tr")
+    d.append(head, first)
+    let a = d.create_element("th")
+    d.set_attr(a, base.atom.ROWSPAN, "2")
+    d.append(first, a)
+    d.append(a, d.create_text("A"))
+    let b = d.create_element("th")
+    d.append(first, b)
+    d.append(b, d.create_text("B"))
+    let row = d.create_element("tr")
+    d.append(table, row)
+    let one = d.create_element("td")
+    d.append(row, one)
+    d.append(one, d.create_text("1"))
+    let two = d.create_element("td")
+    d.append(row, two)
+    d.append(two, d.create_text("2"))
+    assert markdown(d, .None, Options {}) == "| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+}

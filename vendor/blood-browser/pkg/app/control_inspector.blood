@@ -1,0 +1,29 @@
+/// There is at most one diagnostic target per page, owned by that
+/// page and visible to exactly the same clients. Use the stable ID,
+/// not the recyclable slot or a page-controlled opener relationship.
+namespace app
+
+priv fn inspector_of(f:Front,t:u32) -> Option<u32> {
+    if f.targets[t].inspected != "" { return .None }
+    for i in 0..f.targets.len() {
+        if f.targets[i].live && f.targets[i].inspected == f.targets[t].id { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn inspector_update(mut f:Front,t:u32) needs { std.sys.Poll, Sys } {
+    let i = inspector_of(f,t) ?? return
+    if f.targets[i].url != web.INSPECTOR_URL { return }
+    let body = "{\"op\":\"inspectorInfo\",\"url\":${q(f.targets[t].url)},\"title\":${q(f.targets[t].title)}}"
+    control(mut f,i.to_u64(),body)
+}
+
+priv fn open_inspector(mut f:Front,t:u32) -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if f.targets[t].background || f.targets[t].inspected != "" { return .None }
+    if inspector_of(f,t) is .Some(i) { return .Some(i) }
+    let id = f.targets[t].id.clone()
+    let ctx = f.targets[t].ctx.clone()
+    let i = start_target(mut f,ctx,web.INSPECTOR_URL,"",AddonStart {},id) ?? return .None
+    inspector_update(mut f,t)
+    .Some(i)
+}

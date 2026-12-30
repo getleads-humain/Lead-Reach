@@ -1,0 +1,39 @@
+namespace css
+
+test "SVG presentation attributes accept CSS units, user units and paint values at hint priority" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    let svg = d.create_element_ns(base.atom.SVG,.Svg)
+    d.append(h,svg)
+    d.set_attr(svg,base.atom.WIDTH,"1em")
+    d.set_attr(svg,base.atom.HEIGHT,"1em")
+    d.set_attr(svg,base.atom.VIEW_BOX,"0 0 20 20")
+    let circle = d.atoms.intern("circle")
+    let a = d.create_element_ns(circle,.Svg)
+    let b = d.create_element_ns(circle,.Svg)
+    d.append(svg,a)
+    d.append(svg,b)
+    for pair in [("r","4"),("x","2pt"),("y","25%"),("font-size","20"),("stroke-width",".2em"),("fill","red"),("transform","translate(3 5) rotate(45)")] {
+        let k = d.atoms.intern(pair.0)
+        d.set_attr(a,k,pair.1)
+    }
+    let fill = d.atoms.intern("fill")
+    d.set_attr(b,fill,"blue")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s,svg,.None,"width") == "16px"
+    assert computed_text(s,svg,.None,"height") == "16px"
+    assert computed_text(s,a,.None,"r") == "4px"
+    assert computed_text(s,a,.None,"y") == "25%"
+    assert computed_text(s,a,.None,"x") == "2.66667px"
+    assert computed_text(s,a,.None,"font-size") == "20px"
+    assert computed_text(s,a,.None,"stroke-width") == "4px"
+    assert computed_text(s,a,.None,"fill") == "rgb(255, 0, 0)"
+    assert computed_text(s,b,.None,"fill") == "rgb(0, 0, 255)"
+    assert s.pool[s.of_node[a.ix]].transform.len() == 2
+    e.set_sheets([parse_sheet("svg{width:3rem}circle{fill:lime}","")])
+    e.restyle(mut d,mut s)
+    assert computed_text(s,svg,.None,"width") == "48px"
+    assert computed_text(s,a,.None,"fill") == "rgb(0, 255, 0)"
+}

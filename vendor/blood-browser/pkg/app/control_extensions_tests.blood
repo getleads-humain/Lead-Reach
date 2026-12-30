@@ -1,0 +1,39 @@
+namespace app
+
+test "extension installs only on a trusted local automation launcher, never serve" {
+    let args = ["--enable-automation","--remote-debugging-port=0"]
+    assert cdp_config(args,"")?.addons
+    assert !cdp_config(args,"secret")?.addons
+    assert !cdp_config(["serve","--cdp","--shared"],"")?.addons
+    assert !cdp_config(["--enable-automation","--remote-debugging-pipe","--disable-extensions"],"")?.addons
+    assert !cdp_config(["--remote-debugging-port=0"],"")?.addons
+    assert !cdp_config(["--enable-automation","--remote-debugging-port=9222"],"")?.addons
+}
+
+test "extension names and host patterns do not give access to adjacent directories or hosts" {
+    assert addon_path("lib/entry.js")
+    for bad in ["../secret","/tmp/absolute","resources/../foo","lib//foo","https://example.test/x","a\\b","x\0b"] {
+        assert !addon_path(bad)
+    }
+    let url = std.url.parse("https://sub.example.test/path/page")?
+    assert addon_matches("https://*.example.test/path/*",url)
+    assert !addon_matches("https://*.ample.test/*",url)
+    assert !addon_matches("http://*.example.test/*",url)
+    assert !addon_matches("<all_urls>",std.url.parse("file:///example")?)
+    assert addon_id(b"abc") == "lkhibglpipabmpokebebeanofnkocccd"
+}
+
+test "loading a manifest resolves only bounded regular package files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("addon")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.path()
+        std.sys.write_text("$path/manifest.json","{\"manifest_version\":3,\"name\":\"fixture\",\"version\":\"1\",\"background\":{\"service_worker\":\"boot.js\"}}")?
+        let v = std.json.Value.parse("{\"path\":${q(path)}}") ?? std.json.Value.Null
+        assert (try read_addon(v)).is_err()
+        std.sys.write_text("$path/boot.js","self.ready=true")?
+        let (a,code) = read_addon(v)?
+        assert code=="self.ready=true" && a.name=="fixture" && a.worker=="boot.js"
+        assert (try addon_text(path,"boot.js",3)).is_err()
+    }
+}

@@ -1,0 +1,704 @@
+namespace app
+
+test "render encodes a scaled clip and reports stage timings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            html: .Some("<!doctype html><title>small</title>"), timings: true, scale: 2.0
+            clip: .Some(ClipRect { x: 2.0, y: 1.0, w: 17.0, h: 12.0 }), transparent: true
+        })
+        assert o.fail is .None && o.content_type == "image/png"
+        assert o.width == 34 && o.height == 24
+        let png = image.decode(o.body, image.Caps.default())?
+        assert png.w == 34 && png.h == 24 && png.pixels[3] == 0
+        let names: Vec<str> = []
+        for t in o.timings { names.push(t.stage.clone()) }
+        assert names.contains("encode") && names.contains("paint") && names.contains("total")
+    }
+}
+
+test "render JPEG viewport and reject impossible image dimensions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { html: .Some(""), width: 19, height: 23, format: .Jpeg }
+        let o = render(j)
+        assert o.ok() && o.timings.is_empty() && o.content_type == "image/jpeg"
+        let jpg = image.decode(o.body, image.Caps.default())?
+        assert jpg.w == 19 && jpg.h == 23
+        j.scale = 0.0
+        assert render(j).fail is .BadJob
+        j.scale = 1.0
+        j.clip = .Some(ClipRect { x: 0.0, y: 0.0, w: 0.00001, h: 1.0e12 })
+        assert render(j).fail is .Unsupported
+    }
+}
+
+test "render maps policy failures rather than returning an empty document" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Html, url: "file:///unavailable", allow_file: false })
+        assert o.fail is .Blocked && o.body.is_empty()
+        // Refused before anything is dialed, the proxy included.
+        for url in ["http://localhost:65000/", "http://169.254.169.254/"] {
+            assert render(Job { what: .Html, url: url.clone(), allow_private: false }).fail is .Blocked
+            for proxy in ["http://127.0.0.1:65001", "socks5://127.0.0.1:65001", "socks5h://127.0.0.1:65001"] {
+                assert render(Job { what: .Html, url: url.clone(), proxy: proxy.clone(), allow_private: false }).fail is .Blocked
+            }
+        }
+        assert render(Job { what: .Html, url: "http://127.0.0.1:65000/", allow_origins: ["https://example.test"] }).fail is .Blocked
+    }
+}
+
+test "inline jobs use the live parsed tree for selector, title and base URL" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job {
+            url: "https://example.test/a/page"
+            html: .Some("<!doctype html><base href='../b/'><title>   T   &amp; X </title><p>ignore</p><article><h2>Title</h2><a href='more'>go</a></article>")
+            selector: "article", what: .Html, wait_selector: "article a"
+        }
+        let o = render(j)
+        assert o.ok() && o.url == j.url && o.title == "T & X"
+        assert std.text.from_utf8(o.body)? == "<article><h2>Title</h2><a href=\"more\">go</a></article>"
+        j.what = .Markdown
+        let md = render(j)
+        let text = std.text.from_utf8(md.body)?
+        assert md.ok() && text.contains("## Title") && text.contains("https://example.test/b/more") && !text.contains("ignore")
+        j.selector = ".not-here"
+        assert render(j).fail is .NoSuchElement
+    }
+}
+
+test "data HTML through real I/O, parser and both document outputs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what: .Html, url: "data:text/html,%3Ctitle%3EOne%3C/title%3E%3Ch1%3EHello%3C/h1%3E" }
+        let o = render(j)
+        assert o.ok() && o.title == "One" && o.url.starts_with("data:text/html,")
+        assert std.text.from_utf8(o.body)?.contains("<h1>Hello</h1>")
+        j.what = .Markdown
+        let md = render(j)
+        assert md.ok() && std.text.from_utf8(md.body)?.contains("# Hello")
+    }
+}
+
+test "a render gives any outputs of one load, and a fixed clock and seed repeat" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what: .Render, outputs: [.Text, .Evaluate], url: "data:text/html,%3Cp%3EHi%3Cscript%3Evar%20r=Math.random(),d=new%20Date().getUTCFullYear()%3C/script%3E"
+            source: "[r,d,r!==Math.random()]", clock_ms: 978307200000.0, seed: "one" }
+        let a = std.text.from_utf8(render(j).body)?
+        assert a.starts_with("{\"text\":\"Hi") && a.ends_with(",2001,true]}")
+        assert std.text.from_utf8(render(j).body)? == a
+        j.seed = "two"
+        assert std.text.from_utf8(render(j).body)? != a
+        // Without a seed, two pages differ.
+        j.seed = ""
+        assert std.text.from_utf8(render(j).body)? != std.text.from_utf8(render(j).body)?
+    }
+}
+
+test "a sheet switched on by its own load event loads once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, html: .Some(r#"<script>var n=0</script><link rel=stylesheet media=print href="data:text/css,p{color:red}" onload="n++;this.media='all'"><link rel=preload as=style href="data:text/css,p{width:7px}" onload="n++;this.rel='stylesheet'"><p>x"#), until: .NetworkIdle
+            source: "[n<4,getComputedStyle(document.querySelector('p')).color,getComputedStyle(document.querySelector('p')).width]" })
+        assert std.text.from_utf8(o.body)? == "[true,\"rgb(255, 0, 0)\",\"7px\"]"
+    }
+}
+
+test "a page survives its stack overflows and stays readable after its time is up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, html: .Some("<script>var r=[];function f(){[1].forEach(f)}function g(){return g()+1}try{f()}catch(e){r.push(e.name)}try{g()}catch(e){r.push(e.name)}</script><script>f()</script><script>r.push('on')</script>")
+            source: "r.join()" })
+        assert std.text.from_utf8(o.body)? == "\"RangeError,RangeError,on\""
+        let late = render(Job { what: .Evaluate, html: .Some("<p>seen<script>while(true);</script>"), timeout_ms: 300, source: "document.body.innerText" })
+        assert std.text.from_utf8(late.body)? == "\"seen\""
+    }
+}
+
+test "promise callbacks of a script still have a current script" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, html: .Some("<script id=a>var r=[];Promise.resolve().then(()=>r.push(document.currentScript&&document.currentScript.id));setTimeout(()=>r.push(document.currentScript))</script><script id=b>r.push(document.currentScript.id)</script>")
+            until: .NetworkIdle, source: "JSON.stringify(r)" })
+        assert std.text.from_utf8(o.body)? == r#""[\"a\",\"b\",null]""#
+    }
+}
+
+test "a page whose scripts ran out of memory can still be read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, html: .Some("<p>seen<script>var a=[];for(;;)a.push(new Array(1000).fill({}))</script>"), timeout_ms: 20000, source: "document.body.innerText" })
+        assert std.text.from_utf8(o.body)? == "\"seen\""
+    }
+}
+
+test "a host reset with all: initial leaves its dialog in the page's stacking order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let page = "<!doctype html><style>body{margin:0}.top{position:relative;z-index:3;background:blue;height:20px}.pop{position:fixed;inset:0;z-index:9;background:red}</style>"
+        let bare = render(Job { width: 20, height: 20, html: .Some("$page<div><div class=pop></div></div><div class=top></div>") })
+        for style in ["all:initial", "translate:none", "rotate:none"] {
+            let o = render(Job { width: 20, height: 20, html: .Some("$page<div style='$style'><div class=pop></div></div><div class=top></div>") })
+            assert o.ok() && o.body == bare.body
+        }
+        let under = render(Job { width: 20, height: 20, html: .Some("$page<div style='translate:0px'><div class=pop></div></div><div class=top></div>") })
+        assert under.body != bare.body
+    }
+}
+
+test "a page still loading when time is up is read as it is, also with page time to pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Text, html: .Some("<p>seen<script>for(let t=Date.now();Date.now()-t<700;);</script><p>late"), advance_ms: 1000, timeout_ms: 400 })
+        assert o.ok() && std.text.from_utf8(o.body)?.starts_with("seen")
+    }
+}
+
+test "what refers to an SVG that isn't rendered stays whole, or takes its fallback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let head = "<!doctype html><style>body{margin:0}.b{height:20px;background:red}svg{display:block}</style>"
+        let defs = "<clipPath id=c><rect width=5 height=5></clipPath><mask id=m><rect width=5 height=5 fill=white></mask><linearGradient id=g><stop stop-color=lime></linearGradient></svg>"
+        // (with the definitions hidden, the same without any reference to them)
+        for pair in [
+            ("<div class=b style='clip-path:url(#c)'></div>", "<div class=b></div>")
+            ("<div class=b style='mask:url(#m)'></div>", "<div style='height:20px'></div>")
+            ("<svg width=20 height=20><rect width=20 height=20 fill='url(#g) blue'></svg>", "<svg width=20 height=20><rect width=20 height=20 fill=blue></svg>")
+            ("<svg width=20 height=20><rect width=20 height=20 clip-path=url(#c) mask=url(#m)></svg>", "<svg width=20 height=20><rect width=20 height=20></svg>")
+        ] {
+            let plain = render(Job { width: 20, height: 20, html: .Some("$head${pair.1}") })
+            let hidden = render(Job { width: 20, height: 20, html: .Some("$head<svg style='display:none'>$defs${pair.0}") })
+            assert hidden.ok() && hidden.body == plain.body
+            let shown = render(Job { width: 20, height: 20, html: .Some("$head<svg style='position:absolute' width=0 height=0>$defs${pair.0}") })
+            assert shown.ok() && shown.body != plain.body
+        }
+    }
+}
+
+test "small answers Chrome gives: sizes that begin with auto, font names, flex children out of the flow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let svg = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='WW'%20height='9'/%3E"
+        let set = "${svg.replace("WW", "300")} 300w, ${svg.replace("WW", "900")} 900w"
+        let o = render(Job { what: .Evaluate, width: 800, html: .Some("<!doctype html><img sizes='auto, 50vw' srcset=\"$set\"><div style='display:flex'><i>a</i><i style='position:absolute'>b</i></div><p style=\"font-family:'Almarai','Open Sans','serif',serif\">")
+            until: .NetworkIdle, source: "[document.images[0].naturalWidth,...[...document.querySelectorAll('i')].map(e=>getComputedStyle(e).minWidth),getComputedStyle(document.querySelector('p')).fontFamily].join('|')" })
+        assert std.text.from_utf8(o.body)? == r#""800|auto|0px|Almarai, \"Open Sans\", \"serif\", serif""#
+    }
+}
+
+test "focus brings what was out of sight to the middle, and a timer takes what isn't a function as text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, width: 800, height: 720, html: .Some("<!doctype html><body style='margin:0'><div style='height:3000px'></div><button id=a style='height:24px;display:block'>a</button><div style='height:300px'></div><button id=b style='height:24px;display:block'>b</button><div style='height:3000px'></div>")
+            until: .NetworkIdle, source: "[...[0,2310,3000,2650].map((y,i)=>{a.blur();b.blur();scrollTo(0,y);[a,b,a,b][i].focus();return scrollY}),typeof setTimeout(undefined),typeof setTimeout({toString:()=>'1'})].join()" })
+        assert std.text.from_utf8(o.body)? == "\"2652,2976,3000,2650,number,number\""
+    }
+}
+
+test "observers see a parsed script before it is prepared, so that they can hold it back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, html: .Some(r#"<!doctype html><script>
+            var log = [];
+            new MutationObserver(rs => { for (let r of rs) for (let n of r.addedNodes) if (n.nodeName == 'SCRIPT') { log.push('saw ' + n.id); if (n.className == 'x') n.type = 'text/plain' } }).observe(document.documentElement, {childList: true, subtree: true});
+            </script><script id=a class=x>log.push('ran a')</script><script id=b>log.push('ran b')</script>
+            <script id=c class=x src="data:text/javascript,log.push('ran c')"></script><script id=d class=x defer src="data:text/javascript,log.push('ran d')"></script>
+            <script id=e class=x async src="data:text/javascript,log.push('ran e')"></script><script id=f class=x type=module>log.push('ran f')</script>
+            <script id=g>let o = document.createElement('script'); o.type = 'text/plain'; o.append('log.push("late")'); document.head.append(o); o.type = ''; log.push('typed'); o.append(' ')</script>"#)
+            until: .NetworkIdle, source: "log.join()" })
+        assert std.text.from_utf8(o.body)? == "\"saw a,saw b,ran b,saw c,saw d,saw e,saw f,saw g,typed,late,saw \""
+    }
+}
+
+// Every answer is Chrome's.
+test "old attributes style only the elements they belong to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, width: 800, height: 600, html: .Some(r#"<!doctype html><div id=r></div><div style="width:418px"><x-img width=800 height=800 style="display:block"><i style="display:block;padding-top:100%"></i></x-img></div>"#)
+            until: .NetworkIdle, source: r#"(() => {
+                let r = document.getElementById('r'), o = [];
+                let q = (s, ...ps) => { r.innerHTML = '<div style="display:none">' + s + '</div>'; let e = r.firstChild; while (e.firstElementChild) e = e.firstElementChild; let c = getComputedStyle(e); o.push(ps.map(p => c.getPropertyValue(p)).join()) };
+                q('<x-a width=77 height=66 color=red bgcolor=red nowrap face=zz border=7 valign=top>', 'width', 'height', 'color', 'background-color', 'text-wrap-mode', 'border-top-width', 'vertical-align');
+                q('<input width=50>', 'width'); q('<input type=image width=50>', 'width'); q('<h1 align=middle>', 'text-align'); q('<div align=middle>', 'text-align');
+                q('<iframe align=right width=100% height="50.5abc">', 'float', 'vertical-align', 'width', 'height'); q('<img align=middle hspace=5>', 'vertical-align', 'margin-left');
+                q('<table width=0>', 'width'); q('<table bgcolor="336699">', 'background-color'); q('<font color="chucknorris">', 'color'); q('<table bgcolor="abc">', 'background-color'); q('<font color="tranſparent">', 'color');
+                q('<hr color=red>', 'color', 'border-top-color', 'background-color');
+                return o.join('|') + '|' + document.querySelector('x-img').offsetWidth })()"# })
+        assert std.text.from_utf8(o.body)? == "\"auto,auto,rgb(0, 0, 0),rgba(0, 0, 0, 0),wrap,0px,baseline|auto|50px|center|-webkit-center|right,top,100%,50.5px|-webkit-baseline-middle,5px|auto|rgb(51, 102, 153)|rgb(192, 0, 0)|rgb(10, 11, 12)|rgb(0, 0, 224)|rgb(128, 128, 128),rgb(255, 0, 0),rgb(255, 0, 0)|418\""
+    }
+}
+
+test "page time can be advanced: timers, frames and clocks agree, and it costs little real time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let page = r#"<div id=cover></div><script>var t0=performance.now(),d0=Date.now(),ticks=0,frames=0,n=setInterval(()=>ticks++,100);
+            setTimeout(()=>{cover.remove();setTimeout(()=>{done=[performance.now()-t0,Date.now()-d0]},700)},1000);
+            (function f(){frames++;requestAnimationFrame(f)})();setTimeout(()=>{late=1},60000)</script>"#
+        let j = Job { what: .Evaluate, html: .Some(base.own(page)), advance_ms: 2000, timings: true
+            source: "[document.getElementById('cover')===null,done[0]>=1700&&done[0]<1900,Math.abs(done[0]-done[1])<60,ticks>=17&&ticks<=30,frames>10,typeof late]" }
+        let start = std.perf.now_ns()
+        let o = render(j)
+        assert std.text.from_utf8(o.body)? == r#"[true,true,true,true,true,"undefined"]"#
+        assert std.perf.now_ns() - start < 1_500_000_000
+        j.advance_ms = 0
+        j.source = "document.getElementById('cover')===null"
+        assert std.text.from_utf8(render(j).body)? == "false"
+    }
+}
+
+test "plain text documents keep whitespace without generated Markdown code fences" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Markdown, url: "data:text/plain,%3Cplain%3E%0A%20line" })
+        assert o.ok() && std.text.from_utf8(o.body)? == "<plain>\n line"
+    }
+}
+
+test "render text and links from the styled document" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what: .Text, html: .Some("<style>.hidden{display:none}</style><p class=hidden>omit</p><p><a href='/path'>visit</a></p>"), url: "https://example.test/" }
+        let t = render(j)
+        assert t.ok() && std.text.from_utf8(t.body)?.trim() == "visit"
+        j.what = .Links
+        let l = render(j)
+        let links = std.json.decode_bytes<Vec<extract.Link>>(l.body)?
+        assert l.ok() && links.len() == 1 && links[0].url == "https://example.test/path"
+    }
+}
+
+test "screen media, import order, disabled sheets and selector pixels" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job {
+            html: .Some(r#"<link disabled rel="stylesheet" href="data:text/css,article%7Bdisplay:none%7D"><style>
+                @import "data:text/css,article%7Bwidth:21px;height:13px;background:blue%7D";
+                @media (prefers-color-scheme: dark) { article {background:red} }
+                </style><article></article>"#)
+            url: "https://example.test/", dark: true, selector: "article"
+        }
+        let o = render(j)
+        assert o.ok() && o.width == 21 && o.height == 13
+        let png = image.decode(o.body, image.Caps.default())?
+        assert png.pixels[0] == 255 && png.pixels[2] == 0
+    }
+}
+
+test "long-page encoder preserves every scanline and alpha" {
+    let px: Vec<u8> = []
+    for i in 0u64..10003 { px.push(i.to_u8()); px.push(44); px.push(66); px.push(128) }
+    let one = TallPng.new(1, 10003, true)
+    one.rows(px)
+    let decoded = image.decode(one.finish(), image.Caps.default())?
+    assert decoded.w == 1 && decoded.h == 10003 && decoded.pixels == px
+}
+
+test "a picture in strips is the picture, whatever is in it" {
+    let rng = std.rand.seeded(7)
+    for kind in 0u64..4 {
+        let px: Vec<u8> = []
+        for i in 0u64..97 * 300 {
+            let v: u64 = match kind { 0 => 255, 1 => rng.next() & 255, 2 => (i / 97) & 255, _ => if rng.below(9) == 0 { rng.next() & 255 } else { 255 } }
+            px.push(v.to_u8())
+            px.push((v * 3 & 255).to_u8())
+            px.push((v ^ (i % 7)).to_u8())
+            px.push(255)
+        }
+        let t = TallPng.new(97, 300, false)
+        for y in 0u64..3 { t.rows(px[y * 97 * 400..(y + 1) * 97 * 400]) }
+        let d = image.decode(t.finish(), image.Caps.default())?
+        assert d.w == 97 && d.h == 300 && d.pixels == px
+    }
+}
+
+test "Huffman codes are complete and never longer than 15 bits" {
+    // Fibonacci numbers make the deepest trees.
+    let counts: Vec<u64> = [1, 1]
+    for i in 2..40u64 { counts.push(counts[i - 1] + counts[i - 2]) }
+    let code = tall_code(counts)
+    let room: u64 = 0
+    for x in code.sizes { assert x > 0 && x <= 15; room += 1 << (15 - x) }
+    assert room == 1 << 15
+    assert tall_code([0, 0, 0]).sizes == [1, 0, 0]
+    assert tall_code([0, 7, 0]).sizes == [0, 1, 0]
+}
+
+test "full page taller than one raster surface retains its bottom edge" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { width: 8, height: 50, full_page: true
+            html: .Some("<!doctype html><style>body{margin:0}</style><div style='height:140000px'></div><div style='height:1px;background:red'></div>") })
+        assert o.ok() && o.height == 140001
+        let png = image.decode(o.body, image.Caps.default())?
+        assert png.pixels[png.pixels.len() - 3] == 0 && png.pixels[png.pixels.len() - 4] == 255
+    }
+}
+
+test "inline script sees installed document and keeps globals between scripts and eval" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, html: .Some("<script>var answer = document === window.document ? 40 : 0;</script><script>answer += 2;</script>"), source: "answer" })
+        assert o.ok() && std.text.from_utf8(o.body)? == "42"
+    }
+}
+
+test "PDF jobs apply page CSS, forced breaks and requested ranges" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what:.Pdf, html:.Some("<style>@page{size:5in 6in} @media print { h2{break-before:page} }</style><h1>One</h1><h2>Two</h2>") }
+        let all = render(j)
+        assert all.ok() && all.content_type == "application/pdf"
+        let raw = std.text.from_utf8_lossy(all.body)
+        assert raw.starts_with("%PDF-1.7") && raw.contains("/Pages /Count 2 ") && raw.contains("/MediaBox [0 0 360 432]")
+        assert raw.contains("/Outlines") && raw.contains("/ToUnicode")
+        j.page_ranges = "2"
+        let part = render(j)
+        assert part.ok() && std.text.from_utf8_lossy(part.body).contains("/Pages /Count 1 ")
+        j.page_ranges = "3"
+        assert render(j).fail is .BadJob
+    }
+}
+
+test "scripts, promises, DOM ready, load and timers run in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, html: .Some(r#"<script>
+            var order = document.readyState;
+            queueMicrotask(() => { order += '1' });
+            Promise.resolve().then(() => { order += '2' });
+            document.addEventListener('DOMContentLoaded', () => { order += document.readyState });
+            window.addEventListener('load', () => { order += document.readyState });
+            let bad = setTimeout(() => { order += 'BAD' }, 0); clearTimeout(bad);
+            setTimeout(s => { order += s }, 10, '4');
+        </script><script>order += '3'</script>"#), source: "order", wait_function: "() => order === 'loading123interactivecomplete4'", timeout_ms: 1000 })
+        assert o.ok() && std.text.from_utf8(o.body)? == "\"loading123interactivecomplete4\""
+    }
+}
+
+test "document write inserts markup at the paused parser" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Html, html: .Some("<body><script>document.write('<b>first</b>')</script><i>second</i>") })
+        assert o.ok() && std.text.from_utf8(o.body)?.contains("</script><b>first</b><i>second</i>")
+    }
+}
+
+test "classic blocking, defer and async external scripts reach load" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            what: .Evaluate, timeout_ms: 2000, source: "order + ':' + seen",
+            html: .Some(r#"<script>var order=''; var seen=false</script>
+                <script defer src="data:text/javascript,order%2B%3D%27D%27"></script>
+                <script async src="data:text/javascript,seen%3Dtrue"></script>
+                <script src="data:text/javascript,order%2B%3D%27B%27"></script>
+                <script>order += 'I';document.addEventListener('DOMContentLoaded',()=>{order += 'R'})</script>"#)
+        })
+        assert o.ok() && std.text.from_utf8(o.body)? == "\"BIDR:true\""
+    }
+}
+
+test "animation and idle callbacks wake the loop during a function wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            what: .Evaluate, timeout_ms: 1500, source: "ticks",
+            html: .Some("<script>var ticks=0;requestAnimationFrame(t=>{if(t>=0)ticks+=1});requestIdleCallback(d=>{if(d.timeRemaining()>=0)ticks+=2})</script>")
+            wait_function: "ticks === 3"
+        })
+        assert o.ok() && std.text.from_utf8(o.body)? == "3"
+    }
+}
+
+test "module graphs resolve import maps, run side effects once, then DOM ready" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            what: .Evaluate, timeout_ms: 2000, source: "order"
+            html: .Some(r#"<script>var order=''; document.addEventListener('DOMContentLoaded',()=>{order+='D'})</script>
+                <script type=importmap>{"imports":{"shared":"data:text/javascript,globalThis.order%2B%3D%27S%27"}}</script>
+                <script type=module>import 'shared';globalThis.order += 'A'</script>
+                <script type=module>import 'shared';globalThis.order += 'B'</script>"#)
+        })
+        assert o.ok() && std.text.from_utf8(o.body)? == "\"SABD\""
+    }
+}
+
+test "document wrappers keep identity across a promise, a timer and eval" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            what: .Evaluate, timeout_ms: 2000, wait_function: "document.title === 'done'"
+            html: .Some(r#"<title>start</title><article id='out'></article>
+                <script>
+                var article=document.querySelector('article');
+                Promise.resolve().then(()=>{ article.innerHTML='<i>ok</i>' });
+                setTimeout(()=>{ document.body.appendChild(document.createElement('p')).textContent = 'end'; document.title='done' }, 5);
+                </script>"#)
+            source: "document.getElementById('out') === article && document.querySelectorAll('i').length === 1 && document.querySelector('p').textContent"
+        })
+        assert o.ok() && o.title == "done" && std.text.from_utf8(o.body)? == "\"end\""
+    }
+}
+
+test "job actions run against the same fields, listeners and global environment as eval" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            what: .Evaluate, html: .Some("<input id='x'><button>send</button>")
+            actions: [
+                .Evaluate("var field = document.querySelector('#x'); var count=0; var edits=[]; field.addEventListener('input',e=>{count++;edits.push(e.inputType+':'+field.value)});var result='';document.querySelector('button').addEventListener('click',()=>{result=field.value+count+';'+edits.join(',')})")
+                .Type { selector: "#x", text: "goé" }, .Press("Backspace"), .Click("button")
+            ], source: "result"
+        })
+        // Three typed characters and Backspace each fire input.
+        assert o.ok() && std.text.from_utf8(o.body)? == "\"go4;insertText:g,insertText:go,insertText:goé,deleteContentBackward:go\""
+    }
+}
+
+test "external classic script writes before the remaining network input" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Html, timeout_ms: 2000, html: .Some("<body><script src='data:text/javascript,if(document.currentScript)document.write(%22%3Cb%3Efrom-js%3C/b%3E%22)'></script><i>tail</i>") })
+        assert o.ok() && std.text.from_utf8(o.body)?.contains("</script><b>from-js</b><i>tail</i>")
+    }
+}
+
+test "frame script changes only the child and its load precedes the parent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, timeout_ms: 2000, source: "order",
+            html: .Some(r#"<iframe srcdoc="<script>var order='child';document.write('inside')</script>"></iframe>
+            <script>var order=''; document.querySelector('iframe').addEventListener('load',()=>order+='frame');window.addEventListener('load',()=>order+=':window')</script>"#) })
+        assert o.ok() && std.text.from_utf8(o.body)? == "\"frame:window\""
+    }
+}
+
+test "navigation initiated in a timer replaces the document" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Html, timeout_ms: 2000, wait_selector: "b", url: "https://example.test/",
+            html: .Some("<script>setTimeout(()=>location.assign('data:text/html,%3Cb%3Enext%3C/b%3E'),1)</script>") })
+        assert o.ok() && std.text.from_utf8(o.body)?.contains("<b>next</b>")
+    }
+}
+
+test "error event does not prevent the next script from executing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, timeout_ms: 2000, source: "count",
+            html: .Some("<script>var count=0; window.addEventListener('error',e=>{count++;e.preventDefault()}); throw 42</script><script>count++</script>") })
+        assert o.ok() && std.text.from_utf8(o.body)? == "2"
+    }
+}
+
+test "canvas contexts remain available to paint after JS returns and frames swap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Screenshot, timeout_ms: 3000, selector: "canvas",
+            html: .Some(r#"<canvas width=25 height=25 style="display:block"></canvas>
+                <script>var ctx=document.querySelector('canvas').getContext('2d');ctx.fillStyle='red';ctx.fillRect(0,0,25,25)</script>
+                <iframe srcdoc="<canvas></canvas><script>document.querySelector('canvas').getContext('2d')</script>"></iframe>"#) })
+        assert o.ok()
+        let png = image.decode(o.body, image.Caps.default())?
+        assert png.w == 25 && png.pixels[0] == 255 && png.pixels[1] == 0 && png.pixels[2] == 0
+    }
+}
+
+test "load and error attributes can start the first page script" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what: .Evaluate, timeout_ms: 2000, source: "document.title",
+            html: .Some(r#"<title>A</title><body onload="document.title+='C'"><script src="data:image/png,no" onerror="document.title+='B'"></script>"#) }
+        let o = render(j)
+        assert o.ok() && o.title == "ABC"
+        j.html = .Some(r#"<title>before</title><body onload="document.title='after'">"#)
+        assert render(j).title == "after"
+    }
+}
+
+test "failed image sends one error before the window load" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Screenshot, width: 50, height: 50, timeout_ms: 2000,
+            html: .Some(r#"<title>A</title><body onload="document.title+='C'"><img src="data:image/png,no" onerror="document.title+='B'">"#) })
+        assert o.ok() && o.title == "ABC"
+    }
+}
+
+test "linked live exports reflect changes and dynamic imports share the module instance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            what: .Evaluate, timeout_ms: 3000, source: "order"
+            wait_function: "order === '123'"
+            html: .Some(r#"<script type=importmap>{"imports":{"shared":"data:text/javascript,export%20let%20x%3D1%3Bexport%20function%20inc()%7Bx%2B%2B%7D"}}</script>
+                <script type=module>import {x, inc} from 'shared';globalThis.order=''+x;inc();order+=x;
+                import('shared').then(m=>{m.inc(); order+=x})</script>"#)
+        })
+        assert o.ok() && std.text.from_utf8(o.body)? == "\"123\""
+    }
+}
+
+test "iframe script navigates its own document without replacing the parent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { selector: "iframe", width: 100, height: 100, timeout_ms: 3000,
+            html: .Some(r#"<title>parent</title><iframe style='display:block;width:40px;height:40px;border:none' srcdoc="<script>location.assign('data:text/html,%3Cbody%20style=background:red%3E')</script>"></iframe>"#) })
+        assert o.ok() && o.title == "parent"
+        let png = image.decode(o.body, image.Caps.default())?
+        assert png.pixels[0] == 255 && png.pixels[1] == 0 && png.pixels[2] == 0
+    }
+}
+
+test "sandbox without allow-scripts suppresses child code without disabling the parent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { selector: "iframe", width: 100, height: 100, timeout_ms: 3000,
+            html: .Some(r#"<iframe sandbox style='display:block;width:40px;height:40px;border:none' srcdoc="<body style='background:blue'><script>location.assign('data:text/html,%3Cbody%20style=background:red%3E')</script>"></iframe><script>document.title='parent'</script>"#) })
+        assert o.ok() && o.title == "parent"
+        let png = image.decode(o.body, image.Caps.default())?
+        assert png.pixels[0] == 0 && png.pixels[1] == 0 && png.pixels[2] == 255
+    }
+}
+
+test "render gives one snapshot after ordered select, wait and evaluate actions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = read_request(.Render, r##"{"html":"<select id='s'><option>a</option><option>b</option></select><p>start</p><script>var count=0;document.querySelector('select').addEventListener('change',()=>document.querySelector('p').textContent='got '+(++count))</script>","actions":[{"value":"b","select":"#s"},{"wait_for":"p"},{"evaluate":"document.title=document.querySelector('p').textContent"}],"width":80,"height":120}"##, "")?
+        let out = render(Job.decode(r.job.encode())?)
+        assert out.ok() && out.title == "got 1"
+        let v = std.json.decode_value_bytes(out.body, 16)?
+        assert v.get("markdown")?.as_str().unwrap_or("").contains("got 1")
+        assert v.get("html")?.as_str().unwrap_or("").contains("<p>got 1</p>")
+        assert v.get("screenshot")?.get("width")?.as_u64() == .Some(80)
+        assert v.get("screenshot")?.get("base64")?.as_str().unwrap_or("").starts_with("iVBOR")
+    }
+}
+
+test "fill, check and wait_function steps run in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, timeout_ms: 3000
+            html: .Some("<input id=q value=coffee><input type=checkbox id=a checked><script>var late='';q.oninput=()=>{setTimeout(()=>{window.ready=q.value==='tea'},20)}</script>")
+            actions: [.Fill { selector: "#q", value: "tea" }, .Check { selector: "#a", checked: false }, .WaitFunction("window.ready"), .Evaluate("late=q.value+a.checked")]
+            source: "late" })
+        assert o.ok() && std.text.from_utf8(o.body)? == "\"teafalse\""
+        let wrong = render(Job { what: .Evaluate, html: .Some("<p id=q>text</p>"), actions: [.Fill { selector: "#q", value: "tea" }], source: "1" })
+        assert wrong.fail is .Unsupported
+    }
+}
+
+test "a click waits for its target as long as the job may take" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Longer than the five seconds an action has without a job.
+        let o = render(Job { what: .Evaluate, until: .Load, timeout_ms: 20000
+            html: .Some("<p>Wait</p><script>setTimeout(()=>{const b=document.createElement('button');b.textContent='Go';b.onclick=()=>{window.hit=7};document.body.append(b)},5500)</script>")
+            actions: [.Click("button")], source: "window.hit" })
+        assert o.ok() && std.text.from_utf8(o.body)? == "7"
+    }
+}
+
+test "a wait_function step has the limits of the wait before the steps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = render(Job { what: .Evaluate, settle_ms: 100, timeout_ms: 3000, html: .Some("<p>x</p>"), wait_function: "false", source: "1" })
+        let step = render(Job { what: .Evaluate, settle_ms: 100, timeout_ms: 3000, html: .Some("<p>x</p>"), actions: [.WaitFunction("false"), .Evaluate("document.title='late'")], source: "1" })
+        assert step.ok() == first.ok() && step.notes.contains("page did not settle") == first.notes.contains("page did not settle")
+        assert step.title != "late"
+    }
+}
+
+test "viewport snapshot follows scroll action" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Screenshot, html: .Some("<!doctype html><style>body{margin:0}div{height:100px}</style><div></div><div style='background:red'></div>"),
+            width: 100, height: 100, actions: [.Scroll { selector: "", x: 0.0, y: 100.0 }] })
+        assert o.ok()
+        let png = image.decode(o.body, image.Caps.default())?
+        assert png.pixels[0] == 255 && png.pixels[1] == 0
+    }
+}
+
+test "evaluate actions do not serialize discarded cyclic objects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, html: .Some("<p>hi</p>"), source: "a.n",
+            actions: [.Evaluate("var a={n:12}; a.self=a")] })
+        assert o.ok() && std.text.from_utf8(o.body)? == "12"
+    }
+}
+
+test "nonvisual jobs open fonts on first measurement, not on normal extraction" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what: .Markdown, html: .Some("<!doctype html><span>text</span>"), timings: true }
+        let plain = render(j)
+        assert plain.ok()
+        for t in plain.timings { assert t.stage != "font index" && t.stage != "font files" }
+        j.what = .Evaluate
+        j.source = "document.querySelector('span').getBoundingClientRect().width"
+        let first = render(j)
+        assert first.ok()
+        let saw = false
+        for t in first.timings { if t.stage == "font index" { saw = true } }
+        assert saw
+        // Compare with a visual job on the same host, not a platform-specific width.
+        j.what = .Screenshot
+        j.width = 100
+        j.height = 40
+        j.actions = [.Evaluate("document.title=String(document.querySelector('span').getBoundingClientRect().width)")]
+        let visual = render(j)
+        assert visual.ok() && std.text.from_utf8(first.body)? == visual.title
+    }
+}
+
+test "runaway promise retries return existing markup and one settle note" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what: .Markdown, width: 100, height: 50, settle_ms: 100, timeout_ms: 3000,
+            html: .Some("<p>Before</p><script>function again(){ Promise.resolve().then(again) } again()</script><p>After</p>") }
+        let o = render(j)
+        let text = std.text.from_utf8(o.body)?
+        assert o.ok() && text.contains("Before") && text.contains("After")
+        assert o.notes.contains("page did not settle")
+        j.what = .Screenshot
+        let shot = render(j)
+        assert shot.ok() && shot.width == 100 && shot.notes.contains("page did not settle")
+    }
+}
+
+test "timer and animation retries yield a snapshot; intentional sleep is not a retry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what: .Html, settle_ms: 75, timeout_ms: 3000, delay_ms: 600 }
+        for script in ["setInterval(()=>{},2)", "function f(){requestAnimationFrame(f)}f()"] {
+            j.html = .Some("<h1>ready</h1><script>$script</script>")
+            let o = render(j)
+            assert o.ok() && o.notes.contains("page did not settle") && std.text.from_utf8(o.body)?.contains("<h1>ready</h1>")
+        }
+        j.delay_ms = 120
+        j.html = .Some("<b>static</b>")
+        let plain = render(j)
+        assert plain.ok() && !plain.notes.contains("page did not settle")
+    }
+}
+
+test "a repeated fetch cannot restart the network idle settle clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Evaluate, until: .NetworkIdle, settle_ms: 90, timeout_ms: 2500,
+            html: .Some("<script>var count=0;function poll(){count++;fetch('data:text/plain,x').then(poll)}poll()</script>"),
+            source: "count>1" })
+        assert o.ok() && o.notes.contains("page did not settle") && std.text.from_utf8(o.body)? == "true"
+    }
+}
+
+
+test "job timezone controls Date and Intl across DST" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let j = Job { what:.Evaluate, html:.Some("<p>x"), source:"[Intl.DateTimeFormat().resolvedOptions().timeZone,new Date(1704067200000).getHours(),new Date(1720051200000).getHours()]", timezone:"America/New_York" }
+    let o = render(j)
+    assert std.bytes.to_str(o.body)? == "[\"America/New_York\",19,20]"
+    }
+}
+
+test "invalid job timezone fails without changing UTC default" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let bad = render(Job { what:.Evaluate, html:.Some("<p>x"), source:"1", timezone:"Not/AZone" })
+    assert bad.fail is .BadJob
+    let utc = render(Job { what:.Evaluate, html:.Some("<p>x"), source:"Intl.DateTimeFormat().resolvedOptions().timeZone" })
+    assert std.bytes.to_str(utc.body)? == "\"UTC\""
+    }
+}
+
+
+test "timezone reaches an iframe before its first dispatched task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what:.Evaluate, timezone:"Asia/Tokyo", source:"let f=document.createElement('iframe');document.body.append(f);[f.contentWindow.eval('new Date(0).getHours()'),f.contentWindow.eval('Intl.DateTimeFormat().resolvedOptions().timeZone')]", html:.Some("<body>") })
+        assert std.bytes.to_str(o.body)? == "[9,\"Asia/Tokyo\"]"
+    }
+}
+
+test "a soft settle cutoff cannot satisfy an explicit wait or skip requested actions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what: .Text, settle_ms: 100, timeout_ms: 2500,
+            html: .Some("<p>Hi</p><script>1</script>"), wait_selector: "#never" }
+        assert render(j).fail is .NoSuchElement
+        j.wait_selector = ""
+        j.wait_function = "false"
+        assert render(j).fail is .Timeout
+        j.wait_function = "true"
+        j.wait_selector = "p"
+        assert render(j).ok()
+        j.wait_selector = ""
+        j.wait_function = ""
+        j.actions = [.WaitFor("#never"), .Click("p")]
+        assert render(j).fail is .NoSuchElement
+        j.html = .Some("<p>Hi</p><script>function again(){Promise.resolve().then(again)}again()</script>")
+        j.actions = [.Click("p")]
+        assert render(j).fail is .Timeout
+        j.actions = []
+        j.wait_function = "true"
+        let snapshot = render(j)
+        assert snapshot.ok() && snapshot.notes.contains("page did not settle")
+        j.wait_function = "false"
+        assert render(j).fail is .Timeout
+        j.timeout_ms = 1000
+        j.wait_function = "() => { while (true) {} }"
+        assert render(j).fail is .Timeout
+    }
+}

@@ -1,0 +1,82 @@
+---
+title: Structured extraction
+description: Turn repeated elements into records and tables into CSV.
+---
+
+Give `extract` a JSON object with the keys you want back. A selector
+string reads the first match as text.
+
+## Read related values together
+
+```sh
+blood-browser extract --html '<h1>Menu</h1>
+  <ul><li data-id="6"><a href="/tea">Tea</a> <b>4</b></li>
+      <li data-id="7"><a href="/coffee">Coffee</a></li></ul>' \
+  https://cafe.test/ --spec '{
+    "title": "h1",
+    "items": {
+      "selector": "li", "all": true,
+      "fields": {
+        "id": {"attr": "data-id", "type": "number"},
+        "name": "a",
+        "url": {"selector": "a", "attr": "href", "absolute": true},
+        "price": {"selector": "b", "type": "number"}
+      }
+    }
+  }'
+```
+
+Tea costs `4`. Coffee's price is `null`. Each `li` supplies its own ID
+and scopes the nested selectors, so a missing price can't shift into
+another record.
+
+- Omit `selector` to read the current element. Use `attr` for an attribute.
+- Set `all` to collect matches in document order. No matches gives an
+  empty array. A missing scalar, invalid selector or failed number
+  conversion can give `null`. Check required fields explicitly.
+- Use `type` to choose `text`, `number`, `markdown`, `html` (contents)
+  or `outer_html` (the element too). Treat returned markup as untrusted.
+- With `regex`, use `group` to read a capture or `replace` to substitute
+  all matches before converting the result.
+
+```sh
+blood-browser extract --html '<p>USD 19.50</p>' \
+  --spec '{"amount":{"selector":"p","regex":"[^0-9.]+","replace":"","type":"number"}}'
+```
+
+The result is a number, `19.5`. This pattern assumes positive amounts with
+a decimal point. It would also remove a minus sign.
+
+## Read the page title
+
+```sh
+blood-browser extract --html '<title>River Cafe</title><h1>Menu</h1><p hidden>Draft</p>' \
+  --spec '{"heading":"h1","note":"p","subtitle":"h2"}'
+```
+
+The heading is `"Menu"`. The paragraph matches but has no visible text,
+so `note` is `""`. There is no `h2`, so `subtitle` is `null`.
+
+Use `metadata` to read the document title. Its `title` field is `"River Cafe"`.
+
+```sh
+blood-browser metadata --html '<title>River Cafe</title><h1>Menu</h1><p hidden>Draft</p>'
+```
+
+## Check large results
+
+Limits: 24 nested levels and 100,000 field and match visits, not
+100,000 records. For unexpected nulls near the end, split the spec or
+narrow the root with `--selector`.
+
+## Export tabular data
+
+```sh
+blood-browser tables --format csv -o prices.csv \
+  --html '<table><tr><th>Item<th>USD<tr><td>Tea<td>4</table>'
+```
+
+Open `prices.csv` as text. It has a header and one data row. Without
+`--format csv` the result is a JSON array of tables, each an array of rows
+of strings. Row spans repeat a value; column spans pad with empty cells.
+CSV quotes fields but doesn't protect against spreadsheet formulas.

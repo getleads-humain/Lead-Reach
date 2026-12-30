@@ -1,0 +1,118 @@
+namespace paint
+
+/// Walk the CSS inheritance chain rather than the DOM. It includes
+/// HTML parents, slots and shadow hosts. Inside a use instance a missing
+/// declaration at the referenced root continues at the use site instead.
+priv fn svg_decl(g:Svg,n:base.NodeId,key:u16) -> (u32,bool) {
+    if g.css is .Some(st) {
+        let at = css.style_id(st,n,.None)
+        let stop = if g.boundary.is_some() { css.style_id(st,g.boundary,.None) } else { css.NO_STYLE }
+        while at < st.resolved.len() {
+            if resolved(st,at,key).is_some() { return (at,false) }
+            if at == stop { return (css.NO_STYLE,true) }
+            at = st.resolved[at].parent
+        }
+    }
+    (css.NO_STYLE,false)
+}
+
+priv fn svg_inherited(g:Svg,n:base.NodeId,key:u16,name:str) -> str {
+    if g.css is .Some(st) && css.style_id(st,n,.None) < st.resolved.len() {
+        let (id,through) = svg_decl(g,n,key)
+        if resolved(st,id,key) is .Some(v) { return css.val_text(v) }
+        if through && g.caller is .Some(up) {
+            let value = svg_inherited(up,g.use_site,key,name)
+            if g.external && !up.external && !url_fragment(value).is_empty() { return "" }
+            return value
+        }
+        return ""
+    }
+    // Unstyled image trees (including hand-built paint clients).
+    let at = n
+    while at.is_some() {
+        let raw = prop(g.d,at,name)
+        if !raw.is_empty() && raw != "inherit" { return base.own(raw) }
+        if at == g.boundary && g.caller is .Some(up) { return svg_inherited(up,g.use_site,key,name) }
+        if at == g.root { break }
+        at = g.d.at(at).parent
+    }
+    ""
+}
+
+/// Font data are typed (families, language, lengths) in TextStyle. Use
+/// the text record of the instance parent only for fields that the
+/// referenced subtree never set. A local weight needn't reset the font.
+priv fn svg_text_field(g:Svg,n:base.NodeId,key:u16) -> Option<view css.TextStyle> from { g } {
+    if g.caller is .Some(up) && svg_decl(g,n,key).1 {
+        return svg_text_field(up,g.use_site,key)
+    }
+    text_of(g,n)
+}
+
+priv fn svg_order(g:Svg,n:base.NodeId) -> [u8;3] {
+    let order: [u8;3] = [0,1,2]
+    let value = svg_property(g,n,css.prop.PAINT_ORDER,"paint-order")
+    if value.is_empty() || value == "normal" { return order }
+    let used:u64 = 0
+    for word in value.split(" ") {
+        let part:u8 = match word { "fill" => 0, "stroke" => 1, "markers" => 2, _ => continue }
+        // Move each named operation into place, keeping the others in
+        // their ordinary relative order.
+        let i = used
+        while i < 3 && order[i] != part { i += 1 }
+        if i >= 3 { continue }
+        while i > used { order[i] = order[i-1]; i -= 1 }
+        order[used] = part
+        used += 1
+    }
+    order
+}
+
+priv fn svg_stroke(mut p:Painter,g:Svg,n:base.NodeId,a:Pen,q:raster.Path,bounds:base.Rect) {
+    if (a.stroke.a == 0 && a.paint_stroke.is_none()) || !(a.width > 0.0) { return }
+    let diag = std.f32.sqrt((a.size.w*a.size.w+a.size.h*a.size.h)/2.0)
+    let fixed = a.host.is_some() && fixed_stroke(g,n)
+    let st = raster.Stroke { width:a.width, cap:a.cap, join:a.join,
+        miter:length(svg_property(g,n,css.prop.STROKE_MITERLIMIT,"stroke-miterlimit"),1.0,4.0),
+        dash:svg_dashes(svg_property(g,n,css.prop.STROKE_DASHARRAY,"stroke-dasharray"),a.size,a.em),
+        dash_offset:length(svg_property(g,n,css.prop.STROKE_DASHOFFSET,"stroke-dashoffset"),diag,0.0) }
+    let declared = number_attr(g.d,n,"pathLength",0.0)
+    if declared > 0.0 && !st.dash.is_empty() {
+        // Dashes are in the units that the author measures the path in. Those of a fixed stroke are on the screen.
+        let way = if fixed && a.host is .Some(host) && invert(host) is .Some(back) { back.mul(p.m) } else { base.IDENTITY }
+        // Measured as closely as the stroke is drawn, or a small path enlarged by its viewBox comes out too short.
+        let route = baseline(q.transformed(way),base.IDENTITY,0.01/std.f32.max(stretch(if fixed { a.host ?? p.m } else { p.m }),1.0e-6))
+        if !route.is_empty() {
+            let k = route[route.len()-1].end/declared
+            for v in mut st.dash { v = sane(v*k) }
+            st.dash_offset = sane(st.dash_offset*k)
+        }
+    }
+    let ink = svg_source(g,a.paint_stroke,a,bounds,a.stroke,a.stroke_alpha)
+    if fixed && a.host is .Some(host) { p.c.stroke_fixed(q,st,ink,.SrcOver,host,p.m) } else { p.c.stroke(q,st,ink,.SrcOver) }
+}
+
+/// The most that a transform makes anything longer.
+priv fn stretch(m:base.Affine) -> f32 { std.f32.sqrt(std.f32.max(m.a*m.a+m.b*m.b,m.c*m.c+m.d*m.d)) }
+
+priv fn fixed_stroke(g:Svg,n:base.NodeId) -> bool { svg_property(g,n,css.prop.VECTOR_EFFECT,"vector-effect") == "non-scaling-stroke" }
+
+/// How far a stroke goes out from its path, in the path's units.
+priv fn stroke_reach(p:Painter,g:Svg,n:base.NodeId,a:Pen) -> f32 {
+    if a.host is .Some(host) && a.width > 0.0 && fixed_stroke(g,n) {
+        let small = std.f32.min(std.f32.sqrt(p.m.a*p.m.a+p.m.b*p.m.b),std.f32.sqrt(p.m.c*p.m.c+p.m.d*p.m.d))
+        return a.width*scale_of(host)/std.f32.max(small,1.0e-6)
+    }
+    a.width
+}
+
+priv fn svg_text_ink(mut p:Painter,mut db:fonts.FontDb,g:Svg,n:base.NodeId,a:Pen,q:raster.Path,bounds:base.Rect,depth:u32,mut budget:u32) {
+    for step in svg_order(g,n) {
+        if step == 0 {
+            if a.paint_fill.is_some() && g.d.atoms.text(g.d.at(a.paint_fill).name) == "pattern" {
+                svg_pattern(mut p,mut db,g,a.paint_fill,a,bounds,q,depth+1,mut budget)
+            } else { p.c.fill(q,a.rule,svg_source(g,a.paint_fill,a,bounds,a.fill,a.fill_alpha),.SrcOver) }
+        }
+        if step == 1 { svg_stroke(mut p,g,n,a,q,bounds) }
+    }
+}

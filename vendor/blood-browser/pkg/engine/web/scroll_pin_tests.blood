@@ -1,0 +1,61 @@
+namespace web
+
+test "viewport pins track scrollTo across a relayout, in both client and paint coordinates" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { width:80.0, height:60.0, scripts:true, visuals:false })
+    defer p.close()
+    p.host.set_content("""
+        <!doctype html><body style="margin:0">
+        <div style="background:red;height:90px"></div>
+        <div id="bar" style="position:sticky;top:0;background:lime;height:10px"></div>
+        <div id="pad" style="height:200px"></div>
+        <div id="foot" style="position:fixed;left:0;bottom:0;background:blue;height:10px;width:100%"></div>
+        """, "https://example.test/")
+    let _ = p.evaluate("scrollTo(0,120);pad.style.height='300px'")?
+    assert p.evaluate("[bar.getBoundingClientRect().top,foot.getBoundingClientRect().top]")? == "[0,50]"
+    let shot = p.screenshot(ShotOptions {})?
+    assert shot.px[0] == 0 && shot.px[1] == 255
+    assert shot.px[55 * 80 * 4] == 0 && shot.px[55 * 80 * 4 + 2] == 255
+    assert p.evaluate("scrollTo(0,0);bar.getBoundingClientRect().top")? == "90"
+}
+
+test "element scrollTop pins against the element, not the viewport" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><body style="margin:0">
+        <div style="height:100px"></div><div id=a style="height:120px;overflow:auto">
+        <div id=b style="height:30px;position:sticky;top:3px"></div><div style="height:2000px"></div>
+        </div><div style="height:2000px"></div>
+        """)
+    assert run(mut rt, "a.scrollTop=160;scrollTo(0,40);b.getBoundingClientRect().top") == "63"
+    assert run(mut rt, "b.style.color='blue';b.getBoundingClientRect().top") == "63"
+}
+
+test "RTL document and nested scroll offsets clamp on the left and survive relayout" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><html dir=rtl><body style="margin:0">
+        <div id=a style="width:200px;height:40px;padding:0 10px;overflow:auto;border:2px solid">
+        <div id=c style="width:500px;height:20px"></div></div>
+        <div style="width:1680px;height:20px"></div></body>
+        """)
+    assert run(mut rt, "function read(){return [a.scrollWidth,a.scrollLeft,c.getBoundingClientRect().x,document.documentElement.scrollWidth,scrollX].join()} read()") == "520,0,768,1680,0"
+    assert run(mut rt, "a.scrollLeft=50;scrollTo(100,0);read()") == "520,0,768,1680,0"
+    assert run(mut rt, "a.scrollLeft=-200;scrollTo(-150,0);read()") == "520,-200,1118,1680,-150"
+    assert run(mut rt, "a.scrollLeft=-1000;scrollTo(-500,0);c.style.color='blue';read()") == "520,-300,1468,1680,-400"
+}
+
+test "full page includes overflow left of the RTL viewport, while a viewport shot stays at zero" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { width:80.0,height:60.0,scripts:true,visuals:false })
+    defer p.close()
+    p.host.set_content("""
+        <!doctype html><html dir=rtl><body style="margin:0">
+        <div style="width:120px;height:20px;background:lime"><div style="float:left;width:20px;height:20px;background:red"></div></div>
+        ""","https://example.test/")
+    let viewport = p.screenshot(ShotOptions {})?
+    assert viewport.w == 80 && viewport.px[0] == 0 && viewport.px[1] == 255
+    let full = p.screenshot(ShotOptions { full_page:true })?
+    assert full.w == 120 && full.px[0] == 255 && full.px[1] == 0
+    assert full.px[40 * 4] == 0 && full.px[40 * 4 + 1] == 255
+}

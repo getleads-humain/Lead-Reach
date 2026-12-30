@@ -1,0 +1,141 @@
+/// Fragment the continuous print layout at admissible vertical cuts.
+/// Mandatory breaks take priority over keeps. Keeps longer than a sheet
+/// may fragment; overlapping boxes must never prevent forward progress.
+namespace print
+
+@derive(Copy)
+priv struct Band { top: f32, bottom: f32 }
+@derive(Copy)
+priv struct Header { area: base.Rect, end: f32 }
+@derive(Copy)
+priv struct Page { top: f32, end: f32, header: base.Rect, id: u64 = 0 }
+priv struct Cuts {
+    keeps: Vec<Band> = []
+    atomic: Vec<Band> = []
+    forced: Vec<f32> = []
+    headers: Vec<Header> = []
+    first: f32 = 1.0e9
+    last: f32 = 0.0
+}
+priv fn force(v: str) -> bool { v is "always" | "page" | "left" | "right" | "recto" | "verso" }
+priv fn avoid(v: str) -> bool { v is "avoid" | "avoid-page" }
+priv fn line_count(st: css.Styles, n: base.NodeId, prop: str) -> u32 {
+    let v = css.computed_text(st,n,.None,prop)
+    std.num.clamp((std.num.parse_u64(v) ?? 2),1,10000).to_u32()
+}
+priv fn cuts(t: layout.Tree, st: css.Styles, repeated: [bool]) -> Cuts {
+    let out = Cuts {}
+    for i in 1..t.boxes.len() {
+        if i < repeated.len() && repeated[i] { continue }
+        let b: view layout.LBox = t.boxes[i]
+        if b.kind is .Text | .Inline | .Break | .WordBreak | .Marker | .TableColumn { continue }
+        let r = t.page_rect(i.to_u32())
+        let n = b.node
+        let band = Band { top:r.y,bottom:r.bottom() }
+        if b.kind is .Replaced | .TableRow {
+            out.atomic.push(band)
+            out.first = std.num.min(out.first,r.y)
+        }
+        // The root/body may be stretched to the viewport in quirks mode.
+        // Count actual content, not leading/trailing collapsible margins.
+        let sized = b.style < st.pool.len() && !(st.pool[b.style].height is .Auto)
+        if (sized || b.first == layout.NONE || b.kind is .Replaced | .TableRow) && r.h > 0.0 {
+            out.first = std.num.min(out.first,r.y)
+            out.last = std.num.max(out.last,r.bottom())
+        }
+        if b.kind is .TableGroup && b.style < st.pool.len() && st.pool[b.style].display is .TableHeaderGroup && b.parent < t.boxes.len() {
+            out.headers.push(Header { area:r,end:t.page_rect(b.parent).bottom() })
+        }
+        let before = css.computed_text(st,n,.None,"break-before")
+        let after = css.computed_text(st,n,.None,"break-after")
+        if force(before) { out.forced.push(r.y) }
+        if force(after) {
+            // The after and before declarations at one sibling boundary
+            // produce one break, even if a margin separates the boxes.
+            let boundary = if b.next < t.boxes.len() { std.num.max(r.bottom(),t.page_rect(b.next).y) } else { r.bottom() }
+            out.forced.push(boundary)
+        }
+        if avoid(css.computed_text(st,n,.None,"break-inside")) { out.keeps.push(band) }
+        if b.next < t.boxes.len() {
+            let next = t.page_rect(b.next)
+            if avoid(after) || avoid(css.computed_text(st,t.boxes[b.next].node,.None,"break-before")) {
+                out.keeps.push(Band { top:std.num.max(r.y,r.bottom()-1.0),bottom:std.num.min(next.bottom(),next.y+1.0) })
+            }
+        }
+        if b.lines_to <= b.lines_from || b.lines_to > t.lines.len() { continue }
+        let orphans = line_count(st,n,"orphans")
+        let widows = line_count(st,n,"widows")
+        for j in b.lines_from..b.lines_to {
+            let line = t.lines[j]
+            let a = r.y+line.y
+            out.first = std.num.min(out.first,a)
+            out.last = std.num.max(out.last,a+line.h)
+            out.atomic.push(Band { top:a,bottom:a+line.h })
+            if j-b.lines_from+1 == std.num.min(orphans,b.lines_to-b.lines_from) {
+                out.keeps.push(Band { top:r.y+t.lines[b.lines_from].y,bottom:a+line.h })
+            }
+            if b.lines_to-j == std.num.min(widows,b.lines_to-b.lines_from) {
+                let last = t.lines[b.lines_to-1]
+                out.keeps.push(Band { top:a,bottom:r.y+last.y+last.h })
+            }
+        }
+    }
+    out
+}
+priv fn back(bands: [Band], top: f32, end: f32, room: f32) -> f32 {
+    let at = end
+    for b in bands {
+        if b.top > top+0.01 && b.top < at-0.01 && b.bottom > at+0.01 && b.bottom-b.top <= room+0.01 {
+            at = b.top
+        }
+    }
+    at
+}
+priv fn paginate(t: layout.Tree, st: css.Styles, h: f32, repeated: [bool]) -> Vec<Page> {
+    let c = cuts(t,st,repeated)
+    let top: f32 = 0.0
+    let pages: Vec<Page> = []
+    let bottom = std.num.min(c.last,t.page.h)
+    loop {
+        if pages.len() >= 2000 || pages.len()*t.boxes.len() > 40_000_000 { return [] }
+        let head = base.Rect { x:0.0,y:0.0,w:0.0,h:0.0 }
+        for item in c.headers {
+            if item.area.bottom() <= top+0.01 && top < item.end-0.01 && item.area.h < h*0.5 {
+                head = item.area
+                break
+            }
+        }
+        // Do not let the repeated header force a page-sized row/image
+        // through a cut. Let the original content take priority.
+        if head.h > 0.0 {
+            for b in c.atomic {
+                if b.top < top+0.01 && b.bottom > top+h-head.h && b.bottom <= top+h+0.01 {
+                    head.h = 0.0
+                    break
+                }
+            }
+        }
+        let room = h-head.h
+        let end = top+room
+        let forced = false
+        for y in c.forced {
+            if y > top+0.01 && y > c.first+0.01 && y < end && y < bottom-0.01 {
+                end = y
+                forced = true
+            }
+        }
+        if end < bottom-0.01 {
+            for _ in 0..64 {
+                let old = end
+                if !forced { end = back(c.keeps,top,end,room) }
+                end = back(c.atomic,top,end,room)
+                if old == end { break }
+            }
+        }
+        if !(end > top) { return [] }
+        pages.push(Page { top,end,header:head })
+        if end >= bottom-0.01 { break }
+        top = end
+    }
+    pages
+}

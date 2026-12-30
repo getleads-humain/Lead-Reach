@@ -1,0 +1,33 @@
+/// Push messages as in a browser that has no push service, such as a plain Chromium: pages may ask, nobody is subscribed
+/// and nobody can be. Without the interface a page takes the browser for one that is too old.
+namespace web
+
+/// Never made: a subscription needs a service that delivers.
+pub struct PushSubscription {}
+pub struct PushSubscriptionOptions {}
+
+pub fn ServiceWorkerRegistration_push_manager(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_PUSH_MANAGER) }
+pub fn PushManager_supported_content_encodings() -> Vec<str> { ["aes128gcm", "aesgcm"] }
+pub fn PushManager_get_subscription() -> js.Value { js.NULL }
+pub fn PushManager_permission_state(mut rt: js.Runtime, options: PushSubscriptionOptionsInit) -> js.Value fails { js.Throw } {
+    if !options.user_visible_only { fail dom_error(mut rt, "NotSupportedError", "Push subscriptions that don't enable userVisibleOnly are not supported.") }
+    let word = match page_permission(rt.host, "notifications") { .Granted => "granted", .Denied => "denied", _ => "prompt" }
+    rt.str(word)
+}
+pub fn PushManager_subscribe(mut rt: js.Runtime, options: PushSubscriptionOptionsInit) -> js.Value fails { js.Throw } {
+    if options.application_server_key.is_nullish() {
+        fail dom_error(mut rt, "AbortError", "Registration failed - missing applicationServerKey, and manifest empty or missing")
+    }
+    if !options.user_visible_only { fail dom_error(mut rt, "NotAllowedError", "Registration failed - permission denied") }
+    // Nobody is there to ask, and with leave there is still no service.
+    if !(page_permission(rt.host, "notifications") is .Granted) { fail dom_error(mut rt, "NotAllowedError", "Registration failed - permission denied") }
+    fail dom_error(mut rt, "AbortError", "Registration failed - push service not available")
+}
+pub fn PushSubscription_endpoint() -> str { "" }
+pub fn PushSubscription_unsubscribe() -> js.Value { js.FALSE }
+pub fn PushSubscriptionOptions_user_visible_only() -> bool { true }
+pub fn PushSubscription_expiration_time() -> Option<u64> { .None }
+pub fn PushSubscription_options() -> Handle { NO_HANDLE }
+pub fn PushSubscription_get_key(name: PushEncryptionKeyName) -> js.Value { let _ = name; js.NULL }
+pub fn PushSubscription_to_json(mut rt: js.Runtime) -> js.Value { rt.new_object() }
+pub fn PushSubscriptionOptions_application_server_key() -> js.Value { js.NULL }

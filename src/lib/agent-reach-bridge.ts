@@ -19,6 +19,7 @@ import { proxyRotator, USE_PROXY_ROTATION } from '@/lib/proxy-rotator';
 import { waitForRateLimit, releaseRateLimit, getSDK } from '@/lib/llm'; // Unified rate limiter + SDK with JWT auth
 import { searchWeb, directWebRead } from '@/lib/direct-search';
 import { fetchIPv4 } from '@/lib/network-helpers';
+import { bloodRead } from '@/lib/blood-browser';
 import { isExaConfigured } from '@/lib/env';
 import { exaClient } from '@/lib/exa-sdk';
 
@@ -463,10 +464,39 @@ export async function webRead(url: string, format: 'markdown' | 'text' = 'markdo
         directResult.data.content.slice(0, 2000),
       );
     }
-    // Direct fetch failed — log and fall through to Jina
+    // Direct fetch failed — log and fall through to Blood Browser
     console.warn(`[webRead] Direct fetch failed for ${url.slice(0, 60)}: ${directResult.error?.slice(0, 100)}`);
   } catch (error) {
     console.warn(`[webRead] Direct fetch threw for ${url.slice(0, 60)}: ${error instanceof Error ? error.message : error}`);
+  }
+
+  // ═══ METHOD 1b (FALLBACK): Blood Browser (JS-rendered, no Chromium) ═══
+  // A plain HTTP GET cannot execute a page's JavaScript, so JS-heavy pages
+  // (SPAs, client-rendered marketing sites) come back empty or as a stub.
+  // Blood Browser runs the page in its own engine (vendored at
+  // vendor/blood-browser; upstream https://github.com/context-dot-dev/blood-browser,
+  // MIT — all browser credit belongs to its authors) and returns the
+  // finished Markdown/HTML. Gracefully skipped when the binary is absent.
+  try {
+    const bloodResult = await bloodRead(url, format === 'text' ? 'markdown' : format, { timeoutMs: 25_000 });
+    if (bloodResult.success && bloodResult.data && bloodResult.data.content.trim().length > 0) {
+      return makeResult<WebReadResult>(
+        {
+          url,
+          title: bloodResult.data.title || new URL(url).hostname,
+          content: bloodResult.data.content.slice(0, 50000),
+          wordCount: bloodResult.data.wordCount,
+        },
+        channel,
+        `Blood Browser (${bloodResult.engine ?? 'JS-rendered'})`,
+        bloodResult.data.content.slice(0, 2000),
+      );
+    }
+    if (bloodResult.error && !bloodResult.error.includes('not available')) {
+      console.warn(`[webRead] Blood Browser fallback failed for ${url.slice(0, 60)}: ${bloodResult.error.slice(0, 120)}`);
+    }
+  } catch (error) {
+    console.warn(`[webRead] Blood Browser fallback threw for ${url.slice(0, 60)}: ${error instanceof Error ? error.message : error}`);
   }
 
   // ═══ METHOD 2 (FALLBACK): Jina Reader ═══

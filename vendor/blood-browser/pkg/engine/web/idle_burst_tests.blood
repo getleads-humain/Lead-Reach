@@ -1,0 +1,15 @@
+namespace web
+
+test "only runnable timers coalesce a loaded document's resource scans" {
+    let h = Host.new(net.Handle.offline()?, PageOptions { scripts:true,visuals:false })
+    defer h.close()
+    h.view.scripts.loaded = true
+    let at = now()
+    h.schedule(.Timer,1,1000,false)
+    h.schedule(.Animation,2,0,false)
+    assert !timer_burst(h,at)
+    h.schedule(.Timer,3,0,false)
+    assert timer_burst(h,now())
+    h.cancel_callback(.Timer,3)
+    assert !timer_burst(h,at)
+}

@@ -1,0 +1,26 @@
+namespace app
+
+test "text antialiasing is explicit and survives worker serialization" {
+    provide { std.sys.Host } {
+        let gray = parse_batch(.Screenshot, ["screenshot", "localhost"])?
+        assert !page_options(gray.job).lcd_text
+        let rgb = parse_batch(.Screenshot, ["screenshot", "--text-aa", "lcd", "localhost"])?
+        assert page_options(Job.decode(rgb.job.encode())?).lcd_text
+        let invalid: Option<Batch> = try parse_batch(.Screenshot, ["screenshot", "--text-aa", "auto", "localhost"])
+        assert invalid.is_none()
+    }
+}
+
+test "text-aa is grayscale unless the caller explicitly requests LCD" {
+    provide { std.sys.Host } {
+        let normal = parse_batch(.Screenshot, ["screenshot","example.test"])?
+        assert !page_options(normal.job).lcd_text
+        let rgb = parse_batch(.Screenshot, ["screenshot","--text-aa","lcd","example.test"])?
+        let decoded = Job.decode(rgb.job.encode())?
+        assert page_options(decoded).lcd_text
+        let gray = parse_batch(.Screenshot, ["screenshot","--text-aa=grayscale","example.test"])?
+        assert !gray.job.lcd_text
+        assert read_request(.Screenshot,"","url=example.test&text_aa=lcd")?.job.lcd_text
+        assert refusal(.Screenshot,"","url=example.test&text_aa=auto").contains("grayscale or lcd")
+    }
+}

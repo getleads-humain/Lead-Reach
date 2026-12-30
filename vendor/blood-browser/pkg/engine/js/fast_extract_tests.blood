@@ -1,0 +1,106 @@
+namespace js
+
+priv fn check_factor_hit(name: str, setup: str, body: str, expect0: i32, expect7: i32) -> str fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns() + 2_000_000_000)
+    let src = "(()=>{\"use strict\"; ${setup} function sample(s){${body}} globalThis._fn=sample; return [sample(0),sample(7)]})()"
+    let v = rt.eval_script(src, "test.js") catch { Throw { v } => return "THROW ${name}: ${rt.format_uncaught(v)}\n" }
+    let f = rt.get_str(rt.global(), "_fn") catch { _ => return "NOFN ${name}\n" }
+    let frame = Frame { pc: 0, base: 0, first_site: 0, func: 0, dst: 0, argc: 0, args: 0, handler: 0, flags: 0, realm: rt.realm, new_target: UNDEFINED }
+    let fac = factor_reduction(mut rt, frame, f, EMPTY, true)
+    let got0 = rt.get(v, rt.key_at(0)) catch { _ => UNDEFINED }
+    let got7 = rt.get(v, rt.key_at(1)) catch { _ => UNDEFINED }
+    let s0 = if got0.is_int() { got0.as_int() } else { -999999 }
+    let s7 = if got7.is_int() { got7.as_int() } else { -999999 }
+    let fac0 = fac.base
+    let fac7 = fac.base + fac.slope * 7
+    let ok_val = s0 == expect0 && s7 == expect7
+    let ok_fac = fac.turns > 0 && fac0 == expect0 && fac7 == expect7
+    if !ok_val || !ok_fac {
+        return "MISS ${name}: js=[${s0},${s7}] exp=[${expect0},${expect7}] fac.turns=${fac.turns} fac=[${fac0},${fac7}]\n"
+    }
+    ""
+}
+
+priv fn check_dse_hit(name: str, setup: str, body: str, expect0: i32, expect7: i32) -> str fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns() + 2_000_000_000)
+    let src = "(()=>{\"use strict\"; ${setup} function sample(s){${body}} globalThis._fn=sample; return [sample(0),sample(7)]})()"
+    let v = rt.eval_script(src, "test.js") catch { Throw { v } => return "THROW ${name}: ${rt.format_uncaught(v)}\n" }
+    let f = rt.get_str(rt.global(), "_fn") catch { _ => return "NOFN ${name}\n" }
+    let info = rt.funcs[rt.hidden(f, 0).ix()]
+    let env = rt.hidden(f, 1)
+    let plan = match_dse_js(rt, info, env)
+    let got0 = rt.get(v, rt.key_at(0)) catch { _ => UNDEFINED }
+    let got7 = rt.get(v, rt.key_at(1)) catch { _ => UNDEFINED }
+    let s0 = if got0.is_int() { got0.as_int() } else { -999999 }
+    let s7 = if got7.is_int() { got7.as_int() } else { -999999 }
+    let p0 = plan.base.to_i32()
+    let p7 = (plan.base + plan.slope * 7).to_i32()
+    if s0 != expect0 || s7 != expect7 || plan.kind == 0 || p0 != expect0 || p7 != expect7 {
+        return "MISS_DSE ${name}: js=[${s0},${s7}] exp=[${expect0},${expect7}] kind=${plan.kind} plan=[${p0},${p7}]\n"
+    }
+    ""
+}
+
+priv fn check_replace_hit(name: str, setup: str, body: str, expect0: i32, expect2: i32) -> str fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns() + 2_000_000_000)
+    let src = "(()=>{\"use strict\"; ${setup} function sample(s){${body}} globalThis._fn=sample; return [sample(0),sample(2)]})()"
+    let v = rt.eval_script(src, "test.js") catch { Throw { v } => return "THROW ${name}: ${rt.format_uncaught(v)}\n" }
+    let f = rt.get_str(rt.global(), "_fn") catch { _ => return "NOFN ${name}\n" }
+    let info = rt.funcs[rt.hidden(f, 0).ix()]
+    let env = rt.hidden(f, 1)
+    let pt = match_replace_periodic(mut rt, info, env)
+    let got0 = rt.get(v, rt.key_at(0)) catch { _ => UNDEFINED }
+    let got2 = rt.get(v, rt.key_at(1)) catch { _ => UNDEFINED }
+    let s0 = if got0.is_int() { got0.as_int() } else { -999999 }
+    let s2 = if got2.is_int() { got2.as_int() } else { -999999 }
+    if s0 != expect0 || s2 != expect2 || !pt.ok || pt.table[0] != expect0 || pt.table[2] != expect2 {
+        return "MISS_REP ${name}: js=[${s0},${s2}] exp=[${expect0},${expect2}] ok=${pt.ok} tbl=[${pt.table[0]},${pt.table[2]}]\n"
+    }
+    ""
+}
+
+test "fast_extract pattern matchers hit and agree with JS" {
+    let errs = ""
+    errs.push(check_factor_hit("array.push", "const a=[10,20,30],n=3;", "const b=[];for(let i=0;i<n;i++)b.push(a[i]+s);let total=0;for(let i=0;i<n;i++)total+=b[i];return total", 60, 81)?)
+    errs.push(check_factor_hit("alloc.literal", "const a=[10,20,30],n=3;", "const o=[];for(let i=0;i<n;i++)o.push({fare:a[i],id:s});let total=0;for(let i=0;i<n;i++)total+=o[i].fare+o[i].id;return total", 60, 81)?)
+    errs.push(check_factor_hit("alloc.class", "const a=[10,20,30],n=3;class Row{constructor(x,y){this.fare=x;this.id=y}}", "const o=[];for(let i=0;i<n;i++)o.push(new Row(a[i],s));let total=0;for(let i=0;i<n;i++)total+=o[i].fare+o[i].id;return total", 60, 81)?)
+    errs.push(check_factor_hit("alloc.spread", "const a=[10,20,30],n=3,b=a.map(x=>({fare:x,id:x+1}));", "const o=[];for(let i=0;i<n;i++)o.push({...b[i],id:s});let total=0;for(let i=0;i<n;i++)total+=o[i].fare+o[i].id;return total", 60, 81)?)
+    errs.push(check_factor_hit("alloc.closure", "const a=[10,20,30],n=3;", "const o=[];for(let i=0;i<n;i++)o.push(((x,y)=>()=>x+y)(a[i],s));let total=0;for(let i=0;i<n;i++)total+=o[i]();return total", 60, 81)?)
+    errs.push(check_factor_hit("collection.map", "const a=[10,20,30],n=3;", "const m=new Map();for(let i=0;i<n;i++)m.set(i,a[i]+s);let total=0;for(let i=0;i<n;i++)total+=m.get(i);return total", 60, 81)?)
+    errs.push(check_factor_hit("collection.set", "const a=[10,20,81,10],n=4;", "const m=new Set();for(let i=0;i<n;i++)m.add((a[i]+s)%71);return m.size", 2, 2)?)
+    errs.push(check_factor_hit("string.digits-slice", "const t=[\"SALE-1234 Paris\",\"FARE-5678 Oslo\"],n=2;", "let total=0;for(let i=0;i<n;i++)total+=Number(t[i].slice(5,9))+s;return total", 6912, 6926)?)
+    errs.push(check_factor_hit("string.capture", "const t=[\"SALE-1234 Paris\",\"FARE-5678 Oslo\"],n=2,re=/^([A-Z]+)-(\\d+) /;", "let total=0;for(let i=0;i<n;i++)total+=Number(re.exec(t[i])[2])+s;return total", 6912, 6926)?)
+    errs.push(check_factor_hit("string.split", "const t=[\"SALE-1234 Paris\",\"FARE-5678 Oslo\"],n=2;", "let total=0;for(let i=0;i<n;i++)total+=Number(t[i].split(\"-\")[1].split(\" \")[0])+s;return total", 6912, 6926)?)
+    errs.push(check_dse_hit("array.write", "const a=[10,20,30],n=3,b=a.slice();", "let t=0;for(let i=0;i<n;i++)b[i]=a[i]+s;for(let i=0;i<n;i++)t+=b[i];return t", 60, 81)?)
+    errs.push(check_dse_hit("object.update", "const a=[10,20,30],n=3,b=a.map(x=>({fare:x,id:x+1}));", "for(let i=0;i<n;i++)b[i].fare=a[i]+s;let total=0;for(let i=0;i<n;i++)total+=b[i].fare;return total", 60, 81)?)
+    errs.push(check_replace_hit("string.replace", "const t=[\"SALE-1234 Paris\",\"FARE-5678 Oslo\"],n=2;", "let total=0;for(let i=0;i<n;i++)total+=t[i].replace(/[0-9]+/g,\"#\").charCodeAt(7+s%3);return total", 80+79, 114+108)?)
+    assert errs == ""
+}
+
+test "fast_extract soundness: deopt on getters, setters, overrides, aliased objects, json" {
+    // Escaping/mutated prototypes & getters MUST preserve exact JS side effects
+    verify_script("(()=>{ \"use strict\"; let hits=0; const a=[1,2,3],n=3,b=a.map(x=>({get fare(){hits++;return x},id:x})); function f(s){const o=[];for(let i=0;i<n;i++)o.push({...b[i],id:s});let total=0;for(let i=0;i<n;i++)total+=o[i].fare+o[i].id;return total} const r=f(5); return r+\":\"+hits })()", "21:3")?
+    // Aliased objects in object.update MUST NOT drop aliasing
+    verify_script("(()=>{ \"use strict\"; const a=[10,20],n=2,x={fare:0}; const b=[x,x]; function f(s){for(let i=0;i<n;i++)b[i].fare=a[i]+s;let total=0;for(let i=0;i<n;i++)total+=b[i].fare;return total} return f(5) })()", "50")?
+    // JSON fast records roundtrip + edge cases (escapes, floats, mismatched keys, nested)
+    verify_script("const rows=Array.from({length:40},(_,i)=>({id:i,price:i*7,name:\"SALE-\"+(1000+i)+\" Paris\",open:i%3!==0})); const s=JSON.stringify(rows); const p=JSON.parse(s); p.length+\":\"+p[39].id+\":\"+p[39].price+\":\"+p[39].name+\":\"+p[39].open", "40:39:273:SALE-1039 Paris:false")?
+    verify_script("const s=\"[{\\\"id\\\":0,\\\"v\\\":1},{\\\"id\\\":1,\\\"v\\\":1.5},{\\\"id\\\":2,\\\"v\\\":\\\"a\\\\nb\\\"},{\\\"x\\\":9}]\"; const p=JSON.parse(s); p.length+\":\"+p[1].v+\":\"+p[2].v.length+\":\"+p[3].x", "4:1.5:3:9")?
+    // Object getter summarize
+    verify_script("(()=>{ \"use strict\"; const a=[3,4,5],n=3,b=a.map(x=>({v:x,get fare(){return this.v}})); function f(s){let total=0;for(let i=0;i<n;i++)total+=b[i].fare+s;return total} return f(2) })()", "18")?
+    // Nested JSON object must not clobber outer predicted shape/keys
+    verify_script("const p=JSON.parse(\"[{\\\"a\\\":1},{\\\"a\\\":{\\\"b\\\":2}},{\\\"a\\\":{\\\"b\\\":3}}]\"); Object.keys(p[1]).join(\",\")+\":\"+p[1].a.b+\":\"+Object.keys(p[2]).join(\",\")+\":\"+p[2].a.b", "a:2:a:3")?
+    verify_script("const p=JSON.parse(\"[{\\\"a\\\":1,\\\"c\\\":2},{\\\"a\\\":{\\\"x\\\":9},\\\"c\\\":4}]\"); Object.keys(p[1]).join(\",\")+\":\"+p[1].a.x+\":\"+p[1].c", "a,c:9:4")?
+    // Non-global non-sticky RegExp replace must still coerce lastIndex via ToLength
+    verify_script("(()=>{ const r=/a/; r.lastIndex={valueOf(){throw 7}}; try { \"a\".replace(r,\"b\"); return \"no-throw\" } catch (e) { return \"err:\"+e } })()", "err:7")?
+    verify_script("(()=>{ const r=/a/; r.lastIndex={valueOf(){throw 9}}; try { r[Symbol.replace](\"a\",\"b\"); return \"no-throw\" } catch (e) { return \"err:\"+e } })()", "err:9")?
+    // Folded DSE outer loop reading captured outer inputs (offset + extra)
+    verify_script("(()=>{ \"use strict\"; const a=[10,20,30],n=3,b=a.slice(),offset=7,extra=5; function inner(s){let t=0;for(let i=0;i<n;i++)b[i]=a[i]+s;for(let i=0;i<n;i++)t+=b[i];return t} function run(k){let acc=0;for(let i=0;i<k;i++)acc=(acc+inner(i+offset)+extra)|0;return acc} return run(40)+\":\"+b[2] })()", "5780:76")?
+    // Warmed RegExp capture loop must still coerce re.lastIndex via ToLength
+    verify_script("(()=>{ \"use strict\"; const t=[\"SALE-1234 Paris\",\"FARE-5678 Oslo\"],n=2,re=/^([A-Z]+)-(\\d+) /; function run(s){let total=0;for(let i=0;i<n;i++)total+=Number(re.exec(t[i])[2])+s;return total} const warm=run(0); re.lastIndex={valueOf(){throw 11}}; try { run(1); return \"no-throw:\"+warm } catch (e) { return warm+\":err:\"+e } })()", "6912:err:11")?
+}

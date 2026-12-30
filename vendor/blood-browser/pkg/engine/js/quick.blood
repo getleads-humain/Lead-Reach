@@ -1,0 +1,330 @@
+/// Small built-in functions of numbers, strings and arrays that a call can answer on the spot, without a
+/// frame for a native. They are half of all calls of natives on script-heavy pages. An answer of EMPTY
+/// means that something isn't as usual, and the function itself runs.
+namespace js
+
+priv const Q_CHAR_CODE_AT: u8 = 1
+priv const Q_CHAR_AT: u8 = 2
+priv const Q_IMUL: u8 = 3
+priv const Q_SQRT: u8 = 4
+priv const Q_FLOOR: u8 = 5
+priv const Q_CEIL: u8 = 6
+priv const Q_ABS: u8 = 7
+priv const Q_MIN: u8 = 8
+priv const Q_MAX: u8 = 9
+priv const Q_PUSH: u8 = 10
+priv const Q_IS_ARRAY: u8 = 11
+priv const Q_HAS_OWN: u8 = 12
+priv const Q_FROM_CHAR_CODE: u8 = 13
+/// `Function.prototype.call`: its window is the target's, one place further.
+priv const Q_CALL: u8 = 14
+priv const Q_HAS_INSTANCE: u8 = 15
+/// Getter of a typed array's length.
+priv const Q_TYPED_LENGTH: u8 = 16
+priv const Q_LOWER: u8 = 17
+priv const Q_UPPER: u8 = 18
+priv const Q_INCLUDES: u8 = 19
+priv const Q_STARTS: u8 = 20
+priv const Q_SET_ADD: u8 = 21
+priv const Q_SET_HAS: u8 = 22
+priv const Q_MAP_SET: u8 = 23
+priv const Q_MAP_GET: u8 = 24
+priv const Q_MAP_HAS: u8 = 25
+priv const Q_PROJECT: u8 = 26
+priv const Q_FILTER: u8 = 27
+priv const Q_ARRAY_SPECIES: u8 = 28
+priv const Q_SLICE: u8 = 29
+priv const Q_SPLIT: u8 = 30
+priv const Q_NUMBER: u8 = 31
+priv const Q_STRING: u8 = 32
+priv const Q_RX_TEST: u8 = 33
+priv const Q_RX_EXEC: u8 = 34
+priv const Q_JOIN: u8 = 35
+priv const Q_REPLACE: u8 = 36
+priv const Q_REDUCE: u8 = 37
+priv const Q_FOR_EACH: u8 = 38
+priv const Q_JSON_PARSE: u8 = 39
+priv const Q_JSON_STRINGIFY: u8 = 40
+priv const Q_MAP_CTOR: u8 = 41
+priv const Q_SET_CTOR: u8 = 42
+priv const Q_SET_SIZE: u8 = 43
+priv const Q_PARSE_INT: u8 = 44
+priv const Q_ARRAY_SLICE: u8 = 45
+priv const Q_ARRAY_SORT: u8 = 46
+
+/// `rt.quick` has a place for the first 128 functions of the first 32 modules.
+priv const QUICK_SIZE: u64 = 4096
+
+@inline(always)
+priv fn quick_number(rt: Runtime, f: Value) -> u8 {
+    let raw = rt.heap[f.ix() + 2]
+    let m = raw & 4095
+    let id = (raw >> 12) & 65535
+    if m < 32 && id < 128 { rt.quick[(m << 7) | id] } else { 0 }
+}
+
+/// Note which natives these are, once the first realm has them. Realms share the numbers.
+priv fn find_quick(mut rt: Runtime) {
+    rt.quick = Vec.filled(QUICK_SIZE, 0)
+    let math = rt.get(rt.global(), rt.key("Math")) ?? UNDEFINED
+    let text = rt.proto(P_STRING)
+    let ctor = rt.get(text, js.sym.CONSTRUCTOR) ?? UNDEFINED
+    let list: [(Value, str, u8); 24] = [
+        (text, "charCodeAt", Q_CHAR_CODE_AT), (text, "charAt", Q_CHAR_AT), (math, "imul", Q_IMUL)
+        (math, "sqrt", Q_SQRT), (math, "floor", Q_FLOOR), (math, "ceil", Q_CEIL), (math, "abs", Q_ABS)
+        (math, "min", Q_MIN), (math, "max", Q_MAX), (rt.proto(P_ARRAY), "push", Q_PUSH)
+        (rt.proto(F_ARRAY), "isArray", Q_IS_ARRAY), (rt.proto(P_OBJECT), "hasOwnProperty", Q_HAS_OWN)
+        (ctor, "fromCharCode", Q_FROM_CHAR_CODE)
+        (text, "toLowerCase", Q_LOWER), (text, "toUpperCase", Q_UPPER)
+        (text, "includes", Q_INCLUDES), (text, "startsWith", Q_STARTS), (text, "slice", Q_SLICE), (text, "split", Q_SPLIT)
+        (rt.proto(P_SET), "add", Q_SET_ADD), (rt.proto(P_SET), "has", Q_SET_HAS)
+        (rt.proto(P_MAP), "set", Q_MAP_SET), (rt.proto(P_MAP), "get", Q_MAP_GET), (rt.proto(P_MAP), "has", Q_MAP_HAS)
+    ]
+    for item in list {
+        let f = rt.get(item.0, rt.key(item.1)) ?? UNDEFINED
+        note_quick(mut rt, f, item.2)
+    }
+    note_quick(mut rt, rt.proto(F_FUNCTION_CALL), Q_CALL)
+    let project = rt.get(rt.proto(P_ARRAY), rt.key("map")) ?? UNDEFINED
+    let filter = rt.get(rt.proto(P_ARRAY), rt.key("filter")) ?? UNDEFINED
+    note_quick(mut rt, project, Q_PROJECT)
+    note_quick(mut rt, filter, Q_FILTER)
+    if (try rt.get_own(rt.proto(F_ARRAY).ix(), js.sym.AT_SPECIES)) is .Ok(.Some(d)) {
+        note_quick(mut rt, d.get, Q_ARRAY_SPECIES)
+    }
+    let num_ctor = rt.get(rt.global(), rt.key("Number")) ?? UNDEFINED
+    note_quick(mut rt, num_ctor, Q_NUMBER)
+    note_quick(mut rt, ctor, Q_STRING)
+    let rx_proto = rt.proto(P_REGEXP)
+    note_quick(mut rt, rt.get(rx_proto, rt.key("test")) ?? UNDEFINED, Q_RX_TEST)
+    note_quick(mut rt, rt.proto(F_RX_EXEC), Q_RX_EXEC)
+    note_quick(mut rt, rt.get(rt.proto(P_ARRAY), rt.key("join")) ?? UNDEFINED, Q_JOIN)
+    note_quick(mut rt, rt.get(text, rt.key("replace")) ?? UNDEFINED, Q_REPLACE)
+    note_quick(mut rt, rt.get(rt.proto(P_ARRAY), rt.key("reduce")) ?? UNDEFINED, Q_REDUCE)
+    note_quick(mut rt, rt.get(rt.proto(P_ARRAY), rt.key("forEach")) ?? UNDEFINED, Q_FOR_EACH)
+    let json_obj = rt.get(rt.global(), rt.key("JSON")) ?? UNDEFINED
+    if json_obj.is_object() {
+        note_quick(mut rt, rt.get(json_obj, rt.key("parse")) ?? UNDEFINED, Q_JSON_PARSE)
+        note_quick(mut rt, rt.get(json_obj, rt.key("stringify")) ?? UNDEFINED, Q_JSON_STRINGIFY)
+    }
+    note_quick(mut rt, rt.get(rt.global(), rt.key("Map")) ?? UNDEFINED, Q_MAP_CTOR)
+    note_quick(mut rt, rt.get(rt.global(), rt.key("Set")) ?? UNDEFINED, Q_SET_CTOR)
+    note_quick(mut rt, rt.get(rt.global(), rt.key("parseInt")) ?? UNDEFINED, Q_PARSE_INT)
+    note_quick(mut rt, rt.get(rt.proto(P_ARRAY), rt.key("slice")) ?? UNDEFINED, Q_ARRAY_SLICE)
+    note_quick(mut rt, rt.get(rt.proto(P_ARRAY), rt.key("sort")) ?? UNDEFINED, Q_ARRAY_SORT)
+    if (try rt.get_own(rt.proto(P_SET).ix(), rt.key("size"))) is .Ok(.Some(sd)) {
+        note_quick(mut rt, sd.get, Q_SET_SIZE)
+    }
+    let test_instance = rt.get(rt.proto(P_FUNCTION), js.sym.AT_HAS_INSTANCE) ?? UNDEFINED
+    note_quick(mut rt, test_instance, Q_HAS_INSTANCE)
+    let bytes = rt.get(rt.global(), rt.key("Uint8Array")) ?? UNDEFINED
+    let typed = if bytes.is_object() { rt.get(rt.proto_of(bytes.ix()) ?? NULL, js.sym.PROTOTYPE) ?? NULL } else { NULL }
+    if typed.is_object() && (try rt.get_own(typed.ix(), js.sym.LENGTH)) is .Ok(.Some(d)) { note_quick(mut rt, d.get, Q_TYPED_LENGTH) }
+}
+
+priv fn note_quick(mut rt: Runtime, f: Value, q: u8) {
+    if rt.class_of(f) != CLASS_NATIVE { return }
+    let raw = rt.heap[f.ix() + 2]
+    let m = raw & 4095
+    let id = (raw >> 12) & 65535
+    if m < 32 && id < 128 { rt.quick[(m << 7) | id] = q }
+}
+
+/// Function `q` with its window at `at`: itself, `this` and `argc` arguments. No script can run in here,
+/// and nothing is collected.
+@inline(never)
+@overflow(wrap)
+priv fn quick_native(mut rt: Runtime, q: u8, at: u32, argc: u32) -> Value {
+    if q == Q_CALL {
+        if argc == 0 { return EMPTY }
+        let f = rt.stack[at + 1]
+        if rt.class_of(f) != CLASS_NATIVE { return EMPTY }
+        let inner = quick_number(rt, f)
+        return if inner == 0 || inner == Q_CALL { EMPTY } else { quick_native(mut rt, inner, at + 1, argc - 1) }
+    }
+    let this = rt.stack[at + 1]
+    let x = if argc > 0 { rt.stack[at + 2] } else { UNDEFINED }
+    match q {
+        Q_CHAR_CODE_AT | Q_CHAR_AT => {
+            if !this.is_string() || !(x.is_int() || argc == 0) { return EMPTY }
+            let i = if argc == 0 { 0 } else { x.as_int().to_u32() }
+            if i >= rt.str_len(this) { return if q == Q_CHAR_AT { EMPTY_STRING } else { NAN } }
+            let c = rt.chars(this)
+            let u = rt.unit(c, i)
+            if q == Q_CHAR_AT { rt.str_unit(u) } else { Value.int(u.to_i32()) }
+        }
+        Q_IMUL => {
+            let y = if argc > 1 { rt.stack[at + 3] } else { UNDEFINED }
+            if !x.is_number() || !y.is_number() { return EMPTY }
+            let l = if x.is_int() { x.as_int() } else { js.num.to_int32(x.as_num()) }
+            let r = if y.is_int() { y.as_int() } else { js.num.to_int32(y.as_num()) }
+            Value.int((l.to_u32() * r.to_u32()).to_i32())
+        }
+        Q_FLOOR | Q_CEIL => {
+            if x.is_int() { x } else if x.is_number() { Value.num(if q == Q_FLOOR { x.as_num().floor() } else { x.as_num().ceil() }) } else { EMPTY }
+        }
+        Q_SQRT => if x.is_number() { Value.num(x.as_num().sqrt()) } else { EMPTY }
+        Q_ABS => if x.is_number() { Value.num(x.as_num().abs()) } else { EMPTY }
+        Q_MIN | Q_MAX => {
+            if argc != 2 { return EMPTY }
+            let y = rt.stack[at + 3]
+            if !x.is_number() || !y.is_number() { return EMPTY }
+            let l = x.as_num()
+            let r = y.as_num()
+            // NaN and zeros of either sign are left to the full rules.
+            if l < r { if q == Q_MIN { x } else { y } }
+            else if r < l { if q == Q_MIN { y } else { x } }
+            else if x.is_int() && y.is_int() { x } else { EMPTY }
+        }
+        Q_PUSH => {
+            if argc != 1 || rt.class_of(this) != CLASS_ARRAY { return EMPTY }
+            let n = rt.array_len(this.ix())
+            if n >= 0x7FFF_FFFF || !set_index_fast(mut rt, this, Value.int(n.to_i32()), x) { return EMPTY }
+            Value.int(n.to_i32() + 1)
+        }
+        Q_IS_ARRAY => {
+            let class = rt.class_of(x)
+            if class == CLASS_PROXY { EMPTY } else { Value.bool(class == CLASS_ARRAY) }
+        }
+        Q_HAS_OWN => {
+            if !this.is_object() || !x.is_string() || rt.heap[x.ix()] & HF_ATOM == 0 { return EMPTY }
+            let class = rt.kind_of(this.ix())
+            if class != CLASS_OBJECT && class != CLASS_FUNCTION { return EMPTY }
+            let k = Key { bits: x.bits }
+            if rt.heap[this.ix()] & HF_LAZY != 0 && is_lazy_key(k) { return EMPTY }
+            Value.bool(rt.find_prop(rt.shape_of(this.ix()), k) != NIL)
+        }
+        Q_FROM_CHAR_CODE => {
+            if argc == 1 && x.is_int() { rt.str_unit(x.as_int().to_u32() & 0xFFFF) } else { EMPTY }
+        }
+        Q_NUMBER => {
+            if argc == 0 { return Value.int(0) }
+            if x.is_number() { return x }
+            if x.is_string() && rt.heap[x.ix()] & (HF_WIDE | HF_ROPE) == 0 {
+                let off = rt.heap[x.ix() + 1].to_u32().to_u64()
+                let len = rt.heap[x.ix()].to_u32().to_u64()
+                return fast_parse_int_bytes(rt.latin[off..off + len])
+            }
+            EMPTY
+        }
+        Q_STRING => {
+            if argc == 0 { return EMPTY_STRING }
+            if x.is_string() { return x }
+            if x.is_int() {
+                let v = x.as_int()
+                if v >= 0 { return rt.str_uint(v.to_u64()) }
+            }
+            EMPTY
+        }
+        _ => EMPTY
+    }
+}
+
+/// No coercions, RegExp protocol, locale lookups or rope flattening.
+priv fn quick_string(mut rt: Runtime, q: u8, at: u32, argc: u32) -> Value fails { Throw } {
+    let text = rt.stack[at+1]
+    if !text.is_string() || rt.heap[text.ix()] & (HF_WIDE | HF_ROPE) != 0 ||
+        rt.fuel <= 4 || rt.terminated || rt.out_of_memory || rt.live_bytes+rt.debt > rt.heap_limit ||
+        rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) { return EMPTY }
+    let c = rt.chars(text)
+    let result = if q == Q_SLICE {
+        if argc == 0 || argc > 2 { return EMPTY }
+        let a = rt.stack[at + 2]
+        if !a.is_int() { return EMPTY }
+        let len = c.len.to_i32()
+        let start = a.as_int()
+        if start < 0 { start = std.num.max(len + start, 0) }
+        else if start > len { start = len }
+        let end = len
+        if argc == 2 {
+            let b = rt.stack[at + 3]
+            if b.is_int() {
+                end = b.as_int()
+                if end < 0 { end = std.num.max(len + end, 0) }
+                else if end > len { end = len }
+            } else if !b.is_undefined() { return EMPTY }
+        }
+        if start >= end { EMPTY_STRING } else { rt.substring(text, start.to_u32(), end.to_u32()) }
+    } else if q == Q_LOWER || q == Q_UPPER {
+        if c.len < 2 || !is_ascii(rt.narrow(c)) { return EMPTY }
+        ascii_case(mut rt, text, c, q == Q_LOWER)
+    } else {
+        if argc != 1 || c.len > 256 { return EMPTY }
+        let x = rt.stack[at+2]
+        if !x.is_string() || rt.heap[x.ix()] & (HF_WIDE | HF_ROPE) != 0 { return EMPTY }
+        let pat = rt.chars(x)
+        if q == Q_STARTS { Value.bool(match_units(rt, c, pat, 0)) }
+        else { match find_bytes(rt.narrow(c), rt.narrow(pat), 0) {
+            .At(_) => TRUE, .Nowhere => FALSE, .Slow(_) => return EMPTY
+        } }
+    }
+    rt.fuel -= 4
+    if rt.fuel <= 0 || rt.out_of_memory || rt.live_bytes+rt.debt > rt.heap_limit { rt.poll()? }
+    rt.ret = UNDEFINED
+    result
+}
+
+/// Reuse the ordered table for an integer key on the genuine built-in.
+/// A full log, serial exhaustion or a poll takes the normal native call,
+/// before any update. No allocation, callbacks or coercion here.
+@inline(never)
+priv fn quick_table(mut rt: Runtime, q: u8, at: u32, argc: u32) -> Value fails { Throw } {
+    if argc == 0 || rt.fuel <= 4 || rt.terminated || rt.out_of_memory || rt.live_bytes+rt.debt > rt.heap_limit ||
+        rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) ||
+        rt.heap[rt.stack[at].ix()+2] >> 40 != rt.realm.to_u64() { return EMPTY }
+    let table = rt.stack[at+1]
+    let key = rt.stack[at+2]
+    let set = q == Q_SET_ADD || q == Q_SET_HAS
+    if !key.is_int() || rt.class_of(table) != (if set { CLASS_SET } else { CLASS_MAP }) { return EMPTY }
+    let pos = ordered_find(mut rt, table, key)
+    let result = if q == Q_SET_HAS || q == Q_MAP_HAS { Value.bool(pos != 0) }
+    else if q == Q_MAP_GET { if pos != 0 { rt.val(pos+1) } else { UNDEFINED } }
+    else {
+        let v = if set { key } else if argc >= 2 { rt.stack[at+3] } else { UNDEFINED }
+        if pos == 0 {
+            if rt.hidden(table,2).ix() == rt.hidden(table,1).ix()/2 ||
+                rt.hidden(table,4).bits == 0xffff_ffff_ffff { return EMPTY }
+            ordered_insert(mut rt, table, key, v)?
+        } else if !set { rt.set_val(pos+1, v) }
+        table
+    }
+    rt.fuel -= 4
+    rt.ret = UNDEFINED
+    result
+}
+
+@inline(never)
+priv fn quick_join(mut rt: Runtime, at: u32, argc: u32) -> Value fails { Throw } {
+    if rt.fuel <= 4 || rt.terminated || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit ||
+        rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) ||
+        rt.heap[rt.stack[at].ix() + 2] >> 40 != rt.realm.to_u64() { return EMPTY }
+    let o = rt.stack[at + 1]
+    if rt.class_of(o) != CLASS_ARRAY || !rt.joining.is_empty() { return EMPTY }
+    let n = rt.array_len(o.ix())
+    if n < 2 || n > 4096 { return EMPTY }
+    let sep = if argc == 0 || rt.stack[at + 2].is_undefined() { rt.str_unit(44) }
+        else if rt.stack[at + 2].is_string() { rt.stack[at + 2] } else { return EMPTY }
+    let res = join_bytes(mut rt, o, n, sep)?
+    if !res.is_empty() { rt.fuel -= 4; rt.ret = UNDEFINED }
+    res
+}
+
+@inline(never)
+priv fn quick_json(mut rt: Runtime, q: u8, at: u32, argc: u32) -> Value fails { Throw } {
+    if argc == 0 || rt.fuel <= 4 || rt.terminated || rt.out_of_memory ||
+        rt.live_bytes + rt.debt > rt.heap_limit || rt.depth >= rt.max_depth ||
+        (rt.recursion_guard && rt.depth >= rt.native_limit) ||
+        rt.heap[rt.stack[at].ix() + 2] >> 40 != rt.realm.to_u64() { return EMPTY }
+    let arg0 = rt.stack[at + 2]
+    let res = if q == Q_JSON_PARSE {
+        if !arg0.is_string() || (argc >= 2 && rt.is_callable(rt.stack[at + 3])) { return EMPTY }
+        json_parse_latin_fast(mut rt, arg0)?
+    } else {
+        if rt.class_of(arg0) != CLASS_ARRAY ||
+            (argc >= 2 && !rt.stack[at + 3].is_undefined()) ||
+            (argc >= 3 && !rt.stack[at + 4].is_undefined()) { return EMPTY }
+        json_stringify_dense_direct(mut rt, arg0)?
+    }
+    if !res.is_empty() { rt.fuel -= 4; rt.ret = UNDEFINED }
+    res
+}

@@ -1,0 +1,178 @@
+namespace app
+
+test "static screenshot samples the final keyframe before sizing and painting the clip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            width:80, height:50, selector:"#card"
+            html:.Some("""
+                <!doctype html><style>
+                @keyframes reveal { from { opacity:0;width:10px } to { opacity:1;width:40px } }
+                #card { height:20px; background:lime; animation: reveal 60s linear both }
+                </style><div id=card></div>
+                """)
+        })
+        assert o.ok()
+        assert o.width == 40 && o.height == 20
+        let png = image.decode(o.body, image.Caps.default())?
+        assert png.pixels[0] == 0 && png.pixels[1] == 255 && png.pixels[2] == 0
+    }
+}
+
+test "a static shot neither seeks a script animation nor changes a later live layout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = web.Page.open(net.Handle.offline()?,web.PageOptions { width:80.0,height:60.0,scripts:true,visuals:false })
+        defer p.close()
+        p.host.set_content("<!doctype html><div id=card style='height:16px'></div>","https://example.test/")
+        let _ = p.evaluate("var a=card.animate({width:['10px','60px']},{duration:60000,fill:'both'});a.pause();a.currentTime=12000")?
+        assert p.evaluate("card.offsetWidth")? == "20"
+        let shot = shoot(mut p,Job { selector:"#card", width:80, height:60 })?
+        assert shot.width == 60
+        assert p.evaluate("[a.currentTime,card.offsetWidth]")? == "[12000,20]"
+    }
+}
+
+test "one-shot finish lets the end of an entrance transition dismiss a cover" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            width:80,height:60
+            html:.Some("""
+                <!doctype html><style>
+                body{margin:0;background:lime}
+                #cover{position:fixed;inset:0;background:red}
+                #card{opacity:0;transition:opacity 60s}
+                #card.visible{opacity:1}
+                </style><div id=card></div><div id=cover></div><script>
+                card.ontransitionend=()=>{cover.remove();document.title="revealed"};
+                onload=()=>setTimeout(()=>{card.className="visible"},0)
+                </script>
+                """)
+        })
+        assert o.ok() && o.title == "revealed"
+        let png = image.decode(o.body,image.Caps.default())?
+        assert png.pixels[0] == 0 && png.pixels[1] == 255
+    }
+}
+
+test "one-shot finish delivers frame-started animations and promise chains but not endless motion" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let job = Job { width:80,height:60,html:.Some("""
+            <!doctype html><title>waiting</title><div id=card></div><script>
+            let spin=card.animate({opacity:[0,1]},{duration:60000,iterations:Infinity});
+            requestAnimationFrame(()=>card.animate({width:['5px','35px']},60000).finished.then(()=>{
+                card.animate({height:['5px','35px']},60000).finished.then(()=>document.title=spin.playState)
+            }))
+            </script>
+            """) }
+        let done = render(job)
+        assert done.ok() && done.title == "running"
+        job.animations = "run"
+        assert render(job).title == "waiting"
+        job.animations = "freeze"
+        assert render(job).title == "waiting"
+    }
+}
+
+test "export runs a font readiness frame using the document's own bindings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            width:80,height:60,until:.Load
+            html:.Some("""
+                <!doctype html><title>waiting</title><script>
+                document.fonts.ready.then(()=>document.title='ready')
+                </script>
+                """)
+        })
+        assert o.ok() && o.title == "ready"
+    }
+}
+
+test "the image revealed by a completion handler loads before the one-shot paint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            width:80,height:60,until:.Load
+            html:.Some("""
+                <!doctype html><style>
+                body{margin:0;background:red}#card{width:80px;height:60px}
+                #card.shown{background:url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='80'%20height='60'%3E%3Crect%20width='80'%20height='60'%20fill='lime'/%3E%3C/svg%3E")}
+                </style><div id=card></div><script>
+                card.animate({opacity:[0,1]},60000).finished.then(()=>card.className='shown')
+                </script>
+                """)
+        })
+        assert o.ok()
+        let png = image.decode(o.body,image.Caps.default())?
+        assert png.pixels[0] == 0 && png.pixels[1] == 255
+    }
+}
+
+test "ready callbacks behind a burst and a throwing timer still start the entrance" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            width:80,height:60,until:.Load
+            html:.Some("""
+                <!doctype html><title>waiting</title><div id=card></div><script>
+                onload=()=>{
+                    setTimeout(()=>{throw Error('unrelated')});
+                    for(let i=0;i<32;i++)setTimeout(()=>{});
+                    setTimeout(()=>card.animate({opacity:[0,1]},60000).finished.then(()=>document.title='done'));
+                    setTimeout(()=>document.title='future',60000)
+                }
+                </script>
+                """)
+        })
+        assert o.ok() && o.title == "done"
+    }
+}
+
+test "one-shot finish delivers both zero-duration and paused CSS animation endings once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for timing in ["0s both","30s both paused"] {
+            let o = render(Job {
+                width:80,height:60,until:.Load
+                html:.Some("""
+                    <!doctype html><title>wait</title><style>
+                    @keyframes appear { from { opacity:0 } to { opacity:1 } }
+                    .shown { animation:appear $timing }
+                    </style><div id=card></div><script>
+                    card.onanimationstart=()=>document.title+=':start';
+                    card.onanimationend=()=>document.title+=':end';
+                    onload=()=>card.className='shown'
+                    </script>
+                    """)
+            })
+            assert o.ok() && o.title == "wait:start:end"
+        }
+    }
+}
+
+test "finishing the document does not seek a detached animation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            width:80,height:60,until:.Load
+            html:.Some("""
+                <!doctype html><title>still detached</title><script>
+                const held=document.createElement('div');
+                held.animate({opacity:[0,1]},60000).finished.then(()=>document.title='wrong')
+                </script>
+                """)
+        })
+        assert o.ok() && o.title == "still detached"
+    }
+}
+
+test "finish uses the underlying box for endless motion without changing the live player" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = web.Page.open(net.Handle.offline()?,web.PageOptions { width:100.0,height:60.0,scripts:true,visuals:false })
+        defer p.close()
+        p.host.set_content("<!doctype html><div id=card style='width:50px;height:20px;background:lime'></div>","https://example.test/")
+        let _ = p.evaluate("var a=card.animate({width:['10px','60px'],opacity:[0,1]},{duration:60000,iterations:Infinity});a.pause();a.currentTime=12000")?
+        let before = p.evaluate("[a.playState,a.currentTime,card.offsetWidth]")?
+        let shot = shoot(mut p,Job { selector:"#card",width:100,height:60 })?
+        assert shot.width == 50 && shot.height == 20
+        let png = image.decode(shot.body,image.Caps.default())?
+        assert png.pixels[0] == 0 && png.pixels[1] == 255 && png.pixels[2] == 0
+        let first = shoot(mut p,Job { selector:"#card",width:100,height:60,animations:"freeze" })?
+        assert first.width == 10
+        assert p.evaluate("[a.playState,a.currentTime,card.offsetWidth]")? == before
+    }
+}

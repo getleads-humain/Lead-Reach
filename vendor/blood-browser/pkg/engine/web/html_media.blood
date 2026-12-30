@@ -1,0 +1,369 @@
+/// Explicit load() can read PCM WAV metadata. No decoder or playback is available.
+namespace web
+
+pub struct TimeRanges {}
+pub struct MediaError {}
+
+pub fn Audio_new(mut d: dom.Document, src: Option<str>) -> base.NodeId {
+    let n = d.create_element("audio")
+    let a = d.atoms.intern("preload")
+    d.set_attr(n, a, "auto")
+    if src is .Some(url) { d.set_attr(n, base.atom.SRC, url) }
+    n
+}
+
+pub fn HTMLMediaElement_current_src(mut rt: js.Runtime, this: base.NodeId) -> str {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].url.clone()
+}
+pub fn HTMLMediaElement_ready_state(mut rt: js.Runtime, this: base.NodeId) -> u16 {
+    let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].duration.is_finite() { 1 } else { 0 }
+}
+pub fn HTMLMediaElement_network_state(rt: js.Runtime, this: base.NodeId) -> u16 { media_network_state(rt.host, this) }
+priv fn media_network_state(h: Host, this: base.NodeId) -> u16 {
+    if h.html_api.media_ix.get_view(html_key(h, this)) is .Some(i) { return h.html_api.media[i].network }
+    0
+}
+pub fn HTMLMediaElement_error(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    if media_network_state(rt.host, this) == 3 { add_media_error(mut rt, MediaError {}) } else { NO_HANDLE }
+}
+pub fn MediaError_code() -> u16 { 4 }
+pub fn MediaError_message() -> str { "No supported media decoder" }
+pub fn HTMLMediaElement_seeking() -> bool { false }
+pub fn HTMLMediaElement_ended() -> bool { false }
+pub fn HTMLMediaElement_paused() -> bool { true }
+pub fn HTMLMediaElement_duration(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].duration
+}
+pub fn HTMLMediaElement_pause() {}
+pub fn HTMLMediaElement_play(mut rt: js.Runtime) -> js.Value fails { js.Throw } { fail html_error(mut rt, "NotSupportedError") }
+pub fn HTMLMediaElement_load(mut rt: js.Runtime, this: base.NodeId) {
+    HTMLMediaElement_set_current_time(mut rt, this, 0.0)
+    media_request(mut rt.host, this)
+}
+pub fn HTMLVideoElement_video_width() -> u32 { 0 }
+pub fn HTMLVideoElement_video_height() -> u32 { 0 }
+pub fn HTMLMediaElement_buffered(mut rt: js.Runtime) -> Handle { add_time_ranges(mut rt, TimeRanges {}) }
+pub fn HTMLMediaElement_played(mut rt: js.Runtime) -> Handle { add_time_ranges(mut rt, TimeRanges {}) }
+pub fn HTMLMediaElement_seekable(mut rt: js.Runtime) -> Handle { add_time_ranges(mut rt, TimeRanges {}) }
+pub fn TimeRanges_length() -> u32 { 0 }
+pub fn TimeRanges_start(mut rt: js.Runtime, i: u32) -> f64 fails { js.Throw } { let _ = i; fail html_error(mut rt, "IndexSizeError") }
+pub fn TimeRanges_end(mut rt: js.Runtime, i: u32) -> f64 fails { js.Throw } { let _ = i; fail html_error(mut rt, "IndexSizeError") }
+
+pub struct HtmlMedia {
+    pub volume: f64 = 1.0
+    pub muted: bool = false
+    pub pitch: bool = true
+    pub rate: f64 = 1.0
+    pub default_rate: f64 = 1.0
+    pub time: f64 = 0.0
+    pub source: Option<js.Root> = .None
+    pub tracks: Option<js.Root> = .None
+    pub track: Option<js.Root> = .None
+    pub node: base.NodeId = base.NO_NODE
+    pub candidates: Vec<(base.NodeId, str)> = []
+    pub candidate: base.NodeId = base.NO_NODE
+    pub generation: u64 = 0
+    /// NETWORK_EMPTY, NETWORK_IDLE, NETWORK_LOADING, NETWORK_NO_SOURCE
+    pub network: u16 = 0
+    pub url: str = ""
+    pub duration: f64 = std.f64.NAN
+}
+priv fn media_ix(mut h: Host, n: base.NodeId) -> u32 {
+    let key = html_key(h, n)
+    if h.html_api.media_ix.get_view(key) is .Some(i) { return i.to_owned() }
+    let i = h.html_api.media.len().to_u32()
+    h.html_api.media_ix.insert(key, i)
+    h.html_api.media.push(HtmlMedia { node: n, muted: has_html(h.doc, n, "muted") })
+    i
+}
+pub fn HTMLMediaElement_volume(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].volume
+}
+pub fn HTMLMediaElement_set_volume(mut rt: js.Runtime, this: base.NodeId, value: f64) fails { js.Throw } {
+    if value < 0.0 || value > 1.0 { fail html_error(mut rt, "IndexSizeError") }
+    let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].volume != value {
+        rt.host.html_api.media[i].volume = value
+        let _ = html_event(mut rt, this, "volumechange", false, false)
+    }
+}
+pub fn HTMLMediaElement_muted(mut rt: js.Runtime, this: base.NodeId) -> bool {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].muted
+}
+pub fn HTMLMediaElement_set_muted(mut rt: js.Runtime, this: base.NodeId, v: bool) {
+    let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].muted != v {
+        rt.host.html_api.media[i].muted = v
+        let _ = html_event(mut rt, this, "volumechange", false, false)
+    }
+}
+pub fn HTMLMediaElement_fast_seek(mut rt: js.Runtime, this: base.NodeId, time: f64) { HTMLMediaElement_set_current_time(mut rt, this, time) }
+pub fn HTMLMediaElement_current_time(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].time
+}
+pub fn HTMLMediaElement_set_current_time(mut rt: js.Runtime, this: base.NodeId, value: f64) {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].time = value
+}
+pub fn HTMLMediaElement_playback_rate(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].rate
+}
+pub fn HTMLMediaElement_set_playback_rate(mut rt: js.Runtime, this: base.NodeId, value: f64) {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].rate = value
+}
+pub fn HTMLMediaElement_default_playback_rate(mut rt: js.Runtime, this: base.NodeId) -> f64 {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].default_rate
+}
+pub fn HTMLMediaElement_set_default_playback_rate(mut rt: js.Runtime, this: base.NodeId, value: f64) {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].default_rate = value
+}
+pub fn HTMLMediaElement_preserves_pitch(mut rt: js.Runtime, this: base.NodeId) -> bool {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].pitch
+}
+pub fn HTMLMediaElement_set_preserves_pitch(mut rt: js.Runtime, this: base.NodeId, value: bool) {
+    let i = media_ix(mut rt.host, this)
+    rt.host.html_api.media[i].pitch = value
+}
+
+pub fn HTMLMediaElement_src_object(mut rt: js.Runtime, this: base.NodeId) -> js.Value {
+    let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].source is .Some(root) { rt.rooted(root) } else { js.NULL }
+}
+pub fn HTMLMediaElement_set_src_object(mut rt: js.Runtime, this: base.NodeId, value: js.Value) fails { js.Throw } {
+    let r = unwrap(rt, value)
+    if !value.is_nullish() && r.cls != CLS_BLOB && r.cls != CLS_FILE { fail rt.type_error("Unsupported media provider") }
+    let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].source is .Some(root) { rt.unroot(root) }
+    let source: Option<js.Root> = if value.is_nullish() { .None } else { .Some(rt.root(value)) }
+    rt.host.html_api.media[i].source = source
+}
+pub fn HTMLMediaElement_get_start_date(mut rt: js.Runtime) -> js.Value {
+    let v = rt.new_object_with(rt.proto(js.P_DATE), js.CLASS_DATE, 1)
+    rt.set_hidden(v, 0, js.NAN)
+    v
+}
+
+pub struct VideoPlaybackQuality { pub created: f64 = 0.0 }
+pub fn HTMLVideoElement_get_video_playback_quality(mut rt: js.Runtime) -> Handle {
+    let created = Performance_now(rt)
+    add_video_playback_quality(mut rt, VideoPlaybackQuality { created })
+}
+pub fn VideoPlaybackQuality_creation_time(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.video_playback_quality.at[this.ix].created }
+pub fn VideoPlaybackQuality_dropped_video_frames() -> u32 { 0 }
+pub fn VideoPlaybackQuality_total_video_frames() -> u32 { 0 }
+pub fn VideoPlaybackQuality_corrupted_video_frames() -> u32 { 0 }
+
+pub struct TextTrack {
+    pub owner: base.NodeId = base.NO_NODE
+    pub kind: TextTrackKind = .Subtitles
+    pub label: str = ""
+    pub language: str = ""
+    pub mode: TextTrackMode = .Disabled
+    /// In the order of their times: html_cues.blood.
+    priv cues: Vec<js.Value> = []
+    priv list: js.Value = js.UNDEFINED
+}
+pub fn TextTrack.trace(t: TextTrack, mut m: Trace) { for v in t.cues { m.value(v) }; m.value(t.list) }
+pub struct TextTrackList { pub owner: base.NodeId = base.NO_NODE, pub extra: Vec<js.Value> = [] }
+pub fn TextTrackList.trace(list: TextTrackList, mut m: Trace) { for v in list.extra { m.value(v) } }
+
+pub fn HTMLTrackElement_ready_state() -> u16 { 0 }
+pub fn HTMLTrackElement_track(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].track is .Some(r) { return Handle { ix: unwrap(rt, rt.rooted(r)).ix } }
+    let h = add_text_track(mut rt, TextTrack { owner: this })
+    let v = wrap_text_track(mut rt, h)
+    let root = rt.root(v)
+    rt.host.html_api.media[i].track = .Some(root)
+    h
+}
+pub fn HTMLMediaElement_text_tracks(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    let i = media_ix(mut rt.host, this)
+    if rt.host.html_api.media[i].tracks is .Some(r) { return Handle { ix: unwrap(rt, rt.rooted(r)).ix } }
+    let h = add_text_track_list(mut rt, TextTrackList { owner: this })
+    let v = wrap_text_track_list(mut rt, h)
+    let root = rt.root(v)
+    rt.host.html_api.media[i].tracks = .Some(root)
+    h
+}
+pub fn HTMLMediaElement_add_text_track(mut rt: js.Runtime, this: base.NodeId, kind: TextTrackKind, label: str, language: str) -> Handle {
+    let list = HTMLMediaElement_text_tracks(mut rt, this)
+    let h = add_text_track(mut rt, TextTrack { kind, mode: .Hidden, label: base.own(label), language: base.own(language) })
+    let v = wrap_text_track(mut rt, h)
+    rt.host.slots.text_track_list.at[list.ix].extra.push(v)
+    h
+}
+
+pub fn TextTrackList_length(rt: js.Runtime, this: Handle) -> u32 {
+    let list = rt.host.slots.text_track_list.at[this.ix]
+    let len = list.extra.len()
+    let n = rt.host.doc.at(list.owner).first
+    while n.is_some() {
+        if html_tag(rt.host.doc, n) == "track" { len += 1 }
+        n = rt.host.doc.at(n).next
+    }
+    len.to_u32()
+}
+pub fn TextTrackList_indexed_get(mut rt: js.Runtime, this: Handle, index: u32) -> Handle {
+    let mut_index = index
+    let n = rt.host.doc.at(rt.host.slots.text_track_list.at[this.ix].owner).first
+    while n.is_some() {
+        if html_tag(rt.host.doc, n) == "track" {
+            if mut_index == 0 { return HTMLTrackElement_track(mut rt, n) }
+            mut_index -= 1
+        }
+        n = rt.host.doc.at(n).next
+    }
+    let v = rt.host.slots.text_track_list.at[this.ix].extra.get(mut_index.to_u64()) ?? js.NULL
+    Handle { ix: unwrap(rt, v).ix }
+}
+pub fn TextTrackList_get_track_by_id(mut rt: js.Runtime, this: Handle, id: str) -> Handle {
+    let n = rt.host.doc.at(rt.host.slots.text_track_list.at[this.ix].owner).first
+    while n.is_some() {
+        if html_tag(rt.host.doc, n) == "track" && ha(rt.host.doc, n, "id") == id { return HTMLTrackElement_track(mut rt, n) }
+        n = rt.host.doc.at(n).next
+    }
+    NO_HANDLE
+}
+pub fn TextTrack_kind(rt: js.Runtime, this: Handle) -> TextTrackKind {
+    let t = rt.host.slots.text_track.at[this.ix]
+    if t.owner.is_none() { return t.kind }
+    if !has_html(rt.host.doc, t.owner, "kind") { return .Subtitles }
+    TextTrackKind.parse(lower(ha(rt.host.doc, t.owner, "kind"))) ?? .Metadata
+}
+pub fn TextTrack_label(rt: js.Runtime, this: Handle) -> str {
+    let t = rt.host.slots.text_track.at[this.ix]
+    if t.owner.is_none() { t.label.clone() } else { base.own(ha(rt.host.doc, t.owner, "label")) }
+}
+pub fn TextTrack_language(rt: js.Runtime, this: Handle) -> str {
+    let t = rt.host.slots.text_track.at[this.ix]
+    if t.owner.is_none() { t.language.clone() } else { base.own(ha(rt.host.doc, t.owner, "srclang")) }
+}
+pub fn TextTrack_id(rt: js.Runtime, this: Handle) -> str {
+    let n = rt.host.slots.text_track.at[this.ix].owner
+    if n.is_none() { "" } else { base.own(ha(rt.host.doc, n, "id")) }
+}
+pub fn TextTrack_in_band_metadata_track_dispatch_type() -> str { "" }
+pub fn TextTrack_mode(rt: js.Runtime, this: Handle) -> TextTrackMode { rt.host.slots.text_track.at[this.ix].mode }
+pub fn TextTrack_set_mode(mut rt: js.Runtime, this: Handle, value: TextTrackMode) { rt.host.slots.text_track.at[this.ix].mode = value }
+
+/// Metadata available without a decoder for a PCM WAV. Parsing is deliberately
+/// bounded to the supplied header bytes and accepts only complete, consistent
+/// RIFF/WAVE `fmt ` and `data` chunks.
+pub struct WavMetadata { pub duration: f64, pub channels: u16, pub sample_rate: u32 }
+
+pub fn pcm_wav_metadata(bytes: [u8]) -> Option<WavMetadata> {
+    if bytes.len() < 12 || bytes[..4] != b"RIFF" || bytes[8..12] != b"WAVE" { return .None }
+    let end = std.bytes.load_u32_le(bytes,4).to_u64() + 8
+    if end > bytes.len() || end < 12 { return .None }
+    let at: u64 = 12
+    let fmt: Option<u64> = .None
+    let data: Option<u32> = .None
+    while at < end {
+        if end - at < 8 { return .None }
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let body = at + 8
+        if size > end - body { return .None }
+        if bytes[at..at+4] == b"fmt " {
+            if size < 16 || fmt.is_some() { return .None }
+            fmt = .Some(body)
+        } else if bytes[at..at+4] == b"data" && data.is_none() {
+            data = .Some(size.to_u32())
+        }
+        at = body + size + (size & 1)
+        if at > end { return .None }
+    }
+    let .Some(f) = fmt else { return .None }
+    let .Some(data_size) = data else { return .None }
+    let channels = std.bytes.load_u16_le(bytes, f + 2)
+    let rate = std.bytes.load_u32_le(bytes, f + 4)
+    let byte_rate = std.bytes.load_u32_le(bytes, f + 8)
+    let align = std.bytes.load_u16_le(bytes, f + 12)
+    if std.bytes.load_u16_le(bytes, f) != 1 || std.bytes.load_u16_le(bytes, f + 14) != 16 { return .None }
+    if channels == 0 || rate == 0 || align.to_u32() != channels.to_u32() * 2 ||
+        byte_rate.to_u64() != rate.to_u64() * align.to_u64() || data_size % align.to_u32() != 0 { return .None }
+    .Some(WavMetadata { duration: data_size.to_f64() / byte_rate.to_f64(), channels, sample_rate: rate })
+}
+
+priv fn media_request(mut h: Host, n: base.NodeId) {
+    let i = media_ix(mut h, n)
+    h.html_api.media[i].generation += 1
+    let generation = h.html_api.media[i].generation
+    h.html_api.media[i].duration = std.f64.NAN
+    h.html_api.media[i].url = ""
+    h.html_api.media[i].network = 0
+    // Snapshot only direct source children, in reverse so pop() tries
+    // them in document order. A present src always takes precedence.
+    let candidates: Vec<(base.NodeId, str)> = []
+    if h.doc.has_attr(n, base.atom.SRC) {
+        candidates.push((n, base.own(attr_or_empty(h.doc, n, base.atom.SRC))))
+    } else {
+        let child = h.doc.at(n).last
+        while child.is_some() {
+            if h.doc.is_element(child, base.atom.SOURCE) {
+                candidates.push((child, base.own(attr_or_empty(h.doc, child, base.atom.SRC))))
+            }
+            child = h.doc.at(child).prev
+        }
+    }
+    h.html_api.media[i].candidates = move candidates
+    if !h.html_api.media[i].candidates.is_empty() { next_media_source(mut h, i, generation) }
+}
+
+priv fn source_failed(mut h: Host, i: u32, generation: u64, source: base.NodeId) {
+    if h.o.scripts && source != h.html_api.media[i].node {
+        h.view.scripts.media_events.push((i, generation, source, "error"))
+    }
+}
+
+priv fn next_media_source(mut h: Host, i: u32, generation: u64) {
+    let n = h.html_api.media[i].node
+    while !h.html_api.media[i].candidates.is_empty() {
+        let (source, src) = h.html_api.media[i].candidates.pop() ?? (n, "")
+        if src.is_empty() { source_failed(mut h, i, generation, source); continue }
+        let .Some(url) = h.resolve(src) else { source_failed(mut h, i, generation, source); continue }
+        h.html_api.media[i].candidate = source
+        h.html_api.media[i].url = url.clone()
+        h.html_api.media[i].network = 2
+        let cors = h.doc.has_attr(n, base.atom.CROSSORIGIN)
+        let credentials = lower(attr_or_empty(h.doc, n, base.atom.CROSSORIGIN)) == "use-credentials"
+        let id = h.request(net.Request {
+            url, dest: .Media, mode: if cors { .Cors } else { .NoCors },
+            credentials: if !cors || credentials { .Include } else { .SameOrigin },
+            referrer: h.doc.url.clone()
+        }, .Media { ix: i, generation })
+        data_request(mut h, id)
+        return
+    }
+    h.html_api.media[i].network = 3
+    if h.o.scripts { h.view.scripts.media_events.push((i, generation, n, "error")) }
+}
+
+priv fn media_arrived(mut h: Host, i: u32, generation: u64, bytes: Option<Vec<u8>>) {
+    if i >= h.html_api.media.len() || h.html_api.media[i].generation != generation { return }
+    let n = h.html_api.media[i].node
+    if bytes is .Some(data) && pcm_wav_metadata(data) is .Some(info) {
+        h.html_api.media[i].duration = info.duration
+        h.html_api.media[i].network = 1
+        if h.o.scripts {
+            h.view.scripts.media_events.push((i, generation, n, "durationchange"))
+            h.view.scripts.media_events.push((i, generation, n, "loadedmetadata"))
+        }
+        h.html_api.media[i].candidates.clear()
+    } else {
+        let source = h.html_api.media[i].candidate
+        source_failed(mut h, i, generation, source)
+        next_media_source(mut h, i, generation)
+    }
+}

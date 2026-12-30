@@ -1,0 +1,74 @@
+namespace web
+
+test "frame library can be entered through a sibling window after the original task returns" {
+    let p = input_page("<iframe srcdoc='<script>var seed=3</script>'></iframe><iframe srcdoc='<script>var seed=7</script>'></iframe>")?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    let src = "function later(){return ++seed}"
+    src.push(std.text.repeat(" ", 33000))
+    for doc in 1u32..3 {
+        p.host.enter(doc)
+        let ix = p.host.view.scripts.realm
+        assert ix != NO_SLOT
+        enter_heap(mut p, ix)
+        let ok = (try p.runtimes[ix].eval_frame_script(src, "child.js")).is_ok()
+        leave_heap(mut p, ix)
+        assert ok
+    }
+    p.host.enter(0)
+    assert p.host.html_api.bridge.programs.len() == 1
+    assert p.evaluate("frames[1].later()===8 && frames[0].later()===4 && frames[1].later()===9")? == "true"
+    let _ = p.set_content("<p>fresh</p>", "https://events.test/new")
+    assert p.host.html_api.bridge.programs.is_empty()
+}
+
+test "the last lazy compile in a frame retains an inline loan for siblings" {
+    let code = std.text.repeat("n+=1;", 5000)
+    // At the top level, as functions keep no syntax to share.
+    let frame = "<iframe srcdoc='<script>var n=0;$code function count(){return n}</script>'></iframe>"
+    let p = input_page("${frame}${frame}")?
+    defer p.close()
+    for i in 1u32..3 {
+        let .Some(h) = p.open_heap(i) else { assert false; return }
+        p.close_heap(h)
+    }
+    assert p.host.html_api.bridge.syntax.pool.len() == 1
+    assert p.evaluate("frames[0].count()")? == "5000"
+    assert p.evaluate("frames[1].count()")? == "5000"
+}
+
+test "reusing a retired heap drops stale loans without breaking siblings" {
+    let code = std.text.repeat("n+=1;", 5000)
+    // At the top level, as functions keep no syntax to share.
+    let frame = "<iframe srcdoc='<script>var n=0;$code function count(){return n}</script>'></iframe>"
+    let p = input_page("${frame}${frame}")?
+    defer p.close()
+    let pad = std.text.repeat(" ", 33000)
+    for i in 1u32..3 {
+        let .Some(h) = p.open_heap(i) else { assert false; return }
+        p.close_heap(h)
+        p.host.enter(i)
+        let ix = p.host.view.scripts.realm
+        enter_heap(mut p, ix)
+        let ok = (try p.runtimes[ix].eval_frame_script("function later(){return $i}$pad", "child.js")).is_ok()
+        leave_heap(mut p, ix)
+        assert ok
+    }
+    p.host.enter(0)
+    let first = p.host.parked[1].view.scripts.realm
+    assert p.host.html_api.bridge.syntax.pool.len() == 1
+    assert p.host.html_api.bridge.programs.len() == 2
+    hollow(mut p, 1)
+    assert p.host.html_api.bridge.programs.len() == 1
+    assert p.host.html_api.bridge.syntax.heaps[first].visited == 0
+    assert p.host.html_api.bridge.syntax.heaps[first].slots.is_empty()
+    enter_heap(mut p, first)
+    leave_heap(mut p, first)
+    let .Some(h) = p.open_heap(2) else { assert false; return }
+    let ok = p.runtimes[h.ix].eval_script("count()+later()", "after") ?? js.UNDEFINED
+    p.close_heap(h)
+    assert ok == js.Value.int(5002)
+    hollow(mut p, 2)
+    assert p.host.html_api.bridge.syntax.free.len() == p.host.html_api.bridge.syntax.pool.len()
+    assert p.host.html_api.bridge.programs.is_empty()
+}

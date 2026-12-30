@@ -1,0 +1,124 @@
+namespace js
+
+/// One line per case, checked against Node 24.
+test "built-ins answered in place, own getters, shared arguments and destructuring" {
+    verify_script("""
+        var out=[];
+        function t(name,f){let v;try{v=f()}catch(e){v=e.name+':'+(e.message.length>0)}out.push(name+'='+v)}
+        const S=x=>Object.is(x,-0)?'-0':String(x);
+        t('codes',()=>{let r=[];for(const s of ['aé€😀',''])for(const i of [undefined,0,1,2,3,4,9,-1,1.5,NaN,'1',null,true])r.push(s.charCodeAt(i),s.charAt(i));return r.map(S).join()+['x'.charCodeAt(),'x'.charAt()]});
+        t('codes2',()=>[String.prototype.charCodeAt.call(123,1),String.prototype.charAt.call({toString(){return 'ob'}},1),'abc'.charCodeAt({valueOf(){return 2}})].join());
+        t('codes3',()=>String.prototype.charCodeAt.call(null,0));
+        t('imul',()=>[[3,4],[0xffffffff,5],[2**31,2],[1.9,-2.9],['3',2],[],[NaN,1],[-1,0],[0x7fffffff,0x7fffffff]].map(a=>S(Math.imul(...a))).join()+Math.imul(7)+Math.imul(-5,3));
+        t('round',()=>{let r=[];for(const x of [0,-0,1,-1,1.5,-1.5,-.5,.2,NaN,Infinity,-Infinity,2**53+.0,'4',null,-2147483648,1e300])for(const f of [Math.floor,Math.ceil,Math.abs,Math.sqrt])r.push(S(f(x)));r.push(Math.floor(),Math.abs());return r.map(S).join()});
+        t('minmax',()=>{let r=[];const v=[0,-0,1,-1,1.5,NaN,'2',null,undefined,-Infinity];for(const a of v)for(const b of v)r.push(S(Math.min(a,b)),S(Math.max(a,b)));r.push(Math.min(),Math.max(1),Math.min(3,1,2),Math.max(3));return r.join()});
+        t('push',()=>{let a=[];let r=[a.push(1),a.push(2,3),a.push(),a.push(undefined)];let f=Object.freeze([1]);try{f.push(2)}catch(e){r.push(e.name)}let n=Object.preventExtensions([]);try{n.push(2)}catch(e){r.push(e.name,n.length)}let o={length:2,push:[].push};r.push(o.push('x'),o[2]);let h=[,];h.push(4);r.push(h.length,0 in h);let w=Object.defineProperty([1],'length',{writable:false});try{w.push(1)}catch(e){r.push(e.name)}r.push(a.join('|'));return r.join()});
+        t('pushsetter',()=>{let r=[];Object.defineProperty(Array.prototype,'1',{set(v){r.push('s'+v)},configurable:true});let a=[0];a.push(5);delete Array.prototype[1];r.push(a.length,1 in a);return r.join()});
+        t('isarray',()=>[[],{},new Proxy([],{}),'a',null,undefined,Array.prototype,new Uint8Array(1)].map(x=>Array.isArray(x)).join()+Array.isArray());
+        t('hasown',()=>{let h=Object.prototype.hasOwnProperty,o={a:1,get b(){return 1},[Symbol.iterator]:1,5:1},p=Object.create(o);function f(){}return [h.call(o,'a'),h.call(o,'b'),h.call(o,'c'),h.call(o,5),h.call(o,'5'),h.call(o,Symbol.iterator),h.call(p,'a'),h.call(f,'name'),h.call(f,'length'),h.call(f,'prototype'),h.call(()=>1,'prototype'),h.call([1],'length'),h.call([1],0),h.call('ab','length'),h.call('ab',1),o.hasOwnProperty('a'+''),o.hasOwnProperty(),h.call(new Proxy({z:1},{}),'z')].join()});
+        t('hasown2',()=>Object.prototype.hasOwnProperty.call(null,'a'));
+        t('call',()=>{let c=Function.prototype.call;return [c.call(Math.max,null,1,2),c.call(''.charAt,'hey',1),Math.imul.call(0,6,7),[].push.call({length:0},1),c.call(c,''.charCodeAt,'A',0),Array.isArray.call(1,[])].join()});
+        t('from',()=>[65,0x20ac,-1,65536+66,1.5,'67'].map(x=>String.fromCharCode(x).charCodeAt(0)).join()+String.fromCharCode()+String.fromCharCode(72,105));
+        t('patched',()=>{let s=String.prototype.charCodeAt,n=0;String.prototype.charCodeAt=function(i){n++;return s.call(this,i)+1};let r='a'.charCodeAt(0);String.prototype.charCodeAt=s;return [r,n,'a'.charCodeAt(0)].join()});
+        t('instance',()=>{class E{static [Symbol.hasInstance](x){return x===1}}function F(){}let b=F.bind();let r=[1 instanceof E,2 instanceof E,new F instanceof F,new F instanceof b,1 instanceof F,{} instanceof Object];try{1 instanceof (()=>1);r.push('ok')}catch(e){r.push(e.name)}try{({}) instanceof (()=>1)}catch(e){r.push(e.name)}F.prototype=3;try{({}) instanceof F}catch(e){r.push(e.name)}return r.join()});
+        t('exports',()=>{let e={},d=(o,g)=>{for(let k in g)Object.defineProperty(o,k,{enumerable:true,get:g[k]})};let a=1,m={v:5,get w(){return this.v}},n=0;d(e,{a:()=>a,b:()=>m.v,c:()=>n++,f:()=>()=>a,t:function(){return this===e}});let r=[];const read=()=>[e.a,e.b,e.c,e.f(),e.t].join(':');r.push(read(),read());a=2;m={v:6};r.push(read());try{'use strict';e.a=9}catch(x){r.push(x.name)}r.push(e.a);return r.join()});
+        t('exportstdz',()=>{let e={};Object.defineProperty(e,'x',{get:()=>x});let r=[];for(let i=0;i<3;i++)try{r.push(e.x)}catch(q){r.push(q.name)}let x=3;r.push(e.x,e.x);return r.join()});
+        t('ownget',()=>{function mk(v){return {get x(){return v},set x(w){v=w*2}}}let r=[];for(const o of [mk(1),mk(2),mk(3)]){r.push(o.x);o.x=5;r.push(o.x)}let o=mk(1);const g=()=>o.x;r.push(g(),g());Object.defineProperty(o,'x',{get(){return 'new'},configurable:true});r.push(g());Object.defineProperty(o,'x',{value:7});r.push(g());delete o.x;r.push(g());return r.join()});
+        t('ownbig',()=>{let o={};for(let i=0;i<20;i++)Object.defineProperty(o,'g'+i,{get(){return i},configurable:true});for(let i=0;i<600;i++)o['p'+i]=i;const g=()=>o.g15;let r=[g(),g()];delete o.g3;r.push(g());Object.defineProperty(o,'g15',{get(){return 'z'}});r.push(g());return r.join()});
+        t('args',()=>{function a(x,y){x=5;arguments[1]=6;return [arguments[0],y,arguments.length,arguments[2],arguments[9]].join(':')}function b(x){delete arguments[0];x=3;arguments[0]=4;return x+':'+arguments[0]}function c(x){Object.defineProperty(arguments,'0',{writable:false});x=3;return arguments[0]}function d(){return arguments.length+(arguments.callee===d)}function e(x,x){arguments[1]=9;return x}function f(x){return (()=>{x++;return arguments[0]})()}function g(n){return n?g.apply(this,[n-1]):arguments[0]}function h(x){var x;var arguments;return typeof arguments+arguments[0]}return [a(1,2,3),b(1),c(1),d(1,2),e(1,2),f(1),g(3),h(1)].join()});
+        t('argsescape',()=>{function m(a){a[0]='m'}function f(x){m(arguments);return x}function k(x){let q=[];for(var i=0;i<arguments.length;i++)q.push(arguments[i]);arguments.length=1;return q.concat([].slice.call(arguments)).join('')}return f(1)+k('a','b','c')});
+        t('typed',()=>{let r=[];for(const T of [Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,Uint32Array,Float32Array,Float64Array]){let a=new T(4);a[0]=300.7;a[1]=-1;a[2]=NaN;a[3]='7';a[4]=1;a[-1]=2;r.push([...a].join(':'),a.length,a[4])}let b=new BigInt64Array(1);b[0]=5n;try{b[0]=1}catch(e){r.push(e.name)}r.push(b[0]);let v=new Uint8Array(3);v.foo=1;v.length=9;r.push(v.length,v.foo);Object.defineProperty(v,'length',{value:42});r.push(v.length);return r.join()});
+        t('destr',()=>{let n=0;function* g(){try{yield 1;yield 2;yield 3}finally{n++}}let [a,b]=g();let [c,,d=9,...e]=[1,2,undefined,4,5];let [f,h]=[7];let [i]='xy';let [[j],{k}]=[[1],{k:2}];let m=new Map([[1,2],[3,4]]),s=0;for(const [p,q] of m)s+=p*q;let ar=[1,2,3];let [x]=ar;for(const [y=5,z] of [[undefined,1],[2]])s+=y+(z||0);return [a,b,n,c,d,e,f,h,i,j,k,s,x].join()});
+        t('destr2',()=>{let r=[];let n=Object.getPrototypeOf([][Symbol.iterator]());let o=n.next;let c=0;n.next=function(){c++;return o.call(this)};let [a,b]=[1,2];n.next=o;r.push(a,b,c);return r.join()});
+        t('flags',()=>{let r=[/a/.flags,/a/gi.flags,new RegExp('a','ymg').flags];let x=/a/g;Object.defineProperty(x,'global',{value:false});r.push(x.flags+'|');let d=Object.getOwnPropertyDescriptor(RegExp.prototype,'global');Object.defineProperty(RegExp.prototype,'global',{get(){return false},configurable:true});r.push(/b/gi.flags,'aXa'.replace(/a/g,'b'));Object.defineProperty(RegExp.prototype,'global',d);r.push(/b/gi.flags,'aXa'.replace(/a/g,'b'),'a,b'.split(/,/).length);class R extends RegExp{get sticky(){return true}}r.push(new R('a').flags);return r.join()});
+        t('clear',()=>{function f(a){var b,c,d=1,e;if(a)return [b,c,d,e].map(String).join('');b=c=e=7;return f(1)}let r=f(0);for(let i=0;i<2;i++){let p,q;r+=p+''+q;p=q=i}for(let i=0;i<2;i++){let g=()=>z;try{r+=g()}catch(e){r+='T'}let z=i;r+=g()}return r});
+        out.join('\\n')
+        """, """
+        codes=97,a,97,a,233,é,8364,€,55357,�,56832,�,NaN,,NaN,,233,é,97,a,233,é,97,a,233,é,NaN,,NaN,,NaN,,NaN,,NaN,,NaN,,NaN,,NaN,,NaN,,NaN,,NaN,,NaN,,NaN,120,x
+        codes2=50,b,99
+        codes3=TypeError:true
+        imul=12,-5,0,-2,6,0,0,0,10-15
+        round=0,0,0,0,-0,-0,0,-0,1,1,1,1,-1,-1,1,NaN,1,2,1.5,1.224744871391589,-2,-1,1.5,NaN,-1,-0,0.5,NaN,0,1,0.2,0.4472135954999579,NaN,NaN,NaN,NaN,Infinity,Infinity,Infinity,Infinity,-Infinity,-Infinity,Infinity,NaN,9007199254740992,9007199254740992,9007199254740992,94906265.62425156,4,4,4,2,0,0,0,0,-2147483648,-2147483648,2147483648,NaN,1e+300,1e+300,1e+300,1e+150,NaN,NaN
+        minmax=0,0,-0,0,0,1,-1,0,0,1.5,NaN,NaN,0,2,0,0,NaN,NaN,-Infinity,0,-0,0,-0,-0,-0,1,-1,-0,-0,1.5,NaN,NaN,-0,2,-0,0,NaN,NaN,-Infinity,-0,0,1,-0,1,1,1,-1,1,1,1.5,NaN,NaN,1,2,0,1,NaN,NaN,-Infinity,1,-1,0,-1,-0,-1,1,-1,-1,-1,1.5,NaN,NaN,-1,2,-1,0,NaN,NaN,-Infinity,-1,0,1.5,-0,1.5,1,1.5,-1,1.5,1.5,1.5,NaN,NaN,1.5,2,0,1.5,NaN,NaN,-Infinity,1.5,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,0,2,-0,2,1,2,-1,2,1.5,2,NaN,NaN,2,2,0,2,NaN,NaN,-Infinity,2,0,0,-0,0,0,1,-1,0,0,1.5,NaN,NaN,0,2,0,0,NaN,NaN,-Infinity,0,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,-Infinity,0,-Infinity,-0,-Infinity,1,-Infinity,-1,-Infinity,1.5,NaN,NaN,-Infinity,2,-Infinity,0,NaN,NaN,-Infinity,-Infinity,Infinity,1,1,3
+        push=1,3,3,4,TypeError,TypeError,0,3,x,2,false,TypeError,1|2|3|
+        pushsetter=s5,2,false
+        isarray=true,false,true,false,false,false,true,falsefalse
+        hasown=true,true,false,true,true,true,false,true,true,true,false,true,true,true,true,true,false,true
+        hasown2=TypeError:true
+        call=2,e,42,1,65,true
+        from=65,8364,65535,66,1,67Hi
+        patched=98,1,97
+        instance=true,false,true,true,false,true,ok,TypeError,TypeError
+        exports=1:5:0:1:true,1:5:1:1:true,2:6:2:2:true,2
+        exportstdz=ReferenceError,ReferenceError,ReferenceError,3,3
+        ownget=1,10,2,10,3,10,1,1,new,7,
+        ownbig=15,15,15,z
+        args=5:6:3:3:,3:4,1,3,9,2,0,object1
+        argsescape=mabca
+        typed=44:-1:0:7,4,,44:255:0:7,4,,255:0:0:7,4,,300:-1:0:7,4,,300:65535:0:7,4,,300:-1:0:7,4,,300:4294967295:0:7,4,,300.70001220703125:-1:NaN:7,4,,300.7:-1:NaN:7,4,,TypeError,5,3,1,42
+        destr=1,2,1,1,9,4,5,7,,x,1,2,22,1
+        destr2=1,2,2
+        flags=,gi,gmy,|,i,bXa,gi,bXb,2,y
+        clear=undefinedundefined1undefinedundefinedundefinedundefinedundefinedT0T1
+        """)?
+}
+
+test "array methods on dense, sparse, locked and foreign arrays" {
+    verify_script_with_deadline("""
+        var out=[];
+        function t(name,f){let v;try{v=f()}catch(e){v=e.name+':'+(e.message.length>0)}out.push(name+'='+v)}
+        const show=a=>{let r=[];for(let i=0;i<a.length;i++)r.push(i in a?String(a[i]):'_');return a.length+'['+r.join()+']'};
+        t('shift',()=>{let a=[1,,3];let r=[a.shift(),show(a),a.shift(),show(a),a.shift(),a.shift(),show(a)];return r.join()});
+        t('unshift',()=>{let a=[1,,3];let r=[a.unshift(),a.unshift(8,9),show(a)];for(let i=0;i<40;i++)a.unshift(i);r.push(a.length,a[0],a[39],a[40],3 in a,43 in a);return r.join()});
+        t('splice',()=>{let r=[];for(const args of [[],[1],[1,1],[1,0,'x'],[-2,1,'x','y','z'],[0,9],[2,1,'q'],[9,1,'e'],[1,-1,'n'],[undefined,1],['1','2']]){let a=[1,2,,4,5];r.push(show(a.splice(...args))+show(a))}return r.join(' ')});
+        t('pop',()=>{let a=[1,,];let r=[a.pop(),show(a),a.pop(),a.pop(),show(a)];return r.join()});
+        t('find',()=>{let o={},a=[1,1.5,NaN,'x',o,undefined,,null,-0,'long string value',5n,true,1];let r=[];for(const x of [1,1.5,NaN,'x','long '+'string value',o,{},undefined,null,0,5n,true,false,'1'])r.push(a.indexOf(x),a.lastIndexOf(x),a.includes(x));r.push(a.indexOf(1,1),a.indexOf(1,-1),a.lastIndexOf(1,-2),a.lastIndexOf(1,0),a.includes(1,99),a.indexOf(1,-99),[1,,2].includes(undefined),[1,,2].indexOf(undefined),[].includes(1),[1].lastIndexOf(1,-5));return r.join()});
+        t('fillrev',()=>[show([1,2,3].fill(0,1)),show([,,,].fill(7,-1)),show(new Array(5).fill(1,1,3)),show([1,,3,4].reverse()),show([1,2,3].reverse()),show([,1].reverse())].join());
+        t('join',()=>{let a=[1,null,undefined,'x',[2,[3]],{},-0,1.5,,true];let r=[a.join(),a.join(''),a.join(undefined),a.join(null)];let b=[1];b.push(b,2);r.push(b.join());let c=[{toString(){c.length=1;return 'z'}},2,3];r.push(c.join('+'));return r.join('/')});
+        t('sort',()=>{let r=[show([3,1,2].sort()),show([10,9,1].sort()),show([3,undefined,1,,2].sort()),show(['b',,'a'].sort((x,y)=>x<y?-1:1)),show([5,1,4].sort((a,b)=>b-a))];let a=[3,2,1];a.sort((x,y)=>{a.length=1;return x-y});r.push(show(a));let s=[[1,'a'],[0,'b'],[1,'c'],[0,'d']].sort((x,y)=>x[0]-y[0]);r.push(s.map(x=>x[1]).join(''));return r.join(' ')});
+        t('frozen',()=>{let r=[];for(const [m,...args] of [['shift'],['pop'],['unshift',1],['splice',0,1],['reverse'],['fill',0],['sort'],['push',1]])for(const lock of [Object.freeze,Object.seal,Object.preventExtensions,x=>Object.defineProperty(x,'length',{writable:false})]){let a=lock([3,1,2]);try{a[m](...args);r.push(show(a))}catch(e){r.push(e.name[0]+show(a))}}return r.join(' ')});
+        t('protoindex',()=>{Array.prototype[1]='P';let r=[];let a=[0,,2];r.push(a.shift(),show(a),a.indexOf('P'));let b=[0,,2];b.reverse();r.push(show(b));let c=[0,,];r.push(c.pop(),show(c));let d=[0,,2];d.splice(0,1);r.push(show(d));delete Array.prototype[1];return r.join()});
+        t('exoticproto',()=>{let l=[];let p=new Proxy({},{get:(o,k)=>{l.push('g'+String(k));return k==='0'?'P':Array.prototype[k]},has:(o,k)=>{l.push('h'+String(k));return k==='0'}});let a=[,2];Object.setPrototypeOf(a,p);let r=[a[0],[].indexOf.call(a,'P'),[].shift.call(a)];let t=new Uint8Array([7,8]);let b=[,,3];Object.setPrototypeOf(b,t);r.push(b[0],b[1],[].pop.call(b),b.length);let c=[,1];Object.setPrototypeOf(c,Object.create(Object.create([5])));r.push(c[0],[].includes.call(c,5));let d=[1,,3];r.push(d.shift(),d.indexOf(undefined),d[0],d.push(4));return r.join()+l.join('')});
+        t('sparse',()=>{let a=[];a[100000]=1;a.length=3;a[2]=5;let r=[a.shift(),a.length,show(a)];let b=[1,2];b[5000000]=3;r.push(b.indexOf(3)>1,b.pop(),b.length);let c=[1,2,3];Object.defineProperty(c,'1',{get(){return 'g'},configurable:true});r.push(c.shift(),show(c),c.indexOf('g'));return r.join()});
+        t('subclass',()=>{class A extends Array{}let a=A.from([1,2,3,4]);let s=a.splice(1,2);let r=[s instanceof A,show(s),show(a),a.shift(),show(a),a.reverse()===a];return r.join()});
+        t('like',()=>{let o={length:3,0:'a',2:'c'};let p=Array.prototype;let r=[p.shift.call(o),JSON.stringify(o),p.unshift.call(o,'z'),JSON.stringify(o),p.splice.call(o,1,1).length,p.indexOf.call('abc','c'),p.includes.call({length:1},undefined),p.join.call('abc','-')];return r.join()});
+        t('accessorlen',()=>{let n=0,a=[1,2,3,4];let r=a.splice({valueOf(){a.push(9);n++;return 1}},{valueOf(){a.shift();n++;return 1}},'i');return [show(r),show(a),n].join()});
+        t('queue',()=>{let q=[],s=0;for(let i=0;i<500;i++){q.push(i);q.push(i*2);s+=q.shift();if(i%3==0)q.unshift(q.pop())}while(q.length)s=(s*31+q.shift())|0;return s});
+        t('argshape',()=>{function f(a,b){return [Object.getOwnPropertyNames(arguments).join(':'),Object.prototype.toString.call(arguments),[...arguments].length,JSON.stringify(arguments)].join()}function g(a){'use strict';return [Object.getOwnPropertyNames(arguments).join(':'),arguments.length,Object.getOwnPropertyDescriptor(arguments,'length').enumerable].join()}function h(){arguments[3]=1;arguments.length=5;return [].slice.call(arguments).length+':'+Object.keys(arguments)}return [f(1),f(1,2,3),f(),g(),g(1,2),h(1)].join('|')});
+        t('apply',()=>{function f(a,b){a='m';return g.apply(this,arguments)}function g(){return [].join.call(arguments,'')}return [f(1,2,3),f(),g.apply(null,[1,,3]),g.apply(null,{length:2,1:'x'}),g.apply(null,'')].join()});
+        out.join('\\n')
+        """, """
+        shift=1,2[_,3],,1[3],3,,0[]
+        unshift=3,5,5[8,9,1,_,3],45,39,0,8,true,false
+        splice=0[]5[1,2,_,4,5] 4[2,_,4,5]1[1] 1[2]4[1,_,4,5] 0[]6[1,x,2,_,4,5] 1[4]7[1,2,_,x,y,z,5] 5[1,2,_,4,5]0[] 1[_]5[1,2,q,4,5] 0[]6[1,2,_,4,5,e] 0[]6[1,n,2,_,4,5] 1[1]4[2,_,4,5] 2[2,_]3[1,4,5]
+        pop=,1[1],1,,0[]
+        find=0,12,true,1,1,true,-1,-1,true,3,3,true,9,9,true,4,4,true,-1,-1,false,5,5,true,7,7,true,8,8,true,10,10,true,11,11,true,-1,-1,false,-1,-1,false,12,12,0,0,false,0,true,-1,false,-1
+        fillrev=3[1,0,0],3[_,_,7],5[_,1,1,_,_],4[4,3,_,1],3[3,2,1],2[1,_]
+        join=1,,,x,2,3,[object Object],0,1.5,,true/1x2,3[object Object]01.5true/1,,,x,2,3,[object Object],0,1.5,,true/1nullnullnullxnull2,3null[object Object]null0null1.5nullnulltrue/1,,2/z++
+        sort=3[1,2,3] 3[1,10,9] 5[1,2,3,undefined,_] 3[a,b,_] 3[5,4,1] 3[1,2,3] bdac
+        frozen=T3[3,1,2] T3[1,2,2] 2[1,2] T3[1,2,_] T3[3,1,2] T3[3,1,2] 2[3,1] T3[3,1,_] T3[3,1,2] T3[3,1,2] T3[3,1,2] T3[3,1,2] T3[3,1,2] T3[1,2,2] 2[1,2] T3[1,2,_] T3[3,1,2] 3[2,1,3] 3[2,1,3] 3[2,1,3] T3[3,1,2] 3[0,0,0] 3[0,0,0] 3[0,0,0] T3[3,1,2] 3[1,2,3] 3[1,2,3] 3[1,2,3] T3[3,1,2] T3[3,1,2] T3[3,1,2] T3[3,1,2]
+        protoindex=0,2[P,2],0,3[2,P,0],P,1[0],2[P,2]
+        exoticproto=P,0,P,7,8,3,2,5,true,1,-1,,3g0h0g0g0
+        sparse=TypeError:true
+        subclass=true,2[2,3],2[1,4],1,1[4],true
+        like=a,{"1":"c","length":2},3,{"0":"z","2":"c","length":3},1,2,true,a-b-c
+        accessorlen=1[3],4[2,i,4,9],2
+        queue=-550760106
+        argshape=0:length:callee,[object Arguments],1,{"0":1}|0:1:2:length:callee,[object Arguments],3,{"0":1,"1":2,"2":3}|length:callee,[object Arguments],0,{}|length:callee,0,false|0:1:length:callee,2,false|5:0,3
+        apply=TypeError:true
+        """, 10_000_000_000)?
+}
+
+test "objects keyed by a number don't take room for all numbers before it" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // Inside a promise's executor nothing is collected.
+    let got = rt.eval_script("""
+        let n=0,last;new Promise(r=>{for(let i=0;i<60000;i++){last={[900+i%100]:i,[5]:1};n+=Object.keys(last).length}r()});
+        let o={};for(let i of [700,3,40,1000,41,2,699])o[i]=i;for(let i=0;i<300;i++)o[i]=i;delete o[700];
+        let many={};for(let i=0;i<5000;i++)many[i]=i;
+        [n,Object.keys(last).join('+'),Object.keys(o).length,Object.keys(o).slice(-3).join('+'),o[299]+o[1000],Object.keys(many).length,JSON.stringify({[33]:1,a:2,[1]:3})].join()
+        """, "keys.js")?
+    assert rt.to_text(got)? == "120000,5+999,302,299+699+1000,1299,5000,{\"1\":3,\"33\":1,\"a\":2}"
+    assert rt.heap.len() * 8 < 100_000_000
+}

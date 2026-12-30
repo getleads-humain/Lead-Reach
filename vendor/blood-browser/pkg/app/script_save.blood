@@ -1,0 +1,126 @@
+namespace app
+
+priv struct RecordedCall { name:str, json:str, read:bool }
+
+priv fn script_source(path:str) -> str needs { std.sys.Fs } fails { ApiError } {
+    let b = std.sys.Fs.read_regular_bounded_nofollow(path,1048576) ?? fail bad("Expected a regular script file under 1 MiB, not a symlink.")
+    b.to_str() ?? fail bad("Scripts must be UTF-8")
+}
+
+priv fn agent_leaf(dir:str,leaf:str) -> str fails { ApiError } {
+    if dir == "" { fail bad("Choose --download-dir DIR for /load or /save FILE.js") }
+    if !leaf.ends_with(".js") || leaf != safe_name(leaf) || leaf.contains(":") { fail bad("Use a plain .js filename, not a path") }
+    std.path.join(dir,leaf)
+}
+
+/// Record an actual selector before the action changes the page. A stored
+/// script must never use an inspector's transient e-number as a locator.
+priv fn script_locator(c:Cdp,d:dom.Document,a:NodeAt) -> str {
+    let frame = c.frame_of_doc(a.doc)
+    let at = a.node
+    let sel = ""
+    for _i in 0..64 {
+        if at.is_none() || !(d.at(at).kind is .Element) { break }
+        let id = attr_text(d,at,"id")
+        let safe = id != "" && id.len() <= 128
+        for b in octets(id) {
+            if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_') { safe = false; break }
+        }
+        let piece = ""
+        if safe { piece = "[id=\"$id\"]" }
+        else {
+            let k = at
+            let pos:u64 = 1
+            while d.at(k).prev.is_some() {
+                k = d.at(k).prev
+                if d.at(k).kind is .Element { pos += 1 }
+            }
+            piece = "${tag_of(d,at)}:nth-child($pos)"
+        }
+        sel = if sel == "" { piece.clone() } else { "$piece > $sel" }
+        if safe { break }
+        at = d.at(at).parent
+    }
+    "{\"selector\":${q(sel)},\"frame\":$frame}"
+}
+
+priv fn agent_record(mut a:Agent,name:str,args:std.json.Value,replay:str) {
+    // A continuation only reads the list. Keep the pagination arguments
+    // without binding a possibly closed tab to the saved script.
+    if name == "tabs" && j_num(args,"offset",0.0) > 0.0 {
+        let page = std.json.object()
+        page.push("action",.Str("list"))
+        for key in ["offset","limit"] { if j_has(args,key) { page.push(key,j_at(args,key)) } }
+        record_step(mut a,name,std.json.ObjectBuilder.finish(move page),"")
+        return
+    }
+    record_step(mut a,name,args,replay)
+}
+
+priv fn record_step(mut a:Agent,name:str,args:std.json.Value,replay:str) {
+    if a.steps.len() >= 1001 { return }
+    let encoded = args.encode()
+    if j_has(args,"ref") {
+        let locator = std.json.Value.parse(replay) ?? .Null
+        let obj = std.json.object()
+        for k in j_keys(args) { if k != "ref" { obj.push(k,j_at(args,k)) } }
+        for k in j_keys(locator) { obj.push(k,j_at(locator,k)) }
+        encoded = std.json.ObjectBuilder.finish(move obj).encode()
+        if !j_has(locator,"selector") { encoded = "" }
+    }
+    if j_has(args,"tab") || name == "upload" {
+        let obj = std.json.object()
+        let current = std.json.Value.parse(encoded) ?? .Null
+        for k in j_keys(current) {
+            if k is "tab" | "data" { continue }
+            obj.push(k,j_at(current,k))
+        }
+        // Save the binding, never the bytes. Replay requires the operator
+        // to explicitly supply a file of that name with run --attach.
+        if name == "upload" { obj.push("attachment",.Str(j_str(args,"filename"))) }
+        else { obj.push("tab",.Str(base.own(replay))) }
+        if encoded != "" && (name == "upload" || replay.starts_with("@")) {
+            encoded = std.json.ObjectBuilder.finish(move obj).encode()
+        } else { encoded = "" }
+    }
+    let api = name == "search" && a.opts.search != "" && a.opts.search != "web"
+    a.steps.push(RecordedCall { name:base.own(name),json:tool_mask(encoded,a.hidden),read:!api && script_readonly(name,args) })
+}
+
+priv fn agent_save(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,file:str,cli:bool) -> str needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+    if a.steps.is_empty() || a.steps.len() > 1000 { fail bad("Record between one and 1000 browser calls before saving.") }
+    let source = "// Blood Browser page program. Run with blood-browser run FILE.js\n"
+    let read = true
+    for i in 0..a.steps.len() {
+        let step: view RecordedCall = a.steps[i]
+        if step.json == "" { fail bad("Could not resolve a session tab or ref. Use an explicit selector and a fresh list of tabs.") }
+        if !step.read { read = false }
+        if step.name == "upload" { source.push("// Supply the named upload with run FILE.js --attach PATH.
+") }
+        if i+1 == a.steps.len() { source.push("return ") }
+        source.push("await page.${step.name}(${step.json});\n")
+        if source.len() > 1048576 { fail bad("Recorded script exceeds 1 MiB.") }
+    }
+    if tool_mask(source,a.hidden) != source || tool_mask(source,a.browser.masks) != source { fail bad("Refusing to save sensitive material.") }
+    if read {
+        let browser = tool_browser(mut f) ?? fail bad("Cannot open a clean verification context.")
+        let check = Agent { browser }
+        let result:Option<str> = try script_run_local(mut f,mut check,signals,source,true)
+        dispose_context(mut f,check.browser.context)
+        if result.is_none() { fail bad("Read-only verification failed. Check selectors and initial URL.") }
+        if a.trace { std.sys.Stdio.eprintln("{\"event\":\"verified\",\"replays\":1}") }
+        else { std.sys.Stdio.eprintln("Verified once in a clean browser.") }
+    } else {
+        if a.trace { std.sys.Stdio.eprintln("{\"event\":\"not_replayed\",\"replays\":0}") }
+        else { std.sys.Stdio.eprintln("Not replayed: includes actions or JavaScript. Review before running.") }
+    }
+    if file == "" || file == "-" { return source }
+    let dir = f.cfg.tool_policy.downloads.clone()
+    let path = if cli && dir == "" && file.ends_with(".js") { base.own(file) } else { agent_leaf(dir,file)? }
+    if dir != "" { std.sys.Fs.make_dir_all(dir)? }
+    let fd = std.sys.Fs.open(path,.CreateNew) ?? fail bad("Cannot create script. Choose a new .js filename.")
+    let wrote = (try std.sys.Fs.write_all(fd,source)).is_ok()
+    std.sys.Fs.close(move fd)?
+    if !wrote { let _ = try std.sys.Fs.remove(path); fail bad("Could not write script") }
+    if cli { "" } else { "Saved $file" }
+}

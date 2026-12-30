@@ -1,0 +1,98 @@
+/// Layers put only what was drawn on the canvas below, and hand their pixels on. The result has to be what
+/// whole, new layers give.
+namespace raster
+
+priv fn die(mut x:u64, n:u64) -> u64 {
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x % n
+}
+priv fn paint_case(seed:u64, whole:bool) -> Bitmap {
+    let x = seed | 1
+    let c = Canvas.new(60,40)
+    c.fill_rect(base.Rect { x:0.0,y:0.0,w:60.0,h:40.0 },base.Color { r:250,g:240,b:200,a:255 })
+    let picture = Bitmap.new(9,7)
+    for i in 0..picture.px.len() / 4 {
+        let a = die(mut x,256).to_u32()
+        std.bytes.store_u32_le_slice(mut picture.px,i * 4,premul(base.Color { r:die(mut x,256).to_u8(),g:30,b:die(mut x,256).to_u8(),a:a.to_u8() }))
+    }
+    let modes = [Blend.SrcOver,Blend.SrcOver,Blend.SrcOver,Blend.DstIn,Blend.Multiply,Blend.SrcIn,Blend.Lighter,Blend.DstOut,Blend.Copy,Blend.Screen]
+    let depth:u32 = 0
+    for _k in 0..40 {
+        let l = die(mut x,70).to_f32() - 8.0
+        let t = die(mut x,50).to_f32() - 8.0
+        let r = base.Rect { x:l,y:t,w:die(mut x,30).to_f32() + 1.0,h:die(mut x,20).to_f32() + 1.0 }
+        let color = base.Color { r:die(mut x,256).to_u8(),g:die(mut x,256).to_u8(),b:9,a:die(mut x,256).to_u8() }
+        match die(mut x,9) {
+            0 | 1 => {
+                if depth < 5 {
+                    let filters:Vec<Filter> = match die(mut x,10) {
+                        9 => [Filter.Noise(Noise { fx:0.1,fy:0.2,octaves:2,seed:3,fractal:true,linear:false,stitch:false,within:base.Rect { x:0.0,y:0.0,w:60.0,h:40.0 },inv:base.IDENTITY })]
+                        0 | 1 => [Filter.Blur { x:2.0,y:1.0 }]
+                        2 => [Filter.Matrix([0.3,0.6,0.1,0.0,0.0,0.2,0.9,0.0,0.0,0.1,0.0,0.5,0.4,0.0,0.0,0.0,0.0,0.0,0.7,0.0])]
+                        3 => [Filter.DropShadow { dx:3.0,dy:-2.0,sigma:1.0,color:base.Color { r:9,g:80,b:7,a:200 } },Filter.Offset { dx:-4.0,dy:1.5 }]
+                        4 => [Filter.LinearMatrix([1.0,0.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,0.0,0.5,0.2])]
+                        _ => []
+                    }
+                    if whole { c.spare = [] }
+                    c.push_layer(die(mut x,11).to_f32() / 10.0,modes[die(mut x,10)],move filters)
+                    if whole && c.bm.w > 0 { c.touch(c.ox,c.oy,c.ox + c.bm.w.to_i32(),c.oy + c.bm.h.to_i32()) }
+                    depth += 1
+                }
+            }
+            2 | 3 => if depth > 0 { c.pop_layer(); depth -= 1 }
+            4 => c.fill_rect(r,color)
+            5 => {
+                let p = Path.new()
+                p.move_to(r.x,r.y)
+                p.line_to(r.x + r.w,r.y + 3.5)
+                p.line_to(r.x + 2.5,r.y + r.h)
+                p.close()
+                c.fill(p,.NonZero,.Solid(color),.SrcOver)
+            }
+            6 => {
+                let whole_place = die(mut x,2) == 0
+                let d = if whole_place { base.Rect { x:l,y:t,w:9.0,h:7.0 } } else { base.Rect { x:l + 0.5,y:t,w:13.0,h:7.0 } }
+                c.image(picture,base.Rect { x:0.0,y:0.0,w:9.0,h:7.0 },d,if die(mut x,2) == 0 { Sampling.Smooth } else { Sampling.Nearest },0.8,.SrcOver)
+            }
+            7 => {
+                let p = Path.new()
+                p.rect(r)
+                c.shadow(p,2.0,color)
+            }
+            _ => {
+                c.save()
+                c.clip_rect(base.Rect { x:r.x + 0.25,y:r.y,w:r.w,h:r.h })
+                c.fill_rect(base.Rect { x:0.0,y:0.0,w:60.0,h:40.0 },color)
+                c.restore()
+            }
+        }
+    }
+    c.finish()
+}
+
+test "a layer that was drawn on in part gives what a whole one gives" (seed:u64) {
+    let a = paint_case(seed,false)
+    let b = paint_case(seed,true)
+    assert a.px == b.px
+}
+
+test "an unscaled image at a whole place is copied, cut where it ends" {
+    let b = Bitmap.new(3,2)
+    for i in 0u64..6 { std.bytes.store_u32_le_slice(mut b.px,i * 4,0xff00_0000 | i.to_u32()) }
+    for clamp in [false,true] {
+        for y in -2i32..4 {
+            for x in -4i32..5 {
+                let s = Shader { kind:.Image,inv:base.IDENTITY }
+                let t = Texture { x0:0,y0:0,x1:3,y1:2,clamp }
+                let fast:Vec<u8> = Vec.filled(20,7)
+                let done = same_row(s,t,b,x.to_f32() + 0.5,y.to_f32() + 0.5,5,mut fast)
+                if !done { assert clamp; continue }
+                for i in 0u64..5 {
+                    assert std.bytes.load_u32_le(fast,i * 4) == bilinear(b,t,(x + i.to_i32()).to_f32(),y.to_f32())
+                }
+            }
+        }
+    }
+}

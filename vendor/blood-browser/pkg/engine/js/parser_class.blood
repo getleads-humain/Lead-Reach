@@ -1,0 +1,205 @@
+namespace js.parse
+
+priv fn class_expression(mut p: Parser) -> u32 fails { Bad } { class_node(mut p, false, false)? }
+
+priv fn class_decl(mut p: Parser, anonymous: bool) -> u32 fails { Bad } { class_node(mut p, true, anonymous)? }
+
+priv fn class_node(mut p: Parser, decl: bool, anonymous: bool) -> u32 fails { Bad } {
+    deeper(mut p)?
+    let strict = p.cx.strict
+    p.cx.strict = true
+    let from = p.tok.from
+    next_token(mut p)?
+    let pos = p.tok.from
+    let name = NIL
+    if p.tok.kind == T_NAME {
+        name = p.tok.val
+        if name < N_SPECIAL_END { check_name(mut p, name, pos, true)? }
+        next_token(mut p)?
+    } else if decl && !anonymous { fail unexpected(mut p) }
+    let outer = NIL
+    let r = NIL
+    if decl {
+        let local = if name == NIL { N_DEFAULT_BINDING } else { name }
+        outer = declare_lexical(mut p, local, js.ast.BindKind.Class, pos, false)?
+        r = add_ref(mut p, local)
+        p.refs[r.to_u64()].decl = true
+        p.refs[r.to_u64()].write = true
+    }
+    let sid = open_scope(mut p, js.ast.ScopeKind.Class)
+    let binding = NIL
+    if name != NIL { binding = add_binding(mut p, p.open.len() - 1, name, js.ast.BindKind.Class, 0) }
+    let heritage = NIL
+    if eat(mut p, K_EXTENDS)? {
+        let e = primary(mut p)?
+        heritage = suffix(mut p, e, true)?
+        if p.cover_err != NIL { fail cover_fault(mut p) }
+    }
+    expect(mut p, T_LBRACE)?
+    let first_ref = ref_count(p)
+    let base = p.tmp_members.len()
+    let constructor = NIL
+    while p.tok.kind != T_RBRACE {
+        if eat(mut p, T_SEMI)? { continue }
+        let m = class_member(mut p, first_ref, heritage != NIL)?
+        if m.func != NIL && (p.funcs[m.func.to_u64()].kind is .ClassConstructor | .DerivedConstructor) {
+            if constructor != NIL { fail fault(mut p, p.funcs[m.func.to_u64()].from, "Duplicate constructor") }
+            constructor = m.func
+        } else { p.tmp_members.push(m) }
+    }
+    let to = p.tok.to
+    let first_member = if p.replay { p.cur.members } else { p.members.len().to_u32() }
+    let member_count = (p.tmp_members.len() - base).to_u32()
+    for i in base..p.tmp_members.len() {
+        if p.replay {
+            // Only its key is a node.
+            let at = p.cur.members
+            p.cur.members += 1
+            p.undo.members.push((at, p.members[at.to_u64()].key))
+            p.members[at.to_u64()].key = p.tmp_members[i].key
+        } else { p.members.push(p.tmp_members[i]) }
+    }
+    p.tmp_members.truncate(base)
+    // Heritage and computed keys execute before the inner name is initialized.
+    if binding != NIL { p.binds[binding.to_u64()].init = ref_count(p) }
+    close_scope(mut p)
+    if outer != NIL { p.binds[outer.to_u64()].init = ref_count(p) }
+    p.cx.strict = strict
+    p.depth -= 1
+    next_token(mut p)?
+    if p.replay {
+        let ix = p.cur.classes
+        p.cur.classes += 1
+        p.undo.classes.push((ix, p.classes[ix.to_u64()].heritage))
+        p.classes[ix.to_u64()].heritage = heritage
+        return add(mut p, if decl { js.ast.Op.ClassDecl } else { js.ast.Op.Class }, 0, ix, r, 0, from)
+    }
+    let ix = p.classes.len().to_u32()
+    p.classes.push(js.ast.Class { name, heritage, constructor, first_member, member_count, scope: sid, binding, from, to })
+    add(mut p, if decl { js.ast.Op.ClassDecl } else { js.ast.Op.Class }, 0, ix, r, 0, from)
+}
+
+priv fn modifier(mut p: Parser, name: u32) -> bool fails { Bad } {
+    if !at_word(p, name) { return false }
+    let next = peek(mut p)?
+    if ends_name(next.kind) || next.kind == T_SEMI || (next.nl && (name == N_ASYNC || (next.kind == T_MUL && name != N_STATIC))) { return false }
+    next_token(mut p)?
+    true
+}
+
+priv fn class_member(mut p: Parser, first: u32, derived: bool) -> js.ast.Member fails { Bad } {
+    let pos = p.tok.from
+    let stat = modifier(mut p, N_STATIC)?
+    let m = js.ast.Member {
+        kind: js.ast.MemberKind.Method, is_static: stat, computed: false, private: false, key: NIL, func: NIL, binding: NIL
+    }
+    if stat && p.tok.kind == T_LBRACE {
+        m.kind = js.ast.MemberKind.StaticBlock
+        m.func = initializer(mut p, pos, true)?
+        return m
+    }
+    // "accessor" remains a legal element name, including at an ASI
+    // boundary. As a modifier it must precede the name on the same line.
+    let accessor = false
+    if p.tok.kind == T_NAME && !p.tok.esc && name_bytes(p, p.tok.val).eq("accessor") {
+        let next = peek(mut p)?
+        if !next.nl && !ends_name(next.kind) && next.kind != T_SEMI && next.kind != T_MUL {
+            accessor = true
+            next_token(mut p)?
+        }
+    }
+    let at = p.tok.from
+    let async_ = !accessor && modifier(mut p, N_ASYNC)?
+    let gen = !accessor && eat(mut p, T_MUL)?
+    let fk = js.ast.FuncKind.Method
+    let mark = P_OTHER
+    if !accessor && !gen && !async_ {
+        if modifier(mut p, N_GET)? {
+            fk = js.ast.FuncKind.Getter
+            m.kind = js.ast.MemberKind.Getter
+            mark = P_GETTER
+        } else if modifier(mut p, N_SET)? {
+            fk = js.ast.FuncKind.Setter
+            m.kind = js.ast.MemberKind.Setter
+            mark = P_SETTER
+        }
+    }
+    let name = NIL
+    if p.tok.kind == T_PRIVATE {
+        name = p.tok.val
+        if name == N_PRIV_CONSTRUCTOR { fail fault(mut p, at, "Invalid private name #constructor") }
+        m.private = true
+        m.key = name
+        let h = p.names.info[name.to_u64()].bind
+        if stat { mark |= P_STATIC }
+        if h != NIL && p.bindings[h.to_u64()].scope == p.cx.scope {
+            let old = p.binds[h.to_u64()].mark
+            if (old ^ mark) != (P_GETTER | P_SETTER) || old & P_OTHER != 0 { fail redeclared(mut p, name, at) }
+            m.binding = h
+            p.binds[h.to_u64()].mark |= mark
+        } else {
+            m.binding = add_binding(mut p, p.open.len() - 1, name, js.ast.BindKind.PrivateName, first)
+            if !p.replay { p.binds[m.binding.to_u64()].mark = mark }
+        }
+        next_token(mut p)?
+    } else {
+        let key = property_key(mut p)?
+        name = key.name
+        m.computed = key.computed
+        m.key = key.node
+    }
+    if stat && name == N_PROTOTYPE { fail fault(mut p, at, "Static property named prototype") }
+    if accessor && p.tok.kind == T_LPAREN { fail unexpected(mut p) }
+    if p.tok.kind == T_LPAREN || gen || async_ || fk != js.ast.FuncKind.Method {
+        if !stat && name == N_CONSTRUCTOR {
+            if gen || async_ || fk != js.ast.FuncKind.Method { fail fault(mut p, at, "Invalid constructor method") }
+            fk = if derived { js.ast.FuncKind.DerivedConstructor } else { js.ast.FuncKind.ClassConstructor }
+        }
+        m.func = function_rest(mut p, fk, name, at, async_, gen, true, at)?
+    } else {
+        if name == N_CONSTRUCTOR { fail fault(mut p, at, "Field named constructor") }
+        m.kind = if accessor { js.ast.MemberKind.Accessor } else { js.ast.MemberKind.Field }
+        if eat(mut p, T_ASSIGN)? { m.func = initializer(mut p, p.tok.from, false)? }
+        semicolon(mut p)?
+    }
+    m
+}
+
+/// A field or static block behaves like a strict method with no arguments object.
+priv fn initializer(mut p: Parser, from: u32, block_: bool) -> u32 fails { Bad } {
+    if skipping(p) { let f = p.cur.funcs; step_over(mut p, f)?; return f }
+    let before = marks(p)
+    let saved = p.cx
+    let kind = if block_ { js.ast.FuncKind.StaticBlock } else { js.ast.FuncKind.FieldInit }
+    let f = push_func(mut p, kind, NIL, from)
+    p.cx.func = f
+    p.cx.is_async = false
+    p.cx.is_generator = false
+    p.cx.can_return = false
+    p.cx.in_params = false
+    p.cx.new_target = true
+    p.cx.super_property = true
+    p.cx.super_call = false
+    p.cx.no_arguments = true
+    p.cx.static_block = block_
+    p.cx.no_in = false
+    p.cx.in_loop = false
+    p.cx.in_switch = false
+    p.cx.labels = p.labels.len().to_u32()
+    p.cx.body_ref = ref_count(p)
+    let sid = open_scope(mut p, js.ast.ScopeKind.Function)
+    p.cx.var_open = p.open.len().to_u32() - 1
+    let body = NIL
+    if block_ {
+        next_token(mut p)?
+        body = statements(mut p, false)?
+        next_token(mut p)?
+    } else { body = assign(mut p)? }
+    finish_function(mut p, f, sid, Body { list: body, scope: sid })
+    p.funcs[f.to_u64()].to = p.tok.prev_to
+    p.funcs[f.to_u64()].strict = true
+    p.funcs[f.to_u64()].expr_body = !block_
+    p.cx = saved
+    settle(mut p, f, before)
+    f
+}

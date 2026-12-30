@@ -1,0 +1,21 @@
+namespace layout
+
+test "justified kana and ideographs distribute space between clusters, not after the last" {
+    let p = page()
+    p.s.texts[0].align_last = .Justify
+    let b = add(mut p,0,sized(200.0,40.0))
+    let _ = words(mut p,b,"森あ、字")
+    let t = solve(p)
+    assert t.lines.len() == 1 && t.lines[0].w == 200.0
+    let g = t.runs[0].glyphs
+    assert g.len() == 4 && g[0].advance > g[3].advance
+    assert (g[0].advance+g[1].advance+g[2].advance+g[3].advance - 200.0).abs() < EPS
+}
+
+test "automatic justification does not expand between Hangul syllables" {
+    let p = page()
+    p.s.texts[0].align_last = .Justify
+    let b = add(mut p,0,sized(200.0,40.0))
+    let _ = words(mut p,b,"가나다라")
+    assert solve(p).lines[0].w < 200.0
+}

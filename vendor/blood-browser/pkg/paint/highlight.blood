@@ -1,0 +1,51 @@
+namespace paint
+
+/// The first-line style of a line, if it is one. Resolved after line breaking.
+priv fn first_line_style(t:layout.Tree, s:css.Styles, b:u32, line:u32) -> u32 {
+    if line != t.boxes[b].lines_from { return NONE }
+    if layout.first_line_of(t,s,b) is .Some(at) { at.0 } else { NONE }
+}
+
+priv fn inline_color(v:View, b:u32, block:u32) -> bool {
+    let i = v.tree.boxes[b].parent
+    while i != NONE && i != block {
+        let item = v.tree.boxes[i]
+        if item.style < v.css.resolved.len() && v.css.resolved[item.style].props.get_view(css.prop.COLOR).is_some() { return true }
+        i = item.parent
+    }
+    false
+}
+
+priv fn selection_span(fr:layout.Frag, box:layout.LBox, run:fonts.Run, bytes:(u32,u32)) -> (f32,f32) {
+    let start = if fr.text_from >= box.text_from { fr.text_from - box.text_from } else { 0 }
+    let n = if fr.text_to >= fr.text_from { fr.text_to - fr.text_from } else { 0 }
+    if bytes.0 <= start && bytes.1.to_u64() >= start.to_u64()+n.to_u64() { return (0.0,fr.w) }
+    let x:f32 = 0.0
+    let from = fr.w
+    let to:f32 = 0.0
+    for g in run.glyphs {
+        let index = g.cluster.to_u64()+start.to_u64()
+        if index >= bytes.0 && index < bytes.1 { from = min2(from,x); to = max2(to,x+g.advance) }
+        x += g.advance
+    }
+    (from,to)
+}
+
+/// Foreground and background inherit separately through the highlight
+/// tree. Only an actual colour declaration suppresses the paired UA defaults.
+priv fn selection_colors(d:dom.Document, styles:css.Styles, n:base.NodeId, ink:base.Color) -> (base.Color,base.Color) {
+    let i = n
+    let fg:Option<base.Color> = .None
+    let bg:Option<base.Color> = .None
+    while i.is_some() {
+        let id = css.style_id(styles,i,.Selection)
+        if id < styles.pool.len() {
+            if bg.is_none() && resolved(styles,id,css.prop.BACKGROUND_COLOR).is_some() { bg = .Some(styles.pool[id].background) }
+            if fg.is_none() && resolved(styles,id,css.prop.COLOR).is_some() { fg = .Some(styles.texts[styles.pool[id].text].color) }
+            if fg.is_some() && bg.is_some() { break }
+        }
+        i = d.at(i).parent
+    }
+    if fg.is_none() && bg.is_none() { return (base.WHITE,base.Color { r:0x33,g:0x67,b:0xd1,a:255 }) }
+    (fg ?? ink,bg ?? base.TRANSPARENT)
+}

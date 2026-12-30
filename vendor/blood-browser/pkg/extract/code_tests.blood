@@ -1,0 +1,41 @@
+namespace extract
+
+priv fn code_of(body: str, sheet: str) -> str {
+    let d = page("<pre><code>$body</code></pre>")
+    let s = styled(mut d, sheet)
+    markdown(d, .Some(s), Options {})
+}
+
+test "a span that styles put on a line of its own is a line of code" {
+    let lines = "<span class=line>cd site</span><span class=line>npm test</span>"
+    let want = "```\ncd site\nnpm test\n```\n"
+    for sheet in [".line{display:block}", ".line{display:flex}", ".line{display:grid}", ".line{display:table-row}", "code{display:grid}", "code{display:flex;flex-direction:column}"] {
+        assert code_of(lines, sheet) == want
+    }
+    // Without styles, or with others, they are parts of one line.
+    for sheet in ["", ".line{display:inline-block}", "code{display:flex}", "code{display:grid;grid-template-columns:auto 1fr}", "code{display:grid;grid-auto-flow:column}", ".line{display:block;position:absolute}"] {
+        assert code_of(lines, sheet) == "```\ncd sitenpm test\n```\n"
+    }
+    assert code_of("<div>a</div><div>b</div>", "") == "```\na\nb\n```\n"
+    assert code_of("<div>a</div><div>b</div>", "div{display:inline}") == "```\nab\n```\n"
+}
+
+test "a line feed or a br beside a line that styles made is the same break, and empty lines stay" {
+    for sheet in [".line{display:block}", "code{display:grid}", "code{display:flex;flex-direction:column}"] {
+        assert code_of("<span class=line>a</span>\n<span class=line>b</span>\n", sheet) == "```\na\nb\n```\n"
+        assert code_of("<span class=line>a\n</span><span class=line>b\n</span>", sheet) == "```\na\nb\n```\n"
+        assert code_of("<span class=line>a<br></span><span class=line>b<br></span>", sheet) == "```\na\nb\n```\n"
+        assert code_of("<span class=line>a</span><br><span class=line>b</span>", sheet) == "```\na\nb\n```\n"
+        assert code_of("<span class=line>a</span>\n<span class=line></span>\n<span class=line>b</span>", sheet) == "```\na\n\nb\n```\n"
+        assert code_of("<span class=line>a</span><span class=line>\n</span><span class=line>b</span>", sheet) == "```\na\n\nb\n```\n"
+    }
+}
+
+test "tokens and line numbers inside a line stay on it" {
+    let lines = "<span class=line><span class=lineno>1</span><span>cd</span><span> site</span></span><span class=line><span class=lineno>2</span><span>npm</span> test</span>"
+    for sheet in [".line{display:flex}", ".line{display:grid;grid-template-columns:2rem auto 1fr}", ".line{display:block}.lineno{position:absolute}", ".line{display:block}.lineno{display:block;float:left}", ".line{display:table-row}.line span{display:table-cell}"] {
+        assert code_of(lines, sheet) == "```\ncd site\nnpm test\n```\n"
+    }
+    // Numbers under a name nobody knows are kept, beside their code.
+    assert code_of("<span class=line><span>1</span><span>a</span></span><span class=line><span>2</span><span>b</span></span>", ".line{display:flex}") == "```\n1a\n2b\n```\n"
+}

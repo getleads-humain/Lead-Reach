@@ -1,0 +1,10 @@
+#!/bin/bash
+# equal generated|generated-static BEFORE AFTER [JOBS]
+set -eu
+umask 077
+ulimit -c 0
+here="$(cd "$(dirname "$0")" && pwd)"
+exec sudo unshare --net --mount-proc --pid --fork --kill-child bash -c '
+  ip link set lo up
+  exec setpriv --reuid "$1" --regid "$2" --init-groups env HOME="$3" PATH="$4" BB_LAB="$5" node "$6" "${@:7}" 2>/dev/null
+' bash "$(id -u)" "$(id -g)" "$HOME" "$PATH" "${BB_LAB:-$HOME/.cache/bb-lab}" "$here/equal.mjs" "$@"

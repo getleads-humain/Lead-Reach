@@ -1,0 +1,48 @@
+namespace paint
+
+@overflow(wrap)
+priv fn trial(mut seed: u32) -> u32 {
+    seed = seed*1664525+1013904223
+    seed >> 8
+}
+
+test "malformed path, transform, clip and image inputs stop at errors" {
+    let seed: u32 = 4099
+    let alphabet = "alcMmtQvZzrSTHhe,.01+-8E329\t  /)'(%#"
+    let pg = page(18.0,12.0)
+    let b = add_box(mut pg,1,"div",rect(2.0,2.0,12.0,8.0),base.BLACK)
+    for i in 0..512 {
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..trial(mut seed)%100 {
+            bytes.push_byte(alphabet.byte(trial(mut seed).to_u64()%alphabet.len()))
+        }
+        let s = bytes.to_str() ?? ""
+        let q = read_path("M0,0$s")
+        assert q.verbs.len() <= s.len()*2+1
+        let _ = read_transforms("translate($s) rotate($s)")
+        let _ = exif_orientation(bytes)
+        let _ = probe(bytes.into_vec())
+        pg.s.pool[b].clip_path = match i%4 {
+            0 => "inset($s round $s)"
+            1 => "path('M0 0$s')"
+            2 => "polygon(0 0,$s)"
+            _ => "circle($s at $s)"
+        }
+        let bm = shot(mut pg)
+        assert bm.px.len() == 18*12*4
+    }
+}
+
+test "deep flow and extreme geometry leave a bounded bitmap" {
+    let pg = page(16.0,16.0)
+    let b = 1u32
+    for _ in 0..4096 { b = add_box(mut pg,b,"div",rect(0.0,0.0,12.0,12.0),base.BLACK) }
+    let bm = shot(mut pg)
+    assert bm.px.len() == 1024
+    for x in [std.f32.NAN,1.0e30,-1.0e30,1.0e-32,0.0] {
+        pg.t.boxes[2].x = x
+        pg.s.pool[2].transform = [.Scale(x,1.0)]
+        let result = shot(mut pg)
+        assert result.px.len() == 1024
+    }
+}

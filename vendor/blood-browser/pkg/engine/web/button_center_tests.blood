@@ -1,0 +1,22 @@
+namespace web
+
+/// Button height and the label's distance from its top, as Chrome has them.
+test "a button's label is centred wherever its height comes from" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html>
+        <style>button{font:16px/20px serif;padding:0;border:2px solid;}body{margin:0}.p{position:relative}</style>
+        <div><button style="height:60px"><span>x</span></button></div>
+        <div><button style="min-height:60px"><span>x</span></button></div>
+        <div style="display:flex;height:60px"><button><span>x</span></button></div>
+        <div><button style="min-height:60px;display:block"><span>x</span></button></div>
+        <div><button style="min-height:60px;display:grid"><span>x</span></button></div>
+        <div><button style="min-height:60px;padding:10px 0 0"><span>x</span></button></div>
+        <div><button style="min-height:60px"><div>a</div><span>x</span></button></div>
+        <div style="display:flex;min-height:60px"><button><span>x</span></button></div>
+        <div><button style="min-height:60px;align-content:start"><span>x</span></button></div>
+        """)
+    assert run(mut rt, "Array.from(document.querySelectorAll('button'),e=>{const r=e.getBoundingClientRect(),s=e.querySelector('span').getBoundingClientRect();return r.height+':'+Math.round(s.top-r.top)}).join(' ')") ==
+        "60:21 60:21 60:21 60:21 60:2 60:26 60:31 60:21 60:21"
+}

@@ -1,0 +1,267 @@
+namespace js
+
+priv fn ic_integer(mut rt: Runtime, o: Value, k: str, lo: i64, hi: i64, def: i64) -> i64 fails { Throw } {
+    let v = ic_read(mut rt,o,k)?
+    if v.is_undefined() { return def }
+    let n = rt.to_number(v)?
+    if !(n >= lo.to_f64() && n <= hi.to_f64()) { fail rt.range_error("Invalid $k") }
+    n.to_i64()
+}
+
+priv fn ic_unicode(mut rt: Runtime, o: Value, k: str, def: str) -> str fails { Throw } {
+    let v = ic_read(mut rt,o,k)?
+    if v.is_undefined() { return base.own(def) }
+    let t = rt.to_text(v)?
+    if !ic_type(t) { fail rt.range_error("Invalid $k") }
+    unorm.lower(t)
+}
+
+priv fn ic_numbering(mut rt: Runtime, o: Value, mut c: IC, tag: str) fails { Throw } {
+    let ext = ic_ext(tag,"nu")
+    let nu = ic_unicode(mut rt,o,"numberingSystem",ext)?
+    if !ic_in(IC_NUMBERINGSYSTEM,nu) { nu = ext.clone() }
+    if !ic_in(IC_NUMBERINGSYSTEM,nu) { nu = ic_numbers(c.id).split("|")[0].clone() }
+    if nu == ext { ic_put(mut c,"locale","${ic_base(tag)}-u-nu-$nu") }
+    ic_put(mut c,"numberingSystem",nu)
+}
+
+priv fn ic_currency_digits(code: str) -> i64 {
+    if ic_in(IC_FD0,code) { 0 } else if ic_in(IC_FD3,code) { 3 } else if ic_in(IC_FD4,code) { 4 } else { 2 }
+}
+
+priv fn ic_number_options(mut rt: Runtime, o: Value, mut c: IC, plural: bool, tag: str) fails { Throw } {
+    let style = "decimal"
+    let notation = "standard"
+    let low: i64 = 0
+    let high: i64 = 3
+    if plural {
+        ic_option(mut rt,o,mut c,"type","cardinal ordinal","cardinal")?
+        notation = ic_choose(mut rt,o,"notation","standard scientific engineering compact","standard")?
+        ic_put(mut c,"notation",notation)
+        let width = ic_choose(mut rt,o,"compactDisplay","short long","short")?
+        if notation == "compact" { ic_put(mut c,"compactDisplay",width) }
+    } else {
+        ic_numbering(mut rt,o,mut c,tag)?
+        style = ic_choose(mut rt,o,"style","decimal percent currency unit","decimal")?
+        ic_put(mut c,"style",style)
+        let currency = ic_read(mut rt,o,"currency")?
+        let code = ""
+        if !currency.is_undefined() {
+            code = rt.to_text(currency)?
+            if code.len() != 3 || !ic_letters(code) { fail rt.range_error("Invalid currency code") }
+            code = unorm.upper(code)
+        } else if style == "currency" { fail rt.type_error("Missing currency") }
+        let display = ic_choose(mut rt,o,"currencyDisplay","code symbol narrowSymbol name","symbol")?
+        let sign = ic_choose(mut rt,o,"currencySign","standard accounting","standard")?
+        if style == "currency" {
+            ic_put(mut c,"currency",code)
+            ic_put(mut c,"currencyDisplay",display)
+            ic_put(mut c,"currencySign",sign)
+        }
+        let unit = ic_read(mut rt,o,"unit")?
+        let u = ""
+        if !unit.is_undefined() {
+            u = rt.to_text(unit)?
+            let pieces = u.split("-per-")
+            if pieces.len() > 2 { fail rt.range_error("Invalid unit") }
+            for p in pieces { if !ic_in(IC_UNIT,p) { fail rt.range_error("Invalid unit") } }
+        } else if style == "unit" { fail rt.type_error("Missing unit") }
+        let width = ic_choose(mut rt,o,"unitDisplay","short long narrow","short")?
+        if style == "unit" {
+            ic_put(mut c,"unit",u)
+            ic_put(mut c,"unitDisplay",width)
+        }
+        notation = ic_choose(mut rt,o,"notation","standard scientific engineering compact","standard")?
+        if style == "currency" && notation == "standard" {
+            low = ic_currency_digits(code)
+            high = low
+        } else if style == "percent" { high = 0 }
+    }
+    let digits = ic_integer(mut rt,o,"minimumIntegerDigits",1,21,1)?
+    ic_put(mut c,"minimumIntegerDigits","$digits")
+    let a = ic_integer(mut rt,o,"minimumFractionDigits",0,100,-1)?
+    let b = ic_integer(mut rt,o,"maximumFractionDigits",0,100,-1)?
+    let d = ic_integer(mut rt,o,"minimumSignificantDigits",1,21,-1)?
+    let e = ic_integer(mut rt,o,"maximumSignificantDigits",1,21,-1)?
+    let inc = ic_integer(mut rt,o,"roundingIncrement",1,5000,1)?
+    if !ic_in("1 2 5 10 20 25 50 100 200 250 500 1000 2000 2500 5000","$inc") { fail rt.range_error("Invalid increment") }
+    let mode = ic_choose(mut rt,o,"roundingMode","ceil floor expand trunc halfCeil halfFloor halfExpand halfTrunc halfEven","halfExpand")?
+    let priority = ic_choose(mut rt,o,"roundingPriority","auto morePrecision lessPrecision","auto")?
+    let zero = ic_choose(mut rt,o,"trailingZeroDisplay","auto stripIfInteger","auto")?
+    let compact = notation == "compact"
+    if inc != 1 { high = low }
+    if priority == "auto" && compact && a+b+d+e == -4 {
+        priority = "morePrecision"
+        a = 0
+        b = 0
+        d = 1
+        e = 2
+    }
+    let sig = d != -1 || e != -1 || priority != "auto"
+    if !sig || priority != "auto" {
+        if a < 0 { a = if b >= 0 { std.num.min(b,low) } else { low } }
+        if b < 0 { b = std.num.max(a,high) }
+        if a > b { fail rt.range_error("Invalid fraction digits") }
+        ic_put(mut c,"minimumFractionDigits","$a")
+        ic_put(mut c,"maximumFractionDigits","$b")
+    }
+    if sig {
+        if d < 0 { d = 1 }
+        if e < 0 { e = 21 }
+        if d > e { fail rt.range_error("Invalid significant digits") }
+        ic_put(mut c,"minimumSignificantDigits","$d")
+        ic_put(mut c,"maximumSignificantDigits","$e")
+    }
+    if inc != 1 && sig { fail rt.type_error("Incompatible roundingIncrement") }
+    if inc != 1 && a != b { fail rt.range_error("Mismatched increment precision") }
+    if plural {
+        let cats: Vec<str> = []
+        for rule in ic_rules(c).split("|") { cats.push(rule.split(":")[0].clone()) }
+        ic_put(mut c,"pluralCategories",std.text.join(cats," "))
+    } else {
+        let width = ic_choose(mut rt,o,"compactDisplay","short long","short")?
+        let group = ic_read(mut rt,o,"useGrouping")?
+        let g = if compact { "min2" } else { "auto" }
+        if !group.is_undefined() {
+            if !rt.truthy(group) { g = "false" }
+            else if group == TRUE { g = "always" }
+            else {
+                let s = rt.to_text(group)?
+                if ic_in("auto always min2",s) { g = s }
+                else if s != "true" && s != "false" { fail rt.range_error("Invalid useGrouping") }
+            }
+        }
+        ic_put(mut c,"useGrouping",g)
+        ic_put(mut c,"notation",notation)
+        if compact { ic_put(mut c,"compactDisplay",width) }
+        ic_option(mut rt,o,mut c,"signDisplay","auto never always exceptZero negative","auto")?
+    }
+    ic_put(mut c,"roundingIncrement","$inc")
+    ic_put(mut c,"roundingMode",mode)
+    ic_put(mut c,"roundingPriority",priority)
+    ic_put(mut c,"trailingZeroDisplay",zero)
+}
+
+priv struct ICDecimal {
+    digits: str = "0"
+    point: i64 = 1
+    neg: bool = false
+    special: str = ""
+}
+
+priv fn ic_decimal(n: f64) -> ICDecimal {
+    let neg = n.to_bits() >> 63 != 0
+    if n.is_nan() { return ICDecimal { special:"nan" } }
+    if !n.is_finite() { return ICDecimal { special:"infinity",neg } }
+    if n == 0.0 { return ICDecimal { neg } }
+    let d = js.num.shortest(n.abs())
+    ICDecimal { digits:d.digits, point:d.point, neg }
+}
+
+// Preserve mathematical values of decimal strings and BigInts without a
+// binary64 round-trip. Other StringNumericLiteral forms use the JS parser.
+priv fn ic_input(mut rt: Runtime, x: Value) -> ICDecimal fails { Throw } {
+    let v = rt.to_primitive(x,.Number)?
+    if v.is_bigint() && rt.bigint_digits(v).len() > 1040 { fail rt.range_error("Number too large") }
+    if v.is_string() || v.is_bigint() {
+        let s = rt.to_text(v)?.trim()
+        if s.len() > 20000 { fail rt.range_error("Number too large") }
+        let neg = s.starts_with("-")
+        let pos: u64 = if neg || s.starts_with("+") { 1 } else { 0 }
+        let parts = base.own(s[pos..]).replace("E","e").split("e")
+        let d = parts[0].replace(".","")
+        let point = parts[0].find(".") ?? parts[0].len()
+        let exp = if parts.len() == 2 { std.num.parse_i64(parts[1].replace("+","")) ?? 99999 } else { 0i64 }
+        if parts.len() <= 2 && exp >= -500 && exp <= 500 && ic_digits(d) && d.len()+1 >= parts[0].len() && (v.is_bigint() || js.num.from_text(s).is_finite()) {
+            let start: u64 = 0
+            while start < d.len() && d.byte(start) == '0' { start += 1 }
+            if start == d.len() { return ICDecimal { neg } }
+            return ICDecimal { digits:base.own(d[start..]), point:point.to_i64()+exp-start.to_i64(), neg }
+        }
+    }
+    ic_decimal(rt.to_number(v)?)
+}
+
+priv struct ICRounded {
+    whole: str
+    fraction: str
+    zero: bool
+}
+
+priv fn ic_pad(s: str, n: i64) -> str {
+    let out = ""
+    for _ in s.len().to_i64()..n { out.push("0") }
+    out.push(s)
+    out
+}
+
+// Quantize at a decimal position. Keep one guard digit and a sticky
+// bit, and compute parity of the quotient for ties to even.
+priv fn ic_round(c: IC, d: ICDecimal, shift: i64) -> ICRounded {
+    let point = d.point-shift
+    let sig = ic_num(c,"maximumSignificantDigits")
+    let frac = ic_num(c,"maximumFractionDigits")
+    let use_sig = sig > 0 && (!c.data.contains("maximumFractionDigits") ||
+        (if ic(c,"roundingPriority") == "lessPrecision" { sig-point <= frac } else { sig-point > frac }))
+    let places = if use_sig { sig-point } else { frac }
+    let keep = point+places
+    let inc = std.num.max(1i64,ic_num(c,"roundingIncrement"))
+    let buf: Vec<u8> = []
+    let rem: i64 = 0
+    for i in 0i64..keep {
+        let digit: u8 = if i < d.digits.len().to_i64() { d.digits.byte(i.to_u64())-'0' } else { 0 }
+        buf.push(digit)
+        rem = (rem*10+digit.to_i64())%(2*inc)
+    }
+    let odd = rem >= inc
+    rem %= inc
+    let guard = if keep >= 0 && keep < d.digits.len().to_i64() { (d.digits.byte(keep.to_u64())-'0').to_i64() } else { 0i64 }
+    let sticky = for i in std.num.max(0i64,keep+1).to_u64()..d.digits.len() {
+        if d.digits.byte(i) != '0' { break true }
+    } else { false }
+    let mode = ic(c,"roundingMode")
+    let away = match mode {
+        "ceil" | "halfCeil" => !d.neg
+        "floor" | "halfFloor" => d.neg
+        "trunc" | "halfTrunc" => false
+        "halfEven" => odd
+        _ => true
+    }
+    let diff = rem*10+guard
+    let up = if mode.starts_with("half") { diff > inc*5 || (diff == inc*5 && (sticky || away)) }
+        else { away && (diff != 0 || sticky) }
+    let delta = if up { inc-rem } else { -rem }
+    let i = buf.len()
+    while i > 0 {
+        i -= 1
+        let z = buf[i].to_i64()+delta
+        let digit = (z%10+10)%10
+        buf[i] = digit.to_u8()+'0'
+        delta = (z-digit)/10
+    }
+    let digits = if delta > 0 { "$delta" } else { "" }
+    digits.push(std.text.from_utf8(buf) ?? "")
+    let split = digits.len().to_i64()-places
+    let whole = if split <= 0 { "0" } else { base.own(digits[..std.num.min(split.to_u64(),digits.len())]) }
+    for _ in 0i64..(-places) { whole.push("0") }
+    let start: u64 = 0
+    while start+1 < whole.len() && whole.byte(start) == '0' { start += 1 }
+    whole = base.own(whole[start..])
+    let f = if split <= 0 { ic_pad(digits,places) } else if places > 0 { base.own(digits[split.to_u64()..]) } else { "" }
+    let end = f.len()
+    while end > 0 && f.byte(end-1) == '0' { end -= 1 }
+    let zero = whole == "0" && end == 0
+    let min = ic_num(c,"minimumFractionDigits")
+    if use_sig {
+        let mag = whole.len().to_i64()
+        if !zero && whole == "0" {
+            mag = 0
+            while mag > -end.to_i64() && f.byte((-mag).to_u64()) == '0' { mag -= 1 }
+        }
+        min = ic_num(c,"minimumSignificantDigits")-mag
+    }
+    if end == 0 && ic(c,"trailingZeroDisplay") == "stripIfInteger" { min = 0 }
+    f = base.own(f[..end])
+    while f.len().to_i64() < min { f.push("0") }
+    ICRounded { whole:ic_pad(whole,ic_num(c,"minimumIntegerDigits")),fraction:f,zero }
+}

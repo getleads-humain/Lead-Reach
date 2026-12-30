@@ -1,0 +1,102 @@
+namespace fonts
+
+test "Khmer pre-vowels lead coeng RO and the right component stays after its base" {
+    let db = fix_db(FIX_SOUTHEAST)
+    let id = db.select(Query { families:["Fix Southeast"] },32)
+    let r = db.shape("ក្រៅ",id,ShapeOptions { size:20.0 })
+    assert r.glyphs.len() == 4
+    assert r.glyphs[0].id == 4 && r.glyphs[1].id == 8
+    assert r.glyphs[2].id == 2 && r.glyphs[3].id == 7
+    for g in r.glyphs { assert g.cluster == 0 }
+    let plain = db.shape("កេ",id,ShapeOptions { size:20.0 })
+    assert plain.glyphs.len() == 2 && plain.glyphs[0].id == 4
+}
+
+test "Myanmar orders pre-vowels, medial RA, kinzi and upper marks before contextual positioning" {
+    let db = fix_db(FIX_SOUTHEAST)
+    let id = db.select(Query { families:["Fix Southeast"] },32)
+    let o = ShapeOptions { size:20.0 }
+    let medial = db.shape("ကြေ",id,o)
+    assert medial.glyphs.len() == 3
+    assert medial.glyphs[0].id == 4 && medial.glyphs[1].id == 3 && medial.glyphs[2].id == 2
+    let kinzi = db.shape("င်္က",id,o)
+    assert kinzi.glyphs.len() == 2 && kinzi.glyphs[0].id == 2 && kinzi.glyphs[1].id == 7
+    let marks = db.shape("ကုံ",id,o)
+    assert marks.glyphs.len() == 3 && marks.glyphs[1].id == 7 && marks.glyphs[2].id == 8
+}
+
+test "a spacer before a substituted base does not take its mark" {
+    let db = fix_db(FIX_SOUTHEAST)
+    let id = db.select(Query { families:["Fix Southeast"] },32)
+    let r = db.shape("ရိ",id,ShapeOptions { size:1000.0 })
+    assert r.glyphs.len() == 3 && r.glyphs[0].id == 1 && r.glyphs[1].id == 2
+    assert r.glyphs[2].dx == -350.0 && r.glyphs[2].dy == 700.0
+}
+
+test "unattached Khmer and Myanmar marks get the font's dotted circle in their own cluster" {
+    let db = fix_db(FIX_SOUTHEAST)
+    let id = db.select(Query { families:["Fix Southeast"] },32)
+    let o = ShapeOptions { size:20.0 }
+    let split = db.shape("\u{17C5}",id,o)
+    assert split.glyphs.len() == 3 && split.glyphs[0].id == 4 && split.glyphs[1].id == 9
+    for g in split.glyphs { assert g.cluster == 0 }
+    let medial = db.shape("\u{103C}",id,o)
+    assert medial.glyphs.len() == 2 && medial.glyphs[1].id == 9
+    let stack = db.shape("ကုံ",id,o)
+    assert stack.glyphs.len() == 3
+}
+
+test "missing dotted-circle coverage never adds an extra notdef to broken text" {
+    let db = fix_db(FIX_SYLLABLES)
+    let id = db.select(Query { families:["Fix Syllables"] },32)
+    let r = db.shape("\u{103C}",id,ShapeOptions { size:20.0 })
+    assert r.glyphs.len() == 1
+}
+
+test "mark stacks use vertical placement at attachment but final horizontal offsets" {
+    for late in [true,false] {
+        let b = new_buf()
+        b.places = [Place { adv:600.0 },Place {},Place {}]
+        if late { anchor_mark(mut b,2,1,-80.0,-160.0) }
+        anchor_mark(mut b,1,0,640.0,-20.0)
+        if !late { anchor_mark(mut b,2,1,-80.0,-160.0) }
+        settle(mut b)
+        assert b.places[1].dx == 40.0 && b.places[1].dy == -20.0
+        assert b.places[2].dx == -40.0
+        assert b.places[2].dy == (if late { -160.0 } else { -180.0 })
+    }
+}
+
+test "late Khmer coeng RO goes before an earlier left vowel" {
+    let db = fix_db(FIX_SOUTHEAST)
+    let id = db.select(Query { families:["Fix Southeast"] },32)
+    let r = db.shape("\u{1780}\u{17C1}\u{17D2}\u{179A}",id,ShapeOptions { size:20.0 })
+    assert r.glyphs.len() == 3 && r.glyphs[0].id == 8 && r.glyphs[1].id == 4 && r.glyphs[2].id == 2
+}
+
+test "Myanmar broken stacks and vowels get a base without splitting valid medials" {
+    let db = fix_db(FIX_SOUTHEAST)
+    let id = db.select(Query { families:["Fix Southeast"] },32)
+    let o = ShapeOptions { size:20.0 }
+    let kinzi = db.shape("\u{1004}\u{103A}\u{1039}",id,o)
+    assert kinzi.glyphs.len() == 2 && kinzi.glyphs[0].id == 9 && kinzi.glyphs[1].id == 7
+    let late = db.shape("\u{1000}\u{102F}\u{1031}",id,o)
+    assert late.glyphs.len() == 4 && late.glyphs[2].id == 4 && late.glyphs[3].id == 9
+    let doubled = db.shape("\u{1000}\u{1031}\u{1031}",id,o)
+    assert doubled.glyphs.len() == 3
+}
+
+test "mark-free Myanmar decomposes a covered independent vowel before substitution" {
+    let db = fix_db(FIX_SOUTHEAST)
+    let id = db.select(Query { families:["Fix Southeast"] },32)
+    let r = db.shape("\u{1026}",id,ShapeOptions { size:20.0 })
+    assert r.glyphs.len() == 2 && r.glyphs[0].id == 2 && r.glyphs[1].id == 10
+    assert r.glyphs[1].cluster == 0
+}
+
+test "a Khmer vowel after a final subscript starts a new cluster" {
+    let db = fix_db(FIX_SOUTHEAST)
+    let id = db.select(Query { families:["Fix Southeast"] },32)
+    let r = db.shape("\u{1780}\u{17C1}\u{17D2}\u{1780}\u{17C1}",id,ShapeOptions { size:20.0 })
+    assert r.glyphs.len() == 6 && r.glyphs[5].id == 9
+}

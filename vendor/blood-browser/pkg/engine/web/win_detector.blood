@@ -1,0 +1,76 @@
+/// Headless mode cannot read activity on the host. A granted detector
+/// observes the virtual user and display, including explicit CDP overrides.
+namespace web
+
+pub struct IdleDetector {
+    priv signal:js.Value = js.UNDEFINED
+    priv started:bool = false
+    priv state:u32 = 0
+}
+
+pub fn IdleDetector.trace(d:IdleDetector,mut m:Trace) { m.value(d.signal) }
+pub fn IdleDetector_new(mut rt:js.Runtime) -> Handle { add_idle_detector(mut rt,IdleDetector {}) }
+
+pub fn IdleDetector_request_permission(mut rt:js.Runtime) -> js.Value {
+    rt.str(if page_permission(rt.host,"idle-detection") is .Granted { "granted" } else { "denied" })
+}
+
+pub fn IdleDetector_user_state(rt:js.Runtime,this:Handle) -> Option<str> {
+    let d:view IdleDetector = rt.host.slots.idle_detector.at[this.ix]
+    if !d.started { .None } else if d.state & 1 == 0 { .Some("active") } else { .Some("idle") }
+}
+pub fn IdleDetector_screen_state(rt:js.Runtime,this:Handle) -> Option<str> {
+    let d:view IdleDetector = rt.host.slots.idle_detector.at[this.ix]
+    if !d.started { .None } else if d.state & 2 == 0 { .Some("unlocked") } else { .Some("locked") }
+}
+
+pub fn IdleDetector_start(mut rt:js.Runtime,this:Handle,options:IdleOptions) -> js.Value fails { js.Throw } {
+    if options.threshold < 60000 { fail rt.type_error("Idle threshold below one minute") }
+    if rt.host.slots.idle_detector.at[this.ix].started { fail win_error(mut rt,"InvalidStateError","Already monitoring") }
+    if !(page_permission(rt.host,"idle-detection") is .Granted) { fail win_error(mut rt,"NotAllowedError","Idle permission not granted") }
+    if options.signal != NO_HANDLE {
+        AbortSignal_throw_if_aborted(rt,options.signal)?
+        let signal = wrap_abort_signal(mut rt,options.signal)
+        rt.host.slots.idle_detector.at[this.ix].signal = signal
+    }
+    let detector = wrap_idle_detector(mut rt,this)
+    let root = rt.root(detector)
+    rt.host.platform.realm.detectors.push(root)
+    rt.host.slots.idle_detector.at[this.ix].started = true
+    rt.host.slots.idle_detector.at[this.ix].state = rt.host.platform.idle_state
+    let signal = rt.host.slots.idle_detector.at[this.ix].signal
+    win_job(mut rt,11,[detector,signal],0)
+    js.UNDEFINED
+}
+
+priv fn detector_aborted(mut rt:js.Runtime,signal:js.Value) {
+    let i = rt.host.platform.realm.detectors.len()
+    while i != 0 {
+        i -= 1
+        let r = rt.host.platform.realm.detectors[i]
+        let t = unwrap(rt,rt.rooted(r))
+        if rt.host.slots.idle_detector.at[t.ix].signal != signal { continue }
+        rt.host.slots.idle_detector.at[t.ix] = IdleDetector {}
+        let _ = try rt.host.platform.realm.detectors.remove(i)
+        rt.unroot(r)
+    }
+}
+
+pub fn idle_update(mut rt:js.Runtime) {
+    let n = rt.host.platform.realm.detectors.len()
+    // An earlier listener may abort any later detector or run GC.
+    let live:Vec<js.Root> = []
+    for i in 0..n {
+        let v = rt.rooted(rt.host.platform.realm.detectors[i])
+        live.push(rt.root(v))
+    }
+    for r in live {
+        let v = rt.rooted(r)
+        rt.unroot(r)
+        let t = unwrap(rt,v)
+        if !rt.host.slots.idle_detector.at[t.ix].started { continue }
+        if rt.host.slots.idle_detector.at[t.ix].state == rt.host.platform.idle_state { continue }
+        rt.host.slots.idle_detector.at[t.ix].state = rt.host.platform.idle_state
+        let _ = fire_event(mut rt,t,"change",false,false,false)
+    }
+}

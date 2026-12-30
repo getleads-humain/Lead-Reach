@@ -1,0 +1,126 @@
+namespace print
+
+pub struct Options {
+    pub paper: Paper
+    pub title: str
+    pub ranges: str = ""
+    pub header_footer: bool = false
+    pub outline: bool = true
+    pub tagged: bool = false
+    pub background: bool = false
+    /// `std.perf.now_ns` after which effects that need pixels are left out: text and vectors still come.
+    pub until: u64 = std.u64.MAX
+    pub boxes: Vec<MarginRule> = []
+}
+
+priv fn furniture(mut p: Pdf, mut s: str, mut db: fonts.FontDb, o: Options, page: u64, total: u64) {
+    let face = db.select(fonts.Query { families:["sans-serif"] },'0')
+    let paper = o.paper
+    s.push("q 0.75 0 0 -0.75 0 ${num(paper.h*0.75)} cm\n")
+    if !o.title.is_empty() && paper.margin.t >= 12.0 {
+        let title: view str = o.title[..o.title.floor_char_boundary(std.num.min(4096u64,o.title.len()))]
+        let run = db.shape(title,face,fonts.ShapeOptions { size:10.0 })
+        show_run(mut p,mut s,mut db,run,title,paper.margin.l,paper.margin.t*0.5+3.0,base.BLACK)
+    }
+    if paper.margin.b >= 12.0 {
+        let text = "$page / $total"
+        let run = db.shape(text,face,fonts.ShapeOptions { size:10.0 })
+        show_run(mut p,mut s,mut db,run,text,paper.w-paper.margin.r-run.width,paper.h-paper.margin.b*0.5+3.0,base.BLACK)
+    }
+    s.push("Q\n")
+}
+priv fn band(mut p: Pdf, mut s: str, mut db: fonts.FontDb, t: layout.Tree, d: dom.Document, st: css.Styles, images: paint.Images, paper: Paper, clip: base.Rect, offset: f32, backgrounds: bool, repeated: [bool], overlay: bool) {
+    let ops = paint.print_part(t,d,st,mut db,images,clip,backgrounds,repeated,overlay)
+    let k = 0.75*paper.scale
+    let y = (paper.h-paper.margin.t)*0.75+(clip.y-offset)*k
+    s.push("q ${num(k)} 0 0 ${num(-k)} ${num(paper.margin.l*0.75)} ${num(y)} cm\n${rect(clip)}W n\n")
+    replay(mut p,mut s,mut db,t,d,images,ops)
+    s.push("Q\n")
+}
+
+pub struct Error { pub message: str }
+/// The caller has sized the viewport for the printable area and loaded
+/// resources under print media. Recording leaves the CSS styles intact.
+pub fn pdf(mut t: layout.Tree, d: dom.Document, mut st: css.Styles, mut db: fonts.FontDb, images: paint.Images, o: Options) -> Vec<u8> fails { Error } {
+    let paper = o.paper
+    let area = paper.viewport()
+    if !(area.w >= 1.0 && area.h >= 1.0) { fail Error { message:"empty print area" } }
+    columns(mut t,st,area.h)
+    let repeated = paint.repeated_boxes(t,d,st)
+    let pages = paginate(t,st,area.h,repeated)
+    if pages.is_empty() { fail Error { message:"print layout exceeds page or work limit" } }
+    let selected = ranges(o.ranges,pages.len()) ?? fail Error { message:"invalid or empty page range" }
+    let p = Pdf { w:writer(),by_face:Map.new(),images:Map.new(),states:Map.new(),until:o.until }
+    let parent = reserve(mut p.w)
+    let res = reserve(mut p.w)
+    let kids = ""
+    let count: u64 = 0
+    for i in 0..pages.len() {
+        if selected[i] {
+            pages[i].id = reserve(mut p.w)
+            kids.push("${pages[i].id} 0 R ")
+            count += 1
+        }
+    }
+    let marks = if o.outline { bookmarks(mut p.w,pages,paper,t,d,st) } else { "" }
+    let items = links(pages,paper,t,d,st,repeated)
+    let overlay = ""
+    if !repeated.is_empty() {
+        let full = base.Rect { x:0.0,y:0.0,w:area.w,h:area.h }
+        band(mut p,mut overlay,mut db,t,d,st,images,paper,full,0.0,o.background,repeated,true)
+    }
+    let media = "0 0 ${num(paper.w*0.75)} ${num(paper.h*0.75)}"
+    for i in 0..pages.len() {
+        let pg = pages[i]
+        if pg.id == 0 { continue }
+        let s = ""
+        if pg.header.h > 0.0 { band(mut p,mut s,mut db,t,d,st,images,paper,pg.header,0.0,o.background,repeated,false) }
+        let clip = base.Rect { x:0.0,y:pg.top,w:area.w,h:pg.end-pg.top }
+        // Only the main page band may own marked content. Repeated headers,
+        // overlay streams and margin boxes have no document structure here.
+        if o.tagged { p.tags.page = pg.id }
+        band(mut p,mut s,mut db,t,d,st,images,paper,clip,pg.header.h,o.background,repeated,false)
+        let structure = close_tag_page(mut p.tags)
+        if !overlay.is_empty() { s.push(overlay) }
+        if !o.boxes.is_empty() { margin_boxes(mut p,mut s,mut db,o,i+1,pages.len()) }
+        if o.header_footer { furniture(mut p,mut s,mut db,o,i+1,pages.len()) }
+        let contents = stream(mut p.w,"",s)
+        let annots = annotations(mut p.w,items,paper,pg,clip)
+        define(mut p.w,pg.id,"<< /Type /Page /Parent $parent 0 R /MediaBox [$media] /Resources $res 0 R /Contents $contents 0 R /Annots [$annots]$structure >>")
+        if p.w.data.len() > 268435456 { fail Error { message:"PDF too large" } }
+    }
+    let dict = resources(p)
+    define(mut p.w,res,dict)
+    for sub in p.fonts { embed(mut p.w,sub) }
+    define(mut p.w,parent,"<< /Type /Pages /Count $count /Kids [$kids] >>")
+    let lang = catalog_language(d)
+    let structure = finish_tags(mut p,t)
+    let catalog = obj(mut p.w,"<< /Type /Catalog /Pages $parent 0 R$lang $marks$structure >>")
+    finish(move p.w,catalog,o.title)
+}
+
+/// Only the root language applies to the whole document. Keep arbitrary
+/// attribute text out of the catalog, and bound the encoded string.
+priv fn catalog_language(d: dom.Document) -> str {
+    let html = d.find(d.root,base.atom.HTML)
+    if html.is_none() { return "" }
+    let raw = d.attr(html,base.atom.LANG) ?? return ""
+    let lang = raw.trim()
+    if lang.is_empty() || lang.len() > 255 { return "" }
+    let subtag: u64 = 0
+    let primary = true
+    for i in 0..lang.len() {
+        let c = lang.byte(i)
+        if c == '-' {
+            if subtag == 0 { return "" }
+            subtag = 0
+            primary = false
+        } else {
+            if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || !primary && c >= '0' && c <= '9') { return "" }
+            subtag += 1
+            if subtag > 8 { return "" }
+        }
+    }
+    if subtag == 0 { return "" }
+    " /Lang <FEFF${unicode_hex(lang)}>"
+}

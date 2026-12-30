@@ -1,0 +1,20 @@
+namespace paint
+
+test "native selects use a field surface until the page specifies their frame" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    for rule in ["padding:4px","background:buttonface","border:1px solid #767676","appearance:none","background:red","appearance:menulist-button","background-clip:border-box","border-image-slice:100%"] {
+        let menu = d.create_element("select")
+        d.append(root,menu)
+        d.set_attr(menu,base.atom.STYLE,"display:block;width:90px;height:24px;$rule")
+    }
+    let engine = css.Engine.new(css.Media {})
+    let styles = engine.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d,styles,mut db,Map.new(),layout.Options { viewport:base.Size { w:100.0,h:200.0 } })
+    let bm = render(tree,d,styles,mut db,Images.new(),Options { clip:rect(0.0,0.0,100.0,200.0) })
+    let green:Vec<u8> = []
+    for i in 0u64..8 { green.push(bm.px[((i*24+5)*100+5)*4+1]) }
+    assert green == [255,239,239,239,0,239,239,239]
+}

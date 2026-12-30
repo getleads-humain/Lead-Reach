@@ -1,0 +1,416 @@
+namespace web
+
+@derive(Copy)
+pub struct WriteAction {
+    pub chunk: js.Value
+    pub promise: js.Value
+    pub size: f64
+    pub closing: bool
+}
+pub struct WritableStream {
+    pub sink: js.Value = js.UNDEFINED
+    pub writer: js.Value = js.UNDEFINED
+    pub controller: js.Value = js.UNDEFINED
+    pub signal: js.Value = js.UNDEFINED
+    pub measure: js.Value = js.UNDEFINED
+    pub write: js.Value = js.UNDEFINED
+    pub close: js.Value = js.UNDEFINED
+    pub abort: js.Value = js.UNDEFINED
+    pub ready: js.Value = js.UNDEFINED
+    pub closed: js.Value = js.UNDEFINED
+    pub failure: js.Value = js.EMPTY
+    pub high: f64 = 1.0
+    pub total: f64 = 0.0
+    pub full: bool = false
+    pub busy: bool = true
+    pub started: bool = false
+    pub errored: bool = false
+    pub aborting: js.Value = js.UNDEFINED
+    pub finish: js.Value = js.UNDEFINED
+    pub terminated: bool = false
+    pub abort_late: bool = false
+    pub close_wait: js.Value = js.UNDEFINED
+    pub closing: bool = false
+    pub done: bool = false
+    pub queue: Vec<WriteAction> = []
+    pub first: u64 = 0
+    pub output: js.Value = js.UNDEFINED
+    pub codec: u32 = 0
+    pub decoder: TextDecoder = TextDecoder {}
+    pub high_surrogate: u32 = 0
+    pub input: Vec<u8> = []
+}
+pub fn WritableStream.trace(s: WritableStream, mut m: Trace) {
+    m.value(s.sink)
+    m.value(s.writer)
+    m.value(s.controller)
+    m.value(s.signal)
+    m.value(s.measure)
+    m.value(s.write)
+    m.value(s.close)
+    m.value(s.abort)
+    m.value(s.aborting)
+    m.value(s.finish)
+    m.value(s.close_wait)
+    m.value(s.ready)
+    m.value(s.closed)
+    m.value(s.failure)
+    m.value(s.output)
+    for action in s.queue { m.value(action.chunk); m.value(action.promise) }
+}
+pub struct WritableStreamDefaultController { pub stream: js.Value = js.UNDEFINED }
+pub struct WritableStreamDefaultWriter {
+    pub stream: js.Value = js.UNDEFINED
+    pub closed: js.Value = js.UNDEFINED
+    pub ready: js.Value = js.UNDEFINED
+}
+pub fn WritableStreamDefaultWriter.trace(w: WritableStreamDefaultWriter, mut m: Trace) {
+    m.value(w.stream)
+    m.value(w.closed)
+    m.value(w.ready)
+}
+pub fn WritableStreamDefaultController.trace(c: WritableStreamDefaultController, mut m: Trace) { m.value(c.stream) }
+pub fn WritableStream_locked(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.writable_stream.at[this.ix].writer.is_object() }
+
+priv fn write_watch(mut rt: js.Runtime, h: Handle, v: js.Value, op: u32) {
+    let promise = rt.promise_of(v) catch { js.Throw { v } => { write_fail(mut rt,h,v); return } }
+    let stream = wrap_writable_stream(mut rt,h)
+    let ok = stream_native(mut rt,op,[stream])
+    let no = stream_native(mut rt,if op == 44 { 45 } else { 22 },[stream])
+    let _ = rt.then(promise,ok,no)
+}
+
+priv fn write_new(mut rt: js.Runtime, move s: WritableStream, start: js.Value, strategy: QueuingStrategy) -> js.Value fails { js.Throw } {
+    s.high = strategy.high_water_mark ?? 1.0
+    if s.high < 0.0 || s.high.is_nan() { fail rt.range_error("Invalid highWaterMark") }
+    s.full = s.high == 0.0
+    s.measure = strategy.size
+    let sink = s.sink
+    let transform = s.output.is_object()
+    let h = add_writable_stream(mut rt,move s)
+    let stream = wrap_writable_stream(mut rt,h)
+    let controller = if transform {
+        let c = add_transform_stream_default_controller(mut rt,TransformStreamDefaultController { stream })
+        wrap_transform_stream_default_controller(mut rt,c)
+    } else {
+        let a = add_abort_signal(mut rt,AbortSignal {})
+        let sig = wrap_abort_signal(mut rt,a)
+        rt.host.slots.writable_stream.at[h.ix].signal = sig
+        let c = add_writable_stream_default_controller(mut rt,WritableStreamDefaultController { stream })
+        wrap_writable_stream_default_controller(mut rt,c)
+    }
+    rt.host.slots.writable_stream.at[h.ix].controller = controller
+    let value = stream_invoke(mut rt,start,sink,[controller])?
+    write_watch(mut rt,h,value,20)
+    stream
+}
+pub fn WritableStream_new(mut rt: js.Runtime, sink: js.Value, strategy: QueuingStrategy) -> js.Value fails { js.Throw } {
+    if !sink.is_undefined() && !rt.get_str(sink,"type")?.is_undefined() { fail rt.range_error("Invalid sink type") }
+    let abort = stream_method(mut rt,sink,"abort")?
+    let close = stream_method(mut rt,sink,"close")?
+    let start = stream_method(mut rt,sink,"start")?
+    let write = stream_method(mut rt,sink,"write")?
+    write_new(mut rt,WritableStream { sink,abort,close,write },start,strategy)?
+}
+
+/// Internal state promises are observed by the stream itself. Releasing a
+/// lock rejects pending promises in place, but never changes a settled one.
+priv fn state_promise(mut rt: js.Runtime) -> js.Value {
+    let p = rt.new_promise()
+    rt.set_hidden(p,4,js.TRUE)
+    p
+}
+priv fn reject_state(mut rt: js.Runtime, p: js.Value, e: js.Value) -> js.Value {
+    let q = if !p.is_object() || rt.hidden(p,5) == js.TRUE { state_promise(mut rt) } else { p }
+    rt.reject(q,e)
+    q
+}
+
+priv fn write_fail(mut rt: js.Runtime, h: Handle, e: js.Value) {
+    let i = h.ix
+    if !rt.host.slots.writable_stream.at[i].failure.is_empty() || rt.host.slots.writable_stream.at[i].done { return }
+    rt.host.slots.writable_stream.at[i].failure = e
+    let writer = rt.host.slots.writable_stream.at[i].writer
+    if writer.is_object() {
+        let w = value_handle(rt,writer)
+        let old = rt.host.slots.writable_stream.at[i].ready
+        let ready = reject_state(mut rt,old,e)
+        rt.host.slots.writable_stream.at[i].ready = ready
+        rt.host.slots.writable_stream_default_writer.at[w.ix].ready = ready
+    }
+    let output = rt.host.slots.writable_stream.at[i].output
+    if output.is_object() && !rt.host.slots.writable_stream.at[i].aborting.is_object() && !rt.host.slots.writable_stream.at[i].terminated {
+        let readable = value_handle(rt,output)
+        read_fail(mut rt,readable,e)
+    }
+    if !rt.host.slots.writable_stream.at[i].busy { write_finish_error(mut rt,h) }
+}
+
+priv fn write_reject_closed(mut rt: js.Runtime, h: Handle) {
+    let i = h.ix
+    let e = rt.host.slots.writable_stream.at[i].failure
+    let closed = rt.host.slots.writable_stream.at[i].closed
+    let closing = rt.host.slots.writable_stream.at[i].close_wait
+    rt.reject(closing,e)
+    rt.reject(closed,e)
+}
+
+/// Start and the current sink operation must finish before abort runs.
+/// A closing operation in flight gets the last word instead.
+priv fn write_finish_error(mut rt: js.Runtime, h: Handle) {
+    let i = h.ix
+    if rt.host.slots.writable_stream.at[i].errored { return }
+    rt.host.slots.writable_stream.at[i].errored = true
+    let reason = rt.host.slots.writable_stream.at[i].failure
+    let queue = std.mem.replace(mut rt.host.slots.writable_stream.at[i].queue,[])
+    rt.host.slots.writable_stream.at[i].first = 0
+    for action in queue {
+        if action.closing { rt.host.slots.writable_stream.at[i].close_wait = action.promise }
+        else { rt.reject(action.promise,reason) }
+    }
+    let abort = rt.host.slots.writable_stream.at[i].aborting
+    if abort.is_object() {
+        if rt.host.slots.writable_stream.at[i].abort_late { rt.reject(abort,reason) }
+        else {
+            let f = rt.host.slots.writable_stream.at[i].abort
+            let sink = rt.host.slots.writable_stream.at[i].sink
+            let result = if rt.host.slots.writable_stream.at[i].output.is_object() {
+                transform_finish(mut rt,h,2,reason)
+            } else { stream_invoke(mut rt,f,sink,[reason]) catch { js.Throw { v } => fetch_err(mut rt,v) } }
+            write_watch(mut rt,h,result,44)
+            return
+        }
+    }
+    write_reject_closed(mut rt,h)
+}
+
+priv fn write_pressure(mut rt: js.Runtime, h: Handle) {
+    let i = h.ix
+    let full = !rt.host.slots.writable_stream.at[i].closing && rt.host.slots.writable_stream.at[i].total >= rt.host.slots.writable_stream.at[i].high
+    if rt.host.slots.writable_stream.at[i].full == full { return }
+    rt.host.slots.writable_stream.at[i].full = full
+    let writer = rt.host.slots.writable_stream.at[i].writer
+    if !writer.is_object() { return }
+    if full {
+        let ready = state_promise(mut rt)
+        rt.host.slots.writable_stream.at[i].ready = ready
+        let w = value_handle(rt,writer)
+        rt.host.slots.writable_stream_default_writer.at[w.ix].ready = ready
+    } else {
+        let ready = rt.host.slots.writable_stream.at[i].ready
+        rt.resolve(ready,js.UNDEFINED)
+    }
+}
+priv fn write_advance(mut rt: js.Runtime, h: Handle) {
+    let i = h.ix
+    if rt.host.slots.writable_stream.at[i].busy || !rt.host.slots.writable_stream.at[i].failure.is_empty() { return }
+    let first = rt.host.slots.writable_stream.at[i].first
+    let .Some(a) = rt.host.slots.writable_stream.at[i].queue.get_cloned(first) else { return }
+    let output = rt.host.slots.writable_stream.at[i].output
+    if !a.closing && output.is_object() {
+        let r = value_handle(rt,output).ix
+        if rt.host.slots.readable_stream.at[r].pending.is_empty() && (read_desired(rt.host.slots.readable_stream.at[r]) ?? 0.0) <= 0.0 { return }
+    }
+    rt.host.slots.writable_stream.at[i].busy = true
+    let value = write_action(mut rt,h,a) catch { js.Throw { v } => fetch_err(mut rt,v) }
+    write_watch(mut rt,h,value,21)
+}
+priv fn write_action(mut rt: js.Runtime, h: Handle, a: WriteAction) -> js.Value fails { js.Throw } {
+    let i = h.ix
+    let sink = rt.host.slots.writable_stream.at[i].sink
+    let controller = rt.host.slots.writable_stream.at[i].controller
+    let output = rt.host.slots.writable_stream.at[i].output
+    let codec = rt.host.slots.writable_stream.at[i].codec
+    if codec != 0 { return codec_write(mut rt,h,a,codec)? }
+    if a.closing {
+        let f = rt.host.slots.writable_stream.at[i].close
+        if output.is_object() { return transform_finish(mut rt,h,3,js.UNDEFINED) }
+        return stream_invoke(mut rt,f,sink,[])?
+    }
+    let f = rt.host.slots.writable_stream.at[i].write
+    if f.is_undefined() && output.is_object() {
+        let r = value_handle(rt,output)
+        read_enqueue(mut rt,r,a.chunk)?
+        return js.UNDEFINED
+    }
+    stream_invoke(mut rt,f,sink,[a.chunk,controller])?
+}
+
+priv fn write_settle(mut rt: js.Runtime, h: Handle, op: u32, arg: js.Value) {
+    let i = h.ix
+    if op == 44 || op == 45 {
+        let abort = rt.host.slots.writable_stream.at[i].aborting
+        if op == 44 { rt.resolve(abort,js.UNDEFINED) } else { rt.reject(abort,arg) }
+        write_reject_closed(mut rt,h)
+        return
+    }
+    rt.host.slots.writable_stream.at[i].busy = false
+    if !rt.host.slots.writable_stream.at[i].started {
+        rt.host.slots.writable_stream.at[i].started = true
+    } else {
+        let first = rt.host.slots.writable_stream.at[i].first
+        if first >= rt.host.slots.writable_stream.at[i].queue.len() { return }
+        let a = rt.host.slots.writable_stream.at[i].queue[first]
+        rt.host.slots.writable_stream.at[i].queue[first].promise = js.UNDEFINED
+        rt.host.slots.writable_stream.at[i].queue[first].chunk = js.UNDEFINED
+        rt.host.slots.writable_stream.at[i].first += 1
+        if first+1 == rt.host.slots.writable_stream.at[i].queue.len() {
+            rt.host.slots.writable_stream.at[i].queue.clear()
+            rt.host.slots.writable_stream.at[i].first = 0
+        }
+        let total = rt.host.slots.writable_stream.at[i].total
+        rt.host.slots.writable_stream.at[i].total = std.num.max(total-a.size,0.0)
+        if op == 22 {
+            rt.reject(a.promise,arg)
+            let output = rt.host.slots.writable_stream.at[i].output
+            if output.is_object() {
+                let r = value_handle(rt,output)
+                read_fail(mut rt,r,arg)
+            }
+        } else { rt.resolve(a.promise,js.UNDEFINED) }
+        if a.closing {
+            let abort = rt.host.slots.writable_stream.at[i].aborting
+            rt.host.slots.writable_stream.at[i].aborting = js.UNDEFINED
+            if op != 22 {
+                rt.host.slots.writable_stream.at[i].done = true
+                rt.host.slots.writable_stream.at[i].failure = js.EMPTY
+                let output = rt.host.slots.writable_stream.at[i].output
+                if output.is_object() {
+                    let r = value_handle(rt,output)
+                    let _ = try read_close(mut rt,r)
+                }
+                let closed = rt.host.slots.writable_stream.at[i].closed
+                rt.resolve(abort,js.UNDEFINED)
+                rt.resolve(closed,js.UNDEFINED)
+                return
+            }
+            rt.reject(abort,arg)
+        }
+    }
+    if op == 22 && rt.host.slots.writable_stream.at[i].failure.is_empty() { write_fail(mut rt,h,arg); return }
+    if !rt.host.slots.writable_stream.at[i].failure.is_empty() { write_finish_error(mut rt,h); return }
+    write_pressure(mut rt,h)
+    write_advance(mut rt,h)
+}
+
+priv fn write_queue(mut rt: js.Runtime, h: Handle, chunk: js.Value, closing: bool) -> js.Value fails { js.Throw } {
+    let i = h.ix
+    let writer = rt.host.slots.writable_stream.at[i].writer
+    let f = rt.host.slots.writable_stream.at[i].measure
+    let size: f64 = if closing { 0.0 } else if f.is_undefined() { 1.0 } else {
+        try {
+            let v = rt.call(f,js.UNDEFINED,[chunk])?
+            let n = rt.to_number(v)?
+            if n < 0.0 || !n.is_finite() { fail rt.range_error("Invalid chunk size") }
+            n
+        } catch { js.Throw { v } => { write_fail(mut rt,h,v); fail js.Throw { v } } }
+    }
+    if writer != rt.host.slots.writable_stream.at[i].writer { fail rt.type_error("Writer released") }
+    if closing && rt.host.slots.writable_stream.at[i].errored { fail rt.type_error("Stream is errored") }
+    if rt.host.slots.writable_stream.at[i].closing { fail rt.type_error("Already closing") }
+    let error = rt.host.slots.writable_stream.at[i].failure
+    if !closing && !error.is_empty() { fail js.Throw { v:error } }
+    let promise = rt.new_promise()
+    rt.host.slots.writable_stream.at[i].queue.push(WriteAction { chunk,promise,size,closing })
+    rt.host.slots.writable_stream.at[i].total += size
+    rt.host.slots.writable_stream.at[i].closing = closing
+    if error.is_empty() { write_pressure(mut rt,h) }
+    write_advance(mut rt,h)
+    promise
+}
+
+priv fn write_abort(mut rt: js.Runtime, h: Handle, reason: js.Value) -> js.Value fails { js.Throw } {
+    let i = h.ix
+    if rt.host.slots.writable_stream.at[i].done || rt.host.slots.writable_stream.at[i].errored { return fetch_ok(mut rt,js.UNDEFINED) }
+    let controller = rt.host.slots.writable_stream.at[i].signal
+    if controller.is_object() {
+        let r = unwrap(rt,controller)
+        abort_signal(mut rt,r,reason)
+    }
+    if rt.host.slots.writable_stream.at[i].done || rt.host.slots.writable_stream.at[i].errored { return fetch_ok(mut rt,js.UNDEFINED) }
+    let pending = rt.host.slots.writable_stream.at[i].aborting
+    if pending.is_object() { return pending }
+    let p = rt.new_promise()
+    rt.host.slots.writable_stream.at[i].aborting = p
+    if !rt.host.slots.writable_stream.at[i].failure.is_empty() {
+        rt.host.slots.writable_stream.at[i].abort_late = true
+    } else { write_fail(mut rt,h,reason) }
+    p
+}
+pub fn WritableStream_abort(mut rt: js.Runtime, this: Handle, reason: js.Value) -> js.Value fails { js.Throw } {
+    if WritableStream_locked(rt,this) { fail rt.type_error("Stream is locked") }
+    write_abort(mut rt,this,reason)?
+}
+pub fn WritableStream_close(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if WritableStream_locked(rt,this) { fail rt.type_error("Stream is locked") }
+    write_queue(mut rt,this,js.UNDEFINED,true)?
+}
+pub fn WritableStreamDefaultController_signal(rt: js.Runtime, this: Handle) -> js.Value {
+    let stream = rt.host.slots.writable_stream_default_controller.at[this.ix].stream
+    rt.host.slots.writable_stream.at[value_handle(rt,stream).ix].signal
+}
+pub fn WritableStreamDefaultController_error(mut rt: js.Runtime, this: Handle, e: js.Value) {
+    let h = value_handle(rt,rt.host.slots.writable_stream_default_controller.at[this.ix].stream)
+    write_fail(mut rt,h,e)
+}
+pub fn WritableStream_get_writer(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if WritableStream_locked(rt,this) { fail rt.type_error("Stream is locked") }
+    let i = this.ix
+    let stream = wrap_writable_stream(mut rt,this)
+    let closed = state_promise(mut rt)
+    let ready = state_promise(mut rt)
+    let failure = rt.host.slots.writable_stream.at[i].failure
+    if !failure.is_empty() { rt.reject(ready,failure); if rt.host.slots.writable_stream.at[i].errored { rt.reject(closed,failure) } }
+    else {
+        if rt.host.slots.writable_stream.at[i].done { rt.resolve(closed,js.UNDEFINED) }
+        if !rt.host.slots.writable_stream.at[i].full { rt.resolve(ready,js.UNDEFINED) }
+    }
+    let h = add_writable_stream_default_writer(mut rt,WritableStreamDefaultWriter { stream,closed,ready })
+    let writer = wrap_writable_stream_default_writer(mut rt,h)
+    rt.host.slots.writable_stream.at[i].writer = writer
+    rt.host.slots.writable_stream.at[i].closed = closed
+    rt.host.slots.writable_stream.at[i].ready = ready
+    writer
+}
+pub fn WritableStreamDefaultWriter_new(mut rt: js.Runtime, h: Handle) -> js.Value fails { js.Throw } { WritableStream_get_writer(mut rt,h)? }
+priv fn writer_target(mut rt: js.Runtime, w: Handle) -> Handle fails { js.Throw } {
+    let stream = rt.host.slots.writable_stream_default_writer.at[w.ix].stream
+    if stream.is_undefined() { fail rt.type_error("Writer released") }
+    value_handle(rt,stream)
+}
+pub fn WritableStreamDefaultWriter_desired_size(mut rt: js.Runtime, this: Handle) -> Option<f64> fails { js.Throw } {
+    let h = writer_target(mut rt,this)?
+    if !rt.host.slots.writable_stream.at[h.ix].failure.is_empty() { return .None }
+    if rt.host.slots.writable_stream.at[h.ix].done { return .Some(0.0) }
+    .Some(rt.host.slots.writable_stream.at[h.ix].high-rt.host.slots.writable_stream.at[h.ix].total)
+}
+pub fn WritableStreamDefaultWriter_ready(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.writable_stream_default_writer.at[this.ix].ready }
+pub fn WritableStreamDefaultWriter_closed(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.writable_stream_default_writer.at[this.ix].closed }
+pub fn WritableStreamDefaultWriter_write(mut rt: js.Runtime, this: Handle, chunk: js.Value) -> js.Value fails { js.Throw } {
+    let h = writer_target(mut rt,this)?
+    write_queue(mut rt,h,chunk,false)?
+}
+pub fn WritableStreamDefaultWriter_abort(mut rt: js.Runtime, this: Handle, reason: js.Value) -> js.Value fails { js.Throw } {
+    let h = writer_target(mut rt,this)?
+    write_abort(mut rt,h,reason)?
+}
+pub fn WritableStreamDefaultWriter_close(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let h = writer_target(mut rt,this)?
+    write_queue(mut rt,h,js.UNDEFINED,true)?
+}
+pub fn WritableStreamDefaultWriter_release_lock(mut rt: js.Runtime, this: Handle) {
+    let stream = rt.host.slots.writable_stream_default_writer.at[this.ix].stream
+    if stream.is_undefined() { return }
+    let h = value_handle(rt,stream)
+    let e = rt.type_error("Writer released")
+    let closed = WritableStreamDefaultWriter_closed(rt,this)
+    let ready = WritableStreamDefaultWriter_ready(rt,this)
+    let r = reject_state(mut rt,ready,e.v)
+    let c = reject_state(mut rt,closed,e.v)
+    rt.host.slots.writable_stream_default_writer.at[this.ix].ready = r
+    rt.host.slots.writable_stream_default_writer.at[this.ix].closed = c
+    rt.host.slots.writable_stream_default_writer.at[this.ix].stream = js.UNDEFINED
+    rt.host.slots.writable_stream.at[h.ix].writer = js.UNDEFINED
+    rt.host.slots.writable_stream.at[h.ix].closed = js.UNDEFINED
+    rt.host.slots.writable_stream.at[h.ix].ready = js.UNDEFINED
+}

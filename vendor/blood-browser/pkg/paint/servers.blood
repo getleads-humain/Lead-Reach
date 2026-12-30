@@ -1,0 +1,367 @@
+/// Paint servers in the same document. Resolve stops in gradient space. For
+/// a linear gradient under a shear the normal, not the endpoints, transforms
+/// by the inverse transpose.
+namespace paint
+
+priv fn svg_value(g: Svg,n: base.NodeId,key: u16) -> Option<view css.Val> from { g } {
+    if g.css is .Some(st) && n.ix < st.of_node.len() { return resolved(st,st.of_node[n.ix],key) }
+    .None
+}
+
+priv fn svg_property(g: Svg,n: base.NodeId,key: u16,name: str) -> str {
+    if css.is_inherited(key) { return svg_inherited(g,n,key,name) }
+    if svg_value(g,n,key) is .Some(v) { return css.val_text(v) }
+    base.own(prop(g.d,n,name))
+}
+
+priv fn stops_of(g: Svg,n: base.NodeId,alpha: f32,current: base.Color) -> Vec<raster.Stop> {
+    let d = g.d
+    let at = n
+    let out: Vec<raster.Stop> = []
+    let offset: f32 = 0.0
+    for _ in 0..12 {
+        if at.is_none() { break }
+        let c = d.at(at).first
+        while c.is_some() && out.len() < 4096 {
+            if d.atoms.text(d.at(c).name) == "stop" {
+                offset = clamp3(length(attr(d,c,"offset"),1.0,0.0),offset,1.0)
+                let col = svg_color(svg_property(g,c,css.prop.STOP_COLOR,"stop-color"),current,base.BLACK)
+                let a = length(svg_property(g,c,css.prop.STOP_OPACITY,"stop-opacity"),1.0,1.0)
+                out.push(raster.Stop { at: offset,color: with_alpha(col,a*alpha) })
+            }
+            c = d.at(c).next
+        }
+        let href = attr(d,at,"href")
+        if !out.is_empty() || !href.starts_with("#") { break }
+        at = by_id(d,href[1..],n)
+    }
+    out
+}
+
+priv fn svg_source(g: Svg,n: base.NodeId,a: Pen,r: base.Rect,c: base.Color,opacity: f32) -> raster.Source {
+    let d = g.d
+    if n.is_none() { return .Solid(with_alpha(c,opacity)) }
+    let kind = d.atoms.text(d.at(n).name)
+    let stops = stops_of(g,n,opacity,a.current)
+    if stops.is_empty() { return .Solid(base.TRANSPARENT) }
+    let last = stops[stops.len()-1].color
+    if stops.len() == 1 { return .Solid(last) }
+    let spread: raster.Spread = match attr(d,n,"spreadMethod") { "repeat" => .Repeat, "reflect" => .Reflect, _ => .Pad }
+    let units = attr(d,n,"gradientUnits") == "userSpaceOnUse"
+    let map = if units { base.IDENTITY } else { translate(r.x,r.y).mul(scaling(r.w,r.h)) }
+    map = map.mul(read_transforms(attr(d,n,"gradientTransform")) ?? base.IDENTITY)
+    let w: f32 = if units { a.size.w } else { 1.0 }
+    let h: f32 = if units { a.size.h } else { 1.0 }
+    if kind == "linearGradient" {
+        let x = length(attr(d,n,"x1"),w,0.0)
+        let y = length(attr(d,n,"y1"),h,0.0)
+        let dx = length(attr(d,n,"x2"),w,w)-x
+        let dy = length(attr(d,n,"y2"),h,0.0)-y
+        let .Some(inv) = invert(map) else { return .Solid(last) }
+        let nx = dx*inv.a+dy*inv.b
+        let ny = dx*inv.c+dy*inv.d
+        let den = nx*nx+ny*ny
+        if !(den > 0.0) { return .Solid(last) }
+        let k = (dx*dx+dy*dy)/den
+        let from = map.apply(x,y)
+        let to = base.Point { x: from.x+k*nx,y: from.y+k*ny }
+        return .Linear { from,to,stops: move stops,spread,straight: true }
+    }
+    let x = length(attr(d,n,"cx"),w,w/2.0)
+    let y = length(attr(d,n,"cy"),h,h/2.0)
+    let diag = std.f32.sqrt((w*w+h*h)/2.0)
+    let c0 = base.Point { x: length(attr(d,n,"fx"),w,x),y: length(attr(d,n,"fy"),h,y) }
+    let r0 = length(attr(d,n,"fr"),diag,0.0)
+    let r1 = length(attr(d,n,"r"),diag,diag/2.0)
+    if r1 <= 0.0 { return .Solid(last) }
+    .Radial { c0,r0,c1: base.Point { x,y },r1,stops: move stops,spread,map,straight: true }
+}
+
+/// Draw a tile just once; raster repeats it under the pattern transform.
+priv fn svg_pattern(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,r: base.Rect,q: raster.Path,depth: u32,mut budget: u32) {
+    if depth > 12 || budget == 0 { return }
+    let d = g.d
+    let local = attr(d,n,"patternUnits") != "userSpaceOnUse"
+    let box = if local { r } else { rect(0.0,0.0,a.size.w,a.size.h) }
+    let sx: f32 = if local { box.w } else { 1.0 }
+    let sy: f32 = if local { box.h } else { 1.0 }
+    let x = box.x+length(attr(d,n,"x"),box.w/sx,0.0)*sx
+    let y = box.y+length(attr(d,n,"y"),box.h/sy,0.0)*sy
+    let w = length(attr(d,n,"width"),box.w/sx,0.0)*sx
+    let h = length(attr(d,n,"height"),box.h/sy,0.0)*sy
+    if !(w > 0.0 && h > 0.0) { return }
+    let dw = clamp3(std.f32.ceil(w*scale_of(p.m)),1.0,2048.0)
+    let dh = clamp3(std.f32.ceil(h*scale_of(p.m)),1.0,2048.0)
+    let tile = Painter { c: Device { canvas: raster.Canvas.new(dw.to_u32(),dh.to_u32()) },cache: Cache.new(),m: base.IDENTITY,
+        cull: rect(0.0,0.0,dw,dh),states: [],depth: p.depth,text_mask: false }
+    let viewport = a.size
+    if view_box(d,n) is .Some(src) && !src.is_empty() {
+        let m = aspect(src,tile.cull,attr(d,n,"preserveAspectRatio"))
+        concat(mut tile,m)
+        viewport = base.Size { w: src.w,h: src.h }
+    } else {
+        concat(mut tile,scaling(dw/w,dh/h))
+        if attr(d,n,"patternContentUnits") == "objectBoundingBox" {
+            concat(mut tile,scaling(r.w,r.h))
+            viewport = base.Size { w: 1.0,h: 1.0 }
+        }
+    }
+    let pen = inherit(g,n,Pen { size: viewport })
+    svg_children(mut tile,mut db,g,n,pen,depth,mut budget)
+    let bm = tile.c.canvas.finish()
+    let transform = read_transforms(attr(d,n,"patternTransform")) ?? base.IDENTITY
+    if p.c.record { p.c.ops.push(.Pattern(q.clone(),a.rule,move bm,transform.mul(translate(x,y)).mul(scaling(w/dw,h/dh)),a.fill_alpha)); return }
+    p.c.canvas.fill_pattern(q,a.rule,bm,transform.mul(translate(x,y)).mul(scaling(w/dw,h/dh)),true,true,.Smooth,a.fill_alpha,.SrcOver)
+}
+
+/// SVG's default mask is luminance times alpha. Work in a separate layer so
+/// overlapping shapes are composited before the conversion, not after.
+priv fn svg_mask(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,r: base.Rect,size: base.Size,depth: u32,mut budget: u32) {
+    let d = g.d
+    let alpha = prop(d,n,"mask-type") == "alpha"
+    p.c.push_layer(1.0,.DstIn,[])
+    save(mut p)
+    if attr(d,n,"maskUnits") != "userSpaceOnUse" {
+        let x = length(attr(d,n,"x"),1.0,-0.1)
+        let y = length(attr(d,n,"y"),1.0,-0.1)
+        let w = length(attr(d,n,"width"),1.0,1.2)
+        let h = length(attr(d,n,"height"),1.0,1.2)
+        clip_rect(mut p,rect(r.x+x*r.w,r.y+y*r.h,w*r.w,h*r.h))
+    } else {
+        // The mask region is separate from the coordinate system of
+        // its children. User-space percentages use the SVG viewport.
+        let x = length(attr(d,n,"x"),size.w,-0.1*size.w)
+        let y = length(attr(d,n,"y"),size.h,-0.1*size.h)
+        let w = length(attr(d,n,"width"),size.w,1.2*size.w)
+        let h = length(attr(d,n,"height"),size.h,1.2*size.h)
+        clip_rect(mut p,rect(x,y,w,h))
+    }
+    if attr(d,n,"maskContentUnits") == "objectBoundingBox" {
+        concat(mut p,translate(r.x,r.y).mul(scaling(r.w,r.h)))
+    }
+    if !alpha {
+        // Split the two factors: the luminance layer is intersected with
+        // the original coverage. Transparent black stays transparent.
+        p.c.push_layer(1.0,.SrcOver,[.Matrix([0.0,0.0,0.0,0.0,0.0,
+            0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.2126,0.7152,0.0722,0.0,0.0])])
+    }
+    svg_children(mut p,mut db,g,n,inherit(g,n,Pen { size }),depth,mut budget)
+    if !alpha {
+        p.c.pop_layer()
+        p.c.push_layer(1.0,.DstIn,[])
+        svg_children(mut p,mut db,g,n,inherit(g,n,Pen { size }),depth,mut budget)
+        p.c.pop_layer()
+    }
+    restore(mut p)
+    p.c.pop_layer()
+}
+
+/// Linear channel functions are diagonal rows of one color matrix.
+/// Don't create opacity from transparent pixels outside the primitive:
+/// that would require a filter subregion rather than the canvas clip.
+priv fn linear_channels(d: dom.Document, n: base.NodeId) -> raster.Filter {
+    let m: [f32;20] = [0.0;20]
+    for i in 0..4 { m[i*6] = 1.0 }
+    let at = d.at(n).first
+    while at.is_some() {
+        let i: u64 = match d.atoms.text(d.at(at).name) {
+            "feFuncR" => 0
+            "feFuncG" => 1
+            "feFuncB" => 2
+            "feFuncA" => 3
+            _ => 4
+        }
+        if i < 4 {
+            let linear = attr(d,at,"type") == "linear"
+            m[i*6] = if linear { number_attr(d,at,"slope",1.0) } else { 1.0 }
+            m[i*5+4] = if linear { number_attr(d,at,"intercept",0.0) } else { 0.0 }
+            // Two values are the ends of a line.
+            if attr(d,at,"type") == "table" {
+                let v = read_numbers(attr(d,at,"tableValues"))
+                if v.len() == 2 { m[i*6] = v[1]-v[0]; m[i*5+4] = v[0] }
+            }
+            if i == 3 { m[19] = min2(m[19],0.0) }
+        }
+        at = d.at(at).next
+    }
+    .Matrix(m)
+}
+
+/// SVG defaults to linearRGB, independently of CSS filter functions.
+/// Resolve the inherited property on the primitive, not on the target.
+priv fn linear_filter(g: Svg, n: base.NodeId) -> bool {
+    let at = n
+    for _ in 0..64 {
+        if at.is_none() || !(g.d.at(at).kind is .Element) { break }
+        let value = svg_property(g,at,css.prop.COLOR_INTERPOLATION_FILTERS,"color-interpolation-filters")
+        if is_word(value,"srgb") { return false }
+        if is_word(value,"linearrgb") { return true }
+        at = g.d.at(at).parent
+    }
+    true
+}
+
+/// Drawing programs write a drop shadow as a small graph: take the outline
+/// (`SourceAlpha`), move, blur and colour it, and put the drawing back on
+/// top. Read as a chain, that would blur the drawing itself. Answers whether
+/// the filter was one of these.
+priv fn svg_shadows_of(d: dom.Document,n: base.NodeId,k: f32,mut out: Vec<raster.Filter>) -> bool {
+    let shadows: Vec<raster.Filter> = []
+    let open = false
+    let whole = false
+    let dx: f32 = 0.0
+    let dy: f32 = 0.0
+    let sigma: f32 = 0.0
+    let color = base.BLACK
+    let opacity: f32 = 1.0
+    let at = d.at(n).first
+    // The end of the last step comes round once more, to close an open shadow.
+    loop {
+        let tag: str = if at.is_some() { base.own(d.atoms.text(d.at(at).name)) } else { "" }
+        let source: str = if at.is_some() { base.own(attr(d,at,"in")) } else { "" }
+        let joins = tag == "feMerge" || tag == "feBlend" || tag == "feComposite" && attr(d,at,"operator") is "" | "over"
+        if open && (at.is_none() || source == "SourceAlpha" && !(tag == "feComposite") || joins) {
+            if shadows.len() < 8 { shadows.push(.DropShadow { dx:dx*k,dy:dy*k,sigma:clamp3(sigma*k,0.0,64.0),color:with_alpha(color,clamp3(opacity,0.0,1.0)) }) }
+            open = false
+        }
+        if at.is_none() { break }
+        if joins {
+            if source == "SourceGraphic" || attr(d,at,"in2") == "SourceGraphic" { whole = true }
+            let part = d.at(at).first
+            while part.is_some() {
+                if attr(d,part,"in") == "SourceGraphic" { whole = true }
+                part = d.at(part).next
+            }
+            // Whatever starts after the drawing is back is an inner shadow.
+            if whole { break }
+        }
+        if source == "SourceAlpha" {
+            open = true
+            dx = 0.0
+            dy = 0.0
+            sigma = 0.0
+            color = base.BLACK
+            opacity = 1.0
+        }
+        if open {
+            if tag == "feOffset" {
+                dx = clamp3(number_attr(d,at,"dx",0.0),-512.0,512.0)
+                dy = clamp3(number_attr(d,at,"dy",0.0),-512.0,512.0)
+            } else if tag == "feGaussianBlur" {
+                let v = read_numbers(attr(d,at,"stdDeviation"))
+                if !v.is_empty() { sigma = max2(v[0],0.0) }
+            } else if tag == "feFlood" {
+                color = svg_color(prop(d,at,"flood-color"),base.BLACK,base.BLACK)
+                opacity = length(prop(d,at,"flood-opacity"),1.0,1.0)
+            } else if tag == "feColorMatrix" {
+                let v = read_numbers(attr(d,at,"values"))
+                // A large factor only makes the outline hard again.
+                if v.len() == 20 && v[18] <= 1.0 {
+                    color = base.Color { r:(clamp3(v[4],0.0,1.0)*255.0+0.5).to_u8(),g:(clamp3(v[9],0.0,1.0)*255.0+0.5).to_u8(),b:(clamp3(v[14],0.0,1.0)*255.0+0.5).to_u8(),a:255 }
+                    opacity = v[18]
+                }
+            } else if tag == "feComponentTransfer" {
+                let part = d.at(at).first
+                while part.is_some() {
+                    if d.atoms.text(d.at(part).name) == "feFuncA" && attr(d,part,"type") == "linear" { opacity *= number_attr(d,part,"slope",1.0) }
+                    part = d.at(part).next
+                }
+            }
+        }
+        at = d.at(at).next
+    }
+    if !whole || shadows.is_empty() { return false }
+    for f in shadows { out.push(f) }
+    true
+}
+
+
+/// Where filter `n` works, on something whose own size is `r`.
+priv fn filter_region(g: Svg,n: base.NodeId,r: base.Rect,size: base.Size) -> base.Rect {
+    if attr(g.d,n,"filterUnits") == "userSpaceOnUse" {
+        return rect(length(attr(g.d,n,"x"),size.w,-0.1*size.w),length(attr(g.d,n,"y"),size.h,-0.1*size.h),
+            length(attr(g.d,n,"width"),size.w,1.2*size.w),length(attr(g.d,n,"height"),size.h,1.2*size.h))
+    }
+    rect(r.x+r.w*length(attr(g.d,n,"x"),1.0,-0.1),r.y+r.h*length(attr(g.d,n,"y"),1.0,-0.1),
+        r.w*length(attr(g.d,n,"width"),1.0,1.2),r.h*length(attr(g.d,n,"height"),1.0,1.2))
+}
+
+/// The noise of an `feTurbulence`, when what follows only changes its colours. Steps with two inputs aren't done, and
+/// noise in the place of the drawing that it should distort would be worse than the drawing as it is.
+priv fn noise_of(g: Svg,n: base.NodeId,at: base.NodeId,place: Place) -> Option<raster.Filter> {
+    let d = g.d
+    let next = d.at(at).next
+    while next.is_some() {
+        if d.at(next).kind is .Element {
+            if !(d.atoms.text(d.at(next).name) is "feColorMatrix" | "feComponentTransfer" | "feGaussianBlur" | "feOffset") { return .None }
+            if attr(d,next,"in").starts_with("Source") { return .None }
+        }
+        next = d.at(next).next
+    }
+    let inv = invert(place.m)?
+    let f = read_numbers(attr(d,at,"baseFrequency"))
+    let fx = if f.is_empty() { 0.0 } else { f[0] }
+    let fy = if f.len() > 1 { f[1] } else { fx }
+    if fx < 0.0 || fy < 0.0 { fx = 0.0; fy = 0.0 }
+    let octaves = clamp3(number_attr(d,at,"numOctaves",1.0),0.0,64.0)
+    .Some(.Noise(raster.Noise {
+        fx,fy,octaves:octaves.to_u32(),seed:clamp3(number_attr(d,at,"seed",0.0),-2.0e9,2.0e9).to_i32()
+        fractal:attr(d,at,"type") == "fractalNoise",linear:linear_filter(g,at),stitch:attr(d,at,"stitchTiles") == "stitch"
+        within:filter_region(g,n,place.r,place.size),inv
+    }))
+}
+
+/// What a filter is put on: its box, the viewport around it, and the way from its units to the canvas.
+@derive(Copy)
+priv struct Place { r: base.Rect, size: base.Size, m: base.Affine }
+
+priv fn svg_filters(g: Svg,n: base.NodeId,k: f32,place: Option<Place> = .None) -> Vec<raster.Filter> {
+    let d = g.d
+    let out: Vec<raster.Filter> = []
+    if n.is_none() { return out }
+    if svg_shadows_of(d,n,k,mut out) { return out }
+    let at = d.at(n).first
+    while at.is_some() && out.len() < 8 {
+        let count = out.len()
+        let tag = d.atoms.text(d.at(at).name)
+        if tag == "feGaussianBlur" {
+            let a = read_numbers(attr(d,at,"stdDeviation"))
+            if (a.len() == 1 || a.len() == 2) && a[0] >= 0.0 && a[a.len()-1] >= 0.0 {
+                out.push(.Blur { x:clamp3(a[0]*k,0.0,64.0), y:clamp3(a[a.len()-1]*k,0.0,64.0) })
+            }
+        } else if tag == "feTurbulence" {
+            if place is .Some(where) { if noise_of(g,n,at,where) is .Some(f) { out.clear(); out.push(f); at = d.at(at).next; continue } }
+        } else if tag == "feComponentTransfer" {
+            out.push(linear_channels(d,at))
+        } else if tag == "feOffset" || tag == "feDropShadow" {
+            let shadow = tag == "feDropShadow"
+            let fallback: f32 = if shadow { 2.0 } else { 0.0 }
+            let dx = clamp3(number_attr(d,at,"dx",fallback)*k,-128.0,128.0)
+            let dy = clamp3(number_attr(d,at,"dy",fallback)*k,-128.0,128.0)
+            if shadow {
+                let sigma = clamp3(number_attr(d,at,"stdDeviation",2.0)*k,0.0,64.0)
+                let c = svg_color(prop(d,at,"flood-color"),base.BLACK,base.BLACK)
+                out.push(.DropShadow { dx,dy,sigma,color:with_alpha(c,length(prop(d,at,"flood-opacity"),1.0,1.0)) })
+            } else { out.push(.Offset { dx,dy }) }
+        } else if tag == "feColorMatrix" {
+            let a = read_numbers(attr(d,at,"values"))
+            if attr(d,at,"type") == "luminanceToAlpha" {
+                let m: [f32;20] = [0.0;20]
+                m[15] = 0.2125
+                m[16] = 0.7154
+                m[17] = 0.0721
+                out.push(.Matrix(m))
+            } else if a.len() == 20 {
+                let m: [f32;20] = [0.0;20]
+                for i in 0u64..20 { m[i] = a[i] }
+                out.push(.Matrix(m))
+            } else if a.len() == 1 && attr(d,at,"type") == "saturate" { out.push(.Matrix(color_filter(.Saturate(a[0])))) }
+            else if a.len() == 1 && attr(d,at,"type") == "hueRotate" { out.push(.Matrix(color_filter(.HueRotate(a[0])))) }
+        }
+        if out.len() > count && out[count] is .Matrix(m) && linear_filter(g,at) {
+            out[count] = .LinearMatrix(m)
+        }
+        at = d.at(at).next
+    }
+    out
+}

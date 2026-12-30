@@ -1,0 +1,16 @@
+namespace web
+
+priv fn note_rejection(mut rt: js.Runtime, reason: js.Value) {
+    let detail = rt.rejection_summary(reason)
+    let line = base.own(detail[..detail.floor_char_boundary(std.num.min(detail.len(), 2048))])
+    let text = "Unhandled promise rejection: ${line.replace("\n", " ").replace("\r", " ")}"
+    if rt.host.rejection_counts.lookup(text) is .Some(prev) && (prev & 255) < rt.host.notes.len() {
+        let slot = prev & 255
+        let count = (prev >> 8) + 1
+        rt.host.notes[slot] = "$text (×$count)"
+        rt.host.rejection_counts.insert(move text, slot | (count << 8))
+    } else if rt.host.notes.len() < 200 {
+        rt.host.rejection_counts.insert(text.clone(), rt.host.notes.len() | (1u64 << 8))
+        rt.host.notes.push(move text)
+    }
+}

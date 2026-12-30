@@ -1,0 +1,34 @@
+/// `setHTML`, notifications, permissions, cues and the screen. The expected answers are Chrome's.
+namespace web
+
+test "setHTML keeps what is safe, or what the page lists" {
+    let rt = doc_lab()?
+    defer rt.close()
+    let _ = try win_eval(mut rt, "var q=(h,o)=>{const e=document.createElement('div');try{e.setHTML(h,o)}catch(x){return x.name+': '+x.message}return e.innerHTML}")
+    assert nav_gives(mut rt, "put(q('<b onclick=1>a</b><script>1</script><i style=\"color:red\" class=x id=y data-z=1>k</i><!--c--><iframe></iframe><a href=\"javascript:1\">j</a><a href=\"/x\">x</a><my-el>q</my-el><form action=x><input></form><img src=x><svg><path d=\"M0\"/></svg>'))",
+        "<b>a</b><i>k</i><a>j</a><a href=\"/x\">x</a><svg><path d=\"M0\"></path></svg>")?
+    assert nav_gives(mut rt, "put(q('<b>a</b><i>c</i>',{sanitizer:{elements:['b']}})); put(q('<b>a</b><i>c</i>',{sanitizer:{removeElements:['b']}})); put(q('<b>a<u>k</u></b>',{sanitizer:{replaceWithChildrenElements:['b']}})); put(q('<b title=1 id=2>a</b><!--x-->',{sanitizer:{attributes:['id'],comments:true}})); put(q('<script>1</script>x',{sanitizer:{elements:['script']}})); put(q('<b>a</b>',{sanitizer:new Sanitizer({elements:[]})}))",
+        "<b>a</b>|<i>c</i>|a<u>k</u>|<b id=\"2\">a</b><!--x-->|x|")?
+    assert nav_gives(mut rt, "put(q('x',{sanitizer:'zz'})); put(q('x',{sanitizer:{elements:['b'],dataAttributes:true}})); put(Document.parseHTML('<p onclick=1>a</p><script>1</script>').documentElement.outerHTML); var d=new Sanitizer().get(); put([Object.keys(d), d.elements.length, d.attributes.length, d.elements[0].name])",
+        "TypeError: Failed to execute 'setHTML' on 'Element': Failed to read the 'sanitizer' property from 'SetHTMLOptions': The provided value 'zz' is not a valid enum value of type SanitizerPresets.|TypeError: Failed to execute 'setHTML' on 'Element': Invalid Sanitizer configuration.|<html><head></head><body><p>a</p></body></html>|attributes,comments,dataAttributes,elements,117,59,math")? || nav_gives(mut rt, "put(d.attributes.some(a=>a.name=='title') && d.elements.some(e=>e.name=='table'))", "true")?
+    assert nav_gives(mut rt, "var s=new Sanitizer; put([s.allowElement('x-y'), s.removeElement('b'), s.removeElement('b'), s.allowAttribute('id'), s.setComments(true), s.replaceElementWithChildren('i')]); put(q('<b>1</b><x-y id=a>2</x-y><!--3--><i>4</i>',{sanitizer:s}))", "true,true,false,true,true,true|<x-y id=\"a\">2</x-y><!--3-->4")?
+}
+test "notifications fail without permission, and wrong ones aren't made" {
+    let rt = doc_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "var n=new Notification('t',{body:'b',tag:'x',data:{a:1},icon:'i.png'}); n.onerror=e=>put(e.type); put([n.title,n.body,n.tag,n.data.a,n.dir,n.icon,n.silent,n.requireInteraction,n.actions.length,Notification.permission,Notification.maxActions]); try{new Notification('a',{renotify:true})}catch(e){bad(e)}",
+        "t,b,x,1,auto,https://a.test/i.png,false,false,0,default,2|TypeError: Failed to construct 'Notification': Notifications which set the renotify flag must specify a non-empty tag.|error")?
+}
+test "permissions answer as without somebody to ask" {
+    let rt = doc_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "for(const n of ['geolocation','camera','clipboard-write','storage-access','periodic-background-sync']) navigator.permissions.query({name:n}).then(p=>put(p.state)); navigator.permissions.query({name:'zz'}).catch(bad); navigator.permissions.query({}).catch(bad); navigator.permissions.query({name:'push'}).catch(e=>put(e.name))",
+        "prompt|prompt|granted|granted|denied|TypeError: Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': The provided value 'zz' is not a valid enum value of type PermissionName.|TypeError: Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined.|NotSupportedError")?
+    assert nav_gives(mut rt, "screen.addEventListener('change',()=>put('c')); put([screen instanceof EventTarget, screen.dispatchEvent(new Event('change'))])", "c|true,true")?
+}
+test "cues stay in the order of their times" {
+    let rt = doc_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "var t=document.createElement('video').addTextTrack('captions'), a=new VTTCue(5,6,'<b>x</b>'), b=new VTTCue(1,2,'y'); a.id='a'; t.addCue(a); t.addCue(b); put([t.cues.length, t.cues[0]===b, t.cues.getCueById('a')===a, a.track===t, t.activeCues.length, a.line, a.align, a.size, a.getCueAsHTML().firstChild.nodeName, a instanceof TextTrackCue]); t.removeCue(a); try{t.removeCue(a)}catch(e){put(e.name)}; t.mode='disabled'; put([t.cues, a.track])", "2,true,true,true,0,auto,center,100,B,true|NotFoundError|,")?
+    assert nav_gives(mut rt, "document.body.innerHTML='<svg id=s viewBox=\"0 0 9 8\"><rect id=r width=5 height=5 /></svg>'; var s=document.getElementById('s'), w=s.viewBox.baseVal; w.width=50; put(s.getAttribute('viewBox')); s.setAttribute('viewBox','1 2 3 4'); put([s.viewBox.baseVal===w, w.x]); put(document.getElementById('r').isPointInStroke(new DOMPoint(0,2)))", "0 0 50 8|true,1|true")?
+}

@@ -1,0 +1,88 @@
+namespace js
+
+@budget(max_heap_allocs: 0)
+priv fn check_probes(mut rt: Runtime, m: Value, s: Value) {
+    for i in 0i32..10000 { assert ordered_find(mut rt, m, Value.int(i)) != 0 }
+    for _ in 0..100 { assert ordered_find(mut rt, m, s) != 0 }
+}
+
+test "ordered table growth, no allocation in lookup, serial cursor recovery" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let m = ordered_new(mut rt, rt.proto(P_MAP), CLASS_MAP)
+    for i in 0i32..10000 { ordered_insert(mut rt, m, Value.int(i), TRUE)? }
+    let s = rt.str("string")
+    ordered_insert(mut rt, m, s, NULL)?
+    let other = rt.str_utf16([115, 116, 114, 105, 110, 103])
+    check_probes(mut rt, m, other)
+    let c = OrderedCursor {}
+    for i in 0i32..5000 {
+        let p = ordered_next(rt, m, mut c)
+        assert rt.val(p) == Value.int(i)
+        ordered_remove(mut rt, m, p)
+    }
+    for i in 0i32..4999 { ordered_insert(mut rt, m, Value.int(i), FALSE)? }
+    ordered_grow(mut rt, m)?
+    assert rt.val(ordered_next(rt, m, mut c)) == Value.int(5000)
+}
+
+test "Map SameValueZero, live iteration through clear, and sticky exhaustion" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ctor = rt.get_str(rt.global(), "Map")?
+    let m = rt.construct(ctor, [])?
+    let _ = rt.invoke(m, js.sym.SET, [Value.double(-0.0), TRUE])?
+    let _ = rt.invoke(m, js.sym.SET, [NAN, NULL])?
+    assert rt.invoke(m, js.sym.GET, [NAN])? == NULL
+    assert rt.invoke(m, js.sym.GET, [Value.int(0)])? == TRUE
+    let it = rt.iterate(m)?
+    let entry = rt.step(it)? ?? NULL
+    assert rt.get(entry, Key.index(0))? == Value.int(0)
+    let clear = rt.key("clear")
+    let _ = rt.invoke(m, clear, [])?
+    let _ = rt.invoke(m, js.sym.SET, [FALSE, NAN])?
+    let next = rt.step(it)? ?? NULL
+    assert rt.get(next, Key.index(0))? == FALSE
+    assert rt.step(it)?.is_none()
+    let _ = rt.invoke(m, js.sym.SET, [NULL, TRUE])?
+    assert rt.step(it)?.is_none()
+}
+
+test "set operations use smaller collection order and ignore duplicate keys" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ctor = rt.get_str(rt.global(), "Set")?
+    let a = rt.new_array([TRUE, FALSE, NULL])
+    let b = rt.new_array([FALSE, TRUE, TRUE])
+    let x = rt.construct(ctor, [a])?
+    let y = rt.construct(ctor, [b])?
+    let z = set_op(mut rt, SET_INTERSECTION, x, y)?
+    let items = rt.iterate_to_vec(z)?
+    assert items.len() == 2 && items[0] == FALSE && items[1] == TRUE
+    assert set_op(mut rt, SET_SUB, y, x)? == TRUE
+    assert set_op(mut rt, SET_DISJOINT, y, x)? == FALSE
+    let d = set_op(mut rt, SET_SYMMETRIC, x, y)?
+    assert ordered_size(rt, d) == 1 && ordered_find(mut rt, d, NULL) != 0
+    let m = rt.add_mod(NativeMod { f: echo_dispatch })
+    let cb = rt.new_native(m, 0, "identity", 1)
+    let grouped = group_items(mut rt, b, cb, true)?
+    let group = rt.invoke(grouped, js.sym.GET, [TRUE])?
+    assert rt.array_len(group.ix()) == 2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_native_probes(mut rt: Runtime, f: Value, base: u32) fails { Throw } {
+    for _ in 0..1000 { assert native_window(mut rt, f, base, 1)? == TRUE }
+}
+
+test "native lookup in the caller's register window does not allocate" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let set = rt.eval_script("new Set(['test'])", "set.js")?
+    let has = rt.get(set, js.sym.HAS)?
+    let _ = rt.push(has)
+    let _ = rt.push(set)
+    let k = rt.str("test")
+    let at = rt.push(k)
+    check_native_probes(mut rt, has, at)?
+}

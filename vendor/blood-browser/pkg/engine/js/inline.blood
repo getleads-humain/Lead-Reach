@@ -1,0 +1,186 @@
+namespace js
+
+/// Summary for calling a tiny function straight from the caller's
+/// registers. Only a straight-line expression with no observable work
+/// except the guarded reads, operator and optional final store.
+@derive(Copy)
+pub struct InlineExpr {
+    op: u32 = 0
+    left: u32 = 0
+    right: u32 = 0
+}
+
+priv const FROM_FIELD: u32 = 0x4000_0000
+priv const FROM_NAME: u32 = 0x8000_0000
+priv const UPDATE_NAME: u32 = 256
+/// With `FROM_NAME`: a captured variable, by levels out and slot. Else a top-level name.
+priv const FROM_SCOPE: u32 = 0x4000_0000
+
+/// How this file writes down the name that `op` with operands b and c reads or stores, or NIL.
+priv fn name_code(op: u32, b: u32, c: u32) -> u32 {
+    if op == TOP || op == SET_TOP { return if c < 64 && b < 0x100_0000 { FROM_NAME | (c << 24) | b } else { NIL } }
+    let levels = if op == SET_SCOPED { b >> 1 } else { b }
+    if levels < 64 && c < 65536 && !(op == SET_SCOPED && b & 1 != 0) { FROM_NAME | FROM_SCOPE | (levels << 16) | c } else { NIL }
+}
+
+/// Heap address of what `code` names in a function with scope `env`, or 0.
+priv fn name_slot(rt: Runtime, env: Value, unit: u32, code: u32, write: bool) -> u32 {
+    if code & FROM_SCOPE != 0 { return env_slot(rt, scope_out(rt, env, (code >> 16) & 63), code & 0xFFFF) }
+    let name = code & 0xFF_FFFF
+    if rt.units[unit].bindings.is_empty() { return 0 }
+    let hit = rt.units[unit].bindings[name]
+    if hit.accessor || (write && !hit.writable) { return 0 }
+    top_slot(rt, unit, env, name, (code >> 24) & 63)
+}
+
+priv fn summarize(code: [u32], prefix: u32, arrow: bool, first_site: u32) -> InlineExpr {
+    let i = prefix.to_u64()
+    let inputs: [u32; 2] = [NIL; 2]
+    let regs: [u32; 2] = [NIL; 2]
+    let count: u32 = 0
+    let result = NIL
+    let op: u32 = 0
+    let lhs = NIL
+    let rhs = NIL
+    while i < code.len() {
+        let ins = code[i]
+        i += 1
+        let inst = ins & 127
+        let a = (ins >> 8) & 255
+        let b = (ins >> 16) & 255
+        let c = ins >> 24
+        if ins & 128 != 0 {
+            if i + 3 > code.len() { break }
+            a = code[i]
+            b = code[i+1]
+            c = code[i+2]
+            i += 3
+        }
+        // A direct argument read, as in row => row.id. No other read
+        // may precede it, even if its result would go unused.
+        if count == 0 && inst == GET && b >= 5 && b < 5 + prefix &&
+            c < FROM_FIELD && first_site < FROM_FIELD - c && a < 256 &&
+            i < code.len() && code[i] == (RET | (a << 8)) {
+            return InlineExpr { op: GET, left: b - 5, right: first_site + c }
+        }
+        // Pure projection methods can return a field, another field
+        // reached through it, or a dense element at an argument index.
+        // Match every executed instruction, including the final RET.
+        if count == 1 && op == 0 {
+            if inst == RET && a == regs[0] {
+                return InlineExpr { op: GET, left: inputs[0], right: NIL }
+            }
+            if inst == GET && b == regs[0] && c < FROM_FIELD && first_site < FROM_FIELD - c &&
+                a < 256 && i < code.len() && code[i] == (RET | (a << 8)) {
+                return InlineExpr { op: GET, left: inputs[0], right: first_site + c }
+            }
+            if inst == MOV && a != regs[0] && a < 256 && b >= 5 && b < 5 + prefix && i + 2 <= code.len() {
+                let read = code[i]
+                if (read & 0xFFFF_00FF) == (INDEX | (regs[0] << 16) | (a << 24)) && code[i+1] == (RET | (read & 0xFF00)) {
+                    return InlineExpr { op: INDEX, left: inputs[0], right: b - 5 }
+                }
+            }
+        }
+        if inst == RET {
+            if a == result && op != 0 { return InlineExpr { op, left: lhs, right: rhs } }
+            break
+        }
+        if (inst == SET_TOP || inst == SET_SCOPED) && a == result && op != 0 && op < UPDATE_NAME && lhs == name_code(inst, b, c) {
+            op |= UPDATE_NAME
+            continue
+        }
+        if op != 0 { break }
+        if inst == GET || inst == TOP || inst == SCOPED {
+            if count == 2 || a == regs[0] || a >= 128 || (a >= 5 && a < 5 + prefix) { break }
+            // Never interpret an arrow's lexical this as its receiver.
+            if inst == GET { c += first_site }
+            if inst == GET && (arrow || b != 2 || c >= FROM_FIELD) { break }
+            inputs[count] = if inst == GET { FROM_FIELD | c } else { name_code(inst, b, c) }
+            if inputs[count] == NIL { break }
+            regs[count] = a
+            count += 1
+            continue
+        }
+        if count == 0 || inst < BIN || inst >= BIN + 20 || c > 255 { break }
+        // Every read must be used, in order. Even an unused getter
+        // or unresolvable identifier can throw.
+        if b != regs[0] || (count == 2 && c != regs[1]) { break }
+        lhs = inputs[0]
+        if count == 2 { rhs = inputs[1] }
+        else if c >= 128 { rhs = c }
+        else if c >= 5 && c < 5 + prefix { rhs = c - 5 }
+        else { break }
+        op = inst
+        result = a
+    }
+    InlineExpr {}
+}
+
+/// Never invoke an accessor or perform a coercion in the inline path:
+/// on a miss, run the original body with a full frame and its own realm.
+@inline
+priv fn field_slot(rt: Runtime, receiver: Value, site: u32) -> u32 {
+    if !receiver.is_object() { return 0 }
+    let h = rt.heap[receiver.ix()]
+    if rt.sites[site].shapes[0] != h.to_u32() {
+        if (h >> 32).to_u8() == CLASS_ARRAY && rt.sites[site].key == js.sym.LENGTH { return receiver.ix() + 2 }
+        return 0
+    }
+    let off = rt.sites[site].inline_offset
+    if off == 0 { return 0 }
+    receiver.ix() + off
+}
+
+priv fn inline_expr(mut rt: Runtime, n: u32, f: Value, base: u32, argc: u32) -> Value {
+    let e = rt.funcs[n].expression
+    // A left operand without FROM_FIELD or FROM_NAME is an argument.
+    if e.left < FROM_FIELD {
+        if e.left >= argc { return EMPTY }
+        let at = field_slot(rt, rt.stack[base + 2 + e.left], e.right)
+        if at == 0 { return EMPTY }
+        return Value { bits: rt.heap[at] }
+    }
+    let receiver = rt.stack[base + 1]
+    let env = Value { bits: rt.heap[f.ix() + 3] }
+    let unit = rt.funcs[n].unit
+    let at = if e.left >= FROM_NAME {
+        name_slot(rt, env, unit, e.left, e.op >= UPDATE_NAME)
+    } else { field_slot(rt, receiver, e.left ^ FROM_FIELD) }
+    if at == 0 { return EMPTY }
+    let x = Value { bits: rt.heap[at] }
+    let r = e.right
+    if e.op == GET {
+        if r == NIL { return x }
+        let second = field_slot(rt, x, r)
+        if second == 0 { return EMPTY }
+        return Value { bits: rt.heap[second] }
+    }
+    if e.op == INDEX {
+        if r >= argc || !x.is_object() || (rt.heap[x.ix()] >> 32).to_u8() != CLASS_ARRAY { return EMPTY }
+        let key = rt.stack[base + 2 + r]
+        let list = rt.heap[x.ix() + 1].to_u32()
+        if !key.is_int() || key.ix() >= rt.heap[list].to_u32() { return EMPTY }
+        return Value { bits: rt.heap[list + 1 + key.ix()] }
+    }
+    if !x.is_number() { return EMPTY }
+    let y = if r < 128 {
+        if r >= argc { return EMPTY }
+        rt.stack[base + 2 + r]
+    } else if r < 256 { Value.int((r - 128).to_i32()) }
+    else {
+        let pos = if r >= FROM_NAME { name_slot(rt, env, unit, r, false) }
+            else { field_slot(rt, receiver, r ^ FROM_FIELD) }
+        if pos == 0 { return EMPTY }
+        Value { bits: rt.heap[pos] }
+    }
+    if !y.is_number() { return EMPTY }
+    let op = (e.op & 255) - BIN
+    let v = if op <= 1 && x.is_int() && y.is_int() {
+        let l = x.as_int().to_i64()
+        let right = y.as_int().to_i64()
+        let sum = if op == 0 { l + right } else { l - right }
+        if sum.to_i32().to_i64() == sum { Value.int(sum.to_i32()) } else { Value.double(sum.to_f64()) }
+    } else { numeric(op, x.as_num(), y.as_num()) }
+    if e.op >= UPDATE_NAME { rt.heap[at] = v.bits }
+    v
+}

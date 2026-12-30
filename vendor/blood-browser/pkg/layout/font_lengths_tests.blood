@@ -1,0 +1,59 @@
+namespace layout
+
+test "box constraints resolve ch and calc against the same face as their text" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root,a)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div{font:20px sans-serif;max-width:10ch;padding-top:calc(1ch + 2px)}","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    resolve_font_lengths(mut s,mut db)
+    let id = s.of_node[a.ix]
+    let zero = db.metrics(db.select(fonts.Query { families:["sans-serif"] },32),20.0).zero_advance
+    assert zero > 10.0
+    assert s.pool[id].max_width == css.Dim.Len(.Px(10.0 * zero))
+    assert s.pool[id].padding[0] == css.Len.Px(zero + 2.0)
+    s.set_font_units(0,12.0,10.0,14.0)
+    assert s.pool[id].max_width == css.Dim.Len(.Px(120.0))
+}
+
+test "the face size truncates to hundredths before 26.6 but line height uses the CSS size" {
+    assert face_size(14.019) == 14.0
+    assert face_size(14.02) == 14.015625
+    assert face_size(14.4) == 14.390625
+    assert face_size(15.1875) == 15.171875
+    let p = page()
+    p.s.texts[0].size = 15.1875
+    p.s.texts[0].line_height = .Number(2.0)
+    let b = add(mut p,0,style(.Block))
+    let _ = words(mut p,b,"a")
+    let t = solve(p)
+    assert t.runs[0].size == 15.171875
+    assert t.lines[0].h == 30.375
+}
+
+test "font-size-adjust measures the zero glyph but does not scale unitless line height" {
+    let d = dom.Document.new()
+    let a = d.create_element("p")
+    let text = d.create_text("0000000000")
+    d.append(d.root,a)
+    d.append(a,text)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("p{font:20px/1.5 sans-serif;font-size-adjust:ch-width 0.5}","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:800.0,h:400.0 } })
+    assert (rect(t,text.ix).w - 100.0).abs() < 0.2
+    assert rect(t,a.ix).h == 30.0
+}
+
+test "aspect adjustment can suppress ink or keep the primary face's native aspect" {
+    let db = fonts.FontDb.new()
+    let t = text_style()
+    let f = pick_face(mut db,t,32)
+    t.adjust_ratio = 0.0
+    assert adjusted_size(mut db,t,f,f) == 0.0
+    t.adjust_ratio = -2.0
+    assert adjusted_size(mut db,t,f,f) == t.size
+}

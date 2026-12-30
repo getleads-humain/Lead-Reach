@@ -1,0 +1,308 @@
+/// `NodeList`, `HTMLCollection` and `DOMTokenList`. Live lists keep what they found with the document
+/// version it is true for: `Document.elements` when only places of elements matter, `Document.shape` for places of all nodes,
+/// else `Document.version`.
+namespace web
+
+@derive(Copy, Eq)
+pub enum ListKind {
+    /// Never changes.
+    Fixed
+    Children
+    /// `getElementsByName`.
+    Named
+    /// Elements of a class of any tag, by qualified name, by namespace and name.
+    Classes, Tag, TagNs
+    ElementChildren
+    /// `document.links`, `forms`, `scripts`, `images`, `embeds`, `anchors`.
+    Links, Forms, Scripts, Images, Embeds, Anchors
+    /// What `Found.html` says: controls, options, rows (html_select.blood).
+    Html
+    /// Elements that `window[name]` stands for: win_named.blood.
+    WindowNamed
+}
+
+/// What a list looks for under `root`, and what it found.
+pub struct Found {
+    kind: ListKind = .Fixed
+    root: base.NodeId = base.NO_NODE
+    /// Name as given and in lower case; the classes of `getElementsByClassName`.
+    name: base.Atom = base.NO_ATOM
+    low: base.Atom = base.NO_ATOM
+    classes: Vec<base.Atom> = []
+    /// `None` takes any namespace.
+    ns: Option<dom.Namespace> = .None
+    any_name: bool = false
+    folded: bool = false
+    html: HtmlList = .Controls
+    text: str = ""
+    items: Vec<base.NodeId> = []
+    version: u64 = 0xFFFF_FFFF_FFFF_FFFF
+}
+
+pub struct NodeList { f: Found = Found {} }
+pub struct HTMLCollection { f: Found = Found {} }
+
+/// A list that never changes.
+pub fn static_list(mut rt: js.Runtime, move items: Vec<base.NodeId>) -> Handle {
+    add_node_list(mut rt, NodeList { f: Found { items: move items } })
+}
+
+priv fn refind(d: dom.Document, mut labels: LabelIndex, mut f: Found) {
+    if f.kind is .Fixed { return }
+    let now = match f.kind {
+        .Children => d.shape
+        // A loop over `el.children` that writes text in each child would otherwise find them all again at every step.
+        .ElementChildren | .Tag | .TagNs | .Forms | .Scripts | .Images | .Embeds => d.elements
+        _ => d.version
+    }
+    if f.version == now { return }
+    f.version = now
+    f.items.clear()
+    if f.kind is .Html {
+        f.items = if f.html is .Labels { labels_for(d, mut labels, f.root) }
+            else { html_list(d, f.root, f.html, f.text) }
+        return
+    }
+    if f.kind is .Children | .ElementChildren {
+        let at = d.at(f.root).first
+        let all = f.kind is .Children
+        while at.is_some() {
+            if all || d.nodes[at.ix].kind is .Element { f.items.push(at) }
+            at = d.nodes[at.ix].next
+        }
+        return
+    }
+    let root = f.root
+    let at = d.next_in(root, root)
+    while at.is_some() {
+        if d.nodes[at.ix].kind is .Element && wanted(d, at, f) { f.items.push(at) }
+        at = d.next_in(at, root)
+    }
+}
+
+priv fn wanted(d: dom.Document, n: base.NodeId, f: Found) -> bool {
+    let e: view dom.Node = d.nodes[n.ix]
+    match f.kind {
+        .Classes => {
+            if e.classes.is_empty() || f.classes.is_empty() { return false }
+            for c in f.classes { if !e.classes.contains(c) && !(f.folded && folded_class(d, e, c)) { return false } }
+            true
+        }
+        .Tag => {
+            if f.any_name { return true }
+            let want = if e.ns is .Html && f.low != f.name && d.is_html(e.owner) { f.low } else { f.name }
+            if e.prefix == base.NO_ATOM { return e.name == want }
+            let t: view str = d.atoms.text(want)
+            let p: view str = d.atoms.text(e.prefix)
+            t.len() > p.len() && t.starts_with(p) && t.byte(p.len()) == ':' && t[p.len() + 1..] == d.atoms.text(e.name)
+        }
+        .TagNs => {
+            if f.ns is .Some(ns) { if ns.ns != e.ns || ns.uri != e.uri { return false } }
+            f.any_name || e.name == f.name
+        }
+        .Named => e.ns is .Html && d.attr(n, base.atom.NAME) is .Some(v) && v == d.atoms.text(f.name)
+        .Links => e.ns is .Html && (e.name == base.atom.A || e.name == base.atom.AREA) && d.has_attr(n, base.atom.HREF)
+        .Anchors => e.ns is .Html && e.name == base.atom.A && d.has_attr(n, base.atom.NAME)
+        .Forms => e.ns is .Html && e.name == base.atom.FORM
+        .Scripts => e.ns is .Html && e.name == base.atom.SCRIPT
+        .Images => e.ns is .Html && e.name == base.atom.IMG
+        .Embeds => e.ns is .Html && e.name == base.atom.EMBED
+        .WindowNamed => f.name != base.NO_ATOM && e.id == f.name || win_named_element(d, n) && d.attr(n, base.atom.NAME) is .Some(v) && v == d.atoms.text(f.name)
+        _ => false
+    }
+}
+
+priv fn folded_class(d: dom.Document, e: dom.Node, c: base.Atom) -> bool {
+    for x in e.classes { if std.text.eq_ignore_ascii_case(d.atoms.text(x), d.atoms.text(c)) { return true } }
+    false
+}
+
+priv fn length_of(d: dom.Document, mut labels: LabelIndex, mut f: Found) -> u32 {
+    if f.kind is .Children { return d.child_count(f.root) }
+    refind(d, mut labels, mut f)
+    f.items.len().to_u32()
+}
+
+/// Item `i`. The first and last few cost no walk of all siblings, which loops that take nodes away need.
+priv fn item_of(d: dom.Document, mut labels: LabelIndex, mut f: Found, i: u32) -> base.NodeId {
+    if f.kind is .Children && f.version != d.shape && (i < 32 || i.to_u64() + 32 > d.child_count(f.root)) { return d.child_at(f.root, i) }
+    refind(d, mut labels, mut f)
+    if i < f.items.len() { f.items[i] } else { base.NO_NODE }
+}
+
+pub fn NodeList_length(mut rt: js.Runtime, this: Handle) -> u32 { length_of(rt.host.doc, mut rt.host.view.labels, mut rt.host.slots.node_list.at[this.ix].f) }
+pub fn NodeList_item(mut rt: js.Runtime, this: Handle, i: u32) -> base.NodeId { item_of(rt.host.doc, mut rt.host.view.labels, mut rt.host.slots.node_list.at[this.ix].f, i) }
+
+pub fn HTMLCollection_length(mut rt: js.Runtime, this: Handle) -> u32 { length_of(rt.host.doc, mut rt.host.view.labels, mut rt.host.slots.html_collection.at[this.ix].f) }
+pub fn HTMLCollection_item(mut rt: js.Runtime, this: Handle, i: u32) -> base.NodeId { item_of(rt.host.doc, mut rt.host.view.labels, mut rt.host.slots.html_collection.at[this.ix].f, i) }
+
+pub fn HTMLCollection_named_item(mut rt: js.Runtime, this: Handle, name: str) -> base.NodeId {
+    if name.is_empty() { return base.NO_NODE }
+    refind(rt.host.doc, mut rt.host.view.labels, mut rt.host.slots.html_collection.at[this.ix].f)
+    for n in rt.host.slots.html_collection.at[this.ix].f.items {
+        let e: view dom.Node = rt.host.doc.nodes[n.ix]
+        if e.id != base.NO_ATOM && rt.host.doc.atoms.text(e.id) == name { return n }
+        if e.ns is .Html && rt.host.doc.attr(n, base.atom.NAME) is .Some(v) { if v == name { return n } }
+    }
+    base.NO_NODE
+}
+
+pub fn HTMLCollection_named_keys(mut rt: js.Runtime, this: Handle) -> Vec<str> {
+    refind(rt.host.doc, mut rt.host.view.labels, mut rt.host.slots.html_collection.at[this.ix].f)
+    let out: Vec<str> = []
+    for n in rt.host.slots.html_collection.at[this.ix].f.items {
+        let e: view dom.Node = rt.host.doc.nodes[n.ix]
+        if e.id != base.NO_ATOM {
+            let id = base.own(rt.host.doc.atoms.text(e.id))
+            if !out.contains(id) { out.push(move id) }
+        }
+        if e.ns is .Html && rt.host.doc.attr(n, base.atom.NAME) is .Some(v) {
+            if !v.is_empty() && !out.contains(v) { out.push(base.own(v)) }
+        }
+    }
+    out
+}
+
+// Token lists
+
+/// The words of one attribute of one element, read from it each time.
+pub struct DOMTokenList { on: base.NodeId = base.NO_NODE, attr: base.Atom = base.NO_ATOM }
+
+pub fn token_list(mut rt: js.Runtime, n: base.NodeId, attr: base.Atom) -> Handle { add_dom_token_list(mut rt, DOMTokenList { on: n, attr }) }
+
+/// The words of `s`, without repeats, in order.
+pub fn split_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let i = skip_space(b, 0)
+    while i < b.len() {
+        let from = i
+        while i < b.len() && !is_space(b[i]) { i += 1 }
+        if !out.contains(s[from..i]) { out.push(base.own(s[from..i])) }
+        i = skip_space(b, i)
+    }
+    out
+}
+
+priv fn tokens_of(rt: js.Runtime, this: Handle) -> Vec<str> {
+    let t: view DOMTokenList = rt.host.slots.dom_token_list.at[this.ix]
+    split_tokens(attr_or_empty(rt.host.doc, t.on, t.attr))
+}
+
+// The DOM already keeps class tokens in first-seen order on every attribute change.
+pub fn DOMTokenList_length(rt: js.Runtime, this: Handle) -> u32 {
+    let t: view DOMTokenList = rt.host.slots.dom_token_list.at[this.ix]
+    if t.attr == base.atom.CLASS { return rt.host.doc.nodes[t.on.ix].classes.len().to_u32() }
+    tokens_of(rt, this).len().to_u32()
+}
+
+pub fn DOMTokenList_item(rt: js.Runtime, this: Handle, i: u32) -> Option<str> {
+    let t: view DOMTokenList = rt.host.slots.dom_token_list.at[this.ix]
+    if t.attr == base.atom.CLASS {
+        let classes: [base.Atom] = rt.host.doc.nodes[t.on.ix].classes
+        if i >= classes.len() { return .None }
+        return .Some(base.own(rt.host.doc.atoms.text(classes[i])))
+    }
+    tokens_of(rt, this).get_cloned(i.to_u64())
+}
+
+pub fn DOMTokenList_contains(rt: js.Runtime, this: Handle, token: str) -> bool {
+    let t: view DOMTokenList = rt.host.slots.dom_token_list.at[this.ix]
+    if t.attr == base.atom.CLASS {
+        if rt.host.doc.atoms.find(token) is .Some(a) { return a != base.NO_ATOM && rt.host.doc.nodes[t.on.ix].classes.contains(a) }
+        return false
+    }
+    tokens_of(rt, this).contains(token)
+}
+
+priv fn check_token(mut rt: js.Runtime, t: str) fails { js.Throw } {
+    if t.is_empty() { fail dom_error(mut rt, "SyntaxError", "The token provided must not be empty.") }
+    let b: [u8] = t
+    for c in b { if is_space(c) { fail dom_error(mut rt, "InvalidCharacterError", "The token provided ('$t') contains HTML space characters, which are not valid in tokens.") } }
+}
+
+/// The update steps: an empty list doesn't make an attribute that wasn't there.
+priv fn write_tokens(mut rt: js.Runtime, this: Handle, list: Vec<str>) {
+    let n = rt.host.slots.dom_token_list.at[this.ix].on
+    let a = rt.host.slots.dom_token_list.at[this.ix].attr
+    if list.is_empty() && !rt.host.doc.has_attr(n, a) { return }
+    let text = std.text.join(list, " ")
+    change_attribute(mut rt, n, a, .Some(move text))
+}
+
+pub fn DOMTokenList_add(mut rt: js.Runtime, this: Handle, names: Vec<str>) fails { js.Throw } {
+    for t in names { check_token(mut rt, t)? }
+    let list = tokens_of(rt, this)
+    for t in names { if !list.contains(t) { list.push(t.clone()) } }
+    write_tokens(mut rt, this, list)
+}
+
+pub fn DOMTokenList_remove(mut rt: js.Runtime, this: Handle, names: Vec<str>) fails { js.Throw } {
+    for t in names { check_token(mut rt, t)? }
+    let list = tokens_of(rt, this)
+    list.retain { t => !names.contains(t) }
+    write_tokens(mut rt, this, list)
+}
+
+pub fn DOMTokenList_toggle(mut rt: js.Runtime, this: Handle, token: str, force: Option<bool>) -> bool fails { js.Throw } {
+    check_token(mut rt, token)?
+    let list = tokens_of(rt, this)
+    if list.contains(token) {
+        if force is .Some(true) { return true }
+        list.retain { t => t != token }
+        write_tokens(mut rt, this, list)
+        return false
+    }
+    if force is .Some(false) { return false }
+    list.push(base.own(token))
+    write_tokens(mut rt, this, list)
+    true
+}
+
+pub fn DOMTokenList_replace(mut rt: js.Runtime, this: Handle, token: str, with: str) -> bool fails { js.Throw } {
+    if token.is_empty() || with.is_empty() { fail dom_error(mut rt, "SyntaxError", "The token provided must not be empty.") }
+    check_token(mut rt, token)?
+    check_token(mut rt, with)?
+    let list = tokens_of(rt, this)
+    if !list.contains(token) { return false }
+    let out: Vec<str> = []
+    for t in list {
+        let x: view str = if t == token { with } else { t }
+        if !out.contains(x) { out.push(base.own(x)) }
+    }
+    write_tokens(mut rt, this, out)
+    true
+}
+
+pub fn DOMTokenList_supports(mut rt: js.Runtime, this: Handle, token: str) -> bool fails { js.Throw } {
+    let n = rt.host.slots.dom_token_list.at[this.ix].on
+    let a = rt.host.slots.dom_token_list.at[this.ix].attr
+    let tag = base.own(rt.host.doc.atoms.text(rt.host.doc.nodes[n.ix].name))
+    let attr = base.own(rt.host.doc.atoms.text(a))
+    let t = lower(token)
+    let known: Option<view str> = supported_tokens(tag, attr)
+    if known is .Some(words) { return has_word(words, t) }
+    fail rt.type_error("DOMTokenList has no supported tokens for $attr")
+}
+
+priv fn supported_tokens(tag: str, attr: str) -> Option<view str> {
+    if attr == "rel" && tag == "link" {
+        return .Some("alternate dns-prefetch icon manifest modulepreload next preconnect prefetch preload stylesheet")
+    }
+    if attr == "rel" { return .Some("noreferrer noopener opener") }
+    if attr == "sandbox" {
+        return .Some("allow-downloads allow-forms allow-modals allow-orientation-lock allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-presentation allow-same-origin allow-scripts allow-top-navigation allow-top-navigation-by-user-activation allow-top-navigation-to-custom-protocols")
+    }
+    if attr == "blocking" { return .Some("render") }
+    .None
+}
+
+pub fn DOMTokenList_value(rt: js.Runtime, this: Handle) -> str {
+    let t: view DOMTokenList = rt.host.slots.dom_token_list.at[this.ix]
+    base.own(attr_or_empty(rt.host.doc, t.on, t.attr))
+}
+pub fn DOMTokenList_set_value(mut rt: js.Runtime, this: Handle, v: str) {
+    let n = rt.host.slots.dom_token_list.at[this.ix].on
+    let a = rt.host.slots.dom_token_list.at[this.ix].attr
+    change_attribute(mut rt, n, a, .Some(base.own(v)))
+}

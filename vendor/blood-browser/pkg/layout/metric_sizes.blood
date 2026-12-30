@@ -1,0 +1,54 @@
+namespace layout
+
+/// The CSS pass has no font database. Once text preparation has selected
+/// faces, use the actual advances/metrics in sizing constraints. Doing this
+/// after preparation also handles reflow using retained font measurements.
+priv fn metric_sizes(mut c:Ctx,s:css.Styles) {
+    for size in s.metric_sizes {
+        if size.style >= c.ls_of.len() { continue }
+        let i = c.ls_of[size.style]
+        if i >= c.ls.len() || c.ls[i].text >= c.ts.len() { continue }
+        let t = c.ts[c.ls[i].text]
+        if !t.ready { continue }
+        let px = match size.unit {
+            .Ch => t.zero
+            .Ex => t.x_height
+            .Cap => t.cap_height
+            .Lh => t.line_height
+            _ => continue
+        }
+        let dim = css.Dim.Len(.Px(fmax(0.0,sane(px*size.amount))))
+        match size.property {
+            css.prop.WIDTH => c.ls[i].width = dim
+            css.prop.HEIGHT => c.ls[i].height = dim
+            css.prop.MIN_WIDTH => c.ls[i].min_width = dim
+            css.prop.MIN_HEIGHT => c.ls[i].min_height = dim
+            css.prop.MAX_WIDTH => c.ls[i].max_width = dim
+            css.prop.MAX_HEIGHT => c.ls[i].max_height = dim
+            css.prop.FLEX_BASIS => c.ls[i].basis = dim
+            _ => {}
+        }
+    }
+}
+
+priv fn ch_sizes(mut c:Ctx,styles:css.Styles) {
+    // ch is the advance of the zero glyph, not a constant fraction of
+    // em. Resolve only the recorded declarations, including on reflow.
+    for (pool,prop,count) in styles.ch_sizes {
+        if pool >= c.ls_of.len() { continue }
+        let i = c.ls_of[pool]
+        if i == NONE { continue }
+        let tx = c.ls[i].text
+        if !c.ts[tx].ready || !(c.ts[tx].zero > 0.0) { continue }
+        let px = css.Dim.Len(.Px(fmax(0.0,sane(count * c.ts[tx].zero))))
+        match prop {
+            css.prop.WIDTH => c.ls[i].width = px
+            css.prop.MIN_WIDTH => c.ls[i].min_width = px
+            css.prop.MAX_WIDTH => c.ls[i].max_width = px
+            css.prop.HEIGHT => c.ls[i].height = px
+            css.prop.MIN_HEIGHT => c.ls[i].min_height = px
+            css.prop.MAX_HEIGHT => c.ls[i].max_height = px
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,36 @@
+namespace paint
+
+test "preserveAspectRatio none keeps a CSS layer ratio without changing HTML image sizing" {
+    let d = dom.Document.new()
+    let node = d.root
+    let svg = element(mut d,node,"svg",[("viewBox","0 0 40 20"),("preserveAspectRatio","none")])
+    let p = Picture.Vector(d.clone())
+    assert layer_natural(p) == layout.Replaced { w:0.0,h:0.0,ratio:2.0 }
+    assert p.natural().ratio == 0.0
+    d.set_attr(svg,base.atom.WIDTH,"24")
+    d.set_attr(svg,base.atom.HEIGHT,"100%")
+    p = Picture.Vector(d.clone())
+    assert layer_natural(p) == layout.Replaced { w:24.0,h:0.0,ratio:2.0 }
+    d.set_attr(svg,base.atom.HEIGHT,"8")
+    p = Picture.Vector(move d)
+    assert layer_natural(p) == layout.Replaced { w:24.0,h:8.0,ratio:3.0 }
+}
+
+test "background contain sizes the SVG viewport before none maps the artwork into it" {
+    let pg = page(60.0,60.0)
+    let b = add_box(mut pg,1,"div",rect(0.0,0.0,60.0,60.0),base.WHITE)
+    let d = dom.Document.new()
+    let root = d.root
+    let svg = element(mut d,root,"svg",[("viewBox","0 0 2 1"),("preserveAspectRatio","none")])
+    let _ = element(mut d,svg,"rect",[("width","2"),("height","1")])
+    let _ = pg.im.add("art",.Vector(move d))
+    pg.s.pool[b].bg_layers = [css.BgLayer {
+        image:.Url("art"),x:.Pct(0.0),y:.Pct(0.0),size:.Contain,
+        repeat_x:.NoRepeat,repeat_y:.NoRepeat,origin:.PaddingBox,clip:.BorderBox
+    }]
+    let bm = shot(mut pg)
+    assert pixel(bm,55,29) == base.BLACK && pixel(bm,55,30) == base.WHITE
+    pg.s.pool[b].bg_layers[0].size = .Dims { w:.Len(.Px(60.0)),h:.Len(.Px(60.0)) }
+    let stretched = shot(mut pg)
+    assert pixel(stretched,55,55) == base.BLACK
+}

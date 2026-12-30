@@ -1,0 +1,1293 @@
+/// The walk that turns a document into Markdown: one visit per node, no recursion.
+namespace extract
+
+/// What to undo when an element ends.
+@derive(Copy, Eq, Show)
+priv enum Act {
+    None, Block, Heading, List, Item, Quote, Dl, Dt, Dd, SubList, Table, Row, Head, Cell, LayoutCell, Gap, Caption, Rt, Q, Abbr
+    Note
+}
+
+@derive(Copy)
+priv struct Frame {
+    node: base.NodeId
+    slot: base.NodeId
+    act: Act
+    want: u32
+    /// Where the output stood when the element began.
+    at: u64
+    mute: bool
+    lines: bool
+}
+
+@derive(Copy)
+priv struct ListSt { ordered: bool, num: i64, step: i64, mark: u8, width: u32, some: bool = false }
+
+/// A definition list: whether an item is open, and what came last.
+@derive(Copy)
+priv struct DlSt { after_dt: bool = false }
+
+priv struct Walk {
+    w: Out
+    tags: Vec<Tag>
+    known: Vec<ClassFlag>
+    frames: Vec<Frame> = []
+    lists: Vec<ListSt> = []
+    dls: Vec<DlSt> = []
+    table: TableSt
+    ix: NoteIndex
+    abbrs: Set<str>
+    /// The current element's text is invisible, or keeps its line feeds.
+    mute: bool = false
+    lines: bool = false
+    images: bool = true
+    want_links: bool = true
+    prune: bool = false
+    /// Texts that carry the link of an empty `<a>` with the same name, and those links: `hang_links`.
+    hung: Map<u32, u32> = Map.new()
+    carried: Set<u32> = Set.new()
+    /// Name and address of the icon links so far.
+    icons: Set<str> = Set.new()
+}
+
+/// `doc` as GitHub-flavoured Markdown, without what a reader wouldn't see.
+pub fn markdown(doc: dom.Document, styles: Option<view css.Styles>, o: Options) -> str {
+    markdown_at(doc, styles, o, doc.root)
+}
+
+pub fn markdown_at(doc: dom.Document, styles: Option<view css.Styles>, o: Options, root: base.NodeId) -> str {
+    if root.ix.to_u64() >= doc.nodes.len() { return "" }
+    let k = Walk {
+        w: Out { out: std.bytes.Bytes.with_capacity(16_384), base: base_of(doc, o.base_url), tmp: std.bytes.Bytes.new() }
+        tags: tag_table(doc, styles.is_some())
+        known: class_flags(doc)
+        table: TableSt {}
+        ix: NoteIndex { refs: Map.new(), defs: Map.new(), backs: Set.new() }
+        abbrs: Set.new()
+        images: o.images
+        want_links: o.links
+    }
+    if root != doc.root && excluded(doc, styles, root, k.tags, k.known) { return "" }
+    let top = if o.main_only { main_node(doc, styles, root, k.tags, k.known) } else { root }
+    k.prune = o.main_only && top != root
+    if o.links { hang_links(mut k, doc, styles) }
+    walk(mut k, doc, styles, top)
+    let out = std.mem.take(mut k.w.out)
+    if out.len() > 0 { out.push_byte('\n') }
+    out.into_str_lossy()
+}
+
+/// Visit `top` and everything under it.
+priv fn walk(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, top: base.NodeId) {
+    let floor = k.frames.len()
+    let at = top
+    let slot = base.NO_NODE
+    loop {
+        if at.is_none() {
+            let f = k.frames[k.frames.len() - 1]
+            k.frames.truncate(k.frames.len() - 1)
+            leave(mut k, doc, styles, f)
+            if k.frames.len() == floor { break }
+            slot = f.slot
+            at = next_kid(doc, f.node, slot)
+            continue
+        }
+        let kind = doc.nodes[at.ix].kind
+        if kind is .Text | .CData {
+            if !k.mute {
+                let want = k.w.want.len()
+                if !k.hung.is_empty() && k.hung.lookup(at.ix) is .Some(a) { open_link(mut k, doc, base.NodeId { ix: a }, at) }
+                write_text(mut k.w, doc.nodes[at.ix].text, k.lines)
+                pop_want(mut k.w, want)
+            }
+        } else if kind is .Element | .Document | .Fragment {
+            let f = Frame {
+                node: at, slot, act: .None, want: k.w.want.len().to_u32(), at: k.w.out.len(), mute: k.mute, lines: k.lines
+            }
+            if kind is .Element && !enter(mut k, doc, styles, mut f) {
+                k.mute = f.mute
+                k.lines = f.lines
+                // Nothing more to see inside.
+                if k.frames.len() == floor { break }
+                at = next_kid(doc, at, slot)
+                continue
+            }
+            k.frames.push(f)
+            let c = kids(doc, at, styles.is_some())
+            at = c.first
+            slot = c.slot
+            continue
+        }
+        if k.frames.len() == floor { break }
+        at = next_kid(doc, at, slot)
+    }
+    close_all(mut k.w)
+}
+
+/// Begin an element. Answers false when its children aren't to be visited; then there's no `leave`.
+priv fn enter(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, mut f: Frame) -> bool {
+    let n = f.node
+    let tag = tag_of(k.tags, doc.nodes[n.ix])
+    if k.prune && noise(doc, n) { return false }
+    if tag is .Skip { return false }
+    if tag is .Script {
+        script_math(mut k, doc, n)
+        return false
+    }
+    let vis = shows(doc, styles, n, tag, k.tags, k.known)
+    if vis is .No {
+        // Formulas keep their source in a hidden element beside a picture of them.
+        let m = hidden_math(doc, n)
+        if m.is_some() { let display = math_block(k, doc, m); put_math(mut k.w, doc, m, display) }
+        return false
+    }
+    if vis is .Mark {
+        let m = hidden_math(doc, n)
+        if m.is_some() { let display = math_block(k, doc, m); put_math(mut k.w, doc, m, display) }
+        else if k.w.mid && !k.w.br && !doc.text_content(n).trim().is_empty() { k.w.space = true }
+        return false
+    }
+    if styles.is_some() {
+        k.mute = vis is .Invisible
+        k.lines = keeps_lines(styles, n)
+    }
+    if !(tag is .Li) && k.ix.defs.get_cloned(n.ix) is .Some(i) {
+        if enter_note(mut k, mut f, i) { return true }
+    }
+    if k.ix.backs.len() > 0 && tag is .Inline | .Strong | .Em | .Sup && only_back(k, doc, n) { return false }
+    match tag {
+        .Inline | .Label => {
+            enter_generic(mut k, styles, mut f, false)
+            return true
+        }
+        .Block | .P | .Mjx => {
+            if tag is .Mjx { return enter_mjx(mut k, doc, n) }
+            enter_generic(mut k, styles, mut f, true)
+            return true
+        }
+        .A => return enter_link(mut k, doc, styles, mut f)
+        .Em => { enter_generic(mut k, styles, mut f, false); if slanted(doc, styles, n) { let _ = push_want(mut k.w, .Em) } }
+        .Strong => { enter_generic(mut k, styles, mut f, false); let _ = push_want(mut k.w, .Strong) }
+        .Del => { enter_generic(mut k, styles, mut f, false); let _ = push_want(mut k.w, .Del) }
+        .Sub => { let _ = push_want(mut k.w, .Sub) }
+        .Kbd => { let _ = push_want(mut k.w, .Kbd) }
+        .Sup => {
+            if note_refs(mut k, doc, n) { return false }
+            // A raised link is a citation or a mark; the link says enough.
+            let c = first_element(doc, n)
+            if c.is_none() || !doc.is_element(c, base.atom.A) { let _ = push_want(mut k.w, .Sup) }
+        }
+        .Code => {
+            if !k.mute && code_block(k, doc, n) {
+                put_pre(mut k, doc, n, styles)
+                return false
+            }
+            let _ = push_want(mut k.w, .Code)
+        }
+        .Heading => {
+            f.act = .Heading
+            if k.w.flat is .No {
+                brk(mut k.w, BR_BLANK)
+                k.w.head = doc.nodes[n.ix].name.ix - base.atom.H1.ix + 1
+                k.w.flat = .Heading
+            } else {
+                f.act = .Block
+                brk(mut k.w, BR_LINE)
+                if k.w.flat is .Cell { let _ = push_want(mut k.w, .Strong) }
+            }
+        }
+        .Hr => {
+            if !(k.w.flat is .No) || k.mute { return false }
+            brk(mut k.w, BR_BLANK)
+            // `- ---` would be a rule, not an item with a rule in it.
+            let first = k.w.boxes.len() > 0 && !k.w.boxes[k.w.boxes.len() - 1].started
+            raw(mut k.w, if first { "***" } else { "---" })
+            brk(mut k.w, BR_BLANK)
+            return false
+        }
+        .Br => {
+            hard_break(mut k.w)
+            return false
+        }
+        .Pre => {
+            if !k.mute { put_pre(mut k, doc, n, styles) }
+            return false
+        }
+        .Quote => {
+            f.act = .Quote
+            brk(mut k.w, BR_BLANK)
+            if k.w.flat is .No { open_box(mut k.w, Pre { kind: .Quote, width: 2, mark: '>', ordered: false, num: 0 }) } else { f.act = .Block }
+        }
+        .Ul | .Ol => enter_list(mut k, doc, mut f, tag is .Ol)
+        .Li => enter_item(mut k, doc, mut f)
+        .Dl => {
+            f.act = .Dl
+            brk(mut k.w, BR_BLANK)
+            k.dls.push(DlSt {})
+        }
+        .Dt => enter_term(mut k, mut f)
+        .Dd => enter_def(mut k, doc, mut f)
+        .Figcaption => {
+            f.act = .Block
+            brk(mut k.w, BR_BLANK)
+            let _ = push_want(mut k.w, .Em)
+        }
+        .Summary => {
+            f.act = .Block
+            brk(mut k.w, BR_BLANK)
+            let _ = push_want(mut k.w, .Strong)
+        }
+        .Dialog => {
+            if styles.is_none() && !doc.has_attr(n, base.atom.OPEN) { return false }
+            f.act = .Block
+            brk(mut k.w, BR_BLANK)
+        }
+        .Q => {
+            f.act = .Q
+            if !k.mute { write_text(mut k.w, "\u{201c}", false) }
+        }
+        .Abbr => f.act = .Abbr
+        .Rp => return false
+        .Rt => {
+            f.act = .Rt
+            if !k.mute { write_text(mut k.w, "(", false) }
+        }
+        .Img => {
+            if !k.mute { put_image(mut k, doc, n) }
+            return false
+        }
+        .Media => return enter_media(mut k, doc, styles, n)
+        .Svg => {
+            put_svg(mut k, doc, n)
+            return false
+        }
+        .Math => {
+            if !k.mute { let display = math_block(k, doc, n); put_math(mut k.w, doc, n, display) }
+            return false
+        }
+        .Input => {
+            enter_input(mut k, doc, n)
+            return false
+        }
+        .Button => {
+            f.act = .Gap
+            if k.w.mid { k.w.space = true }
+        }
+        .Table => {
+            if k.table.on || !(k.w.flat is .No) || !is_data(doc, styles, k.tags, n, false) {
+                f.act = .Block
+                brk(mut k.w, BR_BLANK)
+            } else {
+                f.act = .Table
+                brk(mut k.w, BR_BLANK)
+                k.table = TableSt { on: true, start: k.w.out.len() }
+            }
+        }
+        .Caption => {
+            if k.table.on && !(k.w.flat is .No) { return false }
+            f.act = .Caption
+            brk(mut k.w, BR_BLANK)
+            let _ = push_want(mut k.w, .Em)
+        }
+        .RowGroup => {
+            if k.table.on && doc.nodes[n.ix].name == base.atom.THEAD && in_table(k) {
+                enter_grid(mut k)
+                k.table.in_head = true
+                f.act = .Head
+            }
+        }
+        .Tr => {
+            if k.table.on && in_table(k) {
+                let parent = doc.nodes[n.ix].parent
+                if k.table.row_parent.is_some() && parent != k.table.row_parent { end_group(mut k.table) }
+                k.table.row_parent = parent
+                enter_grid(mut k)
+                f.act = .Row
+            } else {
+                f.act = .Block
+                brk(mut k.w, if k.w.flat is .No { BR_BLANK } else { BR_LINE })
+            }
+        }
+        .Cell => {
+            // A cell that only places things and holds nothing itself, like room for an arrow, doesn't part its neighbours.
+            if !k.table.on || !in_table(k) {
+                let (chars, _, laden) = cell_weight(doc, styles, k.tags, f.node)
+                if chars == 0 && !laden {
+                    if k.w.mid && !k.w.br { k.w.space = true }
+                    return false
+                }
+            }
+            enter_cell(mut k, doc, styles, mut f)
+        }
+        _ => {}
+    }
+    true
+}
+
+/// End an element.
+priv fn leave(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, f: Frame) {
+    match f.act {
+        .None => {}
+        .Block => brk(mut k.w, BR_BLANK)
+        .Heading => {
+            // An empty heading leaves nothing behind, not even its marks.
+            close_all(mut k.w)
+            k.w.flat = .No
+            k.w.head = 0
+            if k.w.pending == BR_NONE { k.w.mid = true }
+            brk(mut k.w, BR_BLANK)
+        }
+        .Quote => {
+            close_box(mut k.w)
+            brk(mut k.w, BR_BLANK)
+        }
+        .List => leave_list(mut k)
+        .Item | .SubList => {
+            if f.act is .SubList { leave_list(mut k) }
+            leave_item(mut k.w)
+        }
+        .Note => {
+            close_box(mut k.w)
+            if k.w.pending != BR_NONE { k.w.pending = BR_BLANK }
+        }
+        .Dl => {
+            k.dls.truncate(k.dls.len() - 1)
+            brk(mut k.w, BR_BLANK)
+        }
+        .Dt => {}
+        .Dd => brk(mut k.w, if k.w.flat is .No { BR_BLANK } else { BR_LINE })
+        .Table => {
+            let t = std.mem.replace(mut k.table, TableSt {})
+            finish_table(mut k.w, mut t)
+        }
+        .Head => k.table.in_head = false
+        .Row => {
+            k.table.rows += 1
+            if k.table.in_head { k.table.head_rows = k.table.rows }
+        }
+        .Cell => {
+            // A cell without a word can still say yes or no.
+            if k.table.cells.len() > 0 && k.table.cells[k.table.cells.len() - 1].from == k.w.out.len() {
+                let mark = cell_mark(doc, styles, k.tags, f.node)
+                if !mark.is_empty() { write_text(mut k.w, mark, false) }
+            }
+            leave_cell(mut k)
+        }
+        .LayoutCell | .Gap => if k.w.mid && !k.w.br { k.w.space = true }
+        .Caption => {
+            brk(mut k.w, BR_BLANK)
+            if k.table.on { k.table.start = k.w.out.len() }
+        }
+        .Rt => if !k.mute { write_text(mut k.w, ")", false) }
+        .Q => if !k.mute { write_text(mut k.w, "\u{201d}", false) }
+        .Abbr => {
+            let t: view str = attr_or(doc, f.node, base.atom.TITLE)
+            // Spelled out the first time.
+            if !t.is_empty() && !k.mute && k.w.out.len() > f.at && !k.abbrs.contains(t) && !in_code(k.w) {
+                let _ = k.abbrs.insert(base.own(t))
+                k.w.space = true
+                write_text(mut k.w, "(", false)
+                write_text(mut k.w, t, false)
+                write_text(mut k.w, ")", false)
+            }
+        }
+    }
+    pop_want(mut k.w, f.want.to_u64())
+    k.mute = f.mute
+    k.lines = f.lines
+}
+
+/// An element with no meaning of its own: a block, a stretch of text, or something in between.
+priv fn enter_generic(mut k: Walk, styles: Option<view css.Styles>, mut f: Frame, block: bool) {
+    let flow = flow_of(styles, f.node)
+    if flow is .Gap && !block {
+        f.act = .Gap
+        if k.w.mid && !k.w.br { k.w.space = true }
+        return
+    }
+    if flow is .Inline || (flow is .Unknown && !block) { return }
+    // Wrappers around the terms of a definition list aren't blocks of their own.
+    if k.dls.len() > 0 && k.frames.len() > 0 && k.frames[k.frames.len() - 1].act is .Dl { return }
+    f.act = .Block
+    brk_para(mut k.w, BR_BLANK)
+}
+
+priv fn first_element(doc: dom.Document, n: base.NodeId) -> base.NodeId {
+    let c = doc.nodes[n.ix].first
+    while c.is_some() && !(doc.nodes[c.ix].kind is .Element) { c = doc.nodes[c.ix].next }
+    c
+}
+
+// ---- Boxes: quotes, items and notes ----
+
+priv fn open_box(mut w: Out, b: Pre) {
+    if w.boxes.len() >= MAX_BOXES {
+        // Too deep to indent further, but the frame still expects a box.
+        w.over += 1
+        return
+    }
+    w.boxes.push(b)
+}
+
+/// Answers whether the box was written, that is, had content.
+priv fn close_box(mut w: Out) -> bool {
+    close_all(mut w)
+    if w.over > 0 {
+        w.over -= 1
+        return true
+    }
+    let n = w.boxes.len()
+    if n == 0 { return false }
+    let started = w.boxes[n - 1].started
+    if w.mid {
+        w.mid = false
+        w.space = false
+        w.br = false
+        w.pending = BR_LINE
+    }
+    w.boxes.truncate(n - 1)
+    if w.min_depth > n - 1 { w.min_depth = n - 1 }
+    started
+}
+
+/// The end of a list item: the next one follows on the next line, or after a blank one when this
+/// one had blank lines in it.
+priv fn leave_item(mut w: Out) {
+    if !(w.flat is .No) {
+        w.bullet = -1
+        brk(mut w, BR_LINE)
+        return
+    }
+    let loose = w.over == 0 && w.boxes.len() > 0 && w.boxes[w.boxes.len() - 1].loose
+    if close_box(mut w) { w.pending = if loose { BR_BLANK } else { BR_LINE } }
+}
+
+priv fn in_item(w: Out) -> bool { w.boxes.len() > 0 && w.boxes[w.boxes.len() - 1].kind is .Item }
+
+priv fn enter_list(mut k: Walk, doc: dom.Document, mut f: Frame, ordered: bool) {
+    f.act = .List
+    let n = f.node
+    let num: i64 = 1
+    let step: i64 = 1
+    if ordered {
+        let rev = doc.has_attr(n, base.atom.REVERSED)
+        if rev {
+            step = -1
+            num = 0
+            let c = doc.nodes[n.ix].first
+            while c.is_some() {
+                if doc.is_element(c, base.atom.LI) { num += 1 }
+                c = doc.nodes[c.ix].next
+            }
+        }
+        if doc.has_attr(n, base.atom.START) { num = int_attr(doc, n, base.atom.START, num) }
+    }
+    let mark: u8 = if ordered { '.' } else { '-' }
+    if k.w.flat is .No {
+        if in_item(k.w) {
+            // Close under the item's text. A blank line that a paragraph asked for isn't needed.
+            if k.w.mid { brk(mut k.w, BR_LINE) } else if k.w.pending == BR_SOFT { k.w.pending = BR_LINE }
+        } else {
+            brk(mut k.w, BR_BLANK)
+        }
+        // Two lists in a row would read as one: the second gets another marker.
+        if k.w.list_end == k.w.out.len() && k.w.any && k.w.list_mark == mark && all_started(k.w) {
+            mark = if ordered { ')' } else { '*' }
+        }
+        // A list straight inside a list belongs to the item before it.
+        if k.frames.len() > 0 && k.frames[k.frames.len() - 1].act is .List && k.lists.len() > 0 {
+            let l: view ListSt = k.lists[k.lists.len() - 1]
+            if l.some {
+                let width = l.width
+                open_box(mut k.w, Pre { kind: .Indent, width, mark: 0, ordered: false, num: 0, started: true })
+                f.act = .Item
+            }
+        }
+    } else {
+        brk(mut k.w, BR_LINE)
+    }
+    k.lists.push(ListSt { ordered, num, step, mark, width: 2 })
+    // The indenting box is closed by the frame of an extra kind of list.
+    if f.act is .Item { f.act = .SubList }
+}
+
+priv fn all_started(w: Out) -> bool { w.boxes.len() == 0 || w.boxes[w.boxes.len() - 1].started }
+
+priv fn leave_list(mut k: Walk) {
+    let l: u8 = if k.lists.len() > 0 { k.lists[k.lists.len() - 1].mark } else { 0 }
+    if k.lists.len() > 0 { k.lists.truncate(k.lists.len() - 1) }
+    if !(k.w.flat is .No) {
+        brk(mut k.w, BR_LINE)
+        return
+    }
+    brk(mut k.w, BR_BLANK)
+    k.w.list_end = k.w.out.len()
+    k.w.list_mark = l
+}
+
+priv fn int_attr(doc: dom.Document, n: base.NodeId, name: base.Atom, or: i64) -> i64 {
+    let s: view str = attr_or(doc, n, name)
+    let v = std.num.parse_i64(s.trim()) ?? or
+    if v > 999_999_999 || v < -999_999_999 { or } else { v }
+}
+
+priv fn enter_item(mut k: Walk, doc: dom.Document, mut f: Frame) {
+    let n = f.node
+    f.act = .Item
+    let ordered = false
+    let num: i64 = 0
+    let mark: u8 = '-'
+    if k.lists.len() > 0 {
+        let i = k.lists.len() - 1
+        if doc.has_attr(n, base.atom.VALUE) && k.lists[i].ordered { k.lists[i].num = int_attr(doc, n, base.atom.VALUE, k.lists[i].num) }
+        ordered = k.lists[i].ordered
+        num = k.lists[i].num
+        mark = k.lists[i].mark
+        k.lists[i].num += k.lists[i].step
+        k.lists[i].some = true
+    }
+    // Markdown has no negative numbers.
+    if num < 0 { num = 0 }
+    if k.ix.defs.len() > 0 {
+        if k.ix.defs.get_view(n.ix) is .Some(d) {
+            let i = d.to_owned()
+            if enter_note(mut k, mut f, i) { return }
+        }
+    }
+    let width: u32 = 2
+    if ordered {
+        let d = num
+        width = 3
+        while d >= 10 {
+            d /= 10
+            width += 1
+        }
+    }
+    if k.lists.len() > 0 { k.lists[k.lists.len() - 1].width = width }
+    if !(k.w.flat is .No) {
+        brk(mut k.w, BR_LINE)
+        if k.w.flat is .Cell { k.w.bullet = if ordered { num + 1 } else { 0 } }
+        return
+    }
+    if k.w.mid || k.w.pending == BR_NONE { brk(mut k.w, BR_LINE) }
+    k.w.list_end = std.u64.MAX
+    open_box(mut k.w, Pre { kind: .Item, width, mark, ordered, num: num.to_u64() })
+}
+
+/// Whether a citation, a term or an `<i>` is set in slanted letters: sites often set them upright. `<em>` says what it means.
+priv fn slanted(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId) -> bool {
+    let .Some(st) = styles else { return true }
+    if doc.is_element(n, base.atom.EM) || n.ix.to_u64() >= st.of_node.len() { return true }
+    let ix = st.of_node[n.ix]
+    ix == css.NO_STYLE || !(st.texts[st.pool[ix].text].slant is .Normal)
+}
+
+/// A few links back from a note to its references, with nothing beside them but signs: "^ a b".
+priv fn only_back(k: Walk, doc: dom.Document, n: base.NodeId) -> bool {
+    let at = doc.next_in(n, n)
+    let some = false
+    let hops: u64 = 0
+    while at.is_some() {
+        hops += 1
+        if hops > 60 { return false }
+        let x: view dom.Node = doc.nodes[at.ix]
+        if x.kind is .Element && k.ix.backs.contains(at.ix) {
+            some = true
+            at = doc.next_skipping(at, n)
+            continue
+        }
+        if x.kind is .Element && x.name == base.atom.IMG { return false }
+        let b: [u8] = x.text
+        if x.kind is .Text { for c in b { if c >= 128 || is_wordish(c) { return false } } }
+        at = doc.next_in(at, n)
+    }
+    some
+}
+
+/// The body of a footnote, if it hasn't been written yet.
+priv fn enter_note(mut k: Walk, mut f: Frame, i: u32) -> bool {
+    if k.w.notes[i].done || !(k.w.flat is .No) { return false }
+    k.w.notes[i].done = true
+    brk(mut k.w, BR_BLANK)
+    open_box(mut k.w, Pre { kind: .Note, width: 4, mark: 0, ordered: false, num: i.to_u64() })
+    f.act = .Note
+    true
+}
+
+// ---- Definition lists ----
+
+priv fn enter_term(mut k: Walk, mut f: Frame) {
+    f.act = .Dt
+    if k.dls.len() == 0 { k.dls.push(DlSt {}) }
+    let i = k.dls.len() - 1
+    if k.dls[i].after_dt && k.w.mid {
+        // Several terms for one definition.
+        write_text(mut k.w, ",", false)
+        k.w.space = true
+    } else {
+        // Not a list to a reader, who sees no bullets: each term begins a paragraph.
+        brk(mut k.w, if k.w.flat is .No { BR_BLANK } else { BR_LINE })
+    }
+    k.dls[i].after_dt = true
+    let _ = push_want(mut k.w, .Strong)
+}
+
+priv fn enter_def(mut k: Walk, doc: dom.Document, mut f: Frame) {
+    f.act = .Dd
+    if k.dls.len() == 0 { k.dls.push(DlSt {}) }
+    let i = k.dls.len() - 1
+    let after = k.dls[i].after_dt && k.w.mid
+    if after {
+        let more = false
+        let s = doc.nodes[f.node.ix].next
+        while s.is_some() {
+            if doc.nodes[s.ix].kind is .Element {
+                more = doc.is_element(s, base.atom.DD)
+                break
+            }
+            s = doc.nodes[s.ix].next
+        }
+        if !more {
+            // "Term: definition", unless the term has its own colon.
+            let b: [u8] = k.w.out.view_of()
+            if b.len() == 0 || b[b.len() - 1] != ':' { write_text(mut k.w, ":", false) } else { let _ = sync(mut k.w, .Punct, false) }
+            k.w.space = true
+            k.w.glue = k.w.out.len()
+            k.dls[i].after_dt = false
+            return
+        }
+    }
+    k.dls[i].after_dt = false
+    brk(mut k.w, if k.w.flat is .No { BR_BLANK } else { BR_LINE })
+}
+
+// ---- Tables ----
+
+/// Whether the walk stands directly in the data table, not in one of its cells.
+priv fn in_table(k: Walk) -> bool {
+    let i = k.frames.len()
+    while i > 0 {
+        i -= 1
+        match k.frames[i].act {
+            .Table => return true
+            .None | .Head | .Row => {}
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn enter_grid(mut k: Walk) {
+    if k.w.flat is .No {
+        k.table.pending = k.w.pending
+        k.table.start = k.w.out.len()
+        k.w.pending = BR_NONE
+        k.w.flat = .Cell
+        k.w.mid = false
+    }
+}
+
+priv fn enter_cell(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, mut f: Frame) {
+    let n = f.node
+    if !k.table.on || !in_table(k) {
+        // A cell that only places things.
+        let c = doc.nodes[n.ix].first
+        let block = false
+        // Several lines are a column of their own: its last one doesn't go on in the next cell.
+        let lines: u64 = 0
+        while c.is_some() {
+            if doc.nodes[c.ix].kind is .Element {
+                if doc.nodes[c.ix].name == base.atom.BR { lines += 1; if lines >= 3 { block = true } }
+                if tag_of(k.tags, doc.nodes[c.ix]) is .Block | .P | .Heading | .Ul | .Ol | .Dl | .Pre | .Quote | .Table | .Hr { block = true }
+            }
+            c = doc.nodes[c.ix].next
+        }
+        if block && k.w.flat is .No {
+            f.act = .Block
+            brk(mut k.w, BR_BLANK)
+        } else {
+            f.act = .LayoutCell
+            if k.w.mid && !k.w.br { k.w.space = true }
+        }
+        return
+    }
+    enter_grid(mut k)
+    let cols = num_attr(doc, n, base.atom.COLSPAN, 1)
+    let rows = num_attr(doc, n, base.atom.ROWSPAN, 1)
+    if cols == 0 || cols > 1000 { cols = 1 }
+    if rows == 0 || rows > 65_534 { rows = 65_534 }
+    f.act = .Cell
+    k.w.mid = false
+    k.w.space = false
+    k.w.br = false
+    k.w.bullet = -1
+    start_content(mut k.w)
+    k.w.line_start = false
+    let from = k.w.out.len()
+    k.table.cells.push(Cell {
+        from, to: from, row: k.table.rows, cols: cols.to_u32(), rows: rows.to_u32()
+        head: doc.nodes[n.ix].name == base.atom.TH, align: align_of(doc, styles, n)
+    })
+}
+
+priv fn leave_cell(mut k: Walk) {
+    close_all(mut k.w)
+    let i = k.table.cells.len() - 1
+    k.table.cells[i].to = k.w.out.len()
+    k.w.mid = false
+    k.w.space = false
+    k.w.br = false
+    k.w.bullet = -1
+}
+
+// ---- Links, images and media ----
+
+/// Cards often show a name and lay an empty link with that name over everything, for screen readers. A reader wants the
+/// name once, as the link: note which text says it. Only a text in the same card, item or section that shows and isn't a
+/// link itself.
+priv fn hang_links(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>) {
+    for i in 0..doc.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        if !doc.is_element(n, base.atom.A) || !doc.has_attr(n, base.atom.ARIA_LABEL) { continue }
+        let name = attr_or(doc, n, base.atom.ARIA_LABEL).trim_view()
+        let href = attr_or(doc, n, base.atom.HREF)
+        if name.is_empty() || href.is_empty() || href.byte(0) == '#' || !doc.text_content(n).trim().is_empty() { continue }
+        let pictured = false
+        let c = doc.next_in(n, n)
+        while c.is_some() { if doc.is_element(c, base.atom.IMG) { pictured = true }; c = doc.next_in(c, n) }
+        let t = if pictured { base.NO_NODE } else { same_words(k, doc, styles, n, name) }
+        if t.is_none() { continue }
+        k.hung.insert(t.ix, n.ix)
+        let _ = k.carried.insert(n.ix)
+    }
+}
+
+priv fn same_words(k: Walk, doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId, name: str) -> base.NodeId {
+    let card = doc.nodes[n.ix].parent
+    for _up in 0..6 {
+        if card.is_none() || !(doc.at(card).kind is .Element) || card == doc.root { break }
+        let left: u32 = 400
+        let part = base.NO_NODE
+        let size: u64 = 3
+        let at = doc.next_in(card, card)
+        while at.is_some() && left != 0 {
+            left -= 1
+            if doc.at(at).kind is .Text && !k.hung.contains(at.ix) {
+                let text = doc.at(at).text.trim_view()
+                if text == name && plainly_shown(k, doc, styles, at, card) { return at }
+                if text.len() > size && has_phrase(name, text) && plainly_shown(k, doc, styles, at, card) { part = at; size = text.len() }
+            }
+            at = doc.next_in(at, card)
+        }
+        // "Read more: Name" or "Buy · Name" over a card with the name.
+        if part.is_some() { return part }
+        if tag_of(k.tags, doc.nodes[card.ix]) is .Li || doc.atoms.text(doc.nodes[card.ix].name) is "article" | "section" | "body" { break }
+        card = doc.nodes[card.ix].parent
+    }
+    base.NO_NODE
+}
+
+priv fn in_word(b: u8) -> bool { b >= 128 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+/// Whether `part` stands in `s` with no letter or digit right before or after it.
+priv fn has_phrase(s: str, part: str) -> bool {
+    let i = s.find(part) ?? return false
+    let z = i + part.len()
+    (i == 0 || !in_word(s.byte(i - 1))) && (z == s.len() || !in_word(s.byte(z)))
+}
+
+/// Whether text `t` shows, as far up as `card`, outside links and controls.
+priv fn plainly_shown(k: Walk, doc: dom.Document, styles: Option<view css.Styles>, t: base.NodeId, card: base.NodeId) -> bool {
+    let at = doc.at(t).parent
+    while at.is_some() && at != card {
+        if doc.is_element(at, base.atom.A) || doc.is_element(at, base.atom.BUTTON) || !(shows(doc, styles, at, tag_of(k.tags, doc.nodes[at.ix]), k.tags, k.known) is .Yes) { return false }
+        at = doc.at(at).parent
+    }
+    true
+}
+
+/// What is written until `pop_want` is the label of link `n`: text `t`, which can be a part of the link's name.
+priv fn open_link(mut k: Walk, doc: dom.Document, n: base.NodeId, t: base.NodeId) {
+    let buf = std.bytes.Bytes.new()
+    let kind = resolve(mut buf, k.w.base, attr_or(doc, n, base.atom.HREF))
+    let id = k.w.links.len().to_u32()
+    let name = attr_or(doc, n, base.atom.ARIA_LABEL).trim()
+    if name == doc.at(t).text.trim() { name = "" }
+    k.w.links.push(LinkInfo { url: text_of(buf.view_of()), title: move name, kind })
+    k.w.want.push(Want { mark: .Link, id })
+    k.w.dirty = true
+}
+
+priv fn enter_link(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, mut f: Frame) -> bool {
+    let n = f.node
+    if !k.carried.is_empty() && k.carried.contains(n.ix) { return false }
+    let flow = flow_of(styles, n)
+    if flow is .Block {
+        f.act = .Block
+        brk_para(mut k.w, BR_BLANK)
+    } else if flow is .Gap {
+        f.act = .Gap
+        if k.w.mid && !k.w.br { k.w.space = true }
+    }
+    let href: view str = attr_or(doc, n, base.atom.HREF)
+    if href.is_empty() || !k.want_links || k.mute { return true }
+    if href.byte(0) == '#' {
+        if note_ref(mut k, doc, n) { return false }
+        if k.ix.backs.contains(n.ix) { return false }
+    }
+    let buf = std.bytes.Bytes.new()
+    let kind = resolve(mut buf, k.w.base, href)
+    if kind is .Inert | .Empty { return true }
+    let title: view str = attr_or(doc, n, base.atom.TITLE)
+    // A link that is only an icon still has a name.
+    let c = doc.nodes[n.ix].first
+    let bare = true
+    while c.is_some() && bare {
+        let x: view dom.Node = doc.nodes[c.ix]
+        match x.kind {
+            .Element => bare = tag_of(k.tags, x) is .Svg || (tag_of(k.tags, x) is .Inline | .Em && x.first.is_none())
+            .Text => for b in std.bytes.of_str(x.text) { if !is_ws(b) { bare = false } }
+            _ => {}
+        }
+        c = x.next
+    }
+    let sign = if styles.is_some() { sign_of(k, doc, styles, n) } else { "" }
+    // Except beside a heading's own text: there it's the heading's permalink, and its name only repeats the heading.
+    if (bare || !sign.is_empty()) && kind is .Fragment && k.w.flat is .Heading && heading_has_text(k.tags, doc, n) { return false }
+    // An empty link laid over a card: what it leads to is in the card, with a link of its own.
+    if bare && sign.is_empty() && said_beside(k.tags, doc, n, href) { return false }
+    let id = k.w.links.len().to_u32()
+    let own = base.own(title.trim())
+    if !own.is_empty() && own == doc.text_content(n).trim() { own = "" }
+    k.w.links.push(LinkInfo { url: text_of(buf.view_of()), title: move own, kind })
+    k.w.want.push(Want { mark: .Link, id })
+    k.w.dirty = true
+    if bare || !sign.is_empty() {
+        // An address read out isn't a name: accessibility add-ons write one where the page gave none.
+        let name: view str = attr_or(doc, n, base.atom.ARIA_LABEL).trim_view()
+        if name.is_empty() || spells_address(name) || names_glyph(doc, n, name) { name = title.trim_view() }
+        if name.is_empty() || spells_address(name) || names_glyph(doc, n, name) { name = sign.trim_view() }
+        if names_glyph(doc, n, name) { name = "" }
+        let made = if name.is_empty() && !sign.is_empty() && !(kind is .Fragment) { address_name(text_of(buf.view_of()), href, doc.url) } else { "" }
+        if name.is_empty() { name = made }
+        if !name.is_empty() {
+            // The same sign after one link after the other, "opens another site": once in a line of text is enough.
+            if bare && !(kind is .Fragment) && !k.icons.insert("$name ${text_of(buf.view_of())}") && k.w.mid && !k.w.br {
+                pop_want(mut k.w, f.want.to_u64())
+                return false
+            }
+            // Its title needn't say it again.
+            if name == title.trim_view() { k.w.links[id.to_u64()].title = "" }
+            write_text(mut k.w, name, false)
+            pop_want(mut k.w, f.want.to_u64())
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a name is what the page's author calls the picture and not the link: `icon-cart`, or `Facebook-f` beside the class
+/// `fa-facebook-f`. One word with a hyphen or an underscore, which says icon or stands in a class of the link too.
+priv fn names_glyph(doc: dom.Document, n: base.NodeId, name: view str) -> bool {
+    if name.is_empty() || !(name.contains("-") || name.contains("_")) { return false }
+    for b in std.bytes.of_str(name) { if is_ws(b) { return false } }
+    let low = std.text.lower(name)
+    for x in ["icon", "ico", "svg"] { if low.starts_with("$x-") || low.starts_with("${x}_") || low.ends_with("-$x") || low.ends_with("_$x") { return true } }
+    let at = n
+    let hops: u64 = 0
+    while at.is_some() && hops < 80 {
+        if doc.nodes[at.ix].kind is .Element && std.text.lower(attr_or(doc, at, base.atom.CLASS)).contains(low) { return true }
+        at = doc.next_in(at, n)
+        hops += 1
+    }
+    false
+}
+
+priv fn spells_address(name: view str) -> bool { name.starts_with("https://") || name.starts_with("http://") }
+
+/// For a link that shows an icon and not a word: what screen readers hear in it, or a blank when that is nothing.
+/// Empty for any other link.
+priv fn sign_of(k: Walk, doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId) -> str {
+    let .Some(st) = styles else { return "" }
+    let spoken = " "
+    let drawn = has_glyph(st, n)
+    let hops: u64 = 0
+    let at = doc.next_in(n, n)
+    while at.is_some() {
+        hops += 1
+        if hops > 80 { return "" }
+        let x: view dom.Node = doc.nodes[at.ix]
+        if x.kind is .Text && !x.text.trim_view().is_empty() { return "" }
+        if x.kind is .Element {
+            let tag = tag_of(k.tags, x)
+            if x.name == base.atom.IMG || tag is .Media { return "" }
+            let vis = shows(doc, styles, at, tag, k.tags, k.known)
+            if tag is .Svg {
+                if vis is .Yes | .Mark { drawn = true }
+                at = doc.next_skipping(at, n)
+                continue
+            }
+            if !(vis is .Yes) {
+                let gone = at.ix.to_u64() >= st.of_node.len() || st.of_node[at.ix] == css.NO_STYLE || st.pool[st.of_node[at.ix]].display is .None || doc.has_attr(at, base.atom.HIDDEN)
+                if !gone && vis is .No && flags_of(doc, at, k.known) & CF_ICON != 0 || vis is .Mark && has_glyph(st, at) { drawn = true }
+                else if !gone && vis is .No {
+                    for w in doc.text_content(at).split_whitespace() { if spoken.len() < 120 { spoken.push(w); spoken.push(" ") } }
+                }
+                at = doc.next_skipping(at, n)
+                continue
+            }
+            if has_glyph(st, at) { drawn = true }
+        }
+        at = doc.next_in(at, n)
+    }
+    if drawn { spoken } else { "" }
+}
+
+/// Whether something generated stands before or after what is in `n`, as the glyph of an icon font does.
+priv fn has_glyph(st: css.Styles, n: base.NodeId) -> bool {
+    for p in [css.Pseudo.Before, css.Pseudo.After] {
+        let i = css.style_id(st, n, p)
+        if i != css.NO_STYLE && i < st.pool.len() && !(st.pool[i].display is .None) {
+            for c in st.pool[i].content { if c is .Alt { break }; if c is .Str(t) { if !t.trim_view().is_empty() { return true } } }
+        }
+    }
+    false
+}
+
+/// A name for a link that has none: the number or address of `tel:` and `mailto:`, another site's host, or the last
+/// part of the path on the page's own site.
+priv fn address_name(url: view str, href: view str, page: view str) -> str {
+    let cut = url.find(":") ?? return ""
+    let rest = url[cut + 1..]
+    if !rest.starts_with("//") { return base.own(rest[..rest.find("?") ?? rest.len()]) }
+    let whole = base.own(rest[2..])
+    let end = whole.find("/") ?? whole.len()
+    let stop = std.num.min(whole.find("?") ?? whole.len(), whole.find("#") ?? whole.len())
+    let start = page.find("://") ?? 0
+    let own = !href.starts_with("http") && !href.starts_with("//") || start > 0 && page[start + 3..].starts_with(whole[..std.num.min(end + 1, whole.len())])
+    if end < stop && own {
+        let to = stop
+        while to > end && whole.byte(to - 1) == '/' { to -= 1 }
+        let from = to
+        while from > end && whole.byte(from - 1) != '/' { from -= 1 }
+        if from < to && from > end { return base.own(whole[from..to]) }
+    }
+    let host = whole[..std.num.min(end, stop)]
+    base.own(if host.starts_with("www.") { host[4..] } else { host })
+}
+
+/// Does link `n` show nothing, while another one to the same place in the same card, item or section does?
+priv fn said_beside(tags: [Tag], doc: dom.Document, n: base.NodeId, href: str) -> bool {
+    let c = doc.next_in(n, n)
+    while c.is_some() {
+        if doc.at(c).kind is .Element && tag_of(tags, doc.nodes[c.ix]) is .Svg { return false }
+        c = doc.next_in(c, n)
+    }
+    let card = doc.nodes[n.ix].parent
+    for _up in 0..6 {
+        if card.is_none() || !(doc.at(card).kind is .Element) || card == doc.root { return false }
+        let left: u32 = 400
+        let at = doc.next_in(card, card)
+        while at.is_some() && left != 0 {
+            left -= 1
+            if at != n && doc.is_element(at, base.atom.A) && attr_or(doc, at, base.atom.HREF) == href {
+                if !doc.text_content(at).trim().is_empty() { return true }
+                let i = doc.next_in(at, at)
+                while i.is_some() { if doc.is_element(i, base.atom.IMG) { return true }; i = doc.next_in(i, at) }
+            }
+            at = doc.next_in(at, card)
+        }
+        // Not beyond the item or article that the link is in.
+        if tag_of(tags, doc.nodes[card.ix]) is .Li || doc.atoms.text(doc.nodes[card.ix].name) is "article" | "section" | "body" { return false }
+        card = doc.nodes[card.ix].parent
+    }
+    false
+}
+
+/// Does the heading around `n` have text of its own?
+priv fn heading_has_text(tags: [Tag], doc: dom.Document, n: base.NodeId) -> bool {
+    let p = doc.nodes[n.ix].parent
+    while p.is_some() {
+        if tag_of(tags, doc.nodes[p.ix]) is .Heading { return !doc.text_content(p).trim().is_empty() }
+        p = doc.nodes[p.ix].parent
+    }
+    false
+}
+
+/// Write `[^1]` when `n` refers to a footnote.
+priv fn note_ref(mut k: Walk, doc: dom.Document, n: base.NodeId) -> bool {
+    if !k.ix.built {
+        if !is_ref_mark(doc, n) { return false }
+        build_notes(mut k.ix, mut k.w.notes, doc)
+    }
+    let .Some(i) = k.ix.refs.get_cloned(n.ix) else { return false }
+    let s = "[^${k.w.notes[i].label}]"
+    raw(mut k.w, s)
+    true
+}
+
+/// A raised group of nothing but references.
+priv fn note_refs(mut k: Walk, doc: dom.Document, sup: base.NodeId) -> bool {
+    if k.mute || !k.want_links { return false }
+    let at = doc.next_in(sup, sup)
+    let some = false
+    let hops: u64 = 0
+    while at.is_some() && hops < 40 {
+        if doc.is_element(at, base.atom.A) && attr_or(doc, at, base.atom.HREF).starts_with("#") {
+            if note_ref(mut k, doc, at) { some = true }
+        }
+        hops += 1
+        at = doc.next_in(at, sup)
+    }
+    some
+}
+
+// Skip placeholders before picking a source. Match resolve's treatment of
+// space and scheme case without copying a potentially large data URL.
+priv fn image_candidate(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() && s[i] <= ' ' { i += 1 }
+    if i == s.len() { return false }
+    for c in b"data:" {
+        while i < s.len() && (s[i] == '\t' || s[i] == '\n' || s[i] == '\r') { i += 1 }
+        if i == s.len() || lower(s[i]) != c { return true }
+        i += 1
+    }
+    false
+}
+
+/// The best source an image names: `src`, or what lazy loaders keep until it's needed.
+priv fn image_src(doc: dom.Document, n: base.NodeId) -> str {
+    let src: view str = attr_or(doc, n, base.atom.SRC)
+    if image_candidate(src) { return base.own(src) }
+    for name in ["data-src", "data-original", "data-lazy-src", "data-url", "data-lazy"] {
+        if doc.atoms.find(name) is .Some(a) {
+            let v: view str = attr_or(doc, n, a)
+            if image_candidate(v) { return base.own(v) }
+        }
+    }
+    let set = largest(attr_or(doc, n, base.atom.SRCSET))
+    if !set.is_empty() { return set }
+    if doc.atoms.find("data-srcset") is .Some(a) {
+        let v = largest(attr_or(doc, n, a))
+        if !v.is_empty() { return v }
+    }
+    // <picture>: any source will do.
+    let up = doc.nodes[n.ix].parent
+    if up.is_some() && doc.is_element(up, base.atom.PICTURE) {
+        let c = doc.nodes[up.ix].first
+        while c.is_some() {
+            if doc.is_element(c, base.atom.SOURCE) {
+                let v = largest(attr_or(doc, c, base.atom.SRCSET))
+                if !v.is_empty() { return v }
+            }
+            c = doc.nodes[c.ix].next
+        }
+    }
+    ""
+}
+
+/// The candidate of a `srcset` with the largest width or density.
+priv fn largest(set: str) -> str {
+    let b: [u8] = set
+    let best: (u64, u64) = (0, 0)
+    let most: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && (is_ws(b[i]) || b[i] == ',') { i += 1 }
+        let from = i
+        while i < b.len() && !is_ws(b[i]) { i += 1 }
+        let to = i
+        while to > from && b[to - 1] == ',' { to -= 1 }
+        let size: u64 = 1000
+        if to == i {
+            // A descriptor: "2x", "1.5x" or "640w", up to the comma.
+            let v: u64 = 0
+            let frac: u64 = 0
+            while i < b.len() && b[i] != ',' {
+                if b[i] >= '0' && b[i] <= '9' && v < 1_000_000_000 {
+                    if frac < 3 { v = v * 10 + (b[i] - '0').to_u64() }
+                    if frac > 0 { frac += 1 }
+                } else if b[i] == '.' {
+                    frac = 1
+                }
+                i += 1
+            }
+            let k: u64 = if frac <= 1 { 1000 } else if frac == 2 { 100 } else { 10 }
+            if v > 0 { size = v * k }
+        }
+        if size > most && image_candidate(b[from..to]) {
+            most = size
+            best = (from, to)
+        }
+    }
+    text_of(b[best.0..best.1])
+}
+
+priv fn put_image(mut k: Walk, doc: dom.Document, n: base.NodeId) {
+    let alt: view str = attr_or(doc, n, base.atom.ALT)
+    let fl = flags_of(doc, n, k.known)
+    if fl & CF_MATH_IMG != 0 && !alt.is_empty() {
+        put_tex(mut k.w, alt, fl & CF_MATH_DISPLAY != 0)
+        return
+    }
+    if !k.images { return }
+    let role: view str = attr_or(doc, n, base.atom.ROLE)
+    if role == "presentation" || role == "none" { return }
+    // Tracking pixels.
+    if num_attr(doc, n, base.atom.WIDTH, 99) <= 1 || num_attr(doc, n, base.atom.HEIGHT, 99) <= 1 { return }
+    let src = image_src(doc, n)
+    let url = std.bytes.Bytes.new()
+    if !src.is_empty() {
+        let kind = resolve(mut url, k.w.base, src)
+        if kind is .Inert | .Empty { url.clear() }
+    }
+    if url.len() == 0 && alt.trim().is_empty() { return }
+    let buf = std.bytes.Bytes.new()
+    let cell = k.w.flat is .Cell
+    buf.push_str("![")
+    push_label(mut buf, alt, cell)
+    buf.push_str("](")
+    push_url(mut buf, url.view_of(), cell)
+    let title: view str = attr_or(doc, n, base.atom.TITLE)
+    if title != alt { push_title(mut buf, title, cell) }
+    buf.push_byte(')')
+    raw(mut k.w, buf.view_of())
+}
+
+/// Text inside `[...]`, on one line, with what could end it or format it escaped.
+priv fn push_label(mut out: std.bytes.Bytes, s: str, cell: bool) {
+    let gap = false
+    let some = false
+    for c in std.bytes.of_str(s) {
+        if is_ws(c) {
+            gap = some
+            continue
+        }
+        if gap { out.push_byte(' ') }
+        gap = false
+        some = true
+        if c == '[' || c == ']' || c == '\\' || c == '`' || c == '*' || c == '<' || (c == '|' && cell) { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+}
+
+/// Whether styles leave no room for a frame or a player: such frames pass data along and show nothing. A least size counts:
+/// `width: 1px; min-width: 100%` is as wide as its parent.
+priv fn shrunk(styles: Option<view css.Styles>, n: base.NodeId) -> bool {
+    let .Some(st) = styles else { return false }
+    if n.ix.to_u64() >= st.of_node.len() || st.of_node[n.ix] == css.NO_STYLE { return false }
+    let c: view css.ComputedStyle = st.pool[st.of_node[n.ix]]
+    tiny(c.width) && (c.min_width is .Auto || tiny(c.min_width)) || tiny(c.height) && (c.min_height is .Auto || tiny(c.min_height))
+}
+
+/// Audio, video and frames become links to what they'd play or show.
+priv fn enter_media(mut k: Walk, doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId) -> bool {
+    if k.mute || shrunk(styles, n) { return false }
+    let name = doc.nodes[n.ix].name
+    let src = base.own(attr_or(doc, n, if name == base.atom.OBJECT { base.atom.DATA } else { base.atom.SRC }))
+    if src.is_empty() && (name == base.atom.VIDEO || name == base.atom.AUDIO) {
+        let c = doc.nodes[n.ix].first
+        while c.is_some() && src.is_empty() {
+            if doc.is_element(c, base.atom.SOURCE) { src = base.own(attr_or(doc, c, base.atom.SRC)) }
+            c = doc.nodes[c.ix].next
+        }
+    }
+    if src.is_empty() {
+        for a in ["data-src", "data-lazy-src"] {
+            if doc.atoms.find(a) is .Some(at) { if src.is_empty() { src = base.own(attr_or(doc, n, at)) } }
+        }
+    }
+    // What an object holds is its replacement.
+    if src.is_empty() { return name == base.atom.OBJECT }
+    if num_attr(doc, n, base.atom.WIDTH, 99) <= 1 || num_attr(doc, n, base.atom.HEIGHT, 99) <= 1 { return false }
+    // A silent film that plays by itself or over and over, with nothing to stop it, is a moving picture of the design.
+    // Without `autoplay` a script starts it when it scrolls into view.
+    if name == base.atom.VIDEO && !doc.has_attr(n, base.atom.CONTROLS) && doc.has_attr(n, base.atom.MUTED) && (doc.has_attr(n, base.atom.AUTOPLAY) || doc.has_attr(n, base.atom.LOOP)) { return false }
+    let url = std.bytes.Bytes.new()
+    if !(resolve(mut url, k.w.base, src) is .Web) || src.starts_with("about:") { return false }
+    let label = base.own(attr_or(doc, n, base.atom.TITLE).trim())
+    if label.is_empty() { label = base.own(attr_or(doc, n, base.atom.ARIA_LABEL).trim()) }
+    // A frame that says it is an advertisement isn't what somebody reads the page for.
+    if name == base.atom.IFRAME { for ad in ["advertisement", "3rd party ad content"] { if std.text.lower(label) == ad { return false } } }
+    if label.is_empty() {
+        label = if name == base.atom.VIDEO { "Video" } else if name == base.atom.AUDIO { "Audio" } else { "Embedded content" }
+    }
+    let inside = false
+    for g in k.w.want { if g.mark is .Link { inside = true } }
+    if inside || !k.want_links {
+        write_text(mut k.w, label, false)
+        return false
+    }
+    if k.w.mid && !k.w.br { k.w.space = true }
+    let buf = std.bytes.Bytes.new()
+    let cell = k.w.flat is .Cell
+    buf.push_byte('[')
+    push_label(mut buf, label, cell)
+    buf.push_str("](")
+    push_url(mut buf, url.view_of(), cell)
+    buf.push_byte(')')
+    raw(mut k.w, buf.view_of())
+    k.w.space = true
+    false
+}
+
+/// A drawing says something only when it has a name.
+priv fn put_svg(mut k: Walk, doc: dom.Document, n: base.NodeId) {
+    if k.mute || !k.images { return }
+    let name: view str = attr_or(doc, n, base.atom.ARIA_LABEL)
+    if name.is_empty() || attr_or(doc, n, base.atom.ROLE) != "img" { return }
+    write_text(mut k.w, name, false)
+}
+
+priv fn enter_input(mut k: Walk, doc: dom.Document, n: base.NodeId) {
+    if k.mute { return }
+    let kind: view str = attr_or(doc, n, base.atom.TYPE)
+    if !has_decl(kind, "checkbox") || !in_item(k.w) || k.w.boxes[k.w.boxes.len() - 1].started { return }
+    let b = k.w.boxes[k.w.boxes.len() - 1]
+    if b.kind is .Item && k.w.flat is .No {
+        raw(mut k.w, if checked_input(doc, n) { "[x]" } else { "[ ]" })
+        k.w.space = true
+        k.w.glue = k.w.out.len()
+    }
+}
+
+/// Whether a `<code>` holds lines rather than a phrase.
+priv fn code_block(k: Walk, doc: dom.Document, n: base.NodeId) -> bool {
+    if !(k.w.flat is .No) || k.w.mid { return false }
+    if k.lines {
+        for b in std.bytes.of_str(doc.text_content(n).trim()) { if b == '\n' { return true } }
+    }
+    let c = doc.nodes[n.ix].first
+    while c.is_some() {
+        if doc.is_element(c, base.atom.BR) && doc.nodes[c.ix].next.is_some() { return true }
+        c = doc.nodes[c.ix].next
+    }
+    false
+}
+
+priv fn put_pre(mut k: Walk, doc: dom.Document, n: base.NodeId, styles: Option<view css.Styles>) {
+    k.w.tmp.clear()
+    code_text(mut k.w.tmp, doc, k.tags, n, styles, k.known)
+    fenced(mut k.w, language(doc, n))
+}
+
+
+priv fn checked_input(d: dom.Document, n: base.NodeId) -> bool {
+    let flags = d.nodes[n.ix].flags
+    if flags & dom.F_CHECKED_DIRTY != 0 { return flags & dom.F_CHECKED != 0 }
+    d.has_attr(n, base.atom.CHECKED)
+}
+
+/// A file that is shown as it is, as Markdown. What is markup itself, such as a feed, is a block of code: Markdown
+/// would read its tags and the pages inside.
+pub fn plain_markdown(text: str) -> str {
+    let whole = text.trim_view()
+    if !whole.starts_with("<") || !whole.ends_with(">") { return base.own(text) }
+    let most: u64 = 0
+    let run: u64 = 0
+    let bytes: [u8] = text
+    for c in bytes { if c == '`' { run += 1; if run > most { most = run } } else { run = 0 } }
+    let fence = "```"
+    for _i in 2..most { fence.push("`") }
+    "${fence}xml\n${text.trim_view()}\n$fence\n"
+}

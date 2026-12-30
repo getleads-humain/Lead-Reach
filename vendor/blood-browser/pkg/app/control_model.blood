@@ -1,0 +1,147 @@
+/// Experimental main-document tool discovery. A loader change invalidates
+/// both outstanding calls and previously published IDs. Each session has
+/// its own enable/disable and initial snapshot.
+namespace app
+
+priv struct PublishedModel { id:str, data:str, issue:bool }
+priv struct WebToolCall { id:str, tool:str, input:str, pending:Option<js.Root> = .None }
+priv struct ModelWatch {
+    loader:str = ""
+    version:u64 = 0
+    revision:u64 = 0
+    generation:u64 = 1
+    items:Vec<PublishedModel> = []
+    calls:Vec<WebToolCall> = []
+}
+
+priv fn publish_model(t:web.ModelTool,frame:str,loader:str,doc:u32) -> PublishedModel {
+    let id = "$loader:${t.id}"
+    let issue = t.form != base.NO_NODE && t.description.trim() == ""
+    let extra = ""
+    if t.form != base.NO_NODE { extra.push(",\"backendNodeId\":${node_number(doc,t.form)}") }
+    else { extra.push(",\"stackTrace\":{\"callFrames\":${call_frames(t.stack)}}") }
+    if t.input != "" { extra.push(",\"inputSchema\":${t.input}") }
+    if t.output != "" { extra.push(",\"outputSchema\":${t.output}") }
+    if t.annotations != "" { extra.push(",\"annotations\":${t.annotations}") }
+    let data = "{\"frameId\":${q(frame)},\"toolId\":${q(id)},\"name\":${q(t.name)},\"description\":${q(t.description)}$extra}"
+    PublishedModel { id,data,issue }
+}
+
+priv fn model_command(mut c:Cdp,mut p:web.Page,session:u32,method:str,v:std.json.Value) -> str fails { CdpError } {
+    let i = c.sess.find_index({ s => s.ix == session }) ?? fail cdp_fail("Unknown session")
+    match method {
+        "WebMCP.enable" | "WebMCP.disable" => {
+            c.sess[i].models = method == "WebMCP.enable"
+            c.sess[i].seen_models = 0
+            if !c.sess[i].models { c.sess[i].listed.retain { t => t.issue } }
+        }
+        "Audits.enable" | "Audits.disable" => {
+            c.sess[i].audits = method == "Audits.enable"
+            c.sess[i].seen_models = 0
+            if !c.sess[i].audits { c.sess[i].listed.retain { t => !t.issue } }
+        }
+        "WebMCP.invokeTool" => {
+            let id = j_str(v,"toolId")
+            if !c.sess[i].models || j_str(v,"frameId") != c.frames[0].id || !c.sess[i].listed.any({ t => !t.issue && t.id == id }) {
+                fail cdp_params("Unknown tool")
+            }
+            if c.model.calls.len() >= 32 { fail cdp_fail("Too many pending calls") }
+            let prefix = "${c.frames[0].loader}:"
+            if !id.starts_with(prefix) || !id[prefix.len()..].starts_with("tool-") { fail cdp_fail("Cannot invoke this tool") }
+            let input = j_at(v,"input").encode()
+            if input.len()>65536 || !input.starts_with("{") { fail cdp_params("Expected a JSON input object") }
+            let call = c.fresh_id()
+            c.model.calls.push(WebToolCall {id:call.clone(),tool:id.clone(),input})
+            return "{\"invocationId\":${q(call)}}"
+        }
+        _ => fail unknown(method)
+    }
+    "{}"
+}
+
+priv fn model_event(mut c:Cdp,method:str,data:str) {
+    for i in 0..c.sess.len() {
+        if c.sess[i].models { let to = c.sess[i].ix; c.emit_to(to,method,data) }
+    }
+}
+
+priv fn model_output(mut rt:js.Runtime,v:js.Value) -> str fails { js.Throw } {
+    if v.is_undefined() { return "null" }
+    let encoded = rt.write_json(v)?
+    let text = rt.to_text(encoded)?
+    if text.len()>1048576 || !(try std.json.Value.parse(text)).is_ok() { fail rt.type_error("Invalid tool result") }
+    text
+}
+
+priv fn model_progress(mut c:Cdp,mut p:web.Page) {
+    let h = p.open_heap(p.top) ?? return
+    defer p.close_heap(h)
+    let ix = h.ix
+    p.runtimes[ix].set_deadline(std.perf.now_ns()+1_000_000_000)
+    defer p.runtimes[ix].set_deadline(0)
+    let calls = std.mem.take(mut c.model.calls)
+    for x in calls {
+        let pending = x.pending
+        if pending.is_none() {
+            model_event(mut c,"WebMCP.toolInvoked","{\"frameId\":${q(c.frames[0].id)},\"toolId\":${q(x.tool)},\"invocationId\":${q(x.id)},\"input\":${x.input}}")
+            let offset = c.model.loader.len()+1
+            if offset <= x.tool.len() {
+                if (try web.model_invoke(mut p.runtimes[ix],x.tool[offset..],x.input)) is .Ok(promise) {
+                    p.runtimes[ix].set_hidden(promise,4,js.TRUE)
+                    pending = .Some(p.runtimes[ix].root(promise))
+                }
+            }
+        }
+        let result = "\"status\":\"Failed\",\"errorText\":\"Tool failed\""
+        if pending is .Some(r) {
+            let promise = p.runtimes[ix].rooted(r)
+            let state = p.runtimes[ix].hidden(promise,0).bits
+            if state == 0 {
+                c.model.calls.push(WebToolCall {id:x.id.clone(),tool:x.tool.clone(),input:"",pending})
+                continue
+            }
+            let value = p.runtimes[ix].hidden(promise,1)
+            if state == 1 && (try model_output(mut p.runtimes[ix],value)) is .Ok(out) {
+                result = "\"status\":\"Completed\",\"output\":$out"
+            }
+            p.runtimes[ix].unroot(r)
+        }
+        model_event(mut c,"WebMCP.toolResponded","{\"invocationId\":${q(x.id)},$result}")
+    }
+}
+
+priv fn sync_model(mut c:Cdp,mut p:web.Page) {
+    if c.model.loader != c.frames[0].loader || c.model.version != p.host.doc.version || c.model.revision != p.host.platform.model_revision {
+        if c.model.loader != c.frames[0].loader { c.model.calls.clear() }
+        c.model.loader = c.frames[0].loader.clone()
+        c.model.version = p.host.doc.version
+        c.model.revision = p.host.platform.model_revision
+        c.model.generation = c.model.generation.wrapping_add(1)
+        c.model.items.clear()
+        for tool in p.host.model_tools() {
+            c.model.items.push(publish_model(tool,c.frames[0].id,c.model.loader,p.top))
+        }
+    }
+    for i in 0..c.sess.len() {
+        if c.sess[i].seen_models == c.model.generation || !(c.sess[i].models || c.sess[i].audits) { continue }
+        c.sess[i].seen_models = c.model.generation
+        let session = c.sess[i].ix
+        let old = std.mem.take(mut c.sess[i].listed)
+        for t in old {
+            if !t.issue && !c.model.items.any({ x => x.data == t.data }) {
+                c.emit_to(session,"WebMCP.toolsRemoved","{\"tools\":[${t.data}]}")
+            }
+        }
+        for j in 0..c.model.items.len() {
+            let t = c.model.items[j].clone()
+            if (t.issue && !c.sess[i].audits) || (!t.issue && !c.sess[i].models) { continue }
+            if !old.any({ x => x.data == t.data }) {
+                if t.issue {
+                    c.emit_to(session,"Audits.issueAdded","{\"issue\":{\"code\":\"GenericIssue\",\"details\":{\"genericIssueDetails\":{\"errorType\":\"FormModelContextMissingToolDescription\"}}}}")
+                } else { c.emit_to(session,"WebMCP.toolsAdded","{\"tools\":[${t.data}]}") }
+            }
+            c.sess[i].listed.push(move t)
+        }
+    }
+    if !c.model.calls.is_empty() { model_progress(mut c,mut p) }
+}

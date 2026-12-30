@@ -1,0 +1,279 @@
+namespace net
+
+priv fn cors_safe_response(s: str) -> bool {
+    match s {
+        "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma" => true
+        _ => false
+    }
+}
+
+priv fn cors_refusal(h: Vec<Header>, origin: str, cred: Credentials) -> Option<str> {
+    let a = header_all(h, "access-control-allow-origin")
+    if a == "*" && cred != .Include { return .None }
+    if a != origin || a.is_empty() { return .Some(if a.is_empty() { "No 'Access-Control-Allow-Origin' header is present on the requested resource." } else { "The 'Access-Control-Allow-Origin' header has a value '$a' that is not equal to the supplied origin." }) }
+    if cred == .Include && header_all(h, "access-control-allow-credentials") != "true" { return .Some("The value of the 'Access-Control-Allow-Credentials' header in the response is '${header_all(h, "access-control-allow-credentials")}' which must be 'true' when the request's credentials mode is 'include'.") }
+    .None
+}
+
+priv fn simple_method(m: str) -> bool { m == "GET" || m == "HEAD" || m == "POST" }
+
+priv fn simple_header(name: str, value: str) -> bool {
+    if value.len() > 128 { return false }
+    if name == "accept-language" || name == "content-language" {
+        for i in 0..value.len() {
+            let b = std.text.ascii_lower(value.byte(i))
+            if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == ' ' || b == '*' || b == ',' || b == '-' || b == '.' || b == ';' || b == '=') { return false }
+        }
+        return true
+    }
+    if name == "range" && value.starts_with("bytes=") {
+        let span = net.own(value[6..]).split("-")
+        return span.len() == 2 && (try std.num.parse_u64(span[0])).ok() is .Some(lo) && (span[1].is_empty() || ((try std.num.parse_u64(span[1])).ok() is .Some(hi) && lo <= hi))
+    }
+    if name != "accept" && name != "content-type" { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != 9) || b == 127 || std.bytes.count_byte("\"():<>?@[\\]{}", b) != 0 { return false }
+    }
+    if name == "accept" { return true }
+    let end = value.find(";") ?? value.len()
+    match net.lower(value[0..end]).trim() {
+        "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain" => true
+        _ => false
+    }
+}
+
+/// The 128-byte limit applies before header combination, the aggregate
+/// 1024-byte limit across all potentially safe entries. Never trust stale
+/// field boundaries after an inspector override or a redirect.
+priv fn safe_size(req:Request,name:str,value:str) -> Option<u64> {
+    if simple_header(name,value) { return .Some(value.len()) }
+    if req.byte_fields.is_empty() || !(name is "accept" | "accept-language" | "content-language" | "content-type" | "range") { return .None }
+    let joined = ""
+    let size:u64 = 0
+    let first = true
+    for part in req.byte_fields {
+        if !std.text.eq_ignore_ascii_case(part.name,name) { continue }
+        if !simple_header(name,part.value) { return .None }
+        if !first { joined.push(", ") }
+        first = false
+        joined.push(part.value)
+        size += part.value.len()
+        if size > 1024 { return .Some(size) }
+    }
+    if !first && joined == value { .Some(size) } else { .None }
+}
+
+priv fn unsafe_names(req: Request) -> Vec<str> {
+    let names: Vec<str> = []
+    let maybe: Vec<str> = []
+    let total:u64 = 0
+    for h in req.headers {
+        let n = net.lower(h.name)
+        if !header_ok(h) || header_reserved(n) { continue }
+        if safe_size(req,n,h.value) is .Some(size) {
+            total = total.saturating_add(size)
+            if !maybe.contains(n) { maybe.push(move n) }
+        } else if !names.contains(n) { names.push(move n) }
+    }
+    if total > 1024 {
+        for n in maybe { if !names.contains(n) { names.push(n.clone()) } }
+    }
+    names.sort()
+    names
+}
+
+/// Page-local permissions; these are never persisted in the HTTP cache.
+/// Never share an opaque origin, or reuse a credentialless grant for a
+/// credentialed request. Keep the table bounded even with arbitrary URLs.
+priv struct PreflightPermission {
+    top: str
+    origin: str
+    url: str
+    credentials: bool
+    methods: Vec<str>
+    names: Vec<str>
+    until: u64
+}
+
+priv fn permission_covers(p: PreflightPermission, method: str, unsafe: Vec<str>, cred: Credentials, forced: bool) -> bool {
+    if !p.credentials && cred == .Include { return false }
+    if (forced || !simple_method(method)) && !p.methods.contains(method) && !(cred != .Include && p.methods.contains("*")) { return false }
+    for n in unsafe {
+        if p.names.contains(n) { continue }
+        if n == "authorization" || cred == .Include || !p.names.contains("*") { return false }
+    }
+    true
+}
+
+pub fn Io.needs_preflight(io: Io, j: u64) -> bool {
+    let names = unsafe_names(io.jobs[j].req)
+    let forced = io.jobs[j].req.force_preflight
+    if !forced && simple_method(io.jobs[j].method) && names.is_empty() { return false }
+    let origin = io.job_origin(j)
+    if origin.is_empty() || origin == "null" { return true }
+    for p in io.permissions {
+        if p.until <= io.now || p.origin != origin || p.top != io.jobs[j].req.top || p.url != io.jobs[j].url.text { continue }
+        if permission_covers(p,io.jobs[j].method,names,io.jobs[j].req.credentials,forced) { return false }
+    }
+    true
+}
+
+pub fn Io.preflight_headers(io: Io, j: u64, origin: str) -> Vec<Header> {
+    let h: Vec<Header> = [
+        Header { name: "accept", value: "*/*" }
+        Header { name: "access-control-request-method", value: io.jobs[j].method.clone() }
+        Header { name: "origin", value: net.own(origin) }
+        Header { name: "sec-fetch-mode", value: "cors" }
+        Header { name: "user-agent", value: if io.config.user_agent.is_empty() { DEFAULT_USER_AGENT } else { io.config.user_agent.clone() } }
+    ]
+    if io.jobs[j].page is .Some(page) {
+        let r = request_referer(io.jobs[j].req,page,io.jobs[j].url)
+        if !r.is_empty() { h.push(Header { name:"referer",value:move r }) }
+    }
+    let names = unsafe_names(io.jobs[j].req)
+    if !names.is_empty() { h.push(Header { name: "access-control-request-headers", value: std.text.join(names, ",") }) }
+    h
+}
+
+pub fn Io.preflight_answer(mut io: Io, j: u64, status: u16, h: Vec<Header>) -> Option<str> {
+    if status < 200 || status >= 300 { return .Some("preflight failed: HTTP $status") }
+    let cred = io.jobs[j].req.credentials
+    if cors_refusal(h, io.job_origin(j), cred) is .Some(why) { return .Some(why.clone()) }
+    let methods = header_all(h, "access-control-allow-methods")
+    let m = io.jobs[j].method.clone()
+    let grants: Vec<str> = []
+    let allowed = simple_method(m) || (cred != .Include && header_has(methods, "*"))
+    for s in methods.split(",") {
+        let v = s.trim()
+        if v.is_empty() { continue }
+        if !net.mime_token(v) { return .Some("invalid Access-Control-Allow-Methods") }
+        if v == m { allowed = true }
+        grants.push(move v)
+    }
+    if !allowed { return .Some("the server did not allow method $m") }
+    let names = header_all(h, "access-control-allow-headers")
+    let headers: Vec<str> = []
+    for part in names.split(",") {
+        let v = part.trim()
+        if v.is_empty() { continue }
+        if !net.mime_token(v) { return .Some("invalid Access-Control-Allow-Headers") }
+        headers.push(net.lower(v))
+    }
+    for n in unsafe_names(io.jobs[j].req) {
+        if header_has(names, n) || (cred != .Include && n != "authorization" && header_has(names, "*")) { continue }
+        return .Some("the server did not allow header $n")
+    }
+    let age = std.num.min(std.num.parse_u64(header_all(h,"access-control-max-age").trim()) ?? 5,7200)
+    let origin = io.job_origin(j)
+    if age > 0 && !origin.is_empty() && origin != "null" && methods.len()+names.len()+io.jobs[j].url.text.len()+io.jobs[j].req.top.len() < 16384 {
+        let now = io.now
+        io.permissions.retain { p => p.until > now }
+        if io.permissions.len() >= 256 { let _ = try io.permissions.swap_remove(0) }
+        let entry = PreflightPermission { origin:move origin,top:io.jobs[j].req.top.clone(),url:io.jobs[j].url.text.clone(),
+            credentials:cred == .Include,methods:move grants,names:move headers,until:now.saturating_add(age*1000000000) }
+        io.permissions.push(move entry)
+    }
+    .None
+}
+
+/// Check CORP on the response URL, not the least-trusted hop in the
+/// redirect chain. CORS responses have their own permission check.
+priv fn corp_refused(mode:Mode, page:Option<std.url.Url>, url:std.url.Url, fields:Vec<Header>) -> bool {
+    if mode != .NoCors { return false }
+    let policy = header_all(fields,"cross-origin-resource-policy").trim()
+    if !(policy is "same-origin" | "same-site") { return false }
+    let .Some(source) = page else { return true }
+    let rel = site_rel(source,url)
+    if policy == "same-origin" { return rel != .Same }
+    // CORP uses schemeless site comparison with a one-way scheme
+    // restriction. The separate mixed-content policy can still block
+    // insecure resources fetched by a secure document.
+    if rel != .Cross { return false }
+    !(source.scheme == "https" && url.scheme == "http" && site_of(source.host) == site_of(url.host))
+}
+
+/// Header-only portion of opaque response blocking. A normal opaque
+/// response remains unreadable; an explicitly protected response fails
+/// the request rather than reaching script or an image decoder.
+priv fn opaque_refused(status:u16,fields:Vec<Header>) -> bool {
+    let kind = header_all(fields,"content-type")
+    let mime = net.lower(kind[..kind.find(";") ?? kind.len()].trim())
+    if mime == "image/svg+xml" { return false }
+    let protected = mime is "text/html" | "application/xml" | "text/xml" | "application/json" | "text/json" ||
+        mime.ends_with("+json") || mime.ends_with("+xml")
+    if protected && (status == 206 || status < 200 || status >= 300) { return true }
+    // Types that are never an image, a script or a sheet, in Chrome's words "never sniffed".
+    if mime.starts_with("font/") && header_has(header_all(fields,"x-content-type-options"),"nosniff") { return true }
+    if mime is "application/pdf" | "application/zip" | "application/gzip" | "application/x-gzip" | "application/x-protobuf"
+        | "text/csv" | "text/event-stream" | "multipart/byteranges" | "application/msword" | "application/vnd.ms-excel" | "application/vnd.ms-powerpoint" { return true }
+    // Without a type the first bytes decide, `nosniff` or not: such an image shows.
+    (protected || mime == "text/plain") && header_has(header_all(fields,"x-content-type-options"),"nosniff")
+}
+
+pub fn Io.check_opaque(mut io:Io,j:u32,status:u16,fields:Vec<Header>) -> bool needs { std.sys.Net,std.sys.Poll } {
+    let i = j.to_u64()
+    // A preflight that the page's side makes itself (`probe`) is judged by its CORS headers alone.
+    if io.jobs[i].req.probe.is_some() { return true }
+    if io.jobs[i].req.mode != .NoCors || io.jobs[i].req.dest is .Document | .Frame { return true }
+    if corp_refused(io.jobs[i].req.mode,io.jobs[i].page,io.jobs[i].url,fields) {
+        io.job_fail(j,.Blocked,"Blocked by Cross-Origin-Resource-Policy")
+        return false
+    }
+    if io.jobs[i].rel != .Same && !cache_redirect(status,fields) && opaque_refused(status,fields) {
+        // As in Chrome, only elements see a failure. A script's `fetch` can't read the answer in any case.
+        if io.jobs[i].req.dest == .Fetch { io.jobs[i].hollow = true; return true }
+        io.job_fail(j,.Blocked,"Blocked by opaque response blocking")
+        return false
+    }
+    true
+}
+
+priv fn forget_permission(mut entries:Vec<PreflightPermission>,top:str,origin:str,url:str) {
+    entries.retain { p => p.top != top || p.origin != origin || p.url != url }
+}
+/// Inspector messages carry the client origin, not its full referrer.
+/// A client without a tuple origin serializes as "null", including about:blank.
+pub fn inspector_origin(req: Request) -> str {
+    if req.chain.tainted { return "null" }
+    let from = std.url.parse(req.referrer) ?? return "null"
+    if from.host.is_empty() { return "null" }
+    origin_of(from)
+}
+
+pub fn inspector_cross(req: Request) -> bool {
+    if req.chain.cors || req.chain.tainted || req.chain.rel != .Same { return true }
+    let to = std.url.parse(req.url) ?? return true
+    let from = std.url.parse(req.referrer) ?? return true
+    site_rel(from, to) != .Same
+}
+
+/// A mocked response must pass the same access checks as a response
+/// from the network. The debugger sees the full headers, the script only
+/// the exposed subset. Internal OPTIONS grants are checked on the I/O job.
+pub fn inspector_filter(req: Request, mut h: Head) -> bool {
+    if req.probe.is_some() || !(req.dest is .Fetch | .Xhr) { return true }
+    let cross = inspector_cross(req)
+    if cross && req.mode == .SameOrigin { return false }
+    if cross && req.mode == .Cors {
+        if cors_refusal(h.headers, inspector_origin(req), req.credentials).is_some() { return false }
+        let exposed = header_all(h.headers, "access-control-expose-headers")
+        if exposed != "*" || req.credentials == .Include {
+            h.headers.retain { v => cors_safe_response(v.name) || header_has(exposed, v.name) }
+        }
+    }
+    h.opaque = cross && req.mode == .NoCors
+    h.headers.retain { v => v.name != "set-cookie" && v.name != "set-cookie2" }
+    true
+}
+
+/// Only for opaque no-CORS responses. A site restriction requires a
+/// registrable domain, not an IP literal on a different port.
+priv fn corp_blocks(headers: Vec<Header>, url: std.url.Url, rel: SiteRel) -> bool {
+    if !has_header(headers, "cross-origin-resource-policy") { return false }
+    match header_all(headers, "cross-origin-resource-policy").trim() {
+        "same-origin" => rel != .Same
+        "same-site" => rel == .Cross || (rel == .SameSite && host_ip(url.host).is_some())
+        _ => false
+    }
+}

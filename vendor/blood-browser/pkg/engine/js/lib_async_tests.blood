@@ -1,0 +1,26 @@
+namespace js
+
+test "Array.fromAsync awaits sync values and mapper, closes on rejection" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("var result; Array.fromAsync([Promise.resolve(2),3], (x,i)=>Promise.resolve(x+i)).then(v=>result=v)", "async.js")?
+    rt.run_jobs()?
+    let arr = rt.get_str(rt.global(), "result")?
+    assert rt.get(arr, Key.index(0))? == Value.int(2)
+    assert rt.get(arr, Key.index(1))? == Value.int(4)
+    let _ = rt.eval_script("var closed=0, it={ next(){return {value:1}}, return(){closed++;return {}}, [Symbol.iterator](){return this}}; Array.fromAsync(it,()=>{throw 7}).catch(x=>result=x)", "close.js")?
+    rt.run_jobs()?
+    assert rt.get_str(rt.global(), "closed")? == Value.int(1)
+    assert rt.get_str(rt.global(), "result")? == Value.int(7)
+}
+
+test "async iterator disposal invokes return without arguments" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let o = rt.new_object_with(rt.proto(P_ASYNC_ITERATOR), CLASS_OBJECT, 0)
+    let f = rt.eval_script("(function(){ globalThis.count = arguments.length })", "dispose.js")?
+    rt.define(o, js.sym.RETURN, f)
+    let _ = rt.invoke(o, js.sym.AT_ASYNC_DISPOSE, [])?
+    rt.run_jobs()?
+    assert rt.get_str(rt.global(), "count")? == Value.int(0)
+}

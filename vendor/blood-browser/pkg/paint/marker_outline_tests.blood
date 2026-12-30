@@ -1,0 +1,14 @@
+namespace paint
+
+test "a list item's outline does not frame the bullet separately" {
+    let pg = page(80.0,40.0)
+    let item = add_box(mut pg,1,"li",rect(30.0,10.0,30.0,20.0),base.TRANSPARENT)
+    pg.s.pool[item].outline = css.BorderSide { width:2.0, style:.Solid, color:base.BLACK }
+    let marker = add_box(mut pg,item,"li",rect(-16.0,0.0,16.0,20.0),base.TRANSPARENT)
+    pg.t.boxes[marker].style = item
+    pg.t.boxes[marker].kind = .Marker
+    pg.t.boxes[marker].baseline = 15.0
+    let bm = shot(mut pg)
+    assert pixel(bm,16,20) == base.BLACK
+    assert pixel(bm,20,9) == base.WHITE && pixel(bm,32,9) == base.BLACK
+}

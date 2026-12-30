@@ -1,0 +1,36 @@
+namespace jsdom
+
+/// Like jsprobe's web mode. Time only the workload, not installing the
+/// platform, building the initial document or evaluating the setup script.
+priv fn sample(setup: str, src: str) -> str fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc = html.parse("<!doctype html><html><head></head><body><div id=root></div><table><tbody id=t></tbody></table></body></html>", html.Options {})
+    rt.host.doc.url = "https://example.test/"
+    web.install_bindings(mut rt, false)
+    rt.set_deadline(std.perf.now_ns() + 30000000000)
+    try {
+        let _ = rt.eval_script(setup, "setup")?
+        let gc = rt.gc_ns
+        let t = std.perf.now_ns()
+        let v = rt.eval_script(src, "work")?
+        let ns = std.perf.now_ns() - t
+        let pause = rt.gc_ns - gc
+        "$ns\t$pause\t${std.json.encode(rt.to_text(v)?)}\n"
+    } catch {
+        js.Throw { v } => "0\t0\t${std.json.encode(rt.format_uncaught(v))}\n"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 3 { return 2 }
+    let count = std.num.parse_u64(args[0]) ?? 1
+    let setup = std.sys.Fs.read_text(args[1])?
+    let src = std.sys.Fs.read_text(args[2])?
+    for _ in 0..count {
+        let line = sample(setup, src)?
+        std.sys.Stdio.write_out(line)?
+    }
+    0
+}

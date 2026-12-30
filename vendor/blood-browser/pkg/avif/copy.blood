@@ -1,0 +1,171 @@
+/// Intra block copy. Motion is integer in luma coordinates but may
+/// land halfway between chroma samples. Never read outside the tile.
+namespace avif
+priv struct Candidates {
+    dx:[i32;8] = [0;8],dy:[i32;8] = [0;8],weights:[u64;8] = [0;8],n:u64 = 0
+}
+priv fn candidate(mut list:Candidates,c:Cell,weight:u64) {
+    if !c.bc { return }
+    for i in 0..list.n {
+        if c.dx.to_i32()==list.dx[i] && c.dy.to_i32()==list.dy[i] {
+            list.weights[i] += weight
+            return
+        }
+    }
+    if list.n<8 {
+        list.dx[list.n] = c.dx.to_i32()
+        list.dy[list.n] = c.dy.to_i32()
+        list.weights[list.n] = weight
+        list.n += 1
+    }
+}
+priv fn motion_predictor(t:Tile,b:Block,sb:u64) -> (i32,i32) {
+    let list = Candidates {}
+    let row = (b.y-t.y0)/4
+    let col = (b.x-t.x0)/4
+    let rows = (t.y1-t.y0)/4
+    let cols = (t.x1-t.x0)/4
+    let k = cell_index(t,b.x,b.y)
+    for round in 0u64..3 {
+        for axis in 0u64..2 {
+            let vertical = axis==1
+            let dim = (if vertical { b.h } else { b.w })/4
+            if round==2 && (if vertical { b.w } else { b.h })==4 { continue }
+            let delta = 2*round+1
+            let start:u64 = 0
+            if round!=0 {
+                delta -= (if vertical { col } else { row })&1
+                start = 1-((if vertical { row } else { col })&1)
+            }
+            if delta>(if vertical { col } else { row }) { continue }
+            let i:u64 = 0
+            while i<std.num.min(16,dim) {
+                let y = if vertical { row+start+i } else { row-delta }
+                let x = if vertical { col-delta } else { col+start+i }
+                if x>=cols || y>=rows { break }
+                let c = t.cells[(y+1)*t.pitch+x+1]
+                let n = std.num.min(dim,(if vertical { c.h } else { c.w }).to_u64()/4)
+                n = std.num.max(n,if dim>=16 { 4 } else if round>0 { 2 } else { 1 })
+                candidate(mut list,c,n*2)
+                i += n
+            }
+        }
+        if round==0 {
+            if b.w<=64 && b.h<=64 { candidate(mut list,t.cells[k-t.pitch+b.w/4],4) }
+            for i in 0..list.n { list.weights[i] += 640 }
+            candidate(mut list,t.cells[k-t.pitch-1],4)
+        }
+    }
+    let best:u64 = 0
+    for i in 0..list.n { if list.weights[i]>list.weights[best] { best = i } }
+    if list.n>0 { (list.dx[best],list.dy[best]) }
+    else if b.y-t.y0<sb { (-sb.to_i32()-256,0) } else { (0,-sb.to_i32()) }
+}
+priv fn component(mut d:Entropy,c:u64) -> i32 {
+    let sign = sym(mut d,if c==0 { C_MV_SIGN } else { D_MV_SIGN },0,2)
+    let cls = sym(mut d,C_MV_CLASS,c,11)
+    let v:u64 = 0
+    if cls==0 { v = sym(mut d,if c==0 { C_MV_CLASS0_BIT } else { D_MV_CLASS0_BIT },0,2) }
+    else {
+        v = 1<<cls
+        for i in 0..cls { v |= sym(mut d,if c==0 { C_MV_BIT } else { D_MV_BIT },i,2)<<i }
+    }
+    if sign==1 { -v.to_i32()-1 } else { v.to_i32()+1 }
+}
+priv fn copy_mode(mut d:Entropy,s:Seq,f:Frame,mut t:Tile,mut b:Block) fails { Bad } {
+    let pred = motion_predictor(t,b,s.sb)
+    let joint = sym(mut d,C_MV_JOINT,0,4)
+    let dy = pred.1+(if joint>=2 { component(mut d,0) } else { 0 })
+    let dx = pred.0+(if joint%2==1 { component(mut d,1) } else { 0 })
+    let x = b.x.to_i32()+dx
+    let y = b.y.to_i32()+dy
+    if x<t.x0.to_i32() || y<t.y0.to_i32() || x+b.w.to_i32()>t.x1.to_i32() || y+b.h.to_i32()>t.y1.to_i32() { fail .Invalid }
+    b.bc = true
+    b.dx = dx.to_i16()
+    b.dy = dy.to_i16()
+    b.tw = if b.loss { 4 } else { std.num.min(64,b.w) }
+    b.th = if b.loss { 4 } else { std.num.min(64,b.h) }
+    let k = cell_index(t,b.x,b.y)
+    let c = Cell { w:b.w.to_u8(),h:b.h.to_u8(),tw:b.tw.to_u8(),th:b.th.to_u8(),seg:b.seg.to_u8(),skip:b.skip,bc:true,dx:b.dx,dy:b.dy }
+    for i in 0..b.h/4 { for j in 0..b.w/4 { t.cells[k+i*t.pitch+j] = c } }
+    if !b.skip && !b.loss && f.select_tx {
+        for i in 0..b.h/b.th { for j in 0..b.w/b.tw {
+            split_copy(mut d,mut t,b,b.x+j*b.tw,b.y+i*b.th,b.tw,b.th,0)
+        } }
+    }
+}
+priv fn split_copy(mut d:Entropy,mut t:Tile,b:Block,x:u64,y:u64,w:u64,h:u64,depth:u64) {
+    if x>=t.x1 || y>=t.y1 { return }
+    let k = cell_index(t,x,y)
+    let dim = std.num.max(w,h)
+    if depth<2 && dim>4 {
+        let a = t.cells[k-t.pitch]
+        let l = t.cells[k-1]
+        let top = if a.bc && a.skip { a.w } else { a.tw }
+        let left = if l.bc && l.skip { l.h } else { l.th }
+        let ctx = (6-lg(std.num.max(b.tw,b.th)))*6+3*bit(dim!=std.num.max(b.tw,b.th))+
+            bit(y>t.y0 && top.to_u64()<w)+bit(x>t.x0 && left.to_u64()<h)
+        if sym(mut d,D_TXFM_SPLIT,ctx,2)!=0 {
+            let sw = if w>=h { w/2 } else { w }
+            let sh = if h>=w { h/2 } else { h }
+            for i in 0..h/sh { for j in 0..w/sw {
+                split_copy(mut d,mut t,b,x+j*sw,y+i*sh,sw,sh,depth+1)
+            } }
+            return
+        }
+    }
+    for i in 0..h/4 { for j in 0..w/4 {
+        t.cells[k+i*t.pitch+j].tw = w.to_u8()
+        t.cells[k+i*t.pitch+j].th = h.to_u8()
+    } }
+}
+priv fn copy_tree(mut d:Entropy,s:Seq,f:Frame,t:Tile,b:Block,mut planes:Vec<Plane>,x:u64,y:u64,w:u64,h:u64) fails { Bad } {
+    if x>=t.x1 || y>=t.y1 { return }
+    let c = t.cells[cell_index(t,x,y)]
+    if w<=c.tw.to_u64() && h<=c.th.to_u64() {
+        let tx = Tx { x,y,w,h,p:0,bw:b.w,bh:b.h }
+        tx_block(mut d,s,f,t,b,tx,mut planes)?
+    } else {
+        if w<=4 && h<=4 { fail .Invalid }
+        let sw = if w>=h { w/2 } else { w }
+        let sh = if h>=w { h/2 } else { h }
+        for i in 0..h/sh { for j in 0..w/sw {
+            copy_tree(mut d,s,f,t,b,mut planes,x+j*sw,y+i*sh,sw,sh)?
+        } }
+    }
+}
+priv fn copy_prediction(t:Tile,b:Block,tr:Tx,mut pl:Plane) fails { Bad } {
+    let dx = b.dx.to_i32()
+    let dy = b.dy.to_i32()
+    let sx = tr.x.to_i32()+(dx>>pl.sx.to_i32())
+    let sy = tr.y.to_i32()+(dy>>pl.sy.to_i32())
+    let fx = (dx&1).to_u64()*pl.sx
+    let fy = (dy&1).to_u64()*pl.sy
+    if sx<(t.x0>>pl.sx).to_i32() || sy<(t.y0>>pl.sy).to_i32() ||
+        sx.to_u64()+tr.w+fx>(t.x1>>pl.sx) || sy.to_u64()+tr.h+fy>(t.y1>>pl.sy) { fail .Invalid }
+    for i in 0..tr.h {
+        for j in 0..tr.w {
+            let k = (sy.to_u64()+i)*pl.stride+sx.to_u64()+j
+            let v = (pl.px[k]+pl.px[k+fx]+pl.px[k+fy*pl.stride]+pl.px[k+fy*pl.stride+fx]+2)>>2
+            pl.px[(tr.y+i)*pl.stride+tr.x+j] = v
+        }
+    }
+}
+priv fn copy_type(mut d:Entropy,f:Frame,b:Block,p:u64,w:u64,h:u64,prior:u64) -> u64 {
+    let size = std.num.max(w,h)
+    if b.loss || size>32 { return 0 }
+    let n = lg(std.num.min(w,h))-2
+    if p>0 {
+        if (f.reduced || size==32) && prior!=9 { return 0 }
+        if n==2 && prior>=12 { return 0 }
+        return prior
+    }
+    if f.q.to_i32()+f.features[b.seg*8]<=0 { return 0 }
+    if f.reduced || size==32 { return if sym(mut d,D_INTER_TX_TYPE_SET3,n,2)==0 { 9 } else { 0 } }
+    if n==2 {
+        let set:[u64;12] = [9,10,11,0,1,2,4,5,3,6,7,8]
+        return set[sym(mut d,D_INTER_TX_TYPE_SET2,0,12)]
+    }
+    let set:[u64;16] = [9,10,11,12,13,14,15,0,1,2,4,5,3,6,7,8]
+    set[sym(mut d,D_INTER_TX_TYPE_SET1,n,16)]
+}

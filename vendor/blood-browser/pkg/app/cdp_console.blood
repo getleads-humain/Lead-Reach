@@ -1,0 +1,52 @@
+/// The helpers that DevTools' console has, for `Runtime.evaluate` with `includeCommandLineAPI`. As in Chrome they're
+/// there for that one evaluation, and what the page has under the same name stays.
+namespace app
+
+priv const CONSOLE_HELPERS: str = r#"
+(() => {
+  const doc = document, g = globalThis;
+  const list = (x) => Array.from(x);
+  const api = {
+    $: (s, from) => (from || doc).querySelector(s),
+    $$: (s, from) => list((from || doc).querySelectorAll(s)),
+    $x: (path, from, kind) => {
+      const r = doc.evaluate(path, from || doc, null, kind || XPathResult.ANY_TYPE, null);
+      if (r.resultType === XPathResult.NUMBER_TYPE) return r.numberValue;
+      if (r.resultType === XPathResult.STRING_TYPE) return r.stringValue;
+      if (r.resultType === XPathResult.BOOLEAN_TYPE) return r.booleanValue;
+      const out = [];
+      for (let n = r.iterateNext(); n; n = r.iterateNext()) out.push(n);
+      return out;
+    },
+    keys: (o) => Object.keys(o),
+    values: (o) => Object.values(o),
+    dir: (...a) => console.dir(...a),
+    dirxml: (...a) => console.dirxml(...a),
+    table: (...a) => console.table(...a),
+    clear: () => console.clear()
+  };
+  const added = [];
+  for (const k of Object.keys(api)) {
+    if (k in g) continue;
+    Object.defineProperty(g, k, { value: api[k], configurable: true, writable: true, enumerable: false });
+    added.push(k);
+  }
+  return added.join();
+})()
+"#
+
+/// Put the helpers into a context. The names of those that are new there.
+priv fn add_helpers(mut c: Cdp, mut p: web.Page, ctx: u32) -> str {
+    let h = open_context(c, mut p, ctx) catch { CdpError { .. } => return "" }
+    let v = p.runtimes[h.ix].eval_script(CONSOLE_HELPERS, "") catch { js.Throw { .. } => js.UNDEFINED }
+    let names = if v.is_string() { p.runtimes[h.ix].to_utf8(v) } else { "" }
+    p.close_heap(h)
+    names
+}
+
+priv fn drop_helpers(mut c: Cdp, mut p: web.Page, ctx: u32, names: str) {
+    if names == "" { return }
+    let h = open_context(c, mut p, ctx) catch { CdpError { .. } => return }
+    let _ = p.runtimes[h.ix].eval_script("for (const k of ${q(names)}.split(',')) delete globalThis[k];", "") catch { js.Throw { .. } => js.UNDEFINED }
+    p.close_heap(h)
+}

@@ -1,0 +1,555 @@
+/// `Node`, `CharacterData`, `Text` and friends.
+namespace web
+
+pub fn Node_node_type(d: dom.Document, this: base.NodeId) -> u16 {
+    match d.nodes[this.ix].kind {
+        .Element => 1
+        .Attribute => 2
+        .Text => 3
+        .CData => 4
+        .ProcessingInstruction => 7
+        .Comment => 8
+        .Document => 9
+        .Doctype => 10
+        .Fragment => 11
+    }
+}
+
+pub fn qualified(d: dom.Document, prefix: base.Atom, name: base.Atom) -> str {
+    if prefix == base.NO_ATOM { return base.own(d.atoms.text(name)) }
+    let out = base.own(d.atoms.text(prefix))
+    out.push(":")
+    out.push(d.atoms.text(name))
+    out
+}
+
+pub fn Node_node_name(mut rt: js.Runtime, this: base.NodeId) -> js.Value {
+    let name = rt.host.doc.nodes[this.ix].name
+    match rt.host.doc.nodes[this.ix].kind {
+        .Element => tag_name(mut rt, this)
+        .Attribute => { let q = qualified(rt.host.doc, rt.host.doc.nodes[this.ix].prefix, name); rt.str(q) }
+        .Text => rt.str("#text")
+        .CData => rt.str("#cdata-section")
+        .ProcessingInstruction | .Doctype => name_value(mut rt, name)
+        .Comment => rt.str("#comment")
+        .Document => rt.str("#document")
+        .Fragment => rt.str("#document-fragment")
+    }
+}
+
+/// `tagName`: the qualified name, in upper case for HTML.
+pub fn tag_name(mut rt: js.Runtime, n: base.NodeId) -> js.Value {
+    let name = rt.host.doc.nodes[n.ix].name
+    let prefix = rt.host.doc.nodes[n.ix].prefix
+    let up = is_html_in_html(rt.host.doc, n)
+    if prefix == base.NO_ATOM { return if up { upper_value(mut rt, name) } else { name_value(mut rt, name) } }
+    let q = qualified(rt.host.doc, prefix, name)
+    rt.str(if up { upper_ascii(q) } else { q })
+}
+
+/// The address relative ones in document `doc` are resolved against.
+pub fn base_of(d: dom.Document, doc: base.NodeId) -> str {
+    if doc == dom.PAGE { return if d.base_url.is_empty() { d.url.clone() } else { d.base_url.clone() } }
+    let own = if d.more.get_view(doc.ix) is .Some(i) { i.url.clone() } else { "about:blank" }
+    let b = d.find(doc, base.atom.BASE)
+    if b.is_some() && d.attr(b, base.atom.HREF) is .Some(href) {
+        if url_resolve(own,href) is .Some(u) { return u.text.clone() }
+    }
+    own
+}
+
+pub fn Node_base_uri(d: dom.Document, this: base.NodeId) -> str { base_of(d, doc_of(d, this)) }
+pub fn Node_is_connected(d: dom.Document, this: base.NodeId) -> bool { d.is_connected(this) }
+pub fn Node_owner_document(mut rt: js.Runtime, this: base.NodeId) -> base.NodeId {
+    let d: view dom.Document = rt.host.doc
+    if d.nodes[this.ix].kind is .Document { return base.NO_NODE }
+    d.nodes[this.ix].owner
+}
+
+priv fn inert_document(mut rt: js.Runtime, owner: base.NodeId) -> base.NodeId {
+    // Nested templates use the same inert document.
+    if rt.host.doc.is_template_owner(owner) { return owner }
+    if rt.host.dom.inert.lookup(owner.ix) is .Some(doc) { return doc }
+    let html = rt.host.doc.is_html(owner)
+    let flags: u32 = if html { 0 } else { dom.F_XML }
+    let info = dom.DocInfo { template_owner: true, content_type: if html { "text/html" } else { "application/xml" } }
+    let doc = rt.host.doc.create_document(move info, flags)
+    rt.host.dom.inert.insert(owner.ix, doc)
+    doc
+}
+
+pub fn Node_get_root_node(d: dom.Document, this: base.NodeId, options: GetRootNodeOptions) -> base.NodeId {
+    let r = d.root_of(this)
+    while options.composed && d.nodes[r.ix].flags & dom.F_SHADOW_ROOT != 0 { r = d.root_of(d.nodes[r.ix].host) }
+    r
+}
+
+pub fn Node_parent_node(d: dom.Document, this: base.NodeId) -> base.NodeId { d.nodes[this.ix].parent }
+pub fn Node_parent_element(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let p = d.nodes[this.ix].parent
+    if p.is_some() && d.nodes[p.ix].kind is .Element { p } else { base.NO_NODE }
+}
+pub fn Node_has_child_nodes(d: dom.Document, this: base.NodeId) -> bool { d.nodes[this.ix].first.is_some() }
+pub fn Node_child_nodes(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    add_node_list(mut rt, NodeList { f: Found { kind: .Children, root: this } })
+}
+pub fn Node_first_child(d: dom.Document, this: base.NodeId) -> base.NodeId { d.nodes[this.ix].first }
+pub fn Node_last_child(d: dom.Document, this: base.NodeId) -> base.NodeId { d.nodes[this.ix].last }
+pub fn Node_previous_sibling(d: dom.Document, this: base.NodeId) -> base.NodeId { d.nodes[this.ix].prev }
+pub fn Node_next_sibling(d: dom.Document, this: base.NodeId) -> base.NodeId { d.nodes[this.ix].next }
+
+pub fn Node_node_value(d: dom.Document, this: base.NodeId) -> Option<str> {
+    match d.nodes[this.ix].kind {
+        .Attribute => .Some(attr_node_value(d, this))
+        .Text | .CData | .Comment | .ProcessingInstruction => .Some(d.nodes[this.ix].text.clone())
+        _ => .None
+    }
+}
+
+pub fn Node_set_node_value(mut rt: js.Runtime, this: base.NodeId, v: Option<str>) {
+    let s = v ?? ""
+    match rt.host.doc.nodes[this.ix].kind {
+        .Attribute => set_attr_node_value(mut rt, this, s)
+        .Text | .CData | .Comment | .ProcessingInstruction => set_data(mut rt, this, s)
+        _ => {}
+    }
+}
+
+pub fn Node_text_content(d: dom.Document, this: base.NodeId) -> Option<str> {
+    match d.nodes[this.ix].kind {
+        .Element | .Fragment => .Some(d.text_content(this))
+        .Document | .Doctype => .None
+        _ => Node_node_value(d, this)
+    }
+}
+
+pub fn Node_set_text_content(mut rt: js.Runtime, this: base.NodeId, v: Option<str>) {
+    let k = rt.host.doc.nodes[this.ix].kind
+    if k is .Element | .Fragment { return set_text_content(mut rt, this, v ?? "") }
+    Node_set_node_value(mut rt, this, v)
+}
+
+/// "String replace all".
+pub fn set_text_content(mut rt: js.Runtime, n: base.NodeId, s: str) {
+    let t = if s.is_empty() { base.NO_NODE } else { new_text(mut rt, s, doc_of(rt.host.doc, n)) }
+    replace_all(mut rt, n, t)
+}
+
+pub fn new_text(mut rt: js.Runtime, s: str, owner: base.NodeId) -> base.NodeId {
+    let t = rt.host.doc.create_text(s)
+    rt.host.doc.nodes[t.ix].owner = owner
+    t
+}
+
+pub fn Node_normalize(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
+    let at = rt.host.doc.next_in(this, this)
+    while at.is_some() {
+        if !(rt.host.doc.nodes[at.ix].kind is .Text) {
+            at = rt.host.doc.next_in(at, this)
+            continue
+        }
+        if rt.host.doc.nodes[at.ix].text.is_empty() {
+            let next = rt.host.doc.next_in(at, this)
+            remove_node(mut rt, at)
+            at = next
+            continue
+        }
+        let len = units(rt.host.doc.nodes[at.ix].text)
+        let c = rt.host.doc.nodes[at.ix].next
+        while c.is_some() && rt.host.doc.nodes[c.ix].kind is .Text {
+            let data = rt.host.doc.nodes[c.ix].text.clone()
+            if !data.is_empty() {
+                append_text(mut rt, at, data)
+                if rt.host.dom.live_ranges > 0 { ranges_merge(mut rt, c, at, len) }
+                len += units(data)
+            }
+            let next = rt.host.doc.nodes[c.ix].next
+            remove_node(mut rt, c)
+            c = next
+        }
+        at = rt.host.doc.next_in(at, this)
+    }
+}
+
+pub fn Node_clone_node(mut rt: js.Runtime, this: base.NodeId, subtree: bool) -> base.NodeId fails { js.Throw } {
+    if rt.host.doc.nodes[this.ix].flags & dom.F_SHADOW_ROOT != 0 { fail dom_error(mut rt, "NotSupportedError", "A shadow root can't be cloned") }
+    if subtree { copy_room(mut rt, this)? }
+    // What a template holds is copied for the template's own document: it comes alive where it's put.
+    let owner = if rt.host.doc.nodes[this.ix].kind is .Document { this } else { Node_owner_document(mut rt, this) }
+    let copy = clone_into(mut rt, this, subtree, owner)
+    images_made(mut rt, copy, owner)
+    copy
+}
+
+/// "Clone a node" for document `owner`.
+pub fn clone_into(mut rt: js.Runtime, n: base.NodeId, subtree: bool, owner: base.NodeId) -> base.NodeId {
+    let made = rt.host.doc.nodes.len()
+    let copy = clone_using(mut rt, n, subtree, owner, .None)
+    let _ = markup_made(mut rt.host, made)
+    copy
+}
+
+priv fn clone_using(mut rt: js.Runtime, n: base.NodeId, subtree: bool, owner: base.NodeId, fallback: Option<u32>) -> base.NodeId {
+    match rt.host.doc.nodes[n.ix].kind {
+        .Document => return clone_document(mut rt, n, subtree)
+        .Attribute => {
+            let v = attr_node_value(rt.host.doc, n)
+            let c = rt.host.doc.clone_one(n, owner)
+            rt.host.doc.nodes[c.ix].text = move v
+            return c
+        }
+        _ => {}
+    }
+    let c = if subtree { rt.host.doc.clone_tree(n, owner) } else { rt.host.doc.clone_one(n, owner) }
+    html_clone_values(mut rt.host, n, c, subtree)
+    if fallback.is_some() || rt.host.doc.nodes[n.ix].flags & dom.F_NULL_REGISTRY != 0 || !rt.host.doc.registries.is_empty() || rt.host.dom.custom.active() || rt.host.doc.is_names.len() > 0 || rt.host.doc.shadows > 0 { cloned_steps(mut rt, n, c, subtree, fallback) }
+    c
+}
+
+pub fn Node_is_equal_node(d: dom.Document, this: base.NodeId, other: base.NodeId) -> bool {
+    if other.is_none() { return false }
+    let a = this
+    let b = other
+    // Both trees are walked in step; they are equal when no step differs.
+    while a.is_some() {
+        if !same_node(d, a, b) { return false }
+        if d.nodes[a.ix].first.is_some() || d.nodes[b.ix].first.is_some() {
+            a = d.nodes[a.ix].first
+            b = d.nodes[b.ix].first
+            if a.is_none() || b.is_none() { return false }
+            continue
+        }
+        while a != this && d.nodes[a.ix].next.is_none() {
+            if d.nodes[b.ix].next.is_some() { return false }
+            a = d.nodes[a.ix].parent
+            b = d.nodes[b.ix].parent
+        }
+        if a == this { return true }
+        a = d.nodes[a.ix].next
+        b = d.nodes[b.ix].next
+        if b.is_none() { return false }
+    }
+    true
+}
+
+priv fn same_node(d: dom.Document, a: base.NodeId, b: base.NodeId) -> bool {
+    if a.is_none() || b.is_none() { return a == b }
+    let x: view dom.Node = d.nodes[a.ix]
+    let y: view dom.Node = d.nodes[b.ix]
+    if x.kind != y.kind || x.name != y.name { return false }
+    if x.kind is .Attribute { return x.ns == y.ns && x.uri == y.uri && attr_node_value(d, a) == attr_node_value(d, b) }
+    if x.kind is .Element {
+        if x.ns != y.ns || x.uri != y.uri || x.prefix != y.prefix || x.attrs.len() != y.attrs.len() { return false }
+        for i in 0..x.attrs.len() {
+            let found = false
+            for j in 0..y.attrs.len() {
+                if x.attrs[i].name == y.attrs[j].name && x.attrs[i].ns == y.attrs[j].ns && x.attrs[i].uri == y.attrs[j].uri && x.attrs[i].value == y.attrs[j].value { found = true }
+            }
+            if !found { return false }
+        }
+        return true
+    }
+    x.text == y.text
+}
+
+pub fn Node_is_same_node(this: base.NodeId, other: base.NodeId) -> bool { this == other }
+
+pub fn Node_compare_document_position(d: dom.Document, this: base.NodeId, other: base.NodeId) -> u16 {
+    if this == other { return 0 }
+    // Attributes count as first children of their element.
+    let a = other
+    let b = this
+    let attr_a = d.nodes[a.ix].kind is .Attribute
+    let attr_b = d.nodes[b.ix].kind is .Attribute
+    if attr_a { a = d.nodes[a.ix].host }
+    if attr_b { b = d.nodes[b.ix].host }
+    if attr_a && attr_b && a == b && a.is_some() {
+        for x in d.nodes[a.ix].attrs {
+            if x.name == d.nodes[other.ix].name && x.ns == d.nodes[other.ix].ns { return 0x20 | 2 }
+            if x.name == d.nodes[this.ix].name && x.ns == d.nodes[this.ix].ns { return 0x20 | 4 }
+        }
+    }
+    if a.is_none() || b.is_none() || d.root_of(a) != d.root_of(b) { return 1 | 0x20 | (if other.ix < this.ix { 2 } else { 4 }) }
+    if a == b { return if attr_b { 8 | 2 } else { 16 | 4 } }
+    if !attr_a && d.is_inclusive_ancestor(a, b) { return 8 | 2 }
+    if !attr_b && d.is_inclusive_ancestor(b, a) { return 16 | 4 }
+    if d.precedes(a, b) { 2 } else { 4 }
+}
+
+pub fn Node_contains(d: dom.Document, this: base.NodeId, other: base.NodeId) -> bool { other.is_some() && d.is_inclusive_ancestor(this, other) }
+
+// Namespaces
+
+/// The element whose declarations count for `n`.
+priv fn ns_element(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    match d.nodes[n.ix].kind {
+        .Element => n
+        .Document => {
+            let c = d.nodes[n.ix].first
+            while c.is_some() && !(d.nodes[c.ix].kind is .Element) { c = d.nodes[c.ix].next }
+            c
+        }
+        .Attribute => d.nodes[n.ix].host
+        .Doctype | .Fragment => base.NO_NODE
+        _ => Node_parent_element(d, n)
+    }
+}
+
+/// "Locate a namespace"; "" when there is none.
+pub fn locate_namespace(d: dom.Document, n: base.NodeId, prefix: str) -> str {
+    let at = ns_element(d, n)
+    if prefix == "xml" && at.is_some() { return "http://www.w3.org/XML/1998/namespace" }
+    if prefix == "xmlns" && at.is_some() { return "http://www.w3.org/2000/xmlns/" }
+    while at.is_some() {
+        let e: view dom.Node = d.nodes[at.ix]
+        if !(e.ns is .None) && d.atoms.text(e.prefix) == prefix { return base.own(d.ns_uri(e.ns, e.uri)) }
+        for a in e.attrs {
+            if !(a.ns is .XmlNs) { continue }
+            let local: view str = d.atoms.text(a.name)
+            let declares = if a.prefix == base.NO_ATOM { local == "xmlns" && prefix.is_empty() } else { local == prefix && !prefix.is_empty() }
+            if declares { return a.value.clone() }
+        }
+        at = Node_parent_element(d, at)
+    }
+    ""
+}
+
+pub fn Node_lookup_namespace_uri(d: dom.Document, this: base.NodeId, prefix: Option<str>) -> Option<str> {
+    let u = locate_namespace(d, this, prefix ?? "")
+    if u.is_empty() { .None } else { .Some(move u) }
+}
+
+pub fn Node_is_default_namespace(d: dom.Document, this: base.NodeId, ns: Option<str>) -> bool { locate_namespace(d, this, "") == (ns ?? "") }
+
+pub fn Node_lookup_prefix(d: dom.Document, this: base.NodeId, ns: Option<str>) -> Option<str> {
+    let want = ns ?? ""
+    if want.is_empty() { return .None }
+    let at = ns_element(d, this)
+    while at.is_some() {
+        let e: view dom.Node = d.nodes[at.ix]
+        if e.prefix != base.NO_ATOM && d.ns_uri(e.ns, e.uri) == want { return .Some(base.own(d.atoms.text(e.prefix))) }
+        for a in e.attrs {
+            if a.ns is .XmlNs && a.prefix != base.NO_ATOM && a.value == want { return .Some(base.own(d.atoms.text(a.name))) }
+        }
+        at = Node_parent_element(d, at)
+    }
+    .None
+}
+
+// Changing the tree
+
+pub fn Node_insert_before(mut rt: js.Runtime, this: base.NodeId, value: js.Value, child: base.NodeId) -> base.NodeId fails { js.Throw } {
+    may_take(mut rt,value,this,child,false)?
+    let node = taken_node(mut rt,value,CLS_NODE,CLS_NODE_END)?
+    pre_insert(mut rt, this, node, child)?
+    node
+}
+pub fn Node_append_child(mut rt: js.Runtime, this: base.NodeId, value: js.Value) -> base.NodeId fails { js.Throw } {
+    Node_insert_before(mut rt,this,value,base.NO_NODE)?
+}
+pub fn Node_replace_child(mut rt: js.Runtime, this: base.NodeId, value: js.Value, child: base.NodeId) -> base.NodeId fails { js.Throw } {
+    may_take(mut rt, value, this, child, true)?
+    let node = taken_node(mut rt, value, CLS_NODE, CLS_NODE_END)?
+    replace_node(mut rt, this, node, child)?
+    child
+}
+
+/// A node in another frame satisfies the Node argument type, but cannot
+/// already belong to this tree. Unlike insertion, never import or detach it.
+priv fn local_tree_node(mut rt: js.Runtime, value: js.Value) -> base.NodeId fails { js.Throw } {
+    if far_node(rt, value) is .Some(pair) && frame_access(rt.host, rt.host.at, pair.0) { return base.NO_NODE }
+    web.bind.to_node(mut rt, value, CLS_NODE, CLS_NODE_END)?
+}
+
+/// Run handlers on the old event path. A caller that will insert a node
+/// must also recheck the destination if a handler could have run.
+priv fn blur_before_removal(mut rt: js.Runtime, node: base.NodeId) -> bool fails { js.Throw } {
+    let parent = rt.host.doc.at(node).parent
+    if parent.is_none() { return false }
+    let focused = input_focused(rt.host)
+    if focused.is_none() || !host_including_ancestor(rt.host.doc, node, focused) { return false }
+    input_focus(mut rt, base.NO_NODE)
+    if rt.host.doc.at(node).parent != parent { fail dom_error(mut rt, "NotFoundError", "The node was moved during blur.") }
+    true
+}
+
+pub fn Node_remove_child(mut rt: js.Runtime, this: base.NodeId, value: js.Value) -> base.NodeId fails { js.Throw } {
+    let child = local_tree_node(mut rt, value)?
+    if child.is_none() || rt.host.doc.nodes[child.ix].parent != this { fail dom_error(mut rt, "NotFoundError", "The node to be removed is not a child of this node.") }
+    let _ = blur_before_removal(mut rt, child)?
+    remove_node(mut rt, child)
+    child
+}
+
+// ParentNode and ChildNode
+
+/// "Convert nodes into a node": text for strings, a fragment when there isn't exactly one.
+priv fn nodes_to_node(mut rt: js.Runtime, list: Vec<NodeOrText>, owner: base.NodeId) -> base.NodeId fails { js.Throw } {
+    if list.len() == 1 { return one_node(mut rt, list[0], owner) }
+    let f = rt.host.doc.create_fragment()
+    rt.host.doc.nodes[f.ix].owner = owner
+    for i in 0..list.len() {
+        let n = one_node(mut rt, list[i], owner)
+        pre_insert(mut rt, f, n, base.NO_NODE)?
+    }
+    f
+}
+
+priv fn one_node(mut rt: js.Runtime, x: NodeOrText, owner: base.NodeId) -> base.NodeId {
+    match x {
+        .Node(n) => n
+        .Text(s) => new_text(mut rt, s, owner)
+    }
+}
+
+/// Whether one of the arguments is `n`.
+priv fn given(list: Vec<NodeOrText>, n: base.NodeId) -> bool {
+    for i in 0..list.len() { if list[i] is .Node(x) { if x == n { return true } } }
+    false
+}
+
+pub fn ParentNode_children(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    add_html_collection(mut rt, HTMLCollection { f: Found { kind: .ElementChildren, root: this } })
+}
+
+priv fn element_from(d: dom.Document, n: base.NodeId, back: bool) -> base.NodeId {
+    let at = n
+    while at.is_some() && !(d.nodes[at.ix].kind is .Element) { at = if back { d.nodes[at.ix].prev } else { d.nodes[at.ix].next } }
+    at
+}
+
+pub fn ParentNode_first_element_child(d: dom.Document, this: base.NodeId) -> base.NodeId { element_from(d, d.nodes[this.ix].first, false) }
+pub fn ParentNode_last_element_child(d: dom.Document, this: base.NodeId) -> base.NodeId { element_from(d, d.nodes[this.ix].last, true) }
+pub fn ParentNode_child_element_count(d: dom.Document, this: base.NodeId) -> u32 {
+    let k: u32 = 0
+    let at = d.nodes[this.ix].first
+    while at.is_some() {
+        if d.nodes[at.ix].kind is .Element { k += 1 }
+        at = d.nodes[at.ix].next
+    }
+    k
+}
+pub fn NonDocumentTypeChildNode_previous_element_sibling(d: dom.Document, this: base.NodeId) -> base.NodeId { element_from(d, d.nodes[this.ix].prev, true) }
+pub fn NonDocumentTypeChildNode_next_element_sibling(d: dom.Document, this: base.NodeId) -> base.NodeId { element_from(d, d.nodes[this.ix].next, false) }
+
+pub fn ParentNode_append(mut rt: js.Runtime, this: base.NodeId, list: Vec<NodeOrText>) fails { js.Throw } {
+    let n = nodes_to_node(mut rt, list, doc_of(rt.host.doc, this))?
+    pre_insert(mut rt, this, n, base.NO_NODE)?
+}
+pub fn ParentNode_prepend(mut rt: js.Runtime, this: base.NodeId, list: Vec<NodeOrText>) fails { js.Throw } {
+    let n = nodes_to_node(mut rt, list, doc_of(rt.host.doc, this))?
+    pre_insert(mut rt, this, n, rt.host.doc.nodes[this.ix].first)?
+}
+pub fn ParentNode_replace_children(mut rt: js.Runtime, this: base.NodeId, list: Vec<NodeOrText>) fails { js.Throw } {
+    let n = nodes_to_node(mut rt, list, doc_of(rt.host.doc, this))?
+    check_place(mut rt, this, n, base.NO_NODE, false, true)?
+    let blurred = blur_replaced_children(mut rt, this)
+    // An incoming node's blur handler must see the old children already gone.
+    let gone = remove_children(mut rt, this)
+    prepare_insertion(mut rt, this, n, base.NO_NODE, blurred) catch {
+        js.Throw { v } => {
+            if !gone.is_empty() { record_children(mut rt, this, [], gone, base.NO_NODE, base.NO_NODE) }
+            fail js.Throw { v }
+        }
+    }
+    finish_replace_all(mut rt, this, n, gone)
+}
+
+pub fn ParentNode_move_before(mut rt: js.Runtime, this: base.NodeId, value: js.Value, before: js.Value) fails { js.Throw } {
+    // Convert both arguments before reporting any tree constraint.
+    let node = local_tree_node(mut rt, value)?
+    let child = if before.is_nullish() { base.NO_NODE } else { local_tree_node(mut rt, before)? }
+    if node.is_none() { fail cannot_insert(mut rt, "The node can't be moved here") }
+    let d: view dom.Document = rt.host.doc
+    let ok = d.is_connected(this) == d.is_connected(node) && Node_get_root_node(d, this, GetRootNodeOptions { composed: true }) == Node_get_root_node(d, node, GetRootNodeOptions { composed: true })
+    if !ok || !(d.nodes[node.ix].kind is .Element | .Text | .Comment | .CData | .ProcessingInstruction) { fail cannot_insert(mut rt, "The node can't be moved here") }
+    let foreign_child = child.is_none() && !before.is_nullish()
+    check_place(mut rt, this, node, child, false, false, foreign_child)?
+    move_node(mut rt, this, node, child)
+}
+
+pub fn ChildNode_remove(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
+    let parent = rt.host.doc.at(this).parent
+    if parent.is_none() { return }
+    let _ = blur_before_removal(mut rt, this)?
+    remove_node(mut rt, this)
+}
+
+pub fn ChildNode_before(mut rt: js.Runtime, this: base.NodeId, list: Vec<NodeOrText>) fails { js.Throw } {
+    let parent = rt.host.doc.nodes[this.ix].parent
+    if parent.is_none() { return }
+    let prev = rt.host.doc.nodes[this.ix].prev
+    while prev.is_some() && given(list, prev) { prev = rt.host.doc.nodes[prev.ix].prev }
+    let n = nodes_to_node(mut rt, list, doc_of(rt.host.doc, this))?
+    let at = if prev.is_none() { rt.host.doc.nodes[parent.ix].first } else { rt.host.doc.nodes[prev.ix].next }
+    pre_insert(mut rt, parent, n, at)?
+}
+pub fn ChildNode_after(mut rt: js.Runtime, this: base.NodeId, list: Vec<NodeOrText>) fails { js.Throw } {
+    let parent = rt.host.doc.nodes[this.ix].parent
+    if parent.is_none() { return }
+    let next = rt.host.doc.nodes[this.ix].next
+    while next.is_some() && given(list, next) { next = rt.host.doc.nodes[next.ix].next }
+    let n = nodes_to_node(mut rt, list, doc_of(rt.host.doc, this))?
+    pre_insert(mut rt, parent, n, next)?
+}
+pub fn ChildNode_replace_with(mut rt: js.Runtime, this: base.NodeId, list: Vec<NodeOrText>) fails { js.Throw } {
+    let parent = rt.host.doc.nodes[this.ix].parent
+    if parent.is_none() { return }
+    let next = rt.host.doc.nodes[this.ix].next
+    while next.is_some() && given(list, next) { next = rt.host.doc.nodes[next.ix].next }
+    let n = nodes_to_node(mut rt, list, doc_of(rt.host.doc, this))?
+    if rt.host.doc.nodes[this.ix].parent == parent { replace_node(mut rt, parent, n, this)? } else { pre_insert(mut rt, parent, n, next)? }
+}
+
+// Text
+
+pub fn CharacterData_data(d: dom.Document, this: base.NodeId) -> str { d.nodes[this.ix].text.clone() }
+pub fn CharacterData_set_data(mut rt: js.Runtime, this: base.NodeId, v: str) { set_data(mut rt, this, v) }
+pub fn CharacterData_length(d: dom.Document, this: base.NodeId) -> u32 { units(d.nodes[this.ix].text) }
+
+pub fn CharacterData_substring_data(mut rt: js.Runtime, this: base.NodeId, offset: u32, count: u32) -> str fails { js.Throw } {
+    let len = units(rt.host.doc.nodes[this.ix].text)
+    if offset > len { fail dom_error(mut rt, "IndexSizeError", "The offset $offset is larger than the length $len") }
+    units_slice(rt.host.doc.nodes[this.ix].text, offset, offset + std.num.min(count, len - offset))
+}
+pub fn CharacterData_append_data(mut rt: js.Runtime, this: base.NodeId, data: str) fails { js.Throw } {
+    append_text(mut rt, this, data)
+}
+pub fn CharacterData_insert_data(mut rt: js.Runtime, this: base.NodeId, offset: u32, data: str) fails { js.Throw } { replace_data(mut rt, this, offset, 0, data)? }
+pub fn CharacterData_delete_data(mut rt: js.Runtime, this: base.NodeId, offset: u32, count: u32) fails { js.Throw } { replace_data(mut rt, this, offset, count, "")? }
+pub fn CharacterData_replace_data(mut rt: js.Runtime, this: base.NodeId, offset: u32, count: u32, data: str) fails { js.Throw } { replace_data(mut rt, this, offset, count, data)? }
+
+pub fn Text_new(mut rt: js.Runtime, data: str) -> base.NodeId { new_text(mut rt, data, dom.PAGE) }
+pub fn Comment_new(mut rt: js.Runtime, data: str) -> base.NodeId { rt.host.doc.create_comment(data) }
+pub fn DocumentFragment_new(mut rt: js.Runtime) -> base.NodeId { rt.host.doc.create_fragment() }
+
+pub fn Text_split_text(mut rt: js.Runtime, this: base.NodeId, offset: u32) -> base.NodeId fails { js.Throw } { split_text(mut rt, this, offset)? }
+
+pub fn split_text(mut rt: js.Runtime, n: base.NodeId, offset: u32) -> base.NodeId fails { js.Throw } {
+    let len = units(rt.host.doc.nodes[n.ix].text)
+    if offset > len { fail dom_error(mut rt, "IndexSizeError", "The offset $offset is larger than the length $len") }
+    let rest = units_slice(rt.host.doc.nodes[n.ix].text, offset, len)
+    let owner = rt.host.doc.nodes[n.ix].owner
+    let made = if rt.host.doc.nodes[n.ix].kind is .CData { rt.host.doc.create_cdata(rest) } else { rt.host.doc.create_text(rest) }
+    rt.host.doc.nodes[made.ix].owner = owner
+    let parent = rt.host.doc.nodes[n.ix].parent
+    if parent.is_some() {
+        insert_node(mut rt, parent, made, rt.host.doc.nodes[n.ix].next)
+        if rt.host.dom.live_ranges > 0 { ranges_split(mut rt, n, made, offset) }
+    }
+    replace_data(mut rt, n, offset, len - offset, "")?
+    made
+}
+
+pub fn Text_whole_text(d: dom.Document, this: base.NodeId) -> str {
+    let at = this
+    while d.nodes[at.ix].prev.is_some() && d.nodes[d.nodes[at.ix].prev.ix].kind is .Text | .CData { at = d.nodes[at.ix].prev }
+    let out = ""
+    while at.is_some() && d.nodes[at.ix].kind is .Text | .CData {
+        out.push(d.nodes[at.ix].text)
+        at = d.nodes[at.ix].next
+    }
+    out
+}
+
+pub fn ProcessingInstruction_target(d: dom.Document, this: base.NodeId) -> str { base.own(d.atoms.text(d.nodes[this.ix].name)) }

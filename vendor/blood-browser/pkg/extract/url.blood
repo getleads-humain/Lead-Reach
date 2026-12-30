@@ -1,0 +1,362 @@
+/// Just enough of the URL standard to make the addresses in a page absolute. It doesn't validate:
+/// an address that can't be resolved comes out as written, with unsafe bytes percent-encoded.
+namespace extract
+
+/// A parsed base address. `ok` is false when there's nothing to resolve against.
+priv struct Base {
+    scheme: str = ""
+    /// `host`, `host:port`, `user@host`.
+    host: str = ""
+    /// Up to and with the last slash.
+    dir: str = "/"
+    /// The whole path.
+    path: str = "/"
+    query: str = ""
+    ok: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Href {
+    Empty
+    /// Only a fragment: a place in this document.
+    Fragment
+    Web
+    /// `mailto:`, `tel:` and other schemes.
+    Other
+    /// `javascript:`, `data:` and `blob:`: nothing a reader can follow.
+    Inert
+}
+
+priv fn special(s: [u8]) -> bool {
+    s == b"http" || s == b"https" || s == b"ws" || s == b"wss" || s == b"ftp" || s == b"file"
+}
+
+/// The length of the scheme `s` starts with, without the colon, or 0.
+priv fn scheme_len(s: [u8]) -> u64 {
+    if s.len() == 0 { return 0 }
+    let c = lower(s[0])
+    if c < 'a' || c > 'z' { return 0 }
+    for i in 1..s.len() {
+        let d = lower(s[i])
+        if d == ':' { return i }
+        if !((d >= 'a' && d <= 'z') || (d >= '0' && d <= '9') || d == '+' || d == '-' || d == '.') { return 0 }
+    }
+    0
+}
+
+priv fn parse_base(url: str) -> Base {
+    let b = Base {}
+    let out = std.bytes.Bytes.new()
+    let none = Base {}
+    let k = resolve(mut out, none, url)
+    if !(k is .Web) { return b }
+    let u: [u8] = out.view_of()
+    let sl = scheme_len(u)
+    if sl == 0 || sl + 3 > u.len() { return b }
+    let host = sl + 3
+    let path = find_any(u, host, b"/?#")
+    let q = find_any(u, path, b"?#")
+    let end = find_any(u, q, b"#")
+    b.scheme = text_of(u[0..sl])
+    b.host = text_of(u[host..path])
+    b.path = if q > path { text_of(u[path..q]) } else { base.own("/") }
+    b.query = text_of(u[q..end])
+    let p: [u8] = b.path
+    let cut: u64 = p.len()
+    while cut > 0 && p[cut - 1] != '/' { cut -= 1 }
+    b.dir = text_of(p[0..cut])
+    b.ok = true
+    b
+}
+
+/// The text of bytes known to be good, or its closest reading.
+priv fn text_of(b: [u8]) -> str { std.bytes.to_str(b) ?? std.text.from_utf8_lossy(b) }
+
+/// Where the first of `set` is at or after `from`, or the end.
+priv fn find_any(s: [u8], from: u64, set: [u8]) -> u64 {
+    for i in from..s.len() {
+        for c in set { if s[i] == c { return i } }
+    }
+    s.len()
+}
+
+priv const ENC_PATH: u8 = 1
+priv const ENC_QUERY: u8 = 2
+priv const ENC_FRAG: u8 = 3
+
+@inline
+priv fn unsafe_byte(c: u8, how: u8) -> bool {
+    if c <= ' ' || c >= 0x7F || c == '"' || c == '<' || c == '>' { return true }
+    match how {
+        ENC_PATH => c == '`' || c == '{' || c == '}' || c == '^' || c == '#' || c == '?'
+        ENC_QUERY => c == 0x27 || c == '#'
+        _ => c == '`'
+    }
+}
+
+/// Appends `s`, dropping tabs and line ends and percent-encoding what the part can't hold.
+priv fn encode(mut out: std.bytes.Bytes, s: [u8], how: u8) {
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if !unsafe_byte(c, how) { continue }
+        out.push_bytes(s[from..i])
+        from = i + 1
+        if c == '\t' || c == '\n' || c == '\r' { continue }
+        out.push_byte('%')
+        out.push_byte(HEX[c >> 4])
+        out.push_byte(HEX[c & 15])
+    }
+    out.push_bytes(s[from..])
+}
+
+priv const HEX: [u8; 16] = b"0123456789ABCDEF"
+
+/// `.` and `..`, also written with `%2e`: how many dots, or 0.
+priv fn dots(seg: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < seg.len() {
+        if seg[i] == '.' {
+            i += 1
+        } else if i + 2 < seg.len() && seg[i] == '%' && seg[i + 1] == '2' && lower(seg[i + 2]) == 'e' {
+            i += 3
+        } else {
+            return 0
+        }
+        n += 1
+        if n > 2 { return 0 }
+    }
+    n
+}
+
+/// Appends the path `s` to `out` from `root` on, where a slash or nothing has been written,
+/// taking out dot segments.
+priv fn push_path(mut out: std.bytes.Bytes, root: u64, s: [u8], back: bool) {
+    let i: u64 = 0
+    loop {
+        let j = i
+        while j < s.len() && s[j] != '/' && !(back && s[j] == '\\') { j += 1 }
+        let last = j >= s.len()
+        let d = dots(s[i..j])
+        if d == 2 {
+            // Drop the slash that ends the parent, then the parent.
+            let n = out.len()
+            if n > root + 1 {
+                n -= 1
+                while n > root + 1 && out.byte(n - 1) != '/' { n -= 1 }
+                out.truncate(n)
+            }
+        } else if d == 0 {
+            encode(mut out, s[i..j], ENC_PATH)
+            if !last { out.push_byte('/') }
+        }
+        if last { return }
+        i = j + 1
+    }
+}
+
+/// Appends `href` made absolute against `b`, and says what kind of address it is.
+priv fn resolve(mut out: std.bytes.Bytes, b: Base, href: str) -> Href {
+    let s: [u8] = href
+    let i: u64 = 0
+    let n = s.len()
+    while i < n && s[i] <= ' ' { i += 1 }
+    while n > i && s[n - 1] <= ' ' { n -= 1 }
+    if i == n {
+        push_doc(mut out, b)
+        return .Empty
+    }
+    // Remove internal ASCII tabs and newlines before recognizing a scheme:
+    // doing it only during path encoding could turn inert text into a link.
+    for j in i..n {
+        if s[j] == '\n' || s[j] == '\r' || s[j] == '\t' {
+            let clean = std.bytes.Bytes.with_capacity(n-i)
+            for c in s[i..n] { if c != '\n' && c != '\r' && c != '\t' { clean.push_byte(c) } }
+            return resolve(mut out, b, clean.into_str_lossy())
+        }
+        if s[j] == ':' || s[j] == '/' || s[j] == '?' || s[j] == '#' { break }
+    }
+    let sl = scheme_len(s[i..n])
+    let from = i
+    if sl > 0 {
+        let scheme: [u8; 8] = [0; 8]
+        for k in 0..sl { if k < 8 { scheme[k] = lower(s[i + k]) } }
+        let sch: [u8] = scheme
+        let name: [u8] = if sl <= 8 { sch[0..sl] } else { sch[0..0] }
+        if name == b"javascri" || name == b"data" || name == b"blob" || name == b"vbscript" || (sl == 10 && sch == b"javascri") {
+            out.push_bytes(s[i..n])
+            return .Inert
+        }
+        if name.len() > 0 && special(name) {
+            let at = i + sl + 1
+            let slashes: u64 = 0
+            while at < n && (s[at] == '/' || s[at] == '\\') {
+                at += 1
+                slashes += 1
+            }
+            if (slashes == 0 || (slashes == 1 && name != b"file")) && b.ok && b.scheme == text_of(name) {
+                // Keep the slash: https:/page starts at the root, https:page in the base directory.
+                return resolve_rel(mut out, b, s[i + sl + 1..n])
+            }
+            out.push_bytes(name)
+            out.push_str("://")
+            if name == b"file" { at = if slashes >= 3 { at - 1 } else { at } }
+            push_rest(mut out, s[at..n], name)
+            return .Web
+        }
+        for k in 0..sl { out.push_byte(lower(s[i + k])) }
+        encode(mut out, s[i + sl..n], ENC_FRAG)
+        return .Other
+    }
+    resolve_rel(mut out, b, s[from..n])
+}
+
+priv fn push_doc(mut out: std.bytes.Bytes, b: Base) {
+    if !b.ok { return }
+    out.push_str(b.scheme)
+    out.push_str("://")
+    out.push_str(b.host)
+    out.push_str(b.path)
+    out.push_str(b.query)
+}
+
+/// Host, path, query and fragment, after `scheme://`.
+priv fn push_rest(mut out: std.bytes.Bytes, s: [u8], scheme: [u8]) {
+    let h = find_any(s, 0, b"/\\?#")
+    let host = s[0..h]
+    let cut = host.len()
+    // Only a trailing run of digits after a colon is a port. Leave userinfo
+    // and the colons inside a bracketed IPv6 address alone.
+    let digits = host.len()
+    while digits > 0 && host[digits - 1] >= '0' && host[digits - 1] <= '9' { digits -= 1 }
+    let first = host.len()
+    if digits > 0 && digits < cut && host[digits - 1] == ':' {
+        first = digits
+        while first + 1 < cut && host[first] == '0' { first += 1 }
+        let port = host[first..cut]
+        if ((scheme == b"http" || scheme == b"ws") && port == b"80") ||
+            ((scheme == b"https" || scheme == b"wss") && port == b"443") { first = host.len() }
+        cut = digits - 1
+    }
+    // Only the host is case-insensitive, not a name and password before it.
+    let at: u64 = 0
+    for k in 0..cut { if host[k] == '@' { at = k + 1 } }
+    for k in 0..at {
+        let c = host[k]
+        if c > ' ' && c != '<' && c != '>' && c != '"' { out.push_byte(c) }
+    }
+    let end = if at < cut && host[at] == '[' { cut } else {
+        let colon = find_any(host, at, b":")
+        if colon < cut { colon } else { cut }
+    }
+    let name = text_of(host[at..end])
+    // Match the URL parser's canonical host spelling so equivalent Unicode
+    // and ACE references compare and deduplicate as one destination.
+    let ascii = try std.url.domain_to_ascii(name)
+    if ascii is .Ok(mapped) {
+        out.push_str(mapped)
+        for k in end..cut {
+            let c = host[k]
+            if c > ' ' && c != '<' && c != '>' && c != '"' { out.push_byte(c) }
+        }
+    } else {
+        for k in at..cut {
+            let c = host[k]
+            if c > ' ' && c != '<' && c != '>' && c != '"' { out.push_byte(lower(c)) }
+        }
+    }
+    if first < host.len() {
+        out.push_byte(':')
+        out.push_str(text_of(host[first..]))
+    }
+    let root = out.len()
+    out.push_byte('/')
+    let q = find_any(s, h, b"?#")
+    if q > h { push_path(mut out, root, s[h + 1..q], true) }
+    push_query(mut out, s[q..])
+}
+
+/// `?query#fragment`, either or both missing.
+priv fn push_query(mut out: std.bytes.Bytes, s: [u8]) {
+    let f = find_any(s, 0, b"#")
+    encode(mut out, s[0..f], ENC_QUERY)
+    if f < s.len() {
+        out.push_byte('#')
+        encode(mut out, s[f + 1..], ENC_FRAG)
+    }
+}
+
+priv fn resolve_rel(mut out: std.bytes.Bytes, b: Base, s: [u8]) -> Href {
+    if s.len() == 0 {
+        push_doc(mut out, b)
+        return .Empty
+    }
+    let slash = s[0] == '/' || s[0] == '\\'
+    if !b.ok {
+        if s[0] == '#' || s[0] == '?' {
+            push_query(mut out, s)
+        } else {
+            let q = find_any(s, 0, b"?#")
+            encode(mut out, s[0..q], ENC_PATH)
+            push_query(mut out, s[q..])
+        }
+        return if s[0] == '#' { .Fragment } else { .Web }
+    }
+    if s[0] == '#' {
+        push_doc(mut out, b)
+        push_query(mut out, s)
+        return .Fragment
+    }
+    out.push_str(b.scheme)
+    if slash && s.len() > 1 && (s[1] == '/' || s[1] == '\\') {
+        out.push_str("://")
+        push_rest(mut out, s[2..], b.scheme)
+        return .Web
+    }
+    out.push_str("://")
+    out.push_str(b.host)
+    let root = out.len()
+    if s[0] == '?' {
+        out.push_str(b.path)
+        push_query(mut out, s)
+        return .Web
+    }
+    let q = find_any(s, 0, b"?#")
+    if slash {
+        out.push_byte('/')
+        push_path(mut out, root, s[1..q], true)
+    } else {
+        out.push_str(b.dir)
+        push_path(mut out, root, s[0..q], true)
+    }
+    push_query(mut out, s[q..])
+    .Web
+}
+
+/// The address relative links in `doc` resolve against.
+priv fn base_of(doc: dom.Document, given: str) -> Base {
+    if !given.is_empty() { return parse_base(given) }
+    if !doc.base_url.is_empty() { return parse_base(doc.base_url) }
+    let own = parse_base(doc.url)
+    let el = doc.find(doc.root, base.atom.HEAD)
+    if el.is_none() { return own }
+    let b = doc.find(el, base.atom.BASE)
+    if b.is_none() || !doc.has_attr(b, base.atom.HREF) { return own }
+    let out = std.bytes.Bytes.new()
+    if resolve(mut out, own, attr_or(doc, b, base.atom.HREF)) is .Web { return parse_base(text_of(out.view_of())) }
+    own
+}
+
+/// `href` as an absolute address, or as written when it has no base.
+pub fn absolute(href: str, base_url: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = resolve(mut out, parse_base(base_url), href)
+    text_of(out.view_of())
+}
+
+priv fn url_value(b: Base, href: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if resolve(mut out, b, href) is .Inert | .Empty { return "" }
+    out.into_str_lossy()
+}

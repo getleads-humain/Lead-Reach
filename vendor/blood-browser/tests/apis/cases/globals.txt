@@ -1,0 +1,99 @@
+[webkitURL === URL, WebKitCSSMatrix === DOMMatrix, WebKitMutationObserver === MutationObserver, typeof webkitRequestAnimationFrame, typeof webkitCancelAnimationFrame]
+String(trustedTypes)
+trustedTypes.createPolicy('a', {createHTML: s => s + '!'}).createHTML('x')
+String(trustedTypes.createPolicy('b', {createHTML: s => s + '!'}).createHTML('x'))
+trustedTypes.createPolicy('c', {}).createHTML('x')
+trustedTypes.createPolicy('c2').createScript('x')
+trustedTypes.createPolicy('c3', {createScriptURL: () => null}).createScriptURL('x')
+(() => { const p = trustedTypes.createPolicy('d', {createHTML: (s, a) => s + a, createScript: s => s, createScriptURL: s => s}); return [p.name, p, p.createHTML('x', 5) + '', p.createScript('y').toJSON(), p.createScriptURL('/z').toString(), trustedTypes.isHTML(p.createHTML('')), trustedTypes.isHTML('x'), trustedTypes.isScript(p.createScript('')), trustedTypes.isScriptURL(p.createScriptURL(''))] })()
+(() => { const p = trustedTypes.createPolicy('e', {createHTML: s => '<b>' + s + '</b>'}); const d = document.createElement('div'); d.innerHTML = p.createHTML('x'); return d.outerHTML })()
+[trustedTypes.emptyHTML + '', trustedTypes.emptyScript + '', trustedTypes.defaultPolicy]
+trustedTypes.getAttributeType('script', 'src')
+trustedTypes.getAttributeType('div', 'onclick')
+trustedTypes.getAttributeType('div', 'title')
+trustedTypes.getAttributeType('iframe', 'srcdoc')
+trustedTypes.getPropertyType('div', 'innerHTML')
+trustedTypes.getPropertyType('script', 'text')
+trustedTypes.getPropertyType('script', 'src')
+trustedTypes.getPropertyType('p', 'title')
+new TrustedHTML()
+new TrustedTypePolicy()
+trustedTypes.createPolicy()
+trustedTypes.createPolicy('f', 5)
+[typeof TrustedHTML, typeof TrustedScript, typeof TrustedScriptURL, typeof TrustedTypePolicy, typeof TrustedTypePolicyFactory]
+(document.cookie = 'gg=1; path=/', cookieStore + '')
+await cookieStore.get('gg')
+await cookieStore.get({name: 'gg'})
+await cookieStore.get('zz')
+await cookieStore.get()
+await cookieStore.get({})
+(await cookieStore.getAll('gg')).map(c => [c.name, c.value])
+(await cookieStore.getAll()).some(c => c.name === 'gg')
+[await cookieStore.set('hh', '5'), document.cookie.includes('hh=5')]
+[await cookieStore.set({name: 'ii', value: '6', expires: Date.now() + 1e6, path: '/', sameSite: 'lax'}), document.cookie.includes('ii=6')]
+await cookieStore.set({name: 'x', value: 'y', domain: '.a.test'})
+await cookieStore.set('', '')
+await cookieStore.set('a=b', 'x')
+await cookieStore.set('a', 'x;y')
+await cookieStore.set({name: '__Host-a', value: 'x', domain: 'localhost'})
+await cookieStore.set({name: 'jj', value: 'x', path: 'zz'})
+[await cookieStore.delete('hh'), document.cookie.includes('hh=')]
+[await cookieStore.delete({name: 'ii'}), document.cookie.includes('ii=')]
+await new Promise(r => { cookieStore.onchange = e => { cookieStore.onchange = null; r([e.type, e.constructor.name, e.changed.map(c => [c.name, c.value]), e.deleted.length]) }; cookieStore.set('kk', '1') })
+await new Promise(r => { cookieStore.addEventListener('change', e => r([e.changed.length, e.deleted.map(c => [c.name, c.value])]), {once: true}); cookieStore.delete('kk') })
+(() => { const e = new CookieChangeEvent('change', {changed: [{name: 'a', value: 'b'}]}); return [e.changed, e.deleted, Object.isFrozen(e.changed)] })()
+[String(navigation), navigation.canGoBack, navigation.canGoForward, navigation.transition]
+[navigation.currentEntry + '', navigation.currentEntry === navigation.currentEntry, navigation.currentEntry.index >= 0, navigation.currentEntry.key.length, navigation.currentEntry.id.length, navigation.currentEntry.sameDocument, navigation.currentEntry.url === location.href, navigation.currentEntry.getState()]
+[navigation.entries().length > 0, navigation.entries()[navigation.currentEntry.index] === navigation.currentEntry]
+(navigation.updateCurrentEntry({state: {a: 1}}), navigation.currentEntry.getState())
+navigation.currentEntry.getState() === navigation.currentEntry.getState()
+navigation.updateCurrentEntry({})
+navigation.updateCurrentEntry()
+await (async () => { const L = []; const h = e => { L.push([e.navigationType, e.canIntercept, e.hashChange, e.userInitiated, new URL(e.destination.url).hash, e.destination.sameDocument, e.destination.getState(), e.info, e.downloadRequest, e.formData, e.signal.aborted, e.cancelable]) }; navigation.addEventListener('navigate', h); location.hash = 'one'; await 0; navigation.removeEventListener('navigate', h); L.push(location.hash); return L })()
+await (async () => { const L = []; const h = e => L.push([e.navigationType, e.destination.url.replace(location.origin, ''), e.destination.getState(), e.hashChange]); navigation.addEventListener('navigate', h); history.pushState({x: 1}, '', '/pushed'); history.replaceState({x: 2}, '', '/replaced'); navigation.removeEventListener('navigate', h); return L })()
+await (async () => { const L = []; const h = e => { L.push('navigate'); e.intercept({handler: async () => { L.push('handler ' + location.pathname + ' ' + (navigation.transition?.navigationType)); }}) }; navigation.addEventListener('navigate', h); const s = e => L.push(e.type); navigation.addEventListener('navigatesuccess', s); navigation.addEventListener('currententrychange', s); const r = navigation.navigate('/spa', {state: 5, info: 7}); L.push(Object.keys(r).join()); const c = await r.committed; L.push(c === navigation.currentEntry, c.url.endsWith('/spa'), c.getState()); const f = await r.finished; L.push(f === c); navigation.removeEventListener('navigate', h); navigation.removeEventListener('navigatesuccess', s); navigation.removeEventListener('currententrychange', s); return L })()
+await (async () => { const L = []; const h = e => { e.intercept({handler: async () => { throw new RangeError('no') }}) }; navigation.addEventListener('navigate', h); navigation.onnavigateerror = e => L.push(e.type, e.message, String(e.error)); const r = navigation.navigate('/spa2'); await r.committed; await r.finished.catch(e => L.push(String(e))); navigation.removeEventListener('navigate', h); navigation.onnavigateerror = null; L.push(location.pathname); return L })()
+await (async () => { const h = e => e.preventDefault(); navigation.addEventListener('navigate', h); const r = navigation.navigate('/never'); const L = [await r.committed.catch(String), await r.finished.catch(String), location.pathname]; navigation.removeEventListener('navigate', h); return L })()
+await navigation.navigate('http://[').committed
+await navigation.back().committed.then(e => location.pathname, String)
+await navigation.traverseTo('nokey').finished
+navigation.navigate('#x', {history: 'zz'})
+[typeof NavigationHistoryEntry, typeof NavigateEvent, typeof NavigationDestination, typeof NavigationTransition, typeof NavigationCurrentEntryChangeEvent]
+new NavigateEvent('navigate')
+await (async () => { const L = []; navigation.oncurrententrychange = e => L.push([e.constructor.name, e.navigationType, e.from.url.replace(location.origin, '')]); history.pushState(1, '', '/ce'); navigation.oncurrententrychange = null; return L })()
+(() => { const r = document.createRange(); const h = new Highlight(r); return [h.size, h.has(r), h.priority, h.type, [...h][0] === r, String(h)] })()
+(() => { const h = new Highlight(); h.priority = 5; h.type = 'zz'; h.type = 'spelling-error'; CSS.highlights.set('a', h); const r = [CSS.highlights.size, CSS.highlights.get('a') === h, CSS.highlights.has('b'), [...CSS.highlights.keys()], h.priority, h.type, CSS.highlights.delete('a'), CSS.highlights.size]; CSS.highlights.clear(); return r })()
+String(CSS.highlights)
+new Highlight(5)
+CSS.highlights.set('a', 5)
+[typeof PerformanceEventTiming, typeof LargestContentfulPaint, typeof LayoutShift, typeof LayoutShiftAttribution, typeof PerformanceLongTaskTiming, typeof TaskAttributionTiming, typeof VisibilityStateEntry, typeof PerformancePaintTiming, typeof EventCounts, typeof PerformanceLongAnimationFrameTiming]
+new LargestContentfulPaint()
+performance.getEntriesByType('visibility-state').map(e => [e.name, e.entryType, e.startTime, e.duration])
+[performance.eventCounts.get('click'), performance.eventCounts.has('zz'), performance.eventCounts.get('zz'), [...performance.eventCounts.keys()].length]
+PerformanceObserver.supportedEntryTypes
+new ReportingObserver(() => {})
+(() => { const r = new ReportingObserver(() => {}, {types: ['deprecation'], buffered: true}); return [r.observe(), r.takeRecords(), r.disconnect()] })()
+new ReportingObserver()
+(() => { const e = new SecurityPolicyViolationEvent('securitypolicyviolation', {documentURI: 'a', violatedDirective: 'b', statusCode: 5}); return [e.documentURI, e.violatedDirective, e.effectiveDirective, e.statusCode, e.lineNumber, e.disposition, e.bubbles] })()
+(() => { const w = new CloseWatcher(); const L = []; w.onclose = () => L.push('close'); w.oncancel = () => L.push('cancel'); w.requestClose(); w.close(); w.destroy(); return L })()
+(() => { const w = new CloseWatcher(); const L = []; w.onclose = () => L.push('close'); w.destroy(); w.close(); return L })()
+[String(scheduler), typeof Scheduler, typeof TaskController, typeof TaskSignal, typeof TaskPriorityChangeEvent]
+(() => { const c = new TaskController({priority: 'background'}); const L = [c.signal.priority, c.signal instanceof AbortSignal, String(c.signal)]; c.signal.onprioritychange = e => L.push(e.type, e.previousPriority); c.setPriority('user-blocking'); L.push(c.signal.priority); c.abort(); L.push(c.signal.aborted); return L })()
+await (async () => { const L = []; await Promise.all([scheduler.postTask(() => L.push('bg'), {priority: 'background'}), scheduler.postTask(() => L.push('uv')), scheduler.postTask(() => L.push('ub'), {priority: 'user-blocking'})]); return L })()
+await scheduler.postTask(() => 1, {signal: AbortSignal.abort()})
+await (async () => { const c = new TaskController(); const p = scheduler.postTask(() => 1, {signal: c.signal}); c.abort(); return p })()
+await scheduler.postTask(5)
+await scheduler.postTask(() => 1, {priority: 'zz'})
+await scheduler.postTask(() => 1, {delay: -1})
+await scheduler.postTask(() => { throw new RangeError('t') })
+await scheduler.yield()
+TaskSignal.any([AbortSignal.abort()], {priority: 'background'}).priority
+new TaskController({priority: 'zz'})
+[typeof PushManager, typeof PushSubscription, typeof Observable, typeof PerformanceSoftNavigation, typeof Profiler]
+[typeof HTMLAllCollection, typeof PluginArray, typeof MimeTypeArray, typeof Plugin, typeof MimeType, typeof DOMError, typeof External, typeof ViewTransition]
+[typeof ScrollTimeline, typeof ViewTimeline, typeof XSLTProcessor, typeof SVGTransformList, typeof SVGAnimatedString]
+[typeof OfflineAudioContext, typeof AudioContext, typeof WebGLRenderingContext, typeof MediaSource, typeof VTTCue]
+window.TEMPORARY
+[typeof ondeviceorientation, typeof ondevicemotion, typeof onbeforeinstallprompt, typeof onappinstalled]
+new WebKitMutationObserver(() => {}) instanceof MutationObserver
+[window.originAgentCluster, window.crossOriginIsolated, window.credentialless]

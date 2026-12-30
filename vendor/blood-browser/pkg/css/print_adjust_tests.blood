@@ -1,0 +1,17 @@
+namespace css
+
+test "print-color-adjust inherits, including its prefixed alias" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let element = d.create_element("section")
+    d.append(root,element)
+    let child = d.create_element("div")
+    d.append(element,child)
+    d.set_attr(root,base.atom.STYLE,"-webkit-print-color-adjust:exact")
+    d.set_attr(child,base.atom.STYLE,"print-color-adjust:economy")
+    let e = Engine.new(Media { print:true })
+    let st = e.style_all(mut d)
+    assert st.texts[st.pool[st.of_node[element.ix]].text].print_exact
+    assert !st.texts[st.pool[st.of_node[child.ix]].text].print_exact
+}

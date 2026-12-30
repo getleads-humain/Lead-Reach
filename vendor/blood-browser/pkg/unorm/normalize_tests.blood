@@ -1,0 +1,36 @@
+namespace unorm
+
+test "normal forms, canonical blocking and Hangul" {
+    assert nfc("a\u{0301}각") == "á각"
+    assert nfd("각") == "각"
+    assert nfkd("ﬁ¾") == "fi3⁄4"
+    assert nfkc("Ａﬂ") == "Afl"
+    assert nfc("a\u{0305}\u{0301}") == "a\u{0305}\u{0301}"
+}
+
+test "stable ordering for long nonstarter runs" {
+    let s = ""
+    let want = ""
+    for _ in 0..1000 {
+        s.push("\u{0302}\u{0327}")
+        want.push("\u{0327}")
+    }
+    for _ in 0..1000 { want.push("\u{0302}") }
+    assert nfd(s) == want
+}
+
+test "case mapping uses context in the original text" {
+    assert lower("ΟΣ ΟΣ́Α Σ") == "ος οσ́α σ"
+    assert upper("Straße ﬂ") == "STRASSE FL"
+    assert title("ß", "") == "Ss"
+    assert lower("İ") == "i\u{0307}"
+    assert lower_locale("II\u{0327}\u{0307}İ", "tr-TR") == "ıi\u{0327}i"
+    assert upper_locale("i", "AZ") == "İ"
+    assert lower_locale("ÌJ́", "lt") == "i\u{0307}\u{0300}j\u{0307}\u{0301}"
+    assert upper_locale("i\u{0307}\u{0301}", "lt") == "I\u{0301}"
+    for (from, to) in [("άνθρωπος", "ΑΝΘΡΩΠΟΣ"), ("μάιος", "ΜΑΪΟΣ"), ("ή αυτό ή", "Ή ΑΥΤΟ Ή"), ("ήμουν", "ΗΜΟΥΝ"), ("ΐ ΰ ϊ ϋ ά έ ί ό ύ ώ", "Ϊ Ϋ Ϊ Ϋ Α Ε Ι Ο Υ Ω")
+        ("ρωμαίικα", "ΡΩΜΑΙΪΚΑ"), ("ἄνθρωπος ᾳ ᾠδή", "ΑΝΘΡΩΠΟΣ ΑΙ ΩΙΔΗ"), ("άυλος", "ΑΫΛΟΣ"), ("«ή»", "«Ή»"), ("café ß", "CAFÉ SS")] {
+        assert upper_locale(from, "el-GR") == to
+    }
+    assert case_fold("Σςß") == "σσss" && case_fold_turkic("Iİ") == "ıi"
+}

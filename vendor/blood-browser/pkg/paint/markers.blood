@@ -1,0 +1,130 @@
+namespace paint
+
+/// Prefer the laid-out marker. When it has no text, the list supplies the number.
+priv fn ordinal(d: dom.Document, n: base.NodeId) -> i64 {
+    if n.ix >= d.nodes.len() { return 1 }
+    let parent = d.nodes[n.ix].parent
+    if parent.is_none() { return 1 }
+    let rev = d.has_attr(parent,base.atom.REVERSED)
+    let step: i64 = if rev { -1 } else { 1 }
+    let value: i64 = 1
+    if rev {
+        value = 0
+        let child = d.nodes[parent.ix].first
+        while child.is_some() {
+            if d.is_element(child,base.atom.LI) { value += 1 }
+            child = d.nodes[child.ix].next
+        }
+    }
+    value = std.num.parse_i64(attr(d,parent,"start")) ?? value
+    let at = d.nodes[parent.ix].first
+    while at.is_some() {
+        if d.is_element(at,base.atom.LI) {
+            value = std.num.parse_i64(attr(d,at,"value")) ?? value
+            if at == n { break }
+            value = value.checked_add(step) ?? value
+        }
+        at = d.nodes[at.ix].next
+    }
+    value
+}
+
+priv fn marker_label(st: css.Styles, kind: css.ListStyleType, value: i64) -> str {
+    if kind is .Str(ix) && ix < st.strings.len() { return base.own(st.strings[ix]) }
+    if kind is .DecimalLeadingZero && value > -10 && value < 10 {
+        return if value < 0 { "-0${-value}." } else { "0$value." }
+    }
+    if value > 0 && value <= 3999 && kind is .UpperRoman | .LowerRoman {
+        let vals: [i64;13] = [1000,900,500,400,100,90,50,40,10,9,5,4,1]
+        let upper = kind is .UpperRoman
+        let a = ["M","CM","D","CD","C","XC","L","XL","X","IX","V","IV","I"]
+        let b = ["m","cm","d","cd","c","xc","l","xl","x","ix","v","iv","i"]
+        let out: str = ""
+        let v = value
+        for i in 0u64..13 {
+            while v >= vals[i] { v -= vals[i]; if upper { out.push(a[i]) } else { out.push(b[i]) } }
+        }
+        out.push(".")
+        return out
+    }
+    if value > 0 && kind is .UpperAlpha | .LowerAlpha | .LowerGreek {
+        let abc = if kind is .UpperAlpha { "ABCDEFGHIJKLMNOPQRSTUVWXYZ" } else if kind is .LowerGreek { "αβγδεζηθικλμνξοπρστυφχψω" } else { "abcdefghijklmnopqrstuvwxyz" }
+        let bytes: u64 = if kind is .LowerGreek { 2 } else { 1 }
+        let base_num = (abc.len()/bytes).to_i64()
+        let out = "."
+        let v = value
+        while v > 0 {
+            v -= 1
+            let i = (v%base_num).to_u64()*bytes
+            out = "${abc[i..i+bytes]}$out"
+            v = v/base_num
+        }
+        return out
+    }
+    "$value."
+}
+
+priv fn paint_marker(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
+    let bx: view layout.LBox = v.tree.boxes[b]
+    if bx.lines_from != bx.lines_to && !marker_symbol(v,b) { return }
+    let ts = text_style(v,b)
+    if !visible(ts) || !(ts.size > 0.0) { return }
+    let r = border_box(v,b)
+    let em = ts.size
+    let y = r.y + (if bx.baseline > 0.0 { bx.baseline } else { em*0.9 })
+    let right = if r.w > 0.0 { r.right() } else { r.x+em }
+    let color = ts.color
+    let n = bx.node
+    if n.is_none() && bx.parent != NONE { n = v.tree.boxes[bx.parent].node }
+    if ts.list_image is .Url(url) && v.images.find(url) is .Some(ix) && ix < v.images.items.len() {
+        let size = v.images.items[ix].natural()
+        if size.w > 0.0 && size.h > 0.0 {
+            paint_picture(mut p,mut db,v.images,ix,rect(right-size.w-4.0,y-size.h,size.w,size.h),rect(0.0,0.0,1.0,1.0),.Smooth,1.0)
+            return
+        }
+    }
+    let kind = ts.list_type
+    if n.ix < v.doc.nodes.len() && v.doc.is_element(n,base.atom.SUMMARY) && kind is .DisclosureClosed | .DisclosureOpen {
+        let parent = v.doc.nodes[n.ix].parent
+        if parent.is_some() && v.doc.has_attr(parent,base.atom.OPEN) { kind = .DisclosureOpen }
+    }
+    // The marker advance includes the gap to the text. Place the ink at
+    // the leading edge, not in the middle of that gap.
+    let disclosure = kind is .DisclosureOpen | .DisclosureClosed
+    let rad = max2(std.f32.floor(em/3.0),2.0)/2.0
+    let inset = if disclosure { em*0.33 } else { rad }
+    let cx = if ts.direction is .Rtl { right-inset } else { r.x+inset }
+    let cy = if disclosure { y-em*0.4 } else { std.f32.round((y-em*0.43)*v.scale)/v.scale+rad }
+    let q = raster.Path.new()
+    match kind {
+        .None => return
+        .Disc | .Circle => add_ellipse(mut q,cx,cy,rad,rad)
+        .Square => q.rect(snap(rect(cx-rad,cy-rad,rad*2.0,rad*2.0),v.scale))
+        .DisclosureOpen | .DisclosureClosed => {
+            let k = em*0.33
+            if kind is .DisclosureOpen {
+                q.move_to(cx-k,cy-k*0.65); q.line_to(cx+k,cy-k*0.65); q.line_to(cx,cy+k)
+            } else {
+                let dx = if ts.direction is .Rtl { -k } else { k }
+                q.move_to(cx-dx*0.65,cy-k); q.line_to(cx-dx*0.65,cy+k); q.line_to(cx+dx,cy)
+            }
+            q.close()
+        }
+        _ => {
+            let label = if bx.text_to > bx.text_from && bx.text_to <= v.tree.text.len() {
+                std.text.from_utf8_slice(v.tree.text.view_of()[bx.text_from..bx.text_to]) ?? ""
+            } else { marker_label(v.css,kind,ordinal(v.doc,n)) }
+            let run = shape_line(mut db,ts,label)
+            draw_label(mut p,mut db,run,label,right-run.width-em*0.25,y,color)
+            return
+        }
+    }
+    if kind is .Circle { p.c.stroke(q,raster.Stroke { width: 1.0 },.Solid(color),.SrcOver) }
+    else { p.c.fill(q,.NonZero,.Solid(color),.SrcOver) }
+}
+
+priv fn marker_symbol(v: View,b: u32) -> bool {
+    let ts = text_style(v,b)
+    if v.css.pseudos.contains((v.tree.boxes[b].node.ix,css.Pseudo.Marker)) && !style(v,b).content.is_empty() { return false }
+    ts.list_type is .Circle | .Square | .Disc | .DisclosureClosed | .DisclosureOpen || !(ts.list_image is .None)
+}

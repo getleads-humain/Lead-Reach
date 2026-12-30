@@ -1,0 +1,60 @@
+namespace fonts
+
+priv fn stat(size: u64) -> Map<str, (u64, i64)> {
+    let m: Map<str, (u64, i64)> = Map.new()
+    m.insert("/fix.ttf", (size, 7))
+    m
+}
+
+test "a saved index answers like the files it came from, until they change" {
+    let db = FontDb.new()
+    db.index_file("/fix.ttf", 100, 7, fix(FIX_SIMPLE))
+    let saved = db.save_index()
+    let back = FontDb.new()
+    assert back.load_index(saved, stat(100)) == 1
+    let f = back.select(Query { families: ["fix sans"] }, 'A')
+    assert back.info(f).families[0] == "Fix Sans" && back.metrics(f, 10.0).ascent == 9.0
+    assert back.missing() == ["/fix.ttf"] && back.save_index() == saved
+    let other = FontDb.new()
+    assert other.load_index(saved, stat(101)) == 0 && !other.has_file("/fix.ttf")
+}
+
+test "bytes that are no index are ignored" {
+    let db = FontDb.new()
+    db.index_file("/fix.ttf", 100, 7, fix(FIX_SIMPLE))
+    let saved = db.save_index()
+    for n in 0..saved.len() {
+        let back = FontDb.new()
+        assert back.load_index(saved.view_of()[0..n], stat(100)) == 0
+    }
+}
+
+test "the fixed-width coverage trailer rejects oversized counts and trailing data" {
+    let db = FontDb.new()
+    db.index_file("/fix.ttf", 100, 7, fix(FIX_SIMPLE))
+    let saved = db.save_index()
+    let back = FontDb.new()
+    let extra = saved.clone()
+    extra.push(0)
+    assert back.load_index(extra, stat(100)) == 0 && !back.has_file("/fix.ttf")
+    let at = saved.len() - 4 - 4 * db.entries[0].info.coverage.len()
+    for i in 0u64..4 { saved[at + i] = 255 }
+    assert back.load_index(saved, stat(100)) == 0 && !back.has_file("/fix.ttf")
+}
+
+test "the previous index upgrades without fetching unchanged font files" {
+    let a = FontDb.new()
+    a.index_file("/fix.ttf",100,7,fix(FIX_SIMPLE))
+    let face = SavedFace { info: a.entries[0].info.clone(), at:a.entries[0].base }
+    let old: Vec<SavedFile> = [SavedFile { path:"/fix.ttf", size:100, mtime:7, faces:[move face] }]
+    let legacy: buf<u8> = std.buf.new()
+    for b in SAVED_MAGIC { legacy.push(b) }
+    legacy.push(1)
+    bind.Pack.pack(old,mut legacy)
+    let bytes = Vec { items:move legacy }
+    let db = FontDb.new()
+    assert old_index(bytes) && db.load_index(bytes,stat(100)) == 1
+    assert !old_index(db.save_index()) && db.save_index() == a.save_index()
+    let stale = FontDb.new()
+    assert stale.load_index(bytes,stat(101)) == 0
+}

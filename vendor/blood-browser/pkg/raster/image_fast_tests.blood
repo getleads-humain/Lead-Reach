@@ -1,0 +1,56 @@
+namespace raster
+
+priv fn image_row_ref(s: Shader, t: Texture, b: Bitmap, x: i32, y: i32, n: u64, mut out: [u8]) {
+    let px = x.to_f32() + 0.5
+    let py = y.to_f32() + 0.5
+    let u0 = s.inv.a * px + s.inv.c * py + s.inv.e
+    let v0 = s.inv.b * px + s.inv.d * py + s.inv.f
+    let half = if t.q is .Nearest { 0.0 } else { 0.5 }
+    for i in 0..n {
+        let k = i.to_f32()
+        let u = wrap_into(u0 + k * s.inv.a, t.x0, t.step_x) - half
+        let v = wrap_into(v0 + k * s.inv.b, t.y0, t.step_y) - half
+        std.bytes.store_u32_le_slice(mut out, i * 4, bilinear(b, t, u, v))
+    }
+}
+
+priv fn fill_img_noise(mut b: Bitmap, seed: u32) {
+    let x = seed
+    for i in 0..b.px.len() {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223)
+        b.px[i] = (x >> 24).to_u8()
+    }
+}
+
+test "fast axis-aligned bilinear row matches reference byte for byte" {
+    let dims = [(1u32, 1u32), (2, 3), (7, 5), (13, 9), (64, 37)]
+    let scales = [0.25f32, 0.5, 0.63, 1.0, 1.37, 2.0, 4.0]
+    let seed: u32 = 0x13572468
+    for dim in dims {
+        let b = Bitmap.new(dim.0, dim.1)
+        seed = seed.wrapping_add(31)
+        fill_img_noise(mut b, seed)
+        for q in [Sampling.Smooth, Sampling.Linear] {
+            for clamp in [true, false] {
+                let x0: i32 = if dim.0 > 4 { 1 } else { 0 }
+                let y0: i32 = if dim.1 > 4 { 1 } else { 0 }
+                let x1 = if dim.0 > 4 { dim.0.to_i32() - 1 } else { dim.0.to_i32() }
+                let y1 = if dim.1 > 4 { dim.1.to_i32() - 1 } else { dim.1.to_i32() }
+                let t = Texture { x0, y0, x1, y1, q, clamp }
+                for a in scales {
+                    for e in [-2.35f32, 0.0, 0.33] {
+                        let s = Shader { kind: .Image, inv: base.Affine { a, b: 0.0, c: 0.0, d: a, e, f: -1.4 } }
+                        let n: u64 = 48
+                        for y in [-3i32, 0, 2, 15, 40] {
+                            let got = Vec.zeroed_u8(n * 4)
+                            let expected = Vec.zeroed_u8(n * 4)
+                            image_row(s, t, b, b, 0, -4, y, n, mut got)
+                            image_row_ref(s, t, b, -4, y, n, mut expected)
+                            assert got == expected
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

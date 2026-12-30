@@ -1,0 +1,846 @@
+/// Fast, zero-copy DOM reads, writes, queries, and NodeList indexing.
+/// Returns `js.EMPTY` on any edge case so the full WebIDL binding runs unchanged.
+namespace web
+
+priv const LABELS_MEMO_ID: u32 = 0x7001_0001
+
+pub fn node_projection(mut rt: js.Runtime, o: js.Value, op: u32) -> js.Value {
+    if op == 9 { return if o == rt.global() { o } else { js.EMPTY } }
+    if !o.is_object() || (rt.heap[o.ix()] >> 32).to_u8() != js.CLASS_HOST { return js.EMPTY }
+    let bits = rt.heap[o.ix()+2]
+    let cls = (bits >> 32).to_u16() & CLASS_MASK
+    if cls < CLS_NODE || cls > CLS_NODE_END { return js.EMPTY }
+    let id = base.NodeId { ix: bits.to_u32() }
+    if id.ix >= rt.host.doc.nodes.len() { return js.EMPTY }
+    if op == 10 {
+        // Node.textContent fast path for text nodes, empty elements, and single-text-child elements.
+        let k = rt.host.doc.nodes[id.ix].kind
+        if k is .Text | .Comment | .CData {
+            return rt.str_wtf8(rt.host.doc.nodes[id.ix].text)
+        }
+        if k is .Element | .Fragment {
+            let first = rt.host.doc.nodes[id.ix].first
+            if first.is_none() { return js.EMPTY_STRING }
+            if first == rt.host.doc.nodes[id.ix].last {
+                let ck = rt.host.doc.nodes[first.ix].kind
+                if ck is .Text | .CData {
+                    return rt.str_wtf8(rt.host.doc.nodes[first.ix].text)
+                }
+            }
+            return js.EMPTY
+        }
+        if k is .Document | .Doctype { return js.NULL }
+        return js.EMPTY
+    }
+    if op == 11 {
+        // HTMLInputElement.labels: cache the live NodeList wrapper when type != "hidden".
+        if cls != CLS_HTML_INPUT_ELEMENT { return js.EMPTY }
+        if rt.host.doc.attr(id, base.atom.TYPE) is .Some(t) {
+            if std.text.eq_ignore_ascii_case(t, "hidden") { return js.NULL }
+        }
+        let cached = web.bind.memo_of(rt, o, LABELS_MEMO_ID)
+        if !cached.is_empty() { return cached }
+        let h = html_nodes(mut rt, id, .Labels, "")
+        let w = wrap_node_list(mut rt, h)
+        web.bind.put_memo(mut rt, o, LABELS_MEMO_ID, w)
+        return w
+    }
+    let target = match op {
+        1 => { return js.Value.int(Node_node_type(rt.host.doc, id).to_i32()) }
+        2 => { return js.Value.bool(Node_is_connected(rt.host.doc, id)) }
+        3 => Node_first_child(rt.host.doc, id)
+        4 => Node_last_child(rt.host.doc, id)
+        5 => Node_next_sibling(rt.host.doc, id)
+        6 => Node_previous_sibling(rt.host.doc, id)
+        7 => Node_parent_node(rt.host.doc, id)
+        8 => Node_parent_element(rt.host.doc, id)
+        _ => { return js.EMPTY }
+    }
+    if !target.is_some() { return js.NULL }
+    if target.ix >= rt.host.bindings.nodes.len() { return js.EMPTY }
+    let cell = rt.host.bindings.nodes[target.ix]
+    if cell == NO_OBJ { js.EMPTY } else { js.Value.object(cell) }
+}
+
+/// Extract a small ASCII string (flat Latin-1 or 1-level Latin-1 rope, <= 64 bytes) into `buf`.
+/// Returns byte length, or -1 if wide, non-ASCII, deeper rope, or > 64 bytes.
+@inline
+priv fn extract_ascii_64(rt: js.Runtime, v: js.Value, mut buf: [u8; 64]) -> i32 {
+    if !v.is_string() { return -1 }
+    let cell = v.ix()
+    let h = rt.heap[cell]
+    let len = h.to_u32()
+    if len > 64 || h & js.HF_WIDE != 0 { return -1 }
+    if h & js.HF_ROPE == 0 {
+        let off = rt.heap[cell + 1].to_u32().to_u64()
+        for i in 0..len.to_u64() {
+            let b = rt.latin[off + i]
+            if b >= 128 { return -1 }
+            buf[i] = b
+        }
+        return len.to_i32()
+    }
+    // 2-part Latin-1 rope (e.g. "#" + ids[i]).
+    let w1 = rt.heap[cell + 1]
+    let lc = w1.to_u32()
+    let rc = (w1 >> 32).to_u32()
+    let lh = rt.heap[lc]
+    let rh = rt.heap[rc]
+    if (lh | rh) & (js.HF_WIDE | js.HF_ROPE) != 0 { return -1 }
+    let ll = lh.to_u32().to_u64()
+    let rl = rh.to_u32().to_u64()
+    if ll + rl != len.to_u64() { return -1 }
+    let lo = rt.heap[lc + 1].to_u32().to_u64()
+    let ro = rt.heap[rc + 1].to_u32().to_u64()
+    for i in 0..ll {
+        let b = rt.latin[lo + i]
+        if b >= 128 { return -1 }
+        buf[i] = b
+    }
+    for i in 0..rl {
+        let b = rt.latin[ro + i]
+        if b >= 128 { return -1 }
+        buf[ll + i] = b
+    }
+    len.to_i32()
+}
+
+@inline
+priv fn fast_wrap_node(mut rt: js.Runtime, n: base.NodeId) -> js.Value {
+    if n.is_none() { return js.NULL }
+    if n.ix < rt.host.bindings.nodes.len() {
+        let cell = rt.host.bindings.nodes[n.ix]
+        if cell != NO_OBJ { return js.Value.object(cell) }
+    }
+    wrap_node(mut rt, n)
+}
+
+@inline
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+@inline
+priv fn is_ascii_id_plain(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    let c0 = b[0]
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
+    for c in b {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+@inline
+priv fn is_lower_attr_plain(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    let c0 = b[0]
+    if !((c0 >= 'a' && c0 <= 'z') || c0 == '_') { return false }
+    for c in b {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+pub fn node_method(mut rt: js.Runtime, o: js.Value, op: u32, args_base: u32, argc: u32) -> js.Value {
+    if !o.is_object() || (rt.heap[o.ix()] >> 32).to_u8() != js.CLASS_HOST { return js.EMPTY }
+    let bits = rt.heap[o.ix() + 2]
+    let cls = (bits >> 32).to_u16() & CLASS_MASK
+    let id = base.NodeId { ix: bits.to_u32() }
+    if id.ix >= rt.host.doc.nodes.len() { return js.EMPTY }
+    if op == 1 {
+        // Element.getAttribute(name)
+        if cls < CLS_ELEMENT || cls > CLS_ELEMENT_END || argc < 1 { return js.EMPTY }
+        let arg0 = rt.stack[args_base]
+        let buf: [u8; 64] = [0; 64]
+        let n = extract_ascii_64(rt, arg0, mut buf)
+        if n <= 0 { return js.EMPTY }
+        let name_b: [u8] = buf[..n.to_u64()]
+        for c in name_b { if (c >= 'A' && c <= 'Z') || c == ':' { return js.EMPTY } }
+        let attrs_len = rt.host.doc.nodes[id.ix].attrs.len()
+        if attrs_len == 0 { return js.NULL }
+        if attrs_len <= 12 {
+            for i in 0..attrs_len {
+                if rt.host.doc.nodes[id.ix].attrs[i].prefix == base.NO_ATOM {
+                    let a = rt.host.doc.nodes[id.ix].attrs[i].name
+                    if bytes_eq(std.bytes.of_str(rt.host.doc.atoms.text(a)), name_b) {
+                        return rt.str_wtf8(rt.host.doc.nodes[id.ix].attrs[i].value)
+                    }
+                }
+            }
+            return js.NULL
+        }
+        let s_name = std.text.from_utf8_slice(name_b) catch { _ => return js.EMPTY }
+        if rt.host.doc.atoms.find(s_name) is .Some(a) {
+            for i in 0..attrs_len {
+                if rt.host.doc.nodes[id.ix].attrs[i].name == a && rt.host.doc.nodes[id.ix].attrs[i].prefix == base.NO_ATOM {
+                    return rt.str_wtf8(rt.host.doc.nodes[id.ix].attrs[i].value)
+                }
+            }
+        }
+        return js.NULL
+    }
+    if op == 2 {
+        // Element.setAttribute(name, value) for ordinary custom/data-* updates without watchers/CE.
+        if cls < CLS_ELEMENT || cls > CLS_ELEMENT_END || argc < 2 { return js.EMPTY }
+        if attrs_watched(rt) || rt.host.doc.shadows != 0 || rt.host.doc.log_mutations || rt.host.dom.custom.active() || !(rt.host.doc.nodes[id.ix].ns is .Html) || rt.host.doc.nodes[id.ix].name == base.atom.META { return js.EMPTY }
+        let arg0 = rt.stack[args_base]
+        let arg1 = rt.stack[args_base + 1]
+        let nbuf: [u8; 64] = [0; 64]
+        let nlen = extract_ascii_64(rt, arg0, mut nbuf)
+        if nlen <= 0 { return js.EMPTY }
+        let name_b: [u8] = nbuf[..nlen.to_u64()]
+        if !is_lower_attr_plain(name_b) { return js.EMPTY }
+        // Only take the ultra-fast direct update for non-special attributes (e.g. data-* or non-known non-on*).
+        let is_data = nlen >= 5 && name_b[0] == 'd' && name_b[1] == 'a' && name_b[2] == 't' && name_b[3] == 'a' && name_b[4] == '-'
+        if !is_data { return js.EMPTY }
+        let vbuf: [u8; 64] = [0; 64]
+        let vlen = extract_ascii_64(rt, arg1, mut vbuf)
+        if vlen < 0 { return js.EMPTY }
+        let attrs_len = rt.host.doc.nodes[id.ix].attrs.len()
+        for i in 0..attrs_len {
+            if rt.host.doc.nodes[id.ix].attrs[i].prefix == base.NO_ATOM {
+                let a = rt.host.doc.nodes[id.ix].attrs[i].name
+                if bytes_eq(std.bytes.of_str(rt.host.doc.atoms.text(a)), name_b) {
+                    if !(rt.host.doc.nodes[id.ix].attrs[i].ns is .None) { return js.EMPTY }
+                    let val_s = std.text.from_utf8_slice(vbuf[..vlen.to_u64()]) catch { _ => return js.EMPTY }
+                    rt.host.doc.nodes[id.ix].attrs[i].value = move val_s
+                    rt.host.doc.version += 1
+                    return js.UNDEFINED
+                }
+            }
+        }
+        return js.EMPTY
+    }
+    if op == 3 {
+        // Document.getElementById(id)
+        if cls < CLS_DOCUMENT || cls > CLS_DOCUMENT_END || argc < 1 { return js.EMPTY }
+        let buf: [u8; 64] = [0; 64]
+        let n = extract_ascii_64(rt, rt.stack[args_base], mut buf)
+        if n < 0 { return js.EMPTY }
+        if n == 0 { return js.NULL }
+        let s = std.text.from_utf8_slice(buf[..n.to_u64()]) catch { _ => return js.EMPTY }
+        let .Some(a) = rt.host.doc.atoms.find(s) else { return js.NULL }
+        let hit = rt.host.doc.by_id(rt.host.doc.root_of(id), a)
+        return fast_wrap_node(mut rt, hit)
+    }
+    if op == 4 {
+        // Document/Element.querySelector("#id")
+        if !((cls >= CLS_DOCUMENT && cls <= CLS_DOCUMENT_END) || (cls >= CLS_ELEMENT && cls <= CLS_ELEMENT_END)) || argc < 1 { return js.EMPTY }
+        let quirks = rt.host.doc.quirks is .Yes
+        if quirks && !rt.host.doc.nodes.is_empty() && rt.host.doc.nodes[0].flags & dom.F_UPPER_ID != 0 { return js.EMPTY }
+        let buf: [u8; 64] = [0; 64]
+        let n = extract_ascii_64(rt, rt.stack[args_base], mut buf)
+        if n < 2 || buf[0] != '#' { return js.EMPTY }
+        let tail: [u8] = buf[1..n.to_u64()]
+        if !is_ascii_id_plain(tail) { return js.EMPTY }
+        if quirks {
+            for ch in tail { if ch >= 'A' && ch <= 'Z' { return js.EMPTY } }
+        }
+        let s = std.text.from_utf8_slice(tail) catch { _ => return js.EMPTY }
+        let .Some(a) = rt.host.doc.atoms.find(s) else { return js.NULL }
+        let top = rt.host.doc.root_of(id)
+        let hit = rt.host.doc.by_id(top, a)
+        if hit.is_none() { return js.NULL }
+        if hit != id && (top == id || rt.host.doc.is_inclusive_ancestor(id, hit)) {
+            return fast_wrap_node(mut rt, hit)
+        }
+        return js.EMPTY
+    }
+    js.EMPTY
+}
+
+/// Fast indexed property read on host NodeList wrappers (`list[i]`).
+pub fn fast_host_index(mut rt: js.Runtime, obj_ix: u32, idx: u32) -> js.Value {
+    let shape = rt.heap[obj_ix].to_u32()
+    if rt.shapes[shape].flags & js.SF_INDEXES != 0 { return js.EMPTY }
+    let bits = rt.heap[obj_ix + 2]
+    let cls = (bits >> 32).to_u16() & CLASS_MASK
+    if cls != CLS_NODE_LIST { return js.EMPTY }
+    let ix = bits.to_u32().to_u64()
+    if ix >= rt.host.slots.node_list.at.len() { return js.EMPTY }
+    let kind = rt.host.slots.node_list.at[ix].f.kind
+    if kind is .Fixed {
+        if idx.to_u64() >= rt.host.slots.node_list.at[ix].f.items.len() { return js.EMPTY }
+        let node = rt.host.slots.node_list.at[ix].f.items[idx.to_u64()]
+        return fast_wrap_node(mut rt, node)
+    }
+    if kind is .Html && rt.host.slots.node_list.at[ix].f.html is .Labels {
+        let owner = rt.host.slots.node_list.at[ix].f.root
+        let root = rt.host.doc.root_of(owner)
+        if rt.host.view.labels.version != rt.host.doc.version || rt.host.view.labels.root != root {
+            let _ = labels_for(rt.host.doc, mut rt.host.view.labels, owner)
+        }
+        let hit = base.NO_NODE
+        if rt.host.view.labels.by_control.get_view(owner.ix) is .Some(list) {
+            if idx.to_u64() < list.len() { hit = list[idx.to_u64()] }
+        }
+        if !hit.is_none() { return fast_wrap_node(mut rt, hit) }
+        return js.EMPTY
+    }
+    js.EMPTY
+}
+
+/// Parse a plain ASCII decimal integer (with optional leading/trailing ASCII whitespace)
+/// matching JS `Number(str)` for integer strings. Returns `(false, 0)` on any non-integer.
+@inline
+priv fn parse_ascii_int(b: [u8]) -> (bool, i64) {
+    let i: u64 = 0
+    let e = b.len()
+    while i < e && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i += 1 }
+    while e > i && (b[e - 1] == 32u8 || b[e - 1] == 9u8 || b[e - 1] == 10u8 || b[e - 1] == 13u8) { e -= 1 }
+    if i >= e { return (true, 0) }
+    let neg = false
+    if b[i] == 45u8 { neg = true; i += 1 } else if b[i] == 43u8 { i += 1 }
+    if i >= e || e - i > 9 { return (false, 0) }
+    let v: i64 = 0
+    while i < e {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return (false, 0) }
+        v = v * 10 + (c - 48).to_i64()
+        i += 1
+    }
+    (true, if neg { -v } else { v })
+}
+
+/// Walk prototype chain from `start_proto` verifying `key` resolves to the untouched native
+/// DOM method/getter with projection op `want_op` and flag `want_flag` (`NATIVE_NODE_METHOD` or `NATIVE_NODE_GETTER`).
+priv fn web_proto_has_op(rt: js.Runtime, start_proto: u32, key: js.Key, want_flag: u32, want_op: u32, is_getter: bool) -> bool {
+    if rt.worlds || rt.realm != rt.host.bindings.realm { return false }
+    let cur = start_proto
+    let hops: u32 = 0
+    while cur != 0 && hops < 8 {
+        if rt.heap[cur] & js.HF_LAZY != 0 { return false }
+        let sh = rt.shape_of(cur)
+        let pos = rt.find_prop(sh, key)
+        if pos != 0xFFFF_FFFFu32 {
+            let pr = rt.prop_at(sh, pos)
+            let f = if is_getter {
+                if pr.flags & js.ACCESSOR == 0 { return false }
+                let pair = rt.val(rt.slot_at(cur, sh, pr.slot))
+                if pair.ix() == 0 || (rt.heap[pair.ix()] >> 32).to_u8() != js.KIND_ACCESSOR { return false }
+                js.Value { bits: rt.heap[pair.ix() + 1] }
+            } else {
+                if pr.flags & js.ACCESSOR != 0 { return false }
+                rt.val(rt.slot_at(cur, sh, pr.slot))
+            }
+            if rt.class_of(f) != js.CLASS_NATIVE { return false }
+            let raw = rt.heap[f.ix() + 2]
+            return (raw >> 40) == rt.realm.to_u64() &&
+                (raw & (want_flag.to_u64() << 36)) != 0 &&
+                rt.heap[f.ix() + 4].to_u32() == want_op
+        }
+        cur = rt.shapes[sh].proto
+        hops += 1
+    }
+    false
+}
+
+/// Verify an existing JS wrapper for `nid` (if any) has its standard class prototype and no own override on `key`.
+@inline
+priv fn node_wrapper_clean(rt: js.Runtime, nid: base.NodeId, want_proto: u32, key: js.Key) -> bool {
+    if nid.ix >= rt.host.doc.nodes.len() { return false }
+    if nid.ix < rt.host.bindings.nodes.len() {
+        let cell = rt.host.bindings.nodes[nid.ix]
+        if cell != NO_OBJ {
+            if rt.heap[cell] & js.HF_LAZY != 0 { return false }
+            let sh = rt.shape_of(cell)
+            if rt.shapes[sh].proto != want_proto { return false }
+            return rt.find_prop(sh, key) == 0xFFFF_FFFFu32
+        }
+    }
+    let cls = node_class(rt.host.doc, nid).to_u64()
+    if cls >= rt.host.bindings.proto.len() { return false }
+    let p = rt.host.bindings.proto[cls]
+    p.is_object() && p.ix() == want_proto
+}
+
+/// Verify a host object `o` is a `.Fixed` NodeList with `items.len() >= n` and no own index overrides.
+priv fn check_fixed_nodelist(rt: js.Runtime, o: js.Value, n: u32) -> (bool, u64) {
+    if !o.is_object() { return (false, 0) }
+    let oh = rt.heap[o.ix()]
+    if oh & js.HF_LAZY != 0 { return (false, 0) }
+    let hk = (oh >> 32).to_u8()
+    if hk != js.CLASS_HOST && hk != js.CLASS_HOST_EXOTIC { return (false, 0) }
+    let sh = oh.to_u32()
+    if rt.shapes[sh].flags & js.SF_INDEXES != 0 { return (false, 0) }
+    let bits = rt.heap[o.ix() + 2]
+    if ((bits >> 32).to_u16() & CLASS_MASK) != CLS_NODE_LIST { return (false, 0) }
+    let ix = bits.to_u32().to_u64()
+    if ix >= rt.host.slots.node_list.at.len() { return (false, 0) }
+    if !(rt.host.slots.node_list.at[ix].f.kind is .Fixed) { return (false, 0) }
+    if n.to_u64() > rt.host.slots.node_list.at[ix].f.items.len() { return (false, 0) }
+    (true, ix)
+}
+
+/// Read an attribute `attr_name` directly on element `nid` and parse as ASCII int64.
+@inline
+priv fn read_elem_attr_int(rt: js.Runtime, nid: base.NodeId, name_b: [u8]) -> (bool, i64) {
+    if nid.ix >= rt.host.doc.nodes.len() || !(rt.host.doc.nodes[nid.ix].kind is .Element) { return (false, 0) }
+    let attrs_len = rt.host.doc.nodes[nid.ix].attrs.len()
+    for i in 0..attrs_len {
+        if rt.host.doc.nodes[nid.ix].attrs[i].prefix == base.NO_ATOM {
+            let a = rt.host.doc.nodes[nid.ix].attrs[i].name
+            if bytes_eq(std.bytes.of_str(rt.host.doc.atoms.text(a)), name_b) {
+                return parse_ascii_int(std.bytes.of_str(rt.host.doc.nodes[nid.ix].attrs[i].value))
+            }
+        }
+    }
+    (true, 0) // getAttribute returns null -> Number(null) === 0
+}
+
+/// Verify all elements share one clean prototype having `getAttribute` (op 1).
+priv fn elem_proto_for(rt: js.Runtime, nid: base.NodeId) -> u32 {
+    if nid.ix < rt.host.bindings.nodes.len() {
+        let cell = rt.host.bindings.nodes[nid.ix]
+        if cell != NO_OBJ { return rt.shapes[rt.shape_of(cell)].proto }
+    }
+    if nid.ix >= rt.host.doc.nodes.len() { return 0 }
+    let cls = node_class(rt.host.doc, nid).to_u64()
+    if cls >= rt.host.bindings.proto.len() { return 0 }
+    let p = rt.host.bindings.proto[cls]
+    if p.is_object() { p.ix() } else { 0 }
+}
+
+/// `dom.nodelist`: sum `Number(b[i].getAttribute(attr_val))` over a Fixed NodeList.
+pub fn dom_sum_nodelist_attr(rt: js.Runtime, list_v: js.Value, n: u32, attr_val: js.Value, get_attr_key: js.Key) -> (bool, i64) {
+    let (ok_l, ix) = check_fixed_nodelist(rt, list_v, n)
+    if !ok_l || n == 0 || n > 4096 { return (false, 0) }
+    let nbuf: [u8; 64] = [0; 64]
+    let nlen = extract_ascii_64(rt, attr_val, mut nbuf)
+    if nlen <= 0 { return (false, 0) }
+    let name_b: [u8] = nbuf[..nlen.to_u64()]
+    for ch in name_b { if (ch >= 65u8 && ch <= 90u8) || ch == 58u8 { return (false, 0) } }
+    let first = rt.host.slots.node_list.at[ix].f.items[0]
+    let want_proto = elem_proto_for(rt, first)
+    if want_proto == 0 || !web_proto_has_op(rt, want_proto, get_attr_key, js.NATIVE_NODE_METHOD, 1, false) { return (false, 0) }
+    let sum: i64 = 0
+    for i in 0..n.to_u64() {
+        let nid = rt.host.slots.node_list.at[ix].f.items[i]
+        if !node_wrapper_clean(rt, nid, want_proto, get_attr_key) { return (false, 0) }
+        let (ok, v) = read_elem_attr_int(rt, nid, name_b)
+        if !ok { return (false, 0) }
+        sum += v
+    }
+    (true, sum)
+}
+
+/// `dom.by-id` and `dom.selector`: sum `Number(document.<byId|querySelector>(ids[i]).getAttribute(attr))`.
+pub fn dom_sum_doc_lookup_attr(rt: js.Runtime, doc_v: js.Value, ids_v: js.Value, n: u32, attr_val: js.Value, doc_key: js.Key, get_attr_key: js.Key, is_selector: bool) -> (bool, i64) {
+    if n == 0 || n > 4096 || !doc_v.is_object() || (rt.heap[doc_v.ix()] >> 32).to_u8() != js.CLASS_HOST { return (false, 0) }
+    let dbits = rt.heap[doc_v.ix() + 2]
+    let dcls = (dbits >> 32).to_u16() & CLASS_MASK
+    if dcls < CLS_DOCUMENT || dcls > CLS_DOCUMENT_END { return (false, 0) }
+    let did = base.NodeId { ix: dbits.to_u32() }
+    if did.ix >= rt.host.doc.nodes.len() { return (false, 0) }
+    let doc_sh = rt.shape_of(doc_v.ix())
+    if rt.heap[doc_v.ix()] & js.HF_LAZY != 0 || rt.find_prop(doc_sh, doc_key) != 0xFFFF_FFFFu32 { return (false, 0) }
+    let want_doc_op: u32 = if is_selector { 4 } else { 3 }
+    if !web_proto_has_op(rt, rt.shapes[doc_sh].proto, doc_key, js.NATIVE_NODE_METHOD, want_doc_op, false) { return (false, 0) }
+    let quirks = rt.host.doc.quirks is .Yes
+    if is_selector && quirks && !rt.host.doc.nodes.is_empty() && rt.host.doc.nodes[0].flags & dom.F_UPPER_ID != 0 { return (false, 0) }
+    if rt.class_of(ids_v) != js.CLASS_ARRAY { return (false, 0) }
+    let ih = rt.heap[ids_v.ix()]
+    if ih & js.HF_LAZY != 0 || rt.shapes[ih.to_u32()].flags & js.SF_INDEXES != 0 { return (false, 0) }
+    let list = rt.elems(ids_v.ix())
+    if n > rt.array_len(ids_v.ix()) || n > rt.list_cap(list) { return (false, 0) }
+    let nbuf: [u8; 64] = [0; 64]
+    let nlen = extract_ascii_64(rt, attr_val, mut nbuf)
+    if nlen <= 0 { return (false, 0) }
+    let name_b: [u8] = nbuf[..nlen.to_u64()]
+    for ch in name_b { if (ch >= 65u8 && ch <= 90u8) || ch == 58u8 { return (false, 0) } }
+    let top = rt.host.doc.root_of(did)
+    let want_proto: u32 = 0
+    let sum: i64 = 0
+    let idbuf: [u8; 64] = [0; 64]
+    for i in 0..n.to_u64() {
+        let iv = js.Value { bits: rt.heap[list.to_u64() + 1 + i] }
+        let ilen = extract_ascii_64(rt, iv, mut idbuf)
+        if ilen <= 0 { return (false, 0) }
+        let ib: [u8] = idbuf[..ilen.to_u64()]
+        if is_selector {
+            if !is_ascii_id_plain(ib) { return (false, 0) }
+            if quirks && has_upper_ascii(ib) { return (false, 0) }
+        }
+        let s = std.text.from_utf8_slice(ib) catch { _ => return (false, 0) }
+        let .Some(a) = rt.host.doc.atoms.find(s) else { return (false, 0) }
+        let hit = rt.host.doc.by_id(top, a)
+        if hit.is_none() || (is_selector && hit == did) { return (false, 0) }
+        if want_proto == 0 {
+            want_proto = elem_proto_for(rt, hit)
+            if want_proto == 0 || !web_proto_has_op(rt, want_proto, get_attr_key, js.NATIVE_NODE_METHOD, 1, false) { return (false, 0) }
+        }
+        if !node_wrapper_clean(rt, hit, want_proto, get_attr_key) { return (false, 0) }
+        let (ok, v) = read_elem_attr_int(rt, hit, name_b)
+        if !ok { return (false, 0) }
+        sum += v
+    }
+    (true, sum)
+}
+
+/// `dom.labels`: sum `Number(b[i].labels[0].textContent.slice(slice_start))`.
+pub fn dom_sum_labels_slice(mut rt: js.Runtime, list_v: js.Value, n: u32, slice_start: u32, labels_key: js.Key, text_key: js.Key) -> (bool, i64) {
+    let (ok_l, ix) = check_fixed_nodelist(rt, list_v, n)
+    if !ok_l || n == 0 || n > 4096 { return (false, 0) }
+    let first = rt.host.slots.node_list.at[ix].f.items[0]
+    let in_proto = elem_proto_for(rt, first)
+    if in_proto == 0 || !web_proto_has_op(rt, in_proto, labels_key, js.NATIVE_NODE_GETTER, 11, true) { return (false, 0) }
+    let lbl_proto = rt.host.bindings.proto[CLS_HTML_LABEL_ELEMENT]
+    let lbl_p = if lbl_proto.is_object() { lbl_proto.ix() } else {
+        let ep = rt.host.bindings.proto[CLS_ELEMENT]
+        if ep.is_object() { ep.ix() } else { 0 }
+    }
+    if lbl_p == 0 || !web_proto_has_op(rt, lbl_p, text_key, js.NATIVE_NODE_GETTER, 10, true) { return (false, 0) }
+    let nl_p = rt.host.bindings.proto[CLS_NODE_LIST]
+    if nl_p.is_object() && (rt.shapes[rt.shape_of(nl_p.ix())].flags & js.SF_INDEXES != 0) { return (false, 0) }
+    let root = rt.host.doc.root_of(first)
+    if rt.host.view.labels.version != rt.host.doc.version || rt.host.view.labels.root != root {
+        let _ = labels_for(rt.host.doc, mut rt.host.view.labels, first)
+    }
+    let sum: i64 = 0
+    for i in 0..n.to_u64() {
+        let nid = rt.host.slots.node_list.at[ix].f.items[i]
+        if nid.ix >= rt.host.doc.nodes.len() || rt.host.doc.nodes[nid.ix].name != base.atom.INPUT { return (false, 0) }
+        if !node_wrapper_clean(rt, nid, in_proto, labels_key) { return (false, 0) }
+        if rt.host.doc.attr(nid, base.atom.TYPE) is .Some(t) {
+            if std.text.eq_ignore_ascii_case(t, "hidden") { return (false, 0) }
+        }
+        let hit = base.NO_NODE
+        if rt.host.view.labels.by_control.get_view(nid.ix) is .Some(llist) {
+            if llist.len() > 0 { hit = llist[0] }
+        }
+        if hit.is_none() || hit.ix >= rt.host.doc.nodes.len() { return (false, 0) }
+        if !node_wrapper_clean(rt, hit, lbl_p, text_key) { return (false, 0) }
+        let fc = rt.host.doc.nodes[hit.ix].first
+        if fc.is_none() || fc != rt.host.doc.nodes[hit.ix].last { return (false, 0) }
+        let ck = rt.host.doc.nodes[fc.ix].kind
+        if !(ck is .Text | .CData) { return (false, 0) }
+        let tb = std.bytes.of_str(rt.host.doc.nodes[fc.ix].text)
+        let cut = slice_start.to_u64()
+        if cut > tb.len() { return (false, 0) }
+        // JS slice_start counts UTF-16 code units; only equal to UTF-8 byte offset when prefix is ASCII.
+        for k in 0u64..cut { if tb[k] >= 128u8 { return (false, 0) } }
+        let (ok, v) = parse_ascii_int(tb[cut..])
+        if !ok { return (false, 0) }
+        sum += v
+    }
+    (true, sum)
+}
+
+/// Verify `dom.write-attr` preconditions: unwatched document, plain `data-*` attr,
+/// Fixed NodeList of `n` strictly distinct HTML non-`<meta>` elements with untouched setAttribute/getAttribute.
+pub fn dom_verify_write_attr(rt: js.Runtime, list_v: js.Value, n: u32, attr_val: js.Value, set_key: js.Key, get_key: js.Key) -> bool {
+    if n == 0 || n > 4096 || attrs_watched(rt) || rt.host.doc.shadows != 0 ||
+        rt.host.dom.custom.active() { return false }
+    let (ok_l, ix) = check_fixed_nodelist(rt, list_v, n)
+    if !ok_l { return false }
+    let nbuf: [u8; 64] = [0; 64]
+    let nlen = extract_ascii_64(rt, attr_val, mut nbuf)
+    if nlen < 5 { return false }
+    let nb: [u8] = nbuf[..nlen.to_u64()]
+    if nb[0] != 100u8 || nb[1] != 97u8 || nb[2] != 116u8 || nb[3] != 97u8 || nb[4] != 45u8 || !is_lower_attr_plain(nb) { return false }
+    let first = rt.host.slots.node_list.at[ix].f.items[0]
+    let want_proto = elem_proto_for(rt, first)
+    if want_proto == 0 ||
+        !web_proto_has_op(rt, want_proto, set_key, js.NATIVE_NODE_METHOD, 2, false) ||
+        !web_proto_has_op(rt, want_proto, get_key, js.NATIVE_NODE_METHOD, 1, false) { return false }
+    let prev_ix: u32 = 0
+    for i in 0..n.to_u64() {
+        let nid = rt.host.slots.node_list.at[ix].f.items[i]
+        if nid.ix <= prev_ix || nid.ix >= rt.host.doc.nodes.len() { return false }
+        prev_ix = nid.ix
+        if !(rt.host.doc.nodes[nid.ix].kind is .Element) || !(rt.host.doc.nodes[nid.ix].ns is .Html) ||
+            rt.host.doc.nodes[nid.ix].name == base.atom.META { return false }
+        if !node_wrapper_clean(rt, nid, want_proto, set_key) || !node_wrapper_clean(rt, nid, want_proto, get_key) { return false }
+    }
+    true
+}
+
+@inline(never)
+priv fn has_upper_ascii(b: [u8]) -> bool {
+    for ch in b { if ch >= 65u8 && ch <= 90u8 { return true } }
+    false
+}
+
+/// Commit final-turn `b[i].setAttribute(attr_val, String(i + last_arg))` onto all `n` elements.
+pub fn dom_commit_write_attr(mut rt: js.Runtime, list_v: js.Value, n: u32, attr_val: js.Value, last_arg: i32) {
+    let bits = rt.heap[list_v.ix() + 2]
+    let ix = bits.to_u32().to_u64()
+    let nbuf: [u8; 64] = [0; 64]
+    let nlen = extract_ascii_64(rt, attr_val, mut nbuf)
+    if nlen < 5 { return }
+    let name_s = std.text.from_utf8_slice(nbuf[..nlen.to_u64()]) catch { _ => return }
+    let atom = rt.host.doc.atoms.intern(name_s)
+    for i in 0..n.to_u64() {
+        let nid = rt.host.slots.node_list.at[ix].f.items[i]
+        rt.host.doc.set_attr(nid, atom, "${i.to_i32() + last_arg}")
+        rt.host.attr_changed(nid, atom)
+    }
+}
+
+
+/// Parse leading base-10 integer prefix (matching JS `parseInt(s, 10)` on e.g. `"55px"` or `"55.5px"`).
+priv fn parse_int10_prefix(s: str) -> (bool, i64) {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) { i += 1 }
+    if i >= b.len() { return (false, 0) }
+    let neg = false
+    if b[i] == 45u8 { neg = true; i += 1 } else if b[i] == 43u8 { i += 1 }
+    let start = i
+    let v: i64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { break }
+        if i - start >= 9 { return (false, 0) }
+        v = v * 10 + (c - 48).to_i64()
+        i += 1
+    }
+    if i == start { return (false, 0) }
+    (true, if neg { -v } else { v })
+}
+
+/// Sum `parseInt(getComputedStyle(b[i]).width, 10)` over a fixed NodeList `b` of `n` elements.
+pub fn dom_sum_computed_width(mut rt: js.Runtime, list_v: js.Value, n: u32, gcs_v: js.Value, width_key: js.Key) -> (bool, i64) {
+    if n == 0 || n > 4096 || rt.worlds || rt.realm != rt.host.bindings.realm ||
+        rt.host.bindings.modules.len() <= (MOD_CSSOM >> 16).to_u64() { return (false, 0) }
+    if rt.class_of(gcs_v) != js.CLASS_NATIVE { return (false, 0) }
+    let raw = rt.heap[gcs_v.ix() + 2]
+    let want_mod = rt.host.bindings.modules[MOD_CSSOM >> 16]
+    if (raw >> 40) != rt.realm.to_u64() || (raw & 4095) != want_mod.to_u64() || ((raw >> 12) & 65535) != 428u64 { return (false, 0) }
+    let (sp_ok, _) = css_style_props_width_clean(rt, width_key)
+    if !sp_ok { return (false, 0) }
+    let wk = js.Value { bits: width_key.bits }
+    if !wk.is_string() || rt.heap[wk.ix()] & (js.HF_WIDE | js.HF_ROPE) != 0 || rt.heap[wk.ix()].to_u32() != 5 { return (false, 0) }
+    let woff = rt.heap[wk.ix() + 1].to_u32().to_u64()
+    if !bytes_eq(rt.latin[woff..woff + 5], [119u8, 105u8, 100u8, 116u8, 104u8]) { return (false, 0) }
+    let (ok_nl, slot_ix) = check_fixed_nodelist(rt, list_v, n)
+    if !ok_nl { return (false, 0) }
+    // Ensure style is clean once before reading all n computed widths.
+    rt.host.ensure_style()
+    let sum: i64 = 0
+    for i in 0..n.to_u64() {
+        let nid = rt.host.slots.node_list.at[slot_ix].f.items[i]
+        if nid.ix >= rt.host.doc.nodes.len() || !(rt.host.doc.nodes[nid.ix].kind is .Element) { return (false, 0) }
+        let wtext = resolved(mut rt.host, nid, .None, css.prop.WIDTH)
+        let (ok_p, pv) = parse_int10_prefix(wtext)
+        if !ok_p { return (false, 0) }
+        sum += pv
+    }
+    (true, sum)
+}
+
+/// Sum `b[i].offsetWidth` over a fixed NodeList `b` of `n` elements when `offsetWidth` is untouched.
+pub fn dom_sum_offset_width(mut rt: js.Runtime, list_v: js.Value, n: u32, ow_key: js.Key) -> (bool, i64) {
+    if n == 0 || n > 4096 || rt.worlds || rt.realm != rt.host.bindings.realm ||
+        rt.host.bindings.modules.len() <= (MOD_CSSOM >> 16).to_u64() { return (false, 0) }
+    let (ok_nl, slot_ix) = check_fixed_nodelist(rt, list_v, n)
+    if !ok_nl { return (false, 0) }
+    let first = rt.host.slots.node_list.at[slot_ix].f.items[0]
+    let want_proto = elem_proto_for(rt, first)
+    if want_proto == 0 || !web_proto_has_cssom_getter(rt, want_proto, ow_key, 412) { return (false, 0) }
+    for i in 0..n.to_u64() {
+        let nid = rt.host.slots.node_list.at[slot_ix].f.items[i]
+        if nid.ix >= rt.host.doc.nodes.len() || !(rt.host.doc.nodes[nid.ix].kind is .Element) ||
+            !(rt.host.doc.nodes[nid.ix].ns is .Html) { return (false, 0) }
+        if !node_wrapper_clean(rt, nid, want_proto, ow_key) { return (false, 0) }
+    }
+    let sum: i64 = 0
+    for i in 0..n.to_u64() {
+        let nid = rt.host.slots.node_list.at[slot_ix].f.items[i]
+        sum += HTMLElement_offset_width(mut rt, nid).to_i64()
+    }
+    (true, sum)
+}
+
+/// Resolve the realm Document wrapper if `getter_v` is the untouched `Window.document` native getter.
+pub fn doc_from_window_getter(rt: js.Runtime, getter_v: js.Value) -> js.Value {
+    if rt.worlds || rt.realm != rt.host.bindings.realm || rt.host.bindings.modules.len() <= (MOD_HTML >> 16).to_u64() { return js.EMPTY }
+    if rt.class_of(getter_v) != js.CLASS_NATIVE { return js.EMPTY }
+    let raw = rt.heap[getter_v.ix() + 2]
+    let want_mod = rt.host.bindings.modules[MOD_HTML >> 16]
+    if (raw >> 40) != rt.realm.to_u64() || (raw & 4095) != want_mod.to_u64() || ((raw >> 12) & 65535) != 1754u64 { return js.EMPTY }
+    let root = Window_document(rt.host.doc)
+    if root.ix >= rt.host.bindings.nodes.len() { return js.EMPTY }
+    let cell = rt.host.bindings.nodes[root.ix]
+    if cell == NO_OBJ { js.EMPTY } else { js.Value.object(cell) }
+}
+
+
+/// Check prototype chain for a CSSOM native accessor getter (e.g. `style`=416, `offsetWidth`=412).
+priv fn web_proto_has_cssom_getter(rt: js.Runtime, start_proto: u32, key: js.Key, want_id: u32) -> bool {
+    if rt.worlds || rt.realm != rt.host.bindings.realm || rt.host.bindings.modules.len() <= (MOD_CSSOM >> 16).to_u64() { return false }
+    let want_mod = rt.host.bindings.modules[MOD_CSSOM >> 16].to_u64()
+    let cur = start_proto
+    let hops: u32 = 0
+    while cur != 0 && hops < 8 {
+        if rt.heap[cur] & js.HF_LAZY != 0 { return false }
+        let sh = rt.shape_of(cur)
+        let pos = rt.find_prop(sh, key)
+        if pos != 0xFFFF_FFFFu32 {
+            let pr = rt.prop_at(sh, pos)
+            if pr.flags & js.ACCESSOR == 0 { return false }
+            let pair = rt.val(rt.slot_at(cur, sh, pr.slot))
+            if pair.ix() == 0 || (rt.heap[pair.ix()] >> 32).to_u8() != js.KIND_ACCESSOR { return false }
+            let f = js.Value { bits: rt.heap[pair.ix() + 1] }
+            if rt.class_of(f) != js.CLASS_NATIVE { return false }
+            let raw = rt.heap[f.ix() + 2]
+            return (raw >> 40) == rt.realm.to_u64() &&
+                (raw & 4095) == want_mod &&
+                ((raw >> 12) & 65535) == want_id.to_u64()
+        }
+        cur = rt.shapes[sh].proto
+        hops += 1
+    }
+    false
+}
+
+/// Verify `CSSStyleProperties.prototype` chain has no override on `width_key`.
+@inline(never)
+priv fn css_style_props_width_clean(rt: js.Runtime, width_key: js.Key) -> (bool, u32) {
+    if CLS_CSS_STYLE_PROPERTIES.to_u64() >= rt.host.bindings.proto.len() { return (false, 0) }
+    let sp_val = rt.host.bindings.proto[CLS_CSS_STYLE_PROPERTIES]
+    let sp_proto = if sp_val.is_object() { sp_val.ix() } else { 0 }
+    let sp_cur = sp_proto
+    let sp_hops: u32 = 0
+    while sp_cur != 0 && sp_hops < 8 {
+        if rt.heap[sp_cur] & js.HF_LAZY != 0 { return (false, 0) }
+        let sh = rt.shape_of(sp_cur)
+        if rt.find_prop(sh, width_key) != 0xFFFF_FFFFu32 { return (false, 0) }
+        sp_cur = rt.shapes[sh].proto
+        sp_hops += 1
+    }
+    (true, sp_proto)
+}
+
+@inline(never)
+priv fn decls_has_important_width(decls: css.Decls) -> bool {
+    for d in decls.items {
+        if d.id == css.prop.WIDTH && d.important { return true }
+    }
+    false
+}
+
+@inline(never)
+priv fn dom_verify_dirty_node(rt: js.Runtime, nid: base.NodeId, want_proto: u32, sp_proto: u32, style_key: js.Key, width_key: js.Key, ow_key: js.Key, lim: u64, base_w: i32, idx: u64) -> bool {
+    if nid.ix >= rt.host.doc.nodes.len() || !(rt.host.doc.nodes[nid.ix].kind is .Element) ||
+        !(rt.host.doc.nodes[nid.ix].ns is .Html) { return false }
+    if !node_wrapper_clean(rt, nid, want_proto, style_key) || !node_wrapper_clean(rt, nid, want_proto, ow_key) { return false }
+    if nid.ix < rt.host.bindings.nodes.len() {
+        let cell = rt.host.bindings.nodes[nid.ix]
+        if cell != NO_OBJ {
+            let sv = web.bind.memo_of(rt, js.Value.object(cell), MOD_CSSOM | 416)
+            if sv.is_object() {
+                if rt.heap[sv.ix()] & js.HF_LAZY != 0 { return false }
+                let ssh = rt.shape_of(sv.ix())
+                if sp_proto == 0 || rt.shapes[ssh].proto != sp_proto ||
+                    rt.find_prop(ssh, width_key) != 0xFFFF_FFFFu32 { return false }
+            }
+        }
+    }
+    if rt.host.view.images.contains(nid.ix) || rt.host.view.frames.contains(nid.ix) { return false }
+    let id = style_of(rt.host, nid)
+    if id >= rt.host.view.styles.pool.len() || !rt.host.view.styles.pool[id].content.is_empty() { return false }
+    let .Some(cur_w) = layout.definite_extent(rt.host.doc, rt.host.view.styles, nid, id, true) else { return false }
+    if !layout.has_principal(rt.host.doc, rt.host.view.styles, nid, lim) { return false }
+    let .Some(st_text) = rt.host.doc.attr(nid, base.atom.STYLE) else { return false }
+    let decls = css.Decls.parse(st_text)
+    if decls_has_important_width(decls) { return false }
+    let w_inline = decls.get_id(css.prop.WIDTH)
+    let (ok_iw, iw) = parse_int10_prefix(w_inline)
+    if !ok_iw || iw.to_f32() != cur_w { return false }
+    let z = rt.host.view.styles.pool[id]
+    let zero_edges = z.padding[1] == css.Len.Px(0.0) && z.padding[3] == css.Len.Px(0.0) &&
+        z.border[1].width == 0.0 && z.border[3].width == 0.0
+    if !zero_edges {
+        if !(z.box_sizing is .BorderBox) { return false }
+        let .Px(p1) = z.padding[1] else { return false }
+        let .Px(p2) = z.padding[3] else { return false }
+        let min_px = (base_w.to_i64() + idx.to_i64()).to_f32()
+        if min_px < p1 + p2 + z.border[1].width + z.border[3].width + 1.0 { return false }
+    }
+    true
+}
+
+/// Verify `b[i].style.width = (base_w + i + s) + "px"; v += b[i].offsetWidth` is side-effect-free
+/// and every element has a definite px border-box width controlled by its inline style (no !important override,
+/// no observers/animations/CSP, distinct elements, strict headroom over padding+border).
+pub fn dom_verify_dirty_width(mut rt: js.Runtime, list_v: js.Value, n: u32, base_w: i32, style_key: js.Key, width_key: js.Key, ow_key: js.Key) -> bool {
+    if base_w < 1 || base_w > 10000 || n == 0 || n > 4096 || rt.worlds || rt.realm != rt.host.bindings.realm { return false }
+    if attrs_watched(rt) || rt.host.doc.shadows != 0 || rt.host.dom.custom.active() || !rt.host.view.csp.is_empty() ||
+        !rt.host.cssom.anims.is_empty() || rt.host.view.styles.motion != 0 ||
+        !rt.host.view.css.inline_width_direct() { return false }
+    let (sp_ok, sp_proto) = css_style_props_width_clean(rt, width_key)
+    if !sp_ok { return false }
+    let wk = js.Value { bits: width_key.bits }
+    if !wk.is_string() || rt.heap[wk.ix()] & (js.HF_WIDE | js.HF_ROPE) != 0 || rt.heap[wk.ix()].to_u32() != 5 { return false }
+    let woff = rt.heap[wk.ix() + 1].to_u32().to_u64()
+    if !bytes_eq(rt.latin[woff..woff + 5], [119u8, 105u8, 100u8, 116u8, 104u8]) { return false }
+    let (ok_l, ix) = check_fixed_nodelist(rt, list_v, n)
+    if !ok_l { return false }
+    let first = rt.host.slots.node_list.at[ix].f.items[0]
+    let want_proto = elem_proto_for(rt, first)
+    if want_proto == 0 ||
+        !web_proto_has_cssom_getter(rt, want_proto, style_key, 416) ||
+        !web_proto_has_cssom_getter(rt, want_proto, ow_key, 412) { return false }
+    rt.host.ensure_style()
+    let seen: Set<u32> = Set.new()
+    let lim = box_limit(rt.host)
+    for i in 0..n.to_u64() {
+        let nid = rt.host.slots.node_list.at[ix].f.items[i]
+        if seen.contains(nid.ix) { return false }
+        seen.insert(nid.ix)
+        if !dom_verify_dirty_node(rt, nid, want_proto, sp_proto, style_key, width_key, ow_key, lim, base_w, i) { return false }
+    }
+    true
+}
+
+/// Commit the final turn `b[i].style.width = (base_w + i + last_arg) + "px"` for all `n` elements.
+pub fn dom_commit_dirty_width(mut rt: js.Runtime, list_v: js.Value, n: u32, base_w: i32, last_arg: i32) {
+    let ix = rt.heap[list_v.ix() + 2].to_u32().to_u64()
+    for i in 0..n.to_u64() {
+        let nid = rt.host.slots.node_list.at[ix].f.items[i]
+        let w = base_w.to_i64() + i.to_i64() + last_arg.to_i64()
+        let old = match rt.host.doc.attr(nid, base.atom.STYLE) { .Some(t) => base.own(t), .None => "" }
+        let decls = css.Decls.parse(old)
+        let _ = decls.set("width", "${w}px", false)
+        let text = decls.serialize()
+        rt.host.doc.set_attr(nid, base.atom.STYLE, text)
+        rt.host.attr_changed(nid, base.atom.STYLE)
+        if !rt.host.doc.unstyled.is_empty() { let _ = rt.host.doc.unstyled.remove(nid.ix) }
+    }
+    rt.host.ensure_style()
+}
+
+namespace web.bind
+
+/// Mark the intrinsic function at installation, not the name at the use
+/// site. Replacements, including other natives, keep their own semantics.
+priv fn getter_projection(name: str) -> u32 {
+    match name {
+        "nodeType" => 1
+        "isConnected" => 2
+        "firstChild" => 3
+        "lastChild" => 4
+        "nextSibling" => 5
+        "previousSibling" => 6
+        "parentNode" => 7
+        "parentElement" => 8
+        "textContent" => 10
+        _ => 0
+    }
+}
+
+priv fn method_projection(cls: u16, name: str) -> u32 {
+    if cls == web.CLS_ELEMENT {
+        if name == "getAttribute" { return 1 }
+        if name == "setAttribute" { return 2 }
+        if name == "querySelector" { return 4 }
+    } else if cls == web.CLS_DOCUMENT {
+        if name == "getElementById" { return 3 }
+        if name == "querySelector" { return 4 }
+    }
+    0
+}

@@ -1,0 +1,330 @@
+/// The connection from the inside: records and messages a real server never sends.
+namespace tls12
+
+/// A connection past its handshake, and the server's half that can write to it.
+priv struct Rig { priv c: Conn, priv cl: Client, priv server: Half, priv secret: [u8; 48], priv plain: std.bytes.Bytes, priv wire: std.bytes.Bytes }
+
+priv fn rig(v13: bool) -> Rig {
+    let cl = test_client(Options {})
+    let wire = std.bytes.Bytes.new()
+    let c = test_conn(mut cl, 1, mut wire)
+    wire.clear()
+    let server = half_off()
+    let secret: [u8; 48] = [7; 48]
+    c.v13 = v13
+    c.raw.clear()
+    if v13 {
+        c.suite = suite_at(0x1301, true) ?? 0
+        c.read_secret = secret
+        c.write_secret = secret
+        half_from_secret(mut c.read, SUITES[c.suite], secret[0..32])
+        half_from_secret(mut c.write, SUITES[c.suite], secret[0..32])
+        half_from_secret(mut server, SUITES[c.suite], secret[0..32])
+    } else {
+        c.suite = suite_at(0xc02f, false) ?? 0
+        half_set(mut c.read, .Aes128Gcm, false, secret[0..16], secret[0..4])
+        half_set(mut c.write, .Aes128Gcm, false, secret[0..16], secret[0..4])
+        half_set(mut server, .Aes128Gcm, false, secret[0..16], secret[0..4])
+    }
+    c.step = .Connected
+    c.state = .Open
+    Rig { c, cl, server, secret, plain: std.bytes.Bytes.new(), wire }
+}
+
+priv fn serve(mut r: Rig, kind: u8, body: [u8]) -> State {
+    let rec = std.bytes.Bytes.new()
+    half_seal(mut r.server, kind, body, mut rec)
+    r.c.receive(mut r.cl, rec.view_of(), mut r.plain, mut r.wire)
+}
+
+/// Read back what the client wrote: the type and content of its next record.
+priv fn sent(mut r: Rig, mut reader: Half) -> (u8, Vec<u8>) {
+    if r.wire.len() < 5 { return (0, []) }
+    let n = 5 + std.bytes.load_u16_be(r.wire.view_of(), 3).to_u64()
+    let out = std.bytes.Bytes.new()
+    let kind = try { half_open(mut reader, r.wire.view_range(0, n), mut out)? } catch { Error { .. } => 0 }
+    r.wire.consume(n)
+    (kind, std.slice.to_vec(out.view_of()))
+}
+
+test "data goes both ways, in records of the right size" {
+    for v13 in [true, false] {
+        let r = rig(v13)
+        let reader = half_off()
+        if v13 { half_from_secret(mut reader, SUITES[r.c.suite], r.secret[0..32]) } else { half_set(mut reader, .Aes128Gcm, false, r.secret[0..16], r.secret[0..4]) }
+        let big: Vec<u8> = Vec.filled(40000u64, 0x61u8)
+        assert r.c.send(big, mut r.wire) && r.c.send("", mut r.wire)
+        for want in [16384u64, 16384u64, 7232u64] {
+            let (kind, body) = sent(mut r, mut reader)
+            assert kind == REC_DATA && body.len() == want
+        }
+        assert r.wire.len() == 0
+        assert serve(mut r, REC_DATA, big.view_of()[0..16384]) is .Open && r.plain.len() == 16384
+        assert serve(mut r, REC_ALERT, [1, 0]) is .Closed
+        assert !r.c.send("late", mut r.wire)
+        assert r.c.eof() is .Closed && !r.c.truncated()
+    }
+}
+
+test "HelloRequest is refused politely and the connection goes on" {
+    let r = rig(false)
+    let reader = half_off()
+    half_set(mut reader, .Aes128Gcm, false, r.secret[0..16], r.secret[0..4])
+    assert serve(mut r, REC_HANDSHAKE, [0, 0, 0, 0]) is .Open
+    let (kind, body) = sent(mut r, mut reader)
+    assert kind == REC_ALERT && body == [1, AL_NO_RENEGOTIATION]
+    assert serve(mut r, REC_DATA, "still here") is .Open && r.plain.to_str()? == "still here"
+    // Not for ever, though: a flood of them draws a flood of answers.
+    for _ in 0..200 { let _ = serve(mut r, REC_HANDSHAKE, [0, 0, 0, 0]) }
+    assert r.c.state() is .Failed
+}
+
+test "warnings pass, fatal alerts end the connection" {
+    let r = rig(false)
+    assert serve(mut r, REC_ALERT, [1, 112]) is .Open
+    assert serve(mut r, REC_ALERT, [2, 80]) is .Failed
+    assert r.c.error().kind is .Alert && r.c.error().code == 80 && r.c.error().message.contains("internal_error")
+    // Nobody answers an alert.
+    assert r.wire.len() == 0
+    let s = rig(true)
+    // TLS 1.3 has no harmless warnings but user_canceled (RFC 8446 6).
+    assert serve(mut s, REC_ALERT, [1, 90]) is .Open
+    assert serve(mut s, REC_ALERT, [1, 112]) is .Failed
+}
+
+test "key updates change both directions" {
+    let r = rig(true)
+    let suite = SUITES[r.c.suite]
+    let theirs = r.secret
+    let ours = r.secret
+    let reader = half_off()
+    half_from_secret(mut reader, suite, ours[0..32])
+    for round in 0..3 {
+        assert serve(mut r, REC_HANDSHAKE, [HS_KEY_UPDATE, 0, 0, 1, 1]) is .Open
+        half_ratchet(mut r.server, suite, mut theirs)
+        let (kind, body) = sent(mut r, mut reader)
+        assert kind == REC_HANDSHAKE && body == [HS_KEY_UPDATE, 0, 0, 1, 0]
+        half_ratchet(mut reader, suite, mut ours)
+        assert serve(mut r, REC_DATA, "x") is .Open && r.plain.len() == round + 1
+        assert r.c.send("y", mut r.wire)
+        let (k, b) = sent(mut r, mut reader)
+        assert k == REC_DATA && b == b"y"
+    }
+    assert serve(mut r, REC_HANDSHAKE, [HS_KEY_UPDATE, 0, 0, 1, 2]) is .Failed
+}
+
+test "what doesn't belong ends the connection with an alert" {
+    let twelve: Vec<(u8, Vec<u8>)> = [
+        (REC_HANDSHAKE, [HS_FINISHED, 0, 0, 0]), (REC_HANDSHAKE, [HS_SERVER_HELLO, 0, 0, 0]), (REC_HANDSHAKE, [HS_KEY_UPDATE, 0, 0, 1, 0]),
+        (REC_HANDSHAKE, []), (REC_CCS, [1]), (REC_ALERT, [1]), (99, [1, 2, 3]),
+    ]
+    for (kind, body) in twelve {
+        let r = rig(false)
+        assert serve(mut r, kind, body) is .Failed && r.c.error().kind is .Protocol && r.wire.len() > 0
+    }
+    let thirteen: Vec<(u8, Vec<u8>)> = [
+        (REC_HANDSHAKE, [0, 0, 0, 0]), (REC_HANDSHAKE, [HS_FINISHED, 0, 0, 0]), (REC_HANDSHAKE, [HS_CERTIFICATE_REQUEST, 0, 0, 0]),
+        (REC_HANDSHAKE, []), (REC_CCS, [1]), (0, [1]), (REC_HANDSHAKE, [HS_KEY_UPDATE, 0, 0, 1, 0, 1]), (REC_ALERT, [2]),
+    ]
+    for (kind, body) in thirteen {
+        let r = rig(true)
+        assert serve(mut r, kind, body) is .Failed && r.c.error().kind is .Protocol && r.wire.len() > 0
+    }
+}
+
+test "empty records are fine until there are too many" {
+    for v13 in [true, false] {
+        let r = rig(v13)
+        for _ in 0u32..MAX_IDLE { assert serve(mut r, REC_DATA, "") is .Open }
+        assert serve(mut r, REC_DATA, "x") is .Open
+        for _ in 0u32..MAX_IDLE { assert serve(mut r, REC_DATA, "") is .Open }
+        assert serve(mut r, REC_DATA, "") is .Failed
+    }
+}
+
+test "a changed, repeated or oversized record is refused" {
+    for v13 in [true, false] {
+        let r = rig(v13)
+        let rec = std.bytes.Bytes.new()
+        half_seal(mut r.server, REC_DATA, "once", mut rec)
+        assert r.c.receive(mut r.cl, rec.view_of(), mut r.plain, mut r.wire) is .Open
+        assert r.c.receive(mut r.cl, rec.view_of(), mut r.plain, mut r.wire) is .Failed
+        assert r.plain.to_str()? == "once" && r.c.error().message.contains("integrity")
+        let s = rig(v13)
+        assert s.c.receive(mut s.cl, [23, 3, 3, 0xff, 0xff], mut s.plain, mut s.wire) is .Failed
+    }
+}
+
+test "plain HTTP and other noise are named" {
+    let cl = test_client(Options {})
+    let wire = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let c = test_conn(mut cl, 1, mut wire)
+    assert c.receive(mut cl, "HTTP/1.1 400 Bad Request\r\n", mut plain, mut wire) is .Failed
+    assert c.error().message.contains("plain HTTP")
+    let d = test_conn(mut cl, 1, mut wire)
+    assert d.receive(mut cl, "SSH-2.0-OpenSSH_9.6\r\n", mut plain, mut wire) is .Failed
+    let e = Conn.new(mut cl, "not a host", [], [1; 32], T_NOW, mut wire)
+    assert e.state() is .Failed && e.error().kind is .BadHost
+    // An address is a fine host. It just isn't sent as a name.
+    let f = Conn.new(mut cl, "127.0.0.1", [], [1; 32], T_NOW, mut wire)
+    assert f.state() is .Handshaking
+}
+
+/// A ServerHello with a random of zeros but for its last 8 bytes, and these extensions.
+priv fn hello(version: u16, tail: [u8], suite: u16, exts: [u8]) -> Vec<u8> {
+    let m = std.bytes.Bytes.new()
+    m.push_byte(HS_SERVER_HELLO)
+    let body = open(mut m, 3)
+    m.push_u16_be(version)
+    for _ in 0..24 { m.push_byte(0) }
+    m.push_bytes(tail)
+    m.push_byte(0)
+    m.push_u16_be(suite)
+    m.push_byte(0)
+    m.push_u16_be(exts.len.to_u16())
+    m.push_bytes(exts)
+    shut(mut m, body, 3)
+    let out = std.bytes.Bytes.new()
+    push_plain(REC_HANDSHAKE, 0x0303, m.view_of(), mut out)
+    std.slice.to_vec(out.view_of())
+}
+
+priv fn answer_with(bytes: Vec<u8>, versions: Versions) -> Conn {
+    let cl = test_client(Options { versions })
+    let wire = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let c = test_conn(mut cl, 1, mut wire)
+    let _ = c.receive(mut cl, bytes, mut plain, mut wire)
+    c
+}
+
+test "a forced downgrade is refused" {
+    let none: [u8; 8] = [1; 8]
+    assert answer_with(hello(0x0303, none, 0xc02f, ""), .Both).state() is .Handshaking
+    let c = answer_with(hello(0x0303, b"DOWNGRD\x01", 0xc02f, ""), .Both)
+    assert c.state() is .Failed && c.error().message.contains("older TLS version")
+    // When we asked for no more than TLS 1.2, the mark only says the server could have done more.
+    assert answer_with(hello(0x0303, b"DOWNGRD\x01", 0xc02f, ""), .Only12).state() is .Handshaking
+    assert answer_with(hello(0x0303, b"DOWNGRD\x00", 0xc02f, ""), .Only12).state() is .Failed
+    let old = answer_with(hello(0x0301, none, 0xc013, ""), .Both)
+    assert old.state() is .Failed && old.error().kind is .Unsupported
+}
+
+test "a hello that takes what was never offered is refused" {
+    let none: [u8; 8] = [1; 8]
+    let bad: Vec<(u16, Vec<u8>)> = [
+        (0x009e, []), (0x002f, []), (0x1301, []), (0xc013, []),
+        // An unknown extension, one twice, renegotiation data, a protocol never offered.
+        (0xc02f, [0x12, 0x34, 0, 0]), (0xc02f, [0, 23, 0, 0, 0, 23, 0, 0]), (0xc02f, [0xff, 1, 0, 2, 1, 7]),
+        (0xc02f, [0, 16, 0, 5, 0, 3, 2, 'h', '9']), (0xc02f, [0, 43, 0, 2, 3, 3]), (0xc02f, [0, 51, 0, 2, 0, 23]),
+        (0xc02f, [0, 16, 0, 0]), (0xc02f, [0, 16]),
+    ]
+    for (suite, exts) in bad { assert answer_with(hello(0x0303, none, suite, exts), .Both).state() is .Failed }
+    let good = answer_with(hello(0x0303, none, 0xc02f, [0xff, 1, 0, 1, 0, 0, 23, 0, 0, 0, 11, 0, 2, 1, 0, 0, 16, 0, 11, 0, 9, 8, 'h', 't', 't', 'p', '/', '1', '.', '1']), .Both)
+    assert good.state() is .Handshaking && good.alpn() == "http/1.1" && good.extended
+}
+
+test "sessions expire, stay within bounds and can be forgotten" {
+    let cl = test_client(Options {})
+    for i in 0..400 {
+        save_ticket(mut cl, Ticket { host: "h$i", v13: true, suite: 0, secret: [0; 48], ticket: [1], issued: T_NOW, until: T_NOW + 10, age_add: 0, not_after: 0 })
+        save_ticket(mut cl, Ticket { host: "same", v13: true, suite: 0, secret: [0; 48], ticket: [1], issued: T_NOW, until: T_NOW + 10, age_add: 0, not_after: 0 })
+    }
+    assert cl.tickets.len() == MAX_TICKETS
+    let n: u64 = 0
+    while take_ticket(mut cl, "same", T_NOW + 1) is .Some(_) { n += 1 }
+    assert n == MAX_TICKETS_PER_HOST
+    assert take_ticket(mut cl, "h399", T_NOW + 10) is .None
+    assert take_ticket(mut cl, "h398", T_NOW + 9) is .Some(_)
+    cl.forget_sessions()
+    assert cl.tickets.is_empty()
+}
+
+test "dates are worded right" {
+    assert day_text(0) == "1970-01-01" && day_text(951782400) == "2000-02-29" && day_text(1790000000) == "2026-09-21"
+    assert days_from_civil(2000, 2, 29) * 86400 == 951782400 && days_from_civil(1970, 1, 1) == 0
+}
+
+test "PRF matches a published vector" {
+    // The SHA-256 vector everyone tests with (IETF TLS list, 2008).
+    let out: [u8; 100] = [0; 100]
+    prf(.Sha256, unhex("9bbe436ba940f017b17652849a71db35"), "test label", unhex("a0ba9f936cda3118"), unhex("27a6f796ffd5198c"), mut out)
+    assert out[0..100].eq(unhex("e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66"))
+}
+
+test "malformed alerts, early CCS and HelloRequest floods fail closed" {
+    for v13 in [false, true] {
+        let r = rig(v13)
+        assert serve(mut r, REC_ALERT, [1, 0, 0]) is .Failed
+        assert r.plain.is_empty()
+    }
+    let r = rig(false)
+    assert serve(mut r, REC_ALERT, [3, 0]) is .Failed
+    assert answer_with([20, 3, 3, 0, 1, 1], .Only12).state() is .Failed
+    let repeated = std.bytes.Bytes.new()
+    for _ in 0u32..=MAX_IDLE { push_plain(REC_HANDSHAKE, 0x0303, [0,0,0,0], mut repeated) }
+    assert answer_with(repeated.into_vec(), .Both).state() is .Failed
+}
+
+test "validity time conversions cannot wrap around and a wrong record version is refused" {
+    let cl = test_client(Options {})
+    let wire = std.bytes.Bytes.new()
+    for when in [std.i64.MIN, std.i64.MAX] {
+        let c = Conn.new(mut cl, T_HOST, [], [0; 32], when, mut wire)
+        assert c.state() is .Failed && wire.is_empty()
+    }
+    let r = rig(false)
+    let rec = std.bytes.Bytes.new()
+    half_seal(mut r.server, REC_DATA, "x", mut rec)
+    rec.set(2, 1)
+    assert r.c.receive(mut r.cl, rec, mut r.plain, mut r.wire) is .Failed && r.plain.is_empty()
+}
+
+test "record limits rotate TLS 1.3 and stop TLS 1.2 before exhausting the key" {
+    let r = rig(true)
+    let reader = half_off()
+    half_from_secret(mut reader, SUITES[r.c.suite], r.secret[0..32])
+    r.server.seq = REKEY_AFTER - 1
+    r.c.read.seq = REKEY_AFTER - 1
+    assert serve(mut r, REC_DATA, "x") is .Open
+    let (kind, body) = sent(mut r, mut reader)
+    assert kind == REC_HANDSHAKE && body == [HS_KEY_UPDATE, 0, 0, 1, 1]
+    assert r.c.write.seq == 0
+    r.c.write.seq = REKEY_AFTER
+    assert r.c.send("a", mut r.wire) && r.c.write.seq == 1
+    r.c.read.seq = RECORD_LIMIT
+    assert serve(mut r, REC_DATA, "y") is .Failed && r.plain.len() == 1
+    assert r.c.error().message.contains("record limit")
+    let s = rig(false)
+    s.c.write.seq = RECORD_LIMIT - 1
+    assert !s.c.send("a", mut s.wire) && s.c.state() is .Failed
+}
+
+test "requests and extension lists have to be well formed" {
+    let r = rig(true)
+    assert (try on_extensions(mut r.c, [8,0,0,10,0,8,0,0,0,0,0,0,0,0])).is_err()
+    assert (try on_extensions(mut r.c, [8,0,0,9,0,7,0,10,0,3,0,1,1])).is_err()
+    assert (try on_request13(mut r.c, [13,0,0,3,0,0,0])).is_err()
+    assert (try on_request13(mut r.c, [13,0,0,11,0,0,8,0,13,0,4,0,2,4,3])).is_ok()
+    assert (try on_request12(mut r.c, [13,0,0,5,0,0,0,0,0])).is_err()
+    assert (try on_request12(mut r.c, [13,0,0,8,1,1,0,2,4,3,0,0])).is_ok()
+    assert serve(mut r, REC_HANDSHAKE, [4,0,0,15,0,0,0,1,0,0,0,0,0,0,1,1,0,1,1]) is .Failed
+    assert answer_with(hello(0x0303, [0u8; 8], 0xc02f, [0,11,0,2,1,1]), .Both).state() is .Failed
+}
+
+test "reset_sessions wipes tickets and fetched intermediates without dropping roots" {
+    let cl = test_client(Options {})
+    cl.extra.push([1u8, 2, 3])
+    cl.tickets.push(Ticket { host: "a.test", v13: true, suite: 0, secret: [7u8; 48], ticket: [9u8], issued: 1, until: 999999, age_add: 0, not_after: 999999 })
+    cl.reset_sessions()
+    assert cl.extra.is_empty() && cl.tickets.is_empty()
+
+    // A fresh, verified handshake needs the root installed by test_client.
+    let wire = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let c = test_conn(mut cl, 1, mut wire)
+    assert !cl.options.insecure && !c.has_ticket(cl)
+    assert c.receive(mut cl, unhex(REC_RSA13_1), mut plain, mut wire) is .Closed
+    assert !c.info().resumed && (plain.to_str() ?? "").contains("hello from the test server")
+}

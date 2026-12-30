@@ -1,0 +1,216 @@
+namespace layout
+
+test "flex redistributes growth after maximum violation and stretches descendants" {
+    let p = page()
+    let s = style(.Flex)
+    s.height = px(80.0)
+    s.column_gap = px(10.0)
+    let root = add(mut p,0,move s)
+    let a = style(.Block)
+    a.flex_grow = 1.0
+    a.flex_basis = px(20.0)
+    a.max_width = px(100.0)
+    let first = add(mut p,root,a.clone())
+    a.max_width = .None
+    let second = add(mut p,root,move a)
+    let child = style(.Block)
+    child.height = .Len(.Pct(50.0))
+    let three = add(mut p,second,move child)
+    let t = solve(p)
+    assert rect(t,first).w == 100.0
+    assert rect(t,second) == base.Rect { x:110.0,y:0.0,w:290.0,h:80.0 }
+    assert rect(t,three).h == 40.0
+}
+
+test "reverse wrapping flex honors gaps, alignment, order and static position" {
+    let p = page()
+    let s = style(.Flex)
+    s.flex_wrap = .WrapReverse
+    s.row_gap = px(10.0)
+    s.justify_content = .Center
+    s.align_items = .Center
+    let root = add(mut p,0,move s)
+    let a = sized(150.0,20.0)
+    a.order = 1
+    let last = add(mut p,root,move a)
+    let first = add(mut p,root,sized(150.0,40.0))
+    let second = add(mut p,root,sized(150.0,20.0))
+    let abs = sized(50.0,30.0)
+    abs.position = .Absolute
+    let aa = add(mut p,root,move abs)
+    let t = solve(p)
+    assert rect(t,root).h == 70.0
+    assert rect(t,first).x == 50.0 && rect(t,first).y == 30.0
+    assert rect(t,second).y == 40.0
+    assert rect(t,last).x == 125.0 && rect(t,last).y == 0.0
+    assert rect(t,aa).x == 175.0 && rect(t,aa).y == 20.0
+}
+
+test "column reverse and main axis auto margin" {
+    let p = page()
+    let s = style(.Flex)
+    s.height = px(200.0)
+    s.flex_direction = .ColumnReverse
+    let root = add(mut p,0,move s)
+    let a = sized(10.0,40.0)
+    a.margin[0] = .Auto
+    let first = add(mut p,root,move a)
+    let second = add(mut p,root,sized(10.0,40.0))
+    let t = solve(p)
+    assert rect(t,first).y == 160.0
+    assert rect(t,second).y == 0.0
+}
+
+test "shrink uses inner bases and min-content" {
+    let p = page()
+    let root = add(mut p,0,style(.Flex))
+    let first = add(mut p,root,sized(200.0,30.0))
+    let second = add(mut p,root,sized(400.0,30.0))
+    let text = words(mut p,first,"abcdefghijklmnopqrst")
+    let t = solve(p)
+    // Chrome rounds the automatic minimum up; the glyph run stays unrounded.
+    assert rect(t,first).w == 151.203125 && rect(t,second).w == 248.796875
+    assert rect(t,text).w == 151.1953125
+}
+
+test "specified height caps but does not replace the column automatic minimum" {
+    let p = page()
+    let s = style(.Flex)
+    s.flex_direction = .Column
+    s.height = px(60.0)
+    let root = add(mut p,0,move s)
+    let a = add(mut p,root,sized(20.0,60.0))
+    let b = add(mut p,root,sized(20.0,60.0))
+    let child = add(mut p,b,sized(10.0,40.0))
+    let t = solve(p)
+    assert rect(t,a).h == 20.0 && rect(t,b).h == 40.0
+    assert rect(t,child).y == 20.0
+}
+
+test "vertical rl flex rows wrap left and reverse along the inline axis" {
+    let p = page()
+    p.s.texts[0].writing_mode = .VerticalRl
+    let s = style(.Flex)
+    s.width = px(40.0)
+    s.height = px(30.0)
+    s.flex_wrap = .Wrap
+    s.flex_direction = .RowReverse
+    let root = add(mut p,0,move s)
+    let a = add(mut p,root,sized(20.0,15.0))
+    let _ = add(mut p,root,sized(20.0,15.0))
+    let b = add(mut p,root,sized(20.0,15.0))
+    let t = solve(p)
+    assert rect(t,a).x == 20.0 && rect(t,a).y == 15.0
+    assert rect(t,b).x == 0.0 && rect(t,b).y == 15.0
+}
+
+test "replaced flex item caps its automatic minimum by the resolved percentage maximum" {
+    for pct in [50.0f32,100.0f32] {
+        let p = page()
+        let s = style(.Flex)
+        s.width = px(180.0)
+        let root = add(mut p,0,move s)
+        let img = style(.Block)
+        img.height = px(24.0)
+        img.max_width = .Len(.Pct(pct))
+        let image = element(mut p,root,"img",move img)
+        p.images.insert(image,Replaced { w:600.0,h:120.0,ratio:5.0 })
+        let text = sized(130.0,20.0)
+        text.flex_shrink = 0.0
+        let label = add(mut p,root,move text)
+        let t = solve(p)
+        assert rect(t,image).w == (if pct == 50.0 { 90.0 } else { 120.0 })
+        assert rect(t,label).x == rect(t,image).w
+    }
+}
+
+test "nested wrapping rows are laid out a few times each, not twice as often at every level" {
+    for quirks in [false, true] {
+        let p = page()
+        if quirks { p.doc.quirks = .Yes }
+        let at: u32 = 0
+        for i in 0..40 {
+            let s = style(.Flex)
+            s.flex_wrap = .Wrap
+            if i % 3 == 0 { s.min_height = .Len(.Pct(10.0)) }
+            at = add(mut p, at, move s)
+            let leaf = add(mut p, at, style(.Block))
+            let _ = words(mut p, leaf, "a")
+        }
+        let last = add(mut p, at, sized(10.0, 10.0))
+        let start = std.perf.now_ns()
+        let t = solve(p)
+        assert std.perf.now_ns() - start < 3_000_000_000
+        assert rect(t, last).h == 10.0
+    }
+}
+
+test "a column as high as its container is as high as what is in it where its minimum says so" {
+    // Chrome's numbers: items of 150 and 40 that may shrink to nothing, in a column of 100.
+    for sample in [(100.0f32,true,false,190.0f32,150.0f32),(100.0,false,false,100.0,78.947_37),(300.0,false,true,190.0,150.0)] {
+        let p = page()
+        let s = style(.Flex)
+        s.flex_direction = .Column
+        s.height = px(sample.0)
+        if sample.1 { s.min_height = .MaxContent }
+        if sample.2 { s.max_height = .MaxContent }
+        let root = add(mut p,0,move s)
+        let kids:Vec<u32> = []
+        for high in [150.0f32,40.0] {
+            let one = style(.Block)
+            one.overflow_x = .Hidden
+            one.overflow_y = .Hidden
+            let item = add(mut p,root,move one)
+            let _ = add(mut p,item,sized(50.0,high))
+            kids.push(item)
+        }
+        let t = solve(p)
+        assert (rect(t,root).h - sample.3).abs() < 0.05 && (rect(t,kids[0]).h - sample.4).abs() < 0.05
+    }
+}
+
+test "deferred row automatic minimum protects shrinking fixed-width items and stretched pct children resolve" {
+    let p = page()
+    let s = style(.Flex)
+    s.width = px(200.0)
+    let root = add(mut p,0,move s)
+    let first = add(mut p,root,sized(180.0,30.0))
+    let _ = words(mut p,first,"abcdefghijklmnopqrst")
+    let second = add(mut p,root,sized(180.0,80.0))
+    let tall = style(.Block)
+    tall.width = px(180.0)
+    let card = add(mut p,root,move tall)
+    let pct = style(.Block)
+    pct.height = .Len(.Pct(50.0))
+    let inner = add(mut p,card,move pct)
+    let t = solve(p)
+    assert rect(t,first).w == 151.203125
+    assert rect(t,second).h == 80.0
+    assert rect(t,card).h == 80.0 && rect(t,inner).h == 40.0
+}
+
+test "stretching a row item reuses its measured text layout" {
+    let p = page()
+    let root = add(mut p,0,style(.Flex))
+    let _ = add(mut p,root,sized(50.0,80.0))
+    let s = style(.Block)
+    s.width = px(100.0)
+    let item = add(mut p,root,move s)
+    let _ = words(mut p,item,"text")
+    let t = solve(p)
+    assert rect(t,item) == base.Rect { x:50.0,y:0.0,w:100.0,h:80.0 }
+    assert t.lines.len() == 1 && t.frags.len() == 1
+}
+
+test "an auto-height column item reuses its measured text layout" {
+    let p = page()
+    let s = style(.Flex)
+    s.flex_direction = .Column
+    let root = add(mut p,0,move s)
+    let _ = add(mut p,root,sized(50.0,30.0))
+    let item = add(mut p,root,style(.Block))
+    let _ = words(mut p,item,"text")
+    let t = solve(p)
+    assert rect(t,item) == base.Rect { x:0.0,y:30.0,w:400.0,h:20.0 }
+    assert t.lines.len() == 1 && t.frags.len() == 1
+}

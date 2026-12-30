@@ -1,0 +1,61 @@
+namespace web
+
+/// The expected heights are Chrome's.
+test "a column item of 100% height makes room for its siblings, down to its content" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html>
+        <style>.r{display:flex;flex-direction:column}.f{height:100%;display:flex;flex-direction:column}.k{height:40px}.q{height:60px}</style>
+        <div class=r style="height:120px"><div class=k></div><div class="f t"><div class=f><div class=q></div></div></div></div>
+        <div class=r style="height:120px"><div class=k></div><div class="t" style="height:100%"><div style="height:100%"><div class=q></div></div></div></div>
+        <div class=r style="height:120px"><div class=k style="flex-shrink:0"></div><div class="f t"><div class=q></div></div></div>
+        <div class=r style="height:90px"><div class=k style="flex-shrink:0"></div><div class="f t"><div class=f><div class=q></div></div></div></div>
+        <div class=r><div class=r style="flex-grow:1;padding-bottom:9px"><div class=f><div class=k style="margin-bottom:10px;flex-shrink:0"></div><div class="f t"><div class=f><div class=q></div></div></div></div></div></div>
+        <div class=r style="height:120px"><div class=k></div><div class="t" style="height:100%;display:grid"><div style="height:100%"><div class=q></div></div></div></div>
+        <div class=r style="height:120px"><div class=k></div><div class="t" style="flex:1 1 100%"><div style="height:100%"><div class=q></div></div></div></div>
+        <div class=r style="height:90px"><div class=k style="flex-shrink:0"></div><div class="t" style="height:100%"><div style="height:200%"><div class=q></div></div></div></div>
+        <div class=r style="height:90px"><div class=k style="flex-shrink:0"></div><div class="t" style="height:100%"><div style="height:100%;min-height:75px"></div></div></div>
+        """)
+    assert run(mut rt, "Array.from(document.querySelectorAll('.t'),e=>e.getBoundingClientRect().height).join(' ')") == "90 90 80 60 60 90 90 60 75"
+}
+
+test "a column item of fixed height shrinks to its content, whatever kind of box it is" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html>
+        <style>.r{display:flex;flex-direction:column;height:120px}.k{height:40px;flex-shrink:0}.t{height:120px}.q{height:60px}</style>
+        <div class=r><div class=k></div><div class=t><div class=q></div></div></div>
+        <div class=r><div class=k></div><div class=t style="display:flex"><div class=q></div></div></div>
+        <div class=r><div class=k></div><div class=t style="display:grid"><div class=q></div></div></div>
+        <div class=r><div class=k></div><div class=t><div style="height:100%"><div class=q></div></div></div></div>
+        <div class=r><div class=k></div><div class=t style="display:flex;flex-direction:column"><div class=q></div></div></div>
+        <div class=r><div class=k></div><div class=t><div class=q style="height:95px"></div></div></div>
+        <div class=r><div class=k></div><div class=t style="min-height:110px"><div class=q></div></div></div>
+        <div class=r style="height:200px"><div class=k></div><div class=t><div class=q></div></div></div>
+        """)
+    assert run(mut rt, "Array.from(document.querySelectorAll('.t'),e=>e.getBoundingClientRect().height).join(' ')") == "80 80 80 80 80 95 110 120"
+}
+
+test "column items with a ratio insist on no more than their contents and the height it gives" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><style>.r{display:flex;flex-direction:column;width:200px}.k{height:40px;flex-shrink:0}.t{aspect-ratio:2}.q{height:20px}</style>
+        <div class=r style="height:60px"><div class=t style="height:120px"><div style="height:100%"><div class=q></div></div></div></div>
+        <div class=r style="height:120px"><div class=k></div><div class=t style="height:200px;border:3px solid"><div class=q></div></div></div>
+        <div class=r style="max-height:130px"><div class=k></div><div class=t style="height:120px;flex:1"><div style="height:150%"><div style="height:95px"></div></div></div></div>
+        <div class=r style="height:120px;align-items:flex-start"><div class=t style="height:120px;padding:7px 0;flex-basis:0"><div style="height:95px"></div></div></div>
+        <div class=r style="height:60px;align-items:flex-start"><div class=t style="height:120px"><div class=q style="width:90px"></div></div><div class=t style="height:120px;aspect-ratio:auto"><div class=q></div></div></div>
+        <div class=r style="height:120px;flex-wrap:wrap"><div class=k></div><div class=t style="height:120px;flex:1"><div style="height:60px"></div></div></div>
+        """)
+    assert run(mut rt, "Array.from(document.querySelectorAll('.t'),e=>{var r=e.getBoundingClientRect();return r.width+'x'+r.height}).join(' ')") == "200x100 200x103 200x100 190x109 90x45 0x20 200x80"
+}
+
+test "audio without controls stays hidden whatever the page says" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<style>audio{display:block}</style><audio></audio><audio controls></audio>")
+    assert run(mut rt, "Array.from(document.querySelectorAll('audio'),e=>getComputedStyle(e).display).join(' ')") == "none block"
+}

@@ -1,0 +1,120 @@
+/// A transformed stacking context is a flat surface. When CSS changes
+/// homogeneous w across that surface, sample it through the inverse plane
+/// map rather than approximating the transform by a single affine matrix.
+namespace paint
+
+@derive(Copy)
+priv struct Projection {
+    src: base.Rect
+    /// Forward map on z=0, row major.
+    m: [f32;9]
+}
+
+priv fn plane_map(st:css.Styles,s:css.ComputedStyle,r:base.Rect,src:base.Rect) -> Projection {
+    let a = css.spatial_matrix(st,s.transform,r.w,r.h)
+    let x = r.x + st.resolve(s.transform_origin.0,r.w)
+    let y = r.y + st.resolve(s.transform_origin.1,r.h)
+    let u = a[12]-x*a[0]-y*a[4]
+    let v = a[13]-x*a[1]-y*a[5]
+    let w = a[15]-x*a[3]-y*a[7]
+    Projection { src,m:[
+        a[0]+x*a[3],a[4]+x*a[7],u+x*w,
+        a[1]+y*a[3],a[5]+y*a[7],v+y*w,
+        a[3],a[7],w
+    ] }
+}
+
+priv fn plane_bounds(q:Projection) -> base.Rect {
+    let m = q.m
+    let l = FAR
+    let t = FAR
+    let r = -FAR
+    let b = -FAR
+    let clipped = false
+    for x in [q.src.x,q.src.right()] {
+        for y in [q.src.y,q.src.bottom()] {
+            let w = m[6]*x+m[7]*y+m[8]
+            if !(w > 0.0) { clipped = true; continue }
+            let u = sane((m[0]*x+m[1]*y+m[2])/w)
+            let v = sane((m[3]*x+m[4]*y+m[5])/w)
+            l = min2(l,u)
+            t = min2(t,v)
+            r = max2(r,u)
+            b = max2(b,v)
+        }
+    }
+    if r < l { return EMPTY }
+    // A crossing of the eye plane is unbounded, but the output tile isn't.
+    if clipped { return ltrb(-FAR,-FAR,FAR,FAR) }
+    ltrb(l,t,r,b)
+}
+
+priv fn plane_inverse(m:[f32;9]) -> Option<[f32;9]> {
+    let a: [f32;9] = [
+        m[4]*m[8]-m[5]*m[7],m[2]*m[7]-m[1]*m[8],m[1]*m[5]-m[2]*m[4],
+        m[5]*m[6]-m[3]*m[8],m[0]*m[8]-m[2]*m[6],m[2]*m[3]-m[0]*m[5],
+        m[3]*m[7]-m[4]*m[6],m[1]*m[6]-m[0]*m[7],m[0]*m[4]-m[1]*m[3]
+    ]
+    let det = m[0]*a[0]+m[1]*a[3]+m[2]*a[6]
+    if det == 0.0 || !det.is_finite() { return .None }
+    for i in 0..9 { a[i] /= det }
+    .Some(a)
+}
+
+priv fn warp(src:raster.Bitmap,s:base.Rect,d:base.Rect,k:f32,m:[f32;9],w:u32,h:u32) -> raster.Bitmap {
+    let out = raster.Bitmap.new(w,h)
+    let stride = src.w.to_u64()*4
+    for y in 0..out.h {
+        let py = d.y+(y.to_f32()+0.5)/k
+        for x in 0..out.w {
+            let px = d.x+(x.to_f32()+0.5)/k
+            let z = m[6]*px+m[7]*py+m[8]
+            if !(z > 0.0) { continue }
+            let u = ((m[0]*px+m[1]*py+m[2])/z-s.x)*k-0.5
+            let v = ((m[3]*px+m[4]*py+m[5])/z-s.y)*k-0.5
+            // Source has a transparent gutter; don't clamp outside it.
+            if !(u >= 0.0 && u < src.w.to_f32()-1.0 && v >= 0.0 && v < src.h.to_f32()-1.0) { continue }
+            let i = v.floor().to_u64()*stride+u.floor().to_u64()*4
+            let j = (y.to_u64()*w.to_u64()+x.to_u64())*4
+            let fx = u-u.floor()
+            let fy = v-v.floor()
+            for c in 0u64..4 {
+                let t = src.px[i+c].to_f32()*(1.0-fx)+src.px[i+c+4].to_f32()*fx
+                let b = src.px[i+stride+c].to_f32()*(1.0-fx)+src.px[i+stride+c+4].to_f32()*fx
+                out.px[j+c] = (t*(1.0-fy)+b*fy+0.5).to_u8()
+            }
+        }
+    }
+    move out
+}
+
+priv fn paint_projection(mut p:Painter,mut db:fonts.FontDb,v:View,ix:u32,r:base.Rect,q:Projection) {
+    let .Some(inv) = plane_inverse(q.m) else { return }
+    let k = clamp3(scale_of(p.m),0.125,8.0)
+    let src = snap(grow(q.src,2.0/k),k)
+    let dst = snap(grow(v.scene.items[ix].reach,1.0/k).intersect(p.cull),k)
+    if src.is_empty() || dst.is_empty() { return }
+    let sw = (src.w*k).round().to_u32()
+    let sh = (src.h*k).round().to_u32()
+    let w = (dst.w*k).round().to_u32()
+    let h = (dst.h*k).round().to_u32()
+    let cost = sw.to_u64()*sh.to_u64()+w.to_u64()*h.to_u64()
+    if sw > 65535 || sh > 65535 || w > 65535 || h > 65535 || cost > p.project_budget { return }
+    p.project_budget -= cost
+    let old = std.mem.replace(mut p.c,Device { canvas:raster.Canvas.new(sw,sh) })
+    let before = State { m:p.m,cull:p.cull }
+    let lcd = p.lcd
+    p.lcd = false
+    p.c.economy = old.economy
+    p.m = scaling(k,k).mul(translate(-src.x,-src.y))
+    p.c.concat(p.m)
+    p.cull = src
+    paint_plane(mut p,mut db,v,ix,r)
+    let layer = std.mem.replace(mut p.c,move old)
+    p.m = before.m
+    p.cull = before.cull
+    p.lcd = lcd
+    let bm = warp(layer.canvas.finish(),src,dst,k,inv,w,h)
+    if p.c.record { p.c.ops.push(.Bitmap(move bm,dst,1.0)) }
+    else { draw_bitmap(mut p.c.canvas,bm,dst,rect(0.0,0.0,1.0,1.0),.Smooth,1.0) }
+}

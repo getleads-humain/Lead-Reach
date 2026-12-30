@@ -1,0 +1,31 @@
+namespace css
+
+test "computed filters have numbers, defaults and a colour" {
+    let cases: Vec<(str, str)> = [
+        ("brightness(110%) contrast(90%)", "brightness(1.1) contrast(0.9)"), ("saturate(180%) blur(20px)", "saturate(1.8) blur(20px)")
+        ("grayscale(100%)", "grayscale(1)"), ("grayscale()", "grayscale(1)"), ("invert(1.5)", "invert(1)"), ("opacity(150%)", "opacity(1)"), ("brightness(150%)", "brightness(1.5)")
+        ("blur()", "blur(0px)"), ("hue-rotate()", "hue-rotate(0deg)"), ("url(#a) sepia(20%)", "url(\"#a\") sepia(0.2)"), ("none", "none")
+        ("drop-shadow(1px 2px)", "drop-shadow(rgb(255, 0, 0) 1px 2px 0px)"), ("drop-shadow(0 0 0.5em blue)", "drop-shadow(rgb(0, 0, 255) 0px 0px 8px)")
+        ("drop-shadow(1px 1px color(srgb 1 0 0))", "drop-shadow(color(srgb 1 0 0) 1px 1px 0px)")
+    ]
+    for c in cases {
+        let d = dom.Document.new()
+        let a = d.create_element("div")
+        d.append(d.root, a)
+        d.set_attr(a, base.atom.STYLE, "color:red; filter:${c.0}; backdrop-filter:${c.0}")
+        let e = Engine.new(Media {})
+        let s = e.style_all(mut d)
+        assert computed_text(s, a, .None, "filter") == c.1
+        assert computed_text(s, a, .None, "backdrop-filter") == c.1
+    }
+}
+
+test "the shadow of a computed filter keeps a current colour that sRGB cannot hold" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    d.set_attr(a, base.atom.STYLE, "color:color(display-p3 1 0 0); filter:drop-shadow(1px 2px)")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s, a, .None, "filter") == "drop-shadow(color(display-p3 1 0 0) 1px 2px 0px)"
+}

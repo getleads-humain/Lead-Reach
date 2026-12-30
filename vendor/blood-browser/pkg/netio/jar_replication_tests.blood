@@ -1,0 +1,182 @@
+namespace net
+
+test "local cookie mutations survive incoming replication before publication" {
+    let a = Jar.new()
+    let b = Jar.new()
+    let front: Vec<Cookie> = []
+    a.watch_changes()
+    b.watch_changes()
+    let u = std.url.parse("https://site.test/")?
+    a.set_line(u,"a=one; Path=/",.Script,.Same,true,100)
+    b.set_line(u,"b=two; Path=/; HttpOnly",.Http,.Same,true,100)
+    let first = a.take_changes()
+    assert first.len() == 1 && first[0].name == "a"
+    front = merge_cookie_changes(move front,first,100)
+    b.clear()
+    for c in front { b.put(c.clone(),100) }
+    let second = b.take_changes()
+    assert second.len() == 1 && second[0].name == "b" && second[0].http_only
+    front = merge_cookie_changes(move front,second,100)
+    a.clear(); b.clear()
+    for c in front { a.put(c.clone(),100); b.put(c.clone(),100) }
+    assert front.len() == 2 && a.all(100) == front && b.all(100) == front
+    assert a.take_changes().is_empty() && b.take_changes().is_empty()
+    a.set_line(u,"a=; Path=/; Max-Age=0",.Script,.Same,true,100)
+    let removed = a.take_changes()
+    assert removed.len() == 1 && removed[0].expires == .Some(100)
+    front = merge_cookie_changes(move front,removed,100)
+    b.clear()
+    for c in front { b.put(c.clone(),100) }
+    assert front.len() == 1 && front[0].name == "b"
+    assert b.all(100).len() == 1 && b.take_changes().is_empty()
+}
+
+test "cookie mutation identity preserves paths, host scope and partition ancestor" {
+    let base = Cookie { name:"k",value:"one",domain:"site.test",secure:true,host_only:true }
+    let jar = Jar.new()
+    jar.watch_changes()
+    jar.put(base.clone(),100,true)
+    let domain = base.clone()
+    domain.host_only = false
+    jar.put(domain.clone(),100,true)
+    let path = base.clone()
+    path.path = "/child"
+    jar.put(path.clone(),100,true)
+    let partition = base.clone()
+    partition.partition = "https://top.test"
+    jar.put(partition.clone(),100,true)
+    let ancestor = partition.clone()
+    ancestor.cross_site_ancestor = true
+    jar.put(ancestor.clone(),100,true)
+    assert !same_cookie(base,domain) && !same_cookie(base,path)
+    assert !same_cookie(base,partition) && !same_cookie(partition,ancestor)
+    let changes = jar.take_changes()
+    assert changes.len() == 5 && jar.all(100).len() == 5
+    let gone = partition.clone()
+    gone.expires = .Some(0)
+    jar.put(move gone,100)
+    assert jar.all(100).len() == 4 && jar.all(100).contains(ancestor)
+    assert jar.take_changes().is_empty()
+}
+
+test "ordered cookie echoes converge after an incoming write replaces a pending local value" {
+    let a = Jar.new()
+    let b = Jar.new()
+    a.watch_changes(); b.watch_changes()
+    let u = std.url.parse("https://site.test/")?
+    a.set_line(u,"key=first",.Script,.Same,true,100)
+    b.set_line(u,"key=last",.Script,.Same,true,100)
+    let first = a.take_changes()
+    a.clear(); b.clear()
+    for c in first { a.put(c.clone(),100); b.put(c.clone(),100) }
+    // The incoming value must not erase the unpublished local operation.
+    let pending = b.take_changes()
+    assert pending.len() == 1 && pending[0].value == "last"
+    for c in pending { a.put(c.clone(),100); b.put(c.clone(),100) }
+    assert a.all(100)[0].value == "last" && b.all(100)[0].value == "last"
+    assert a.take_changes().is_empty() && b.take_changes().is_empty()
+}
+
+test "a new value supersedes an expiry removal with the same cookie scope" {
+    let jar = Jar.new()
+    jar.watch_changes()
+    let u = std.url.parse("https://site.test/")?
+    jar.set_line(u,"key=old; Max-Age=1",.Http,.Same,true,100)
+    let _ = jar.take_changes()
+    jar.set_line(u,"key=new",.Http,.Same,true,102)
+    let changes = jar.take_changes()
+    assert changes.len() == 1 && changes[0].expires.is_none() && changes[0].value == "new"
+    let peer = Jar.new()
+    for c in changes { peer.put(c.clone(),102) }
+    assert peer.all(102).len() == 1 && peer.all(102)[0].value == "new"
+}
+
+test "repeated cookie writes coalesce without dropping distinct removals" {
+    let jar = Jar.new()
+    jar.watch_changes()
+    let u = std.url.parse("https://site.test/")?
+    for i in 0..10000 { jar.set_line(u,"key=$i",.Script,.Same,true,100) }
+    let changes = jar.take_changes()
+    assert changes.len() == 1 && changes[0].value == "9999"
+    jar.set_line(u,"first=1",.Script,.Same,true,100)
+    jar.set_line(u,"first=; Max-Age=0",.Script,.Same,true,100)
+    jar.set_line(u,"second=; Max-Age=0",.Script,.Same,true,100)
+    let removed = jar.take_changes()
+    assert removed.len() == 3 && removed[0].name == "first" && removed[1].name == "first" && removed[2].name == "second"
+    assert removed[0].expires.is_none() && removed[1].expires == .Some(100) && removed[2].expires == .Some(100)
+}
+
+test "an expired local cookie cannot delete a peer renewal when writing another key" {
+    let stale = Jar.new()
+    let front = Jar.new()
+    stale.watch_changes()
+    let u = std.url.parse("https://site.test/")?
+    stale.set_line(u,"key=old; Max-Age=1",.Http,.Same,true,100)
+    let _ = stale.take_changes()
+    front.set_line(u,"key=renewed",.Http,.Same,true,101)
+    stale.set_line(u,"other=1",.Script,.Same,true,102)
+    for c in stale.take_changes() { front.put(c.clone(),102) }
+    let all = front.all(102)
+    assert all.len() == 2 && all[0].name == "key" && all[0].value == "renewed"
+}
+
+
+test "cookie deletion and recreation retain their new position at the domain limit" {
+    let jar = Jar.new()
+    let u = std.url.parse("https://site.test/")?
+    for i in 0..180 { jar.set_line(u,"k$i=old; Path=/",.Script,.Same,true,100) }
+    let front = jar.all(100)
+    jar.watch_changes()
+    jar.set_line(u,"k0=; Path=/; Max-Age=0",.Script,.Same,true,100)
+    jar.set_line(u,"k0=new; Path=/",.Script,.Same,true,100)
+    jar.set_line(u,"extra=1; Path=/",.Script,.Same,true,100)
+    let changes = jar.take_changes()
+    assert changes.len() == 3 && changes[0].expires == .Some(100)
+    let all = merge_cookie_changes(move front,changes,100)
+    assert all == jar.all(100) && all.len() == 180
+    assert all[0].name == "k2" && all[178].name == "k0" && all[179].name == "extra"
+}
+
+test "a temporary new cookie keeps its capacity eviction when later deleted" {
+    let jar = Jar.new()
+    let u = std.url.parse("https://site.test/")?
+    for i in 0..180 { jar.set_line(u,"k$i=old",.Script,.Same,true,100) }
+    let front = jar.all(100)
+    jar.watch_changes()
+    jar.set_line(u,"temporary=1",.Script,.Same,true,100)
+    jar.set_line(u,"temporary=; Max-Age=0",.Script,.Same,true,100)
+    let changes = jar.take_changes()
+    assert changes.len() == 2
+    let all = merge_cookie_changes(move front,changes,100)
+    assert all == jar.all(100) && all.len() == 179 && all[0].name == "k1"
+}
+
+test "distinct cookie removals drain in bounded ordered batches without losing a peer deletion" {
+    let local = Jar.new()
+    local.watch_changes()
+    let peer = Jar.new()
+    let u = std.url.parse("https://site.test/")?
+    let other = std.url.parse("https://other.test/")?
+    for i in 0..180 { peer.set_line(u,"k$i=peer",.Http,.Same,true,100) }
+    peer.set_line(other,"keep=peer",.Http,.Same,true,100)
+    let front = peer.all(100)
+    let sent: u64 = 0
+    let batches: u64 = 0
+    for i in 0..1025 {
+        local.set_line(u,"k$i=; Max-Age=0",.Script,.Same,true,100)
+        let full = local.take_full_changes()
+        assert local.changes.len() < COOKIE_CHANGE_BATCH
+        if !full.is_empty() {
+            assert full.len() == COOKIE_CHANGE_BATCH
+            assert full[0].name == "k$sent"
+            sent += full.len()
+            batches += 1
+            front = merge_cookie_changes(move front,full,100)
+        }
+    }
+    let tail = local.take_changes()
+    assert batches == 8 && sent == 1024 && tail.len() == 1 && tail[0].name == "k1024"
+    front = merge_cookie_changes(move front,tail,100)
+    assert front.len() == 1 && front[0].domain == "other.test" && front[0].name == "keep"
+    assert local.all(100).is_empty() && local.take_changes().is_empty()
+}

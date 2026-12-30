@@ -1,0 +1,178 @@
+namespace web
+
+/// Shared with frames. No heap references: a frame has its own JS runtime.
+pub struct NetworkState {
+    pub objects: Map<str, Blob> = Map.new()
+    priv opaque_creators: Map<str,u32> = Map.new()
+    pub sequence: u64 = 0
+    pub modules: Map<u32,u32> = Map.new()
+    priv links: Map<u32,StreamLink> = Map.new()
+    priv next_link: u32 = 0
+    priv encodings: Vec<LegacyIndex> = []
+    pub stream_roots: Map<u64,u32> = Map.new()
+    pub keepalive: u64 = 0
+    /// Of the body made last: whether files or blobs are part of a form in it, and where the contents of
+    /// those from disk are (start, length). Clients of the DevTools aren't sent these.
+    pub body_files: Option<Vec<(u64, u64)>> = .None
+    pub persistent: Set<u64> = Set.new()
+}
+
+priv fn fetch_nonce(mut h: Host) -> str {
+    h.network.sequence = h.network.sequence.wrapping_add(1)
+    let seed = std.bytes.Bytes.new()
+    seed.push_str("web-object-id")
+    seed.push_bytes(h.io.seed)
+    seed.push_u64_le(h.network.sequence)
+    seed.push_u64_le(std.perf.now_ns())
+    let b = std.hash.blake3(seed)
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let hex = std.enc.hex_str(b[..16])
+    "${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..]}"
+}
+
+/// An object URL has the origin of the page that made it, which it names.
+priv fn fetch_origin(url: str) -> str {
+    if url.starts_with("blob:") && url.len() > 5 && !url[5..].starts_with("blob:") { return fetch_origin(url[5..]) }
+    if (try std.url.parse(url)) is .Ok(u) { return u.origin() }
+    "null"
+}
+/// The page a request is made for, whose origin decides about CORS and cookies. A worker from an object
+/// URL acts for the page that made it.
+priv fn requesting_page(d: dom.Document) -> str {
+    if !d.url.starts_with("blob:") { return d.url.clone() }
+    let from = fetch_origin(d.url)
+    if from == "null" { d.url.clone() } else { "$from/" }
+}
+priv fn strip_fragment(url: str) -> str { base.own(url[..url.find("#") ?? url.len()]) }
+
+/// Blob URLs in about:blank and srcdoc inherit the creator principal.
+/// Two opaque principals do not become equal just because both print null.
+/// A worker loaded from such a URL inherits the same identity.
+priv fn blob_principal(h:Host) -> u32 {
+    let doc = h.at
+    for _i in 0..h.platform.workers.len() {
+        let .Some(ix) = h.platform.workers.find_index({ w => w.doc == doc && w.url.starts_with("blob:") }) else { break }
+        doc = h.platform.workers[ix].owner
+    }
+    frame_principal(h,doc)
+}
+
+priv fn blob_access(h:Host, key:str) -> bool {
+    let origin = fetch_origin(key)
+    let ix = h.platform.realm.worker_ix
+    let current = if ix < h.platform.workers.len() { h.platform.workers[ix].origin.clone() } else { frame_origin(h,h.at) }
+    if current != origin { return false }
+    origin != "null" || h.network.opaque_creators.lookup(key) == .Some(blob_principal(h))
+}
+
+pub fn URL_create_object_url(mut rt: js.Runtime, obj: Handle) -> str {
+    let origin = WindowOrWorkerGlobalScope_origin(rt)
+    let key = "blob:$origin/${fetch_nonce(mut rt.host)}"
+    let b = rt.host.slots.blob.at[obj.ix].clone()
+    rt.charge(b.data.len())
+    if origin == "null" {
+        let creator = blob_principal(rt.host)
+        rt.host.network.opaque_creators.insert(key.clone(),creator)
+    }
+    rt.host.network.objects.insert(key.clone(), move b)
+    key
+}
+pub fn URL_revoke_object_url(mut rt: js.Runtime, url: str) {
+    if blob_access(rt.host,url) {
+        let _ = rt.host.network.objects.remove(url)
+        let _ = rt.host.network.opaque_creators.remove(url)
+    }
+}
+
+priv fn blob_range(raw: str, len: u64) -> Option<(u64,u64)> {
+    let .Ok(eq) = try raw.find("=") else { return .None }
+    if len == 0 || http_trim(raw[..eq]) != "bytes" { return .None }
+    let .Ok(split) = try raw.find_from("-",eq+1) else { return .None }
+    let left = http_trim(raw[eq+1..split])
+    let right = http_trim(raw[split+1..])
+    if left.is_empty() && right.is_empty() { return .None }
+    for value in [left.clone(),right.clone()] {
+        for i in 0..value.len() { if value.byte(i) < 48 || value.byte(i) > 57 { return .None } }
+    }
+    let last = if right.is_empty() { len-1 } else { std.num.parse_u64(right) ?? std.u64.MAX }
+    let a = if left.is_empty() { len.saturating_sub(last) } else { std.num.parse_u64(left) ?? std.u64.MAX }
+    let b = if left.is_empty() { len } else { std.num.min(len,last.saturating_add(1)) }
+    if a >= b { .None } else { .Some((a,b)) }
+}
+
+/// Queue a synthetic response, not a data URL. This preserves the origin,
+/// URL, asynchronous ordering, and a snapshot even if immediately revoked.
+priv fn blob_request(mut h: Host, req: net.Request, frame_blob: bool) -> net.ReqId {
+    let id = h.io.fresh_id()
+    let url = strip_fragment(req.url)
+    if req.method == "GET" && (blob_access(h,url) || req.dest is .Frame && frame_blob) && h.network.objects.get_view(url) is .Some(b) {
+        { let part = b.clone(); blob_response(mut h,id,req,part,move url) }
+    } else {
+        h.backlog.push(.Failed { id, kind: .NotFound, message: "Invalid blob URL" })
+    }
+    id
+}
+
+/// Answer from the object. Clients that watch the network see it like any other request.
+priv fn blob_response(mut h: Host, id: net.ReqId, req: net.Request, b: Blob, move url: str) {
+    if !(h.io.tap.mode is .Off) {
+        let at = h.io.now_ms()
+        h.io.tap.notes.push(.Start { id,req:req.clone(),held:false,at })
+    }
+    let len = b.data.len()
+    let start: u64 = 0
+    let end = len
+    let status: u16 = 200
+    let headers: Vec<net.Header> = [net.Header { name:"content-type",value:net.normalized_mime(b.mime) ?? "" }]
+    if fetch_header(req.headers,"range") is .Some(range) {
+        let .Some(bounds) = blob_range(range,len) else {
+            h.service_emit(.Failed { id,kind:.Protocol,message:"Invalid blob range" })
+            return
+        }
+        start = bounds.0
+        end = bounds.1
+        status = 206
+        headers.push(net.Header { name:"content-range",value:"bytes $start-${end-1}/$len" })
+    }
+    headers.push(net.Header { name:"content-length",value:"${end-start}" })
+    let text = if status == 200 { "OK" } else { "Partial Content" }
+    let head = net.Head { status, status_text:move text, url:move url, redirected:false, headers:move headers, protocol:"blob" }
+    h.service_emit(.Head { id,head:move head })
+    h.service_emit(.Done { id,bytes:b.data.slice(start,end) })
+}
+
+/// Resolving a blob: URL captures the object at Request construction or
+/// XHR.open. Revocation affects future resolutions, not these URL records.
+priv fn blob_snapshot(mut rt: js.Runtime, url: str) -> js.Value {
+    if !url.starts_with("blob:") { return js.NULL }
+    let key = strip_fragment(url)
+    if !blob_access(rt.host,key) { return js.NULL }
+    let .Some(blob) = rt.host.network.objects.lookup(key) else { return js.NULL }
+    rt.charge(blob.data.len())
+    let b = add_blob(mut rt,move blob)
+    wrap_blob(mut rt,b)
+}
+priv fn submit_request(mut rt: js.Runtime, move req: net.Request, api: u32, token: u32, snapshot: js.Value) -> net.ReqId {
+    if !rt.host.observe { return submit_raw(mut rt, move req, api, token, snapshot) }
+    let url = req.url.clone()
+    let method = req.method.clone()
+    let id = submit_raw(mut rt, move req, api, token, snapshot)
+    let cause = rt.host.cause
+    rt.host.changes.request(cause.action, id.raw, url, method)
+    if rt.host.loads.index_of_opt(id.raw) is .Some(i) {
+        rt.host.loads.with_value_mut(i, { mut pending => pending.cause = cause })
+    }
+    id
+}
+
+priv fn submit_raw(mut rt: js.Runtime, move req: net.Request, api: u32, token: u32, snapshot: js.Value) -> net.ReqId {
+    if !snapshot.is_object() || req.method != "GET" { return rt.host.fetch(move req,api,token) }
+    let b = value_handle(rt,snapshot)
+    let id = rt.host.io.fresh_id()
+    let part = rt.host.slots.blob.at[b.ix].clone()
+    blob_response(mut rt.host,id,req,part,strip_fragment(req.url))
+    rt.host.loads.insert(id.raw,Pending { doc:rt.host.at,what:.Bound { api,token } })
+    rt.host.active += 1
+    id
+}

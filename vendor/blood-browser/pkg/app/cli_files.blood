@@ -1,0 +1,44 @@
+namespace app
+
+/// The same limit as for the script files of `run`.
+priv const OPTION_FILE_MAX: u64 = 1_048_576
+
+/// The text of an option that takes JavaScript or JSON: `@FILE` reads a file, `@-` standard input,
+/// and anything else is the text itself. JSON can't start with @, and a script that does can have a
+/// space before it. Only one option can read standard input: `stdin` holds the name of the one that did.
+/// Tolerates the byte order mark that Windows editors and shells add; JSON and JavaScript allow CRLF.
+priv fn option_text(name: str, given: str, mut stdin: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { ApiError, std.sys.IoError } {
+    if !given.starts_with("@") { return given.clone() }
+    let path = base.own(given[1..])
+    if path == "" { fail bad("--$name needs a file name after @, or - for standard input") }
+    let shown = if path == "-" { "standard input" } else { path.clone() }
+    // Read one extra byte to distinguish an exact fit from overflow.
+    let buf = std.bytes.Bytes.new()
+    if path == "-" {
+        if stdin != "" { fail bad("--$stdin and --$name can't both read standard input") }
+        stdin = name.clone()
+        while buf.len() <= OPTION_FILE_MAX {
+            let remaining = OPTION_FILE_MAX + 1 - buf.len()
+            if std.sys.Stdio.read_in_max(mut buf, remaining)? == 0 { break }
+        }
+    } else {
+        // Reject known oversized files early. Streams and growing files still need a read cap.
+        if std.sys.Fs.stat(path)?.len > OPTION_FILE_MAX { fail bad("--$name: $shown is over 1 MiB") }
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while buf.len() <= OPTION_FILE_MAX {
+            let remaining = OPTION_FILE_MAX + 1 - buf.len()
+            let n = std.sys.Fs.read_some_max(fd, mut buf, remaining) catch {
+                std.sys.IoError { kind, .. } => fail std.sys.io(kind, path)
+            }
+            if n == 0 { break }
+        }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > OPTION_FILE_MAX { fail bad("--$name: $shown is over 1 MiB") }
+    let text = std.text.from_utf8_slice(bytes) ?? fail bad("--$name: $shown isn't UTF-8")
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    // An empty script or specification would make the last URL take its place.
+    if text[start..].trim() == "" { fail bad("--$name: $shown is empty") }
+    base.own(text[start..])
+}

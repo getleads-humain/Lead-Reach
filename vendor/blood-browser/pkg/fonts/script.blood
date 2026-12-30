@@ -1,0 +1,138 @@
+/// Scripts (UAX 24).
+namespace fonts
+
+/// A script, as the `SCRIPT_CODE_` constants name them (`SCRIPT_CODE_LATN`, `SCRIPT_CODE_ARAB`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Script { pub ix: u8 }
+
+/// Script tags are four bytes in font order. Try the newer tag first when nonzero.
+pub fn Script.tag(s: Script) -> u32 { SCRIPT_OT[s.index()] }
+pub fn Script.new_tag(s: Script) -> u32 { SCRIPT_OT2[s.index()] }
+pub fn Script.iso(s: Script) -> u32 { SCRIPT_ISO[s.index()] }
+
+priv fn Script.index(s: Script) -> u64 {
+    if s.ix.to_u32() < SCRIPT_COUNT { s.ix.to_u64() } else { SCRIPT_CODE_ZZZZ.ix.to_u64() }
+}
+
+pub fn script(c: u32) -> Script {
+    let id = script_of(c).to_u32()
+    if id < SCRIPT_COUNT { return Script { ix: id.to_u8() } }
+    Script { ix: SCX[SCX_OFF[(id - SCRIPT_COUNT).to_u64()].to_u64()] }
+}
+
+/// All scripts a character may be used with, including a singleton for a plain script.
+pub fn script_extensions(c: u32) -> Vec<Script> {
+    let set: Vec<u8> = []
+    extensions(c, mut set)
+    let out: Vec<Script> = []
+    for ix in set { out.push(Script { ix }) }
+    out
+}
+
+priv fn extensions(c: u32, mut set: Vec<u8>) {
+    set.clear()
+    let id = script_of(c).to_u32()
+    if id < SCRIPT_COUNT {
+        set.push(id.to_u8())
+    } else {
+        let i = SCX_OFF[(id - SCRIPT_COUNT).to_u64()].to_u64()
+        for j in 0..SCX[i + 1].to_u64() { set.push(SCX[i + 2 + j]) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScriptRun { pub start: u32, pub end: u32, pub script: Script }
+
+/// Maximal compatible runs in logical byte order. Common and Inherited are wildcards unless
+/// constrained by Script_Extensions. Matched punctuation goes with the opening context.
+/// A mark belonging to a grapheme never splits it from its base.
+pub fn script_runs(text: str) -> Vec<ScriptRun> {
+    let out: Vec<ScriptRun> = []
+    let brackets: Vec<(u32, u64)> = []
+    let set: Vec<u8> = []
+    let active: Vec<u8> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = decode_at(text, i) & 0xFF_FFFF
+        extensions(c, mut set)
+        let kind = bidi_of(c) & BIDI_BRACKETS
+        if kind == 0x40 {
+            let k = brackets.len()
+            while k > 0 {
+                k -= 1
+                let (close, run) = brackets[k]
+                if close == c || (close == 0x3009 && c == 0x232A) || (close == 0x232A && c == 0x3009) {
+                    set.clear()
+                    if run < out.len() { set.push(out[run].script.ix) }
+                    brackets.truncate(k)
+                    break
+                }
+            }
+        }
+        if set.len() > 0 && set[0] > SCRIPT_CODE_ZINH.ix {
+            let keep: u64 = 0
+            for j in 0..active.len() {
+                let ix = active[j]
+                if set.contains(ix) {
+                    active[keep] = ix
+                    keep += 1
+                }
+            }
+            if keep == 0 {
+                if active.len() > 0 {
+                    out.push(ScriptRun { start: start.to_u32(), end: i.to_u32(), script: Script { ix: active[0] } })
+                    start = i
+                }
+                active.clear()
+                for ix in set { active.push(ix) }
+            } else {
+                active.truncate(keep)
+            }
+        }
+        if kind == 0x20 && brackets.len() < 128 { brackets.push((bidi_mirror(c), out.len())) }
+        i = next_cluster(text, i)
+    }
+    if i > start {
+        let s = if active.len() == 0 { SCRIPT_CODE_ZYYY } else { Script { ix: active[0] } }
+        out.push(ScriptRun { start: start.to_u32(), end: i.to_u32(), script: s })
+    }
+    out
+}
+
+/// Font preference for one extended grapheme cluster, not an RGI sequence validator.
+/// Text presentation wins over the default; emoji presentation also works on text-default bases.
+pub fn wants_emoji(cluster: str) -> bool {
+    let first = true
+    let base: u8 = 0
+    let key = false
+    let joined = false
+    for c in cluster.chars() {
+        if first {
+            first = false
+            base = emoji_of(c)
+            key = c == 35 || c == 42 || (c >= 48 && c <= 57)
+        } else if c == 0xFE0E {
+            return false
+        } else if c == 0xFE0F && base & 1 != 0 {
+            return true
+        } else if c == 0x20E3 && key {
+            return true
+        } else if c == 0x200D {
+            joined = true
+        } else if (joined && base & 16 != 0 && emoji_of(c) & 16 != 0)
+            || (base & 8 != 0 && emoji_of(c) & 4 != 0) {
+            return true
+        }
+    }
+    base & 2 != 0
+}
+
+/// Byte length of an initial emoji cluster (zero for ordinary text).
+pub fn emoji_len(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let ch = std.text.decode_char(text, 0).c
+    if emoji_of(ch) & 1 == 0 { return 0 }
+    let end = next_cluster(text, 0)
+    if wants_emoji(text[..end]) { end } else { 0 }
+}

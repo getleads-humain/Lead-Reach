@@ -1,0 +1,23 @@
+namespace web
+
+test "image maps: the area under a point is hit, by shape and in order" {
+    let p = input_page("<img usemap='#m' style='position:absolute;left:0;top:0;width:100px;height:100px'><map name=m><area id=c shape=circle coords='50,50,20' href='#c'><area id=t shape=poly coords='0,0,30,0,0,30' href='#t'><area id=r coords='70,100,100,70' href='#r'></map>")?
+    defer p.close()
+    assert p.evaluate("[[50,50],[5,5],[28,28],[90,90],[50,90]].map(p=>document.elementFromPoint(...p).id||'-').join()")? == "\"c,t,-,r,-\""
+    p.click_at(50.0,50.0)?
+    assert p.host.doc.url == "https://events.test/#c"
+}
+
+test "image maps: Chrome border-box coordinates, ASCII whitespace and transforms" {
+    let p = input_page("<img usemap='#one' style='position:absolute;left:20px;top:10px;width:100px;height:100px;border:5px solid;padding:7px'><map name=one><area id=one shape=rect coords='10&#9;10&#10;30&#13;30&#12;' href='#one'><area id=one_default shape=default></map><img usemap='#two' style='position:absolute;left:150px;top:20px;width:50px;height:50px;transform:translate(30px,20px) scale(2);transform-origin:0 0'><map name=two><area id=two shape=rect coords='10,10,30,30'><area id=two_default shape=default></map>")?
+    defer p.close()
+    assert p.evaluate("[[42,32],[30,20],[220,80],[190,50],[52,42],[21,12],[32,22]].map(p=>document.elementFromPoint(...p).id).join()")? == "\"one,one,two,two_default,one_default,one_default,one\""
+    p.click_at(42.0,32.0)?
+    assert p.host.doc.url == "https://events.test/#one"
+}
+
+test "image maps: malformed coordinates and a negative radius do not hit" {
+    let p = input_page("<img usemap='#m' style='position:absolute;left:0;top:0;width:100px;height:100px'><map name=m><area id=bad shape=rect coords='nope,0,50,50'><area id=negative shape=circle coords='50,50,-5'><area id=good shape=rect coords='10,10,30,30'><area id=fall shape=default></map>")?
+    defer p.close()
+    assert p.evaluate("[[20,20],[50,50]].map(p=>document.elementFromPoint(...p).id).join()")? == "\"good,fall\""
+}

@@ -1,0 +1,138 @@
+namespace web
+
+test "scoped registries: shadow parsing, direct construction and late upgrades use the right definition" {
+    let p = input_page("<div id=h></div><x-one></x-one>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    assert p.evaluate("""
+        var r = new CustomElementRegistry(), s = h.attachShadow({mode:'open', customElementRegistry:r});
+        class Global extends HTMLElement {}
+        class Local extends HTMLElement {}
+        customElements.define('x-one', Global);
+        s.innerHTML = '<p><x-one></x-one></p>';
+        var x = s.querySelector('x-one'), y = document.querySelector('x-one');
+        var before = x instanceof Global;
+        r.define('x-one', Local);
+        var z = document.createElement('x-one', {customElementRegistry:r});
+        var threw = false; try {new Local()} catch(e) {threw = e instanceof TypeError}
+        !before && threw && x instanceof Local && z instanceof Local && y instanceof Global &&
+        z.customElementRegistry === r && x.customElementRegistry === r && document.customElementRegistry === customElements &&
+        r.getName(Global) === null && r.get('x-one') === Local && customElements.get('x-one') === Global
+    """)? == "true"
+}
+
+test "scoped registries: explicit null, initialize boundaries and independent promises" {
+    let p = input_page("<div id=h></div>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    assert p.evaluate("""
+        var r = new CustomElementRegistry(), other = new CustomElementRegistry();
+        var s = h.attachShadow({mode:'open', customElementRegistry:null});
+        s.innerHTML = '<x-one></x-one>';
+        var x = s.firstChild, child = x.attachShadow({mode:'open', customElementRegistry:null});
+        var log = [];
+        class C extends HTMLElement { constructor() {super(); log.push('made')} }
+        r.whenDefined('x-one').then(() => log.push('defined'));
+        other.whenDefined('x-one').then(() => log.push('other'));
+        r.define('x-one', C);
+        var blank = x.customElementRegistry === null && !(x instanceof C);
+        r.initialize(s);
+        other.initialize(s);
+        blank && x instanceof C && x.customElementRegistry === r && child.customElementRegistry === null
+    """)? == "true"
+    assert p.evaluate("log.join()")? == "\"made,defined\""
+}
+
+test "registry: fragments construct off tree, but a parser boundary stays uninitialized" {
+    let p = input_page("")?
+    defer p.close()
+    assert p.evaluate("""
+        var r = new CustomElementRegistry();
+        class X extends HTMLElement {}
+        r.define('x-tag', X);
+        var host = document.createElement('div', {customElementRegistry:r});
+        host.innerHTML = '<x-tag></x-tag><div customelementregistry><x-tag></x-tag></div>';
+        var one = host.firstChild, two = host.lastChild.firstChild;
+        var before = one instanceof X && !(two instanceof X) && two.customElementRegistry === null;
+        r.initialize(host.lastChild);
+        before && two instanceof X && two.customElementRegistry === r
+    """)? == "true"
+}
+
+test "registry: what a template holds is copied inert, and comes alive where it's put" {
+    let p = input_page("<template id=t><x-in></x-in></template><div id=o></div>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    assert p.evaluate("""
+        customElements.define('x-in', class extends HTMLElement { constructor() { super(); this.attachShadow({mode: 'open'}) } });
+        var c = t.content.cloneNode(true), log = [c.ownerDocument === document, String(c.firstChild.customElementRegistry)];
+        o.append(c);
+        log.push(o.firstChild.customElementRegistry === customElements, !!o.firstChild.shadowRoot);
+        var r = new CustomElementRegistry(), doc = new Document(), e = doc.createElement('b-c');
+        doc.appendChild(e); r.initialize(doc); e.innerHTML = '<a-b></a-b>';
+        log.push(e.firstChild.customElementRegistry === r);
+        log.join()
+    """)? == "\"false,null,true,true,true\""
+}
+
+test "slots: a pointer on slotted text is the slot's, and lists show what is around it first" {
+    let p = input_page("<my-link>Sign up</my-link><script>customElements.define('my-link', class extends HTMLElement { constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = '<a><slot></slot></a>' } })</script>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("""
+        var host = document.querySelector('my-link'), root = host.shadowRoot, a = root.querySelector('a'), path = '';
+        a.addEventListener('click', e => { path = e.composedPath().slice(0, 2).map(x => x.tagName).join() });
+        var r = host.getBoundingClientRect(), x = r.x + 5, y = r.y + 5; 1
+    """)?
+    assert p.evaluate("[root.elementsFromPoint(x, y).slice(0, 2).map(e => e.tagName), root.elementFromPoint(x, y).tagName, document.elementsFromPoint(x, y)[0].tagName].join()")? == "\"A,MY-LINK,MY-LINK,MY-LINK\""
+}
+
+test "aria: elements named by a script or by ids, in one array while they're the same" {
+    let p = input_page("<b id=a>x</b><b id=b>y</b><i id=i aria-labelledby='a b none'></i>")?
+    defer p.close()
+    assert p.evaluate("""
+        var log = [i.ariaLabelledByElements.length, i.ariaLabelledByElements === i.ariaLabelledByElements, i.ariaOwnsElements];
+        i.ariaLabelledByElements = [b];
+        log.push(JSON.stringify(i.getAttribute('aria-labelledby')), i.ariaLabelledByElements[0] === b);
+        i.setAttribute('aria-labelledby', 'a');
+        log.push(i.ariaLabelledByElements[0] === a);
+        i.ariaLabelledByElements = null;
+        log.push(i.hasAttribute('aria-labelledby'), i.ariaActiveDescendantElement);
+        log.join()
+    """)? == "\"2,true,,\\\"\\\",true,true,false,\""
+}
+
+test "base: the first one counts, also when it changes or goes" {
+    let p = input_page("<base href='/docs/'><a id=k href=x>x</a>")?
+    defer p.close()
+    assert p.evaluate("""
+        var b = document.querySelector('base'), at = () => new URL(k.href).pathname, log = [at()];
+        b.setAttribute('href', '/other/'); log.push(at());
+        b.before(Object.assign(document.createElement('base'), {href: '/first/'})); log.push(at());
+        document.querySelector('base').remove(); log.push(at());
+        b.remove(); log.push(at());
+        log.join()
+    """)? == "\"/docs/x,/other/x,/first/x,/other/x,/x\""
+}
+
+test "registry: what is moved out of a template becomes custom, defined before or after" {
+    let define = "customElements.define('x-in',class extends HTMLElement{connectedCallback(){o.push('in')}});"
+    let made = "const t=document.createElement('template');t.innerHTML=' <x-in></x-in> ';"
+    for script in ["$define$made h.append(t.content)", "$made h.append(t.content);$define", "$define$made h.append(t.content.querySelector('x-in'))",
+        "$define$made h.replaceChildren(t.content)", "$define$made h.firstChild.replaceWith(t.content)", "$define$made const e=t.content.children[0];e.remove();h.append(e)",
+        "$define$made const v=document.createElement('div');v.append(t.content);h.append(v)",
+        "h.innerHTML='<template id=q><p><x-in></x-in></p></template>';h.append(q.content);$define",
+        // A custom element that fills itself from a template, as an upgrade.
+        "h.innerHTML='<x-out></x-out>';$define customElements.define('x-out',class extends HTMLElement{connectedCallback(){$made this.replaceChildren(t.content)}})"] {
+        let p = input_page("<div id=h><b></b></div>")?
+        defer p.close()
+        p.wait(.Load, 1000)?
+        let got = p.evaluate("(()=>{var o=[];{$script};const e=h.querySelector('x-in');return o.join()+' '+(e instanceof customElements.get('x-in'))+' '+(e.customElementRegistry===customElements)})()")?
+        assert "$script $got" == "$script \"in true true\""
+    }
+    // Still inert where it was, and in another template.
+    let p = input_page("<template id=a><x-in></x-in></template><template id=b></template>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    assert p.evaluate("var o=[];$define b.content.append(a.content);o.length+' '+(b.content.firstChild instanceof customElements.get('x-in'))")? == "\"0 false\""
+}

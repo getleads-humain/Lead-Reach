@@ -1,0 +1,672 @@
+/// Layer filters and the blurs behind them.
+namespace raster
+
+/// How far filters move or spread pixels: left, top, right, bottom of what they read beyond
+/// what they write.
+struct Reach { x0: i32, y0: i32, x1: i32, y1: i32 }
+
+priv fn spread_of(sigma: f32) -> i32 {
+    if !(sigma > 0.0) { return 0 }
+    imin(to_px((sigma * 3.0).ceil()) + 1, 2048)
+}
+
+fn filter_reach(fs: Vec<Filter>) -> Reach {
+    let r = Reach { x0: 0, y0: 0, x1: 0, y1: 0 }
+    for f in fs {
+        r = Reach { x0: imin(r.x0, 32768), y0: imin(r.y0, 32768), x1: imin(r.x1, 32768), y1: imin(r.y1, 32768) }
+        match f {
+            .Blur { x, y } => {
+                r.x0 += spread_of(x)
+                r.x1 += spread_of(x)
+                r.y0 += spread_of(y)
+                r.y1 += spread_of(y)
+            }
+            .Matrix(_) | .LinearMatrix(_) | .Noise(_) => {}
+            .DropShadow { dx, dy, sigma, .. } => {
+                let k = spread_of(sigma)
+                r.x0 += imax(0, k + imin(to_px(dx.ceil()), 8192))
+                r.x1 += imax(0, k - imax(to_px(dx.floor()), -8192))
+                r.y0 += imax(0, k + imin(to_px(dy.ceil()), 8192))
+                r.y1 += imax(0, k - imax(to_px(dy.floor()), -8192))
+            }
+            .Offset { dx, dy } => {
+                r.x0 += imax(0, imin(to_px(dx.ceil()), 8192))
+                r.x1 += imax(0, 0 - imax(to_px(dx.floor()), -8192))
+                r.y0 += imax(0, imin(to_px(dy.ceil()), 8192))
+                r.y1 += imax(0, 0 - imax(to_px(dy.floor()), -8192))
+            }
+        }
+    }
+    Reach { x0: imin(r.x0, 32768), y0: imin(r.y0, 32768), x1: imin(r.x1, 32768), y1: imin(r.y1, 32768) }
+}
+
+/// `ox`, `oy`: where the bitmap's corner is on the canvas.
+fn apply_filter(move b: Bitmap, f: Filter, ox: i32 = 0, oy: i32 = 0) -> Bitmap {
+    match f {
+        .Noise(n) => {
+            fill_noise(mut b, n, ox, oy)
+            b
+        }
+        .Blur { x, y } => {
+            blur_bitmap(mut b, x, y)
+            b
+        }
+        .Matrix(m) => {
+            color_matrix(mut b, m, false)
+            b
+        }
+        .LinearMatrix(m) => {
+            color_matrix(mut b, m, true)
+            b
+        }
+        .Offset { dx, dy } => shifted(b, dx, dy)
+        .DropShadow { dx, dy, sigma, color } => {
+            let s = shifted(b, dx, dy)
+            tint(mut s, premul(color))
+            blur_bitmap(mut s, sigma, sigma)
+            let n = s.w.to_u64() * 4
+            if n > 0 {
+                for y in 0..s.h.to_u64() { over_row(mut s.px[y * n..y * n + n], b.px[y * n..y * n + n]) }
+            }
+            s
+        }
+    }
+}
+
+/// Moved by whole or part pixels; what comes in is transparent.
+priv fn shifted(b: Bitmap, dx: f32, dy: f32) -> Bitmap {
+    let out = Bitmap.new(b.w, b.h)
+    if !finite2(dx, dy) { return out }
+    let whole = is_whole(dx) && is_whole(dy)
+    let e = if whole { (dx + 0.5).floor() } else { dx }
+    let f = if whole { (dy + 0.5).floor() } else { dy }
+    let sh = Shader { kind: .Image, inv: base.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0 - e, f: 0.0 - f } }
+    let t = Texture { x0: 0, y0: 0, x1: b.w.to_i32(), y1: b.h.to_i32(), clamp: false, q: if whole { .Nearest } else { .Linear } }
+    let n = b.w.to_u64()
+    for y in 0..b.h.to_u64() { image_row(sh, t, b, b, 0, 0, y.to_i32(), n, mut out.px[y * n * 4..y * n * 4 + n * 4]) }
+    out
+}
+
+/// Keeps the alpha and takes the colour from `c`.
+priv fn tint(mut b: Bitmap, c: u32) {
+    let at: u64 = 0
+    while at + 4 <= b.px.len() {
+        let a = b.px[at + 3].to_u32()
+        std.bytes.store_u32_le_slice(mut b.px, at, mul_px(c, a))
+        at += 4
+    }
+}
+
+/// Every channel times k / 255.
+@inline
+@overflow(wrap)
+fn mul_px(c: u32, k: u32) -> u32 {
+    let rb = (c & 0x00FF_00FF) * k + 0x0080_0080
+    let ga = ((c >> 8) & 0x00FF_00FF) * k + 0x0080_0080
+    rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
+    ga = (ga + ((ga >> 8) & 0x00FF_00FF)) & 0xFF00_FF00
+    rb | ga
+}
+
+priv fn to_linear(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x+0.055)/1.055, 2.4) }
+}
+
+priv fn from_linear(x: f32) -> f32 {
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0/2.4) - 0.055 }
+}
+
+/// Whether what's clear stays clear, wherever the filter gets it from.
+fn keeps_clear(f: Filter) -> bool {
+    match f {
+        .Matrix(m) => m[19] <= 0.0
+        .LinearMatrix(m) => m[19] <= 0.0
+        .Noise(_) => false
+        .Blur { .. } | .DropShadow { .. } | .Offset { .. } => true
+    }
+}
+
+priv struct LinearLut {
+    to_lin: [f32; 256]
+    from_lin: [f32; 513]
+    thresh: [f32; 255]
+    bucket: [u8; 256]
+}
+
+priv fn make_linear_lut() -> LinearLut {
+    let to_lin: [f32; 256] = [0.0; 256]
+    // Match matrix_pixel's reciprocal multiply exactly. A steep matrix can
+    // amplify even a single rounding difference before clamping.
+    let k: f32 = 1.0 / 255.0
+    for i in 0..256 { to_lin[i] = to_linear(i.to_f32() * k) }
+    let from_lin: [f32; 513] = [0.0; 513]
+    for i in 0..513 {
+        let t = i.to_f32() / 512.0
+        from_lin[i] = from_linear(t * t)
+    }
+    let thresh: [f32; 255] = [0.0; 255]
+    for k in 0..255 { thresh[k] = to_linear((k.to_f32() + 0.5) / 255.0) }
+    let bucket: [u8; 256] = [0; 256]
+    let cur: u64 = 0
+    for bi in 0..256 {
+        let t = bi.to_f32() / 255.0
+        let x = t * t
+        while cur < 255 && x >= thresh[cur] { cur += 1 }
+        bucket[bi] = cur.to_u8()
+    }
+    LinearLut { to_lin, from_lin, thresh, bucket }
+}
+
+@inline
+priv fn lut_from_linear(lut: LinearLut, x: f32) -> f32 {
+    if x <= 0.0031308 { return x * 12.92 }
+    let f = clamp32(x, 0.0, 1.0).sqrt() * 512.0
+    let i = f.to_u64()
+    if i >= 512 { return lut.from_lin[512] }
+    lut.from_lin[i] + (lut.from_lin[i + 1] - lut.from_lin[i]) * (f - i.to_f32())
+}
+
+@inline
+priv fn lut_from_linear_byte(lut: LinearLut, x: f32) -> u32 {
+    if x <= 0.0 { return 0 }
+    if x >= 1.0 { return 255 }
+    let bi = std.num.min(255, (x.sqrt() * 255.0).to_u32()).to_u64()
+    let k = lut.bucket[bi].to_u64()
+    while k < 255 && x >= lut.thresh[k] { k += 1 }
+    while k > 0 && x < lut.thresh[k - 1] { k -= 1 }
+    k.to_u32()
+}
+
+@inline
+priv fn matrix_cols(m: [f32; 20]) -> u8 {
+    let mask: u8 = 0
+    if m[0] != 0.0 || m[5] != 0.0 || m[10] != 0.0 || m[15] != 0.0 { mask |= 1 }
+    if m[1] != 0.0 || m[6] != 0.0 || m[11] != 0.0 || m[16] != 0.0 { mask |= 2 }
+    if m[2] != 0.0 || m[7] != 0.0 || m[12] != 0.0 || m[17] != 0.0 { mask |= 4 }
+    mask
+}
+
+@inline
+priv fn matrix_pixel_lut(p: u32, m: [f32; 20], lut: LinearLut) -> u32 {
+    matrix_pixel_lut_masked(p, m, lut, matrix_cols(m))
+}
+
+@inline
+priv fn matrix_pixel_lut_masked(p: u32, m: [f32; 20], lut: LinearLut, cols: u8) -> u32 {
+    let ai = p >> 24
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let b: f32 = 0.0
+    let a: f32 = 0.0
+    if ai == 255 {
+        a = 1.0
+        r = lut.to_lin[(p & 255).to_u64()]
+        g = lut.to_lin[((p >> 8) & 255).to_u64()]
+        b = lut.to_lin[((p >> 16) & 255).to_u64()]
+    } else {
+        a = ai.to_f32() / 255.0
+        let k = if a > 0.0 { 1.0 / (255.0 * a) } else { 0.0 }
+        if cols & 1 != 0 { r = to_linear((p & 255).to_f32() * k) }
+        if cols & 2 != 0 { g = to_linear(((p >> 8) & 255).to_f32() * k) }
+        if cols & 4 != 0 { b = to_linear(((p >> 16) & 255).to_f32() * k) }
+    }
+    let x = clamp32(m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4], 0.0, 1.0)
+    let y = clamp32(m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9], 0.0, 1.0)
+    let z = clamp32(m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14], 0.0, 1.0)
+    let w = clamp32(m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19], 0.0, 1.0)
+    if w == 1.0 {
+        return lut_from_linear_byte(lut, x) | (lut_from_linear_byte(lut, y) << 8) | (lut_from_linear_byte(lut, z) << 16) | 0xFF00_0000
+    }
+    let sx = lut_from_linear(lut, x)
+    let sy = lut_from_linear(lut, y)
+    let sz = lut_from_linear(lut, z)
+    let q = w * 255.0
+    (sx * q + 0.5).to_u32() | ((sy * q + 0.5).to_u32() << 8) | ((sz * q + 0.5).to_u32() << 16) | ((q + 0.5).to_u32() << 24)
+}
+
+priv fn color_matrix(mut b: Bitmap, m: [f32; 20], linear: bool) {
+    let skip = m[19] <= 0.0
+    // Neighbours are often equal.
+    let last: u32 = 0
+    let made: u32 = 0
+    let misses: u64 = 0
+    let at: u64 = 0
+    while at + 4 <= b.px.len() {
+        let p = std.bytes.load_u32_le(b.px, at)
+        if p >> 24 == 0 && skip {
+            std.bytes.store_u32_le_slice(mut b.px, at, 0)
+            at += 4
+            continue
+        }
+        if misses == 0 || p != last {
+            // Only pay for the tables after 256 cache misses and with
+            // at least 256 pixels left to amortize construction.
+            if linear && misses == 256 && b.px.len() - at >= 1024 { break }
+            made = matrix_pixel(p, m, linear)
+            last = p
+            misses += 1
+        }
+        std.bytes.store_u32_le_slice(mut b.px, at, made)
+        at += 4
+    }
+    if at + 4 > b.px.len() { return }
+    let lut = make_linear_lut()
+    let cols = matrix_cols(m)
+    while at + 4 <= b.px.len() {
+        let p = std.bytes.load_u32_le(b.px, at)
+        if p >> 24 == 0 && skip {
+            std.bytes.store_u32_le_slice(mut b.px, at, 0)
+            at += 4
+            continue
+        }
+        if p != last {
+            made = matrix_pixel_lut_masked(p, m, lut, cols)
+            last = p
+        }
+        std.bytes.store_u32_le_slice(mut b.px, at, made)
+        at += 4
+    }
+}
+
+@inline
+priv fn matrix_pixel(p: u32, m: [f32; 20], linear: bool) -> u32 {
+    let a = (p >> 24).to_f32() / 255.0
+    let k = if a > 0.0 { 1.0 / (255.0 * a) } else { 0.0 }
+    let r = (p & 255).to_f32() * k
+    let g = ((p >> 8) & 255).to_f32() * k
+    let b = ((p >> 16) & 255).to_f32() * k
+    if linear {
+        r = to_linear(r)
+        g = to_linear(g)
+        b = to_linear(b)
+    }
+    let x = clamp32(m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4], 0.0, 1.0)
+    let y = clamp32(m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9], 0.0, 1.0)
+    let z = clamp32(m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14], 0.0, 1.0)
+    let w = clamp32(m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19], 0.0, 1.0)
+    if linear {
+        x = from_linear(x)
+        y = from_linear(y)
+        z = from_linear(z)
+    }
+    let q = w * 255.0
+    (x * q + 0.5).to_u32() | (y * q + 0.5).to_u32() << 8 | (z * q + 0.5).to_u32() << 16 | (q + 0.5).to_u32() << 24
+}
+
+/// A short Gaussian for small radii; for larger ones approximate it with
+/// three running sums. Only two lines of scratch, reused across channels.
+priv struct Blur {
+    src: Vec<f32>
+    tmp: Vec<f32>
+    weights: Vec<f32>
+    r: u64
+    wide: u64
+}
+
+priv fn blur_plan(n: u64, sigma: f32, with_line: bool = true) -> Blur {
+    let s = clamp32(sigma, 0.0, 682.0)
+    let g = Blur {
+        src: if with_line { Vec.filled(n, 0.0) } else { [] }
+        tmp: if with_line { Vec.filled(n, 0.0) } else { [] }
+        weights: [], r: 0, wide: 0
+    }
+    if s >= 2.0 {
+        // Variance of a discrete box of radius r is r(r+1)/3.
+        let r = ((s * s + 0.25).sqrt() - 0.5).floor()
+        g.r = r.to_u64()
+        g.wide = (3.0 * (s * s - r * (r + 1.0)) / (2.0 * (r + 1.0)) + 0.5).to_u64()
+    } else {
+        g.r = spread_of(s).to_u64()
+        let sum: f32 = 0.0
+        for i in 0..=g.r {
+            let x = i.to_f32() / s
+            let v = (-0.5 * x * x).exp()
+            g.weights.push(v)
+            sum += if i == 0 { v } else { 2.0 * v }
+        }
+        for i in 0..=g.r { g.weights[i] /= sum }
+    }
+    g
+}
+
+priv fn box_pass(src: [f32], mut dst: [f32], r: u64) {
+    let n = src.len()
+    let k = 1.0 / (2.0 * r.to_f32() + 1.0)
+    let sum: f64 = 0.0
+    for j in 0..std.num.min(n, r) { sum += src[j].to_f64() }
+    for i in 0..n {
+        if i + r < n { sum += src[i + r].to_f64() }
+        if i > r { sum -= src[i - r - 1].to_f64() }
+        dst[i] = sum.to_f32() * k
+    }
+}
+
+priv fn Blur.line(mut g: Blur, mut d: [u8], at: u64, step: u64) {
+    let n = g.src.len()
+    for i in 0..n { g.src[i] = d[at + i * step].to_f32() }
+    if g.weights.is_empty() {
+        for j in 0..3 {
+            let r = if j < g.wide { g.r + 1 } else { g.r }
+            box_pass(g.src, mut g.tmp, r)
+            std.mem.swap(mut g.src, mut g.tmp)
+        }
+        for i in 0..n { d[at + i * step] = (g.src[i] + 0.5).to_u8() }
+    } else {
+        for i in 0..n {
+            let v = g.src[i] * g.weights[0]
+            for j in 1..=g.r {
+                if i >= j { v += g.src[i - j] * g.weights[j] }
+                if i + j < n { v += g.src[i + j] * g.weights[j] }
+            }
+            d[at + i * step] = (v + 0.5).to_u8()
+        }
+    }
+}
+
+// A transformed glyph can need a viewport-sized temporary, but only
+// pixels in the support of a nonzero sample can change. Return a
+// conservative rectangle, checking all channels (also for alpha masks).
+priv fn nonzero_bounds(d:[u8], w:u64, h:u64, channels:u64) -> (u64,u64,u64,u64) {
+    let stride = w*channels
+    let x0 = stride
+    let x1:u64 = 0
+    let y0 = h
+    let y1:u64 = 0
+    for y in 0..h {
+        let start = y*stride
+        let l:u64 = 0
+        while l+32 <= stride && (std.simd.u8x32.load(d,start+l) != 0u8).bitmask() == 0 { l += 32 }
+        while l < stride && d[start+l] == 0 { l += 1 }
+        if l == stride { continue }
+        let r = stride
+        while r >= l+32 && (std.simd.u8x32.load(d,start+r-32) != 0u8).bitmask() == 0 { r -= 32 }
+        x0 = std.num.min(x0,l)
+        x1 = std.num.max(x1,r)
+        y0 = std.num.min(y0,y)
+        y1 = y+1
+        if x0 == 0 && x1 == stride && y0 == 0 { return (0,0,w,h) }
+    }
+    (x0/channels,y0,(x1+channels-1)/channels,y1)
+}
+
+priv fn blur_bytes(mut d: [u8], w: u64, h: u64, channels: u64, sx: f32, sy: f32) {
+    if w == 0 || h == 0 || !(sx > 0.0 || sy > 0.0) { return }
+    let active = if w*h >= 32768 { nonzero_bounds(d,w,h,channels) } else { (0u64,0u64,w,h) }
+    if active.1 >= active.3 { return }
+    blur_region(mut d,w,h,channels,sx,sy,active)
+}
+
+priv fn box_pass_strip(src: [f32], mut dst: [f32], n: u64, r: u64, cols: u64) {
+    let k = 1.0 / (2.0 * r.to_f32() + 1.0)
+    if cols == 16 {
+        let sum: [f64; 16] = [0.0; 16]
+        let pre = std.num.min(n, r)
+        for j in 0..pre {
+            let base = j * 16
+            for c in 0..16 { sum[c] += src[base + c].to_f64() }
+        }
+        for i in 0..n {
+            if i + r < n {
+                let base = (i + r) * 16
+                for c in 0..16 { sum[c] += src[base + c].to_f64() }
+            }
+            if i > r {
+                let base = (i - r - 1) * 16
+                for c in 0..16 { sum[c] -= src[base + c].to_f64() }
+            }
+            let out = i * 16
+            for c in 0..16 { dst[out + c] = sum[c].to_f32() * k }
+        }
+    } else {
+        let sum: [f64; 4] = [0.0; 4]
+        let pre = std.num.min(n, r)
+        for j in 0..pre {
+            let base = j * 4
+            for c in 0..4 { sum[c] += src[base + c].to_f64() }
+        }
+        for i in 0..n {
+            if i + r < n {
+                let base = (i + r) * 4
+                for c in 0..4 { sum[c] += src[base + c].to_f64() }
+            }
+            if i > r {
+                let base = (i - r - 1) * 4
+                for c in 0..4 { sum[c] -= src[base + c].to_f64() }
+            }
+            let out = i * 4
+            for c in 0..4 { dst[out + c] = sum[c].to_f32() * k }
+        }
+    }
+}
+
+priv fn blur_strip_16(g: Blur, mut d: [u8], at: u64, n: u64, stride: u64, mut src: Vec<f32>, mut tmp: Vec<f32>) {
+    for i in 0..n {
+        let s = at + i * stride
+        let b = i * 16
+        for c in 0..16 { src[b + c] = d[s + c].to_f32() }
+    }
+    if g.weights.is_empty() {
+        for j in 0..3 {
+            let r = if j < g.wide { g.r + 1 } else { g.r }
+            box_pass_strip(src, mut tmp, n, r, 16)
+            std.mem.swap(mut src, mut tmp)
+        }
+        for i in 0..n {
+            let s = at + i * stride
+            let b = i * 16
+            for c in 0..16 { d[s + c] = (src[b + c] + 0.5).to_u8() }
+        }
+    } else {
+        let w0 = g.weights[0]
+        for i in 0..n {
+            let acc: [f32; 16] = [0.0; 16]
+            let b0 = i * 16
+            for c in 0..16 { acc[c] = src[b0 + c] * w0 }
+            for j in 1..=g.r {
+                let wj = g.weights[j]
+                if i >= j {
+                    let bp = (i - j) * 16
+                    for c in 0..16 { acc[c] += src[bp + c] * wj }
+                }
+                if i + j < n {
+                    let bn = (i + j) * 16
+                    for c in 0..16 { acc[c] += src[bn + c] * wj }
+                }
+            }
+            let s = at + i * stride
+            for c in 0..16 { d[s + c] = (acc[c] + 0.5).to_u8() }
+        }
+    }
+}
+
+priv fn blur_row_4(g: Blur, mut d: [u8], at: u64, n: u64, mut src: Vec<f32>, mut tmp: Vec<f32>) {
+    let total = n * 4
+    for i in 0..total { src[i] = d[at + i].to_f32() }
+    if g.weights.is_empty() {
+        for j in 0..3 {
+            let r = if j < g.wide { g.r + 1 } else { g.r }
+            box_pass_strip(src, mut tmp, n, r, 4)
+            std.mem.swap(mut src, mut tmp)
+        }
+        for i in 0..total { d[at + i] = (src[i] + 0.5).to_u8() }
+    } else {
+        let w0 = g.weights[0]
+        for i in 0..n {
+            let acc: [f32; 4] = [0.0; 4]
+            let b0 = i * 4
+            for c in 0..4 { acc[c] = src[b0 + c] * w0 }
+            for j in 1..=g.r {
+                let wj = g.weights[j]
+                if i >= j {
+                    let bp = (i - j) * 4
+                    for c in 0..4 { acc[c] += src[bp + c] * wj }
+                }
+                if i + j < n {
+                    let bn = (i + j) * 4
+                    for c in 0..4 { acc[c] += src[bn + c] * wj }
+                }
+            }
+            let s = at + b0
+            for c in 0..4 { d[s + c] = (acc[c] + 0.5).to_u8() }
+        }
+    }
+}
+
+priv fn blur_region(mut d:[u8], w:u64, h:u64, channels:u64, sx:f32, sy:f32, active:(u64,u64,u64,u64)) {
+    let stride = w * channels
+    // Keep the entire halo of all three box passes. At either edge of a
+    // shortened line omitted values are exactly the zero extension used
+    // by the original kernel. The row stride and sample grid never move.
+    let rx = spread_of(sx).to_u64()
+    let ry = spread_of(sy).to_u64()
+    let l = if active.0 > rx { active.0-rx } else { 0 }
+    let r = std.num.min(w,active.2+rx)
+    let t = if active.1 > ry { active.1-ry } else { 0 }
+    let b = std.num.min(h,active.3+ry)
+    if sx > 0.0 {
+        let n = r - l
+        let use_row_4 = channels == 4 && n > 0 && n <= 16384
+        let g = blur_plan(n, sx, !use_row_4)
+        if use_row_4 {
+            let src = Vec.filled(n * 4, 0.0f32)
+            let tmp = Vec.filled(n * 4, 0.0f32)
+            for y in active.1..active.3 {
+                blur_row_4(g, mut d, y * stride + l * 4, n, mut src, mut tmp)
+            }
+        } else {
+            for y in active.1..active.3 {
+                for ch in 0..channels { g.line(mut d,y*stride+l*channels+ch,channels) }
+            }
+        }
+    }
+    if sy > 0.0 {
+        let n = b - t
+        let x = l * channels
+        let x_end = r * channels
+        let use_strip = n > 0 && n <= 16384 && x_end - x >= 16
+        let need_tail = !use_strip || (x_end - x) % 16 != 0
+        let g = blur_plan(n, sy, need_tail)
+        if use_strip {
+            let src = Vec.filled(n * 16, 0.0f32)
+            let tmp = Vec.filled(n * 16, 0.0f32)
+            while x + 16 <= x_end {
+                blur_strip_16(g, mut d, t * stride + x, n, stride, mut src, mut tmp)
+                x += 16
+            }
+        }
+        while x < x_end {
+            g.line(mut d, t * stride + x, stride)
+            x += 1
+        }
+    }
+}
+
+fn blur_bitmap(mut b: Bitmap, sx: f32, sy: f32) {
+    if wide_blur(mut b,sx,sy) { return }
+    blur_bytes(mut b.px, b.w.to_u64(), b.h.to_u64(), 4, sx, sy)
+}
+
+fn blur_mask(mut m: Mask, s: f32) {
+    blur_bytes(mut m.a, m.w.to_u64(), m.h.to_u64(), 1, s, s)
+}
+
+/// The blurred shape, as a CSS shadow draws it. `sigma` is in user units: half the CSS blur
+/// radius. Move the canvas or the path for the offset.
+pub fn Canvas.shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) {
+    if color.a == 0 { return }
+    let scale = (c.m.a * c.m.d - c.m.b * c.m.c).abs().sqrt()
+    // Chrome's shadow mask stops widening at 128 device pixels of
+    // sigma. Apply this after scaling, separately from image blur filters.
+    let s = clamp32(sigma * scale, 0.0, 128.0)
+    if !(s > 0.0) {
+        c.fill(shape, .NonZero, .Solid(color), .SrcOver)
+        return
+    }
+    if c.clip.is_empty() || c.work > c.most || box_shadow(mut c, shape, s, color) { return }
+    let m = if s > WIDE { c.wide_shadow(shape, s) } else { c.shadow_mask(shape, s) }
+    if !c.afford(m.w, m.h, 25) { return }
+    if s <= WIDE { blur_mask(mut m, s) }
+    c.cover(m, 0, 0, premul(color), 264)
+}
+
+/// From this sigma on, a blur is computed small and scaled up. The full mask of the widest one has 18
+/// million pixels round a clip of any size and takes a second.
+const WIDE: f32 = 32.0
+
+/// The finished blur over the clip. A blur of 16 pixels or more changes too little from one to the next
+/// for the interpolation to show.
+fn Canvas.wide_shadow(c: Canvas, shape: Path, s: f32) -> Mask {
+    let k: i32 = 2
+    while s / k.to_f32() > WIDE { k *= 2 }
+    let f = 1.0 / k.to_f32()
+    let small = Canvas.new(0, 0)
+    small.m = base.Affine { a: c.m.a * f, b: c.m.b * f, c: c.m.c * f, d: c.m.d * f, e: c.m.e * f, f: c.m.f * f }
+    let x0 = c.clip.x0
+    let y0 = c.clip.y0
+    small.clip.x0 = x0 / k - 2
+    small.clip.y0 = y0 / k - 2
+    small.clip.x1 = c.clip.x1 / k + 2
+    small.clip.y1 = c.clip.y1 / k + 2
+    let m = small.shadow_mask(shape, s * f)
+    if m.a.is_empty() { return m }
+    blur_mask(mut m, s * f)
+    let w = (c.clip.x1 - x0).to_u64()
+    let h = (c.clip.y1 - y0).to_u64()
+    let out = Mask { x: x0, y: y0, w: w.to_u32(), h: h.to_u32(), a: Vec.filled(w * h, 0) }
+    for y in 0..h {
+        // Pixel centres, in the small mask.
+        let v = ((y0 + y.to_i32()).to_f32() + 0.5) * f - 0.5 - m.y.to_f32()
+        let row = v.floor()
+        for x in 0..w {
+            let u = ((x0 + x.to_i32()).to_f32() + 0.5) * f - 0.5 - m.x.to_f32()
+            let col = u.floor()
+            let top = mix(mask_at(m, col, row), mask_at(m, col + 1.0, row), u - col)
+            let low = mix(mask_at(m, col, row + 1.0), mask_at(m, col + 1.0, row + 1.0), u - col)
+            out.a[y * w + x] = (mix(top, low, v - row) + 0.5).to_u8()
+        }
+    }
+    out
+}
+
+@inline
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+@inline
+priv fn mask_at(m: Mask, x: f32, y: f32) -> f32 {
+    if x < 0.0 || y < 0.0 || x >= m.w.to_f32() || y >= m.h.to_f32() { return 0.0 }
+    m.a[y.to_u64() * m.w.to_u64() + x.to_u64()].to_f32()
+}
+
+/// Coverage of the part of a shape whose blur can reach the clip, with room for the blur.
+fn Canvas.shadow_mask(c: Canvas, shape: Path, s: f32) -> Mask {
+    let empty = Mask { x: 0, y: 0, w: 0, h: 0, a: [] }
+    if c.clip.is_empty() { return empty }
+    let .Some(b) = device_bounds(shape, c.m) else { return empty }
+    let r = spread_of(s)
+    let x0 = imax(to_px(b.x0.floor()) - r, c.clip.x0 - r)
+    let y0 = imax(to_px(b.y0.floor()) - r, c.clip.y0 - r)
+    let x1 = imin(to_px(b.x1.ceil()) + r, c.clip.x1 + r)
+    let y1 = imin(to_px(b.y1.ceil()) + r, c.clip.y1 + r)
+    if x1 <= x0 || y1 <= y0 { return empty }
+    if (x1 - x0).to_u64() * (y1 - y0).to_u64() > 67108864 { return empty }
+    let sc = Scan.new()
+    sc.begin(x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32())
+    scan_mask(mut sc, shape, c.m, .NonZero)
+}
+
+/// The scan's whole window as coverage.
+fn scan_mask(mut s: Scan, p: Path, m: base.Affine, rule: FillRule) -> Mask {
+    let out = Mask { x: s.x, y: s.y, w: s.w, h: s.h, a: Vec.filled(s.w.to_u64() * s.h.to_u64(), 0) }
+    if !s.path(p, m, FLAT) { return out }
+    s.sort_bands()
+    s.need_row()
+    for row in 0..s.h {
+        if row % BAND == 0 { s.band(row / BAND, .NonZero) }
+        s.resolve(row % BAND, rule)
+        let at = row.to_u64() * s.w.to_u64()
+        for r in s.runs {
+            for i in r.x0.to_u64()..r.x1.to_u64() { out.a[at + i] = if r.v == FROM_COV { s.cov[i] } else { r.v.to_u8() } }
+        }
+    }
+    out
+}

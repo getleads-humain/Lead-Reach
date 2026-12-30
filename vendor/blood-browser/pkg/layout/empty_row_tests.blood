@@ -1,0 +1,19 @@
+namespace layout
+
+test "a table with rows but no columns does not add border spacing" {
+    let p = page()
+    p.s.texts[0].border_spacing = base.Size { w:8.0,h:8.0 }
+    let root = add(mut p,0,style(.Block))
+    let table = element(mut p,root,"table",style(.Table))
+    let row = element(mut p,table,"tr",style(.TableRow))
+    let other = element(mut p,root,"table",style(.Table))
+    let s = style(.TableRow)
+    s.height = px(40.0)
+    let _ = element(mut p,other,"tr",move s)
+    let after = add(mut p,root,sized(10.0,12.0))
+    let t = solve(p)
+    assert rect(t,table).h == 0.0
+    assert rect(t,row).y == rect(t,table).y
+    assert rect(t,other).h == 40.0
+    assert rect(t,after).y == 40.0
+}

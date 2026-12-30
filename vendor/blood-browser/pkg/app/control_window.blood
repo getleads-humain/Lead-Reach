@@ -1,0 +1,113 @@
+namespace app
+
+/// The browser has no window manager. Each top-level window has a position
+/// on a virtual 1920x1080 desktop and a restore rectangle.
+priv struct ClientWindow {
+    t: u32
+    state: str = "normal"
+    x: i32 = 0, y: i32 = 0
+    width: u32, height: u32
+}
+
+priv fn client_window(f: Front, d: u64, t: u32) -> ClientWindow {
+    for win in f.drivers[d].windows { if win.t == t { return win.clone() } }
+    ClientWindow { t, width: f.drivers[d].config.width, height: f.drivers[d].config.height }
+}
+
+priv fn window_rect(win: ClientWindow, extra: str) -> str {
+    if win.state is "maximized" | "fullscreen" { return "{\"width\":1920,\"height\":1080,\"x\":0,\"y\":0$extra}" }
+    "{\"width\":${win.width},\"height\":${win.height},\"x\":${win.x},\"y\":${win.y}$extra}"
+}
+
+priv fn window_info(f: Front, d: u64, win: ClientWindow) -> str {
+    let target: view Target = f.targets[win.t]
+    window_rect(win,",\"clientWindow\":${q(target.tab)},\"active\":${target.id == f.drivers[d].foreground && win.state != "minimized"},\"state\":${q(win.state)}")
+}
+
+priv fn window_update(mut f: Front, d: u64, win: ClientWindow) needs { std.sys.Poll, Sys } {
+    f.drivers[d].windows.retain { w => w.t != win.t }
+    f.drivers[d].windows.push(win.clone())
+    let s = control_session(mut f,win.t)
+    let msg = "{\"id\":0,\"op\":\"driver.resize\",\"params\":${window_info(f,d,win)}}"
+    to_page(mut f,win.t.to_u64(),FRAME_DRIVER,s,msg)
+}
+
+priv fn driver_rect(mut f: Front, d: u64, t: u32, op: str, v: std.json.Value) -> str needs { std.sys.Poll, Sys } fails { DriverError } {
+    let win = client_window(f,d,t)
+    if op == "GET window/rect" { return window_rect(win,"") }
+    let bidi = op == "browser.setClientWindowState"
+    win.state = match op {
+        "POST window/maximize" => "maximized"
+        "POST window/minimize" => "minimized"
+        "POST window/fullscreen" => "fullscreen"
+        "POST window/rect" => "normal"
+        _ => wd_string(v,"state")?
+    }
+    if !(win.state is "normal" | "minimized" | "maximized" | "fullscreen") { fail invalid_arg("Invalid window state") }
+    if win.state == "normal" {
+        for key in ["width","height","x","y"] {
+            if (if bidi { v.get_view(key).is_some() } else { j_has(v,key) }) && !wd_integer(j_at(v,key),if key is "x" | "y" { -2147483648.0 } else { 0.0 },2147483647.0) { fail invalid_arg("Invalid window rectangle") }
+        }
+        if bidi || j_has(v,"width") && j_has(v,"height") {
+            win.width = std.f64.clamp(j_num(v,"width",win.width.to_f64()),1.0,16384.0).to_u32()
+            win.height = std.f64.clamp(j_num(v,"height",win.height.to_f64()),1.0,16384.0).to_u32()
+        }
+        if bidi || j_has(v,"x") && j_has(v,"y") {
+            win.x = j_num(v,"x",win.x.to_f64()).to_i32()
+            win.y = j_num(v,"y",win.y.to_f64()).to_i32()
+        }
+    }
+    window_update(mut f,d,win)
+    if bidi { window_info(f,d,win) } else { window_rect(win,"") }
+}
+
+priv fn driver_resize(mut c: Cdp, mut p: web.Page, v: std.json.Value) {
+    c.driver.minimized = j_str(v,"state") == "minimized"
+    c.actual_screen = .Some(base.Size { w: 1920.0, h: 1080.0 })
+    if !c.override_screen { let screen = c.actual_screen.clone(); set_desktop(mut c, mut p, screen) }
+    p.host.tools.window_x = j_num(v,"x",0.0).to_i32()
+    p.host.tools.window_y = j_num(v,"y",0.0).to_i32()
+    let scale = p.host.o.scale
+    resize(mut c,mut p,j_num(v,"width",800.0).to_f32(),j_num(v,"height",600.0).to_f32(),scale)
+    driver_visibility(c,mut p)
+}
+
+priv fn tab_visibility(mut f: Front, t: u32, hidden: bool) needs { std.sys.Poll, Sys } {
+    if !f.targets[t].live { return }
+    let s = control_session(mut f,t)
+    to_page(mut f,t.to_u64(),FRAME_DRIVER,s,"{\"id\":0,\"op\":\"driver.visibility\",\"params\":{\"background\":$hidden}}")
+}
+
+/// Switching visibility must not change the viewport or classic frame.
+priv fn activate_driver_tab(mut f: Front, d: u64, t: u32) needs { std.sys.Poll, Sys } {
+    let old = f.drivers[d].foreground.clone()
+    if old == f.targets[t].id { return }
+    if (try driver_target(f,d,old)).ok() is .Some(before) { tab_visibility(mut f,before,true) }
+    f.drivers[d].foreground = f.targets[t].id.clone()
+    tab_visibility(mut f,t,false)
+}
+
+priv fn driver_visibility(c: Cdp, mut p: web.Page) {
+    let hidden = c.driver.minimized || c.driver.background
+    let changed = p.host.tools.minimized != hidden
+    p.host.tools.minimized = hidden
+    if changed && p.open_heap(p.top) is .Some(h) {
+        let doc = p.runtimes[h.ix].host.doc.root
+        let target = web.node_target(p.runtimes[h.ix].host.doc, doc)
+        let _ = web.fire_event(mut p.runtimes[h.ix],target,"visibilitychange",true,false,false)
+        p.close_heap(h)
+    }
+}
+
+/// Fire beforeunload only in documents that the navigation would replace.
+/// Multiple objections share one prompt on the owning top-level context.
+/// Don't initialize dormant heaps or include workers or sibling frames.
+priv fn control_leave(c: Cdp, mut p: web.Page, root: u32) -> bool {
+    if !p.host.o.scripts || p.host.tools.scripts_off { return true }
+    // It asks the frames inside too.
+    if root >= c.frames.len() || p.may_leave(c.frames[root].doc) || !c.touched { return true }
+    // MCP, agent and saved scripts have no dialog tool; accept beforeunload
+    // when no CDP page session is attached to answer JavaScript dialogs.
+    if c.tools.seq != 0 && !p.host.tools.sessions.any({ s => s.page && s.window == c.window }) { return true }
+    web.ask_dialog(mut p.host,"beforeunload","","").accepted
+}

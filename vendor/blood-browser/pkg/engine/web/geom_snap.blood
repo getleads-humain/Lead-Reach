@@ -1,0 +1,209 @@
+/// CSS scroll snapping: where a scroll container comes to rest. Scripts name a destination and the container goes to the
+/// snap position next to it, and it stays with the area it shows when a layout moves that. Gestures snap by direction.
+namespace web
+
+/// Which styles of the pool take part, read once for each.
+pub struct SnapStyles {
+    priv epoch: u64 = 0
+    priv seen: u64 = 0
+    priv ports: Set<u32> = Set.new()
+    priv areas: Set<u32> = Set.new()
+}
+/// The areas a container shows, by axis.
+@derive(Copy)
+pub struct SnapHold { pub x: base.NodeId = base.NO_NODE, pub y: base.NodeId = base.NO_NODE }
+
+/// An area in the coordinates of the scrolled content, and where the container shows it as asked.
+@derive(Copy)
+priv struct SnapArea { node: base.NodeId, r: base.Rect, x: Option<f32>, y: Option<f32>, stop: bool }
+@derive(Copy)
+priv struct SnapType { x: bool = false, y: bool = false, must: bool = false }
+
+priv const SNAP_VIEWPORT: u32 = 0xffffffff
+
+priv fn learn_snaps(mut h: Host) {
+    let count = h.view.styles.pool.len()
+    if h.view.snaps.epoch != h.view.styles.epoch || h.view.snaps.seen > count { h.view.snaps = SnapStyles { epoch: h.view.styles.epoch } }
+    for i in h.view.snaps.seen..std.num.min(count, h.view.styles.resolved.len()) {
+        if h.view.styles.resolved[i].props.get_view(css.prop.SCROLL_SNAP_TYPE) is .Some(_) { h.view.snaps.ports.insert(i.to_u32()) }
+        if h.view.styles.resolved[i].props.get_view(css.prop.SCROLL_SNAP_ALIGN) is .Some(_) { h.view.snaps.areas.insert(i.to_u32()) }
+    }
+    h.view.snaps.seen = count
+}
+
+priv fn snap_node(h: Host, s: Scroller) -> base.NodeId { match s { .Viewport => root_element(h.doc), .Box(n) => n } }
+
+priv fn snap_type(h: Host, n: base.NodeId) -> SnapType {
+    let id = style_of(h, n)
+    if id == css.NO_STYLE || !h.view.snaps.ports.contains(id) { return SnapType {} }
+    let out = SnapType {}
+    let flat = h.view.styles.texts[h.view.styles.pool[id].text].writing_mode is .HorizontalTb
+    for word in css.computed_text(h.view.styles, n, .None, "scroll-snap-type").split(" ") {
+        match word {
+            "x" => out.x = true
+            "y" => out.y = true
+            "both" => { out.x = true; out.y = true }
+            "inline" => if flat { out.x = true } else { out.y = true }
+            "block" => if flat { out.y = true } else { out.x = true }
+            "mandatory" => out.must = true
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The boxes with a snap position, by the scroll container next around each.
+priv fn snap_boxes(h: Host) -> Map<u32, Vec<u32>> {
+    let out: Map<u32, Vec<u32>> = Map.new()
+    if h.view.snaps.areas.is_empty() { return out }
+    for b in 1..h.view.tree.boxes.len().to_u32() {
+        let x: view layout.LBox = h.view.tree.boxes[b]
+        if !h.view.snaps.areas.contains(x.style) || x.node.is_none() || !(x.pseudo is .None) || x.kind is .Text { continue }
+        if x.node.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[x.node.ix] != b || is_fixed(h, b) { continue }
+        let at = if x.kind is .Inline { line_owner(h, b) } else { x.origin }
+        while at != layout.NONE && at != 0 {
+            let m = h.view.tree.boxes[at].node
+            if m.is_some() && h.view.tree.boxes[at].pseudo is .None && scrolls(h, m) { break }
+            at = h.view.tree.boxes[at].origin
+        }
+        out.push_entry(if at == layout.NONE || at == 0 { SNAP_VIEWPORT } else { h.view.tree.boxes[at].node.ix }, b)
+    }
+    out
+}
+
+priv fn snap_word(t: str) -> ScrollLogicalPosition {
+    match t { "start" => .Start, "center" => .Center, "end" => .End, _ => .Nearest }
+}
+
+/// What the container can come to rest at. Offsets are as layout has them now.
+priv fn snap_areas(h: Host, s: Scroller, kind: SnapType, boxes: [u32]) -> (Vec<SnapArea>, base.Size) {
+    let me = snap_node(h, s)
+    let now = scroll_offset(h, s)
+    let port = h.view.size
+    let shift = now
+    if s is .Box(n) {
+        let at = h.view.tree.of_node[n.ix]
+        let c = rect_of_box(h, at)
+        let x: view layout.LBox = h.view.tree.boxes[at]
+        port = base.Size { w: x.client_width(), h: x.h - x.border.t - x.border.b }
+        shift = base.Point { x: now.x - c.x - x.scroll_edges().l, y: now.y - c.y - x.border.t }
+    }
+    let pad = scroll_padding(h, me, port)
+    let room = base.Size { w: port.w - pad.l - pad.r, h: port.h - pad.t - pad.b }
+    let out: Vec<SnapArea> = []
+    for b in boxes {
+        let n = h.view.tree.boxes[b].node
+        let words: Vec<str> = []
+        for w in css.computed_text(h.view.styles, n, .None, "scroll-snap-align").split(" ") { words.push(base.own(w)) }
+        if words.is_empty() { continue }
+        let (across, down) = physical_ends(h, style_of(h, me), snap_word(words[0]), snap_word(words[words.len() - 1]))
+        let margin = base.Edges { t: css_px(h, n, css.prop.SCROLL_MARGIN_TOP), r: css_px(h, n, css.prop.SCROLL_MARGIN_RIGHT)
+            b: css_px(h, n, css.prop.SCROLL_MARGIN_BOTTOM), l: css_px(h, n, css.prop.SCROLL_MARGIN_LEFT) }
+        let r = grown(rect_of_box(h, b), margin).offset(shift.x - pad.l, shift.y - pad.t)
+        let to = within_range(h, s, base.Point { x: aligned(r.x, r.x + r.w, room.w, 0.0, across), y: aligned(r.y, r.y + r.h, room.h, 0.0, down) })
+        let a = SnapArea { node: n, r, x: .None, y: .None, stop: css.computed_text(h.view.styles, n, .None, "scroll-snap-stop") == "always" }
+        // Offsets are whole pixels here, as in Chrome.
+        if kind.x && !(across is .Nearest) { a.x = .Some(std.f32.round(to.x)) }
+        if kind.y && !(down is .Nearest) { a.y = .Some(std.f32.round(to.y)) }
+        if a.x is .Some(_) || a.y is .Some(_) { out.push(a) }
+    }
+    (move out, room)
+}
+
+/// The snap position for `want` on one axis. `cross`: what shows on the other. `way`: which direction a relative scroll
+/// went, 0 for none; it doesn't come to rest before it began. Without `must`, only one within a third of the port.
+priv fn snap_axis(list: [SnapArea], flat: bool, want: f32, from: f32, way: f32, cross: f32, room: base.Size, must: bool) -> Option<(f32, base.NodeId)> {
+    let len = if flat { room.w } else { room.h }
+    let deep = if flat { room.h } else { room.w }
+    let want = want
+    // `scroll-snap-stop: always` isn't passed over on the way.
+    if way != 0.0 {
+        for a in list {
+            if a.stop && (if flat { a.x } else { a.y }) is .Some(p) && (p - from) * way > 0.5 && (want - p) * way > 0.0 { want = p }
+        }
+    }
+    let best: Option<(f32, base.NodeId)> = .None
+    let far = std.f32.INFINITY
+    for a in list {
+        let .Some(p) = (if flat { a.x } else { a.y }) else { continue }
+        let (start, size) = if flat { (a.r.x, a.r.w) } else { (a.r.y, a.r.h) }
+        let (top, tall) = if flat { (a.r.y, a.r.h) } else { (a.r.x, a.r.w) }
+        // Out of sight on the other axis.
+        if tall > 0.0 && (top >= cross + deep || top + tall <= cross) { continue }
+        // An area larger than the port may be read through anywhere.
+        if size > len && want >= start && want <= start + size - len { p = want }
+        if way != 0.0 && (p - from) * way <= 0.5 { continue }
+        let d = (p - want).abs()
+        if d < far && (must || d <= len / 3.0) { far = d; best = .Some((p, a.node)) }
+    }
+    best
+}
+
+priv fn snap_to(h: Host, s: Scroller, kind: SnapType, boxes: [u32], from: base.Point, to: base.Point, by: bool, hold: SnapHold) -> (base.Point, SnapHold) {
+    let (list, room) = snap_areas(h, s, kind, boxes)
+    let out = within_range(h, s, to)
+    let kept = SnapHold {}
+    for flat in [true, false] {
+        if !(if flat { kind.x } else { kind.y }) { continue }
+        let want = if flat { out.x } else { out.y }
+        let start = if flat { from.x } else { from.y }
+        let cross = if flat { out.y } else { out.x }
+        let way: f32 = if !by || want == start { 0.0 } else if want > start { 1.0 } else { -1.0 }
+        let found: Option<(f32, base.NodeId)> = .None
+        let mine = if flat { hold.x } else { hold.y }
+        if mine.is_some() { for a in list { if a.node == mine && (if flat { a.x } else { a.y }) is .Some(p) { found = .Some((p, mine)) } } }
+        if found.is_none() { found = snap_axis(list, flat, want, start, way, cross, room, kind.must) }
+        if found.is_none() && way != 0.0 { found = snap_axis(list, flat, want, start, 0.0, cross, room, kind.must) }
+        let .Some(f) = found else { continue }
+        if flat { out.x = f.0; kept.x = f.1 } else { out.y = f.0; kept.y = f.1 }
+    }
+    (out, kept)
+}
+
+/// Where a scroll to `to` ends. `by`: it was asked for relative to where the container is, so its direction counts.
+priv fn snapped_end(mut h: Host, s: Scroller, to: base.Point, by: bool) -> base.Point {
+    learn_snaps(mut h)
+    if h.view.snaps.ports.is_empty() { return to }
+    let me = snap_node(h, s)
+    if me.is_none() { return to }
+    let kind = snap_type(h, me)
+    if !kind.x && !kind.y { return to }
+    let key = match s { .Viewport => SNAP_VIEWPORT, .Box(n) => n.ix }
+    let all = snap_boxes(h)
+    let boxes = all.lookup(key) ?? return to
+    let (end, hold) = snap_to(h, s, kind, boxes, scroll_offset(h, s), to, by, SnapHold {})
+    h.cssom.holds.insert((h.at, key), hold)
+    end
+}
+
+/// After a layout: each container goes with the area it shows, or to the nearest when it had none.
+priv fn snap_again(mut h: Host) {
+    learn_snaps(mut h)
+    if h.view.snaps.ports.is_empty() || h.view.snaps.areas.is_empty() { return }
+    let all = snap_boxes(h)
+    for key in all.keys_view().to_vec() {
+        let s = if key == SNAP_VIEWPORT { Scroller.Viewport } else { Scroller.Box(base.NodeId { ix: key }) }
+        let me = snap_node(h, s)
+        if me.is_none() { continue }
+        let kind = snap_type(h, me)
+        if !kind.x && !kind.y || still_moving(h, if key == SNAP_VIEWPORT { h.doc.root } else { me }) { continue }
+        let now = scroll_offset(h, s)
+        let hold = h.cssom.holds.lookup((h.at, key)) ?? SnapHold {}
+        let boxes = all.lookup(key) ?? []
+        let (end, kept) = snap_to(h, s, kind, boxes, now, now, false, hold)
+        h.cssom.holds.insert((h.at, key), kept)
+        if end == now { continue }
+        match s {
+            .Viewport => h.view.scroll = end
+            .Box(n) => {
+                h.cssom.scrolls.insert((h.at, n.ix), end)
+                let b = h.view.tree.of_node[n.ix]
+                h.view.tree.boxes[b].scroll_x = end.x
+                h.view.tree.boxes[b].scroll_y = end.y
+            }
+        }
+        h.view.tree.repin(h.view.scroll)
+        let target = (h.at, match s { .Viewport => h.doc.root, .Box(n) => n })
+        if !h.cssom.scrolled.contains(target) { h.cssom.scrolled.push(target) }
+    }
+}

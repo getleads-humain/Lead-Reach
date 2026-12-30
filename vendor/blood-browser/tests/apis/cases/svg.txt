@@ -1,0 +1,63 @@
+(document.body.insertAdjacentHTML('beforeend', '<svg id=s width="200" height="100" viewBox="0 0 100 50"><g id=g transform="translate(5 6) scale(2)"><rect id=r x="1" y="2" width="30" height="10%"/><circle id=c cx="5" cy="6" r="3"/></g><path id=pa d="M0 0 L30 40"/><polyline id=pl points="0,0 3,4 6 8"/><line id=l x1="1" y1="2" x2="4" y2="6"/><text id=t x="1 2 3" dy="4">abc</text><a id=a href="#q" target="_blank"/><linearGradient id=lg x1="5%" gradientTransform="rotate(45)" gradientUnits="userSpaceOnUse"/><marker id=m orient="auto" markerWidth="4"/><use id=u href="#r" x="2"/></svg>'), document.getElementById('s') + '')
+[s.width + '', s.width.baseVal + '', s.width.baseVal.value, s.width.animVal.value, s.width.baseVal.unitType, s.width.baseVal.valueAsString]
+[r.x.baseVal.value, r.y.baseVal.value, r.width.baseVal.value, r.height.baseVal.value, r.height.baseVal.unitType, r.height.baseVal.valueInSpecifiedUnits, r.height.baseVal.valueAsString]
+[r.rx.baseVal.value, r.rx.baseVal.valueAsString, c.cx.baseVal.value, c.r.baseVal.value]
+(r.x.baseVal.value = 7, r.getAttribute('x'))
+(r.x.baseVal.valueAsString = '2em', [r.getAttribute('x'), r.x.baseVal.unitType, r.x.baseVal.value])
+(r.x.baseVal.newValueSpecifiedUnits(5, 12), [r.getAttribute('x'), r.x.baseVal.value])
+(r.x.baseVal.convertToSpecifiedUnits(1), [r.getAttribute('x'), r.x.baseVal.unitType])
+(r.x.baseVal.valueAsString = 'zz')
+r.x === r.x
+r.x.baseVal === r.x.baseVal
+(r.setAttribute('x', '9'), r.x.baseVal.value)
+[g.transform + '', g.transform.baseVal + '', g.transform.baseVal.length, g.transform.baseVal.numberOfItems, g.transform.baseVal[0].type, g.transform.baseVal.getItem(1).type]
+(() => { const m = g.transform.baseVal[0].matrix; return [m + '', m.a, m.d, m.e, m.f] })()
+[g.transform.baseVal[1].matrix.a, g.transform.baseVal[1].angle]
+(() => { const t = s.createSVGTransform(); t.setRotate(90, 5, 6); g.transform.baseVal.appendItem(t); return [g.getAttribute('transform'), t.type, t.angle, g.transform.baseVal.length] })()
+(() => { g.transform.baseVal[0].setTranslate(1, 2); return g.getAttribute('transform') })()
+(() => { const x = g.transform.baseVal.consolidate(); return [x.type, g.getAttribute('transform'), x.matrix.e] })()
+(g.transform.baseVal.clear(), [g.getAttribute('transform'), g.transform.baseVal.length, g.transform.baseVal.consolidate()])
+g.transform.baseVal.getItem(5)
+(g.setAttribute('transform', 'skewX(10) matrix(1 2 3 4 5 6)'), [g.transform.baseVal[0].type, g.transform.baseVal[0].angle, g.transform.baseVal[1].matrix.f])
+(() => { const m = s.createSVGMatrix().translate(5, 6).scale(2); return [m + '', m.a, m.e] })()
+g.transform.baseVal.createSVGTransformFromMatrix(s.createSVGMatrix()).type
+g.transform.baseVal.initialize(s.createSVGTransformFromMatrix(s.createSVGMatrix())).type
+g.getAttribute('transform')
+[pa.getTotalLength(), pa.getPointAtLength(25).x, pa.getPointAtLength(25).y]
+[l.getTotalLength(), pl.getTotalLength(), Math.round(c.getTotalLength() * 1000)]
+[pl.points + '', pl.points.length, pl.points[1].x, pl.points.getItem(2).y, pl.animatedPoints.length]
+(() => { const p = s.createSVGPoint(); p.x = 9; p.y = 8; pl.points.appendItem(p); return [pl.getAttribute('points'), pl.points.length] })()
+(pl.points[0].x = 5, pl.getAttribute('points'))
+(pl.points.removeItem(0), pl.getAttribute('points'))
+[t.x + '', t.x.baseVal + '', t.x.baseVal.length, t.x.baseVal[1].value, t.dy.baseVal.length, t.rotate.baseVal + '']
+[t.getNumberOfChars(), t.getComputedTextLength() > 0, t.textLength.baseVal.value > 0, t.lengthAdjust.baseVal]
+[t.getStartPositionOfChar(0).x, t.getStartPositionOfChar(1).x, t.getSubStringLength(0, 1) > 0, t.getExtentOfChar(0) + '', t.getRotationOfChar(0)]
+t.getStartPositionOfChar(9)
+[g.className + '', g.className.baseVal, g.className.animVal]
+(g.className.baseVal = 'q', g.getAttribute('class'))
+[a.href + '', a.href.baseVal, a.target.baseVal]
+[lg.x1.baseVal.valueAsString, lg.x2.baseVal.valueAsString, lg.gradientUnits.baseVal, lg.spreadMethod.baseVal, lg.gradientTransform.baseVal.length]
+[m.orientType.baseVal, m.orientAngle.baseVal.value, m.markerWidth.baseVal.value, m.markerUnits.baseVal, m.refX.baseVal.value]
+(m.setOrientToAngle(s.createSVGAngle()), [m.getAttribute('orient'), m.orientType.baseVal])
+[s.viewBox + '', s.viewBox.baseVal + '', s.viewBox.baseVal.width, s.viewBox.baseVal.height]
+(s.viewBox.baseVal.width = 50, s.getAttribute('viewBox'))
+[s.preserveAspectRatio + '', s.preserveAspectRatio.baseVal.align, s.preserveAspectRatio.baseVal.meetOrSlice]
+(s.preserveAspectRatio.baseVal.align = 2, s.getAttribute('preserveAspectRatio'))
+[s.currentScale, s.currentTranslate + '', s.currentTranslate.x, s.zoomAndPan]
+[s.getElementById('r') === r, s.getElementById('zz')]
+[r.nearestViewportElement === s, r.farthestViewportElement === s, r.ownerSVGElement === s, s.ownerSVGElement, r.viewportElement === s]
+(s.setAttribute('viewBox', '0 0 100 50'), s.removeAttribute('preserveAspectRatio'), g.setAttribute('transform', 'translate(5 6) scale(2)'), (m => [m + '', m.a, m.d, m.e, m.f])(r.getCTM()))
+(m => [m.a, m.d])(r.getScreenCTM())
+(b => [b + '', b.x, b.y, b.width])(g.getBBox())
+[r.requiredExtensions + '', r.requiredExtensions.length, r.systemLanguage.length]
+(() => { const p = s.createSVGPoint(); p.x = 1; p.y = 2; const q = p.matrixTransform(r.getCTM()); return [q + '', q.x, q.y] })()
+[s.createSVGNumber().value, s.createSVGLength().value, s.createSVGAngle().value, s.createSVGRect() + '', s.createSVGPoint() + '']
+(() => { const x = s.createSVGLength(); x.newValueSpecifiedUnits(6, 2.54); return [Math.round(x.value), x.valueAsString] })()
+(() => { const x = s.createSVGAngle(); x.valueAsString = '100grad'; return [x.value, x.unitType, x.valueAsString] })()
+[s.suspendRedraw(5), s.unsuspendRedraw(1), s.unsuspendRedrawAll(), s.forceRedraw(), s.deselectAll()]
+[s.pauseAnimations(), s.animationsPaused(), s.unpauseAnimations(), s.getCurrentTime() >= 0, s.setCurrentTime(0)]
+[SVGLength.SVG_LENGTHTYPE_PX, SVGTransform.SVG_TRANSFORM_ROTATE, SVGPreserveAspectRatio.SVG_MEETORSLICE_SLICE, SVGAngle.SVG_ANGLETYPE_GRAD]
+new SVGLength()
+[u.x.baseVal.value, u.width.baseVal.value, u.href.baseVal, u.instanceRoot]
+[r.pathLength.baseVal, pa.isPointInFill(new DOMPoint(1, 1)), r.isPointInStroke(new DOMPoint(1, 1))]
+(s.remove(), 1)

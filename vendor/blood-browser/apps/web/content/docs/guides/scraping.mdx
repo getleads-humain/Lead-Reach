@@ -1,0 +1,56 @@
+---
+title: Scraping and Markdown
+description: Turn part of a page into Markdown and collect links separately.
+---
+
+Choose `markdown` for headings, links and lists, `text` for words alone
+or `html` for the rendered tree. None returns the original response bytes.
+
+## Read one section
+
+```sh
+blood-browser markdown --selector article \
+  --html '<nav>Home</nav><article><h2>Walks</h2><p>See <a href="/map">the map</a>.</p></article>' \
+  https://guide.test/trips
+```
+
+Expect `## Walks` and a link to `https://guide.test/map`, without navigation.
+The URL resolves relative links. The browser doesn't fetch the article,
+but scripts and resources can still make requests.
+
+Use `--main-only` when you don't know the markup. It scores clues such
+as paragraphs and link density. If no block stands out, you may get the
+whole page.
+
+## Drop destinations
+
+```sh
+blood-browser markdown --no-links --no-images \
+  --html '<p>See <a href="/map">the map</a>.</p>'
+```
+
+Expect `See the map.` These flags change output, not network access.
+Use `--block image` to prevent image requests.
+
+## Collect URLs
+
+```sh
+blood-browser links --html '<a href="/map">Map</a><a href="/map">Again</a>' \
+  https://guide.test/trips
+```
+
+The array keeps the first label, `Map`. Each record includes `url`, `text`,
+`rel` and `internal`. Internal means the same scheme, host and port.
+Check URLs before following them.
+
+## Read metadata
+
+```sh
+blood-browser metadata --html '<title>Walks</title>
+  <meta name="description" content="Day trips">
+  <script type="application/ld+json">{"name":"River path"}</script>'
+```
+
+Check `title`, `description` and the parsed `json_ld` list. Metadata can
+disagree with visible content. [Extract the text](/docs/guides/extraction)
+to compare.

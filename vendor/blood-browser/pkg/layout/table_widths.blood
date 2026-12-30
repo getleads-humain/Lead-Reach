@@ -1,0 +1,297 @@
+/// Column widths of tables (css-tables-3, 5), measured against Chrome where the text leaves a choice.
+namespace layout
+
+/// What a column's cells ask for. Percentages are fractions of the room between the gaps.
+@derive(Copy)
+priv struct Col {
+    min:f32 = 0.0
+    max:f32 = 0.0
+    percent:f32 = std.f32.NAN
+    /// A length was specified, so the column only grows when no other can.
+    fixed:bool = false
+    /// Only the inside of spanning cells: takes no gap of its own.
+    merged:bool = true
+    /// Fixed layout adds a percentage cell's own edges to its share.
+    extra:f32 = 0.0
+}
+
+/// Wider than any page: a column that wants all of the width beside others that want some.
+priv const WHOLE:f32 = 1.0e6
+
+priv fn cell_need(mut c:Ctx,mut t:Table,x:u32,fixed:bool) -> Col {
+    let nan = std.f32.NAN
+    probe_edges(mut c,x,nan)
+    let ls = c.w[x].ls
+    if c.ls[ls].pct_edges { t.independent = false }
+    let bp = c.bp_x(x)
+    let d = c.ls[ls].width
+    let out = Col { merged:false }
+    let px = nan
+    if d is .Len(.Pct(p)) { if p > 0.0 { out.percent = p / 100.0 } } else { px = c.width_of(x,d,nan,nan) }
+    out.fixed = !px.is_nan()
+    if fixed {
+        out.max = or_else(px,0.0)
+        out.extra = if c.ls[ls].border_box { 0.0 } else { bp }
+        return out
+    }
+    let v = c.intrinsic(x)
+    // A column minimum has to fit the complete glyph advance after
+    // conversion to fixed-point layout units.
+    let lo = (v.0 * 64.0).ceil() / 64.0 + bp
+    let hi = (v.1 * 64.0).ceil() / 64.0 + bp
+    let floor = c.width_of(x,c.ls[ls].min_width,nan,nan)
+    let ceil = c.width_of(x,c.ls[ls].max_width,nan,nan)
+    if out.fixed { hi = fmax(px,lo) }
+    if !ceil.is_nan() { lo = fmin(lo,ceil); hi = fmin(hi,ceil) }
+    if !floor.is_nan() { lo = fmax(lo,floor); hi = fmax(hi,floor) }
+    out.min = lo
+    out.max = fmax(lo,hi)
+    out
+}
+
+/// Room for gaps inside `n` columns from `i`. Merged ones have none.
+priv fn inner_gaps(v:Vec<Col>,i:u32,n:u32,gap:f32) -> f32 {
+    let count:f32 = 0.0
+    for j in i..i + n { if !v[j].merged { count += 1.0 } }
+    fmax(count - 1.0,0.0) * gap
+}
+
+priv fn collect_columns(mut c:Ctx,mut t:Table,fixed:bool) {
+    let nan = std.f32.NAN
+    let n = t.max.len()
+    let cols:Vec<Col> = Vec.filled(n,Col {})
+    for j in 0..std.num.min(n,t.columns.len()) {
+        let x = t.columns[j]
+        let d = c.st(x).width
+        if d is .Len(.Pct(p)) {
+            if p > 0.0 { cols[j].percent = p / 100.0; cols[j].merged = false }
+            continue
+        }
+        let v = c.dim(d,nan)
+        let min = c.dim(c.st(x).min_width,nan)
+        if min > or_else(v,0.0) { v = min }
+        if !v.is_nan() { cols[j] = Col { max:v,fixed:true,merged:false } }
+    }
+    if fixed {
+        for j in 0..n { cols[j].merged = false }
+        for a in t.cells {
+            if a.row > 0 { continue }
+            let need = cell_need(mut c,mut t,a.b,true)
+            let share = 1.0 / a.cols.to_f32()
+            let room = fmax(need.max - (a.cols - 1).to_f32() * t.gap,0.0)
+            for j in a.col..a.col + a.cols {
+                if cols[j].fixed || !cols[j].percent.is_nan() { continue }
+                if need.fixed { cols[j].max = room * share; cols[j].fixed = true }
+                else if !need.percent.is_nan() { cols[j].percent = need.percent * share; cols[j].extra = if a.cols == 1 { need.extra } else { 0.0 } }
+            }
+        }
+        t.cols = move cols
+        return
+    }
+    // Narrow spans first, so that wide ones find their columns filled.
+    let order:Vec<u32> = []
+    for i in 0..t.cells.len().to_u32() {
+        let a = t.cells[i]
+        cols[a.col].merged = false
+        if a.cols > 1 { order.push(i); continue }
+        let need = cell_need(mut c,mut t,a.b,false)
+        let v = cols[a.col]
+        v.min = fmax(v.min,need.min)
+        // A specified length stands against longer text, though not against a word that doesn't fit.
+        if v.fixed && !need.fixed { v.max = fmax(v.max,need.min) }
+        else if need.fixed && !v.fixed { v.max = fmax(v.min,need.max) }
+        else { v.max = fmax(v.max,need.max) }
+        v.fixed = v.fixed || need.fixed
+        if !(v.percent >= need.percent) && !need.percent.is_nan() { v.percent = need.percent }
+        cols[a.col] = v
+    }
+    order.sort_by { a,b =>
+        let x = t.cells[a]
+        let y = t.cells[b]
+        if x.cols != y.cols { x.cols.cmp(y.cols) } else if x.col != y.col { x.col.cmp(y.col) } else { a.cmp(b) }
+    }
+    for i in order {
+        let a = t.cells[i]
+        let need = cell_need(mut c,mut t,a.b,false)
+        let gaps = inner_gaps(cols,a.col,a.cols,t.gap)
+        if !need.percent.is_nan() { spread_percent(mut cols,a.col,a.cols,need.percent) }
+        let low = share_width(cols,a.col,a.cols,fmax(need.min - gaps,0.0))
+        for j in 0..a.cols { cols[a.col + j].min = fmax(cols[a.col + j].min,low[j]) }
+        let high = share_width(cols,a.col,a.cols,fmax(need.max - gaps,0.0))
+        for j in 0..a.cols { cols[a.col + j].max = fmax(cols[a.col + j].max,fmax(cols[a.col + j].min,high[j])) }
+    }
+    let left:f32 = 1.0
+    for v in mut cols {
+        v.max = fmax(v.max,v.min)
+        if !v.percent.is_nan() {
+            v.percent = fmin(v.percent,left)
+            left -= v.percent
+        }
+    }
+    t.cols = move cols
+}
+
+/// The part of a spanning cell's percentage that its columns don't have yet goes to those without one.
+priv fn spread_percent(mut v:Vec<Col>,i:u32,n:u32,percent:f32) {
+    let percent = percent
+    let count:f32 = 0.0
+    let sum:f32 = 0.0
+    for j in i..i + n {
+        if !v[j].percent.is_nan() { percent -= v[j].percent } else { count += 1.0; sum += v[j].max }
+    }
+    if percent <= 0.0 { return }
+    for j in i..i + n {
+        if v[j].percent.is_nan() { v[j].percent = percent * (if sum > 0.0 { v[j].max / sum } else { 1.0 / count }) }
+    }
+}
+
+/// Share `width` among `n` columns from `i`. Going up from their minimums, percentages are met first,
+/// then specified lengths, then the text of the others, and what is left grows the others.
+priv fn share_width(v:Vec<Col>,i:u32,n:u32,width:f32) -> Vec<f32> {
+    let low:f32 = 0.0
+    let grow:[f32;3] = [0.0;3]
+    let autos:f32 = 0.0
+    let auto_max:f32 = 0.0
+    let fixed_max:f32 = 0.0
+    let percents:f32 = 0.0
+    for j in i..i + n {
+        let x = v[j]
+        low += x.min
+        if !x.percent.is_nan() {
+            grow[0] += fmax(x.percent * width - x.min,0.0)
+            percents += x.percent
+        } else if x.fixed {
+            grow[1] += fmax(x.max - x.min,0.0)
+            fixed_max += x.max
+        } else {
+            grow[2] += fmax(x.max - x.min,0.0)
+            // An equal share isn't for a column where no cell starts.
+            if !x.merged { autos += 1.0 }
+            auto_max += x.max
+        }
+    }
+    let room = fmax(width - low,0.0)
+    // How much of each step fits, from 0 to 1.
+    let part:[f32;3] = [0.0;3]
+    for k in 0u64..3 {
+        part[k] = if grow[k] <= room { 1.0 } else { room / grow[k] }
+        // Rounding must not leave less than nothing: a step that asks for nothing would divide by it.
+        room = fmax(room - grow[k] * part[k],0.0)
+    }
+    let out:Vec<f32> = Vec.with_capacity(n.to_u64())
+    for j in i..i + n {
+        let x = v[j]
+        let kind:u64 = if !x.percent.is_nan() { 0 } else if x.fixed { 1 } else { 2 }
+        let full = if kind == 0 { fmax(x.percent * width,x.min) } else { fmax(x.max,x.min) }
+        let size = x.min + (full - x.min) * part[kind]
+        if room > 0.0 {
+            if autos > 0.0 || auto_max > 0.0 {
+                if kind == 2 { size += room * (if auto_max > 0.0 { x.max / auto_max } else if x.merged { 0.0 } else { 1.0 / autos }) }
+            } else if fixed_max > 0.0 {
+                if kind == 1 { size += room * x.max / fixed_max }
+            } else if percents > 0.0 && kind == 0 { size += room * x.percent / percents }
+        }
+        out.push(size)
+    }
+    out
+}
+
+/// Gaps beside and between the columns.
+priv fn outer_gaps(t:Table) -> f32 {
+    if t.cols.is_empty() { return 0.0 }
+    let count:f32 = 1.0
+    for v in t.cols { if !v.merged { count += 1.0 } }
+    count * t.gap
+}
+
+/// Whether table `b` lies in a flex or grid container or a cell. Its percentages then don't count in
+/// the width it asks of what's around it: they would ask for all there is.
+priv fn table_enclosed(c:Ctx,b:u32) -> bool {
+    let at = c.t.boxes[b].parent
+    while at != NONE && at != 0 {
+        if c.t.boxes[at].kind is .Flex | .Grid || c.st(at).display is .TableCell { return true }
+        at = c.t.boxes[at].parent
+    }
+    false
+}
+
+/// The width a table without one takes when there is room, with its percentages. `width` is what it
+/// asks of its container.
+pub fn Ctx.table_widest(c:Ctx,b:u32,width:f32) -> f32 { c.wide_tables.lookup(b) ?? width }
+
+/// The narrowest a table goes, and the width at which nothing wraps and every percentage is true.
+priv fn column_limits(t:Table) -> (f32,f32) {
+    let lo:f32 = 0.0
+    let hi:f32 = 0.0
+    let rest:f32 = 0.0
+    let percent:f32 = 0.0
+    let wide:f32 = 0.0
+    for v in t.cols {
+        lo += v.min
+        hi += v.max
+        if v.percent > 0.0 {
+            percent += v.percent
+            wide = fmax(wide,v.max / v.percent)
+        } else { rest += v.max }
+    }
+    if percent > 0.0 && rest > 0.0 { wide = fmax(wide,if percent < 0.9999 { rest / (1.0 - percent) } else { WHOLE }) }
+    let gaps = outer_gaps(t)
+    (lo + gaps,fmin(fmax(hi,wide),WHOLE) + gaps)
+}
+
+/// A fixed table is never narrower than the lengths that its columns ask for.
+priv fn fixed_minimum(t:Table) -> f32 {
+    let sum = outer_gaps(t)
+    for v in t.cols { if v.fixed && v.percent.is_nan() { sum += v.max } }
+    sum
+}
+
+/// Fixed layout: what the first row and `<col>` specify, and equal parts of the rest. Without a column
+/// to take the rest, lengths grow before percentages do. Percentages that don't fit shrink together.
+priv fn share_fixed(t:Table,width:f32) -> Vec<f32> {
+    let lengths:f32 = 0.0
+    let percents:f32 = 0.0
+    let extras:f32 = 0.0
+    let autos:f32 = 0.0
+    for v in t.cols {
+        if !v.percent.is_nan() { percents += v.percent * width; extras += v.extra }
+        else if v.fixed { lengths += v.max } else { autos += 1.0 }
+    }
+    let room = width - lengths - extras
+    let part = if percents > fmax(room,0.0) { fmax(room,0.0) / percents } else { 1.0 }
+    room = fmax(room - percents * part,0.0)
+    let out:Vec<f32> = Vec.with_capacity(t.cols.len())
+    for v in t.cols {
+        let size = if !v.percent.is_nan() { v.percent * width * part + v.extra } else if v.fixed { v.max } else { 0.0 }
+        if autos > 0.0 { if v.percent.is_nan() && !v.fixed { size = room / autos } }
+        else if lengths > 0.0 { if v.percent.is_nan() { size += room * v.max / lengths } }
+        else if percents > 0.0 { size += room * v.percent * width / percents }
+        out.push(size)
+    }
+    out
+}
+
+/// Set the final tracks for a table `w` wide.
+priv fn place_columns(mut t:Table,w:f32,fixed:bool) {
+    let width = fmax(w - outer_gaps(t),0.0)
+    let sizes = if fixed { share_fixed(t,width) } else { share_width(t.cols,0,t.cols.len().to_u32(),width) }
+    // Browsers cut each share to a 64th of a pixel and give what is left over to the last column. It decides whether a word
+    // that just fits its column stays on the line.
+    if !fixed && sizes.len() > 1 {
+        let used:f32 = 0.0
+        let total:f32 = 0.0
+        let last = sizes.len() - 1
+        for j in 0..last {
+            total += sizes[j]
+            sizes[j] = (sizes[j] * 64.0 + 0.001).floor() / 64.0
+            used += sizes[j]
+        }
+        sizes[last] = fmax(sizes[last] + total - used,0.0)
+    }
+    let end:f32 = 0.0
+    for j in 0..sizes.len() {
+        let pos = if t.cols[j].merged { end } else { end + t.gap }
+        t.max[j] = Track { size:sizes[j],pos }
+        end = pos + sizes[j]
+    }
+}

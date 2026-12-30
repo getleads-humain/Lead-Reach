@@ -1,0 +1,44 @@
+namespace idlbench
+
+pub fn main() needs { std.sys.Stdio } fails { js.Throw, std.sys.IoError } {
+    let install: u64 = 0
+    let touched: u64 = 0
+    let count: u64 = 0
+    for i in 0..51 {
+        let r = js.Runtime.new()?
+        defer r.close()
+        let begin = std.perf.now_ns()
+        web.install_bindings(mut r, false)
+        let took = std.perf.now_ns() - begin
+        count = 0
+        for cls in 1..web.IFACES.len() {
+            let flags = web.IFACES[cls].flags
+            if flags & web.IN_WINDOW == 0 || flags & web.VISIBLE == 0 { continue }
+            let _ = r.get_str(r.global(), web.IFACES[cls].name)?
+            count += 1
+        }
+        let total = std.perf.now_ns() - begin
+        if i > 0 { install += took; touched += total }
+    }
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    web.install_bindings(mut rt, false)
+    let ctor = rt.get_str(rt.global(), "Gauge")?
+    let o = rt.construct(ctor, [js.Value.int(4)])?
+    let key = rt.key("reading")
+    let method = rt.get_str(o, "add")?
+    let n = rt.host.doc.create_element("div")
+    let node = web.wrap_node(mut rt, n)
+    let node_type = rt.key("nodeType")
+    let sum: i64 = 0
+    let loops: u64 = 500000
+    let begin = std.perf.now_ns()
+    for i in 0..loops { sum += rt.get(o, key)?.as_int().to_i64() }
+    let mid = std.perf.now_ns()
+    for i in 0..loops { sum += rt.call(method, o, [js.Value.int(1)])?.as_int().to_i64() }
+    let end = std.perf.now_ns()
+    for i in 0..loops { sum += rt.get(node, node_type)?.as_int().to_i64() }
+    let final_ns = std.perf.now_ns()
+    assert sum == 6000000
+    std.sys.Stdio.eprintln("globals=$count install_ns=${install / 50} all_ns=${touched / 50} node_type_ns=${(final_ns - end) / loops} get_ns=${(mid - begin) / loops} call_ns=${(end - mid) / loops}")
+}

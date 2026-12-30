@@ -1,0 +1,126 @@
+namespace layout
+
+@derive(Copy)
+priv enum SymbolSystem { Numeric, NkoOrdinal, Alphabetic, Fixed, FromZero, CjkDecimal, CjkFixed }
+
+priv struct CounterSet {
+    system: SymbolSystem
+    table: str
+    prefix: str
+    suffix: str
+}
+
+priv fn symbols(system: SymbolSystem, move table: str, move prefix: str, move suffix: str) -> CounterSet {
+    CounterSet { system, table, prefix, suffix }
+}
+
+/// CSS Counter Styles 3, §3. Widen before taking a magnitude or subtracting
+/// the first index: counter values include the most negative i32.
+priv fn represent(set: CounterSet, v: i32, mut out: str) {
+    let parts = set.table.split(" ")
+    let n = parts.len()
+    if set.system is .Fixed | .FromZero | .CjkFixed {
+        let i = v.to_i64() - (if set.system is .FromZero { 0i64 } else { 1 })
+        if i >= 0 && i.to_u64() < n { out.push(parts[i.to_u64()]) }
+        else if set.system is .CjkFixed && v >= 0 { cjk_decimal(v, mut out) }
+        else { out.push_i64(v.to_i64()) }
+        return
+    }
+    let alpha = set.system is .Alphabetic
+    if n < 2 || (alpha && v <= 0) || (set.system is .CjkDecimal && v < 0) {
+        out.push_i64(v.to_i64())
+        return
+    }
+    if v < 0 { out.push("-") }
+    let x = if v < 0 { (-v.to_i64()).to_u64() } else { v.to_u64() }
+    let digits: Vec<u64> = []
+    loop {
+        if alpha { x -= 1 }
+        digits.push(x % n)
+        x /= n
+        if x == 0 { break }
+    }
+    for i in 0..digits.len() { out.push(parts[digits[digits.len() - 1 - i]]) }
+    // CSS Counter Styles 3 §7.3: mark only the final digit.
+    if set.system is .NkoOrdinal { out.push(if digits[0] == 1 { "\u{307}" } else { "\u{323}" }) }
+}
+
+priv fn cjk_decimal(v: i32, mut out: str) {
+    if counter_set("cjk-decimal") is .Some(set) { represent(set, v, mut out) }
+}
+
+/// Resolve author symbols before the predefined styles. Only an automatic
+/// list marker gets the affixes, even when the value needs a fallback.
+priv fn custom_counter(s: css.Styles, i: u32, v: i32, marker: bool, mut out: str) {
+    if i >= s.strings.len() { out.push_i64(v.to_i64()) }
+    else if s.cyclic_symbols.get_view(s.strings[i]) is .Some(items) && !items.is_empty() {
+        let n = items.len().to_i64()
+        let ix = ((v.to_i64() - 1) % n + n) % n
+        out.push(items[ix.to_u64()])
+    } else if counter_set(s.strings[i].ascii_lower_str()) is .Some(set) {
+        if marker { out.push(set.prefix) }
+        represent(set, v, mut out)
+        if marker { out.push(set.suffix) }
+        return
+    } else if longhand(s.strings[i].ascii_lower_str()) is .Some(style) {
+        write_longhand(style, v, mut out)
+        if marker { out.push(if style.korean { ", " } else { "、" }) }
+        return
+    } else { named_counter(s.strings[i], v, mut out) }
+    if marker { out.push(". ") }
+}
+
+/// Named, predefined counter styles not covered by the alphabetic and
+/// Roman fast paths. Leave out punctuation for counter() and counters().
+priv fn named_counter(name: str, v: i32, mut out: str) {
+    if v >= 0 && v < 1000000 && std.text.eq_ignore_ascii_case(name,"hebrew") {
+        let n = v.to_u32()
+        if n == 0 { out.push("אפס") }
+        if n >= 1000 {
+            hebrew_group(n / 1000,mut out)
+            out.push("׳")
+        }
+        hebrew_group(n % 1000,mut out)
+        return
+    }
+    let lower = std.text.eq_ignore_ascii_case(name,"lower-armenian")
+    if v > 0 && v < 100000000 && (lower || std.text.eq_ignore_ascii_case(name,"armenian") || std.text.eq_ignore_ascii_case(name,"upper-armenian")) {
+        let n = v.to_u32()
+        let first: u32 = if lower { 0x561 } else { 0x531 }
+        if n >= 10000 { armenian_group(n / 10000,first,true,mut out) }
+        armenian_group(n % 10000,first,false,mut out)
+        return
+    }
+    out.push_i64(v.to_i64())
+}
+
+priv fn hebrew_group(n: u32, mut out: str) {
+    let v = n
+    while v >= 400 { out.push("ת"); v -= 400 }
+    let hundreds: [str;4] = ["","ק","ר","ש"]
+    let tens: [str;10] = ["","י","כ","ל","מ","נ","ס","ע","פ","צ"]
+    let units: [str;10] = ["","א","ב","ג","ד","ה","ו","ז","ח","ט"]
+    out.push(hundreds[v / 100])
+    v %= 100
+    if v == 15 { out.push("טו") }
+    else if v == 16 { out.push("טז") }
+    else {
+        out.push(tens[v / 10])
+        out.push(units[v % 10])
+    }
+}
+
+/// Four rows of nine consecutive letters; a circumflex multiplies by 10,000.
+priv fn armenian_group(n: u32, first: u32, high: bool, mut out: str) {
+    let divisor: u32 = 1000
+    let row: u32 = 4
+    while row > 0 {
+        row -= 1
+        let digit = n / divisor % 10
+        if digit > 0 {
+            out.push_char(std.text.Char(first + row * 9 + digit - 1))
+            if high { out.push("\u{302}") }
+        }
+        divisor /= 10
+    }
+}

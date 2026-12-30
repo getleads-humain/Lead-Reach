@@ -1,0 +1,198 @@
+namespace js
+
+priv fn ic_bool(mut rt: Runtime, o: Value, k: str, fallback: bool) -> str fails { Throw } {
+    let v = ic_read(mut rt,o,k)?
+    if (if v.is_undefined() { fallback } else { rt.truthy(v) }) { "true" } else { "false" }
+}
+
+priv fn ic_collator(mut rt: Runtime, o: Value, mut c: IC, tag: str) fails { Throw } {
+    let usage = ic_choose(mut rt,o,"usage","sort search","sort")?
+    let co = ic_unicode(mut rt,o,"collation",ic_ext(tag,"co"))?
+    let supported = ic_likely(c.id).split("|")[7].split(",")
+    if !supported.contains(co) { co = ic_ext(tag,"co") }
+    if !supported.contains(co) || usage == "search" { co = "default" }
+    let kn = ic_bool(mut rt,o,"numeric",ic_ext(tag,"kn") == "true")?
+    let def = ic_ext(tag,"kf")
+    if !ic_in("upper lower false",def) { def = if c.id == 9 { "upper" } else { "false" } }
+    let kf = ic_choose(mut rt,o,"caseFirst","upper lower false",def)?
+    let ext = ""
+    if co != "default" && co == ic_ext(tag,"co") { ext.push("-co-$co") }
+    if kf == ic_ext(tag,"kf") { ext.push("-kf-$kf") }
+    if kn == ic_ext(tag,"kn") { ext.push(if kn == "true" { "-kn" } else { "-kn-false" }) }
+    if ext != "" { ic_put(mut c,"locale","${ic_base(tag)}-u$ext") }
+    ic_put(mut c,"usage",usage)
+    ic_option(mut rt,o,mut c,"sensitivity","base accent case variant","variant")?
+    let ignore = ic_bool(mut rt,o,"ignorePunctuation",c.id == 23)?
+    ic_put(mut c,"ignorePunctuation",ignore)
+    ic_put(mut c,"collation",co)
+    ic_put(mut c,"numeric",kn)
+    ic_put(mut c,"caseFirst",kf)
+}
+
+priv struct ICWeights {
+    primary: Vec<u32> = []
+    secondary: Vec<u32> = []
+    tertiary: Vec<u32> = []
+}
+
+priv fn ic_char(ch: u32) -> str {
+    let a: Vec<u8> = []
+    let _ = a.push_scalar(ch)
+    std.text.from_utf8(a) ?? ""
+}
+
+// Compare at the first unequal level, never interleaving accent and
+// case differences with later letters. Numeric runs use significant
+// length before digits (no conversion or loss of precision).
+priv fn ic_weights(c: IC, input: str) -> ICWeights {
+    let s = unorm.nfc(input)
+    let alphabet = ic_order(c.id).split("|")
+    let native = ic_native_order(c.id)
+    let aliases: Vec<u32> = []
+    for cp in alphabet[1].chars() { let n: u32 = cp; aliases.push(n) }
+    let numeric = ic(c,"numeric") == "true"
+    let ignore = ic(c,"ignorePunctuation") == "true"
+    let upper = ic(c,"caseFirst") == "upper"
+    let phone = ic(c,"collation") == "phonebk" || c.id == 2 && ic(c,"usage") == "search"
+    let w = ICWeights {}
+    let skip: u64 = 0
+    let at: u64 = 0
+    for scalar in s.chars() {
+        let cp: u32 = scalar
+        let pos = at
+        at += if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp < 65536 { 3 } else { 4 }
+        if pos < skip || cp == 0 || cp == 173 || cp >= 0x200b && cp <= 0x200f || cp >= 0xfe00 && cp <= 0xfe0f { continue }
+        let raw = ic_char(cp)
+        let punct = IC_PUNCT.find(raw) ?? 9999
+        if punct != 9999 || js.num.is_space(cp) || cp >= 0x2010 && cp <= 0x2027 {
+            if ignore && !"+<=>|~£€$¥¢©®".contains(raw) { continue }
+            w.primary.push(if punct == 9999 { 20 } else { punct.to_u32()+10 })
+            continue
+        }
+        if cp >= '0' && cp <= '9' {
+            if numeric {
+                skip = at
+                while skip < s.len() && s.byte(skip) >= '0' && s.byte(skip) <= '9' { skip += 1 }
+                let start = pos
+                while start+1 < skip && s.byte(start) == '0' { start += 1 }
+                w.primary.push(200)
+                w.primary.push((skip-start).to_u32())
+                for j in start..skip { w.primary.push(s.byte(j).to_u32()) }
+            } else { w.primary.push(200+cp) }
+            continue
+        }
+        if unorm.combining_class(cp) != 0 {
+            w.secondary.push(100+cp)
+            continue
+        }
+        let lower = unorm.lower_locale(raw,if c.id == 14 { "tr" } else { "" })
+        let caps = raw != lower
+        let dotted = cp == 0x130 && c.id != 14
+        if dotted { lower = "i" }
+        let expansion = match lower {
+            "ß" => "ss"
+            "æ" if alphabet[0].contains("æ") => "ae"
+            "œ" if alphabet[0].contains("œ") => "oe"
+            "ä" if phone => "ae", "ö" if phone => "oe", "ü" if phone => "ue"
+            _ => ""
+        }
+        let accent: u32 = if dotted { 1+(IC_MARKS.find("̇") ?? 0).to_u32() } else { 0 }
+        if expansion != "" { lower = expansion; accent = 64 }
+        if at < s.len() {
+            let next = s.byte(at) | 32
+            if (c.id == 9 || c.id == 10) && lower == "a" && next == 'a' { lower = "å"; skip = at+1 }
+            if c.id == 13 && lower == "c" && next == 'h' { lower = "h"; skip = at+1; accent = 80 }
+        }
+        for letter in lower.chars() {
+            let base_cp: u32 = letter
+            for j in 0..aliases.len()/2 {
+                if aliases[j*2] == letter { base_cp = aliases[j*2+1]; accent = 50; break }
+            }
+            let token = ic_char(base_cp)
+            let latin = alphabet[0].find(token) ?? 9999
+            if latin == 9999 && !(base_cp >= 0xac00 && base_cp <= 0xd7a3) {
+                let first = true
+                for scalar2 in unorm.nfkd(token).chars() {
+                    let ch: u32 = scalar2
+                    if first { base_cp = ch; first = false; continue }
+                    let mark = IC_MARKS.find(ic_char(ch)) ?? 100
+                    accent = 1+mark.to_u32()
+                }
+                latin = alphabet[0].find(ic_char(base_cp)) ?? 9999
+            }
+            let primary: u32 = if latin < 9999 {
+                0x200000+latin.to_u32()*4+(if accent == 80 { 1 } else { 0 })
+            } else if base_cp >= 0x1f000 && base_cp <= 0x1faff { 150 }
+            else { ic_primary(c.id,base_cp,native) }
+            w.primary.push(primary)
+            if primary == 150 { w.primary.push(base_cp) }
+            w.secondary.push(accent)
+            w.tertiary.push(if caps == upper { 1 } else { 2 })
+            accent = 0
+        }
+    }
+    w
+}
+
+priv fn ic_cmp(a: Vec<u32>, b: Vec<u32>) -> i32 {
+    for i in 0..std.num.min(a.len(),b.len()) {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+    }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+
+priv fn ic_compare(mut rt: Runtime, c: IC, x: Value, y: Value) -> Value fails { Throw } {
+    let s = rt.to_text(x)?
+    let t = rt.to_text(y)?
+    if s == t { return Value.int(0) }
+    if s.len()+t.len() > 2000000 { fail rt.range_error("Comparison too large") }
+    let a = ic_weights(c,s)
+    let b = ic_weights(c,t)
+    let result = ic_cmp(a.primary,b.primary)
+    let level = ic(c,"sensitivity")
+    if result == 0 && (level == "accent" || level == "variant") { result = ic_cmp(a.secondary,b.secondary) }
+    if result == 0 && (level == "case" || level == "variant") { result = ic_cmp(a.tertiary,b.tertiary) }
+    Value.int(result)
+}
+
+// Script groups are separate from in-script weights. East Asian orders use
+// the selected CLDR exemplar set, with scalar fallback for unlisted Han.
+priv fn ic_primary(id: u64, cp: u32, native: str) -> u32 {
+    let group: u32 = 20
+    let wt = cp
+    let tailored = false
+    if cp >= 0x370 && cp <= 0x3FF {
+        group = 4
+        tailored = id == 17
+        if cp == 0x3c2 { wt += 1 }
+    } else if cp >= 0x400 && cp <= 0x52f {
+        group = 5
+        tailored = id == 15 || id == 16 || id == 41
+    } else if cp >= 0x590 && cp <= 0x5ff {
+        group = 6
+        tailored = id == 18
+    } else if cp >= 0x600 && cp <= 0x8ff {
+        group = 7
+        tailored = id == 19 || id == 20 || id == 40
+    } else if cp >= 0x900 && cp <= 0xdff {
+        group = 8
+        tailored = id == 21 || id == 22
+    } else if cp >= 0xe00 && cp <= 0xe7f {
+        group = 9
+        tailored = id == 23
+    } else if cp >= 0xac00 && cp <= 0xd7a3 || cp >= 0x1100 && cp <= 0x11ff {
+        group = 10
+        tailored = id == 27
+    } else if cp >= 0x3041 && cp <= 0x30ff {
+        group = if id == 26 { 2 } else { 11 }
+        if cp >= 0x30a1 && cp <= 0x30f6 { wt -= 96 }
+    } else if cp >= 0x3400 && cp <= 0x9fff || cp >= 0x20000 && cp < 0x32400 {
+        group = if id == 26 { 3 } else { 12 }
+        tailored = id == 28 || id == 29 || id == 27
+    }
+    if tailored { group = 0 }
+    if native.len() > 0 && (tailored || group == 3) {
+        wt = (native.find(ic_char(cp)) ?? (native.len()+cp.to_u64())).to_u32()
+    }
+    1000+group*0x200000+wt
+}

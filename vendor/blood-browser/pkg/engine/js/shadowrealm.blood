@@ -1,0 +1,104 @@
+/// ShadowRealm objects share the agent heap, not global bindings. Only
+/// primitives and fresh callable wrappers cross the realm boundary.
+namespace js
+
+priv const SHADOW_PROTO: u32 = 89
+priv const SHADOW_STATE: u32 = 320
+
+priv fn install_shadow(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: shadow_dispatch })
+    let p = rt.new_object()
+    rt.set_intrinsic(SHADOW_PROTO, p)
+    rt.set_tag(p, "ShadowRealm")
+    let f = rt.new_ctor(m, 0, "ShadowRealm", 0, p)
+    rt.define_global("ShadowRealm", f)
+    rt.install(p, m, [Def { name: "evaluate", id: 1, len: 1 }, Def { name: "importValue", id: 2, len: 2 }])
+}
+
+priv fn shadow_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    let m = (rt.hidden(rt.callee(a), 0).bits & 4095).to_u32()
+    let v = shadow_call(mut rt, m, id, a) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn shadow_wrap(mut rt: Runtime, m: u32, x: Value) -> Value fails { Throw } {
+    if !x.is_object() { return x }
+    if !rt.is_callable(x) { fail rt.type_error("Cannot pass a non-callable object across realms") }
+    // Reading metadata can invoke getters or proxy traps. Their exceptions
+    // must not leak the foreign exception object either.
+    let f = try {
+        let realm = target_realm(mut rt, x)?
+        let len = if rt.get_own(x.ix(), js.sym.LENGTH)?.is_some() { rt.get(x, js.sym.LENGTH)? } else { UNDEFINED }
+        let length = if len.is_number() && len.as_num() > 0.0 { Value.num(len.as_num().trunc()) } else { Value.int(0) }
+        let name = rt.get(x, js.sym.NAME)?
+        let w = rt.new_native_with(m, 3, "", 0, [x, Value.raw(realm.to_u64())])
+        rt.unlazy(w.ix())
+        rt.define_flags(w, js.sym.LENGTH, length, CONFIGURABLE)
+        rt.define_flags(w, js.sym.NAME, if name.is_string() { name } else { EMPTY_STRING }, CONFIGURABLE)
+        w
+    } catch { Throw { .. } => fail rt.type_error("Cannot wrap foreign function") }
+    f
+}
+
+priv fn shadow_apply(mut rt: Runtime, m: u32, a: Args) -> Value fails { Throw } {
+    let w = rt.callee(a)
+    let target = rt.hidden(w, 2)
+    let saved = rt.realm
+    rt.realm = rt.hidden(w, 3).ix()
+    defer { rt.realm = saved }
+    let args = Vec.with_capacity<Value>(a.argc.to_u64())
+    for i in 0u32..a.argc { args.push(shadow_wrap(mut rt, m, rt.arg(a, i))?) }
+    let receiver = shadow_wrap(mut rt, m, rt.this(a))?
+    rt.call(target, receiver, args)?
+}
+
+priv fn shadow_call(mut rt: Runtime, m: u32, id: u32, a: Args) -> Value fails { Throw } {
+    let x = rt.arg(a, 0)
+    if id == 0 {
+        if rt.new_target.is_undefined() { fail rt.type_error("ShadowRealm requires new") }
+        let p = rt.proto_from_new_target(SHADOW_PROTO)?
+        let realm = rt.new_realm()?
+        return rt.new_state_object(p, SHADOW_STATE, [Value.raw(realm.to_u64())])
+    }
+    if id == 3 {
+        let result = shadow_apply(mut rt, m, a) catch { Throw { .. } => fail rt.type_error("Foreign function threw") }
+        return shadow_wrap(mut rt, m, result)?
+    }
+    if id == 4 {
+        let name = rt.hidden(rt.callee(a), 2)
+        let key = rt.key_of(name)
+        if !x.is_object() || !rt.has(x, key)? { fail rt.type_error("Missing export") }
+        let result = rt.get(x, key) catch { Throw { .. } => fail rt.type_error("Cannot read export") }
+        return shadow_wrap(mut rt, m, result)?
+    }
+    if id == 5 { fail rt.type_error("Import failed") }
+    let o = rt.this(a)
+    if !rt.is_state(o, SHADOW_STATE) { fail rt.type_error("Expected a ShadowRealm") }
+    let realm = rt.hidden(o, 1).ix()
+    let saved = rt.realm
+    if id == 1 {
+        if !x.is_string() { fail rt.type_error("Expected a source string") }
+        let source = rt.to_utf8(x)
+        let tree = js.parse.parse(source, .Eval, js.parse.Options {}) catch {
+            js.ast.SyntaxError { message, .. } => fail rt.syntax_error(message)
+        }
+        rt.realm = realm
+        let result = try evaluate_tree(mut rt, move tree, rt.realms[realm].lexical, rt.global())
+        rt.realm = saved
+        let .Ok(value) = result else { fail rt.type_error("ShadowRealm evaluation failed") }
+        return shadow_wrap(mut rt, m, value)?
+    }
+    let specifier = rt.to_string(x)?
+    let name = rt.arg(a, 1)
+    if !name.is_string() { fail rt.type_error("Expected an export name") }
+    if rt.frames.is_empty() { fail rt.type_error("No import referrer") }
+    let unit = rt.funcs[rt.frames[rt.frames.len() - 1].func].unit
+    rt.realm = realm
+    let promise = dynamic_import(mut rt, unit, specifier, UNDEFINED, 0)
+    rt.realm = saved
+    let on_value = rt.new_native_with(m, 4, "", 1, [name])
+    let on_error = rt.new_native(m, 5, "", 1)
+    rt.then(promise, on_value, on_error)
+}

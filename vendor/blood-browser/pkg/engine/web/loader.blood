@@ -1,0 +1,324 @@
+/// Loading documents: requests, the events that answer them, and finding what a document needs.
+/// Every function works on the current document unless it says otherwise.
+namespace web
+
+/// Bigger inline documents and text files are cut: nothing readable is that long.
+const MAX_TEXT_DOCUMENT: u64 = 16_777_216
+
+/// The value of an attribute, "" when it's missing.
+pub fn attr_or_empty(d: dom.Document, n: base.NodeId, name: base.Atom) -> view str {
+    if d.attr(n, name) is .Some(v) { return v }
+    ""
+}
+
+/// `s` in ASCII lower case, always a new string.
+pub fn lower(s: str) -> str {
+    let out = base.own(s)
+    std.text.ascii_lower_str(out)
+}
+
+/// The type without its parameters, in lower case.
+pub fn essence(content_type: str) -> str {
+    let end = content_type.find(";") ?? content_type.len()
+    lower(std.text.trim_view(content_type[..end]))
+}
+
+/// The `charset` parameter of a content type, "" when it has none.
+pub fn charset_of(content_type: str) -> str {
+    let at = std.text.find_fold_from(content_type, "charset=", 0) catch { NotFound {} => return "" }
+    let rest: view str = content_type[at + 8..]
+    let end = rest.find(";") ?? rest.len()
+    let v: view str = rest[..end]
+    std.text.trim_bytes(v, { b => b == '"' || b == '\'' || b == ' ' })
+}
+
+pub fn header(head: net.Head, name: str) -> view str {
+    let hs: [net.Header] = head.headers
+    for i in 0..hs.len() {
+        if hs[i].name == name { return hs[i].value }
+    }
+    ""
+}
+
+priv fn is_xml_type(t: str) -> bool { t == "text/xml" || t == "application/xml" || t.ends_with("+xml") }
+
+priv fn is_text_type(t: str) -> bool {
+    if t.starts_with("text/") || t.ends_with("+json") { return true }
+    t == "application/json" || t == "application/javascript" || t == "application/x-javascript" || t == "application/ecmascript"
+        || t == "application/x-sh" || t == "application/manifest+json" || t == "application/yaml" || t == "application/toml"
+}
+
+/// How a response of this type is shown, or `None` when Chrome would download it.
+pub fn shape_of(t: str) -> Option<Shape> {
+    if t == "text/html" { return .Some(.Html) }
+    if t == "image/svg+xml" { return .Some(.Svg) }
+    if is_xml_type(t) { return .Some(.Xml) }
+    if t.starts_with("image/") { return .Some(.Image) }
+    if is_text_type(t) { return .Some(.Text) }
+    .None
+}
+
+/// A type for bytes that came without one, as the MIME Sniffing standard finds it for documents.
+pub fn sniff(bytes: [u8]) -> str {
+    if starts(bytes, b"\x89PNG") { return "image/png" }
+    if starts(bytes, b"\xFF\xD8\xFF") { return "image/jpeg" }
+    if starts(bytes, b"GIF8") { return "image/gif" }
+    if bytes.len() >= 12 && (starts(bytes[4..], b"ftypavif") || starts(bytes[4..], b"ftypavis")) { return "image/avif" }
+    if bytes.len() > 12 && starts(bytes, b"RIFF") && starts(bytes[8..], b"WEBP") { return "image/webp" }
+    if starts(bytes, b"BM") { return "image/bmp" }
+    if starts(bytes, b"%PDF-") { return "application/pdf" }
+    let i: u64 = 0
+    while i < bytes.len() && (bytes[i] <= ' ') { i += 1 }
+    if i < bytes.len() && bytes[i] == '<' {
+        if starts(bytes[i..], b"<?xml") { return "text/xml" }
+        if starts(bytes[i..], b"<svg") { return "image/svg+xml" }
+        return "text/html"
+    }
+    let end = if bytes.len() < 1445 { bytes.len() } else { 1445 }
+    for k in 0..end {
+        let c = bytes[k]
+        if c < 9 || c == 11 || (c >= 14 && c < 27) || (c >= 28 && c < 32) { return "application/octet-stream" }
+    }
+    "text/plain"
+}
+
+priv fn starts(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if bytes[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// Requests one page may have under way. The I/O thread keeps each of them, and what they answer waits
+/// in the channel, where the page's memory limit sees it too late.
+const MAX_OPEN: u32 = 10_000
+
+/// The id of a request that fails at once, as in Chrome when there are too many.
+priv fn refuse_request(mut h: Host) -> net.ReqId {
+    let id = h.io.fresh_id()
+    h.backlog.push(.Failed { id, kind: .Aborted, message: "too many requests at once" })
+    id
+}
+
+/// A blank popup inherits too. The address of the top-level client
+/// matters separately for SameSite, even when the caller is a subframe.
+priv fn request_client(h: Host, doc: u32) -> str {
+    let principal = frame_principal(h, doc)
+    let url: view str = frame_tree(h, principal).url
+    // An empty referrer means no client and would bypass CORS. Keep a
+    // client with a genuinely opaque origin instead.
+    if url.is_empty() || frame_view(h, principal).opaque_origin { return "about:blank" }
+    base.own(url)
+}
+
+/// The clients between the frame `doc` is in and the top one.
+priv fn frames_between(h: Host, doc: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let up = frame_view(h, doc).parent
+    while up != NO_SLOT && frame_view(h, up).parent != NO_SLOT && out.len() < 64 {
+        out.push(request_client(h, up))
+        up = frame_view(h, up).parent
+    }
+    out
+}
+
+/// Start a request whose events the loader handles.
+pub fn Host.request(mut h: Host, move req: net.Request, move what: Load, frame_blob: bool = false) -> net.ReqId {
+    // Document URLs may already have been replaced by navigate(); only the
+    // captured inherited state describes the initiating client.
+    if (what is .Document && h.view.secure_context) || (!(what is .Document) && mixed_client(h).starts_with("https:")) { req.chain.secure_context = true }
+    if req.referer_policy.is_empty() && !(what is .Document) && !h.view.referer_policy.is_empty() {
+        req.referer_policy = h.view.referer_policy.clone()
+    }
+    // netio derives CORS and same-origin credentials from the client
+    // URL, not from the document base used to resolve the target. An
+    // inline document's principal is its creator unless sandboxed.
+    if (h.view.parent != NO_SLOT || h.view.creator != NO_SLOT) && !(what is .Document) && req.referrer == h.doc.url {
+        req.referrer = request_client(h, h.at)
+        if req.top.is_empty() { req.top = request_client(h, frame_top(h, h.at)); req.above = frames_between(h, h.at) }
+    }
+    if what is .Document && object_owner(h).is_some() {
+        let child = h.at
+        h.enter(h.view.parent)
+        req.object_policy = object_redirect_policy(h)
+        h.enter(child)
+    }
+    if h.view.parent != NO_SLOT && req.dest is .Frame && req.top.is_empty() {
+        req.top = request_client(h, frame_top(h, h.at))
+        req.above = frames_between(h, h.at)
+    }
+    if req.csp_redirect.is_none() {
+        if what is .Document {
+            if req.dest == .Frame && h.view.parent != NO_SLOT && object_owner(h).is_none() {
+                let child = h.at
+                let owner = h.view.owner
+                h.enter(h.view.parent)
+                req.csp_redirect = csp_redirect_policy(h, "frame-src", owner)
+                h.enter(child)
+            }
+        } else if !h.view.csp.is_empty() {
+            let name = csp_directive_for(req.dest)
+            if !name.is_empty() {
+                let node = base.NO_NODE
+                if what is .Script(ix) {
+                    if ix.to_u64() < h.view.scripts.items.len() { node = h.view.scripts.items[ix].node }
+                } else if what is .Sheet(ix) {
+                    if ix.to_u64() < h.view.sheets.len() { node = h.view.sheets[ix].owner }
+                }
+                req.csp_redirect = csp_redirect_policy(h, name, node)
+            }
+        }
+    }
+    // A speculative request may already have followed redirects. Only reuse it
+    // under the same policy, including any nonce or integrity authorization.
+    if what is .Preload(i) {
+        h.view.spec.entries[i].csp_redirect = req.csp_redirect.clone()
+    } else if what is .Script(_) | .Image(_) | .Sheet(_) | .Font(_) {
+        for i in 0..h.view.spec.entries.len() {
+            let entry: view Preload = h.view.spec.entries[i]
+            if !entry.used && matches_request(entry, req) && entry.csp_redirect == req.csp_redirect {
+                return claim(mut h, req, move what, i)
+            }
+        }
+    }
+    if h.tools.on && h.view.scripts.current.is_some() {
+        for item in h.view.scripts.items {
+            if item.node == h.view.scripts.current { req.script_source = item.url.clone(); break }
+        }
+    }
+    if h.css_pictures { req.from_css = true }
+    let timing = timing_request(h, req)
+    let reg = service_route(mut h,req)
+    let id = if h.active >= MAX_OPEN || !csp_request(mut h, req, what) { refuse_request(mut h) } else if reg != NO_SLOT { service_request(mut h,reg,move req) } else if req.url.starts_with("blob:") { blob_request(mut h, req, frame_blob) } else { h.io.start(move req) }
+    timing_start(mut h, id.raw, move timing)
+    h.loads.insert(id.raw, Pending { doc: h.at, what: move what })
+    h.active += 1
+    id
+}
+
+/// Start a request for a script API. Its events come back in `h.bound` with `api` and `token`.
+pub fn Host.fetch(mut h: Host, move req: net.Request, api: u32, token: u32) -> net.ReqId {
+    let id = h.request(move req, .Bound { api, token })
+    if api == API_FETCH || api == API_XHR { data_request(mut h, id) }
+    id
+}
+
+pub fn Host.note(mut h: Host, text: str) {
+    if h.notes.len() < 200 { h.notes.push(base.own(text)) }
+}
+
+/// Reserve one entry each for layout and settle warnings beyond the 200 page messages.
+/// Neither warning may evict the other or overwrite a counted promise rejection.
+priv fn note_once(mut h: Host, text: str) {
+    if !h.notes.contains(text) { h.notes.push(base.own(text)) }
+}
+
+/// Start loading `url` into the current document, which must be new.
+pub fn Host.navigate(mut h: Host, url: str, referrer: str, frame_blob: bool = false, referer_policy: str = "") {
+    h.clock.start()
+    if h.at == 0 { h.quiet_two_since = now() }
+    h.view.phase = .Requested
+    h.view.referrer = document_referrer_policy(referrer, if url.is_empty() { "about:blank" } else { url }, referer_policy)
+    h.doc.url = base.own(url)
+    if url == "about:blank" || url.is_empty() {
+        h.view.referer_policy = base.own(referer_policy)
+        h.set_content("", "about:blank")
+        return
+    }
+    if url == "about:srcdoc" && h.view.parent == NO_SLOT {
+        // Only frames can show one: for a window it's an address that doesn't work, with an origin of its own.
+        h.view.opaque_origin = true
+        h.view.referer_policy = base.own(referer_policy)
+        h.set_content("", url)
+        return
+    }
+    let dest: net.Dest = if h.view.parent == NO_SLOT { .Document } else { .Frame }
+    // A blob or data frame already has its creator's policy. An element
+    // override governs the navigation, not the new document's subrequests.
+    if !url.starts_with("blob:") && !url.starts_with("data:") { h.view.referer_policy = "" }
+    let _ = h.request(net.Request { url: base.own(url), dest, mode: .Navigate, stream: true, referrer: base.own(referrer), referer_policy: base.own(referer_policy) }, .Document, frame_blob)
+}
+
+/// Make the current document from text that needs no request.
+pub fn Host.set_content(mut h: Host, text: str, url: str) {
+    h.clock.start()
+    h.doc.url = base.own(url)
+    begin_parse(mut h, "utf-8")
+    feed_doc(mut h, text)
+    end_input(mut h)
+}
+
+priv fn guess_for(url: str) -> html.Guess { if url.starts_with("file:") { .File } else { .Web } }
+
+/// The encoding that the page around a frame names, when both are of one origin.
+priv fn encoding_around(h: Host) -> str {
+    if h.view.parent == NO_SLOT { return "" }
+    let up: view dom.Document = frame_tree(h, h.view.parent)
+    if up.encoding_named && same_origin_url(up.url, h.doc.url) { up.encoding.clone() } else { "" }
+}
+
+priv fn begin_parse(mut h: Host, charset: str) {
+    h.view.phase = .Loading
+    h.view.parser = [html.Parser.new(html.Options { scripting: h.o.scripts && !h.tools.scripts_off && !h.view.sandbox_scripts, charset: base.own(charset)
+        guess: guess_for(h.doc.url), around: encoding_around(h), srcdoc: h.doc.url == "about:srcdoc" })]
+}
+
+priv fn feed_doc(mut h: Host, bytes: [u8]) {
+    if h.view.parser.is_empty() { return }
+    let start = now()
+    h.view.parser[0].feed(mut h.doc, bytes)
+    h.clock.add("parse", (now() - start) / 1000)
+    // A newly started scanner clones the already-fed parser. Only a
+    // scanner left over from an earlier chunk needs these bytes again.
+    let scanning = !h.view.spec.scan.is_empty()
+    h.view.spec.fed = h.view.spec.fed.saturating_add(bytes.len())
+    h.parse_more()
+    if scanning && !h.view.spec.scan.is_empty() { ahead(mut h,bytes,false) }
+}
+
+/// No more input: parse what is left.
+priv fn end_input(mut h: Host) {
+    if h.view.parser.is_empty() { return }
+    h.view.parser[0].finish()
+    if h.view.scripts.blocking != NO_SLOT { ahead(mut h, [], true) }
+    h.parse_more()
+}
+
+/// Parse until the input is used up, a script must run, or the document is complete.
+pub fn Host.parse_more(mut h: Host) {
+    while !h.view.parser.is_empty() && h.view.scripts.blocking == NO_SLOT && h.view.scripts.due.is_none() {
+        let start = now()
+        let first = h.doc.changes.len()
+        let made = h.doc.nodes.len()
+        let step = h.view.parser[0].run(mut h.doc)
+        parser_edits(mut h, first)
+        parser_made(mut h, made)
+        h.clock.add("parse", (now() - start) / 1000)
+        match step {
+            .NeedInput => {
+                scan(mut h, false)
+                return
+            }
+            .Script(node) => {
+                scan(mut h, false)
+                if !h.unsettled && !h.view.scripts.parser_edits.is_empty() { h.view.scripts.due = node; return }
+                parsed_script(mut h, node)
+            }
+            .Done => {
+                if h.view.parser[0].is_cut() { h.note("the document is too large: the end of it was left out") }
+                h.view.parser.clear()
+                h.view.spec.scan.clear()
+                scan(mut h, true)
+                document_parsed(mut h)
+            }
+        }
+    }
+}
+
+priv fn parsed_script(mut h: Host, node: base.NodeId) {
+    queue_script(mut h, node, true)
+    // Parsing may have resumed after an inline script or after the decoder flushed at EOF. There need not be
+    // another network chunk to trigger speculative discovery.
+    if h.view.scripts.blocking != NO_SLOT && !h.view.spec.scanned && h.view.spec.fed <= 524288 { ahead(mut h,[],false) }
+}

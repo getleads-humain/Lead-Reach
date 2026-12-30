@@ -1,0 +1,130 @@
+/// What libraries that measure a page wait for: long tasks, how long input took, and the largest thing on the page.
+/// The engine draws only when asked for a picture, so "painted" is when a frame first could have shown something.
+namespace web
+
+/// An observer asks for `kind`: some take work that nobody else needs.
+priv fn vitals_wanted(mut rt: js.Runtime, kind: str) {
+    if kind != "largest-contentful-paint" || rt.host.platform.realm.timing.largest_wanted { return }
+    rt.host.platform.realm.timing.largest_wanted = true
+    rt.host.request_frame(0.0)
+}
+
+// -- Long tasks: 50 ms and more --
+priv fn long_entries(mut rt: js.Runtime) {
+    for t in std.mem.take(mut rt.host.platform.realm.timing.long_tasks) {
+        let by = rt.host.slots.performance_entry.add(PerformanceEntry { name: "unknown", kind: "taskattribution", texts: ["window"] }, CLS_TASK_ATTRIBUTION_TIMING)
+        let who = wrap_performance_entry(mut rt, by)
+        let detail = web.bind.array(mut rt, [who], true)
+        let h = rt.host.slots.performance_entry.add(PerformanceEntry { name: "self", kind: "longtask", start: t.0, duration: t.1.round(), detail }, CLS_PERFORMANCE_LONG_TASK_TIMING)
+        publish_entry(mut rt, h)
+    }
+}
+pub fn PerformanceLongTaskTiming_attribution(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.performance_entry.at[this.ix].detail }
+pub fn TaskAttributionTiming_container_type(rt: js.Runtime, this: Handle) -> str { entry_text(rt, this, 0) }
+pub fn TaskAttributionTiming_container_src() -> str { "" }
+pub fn TaskAttributionTiming_container_id() -> str { "" }
+pub fn TaskAttributionTiming_container_name() -> str { "" }
+priv fn entry_text(rt: js.Runtime, h: Handle, i: u64) -> str { rt.host.slots.performance_entry.at[h.ix].texts.get_cloned(i) ?? "" }
+priv fn entry_number(rt: js.Runtime, h: Handle, i: u64) -> f64 { rt.host.slots.performance_entry.at[h.ix].numbers.get_cloned(i) ?? 0.0 }
+
+// -- Input --
+/// An event of a person's was handled. The page's first is told whatever it took, others from 16 ms on.
+priv fn event_entry(mut rt: js.Runtime, h: Handle, name: str, target: Ref, began: f64) {
+    if counted_event(name).is_none() { return }
+    let end = Performance_now(rt)
+    let start = rt.host.slots.event.at[h.ix].stamp
+    // Told in steps of 8 ms, as everywhere.
+    let took = std.f64.ceil((end - start) / 8.0) * 8.0
+    let first = !rt.host.platform.realm.timing.touched && name is "pointerdown" | "mousedown" | "keydown" | "click"
+    if first { rt.host.platform.realm.timing.touched = true }
+    if name is "pointerdown" | "keydown" { rt.host.platform.realm.timing.interaction += 7 }
+    if !first && took < 16.0 || rt.host.platform.realm.timeline.len() >= 4096 { return }
+    let id = if name is "pointerdown" | "pointerup" | "click" | "keydown" | "keyup" { rt.host.platform.realm.timing.interaction } else { 0 }
+    let node = wrap(mut rt, target)
+    let numbers: Vec<f64> = [began, end, if rt.host.slots.event.at[h.ix].cancelable { 1.0 } else { 0.0 }, id.to_f64()]
+    if took >= 16.0 {
+        let e = rt.host.slots.performance_entry.add(PerformanceEntry { name: base.own(name), kind: "event", start, duration: took, detail: node, numbers: numbers.clone() }, CLS_PERFORMANCE_EVENT_TIMING)
+        publish_entry(mut rt, e)
+    }
+    if first {
+        let e = rt.host.slots.performance_entry.add(PerformanceEntry { name: base.own(name), kind: "first-input", start, duration: took, detail: node, numbers }, CLS_PERFORMANCE_EVENT_TIMING)
+        publish_entry(mut rt, e)
+    }
+}
+pub fn PerformanceEventTiming_processing_start(rt: js.Runtime, this: Handle) -> f64 { entry_number(rt, this, 0) }
+pub fn PerformanceEventTiming_processing_end(rt: js.Runtime, this: Handle) -> f64 { entry_number(rt, this, 1) }
+pub fn PerformanceEventTiming_cancelable(rt: js.Runtime, this: Handle) -> bool { entry_number(rt, this, 2) != 0.0 }
+pub fn PerformanceEventTiming_interaction_id(rt: js.Runtime, this: Handle) -> u64 { entry_number(rt, this, 3).to_u64() }
+/// Nothing for an element that has left the page.
+pub fn PerformanceEventTiming_target(rt: js.Runtime, this: Handle) -> js.Value { entry_element(rt, this) }
+priv fn entry_element(rt: js.Runtime, this: Handle) -> js.Value {
+    let v = rt.host.slots.performance_entry.at[this.ix].detail
+    if !v.is_object() { return js.NULL }
+    let n = unwrap(rt, v).as_node()
+    if n.is_some() && connected(rt.host.doc, n) { v } else { js.NULL }
+}
+
+// -- The largest picture or block of text in the window, until a person does something --
+priv fn largest_entry(mut rt: js.Runtime) {
+    if rt.host.platform.realm.timing.touched || !(rt.host.view.phase is .Interactive | .Complete) { return }
+    if rt.host.view.scroll.y != 0.0 || rt.host.view.scroll.x != 0.0 { return }
+    let version = rt.host.doc.version.wrapping_add(rt.host.cssom.moves)
+    if version == rt.host.platform.realm.timing.largest_version { return }
+    rt.host.platform.realm.timing.largest_version = version
+    let body = rt.host.doc.find(rt.host.doc.root, base.atom.BODY)
+    if body.is_none() { return }
+    rt.host.layout_for("observers")
+    let size = rt.host.view.size
+    let best = base.NO_NODE
+    let most: f64 = rt.host.platform.realm.timing.largest
+    let blocks: Map<u32, f64> = Map.new()
+    let seen: u32 = 0
+    let at = body
+    while at.is_some() && seen < 20_000 {
+        seen += 1
+        let e: view dom.Node = rt.host.doc.at(at)
+        if e.kind is .Element && (e.name == base.atom.SCRIPT || e.name == base.atom.STYLE || e.name == base.atom.TEMPLATE) { at = rt.host.doc.next_skipping(at, body); continue }
+        if e.kind is .Element && e.name == base.atom.IMG && e.ns is .Html {
+            let area = seen_area(bounding_rect(mut rt.host, at), size)
+            if area > most { most = area; best = at }
+        } else if e.kind is .Text && !rt.host.doc.text_content(at).trim().is_empty() {
+            // Text counts for the block it is in.
+            let block = e.parent
+            while block.is_some() && block != body {
+                let id = style_of(rt.host, block)
+                if id != css.NO_STYLE && !(rt.host.view.styles.pool[id].display is .Inline) { break }
+                block = rt.host.doc.at(block).parent
+            }
+            let units = html_units(rt.host.doc.text_content(at))
+            let area = 0.0f64
+            for r in text_rects(mut rt.host, at, 0, units) { area += seen_area(r, size) }
+            let sum = (blocks.get(block.ix) ?? 0.0) + area
+            blocks.insert(block.ix, sum)
+            if sum > most { most = sum; best = block }
+        }
+        at = rt.host.doc.next_in(at, body)
+    }
+    if best.is_none() { return }
+    rt.host.platform.realm.timing.largest = most
+    let picture = rt.host.doc.is_element(best, base.atom.IMG)
+    let url = if picture { rt.host.resolve(ha(rt.host.doc, best, "src")) ?? "" } else { "" }
+    let id = base.own(ha(rt.host.doc, best, "id"))
+    let time = Performance_now(rt)
+    let node = wrap_node(mut rt, best)
+    let h = rt.host.slots.performance_entry.add(PerformanceEntry { kind: "largest-contentful-paint", start: time, detail: node, numbers: [time, if picture { time } else { 0.0 }, most.floor()], texts: [id, url] }, CLS_LARGEST_CONTENTFUL_PAINT)
+    publish_entry(mut rt, h)
+}
+/// How much of a box is in the window.
+priv fn seen_area(r: base.Rect, size: base.Size) -> f64 {
+    let w = std.num.min(r.right(), size.w) - std.num.max(r.x, 0.0)
+    let h = std.num.min(r.bottom(), size.h) - std.num.max(r.y, 0.0)
+    if w > 0.0 && h > 0.0 { w.to_f64() * h.to_f64() } else { 0.0 }
+}
+pub fn LargestContentfulPaint_render_time(rt: js.Runtime, this: Handle) -> f64 { entry_number(rt, this, 0) }
+pub fn LargestContentfulPaint_paint_time(rt: js.Runtime, this: Handle) -> f64 { entry_number(rt, this, 0) }
+pub fn LargestContentfulPaint_load_time(rt: js.Runtime, this: Handle) -> f64 { entry_number(rt, this, 1) }
+pub fn LargestContentfulPaint_size(rt: js.Runtime, this: Handle) -> u32 { entry_number(rt, this, 2).to_u32() }
+pub fn LargestContentfulPaint_id(rt: js.Runtime, this: Handle) -> str { entry_text(rt, this, 0) }
+pub fn LargestContentfulPaint_url(rt: js.Runtime, this: Handle) -> str { entry_text(rt, this, 1) }
+pub fn LargestContentfulPaint_element(rt: js.Runtime, this: Handle) -> js.Value { entry_element(rt, this) }
+pub fn PerformancePaintTiming_paint_time(rt: js.Runtime, this: Handle) -> f64 { PerformanceEntry_start_time(rt, this) }

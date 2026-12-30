@@ -1,0 +1,38 @@
+namespace web
+
+test "modal dialog escapes transformed clipping ancestors and paints above author stacking contexts" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { width:200.0,height:160.0,scripts:true,visuals:false })
+    defer p.close()
+    p.host.set_content("""
+        <!doctype html><style>
+        body{margin:0}section{transform:translateX(20px);overflow:hidden;width:40px;height:40px}
+        dialog{border:none;padding:0;width:80px;height:60px;background:lime}
+        dialog::backdrop{background:#005}article{position:fixed;inset:0;background:red;z-index:2147483647}
+        </style><section><dialog id="d"></dialog></section><article></article>
+        ""","https://example.test/")
+    assert p.evaluate("d.showModal();[d.getBoundingClientRect().x,d.getBoundingClientRect().y]")? == "[60,50]"
+    assert p.evaluate("document.elementFromPoint(100,80)===d")? == "true"
+    let modal = p.screenshot(ShotOptions {})?
+    assert modal.px[2] == 85 && modal.px[0] == 0
+    assert modal.px[4 * (80 * 200 + 100) + 1] == 255
+    let _ = p.evaluate("d.close()")?
+    let closed = p.screenshot(ShotOptions {})?
+    assert closed.px[0] == 255 && closed.px[2] == 0
+}
+
+test "manual popovers stack in opening order, not document order" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { width:100.0,height:60.0,scripts:true,visuals:false })
+    defer p.close()
+    p.host.set_content("""
+        <!doctype html><style>[popover]{width:40px;height:30px;border:0;padding:0}</style>
+        <div popover=manual id=a style="background:lime"></div><div popover=manual id=b style="background:red"></div>
+        ""","https://example.test/")
+    let _ = p.evaluate("b.showPopover();a.showPopover()")?
+    assert p.evaluate("document.elementFromPoint(50,30)===a")? == "true"
+    let shot = p.screenshot(ShotOptions {})?
+    let center = 4 * (30 * 100 + 50)
+    assert shot.px[center] == 0 && shot.px[center + 1] == 255
+    let _ = p.evaluate("a.hidePopover()")?
+    let again = p.screenshot(ShotOptions {})?
+    assert again.px[center] == 255 && again.px[center + 1] == 0
+}

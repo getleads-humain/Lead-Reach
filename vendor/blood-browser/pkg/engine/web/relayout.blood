@@ -1,0 +1,248 @@
+namespace web
+
+@derive(std.Json)
+pub struct LayoutPass {
+    pub reason: str
+    pub cause: str
+    pub ns: u64
+    pub boxes: u64
+    pub changed: u64
+    pub first: bool
+    /// What was done: "resumed", "same" when all inputs were equal, or why boxes were made again.
+    pub how: str
+}
+
+priv fn patch_layout(mut h:Host) -> bool {
+    if h.o.layout_mode is .Current { return h.view.tree.try_paint(h.doc,h.view.styles) }
+    h.view.tree.try_update_at(h.doc,h.view.styles,h.view.scroll)
+}
+
+/// No script runs between the two layouts. Don't let a verification pass
+/// request fonts or warm caches for the next measurement.
+priv fn check_pass(h:Host, patched:bool) {
+    let opts = layout_options(h)
+    let db = h.db.clone()
+    let fresh = layout.run(h.doc,h.view.styles,mut db,natural_sizes(h),opts)
+    if patched {
+        // Paint patches operate on the tree *after* web's viewport fix
+        // and scroll restoration; the solver returns a tree before both.
+        if !h.view.styles.pool.is_empty() { fresh.boxes[0].style = 0 }
+        let map = h.view.tree.pairs(fresh)
+        assert !map.is_empty()
+        for i in 0..map.len() {
+            if map[i] == layout.NONE { continue }
+            fresh.boxes[map[i]].scroll_x = h.view.tree.boxes[i].scroll_x
+            fresh.boxes[map[i]].scroll_y = h.view.tree.boxes[i].scroll_y
+        }
+        fresh.repin(h.view.scroll)
+    }
+    // Resumed solves leave old lines between the new ones.
+    if h.view.tree.same_result(fresh) { return }
+    assert h.view.tree.difference(fresh) == ""
+}
+
+/// Text is painted in the order of the box arena. After parts of the
+/// tree were made again that isn't document order any more: start over
+/// before drawing, which is rare next to reading geometry.
+priv fn tree_in_order(mut h:Host) {
+    if !h.view.tree.spliced { return }
+    h.view.tree = empty_tree(h.view.size)
+    h.view.layout_dirty = true
+    h.layout_for("paint")
+}
+
+/// CSS image discovery needs styles, not boxes. Don't force layout on
+/// every trip through the loader for the sake of an empty consumer list.
+/// Keep feedback, scroll clamping and animation sampling in their original
+/// order. A declared or pending face may become wanted during shaping.
+priv fn needs_resource_layout(h:Host) -> bool {
+    // start_late_loads publishes an initial tree once load has fired.
+    // Later discovery rounds needn't refresh it until a consumer asks.
+    if h.view.scripts.loaded && h.view.tree.boxes.is_empty() { return true }
+    if !h.view.lazy.is_empty() || !h.view.frames.is_empty() || !h.view.styles.containers.is_empty() ||
+        !h.font.wants.is_empty() || !h.cssom.anims.is_empty() || h.view.styles.motion != 0 ||
+        !h.cssom.scrolls.is_empty() || h.view.scroll.x != 0.0 || h.view.scroll.y != 0.0 ||
+        !h.canvases.nodes.is_empty() { return true }
+    has_face_rules(h.view)
+}
+
+/// CSS has already run, but size feedback could still change display.
+/// Don't use light-tree ancestry for slotted nodes. Visibility, opacity
+/// and clipping never remove the principal box.
+priv fn no_box(h:Host,n:base.NodeId) -> bool {
+    if n.ix >= h.doc.nodes.len() || !h.doc.is_connected(n) { return true }
+    if h.doc.shadows != 0 || !h.view.styles.containers.is_empty() { return false }
+    let at = n
+    while at.is_some() && at != h.doc.root {
+        if h.doc.at(at).kind is .Element {
+            let id = css.style_id(h.view.styles,at,.None)
+            if id < h.view.styles.pool.len() && h.view.styles.pool[id].display is .None { return true }
+        }
+        at = h.doc.at(at).parent
+    }
+    false
+}
+
+/// Diagnostic hints only. Invalidation never depends on the trace.
+@derive(Copy)
+priv struct LayoutStamp {
+    shape:u64 = 0
+    pass:u64 = 0
+    fonts:u64 = 0
+    journal:u8 = 0
+}
+
+priv fn solve_cause(h:Host) -> str {
+    if h.view.tree.boxes.is_empty() { return "initial" }
+    if h.view.tree.viewport != h.view.size { return "viewport" }
+    if h.view.solved.fonts != h.db.version { return "font" }
+    if h.view.tree.version != h.doc.version {
+        if h.view.solved.shape != h.doc.shape { return "structure" }
+        if h.view.styles.local_edit.is_some() { return "local" }
+        return match h.view.solved.journal {
+            1 => "mutation:inline"
+            2 => "mutation:class"
+            4 => "mutation:data"
+            8 => "mutation:attr"
+            16 => "mutation:text"
+            32 => "mutation:unlogged"
+            _ => "mutation:mixed"
+        }
+    }
+    if h.view.solved.pass != h.view.style_pass { return "style" }
+    "resource"
+}
+
+priv fn trace_solved(mut h:Host) {
+    h.view.solved = LayoutStamp { shape:h.doc.shape, pass:h.view.style_pass, fonts:h.db.version }
+}
+
+/// CSS may restyle siblings or ancestors as well. The journal only
+/// proves that layout's non-style inputs didn't change. Check the
+/// resulting cascade independently, after transition processing.
+priv fn attribute_journal(h:Host) -> bool {
+    let d = h.doc
+    let count = d.version.wrapping_sub(h.view.tree.version)
+    if !d.log_mutations || count == 0 || count > 128 || count != d.changes.len() ||
+        d.shadows != 0 { return false }
+    for change in d.changes {
+        let .Attr { target,name,ns,.. } = change else { return false }
+        if !(ns is .None) { return false }
+        // Document color-scheme changes can replace the whole pool
+        // outside the normal keep_old handoff.
+        if d.is_element(target,base.atom.META) || d.is_element(target,base.atom.HEAD) ||
+            d.is_element(target,base.atom.HTML) { return false }
+        if name == base.atom.STYLE || name == base.atom.CLASS { continue }
+        let text = d.atoms.text(name)
+        if !text.starts_with("aria-") && !text.starts_with("data-") { return false }
+    }
+    true
+}
+
+/// Remember what the log since the last style pass can do to layout
+/// other than through styles. Box generation reads some attributes itself;
+/// those it surely doesn't are listed. What isn't in the document has no
+/// boxes, and taking a node out of it is a change of its parent.
+priv fn note_changes(mut h:Host) {
+    if h.view.layout_other || h.view.tree.boxes.is_empty() || h.view.styles.version == h.doc.version { return }
+    let steps = h.doc.version.wrapping_sub(h.view.styles.version)
+    if !h.doc.log_mutations || steps != h.doc.changes.len() || steps + h.view.layout_touched.len() > 4096 {
+        h.view.layout_other = true
+        return
+    }
+    let out = std.mem.take(mut h.view.layout_touched)
+    let d = h.doc
+    for change in d.changes {
+        match change {
+            .Text { target,.. } => { if d.is_connected(target) { out.push(layout.Touched { node:target,at:target }) } }
+            // The text of a field, a mark in a box, or a whole new shadow tree.
+            .State { target,looks } => {
+                if looks || !d.is_connected(target) { continue }
+                out.push(layout.Touched { node:target,at:target })
+            }
+            .Children { target,added,removed,.. } => {
+                if !d.is_connected(target) { continue }
+                for n in added { out.push(layout.Touched { node:n,at:target }) }
+                for n in removed { out.push(layout.Touched { node:n,at:target }) }
+            }
+            .Attr { target,name,ns,.. } => {
+                if !d.is_connected(target) || ns is .None && style_attribute(d,target,name) { continue }
+                out.push(layout.Touched { node:target,at:target })
+            }
+        }
+    }
+    h.view.layout_touched = move out
+}
+
+priv fn style_attribute(d:dom.Document,n:base.NodeId,name:base.Atom) -> bool {
+    if name == base.atom.STYLE || name == base.atom.CLASS || name == base.atom.ID || name == base.atom.HREF { return true }
+    // A missing image shows its title.
+    if name == base.atom.TITLE { return !d.is_element(n,base.atom.IMG) }
+    let text = d.atoms.text(name)
+    text.starts_with("aria-") || text.starts_with("data-") || text == "role" || text == "tabindex" ||
+        text == "hidden" || text == "rel" || text == "target"
+}
+
+/// Aggregate categories only, never attribute values or selector names.
+/// Keep all journals since the last solve; style-only reads between
+/// writes may have consumed one or more already.
+priv fn trace_journal(mut h:Host,version:u64) {
+    if h.doc.changes.len() != h.doc.version.wrapping_sub(version) {
+        h.view.solved.journal |= 32
+        return
+    }
+    for change in h.doc.changes {
+        match change {
+            .Text { .. } | .State { .. } => h.view.solved.journal |= 16
+            .Children { .. } => {}
+            .Attr { name,.. } => {
+                let key = h.doc.atoms.text(name)
+                if name == base.atom.STYLE { h.view.solved.journal |= 1 }
+                else if name == base.atom.CLASS { h.view.solved.journal |= 2 }
+                else if key.starts_with("aria-") || key.starts_with("data-") { h.view.solved.journal |= 4 }
+                else { h.view.solved.journal |= 8 }
+            }
+        }
+    }
+}
+
+/// The journal has no more than hovering, focus and attributes that layout never reads, besides what the styles say, and nodes
+/// outside the document.
+priv fn no_layout_input(d:dom.Document) -> bool {
+    for change in d.changes {
+        match change {
+            .Attr { target,name,ns,.. } => {
+                if !d.is_connected(target) { continue }
+                if !(ns is .None) || !(d.at(target).ns is .Html) { return false }
+                if name == base.atom.STYLE || name == base.atom.CLASS || name == base.atom.ID || name == base.atom.ROLE { continue }
+                let text = d.atoms.text(name)
+                if !text.starts_with("aria-") && !text.starts_with("data-") { return false }
+            }
+            .Children { target,.. } => if d.is_connected(target) { return false }
+            .Text { target,.. } => if d.is_connected(target) { return false }
+            .State { target,looks } => if !looks && d.is_connected(target) { return false }
+        }
+    }
+    true
+}
+
+/// Keep the boxes if the styles that replaced others can't change one.
+priv fn rebind(mut h:Host, was:Vec<u32>, pseudos:Map<(u32,css.Pseudo),u32>) -> bool {
+    // Lengths in units of the font are estimates until layout has the font.
+    layout.resolve_font_lengths(mut h.view.styles,mut h.db)
+    h.view.tree.try_styles(h.doc,h.view.styles,was,pseudos)
+}
+
+/// A layout would declare web fonts that it hasn't seen (register_faces).
+priv fn faces_wait(h:Host) -> bool {
+    for s in h.view.sheets {
+        if s.faces.is_empty() || s.dead || s.disabled || !media_ok(h,s.media) { continue }
+        for f in s.faces {
+            if f.declared { continue }
+            let applies = true
+            for condition in f.media { if !media_ok(h,condition) { applies = false } }
+            if applies { return true }
+        }
+    }
+    false
+}

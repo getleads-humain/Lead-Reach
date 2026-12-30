@@ -1,0 +1,115 @@
+namespace web
+
+pub fn UIEvent_which(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let c = rt.host.slots.event.cls[this.ix]
+    if c >= CLS_MOUSE_EVENT && c <= CLS_MOUSE_EVENT_END {
+        if Event_is_trusted(rt, this) && (rt.host.slots.event.at[this.ix].name is "mousemove" | "mouseenter" | "mouseleave" | "mouseover" | "mouseout" | "wheel") {
+            return MouseEvent_buttons(mut rt, this)
+        }
+        let button = MouseEvent_button(mut rt, this)
+        return js.Value.num(button.as_num() + 1.0)
+    }
+    if c == CLS_KEYBOARD_EVENT { return KeyboardEvent_key_code(mut rt, this) }
+    field_or(mut rt, this, "which", js.Value.int(0))
+}
+
+priv fn modifier_state(mut rt: js.Runtime, h: Handle, name: str) -> bool {
+    let key = match name {
+        "Control" => "ctrlKey"
+        "Shift" => "shiftKey"
+        "Alt" => "altKey"
+        "Meta" => "metaKey"
+        _ => "modifier$name"
+    }
+    field_or(mut rt, h, key, js.FALSE) == js.TRUE
+}
+pub fn KeyboardEvent_get_modifier_state(mut rt: js.Runtime, this: Handle, name: str) -> bool { modifier_state(mut rt, this, name) }
+pub fn MouseEvent_get_modifier_state(mut rt: js.Runtime, this: Handle, name: str) -> bool { modifier_state(mut rt, this, name) }
+pub fn TouchEvent_get_modifier_state(mut rt: js.Runtime, this: Handle, name: str) -> bool { modifier_state(mut rt, this, name) }
+
+pub fn MouseEvent_x(mut rt: js.Runtime, this: Handle) -> js.Value { MouseEvent_client_x(mut rt, this) }
+pub fn MouseEvent_y(mut rt: js.Runtime, this: Handle) -> js.Value { MouseEvent_client_y(mut rt, this) }
+pub fn MouseEvent_page_x(mut rt: js.Runtime, this: Handle) -> f64 {
+    MouseEvent_x(mut rt, this).as_num() + rt.host.view.scroll.x.to_f64()
+}
+pub fn MouseEvent_page_y(mut rt: js.Runtime, this: Handle) -> f64 {
+    MouseEvent_y(mut rt, this).as_num() + rt.host.view.scroll.y.to_f64()
+}
+priv fn offset_origin(mut rt: js.Runtime, h: Handle) -> base.Point {
+    let n = unwrap(rt, Event_target(rt, h)).as_node()
+    if n.is_some() && rt.host.slots.event.at[h.ix].dispatching {
+        rt.host.ensure_layout()
+        if rt.host.box_of(n) is .Some(b) {
+            let i = rt.host.view.tree.of_node[n.ix]
+            let border = rt.host.view.tree.boxes[i].border
+            return base.Point { x: b.x + border.l, y: b.y + border.t }
+        }
+    }
+    base.Point { x: 0.0, y: 0.0 }
+}
+pub fn MouseEvent_offset_x(mut rt: js.Runtime, this: Handle) -> f64 { MouseEvent_page_x(mut rt, this) - offset_origin(mut rt, this).x.to_f64() }
+pub fn MouseEvent_offset_y(mut rt: js.Runtime, this: Handle) -> f64 { MouseEvent_page_y(mut rt, this) - offset_origin(mut rt, this).y.to_f64() }
+pub fn MouseEvent_layer_x(mut rt: js.Runtime, this: Handle) -> f64 { MouseEvent_offset_x(mut rt, this) }
+pub fn MouseEvent_layer_y(mut rt: js.Runtime, this: Handle) -> f64 { MouseEvent_offset_y(mut rt, this) }
+
+priv fn event_sequence(mut rt: js.Runtime, h: Handle, key: str) -> js.Value {
+    let a = field_or(mut rt, h, key, js.NULL)
+    let out: Vec<js.Value> = []
+    if a.is_object() {
+        for i in 0u32..rt.array_len(a.ix()) { out.push(rt.get(a, js.Key.index(i)) ?? js.UNDEFINED) }
+    }
+    rt.new_array(out)
+}
+pub fn InputEvent_get_target_ranges(mut rt: js.Runtime, this: Handle) -> js.Value { event_sequence(mut rt, this, "targetRanges") }
+pub fn PointerEvent_get_predicted_events(mut rt: js.Runtime, this: Handle) -> js.Value { event_sequence(mut rt, this, "predictedEvents") }
+pub fn PointerEvent_get_coalesced_events(mut rt: js.Runtime, this: Handle) -> js.Value { event_sequence(mut rt, this, "coalescedEvents") }
+
+pub struct Touch { pub data: js.Value = js.NULL }
+pub fn Touch.trace(t: Touch, mut m: Trace) { m.value(t.data) }
+pub fn Touch_new(mut rt: js.Runtime, init: TouchInit) -> Handle {
+    let data = TouchInit.to_js(mut rt, init)
+    add_touch(mut rt, Touch { data })
+}
+priv fn touch_value(mut rt: js.Runtime, h: Handle, key: str) -> js.Value {
+    let data = rt.host.slots.touch.at[h.ix].data
+    rt.get_str(data, key) ?? js.UNDEFINED
+}
+pub fn Touch_identifier(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "identifier") }
+pub fn Touch_target(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "target") }
+pub fn Touch_screen_x(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "screenX") }
+pub fn Touch_screen_y(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "screenY") }
+pub fn Touch_client_x(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "clientX") }
+pub fn Touch_client_y(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "clientY") }
+pub fn Touch_page_x(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "pageX") }
+pub fn Touch_page_y(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "pageY") }
+pub fn Touch_radius_x(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "radiusX") }
+pub fn Touch_radius_y(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "radiusY") }
+pub fn Touch_rotation_angle(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "rotationAngle") }
+pub fn Touch_force(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "force") }
+pub fn Touch_altitude_angle(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "altitudeAngle") }
+pub fn Touch_azimuth_angle(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "azimuthAngle") }
+pub fn Touch_touch_type(mut rt: js.Runtime, this: Handle) -> js.Value { touch_value(mut rt, this, "touchType") }
+
+pub struct TouchList { pub values: Vec<js.Value> = [] }
+pub fn TouchList.trace(t: TouchList, mut m: Trace) { for v in t.values { m.value(v) } }
+pub fn TouchList_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.touch_list.at[this.ix].values.len().to_u32() }
+pub fn TouchList_item(rt: js.Runtime, this: Handle, i: u32) -> js.Value { rt.host.slots.touch_list.at[this.ix].values.get(i.to_u64()) ?? js.EMPTY }
+
+priv fn touches(mut rt: js.Runtime, h: Handle, key: str) -> js.Value {
+    let a = field_or(mut rt, h, key, js.NULL)
+    if unwrap(rt, a).cls == CLS_TOUCH_LIST { return a }
+    let values: Vec<js.Value> = []
+    if a.is_object() {
+        for i in 0u32..rt.array_len(a.ix()) { values.push(rt.get(a, js.Key.index(i)) ?? js.UNDEFINED) }
+    }
+    let list = add_touch_list(mut rt, TouchList { values: move values })
+    let o = wrap_touch_list(mut rt, list)
+    event_field(mut rt, h, key, o)
+    o
+}
+pub fn TouchEvent_touches(mut rt: js.Runtime, this: Handle) -> js.Value { touches(mut rt, this, "touches") }
+pub fn TouchEvent_target_touches(mut rt: js.Runtime, this: Handle) -> js.Value { touches(mut rt, this, "targetTouches") }
+pub fn TouchEvent_changed_touches(mut rt: js.Runtime, this: Handle) -> js.Value { touches(mut rt, this, "changedTouches") }
+
+/// No pseudo-element target for author-created or element-targeted events.
+pub fn UIEvent_pseudo_target() -> js.Value { js.NULL }

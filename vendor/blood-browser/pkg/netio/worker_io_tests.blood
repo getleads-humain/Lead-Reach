@@ -1,0 +1,87 @@
+namespace net
+
+test "transport reuse dies at a proxy, verifier, user header or network policy boundary" {
+    let c = Config {}
+    assert reusable_policy(c,c)
+    assert !reusable_policy(c,Config {insecure:true})
+    assert !reusable_policy(c,Config {allow_private:false})
+    assert !reusable_policy(c,Config {http2:false})
+    assert !reusable_policy(c,Config {headers:[Header {name:"x",value:"1"}]})
+}
+
+test "page handoff drains old events, resets the jar and clock, and checks session continuity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = with_io(net.Config {}, { move h =>
+            let cfg = Config { clock_ms: 123000.0 }
+            let first = next_page(mut h,cfg,0)
+            let initial = h.offline
+            h.offline = !initial
+            let seed = h.seed
+            let id = h.fresh_id()
+            h.send(.Cookie {id,url:"https://site.test/",top:"https://site.test/",set:"a=1"})
+            let _ = h.start(Request {url:"data:,old"})
+            h.send(.ParkPage(81))
+            let second = next_page(mut h,cfg,81)
+            let want = h.fresh_id()
+            h.send(.AllCookies(want))
+            let clean = h.next(3000000000) is .Some(.CookieList {id:got,cookies}) && got == want && cookies.is_empty()
+            let clock = h.epoch_ms
+            let fresh = h.seed != seed && h.offline == initial
+            h.send(.ParkPage(82))
+            let miss = next_page(mut h,cfg,81)
+            h.send(.ParkPage(83))
+            let policy = next_page(mut h,Config {http2:false},83)
+            h.close()
+            first == .Some(false) && second == .Some(true) && miss == .Some(false) && policy == .Some(false) &&
+                clean && fresh && clock == 123000.0
+        })
+        assert ok
+    }
+}
+
+test "pooled workers reuse only fresh system roots across pages" {
+    provide { std.sys.Host } {
+        let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+        let sink = events.sink()
+        let boot: std.sync.Channel<Boot> = std.sync.Channel.unbounded()
+        let opened = try io_open(Config {}, sink, boot)
+        sink.release()
+        std.sync.Channel.close_drain(move boot, { move b => b.release() })
+        let .Ok(io) = move opened else { events.release(); assert false; return }
+        let id = ReqId { raw:1 }
+        io.load_roots()
+        park_page(mut io, 0)
+        io.unix += 599
+        begin_page(mut io, id, 0, Config {})
+        let fresh = !io.roots.is_empty()
+        park_page(mut io, 0)
+        io.unix += 1
+        begin_page(mut io, id, 0, Config {})
+        let expired = io.roots.is_empty()
+        io.load_roots()
+        park_page(mut io, 42)
+        io.unix -= 1
+        begin_page(mut io, id, 42, Config {})
+        let reversed = io.roots.is_empty()
+        io.load_roots()
+        park_page(mut io, 0)
+        begin_page(mut io, id, 0, Config { insecure:true })
+        let changed = io.roots.is_empty()
+        io.load_roots()
+        park_page(mut io, 0)
+        begin_page(mut io, id, 0, Config {})
+        let strict = io.roots.is_empty()
+        io.load_roots()
+        park_page(mut io, 0)
+        begin_page(mut io, id, 0, Config { ca_files:[""] })
+        let custom = io.roots.is_empty()
+        io.load_roots()
+        park_page(mut io, 0)
+        begin_page(mut io, id, 0, Config { ca_files:[""] })
+        let reread = io.roots.is_empty()
+        io.close()
+        events.release()
+        assert fresh && expired && reversed
+        assert changed && strict && custom && reread
+    }
+}

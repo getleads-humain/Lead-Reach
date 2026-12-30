@@ -1,0 +1,39 @@
+/// The words that stand for a picture that didn't come: they follow a small icon and break like any text.
+namespace layout
+
+/// The widths of the words, and of the space between them.
+pub struct AltWords { pub words: Vec<f32> = [], pub gap: f32 = 0.0 }
+
+pub fn alt_words(mut db: fonts.FontDb, label: str, face: fonts.FaceId, o: fonts.ShapeOptions) -> AltWords {
+    let out = AltWords { gap: fmax(sane(db.shape(" ", face, o).width), 0.0) }
+    for w in label.split_whitespace() {
+        if out.words.len() == 512 { break }
+        out.words.push(fmax(sane(db.shape(w, face, o).width), 0.0))
+    }
+    out
+}
+
+/// Where the lines begin when they are `width` wide, as indexes of words. The icon takes the start of the first; what
+/// doesn't fit beside it goes below it, and then the first line is empty.
+pub fn alt_breaks(a: AltWords, width: f32) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let used = 16.0f32
+    let fresh = true
+    for i in 0..a.words.len() {
+        let need = if fresh { a.words[i] } else { a.gap + a.words[i] }
+        if used + need > width + 0.02 && (!fresh || used > 0.0) {
+            out.push(i)
+            used = a.words[i]
+        } else { used += need }
+        fresh = false
+    }
+    out
+}
+
+/// The narrowest and the widest it goes.
+priv fn alt_widths(a: AltWords) -> (f32, f32) {
+    let lo: f32 = 16.0
+    let hi: f32 = 16.0
+    for i in 0..a.words.len() { lo = fmax(lo, a.words[i]); hi += a.words[i] + if i > 0 { a.gap } else { 0.0 } }
+    (lo, hi)
+}

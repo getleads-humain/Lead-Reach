@@ -1,0 +1,17 @@
+namespace css
+
+test "list-style none disables inherited markers but keeps explicit types" {
+    let d = dom.Document.new()
+    let ul = d.create_element("ul")
+    let li = d.create_element("li")
+    let other = d.create_element("li")
+    d.append(d.root, ul)
+    d.append(ul, li)
+    d.append(ul, other)
+    d.set_attr(ul, base.atom.STYLE, "list-style:outside none")
+    d.set_attr(other, base.atom.STYLE, "list-style:none circle")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.texts[s.pool[s.of_node[li.ix]].text].list_type is .None
+    assert s.texts[s.pool[s.of_node[other.ix]].text].list_type is .Circle
+}

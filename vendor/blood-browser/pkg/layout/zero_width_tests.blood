@@ -1,0 +1,44 @@
+namespace layout
+
+test "zero advance text still generates a line box but collapsed spaces do not" {
+    for ch in ["\u{200B}","\u{200D}","\u{AD}","\u{FEFF}"," "] {
+        let p = page()
+        let b = add(mut p,0,style(.Block))
+        let span = element(mut p,b,"span",style(.Inline))
+        let _ = words(mut p,span,ch)
+        let t = solve(p)
+        if ch == " " { assert rect(t,b).h == 0.0 }
+        else {
+            assert t.lines.len() == 1
+            assert t.lines[0].h == 20.0
+            assert t.lines[0].w == 0.0
+        }
+    }
+    let p = page()
+    let b = add(mut p,0,style(.Block))
+    let _ = element(mut p,b,"wbr",style(.Inline))
+    let t = solve(p)
+    assert t.lines.len() == 1
+    assert t.lines[0].h == 20.0 && t.lines[0].w == 0.0
+}
+
+test "discarded trailing white space does not add a taller parent strut in quirks" {
+    let p = page()
+    p.doc.quirks = .Yes
+    let small = text_style()
+    small.size = 10.0
+    small.line_height = .Px(15.0)
+    p.s.texts.push(move small)
+    let parent = add(mut p,0,style(.Block))
+    let s = style(.Inline)
+    s.text = 1
+    let first = element(mut p,parent,"span",s.clone())
+    let _ = words(mut p,first,"aa")
+    let _ = words(mut p,parent," ")
+    let t = solve(p)
+    assert rect(t,parent).h == 15.0
+    let second = element(mut p,parent,"span",move s)
+    let _ = words(mut p,second,"bb")
+    let with_space = solve(p)
+    assert rect(with_space,parent).h == 20.0
+}

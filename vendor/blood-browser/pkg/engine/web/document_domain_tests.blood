@@ -1,0 +1,55 @@
+namespace web
+
+test "document.domain contains hostname labels but no port, path or credentials" {
+    let d = dom.Document.new()
+    assert domain_of_url(d, false) == ""
+    d.url = "https://user@News.Example.test:8443/path"
+    assert domain_of_url(d, false) == "news.example.test" && domain_of_url(d, true) == ""
+    verify_page("", "doc.domain.split('.').join('/')", "example/test")?
+}
+
+test "document.domain: only a suffix of the host, and only from both sides" {
+    let p = input_page("<iframe srcdoc=''></iframe>")?
+    defer p.close()
+    assert p.evaluate("var no = v => { try { document.domain = v; return 'set' } catch (e) { return e.name } }; [no('other.test'), no('vents.test'), no('test'), no(''), originAgentCluster].join()")? == "\"SecurityError,SecurityError,SecurityError,SecurityError,false\""
+}
+
+test "document.domain: rejects public suffixes but allows labels down to the registrable domain" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("<p>x</p>", "https://a.b.co.uk/page")
+    assert p.evaluate("var t = v => { try { document.domain = v; return 'ok' } catch (e) { return e.name } }; t('co.uk')")? == "\"SecurityError\""
+    assert p.evaluate("document.domain")? == "\"a.b.co.uk\""
+    assert p.evaluate("document.domain = 'b.co.uk'; document.domain")? == "\"b.co.uk\""
+
+    let q = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer q.close()
+    let _ = q.set_content("<p>x</p>", "https://x.y.github.io/page")
+    assert q.evaluate("var t = v => { try { document.domain = v; return 'ok' } catch (e) { return e.name } }; t('github.io')")? == "\"SecurityError\""
+    assert q.evaluate("document.domain = 'y.github.io'; document.domain")? == "\"y.github.io\""
+
+    let r = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer r.close()
+    let _ = r.set_content("<p>x</p>", "https://sub.example.com/page")
+    assert r.evaluate("var t = v => { try { document.domain = v; return 'ok' } catch (e) { return e.name } }; t('com')")? == "\"SecurityError\""
+    assert r.evaluate("document.domain = 'example.com'; document.domain")? == "\"example.com\""
+}
+
+test "Origin: values, and windows with bars or without" {
+    let p = input_page("")?
+    defer p.close()
+    assert p.evaluate("var a = Origin.from(location.origin), b = new Origin; [a.opaque, b.opaque, a.isSameOrigin(Origin.from(window)), b.isSameOrigin(Origin.from(b)), a.isSameOrigin(b), Origin.from('https://a.x.test').isSameSite(Origin.from('https://b.x.test'))].join()")? == "\"false,true,true,true,false,true\""
+    assert p.evaluate("try { Origin.from({}) } catch (e) { e.name }")? == "\"TypeError\""
+    assert p.evaluate("[toolbar.visible, open('', '', 'width=300').toolbar.visible, open('', '', 'noopener=0').menubar.visible, open('', '', 'popup=0,width=3').statusbar.visible].join()")? == "\"true,false,true,true\""
+}
+
+test "document.domain: preserve the root dot while checking public suffixes" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("<p>x</p>", "https://a.b.co.uk./page")
+    assert p.evaluate("document.domain")? == "\"a.b.co.uk.\""
+    assert p.evaluate("var t = v => { try { document.domain = v; return 'ok' } catch (e) { return e.name } }; t('co.uk.')")? == "\"SecurityError\""
+    assert p.evaluate("t('b.co.uk')")? == "\"SecurityError\""
+    assert p.evaluate("t('b.co.uk.')")? == "\"ok\""
+    assert p.evaluate("document.domain")? == "\"b.co.uk.\""
+}

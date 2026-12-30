@@ -1,0 +1,618 @@
+/// SVG and SVG images share the DOM walk. Lengths stay in the local viewport;
+/// viewBox, transforms and placement compose on the same canvas as HTML.
+namespace paint
+
+priv fn svg_root(d: dom.Document) -> base.NodeId {
+    let n = d.root
+    while n.is_some() {
+        if d.nodes[n.ix].kind is .Element && d.nodes[n.ix].name == base.atom.SVG { return n }
+        n = d.next_in(n,d.root)
+    }
+    base.NO_NODE
+}
+
+priv fn attr(d: dom.Document, n: base.NodeId, key: str) -> view str from { d } {
+    if n.ix < d.nodes.len() {
+        for a in d.nodes[n.ix].attrs {
+            if d.atoms.text(a.name) == key { return std.text.trim_view(a.value) }
+        }
+    }
+    ""
+}
+
+/// For presentation attributes not represented in ComputedStyle, inline declarations win.
+priv fn prop(d: dom.Document, n: base.NodeId, key: str) -> view str from { d } {
+    if d.attr(n, base.atom.STYLE) is .Some(s) {
+        let end = s.len()
+        while end > 0 {
+            let i = end
+            while i > 0 && s.byte(i - 1) != ';' { i -= 1 }
+            let j = i
+            while j < end && s.byte(j) != ':' { j += 1 }
+            if j < end && is_word(std.text.trim_view(s[i..j]), key) { return std.text.trim_view(s[j+1..end]) }
+            if i == 0 { break }
+            end = i - 1
+        }
+    }
+    attr(d, n, key)
+}
+
+priv fn length(s: str, whole: f32, fallback: f32) -> f32 {
+    let i: u64 = 0
+    sane(read_length(s, mut i, Units { whole, vw: whole, vh: whole, em: 16.0 }) ?? fallback)
+}
+
+priv fn view_box(d: dom.Document, n: base.NodeId) -> Option<base.Rect> {
+    let a = read_numbers(attr(d, n, "viewBox"))
+    if a.len() != 4 { return .None }
+    .Some(rect(a[0], a[1], a[2], a[3]))
+}
+
+/// A picture that may be stretched and doesn't give both its sides has no size and no ratio of its own.
+priv fn stretches(d: dom.Document, n: base.NodeId) -> bool {
+    n.is_some() && attr(d, n, "preserveAspectRatio").starts_with("none") &&
+        !(length(prop(d, n, "width"), 0.0, 0.0) > 0.0 && length(prop(d, n, "height"), 0.0, 0.0) > 0.0)
+}
+
+priv fn svg_natural(d: dom.Document, n: base.NodeId) -> layout.Replaced {
+    if n.is_none() { return sized(0, 0) }
+    let w = max2(length(prop(d, n, "width"), 0.0, 0.0), 0.0)
+    let h = max2(length(prop(d, n, "height"), 0.0, 0.0), 0.0)
+    let ratio: f32 = 0.0
+    if w > 0.0 && h > 0.0 { ratio = w / h }
+    else if view_box(d, n) is .Some(r) && !r.is_empty() { ratio = r.w / r.h }
+    layout.Replaced { w, h, ratio }
+}
+
+priv fn aspect(src: base.Rect, dst: base.Rect, align: str) -> base.Affine {
+    let sx = dst.w / src.w
+    let sy = dst.h / src.h
+    let x = dst.x
+    let y = dst.y
+    if !align.contains("none") {
+        sx = if align.contains("slice") { max2(sx, sy) } else { min2(sx, sy) }
+        sy = sx
+        if !align.contains("xMin") { x += (dst.w - sx * src.w) * (if align.contains("xMax") { 1.0 } else { 0.5 }) }
+        if !align.contains("YMin") { y += (dst.h - sy * src.h) * (if align.contains("YMax") { 1.0 } else { 0.5 }) }
+    }
+    translate(x - sx * src.x, y - sy * src.y).mul(scaling(sx, sy))
+}
+
+priv fn svg_shape(g: Svg, n: base.NodeId, size: base.Size) -> raster.Path {
+    let d = g.d
+    let tag = d.atoms.text(d.nodes[n.ix].name)
+    let q = raster.Path.new()
+    let w = size.w
+    let h = size.h
+    if tag == "path" {
+        if svg_value(g,n,css.prop.D) is .Some(v) {
+            if v is .Kw(css.kw.NONE) { return q }
+            if v is .Fn { name:css.kw.PATH,args } && args.len() == 1 && args[0] is .Str(data) { return read_path(data) }
+        }
+        return read_path(attr(d, n, "d"))
+    }
+    if tag == "rect" {
+        let r = rect(length(svg_property(g,n,css.prop.X,"x"),w,0.0), length(svg_property(g,n,css.prop.Y,"y"),h,0.0),
+            length(svg_property(g,n,css.prop.WIDTH,"width"),w,0.0), length(svg_property(g,n,css.prop.HEIGHT,"height"),h,0.0))
+        if !r.is_empty() {
+            let rx = length(svg_property(g,n,css.prop.RX,"rx"),w,-1.0)
+            let ry = length(svg_property(g,n,css.prop.RY,"ry"),h,rx)
+            if rx < 0.0 { rx = ry }
+            if rx > 0.0 && ry > 0.0 {
+                return path(RBox { r, rx: [min2(rx, r.w / 2.0); 4], ry: [min2(ry, r.h / 2.0); 4] })
+            }
+            q.rect(r)
+        }
+    } else if tag == "circle" || tag == "ellipse" {
+        let r = length(svg_property(g,n,css.prop.R,"r"),std.f32.sqrt((w*w+h*h)/2.0),0.0)
+        let rx = if tag == "circle" { r } else { length(svg_property(g,n,css.prop.RX,"rx"),w,0.0) }
+        let ry = if tag == "circle" { r } else { length(svg_property(g,n,css.prop.RY,"ry"),h,0.0) }
+        if rx > 0.0 && ry > 0.0 {
+            add_ellipse(mut q, length(svg_property(g,n,css.prop.CX,"cx"),w,0.0), length(svg_property(g,n,css.prop.CY,"cy"),h,0.0), rx, ry)
+        }
+    } else if tag == "line" {
+        q.move_to(length(attr(d,n,"x1"),w,0.0), length(attr(d,n,"y1"),h,0.0))
+        q.line_to(length(attr(d,n,"x2"),w,0.0), length(attr(d,n,"y2"),h,0.0))
+    } else if tag == "polygon" || tag == "polyline" {
+        let a = read_numbers(attr(d,n,"points"))
+        if a.len() >= 2 {
+            q.move_to(a[0],a[1])
+            let i: u64 = 2
+            while i + 1 < a.len() { q.line_to(a[i],a[i+1]); i += 2 }
+            if tag == "polygon" { q.close() }
+        }
+    }
+    q
+}
+
+priv fn by_id(d: dom.Document, id: str, scope: base.NodeId = base.NO_NODE) -> base.NodeId {
+    if id.is_empty() { return base.NO_NODE }
+    let .Some(a) = d.atoms.find(id) else { return base.NO_NODE }
+    let tree = if scope.is_some() { d.root_of(scope) } else { d.root }
+    let at = tree
+    while at.is_some() {
+        if d.nodes[at.ix].id == a { return at }
+        at = d.next_in(at,tree)
+    }
+    base.NO_NODE
+}
+
+/// What `url(#x) blue` paints when there is no `x`: the colour behind it, or nothing.
+priv fn after_url(s: str, current: base.Color, dark: bool) -> base.Color {
+    let end = s.find(")") ?? s.len()
+    let rest: view str = if end < s.len() { s[end + 1..].trim_view() } else { "" }
+    if rest.is_empty() || rest == "none" { base.TRANSPARENT } else { svg_color_in(rest,current,base.TRANSPARENT,dark) }
+}
+
+/// `n`, or no node when neither it nor what holds it is rendered. As in Chrome, a clip path, mask, filter, gradient or pattern under
+/// `display: none` doesn't exist: pages hide the SVG that defines them, and expect what refers to it to stay whole.
+priv fn if_rendered(d: dom.Document, st: Option<view css.Styles>, n: base.NodeId) -> base.NodeId {
+    let .Some(st) = st else { return n }
+    let at = n
+    while at.is_some() {
+        if d.at(at).kind is .Element && at.ix.to_u64() < st.of_node.len() {
+            let ix = st.of_node[at.ix]
+            if ix == css.NO_STYLE || st.pool[ix].display is .None { return base.NO_NODE }
+        }
+        at = d.at(at).parent
+    }
+    n
+}
+
+priv fn svg_color(s: str, current: base.Color, fallback: base.Color) -> base.Color {
+    svg_color_in(s,current,fallback,false)
+}
+
+/// SVG paint expressions may depend on the element's used color scheme.
+/// Pass the same context to the CSS color grammar as for HTML boxes.
+priv fn svg_color_in(s:str,current:base.Color,fallback:base.Color,dark:bool) -> base.Color {
+    if s.is_empty() { return fallback }
+    if is_word(s,"currentcolor") { return current }
+    if s == "none" || s == "transparent" { return base.TRANSPARENT }
+    // Keep the common hex fast path, but use the CSS color grammar for
+    // functional notation, including space-separated HSL and relative colors.
+    if s.starts_with("#") && color.parse_hex(s) is .Some(b) {
+        return base.Color { r: (b >> 24).to_u8(), g: (b >> 16).to_u8(), b: (b >> 8).to_u8(), a: b.to_u8() }
+    }
+    let .Some(v) = css.parse_value(css.prop.COLOR, s) else { return fallback }
+    if css.try_paint(v, css.ColorCtx { dark, cur: css.Paint { c: current } }) is .Some(p) { return p.c }
+    fallback
+}
+
+priv fn clip_to_element(mut p: Painter, v: View, id: str, r: base.Rect, owner: base.NodeId) {
+    svg_clip(mut p, Svg { d:v.doc, root:v.doc.root, css:.Some(v.css), images:v.images }, if_rendered(v.doc, .Some(v.css), by_id(v.doc, id, owner)), r, base.Size { w: r.w, h: r.h }, translate(r.x,r.y))
+}
+
+priv fn clip_hidden(g:Svg,n:base.NodeId) -> bool {
+    svg_property(g,n,css.prop.DISPLAY,"display") == "none" || svg_property(g,n,css.prop.VISIBILITY,"visibility") == "hidden"
+}
+
+priv fn svg_clip(mut p: Painter, g: Svg, n: base.NodeId, r: base.Rect, size: base.Size, origin: base.Affine) {
+    let d = g.d
+    if n.is_none() || d.atoms.text(d.nodes[n.ix].name) != "clipPath" { return }
+    let unit = attr(d,n,"clipPathUnits") == "objectBoundingBox"
+    let m = if unit { translate(r.x,r.y).mul(scaling(r.w,r.h)) } else { origin }
+    m = m.mul(read_transforms(svg_property(g,n,css.prop.TRANSFORM,"transform")) ?? base.IDENTITY)
+    let q = raster.Path.new()
+    let child = d.nodes[n.ix].first
+    // The clipping geometry inherits clip-rule, but its own declaration
+    // can still reset an evenodd rule on the clipPath or an HTML parent.
+    let even = false
+    let space = if unit { base.Size { w:1.0,h:1.0 } } else { size }
+    let references:u32 = 0
+    while child.is_some() {
+        let part = child
+        child = d.at(part).next
+        if !(d.at(part).kind is .Element) || clip_hidden(g,part) { continue }
+        let x = m.mul(read_transforms(svg_property(g,part,css.prop.TRANSFORM,"transform")) ?? base.IDENTITY)
+        let shape = part
+        let rule = svg_property(g,part,css.prop.CLIP_RULE,"clip-rule")
+        // A clipPath may instantiate a geometry element directly, not
+        // another use chain. Apply the use translation before its transform.
+        if d.atoms.text(d.at(part).name) == "use" {
+            let link = attr(d,part,"href")
+            if !link.starts_with("#") || references >= 1024 { continue }
+            references += 1
+            shape = by_id(d,link[1..],part)
+            if shape.is_none() { continue }
+            let copy = Svg { d:g.d,css:g.css,images:g.images,root:g.root,external:g.external,
+                boundary:shape,use_site:part,caller:.Some(g) }
+            if clip_hidden(copy,shape) { continue }
+            rule = svg_property(copy,shape,css.prop.CLIP_RULE,"clip-rule")
+            let dx = length(svg_property(g,part,css.prop.X,"x"),space.w,0.0)
+            let dy = length(svg_property(g,part,css.prop.Y,"y"),space.h,0.0)
+            x = x.mul(translate(dx,dy)).mul(read_transforms(svg_property(g,shape,css.prop.TRANSFORM,"transform")) ?? base.IDENTITY)
+        }
+        let sub = svg_shape(g,shape,space)
+        if q.pts.len()+sub.pts.len() > 1_048_576 || q.verbs.len()+sub.verbs.len() > 1_048_576 { break }
+        for verb in sub.verbs { q.verbs.push(verb) }
+        for pt in sub.pts { q.pts.push(x.apply(pt.x,pt.y)) }
+        if rule == "evenodd" { even = true }
+    }
+    p.c.clip_path(q, if even { .EvenOdd } else { .NonZero })
+    p.cull = p.cull.intersect(path_bounds(q))
+}
+
+@derive(Copy)
+priv struct Svg {
+    d: view dom.Document
+    css: Option<view css.Styles>
+    images: view Images
+    root: base.NodeId
+    external: bool = false
+    /// The top node in an instance inherits from its use, not the
+    /// definition's original parent. Keep this chain local to the walk.
+    boundary: base.NodeId = base.NO_NODE
+    use_site: base.NodeId = base.NO_NODE
+    caller: Option<view Svg> = .None
+}
+
+@derive(Copy)
+priv struct Pen {
+    size: base.Size
+    current: base.Color = base.BLACK
+    fill: base.Color = base.BLACK
+    stroke: base.Color = base.TRANSPARENT
+    paint_fill: base.NodeId = base.NO_NODE
+    paint_stroke: base.NodeId = base.NO_NODE
+    width: f32 = 1.0
+    fill_alpha: f32 = 1.0
+    stroke_alpha: f32 = 1.0
+    rule: raster.FillRule = .NonZero
+    cap: raster.Cap = .Butt
+    join: raster.Join = .Miter
+    em: f32 = 16.0
+    hidden: bool = false
+    /// The space around the picture, before its view box: what `non-scaling-stroke` measures in.
+    host: Option<base.Affine> = .None
+}
+
+priv struct StyledVector { root: base.NodeId, w: f32, h: f32, styles: css.Styles }
+
+priv fn vector_styles(d: dom.Document,root: base.NodeId,w: f32,h: f32) -> StyledVector {
+    let doc = d.clone()
+    let engine = css.Engine.new(css.Media { width: w,height: h })
+    let sheets: Vec<css.Sheet> = []
+    let at = root
+    while at.is_some() {
+        if doc.at(at).name == base.atom.STYLE { sheets.push(css.parse_sheet(doc.text_content(at),doc.base_url)) }
+        at = doc.next_in(at,root)
+    }
+    engine.set_sheets(move sheets)
+    StyledVector { root,w,h,styles: engine.style_all(mut doc) }
+}
+
+priv fn paint_vector(mut p: Painter, mut db: fonts.FontDb, images: Images, ix: u32, d: dom.Document, dst: base.Rect, part: base.Rect) {
+    let root = svg_root(d)
+    if root.is_none() { return }
+    let w = dst.w / part.w
+    let h = dst.h / part.h
+    let to = rect(dst.x - part.x*w,dst.y - part.y*h,w,h)
+    save(mut p)
+    clip_rect(mut p,dst)
+    // Without a viewBox a picture is drawn at its own size and stretched as a whole.
+    let nat = svg_natural(d,root)
+    if view_box(d,root).is_none() && nat.w > 0.0 && nat.h > 0.0 {
+        concat(mut p,translate(to.x,to.y).mul(scaling(w/nat.w,h/nat.h)))
+        to = rect(0.0,0.0,nat.w,nat.h)
+        w = nat.w
+        h = nat.h
+    }
+    let cached = p.cache.vectors.remove(ix)
+    let styled = match move cached {
+        .Some(item) if item.w == w && item.h == h => move item
+        _ => vector_styles(d,root,w,h)
+    }
+    svg_start(mut p,mut db,Svg { d, root, css: .Some(styled.styles), images, external: true },to)
+    p.cache.vectors.insert(ix,move styled)
+    restore(mut p)
+}
+
+/// The picture starts on a whole pixel and keeps its fractional size. Otherwise icons blur.
+priv fn paint_inline_svg(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, area: base.Rect) {
+    let area = rect(std.f32.floor(area.x*v.scale+0.5)/v.scale,std.f32.floor(area.y*v.scale+0.5)/v.scale,area.w,area.h)
+    svg_start(mut p,mut db,Svg { d: v.doc, root: v.tree.boxes[b].node, css: .Some(v.css), images: v.images },area)
+}
+
+priv fn svg_start(mut p: Painter, mut db: fonts.FontDb, g: Svg, area: base.Rect) {
+    if area.is_empty() || !sees(p,area) { return }
+    let src = view_box(g.d,g.root) ?? rect(0.0,0.0,area.w,area.h)
+    if src.is_empty() { return }
+    save(mut p)
+    clip_rect(mut p,area)
+    let host = p.m
+    concat(mut p,aspect(src,area,attr(g.d,g.root,"preserveAspectRatio")))
+    let budget: u32 = 100_000
+    svg_node(mut p,mut db,g,g.root,Pen { size: base.Size { w: src.w, h: src.h }, host: .Some(host) },0,mut budget)
+    restore(mut p)
+}
+
+priv fn node_style(g: Svg, n: base.NodeId) -> Option<view css.ComputedStyle> {
+    if g.css is .Some(st) && n.ix < st.of_node.len() {
+        return st.pool.get_view(st.of_node[n.ix].to_u64())
+    }
+    .None
+}
+
+/// Conditional processing: an element for another program or language isn't drawn.
+priv fn svg_allowed(d:dom.Document,n:base.NodeId) -> bool {
+    if attr(d,n,"requiredExtensions").trim_view() != "" { return false }
+    let languages:str = base.own(attr(d,n,"systemLanguage"))
+    if languages.is_empty() { return true }
+    for part in languages.split(",") {
+        let one = part.trim_view()
+        if one.len() >= 2 && std.text.eq_ignore_ascii_case(one[..2],"en") && (one.len() == 2 || one.byte(2) == '-') { return true }
+    }
+    false
+}
+
+priv fn inherit(g: Svg, n: base.NodeId, old: Pen) -> Pen {
+    let d = g.d
+    let a = old
+    let dark = false
+    if g.css is .Some(st) && node_style(g,n) is .Some(s) && s.text < st.texts.len() {
+        let t: view css.TextStyle = st.texts[s.text]
+        dark = t.dark
+        if g.caller.is_none() || svg_value(g,n,css.prop.COLOR).is_some() { a.current = t.color }
+        if g.caller.is_none() || svg_value(g,n,css.prop.FONT_SIZE).is_some() { a.em = t.size }
+        if g.caller.is_none() || svg_value(g,n,css.prop.VISIBILITY).is_some() { a.hidden = !visible(t) }
+    }
+    if node_style(g,n).is_none() {
+        a.em = length(prop(d,n,"font-size"),a.em,a.em)
+        a.current = svg_color(prop(d,n,"color"),a.current,a.current)
+        let vis = prop(d,n,"visibility")
+        if !vis.is_empty() && vis != "inherit" { a.hidden = vis != "visible" }
+    }
+    let fill = svg_property(g,n,css.prop.FILL,"fill")
+    let stroke = svg_property(g,n,css.prop.STROKE,"stroke")
+    if !fill.is_empty() {
+        a.paint_fill = if_rendered(d,g.css,by_id(d,url_fragment(fill),n))
+        a.fill = if a.paint_fill.is_none() && fill.trim_view().starts_with("url(") { after_url(fill,a.current,dark) } else { svg_color_in(fill,a.current,a.fill,dark) }
+    }
+    if !stroke.is_empty() {
+        a.paint_stroke = if_rendered(d,g.css,by_id(d,url_fragment(stroke),n))
+        a.stroke = if a.paint_stroke.is_none() && stroke.trim_view().starts_with("url(") { after_url(stroke,a.current,dark) } else { svg_color_in(stroke,a.current,a.stroke,dark) }
+    }
+    a.fill_alpha = length(svg_property(g,n,css.prop.FILL_OPACITY,"fill-opacity"),1.0,a.fill_alpha)
+    a.stroke_alpha = length(svg_property(g,n,css.prop.STROKE_OPACITY,"stroke-opacity"),1.0,a.stroke_alpha)
+    let diagonal = std.f32.sqrt((a.size.w*a.size.w+a.size.h*a.size.h)/2.0)
+    a.width = length(svg_property(g,n,css.prop.STROKE_WIDTH,"stroke-width"),diagonal,a.width)
+    match svg_property(g,n,css.prop.STROKE_LINECAP,"stroke-linecap") { "round" => a.cap = .Round, "square" => a.cap = .Square, "butt" => a.cap = .Butt, _ => {} }
+    match svg_property(g,n,css.prop.STROKE_LINEJOIN,"stroke-linejoin") { "round" => a.join = .Round, "bevel" => a.join = .Bevel, "miter" => a.join = .Miter, _ => {} }
+    match svg_property(g,n,css.prop.FILL_RULE,"fill-rule") { "evenodd" => a.rule = .EvenOdd, "nonzero" => a.rule = .NonZero, _ => {} }
+    a
+}
+
+priv fn svg_dashes(text:str,size:base.Size,em:f32) -> Vec<f32> {
+    let at:u64 = 0
+    let out:Vec<f32> = []
+    let diag = std.f32.sqrt((size.w*size.w+size.h*size.h)/2.0)
+    let u = Units { em,whole:diag,vw:size.w,vh:size.h }
+    while at < text.len() {
+        let start = at
+        let .Some(v) = read_length(text,mut at,u) else { break }
+        if v < 0.0 || at <= start { return [] }
+        out.push(sane(v))
+        skip_sep(text,mut at)
+    }
+    out
+}
+
+/// SVG shapes without a CSS layout box use the tight, unstroked geometry
+/// for fill-box (and its content-box alias), in local user coordinates.
+/// Both percentage translations and the transform origin use that box.
+priv fn svg_transform_box(g: Svg, n: base.NodeId, size: base.Size, shape: Option<view raster.Path> = .None) -> base.Rect {
+    let viewport = rect(0.0,0.0,size.w,size.h)
+    if svg_value(g,n,css.prop.TRANSFORM_BOX) is .Some(v) && v is .Kw(css.kw.FILL_BOX) | .Kw(css.kw.CONTENT_BOX) {
+        if shape is .Some(q) { return if q.pts.is_empty() { viewport } else { q.bounds() } }
+        // Matrix-only queries don't otherwise need to construct a path.
+        let q = svg_shape(g,n,size)
+        if !q.pts.is_empty() { return q.bounds() }
+    }
+    viewport
+}
+
+priv fn svg_node(mut p: Painter, mut db: fonts.FontDb, g: Svg, n: base.NodeId, old: Pen, depth: u32, mut budget: u32) {
+    if depth >= 64 || budget == 0 || p.cull.is_empty() { return }
+    budget -= 1
+    let d = g.d
+    if !(d.nodes[n.ix].kind is .Element) { return }
+    let tag = d.atoms.text(d.nodes[n.ix].name)
+    if tag == "defs" || svg_property(g,n,css.prop.DISPLAY,"display") == "none" || !svg_allowed(d,n) { return }
+    let a = inherit(g,n,old)
+    let q = svg_shape(g,n,a.size)
+    let m = read_transforms(svg_property(g,n,css.prop.TRANSFORM,"transform")) ?? base.IDENTITY
+    let alpha = length(svg_property(g,n,css.prop.OPACITY,"opacity"),1.0,1.0)
+    if node_style(g,n) is .Some(s) {
+        if s.display is .None { return }
+        if n == g.root && !g.external { alpha = 1.0; m = base.IDENTITY }
+        else {
+            alpha = s.opacity
+            if g.css is .Some(st) && s.transform.len() > 0 { m = box_transform(st,s,svg_transform_box(g,n,a.size,.Some(q))) }
+        }
+    }
+    if alpha <= 0.0 || invert(m).is_none() { return }
+    save(mut p)
+    concat(mut p,m)
+    if tag == "svg" && n != g.root {
+        let w = a.size.w
+        let h = a.size.h
+        let dest = rect(length(svg_property(g,n,css.prop.X,"x"),w,0.0),length(svg_property(g,n,css.prop.Y,"y"),h,0.0),length(prop(d,n,"width"),w,w),length(prop(d,n,"height"),h,h))
+        let src = view_box(d,n) ?? rect(0.0,0.0,dest.w,dest.h)
+        if dest.is_empty() || src.is_empty() { restore(mut p); return }
+        clip_rect(mut p,dest)
+        concat(mut p,aspect(src,dest,attr(d,n,"preserveAspectRatio")))
+        a.size = base.Size { w: src.w,h: src.h }
+    }
+    let bounds = if q.pts.is_empty() { rect(0.0,0.0,a.size.w,a.size.h) } else { path_bounds(q) }
+    let id = url_fragment(svg_property(g,n,css.prop.CLIP_PATH,"clip-path"))
+    if !id.is_empty() { svg_clip(mut p,g,if_rendered(d,g.css,by_id(d,id,n)),bounds,a.size,base.IDENTITY) }
+    let mask = if_rendered(d,g.css,by_id(d,url_fragment(svg_property(g,n,css.prop.MASK,"mask")),n))
+    let filter = if_rendered(d,g.css,by_id(d,url_fragment(svg_property(g,n,css.prop.FILTER,"filter")),n))
+    if mask.is_some() && d.atoms.text(d.at(mask).name) != "mask" { mask = base.NO_NODE }
+    if filter.is_some() && d.atoms.text(d.at(filter).name) != "filter" { filter = base.NO_NODE }
+    let layer = alpha < 1.0 || mask.is_some() || filter.is_some()
+    if layer { p.c.push_layer(alpha,.SrcOver,svg_filters(g,filter,scale_of(p.m),.Some(Place { r:bounds,size:a.size,m:p.m }))) }
+    if tag == "svg" || tag == "g" || tag == "a" || tag == "symbol" {
+        svg_children(mut p,mut db,g,n,a,depth,mut budget)
+    } else if tag == "switch" {
+        // Only the first child meant for a browser like this one. Drawing
+        // programs put their own data in front of it.
+        let child = d.at(n).first
+        while child.is_some() {
+            if d.at(child).kind is .Element && svg_allowed(d,child) {
+                svg_node(mut p,mut db,g,child,a,depth+1,mut budget)
+                break
+            }
+            child = d.at(child).next
+        }
+    } else if tag == "text" {
+        svg_text(mut p,mut db,g,n,a,depth,mut budget)
+    } else if tag == "foreignObject" {
+        foreign_object(mut p,mut db,g,n,a.size)
+    } else if tag == "image" && !a.hidden {
+        svg_image(mut p,mut db,g,n,a)
+    } else if tag == "use" {
+        svg_use(mut p,mut db,g,n,a,depth,mut budget)
+    } else if !a.hidden && !q.pts.is_empty() && sees(p,grow(bounds,stroke_reach(p,g,n,a)+1.0)) {
+        for step in svg_order(g,n) {
+            if step == 0 {
+                if a.paint_fill.is_some() && d.atoms.text(d.at(a.paint_fill).name) == "pattern" {
+                    svg_pattern(mut p,mut db,g,a.paint_fill,a,bounds,q,depth+1,mut budget)
+                } else if a.fill.a > 0 || a.paint_fill.is_some() {
+                    p.c.fill(q,a.rule,svg_source(g,a.paint_fill,a,bounds,a.fill,a.fill_alpha),.SrcOver)
+                }
+            } else if step == 1 {
+                svg_stroke(mut p,g,n,a,q,bounds)
+            } else if tag is "line" | "path" | "polyline" | "polygon" {
+                svg_markers(mut p,mut db,g,n,a,q,depth,mut budget)
+            }
+        }
+    }
+    if mask.is_some() { svg_mask(mut p,mut db,g,mask,bounds,a.size,depth,mut budget) }
+    if layer { p.c.pop_layer() }
+    restore(mut p)
+}
+
+priv fn svg_children(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,depth: u32,mut budget: u32) {
+    let child = g.d.at(n).first
+    while child.is_some() && budget > 0 {
+        if g.d.atoms.text(g.d.at(child).name) != "symbol" {
+            svg_node(mut p,mut db,g,child,a,depth+1,mut budget)
+        }
+        child = g.d.at(child).next
+    }
+}
+
+/// A selection covers DOM text-node byte intervals, while the SVG text
+/// shaper uses offsets into the combined text of the entire subtree.
+priv fn svg_selected(d:dom.Document, n:base.NodeId, selection:Map<u32,(u32,u32)>) -> Option<(u64,u64)> {
+    if selection.is_empty() { return .None }
+    let at = d.next_in(n,n)
+    let offset:u64 = 0
+    let start = std.u64.MAX
+    let end:u64 = 0
+    while at.is_some() {
+        if d.at(at).kind is .Text | .CData {
+            if selection.lookup(at.ix) is .Some(bytes) {
+                start = std.num.min(start,offset+bytes.0.to_u64())
+                end = offset+bytes.1.to_u64()
+            }
+            offset += d.at(at).text.len()
+        }
+        at = d.next_in(at,n)
+    }
+    if start < end { .Some((start,end)) } else { .None }
+}
+
+priv fn svg_shadows(mut p:Painter, mut db:fonts.FontDb, run:fonts.Run, x:f32, y:f32, shadows:[css.Shadow]) {
+    let i = shadows.len()
+    while i > 0 {
+        i -= 1
+        let sh = shadows[i]
+        if sh.color.a == 0 { continue }
+        let q = raster.Path.new()
+        run_path(mut db,run,x+sh.dx,y+sh.dy,mut q)
+        if sh.blur > 0.0 { p.c.shadow(q,sh.blur/2.0,sh.color) }
+        else { p.c.fill(q,.NonZero,.Solid(sh.color),.SrcOver) }
+    }
+}
+
+/// A given width or height of an image, and -1 for one that is auto. A calculation below zero is zero,
+/// a negative length is no size at all.
+priv fn image_side(s: str, whole: f32) -> f32 {
+    let v = length(s,whole,-1.0)
+    if v < 0.0 && s.contains("(") && length(s,whole,-2.0) == v { 0.0 } else { v }
+}
+
+priv fn svg_image(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen) {
+    let d = g.d
+    let ix = if !g.external { g.images.by_node.lookup(n.ix) ?? NONE } else { NONE }
+    if ix == NONE { ix = g.images.find(attr(d,n,"href")) ?? NONE }
+    if ix >= g.images.items.len() || p.depth >= 32 || g.external && g.images.items[ix] is .Vector(_) { return }
+    let nat = g.images.items[ix].natural()
+    let dst = rect(length(svg_property(g,n,css.prop.X,"x"),a.size.w,0.0),length(svg_property(g,n,css.prop.Y,"y"),a.size.h,0.0),
+        image_side(svg_property(g,n,css.prop.WIDTH,"width"),a.size.w),image_side(svg_property(g,n,css.prop.HEIGHT,"height"),a.size.h))
+    // A size that isn't given follows from the other one.
+    let auto = (dst.w < 0.0,dst.h < 0.0)
+    if auto.0 { dst.w = if auto.1 || nat.ratio <= 0.0 { nat.w } else { dst.h*nat.ratio } }
+    if auto.1 { dst.h = if auto.0 || nat.ratio <= 0.0 { nat.h } else { dst.w/nat.ratio } }
+    if dst.is_empty() { return }
+    let src = rect(0.0,0.0,nat.w,nat.h)
+    let box = if src.is_empty() { dst } else { map_rect(aspect(src,dst,attr(d,n,"preserveAspectRatio")),src) }
+    save(mut p)
+    clip_rect(mut p,dst)
+    p.depth += 1
+    paint_picture(mut p,mut db,g.images,ix,box,rect(0.0,0.0,1.0,1.0),.Smooth,1.0)
+    p.depth -= 1
+    restore(mut p)
+}
+
+priv fn svg_markers(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,q: raster.Path,depth: u32,mut budget: u32) {
+    let d = g.d
+    let start = by_id(d,url_fragment(svg_property(g,n,css.prop.MARKER_START,"marker-start")),n)
+    let mid = by_id(d,url_fragment(svg_property(g,n,css.prop.MARKER_MID,"marker-mid")),n)
+    let end = by_id(d,url_fragment(svg_property(g,n,css.prop.MARKER_END,"marker-end")),n)
+    if start.is_none() && mid.is_none() && end.is_none() { return }
+    let i: u64 = 0
+    let first: u64 = 0
+    for j in 0..q.verbs.len() {
+        if budget == 0 { break }
+        let verb = q.verbs[j]
+        if verb is .Move { first = i }
+        let count: u64 = match verb { .Close => 0, .Quad => 2, .Cubic => 3, _ => 1 }
+        i += count
+        let last = j+1 == q.verbs.len() || q.verbs[j+1] is .Move
+        let marker = if verb is .Move { start } else if last { end } else { mid }
+        if marker.is_none() || i == 0 || i > q.pts.len() || first >= q.pts.len() || d.atoms.text(d.at(marker).name) != "marker" { continue }
+        let pt = if count == 0 { q.pts[first] } else { q.pts[i-1] }
+        let prev = if count == 0 { q.pts[i-1] } else if i >= 2 { q.pts[i-2] } else { pt }
+        let next = if !last && i < q.pts.len() { q.pts[i] } else { pt }
+        let orient = attr(d,marker,"orient")
+        let angle = number_attr(d,marker,"orient",0.0)
+        if orient == "auto" || orient == "auto-start-reverse" {
+            angle = if verb is .Move { std.f32.atan2(next.y-pt.y,next.x-pt.x)/DEG } else { std.f32.atan2(pt.y-prev.y,pt.x-prev.x)/DEG }
+            if verb is .Move && orient == "auto-start-reverse" { angle += 180.0 }
+            // Between two segments: halfway between their directions.
+            if !(verb is .Move) && !last {
+                let turn = std.f32.atan2(next.y-pt.y,next.x-pt.x)/DEG-angle
+                if turn > 180.0 { turn -= 360.0 } else if turn < -180.0 { turn += 360.0 }
+                angle += turn/2.0
+            }
+        }
+        let w = number_attr(d,marker,"markerWidth",3.0)
+        let h = number_attr(d,marker,"markerHeight",3.0)
+        let src = view_box(d,marker) ?? rect(0.0,0.0,w,h)
+        if w <= 0.0 || h <= 0.0 || src.is_empty() { continue }
+        let m = aspect(src,rect(0.0,0.0,w,h),attr(d,marker,"preserveAspectRatio"))
+        let origin = m.apply(number_attr(d,marker,"refX",0.0),number_attr(d,marker,"refY",0.0))
+        let k: f32 = if attr(d,marker,"markerUnits") == "userSpaceOnUse" { 1.0 } else { a.width }
+        save(mut p)
+        concat(mut p,translate(pt.x,pt.y).mul(rotation(angle)).mul(scaling(k,k)).mul(translate(-origin.x,-origin.y)))
+        clip_rect(mut p,rect(0.0,0.0,w,h))
+        concat(mut p,m)
+        let pen = inherit(g,marker,Pen { size: base.Size { w: src.w,h: src.h } })
+        svg_children(mut p,mut db,g,marker,pen,depth,mut budget)
+        restore(mut p)
+    }
+}

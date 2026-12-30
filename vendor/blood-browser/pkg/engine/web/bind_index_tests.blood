@@ -1,0 +1,15 @@
+namespace web
+
+test "indexed collections support spread and live iteration without named array methods" {
+    verify_page("<b id=a></b>", """
+        const items=doc.getElementsByTagName('b');
+        const iterator=items[Symbol.iterator]();
+        const first=iterator.next().value;
+        const b=doc.createElement('b');
+        b.id='b';
+        doc.body.appendChild(b);
+        J(first.id, iterator.next().value.id, iterator.next().done,
+          [...items].map(x=>x.id).join(''), typeof items.values,
+          items[Symbol.iterator] === Array.prototype.values)
+        """, "a,b,true,ab,undefined,true")?
+}

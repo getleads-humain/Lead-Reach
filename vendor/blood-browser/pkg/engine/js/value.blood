@@ -1,0 +1,137 @@
+/// JavaScript values in 64 bits.
+namespace js
+
+/// A double, or a tag in the top 16 bits with a 32-bit payload. Doubles are stored as themselves:
+/// every NaN is first made the one canonical NaN (0x7FF8_0000_0000_0000), which leaves
+/// 0xFFF9..=0xFFFF free for tags. Heap things are named by index, never by address.
+@derive(Copy, Eq)
+pub struct Value { pub bits: u64 }
+
+pub const TAG_INT: u64 = 0xFFF9
+/// undefined, null, true, false and internal markers.
+pub const TAG_SPECIAL: u64 = 0xFFFA
+pub const TAG_OBJECT: u64 = 0xFFFB
+pub const TAG_STRING: u64 = 0xFFFC
+pub const TAG_SYMBOL: u64 = 0xFFFD
+pub const TAG_BIGINT: u64 = 0xFFFE
+
+pub const UNDEFINED: Value = Value { bits: 0xFFFA_0000_0000_0000 }
+pub const NULL: Value = Value { bits: 0xFFFA_0000_0000_0001 }
+pub const FALSE: Value = Value { bits: 0xFFFA_0000_0000_0002 }
+pub const TRUE: Value = Value { bits: 0xFFFA_0000_0000_0003 }
+/// A hole in an array, or an uninitialized `let`. Never visible to scripts.
+pub const EMPTY: Value = Value { bits: 0xFFFA_0000_0000_0004 }
+pub const NAN: Value = Value { bits: 0x7FF8_0000_0000_0000 }
+
+/// A thrown JavaScript value on its way to a handler.
+pub struct Throw { pub v: Value }
+
+/// Arguments of a native call: registers `base..base + argc` of the runtime's stack.
+@derive(Copy)
+pub struct Args { pub base: u32, pub argc: u32 }
+
+/// Names a heap cell that is not a value scripts can see: a scope, an accessor pair, a chunk.
+pub const TAG_CELL: u64 = 0xFFFF
+
+const INT_BITS: u64 = 0xFFF9_0000_0000_0000
+const SPECIAL_BITS: u64 = 0xFFFA_0000_0000_0000
+const OBJECT_BITS: u64 = 0xFFFB_0000_0000_0000
+const STRING_BITS: u64 = 0xFFFC_0000_0000_0000
+const SYMBOL_BITS: u64 = 0xFFFD_0000_0000_0000
+const BIGINT_BITS: u64 = 0xFFFE_0000_0000_0000
+const CELL_BITS: u64 = 0xFFFF_0000_0000_0000
+
+@inline(always)
+pub fn Value.int(i: i32) -> Value { Value { bits: INT_BITS | i.to_u32().to_u64() } }
+
+/// A number, stored as an int32 when it is one (so `-0` stays a double) and with NaN made canonical.
+@inline
+pub fn Value.num(f: f64) -> Value {
+    let i = f.to_i32()
+    if i.to_f64().to_bits() == f.to_bits() { return Value.int(i) }
+    if f != f { return NAN }
+    Value { bits: f.to_bits() }
+}
+
+/// A double kept as a double. `f` may be any number.
+@inline(always)
+pub fn Value.double(f: f64) -> Value { if f != f { NAN } else { Value { bits: f.to_bits() } } }
+
+@inline
+pub fn Value.uint(n: u64) -> Value {
+    if n <= 0x7FFF_FFFF { Value { bits: INT_BITS | n } } else { Value { bits: n.to_f64().to_bits() } }
+}
+
+@inline(always)
+pub fn Value.bool(b: bool) -> Value { if b { TRUE } else { FALSE } }
+
+@inline(always)
+pub fn Value.object(ix: u32) -> Value { Value { bits: OBJECT_BITS | ix.to_u64() } }
+@inline(always)
+pub fn Value.string(ix: u32) -> Value { Value { bits: STRING_BITS | ix.to_u64() } }
+@inline(always)
+pub fn Value.symbol(ix: u32) -> Value { Value { bits: SYMBOL_BITS | ix.to_u64() } }
+@inline(always)
+pub fn Value.bigint(ix: u32) -> Value { Value { bits: BIGINT_BITS | ix.to_u64() } }
+@inline(always)
+pub fn Value.cell(ix: u32) -> Value { Value { bits: CELL_BITS | ix.to_u64() } }
+/// 48 bits of anything, for the hidden slots of objects. The collector ignores it.
+@inline(always)
+pub fn Value.raw(x: u64) -> Value { Value { bits: x & 0xFFFF_FFFF_FFFF } }
+
+@inline(always)
+pub fn Value.tag(v: Value) -> u64 { v.bits >> 48 }
+@inline(always)
+pub fn Value.is_int(v: Value) -> bool { (v.bits >> 48) == TAG_INT }
+@inline(always)
+pub fn Value.is_double(v: Value) -> bool { v.bits < INT_BITS }
+@inline(always)
+pub fn Value.is_number(v: Value) -> bool { v.bits < SPECIAL_BITS }
+@inline(always)
+pub fn Value.is_object(v: Value) -> bool { (v.bits >> 48) == TAG_OBJECT }
+@inline(always)
+pub fn Value.is_string(v: Value) -> bool { (v.bits >> 48) == TAG_STRING }
+@inline(always)
+pub fn Value.is_symbol(v: Value) -> bool { (v.bits >> 48) == TAG_SYMBOL }
+@inline(always)
+pub fn Value.is_bigint(v: Value) -> bool { (v.bits >> 48) == TAG_BIGINT }
+@inline(always)
+pub fn Value.is_cell(v: Value) -> bool { (v.bits >> 48) == TAG_CELL }
+@inline(always)
+pub fn Value.is_undefined(v: Value) -> bool { v.bits == UNDEFINED.bits }
+@inline(always)
+pub fn Value.is_null(v: Value) -> bool { v.bits == NULL.bits }
+/// undefined or null.
+@inline(always)
+pub fn Value.is_nullish(v: Value) -> bool { (v.bits | 1) == NULL.bits }
+@inline(always)
+pub fn Value.is_bool(v: Value) -> bool { (v.bits | 1) == TRUE.bits }
+@inline(always)
+pub fn Value.is_empty(v: Value) -> bool { v.bits == EMPTY.bits }
+
+/// The payload of an int32. Only when `is_int`.
+@inline(always)
+pub fn Value.as_int(v: Value) -> i32 { v.bits.to_i32() }
+/// Only when `is_number`.
+@inline(always)
+pub fn Value.as_num(v: Value) -> f64 { if v.is_int() { v.bits.to_i32().to_f64() } else { std.f64.from_bits(v.bits) } }
+/// The heap index of an object, string, symbol, BigInt or cell.
+@inline(always)
+pub fn Value.ix(v: Value) -> u32 { v.bits.to_u32() }
+
+/// A property key: an array index below 2^32 - 1, an interned string or a symbol. Make one with
+/// `Runtime.key`, `Runtime.to_key`, `Key.index` or a well-known symbol of `js.sym`. Equal keys have equal bits.
+@derive(Copy, Eq)
+pub struct Key { pub bits: u64 }
+
+@inline(always)
+pub fn Key.index(i: u32) -> Key { Key { bits: INT_BITS | i.to_u64() } }
+@inline(always)
+pub fn Key.is_index(k: Key) -> bool { (k.bits >> 48) == TAG_INT }
+@inline(always)
+pub fn Key.is_symbol(k: Key) -> bool { (k.bits >> 48) == TAG_SYMBOL }
+@inline(always)
+pub fn Key.is_string(k: Key) -> bool { (k.bits >> 48) == TAG_STRING }
+/// The index, or the cell of the string or symbol.
+@inline(always)
+pub fn Key.ix(k: Key) -> u32 { k.bits.to_u32() }

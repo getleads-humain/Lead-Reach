@@ -1,0 +1,283 @@
+/// Which domain answers a command, and the domains with little to them: `Page`, `Emulation`, `Log`,
+/// `Performance`, `IO`, `Storage`.
+namespace app
+
+/// `None` when the answer comes later.
+priv fn page_command(mut c: Cdp, mut p: web.Page, session: u32, id: i64, method: str, v: std.json.Value) -> Option<str> needs { std.tasks.Tasks } fails { CdpError } {
+    let domain = base.own(method[..method.find(".") ?? method.len()])
+    if c.home != 0 && !c.frames[c.home].remote && domain is "Page" | "DOM" | "Input" | "Accessibility" | "CSS" | "Overlay" { fail unknown(method) }
+    if c.config.model_context && c.home == 0 && (domain == "WebMCP" || method is "Audits.enable" | "Audits.disable") { return .Some(model_command(mut c,mut p,session,method,v)?) }
+    if method == "Autofill.trigger" { return .Some(trigger_autofill(c,mut p,v)?) }
+    if domain == "DOMStorage" || domain == "Storage" || domain == "IndexedDB" {
+        if platform_storage(mut c,mut p,session,method,v)? is .Some(result) { return .Some(result.clone()) }
+    }
+    if method == "HeapProfiler.takeHeapSnapshot" { heap_snapshot(mut c, mut p, session); return .Some("{}") }
+    if method == "HeapProfiler.collectGarbage" {
+        for f in 0..c.frames.len() { if c.frames[f].live { p.collect_garbage(c.frames[f].doc) } }
+        return .Some("{}")
+    }
+    match domain {
+        "Blood" => match method {
+            "Blood.getJitStats" => {
+                .Some("{\"enabled\":${p.host.jit.is_some()},\"pages\":${jsjit.stat_pages(p.host.jit_stats)},\"published\":${jsjit.stat_published(p.host.jit_stats)},\"batches\":${jsjit.stat_batches(p.host.jit_stats)},\"iterations\":${jsjit.stat_iterations(p.host.jit_stats)},\"exits\":${jsjit.stat_exits(p.host.jit_stats)},\"refused\":${jsjit.stat_refused(p.host.jit_stats)},\"folded\":${jsjit.stat_folded(p.host.jit_stats)},\"fused\":${jsjit.stat_fused(p.host.jit_stats)},\"compileBatchNsTotal\":${jsjit.stat_build_ns(p.host.jit_stats)}}")
+            }
+            "Blood.begin" | "Blood.evaluate" | "Blood.drain" | "Blood.end" => observation_command(mut c, mut p, session, method, v)?
+            _ => fail unknown(method)
+        }
+        "Runtime" => runtime_command(mut c, mut p, session, id, method, v)?
+        "DOM" => dom_command(mut c, mut p, session, method, v)?
+        "Network" => network_command(mut c, mut p, session, method, v)?
+        "Fetch" => fetch_command(mut c, mut p, session, id, method, v)?
+        "Input" => input_command(mut c, mut p, session, method, v)?
+        "Page" => page_domain(mut c, mut p, session, id, method, v)?
+        "Emulation" => emulation_command(mut c, mut p, session, method, v)?
+        "Accessibility" => accessibility_command(mut c, mut p, session, method, v)?
+        "IO" => match method {
+            "IO.read" => {
+                let name = j_str(v, "handle")
+                if name.starts_with("response-") { return paused_stream(mut c, p, session, id, v, false)? }
+                let .Some(b) = c.streams.get_view(name) else { fail cdp_params("Invalid stream handle") }
+                let at = j_num(v, "offset", 0.0).to_u64()
+                let from = std.num.min(at, b.len())
+                let to = std.num.min(b.len(), from + std.num.min(b.len() - from, j_num(v, "size", 1048576.0).to_u64()))
+                let data = std.enc.base64_str(b.view_of()[from..to], .Standard)
+                let rest = std.slice.to_vec(b.view_of()[to..])
+                let eof = to == b.len()
+                if !j_has(v, "offset") { c.streams.insert(name, rest) }
+                .Some("{\"data\":\"$data\",\"base64Encoded\":true,\"eof\":$eof}")
+            }
+            "IO.close" => {
+                if j_str(v, "handle").starts_with("response-") { return paused_stream(mut c, p, session, id, v, true)? }
+                let _ = c.streams.remove(j_str(v, "handle")); .Some("{}") }
+            _ => fail unknown(method)
+        }
+        "Log" | "Audits" | "Inspector" | "Overlay" | "HeapProfiler" | "ServiceWorker" | "Security"
+        | "Performance" | "DOMStorage" | "Storage" | "IndexedDB" | "WebMCP" | "Autofill" | "PerformanceTimeline" | "Media" | "Console"
+        | "BackgroundService" | "Database" | "LayerTree" | "Memory" | "Preload" | "FedCm" | "DeviceAccess" | "WebAuthn" => switches(mut c, p, session, domain, method, v)?
+        "Tracing" => tracing_command(mut c, mut p, session, method, v)?
+        "Debugger" => debugger_command(mut c, mut p, session, method, v)?
+        "Profiler" => profiler_command(mut c, mut p, session, method)?
+        "CSS" => css_command(mut c, mut p, session, method, v)?
+        _ => fail unknown(method)
+    }
+}
+
+/// Domains a client may turn on without there being much behind them.
+priv fn switches(mut c: Cdp, p: web.Page, session: u32, domain: str, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    let _ = v
+    if method == "Audits.enable" || method == "Audits.disable" {
+        for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].issues = method == "Audits.enable" } }
+        return .Some("{}")
+    }
+    if method == "Log.enable" || method == "Log.disable" {
+        for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].log = method == "Log.enable" } }
+        return .Some("{}")
+    }
+    match method {
+        "Performance.enable" | "Performance.disable" => {
+            for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].metrics = method == "Performance.enable" } }
+            .Some("{}")
+        }
+        "Performance.getMetrics" => .Some("{\"metrics\":${page_metrics(p)}}")
+        // This browser has no page-level security assessment yet. Do not claim
+        // subscription success: callers need an explicit error rather than waiting
+        // for visibleSecurityStateChanged events that cannot be produced safely.
+        "Security.enable" => fail unknown(method)
+        "Security.disable" => .Some("{}")
+        "Security.setIgnoreCertificateErrors" => {
+            c.target_insecure = j_bool(v, "ignore", false)
+            p.host.io.send(.IgnoreCertificateErrors(c.config.insecure || c.config.browser_insecure || c.target_insecure))
+            .Some("{}")
+        }
+        "Log.clear" | "Log.startViolationsReport" | "Log.stopViolationsReport" | "ServiceWorker.setForceUpdateOnPageLoad"
+        | "Storage.setInterestGroupTracking" | "Performance.setTimeDomain" | "Overlay.hideHighlight"
+        | "Storage.overrideQuotaForOrigin" => .Some("{}")
+        _ => {
+            if domain is "HeapProfiler" | "Overlay" && !method.ends_with(".enable") && !method.ends_with(".disable") { fail unknown(method) }
+            if method.ends_with(".enable") || method.ends_with(".disable") { return .Some("{}") }
+            fail unknown(method)
+        }
+    }
+}
+
+priv fn seconds(ns: u64) -> f64 { ns.to_f64() / 1000000000.0 }
+
+/// Only what is counted: a client can tell what is missing from what is nothing.
+priv fn page_metrics(p: web.Page) -> str {
+    let used: u64 = 0
+    let nodes: u64 = 0
+    let listeners: u64 = 0
+    let frames: u64 = 0
+    for i in 0..p.runtimes.len_linear() { used += p.runtimes[i].live_bytes; listeners += p.runtimes[i].host.listener_count() }
+    let docs = p.host.documents()
+    let live: u64 = 0
+    for d in 0..docs {
+        let (there, n) = p.host.document_size(d)
+        if !there { continue }
+        live += 1
+        nodes += n
+        if !p.host.is_worker(d) { frames += 1 }
+    }
+    let w = p.host.work
+    let (start, ready) = p.host.load_times()
+    let all: [(str, f64); 15] = [
+        ("Timestamp", mono()), ("Documents", live.to_f64()), ("Frames", frames.to_f64()), ("JSEventListeners", listeners.to_f64()), ("Nodes", nodes.to_f64())
+        ("LayoutCount", w.layouts.to_f64()), ("RecalcStyleCount", w.styles.to_f64()), ("LayoutDuration", seconds(w.layout_ns)), ("RecalcStyleDuration", seconds(w.style_ns))
+        ("ScriptDuration", seconds(w.script_ns)), ("TaskDuration", seconds(w.task_ns)), ("JSHeapUsedSize", used.to_f64()), ("JSHeapTotalSize", used.to_f64())
+        ("DomContentLoaded", seconds(ready)), ("NavigationStart", seconds(start))
+    ]
+    let out: Vec<str> = []
+    for m in all { out.push("{\"name\":\"${m.0}\",\"value\":${num(m.1)}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn page_domain(mut c: Cdp, mut p: web.Page, session: u32, id: i64, method: str, v: std.json.Value) -> Option<str> needs { std.tasks.Tasks } fails { CdpError } {
+    match method {
+        "Page.enable" | "Page.disable" => {
+            let on = method == "Page.enable"
+            for s in mut c.sess {
+                if s.ix != session { continue }
+                s.page = on
+                s.observe_choosers = on && j_bool(v, "enableFileChooserOpenedEvent", false)
+                if !on { s.intercept_choosers = false }
+            }
+            for i in 0..p.host.tools.sessions.len() { if p.host.tools.sessions[i].ix == session { p.host.tools.sessions[i].page = on } }
+        }
+        "Page.setLifecycleEventsEnabled" => {
+            let on = j_bool(v, "enabled", false)
+            for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].lifecycle = on } }
+            if on {
+                // What already happened is told again, as Chrome does.
+                for i in 0..c.frames.len() {
+                    if !c.frames[i].live || !c.reaches(c.home_of(i.to_u32())) { continue }
+                    let s = c.frames[i].seen
+                    for step in [(s.commit, "commit"), (s.dom, "DOMContentLoaded"), (s.load, "load"), (s.idle, "networkAlmostIdle"), (s.idle, "networkIdle")] {
+                        if step.0 { c.emit_to(session, "Page.lifecycleEvent", "{\"frameId\":\"${c.frames[i].id}\",\"loaderId\":\"${c.frames[i].loader}\",\"name\":\"${step.1}\",\"timestamp\":${num(mono())}}") }
+                    }
+                }
+            }
+        }
+        "Page.getFrameTree" => {
+            // A WebDriver client that comes while the page is on its way hears where to: bidi_shared.blood.
+            let on_way = if c.whole && c.nav is .Some(nav) && nav.frame == 0 { ",\"loading\":{\"url\":${q(nav.url)},\"loaderId\":${q(nav.loader)}}" } else { "" }
+            return .Some("{\"frameTree\":${frame_tree(c, p, c.home)}$on_way}")
+        }
+        "Page.getResourceTree" => return .Some("{\"frameTree\":{\"frame\":${frame_json(c, p, c.home)},\"resources\":[]}}")
+        "Page.navigate" => {
+            let f = c.frame_of(j_str(v, "frameId")) ?? fail cdp_fail("No frame with given id found")
+            return navigate(mut c, mut p, f, j_str(v, "url"), j_str(v, "referrer"), session, id)?
+        }
+        "Page.reload" => {
+            // After a navigation that failed, reloading tries it again.
+            let url = if c.unreached != "" { c.unreached.clone() } else { c.frames[0].url.clone() }
+            let back = c.frames[0].url.clone()
+            let from = p.host.view.referrer.clone()
+            if j_has(v, "loaderId") && j_str(v, "loaderId") != c.frames[0].loader { fail cdp_fail("Reload was aborted because the loader changed") }
+            c.net.reload = if j_bool(v, "ignoreCache", false) { .Reload } else { .NoCache }
+            defer { c.net.reload = .Default }
+            p.host.view.arrival = .Reload
+            // A page is reloaded even when its address has a fragment.
+            c.frames[0].url = ""
+            let _ = navigate(mut c, mut p, 0, url, from, 0, 0)?
+            c.frames[0].url = back
+        }
+        "Page.stopLoading" => if c.nav is .Some(n) {
+            let raw = n.req
+            abort_control(mut c, mut p, raw)
+            request_failed(mut c, raw, "net::ERR_ABORTED", true)
+            nav_failed(mut c, mut p, "net::ERR_ABORTED")
+        }
+        "Page.addScriptToEvaluateOnNewDocument" => {
+            c.next_preload += 1
+            let n = c.next_preload
+            let world = j_str(v, "worldName")
+            let source = j_str(v, "source")
+            if world != "" && !c.world_names.any({ w => w == world }) { c.world_names.push(world.clone()) }
+            c.preload.push(Preload { id: n, source: source.clone(), world: world.clone() })
+            sync_preload(c, mut p)
+            if j_bool(v, "runImmediately", false) {
+                // As in Chrome, a named world is there at once even when there is nothing to run in it.
+                let ctx = if world == "" { main_world(c, c.home) } else { c.add_world(c.home, world, false) }
+                if source != "" { let _ = run_in(mut c, mut p, session, id, Give { ctx, by_value: false, group: "" }, false, .Script { source, name: "" })? }
+            }
+            return .Some("{\"identifier\":\"$n\"}")
+        }
+        "Page.removeScriptToEvaluateOnNewDocument" => {
+            let n = std.num.parse_u64(j_str(v, "identifier")) ?? 0
+            c.preload.retain { x => x.id != n }
+            sync_preload(c, mut p)
+        }
+        "Page.createIsolatedWorld" => {
+            let f = c.frame_of(j_str(v, "frameId")) ?? fail cdp_params("No frame for given id found")
+            let name = j_str(v, "worldName")
+            let n = c.add_world(f, name, false)
+            return .Some("{\"executionContextId\":$n}")
+        }
+        "Page.captureScreenshot" => return .Some(capture(mut c, mut p, v)?)
+        "Page.printToPDF" => return .Some(print_pdf(mut c, mut p, v, j_bool(v, "generateDocumentOutline", false))?)
+        "Page.getLayoutMetrics" => {
+            p.host.ensure_layout()
+            let vw = p.host.inner_size().w.to_f64()
+            let vh = p.host.inner_size().h.to_f64()
+            let (shown, zoom) = p.host.shown_size()
+            let w = std.f64.max(vw, p.host.view.tree.page.w.to_f64())
+            let h = std.f64.max(vh, p.host.view.tree.page.h.to_f64())
+            let x = p.host.view.scroll.x.to_f64()
+            let y = p.host.view.scroll.y.to_f64()
+            let k = p.host.o.scale.to_f64()
+            let lay = "{\"pageX\":${num(x)},\"pageY\":${num(y)},\"clientWidth\":${num(vw)},\"clientHeight\":${num(vh)}}"
+            let vis = "{\"offsetX\":0,\"offsetY\":0,\"pageX\":${num(x)},\"pageY\":${num(y)},\"clientWidth\":${num(shown.w.to_f64())},\"clientHeight\":${num(shown.h.to_f64())},\"scale\":${num(zoom.to_f64())},\"zoom\":1}"
+            let _ = k
+            return .Some("{\"layoutViewport\":$lay,\"visualViewport\":$vis,\"contentSize\":{\"x\":0,\"y\":0,\"width\":${num(std.f64.ceil(w))},\"height\":${num(std.f64.ceil(h))}},\"cssLayoutViewport\":$lay,\"cssVisualViewport\":$vis,\"cssContentSize\":{\"x\":0,\"y\":0,\"width\":${num(std.f64.ceil(w))},\"height\":${num(std.f64.ceil(h))}}}")
+        }
+        "Page.handleJavaScriptDialog" => fail cdp_params("No dialog is showing")
+        "Page.setDocumentContent" => {
+            let loader = c.frames[0].loader.clone()
+            let url = c.frames[0].url.clone()
+            replace_document(mut c, mut p, url, loader)
+            let _ = p.host.set_content(j_str(v, "html"), url)
+            c.committed(p, 0)
+        }
+        "Page.close" => c.closing = true
+        "Page.getNavigationHistory" => {
+            let (urls, at) = p.host.page_history(c.window)
+            let all: Vec<str> = []
+            let titles = p.host.page_titles(c.window)
+            for i in 0..urls.len() {
+                let kind = if urls[i] == "about:blank" && i == 0 { "auto_toplevel" } else { "typed" }
+                all.push("{\"id\":$i,\"url\":${q(urls[i])},\"userTypedURL\":${q(urls[i])},\"title\":${q(if i < titles.len() { titles[i].clone() } else { "" })},\"transitionType\":\"$kind\"}")
+            }
+            return .Some("{\"currentIndex\":$at,\"entries\":[${std.text.join(all, ",")}]}")
+        }
+        "Page.navigateToHistoryEntry" => {
+            let n = j_num(v, "entryId", -1.0)
+            if n < 0.0 || n >= p.host.page_history(c.window).0.len().to_f64() { fail cdp_fail("No entry with passed id") }
+            history_to(mut c, mut p, n.to_u64())?
+        }
+        "Page.resetNavigationHistory" => { p.evict_history(); p.host.clear_history(c.window) }
+        "Page.setInterceptFileChooserDialog" => {
+            for s in mut c.sess { if s.ix == session { s.intercept_choosers = j_bool(v, "enabled", false) } }
+        }
+        "Page.bringToFront" | "Page.setDownloadBehavior" | "Page.setWebLifecycleState"
+        | "Page.setAdBlockingEnabled" | "Page.setPrerenderingAllowed" | "Page.setFontFamilies" | "Page.setFontSizes" | "Page.clearDeviceMetricsOverride"
+        | "Page.setSPCTransactionMode" | "Page.setRPHRegistrationMode" => {}
+        "Page.setBypassCSP" => p.host.tools.no_policies = j_bool(v, "enabled", false)
+        "Page.crash" => { assert false }
+        "Page.startScreencast" | "Page.stopScreencast" | "Page.screencastFrameAck" => return .Some(cast_command(mut c, session, method, v)?)
+        _ => fail unknown(method)
+    }
+    .Some("{}")
+}
+
+priv fn sync_preload(c: Cdp, mut p: web.Page) {
+    let all = std.mem.take(mut p.host.tools.preload)
+    all.retain { x => x.window != c.window && p.host.window_doc(x.window) != web.NO_SLOT }
+    for x in c.preload { if x.source != "" { all.push(web.ToolScript { window: c.window, world: x.world.clone(), source: x.source.clone(), inherit: x.inherit }) } }
+    p.host.tools.preload = move all
+    p.host.tools.bindings.retain { b => b.window != c.window }
+    for b in c.bindings { p.host.tools.bindings.push(web.ToolBinding { window: c.window, name: b.name.clone(), world: b.world.clone() }) }
+    for i in 0..p.host.tools.sessions.len() {
+        let ix = p.host.tools.sessions[i].ix
+        if c.sess.any({ s => s.ix == ix }) { p.host.tools.sessions[i].window = c.window }
+    }
+}

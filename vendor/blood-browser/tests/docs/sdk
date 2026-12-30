@@ -1,0 +1,8 @@
+#!/bin/sh
+# Only the version used in the documentation, not the full MCP lab.
+set -eu
+cd "$(dirname "$0")/../mcp"
+if node -e "process.exit(require('./node_modules/@modelcontextprotocol/sdk/package.json').version==='1.32.3'?0:1)" 2>/dev/null; then
+  exit 0
+fi
+npm install --prefix . --no-save --ignore-scripts --no-audit --no-fund --package-lock=false @modelcontextprotocol/sdk@1.32.3

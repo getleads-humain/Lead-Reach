@@ -1,0 +1,99 @@
+namespace css
+
+// Reject possible consumers, including escaped variable names and
+// attr(style) in generated content. This scan runs on the first write;
+// a negative answer is reusable only across consecutive writes of
+// the same property on the same root.
+priv fn possible_read(text:str,name:str) -> bool {
+    if text.contains(name) || text.contains("\\") { return true }
+    if !text.contains("(") { return false }
+    let b:[u8] = text
+    for i in 4..b.len() { if b[i] == '(' && eq_lower(b[i-4..i],"attr") { return true } }
+    false
+}
+
+priv fn root_unobserved(e:Engine,d:dom.Document,root:base.NodeId,name:str) -> bool {
+    // A second top-level element can share the root's resolved slot.
+    // Never update a shared owner in place, even in a synthetic DOM.
+    let sibling = d.at(d.root).first
+    while sibling.is_some() {
+        if sibling != root && d.at(sibling).kind is .Element { return false }
+        sibling = d.at(sibling).next
+    }
+    for reg in e.registrations { if reg.name == name { return false } }
+    for sheet in e.sheets {
+        for rule in sheet.rules {
+            if !rule.scopes.is_empty() { return false }
+            for sel in rule.selectors.items { if sel.inline_deps & 1 != 0 { return false } }
+            for cond in rule.conditions {
+                if cond.0 == "container" && possible_read(cond.1,name) { return false }
+            }
+            for decl in rule.block.declarations {
+                if decl.name == name || possible_read(decl.value,name) { return false }
+            }
+        }
+    }
+    for i in 0..d.nodes.len() {
+        for a in d.nodes[i].attrs {
+            if i == root.ix && a.name == base.atom.STYLE && a.ns is .None { continue }
+            if possible_read(a.value,name) { return false }
+        }
+    }
+    true
+}
+
+// Scripts often export a measurement on the root for CSS or other
+// scripts. If no declaration consumes it, preserve the inherited value
+// for CSSOM without re-running selector matching or laying anything out.
+// Limit this to one unregistered numeric declaration; never infer equality
+// of two different sets of longhands or expand a dynamic value here.
+priv fn write_measurement(e:Engine,d:dom.Document,mut st:Styles) -> bool {
+    let .Attr { target,name,ns,old } = d.changes[0] else { return false }
+    if name != base.atom.STYLE || !(ns is .None) || d.at(target).parent != d.root ||
+        !d.is_element(target,base.atom.HTML) || target.ix >= st.of_node.len() ||
+        e.shadows || !e.anims.is_empty() || st.motion != 0 || st.family_vars || !st.containers.is_empty() { return false }
+    let id = st.of_node[target.ix]
+    if id >= st.resolved.len() || st.resolved[id].var_source != NO_STYLE || st.resolved[id].parent != NO_STYLE { return false }
+    let .Some(text) = d.attr(target,name) else { return false }
+    if text.len() > 256 || !text.trim().starts_with("--") { return false }
+    let block = parse_declarations(text)
+    if block.declarations.len() != 1 { return false }
+    let decl = block.declarations[0]
+    if decl.id != 0 || decl.dynamic || decl.counting { return false }
+    let value = tokenize(decl.value)
+    if end_of(value) != 1 || !(value.toks[0].kind is .Num | .Dim | .Pct) { return false }
+    if old is .Some(prev) {
+        if prev.len() > 256 { return false }
+        let prior = parse_declarations(prev)
+        if prior.declarations.len() != 1 || prior.declarations[0].name != decl.name { return false }
+    }
+    if st.measure_version != st.version || st.measure_name != decl.name {
+        if !root_unobserved(e,d,target,decl.name) { return false }
+        st.measure_name = decl.name.clone()
+    }
+    st.resolved[id].vars.insert(decl.name.clone(),.Some(decl.value.clone()))
+    st.resolved[id].tainted.remove(decl.name)
+    st.measure_version = d.version
+    // The style isn't what the cascade made of the element any more.
+    if target.ix < st.prints.len() { st.prints[target.ix] = Print {} }
+    true
+}
+
+/// True when no stylesheet rule reads the `style` attribute, uses `attr()`, or declares `!important`
+/// on width/min-width/max-width/box-sizing/display/all, and there are no shadow sheets or @property registrations.
+pub fn Engine.inline_width_direct(e: Engine) -> bool {
+    if e.shadows || !e.registrations.is_empty() { return false }
+    for si in e.author_start.to_u64()..e.sheets.len() {
+        for rule in e.sheets[si].rules {
+            for sel in rule.selectors.items { if sel.inline_deps & 1 != 0 { return false } }
+            for decl in rule.block.declarations {
+                if decl.important && (decl.id == prop.WIDTH || decl.id == prop.MIN_WIDTH || decl.id == prop.MAX_WIDTH ||
+                    decl.id == prop.BOX_SIZING || decl.id == prop.DISPLAY || decl.id == prop.ALL) {
+                    return false
+                }
+                if possible_read(decl.value, "style") { return false }
+            }
+        }
+    }
+    true
+}

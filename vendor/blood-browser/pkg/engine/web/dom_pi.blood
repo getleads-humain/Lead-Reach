@@ -1,0 +1,134 @@
+/// Attributes of processing instructions: `name="value"` pairs read from and written to their text.
+namespace web
+
+/// The pairs in `s`, by the rules of xml-stylesheet. Any mistake means there are none.
+pub fn pseudo_attrs(s: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i = skip_space(s, 0)
+    while i < s.len() {
+        let from = i
+        while i < s.len() {
+            let c = std.text.decode_char(s, i)
+            if c.c != ':' && !xml_name_char(c.c, i == from) { break }
+            i += c.len
+        }
+        let name = base.own(s[from..i])
+        i = skip_space(s, i)
+        if name.is_empty() || i >= s.len() || s.byte(i) != '=' { return [] }
+        i = skip_space(s, i + 1)
+        if i >= s.len() || !(s.byte(i) == '"' || s.byte(i) == '\'') { return [] }
+        let quote = s.byte(i)
+        let start = i + 1
+        i = start
+        while i < s.len() && s.byte(i) != quote { i += 1 }
+        if i >= s.len() || s[start..i].contains("<") { return [] }
+        let .Some(value) = entity_value(s[start..i]) else { return [] }
+        for k in 0..out.len() { if out[k].0 == name { return [] } }
+        out.push((move name, move value))
+        i += 1
+        let after = skip_space(s, i)
+        // Pairs are kept apart by space.
+        if after == i && after < s.len() { return [] }
+        i = after
+    }
+    out
+}
+
+/// Character references and the five predefined entities; `None` for anything else after `&`.
+priv fn entity_value(s: str) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let amp = s.find_from("&", at) ?? s.len()
+        out.push(s[at..amp])
+        if amp == s.len() { break }
+        let end = s.find_from(";", amp) ?? s.len()
+        if end == s.len() { return .None }
+        match s[amp + 1..end] {
+            "amp" => out.push("&")
+            "lt" => out.push("<")
+            "gt" => out.push(">")
+            "quot" => out.push("\"")
+            "apos" => out.push("'")
+            _ => {
+                let ref: view str = s[amp + 1..end]
+                if !ref.starts_with("#") || ref.len() < 2 { return .None }
+                let hex = ref.byte(1) == 'x'
+                let n: u32 = 0
+                let skip: u64 = if hex { 2 } else { 1 }
+                let digits: view str = ref[skip..]
+                if digits.is_empty() { return .None }
+                for k in 0..digits.len() {
+                    let c = digits.byte(k)
+                    let v: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if hex && c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { return .None }
+                    n = n * (if hex { 16 } else { 10 }) + v
+                    if n > 0x10FFFF { return .None }
+                }
+                if n == 0 || (n >= 0xD800 && n < 0xE000) { return .None }
+                std.text.push_scalar(mut out, n)
+            }
+        }
+        at = end + 1
+    }
+    .Some(move out)
+}
+
+priv fn pi_attrs(d: dom.Document, n: base.NodeId) -> Vec<(str, str)> { pseudo_attrs(d.nodes[n.ix].text) }
+
+priv fn write_pi(mut rt: js.Runtime, n: base.NodeId, list: Vec<(str, str)>) {
+    let out = ""
+    for i in 0..list.len() {
+        if i > 0 { out.push(" ") }
+        out.push(list[i].0)
+        out.push("=\"")
+        out.push(list[i].1.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;"))
+        out.push("\"")
+    }
+    set_data(mut rt, n, out)
+}
+
+pub fn ProcessingInstruction_has_attributes(d: dom.Document, this: base.NodeId) -> bool { !pi_attrs(d, this).is_empty() }
+pub fn ProcessingInstruction_get_attribute_names(d: dom.Document, this: base.NodeId) -> Vec<str> {
+    let list = pi_attrs(d, this)
+    let out: Vec<str> = []
+    for i in 0..list.len() { out.push(list[i].0.clone()) }
+    out
+}
+pub fn ProcessingInstruction_get_attribute(d: dom.Document, this: base.NodeId, name: str) -> Option<str> {
+    let list = pi_attrs(d, this)
+    for i in 0..list.len() { if list[i].0 == name { return .Some(list[i].1.clone()) } }
+    .None
+}
+pub fn ProcessingInstruction_has_attribute(d: dom.Document, this: base.NodeId, name: str) -> bool { ProcessingInstruction_get_attribute(d, this, name).is_some() }
+pub fn ProcessingInstruction_set_attribute(mut rt: js.Runtime, this: base.NodeId, name: str, value: str) fails { js.Throw } {
+    if !valid_xml_name(name) { fail dom_error(mut rt, "InvalidCharacterError", "'$name' is not a valid attribute name") }
+    let i: u64 = 0
+    while i < value.len() {
+        let c = std.text.decode_char(value, i)
+        if (c.c < 32 && c.c != 9 && c.c != 10 && c.c != 13) || c.c == 0xFFFE || c.c == 0xFFFF { fail dom_error(mut rt, "InvalidCharacterError", "The value has a character XML can't hold") }
+        i += c.len
+    }
+    let list = pi_attrs(rt.host.doc, this)
+    let found = false
+    for i in 0..list.len() {
+        if list[i].0 != name { continue }
+        list[i] = (base.own(name), base.own(value))
+        found = true
+    }
+    if !found { list.push((base.own(name), base.own(value))) }
+    write_pi(mut rt, this, list)
+}
+pub fn ProcessingInstruction_remove_attribute(mut rt: js.Runtime, this: base.NodeId, name: str) {
+    let list = pi_attrs(rt.host.doc, this)
+    let before = list.len()
+    list.retain { p => p.0 != name }
+    if list.len() != before { write_pi(mut rt, this, list) }
+}
+pub fn ProcessingInstruction_toggle_attribute(mut rt: js.Runtime, this: base.NodeId, name: str, force: Option<bool>) -> bool fails { js.Throw } {
+    if !valid_xml_name(name) { fail dom_error(mut rt, "InvalidCharacterError", "'$name' is not a valid attribute name") }
+    let has = ProcessingInstruction_has_attribute(rt.host.doc, this, name)
+    let want = force ?? !has
+    if want && !has { ProcessingInstruction_set_attribute(mut rt, this, name, "")? }
+    if !want && has { ProcessingInstruction_remove_attribute(mut rt, this, name) }
+    want
+}

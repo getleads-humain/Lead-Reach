@@ -1,0 +1,73 @@
+/// AVIS first sample in decode order. A file may carry a poster in meta
+/// whose alpha, dimensions or pixels differ from the presentation track.
+namespace avif
+
+priv fn child(mut f:File,b:[u8],move boxes:Span,kind:u64) -> Span fails { Bad } {
+    while boxes.pos<boxes.end {
+        charge(mut f,1)?
+        let box = next_box(mut boxes,b)?
+        if box.kind==kind { return box.body }
+    }
+    Span {}
+}
+priv fn track(mut f:File,b:[u8],trak:Span) fails { Bad } {
+    let media = child(mut f,b,trak,0x6d646961)?
+    let minf = child(mut f,b,media,0x6d696e66)?
+    let table = child(mut f,b,minf,0x7374626c)?
+    let desc = child(mut f,b,table,0x73747364)?
+    if desc.end==0 { return }
+    let _ = read(mut desc,b,4)?
+    if read(mut desc,b,4)?==0 { return }
+    let entry = next_box(mut desc,b)?
+    if entry.kind!=0x61763031 { return }
+    let visual = entry.body
+    if visual.end-visual.pos<78 { fail .Invalid }
+    visual.pos += 24
+    let width = read(mut visual,b,2)?
+    let height = read(mut visual,b,2)?
+    visual.pos += 50
+    let tk = child(mut f,b,trak,0x746b6864)?
+    let version = read(mut tk,b,4)?>>24
+    let _ = read(mut tk,b,8)?
+    if version==1 { let _ = read(mut tk,b,8)? }
+    let id = read(mut tk,b,4)?
+    let refs = child(mut f,b,trak,0x74726566)?
+    let aux = child(mut f,b,refs,0x6175786c)?
+    let prem = child(mut f,b,refs,0x7072656d)?
+    let offset = child(mut f,b,table,0x7374636f)?
+    let size:u64 = 4
+    if offset.end==0 { offset = child(mut f,b,table,0x636f3634)?; size = 8 }
+    let _ = read(mut offset,b,4)?
+    if read(mut offset,b,4)?==0 { fail .Invalid }
+    let pos = read(mut offset,b,size)?
+    let lengths = child(mut f,b,table,0x7374737a)?
+    let _ = read(mut lengths,b,4)?
+    let len = read(mut lengths,b,4)?
+    if read(mut lengths,b,4)?==0 { fail .Invalid }
+    if len==0 { len = read(mut lengths,b,4)? }
+    if pos>b.len() || len==0 || len>b.len()-pos || f.ids.contains(id) { fail .Invalid }
+    let k = item(mut f,id)?
+    let it = Item { w:width,h:height,kind:entry.kind }
+    if aux.end!=0 { it.aux.push(read(mut aux,b,4)?) }
+    if prem.end!=0 { it.prem = read(mut prem,b,4)? }
+    if it.aux.is_empty() && f.primary==0 { f.primary = id }
+    while visual.pos<visual.end {
+        charge(mut f,1)?
+        let prop = next_box(mut visual,b)?
+        if prop.kind==0x61757869 { prop.kind = 0x61757843 }
+        if prop.kind==0x61763143 && prop.body.end-prop.body.pos>4 {
+            it.parts.push(Span { pos:prop.body.pos+4,end:prop.body.end })
+        }
+        it.props.push(f.props.len())
+        f.props.push(prop)
+    }
+    it.parts.push(Span { pos,end:pos+len })
+    f.items[k] = move it
+}
+priv fn movie(mut f:File,b:[u8],move boxes:Span) fails { Bad } {
+    while boxes.pos<boxes.end {
+        charge(mut f,1)?
+        let x = next_box(mut boxes,b)?
+        if x.kind==0x7472616b { track(mut f,b,x.body)? }
+    }
+}

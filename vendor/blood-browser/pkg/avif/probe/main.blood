@@ -1,0 +1,38 @@
+namespace avif.probe
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len()==0 { return 2 }
+    let b = std.sys.Fs.read(args[0])?
+    if args.len()>1 && args[1].starts_with("fuzz") { return fuzz(b,args) }
+    let start = std.sys.Clock.now()
+    if args.len()>1 && args[1]=="paint" {
+        let pic = paint.probe(move b)
+        if pic is .Pixels(bitmap) {
+            std.sys.Stdio.eprintln("${bitmap.w} ${bitmap.h} ${std.sys.Clock.now()-start}")
+            let pixels = bitmap.px.clone()
+            paint.unpremultiply(mut pixels)
+            std.sys.Stdio.write_out(pixels)?
+            return 0
+        }
+        let .Encoded(e) = pic else { return 3 }
+        let .Some(bitmap) = e.decode(e.w.to_f32(),e.h.to_f32()) else { return 4 }
+        std.sys.Stdio.eprintln("${bitmap.w} ${bitmap.h} ${std.sys.Clock.now()-start}")
+        let pixels = move bitmap.px
+        paint.unpremultiply(mut pixels)
+        std.sys.Stdio.write_out(pixels)?
+        return 0
+    }
+    if args.len()>1 && args[1]=="rgba" {
+        let .Some(img) = avif.decode(b) else { return 3 }
+        std.sys.Stdio.eprintln("${img.w} ${img.h} ${std.sys.Clock.now()-start}")
+        std.sys.Stdio.write_out(img.pixels)?
+        return 0
+    }
+    let result = if args.len()>1 { avif.keyframe(move b) } else { avif.planar(b) }
+    let .Some(px) = move result else { return 3 }
+    let elapsed = std.sys.Clock.now()-start
+    std.sys.Stdio.eprintln("$elapsed")
+    std.sys.Stdio.write_out(px)?
+    0
+}

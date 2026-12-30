@@ -1,0 +1,20 @@
+namespace web
+
+test "page error reporters can clear and replace stack traces without triggering another error" {
+    let p = input_page("<p>test")?
+    defer p.close()
+    assert p.evaluate("""
+        var record={frames:[]}, e=new Error('made'), caught;
+        try { null.x } catch (x) { caught=x }
+        [e,caught].every(err=>{
+            let desc=Object.getOwnPropertyDescriptor(err,'stack');
+            if (!desc || typeof desc.get!=='function' || desc.enumerable || !desc.configurable) return false;
+            if (typeof err.stack!=='string') return false;
+            err.stack=undefined;
+            if (err.stack!==undefined) return false;
+            err.stack=record;
+            return err.stack===record && delete err.stack && err.stack===undefined;
+        }) && !Object.hasOwn(Error.prototype,'stack')
+        """)? == "true"
+    assert p.evaluate("var wrapped=Object.create(Error.prototype);wrapped.stack=record;wrapped.stack===record")? == "true"
+}

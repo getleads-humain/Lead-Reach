@@ -1,0 +1,52 @@
+namespace web
+
+priv const ADD: str = """
+    var L=[]; const add=(tag,sums)=>{const e=document.createElement(tag); e.integrity=sums; e.onload=e.onerror=v=>L.push(v.type);
+      if(tag==='link'){e.rel='stylesheet';e.href='/f'}else e.src='/f'; document.head.append(e)}; 1
+    """
+
+/// Runs `code`, which asks for a file, and answers with `body`.
+priv fn answered(mut p: Page, code: str, kind: str, body: str, opaque: bool) fails { ScriptError } {
+    let _ = p.evaluate("$code; 1")?
+    let id = net.ReqId { raw: p.host.io.next_id }
+    p.host.on_event(.Head { id, head: net.Head { url: "https://events.test/f", status: 200, status_text: "OK", protocol: "h2", redirected: false, opaque,
+        headers: [net.Header { name: "content-type", value: base.own(kind) }] } })
+    p.host.on_event(.Done { id, bytes: std.bytes.of_str(body) })
+    let _ = try p.wait(.Load, 1000)
+}
+
+const RAN: str = "sha256-AzibxI4CJAQIHjfdRHpKIEAikW42td7yfTEQ3fE9I3c="
+
+test "a file that isn't what its integrity names is not used, and its element hears error" {
+    let p = input_page("<p>x</p>")?
+    defer p.close()
+    let _ = p.evaluate(ADD)?
+    answered(mut p, "add('script','$RAN')", "text/javascript", "L.push(\"ran\")", false)?
+    answered(mut p, "add('script','$RAN')", "text/javascript", "L.push(\"bad\")", false)?
+    // The strongest of several counts, an unknown one doesn't.
+    answered(mut p, "add('script','$RAN sha384-abc')", "text/javascript", "L.push(\"ran\")", false)?
+    answered(mut p, "add('script','md5-x')", "text/javascript", "L.push(\"any\")", false)?
+    // Of another origin and not asked for with CORS.
+    answered(mut p, "add('script','$RAN')", "text/javascript", "L.push(\"ran\")", true)?
+    assert worker_wait(mut p, "L.join()==='ran,load,error,error,any,load,error'")
+    answered(mut p, "L=[];add('link','sha256-p0bF+un5yUb9MBO6xRb8kPHlY2BdpHVtLiFkDrZPF64=')", "text/css", "p{color:red}", false)?
+    answered(mut p, "add('link','sha256-p0bF+un5yUb9MBO6xRb8kPHlY2BdpHVtLiFkDrZPF64=')", "text/css", "p{color:blue}", false)?
+    assert worker_wait(mut p, "L.join()+getComputedStyle(document.querySelector('p')).color==='load,errorrgb(255, 0, 0)'")
+}
+
+test "a policy that names a file's hashes allows the script that promises them" {
+    let p = input_page("<p>x</p>")?
+    defer p.close()
+    let _ = p.set_content("<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'unsafe-eval' '$RAN'\"></head><body></body>", "https://events.test/")
+    let _ = try p.wait(.Load, 1000)
+    let _ = p.evaluate(ADD)?
+    answered(mut p, "add('script','$RAN')", "text/javascript", "L.push(\"ran\")", false)?
+    // What the policy allows and is something else.
+    answered(mut p, "add('script','$RAN')", "text/javascript", "L.push(\"bad\")", false)?
+    let before = p.host.io.next_id
+    // One hash that the policy doesn't know, and none at all.
+    let _ = p.evaluate("add('script','$RAN sha384-abc');add('script','');1")?
+    assert p.host.io.next_id == before
+    let _ = try p.wait(.Load, 1000)
+    assert worker_wait(mut p, "L.join()==='ran,load,error,error,error'")
+}

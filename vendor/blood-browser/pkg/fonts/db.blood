@@ -1,0 +1,474 @@
+/// The set of fonts a page can use.
+///
+/// Files are indexed first (names, weight, coverage) and parsed on first use. The database never
+/// reads a file: when a face it chose has no bytes yet, the file's path turns up in `missing()`.
+/// The caller hands the bytes over with `add_file` and lays out again. Until then the face
+/// measures with its own vertical metrics and half-em advances.
+namespace fonts
+
+priv struct FontFile {
+    path: str
+    size: u64 = 0
+    mtime: i64 = 0
+    data: Vec<u8> = []
+    wanted: bool = false
+    web: bool = false
+    /// Nothing usable in it.
+    bad: bool = false
+    /// FontDb.version when bytes arrived that weren't there from the start.
+    stamp: u64 = 0
+}
+
+priv struct Entry { info: FaceInfo, file: u32, base: u64 }
+
+/// A face in use: an entry with variation settings and synthetic styles decided.
+priv struct Face {
+    entry: u32
+    file: u32
+    base: u64
+    synth_bold: bool
+    synth_italic: bool
+    /// `font-variation-settings`-like coordinates, in the axes' own units.
+    coords: Vec<f32>
+    parsed: bool
+    font: Font
+    plans: Vec<Plan>
+    /// Local aliases can apply different metrics to the same installed face.
+    rule: Option<u32> = .None
+    /// Scales of an `@font-face` rule.
+    size_adjust: f32 = 1.0
+    ascent_override: f32 = -1.0
+    descent_override: f32 = -1.0
+    gap_override: f32 = -1.0
+}
+
+pub struct FontDb {
+    priv files: Vec<FontFile>
+    priv entries: Vec<Entry>
+    priv faces: Vec<Face>
+    /// Folded family name to entries.
+    priv by_family: Map<str, Vec<u32>>
+    /// Folded full and PostScript names, for `src: local()`.
+    priv by_full: Map<str, u32>
+    priv by_path: Map<str, u32>
+    priv web: Vec<WebRule>
+    priv scope: u32 = 0
+    priv fixed_family: str = ""
+    priv stacks: Vec<Stack>
+    priv last_stack: u32
+    /// Synthesized on demand, never serialized.
+    priv last_resort: Option<u32> = .None
+    priv words: Vec<CachedRun> = []
+    priv miss: Vec<Miss>
+    priv buf: Buf
+    /// Goes up when the fonts change, so callers can drop what they cached.
+    pub version: u64
+    /// What each of the last steps of `version` changed.
+    priv log: Vec<Step> = []
+}
+
+/// A step of `FontDb.version`: an `@font-face` family in one document, the bytes of one file, or anything (neither).
+priv struct Step { version: u64, scope: u32 = 0, family: str = "", file: Option<u32> = .None }
+
+/// The fallback found earlier for a character no named family has.
+@derive(Copy)
+priv struct Miss { stack: u32, ch: u32, face: u32 }
+
+pub fn FontDb.new() -> FontDb {
+    FontDb {
+        files: [], entries: [], faces: [], by_family: Map.new(), by_full: Map.new(), by_path: Map.new()
+        web: [], stacks: [], last_stack: 0, miss: [], buf: new_buf(), version: 0
+    }
+}
+
+/// A system font file. Also how the bytes of a file named by `missing()` come in: a path that's
+/// already indexed only gets its bytes.
+pub fn FontDb.add_file(mut db: FontDb, path: str, move bytes: Vec<u8>) {
+    if (db.by_path.lookup_str(path)) is .Some(ix) {
+        let f = ix.to_u64()
+        db.files[f].data = move bytes
+        db.files[f].wanted = false
+        db.words.clear()
+        db.version += 1
+        db.files[f].stamp = db.version
+        log_step(mut db, Step { version: db.version, file: .Some(ix) })
+        if db.files[f].data.is_empty() { db.files[f].bad = true }
+        for i in 0..db.faces.len() { if db.faces[i].file == ix { db.faces[i].parsed = false } }
+        return
+    }
+    let ix = db.index_bytes(path, bytes)
+    db.files[ix.to_u64()].data = move bytes
+}
+
+/// Learn what a file holds without keeping its bytes. For a sample of both
+/// ends, head is the number of bytes before the gap. Retry with the full
+/// file if has_file is false.
+pub fn FontDb.index_file(mut db: FontDb, path: str, size: u64, mtime: i64, bytes: [u8], head: u64 = 0) {
+    if db.by_path.contains_str(path) { return }
+    if head > bytes.len() { return }
+    let gap = if head > 0 && bytes.len() < size {
+        IndexGap { head, skipped: size - bytes.len() }
+    } else { IndexGap {} }
+    if bytes.len() < size && !index_prefix(bytes, gap) { return }
+    let ix = db.index_bytes(path, bytes, gap).to_u64()
+    db.files[ix].size = size
+    db.files[ix].mtime = mtime
+}
+
+priv fn FontDb.index_bytes(mut db: FontDb, path: str, bytes: [u8], gap: IndexGap = IndexGap {}) -> u32 {
+    let file = db.files.len().to_u32()
+    db.files.push(FontFile { path: base.own(path), size: bytes.len() })
+    db.by_path.insert(base.own(path), file)
+    let any = false
+    let offsets = font_offsets(bytes)
+    if offsets.is_empty() && fold_name(path).ends_with(".dfont") { offsets = dfont_offsets(bytes) }
+    for at in offsets {
+        let info = read_info(bytes, at, gap)
+        if move info is .Some(i) {
+            db_add_entry(mut db, move i, file, at)
+            any = true
+        }
+    }
+    db.files[file.to_u64()].bad = !any
+    db_changed(mut db)
+    file
+}
+
+priv fn db_add_entry(mut db: FontDb, move i: FaceInfo, file: u32, at: u64) {
+    let e = db.entries.len().to_u32()
+    for name in i.families { db.by_family.push_entry(fold_name(name), e) }
+    let full = fold_name(i.full_name)
+    if !full.is_empty() && !db.by_full.contains_str(full) { db.by_full.insert(move full, e) }
+    let ps = fold_name(i.postscript)
+    if !ps.is_empty() && !db.by_full.contains_str(ps) { db.by_full.insert(move ps, e) }
+    db.entries.push(Entry { info: move i, file, base: at })
+}
+
+priv fn db_changed(mut db: FontDb) {
+    db.stacks.clear()
+    db.miss.clear()
+    db.words.clear()
+    db.last_stack = 0
+    db.version += 1
+    log_step(mut db, Step { version: db.version })
+}
+
+/// A rule was declared, got its font or failed: only text that names its family in its document can tell.
+priv fn web_changed(mut db: FontDb, rule: u64) {
+    db_changed(mut db)
+    let last = db.log.len() - 1
+    db.log[last].scope = db.web[rule].scope
+    db.log[last].family = db.web[rule].folded.clone()
+}
+
+priv fn log_step(mut db: FontDb, move s: Step) {
+    if db.log.len() == 256 { db.log.clear() }
+    db.log.push(move s)
+}
+
+/// Would this query still get the same faces, in the current document, as at an earlier `version`? The answer may
+/// be no without need. Faces themselves can have got their bytes since: see `kept_since`.
+pub fn FontDb.settled(mut db: FontDb, q: Query, version: u64) -> bool {
+    if version == db.version { return true }
+    let steps = db.version.wrapping_sub(version)
+    if steps > db.log.len() { return false }
+    let names: Vec<str> = []
+    for f in q.families { names.push(fold_name(f)) }
+    let files: Vec<u32> = []
+    for i in db.log.len() - steps..db.log.len() {
+        let s = db.log[i]
+        // Someone else moved the version.
+        if s.version != version + (i - (db.log.len() - steps)) + 1 { return false }
+        if s.file is .Some(f) { files.push(f); continue }
+        if s.family.is_empty() { return false }
+        if s.scope != db.scope { continue }
+        // The standard font, and what languages put in for generic families.
+        if s.family == "serif" || s.family.starts_with("noto") || names.contains(s.family) { return false }
+    }
+    if files.is_empty() { return true }
+    for f in db.stack(q) { if files.contains(db.faces[f.ix.to_u64()].file) { return false } }
+    true
+}
+
+/// Whether text shaped with this face at an earlier `version` still has the same glyphs. Other fonts may have come
+/// or gone; whether text still selects this face is another question.
+pub fn FontDb.kept_since(db: FontDb, f: FaceId, version: u64) -> bool {
+    if f.ix.to_u64() >= db.faces.len() { return false }
+    db.files[db.faces[f.ix.to_u64()].file.to_u64()].stamp <= version
+}
+
+/// A provisional layout must leave font requests intact for the normal
+/// layout and loading loop. The index version alone cannot say whether
+/// shaping just selected a face whose bytes have not arrived.
+pub fn FontDb.has_pending_fonts(db: FontDb) -> bool {
+    for f in db.files { if f.wanted && !f.web { return true } }
+    for r in db.web {
+        if r.scope == db.scope && r.wanted && r.entry.is_none() && !r.failed { return true }
+    }
+    false
+}
+
+/// Paths of files whose bytes a chosen face needs. Asking clears the list.
+pub fn FontDb.missing(mut db: FontDb) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in mut db.files {
+        if f.wanted && !f.web {
+            f.wanted = false
+            out.push(base.own(f.path))
+        }
+    }
+    out
+}
+
+/// Make sure the face is parsed. False when its bytes aren't here (they're then wanted) or are bad.
+priv fn db_ready(mut db: FontDb, f: FaceId) -> bool {
+    let i = f.ix.to_u64()
+    if i >= db.faces.len() { return false }
+    if db.faces[i].parsed { return db.faces[i].font.ok }
+    let file = db.faces[i].file.to_u64()
+    if db.files[file].data.is_empty() {
+        if !db.files[file].bad { db.files[file].wanted = true }
+        return false
+    }
+    let font = open_font(db.files[file].data, db.faces[i].base)
+    let e = db.faces[i].entry
+    normalize_axes(db.files[file].data, db.entries[e].info.axes, db.faces[i].coords, mut font)
+    db.faces[i].font = move font
+    db.faces[i].parsed = true
+    db.faces[i].plans.clear()
+    db.faces[i].font.ok
+}
+
+/// The face for these settings, made once.
+priv fn db_face(mut db: FontDb, entry: u32, bold: bool, italic: bool, coords: Vec<f32>) -> FaceId {
+    db_instance(mut db, entry, bold, italic, coords, .None)
+}
+
+priv fn db_instance(mut db: FontDb, entry: u32, bold: bool, italic: bool, coords: Vec<f32>, rule: Option<u32>) -> FaceId {
+    for i in 0..db.faces.len() {
+        let f = db.faces[i]
+        if f.entry == entry && f.rule == rule && f.synth_bold == bold && f.synth_italic == italic && same_coords(f.coords, coords) {
+            return FaceId { ix: i.to_u32() }
+        }
+    }
+    let e = db.entries[entry.to_u64()]
+    let file = e.file
+    let at = e.base
+    db.faces.push(Face {
+        entry, file, rule, base: at, synth_bold: bold, synth_italic: italic, coords: coords.clone()
+        parsed: false, font: no_font(), plans: []
+    })
+    let i = db.faces.len() - 1
+    if rule is .Some(r) {
+        let w = db.web[r].rule
+        db.faces[i].size_adjust = w.size_adjust
+        db.faces[i].ascent_override = w.ascent_override
+        db.faces[i].descent_override = w.descent_override
+        db.faces[i].gap_override = w.gap_override
+    }
+    FaceId { ix: i.to_u32() }
+}
+
+priv fn no_font() -> Font { Font {} }
+
+priv fn same_coords(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// How many faces are in use. Ids count up from 0.
+pub fn FontDb.face_count(db: FontDb) -> u64 { db.faces.len() }
+
+/// What is known about the font behind a face.
+pub fn FontDb.info(db: FontDb, f: FaceId) -> view FaceInfo {
+    db.entries[db.faces[f.ix.to_u64()].entry.to_u64()].info
+}
+
+/// Path of the file a face came from; for a web font, the name of its rule.
+pub fn FontDb.path_of(db: FontDb, f: FaceId) -> str {
+    base.own(db.files[db.faces[f.ix.to_u64()].file.to_u64()].path)
+}
+
+/// Must the outlines of this face be thickened or slanted, because the family has no such face?
+pub fn FontDb.synth(db: FontDb, f: FaceId) -> (bool, bool) {
+    let i = db.faces[f.ix.to_u64()]
+    (i.synth_bold, i.synth_italic)
+}
+
+/// Vertical metrics, rounded the way Chrome rounds them on Linux with subpixel positioning:
+/// ascent and descent round independently. Moving a pixel from ascent to
+/// descent preserves line height but moves every glyph off its baseline.
+pub fn FontDb.metrics(mut db: FontDb, f: FaceId, size: f32) -> Metrics {
+    let i = f.ix.to_u64()
+    if i >= db.faces.len() {
+        return Metrics {
+            ascent: std.f32.round(size * 0.8), descent: std.f32.round(size * 0.2), line_gap: 0.0, x_height: size * 0.5
+            cap_height: size * 0.7, zero_advance: size * 0.5, underline_offset: size * 0.1
+            underline_thickness: size / 20.0, strike_offset: size * 0.25
+        }
+    }
+    let ok = db_ready(mut db, f)
+    let face = db.faces[i]
+    let info = db.entries[face.entry.to_u64()].info
+    let um = if ok { face.font.um } else { info.um }
+    let size = size * face.size_adjust
+    let k = size / info.upem.to_f32()
+    let a = if face.ascent_override >= 0.0 { face.ascent_override * size } else { um.ascent.to_f32() * k }
+    let d = if face.descent_override >= 0.0 { face.descent_override * size } else { 0.0 - um.descent.to_f32() * k }
+    let gap = if face.gap_override >= 0.0 { face.gap_override * size } else { um.line_gap.to_f32() * k }
+    let asc = std.f32.round(a)
+    let desc = std.f32.round(d)
+    if a < 3.0 || a + d < 2.0 {
+        // Rounding would put every baseline of a tiny font in the same place.
+        asc = a
+        desc = d
+    }
+    let zero: f32 = size * 0.5
+    let xh = um.x_height.to_f32() * k
+    let ch = um.cap_height.to_f32() * k
+    if ok {
+        let data = db.files[face.file.to_u64()].data.view_of()
+        let g = glyph_for(data, face.font, '0')
+        if g != 0 { zero = scale_advance(units_advance(data, face.font, g), advance_scale(size, face.font.upem)) }
+        if xh <= 0.0 { xh = glyph_top(data, face.font, 'x') * k }
+        if ch <= 0.0 { ch = glyph_top(data, face.font, 'H') * k }
+    }
+    if xh <= 0.0 { xh = a * 0.56 }
+    if ch <= 0.0 { ch = a }
+    Metrics {
+        ascent: asc, descent: desc, line_gap: gap, x_height: xh, cap_height: ch, zero_advance: zero
+        underline_offset: 0.0 - um.underline_pos.to_f32() * k
+        underline_thickness: um.underline_size.to_f32() * k
+        strike_offset: um.strike_pos.to_f32() * k
+    }
+}
+
+/// Highest point of a character's outline, in font units.
+priv fn glyph_top(d: [u8], f: Font, c: u32) -> f32 {
+    let g = glyph_for(d, f, c)
+    if g == 0 { return 0.0 }
+    let p = raster.Path.new()
+    font_outline(d, f, g, 1.0, mut p)
+    let top: f32 = 0.0
+    for q in p.pts { if q.y > top { top = q.y } }
+    top
+}
+
+/// Advance in font units, variations included.
+priv fn units_advance(d: [u8], f: Font, g: u32) -> f32 {
+    let base_width = raw_advance(d, f, g).to_f32()
+    if !f.varied { return base_width }
+    let h = f.tabs.hvar
+    if has(h) {
+        let map = off32(d, h.at + 8)
+        let (outer, inner) = delta_index(d, if map == 0 { 0 } else { h.at + map }, g)
+        let store = h.at + off32(d, h.at + 4)
+        let d_adv = if !f.hvar_scalars.is_empty() { item_delta_cached(d, store, f.hvar_scalars, outer, inner) }
+            else { item_delta(d, f, store, outer, inner) }
+        // Every font library rounds this to whole units; keeping the fraction moves text by a pixel a line.
+        return base_width + (d_adv + 0.5).floor()
+    }
+    if has(f.tabs.gvar) {
+        let deltas = glyph_deltas(d, f, g, variation_count(d, glyf_at(d, f, g)), Contours {})
+        return base_width + (deltas.width + 0.5).floor()
+    }
+    base_width
+}
+
+/// Append a glyph's outline scaled by `k`.
+priv fn font_outline(d: [u8], f: Font, g: u32, k: f32, mut out: raster.Path) {
+    if has(f.tabs.glyf) {
+        let c = Contours {}
+        let budget = MAX_PARTS
+        glyf_points(d, f, g, 0, mut budget, mut c)
+        contours_to_path(c, k, mut out)
+    } else { cff_outline(d, f, g, k, 0.0, mut out) }
+}
+
+/// The horizontal advance of a glyph at one size, whatever the shaper made of it.
+pub fn FontDb.advance(mut db: FontDb, f: FaceId, glyph: u32, size: f32) -> f32 {
+    if !db_ready(mut db, f) { return size * 0.5 }
+    let face = db.faces[f.ix.to_u64()]
+    units_advance(db.files[face.file.to_u64()].data, face.font, glyph) * size * face.size_adjust / face.font.upem.to_f32()
+}
+
+/// The glyph's outline with 1.0 for one em and `y` up: scale by the font size to draw it.
+/// Paint applies synthetic styles using the flags on the run.
+pub fn FontDb.outline(mut db: FontDb, f: FaceId, glyph: u32) -> raster.Path {
+    let p = raster.Path.new()
+    if !db_ready(mut db, f) { return p }
+    let face = db.faces[f.ix.to_u64()]
+    let k = face.size_adjust / face.font.upem.to_f32()
+    font_outline(db.files[face.file.to_u64()].data, face.font, glyph, k, mut p)
+    p
+}
+
+/// The same fitted to whole pixels at `size` by a CFF font's own hints. `.None` for other fonts.
+pub fn FontDb.fitted_outline(mut db: FontDb, f: FaceId, glyph: u32, size: f32) -> Option<raster.Path> {
+    if !db_ready(mut db, f) { return .None }
+    let face = db.faces[f.ix.to_u64()]
+    if !has(face.font.tabs.cff) || has(face.font.tabs.glyf) { return .None }
+    let p = raster.Path.new()
+    let k = face.size_adjust / face.font.upem.to_f32()
+    cff_outline(db.files[face.file.to_u64()].data, face.font, glyph, k, size * face.size_adjust, mut p)
+    if face.size_adjust != 1.0 { for q in mut p.pts { q.x *= face.size_adjust; q.y *= face.size_adjust } }
+    .Some(p)
+}
+
+/// The glyph a face has for a character, 0 for none.
+pub fn FontDb.glyph(mut db: FontDb, f: FaceId, c: u32) -> u32 {
+    if !db_ready(mut db, f) { return 0 }
+    let face = db.faces[f.ix.to_u64()]
+    glyph_for(db.files[face.file.to_u64()].data, face.font, c)
+}
+
+/// Does the face have a glyph for `c`? Answers from the index when the bytes aren't here.
+pub fn FontDb.has_glyph(db: FontDb, f: FaceId, c: u32) -> bool {
+    let i = f.ix.to_u64()
+    if i >= db.faces.len() { return false }
+    let face = db.faces[i]
+    if face.parsed && face.font.ok {
+        return glyph_for(db.files[face.file.to_u64()].data, face.font, c) != 0
+    }
+    db.entries[face.entry.to_u64()].info.covers(c)
+}
+
+/// Width of a row of input columns, reserving room for one wide character.
+/// The average advance and the font-wide bounding box are both in design
+/// units. Neither the width of "M" nor a fixed fraction of an em works
+/// across scripts. A CJK average dominated by ideographs isn't an ASCII
+/// column width; in that case use the digit advance.
+pub fn FontDb.field_width(mut db: FontDb, f: FaceId, size: f32, digit: f32, columns: f32) -> Option<f32> {
+    let (avg,widest) = db.field_metrics(f,size)?
+    if avg <= 0.0 || widest < avg || widest > size * 12.0 { return .None }
+    if db.info(f).covers(0x4E00) && digit > 0.0 && avg > digit * 1.4 { return .Some((digit * columns).ceil()) }
+    .Some(field_span(avg,widest,columns))
+}
+
+priv fn field_span(average: f32, widest: f32, columns: f32) -> f32 {
+    let advance = std.num.max(average,average.round())
+    ((columns-1.0)*advance + widest.round()).ceil()
+}
+
+/// Strip all page state before returning an installed index to a worker.
+/// Never carry rules, downloaded data, shaped text, faces, fallback choices or
+/// scratch across requests. Keep at most 8 MiB of local files in addition to
+/// the index; larger fonts are re-read when needed.
+pub fn FontDb.into_installed(move db: FontDb) -> Option<FontDb> {
+    if !db.web.is_empty() || db.last_resort.is_some() { return .None }
+    let left: u64 = 8 * 1024 * 1024
+    for f in mut db.files {
+        if f.web || f.wanted || f.bad { return .None }
+        if f.data.len() > left { f.data = [] }
+        left -= f.data.len()
+    }
+    let clean = FontDb.new()
+    clean.files = move db.files
+    clean.entries = move db.entries
+    clean.by_family = move db.by_family
+    clean.by_full = move db.by_full
+    clean.by_path = move db.by_path
+    clean.version = 1
+    .Some(move clean)
+}

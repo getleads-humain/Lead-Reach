@@ -1,0 +1,132 @@
+namespace web
+
+test "input: selectstart, select, search and pointerrawupdate come where Chrome has them" {
+    let p = input_page("<input id=x type=search value='one'>")?
+    defer p.close()
+    let _ = p.evaluate("var L=[];for(const k of ['pointerrawupdate','pointermove','mousedown','selectstart','select','search'])x.addEventListener(k,e=>L.push(e.type))")?
+    p.click_at(60.0, 30.0)?
+    assert p.evaluate("L.splice(0).slice(0,4).join()")? == "\"pointerrawupdate,pointermove,mousedown,selectstart\""
+    p.press_on("#x", "Enter")?
+    assert p.evaluate("L.includes('search')")? == "true"
+}
+
+test "input: a slider captures the pointer while it's held" {
+    let p = input_page("<input id=x type=range>")?
+    defer p.close()
+    let _ = p.evaluate("var L=[];for(const k of ['pointerdown','gotpointercapture','pointerup','lostpointercapture'])x.addEventListener(k,e=>L.push(e.type))")?
+    p.click_at(60.0, 30.0)?
+    assert p.evaluate("L.join()")? == "\"pointerdown,gotpointercapture,pointerup,lostpointercapture\""
+}
+
+test "input: a body's onselectionchange belongs to the document" {
+    let p = input_page("<body onselectionchange='document.title=event.target.nodeName'><b id=b>text</b>")?
+    defer p.close()
+    let _ = p.evaluate("getSelection().selectAllChildren(b)")?
+    p.wait_for_function("document.title==='#document'", 1500)?
+}
+
+test "input: cancelled selectstart suppresses default press but explicit capture remains" {
+    let p = input_page("<input id=x value=word>")?
+    defer p.close()
+    let _ = p.evaluate("x.setSelectionRange(1,3); x.addEventListener('selectstart',e=>e.preventDefault()); x.onpointerdown=e=>x.setPointerCapture(e.pointerId);var L=[]; for(const k of ['gotpointercapture','lostpointercapture']) x.addEventListener(k,e=>L.push(e.type))")?
+    p.click_at(60.0, 30.0)?
+    assert p.evaluate("[x.selectionStart,x.selectionEnd,L.join()].join()")? == "\"1,3,gotpointercapture,lostpointercapture\""
+}
+
+test "input: cancelled slider press does not request implicit capture" {
+    let p = input_page("<input id=x type=range>")?
+    defer p.close()
+    let _ = p.evaluate("var L=[]; for(const k of ['gotpointercapture','lostpointercapture']) x.addEventListener(k,e=>L.push(e.type)); x.onpointerdown=e=>e.preventDefault()")?
+    p.click_at(60.0, 30.0)?
+    let _ = p.evaluate("x.onpointerdown=null;x.onmousedown=e=>e.preventDefault()")?
+    p.click_at(60.0, 30.0)?
+    assert p.evaluate("L.length")? == "0"
+}
+
+test "input: raw updates are noncancelable and carry movement" {
+    let p = input_page("<div id=x style='width:100px;height:40px'></div>")?
+    defer p.close()
+    let _ = p.evaluate("var raw; x.addEventListener('pointerrawupdate',e=>{e.preventDefault();raw=[e.cancelable,e.defaultPrevented,e.movementX,e.movementY].join(':')})")?
+    p.hover_at(20.0, 20.0)?
+    p.hover_at(30.0, 25.0)?
+    assert p.evaluate("raw")? == "\"false:false:10:5\""
+}
+
+test "input: double click select follows final textarea selection" {
+    let p = input_page("<textarea id=x>one two</textarea>")?
+    defer p.close()
+    let _ = p.evaluate("var seen=[];x.onselect=()=>seen.push([x.selectionStart,x.selectionEnd].join(':'))")?
+    p.double_click("#x")?
+    assert p.evaluate("seen.length===1 && seen[0]===[x.selectionStart,x.selectionEnd].join(':') && x.selectionStart<x.selectionEnd")? == "true"
+}
+
+test "input: document listeners cancel selection on ordinary text" {
+    let p = input_page("<p id=x>select this word</p>")?
+    defer p.close()
+    let _ = p.evaluate("var events=[];document.addEventListener('selectstart',e=>{events.push(e.target.id);e.preventDefault()})")?
+    let n = p.find("#x")?
+    let .Some(heap) = p.open_heap(0) else { assert false; return }
+    let packet = Pointer { at:base.Point { x:30.0,y:20.0 },count:2 }
+    user_down(mut p.runtimes[heap.ix],n,Pointer { buttons:1,..packet })
+    user_up(mut p.runtimes[heap.ix],n,packet)
+    p.close_heap(heap)
+    assert p.evaluate("events.join()==='x' && getSelection().toString()===''")? == "true"
+}
+
+test "input: insecure document receives pointermove without raw updates" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<div style='width:100px;height:100px'></div>", "http://events.test/")
+    let _ = p.evaluate("var events=[]; for(const k of ['pointerrawupdate','pointermove'])document.addEventListener(k,e=>events.push(e.type))")?
+    p.hover_at(20.0,20.0)?
+    assert p.evaluate("events.join()")? == "\"pointermove\""
+}
+
+test "input: middle and right slider presses leave pointer delivery at the hit target" {
+    let p = input_page("<input id=x type=range><div id=y>outside</div>")?
+    defer p.close()
+    let _ = p.evaluate("var log=[];for(const k of ['gotpointercapture','lostpointercapture','pointerup'])document.addEventListener(k,e=>log.push(e.target.id+':'+e.type))")?
+    let x = p.find("#x")?
+    let y = p.find("#y")?
+    let .Some(heap) = p.open_heap(0) else { assert false; return }
+    let start = base.Point { x: 60.0, y: 30.0 }
+    let end = base.Point { x: 60.0, y: 80.0 }
+    user_down(mut p.runtimes[heap.ix], x, Pointer { at: start, button: 1, buttons: 4 })
+    user_up(mut p.runtimes[heap.ix], y, Pointer { at: end, button: 1 })
+    user_down(mut p.runtimes[heap.ix], x, Pointer { at: start, button: 2, buttons: 2 })
+    user_up(mut p.runtimes[heap.ix], y, Pointer { at: end, button: 2 })
+    p.close_heap(heap)
+    assert p.evaluate("log.join()")? == "\"y:pointerup,y:pointerup\""
+    // A whole click is a new primary action even after the client last sent a right release.
+    let _ = p.evaluate("log=[]")?
+    p.click_at(60.0, 30.0)?
+    assert p.evaluate("log.join()")? == "\"x:gotpointercapture,x:pointerup,x:lostpointercapture\""
+}
+
+test "Enter without a default button respects fields that block implicit submission" {
+    let p = input_page("<form id=f><input id=x><input type=hidden><input type=checkbox></form><input id=other type=number form=f>")?
+    defer p.close()
+    let _ = p.evaluate("var sent=0;document.onsubmit=e=>{e.preventDefault();sent++}")?
+    p.press_on("#x", "Enter")?
+    assert p.evaluate("sent")? == "0"
+    let _ = p.evaluate("document.getElementById('other').remove()")?
+    p.press_on("#x", "Enter")?
+    assert p.evaluate("sent")? == "1"
+    let _ = p.evaluate("document.getElementById('f').insertAdjacentHTML('beforeend','<input>')")?
+    p.press_on("#x", "Enter")?
+    assert p.evaluate("sent")? == "1"
+    let _ = p.evaluate("document.getElementById('f').insertAdjacentHTML('beforeend','<button>Go</button>')")?
+    p.press_on("#x", "Enter")?
+    assert p.evaluate("sent")? == "2"
+}
+
+test "an external default button takes precedence over multiple blocking fields" {
+    let p = input_page("<form id=f><input id=x><input></form><button id=go form=f>Go</button>")?
+    defer p.close()
+    let _ = p.evaluate("var sent=[];document.onsubmit=e=>{e.preventDefault();sent.push(e.submitter?.id)}")?
+    p.press_on("#x", "Enter")?
+    assert p.evaluate("sent")? == r#"["go"]"#
+    let _ = p.evaluate("document.getElementById('go').disabled=true")?
+    p.press_on("#x", "Enter")?
+    assert p.evaluate("sent.length")? == "1"
+}

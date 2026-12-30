@@ -1,0 +1,896 @@
+/// Expressions.
+namespace js.parse
+
+/// A comma expression.
+priv fn expression(mut p: Parser) -> u32 fails { Bad } {
+    let first = assign(mut p)?
+    if p.tok.kind != T_COMMA { return first }
+    sequence(mut p, first)?
+}
+
+priv fn sequence(mut p: Parser, first: u32) -> u32 fails { Bad } {
+    let base = p.tmp.len()
+    let pos = p.nodes[first.to_u64()].pos
+    p.tmp.push(first)
+    while p.tok.kind == T_COMMA {
+        next_token(mut p)?
+        let e = assign(mut p)?
+        p.tmp.push(e)
+    }
+    let l = list_from(mut p, base)
+    add(mut p, js.ast.Op.Seq, 0, l, 0, 0, pos)
+}
+
+/// An assignment expression that has to be one: `{a = 1}` in it is an error.
+@inline
+priv fn assign(mut p: Parser) -> u32 fails { Bad } {
+    let e = assign_or_pattern(mut p)?
+    if p.cover_err != NIL { fail cover_fault(mut p) }
+    e
+}
+
+@cold
+priv fn cover_fault(mut p: Parser) -> Bad {
+    let pos = p.cover_err
+    if p.cover_proto { return fault(mut p, pos, "Duplicate __proto__ fields are not allowed in object literals") }
+    fault(mut p, pos, "Invalid shorthand property initializer")
+}
+
+/// An assignment expression that may yet turn out to be a pattern: then `p.cover_err` is where it
+/// can't be anything else. It must be NIL before.
+priv fn assign_or_pattern(mut p: Parser) -> u32 fails { Bad } {
+    deeper(mut p)?
+    let e = assign_inner(mut p)?
+    p.depth -= 1
+    e
+}
+
+priv fn assign_inner(mut p: Parser) -> u32 fails { Bad } {
+    let from = p.tok.from
+    let left: u32 = 0
+    if p.tok.kind == T_NAME {
+        let name = p.tok.val
+        let special = name < N_SPECIAL_END || name == N_ASYNC
+        if special && name == N_YIELD && p.cx.is_generator { return yield_expression(mut p)? }
+        if special && name == N_AWAIT && p.cx.is_async {
+            left = unary(mut p, 0)?
+        } else {
+            let esc = p.tok.esc
+            let first_ref = ref_count(p)
+            let first_scope = scope_count(p)
+            let first_func = func_count(p)
+            next_token(mut p)?
+            if special && name == N_ASYNC && !esc && !p.tok.nl {
+                if p.tok.kind == K_FUNCTION {
+                    left = function_expression(mut p, true, from)?
+                } else if p.tok.kind == T_NAME && !(p.cx.no_in && at_word(p, N_OF) && (peek(mut p)?).kind != T_ARROW) {
+                    // `async x =>`
+                    let x = p.tok.val
+                    let pos = p.tok.from
+                    next_token(mut p)?
+                    if p.tok.kind != T_ARROW || p.tok.nl { fail unexpected(mut p) }
+                    if x == N_AWAIT { fail fault(mut p, pos, "Unexpected reserved word") }
+                    let base = p.tmp.len()
+                    let param = ident(mut p, x, pos)?
+                    p.tmp.push(param)
+                    return arrow_rest(mut p, true, from, first_ref, first_scope, first_func, base)?
+                } else if p.tok.kind == T_LPAREN {
+                    let base = p.tmp.len()
+                    arguments(mut p)?
+                    if p.tok.kind == T_ARROW && !p.tok.nl {
+                        p.cover_err = NIL
+                        return arrow_rest(mut p, true, from, first_ref, first_scope, first_func, base)?
+                    }
+                    if p.cover_err != NIL { fail cover_fault(mut p) }
+                    // Only a call (not an async arrow) reads the name async.
+                    let callee = ident(mut p, name, from)?
+                    let args = list_from(mut p, base)
+                    left = add(mut p, js.ast.Op.Call, 0, callee, args, 0, from)
+                } else {
+                    left = ident(mut p, name, from)?
+                }
+            } else {
+                left = ident(mut p, name, from)?
+            }
+            if p.tok.kind == T_ARROW && !p.tok.nl && p.nodes[left.to_u64()].op == js.ast.Op.Ident {
+                let base = p.tmp.len()
+                p.tmp.push(left)
+                return arrow_rest(mut p, false, from, first_ref, first_scope, first_func, base)?
+            }
+            if p.tok.kind <= T_ARROW { return left }
+            left = postfix(mut p, left)?
+        }
+    } else if p.tok.kind == T_LPAREN {
+        left = paren(mut p, true)?
+        if p.nodes[left.to_u64()].op == js.ast.Op.Arrow && p.nodes[left.to_u64()].flags == 0 { return left }
+        left = postfix(mut p, left)?
+    } else {
+        left = unary(mut p, 0)?
+    }
+    if p.tok.kind <= T_ARROW && p.cover_err == NIL { return left }
+    let whole = left
+    if PREC[p.tok.kind.to_u64()] != 0 { left = binary(mut p, left, 0)? }
+    if p.tok.kind == T_QUESTION { return conditional(mut p, left)? }
+    if p.tok.kind >= T_ASSIGN && p.tok.kind <= T_NULLISH_A { return assignment(mut p, left)? }
+    if p.cover_err != NIL {
+        let op = p.nodes[left.to_u64()].op
+        if left != whole || (op != js.ast.Op.Object && op != js.ast.Op.Array) { fail cover_fault(mut p) }
+    }
+    left
+}
+
+priv fn conditional(mut p: Parser, test_: u32) -> u32 fails { Bad } {
+    if p.cover_err != NIL { fail cover_fault(mut p) }
+    let pos = p.tok.from
+    next_token(mut p)?
+    let no_in = p.cx.no_in
+    p.cx.no_in = false
+    let yes = assign(mut p)?
+    p.cx.no_in = no_in
+    expect(mut p, T_COLON)?
+    let no = assign(mut p)?
+    add(mut p, js.ast.Op.Cond, 0, test_, yes, no, pos)
+}
+
+priv fn assignment(mut p: Parser, left: u32) -> u32 fails { Bad } {
+    let kind = p.tok.kind
+    let pos = p.tok.from
+    let n = p.nodes[left.to_u64()]
+    if kind == T_ASSIGN && (n.op == js.ast.Op.Array || n.op == js.ast.Op.Object) {
+        to_pattern(mut p, left, B_ASSIGN)?
+        p.cover_err = NIL
+    } else {
+        if p.cover_err != NIL { fail cover_fault(mut p) }
+        // Browser compatibility for ordinary and arithmetic assignments only.
+        // Optional chains, logical assignment and patterns stay early errors.
+        if !(p.options.web_compat && n.op is .Call && kind < T_LAND_A) {
+            simple_target(mut p, left, "Invalid left-hand side in assignment")?
+        }
+    }
+    next_token(mut p)?
+    let right = assign(mut p)?
+    let op = if kind == T_ASSIGN {
+        js.ast.Op.Assign
+    } else if kind == T_LAND_A {
+        js.ast.Op.AssignAnd
+    } else if kind == T_LOR_A {
+        js.ast.Op.AssignOr
+    } else if kind == T_NULLISH_A {
+        js.ast.Op.AssignCoalesce
+    } else {
+        js.ast.Op.AssignOp
+    }
+    add(mut p, op, BINARY[kind.to_u64()].to_u16(), left, right, 0, pos)
+}
+
+/// Refuses what can't be assigned to, and marks a name as written.
+priv fn simple_target(mut p: Parser, e: u32, move msg: str) fails { Bad } {
+    let n = p.nodes[e.to_u64()]
+    match n.op {
+        .Ident => {
+            if n.a < N_SPECIAL_END { check_name(mut p, n.a, n.pos, true)? }
+            p.refs[n.b.to_u64()].write = true
+        }
+        .Member | .Index | .Private => {}
+        _ => { fail fault(mut p, n.pos, move msg) }
+    }
+}
+
+priv fn yield_expression(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    if p.tok.esc { fail fault(mut p, pos, "Keyword must not contain escaped characters") }
+    if p.cx.in_params { fail fault(mut p, pos, "Yield expression not allowed in formal parameter") }
+    p.last_yield = pos + 1
+    next_token(mut p)?
+    if !p.tok.nl {
+        if p.tok.kind == T_MUL {
+            next_token(mut p)?
+            let e = assign(mut p)?
+            return add(mut p, js.ast.Op.YieldStar, 0, e, 0, 0, pos)
+        }
+        if p.tok.kind > T_ARROW && p.tok.kind != K_IN && p.tok.kind != T_QUESTION {
+            let e = assign(mut p)?
+            return add(mut p, js.ast.Op.Yield, 0, e, 0, 0, pos)
+        }
+    }
+    add(mut p, js.ast.Op.Yield, 0, NIL, 0, 0, pos)
+}
+
+/// Binary operators that bind tighter than `min`, with `left` read already.
+priv fn binary(mut p: Parser, first: u32, min: u8) -> u32 fails { Bad } {
+    let left = first
+    loop {
+        let kind = p.tok.kind
+        let prec = PREC[kind.to_u64()]
+        if prec <= min || (kind == K_IN && p.cx.no_in) { return left }
+        if p.cover_err != NIL { fail cover_fault(mut p) }
+        let pos = p.tok.from
+        next_token(mut p)?
+        let right = unary(mut p, prec)?
+        let next = PREC[p.tok.kind.to_u64()]
+        if next > prec {
+            deeper(mut p)?
+            right = binary(mut p, right, prec)?
+            p.depth -= 1
+        } else if kind == T_EXP && p.tok.kind == T_EXP {
+            deeper(mut p)?
+            right = binary(mut p, right, prec - 1)?
+            p.depth -= 1
+        }
+        if kind > T_LAND {
+            left = add(mut p, js.ast.Op.Binary, BINARY[kind.to_u64()].to_u16(), left, right, 0, pos)
+        } else if kind == T_NULLISH {
+            if is_logical(p, left) || is_logical(p, right) { fail mixed_coalesce(mut p, pos) }
+            left = add(mut p, js.ast.Op.Coalesce, 0, left, right, 0, pos)
+        } else {
+            if kind == T_LOR && (is_coalesce(p, left) || is_coalesce(p, right)) { fail mixed_coalesce(mut p, pos) }
+            left = add(mut p, if kind == T_LAND { js.ast.Op.And } else { js.ast.Op.Or }, 0, left, right, 0, pos)
+        }
+    }
+}
+
+@cold
+priv fn mixed_coalesce(mut p: Parser, pos: u32) -> Bad {
+    fault(mut p, pos, "'??' can't be mixed with '||' or '&&' without parentheses")
+}
+
+priv fn is_logical(p: Parser, e: u32) -> bool {
+    let n = p.nodes[e.to_u64()]
+    (n.op == js.ast.Op.And || n.op == js.ast.Op.Or) && n.flags & F_PAREN == 0
+}
+
+priv fn is_coalesce(p: Parser, e: u32) -> bool {
+    let n = p.nodes[e.to_u64()]
+    n.op == js.ast.Op.Coalesce && n.flags & F_PAREN == 0
+}
+
+/// A unary expression, as the operand of an operator of binding power `prec`, or 0.
+priv fn unary(mut p: Parser, prec: u8) -> u32 fails { Bad } {
+    let kind = p.tok.kind
+    let pos = p.tok.from
+    let op: js.ast.Unary = js.ast.Unary.Neg
+    if kind == T_NAME {
+        if p.tok.val != N_AWAIT || !p.cx.is_async {
+            let e = primary(mut p)?
+            return postfix(mut p, e)?
+        }
+        return await_expression(mut p)?
+    } else if kind == T_NOT {
+        op = js.ast.Unary.Not
+    } else if kind == T_SUB {
+        op = js.ast.Unary.Neg
+    } else if kind == T_ADD {
+        op = js.ast.Unary.Plus
+    } else if kind == T_TILDE {
+        op = js.ast.Unary.BitNot
+    } else if kind == K_TYPEOF {
+        op = js.ast.Unary.Typeof
+    } else if kind == K_VOID {
+        op = js.ast.Unary.Void
+    } else if kind == K_DELETE {
+        op = js.ast.Unary.Delete
+    } else if kind == T_INC || kind == T_DEC {
+        next_token(mut p)?
+        deeper(mut p)?
+        let e = unary(mut p, 13)?
+        p.depth -= 1
+        simple_target(mut p, e, "Invalid left-hand side expression in prefix operation")?
+        let flags = if kind == T_DEC { js.ast.F_PREFIX | js.ast.F_DEC } else { js.ast.F_PREFIX }
+        return add(mut p, js.ast.Op.Update, flags, e, 0, 0, pos)
+    } else if kind == T_PRIVATE {
+        // `#x in obj`
+        let name = p.tok.val
+        next_token(mut p)?
+        if p.tok.kind != K_IN || p.cx.no_in || prec >= 8 { fail unexpected(mut p) }
+        let r = add_ref(mut p, name)
+        next_token(mut p)?
+        deeper(mut p)?
+        let first = unary(mut p, 8)?
+        let right = binary(mut p, first, 8)?
+        p.depth -= 1
+        return add(mut p, js.ast.Op.PrivateIn, 0, name, right, r, pos)
+    } else {
+        let e = primary(mut p)?
+        return postfix(mut p, e)?
+    }
+    next_token(mut p)?
+    deeper(mut p)?
+    let e = unary(mut p, 13)?
+    p.depth -= 1
+    if p.tok.kind == T_EXP {
+        fail fault(mut p, pos, "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence")
+    }
+    if op == js.ast.Unary.Delete {
+        let n = p.nodes[e.to_u64()]
+        if p.cx.strict && n.op == js.ast.Op.Ident {
+            fail fault(mut p, n.pos, "Delete of an unqualified identifier in strict mode.")
+        }
+        if ends_private(p, e) { fail fault(mut p, n.pos, "Private fields can not be deleted") }
+    }
+    add(mut p, js.ast.Op.Unary, unary_code(op), e, 0, 0, pos)
+}
+
+priv fn unary_code(op: js.ast.Unary) -> u16 {
+    match op {
+        .Neg => 0
+        .Plus => 1
+        .Not => 2
+        .BitNot => 3
+        .Typeof => 4
+        .Void => 5
+        .Delete => 6
+    }
+}
+
+priv fn ends_private(p: Parser, e: u32) -> bool {
+    let n = p.nodes[e.to_u64()]
+    if n.op == js.ast.Op.Chain { return p.nodes[n.a.to_u64()].op == js.ast.Op.Private }
+    n.op == js.ast.Op.Private
+}
+
+priv fn await_expression(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    if p.tok.esc { fail fault(mut p, pos, "Keyword must not contain escaped characters") }
+    if p.cx.in_params { fail fault(mut p, pos, "Illegal await-expression in formal parameters of async function") }
+    p.last_await = pos + 1
+    if p.cx.func == 0 { p.has_top_await = true }
+    next_token(mut p)?
+    deeper(mut p)?
+    let e = unary(mut p, 13)?
+    p.depth -= 1
+    if p.tok.kind == T_EXP {
+        fail fault(mut p, pos, "Unary operator used immediately before exponentiation expression. Parenthesis must be used to disambiguate operator precedence")
+    }
+    add(mut p, js.ast.Op.Await, 0, e, 0, 0, pos)
+}
+
+/// All suffixes start in one short range of the token table. Most
+/// operands end at punctuation or an operator and need no further work.
+@inline
+priv fn postfix(mut p: Parser, e: u32) -> u32 fails { Bad } {
+    if p.tok.kind < T_LPAREN || p.tok.kind > T_BACKTICK { return e }
+    let s = suffix(mut p, e, true)?
+    update_suffix(mut p, s)?
+}
+
+/// `++` or `--` after `e`.
+@inline
+priv fn update_suffix(mut p: Parser, e: u32) -> u32 fails { Bad } {
+    if (p.tok.kind != T_INC && p.tok.kind != T_DEC) || p.tok.nl { return e }
+    let pos = p.tok.from
+    simple_target(mut p, e, "Invalid left-hand side expression in postfix operation")?
+    let flags = if p.tok.kind == T_DEC { js.ast.F_DEC } else { 0 }
+    next_token(mut p)?
+    add(mut p, js.ast.Op.Update, flags, e, 0, 0, pos)
+}
+
+/// `.x`, `[x]`, `(x)`, `?.` and templates after `first`. Without `calls`, stops at a `(`: the callee
+/// of `new`.
+priv fn suffix(mut p: Parser, first: u32, calls: bool) -> u32 fails { Bad } {
+    let e = first
+    let chained = false
+    loop {
+        let kind = p.tok.kind
+        if kind == T_DOT {
+            next_token(mut p)?
+            e = member(mut p, e, 0)?
+        } else if kind == T_LPAREN {
+            if !calls { return e }
+            e = call(mut p, e, 0)?
+        } else if kind == T_LBRACK {
+            e = index(mut p, e, 0)?
+        } else if kind == T_OPTDOT {
+            if !calls { fail fault(mut p, p.tok.from, "Invalid optional chain from new expression") }
+            chained = true
+            next_token(mut p)?
+            if p.tok.kind == T_LPAREN {
+                e = call(mut p, e, js.ast.F_OPTIONAL)?
+            } else if p.tok.kind == T_LBRACK {
+                e = index(mut p, e, js.ast.F_OPTIONAL)?
+            } else {
+                e = member(mut p, e, js.ast.F_OPTIONAL)?
+            }
+        } else if kind == T_BACKTICK {
+            if chained { fail fault(mut p, p.tok.from, "Invalid tagged template on optional chain") }
+            let pos = p.nodes[e.to_u64()].pos
+            let t = template(mut p, true)?
+            e = add(mut p, js.ast.Op.Tagged, 0, e, t, 0, pos)
+        } else {
+            if !chained { return e }
+            return add(mut p, js.ast.Op.Chain, 0, e, 0, 0, p.nodes[e.to_u64()].pos)
+        }
+    }
+}
+
+@inline
+priv fn member(mut p: Parser, e: u32, flags: u16) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    if p.tok.kind == T_PRIVATE {
+        if p.nodes[e.to_u64()].op == js.ast.Op.Super { fail fault(mut p, pos, "Unexpected private field") }
+        let name = p.tok.val
+        let r = add_ref(mut p, name)
+        next_token(mut p)?
+        return add(mut p, js.ast.Op.Private, flags, e, name, r, pos)
+    }
+    if !is_word(p.tok.kind) { fail unexpected(mut p) }
+    let name = word(p)
+    next_token(mut p)?
+    add(mut p, js.ast.Op.Member, flags, e, name, 0, pos)
+}
+
+priv fn index(mut p: Parser, e: u32, flags: u16) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    let no_in = p.cx.no_in
+    p.cx.no_in = false
+    let cover = p.cover_err
+    if cover != NIL { fail cover_fault(mut p) }
+    next_token(mut p)?
+    let key = expression(mut p)?
+    p.cx.no_in = no_in
+    expect(mut p, T_RBRACK)?
+    add(mut p, js.ast.Op.Index, flags, e, key, 0, pos)
+}
+
+priv fn call(mut p: Parser, callee: u32, more: u16) -> u32 fails { Bad } {
+    if p.cover_err != NIL { fail cover_fault(mut p) }
+    let base = p.tmp.len()
+    let n = p.nodes[callee.to_u64()]
+    let flags = more
+    if n.op == js.ast.Op.Ident && n.a == N_EVAL && flags == 0 {
+        flags |= js.ast.F_EVAL
+        p.last_eval = n.b
+        if !p.cx.strict { p.sloppy_evals.push(n.b) }
+    }
+    arguments(mut p)?
+    if p.cover_err != NIL { fail cover_fault(mut p) }
+    let args = list_from(mut p, base)
+    if n.op == js.ast.Op.Super { return add(mut p, js.ast.Op.SuperCall, 0, args, callee, 0, n.pos) }
+    add(mut p, js.ast.Op.Call, flags, callee, args, 0, n.pos)
+}
+
+/// `(a, ...b)`, pushed on `p.tmp`. May leave `p.cover_err` set, for `async (...) =>`.
+priv fn arguments(mut p: Parser) fails { Bad } {
+    let no_in = p.cx.no_in
+    p.cx.no_in = false
+    let cover = NIL
+    next_token(mut p)?
+    while p.tok.kind != T_RPAREN {
+        let spread = p.tok.kind == T_ELLIPSIS
+        let pos = p.tok.from
+        if spread { next_token(mut p)? }
+        let e = assign_or_pattern(mut p)?
+        if p.cover_err != NIL {
+            if cover == NIL { cover = p.cover_err }
+            p.cover_err = NIL
+        }
+        // A comma after a spread is fine in a call and not in parameters.
+        if spread { e = add(mut p, js.ast.Op.Spread, if p.tok.kind == T_COMMA { F_COMMA } else { 0 }, e, 0, 0, pos) }
+        p.tmp.push(e)
+        if p.tok.kind != T_COMMA { break }
+        next_token(mut p)?
+    }
+    p.cx.no_in = no_in
+    if p.tok.kind != T_RPAREN { fail fault(mut p, p.tok.from, "missing ) after argument list") }
+    p.cover_err = cover
+    next_token(mut p)?
+}
+
+/// On a `Spread` while it may become a rest element: something follows it.
+priv const F_COMMA: u16 = 0x4000
+
+priv fn new_expression(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    next_token(mut p)?
+    if p.tok.kind == T_DOT {
+        next_token(mut p)?
+        if !at_word(p, N_TARGET) { fail unexpected(mut p) }
+        if !p.cx.new_target { fail fault(mut p, pos, "new.target expression is not allowed here") }
+        next_token(mut p)?
+        let r = add_ref(mut p, N_NEW_TARGET)
+        return add(mut p, js.ast.Op.NewTarget, 0, 0, r, 0, pos)
+    }
+    deeper(mut p)?
+    let callee: u32 = 0
+    if p.tok.kind == K_NEW {
+        callee = new_expression(mut p)?
+    } else {
+        if p.tok.kind == K_SUPER && (peek(mut p)?).kind == T_LPAREN {
+            fail fault(mut p, p.tok.from, "Cannot construct super directly")
+        }
+        callee = primary(mut p)?
+    }
+    if p.nodes[callee.to_u64()].op == js.ast.Op.ImportCall && p.nodes[callee.to_u64()].flags & F_PAREN == 0 {
+        fail fault(mut p, pos, "Cannot use new with import")
+    }
+    callee = suffix(mut p, callee, false)?
+    if p.cover_err != NIL { fail cover_fault(mut p) }
+    p.depth -= 1
+    let base = p.tmp.len()
+    if p.tok.kind == T_LPAREN { arguments(mut p)? }
+    if p.cover_err != NIL { fail cover_fault(mut p) }
+    let args = list_from(mut p, base)
+    add(mut p, js.ast.Op.New, 0, callee, args, 0, pos)
+}
+
+priv fn primary(mut p: Parser) -> u32 fails { Bad } {
+    let kind = p.tok.kind
+    let pos = p.tok.from
+    if kind == T_NAME {
+        let name = p.tok.val
+        let esc = p.tok.esc
+        next_token(mut p)?
+        if name == N_ASYNC && p.tok.kind == K_FUNCTION && !p.tok.nl && !esc { return function_expression(mut p, true, pos)? }
+        return ident(mut p, name, pos)?
+    }
+    if kind == T_NUM {
+        let ix = p.nums.len().to_u32()
+        p.nums.push(p.tok.num)
+        next_token(mut p)?
+        return add(mut p, js.ast.Op.Num, 0, ix, 0, 0, pos)
+    }
+    if kind == T_STR || kind == T_BIGINT {
+        let s = p.tok.val
+        next_token(mut p)?
+        return add(mut p, if kind == T_STR { js.ast.Op.Str } else { js.ast.Op.BigInt }, 0, s, 0, 0, pos)
+    }
+    if kind == T_LPAREN { return paren(mut p, false)? }
+    if kind == T_LBRACE { return object(mut p)? }
+    if kind == T_LBRACK { return array(mut p)? }
+    if kind == T_BACKTICK { return template(mut p, false)? }
+    if kind == T_DIV || kind == T_DIV_A {
+        let r = regex_token(mut p)?
+        check_regex(mut p, r)?
+        next_token(mut p)?
+        return add(mut p, js.ast.Op.Regex, 0, r.pattern, r.flags, 0, pos)
+    }
+    match kind {
+        K_FUNCTION => function_expression(mut p, false, pos)?
+        K_THIS => {
+            next_token(mut p)?
+            this(mut p, pos)
+        }
+        K_NULL => word_node(mut p, js.ast.Op.Null, pos)?
+        K_TRUE => word_node(mut p, js.ast.Op.True, pos)?
+        K_FALSE => word_node(mut p, js.ast.Op.False, pos)?
+        K_NEW => new_expression(mut p)?
+        K_CLASS => class_expression(mut p)?
+        K_SUPER => super_expression(mut p)?
+        K_IMPORT => import_expression(mut p)?
+        _ => { fail unexpected(mut p) }
+    }
+}
+
+priv fn word_node(mut p: Parser, op: js.ast.Op, pos: u32) -> u32 fails { Bad } {
+    next_token(mut p)?
+    add(mut p, op, 0, 0, 0, 0, pos)
+}
+
+priv fn this(mut p: Parser, pos: u32) -> u32 {
+    let r = this_ref(mut p)
+    add(mut p, js.ast.Op.This, 0, 0, r, 0, pos)
+}
+
+/// Don't share across a possible arrow parameter boundary.
+priv fn this_ref(mut p: Parser) -> u32 { add_ref(mut p, N_THIS) }
+
+priv fn super_expression(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    next_token(mut p)?
+    let r = NIL
+    if p.tok.kind == T_LPAREN {
+        if !p.cx.super_call { fail fault(mut p, pos, "'super' keyword unexpected here") }
+        r = add_ref(mut p, N_NEW_TARGET)
+    } else {
+        if !p.cx.super_property || (p.tok.kind != T_DOT && p.tok.kind != T_LBRACK) {
+            fail fault(mut p, pos, "'super' keyword unexpected here")
+        }
+    }
+    let t = this_ref(mut p)
+    let callee = add_ref(mut p, N_CALLEE)
+    add(mut p, js.ast.Op.Super, 0, t, callee, r, pos)
+}
+
+/// `import(x)` or `import.meta`.
+priv fn import_expression(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    next_token(mut p)?
+    let phase: u16 = 0
+    if p.tok.kind == T_DOT {
+        next_token(mut p)?
+        if at_word(p, N_META) {
+            if !p.is_module { fail fault(mut p, pos, "Cannot use 'import.meta' outside a module") }
+            next_token(mut p)?
+            return add(mut p, js.ast.Op.ImportMeta, 0, 0, 0, 0, pos)
+        }
+        if at_word(p, N_SOURCE) { phase = js.ast.F_SOURCE }
+        else if at_word(p, N_DEFER) { phase = js.ast.F_DEFER }
+        else { fail unexpected(mut p) }
+        next_token(mut p)?
+    }
+    let no_in = p.cx.no_in
+    p.cx.no_in = false
+    expect(mut p, T_LPAREN)?
+    let specifier = assign(mut p)?
+    let options = NIL
+    if eat(mut p, T_COMMA)? && p.tok.kind != T_RPAREN {
+        options = assign(mut p)?
+        eat(mut p, T_COMMA)?
+    }
+    p.cx.no_in = no_in
+    expect(mut p, T_RPAREN)?
+    add(mut p, js.ast.Op.ImportCall, phase, specifier, options, 0, pos)
+}
+
+/// `( ... )`, or with `arrow` allowed, a whole arrow function.
+priv fn paren(mut p: Parser, arrow: bool) -> u32 fails { Bad } {
+    let from = p.tok.from
+    let first_ref = ref_count(p)
+    let first_scope = scope_count(p)
+    let first_func = func_count(p)
+    let base = p.tmp.len()
+    let no_in = p.cx.no_in
+    p.cx.no_in = false
+    let cover = NIL
+    // Where only an arrow function's parameters may be: after a rest, a last comma, or in `()`.
+    let only_params = NIL
+    next_token(mut p)?
+    loop {
+        if p.tok.kind == T_RPAREN {
+            only_params = p.tok.from
+            break
+        }
+        if p.tok.kind == T_ELLIPSIS {
+            only_params = p.tok.from
+            next_token(mut p)?
+            let target = binding_target(mut p, B_LATER)?
+            let rest = add(mut p, js.ast.Op.PatRest, 0, target, 0, 0, only_params)
+            p.tmp.push(rest)
+            if p.tok.kind != T_RPAREN { fail unexpected(mut p) }
+            break
+        }
+        let e = assign_or_pattern(mut p)?
+        if p.cover_err != NIL {
+            if cover == NIL { cover = p.cover_err }
+            p.cover_err = NIL
+        }
+        p.tmp.push(e)
+        if p.tok.kind != T_COMMA { break }
+        next_token(mut p)?
+    }
+    p.cx.no_in = no_in
+    expect(mut p, T_RPAREN)?
+    if p.tok.kind == T_ARROW && !p.tok.nl && arrow {
+        return arrow_rest(mut p, false, from, first_ref, first_scope, first_func, base)?
+    }
+    if only_params != NIL {
+        if p.tok.kind == T_ARROW { fail unexpected(mut p) }
+        fail fault(mut p, only_params, "Unexpected token in parentheses")
+    }
+    if cover != NIL {
+        p.cover_err = cover
+        fail cover_fault(mut p)
+    }
+    if p.tmp.len() == base + 1 {
+        let e = p.tmp[base]
+        p.tmp.truncate(base)
+        let op = p.nodes[e.to_u64()].op
+        if !(op is .Binary | .Unary | .AssignOp) { p.nodes[e.to_u64()].flags |= F_PAREN }
+        return e
+    }
+    let l = list_from(mut p, base)
+    add(mut p, js.ast.Op.Seq, 0, l, 0, 0, from)
+}
+
+priv fn array(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    let base = p.tmp.len()
+    let no_in = p.cx.no_in
+    p.cx.no_in = false
+    let cover = NIL
+    next_token(mut p)?
+    while p.tok.kind != T_RBRACK {
+        if p.tok.kind == T_COMMA {
+            p.tmp.push(NIL)
+            next_token(mut p)?
+            continue
+        }
+        let spread = p.tok.kind == T_ELLIPSIS
+        let at = p.tok.from
+        if spread { next_token(mut p)? }
+        let e = assign_or_pattern(mut p)?
+        if p.cover_err != NIL {
+            if cover == NIL { cover = p.cover_err }
+            p.cover_err = NIL
+        }
+        if spread { e = add(mut p, js.ast.Op.Spread, if p.tok.kind == T_COMMA { F_COMMA } else { 0 }, e, 0, 0, at) }
+        p.tmp.push(e)
+        if p.tok.kind != T_COMMA { break }
+        next_token(mut p)?
+    }
+    p.cx.no_in = no_in
+    expect(mut p, T_RBRACK)?
+    p.cover_err = cover
+    let l = list_from(mut p, base)
+    add(mut p, js.ast.Op.Array, 0, l, 0, 0, pos)
+}
+
+/// The template whose backtick is the token at hand.
+priv fn template(mut p: Parser, tagged: bool) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    let no_in = p.cx.no_in
+    p.cx.no_in = false
+    // Cooked, raw and expression take turns on the stack.
+    let base = p.tmp.len()
+    let at = pos.to_u64() + 1
+    loop {
+        let t = template_part(mut p, at)?
+        if t.cooked == NIL && !tagged { fail fault(mut p, t.bad_at, "Invalid escape sequence in template") }
+        p.tmp.push(t.cooked)
+        p.tmp.push(t.raw)
+        if t.last { break }
+        next_token(mut p)?
+        let e = expression(mut p)?
+        p.tmp.push(e)
+        if p.tok.kind != T_RBRACE { fail unexpected(mut p) }
+        at = p.tok.from.to_u64() + 1
+    }
+    p.cx.no_in = no_in
+    next_token(mut p)?
+    let n = (p.tmp.len() - base + 1) / 3
+    let cooked = p.lists.len().to_u32()
+    p.lists.push(n.to_u32())
+    for i in 0..n { p.lists.push(p.tmp[base + i * 3]) }
+    let raw = p.lists.len().to_u32()
+    p.lists.push(n.to_u32())
+    for i in 0..n { p.lists.push(p.tmp[base + i * 3 + 1]) }
+    let exprs = p.lists.len().to_u32()
+    p.lists.push(n.to_u32() - 1)
+    for i in 1..n { p.lists.push(p.tmp[base + i * 3 - 1]) }
+    p.tmp.truncate(base)
+    add(mut p, js.ast.Op.Template, 0, cooked, raw, exprs, pos)
+}
+
+// -- Objects --------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Key {
+    node: u32
+    computed: bool
+    /// S of a plain name or string, or NIL.
+    name: u32
+}
+
+/// A property name. Leaves the token after it.
+priv fn property_key(mut p: Parser) -> Key fails { Bad } {
+    let pos = p.tok.from
+    let kind = p.tok.kind
+    if is_word(kind) || kind == T_STR {
+        let name = word(p)
+        next_token(mut p)?
+        let node = add(mut p, js.ast.Op.Str, 0, name, 0, 0, pos)
+        return Key { node, computed: false, name }
+    }
+    if kind == T_NUM || kind == T_BIGINT {
+        let node = primary(mut p)?
+        return Key { node, computed: false, name: NIL }
+    }
+    if kind == T_LBRACK {
+        let no_in = p.cx.no_in
+        p.cx.no_in = false
+        next_token(mut p)?
+        let node = assign(mut p)?
+        p.cx.no_in = no_in
+        expect(mut p, T_RBRACK)?
+        return Key { node, computed: true, name: NIL }
+    }
+    fail unexpected(mut p)
+}
+
+/// Whether the token ends a property that is just a name, so a `get` before it was that name.
+@inline
+priv fn ends_name(kind: u8) -> bool {
+    kind == T_COMMA || kind == T_COLON || kind == T_LPAREN || kind == T_RBRACE || kind == T_ASSIGN
+}
+
+priv fn object(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    let base = p.tmp.len()
+    let no_in = p.cx.no_in
+    p.cx.no_in = false
+    let cover = NIL
+    let has_proto = false
+    let cover_proto = false
+    next_token(mut p)?
+    while p.tok.kind != T_RBRACE {
+        let at = p.tok.from
+        let kind = p.tok.kind
+        if kind == T_ELLIPSIS {
+            next_token(mut p)?
+            let e = assign_or_pattern(mut p)?
+            if p.cover_err != NIL {
+                if cover == NIL { cover = p.cover_err }
+                p.cover_err = NIL
+            }
+            let s = add(mut p, js.ast.Op.Spread, if p.tok.kind == T_COMMA { F_COMMA } else { 0 }, e, 0, 0, at)
+            p.tmp.push(s)
+        } else {
+            let name = p.tok.val
+            let esc = p.tok.esc
+            let is_async = false
+            let is_generator = false
+            let accessor: u16 = 0
+            let key = Key { node: 0, computed: false, name: NIL }
+            if kind == T_NAME {
+                next_token(mut p)?
+                if name >= N_ASYNC && name <= N_SET && name != N_OF && !esc && !ends_name(p.tok.kind) {
+                    if name == N_ASYNC {
+                        if p.tok.nl { fail unexpected(mut p) }
+                        is_async = true
+                    } else {
+                        accessor = if name == N_GET { js.ast.F_GETTER } else { js.ast.F_SETTER }
+                    }
+                } else {
+                    key.name = name
+                    key.node = add(mut p, js.ast.Op.Str, 0, name, 0, 0, at)
+                }
+            }
+            if accessor == 0 && p.tok.kind == T_MUL && (is_async || kind == T_MUL) {
+                is_generator = true
+                next_token(mut p)?
+            }
+            if kind != T_NAME || is_async || accessor != 0 { key = property_key(mut p)? }
+            let computed = if key.computed { js.ast.F_COMPUTED } else { 0 }
+            let prop: u32 = 0
+            if p.tok.kind == T_LPAREN || is_async || is_generator || accessor != 0 {
+                let fk = if accessor == js.ast.F_GETTER {
+                    js.ast.FuncKind.Getter
+                } else if accessor == js.ast.F_SETTER {
+                    js.ast.FuncKind.Setter
+                } else {
+                    js.ast.FuncKind.Method
+                }
+                let f = function_rest(mut p, fk, key.name, at, is_async, is_generator, true, at)?
+                let v = add(mut p, js.ast.Op.Function, 0, f, 0, 0, at)
+                prop = add(mut p, js.ast.Op.Prop, computed | if accessor == 0 { js.ast.F_METHOD } else { accessor }, key.node, v, 0, at)
+            } else if p.tok.kind == T_COLON {
+                next_token(mut p)?
+                let v = assign_or_pattern(mut p)?
+                if p.cover_err != NIL {
+                    if cover == NIL { cover = p.cover_err }
+                    p.cover_err = NIL
+                }
+                let flags = computed
+                if key.name == N_PROTO {
+                    flags |= js.ast.F_PROTO
+                    if has_proto && cover == NIL {
+                        cover = at
+                        cover_proto = true
+                    }
+                    has_proto = true
+                }
+                prop = add(mut p, js.ast.Op.Prop, flags, key.node, v, 0, at)
+            } else {
+                // Shorthand: only an identifier can be one.
+                if kind != T_NAME { fail unexpected(mut p) }
+                let v = ident(mut p, name, at)?
+                if p.tok.kind == T_ASSIGN {
+                    if cover == NIL { cover = p.tok.from }
+                    let eq = p.tok.from
+                    next_token(mut p)?
+                    let init = assign(mut p)?
+                    v = add(mut p, js.ast.Op.PatDefault, 0, v, init, 0, eq)
+                }
+                prop = add(mut p, js.ast.Op.Prop, js.ast.F_SHORTHAND, key.node, v, 0, at)
+            }
+            p.tmp.push(prop)
+        }
+        if p.tok.kind != T_COMMA { break }
+        next_token(mut p)?
+    }
+    p.cx.no_in = no_in
+    expect(mut p, T_RBRACE)?
+    p.cover_err = cover
+    p.cover_proto = cover_proto
+    let l = list_from(mut p, base)
+    add(mut p, js.ast.Op.Object, 0, l, 0, 0, pos)
+}

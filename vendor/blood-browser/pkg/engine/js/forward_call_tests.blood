@@ -1,0 +1,74 @@
+namespace js
+
+test "nested collection traversal through call and apply only spends native depth on real callbacks" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.recursion_guard = true
+    let result = rt.eval_script("""
+        function visit(node) {
+            if (!node.next) return 1;
+            let sum=0;
+            new Set([node.next]).forEach(x=>{sum += memo.apply(null,[x])});
+            return sum+1;
+        }
+        function enter(target,receiver,args){return target.apply(receiver,args)}
+        function memo(node){
+            let result;
+            function compute(){result=enter.call(null,visit,null,arguments)}
+            compute.apply(undefined,[node]);
+            return result;
+        }
+        let tree={};for(let n=0;n<21;n++)tree={next:tree};
+        memo(tree)
+        ""","indirection.js")?
+    assert result == Value.int(22)
+    assert rt.depth == 0 && rt.top == 0 && rt.frames.is_empty() && rt.handlers.is_empty()
+}
+
+test "indirect calls preserve receivers, getters, exceptions and the caller's arguments" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.gc_stress = true
+    let v = rt.eval_script("""
+        function read(a,b){'use strict';return [this,a,b,arguments.length]}
+        function bridge(x){
+          const order=[];
+          const list={get length(){order.push(0);return 2},get 0(){order.push(1);return {x}},get 1(){order.push(2);return {x:4}}};
+          const [who,a,b,n]=read.apply(7,list);
+          if(order.join()!=='0,1,2'||who!==7||n!==2||a.x!==x||b.x!==4)return false;
+          if(read.call(null,x)[0]!==null||read.call()[0]!==undefined||read.apply(5,null)[3]!==0)return false;
+          function fail(){throw 17}
+          try{read.apply(null,{length:1,get 0(){throw 18}})}catch(e){if(e!==18)return false}
+          try{fail.apply({},[1])}catch(e){if(e!==17)return false}
+          return arguments[0]===x && read.call(1,x,5)[1]===x;
+        }
+        bridge(3)
+        ""","values.js")?
+    assert v == TRUE && rt.depth == 0 && rt.top == 0 && rt.no_gc == 0
+}
+
+test "forwarding tests the actual intrinsic and leaves proxies and replacements alone" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.eval_script("""
+        function f(a){return a+1}
+        let p=new Proxy(f,{apply(t,r,x){return r+x[0]}});
+        const ans=p.apply(3,[4]);
+        f.call=()=>10;f.apply=()=>11;
+        ans===7 && f.call(null,4)===10 && f.apply(null,[2])===11 &&
+          ((a)=>a*2).apply(null,[6])===12 && (function*(n){yield n}).call(null,3).next().value===3
+        ""","replacement.js")? == TRUE
+}
+
+test "recursive apply argument getters still meet the native stack guard" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.max_depth = 8
+    assert rt.eval_script("""
+        function f(){}
+        let list={get length(){return f.apply(null,list)}};
+        let stopped=false;try{f.apply(null,list)}catch(e){stopped=e instanceof RangeError}
+        stopped
+        ""","getters.js")? == TRUE
+    assert rt.depth == 0 && rt.top == 0 && rt.no_gc == 0
+}

@@ -1,0 +1,17 @@
+namespace web
+
+test "a selected picture source supplies live sizing hints without changing the img attributes" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html>
+        <style>img{display:block;max-width:100%} picture{display:block;width:360px}</style>
+        <picture><source id=art srcset="wide" width=400 height=190>
+            <img id=photo loading=lazy width=90 height=60></picture>
+        """)
+    assert run(mut rt, "photo.offsetWidth===360 && photo.offsetHeight===190 && photo.getAttribute('width')==='90'") == "true"
+    assert run(mut rt, "art.width=210; photo.offsetWidth===210 && getComputedStyle(photo).aspectRatio==='auto 210 / 190'") == "true"
+    assert run(mut rt, "art.media='not all'; photo.offsetWidth===90 && photo.offsetHeight===60") == "true"
+    assert run(mut rt, "art.media=''; photo.style.width='140px'; photo.offsetWidth===140 && photo.offsetHeight===190") == "true"
+    assert run(mut rt, "art.remove(); photo.offsetWidth===140 && photo.offsetHeight===60") == "true"
+}

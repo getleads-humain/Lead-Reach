@@ -1,0 +1,57 @@
+/// UAX #29 sentence boundaries, byte offsets including 0 and text.len().
+/// A pending terminator survives closing punctuation and spaces. SB8's
+/// lookahead stops at the next letter, separator or terminator.
+namespace fonts
+
+priv fn sb_kind(cp: u32) -> u8 { (SEG_REC[seg_of(cp).to_u64()] >> 12).to_u8() }
+
+priv fn sb_para(k: u8) -> bool { k == SB_CR || k == SB_LF || k == SB_SEP }
+priv fn sb_term(k: u8) -> bool { k == SB_ATERM || k == SB_STERM }
+
+priv fn sb_lower(text: str, start: u64) -> bool {
+    let i = start
+    while i < text.len() {
+        let d = decode_at(text,i)
+        let k = sb_kind(d & 0xFFFFFF)
+        if k == SB_LOWER { return true }
+        if k == SB_UPPER || k == SB_OLETTER || sb_para(k) || sb_term(k) { return false }
+        i += (d >> 24).to_u64()
+    }
+    false
+}
+
+pub fn sentence_breaks(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let before = SB_OTHER
+    let prev = SB_OTHER
+    let pending = SB_OTHER
+    let spaced = false
+    let i: u64 = 0
+    while i < text.len() {
+        let d = decode_at(text,i)
+        let next = sb_kind(d & 0xFFFFFF)
+        let at = i
+        i += (d >> 24).to_u64()
+        let hard = sb_para(prev)
+        if !hard && (next == SB_EXTEND || next == SB_FORMAT) { continue }
+        if hard {
+            if prev != SB_CR || next != SB_LF { out.push(at) }
+        } else if sb_term(pending) {
+            let keep = next == SB_SP || next == SB_CLOSE && !spaced
+            if keep {
+                if next == SB_SP { spaced = true }
+            } else {
+                let abbr = prev == SB_ATERM && (next == SB_NUMERIC ||
+                    (before == SB_LOWER || before == SB_UPPER) && next == SB_UPPER)
+                if !abbr && !sb_para(next) && next != SB_SCONTINUE && !sb_term(next) &&
+                    !(pending == SB_ATERM && sb_lower(text,at)) { out.push(at) }
+                pending = SB_OTHER
+            }
+        }
+        if sb_term(next) { pending = next; spaced = false }
+        before = prev
+        prev = next
+    }
+    if i != 0 { out.push(i) }
+    out
+}

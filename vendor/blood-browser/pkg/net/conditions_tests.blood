@@ -1,0 +1,19 @@
+namespace net
+
+test "offline conditions gate WebSocket handshakes in order, and clear dynamically" {
+    let h = Handle.offline()?
+    h.tap.mode = .Watch
+    h.tap.conditions.rules = [Rule { pattern:"*://*:*/allow" }, Rule { offline:true }]
+    let one = h.fresh_id()
+    let two = h.fresh_id()
+    h.send_socket(.WsOpen { id:one,url:"ws://localhost:8000/allow",origin:"http://localhost",protocols:[],inspect:true })
+    assert h.next(0).is_none()
+    h.send_socket(.WsOpen { id:two,url:"wss://localhost:8000/block",origin:"https://localhost",protocols:[],inspect:true })
+    assert h.next(0) is .Some(.WsClosed { id,code,clean,.. }) && id==two && code==1006 && !clean
+    assert h.tap.notes.len()==3 && h.tap.notes[2] is .WsClosed(id) && id==two
+    h.tap.conditions.rules.clear()
+    let three = h.fresh_id()
+    h.send_socket(.WsOpen { id:three,url:"wss://localhost:8000/block",origin:"https://localhost",protocols:[],inspect:true })
+    assert h.next(0).is_none()
+    h.close()
+}

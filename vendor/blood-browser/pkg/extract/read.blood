@@ -1,0 +1,259 @@
+namespace extract
+
+priv fn attribute(d: dom.Document, n: base.NodeId, key: str) -> view str from { d } {
+    if d.atoms.find(key) is .Some(a) { return attr_or(d, n, a) }
+    ""
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let v: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if is_ws(s.byte(i)) { i += 1; continue }
+        let start = i
+        while i < s.len() && !is_ws(s.byte(i)) { i += 1 }
+        v.push(base.own(s[start..i]))
+    }
+    v
+}
+
+/// Entry and exit events in the composed tree, with hidden subtrees removed.
+@derive(Copy)
+priv struct Event {
+    n: base.NodeId
+    slot: base.NodeId = base.NO_NODE
+    tag: Tag = .Inline
+    mute: bool = false
+    leave: bool = false
+}
+
+priv struct Reader {
+    stack: Vec<Event> = []
+    at: base.NodeId
+    slot: base.NodeId = base.NO_NODE
+    prune: bool = false
+    deduplicate: bool = true
+    /// A sign was left out here.
+    mark: bool = false
+}
+
+priv fn read_event(mut r: Reader, d: dom.Document, st: Option<view css.Styles>, tags: [Tag], known: [ClassFlag]) -> Option<Event> {
+    loop {
+        if r.at.is_none() {
+            if r.stack.len() == 0 { return .None }
+            let e = r.stack[r.stack.len() - 1]
+            r.stack.truncate(r.stack.len() - 1)
+            if r.stack.len() > 0 {
+                r.slot = e.slot
+                r.at = next_kid(d, e.n, e.slot)
+            }
+            e.leave = true
+            return .Some(e)
+        }
+        let n = r.at
+        let e = Event { n, slot: r.slot }
+        r.at = if r.stack.len() > 0 { next_kid(d, n, r.slot) } else { base.NO_NODE }
+        let x: view dom.Node = d.nodes[n.ix]
+        if x.kind is .Text | .CData {
+            if r.stack.len() == 0 || !r.stack[r.stack.len() - 1].mute { return .Some(e) }
+            continue
+        }
+        if x.kind is .Element {
+            e.tag = tag_of(tags, x)
+            if e.tag is .Skip | .Script | .Rp && x.name != base.atom.AREA { continue }
+            if r.prune && noise(d, n) { continue }
+            if e.tag is .Dialog && st.is_none() && !d.has_attr(n, base.atom.OPEN) { continue }
+            let v = shows(d, st, n, e.tag, tags, known, r.deduplicate)
+            if v is .Mark && !d.text_content(n).trim().is_empty() { r.mark = true }
+            if v is .No | .Mark { continue }
+            e.mute = v is .Invisible
+        } else if !(x.kind is .Document | .Fragment) { continue }
+        r.stack.push(e)
+        let c = kids(d, n, st.is_some())
+        r.at = c.first
+        r.slot = c.slot
+        return .Some(e)
+    }
+}
+
+priv struct Plain {
+    bytes: std.bytes.Bytes
+    gap: bool = false
+    lines: u64 = 0
+}
+
+priv fn flush_plain(mut p: Plain) {
+    if p.lines > 0 {
+        for _ in 0..p.lines { p.bytes.push_byte('\n') }
+    } else if p.gap && p.bytes.len() > 0 {
+        let last = p.bytes.byte(p.bytes.len()-1)
+        if last != '\n' && last != '\t' { p.bytes.push_byte(' ') }
+    }
+    p.lines = 0
+    p.gap = false
+}
+
+priv fn plain_run(mut p: Plain, s: [u8], ws: css.WhiteSpace) {
+    if ws is .Pre | .PreWrap | .BreakSpaces {
+        if s.len() > 0 { flush_plain(mut p); p.bytes.push_bytes(s) }
+        return
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if is_ws(s[i]) {
+            if s[i] == '\n' && ws is .PreLine { p.lines += 1 }
+            p.gap = true
+            i += 1
+        } else {
+            flush_plain(mut p)
+            let a = i
+            while i < s.len() && !is_ws(s[i]) { i += 1 }
+            p.bytes.push_bytes(s[a..i])
+        }
+    }
+}
+
+priv fn collapse(s: str) -> str {
+    let p = Plain { bytes: std.bytes.Bytes.new() }
+    plain_run(mut p, s, .Normal)
+    p.bytes.into_str_lossy()
+}
+
+/// Use the same bounded lookbehind as innerText across inline nodes.
+priv fn plain_in_word(p: Plain) -> bool {
+    if p.gap || p.lines > 0 { return false }
+    let b: [u8] = p.bytes.view_of()
+    let from = if b.len() > 24 { b.len() - 24 } else { 0 }
+    while from < b.len() && b[from] & 0xC0 == 0x80 { from += 1 }
+    layout.inside_word(std.text.from_utf8_lossy(b[from..]))
+}
+
+priv fn text_mode(st: Option<view css.Styles>, n: base.NodeId, fallback: (css.WhiteSpace, css.TextTransform, u8)) -> (css.WhiteSpace, css.TextTransform, u8) {
+    if st is .Some(styles) && n.ix.to_u64() < styles.of_node.len() {
+        let ix = styles.of_node[n.ix]
+        if ix != css.NO_STYLE {
+            let t: view css.TextStyle = styles.texts[styles.pool[ix].text]
+            return (t.white_space, t.transform, if t.transform is .Capitalize { unorm.case_language(t.lang) } else { 0 })
+        }
+    }
+    fallback
+}
+
+priv fn visible_text(d: dom.Document, st: Option<view css.Styles>, top: base.NodeId, tags: [Tag], known: [ClassFlag], prune: bool, alt: bool, deduplicate: bool = true) -> str {
+    let r = Reader { at: top, prune, deduplicate }
+    let p = Plain { bytes: std.bytes.Bytes.new() }
+    let last_cell_parent = base.NO_NODE
+    let modes: Vec<(css.WhiteSpace, css.TextTransform, u8)> = [(.Normal, .None, 0)]
+    while read_event(mut r, d, st, tags, known) is .Some(e) {
+        let n = e.n
+        let x: view dom.Node = d.nodes[n.ix]
+        if r.mark { r.mark = false; p.gap = true }
+        if x.kind is .Text | .CData {
+            let mode = modes[modes.len()-1]
+            // A standalone text sibling has no parent event to set its inherited style.
+            if n == top && x.parent.is_some() { mode = text_mode(st, x.parent, mode) }
+            match mode.1 {
+                .Uppercase => plain_run(mut p, std.text.upper(x.text), mode.0)
+                .Lowercase => plain_run(mut p, std.text.lower(x.text), mode.0)
+                .Capitalize => plain_run(mut p, layout.capitalize(x.text, mode.2, plain_in_word(p)), mode.0)
+                _ => plain_run(mut p, x.text, mode.0)
+            }
+            continue
+        }
+        if e.leave {
+            modes.truncate(modes.len()-1)
+        } else {
+            let mode = modes[modes.len()-1]
+            if e.tag is .Pre { mode.0 = .Pre }
+            mode = text_mode(st, n, mode)
+            modes.push(mode)
+            if e.tag is .Br && !e.mute {
+                p.gap = false
+                flush_plain(mut p)
+                p.bytes.push_byte('\n')
+            }
+            if alt && e.tag is .Img && !e.mute { plain_run(mut p, attr_or(d, n, base.atom.ALT), .Normal) }
+        }
+        if e.tag is .Cell {
+            // Separate visible cells, even when neither contains a text run.
+            if e.leave {
+                last_cell_parent = x.parent
+            } else if last_cell_parent.is_some() && last_cell_parent == x.parent {
+                p.gap = false
+                flush_plain(mut p)
+                p.bytes.push_byte('\t')
+            }
+            continue
+        }
+        let flow = flow_of(st, n)
+        // The parts of a formula are boxes of their own.
+        let part = e.tag is .Math && x.ns is .MathMl && d.atoms.text(x.name) != "math"
+        let block = breaks_line(e.tag) || e.tag is .Quote | .Dl | .Dt | .Dd | .Figcaption | .Hr | .Summary | .Caption
+        if p.bytes.len() > 0 && (part || flow is .Block || (flow is .Unknown && block)) {
+            let count: u64 = if e.tag is .P { 2 } else { 1 }
+            if count > p.lines { p.lines = count }
+        }
+    }
+    p.bytes.into_str_lossy()
+}
+
+pub fn text(doc: dom.Document, styles: Option<view css.Styles>, o: Options) -> str {
+    text_at(doc, styles, o, doc.root)
+}
+
+pub fn text_at(d: dom.Document, st: Option<view css.Styles>, o: Options, root: base.NodeId) -> str {
+    if root.ix.to_u64() >= d.nodes.len() { return "" }
+    let lookup = TextLookup {}
+    text_with_lookup(d, st, o, root, mut lookup)
+}
+
+// The atom IDs depend on the document, and noscript depends on the style mode.
+// A selector pass can reuse both tables, but not the visibility of a subtree.
+priv struct TextLookup { tags: Vec<Tag> = [], known: Vec<ClassFlag> = [] }
+
+priv fn text_with_lookup(d: dom.Document, st: Option<view css.Styles>, o: Options, root: base.NodeId, mut lookup: TextLookup) -> str {
+    if lookup.tags.is_empty() {
+        lookup.tags = tag_table(d, st.is_some())
+        lookup.known = class_flags(d)
+    }
+    let tags: [Tag] = lookup.tags
+    let known: [ClassFlag] = lookup.known
+    if root != d.root && excluded(d, st, root, tags, known) { return "" }
+    let top = if o.main_only { main_node(d, st, root, tags, known) } else { root }
+    visible_text(d, st, top, tags, known, top != root, false)
+}
+
+pub fn links(d: dom.Document, st: Option<view css.Styles>, o: Options) -> Vec<Link> {
+    links_at(d, st, o, d.root)
+}
+
+pub fn links_at(d: dom.Document, st: Option<view css.Styles>, o: Options, root: base.NodeId) -> Vec<Link> {
+    if root.ix >= d.nodes.len() { return [] }
+    let tags = tag_table(d, st.is_some())
+    let known = class_flags(d)
+    if root != d.root && excluded(d, st, root, tags, known) { return [] }
+    let top = if o.main_only { main_node(d, st, root, tags, known) } else { root }
+    let r = Reader { at: top, prune: top != root }
+    let b = base_of(d, o.base_url)
+    let page = parse_base(d.url)
+    let seen: Set<str> = Set.new()
+    let out: Vec<Link> = []
+    while read_event(mut r, d, st, tags, known) is .Some(e) {
+        if e.leave || e.mute { continue }
+        let n = e.n
+        if !(e.tag is .A) && d.nodes[n.ix].name != base.atom.AREA { continue }
+        let href: view str = attr_or(d, n, base.atom.HREF)
+        let buf = std.bytes.Bytes.new()
+        if resolve(mut buf, b, href) is .Inert | .Empty { continue }
+        let url = buf.into_str_lossy()
+        if !seen.insert(url.clone()) { continue }
+        let dest = parse_base(url)
+        let internal = dest.ok && (if page.ok { page.host == dest.host && page.scheme == dest.scheme } else { b.host == dest.host && b.scheme == dest.scheme })
+        let label = collapse(visible_text(d, st, n, tags, known, false, true))
+        for a in [base.atom.ALT, base.atom.ARIA_LABEL, base.atom.TITLE] {
+            if label.is_empty() { label = collapse(attr_or(d, n, a)) }
+        }
+        out.push(Link { url: move url, text: move label, rel: base.own(attr_or(d, n, base.atom.REL)), internal })
+    }
+    out
+}

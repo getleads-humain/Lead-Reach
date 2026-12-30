@@ -1,0 +1,175 @@
+namespace js
+
+priv fn install_date(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: date_dispatch })
+    let p = rt.proto(P_DATE)
+    let ctor = rt.new_ctor(m, 0, "Date", 7, p)
+    rt.define_global("Date", ctor)
+    rt.install(ctor, m, [
+        Def { name: "now", id: 1 }, Def { name: "parse", id: 2, len: 1 }, Def { name: "UTC", id: 3, len: 7 }
+    ])
+    rt.install(p, m, [
+        Def { name: "toString", id: 4, len: 0 }
+        Def { name: "toDateString", id: 5, len: 0 }
+        Def { name: "toTimeString", id: 6, len: 0 }
+        Def { name: "toUTCString", id: 7, len: 0 }
+        Def { name: "toISOString", id: 8, len: 0 }
+        Def { name: "toLocaleString", id: 9, len: 0 }
+        Def { name: "toLocaleDateString", id: 10, len: 0 }
+        Def { name: "toLocaleTimeString", id: 11, len: 0 }
+        Def { name: "valueOf", id: 12, len: 0 }
+        Def { name: "getTime", id: 13, len: 0 }
+        Def { name: "getTimezoneOffset", id: 14, len: 0 }
+        Def { name: "getYear", id: 15, len: 0 }
+        Def { name: "toJSON", id: 16, len: 1 }
+        Def { name: "setTime", id: 17, len: 1 }
+        Def { name: "setYear", id: 18, len: 1 }
+        Def { name: "getFullYear", id: 20, len: 0 }
+        Def { name: "setFullYear", id: 40, len: 3 }
+        Def { name: "getMonth", id: 21, len: 0 }
+        Def { name: "setMonth", id: 41, len: 2 }
+        Def { name: "getDate", id: 22, len: 0 }
+        Def { name: "setDate", id: 42, len: 1 }
+        Def { name: "getHours", id: 23, len: 0 }
+        Def { name: "setHours", id: 43, len: 4 }
+        Def { name: "getMinutes", id: 24, len: 0 }
+        Def { name: "setMinutes", id: 44, len: 3 }
+        Def { name: "getSeconds", id: 25, len: 0 }
+        Def { name: "setSeconds", id: 45, len: 2 }
+        Def { name: "getMilliseconds", id: 26, len: 0 }
+        Def { name: "setMilliseconds", id: 46, len: 1 }
+        Def { name: "getDay", id: 27, len: 0 }
+        Def { name: "getUTCFullYear", id: 30, len: 0 }
+        Def { name: "setUTCFullYear", id: 50, len: 3 }
+        Def { name: "getUTCMonth", id: 31, len: 0 }
+        Def { name: "setUTCMonth", id: 51, len: 2 }
+        Def { name: "getUTCDate", id: 32, len: 0 }
+        Def { name: "setUTCDate", id: 52, len: 1 }
+        Def { name: "getUTCHours", id: 33, len: 0 }
+        Def { name: "setUTCHours", id: 53, len: 4 }
+        Def { name: "getUTCMinutes", id: 34, len: 0 }
+        Def { name: "setUTCMinutes", id: 54, len: 3 }
+        Def { name: "getUTCSeconds", id: 35, len: 0 }
+        Def { name: "setUTCSeconds", id: 55, len: 2 }
+        Def { name: "getUTCMilliseconds", id: 36, len: 0 }
+        Def { name: "setUTCMilliseconds", id: 56, len: 1 }
+        Def { name: "getUTCDay", id: 37, len: 0 }
+        Def { name: "@@toPrimitive", id: 19, len: 1, flags: CONFIGURABLE }
+    ])
+    let utc = rt.get_str(p, "toUTCString") ?? UNDEFINED
+    let alias = rt.key("toGMTString")
+    rt.define_flags(p, alias, utc, HIDDEN)
+}
+
+priv fn date_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let v = date_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn date_fields(t: f64) -> [f64; 8] {
+    let p = js.date.parts(t.to_i64())
+    [p.year.to_f64(), p.month.to_f64(), p.day.to_f64(), p.hour.to_f64(), p.minute.to_f64(),
+        p.second.to_f64(), p.ms.to_f64(), p.weekday.to_f64()]
+}
+
+priv fn compose_date(v: [f64; 8], local: bool, zone: js.date.Zone) -> f64 {
+    let t = js.date.make_date(js.date.make_day(v[0], v[1], v[2]), js.date.make_time(v[3], v[4], v[5], v[6]))
+    js.date.clip(if local { js.date.utc(t, zone) } else { t })
+}
+
+priv fn date_input(mut rt: Runtime, a: Args, local: bool) -> f64 fails { Throw } {
+    let arg = rt.arg(a, 0)
+    if local {
+        if a.argc == 0 { return rt.host.page_time_ms().floor() }
+        if a.argc == 1 {
+            if rt.class_of(arg) == CLASS_DATE { return rt.hidden(arg, 0).as_num() }
+            let v = rt.to_primitive(arg, .Default)?
+            if !v.is_string() { return js.date.clip(rt.to_number(v)?) }
+            let text = numeric_bytes(mut rt, v)
+            return js.date.parse_in(text, rt.date_zone)
+        }
+    }
+    let v = date_fields(0.0)
+    for i in 0u32..std.num.clamp(a.argc, 1, 7) { v[i] = rt.to_number(rt.arg(a, i))? }
+    v[0] = js.date.full_year(v[0])
+    compose_date(v, local, rt.date_zone)
+}
+
+priv fn date_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let arg = rt.arg(a, 0)
+    let o = rt.this(a)
+    if id == 0 {
+        if rt.new_target.is_undefined() {
+            let text = js.date.to_string(rt.host.page_time_ms().floor(), rt.date_zone)
+            return rt.str(text)
+        }
+        let t = date_input(mut rt, a, true)?
+        let p = rt.proto_from_new_target(P_DATE)?
+        let date = rt.new_object_with(p, CLASS_DATE, 1)
+        rt.set_hidden(date, 0, Value.num(t))
+        return date
+    }
+    if id == 1 { return Value.num(rt.host.page_time_ms().floor()) }
+    if id == 2 {
+        let s = rt.to_string(arg)?
+        let text = numeric_bytes(mut rt, s)
+        return Value.num(js.date.parse_in(text, rt.date_zone))
+    }
+    if id == 3 { return Value.num(date_input(mut rt, a, false)?) }
+    if id == 16 {
+        let obj = rt.to_object(o)?
+        let prim = rt.to_primitive(obj, .Number)?
+        if prim.is_number() && !prim.as_num().is_finite() { return NULL }
+        let k = rt.key("toISOString")
+        return rt.invoke(obj, k, [])?
+    }
+    if id == 19 {
+        if !o.is_object() || !arg.is_string() { fail rt.type_error("Invalid Date conversion") }
+        let hint = rt.to_utf8(arg)
+        if hint == "number" { return rt.ordinary_to_primitive(o, .Number)? }
+        if hint != "string" && hint != "default" { fail rt.type_error("Invalid Date hint") }
+        return rt.ordinary_to_primitive(o, .String)?
+    }
+    if rt.class_of(o) != CLASS_DATE { fail rt.type_error("Date method requires a Date") }
+    let t = rt.hidden(o, 0).as_num()
+    if id <= 11 {
+        let text = match id {
+            4 | 9 => js.date.to_string(t, rt.date_zone)
+            5 | 10 => js.date.date_string(t, rt.date_zone)
+            6 | 11 => js.date.time_string(t, rt.date_zone)
+            7 => js.date.utc_string(t)
+            _ => {
+                let .Some(s) = js.date.iso_string(t) else { fail rt.range_error("Invalid time value") }
+                s
+            }
+        }
+        return rt.str(text)
+    }
+    if id == 12 || id == 13 { return Value.num(t) }
+    if id == 17 {
+        let value = Value.num(js.date.clip(rt.to_number(arg)?))
+        rt.set_hidden(o, 0, value)
+        return value
+    }
+    let local = id < 30 || (id >= 40 && id < 50)
+    let wall = if local { js.date.local_time(t, rt.date_zone) } else { t }
+    if id == 14 { return Value.num(((t - wall) / 60000.0).trunc() + 0.0) }
+    if id != 18 && id < 40 {
+        if t.is_nan() { return NAN }
+        let parts = date_fields(wall)
+        if id == 15 { return Value.num(parts[0] - 1900.0) }
+        return Value.num(parts[id % 10])
+    }
+    // Read the old value before conversion. A valueOf callback may itself
+    // change the date. Invalid times can be repaired only by year setters.
+    let index = if id == 18 { 0 } else { id % 10 }
+    let v = date_fields(wall)
+    let max = if id == 18 { 1 } else if index < 3 { 3 - index } else { 7 - index }
+    for i in 0u32..std.num.clamp(a.argc, 1, max) { v[index + i] = rt.to_number(rt.arg(a, i))? }
+    if index != 0 && t.is_nan() { return NAN }
+    if id == 18 { v[0] = js.date.full_year(v[0]) }
+    let result = Value.num(compose_date(v, local, rt.date_zone))
+    rt.set_hidden(o, 0, result)
+    result
+}

@@ -1,0 +1,49 @@
+namespace web
+
+priv fn covers(expression: str, ancestor: str, own: str) -> bool {
+    net.csp_source_covers(expression, net.csp_origin(ancestor) ?? net.CspOrigin {}, net.csp_origin(own) ?? net.CspOrigin {})
+}
+
+test "frame-ancestors: sources cover origins as CSP says" {
+    let own = "https://site.test"
+    assert covers("'self'", own, own) && covers("'SELF'", own, own) && !covers("'self'", "https://a.site.test", own)
+    assert covers("'self'", "https://site.test", "http://site.test") && !covers("'self'", "http://site.test", own)
+    assert covers("*", "https://any.test:81", own) && !covers("'none'", own, own)
+    assert covers("https:", "https://x.test", own) && !covers("https:", "http://x.test", own) && covers("http:", "https://x.test", own)
+    assert covers("a.test", "https://a.test", own) && !covers("a.test", "http://a.test", own) && covers("a.test", "https://a.test", "http://b.test")
+    assert covers("https://A.test/", "https://a.test", own) && !covers("https://a.test/path", "https://a.test", own) && !covers("https://a.test", "https://a.test:444", own)
+    assert covers("a.test:*", "https://a.test:444", own) && covers("https://a.test:444", "https://a.test:444", own)
+    assert covers("*.a.test", "https://x.y.a.test", own) && !covers("*.a.test", "https://a.test", own) && !covers("*.a.test", "https://xa.test", own)
+    assert covers("http://[::1]:8080", "http://[::1]:8080", own) && covers("http://a.test:80", "https://a.test", own)
+}
+
+test "frame-ancestors: the directive is found, the first counts, and an empty one allows nobody" {
+    assert std.text.join(ancestor_sources("default-src 'self' ; Frame-Ancestors  'self' a.test;frame-ancestors *") ?? ["none"], "|") == "'self'|a.test"
+    assert ancestor_sources("default-src *; frame-src 'none'").is_none()
+    assert !policy_allows(ancestor_sources("frame-ancestors") ?? ["*"], ["https://a.test"], net.CspOrigin {})
+    let own = net.csp_origin("https://a.test") ?? net.CspOrigin {}
+    assert policy_allows(["'self'", "b.test"], ["https://b.test", "https://a.test"], own) && !policy_allows(["'self'"], ["https://a.test", "https://b.test"], own)
+    assert !policy_allows(["*"], ["null"], own)
+}
+
+test "X-Frame-Options: values split at commas outside quotes" {
+    assert std.text.join(split_values([" SAMEORIGIN,  \"a,b\" ", "deny"]), "|") == "SAMEORIGIN|\"a,b\"|deny"
+    assert std.text.join(split_values([",x"]), "|") == "|x"
+}
+
+test "a frame whose page refuses is empty and foreign, and still loads" {
+    let p = input_page("<iframe id=f></iframe>")?
+    defer p.close()
+    let d = p.host.view.frames.keys_view()[0]
+    let child = p.host.view.frames.lookup(d) ?? 0
+    p.host.enter(child)
+    let head = net.Head { status: 200, status_text: "OK", url: "https://other.test/x", redirected: false, headers: [], protocol: "http/1.1" }
+    assert framing_refused(p.host, head).is_none()
+    head.headers = [net.Header { name: "x-frame-options", value: "SameOrigin" }]
+    assert framing_refused(p.host, head).is_some()
+    // A policy decides alone, whichever way.
+    head.headers.push(net.Header { name: "content-security-policy", value: "default-src *, frame-ancestors *" })
+    assert framing_refused(p.host, head).is_none()
+    p.host.enter(0)
+    assert framing_refused(p.host, head).is_none()
+}

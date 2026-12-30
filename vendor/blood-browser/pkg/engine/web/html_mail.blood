@@ -1,0 +1,77 @@
+namespace web
+
+/// A task contains no Values from the sender's heap. The sender origin is
+/// captured at send time, the target's is checked at delivery.
+pub struct FrameMail {
+    sender: u32
+    origin: str
+    wanted: str
+    graph: WireGraph
+    cost: u64
+}
+
+priv fn frame_sender(mut rt: js.Runtime, target: u32) -> js.Value {
+    let key = (rt.host.at.to_u64() << 32) | target.to_u64()
+    if rt.host.html_api.bridge.senders.lookup(key) is .Some(f) { return f }
+    let m = peer_module(mut rt)
+    let f = rt.new_native_with(m, 31, "postMessage", 1, [js.Value.raw(target.to_u64())])
+    let _ = rt.root(f)
+    rt.host.html_api.bridge.senders.insert(key, f)
+    f
+}
+
+priv fn frame_post(mut rt: js.Runtime, receiver: u32, a: js.Args) fails { js.Throw } {
+    if a.argc == 0 { fail rt.type_error("postMessage needs a message") }
+    let message = rt.arg(a, 0)
+    let arg = rt.arg(a, 1)
+    let target: str = "/"
+    let transfer: Vec<js.Value> = []
+    if a.argc <= 2 && (arg.is_object() || arg.is_nullish()) {
+        let options = WindowPostMessageOptions.from_js(mut rt, arg)?
+        target = options.target_origin.clone()
+        transfer = std.mem.take(mut options.base.transfer)
+    } else {
+        target = rt.to_text(arg)?
+        let list = rt.arg(a, 2)
+        if !list.is_undefined() { transfer = web.gen.to_object_list(mut rt, list)? }
+    }
+    if target != "/" && target != "*" {
+        let url = std.url.parse(target) catch { std.Malformed {} => fail html_error(mut rt, "SyntaxError") }
+        target = url.origin()
+    }
+    if receiver >= rt.host.documents() { fail clone_error(mut rt) }
+    let graph = prepare_graph(mut rt, message, transfer)?
+    let cost = graph.bytes + graph.nodes.len() * 128 + graph.ports.len() * 16
+    if rt.host.html_api.bridge.mail.len() >= 4096 || rt.host.html_api.bridge.bytes + cost > 67108864 {
+        fail html_error(mut rt, "QuotaExceededError")
+    }
+    let to = frame_current(rt.host, receiver)
+    commit_graph(mut rt, to, transfer, mut graph)?
+    if frame_view(rt.host, to).sandbox_scripts || frame_view(rt.host, to).phase is .Empty { return }
+    let from = rt.host.at
+    let origin = frame_origin(rt.host, from)
+    let id = rt.host.html_api.bridge.next_mail
+    rt.host.html_api.bridge.next_mail = id.wrapping_add(1)
+    rt.host.html_api.bridge.bytes += cost
+    rt.host.html_api.bridge.mail.insert(id, FrameMail { sender: from, origin: move origin, wanted: move target, graph: move graph, cost })
+    rt.host.schedule(.FrameMessage, id, 0, false)
+    let last = rt.host.scheduler.alarms.len() - 1
+    rt.host.scheduler.alarms[last].doc = to
+}
+
+priv fn receive_frame_message(mut rt: js.Runtime, id: u32) fails { js.Throw } {
+    let .Some(mail) = rt.host.html_api.bridge.mail.remove(id) else { return }
+    rt.host.html_api.bridge.bytes -= mail.cost
+    if frame_current(rt.host, rt.host.at) != rt.host.at || rt.host.view.phase is .Empty { return }
+    if mail.wanted == "/" {
+        if !frame_access(rt.host, mail.sender, rt.host.at) { return }
+    } else if mail.wanted != "*" && (mail.wanted == "null" || frame_origin(rt.host, rt.host.at) != mail.wanted) { return }
+    let source = peer_window(mut rt, mail.sender)?
+    // Some things can't leave their agent cluster: the receiver learns that something came.
+    let bad = mail.graph.close && !same_cluster(rt.host, mail.sender, rt.host.at)
+    let (data, ports) = if bad { (js.NULL, rt.new_array([])) } else { unpack_fields(mut rt, mut mail.graph)? }
+    let payload = message_object(mut rt, data, mail.origin, source, ports)
+    let event = new_event(mut rt, CLS_MESSAGE_EVENT, if bad { "messageerror" } else { "message" }, EventInit {})
+    rt.host.slots.event.at[event.ix].data = move payload
+    let _ = dispatch_event(mut rt, WINDOW, event, true)
+}

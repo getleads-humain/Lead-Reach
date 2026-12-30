@@ -1,0 +1,240 @@
+/// Resolved values: what `getComputedStyle` answers, taking sizes and offsets from layout.
+namespace web
+
+/// A computed style lists its properties only for an element in the document.
+priv fn computed_list(h: Host, n: base.NodeId) -> bool { h.doc.is_connected(n) }
+
+priv fn px(x: f32) -> str { "${css.num_text(x.to_f64())}px" }
+
+/// The style of an element, or of a pseudo-element even if it doesn't show.
+pub fn pseudo_id(mut h: Host, n: base.NodeId, pseudo: css.Pseudo) -> u32 {
+    if pseudo is .None { css.style_id(h.view.styles, n, pseudo) } else { h.view.css.ask_pseudo(mut h.doc, mut h.view.styles, n, pseudo) }
+}
+
+/// The resolved value of property `p` of `n` or of one of its pseudo-elements.
+pub fn resolved(mut h: Host, n: base.NodeId, pseudo: css.Pseudo, p: u16) -> str {
+    if p == 0 || !computed_list(h, n) { return "" }
+    h.ensure_style()
+    // Layout measures the containers, and may style what is in them again. Fonts can do the same to an em
+    // value which currently looks like a literal px. Resolve the ID afterwards.
+    if h.view.styles.sized_by_container(h.doc, n, pseudo) || !h.view.styles.size_parents.is_empty() { h.layout_for("computed") }
+    let id = pseudo_id(mut h, n, pseudo)
+    // A pseudo-element with no rules of its own: what it would inherit.
+    if id == css.NO_STYLE {
+        if pseudo is .None { return "" }
+        return css.unstyled_text(h.view.styles, n, p)
+    }
+    if css.is_short(p) {
+        let parts: Vec<str> = []
+        let i: u16 = 0
+        loop {
+            let q = css.short_long(p, i)
+            if q == 0 { break }
+            // Layout for one of them may have styled containers again.
+            parts.push(resolved_long(mut h, n, pseudo, pseudo_id(mut h, n, pseudo), q))
+            i += 1
+        }
+        return css.computed_short(p, parts)
+    }
+    resolved_long(mut h, n, pseudo, id, p)
+}
+
+priv fn resolved_long(mut h: Host, n: base.NodeId, pseudo: css.Pseudo, id: u32, long: u16) -> str {
+    if id == css.NO_STYLE { return "" }
+    let p = css.physical_in(h.view.styles, id, long)
+    let used = match p {
+        css.prop.WIDTH | css.prop.HEIGHT | css.prop.TOP | css.prop.RIGHT | css.prop.BOTTOM | css.prop.LEFT | css.prop.TRANSFORM => true
+        css.prop.TRANSFORM_ORIGIN | css.prop.PERSPECTIVE_ORIGIN => true
+        css.prop.GRID_TEMPLATE_COLUMNS | css.prop.GRID_TEMPLATE_ROWS => h.view.styles.pool[id].display is .Grid | .InlineGrid
+        _ => (p >= css.prop.MARGIN_TOP && p <= css.prop.MARGIN_LEFT) || (p >= css.prop.PADDING_TOP && p <= css.prop.PADDING_LEFT)
+    }
+    if used && !(h.view.styles.pool[id].display is .None | .Contents) {
+        if h.o.layout_mode is .Demand | .Batch && h.view.layout_dirty && pseudo is .None &&
+            h.view.styles.font_lengths.is_empty() && h.cssom.anims.is_empty() {
+            if h.view.styles.pool[id].position is .Static &&
+                p is css.prop.TOP | css.prop.RIGHT | css.prop.BOTTOM | css.prop.LEFT {
+                return css.computed_text(h.view.styles,n,pseudo,css.PROP_NAMES[p])
+            }
+            if (p == css.prop.WIDTH || p == css.prop.HEIGHT) &&
+                !h.view.images.contains(n.ix) && !h.view.frames.contains(n.ix) &&
+                layout.definite_extent(h.doc,h.view.styles,n,id,p == css.prop.WIDTH) is .Some(value) {
+                let answer = px(value)
+                // No box (e.g. a closed details subtree) falls back to
+                // the computed serialization. Both outcomes must agree.
+                if answer == css.computed_text(h.view.styles,n,pseudo,css.PROP_NAMES[p]) {
+                    if h.o.check_layout {
+                        if used_value(mut h,n,pseudo,id,p) is .Some(t) { assert answer == t }
+                    }
+                    return answer
+                }
+            }
+        }
+        if used_value(mut h, n, pseudo, id, p) is .Some(t) { return t.clone() }
+        let _ = pseudo_id(mut h, n, pseudo)
+    }
+    css.computed_text(h.view.styles, n, pseudo, css.PROP_NAMES[p])
+}
+
+/// The box of `n`, or of its `::before` or `::after`.
+pub fn pseudo_box(h: Host, n: base.NodeId, pseudo: css.Pseudo) -> u32 {
+    if n.ix >= h.view.tree.of_node.len() { return layout.NONE }
+    let b = h.view.tree.of_node[n.ix]
+    if pseudo is .None || b == layout.NONE { return b }
+    let c = h.view.tree.boxes[b].first
+    while c != layout.NONE {
+        if h.view.tree.boxes[c].pseudo == pseudo && h.view.tree.boxes[c].node == n { return c }
+        c = h.view.tree.boxes[c].next
+    }
+    layout.NONE
+}
+
+priv fn used_value(mut h: Host, n: base.NodeId, pseudo: css.Pseudo, id: u32, p: u16) -> Option<str> {
+    let z = h.view.styles.texts[h.view.styles.pool[id].text].zoom
+    // Lengths that depend on nothing need no layout.
+    if p >= css.prop.PADDING_TOP && p <= css.prop.PADDING_LEFT {
+        if h.view.styles.pool[id].padding[p - css.prop.PADDING_TOP] is .Px(x) { return .Some(px(x/z)) }
+    }
+    if p >= css.prop.MARGIN_TOP && p <= css.prop.MARGIN_LEFT {
+        if h.view.styles.pool[id].margin[p - css.prop.MARGIN_TOP] is .Len(.Px(x)) { return .Some(px(x/z)) }
+    }
+    if p == css.prop.TRANSFORM && css.separate_transforms(h.view.styles, id) == h.view.styles.pool[id].transform.len() { return .Some("none") }
+    h.layout_for("computed")
+    // Sizes of containers may have made other styles.
+    let id = pseudo_id(mut h, n, pseudo)
+    let b = pseudo_box(h, n, pseudo)
+    if b == layout.NONE || id == css.NO_STYLE { return .None }
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    let s: view css.ComputedStyle = h.view.styles.pool[id]
+    if p is css.prop.GRID_TEMPLATE_COLUMNS | css.prop.GRID_TEMPLATE_ROWS { return tracks_text(h, b, p == css.prop.GRID_TEMPLATE_COLUMNS) }
+    if p == css.prop.TRANSFORM {
+        if x.kind is .Inline { return .Some("none") }
+        // `translate`, `rotate` and `scale` are properties of their own and don't show here.
+        let ops = s.transform.view_of()[css.separate_transforms(h.view.styles, id)..s.transform.len()]
+        if css.spatial(ops) {
+            let m = css.spatial_matrix(h.view.styles, ops, x.w, x.h)
+            if !css.in_plane(m) { return .Some(css.matrix3d_text(m)) }
+        }
+        return .Some(matrix_text(ops_matrix(h.view.styles, ops, x.w, x.h)))
+    }
+    if p == css.prop.TRANSFORM_ORIGIN {
+        if x.kind is .Inline { return .None }
+        let deep = ""
+        if h.view.styles.resolved[id].props.get_view(p) is .Some(.Seq(xs)) && xs.len() == 2 && xs[0] is .Seq(_) && xs[1] is .Dim { v, .. } && v != 0.0 { deep = " ${px(v.to_f32()/z)}" }
+        return .Some("${px(h.view.styles.resolve(s.transform_origin.0, x.w)/z)} ${px(h.view.styles.resolve(s.transform_origin.1, x.h)/z)}$deep")
+    }
+    if p == css.prop.PERSPECTIVE_ORIGIN {
+        if x.kind is .Inline { return .None }
+        let (w, h2) = (x.w, x.h)
+        let at = (css.Len.Pct(50.0), css.Len.Pct(50.0))
+        if h.view.styles.resolved[id].props.get_view(p) is .Some(v) {
+            let v = v.clone()
+            at = css.origin_of(mut h.view.styles, v)
+        }
+        return .Some("${px(h.view.styles.resolve(at.0, w)/z)} ${px(h.view.styles.resolve(at.1, h2)/z)}")
+    }
+    if p == css.prop.WIDTH || p == css.prop.HEIGHT {
+        if x.kind is .Inline | .TableColumn { return .None }
+        let w = p == css.prop.WIDTH
+        let whole = if w { x.w } else { x.h }
+        if !(s.box_sizing is .BorderBox) {
+            whole -= if w { x.border.l + x.border.r + x.padding.l + x.padding.r } else { x.border.t + x.border.b + x.padding.t + x.padding.b }
+        }
+        return .Some(px(std.f32.max(whole, 0.0)/z))
+    }
+    if p >= css.prop.MARGIN_TOP && p <= css.prop.MARGIN_LEFT { return .Some(px(edge(x.margin, (p - css.prop.MARGIN_TOP).to_u32())/z)) }
+    if p >= css.prop.PADDING_TOP && p <= css.prop.PADDING_LEFT { return .Some(px(edge(x.padding, (p - css.prop.PADDING_TOP).to_u32())/z)) }
+    // Insets.
+    if s.position is .Static { return .None }
+    let side = (p - css.prop.TOP).to_u32()
+    let c = if x.origin == layout.NONE { 0 } else { x.origin }
+    if s.position is .Absolute | .Fixed {
+        let o: view layout.LBox = h.view.tree.boxes[c]
+        let pw = o.w - o.border.l - o.border.r
+        let ph = o.h - o.border.t - o.border.b
+        // What is given stands, even when the box can't honour both sides.
+        if s.inset[side] is .Len(l) { return .Some(px(h.view.styles.resolve(l, if side == 0 || side == 2 { ph } else { pw })/z)) }
+        return .Some(px((match side {
+            0 => x.y - x.margin.t - o.border.t
+            1 => pw - (x.x - o.border.l) - x.w - x.margin.r
+            2 => ph - (x.y - o.border.t) - x.h - x.margin.b
+            _ => x.x - x.margin.l - o.border.l
+        })/z))
+    }
+    let parent = x.parent
+    if parent == layout.NONE { return .None }
+    let o: view layout.LBox = h.view.tree.boxes[parent]
+    let vertical = side == 0 || side == 2
+    let whole = if vertical { o.h - o.border.t - o.border.b - o.padding.t - o.padding.b } else { o.w - o.border.l - o.border.r - o.padding.l - o.padding.r }
+    let mine = s.inset[side]
+    let other = s.inset[(side + 2) % 4]
+    if mine is .Len(l) { return .Some(px(h.view.styles.resolve(l, whole)/z)) }
+    if s.position is .Sticky { return .Some("auto") }
+    if other is .Len(l) { return .Some(px(0.0 - h.view.styles.resolve(l, whole)/z)) }
+    .Some("0px")
+}
+/// Used track sizes with the names of the lines between them.
+priv fn tracks_text(h: Host, b: u32, columns: bool) -> Option<str> {
+    for g in h.view.tree.grids {
+        if g.box != b { continue }
+        let sizes: view Vec<f32> = if columns { g.columns } else { g.rows }
+        let names: view Vec<Vec<base.Atom>> = if columns { g.column_names } else { g.row_names }
+        if sizes.is_empty() { return .Some("none") }
+        let out: Vec<str> = []
+        for i in 0..sizes.len() + 1 {
+            if i < names.len() && !names[i].is_empty() {
+                let words: Vec<str> = []
+                for a in names[i] { words.push(css.ident_text(h.doc.atoms.text(a))) }
+                out.push("[${std.text.join(words, " ")}]")
+            }
+            if i < sizes.len() { out.push(px(sizes[i])) }
+        }
+        return .Some(std.text.join(out, " "))
+    }
+    .None
+}
+priv fn edge(e: base.Edges, i: u32) -> f32 {
+    match i { 0 => e.t, 1 => e.r, 2 => e.b, _ => e.l }
+}
+
+/// Transform functions for a border box of this size, about its top left corner,
+/// without the origin.
+pub fn ops_matrix(st: css.Styles, ops: [css.TransformOp], w: f32, h: f32) -> base.Affine {
+    if css.spatial(ops) { return css.transform_matrix(st,ops,w,h) }
+    let m = base.IDENTITY
+    for op in ops {
+        m = m.mul(match op {
+            .Translate(x, y) => base.Affine { e: st.resolve(x, w), f: st.resolve(y, h), ..base.IDENTITY }
+            .Scale(x, y) => base.Affine { a: x, d: y, ..base.IDENTITY }
+            .Rotate(d) => rotation(d.to_f64())
+            .Skew(x, y) => base.Affine { c: std.f64.tan(x.to_f64() * RAD).to_f32(), b: std.f64.tan(y.to_f64() * RAD).to_f32(), ..base.IDENTITY }
+            .Matrix(k) => k
+            .Matrix3d(k) => css.flat_matrix(k)
+        })
+    }
+    m
+}
+priv const RAD: f64 = 0.017453292519943295
+priv fn rotation(deg: f64) -> base.Affine {
+    // Quarter turns are exact.
+    let q = deg / 90.0
+    let s = std.f64.sin(deg * RAD)
+    let c = std.f64.cos(deg * RAD)
+    if q == std.f64.floor(q) && q.abs() < 1.0e9 {
+        let k = ((q.to_i64() % 4) + 4) % 4
+        s = if k == 1 { 1.0 } else if k == 3 { -1.0 } else { 0.0 }
+        c = if k == 0 { 1.0 } else if k == 2 { -1.0 } else { 0.0 }
+    }
+    base.Affine { a: c.to_f32(), b: s.to_f32(), c: (0.0 - s).to_f32(), d: c.to_f32(), e: 0.0, f: 0.0 }
+}
+pub fn matrix_text(m: base.Affine) -> str {
+    let out = "matrix("
+    let v: [f32; 6] = [m.a, m.b, m.c, m.d, m.e, m.f]
+    for i in 0..6 {
+        if i > 0 { out.push(", ") }
+        // Sines and cosines leave dust where they should be 0.
+        let x = v[i].to_f64()
+        css.push_num(mut out, if x.abs() < 1.0e-7 { 0.0 } else { x })
+    }
+    out.push(")")
+    out
+}

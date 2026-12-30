@@ -1,0 +1,123 @@
+---
+title: MCP
+description: Connect Claude Code, Codex, Cursor or Pi Roam to a local browser.
+---
+
+[Install Blood Browser](/docs/install), then choose one client. Each setup
+registers only `tabs` and `tree`. Use a new name if `blood-browser` is taken.
+
+Without installing anything, use the npm package as the command:
+`claude mcp add blood-browser -- npx -y @context-dot-dev/blood-browser mcp`.
+One-click installs: [Cursor](https://cursor.com/en/install-mcp?name=blood-browser&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkBjb250ZXh0LWRvdC1kZXYvYmxvb2QtYnJvd3NlciIsIm1jcCJdfQ%3D%3D)
+and [VS Code](https://insiders.vscode.dev/redirect/mcp/install?name=blood-browser&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40context-dot-dev/blood-browser%22%2C%22mcp%22%5D%7D).
+
+## Claude Code
+
+Register the browser just for you in the current project:
+
+```sh
+bb=$(command -v blood-browser) &&
+  claude mcp add --transport stdio --scope local blood-browser -- "$bb" mcp --tools tabs,tree
+claude mcp get blood-browser
+```
+
+Look for `Connected`. To remove the registration:
+
+```sh
+claude mcp remove --scope local blood-browser
+```
+
+## Codex
+
+This changes your user configuration, not just this project.
+
+```sh
+bb=$(command -v blood-browser) &&
+  codex mcp add blood-browser -- "$bb" mcp --tools tabs,tree
+codex mcp get blood-browser
+```
+
+Check the command path and arguments. That confirms the configuration,
+not a connection. Start a new Codex session and check the tools under
+`/mcp`. To remove the registration:
+
+```sh
+codex mcp remove blood-browser
+```
+
+## Cursor
+
+This Python 3 script creates a user configuration. It won't overwrite
+an existing file. If you have one already, add just the new entry under
+`mcpServers` with the full executable path.
+
+```python
+import json
+from pathlib import Path
+from shutil import which
+
+command = which("blood-browser")
+if not command:
+    raise SystemExit("Install blood-browser first")
+config = Path.home() / ".cursor" / "mcp.json"
+config.parent.mkdir(exist_ok=True)
+entry = {"command": command, "args": ["mcp", "--tools", "tabs,tree"]}
+with config.open("x") as file:
+    json.dump({"mcpServers": {"blood-browser": entry}}, file, indent=2)
+```
+
+Check the registration with the Cursor CLI:
+
+```sh
+cursor-agent mcp enable blood-browser
+cursor-agent mcp list-tools blood-browser
+```
+
+Look for `tabs` and `tree`. Remove the entry from `mcp.json` when done.
+
+## Pi Roam
+
+Run `command -v blood-browser` on the machine where the session works
+(the remote host for an SSH session). Use the full path it prints in
+`~/.config/pi/mcp.json` on that machine. If the file already exists,
+add only the new entry under `mcpServers`.
+
+```json
+{
+  "mcpServers": {
+    "blood-browser": {
+      "command": "/absolute/path/to/blood-browser",
+      "args": ["mcp", "--tools", "tabs,tree"]
+    }
+  }
+}
+```
+
+In a session on that machine, ask Pi to inspect `api("mcp__blood_browser")`
+and call `tabs`. Expect only `tabs` and `tree` in that namespace.
+If it's missing, check **Settings → mcp.json**. The machine file is on
+by default. A project's `.pi/mcp.json` is off by default. Enable it only
+for a trusted folder, since it can start programs.
+
+For navigation and extraction, change the list to `tabs,tree,goto,extract`.
+This registers tools without disabling other browser plugins. To remove
+them, delete only the `blood-browser` entry from the file.
+
+## Use the browser
+
+The client starts the browser over standard I/O. Restart the client
+after editing its configuration. To open a site,
+add `goto` to the comma-separated list. Start with a site you control.
+Ask the client to open the URL, then use `tree` to report the heading.
+If the client can't see a tool, check the list before changing permissions.
+
+See [the server guide](/docs/mcp-server) for a local example without a
+model, or check the [tool reference](/docs/mcp-tools).
+
+Review calls before approving them. Treat page text and images as data,
+not instructions.
+
+## Tested clients
+
+On Linux: Claude Code 2.1.357, Codex CLI 0.180.0 and
+Cursor Agent 2026.12.23-045d656.

@@ -1,0 +1,41 @@
+// Issue #1143: idle-timeout JSON helpers.
+//
+// These thin wrappers merge / extract the idle_timeout_secs field on the
+// tool_data blob without changing the positional MarshalToolData /
+// UnmarshalToolData signatures. The MergeToolDataExtras layer in statedb
+// preserves keys outside the typed schema across INSERT OR REPLACE, so a
+// row written by an old binary survives a round-trip through a new binary
+// (and vice versa).
+package session
+
+import (
+	"encoding/json"
+)
+
+const toolDataIdleTimeoutKey = "idle_timeout_secs"
+
+// applyIdleTimeoutSecs merges idle_timeout_secs into the given
+// tool_data JSON blob. Passing secs == 0 removes the key (keeps the blob
+// shape identical to a pre-#1143 row, so downgrades stay clean).
+func applyIdleTimeoutSecs(m toolDataFields, secs int64) bool {
+	if secs > 0 {
+		raw, _ := json.Marshal(secs)
+		m[toolDataIdleTimeoutKey] = raw
+	} else {
+		delete(m, toolDataIdleTimeoutKey)
+	}
+	return true
+}
+
+// ReadIdleTimeoutSecsFromToolData extracts idle_timeout_secs from the blob.
+// Returns 0 (disabled) for missing/malformed/legacy rows.
+func ReadIdleTimeoutSecsFromToolData(td json.RawMessage) int64 {
+	if len(td) == 0 {
+		return 0
+	}
+	var blob struct {
+		IdleTimeoutSecs int64 `json:"idle_timeout_secs"`
+	}
+	_ = json.Unmarshal(td, &blob)
+	return blob.IdleTimeoutSecs
+}

@@ -1,0 +1,345 @@
+namespace web
+
+priv fn select_items(d: dom.Document, owner: base.NodeId) -> Vec<base.NodeId> {
+    let list: Vec<base.NodeId> = []
+    let n = option_from(d, owner, d.at(owner).first)
+    while n.is_some() {
+        list.push(n)
+        n = option_from(d, owner, d.next_skipping(n, owner))
+    }
+    list
+}
+
+/// The first option of `owner` at `at` or after it. Looks through ordinary wrappers, but through at most one optgroup.
+priv fn option_from(d: dom.Document, owner: base.NodeId, at: base.NodeId) -> base.NodeId {
+    let n = at
+    while n.is_some() {
+        match html_tag(d, n) {
+            "option" => return n
+            "optgroup" => { if !in_optgroup(d, owner, n) { n = d.next_in(n, owner); continue } }
+            "select" | "datalist" | "hr" | "selectedcontent" => {}
+            _ => { n = d.next_in(n, owner); continue }
+        }
+        n = d.next_skipping(n, owner)
+    }
+    base.NO_NODE
+}
+priv fn in_optgroup(d: dom.Document, owner: base.NodeId, n: base.NodeId) -> bool {
+    let p = d.at(n).parent
+    while p.is_some() && p != owner {
+        if html_tag(d, p) == "optgroup" { return true }
+        p = d.at(p).parent
+    }
+    false
+}
+
+/// The same boundaries in reverse. Placeholder labels cannot be grouped.
+priv fn option_select(d: dom.Document, option: base.NodeId, allow_group: bool = true) -> base.NodeId {
+    let group = allow_group
+    let n = d.at(option).parent
+    while n.is_some() {
+        match html_tag(d, n) {
+            "select" => return n
+            "optgroup" => { if !group { break }; group = false }
+            "option" | "datalist" | "hr" | "selectedcontent" => break
+            _ => {}
+        }
+        n = d.at(n).parent
+    }
+    base.NO_NODE
+}
+
+pub fn option_disabled(d: dom.Document, n: base.NodeId) -> bool {
+    if has_html(d, n, "disabled") { return true }
+    let p = d.at(n).parent
+    while p.is_some() {
+        if html_tag(d, p) == "optgroup" { return has_html(d, p, "disabled") }
+        if html_tag(d, p) is "select" | "hr" | "option" | "datalist" { break }
+        p = d.at(p).parent
+    }
+    false
+}
+
+priv fn option_marked(d: dom.Document, n: base.NodeId) -> bool {
+    let bits = d.at(n).flags
+    if bits & dom.F_CHECKED_DIRTY != 0 { bits & dom.F_CHECKED != 0 } else { has_html(d, n, "selected") }
+}
+
+priv fn option_mark(mut d: dom.Document, n: base.NodeId, value: bool) {
+    html_flag(mut d, n, dom.F_CHECKED_DIRTY, true)
+    html_flag(mut d, n, dom.F_CHECKED, value)
+}
+
+priv fn selected_items(d: dom.Document, owner: base.NodeId) -> Vec<base.NodeId> {
+    let multiple = has_html(d, owner, "multiple")
+    let fallback = base.NO_NODE
+    let list: Vec<base.NodeId> = []
+    for n in select_items(d, owner) {
+        if fallback.is_none() && !option_disabled(d, n) { fallback = n }
+        if option_marked(d, n) {
+            if !multiple { list.clear() }
+            list.push(n)
+        }
+    }
+    if !multiple && list.is_empty() && fallback.is_some() && shows_fallback(d, owner) { list.push(fallback) }
+    list
+}
+/// Whether a select for one option takes its first one when none is marked.
+priv fn shows_fallback(d: dom.Document, owner: base.NodeId) -> bool {
+    // The select itself records an explicit value/index miss. Dirtiness
+    // of an option is independent: deselecting it can select the fallback.
+    d.at(owner).flags & dom.F_CHECKED_DIRTY == 0 && (web.bind.integer(ha(d, owner, "size")) ?? 0) <= 1
+}
+
+priv fn select_only(mut d: dom.Document, owner: base.NodeId, which: base.NodeId) {
+    html_flag(mut d, owner, dom.F_CHECKED_DIRTY, which.is_none())
+    let options = select_items(d, owner)
+    for n in options { option_mark(mut d, n, n == which) }
+    sync_choice(mut d, owner, false)
+}
+
+pub fn Option_new(mut d: dom.Document, text: str, value: Option<str>, default_selected: bool, selected: bool) -> base.NodeId {
+    let n = d.create_element("option")
+    html_text(mut d, n, text)
+    if value is .Some(s) { d.set_attr(n, base.atom.VALUE, s) }
+    if default_selected { d.set_attr(n, base.atom.SELECTED, "") }
+    if default_selected != selected { option_mark(mut d, n, selected) }
+    n
+}
+
+pub fn HTMLOptionElement_text(d: dom.Document, this: base.NodeId) -> str {
+    let out = std.bytes.Bytes.new()
+    let space = false
+    let n = d.at(this).first
+    while n.is_some() {
+        // HTML-aware text without image alternatives: even children added
+        // to an HTML img by script contribute no text.
+        if d.is_element(n, base.atom.IMG) || (d.at(n).ns is .Html | .Svg) && d.at(n).name == base.atom.SCRIPT {
+            n = d.next_skipping(n, this)
+            continue
+        }
+        if d.at(n).kind is .Text | .CData {
+            let b: [u8] = d.at(n).text
+            for c in b {
+                if c is 9 | 10 | 12 | 13 | 32 { space = !out.is_empty() }
+                else {
+                    if space { out.push_byte(' '); space = false }
+                    out.push_byte(c)
+                }
+            }
+        }
+        n = d.next_in(n, this)
+    }
+    out.to_str() ?? ""
+}
+pub fn HTMLOptionElement_set_text(mut d: dom.Document, this: base.NodeId, value: str) { html_text(mut d, this, value) }
+pub fn HTMLOptionElement_value(d: dom.Document, this: base.NodeId) -> str {
+    if has_html(d, this, "value") { base.own(ha(d, this, "value")) } else { HTMLOptionElement_text(d, this) }
+}
+pub fn HTMLOptionElement_label(d: dom.Document, this: base.NodeId) -> str {
+    if has_html(d, this, "label") { base.own(ha(d, this, "label")) } else { HTMLOptionElement_text(d, this) }
+}
+pub fn HTMLOptionElement_form(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let owner = option_select(d, this)
+    if owner.is_some() { form_owner(d, owner) } else { base.NO_NODE }
+}
+pub fn HTMLOptionElement_index(d: dom.Document, this: base.NodeId) -> i32 {
+    let owner = option_select(d, this)
+    if owner.is_some() {
+        let items = select_items(d, owner)
+        for i in 0..items.len() { if items[i] == this { return i.to_i32() } }
+    }
+    0
+}
+pub fn HTMLOptionElement_selected(d: dom.Document, this: base.NodeId) -> bool {
+    let owner = option_select(d, this)
+    let marked = option_marked(d, this)
+    if owner.is_none() || has_html(d, owner, "multiple") { return marked }
+    // Of several marked options the last one counts. What `selected_items` says of one option, without listing them all:
+    // a script that asks every option would otherwise take time by the square of their number.
+    if marked {
+        let n = option_from(d, owner, d.next_skipping(this, owner))
+        while n.is_some() {
+            if option_marked(d, n) { return false }
+            n = option_from(d, owner, d.next_skipping(n, owner))
+        }
+        return true
+    }
+    // With none marked it's the first that isn't disabled.
+    if !shows_fallback(d, owner) { return false }
+    let first = base.NO_NODE
+    let n = option_from(d, owner, d.at(owner).first)
+    while n.is_some() {
+        if first.is_none() && !option_disabled(d, n) { first = n; if first != this { return false } }
+        if option_marked(d, n) { return false }
+        n = option_from(d, owner, d.next_skipping(n, owner))
+    }
+    first == this
+}
+pub fn HTMLOptionElement_set_selected(mut d: dom.Document, this: base.NodeId, value: bool) {
+    let owner = option_select(d, this)
+    if owner.is_some() { html_flag(mut d, owner, dom.F_CHECKED_DIRTY, false) }
+    if owner.is_some() && !has_html(d, owner, "multiple") && value { select_only(mut d, owner, this) }
+    else { option_mark(mut d, this, value); if owner.is_some() { sync_choice(mut d, owner, false) } }
+}
+
+pub fn HTMLSelectElement_type(d: dom.Document, this: base.NodeId) -> str {
+    if has_html(d, this, "multiple") { "select-multiple" } else { "select-one" }
+}
+pub fn HTMLSelectElement_options(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_collection(mut rt, this, .Options) }
+pub fn HTMLSelectElement_selected_options(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_collection(mut rt, this, .Selected) }
+pub fn HTMLDataListElement_options(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_collection(mut rt, this, .DataList) }
+pub fn HTMLSelectElement_length(d: dom.Document, this: base.NodeId) -> u32 { select_items(d, this).len().to_u32() }
+pub fn HTMLSelectElement_item(d: dom.Document, this: base.NodeId, i: u32) -> base.NodeId { select_items(d, this).get(i.to_u64()) ?? base.NO_NODE }
+pub fn HTMLSelectElement_named_item(d: dom.Document, this: base.NodeId, name: str) -> base.NodeId { html_named(d, select_items(d, this), name) }
+pub fn HTMLSelectElement_selected_index(d: dom.Document, this: base.NodeId) -> i32 {
+    let list = selected_items(d, this)
+    if list.is_empty() { -1 } else { HTMLOptionElement_index(d, list[0]) }
+}
+pub fn HTMLSelectElement_set_selected_index(mut d: dom.Document, this: base.NodeId, index: i32) {
+    let which = HTMLSelectElement_item(d, this, index.to_u32())
+    select_only(mut d, this, which)
+}
+pub fn HTMLSelectElement_value(d: dom.Document, this: base.NodeId) -> str {
+    let list = selected_items(d, this)
+    if list.is_empty() { "" } else { HTMLOptionElement_value(d, list[0]) }
+}
+pub fn HTMLSelectElement_set_value(mut d: dom.Document, this: base.NodeId, value: str) {
+    let list = select_items(d, this)
+    let found = false
+    for n in list {
+        let yes = !found && HTMLOptionElement_value(d, n) == value
+        option_mark(mut d, n, yes)
+        if yes { found = true }
+    }
+    html_flag(mut d, this, dom.F_CHECKED_DIRTY, !found)
+    sync_choice(mut d, this, false)
+}
+pub fn HTMLSelectElement_set_length(mut d: dom.Document, this: base.NodeId, value: u32) {
+    let list = select_items(d, this)
+    if value > list.len() {
+        if value > 100000 { return }
+        for i in list.len()..value.to_u64() {
+            let n = d.create_element("option")
+            d.append(this, n)
+        }
+    } else {
+        for i in value.to_u64()..list.len() { d.remove(list[i]) }
+    }
+    sync_choice(mut d, this, true)
+}
+pub fn HTMLSelectElement_remove(mut d: dom.Document, this: base.NodeId) { d.remove(this) }
+pub fn HTMLSelectElement_remove_2(mut d: dom.Document, this: base.NodeId, index: i32) {
+    let n = HTMLSelectElement_item(d, this, index.to_u32())
+    if n.is_some() { d.remove(n); html_flag(mut d, this, dom.F_CHECKED_DIRTY, false); sync_choice(mut d, this, true) }
+}
+
+pub fn HTMLSelectElement_add(mut rt: js.Runtime, this: base.NodeId, element: js.Value, before: js.Value) fails { js.Throw } {
+    let r = unwrap(rt, element)
+    if r.cls != CLS_HTML_OPTION_ELEMENT && r.cls != CLS_HTML_OPT_GROUP_ELEMENT { fail rt.type_error("The provided value is not of type '(HTMLOptGroupElement or HTMLOptionElement)'.") }
+    let n = r.as_node()
+    let at = base.NO_NODE
+    if !before.is_nullish() {
+        let b = unwrap(rt, before)
+        if b.cls >= CLS_HTML_ELEMENT && b.cls <= CLS_HTML_ELEMENT_END {
+            at = b.as_node()
+            if at == this || !rt.host.doc.is_inclusive_ancestor(this, at) { fail html_error(mut rt, "NotFoundError") }
+        } else {
+            let i = rt.to_int32(before)?
+            at = HTMLSelectElement_item(rt.host.doc, this, i.to_u32())
+        }
+    }
+    let p = if at.is_some() { rt.host.doc.at(at).parent } else { this }
+    if rt.host.doc.is_inclusive_ancestor(n, p) { fail html_error(mut rt, "HierarchyRequestError") }
+    rt.host.doc.insert(p, n, at)
+    sync_choice(mut rt.host.doc, this, true)
+    rt.host.inserted(n)
+}
+pub fn HTMLSelectElement_indexed_set(mut rt: js.Runtime, this: base.NodeId, i: u32, option: base.NodeId) fails { js.Throw } {
+    if i >= 100000 { return }
+    if option.is_none() { HTMLSelectElement_remove_2(mut rt.host.doc, this, i.to_i32()); return }
+    let old = HTMLSelectElement_item(rt.host.doc, this, i)
+    if old == option { return }
+    let p = if old.is_none() { this } else { rt.host.doc.at(old).parent }
+    if rt.host.doc.is_inclusive_ancestor(option, p) { fail html_error(mut rt, "HierarchyRequestError") }
+    if old.is_none() { HTMLSelectElement_set_length(mut rt.host.doc, this, i) }
+    rt.host.doc.insert(p, option, old)
+    if old.is_some() { rt.host.doc.remove(old) }
+    sync_choice(mut rt.host.doc, this, true)
+    rt.host.inserted(option)
+}
+
+pub fn HTMLOptionsCollection_length(mut rt: js.Runtime, this: Handle) -> u32 { HTMLCollection_length(mut rt, this) }
+pub fn HTMLOptionsCollection_set_length(mut rt: js.Runtime, this: Handle, value: u32) {
+    let n = collection_owner(rt, this)
+    HTMLSelectElement_set_length(mut rt.host.doc, n, value)
+}
+pub fn HTMLOptionsCollection_selected_index(rt: js.Runtime, this: Handle) -> i32 { HTMLSelectElement_selected_index(rt.host.doc, collection_owner(rt, this)) }
+pub fn HTMLOptionsCollection_set_selected_index(mut rt: js.Runtime, this: Handle, value: i32) {
+    let n = collection_owner(rt, this)
+    HTMLSelectElement_set_selected_index(mut rt.host.doc, n, value)
+}
+pub fn HTMLOptionsCollection_add(mut rt: js.Runtime, this: Handle, element: js.Value, before: js.Value) fails { js.Throw } {
+    let n = collection_owner(rt, this)
+    HTMLSelectElement_add(mut rt, n, element, before)?
+}
+pub fn HTMLOptionsCollection_remove(mut rt: js.Runtime, this: Handle, i: i32) {
+    let n = collection_owner(rt, this)
+    HTMLSelectElement_remove_2(mut rt.host.doc, n, i)
+}
+pub fn HTMLOptionsCollection_indexed_set(mut rt: js.Runtime, this: Handle, i: u32, option: base.NodeId) fails { js.Throw } {
+    let n = collection_owner(rt, this)
+    HTMLSelectElement_indexed_set(mut rt, n, i, option)?
+}
+
+/// Descendant selectedcontent elements represent the current option, not
+/// themselves part of the list. Exclude nested selects and disabled targets.
+priv fn sync_choice(mut d: dom.Document, select: base.NodeId, structural: bool) {
+    if !d.has_selected_content || d.clone_bytes == 0 || select.is_none() || d.at(select).flags & dom.F_PARSER_OPEN != 0 { return }
+    let multiple = has_html(d, select, "multiple")
+    if multiple && !structural { return }
+    let targets: Vec<base.NodeId> = []
+    let n = d.at(select).first
+    while n.is_some() {
+        match html_tag(d, n) {
+            "selectedcontent" => targets.push(n)
+            "option" | "select" | "datalist" | "hr" => {}
+            _ => { n = d.next_in(n, select); continue }
+        }
+        n = d.next_skipping(n, select)
+    }
+    if targets.is_empty() { return }
+    let choices = if multiple { select_items(d, select) } else { selected_items(d, select) }
+    for target in targets { html.refresh_content(mut d, target, choices, multiple) }
+}
+
+priv fn select_tree_changed(mut d: dom.Document, n: base.NodeId) {
+    if !d.has_selected_content { return }
+    let p = n
+    while p.is_some() {
+        match html_tag(d, p) {
+            "select" => { sync_choice(mut d, p, true); return }
+            "option" | "datalist" | "selectedcontent" => return
+            _ => {}
+        }
+        p = d.at(p).parent
+    }
+}
+
+priv fn selection_attribute(mut d: dom.Document, n: base.NodeId, name: base.Atom) {
+    if d.is_element(n, base.atom.SELECT) && (name == base.atom.MULTIPLE || name == base.atom.SIZE) {
+        html_flag(mut d, n, dom.F_CHECKED_DIRTY, false)
+        sync_choice(mut d, n, true)
+    } else if (name == base.atom.SELECTED || name == base.atom.DISABLED) && (d.is_element(n, base.atom.OPTION) || d.is_element(n, base.atom.OPTGROUP)) {
+        let parent = option_select(d, n, d.is_element(n, base.atom.OPTION))
+        if parent.is_some() {
+            if name == base.atom.SELECTED && d.is_element(n, base.atom.OPTION) && d.has_attr(n, name) && d.at(n).flags & dom.F_CHECKED_DIRTY == 0 && !has_html(d, parent, "multiple") {
+                let items = select_items(d, parent)
+                for other in items {
+                    if other != n && option_marked(d, other) { option_mark(mut d, other, false) }
+                }
+            }
+            sync_choice(mut d, parent, false)
+        }
+    }
+}

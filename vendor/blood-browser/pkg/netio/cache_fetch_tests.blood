@@ -1,0 +1,85 @@
+namespace net
+
+test "private HTTP cache: age, freshness directives and status heuristics" {
+    let h:Vec<Header> = [Header { name:"cache-control",value:"private, max-age=100" },Header { name:"age",value:"40" }]
+    assert lifetime(h,404,1000) == 1060
+    assert cache_seconds("max-age=5, max-age=60","max-age") == .Some(0)
+    let validators:Vec<Header> = [Header { name:"last-modified",value:"Thu, 01 Jan 1970 00:01:40 GMT" }]
+    assert lifetime(validators,203,1000) == 1090
+    assert lifetime(validators,502,1000) == 1000
+    let m = Metadata { url:"https://a.test/",reason:"Not Found",status:404,headers:h.clone(),vary:[],stored:1000,age:40,until:1060,disk:false }
+    let req = Request { url:m.url.clone() }
+    assert cache_reusable(m,req,.Default,1050)
+    req.headers = [Header { name:"cache-control",value:"max-age=70" }]
+    assert !cache_reusable(m,req,.Default,1050)
+    req.headers[0].value = "max-stale=5"
+    assert cache_reusable(m,req,.Default,1064)
+    assert !cache_reusable(m,req,.Default,1066)
+}
+
+test "cached GET ranges are half-open, bounded and never accept multipart" {
+    assert cache_range("bytes=1-2",5) == .Some((1,3))
+    assert cache_range("bytes=0-",5) == .Some((0,5))
+    assert cache_range("bytes=-2",5) == .Some((3,5))
+    assert cache_range("bytes=4-100",5) == .Some((4,5))
+    assert cache_range("bytes=4-2",5).is_none()
+    assert cache_range("bytes=5-",5).is_none()
+    assert cache_range("bytes=1-2,4-5",5).is_none()
+}
+
+test "No-Vary-Search only discards authorized parameters and preserves duplicate order" {
+    let a = "https://a.test/p?sort=1&tag=x&tag=y&b=2"
+    let hs:Vec<Header> = [Header {name:"no-vary-search",value:"key-order, params=(\"sort\")"}]
+    assert search_match(a,"https://a.test/p?b=2&tag=x&tag=y",hs)
+    assert !search_match(a,"https://a.test/p?b=2&tag=y&tag=x",hs)
+    assert !search_match(a,"https://b.test/p?b=2&tag=x&tag=y",hs)
+    hs[0].value = "params, except=(\"b\")"
+    assert search_match(a,"https://a.test/p?b=2",hs)
+    assert !search_match(a,"https://a.test/p?b=1",hs)
+    hs[0].value = "params=(\"sort\"), except=(\"b\")"
+    assert !search_match(a,"https://a.test/p?b=2",hs)
+}
+
+test "clean EOF terminates only a complete bodyless HTTP head" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 200 OK\nTest: \t")
+    b.push_byte(11)
+    b.push_str("  \n")
+    let .Some(h) = head_at_eof(mut b,"GET") else { assert false; return }
+    assert h.headers[0].value.len() == 1 && h.headers[0].value.byte(0) == 11
+    let cut = std.bytes.Bytes.new()
+    cut.push_str("HTTP/1.1 200 OK\nContent-Length: 3\n")
+    assert head_at_eof(mut cut,"GET").is_none()
+    let unfinished = std.bytes.Bytes.new()
+    unfinished.push_str("HTTP/1.1 200 OK\nTest: value")
+    assert head_at_eof(mut unfinished,"GET").is_none()
+}
+
+test "redirect cache requires Location and ranges negotiate identity encoding" {
+    let headers:Vec<Header> = [Header {name:"location",value:"/next"}]
+    assert cache_redirect(302,headers) && !cache_redirect(302,[]) && !cache_redirect(200,headers)
+    let url = std.url.parse("https://a.test/p")?
+    let req = Request {url:url.text.clone(),headers:[Header {name:"Range",value:"bytes=0-4"}]}
+    let cfg = Config {}
+    let page = Option.Some(url.clone())
+    let extra:Vec<Header> = []
+    let sent = request_headers(HeaderInput {url,req,method:"GET",config:cfg,page,rel:.Same,origin:"",cookie:"",h2:false,extra})
+    assert header_all(sent,"accept-encoding") == "identity"
+}
+
+test "Cache-Control request directives select no-store and offline lookup" {
+    let req = Request {url:"https://a.test/",headers:[Header {name:"cache-control",value:"no-store"}]}
+    assert fetch_cache_mode(req) == .NoStore
+    req.headers[0].value = "max-stale, Only-If-Cached"
+    assert fetch_cache_mode(req) == .OnlyIfCached
+    req.cache = .Reload
+    assert fetch_cache_mode(req) == .Reload
+}
+
+test "a response that arrives already stale can satisfy a later max-stale" {
+    let headers:Vec<Header> = [Header {name:"cache-control",value:"max-age=90"},Header {name:"age",value:"100"}]
+    let m = Metadata {url:"https://a.test/p",reason:"OK",headers:headers.clone(),vary:[],stored:1000,age:100,until:lifetime(headers,200,1000),disk:false}
+    let req = Request {url:m.url.clone(),headers:[Header {name:"cache-control",value:"max-stale=20"}]}
+    assert m.until==990 && cache_reusable(m,req,.Default,1002)
+    assert !cache_reusable(m,req,.Default,1011)
+}

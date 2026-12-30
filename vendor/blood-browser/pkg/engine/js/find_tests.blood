@@ -1,0 +1,40 @@
+namespace js
+
+test "finding text gives the first place, for every width and length" (seed: u64) {
+    let x = seed | 1
+    let next = 0u64
+    let h: Vec<u8> = []
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17
+    let len = x % 300
+    for _i in 0..len { x ^= x << 13; x ^= x >> 7; x ^= x << 17; h.push((x % 3).to_u8() + 97) }
+    for _k in 0..40 {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17
+        let m = x % 12
+        let n: Vec<u8> = []
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17
+        let from = if len == 0 { 0 } else { x % len }
+        if x & 1024 != 0 && from + m <= len { for i in 0..m { n.push(h[from + i]) } } else { for _i in 0..m { x ^= x << 13; x ^= x >> 7; x ^= x << 17; n.push((x % 3).to_u8() + 97) } }
+        let start = if len == 0 { 0 } else { (x >> 20) % len }
+        let want: Option<u32> = .None
+        let i = start
+        while i + m <= len { if h[i..i + m].eq(n) { want = .Some(i.to_u32()); break }; i += 1 }
+        let hw: Vec<u16> = [b.to_u16() + 1000 for b in h]
+        let nw: Vec<u16> = [b.to_u16() + 1000 for b in n]
+        for got in [find_bytes(h, n, start.to_u32()), find_wide(hw, nw, start.to_u32())] {
+            match got { .At(at) => assert want == .Some(at), .Nowhere => assert want.is_none(), .Slow(_) => assert false }
+        }
+        next += 1
+    }
+    assert next == 40
+}
+
+test "indexOf, includes, split and replace with mixed widths, empty patterns and near misses at every step" {
+    let cases: [(str, str)] = [
+        ("['abc'.indexOf(''), 'abc'.indexOf('',2), 'abc'.indexOf('',9), ''.indexOf(''), ''.includes('a')].join()", "0,2,3,0,false")
+        ("const w='\\u4e00'.repeat(50)+'needle\\u4e01';[w.indexOf('needle'),w.indexOf('\\u4e01'),w.indexOf('needles'),w.includes('dle\\u4e01'),'plain'.includes('\\u4e00')].join()", "50,56,-1,true,false")
+        ("const s='a'.repeat(100000);[s.indexOf('a'.repeat(40)+'b'),s.indexOf('b'+'a'.repeat(40)),(s+'b').indexOf('a'.repeat(40)+'b'),s.indexOf('a'.repeat(64),7)].join()", "-1,-1,99960,7")
+        ("const t='x'.repeat(33)+'ab';[t.indexOf('ab'),t.indexOf('b'),t.indexOf('xab'),t.lastIndexOf('x'),t.indexOf('ab',34),t.includes('ab',33)].join()", "33,34,32,32,-1,true")
+        ("const c='a, b,\\u4e00,, c'.repeat(9);[c.split(',').length,c.split(', ').length,c.split(',',3).join('|'),c.replaceAll(',','').length,'aaaa'.split('aa').length,(('ab').repeat(50000)+'c').split('ab'.repeat(40)+'c').length].join(';')", "37;19;a| b|\u{4e00};54;3;2")
+    ]
+    for c in cases { verify_script(c.0, c.1)? }
+}

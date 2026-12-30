@@ -1,0 +1,105 @@
+namespace web
+
+/// Prefix-free ordering: compare type tags first, then sortable numbers or
+/// terminated sequences. Embedded zeros are data, never sequence terminators.
+priv fn encode_key(mut rt: js.Runtime, v: js.Value, mut out: std.bytes.Bytes, depth: u32) fails { js.Throw } {
+    if depth > 64 || out.len() > 4194304 { fail win_error(mut rt, "DataError", "Key too large") }
+    let kind = rt.class_of(v)
+    if v.is_number() || kind == js.CLASS_DATE {
+        let n = if v.is_number() { v.as_num() } else { rt.hidden(v, 0).as_num() }
+        if n != n { fail win_error(mut rt, "DataError", "Invalid number") }
+        out.push_byte(if v.is_number() { 1 } else { 2 })
+        let bits: u64 = if n == 0.0 { 0 } else { n.to_bits() }
+        out.push_u64_be(if n < 0.0 { ~bits } else { bits ^ 0x8000000000000000 })
+    } else if v.is_string() {
+        out.push_byte(3)
+        let chars = rt.chars(v)
+        if chars.len > 1048576 { fail win_error(mut rt, "DataError", "String key too large") }
+        for i in 0u32..chars.len {
+            out.push_byte(1)
+            out.push_u16_be(rt.unit(chars, i).to_u16())
+        }
+        out.push_byte(0)
+    } else if js.platform_span(rt, v) is .Some(span) {
+        if span.2 > 1048576 { fail win_error(mut rt, "DataError", "Binary key too large") }
+        out.push_byte(4)
+        for i in 0..span.2 { out.push_byte(1); out.push_byte(rt.buffers[span.0][span.1+i]) }
+        out.push_byte(0)
+    } else if kind == js.CLASS_ARRAY {
+        out.push_byte(5)
+        let n = rt.array_len(v.ix())
+        if n > 65536 { fail win_error(mut rt, "DataError", "Array key too large") }
+        for i in 0u32..n {
+            let item = rt.get(v, js.Key.index(i))?
+            encode_key(mut rt, item, mut out, depth + 1)?
+        }
+        out.push_byte(0)
+    } else { fail win_error(mut rt, "DataError", "Not an IndexedDB key") }
+}
+priv fn idb_bytes(mut rt: js.Runtime, v: js.Value) -> Vec<u8> fails { js.Throw } {
+    let b = std.bytes.Bytes.new()
+    encode_key(mut rt, v, mut b, 0)?
+    std.bytes.Bytes.into_vec(move b)
+}
+priv fn key_order(a: [u8], b: [u8]) -> i16 {
+    match std.slice.cmp(a, b) { .Less => -1, .Equal => 0, .Greater => 1 }
+}
+pub fn WindowOrWorkerGlobalScope_indexed_db(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_IDB_FACTORY) }
+pub fn IDBFactory_cmp(mut rt: js.Runtime, a: js.Value, b: js.Value) -> i16 fails { js.Throw } {
+    let first = idb_bytes(mut rt, a)?
+    let second = idb_bytes(mut rt, b)?
+    key_order(first, second)
+}
+
+pub struct IDBKeyRange {
+    priv lower: js.Value = js.UNDEFINED
+    priv upper: js.Value = js.UNDEFINED
+    priv lo: Vec<u8> = []
+    priv hi: Vec<u8> = []
+    priv open_lo: bool = true
+    priv open_hi: bool = true
+}
+pub fn IDBKeyRange.trace(r: IDBKeyRange, mut m: Trace) { m.value(r.lower); m.value(r.upper) }
+pub fn IDBKeyRange_lower(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_key_range.at[this.ix].lower }
+pub fn IDBKeyRange_upper(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_key_range.at[this.ix].upper }
+pub fn IDBKeyRange_lower_open(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.idb_key_range.at[this.ix].open_lo }
+pub fn IDBKeyRange_upper_open(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.idb_key_range.at[this.ix].open_hi }
+pub fn IDBKeyRange_only(mut rt: js.Runtime, x: js.Value) -> Handle fails { js.Throw } {
+    let bytes = idb_bytes(mut rt, x)?
+    let key = idb_key_copy(mut rt, x)?
+    add_idb_key_range(mut rt, IDBKeyRange { lower: key, upper: key, lo: bytes.clone(), hi: move bytes, open_lo: false, open_hi: false })
+}
+pub fn IDBKeyRange_lower_bound(mut rt: js.Runtime, x: js.Value, open: bool) -> Handle fails { js.Throw } {
+    let lo = idb_bytes(mut rt, x)?
+    let lower = idb_key_copy(mut rt, x)?
+    add_idb_key_range(mut rt, IDBKeyRange { lower, lo: move lo, open_lo: open })
+}
+pub fn IDBKeyRange_upper_bound(mut rt: js.Runtime, x: js.Value, open: bool) -> Handle fails { js.Throw } {
+    let hi = idb_bytes(mut rt, x)?
+    let upper = idb_key_copy(mut rt, x)?
+    add_idb_key_range(mut rt, IDBKeyRange { upper, hi: move hi, open_hi: open })
+}
+pub fn IDBKeyRange_bound(mut rt: js.Runtime, a: js.Value, b: js.Value, open_lo: bool, open_hi: bool) -> Handle fails { js.Throw } {
+    let lo = idb_bytes(mut rt, a)?
+    let hi = idb_bytes(mut rt, b)?
+    let order = key_order(lo, hi)
+    if order > 0 || (order == 0 && (open_lo || open_hi)) { fail win_error(mut rt, "DataError", "Empty key range") }
+    let lower = idb_key_copy(mut rt, a)?
+    let upper = idb_key_copy(mut rt, b)?
+    add_idb_key_range(mut rt, IDBKeyRange { lower, upper, lo: move lo, hi: move hi, open_lo, open_hi })
+}
+priv fn idb_contains(r: IDBKeyRange, bytes: [u8]) -> bool {
+    if !r.lo.is_empty() {
+        let c = key_order(bytes, r.lo)
+        if c < 0 || c == 0 && r.open_lo { return false }
+    }
+    if !r.hi.is_empty() {
+        let c = key_order(bytes, r.hi)
+        if c > 0 || c == 0 && r.open_hi { return false }
+    }
+    true
+}
+pub fn IDBKeyRange_includes(mut rt: js.Runtime, this: Handle, key: js.Value) -> bool fails { js.Throw } {
+    let bytes = idb_bytes(mut rt, key)?
+    idb_contains(rt.host.slots.idb_key_range.at[this.ix], bytes)
+}

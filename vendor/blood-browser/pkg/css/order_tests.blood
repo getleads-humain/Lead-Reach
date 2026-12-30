@@ -1,0 +1,21 @@
+namespace css
+
+test "integer order and stacking values round trip without geometry quantization" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    let e = Engine.new(Media {})
+    let decls = Decls.parse("z-index:16777217; order:-16777217")
+    assert decls.get("z-index") == "16777217"
+    assert decls.set("z-index","16777218",false)
+    assert decls.set("opacity","1",false)
+    d.set_attr(h,base.atom.STYLE,decls.serialize())
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"z-index") == "16777218"
+    assert computed_text(st,h,.None,"order") == "-16777217"
+    assert st.pool[st.of_node[h.ix]].order == -16777217
+    d.set_attr(h,base.atom.STYLE,"z-index:99999999999;order:-99999999999")
+    st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"z-index") == "2147483647"
+    assert computed_text(st,h,.None,"order") == "-2147483648"
+}

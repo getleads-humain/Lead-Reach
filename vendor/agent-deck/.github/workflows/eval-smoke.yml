@@ -1,0 +1,277 @@
+# Evaluator harness — smoke tier (per-PR).
+#
+# Runs the `//go:build eval_smoke` suite across the whole module. Budget:
+# 30-60s wall time, blocking. See docs/rfc/EVALUATOR_HARNESS.md (issue #37).
+#
+# The full tier runs in release.yml before a tag is cut; that one can take
+# 3-5 minutes. Keep this file lean.
+
+name: Eval smoke
+
+on:
+  pull_request:
+    paths:
+      - 'tests/eval/**'
+      - 'cmd/agent-deck/feedback_cmd.go'
+      - 'cmd/agent-deck/main.go'
+      - 'internal/ui/feedback_dialog*.go'
+      - 'internal/ui/home*.go'
+      - 'internal/ui/preview*.go'
+      - 'internal/tmux/**'
+      - 'internal/session/instance*.go'
+      - 'internal/feedback/**'
+      - 'internal/session/userconfig.go'
+      - 'scripts/reap-stale-tmux.sh'
+      - 'tests/ci/reap-stale-tmux.test.sh'
+      - '.github/workflows/structure-advisory.yml'
+      - 'tests/ci/structure-advisory-workflow.test.sh'
+      - '.github/workflows/dependabot-automerge.yml'
+      - 'tests/ci/dependabot-automerge-workflow.test.sh'
+      - 'tests/ci/notify-workflows.test.sh'
+      - '.github/workflows/pr-intake.yml'
+      - 'tests/ci/pr-intake-workflow.test.cjs'
+      - '.github/workflows/workflow-lint.yml'
+      - 'tests/ci/workflow-lint-workflow.test.sh'
+      - '.github/workflows/lighthouse-ci.yml'
+      - '.github/workflows/ci-stalled-notify.yml'
+      - 'tests/ci/workflow-hardening-fixes.test.sh'
+      - 'skills/agent-deck/scripts/contributing/self-check.sh'
+      - 'tests/ci/self-check-container-guard.test.sh'
+      - '.github/workflows/eval-smoke.yml'
+      - 'go.mod'
+      - 'go.sum'
+  workflow_dispatch: {}
+  # Nightly backstop (post-tag CI queue): the PR trigger above stays
+  # path-filtered; this run covers changes that reach this code from
+  # outside those paths.
+  schedule: [{ cron: '0 3 * * *' }]
+
+# Every job here builds or launches the agent-deck binary. Since v1.16.7 a
+# TUI or daemon installs a newer release on its own and restarts in place;
+# a release landing mid-run must never hijack a test (issue #2251). The
+# binary also refuses under go test, CI=true and without a TTY, this is the
+# one switch that covers every spawn in this workflow.
+env:
+  AGENTDECK_SKIP_UPDATE_CHECK: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  smoke:
+    name: eval_smoke suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      # tmux ships in every ubuntu-latest image, but pin a sanity check so
+      # a missing binary fails loudly here instead of at Skip() in a test.
+      - name: Verify tmux available
+        run: |
+          which tmux
+          tmux -V
+
+      # zoxide is required by the quick-open picker tests introduced in
+      # #693 (v1.7.54). It's not on ubuntu-latest by default, so install
+      # it here — tests short-circuit on ZoxideAvailable() and otherwise
+      # return empty results, masking any real regression with a false
+      # FAIL across every PR that triggers eval-smoke.
+      - name: Install zoxide
+        run: |
+          bash .github/scripts/apt-install.sh zoxide
+          zoxide --version
+
+      # internal/ui is scoped to its eval cases (every eval_smoke-tagged
+      # test there is named TestEval_*): without -run this also ran the
+      # whole untagged internal/ui suite under -race, which the Go test
+      # shards already cover and which now outlasts the package timeout and the
+      # job limit. tests/eval/session alone takes about 3m, hence 5m.
+      - name: Run eval_smoke suite
+        env:
+          GOTOOLCHAIN: go1.26.12
+        run: |
+          go test -tags eval_smoke -race -count=1 -timeout 5m ./tests/eval/...
+          go test -tags eval_smoke -race -count=1 -timeout 5m -run '^TestEval_' ./internal/ui/...
+
+  # The hygiene half of the same problem: scripts/reap-stale-tmux.sh cleans up
+  # what leaks past this harness (test tmux servers, agent-deck-eval-bin
+  # processes). It is also the script that killed the whole session fleet twice
+  # on 2026-07-26 by matching processes on argv, so issue #1744 makes a green
+  # DRY_RUN smoke test the precondition for ever re-enabling the launchd job.
+  #
+  # No Go, no toolchain: the test is pure bash and seeds its own sandbox.
+  reaper-smoke:
+    name: reap-stale-tmux.sh DRY_RUN smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # tmux ships on ubuntu-latest; assert it rather than let the test degrade
+      # to skipping every socket-family assertion.
+      - name: Verify tmux available
+        run: |
+          which tmux
+          tmux -V
+
+      - name: Run reaper DRY_RUN smoke test
+        run: bash tests/ci/reap-stale-tmux.test.sh
+
+  # Static lint over the structure-advisory workflow's review-hold fixes
+  # (#2148): plain bash, no Go, no live GitHub calls.
+  structure-advisory-workflow-lint:
+    name: structure-advisory.yml static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run structure-advisory workflow static checks
+        run: bash tests/ci/structure-advisory-workflow.test.sh
+
+  # The Dependabot auto-merge workflow (#2131): gate expression, plus the real
+  # decide step run against a fake gh (fail closed). No live GitHub calls.
+  dependabot-automerge-workflow-lint:
+    name: dependabot-automerge.yml static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The test reads the workflow with Python's YAML parser.
+      - name: Ensure PyYAML
+        run: python3 -c 'import yaml' 2>/dev/null || bash .github/scripts/apt-install.sh python3-yaml
+
+      - name: Run dependabot-automerge workflow checks
+        run: bash tests/ci/dependabot-automerge-workflow.test.sh
+
+  # pr-notify.yml and issue-notify.yml stay deleted, and no
+  # pull_request_target workflow references a repository secret. Plain bash
+  # plus Python's YAML parser, no live GitHub calls.
+  notify-workflows-lint:
+    name: notify workflows static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The test reads the workflow with Python's YAML parser.
+      - name: Ensure PyYAML
+        run: python3 -c 'import yaml' 2>/dev/null || bash .github/scripts/apt-install.sh python3-yaml
+
+      - name: Run notify workflows static checks
+        run: bash tests/ci/notify-workflows.test.sh
+
+  # pr-intake.yml: the github-script body runs against stubbed github/context/
+  # core (a look-alike bot comment carrying the marker is never edited), and
+  # the job if/concurrency are evaluated for real events (bot body edits are
+  # skipped in their own group). node --test, no live GitHub calls.
+  pr-intake-workflow:
+    name: pr-intake.yml behaviour tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The test reads the workflow with Python's YAML parser.
+      - name: Ensure PyYAML
+        run: python3 -c 'import yaml' 2>/dev/null || bash .github/scripts/apt-install.sh python3-yaml
+
+      - name: Run pr-intake workflow tests
+        run: node --test tests/ci/pr-intake-workflow.test.cjs
+
+  # workflow-lint.yml: pinned tool install refuses a tampered tarball, the PR
+  # step lints exactly the changed workflow files and fails on findings, the
+  # push/dispatch report is advisory. Fake curl/zizmor, no network.
+  workflow-lint-workflow:
+    name: workflow-lint.yml behaviour tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The test reads the workflow with Python's YAML parser.
+      - name: Ensure PyYAML
+        run: python3 -c 'import yaml' 2>/dev/null || bash .github/scripts/apt-install.sh python3-yaml
+
+      - name: Run workflow-lint workflow tests
+        run: bash tests/ci/workflow-lint-workflow.test.sh
+
+  # lighthouse-ci.yml author login only via env:, ci-stalled-notify.yml write
+  # permission only on the job that labels, persist-credentials: false.
+  workflow-hardening-fixes:
+    name: workflow hardening checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The test reads the workflow with Python's YAML parser.
+      - name: Ensure PyYAML
+        run: python3 -c 'import yaml' 2>/dev/null || bash .github/scripts/apt-install.sh python3-yaml
+
+      - name: Run workflow hardening checks
+        run: bash tests/ci/workflow-hardening-fixes.test.sh
+
+  # Contributor self-check container guard: go test only inside a container,
+  # a printed Docker command everywhere else. The test builds a throwaway Go
+  # module; the runner is disposable, so it also runs the in-container cases.
+  self-check-container-guard:
+    name: self-check.sh container guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run self-check container guard test
+        env:
+          AGENTDECK_TEST_CONTAINER: "1"
+        run: bash tests/ci/self-check-container-guard.test.sh

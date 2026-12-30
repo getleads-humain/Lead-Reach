@@ -1,0 +1,37 @@
+namespace net
+
+/// Binary search the sorted A-label rules without allocating a map per page.
+priv fn listed(name: str) -> bool {
+    let lo: u64 = 0
+    let hi = SUFFIXES.len()
+    while lo < hi {
+        let start = (lo + hi) / 2
+        while start > lo && SUFFIXES.byte(start - 1) != ' ' { start -= 1 }
+        let end = std.bytes.find_byte(SUFFIXES, start, hi, ' ')
+        let word: view str = SUFFIXES[start..end]
+        if word == name { return true }
+        if word < name { lo = end + 1 } else { hi = start }
+    }
+    false
+}
+
+/// Offset of the longest matching public suffix, including private registries.
+pub fn suffix(host: str) -> u64 {
+    let at: u64 = 0
+    while at < host.len() {
+        let dot = std.bytes.find_byte(host, at, host.len(), '.')
+        if dot == host.len() { return at }
+        if listed("!${host[at..]}") { return dot + 1 }
+        if listed(host[at..]) || listed("*.${host[dot + 1..]}") { return at }
+        at = dot + 1
+    }
+    0
+}
+
+pub fn site_of(host: str) -> str from {} {
+    if host_ip(host) is .Some(_) || host.len() > 254 { return net.own(host) }
+    let at = suffix(host)
+    if at > 0 { at -= 1 }
+    while at > 0 && host.byte(at - 1) != '.' { at -= 1 }
+    net.own(host[at..])
+}

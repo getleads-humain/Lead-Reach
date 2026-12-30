@@ -1,0 +1,387 @@
+/// Things a person sees and a page-wide score doesn't. Expected values are Chrome 151's.
+namespace app
+
+priv struct Look { w: u32, h: u32, px: Vec<u8> }
+
+priv fn look(html: str, w: u32, h: u32) -> Look needs { std.sys.Host, std.tasks.Tasks } fails { image.Error } {
+    let o = render(Job { what: .Screenshot, timeout_ms: 5000, width: w, height: h
+        html: .Some("<!doctype html><style>*{margin:0}body{font:16px/20px \"Liberation Sans\",sans-serif}</style>$html") })
+    let png = image.decode(o.body, image.Caps.default())?
+    Look { w: png.w, h: png.h, px: png.pixels.clone() }
+}
+
+priv fn Look.at(l: Look, x: u32, y: u32) -> (u8, u8, u8) {
+    let i = (y * l.w + x).to_u64() * 4
+    (l.px[i], l.px[i + 1], l.px[i + 2])
+}
+
+/// How many pixels of a rectangle aren't light.
+priv fn Look.ink(l: Look, x: u32, y: u32, w: u32, h: u32) -> u32 {
+    let n: u32 = 0
+    for r in y..y + h { for c in x..x + w { if l.at(c, r).1 < 128 { n += 1 } } }
+    n
+}
+
+priv fn page_says(html: str, script: str) -> str needs { std.sys.Host, std.tasks.Tasks } {
+    let o = render(Job { what: .Evaluate, timeout_ms: 5000, source: base.own(script), html: .Some("<!doctype html>$html") })
+    std.text.from_utf8_lossy(o.body)
+}
+
+test "accent-color is inherited by native controls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<div style='accent-color:#c2185b'><input type=checkbox checked style='width:20px;height:20px;display:block'></div>", 40, 40)?
+        assert l.at(1, 10) == (0xc2, 0x18, 0x5b)
+    }
+}
+
+test "native sliders and checkboxes don't show the page's border" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<input type=range style='display:block;width:100px;border:4px solid red;background:lime'>", 120, 40)?
+        assert l.at(50, 1) == (255, 255, 255) && l.at(1, 1) == (255, 255, 255)
+    }
+}
+
+test "a plain select is white, and its arrow is at the end of the line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<select style='display:block;width:120px'><option>a</select><select dir=rtl style='display:block;width:120px'><option>a</select>", 140, 60)?
+        let h: u32 = 0
+        while l.at(60, h) != (118, 118, 118) || h == 0 { h += 1; if h == 59 { break } }
+        let one = h + 1
+        assert l.at(60, 3) == (255, 255, 255)
+        assert l.ink(100, 3, 18, one - 6) > 10 && l.ink(20, 3, 70, one - 6) == 0
+        assert l.ink(2, one + 3, 16, one - 6) > 10 && l.ink(30, one + 3, 70, one - 6) == 0
+    }
+}
+
+test "3D borders without a colour are shades of #eee, and thin ones are one line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<hr style='margin:0'><div style='margin-top:8px;height:20px;border:4px inset;color:red'></div><div style='margin-top:8px;height:20px;border:1px double #3a6ea5;border-radius:6px'></div>", 60, 80)?
+        assert l.at(30, 0) == (154, 154, 154) && l.at(30, 1) == (238, 238, 238)
+        assert l.at(30, 11) == (154, 154, 154) && l.at(30, 36) == (238, 238, 238)
+        assert l.at(30, 46) == (0x3a, 0x6e, 0xa5)
+    }
+}
+
+test "captions are outside the table's background and border" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for rule in ["separate", "collapse"] {
+            let l = look("<table style='border-collapse:$rule;background:#cde;border:2px solid #369;width:100px'><caption style='height:20px'></caption><tr><td style='height:20px'></table>", 120, 80)?
+            assert l.at(50, 10) == (255, 255, 255) && l.at(0, 10) == (255, 255, 255)
+            assert l.at(50, 34) == (0xcc, 0xdd, 0xee)
+        }
+    }
+}
+
+test "SVG text places and styles its tspans, and anchors come from the group" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<svg width=200 height=80 style='display:block'><text x=5 y=20 fill=red>XX<tspan x=5 dy=30 fill=black font-weight=bold>XX</tspan><title>hidden words</title></text><g text-anchor=end><text x=190 y=20>XX</text></g></svg>", 200, 80)?
+        assert l.ink(5, 5, 30, 18) > 20 && l.ink(5, 36, 30, 18) > 20 && l.ink(60, 0, 60, 80) == 0
+        assert l.ink(160, 5, 31, 18) > 20 && l.ink(192, 0, 8, 80) == 0
+        let red: u32 = 0
+        for y in 5u32..22 { for x in 5u32..35 { if l.at(x, y).0 == 255 && l.at(x, y).1 < 128 { red += 1 } } }
+        assert red > 20
+    }
+}
+
+test "bold used only inside a picture is still drawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<svg width=200 height=60 style='display:block'><text x=5 y=20 font-weight=bold font-family='Liberation Mono'>XXX</text><foreignObject x=0 y=30 width=100 height=30><i style='font-family:Liberation Serif'>XXX</i></foreignObject></svg>", 200, 60)?
+        assert l.ink(0, 0, 60, 25) > 20 && l.ink(0, 30, 60, 25) > 20
+    }
+}
+
+test "case mapping, last-line justification and a stray brace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert page_says("<span id=a style='text-transform:uppercase'>stra\u{df}e</span><br><span id=b>STRASSE</span>", "a.getBoundingClientRect().width==b.getBoundingClientRect().width") == "true"
+        assert page_says("<p style='width:200px;text-align-last:justify'>one two <b id=a>three</b></p>", "Math.abs(a.getBoundingClientRect().right-document.querySelector('p').getBoundingClientRect().right)<0.1") == "true"
+        assert page_says("<style>p{color:red;}}p{color:blue}q{color:lime}</style><p></p><q></q>", "getComputedStyle(document.querySelector('p')).color+getComputedStyle(document.querySelector('q')).color") == "\"rgb(255, 0, 0)rgb(0, 255, 0)\""
+    }
+}
+
+test "ruby puts every annotation above its own base" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let at = "const r=q=>document.querySelector(q).getBoundingClientRect();"
+        let html = "<p style='font:20px/30px sans-serif'><ruby>ab<rt id=a>x</rt>cd<rt id=b>y</rt></ruby><span id=s>after</span></p>"
+        assert page_says(html, "$at[r('#a').right<=r('#b').left+0.1,r('#a').top==r('#b').top,r('#b').right<=r('#s').left+0.1,r('#a').height<16,r('#a').top<r('#s').top,r('p').height<40].join()") == "\"true,true,true,true,true,true\""
+    }
+}
+
+test "frames have a border unless told otherwise, and srcdoc is never in quirks mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<iframe width=40 height=20 style='display:block' srcdoc='x'></iframe><iframe width=40 height=20 frameborder=0 style='display:block' srcdoc='x'></iframe>", 60, 60)?
+        assert l.at(20, 0) == (154, 154, 154) && l.at(43, 10) == (238, 238, 238) && l.at(20, 24) == (255, 255, 255)
+        assert page_says("<iframe srcdoc='<p>x'></iframe>", "document.querySelector('iframe').contentDocument.compatMode") == "\"CSS1Compat\""
+    }
+}
+
+test "rules and frame attributes draw their lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<table rules=rows><tr><td id=r>a</table><table rules=all><tr><td id=a>a</table><table id=f frame=box><tr><td>a</table>"
+        assert page_says(html, "['#r','#a','#f'].map(q=>getComputedStyle(document.querySelector(q)).borderLeftStyle).join()") == "\"none,solid,solid\""
+    }
+}
+
+test ":invalid knows bad addresses, and a border colour ends a field's native look" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<input type=email value=bad><input type=email value=a@b.c><input type=email multiple value='a@b.c, x'><input type=url value=x><input type=url value='https://a.b/'><input type=email>"
+        assert page_says(html, "[...document.querySelectorAll('input')].map(e=>+e.matches(':invalid')).join('')") == "\"101100\""
+        let l = look("<input style='display:block;width:60px;border-color:red'>", 80, 40)?
+        assert l.at(30, 0).0 > 150 && l.at(30, 0).1 == 0
+    }
+}
+
+test "inline pictures start on a whole pixel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<div style='height:0.4px'></div><svg width=20 height=20 style='display:block'><rect x=5 y=5 width=10 height=10 /></svg>", 30, 30)?
+        assert l.at(10, 4) == (255, 255, 255) && l.at(10, 5) == (0, 0, 0) && l.at(10, 14) == (0, 0, 0) && l.at(10, 15) == (255, 255, 255)
+    }
+}
+
+test "a picture beside var() keeps its stylesheet's address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<base href='http://a.test/x/'><style>:root{--s:#eee;--u:url(b.png)}p{background:var(--s) url(a.png)}q{background-image:var(--u)}</style><p></p><q></q>"
+        assert page_says(html, "['p','q'].map(s=>getComputedStyle(document.querySelector(s)).backgroundImage.slice(5,-2)).join()") == "\"http://a.test/x/a.png,http://a.test/x/b.png\""
+    }
+}
+
+test "flip cards show the side that faces the reader" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let css = "<style>.p{perspective:400px;height:40px}.c{position:relative;width:60px;height:40px;transform-style:preserve-3d}.c>*{position:absolute;inset:0;backface-visibility:hidden}.a{background:red}.b{background:blue;transform:rotateY(180deg)}</style>"
+        let l = look("$css<div class=p><div class=c><div class=a></div><div class=b></div></div></div><div class=p><div class=c style='transform:rotateY(180deg)'><div class=a></div><div class=b></div></div></div><div style='width:60px;height:20px;background:lime;backface-visibility:hidden;transform:scaleX(-1)'></div><div style='width:60px;height:20px;background:lime;backface-visibility:hidden;transform:rotateX(180deg)'></div>", 80, 130)?
+        assert l.at(30, 20) == (255, 0, 0) && l.at(30, 60) == (0, 0, 255)
+        assert l.at(30, 90) == (0, 255, 0) && l.at(30, 110) == (255, 255, 255)
+    }
+}
+
+test "SVG text follows its curve" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<svg width=200 height=120 style='display:block'><path id=p d='M20 100V10' fill=none /><text font-size=16><textPath href='#p'>HHHH</textPath></text></svg>", 200, 120)?
+        // Straight up, so the letters lie on their side, left of the line.
+        assert l.ink(5, 40, 16, 60) > 60 && l.ink(24, 0, 170, 120) == 0
+    }
+}
+
+test "columns have their rule, as far as there is text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<div style='width:200px;column-count:2;column-gap:20px;column-rule:2px solid red'>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</div><div style='width:200px;column-count:2;column-gap:20px;column-rule:2px solid red;margin-top:20px'>a</div>", 220, 140)?
+        assert l.at(99, 10) == (255, 0, 0) && l.at(100, 10) == (255, 0, 0) && l.at(97, 10) == (255, 255, 255)
+        for y in 60u32..140 { assert l.at(100, y) == (255, 255, 255) }
+    }
+}
+
+test "vertical text runs down, and ideographs stand in it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<p style='writing-mode:vertical-rl;height:100px'>HHHHHH</p><p style='writing-mode:sideways-lr;height:100px'>HHH</p>", 60, 210)?
+        assert l.ink(0, 0, 20, 50) > 100 && l.ink(20, 0, 40, 100) == 0
+        // Upwards: the first letters are at the bottom.
+        assert l.ink(0, 160, 20, 40) > 60 && l.ink(0, 100, 20, 40) == 0
+        let html = "<div style='display:flex;align-items:start'><p id=a style='writing-mode:vertical-rl;height:60px'>aaa aaa aaa aaa</p><p id=b style='writing-mode:vertical-lr'>aaa aaa</p></div>"
+        assert page_says(html, "['a','b'].map(i=>document.getElementById(i).getBoundingClientRect()).map(r=>r.height>r.width).join()") == "\"true,true\""
+        let l = look("<p style='writing-mode:vertical-rl;font:20px/20px \"Liberation Sans\"'>\u{2014}</p>", 40, 40)?
+        assert l.ink(0, 0, 20, 20) > 0
+    }
+}
+
+test "outlined text shows, quotes have marks, and abbreviations a dotted line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<b style='font-size:40px;line-height:44px;color:transparent;-webkit-text-stroke:2px #000'>HI</b>", 100, 50)?
+        assert l.ink(0, 0, 100, 50) > 150
+        let html = "<q>a</q><q lang=de>a</q><q style='quotes:\"<\" \">\"'>a</q><abbr title=x>a</abbr><abbr>a</abbr>"
+        assert page_says(html, "[...document.querySelectorAll('abbr')].map(e=>getComputedStyle(e).textDecorationStyle).join()") == "\"dotted,solid\""
+        let l = look("<q style='color:red'>a</q>", 40, 20)?
+        let plain = look("<span style='color:red'>a</span>", 40, 20)?
+        assert l.ink(0, 0, 40, 20) > plain.ink(0, 0, 40, 20)
+    }
+}
+
+test "a cloned decoration closes on every line, and a gradient border keeps its angle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<div style='width:60px'><span style='background:#00f;color:#00f;padding:0 8px;-webkit-box-decoration-break:clone'>aaaa aaaa</span></div>", 80, 40)?
+        assert l.at(2, 10) == (0, 0, 255) && l.at(2, 30) == (0, 0, 255)
+        let html = "<div style='width:60px'><span style='padding:0 8px;box-decoration-break:clone'>aaaa aaaa</span></div>"
+        assert page_says(html, "(r=>r.length==2&&r[0].width==r[1].width)(document.querySelector('span').getClientRects())") == "true"
+        let l = look("<div style='width:180px;height:20px;border:10px solid;border-image:linear-gradient(45deg,#f00,#00f) 1'></div>", 200, 40)?
+        // Halfway along the top edge the colour has turned, but not gone.
+        let c = l.at(100, 2)
+        assert c.0 > 60 && c.0 < 160 && c.2 > 100
+    }
+}
+
+test "a rounded white frame shows no ring of the colour under it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<div style='width:40px;height:40px;box-sizing:border-box;border:3px solid #fff;border-radius:50%;background:#f00'></div>", 40, 40)?
+        for x in 0u32..40 { assert l.at(x, 0).1 > 245 }
+        assert l.at(20, 20) == (255, 0, 0)
+    }
+}
+
+test "small capitals are capitals, and the text stays as it was written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<span id=a style='font:20px \"Liberation Sans\";font-variant:small-caps'>nn</span><br><span id=b style='font:14px \"Liberation Sans\"'>NN</span>"
+        assert page_says(html, "(w=>Math.abs(w('a')-w('b'))<0.1)(i=>document.getElementById(i).getBoundingClientRect().width)") == "true"
+        assert page_says(html, "document.getElementById('a').innerText") == "\"nn\""
+    }
+}
+
+test "emphasis marks stand over letters, and lines make room for them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<p style='text-emphasis:circle #000;color:#fff'>aa, aa</p>", 60, 40)?
+        assert l.ink(0, 0, 60, 12) > 20
+        assert page_says("<p id=a style='font:16px/20px serif;margin:0;text-emphasis:dot'>a</p>", "document.getElementById('a').offsetHeight>20") == "true"
+    }
+}
+
+test "a field keeps a line height above its font size and no smaller one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<style>input{display:block;padding:0;border:0}</style><input style='font:16px/17px \"Liberation Sans\"'><input style='font:16px/14px \"Liberation Sans\"'><input style='font:16px/24px \"Liberation Sans\"'>"
+        assert page_says(html, "[...document.querySelectorAll('input')].map(e=>e.offsetHeight).join()") == "\"17,18,24\""
+    }
+}
+
+test "a first line has its own type, and breaks where that type fills it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<style>p{font:16px/20px \"Liberation Sans\";width:200px;margin:0}.a::first-line{font-size:30px;line-height:40px}.b::first-line{text-transform:uppercase}</style><p class=a>Some <b>words</b> that take two lines</p><p class=b>Straße und <i>noch mehr</i> Wörter hier</p>"
+        assert page_says(html, "document.querySelector('.a').offsetHeight") == "60"
+        assert page_says(html, "Math.round(document.querySelector('b').getBoundingClientRect().height)") == "33"
+        // The text itself stays as written, and none of it is lost at the break.
+        assert page_says(html, "document.querySelector('.b').innerText") == "\"Straße und noch mehr Wörter hier\""
+        let l = look("<style>p{width:120px}p::first-line{color:red;font-weight:bold}</style><p>aaaa aaaa aaaa aaaa</p>", 130, 40)?
+        let red: u32 = 0
+        for y in 20u32..40 { for x in 0u32..130 { let c = l.at(x, y); if c.0 > 200 && c.1 < 90 { red += 1 } } }
+        assert red == 0
+    }
+}
+
+test "a wide table border covers its cells' edges" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<table style='border-collapse:collapse;border:6px solid #333'><tr><td style='border:2px solid red;width:30px;height:30px'><td style='border:2px solid red;width:30px'></table>", 100, 60)?
+        for x in 0u32..40 { assert l.at(x, 4).0 == 0x33 }
+        assert l.at(3, 20) == (0x33, 0x33, 0x33) && l.at(7, 10) == (255, 255, 255)
+    }
+}
+
+test "table columns share their width as in Chrome" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let css = "<style>table{border-spacing:4px}td{padding:2px;border:1px solid}i{display:inline-block;height:4px}</style>"
+        let cases = [
+            ("<table><tr><td><i style=width:60px></i><td><i style=width:40px></i><tr><td colspan=2><i style=width:200px></i></table>", "214,119,83,206")
+            ("<table><tr><td colspan=3><i style=width:200px></i><td><i style=width:30px></i><tr><td><i style=width:50px></i><td colspan=2><i style=width:120px></i><td></table>", "254,206,36,62,140,36")
+            ("<table style=width:400px><tr><td style=width:50%><i style=width:60px></i><td><i style=width:40px></i><td><i style=width:80px></i></table>", "400,192,67,125")
+            ("<table><tr><td style=width:50%><i style=width:60px></i><td><i style=width:40px></i><td><i style=width:80px></i></table>", "280,132,46,86")
+            ("<table style=width:400px><tr><td style=width:100%><i style=width:20px></i><td><i style=width:50px></i></table>", "400,332,56")
+            ("<table style=width:400px;table-layout:fixed><tr><td style=width:80px><td><td colspan=2></table>", "400,86,98,200")
+            ("<table style=width:400px;table-layout:fixed><tr><td style=width:60%><td style=width:70%><td></table>", "400,178,206,0")
+            ("<table><tr><td><i style=width:60px></i><td><i style=width:40px></i><tr><td colspan=2 style=max-width:50px><i style=width:200px></i></table>", "124,66,46,116")
+        ]
+        for pair in cases {
+            assert page_says("$css${pair.0}", "[...document.querySelectorAll('table,td')].map(e=>Math.round(e.getBoundingClientRect().width)).join()") == "\"${pair.1}\""
+        }
+    }
+}
+
+test "a caption wraps to its table, and forms keep their space without a doctype" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<style>figure{display:table;margin:0}figcaption{display:table-caption;caption-side:bottom}i{display:block;width:120px;height:20px}</style><figure><i></i><figcaption>A caption with a good many words in it that has to wrap</figcaption></figure>"
+        assert page_says(html, "document.querySelector('figure').offsetWidth") == "120"
+        let o = render(Job { what: .Evaluate, timeout_ms: 5000, source: "getComputedStyle(document.querySelector('form')).marginBottom", html: .Some("<form>x</form>") })
+        assert std.text.from_utf8_lossy(o.body) == "\"16px\""
+        assert page_says("<form>x</form>", "getComputedStyle(document.querySelector('form')).marginBottom") == "\"0px\""
+    }
+}
+
+test "a picture chooses again when a source goes, and a half-good one shows no icon" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gif = "data:image/gif;base64,R0lGODlhAQABAHAAACH5BAUAAAAALAAAAAABAAEAAAICRAEAOw=="
+        let real = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='30'%20height='20'%3E%3Crect%20width='30'%20height='20'%20fill='red'/%3E%3C/svg%3E"
+        let l = look("<picture><source srcset=\"$gif\"><source srcset=\"$real\"><img alt=x style='display:block;width:30px;height:20px'></picture><img alt=xxxx style='display:block;width:60px;height:20px' src='$gif'><script>document.querySelector('source').remove()</script>", 80, 60)?
+        assert l.at(15, 10) == (255, 0, 0)
+        assert l.ink(0, 20, 80, 40) == 0
+    }
+}
+
+test "a full-page picture shows the page behind a dialog that fixes the body" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what: .Screenshot, timeout_ms: 5000, width: 60, height: 50, full_page: true
+            html: .Some("<!doctype html><style>html{height:100vh}body{position:fixed;overflow:hidden;top:0;left:0;right:0;margin:0}p{height:100px;margin:0}</style><p><p>") })
+        assert (image.decode(o.body, image.Caps.default())?).h == 200
+    }
+}
+
+test "boxes break between list items without a space, and captions share a stretched height" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<style>ul{width:100px;margin:0;padding:0}li{display:inline}a{display:inline-block;width:60px;height:10px}figure{display:table;margin:0}figcaption{display:table-caption}i{display:block;width:20px;height:20px}</style><ul><li><a></a></li><li><a id=b></a></li></ul><div style='display:flex'><figure><figcaption style='height:30px'></figcaption><i></i></figure></div>"
+        assert page_says(html, "[document.getElementById('b').offsetLeft<20,document.querySelector('figure').offsetHeight].join()") == "\"true,50\""
+        assert page_says("<table style='width:600px;table-layout:fixed;border-spacing:0'><tr><td id=t style='box-sizing:border-box;width:40%;padding:0 8px'><td></table>", "document.getElementById('t').offsetWidth") == "240"
+    }
+}
+
+test "grid items over several rows are weighed together" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let two = "<div style='grid-area:1/1/3/2;height:40px'></div><div style='grid-area:2/2/4/3;height:200px'></div>"
+        // A short row that has a limit of its own doesn't grow while its neighbour can.
+        assert page_says("<div id=g style='display:grid'>$two<div style='grid-area:1/2;height:4px'></div></div>", "document.getElementById('g').offsetHeight") == "204"
+        assert page_says("<div id=g style='display:grid'><div style='grid-area:2/2/4/3;height:200px'></div><div style='grid-area:1/1/3/2;height:40px'></div></div>", "document.getElementById('g').offsetHeight") == "220"
+    }
+}
+
+test "logos and charts keep their shape whatever the style sheet sets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let size = "(r=>r.width+'x'+r.height)(document.getElementById('a').getBoundingClientRect())"
+        assert page_says("<svg id=a width=200 height=50 style='height:24px;width:auto'></svg>", size) == "\"96x24\""
+        assert page_says("<svg id=a width=10em height=2em viewBox='0 0 200 50' style='font-size:10px;height:auto;width:50px'></svg>", size) == "\"50x10\""
+        assert page_says("<div style='width:100px'><canvas id=a width=200 height=50 style='max-width:100%'></canvas></div>", size) == "\"100x25\""
+        assert page_says("<div style='display:flex;flex-direction:column;width:100px'><canvas id=a width=200 height=50></canvas></div>", size) == "\"100x25\""
+    }
+}
+
+test "SVG logos from drawing programs are drawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<style>svg{display:block;width:30px;height:20px}</style><svg viewBox='0 0 30 20'><switch><foreignObject requiredExtensions='x' width=1 height=1></foreignObject><g><rect width=30 height=20 fill=red /></g></switch></svg><svg viewBox='0 0 30 20'><rect width=30 height=20 fill='url(#none) lime'/></svg><i style=\"display:block;width:60px;height:40px;background:url(&quot;data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='30'%20height='20'%3E%3Crect%20width='30'%20height='20'%20fill='blue'/%3E%3C/svg%3E&quot;) no-repeat 0/contain\"></i>", 80, 90)?
+        assert l.at(15, 10) == (255, 0, 0) && l.at(15, 30) == (0, 255, 0)
+        assert l.at(55, 75) == (0, 0, 255)
+    }
+}
+
+test "a drawing program's drop shadow leaves the drawing sharp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = look("<svg width=100 height=80 style='display:block'><filter id=a x=0 y=0 width=100 height=80 filterUnits=userSpaceOnUse color-interpolation-filters=sRGB><feFlood flood-opacity=0 result=b /><feColorMatrix in=SourceAlpha values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0' result=h /><feOffset dy=20 /><feGaussianBlur stdDeviation=2 /><feComposite in2=h operator=out /><feColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 1 0'/><feBlend in2=b result=e /><feBlend in=SourceGraphic in2=e /></filter><rect x=20 y=10 width=60 height=30 fill=red filter='url(#a)'/></svg>", 100, 80)?
+        assert l.at(21, 11) == (255, 0, 0) && l.at(18, 20) == (255, 255, 255)
+        assert l.at(50, 50) == (0, 0, 255)
+    }
+}
+
+test "a table's height reaches its rows, and what asks for a share of a cell" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tall = "[...document.querySelectorAll('[id]')].map(e=>(r=>r.y+':'+r.height)(e.getBoundingClientRect())).join()"
+        let style = "<style>*{margin:0;padding:0;box-sizing:border-box}body{font:16px/20px 'Liberation Sans'}table{border-spacing:0;position:absolute}i{display:block;height:100%}</style>"
+        // Resolved against the finished cell when the table has a height, else nothing to share.
+        assert page_says("$style<table style='height:90px'><tr><td>a<td><i id=a></i></table>", tall) == "\"0:90\""
+        assert page_says("$style<table><tr><td>a<br>b<td><i id=a></i></table>", tall) == "\"20:0\""
+        assert page_says("$style<table style='min-height:90px'><tr id=a><td>a<br>b<tr id=b><td>c</table>", tall) == "\"0:60,60:30\""
+        // A row with a height of its own keeps it.
+        assert page_says("$style<table style='height:90px'><tr id=a style='height:20px'><td>a<tr id=b><td>b</table>", tall) == "\"0:20,20:70\""
+        assert page_says("$style<table><tbody style='height:70px'><tr id=a><td>a</table>", tall) == "\"0:70\""
+        // The cell's own height is room to align in.
+        assert page_says("$style<table><tr><td style='height:90px;vertical-align:middle'><div id=a>x</div></table>", tall) == "\"35:20\""
+        assert page_says("$style<table><tr id=a><td style='font-size:30px;line-height:40px'>x<td style='height:60px;vertical-align:baseline'>x</table>", tall) == "\"0:60\""
+    }
+}
+
+test "a text field asking for a share of no height measures its letters" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<style>input{display:block;padding:0;border:0;font:16px/40px 'Liberation Sans'}</style><input style='height:100%'><input><input type=button value=x><div style='height:50px'><input style='height:100%'></div>"
+        assert page_says(html, "[...document.querySelectorAll('input')].map(e=>e.offsetHeight).join()") == "\"18,40,40,50\""
+    }
+}
+
+test "HTML text paint-order paints stroke before its fill" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<body style='margin:0;background:#333;font:bold 80px sans-serif;color:#fff;-webkit-text-stroke:14px #000'><div style='paint-order:stroke fill'>fill</div><div style='paint-order:normal'>normal</div>"
+        let l = look(html, 300, 200)?
+        let first: u32 = 0
+        let second: u32 = 0
+        for y in 0u32..100 { for x in 0u32..300 { if l.at(x,y) == (255,255,255) { first += 1 } } }
+        for y in 100u32..200 { for x in 0u32..300 { if l.at(x,y) == (255,255,255) { second += 1 } } }
+        assert first > 500 && second < 100
+    }
+}

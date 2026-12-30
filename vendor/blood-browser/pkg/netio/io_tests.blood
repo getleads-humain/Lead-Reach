@@ -1,0 +1,39 @@
+namespace net
+
+test "a file sample reads both ends of the listed file" {
+    provide { std.sys.Host } {
+        let file = std.fs_ops.TempFile.create("sample")?
+        defer file.remove()
+        file.write_all(b"abcdef")?
+        let s = FileSample { size: 6, head: 2, tail: 2 }
+        let bytes = read_local_file(file.path(), .Some(s))?
+        assert bytes.view_of() == b"abef"
+        file.write_all(b"g")?
+        assert (try read_local_file(file.path(), .Some(s))) is .Err(_)
+    }
+}
+
+test "page and thread exchange a data URL then close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ok = with_io(net.Config {}, { move h =>
+            let id = h.start(net.Request { url: "data:text/plain;base64,SGVsbG8=" })
+            let first = h.next(3000000000)
+            let last = h.next(3000000000)
+            h.close()
+            first is .Some(.Head { head, .. }) && head.status == 200 && last is .Some(.Done { id: got, bytes }) && got == id && bytes == std.bytes.of_str("Hello")
+        })
+        assert ok
+    }
+}
+
+test "closing with queued requests joins without waiting for a peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let start = std.perf.now_ns()
+        let n = with_io(net.Config {}, { move h =>
+            for _ in 0..10 { let _ = h.start(net.Request { url: "http://localhost:49982/", stream: true }) }
+            h.close()
+            10u64
+        })
+        assert n == 10 && std.perf.now_ns() - start < 5000000000
+    }
+}

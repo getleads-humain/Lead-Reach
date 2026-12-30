@@ -1,0 +1,84 @@
+namespace web
+
+/// Index one large inline formatting context on its second read. The
+/// links are occurrences, not ranges: bidi reordering, wraps and block
+/// interruptions can interleave fragments of different boxes. Hold
+/// only indices so scrolling and local position changes stay visible.
+priv struct InlineReads {
+    candidate:u32 = layout.NONE
+    owner:u32 = layout.NONE
+    first:Map<u32,u32> = Map.new()
+    links:Vec<u64> = []
+}
+
+priv fn index_lines(mut cache:InlineReads,t:layout.Tree,owner:u32) {
+    if cache.owner == owner { return }
+    let a = t.boxes[owner].lines_from
+    let j = t.boxes[owner].lines_to
+    if j == a || j-a > 65536 { return }
+    if j-a < 16 && t.lines[a].to - t.lines[a].from < 96 { return }
+    if cache.candidate != owner {
+        cache.candidate = owner
+        return
+    }
+    cache.owner = layout.NONE
+    cache.first = Map.new()
+    cache.links.clear()
+    while j > a {
+        j -= 1
+        let line = t.lines[j]
+        let k = line.to
+        while k > line.from {
+            k -= 1
+            if cache.links.len() >= 65536 {
+                // Don't keep trying on every read of a huge paragraph.
+                cache.first = Map.new()
+                cache.links.clear()
+                cache.owner = owner
+                return
+            }
+            let b = t.frags[k].box
+            let next = cache.first.lookup(b) ?? layout.NONE
+            cache.first.insert(b,cache.links.len().to_u32())
+            cache.links.push(k.to_u64() | (next.to_u64() << 32))
+        }
+    }
+    cache.owner = owner
+}
+
+priv struct FragmentCursor {
+    box:u32
+    link:u32 = layout.NONE
+    line:u32 = 0
+    stop:u32 = 0
+    k:u32 = 0
+}
+
+priv fn fragments(h:Host,b:u32,owner:u32) -> FragmentCursor {
+    let cache = h.view.inline_reads
+    if cache.owner == owner && !cache.links.is_empty() {
+        return FragmentCursor { box:b, link:cache.first.lookup(b) ?? layout.NONE }
+    }
+    let a = h.view.tree.boxes[owner].lines_from
+    let z = h.view.tree.boxes[owner].lines_to
+    FragmentCursor { box:b,line:a,stop:z,k:if a < z { h.view.tree.lines[a].from } else { 0 } }
+}
+
+priv fn next_fragment(mut it:FragmentCursor,h:Host) -> Option<u32> {
+    if it.link != layout.NONE {
+        let link = h.view.inline_reads.links[it.link]
+        it.link = (link >> 32).to_u32()
+        return .Some(link.to_u32())
+    }
+    while it.line < it.stop {
+        let line = h.view.tree.lines[it.line]
+        while it.k < line.to {
+            let k = it.k
+            it.k += 1
+            if h.view.tree.frags[k].box == it.box { return .Some(k) }
+        }
+        it.line += 1
+        if it.line < it.stop { it.k = h.view.tree.lines[it.line].from }
+    }
+    .None
+}

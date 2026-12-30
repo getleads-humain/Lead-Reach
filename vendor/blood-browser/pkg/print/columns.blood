@@ -1,0 +1,78 @@
+/// Continuous columns can have staggered keep-together boxes: backing a
+/// horizontal cut up for one column can cut a different image in the next.
+/// Repack independent block items, in flow order, before looking for cuts.
+/// Reuse the column positions and item widths that layout already resolved.
+namespace print
+
+priv fn columns(mut t: layout.Tree, st: css.Styles, page_h: f32) {
+    for i in 1..t.boxes.len() {
+        let b: view layout.LBox = t.boxes[i]
+        if !(b.kind is .Block) || b.first == layout.NONE || b.style >= st.pool.len() { continue }
+        let s: view css.ComputedStyle = st.pool[b.style]
+        if (s.column_count == 0 && s.column_width is .Auto) || !(s.height is .Auto) { continue }
+        if b.lines_to != b.lines_from { continue }
+        repack(mut t,st,i.to_u32(),page_h)
+    }
+}
+
+priv fn repack(mut t: layout.Tree, st: css.Styles, b: u32, page_h: f32) {
+    let area = t.page_rect(b)
+    if area.y < 0.0 || area.bottom() <= page_h { return }
+    let start = area.y+t.boxes[b].border.t+t.boxes[b].padding.t
+    let x: Vec<f32> = []
+    let children: Vec<u32> = []
+    let child = t.boxes[b].first
+    while child < t.boxes.len() {
+        let box: view layout.LBox = t.boxes[child]
+        if box.origin != b || box.h > page_h || box.h < 0.0 || box.style >= st.pool.len() { return }
+        if !(box.kind is .Block | .Replaced | .Flex | .Grid) || st.pool[box.style].position is .Fixed | .Absolute { return }
+        if box.margin.t < 0.0 || box.margin.b < 0.0 || children.len() > 100000 { return }
+        if x.is_empty() || x[x.len()-1] != box.x {
+            if x.contains(box.x) || x.len() >= 128 { return }
+            x.push(box.x)
+        }
+        children.push(child)
+        child = box.next
+    }
+    if x.len() < 2 { return }
+    let col: u64 = 0
+    let top = start
+    let bottom = (std.f32.floor(top/page_h)+1.0)*page_h
+    let y = top
+    let last = top
+    let gap: f32 = 0.0
+    for ix in children {
+        let height = t.boxes[ix].h
+        let margin = t.boxes[ix].margin
+        y += std.num.max(gap,margin.t)
+        if y+height > bottom+0.01 {
+            col += 1
+            if col >= x.len() || top+height > bottom+0.01 {
+                col = 0
+                top = bottom
+                bottom += page_h
+            }
+            y = top
+        }
+        t.boxes[ix].x = x[col]
+        t.boxes[ix].y = y-area.y
+        y += height
+        last = std.num.max(last,y)
+        gap = margin.b
+    }
+    let extra = last+t.boxes[b].padding.b+t.boxes[b].border.b-area.bottom()
+    if extra <= 0.0 { return }
+    // Move subsequent normal-flow siblings and extend containing blocks.
+    let at = b
+    while at > 0 && at < t.boxes.len() {
+        t.boxes[at].h += extra
+        let parent = t.boxes[at].parent
+        let next = t.boxes[at].next
+        while next < t.boxes.len() {
+            if t.boxes[next].origin == parent { t.boxes[next].y += extra }
+            next = t.boxes[next].next
+        }
+        at = parent
+    }
+    t.page.h += extra
+}

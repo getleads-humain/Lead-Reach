@@ -1,0 +1,46 @@
+/// Which media types a page is told it can use. Nothing is decoded here: an element stays where it is before its first
+/// data arrives, and its poster shows. Pages ask this question to choose between a player and a message that the browser
+/// is too old, so the answers are the ones that lead them to the player.
+namespace web
+
+pub fn HTMLMediaElement_can_play_type(t: str) -> str {
+    let semi = t.find(";") ?? t.len()
+    let kind = t[..semi].trim().lower()
+    let bare = match kind {
+        "video/mp4" | "video/x-m4v" | "video/3gpp" | "audio/mp4" | "audio/x-m4a" | "video/webm" | "audio/webm" | "video/x-matroska" |
+        "video/ogg" | "audio/ogg" | "application/ogg" | "audio/wav" | "audio/x-wav" | "application/x-mpegurl" | "application/vnd.apple.mpegurl" => "maybe"
+        "audio/mpeg" | "audio/mp3" | "audio/aac" | "audio/flac" => "probably"
+        _ => return ""
+    }
+    let list = media_codecs(t[semi..])
+    if list.is_empty() { return bare }
+    let answer = "probably"
+    for item in list.split(",") {
+        let c = item.trim().lower()
+        let family = c[..c.find(".") ?? c.len()]
+        let good = match kind {
+            "video/mp4" | "video/x-m4v" | "video/3gpp" | "audio/mp4" | "audio/x-m4a" => family is "avc1" | "avc3" | "mp4a" | "av01" | "vp09" | "flac" | "opus" | "mp3"
+            "video/webm" | "audio/webm" | "video/x-matroska" => family is "vp8" | "vp9" | "vp09" | "av01" | "vorbis" | "opus"
+            "video/ogg" | "audio/ogg" | "application/ogg" => family is "vorbis" | "opus" | "flac"
+            "audio/mpeg" | "audio/mp3" => family is "mp3" | "mp4a"
+            "audio/wav" | "audio/x-wav" => family == "1"
+            _ => false
+        }
+        if !good { return "" }
+        // A family without its profile leaves the question open.
+        if c == family && family is "avc1" | "avc3" | "mp4a" | "av01" | "vp09" { answer = "maybe" }
+    }
+    answer
+}
+
+/// The value of `codecs` among a type's parameters.
+priv fn media_codecs(params: str) -> str {
+    let at = params.lower().find("codecs=") ?? params.len()
+    if at >= params.len() { return "" }
+    let v = params[at + 7..].trim()
+    if v.starts_with("\"") {
+        let rest = v[1..]
+        return base.own(rest[..rest.find("\"") ?? rest.len()].trim())
+    }
+    base.own(v[..v.find(";") ?? v.len()].trim())
+}

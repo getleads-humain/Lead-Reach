@@ -1,0 +1,79 @@
+namespace layout
+
+test "parent metrics determine font-size, inherited em lengths and line height" {
+    let d = dom.Document.new()
+    let h = d.create_element("section")
+    let a = d.create_element("div")
+    let child = d.create_element("p")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(a,child)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("""
+        section { font:20px/1.5 sans-serif }
+        div { font-size:calc(1ch + 1ex + 1cap); font-family:serif }
+        p { width:2em }
+    ""","")])
+    let first = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let m = measure_size_parents(first,mut db)
+    assert m.len() == 1
+    let tx = first.pool[first.of_node[h.ix]].text
+    let .Some(v) = m.lookup(tx) else { assert false; return }
+    let size = v.0 + v.1 + v.2
+    assert e.font_feedback(first,m)
+    let s = e.style_all(mut d)
+    assert !e.font_feedback(s,measure_size_parents(s,mut db))
+    let box = s.pool[s.of_node[child.ix]]
+    assert (s.texts[box.text].size - size).abs() < 0.01
+    assert box.width is .Len(.Px(w)) && (w - size * 2.0).abs() < 0.01
+    assert s.texts[box.text].line_height == css.LineHeight.Number(1.5)
+    d.set_attr(h,base.atom.STYLE,"font-size:30px")
+    let edited = e.style_all(mut d)
+    assert e.font_feedback(edited,measure_size_parents(edited,mut db))
+    let updated = e.style_all(mut d)
+    assert updated.texts[updated.pool[updated.of_node[a.ix]].text].size > size
+}
+
+test "root font measurements cross an intervening size and family change" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let a = d.create_element("div")
+    let b = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(a,b)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("html{font:20px sans-serif} div{font:36px monospace} span{font-size:calc(1rcap + 1rex + 1rch)}","")])
+    let first = e.style_all(mut d)
+    let tx = first.pool[first.of_node[h.ix]].text
+    assert first.size_parents.contains(tx)
+    let samples:Map<u32,(f32,f32,f32)> = Map.new()
+    samples.insert(tx,(11.0,12.0,14.0))
+    assert e.font_feedback(first,samples)
+    let s = e.style_all(mut d)
+    assert s.texts[s.pool[s.of_node[b.ix]].text].size == 37.0
+}
+
+test "root units and ch are measured in every property, track lists too" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let a = d.create_element("div")
+    d.append(d.root,h)
+    d.append(h,a)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("html{font:20px/2 sans-serif;width:10rch} div{font-size:10px;width:10rch;height:3rlh;text-indent:2ch;margin-left:calc(1rex + 1px)}","")])
+    let first = e.style_all(mut d)
+    let root = first.pool[first.of_node[h.ix]].text
+    let own = first.pool[first.of_node[a.ix]].text
+    assert first.size_parents.contains(root)
+    let samples:Map<u32,(f32,f32,f32)> = Map.new()
+    samples.insert(root,(11.0,12.0,14.0))
+    samples.insert(own,(6.0,5.0,7.0))
+    assert e.font_feedback(first,samples)
+    let s = e.style_all(mut d)
+    let b: view css.ComputedStyle = s.pool[s.of_node[a.ix]]
+    assert b.width is .Len(css.Len.Px(w)) && w == 110.0
+    assert b.height is .Len(css.Len.Px(t)) && t == 120.0
+    assert s.pool[s.of_node[h.ix]].width is .Len(css.Len.Px(r)) && r == 110.0
+}

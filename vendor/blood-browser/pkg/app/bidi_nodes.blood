@@ -1,0 +1,103 @@
+namespace app
+
+priv struct NodeOptions { depth: u64 = 0, shadow: str = "none" }
+
+priv fn node_options(v: std.json.Value) -> NodeOptions {
+    let opts = j_at(v,"serializationOptions")
+    NodeOptions {
+        depth: if opts.get_view("maxDomDepth").is_none() { 0 } else { std.num.min(48,j_at(opts,"maxDomDepth").as_u64() ?? 48) }
+        shadow: j_str(opts,"includeShadowTree")
+    }
+}
+
+/// Shadow roots are represented even when their contents aren't requested.
+/// Depth counts edges to child nodes, not the host -> root association.
+priv fn remote_node(mut c: Cdp, mut rt: js.Runtime, f: u32, n: base.NodeId, handle: str, opts: NodeOptions, depth: u64, mut budget: u64) -> str fails { DriverError } {
+    if budget == 0 { fail script_error("Too many nodes") }
+    budget -= 1
+    let id = hold_node(mut c,mut rt,f,n)?
+    let kind: u64 = match rt.host.doc.at(n).kind {
+        .Element => 1, .Attribute => 2, .Text => 3, .CData => 4, .ProcessingInstruction => 7, .Comment => 8
+        .Document => 9, .Doctype => 10, .Fragment => 11
+    }
+    let shadow = kind == 11 && (rt.host.doc.at(n).flags & dom.F_SHADOW_ROOT) != 0
+    let closed = shadow && (rt.host.doc.at(n).flags & dom.F_SHADOW_CLOSED) != 0
+    let descend = depth > 0 && (kind == 1 || kind == 9 || kind == 11) && (!shadow || opts.shadow == "all" || opts.shadow == "open" && !closed)
+    let extra: str = ""
+    if kind == 1 {
+        let attrs: Vec<str> = []
+        for x in rt.host.doc.at(n).attrs { 
+            let name = base.own(rt.host.doc.atoms.text(x.name))
+            if x.prefix != base.NO_ATOM { name = "${rt.host.doc.atoms.text(x.prefix)}:$name" }
+            attrs.push("${q(name)}:${q(x.value)}")
+         }
+        let ns = match rt.host.doc.at(n).ns {
+            .Svg => q("http://www.w3.org/2000/svg")
+            .Html => q("http://www.w3.org/1999/xhtml")
+            .MathMl => q("http://www.w3.org/1998/Math/MathML")
+            _ => "null"
+        }
+        let root = rt.host.doc.at(n).shadow
+        let child = if root.is_some() { remote_node(mut c,mut rt,f,root,"",opts,depth,mut budget)? } else { "null" }
+        extra = ",\"localName\":${q(tag_of(rt.host.doc,n))},\"namespaceURI\":$ns,\"attributes\":{${std.text.join(attrs,",")}},\"shadowRoot\":$child"
+    } else if kind == 2 {
+        let local = web.Attr_local_name(mut rt,n)
+        let ns = if web.Attr_namespace_uri(rt.host.doc,n) is .Some(uri) { q(uri) } else { "null" }
+        extra = ",\"localName\":${q(rt.to_utf8(local))},\"namespaceURI\":$ns,\"nodeValue\":${q(web.Attr_value(rt.host.doc,n))}"
+    } else if shadow { extra = ",\"mode\":\"${if closed { "closed" } else { "open" }}\"" }
+    else if kind == 3 || kind == 4 || kind == 7 || kind == 8 { extra = ",\"nodeValue\":${q(rt.host.doc.at(n).text)}" }
+    let children: Vec<str> = []
+    let count: u64 = 0
+    let child = rt.host.doc.at(n).first
+    let bytes: u64 = 0
+    while child.is_some() {
+        count += 1
+        if descend {
+            let item = remote_node(mut c,mut rt,f,child,"",opts,depth-1,mut budget)?
+            bytes += item.len()
+            if bytes > 16_777_216 { fail script_error("Node tree too large") }
+            children.push(move item)
+        }
+        child = rt.host.doc.at(child).next
+    }
+    if descend { extra.push(",\"children\":[${std.text.join(children,",")}]") }
+    "{\"type\":\"node\"$handle,\"sharedId\":\"$id\",\"value\":{\"nodeType\":$kind,\"childNodeCount\":$count$extra}}"
+}
+
+priv struct TextSearch { node: base.NodeId, next: base.NodeId, before: u64 }
+
+/// Prefer a matching descendant to its matching ancestor. The document
+/// element is at depth zero; an explicit start element replaces it.
+priv fn locate_text(mut rt: js.Runtime, root: base.NodeId, locator: std.json.Value, value: str, limit: u64) -> Vec<base.NodeId> fails { DriverError } {
+    if value == "" { fail bad_selector() }
+    let partial = j_str(locator,"matchType") == "partial"
+    let fold = j_bool(locator,"ignoreCase",false)
+    let needle = if fold { lower_ascii(value) } else { base.own(value) }
+    let max = j_at(locator,"maxDepth").as_u64() ?? 9007199254740991
+    let out: Vec<base.NodeId> = []
+    let stack: Vec<TextSearch> = []
+    let start = rt.host.doc.at(root).kind is .Element
+    let first = if start && max == 0 { base.NO_NODE } else { rt.host.doc.at(root).first }
+    stack.push(TextSearch { node: root, next: first, before: 0 })
+    let work: u64 = 0
+    while !stack.is_empty() && out.len() < limit {
+        let i = stack.len()-1
+        let child = stack[i].next
+        if child.is_some() {
+            stack[i].next = rt.host.doc.at(child).next
+            if !(rt.host.doc.at(child).kind is .Element) { continue }
+            let depth = if start { i+1 } else { i }
+            let next = if depth < max { rt.host.doc.at(child).first } else { base.NO_NODE }
+            stack.push(TextSearch { node: child, next, before: out.len() })
+            continue
+        }
+        let entry = stack.pop() ?? break
+        if entry.before != out.len() || !start && entry.node == root { continue }
+        let text = web.inner_text(mut rt,entry.node)
+        work += text.len()
+        if work > 33554432 { fail wd_error("unknown error","Locator text budget") }
+        if fold { text = lower_ascii(text) }
+        if text == needle || partial && text.contains(needle) { out.push(entry.node) }
+    }
+    out
+}

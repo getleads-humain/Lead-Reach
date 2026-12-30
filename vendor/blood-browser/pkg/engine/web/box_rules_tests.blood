@@ -1,0 +1,35 @@
+namespace web
+
+/// Left, top, width and height of every `i` in its parent. The expected numbers are Chrome's.
+priv fn boxes(style: str, body: str) -> str {
+    let rt = js.Runtime.new() catch { _ => return "no runtime" }
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>body{margin:0;width:400px;font:0/0 serif}div{width:300px}i{display:block}$style</style>$body")
+    run(mut rt, "Array.from(document.querySelectorAll('i'),e=>{const r=e.getBoundingClientRect(),p=e.closest('div').getBoundingClientRect();return [r.x-p.x,r.y-p.y,r.width,r.height].join(' ')}).join('|')")
+}
+
+test "limits of the height carry over to the width of a box with a ratio" {
+    assert boxes("i{aspect-ratio:1}", "<div><i style='max-height:30px'></i></div><div><i style='max-height:30px;width:200px'></i></div><div><i style='max-height:30px;min-width:50px'></i></div>") == "0 0 30 30|0 0 200 30|0 0 50 30"
+    assert boxes("i{aspect-ratio:10}", "<div><i style='min-height:60px'></i></div><div><i style='min-height:60px;max-width:100px'></i></div><div><i style='float:left;min-height:6px'></i></div>") == "0 0 600 60|0 0 100 60|0 0 60 6"
+}
+
+test "a stretched flex item with a ratio is as wide as its height asks" {
+    assert boxes("div{display:flex;height:100px}i{aspect-ratio:2}", "<div><i></i></div><div><i style='margin:10px'></i></div><div><i style='max-height:40px'></i></div><div><i style='flex-basis:40px'></i></div><div><i style='flex-basis:40px;min-width:0'></i></div>") == "0 0 200 100|10 10 160 80|0 0 80 40|0 0 200 100|0 0 40 100"
+}
+
+test "blocks can be placed across their containing block" {
+    assert boxes("i{width:50px;height:5px}", "<div><i style='justify-self:center'></i></div><div><i style='justify-self:end'></i></div><div style='justify-items:center'><i></i></div><div><i style='justify-self:end;margin-right:auto'></i></div><div><i style='justify-self:end;width:auto'></i></div>") == "125 0 50 5|250 0 50 5|125 0 50 5|0 0 50 5|300 0 0 5"
+}
+
+test "absolute boxes are aligned between their insets or where they would have been" {
+    assert boxes("div{position:relative;height:60px}i{position:absolute;width:50px;height:20px}", "<div><i style='inset:0;place-self:center'></i></div><div><i style='left:10px;align-self:end'></i></div><div><i style='top:10px;justify-self:center'></i></div><div style='text-align:center'><i style='display:inline'></i></div>") == "125 20 50 20|10 -20 50 20|125 10 50 20|150 0 50 20"
+    assert boxes("div{position:relative;height:60px}button{position:absolute;inset:0;padding:0;border:0}", "<div><button><i></i></button></div>") == "0 30 300 0"
+}
+
+test "a stretched height is all there is but the margins that stay inside" {
+    assert boxes("div{height:60px}i{height:-webkit-fill-available;margin:5px}", "<div><i></i></div><div style='display:flow-root'><i></i></div><div style='display:flex'><i></i></div><div style='padding-top:1px'><i></i></div>") == "5 0 290 60|5 5 290 50|5 5 0 50|5 6 290 55"
+}
+
+test "a percentage basis in a column of unknown height is the height of the contents" {
+    assert boxes("div{display:flex;flex-direction:column}i i{height:15px}", "<div><i style='flex:1;height:0'><i></i></i></div><div><i style='flex:1;height:100px;overflow:auto'><i></i></i></div><div><i style='flex:1 1 auto;height:9px'></i></div>") == "0 0 300 15|0 0 300 15|0 0 300 15|0 0 300 15|0 0 300 9"
+}

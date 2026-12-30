@@ -1,0 +1,23 @@
+namespace print
+
+test "page bands share one image for the same shadow, including after the sampling budget" {
+    let p = Pdf { w:writer(),by_face:Map.new(),images:Map.new(),states:Map.new() }
+    let q = raster.Path.new()
+    q.rect(base.Rect { x:4.0,y:2.0,w:60.0,h:120.0 })
+    let first = ""
+    sample(mut p,mut first,q,.NonZero,.Solid(base.BLACK),3.0,.None)
+    assert p.shadows.len() == 1 && first.contains(" Do")
+    let bytes = p.w.data.len()
+    let area = p.sampled
+    p.sampled = 65_000_000
+    let again = ""
+    sample(mut p,mut again,q,.NonZero,.Solid(base.BLACK),3.0,.None)
+    assert again == first && p.w.data.len() == bytes && p.shadows.len() == 1
+    p.sampled = area
+    sample(mut p,mut again,q,.NonZero,.Solid(base.BLACK),4.0,.None)
+    sample(mut p,mut again,q,.NonZero,.Solid(base.WHITE),3.0,.None)
+    assert p.shadows.len() == 3
+    q.pts[1].x -= 1.0
+    sample(mut p,mut again,q,.NonZero,.Solid(base.BLACK),3.0,.None)
+    assert p.shadows.len() == 4
+}

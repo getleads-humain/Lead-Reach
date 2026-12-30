@@ -1,0 +1,134 @@
+/// The viewport of a phone, with mobile emulation: the page is laid out as wide as `<meta name=viewport>` says, 980 px
+/// when it says nothing, and shown smaller so that it fits the screen. The rules are those of css-viewport and of
+/// Chrome 151, measured. Only the page itself has such a viewport, frames have their boxes.
+namespace web
+
+@derive(Copy)
+pub struct Phone {
+    /// The screen in CSS px at scale 1.
+    pub device: base.Size
+    /// The least and the most the page can be zoomed to, and where it starts, as far as it says so.
+    pub lowest: f32 = 0.25
+    pub most: f32 = 5.0
+    pub given: Option<f32> = .None
+    /// The scale at which all of the page's width shows, and the one it shows at now.
+    pub min: f32 = 1.0
+    pub scale: f32 = 1.0
+}
+
+priv const PHONE_WIDTH: f32 = 980.0
+
+/// What one `content` asks for.
+@derive(Copy)
+priv struct PhoneAsk {
+    w: Option<f32> = .None
+    h: Option<f32> = .None
+    initial: Option<f32> = .None
+    lowest: Option<f32> = .None
+    most: Option<f32> = .None
+    fixed: bool = false
+}
+
+/// The number a value starts with. Words count as 0, except those that mean something.
+priv fn phone_number(v: str) -> f32 {
+    let end: u64 = 0
+    let b: [u8] = v
+    while end < b.len() && ((b[end] >= '0' && b[end] <= '9') || b[end] == '.' || (end == 0 && (b[end] is '-' | '+'))) { end += 1 }
+    (std.num.parse_f64(v[..end]) ?? 0.0).to_f32()
+}
+
+priv fn phone_gap(c: u8) -> bool { c <= ' ' || c is ',' | ';' | '=' }
+
+priv fn phone_ask(content: str, device: base.Size) -> PhoneAsk {
+    let out = PhoneAsk {}
+    let b: [u8] = content
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && phone_gap(b[i]) { i += 1 }
+        let from = i
+        while i < b.len() && !phone_gap(b[i]) { i += 1 }
+        let key = lower(content[from..i])
+        // The value, unless the next entry comes first.
+        while i < b.len() && b[i] != '=' && !(b[i] is ',' | ';') { i += 1 }
+        if i >= b.len() || b[i] != '=' { continue }
+        while i < b.len() && (b[i] <= ' ' || b[i] == '=') { i += 1 }
+        let at = i
+        while i < b.len() && !phone_gap(b[i]) { i += 1 }
+        let v = lower(content[at..i])
+        let side = match v { "device-width" => device.w, "device-height" => device.h, _ => phone_number(v) }
+        let zoom = match v { "yes" => 1.0, "no" => 0.0, "device-width" | "device-height" => 10.0, _ => phone_number(v) }
+        match key {
+            "width" => out.w = if side > 0.0 { .Some(std.f32.clamp(side, 1.0, 10000.0)) } else { .None }
+            "height" => out.h = if side > 0.0 { .Some(std.f32.clamp(side, 1.0, 10000.0)) } else { .None }
+            "initial-scale" => out.initial = if zoom > 0.0 { .Some(std.f32.clamp(zoom, 0.1, 10.0)) } else { .None }
+            "minimum-scale" => out.lowest = if zoom >= 0.0 { .Some(std.f32.clamp(zoom, 0.1, 10.0)) } else { .None }
+            "maximum-scale" => out.most = if zoom >= 0.0 { .Some(std.f32.clamp(zoom, 0.1, 10.0)) } else { .None }
+            "user-scalable" => out.fixed = v == "no" || (v != "yes" && phone_number(v).abs() < 1.0 && !v.starts_with("device-"))
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The size to lay out for, and the scales.
+priv fn phone_of(ask: PhoneAsk, device: base.Size) -> (base.Size, Phone) {
+    let p = Phone { device }
+    if ask.lowest is .Some(x) { p.lowest = x }
+    if ask.most is .Some(x) { p.most = std.f32.max(x, p.lowest) }
+    p.given = ask.initial
+    let ratio = device.h / std.f32.max(device.w, 1.0)
+    let w = PHONE_WIDTH
+    if ask.w is .Some(x) {
+        w = x
+        // Zoomed out from the start there is room for more.
+        if ask.initial is .Some(k) { w = std.f32.max(w, device.w / k) }
+    } else if ask.initial is .Some(k) { w = device.w / k }
+    else if ask.h is .Some(x) { w = x / std.f32.max(ratio, 0.001) }
+    let h = ask.h ?? w * ratio
+    (base.Size { w, h }, p)
+}
+
+/// Follow the page's `<meta name=viewport>`, if that may have changed.
+priv fn phone_fit(mut h: Host) {
+    if !h.view.phone_dirty || h.view.parent != NO_SLOT { return }
+    h.view.phone_dirty = false
+    h.o.phone = h.tools.mobile
+    if !h.tools.mobile || h.platform.realm.worker_cls != 0 { h.view.phone = .None; return }
+    let device = base.Size { w: h.o.width, h: h.o.height }
+    let ask = PhoneAsk {}
+    let said = false
+    for i in 0..h.doc.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        if !h.doc.is_element(n, base.atom.META) || !connected(h.doc, n) { continue }
+        let name = lower(attr_or_empty(h.doc, n, base.atom.NAME))
+        let content: view str = attr_or_empty(h.doc, n, base.atom.CONTENT)
+        if name == "viewport" { ask = phone_ask(content, device); said = true }
+        // What pages for the first phones said.
+        else if !said && (name == "handheldfriendly" && std.text.eq_ignore_ascii_case(content, "true") || name == "mobileoptimized") { ask = PhoneAsk { w: .Some(device.w) } }
+    }
+    let (size, p) = phone_of(ask, device)
+    if h.view.phone is .Some(old) { p.min = old.min; p.scale = old.scale }
+    h.view.phone = .Some(p)
+    set_frame_size(mut h.view, h.o, size)
+}
+
+/// The page was laid out: it's shown whole unless it asked for a scale.
+priv fn phone_zoom(mut h: Host) {
+    let .Some(p) = h.view.phone else { return }
+    let wide = std.f32.max(h.view.tree.page.w, h.view.size.w)
+    p.min = std.f32.clamp(p.device.w / std.f32.max(wide, 1.0), p.lowest, p.most)
+    p.scale = std.f32.clamp(p.given ?? p.min, p.min, p.most)
+    h.view.phone = .Some(p)
+}
+
+/// What `innerWidth` and `innerHeight` say: on a phone, all that can be seen when it's zoomed out.
+pub fn Host.inner_size(h: Host) -> base.Size {
+    let .Some(p) = h.view.phone else { return h.view.size }
+    base.Size { w: p.device.w / p.min, h: p.device.h / p.min }
+}
+
+/// What shows now, and at which scale.
+pub fn Host.shown_size(h: Host) -> (base.Size, f32) {
+    let .Some(p) = h.view.phone else { return (h.view.size, 1.0) }
+    (base.Size { w: p.device.w / p.scale, h: p.device.h / p.scale }, p.scale)
+}

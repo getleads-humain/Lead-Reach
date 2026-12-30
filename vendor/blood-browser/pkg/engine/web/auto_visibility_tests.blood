@@ -1,0 +1,47 @@
+namespace web
+
+test "auto content leaves the visible text at the prelayout boundary, then returns on scroll" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:true, width:400.0, height:400.0 })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html><style>
+          body {margin:0;height:3600px}
+          section {position:absolute;width:60px;height:40px;content-visibility:auto}
+        </style>
+        <section id=near style="top:999px">close</section>
+        <section id=edge style="top:1000px">boundary</section>
+        <section id=side style="left:1001px;top:0">aside</section>
+        <section id=far style="top:3000px"><span>remote</span></section>
+        """, "https://scroll.test/")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("document.body.innerText")? == "\"close\""
+    assert p.evaluate("""
+        const f=document.getElementById('far'), child=f.firstChild;
+        const check={contentVisibilityAuto:true};
+        getComputedStyle(f).contentVisibility==='auto' && getComputedStyle(child).contentVisibility==='visible' &&
+        f.checkVisibility(check) && !child.checkVisibility(check) && child.checkVisibility() &&
+        f.innerText==='' && child.innerText==='' && child.textContent==='remote' &&
+        child.getClientRects().length!==0
+        """)? == "true"
+    let _ = p.evaluate("scrollTo(0,2850)")?
+    p.wait(.Function("child.checkVisibility(check)"), 1000)?
+    assert p.evaluate("""
+        child.checkVisibility(check) && document.body.innerText==='remote' && child.innerText==='remote'
+        """)? == "true"
+}
+
+test "offscreen auto is distinct from visible and focus keeps the contents relevant" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:true, width:400.0, height:400.0 })
+    defer p.close()
+    let _ = p.set_content("""
+        <!doctype html><div style="height:3200px"></div>
+        <div id=box style="content-visibility:auto"><button id=action>focusable</button></div>
+        <p>ordinary</p>
+        """, "https://scroll.test/")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("document.body.innerText")? == "\"ordinary\""
+    assert p.evaluate("""
+        document.getElementById('action').focus({preventScroll:true});
+        document.getElementById('box').innerText==='focusable'
+        """)? == "true"
+}

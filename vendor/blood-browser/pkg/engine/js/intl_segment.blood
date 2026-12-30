@@ -1,0 +1,87 @@
+namespace js
+
+priv fn ic_segments_install(mut rt: Runtime, p: Value, m: u32) {
+    rt.install(p,m,[Def { name:"segment",id:603,len:1 }])
+    let segments = rt.new_object()
+    rt.set_intrinsic(110,segments)
+    rt.install(segments,m,[
+        Def { name:"containing",id:610,len:1 }
+        Def { name:"@@iterator",id:611 }
+    ])
+    let iter = rt.new_object_with(rt.proto(P_ITERATOR),CLASS_OBJECT,0)
+    rt.set_intrinsic(111,iter)
+    rt.set_tag(iter,"Segmenter String Iterator")
+    rt.install(iter,m,[Def { name:"next",id:612 }])
+}
+
+// Translate UAX byte boundaries once. Slice the original JS string (not the
+// scalar string) when materializing records, preserving unpaired surrogates.
+priv fn ic_segment(mut rt: Runtime, c: IC, x: Value) -> Value fails { Throw } {
+    let input = rt.to_string(x)?
+    if rt.str_len(input) > 1000000 { fail rt.range_error("Input too long") }
+    let text = rt.to_utf8(input)
+    let gran = ic(c,"granularity")
+    let boundaries = match gran {
+        "word" => fonts.intl_word_breaks(text)
+        "sentence" => fonts.sentence_breaks(text)
+        _ => fonts.grapheme_breaks(text)
+    }
+    let index = rt.new_array([])
+    let offset: u64 = 0
+    for i in 1..boundaries.len() {
+        let part: view str = text[boundaries[i-1]..boundaries[i]]
+        let word = false
+        for ch in part.chars() {
+            if gran == "word" && unorm.is_letter_or_number(ch) { word = true }
+            offset += if ch > 65535 { 2 } else { 1 }
+        }
+        rt.array_push(index,Value.uint(offset*2+(if word { 1 } else { 0 })))
+    }
+    rt.new_state_object(rt.proto(110),STATE_INTL+10,[input,index,Value.bool(gran=="word")])
+}
+
+priv fn ic_boundary(mut rt: Runtime, index: Value, i: u32) -> u32 fails { Throw } {
+    rt.get(index,Key.index(i))?.as_num().to_u32()
+}
+
+priv fn ic_segment_record(mut rt: Runtime, obj: Value, i: u32) -> Value fails { Throw } {
+    let input = rt.hidden(obj,1)
+    let index = rt.hidden(obj,2)
+    let start = if i == 0 { 0u32 } else { ic_boundary(mut rt,index,i-1)?/2 }
+    let end = ic_boundary(mut rt,index,i)?
+    let result = rt.new_object()
+    let segment = rt.substring(input,start,end/2)
+    ic_prop(mut rt,result,"segment",segment)
+    ic_prop(mut rt,result,"index",Value.uint(start.to_u64()))
+    ic_prop(mut rt,result,"input",input)
+    if rt.hidden(obj,3) == TRUE { ic_prop(mut rt,result,"isWordLike",Value.bool(end%2 != 0)) }
+    result
+}
+
+priv fn ic_segments(mut rt: Runtime, op: u32, this: Value, x: Value) -> Value fails { Throw } {
+    if op == 12 {
+        if !rt.is_state(this,STATE_INTL+11) { fail rt.type_error("Invalid segment iterator") }
+        let obj = rt.hidden(this,1)
+        let i = rt.hidden(this,2).ix()
+        if obj.is_undefined() || i >= rt.array_len(rt.hidden(obj,2).ix()) {
+            rt.set_hidden(this,1,UNDEFINED)
+            return rt.iter_result(UNDEFINED,true)
+        }
+        rt.set_hidden(this,2,Value.raw(i.to_u64()+1))
+        let v = ic_segment_record(mut rt,obj,i)?
+        return rt.iter_result(v,false)
+    }
+    if !rt.is_state(this,STATE_INTL+10) { fail rt.type_error("Invalid Segments object") }
+    if op == 11 { return rt.new_state_object(rt.proto(111),STATE_INTL+11,[this,Value.raw(0)]) }
+    let at = rt.to_integer(x)?
+    if at < 0.0 || at >= rt.str_len(rt.hidden(this,1)).to_f64() { return UNDEFINED }
+    let index = rt.hidden(this,2)
+    let lo: u32 = 0
+    let hi = rt.array_len(index.ix())
+    while lo < hi {
+        let m = (lo+hi)/2
+        if ic_boundary(mut rt,index,m)?/2 <= at.to_u32() { lo = m+1 } else { hi = m }
+    }
+    if lo >= rt.array_len(index.ix()) { return UNDEFINED }
+    ic_segment_record(mut rt,this,lo)?
+}

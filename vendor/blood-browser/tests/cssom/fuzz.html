@@ -1,0 +1,43 @@
+<!doctype html><meta charset=utf-8><title>CSSOM fuzz</title>
+<style id=st>@import "none.css";@media (min-width:1px){.a{color:red;transition:all 5ms}} @keyframes k{from{left:0}50%{left:calc(1px + 2%)}to{transform:rotate(1turn)}} .b{animation:k 3ms infinite;position:relative} .c::before{content:"x";animation:k 9ms 2} @font-face{font-family:F;src:url(x)}</style>
+<div id=x class="a b" style="width:50%;overflow:auto;height:40px"><p class=c>text <b>bold &amp; more</b> <span style="display:contents">in</span></p><table><tr><td>1<td>2</table></div><svg width=20 height=20><rect width=5 height=5 /></svg>
+<script>
+// Random calls with hostile arguments on everything CSSOM, geometry, observers and animations offer.
+// The page must survive: exceptions are fine, a crash is the only failure. Seed in the hash.
+var seed = +location.hash.slice(1) || 1, R = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 8) % n), pick = a => a[R(a.length)];
+var texts = ['', ' ', '0', '-1', 'red', '10px', '50%', 'calc(1px + 1%)', 'none', 'auto', 'inherit', 'var(--x)', '--x', 'width', 'transform', 'translate(1px) rotate(3deg)', 'all', 'margin', '1s', 'k', 'ease', 'steps(2)', 'linear(0,1)', '.a{color:blue}', '@media print{a{}}', '@layer z;', '}{', '\u{1F600}é\0', '"', 'url(', '::before', '::nope', 'screen and (width>1px)', 'x'.repeat(300), 'opacity', '0%', 'from', '(', '1e40px', 'grid', 'f 1px F'];
+var nums = [0, 1, -1, 2, 3.5, 1e9, -1e9, 1e308, NaN, Infinity, -Infinity, 2 ** 32, -0, 1e-9, 100];
+var nodes = () => { var l = [...document.querySelectorAll('*')]; return [document, x, document.body, x.querySelector('p').firstChild || x, document.createElement('i'), pick(l), pick(l)] };
+var pool = [], keep = v => { if (v && typeof v == 'object' && pool.length < 400) pool.push(v); return v };
+var arg = d => { switch (R(9)) { case 0: case 1: return pick(texts); case 2: case 3: return pick(nums); case 4: return pick(nodes()); case 5: return pool.length ? pick(pool) : null; case 6: return pick([null, undefined, true, false, () => {}, [], {}]);
+  case 7: if (d < 2) { var a = []; for (var i = R(7); i--;) a.push(arg(d + 1)); return a } default: var o = {}, ks = ['left', 'top', 'opacity', 'width', 'offset', 'easing', 'duration', 'delay', 'endDelay', 'iterations', 'iterationStart', 'fill', 'direction', 'composite', 'x', 'y', 'm11', 'm44', 'is2D', 'root', 'rootMargin', 'threshold', 'box', 'behavior', 'block', 'inline', 'subtree', 'pseudoElement', 'transform', '--x', 'color', 'timeline', 'name', 'syntax', 'inherits', 'initialValue', 'media', 'baseURL'];
+    if (d < 2) for (var i = R(5); i--;) o[pick(ks)] = arg(d + 1); return o } };
+var makers = ['CSSStyleSheet', 'DOMRect', 'DOMRectReadOnly', 'DOMPoint', 'DOMMatrix', 'DOMMatrixReadOnly', 'DOMQuad', 'FontFace', 'Animation', 'KeyframeEffect', 'DocumentTimeline', 'Range', 'CSSUnitValue', 'CSSKeywordValue', 'CSSUnparsedValue', 'CSSVariableReferenceValue', 'CSSTransformValue',
+  'CSSMathSum', 'CSSMathProduct', 'CSSMathMin', 'CSSMathMax', 'CSSMathNegate', 'CSSMathInvert', 'CSSMathClamp', 'CSSTranslate', 'CSSRotate', 'CSSScale', 'CSSSkew', 'CSSPerspective', 'CSSMatrixComponent'];
+keep(CSS.px(1)); keep(CSS.percent(2)); keep(CSS.deg(3)); keep(x.attributeStyleMap); keep(x.computedStyleMap()); keep(CSSStyleValue);
+var log = [], seen = 0;
+function step() {
+  for (var i = 0; i < 60; i++) {
+    try {
+      var k = R(12), o, p;
+      if (k == 0) { var C = window[pick(makers)]; keep(new C(...Array.from({ length: R(4) }, () => arg(0)))); continue }
+      if (k == 1) { keep(new (pick([ResizeObserver, IntersectionObserver]))(e => { keep(e[0]); if (!window.done && R(4) == 0) x.style.width = R(300) + 'px' }, arg(0))).observe(pick(nodes())); continue }
+      if (k == 2) { keep(pick(nodes()).animate(arg(0), arg(0))); continue }
+      if (k == 3) { x.className = pick(['a', 'b', 'a b', '', 'c']); continue }
+      if (k == 4) { st.textContent += pick(['', '.a{left:' + pick(texts) + '}', pick(texts)]); if (st.textContent.length > 5000) st.textContent = ''; continue }
+      if (k == 5) { keep(getComputedStyle(pick(nodes()), pick(texts))); continue }
+      o = pick([x, x.style, document, window, CSS, st.sheet, document.fonts, document.timeline, matchMedia(pick(texts)), ...document.getAnimations(), ...(pool.length ? [pick(pool), pick(pool), pick(pool)] : [])]);
+      var names = []; for (p = o; p && p != Object.prototype && p != EventTarget.prototype && p != Node.prototype; p = Object.getPrototypeOf(p)) names.push(...Object.getOwnPropertyNames(p));
+      if (o === window) names = ['scrollTo', 'scrollBy', 'scroll', 'getComputedStyle', 'matchMedia', 'innerWidth', 'visualViewport', 'scrollX'];
+      if (o === document) names = ['elementFromPoint', 'elementsFromPoint', 'caretPositionFromPoint', 'caretRangeFromPoint', 'getAnimations', 'adoptedStyleSheets', 'styleSheets', 'fonts', 'timeline', 'scrollingElement'];
+      if (o === x) names = ['getBoundingClientRect', 'getClientRects', 'scrollIntoView', 'scrollTo', 'scrollBy', 'scrollTop', 'scrollLeft', 'offsetTop', 'offsetParent', 'clientWidth', 'scrollHeight', 'checkVisibility', 'animate', 'getAnimations', 'style', 'attributeStyleMap', 'computedStyleMap'];
+      p = pick(names); if (/^(constructor|remove|innerHTML|outerHTML)$/.test(p)) continue;
+      log = [Object.prototype.toString.call(o), p];
+      var v = o[p]; if (typeof v == 'function') keep(v.apply(o, Array.from({ length: R(5) }, () => arg(0)))); else if (R(2)) o[p] = arg(0); else keep(v);
+      seen++;
+    } catch (e) { if (e instanceof RangeError && /memory/.test(e.message)) break }
+  }
+}
+var turns = 0; (function loop() { step(); if (++turns < 60) (turns % 2 ? requestAnimationFrame : setTimeout)(loop); else window.done = seen })();
+addEventListener('unhandledrejection', e => e.preventDefault());
+</script>

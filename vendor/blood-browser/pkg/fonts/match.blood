@@ -1,0 +1,761 @@
+/// From CSS font families to faces, using platform defaults.
+///
+/// Resolve names and substitute families like Chrome on Ubuntu. Within a family,
+/// apply CSS Fonts 4 range preferences to installed faces and web rules alike.
+namespace fonts
+
+/// An `@font-face` rule.
+pub struct WebFace {
+    pub family: str
+    pub weight_min: f32 = 400.0
+    pub weight_max: f32 = 400.0
+    /// Percent.
+    pub stretch_min: f32 = 100.0
+    pub stretch_max: f32 = 100.0
+    /// The rule doesn't say: a variable font then offers all it has, any other is normal.
+    pub weight_auto: bool = false
+    pub stretch_auto: bool = false
+    pub slant: base.Slant = .Normal
+    /// `unicode-range` as pairs of first and last. Empty for everything.
+    pub ranges: Vec<u32> = []
+    /// Fractions of the font size; below 0 for the font's own.
+    pub ascent_override: f32 = -1.0
+    pub descent_override: f32 = -1.0
+    pub gap_override: f32 = -1.0
+    pub size_adjust: f32 = 1.0
+}
+
+/// A rule in the database, before or after its file came.
+@derive(Copy, Eq, Hash, Show)
+pub struct WebId { pub ix: u32 }
+
+priv struct WebRule {
+    scope: u32
+    rule: WebFace
+    folded: str
+    /// Index of its entry once the bytes are here.
+    entry: Option<u32>
+    wanted: bool
+    failed: bool
+    fallback_committed: bool = false
+    /// A `FontFace` that isn't in `document.fonts`: it may load, but no text uses it.
+    apart: bool = false
+}
+
+/// What one family of a query came to.
+@derive(Copy)
+priv struct Pick { face: FaceId, web: Option<u32> }
+
+/// A query resolved to faces, in order.
+priv struct Stack {
+    scope: u32
+    families: Vec<str>
+    weight: u16
+    slant: base.Slant
+    stretch: f32
+    picks: Vec<Pick>
+    order: Vec<u32> = []
+}
+
+/// Names Chrome swaps when a page asks for one it can't find.
+priv const ALTERNATES: [(str, str); 8] = [
+    ("arial", "helvetica"), ("helvetica", "arial"), ("times", "times new roman"), ("times new roman", "times")
+    ("courier", "courier new"), ("courier new", "courier"), ("ms sans serif", "microsoft sans serif")
+    ("microsoft sans serif", "ms sans serif")
+]
+
+/// Families with the same widths, which Chrome accepts in each other's place.
+/// Of the East Asian ones it takes just these, each under both of its names. The last of a row only stands in.
+priv const SAME_METRICS: [[str; 4]; 13] = [
+    ["arial", "arimo", "liberation sans", ""], ["times new roman", "tinos", "liberation serif", ""]
+    ["courier new", "cousine", "liberation mono", ""]
+    ["calibri", "carlito", "", ""], ["cambria", "caladea", "", ""], ["georgia", "gelasio", "", ""]
+    ["ms gothic", "ＭＳ ゴシック", "noto sans mono cjk jp", "ipagothic"], ["comic sans ms", "comic relief", "", ""]
+    ["ms pgothic", "ＭＳ Ｐゴシック", "noto sans cjk jp", "ipapgothic"]
+    ["ms pmincho", "ＭＳ Ｐ明朝", "noto serif cjk jp", "ipapmincho"]
+    ["simsun", "宋体", "noto serif cjk sc", ""], ["pmingliu", "新細明體", "noto serif cjk tc", ""]
+    ["noto sans cjk jp", "noto sans cjk sc", "noto sans cjk kr", ""]
+]
+
+/// CSS generic names use the target's desktop preferences.
+priv fn generic_names(folded: str) -> Vec<str> {
+    generic_names_for(folded, std.os.target() is .MacOs)
+}
+
+priv fn generic_names_for(folded: str, mac: bool) -> Vec<str> {
+    if mac {
+        match folded {
+            "serif" => return ["times", "times new roman"]
+            "sans-serif" | "sans" => return ["helvetica", "helvetica neue", "arial"]
+            "monospace" => return ["courier", "courier new", "menlo"]
+            "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" =>
+                return [".apple system ui", ".sf ns", ".sf ns text", "sf pro", "sf pro text", "helvetica neue", "helvetica"]
+            "ui-monospace" => return [".sf ns mono", "sf mono", "menlo", "courier"]
+            "emoji" => return ["apple color emoji"]
+            _ => {}
+        }
+    }
+    if folded == "serif" { return ["times new roman", "tinos", "liberation serif", "dejavu serif", "noto serif"] }
+    if folded == "sans-serif" { return ["arial", "arimo", "liberation sans", "dejavu sans", "noto sans"] }
+    if folded == "monospace" { return ["dejavu sans mono", "liberation mono", "noto sans mono", "courier new"] }
+    if folded == "system-ui" { return ["noto sans", "dejavu sans", "liberation sans", "arial"] }
+    if folded == "sans" { return ["noto sans", "dejavu sans", "liberation sans", "arial"] }
+    []
+}
+
+/// Documents share installed files and stable face ids, but not CSS
+/// declarations or pending font requests. A stack is local to a document.
+pub fn FontDb.enter_document(mut db: FontDb, scope: u32) {
+    db.scope = scope
+}
+
+/// Declare an `@font-face` rule. Its file is only worth fetching once `wanted_web` names it.
+pub fn FontDb.declare_web(mut db: FontDb, move rule: WebFace) -> WebId {
+    let id = WebId { ix: db.web.len().to_u32() }
+    let folded = fold_name(rule.family)
+    db.web.push(WebRule { scope: db.scope, rule: move rule, folded: move folded, entry: .None, wanted: false, failed: false })
+    web_changed(mut db, id.ix.to_u64())
+    id
+}
+
+/// Take a rule out of what text can use, or put it back.
+pub fn FontDb.list_web(mut db: FontDb, id: WebId, on: bool) {
+    let i = id.ix.to_u64()
+    if i >= db.web.len() || db.web[i].apart != on { return }
+    db.web[i].apart = !on
+    web_changed(mut db, i)
+}
+
+/// The rules that text already asked for and that still have no font. Asking clears the list.
+pub fn FontDb.wanted_web(mut db: FontDb) -> Vec<WebId> {
+    let out: Vec<WebId> = []
+    for i in 0..db.web.len() {
+        if db.web[i].scope == db.scope && db.web[i].wanted && db.web[i].entry.is_none() && !db.web[i].failed {
+            db.web[i].wanted = false
+            out.push(WebId { ix: i.to_u32() })
+        }
+    }
+    out
+}
+
+/// The bytes for a rule: TrueType, OpenType, WOFF or WOFF2. False when they're not a font.
+pub fn FontDb.load_web(mut db: FontDb, id: WebId, move bytes: Vec<u8>) -> bool {
+    let i = id.ix.to_u64()
+    if i >= db.web.len() { return false }
+    let sig = rd32(bytes, 0)
+    let data = if sig == tag4("wOFF") || sig == tag4("wOF2") { unwrap(bytes) } else { move bytes }
+    let found: Option<FaceInfo> = .None
+    let at: u64 = 0
+    for o in font_offsets(data) {
+        found = read_info(data, o)
+        at = o
+        break
+    }
+    if found.is_none() {
+        db.web[i].failed = true
+        web_changed(mut db, i)
+        return false
+    }
+    let file = db.files.len().to_u32()
+    db.files.push(FontFile { path: base.own(db.web[i].rule.family), size: data.len(), data: move data, web: true })
+    db.web[i].failed = false
+    db.web[i].entry = .Some(db.entries.len().to_u32())
+    if found is .Some(info) { adopt_axes(mut db.web[i].rule, info) }
+    if move found is .Some(info) { db.entries.push(Entry { info: move info, file, base: at }) }
+    web_changed(mut db, i)
+    true
+}
+
+/// Ranges a rule leaves open come from the font's own axes.
+priv fn adopt_axes(mut rule: WebFace, i: FaceInfo) {
+    for a in i.axes {
+        if a.tag == 0x77676874 && rule.weight_auto { rule.weight_min = a.min; rule.weight_max = a.max }
+        if a.tag == 0x77647468 && rule.stretch_auto { rule.stretch_min = a.min; rule.stretch_max = a.max }
+    }
+}
+
+/// An optional download can succeed for document.fonts without
+/// replacing a fallback already used for this document's first layout.
+pub fn FontDb.commit_fallback(mut db: FontDb, id: WebId) {
+    if id.ix >= db.web.len() { return }
+    db.web[id.ix].fallback_committed = true
+    web_changed(mut db, id.ix.to_u64())
+}
+
+/// Say that a rule's file can't be had, so text falls through to the next family.
+pub fn FontDb.fail_web(mut db: FontDb, id: WebId) {
+    if id.ix.to_u64() < db.web.len() {
+        db.web[id.ix.to_u64()].failed = true
+        web_changed(mut db, id.ix.to_u64())
+    }
+}
+
+/// Whether a rule has its font, or never will.
+pub fn FontDb.web_ready(db: FontDb, id: WebId) -> bool { id.ix.to_u64() < db.web.len() && db.web[id.ix.to_u64()].entry.is_some() }
+pub fn FontDb.web_failed(db: FontDb, id: WebId) -> bool { id.ix.to_u64() >= db.web.len() || db.web[id.ix.to_u64()].failed }
+
+/// Use an installed font for a rule: `src: local(name)`. False when there is none.
+pub fn FontDb.local_web(mut db: FontDb, id: WebId, name: str) -> bool {
+    let i = id.ix.to_u64()
+    if i >= db.web.len() { return false }
+    if (db.by_full.lookup_str(fold_name(name))) is .Some(e) {
+        db.web[i].failed = false
+        db.web[i].entry = .Some(e)
+        adopt_axes(mut db.web[i].rule, db.entries[e.to_u64()].info)
+        web_changed(mut db, i)
+        return true
+    }
+    false
+}
+
+/// A web font in one call. False when the bytes aren't a font.
+pub fn FontDb.add_web(mut db: FontDb, move rule: WebFace, move bytes: Vec<u8>) -> bool {
+    let id = db.declare_web(move rule)
+    db.load_web(id, move bytes)
+}
+
+priv fn in_ranges(r: Vec<u32>, c: u32) -> bool {
+    if r.is_empty() { return true }
+    let i: u64 = 0
+    while i + 1 < r.len() {
+        if c >= r[i] && c <= r[i + 1] { return true }
+        i += 2
+    }
+    false
+}
+
+/// The entry of a system family nearest to the query.
+priv fn FontDb.nearest(db: FontDb, folded: str, weight: f32, slant: base.Slant, stretch: f32) -> Option<u32> {
+    let .Some(list) = db.by_family.get_view_str(folded) else { return .None }
+    let best: Option<u32> = .None
+    let bs: f32 = 0.0
+    let bw: f32 = 0.0
+    let bx: f32 = 0.0
+    for e in list.view_of() {
+        let i = db.entries[e.to_u64()].info
+        let s = css_slant_rank(slant, i.slant)
+        for axis in i.axes {
+            if axis.tag == tag4("ital") && axis.max >= 1.0 && slant == .Italic { s = 0.0 }
+            if axis.tag == tag4("slnt") && axis.min < 0.0 && slant != .Normal {
+                s = std.f32.min(s, css_slant_rank(slant, .Oblique))
+            }
+        }
+        let w = system_weight_rank(weight, i.weight_min, i.weight_max)
+        let x = css_stretch_rank(stretch, i.stretch_min, i.stretch_max)
+        if best.is_none() || x < bx || (x == bx && (s < bs || (s == bs && w < bw))) {
+            best = .Some(e)
+            bs = s
+            bw = w
+            bx = x
+        }
+    }
+    best
+}
+
+/// Installed fonts are chosen by fontconfig, which takes the nearest weight on a scale of its own, and the bolder of
+/// two that are as near: with a regular and a bold face, bold begins at 550. CSS's own rule is for the page's fonts.
+priv fn system_weight_rank(want: f32, lo: f32, hi: f32) -> f32 {
+    if std.os.target() is .MacOs { return css_weight_rank(want, lo, hi) }
+    if want >= lo && want <= hi { return 0.0 }
+    if lo > want { return fc_weight(lo) - fc_weight(want) }
+    fc_weight(want) - fc_weight(hi) + 0.01
+}
+
+/// A CSS weight on fontconfig's scale, which knows some and draws lines between them.
+priv fn fc_weight(w: f32) -> f32 {
+    let at: [(f32, f32); 12] = [(0.0, 0.0), (100.0, 0.0), (200.0, 40.0), (300.0, 50.0), (350.0, 55.0), (380.0, 75.0), (400.0, 80.0), (500.0, 100.0), (600.0, 180.0), (700.0, 200.0), (800.0, 205.0), (900.0, 210.0)]
+    for i in 1..at.len() {
+        if w <= at[i].0 { return at[i-1].1 + (at[i].1 - at[i-1].1) * (w - at[i-1].0) / (at[i].0 - at[i-1].0) }
+    }
+    210.0 + std.f32.min((w - 900.0) / 20.0, 5.0)
+}
+
+/// CSS Fonts 4, 5.2: is weight range `a` a better match for `want` than `b`? 0 when equal.
+priv fn css_weight_rank(want: f32, lo: f32, hi: f32) -> f32 {
+    if want >= lo && want <= hi { return 0.0 }
+    if want >= 400.0 && want <= 500.0 {
+        // Up to 500, then below, then above 500.
+        if lo > want && lo <= 500.0 { return lo - want }
+        if hi < want { return 1000.0 + want - hi }
+        return 3000.0 + lo - want
+    }
+    if want < 400.0 {
+        if hi < want { return want - hi }
+        return 2000.0 + lo - want
+    }
+    if lo > want { return lo - want }
+    2000.0 + want - hi
+}
+
+priv fn css_stretch_rank(want: f32, lo: f32, hi: f32) -> f32 {
+    if want >= lo && want <= hi { return 0.0 }
+    if want <= 100.0 { return if hi < want { want - hi } else { 1000.0 + lo - want } }
+    if lo > want { lo - want } else { 1000.0 + want - hi }
+}
+
+priv fn css_slant_rank(want: base.Slant, have: base.Slant) -> f32 {
+    if want == have { return 0.0 }
+    match want {
+        .Normal => if have == .Oblique { 1.0 } else { 2.0 }
+        .Italic => if have == .Oblique { 1.0 } else { 2.0 }
+        .Oblique => if have == .Italic { 1.0 } else { 2.0 }
+    }
+}
+
+/// The web rules of a family that match best, best last-declared first: rules that differ only in
+/// `unicode-range` all belong to the answer.
+priv fn FontDb.web_matches(db: FontDb, folded: str, weight: f32, slant: base.Slant, stretch: f32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let bx: f32 = 0.0
+    let bs: f32 = 0.0
+    let bw: f32 = 0.0
+    let any = false
+    let i = db.web.len()
+    while i > 0 {
+        i -= 1
+        let w = db.web[i]
+        if w.scope != db.scope || w.fallback_committed || w.apart || w.folded != folded { continue }
+        let x = css_stretch_rank(stretch, w.rule.stretch_min, w.rule.stretch_max)
+        let s = css_slant_rank(slant, w.rule.slant)
+        let k = css_weight_rank(weight, w.rule.weight_min, w.rule.weight_max)
+        let better = !any || x < bx || (x == bx && (s < bs || (s == bs && k < bw)))
+        if better {
+            any = true
+            out.clear()
+            bx = x
+            bs = s
+            bw = k
+        }
+        // A face whose file can't be had keeps its place all the same: without the bold one, bold text goes on to the
+        // next family and isn't made from the regular one.
+        if !w.failed && (better || (x == bx && s == bs && k == bw)) { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// Coordinates for the axes CSS properties drive, clamped to the font. Empty without axes.
+priv fn style_coords(i: FaceInfo, weight: f32, stretch: f32, slant: base.Slant) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for a in i.axes {
+        let v = a.default
+        if a.tag == 0x77676874 { v = weight }
+        if a.tag == 0x77647468 { v = stretch }
+        if a.tag == 0x6974616C && slant == .Italic { v = 1.0 }
+        if a.tag == 0x736C6E74 && slant != .Normal { v = -14.0 }
+        out.push(std.f32.min(std.f32.max(v, a.min), a.max))
+    }
+    out
+}
+
+/// Set a generic font preference, not an author family alias. Missing
+/// faces leave platform matching intact; explicit family names still win.
+pub fn FontDb.set_fixed_family(mut db: FontDb, name: str) {
+    let folded = fold_name(name)
+    if db.fixed_family != folded {
+        db.fixed_family = move folded
+        db_changed(mut db)
+    }
+}
+
+/// The system face for a folded family name, following Chrome's replacements.
+priv fn FontDb.system_entry(db: FontDb, folded: str, weight: f32, slant: base.Slant, stretch: f32) -> Option<u32> {
+    if (db.nearest(folded, weight, slant, stretch)) is .Some(e) { return .Some(e) }
+    if folded == "monospace" && !db.fixed_family.is_empty() &&
+        db.nearest(db.fixed_family,weight,slant,stretch) is .Some(e) { return .Some(e) }
+    for g in generic_names(folded) {
+        if (db.nearest(g, weight, slant, stretch)) is .Some(e) { return .Some(e) }
+    }
+    if (db.same_metrics(folded, weight, slant, stretch)) is .Some(e) { return .Some(e) }
+    for a in ALTERNATES {
+        if a.0 == folded {
+            if (db.nearest(a.1, weight, slant, stretch)) is .Some(e) { return .Some(e) }
+            return db.same_metrics(a.1, weight, slant, stretch)
+        }
+    }
+    .None
+}
+
+priv fn FontDb.same_metrics(db: FontDb, folded: str, weight: f32, slant: base.Slant, stretch: f32) -> Option<u32> {
+    for row in SAME_METRICS {
+        if row[0] == folded || row[1] == folded || row[2] == folded {
+            for n in row {
+                if !n.is_empty() && (db.nearest(n, weight, slant, stretch)) is .Some(e) { return .Some(e) }
+            }
+        }
+    }
+    .None
+}
+
+/// A face for a system entry, with the synthetic styles Chrome would add.
+priv fn FontDb.styled(mut db: FontDb, e: u32, weight: f32, slant: base.Slant, stretch: f32) -> FaceId {
+    let i = db.entries[e.to_u64()].info
+    let coords = style_coords(i, weight, stretch, slant)
+    let bold = weight >= 600.0 && i.weight_max < 600.0
+    let italic = slant != .Normal && i.slant == .Normal
+    for a in i.axes { if (a.tag == 0x736C6E74 && a.min < 0.0) || (a.tag == 0x6974616C && a.max >= 1.0) { italic = false } }
+    db_face(mut db, e, bold, italic, coords)
+}
+
+priv fn FontDb.resolve(mut db: FontDb, q: Query) -> u32 {
+    let at = db.last_stack.to_u64()
+    if at < db.stacks.len() && same_query(db.stacks[at], q, db.scope) { return db.last_stack }
+    for i in 0..db.stacks.len() {
+        if same_query(db.stacks[i], q, db.scope) {
+            db.last_stack = i.to_u32()
+            return db.last_stack
+        }
+    }
+    let picks: Vec<Pick> = []
+    let w = q.weight.to_f32()
+    let names: Vec<str> = []
+    for n in q.families { names.push(fold_name(n)) }
+    // What Chrome uses when nothing in the list exists: its standard font.
+    names.push("serif")
+    for n in names {
+        let web = db.web_matches(n, w, q.slant, q.stretch)
+        for r in web {
+            let rule = db.web[r.to_u64()].rule
+            let rw = std.f32.min(std.f32.max(w, rule.weight_min), rule.weight_max)
+            let rs = std.f32.min(std.f32.max(q.stretch, rule.stretch_min), rule.stretch_max)
+            let bold = w >= 600.0 && rule.weight_max < 600.0
+            let italic = q.slant != .Normal && rule.slant == .Normal
+            if db.web[r.to_u64()].entry is .Some(e) {
+                let coords = style_coords(db.entries[e.to_u64()].info, rw, rs, q.slant)
+                let id = db_instance(mut db, e, bold, italic, coords, .Some(r))
+                picks.push(Pick { face: id, web: .Some(r) })
+            } else {
+                picks.push(Pick { face: NO_FACE, web: .Some(r) })
+            }
+        }
+        if !web.is_empty() { continue }
+        if (db.system_entry(n, w, q.slant, q.stretch)) is .Some(e) {
+            picks.push(Pick { face: db.styled(e, w, q.slant, q.stretch), web: .None })
+        }
+    }
+    db.stacks.push(Stack { scope: db.scope, families: q.families.clone(), weight: q.weight, slant: q.slant, stretch: q.stretch, picks: move picks })
+    db.last_stack = (db.stacks.len() - 1).to_u32()
+    db.last_stack
+}
+
+priv fn same_query(s: Stack, q: Query, scope: u32) -> bool {
+    if s.scope != scope || s.weight != q.weight || s.slant != q.slant || s.stretch != q.stretch { return false }
+    if s.families.len() != q.families.len() { return false }
+    for i in 0..s.families.len() { if s.families[i] != q.families[i] { return false } }
+    true
+}
+
+/// No face at all: a machine without fonts, before the built-in one is asked for.
+pub const NO_FACE: FaceId = FaceId { ix: 0xFFFF_FFFF }
+
+/// The face that draws `ch` for this query: the first family that has it, else the system's
+/// fallback. For the line strut use primary_face instead of selecting a glyph.
+pub fn FontDb.select(mut db: FontDb, q: Query, ch: u32) -> FaceId {
+    db.select_language(q,ch,"")
+}
+
+/// Use the paragraph language for generic families and system fallback.
+/// A font named explicitly by the page keeps its place.
+pub fn FontDb.select_language(mut db: FontDb, q: Query, ch: u32, lang: str) -> FaceId {
+    db.choose_language(q,ch,lang,false)
+}
+
+/// The first available face whose declared unicode-range includes U+0020
+/// supplies line metrics even if its cmap has no space. Actual glyph
+/// selection must still fall through to a font that can draw the space.
+pub fn FontDb.primary_face(mut db:FontDb,q:Query,lang:str) -> FaceId {
+    db.choose_language(q,32,lang,true)
+}
+
+priv fn FontDb.choose_language(mut db:FontDb,q:Query,ch:u32,lang:str,primary:bool) -> FaceId {
+    // `monospace` alone has its own rule below.
+    let mono = q.families.len() == 1 && q.families[0] == "monospace"
+    if !mono && native_family(lang, false) is .Some(native) {
+        let face = db.select_in(localized(q,lang,native),ch,lang,primary)
+        // The Devanagari generic does not itself cover Latin. The added
+        // sans companion is a coverage fallback, not an author request
+        // for its heavy face. Keep real bold for explicit or UI families.
+        if native == "noto sans devanagari" && q.weight >= 600 && face.ix < db.faces.len() &&
+            db.faces[face.ix].rule.is_none() && db.nearest("noto sans",q.weight.to_f32(),q.slant,q.stretch) is .Some(heavy) &&
+            db.faces[face.ix].entry == heavy && !db.stack(q).contains(face) &&
+            db.nearest("noto sans",400.0,.Normal,100.0) is .Some(regular) && db.entries[regular].info.covers(ch) {
+            return db.styled(regular,q.weight.to_f32(),q.slant,q.stretch)
+        }
+        return face
+    }
+    db.select_in(q, ch, lang,primary)
+}
+
+/// The family that fontconfig puts first for a language, as Chrome asks it to for generic families.
+/// Other languages keep Chrome's own settings.
+priv fn native_family(lang: str, serif: bool) -> Option<str> {
+    if lang.len() < 2 || std.os.target() is .MacOs { return .None }
+    let tag = std.text.lower(lang[..lang.floor_char_boundary(std.num.min(32,lang.len()))])
+    let parts = tag.split("-")
+    let script = ""
+    for i in 1..parts.len() { if parts[i].len() == 4 { script = parts[i].clone(); break } }
+    let main = parts[0].clone()
+    if main == "ja" || main == "ko" || main == "zh" || !sinitic(main).is_empty() { return .Some(if serif { "noto serif cjk ${cjk_region(tag)}" } else { "noto sans cjk ${cjk_region(tag)}" }) }
+    let deva = if script.is_empty() { main == "hi" || main == "mr" || main == "ne" || main == "sa" || main == "mai" || main == "kok" } else { script == "deva" }
+    if deva { .Some("noto sans devanagari") } else { .None }
+}
+
+/// The query with the language's family ahead of each generic one, and as the standard font at the end.
+priv fn localized(q: Query, lang: str, sans: str) -> Query {
+    let deva = sans == "noto sans devanagari"
+    let out = q.clone()
+    out.families.clear()
+    for f in q.families {
+        if f == "sans-serif" || f == "ui-sans-serif" {
+            out.families.push(sans.clone())
+            if deva { out.families.push("noto sans") }
+        } else if f == "serif" || f == "ui-serif" {
+            out.families.push(native_family(lang, true) ?? sans.clone())
+            if deva { out.families.push("noto serif") }
+        } else if f == "-webkit-standard" {
+            // What text without any font-family has.
+            out.families.push(sans.clone())
+            if deva { out.families.push("noto sans") }
+        }
+        out.families.push(f.clone())
+    }
+    out.families.push(sans.clone())
+    if deva { out.families.push("noto sans") }
+    out
+}
+
+priv fn FontDb.select_in(mut db: FontDb, q: Query, ch: u32, lang: str, primary:bool) -> FaceId {
+    // The primary generic sets the strut and the ASCII glyphs too. In
+    // Japanese, deferring the regional preference until a missing Han
+    // character leaves Latin code spans too wide and pushes lines down.
+    if !(std.os.target() is .MacOs) && q.families.len() == 1 && q.families[0] == "monospace" && lang.len() >= 2 {
+        let family = fixed_locale(lang)
+        if family != "" && db.nearest(family,q.weight.to_f32(),q.slant,q.stretch) is .Some(e)
+            && (ch == 32 || db.entries[e].info.covers(ch)) {
+            return db.styled(e,q.weight.to_f32(),q.slant,q.stretch)
+        }
+    }
+    let s = db.resolve(q)
+    let n = db.stacks[s.to_u64()].picks.len()
+    for i in 0..n {
+        let p = db.stacks[s.to_u64()].picks[i]
+        if p.web is .Some(r) {
+            if !in_ranges(db.web[r.to_u64()].rule.ranges, ch) { continue }
+            if p.face == NO_FACE {
+                db.web[r.to_u64()].wanted = true
+                continue
+            }
+        }
+        if primary || (ch == 32 && p.web.is_none()) || db.has_glyph(p.face, ch) { return p.face }
+    }
+    if east_asian(ch) && !(std.os.target() is .MacOs) {
+        let family = cjk_fallback(q,lang)
+        if db.nearest(family,q.weight.to_f32(),q.slant,q.stretch) is .Some(e) && db.entries[e].info.covers(ch) {
+            return db.styled(e,q.weight.to_f32(),q.slant,q.stretch)
+        }
+    }
+    db.fall_back(s, q, ch)
+}
+
+priv fn fixed_locale(lang:str) -> str {
+    let tag = std.text.lower(lang[..lang.floor_char_boundary(std.num.min(32,lang.len()))])
+    if tag == "ja" || tag.starts_with("ja-") { return "noto sans mono cjk jp" }
+    if tag == "hi" || tag.starts_with("hi-") || tag.contains("-deva") { return "noto sans mono" }
+    ""
+}
+
+priv fn east_asian(ch:u32) -> bool {
+    (ch >= 0x2E80 && ch <= 0x9FFF) || (ch >= 0xAC00 && ch <= 0xD7FF) ||
+    (ch >= 0xF900 && ch <= 0xFAFF) || (ch >= 0xFF01 && ch <= 0xFFEF) ||
+    (ch >= 0x20000 && ch <= 0x323AF)
+}
+
+/// The script the other Chinese languages are most often written in.
+priv fn sinitic(main: str) -> str {
+    match main {
+        "yue" | "nan" | "lzh" | "hak" => "tc"
+        "cdo" | "wuu" | "gan" | "hsn" => "sc"
+        _ => ""
+    }
+}
+
+priv fn cjk_region(tag: str) -> str {
+    let main = sinitic(tag.split("-")[0])
+    if !main.is_empty() { return if tag.contains("-hans") { "sc" } else if tag.contains("-hant") { "tc" } else { main } }
+    if tag == "ko" || tag.starts_with("ko-") { "kr" }
+        else if tag == "zh" || tag.starts_with("zh-") {
+            if tag.contains("-hk") { "hk" } else if tag.contains("-tw") || tag.contains("-hant") || tag.contains("-mo") { "tc" } else { "sc" }
+        } else { "jp" }
+}
+
+priv fn cjk_fallback(q:Query,lang:str) -> str {
+    let suffix = cjk_region(std.text.lower(lang[..lang.floor_char_boundary(std.num.min(32,lang.len()))]))
+    for f in q.families {
+        if f == "serif" { return "noto serif cjk $suffix" }
+        if f == "monospace" && suffix == "jp" { return "noto sans mono cjk jp" }
+        if f == "sans-serif" || f == "system-ui" { break }
+    }
+    "noto sans cjk $suffix"
+}
+
+/// Every face `select` would try for this query before the system's fallbacks, in order.
+pub fn FontDb.stack(mut db: FontDb, q: Query) -> Vec<FaceId> {
+    let s = db.resolve(q)
+    let out: Vec<FaceId> = []
+    for p in db.stacks[s.to_u64()].picks { if p.face != NO_FACE { out.push(p.face) } }
+    out
+}
+
+/// A private-use scalar has meaning only within the chosen fonts. Do not
+/// substitute an unrelated system icon when none of those fonts covers it.
+/// Named families and author faces have already been tried by select_in.
+priv fn private_use(ch:u32) -> bool {
+    (ch >= 0xE000 && ch <= 0xF8FF) || (ch >= 0xF0000 && ch <= 0xFFFFD) ||
+        (ch >= 0x100000 && ch <= 0x10FFFD)
+}
+
+priv fn FontDb.fall_back(mut db: FontDb, stack: u32, q: Query, ch: u32) -> FaceId {
+    for m in db.miss { if m.stack == stack && m.ch == ch { return FaceId { ix: m.face } } }
+    let found = NO_FACE
+    if !private_use(ch) {
+        ensure_order(mut db, stack, q)
+        for j in 0..db.stacks[stack].order.len() {
+            let e = db.stacks[stack].order[j]
+            if db.entries[e].info.covers(ch) {
+                found = db.styled(e, q.weight.to_f32(), q.slant, q.stretch)
+                break
+            }
+        }
+    }
+    if found == NO_FACE {
+        // The box or the blank for it comes from the font that sets the line, a web font as much as an installed one. Many
+        // web fonts leave it blank, and so does the page then.
+        for p in db.stacks[stack].picks {
+            if p.face == NO_FACE { continue }
+            if p.web is .Some(r) && !in_ranges(db.web[r].rule.ranges, 32) { continue }
+            found = p.face
+            break
+        }
+        let last = embedded(mut db, q)
+        if found == NO_FACE || db.has_glyph(last, ch) { found = last }
+    }
+    if db.miss.len() >= 512 { db.miss.clear() }
+    db.miss.push(Miss { stack, ch, face: found.ix })
+    found
+}
+
+/// Family preferences measured with fc-match -s on Ubuntu. Coverage chooses a regular fallback first, but the
+/// returned face still receives the query's style: bold is synthesized when that fallback has no bold face.
+/// Extra faces stay in the list, regular ones first: coverage differs between weights.
+priv fn ensure_order(mut db: FontDb, stack: u32, q: Query) {
+    if !db.stacks[stack].order.is_empty() { return }
+    let order: Vec<u32> = []
+    // Resolve script families by style before the PostScript-name tie
+    // breaker: otherwise Bold sorts before Regular even for normal text.
+    let mac = std.os.target() is .MacOs
+    if mac {
+        for family in ["helvetica", "apple symbols", "apple color emoji", "pingfang sc", "hiragino sans", "apple sd gothic neo"] {
+            if db.nearest(family, q.weight.to_f32(), q.slant, q.stretch) is .Some(e) { order.push(e) }
+        }
+    }
+    for family in ["noto sans", "noto sans arabic", "noto sans armenian", "noto sans bengali",
+        "noto sans devanagari", "noto sans ethiopic", "noto sans georgian", "noto sans gujarati",
+        "noto sans gurmukhi", "noto sans hebrew", "noto sans kannada", "noto sans khmer",
+        "noto sans lao", "noto sans malayalam", "noto sans myanmar", "noto sans sinhala",
+        "noto sans tamil", "noto sans telugu", "noto sans thai", "noto sans math",
+        "dejavu sans", "nimbus sans", "noto sans cjk jp", "droid sans fallback", "fontawesome",
+        "dejavu math tex gyre", "dejavu sans mono", "dejavu serif", "liberation mono",
+        "lato", "noto sans mono", "noto sans symbols2", "noto sans symbols 2", "noto serif cjk jp", "noto sans symbols",
+        "d050000l", "standard symbols ps", "noto color emoji"] {
+        let found = db.nearest(family, q.weight.to_f32(), q.slant, q.stretch)
+        if found is .Some(e) { order.push(e) }
+    }
+    let rest: Vec<u32> = []
+    for i in 0..db.entries.len() {
+        if !db.files[db.entries[i].file].web && !order.contains(i.to_u32()) { rest.push(i.to_u32()) }
+    }
+    rest.sort_by { a, b => db.entries[a].info.postscript.cmp(db.entries[b].info.postscript) }
+    if mac { for e in rest { order.push(e) } } else {
+        for e in rest { if db.entries[e].info.weight_min < 600.0 { order.push(e) } }
+        for e in rest { if db.entries[e].info.weight_min >= 600.0 { order.push(e) } }
+    }
+    db.stacks[stack].order = move order
+}
+
+/// Effective list for a character, including system substitutes and the embedded Latin face.
+/// Does not mark any web rules as wanted or request file bytes.
+pub fn FontDb.fallback_order(mut db: FontDb, q: Query, ch: u32) -> Vec<FaceId> {
+    let s = db.resolve(q)
+    let out: Vec<FaceId> = []
+    for p in db.stacks[s].picks {
+        if p.web is .Some(r) && !in_ranges(db.web[r].rule.ranges, ch) { continue }
+        if p.face != NO_FACE && ((ch == 32 && p.web.is_none()) || db.has_glyph(p.face, ch)) && !out.contains(p.face) { out.push(p.face) }
+    }
+    if private_use(ch) {
+        if out.is_empty() { out.push(db.fall_back(s,q,ch)) }
+        return out
+    }
+    ensure_order(mut db,s,q)
+    for j in 0..db.stacks[s].order.len() {
+        let e = db.stacks[s].order[j]
+        if db.entries[e].info.covers(ch) {
+            let id = db.styled(e, q.weight.to_f32(), q.slant, q.stretch)
+            if !out.contains(id) { out.push(id) }
+        }
+    }
+    let last = embedded(mut db, q)
+    if db.has_glyph(last, ch) { out.push(last) }
+    // Even when no file covers the scalar, select returns a face for .notdef.
+    if out.is_empty() { out.push(db.fall_back(s, q, ch)) }
+    out
+}
+
+priv fn embedded(mut db: FontDb, q: Query) -> FaceId {
+    if db.last_resort.is_none() {
+        let .Some(info) = read_info(LAST_RESORT, 0) else { return NO_FACE }
+        let file = db.files.len().to_u32()
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(LAST_RESORT)
+        db.files.push(FontFile { path: "Page Fallback", data: data.into_vec(), web: true })
+        db.last_resort = .Some(db.entries.len().to_u32())
+        db.entries.push(Entry { info: info.clone(), file, base: 0 })
+    }
+    db.styled(db.last_resort ?? 0, q.weight.to_f32(), q.slant, q.stretch)
+}
+
+/// Colour presentation is a property of the cluster, not just its base
+/// character: "1" and "1️⃣" must not share a fallback cache entry. Keep
+/// explicit web faces and prefer colour system coverage over a text symbol.
+pub fn FontDb.emoji_face(mut db: FontDb, normal: FaceId, ch: u32) -> FaceId {
+    db.emoji_in(normal,ch,[],false,.Normal)
+}
+
+/// A bare character uses the page's explicitly named face if covered.
+/// VS16, keycaps and joined sequences can require another face even
+/// when that face contains their first character.
+pub fn FontDb.emoji_in(mut db: FontDb, normal: FaceId, ch: u32, families: Vec<str>, sequence: bool, slant: base.Slant) -> FaceId {
+    if normal.ix < db.faces.len() && (db.info(normal).color || db.faces[normal.ix].rule.is_some()) {
+        return normal
+    }
+    if !sequence && normal.ix < db.faces.len() && db.has_glyph(normal,ch) {
+        for name in families {
+            let folded = fold_name(name)
+            if db.by_family.get_view_str(folded) is .Some(entries) &&
+                entries.contains(db.faces[normal.ix].entry) { return normal }
+        }
+    }
+    let names = if std.os.target() is .MacOs { ["apple color emoji", "noto color emoji", "segoe ui emoji"] }
+        else { ["noto color emoji", "apple color emoji", "segoe ui emoji"] }
+    for family in names {
+        if db.nearest(family, 400.0, .Normal, 100.0) is .Some(e)
+            && db.entries[e].info.color && db.entries[e].info.covers(ch) {
+            return db.styled(e, 400.0, slant, 100.0)
+        }
+    }
+    for e in 0..db.entries.len() {
+        let i = db.entries[e]
+        if i.info.color && !db.files[i.file].web && i.info.covers(ch) {
+            return db.styled(e.to_u32(), 400.0, slant, 100.0)
+        }
+    }
+    normal
+}

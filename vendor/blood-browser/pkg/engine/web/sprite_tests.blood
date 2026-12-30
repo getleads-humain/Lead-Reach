@@ -1,0 +1,25 @@
+namespace web
+
+test "SVG use selects a document without its fragment and never reuses it across origins" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.visuals = true
+    let d = html.parse("<svg><use href='icons.svg#one'/></svg>",html.Options {})
+    d.url = "https://example.test/"
+    rt.host.doc = move d
+    for url in ["https://example.test/icons.svg","https://other.test/icons.svg"] {
+        rt.host.image_ix.insert(url.clone(),rt.host.images.len().to_u32())
+        rt.host.images.push(ImageSlot { url:url.clone(),state:.Done,w:10.0,h:10.0,ratio:1.0,svg:true,users:[] })
+    }
+    let use = rt.host.doc.root
+    for i in 0..rt.host.doc.nodes.len() {
+        if rt.host.doc.nodes[i].name == base.atom.USE { use = base.NodeId { ix:i.to_u32() } }
+    }
+    rt.host.attr_changed(use,base.atom.HREF)
+    assert rt.host.view.sprites.lookup(use.ix) == .Some(0)
+    for href in ["#one","https://other.test/icons.svg#one"] {
+        rt.host.doc.set_attr(use,base.atom.HREF,href)
+        rt.host.attr_changed(use,base.atom.HREF)
+        assert !rt.host.view.sprites.contains(use.ix)
+    }
+}

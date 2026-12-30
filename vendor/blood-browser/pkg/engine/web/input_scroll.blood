@@ -1,0 +1,106 @@
+namespace web
+
+priv fn input_scrolls(d: dom.Document, node: base.NodeId) -> bool {
+    d.is_element(node, base.atom.INPUT) && input_type(d, node) is "text" | "search" | "password" | "tel" | "url" | "email"
+}
+
+/// A replaced control has no inline text fragments. Shape the current (possibly
+/// dirty) value with its computed font for both scrolling and caret hit tests.
+priv fn input_line(mut h: Host, n: base.NodeId, x: Option<f32>) -> u32 {
+    if n.ix >= h.view.tree.of_node.len() || !input_scrolls(h.doc, n) { return 0 }
+    let b = h.view.tree.of_node[n.ix]
+    if b >= h.view.tree.boxes.len() { return 0 }
+    let style = h.view.tree.boxes[b].style
+    if style >= h.view.styles.pool.len() { return 0 }
+    let text = h.view.styles.pool[style].text
+    if text >= h.view.styles.texts.len() { return 0 }
+    let st: view css.TextStyle = h.view.styles.texts[text]
+    let query = fonts.Query { families: st.families.clone(), weight: st.weight, slant: st.slant, stretch: st.stretch }
+    let opts = fonts.ShapeOptions { size: st.size, letter_spacing: st.letter_spacing, word_spacing: st.word_spacing }
+    let face = h.db.select(query, 32)
+    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
+    let value: view str = if ix < h.html_api.data.len() && h.html_api.data[ix].dirty { h.html_api.data[ix].value } else { ha(h.doc, n, "value") }
+    // Never allocate a glyph array proportional to an unbounded page value.
+    let width: f32 = 0.0
+    let start: u64 = 0
+    let end = std.num.min(value.len(), 1048576)
+    while start < end {
+        let stop = value.floor_char_boundary(std.num.min(start + 4096, value.len()))
+        let run = h.db.shape(value[start..stop], face, opts)
+        if x is .Some(pos) && width + run.width >= pos {
+            for g in run.glyphs {
+                if width + g.advance * 0.5 > pos {
+                    let k = value.floor_char_boundary(std.num.min(stop, start + g.cluster.to_u64()))
+                    return html_units(value[..k])
+                }
+                width += g.advance
+            }
+            return html_units(value[..stop])
+        }
+        width += run.width
+        start = stop
+    }
+    let padding = h.view.tree.boxes[b].padding
+    h.view.tree.boxes[b].scroll_w = std.f32.max(h.view.tree.boxes[b].w - h.view.tree.boxes[b].border.l - h.view.tree.boxes[b].border.r,
+        width + padding.l + padding.r)
+    if x.is_some() { html_units(value) } else { 0 }
+}
+
+priv fn mouse_caret(mut rt: js.Runtime, node: base.NodeId, detail: i32) {
+    if !input_scrolls(rt.host.doc, node) || input_focused(rt.host) != node { return }
+    let b = fresh_box(mut rt.host, node)
+    if b == layout.NONE { return }
+    let r = bounding_rect(mut rt.host, node)
+    let bx: view layout.LBox = rt.host.view.tree.boxes[b]
+    let x = rt.host.events.input.point.x - r.x - bx.padding.l - bx.border.l + bx.scroll_x
+    let pos = input_line(mut rt.host, node, .Some(x))
+    if detail <= 1 { edit_set(mut rt.host, node, pos, pos); return }
+    let value = HTMLInputElement_value(rt, node)
+    let left = unit_to_byte(value, pos)
+    let right = left
+    if detail > 2 { edit_set(mut rt.host, node, 0, html_units(value)); return }
+    while left > 0 && !is_space(value.byte(left-1)) { left -= 1 }
+    while right < value.len() && !is_space(value.byte(right)) { right += 1 }
+    edit_set(mut rt.host, node, html_units(value[..left]), html_units(value[..right]))
+}
+
+/// The layout box of a replaced control has no child lines. Use the same
+/// text and wrapping as the editor when reading or restoring its scroll range.
+priv fn measure_control_scroll(mut h: Host, n: base.NodeId) {
+    if !h.doc.is_element(n, base.atom.TEXTAREA) {
+        let _ = input_line(mut h, n, .None)
+        return
+    }
+    if n.ix >= h.view.tree.of_node.len() { return }
+    let b = h.view.tree.of_node[n.ix]
+    if b >= h.view.tree.boxes.len() { return }
+    let box = h.view.tree.boxes[b]
+    if box.style >= h.view.styles.pool.len() { return }
+    let text = h.view.styles.pool[box.style].text
+    if text >= h.view.styles.texts.len() { return }
+    // Font metrics are local CSS pixels, the box is in zoomed coordinates.
+    let ts = h.view.styles.texts[text].clone()
+    let width = (box.client_width() - box.padding.l - box.padding.r) / ts.zoom
+    let size = textarea_size(mut h, n, ts, width)
+    // The dirty value may need a face the initial layout never saw.
+    for _i in 0..3 {
+        if !h.load_missing_fonts() { break }
+        size = textarea_size(mut h, n, ts, width)
+    }
+    h.view.tree.boxes[b].scroll_h = std.f32.max(box.h - box.border.t - box.border.b, size.h * ts.zoom + box.padding.t + box.padding.b)
+    h.view.tree.boxes[b].scroll_w = std.f32.max(box.client_width(), size.w * ts.zoom + box.padding.l)
+}
+
+priv fn textarea_size(mut h: Host, n: base.NodeId, ts: css.TextStyle, width: f32) -> base.Size {
+    let ix = h.html_api.fields.get(html_key(h, n)) ?? NO_SLOT
+    let dirty = ix < h.html_api.data.len() && h.html_api.data[ix].dirty
+    let value: view str = if dirty { h.html_api.data[ix].value } else { html_lf(child_text(h.doc, n)) }
+    let placeholder = if value.is_empty() { html_lf(base.own(ha(h.doc, n, "placeholder"))) } else { "" }
+    let label: view str = if value.is_empty() { placeholder } else { value }
+    // A placeholder is ordinary text, with no caret after its last newline.
+    let len = if value.is_empty() && label.ends_with("\n") { label.len() - 1 } else { label.len() }
+    let wrap = lower(ha(h.doc, n, "wrap")) != "off"
+    // Bound the text shaped for one read, as for a single-line input.
+    let end = label.floor_char_boundary(std.num.min(len, 1048576))
+    paint.editor_size(mut h.db, ts, label[..end], width, wrap)
+}

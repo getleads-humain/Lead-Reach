@@ -1,0 +1,149 @@
+namespace webgl
+
+/// Feedback is captured after vertex shading, before clipping. Stage the
+/// words until draw has finished reading vertex/index data. Validate every
+/// range before writing the first byte.
+@derive(Copy)
+priv struct Feedback {
+    active: bool = false
+    paused: bool = false
+    mode: u32 = 0
+    bindings: [Range;4] = [Range {};4]
+    cursor: [u32;4] = [0;4]
+}
+priv struct Stream { on: bool, words: Vec<u32> = [] }
+
+priv fn link_feedback(mut p: Program, vs: Stage) fails { Bad } {
+    p.outputs.clear()
+    p.out_words = 0
+    for name in p.requested {
+        if find_entry(p.outputs,name) >= 0 { fail Bad { why:"duplicate transform feedback varying" } }
+        let v = Val { at:0 }
+        let kind: u32 = 0
+        if name == "gl_Position" { v = Val { at:2,n:4 }; kind = 35666 }
+        else if name == "gl_PointSize" { v = single(11); kind = 5126 }
+        else {
+            for field in vs.vars {
+                if field.kind/100000 == 3 && field.name == name {
+                    v = field.v
+                    kind = field.kind%100000
+                    break
+                }
+            }
+        }
+        let size = v.n*v.count
+        if kind == 0 || p.out_words+size > 64 || (p.separate && (size > 4 || p.outputs.len() >= 4)) {
+            fail Bad { why:"invalid transform feedback varying $name" }
+        }
+        p.outputs.push(Entry { name:base.own(name),kind,n:v.n,count:v.count,array:v.array,loc:p.out_words,vs:v.at })
+        p.out_words += size
+    }
+}
+priv fn feedback_call(mut g: Context, name: str, a: Args) -> Reply {
+    let k = a.u[0]
+    let id = a.id[0]
+    let i = g.feedback
+    if name == "transformFeedbackVaryings" || name == "getTransformFeedbackVarying" {
+        if id == 0 || id >= g.programs.len() { return error(mut g,1281) }
+        if name == "getTransformFeedbackVarying" { return info(g.programs[id].outputs,a.u[1]) }
+        if a.u[2] != 0x8c8c && a.u[2] != 0x8c8d { return error(mut g,1280) }
+        if a.names.len() > 64 { return error(mut g,1281) }
+        for item in a.names { if item.len() > 256 { return error(mut g,1281) } }
+        g.programs[id].requested = a.names.clone()
+        g.programs[id].separate = a.u[2] == 0x8c8d
+        return .Void
+    }
+    if name == "createTransformFeedback" {
+        if g.streams.len() >= 4096 { return error(mut g,1285) }
+        g.streams.push(Feedback {})
+        return .New(FEEDBACK,g.streams.len().to_u32()-1)
+    }
+    if name == "deleteTransformFeedback" {
+        if id == 0 || id >= g.streams.len() { return .Void }
+        if g.streams[id].active { return error(mut g,1282) }
+        if i == id { g.feedback = 0 }
+        g.streams[id] = Feedback {}
+        return .Void
+    }
+    if name == "bindTransformFeedback" {
+        if k != 0x8e22 { return error(mut g,1280) }
+        if a.id[1] >= g.streams.len() || (g.streams[i].active && !g.streams[i].paused) { return error(mut g,1282) }
+        g.feedback = a.id[1]
+        return .Void
+    }
+    let stream = g.streams[i]
+    if name == "getIndexedParameter" {
+        let j = a.u[1]
+        let ubo = k == 0x8a28 || k == 0x8a29 || k == 0x8a2a
+        if !ubo && k != 0x8c8f && k != 0x8c84 && k != 0x8c85 { return error(mut g,1280) }
+        if j >= 24 || (!ubo && j >= 4) { return error(mut g,1281) }
+        let range = if ubo { g.bindings[j] } else { stream.bindings[j] }
+        if k == 0x8a28 || k == 0x8c8f { return .Bound(BUFFER,range.buffer) }
+        if k == 0x8a29 || k == 0x8c84 { return .UInt(range.offset) }
+        return .UInt(range.size)
+    }
+    if name == "beginTransformFeedback" {
+        if k != 0 && k != 1 && k != 4 { return error(mut g,1280) }
+        if stream.active || g.programs[g.program].outputs.is_empty() || stream.bindings[0].buffer == 0 { return error(mut g,1282) }
+        stream.active = true
+        stream.paused = false
+        stream.mode = k
+        stream.cursor = [0;4]
+    } else {
+        if !stream.active { return error(mut g,1282) }
+        if name == "endTransformFeedback" {
+            stream.active = false
+            stream.paused = false
+        } else {
+            let pause = name == "pauseTransformFeedback"
+            if stream.paused == pause { return error(mut g,1282) }
+            stream.paused = pause
+        }
+    }
+    g.streams[i] = stream
+    .Void
+}
+priv fn capture(mut out: Stream, p: Program, m: Machine) {
+    for entry in p.outputs {
+        for j in 0u32..entry.n*entry.count {
+            out.words.push(m.r[entry.vs+j].lane(0).to_bits())
+        }
+    }
+}
+priv fn finish_feedback(mut g: Context, data: Stream, vertices: u32) -> bool {
+    let s = g.streams[g.feedback]
+    let total = g.programs[g.program].out_words
+    if data.words.len() != vertices.to_u64()*total.to_u64() { return false }
+    let separate = g.programs[g.program].separate
+    let num: u32 = if separate { g.programs[g.program].outputs.len().to_u32() } else { 1 }
+    if num > 4 { return false }
+    for commit in [false,true] {
+        for i in 0u32..num {
+            let b = s.bindings[i]
+            if b.buffer == 0 || b.buffer >= g.buffers.len() { return false }
+            let n = if separate { g.programs[g.program].outputs[i].n*g.programs[g.program].outputs[i].count } else { total }
+            let at = if separate { g.programs[g.program].outputs[i].loc } else { 0 }
+            let start = b.offset.to_u64()+s.cursor[i].to_u64()
+            let len = n*vertices*4
+            if (b.size != 0 && s.cursor[i].to_u64()+len.to_u64() > b.size) ||
+                start+len.to_u64() > g.buffers[b.buffer].data.len() { return false }
+            if !commit { continue }
+            let off = start
+            for v in 0u32..vertices {
+                for j in 0u32..n {
+                    let word = data.words[v*total+at+j]
+                    for k in 0u32..4 { g.buffers[b.buffer].data[off+k.to_u64()] = (word>>(k*8)).to_u8() }
+                    off += 4
+                }
+            }
+            s.cursor[i] += len
+        }
+    }
+    g.streams[g.feedback] = s
+    if g.counters.primitives != 0 {
+        let count = if s.mode == 4 { vertices/3 } else if s.mode == 1 { vertices/2 } else { vertices }
+        let q = g.counters.primitives
+        g.counters.queries[q].count = g.counters.queries[q].count.wrapping_add(count)
+    }
+    true
+}

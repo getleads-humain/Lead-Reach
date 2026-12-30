@@ -1,0 +1,497 @@
+/// The syntax tree the parser hands to the compiler.
+///
+/// Nodes are 20 bytes on Linux, in one flat array. They name each other by index, so a megabyte of
+/// script allocates a handful of buffers. What `a`, `b`, `c` mean depends on `op` and is written
+/// next to each one:
+///   e  expression node        s  statement node       p  binding or assignment pattern node
+///   L  list: `lists[x]` is a length and `lists[x+1..]` its items; every op with an L always has
+///      one, and `Program.list(x)` gives the items. List 0 is empty
+///   S  index into `strs`; `Program.str(x)` gives the bytes. Equal text always has an equal index
+///   F  index into `funcs`     R  index into `refs`    ?  may be `NIL`
+///
+/// ## How names work
+///
+/// Every `Ident` node has a ref, also where it declares or assigns something: the `x` of `let x = 1`
+/// is an `Ident` whose ref points at the binding. So a store goes through `refs[node.b]` whatever
+/// the statement was. `var x` in a `catch (x)` block needs no special case: its ref is the catch
+/// parameter, as the standard asks.
+///
+/// - `Ref.binding` is `NIL` for a name nobody in this source declares: a global, or in a direct
+///   `eval` something of the caller's. It is also `NIL` when `Ref.dynamic`.
+/// - `Ref.tdz` says this use has to check for an uninitialized binding. `Binding.tdz` says that some
+///   use of it does, so the binding must be set to the hole on entry to its scope.
+/// - `this`, `new.target` and the running function (for `super`) are bindings too, of kinds `This`,
+///   `NewTarget` and `Callee`, in the scope of the function that has them (never an arrow), so an
+///   arrow captures them like any variable. They exist only when used. In the program itself they
+///   aren't declared and the refs are `NIL`. `This` has `tdz` in a derived constructor.
+/// - `Arguments` likewise, and `FunctionName` for the own name of a function expression (assigning
+///   to it is ignored, or throws in strict code).
+/// - Under a direct `eval` everything visible is declared, `captured`, `tdz` and `assigned`.
+/// - `Func.body_scope` equals `Func.scope` unless a parameter expression has a function, a class or
+///   an `eval` in it. When it differs, a `Var` binding of the body scope with the name of a binding
+///   of the function scope starts with that one's value.
+/// - Bindings of the `Script` scope: `Var` and `Function` are properties of the global object,
+///   `Let`, `Const` and `Class` are global lexical bindings, which later scripts see too. The same
+///   goes for `Var` and `Function` in an `Eval` scope of sloppy code: they go into the caller's
+///   variable scope.
+/// - A node's scope is `NIL` when the scope declares nothing, but it is still in `scopes`, so
+///   `parent` chains and `Ref.scope` may name scopes that need no code (`heap` is false).
+/// - `F` in a sloppy block is hoisted twice (Annex B): see `FunctionDecl`.
+///
+/// ## Depth
+///
+/// The parser refuses source nested deeper than `MAX_DEPTH`, so walking the tree by recursion is
+/// safe, except along these, which it parses in a loop and which may be any length: the left operand
+/// of `Binary`, `And`, `Or` and `Coalesce`, the object or callee of `Member`, `Index`, `Private`,
+/// `Call` and `Tagged`, and the `else` of `If`. Walk those with a loop.
+///
+/// ## Changes from the first draft
+///
+/// `strs`, function parameters, scope bindings and class members are ranges and lists instead of a
+/// `Vec` each. `This`, `NewTarget`, `Super` and `SuperCall` got refs. Private names
+/// include their `#`. `Member.binding`, `Ref.tdz`, `Ref.write`, `Func.is_expr`, `Request` are new.
+/// Parentheses use F_PARENED rather than Paren. BigInt stores separator-free digits with radix prefix.
+/// Request.phase and ImportCall.flags distinguish source/deferred imports; 0 is normal evaluation.
+namespace js.ast
+
+/// Deepest nesting of expressions, statements and functions the parser accepts.
+pub const MAX_DEPTH: u32 = 1200
+
+pub const NIL: u32 = 0xFFFF_FFFF
+
+@derive(Copy, Eq, Show)
+pub enum Op {
+    // -- Expressions ------------------------------------------------------------------------
+    /// a: index into `nums`
+    Num
+    /// a: S
+    Str
+    /// a: S, the digits without separators or `n`: decimal, or after `0x`, `0o` or `0b`
+    BigInt
+    /// a: S pattern, b: S flags
+    Regex
+    /// a: L of cooked S? (NIL for an invalid escape in a tagged template), b: L of raw S, c: L of e
+    Template
+    /// a: e tag, b: Template node
+    Tagged
+    /// a: S name, b: R
+    Ident
+    /// b: R of the `This` binding
+    This
+    /// Only as the object of `Member` or `Index`, and as `b` of `SuperCall`.
+    /// a: R of `This`, b: R of `Callee`, c: R of `NewTarget`, or `NIL` outside `SuperCall`
+    Super
+    Null, True, False
+    /// b: R of the `NewTarget` binding
+    NewTarget
+    ImportMeta
+    /// a: L of e? (NIL is a hole; `Spread` allowed)
+    Array
+    /// a: L of Prop or Spread
+    Object
+    /// a: key (Str, Num, BigInt, or any e when F_COMPUTED), b: e value. Flags: F_COMPUTED, F_METHOD,
+    /// F_GETTER, F_SETTER, F_SHORTHAND, F_PROTO (`__proto__: v`). The value of a method, getter or
+    /// setter is a `Function` node
+    Prop
+    /// a: F. Accessors, methods and function expressions; an `Arrow` never has its own `this`
+    Function, Arrow
+    /// a: index into `classes`
+    Class
+    /// a: e, flags: a `Unary` as u8
+    Unary
+    /// a: e target, flags: F_PREFIX, F_DEC
+    Update
+    /// a: e, b: e, flags: a `Binary` as u8
+    Binary
+    /// a: e, b: e
+    And, Or, Coalesce
+    /// a: p or e target, b: e. A pattern target only here
+    Assign
+    /// a: e target, b: e, flags: a `Binary` as u8
+    AssignOp
+    /// a: e target, b: e
+    AssignAnd, AssignOr, AssignCoalesce
+    /// a: e, b: e, c: e
+    Cond
+    /// a: e callee, b: L of e or Spread, flags: F_OPTIONAL. A direct `eval(...)` has F_EVAL
+    Call
+    /// a: e callee, b: L
+    New
+    /// a: L of arguments, b: Super node
+    SuperCall
+    /// a: e object, b: S name, flags: F_OPTIONAL
+    Member
+    /// a: e object, b: e key, flags: F_OPTIONAL
+    Index
+    /// a: e object, b: S name with its `#`, c: R of the private name, flags: F_OPTIONAL
+    Private
+    /// a: S name with its `#`, b: e object, c: R: `#x in obj`
+    PrivateIn
+    /// a: e. The whole of a chain with `?.`: a short-circuit inside it makes this `undefined`
+    Chain
+    /// a: L of e
+    Seq
+    /// a: e
+    Spread
+    /// a: e?
+    Yield
+    /// a: e
+    YieldStar, Await
+    /// a: e, b: e? options, flags: import phase (as on Request)
+    ImportCall
+    /// Never made: parentheses leave no trace but F_PARENED and the shape of the tree.
+    Paren
+
+    // -- Patterns ---------------------------------------------------------------------------
+    /// a: L of p?, `PatDefault` or `PatRest`
+    PatArray
+    /// a: L of PatProp or PatRest
+    PatObject
+    /// a: key as in Prop, b: p or PatDefault, flags: F_COMPUTED, F_SHORTHAND
+    PatProp
+    /// a: p, b: e
+    PatDefault
+    /// a: p
+    PatRest
+
+    // -- Statements -------------------------------------------------------------------------
+    /// a: e
+    ExprStmt
+    /// a: L of Declarator, flags: a `DeclKind` as u8
+    VarDecl
+    /// a: p, b: e?
+    Declarator
+    /// a: F, b: R, c: R?. The scope lists it in `hoisted`, and entering the scope initializes `b`.
+    /// Reaching the statement does nothing, unless there is a `c` (Annex B, a sloppy function in a
+    /// block): then it copies the value of `b` to `c`, a `var` of the function around it, which is
+    /// `undefined` until then
+    FunctionDecl
+    /// a: index into `classes`, b: R
+    ClassDecl
+    /// a: e?
+    Return
+    /// a: e, b: s, c: s?
+    If
+    /// a: ForHead node, b: s, c: scope? of the `let`s, copied for each turn
+    For
+    /// a: VarDecl, e or NIL, b: e?, c: e?
+    ForHead
+    /// a: ForInHead, b: s, c: scope? of the `let`s, new for each turn. The object or iterable is
+    /// evaluated inside a first one, where they are uninitialized. `ForOf` with F_AWAIT is `for await`
+    ForIn, ForOf
+    /// a: VarDecl with one Declarator (b is set only for `for (var x = 1 in o)`), p or e, b: e
+    ForInHead
+    /// a: e, b: s
+    While
+    /// a: s, b: e
+    DoWhile
+    /// a: L of s, b: scope?
+    Block
+    /// a: S?
+    Break, Continue
+    /// a: e
+    Throw
+    /// a: Block, b: Catch?, c: Block?
+    Try
+    /// a: p?, b: Block, c: scope? of the parameter
+    Catch
+    /// a: e, b: L of Case, c: scope?
+    Switch
+    /// a: e?, b: L of s
+    Case
+    /// a: S, b: s
+    Labeled
+    /// a: e, b: s, c: scope
+    With
+    Empty, Debugger
+    /// a: e, b: R of the binding `*default*`. `export default <expression>`. An anonymous function
+    /// or class gets the name "default"
+    ExportDefault
+}
+
+/// `Node.flags` of property-like and call-like nodes.
+pub const F_COMPUTED: u16 = 1
+pub const F_METHOD: u16 = 2
+pub const F_GETTER: u16 = 4
+pub const F_SETTER: u16 = 8
+pub const F_SHORTHAND: u16 = 16
+pub const F_PROTO: u16 = 32
+pub const F_OPTIONAL: u16 = 64
+pub const F_PREFIX: u16 = 128
+pub const F_DEC: u16 = 256
+pub const F_EVAL: u16 = 512
+pub const F_AWAIT: u16 = 1024
+pub const F_STATIC: u16 = 2048
+/// On `Ident`: written in parentheses, so `(x) = function () {}` gives the function no name. The
+/// parser sets it on a few other expressions too, for its own use; ignore it there.
+pub const F_PARENED: u16 = 0x8000
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Unary { Neg, Plus, Not, BitNot, Typeof, Void, Delete }
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum Binary {
+    Add, Sub, Mul, Div, Mod, Exp, Shl, Shr, UShr, BitAnd, BitOr, BitXor, Eq, Ne, StrictEq, StrictNe, Lt, Le, Gt, Ge
+    In, InstanceOf
+}
+
+@derive(Copy, Eq, Show)
+@repr(u8)
+pub enum DeclKind { Var, Let, Const, Using, AwaitUsing }
+
+/// `pos` is where an error in the node belongs, a byte offset: the operator of `Binary`, `Assign` and
+/// their kin, the name of `Member`, the `[` of `Index`, the callee's own `pos` for `Call`, and the
+/// first byte of everything else.
+@derive(Copy, Eq, Show)
+pub struct Node { pub op: Op, pub flags: u16, pub a: u32, pub b: u32, pub c: u32, pub pos: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum BindKind {
+    Var, Let, Const, Class, Function, Param, CatchParam, Import, FunctionName, Arguments, This, PrivateName
+    NewTarget, Callee
+}
+
+/// A declared name. `using` declares a `Const`. A function declared in a block is a `Function`.
+@derive(Copy, Eq, Show)
+pub struct Binding {
+    pub name: u32
+    pub kind: BindKind
+    pub scope: u32
+    /// Used from an inner function (or an `eval` or `with` could), so it lives in a heap scope and
+    /// not in a register.
+    pub captured: bool
+    /// Some use may run before the declaration, so reads have to check for it.
+    pub tdz: bool
+    /// Written after its declaration. For a `Var`, an initializer counts as such a write.
+    pub assigned: bool
+    /// Its place among the captured bindings of its scope.
+    pub slot: u32
+}
+
+/// One use of a name.
+@derive(Copy, Eq, Show)
+pub struct Ref {
+    pub name: u32
+    /// Index into `bindings`. `NIL` for a global, or when `dynamic`.
+    pub binding: u32
+    pub scope: u32
+    /// Under a `with` or a sloppy direct `eval`: look it up by name at run time.
+    pub dynamic: bool
+    /// This use may run before the declaration. Never set on the declaration itself.
+    pub tdz: bool
+    /// Declares or assigns the name (`x++` and `x += 1` do both).
+    pub write: bool
+    /// The identifier in a declaration, not a use.
+    pub decl: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScopeKind { Script, Module, Function, FunctionBody, Block, Catch, Class, With, Eval, For, Switch }
+
+@derive(Copy, Eq, Show)
+pub struct Scope {
+    pub kind: ScopeKind
+    /// Some binding is captured, so entering makes a heap scope. Always true for `With`.
+    pub heap: bool
+    /// A direct `eval` is in it, at any depth.
+    pub has_eval: bool
+    /// It has a second binding of some name, so captured ones are looked up by name.
+    pub by_name: bool
+    pub parent: u32
+    pub func: u32
+    /// L of indexes into `bindings`
+    pub bindings: u32
+    /// L of FunctionDecl nodes to initialize on entry, in source order: the last of a name wins.
+    pub hoisted: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum FuncKind { Normal, Arrow, Method, Getter, Setter, ClassConstructor, DerivedConstructor, FieldInit, StaticBlock }
+
+@derive(Copy, Show)
+pub struct Func {
+    /// S? of the name it is written with. Names it gets from where it stands (`x = function () {}`)
+    /// are up to the compiler.
+    pub name: u32
+    pub kind: FuncKind
+    pub is_async: bool
+    pub is_generator: bool
+    pub strict: bool
+    /// A function expression, not a declaration.
+    pub is_expr: bool
+    /// Every parameter is a plain name.
+    pub simple_params: bool
+    /// `body` is one expression node: an arrow, or a FieldInit. Its value is the result.
+    pub expr_body: bool
+    /// Of this function itself, or of an arrow in it that takes them from here.
+    pub uses_this: bool
+    pub uses_arguments: bool
+    pub has_direct_eval: bool
+    /// L of patterns, `PatDefault` or `PatRest` nodes.
+    pub params: u32
+    /// `length`.
+    pub arity: u32
+    /// L of statements, or with `expr_body`, one expression node.
+    pub body: u32
+    pub scope: u32
+    pub body_scope: u32
+    pub parent: u32
+    /// Source text, for `toString`.
+    pub from: u32
+    pub to: u32
+}
+
+@derive(Copy, Show)
+pub struct Class {
+    /// S?
+    pub name: u32
+    /// e or `NIL`.
+    pub heritage: u32
+    /// Index into `funcs`, or `NIL` for the default constructor.
+    pub constructor: u32
+    /// `members[first_member .. first_member + member_count]`, in source order, without the constructor
+    pub first_member: u32
+    pub member_count: u32
+    /// Holds the class's own name (kind `Class`) and the private names. Never `NIL`.
+    pub scope: u32
+    /// Index of the binding of its own name inside `scope`, or `NIL`.
+    pub binding: u32
+    pub from: u32
+    pub to: u32
+}
+
+/// `Accessor` is for the decorators proposal and never made.
+@derive(Copy, Eq, Show)
+pub enum MemberKind { Method, Getter, Setter, Field, StaticBlock, Accessor }
+
+@derive(Copy, Show)
+pub struct Member {
+    pub kind: MemberKind
+    pub is_static: bool
+    pub computed: bool
+    pub private: bool
+    /// A key node as in `Prop`, or with `private`, a `strs` index with its `#`. `NIL` for a StaticBlock.
+    pub key: u32
+    /// Function of a method, accessor, field initializer or static block; `NIL` for a bare field.
+    pub func: u32
+    /// With `private`: index into `bindings` of the `PrivateName`. A getter and setter share one.
+    pub binding: u32
+}
+
+pub const F_SOURCE: u16 = 4096
+pub const F_DEFER: u16 = 8192
+
+/// One request per distinct specifier, phase and set of attributes, in source order.
+@derive(Copy, Show)
+pub struct Request {
+    /// 0 for ordinary imports, F_SOURCE for import source, F_DEFER for import defer.
+    pub phase: u16 = 0
+    /// S
+    pub specifier: u32
+    /// L of S pairs, key then value, of `with { type: "json" }`, sorted by key
+    pub attributes: u32
+}
+
+/// `import { name as binding } from module`. `whole` is `import * as binding`, with `name` `NIL`.
+@derive(Copy, Show)
+pub struct ImportEntry { pub module: u32, pub name: u32, pub binding: u32, pub whole: bool, pub pos: u32 }
+
+/// `module` is an index into `requests`, or `NIL` for something of this module, which is then
+/// `binding`, an index into `bindings` (`*default*` for a default export without a name).
+///
+///   export { x as name }          name, binding
+///   export { y as name } from m   name, module, import_name
+///   export * as name from m       name, module, whole
+///   export * from m               module, whole, with `name` `NIL`
+///
+/// Exporting an imported name is turned into the second or third form.
+@derive(Copy, Show)
+pub struct ExportEntry {
+    pub name: u32
+    pub binding: u32
+    pub module: u32
+    pub import_name: u32
+    pub whole: bool
+    pub pos: u32
+}
+
+/// Bytes `from..from + len` of the source, or of `extra` when the top bit of `from` is set.
+@derive(Copy, Show)
+pub struct StrRange { pub from: u32, pub len: u32 }
+
+pub struct Program {
+    pub nodes: Vec<Node>
+    pub lists: Vec<u32>
+    pub nums: Vec<f64>
+    /// Cooked strings and names in WTF-8: a lone surrogate is encoded as three bytes. Read them
+    /// with `Program.str`.
+    pub strs: Vec<StrRange>
+    /// Text of the strings that aren't in the source as they are.
+    pub extra: Vec<u8>
+    pub funcs: Vec<Func>
+    pub classes: Vec<Class>
+    pub members: Vec<Member>
+    pub scopes: Vec<Scope>
+    pub bindings: Vec<Binding>
+    pub refs: Vec<Ref>
+    /// L of top-level statements. `funcs[0]` is the program itself and `scopes[0]` its scope.
+    pub body: u32
+    pub strict: bool
+    pub is_module: bool
+    pub has_top_await: bool
+    pub requests: Vec<Request>
+    pub imports: Vec<ImportEntry>
+    pub exports: Vec<ExportEntry>
+    /// UTF-8 source, kept for `Function.prototype.toString` and error positions, followed by
+    /// `PADDING` zero bytes. `Program.text` leaves those out.
+    pub source: Vec<u8>
+    /// For `js.parse.reparse`: where each function is, the index of `strs`, and the refs with which functions
+    /// in blocks are copied out of them (Annex B), by the ref of the declaration.
+    pub spans: Vec<js.parse.Span> = []
+    pub names: js.parse.Names = js.parse.Names {}
+    pub copies: Vec<(u32, u32)> = []
+    /// The code of a direct `eval` in a function: its `this` is that function's, found by name in the scopes
+    /// around, also from an arrow function in here. `outer_kind` is what sort of function it is.
+    pub in_function: bool = false
+    pub outer_kind: FuncKind = .Normal
+}
+
+/// Zero bytes after the end of `Program.source`, which let the lexer read ahead without checks.
+pub const PADDING: u64 = 64
+
+/// Stands for the lists and nodes of a function whose syntax was let go (`js.parse.settle`, `shed`), in its
+/// `Func`, `Scope`s, `Class`es and `Member`s. It is the index of nothing, so whoever reads such a list or node
+/// without `js.parse.reparse` traps there and then, instead of reading what lies in that place by now.
+pub const GONE: u32 = 0xFFFF_FFFE
+
+/// Whether the syntax of the top level is there, as it must be to link the program.
+pub fn Program.is_whole(p: Program) -> bool { p.body != GONE }
+
+/// The items of an L.
+@inline
+pub fn Program.list(p: Program, x: u32) -> [u32] {
+    let at = x.to_u64() + 1
+    p.lists[at..at + p.lists[at - 1].to_u64()]
+}
+
+/// The bytes of an S.
+@inline
+pub fn Program.str(p: Program, x: u32) -> [u8] {
+    let r = p.strs[x.to_u64()]
+    let at = (r.from & 0x7FFF_FFFF).to_u64()
+    if r.from >= 0x8000_0000 { return p.extra[at..at + r.len.to_u64()] }
+    p.source[at..at + r.len.to_u64()]
+}
+
+/// The source without its padding.
+pub fn Program.text(p: Program) -> [u8] { p.source[0..p.source.len() - PADDING] }
+
+/// FunctionBody takes the text *inside* the braces. funcs[0] is the function
+/// with an empty parameter list; return, new.target and arguments work here.
+@derive(Copy, Eq, Show)
+pub enum Goal { Script, Module, Eval, FunctionBody }
+
+/// `pos` is a byte offset.
+pub struct SyntaxError { pub message: str, pub pos: u32 }

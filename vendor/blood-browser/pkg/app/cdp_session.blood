@@ -1,0 +1,315 @@
+/// Sessions of the front process: who is attached to what, and what a new target tells them.
+namespace app
+
+priv fn attached(f: Front, t: u32, kind: SessKind) -> bool {
+    for s in f.sessions { if s.live && s.target == t && s.kind == kind { return true } }
+    false
+}
+
+/// Send an event to session `s`.
+priv fn tell(mut f: Front, s: u32, method: str, params: str) needs { std.sys.Poll, Sys } {
+    let text = cdp_event(f.sessions[s].sid, method, params)
+    let peer = f.sessions[s].peer
+    say(mut f, peer, text)
+}
+
+/// Without a filter, tabs and the browser itself stay hidden.
+priv fn read_filter(params: std.json.Value) -> Vec<FilterRule> {
+    let out: Vec<FilterRule> = []
+    let v = j_at(params, "filter")
+    if !v.is_array() { return [FilterRule { any: false, kind: .Tab, exclude: true }, FilterRule { any: false, kind: .Browser, exclude: true }, FilterRule { any: true, kind: .Page, exclude: false }] }
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(r) {
+            let kind = j_str(r, "type")
+            let exclude = j_bool(r, "exclude", false)
+            match kind {
+                "" => out.push(FilterRule { any: true, kind: .Page, exclude })
+                "other" => out.push(FilterRule { any:false,kind:.Page,other:true,exclude })
+                "page" => out.push(FilterRule { any: false, kind: .Page, exclude })
+                "browser" => out.push(FilterRule { any: false, kind: .Browser, exclude })
+                "tab" => out.push(FilterRule { any: false, kind: .Tab, exclude })
+                "worker" => out.push(FilterRule { any: false, kind: .Worker, exclude })
+                "shared_worker" => out.push(FilterRule { any: false, kind: .SharedWorker, exclude })
+                "iframe" => out.push(FilterRule { any: false, kind: .Iframe, exclude })
+                "service_worker" => out.push(FilterRule { any: false, kind: .ServiceWorker, exclude })
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn lets(filter: [FilterRule], kind: SessKind) -> bool {
+    for r in filter { if r.any || !r.other && r.kind == kind { return !r.exclude } }
+    false
+}
+
+/// Extension service workers have their own process but no tab. Use
+/// page transport internally and the real target type for CDP filters.
+priv fn advertises(target:Target, filter:[FilterRule], kind:SessKind) -> bool {
+    if target.inspected != "" {
+        if !(kind is .Page) { return false }
+        for r in filter { if r.any || r.other { return !r.exclude } }
+        return false
+    }
+    if !target.background { return lets(filter,kind) }
+    kind is .Page && lets(filter,.ServiceWorker)
+}
+
+priv fn new_session(mut f: Front, sid: str, kind: SessKind, peer: u64, target: u32, parent: u32) -> u32 needs { std.sys.Poll, Sys } {
+    let made = Sess { sid: base.own(sid), kind, peer, target, parent }
+    let s = f.sessions.len().to_u32()
+    if f.free_sessions.len() > 256 {
+        s = f.free_sessions.remove(0) ?? s
+        f.sessions[s] = move made
+    } else { f.sessions.push(move made) }
+    if sid != "" { f.by_sid.insert(base.own(sid), s) }
+    if kind is .Page { to_page(mut f, target.to_u64(), FRAME_CTL, s, "{\"op\":\"attach\",\"win\":${f.targets[target].win},\"sid\":\"$sid\",\"whole\":${peer == std.u64.MAX}}") }
+    s
+}
+
+/// Attach `parent` to a target and tell it. Gives the new session.
+priv fn attach(mut f: Front, parent: u32, t: u32, kind: SessKind, wait: bool) -> u32 needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let sid = hex_id()
+    let peer = f.sessions[parent].peer
+    let was = attached(f, t, kind)
+    let s = new_session(mut f, sid, kind, peer, t, parent)
+    let holding = wait && f.targets[t].fresh
+    f.sessions[s].holding = holding
+    if !was { changed(mut f, t, kind) }
+    let info = target_info(f, t, kind)
+    tell(mut f, parent, "Target.attachedToTarget", "{\"sessionId\":\"$sid\",\"targetInfo\":$info,\"waitingForDebugger\":$holding}")
+    s
+}
+
+/// End a session and those that hang from it. `say_so` tells its parent.
+priv fn end_session(mut f: Front, s: u32, say_so: bool) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if !f.sessions[s].live { return }
+    f.sessions[s].live = false
+    for c in 1..f.sessions.len() {
+        if f.sessions[c].live && f.sessions[c].parent == s { end_session(mut f, c.to_u32(), say_so) }
+    }
+    let sid = f.sessions[s].sid.clone()
+    let kind = f.sessions[s].kind
+    let t = f.sessions[s].target
+    if sid != "" { let _ = f.by_sid.remove(sid) }
+    if !(kind is .Browser) {
+        if kind is .Page | .Worker | .SharedWorker | .ServiceWorker | .Iframe { to_page(mut f, t.to_u64(), FRAME_CTL, s, "{\"op\":\"detach\"}") }
+        let parent = f.sessions[s].parent
+        if say_so && parent != 0 && f.sessions[parent].live {
+            let id = if kind is .Tab { f.targets[t].tab.clone() } else if f.sessions[s].worker != NONE_IX { f.workers[f.sessions[s].worker].id.clone() } else { f.targets[t].id.clone() }
+            tell(mut f, parent, "Target.detachedFromTarget", "{\"sessionId\":\"$sid\",\"targetId\":\"$id\"}")
+        }
+    }
+    if f.sessions[s].holding {
+        f.sessions[s].holding = false
+        if f.sessions[s].worker != NONE_IX { run_worker(mut f, f.sessions[s].worker) } else { maybe_run(mut f, t) }
+    }
+    f.sessions[s].filter = []
+    for i in 0..f.contexts.len() { f.contexts[i].watchers.retain { x => x != s } }
+    f.free_sessions.push(s)
+}
+
+/// Let a new target run once nobody holds it.
+priv fn maybe_run(mut f: Front, t: u32) needs { std.sys.Poll, Sys } {
+    if !f.targets[t].live || !f.targets[t].fresh { return }
+    for s in f.sessions { if s.live && s.holding && s.target == t { return } }
+    // A tab that was let go before anyone attached to its page: the page may still be held.
+    for s in f.sessions { if s.live && s.auto && s.wait && s.kind is .Tab && s.target == t && !attached(f, t, .Page) { return } }
+    f.targets[t].fresh = false
+    control(mut f, t.to_u64(), "{\"op\":\"run\"}")
+}
+
+priv fn changed(mut f: Front, t: u32, kind: SessKind) needs { std.sys.Poll, Sys } {
+    let info = target_info(f, t, kind)
+    for s in 1..f.sessions.len() {
+        if f.sessions[s].live && f.sessions[s].discover && advertises(f.targets[t],f.sessions[s].seen,kind) && sees(f, f.sessions[s].peer, f.targets[t].ctx) {
+            tell(mut f, s.to_u32(), "Target.targetInfoChanged", "{\"targetInfo\":$info}")
+        }
+    }
+}
+
+/// Attach a session that asked for auto-attach to what it doesn't have yet.
+priv fn auto_attach(mut f: Front, s: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    for t in 0..f.targets.len() { if f.targets[t].live { auto_attach_one(mut f, s, t.to_u32()) } }
+    attach_workers(mut f, s)
+}
+
+priv fn has_child(f: Front, s: u32, t: u32, kind: SessKind) -> bool {
+    for c in f.sessions { if c.live && c.parent == s && c.target == t && c.kind == kind { return true } }
+    false
+}
+
+priv fn auto_attach_one(mut f: Front, s: u32, t: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if !f.sessions[s].live || !f.sessions[s].auto || !sees(f, f.sessions[s].peer, f.targets[t].ctx) { return }
+    let wait = f.sessions[s].wait
+    let tab = advertises(f.targets[t],f.sessions[s].filter,.Tab)
+    let page = advertises(f.targets[t],f.sessions[s].filter,.Page)
+    match f.sessions[s].kind {
+        .Browser => {
+            if tab && !has_child(f, s, t, .Tab) { let _ = attach(mut f, s, t, .Tab, wait) }
+            if page && !has_child(f, s, t, .Page) { let _ = attach(mut f, s, t, .Page, wait) }
+        }
+        .Tab => if f.sessions[s].target == t && page && !has_child(f, s, t, .Page) { let _ = attach(mut f, s, t, .Page, wait) }
+        // Frames live in the page's own process. Those with targets come as workers do.
+        .Page | .Worker | .SharedWorker | .ServiceWorker | .Iframe => {}
+    }
+}
+
+priv fn worker_info(f: Front, w: u32) -> str {
+    let x: view WorkerRec = f.workers[w]
+    let on = f.sessions.any({ s => s.live && s.worker == w })
+    "{\"targetId\":\"${x.id}\",\"type\":\"${match x.kind { .Worker => "worker", .Iframe => "iframe", .ServiceWorker => "service_worker", _ => "shared_worker" }}\",\"title\":${q(if x.title == "" { x.url } else { x.title })},\"url\":${q(x.url)},\"attached\":$on,\"canAccessOpener\":false,\"browserContextId\":\"${f.targets[x.target].ctx}\"${if x.kind is .Worker | .Iframe { ",\"parentFrameId\":\"${x.frame}\"" } else { "" }}}"
+}
+
+/// A session of a worker under session `parent`.
+priv fn attach_worker(mut f: Front, parent: u32, w: u32, wait: bool) -> u32 needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let sid = hex_id()
+    let s = f.sessions.len().to_u32()
+    let holding = wait && f.workers[w].fresh
+    let t = f.workers[w].target
+    f.sessions.push(Sess { sid: sid.clone(), kind: f.workers[w].kind, peer: f.sessions[parent].peer, target: t, parent, worker: w, holding })
+    f.by_sid.insert(sid.clone(), s)
+    to_page(mut f, t.to_u64(), FRAME_CTL, s, "{\"op\":\"attach\",\"win\":${f.targets[t].win},\"sid\":\"$sid\",\"worker\":\"${f.workers[w].id}\"}")
+    tell(mut f, parent, "Target.attachedToTarget", "{\"sessionId\":\"$sid\",\"targetInfo\":${worker_info(f, w)},\"waitingForDebugger\":$holding}")
+    s
+}
+
+/// Whether session `s` attaches by itself to worker `w`.
+priv fn takes_worker(f: Front, s: Sess, w: WorkerRec) -> bool {
+    if !s.live || !s.auto || !sees(f, s.peer, f.targets[w.target].ctx) || !lets(s.filter, w.kind) { return false }
+    match s.kind {
+        .Browser => w.kind is .SharedWorker | .ServiceWorker
+        // Service workers belong to the browser. A page attachment must
+        // not create a second debugger hold on the registration.
+        .Page => !(w.kind is .ServiceWorker) && s.target == w.target && w.owner == ""
+        .Worker | .SharedWorker | .ServiceWorker => w.kind is .Worker && s.target == w.target && f.workers[s.worker].id == w.owner
+        .Iframe => w.kind is .Worker | .SharedWorker | .Iframe && s.target == w.target && f.workers[s.worker].id == w.owner
+        .Tab => false
+    }
+}
+
+priv fn attach_workers(mut f: Front, s: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    for w in 0..f.workers.len() {
+        if !f.workers[w].live || !takes_worker(f, f.sessions[s], f.workers[w]) { continue }
+        if f.sessions.any({ x => x.live && x.parent == s && x.worker == w }) { continue }
+        let _ = attach_worker(mut f, s, w.to_u32(), f.sessions[s].wait)
+    }
+}
+
+priv fn worker_came(mut f: Front, t: u32, v: std.json.Value) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let w = f.workers.len().to_u32()
+    let service = j_bool(v, "service", false)
+    let kind: SessKind = if j_bool(v, "iframe", false) { .Iframe } else if service { .ServiceWorker } else if j_bool(v, "shared", false) { .SharedWorker } else { .Worker }
+    f.workers.push(WorkerRec { id: j_str(v, "id"), target: t, owner: j_str(v, "owner"), frame: j_str(v, "frame"), kind, url: j_str(v, "url"), title: j_str(v, "title"), fresh: j_bool(v,"paused",false) })
+    let n = f.sessions.len()
+    for s in 1..n {
+        if f.sessions[s].live && f.sessions[s].discover && sees(f, f.sessions[s].peer, f.targets[t].ctx) && lets(f.sessions[s].seen, kind) {
+            tell(mut f, s.to_u32(), "Target.targetCreated", "{\"targetInfo\":${worker_info(f, w)}}")
+        }
+    }
+    for s in 1..n { if f.sessions[s].live { attach_workers(mut f, s.to_u32()) } }
+    run_worker(mut f, w)
+}
+
+/// A frame with a target went to another address.
+priv fn worker_moved(mut f: Front, w: u32, url: str) needs { std.sys.Poll, Sys } {
+    f.workers[w].url = base.own(url)
+    let info = worker_info(f, w)
+    let kind = f.workers[w].kind
+    let t = f.workers[w].target
+    for s in 1..f.sessions.len() {
+        if f.sessions[s].live && f.sessions[s].discover && sees(f, f.sessions[s].peer, f.targets[t].ctx) && lets(f.sessions[s].seen, kind) {
+            tell(mut f, s.to_u32(), "Target.targetInfoChanged", "{\"targetInfo\":$info}")
+        }
+    }
+}
+
+/// Let a new worker run once nobody holds it.
+priv fn run_worker(mut f: Front, w: u32) needs { std.sys.Poll, Sys } {
+    if !f.workers[w].live || !f.workers[w].fresh { return }
+    for s in f.sessions { if s.live && s.holding && s.worker == w { return } }
+    f.workers[w].fresh = false
+    control(mut f, f.workers[w].target.to_u64(), "{\"op\":\"worker_run\",\"id\":\"${f.workers[w].id}\"}")
+}
+
+priv fn worker_went(mut f: Front, w: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if !f.workers[w].live { return }
+    f.workers[w].live = false
+    let n = f.sessions.len()
+    for s in 1..n { if f.sessions[s].live && f.sessions[s].worker == w { end_session(mut f, s.to_u32(), true) } }
+    for s in 1..n {
+        if f.sessions[s].live && f.sessions[s].discover && sees(f, f.sessions[s].peer, f.targets[f.workers[w].target].ctx) && lets(f.sessions[s].seen, f.workers[w].kind) {
+            tell(mut f, s.to_u32(), "Target.targetDestroyed", "{\"targetId\":\"${f.workers[w].id}\"}")
+        }
+    }
+}
+
+priv fn visible_worker(f: Front, s: u32, id: str) -> Option<u32> {
+    let w = find_worker(f, id)?
+    if sees(f, f.sessions[s].peer, f.targets[f.workers[w].target].ctx) { .Some(w) } else { .None }
+}
+
+priv fn find_worker(f: Front, id: str) -> Option<u32> {
+    for i in 0..f.workers.len() { if f.workers[i].live && f.workers[i].id == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// End a session because its target went. A client connected straight to the page loses its connection.
+priv fn drop_session(mut f: Front, s: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let direct = f.sessions[s].sid == ""
+    let peer = f.sessions[s].peer
+    end_session(mut f, s, true)
+    if direct && peer < f.peers.len() && f.peers[peer].fd >= 0 {
+        ws_push(mut f.peers[peer].tx, WS_CLOSE, [3, 232])
+        f.peers[peer].closing = true
+        flush_peer(mut f, peer)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SessKind { Browser, Tab, Page, Worker, SharedWorker, ServiceWorker, Iframe }
+
+/// A worker in a page's process. Its sessions hang from those of the page, or worker, that made it;
+/// a shared one's from the browser.
+priv struct WorkerRec {
+    live: bool = true
+    id: str
+    target: u32
+    /// The worker that made it, "" for the page itself, and the frame it belongs to.
+    owner: str
+    frame: str = ""
+    kind: SessKind
+    url: str
+    title: str
+    /// Nobody has let it run yet.
+    fresh: bool = true
+}
+
+@derive(Copy)
+priv struct FilterRule { other:bool = false, any: bool, kind: SessKind, exclude: bool }
+
+priv struct Sess {
+    live: bool = true
+    sid: str
+    kind: SessKind
+    peer: u64
+    target: u32 = 0
+    parent: u32 = 0
+    /// Index in `Front.workers`, for sessions of one.
+    worker: u32 = NONE_IX
+    auto: bool = false
+    wait: bool = false
+    /// What to attach to by itself, and what to tell of.
+    filter: Vec<FilterRule> = []
+    discover: bool = false
+    seen: Vec<FilterRule> = []
+    /// It got `waitingForDebugger: true` and hasn't let its target run yet.
+    holding: bool = false
+    /// A tracing reservation belongs to this live session, never its slot.
+    tracing: bool = false
+    trace_start: Option<i64> = .None
+    trace_end: Option<i64> = .None
+    /// Commands its page process has yet to answer: they fail when it ends.
+    asked: Vec<i64> = []
+}

@@ -1,0 +1,89 @@
+/// A locally launched browser can be given a profile by its caller. The
+/// lock is an open descriptor rather than a marker that would have to be
+/// cleaned up after a crash. Private contexts never touch this snapshot.
+namespace app
+
+priv const PROFILE_MAX:u64 = 16777216
+
+priv fn profile_error() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Failed to create a ProcessSingleton for your profile directory. The profile is busy or not writable.")
+    1
+}
+
+priv fn cdp_serve(move cfg:CdpConfig) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    if cfg.user_data_dir == "" || cfg.private_clients || !cfg.page.files || cfg.token != "" {
+        return serve_profile(move cfg,"")?
+    }
+    let dir = cfg.user_data_dir.clone()
+    std.sys.Fs.make_dir_all(dir) catch { _ => return profile_error() }
+    let lock = std.os.lock_file(std.path.join(dir,".blood-lock")) catch { _ => return profile_error() }
+    defer std.os.close_quiet(move lock)
+    let path = std.path.join(dir,"blood-storage.json")
+    serve_profile(move cfg,path)?
+}
+
+priv fn profile_load(mut context:Context, file:str) needs { std.sys.Host } {
+    if file == "" { return }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file,PROFILE_MAX) ?? return
+    let v = std.json.decode_value_bytes(bytes,32) ?? return
+    let now = std.sys.Clock.wall().ns/1000000000
+    let cookies = cookies_of(j_at(v,"cookies"))
+    cookies.retain { c => c.expires is .Some(exp) && exp > now }
+    context.cookies = cookies_json(cookies)
+    let stores = j_at(v,"storage")
+    for i in 0..std.num.min(stores.len(),4096) {
+        let .Some(s) = stores.at_view(i) else { continue }
+        if s.at_view(0) is .Some(o) && s.at_view(1) is .Some(items) {
+            let origin = o.as_str() ?? continue
+            if !items.is_object() || origin_of(origin) != origin || origin == "://" { continue }
+            context.storage.insert(base.own(origin),storage_items_of(items.to_owned()))
+        }
+    }
+}
+
+priv fn profile_save(f:Front, file:str, at:u64 = 0) needs { std.sys.Host, std.os.Libc } {
+    if file == "" || at >= f.contexts.len() { return }
+    let now = std.sys.Clock.wall().ns/1000000000
+    let cookies = jar_of(f,at)
+    cookies.retain { c => c.expires is .Some(exp) && exp > now }
+    let data = "{\"cookies\":${cookies_json(cookies)},\"storage\":["
+    let count:u64 = 0
+    f.contexts[at].storage.for_each { origin,items =>
+        if data.len() < PROFILE_MAX && !items.is_empty() {
+            if count != 0 { data.push(",") }
+            data.push("[${q(origin)},${storage_items_json(items)}]")
+            count += 1
+        }
+    }
+    data.push("]}")
+    if data.len() > PROFILE_MAX || count > 4096 {
+        std.sys.Stdio.eprintln("blood-browser: profile storage too large to save")
+        return
+    }
+    // Never preserve permissive file modes from an existing snapshot.
+    if (try std.sys.Fs.stat(file)) is .Ok(st) && (!(st.kind is .File) || st.mode & 63 != 0) {
+        std.sys.Stdio.eprintln("blood-browser: refusing unsafe profile storage permissions")
+        return
+    }
+    std.os.save_atomic(file,data) catch { _ => std.sys.Stdio.eprintln("blood-browser: could not save profile storage") }
+}
+
+/// Take the profile directory of a WebDriver session. The descriptor holds the lock until the session ends.
+priv fn driver_profile(mut f:Front, mut d:Driver) needs { std.sys.Host, std.os.Libc } fails { DriverError } {
+    if d.profile == "" { return }
+    if !f.cfg.page.files || f.cfg.token != "" { fail wd_error("session not created","Profiles need a browser that may use local files") }
+    let dir = d.profile.clone()
+    let busy = wd_error("session not created","Failed to create a ProcessSingleton for your profile directory. The profile is busy or not writable.")
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail busy }
+    let lock = std.os.lock_file(std.path.join(dir,".blood-lock")) catch { _ => fail busy }
+    d.profile_lock = std.os.into_raw(move lock)
+    d.profile = std.path.join(dir,"blood-storage.json")
+    let at = find_context(f,d.contexts[0]) ?? return
+    profile_load(mut f.contexts[at],d.profile)
+}
+
+priv fn leave_profile(f:Front, d:Driver) needs { std.sys.Host, std.os.Libc } {
+    if d.profile_lock < 0 { return }
+    if find_context(f,d.contexts[0]) is .Some(at) { profile_save(f,d.profile,at) }
+    std.os.close_quiet(std.os.from_raw(d.profile_lock))
+}

@@ -1,0 +1,127 @@
+/// Page JS has one agent. A read/modify/write sequence is indivisible
+/// provided it calls no script between reading and writing the bytes.
+namespace js
+
+priv fn install_atomics(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: atomics_dispatch })
+    let obj = rt.new_object()
+    rt.define_global("Atomics", obj)
+    rt.set_tag(obj, "Atomics")
+    rt.install(obj, m, [
+        Def { name: "isLockFree", id: 0, len: 1 }, Def { name: "load", id: 1, len: 2 }
+        Def { name: "store", id: 2, len: 3 }, Def { name: "add", id: 3, len: 3 }
+        Def { name: "sub", id: 4, len: 3 }, Def { name: "and", id: 5, len: 3 }
+        Def { name: "or", id: 6, len: 3 }, Def { name: "xor", id: 7, len: 3 }
+        Def { name: "exchange", id: 8, len: 3 }, Def { name: "compareExchange", id: 9, len: 4 }
+        Def { name: "notify", id: 10, len: 3 }, Def { name: "wait", id: 11, len: 4 }
+        Def { name: "waitAsync", id: 12, len: 4 }, Def { name: "pause", id: 13 }
+    ])
+}
+
+priv fn atomics_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let v = atomic_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn atomic_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let v = rt.arg(a, 0)
+    if id == 0 {
+        let n = rt.to_integer(v)?
+        return Value.bool(n == 1.0 || n == 2.0 || n == 4.0 || n == 8.0)
+    }
+    if id == 13 {
+        if !v.is_undefined() && (!v.is_number() || !v.as_num().is_finite() || v.as_num().trunc() != v.as_num()) {
+            fail rt.type_error("Expected an integral pause hint")
+        }
+        return UNDEFINED
+    }
+    if rt.class_of(v) != CLASS_TYPED_ARRAY || view_span(rt, v).is_none() { fail rt.type_error("Expected an integer typed array") }
+    let kind = rt.hidden(v, 3).ix()
+    if kind == 2 || kind >= 9 || (id >= 10 && kind != 5 && kind != 7) { fail rt.type_error("Invalid element kind") }
+    let buffer = rt.hidden(v, 0)
+    let shared = rt.hidden(buffer, 2) == TRUE
+    if id > 1 && id < 10 && immutable_buffer(rt, buffer) { fail rt.type_error("Immutable buffer") }
+    if id >= 11 && !shared { fail rt.type_error("SharedArrayBuffer required") }
+    let len = typed_length(rt, v)
+    let index = rt.to_index(rt.arg(a, 1))?
+    if index >= len { fail rt.range_error("Invalid atomic index") }
+    let arg = rt.arg(a, 2)
+    let width = WIDTHS[kind]
+    let pos = index * width
+    if id == 10 {
+        let n = if arg.is_undefined() { std.u64.MAX } else { rt.to_length(arg)? }
+        if !shared { return Value.int(0) }
+        return notify_waiters(mut rt, shared_owner(rt, buffer), rt.hidden(v, 1).as_num().to_u64() + pos, n)?
+    }
+    let value = if id == 1 { UNDEFINED } else if is_big_type(kind) { to_big(mut rt, arg, false)? } else { Value.num(rt.to_integer(arg)?) }
+    let x = if id == 1 { 0 } else { encode_element(mut rt, kind, value)? }
+    let y = if id == 9 { encode_element(mut rt, kind, rt.arg(a, 3))? } else { 0 }
+    let timeout = if id >= 11 { rt.to_number(rt.arg(a, 3))? } else { 0.0 }
+    let .Some(span) = view_span(rt, v) else { fail rt.type_error("Invalid view") }
+    if pos + width > span.bytes { fail rt.range_error("Invalid index after resize") }
+    let old = read_bits(rt, span, pos, width, true)
+    let mask = std.u64.MAX >> (64 - width * 8)
+    if id == 11 { fail rt.type_error("Cannot block the page agent") }
+    if id == 12 {
+        let result = rt.new_object()
+        let async_key = rt.key("async")
+        let same = (x & mask) == old
+        let sleep = same && !(timeout <= 0.0)
+        rt.define(result, async_key, Value.bool(sleep))
+        let status = if sleep { queue_waiter(mut rt, shared_owner(rt, buffer), span.off + pos, timeout) }
+            else { rt.str(if same { "timed-out" } else { "not-equal" }) }
+        rt.define(result, js.sym.VALUE, status)
+        return result
+    }
+    if id != 1 {
+        let bits = match id {
+            3 => old.wrapping_add(x), 4 => old.wrapping_sub(x)
+            5 => old & x, 6 => old | x, 7 => old ^ x
+            9 => if old == (x & mask) { y } else { old }
+            _ => x
+        }
+        write_bits(mut rt, span, pos, width, true, bits)
+    }
+    if id == 2 { value } else { decode_element(mut rt, kind, old) }
+}
+
+/// Pending waits are traced through the shared buffer. Without a host
+/// timer pump, finite timeouts are observed on the next notification.
+priv fn queue_waiter(mut rt: Runtime, buffer: Value, pos: u64, timeout: f64) -> Value {
+    let queue = rt.hidden(buffer, 3)
+    if queue.is_undefined() { queue = rt.new_array([]); rt.set_hidden(buffer, 3, queue) }
+    let promise = rt.new_promise()
+    let deadline = if timeout.is_nan() { js.num.INF } else { rt.host.io.now_ms() + timeout }
+    rt.array_push(queue, Value.uint(pos))
+    rt.array_push(queue, Value.num(deadline))
+    rt.array_push(queue, promise)
+    promise
+}
+
+priv fn notify_waiters(mut rt: Runtime, buffer: Value, pos: u64, count: u64) -> Value fails { Throw } {
+    let queue = rt.hidden(buffer, 3)
+    if queue.is_undefined() { return Value.int(0) }
+    let pending = rt.new_array([])
+    rt.set_hidden(buffer, 3, pending)
+    let now = rt.host.io.now_ms()
+    let woken: u64 = 0
+    let i: u32 = 0
+    while i < rt.array_len(queue.ix()) {
+        let slot = rt.get(queue, Key.index(i))?
+        let deadline = rt.get(queue, Key.index(i + 1))?
+        let promise = rt.get(queue, Key.index(i + 2))?
+        let expired = deadline.as_num() <= now
+        if expired || (woken < count && slot.as_num() == pos.to_f64()) {
+            let text = rt.str(if expired { "timed-out" } else { "ok" })
+            rt.resolve(promise, text)
+            if !expired { woken += 1 }
+        } else {
+            rt.array_push(pending, slot)
+            rt.array_push(pending, deadline)
+            rt.array_push(pending, promise)
+        }
+        i += 3
+    }
+    Value.uint(woken)
+}

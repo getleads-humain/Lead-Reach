@@ -1,0 +1,188 @@
+namespace web.bind
+
+/// Every `[CEReactions]` call runs the reactions it caused itself before it returns.
+pub fn ce_enter(mut rt: js.Runtime) -> u32 {
+    rt.host.bindings.ce_depth += 1
+    rt.host.dom.custom.queue.len().to_u32()
+}
+pub fn ce_leave(mut rt: js.Runtime, saved: u32) {
+    rt.host.bindings.ce_depth -= 1
+    if rt.host.dom.custom.queue.len() > saved {
+        // Reactions are new script. A setter's text source does not reach their writes.
+        let source = rt.host.changes.source
+        rt.host.changes.source = web.TextSource {}
+        web.custom_run(mut rt, saved)
+        rt.host.changes.source = source
+    }
+}
+
+pub fn call_reflect(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base, argc }
+    let i = id >> 1
+    let d = web.REFLECTED[i]
+    rt.ret = try {
+        let n = this_node(mut rt, a, d.lo, d.hi)?
+        // Token lists stay the same object, like other [SameObject] members.
+        if d.kind == 12 && id & 1 == 0 && cached(mut rt, a, 0x0100_0000 | id) { return true }
+        let key = rt.host.doc.atoms.intern(d.attr)
+        if id & 1 == 0 {
+            read_attr(mut rt, n, key, d)
+        } else {
+            let v = rt.arg(a, 0)
+            let value = stringify(mut rt, v, d)?
+            let saved = if d.ce { ce_enter(mut rt) } else { 0 }
+            web.hook_change_attribute(mut rt, n, key, value)
+            if d.ce { ce_leave(mut rt, saved) }
+            js.UNDEFINED
+        }
+    } catch { js.Throw { v } => { return rt.threw(v) } }
+    if d.kind == 12 && id & 1 == 0 { cache(mut rt, a, 0x0100_0000 | id) }
+    true
+}
+
+priv fn read_attr(mut rt: js.Runtime, n: base.NodeId, key: base.Atom, d: web.Reflected) -> js.Value {
+    if d.kind == 12 {
+        let h = web.hook_token_list(mut rt, n, key)
+        return web.slot_wrap(mut rt, web.IFACES[web.CLS_DOM_TOKEN_LIST].store, h)
+    }
+    let value = rt.host.doc.attr(n, key)
+    if d.kind == 1 { return boolean(value.is_some()) }
+    let present = value.is_some()
+    let s = match value { .Some(t) => base.own(t), .None => "" }
+    match d.kind {
+        0 | 15 => rt.str(s)
+        4 => {
+            if !present { return js.EMPTY_STRING }
+            let url = web.hook_resolve_url(mut rt, n, s)
+            rt.str(url)
+        }
+        5 | 11 => {
+            let k: view str = keyword(d.text, s, present)
+            if k == "\x01" { js.NULL } else { rt.str(k) }
+        }
+        9 | 14 => {
+            let x = std.num.parse_f64(s.trim()) ?? std.f64.NAN
+            if !x.is_finite() || (d.kind == 14 && x <= 0.0) { number(std.num.parse_f64(d.text) ?? 0.0) } else { number(x) }
+        }
+        10 => if present { rt.str(s) } else { js.NULL }
+        _ => int(reflected_integer(d, s))
+    }
+}
+
+priv fn stringify(mut rt: js.Runtime, v: js.Value, d: web.Reflected) -> Option<str> fails { js.Throw } {
+    match d.kind {
+        15 => .Some(if v.is_null() { "" } else { rt.to_text(v)? })
+        1 => if rt.truthy(v) { .Some("") } else { .None }
+        2 | 6 => {
+            let i = rt.to_int32(v)?
+            if d.kind == 6 && i < 0 { fail web.dom_error(mut rt, "IndexSizeError", "Negative attribute value") }
+            .Some("$i")
+        }
+        3 | 7 | 8 | 13 => {
+            let i = rt.to_uint32(v)?
+            if d.kind == 7 && i == 0 { fail web.dom_error(mut rt, "IndexSizeError", "Expected a positive attribute") }
+            if i > 2147483647 || (d.kind == 8 && i == 0) {
+                i = if d.kind == 13 { (std.num.parse_u64(d.text) ?? 0).to_u32() } else { d.a.to_u32() }
+            }
+            .Some("$i")
+        }
+        9 | 14 => .Some(js.num.to_text(to_f64(mut rt, v)?))
+        10 | 11 => if v.is_nullish() { .None } else { .Some(rt.to_text(v)?) }
+        _ => .Some(rt.to_text(v)?)
+    }
+}
+
+pub fn call_handler(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base, argc }
+    let d = web.HANDLERS[id >> 1]
+    let receiver = rt.this(a)
+    let r = web.unwrap(rt, if receiver.is_nullish() { rt.global() } else { receiver })
+    rt.ret = js.UNDEFINED
+    if r.cls < d.lo || r.cls > d.hi {
+        if d.flags & 1 != 0 { return true }
+        let e = rt.type_error("Illegal invocation")
+        return rt.threw(e.v)
+    }
+    if id & 1 == 0 {
+        rt.ret = web.hook_event_handler_get(mut rt, r, d.event)
+    } else {
+        let v = to_handler(rt.arg(a, 0))
+        web.hook_event_handler_set(mut rt, r, d.event, v)
+        if r.cls == web.CLS_MESSAGE_PORT && d.event == "message" && rt.is_callable(v) { web.MessagePort_start(mut rt, web.Handle { ix: r.ix }) }
+        rt.ret = js.UNDEFINED
+    }
+    true
+}
+
+pub fn replace(mut rt: js.Runtime, a: js.Args, name: str) fails { js.Throw } {
+    let o = rt.this(a)
+    if !o.is_object() { fail rt.type_error("Illegal invocation") }
+    let key = rt.key(name)
+    rt.create(o, key, rt.arg(a, 0))?
+    rt.ret = js.UNDEFINED
+}
+pub fn put_forwards(mut rt: js.Runtime, a: js.Args, name: str, dest: str) fails { js.Throw } {
+    let o = rt.get_str(rt.this(a), name)?
+    rt.set_str(o, dest, rt.arg(a, 0))?
+    rt.ret = js.UNDEFINED
+}
+
+/// Cache on the receiver, not in a strong process-wide map. Hidden slot 1 is traced with it.
+pub fn cached(mut rt: js.Runtime, a: js.Args, id: u32) -> bool {
+    let owner = rt.this(a)
+    web.sync_world(mut rt)
+    if owner == rt.global() || owner.is_nullish() {
+        for entry in rt.host.bindings.same {
+            if entry.member == id { rt.ret = entry.value; return true }
+        }
+        return false
+    }
+    let v = memo_of(rt, owner, id)
+    if v.is_empty() { return false }
+    rt.ret = v
+    true
+}
+
+/// Hidden slot 1 of a wrapper is a list of member and value pairs. They're few, so it's searched.
+pub fn memo_of(rt: js.Runtime, owner: js.Value, id: u32) -> js.Value {
+    let store = rt.hidden(owner, 1)
+    if !store.is_cell() { return js.EMPTY }
+    let list = store.ix()
+    let n = rt.list_cap(list)
+    let i: u32 = 0
+    while i + 1 < n {
+        let k = rt.list_get(list, i)
+        if k.is_int() && k.as_int().to_u32() == id { return rt.list_get(list, i + 1) }
+        i += 2
+    }
+    js.EMPTY
+}
+pub fn cache(mut rt: js.Runtime, a: js.Args, id: u32) {
+    let owner = rt.this(a)
+    web.sync_world(mut rt)
+    let v = rt.ret
+    if owner == rt.global() || owner.is_nullish() {
+        let _ = rt.root(v)
+        rt.host.bindings.same.push(web.Memo { receiver: owner, member: id, value: v })
+        return
+    }
+    put_memo(mut rt, owner, id, v)
+    rt.ret = v
+}
+
+pub fn put_memo(mut rt: js.Runtime, owner: js.Value, id: u32, v: js.Value) {
+    let store = rt.hidden(owner, 1)
+    let list = if store.is_cell() { store.ix() } else { rt.new_list(2) }
+    let at: u32 = 0
+    // Lists have an odd capacity: both slots of the pair must fit.
+    while at + 1 < rt.list_cap(list) && rt.list_get(list, at).is_int() { at += 2 }
+    if at + 1 >= rt.list_cap(list) { list = rt.grow_list(list, at + 2) }
+    rt.list_set(list, at, js.Value.int(id.to_i32()))
+    rt.list_set(list, at + 1, v)
+    rt.set_hidden(owner, 1, js.Value.cell(list))
+}
+
+pub fn check_global(mut rt: js.Runtime, a: js.Args) fails { js.Throw } {
+    let v = rt.this(a)
+    if !v.is_nullish() && v != rt.global() { fail rt.type_error("Illegal invocation") }
+}

@@ -1,0 +1,87 @@
+namespace web
+
+test "history: one list for the page and its frames; back undoes the last step wherever it was" {
+    let p = input_page("<iframe id=f srcdoc='<p id=one>'></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("var w = f.contentWindow, seen = []; onpopstate = e => seen.push('top ' + JSON.stringify(e.state)); 1")?
+    p.wait(.Delay(20), 1000)?
+    let _ = p.evaluate("history.pushState({ a: 1 }, ''); w.location.hash = 'x'; w.history.pushState({ b: 2 }, ''); 1")?
+    assert p.evaluate("[history.length, w.history.length, JSON.stringify(history.state), JSON.stringify(w.history.state)].join()")? == "\"4,4,{\\\"a\\\":1},{\\\"b\\\":2}\""
+    let _ = p.evaluate("w.onpopstate = e => seen.push('frame ' + e.state); history.back(); 1")?
+    p.wait(.Function("seen.length === 1"), 1000)?
+    assert p.evaluate("[seen, w.location.hash, history.length, JSON.stringify(history.state)].join()")? == "\"frame null,#x,4,{\\\"a\\\":1}\""
+    let _ = p.evaluate("history.go(-2); 1")?
+    p.wait(.Function("seen.length >= 3"), 1000)?
+    assert p.evaluate("[seen.slice(1).sort(), history.state, w.location.hash].join()")? == "\"frame null,top null,,\""
+    let _ = p.evaluate("history.go(-1); history.go(9); 1")?
+    p.wait(.Delay(30), 1000)?
+    assert p.evaluate("seen.length")? == "3"
+}
+
+test "history: a frame goes back to its earlier document, with the state that had" {
+    let p = input_page("<iframe id=f srcdoc='<p id=one>'></iframe>")?
+    defer p.close()
+    p.wait(.Delay(20), 1000)?
+    let _ = p.evaluate("var loads = 0; f.onload = () => loads++; f.contentWindow.history.replaceState([5], ''); f.srcdoc = '<p id=two>'; 1")?
+    p.wait(.Function("loads === 1"), 1000)?
+    // The same address replaces, whatever the text.
+    assert p.evaluate("[history.length, !!f.contentDocument.querySelector('#two'), f.contentWindow.history.state].join()")? == "\"1,true,\""
+    let _ = p.evaluate("f.removeAttribute('srcdoc'); f.src = 'about:blank'; 1")?
+    p.wait(.Delay(30), 1000)?
+    assert p.evaluate("[history.length, f.contentDocument.URL].join()")? == "\"2,about:blank\""
+    let _ = p.evaluate("history.back(); 1")?
+    p.wait(.Function("f.contentDocument.URL === 'about:srcdoc'"), 1000)?
+    p.wait(.Function("!!f.contentDocument.querySelector('#two')"), 1000)?
+    assert p.evaluate("history.length")? == "2"
+}
+
+test "history: before load, and to the same address, steps replace; popstate comes at once" {
+    let p = input_page("<a id=k href='#z'>z</a><script>var early = 0; onpopstate = () => early++; location.hash = 'soon'; var length0 = history.length, early0 = early; onpopstate = null</script>")?
+    defer p.close()
+    p.wait(.Delay(20), 1000)?
+    assert p.evaluate("[early0, length0, history.length, location.hash].join()")? == "\"1,1,1,#soon\""
+    assert p.evaluate("var n = 0, hashes = []; addEventListener('popstate', () => n++); addEventListener('hashchange', e => hashes.push(new URL(e.newURL).hash)); k.click(); k.click(); [n, history.length].join()")? == "\"2,2\""
+    p.wait(.Delay(20), 1000)?
+    assert p.evaluate("hashes.join()")? == "\"#z\""
+    let (urls, at) = p.host.page_history(0)
+    assert urls.len() == 2 && at == 1 && urls[0].ends_with("#soon") && urls[1].ends_with("#z")
+}
+
+test "history: no more than fifty entries, the oldest go" {
+    let p = input_page("")?
+    defer p.close()
+    p.wait(.Delay(20), 1000)?
+    assert p.evaluate("for (let i = 0; i < 80; i++) history.pushState(i, '', '#' + i); [history.length, history.state].join()")? == "\"50,79\""
+    let _ = p.evaluate("history.go(-49); 1")?
+    p.wait(.Function("history.state === 30"), 1000)?
+}
+
+test "history: a sandboxed frame can't take the page through its history" {
+    let p = input_page("<iframe id=f sandbox='allow-scripts' srcdoc=\"<script>onmessage = () => { history.back(); parent.postMessage('asked', '*') }</script>\"></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("var asked = 0; onmessage = () => asked++; for (let i = 0; i < 3; i++) history.pushState(i, ''); f.contentWindow.postMessage('go', '*'); 1")?
+    p.wait(.Function("asked === 1"), 1000)?
+    p.wait(.Delay(30), 1000)?
+    assert p.evaluate("history.state")? == "2"
+}
+
+test "history: saved form state excludes secret controls" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<form autocomplete=off><input id=off></form><input id=i><textarea id=t></textarea><input type=checkbox id=c><input id=password type=password><input id=hidden type=hidden value=secret><input id=file type=file><input id=otp autocomplete=one-time-code><input id=cc autocomplete=cc-number>", "https://history.test/one")
+    p.wait(.Load, 1000)?
+    p.type_text("#i", "kept")?
+    p.type_text("#t", "kept")?
+    p.set_checked("#c", true)?
+    let _ = p.evaluate("off.value='private';password.value='secret';hidden.value='changed';otp.value='code';cc.value='card';1")?
+    journal_scroll(mut p.host)
+    let .Some(j) = p.host.journals.get_view(0) else { assert false; return }
+    let .Some(e) = j.entry(0, j.at) else { assert false; return }
+    let saved = e.form
+    assert saved.len() == 3
+    assert saved[0].ident == "#i" && saved[0].value == "kept"
+    assert saved[1].ident == "#t" && saved[1].value == "kept"
+    assert saved[2].ident == "#c" && saved[2].checked
+}

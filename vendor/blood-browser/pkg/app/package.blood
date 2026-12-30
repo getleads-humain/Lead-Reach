@@ -1,0 +1,15 @@
+/// The `blood-browser` program: command line, HTTP service and page workers.
+Package {
+    name: "app"
+    version: "0.1.1"
+    entry: "app.main"
+    // The service starts and limits its page processes with system calls `std.sys` doesn't wrap.
+    ffi: Ffi { symbols: ["blood_windows_chain", "clock_getcpuclockid", "clock_gettime", "memfd_create", "pipe2", "splice", "sendfile", "getpagesize", "proc_pidinfo", "prctl", "setrlimit", "read", "write", "recv", "send", "shutdown", "close", "posix_spawn*", "waitpid", "kill", "getppid", "getpid", "fork", "dup2", "socket", "bind", "listen", "connect", "accept4", "getsockopt"] }
+    deps: [
+        Dep { name: "jsjit", allow_ffi: true }
+        Dep { name: "webgl" }, Dep { name: "base" }, Dep { name: "dom" }, Dep { name: "css" }, Dep { name: "engine" }, Dep { name: "net" }
+        Dep { name: "netio", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler] }
+        Dep { name: "print" }, Dep { name: "extract" }, Dep { name: "layout" }, Dep { name: "paint" }, Dep { name: "raster" }, Dep { name: "fonts" }
+        Dep { name: "image", source: .Blood }
+    ]
+}

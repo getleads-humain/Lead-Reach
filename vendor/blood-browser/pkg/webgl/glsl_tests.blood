@@ -1,0 +1,103 @@
+namespace webgl
+
+priv fn put_values(mut m: Machine, s: Stage, name: str, bits: [u32]) {
+    for v in s.vars { if v.name == name { for i in 0u32..std.num.min(bits.len().to_u32(),v.v.total()) { m.r[v.v.at+i] = splat(as_bits(bits[i])) } } }
+}
+priv fn put_floats(mut m: Machine, s: Stage, name: str, list: [f32]) {
+    let raw: Vec<u32> = []
+    for x in list { raw.push(x.to_bits()) }
+    put_values(mut m,s,name,raw)
+}
+
+test "operators, functions, statements, arrays and structs give what Chrome gives" {
+    let head = "#version 300 es\nprecision highp float;out vec4 o;uniform vec4 u;uniform ivec4 iu;uniform uvec4 uu;uniform mat4 m4;uniform mat3 m3;uniform mat2 m2;uniform float arr[4];uniform mat2x3 m23;\n"
+    let wrong = ""
+    for case in GLSL_CASES {
+        let source = "$head$GLSL_BEFORE void main(){vec4 r=vec4(0.);\n${case.1}\no=r;}"
+        let s = match try compile(source,false) {
+            .Ok(s) => s
+            .Err(e) => { wrong.push("${case.0}: ${e.log}"); continue }
+        }
+        let m = machine(s)
+        put_floats(mut m,s,"u",[0.3,-1.7,2.5,-0.6])
+        put_values(mut m,s,"iu",[7,0xfffffffd,2147483647,40])
+        put_values(mut m,s,"uu",[4294967295,3,65537,17])
+        put_floats(mut m,s,"arr",[11.0,12.0,13.0,14.0])
+        put_floats(mut m,s,"m4",[2.0,1.0,0.0,3.0,-1.0,4.0,2.0,0.0,1.0,0.0,5.0,1.0,0.0,2.0,1.0,3.0])
+        put_floats(mut m,s,"m3",[2.0,0.0,1.0,-1.0,3.0,2.0,1.0,1.0,4.0])
+        put_floats(mut m,s,"m2",[3.0,1.0,-2.0,4.0])
+        put_floats(mut m,s,"m23",[1.0,2.0,3.0,4.0,5.0,6.0])
+        let fuel: i64 = 100000
+        assert run(mut m,s,Textures {},mut fuel)
+        for i in 0..4 {
+            let got = m.r[s.output+i.to_u32()].lane(2)
+            let want = case.2[i]
+            if got != want && !((got-want).abs() <= std.num.max(0.0001f32,want.abs()*0.00001)) { wrong.push("${case.0}[$i]: $got, not $want\n") }
+        }
+    }
+    assert wrong == ""
+}
+
+priv fn complaint(body: str) -> str {
+    let source = "#version 300 es\nprecision highp float;\nout vec4 o;\nuniform vec3 u;\nuniform sampler2D s;\nstruct S{float a;};\n$body"
+    match try compile(source,false) { .Ok(_) => "", .Err(e) => e.log.clone() }
+}
+test "a compile error names the line, the word and what is wrong with it, as Chrome's do" {
+    for (body, want) in [
+        ("void main(){\n  o=vec4(zz);\n}", "0:8: 'zz' : undeclared identifier")
+        ("void main(){\n float x=1;\n}", "0:8: '=' : cannot convert from 'const int' to 'highp float'")
+        ("void main(){\n vec3 x=vec3(1.)+vec2(1.);\n}", "0:8: '+' : wrong operand types - no operation '+' exists that takes a left-hand operand of type 'const 3-component vector of float' and a right operand of type 'const 2-component vector of float' (or there is no acceptable conversion)")
+        ("void main(){\n float x=1.\n}", "0:9: '}' : syntax error")
+        ("void main(){\n u=vec3(1.);\n}", "0:8: 'assign' : l-value required (can't modify a uniform \"u\")")
+        ("void main(){\n vec2 x;x.z=1.;\n}", "0:8: 'z' : vector field selection out of range")
+        ("void main(){\n o=vec4(1.,2.);\n}", "0:8: 'constructor' : not enough data provided for construction")
+        ("void main(){\n float x;float x;\n}", "0:8: 'x' : redefinition")
+        ("void main(){\n o=texture2D(s,vec2(1.));\n}", "0:8: 'texture2D' : no matching overloaded function found")
+        ("void main(){gl_FragColor=vec4(1.);}", "0:7: 'gl_FragColor' : undeclared identifier")
+        ("#if 1\nvoid main(){}", "0:7: 'if' : unexpected end of file found in conditional block")
+        ("float x;", "-1:-1: '' : Missing main()")
+    ] {
+        assert complaint(body) == "ERROR: $want\n\0"
+    }
+}
+
+test "a function sees the globals, not the variables of its caller, and a macro call may span lines" {
+    let s = compile("#version 300 es\nprecision highp float;out vec4 o;float g=3.;\n#define ADD(a,b) ((a)+\\\n(b))\nfloat f(){return g;}\nvoid main(){float g=1.;o=vec4(f(),g,ADD(1.,\n2.),0.);}",false)?
+    let m = machine(s)
+    let fuel: i64 = 1000
+    assert run(mut m,s,Textures {},mut fuel)
+    assert m.r[s.output].lane(0) == 3.0 && m.r[s.output+1].lane(0) == 1.0 && m.r[s.output+2].lane(0) == 3.0
+}
+
+test "a shadow map: depth drawn into a texture, then compared and filtered" {
+    let g = Context.new(Attributes { two:true },8,8)
+    let _ = call(mut g,"createTexture",[])
+    let bind = Args { id:[0,1,0] }
+    bind.u[0] = 3553
+    let _ = execute(mut g,"bindTexture",bind)
+    let _ = call(mut g,"texStorage2D",[3553,1,33189,8,8])
+    let _ = call(mut g,"texParameteri",[3553,34892,34894])
+    let _ = call(mut g,"texParameteri",[3553,10241,9729])
+    let _ = call(mut g,"createFramebuffer",[])
+    let frame = Args { id:[0,1,0] }
+    frame.u[0] = 36160
+    let _ = execute(mut g,"bindFramebuffer",frame)
+    let attach = Args { attachment:1 }
+    attach.u = [36160,36096,3553,0,0,0,0,0,0,0,0,0]
+    let _ = execute(mut g,"framebufferTexture2D",attach)
+    assert status(g,1) == 36053
+    // The left half is at 0.25, the rest stays at 1.
+    let _ = call(mut g,"enable",[2929])
+    let _ = execute(mut g,"clear",Args { u:[256,0,0,0,0,0,0,0,0,0,0,0] })
+    let _ = call(mut g,"enable",[3089])
+    let _ = call(mut g,"scissor",[0,0,4,8])
+    let _ = execute(mut g,"clearDepth",Args { f:[0.25,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0] })
+    let _ = execute(mut g,"clear",Args { u:[256,0,0,0,0,0,0,0,0,0,0,0] })
+    assert g.error == 0
+    let s = compile("#version 300 es\nprecision highp float;uniform highp sampler2DShadow m;out vec4 o;float at(sampler2DShadow m,vec3 p){return texture(m,p);}void main(){o=vec4(at(m,vec3(.2,.5,.5)),texture(m,vec3(.8,.5,.5)),texture(m,vec3(.5,.5,.5)),texture(m,vec3(.2,.5,.2)));}",false)?
+    let m = machine(s)
+    let fuel: i64 = 1000
+    assert run(mut m,s,g.tex,mut fuel)
+    // In the shadow, in the light, on its edge, and in front of what casts it.
+    assert m.r[s.output].lane(0) == 0.0 && m.r[s.output+1].lane(0) == 1.0 && m.r[s.output+2].lane(0) == 0.5 && m.r[s.output+3].lane(0) == 1.0
+}

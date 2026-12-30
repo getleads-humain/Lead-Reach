@@ -1,0 +1,59 @@
+namespace app
+
+/// Every element with `data-w` says there what its role and name are to be, as Chrome gives them.
+priv fn ax_wrong(content: str) -> str fails { std.sys.IoError } {
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false, width: 800.0, height: 600.0 })
+    defer p.close()
+    let _ = p.set_content("<!doctype html>$content", "https://ax.test/")
+    p.host.ensure_layout()
+    let labels = ax_labels(p.host)
+    let wrong = ""
+    let count = 0u32
+    for i in 0..p.host.doc.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        if !(p.host.doc.at(n).kind is .Element) || !in_document(p.host.doc, n) { continue }
+        let want = attr_of(p.host.doc, n, "data-w") ?? continue
+        count += 1
+        let got = "${ax_role(p.host, labels, n)}:${ax_text(p.host, labels, n)}"
+        if got != want { wrong.push("wanted [$want] got [$got]; ") }
+    }
+    if count == 0 { "nothing asked" } else { wrong }
+}
+
+test "names: boxes, controls and alternative text stand apart, hidden things don't count unless referred to" {
+    assert ax_wrong("""
+        <style>.b{display:block}.a::before{content:"C" / "said " counter(k)}.k{counter-reset:k 4}.f{display:flex}</style>
+        <button data-w="button:a b"><span class=b>a</span><span>b</span></button><button data-w="button:ab"><b>a</b><b>b</b></button>
+        <button data-w="button:said 4 x" class="k a">x</button><button class=f data-w="button:a b"><i>a</i><i>b</i></button>
+        <button data-w="button:a I b">a<img alt=I src=x>b</button><button data-w="button:ab">a<img alt="" src=x>b</button>
+        <button data-w="button:v"><span hidden>h</span>v</button>
+        <div id=h hidden>a <b>b</b><i hidden>c</i></div><button data-w="button:a b c" aria-labelledby=h></button>
+        <div id=v>a <b>b</b><i hidden>c</i></div><button data-w="button:a b" aria-labelledby=v></button>
+        <div role=checkbox data-w="checkbox:a v b">a <input value=v aria-label=n> b</div><div role=checkbox data-w="checkbox:a q b">a <span role=listbox><i role=option>p</i><i role=option aria-selected=true>q</i></span> b</div>
+        <h4 data-w="heading:fast ">fast <mark id=car>car</mark></h4><button data-w="button:o car" aria-owns=car>o</button>
+        <label for=c hidden>H</label><input id=c data-w="textbox:"><img data-w="image:" alt="" title=t src=x><a data-w="link:q" href=# title=t><svg width=9 height=9><title>q</title></svg></a>
+        """)? == ""
+}
+
+test "roles: what an element is in decides, and what it is given counts only where it may" {
+    assert ax_wrong("""
+        <aside data-w="complementary:"></aside><article><aside data-w="generic:">x</aside><aside data-w="complementary:n" aria-label=n>x</aside><header data-w="sectionheader:">x</header></article>
+        <div role=option data-w="generic:">x</div><div role=listbox><div role=option data-w="option:x">x</div></div><div role="region group" data-w="group:">x</div><nav role=form data-w="navigation:">x</nav>
+        <h2 role=none data-w="none:">x</h2><h2 role=none aria-live=off data-w="heading:x">x</h2><ul role=menu><li data-w="none:">x</ul><div draggable=true data-w="group:">x</div>
+        <table data-w="LayoutTable:"><tr data-w="LayoutTableRow:"><td data-w="LayoutTableCell:x">x<td>y</table><table data-w="table:c"><caption>c</caption><tr><td data-w="cell:x">x</table>
+        <table border=1 data-w="table:"><tr><td>x<td>y</table><summary data-w="generic:">s</summary><details name=n><summary data-w="DisclosureTriangleGrouped:s">s</summary></details>
+        <svg width=20 height=20><g data-w="group:t"><title>t</title><rect data-w="graphics-symbol:l" aria-label=l width=5 height=5 /></g><a href=# xlink:title=x data-w="link:x"><rect width=5 height=5 /></a></svg>
+        <div focusgroup=tablist><button tabindex=0 data-w="tab:x">x</button></div>
+        """)? == ""
+}
+
+test "roles and names given by the internals of custom elements, below attributes" {
+    assert ax_wrong("""
+        <b id=l>lab</b><x-a data-w="button:inner"></x-a><x-a data-w="link:inner" role=link></x-a><x-a data-w="button:own" aria-label=own></x-a><x-b data-w="button:lab"></x-b>
+        <script>
+        class A extends HTMLElement { constructor() { super(); this.i = this.attachInternals(); this.i.role = 'button'; this.i.ariaLabel = 'inner' } }
+        customElements.define('x-a', A);
+        customElements.define('x-b', class extends A { constructor() { super(); this.i.ariaLabelledByElements = [l] } });
+        </script>
+        """)? == ""
+}

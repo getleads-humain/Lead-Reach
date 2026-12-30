@@ -1,0 +1,63 @@
+namespace web
+
+test "popups: a window at once, with its opener, name, origin and size" {
+    let p = input_page("<title>main</title>")?
+    defer p.close()
+    assert p.evaluate("var w = open('', 'one', 'width=400,height=300'); [typeof w, w !== window, w.opener === window, w.name, w.closed, w.document.URL, w.origin === origin, w.parent === w, w.top === w, opener].join()")? == "\"object,true,true,one,false,about:blank,true,true,true,\""
+    assert p.evaluate("w.document.body.innerHTML = '<b>hi</b>'; w.document.title = 'pop'; w.eval('document.body.textContent + opener.document.title')")? == "\"himain\""
+    assert p.evaluate("open('', 'one') === w && open('', 'two') !== w && w.innerWidth === 400 && w.Array !== Array && w.document.body instanceof w.HTMLElement")? == "true"
+}
+
+test "popups: close, and what is left" {
+    let p = input_page("")?
+    defer p.close()
+    assert p.evaluate("var w = open(); var hit = 0; w.setTimeout(() => hit++, 0); w.close(); w.closed")? == "true"
+    p.wait(.Function("new Promise(r => setTimeout(r, 30)) && true"), 500)?
+    assert p.evaluate("[w.closed, hit, w === open('', '_self'), closed].join()")? == "\"true,0,false,false\""
+    assert p.evaluate("var v = open(); v.eval('close()'); v.closed")? == "true"
+}
+
+test "popups: noopener gives nothing back, and opener = null cuts the tie" {
+    let p = input_page("")?
+    defer p.close()
+    assert p.evaluate("[open('', '', 'noopener'), open('', '', 'noreferrer,width=2')].join('|')")? == "\"|\""
+    assert p.evaluate("var w = open('', '', 'noopener=0'); w.eval('opener = null'); w.opener === null")? == "true"
+    assert p.evaluate("var named = open('', 'named'); open('', 'named', 'noopener') === null && open('', 'named') === named")? == "true"
+    assert p.evaluate("try { open('https://[bad') } catch (e) { e.name }")? == "\"SyntaxError\""
+}
+
+test "popups: links and names find windows, frames and each other" {
+    let p = input_page("<iframe name=kid></iframe><a id=k target=kid href='about:blank#k'>k</a><a id=b target=_blank rel=opener href='about:blank'>b</a>")?
+    defer p.close()
+    assert p.evaluate("open('', 'kid') === frames.kid && open('', '_self') === window && open('', '_top') === window")? == "true"
+    assert p.evaluate("frames.kid.eval('open(\\'\\', \\'_parent\\') === parent && open(\\'\\', \\'kid\\') === window')")? == "true"
+    assert p.evaluate("open('', 'side'); frames.kid.eval('open(\\'\\', \\'side\\').opener === parent')")? == "true"
+}
+
+test "popups: a window of another origin shows only what it may" {
+    let p = input_page("<iframe sandbox='allow-scripts' id=f srcdoc='x'></iframe>")?
+    defer p.close()
+    assert p.evaluate("var w = document.querySelector('#f').contentWindow; var no = f => { try { f(); return 'yes' } catch (e) { return e.name } }; [no(() => w.document), no(() => w.name), no(() => w.foo = 1), no(() => { delete w.x }), no(() => Object.defineProperty(w, 'x', {}))].join()")? == "\"SecurityError,SecurityError,SecurityError,SecurityError,SecurityError\""
+    assert p.evaluate("[w.closed, w.length, w.self === w, w.parent === window, w.then, Object.getPrototypeOf(w), typeof w.close, w.close === w.close, no(() => w.location.href), no(() => w.location.hash), no(() => { w.location.reload = 1 }), Reflect.ownKeys(w.location).length, Object.keys(w).length, Reflect.ownKeys(w).length, 'window' in w, Object.getOwnPropertyDescriptor(w, 'length').configurable].join()")? == "\"false,0,true,true,,,function,true,SecurityError,SecurityError,SecurityError,6,0,17,true,true\""
+}
+
+test "popups: features as the standard takes them apart" {
+    let p = input_page("")?
+    defer p.close()
+    assert p.evaluate("['noopener', ' noopener ', '=noopener=1', 'noopener=yes', 'noopener\\n=\\n1', 'x noopener', 'NoOpener'].map(f => open('', '', f)).join() === ',,,,,,'")? == "true"
+    assert p.evaluate("['noopener=0', 'noopener=no', 'noopener=false', 'noopenerx', 'x=noopener', 'noopener x=0,noopener=0,'].map(f => { const w = open('', '', f); const r = !!w; if (w) w.close(); return r }).join()")? == "\"true,true,true,true,true,false\""
+}
+
+test "frames: the focus is in one document, and the others show the frame" {
+    let p = input_page("<input id=a><iframe srcdoc='<input id=b>'></iframe>")?
+    defer p.close()
+    assert p.evaluate("var log = []; a.onblur = () => log.push('a out'); var f = document.querySelector('iframe'), b = f.contentDocument.querySelector('#b'); b.onblur = () => log.push('b out'); a.focus(); b.focus(); [document.activeElement === f, f.contentDocument.activeElement === b, log].join()")? == "\"true,true,a out\""
+    assert p.evaluate("a.focus(); [document.activeElement === a, f.contentDocument.activeElement === f.contentDocument.body, log].join()")? == "\"true,true,a out,b out\""
+}
+
+test "frames: promises of another window settle here" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("var got = 0; (async () => { got = await frames[0].Promise.resolve(42) })(); 1")?
+    p.wait(.Function("got === 42"), 1000)?
+}

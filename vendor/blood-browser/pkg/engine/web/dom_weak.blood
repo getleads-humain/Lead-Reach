@@ -1,0 +1,145 @@
+/// Which node wrappers live on when a heap is collected.
+///
+/// A wrapper can hold expandos and listeners, so it may only go when no script could ever get back to
+/// its node. From any node of a tree a script reaches all the others. So a tree lives, wrappers and
+/// all, when it's the document's, when one of its wrappers was reached, or when something the page
+/// does holds one of its nodes. The wrappers of other trees go, with their listeners. Their nodes stay
+/// in the arena: numbers of nodes are never used again.
+///
+/// The collector calls `mark_trees` until it finds nothing new, then `drop_wrappers`.
+namespace web
+
+/// `known` holds the root of every node asked about and of those above it, `NO_SLOT` for the others: climbing from
+/// each node of a deep tree again took a second for 20,000 levels.
+pub struct Alive { roots: Set<u32> = Set.new(), known: Vec<u32> = [] }
+
+/// The root of a node's tree, out of shadow trees and templates into their hosts'.
+pub fn Alive.root(mut a: Alive, d: dom.Document, n: base.NodeId) -> u32 {
+    if a.known.is_empty() { a.known = Vec.filled(d.nodes.len(), NO_SLOT) }
+    let at = n.ix
+    let steps: u64 = 0
+    let root = NO_SLOT
+    loop {
+        if a.known[at] != NO_SLOT { root = a.known[at]; break }
+        let up = d.nodes[at].parent
+        if up.is_none() { up = d.nodes[at].host }
+        if up.is_none() || steps >= d.nodes.len() { root = at; break }
+        at = up.ix
+        steps += 1
+    }
+    at = n.ix
+    for _i in 0..steps + 1 {
+        a.known[at] = root
+        let up = d.nodes[at].parent
+        if up.is_none() { up = d.nodes[at].host }
+        if up.is_none() { break }
+        at = up.ix
+    }
+    root
+}
+
+priv fn Alive.pin(mut a: Alive, d: dom.Document, n: base.NodeId) {
+    if n.ix < d.nodes.len() { let _ = a.roots.insert(a.root(d, n)) }
+}
+
+/// Pin the nodes of every platform object in arena `f` that was reached.
+priv fn pin_arena<T>(mut a: Alive, rt: js.Runtime, s: Arena<T>, f: (mut Alive, dom.Document, T) -> () from { f }) {
+    for i in 0..s.at.len() {
+        if s.cls[i] != 0 && s.obj[i] != NO_OBJ && rt.reached(s.obj[i]) { f(mut a, rt.host.doc, s.at[i]) }
+    }
+}
+
+priv fn pinned(rt: js.Runtime) -> Alive {
+    let a = Alive {}
+    let h: view Host = rt.host
+    let d: view dom.Document = h.doc
+    a.pin(d, d.root)
+    a.pin(d, dom.PAGE)
+    // What loads or plays will fire events, whoever still knows of it.
+    h.view.images.for_each { n, use => if use.ix < h.images.len() && h.images[use.ix].state is .Loading { a.pin(d, base.NodeId { ix: n }) } }
+    for r in h.view.scripts.resources { a.pin(d, r.0) }
+    for x in h.view.undecided { a.pin(d, x.0) }
+    for s in h.view.scripts.items { a.pin(d, s.node) }
+    h.html_api.media_ix.for_each { key, _ => if (key >> 32).to_u32() == h.at { a.pin(d, base.NodeId { ix: key.to_u32() }) } }
+    for w in h.html_api.decodes { if w.doc == h.at { a.pin(d, w.owner) } }
+    // So do reactions and records on their way.
+    for n in h.dom.custom.queue { a.pin(d, n) }
+    for n in h.dom.custom.pending_nodes() { a.pin(d, n) }
+    h.dom.attr_nodes.for_each { owner, list => { for x in list { let _ = a.roots.insert(x.ix) }; let _ = owner } }
+    let s: view Slots = h.slots
+    for o in s.mutation_observer.at {
+        for q in o.queue {
+            let r: view MutationRecord = s.mutation_record.at[q.ix]
+            a.pin(d, r.target)
+            for n in r.added { a.pin(d, n) }
+            for n in r.removed { a.pin(d, n) }
+        }
+    }
+    pin_arena(mut a, rt, s.node_list) { a, d, x => { a.pin(d, x.f.root); for n in x.f.items { a.pin(d, n) } } }
+    pin_arena(mut a, rt, s.html_collection) { a, d, x => { a.pin(d, x.f.root); for n in x.f.items { a.pin(d, n) } } }
+    pin_arena(mut a, rt, s.abstract_range) { a, d, x => { a.pin(d, x.start.node); a.pin(d, x.end.node) } }
+    pin_arena(mut a, rt, s.mutation_record) { a, d, x => { a.pin(d, x.target); for n in x.added { a.pin(d, n) }; for n in x.removed { a.pin(d, n) } } }
+    pin_arena(mut a, rt, s.node_iterator) { a, d, x => a.pin(d, x.root) }
+    pin_arena(mut a, rt, s.tree_walker) { a, d, x => { a.pin(d, x.root); a.pin(d, x.at) } }
+    pin_arena(mut a, rt, s.x_path_result) { a, d, x => { for n in x.nodes { a.pin(d, n) } } }
+    pin_arena(mut a, rt, s.canvas_rendering_context2_d) { a, d, x => a.pin(d, x.node) }
+    pin_arena(mut a, rt, s.caret_position) { a, d, x => a.pin(d, x.node) }
+    pin_arena(mut a, rt, s.dom_implementation) { a, d, x => a.pin(d, x.of) }
+    pin_arena(mut a, rt, s.dom_string_map) { a, d, x => a.pin(d, x.owner) }
+    pin_arena(mut a, rt, s.dom_token_list) { a, d, x => a.pin(d, x.on) }
+    pin_arena(mut a, rt, s.data_transfer) { a, d, x => a.pin(d, x.image) }
+    pin_arena(mut a, rt, s.element_internals) { a, d, x => a.pin(d, x.on) }
+    pin_arena(mut a, rt, s.named_node_map) { a, d, x => a.pin(d, x.on) }
+    pin_arena(mut a, rt, s.event) { a, d, x => { for p in x.path { if p.invocation.as_node().is_some() { a.pin(d, p.invocation.as_node()) } } } }
+    pin_arena(mut a, rt, s.intersection_observer) { a, d, x => { a.pin(d, x.root); for t in x.targets { a.pin(d, t.node) } } }
+    pin_arena(mut a, rt, s.intersection_observer_entry) { a, d, x => a.pin(d, x.target) }
+    pin_arena(mut a, rt, s.resize_observer) { a, d, x => { for t in x.targets { a.pin(d, t.node) } } }
+    pin_arena(mut a, rt, s.resize_observer_entry) { a, d, x => a.pin(d, x.target) }
+    pin_arena(mut a, rt, s.svg_animated_rect) { a, d, x => a.pin(d, x.n) }
+    pin_arena(mut a, rt, s.svg_animated_string) { a, d, x => a.pin(d, x.n) }
+    pin_arena(mut a, rt, s.style_sheet_list) { a, d, x => a.pin(d, x.root) }
+    pin_arena(mut a, rt, s.text_track) { a, d, x => a.pin(d, x.owner) }
+    pin_arena(mut a, rt, s.text_track_list) { a, d, x => a.pin(d, x.owner) }
+    pin_arena(mut a, rt, s.validity_state) { a, d, x => a.pin(d, x.owner) }
+    a
+}
+
+/// Mark the wrappers of trees that live. True when that reached something new.
+pub fn mark_trees(mut rt: js.Runtime) -> bool {
+    if rt.host.bindings.nodes.is_empty() && rt.host.bindings.parked.is_empty() { return false }
+    let alive = pinned(rt)
+    for w in 0..rt.host.bindings.parked.len() + 1 {
+        for i in 0..table(rt, w).len() {
+            let o = table(rt, w)[i]
+            if o != NO_OBJ && rt.reached(o) { alive.pin(rt.host.doc, base.NodeId { ix: i.to_u32() }) }
+        }
+    }
+    let new = false
+    for w in 0..rt.host.bindings.parked.len() + 1 {
+        for i in 0..table(rt, w).len() {
+            let o = table(rt, w)[i]
+            if o == NO_OBJ || rt.reached(o) || i >= rt.host.doc.nodes.len() { continue }
+            if alive.roots.contains(alive.root(rt.host.doc, base.NodeId { ix: i.to_u32() })) { rt.mark_cell(o); new = true }
+        }
+    }
+    new
+}
+
+/// Forget the wrappers that weren't reached, before their cells are given back.
+pub fn drop_wrappers(mut rt: js.Runtime) {
+    for i in 0..rt.host.bindings.nodes.len() {
+        let o = rt.host.bindings.nodes[i]
+        if o != NO_OBJ && !rt.reached(o) { rt.host.bindings.nodes[i] = NO_OBJ }
+    }
+    for w in 0..rt.host.bindings.parked.len() {
+        for i in 0..rt.host.bindings.parked[w].nodes.len() {
+            let o = rt.host.bindings.parked[w].nodes[i]
+            if o != NO_OBJ && !rt.reached(o) { rt.host.bindings.parked[w].nodes[i] = NO_OBJ }
+        }
+    }
+}
+
+/// The wrappers of each world by node: the last table is the one in use.
+priv fn table(rt: js.Runtime, w: u64) -> view Vec<u32> {
+    if w < rt.host.bindings.parked.len() { rt.host.bindings.parked[w].nodes } else { rt.host.bindings.nodes }
+}

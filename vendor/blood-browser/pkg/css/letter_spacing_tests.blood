@@ -1,0 +1,18 @@
+namespace css
+
+test "letter spacing: percentages compute as percentages, used per font size" {
+    let d = dom.Document.new()
+    let a = d.create_element("html")
+    let b = d.create_element("p")
+    let c = d.create_element("span")
+    d.append(d.root, a)
+    d.append(a, b)
+    d.append(b, c)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("html{font-size:20px;letter-spacing:10%}p{font-size:10px}span{letter-spacing:calc(1px + 20%)}", "")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,b,.None,"letter-spacing") == "10%"
+    assert st.texts[st.pool[st.of_node[a.ix]].text].letter_spacing == 2.0
+    assert st.texts[st.pool[st.of_node[b.ix]].text].letter_spacing == 1.0
+    assert st.texts[st.pool[st.of_node[c.ix]].text].letter_spacing == 3.0
+}

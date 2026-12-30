@@ -1,0 +1,25 @@
+/// Glyph sequence and design-space placement of one line in a single
+/// face. This is a shaping control, independent of layout and hinting.
+namespace fontcheck
+
+priv fn positions(file:str,cases:str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let db = fonts.FontDb.new()
+    let bytes = std.sys.Fs.read(file)?
+    if !db.add_web(fonts.WebFace { family:"Probe" },move bytes) { return 1 }
+    let id = db.select(fonts.Query { families:["Probe"] },32)
+    if id == fonts.NO_FACE || db.path_of(id) != "Probe" { return 1 }
+    let text = std.sys.Fs.read_text(cases)?
+    let out = std.bytes.Bytes.new()
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let r = db.shape(line,id,fonts.ShapeOptions { size:1000.0,spacing_trim:true })
+        for g in r.glyphs { out.push_str("${g.id}:${g.advance}:${g.dx}:${g.dy},") }
+        out.push_str("\n")
+        if out.len() >= 65536 {
+            std.sys.Stdio.write_out(out)?
+            out = std.bytes.Bytes.new()
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}

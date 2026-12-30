@@ -1,0 +1,71 @@
+/// `new Notification()`: made as asked and shown to nobody. Without permission that is an error a moment later, as in
+/// Chrome without somebody to ask; with it, granted by who drives the browser, the page hears that it was shown.
+namespace web
+
+pub struct Notification {
+    priv title: str = ""
+    priv dir: NotificationDirection = .Auto
+    priv lang: str = ""
+    priv body: str = ""
+    priv tag: str = ""
+    priv image: str = ""
+    priv icon: str = ""
+    priv badge: str = ""
+    priv at: u64 = 0
+    priv renotify: bool = false
+    priv silent: bool = false
+    priv stays: bool = false
+    priv data: js.Value = js.NULL
+    priv actions: js.Value = js.UNDEFINED
+    priv shown: bool = false
+}
+pub fn Notification.trace(n: Notification, mut m: Trace) { m.value(n.data); m.value(n.actions) }
+
+pub fn Notification_new(mut rt: js.Runtime, title: str, options: NotificationOptions) -> Handle fails { js.Throw } {
+    if options.renotify && options.tag.is_empty() { fail rt.type_error("Notifications which set the renotify flag must specify a non-empty tag.") }
+    if !options.actions.is_empty() { fail rt.type_error("Actions are only supported for persistent notifications shown using ServiceWorkerRegistration.showNotification().") }
+    let data = clone_value(mut rt, options.data)?
+    let actions = web.bind.array(mut rt, [], true)
+    let links: Vec<str> = []
+    for s in [options.image.clone(), options.icon.clone(), options.badge.clone()] { links.push(if s is .Some(u) { rt.host.resolve(u) ?? "" } else { "" }) }
+    let at = options.timestamp ?? rt.host.io.now_ms().to_u64()
+    let shown = page_permission(rt.host, "notifications") is .Granted
+    let h = add_notification(mut rt, Notification { title: base.own(title), dir: options.dir, lang: options.lang.clone(), body: options.body.clone(), tag: options.tag.clone()
+        image: links[0].clone(), icon: links[1].clone(), badge: links[2].clone(), at, renotify: options.renotify, silent: options.silent ?? false, stays: options.require_interaction, data, actions, shown })
+    notify_page(mut rt, h, if shown { "show" } else { "error" })
+    h
+}
+priv fn notify_page(mut rt: js.Runtime, h: Handle, name: str) {
+    let v = wrap_notification(mut rt, h)
+    let e = new_event(mut rt, CLS_EVENT, name, EventInit {})
+    let event = wrap_event(mut rt, e)
+    win_job(mut rt, 27, [v, event], 0)
+}
+pub fn Notification_close(mut rt: js.Runtime, this: Handle) {
+    if !rt.host.slots.notification.at[this.ix].shown { return }
+    rt.host.slots.notification.at[this.ix].shown = false
+    notify_page(mut rt, this, "close")
+}
+pub fn Notification_title(rt: js.Runtime, this: Handle) -> str { rt.host.slots.notification.at[this.ix].title.clone() }
+pub fn Notification_dir(rt: js.Runtime, this: Handle) -> NotificationDirection { rt.host.slots.notification.at[this.ix].dir }
+pub fn Notification_lang(rt: js.Runtime, this: Handle) -> str { rt.host.slots.notification.at[this.ix].lang.clone() }
+pub fn Notification_body(rt: js.Runtime, this: Handle) -> str { rt.host.slots.notification.at[this.ix].body.clone() }
+pub fn Notification_tag(rt: js.Runtime, this: Handle) -> str { rt.host.slots.notification.at[this.ix].tag.clone() }
+pub fn Notification_image(rt: js.Runtime, this: Handle) -> str { rt.host.slots.notification.at[this.ix].image.clone() }
+pub fn Notification_icon(rt: js.Runtime, this: Handle) -> str { rt.host.slots.notification.at[this.ix].icon.clone() }
+pub fn Notification_badge(rt: js.Runtime, this: Handle) -> str { rt.host.slots.notification.at[this.ix].badge.clone() }
+pub fn Notification_timestamp(rt: js.Runtime, this: Handle) -> u64 { rt.host.slots.notification.at[this.ix].at }
+pub fn Notification_renotify(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.notification.at[this.ix].renotify }
+pub fn Notification_silent(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.notification.at[this.ix].silent }
+pub fn Notification_require_interaction(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.notification.at[this.ix].stays }
+pub fn Notification_data(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.notification.at[this.ix].data }
+pub fn Notification_actions(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.notification.at[this.ix].actions }
+
+/// Shown by nobody, so there are none to list.
+pub fn ServiceWorkerRegistration_get_notifications(mut rt: js.Runtime, filter: GetNotificationOptions) -> js.Value { let _ = filter; rt.new_array([]) }
+pub fn ServiceWorkerRegistration_show_notification(mut rt: js.Runtime, title: str, options: NotificationOptions) -> js.Value fails { js.Throw } {
+    let _ = title
+    if options.renotify && options.tag.is_empty() { fail rt.type_error("Notifications which set the renotify flag must specify a non-empty tag.") }
+    if !(page_permission(rt.host, "notifications") is .Granted) { fail rt.type_error("No notification permission has been granted for this origin.") }
+    js.UNDEFINED
+}

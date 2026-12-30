@@ -1,0 +1,387 @@
+/// ECMA-402 natives. Constructor n owns native IDs n*100..n*100+99.
+/// Its GC-traced state holds an immutable snapshot of normalized options,
+/// a module ID and (lazily) a bound function, never the user's options object.
+namespace js
+
+priv const IC_NAMES: [str;10] = [
+    "NumberFormat","DateTimeFormat","PluralRules","RelativeTimeFormat","ListFormat"
+    "Collator","Segmenter","DisplayNames","DurationFormat","Locale"
+]
+
+priv fn install_intl(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: ic_dispatch })
+    let intl = rt.new_object()
+    rt.set_tag(intl,"Intl")
+    let desc = rt.str("IntlLegacyConstructedSymbol")
+    let symbol = rt.new_symbol(desc)
+    rt.set_intrinsic(112,symbol)
+    rt.define_global("Intl",intl)
+    rt.install(intl,m,[
+        Def { name:"getCanonicalLocales", id:1000, len:1 }
+        Def { name:"supportedValuesOf", id:1001, len:1 }
+    ])
+    for n in 0u32..10 {
+        let name = IC_NAMES[n]
+        let id = n*100
+        let proto = rt.new_object()
+        rt.set_intrinsic(100+n,proto)
+        rt.set_tag(proto,"Intl.$name")
+        let ctor = rt.new_ctor(m,id,name,if n == 9 { 1 } else if n == 7 { 2 } else { 0 },proto)
+        let k = rt.key(name)
+        rt.define_flags(intl,k,ctor,HIDDEN)
+        if n == 9 { ic_locale_install(mut rt,proto,m); continue }
+        rt.install(ctor,m,[Def { name:"supportedLocalesOf",id:id+1,len:1 }])
+        rt.install(proto,m,[Def { name:"resolvedOptions",id:id+2 }])
+        if n == 6 { ic_segments_install(mut rt,proto,m); continue }
+        if n == 5 {
+            rt.install(proto,m,[Def { name:"compare",id:id+3,kind:.Getter }])
+            continue
+        }
+        if n == 7 {
+            rt.install(proto,m,[Def { name:"of",id:id+3,len:1 }])
+            continue
+        }
+        if n == 2 {
+            rt.install(proto,m,[Def { name:"select",id:id+3,len:1 },Def { name:"selectRange",id:id+5,len:2 }])
+            continue
+        }
+        if n == 0 || n == 1 {
+            rt.install(proto,m,[
+                Def { name:"format",id:id+3,kind:.Getter }
+                Def { name:"formatToParts",id:id+4,len:1 }
+                Def { name:"formatRange",id:id+5,len:2 }
+                Def { name:"formatRangeToParts",id:id+6,len:2 }
+            ])
+            continue
+        }
+        rt.install(proto,m,[
+            Def { name:"format",id:id+3,len:if n == 3 { 2 } else { 1 } }
+            Def { name:"formatToParts",id:id+4,len:if n == 3 { 2 } else { 1 } }
+        ])
+    }
+    rt.install(rt.proto(P_DATE),m,[
+        Def { name:"toLocaleString",id:1031 }
+        Def { name:"toLocaleDateString",id:1032 }
+        Def { name:"toLocaleTimeString",id:1033 }
+    ])
+    rt.install(rt.proto(P_NUMBER),m,[Def { name:"toLocaleString",id:1020 }])
+    rt.install(rt.proto(P_BIGINT),m,[Def { name:"toLocaleString",id:1021 }])
+    rt.install(rt.proto(P_STRING),m,[
+        Def { name:"localeCompare",id:1012,len:1 }
+        Def { name:"toLocaleLowerCase",id:1010 }
+        Def { name:"toLocaleUpperCase",id:1011 }
+    ])
+}
+
+priv fn ic_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = ic_call(mut rt,id,Args { base,argc }) catch {
+        Throw { v } => { return rt.threw(v) }
+    }
+    rt.ret = result
+    true
+}
+
+priv fn ic_array(mut rt: Runtime, items: Vec<str>) -> Value {
+    let out = rt.new_array([])
+    for s in items {
+        let x = rt.str(s)
+        rt.array_push(out,x)
+    }
+    out
+}
+
+priv fn ic_prop(mut rt: Runtime, obj: Value, name: str, v: Value) {
+    let k = rt.key(name)
+    rt.define(obj,k,v)
+}
+
+priv fn ic_set(mut rt: Runtime, obj: Value, name: str, s: str) {
+    let v = rt.str(s)
+    ic_prop(mut rt,obj,name,v)
+}
+
+priv fn ic_read(mut rt: Runtime, obj: Value, name: str) -> Value fails { Throw } {
+    if obj.is_undefined() { return UNDEFINED }
+    rt.get_str(obj,name)?
+}
+
+priv fn ic_choose(mut rt: Runtime, obj: Value, name: str, choices: str, fallback: str) -> str fails { Throw } {
+    let v = ic_read(mut rt,obj,name)?
+    if v.is_undefined() { return base.own(fallback) }
+    let s = rt.to_text(v)?
+    if (name == "localeMatcher" || name == "formatMatcher") && s == "best fit" { return s }
+    if !ic_in(choices,s) { fail rt.range_error("Invalid option $name") }
+    s
+}
+
+priv struct IC {
+    id: u64 = 0
+    data: Map<str,str> = Map.new<str,str>()
+}
+
+priv fn ic_put(mut c: IC, key: str, s: str) {
+    if s != "" { c.data.insert(base.own(key),base.own(s)) }
+}
+
+priv fn ic(c: IC, key: str) -> str { c.data.get(key) ?? "" }
+priv fn ic_num(c: IC, key: str) -> i64 { std.num.parse_i64(ic(c,key)) ?? 0 }
+
+priv fn ic_option(mut rt: Runtime, obj: Value, mut c: IC, key: str, choices: str, fallback: str) fails { Throw } {
+    let s = ic_choose(mut rt,obj,key,choices,fallback)?
+    ic_put(mut c,key,s)
+}
+
+priv fn ic_pack(c: IC) -> str {
+    let s = "${c.id}"
+    for k in c.data.keys_view() {
+        s.push("\t$k\t${ic(c,k)}")
+    }
+    s
+}
+
+priv fn ic_unpack(s: str) -> IC {
+    let p = s.split("\t")
+    let c = IC { id: std.num.parse_u64(p[0]) ?? 0 }
+    let i: u64 = 1
+    while i+1 < p.len() {
+        ic_put(mut c,p[i],p[i+1])
+        i += 2
+    }
+    c
+}
+
+priv fn ic_resolved(mut rt: Runtime, c: IC) -> Value {
+    let out = rt.new_object()
+    for k in c.data.keys_view() {
+        if k.starts_with("_") { continue }
+        let s = ic(c,k)
+        let v = if (s == "true" || s == "false") && k != "caseFirst" { Value.bool(s == "true") }
+        else if ic_digits(s) { Value.num(js.num.from_text(s)) }
+        else if k == "pluralCategories" { ic_array(mut rt,s.split(" ")) }
+        else { rt.str(s) }
+        ic_prop(mut rt,out,k,v)
+    }
+    out
+}
+
+priv fn ic_init(mut rt: Runtime, n: u32, x: Value, o: Value, mode: u32) -> IC fails { Throw } {
+    let tags = ic_locales(mut rt,x)?
+    if !o.is_undefined() && !o.is_object() && (o.is_null() || (n != 0 && n != 1 && n != 3 && n != 5)) {
+        fail rt.type_error("Invalid options object")
+    }
+    let _ = ic_choose(mut rt,o,"localeMatcher","lookup","best fit")?
+    let tag: str = if rt.host.tools.language.is_empty() { "en-US" } else { rt.host.tools.language.clone() }
+    if ic_id(tag) == 9999 { tag = "en-US" }
+    for t in tags {
+        if ic_id(t) != 9999 { tag = t.clone(); break }
+    }
+    let c = IC { id:ic_id(tag) }
+    ic_put(mut c,"locale",ic_base(tag))
+    if n == 0 || n == 2 { ic_number_options(mut rt,o,mut c,n == 2,tag)? }
+    if n == 1 { ic_date_options(mut rt,o,mut c,tag,mode)? }
+    if n == 7 || n == 3 || n == 8 { ic_misc_options(mut rt,n,o,mut c,tag)? }
+    if n == 5 { ic_collator(mut rt,o,mut c,tag)? }
+    if n == 6 { ic_option(mut rt,o,mut c,"granularity","grapheme word sentence","grapheme")? }
+    if n == 4 {
+        ic_option(mut rt,o,mut c,"type","conjunction disjunction unit","conjunction")?
+        ic_option(mut rt,o,mut c,"style","long short narrow","long")?
+    }
+    c
+}
+
+priv fn ic_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let x = rt.arg(a,0)
+    let y = rt.arg(a,1)
+    let this = rt.this(a)
+    let n = id/100
+    let op = id%100
+    if id == 1001 { return ic_values(mut rt,x)? }
+    if id == 1000 || op == 1 {
+        let tags = ic_locales(mut rt,x)?
+        if id == 1000 { return ic_array(mut rt,tags) }
+        let _ = ic_choose(mut rt,y,"localeMatcher","lookup","best fit")?
+        let supported = tags.filter { t => ic_id(t) != 9999 }
+        return ic_array(mut rt,supported)
+    }
+    if id == 1012 {
+        if this.is_nullish() { fail rt.type_error("String required") }
+        let left = rt.to_string(this)?
+        let right = rt.to_string(x)?
+        let c = ic_init(mut rt,5,y,rt.arg(a,2),0)?
+        return ic_compare(mut rt,c,left,right)?
+    }
+    if id == 1010 || id == 1011 {
+        if this.is_nullish() { fail rt.type_error("String receiver required") }
+        let s = rt.to_string(this)?
+        let tags = ic_locales(mut rt,x)?
+        let tag = if tags.len() > 0 { rt.str(tags[0]) } else { UNDEFINED }
+        return unicode_map(mut rt,id-985,s,tag)?
+    }
+    if id >= 1031 && id <= 1033 {
+        if rt.class_of(this) != CLASS_DATE { fail rt.type_error("Date required") }
+        let date = rt.hidden(this,0)
+        if date.as_num().is_nan() { return rt.str("Invalid Date") }
+        let c = ic_init(mut rt,1,x,y,id-1030)?
+        return ic_format_date(mut rt,c,date,UNDEFINED,3)?
+    }
+    if id == 1020 || id == 1021 {
+        let cls = if id == 1020 { CLASS_NUMBER } else { CLASS_BIGINT }
+        let value = if rt.class_of(this) == cls { rt.hidden(this,0) } else { this }
+        if !(if id == 1020 { value.is_number() } else { value.is_bigint() }) { fail rt.type_error("Invalid receiver") }
+        let c = ic_init(mut rt,0,x,y,0)?
+        return ic_format_number(mut rt,c,value,UNDEFINED,3)?
+    }
+    if op == 0 {
+        if rt.new_target.is_undefined() && n != 0 && n != 1 && n != 5 { fail rt.type_error("Constructor requires new") }
+        let chain = n <= 1 && rt.new_target.is_undefined()
+        let proto = rt.proto_from_new_target(100+n)?
+        if n == 9 { return ic_make_locale(mut rt,proto,x,y)? }
+        let c = ic_init(mut rt,n,x,y,0)?
+        let snapshot = rt.str(ic_pack(c))
+        let m = rt.hidden(rt.callee(a),0).ix() & 4095
+        let obj = rt.new_state_object(proto,STATE_INTL+n,[snapshot,Value.raw(m.to_u64()),UNDEFINED])
+        if chain && ic_inherits(mut rt,this,proto)? {
+            let key = Key { bits:rt.proto(112).bits }
+            if !rt.define_own(this.ix(),key,Desc.data(obj,0))? { fail rt.type_error("Cannot initialize formatter") }
+            return this
+        }
+        return obj
+    }
+    if n == 6 && op >= 10 { return ic_segments(mut rt,op,this,x)? }
+    if op == 7 { this = rt.hidden(rt.callee(a),2) }
+    if n <= 1 && (op == 2 || op == 3) && !rt.is_state(this,STATE_INTL+n) && ic_inherits(mut rt,this,rt.proto(100+n))? {
+        this = rt.get(this,Key { bits:rt.proto(112).bits })?
+    }
+    if !rt.is_state(this,STATE_INTL+n) { fail rt.type_error("Incompatible Intl receiver") }
+    if n == 9 { return ic_locale_call(mut rt,this,op) }
+    if op == 3 && (n == 0 || n == 1 || n == 5) {
+        let bound = rt.hidden(this,3)
+        if bound.is_undefined() {
+            let m = rt.hidden(this,2).ix()
+            bound = rt.new_native_with(m,id+4,"",if n == 5 { 2 } else { 1 },[this])
+            rt.set_hidden(this,3,bound)
+        }
+        return bound
+    }
+    let c = ic_unpack(rt.to_utf8(rt.hidden(this,1)))
+    if op == 2 { return ic_resolved(mut rt,c) }
+    if n == 0 { return ic_format_number(mut rt,c,x,y,op)? }
+    if n == 1 { return ic_format_date(mut rt,c,x,y,op)? }
+    if n == 2 { return ic_plural(mut rt,c,x,y,op == 5)? }
+    if n == 3 { return ic_relative_time(mut rt,c,x,y,op == 4)? }
+    if n == 7 { return ic_show_name(mut rt,c,x)? }
+    if n == 8 { return ic_duration(mut rt,c,x,op == 4)? }
+    if n == 5 { return ic_compare(mut rt,c,x,y)? }
+    if n == 6 { return ic_segment(mut rt,c,x)? }
+    ic_list(mut rt,c,x,op == 4)?
+}
+
+priv struct ICPart {
+    kind: str
+    text: str
+    source: str = ""
+    unit: str = ""
+}
+
+priv fn ic_add(mut parts: Vec<ICPart>, kind: str, text: str) {
+    if text != "" || kind == "element" {
+        parts.push(ICPart { kind:base.own(kind), text:base.own(text) })
+    }
+}
+
+priv fn ic_finish(mut rt: Runtime, parts: Vec<ICPart>, as_parts: bool) -> Value {
+    if !as_parts {
+        let text = ""
+        for p in parts { text.push(p.text) }
+        return rt.str(text)
+    }
+    let out = rt.new_array([])
+    for p in parts {
+        let obj = rt.new_object()
+        ic_set(mut rt,obj,"type",p.kind)
+        ic_set(mut rt,obj,"value",p.text)
+        if p.source != "" { ic_set(mut rt,obj,"source",p.source) }
+        if p.unit != "" { ic_set(mut rt,obj,"unit",p.unit) }
+        rt.array_push(out,obj)
+    }
+    out
+}
+
+priv fn ic_glue(c: IC, kind: str, width: str) -> Vec<str> {
+    let off = ic_index("conjunction disjunction unit",kind)*12 + ic_index("long short narrow",width)*4
+    let all = ic_lists(c.id).split("|")
+    all.slice(off,off+4)
+}
+
+priv fn ic_separator(g: Vec<str>, i: u64, len: u64) -> str {
+    let idx: u64 = if len == 2 { 0u64 } else if i+1 == len { 3 } else if i == 1 { 1 } else { 2 }
+    g[idx].clone()
+}
+
+priv fn ic_list(mut rt: Runtime, c: IC, x: Value, as_parts: bool) -> Value fails { Throw } {
+    let items: Vec<Value> = []
+    let size: u64 = 0
+    if !x.is_undefined() {
+        let iter = rt.iterate(x)?
+        while rt.step(iter)? is .Some(v) {
+            if !v.is_string() || items.len() >= 100000 {
+                rt.close_iter(iter)?
+                fail rt.type_error("Invalid string list")
+            }
+            size += rt.str_len(v).to_u64()
+            if size > 16000000 {
+                rt.close_iter(iter)?
+                fail rt.range_error("List too large")
+            }
+            items.push(v)
+        }
+    }
+    let g = ic_glue(c,ic(c,"type"),ic(c,"style"))
+    let parts = if as_parts { rt.new_array([]) } else { UNDEFINED }
+    let buf = StrBuf.new()
+    for i in 0..items.len() {
+        if i > 0 {
+            let sep = ic_separator(g,i,items.len())
+            if c.id == 4 || c.id == 34 {
+                let s = unorm.lower(rt.to_utf8(items[i]))
+                if sep == " y " && (s.starts_with("i") || s.starts_with("hi") && !s.starts_with("hie")) { sep = " e " }
+                if sep == " o " && (s.starts_with("o") || s.starts_with("ho") || s.starts_with("8")) { sep = " u " }
+            }
+            if sep != "" {
+                let value = rt.str(sep)
+                ic_list_item(mut rt,parts,mut buf,"literal",value)
+            }
+        }
+        ic_list_item(mut rt,parts,mut buf,"element",items[i])
+    }
+    if as_parts { parts } else { rt.build(move buf) }
+}
+
+// Use original JS strings: the scalar UTF-8 path loses lone surrogates.
+priv fn ic_list_item(mut rt: Runtime, parts: Value, mut buf: StrBuf, kind: str, value: Value) {
+    if parts.is_undefined() { buf.push_value(mut rt,value); return }
+    let obj = rt.new_object()
+    ic_set(mut rt,obj,"type",kind)
+    ic_prop(mut rt,obj,"value",value)
+    rt.array_push(parts,obj)
+}
+
+// Larger CLDR columns are deflated independently at generation. The input
+// is exclusively a generated literal, never data supplied by the script.
+priv fn ic_decode(s: str) -> str {
+    let packed = std.enc.base64_decode_vec(s,.Standard) ?? []
+    let bytes = std.compress.deflate.inflate_raw(packed,32768) ?? []
+    std.text.from_utf8(bytes) ?? ""
+}
+
+// Normative-optional ChainNumberFormat / ChainDateTimeFormat. Bound the
+// prototype walk because getPrototypeOf traps can return a cycle.
+priv fn ic_inherits(mut rt: Runtime, x: Value, target: Value) -> bool fails { Throw } {
+    let obj = x
+    for _ in 0..1024u64 {
+        if !obj.is_object() { return false }
+        obj = rt.proto_of(obj.ix())?
+        if obj == target { return true }
+    }
+    fail rt.range_error("Prototype chain limit")
+}

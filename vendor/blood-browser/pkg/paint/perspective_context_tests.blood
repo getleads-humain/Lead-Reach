@@ -1,0 +1,34 @@
+namespace paint
+
+test "a perspective without a transform contains fixed children and participates in paint order" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let cover = d.create_element("aside")
+    let owner = d.create_element("main")
+    let child = d.create_element("i")
+    d.append(d.root,h)
+    d.append(h,cover)
+    d.append(h,owner)
+    d.append(owner,child)
+    let e = css.Engine.new(css.Media { width:100.0,height:100.0 })
+    e.set_sheets([css.parse_sheet("""
+    aside { position:absolute; inset:0; background:red }
+    main { margin-left:20px; height:80px; background:lime; will-change:auto }
+    i { position:fixed; left:2px; top:3px; width:4px; height:5px }
+    ""","")])
+    let db = fonts.FontDb.new()
+    for value in ["none","500px","0px","initial"] {
+        d.set_attr(owner,base.atom.STYLE,"perspective:$value")
+        let s = e.style_all(mut d)
+        let tree = layout.run(d,s,mut db,Map.new(),layout.Options { viewport:base.Size { w:100.0,h:100.0 } })
+        let bm = render(tree,d,s,mut db,Images.new(),Options {clip:rect(0.0,0.0,100.0,100.0)})
+        let active = value == "500px" || value == "0px"
+        assert tree.page_rect(tree.of_node[child.ix]).x == (if active { 22.0 } else { 2.0 })
+        let expected = if active { rgb(0,255,0) } else { rgb(255,0,0) }
+        assert pixel(bm,50,30) == expected
+        d.set_attr(owner,base.atom.STYLE,"display:inline;perspective:$value")
+        let inline = e.style_all(mut d)
+        let flat = layout.run(d,inline,mut db,Map.new(),layout.Options { viewport:base.Size { w:100.0,h:100.0 } })
+        assert flat.page_rect(flat.of_node[child.ix]).x == 2.0
+    }
+}

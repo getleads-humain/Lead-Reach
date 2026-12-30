@@ -1,0 +1,47 @@
+---
+title: Limits and metrics
+description: Tell a full queue from a slow page or a worker crash.
+---
+
+Start the [local HTTP service](/docs/service). With no token configured,
+run in a second terminal:
+
+```sh
+base="http://127.0.0.1:${BB_PORT:-9222}"
+curl -fsS "$base/health"
+curl -fsS "$base/ready"
+curl -fsS "$base/metrics" -o metrics.txt
+```
+
+With a token, [authenticate](/docs/security) all three requests.
+Health checks the supervisor. Readiness also checks for capacity and
+returns 503 when unavailable. Neither renders a page.
+
+## Read metrics.txt
+
+Compare two scrapes from the same process:
+
+- If `blood_browser_queue` grows while all `blood_browser_workers` are
+  busy, reduce client concurrency. A full queue returns 429.
+- Rising `blood_browser_worker_timeouts_total`: review [waits](/docs/guides/waiting).
+  Queue time counts. The smaller of job and service timeouts wins.
+- Rising `blood_browser_worker_memory_kills_total`: reduce viewport or
+  scale. Check `blood_browser_memory_bytes` by role. RSS checks are
+  sampled, not an exact ceiling.
+- Compare `blood_browser_worker_crashes_total` with
+  `blood_browser_worker_recycles_total`. Routine replacement isn't a crash.
+
+For mean request time, divide the increase in
+`blood_browser_request_duration_seconds_sum` by the increase in
+`blood_browser_request_duration_seconds_count` when the count rose.
+
+## Choose a limit
+
+`--workers` sets the number of resident workers. By default that also
+limits concurrent pages. Use `--in-flight` to allow extra page processes
+during a burst. Budget memory for the higher count. `--warm-workers`
+reuses network tasks between jobs.
+
+`--connections` limits open connections and `--queue` limits waiting jobs. `--max-body` limits the incoming request, not the
+site. `--max-output` limits the result, including base64 overhead.
+See [units and defaults](/docs/flags).

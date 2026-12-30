@@ -1,0 +1,18 @@
+namespace app
+
+test "worker accounting reads the running process, not a Linux page size constant" {
+    provide { std.sys.Host, Sys } {
+        let page = Sys.getpagesize().to_u64()
+        assert page > 0
+        assert resident(0, page) == 0
+        assert resident(std.sys.Process.pid().to_i32(), page) > 0
+        assert std.mem.size_of<TaskInfo>() == 96
+        if std.os.target() is .MacOs {
+            assert MSG_DONTWAIT == 128 && MSG_NOSIGNAL == 524288
+        } else if std.os.target() is .Linux {
+            assert MSG_DONTWAIT == 64 && MSG_NOSIGNAL == 16384
+        } else {
+            assert MSG_DONTWAIT == 128
+        }
+    }
+}

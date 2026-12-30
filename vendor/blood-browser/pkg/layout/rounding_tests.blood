@@ -1,0 +1,60 @@
+namespace layout
+
+test "shrink-to-fit flex rows keep atomic labels on one line" (seed:u64) {
+    let state = seed
+    let names = ["Star","News","Watch","Files","Issues","Pull","Send","Docs","View","Open"]
+    let badges = ["7.7k","43","101","4.1k"]
+    let p = page()
+    p.s.texts[0].size = (11 + draw(mut state,6)).to_f32()
+    p.s.texts[0].white_space = .NoWrap
+    let outer = sized(800.0,80.0)
+    outer.display = .Flex
+    outer.justify_content = .End
+    let root = add(mut p,0,move outer)
+    let row = style(.Flex)
+    row.flex_wrap = .Wrap
+    row.flex_shrink = 0.0
+    row.column_gap = px(8.0)
+    let ul = add(mut p,root,move row)
+    let links:Vec<(u32,u32)> = []
+    let count = 2 + draw(mut state,3)
+    for i in 0..count {
+        let li = element(mut p,ul,"li",style(.Block))
+        let link = style(.InlineFlex)
+        link.column_gap = px(4.0)
+        link.padding = [.Px(3.0),.Px(12.0),.Px(3.0),.Px(12.0)]
+        link.border = [css.BorderSide { width:1.0,style:.Solid,color:base.BLACK };4]
+        let a = element(mut p,li,"a",move link)
+        let _ = words(mut p,a,names[draw(mut state,names.len())])
+        let badge = style(.Block)
+        badge.padding[1] = .Px(6.0)
+        badge.padding[3] = .Px(6.0)
+        let b = element(mut p,a,"b",move badge)
+        let _ = words(mut p,b,badges[draw(mut state,badges.len())])
+        links.push((li,a))
+    }
+    let t = solve(p)
+    let width = (count - 1).to_f32() * 8.0
+    for (li,a) in links {
+        assert rect(t,li).y == rect(t,ul).y
+        assert rect(t,li).w == rect(t,a).w
+        width += rect(t,a).w
+    }
+    assert rect(t,ul).w == width
+}
+
+test "one layout unit of line-breaking slack does not become two" {
+    for units in [1.0f32,2.0f32] {
+        let p = page()
+        let box = style(.Block)
+        box.width = px(50.0 - units / 64.0)
+        let root = add(mut p,0,move box)
+        let atom = style(.InlineBlock)
+        atom.width = px(25.0)
+        atom.height = px(10.0)
+        let _ = add(mut p,root,atom.clone())
+        let _ = add(mut p,root,move atom)
+        let t = solve(p)
+        assert t.lines.len() == (if units == 1.0 { 1 } else { 2 })
+    }
+}

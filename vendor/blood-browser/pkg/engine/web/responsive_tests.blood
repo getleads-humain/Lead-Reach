@@ -1,0 +1,164 @@
+namespace web
+
+test "image sizes use CSS viewport math, rejecting percentages and auto without a lazy slot" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.view.size = base.Size { w:800.0,h:600.0 }
+    assert sizes_width(rt.host,"(min-width: 700px) calc(50vw - 120px), 20vw") == 280.0
+    assert sizes_width(rt.host,"foo, min(60vw, 350px)") == 350.0
+    assert sizes_width(rt.host,"auto, 100px") == rt.host.view.size.w
+    assert sizes_width(rt.host,"(max-width: 1px) 5px, AUTO, 100px") == rt.host.view.size.w
+    assert sizes_width(rt.host,"(min-width: 1px) auto, 100px") == 100.0
+    assert sizes_width(rt.host,"50%, 10vmin") == 60.0
+}
+
+test "a lazy picture uses the rendered content width for an automatic source slot" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let h = rt.host.doc.create_element("picture")
+    rt.host.doc.append(rt.host.doc.root,h)
+    let s = rt.host.doc.create_element("source")
+    rt.host.doc.append(h,s)
+    let n = rt.host.doc.create_element("img")
+    rt.host.doc.append(h,n)
+    rt.host.doc.set_attr(s,base.atom.SRCSET,"small 200w, medium 400w, wide 800w")
+    rt.host.doc.set_attr(n,base.atom.LOADING,"lazy")
+    rt.host.doc.set_attr(n,base.atom.SIZES,"auto, 50vw")
+    rt.host.view.size = base.Size { w:800.0,h:600.0 }
+    rt.host.view.tree.of_node = Vec.filled(rt.host.doc.nodes.len(),layout.NONE)
+    rt.host.view.tree.of_node[n.ix] = 0
+    rt.host.view.tree.boxes = [layout.LBox { kind:.Replaced,style:0,node:n,w:145.0,h:40.0 }]
+    assert source_of(rt.host,n) is .Some(a) && a.0 == "small"
+    rt.host.doc.set_attr(s,base.atom.SIZES,"350px")
+    assert source_of(rt.host,n) is .Some(b) && b.0 == "medium"
+    rt.host.doc.set_attr(s,base.atom.SIZES,"auto")
+    assert source_of(rt.host,n) is .Some(c) && c.0 == "small"
+}
+
+test "changing a picture source reselects its following image" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.visuals = true
+    let d = html.parse("<picture><source srcset='next.png'><img src='plain.png'></picture>",html.Options {})
+    d.url = "https://example.test/"
+    rt.host.doc = move d
+    let s = rt.host.doc.find(rt.host.doc.root,base.atom.SOURCE)
+    let n = rt.host.doc.find(rt.host.doc.root,base.atom.IMG)
+    for url in ["https://example.test/plain.png","https://example.test/next.png"] {
+        rt.host.image_ix.insert(url.clone(),rt.host.images.len().to_u32())
+        rt.host.images.push(ImageSlot { url:url.clone(),state:.Done,w:10.0,h:10.0,ratio:1.0,svg:false,users:[] })
+    }
+    rt.host.attr_changed(s,base.atom.SRCSET)
+    rt.host.decide_images()
+    assert rt.host.view.images.lookup(n.ix) is .Some(a) && a.ix == 1
+    rt.host.doc.set_attr(s,base.atom.MEDIA,"not all")
+    rt.host.attr_changed(s,base.atom.MEDIA)
+    rt.host.decide_images()
+    assert rt.host.view.images.lookup(n.ix) is .Some(b) && b.ix == 0
+}
+
+test "detached image attribute mutations preload without waiting for insertion" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.visuals = true
+    rt.host.o.scripts = true
+    rt.host.doc.url = "https://example.test/"
+    let url = "https://example.test/preview.svg"
+    rt.host.image_ix.insert(url.clone(),0)
+    rt.host.images.push(ImageSlot { url:url.clone(),state:.Done,w:28.0,h:14.0,ratio:2.0,svg:true,users:[] })
+    let a = rt.host.doc.create_element("img")
+    let b = rt.host.doc.create_element("img")
+    change_attribute(mut rt,a,base.atom.SRC,.Some("preview.svg"))
+    change_attribute(mut rt,b,base.atom.SRCSET,.Some("preview.svg 2x"))
+    assert HTMLImageElement_current_src(rt,a) == "" && !HTMLImageElement_complete(rt,a)
+    rt.host.decide_images()
+    assert HTMLImageElement_current_src(rt,a) == url && HTMLImageElement_current_src(rt,b) == url
+    assert HTMLImageElement_natural_width(rt,a) == 28 && HTMLImageElement_natural_width(rt,b) == 14
+    assert rt.host.view.scripts.resources.len() == 2
+    change_attribute(mut rt,a,base.atom.SRC,.None)
+    assert HTMLImageElement_current_src(rt,a) == ""
+}
+
+test "srcset can use a denser available image without consulting other frames" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/"
+    let img = rt.host.doc.create_element("img")
+    let url = "https://example.test/high.png"
+    rt.host.image_ix.insert(url.clone(),0)
+    rt.host.images.push(ImageSlot { url:url.clone(),state:.Done,w:180.0,h:120.0,ratio:1.5,svg:false,users:[] })
+    rt.host.doc.set_attr(img,base.atom.SRCSET,"low.png 1x, high.png 2x, other.png 3x")
+    assert source_of(rt.host,img) is .Some(cold) && cold.0 == "low.png"
+    let _ = rt.host.want_image(url)
+    assert source_of(rt.host,img) is .Some(warm) && warm.0 == "high.png" && warm.1 == 2.0
+    rt.host.doc.set_attr(img,base.atom.SRCSET,"high.png 1x, high.png 2x")
+    assert source_of(rt.host,img) is .Some(shared) && shared.1 == 2.0
+    rt.host.doc.set_attr(img,base.atom.SRCSET,"low.png 1x, other.png 2x, high.png 2x")
+    assert source_of(rt.host,img) is .Some(first) && first.0 == "low.png"
+    rt.host.doc.set_attr(img,base.atom.SRCSET,"low.png 1x, data:image/png;base64,AA== 3x")
+    assert source_of(rt.host,img) is .Some(data) && data.1 == 3.0
+}
+
+test "lazy auto slot layout does not use a broken image's alt width" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let h = rt.host.doc.create_element("section")
+    let n = rt.host.doc.create_element("img")
+    rt.host.doc.append(rt.host.doc.root,h)
+    rt.host.doc.append(h,n)
+    rt.host.doc.set_attr(n,base.atom.LOADING,"lazy")
+    rt.host.doc.set_attr(n,base.atom.SIZES,"auto, 50vw")
+    rt.host.doc.set_attr(n,base.atom.SRCSET,"small 100w, medium 240w, large 440w")
+    rt.host.doc.set_attr(n,base.atom.ALT,"dot")
+    rt.host.doc.set_attr(n,base.atom.WIDTH,"440")
+    rt.host.doc.set_attr(n,base.atom.HEIGHT,"220")
+    rt.host.doc.set_attr(n,base.atom.STYLE,"max-width:100%;height:auto")
+    rt.host.view.size = base.Size { w:218.0,h:200.0 }
+    rt.host.view.lazy.push(n)
+    let e = css.Engine.new(css.Media { width:218.0,height:200.0 })
+    let st = e.style_all(mut rt.host.doc)
+    let db = fonts.FontDb.new()
+    let sizes = natural_sizes(rt.host)
+    rt.host.view.tree = layout.run(rt.host.doc,st,mut db,sizes,layout.Options { viewport:rt.host.view.size })
+    assert source_of(rt.host,n) is .Some(chosen) && chosen.0 == "medium"
+    rt.host.view.lazy.clear()
+    assert !natural_sizes(rt.host).contains(n.ix)
+}
+
+test "the speculative density choice can warm a later higher descriptor" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let img = rt.host.doc.create_element("img")
+    rt.host.doc.url = "https://example.test/"
+    let set = "dense.png 2x"
+    rt.host.doc.set_attr(img,base.atom.SRC,"tile.png")
+    rt.host.doc.set_attr(img,base.atom.SRCSET,set)
+    let (list,widths) = candidates(set,"tile.png")
+    assert !widths && list.len() == 2
+    assert pick_candidate(list,0.0,1.0) is .Some(p) && p.1 == 1.0
+    let r = net.Request { url:"https://example.test/dense.png",dest:.Image }
+    rt.host.view.spec.entries.push(Preload { url:r.url.clone(),dest:r.dest,mode:r.mode,credentials:r.credentials,id:net.ReqId { raw:1 } })
+    assert source_of(rt.host,img) is .Some(cold) && cold.1 == 1.0
+    rt.host.view.spec.entries[0].available = true
+    assert source_of(rt.host,img) is .Some(warm) && warm.1 == 2.0
+}
+
+test "a blocker after an inline script discovers a density image even at end of input" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.o.scripts = true
+    h.set_content("<script>void 0</script><script src='block.js'></script><img srcset='photo.svg 1x, photo.svg 2x'>","https://example.test/")
+    assert h.view.scripts.blocking == 0 && h.view.spec.entries.is_empty()
+    h.view.scripts.blocking = NO_SLOT
+    h.parse_more()
+    assert h.view.spec.entries.len() == 1
+    assert h.doc.find(h.doc.root,base.atom.IMG).is_none()
+    let id = h.view.spec.entries[0].id
+    h.on_event(.Done { id,bytes:std.bytes.of_str("<svg width='100' height='50'/>") })
+    h.view.scripts.blocking = NO_SLOT
+    h.parse_more()
+    let img = h.doc.find(h.doc.root,base.atom.IMG)
+    assert h.view.images.lookup(img.ix) is .Some(pic) && pic.density == 2.0
+    assert h.view.spec.entries[0].used && h.io.next_id == 2
+}

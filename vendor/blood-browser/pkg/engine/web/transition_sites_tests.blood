@@ -1,0 +1,37 @@
+namespace web
+
+test "transition site indexing preserves unrelated and cancelled effects" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+      <!doctype html><style>
+      div { width:20px; transition:width 1s linear }
+      .stop { transition:none }
+      </style><div id=a></div><div id=b></div><div id=c></div>
+    """)
+    assert run(mut rt,"a.offsetWidth") == "20"
+    assert run(mut rt,"a.style.width='40px';b.style.width='60px';a.getAnimations().length+b.getAnimations().length") == "2"
+    run_frame(mut rt,[],1000.0)
+    run_frame(mut rt,[],1500.0)
+    assert run(mut rt,"[a.offsetWidth,b.offsetWidth].join()") == "30,40"
+    assert run(mut rt,"a.className='stop';c.style.width='80px';[a.getAnimations().length,b.getAnimations().length,c.getAnimations().length].join()") == "0,1,1"
+    assert run(mut rt,"[a.offsetWidth,b.offsetWidth,c.offsetWidth].join()") == "40,40,20"
+}
+
+test "transition site keeps one property and cancels a second when the list shrinks" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+      <!doctype html><style>
+      div { width:20px; height:30px; transition:width 1s linear,height 1s linear }
+      .single { transition-property:height }
+      </style><div id=t></div>
+    """)
+    assert run(mut rt,"[t.offsetWidth,t.offsetHeight].join()") == "20,30"
+    assert run(mut rt,"t.style.width='40px';t.style.height='70px';t.getAnimations().length") == "2"
+    run_frame(mut rt,[],1000.0)
+    run_frame(mut rt,[],1500.0)
+    assert run(mut rt,"[t.offsetWidth,t.offsetHeight].join()") == "30,50"
+    assert run(mut rt,"t.className='single';t.style.width='80px';t.getAnimations().length") == "1"
+    assert run(mut rt,"[t.offsetWidth,t.offsetHeight].join()") == "80,50"
+}

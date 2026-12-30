@@ -1,0 +1,440 @@
+/// Numbers of CSS Typed OM: sums, products and the rest as scripts build them, their types and their
+/// arithmetic. The objects over them are in pkg/engine/web/css_typed.blood.
+namespace css
+
+@derive(Eq)
+pub enum Tree {
+    Unit { v: f64, u: Unit }
+    Sum(Vec<Tree>)
+    Product(Vec<Tree>)
+    Negate(Tree)
+    Invert(Tree)
+    Min(Vec<Tree>)
+    Max(Vec<Tree>)
+    /// Lower, value and upper.
+    Clamp(Vec<Tree>)
+}
+
+/// Powers of length, angle, time, frequency, resolution, flex and percent, and which of the first six
+/// percentages stand for (-1: not known).
+@derive(Copy, Eq, Show)
+pub struct NumType { pub e: [i32; 7] = [0; 7], pub hint: i32 = -1 }
+pub const TYPE_NAMES: [str; 7] = ["length", "angle", "time", "frequency", "resolution", "flex", "percent"]
+const PCT: u64 = 6
+
+/// `px`, `percent`, `number`; `None` for what isn't a unit.
+pub fn unit_named(name: str) -> Option<Unit> {
+    if name.is_empty() || name == "%" { return .None }
+    let low = name.ascii_lower_str()
+    if low == "number" { return .Some(.None) }
+    if low == "percent" { return .Some(.Pct) }
+    match unit_of(low) { .Bad | .None | .Pct => .None, u => .Some(u) }
+}
+pub fn unit_label(u: Unit) -> str { match u { .None => "number", .Pct => "percent", _ => unit_name(u) } }
+
+priv fn hinted(t: NumType, h: u64) -> NumType {
+    let r = t
+    if h != PCT && r.e[PCT] != 0 {
+        r.e[h] = r.e[h].wrapping_add(r.e[PCT])
+        r.e[PCT] = 0
+    }
+    r.hint = h.to_i32()
+    r
+}
+/// Both with the hint either has; `None` when they have different ones.
+priv fn agreed(a: NumType, b: NumType) -> Option<(NumType, NumType)> {
+    if a.hint >= 0 && b.hint >= 0 && a.hint != b.hint { return .None }
+    if a.hint >= 0 && b.hint < 0 { return .Some((a, hinted(b, a.hint.to_u64()))) }
+    if b.hint >= 0 && a.hint < 0 { return .Some((hinted(a, b.hint.to_u64()), b)) }
+    .Some((a, b))
+}
+pub fn add_types(a: NumType, b: NumType) -> Option<NumType> {
+    let (x, y) = agreed(a, b)?
+    if x.e == y.e { return .Some(x) }
+    if x.e[PCT] == 0 && y.e[PCT] == 0 { return .None }
+    for h in 0..PCT {
+        let p = hinted(x, h)
+        let q = hinted(y, h)
+        if (x.e[h] != 0 || y.e[h] != 0) && p.e == q.e { return .Some(p) }
+    }
+    .None
+}
+priv fn multiply_types(a: NumType, b: NumType) -> Option<NumType> {
+    let (x, y) = agreed(a, b)?
+    for i in 0..7 { x.e[i] = x.e[i].wrapping_add(y.e[i]) }
+    .Some(x)
+}
+priv fn type_of_unit(u: Unit) -> NumType {
+    let t = NumType {}
+    if unit_type(u) is .Some(c) { for i in 0..7 { t.e[i] = c.e[i].to_i32() } }
+    t
+}
+priv fn summed_type(xs: [Tree]) -> Option<NumType> {
+    if xs.is_empty() { return .None }
+    let t = xs[0].kind()?
+    for i in 1..xs.len() { t = add_types(t, xs[i].kind()?)? }
+    .Some(t)
+}
+/// The type, or `None` when the parts don't fit together.
+pub fn Tree.kind(t: Tree) -> Option<NumType> {
+    match t {
+        .Unit { u, .. } => .Some(type_of_unit(u))
+        .Sum(xs) | .Min(xs) | .Max(xs) | .Clamp(xs) => summed_type(xs)
+        .Product(xs) => {
+            let k = NumType {}
+            for x in xs { k = multiply_types(k, x.kind()?)? }
+            .Some(k)
+        }
+        .Negate(x) => x.kind()
+        .Invert(x) => {
+            let k = x.kind()?
+            for i in 0..7 { k.e[i] = 0i32.wrapping_sub(k.e[i]) }
+            .Some(k)
+        }
+    }
+}
+/// Whether it is one `base` (an index of `TYPE_NAMES`), or a plain number for 7. `pct` lets a percentage pass.
+pub fn NumType.is_one(t: NumType, base: u64, pct: bool) -> bool {
+    if !pct && t.hint >= 0 { return false }
+    let left = t
+    if base < 7 {
+        if left.e[base] == 1 { left.e[base] = 0 }
+        else if pct && left.e[PCT] == 1 { left.e[PCT] = 0 }
+        else { return false }
+    }
+    left.e == [0i32; 7]
+}
+
+/// The unit all of `xs` have, if they are plain values of one.
+priv fn shared_unit(xs: [Tree]) -> Option<Unit> {
+    let .Unit { u: first, .. } = xs[0] else { return .None }
+    for x in xs { let .Unit { u, .. } = x else { return .None }; if u != first { return .None } }
+    .Some(first)
+}
+priv fn plain(t: Tree) -> f64 { if t is .Unit { v, .. } { v } else { 0.0 } }
+
+/// `add()`: the first is the value it's called on. `None` when the types don't fit.
+pub fn tree_add(move xs: Vec<Tree>) -> Option<Tree> {
+    let all = spliced(move xs, 0)
+    if shared_unit(all) is .Some(u) {
+        let v: f64 = 0.0
+        for x in all { v += plain(x) }
+        return .Some(.Unit { v, u })
+    }
+    let _ = summed_type(all)?
+    .Some(.Sum(move all))
+}
+pub fn tree_multiply(move xs: Vec<Tree>) -> Option<Tree> {
+    let all = spliced(move xs, 1)
+    let units: u32 = 0
+    let unit = Unit.None
+    let v: f64 = 1.0
+    let simple = true
+    for x in all {
+        if x is .Unit { v: k, u } {
+            v *= k
+            if !(u is .None) { unit = u; units += 1 }
+        } else { simple = false }
+    }
+    if simple && units <= 1 { return .Some(.Unit { v, u: unit }) }
+    let r = Tree.Product(move all)
+    let _ = r.kind()?
+    .Some(move r)
+}
+/// `min()` and `max()`.
+pub fn tree_extreme(move xs: Vec<Tree>, max: bool) -> Option<Tree> {
+    let all = spliced(move xs, if max { 3 } else { 2 })
+    if shared_unit(all) is .Some(u) {
+        let v = plain(all[0])
+        for x in all { v = if max { bigger(v, plain(x)) } else { smaller(v, plain(x)) } }
+        return .Some(.Unit { v, u })
+    }
+    let _ = summed_type(all)?
+    .Some(if max { .Max(move all) } else { .Min(move all) })
+}
+priv fn smaller(a: f64, b: f64) -> f64 { if a.is_nan() || b.is_nan() { std.f64.NAN } else if b < a { b } else { a } }
+priv fn bigger(a: f64, b: f64) -> f64 { if a.is_nan() || b.is_nan() { std.f64.NAN } else if b > a { b } else { a } }
+/// A first operand of the same operation gives its own operands instead.
+priv fn spliced(move xs: Vec<Tree>, op: u32) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    let first = true
+    for x in move xs {
+        if first {
+            first = false
+            match move x {
+                .Sum(ys) => { if op == 0 { out.append_move(move ys) } else { out.push(.Sum(move ys)) } }
+                .Product(ys) => { if op == 1 { out.append_move(move ys) } else { out.push(.Product(move ys)) } }
+                .Min(ys) => { if op == 2 { out.append_move(move ys) } else { out.push(.Min(move ys)) } }
+                .Max(ys) => { if op == 3 { out.append_move(move ys) } else { out.push(.Max(move ys)) } }
+                y => out.push(move y)
+            }
+        } else { out.push(move x) }
+    }
+    out
+}
+pub fn tree_negate(move t: Tree) -> Tree {
+    match move t {
+        .Negate(x) => move x
+        .Unit { v, u } => .Unit { v: 0.0 - v, u }
+        x => .Negate(move x)
+    }
+}
+/// `None` for the number 0.
+pub fn tree_invert(move t: Tree) -> Option<Tree> {
+    if t is .Unit { v, u } && u == Unit.None { return if v == 0.0 { .None } else { .Some(.Unit { v: 1.0 / v, u: .None }) } }
+    let r = match move t { .Invert(x) => move x, x => Tree.Invert(move x) }
+    .Some(move r)
+}
+
+/// One term of a sum value: a number times powers of canonical units.
+priv struct Term { v: f64, m: Vec<(Unit, i32)> }
+priv fn same_units(a: [(Unit, i32)], b: [(Unit, i32)]) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let found = false
+        for y in b { if x == y { found = true } }
+        if !found { return false }
+    }
+    true
+}
+priv fn term_type(m: [(Unit, i32)]) -> NumType {
+    let t = NumType {}
+    for x in m {
+        let k = type_of_unit(x.0)
+        for i in 0..7 { t.e[i] = t.e[i].wrapping_add(k.e[i].wrapping_mul(x.1)) }
+    }
+    t
+}
+priv fn sum_value(t: Tree) -> Option<Vec<Term>> {
+    match t {
+        .Unit { v, u } => {
+            if u is .None { return .Some([Term { v, m: [] }]) }
+            let c = canonical(v, u) ?? (v, u)
+            .Some([Term { v: c.0, m: [(c.1, 1i32)] }])
+        }
+        .Sum(xs) => {
+            let out: Vec<Term> = []
+            for x in xs {
+                for y in move sum_value(x)? {
+                    let done = false
+                    for z in mut out { if !done && same_units(z.m, y.m) { z.v += y.v; done = true } }
+                    if !done { out.push(move y) }
+                }
+            }
+            let k = term_type(out[0].m)
+            for i in 1..out.len() { k = add_types(k, term_type(out[i].m))? }
+            .Some(move out)
+        }
+        .Negate(x) => {
+            let out = sum_value(x)?
+            for y in mut out { y.v = 0.0 - y.v }
+            .Some(move out)
+        }
+        .Product(xs) => {
+            let out: Vec<Term> = [Term { v: 1.0, m: [] }]
+            for x in xs {
+                let more = sum_value(x)?
+                if out.len() * more.len() > 1024 { return .None }
+                let next: Vec<Term> = []
+                for a in out { for b in more {
+                    let m = a.m.clone()
+                    for u in b.m {
+                        let done = false
+                        for w in mut m { if w.0 == u.0 { w.1 = w.1.wrapping_add(u.1); done = true } }
+                        if !done { m.push(u) }
+                    }
+                    m.retain { w => w.1 != 0 }
+                    next.push(Term { v: a.v * b.v, m: move m })
+                } }
+                out = move next
+            }
+            .Some(move out)
+        }
+        .Invert(x) => {
+            let out = sum_value(x)?
+            if out.len() != 1 { return .None }
+            out[0].v = 1.0 / out[0].v
+            for w in mut out[0].m { w.1 = 0i32.wrapping_sub(w.1) }
+            .Some(move out)
+        }
+        .Min(xs) | .Max(xs) | .Clamp(xs) => {
+            let vs: Vec<f64> = []
+            let m: Vec<(Unit, i32)> = []
+            for i in 0..xs.len() {
+                let one = sum_value(xs[i])?
+                if one.len() != 1 || i > 0 && !same_units(m, one[0].m) { return .None }
+                if i == 0 { m = one[0].m.clone() }
+                vs.push(one[0].v)
+            }
+            if vs.is_empty() { return .None }
+            let v = vs[0]
+            if t is .Clamp(_) { if vs.len() != 3 { return .None }; v = bigger(vs[0], smaller(vs[1], vs[2])) }
+            else { for x in vs { v = if t is .Max(_) { bigger(v, x) } else { smaller(v, x) } } }
+            .Some([Term { v, m: move m }])
+        }
+    }
+}
+/// A term as a plain value: no unit, or one to the power of one.
+priv fn term_unit(t: Term) -> Option<(f64, Unit)> {
+    if t.m.is_empty() { return .Some((t.v, Unit.None)) }
+    if t.m.len() == 1 && t.m[0].1 == 1 { .Some((t.v, t.m[0].0)) } else { .None }
+}
+/// `v` of canonical unit `from` in `to`.
+priv fn in_unit(v: f64, from: Unit, to: Unit) -> Option<f64> {
+    let c = canonical(1.0, to) ?? (1.0, to)
+    if c.1 == from { .Some(v / c.0) } else { .None }
+}
+pub fn Tree.to_unit(t: Tree, u: Unit) -> Option<f64> {
+    // A value of that very unit stays exactly as it is.
+    if t is .Unit { v, u: own } && own == u { return .Some(v) }
+    let s = sum_value(t)?
+    if s.len() != 1 { return .None }
+    let p = term_unit(s[0])?
+    in_unit(p.0, p.1, u)
+}
+/// `toSum(...units)`: one value in each of them, or in the canonical units there are when none is given.
+pub fn Tree.to_sum(t: Tree, units: [Unit]) -> Option<Tree> {
+    let left: Vec<(f64, Unit)> = []
+    for x in sum_value(t)? { left.push(term_unit(x)?) }
+    let out: Vec<Tree> = []
+    if units.is_empty() {
+        left.sort_by { a, b => unit_label(a.1).cmp(unit_label(b.1)) }
+        for x in left { out.push(.Unit { v: x.0, u: x.1 }) }
+        return .Some(.Sum(move out))
+    }
+    for u in units {
+        let v: f64 = 0.0
+        for x in left { if in_unit(x.0, x.1, u) is .Some(k) { v += k } }
+        left.retain { x => in_unit(x.0, x.1, u).is_none() }
+        out.push(.Unit { v, u })
+    }
+    if left.is_empty() { .Some(.Sum(move out)) } else { .None }
+}
+
+/// The text, as CSS Typed OM writes it: nothing is simplified.
+pub fn Tree.text(t: Tree) -> str {
+    let out = ""
+    push_tree(mut out, t, false, false)
+    out
+}
+priv fn push_tree(mut out: str, t: Tree, nested: bool, bare: bool) {
+    let open = if bare { "" } else if nested { "(" } else { "calc(" }
+    let close = if bare { "" } else { ")" }
+    match t {
+        .Unit { v, u } => {
+            if v.is_finite() || !nested && !bare { push_dim(mut out, v, u) }
+            else {
+                push_special(mut out, v)
+                if !(u is .None) { out.push(" * 1${unit_name(u)}") }
+            }
+        }
+        .Min(xs) | .Max(xs) | .Clamp(xs) => {
+            out.push(if t is .Min(_) { "min(" } else if t is .Max(_) { "max(" } else { "clamp(" })
+            for i in 0..xs.len() {
+                if i > 0 { out.push(", ") }
+                push_tree(mut out, xs[i], true, true)
+            }
+            out.push(")")
+        }
+        .Sum(xs) => {
+            out.push(open)
+            for i in 0..xs.len() {
+                if i == 0 { push_tree(mut out, xs[i], true, false) }
+                else if xs[i] is .Negate(x) { out.push(" - "); push_tree(mut out, x, true, false) }
+                else { out.push(" + "); push_tree(mut out, xs[i], true, false) }
+            }
+            out.push(close)
+        }
+        .Product(xs) => {
+            out.push(open)
+            for i in 0..xs.len() {
+                if i == 0 { push_tree(mut out, xs[i], true, false) }
+                else if xs[i] is .Invert(x) { out.push(" / "); push_tree(mut out, x, true, false) }
+                else { out.push(" * "); push_tree(mut out, xs[i], true, false) }
+            }
+            out.push(close)
+        }
+        .Negate(x) => { out.push(open); out.push("-"); push_tree(mut out, x, true, false); out.push(close) }
+        .Invert(x) => { out.push(open); out.push("1 / "); push_tree(mut out, x, true, false); out.push(close) }
+    }
+}
+
+priv fn trees(xs: [Calc]) -> Option<Vec<Tree>> {
+    let out: Vec<Tree> = []
+    for x in xs { out.push(tree_of(x)?) }
+    .Some(move out)
+}
+/// `None` for functions Typed OM has no object for.
+priv fn tree_of(c: Calc) -> Option<Tree> {
+    match c {
+        .Num(v) => .Some(.Unit { v, u: .None })
+        .Dim { v, u } => .Some(.Unit { v, u })
+        .Kw(_) => .None
+        .Sum(xs) => .Some(.Sum(trees(xs)?))
+        .Prod(xs) => {
+            if xs.len() == 2 && xs[0] is .Num(k) && k == -1.0 { return .Some(.Negate(tree_of(xs[1])?)) }
+            .Some(.Product(trees(xs)?))
+        }
+        .Inv(x) => .Some(.Invert(tree_of(x)?))
+        .Fn { name, args } => match name {
+            kw.MIN => .Some(.Min(trees(args)?))
+            kw.MAX => .Some(.Max(trees(args)?))
+            kw.CLAMP => .Some(.Clamp(trees(args)?))
+            _ => .None
+        }
+    }
+}
+/// A number, dimension or `calc()` as a tree; `None` for other values.
+pub fn numeric_tree(v: Val) -> Option<Tree> {
+    match v {
+        .Num(x) => .Some(.Unit { v: x, u: .None })
+        .Dim { v: x, u } => .Some(.Unit { v: x, u })
+        .Calc(c) => {
+            let t = tree_of(c)?
+            if t is .Unit { .. } { .Some(.Sum([move t])) } else { .Some(move t) }
+        }
+        _ => .None
+    }
+}
+/// `CSSNumericValue.parse`.
+pub fn parse_numeric(text: str) -> Option<Tree> {
+    let s = tokenize(text)
+    let end = end_of(s)
+    let at: u32 = 0
+    skip_ws(s, mut at, end)
+    if at >= end { return .None }
+    let t = s.toks[at]
+    let v = match t.kind {
+        .Num => { at += 1; Val.Num(t.num) }
+        .Dim | .Pct => { at += 1; if t.unit is .Bad { return .None }; Val.Dim { v: t.num, u: t.unit } }
+        .Func => Val.Calc(parse_math(s, mut at, end, 0, false)?)
+        _ => return .None
+    }
+    skip_ws(s, mut at, end)
+    if at == end { numeric_tree(v) } else { .None }
+}
+
+/// Properties whose value is a list with a value object for each item, separated by commas.
+pub fn list_valued(p: u16) -> bool {
+    match p {
+        prop.ANIMATION_DELAY | prop.ANIMATION_DIRECTION | prop.ANIMATION_DURATION | prop.ANIMATION_FILL_MODE | prop.ANIMATION_ITERATION_COUNT => true
+        prop.ANIMATION_NAME | prop.ANIMATION_PLAY_STATE | prop.ANIMATION_TIMING_FUNCTION | prop.TRANSITION_DELAY | prop.TRANSITION_DURATION => true
+        prop.TRANSITION_PROPERTY | prop.TRANSITION_TIMING_FUNCTION | prop.BACKGROUND_ATTACHMENT | prop.BACKGROUND_BLEND_MODE | prop.BACKGROUND_CLIP => true
+        prop.BACKGROUND_IMAGE | prop.BACKGROUND_ORIGIN | prop.BACKGROUND_REPEAT | prop.BACKGROUND_SIZE | prop.MASK_IMAGE => true
+        _ => false
+    }
+}
+/// Whether a keyword of `p` is a `CSSKeywordValue`: names of colours and of properties aren't.
+pub fn typed_keyword(p: u16, text: str) -> bool {
+    if p == prop.TRANSITION_PROPERTY { return text == "none" }
+    if p == prop.FONT_FAMILY { return false }
+    let k = kw_find(text)
+    k == kw.CURRENTCOLOR || color_kw(k).is_none()
+}
+/// Whether a value is a picture: `url()`, a gradient, `image-set()` and the like.
+pub fn is_image(v: Val) -> bool {
+    if v is .Url(_) { return true }
+    let .Fn { name, .. } = v else { return false }
+    let n = KW_NAMES[name]
+    n.ends_with("-gradient") || n.ends_with("image-set") || n is "image" | "cross-fade" | "paint" | "element"
+}

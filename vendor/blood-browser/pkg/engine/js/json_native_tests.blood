@@ -1,0 +1,89 @@
+namespace js
+
+test "JSON keys keep index order, escapes, duplicates and reviver source" {
+    verify_script("""
+        let seen=[];
+        let v=JSON.parse('[{"a":1,"0":"zero","é":5},{"a":2,"0":4,"\\\\u0061":3.0,"__proto__":9}]',
+            (k,v,c)=>{if(k==='a')seen.push(c.source);return v});
+        seen.join()+' '+JSON.stringify(v)
+        """, "1,3.0 [{\"0\":\"zero\",\"a\":1,\"é\":5},{\"0\":4,\"a\":3,\"__proto__\":9}]")?
+}
+
+test "JSON record shortcuts respect hooks, omissions and mutation" {
+    verify_script("""
+        let o={a:1,b:undefined,c:'é',d:Symbol(),e:false,f:null,g:NaN};
+        let first=JSON.stringify(o);
+        Object.defineProperty(o,'a',{get(){o.c=42;return 3}});
+        [first,JSON.stringify(o,['a','c']),JSON.stringify(o)].join('/')
+        """, "{\"a\":1,\"c\":\"é\",\"e\":false,\"f\":null,\"g\":null}/{\"a\":3,\"c\":42}/{\"a\":3,\"c\":42,\"e\":false,\"f\":null,\"g\":null}")?
+    verify_script("""
+        let o={a:{toJSON(){delete o.b;return 1}},b:2};
+        let first=JSON.stringify(o);
+        o={a:3,b:4};
+        first+JSON.stringify(o,function(k,v){if(k==='a')this.b++;return v})
+        """, "{\"a\":1}{\"a\":3,\"b\":5}")?
+}
+
+test "the compact writer rechecks prototype hooks after intervening array getters" {
+    verify_script("""
+        let calls=0, a=[{x:1},{x:2},{x:3},{x:4}];
+        Object.defineProperty(a,1,{get(){
+            Object.defineProperty(Object.prototype,'toJSON',{configurable:true,get(){
+                calls++; return function(){return this.x+10}
+            }});
+            return {x:2}
+        }});
+        let text=JSON.stringify(a); delete Object.prototype.toJSON;
+        text+':'+calls
+        """, "[{\"x\":1},12,13,14]:3")?
+    verify_script("""
+        let a=[{x:1},{x:2},{x:3}];
+        Object.defineProperty(a,1,{get(){ delete a[2]; return 7 }});
+        JSON.stringify(a)
+        """, "[{\"x\":1},7,null]")?
+}
+
+test "decimal boundaries and every Latin-1 byte across JSON word boundaries" {
+    verify_script("""
+        const nums=[-2147483648,-1,0,9,10,19,99,100,101,999,1000,1001,9999,10000,2147483647];
+        JSON.stringify(nums) === '['+nums.join()+']'
+        """, "true")?
+    verify_script("""
+        let rows=[];
+        for(let i=0;i<256;i++)for(let j=7;j<17;j++){
+            let s='a'.repeat(j)+String.fromCharCode(i)+'b'.repeat(16);
+            rows.push({s,n:rows.length});
+        }
+        let v=JSON.parse(JSON.stringify(rows));
+        v.every((r,i)=>r.s===rows[i].s && r.n===i)
+        """, "true")?
+}
+
+test "dense JSON rows preserve mixed escaped headers, rollback and prototype effects" {
+    verify_script("""
+        function rows() {
+          return Array.from({length:34},(_,i)=>({number:i,small:i%2===0,abcdefghij:'Text value '+i,end:null}));
+        }
+        let a=rows();
+        let same=a=> JSON.stringify(a)==='['+a.map(t=>JSON.stringify(t)).join(',')+']';
+        let ok=same(a);
+        for(let i=0;i<256;i++) {
+          a[17].abcdefghij='X'.repeat(i%16)+String.fromCharCode(i)+'tail text';
+          if(!same(a))ok=false;
+        }
+        let calls=0;
+        Object.defineProperty(a,16,{get(){
+          calls++;
+          Object.prototype.toJSON=function(){return this.number};
+          return {number:16}
+        }});
+        let v=JSON.parse(JSON.stringify(a));
+        delete Object.prototype.toJSON;
+        [ok,calls,v[15].number,v[16],v[33]].join()
+        """, "true,1,15,16,33")?
+    verify_script("""
+        let a=Array.from({length:9},(_,i)=>({a:i,b:'example!!',c:true}));
+        a[5].b=a;
+        try {JSON.stringify(a);'miss'}catch(e){e.name}
+        """, "TypeError")?
+}

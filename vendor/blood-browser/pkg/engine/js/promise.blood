@@ -1,0 +1,496 @@
+/// Promise slots: state (0 pending, 1 fulfilled, 2 rejected), result, first and last
+/// reaction, handled, resolved. A resolved promise can still be pending on a thenable.
+namespace js
+
+priv const JOB_THEN: u8 = 1
+priv const JOB_ASSIMILATE: u8 = 2
+priv const JOB_CALL: u8 = 3
+
+pub fn Runtime.new_promise(mut rt: Runtime) -> Value {
+    let v = rt.new_object_with(rt.proto(P_PROMISE), CLASS_PROMISE, 6)
+    rt.set_hidden(v, 0, Value.raw(0))
+    v
+}
+
+pub fn Runtime.promise_of(mut rt: Runtime, v: Value) -> Value fails { Throw } {
+    if rt.class_of(v) == CLASS_PROMISE && rt.get(v, js.sym.CONSTRUCTOR)? == rt.proto(F_PROMISE) { return v }
+    let p = rt.new_promise()
+    rt.resolve(p, v)
+    p
+}
+
+pub fn Runtime.resolve(mut rt: Runtime, p: Value, v: Value) {
+    if rt.class_of(p) != CLASS_PROMISE || rt.hidden(p, 5) == TRUE { return }
+    let x = if rt.worlds { web.world_settle(mut rt, p, v) } else { v }
+    rt.set_hidden(p, 5, TRUE)
+    resolve_value(mut rt, p, x)
+}
+
+priv fn resolve_value(mut rt: Runtime, p: Value, value: Value) {
+    if p == value {
+        let e = rt.type_error("Chaining cycle detected for promise")
+        settle(mut rt, p, e.v, true)
+        return
+    }
+    if value.is_object() {
+        let then = rt.get(value, js.sym.THEN) catch {
+            Throw { v } => { settle(mut rt, p, v, true); return }
+        }
+        if rt.is_callable(then) {
+            let realm = if rt.worlds { web.home_or(rt, p, rt.realm) } else { rt.realm }
+            rt.jobs.push(Job { cause: rt.host.cause, kind: JOB_ASSIMILATE, a: p, b: value, c: then, d: UNDEFINED, realm })
+            return
+        }
+    }
+    settle(mut rt, p, value, false)
+}
+
+pub fn Runtime.reject(mut rt: Runtime, p: Value, v: Value) {
+    if rt.class_of(p) != CLASS_PROMISE || rt.hidden(p, 5) == TRUE { return }
+    let x = if rt.worlds { web.world_settle(mut rt, p, v) } else { v }
+    rt.set_hidden(p, 5, TRUE)
+    settle(mut rt, p, x, true)
+}
+
+priv fn settle(mut rt: Runtime, p: Value, v: Value, rejected: bool) {
+    if rt.hidden(p, 0).bits != 0 { return }
+    rt.set_hidden(p, 0, Value.raw(if rejected { 2 } else { 1 }))
+    rt.set_hidden(p, 1, v)
+    if rejected && rt.hidden(p, 4) != TRUE && !web.muted_script(rt) { rt.unhandled.push(p) }
+    let r = rt.hidden(p, 2)
+    while r.is_cell() {
+        let at = r.ix()
+        let child = rt.list_get(at, 0)
+        let handler = rt.list_get(at, if rejected { 2 } else { 1 })
+        let cause = rt.host.cause
+        if rt.host.observe && rt.list_cap(at) >= 8 && rt.list_get(at, 4).ix() == rt.host.observation {
+            // Preserve the registering action across unrelated promise resolution.
+            cause.epoch = rt.host.observation
+            cause.action = rt.list_get(at, 5).ix()
+            if cause.response == 0 {
+                cause.response = rt.list_get(at, 6).bits | (rt.list_get(at, 7).bits << 32)
+            }
+        }
+        enqueue_reaction(mut rt, child, handler, v, rejected, cause)
+        r = rt.list_get(at, 3)
+    }
+    rt.set_hidden(p, 2, UNDEFINED)
+    rt.set_hidden(p, 3, UNDEFINED)
+}
+
+priv fn enqueue_reaction(mut rt: Runtime, child: Value, f: Value, x: Value, rejected: bool, cause: web.Cause) {
+    let realm = if rt.worlds { web.home_or(rt, child, rt.realm) } else { rt.realm }
+    rt.jobs.push(Job { cause, kind: JOB_THEN, a: child, b: f, c: x, d: Value.bool(rejected), realm })
+}
+
+/// Mark a promise handled without consulting user-visible `then` or global bindings.
+pub fn Runtime.mark_promise_handled(mut rt: Runtime, p: Value) {
+    if rt.class_of(p) != CLASS_PROMISE { return }
+    let state = rt.hidden(p, 0).bits
+    if state == 2 && rt.hidden(p, 4) != TRUE {
+        if rt.hidden(p, 4) == FALSE && !web.muted_script(rt) { web.handled_rejection(mut rt, p) }
+        for i in 0..rt.unhandled.len() {
+            if rt.unhandled[i] == p { let _ = try rt.unhandled.remove(i); break }
+        }
+    }
+    rt.set_hidden(p, 4, TRUE)
+}
+
+/// PerformPromiseThen on a promise, returning a fresh promise.
+pub fn Runtime.then(mut rt: Runtime, p: Value, ok: Value, err: Value) -> Value {
+    let child = rt.new_promise()
+    if rt.class_of(p) != CLASS_PROMISE {
+        let e = rt.type_error("Not a promise")
+        rt.reject(child, e.v)
+        return child
+    }
+    react(mut rt, p, ok, err, child)
+    child
+}
+
+// Await uses the suspended execution itself as the continuation, without
+// allocating two native closures and an unused child promise on every turn.
+priv fn react(mut rt: Runtime, p: Value, ok: Value, err: Value, child: Value) {
+    let state = rt.hidden(p, 0).bits
+    rt.mark_promise_handled(p)
+    if state != 0 {
+        let x = rt.hidden(p, 1)
+        let cause = rt.host.cause
+        enqueue_reaction(mut rt, child, if state == 1 { ok } else { err }, x, state == 2, cause)
+    } else {
+        let cause = rt.host.cause
+        let track = rt.host.observe && (cause.action != 0 || cause.response != 0)
+        let r = rt.new_list(if track { 8 } else { 4 })
+        if track {
+            rt.list_set(r, 4, Value.raw(cause.epoch.to_u64()))
+            rt.list_set(r, 5, Value.raw(cause.action.to_u64()))
+            rt.list_set(r, 6, Value.raw(cause.response & 0xFFFF_FFFF))
+            rt.list_set(r, 7, Value.raw(cause.response >> 32))
+        }
+        rt.list_set(r, 0, child)
+        rt.list_set(r, 1, ok)
+        rt.list_set(r, 2, err)
+        let tail = rt.hidden(p, 3)
+        if tail.is_cell() { rt.list_set(tail.ix(), 3, Value.cell(r)) }
+        else { rt.set_hidden(p, 2, Value.cell(r)) }
+        rt.set_hidden(p, 3, Value.cell(r))
+    }
+}
+
+pub fn Runtime.enqueue(mut rt: Runtime, f: Value) {
+    rt.jobs.push(Job { cause: rt.host.cause, kind: JOB_CALL, a: f, b: UNDEFINED, c: UNDEFINED, d: UNDEFINED, realm: rt.realm })
+}
+
+pub fn Runtime.run_jobs(mut rt: Runtime) fails { Throw } {
+    while rt.next_job < rt.jobs.len() {
+        rt.safepoint()
+        rt.poll()?
+        let i = rt.next_job
+        let j = rt.jobs[i]
+        rt.next_job += 1
+        if rt.count_jobs {
+            if j.kind == JOB_THEN { rt.job_then += 1 }
+            else if j.kind == JOB_ASSIMILATE { rt.job_assimilate += 1 }
+            else if j.kind == JOB_CALL { rt.job_call += 1 }
+        }
+        let old = rt.realm
+        rt.realm = j.realm
+        // `jobs[i]` keeps the values of `j` while it runs.
+        let previous = rt.host.cause
+        rt.host.cause = rt.host.live_cause(j.cause)
+        let result = try run_job(mut rt, j)
+        rt.host.cause = previous
+        rt.realm = old
+        rt.jobs[i] = Job { kind: 0, a: UNDEFINED, b: UNDEFINED, c: UNDEFINED, d: UNDEFINED, realm: 0 }
+        if result is .Err(e) { fail e }
+        // A chain of primitive awaits can keep this queue nonempty for
+        // millions of turns. Reuse its prefix instead of growing with time.
+        if rt.next_job >= 128 && rt.next_job >= rt.jobs.len() - rt.next_job {
+            let count = rt.jobs.len() - rt.next_job
+            for k in 0..count { rt.jobs[k] = rt.jobs[rt.next_job + k] }
+            rt.jobs.truncate(count)
+            rt.next_job = 0
+        }
+    }
+    rt.next_job = 0
+    rt.jobs.clear()
+    rt.kept.clear()
+    rt.poll()?
+}
+
+priv fn run_job(mut rt: Runtime, j: Job) fails { Throw } {
+    if j.kind == JOB_CALL { let _ = rt.call_open(j.a, UNDEFINED, [])?; return }
+    if j.kind == JOB_ASSIMILATE {
+        run_executor(mut rt, j.a, j.c, j.b)
+        return
+    }
+    if rt.class_of(j.a) == CLASS_GENERATOR {
+        resume_async(mut rt, j.a, j.c, j.d == TRUE)?
+        return
+    }
+    if rt.is_state(j.a, STATE_CAPABILITY) {
+        let v = j.c
+        let rejected = j.d == TRUE
+        if rt.is_callable(j.b) {
+            rejected = false
+            v = rt.call_open(j.b, UNDEFINED, [j.c]) catch { Throw { v } => { rejected = true; v } }
+        }
+        let fn_ = rt.hidden(j.a, if rejected { 3 } else { 2 })
+        let _ = rt.call(fn_, UNDEFINED, [v])?
+        return
+    }
+    if !rt.is_callable(j.b) {
+        if j.d == TRUE { rt.reject(j.a, j.c) } else { rt.resolve(j.a, j.c) }
+        return
+    }
+    let result = rt.call_open(j.b, UNDEFINED, [j.c]) catch {
+        Throw { v } => { rt.reject(j.a, v); return }
+    }
+    rt.resolve(j.a, result)
+}
+
+/// Each thenable in a chain gets an independent shared AlreadyResolved cell.
+priv fn run_executor(mut rt: Runtime, p: Value, executor: Value, receiver: Value) {
+    let gate = rt.new_list(1)
+    rt.list_set(gate, 0, p)
+    let m = rt.promise_mod
+    let yes = rt.new_native_with(m, 1, "", 1, [Value.cell(gate)])
+    let no = rt.new_native_with(m, 2, "", 1, [Value.cell(gate)])
+    let _ = rt.call(executor, receiver, [yes, no]) catch {
+        Throw { v } => {
+            if rt.list_get(gate, 0) == p {
+                rt.list_set(gate, 0, EMPTY)
+                settle(mut rt, p, v, true)
+            }
+            UNDEFINED
+        }
+    }
+}
+
+priv fn promise_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let arg = rt.arg(a, 0)
+    let this = rt.this(a)
+    match id {
+        0 => {
+            if rt.new_target.is_undefined() || !rt.is_callable(arg) { fail rt.type_error("Invalid Promise constructor call") }
+            let proto = rt.proto_from_new_target(P_PROMISE)?
+            let p = rt.new_promise()
+            if proto != rt.proto(P_PROMISE) { rt.change_proto(p.ix(), proto.ix()) }
+            rt.set_hidden(p, 5, TRUE)
+            run_executor(mut rt, p, arg, UNDEFINED)
+            p
+        }
+        1 | 2 => {
+            let at = rt.hidden(rt.callee(a), 2).ix()
+            let p = rt.list_get(at, 0)
+            if p.is_object() {
+                rt.list_set(at, 0, EMPTY)
+                if id == 1 { resolve_value(mut rt, p, arg) } else { settle(mut rt, p, arg, true) }
+            }
+            UNDEFINED
+        }
+        3 => {
+            if rt.class_of(this) != CLASS_PROMISE { fail rt.type_error("Invalid Promise receiver") }
+            let ctor = promise_species(mut rt, this)?
+            let err = rt.arg(a, 1)
+            if ctor == rt.proto(F_PROMISE) { return rt.then(this, arg, err) }
+            let cap = new_capability(mut rt, ctor)?
+            react(mut rt, this, arg, err, cap)
+            rt.hidden(cap, 1)
+        }
+        4 => rt.invoke(this, js.sym.THEN, [UNDEFINED, arg])?
+        5 => promise_resolve(mut rt, this, arg)?
+        6 | 7 | 8 | 9 | 10 | 11 | 12 | 22 | 23 => promise_static(mut rt, this, id, a)?
+        13 => this
+        14 => promise_finally(mut rt, this, arg)?
+        15 => {
+            let cap = rt.hidden(rt.callee(a), 2)
+            if !rt.hidden(cap, 2).is_undefined() || !rt.hidden(cap, 3).is_undefined() { fail rt.type_error("Promise executor already called") }
+            rt.set_hidden(cap, 2, arg)
+            rt.set_hidden(cap, 3, rt.arg(a, 1))
+            UNDEFINED
+        }
+        16 | 17 => {
+            let f = rt.callee(a)
+            let cb = rt.hidden(f, 2)
+            let ctor = rt.hidden(f, 3)
+            let value = rt.call(cb, UNDEFINED, [])?
+            let p = promise_resolve(mut rt, ctor, value)?
+            let done = rt.new_native_with(rt.promise_mod, id + 2, "", 0, [arg])
+            rt.invoke(p, js.sym.THEN, [done])?
+        }
+        18 => rt.hidden(rt.callee(a), 2)
+        19 => { fail Throw { v: rt.hidden(rt.callee(a), 2) } }
+        _ => promise_element(mut rt, a, id == 21)?
+    }
+}
+
+priv fn promise_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = promise_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = result
+    true
+}
+
+priv fn install_promise(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: promise_dispatch })
+    rt.promise_mod = m
+    let p = rt.proto(P_PROMISE)
+    let ctor = rt.new_ctor(m, 0, "Promise", 1, p)
+    rt.set_intrinsic(F_PROMISE, ctor)
+    rt.define_global("Promise", ctor)
+    rt.set_tag(p, "Promise")
+    let then = rt.new_native(m, 3, "then", 2)
+    let resolve = rt.new_native(m, 5, "resolve", 1)
+    rt.set_intrinsic(F_PROMISE_THEN, then)
+    rt.set_intrinsic(F_PROMISE_RESOLVE, resolve)
+    rt.define_flags(p, js.sym.THEN, then, HIDDEN)
+    rt.define_flags(ctor, js.sym.RESOLVE, resolve, HIDDEN)
+    rt.install(p, m, [Def { name: "catch", id: 4, len: 1 }])
+    rt.install(p, m, [Def { name: "finally", id: 14, len: 1 }])
+    rt.install(ctor, m, [
+        Def { name: "reject", id: 6, len: 1 }, Def { name: "all", id: 7, len: 1 }
+        Def { name: "race", id: 8, len: 1 }, Def { name: "any", id: 9, len: 1 }
+        Def { name: "allSettled", id: 10, len: 1 }, Def { name: "withResolvers", id: 11 }
+        Def { name: "allKeyed", id: 22, len: 1 }, Def { name: "allSettledKeyed", id: 23, len: 1 }
+        Def { name: "try", id: 12, len: 1 }, Def { name: "@@species", id: 13, kind: .Getter }
+    ])
+}
+
+priv const STATE_CAPABILITY: u32 = 12
+
+priv fn promise_species(mut rt: Runtime, promise: Value) -> Value fails { Throw } {
+    let c = rt.get(promise, js.sym.CONSTRUCTOR)?
+    if c.is_undefined() { return rt.proto(F_PROMISE) }
+    if !c.is_object() { fail rt.type_error("Invalid Promise constructor") }
+    let species = rt.get(c, js.sym.AT_SPECIES)?
+    if species.is_nullish() { return rt.proto(F_PROMISE) }
+    if !rt.is_constructor(species) { fail rt.type_error("Invalid Promise species") }
+    species
+}
+
+/// Capability slots are promise, resolve and reject. The executor may run user
+/// code; never assume that the returned object is a built-in promise.
+priv fn new_capability(mut rt: Runtime, ctor: Value) -> Value fails { Throw } {
+    if !rt.is_constructor(ctor) { fail rt.type_error("Not a constructor") }
+    let cap = rt.new_state_object(NULL, STATE_CAPABILITY, [UNDEFINED, UNDEFINED, UNDEFINED])
+    let executor = rt.new_native_with(rt.promise_mod, 15, "", 2, [cap])
+    let p = rt.construct(ctor, [executor])?
+    if !rt.is_callable(rt.hidden(cap, 2)) || !rt.is_callable(rt.hidden(cap, 3)) {
+        fail rt.type_error("Promise executor did not provide resolving functions")
+    }
+    rt.set_hidden(cap, 1, p)
+    cap
+}
+
+priv fn promise_resolve(mut rt: Runtime, c: Value, v: Value) -> Value fails { Throw } {
+    if !c.is_object() { fail rt.type_error("Invalid Promise constructor") }
+    if c == rt.proto(F_PROMISE) { return rt.promise_of(v)? }
+    if rt.class_of(v) == CLASS_PROMISE && rt.get(v, js.sym.CONSTRUCTOR)? == c { return v }
+    let cap = new_capability(mut rt, c)?
+    let resolve = rt.hidden(cap, 2)
+    let _ = rt.call(resolve, UNDEFINED, [v])?
+    rt.hidden(cap, 1)
+}
+
+priv fn promise_finally(mut rt: Runtime, this: Value, cb: Value) -> Value fails { Throw } {
+    if !this.is_object() { fail rt.type_error("Invalid finally receiver") }
+    let ctor = promise_species(mut rt, this)?
+    if !rt.is_callable(cb) { return rt.invoke(this, js.sym.THEN, [cb, cb])? }
+    let m = rt.promise_mod
+    let yes = rt.new_native_with(m, 16, "", 1, [cb, ctor])
+    let no = rt.new_native_with(m, 17, "", 1, [cb, ctor])
+    rt.invoke(this, js.sym.THEN, [yes, no])?
+}
+
+priv fn promise_static(mut rt: Runtime, c: Value, id: u32, a: Args) -> Value fails { Throw } {
+    let x = rt.arg(a, 0)
+    if id == 12 {
+        if !c.is_object() { fail rt.type_error("Invalid Promise receiver") }
+        let args: Vec<Value> = []
+        for i in 1u32..a.argc { args.push(rt.arg(a, i)) }
+        let v = rt.call(x, UNDEFINED, args) catch {
+            Throw { v } => {
+                let cap = new_capability(mut rt, c)?
+                let no = rt.hidden(cap, 3)
+                let _ = rt.call(no, UNDEFINED, [v])?
+                return rt.hidden(cap, 1)
+            }
+        }
+        return promise_resolve(mut rt, c, v)?
+    }
+    let cap = new_capability(mut rt, c)?
+    let p = rt.hidden(cap, 1)
+    let yes = rt.hidden(cap, 2)
+    let no = rt.hidden(cap, 3)
+    if id == 11 {
+        let o = rt.new_object()
+        rt.define(o, js.sym.PROMISE, p)
+        rt.define(o, js.sym.RESOLVE, yes)
+        rt.define(o, js.sym.REJECT, no)
+        return o
+    }
+    if id == 6 { let _ = rt.call(no, UNDEFINED, [x])? }
+    else {
+        combine(mut rt, c, id, cap, x) catch {
+            Throw { v } => { let _ = rt.call(no, UNDEFINED, [v])? }
+        }
+    }
+    p
+}
+
+/// Shared list: capability, results in input order, remaining count, combinator.
+/// The iterator owns one count until exhausted, even for synchronous thenables.
+priv fn combine(mut rt: Runtime, ctor: Value, id: u32, cap: Value, src: Value) fails { Throw } {
+    let resolve = rt.get(ctor, js.sym.RESOLVE)?
+    if !rt.is_callable(resolve) { fail rt.type_error("Promise resolve is not callable") }
+    let keyed = id == 22 || id == 23
+    let shared = rt.new_list(4)
+    let values = if keyed { rt.new_object_with(NULL, CLASS_OBJECT, 0) } else { rt.new_array([]) }
+    rt.list_set(shared, 0, cap)
+    rt.list_set(shared, 1, values)
+    rt.list_set(shared, 2, Value.raw(1))
+    let mode = if id == 22 { 7 } else if id == 23 { 10 } else { id }
+    rt.list_set(shared, 3, Value.raw(mode.to_u64()))
+    if keyed {
+        if !src.is_object() { fail rt.type_error("Expected promise dictionary") }
+        for k in rt.own_keys(src.ix())? {
+            let .Some(d) = rt.get_own(src.ix(), k)? else { continue }
+            if d.flags & ENUMERABLE == 0 { continue }
+            let v = rt.get(src, k)?
+            combine_one(mut rt, shared, resolve, ctor, v, k)?
+        }
+    } else {
+        let it = rt.iterate(src)?
+        while rt.step(it)? is .Some(x) {
+            let index = rt.array_len(values.ix())
+            combine_one(mut rt, shared, resolve, ctor, x, Key.index(index)) catch {
+                Throw { v } => { let _ = try rt.close_iter(it); fail Throw { v } }
+            }
+        }
+    }
+    if id != 8 { let _ = element_done(mut rt, shared)? }
+}
+
+priv fn combine_one(mut rt: Runtime, shared: u32, resolve: Value, ctor: Value, x: Value, key: Key) fails { Throw } {
+    let cap = rt.list_get(shared, 0)
+    let id = rt.list_get(shared, 3).ix()
+    let p = rt.call(resolve, ctor, [x])?
+    let ok = rt.hidden(cap, 2)
+    let err = rt.hidden(cap, 3)
+    if id != 8 {
+        // Reserve in enumeration order, independent of resolution order.
+        let values = rt.list_get(shared, 1)
+        rt.define(values, key, UNDEFINED)
+        let gate = rt.new_list(1)
+        rt.list_set(gate, 0, Value.cell(shared))
+        let state = [Value.cell(gate), Value { bits: key.bits }]
+        let m = rt.promise_mod
+        if id != 9 { ok = rt.new_native_with(m, 20, "", 1, state) }
+        if id != 7 { err = rt.new_native_with(m, 21, "", 1, state) }
+        rt.list_set(shared, 2, Value.raw(rt.list_get(shared, 2).bits + 1))
+    }
+    let _ = rt.invoke(p, js.sym.THEN, [ok, err])?
+}
+
+priv fn promise_element(mut rt: Runtime, a: Args, rejected: bool) -> Value fails { Throw } {
+    let f = rt.callee(a)
+    let gate = rt.hidden(f, 2).ix()
+    let record = rt.list_get(gate, 0)
+    if !record.is_cell() { return UNDEFINED }
+    rt.list_set(gate, 0, EMPTY)
+    let shared = record.ix()
+    let key = Key { bits: rt.hidden(f, 3).bits }
+    let values = rt.list_get(shared, 1)
+    let item = rt.arg(a, 0)
+    if rt.list_get(shared, 3).ix() == 10 {
+        let o = rt.new_object()
+        let status = rt.str(if rejected { "rejected" } else { "fulfilled" })
+        rt.define(o, js.sym.STATUS, status)
+        rt.define(o, if rejected { js.sym.REASON } else { js.sym.VALUE }, item)
+        item = o
+    }
+    rt.define(values, key, item)
+    element_done(mut rt, shared)?
+}
+
+priv fn element_done(mut rt: Runtime, shared: u32) -> Value fails { Throw } {
+    let remaining = rt.list_get(shared, 2).bits - 1
+    rt.list_set(shared, 2, Value.raw(remaining))
+    if remaining != 0 { return UNDEFINED }
+    let cap = rt.list_get(shared, 0)
+    let values = rt.list_get(shared, 1)
+    if rt.list_get(shared, 3).ix() == 9 {
+        let e = rt.new_error(P_AGGREGATE_ERROR, "All promises were rejected")
+        rt.define_flags(e, js.sym.ERRORS, values, HIDDEN)
+        let reject = rt.hidden(cap, 3)
+        return rt.call(reject, UNDEFINED, [e])?
+    }
+    let resolve = rt.hidden(cap, 2)
+    rt.call(resolve, UNDEFINED, [values])?
+}
+
+/// Has a then, catch or suspended await been attached? The reactions
+/// themselves may already have run. Inspection never calls JS getters.
+pub fn Runtime.promise_observed(rt: Runtime, promise: Value) -> bool {
+    rt.class_of(promise) != CLASS_PROMISE || rt.hidden(promise, 4) == TRUE
+}

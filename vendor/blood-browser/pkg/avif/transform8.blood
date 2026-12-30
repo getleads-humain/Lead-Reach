@@ -1,0 +1,99 @@
+/// Eight independent 1D DCTs. An 8/10-bit transform's 18-bit row
+/// input times two Q12 coefficients fits i32; use scalar i64 at 12 bits.
+namespace avif
+
+@inline @overflow(wrap)
+priv fn rotate8(mut t:[simd<i32,8>],i:u64,j:u64,angle:u64,swap:bool) {
+    let c = lanes(cos128(angle).to_i32())
+    let s = lanes(cos128(if angle<64 { 64-angle } else { angle-64 }).to_i32())
+    let x = t[i]
+    let y = t[j]
+    let u = (x*c-y*s+lanes(2048))>>lanes(12)
+    let v = (y*c+x*s+lanes(2048))>>lanes(12)
+    t[i] = if swap { v } else { u }
+    t[j] = if swap { u } else { v }
+}
+@inline @overflow(wrap)
+priv fn butterfly8(mut t:[simd<i32,8>],i:u64,j:u64,flip:bool,r:i32) {
+    let a = if flip { j } else { i }
+    let b = if flip { i } else { j }
+    let x = t[a]
+    let y = t[b]
+    t[a] = std.simd.i32x8.clamp(x+y,-r,r-1)
+    t[b] = std.simd.i32x8.clamp(x-y,-r,r-1)
+}
+@overflow(wrap)
+priv fn dct8(mut t:[simd<i32,8>],n:u64,r:i32) {
+    let bits = lg(n)
+    for i in 0..n {
+        let j = rev(i,bits)
+        if j>i { let x = t[j]; t[j] = t[i]; t[i] = x }
+    }
+    rotate8(mut t,0,1,32,true)
+    rotate8(mut t,2,3,48,false)
+    for i in 0u64..2 { butterfly8(mut t,i,3-i,false,r) }
+    // The upper half of each successive radix stage is independent of
+    // the lower half until the last bank of butterflies.
+    let m:u64 = 4
+    while m<n {
+        for i in 0..m/2 { rotate8(mut t,m+i,2*m-1-i,64-32/m-(128/m)*rev(i,lg(m)-1),false) }
+        let k:u64 = 1
+        while k<m/2 {
+            for g in 0..m/(2*k) {
+                let p = m+g*2*k
+                for j in 0..k { butterfly8(mut t,p+j,p+2*k-1-j,(g&1)!=0,r) }
+            }
+            if k==m/4 {
+                for i in 0..k { rotate8(mut t,2*m-k-1-i,m+k+i,32,true) }
+            } else {
+                for i in 0..m/(8*k) {
+                    let a = 64-128*k/m-(512*k/m)*rev(i,lg(m/(8*k)))
+                    for j in 0..2*k {
+                        let p = k+4*k*i+j
+                        rotate8(mut t,2*m-1-p,m+p,a+64*(j/k),true)
+                    }
+                }
+            }
+            k *= 2
+        }
+        for i in 0..m { butterfly8(mut t,i,2*m-1-i,false,r) }
+        m *= 2
+    }
+}
+
+@overflow(wrap)
+priv fn residual8(mut data:[i32],w:u64,h:u64,shift:i32,range:i32) {
+    let t:[simd<i32,8>;64] = [lanes(0);64]
+    let group:[simd<i32,8>;8] = [lanes(0);8]
+    for i in 0..std.num.min(32u64,h)/8 {
+        let row = i*8*w
+        let nz = false
+        for j in 0..w/8 {
+            let start = row+j*8
+            for k in 0u64..8 {
+                let v = load8(data,start+k*w)
+                if (v!=lanes(0)).any() { nz = true }
+                group[k] = if w==2*h || h==2*w { (v*lanes(2896)+lanes(2048))>>lanes(12) } else { v }
+            }
+            let transposed = image.transpose8(group)
+            for k in 0u64..8 { t[j*8+k] = transposed[k] }
+        }
+        if !nz { continue }
+        dct8(mut t,w,range)
+        for j in 0..w/8 {
+            let start = row+j*8
+            for k in 0u64..8 {
+                let v = t[j*8+k]
+                let val = if shift==0 { v } else { (v+lanes(1<<(shift-1)))>>lanes(shift) }
+                group[k] = std.simd.i32x8.clamp(val,-32768,32767)
+            }
+            let output = image.transpose8(group)
+            for k in 0u64..8 { std.simd.i32x8.store_slice(output[k],mut data,start+k*w) }
+        }
+    }
+    for j in 0..w/8 {
+        for i in 0..h { t[i] = load8(data,i*w+8*j) }
+        dct8(mut t,h,32768)
+        for i in 0..h { std.simd.i32x8.store_slice((t[i]+lanes(8))>>lanes(4),mut data,i*w+8*j) }
+    }
+}

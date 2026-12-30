@@ -1,0 +1,16 @@
+namespace js
+
+test "class auto-accessors have branded storage independent of their exposed names" {
+    verify_script("class A{accessor x=1; #x=3; read(){return this.#x}} let a=new A; a.x=2; [a.x,a.read(),Object.keys(a).length,(new A).x].join()", "2,3,0,1")?
+    verify_script("class A{accessor x} let d=Object.getOwnPropertyDescriptor(A.prototype,'x'); try{d.get.call({})}catch(e){[e.name,d.get.name,d.set.length,d.enumerable,d.configurable].join()}", "TypeError,get x,1,false,true")?
+    verify_script("class A{static accessor #x=5; static inc(){return ++this.#x}} A.inc()", "6")?
+    verify_script("class A{accessor x=3; set x(v){this.y=v}} let a=new A; a.x=7; a.x+':'+a.y", "3:7")?
+    verify_script("class A{before=#x in this; accessor #x} new A().before", "true")?
+}
+
+test "auto-accessors initialize storage after the receiver stops accepting properties" {
+    verify_script("class C{static{Object.freeze(this)} static accessor n=1} C.n++; C.n", "2")?
+    verify_script("class A{constructor(){Object.preventExtensions(this)}} class B extends A{accessor n=4} new B().n", "4")?
+    verify_script("class A{constructor(){Object.preventExtensions(this)}} class B extends A{accessor #x=1; next(){return ++this.#x}} new B().next()", "2")?
+    verify_script("class A{constructor(){Object.preventExtensions(this)}} class B extends A{n=4} try{new B()}catch(e){e.name}", "TypeError")?
+}

@@ -1,0 +1,13 @@
+namespace js
+
+// Use the intrinsic DateTimeFormat pipeline. Its Temporal path selects
+// components by brand and formats Plain values without a zone conversion.
+// Unlike DateTimeFormat.format, toLocaleString rejects an incompatible
+// style even if the other style would be usable.
+priv fn tp_locale_string(mut rt: Runtime, k: u32, v: Value, locales: Value, opts: Value) -> Value fails { Throw } {
+    let c = ic_init(mut rt, 1, locales, opts, 0)?
+    if (k == 1 && ic(c, "timeStyle") != "") || (k == 2 && ic(c, "dateStyle") != "") {
+        fail rt.type_error("Incompatible date/time style")
+    }
+    ic_format_date(mut rt, c, v, UNDEFINED, 3)?
+}

@@ -1,0 +1,48 @@
+namespace web
+
+/// The parser edits the tree directly, outside the JS bindings. Capture
+/// only its child-list changes, not earlier script edits in the style log.
+/// The log itself belongs to style and may be cleared by a layout read.
+priv fn parser_edits(mut h: Host, first: u64) {
+    if !h.view.scripts.watch_parser { return }
+    for i in first..h.doc.changes.len() {
+        if h.doc.changes[i] is .Children { .. } {
+            h.view.scripts.parser_edits.push(h.doc.changes[i].clone())
+        }
+    }
+}
+
+/// Before the next script or ready event, run the usual observer microtask
+/// checkpoint in the owning realm. No JS is called inside the parser.
+priv fn parser_checkpoint(mut p: Page) {
+    if p.host.view.scripts.parser_edits.is_empty() { return }
+    if p.host.unsettled { p.host.view.scripts.parser_edits.clear(); return }
+    let _ = dispatch(mut p, .None)
+}
+
+/// Observers may change a script that the parser has just ended, most often its type, so that it never runs. Then
+/// the parser goes on, to the next script that has to be looked at.
+priv fn due_scripts(mut p: Page) -> bool {
+    parser_checkpoint(mut p)
+    let changed = false
+    while p.host.view.scripts.due.is_some() {
+        let node = p.host.view.scripts.due
+        p.host.view.scripts.due = base.NO_NODE
+        parsed_script(mut p.host, node)
+        if p.host.view.scripts.blocking == NO_SLOT { p.host.parse_more() }
+        parser_checkpoint(mut p)
+        changed = true
+    }
+    changed
+}
+
+/// document.write also needs these records synchronously for takeRecords().
+priv fn publish_parser_edits(mut rt: js.Runtime) {
+    if rt.host.view.scripts.parser_edits.is_empty() { return }
+    let changes = std.mem.take(mut rt.host.view.scripts.parser_edits)
+    for c in changes {
+        if c is .Children { target, added, removed, prev, next } {
+            record_children(mut rt, target, added, removed, prev, next)
+        }
+    }
+}

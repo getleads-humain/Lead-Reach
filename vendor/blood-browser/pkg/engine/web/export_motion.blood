@@ -1,0 +1,95 @@
+namespace web
+
+/// A one-shot export has no future live owner. A final keyframe alone is
+/// insufficient when transitionend, animationend or finished removes a
+/// loading cover. Use the same state changes and event delivery as finish()
+/// and a real frame, not injected script. Never advance the document clock.
+pub fn Page.finish_for_export(mut p: Page, until: u64) {
+    if !p.host.o.scripts || p.host.unsettled || p.host.view.sandbox_scripts ||
+        p.host.view.scripts.realm == NO_SLOT || now() >= until { return }
+    p.host.deadline = until
+    // Allow a pair of startup frames and short chains of end handlers.
+    // Repeating timers, endless effects and self-rescheduling RAFs must
+    // not keep the export alive. Never wait for a future timer.
+    let stop = std.num.min(until,deadline_in(250))
+    let loaded = p.host.view.phase is .Complete && p.host.view.pending == 0
+    let version = p.host.doc.version
+    let frames: u32 = 0
+    for _pass in 0..6 {
+        if p.host.unsettled || now() >= stop { break }
+        p.host.ensure_style()
+        if _pass < 2 { export_timers(mut p,stop) }
+        if p.host.unsettled || now() >= stop { break }
+        p.host.ensure_style()
+        let doc = p.host.at
+        let advanced = false
+        for a in 0..p.host.cssom.anims.len().to_u32() {
+            let item: view Anim = p.host.cssom.anims[a]
+            if item.doc != doc || item.effect == NO_SLOT || !item.timeline || item.replaced == 1 || item.scroll.is_some() { continue }
+            let state = play_state(p.host,a)
+            if state is .Idle || !anim_end(p.host,a).is_finite() { continue }
+            // Looking finished is not the same as having delivered the
+            // final frame. A zero-duration CSS effect can start and end
+            // between the last task and this style flush.
+            if state is .Finished {
+                if !item.ended || !(item.pending is .None) ||
+                    (!item.loose && !(item.kind is .Script) && item.phase is .Idle) { advanced = true }
+                continue
+            }
+            // Like document.getAnimations(), include paused finite effects
+            // on this document but not animations of detached nodes.
+            let target = p.host.cssom.effects[item.effect].target
+            if target.is_none() || target.ix >= p.host.doc.nodes.len() || p.host.doc.root_of(target) != p.host.doc.root || !anim_relevant(p.host,a) { continue }
+            if (try anim_finish(mut p.host,a)).is_ok() { advanced = true }
+        }
+        let t = now()
+        let handles: Vec<u32> = []
+        let observed = false
+        if frames < 2 {
+            // after_task already scheduled observer/font work. Do not call
+            // frame questions outside dispatch: font handles live in the JS heap
+            // and its slot tables are parked between tasks.
+            let before = p.host.scheduler.alarms.len()
+            handles = frame_handles(mut p.host,doc,t + FRAME_NS,FRAME_ONLY)
+            observed = before != p.host.scheduler.alarms.len()
+        }
+        if !advanced && !observed { break }
+        if observed { frames += 1 }
+        let epoch = p.host.scheduler.epoch
+        let stamp_ms = (t - std.num.min(t,epoch)).to_f64() / 1000000.0
+        if !dispatch(mut p,.Frame { handles:move handles,stamp_ms }) { break }
+    }
+    // A completion handler can reveal a background, change an image source
+    // or insert text in a new font. The normal late-load pass ran *before*
+    // this edit. Use only the remainder of this export's budget. Do not
+    // turn DOM-ready snapshots into load waits, or wait for unrelated XHR.
+    if loaded && !p.host.unsettled && p.host.doc.version != version && now() < stop {
+        let _ = p.host.start_late_loads()
+        while p.host.view.pending > 0 && !p.host.unsettled && now() < stop {
+            if !pump_one(mut p,stop) { break }
+        }
+    }
+}
+
+/// Work queued by onload can set the class that starts an entrance
+/// transition. Only consume already due, one-shot timers in this document.
+priv fn export_timers(mut p: Page, stop: u64) {
+    let at = now()
+    // Take one finite batch. Slow load handlers may leave many ready
+    // callbacks ahead of the reveal, including callbacks that throw.
+    // The cutoff never moves forward, so rearming cannot extend this batch.
+    for _turn in 0..256 {
+        if p.host.unsettled || now() >= stop { return }
+        let alarms = p.host.scheduler.alarms
+        let index = alarms.len()
+        for i in 0..alarms.len() {
+            let a = alarms[i]
+            if a.doc == p.host.at && a.kind is .Timer && a.interval == 0 && a.at <= at &&
+                (index == alarms.len() || a.at < alarms[index].at) { index = i }
+        }
+        if index == alarms.len() { return }
+        let a = p.host.scheduler.alarms.remove(index) catch { NotFound {} => return }
+        let stamp_ms = (at - std.num.min(at,p.host.scheduler.epoch)).to_f64() / 1000000.0
+        let _ = dispatch(mut p,.Callback { kind:.Timer,handle:a.handle,stamp_ms })
+    }
+}

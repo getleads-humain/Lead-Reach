@@ -1,0 +1,47 @@
+namespace layout
+
+test "a wrapping column with a ratio breaks at the ratio's height" {
+    let p = page()
+    let s = style(.Flex)
+    s.flex_direction = .Column
+    s.flex_wrap = .Wrap
+    s.width = px(100.0)
+    s.aspect_ratio = 1.0
+    let root = add(mut p,0,move s)
+    let _ = add(mut p,root,sized(50.0,100.0))
+    let b = add(mut p,root,sized(50.0,100.0))
+    let t = solve(p)
+    assert rect(t,root).h == 100.0 && rect(t,b).x == 50.0 && rect(t,b).y == 0.0
+}
+
+test "an automatic row under a maximum height still fits an item without a minimum" {
+    let p = page()
+    let g = grid_box(grid_spec([.Size(px(100.0))]))
+    g.grid = .None
+    g.width = px(100.0)
+    g.max_height = .Len(.Px(10.0))
+    let root = add(mut p,0,move g)
+    let s = style(.Block)
+    s.min_height = .Len(.Px(0.0))
+    let item = add(mut p,root,move s)
+    let _ = add(mut p,item,sized(100.0,100.0))
+    let t = solve(p)
+    assert rect(t,item).h == 100.0
+}
+
+test "a table in a column keeps room for its captions beside its own height" {
+    let p = page()
+    let s = style(.Flex)
+    s.flex_direction = .Column
+    s.width = px(100.0)
+    let root = add(mut p,0,move s)
+    let t = style(.Table)
+    t.height = px(80.0)
+    let table = add(mut p,root,move t)
+    let caption = add(mut p,table,style(.TableCaption))
+    let _ = add(mut p,caption,sized(75.0,20.0))
+    let cell = add(mut p,table,style(.TableCell))
+    let _ = add(mut p,cell,sized(10.0,10.0))
+    let r = solve(p)
+    assert rect(r,root).h == 100.0
+}

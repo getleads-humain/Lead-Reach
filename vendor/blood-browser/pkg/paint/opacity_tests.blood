@@ -1,0 +1,18 @@
+namespace paint
+
+test "raster byte opacity culls only invisible filters, preserving vector opacity" {
+    let pg = page(64.0,64.0)
+    let empty = shot(mut pg)
+    let b = add_box(mut pg,1,"div",rect(8.0,8.0,48.0,48.0),base.BLACK)
+    pg.s.pool[b].opacity = 0.0015
+    pg.s.pool[b].filters.push(.Blur(3.0))
+    let invisible = shot(mut pg)
+    assert invisible.px == empty.px
+    let list = display_list(pg.t,pg.d,pg.s,mut pg.db,pg.im,rect(0.0,0.0,64.0,64.0))
+    let saved = false
+    for op in list { if op is .Layer(a,_,_) && a == 0.0015 { saved = true } }
+    assert saved
+    pg.s.pool[b].opacity = 0.0025
+    let faint = shot(mut pg)
+    assert pixel(faint,24,24) != pixel(empty,24,24)
+}

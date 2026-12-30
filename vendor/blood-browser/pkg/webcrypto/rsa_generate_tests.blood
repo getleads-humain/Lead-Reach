@@ -1,0 +1,15 @@
+namespace webcrypto
+
+test "generated RSA key validates, signs and rejects altered input" {
+    let seed: [u8;32] = [23;32]
+    let k = generate_rsa(2048,seed,std.u64.MAX)?
+    assert k.rsa[0].len() == 256 && k.rsa[0][0] >= 128
+    let pubkey = k.public_part()
+    let sig = sign_rsa(k,"SHA-256",true,"plain",seed,seed)?
+    assert verify_rsa(pubkey,"SHA-256",true,"plain",sig,32)
+    assert !verify_rsa(pubkey,"SHA-256",true,"changed",sig,32)
+    let copy = k.clone()
+    assert !validate_before(mut copy,0,{ _ => .None }) && copy.prepared.is_none()
+    assert (try generate_rsa(1024,seed,std.u64.MAX)).is_err()
+    assert (try generate_rsa(2048,seed,0)).is_err()
+}

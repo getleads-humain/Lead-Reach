@@ -1,0 +1,242 @@
+namespace avif
+
+// avifenc -l --crop 2,2,12,6 --irot 1 --imir 1 on a translucent 16x12 swatch.
+priv fn sample() -> Vec<u8> {
+    [
+        0,0,0,32,102,116,121,112,97,118,105,102,0,0,0,0,97,118,105,102,109,105,102,49,
+        109,105,97,102,77,65,49,65,0,0,1,202,109,101,116,97,0,0,0,0,0,0,0,40,
+        104,100,108,114,0,0,0,0,0,0,0,0,112,105,99,116,0,0,0,0,0,0,0,0,
+        0,0,0,0,108,105,98,97,118,105,102,0,0,0,0,14,112,105,116,109,0,0,0,0,
+        0,1,0,0,0,44,105,108,111,99,0,0,0,0,68,0,0,2,0,1,0,0,0,1,
+        0,0,2,0,0,0,0,30,0,2,0,0,0,1,0,0,1,242,0,0,0,14,0,0,
+        0,66,105,105,110,102,0,0,0,0,0,2,0,0,0,26,105,110,102,101,2,0,0,0,
+        0,1,0,0,97,118,48,49,67,111,108,111,114,0,0,0,0,26,105,110,102,101,2,0,
+        0,0,0,2,0,0,97,118,48,49,65,108,112,104,97,0,0,0,0,26,105,114,101,102,
+        0,0,0,0,0,0,0,14,97,117,120,108,0,2,0,1,0,1,0,0,1,0,105,112,
+        114,112,0,0,0,215,105,112,99,111,0,0,0,20,105,115,112,101,0,0,0,0,0,0,
+        0,16,0,0,0,12,0,0,0,16,112,105,120,105,0,0,0,0,3,8,8,8,0,0,
+        0,12,97,118,49,67,129,32,0,0,0,0,0,19,99,111,108,114,110,99,108,120,0,1,
+        0,2,0,0,128,0,0,0,40,99,108,97,112,0,0,0,12,0,0,0,1,0,0,0,
+        6,0,0,0,1,0,0,0,0,0,0,0,1,255,255,255,255,0,0,0,1,0,0,0,
+        9,105,114,111,116,1,0,0,0,9,105,109,105,114,1,0,0,0,14,112,105,120,105,0,
+        0,0,0,1,8,0,0,0,12,97,118,49,67,129,0,28,0,0,0,0,56,97,117,120,
+        67,0,0,0,0,117,114,110,58,109,112,101,103,58,109,112,101,103,66,58,99,105,99,112,
+        58,115,121,115,116,101,109,115,58,97,117,120,105,108,105,97,114,121,58,97,108,112,104,97,
+        0,0,0,0,33,105,112,109,97,0,0,0,0,0,0,0,2,0,1,7,1,2,131,4,
+        133,134,135,0,2,4,1,8,137,10,0,0,0,52,109,100,97,116,18,0,10,5,24,12,
+        254,216,84,50,3,16,0,19,18,0,10,8,56,12,254,216,64,64,128,36,50,16,16,0,
+        0,0,20,185,184,192,227,23,115,39,177,126,150,192,
+    ]
+}
+
+test "primary item, alpha link, negative clean aperture offset, rotation and mirror" {
+    let b = sample()
+    let o = probe(b)
+    assert o.is_some()
+    if o is .Some(h) {
+        assert h.w == 6 && h.h == 12 && h.x == 2 && h.y == 2
+        assert h.angle == 1 && h.mirror == 1 && h.alpha
+        assert h.color.nclx && h.color.matrix == 0 && h.color.full
+    }
+    for end in 0..b.len() { assert probe(b[0..end]).is_none() }
+}
+
+test "sizes, iloc extents and property indexes are bounded" {
+    let count:u64 = 0
+    for i in 0..sample().len() {
+        let b = sample()
+        b[i] = 255
+        if probe(b) is .Some(h) {
+            count += 1
+            assert dimensions(h.w.to_u64(),h.h.to_u64())
+        }
+    }
+    assert count>0 && count<sample().len()
+}
+
+test "still OBU and single lossless alpha tile" {
+    let b = sample()
+    let f = parse(b) catch { Bad.Invalid => { assert false; return } }
+    let budget:u64 = 1024
+    let g = grid(f,b,1,16,12) catch { Bad.Invalid => { assert false; return } }
+    let data = payload(b,f.items[g.items[0]],mut budget) catch { Bad.Invalid => { assert false; return } }
+    let pic = obu(move data) catch { Bad.Invalid => { assert false; return } }
+    assert pic.seq.planes==1 && pic.frame.loss[0] && pic.seq.depth==8
+    assert pic.parts.len()==1 && pic.frame.w==16 && pic.frame.h==12
+    let span = pic.parts[0]
+    let d = entropy(pic.bytes.view_of()[span.pos..span.end],pic.frame) catch { Bad.Invalid => { assert false; return } }
+    assert d.range==32768
+}
+
+test "integer inverse DC across sizes" {
+    let data:[i32;4096] = [0;4096]
+    for j in 0u64..5 {
+        let n = 4u64<<j
+        for i in 0..n*n { data[i] = 0 }
+        data[0] = 2048
+        residual(mut data,n,n,j,0,false,10)
+        for i in 1..n*n { assert data[i] == data[0] }
+        assert data[0] == 64>>TRANSFORM_ROW_SHIFT[j]
+    }
+}
+
+test "lossless DC reconstruction" {
+    let b = sample()
+    let f = parse(b) catch { Bad.Invalid => { assert false; return } }
+    let budget:u64 = 1024
+    let planes = layer(f,b,0,16,12,mut budget,false) catch { Bad.Invalid => { assert false; return } }
+    assert planes.px.len()==3
+    assert planes.px[0][0]==0 && planes.px[1][0]==128 && planes.px[2][0]==255
+}
+
+test "32-wide square scan is a permutation, including the capped 32x64 case" {
+    let seen:[bool;1024] = [false;1024]
+    for i in 0u64..1024 {
+        let k = scan_pos(0,32,32,3,i)
+        assert k<1024 && !seen[k]
+        assert k==scan_pos(0,32,32,11,i)
+        seen[k] = true
+    }
+}
+
+test "upsampling does not overwrite the source of the first four tap filter" {
+    let edge:[i32;260] = [0;260]
+    edge[1] = 10
+    edge[2] = 50
+    edge[3] = 100
+    assert filter_edge(mut edge,8,0,4,23,false,255)==1
+    assert edge[1]==27 && edge[2]==50 && edge[4]==100
+}
+
+test "wide deblocking preserves DC, filters across a small step" {
+    let row:[i32;16] = [64;16]
+    for i in 8u64..16 { row[i] = 68 }
+    edge_filter(mut row,8,1,16,8,20,1,1)
+    assert row[7]==66 && row[8]==66 && row[0]==64 && row[15]==68
+}
+
+test "identity GBR to RGBA, crop and alpha" {
+    let img = decode(sample())
+    assert img.is_some()
+    if img is .Some(rgb) {
+        assert rgb.w==6 && rgb.h==12 && rgb.pixels.len()==288
+        for i in 0u64..72 {
+            let k = i*4
+            assert rgb.pixels[k]==255 && rgb.pixels[k+1]==0 && rgb.pixels[k+2]==128 && rgb.pixels[k+3]==128
+        }
+    }
+}
+
+test "truncated and mutated item metadata and AV1 payloads never yield a short image" {
+    let original = sample()
+    let count:u64 = 0
+    let seed:u64 = 971
+    for i in 0u64..2500 {
+        let b = original.clone()
+        seed = (seed*1664525+1013904223)&4294967295
+        let index = if i<500 { seed%b.len() } else { b.len()-44+seed%44 }
+        b[index] ^= (seed>>9).to_u8()
+        if decode(b) is .Some(img) {
+            count += 1
+            assert img.w.to_u64()*img.h.to_u64()*4==img.pixels.len()
+        }
+    }
+    assert count>0 && count<2500
+}
+
+test "limited range alpha expands to full range at the source depth" {
+    assert expand_alpha(16,8)==0 && expand_alpha(235,8)==255
+    assert expand_alpha(20,8)==5
+    assert expand_alpha(940,10)==1023 && expand_alpha(64,10)==0
+    assert expand_alpha(3760,12)==4095 && expand_alpha(4095,12)==4095
+}
+
+test "ambiguous auxiliary link does not silently add transparency" {
+    let data = sample()
+    let b:Vec<u8> = []
+    for i in 0..data.len() {
+        b.push(data[i])
+        if i==233 { b.push(0); b.push(3) }
+    }
+    // Grow meta, iref and auxl, update reference_count and mdat offsets.
+    b[35] += 2
+    b[211] += 2
+    b[223] += 2
+    b[231] = 2
+    b[123] += 2
+    b[137] += 2
+    let info = probe(b)
+    assert info.is_some()
+    if info is .Some(h) { assert !h.alpha }
+}
+
+test "PQ maps the SDR reference white and content peak through the gain curve" {
+    let prof = Profile {}
+    shoulder(mut prof,1000)
+    let low = tone(prof,0.5,0.5,0.5)
+    assert low>0.4999 && low<0.5001
+    let peak:f64 = 1000.0/203.0
+    let high = tone(prof,peak,peak,peak)
+    assert high>0.2029 && high<0.2031
+}
+
+test "required transformations cannot be silently optional" {
+    let b = sample()
+    b[480] = 5
+    assert probe(b).is_none()
+}
+
+
+test "full AV1 decoder model consumes both clocks before keyframe data" {
+    // aomenc --timing-info=model --lag-in-frames=0 on a solid red frame.
+    let packet:Vec<u8> = [
+        18,0,10,29,4,0,0,0,4,0,0,0,101,120,0,0,0,10,83,0,
+        0,3,95,145,95,144,185,159,249,181,243,0,128,50,24,16,0,0,128,4,
+        156,0,0,16,0,0,0,0,87,182,211,102,51,227,222,1,187,78,238,
+    ]
+    let raw = keyframe(move packet)
+    assert raw.is_some()
+    if raw is .Some(px) {
+        assert px.len()==384
+        for i in 0u64..384 {
+            let expected:u8 = if i<256 { 81 } else if i<320 { 90 } else { 240 }
+            assert px[i]==expected
+        }
+    }
+}
+
+test "limited BT.2020 uses byte chroma and a saturated blue coefficient" {
+    let img = Planar { w:1,h:1,depth:8,sx:0,sy:0,color:Colour { matrix:9 },px:[[113],[148],[111]] }
+    let pic = rgba(Info { w:1,h:1 },img,[])
+    assert pic.pixels.view_of().eq(b"\x55\x78\x99\xff")
+}
+
+test "10-bit full-range monochrome preserves the high byte" {
+    let img = Planar { w:1,h:1,depth:10,sx:1,sy:1,color:Colour { full:true },px:[[591]] }
+    let pic = rgba(Info { w:1,h:1 },img,[])
+    assert pic.pixels[0]==147 && pic.pixels[2]==147
+}
+
+test "web clean aperture ignores offset crop but keeps rotation" {
+    let b = sample()
+    let info = probe_web(b)
+    assert info.is_some()
+    if info is .Some(h) { assert h.w==12 && h.h==16 }
+    let raw = decode_web(b)
+    assert raw.is_some()
+    if raw is .Some(pic) { assert pic.w==12 && pic.h==16 && pic.pixels.len()==768 }
+}
+
+test "BT.2020 SDR preserves neutral bytes on sRGB displays" {
+    let img = Planar { w:1,h:1,depth:8,sx:0,sy:0,
+        color:Colour { prim:9,transfer:14,matrix:9,full:true },px:[[128],[128],[128]] }
+    let pic = rgba(Info { w:1,h:1 },img,[])
+    assert pic.pixels.view_of().eq(b"\x80\x80\x80\xff")
+}
+
+test "web chromaticity-derived YUV uses Display P3 weights without a second conversion" {
+    let img = Planar { w:1,h:1,depth:10,sx:0,sy:0,
+        color:Colour { prim:12,transfer:16,matrix:12,full:true },px:[[389],[548],[485]] }
+    let pic = rgba(Info { w:1,h:1,web:true },img,[])
+    assert pic.pixels[0]==87 && pic.pixels[1]==99 && pic.pixels[2]==113
+}

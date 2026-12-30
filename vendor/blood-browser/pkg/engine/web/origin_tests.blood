@@ -1,0 +1,34 @@
+namespace web
+
+test "one or two words place a transform's origin on their own axes, as in Chrome" {
+    let p = input_page("<div id=a style='position:absolute;width:200px;height:100px;perspective:9px'></div>")?
+    defer p.close()
+    let read = """
+        ['top','bottom','left','right','center','top center','center top','top left','right bottom','left 10px','10px','10px center','center 10px','top center 0','bottom left 5px','0 0','calc(1px + 2%) top','10px 20px 30px','top 10px','10px top 1%','top top','left left','']
+        .map(o=>{a.style[P]='1px 1px';a.style[P]=o;return a.style[P]+'/'+getComputedStyle(a)[P]}).join('|')
+        """
+    assert p.evaluate("let P='transformOrigin';$read")? == "\"center top/100px 0px|center bottom/100px 100px|left center/0px 50px|right center/200px 50px|center center/100px 50px|center top/100px 0px|center top/100px 0px|left top/0px 0px|right bottom/200px 100px|left 10px/0px 10px|10px center/10px 50px|10px center/10px 50px|center 10px/100px 10px|center top 0px/100px 0px|left bottom 5px/0px 100px 5px|0px 0px/0px 0px|calc(2% + 1px) top/5px 0px|10px 20px 30px/10px 20px 30px|1px 1px/1px 1px|1px 1px/1px 1px|1px 1px/1px 1px|1px 1px/1px 1px|/100px 50px\""
+    assert p.evaluate("P='perspectiveOrigin';['left','top right','20px'].map(o=>{a.style[P]=o;return getComputedStyle(a)[P]}).join('|')")? == "\"0px 50px|200px 0px|20px 50px\""
+}
+
+test "a picture set with a type that isn't text, or two densities, is no picture" {
+    let p = input_page("<div id=a></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        ['image-set(url(/a.webp) type(','image-set(url(/a.webp) type())','image-set(url(/a.webp) type(image/webp))','image-set(url(a) 2x 1x)','image-set(url(a) type("image/webp") 2x)','image-set("a" 2x']
+        .map(v=>{a.style.backgroundImage='none';a.style.backgroundImage=v;return +(a.style.backgroundImage!=='none')}).join('')
+        """)? == "\"000011\""
+}
+
+test "ex and cap in a line height, a spacing or an indent are those of the element's own font" {
+    let p = input_page("""
+        <style>.a,.b{font:18px "Liberation Sans",sans-serif;position:absolute}.a{line-height:calc(10px + 2ex);letter-spacing:.1ex;text-indent:1cap}.b{width:1ex;height:1cap}.v{--lh:calc(10px + 2ex);line-height:var(--lh)}</style>
+        <div class=a id=a>x</div><div class=b id=b></div><div class="b v" id=c>x<p id=d>y</p></div>
+        """)?
+    defer p.close()
+    // Whatever font this machine has: the same as in a box.
+    assert p.evaluate("""
+        var S=e=>getComputedStyle(e),n=x=>parseFloat(x),ex=n(S(b).width),cap=n(S(b).height),near=(x,y)=>Math.abs(n(x)-y)<.02;
+        [near(S(a).lineHeight,10+2*ex),near(S(a).letterSpacing,.1*ex),near(S(a).textIndent,cap),near(S(c).lineHeight,10+2*ex),S(d).lineHeight===S(c).lineHeight].join()
+        """)? == "\"true,true,true,true,true\""
+}

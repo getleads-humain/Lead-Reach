@@ -1,0 +1,97 @@
+/// The elements that ARIA attributes name: `element.ariaLabelledByElements` and the like. A script can give
+/// elements that have no `id`; those are kept beside the attribute until that changes.
+namespace web
+
+priv fn ref_attr(mut h: Host, name: str) -> base.Atom { h.doc.atoms.intern(name) }
+priv fn ref_key(n: base.NodeId, a: base.Atom) -> u64 { (n.ix.to_u64() << 32) | a.ix.to_u64() }
+/// An element can be named from its own tree and from the shadow trees below it.
+priv fn ref_seen(d: dom.Document, n: base.NodeId, from: base.NodeId) -> bool { host_including_ancestor(d, d.root_of(n), from) }
+/// The attribute changed: what a script gave before is over.
+priv fn refs_changed(mut h: Host, n: base.NodeId, a: base.Atom) {
+    if !h.html_api.refs.is_empty() { let _ = h.html_api.refs.remove(ref_key(n, a)) }
+}
+
+priv fn refs_get(mut rt: js.Runtime, n: base.NodeId, name: str) -> Option<Vec<base.NodeId>> {
+    let a = ref_attr(mut rt.host, name)
+    let out: Vec<base.NodeId> = []
+    if rt.host.html_api.refs.get_cloned(ref_key(n, a)) is .Some(list) {
+        for x in list { if ref_seen(rt.host.doc, x, n) { out.push(x) } }
+        return .Some(move out)
+    }
+    if !rt.host.doc.has_attr(n, a) { return .None }
+    for id in split_tokens(attr_or_empty(rt.host.doc, n, a)) {
+        let x = html_by_id(rt.host.doc, n, id)
+        if x.is_some() { out.push(x) }
+    }
+    .Some(move out)
+}
+/// The same array as last time while it would say the same.
+priv fn refs_array(mut rt: js.Runtime, n: base.NodeId, name: str) -> js.Value {
+    let .Some(now) = refs_get(mut rt, n, name) else { return js.NULL }
+    kept_array(mut rt, ref_key(n, ref_attr(mut rt.host, name)), move now)
+}
+/// Arrays of internals are kept apart from those of the element.
+priv fn inner_array(mut rt: js.Runtime, h: Handle, name: str) -> js.Value {
+    let .Some(now) = inner_get(rt, h, name) else { return js.NULL }
+    kept_array(mut rt, ref_key(base.NodeId { ix: internals_on(rt, h) }, ref_attr(mut rt.host, "internals $name")), move now)
+}
+priv fn kept_array(mut rt: js.Runtime, key: u64, move now: Vec<base.NodeId>) -> js.Value {
+    if rt.host.html_api.ref_arrays.get_view(key) is .Some(old) && old.0 == now { return rt.rooted(old.1) }
+    let items: Vec<js.Value> = []
+    for e in now { let v = wrap_node(mut rt, e); items.push(v) }
+    let a = web.bind.array(mut rt, move items, true)
+    let root = rt.root(a)
+    if rt.host.html_api.ref_arrays.remove(key) is .Some(old) { rt.unroot(old.1) }
+    rt.host.html_api.ref_arrays.insert(key, (move now, root))
+    a
+}
+priv fn refs_set(mut rt: js.Runtime, n: base.NodeId, name: str, list: Option<Vec<base.NodeId>>) {
+    let a = ref_attr(mut rt.host, name)
+    if list is .Some(items) {
+        change_attribute(mut rt, n, a, .Some(""))
+        rt.host.html_api.refs.insert(ref_key(n, a), items.clone())
+    } else { change_attribute(mut rt, n, a, .None) }
+}
+priv fn inner_get(rt: js.Runtime, h: Handle, name: str) -> Option<Vec<base.NodeId>> {
+    if rt.host.html_api.inner_aria.get_view(internals_on(rt, h)) is .Some(all) { all.refs.get_cloned(name) } else { .None }
+}
+priv fn inner_set(mut rt: js.Runtime, h: Handle, name: str, list: Option<Vec<base.NodeId>>) {
+    let on = internals_on(rt, h)
+    let all = rt.host.html_api.inner_aria.remove(on) ?? InnerAria {}
+    if list is .Some(items) { all.refs.insert(base.own(name), items.clone()) } else { let _ = all.refs.remove(name) }
+    rt.host.html_api.inner_aria.insert(on, move all)
+}
+priv fn first_ref(list: Option<Vec<base.NodeId>>) -> base.NodeId { if list is .Some(l) && !l.is_empty() { l[0] } else { base.NO_NODE } }
+
+pub fn Element_aria_active_descendant_element(mut rt: js.Runtime, this: base.NodeId) -> base.NodeId { first_ref(refs_get(mut rt, this, "aria-activedescendant")) }
+pub fn Element_set_aria_active_descendant_element(mut rt: js.Runtime, this: base.NodeId, v: base.NodeId) { refs_set(mut rt, this, "aria-activedescendant", if v.is_some() { .Some([v]) } else { .None }) }
+pub fn ElementInternals_aria_active_descendant_element(rt: js.Runtime, this: Handle) -> base.NodeId { first_ref(inner_get(rt, this, "aria-activedescendant")) }
+pub fn ElementInternals_set_aria_active_descendant_element(mut rt: js.Runtime, this: Handle, v: base.NodeId) { inner_set(mut rt, this, "aria-activedescendant", if v.is_some() { .Some([v]) } else { .None }) }
+pub fn Element_aria_controls_elements(mut rt: js.Runtime, this: base.NodeId) -> js.Value { refs_array(mut rt, this, "aria-controls") }
+pub fn Element_set_aria_controls_elements(mut rt: js.Runtime, this: base.NodeId, v: Option<Vec<base.NodeId>>) { refs_set(mut rt, this, "aria-controls", v) }
+pub fn ElementInternals_aria_controls_elements(mut rt: js.Runtime, this: Handle) -> js.Value { inner_array(mut rt, this, "aria-controls") }
+pub fn ElementInternals_set_aria_controls_elements(mut rt: js.Runtime, this: Handle, v: Option<Vec<base.NodeId>>) { inner_set(mut rt, this, "aria-controls", v) }
+pub fn Element_aria_described_by_elements(mut rt: js.Runtime, this: base.NodeId) -> js.Value { refs_array(mut rt, this, "aria-describedby") }
+pub fn Element_set_aria_described_by_elements(mut rt: js.Runtime, this: base.NodeId, v: Option<Vec<base.NodeId>>) { refs_set(mut rt, this, "aria-describedby", v) }
+pub fn ElementInternals_aria_described_by_elements(mut rt: js.Runtime, this: Handle) -> js.Value { inner_array(mut rt, this, "aria-describedby") }
+pub fn ElementInternals_set_aria_described_by_elements(mut rt: js.Runtime, this: Handle, v: Option<Vec<base.NodeId>>) { inner_set(mut rt, this, "aria-describedby", v) }
+pub fn Element_aria_details_elements(mut rt: js.Runtime, this: base.NodeId) -> js.Value { refs_array(mut rt, this, "aria-details") }
+pub fn Element_set_aria_details_elements(mut rt: js.Runtime, this: base.NodeId, v: Option<Vec<base.NodeId>>) { refs_set(mut rt, this, "aria-details", v) }
+pub fn ElementInternals_aria_details_elements(mut rt: js.Runtime, this: Handle) -> js.Value { inner_array(mut rt, this, "aria-details") }
+pub fn ElementInternals_set_aria_details_elements(mut rt: js.Runtime, this: Handle, v: Option<Vec<base.NodeId>>) { inner_set(mut rt, this, "aria-details", v) }
+pub fn Element_aria_error_message_elements(mut rt: js.Runtime, this: base.NodeId) -> js.Value { refs_array(mut rt, this, "aria-errormessage") }
+pub fn Element_set_aria_error_message_elements(mut rt: js.Runtime, this: base.NodeId, v: Option<Vec<base.NodeId>>) { refs_set(mut rt, this, "aria-errormessage", v) }
+pub fn ElementInternals_aria_error_message_elements(mut rt: js.Runtime, this: Handle) -> js.Value { inner_array(mut rt, this, "aria-errormessage") }
+pub fn ElementInternals_set_aria_error_message_elements(mut rt: js.Runtime, this: Handle, v: Option<Vec<base.NodeId>>) { inner_set(mut rt, this, "aria-errormessage", v) }
+pub fn Element_aria_flow_to_elements(mut rt: js.Runtime, this: base.NodeId) -> js.Value { refs_array(mut rt, this, "aria-flowto") }
+pub fn Element_set_aria_flow_to_elements(mut rt: js.Runtime, this: base.NodeId, v: Option<Vec<base.NodeId>>) { refs_set(mut rt, this, "aria-flowto", v) }
+pub fn ElementInternals_aria_flow_to_elements(mut rt: js.Runtime, this: Handle) -> js.Value { inner_array(mut rt, this, "aria-flowto") }
+pub fn ElementInternals_set_aria_flow_to_elements(mut rt: js.Runtime, this: Handle, v: Option<Vec<base.NodeId>>) { inner_set(mut rt, this, "aria-flowto", v) }
+pub fn Element_aria_labelled_by_elements(mut rt: js.Runtime, this: base.NodeId) -> js.Value { refs_array(mut rt, this, "aria-labelledby") }
+pub fn Element_set_aria_labelled_by_elements(mut rt: js.Runtime, this: base.NodeId, v: Option<Vec<base.NodeId>>) { refs_set(mut rt, this, "aria-labelledby", v) }
+pub fn ElementInternals_aria_labelled_by_elements(mut rt: js.Runtime, this: Handle) -> js.Value { inner_array(mut rt, this, "aria-labelledby") }
+pub fn ElementInternals_set_aria_labelled_by_elements(mut rt: js.Runtime, this: Handle, v: Option<Vec<base.NodeId>>) { inner_set(mut rt, this, "aria-labelledby", v) }
+pub fn Element_aria_owns_elements(mut rt: js.Runtime, this: base.NodeId) -> js.Value { refs_array(mut rt, this, "aria-owns") }
+pub fn Element_set_aria_owns_elements(mut rt: js.Runtime, this: base.NodeId, v: Option<Vec<base.NodeId>>) { refs_set(mut rt, this, "aria-owns", v) }
+pub fn ElementInternals_aria_owns_elements(mut rt: js.Runtime, this: Handle) -> js.Value { inner_array(mut rt, this, "aria-owns") }
+pub fn ElementInternals_set_aria_owns_elements(mut rt: js.Runtime, this: Handle, v: Option<Vec<base.NodeId>>) { inner_set(mut rt, this, "aria-owns", v) }

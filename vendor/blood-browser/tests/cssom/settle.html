@@ -1,0 +1,7 @@
+<!doctype html><div id="box">pending</div>
+<script>
+var calls=0;
+new ResizeObserver(() => ++calls).observe(box);
+new IntersectionObserver(() => {++calls;box.textContent="ready"}).observe(box);
+box.animate({opacity:[0,1]}, {duration:1000,iterations:Infinity});
+</script>

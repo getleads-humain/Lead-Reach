@@ -1,0 +1,98 @@
+/// PDF 1.7 with a classic xref. Object numbers can be reserved before a
+/// stream is written (page tree, links, fonts whose glyph set isn't final).
+namespace print
+
+priv struct Writer {
+    data: std.bytes.Bytes
+    offsets: Vec<u64> = [0]
+}
+
+priv fn writer() -> Writer {
+    let b = std.bytes.Bytes.new()
+    b.push_str("%PDF-1.7\n%âãÏÓ\n")
+    Writer { data: move b }
+}
+priv fn reserve(mut w: Writer) -> u64 {
+    let n = w.offsets.len()
+    w.offsets.push(0)
+    n
+}
+priv fn begin_obj(mut w: Writer, id: u64) {
+    w.offsets[id] = w.data.len()
+    w.data.push_str("$id 0 obj\n")
+}
+priv fn define(mut w: Writer, id: u64, body: str) {
+    begin_obj(mut w,id)
+    w.data.push_str(body)
+    w.data.push_str("\nendobj\n")
+}
+priv fn obj(mut w: Writer, body: str) -> u64 {
+    let id = reserve(mut w)
+    define(mut w,id,body)
+    id
+}
+priv fn raw_stream(mut w: Writer, dict: str, data: [u8]) -> u64 {
+    let id = reserve(mut w)
+    begin_obj(mut w,id)
+    w.data.push_str("<< $dict /Length ${data.len()} >>\nstream\n")
+    w.data.push_bytes(data)
+    w.data.push_str("\nendstream\nendobj\n")
+    id
+}
+priv fn stream(mut w: Writer, dict: str, data: [u8]) -> u64 {
+    let compressed = std.compress.deflate.deflate_zlib_level(data, 3)
+    raw_stream(mut w,"$dict /Filter /FlateDecode",compressed)
+}
+priv fn finish(move w: Writer, root: u64, title: str) -> Vec<u8> {
+    let info = obj(mut w,"<< /Title <FEFF${unicode_hex(title)}> /Producer (blood-browser) >>")
+    let at = w.data.len()
+    let n = w.offsets.len()
+    w.data.push_str("xref\n0 $n\n0000000000 65535 f \n")
+    for i in 1..n {
+        let v = std.text.show(w.offsets[i])
+        if w.offsets[i] == 0 || v.len() > 10 { return [] }
+        for _ in v.len()..10 { w.data.push_byte('0') }
+        w.data.push_str(v)
+        w.data.push_str(" 00000 n \n")
+    }
+    w.data.push_str("trailer\n<< /Size $n /Root $root 0 R /Info $info 0 R >>\nstartxref\n$at\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move w.data)
+}
+
+/// PDF has neither exponent notation nor non-finite numbers.
+priv fn num(x: f32) -> str {
+    if !(x >= -100_000_000.0 && x <= 100_000_000.0) { return "0" }
+    let i = (std.f64.abs(x.to_f64()) * 10000.0 + 0.5).to_u64()
+    let s = if x < 0.0 && i != 0 { "-" } else { "" }
+    std.text.push_u64(mut s,i / 10000)
+    if i % 10000 != 0 {
+        let digits = std.text.show(10000 + i % 10000)
+        let end: u64 = 5
+        while end > 1 && digits.byte(end-1) == '0' { end -= 1 }
+        s.push(".")
+        s.push(digits[1..end])
+    }
+    s
+}
+priv const HEX: str = "0123456789ABCDEF"
+priv fn hex_byte(mut b: std.bytes.Bytes, v: u8) {
+    b.push_byte(HEX.byte((v >> 4).to_u64()))
+    b.push_byte(HEX.byte((v & 15).to_u64()))
+}
+priv fn hex_word(v: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    hex_byte(mut b, (v >> 8).to_u8())
+    hex_byte(mut b, v.to_u8())
+    b.into_str_lossy()
+}
+priv fn unicode_hex(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c < 65536 { out.push(hex_word(c)) }
+        else {
+            out.push(hex_word(0xD800 + ((c - 65536) >> 10)))
+            out.push(hex_word(0xDC00 + (c & 1023)))
+        }
+    }
+    out
+}

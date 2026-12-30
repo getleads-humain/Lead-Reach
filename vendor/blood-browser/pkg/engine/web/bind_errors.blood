@@ -1,0 +1,101 @@
+/// Errors of the platform's functions say which function it was, as Chrome's do: "Failed to execute
+/// 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'." Pages and their error reports match
+/// on that. Nothing is noted while calls go well: the name is looked up once an error is on its way out.
+namespace web
+
+/// `v` leaves the native called with `a`. Named only if made by it, not by a script it called.
+@inline(never)
+pub fn name_error(mut rt: js.Runtime, a: js.Args, v: js.Value) {
+    if v != rt.made || !v.is_object() || rt.made_at != rt.frames.len() || a.base < 2 { return }
+    rt.made = js.UNDEFINED
+    let message = error_message(mut rt, v)
+    let refused = rt.host.bindings.refused
+    rt.host.bindings.refused = js.UNDEFINED
+    // Several of the engine's own messages have no name in Chrome either.
+    if message.starts_with("Failed to execute ") || message.starts_with("Failed to construct ") || message.starts_with("Failed to set ") || message.starts_with("Failed to fetch") || message.starts_with("Failed to load") || message.starts_with("Cannot convert ") || message.starts_with("Illegal ") { return }
+    if message.starts_with("The provided value is not of type ") {
+        let i = argument_at(rt, a, refused)
+        if i == 0 && refused == rt.this(a) && !rt.is_callable(refused) { set_message(mut rt, v, "Illegal invocation"); return }
+        let better = if i != 0 && !setter_called(mut rt, a) { "parameter $i${message[18..]}" } else { "Failed to convert value to ${message[34..]}" }
+        message = better
+    }
+    let label = call_label(mut rt, a)
+    if label != "" { set_message(mut rt, v, "$label: $message") }
+}
+
+/// A function that answers promises never throws. Only its arguments are its own fault: what went wrong
+/// later has no name in front.
+@inline(never)
+pub fn rejected_call(mut rt: js.Runtime, a: js.Args, v: js.Value) -> js.Value {
+    // `frame.fetch.call(window, url)`: a receiver of another frame is asked there.
+    if far_receiver(rt, a) is .Some(to) {
+        return there(mut rt, a, to.0, to.1) catch { js.Throw { v: other } => return rejection(mut rt, other) }
+    }
+    if rt.class_of(v) == js.CLASS_ERROR { name_error(mut rt, a, v) }
+    rejection(mut rt, v)
+}
+
+priv fn rejection(mut rt: js.Runtime, v: js.Value) -> js.Value {
+    let p = rt.new_promise()
+    rt.reject(p, v)
+    p
+}
+
+pub fn error_message(mut rt: js.Runtime, v: js.Value) -> str {
+    let r = unwrap(rt, v)
+    if r.cls >= CLS_DOM_EXCEPTION && r.cls <= CLS_DOM_EXCEPTION_END { return rt.host.slots.dom_exception.at[r.ix].message.clone() }
+    if rt.class_of(v) != js.CLASS_ERROR { return "" }
+    let .Ok(.Some(d)) = try rt.get_own(v.ix(), js.sym.MESSAGE) else { return "" }
+    if d.value.is_string() { rt.to_utf8(d.value) } else { "" }
+}
+
+priv fn set_message(mut rt: js.Runtime, v: js.Value, text: str) {
+    let r = unwrap(rt, v)
+    if r.cls >= CLS_DOM_EXCEPTION && r.cls <= CLS_DOM_EXCEPTION_END { rt.host.slots.dom_exception.at[r.ix].message = base.own(text) }
+    else {
+        let s = rt.str(text)
+        rt.define_flags(v, js.sym.MESSAGE, s, js.HIDDEN)
+    }
+    // Its first line has the message.
+    rt.capture_stack(v)
+}
+
+/// Which argument `v` was, from 1; 0 for none.
+priv fn argument_at(rt: js.Runtime, a: js.Args, v: js.Value) -> u32 {
+    for i in 0u32..a.argc { if rt.arg(a, i) == v { return i + 1 } }
+    0
+}
+priv fn setter_called(mut rt: js.Runtime, a: js.Args) -> bool {
+    let f = rt.callee(a)
+    rt.class_of(f) == js.CLASS_NATIVE && rt.to_utf8(rt.hidden(f, 1)).starts_with("set ")
+}
+
+/// "Failed to execute 'x' on 'Y'", or nothing for a function that isn't in the tables.
+priv fn call_label(mut rt: js.Runtime, a: js.Args) -> str {
+    let f = rt.callee(a)
+    if rt.class_of(f) != js.CLASS_NATIVE { return "" }
+    let name = rt.to_utf8(rt.hidden(f, 1))
+    if rt.is_constructor(f) { return "Failed to construct '$name'" }
+    let raw = rt.hidden(f, 0).bits
+    let k = rt.host.bindings.modules.find_index({ m => m.to_u64() == raw & 4095 }) ?? return ""
+    let id = (k.to_u32() << 16) | ((raw >> 12) & 65535).to_u32()
+    let this = rt.this(a)
+    let cls = if this.is_nullish() { CLS_WINDOW } else { unwrap(rt, this).cls }
+    let owner = ""
+    while cls != 0 {
+        if owns_native(cls, id) { owner = IFACES[cls].name; break }
+        cls = IFACES[cls].parent
+    }
+    if owner == "" { for i in 1u16..IFACES.len().to_u16() { if owns_native(i, id) { owner = IFACES[i].name; break } } }
+    if owner == "" { return "" }
+    if name.starts_with("get ") { return "Failed to read the '${name[4..]}' property from '$owner'" }
+    if name.starts_with("set ") { return "Failed to set the '${name[4..]}' property on '$owner'" }
+    "Failed to execute '$name' on '$owner'"
+}
+priv fn owns_native(cls: u16, id: u32) -> bool {
+    for i in IFACES[cls].from..IFACES[cls].to {
+        let m = member_at(IFACES[cls].area, i)
+        if m.kind != 2 && (m.get == id || m.set == id) { return true }
+    }
+    false
+}

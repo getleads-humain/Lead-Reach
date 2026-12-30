@@ -1,0 +1,43 @@
+namespace web
+
+/// Blood str is Unicode scalar text; DOMString can also contain isolated
+/// surrogates. Use a tagged representation only when scalar UTF-8 would
+/// lose information, escaping the tag itself. Count original UTF-16 bytes.
+priv const STORAGE_TAG: str = "\x00u16:"
+pub fn storage_text(mut rt: js.Runtime, value: js.Value) -> str fails { js.Throw } {
+    let v = rt.to_string(value)?
+    let s = rt.to_utf8(v)
+    if !s.starts_with(STORAGE_TAG) && !s.contains("�") { return s }
+    let c = rt.chars(v)
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u32..c.len { bytes.push_u16_le(rt.unit(c, i).to_u16()) }
+    "$STORAGE_TAG${std.enc.base64_str(bytes, .Standard)}"
+}
+priv fn storage_wide(s: str) -> Option<Vec<u8>> {
+    if !s.starts_with(STORAGE_TAG) { return .None }
+    let bytes = std.enc.base64_decode_vec(s[STORAGE_TAG.len()..], .Standard) catch { _ => return .None }
+    if bytes.len() % 2 != 0 { return .None }
+    .Some(move bytes)
+}
+pub fn storage_js(mut rt: js.Runtime, s: str) -> js.Value {
+    if storage_wide(s) is .Some(bytes) {
+        let units: Vec<u16> = Vec.with_capacity(bytes.len()/2)
+        for i in 0..(bytes.len()/2) { units.push(std.bytes.load_u16_le(bytes, i*2)) }
+        return rt.str_utf16(units)
+    }
+    rt.str(s)
+}
+
+pub fn QuotaExceededError_new(mut rt: js.Runtime, message: str, options: QuotaExceededErrorOptions) -> Handle {
+    let h = rt.host.slots.dom_exception.add(DOMException { name: "QuotaExceededError", message: base.own(message) }, CLS_QUOTA_EXCEEDED_ERROR)
+    if options.quota.is_some() || options.requested.is_some() {
+        rt.host.platform.realm.quota_fields.insert(h.ix, (options.quota, options.requested))
+    } else { let _ = rt.host.platform.realm.quota_fields.remove(h.ix) }
+    h
+}
+pub fn QuotaExceededError_quota(rt: js.Runtime, this: Handle) -> Option<f64> {
+    if rt.host.platform.realm.quota_fields.lookup(this.ix) is .Some(pair) { pair.0 } else { .None }
+}
+pub fn QuotaExceededError_requested(rt: js.Runtime, this: Handle) -> Option<f64> {
+    if rt.host.platform.realm.quota_fields.lookup(this.ix) is .Some(pair) { pair.1 } else { .None }
+}

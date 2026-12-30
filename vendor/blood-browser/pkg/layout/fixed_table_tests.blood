@@ -1,0 +1,27 @@
+namespace layout
+
+test "a fixed table grows to the lengths of its columns" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let table = d.create_element("table")
+    let row = d.create_element("tr")
+    let cells = [d.create_element("td"),d.create_element("td"),d.create_element("td")]
+    d.append(d.root,h)
+    d.append(h,table)
+    d.append(table,row)
+    for x in cells { d.append(row,x) }
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media {})
+    // Chrome's widths of the table.
+    let cases:Vec<(str,[str;3],f32)> = [
+        ("width:100px",["width:80px","","width:50px"],130.0), ("width:100px",["width:120px","width:50%",""],120.0), ("width:100px;border-spacing:5px",["width:80px","width:80px","display:none"],175.0)
+        ("width:100px;border:2px solid;padding:3px",["width:80px","width:80px","display:none"],170.0), ("width:200px",["width:80px","","width:50px"],200.0), ("width:50px",["min-width:80px","",""],50.0)
+    ]
+    for c in cases {
+        d.set_attr(table,base.atom.STYLE,"border-spacing:0;table-layout:fixed;${c.0}")
+        for i in 0..3 { d.set_attr(cells[i],base.atom.STYLE,"padding:0;${c.1[i]}") }
+        let s = e.style_all(mut d)
+        let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:400.0,h:300.0 } })
+        assert rect(t,table.ix).w == c.2
+    }
+}

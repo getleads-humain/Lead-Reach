@@ -1,0 +1,67 @@
+namespace paint
+
+test "scheduled decode excludes hidden, offscreen and clipped pictures, reuses cached pixels" {
+    let p = page(100.0,100.0)
+    let png = png_encode(raster.Bitmap { w:128,h:128,px:Vec.filled(65536,255) })?
+    let clip = add_box(mut p,1,"div",rect(0.0,0.0,30.0,50.0),base.TRANSPARENT)
+    p.s.pool[clip].overflow_x = .Hidden
+    p.s.pool[clip].overflow_y = .Hidden
+    for i in 0u32..4 {
+        let x = if i == 1 { 120.0f32 } else if i == 2 { 50.0f32 } else { 0.0f32 }
+        let b = add_box(mut p,if i == 2 { clip } else { 1 },"img",rect(x,0.0,24.0,24.0),base.TRANSPARENT)
+        p.t.boxes[b].kind = .Replaced
+        if i == 3 { p.s.pool[b].opacity = 0.0 }
+        p.im.add_node(p.t.boxes[b].node,probe(png.clone()))
+    }
+    let baseline = shot(mut p)
+    let cache = Cache.new()
+    let o = Options { clip:rect(0.0,0.0,100.0,100.0) }
+    let calls:u64 = 0
+    for _ in 0..2 {
+        let img = render_jobs(mut cache,p.t,p.d,p.s,mut p.db,p.im,o,true,{ images,jobs,mut ready =>
+            for job in jobs {
+                calls += 1
+                ready.push(decode_job(images,job))
+            }
+        })
+        assert img.px == baseline.px
+    }
+    assert calls == 1
+    assert cache.pending.is_empty()
+}
+
+test "prepared image at a different scale cannot change the lazy result" {
+    let file = probe(png_encode(raster.Bitmap { w:128,h:128,px:Vec.filled(65536,255) })?)
+    let .Encoded(e) = file else { assert false; return }
+    let cache = Cache.new()
+    let job = DecodeJob { index:0,size:base.Size { w:20.0,h:20.0 } }
+    cache.pending.insert(0,Decoded { job,bitmap:raster.Bitmap { w:32,h:32,px:Vec.filled(4096,0) } })
+    ensure_size(mut cache,0,e,100.0,100.0)
+    assert cache.decoded.get_view(0) is .Some(b) && b.w == 128 && b.px[0] == 255
+}
+
+test "object-fit none uses the selected density in both decode paths" {
+    let p = page(128.0,128.0)
+    let b = add_box(mut p,1,"img",rect(0.0,0.0,128.0,128.0),base.BLACK)
+    p.t.boxes[b].kind = .Replaced
+    p.s.pool[b].object_fit = .None
+    let node = p.t.boxes[b].node
+    let png = png_encode(raster.Bitmap { w:128,h:128,px:Vec.filled(65536,255) })?
+    let i = p.im.add_node(node,probe(move png))
+    p.im.density.insert(node.ix,2.0)
+    let o = Options { clip:rect(0.0,0.0,128.0,128.0) }
+    let cache = Cache.new()
+    let requested = 0.0f32
+    let bm = render_jobs(mut cache,p.t,p.d,p.s,mut p.db,p.im,o,true,{ images,jobs,mut ready =>
+        for job in jobs {
+            requested = job.size.w
+            ready.push(decode_job(images,job))
+        }
+    })
+    assert requested == 64.0
+    assert pixel(bm,31,64) == base.BLACK && pixel(bm,32,64) == base.WHITE
+    assert pixel(bm,95,64) == base.WHITE && pixel(bm,96,64) == base.BLACK
+    let prep = Cache.new()
+    prep.prepare(p.t,p.d,p.s,p.im,o)
+    assert prep.decoded.get_view(i) is .Some(img) && img.w == 64
+}

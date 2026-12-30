@@ -1,0 +1,480 @@
+/// One level-triggered poller for the listener, signals, clients and worker socket pairs. Each
+/// client owns at most one job. Pipelined bytes stay in rx until the previous answer is written.
+namespace app
+
+@derive(Copy, Eq)
+priv enum Phase { Reading, Queued, Running, Writing }
+
+priv struct Client {
+    fd: i32 = -1, tag: u64 = 0, id: u64 = 0
+    phase: Phase = .Reading, started: u64 = 0, deadline: u64 = 0
+    head: Option<ReqHead> = .None, scanned: u64 = 0, chunk: ChunkState = .Size
+    rx: std.bytes.Bytes, body: std.bytes.Bytes
+    unsettled: bool = false
+    pending_note: str = ""
+    network:bool = false
+    previous:u64 = 0
+    older:u64 = UNLINKED
+    newer:u64 = UNLINKED
+    charge:u64 = 0
+    relay:Relay = Relay {}
+    session: str = "", job: str = "", json: bool = false, close: bool = false
+    tx: std.bytes.Bytes, sent: u64 = 0
+}
+
+priv fn empty_client() -> Client {
+    Client { rx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+}
+
+priv struct Server {
+    cfg: ServerConfig, pool: Pool, poller: std.sys.Poller
+    sessions: Vec<Session> = []
+    clients: Vec<Client> = [], scratch: std.bytes.Bytes
+    front:u64 = UNLINKED
+    back:u64 = UNLINKED
+    assigned:Map<u64,u64> = Map.new()
+    fetching:u64 = 0
+    spare:u64 = 0
+    next_sample:u64 = 0
+    retained:u64 = 0
+    next_expiry:u64 = std.u64.MAX
+    serial: u64 = 0, connections: u64 = 0, queued: u64 = 0
+    requests: u64 = 0, failures: u64 = 0, duration_us: u64 = 0
+    stopping: u64 = 0
+}
+
+/// Individual request/response limits are not enough when hundreds of peers stop reading.
+/// Keep a separate budget for data retained on client connections (not worker IPC).
+priv const BUFFER_LIMIT: u64 = 268_435_456
+
+priv const UNLINKED:u64 = 0xffff_ffff_ffff_ffff
+
+/// All slots but the one being mutated already have their current charge.
+priv fn buffered(s:Server,i:u64) -> u64 {
+    let c:view Client = s.clients[i]
+    s.retained - c.charge + c.relay.length + c.rx.len()+c.body.len()+c.job.len()+c.tx.len()
+}
+priv fn account(mut s:Server,i:u64) {
+    let total = buffered(s,i)
+    s.clients[i].charge = total - (s.retained-s.clients[i].charge)
+    s.retained = total
+    if s.clients[i].fd >= 0 && s.clients[i].phase != .Running {
+        s.next_expiry = std.num.min(s.next_expiry,s.clients[i].deadline)
+    }
+}
+
+/// Intrusive FIFO of complete, policy-checked requests. Canceling or
+/// expiring a request unlinks its slot before the slot can be reused.
+priv fn enqueue(mut s:Server,i:u64) {
+    s.clients[i].phase = .Queued
+    s.clients[i].older = s.back
+    s.clients[i].newer = UNLINKED
+    if s.back == UNLINKED { s.front = i } else { s.clients[s.back].newer = i }
+    s.back = i
+    s.queued += 1
+}
+priv fn unlink(mut s:Server,i:u64) {
+    let before = s.clients[i].older
+    let after = s.clients[i].newer
+    if before == UNLINKED { s.front = after } else { s.clients[before].newer = after }
+    if after == UNLINKED { s.back = before } else { s.clients[after].older = before }
+    s.clients[i].older = UNLINKED
+    s.clients[i].newer = UNLINKED
+    s.queued -= 1
+}
+
+priv fn watch(mut s: Server, i: u64) needs { std.sys.Poll } {
+    let c: view Client = s.clients[i]
+    let interest = std.sys.Interest.of(.Readable)
+    if c.sent < c.tx.len() || c.relay.file >= 0 { interest = interest.with(.Writable) }
+    std.sys.Poll.modify(mut s.poller, c.fd, std.sys.Token { raw: c.tag }, interest) ?? ()
+}
+
+priv fn record(mut s: Server, i: u64, status: u16) needs { std.sys.Stdio } {
+    let id = s.clients[i].id
+    let us = (std.perf.now_ns() - s.clients[i].started) / 1000
+    s.requests += 1
+    s.duration_us += us
+    if status >= 400 { s.failures += 1 }
+    std.sys.Stdio.eprintln("{\"request_id\":\"$id\",\"status\":$status,\"duration_us\":$us}")
+}
+
+priv fn drop_client(mut s: Server, i: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let fd = s.clients[i].fd
+    if fd < 0 { return }
+    if s.clients[i].phase is .Running {
+        let id = s.clients[i].id
+        let _ = s.assigned.remove(id)
+        if s.clients[i].network { s.fetching -= 1 }
+        s.pool.cancel(mut s.poller, id)
+        record(mut s, i, 499)
+    }
+    if s.clients[i].phase is .Queued { unlink(mut s,i); record(mut s, i, 499) }
+    std.sys.Poll.deregister(mut s.poller, fd) ?? ()
+    let _ = Sys.close(fd)
+    s.retained -= s.clients[i].charge
+    release_relay(mut s.clients[i].relay)
+    s.clients[i] = empty_client()
+    s.connections -= 1
+}
+
+priv fn respond(mut s: Server, i: u64, status: u16, mime: str, body: [u8]) needs { std.sys.Host } {
+    let id = s.clients[i].id
+    if s.clients[i].phase is .Queued { unlink(mut s,i) }
+    s.clients[i].phase = .Writing
+    s.clients[i].deadline = std.perf.now_ns() + s.cfg.io_ns
+    s.clients[i].head = .None
+    s.clients[i].body = std.bytes.Bytes.new()
+    s.clients[i].job = ""
+    if s.stopping != 0 { s.clients[i].close = true }
+    let close = s.clients[i].close
+    let extra: str = "X-Request-Id: $id\r\nContent-Security-Policy: sandbox; default-src 'none'\r\n"
+    if s.clients[i].unsettled { extra.push("X-Blood-Note: page did not settle\r\n"); s.clients[i].unsettled = false }
+    if s.clients[i].pending_note != "" { extra.push("X-Blood-Note: ${s.clients[i].pending_note}\r\n"); s.clients[i].pending_note = "" }
+    if status == 401 { extra.push("WWW-Authenticate: Bearer\r\n") }
+    if status == 429 { extra.push("Retry-After: 1\r\n") }
+    let length = body.len()+s.clients[i].relay.length
+    push_head(mut s.clients[i].tx, status, mime, length, extra, close)
+    s.clients[i].tx.push_bytes(body)
+    account(mut s,i)
+    record(mut s, i, status)
+    watch(mut s, i)
+}
+
+priv fn reject(mut s: Server, i: u64, status: u16, code: str, why: str) needs { std.sys.Host } {
+    let capped = why.floor_char_boundary(std.num.min(4096, why.len()))
+    let b = error_body(code, why[..capped], "${s.clients[i].id}")
+    respond(mut s, i, status, "application/json", b)
+}
+
+priv fn invalid(mut s: Server, i: u64, status: u16, why: str) needs { std.sys.Host } {
+    s.clients[i].close = true
+    reject(mut s, i, status, "http_error", why)
+}
+
+priv fn dispatch(mut s: Server) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    while s.queued > 0 {
+        if s.assigned.len() >= capacity(s) { return }
+        let .Some(slot) = s.pool.idle() else { return }
+        let best = s.front
+        let until = s.clients[best].deadline
+        if until <= std.perf.now_ns() { reject(mut s, best, 504, "timeout", "expired in queue"); continue }
+        if s.cfg.pool.warm && s.clients[best].previous != 0 {
+            for j in 0..s.pool.workers.len() {
+                if s.pool.workers[j].state == .Idle && s.pool.workers[j].ticket == s.clients[best].previous { slot = j; break }
+            }
+        }
+        s.pool.workers[slot].raw = s.cfg.pool.warm && !s.clients[best].json
+        if s.clients[best].network { s.fetching += 1 }
+        s.pool.give(mut s.poller, slot, s.clients[best].id, s.clients[best].job, until)
+        s.clients[best].job = ""
+        unlink(mut s,best)
+        s.clients[best].phase = .Running
+        s.assigned.insert(s.clients[best].id,best)
+        account(mut s,best)
+    }
+}
+
+priv fn answer(mut s: Server, i: u64, end: End, mut relay:Relay) needs { std.sys.Host } {
+    if end is .Answer(o) {
+        if !o.ok() { reject(mut s, i, fail_status(o.fail), fail_code(o.fail), o.message); return }
+        if s.clients[i].session != "" && !save_session(mut s, i, o) {
+            reject(mut s, i, 502, "session_failed", "cookie snapshot missing or larger than 256 KiB")
+            return
+        }
+        if buffered(s,i) + relay.length + o.body.len() > BUFFER_LIMIT {
+            reject(mut s, i, 503, "busy", "response buffers full")
+            return
+        }
+        s.clients[i].unsettled = o.notes.contains("page did not settle")
+        s.clients[i].pending_note = pending_request_note(o.pending_requests)
+        if s.clients[i].json {
+            let b = output_json(o, "${s.clients[i].id}")
+            if b.len() > s.cfg.pool.max_output { reject(mut s, i, 502, "too_large", "encoded response exceeds limit"); return }
+            if buffered(s,i) + b.len() > BUFFER_LIMIT { reject(mut s, i, 503, "busy", "response buffers full"); return }
+            respond(mut s, i, 200, "application/json", b)
+        } else {
+            let mime = if o.content_type.contains("\r") || o.content_type.contains("\n") { "application/octet-stream" } else { o.content_type.clone() }
+            s.clients[i].relay = std.mem.replace(mut relay,Relay {})
+            respond(mut s, i, 200, mime, o.body)
+        }
+    } else {
+        let o = as_output(end)
+        reject(mut s, i, fail_status(o.fail), fail_code(o.fail), o.message)
+    }
+}
+
+priv fn route(mut s: Server, i: u64, h: ReqHead) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if h.method != "GET" && h.method != "POST" { reject(mut s, i, 405, "method", "use GET or POST"); return }
+    if h.method == "GET" && !h.path.starts_with("/v1/") {
+        match h.path {
+            "/" => respond(mut s, i, 200, "text/plain; charset=utf-8", HOME)
+            "/health" => respond(mut s, i, 200, "application/json", r#"{"ok":true}"#)
+            "/ready" => {
+                if s.stopping == 0 && (count(s.pool, .Idle) > 0 || (count(s.pool, .Busy) > 0 && s.queued < s.cfg.queue)) {
+                    respond(mut s, i, 200, "application/json", r#"{"ready":true}"#)
+                } else { respond(mut s, i, 503, "application/json", r#"{"ready":false}"#) }
+            }
+            "/metrics" => { let b = metrics(s); respond(mut s, i, 200, "text/plain; version=0.0.4", b) }
+            "/openapi.json" => respond(mut s, i, 200, "application/json", openapi())
+            _ => reject(mut s, i, 404, "not_found", "see / for available paths")
+        }
+        return
+    }
+    if !h.path.starts_with("/v1/") { reject(mut s, i, 404, "not_found", "see / for available paths"); return }
+    let .Some(what) = what_of(h.path[4..]) else { reject(mut s, i, 404, "not_found", "unknown page endpoint"); return }
+    if h.method == "GET" && s.clients[i].body.len() > 0 { reject(mut s, i, 400, "bad_request", "use POST for JSON"); return }
+    if h.content_type != "" && !std.text.eq_ignore_ascii_case(h.content_type.split(";")[0].trim(), "application/json") {
+        reject(mut s, i, 415, "media_type", "use application/json")
+        return
+    }
+    if s.queued >= s.cfg.queue && (s.assigned.len() >= capacity(s) || s.pool.idle().is_none()) {
+        reject(mut s, i, 429, "busy", "page queue full")
+        return
+    }
+    try {
+        let r = read_request(what, s.clients[i].body, h.query)?
+        policy(mut r, s.cfg.private_networks)?
+        if r.session != "" { begin_session(mut s, i, mut r)? }
+        r.job.timeout_ms = std.num.min(s.cfg.timeout_ms, r.job.timeout_ms)
+        s.clients[i].json = r.json || list_has(h.accept, "application/json")
+        s.clients[i].network = r.job.html.is_none() && (r.job.url.starts_with("https://") || r.job.url.starts_with("http://"))
+        s.clients[i].job = r.job.encode()
+        s.clients[i].body = std.bytes.Bytes.new()
+        if buffered(s,i) > BUFFER_LIMIT { reject(mut s, i, 503, "busy", "request buffers full"); return }
+        s.clients[i].deadline = std.perf.now_ns() + r.job.timeout_ms * 1_000_000
+        enqueue(mut s,i)
+        dispatch(mut s)
+    } catch { ApiError { status, code, message } => reject(mut s, i, status, code, message) }
+}
+
+priv fn parse_client(mut s: Server, i: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if s.clients[i].head.is_none() {
+        match read_head(s.clients[i].rx, s.clients[i].scanned) {
+            .More => { s.clients[i].scanned = s.clients[i].rx.len(); return }
+            .Bad { status, why } => { invalid(mut s, i, status, why); return }
+            .Ready { head, end } => {
+                s.clients[i].rx.consume(end)
+                s.clients[i].close = !head.keep_alive
+                if !authorized(head, s.cfg.token) { invalid(mut s, i, 401, "bearer token required"); return }
+                if s.cfg.token == "" && (!is_loopback_name(head.host) || head.origin != "" || (head.fetch_site != "" && head.fetch_site != "none")) {
+                    invalid(mut s, i, 403, "local clients only")
+                    return
+                }
+                if (head.length ?? 0) > s.cfg.body_limit { invalid(mut s, i, 413, "body too large"); return }
+                if head.expect_continue {
+                    s.clients[i].tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                    watch(mut s, i)
+                }
+                s.clients[i].head = .Some(head.clone())
+            }
+        }
+    }
+    let .Some(h) = s.clients[i].head else { return }
+    if h.chunked {
+        let at: u64 = 0
+        let step = read_chunks(s.clients[i].rx, mut at, mut s.clients[i].chunk, mut s.clients[i].body, s.cfg.body_limit)
+        s.clients[i].rx.consume(at)
+        match step {
+            .More => return
+            .Bad => { invalid(mut s, i, 400, "malformed chunks"); return }
+            .TooLarge => { invalid(mut s, i, 413, "body too large"); return }
+            .Done => ()
+        }
+    } else {
+        let n = h.length ?? 0
+        if s.clients[i].rx.len() < n { return }
+        s.clients[i].body.push_bytes(s.clients[i].rx.view_range(0, n))
+        s.clients[i].rx.consume(n)
+    }
+    if s.clients[i].rx.len() == 0 { s.clients[i].rx = std.bytes.Bytes.new() }
+    let .Some(head) = std.mem.take(mut s.clients[i].head) else { return }
+    route(mut s, i, head)
+}
+
+priv fn client_event(mut s: Server, i: u64, e: std.sys.PollEvent) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let fd = s.clients[i].fd
+    defer account(mut s,i)
+    if e.error || e.hangup { drop_client(mut s, i); return }
+    if e.readable {
+        let n: i64 = try { Sys.recv(fd, mut s.scratch.slice_mut(0, 65536), MSG_DONTWAIT)? } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+        }
+        if n == 0 { drop_client(mut s, i); return }
+        if n > 0 {
+            if s.clients[i].phase is .Reading && s.clients[i].scanned == 0 && s.clients[i].head.is_none() {
+                s.clients[i].started = std.perf.now_ns()
+            }
+            if buffered(s,i) + n.to_u64() > BUFFER_LIMIT { drop_client(mut s, i); return }
+            s.clients[i].rx.push_bytes(s.scratch.view_range(0, n.to_u64()))
+            if s.clients[i].phase is .Reading { parse_client(mut s, i) }
+            else if s.clients[i].rx.len() > s.cfg.body_limit + MAX_HEAD { drop_client(mut s, i); return }
+        }
+    }
+    if !e.writable { return }
+    let at = s.clients[i].sent
+    let end = s.clients[i].tx.len()
+    if at == end && s.clients[i].relay.file < 0 { return }
+    if at < end {
+        let n: i64 = try { Sys.send(fd, s.clients[i].tx.view_range(at, end), MSG_NOSIGNAL | MSG_DONTWAIT)? } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+        }
+        if n < 0 { return }
+        if n == 0 { drop_client(mut s, i); return }
+        s.clients[i].sent += n.to_u64()
+        if s.clients[i].sent < end { return }
+    }
+    if s.clients[i].relay.file >= 0 {
+        let n = relay_write(mut s.clients[i].relay,fd)
+        if n == 0 { drop_client(mut s,i); return }
+        if n < 0 || s.clients[i].relay.transferred < s.clients[i].relay.length { return }
+        release_relay(mut s.clients[i].relay)
+    }
+    s.clients[i].tx = std.bytes.Bytes.new()
+    s.clients[i].sent = 0
+    if s.clients[i].phase is .Writing {
+        if s.clients[i].close || s.stopping != 0 { drop_client(mut s, i); return }
+        s.serial += 1
+        let c = empty_client()
+        c.tag = s.clients[i].tag
+        c.id = s.serial
+        c.fd = fd
+        c.started = std.perf.now_ns()
+        c.deadline = c.started + s.cfg.io_ns
+        c.rx = std.mem.replace(mut s.clients[i].rx, std.bytes.Bytes.new())
+        s.retained -= s.clients[i].charge
+        s.clients[i] = move c
+        if s.clients[i].rx.len() > 0 { parse_client(mut s, i) }
+    }
+    watch(mut s, i)
+}
+
+priv fn accept_clients(mut s: Server, listener: std.os.Fd) needs { std.sys.Host, Sys } {
+    for _k in 0..64 {
+        let conn = std.sys.Net.accept_nonblocking(listener) ?? return
+        let fd = std.os.into_raw(move conn)
+        if s.connections >= s.cfg.connections { let _ = Sys.close(fd); continue }
+        let i = s.clients.find_index({ c => c.fd < 0 }) ?? s.clients.len()
+        if i == s.clients.len() { s.clients.push(empty_client()) }
+        s.serial += 1
+        let tag = (s.serial << 16) | i
+        std.sys.Poll.register(mut s.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) catch {
+            std.sys.IoError { .. } => { let _ = Sys.close(fd); continue }
+        }
+        s.clients[i].tag = tag
+        s.clients[i].id = s.serial
+        s.clients[i].started = std.perf.now_ns()
+        s.clients[i].deadline = s.clients[i].started + s.cfg.io_ns
+        s.clients[i].fd = fd
+        s.next_expiry = std.num.min(s.next_expiry,s.clients[i].deadline)
+        s.connections += 1
+    }
+}
+
+priv fn run_server(mut s: Server, listener: std.os.Fd, signals: std.sys.SignalWatcher)
+    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    let listen_fd = listener.borrow().raw_fd()
+    std.sys.Poll.register(mut s.poller, listen_fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut s.poller, fd, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Stdio.eprintln("{\"event\":\"listening\",\"port\":${s.cfg.port},\"workers\":${s.cfg.pool.size}}")
+    loop {
+        s.pool.tick(mut s.poller)
+        while (try s.pool.finished.pop()).ok() is .Some(f) {
+            if s.assigned.remove(f.ticket) is .Some(i) && s.clients[i].id == f.ticket && s.clients[i].phase is .Running {
+                if s.clients[i].network { s.fetching -= 1 }
+                answer(mut s,i,f.end,mut f.relay)
+            }
+            release_relay(mut f.relay)
+        }
+        if s.stopping == 0 && (std.sys.Signals.try_recv(signals)?).is_some() {
+            s.stopping = std.perf.now_ns() + 10_000_000_000
+            std.sys.Poll.deregister(mut s.poller, listen_fd)?
+        }
+        let now = std.perf.now_ns()
+        let pause = s.pool.pause() ?? 500_000_000
+        // A running deadline is owned by Pool.tick. Scan client slots
+        // only at the next actual expiry, not for each socket wakeup.
+        if now >= s.next_expiry || s.stopping != 0 {
+            s.next_expiry = std.u64.MAX
+            for i in 0..s.clients.len() {
+                if s.clients[i].fd < 0 || s.clients[i].phase is .Running { continue }
+                if s.stopping != 0 && s.clients[i].phase is .Reading { drop_client(mut s,i); continue }
+                if s.clients[i].deadline > now { s.next_expiry = std.num.min(s.next_expiry,s.clients[i].deadline); continue }
+                if s.clients[i].phase is .Queued { reject(mut s,i,504,"timeout","expired in queue") }
+                else { drop_client(mut s,i) }
+            }
+        }
+        pause = std.num.min(pause,s.next_expiry.saturating_sub(now))
+        if s.stopping != 0 && (s.connections == 0 || now >= s.stopping) { break }
+        adjust_capacity(mut s,now)
+        s.pool.fill(mut s.poller)
+        dispatch(mut s)
+        if s.queued>0 && s.fetching>0 && s.cfg.in_flight>s.cfg.pool.size && s.stopping==0 {
+            pause = std.num.min(pause,s.next_sample.saturating_sub(now))
+        }
+        pause = std.num.min(pause, s.pool.pause() ?? 500_000_000)
+        let _ = std.sys.Poll.wait(mut s.poller, mut events, .Some(std.num.min(pause, 500_000_000)))?
+        for e in events {
+            let tag = e.token.raw
+            if tag == 1 && s.stopping == 0 { accept_clients(mut s, listener) }
+            else if tag & WORKER_TOKEN != 0 { s.pool.on_event(mut s.poller, e) }
+            else if tag > 2 {
+                let i = tag & 65535
+                if i < s.clients.len() && s.clients[i].tag == tag { client_event(mut s, i, e) }
+            }
+        }
+    }
+}
+
+priv fn serve(move cfg: ServerConfig) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError, std.sys.IoError } {
+    // sendfile lacks MSG_NOSIGNAL. A disconnected peer must end its own
+    // response, not the supervisor and every other page.
+    let sigpipe = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail bad("cannot protect response transport") }
+    defer sigpipe.restore()
+    let addr = std.sys.SocketAddr.parse_ip(cfg.host, cfg.port) ?? fail bad("invalid listen IP")
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 512 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let pool = Pool.new(cfg.pool.clone())
+    let s = Server { cfg: move cfg, pool, poller: std.sys.Poll.open()?, scratch: std.bytes.Bytes.zeroed(65536) }
+    defer {
+        for i in 0..s.clients.len() { drop_client(mut s, i) }
+        s.pool.stop(mut s.poller)
+        std.sys.Poll.close(mut s.poller) ?? ()
+    }
+    run_server(mut s, listener, signals)?
+    0
+}
+
+/// Grow only under contention; the minimum pool stays warm. An extra
+/// slot has exactly the same process, memory and time isolation as the
+/// original ones. Retain the slot generation when shrinking to prevent
+/// late epoll events from being delivered to a replacement worker.
+priv fn adjust_capacity(mut s:Server,now:u64) needs { std.sys.Poll,std.sys.ProcSys,Sys } {
+    if s.cfg.in_flight == s.cfg.pool.size { return }
+    if s.queued>0 { sample_pressure(mut s,now) }
+    else if now>=s.next_sample { s.spare=0 }
+    if s.queued > 0 && s.fetching > 0 && s.stopping == 0 {
+        let supply = count(s.pool,.Starting)+count(s.pool,.Idle)
+        let extra = std.num.min(s.queued.saturating_sub(supply),capacity(s).saturating_sub(s.pool.config.size))
+        let target = std.num.min(s.cfg.in_flight,s.pool.config.size+extra)
+        while s.pool.workers.len() < target {
+            s.pool.workers.push(Worker {tx:std.bytes.Bytes.new(),rx:std.bytes.Bytes.new()})
+        }
+        s.pool.config.size = target
+    } else {
+        while s.pool.config.size > s.cfg.pool.size {
+            let i = s.pool.config.size-1
+            if s.pool.workers[i].state == .Idle && now.saturating_sub(s.pool.workers[i].idle_since) >= 5000000000 {
+                s.pool.end_worker(mut s.poller,i)
+            }
+            if s.pool.workers[i].state != .Empty { break }
+            s.pool.config.size -= 1
+        }
+    }
+}

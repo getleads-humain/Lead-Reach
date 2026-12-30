@@ -1,0 +1,45 @@
+namespace js
+
+/// An arrow containing super() writes the enclosing constructor's
+/// lexical this. Use its activation, not just the nearest constructor
+/// frame: a closure may escape, or re-enter the same constructor.
+priv fn shared_this_slot(mut rt: Runtime, frame: Frame) -> u32 {
+    let k = shared_this_key(mut rt, frame)
+    if k == NO_KEY { return 0 }
+    let env = rt.stack[frame.base + 1]
+    while rt.class_of(env) == CLASS_ENV {
+        let shape = rt.shape_of(env.ix())
+        let pos = rt.find_prop(shape, k)
+        if pos != NIL { return rt.slot_at(env.ix(), shape, rt.prop_at(shape, pos).slot) }
+        env = rt.hidden(env, 0)
+    }
+    0
+}
+
+priv const NO_KEY: Key = Key { bits: 0 }
+
+/// The name of the captured `this`, if there is one that `super()` here is to set.
+priv fn shared_this_key(mut rt: Runtime, frame: Frame) -> Key {
+    let info = rt.funcs[frame.func]
+    let tree: view js.ast.Program = program_for(rt, info.unit)
+    let index = info.index
+    while index != NIL && tree.funcs[index].kind is .Arrow {
+        index = tree.funcs[index].parent
+    }
+    // Code of a direct `eval` in the constructor, or in an arrow function there. `eval` captures all.
+    let evaluated = index == 0 && tree.in_function && tree.outer_kind is .DerivedConstructor
+    if evaluated { return rt.key("this") }
+    if index == NIL || !(tree.funcs[index].kind is .DerivedConstructor) { return NO_KEY }
+    let name = rt.funcs[rt.units[info.unit].first + index].this_name
+    if name == NIL { NO_KEY } else { rt.unit_key(info.unit, name) }
+}
+
+priv fn bind_super_this(mut rt: Runtime, frame: Frame, obj: Value) fails { Throw } {
+    let at = shared_this_slot(mut rt, frame)
+    let info = rt.funcs[frame.func]
+    let arrow = rt.units[info.unit].tree.funcs[info.index].kind is .Arrow
+    let current = if at == 0 { rt.stack[frame.base + 2] } else { rt.val(at) }
+    if !current.is_empty() { fail rt.reference_error("Duplicate super call") }
+    // The following write_ref initializes the captured slot before fields run.
+    if !arrow { rt.stack[frame.base + 2] = obj }
+}

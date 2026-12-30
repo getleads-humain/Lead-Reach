@@ -1,0 +1,86 @@
+namespace js
+
+priv fn mapped_arguments(f: js.ast.Func) -> bool {
+    f.uses_arguments && f.simple_params && !f.strict
+}
+
+/// Only the last occurrence of a repeated name participates in the parameter map,
+/// even if that occurrence has no actual argument. A later delete, accessor definition
+/// or change to non-writable severs the link (see object.blood).
+priv fn arguments_object(mut rt: Runtime, frame: Frame, env: Value) -> Value {
+    let info = rt.funcs[frame.func]
+    let f = rt.units[info.unit].tree.funcs[info.index]
+    let mapped = mapped_arguments(f)
+    // Shapes on the way are found, not made: this is `length`, the iterator and `callee` in one step.
+    let shape = rt.root_shape(rt.proto(P_OBJECT).ix(), if mapped { CLASS_ARGUMENTS } else { CLASS_PLAIN_ARGUMENTS }, if mapped { 2 } else { 0 }, 4)
+    shape = rt.shape_with(shape, js.sym.LENGTH, HIDDEN)
+    shape = rt.shape_with(shape, js.sym.AT_ITERATOR, HIDDEN)
+    if mapped { shape = rt.shape_with(shape, js.sym.CALLEE, HIDDEN) }
+    let obj = Value.object(rt.new_cell(shape))
+    let slots = obj.ix() + 2 + (if mapped { 2 } else { 0 })
+    rt.heap[slots] = Value.uint(frame.argc.to_u64()).bits
+    rt.heap[slots + 1] = rt.proto(F_ARRAY_VALUES).bits
+    if frame.argc != 0 {
+        let list = rt.new_list(frame.argc)
+        rt.heap[obj.ix() + 1] = list.to_u64()
+        for i in 0u32..frame.argc { rt.heap[list + 1 + i] = rt.stack[frame.args + i].bits }
+    }
+    if mapped {
+        rt.heap[slots + 2] = rt.stack[frame.base + 3].bits
+        let names = rt.units[info.unit].shared_params.get(info.index) ?? []
+        let n = names.len()
+        let map = rt.new_list(std.num.min(n.to_u32(), frame.argc))
+        rt.set_hidden(obj, 0, env)
+        rt.set_hidden(obj, 1, Value.cell(map))
+        let i = n
+        while i > 0 {
+            i -= 1
+            let name = names[i]
+            let repeated = false
+            for j in i + 1..n { if names[j] == name { repeated = true } }
+            if repeated || i >= frame.argc { continue }
+            let key = rt.unit_name(info.unit, name)
+            rt.list_set(map, i.to_u32(), key)
+        }
+    } else {
+        let poison = rt.proto(F_THROW_TYPE_ERROR)
+        let _ = rt.ordinary_define(obj.ix(), js.sym.CALLEE, Desc.accessor(poison, poison, 0))
+    }
+    obj
+}
+
+/// Environment records are never script-visible, even in a with statement.
+/// Slots 0 and 1 are the outer environment and the optional with object.
+priv const CLASS_ENV: u8 = 47
+
+/// Legacy fn.arguments reads the innermost active invocation, not the
+/// function's local (possibly mapped) arguments object. Each read makes
+/// a fresh snapshot of the original actual arguments. Never expose a
+/// strict function or cross a realm boundary through this path.
+priv fn sloppy_arguments(mut rt: Runtime, f: Value) -> Option<Value> {
+    if rt.class_of(f) != CLASS_FUNCTION { return .None }
+    let info = rt.funcs[rt.hidden(f, 0).ix()]
+    if info.index == 0 || info.strict || rt.units[info.unit].realm != rt.realm { return .None }
+    let ast = rt.units[info.unit].tree.funcs[info.index]
+    if ast.is_generator || ast.is_async || !(ast.kind is .Normal) { return .None }
+    let i = rt.frames.len()
+    while i > 0 {
+        i -= 1
+        let frame = rt.frames[i]
+        if rt.stack[frame.base + 3] != f { continue }
+        let obj = rt.new_object_with(rt.proto(P_OBJECT), CLASS_PLAIN_ARGUMENTS, 0)
+        rt.define_flags(obj, js.sym.LENGTH, Value.uint(frame.argc.to_u64()), HIDDEN)
+        for j in 0u32..frame.argc {
+            let arg = rt.stack[frame.args + j]
+            rt.push_elem(obj.ix(), j, arg)
+        }
+        rt.define_flags(obj, js.sym.AT_ITERATOR, rt.proto(F_ARRAY_VALUES), HIDDEN)
+        if ast.simple_params { rt.define_flags(obj, js.sym.CALLEE, f, HIDDEN) }
+        else {
+            let poison = rt.proto(F_THROW_TYPE_ERROR)
+            let _ = rt.ordinary_define(obj.ix(), js.sym.CALLEE, Desc.accessor(poison, poison, 0))
+        }
+        return .Some(obj)
+    }
+    .Some(NULL)
+}

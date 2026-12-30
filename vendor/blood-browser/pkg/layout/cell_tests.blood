@@ -1,0 +1,28 @@
+namespace layout
+
+test "single-run auto cells match constrained layout with a zero minimum" {
+    let p = page()
+    let table = add(mut p,0,style(.Table))
+    let body = add(mut p,table,style(.TableRowGroup))
+    let cells:Vec<u32> = []
+    for i in 0..24 {
+        let row = add(mut p,body,style(.TableRow))
+        let cell = style(.TableCell)
+        cell.padding = [css.Len.Px(2.5);4]
+        let n = add(mut p,row,move cell)
+        let _ = words(mut p,n,"one line")
+        cells.push(n)
+    }
+    let natural = solve(p)
+    for n in cells { p.s.pool[p.s.of_node[n]].min_height = px(0.0) }
+    let other = solve(p)
+    assert natural.lines.len() == 24 && other.lines.len() == 24
+    for n in cells {
+        assert rect(natural,n) == rect(other,n)
+        let b = natural.boxes[natural.of_node[n]]
+        let c = other.boxes[other.of_node[n]]
+        assert b.h == 25.0 && b.baseline == c.baseline && b.last_baseline == c.last_baseline
+        let child = natural.boxes[b.first].node.ix
+        assert rect(natural,child) == rect(other,child)
+    }
+}

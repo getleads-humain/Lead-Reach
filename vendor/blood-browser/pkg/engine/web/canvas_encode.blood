@@ -1,0 +1,78 @@
+namespace web
+
+priv fn cv_encode(mut rt: js.Runtime, move src: ImageBitmap, mime: str, quality: f64) -> Blob fails { js.Throw } {
+    if src.open_layers { fail cv_error(mut rt,"InvalidStateError") }
+    if src.tainted { fail dom_error(mut rt, "SecurityError", "Tainted canvases may not be exported.") }
+    if src.bm.w == 0 || src.bm.h == 0 { return Blob {} }
+    let kind = std.text.ascii_lower_str(mime)
+    cv_convert(mut src.bm,src.space,.Srgb)
+    let bm = move src.bm
+    if kind == "image/jpeg" {
+        // The RGBA channels are already premultiplied over transparent black.
+        let q = if quality >= 0.0 && quality <= 1.0 { (quality*100.0).round().to_u32() } else { 92 }
+        for i in 0..(bm.px.len()/4) { bm.px[i*4+3]=255 }
+        let bytes = image.jpeg_encode(image.Image { w:bm.w,h:bm.h,pixels:move bm.px },q) ?? []
+        return Blob { mime:"image/jpeg",data:move bytes }
+    }
+    if kind == "image/webp" {
+        paint.unpremultiply(mut bm.px)
+        // Preserve lossless output for maximum quality, omitted/invalid
+        // quality, and sizes outside the lossy keyframe format.
+        if quality >= 0.0 && quality < 1.0 {
+            let lossy = vp8.encode(bm.px,bm.w,bm.h,(quality*100.0).round().to_u32())
+            if !lossy.is_empty() { return Blob { mime:"image/webp",data:move lossy } }
+        }
+        let bytes = image.webp_encode(image.Image { w:bm.w,h:bm.h,pixels:move bm.px }) ?? []
+        return Blob { mime:"image/webp",data:move bytes }
+    }
+    let png = paint.png_encode(move bm) ?? []
+    Blob { mime:"image/png", data:move png }
+}
+
+priv fn cv_export(mut rt: js.Runtime, n: base.NodeId, mime: str, quality: js.Value) -> Blob fails { js.Throw } {
+    let src = cv_element(rt,n)
+    let q = if quality.is_number() { quality.as_num() } else { -1.0 }
+    cv_encode(mut rt,move src,mime,q)?
+}
+pub fn HTMLCanvasElement_to_data_url(mut rt: js.Runtime, this: base.NodeId, mime: str, quality: js.Value) -> str fails { js.Throw } {
+    let blob = cv_export(mut rt,this,mime,quality)?
+    if blob.data.is_empty() { return "data:," }
+    "data:${blob.mime};base64,${std.enc.base64_str(blob.data,.Standard)}"
+}
+priv fn cv_wrap_blob(mut rt: js.Runtime, move b: Blob) -> js.Value {
+    if b.data.is_empty() { return js.NULL }
+    rt.charge(b.data.len())
+    let id = add_blob(mut rt,move b)
+    wrap_blob(mut rt,id)
+}
+
+pub fn HTMLCanvasElement_to_blob(mut rt: js.Runtime, this: base.NodeId, callback: js.Value, mime: str, quality: js.Value) fails { js.Throw } {
+    if !rt.is_callable(callback) { fail rt.type_error("Not a BlobCallback") }
+    let b = cv_export(mut rt,this,mime,quality)?
+    let obj = cv_wrap_blob(mut rt,move b)
+    if rt.host.o.scripts {
+        // Delivery is a task, after the current microtask checkpoint.
+        let fn_root = rt.root(callback)
+        let arg = rt.root(obj)
+        rt.host.scheduler.next = rt.host.scheduler.next.wrapping_add(1)
+        let id = rt.host.scheduler.next
+        rt.host.view.scripts.callbacks.insert(id,Timer { cause: rt.host.cause, fn_root,args:[arg],repeat:false,kind:.Timer })
+        rt.host.schedule(.Timer,id,0,false)
+    } else {
+        // Standalone runtimes have a JS job queue but no Page pump.
+        let p = rt.new_promise()
+        let _ = rt.then(p,callback,js.UNDEFINED)
+        rt.resolve(p,obj)
+    }
+}
+pub fn OffscreenCanvas_convert_to_blob(mut rt: js.Runtime, this: Handle, options: ImageEncodeOptions) -> js.Value fails { js.Throw } {
+    if rt.host.slots.offscreen_canvas.at[this.ix].detached { fail cv_error(mut rt,"InvalidStateError") }
+    let src = cv_offscreen(rt,this)
+    if src.bm.w == 0 || src.bm.h == 0 { fail cv_error(mut rt,"IndexSizeError") }
+    let blob = cv_encode(mut rt,move src,options.r#type,options.quality ?? -1.0)?
+    let obj = cv_wrap_blob(mut rt,move blob)
+    if obj.is_null() { fail cv_error(mut rt,"EncodingError") }
+    let p = rt.new_promise()
+    rt.resolve(p,obj)
+    p
+}

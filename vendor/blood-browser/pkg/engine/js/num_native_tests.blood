@@ -1,0 +1,108 @@
+namespace js
+
+priv fn num_method(mut rt: Runtime, receiver: Value, name: str, args: [Value]) -> Value fails { Throw } {
+    let k = rt.key(name)
+    rt.invoke(receiver, k, args)?
+}
+
+test "Number and Math natives use wrappers, exact sums and negative zero" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ctor = rt.get_str(rt.global(), "Number")?
+    let s = rt.str("0x1f")
+    let o = rt.construct(ctor, [s])?
+    let hex = num_method(mut rt, o, "toString", [Value.int(16)])?
+    assert rt.to_utf8(hex) == "1f"
+    let fixed = num_method(mut rt, Value.num(-2.5), "toFixed", [Value.int(0)])?
+    assert rt.to_utf8(fixed) == "-3"
+    assert (try num_method(mut rt, o, "toPrecision", [Value.int(0)])).is_err()
+    assert num_method(mut rt, ctor, "isFinite", [s])? == FALSE
+    assert num_method(mut rt, rt.global(), "isFinite", [s])? == TRUE
+    let m = rt.get_str(rt.global(), "Math")?
+    let a = rt.new_array([Value.num(1e30), Value.int(7), Value.num(-1e30)])
+    assert num_method(mut rt, m, "sumPrecise", [a])? == Value.int(7)
+    assert num_method(mut rt, m, "min", [Value.int(0), Value.num(-0.0)])?.bits == 0x8000000000000000
+    assert num_method(mut rt, m, "imul", [Value.int(-1), Value.int(-1)])? == Value.int(1)
+}
+
+test "BigInt limbs and symbols survive native calls" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let big = rt.get_str(rt.global(), "BigInt")?
+    let text = rt.str("-0xffffffffffffffff0000000000000001")
+    let n = rt.call(big, UNDEFINED, [text]) ?? UNDEFINED
+    assert n.is_undefined()
+    let decimal = rt.str("-340282366920938463463374607431768211455")
+    let v = rt.call(big, UNDEFINED, [decimal])?
+    let s = num_method(mut rt, v, "toString", [])?
+    assert rt.str_eq(s, decimal)
+    let low = num_method(mut rt, big, "asUintN", [Value.int(64), v])?
+    assert runtime_big(rt, low).to_u64_wrapping() == 1
+    let sym = rt.get_str(rt.global(), "Symbol")?
+    let d = rt.str("test")
+    let first = num_method(mut rt, sym, "for", [d])?
+    assert rt.get_str(first, "description")? == d
+    rt.collect()
+    let again = rt.str("test")
+    assert num_method(mut rt, sym, "for", [again])? == first
+    let desc = num_method(mut rt, first, "toString", [])?
+    assert rt.to_utf8(desc) == "Symbol(test)"
+}
+
+test "Date natives round trip, normalize fields and repair invalid dates" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ctor = rt.get_str(rt.global(), "Date")?
+    let s = rt.str("2020-02-29T01:02:03.004Z")
+    let o = rt.construct(ctor, [s])?
+    let iso = num_method(mut rt, o, "toJSON", [])?
+    assert rt.str_eq(iso, s)
+    assert num_method(mut rt, o, "getUTCMonth", [])? == Value.int(1)
+    let _ = num_method(mut rt, o, "setFullYear", [Value.int(2021)])?
+    let next = num_method(mut rt, o, "toISOString", [])?
+    assert rt.to_utf8(next) == "2021-03-01T01:02:03.004Z"
+    assert num_method(mut rt, o, "setTime", [UNDEFINED])? == NAN
+    assert num_method(mut rt, o, "toJSON", [])? == NULL
+    assert num_method(mut rt, o, "setYear", [Value.int(70)])? == Value.int(0)
+    assert num_method(mut rt, ctor, "UTC", [Value.int(70)])? == Value.int(0)
+}
+
+priv fn source_reviver(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    let v = rt.arg(a, 1)
+    rt.ret = if v.is_number() { rt.get_str(rt.arg(a, 2), "source") ?? UNDEFINED } else { v }
+    true
+}
+
+test "JSON natives: source ranges, duplicate keys, well-formed quoting, array holes and raw JSON" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let json = rt.get_str(rt.global(), "JSON")?
+    let s = rt.str("{\"a\":5,\"a\":[1e+2,\"\\ud800\",true],\"__proto__\":null}")
+    let m = rt.add_mod(NativeMod { f: source_reviver })
+    let reviver = rt.new_native(m, 0, "source", 3)
+    let obj = num_method(mut rt, json, "parse", [s, reviver])?
+    let result = num_method(mut rt, json, "stringify", [obj])?
+    assert rt.to_utf8(result) == "{\"a\":[\"1e+2\",\"\\ud800\",true],\"__proto__\":null}"
+    let big = rt.str("100000000000000000001")
+    let raw = num_method(mut rt, json, "rawJSON", [big])?
+    assert num_method(mut rt, json, "isRawJSON", [raw])? == TRUE
+    let arr = rt.new_array([UNDEFINED, raw, NAN])
+    let pretty = num_method(mut rt, json, "stringify", [arr, UNDEFINED, Value.int(2)])?
+    assert rt.to_utf8(pretty) == "[\n  null,\n  100000000000000000001,\n  null\n]"
+    rt.array_push(arr, arr)
+    assert (try num_method(mut rt, json, "stringify", [arr])).is_err()
+    let invalid = rt.str("01")
+    assert (try num_method(mut rt, json, "parse", [invalid])).is_err()
+}
+
+test "BigInt and Symbol are valid new targets but reject direct construction" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    for name in ["BigInt", "Symbol"] {
+        let f = rt.get_str(rt.global(), name)?
+        assert rt.is_constructor(f)
+        assert (try rt.construct(f, [])).is_err()
+    }
+    verify_script("BigInt.prototype.toString.length", "0")?
+}

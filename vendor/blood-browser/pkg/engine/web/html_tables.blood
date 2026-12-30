@@ -1,0 +1,177 @@
+namespace web
+
+priv fn table_part(d: dom.Document, table: base.NodeId, tag: str) -> base.NodeId {
+    let n = d.at(table).first
+    while n.is_some() {
+        if html_tag(d, n) == tag { return n }
+        n = d.at(n).next
+    }
+    base.NO_NODE
+}
+
+priv fn table_delete(mut rt: js.Runtime, table: base.NodeId, tag: str) {
+    let old = table_part(rt.host.doc, table, tag)
+    if old.is_some() { remove_node(mut rt, old) }
+}
+
+priv fn table_put(mut rt: js.Runtime, table: base.NodeId, tag: str, part: base.NodeId) fails { js.Throw } {
+    if part.is_some() && (html_tag(rt.host.doc, part) != tag || rt.host.doc.is_inclusive_ancestor(part, table)) {
+        fail html_error(mut rt, "HierarchyRequestError")
+    }
+    table_delete(mut rt, table, tag)
+    if part.is_none() { return }
+    let before = rt.host.doc.at(table).first
+    if tag == "thead" {
+        while before.is_some() {
+            if rt.host.doc.at(before).kind is .Element && !(html_tag(rt.host.doc, before) is "caption" | "colgroup") { break }
+            before = rt.host.doc.at(before).next
+        }
+    } else if tag != "caption" { before = base.NO_NODE }
+    pre_insert(mut rt, table, part, before)?
+}
+
+priv fn table_make(mut rt: js.Runtime, table: base.NodeId, tag: str) -> base.NodeId fails { js.Throw } {
+    let old = table_part(rt.host.doc, table, tag)
+    if old.is_some() { return old }
+    let n = rt.host.doc.create_element(tag)
+    table_put(mut rt, table, tag, n)?
+    n
+}
+
+pub fn HTMLTableElement_create_t_body(mut d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let prev = d.at(this).last
+    while prev.is_some() && html_tag(d, prev) != "tbody" { prev = d.at(prev).prev }
+    let next = if prev.is_none() { base.NO_NODE } else { d.at(prev).next }
+    let n = d.create_element("tbody")
+    d.insert(this, n, next)
+    n
+}
+
+/// The order of table.rows is not DOM order: headings precede body rows
+/// and footers follow them, even if a tfoot appeared first in the parser.
+priv fn table_rows(d: dom.Document, table: base.NodeId) -> Vec<base.NodeId> {
+    let rows: Vec<base.NodeId> = []
+    for part in ["thead", "tbody", "tfoot"] {
+        let n = d.at(table).first
+        while n.is_some() {
+            if html_tag(d, n) == part {
+                let c = d.at(n).first
+                while c.is_some() {
+                    if html_tag(d, c) == "tr" { rows.push(c) }
+                    c = d.at(c).next
+                }
+            } else if part == "tbody" && html_tag(d, n) == "tr" { rows.push(n) }
+            n = d.at(n).next
+        }
+    }
+    rows
+}
+/// How many children of `parent` before `end`, or of all of them, are rows. A row that asks for its number is often one of many
+/// that do, so nothing is collected for the answer.
+priv fn rows_before(d: dom.Document, parent: base.NodeId, end: base.NodeId) -> i32 {
+    let count: i32 = 0
+    let c = if end.is_some() { d.at(end).prev } else { d.at(parent).last }
+    while c.is_some() {
+        if d.is_element(c, base.atom.TR) { count += 1 }
+        c = d.at(c).prev
+    }
+    count
+}
+
+pub fn HTMLTableElement_t_bodies(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_collection(mut rt, this, .Bodies) }
+pub fn HTMLTableElement_rows(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_collection(mut rt, this, .Rows) }
+pub fn HTMLTableSectionElement_rows(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_collection(mut rt, this, .SectionRows) }
+pub fn HTMLTableRowElement_cells(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_collection(mut rt, this, .Cells) }
+
+pub fn HTMLTableRowElement_row_index(d: dom.Document, this: base.NodeId) -> i32 {
+    let part = d.at(this).parent
+    let direct = html_tag(d, part) == "table"
+    if !direct && !(html_tag(d, part) is "thead" | "tbody" | "tfoot") { return -1 }
+    let table = if direct { part } else { d.at(part).parent }
+    if html_tag(d, table) != "table" { return -1 }
+    // Headings come first and footers last, wherever they are; see `table_rows`.
+    let rank = if direct { 1u32 } else { part_rank(d, part) }
+    let count = if direct { 0 } else { rows_before(d, part, this) }
+    let own = if direct { this } else { part }
+    let passed = false
+    let n = d.at(table).first
+    while n.is_some() {
+        if n == own { passed = true } else {
+            let r = part_rank(d, n)
+            if r < rank || r == rank && !passed { count += if r == 1 && d.is_element(n, base.atom.TR) { 1 } else { rows_before(d, n, base.NO_NODE) } }
+        }
+        n = d.at(n).next
+    }
+    count
+}
+/// Where the rows of a table's child stand in `table.rows`; 3 for a child that has none.
+priv fn part_rank(d: dom.Document, n: base.NodeId) -> u32 {
+    match html_tag(d, n) { "thead" => 0, "tbody" | "tr" => 1, "tfoot" => 2, _ => 3 }
+}
+pub fn HTMLTableRowElement_section_row_index(d: dom.Document, this: base.NodeId) -> i32 {
+    let p = d.at(this).parent
+    if html_tag(d, p) == "table" { return HTMLTableRowElement_row_index(d, this) }
+    if !(html_tag(d, p) is "thead" | "tbody" | "tfoot") { return -1 }
+    rows_before(d, p, this)
+}
+pub fn HTMLTableCellElement_cell_index(d: dom.Document, this: base.NodeId) -> i32 {
+    let p = d.at(this).parent
+    if html_tag(d, p) != "tr" { return -1 }
+    let count: i32 = 0
+    let c = d.at(this).prev
+    while c.is_some() {
+        if d.is_element(c, base.atom.TD) || d.is_element(c, base.atom.TH) { count += 1 }
+        c = d.at(c).prev
+    }
+    count
+}
+priv fn table_insert(mut rt: js.Runtime, owner: base.NodeId, kind: HtmlList, i: i32) -> base.NodeId fails { js.Throw } {
+    let nodes = html_list(rt.host.doc, owner, kind, "")
+    if i < -1 || (i >= 0 && i.to_u64() > nodes.len()) { let why = if i < -1 { "The index provided ($i) is less than -1." } else { "The index provided ($i) is greater than the number of ${if kind is .Cells { "cells in the row" } else if html_tag(rt.host.doc, owner) == "table" { "rows in the table" } else { "rows in the table section" }} (${nodes.len()})." }; fail dom_error(mut rt, "IndexSizeError", why) }
+    let before = nodes.get(i.to_u64()) ?? base.NO_NODE
+    let p = owner
+    if kind == .Rows {
+        if nodes.is_empty() {
+            let bodies = html_list(rt.host.doc, owner, .Bodies, "")
+            if bodies.is_empty() { p = HTMLTableElement_create_t_body(mut rt.host.doc, owner) }
+            else { p = bodies[bodies.len() - 1] }
+        } else {
+            let row = if before.is_none() { nodes[nodes.len() - 1] } else { before }
+            p = rt.host.doc.at(row).parent
+        }
+    }
+    let n = rt.host.doc.create_element(if kind == .Cells { "td" } else { "tr" })
+    rt.host.doc.insert(p, n, before)
+    n
+}
+priv fn table_remove(mut rt: js.Runtime, owner: base.NodeId, kind: HtmlList, i: i32) fails { js.Throw } {
+    let nodes = html_list(rt.host.doc, owner, kind, "")
+    if i == -1 && nodes.is_empty() { return }
+    let index = if i == -1 { nodes.len() - 1 } else { i.to_u64() }
+    if index >= nodes.len() { fail html_error(mut rt, "IndexSizeError") }
+    remove_node(mut rt, nodes[index])
+}
+
+pub fn HTMLTableElement_caption(d: dom.Document, this: base.NodeId) -> base.NodeId { table_part(d, this, "caption") }
+pub fn HTMLTableElement_set_caption(mut rt: js.Runtime, this: base.NodeId, v: base.NodeId) fails { js.Throw } { table_put(mut rt, this, "caption", v)? }
+pub fn HTMLTableElement_create_caption(mut rt: js.Runtime, this: base.NodeId) -> base.NodeId fails { js.Throw } { table_make(mut rt, this, "caption")? }
+pub fn HTMLTableElement_delete_caption(mut rt: js.Runtime, this: base.NodeId) { table_delete(mut rt, this, "caption") }
+
+pub fn HTMLTableElement_t_head(d: dom.Document, this: base.NodeId) -> base.NodeId { table_part(d, this, "thead") }
+pub fn HTMLTableElement_set_t_head(mut rt: js.Runtime, this: base.NodeId, v: base.NodeId) fails { js.Throw } { table_put(mut rt, this, "thead", v)? }
+pub fn HTMLTableElement_create_t_head(mut rt: js.Runtime, this: base.NodeId) -> base.NodeId fails { js.Throw } { table_make(mut rt, this, "thead")? }
+pub fn HTMLTableElement_delete_t_head(mut rt: js.Runtime, this: base.NodeId) { table_delete(mut rt, this, "thead") }
+
+pub fn HTMLTableElement_t_foot(d: dom.Document, this: base.NodeId) -> base.NodeId { table_part(d, this, "tfoot") }
+pub fn HTMLTableElement_set_t_foot(mut rt: js.Runtime, this: base.NodeId, v: base.NodeId) fails { js.Throw } { table_put(mut rt, this, "tfoot", v)? }
+pub fn HTMLTableElement_create_t_foot(mut rt: js.Runtime, this: base.NodeId) -> base.NodeId fails { js.Throw } { table_make(mut rt, this, "tfoot")? }
+pub fn HTMLTableElement_delete_t_foot(mut rt: js.Runtime, this: base.NodeId) { table_delete(mut rt, this, "tfoot") }
+
+pub fn HTMLTableElement_insert_row(mut rt: js.Runtime, this: base.NodeId, index: i32) -> base.NodeId fails { js.Throw } { table_insert(mut rt, this, .Rows, index)? }
+pub fn HTMLTableElement_delete_row(mut rt: js.Runtime, this: base.NodeId, index: i32) fails { js.Throw } { table_remove(mut rt, this, .Rows, index)? }
+
+pub fn HTMLTableSectionElement_insert_row(mut rt: js.Runtime, this: base.NodeId, index: i32) -> base.NodeId fails { js.Throw } { table_insert(mut rt, this, .SectionRows, index)? }
+pub fn HTMLTableSectionElement_delete_row(mut rt: js.Runtime, this: base.NodeId, index: i32) fails { js.Throw } { table_remove(mut rt, this, .SectionRows, index)? }
+
+pub fn HTMLTableRowElement_insert_cell(mut rt: js.Runtime, this: base.NodeId, index: i32) -> base.NodeId fails { js.Throw } { table_insert(mut rt, this, .Cells, index)? }
+pub fn HTMLTableRowElement_delete_cell(mut rt: js.Runtime, this: base.NodeId, index: i32) fails { js.Throw } { table_remove(mut rt, this, .Cells, index)? }

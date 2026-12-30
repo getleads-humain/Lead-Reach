@@ -1,0 +1,14 @@
+namespace css
+
+test "dense property index distinguishes old and new slots across byte wrap" {
+    let f = Fields {}
+    for i in 0..N_LONG { write_field(mut f,N_LONG - i - 1,.Num(i.to_f64())) }
+    for i in 0..N_LONG {
+        let p = N_LONG - i - 1
+        assert read_field(f,p) is .Some(.Num(n)) && n == i.to_f64()
+        write_field(mut f,p,.Num(p.to_f64()))
+    }
+    let ordered = ordered_keys(f)
+    for i in 0..N_LONG { assert ordered[i] == i }
+    for i in 0..N_LONG { assert read_field(f,i) is .Some(.Num(n)) && n == i.to_f64() }
+}

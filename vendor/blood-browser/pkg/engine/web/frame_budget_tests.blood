@@ -1,0 +1,10 @@
+namespace web
+
+test "settle: a frame from elsewhere that works without end is stopped, and the page goes on" {
+    let frame = "<iframe sandbox=allow-scripts srcdoc='<p>in</p><script>setTimeout(()=>{for(;;);},10)</script>'></iframe>"
+    let r = finished("$frame<p id=a>-</p><script>onload = () => setTimeout(() => { a.textContent = 'ready' }, 400)</script>", "a.textContent")?
+    assert !r.2 && r.3 == "\"ready\"" && r.0 < 4000
+    // Three of them don't use up the page's five seconds either.
+    let three = finished("$frame$frame$frame<p id=a>-</p><script>onload = () => setTimeout(() => { a.textContent = 'ready' }, 400)</script>", "a.textContent")?
+    assert !three.2 && three.3 == "\"ready\"" && three.0 < 5000
+}

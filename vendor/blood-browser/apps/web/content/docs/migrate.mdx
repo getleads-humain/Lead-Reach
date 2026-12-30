@@ -1,0 +1,86 @@
+---
+title: Move a Puppeteer script
+description: Switch from Browserless or a local Chrome launch and compare the result.
+---
+
+Keep your page steps and assertions. Change how you get a browser first.
+Run the same small job against both browsers before moving a whole suite.
+
+## Choose the connection
+
+| Starting point | What to change |
+| --- | --- |
+| [Browserless WebSocket](https://docs.browserless.io/browserql/session-management/puppeteer-playwright) | Replace the whole endpoint, including its path and query. Remove the old token and any provider-specific headers. Start a fresh context rather than reconnecting to a hosted session. |
+| Puppeteer launching Chrome | Replace `launch` with `connect`. Don't pass the Chrome executable, profile or launch flags. Disconnect when done instead of shutting down a shared service. |
+
+A provider's REST routes, BrowserQL queries and custom CDP commands
+aren't portable Puppeteer calls. For single HTTP jobs, use the
+[rendering service](/docs/service) instead. For saved login state, see
+[cookies and sessions](/docs/guides/sessions).
+
+## Start a private listener
+
+[Install Blood Browser](/docs/install). Run this on a private machine.
+Don't reuse a provider token. For shared machines, set up
+[authentication](/docs/security) first.
+
+```sh
+blood-browser serve --cdp --port "${CDP_PORT:-9222}"
+```
+
+Leave it running. A plain `serve` listener accepts HTTP render jobs,
+not DevTools connections. If you changed the port, export the same
+`CDP_PORT` in the client terminal.
+
+## Run one job two ways
+
+Use Node 24 and `puppeteer-core@26.3.0`. Save this as `compare.mjs`
+and run it with Node. The first call lets Puppeteer discover the
+WebSocket. The second uses its address directly. Keep just one in
+your application.
+
+```js
+import puppeteer from 'puppeteer-core';
+
+async function readCart(browser) {
+  const context = await browser.createBrowserContext();
+  try {
+    const page = await context.newPage();
+    await page.setContent('<button onclick="this.textContent=1">Add</button>');
+    await page.click('button');
+    return await page.$eval('button', button => button.textContent);
+  } finally {
+    await context.close();
+  }
+}
+
+async function check(options) {
+  const browser = await puppeteer.connect(options);
+  try {
+    const count = await readCart(browser);
+    if (count !== '1') throw new Error('Cart count: ' + count);
+    console.log(count);
+  } finally {
+    await browser.disconnect();
+  }
+}
+
+const port = process.env.CDP_PORT || 9222;
+const browserURL = `http://127.0.0.1:${port}`;
+await check({ browserURL });
+const response = await fetch(browserURL + '/json/version');
+if (!response.ok) throw new Error('Discovery: ' + response.status);
+const { webSocketDebuggerUrl } = await response.json();
+await check({ browserWSEndpoint: webSocketDebuggerUrl });
+```
+
+Expect two lines containing `1`. The same module runs against a Chrome
+DevTools listener. Discover the address again after a restart.
+
+## Move the rest
+
+If the page loads but an action fails, check [CDP coverage](/docs/cdp-support)
+and [wait for the result](/docs/guides/waiting) you care about. Verify
+[downloads](/docs/guides/files), popups and rendered output with your
+own pages. A successful connection doesn't establish browser parity.
+Stop the test listener with Ctrl+C.

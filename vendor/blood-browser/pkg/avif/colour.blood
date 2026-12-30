@@ -1,0 +1,367 @@
+/// Convert coded YUV to straight sRGB. Matrix coefficients and chroma
+/// range apply before the ICC profile, which overrides nclx primaries/TRC.
+namespace avif
+
+priv struct Profile {
+    mat:[f64;9] = [1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]
+    lut:Vec<f64> = []
+    gain:Vec<f64> = [],peak:f64 = 0.0,hlg:bool = false
+}
+priv fn fixed(mut r:Span,b:[u8]) -> f64 fails { Bad } { read(mut r,b,4)?.to_i32().to_f64()/65536.0 }
+priv fn curve(mut lut:Vec<f64>,b:[u8],move r:Span) fails { Bad } {
+    let ty = read(mut r,b,4)?
+    let _ = read(mut r,b,4)?
+    let v = read(mut r,b,4)?
+    let pars:[f64;7] = [1.0,1.0,0.0,0.0,0.0,0.0,0.0]
+    let kind = v>>16
+    if ty==0x70617261 {
+        let n:[u64;5] = [1,3,4,5,7]
+        if kind>4 { fail .Invalid }
+        for i in 0..n[kind] { pars[i] = fixed(mut r,b)? }
+        if kind==1 || kind==2 {
+            if pars[1]==0.0 { fail .Invalid }
+            pars[4] = -pars[2]/pars[1]
+            if kind==2 { pars[5] = pars[3]; pars[6] = pars[3]; pars[3] = 0.0 }
+        }
+    } else if ty==0x63757276 {
+        if v*2>r.end-r.pos { fail .Invalid }
+        if v==1 { pars[0] = read(mut r,b,2)?.to_f64()/256.0 }
+    } else { fail .Invalid }
+    if pars[0]<=0.0 || pars[0]>16.0 { fail .Invalid }
+    for i in 0u64..4096 {
+        let x = i.to_f64()/4095.0
+        if ty==0x63757276 && v>1 {
+            let index = i*(v-1)
+            let at = Span { pos:r.pos+2*(index/4095),end:r.end }
+            let a = read(mut at,b,2)?.to_f64()
+            let c = if i==4095 { a } else { read(mut at,b,2)?.to_f64() }
+            lut.push((a+(c-a)*(index%4095).to_f64()/4095.0)/65535.0)
+        } else {
+            let val = if x<pars[4] { x*pars[3]+pars[6] }
+                else { std.f64.pow(std.num.max(0.0,pars[1]*x+pars[2]),pars[0])+pars[5] }
+            if !std.f64.is_finite(val) || val< -2.0 || val>8.0 { fail .Invalid }
+            lut.push(val)
+        }
+    }
+}
+priv fn icc_profile(b:[u8]) -> Profile fails { Bad } {
+    if b.len()<132 || b.len()>4194304 || !b[16..24].eq(b"RGB XYZ ") || !b[36..40].eq(b"acsp") { fail .Invalid }
+    let r = Span { pos:128,end:b.len() }
+    let count = read(mut r,b,4)?
+    if count>1024 { fail .Invalid }
+    let tags:[Span;6] = [Span {};6]
+    for i in 0..count {
+        let name = read(mut r,b,4)?
+        let pos = read(mut r,b,4)?
+        let size = read(mut r,b,4)?
+        if pos+size>b.len() { fail .Invalid }
+        let k:u64 = match name {
+            0x7258595a=>0,0x6758595a=>1,0x6258595a=>2
+            0x72545243=>3,0x67545243=>4,0x62545243=>5
+            _=>6
+        }
+        if k<6 { tags[k] = Span { pos,end:pos+size } }
+    }
+    let profile = Profile {}
+    for p in 0u64..3 {
+        let xyz = tags[p]
+        if read(mut xyz,b,4)?!=0x58595a20 { fail .Invalid }
+        let _ = read(mut xyz,b,4)?
+        let x = fixed(mut xyz,b)?
+        let y = fixed(mut xyz,b)?
+        let z = fixed(mut xyz,b)?
+        // ICC PCS is D50, not D65.
+        profile.mat[p] = 3.1338561*x-1.6168667*y-0.4906146*z
+        profile.mat[3+p] = -0.9787684*x+1.9161415*y+0.0334540*z
+        profile.mat[6+p] = 0.0719453*x-0.2289914*y+1.4052427*z
+        curve(mut profile.lut,b,tags[3+p])?
+    }
+    profile
+}
+priv fn profile_for(c:Colour,icc:Span,b:[u8]) -> Profile {
+    if icc.end>icc.pos {
+        if (try icc_profile(b[icc.pos..icc.end])) is .Ok(p) { return p.clone() }
+    }
+    let prof = Profile {}
+    if c.prim==9 {
+        prof.mat = [1.660491,-0.587641,-0.072850,-0.12455,1.132900,-0.008350,-0.018151,-0.100579,1.118730]
+    } else if c.prim==12 {
+        prof.mat = [1.22494,-0.22494,0.0,-0.042057,1.042057,0.0,-0.019638,-0.078636,1.098274]
+    } else if c.transfer==2 || c.transfer==13 || c.transfer==1 || c.transfer==6 { return prof }
+    if c.transfer==16 || c.transfer==18 { shoulder(mut prof,c.peak); prof.hlg = c.transfer==18 }
+    let tr:color.Transfer = match c.transfer {
+        4=>.Gamma22,8=>.Linear,16=>.Pq,18=>.Hlg,_=>.Srgb
+    }
+    for p in 0u64..3 {
+        // PQ is absolute (10,000 cd/m²); SDR diffuse white is 203 cd/m².
+        let gain:f64 = if c.transfer==16 { 10000.0/203.0 } else if c.transfer==18 { 1000.0/203.0 } else { 1.0 }
+        for i in 0u64..4096 { prof.lut.push(gain*tr.decode(i.to_f64()/4095.0)) }
+    }
+    prof
+}
+priv fn unit(x:f64) -> f64 { std.num.clamp(x,0.0,1.0) }
+priv fn byte(x:f64) -> u8 { (unit(x)*255.0+0.5).to_u8() }
+priv fn convert(prof:Profile,r:f64,g:f64,b:f64) -> [u8;3] {
+    if prof.lut.is_empty() { return [byte(r),byte(g),byte(b)] }
+    let x = prof.lut[(unit(r)*4095.0+0.5).to_u64()]
+    let y = prof.lut[4096+(unit(g)*4095.0+0.5).to_u64()]
+    let z = prof.lut[8192+(unit(b)*4095.0+0.5).to_u64()]
+    let out:[u8;3] = [0;3]
+    let linear:[f64;3] = [0.0;3]
+    let srgb:color.Transfer = .Srgb
+    for i in 0u64..3 {
+        linear[i] = x*prof.mat[i*3]+y*prof.mat[i*3+1]+z*prof.mat[i*3+2]
+    }
+    let gain = if prof.gain.is_empty() { 1.0 } else { tone(prof,linear[0],linear[1],linear[2]) }
+    for i in 0u64..3 {
+        out[i] = byte(srgb.encode(unit(gain*linear[i])))
+    }
+    out
+}
+
+/// Apply an RGB matrix/TRC ICC profile to straight pixels. Unsupported
+/// or malformed profiles leave the original samples unchanged, and so does
+/// one that is sRGB but for rounding, as most are.
+pub fn apply_icc(mut rgba:[u8],icc:[u8]) {
+    let prof = icc_profile(icc) catch { Bad.Invalid => return }
+    let same = true
+    for i in 0u64..52 {
+        let v = (i*5).to_u8()
+        let at:[u8;3] = match i%4 { 0=>[v,v,v],1=>[v,0,0],2=>[0,v,0],_=>[255-v,v/2,v] }
+        let got = convert(prof,at[0].to_f64()/255.0,at[1].to_f64()/255.0,at[2].to_f64()/255.0)
+        for k in 0u64..3 { if got[k].to_i32()-at[k].to_i32()>1 || at[k].to_i32()-got[k].to_i32()>1 { same = false } }
+    }
+    if same { return }
+    let lin:Vec<f64> = []
+    for p in 0u64..3 { for i in 0u64..256 { lin.push(prof.lut[p*4096+(i.to_f64()/255.0*4095.0+0.5).to_u64()]) } }
+    map_pixels(mut rgba,lin,prof.mat)
+}
+
+/// Straight pixels through a table of 256 linear values for each channel and a matrix to linear sRGB.
+pub fn map_pixels(mut rgba:[u8],lin:[f64],mat:[f64;9]) {
+    if lin.len()<768 { return }
+    // Fine enough for the steep start of the sRGB curve: half a step at most.
+    let out:Vec<u8> = Vec.with_capacity(16385)
+    let srgb:color.Transfer = .Srgb
+    for i in 0u64..16385 { out.push(byte(srgb.encode(i.to_f64()/16384.0))) }
+    let m:[f32;9] = [0.0;9]
+    for i in 0u64..9 { m[i] = mat[i].to_f32() }
+    let t:Vec<f32> = [x.to_f32() for x in lin]
+    let last:u32 = 0
+    let seen = false
+    let mapped:[u8;3] = [0;3]
+    for i in 0..rgba.len()/4 {
+        let j = i*4
+        let key = rgba[j].to_u32()|(rgba[j+1].to_u32()<<8)|(rgba[j+2].to_u32()<<16)
+        if !seen || key!=last {
+            let x = t[rgba[j].to_u64()]
+            let y = t[256+rgba[j+1].to_u64()]
+            let z = t[512+rgba[j+2].to_u64()]
+            for k in 0u64..3 {
+                let v = x*m[k*3]+y*m[k*3+1]+z*m[k*3+2]
+                mapped[k] = out[(std.num.clamp(v,0.0f32,1.0f32)*16384.0+0.5).to_u64()]
+            }
+            last = key
+            seen = true
+        }
+        rgba[j] = mapped[0]
+        rgba[j+1] = mapped[1]
+        rgba[j+2] = mapped[2]
+    }
+}
+priv fn sample_uv(img:Planar,p:u64,x:u64,y:u64) -> f64 {
+    let w = (img.w+img.sx)>>img.sx
+    let h = (img.h+img.sy)>>img.sy
+    let i = x>>img.sx
+    let j = y>>img.sy
+    let a = img.px[p][w*j+i].to_f64()
+    if img.sx==0 { return a }
+    let u = if x%2==0 { std.num.max(1,i)-1 } else { std.num.min(w-1,i+1) }
+    let b = img.px[p][w*j+u].to_f64()
+    if img.sy==0 { return (3.0*a+b)*0.25 }
+    let v = if y%2==0 { std.num.max(1,j)-1 } else { std.num.min(h-1,j+1) }
+    (9.0*a+3.0*(b+img.px[p][w*v+i].to_f64())+img.px[p][w*v+u].to_f64())/16.0
+}
+priv fn rgba(info:Info,img:Planar,b:[u8]) -> image.Image {
+    let c = if info.color.nclx { info.color } else { img.color }
+    if c.prim==2 { c.prim = img.color.prim }
+    if c.transfer==2 { c.transfer = img.color.transfer }
+    if c.matrix==2 { c.matrix = img.color.matrix }
+    c.peak = info.color.peak
+    // H.273 matrix 12 takes its luma weights from the primaries.
+    // Chrome converts these YUV samples but does not tag the resulting
+    // RGB surface with the nclx color space. A real ICC still wins.
+    let tag = if info.web && c.matrix==12 { Colour {} } else { c }
+    let profile = profile_for(tag,info.color.icc,b)
+    let w = info.w.to_u64()
+    let h = info.h.to_u64()
+    let px:Vec<u8> = Vec.with_capacity(4*w*h)
+    let max = ((1u64<<img.depth)-1).to_f64()
+    let scale = (1u64<<(img.depth-8)).to_f64()
+    let y0 = if c.full { 0.0 } else { 16.0*scale }
+    let yr = if c.full { max } else { 219.0*scale }
+    let cr = if c.full { max } else { 224.0*scale }
+    let derived:(f64,f64) = match c.prim {
+        1=>(0.21263901,0.07219232),4=>(0.29896662,0.11461217),
+        5=>(0.22200431,0.07134092),6|7=>(0.21237636,0.08656378),
+        9=>(0.26270021,0.05930172),11=>(0.20949168,0.06891307),
+        12=>(0.22897456,0.07928691),_=>(0.299,0.114)
+    }
+    let kr:f64 = match c.matrix { 1=>0.2126,9|10=>0.2627,12=>derived.0,4=>0.30,7=>0.212,_=>0.299 }
+    let kb:f64 = match c.matrix { 1=>0.0722,9|10=>0.0593,12=>derived.1,4=>0.11,7=>0.087,_=>0.114 }
+    let fast = (profile.lut.is_empty() || img.depth==8) && !info.prem && img.px.len()>=3 && (c.matrix==1 || c.matrix==2 || c.matrix==5 || c.matrix==6 || c.matrix==9)
+    let m = matrix_q6(c,kr,kb)
+    for i in 0..h {
+        for j in 0..w {
+            let tx = if info.mirror==1 { w-1-j } else { j }
+            let ty = if info.mirror==0 { h-1-i } else { i }
+            let xy = match info.angle {
+                1=>(h-1-ty,tx),2=>(w-1-tx,h-1-ty),3=>(ty,w-1-tx),_=>(tx,ty)
+            }
+            let x = xy.0+info.x
+            let y = xy.1+info.y
+            let k = y*img.w+x
+            let a = if info.alpha { img.px[img.px.len()-1][k].to_f64()/max } else { 1.0 }
+            if img.px.len()<3 && c.full && profile.lut.is_empty() && !info.prem {
+                let gray = (img.px[0][k]>>(img.depth-8).to_u16()).to_u8()
+                px.push(gray); px.push(gray); px.push(gray); px.push(byte(a))
+                continue
+            }
+            if fast {
+                let rgb = rgb_q6(img,m,x,y,k)
+                if !profile.lut.is_empty() {
+                    rgb = convert(profile,rgb[0].to_f64()/255.0,rgb[1].to_f64()/255.0,rgb[2].to_f64()/255.0)
+                }
+                px.push(rgb[0]); px.push(rgb[1]); px.push(rgb[2]); px.push(byte(a))
+                continue
+            }
+            let luma = (img.px[0][k].to_f64()-y0)/yr
+            let red = luma
+            let green = luma
+            let blue = luma
+            if img.px.len()>=3 {
+                let u = sample_uv(img,1,x,y)
+                let v = sample_uv(img,2,x,y)
+                if c.matrix==0 { blue = (u-y0)/yr; red = (v-y0)/yr }
+                else {
+                    let cb = (u-128.0*scale)/cr
+                    let cv = (v-128.0*scale)/cr
+                    if c.matrix==8 { red = luma-cb+cv; green = luma+cb; blue = luma-cb-cv }
+                    else {
+                        red = luma+2.0*(1.0-kr)*cv
+                        blue = luma+2.0*(1.0-kb)*cb
+                        green = (luma-kr*red-kb*blue)/(1.0-kr-kb)
+                    }
+                }
+            }
+            if info.prem && a>0.0 { red /= a; green /= a; blue /= a }
+            let rgb = convert(profile,red,green,blue)
+            px.push(rgb[0])
+            px.push(rgb[1])
+            px.push(rgb[2])
+            px.push(byte(a))
+        }
+    }
+    image.Image { w:info.w,h:info.h,pixels:move px }
+}
+pub fn decode(b:[u8]) -> Option<image.Image> {
+    let r = unpack(b,false) catch { Bad.Invalid => return .None }
+    .Some(rgba(r.0,r.1,b))
+}
+
+/// SDR target of the SMPTE ST 2094-50 Annex C reference-white operator.
+/// Eight knots along a quadratic highlight shoulder define a cubic
+/// Hermite spline of log gain. Tabulate it once, not per output pixel.
+priv fn shoulder(mut prof:Profile,peak:u64) {
+    let ratio = (if peak==0 { 1000.0 } else { peak.to_f64() })/203.0
+    if ratio<=1.0 { return }
+    prof.peak = ratio
+    let white = 1.0-0.5*unit(std.f64.ln(ratio)/std.f64.ln(1000.0/203.0))
+    let bx = 1.3*(1.0/white-1.0)
+    let by = 1.3*(1.0-white)
+    let ax = ratio-1.0-bx
+    let ay = 1.0-white-by
+    let xs:[f64;8] = [0.0;8]
+    let ys:[f64;8] = [0.0;8]
+    let ms:[f64;8] = [0.0;8]
+    for i in 0u64..8 {
+        let t = i.to_f64()/7.0
+        let x = 1.0+t*(bx+t*ax)
+        let y = white+t*(by+t*ay)
+        xs[i] = x
+        ys[i] = std.f64.ln(y/x)
+        ms[i] = (by+2.0*t*ay)/(bx+2.0*t*ax)/y-1.0/x
+    }
+    let i:u64 = 0
+    for j in 0u64..4097 {
+        let x = ratio*j.to_f64()/4096.0
+        if x<1.0 { prof.gain.push(white); continue }
+        while i<6 && x>xs[i+1] { i += 1 }
+        let h = xs[i+1]-xs[i]
+        let u = (x-xs[i])/h
+        let v = 1.0-u
+        let g = v*v*((1.0+2.0*u)*ys[i]+h*u*ms[i])+u*u*((1.0+2.0*v)*ys[i+1]-h*v*ms[i+1])
+        prof.gain.push(std.f64.exp(g))
+    }
+}
+priv fn tone(prof:Profile,r:f64,g:f64,b:f64) -> f64 {
+    // Gain is based on maximum component in linear BT.2020.
+    let x = 0.627404*r+0.329283*g+0.043313*b
+    let y = 0.069097*r+0.919540*g+0.011362*b
+    let z = 0.016392*r+0.088013*g+0.895595*b
+    let factor = if prof.hlg { std.f64.pow(unit((0.2627*x+0.6780*y+0.0593*z)*0.203),0.2) } else { 1.0 }
+    let v = std.num.max(0.0,std.num.max(x,std.num.max(y,z))*factor)
+    if v>=prof.peak { return factor/v }
+    let k = v*4096.0/prof.peak
+    let i = std.num.min(4095,k.to_u64())
+    factor*(prof.gain[i]+(k-i.to_f64())*(prof.gain[i+1]-prof.gain[i]))
+}
+
+/// Chrome's SDR YUV conversion quantizes chroma to bytes and uses Q6
+/// matrix products. The blue multiplier saturates at 2.0 even in limited
+/// range; a floating point matrix otherwise gives visibly different blues.
+@derive(Copy)
+priv struct YuvMatrix { gain:i32,bias:i32,rv:i32,gu:i32,gv:i32,bu:i32 }
+priv fn matrix_q6(c:Colour,kr:f64,kb:f64) -> YuvMatrix {
+    let scale:f64 = if c.full { 128.0 } else { 128.0*255.0/224.0 }
+    let rv = scale*(1.0-kr)
+    let bu = scale*(1.0-kb)
+    let kg = 1.0-kr-kb
+    YuvMatrix {
+        gain:if c.full { 16320 } else if c.matrix==9 { 19003 } else { 18997 }
+        bias:if c.full { 32 } else { -1160 }
+        rv:(rv+0.5).to_i32(),bu:std.num.min(128,(bu+0.5).to_i32())
+        gu:(bu*kb/kg+0.5).to_i32(),gv:(rv*kr/kg+0.5).to_i32()
+    }
+}
+@inline @overflow(wrap)
+priv fn chroma_byte(img:Planar,p:u64,x:u64,y:u64) -> i32 {
+    if img.depth==12 && img.sy==1 { return (img.px[p][(y/2)*((img.w+1)/2)+x/2].to_i32()>>4)-128 }
+    if img.depth==12 && img.sx==1 {
+        let w = (img.w+1)/2
+        let a = x/2
+        let b = if x%2==0 { std.num.max(1,a)-1 } else { std.num.min(w-1,a+1) }
+        let v = img.px[p][y*w+a].to_i32()>>4
+        let u = img.px[p][y*w+b].to_i32()>>4
+        return ((3*v+u+2)>>2)-128
+    }
+    ((sample_uv(img,p,x,y)+0.5).to_i32()>>(img.depth.to_i32()-8))-128
+}
+@inline @overflow(wrap)
+priv fn rgb_q6(img:Planar,m:YuvMatrix,x:u64,y:u64,k:u64) -> [u8;3] {
+    let v = img.px[0][k].to_i32()
+    let y16 = if img.depth==8 { v*257 } else if img.depth==10 { (v<<6)|(v>>4) }
+        else if img.sy==1 { (v<<4)|(v>>8) } else { (v>>4)*257 }
+    let l = ((y16*m.gain)>>16)+m.bias
+    let cb = chroma_byte(img,1,x,y)
+    let cr = chroma_byte(img,2,x,y)
+    [std.num.clamp((l+cr*m.rv)>>6,0,255).to_u8(),
+     std.num.clamp((l-cb*m.gu-cr*m.gv)>>6,0,255).to_u8(),
+     std.num.clamp((l+cb*m.bu)>>6,0,255).to_u8()]
+}
+
+/// As decode, but ignore invalid or off-origin clean apertures for paint.
+pub fn decode_web(b:[u8]) -> Option<image.Image> {
+    let r = unpack(b,true) catch { Bad.Invalid => return .None }
+    .Some(rgba(r.0,r.1,b))
+}

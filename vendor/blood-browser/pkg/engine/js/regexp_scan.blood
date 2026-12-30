@@ -1,0 +1,277 @@
+/// Loops over text, for Latin-1 (`u8`) and UTF-16 (`u16`) code units. Every bound is checked here
+/// once: `to` never exceeds the text.
+namespace js.regexp
+
+/// A code unit of the input. Matching is compiled once for each kind.
+pub trait Unit {
+    /// The unit at `i`, which must be inside.
+    fn at(xs: [Self], i: u64) -> u32;
+    /// Whether surrogates can occur.
+    fn pairs() -> bool;
+    /// The end of the run of members of `class` that starts at `from`, at most `to`.
+    fn run(r: Regex, class: u32, xs: [Self], from: u64, to: u64) -> u64;
+    /// The first `c` in `from..to`, or `to`.
+    fn find(xs: [Self], from: u64, to: u64, c: u32) -> u64;
+    /// The first place in `from..to` where all of `want` stands (two units or more), or `to`.
+    fn find_text(xs: [Self], from: u64, to: u64, want: [u16]) -> u64;
+}
+
+@inline
+@overflow(wrap)
+priv fn in_bits(r: Regex, class: u32, c: u32) -> bool {
+    ((r.bits[(class * 4 + (c >> 6)).to_u64()] >> (c & 63)) & 1) != 0
+}
+
+@inline
+@overflow(wrap)
+priv fn in_class(r: Regex, class: u32, c: u32) -> bool {
+    if c < 256 { in_bits(r, class, c) } else { in_wide(r, class, c) }
+}
+
+@overflow(wrap)
+priv fn in_wide(r: Regex, class: u32, c: u32) -> bool {
+    let w: Wide = r.wide[class.to_u64()]
+    if w.kind < 2 { return w.kind == 1 }
+    let b: [u32] = r.ranges
+    let lo: u64 = w.from.to_u64()
+    let hi: u64 = w.to.to_u64()
+    if hi > b.len() { return false }
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1
+        if b[mid] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    ((lo - w.from.to_u64()) & 1) == 1
+}
+
+impl Unit for u8 {
+    @inline
+    fn at(xs: [u8], i: u64) -> u32 { xs[i].to_u32() }
+
+    @inline
+    fn pairs() -> bool { false }
+
+    @overflow(wrap)
+    fn run(r: Regex, class: u32, xs: [u8], from: u64, to: u64) -> u64 {
+        let end: u64 = if to < xs.len() { to } else { xs.len() }
+        let i: u64 = from
+        let bits: [u64] = r.bits
+        let row: u64 = class.to_u64() * 4
+        if row + 4 > bits.len() { return from }
+        let near: u64 = if end - i > 8 && i < end { i + 8 } else { end }
+        while i < near {
+            let c: u8 = xs[i]
+            if ((bits[row + (c >> 6).to_u64()] >> (c & 63).to_u64()) & 1) == 0 { return i }
+            i += 1
+        }
+        if i + 32 <= end {
+            let t: u64 = class.to_u64() * 64
+            let low: simd<u8, 32> = std.simd.u8x32.load_slice(r.shuffle, t)
+            let high: simd<u8, 32> = std.simd.u8x32.load_slice(r.shuffle, t + 32)
+            let bit: simd<u8, 32> = std.simd.u8x32.from_array([
+                1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
+                1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
+            ])
+            let nibble: simd<u8, 32> = std.simd.u8x32.splat(15)
+            let half: simd<u8, 32> = std.simd.u8x32.splat(128)
+            let zero: simd<u8, 32> = std.simd.u8x32.splat(0)
+            while i + 32 <= end {
+                let v: simd<u8, 32> = std.simd.u8x32.load_slice(xs, i)
+                let lo: simd<u8, 32> = v & nibble
+                let rows: simd<u8, 32> = std.simd.u8x32.select(v < half, std.simd.u8x32.swizzle(low, lo), std.simd.u8x32.swizzle(high, lo))
+                let hit: simd<u8, 32> = rows & std.simd.u8x32.swizzle(bit, (v >> std.simd.u8x32.splat(4)) & nibble)
+                let miss: u32 = (hit == zero).bitmask()
+                if miss != 0 { return i + miss.trailing_zeros().to_u64() }
+                i += 32
+            }
+        }
+        while i < end {
+            let c: u8 = xs[i]
+            if ((bits[row + (c >> 6).to_u64()] >> (c & 63).to_u64()) & 1) == 0 { return i }
+            i += 1
+        }
+        i
+    }
+
+    @overflow(wrap)
+    fn find(xs: [u8], from: u64, to: u64, c: u32) -> u64 {
+        if c > 255 { return to }
+        let end: u64 = if to < xs.len() { to } else { xs.len() }
+        let b: u8 = c.to_u8()
+        let i: u64 = from
+        let want: simd<u8, 32> = std.simd.u8x32.splat(b)
+        while i + 32 <= end {
+            let m: u32 = (std.simd.u8x32.load_slice(xs, i) == want).bitmask()
+            if m != 0 { return i + m.trailing_zeros().to_u64() }
+            i += 32
+        }
+        while i < end {
+            if xs[i] == b { return i }
+            i += 1
+        }
+        to
+    }
+
+    @overflow(wrap)
+    fn find_text(xs: [u8], from: u64, to: u64, want: [u16]) -> u64 {
+        let end: u64 = if to < xs.len() { to } else { xs.len() }
+        let n: u64 = want.len()
+        if n < 2 { return from }
+        for u in want {
+            if u > 255 { return to }
+        }
+        let i: u64 = from
+        let first: simd<u8, 32> = std.simd.u8x32.splat(want[0].to_u8())
+        let last: simd<u8, 32> = std.simd.u8x32.splat(want[n - 1].to_u8())
+        while i + n + 31 <= end {
+            let a: simd<u8, 32> = std.simd.u8x32.load_slice(xs, i)
+            let b: simd<u8, 32> = std.simd.u8x32.load_slice(xs, i + n - 1)
+            let m: u32 = ((a == first) & (b == last)).bitmask()
+            while m != 0 {
+                let k: u64 = i + m.trailing_zeros().to_u64()
+                if same_text(xs, k, want) { return k }
+                m = m & (m - 1)
+            }
+            i += 32
+        }
+        while i + n <= end {
+            if same_text(xs, i, want) { return i }
+            i += 1
+        }
+        to
+    }
+}
+
+impl Unit for u16 {
+    @inline
+    fn at(xs: [u16], i: u64) -> u32 { xs[i].to_u32() }
+
+    @inline
+    fn pairs() -> bool { true }
+
+    @overflow(wrap)
+    fn run(r: Regex, class: u32, xs: [u16], from: u64, to: u64) -> u64 {
+        let end: u64 = if to < xs.len() { to } else { xs.len() }
+        let bits: [u64] = r.bits
+        let row: u64 = class.to_u64() * 4
+        if row + 4 > bits.len() { return from }
+        let i: u64 = from
+        while i < end {
+            let c: u32 = xs[i].to_u32()
+            if c < 256 {
+                if ((bits[row + (c >> 6).to_u64()] >> (c & 63).to_u64()) & 1) == 0 { return i }
+            } else if !in_wide(r, class, c) {
+                return i
+            }
+            i += 1
+        }
+        i
+    }
+
+    @overflow(wrap)
+    fn find(xs: [u16], from: u64, to: u64, c: u32) -> u64 {
+        if c > 0xFFFF { return to }
+        let end: u64 = if to < xs.len() { to } else { xs.len() }
+        let b: u16 = c.to_u16()
+        let i: u64 = from
+        let want: simd<u16, 16> = std.simd.u16x16.splat(b)
+        while i + 16 <= end {
+            let m: u32 = (std.simd.u16x16.load_slice(xs, i) == want).bitmask()
+            if m != 0 { return i + m.trailing_zeros().to_u64() }
+            i += 16
+        }
+        while i < end {
+            if xs[i] == b { return i }
+            i += 1
+        }
+        to
+    }
+
+    @overflow(wrap)
+    fn find_text(xs: [u16], from: u64, to: u64, want: [u16]) -> u64 {
+        let end: u64 = if to < xs.len() { to } else { xs.len() }
+        let n: u64 = want.len()
+        if n < 2 { return from }
+        let i: u64 = from
+        let first: simd<u16, 16> = std.simd.u16x16.splat(want[0])
+        let last: simd<u16, 16> = std.simd.u16x16.splat(want[n - 1])
+        while i + n + 15 <= end {
+            let a: simd<u16, 16> = std.simd.u16x16.load_slice(xs, i)
+            let b: simd<u16, 16> = std.simd.u16x16.load_slice(xs, i + n - 1)
+            let m: u32 = ((a == first) & (b == last)).bitmask()
+            while m != 0 {
+                let k: u64 = i + m.trailing_zeros().to_u64()
+                if same_text(xs, k, want) { return k }
+                m = m & (m - 1)
+            }
+            i += 16
+        }
+        while i + n <= end {
+            if same_text(xs, i, want) { return i }
+            i += 1
+        }
+        to
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn same_text<T: Unit>(xs: [T], at: u64, want: [u16]) -> bool {
+    if at + want.len() > xs.len() { return false }
+    for i in 0..want.len() {
+        if T.at(xs, at + i) != want[i].to_u32() { return false }
+    }
+    true
+}
+
+/// The code point at `i`, which must be inside; half a pair is a character of its own.
+@inline
+@overflow(wrap)
+priv fn point_at<T: Unit>(xs: [T], i: u64) -> u32 {
+    let c: u32 = T.at(xs, i)
+    if T.pairs() && c >= 0xD800 && c < 0xDC00 && i + 1 < xs.len() {
+        let d: u32 = T.at(xs, i + 1)
+        if d >= 0xDC00 && d < 0xE000 { return 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00) }
+    }
+    c
+}
+
+/// The code point that ends at `i`, which must not be 0.
+@inline
+@overflow(wrap)
+priv fn point_before<T: Unit>(xs: [T], i: u64) -> u32 {
+    let d: u32 = T.at(xs, i - 1)
+    if T.pairs() && d >= 0xDC00 && d < 0xE000 && i >= 2 {
+        let c: u32 = T.at(xs, i - 2)
+        if c >= 0xD800 && c < 0xDC00 { return 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00) }
+    }
+    d
+}
+
+/// Whether `i` is between the halves of a surrogate pair.
+@inline
+@overflow(wrap)
+priv fn splits_pair<T: Unit>(xs: [T], i: u64) -> bool {
+    if !T.pairs() || i == 0 || i >= xs.len() { return false }
+    let c: u32 = T.at(xs, i - 1)
+    let d: u32 = T.at(xs, i)
+    c >= 0xD800 && c < 0xDC00 && d >= 0xDC00 && d < 0xE000
+}
+
+@derive(Copy)
+priv struct Points { end: u64, count: u32, floor: u64 }
+
+/// A run of code points: its end, how many (`most` at most), and the place after `least` of them.
+@overflow(wrap)
+priv fn run_points<T: Unit>(r: Regex, class: u32, xs: [T], from: u64, least: u32, most: u32) -> Points {
+    let i: u64 = from
+    let n: u32 = 0
+    let floor: u64 = from
+    while i < xs.len() && n < most {
+        let c: u32 = point_at(xs, i)
+        if !in_class(r, class, c) { break }
+        i += width(c)
+        n += 1
+        if n == least { floor = i }
+    }
+    Points { end: i, count: n, floor }
+}

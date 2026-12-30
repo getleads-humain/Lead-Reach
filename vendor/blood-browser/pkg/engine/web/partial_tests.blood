@@ -1,0 +1,112 @@
+namespace web
+
+test "partial geometry reads do not force or publish a stale tree" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Demand
+    rt.host.o.trace_layout = true
+    lab(mut rt,"<!doctype html><div id=a style='width:121px;height:53px'>hello</div><div hidden><p id=b>hidden</p></div>")
+    assert run(mut rt,"document.documentElement.clientWidth === innerWidth") == "true"
+    assert run(mut rt,"getComputedStyle(a).top") == "auto"
+    assert run(mut rt,"getComputedStyle(a).width") == "121px"
+    assert run(mut rt,"getComputedStyle(a).height") == "53px"
+    assert run(mut rt,"b.offsetWidth + b.getBoundingClientRect().height") == "0"
+    assert run(mut rt,"document.createElement('span').getClientRects().length") == "0"
+    assert rt.host.clock.layouts.is_empty() && rt.host.view.layout_dirty
+    assert run(mut rt,"a.offsetWidth") == "121"
+    assert rt.host.clock.layouts.len() == 1
+    assert run(mut rt,"a.remove(); a.offsetWidth") == "0"
+    assert rt.host.view.layout_dirty
+    assert run(mut rt,"document.body.appendChild(a); a.offsetHeight") == "53"
+    assert rt.host.clock.layouts.len() == 2
+}
+
+test "partial reads fall back for stretched tracks and min-width constraints" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Demand
+    rt.host.o.check_layout = true
+    rt.host.o.trace_layout = true
+    lab(mut rt,"<!doctype html><div id=a style='width:25px;min-width:50px'>one</div><div style='display:flex;width:80px'><div id=b style='width:200px'>x</div></div>")
+    assert run(mut rt,"getComputedStyle(a).width") == "50px"
+    assert run(mut rt,"getComputedStyle(b).width") == "80px"
+    assert rt.host.clock.layouts.len() == 1
+}
+
+test "a background-only response doesn't invalidate the clean tree" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.layout_mode = .Demand
+    h.o.visuals = true
+    h.o.check_layout = true
+    h.set_content("<!doctype html><div>word</div>", "https://example.test/a")
+    h.ensure_layout()
+    let ix = h.want_image("https://example.test/paint.svg")
+    image_arrived(mut h,ix,.Some(std.bytes.of_str("<svg width='10' height='20'></svg>")),"image/svg+xml")
+    assert h.images[ix].state is .Done
+    assert !h.view.layout_dirty
+}
+
+test "paint-only animation samples retain lines but a width sample invalidates" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Demand
+    rt.host.o.trace_layout = true
+    rt.host.o.check_layout = true
+    lab(mut rt,"<!doctype html><div id=a>one two</div><div id=b>words</div>")
+    assert run(mut rt,"var anim=a.animate([{opacity:0},{opacity:1}],1000); anim.pause(); anim.currentTime=100; a.offsetHeight > 0") == "true"
+    let count = rt.host.clock.layouts.len()
+    assert run(mut rt,"anim.currentTime=500; a.offsetHeight > 0") == "true"
+    assert rt.host.clock.layouts.len() == count
+    assert run(mut rt,"var grow=b.animate([{width:'100px'},{width:'200px'}],1000); grow.pause(); grow.currentTime=500; b.offsetWidth") == "150"
+    assert rt.host.clock.layouts.len() > count
+}
+
+test "repeated inline and range queries follow only live fragments, in line order" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Demand
+    let html = "<!doctype html><div id=a style='width:130px'>"
+    for _ in 0..160 { html.push("<span>prefix </span>") }
+    html.push("<span id=b>long text abc אבג with more than one line</span></div>")
+    lab(mut rt,html)
+    let script = """
+        (() => {
+          let r = document.createRange();
+          r.selectNodeContents(b);
+          function rects(list) {return Array.from(list,x=>[x.x,x.y,x.width,x.height])}
+          return JSON.stringify([rects(b.getClientRects()),rects(r.getClientRects()),b.offsetLeft,b.offsetTop])
+        })()
+        """
+    rt.host.o.layout_mode = .Current
+    let slow = run(mut rt,script)
+    assert !slow.starts_with("threw")
+    rt.host.o.layout_mode = .Demand
+    assert run(mut rt,script) == slow
+    assert !rt.host.view.inline_reads.links.is_empty()
+    assert run(mut rt,script) == slow
+    let _ = run(mut rt,"a.style.width='500px'; a.offsetWidth")
+    assert rt.host.view.inline_reads.links.is_empty()
+    rt.host.o.layout_mode = .Current
+    let wide = run(mut rt,script)
+    assert wide != slow
+    rt.host.o.layout_mode = .Demand
+    assert run(mut rt,script) == wide
+}
+
+test "background completion invalidates a node index made before detached allocation" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.layout_mode = .Demand
+    h.o.visuals = true
+    h.o.check_layout = true
+    h.set_content("<!doctype html><div>text</div>", "https://example.test/a")
+    h.ensure_layout()
+    let ix = h.want_image("https://example.test/paint.svg")
+    let detached = h.doc.create_element("span")
+    assert h.doc.version == h.view.tree.version && detached.ix >= h.view.tree.of_node.len()
+    image_arrived(mut h,ix,.Some(std.bytes.of_str("<svg width='10' height='20'></svg>")),"image/svg+xml")
+    assert h.view.layout_dirty
+    h.ensure_layout()
+    assert h.view.tree.of_node[detached.ix] == layout.NONE
+}

@@ -1,0 +1,126 @@
+/// Screen content palette syntax. Neighbouring blocks retain only the
+/// sorted colors; the two index maps are reused after every block.
+namespace avif
+
+@derive(Copy)
+priv struct Palette {
+    n:[u64;2] = [0;2]
+    v:[i32;24] = [0;24]
+}
+priv fn uniform_symbol(mut d:Entropy,n:u64) -> u64 {
+    let w = lg(n)
+    let m = (2u64<<w)-n
+    let v = literal(mut d,w)
+    if v<m { v } else { 2*v-m+literal(mut d,1) }
+}
+priv fn insert_color(mut a:[i32],start:u64,i:u64,val:i32) {
+    let j = start+i
+    while j>start && a[j-1]>val { a[j] = a[j-1]; j -= 1 }
+    a[j] = val
+}
+priv fn colors(mut d:Entropy,s:Seq,p:u64,mut palette:Palette,above:Palette,left:Palette) {
+    let a:[i32;16] = [0;16]
+    let off = p*8
+    let n = palette.n[p]
+    for i in 0..above.n[p] { a[i] = above.v[off+i] }
+    for i in 0..left.n[p] { insert_color(mut a,0,above.n[p]+i,left.v[off+i]) }
+    let count:u64 = 0
+    for i in 0..above.n[p]+left.n[p] {
+        if count==n { break }
+        if i>0 && a[i-1]==a[i] { continue }
+        if literal(mut d,1)!=0 { palette.v[off+count] = a[i]; count += 1 }
+    }
+    if count<n {
+        let prev = literal(mut d,s.depth)
+        insert_color(mut palette.v,off,count,prev.to_i32())
+        count += 1
+        if count<n {
+            let width = s.depth-3+literal(mut d,2)
+            let max = (1u64<<s.depth)-1
+            for i in count..n {
+                prev = std.num.min(max,prev+literal(mut d,width)+1-p)
+                insert_color(mut palette.v,off,i,prev.to_i32())
+                width = std.num.min(width,ceil_log(max-prev+p))
+            }
+        }
+    }
+    if p==1 {
+        let delta = literal(mut d,1)!=0
+        let bits = if delta { s.depth-4+literal(mut d,2) } else { s.depth }
+        for i in 0..n {
+            if !delta || i==0 { palette.v[16+i] = literal(mut d,s.depth).to_i32() }
+            else {
+                let v = literal(mut d,bits).to_i32()
+                if v!=0 && literal(mut d,1)!=0 { v = -v }
+                palette.v[16+i] = (palette.v[15+i]+v)&((1i32<<s.depth.to_i32())-1)
+            }
+        }
+    }
+}
+priv fn palette_map(mut d:Entropy,mut a:[u8],p:u64,w:u64,h:u64,n:u64) {
+    let base = (if p==0 { C_PALETTE_SIZE_2_Y_COLOR } else { C_PALETTE_SIZE_2_UV_COLOR })+5*((n+1)*n/2-3)
+    a[0] = uniform_symbol(mut d,n).to_u8()
+    let ctx:[u64;9] = [0,0,0,0,0,4,3,2,1]
+    for sum in 1..w+h-1 {
+        let last = std.num.min(sum,w-1)
+        for i in 0..last+1-(std.num.max(sum+1,h)-h) {
+            let x = last-i
+            let y = sum-x
+            let at = y*64+x
+            let scores:[u64;8] = [0;8]
+            if x>0 { scores[a[at-1]] += 2 }
+            if y>0 { scores[a[at-64]] += 2 }
+            if x>0 && y>0 { scores[a[at-65]] += 1 }
+            let order:[u8;8] = [0,1,2,3,4,5,6,7]
+            for k in 1..n {
+                let j = k
+                while j>0 && scores[order[j-1]]<scores[k] { order[j] = order[j-1]; j -= 1 }
+                order[j] = k.to_u8()
+            }
+            let hash = scores[order[0]]+2*(scores[order[1]]+scores[order[2]])
+            a[at] = order[sym(mut d,base,ctx[hash],n)]
+        }
+    }
+}
+priv fn palette_info(mut d:Entropy,s:Seq,mut t:Tile,mut b:Block,a:Cell,l:Cell) {
+    let size = lg(b.w)+lg(b.h)-6
+    let color = Palette {}
+    let top = t.palettes[a.palette]
+    let left = t.palettes[l.palette]
+    for p in 0u64..2 {
+        let enabled = if p==0 {
+            b.mode==0 && sym(mut d,C_PALETTE_Y_MODE,size*3+bit(top.n[0]!=0)+bit(left.n[0]!=0),2)==1
+        } else {
+            b.chroma && b.uv==0 && sym(mut d,C_PALETTE_UV_MODE,bit(color.n[0]>0),2)==1
+        }
+        if !enabled { continue }
+        color.n[p] = sym(mut d,if p==0 { C_PALETTE_Y_SIZE } else { C_PALETTE_UV_SIZE },size,7)+2
+        colors(mut d,s,p,mut color,if b.y%64==0 { Palette {} } else { top },left)
+    }
+    if color.n[0]+color.n[1]>0 {
+        b.palette = t.palettes.len().to_u32()
+        t.palettes.push(color)
+    }
+}
+priv fn tokens(mut d:Entropy,s:Seq,mut t:Tile,b:Block) {
+    for p in 0u64..2 {
+        let n = t.palettes[b.palette].n[p]
+        if n==0 { continue }
+        let w = std.num.max(4,std.num.min(t.x1-b.x,b.w)>>(s.sx*p))
+        let h = std.num.max(4,std.num.min(t.y1-b.y,b.h)>>(s.sy*p))
+        palette_map(mut d,mut t.maps.slice_mut(p*4096,p*4096+4096),p,w,h,n)
+    }
+}
+priv fn predict_palette(t:Tile,b:Block,tr:Tx,mut pl:Plane) {
+    let p = bit(tr.p>0)
+    let x0 = (b.x>>(pl.sx+2))*4
+    let y0 = (b.y>>(pl.sy+2))*4
+    for i in 0..tr.h {
+        let y = std.num.min(tr.y+i,pl.h-1)-y0
+        for j in 0..tr.w {
+            let x = std.num.min(tr.x+j,pl.w-1)-x0
+            let ix = t.maps[p*4096+y*64+x].to_u64()
+            pl.px[(tr.y+i)*pl.stride+tr.x+j] = t.palettes[b.palette].v[tr.p*8+ix]
+        }
+    }
+}

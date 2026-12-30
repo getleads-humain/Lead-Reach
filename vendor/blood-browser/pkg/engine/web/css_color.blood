@@ -1,0 +1,167 @@
+/// Typed colours use the CSSStyleValue arena, so the numeric channel
+/// objects stay alive and mutations remain observable through a getter.
+namespace web
+
+priv enum ChannelType { RGB, Percent, Angle, Number, HWBHue }
+priv fn channel_type(cls: u16, i: u64) -> ChannelType {
+    if i == 3 { return .Percent }
+    match cls {
+        CLS_CSSRGB => .RGB
+        CLS_CSSHSL if i == 0 => .Angle
+        CLS_CSSHWB if i == 0 => .HWBHue
+        CLS_CSS_LAB | CLS_CSSOK_LAB if i != 0 => .Number
+        CLS_CSSLCH | CLS_CSSOKLCH if i == 2 => .Angle
+        _ => .Percent
+    }
+}
+priv fn as_channel(mut rt: js.Runtime, cls: u16, i: u64, v: js.Value) -> js.Value fails { js.Throw } {
+    let kind = channel_type(cls, i)
+    let h = numeric_slot(rt, v)
+    if h.is_some() {
+        if tree_at(rt, h).kind() is .Some(t) {
+            let ok = match kind {
+                .Angle | .HWBHue => t.is_one(1, false)
+                .Number => t.is_one(7, false)
+                .RGB => t.is_one(6, false) || t.is_one(7, false)
+                .Percent => t.is_one(6, false)
+            }
+            if ok { return v }
+        }
+    } else if kind is .HWBHue { fail rt.type_error("Hue must be a CSSNumericValue") }
+    else if v.is_number() && v.as_num().is_finite() {
+        let n = v.as_num()
+        if kind is .Angle { return zero(mut rt, .Deg, n) }
+        if kind is .Number { return zero(mut rt, .None, n) }
+        if (n * 100.0).is_finite() { return zero(mut rt, .Pct, n * 100.0) }
+    } else if kind is .Angle && v.is_undefined() {
+        return new_typed(mut rt, CSSStyleValue { kind: .Keyword, text: "undefined" }, CLS_CSS_KEYWORD_VALUE)
+    } else if unwrap(rt, v).cls == CLS_CSS_KEYWORD_VALUE {
+        let k = typed_slot(rt, v)
+        if rt.host.slots.css_style_value.at[k.ix].text == "none" { return v }
+    } else if v.is_string() && rt.to_text(v)? == "none" {
+        return new_typed(mut rt, CSSStyleValue { kind: .Keyword, text: "none" }, CLS_CSS_KEYWORD_VALUE)
+    }
+    fail dom_error(mut rt, "SyntaxError", "Invalid dimension for this colour channel")
+}
+priv fn color_object(mut rt: js.Runtime, cls: u16, name: str, values: [js.Value; 4]) -> Handle fails { js.Throw } {
+    let items: Vec<js.Value> = []
+    for i in 0..4 {
+        let v = if i == 3 && values[i].is_undefined() { js.Value.num(1.0) } else { values[i] }
+        items.push(as_channel(mut rt, cls, i, v)?)
+    }
+    typed_handle(mut rt, CSSStyleValue { kind: .Color, text: base.own(name), items: move items }, cls)
+}
+priv fn channel(rt: js.Runtime, this: Handle, i: u64) -> js.Value { rt.host.slots.css_style_value.at[this.ix].items[i] }
+priv fn set_channel(mut rt: js.Runtime, this: Handle, i: u64, v: js.Value) fails { js.Throw } {
+    let cls = rt.host.slots.css_style_value.cls[this.ix]
+    let value = as_channel(mut rt, cls, i, v)?
+    rt.host.slots.css_style_value.at[this.ix].items[i] = value
+}
+priv fn color_string(rt: js.Runtime, s: CSSStyleValue) -> str {
+    let out = s.text.clone()
+    out.push("(")
+    for i in 0..4 {
+        let c = typed_slot(rt, s.items[i])
+        if i == 3 { out.push(" / ") } else if i > 0 { out.push(" ") }
+        if rt.host.slots.css_style_value.at[c.ix].kind is .Keyword { out.push("none") }
+        else { out.push(tree_at(rt, c).text()) }
+    }
+    out.push(")")
+    out
+}
+
+/// Resolve absolute colours through the same parser as the cascade.
+pub fn CSSColorValue_parse(mut rt: js.Runtime, css_text: str) -> js.Value fails { js.Throw } {
+    let .Some(v) = css.parse_value(css.prop.COLOR, css_text) else { fail dom_error(mut rt, "SyntaxError", "Invalid CSS colour") }
+    if v is .Global(_) | .Raw(_) | .Kw(css.kw.CURRENTCOLOR) { return CSSStyleValue_parse(mut rt, "color", css_text)? }
+    let c = css.resolve_color(v, css.ColorCtx {}).c
+    let r = zero(mut rt, .None, c.r.to_f64())
+    let g = zero(mut rt, .None, c.g.to_f64())
+    let b = zero(mut rt, .None, c.b.to_f64())
+    let h = CSSRGB_new(mut rt, r, g, b, js.Value.num(c.a.to_f64() / 255.0))?
+    wrap_css_style_value(mut rt, h)
+}
+
+pub fn CSSRGB_new(mut rt: js.Runtime, r: js.Value, g: js.Value, b: js.Value, alpha: js.Value) -> Handle fails { js.Throw } {
+    color_object(mut rt, CLS_CSSRGB, "rgb", [r, g, b, alpha])?
+}
+pub fn CSSRGB_r(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 0) }
+pub fn CSSRGB_set_r(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 0, v)? }
+pub fn CSSRGB_g(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 1) }
+pub fn CSSRGB_set_g(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 1, v)? }
+pub fn CSSRGB_b(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 2) }
+pub fn CSSRGB_set_b(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 2, v)? }
+pub fn CSSRGB_alpha(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 3) }
+pub fn CSSRGB_set_alpha(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 3, v)? }
+
+pub fn CSSHSL_new(mut rt: js.Runtime, h: js.Value, s: js.Value, l: js.Value, alpha: js.Value) -> Handle fails { js.Throw } {
+    color_object(mut rt, CLS_CSSHSL, "hsl", [h, s, l, alpha])?
+}
+pub fn CSSHSL_h(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 0) }
+pub fn CSSHSL_set_h(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 0, v)? }
+pub fn CSSHSL_s(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 1) }
+pub fn CSSHSL_set_s(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 1, v)? }
+pub fn CSSHSL_l(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 2) }
+pub fn CSSHSL_set_l(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 2, v)? }
+pub fn CSSHSL_alpha(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 3) }
+pub fn CSSHSL_set_alpha(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 3, v)? }
+
+pub fn CSSHWB_new(mut rt: js.Runtime, h: js.Value, w: js.Value, b: js.Value, alpha: js.Value) -> Handle fails { js.Throw } {
+    color_object(mut rt, CLS_CSSHWB, "hwb", [h, w, b, alpha])?
+}
+pub fn CSSHWB_h(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 0) }
+pub fn CSSHWB_set_h(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 0, v)? }
+pub fn CSSHWB_w(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 1) }
+pub fn CSSHWB_set_w(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 1, v)? }
+pub fn CSSHWB_b(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 2) }
+pub fn CSSHWB_set_b(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 2, v)? }
+pub fn CSSHWB_alpha(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 3) }
+pub fn CSSHWB_set_alpha(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 3, v)? }
+
+pub fn CSSLab_new(mut rt: js.Runtime, l: js.Value, a: js.Value, b: js.Value, alpha: js.Value) -> Handle fails { js.Throw } {
+    color_object(mut rt, CLS_CSS_LAB, "lab", [l, a, b, alpha])?
+}
+pub fn CSSLab_l(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 0) }
+pub fn CSSLab_set_l(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 0, v)? }
+pub fn CSSLab_a(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 1) }
+pub fn CSSLab_set_a(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 1, v)? }
+pub fn CSSLab_b(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 2) }
+pub fn CSSLab_set_b(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 2, v)? }
+pub fn CSSLab_alpha(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 3) }
+pub fn CSSLab_set_alpha(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 3, v)? }
+
+pub fn CSSLCH_new(mut rt: js.Runtime, l: js.Value, c: js.Value, h: js.Value, alpha: js.Value) -> Handle fails { js.Throw } {
+    color_object(mut rt, CLS_CSSLCH, "lch", [l, c, h, alpha])?
+}
+pub fn CSSLCH_l(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 0) }
+pub fn CSSLCH_set_l(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 0, v)? }
+pub fn CSSLCH_c(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 1) }
+pub fn CSSLCH_set_c(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 1, v)? }
+pub fn CSSLCH_h(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 2) }
+pub fn CSSLCH_set_h(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 2, v)? }
+pub fn CSSLCH_alpha(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 3) }
+pub fn CSSLCH_set_alpha(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 3, v)? }
+
+pub fn CSSOKLab_new(mut rt: js.Runtime, l: js.Value, a: js.Value, b: js.Value, alpha: js.Value) -> Handle fails { js.Throw } {
+    color_object(mut rt, CLS_CSSOK_LAB, "oklab", [l, a, b, alpha])?
+}
+pub fn CSSOKLab_l(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 0) }
+pub fn CSSOKLab_set_l(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 0, v)? }
+pub fn CSSOKLab_a(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 1) }
+pub fn CSSOKLab_set_a(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 1, v)? }
+pub fn CSSOKLab_b(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 2) }
+pub fn CSSOKLab_set_b(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 2, v)? }
+pub fn CSSOKLab_alpha(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 3) }
+pub fn CSSOKLab_set_alpha(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 3, v)? }
+
+pub fn CSSOKLCH_new(mut rt: js.Runtime, l: js.Value, c: js.Value, h: js.Value, alpha: js.Value) -> Handle fails { js.Throw } {
+    color_object(mut rt, CLS_CSSOKLCH, "oklch", [l, c, h, alpha])?
+}
+pub fn CSSOKLCH_l(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 0) }
+pub fn CSSOKLCH_set_l(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 0, v)? }
+pub fn CSSOKLCH_c(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 1) }
+pub fn CSSOKLCH_set_c(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 1, v)? }
+pub fn CSSOKLCH_h(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 2) }
+pub fn CSSOKLCH_set_h(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 2, v)? }
+pub fn CSSOKLCH_alpha(rt: js.Runtime, this: Handle) -> js.Value { channel(rt, this, 3) }
+pub fn CSSOKLCH_set_alpha(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } { set_channel(mut rt, this, 3, v)? }

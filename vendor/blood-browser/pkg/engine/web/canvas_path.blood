@@ -1,0 +1,350 @@
+/// The default path is in device space: a later transform (or restore) must
+/// not move an earlier subpath. Path2D points instead stay in user space.
+namespace web
+
+pub struct Path2D { priv path: raster.Path = raster.Path.new() }
+
+priv fn cv_matrix(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> base.Affine {
+    base.Affine { a: a.to_f32(), b: b.to_f32(), c: c.to_f32(), d: d.to_f32(), e: e.to_f32(), f: f.to_f32() }
+}
+priv fn cv_finite(m: base.Affine) -> bool {
+    m.a.is_finite() && m.b.is_finite() && m.c.is_finite() && m.d.is_finite() && m.e.is_finite() && m.f.is_finite()
+}
+priv fn cv_alias(mut rt: js.Runtime, v: Option<f64>, alt: Option<f64>, fallback: f64) -> f64 fails { js.Throw } {
+    if v is .Some(x) && alt is .Some(y) && x != y && !(x.is_nan() && y.is_nan()) { fail rt.type_error("Inconsistent matrix aliases") }
+    v ?? alt ?? fallback
+}
+priv fn cv_init(mut rt: js.Runtime, v: DOMMatrix2DInit) -> base.Affine fails { js.Throw } {
+    cv_matrix(cv_alias(mut rt, v.a, v.m11, 1.0)?, cv_alias(mut rt, v.b, v.m12, 0.0)?,
+        cv_alias(mut rt, v.c, v.m21, 0.0)?, cv_alias(mut rt, v.d, v.m22, 1.0)?,
+        cv_alias(mut rt, v.e, v.m41, 0.0)?, cv_alias(mut rt, v.f, v.m42, 0.0)?)
+}
+
+pub fn CanvasTransform_set_transform(mut rt: js.Runtime, this: Ref, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+    let m = cv_matrix(a,b,c,d,e,f)
+    if cv_finite(m) { edit_cv(mut rt.host.slots, this) { mut ctx => ctx.surface.set_transform(m) } }
+}
+pub fn CanvasTransform_set_transform_2(mut rt: js.Runtime, this: Ref, init: DOMMatrix2DInit) fails { js.Throw } {
+    let m = cv_init(mut rt, init)?
+    if cv_finite(m) { edit_cv(mut rt.host.slots, this) { mut ctx => ctx.surface.set_transform(m) } }
+}
+pub fn CanvasTransform_reset_transform(mut rt: js.Runtime, this: Ref) {
+    edit_cv(mut rt.host.slots, this) { mut c => c.surface.set_transform(base.IDENTITY) }
+}
+
+pub fn CanvasTransform_get_transform(mut rt: js.Runtime, this: Ref) -> Handle {
+    let m = cv(rt, this).surface.transform()
+    new_mat(mut rt,mat_flat(m.a.to_f64(),m.b.to_f64(),m.c.to_f64(),m.d.to_f64(),m.e.to_f64(),m.f.to_f64()))
+}
+
+pub fn CanvasTransform_transform(mut rt: js.Runtime, this: Ref, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+    let m = cv(rt, this).surface.transform().mul(cv_matrix(a,b,c,d,e,f))
+    if cv_finite(m) { edit_cv(mut rt.host.slots, this) { mut ctx => ctx.surface.set_transform(m) } }
+}
+pub fn CanvasTransform_translate(mut rt: js.Runtime, this: Ref, x: f64, y: f64) {
+    CanvasTransform_transform(mut rt, this, 1.0,0.0,0.0,1.0,x,y)
+}
+pub fn CanvasTransform_scale(mut rt: js.Runtime, this: Ref, x: f64, y: f64) {
+    CanvasTransform_transform(mut rt, this, x,0.0,0.0,y,0.0,0.0)
+}
+pub fn CanvasTransform_rotate(mut rt: js.Runtime, this: Ref, a: f64) {
+    if !a.is_finite() { return }
+    let (s,c) = a.sin_cos()
+    CanvasTransform_transform(mut rt, this, c,s,-s,c,0.0,0.0)
+}
+
+pub fn Path2D_new(mut rt: js.Runtime, value: js.Value) -> Handle fails { js.Throw } {
+    let r = unwrap(rt, value)
+    let path = if value.is_undefined() { raster.Path.new() }
+        else if r.cls == CLS_PATH2_D { rt.host.slots.path2_d.at[r.ix].path.clone() }
+        else { raster.parse_svg_path(rt.to_text(value)?) }
+    add_path2_d(mut rt, Path2D { path: move path })
+}
+
+priv fn cv_append(mut path: raster.Path, src: raster.Path, m: base.Affine) {
+    if path.pts.len() + src.pts.len() > 1000000 || path.verbs.len() + src.verbs.len() > 1000000 { return }
+    path.verbs.append_copy(src.verbs)
+    for q in src.pts { path.pts.push(m.apply(q.x, q.y)) }
+}
+pub fn Path2D_add_path(mut rt: js.Runtime, this: Handle, src: Handle, init: DOMMatrix2DInit) fails { js.Throw } {
+    let m = cv_init(mut rt, init)?
+    if !cv_finite(m) { return }
+    let path = rt.host.slots.path2_d.at[src.ix].path.clone()
+    cv_append(mut rt.host.slots.path2_d.at[this.ix].path, path, m)
+}
+
+priv fn cv_path_edit(mut s: Slots, r: Ref, draw: (mut raster.Path, base.Affine) -> ()) {
+    if r.cls == CLS_PATH2_D {
+        if s.path2_d.at[r.ix].path.verbs.len() < 500000 { draw(mut s.path2_d.at[r.ix].path, base.IDENTITY) }
+    } else {
+        edit_cv(mut s, r) { mut c =>
+            if c.path.verbs.len() < 500000 { draw(mut c.path, c.surface.transform()) }
+        }
+    }
+}
+
+pub fn CanvasDrawPath_begin_path(mut rt: js.Runtime, this: Ref) {
+    edit_cv(mut rt.host.slots, this) { mut c => c.path.verbs.clear(); c.path.pts.clear() }
+}
+pub fn CanvasPath_close_path(mut rt: js.Runtime, this: Ref) {
+    cv_path_edit(mut rt.host.slots, this) { mut p, _ =>
+        if !p.verbs.is_empty() && !(p.verbs[p.verbs.len()-1] is .Close) { p.close() }
+    }
+}
+pub fn CanvasPath_move_to(mut rt: js.Runtime, this: Ref, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() { return }
+    cv_path_edit(mut rt.host.slots, this) { mut p, m =>
+        let q = m.apply(x.to_f32(),y.to_f32())
+        p.move_to(q.x,q.y)
+    }
+}
+pub fn CanvasPath_line_to(mut rt: js.Runtime, this: Ref, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() { return }
+    cv_path_edit(mut rt.host.slots, this) { mut p, m =>
+        let q = m.apply(x.to_f32(),y.to_f32())
+        if p.pts.is_empty() { p.move_to(q.x,q.y) } else { p.line_to(q.x,q.y) }
+    }
+}
+pub fn CanvasPath_quadratic_curve_to(mut rt: js.Runtime, this: Ref, ax: f64, ay: f64, x: f64, y: f64) {
+    if !ax.is_finite() || !ay.is_finite() || !x.is_finite() || !y.is_finite() { return }
+    cv_path_edit(mut rt.host.slots, this) { mut p, m =>
+        let a = m.apply(ax.to_f32(),ay.to_f32())
+        let q = m.apply(x.to_f32(),y.to_f32())
+        if p.pts.is_empty() { p.move_to(a.x,a.y) }
+        p.quad_to(a.x,a.y,q.x,q.y)
+    }
+}
+pub fn CanvasPath_bezier_curve_to(mut rt: js.Runtime, this: Ref, ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) {
+    if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() || !x.is_finite() || !y.is_finite() { return }
+    cv_path_edit(mut rt.host.slots, this) { mut p, m =>
+        let a = m.apply(ax.to_f32(),ay.to_f32())
+        let b = m.apply(bx.to_f32(),by.to_f32())
+        let q = m.apply(x.to_f32(),y.to_f32())
+        if p.pts.is_empty() { p.move_to(a.x,a.y) }
+        p.cubic_to(a.x,a.y,b.x,b.y,q.x,q.y)
+    }
+}
+pub fn CanvasPath_rect(mut rt: js.Runtime, this: Ref, x: f64, y: f64, w: f64, h: f64) {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() { return }
+    cv_path_edit(mut rt.host.slots, this) { mut p, m =>
+        let a = m.apply(x.to_f32(),y.to_f32())
+        let b = m.apply((x+w).to_f32(),y.to_f32())
+        let c = m.apply((x+w).to_f32(),(y+h).to_f32())
+        let d = m.apply(x.to_f32(),(y+h).to_f32())
+        p.move_to(a.x,a.y)
+        p.line_to(b.x,b.y)
+        p.line_to(c.x,c.y)
+        p.line_to(d.x,d.y)
+        p.close()
+    }
+}
+
+priv fn cv_radius(mut rt: js.Runtime, v: js.Value) -> base.Size fails { js.Throw } {
+    let x = 0.0f64
+    let y = 0.0f64
+    if v.is_object() {
+        let a = rt.get_str(v,"x")?
+        if !a.is_undefined() { x = rt.to_number(a)? }
+        let b = rt.get_str(v,"y")?
+        if !b.is_undefined() { y = rt.to_number(b)? }
+    } else if !v.is_undefined() {
+        x = rt.to_number(v)?
+        y = x
+    }
+    if x.is_finite() && y.is_finite() && (x < 0.0 || y < 0.0) { fail rt.range_error("Negative corner radius") }
+    base.Size { w: x.to_f32(), h: y.to_f32() }
+}
+
+pub fn CanvasPath_round_rect(mut rt: js.Runtime, this: Ref, x: f64, y: f64, w: f64, h: f64, radii: js.Value) fails { js.Throw } {
+    let .Some(r) = cv_rect(x,y,w,h) else { return }
+    let sizes: Vec<base.Size> = []
+    if radii.is_object() && !rt.get(radii, js.sym.AT_ITERATOR)?.is_nullish() {
+        let it = rt.iterate(radii)?
+        while rt.step(it)? is .Some(v) {
+            if sizes.len() == 4 { rt.close_iter(it)?; fail rt.range_error("Too many corner radii") }
+            sizes.push(cv_radius(mut rt,v)?)
+        }
+    } else { sizes.push(cv_radius(mut rt,radii)?) }
+    if sizes.is_empty() { fail rt.range_error("Empty corner radii") }
+    for s in sizes { if !s.w.is_finite() || !s.h.is_finite() { return } }
+    if r.is_empty() { CanvasPath_rect(mut rt,this,x,y,w,h); return }
+    let a = sizes[0]
+    let b = sizes[1 % sizes.len()]
+    let c = if sizes.len() > 2 { sizes[2] } else { a }
+    let d = if sizes.len() > 3 { sizes[3] } else { b }
+    let p = raster.Path.new()
+    p.round_rect(base.Rect { x: 0.0, y: 0.0, w: r.w, h: r.h }, raster.Radii { tl:a,tr:b,br:c,bl:d })
+    p.move_to(0.0,0.0)
+    let flip = base.Affine { a: if w < 0.0 { -1.0 } else { 1.0 }, d: if h < 0.0 { -1.0 } else { 1.0 }, e: x.to_f32(), f: y.to_f32(), ..base.IDENTITY }
+    cv_path_edit(mut rt.host.slots, this) { mut path, m => cv_append(mut path,p,m.mul(flip)) }
+}
+
+priv const CV_TAU: f64 = 6.283185307179586
+pub fn CanvasPath_arc(mut rt: js.Runtime, this: Ref, x: f64, y: f64, radius: f64, start: f64, end: f64, ccw: bool) fails { js.Throw } {
+    CanvasPath_ellipse(mut rt, this,x,y,radius,radius,0.0,start,end,ccw)?
+}
+pub fn CanvasPath_ellipse(mut rt: js.Runtime, this: Ref, x: f64, y: f64, rx: f64, ry: f64, rotation: f64, start: f64, end: f64, ccw: bool) fails { js.Throw } {
+    if !x.is_finite() || !y.is_finite() || !rx.is_finite() || !ry.is_finite() || !rotation.is_finite() || !start.is_finite() || !end.is_finite() { return }
+    if rx < 0.0 || ry < 0.0 { fail dom_error(mut rt, "IndexSizeError", if rx < 0.0 && ry == rx { "The radius provided ($rx) is negative." } else if rx < 0.0 { "The major-axis radius provided ($rx) is negative." } else { "The minor-axis radius provided ($ry) is negative." }) }
+    let sweep = end - start
+    if ccw {
+        if sweep <= -CV_TAU { sweep = -CV_TAU }
+        else if sweep > 0.0 { sweep -= (sweep / CV_TAU).ceil() * CV_TAU }
+    } else {
+        if sweep >= CV_TAU { sweep = CV_TAU }
+        else if sweep < 0.0 { sweep -= (sweep / CV_TAU).floor() * CV_TAU }
+    }
+    cv_path_edit(mut rt.host.slots, this) { mut p, m =>
+        cv_arc(mut p,m,x,y,rx,ry,rotation,start,sweep)
+    }
+}
+
+priv fn cv_arc(mut p: raster.Path, m: base.Affine, x: f64, y: f64, rx: f64, ry: f64, rotation: f64, start: f64, sweep: f64) {
+    let i = p.pts.len()
+    p.ellipse_arc(x.to_f32(), y.to_f32(), rx.to_f32(), ry.to_f32(), rotation.to_f32(), start.sin().atan2(start.cos()).to_f32(), sweep.to_f32())
+    for k in i..p.pts.len() { p.pts[k] = m.apply(p.pts[k].x,p.pts[k].y) }
+}
+
+priv fn cv_current(p: raster.Path) -> base.Point {
+    let i = p.pts.len()
+    if !(p.verbs[p.verbs.len()-1] is .Close) { return p.pts[i-1] }
+    let j = p.verbs.len()
+    while j > 0 {
+        j -= 1
+        match p.verbs[j] {
+            .Close => {}
+            .Move => return p.pts[i-1]
+            .Line => i -= 1
+            .Quad => i -= 2
+            .Cubic => i -= 3
+        }
+    }
+    p.pts[0]
+}
+
+/// Find the circle tangent to both rays using the half-angle at their vertex.
+priv fn cv_tangent(mut p: raster.Path, m: base.Affine, x: f64, y: f64, x2: f64, y2: f64, r: f64) {
+    let q = m.apply(x.to_f32(), y.to_f32())
+    if p.pts.is_empty() { p.move_to(q.x,q.y); return }
+    let .Some(inv) = raster.invert(m) else { return }
+    let pt = cv_current(p)
+    let a = inv.apply(pt.x, pt.y)
+    let ux = a.x.to_f64() - x
+    let uy = a.y.to_f64() - y
+    let vx = x2 - x
+    let vy = y2 - y
+    let u = (ux*ux + uy*uy).sqrt()
+    let v = (vx*vx + vy*vy).sqrt()
+    let cross = ux*vy - uy*vx
+    if r == 0.0 || !(u > 0.0 && v > 0.0) || cross == 0.0 { p.line_to(q.x,q.y); return }
+    let turn = cross.abs().atan2(-(ux*vx + uy*vy))
+    let sign: f64 = if cross < 0.0 { 1.0 } else { -1.0 }
+    let d = r * (turn * 0.5).tan()
+    let cx = x + (ux*d + sign*uy*r)/u
+    let cy = y + (uy*d - sign*ux*r)/u
+    cv_arc(mut p,m,cx,cy,r,r,0.0,(sign*ux).atan2(-sign*uy),sign*turn)
+}
+
+pub fn CanvasPath_arc_to(mut rt: js.Runtime, this: Ref, x: f64, y: f64, x2: f64, y2: f64, radius: f64) fails { js.Throw } {
+    if !x.is_finite() || !y.is_finite() || !x2.is_finite() || !y2.is_finite() || !radius.is_finite() { return }
+    if radius < 0.0 { fail dom_error(mut rt, "IndexSizeError", "The radius provided ($radius) is negative.") }
+    cv_path_edit(mut rt.host.slots, this) { mut p, m => cv_tangent(mut p,m,x,y,x2,y2,radius) }
+}
+
+priv fn cv_rule(r: CanvasFillRule) -> raster.FillRule { if r is .Evenodd { .EvenOdd } else { .NonZero } }
+
+priv fn cv_render_path(mut rt: js.Runtime, r: Ref, id: Handle, rule: raster.FillRule, stroke: bool, clip: bool) {
+    let .Some(inv) = raster.invert(cv(rt,r).surface.transform()) else { return }
+    // No JS calls below. Lend the path to the draw without cloning its buffers
+    // except when the device-space points need mapping back to local coordinates.
+    let path = raster.Path.new()
+    if id.is_some() {
+        std.mem.swap(mut path, mut rt.host.slots.path2_d.at[id.ix].path)
+    } else {
+        edit_cv(mut rt.host.slots,r) { mut c => std.mem.swap(mut path, mut c.path) }
+    }
+    if id.is_none() && !inv.is_identity() {
+        cv_local(mut rt,r,path.transformed(inv),rule,stroke,clip)
+    } else { cv_local(mut rt,r,path,rule,stroke,clip) }
+    if id.is_some() {
+        std.mem.swap(mut path, mut rt.host.slots.path2_d.at[id.ix].path)
+    } else {
+        edit_cv(mut rt.host.slots,r) { mut c => std.mem.swap(mut path, mut c.path) }
+    }
+}
+
+pub fn CanvasDrawPath_fill(mut rt: js.Runtime, this: Ref, rule: CanvasFillRule) { cv_render_path(mut rt,this,NO_HANDLE,cv_rule(rule),false,false) }
+pub fn CanvasDrawPath_fill_2(mut rt: js.Runtime, this: Ref, path: Handle, rule: CanvasFillRule) { cv_render_path(mut rt,this,path,cv_rule(rule),false,false) }
+pub fn CanvasDrawPath_stroke(mut rt: js.Runtime, this: Ref) { cv_render_path(mut rt,this,NO_HANDLE,.NonZero,true,false) }
+pub fn CanvasDrawPath_stroke_2(mut rt: js.Runtime, this: Ref, path: Handle) { cv_render_path(mut rt,this,path,.NonZero,true,false) }
+pub fn CanvasDrawPath_clip(mut rt: js.Runtime, this: Ref, rule: CanvasFillRule) { cv_render_path(mut rt,this,NO_HANDLE,cv_rule(rule),false,true) }
+pub fn CanvasDrawPath_clip_2(mut rt: js.Runtime, this: Ref, path: Handle, rule: CanvasFillRule) { cv_render_path(mut rt,this,path,cv_rule(rule),false,true) }
+
+pub fn CanvasDrawPath_is_point_in_path(rt: js.Runtime, this: Ref, x: f64, y: f64, rule: CanvasFillRule) -> bool {
+    cv(rt,this).path.contains(x.to_f32(),y.to_f32(),cv_rule(rule))
+}
+pub fn CanvasDrawPath_is_point_in_path_2(rt: js.Runtime, this: Ref, path: Handle, x: f64, y: f64, rule: CanvasFillRule) -> bool {
+    let .Some(inv) = raster.invert(cv(rt,this).surface.transform()) else { return false }
+    let q = inv.apply(x.to_f32(),y.to_f32())
+    rt.host.slots.path2_d.at[path.ix].path.contains(q.x,q.y,cv_rule(rule))
+}
+pub fn CanvasDrawPath_is_point_in_stroke(rt: js.Runtime, this: Ref, x: f64, y: f64) -> bool {
+    let c = cv(rt,this)
+    let .Some(inv) = raster.invert(c.surface.transform()) else { return false }
+    let q = inv.apply(x.to_f32(),y.to_f32())
+    raster.outline(c.path.transformed(inv),c.state.line,4.0).contains(q.x,q.y,.NonZero)
+}
+pub fn CanvasDrawPath_is_point_in_stroke_2(rt: js.Runtime, this: Ref, path: Handle, x: f64, y: f64) -> bool {
+    let c = cv(rt,this)
+    let .Some(inv) = raster.invert(c.surface.transform()) else { return false }
+    let q = inv.apply(x.to_f32(),y.to_f32())
+    raster.outline(rt.host.slots.path2_d.at[path.ix].path,c.state.line,4.0).contains(q.x,q.y,.NonZero)
+}
+
+pub fn CanvasPathDrawingStyles_line_width(rt: js.Runtime, this: Ref) -> f64 { cv(rt,this).state.line.width.to_f64() }
+pub fn CanvasPathDrawingStyles_set_line_width(mut rt: js.Runtime, this: Ref, n: f64) {
+    if n > 0.0 && n.to_f32().is_finite() { edit_cv(mut rt.host.slots,this) { mut c => c.state.line.width = n.to_f32() } }
+}
+pub fn CanvasPathDrawingStyles_miter_limit(rt: js.Runtime, this: Ref) -> f64 { cv(rt,this).state.line.miter.to_f64() }
+pub fn CanvasPathDrawingStyles_set_miter_limit(mut rt: js.Runtime, this: Ref, n: f64) {
+    if n > 0.0 && n.to_f32().is_finite() { edit_cv(mut rt.host.slots,this) { mut c => c.state.line.miter = n.to_f32() } }
+}
+pub fn CanvasPathDrawingStyles_line_dash_offset(rt: js.Runtime, this: Ref) -> f64 { cv(rt,this).state.line.dash_offset.to_f64() }
+pub fn CanvasPathDrawingStyles_set_line_dash_offset(mut rt: js.Runtime, this: Ref, n: f64) {
+    if n.to_f32().is_finite() { edit_cv(mut rt.host.slots,this) { mut c => c.state.line.dash_offset = n.to_f32() } }
+}
+pub fn CanvasPathDrawingStyles_line_cap(rt: js.Runtime, this: Ref) -> CanvasLineCap {
+    match cv(rt,this).state.line.cap { .Butt => .Butt, .Square => .Square, .Round => .Round }
+}
+pub fn CanvasPathDrawingStyles_set_line_cap(mut rt: js.Runtime, this: Ref, v: CanvasLineCap) {
+    edit_cv(mut rt.host.slots,this) { mut c =>
+        c.state.line.cap = match v { .Butt => .Butt, .Square => .Square, .Round => .Round }
+    }
+}
+pub fn CanvasPathDrawingStyles_line_join(rt: js.Runtime, this: Ref) -> CanvasLineJoin {
+    match cv(rt,this).state.line.join { .Miter => .Miter, .Bevel => .Bevel, .Round => .Round }
+}
+pub fn CanvasPathDrawingStyles_set_line_join(mut rt: js.Runtime, this: Ref, v: CanvasLineJoin) {
+    edit_cv(mut rt.host.slots,this) { mut c =>
+        c.state.line.join = match v { .Miter => .Miter, .Bevel => .Bevel, .Round => .Round }
+    }
+}
+pub fn CanvasPathDrawingStyles_set_line_dash(mut rt: js.Runtime, this: Ref, segments: Vec<f64>) {
+    if segments.len() > 65536 { return }
+    for n in segments { if n < 0.0 || !n.to_f32().is_finite() { return } }
+    edit_cv(mut rt.host.slots,this) { mut c =>
+        c.state.line.dash.clear()
+        for n in segments { c.state.line.dash.push(n.to_f32()) }
+        if segments.len() % 2 == 1 { for n in segments { c.state.line.dash.push(n.to_f32()) } }
+    }
+}
+pub fn CanvasPathDrawingStyles_get_line_dash(rt: js.Runtime, this: Ref) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for n in cv(rt,this).state.line.dash { out.push(n.to_f64()) }
+    out
+}
+
+priv fn cv_local(mut rt: js.Runtime, r: Ref, path: raster.Path, rule: raster.FillRule, stroke: bool, clip: bool) {
+    if clip { edit_cv(mut rt.host.slots,r) { mut c => c.surface.clip_path(path,rule) } }
+    else { cv_draw(mut rt,r,path,rule,stroke) }
+}

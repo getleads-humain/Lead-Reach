@@ -1,0 +1,19 @@
+namespace paint
+
+test "an SVG doctype does not hide the image element or its intrinsic size" {
+    let d = dom.Document.new()
+    let node = d.create_doctype("svg","","")
+    d.append(d.root,node)
+    assert svg_root(d).is_none()
+    let svg = element(mut d,d.root,"svg",[("width","160"),("height","80"),("viewBox","0 0 16 8")])
+    let _ = element(mut d,svg,"path",[("fill","lime"),("d","M0 0H16V8H0Z")])
+    let image = Picture.Vector(move d)
+    let size = image.natural()
+    assert size.w==160.0 && size.h==80.0 && size.ratio==2.0
+    let pg = page(32.0,16.0)
+    let b = add_box(mut pg,1,"img",rect(0.0,0.0,32.0,16.0),base.TRANSPARENT)
+    pg.t.boxes[b].kind = .Replaced
+    let _ = pg.im.add_node(pg.t.boxes[b].node,move image)
+    let bm = shot(mut pg)
+    assert pixel(bm,10,5)==rgb(0,255,0)
+}

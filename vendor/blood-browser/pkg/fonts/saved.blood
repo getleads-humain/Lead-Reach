@@ -1,0 +1,108 @@
+/// The font index as bytes, for a cache file: names, weights and coverage of every system font, so
+/// a page starts without reading a hundred files.
+namespace fonts
+
+const SAVED_MAGIC: [u8; 6] = b"bbfont"
+/// Goes up whenever `FaceInfo` or the way it's filled in changes.
+const SAVED_VERSION: u8 = 2
+
+@derive(bind.Pack)
+priv struct SavedFace { info: FaceInfo, at: u64 }
+
+@derive(bind.Pack)
+priv struct SavedFile { path: str, size: u64, mtime: i64, faces: Vec<SavedFace> }
+
+/// The index of every system file, in the order of their paths.
+pub fn FontDb.save_index(db: FontDb) -> Vec<u8> {
+    let files: Vec<SavedFile> = []
+    let slot: Vec<u32> = []
+    for i in 0..db.files.len() {
+        slot.push(0xFFFF_FFFF)
+        if db.files[i].web { continue }
+        slot[i] = files.len().to_u32()
+        files.push(SavedFile { path: base.own(db.files[i].path), size: db.files[i].size, mtime: db.files[i].mtime, faces: [] })
+    }
+    for i in 0..db.entries.len() {
+        let s = slot[db.entries[i].file]
+        if s != 0xFFFF_FFFF { files[s].faces.push(SavedFace { info: db.entries[i].info.clone(), at: db.entries[i].base }) }
+    }
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    // Coverage dominates the index, especially with CJK. Store it as a
+    // fixed-width trailer instead of decoding every code point as a varint
+    // through the generic Pack reader at every process start.
+    let ranges = std.bytes.Bytes.new()
+    for file in mut files {
+        for face in mut file.faces {
+            let points = std.mem.take(mut face.info.coverage)
+            ranges.push_u32_le(points.len().to_u32())
+            for p in points { ranges.push_u32_le(p) }
+        }
+    }
+    let out: buf<u8> = std.buf.new()
+    for b in SAVED_MAGIC { out.push(b) }
+    out.push(SAVED_VERSION)
+    bind.Pack.pack(files, mut out)
+    let bytes = Vec { items: move out }
+    bytes.push_bytes(ranges.view_of())
+    move bytes
+}
+
+/// After a successful v1 read, refresh in the background rather than
+/// re-indexing all installed fonts just because the representation changed.
+pub fn old_index(bytes: [u8]) -> bool { bytes.len() > SAVED_MAGIC.len() && bytes[SAVED_MAGIC.len()] == 1 }
+
+/// Take from a saved index the files that are still as they were. `now` gives size and time by path.
+/// Returns how many were taken; bytes that aren't an index give none.
+pub fn FontDb.load_index(mut db: FontDb, bytes: [u8], now: Map<str, (u64, i64)>) -> u64 {
+    let r = bind.reader_with_budget(0, 268_435_456, 1_048_576)
+    let legacy = old_index(bytes)
+    let files: Vec<SavedFile> = try {
+        bind.expect_header(bytes, mut r, SAVED_MAGIC, if legacy { 1 } else { SAVED_VERSION })?
+        let v: Vec<SavedFile> = bind.Pack.unpack(bytes, mut r)?
+        move v
+    } catch { std.Malformed { .. } => return 0 }
+    // A corrupt cache can encode wider offsets than an sfnt can ever supply.
+    let at = r.at
+    for file in mut files {
+        if file.faces.len() > 256 { return 0 }
+        for face in mut file.faces {
+            if face.at > 0xFFFFFFFF || face.info.upem == 0 || face.info.upem > 65535 || face.info.axes.len() > 64 { return 0 }
+            if legacy {
+                if face.info.coverage.len() % 2 != 0 || face.info.coverage.len() > 2 * 1_114_112 { return 0 }
+                continue
+            }
+            // Check the whole trailer before installing any entries.
+            if !face.info.coverage.is_empty() || bytes.len() - at < 4 { return 0 }
+            let count = std.bytes.load_u32_le(bytes, at).to_u64()
+            at += 4
+            if count > 2 * 1_114_112 || count % 2 != 0 || count > (bytes.len() - at) / 4 { return 0 }
+            let ranges: Vec<u32> = Vec.with_capacity(count)
+            for i in 0..count {
+                ranges.push(std.bytes.load_u32_le(bytes, at + i * 4))
+            }
+            at += count * 4
+            face.info.coverage = move ranges
+        }
+    }
+    if at != bytes.len() { return 0 }
+    let n: u64 = 0
+    for f in move files {
+        let same = false
+        if now.get_view(f.path) is .Some(st) { same = st.0 == f.size && st.1 == f.mtime }
+        if !same || db.by_path.contains_str(f.path) { continue }
+        let SavedFile { path, size, mtime, faces } = move f
+        let file = db.files.len().to_u32()
+        db.by_path.insert(base.own(path), file)
+        db.files.push(FontFile { path: move path, size, mtime, bad: faces.is_empty() })
+        for s in move faces {
+            let SavedFace { info, at } = move s
+            db_add_entry(mut db, move info, file, at)
+        }
+        n += 1
+    }
+    db_changed(mut db)
+    n
+}
+
+/// Whether the index knows this file, usable or not.
+pub fn FontDb.has_file(db: FontDb, path: str) -> bool { db.by_path.contains_str(path) }

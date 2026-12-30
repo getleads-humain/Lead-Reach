@@ -1,0 +1,138 @@
+namespace js
+
+// Every reader of a function's syntax, after the tree it came from was let go. `gc_stress` collects at each
+// call and lets all syntax go each time, and what is left leads nowhere (`js.ast.GONE`).
+
+priv fn stressed(web: bool) -> Runtime fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    rt.host.o.scripts = web
+    rt.gc_stress = true
+    move rt
+}
+
+/// Run `setup` as a script long enough to be read lazily, its jobs, and then `late`, twice as a new task each time.
+priv fn runs_late(setup: str, late: str, expected: str) fails { std.sys.IoError } {
+    let rt = stressed(false)?
+    defer rt.close()
+    let actual = try {
+        let _ = rt.eval_script("$setup${std.text.repeat(" ", 9000)}", "one")?
+        rt.run_jobs()?
+        rt.collect()
+        assert !rt.units[0].tree.is_whole() && rt.units[0].tree.nodes.is_empty()
+        assert nothing_dangles(rt.units[0].tree)
+        let v = rt.eval_script(late, "two")?
+        rt.to_text(v)?
+    } catch { Throw { v } => rt.format_uncaught(v) }
+    assert actual == expected
+    assert nothing_dangles(rt.units[0].tree)
+}
+
+/// No list or node is named that isn't there.
+priv fn nothing_dangles(t: js.ast.Program) -> bool {
+    let ok = true
+    for i in 0..t.spans.len() {
+        if i != 0 && !t.spans[i].absent { continue }
+        let f = t.funcs[i]
+        if !(f.params == 0 || f.params == js.ast.GONE) || f.body != js.ast.GONE { ok = false }
+    }
+    for s in t.scopes { if !(s.bindings == 0 || s.bindings == js.ast.GONE) || !(s.hoisted == 0 || s.hoisted == js.ast.GONE) { ok = false } }
+    for c in t.classes { if !(c.heritage == NIL || c.heritage == js.ast.GONE) { ok = false } }
+    for m in t.members { if !m.private && !(m.key == NIL || m.key == js.ast.GONE) { ok = false } }
+    ok
+}
+
+test "without the tree: a nested function, arrow and closure whose outer function ran before" {
+    runs_late("function outer(a){let n=a;function inner(b){let m=b;return ()=>{let k=1;return n+m+k++ +(function(){return n})()}} return {inner,arrow:(x,y=()=>n+x)=>{n++;return [x,y(),n]}}} var o=outer(1),i=o.inner(2);",
+        "JSON.stringify([i(),i(),o.arrow(5),o.inner(7)(),outer(9).arrow(1)])",
+        "[5,5,[5,7,2],12,[1,11,10]]")?
+}
+
+test "without the tree: a class, its members, fields, private names, static blocks and accessors" {
+    runs_late("function make(B){return class C extends B{#p=()=>this.#q(2);#q(x){return x*this.base} f=function(){return 1}; ['k'+(()=>3)()](){return super.m()+1} static #s=4; static{this.t=()=>C.#s} get v(){return this.#p()} set v(x){this.w=x} static make(){return new this()} constructor(...r){const go=()=>super(...r);go();this.late=()=>this.v} }} class Base{base=5;m(){return 10}} class Plain extends Base{} class Lone{a=1;b=()=>this.a}",
+        "(()=>{let C=make(Base),c=C.make();c.v=8;return JSON.stringify([c.k3(),c.v,c.w,c.late(),C.t(),c.f.name,c.f(),C.name,new Plain().m(),new Lone().b(),Object.getOwnPropertyNames(C.prototype)])})()",
+        "[11,10,8,10,4,\"f\",1,\"C\",10,1,[\"constructor\",\"k3\",\"v\"]]")?
+}
+
+test "without the tree: generators and async functions that are suspended meanwhile" {
+    runs_late("function* g(n){try{let x=yield n;yield ()=>x+n;yield* h(n)}finally{log.push('f')}} function* h(n){for(let i=0;i<2;i++)yield (()=>i*n)()} async function a(x){await null;log.push(await (async()=>x+1)());for await(const v of ag())log.push(v)} async function* ag(){yield 1;await null;yield (()=>2)()} var log=[],it=g(3);it.next();a(5);",
+        "JSON.stringify([it.next(4).value(),it.next().value,it.next().value,it.next().done,log])",
+        "[7,0,3,true,[6,1,2,\"f\"]]")?
+}
+
+test "without the tree: eval and new Function in and around functions of a script" {
+    runs_late("function direct(a){let b=2;return eval('let c=3;function q(){return ()=>a+b+c};var made=(x)=>x+b;q()')()+made(1)} function names(p=eval('var z=6;z'),r=()=>z){return r()+p} class E{#x=7;m(){return eval('((o)=>o.#x)(this)')}} function built(){return new Function('a','b=a+1','return (()=>a*b)()')} var F=built(),kept=(0,eval)('(function(){return function(){return 11}})()');",
+        "JSON.stringify([direct(1),names(),new E().m(),F(3),F(4,5),built()(2),kept(),F.toString()])",
+        "[9,12,7,12,20,6,11,\"function anonymous(a,b=a+1\\n) {\\nreturn (()=>a*b)()\\n}\"]")?
+}
+
+test "without the tree: the source text of functions, classes and methods" {
+    runs_late("function text(a, b = 1) { return a /* kept */ + b } class T { m( x ) { return x } static async *s() {} get z() { return 1 } } const O = { p( ) { return 1 }, q: async x => x };",
+        "[text,T,new T().m,T.s,Object.getOwnPropertyDescriptor(T.prototype,'z').get,O.p,O.q].map(String).join('|')",
+        "function text(a, b = 1) { return a /* kept */ + b }|class T { m( x ) { return x } static async *s() {} get z() { return 1 } }|m( x ) { return x }|async *s() {}|get z() { return 1 }|p( ) { return 1 }|async x => x")?
+}
+
+test "without the tree: where an error was thrown" {
+    runs_late("\n\nfunction fails(){\n  let o = null;\n  return (() => o.x)()\n}\nfunction syntax(){ try { eval('let let') } catch (e) { return e.name } }",
+        "(()=>{try{fails()}catch(e){return [e.name,e.stack.split('\\n').slice(1,3).map(l=>(/(\\d+):\\d+\\)?$$/.exec(l)||[])[1]).join(),syntax()].join('|')}})()",
+        "TypeError|5,5|SyntaxError")?
+}
+
+test "without the tree: arguments, callers, defaults and patterns" {
+    runs_late("function mapped(a,b){arguments[0]=42;b=7;return [a,arguments[1],arguments.length]} function self(n){return n?arguments.callee(n-1)+1:0} function who(){return who.caller.name} function asks(){return who()} function shadow(a,b=()=>a){var a;var c=a;a=5;return [a,b(),c]} function pat({a=1,b:{c=()=>a}={},...r}={},[d,...e]=[2,3,4]){return [a,c(),r,d,e]}",
+        "JSON.stringify([mapped(1,2,3),self(3),asks(),shadow(1),pat(),pat({a:5,x:1,b:{}},[9])])",
+        "[[42,7,3],3,\"asks\",[5,1,1],[1,1,{},2,[3,4]],[5,5,{\"x\":1},9,[]]]")?
+}
+
+test "without the tree: templates, literals, labels, with and functions in blocks" {
+    runs_late("function tag(s,...v){return s} function lit(x){return [tag`a$${x}b\\n`,/a+(?<n>b)/g.exec('caab').groups.n,123456789012345678901n.toString(),1.5e3,'\\u{1F600}'.length,{a:1,'b c':2,3:4}]} function same(){return tag`x`} function blocks(p){with({p:p+1}){var w=()=>p} {function f1(){return w()}} out:for(let i=0;;i++){switch(i){case 2:let z=i;var last=()=>z;break out}} return [f1(),last(),typeof f1]}",
+        "JSON.stringify([lit(1),lit(1)[0]===lit(2)[0],same()===same(),lit(1)[0].raw,blocks(1)])",
+        "[[[\"a\",\"b\\n\"],\"b\",\"123456789012345678901\",1500,2,{\"3\":4,\"a\":1,\"b c\":2}],true,true,[\"a\",\"b\\\\n\"],[2,2,\"function\"]]")?
+}
+
+test "without the tree: modules imported again, their live exports and late functions" {
+    let rt = stressed(true)?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns() + 20_000_000_000)
+    let pad = std.text.repeat(" ", 9000)
+    let lib = "export let n=1;export function inc(){n++;return late()} function late(){return (()=>n)()} export default class{m(){return n}} export {late as other};export * from './data.js';import {twice} from './root.js';export const four=()=>twice(2);$pad"
+    let data = "export const list=[1,2],size=()=>list.length;$pad"
+    let root = "import C,* as a from './lib.js';export function twice(x){return x*2} globalThis.out=[a.inc(),a.size()];globalThis.a=a;globalThis.C=C;$pad"
+    let again = "import C,{inc,other,four} from './lib.js';import * as b from './lib.js';import {size} from './data.js';out.push(inc(),other(),four(),size(),new C().m(),b===a,Object.keys(b).join());$pad"
+    for pair in [("lib", lib), ("data", data)] {
+        let tree = parse_web(mut rt.host, pair.1, true, true) catch { js.ast.SyntaxError { .. } => { assert false; return } }
+        rt.add_module_program("https://m.test/${pair.0}.js", move tree)
+    }
+    let actual = try {
+        for pair in [("root", root), ("again", again)] {
+            let tree = parse_web(mut rt.host, pair.1, true, true) catch { js.ast.SyntaxError { .. } => { assert false; return } }
+            let _ = rt.run_module_program(move tree, "https://m.test/${pair.0}.js", false)?
+            rt.run_jobs()?
+        }
+        assert nothing_dangles(rt.units[0].tree) && nothing_dangles(rt.units[1].tree)
+        let v = rt.eval_script("import('https://m.test/lib.js').then(m=>out.push(m.inc(),m===a));0", "dynamic")?
+        let _ = v
+        rt.run_jobs()?
+        let v = rt.eval_script("JSON.stringify([out,a.inc(),new C().m()])", "after")?
+        rt.to_text(v)?
+    } catch { Throw { v } => rt.format_uncaught(v) }
+    assert actual == "[[2,2,3,3,4,2,3,true,\"default,four,inc,list,n,other,size\",4,true],5,5]"
+}
+
+test "without the tree: another page gets a script afresh, not what is left of it" {
+    let c = ScriptCache { enabled: true }
+    let src = "let n=1;function next(){return ++n} function unused(){return n+9} next();${std.text.repeat(" ", 9000)}"
+    for stress in [true, false, true, false] {
+        let rt = Runtime.new()?
+        defer {
+            std.mem.swap(mut rt.host.script_cache, mut c)
+            rt.close_reusing(mut c)
+        }
+        rt.host.o.scripts = true
+        rt.gc_stress = stress
+        std.mem.swap(mut rt.host.script_cache, mut c)
+        assert rt.eval_external(src, "a.js")? == Value.int(2)
+        assert rt.eval_script("next()+unused()", "after")? == Value.int(15)
+        assert rt.units[0].reusable == !stress
+    }
+    assert c.trees.len() == 1 && c.trees[0].is_whole()
+}

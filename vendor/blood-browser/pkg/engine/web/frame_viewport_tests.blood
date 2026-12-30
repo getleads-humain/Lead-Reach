@@ -1,0 +1,66 @@
+namespace web
+
+test "same task reads in a frame flush the owner's CSS content box before media queries" {
+    let p = input_page("<iframe style='display:block;width:60%;height:90px;padding:3px;border:2px solid'></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+      document.body.style.margin=0;
+      var f=document.querySelector('iframe'),w=f.contentWindow,d=f.contentDocument;
+      var mq=w.matchMedia('(min-width:400px)');
+      var first=mq.matches && w.innerWidth===480 && w.innerHeight===90;
+      f.style.width='231px';
+      var resized=!mq.matches && d.body.offsetWidth===215 && w.innerWidth===231;
+      f.style.width='0px';
+      var zero=w.innerWidth===0 && w.innerHeight===90;
+      f.style.width='70%';
+      first && resized && zero && d.documentElement.clientWidth===560 && mq.matches
+    """)? == "true"
+}
+
+test "nested frame reads follow viewport changes from outermost to innermost" {
+    let p = input_page("<iframe style='width:20em;font-size:20px'></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+      var f=document.querySelector('iframe'),d=f.contentDocument;
+      d.body.style.margin='0';
+      var g=d.createElement('iframe');g.style.width='50%';d.body.appendChild(g);
+      var w=g.contentWindow, initial=w.innerWidth;
+      f.style.width='600px';
+      initial===200 && w.innerWidth===300 && w.matchMedia('(width:300px)').matches
+    """)? == "true"
+}
+
+test "resource walks reuse frame sizes but a subsequent geometry read flushes the parent" {
+    let p = input_page("<iframe style='width:310px'></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("var f=document.querySelector('iframe');f.contentWindow.innerWidth")?
+    let n = p.host.doc.find(p.host.doc.root,base.atom.IFRAME)
+    let .Some(child) = p.host.view.frames.lookup(n.ix) else { assert false; return }
+    p.host.doc.set_attr(n,base.atom.STYLE,"width:390px")
+    let parent = p.host.at
+    p.host.enter(child)
+    p.host.layout_for("resources")
+    assert p.host.view.size.w == 310.0
+    p.host.layout_for("frame")
+    assert p.host.view.size.w == 310.0
+    p.host.enter(parent)
+    assert p.evaluate("f.contentWindow.innerWidth")? == "390"
+}
+
+test "reads in a frame don't sample the animations of both documents again and again" {
+    let p = input_page("<style>@keyframes w{from{width:100px}to{width:300px}}</style><p id=a>x</p><iframe style='width:200px;border:0'></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+      var f=document.querySelector('iframe'),w=f.contentWindow,d=f.contentDocument;d.body.style.margin=0;
+      var A=document.getElementById('a').animate([{opacity:0},{opacity:1}],{duration:1e6,delay:-5e5});
+      var B=f.animate([{width:'100px'},{width:'300px'}],{duration:1000,fill:'both'});B.pause();B.currentTime=500;
+      var C=d.body.animate([{height:'10px'},{height:'30px'}],{duration:1000,fill:'both'});C.pause();C.currentTime=500;
+      [d.body.offsetWidth,d.body.offsetHeight,w.innerWidth].join()
+    """)? == "\"200,20,200\""
+    let parent = p.host.view.style_pass
+    assert p.evaluate("var s=0;for(var i=0;i<20;i++){d.body.appendChild(d.createElement('i'));s+=d.body.offsetWidth}s")? == "4000"
+    assert p.host.view.style_pass - parent <= 1
+    // What does change reaches both, whichever asks first.
+    assert p.evaluate("B.currentTime=250;C.currentTime=1000;[d.body.offsetWidth,d.body.offsetHeight,f.offsetWidth].join()")? == "\"150,30,150\""
+    assert p.evaluate("C.currentTime=0;B.currentTime=1000;[f.offsetWidth,d.body.offsetHeight,d.body.offsetWidth].join()")? == "\"300,10,300\""
+}

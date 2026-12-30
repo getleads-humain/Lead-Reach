@@ -1,0 +1,155 @@
+/// Interned text: every distinct name and string gets one index into `strs`.
+namespace js.parse
+
+/// What the parser keeps about a name while it parses.
+@derive(Copy)
+pub struct NameInfo {
+    /// The first 8 bytes, zero-padded, so most comparisons never touch the text.
+    word: u64
+    /// Newest ref to this name that no closed scope has claimed. Older ones follow through
+    /// `Ref.binding`.
+    pending: u32
+    /// Innermost open binding of this name. Outer ones follow through `BindExtra.shadow`.
+    bind: u32
+}
+
+pub struct Names {
+    /// Open addressing. The high half is the hash, the low half the index plus one.
+    slots: Vec<u64> = []
+    mask: u64 = 0
+    info: Vec<NameInfo> = []
+    strs: Vec<js.ast.StrRange> = []
+}
+
+priv const NIL: u32 = 0xFFFF_FFFF
+priv const IN_EXTRA: u32 = 0x8000_0000
+
+priv const LOW_BYTES: [u64; 9] = [
+    0, 0xFF, 0xFFFF, 0xFF_FFFF, 0xFFFF_FFFF, 0xFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF, 0xFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF
+]
+
+@inline
+priv fn mix(h: u64, w: u64) -> u64 {
+    let x = (h ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    x ^ (x >> 32)
+}
+
+/// High 32 bits stored in `Names.slots`: 28 hash bits plus `min(len, 9)` in the low 4 bits,
+/// so short-name hits verify length without reading `strs`.
+@inline
+priv fn slot_tag(h: u64, len: u64) -> u64 {
+    let l: u64 = if len <= 8 { len } else { 9 }
+    ((h >> 36) << 4) | l
+}
+
+priv fn names_new(hint: u64) -> Names {
+    // A script of two kilobytes has few names beside the 69 every parser starts with.
+    let cap: u64 = if hint <= 64 { 256 } else { 1024 }
+    while cap < hint { cap *= 2 }
+    Names { slots: Vec.filled(cap, 0), mask: cap - 1, info: Vec.with_capacity(cap / 2), strs: Vec.with_capacity(cap / 2) }
+}
+
+priv fn names_seeded(hint: u64) -> Names {
+    let cap: u64 = if hint <= 64 { 256 } else { 1024 }
+    while cap < hint { cap *= 2 }
+    let slots = if cap == 256 {
+        std.slice.to_vec(SEED_SLOTS_256)
+    } else {
+        let s: Vec<u64> = Vec.filled(cap, 0)
+        let mask = cap - 1
+        for i in 0..SEED_HASH.len() {
+            let h = SEED_HASH[i]
+            let at = h & mask
+            while s[at] != 0 { at = (at + 1) & mask }
+            s[at] = (slot_tag(h, SEED_LEN[i].to_u64()) << 32) | (i + 1)
+        }
+        move s
+    }
+    let info_cap = if cap == 256 { 96 } else { cap / 2 }
+    let info = Vec.with_capacity<NameInfo>(info_cap)
+    let strs = Vec.with_capacity<js.ast.StrRange>(info_cap)
+    for i in 0..SEED_HASH.len() {
+        strs.push(js.ast.StrRange { from: SEED_FROM[i] | IN_EXTRA, len: SEED_LEN[i] })
+        info.push(NameInfo { word: SEED_WORD[i], pending: NIL, bind: NIL })
+    }
+    Names { slots: move slots, mask: cap - 1, info: move info, strs: move strs }
+}
+
+priv fn hash_long(t: [u8], at: u64, len: u64) -> u64 {
+    let h: u64 = len
+    let i: u64 = 0
+    while i + 8 < len {
+        h = mix(h, std.bytes.load_u64_le(t, at + i))
+        i += 8
+    }
+    mix(h, std.bytes.load_u64_le(t, at + len - 8))
+}
+
+/// The index of the text at `at..at + len` of `src`, or of `extra` when `tag` is IN_EXTRA. The
+/// buffer it's in must have 8 more bytes after it.
+priv fn names_put(mut n: Names, src: [u8], extra: [u8], tag: u32, at: u64, len: u64) -> u32 {
+    let t: [u8] = if tag == 0 { src } else { extra }
+    let word = std.bytes.load_u64_le(t, at)
+    let h: u64 = 0
+    if len <= 8 {
+        word &= LOW_BYTES[len]
+        h = mix(len, word)
+    } else {
+        h = hash_long(t, at, len)
+    }
+    let want = slot_tag(h, len)
+    let i = h & n.mask
+    loop {
+        let slot = n.slots[i]
+        if slot == 0 { break }
+        if slot >> 32 == want {
+            let id = (slot & 0xFFFF_FFFF) - 1
+            if n.info[id].word == word {
+                if len <= 8 { return id.to_u32() }
+                let r = n.strs[id]
+                if r.len == len {
+                    let from = (r.from & 0x7FFF_FFFF).to_u64()
+                    let same = if r.from >= IN_EXTRA {
+                        extra[from..from + len].eq(t[at..at + len])
+                    } else {
+                        src[from..from + len].eq(t[at..at + len])
+                    }
+                    if same { return id.to_u32() }
+                }
+            }
+        }
+        i = (i + 1) & n.mask
+    }
+    let id = n.strs.len()
+    n.slots[i] = (want << 32) | (id + 1)
+    n.strs.push(js.ast.StrRange { from: at.to_u32() | tag, len: len.to_u32() })
+    n.info.push(NameInfo { word, pending: NIL, bind: NIL })
+    if id * 2 >= n.mask { names_grow(mut n, src, extra) }
+    id.to_u32()
+}
+
+@cold
+priv fn names_grow(mut n: Names, src: [u8], extra: [u8]) {
+    let cap = (n.mask + 1) * 4
+    let slots: Vec<u64> = Vec.filled(cap, 0)
+    let mask = cap - 1
+    for id in 0..n.strs.len() {
+        let r = n.strs[id]
+        let len = r.len.to_u64()
+        let at = (r.from & 0x7FFF_FFFF).to_u64()
+        let h = if len <= 8 {
+            mix(len, n.info[id].word)
+        } else if r.from >= IN_EXTRA {
+            hash_long(extra, at, len)
+        } else {
+            hash_long(src, at, len)
+        }
+        let i = h & mask
+        while slots[i] != 0 { i = (i + 1) & mask }
+        slots[i] = (slot_tag(h, len) << 32) | (id + 1)
+    }
+    n.slots = move slots
+    n.mask = mask
+}
+
+pub fn names_bytes(n: Names) -> u64 { n.slots.cap() * 8 + n.info.cap() * std.mem.size_of<NameInfo>() }

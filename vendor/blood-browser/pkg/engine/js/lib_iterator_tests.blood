@@ -1,0 +1,32 @@
+namespace js
+
+test "iterator helpers compose lazily, concat and terminate" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let helper = rt.get_str(rt.global(), "Iterator")?
+    let a = rt.new_array([FALSE, TRUE, TRUE])
+    let concat = rt.key("concat")
+    let iter = rt.invoke(helper, concat, [a, a])?
+    let drop = rt.key("drop")
+    let take = rt.key("take")
+    let to_array = rt.key("toArray")
+    let tail = rt.invoke(iter, drop, [Value.int(2)])?
+    let part = rt.invoke(tail, take, [Value.int(2)])?
+    rt.array_push(a, NULL)
+    let out = rt.invoke(part, to_array, [])?
+    assert rt.array_len(out.ix()) == 2
+    assert rt.get(out, Key.index(0))? == TRUE
+    assert rt.get(out, Key.index(1))? == NULL
+    assert rt.step(rt.iterate(iter)?)?.is_none()
+}
+
+test "grouped and joint iterator helpers, safe limits and eager consumers" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.eval_script("Iterator.zip([[1,2],['a']],{mode:'longest',padding:[0,'b']}).map(x=>x.join('')).join(':')==='1a:2b'", "zip.js")? == TRUE
+    assert rt.eval_script("Iterator.zipKeyed({a:[1]}).next().value.a", "keyed.js")? == Value.int(1)
+    assert rt.eval_script("[1,2,3].values().windows(2).join(':')==='1,2:2,3'", "windows.js")? == TRUE
+    assert rt.eval_script("[1,2,3].values().chunks(2).join(':')==='1,2:3'", "chunks.js")? == TRUE
+    assert rt.eval_script("[1,NaN].values().includes(NaN,1)", "includes.js")? == TRUE
+    assert (try rt.eval_script("[].values().take(2**53)", "limit.js")).is_err()
+}

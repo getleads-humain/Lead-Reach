@@ -1,0 +1,1721 @@
+namespace js
+
+/// Script completion, not a stringified result. A thrown JS value is the payload of Throw.
+pub fn Runtime.eval_script(mut rt: Runtime, source: str, name: str) -> Value fails { Throw } {
+    eval_source(mut rt, source, name, false)?
+}
+
+pub fn Runtime.eval_external(mut rt: Runtime, source: str, name: str) -> Value fails { Throw } {
+    eval_source(mut rt, source, name, true)?
+}
+
+priv fn eval_source(mut rt: Runtime, source: str, name: str, external: bool) -> Value fails { Throw } {
+    rt.poll()?
+    if source.len() > rt.heap_limit {
+        rt.terminated = true
+        fail rt.range_error("JavaScript source exceeds heap limit")
+    }
+    let tree = parse_web(mut rt.host, source, external, false) catch {
+        js.ast.SyntaxError { message, pos } => { fail source_error(mut rt, message, source, name, pos) }
+    }
+    if !external && !tree.is_module && name == "" {
+        let v = immediate_primitive(mut rt, tree, false)?
+        if !v.is_empty() { return v }
+    }
+    rt.eval_program(move tree, name, external && eligible(rt.host, source.len()))?
+}
+
+/// An unnamed primitive expression cannot capture bindings or install a
+/// function. Parse first, and still link any script visible to devtools.
+priv fn immediate_primitive(mut rt: Runtime, tree: js.ast.Program, direct: bool) -> Value fails { Throw } {
+    if tree.list(tree.body).len() != 1 || rt.host.view.debug_evals || rt.host.tools.recording_coverage
+        || rt.origin_row != 0 || rt.origin_column != 0 { return EMPTY }
+    let stmt = tree.nodes[tree.list(tree.body)[0]]
+    if !(stmt.op is .ExprStmt) { return EMPTY }
+    let item = tree.nodes[stmt.a]
+    if !(item.op is .Null | .True | .False | .Num | .Str) || !source_url(tree.text()).is_empty() { return EMPTY }
+    let value = match item.op {
+        .Null => NULL
+        .True => TRUE
+        .False => FALSE
+        .Num => Value.num(tree.nums[item.a])
+        .Str => rt.str_wtf8(tree.str(item.a))
+        _ => EMPTY
+    }
+    // Only direct eval used to link this expression. Unnamed script
+    // evaluation already had a fast path with a separate source limit.
+    // The parsed tree is about to be dropped, so count it for this poll
+    // without retaining it in metadata on either success or failure.
+    let syntax = if direct { syntax_bytes(tree) } else { 0u64 }
+    rt.live_bytes += syntax
+    defer { rt.live_bytes -= std.num.min(rt.live_bytes, syntax) }
+    rt.poll(true)?
+    value
+}
+
+priv fn syntax_bytes(tree: view js.ast.Program) -> u64 {
+    384 + tree.nodes.len() * 24 + tree.source.len() + tree.extra.len()
+        + tree.lists.len() * 4 + tree.refs.len() * 20 + tree.nums.len() * 8
+        + tree.strs.len() * (if tree.is_module { 16u64 } else { 8u64 }) + tree.funcs.len() * 116 + tree.bindings.len() * 20
+        + tree.scopes.len() * 24 + tree.classes.len() * 44 + tree.members.len() * 16 + tree.spans.len() * 60
+}
+
+pub fn Runtime.eval_program(mut rt: Runtime, move tree: js.ast.Program, name: str, reusable: bool = false) -> Value fails { Throw } {
+    if tree.is_module {
+        return rt.run_module_program(move tree, name, false)?
+    }
+    let first = link_unit(mut rt, move tree, name)
+    let index = rt.funcs[first].unit
+    // Declaration checks and the call budget can reject an already linked
+    // script. No nested function can escape before the top level starts.
+    // Once compiled, even a throwing script may have installed closures.
+    defer {
+        if rt.funcs[first].start == NIL {
+            let freed = discard_body(mut rt.units[index])
+            release_syntax(mut rt, freed)
+        }
+    }
+    check_global_declarations(mut rt, index)?
+    let env = rt.realms[rt.realm].lexical
+    let f = closure(mut rt, first, env)
+    // A one-function script may retire all syntax during this very call.
+    // Reserve it before compiling and publish only successful scripts.
+    rt.units[index].reusable = reusable
+    rt.call_open(f, rt.global(), []) catch {
+        Throw { v } => { rt.units[index].reusable = false; fail Throw { v } }
+    }
+}
+
+priv fn link_unit(mut rt: Runtime, move tree: js.ast.Program, name0: str) -> u32 {
+    let first = rt.funcs.len().to_u32()
+    let unit = rt.units.len().to_u32()
+    let given = source_url(tree.text())
+    let name: str = if given == "" { name0.clone() } else { given }
+    // What `eval` and `Function` make may escape and import later, after the caller is gone.
+    if (name0 == "<eval>" || name0 == "<Function>") && !rt.frames.is_empty() {
+        let caller = rt.funcs[rt.frames[rt.frames.len() - 1].func].unit
+        let referrer = rt.modules.referrers.get(caller) ?? caller
+        rt.modules.referrers.insert(unit, referrer)
+    }
+    let names = Vec.with_capacity<Value>(tree.strs.len())
+    let keys: Vec<Key> = if tree.is_module { Vec.with_capacity<Key>(tree.strs.len()) } else { [] }
+    // Names and strings that no code asks for needn't become atoms, above all most of those every parser
+    // starts with. The text stays when the syntax goes, so `unit_name` can make one at any time.
+    for i in 0..tree.strs.len() {
+        names.push(Value { bits: UNMADE | i })
+        if tree.is_module { keys.push(Key { bits: UNMADE | i }) }
+    }
+    for i in 0..tree.funcs.len() {
+        let f = tree.funcs[i]
+        let ctor = i != 0 && !f.is_async && !f.is_generator && (f.kind is .Normal | .ClassConstructor | .DerivedConstructor)
+        rt.funcs.push(Func {
+            unit, index: i.to_u32(), start: NIL, end: 0, regs: 0, ctor, strict: f.strict
+            kind: f.kind, generator: f.is_generator, async_fn: f.is_async
+        })
+    }
+    charge_syntax(mut rt, syntax_bytes(tree))
+    let row = rt.origin_row
+    let column = rt.origin_column
+    rt.origin_row = 0
+    rt.origin_column = 0
+    let origin = if name0 == "<eval>" || name0 == "<Function>" { eval_origin(mut rt) } else { "" }
+    let actual:Option<str> = if name == name0 { .None } else { .Some(base.own(name0)) }
+    rt.units.push(Unit { realm: rt.realm, tree: move tree, referrer:move actual, name: base.own(name), first, names: move names, keys: move keys, bindings: [], row, column, origin })
+    if rt.units[unit].tree.is_module { link_names(mut rt, unit) }
+    first
+}
+
+/// Stands in `Unit.names` and `Unit.keys`, and in a function's constants while it's compiled, for string
+/// number `bits & 0xFFFF_FFFF` of the unit before anything needs it. No script ever sees it.
+priv const UNMADE: u64 = 0xFFFA_8000_0000_0000
+
+@inline(always)
+priv fn is_unmade(bits: u64) -> bool { bits >> 32 == 0xFFFA_8000 }
+
+/// String number `id` of a unit: an atom, unless it looks like an index.
+@inline
+pub fn Runtime.unit_name(mut rt: Runtime, unit: u32, id: u32) -> Value {
+    let v = rt.units[unit].names[id]
+    if is_unmade(v.bits) { make_name(mut rt, unit, id); return rt.units[unit].names[id] }
+    v
+}
+
+/// The same as a property key.
+@inline
+pub fn Runtime.unit_key(mut rt: Runtime, unit: u32, id: u32) -> Key {
+    if rt.units[unit].keys.is_empty() { make_key_cache(mut rt, unit) }
+    let k = rt.units[unit].keys[id]
+    if is_unmade(k.bits) { make_name(mut rt, unit, id); return rt.units[unit].keys[id] }
+    k
+}
+
+@inline(never)
+priv fn make_key_cache(mut rt: Runtime, unit: u32) {
+    // Modules need their whole table while linking; other scripts may never ask for a key.
+    let n = rt.units[unit].names.len()
+    let keys = Vec.with_capacity<Key>(n)
+    for i in 0..n { keys.push(Key { bits: UNMADE | i }) }
+    rt.units[unit].keys = move keys
+    charge_metadata(mut rt, n * 8)
+}
+
+@inline(never)
+priv fn make_name(mut rt: Runtime, unit: u32, id: u32) {
+    let v = rt.units[unit].names[id]
+    if is_unmade(v.bits) { v = rt.str_wtf8(rt.units[unit].tree.str(id).to_vec()) }
+    let k = rt.key_of(v)
+    if !rt.units[unit].keys.is_empty() { rt.units[unit].keys[id] = k }
+    rt.units[unit].names[id] = if k.is_index() { v } else { Value { bits: k.bits } }
+}
+
+/// What linking modules looks at.
+priv fn link_names(mut rt: Runtime, unit: u32) {
+    let ids: Vec<u32> = []
+    let t: view js.ast.Program = rt.units[unit].tree
+    for b in t.list(t.scopes[0].bindings) { ids.push(t.bindings[b].name) }
+    for n in t.list(t.scopes[0].hoisted) { ids.push(t.refs[t.nodes[n].b].name) }
+    for x in t.imports { ids.push(x.name); ids.push(t.bindings[x.binding].name) }
+    for x in t.exports { ids.push(x.name); ids.push(x.import_name); if x.binding != NIL { ids.push(t.bindings[x.binding].name) } }
+    for x in t.requests {
+        ids.push(x.specifier)
+        for a in t.list(x.attributes) { ids.push(a) }
+    }
+    for id in ids { if id != NIL { let _ = rt.unit_name(unit, id) } }
+}
+
+priv fn closure(mut rt: Runtime, number: u32, env: Value) -> Value {
+    let info = rt.funcs[number]
+    let id = rt.units[info.unit].tree.funcs[info.index].name
+    let name = if id == NIL { EMPTY_STRING } else { rt.unit_name(info.unit, id) }
+    let f = rt.new_object_with(rt.proto(function_proto(rt.units[info.unit].tree.funcs[info.index])), CLASS_FUNCTION, 6)
+    rt.set_hidden(f, 0, Value.raw(number.to_u64()))
+    rt.set_hidden(f, 1, env)
+    rt.set_hidden(f, 4, name)
+    rt.heap[f.ix()] |= HF_LAZY
+    f
+}
+
+/// The object that constructor `f` makes for `new target`, with room for the `names` that `f` sets on it.
+/// A derived class adds the names of its own constructor.
+priv fn new_instance(mut rt: Runtime, proto: Value, f: Value, names: u32, target: Value) -> Value {
+    let more = if target != f && rt.class_of(target) == CLASS_FUNCTION { rt.funcs[rt.hidden(target, 0).ix()].slots.to_u32() } else { 0 }
+    let shape = rt.root_shape(proto.ix(), CLASS_OBJECT, 0, std.num.max(4, names + more))
+    Value.object(rt.new_cell(shape))
+}
+
+/// The argument window belongs to the caller. A JS call pushes only a frame and a
+/// register window; callbacks through native code start another interpreter entry.
+priv fn push_frame(mut rt: Runtime, args: u32, argc: u32, target: Value, dst: u32) fails { Throw } {
+    let f = rt.stack[args]
+    let caller_realm = rt.realm
+    let number = rt.heap[f.ix() + 2].to_u32()
+    if rt.funcs[number].start == NIL {
+        let started = if rt.host.o.timings { std.perf.now_ns() } else { 0 }
+        compile(mut rt, number)?
+        if rt.host.o.timings { rt.host.clock.add("js compile", (std.perf.now_ns() - started) / 1000) }
+    }
+    let info = rt.funcs[number]
+    rt.realm = rt.units[info.unit].realm
+    let base = rt.top
+    if rt.frames.len() >= 16384 || base.to_u64() + info.regs.to_u64() > rt.max_stack {
+        fail rt.range_error("Maximum call stack size exceeded")
+    }
+    if rt.recursion_guard && rt.frames.len() >= 16000 {
+        fail rt.range_error("Maximum call stack size exceeded")
+    }
+    let this = rt.stack[args + 1]
+    let kind = info.kind
+    if (kind is .ClassConstructor | .DerivedConstructor) && !target.is_object() { fail rt.type_error("Class constructor requires new") }
+    if kind is .DerivedConstructor { this = EMPTY }
+    else if target.is_object() {
+        if !info.ctor { fail rt.type_error("Not a constructor") }
+        let p = rt.get(target, js.sym.PROTOTYPE)?
+        if !p.is_object() { p = default_prototype(mut rt, target, P_OBJECT)? }
+        this = new_instance(mut rt, p, f, info.slots.to_u32(), target)
+    } else if kind is .Arrow {
+        // Lexically resolved this uses the captured binding. The register
+        // fallback in an arrow belongs to the enclosing script or module.
+        this = if rt.units[info.unit].tree.is_module { UNDEFINED } else { rt.global() }
+    } else if !info.strict && info.index != 0 {
+        if this.is_nullish() { this = rt.intrinsics[rt.realm * INTRINSICS + P_GLOBAL] }
+        else if !this.is_object() { this = rt.to_object(this)? }
+    }
+    rt.top = base + info.regs
+    if rt.top > rt.stack.len() { rt.reserve_stack(rt.top) }
+    if info.generator || info.async_fn {
+        for i in base + 5..rt.top { rt.stack[i] = UNDEFINED }
+    }
+    rt.stack[base] = UNDEFINED
+    rt.stack[base + 1] = Value { bits: rt.heap[f.ix() + 3] }
+    rt.stack[base + 2] = this
+    rt.stack[base + 3] = f
+    rt.stack[base + 4] = target
+    if kind is .ClassConstructor {
+        let fields = rt.hidden(f, 3)
+        init_fields(mut rt, this, fields)?
+    }
+    let copied = std.num.min(info.prefix.to_u32(), argc)
+    for i in 0u32..copied { rt.stack[base + 5 + i] = rt.stack[args + 2 + i] }
+    let async = info.async_fn && !info.generator
+    let owner = if async { start_async(mut rt) } else { target }
+    record_hit(mut rt, number)
+    rt.frames.push(Frame {
+        pc: info.start + copied, base, first_site: info.first_site, func: number, dst, argc, args: args + 2, handler: rt.handlers.len().to_u32()
+        flags: if async { FRAME_RESUMED } else if target.is_object() { FRAME_CONSTRUCT } else { 0 }, realm: rt.realm, new_target: owner
+    })
+    if target.is_object() { rt.frames[rt.frames.len() - 1].caller_realm = caller_realm }
+}
+
+priv fn execute(mut rt: Runtime, args: u32, argc: u32, target: Value) -> Value fails { Throw } {
+    let depth = rt.frames.len()
+    let previous = rt.realm
+    defer { rt.realm = previous }
+    let handler = rt.handlers.len()
+    let top = rt.top
+    defer {
+        rt.frames.truncate(depth)
+        rt.handlers.truncate(handler)
+        rt.top = top
+    }
+    push_frame(mut rt, args, argc, target, 0)?
+    let result = run_frames(mut rt, depth, handler)?
+    rt.tick()?
+    result
+}
+
+priv fn run_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value fails { Throw } {
+    if rt.no_gc == rt.entry.level { return unwind_frames(mut rt, depth, handler)? }
+    let before = enter(mut rt)
+    defer { leave(mut rt, before) }
+    let result = try unwind_frames(mut rt, depth, handler)
+    last_chance(mut rt, match result { .Ok(v) => v, .Err(e) => e.v })
+    result?
+}
+
+priv fn unwind_frames(mut rt: Runtime, depth: u64, handler: u64) -> Value fails { Throw } {
+    loop {
+        let result = try dispatch(mut rt, depth)
+        match result {
+            .Ok(v) => { return v }
+            .Err(e) => {
+                if rt.terminated || rt.handlers.len() <= handler { fail e }
+                let last = rt.handlers.len() - 1
+                let h = rt.handlers[last]
+                rt.handlers.truncate(last)
+                rt.frames.truncate(h.frame.to_u64() + 1)
+                rt.frames[h.frame].pc = h.pc
+                let frame = rt.frames[h.frame]
+                rt.realm = frame.realm
+                rt.top = frame.base + rt.funcs[frame.func].regs
+                rt.stack[frame.base + 1] = h.env
+                rt.stack[h.dst] = e.v
+                if h.cleanup { rt.stack[h.dst + 1] = FALSE }
+            }
+        }
+    }
+    UNDEFINED
+}
+
+/// Register and PC offsets are VM-generated, bounded by the stack and
+/// code buffers; keep indexing checked but don't separately trap on
+/// address arithmetic. JS integer calculations below widen before use.
+@inline(never)
+@overflow(wrap)
+priv fn dispatch(mut rt: Runtime, entry: u64) -> Value fails { Throw } {
+    let fi = rt.frames.len() - 1
+    let frame = rt.frames[fi]
+    let base = frame.base
+    let pc = frame.pc
+    loop {
+        let ins = rt.code[pc]
+        pc += 1
+        let op = ins & 127
+        let a = (ins >> 8) & 255
+        let b = (ins >> 16) & 255
+        let c = ins >> 24
+        if ins & 128 != 0 {
+            a = rt.code[pc]
+            b = rt.code[pc + 1]
+            c = rt.code[pc + 2]
+            pc += 3
+        }
+        let dst = base + a
+        // A single opcode match for numeric operands. Keeping this here
+        // matters: Blood 0.0.21 emitted calls even with @inline(always).
+        if (op >= BIN && op < UN) || op == JFCMP {
+            let branch = op == JFCMP
+            let k = if branch { ins >> 24 } else { op - BIN }
+            let x = rt.stack[if branch { dst } else { base + b }]
+            if branch && c == NIL {
+                let equal = if k >= 14 { x.is_null() }
+                    else { x.is_nullish() || (x.is_object() && (rt.heap[x.ix()] >> 32).to_u8() == CLASS_HOST_ALL) }
+                if equal == (k & 1 != 0) { pc = b }
+                continue
+            }
+            let y = if c < 128 { rt.stack[base + c] }
+                else if c < RHS_CONST { Value.int((c - 128).to_i32()) }
+                else if c < 0x8000_0000 { rt.consts[c & ~RHS_CONST] }
+                else { rt.stack[base + (c & 0x7FFF_FFFF)] }
+            let result = EMPTY
+            if x.is_int() && y.is_int() {
+                let left = x.as_int()
+                let right = y.as_int()
+                result = match k {
+                    0 | 1 | 2 => {
+                        let l = left.to_i64()
+                        let r = right.to_i64()
+                        let n = if k == 0 { l + r } else if k == 1 { l - r } else { l * r }
+                        if k == 2 && n == 0 && (left | right) < 0 { Value.double(-0.0) }
+                        else if n.to_i32().to_i64() == n { Value.int(n.to_i32()) }
+                        else { Value.double(n.to_f64()) }
+                    }
+                    3 => Value.num(left.to_f64() / right.to_f64())
+                    4 => {
+                        if right == 0 { NAN }
+                        else {
+                            let r = left.to_i64() % right.to_i64()
+                            if left < 0 && r == 0 { Value.double(-0.0) } else { Value.int(r.to_i32()) }
+                        }
+                    }
+                    6 => Value.int((left.to_u32() << (right.to_u32() & 31)).to_i32())
+                    7 => Value.int(left >> (right & 31))
+                    8 => Value.uint((left.to_u32() >> (right.to_u32() & 31)).to_u64())
+                    9 => Value.int(left & right)
+                    10 => Value.int(left | right)
+                    11 => Value.int(left ^ right)
+                    12 | 14 => Value.bool(left == right)
+                    13 | 15 => Value.bool(left != right)
+                    16 => Value.bool(left < right)
+                    17 => Value.bool(left <= right)
+                    18 => Value.bool(left > right)
+                    19 => Value.bool(left >= right)
+                    _ => EMPTY
+                }
+            } else if x.is_number() && y.is_number() {
+                let left = x.as_num()
+                let right = y.as_num()
+                result = match k {
+                    0 => Value.num(left + right)
+                    1 => Value.num(left - right)
+                    2 => Value.num(left * right)
+                    3 => Value.num(left / right)
+                    12 | 14 => Value.bool(left == right)
+                    13 | 15 => Value.bool(left != right)
+                    16 => Value.bool(left < right)
+                    17 => Value.bool(left <= right)
+                    18 => Value.bool(left > right)
+                    19 => Value.bool(left >= right)
+                    _ => EMPTY
+                }
+            } else if k >= 12 && k < 16 { result = quick_equal(rt, k, x, y) }
+            if result.is_empty() {
+                rt.frames[fi].pc = pc
+                result = binary(mut rt, k, x, y)?
+            }
+            if !branch { rt.stack[dst] = result }
+            else if result == FALSE { pc = b }
+            continue
+        }
+        match op {
+            LOOP_LT => {
+                let x = rt.stack[dst]
+                if x.is_int() && x.as_int() != 2147483647 {
+                    rt.stack[dst] = Value.int(x.as_int() + 1)
+                } else {
+                    rt.frames[fi].pc = pc
+                    let v = step_slow(mut rt, x, 0)?
+                    rt.stack[dst] = v
+                }
+                rt.fuel -= 1
+                if rt.fuel <= 0 {
+                    rt.frames[fi].pc = pc
+                    rt.safepoint()
+                    rt.poll()?
+                    rt.refuel()
+                }
+                let left = rt.stack[dst]
+                // Written out for the usual forms: this runs on every turn of a counted loop.
+                let right = if c < 128 { rt.stack[base + c] } else if c < RHS_CONST { Value.int((c - 128).to_i32()) } else { operand(rt, base, c) }
+                if left.is_int() && right.is_int() {
+                    if left.as_int() < right.as_int() { pc = b }
+                } else {
+                    rt.frames[fi].pc = pc
+                    if binary(mut rt, 16, left, right)? == TRUE { pc = b }
+                }
+            }
+            STEP_LOCAL => {
+                let x = rt.stack[dst]
+                if x.is_int() {
+                    let n = x.as_int().to_i64() + (if c == 0 { 1 } else { -1 })
+                    if n.to_i32().to_i64() == n { rt.stack[dst] = Value.int(n.to_i32()); continue }
+                }
+                rt.frames[fi].pc = pc
+                let v = step_slow(mut rt, x, c)?
+                rt.stack[dst] = v
+            }
+            AWAIT_VALUE => {
+                if frame.flags & FRAME_RESUMED == 0 { fail rt.syntax_error("Invalid await") }
+                rt.frames[fi].pc = pc
+                let g = frame.new_target
+                let x = rt.stack[dst]
+                await_input(mut rt, g, x)?
+                save_frame(mut rt, frame, g, G_AWAIT, pc, a, b, c)
+                rt.handlers.truncate(frame.handler.to_u64())
+                rt.top = if frame.window == NIL { base } else { frame.window }
+                rt.frames.truncate(fi)
+                let p = rt.hidden(g, G_PROMISE)
+                if fi == entry { return p }
+                rt.stack[frame.dst] = p
+                fi -= 1
+                frame = rt.frames[fi]
+                rt.realm = frame.realm
+                base = frame.base
+                pc = frame.pc
+            }
+            REJECT_ASYNC => {
+                let g = frame.new_target
+                let p = rt.hidden(g, G_PROMISE)
+                rt.reject(p, rt.stack[dst])
+                finish_generator(mut rt, g)
+                rt.stack[dst] = p
+            }
+            PAUSE | PAUSE_DELEGATE => {
+                if frame.flags & FRAME_RESUMED == 0 { fail rt.syntax_error("Invalid suspension") }
+                save_frame(mut rt, frame, frame.new_target, if op == PAUSE { G_YIELD } else { G_DELEGATE }, pc, a, b, c)
+                return rt.stack[dst]
+            }
+            MOV => { rt.stack[dst] = rt.stack[base + b] }
+            LOAD => { rt.stack[dst] = rt.consts[b | (c << 8)] }
+            ARG => { rt.stack[dst] = if b < frame.argc { rt.stack[frame.args + b] } else { UNDEFINED } }
+            JMP | JF | JT | JNULL | JDEF | JEMPTY => {
+                let v = rt.stack[dst]
+                let take = match op {
+                    JMP => true
+                    JF => v == FALSE || (v != TRUE && !rt.truthy(v))
+                    JT => v == TRUE || (v != FALSE && rt.truthy(v))
+                    JNULL => v.is_nullish()
+                    JEMPTY => v.is_empty()
+                    _ => !v.is_undefined()
+                }
+                if take {
+                    if b < pc {
+                        rt.fuel -= 1
+                        if rt.fuel <= 0 {
+                            rt.frames[fi].pc = pc
+                            rt.safepoint()
+                            rt.poll()?
+                            rt.refuel()
+                        }
+                    }
+                    pc = b
+                }
+            }
+            SCOPED => {
+                let v = Value { bits: rt.heap[env_slot(rt, scope_out(rt, rt.stack[base + 1], b), c)] }
+                if v.is_empty() {
+                    rt.frames[fi].pc = pc
+                    fail rt.reference_error("Cannot access before initialization")
+                }
+                rt.stack[dst] = v
+            }
+            SET_SCOPED => {
+                let at = env_slot(rt, scope_out(rt, rt.stack[base + 1], b >> 1), c)
+                if b & 1 == 0 && (Value { bits: rt.heap[at] }).is_empty() {
+                    rt.frames[fi].pc = pc
+                    fail rt.reference_error("Cannot access before initialization")
+                }
+                rt.heap[at] = rt.stack[dst].bits
+            }
+            TOP | SET_TOP => {
+                let unit = rt.funcs[frame.func].unit
+                let at = top_slot(rt, unit, rt.stack[base + 1], b, c)
+                if at != 0 && (if op == TOP { !rt.units[unit].bindings[b].accessor } else { rt.units[unit].bindings[b].writable }) {
+                    let v = Value { bits: rt.heap[at] }
+                    if !v.is_empty() {
+                        if op == TOP { rt.stack[dst] = v } else { rt.heap[at] = rt.stack[dst].bits }
+                        continue
+                    }
+                }
+                rt.frames[fi].pc = pc
+                top_slow(mut rt, frame, op, dst, b, c)?
+            }
+            ENV => { rt.stack[dst] = new_scope(mut rt, rt.stack[dst], b, c) }
+            LEAVE => { rt.stack[dst] = Value { bits: rt.heap[rt.stack[dst].ix() + 2] } }
+            CLEAR => { for i in 0u32..b { rt.stack[dst + i] = if c == 0 { UNDEFINED } else { EMPTY } } }
+            COERCIBLE => {
+                if rt.stack[dst].is_nullish() { rt.frames[fi].pc = pc; fail rt.type_error("Cannot destructure null or undefined") }
+            }
+            RARE => {
+                if (ins >> 8) & 255 == NATIVE_ITER {
+                    let heat = kernel_heat(rt, b)
+                    if heat == 0 { advance_values(mut rt, frame, b, a, c) }
+                    else { set_kernel_heat(mut rt, b, heat - 1) }
+                    continue
+                }
+                if (ins >> 8) & 255 == NATIVE_MASK {
+                    let heat = kernel_heat(rt, b)
+                    if heat == 0 { advance_mask(mut rt, frame, b) }
+                    else { set_kernel_heat(mut rt, b, heat - 1) }
+                    continue
+                }
+                if (ins >> 8) & 255 == NATIVE_LOOP {
+                    let heat = kernel_heat(rt, b)
+                    if heat == 0 {
+                        rt.frames[fi].pc = pc
+                        if run_loop(mut rt, frame, b)? { pc += c }
+                    } else if heat != NIL { set_kernel_heat(mut rt, b, heat - 1) }
+                    else if rt.host.jit is .Some(port) && !jsjit.slot_current(port, kernel_owner(rt, b)) {
+                        set_kernel_heat(mut rt, b, 64)
+                    }
+                    continue
+                }
+                // Fuse ++, backedge, captured bound load and < only
+                // for integers. A miss (including the polling turn)
+                // falls through to the original instructions unchanged.
+                if (ins >> 8) & 255 == LOOP_ENV {
+                    let x = rt.stack[dst]
+                    if rt.fuel > 1 && x.is_int() && x.as_int() != 2147483647 {
+                        let env = scope_out(rt, rt.stack[base + 1], (c >> 16) & 255)
+                        let limit = rt.val(env_slot(rt, env, c >> 24))
+                        if limit.is_int() {
+                            let next = x.as_int() + 1
+                            rt.stack[dst] = Value.int(next)
+                            rt.stack[base + ((c >> 8) & 255)] = limit
+                            rt.fuel -= 1
+                            pc = if next < limit.as_int() { b + 5 } else { rt.code[b + 3] }
+                        }
+                    }
+                    continue
+                }
+                // Mirror LOOP_LT without adding a direction check to every ascending step.
+                if (ins >> 8) & 255 == LOOP_GT {
+                    let x = rt.stack[dst]
+                    if x.is_int() && x.as_int() != -2147483648 {
+                        rt.stack[dst] = Value.int(x.as_int() - 1)
+                    } else {
+                        rt.frames[fi].pc = pc
+                        let v = step_slow(mut rt, x, 1)?
+                        rt.stack[dst] = v
+                    }
+                    rt.fuel -= 1
+                    if rt.fuel <= 0 {
+                        rt.frames[fi].pc = pc
+                        rt.safepoint()
+                        rt.poll()?
+                        rt.refuel()
+                    }
+                    let left = rt.stack[dst]
+                    let right = if c < 128 { rt.stack[base + c] } else if c < RHS_CONST { Value.int((c - 128).to_i32()) } else { operand(rt, base, c) }
+                    if left.is_int() && right.is_int() {
+                        if left.as_int() > right.as_int() { pc = b }
+                    } else {
+                        rt.frames[fi].pc = pc
+                        if binary(mut rt, 18, left, right)? == TRUE { pc = b }
+                    }
+                    continue
+                }
+                if (ins >> 8) & 255 == SWITCH {
+                    let x = rt.stack[dst]
+                    if x.is_double() || x.is_bigint() || (x.is_string() && rt.heap[x.ix()] & HF_ATOM == 0) { pc += (c + 1) * 2; continue }
+                    // Everything else is strictly equal only to itself.
+                    let i = case_hash(x.bits) & c
+                    loop {
+                        let constant = rt.code[pc + i * 2]
+                        if constant == NIL { pc = b; break }
+                        if rt.consts[constant].bits == x.bits { pc = rt.code[pc + i * 2 + 1]; break }
+                        i = (i + 1) & c
+                    }
+                    continue
+                }
+                rt.frames[fi].pc = pc
+                slow_op(mut rt, frame, (ins >> 8) & 255, dst, b, c)?
+            }
+            UN => {
+                let x = rt.stack[base + b]
+                let v = if c == 2 && x.is_bool() { Value.bool(x == FALSE) } else { quick_unary(rt, c, x) }
+                if !v.is_empty() { rt.stack[dst] = v; continue }
+                rt.frames[fi].pc = pc
+                slow_op(mut rt, frame, op, dst, b, c)?
+            }
+            AS_NUM | TO_KEY => {
+                let v = rt.stack[base + b]
+                if if op == AS_NUM { v.is_number() } else { v.is_string() && rt.heap[v.ix()] & HF_ATOM != 0 } { rt.stack[dst] = v; continue }
+                rt.frames[fi].pc = pc
+                slow_op(mut rt, frame, op, dst, b, c)?
+            }
+            UPDATE => {
+                let v = rt.stack[base + b]
+                if v.is_int() {
+                    let n = v.as_int().to_i64() + (if c == 0 { 1 } else { -1 })
+                    if n.to_i32().to_i64() == n { rt.stack[dst] = Value.int(n.to_i32()); continue }
+                }
+                rt.frames[fi].pc = pc
+                slow_op(mut rt, frame, op, dst, b, c)?
+            }
+            APPEND => {
+                let v = rt.stack[base + b]
+                rt.array_push(rt.stack[dst], v)
+            }
+            ARRAY => {
+                let v = rt.new_array_sized(b)
+                let list = rt.elems(v.ix())
+                for i in 0u32..b { rt.heap[list + 1 + i] = rt.stack[base + c + i].bits }
+                rt.stack[dst] = v
+            }
+            CLOSURE => {
+                let env = rt.stack[base + 1]
+                rt.stack[dst] = closure(mut rt, b, env)
+            }
+            RECORD => {
+                let o = rt.new_cell(b)
+                for i in 0u32..rt.shapes[b].count { rt.heap[o + 2 + i] = rt.stack[base + c + i].bits }
+                rt.stack[dst] = Value.object(o)
+            }
+            ENUM_NEXT => {
+                let cursor = base + c
+                let state = rt.stack[cursor]
+                if state.is_object() {
+                    rt.frames[fi].pc = pc
+                    slow_op(mut rt, frame, op, cursor - 1, c, 0)?
+                    let v = rt.stack[cursor - 1]
+                    if v.is_empty() { pc = b } else { rt.stack[dst] = v }
+                    continue
+                }
+                // Snapshot the initial shape. Preserve the last value
+                // of a var or assignment target on the exhaustion edge.
+                let src = rt.stack[cursor + 1]
+                let s = rt.shapes[state.ix()]
+                let i = (state.bits >> 32).to_u32()
+                if i < s.count && rt.heap[src.ix()].to_u32() == state.ix() {
+                    let p = rt.tables[s.table].props[i]
+                    rt.stack[dst] = Value { bits: p.key }
+                    rt.stack[cursor] = Value.raw(state.bits + (1u64 << 32))
+                    // Adjacent indexed read of the enumerated key. Check
+                    // identity after assigning the target (it can alias
+                    // the object register), and never bypass an accessor.
+                    let next = rt.code[pc]
+                    if next & 255 == INDEX && next >> 24 == a &&
+                        rt.stack[base + ((next >> 16) & 255)] == src &&
+                        p.flags & ACCESSOR == 0 && p.slot < s.inline_slots {
+                        let slot = src.ix() + 2 + s.hidden.to_u32() + p.slot
+                        rt.stack[base + ((next >> 8) & 255)] = Value { bits: rt.heap[slot] }
+                        pc += 1
+                    }
+                    continue
+                }
+                let done = true
+                while i < s.count {
+                    let key = Key { bits: rt.tables[s.table].props[i].key }
+                    i += 1
+                    rt.frames[fi].pc = pc
+                    if !rt.has(src, key)? { continue }
+                    rt.stack[dst] = Value { bits: key.bits }
+                    rt.stack[cursor] = Value.raw((i.to_u64() << 32) | state.ix().to_u64())
+                    done = false
+                    break
+                }
+                if done { pc = b }
+            }
+            NEXT => {
+                let state = rt.stack[base + b]
+                // A genuine values iterator with the original cached next.
+                // Reload the array and list each time. Holes, out-of-range,
+                // closing and exhaustion stay on the observable path.
+                if (c == 0 || (c == 1 && state.is_object() && rt.heap[state.ix() + 5] != TRUE.bits)) && rt.heap[state.ix() + 4] == rt.intrinsics[rt.realm * INTRINSICS + F_ARRAY_ITERATOR_NEXT].bits {
+                    let it = Value { bits: rt.heap[state.ix() + 3] }
+                    if rt.is_state(it, STATE_ARRAY_ITERATOR) && rt.heap[it.ix() + 5] == 3 {
+                        let obj = Value { bits: rt.heap[it.ix() + 3] }
+                        if obj.is_object() && (rt.heap[obj.ix()] >> 32).to_u8() == CLASS_ARRAY {
+                            let index = Value { bits: rt.heap[it.ix() + 4] }
+                            let i = index.ix()
+                            let list = rt.heap[obj.ix() + 1].to_u32()
+                            if index.is_int() && i < rt.heap[list].to_u32() {
+                                let v = Value { bits: rt.heap[list + 1 + i] }
+                                if !v.is_empty() {
+                                    rt.heap[it.ix() + 4] = Value.uint(i.to_u64() + 1).bits
+                                    rt.stack[dst] = v
+                                    continue
+                                }
+                            }
+                        } else if obj.is_object() && (rt.heap[obj.ix()] >> 32).to_u8() == CLASS_TYPED_ARRAY {
+                            let index = Value { bits: rt.heap[it.ix() + 4] }
+                            let v = if index.is_int() { typed_get_quick(rt, obj.ix(), index.ix()) } else { EMPTY }
+                            if !v.is_empty() && !v.is_undefined() {
+                                rt.heap[it.ix() + 4] = Value.uint(index.ix().to_u64() + 1).bits
+                                rt.stack[dst] = v
+                                continue
+                            }
+                        }
+                    }
+                }
+                rt.frames[fi].pc = pc
+                slow_op(mut rt, frame, op, dst, b, c)?
+            }
+            INDEX | SETINDEX => {
+                let key = rt.stack[base + c]
+                let obj = rt.stack[base + b]
+                if key.is_int() && obj.is_object() && (rt.heap[obj.ix()] >> 32).to_u8() == CLASS_ARRAY {
+                    let o = obj.ix()
+                    let list = rt.heap[o + 1].to_u32()
+                    let i = key.ix()
+                    if i < rt.heap[list].to_u32() {
+                        let at = list + 1 + i
+                        let v = Value { bits: rt.heap[at] }
+                        if !v.is_empty() {
+                            if op == INDEX { rt.stack[dst] = v; continue }
+                            if rt.heap[o] & HF_FROZEN_ELEMS == 0 {
+                                rt.heap[at] = rt.stack[dst].bits
+                                continue
+                            }
+                        }
+                    }
+                } else if key.is_int() && obj.is_object() && key.as_int() >= 0 && (rt.heap[obj.ix()] >> 32).to_u8() == CLASS_TYPED_ARRAY {
+                    if op == INDEX {
+                        let v = typed_get_quick(rt, obj.ix(), key.ix())
+                        if !v.is_empty() { rt.stack[dst] = v; continue }
+                    } else if typed_set_quick(mut rt, obj.ix(), key.ix(), rt.stack[dst]) { continue }
+                } else if op == INDEX && key.is_int() && key.as_int() >= 0 && obj.is_object() &&
+                    (rt.heap[obj.ix()] >> 32).to_u8() == CLASS_HOST &&
+                    !rt.worlds && rt.realm == rt.host.bindings.realm {
+                    let v = web.fast_host_index(mut rt, obj.ix(), key.ix())
+                    if !v.is_empty() { rt.stack[dst] = v; continue }
+                }
+                // For-in produces interned keys. Identity suffices on
+                // a hit; other strings and all descriptors use [[Get]].
+                if op == INDEX && key.is_string() && obj.is_object() && (rt.heap[obj.ix()] >> 32).to_u8() == CLASS_OBJECT {
+                    let s = rt.shapes[rt.heap[obj.ix()].to_u32()]
+                    if s.flags & SF_DICT == 0 && s.hidden == 0 && s.count <= s.inline_slots {
+                        let found = false
+                        for i in 0u32..s.count {
+                            let p = rt.tables[s.table].props[i]
+                            if p.key != key.bits { continue }
+                            if p.flags & ACCESSOR == 0 {
+                                rt.stack[dst] = Value { bits: rt.heap[obj.ix() + 2 + i] }
+                                found = true
+                            }
+                            break
+                        }
+                        if found { continue }
+                    }
+                }
+                if op == INDEX {
+                    let v = index_fast(mut rt, obj, key)
+                    if !v.is_empty() { rt.stack[dst] = v; continue }
+                } else if set_index_fast(mut rt, obj, key, rt.stack[dst]) { continue }
+                rt.frames[fi].pc = pc
+                slow_op(mut rt, frame, op, dst, b, c)?
+            }
+            GET | PUT => {
+                c += frame.first_site
+                let o = rt.stack[base + b]
+                // The primary own-property cache is the overwhelmingly common
+                // framework-object case. `fill_site` writes a nonzero inline
+                // offset only for an own data property in the receiver (with
+                // bit 4 of `watched` set when read-only), so it cannot be an
+                // accessor/sentinel address. Finish this hit directly instead
+                // of routing through generic slot logic.
+                if o.is_object() && rt.sites[c].inline_offset != 0 &&
+                    rt.sites[c].shapes[0] == rt.heap[o.ix()].to_u32() &&
+                    (op == GET || rt.sites[c].watched & 16 == 0) {
+                    let at = o.ix() + rt.sites[c].inline_offset
+                    if op == GET { rt.stack[dst] = Value { bits: rt.heap[at] } }
+                    else { rt.heap[at] = rt.stack[dst].bits }
+                    continue
+                }
+                let slot = if o.is_object() && rt.sites[c].holder != 0 &&
+                    rt.sites[c].inherited == rt.heap[o.ix()].to_u32() && rt.sites[c].epoch == rt.epoch {
+                    if rt.sites[c].slot >= ACCESS_SLOT { NIL } else if op == GET { rt.sites[c].holder } else { 0 }
+                } else { cached_slot(mut rt, c, o, op == GET) }
+                if slot == NIL {
+                    if op == GET && rt.sites[c].key == js.sym.LENGTH {
+                        let n = typed_length_quick(rt, c, o)
+                        if !n.is_empty() { rt.stack[dst] = n; continue }
+                    }
+                    rt.frames[fi].pc = pc
+                    let v = accessor_hit(mut rt, c, o, rt.stack[dst], op == GET, rt.funcs[frame.func].strict)?
+                    if op == GET { rt.stack[dst] = v }
+                } else if slot != 0 {
+                    if op == GET { rt.stack[dst] = Value { bits: rt.heap[slot] } } else { rt.heap[slot] = rt.stack[dst].bits }
+                } else if o.is_string() && op == GET && rt.sites[c].key == js.sym.LENGTH {
+                    rt.stack[dst] = Value.uint(rt.str_len(o).to_u64())
+                } else {
+                    rt.frames[fi].pc = pc
+                    let k = rt.sites[c].key
+                    if op == GET {
+                        let v = rt.get(o, k)?
+                        rt.stack[dst] = v
+                    } else {
+                        let v = rt.stack[dst]
+                        let before = if rt.class_of(o) == CLASS_OBJECT { rt.shape_of(o.ix()) } else { 0 }
+                        assign_property(mut rt, o, k, v, rt.funcs[frame.func].strict)?
+                        if before != 0 && before != rt.shape_of(o.ix()) {
+                            cache_transition(mut rt, c, before, rt.shape_of(o.ix()), k)
+                        }
+                    }
+                    fill_site(mut rt, c, o, op == GET)
+                }
+            }
+            CALL | NEW | DIRECT | BARE_CALL | INVOKE => {
+                rt.frames[fi].pc = pc
+                if op == INVOKE {
+                    c += frame.first_site
+                    let o = rt.stack[base + b]
+                    let param = rt.sites[c].parameter.to_u32()
+                    b = rt.sites[c].scratch.to_u32()
+                    let function = if o.is_object() && rt.sites[c].slot == DATA_SLOT && rt.sites[c].holder != 0 &&
+                        rt.sites[c].inherited == rt.heap[o.ix()].to_u32() && rt.sites[c].epoch == rt.epoch {
+                        Value { bits: rt.heap[rt.sites[c].holder] }
+                    } else { method_lookup(mut rt, c, o)? }
+                    rt.stack[base + b] = function
+                    rt.stack[base + b + 1] = o
+                    c = if param == 0 { 0 } else { 1 }
+                    if param != 0 { rt.stack[base + b + 2] = rt.stack[base + param - 1] }
+                } else if op == BARE_CALL { rt.stack[base + b + 1] = UNDEFINED }
+                rt.fuel -= 1
+                if rt.fuel <= 0 {
+                    rt.safepoint()
+                    rt.poll()?
+                    rt.refuel()
+                }
+                let f = rt.stack[base + b]
+                if op == DIRECT && f == rt.proto(F_EVAL) {
+                    let arg = if c > 0 { rt.stack[base + b + 2] } else { UNDEFINED }
+                    let result = direct_eval(mut rt, arg, frame)?
+                    rt.stack[dst] = result
+                    continue
+                }
+                let target = if op == NEW { f } else { UNDEFINED }
+                let kind = if f.is_object() { (rt.heap[f.ix()] >> 32).to_u8() } else { 0 }
+                if kind == CLASS_FUNCTION {
+                    let n = rt.heap[f.ix() + 2].to_u32()
+                    if op != NEW && rt.units[rt.funcs[n].unit].realm == rt.realm && (rt.funcs[n].leaf != 0 || rt.funcs[n].expression.op != 0) &&
+                        fi < 16383 && rt.top.to_u64() + rt.funcs[n].regs.to_u64() <= rt.max_stack {
+                        let from = (base + b + 2).to_u64()
+                        let v = if rt.funcs[n].leaf != 0 {
+                            leaf_value(rt.funcs[n].leaf, rt.stack[from..from + c.to_u64()])
+                        } else { inline_expr(mut rt, n, f, base + b, c) }
+                        if !v.is_empty() { record_hit(mut rt, n); rt.stack[dst] = v; continue }
+                    }
+                    if op == BARE_CALL && c == 1 && rt.funcs[n].reduction != 0 && rt.host.jit.is_some() &&
+                        !rt.gc_stress && !rt.gc_due && !rt.full_due && !rt.out_of_memory && !rt.terminated && rt.fuel > 0 &&
+                        rt.live_bytes+rt.debt <= rt.heap_limit {
+                        let arg = rt.stack[base+b+2]
+                        let folded = factor_reduction(mut rt,frame,f,arg)
+                        if !folded.answer.is_empty() {
+                            pay_backedges(mut rt,folded.cost)?
+                            jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, folded.turns.to_u64())
+                            rt.stack[dst] = folded.answer
+                            continue
+                        }
+                    }
+                    if op != NEW && rt.funcs[n].scalar != 0 && rt.units[rt.funcs[n].unit].realm == rt.realm {
+                        let v = scalar_call(mut rt, f, n, base + b + 2, c)?
+                        if !v.is_empty() { record_hit(mut rt, n); rt.stack[dst] = v; continue }
+                    }
+                    if op != NEW && frame.flags == 0 && rt.handlers.len() == frame.handler &&
+                        rt.funcs[frame.func].strict && tail_return(rt.code, pc, a) {
+                        // Never overwrite argument registers borrowed from our caller.
+                        // Reuse the same private window across the entire tail chain.
+                        let start = if frame.window == NIL { base } else { frame.window }
+                        for i in 0..c + 2 { rt.stack[start + i] = rt.stack[base + b + i] }
+                        rt.frames.truncate(fi)
+                        rt.top = start + c + 2
+                        push_frame(mut rt, start, c, UNDEFINED, frame.dst)?
+                        rt.frames[fi].window = start
+                    } else {
+                        let top = rt.top
+                        let args = base + b
+                        // A hot method call with an object receiver needs no
+                        // boxing, constructor, activation or stack growth.
+                        // Publish the full frame before running any bytecode.
+                        let end = top.to_u64() + rt.funcs[n].regs.to_u64()
+                        if op != NEW && rt.funcs[n].start != NIL && fi < 15999 &&
+                            end <= rt.max_stack && end <= rt.stack.len() &&
+                            rt.units[rt.funcs[n].unit].realm == rt.realm &&
+                            !rt.funcs[n].async_fn && !rt.funcs[n].generator &&
+                            (rt.funcs[n].kind is .Normal | .Method) &&
+                            (rt.funcs[n].strict || rt.stack[args+1].is_object()) {
+                            let copied = std.num.min(rt.funcs[n].prefix.to_u32(), c)
+                            rt.stack[top] = UNDEFINED
+                            rt.stack[top+1] = Value { bits: rt.heap[f.ix()+3] }
+                            rt.stack[top+2] = rt.stack[args+1]
+                            rt.stack[top+3] = f
+                            rt.stack[top+4] = UNDEFINED
+                            for i in 0u32..copied { rt.stack[top+5+i] = rt.stack[args+2+i] }
+                            rt.top = end.to_u32()
+                            frame = Frame { pc:rt.funcs[n].start+copied, base:top,
+                                first_site:rt.funcs[n].first_site, func:n, dst, argc:c, args:args+2,
+                                handler:rt.handlers.len().to_u32(), flags:0, realm:rt.realm, new_target:UNDEFINED }
+                            record_hit(mut rt, n)
+                            rt.frames.push(frame)
+                            fi += 1
+                            base = top
+                            pc = frame.pc
+                            continue
+                        }
+                        push_frame(mut rt, args, c, target, dst)?
+                        fi += 1
+                    }
+                    frame = rt.frames[fi]
+                    base = frame.base
+                    pc = frame.pc
+                } else if kind == CLASS_NATIVE {
+                    if op != NEW {
+                        let q = quick_number(rt, f)
+                        if op == CALL && c == 1 && (q == Q_PROJECT || q == Q_FILTER) &&
+                            pc < rt.funcs[frame.func].end && (rt.code[pc]&65535) == FLOW_LINK {
+                            let next = transform_chain(mut rt, frame, base+b, a, pc, q)?
+                            if next != 0 { pc = next; continue }
+                        }
+                        if op == CALL && c == 1 && (q == Q_PROJECT || q == Q_FILTER) &&
+                            rt.funcs[frame.func].reduction != 0 {
+                            let sum = projected_total(rt, frame, pc, dst, base+b, q == Q_FILTER)
+                            if sum.target != 0 {
+                                let src = rt.stack[base+b+1]
+                                let size = rt.array_len(src.ix())
+                                pay_projection(mut rt, src, size)?
+                                if sum.items != 0 { pay_backedges(mut rt, sum.items)? }
+                                if rt.host.o.timings { rt.host.clock.add("js elided arrays #n", 1) }
+                                jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, size.to_u64()+sum.items.to_u64())
+                                rt.stack[sum.dst] = Value.num(sum.value.to_f64())
+                                rt.ret = UNDEFINED
+                                pc = sum.target
+                                continue
+                            }
+                        } else if q == Q_SPLIT && op == CALL && c == 1 {
+                            let piece = split_result(mut rt, frame, pc, a, base+b)?
+                            if !piece.is_empty() {
+                                rt.stack[base+rt.code[pc+2]] = piece
+                                rt.ret = UNDEFINED
+                                pc += 5
+                                continue
+                            }
+                        } else if q != 0 {
+                            let v = if (q >= Q_LOWER && q <= Q_STARTS) || q == Q_SLICE { quick_string(mut rt, q, base + b, c)? }
+                                else if q >= Q_SET_ADD && q <= Q_MAP_HAS { quick_table(mut rt, q, base + b, c)? }
+                                else if q == Q_RX_TEST || q == Q_RX_EXEC { quick_rx(mut rt, q, base + b, c)? }
+                                else if q == Q_JOIN { quick_join(mut rt, base + b, c)? }
+                                else if q == Q_REPLACE { quick_replace(mut rt, base + b, c)? }
+                                else if q == Q_JSON_PARSE || q == Q_JSON_STRINGIFY { quick_json(mut rt, q, base + b, c)? }
+                                else { quick_native(mut rt, q, base + b, c) }
+                            if !v.is_empty() { rt.stack[dst] = v; continue }
+                        } else if (rt.heap[f.ix() + 2] & (NATIVE_NODE_METHOD.to_u64() << 36)) != 0 &&
+                            !rt.worlds && rt.realm == rt.host.bindings.realm &&
+                            (rt.heap[f.ix() + 2] >> 40) == rt.realm.to_u64() &&
+                            rt.depth < rt.max_depth && (!rt.recursion_guard || rt.depth < rt.native_limit) &&
+                            rt.fuel > 4 && !rt.terminated && !rt.out_of_memory &&
+                            rt.live_bytes + rt.debt <= rt.heap_limit {
+                            let v = web.node_method(mut rt, rt.stack[base + b + 1], rt.heap[f.ix() + 4].to_u32(), base + b + 2, c)
+                            if !v.is_empty() {
+                                rt.fuel -= 4
+                                rt.ret = UNDEFINED
+                                rt.stack[dst] = v
+                                continue
+                            }
+                        }
+                    }
+                    if op != NEW && (f == rt.proto(F_FUNCTION_APPLY) || f == rt.proto(F_FUNCTION_CALL)) &&
+                        forward_call(mut rt, f, base + b, c, dst)? {
+                        fi += 1
+                        frame = rt.frames[fi]
+                        base = frame.base
+                        pc = frame.pc
+                    } else {
+                        let result = native_window(mut rt, f, base + b + 2, c, target)?
+                        rt.stack[dst] = result
+                    }
+                } else {
+                    let this = rt.stack[base + b + 1]
+                    let from = (base + b + 2).to_u64()
+                    let args = rt.stack.slice(from, from + c.to_u64())
+                    if op == NEW && !rt.is_constructor(f) { fail rt.type_error("${callee_text(mut rt, true)} is not a constructor") }
+                    if op != NEW && kind != CLASS_HOST_ALL && !rt.is_callable(f) { fail rt.type_error("${callee_text(mut rt, false)} is not a function") }
+                    let result = if op == NEW { rt.construct(f, args)? } else { rt.call_open(f, this, args)? }
+                    rt.stack[dst] = result
+                }
+            }
+            RET | EXIT | RESUME => {
+                let v = rt.stack[dst]
+                if op == RET && frame.flags == 0 && frame.window == NIL &&
+                    fi > entry && rt.handlers.len() == frame.handler {
+                    rt.top = base
+                    rt.frames.truncate(fi)
+                    rt.stack[frame.dst] = v
+                    fi -= 1
+                    frame = rt.frames[fi]
+                    rt.realm = frame.realm
+                    base = frame.base
+                    pc = frame.pc
+                    continue
+                }
+                let mode = if op == RESUME { rt.stack[dst + 1] } else if op == EXIT { NULL } else { TRUE }
+                if mode == FALSE { fail Throw { v } }
+                if mode.is_undefined() { rt.stack[base] = v; continue }
+                if op == RESUME && mode.is_null() {
+                    b = rt.stack[dst + 2].ix()
+                    c = rt.stack[dst + 3].ix()
+                }
+                let to = frame.handler + (if mode.is_null() { c } else { 0 })
+                let diverted = false
+                while rt.handlers.len() > to {
+                    let last = rt.handlers.len() - 1
+                    let h = rt.handlers[last]
+                    rt.handlers.truncate(last)
+                    if !h.cleanup { continue }
+                    rt.stack[h.dst] = v
+                    rt.stack[h.dst + 1] = mode
+                    rt.stack[h.dst + 2] = Value.raw(b.to_u64())
+                    rt.stack[h.dst + 3] = Value.raw(c.to_u64())
+                    rt.stack[h.dst + 4] = rt.stack[base]
+                    rt.stack[base + 1] = h.env
+                    pc = h.pc
+                    diverted = true
+                    break
+                }
+                if diverted { continue }
+                if mode.is_null() {
+                    if op == RESUME { rt.stack[base] = rt.stack[dst + 4] }
+                    rt.stack[base + 1] = v
+                    pc = b
+                    continue
+                }
+                if frame.flags & FRAME_CONSTRUCT != 0 && !v.is_object() {
+                    // Return validation happens after leaving the constructor realm.
+                    let saved = rt.realm
+                    rt.realm = frame.caller_realm
+                    defer { rt.realm = saved }
+                    let info = rt.funcs[frame.func]
+                    if !v.is_undefined() && rt.units[info.unit].tree.funcs[info.index].kind is .DerivedConstructor {
+                        fail rt.type_error("Derived constructor returned a primitive")
+                    }
+                    v = rt.stack[base + 2]
+                    if v.is_empty() {
+                        let slot = shared_this_slot(mut rt, frame)
+                        if slot != 0 { v = rt.val(slot) }
+                    }
+                    if v.is_empty() { fail rt.reference_error("super() has not been called") }
+                }
+                if frame.flags & FRAME_RESUMED != 0 && rt.hidden(frame.new_target, G_ASYNC).is_undefined() {
+                    let g = frame.new_target
+                    let p = rt.hidden(g, G_PROMISE)
+                    if rt.hidden(g, G_STATE).ix() == G_RUNNING {
+                        finish_generator(mut rt, g)
+                        rt.resolve(p, v)
+                    }
+                    v = p
+                }
+                rt.handlers.truncate(frame.handler.to_u64())
+                rt.top = if frame.window == NIL { base } else { frame.window }
+                rt.frames.truncate(fi)
+                if fi == entry { return v }
+                rt.stack[frame.dst] = v
+                fi -= 1
+                frame = rt.frames[fi]
+                rt.realm = frame.realm
+                base = frame.base
+                pc = frame.pc
+            }
+            RAISE => {
+                if b == 1 { fail rt.reference_error("Invalid left-hand side in assignment") }
+                let v = rt.stack[dst]
+                // An error knows from its stack where it's from.
+                if rt.class_of(v) != CLASS_ERROR { let at = rt.caller_location(); rt.thrown = v; rt.thrown_at = move at }
+                fail Throw { v: rt.stack[dst] }
+            }
+            TRY | FINALLY => {
+                let env = rt.stack[base + 1]
+                rt.handlers.push(Handler { frame: fi.to_u32(), pc: b, env, dst, cleanup: op == FINALLY })
+            }
+            END_TRY => {
+                if rt.handlers.len() > frame.handler { rt.handlers.truncate(rt.handlers.len() - 1) }
+            }
+            _ => {
+                rt.frames[fi].pc = pc
+                slow_op(mut rt, frame, op, dst, b, c)?
+            }
+        }
+    }
+    UNDEFINED
+}
+
+priv fn assign_property(mut rt: Runtime, o: Value, k: Key, x: Value, strict: bool) fails { Throw } {
+    if strict { rt.set(o, k, x)? } else { let _ = rt.try_set(o, k, x)? }
+}
+
+priv fn slow_op(mut rt: Runtime, frame: Frame, op: u32, dst: u32, b: u32, c: u32) fails { Throw } {
+    let base = frame.base
+    let env = rt.stack[base + 1]
+    let info = rt.funcs[frame.func]
+    let unit = info.unit
+    let x = rt.stack[dst]
+    let out = UNDEFINED
+    match op {
+        CLASS_NEW => {
+            let parent = rt.stack[base + b]
+            out = make_class(mut rt, unit, c, parent, env)?
+        }
+        CLASS_MEMBER => {
+            let name = rt.stack[base + b]
+            add_member(mut rt, unit, c, x, name, env)?
+            return
+        }
+        CLASS_INIT => {
+            let list = static_list(rt, x)
+            init_fields(mut rt, x, list)?
+            return
+        }
+        NAME_VALUE => {
+            let v = if c == 0 { rt.unit_name(unit, b) } else { rt.stack[base + b] }
+            let key = rt.to_key(v)?
+            name_value(mut rt, x, key)
+            return
+        }
+        HOME => {
+            let v = rt.stack[base + c]
+            let k = rt.to_key(v)?
+            let home = rt.stack[base + b]
+            set_home(mut rt, x, home, k)
+            return
+        }
+        PRIVATE_KEY => {
+            let name = rt.unit_name(unit, b)
+            out = Value { bits: rt.new_private_name(name).bits }
+        }
+        BRAND => {
+            let key = Key { bits: rt.stack[base + b].bits }
+            if !x.is_object() { fail rt.type_error("Invalid private field receiver") }
+            let has = rt.private_slots.lookup(x.ix()) is .Some(record) && rt.find_prop(rt.shape_of(record.ix()), key) != NIL
+            if c == 0 {
+                if !has { fail rt.type_error("Private member not present") }
+                return
+            }
+            out = Value.bool(has)
+        }
+        SUPER_CALL => {
+            let f = rt.stack[base + b]
+            let target = rt.stack[base + b + 1]
+            let list = rt.stack[base + c]
+            let args = elements(mut rt, list)?
+            if !f.is_object() { fail rt.type_error("Invalid super") }
+            let parent = rt.proto_of(f.ix())?
+            if !rt.is_constructor(parent) { fail rt.type_error("Invalid superclass") }
+            out = apply(mut rt, parent, UNDEFINED, args, target)?
+            bind_super_this(mut rt, frame, out)?
+        }
+        INIT_INSTANCE => {
+            let f = rt.stack[base + b]
+            if rt.class_of(f) != CLASS_FUNCTION { fail rt.type_error("Invalid super") }
+            let fields = rt.hidden(f, 3)
+            init_fields(mut rt, x, fields)?
+            return
+        }
+        SUPER_BASE => {
+            if b != 0 { fail rt.reference_error("Cannot delete super property") }
+            if rt.class_of(x) != CLASS_FUNCTION { fail rt.type_error("Invalid super") }
+            let home = rt.hidden(x, 2)
+            if !home.is_object() { fail rt.type_error("Missing home object") }
+            out = rt.proto_of(home.ix())?
+        }
+        SUPER_GET | SUPER_SET => {
+            let receiver = rt.stack[base + b]
+            let parent = rt.stack[base + b + 1]
+            if !parent.is_object() { fail rt.type_error("No superclass") }
+            let name = rt.stack[base + c]
+            let key = rt.to_key(name)?
+            if op == SUPER_GET { out = rt.get_prop(parent.ix(), key, receiver)? }
+            else {
+                if !rt.set_prop(parent.ix(), key, x, receiver)? && info.strict { fail rt.type_error("Cannot set property") }
+                return
+            }
+        }
+        REGEXP_LITERAL => { let source = rt.unit_name(unit, b); let flags = rt.unit_name(unit, c); out = regexp_literal(mut rt, source, flags) }
+        BIG => {
+            let .Some(n) = js.big.from_literal(rt.units[unit].tree.str(b)) else { fail rt.range_error("BigInt too large") }
+            out = store_big(mut rt, n)
+        }
+        OBJECT => { out = rt.new_object() }
+        SPREAD => {
+            let v = rt.stack[base + b]
+            let it = rt.iterate(v)?
+            append_rest(mut rt, x, it)?
+            return
+        }
+        COPY | UNPACK => {
+            let src = rt.stack[base + b]
+            out = if op == COPY { x } else { rt.new_object() }
+            let omit = if op == COPY { UNDEFINED } else { rt.stack[base + c] }
+            copy_properties(mut rt, out, src, omit)?
+        }
+        DEFINE | PROTO | ACCESS | METHOD => {
+            let value = rt.stack[base + c]
+            if op == PROTO {
+                if value.is_object() || value.is_null() { let _ = rt.set_proto_of(x.ix(), value)? }
+            } else {
+                let key = rt.stack[base + b]
+                let k = rt.to_key(key)?
+                if op == DEFINE { rt.define(x, k, value) }
+                else {
+                    let d = Desc {
+                        get: if op == ACCESS { value } else { UNDEFINED }
+                        set: if op == METHOD { value } else { UNDEFINED }, value: UNDEFINED
+                        flags: ENUMERABLE | CONFIGURABLE | HAS_ENUMERABLE | HAS_CONFIGURABLE | (if op == ACCESS { HAS_GET } else { HAS_SET })
+                    }
+                    let _ = rt.define_own(x.ix(), k, d)?
+                }
+            }
+            return
+        }
+        UN | AS_NUM | UPDATE | TO_TEXT | TO_KEY => {
+            let v = rt.stack[base + b]
+            out = match op {
+                UN => unary(mut rt, c, v)?
+                AS_NUM => rt.to_numeric(v)?
+                UPDATE => {
+                    let one = if v.is_bigint() { rt.new_bigint(false, [1]) } else { Value.int(1) }
+                    binary(mut rt, c, v, one)?
+                }
+                TO_TEXT => rt.to_string(v)?
+                _ => {
+                    let k = rt.to_key(v)?
+                    rt.key_value(k)
+                }
+            }
+        }
+        INDEX | SETINDEX | DEL => {
+            let obj = rt.stack[base + b]
+            let key = rt.stack[base + c]
+            if obj.is_nullish() {
+                let what = if obj.is_null() { "null" } else { "undefined" }
+                if op == DEL { fail rt.type_error("Cannot convert undefined or null to object") }
+                let name = value_text(mut rt, key)
+                fail rt.type_error(if op == INDEX { "Cannot read properties of $what (reading '$name')" } else { "Cannot set properties of $what (setting '$name')" })
+            }
+            let k = rt.to_key(key)?
+            if is_private(rt, k) {
+                let result = private_access(mut rt, obj, k, op == SETINDEX, x)?
+                if op == INDEX { rt.stack[dst] = result }
+                return
+            }
+            if op == INDEX {
+                out = rt.get(obj, k)?
+            } else if op == SETINDEX {
+                assign_property(mut rt, obj, k, x, info.strict)?
+                return
+            } else {
+                let o = rt.to_object(obj)?
+                let ok = rt.delete(o, k)?
+                if !ok && info.strict { fail rt.type_error("Cannot delete property") }
+                out = Value.bool(ok)
+            }
+        }
+        TO_ARGS => { out = arguments_object(mut rt, frame, env) }
+        REST => {
+            out = rt.new_array([])
+            for i in b..frame.argc {
+                let v = rt.stack[frame.args + i]
+                rt.array_push(out, v)
+            }
+        }
+        CALL_LIST | NEW_LIST | DIRECT_LIST => {
+            let f = rt.stack[base + b]
+            let this = rt.stack[base + b + 1]
+            let list = rt.stack[base + c]
+            let args = elements(mut rt, list)?
+            if op == DIRECT_LIST && f == rt.proto(F_EVAL) {
+                out = direct_eval(mut rt, if args.is_empty() { UNDEFINED } else { args[0] }, frame)?
+            } else { out = if op == NEW_LIST { rt.construct(f, args)? } else { rt.call_open(f, this, args)? } }
+        }
+        REENV => { out = copy_scope(mut rt, env)? }
+        SCOPE | DYNAMIC => {
+            out = rt.new_object_with(NULL, CLASS_ENV, 3)
+            rt.set_hidden(out, 0, env)
+            if op == SCOPE { rt.set_hidden(out, 2, Value.raw(b.to_u64())) }
+            if op == DYNAMIC {
+                let value = rt.stack[base + b]
+                let o = rt.to_object(value)?
+                rt.set_hidden(out, 1, o)
+            }
+        }
+        PARAMETERS_DONE => {
+            if rt.class_of(env) == CLASS_ENV { rt.set_hidden(env, 2, Value.raw(2)) }
+            return
+        }
+        DECLARE => {
+            let k = rt.unit_key(unit, b)
+            if c == 1 {
+                let global = rt.global()
+                if rt.get_own(env.ix(), k)?.is_some() { fail redeclared(mut rt,k) }
+                if rt.get_own(global.ix(), k)?.is_none() { rt.define_flags(global, k, x, WRITABLE | ENUMERABLE) }
+            } else {
+                if rt.get_own(env.ix(), k)?.is_some() { fail redeclared(mut rt,k) }
+                let flags = match c {
+                    2 => CONFIGURABLE
+                    3 => WRITABLE | ENUMERABLE
+                    4 => ENUMERABLE
+                    _ => HIDDEN
+                }
+                if env == rt.realms[rt.realm].lexical {
+                    let global = rt.global()
+                    if rt.get_own(global.ix(), k)? is .Some(d) && d.flags & CONFIGURABLE == 0 { fail redeclared(mut rt,k) }
+                }
+                rt.define_flags(env, k, x, flags)
+            }
+            return
+        }
+        CHECK => {
+            if x.is_empty() { fail rt.reference_error("Cannot access before initialization") }
+            return
+        }
+        CONST_ERR => {
+            if c == 1 && !info.strict { return }
+            fail rt.type_error("Assignment to constant variable")
+        }
+        RESOLVE => {
+            let key = rt.unit_key(unit, b)
+            let (owner, _) = resolve_name(mut rt, env, key)?
+            out = owner
+        }
+        WITH_THIS => {
+            let receiver = rt.stack[base + b]
+            if receiver != rt.global() && rt.class_of(receiver) != CLASS_ENV { out = receiver }
+        }
+        READ | WRITE | DEL_NAME | READ_AT | WRITE_AT => {
+            let bound = op == READ_AT || op == WRITE_AT
+            let key = rt.unit_key(unit, if bound { c } else { b })
+            let start = if op == WRITE && c == 3 { rt.hidden(env, 0) } else { env }
+            let obj = if bound { rt.stack[base + b] } else { resolve_name(mut rt, start, key)?.0 }
+            let init = !bound && c != 0
+            let global = rt.global()
+            let lexical = rt.class_of(obj) == CLASS_ENV
+            if op == READ || op == READ_AT {
+                if obj.is_undefined() {
+                    if !init { let t = rt.key_text(key); fail rt.reference_error("$t is not defined") }
+                } else {
+                    if !lexical && obj != global && !rt.has(obj, key)? {
+                        if info.strict { fail rt.reference_error("Binding has been deleted") }
+                    } else { out = rt.get(obj, key)? }
+                    if out.is_empty() { fail rt.reference_error("Cannot access before initialization") }
+                }
+            } else if op == DEL_NAME {
+                if lexical {
+                    let can_delete = rt.get_own(obj.ix(), key)? is .Some(d) && d.flags & 7 == PLAIN
+                    out = Value.bool(can_delete && rt.delete(obj, key)?)
+                } else { out = Value.bool(obj.is_undefined() || rt.delete(obj, key)?) }
+            } else {
+                if lexical {
+                    if rt.get_own(obj.ix(), key)? is .Some(d) {
+                        if !init && d.value.is_empty() { fail rt.reference_error("Cannot access before initialization") }
+                        if !init && !info.strict && d.flags & 7 == ENUMERABLE { return }
+                        if !init && d.flags & WRITABLE == 0 { fail rt.type_error("Assignment to constant variable") }
+                        rt.define_flags(obj, key, x, d.flags & 7)
+                    }
+                } else {
+                    if bound && obj.is_object() && (info.strict || obj != global) && !rt.has(obj, key)? && info.strict { fail rt.reference_error("Binding has been deleted") }
+                    if obj.is_undefined() && info.strict { fail rt.reference_error("${rt.key_text(key)} is not defined") }
+                    assign_property(mut rt, if obj.is_undefined() { global } else { obj }, key, x, info.strict)?
+                }
+                return
+            }
+        }
+        ACQUIRE => { out = acquire_resource(mut rt, x, rt.stack[base + b], c == 4)? }
+        DISPOSE_NEXT => { out = dispose_next(mut rt, base + b)? }
+        SUPPRESS => {
+            let previous = if rt.stack[dst + 1] == FALSE { x } else { EMPTY }
+            out = suppress_disposal(mut rt, rt.stack[base + b], previous)
+            rt.stack[dst + 1] = FALSE
+        }
+        IMPORT_CALL => {
+            let options = rt.stack[base + b]
+            out = dynamic_import(mut rt, unit, x, options, c)
+        }
+        IMPORT_META => {
+            let .Some(id) = rt.modules.by_unit.lookup(unit) else { fail rt.syntax_error("Not in module") }
+            out = rt.modules.entries[id].meta
+        }
+        ASYNC_ITER => {
+            let it = rt.async_iterate(rt.stack[base + b])?
+            out = rt.new_state_object(NULL, 0, [it.object, it.next])
+        }
+        ASYNC_NEXT | ASYNC_CLOSE => {
+            let state = rt.stack[base + b]
+            let obj = rt.hidden(state, 1)
+            let f = if op == ASYNC_NEXT { rt.hidden(state, 2) } else { rt.get_method(obj, js.sym.RETURN)? }
+            if op == ASYNC_CLOSE && f.is_undefined() { out = EMPTY }
+            else { out = rt.call(f, obj, [])? }
+        }
+        ASYNC_DELEGATE => { out = async_delegate(mut rt, rt.stack[base + b], x, base + c)? }
+        NO_THROW => { fail rt.type_error("Missing throw method") }
+        CHECK_RESULT => {
+            if !x.is_object() { fail rt.type_error("Iterator result is not an object") }
+            return
+        }
+        START_GEN => { out = start_generator(mut rt, frame, b, c)? }
+        DELEGATE => {
+            let state = rt.stack[base + b]
+            let mode = rt.stack[base + c]
+            out = delegate_step(mut rt, state, x, mode)?
+        }
+        UNWRAP_ITER => {
+            if !x.is_object() { fail rt.type_error("Iterator result is not an object") }
+            let done = rt.get(x, js.sym.DONE)?
+            let finished = rt.truthy(done)
+            rt.stack[base + b] = Value.bool(finished)
+            if !finished && c == 0 { return }
+            if finished && c == 2 { return }
+            out = rt.get(x, js.sym.VALUE)?
+        }
+        FOR_KEYS => {
+            let src = rt.stack[base + b]
+            let shape = enumeration_shape(rt, src)
+            if shape != 0 { rt.stack[dst] = Value.raw(shape.to_u64()); return }
+            let keys = enumerate(mut rt, src)?
+            out = rt.new_state_object(NULL, 0, [keys, src, Value.raw(0)])
+        }
+        ENUM_NEXT => {
+            let state = rt.stack[base + b]
+            let keys = rt.hidden(state, 1)
+            let src = rt.hidden(state, 2)
+            let i = rt.hidden(state, 3).ix()
+            out = EMPTY
+            while i < rt.array_len(keys.ix()) {
+                let key = rt.list_get(rt.elems(keys.ix()), i)
+                i += 1
+                let k = rt.to_key(key)?
+                if !src.is_object() || rt.has(src, k)? { out = key; break }
+            }
+            rt.set_hidden(state, 3, Value.raw(i.to_u64()))
+        }
+        ITER => {
+            let src = rt.stack[base + b]
+            let it = rt.iterate(src)?
+            out = rt.new_state_object(NULL, 0, [it.object, it.next, FALSE])
+        }
+        NEXT | CLOSE_ITER => {
+            let state = if op == NEXT { rt.stack[base + b] } else { x }
+            if !state.is_object() { return }
+            let it = Iter { object: rt.hidden(state, 1), next: rt.hidden(state, 2) }
+            if op == CLOSE_ITER {
+                if rt.hidden(state, 3) != TRUE {
+                    if c != 0 && rt.stack[base + b] == FALSE { let _ = try rt.close_iter(it) }
+                    else { rt.close_iter(it)? }
+                }
+                return
+            }
+            if c == 2 { out = rt.new_array([]) }
+            if rt.hidden(state, 3) != TRUE {
+                // A failed IteratorStep/IteratorValue must not itself trigger return().
+                rt.set_hidden(state, 3, TRUE)
+                if c == 2 {
+                    let root = rt.push(out)
+                    defer { rt.top = root }
+                    append_rest(mut rt, out, it)?
+                } else if c == 3 && plain_iterator(rt, it) == 0 {
+                    // An elision consumes the step but never observes result.value.
+                    let result = rt.call(it.next, it.object, [])?
+                    if !result.is_object() { fail rt.type_error("Iterator result must be an object") }
+                    let done = rt.get(result, js.sym.DONE)?
+                    if !rt.truthy(done) { rt.set_hidden(state, 3, FALSE) }
+                } else if rt.step(it)? is .Some(v) {
+                    out = v
+                    rt.set_hidden(state, 3, FALSE)
+                }
+            }
+            if c == 0 && rt.hidden(state, 3) == TRUE { out = EMPTY }
+        }
+        _ => { fail rt.syntax_error("Unknown instruction") }
+    }
+    rt.stack[dst] = out
+}
+
+// A position is valid only on a directly examined ordinary named
+// property. Never carry it across a with-object or prototype callback.
+priv fn resolve_name(mut rt: Runtime, env: Value, key: Key) -> (Value, u32) fails { Throw } {
+    let e = env
+    while e.is_object() {
+        let obj = rt.hidden(e, 1)
+        if obj.is_object() && rt.has(obj, key)? {
+            let mask = rt.get(obj, js.sym.AT_UNSCOPABLES)?
+            if !mask.is_object() { return (obj, NIL) }
+            let skip = rt.get(mask, key)?
+            if !rt.truthy(skip) { return (obj, NIL) }
+        }
+        let pos = rt.find_prop(rt.shape_of(e.ix()), key)
+        if pos != NIL { return (e, if key.is_index() { NIL } else { pos }) }
+        e = rt.hidden(e, 0)
+    }
+    let global = rt.global()
+    if !key.is_index() && rt.class_of(global) == CLASS_GLOBAL && rt.heap[global.ix()] & HF_LAZY == 0 {
+        let shape = rt.shape_of(global.ix())
+        let pos = rt.find_prop(shape, key)
+        if pos != NIL { return (global, pos) }
+        let proto = rt.shapes[shape].proto
+        if proto != 0 && rt.has_prop(proto, key)? { return (global, NIL) }
+        return (UNDEFINED, NIL)
+    }
+    (if rt.has(global, key)? { global } else { UNDEFINED }, NIL)
+}
+
+priv fn elements(mut rt: Runtime, list: Value) -> Vec<Value> fails { Throw } {
+    let n = rt.length_of(list)?
+    if n > rt.max_stack { fail rt.range_error("Too many arguments") }
+    let args: Vec<Value> = []
+    for i in 0..n {
+        let v = index_fast(mut rt, list, Value.int(i.to_i32()))
+        args.push(if v.is_empty() { rt.get(list, Key.index(i.to_u32()))? } else { v })
+    }
+    move args
+}
+
+priv fn key_omitted(mut rt: Runtime, list: u32, n: u32, k: Key) -> bool fails { Throw } {
+    for i in 0u32..n {
+        if rt.to_key(rt.list_get(list, i))? == k { return true }
+    }
+    false
+}
+
+priv fn copy_properties(mut rt: Runtime, dst: Value, src: Value, omit: Value) fails { Throw } {
+    if src.is_nullish() && omit.is_undefined() { return }
+    if omit.is_undefined() && src.is_object() && rt.kind_of(src.ix()) == CLASS_OBJECT && rt.kind_of(dst.ix()) == CLASS_OBJECT {
+        let so = src.ix()
+        let do_ix = dst.ix()
+        let sh = rt.heap[so]
+        if sh & HF_LAZY == 0 && rt.elems(so) == 0 {
+            let s_id = sh.to_u32()
+            let ss = rt.shapes[s_id]
+            if ss.flags & (SF_DICT | SF_INDEXES) == 0 && ss.hidden == 0 && ss.count <= ss.inline_slots {
+                let d_id = rt.shape_of(do_ix)
+                let ds = rt.shapes[d_id]
+                let all_plain_enum = true
+                let all_default_flags = true
+                for i in 0u32..ss.count {
+                    let pr = rt.tables[ss.table].props[i]
+                    if pr.flags & ACCESSOR != 0 { all_plain_enum = false; break }
+                    if pr.flags & ENUMERABLE == 0 { all_default_flags = false }
+                    else if pr.flags != PLAIN || pr.slot != i { all_default_flags = false }
+                }
+                if all_plain_enum {
+                    if all_default_flags && ds.count == 0 && ds.hidden == 0 && ds.flags == 0 &&
+                        ss.flags == 0 && ds.proto == ss.proto && ds.inline_slots == ss.inline_slots &&
+                        rt.elems(do_ix) == 0 && rt.heap[do_ix] & (HF_WATCHED | HF_LAZY) == 0 {
+                        rt.set_shape(do_ix, s_id)
+                        for i in 0u32..ss.count { rt.heap[do_ix + 2 + i] = rt.heap[so + 2 + i] }
+                        return
+                    }
+                    for i in 0u32..ss.count {
+                        let pr = rt.tables[ss.table].props[i]
+                        if pr.flags & ENUMERABLE != 0 {
+                            rt.create(dst, Key { bits: pr.key }, Value { bits: rt.heap[so + 2 + pr.slot] })?
+                        }
+                    }
+                    return
+                }
+            }
+        }
+    }
+    let o = rt.to_object(src)?
+    let at = o.ix()
+    let shape = rt.shape_of(at)
+    let s = rt.shapes[shape]
+    if s.class == CLASS_OBJECT && rt.heap[at] & HF_LAZY == 0 && s.flags & SF_INDEXES == 0 && rt.elems(at) == 0 &&
+        rt.class_of(dst) == CLASS_OBJECT && dst != o {
+        let has_accessor = false
+        let has_symbols = false
+        for i in 0u32..s.count {
+            let p = rt.tables[s.table].props[i]
+            if p.key == 0 || p.flags & ENUMERABLE == 0 { continue }
+            if p.flags & ACCESSOR != 0 { has_accessor = true; break }
+            let k = Key { bits: p.key }
+            if k.is_symbol() && rt.heap[k.ix()] & HF_PRIVATE == 0 { has_symbols = true }
+        }
+        if !has_accessor {
+            let omit_n = if omit.is_object() { rt.array_len(omit.ix()) } else { 0 }
+            let omit_list = if omit_n > 0 { rt.elems(omit.ix()) } else { 0 }
+            for i in 0u32..s.count {
+                let p = rt.tables[s.table].props[i]
+                if p.key == 0 || p.flags & ENUMERABLE == 0 { continue }
+                let k = Key { bits: p.key }
+                if !k.is_string() { continue }
+                if omit_n > 0 && key_omitted(mut rt, omit_list, omit_n, k)? { continue }
+                let val = rt.val(rt.slot_at(at, shape, p.slot))
+                rt.create(dst, k, val)?
+            }
+            if has_symbols {
+                for i in 0u32..s.count {
+                    let p = rt.tables[s.table].props[i]
+                    if p.key == 0 || p.flags & ENUMERABLE == 0 { continue }
+                    let k = Key { bits: p.key }
+                    if !k.is_symbol() || rt.heap[k.ix()] & HF_PRIVATE != 0 { continue }
+                    if omit_n > 0 && key_omitted(mut rt, omit_list, omit_n, k)? { continue }
+                    let val = rt.val(rt.slot_at(at, shape, p.slot))
+                    rt.create(dst, k, val)?
+                }
+            }
+            return
+        }
+    }
+    for k in rt.own_keys(o.ix())? {
+        let skip = false
+        if omit.is_object() {
+            for i in 0u32..rt.array_len(omit.ix()) {
+                let v = rt.list_get(rt.elems(omit.ix()), i)
+                if rt.to_key(v)? == k { skip = true; break }
+            }
+        }
+        if skip { continue }
+        if rt.get_own(o.ix(), k)? is .Some(d) && d.flags & ENUMERABLE != 0 {
+            let val = rt.get(o, k)?
+            rt.create(dst, k, val)?
+        }
+    }
+}
+
+priv fn enumerate(mut rt: Runtime, src: Value) -> Value fails { Throw } {
+    let result = rt.new_array([])
+    if src.is_nullish() { return result }
+    let o = rt.to_object(src)?
+    let seen: Set<u64> = []
+    while o.is_object() {
+        // With only named ordinary properties the shape already has the
+        // enumeration order and flags. No user code can run in this walk.
+        // Mark non-enumerable names seen, too: they shadow inherited ones.
+        let at = o.ix()
+        let shape = rt.shape_of(at)
+        let s = rt.shapes[shape]
+        if s.class == CLASS_OBJECT && rt.heap[at] & HF_LAZY == 0 && s.flags & SF_INDEXES == 0 && rt.elems(at) == 0 {
+            for i in 0u32..s.count {
+                let p = rt.tables[s.table].props[i]
+                let k = Key { bits:p.key }
+                if k.is_string() && seen.insert(p.key) && p.flags & ENUMERABLE != 0 {
+                    rt.array_push(result, Value { bits:p.key })
+                }
+            }
+            if s.proto == 0 { break }
+            o = Value.object(s.proto)
+            continue
+        }
+        for k in rt.own_keys(at)? {
+            if k.is_symbol() || !seen.insert(k.bits) { continue }
+            if rt.get_own(o.ix(), k)? is .Some(d) && d.flags & ENUMERABLE != 0 {
+                let name = rt.key_value(k)
+                rt.array_push(result, name)
+            }
+        }
+        o = rt.proto_of(o.ix())?
+    }
+    result
+}
+
+// A call whose result goes directly to return, including through the
+// forward jump at the join of a conditional. Never cross a handler.
+priv fn tail_return(code: [u32], at: u32, result: u32) -> bool {
+    let pc = at
+    for _ in 0..16 {
+        let w = code[pc]
+        if w & 127 == RET { return (if w & 128 != 0 { code[pc+1] } else { w >> 8 & 255 }) == result }
+        if w & 127 != JMP { break }
+        let next = if w & 128 != 0 { code[pc+2] } else { w >> 16 & 255 }
+        if next <= pc { break }
+        pc = next
+    }
+    false
+}

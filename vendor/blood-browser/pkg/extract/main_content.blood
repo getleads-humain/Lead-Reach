@@ -1,0 +1,82 @@
+namespace extract
+
+priv fn noise(d: dom.Document, n: base.NodeId) -> bool {
+    let a = d.nodes[n.ix].name
+    if a == base.atom.BODY || a == base.atom.MAIN { return false }
+    if a == base.atom.NAV || a == base.atom.ASIDE || a == base.atom.FOOTER { return true }
+    let role: view str = attr_or(d, n, base.atom.ROLE)
+    if role == "navigation" || role == "complementary" || role == "contentinfo" || role == "banner" { return true }
+    for key in [base.atom.ID, base.atom.CLASS] {
+        let v = std.text.ascii_lower_str(base.own(attr_or(d, n, key)))
+        if v.is_empty() { continue }
+        for part in words(v) {
+            // "has-sidebar" and "no-sidebar" say what stands beside an element, not what it is.
+            if part.starts_with("has-") || part.starts_with("no-") { continue }
+            for word in ["sidebar", "cookie", "breadcrumb", "newsletter", "share-buttons", "advert", "social-links", "related-posts", "navbar", "pagination", "paywall"] {
+                if part.contains(word) { return true }
+            }
+        }
+        if v == "ads" || v == "comments" || v == "menu" { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Score {
+    len: u64 = 0
+    anchors: u64 = 0
+    nodes: u64 = 1
+    paras: u64 = 0
+    position: u64 = 0
+}
+
+/// Aggregate on the way back up, rather than rescanning the text for every candidate.
+/// Unknown wrappers need substantial prose; ambiguous short pages stay whole.
+priv fn main_node(d: dom.Document, st: Option<view css.Styles>, root: base.NodeId, tags: [Tag], known: [ClassFlag]) -> base.NodeId {
+    let r = Reader { at: root, prune: true }
+    let stack: Vec<Score> = [Score {}]
+    let best = root
+    let high: f64 = 0.0
+    let coverage: u64 = 0
+    let pos: u64 = 0
+    while read_event(mut r, d, st, tags, known) is .Some(e) {
+        let n = e.n
+        let x: view dom.Node = d.nodes[n.ix]
+        let i = stack.len()-1
+        if x.kind is .Text | .CData {
+            stack[i].len += x.text.trim_view().len()
+        } else if !e.leave {
+            stack.push(Score { position: pos })
+            pos += 1
+        } else {
+            let s = stack[i]
+            stack.truncate(i)
+            if e.tag is .A { s.anchors = s.len }
+            if e.tag is .P && s.len >= 40 { s.paras += 1 }
+            stack[i-1].len += s.len
+            stack[i-1].nodes += s.nodes
+            stack[i-1].anchors += s.anchors
+            stack[i-1].paras += s.paras
+            if !(e.tag is .Block) || x.name == base.atom.HTML || x.name == base.atom.BODY { continue }
+            let prose = s.len - s.anchors
+            if prose == 0 { continue }
+            let semantic = x.name == base.atom.MAIN || x.name == base.atom.ARTICLE || attr_or(d, n, base.atom.ROLE) == "main"
+            if s.anchors > prose * (if semantic { 3 } else { 1 }) { continue }
+            let hint = false
+            for key in [base.atom.CLASS, base.atom.ID] {
+                let v = std.text.ascii_lower_str(base.own(attr_or(d, n, key)))
+                if v.contains("article") || v.contains("content") || v.contains("post-body") || v.contains("story") || v == "main" { hint = true }
+            }
+            if !semantic && prose < (if hint { 60 } else { 200 }) { continue }
+            let density = prose.to_f64() / (s.len + 8 * s.nodes).to_f64()
+            let score = (prose + s.paras * 50).to_f64() * density
+            if semantic { score *= 2.2 } else if hint { score *= 1.5 }
+            if s.position > d.nodes.len()/3 { score *= 0.9 }
+            if score > high { high = score; best = n; coverage = prose }
+        }
+    }
+    // A semantic tag around a teaser must not make the bulk of a
+    // document disappear. The denominator already excludes boilerplate.
+    let total = stack[0].len - stack[0].anchors
+    if coverage < 120 && coverage * 4 < total { root } else { best }
+}

@@ -1,0 +1,35 @@
+namespace app
+
+test "a job survives a pipe" {
+    let j = Job { url: "https://example.com/?q=\"1\"", what: .Markdown, html: .Some("<p>hé"), actions: [.Click { selector: "#go" }, .Delay { ms: 5 }]
+        clip: .Some(ClipRect { x: 1.0, y: 2.5, w: 3.0, h: 4.0 }), headers: [Pair { name: "X-A", value: "b" }] }
+    let k = Job.decode(j.encode())?
+    assert k.url == j.url && k.what is .Markdown && k.html == j.html && k.actions.len() == 2
+    assert k.clip == j.clip && k.headers[0].value == "b" && k.timeout_ms == 30_000 && k.links
+}
+
+test "form steps survive a pipe" {
+    let j = Job { url: "http://a/", actions: [.Fill { selector: "#q", value: "tea" }, .Check { selector: "#a", checked: false }, .WaitFunction { source: "window.ready" }] }
+    let k = Job.decode(j.encode())?
+    assert k.actions.len() == 3 && k.actions[0] is .Fill { value, .. } && value == "tea"
+    assert k.actions[1] is .Check { checked, .. } && !checked
+    assert k.actions[2] is .WaitFunction { source } && source == "window.ready"
+}
+
+test "a job may leave out what has a default" {
+    let k = Job.decode("{\"url\":\"http://a/\"}")?
+    assert k.width == 1280 && k.what is .Screenshot && k.scripts
+}
+
+test "an output keeps its body as bytes" {
+    let o = Output { body: [0, 255, 10], title: "t", status: 200, timings: [Timing { stage: "parse", us: 12 }] }
+    let p = Output.decode(o.encode())?
+    assert p.body == o.body && p.title == "t" && p.status == 200 && p.timings[0].us == 12 && p.ok()
+}
+
+test "a cut frame is refused" {
+    let f = Output { body: [1] }.encode()
+    for n in 0..5 {
+        assert try { let _ = Output.decode(f.view_of()[0..n])?; false } catch { BadFrame {} => true }
+    }
+}

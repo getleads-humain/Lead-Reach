@@ -1,0 +1,73 @@
+/// Certificates that servers forget to send. A chain needs those between the server's own and a root; a server
+/// that leaves one out works in browsers that fetch it from the address its certificate names. So do we, once per
+/// address. What comes is a candidate and never trusted by itself: the chain must still lead to a root.
+///
+/// The address is the server's choice, so the request is an ordinary one under the same rules as a page's
+/// (blocked hosts, private networks), without cookies, small, and its answer reaches nobody.
+namespace net
+
+priv const ISSUERS: u64 = 64
+priv const ISSUER_BYTES: u64 = 65_536
+priv const ISSUER_NS: u64 = 10_000_000_000
+
+pub struct Issuer {
+    url: str
+    /// When its answer was there; 0 before.
+    done_ns: u64 = 0
+    /// The servers that wait for it.
+    groups: Vec<u32> = []
+}
+
+/// A handshake failed for want of the certificate at `url`. `true` when the connection has been dropped and its
+/// requests wait for another try; `false` when there is nothing left to try.
+pub fn Io.issuer_wanted(mut io: Io, ci: u32, url: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let c = ci.to_u64()
+    let g = io.conns[c].group
+    if g == NONE { return false }
+    let at = NONE.to_u64()
+    for i in 0..io.issuers.len() { if io.issuers[i].url == url { at = i } }
+    if at < io.issuers.len() && io.issuers[at].done_ns != 0 {
+        // It came, or failed, after this handshake began: the next one knows more.
+        if io.conns[c].began_ns > io.issuers[at].done_ns { return false }
+        io.conn_shut(ci, false)
+        io.touch(g)
+        return true
+    }
+    if at >= io.issuers.len() {
+        if io.issuers.len() >= ISSUERS { return false }
+        let .Some(to) = (try std.url.parse(url)).ok() else { return false }
+        at = io.issuers.len()
+        io.issuers.push(Issuer { url: net.own(url) })
+        let req = net.Request { url: net.own(url), dest: .Other, credentials: .Omit, cache: .NoStore }
+        let end = io.now + ISSUER_NS
+        let j = io.job_place(Job { issuer: true, req: move req, url: move to, method: "GET", end_ns: end, phase: .Waiting })
+        // Before the request goes, which can fail at once.
+        io.issuers[at].groups.push(g)
+        io.groups[g.to_u64()].paused = true
+        io.conn_shut(ci, false)
+        io.soon(end)
+        io.job_send(j)
+        return true
+    }
+    if !io.issuers[at].groups.contains(g) { io.issuers[at].groups.push(g) }
+    io.groups[g.to_u64()].paused = true
+    io.conn_shut(ci, false)
+    true
+}
+
+/// The answer to such a request, or nothing. Whoever waited tries again; without the certificate that fails for good.
+pub fn Io.issuer_came(mut io: Io, j: u32, der: [u8]) {
+    let ji = j.to_u64()
+    let url = io.jobs[ji].req.url.clone()
+    io.job_free(j)
+    if der.len() > 0 && der.len() <= ISSUER_BYTES && !io.roots.is_empty() { let _ = io.roots[0].add_intermediate(der) }
+    for i in 0..io.issuers.len() {
+        if io.issuers[i].url != url { continue }
+        io.issuers[i].done_ns = std.num.max(io.now, 1)
+        let groups = std.mem.take(mut io.issuers[i].groups)
+        for g in groups {
+            io.groups[g.to_u64()].paused = false
+            io.touch(g)
+        }
+    }
+}

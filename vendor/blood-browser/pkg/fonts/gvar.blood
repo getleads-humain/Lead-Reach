@@ -1,0 +1,160 @@
+/// TrueType tuple variation data. Four phantom points follow each glyph; the difference
+/// between the first two is its advance adjustment when no HVAR table is available.
+namespace fonts
+
+priv struct Deltas { x: Vec<f32> = [], y: Vec<f32> = [], width: f32 = 0.0 }
+
+priv fn variation_count(d: [u8], r: Tab) -> u64 {
+    if r.len < 10 { return 0 }
+    let contours = rdi16(d, r.at)
+    if contours == 0 { return 0 }
+    if contours > 0 { return off16(d, r.at + 8 + contours.to_u64() * 2) + 1 }
+    let q = r.at + 10
+    let n: u64 = 0
+    while q + 4 <= r.at + r.len && n < MAX_PARTS {
+        let p = read_part(d, q)
+        q = p.next
+        n += 1
+        if (p.flags & 32) == 0 { break }
+    }
+    n
+}
+
+priv fn packed_indices(d: [u8], mut p: u64, n: u64) -> Vec<u64> {
+    let count = off16(d, p) >> 8
+    if count >= 128 { count = off16(d, p) & 32767; p += 1 }
+    p += 1
+    let indices: Vec<u64> = []
+    let index: u64 = 0
+    if count > n { return [n] }
+    while indices.len() < count {
+        let code = rd8(d, p)
+        p += 1
+        for _ in 0..(code & 127) + 1 {
+            if code >= 128 { index += off16(d, p); p += 2 } else { index += rd8(d, p).to_u64(); p += 1 }
+            if index >= n || indices.len() >= count { return [n] }
+            indices.push(index)
+        }
+    }
+    indices
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+priv fn unpack_axis(d: [u8], mut p: u64, indices: Vec<u64>, n: u64) -> Vec<f32> {
+    let count = if indices.is_empty() { n } else { indices.len() }
+    let out = zeros(n)
+    let i: u64 = 0
+    while i < count {
+        let code = rd8(d, p)
+        p += 1
+        for _ in 0..(code & 63) + 1 {
+            if i >= count { break }
+            let j = if indices.is_empty() { i } else { indices[i] }
+            i += 1
+            if (code & 192) == 192 { out[j] = rd32(d, p).to_i32().to_f32(); p += 4 }
+            else if code < 64 { out[j] = rdi8(d, p).to_f32(); p += 1 }
+            else if code < 128 { out[j] = rdi16(d, p).to_f32(); p += 2 }
+        }
+    }
+    out
+}
+
+/// IUP uses the unvaried coordinates, interpolating independently in x and y.
+priv fn infer_axis(coords: Vec<f32>, ends: Vec<u32>, touched: Vec<bool>, mut delta: Vec<f32>) {
+    let first: u64 = 0
+    for end in ends {
+        let last = end.to_u64()
+        if last >= coords.len() || last >= touched.len() || last < first { continue }
+        let start = first
+        while start <= last && !touched[start] { start += 1 }
+        if start <= last {
+            let prev = start
+            let length = last + 1 - first
+            for j in 1..=length {
+                let next = first + (start - first + j) % length
+                if !touched[next] { continue }
+                let a = if coords[prev] <= coords[next] { prev } else { next }
+                let b = if a == prev { next } else { prev }
+                let q = prev
+                loop {
+                    q = if q == last { first } else { q + 1 }
+                    if q == next { break }
+                    if coords[a] == coords[b] {
+                        if delta[a] == delta[b] { delta[q] = delta[a] }
+                    } else if coords[q] <= coords[a] { delta[q] = delta[a] }
+                    else if coords[q] >= coords[b] { delta[q] = delta[b] }
+                    else {
+                        delta[q] = delta[a] + (delta[b] - delta[a]) * (coords[q] - coords[a]) / (coords[b] - coords[a])
+                    }
+                }
+                prev = next
+            }
+        }
+        first = last + 1
+    }
+}
+
+priv fn glyph_deltas(d: [u8], f: Font, g: u32, count: u64, c: Contours) -> Deltas {
+    let t = f.tabs.gvar
+    let a = t.at
+    let axes = f.norm.len()
+    if !f.varied || t.len < 20 || g >= rd16(d, a + 12) || axes != off16(d, a + 4) || count > MAX_POINTS { return Deltas {} }
+    let long = (rd16(d, a + 14) & 1) != 0
+    let p = a + 20 + g.to_u64() * (if long { 4 } else { 2 })
+    let start = if long { off32(d, p) } else { off16(d, p) * 2 }
+    let end = if long { off32(d, p + 4) } else { off16(d, p + 2) * 2 }
+    let base_at = a + off32(d, a + 16)
+    if start >= end || base_at + end > a + t.len { return Deltas {} }
+    let h = base_at + start
+    let flags = rd16(d, h)
+    let data = h + off16(d, h + 2)
+    h += 4
+    let n = count + 4
+    let shared: Vec<u64> = []
+    if (flags & 32768) != 0 { shared = packed_indices(d, mut data, n) }
+    let out = Deltas { x: zeros(n), y: zeros(n) }
+    let work: u64 = 0
+    for _ in 0..flags & 4095 {
+        let q = data
+        data += off16(d, h)
+        let tag = rd16(d, h + 2)
+        h += 4
+        if data > base_at + end || h > base_at + end { break }
+        let peak = a + off32(d, a + 8) + (tag & 4095).to_u64() * axes * 2
+        if (tag & 32768) != 0 { peak = h; h += axes * 2 }
+        let scalar: f32 = 1.0
+        for j in 0..axes {
+            let x = f.norm[j]
+            let y = rd_f2dot14(d, peak + j * 2)
+            if (tag & 16384) != 0 {
+                scalar *= axis_factor(x, rd_f2dot14(d, h + j * 2), y, rd_f2dot14(d, h + (axes + j) * 2))
+            } else if y != 0.0 {
+                scalar *= std.f32.max(0.0, std.f32.min(1.0, x / y))
+            }
+        }
+        if (tag & 16384) != 0 { h += axes * 4 }
+        if scalar == 0.0 { continue }
+        work += n
+        if work > 2000000 { break }
+        let ids = if (tag & 8192) != 0 { packed_indices(d, mut q, n) } else { shared.clone() }
+        if !ids.is_empty() && ids[0] >= n { continue }
+        let dx = unpack_axis(d, mut q, ids, n)
+        let dy = unpack_axis(d, mut q, ids, n)
+        if q > data { continue }
+        if !ids.is_empty() && !c.ends.is_empty() {
+            let touched: Vec<bool> = []
+            for _ in 0..n { touched.push(false) }
+            for i in ids { touched[i] = true }
+            infer_axis(c.xs, c.ends, touched, mut dx)
+            infer_axis(c.ys, c.ends, touched, mut dy)
+        }
+        for i in 0..n { out.x[i] += scalar * dx[i]; out.y[i] += scalar * dy[i] }
+    }
+    out.width = out.x[count + 1] - out.x[count]
+    out
+}

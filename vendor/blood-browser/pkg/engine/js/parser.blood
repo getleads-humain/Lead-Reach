@@ -1,0 +1,819 @@
+/// The parser: source text to the tree in `js.ast`, in one pass.
+///
+/// Patterns and arrow parameters look like expressions until a `=` or `=>` says otherwise, so they
+/// are parsed as expressions and their nodes rewritten in place (`to_pattern`).
+namespace js.parse
+
+pub struct Options {
+    /// Classic web scripts tolerate call() = value in dead branches. Standalone
+    /// ECMAScript and module parsing retain the standard early error.
+    pub web_compat: bool = false
+    /// For CreateDynamicFunction: the byte position of the generated
+    /// closing parenthesis, not part of the caller's parameter text.
+    pub dynamic_params_end: u64 = 0
+    /// Keep no nodes of functions that aren't called on the spot: see parser_lazy.blood.
+    pub lazy: bool = false
+    /// Start in strict code: a direct `eval` in strict code.
+    pub strict: bool = false
+    /// The rest is for `Goal.Eval`. A direct `eval` sees the names around the call.
+    pub direct: bool = false
+    /// The call stands in a function that isn't an arrow, or in a class field.
+    pub new_target: bool = false
+    /// In a method: `super.x` is allowed.
+    pub super_property: bool = false
+    /// In a derived constructor.
+    pub super_call: bool = false
+    /// In a class field initializer, where `arguments` is not.
+    pub no_arguments: bool = false
+    /// `#x` names that the classes around the call declare.
+    pub private_names: Vec<str> = []
+}
+
+/// What may be written where the parser is now.
+@derive(Copy)
+priv struct Cx {
+    strict: bool
+    is_async: bool
+    is_generator: bool
+    in_params: bool
+    can_return: bool
+    new_target: bool
+    super_property: bool
+    super_call: bool
+    no_arguments: bool
+    static_block: bool
+    in_loop: bool
+    in_switch: bool
+    /// `in` ends the expression: the head of a `for`.
+    no_in: bool
+    /// Labels before this one belong to an outer function.
+    labels: u32
+    func: u32
+    scope: u32
+    /// Index in `Parser.open` of the scope `var` declares in.
+    var_open: u32
+    /// First ref of the function's body.
+    body_ref: u32
+}
+
+@derive(Copy)
+priv struct Label { name: u32, is_loop: bool }
+
+priv struct Parser {
+    src: Vec<u8>
+    end: u64
+    /// Where the lexer reads next.
+    at: u64
+    tok: Token
+    cx: Cx
+    is_module: bool
+    goal: js.ast.Goal
+    options: Options
+    depth: u32
+    /// First `{a = 1}` or second `__proto__:` that is an error unless it turns out to be a pattern.
+    cover_err: u32
+    cover_proto: bool
+    /// Where the newest `yield` and `await` expressions were, and `await` as a name.
+    last_yield: u32
+    last_await: u32
+    last_await_name: u32
+    /// Refs of the newest direct `eval` calls.
+    last_eval: u32
+    sloppy_evals: Vec<u32>
+    /// First thing since the parameters or directives began that strict code forbids.
+    strict_bad: u32
+    octal_at: u32
+    dup_param: u32
+    /// For the scope that closes next: all of its parameters live in it.
+    share_params: bool
+    has_top_await: bool
+    err_msg: str
+    err_pos: u32
+
+    names: Names
+    one: [u32; 128]
+    extra: Vec<u8>
+    buf: Vec<u8>
+    raw: Vec<u8>
+
+    check_nodes: u32 = NIL
+    nodes: Vec<js.ast.Node>
+    lists: Vec<u32>
+    nums: Vec<f64>
+    funcs: Vec<js.ast.Func>
+    classes: Vec<js.ast.Class>
+    members: Vec<js.ast.Member>
+    scopes: Vec<js.ast.Scope>
+    bindings: Vec<js.ast.Binding>
+    binds: Vec<BindExtra>
+    refs: Vec<js.ast.Ref>
+    requests: Vec<js.ast.Request>
+    imports: Vec<js.ast.ImportEntry>
+    exports: Vec<js.ast.ExportEntry>
+    local_exports: Vec<LocalExport>
+
+    // Stacks: a construct pushes, then truncates to where it began.
+    tmp: Vec<u32>
+    tmp_members: Vec<js.ast.Member>
+    open: Vec<Open>
+    hoisted: Vec<u32>
+    annex: Vec<Annex>
+    labels: Vec<Label>
+
+    // parser_lazy.blood
+    spans: Vec<Span> = []
+    copies: Vec<(u32, u32)> = []
+    replay: bool = false
+    target: u32 = NIL
+    cur: Counts = Counts { refs: 0, scopes: 0, funcs: 0, classes: 0, members: 0, bindings: 0 }
+    undo: Undo = Undo {}
+    /// Replaying, a function ended with other numbers than the first time.
+    astray: bool = false
+}
+
+/// Set in `Node.flags` when the node was written in parentheses.
+priv const F_PAREN: u16 = js.ast.F_PARENED
+
+pub fn parse(source: [u8], goal: js.ast.Goal, move options: Options) -> js.ast.Program fails { js.ast.SyntaxError } {
+    if source.len() > 0x4000_0000 { fail js.ast.SyntaxError { message: "Source is too long", pos: 0 } }
+    let src: Vec<u8> = Vec.with_capacity(source.len() + js.ast.PADDING)
+    src.push_bytes(source)
+    parse_owned(move src, goal, move options)?
+}
+
+/// `parse` for a caller that has no further use for the text, which saves a copy.
+pub fn parse_owned(move source: Vec<u8>, goal: js.ast.Goal, move options: Options) -> js.ast.Program fails { js.ast.SyntaxError } {
+    let n = source.len()
+    if n > 0x4000_0000 { fail js.ast.SyntaxError { message: "Source is too long", pos: 0 } }
+    for i in 0..js.ast.PADDING { source.push(0) }
+    let p = new_parser(move source, goal, move options)
+    let ok = try {
+        program(mut p)?
+        true
+    } catch {
+        Bad { .. } => false
+    }
+    if !ok {
+        let message = std.mem.take(mut p.err_msg)
+        fail js.ast.SyntaxError { message: move message, pos: p.err_pos }
+    }
+    finish(move p)
+}
+
+/// Punctuation density predicts the node count much better than byte
+/// length for both pretty-printed and minified code. Sample across the file
+/// to avoid bias from a license block or a large embedded string.
+priv fn estimate(src: [u8], end: u64) -> u64 {
+    if end < 4096 { return end / 3 + 16 }
+    let stride = end / 1024
+    let marks: u64 = 0
+    for i in 0..1024 {
+        let c = src[i * stride]
+        let kind = CLASS[c.to_u64()]
+        if c > 32 && (kind == 0 || kind >= 16) { marks += 1 }
+    }
+    let hint = std.num.min(end, 12_582_912)
+    std.num.min(2_097_152, (marks + 8) * (hint / 1024) * 5 / 4)
+}
+
+priv fn new_parser(move src: Vec<u8>, goal: js.ast.Goal, move options: Options) -> Parser {
+    let end = src.len() - js.ast.PADDING
+    let is_module = goal == js.ast.Goal.Module
+    let cx = Cx {
+        strict: is_module || options.strict, is_async: is_module, is_generator: false, in_params: false
+        can_return: false, new_target: options.new_target, super_property: options.super_property
+        super_call: options.super_call, no_arguments: options.no_arguments, static_block: false, in_loop: false
+        in_switch: false, no_in: false, labels: 0, func: 0, scope: NIL, var_open: 0, body_ref: 0
+    }
+    let tok = Token { kind: T_EOF, nl: false, esc: false, from: 0, to: 0, val: 0, prev_to: 0, num: 0.0 }
+    // Avoid reserving huge node arenas for a single long comment or string.
+    let hint = std.num.min(end, 4_194_304)
+    let guess = estimate(src, end)
+    let lazy = options.lazy
+    let node_cap = if lazy { std.num.min(guess / 4 + 256, 32768) } else { guess }
+    let list_cap = if lazy { std.num.min(guess / 6 + 128, 16384) } else { guess * 2 / 3 }
+    let num_cap = if lazy { std.num.min(guess / 32 + 16, 2048) } else { guess / 16 }
+    let large = end >= 4096
+    let func_cap: u64 = if large { guess / 48 + 16 } else { 0 }
+    let scope_cap: u64 = if large { guess / 32 + 16 } else { 0 }
+    let bind_cap: u64 = if large { guess / 16 + 16 } else { 0 }
+    let p = Parser {
+        src: move src, end, at: 0, tok, cx, is_module, goal, options: move options, depth: 0
+        cover_err: NIL, cover_proto: false, last_yield: 0, last_await: 0, last_await_name: 0, last_eval: NIL
+        sloppy_evals: [], strict_bad: NIL, octal_at: NIL, dup_param: NIL, share_params: false, has_top_await: false
+        err_msg: "", err_pos: 0
+        names: names_seeded(hint / 32), one: [0; 128], extra: Vec.with_capacity(SEEDS.len()), buf: [], raw: []
+        nodes: Vec.with_capacity(node_cap), lists: Vec.with_capacity(list_cap)
+        nums: Vec.with_capacity(num_cap)
+        funcs: Vec.with_capacity(func_cap), classes: [], members: []
+        scopes: Vec.with_capacity(scope_cap), bindings: Vec.with_capacity(bind_cap), binds: Vec.with_capacity(bind_cap)
+        refs: Vec.with_capacity(guess / 2), requests: [], imports: [], exports: [], local_exports: []
+        tmp: Vec.with_capacity(if large { 64 } else { 0 }), tmp_members: []
+        open: Vec.with_capacity(if large { 16 } else { 0 }), hoisted: [], annex: [], labels: []
+        spans: Vec.with_capacity(func_cap)
+    }
+    if !lazy && guess >= 16384 && guess <= 8388608 / std.mem.size_of<js.ast.Node>() {
+        p.check_nodes = p.nodes.cap().to_u32()
+    }
+    p.extra.push_bytes(SEEDS)
+    p.lists.push(0)
+    p
+}
+
+priv fn finish(move p: Parser) -> js.ast.Program {
+    let strict = p.funcs[0].strict
+    let body = p.funcs[0].body
+    let has_top_await = p.has_top_await
+    let is_module = p.is_module
+    let lazy = p.options.lazy
+    let Parser { src, names, extra, nodes, lists, nums, funcs, classes, members, scopes, bindings, refs, requests, imports, exports, spans, copies, .. } = move p
+    let strs = std.mem.take(mut names.strs)
+    // A large array literal has plenty of punctuation but may have no declarations.
+    funcs = fitted(move funcs)
+    scopes = fitted(move scopes)
+    bindings = fitted(move bindings)
+    if lazy {
+        // Room was made for everything. What was never touched costs nothing, but what is left is small.
+        nodes = fitted(move nodes)
+        lists = fitted(move lists)
+        nums = fitted(move nums)
+        spans = fitted(move spans)
+        copies.sort_by { a, b => a.0.cmp(b.0) }
+    } else {
+        names = Names {}
+        spans = []
+        copies = []
+    }
+    js.ast.Program {
+        nodes: move nodes, lists: move lists, nums: move nums, strs: move strs, extra: move extra, funcs: move funcs
+        classes: move classes, members: move members, scopes: move scopes, bindings: move bindings, refs: move refs
+        body, strict, is_module, has_top_await, requests: move requests, imports: move imports
+        exports: move exports, source: move src, spans: move spans, names: move names, copies: move copies
+    }
+}
+
+priv fn fitted<T: Copy>(move v: Vec<T>) -> Vec<T> {
+    if v.cap() < v.len() * 2 + 1024 { return move v }
+    let out = Vec.with_capacity<T>(v.len() + v.len() / 8 + 8)
+    out.append_copy(v)
+    move out
+}
+
+priv fn program(mut p: Parser) fails { Bad } {
+    let function = p.goal == js.ast.Goal.FunctionBody
+    if !function && p.src[0] == '#' && p.src[1] == '!' { p.at = line_end(p.src, 2, p.end) }
+    let kind = match p.goal {
+        .Module => js.ast.ScopeKind.Module
+        .Eval => js.ast.ScopeKind.Eval
+        .FunctionBody => js.ast.ScopeKind.Function
+        _ => js.ast.ScopeKind.Script
+    }
+    push_func(mut p, js.ast.FuncKind.Normal, NIL, 0)
+    p.funcs[0].parent = NIL
+    open_scope(mut p, kind)
+    p.tok.nl = true
+    scan(mut p)?
+    if function {
+        p.cx.can_return = true
+        p.cx.new_target = true
+    }
+    directives(mut p, false)?
+    while p.tok.kind != T_EOF {
+        let s = if p.is_module { module_item(mut p)? } else { statement(mut p, true)? }
+        p.tmp.push(s)
+    }
+    let body = list_from(mut p, 0)
+    if p.is_module { resolve_exports(mut p)? }
+    let evals = p.last_eval != NIL
+    if function {
+        finish_function(mut p, 0, 0, Body { list: body, scope: 0 })
+    } else {
+        hoist_annex(mut p)
+        close_scope(mut p)
+    }
+    release_globals(mut p)?
+    p.funcs[0].strict = p.cx.strict
+    p.funcs[0].body = body
+    p.funcs[0].has_direct_eval = evals
+    p.funcs[0].to = p.end.to_u32()
+}
+
+priv fn push_func(mut p: Parser, kind: js.ast.FuncKind, name: u32, from: u32) -> u32 {
+    if p.replay {
+        p.cur.funcs += 1
+        return p.cur.funcs - 1
+    }
+    let ix = p.funcs.len().to_u32()
+    let first = counts(p)
+    p.spans.push(Span { open: p.tok.from, first, end: first, absent: false })
+    p.funcs.push(js.ast.Func {
+        name, kind, is_async: false, is_generator: false, strict: false, is_expr: true, simple_params: true
+        expr_body: false, uses_this: false, uses_arguments: false, has_direct_eval: false, params: 0, arity: 0
+        body: 0, scope: 0, body_scope: 0, parent: p.cx.func, from, to: from
+    })
+    ix
+}
+
+// -- Small tools ----------------------------------------------------------------------------------
+
+/// A large script can miss the initial estimate by only a few tokens.
+/// Ordinary geometric growth then pins an almost half-empty arena for
+/// every realm that retains lazy functions. On the first growth only,
+/// if well past halfway, extrapolate from the consumed source instead.
+/// Limit the copy to 8 MiB and leave slack for a denser tail.
+priv fn grow_nodes(mut p: Parser) {
+    p.check_nodes = NIL
+    if p.at == 0 || p.at * 3 < p.end * 2 { return }
+    let used = p.nodes.len()
+    let target = used * p.end / p.at + used / 8
+    if target <= used { return }
+    let nodes = Vec.with_capacity<js.ast.Node>(target)
+    nodes.append_copy(p.nodes)
+    p.nodes = move nodes
+}
+
+@inline
+priv fn add(mut p: Parser, op: js.ast.Op, flags: u16, a: u32, b: u32, c: u32, pos: u32) -> u32 {
+    let ix = p.nodes.len().to_u32()
+    if ix == p.check_nodes { grow_nodes(mut p) }
+    p.nodes.push(js.ast.Node { op, flags, a, b, c, pos })
+    ix
+}
+
+/// Moves what's on `p.tmp` from `base` on into a new list.
+@inline
+priv fn list_from(mut p: Parser, base: u64) -> u32 {
+    let n = p.tmp.len()
+    if n == base { return 0 }
+    let at = p.lists.len().to_u32()
+    p.lists.push((n - base).to_u32())
+    for i in base..n { p.lists.push(p.tmp[i]) }
+    p.tmp.truncate(base)
+    at
+}
+
+@inline
+priv fn expect(mut p: Parser, kind: u8) fails { Bad } {
+    if p.tok.kind != kind { fail unexpected(mut p) }
+    next_token(mut p)?
+}
+
+/// Moves past the token if it's a `kind`.
+@inline
+priv fn eat(mut p: Parser, kind: u8) -> bool fails { Bad } {
+    if p.tok.kind != kind { return false }
+    next_token(mut p)?
+    true
+}
+
+/// The word `name`, written without escapes, which matters for words that aren't reserved.
+@inline
+priv fn at_word(p: Parser, name: u32) -> bool { p.tok.kind == T_NAME && p.tok.val == name && !p.tok.esc }
+
+/// The token after the current one.
+priv fn peek(mut p: Parser) -> Token fails { Bad } {
+    let tok = p.tok
+    let at = p.at
+    let octal_at = p.octal_at
+    next_token(mut p)?
+    let t = p.tok
+    p.tok = tok
+    p.at = at
+    p.octal_at = octal_at
+    t
+}
+
+priv fn semicolon(mut p: Parser) fails { Bad } {
+    if p.tok.kind == T_SEMI { return next_token(mut p)? }
+    if p.tok.kind == T_RBRACE || p.tok.kind == T_EOF || p.tok.nl { return }
+    fail unexpected(mut p)
+}
+
+@inline
+priv fn deeper(mut p: Parser) fails { Bad } {
+    p.depth += 1
+    if p.depth > js.ast.MAX_DEPTH { fail too_deep(mut p) }
+}
+
+@cold
+priv fn too_deep(mut p: Parser) -> Bad {
+    let pos = p.tok.from
+    fault(mut p, pos, "Source is nested too deeply")
+}
+
+/// Refuses a name from the special range (`name < N_SPECIAL_END`) where it can't be an identifier.
+/// `binding` when it's being declared or assigned.
+priv fn check_name(mut p: Parser, name: u32, pos: u32, binding: bool) fails { Bad } {
+    if name == N_AWAIT {
+        if p.cx.is_async || p.is_module || p.cx.static_block {
+            fail fault(mut p, pos, "Unexpected reserved word")
+        }
+        p.last_await_name = pos + 1
+        return
+    }
+    if name == N_YIELD && p.cx.is_generator { fail fault(mut p, pos, "Unexpected identifier 'yield'") }
+    if name == N_ARGUMENTS && p.cx.no_arguments && !binding {
+        fail fault(mut p, pos, "'arguments' is not allowed in class field initializer or static initialization block")
+    }
+    if name >= N_EVAL {
+        if !binding { return }
+        if p.cx.strict { fail fault(mut p, pos, "Unexpected eval or arguments in strict mode") }
+    } else if p.cx.strict {
+        if name == N_LET { fail fault(mut p, pos, "let is disallowed as a lexically bound name") }
+        fail fault(mut p, pos, "Unexpected strict mode reserved word")
+    }
+    if p.strict_bad == NIL { p.strict_bad = pos }
+}
+
+/// An `Ident` node with a ref for the name token `t`.
+@inline
+priv fn ident(mut p: Parser, name: u32, pos: u32) -> u32 fails { Bad } {
+    if name < N_SPECIAL_END { check_name(mut p, name, pos, false)? }
+    let r = add_ref(mut p, name)
+    add(mut p, js.ast.Op.Ident, 0, name, r, 0, pos)
+}
+
+/// The name token at hand as an S, for places that take any word: `a.if`, `{ class: 1 }`.
+@inline
+priv fn is_word(kind: u8) -> bool { kind >= T_ESCKW }
+
+/// The S of a word token: a keyword's is its kind.
+@inline
+priv fn word(p: Parser) -> u32 {
+    if p.tok.kind >= T_KEYWORD { (p.tok.kind - T_KEYWORD).to_u32() } else { p.tok.val }
+}
+
+// -- Functions ------------------------------------------------------------------------------------
+
+/// A function from its `(` on. `from` is where its text begins. Leaves the token after the `}`.
+priv fn function_rest(
+    mut p: Parser, kind: js.ast.FuncKind, name: u32, name_pos: u32, is_async: bool, is_generator: bool, is_expr: bool, from: u32
+) -> u32 fails { Bad } {
+    if skipping(p) { let f = p.cur.funcs; step_over(mut p, f)?; return f }
+    deeper(mut p)?
+    let before = marks(p)
+    let saved = p.cx
+    let last_yield = p.last_yield
+    let last_await = p.last_await
+    let last_await_name = p.last_await_name
+    let strict_bad = p.strict_bad
+    let dup_param = p.dup_param
+    let f = push_func(mut p, kind, name, from)
+    p.funcs[f.to_u64()].is_expr = is_expr
+    p.strict_bad = NIL
+    p.dup_param = NIL
+    if name != NIL && name != N_AWAIT && name < N_SPECIAL_END && name >= N_RESERVED && kind == js.ast.FuncKind.Normal { p.strict_bad = name_pos }
+    p.cx.func = f
+    p.cx.is_async = is_async
+    p.cx.is_generator = is_generator
+    p.cx.can_return = true
+    p.cx.new_target = true
+    p.cx.super_property = kind != js.ast.FuncKind.Normal
+    p.cx.super_call = kind == js.ast.FuncKind.DerivedConstructor
+    p.cx.no_arguments = false
+    p.cx.static_block = false
+    p.cx.no_in = false
+    p.cx.body_ref = 0
+    let scope = open_scope(mut p, js.ast.ScopeKind.Function)
+    p.cx.var_open = p.open.len().to_u32() - 1
+    let first_bind = p.bindings.len()
+    let first_scope = scope_count(p)
+    let first_ref = ref_count(p)
+
+    if p.tok.kind != T_LPAREN { fail unexpected(mut p) }
+    p.cx.in_params = true
+    let params_at = p.tok.from
+    next_token(mut p)?
+    let base = p.tmp.len()
+    let simple = true
+    let arity: u32 = 0
+    while p.tok.kind != T_RPAREN {
+        if p.tok.kind == T_ELLIPSIS {
+            let pos = p.tok.from
+            next_token(mut p)?
+            let target = binding_target(mut p, B_PARAM)?
+            let rest = add(mut p, js.ast.Op.PatRest, 0, target, 0, 0, pos)
+            p.tmp.push(rest)
+            simple = false
+            if p.tok.kind != T_RPAREN { fail fault(mut p, p.tok.from, "Rest parameter must be last formal parameter") }
+            break
+        }
+        let e = binding_element(mut p, B_PARAM)?
+        p.tmp.push(e)
+        let op = p.nodes[e.to_u64()].op
+        if op != js.ast.Op.Ident { simple = false }
+        if op != js.ast.Op.PatDefault && arity.to_u64() == p.tmp.len() - base - 1 { arity += 1 }
+        if p.tok.kind != T_COMMA { break }
+        next_token(mut p)?
+    }
+    if p.tok.kind != T_RPAREN { fail unexpected(mut p) }
+    if f == 1 && p.options.dynamic_params_end != 0 && p.tok.from.to_u64() != p.options.dynamic_params_end {
+        fail fault(mut p, p.tok.from, "Invalid dynamic function parameter list")
+    }
+    let count = p.tmp.len() - base
+    if kind == js.ast.FuncKind.Getter && count != 0 { fail fault(mut p, params_at, "Getter must not have any formal parameters.") }
+    if kind == js.ast.FuncKind.Setter {
+        if count != 1 { fail fault(mut p, params_at, "Setter must have exactly one formal parameter.") }
+        if p.nodes[p.tmp[base].to_u64()].op == js.ast.Op.PatRest {
+            fail fault(mut p, params_at, "Setter function argument must not be a rest parameter")
+        }
+    }
+    let params = list_from(mut p, base)
+    p.cx.in_params = false
+    next_token(mut p)?
+    if !simple { initialized(mut p, first_bind, p.bindings.len()) }
+    let unique = !simple || kind != js.ast.FuncKind.Normal
+    let body = function_body(mut p, scope, first_scope, first_ref, simple, unique)?
+    finish_function(mut p, f, scope, body)
+    let to = p.tok.to
+    let strict = p.cx.strict
+    p.funcs[f.to_u64()].is_async = is_async
+    p.funcs[f.to_u64()].is_generator = is_generator
+    p.funcs[f.to_u64()].is_expr = is_expr
+    p.funcs[f.to_u64()].strict = strict
+    p.funcs[f.to_u64()].simple_params = simple
+    p.funcs[f.to_u64()].arity = arity
+    p.funcs[f.to_u64()].params = params
+    p.funcs[f.to_u64()].to = to
+    p.cx = saved
+    p.last_yield = last_yield
+    p.last_await = last_await
+    p.last_await_name = last_await_name
+    p.strict_bad = strict_bad
+    p.dup_param = dup_param
+    p.depth -= 1
+    next_token(mut p)?
+    settle(mut p, f, before)
+    f
+}
+
+@derive(Copy)
+priv struct Body { list: u32, scope: u32 }
+
+/// `{ ... }` of a function whose parameters are done. Leaves the `}` as the token at hand.
+priv fn function_body(mut p: Parser, scope: u32, first_scope: u64, first_ref: u32, simple: bool, unique: bool) -> Body fails { Bad } {
+    if p.tok.kind != T_LBRACE { fail unexpected(mut p) }
+    p.cx.body_ref = ref_count(p)
+    p.cx.in_loop = false
+    p.cx.in_switch = false
+    p.cx.no_in = false
+    p.cx.labels = p.labels.len().to_u32()
+    let body_scope = scope
+    // Closures among the parameters must not see the body's variables.
+    let apart = if p.replay { p.funcs[p.cx.func.to_u64()].body_scope != scope }
+        else { p.scopes.len() != first_scope || (p.last_eval != NIL && p.last_eval >= first_ref) }
+    if apart {
+        body_scope = open_scope(mut p, js.ast.ScopeKind.FunctionBody)
+        p.cx.var_open = p.open.len().to_u32() - 1
+    }
+    p.octal_at = NIL
+    let base = p.tmp.len()
+    next_token(mut p)?
+    directives(mut p, !simple)?
+    if p.dup_param != NIL && (unique || p.cx.strict) {
+        fail fault(mut p, p.dup_param, "Duplicate parameter name not allowed in this context")
+    }
+    while p.tok.kind != T_RBRACE {
+        let s = statement(mut p, true)?
+        p.tmp.push(s)
+    }
+    let list = list_from(mut p, base)
+    Body { list, scope: body_scope }
+}
+
+/// Closes the scopes of function `f`, whose body has been read.
+priv fn finish_function(mut p: Parser, f: u32, scope: u32, body: Body) {
+    if p.replay {
+        if body.scope != scope { let _ = reclose_scope(mut p) }
+        let _ = reclose_scope(mut p)
+        let end = p.spans[f.to_u64()].end
+        // The refs of `copies` were added after the body.
+        if p.cur.scopes != end.scopes || p.cur.funcs != end.funcs || p.cur.classes != end.classes || p.cur.members != end.members || p.cur.refs > end.refs { p.astray = true }
+        p.cur = end
+        p.funcs[f.to_u64()].body = body.list
+        return
+    }
+    let force_arguments = false
+    hoist_annex(mut p)
+    if body.scope != scope {
+        let h = p.names.info[N_ARGUMENTS.to_u64()].bind
+        force_arguments = h != NIL && p.bindings[h.to_u64()].scope == body.scope && p.bindings[h.to_u64()].kind == js.ast.BindKind.Var
+        close_scope(mut p)
+    }
+    let func = p.funcs[f.to_u64()]
+    if func.kind != js.ast.FuncKind.Arrow {
+        func.uses_this = implicit(mut p, N_THIS, js.ast.BindKind.This)
+        if func.uses_this && func.kind == js.ast.FuncKind.DerivedConstructor {
+            // Uninitialized until `super()` returns, which no order of code can promise.
+            let b = p.names.info[N_THIS.to_u64()].bind
+            p.binds[b.to_u64()].init = NIL - 1
+        }
+        implicit(mut p, N_NEW_TARGET, js.ast.BindKind.NewTarget)
+        implicit(mut p, N_CALLEE, js.ast.BindKind.Callee)
+        if func.kind != js.ast.FuncKind.FieldInit && func.kind != js.ast.FuncKind.StaticBlock {
+            func.uses_arguments = implicit(mut p, N_ARGUMENTS, js.ast.BindKind.Arguments)
+            let existing = p.names.info[N_ARGUMENTS.to_u64()].bind
+            if force_arguments && !func.uses_arguments && (existing == NIL || p.bindings[existing.to_u64()].scope != scope) {
+                add_binding(mut p, p.open.len() - 1, N_ARGUMENTS, js.ast.BindKind.Arguments, 0)
+                func.uses_arguments = true
+            }
+        }
+        // The synthesized "anonymous" is a display name only. Named
+        // expressions inside the generated function still bind normally.
+        let dynamic = f == 1 && p.options.dynamic_params_end != 0
+        if func.name != NIL && func.kind == js.ast.FuncKind.Normal && func.is_expr && !dynamic {
+            implicit(mut p, func.name, js.ast.BindKind.FunctionName)
+        }
+    }
+    let first_ref = p.open[p.open.len() - 1].first_ref
+    func.has_direct_eval = p.last_eval != NIL && p.last_eval >= first_ref
+    // `arguments` of a sloppy function shares its variables with the parameters.
+    p.share_params = func.uses_arguments && func.simple_params && !func.strict
+    close_scope(mut p)
+    func.scope = scope
+    func.body_scope = body.scope
+    func.body = body.list
+    p.funcs[f.to_u64()] = func
+}
+
+/// The string statements a function or program may begin with, pushed on `p.tmp`.
+priv fn directives(mut p: Parser, complex_params: bool) fails { Bad } {
+    while p.tok.kind == T_STR {
+        let t = p.tok
+        let s = statement(mut p, true)?
+        p.tmp.push(s)
+        let e = p.nodes[s.to_u64()].a
+        if p.nodes[e.to_u64()].op != js.ast.Op.Str { return }
+        // An escape or line continuation makes it another string.
+        if t.val != N_USE_STRICT || t.esc { continue }
+        if complex_params {
+            fail fault(mut p, t.from, "Illegal 'use strict' directive in function with non-simple parameter list")
+        }
+        if p.cx.strict { continue }
+        p.cx.strict = true
+        if p.strict_bad != NIL { fail fault(mut p, p.strict_bad, "Unexpected strict mode reserved word, eval or arguments") }
+        if p.octal_at != NIL { fail fault(mut p, p.octal_at, OCTAL_ESCAPE.clone()) }
+        // The next token is read already; if it's a word strict code reserves, `check_name` sees it.
+    }
+}
+
+/// An arrow function from its `=>` on. Its parameters are expressions on `p.tmp` from `base` on, or
+/// binding patterns after a rest. `first_*` are where they began.
+priv fn arrow_rest(mut p: Parser, is_async: bool, from: u32, first_ref: u32, first_scope: u64, first_func: u64, base: u64) -> u32 fails { Bad } {
+    if skipping(p) {
+        let f = p.cur.funcs
+        p.tmp.truncate(base)
+        step_over(mut p, f)?
+        return add(mut p, js.ast.Op.Arrow, 0, f, 0, 0, from)
+    }
+    if p.last_yield > from { fail fault(mut p, p.last_yield - 1, "Yield expression not allowed in formal parameter") }
+    if p.last_await > from { fail fault(mut p, p.last_await - 1, "Illegal await-expression in formal parameters of async function") }
+    if is_async && p.last_await_name > from { fail fault(mut p, p.last_await_name - 1, "Unexpected reserved word") }
+    deeper(mut p)?
+    let before = marks(p)
+    let start = arrow_start(p, from, first_ref, first_scope, first_func)
+    let saved = p.cx
+    let strict_bad = p.strict_bad
+    let dup_param = p.dup_param
+    p.strict_bad = NIL
+    p.dup_param = NIL
+    let last_await = p.last_await
+    let last_yield = p.last_yield
+    let last_await_name = p.last_await_name
+    let f = push_func(mut p, js.ast.FuncKind.Arrow, NIL, from)
+    if !p.replay {
+        p.spans[f.to_u64()].open = from
+        start.bindings = p.spans[f.to_u64()].first.bindings
+        p.spans[f.to_u64()].first = start
+    }
+    p.cx.func = f
+    let first_open = scope_count(p)
+    let scope = open_scope_from(mut p, js.ast.ScopeKind.Function, first_ref)
+    p.cx.var_open = p.open.len().to_u32() - 1
+    p.cx.body_ref = 0
+    // What the parameters contain was parsed as part of the code around the arrow.
+    if !p.replay {
+        for r in first_ref.to_u64()..p.refs.len() {
+            if p.refs[r].scope == saved.scope | UNCLAIMED { p.refs[r].scope = scope | UNCLAIMED }
+        }
+        for s in first_scope..first_open {
+            if p.scopes[s].parent == saved.scope { p.scopes[s].parent = scope }
+            if p.scopes[s].func == saved.func { p.scopes[s].func = f }
+        }
+        for g in first_func..f.to_u64() {
+            if p.funcs[g].parent == saved.func { p.funcs[g].parent = f }
+        }
+    }
+    let first_bind = p.bindings.len()
+    let simple = true
+    let arity: u32 = 0
+    for i in base..p.tmp.len() {
+        let e = p.tmp[i]
+        if p.nodes[e.to_u64()].op != js.ast.Op.Ident { simple = false }
+        to_pattern(mut p, e, B_PARAM)?
+        let op = p.nodes[e.to_u64()].op
+        if op != js.ast.Op.PatDefault && op != js.ast.Op.PatRest && arity.to_u64() == i - base { arity += 1 }
+    }
+    if p.dup_param != NIL { fail fault(mut p, p.dup_param, "Duplicate parameter name not allowed in this context") }
+    let params = list_from(mut p, base)
+    if !simple { initialized(mut p, first_bind, p.bindings.len()) }
+    p.cx.is_async = is_async
+    p.cx.is_generator = false
+    p.cx.static_block = false
+    p.cx.in_params = false
+    p.cx.can_return = true
+    next_token(mut p)?
+    let body = Body { list: 0, scope }
+    let expr = p.tok.kind != T_LBRACE
+    if expr {
+        p.cx.body_ref = ref_count(p)
+        p.cx.in_loop = false
+        p.cx.in_switch = false
+        p.cx.labels = p.labels.len().to_u32()
+        body.list = assign(mut p)?
+    } else {
+        body = function_body(mut p, scope, if scope_count(p) == first_open + 1 && first_open == first_scope { scope_count(p) } else { 0 }, first_ref, simple, true)?
+    }
+    finish_function(mut p, f, scope, body)
+    let to = if expr { p.tok.prev_to } else { p.tok.to }
+    let strict = p.cx.strict
+    p.funcs[f.to_u64()].is_async = is_async
+    p.funcs[f.to_u64()].expr_body = expr
+    p.funcs[f.to_u64()].strict = strict
+    p.funcs[f.to_u64()].simple_params = simple
+    p.funcs[f.to_u64()].arity = arity
+    p.funcs[f.to_u64()].params = params
+    p.funcs[f.to_u64()].to = to
+    p.cx = saved
+    p.strict_bad = strict_bad
+    p.dup_param = dup_param
+    p.depth -= 1
+    p.last_await = last_await
+    p.last_yield = last_yield
+    p.last_await_name = last_await_name
+    if !expr { next_token(mut p)? }
+    settle(mut p, f, before)
+    add(mut p, js.ast.Op.Arrow, 0, f, 0, 0, from)
+}
+
+/// `function` at hand, or after an `async` that began at `from`. As a declaration it's named and
+/// hoisted.
+priv fn function_expression(mut p: Parser, is_async: bool, from: u32) -> u32 fails { Bad } {
+    next_token(mut p)?
+    let is_generator = eat(mut p, T_MUL)?
+    let name = NIL
+    let name_pos = p.tok.from
+    if p.tok.kind != T_LPAREN {
+        if p.tok.kind != T_NAME { fail unexpected(mut p) }
+        name = p.tok.val
+        if name < N_SPECIAL_END {
+            // The name lives inside the function, so its kind decides.
+            let saved = p.cx
+            p.cx.is_async = is_async
+            p.cx.is_generator = is_generator
+            p.cx.static_block = false
+            check_name(mut p, name, name_pos, true)?
+            p.cx = saved
+        }
+        next_token(mut p)?
+    }
+    let f = function_rest(mut p, js.ast.FuncKind.Normal, name, name_pos, is_async, is_generator, true, from)?
+    add(mut p, js.ast.Op.Function, 0, f, 0, 0, from)
+}
+
+priv fn function_declaration(mut p: Parser, is_async: bool, from: u32, is_default: bool) -> u32 fails { Bad } {
+    next_token(mut p)?
+    let is_generator = eat(mut p, T_MUL)?
+    let name = N_DEFAULT_BINDING
+    let pos = p.tok.from
+    if p.tok.kind == T_NAME {
+        name = p.tok.val
+        if name < N_SPECIAL_END { check_name(mut p, name, pos, true)? }
+        next_token(mut p)?
+    } else if !is_default || p.tok.kind != T_LPAREN {
+        fail unexpected(mut p)
+    }
+    let r = add_ref(mut p, name)
+    p.refs[r.to_u64()].decl = true
+    p.refs[r.to_u64()].write = true
+    declare_function(mut p, name, r, pos, !is_async && !is_generator)?
+    let written = if name == N_DEFAULT_BINDING { N_DEFAULT } else { name }
+    let f = function_rest(mut p, js.ast.FuncKind.Normal, written, pos, is_async, is_generator, false, from)?
+    let node = add(mut p, js.ast.Op.FunctionDecl, 0, f, r, NIL, from)
+    p.hoisted.push(node)
+    if p.replay {
+        p.nodes[node.to_u64()].c = copy_ref(p, r)
+        return node
+    }
+    let top = p.open.len() - 1
+    if !p.cx.strict && !is_async && !is_generator && top.to_u32() != p.cx.var_open {
+        p.annex.push(Annex { node, name, scope: p.cx.scope, pos })
+    }
+    node
+}
+
+// -- Program and modules --------------------------------------------------------------------------
+
+/// `export { x as y }` waiting for the end of the module, where `x` is known.
+@derive(Copy)
+priv struct LocalExport { entry: u32, local: u32, pos: u32 }

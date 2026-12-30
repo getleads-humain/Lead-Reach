@@ -1,0 +1,48 @@
+/// SEC 1 section 2.3.4. The three supported NIST prime fields have p = 3
+/// mod 4. Expand the point and run the same on-curve check as for a 04
+/// encoding; in particular a non-residue must never become a valid point.
+namespace webcrypto
+
+priv fn expand_point(curve: str, point: [u8]) -> Vec<u8> fails { OperationError } {
+    let size = curve_size(curve)
+    if !is_ec(curve) || point.len() != size+1 || !(point[0] is 2 | 3) { fail OperationError {} }
+    let y: [u8;66] = [0;66]
+    let parity = point[0] & 1
+    if curve == "P-521" {
+        let c = NIST521
+        let f = c.p
+        let plain = p521_int_from_be(point[1..])
+        if !mont_less(plain,f.m,9) { fail OperationError {} }
+        let x = p521_mod_enter(f,plain)
+        let cube = p521_mod_mul(f,p521_mod_mul(f,x,x),x)
+        let a = p521_mod_add(f,p521_mod_sub(f,cube,p521_mod_triple(f,x)),c.b)
+        let r = a
+        for _i in 0u64..519 { r = p521_mod_mul(f,r,r) }
+        let wide: [u64;10] = [0;10]
+        let normal = p521_mod_leave_scratch(f,r,mut wide)
+        if normal[0].to_u8() & 1 != parity { normal = p521_int_sub(f.m,normal,9).limbs }
+        mont_store_be_slice(normal,mut y)
+    } else {
+        let c = ec_curve(if size == 32 { .P256 } else { .P384 })
+        let f = c.p
+        let plain = ec_int_from_be(point[1..])
+        if !mont_less(plain,f.m,f.limbs) { fail OperationError {} }
+        let x = ec_mod_enter(f,plain)
+        let cube = ec_mod_mul(f,ec_mod_mul(f,x,x),x)
+        let a = ec_mod_add(f,ec_mod_sub(f,cube,ec_mod_triple(f,x)),c.b)
+        let exponent = ec_int_add(f.m,[1,0,0,0,0,0],f.limbs).limbs
+        let r = f.one
+        for step in 0..(size*8-2) {
+            let bit = size*8-1-step
+            r = ec_mod_mul(f,r,r)
+            if (exponent[bit/64] >> (bit%64)) & 1 != 0 { r = ec_mod_mul(f,r,a) }
+        }
+        let normal = ec_mod_mul(f,r,[1,0,0,0,0,0])
+        if normal[0].to_u8() & 1 != parity { normal = ec_int_sub(f.m,normal,f.limbs).limbs }
+        mont_store_be_slice(normal,mut y[..size])
+    }
+    let out: Vec<u8> = [4]
+    out.push_bytes(point[1..])
+    out.push_bytes(y[..size])
+    out
+}

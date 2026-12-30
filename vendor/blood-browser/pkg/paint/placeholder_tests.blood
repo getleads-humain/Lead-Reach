@@ -1,0 +1,24 @@
+namespace paint
+
+test "transparent borderless inputs retain author padding and placeholder opacity" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let field = d.create_element("input")
+    d.append(root,field)
+    d.set_attr(field,base.atom.PLACEHOLDER,"Hello")
+    let engine = css.Engine.new(css.Media {})
+    engine.set_sheets([css.parse_sheet("input{display:block;width:100px;height:24px;padding:0 12px;border:0;background:none} input::placeholder{color:black;opacity:0.4}", "")])
+    let styles = engine.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d,styles,mut db,Map.new(),layout.Options { viewport:base.Size { w:140.0,h:30.0 } })
+    let bm = render(tree,d,styles,mut db,Images.new(),Options { clip:rect(0.0,0.0,140.0,30.0) })
+    let visible = false
+    for i in 0..(bm.px.len()/4) {
+        let v = bm.px[4*i]
+        if i%140 < 12 { assert v == 255 }
+        assert v >= 152
+        if v < 230 { visible = true }
+    }
+    assert visible
+}

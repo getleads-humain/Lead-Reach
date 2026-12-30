@@ -1,0 +1,31 @@
+namespace js
+
+test "read reserve admits a snapshot over either budget without growing on retries" {
+    let high = PAGE_LIMIT + 50000000
+    let ceiling = read_limit(high,PAGE_LIMIT,0)
+    assert ceiling == high + READ_RESERVE
+    assert read_limit(high+1000,PAGE_LIMIT,ceiling) == ceiling
+    assert read_limit(100,PAGE_LIMIT,ceiling) == PAGE_LIMIT
+    assert read_limit(std.u64.MAX,PAGE_LIMIT,0) == std.u64.MAX
+}
+
+test "a rejected page remains readable, but getters and repeated reads have a heap ceiling" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("var value=17", "initial")?
+    rt.collect()
+    rt.set_heap_limit(4096)
+    assert (try rt.poll()).is_err()
+    rt.begin_read()
+    rt.set_deadline(0)
+    assert rt.eval_script("value", "read")? == Value.int(17)
+    let ceiling = rt.read_heap
+    rt.charge(READ_RESERVE + 1)
+    assert (try rt.poll()).is_err() && rt.terminated
+    rt.end_read()
+    rt.begin_read()
+    rt.set_deadline(0)
+    assert rt.read_heap == ceiling && (try rt.poll()).is_err()
+    rt.end_read()
+    assert !rt.asked
+}

@@ -1,0 +1,10 @@
+namespace web
+
+test "hydration can update the inline style of an SVG path" {
+    verify_page("<svg><path/></svg>", """
+        let path=doc.querySelector('path');
+        let style=path.style;
+        path.style.opacity='0.5';
+        J(style===path.style, style.opacity, path.hasAttribute('style'))
+        """, "true,0.5,true")?
+}

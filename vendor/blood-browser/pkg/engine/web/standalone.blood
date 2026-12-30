@@ -1,0 +1,29 @@
+namespace web
+
+pub fn Host.offline() -> Host fails { std.sys.IoError } {
+    Host.new(net.Handle.offline()?, PageOptions { visuals: false })
+}
+
+pub fn Host.close(move h: Host) {
+    storage_flush(h)
+    let Host { io, tools, gl_pool, jit, .. } = move h
+    io.close()
+    if move jit is .Some(port) { port.close() }
+    if move gl_pool is .Some(pool) { pool.close() }
+    tools.close()
+}
+
+pub fn Host.attach_jit(mut h: Host, move port: Option<jsjit.Port>) {
+    let old = std.mem.replace(mut h.jit, move port)
+    if move old is .Some(prior) { prior.close() }
+}
+
+/// Code belongs to a document generation. The mailbox and cumulative
+/// diagnostics stay with the live assignment, not a frozen Host.
+priv fn renew_jit(mut h: Host) {
+    let old = std.mem.replace(mut h.jit, .None)
+    if move old is .Some(port) {
+        h.attach_jit(.Some(jsjit.Port.renew(move port)))
+        jsjit.stat_set_pages(mut h.jit_stats, 0)
+    }
+}

@@ -1,0 +1,19 @@
+namespace js
+
+test "arrow super initializes the derived receiver during finally and only once" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let x = rt.eval_script("class X extends Object { constructor(){let f=()=>super(); try {return} finally {f()}} } new X() instanceof X", "arrow.js")?
+    assert x == TRUE
+    let bad = try rt.eval_script("class Y extends Object {constructor(){let f=()=>super(); f(); f()}} new Y()", "second.js")
+    assert bad.is_err()
+}
+
+test "reentrant super checks the captured receiver after the parent runs" {
+    verify_script("""
+        let retry;
+        class A {constructor(){if(retry){let f=retry;retry=null;f()}}}
+        class B extends A {constructor(){retry=()=>super(); super()}}
+        try { new B() } catch(e) { e.name }
+        """, "ReferenceError")?
+}

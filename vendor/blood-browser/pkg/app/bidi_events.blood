@@ -1,0 +1,266 @@
+namespace app
+
+priv fn driver_event(mut f: Front, t: u64, method: str, v: std.json.Value) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let d = f.drivers.find_index({ x => x.contexts.contains(f.targets[t].ctx) }) ?? return
+    let target = f.targets[t].id.clone()
+    let now = std.sys.Clock.wall().ns / 1000000
+    if method.starts_with("Network.") || method.starts_with("Fetch.") { net_event(mut f, t, method, v, now); return }
+    let nav = f.targets[t].navigation.clone()
+    let url = f.targets[t].url.clone()
+    match method {
+        "Page.frameAttached" | "Page.frameDetached" => frame_event(mut f,d,t,method,v)
+        "Page.lifecycleEvent" => {
+            let frame = j_str(v,"frameId")
+            if frame == target {
+                if f.targets[t].navigation == "" { f.targets[t].navigation = j_str(v,"loaderId") }
+                return
+            }
+            let name: str = match j_str(v,"name") {
+                "load" => "load"
+                "DOMContentLoaded" => "domContentLoaded"
+                _ => return
+            }
+            let i = f.drivers[d].frames.find_index({ child => child.t == t && child.id == frame }) ?? return
+            // The initial document can load without ever navigating.
+            // Keep its CDP loader private until a navigation commits.
+            let loader = j_str(v,"loaderId")
+            let navigation = if loader != "" && loader == f.drivers[d].frames[i].committed_loader { q(loader) } else { "null" }
+            let data = "{\"context\":${q(frame)},\"navigation\":$navigation,\"timestamp\":$now,\"url\":${q(f.drivers[d].frames[i].url)}}"
+            bidi_emit(mut f,t,"browsingContext.$name",data)
+        }
+        "Driver.historyUpdated" => {
+            let frame = j_str(v,"context")
+            url = j_str(v,"url")
+            if frame == target { f.targets[t].url = url.clone() }
+            else { for child in mut f.drivers[d].frames { if child.id == frame { child.url = url.clone() } } }
+            bidi_emit(mut f,t,"browsingContext.historyUpdated","{\"context\":${q(frame)},\"timestamp\":$now,\"url\":${q(url)}}")
+        }
+        "Driver.chooser" => {
+            bidi_emit(mut f,t,"input.fileDialogOpened",v.encode())
+            // Unless the client wants to answer it, a chooser closes with nothing chosen.
+            let handler = driver_handler(f.drivers[d],f.targets[t].ctx,"file")
+            if handler == "" { handler = if f.drivers[d].prompts_set || user_context(f.drivers[d],f.targets[t].ctx) != "default" { f.drivers[d].behavior.clone() } else { "ignore" } }
+            if handler != "ignore" {
+                let s = control_session(mut f,t.to_u32())
+                to_page(mut f,t,FRAME_DRIVER,s,"{\"id\":0,\"op\":\"driver.closeChooser\",\"params\":${v.encode()}}")
+            }
+        }
+        "Driver.devicePrompt" => bidi_emit(mut f, t, "bluetooth.requestDevicePromptUpdated", v.encode())
+        "Driver.message" => bidi_emit(mut f, t, "script.message", v.encode())
+        "Page.frameStartedNavigating" | "Page.frameNavigated" | "Page.navigatedWithinDocument" | "Page.domContentEventFired" | "Page.loadEventFired" => {
+            let name: str = match method {
+                "Page.frameStartedNavigating" => {
+                    nav = j_str(v, "loaderId")
+                    let top = target == j_str(v,"frameId")
+                    f.targets[t].inner = ""
+                    target = j_str(v,"frameId")
+                    if f.drivers[d].navigating.find_index({ item => item.context == target }) is .Some(index) {
+                        let old = f.drivers[d].navigating.remove(index) ?? return
+                        let info = "{\"context\":\"$target\",\"navigation\":${q(old.loader)},\"timestamp\":$now,\"url\":${q(old.url)}}"
+                        bidi_emit(mut f,t,"browsingContext.navigationAborted",info)
+                    }
+                    if top { f.targets[t].navigation = nav.clone() }
+                    url = j_str(v, "url")
+                    f.drivers[d].navigating.push(DriverNavigation { context: target.clone(), loader: nav.clone(), url: url.clone() })
+                    "navigationStarted"
+                }
+                "Page.frameNavigated" => {
+                    let frame = j_at(v, "frame")
+                    nav = j_str(frame, "loaderId")
+                    url = j_str(frame, "url")
+                    url.push(j_str(frame, "urlFragment"))
+                    target = j_str(frame,"id")
+                    // The document a window begins with isn't one it went to.
+                    let begins = url == "about:blank" && !f.drivers[d].navigating.any({ n => n.context == target })
+                    f.drivers[d].navigating.retain { n => n.context != target }
+                    if begins && f.targets[t].id == target {
+                        f.targets[t].url = url
+                        f.targets[t].begins = 2
+                        let news: Vec<str> = []
+                        for w in mut f.drivers[d].worlds { if w.t == t && w.held { w.held = false; news.push(w.json.clone()) } }
+                        for info in news { bidi_emit(mut f, t, "script.realmCreated", info) }
+                        return
+                    }
+                    if f.targets[t].id == target {
+                        f.targets[t].url = url.clone()
+                        f.targets[t].navigation = nav.clone()
+                    } else {
+                        let refused = f.drivers[d].refused.contains(nav)
+                        for child in mut f.drivers[d].frames {
+                            if child.id == target && child.t == t {
+                                child.url = url.clone()
+                                child.committed_loader = if refused { "" } else { nav.clone() }
+                            }
+                        }
+                    }
+                    // The page that stands for a refused one isn't what was asked for.
+                    if f.drivers[d].refused.contains(nav) { return }
+                    "navigationCommitted"
+                }
+                "Page.navigatedWithinDocument" => {
+                    let frame = j_str(v,"frameId")
+                    let next = j_str(v,"url")
+                    if frame == target {
+                        if j_str(v,"navigationType") == "historyApi" && f.targets[t].url == next { return }
+                        f.targets[t].url = next.clone()
+                    } else {
+                        for i in 0..f.drivers[d].frames.len() {
+                            if f.drivers[d].frames[i].id != frame { continue }
+                            if j_str(v,"navigationType") == "historyApi" && f.drivers[d].frames[i].url == next { return }
+                            f.drivers[d].frames[i].url = next.clone()
+                        }
+                        target = frame.clone()
+                    }
+                    url = next
+                    if f.targets[t].inner != "" { nav = f.targets[t].inner.clone(); f.targets[t].inner = "" }
+                    "fragmentNavigated"
+                }
+                "Page.domContentEventFired" => "domContentLoaded"
+                _ => "load"
+            }
+            // Nor is that document's end told.
+            if name is "domContentLoaded" | "load" {
+                let left = f.targets[t].begins
+                f.targets[t].begins = if name == "load" || left == 0 { 0 } else { 1 }
+                if left == 2 || left == 1 && name == "load" { return }
+            } else { f.targets[t].begins = 0 }
+            let params = "{\"context\":\"$target\",\"navigation\":${if nav == "" { "null" } else { q(nav) }},\"timestamp\":$now,\"url\":${q(url)}}"
+            bidi_emit(mut f, t, "browsingContext.$name", params)
+        }
+        "Page.frameStoppedLoading" | "Driver.navigationFailed" => {
+            let id = j_str(v,"frameId")
+            let index = f.drivers[d].navigating.find_index({ n => n.context == id && (method == "Page.frameStoppedLoading" || n.loader == j_str(v,"loaderId")) }) ?? return
+            let pending = f.drivers[d].navigating.remove(index) ?? return
+            if method == "Driver.navigationFailed" {
+                if f.drivers[d].refused.len() >= 256 { let _ = try f.drivers[d].refused.remove(0) }
+                f.drivers[d].refused.push(pending.loader.clone())
+            }
+            let info = "{\"context\":${q(id)},\"navigation\":${q(pending.loader)},\"timestamp\":$now,\"url\":${q(pending.url)}}"
+            bidi_emit(mut f,t,"browsingContext.navigationFailed",info)
+        }
+        "Driver.workerCreated" => {
+            let item = j_at(v,"info")
+            let info = item.encode()
+            f.drivers[d].worlds.push(DriverWorld { id: j_str(item,"realm"), frame: j_str(v,"frame"), t, json: info.clone(), kind: j_str(item,"type") })
+            bidi_emit(mut f,t,"script.realmCreated",info)
+        }
+        "Runtime.executionContextCreated" => {
+            let ctx = j_at(v, "context")
+            let world = j_at(ctx, "id").as_u64() ?? return
+            let name = j_str(ctx, "name")
+            let extra = if name == "" { "" } else { ",\"sandbox\":${q(name)}" }
+            let frame = j_str(j_at(ctx,"auxData"),"frameId")
+            let origin = if j_str(ctx, "origin") == "://" { "null" } else { j_str(ctx,"origin") }
+            let info = "{\"realm\":\"$target.$world\",\"type\":\"window\",\"origin\":${q(origin)},\"context\":${q(frame)}$extra}"
+            // The blank page of a window that is on its way elsewhere is nobody's: clients would lose what they start in it.
+            let held = frame == target && f.targets[t].url == ""
+            f.drivers[d].worlds.push(DriverWorld { id: "$target.$world", t, frame, json: info.clone(), held })
+            if held { return }
+            bidi_emit(mut f, t, "script.realmCreated", info)
+        }
+        "Runtime.executionContextDestroyed" => {
+            let world = j_at(v, "executionContextId").as_u64() ?? return
+            let quiet = f.drivers[d].worlds.any({ w => w.id == "$target.$world" && w.held })
+            f.drivers[d].worlds.retain { w => w.id != "$target.$world" }
+            if quiet { return }
+            bidi_emit(mut f, t, "script.realmDestroyed", "{\"realm\":\"$target.$world\"}")
+        }
+        "Driver.innerNavigation" => f.targets[t].inner = j_str(v,"id")
+        "Driver.logArgs" => f.targets[t].log_args = v.clone()
+        "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
+            let details = if method == "Runtime.exceptionThrown" { j_at(v,"exceptionDetails") } else { v.clone() }
+            let world = j_at(details, "executionContextId").as_u64() ?? 0
+            let source = if f.drivers[d].worlds.find_index({ w => w.id == "$target.$world" }) is .Some(k) {
+                if f.drivers[d].worlds[k].kind == "window" { ",\"context\":${q(f.drivers[d].worlds[k].frame)}" } else { "" }
+            } else { ",\"context\":\"$target\"" }
+            let stack = bidi_stack(j_at(details,"stackTrace"))
+            let m = j_str(v, "type")
+            let level: str = match m { "error" | "assert" | "" => "error", "warning" => "warn", "debug" | "trace" => "debug", _ => "info" }
+            let text: Vec<str> = []
+            let args = j_at(v, "args")
+            // What the page said of the same call just before, by value.
+            let full = std.mem.replace(mut f.targets[t].log_args,std.json.Value.Null)
+            if full.len() != args.len() { full = .Null }
+            let values: Vec<str> = []
+            let ctx = if f.drivers[d].worlds.find_index({ w => w.id == "$target.$world" }) is .Some(k) {
+                f.drivers[d].worlds[k].frame.clone()
+            } else { target.clone() }
+            m = match m { "warning" => "warn", "startGroup" => "group", "startGroupCollapsed" => "groupCollapsed", "endGroup" => "groupEnd", _ => m.clone() }
+            for i in 0..args.len() {
+                if args.at_view(i) is .Some(x) {
+                    let deep = j_item(full,i)
+                    values.push(if deep.is_null() { log_remote(x,"$target.$world",ctx) } else { deep.encode() })
+                    if j_str(deep,"type") is "array" | "object" | "map" | "set" && j_has(deep,"value") {
+                        let class: str = match j_str(deep,"type") { "array" => "Array", "map" => "Map", "set" => "Set", _ => "Object" }
+                        text.push("$class(${j_at(deep,"value").len()})")
+                        continue
+                    }
+                    if j_str(x,"subtype") == "null" { text.push("null"); continue }
+                    if j_str(x,"type") == "undefined" { text.push("undefined"); continue }
+                    let value = j_at(x, "value")
+                    text.push(if value.is_null() { said_text(x) } else { value.as_str() ?? value.encode() })
+                }
+            }
+            let extra = if method == "Runtime.exceptionThrown" {
+                // The message; where it came from is in the stack trace.
+                let said = j_at(j_at(v, "exceptionDetails"), "exception")
+                let line = if j_has(said,"description") { j_str(said,"description") } else { j_at(said,"value").as_str() ?? j_at(said,"value").encode() }
+                text.push(base.own(line[..line.find("\n    at ") ?? line.len()]))
+                "\"type\":\"javascript\""
+            } else { "\"type\":\"console\",\"method\":${q(m)},\"args\":[${std.text.join(values,",")}]" }
+            bidi_emit(mut f, t, "log.entryAdded", "{$extra,\"stackTrace\":$stack,\"text\":${q(std.text.join(text, " "))},\"level\":\"$level\",\"source\":{\"realm\":\"$target.$world\"$source},\"timestamp\":$now}")
+        }
+        "Page.javascriptDialogOpening" => dialog_open(mut f, t, v)
+        "Page.javascriptDialogClosed" => {
+            let kind = if f.targets[t].prompt is .Some(dialog) { dialog.kind.clone() } else { "beforeunload" }
+            let from = if f.targets[t].prompt is .Some(dialog) { dialog.frame.clone() } else { target.clone() }
+            f.targets[t].prompt = .None
+            let accept = j_bool(v,"result",false)
+            let input = if accept && kind == "prompt" && j_str(v,"userInput") != "" { ",\"userText\":${q(j_str(v,"userInput"))}" } else { "" }
+            bidi_emit(mut f,t,"browsingContext.userPromptClosed","{\"context\":\"$from\",\"type\":${q(kind)},\"accepted\":$accept$input}")
+        }
+        _ => {}
+    }
+}
+
+priv fn bidi_stack(v: std.json.Value) -> str {
+    let list = j_at(v,"callFrames")
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(frame) {
+            let line = j_at(frame,"lineNumber").as_u64() ?? 0
+            let col = j_at(frame,"columnNumber").as_u64() ?? 0
+            out.push("{\"functionName\":${q(j_str(frame,"functionName"))},\"url\":${q(j_str(frame,"url"))},\"lineNumber\":$line,\"columnNumber\":$col}")
+        }
+    }
+    "{\"callFrames\":[${std.text.join(out,",")}]}"
+}
+
+/// Reference the page's already-rooted console argument. Do not execute
+/// getters or evaluate description strings while formatting log events.
+priv fn log_remote(x: std.json.Value, realm: str, ctx: str) -> str {
+    let kind = j_str(x,"type")
+    let sub = j_str(x,"subtype")
+    if sub == "null" { return "{\"type\":\"null\"}" }
+    if kind == "undefined" { return "{\"type\":\"undefined\"}" }
+    if j_has(x,"unserializableValue") {
+        let value = j_str(x,"unserializableValue")
+        if kind == "bigint" && value.ends_with("n") { value = base.own(value[..value.len()-1]) }
+        return "{\"type\":${q(kind)},\"value\":${q(value)}}"
+    }
+    if j_has(x,"value") { return "{\"type\":${q(kind)},\"value\":${j_at(x,"value").encode()}}" }
+    let seq = object_number(j_str(x,"objectId"))
+    let handle = if seq == 0 { "" } else { ",\"handle\":\"$realm.$seq\"" }
+    if j_str(x,"className") == "Window" {
+        return "{\"type\":\"window\"$handle,\"value\":{\"context\":${q(ctx)}}}"
+    }
+    if sub != "" { kind = sub }
+    "{\"type\":${q(kind)}$handle}"
+}
+
+/// What an object says of itself; for an error that is the message, and where it came from is in the stack trace.
+priv fn said_text(x: std.json.Value) -> str {
+    let line = j_str(x,"description")
+    if j_str(x,"subtype") != "error" { return line }
+    base.own(line[..line.find("\n    at ") ?? line.len()])
+}

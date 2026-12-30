@@ -1,0 +1,19 @@
+namespace layout
+
+test "grid stretches controls but honors explicit widths and non-stretch alignment" {
+    let p = page()
+    let root = add(mut p,0,grid_box(grid_spec([.Size(px(280.0))])))
+    let button = element(mut p,root,"button",style(.InlineBlock))
+    let _ = words(mut p,button,"Apply")
+    let field = element(mut p,root,"input",style(.InlineBlock))
+    let short = element(mut p,root,"select",sized(94.0,28.0))
+    let s = style(.InlineBlock)
+    s.justify_self = .Start
+    let small = element(mut p,root,"button",move s)
+    let _ = words(mut p,small,"Apply")
+    let t = solve(p)
+    assert rect(t,button).w == 280.0
+    assert rect(t,field).w == 280.0 && rect(t,field).h == 40.0
+    assert rect(t,short).w == 94.0 && rect(t,short).h == 28.0
+    assert rect(t,small).w < 100.0
+}

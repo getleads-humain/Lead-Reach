@@ -1,0 +1,147 @@
+/// CSS nine-piece border images. Source cuts are in image coordinates,
+/// independently of the destination cuts in border-image-area coordinates.
+namespace paint
+
+@derive(Copy)
+priv struct Cut { len:css.Len = .Px(0.0), factor:f32 = 0.0, auto:bool = false }
+
+priv struct Cuts {
+    items:[Cut;4] = [Cut {};4]
+    fill:bool = false
+    count:u32 = 0
+}
+
+priv fn read_cuts(mut dst:Cuts,v:css.Val,depth:u32) {
+    if depth > 3 { return }
+    if v is .Seq(xs) { for x in xs { read_cuts(mut dst,x,depth+1) }; return }
+    if v is .Kw(css.kw.FILL) { dst.fill = true; return }
+    if dst.count >= 4 { return }
+    dst.items[dst.count] = match v {
+        .Kw(css.kw.AUTO) => Cut { auto:true }
+        .Num(n) => Cut { factor:n.to_f32() }
+        .Dim { .. } | .Calc(_) => Cut { len:val_len(v) }
+        _ => return
+    }
+    dst.count += 1
+}
+
+priv fn cuts(st:css.Styles,id:u32,key:u16,fallback:Cut) -> Cuts {
+    let dst = Cuts { items:[fallback;4] }
+    if resolved(st,id,key) is .Some(v) { read_cuts(mut dst,v,0) }
+    if dst.count < 2 { dst.items[1] = dst.items[0] }
+    if dst.count < 3 { dst.items[2] = dst.items[0] }
+    if dst.count < 4 { dst.items[3] = dst.items[1] }
+    dst
+}
+
+priv fn cut_size(st:css.Styles,c:Cut,span:f32,unit:f32,auto:f32) -> f32 {
+    if c.auto { return auto }
+    clamp3(st.resolve(c.len,span)+unit*c.factor,0.0,FAR)
+}
+
+@derive(Copy)
+priv struct Strip { start:f32 = 0.0, size:f32, step:f32 = 0.0, count:u32 = 1 }
+
+priv fn strip(length:f32,pitch:f32,mode:u16) -> Strip {
+    if !(pitch > 0.0) || !(length > 0.0) || length/pitch > 4096.0 { return Strip { size:length } }
+    let n = length/pitch
+    match mode {
+        css.kw.ROUND => {
+            let count = max2(1.0,n.round())
+            Strip { size:length/count,step:length/count,count:count.to_u32() }
+        }
+        css.kw.REPEAT => {
+            let pairs = max2(0.0,((n-1.0)/2.0).ceil())
+            Strip { start:(length-pitch)*0.5-pairs*pitch,size:pitch,step:pitch,count:1+2*pairs.to_u32() }
+        }
+        css.kw.SPACE => {
+            let count = n.floor()
+            let gap = (length-count*pitch)/(count+1.0)
+            Strip { start:gap,size:pitch,step:pitch+gap,count:count.to_u32() }
+        }
+        _ => Strip { size:length }
+    }
+}
+
+priv fn border_piece(mut p:Painter,mut db:fonts.FontDb,v:View,img:css.Image,pic:u32,whole:base.Size,part:base.Rect,dst:base.Rect,x:Strip,y:Strip) {
+    if dst.is_empty() || part.is_empty() || !sees(p,dst) || x.count*y.count > 4096 { return }
+    save(mut p)
+    clip_rect(mut p,dst)
+    for j in 0..y.count {
+        for i in 0..x.count {
+            let r = rect(dst.x+x.start+i.to_f32()*x.step,dst.y+y.start+j.to_f32()*y.step,x.size,y.size)
+            if !sees(p,r) { continue }
+            if pic != NONE { paint_picture(mut p,mut db,v.images,pic,r,part,.Smooth,1.0) }
+            else {
+                // A gradient has no intrinsic dimensions. Its coordinate
+                // system covers the unsliced image, not just this patch:
+                // an angle must be worked out before the slice is stretched.
+                let kx = r.w/(part.w*whole.w)
+                let ky = r.h/(part.h*whole.h)
+                save(mut p)
+                clip_rect(mut p,r)
+                concat(mut p,translate(r.x-kx*part.x*whole.w,r.y-ky*part.y*whole.h).mul(scaling(kx,ky)))
+                paint_tile(mut p,mut db,v,img,NONE,rect(0.0,0.0,whole.w,whole.h))
+                restore(mut p)
+            }
+        }
+    }
+    restore(mut p)
+}
+
+priv fn border_image(mut p:Painter,mut db:fonts.FontDb,v:View,b:u32,box:BgBox) -> bool {
+    let id = v.tree.boxes[b].style
+    let .Some(raw) = resolved(v.css,id,css.prop.BORDER_IMAGE_SOURCE) else { return false }
+    let img = val_image(raw,text_style(v,b).color)
+    if img is .None { return false }
+    let pic = NONE
+    let outset = cuts(v.css,id,css.prop.BORDER_IMAGE_OUTSET,Cut {})
+    let out:[f32;4] = [0.0;4]
+    for i in 0u64..4 { out[i] = cut_size(v.css,outset.items[i],0.0,edge(box.border,i),0.0) }
+    let area = ltrb(box.r.x-out[3],box.r.y-out[0],box.r.right()+out[1],box.r.bottom()+out[2])
+    if area.is_empty() { return false }
+    let sw = area.w
+    let sh = area.h
+    if img is .Url(url) {
+        pic = v.images.find(url) ?? NONE
+        if pic >= v.images.items.len() || v.images.items[pic] is .Broken { return false }
+        let nat = v.images.items[pic].natural()
+        if nat.w > 0.0 { sw = nat.w }
+        if nat.h > 0.0 { sh = nat.h }
+    }
+    let slice = cuts(v.css,id,css.prop.BORDER_IMAGE_SLICE,Cut { len:.Pct(100.0) })
+    let width = cuts(v.css,id,css.prop.BORDER_IMAGE_WIDTH,Cut { factor:1.0 })
+    let src:[f32;4] = [0.0;4]
+    let dst:[f32;4] = [0.0;4]
+    for i in 0u64..4 {
+        let span = if i%2 == 0 { sh } else { sw }
+        src[i] = min2(span,cut_size(v.css,slice.items[i],span,1.0,0.0))
+        dst[i] = cut_size(v.css,width.items[i],if i%2 == 0 { area.h } else { area.w },edge(box.border,i),src[i])
+    }
+    let k = min2(area.w/max2(area.w,dst[3]+dst[1]),area.h/max2(area.h,dst[0]+dst[2]))
+    let dx = [area.x,area.x+dst[3]*k,area.right()-dst[1]*k,area.right()]
+    let dy = [area.y,area.y+dst[0]*k,area.bottom()-dst[2]*k,area.bottom()]
+    let sx = [0.0f32,src[3],sw-src[1],sw]
+    let sy = [0.0f32,src[0],sh-src[2],sh]
+    let rx = css.kw.STRETCH
+    let ry = rx
+    if resolved(v.css,id,css.prop.BORDER_IMAGE_REPEAT) is .Some(mode) {
+        if mode is .Kw(key) { rx = key; ry = key }
+        if mode is .Seq(xs) && !xs.is_empty() && xs[0] is .Kw(key) {
+            rx = key
+            ry = if xs.len() >= 2 && xs[1] is .Kw(other) { other } else { key }
+        }
+    }
+    for j in 0u32..3 {
+        for i in 0u32..3 {
+            if i == 1 && j == 1 && !slice.fill { continue }
+            let s = ltrb(sx[i],sy[j],sx[i+1],sy[j+1])
+            let d = snap(ltrb(dx[i],dy[j],dx[i+1],dy[j+1]),v.scale)
+            if s.is_empty() || d.is_empty() { continue }
+            let x = if i == 1 { strip(d.w,s.w*d.h/s.h,rx) } else { Strip { size:d.w } }
+            let y = if j == 1 { strip(d.h,s.h*d.w/s.w,ry) } else { Strip { size:d.h } }
+            border_piece(mut p,mut db,v,img,pic,base.Size { w:sw,h:sh },rect(s.x/sw,s.y/sh,s.w/sw,s.h/sh),d,x,y)
+        }
+    }
+    true
+}

@@ -1,0 +1,248 @@
+namespace web
+
+pub struct TransformStream {
+    pub readable: js.Value = js.UNDEFINED
+    pub writable: js.Value = js.UNDEFINED
+}
+pub fn TransformStream.trace(t: TransformStream, mut m: Trace) { m.value(t.readable); m.value(t.writable) }
+pub struct TransformStreamDefaultController { pub stream: js.Value = js.UNDEFINED }
+pub fn TransformStreamDefaultController.trace(c: TransformStreamDefaultController, mut m: Trace) { m.value(c.stream) }
+pub fn TransformStream_readable(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.transform_stream.at[this.ix].readable }
+pub fn TransformStream_writable(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.transform_stream.at[this.ix].writable }
+
+priv fn transform_pair(mut rt: js.Runtime, move sink: WritableStream, start: js.Value, ws: QueuingStrategy, rs: QueuingStrategy) -> TransformStream fails { js.Throw } {
+    let high = rs.high_water_mark ?? 0.0
+    if high.is_nan() || high < 0.0 { fail rt.range_error("Invalid highWaterMark") }
+    let h = add_readable_stream(mut rt,ReadableStream { high,measure:rs.size })
+    let readable = wrap_readable_stream(mut rt,h)
+    sink.output = readable
+    let writable = write_new(mut rt,move sink,start,ws)?
+    rt.host.slots.readable_stream.at[h.ix].upstream = writable
+    TransformStream { readable,writable }
+}
+pub fn TransformStream_new(mut rt: js.Runtime, transformer: js.Value, ws: QueuingStrategy, rs: QueuingStrategy) -> Handle fails { js.Throw } {
+    if !transformer.is_undefined() && (!rt.get_str(transformer,"writableType")?.is_undefined() || !rt.get_str(transformer,"readableType")?.is_undefined()) {
+        fail rt.range_error("Invalid transform type")
+    }
+    let abort = stream_method(mut rt,transformer,"cancel")?
+    let close = stream_method(mut rt,transformer,"flush")?
+    let start = stream_method(mut rt,transformer,"start")?
+    let write = stream_method(mut rt,transformer,"transform")?
+    let pair = transform_pair(mut rt,WritableStream { sink:transformer,abort,close,write },start,ws,rs)?
+    add_transform_stream(mut rt,move pair)
+}
+priv fn transform_writer(rt: js.Runtime, c: Handle) -> Handle {
+    value_handle(rt,rt.host.slots.transform_stream_default_controller.at[c.ix].stream)
+}
+priv fn transform_reader(rt: js.Runtime, c: Handle) -> Handle {
+    value_handle(rt,rt.host.slots.writable_stream.at[transform_writer(rt,c).ix].output)
+}
+pub fn TransformStreamDefaultController_desired_size(rt: js.Runtime, this: Handle) -> Option<f64> {
+    read_desired(rt.host.slots.readable_stream.at[transform_reader(rt,this).ix])
+}
+pub fn TransformStreamDefaultController_enqueue(mut rt: js.Runtime, this: Handle, v: js.Value) fails { js.Throw } {
+    let h = transform_reader(rt,this)
+    if rt.host.slots.readable_stream.at[h.ix].ended { fail rt.type_error("Transform output is closed") }
+    read_enqueue(mut rt,h,v) catch { js.Throw { v:err } => {
+        let original = rt.host.slots.readable_stream.at[h.ix].failure
+        if original.is_empty() { fail js.Throw { v:err } }
+        let w = transform_writer(rt,this)
+        write_fail(mut rt,w,original)
+        fail js.Throw { v:original }
+    } }
+}
+pub fn TransformStreamDefaultController_error(mut rt: js.Runtime, this: Handle, v: js.Value) {
+    let h = transform_writer(rt,this)
+    let r = transform_reader(rt,this)
+    read_fail(mut rt,r,v)
+    write_fail(mut rt,h,v)
+}
+pub fn TransformStreamDefaultController_terminate(mut rt: js.Runtime, this: Handle) {
+    let h = transform_reader(rt,this)
+    let _ = try read_close(mut rt,h)
+    let e = rt.type_error("TransformStream terminated")
+    let w = transform_writer(rt,this)
+    rt.host.slots.writable_stream.at[w.ix].terminated = true
+    write_fail(mut rt,w,e.v)
+}
+
+priv fn codec_pair(mut rt: js.Runtime, codec: u32, move decoder: TextDecoder) -> TransformStream fails { js.Throw } {
+    transform_pair(mut rt,WritableStream { codec,decoder:move decoder },js.UNDEFINED,QueuingStrategy {},QueuingStrategy {})?
+}
+
+pub fn TextEncoderStream_new(mut rt: js.Runtime) -> Handle fails { js.Throw } {
+    let pair = codec_pair(mut rt,1,TextDecoder {})?
+    add_text_encoder_stream(mut rt,TextEncoderStream { pair:move pair })
+}
+pub fn TextEncoderStream_encoding() -> str { "utf-8" }
+pub fn TextDecoderStream_new(mut rt: js.Runtime, label: str, opts: TextDecoderOptions) -> Handle fails { js.Throw } {
+    let d = decoder_init(mut rt,label,opts)?
+    let pair = codec_pair(mut rt,2,move d)?
+    add_text_decoder_stream(mut rt,TextDecoderStream { pair:move pair })
+}
+priv fn text_config(rt: js.Runtime, h: Handle) -> view TextDecoder from { rt } {
+    let v = rt.host.slots.text_decoder_stream.at[h.ix].pair.writable
+    rt.host.slots.writable_stream.at[value_handle(rt,v).ix].decoder
+}
+pub fn TextDecoderStream_encoding(rt: js.Runtime, this: Handle) -> str { text_config(rt,this).label.clone() }
+pub fn TextDecoderStream_ignore_bom(rt: js.Runtime, this: Handle) -> bool { text_config(rt,this).ignore_bom }
+pub fn TextDecoderStream_fatal(rt: js.Runtime, this: Handle) -> bool { text_config(rt,this).fatal }
+
+priv fn compression_id(fmt: CompressionFormat) -> u32 {
+    match fmt { .Gzip => 3, .Deflate => 4, .DeflateRaw => 5, .Brotli => 6 }
+}
+pub fn CompressionStream_new(mut rt: js.Runtime, fmt: CompressionFormat) -> Handle fails { js.Throw } {
+    let pair = codec_pair(mut rt,compression_id(fmt),TextDecoder {})?
+    add_compression_stream(mut rt,CompressionStream { pair:move pair })
+}
+pub fn DecompressionStream_new(mut rt: js.Runtime, fmt: CompressionFormat) -> Handle fails { js.Throw } {
+    let pair = codec_pair(mut rt,compression_id(fmt)+4,TextDecoder {})?
+    add_decompression_stream(mut rt,DecompressionStream { pair:move pair })
+}
+
+/// Brotli stored meta-blocks, 16-bit lengths, window bits 16. The initial
+/// window bit shifts only the first header; payloads are byte aligned.
+priv fn brotli_store(data: [u8]) -> Vec<u8> {
+    if data.is_empty() { return [6] }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < data.len() {
+        let n = std.num.min(data.len()-pos,65536)
+        let header = ((n-1) << 3) | 0x80000
+        if pos == 0 { header <<= 1 }
+        out.push_u24_le(header.to_u32())
+        out.push_bytes(data[pos..pos+n])
+        pos += n
+    }
+    out.push_byte(3)
+    out.into_vec()
+}
+priv fn codec_finish(codec: u32, b: [u8], limit: u64) -> Option<Vec<u8>> {
+    let opts = std.compress.deflate.Options { max_out:limit }
+    match codec {
+        3 => .Some(std.compress.gzip.compress(b))
+        4 => .Some(std.compress.deflate.deflate_zlib(b))
+        5 => .Some(std.compress.deflate.deflate(b))
+        6 => .Some(brotli_store(b))
+        7 => (try std.compress.gzip.decompress(b,limit)).ok()
+        8 => (try std.compress.deflate.inflate_zlib(b,opts)).ok()
+        9 => (try std.compress.deflate.inflate(b,opts)).ok()
+        _ => (try brotli.decompress(b,limit)).ok()
+    }
+}
+
+/// A high surrogate at the end of one write belongs to the next write.
+priv fn encoder_chunk(mut rt: js.Runtime, h: Handle, action: WriteAction) -> Vec<u8> fails { js.Throw } {
+    let v = if action.closing { js.EMPTY_STRING } else { rt.to_string(action.chunk)? }
+    let c = rt.chars(v)
+    let previous = rt.host.slots.writable_stream.at[h.ix].high_surrogate
+    let units: Vec<u16> = []
+    if previous != 0 { units.push(previous.to_u16()) }
+    for i in 0u32..c.len { units.push(rt.unit(c,i).to_u16()) }
+    let next: u32 = 0
+    if !action.closing && !units.is_empty() {
+        let last = units[units.len()-1]
+        if last >= 0xd800 && last <= 0xdbff {
+            next = last.to_u32()
+            units.truncate(units.len()-1)
+        }
+    }
+    rt.host.slots.writable_stream.at[h.ix].high_surrogate = next
+    let text = rt.str_utf16(units)
+    std.bytes.of_str(rt.to_utf8(text))
+}
+priv fn codec_write(mut rt: js.Runtime, h: Handle, a: WriteAction, codec: u32) -> js.Value fails { js.Throw } {
+    let output = value_handle(rt,rt.host.slots.writable_stream.at[h.ix].output)
+    if codec == 2 {
+        let b = if a.closing { Vec.new<u8>() } else { decoder_input(mut rt,a.chunk)? }
+        let .Some(s) = decoder_chunk(mut rt.host.slots.writable_stream.at[h.ix].decoder,b,!a.closing) else { fail rt.type_error("Invalid encoded data") }
+        if !s.is_empty() {
+            let text = rt.str(s)
+            read_enqueue(mut rt,output,text)?
+        }
+        return js.UNDEFINED
+    }
+    let bytes = if codec == 1 { encoder_chunk(mut rt,h,a)? }
+        else if !a.closing {
+            let b = source_bytes(mut rt,a.chunk)?
+            if b.len() + rt.host.slots.writable_stream.at[h.ix].input.len() > rt.heap_limit { fail rt.range_error("Too much data") }
+            rt.host.slots.writable_stream.at[h.ix].input.append_move(move b)
+            return js.UNDEFINED
+        } else {
+            let input = std.mem.replace(mut rt.host.slots.writable_stream.at[h.ix].input,[])
+            let .Some(out) = codec_finish(codec,input,std.num.min(rt.heap_limit,67108864)) else { fail rt.type_error("Invalid compressed data") }
+            out
+        }
+    if !bytes.is_empty() {
+        let chunk = rt.bytes_object(move bytes,true)?
+        read_enqueue(mut rt,output,chunk)?
+    }
+    js.UNDEFINED
+}
+
+pub struct TextEncoderStream { pub pair: TransformStream = TransformStream {} }
+pub fn TextEncoderStream.trace(s: TextEncoderStream, mut m: Trace) { s.pair.trace(mut m) }
+pub fn TextEncoderStream_readable(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.text_encoder_stream.at[this.ix].pair.readable }
+pub fn TextEncoderStream_writable(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.text_encoder_stream.at[this.ix].pair.writable }
+
+pub struct TextDecoderStream { pub pair: TransformStream = TransformStream {} }
+pub fn TextDecoderStream.trace(s: TextDecoderStream, mut m: Trace) { s.pair.trace(mut m) }
+pub fn TextDecoderStream_readable(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.text_decoder_stream.at[this.ix].pair.readable }
+pub fn TextDecoderStream_writable(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.text_decoder_stream.at[this.ix].pair.writable }
+
+pub struct CompressionStream { pub pair: TransformStream = TransformStream {} }
+pub fn CompressionStream.trace(s: CompressionStream, mut m: Trace) { s.pair.trace(mut m) }
+pub fn CompressionStream_readable(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.compression_stream.at[this.ix].pair.readable }
+pub fn CompressionStream_writable(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.compression_stream.at[this.ix].pair.writable }
+
+pub struct DecompressionStream { pub pair: TransformStream = TransformStream {} }
+pub fn DecompressionStream.trace(s: DecompressionStream, mut m: Trace) { s.pair.trace(mut m) }
+pub fn DecompressionStream_readable(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.decompression_stream.at[this.ix].pair.readable }
+pub fn DecompressionStream_writable(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.decompression_stream.at[this.ix].pair.writable }
+
+/// Readable cancellation, writable abort and flush share a single finish
+/// algorithm. Install the promise *before* calling user code, which can
+/// recursively close or cancel the opposite side.
+priv fn transform_finish(mut rt: js.Runtime, w: Handle, mode: u32, reason: js.Value) -> js.Value {
+    let i = w.ix
+    let previous = rt.host.slots.writable_stream.at[i].finish
+    if previous.is_object() { return previous }
+    let p = rt.new_promise()
+    rt.host.slots.writable_stream.at[i].finish = p
+    let sink = rt.host.slots.writable_stream.at[i].sink
+    let cb = if mode == 3 { rt.host.slots.writable_stream.at[i].close } else { rt.host.slots.writable_stream.at[i].abort }
+    let arg = if mode == 3 { rt.host.slots.writable_stream.at[i].controller } else { reason }
+    let obj = wrap_writable_stream(mut rt,w)
+    let state = [obj,js.Value.raw(mode.to_u64()),reason,rt.host.slots.writable_stream.at[i].aborting]
+    let value = try {
+        let result = stream_invoke(mut rt,cb,sink,[arg])?
+        rt.promise_of(result)?
+    } catch { js.Throw { v } => fetch_err(mut rt,v) }
+    let ok = stream_native(mut rt,90,state)
+    let no = stream_native(mut rt,91,state)
+    let _ = rt.then(value,ok,no)
+    p
+}
+
+priv fn finish_settle(mut rt: js.Runtime, w: Handle, cb: js.Value, value: js.Value, failed: bool) {
+    let mode = rt.hidden(cb,3).ix()
+    let reason = rt.hidden(cb,4)
+    let already_aborting = rt.hidden(cb,5).is_object()
+    let p = rt.host.slots.writable_stream.at[w.ix].finish
+    let r = value_handle(rt,rt.host.slots.writable_stream.at[w.ix].output)
+    // A default no-op cancel cannot reject. An error/terminate between
+    // cancel and its reaction affects the writer, not that cancellation.
+    let has_cancel = !rt.host.slots.writable_stream.at[w.ix].abort.is_undefined()
+    let error = if failed { value } else if mode == 1 && !already_aborting && has_cancel { rt.host.slots.writable_stream.at[w.ix].failure }
+        else { rt.host.slots.readable_stream.at[r.ix].failure }
+    if !error.is_empty() {
+        read_fail(mut rt,r,error)
+        write_fail(mut rt,w,error)
+        rt.reject(p,error)
+    } else {
+        if mode == 1 { write_fail(mut rt,w,reason) }
+        if mode == 2 { read_fail(mut rt,r,reason) }
+        if mode == 3 && !rt.host.slots.readable_stream.at[r.ix].ended { let _ = try read_close(mut rt,r) }
+        rt.resolve(p,js.UNDEFINED)
+    }
+}

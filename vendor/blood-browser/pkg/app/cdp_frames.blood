@@ -1,0 +1,470 @@
+/// Frames, and the worlds in them that clients can run code in.
+namespace app
+
+/// A frame, which outlives the documents shown in it.
+priv struct FrameRec {
+    refs: Map<u32, js.Root> = empty_refs()
+    id: str
+    /// Index of its document in `web.Host`.
+    doc: u32
+    parent: u32 = NONE_IX
+    loader: str
+    /// The loader announced by frameNavigated, not the initial empty document.
+    reported_loader: str = ""
+    url: str = "about:blank"
+    name: str = ""
+    live: bool = true
+    /// How far clients know its document has got.
+    seen: Steps = Steps {}
+    loading: bool = false
+    pending_request: u64 = 0
+    pending_start: u64 = 0
+    pending_loader: str = ""
+    /// `document.open` calls clients know of.
+    opens: u32 = 0
+    moves: u32 = 0
+    /// The element it sits in, in the parent's document.
+    owner: base.NodeId = base.NO_NODE
+    /// The engine's serial number of a worker, whose hidden document this is; 0 for a frame.
+    worker: u64 = 0
+    /// Of another site than the frame around it, with `--site-per-process`: a target of its own for clients.
+    remote: bool = false
+    /// What a policy kept this frame from showing.
+    refused: str = ""
+    /// The record of the document that made this worker.
+    by: u32 = 0
+    /// The registration of a service worker.
+    service: u32 = NONE_IX
+    /// Where it goes next, and when.
+    go: Option<(u64, str, web.NavigationSource)> = .None
+}
+
+/// A service worker that ended with the page it ran beside, while its registration goes on. For clients it's still
+/// there: the target, its sessions and its context stay, and a command brings it back.
+priv struct AsleepWorker { id: str, url: str, reg: u32, ctx: u32, sess: Vec<PageSess> }
+
+/// A context names a world within one frame. Only the DOM is shared between worlds.
+priv struct World { addon:str = "", id: u32, frame: u32, name: str, main: bool, live: bool = true }
+
+/// What the engine calls a world: "" for the page's own.
+priv fn world_key(w: World) -> str { if w.addon != "" { w.addon.clone() } else if w.main { "" } else if w.name == "" { "#${w.id}" } else { w.name.clone() } }
+
+pub fn Cdp.frame_of(c: Cdp, id: str) -> Option<u32> {
+    if id == "" { return .Some(0) }
+    for i in 0..c.frames.len() { if c.frames[i].live && c.frames[i].id == id { return .Some(i.to_u32()) } }
+    .None
+}
+
+pub fn Cdp.frame_of_doc(c: Cdp, doc: u32) -> u32 {
+    for i in 0..c.frames.len() { if c.frames[i].live && c.frames[i].doc == doc { return i.to_u32() } }
+    0
+}
+
+/// The record whose sessions hear of `f`: a worker's own, that of the frame of another site it's in or
+/// below, or 0 for the page.
+pub fn Cdp.home_of(c: Cdp, f: u32) -> u32 {
+    if f >= c.frames.len() { return 0 }
+    if c.frames[f].worker != 0 { return f }
+    let at = f
+    for _i in 0..c.frames.len() {
+        if at == 0 || c.frames[at].remote { return at }
+        if c.frames[at].parent == NONE_IX { return 0 }
+        at = c.frames[at].parent
+    }
+    0
+}
+
+/// Scheme and registrable domain; empty for addresses that take their site from around them.
+priv fn site_name(url: str) -> str {
+    let u = std.url.parse(url) ?? return ""
+    if !(u.scheme is "http" | "https" | "file") { return "" }
+    "${u.scheme}://${net.site_of(u.host)}"
+}
+
+/// Whether frame `f` belongs to another site than the frame around it.
+priv fn is_far(c: Cdp, p: web.Page, f: u32) -> bool {
+    if !c.config.frame_targets || f == 0 || c.frames[f].worker != 0 { return false }
+    if c.config.sandbox_targets && p.host.is_boxed(c.frames[f].doc) && !p.host.is_boxed(c.frames[c.frames[f].parent].doc) { return true }
+    let own = site_name(c.frames[f].url)
+    if own == "" { return false }
+    let at = c.frames[f].parent
+    for _i in 0..c.frames.len() {
+        if at == NONE_IX { return false }
+        let up = site_name(c.frames[at].url)
+        if up != "" { return up != own }
+        at = c.frames[at].parent
+    }
+    false
+}
+
+/// Frame `f` shows a new document: it may become a target of its own, or stop being one, as frames do
+/// in Chrome when they change process. Here they all stay in the page's process.
+priv fn swap_frame(mut c: Cdp, p: web.Page, f: u32) {
+    let far = is_far(c, p, f)
+    let id = c.frames[f].id.clone()
+    if !far && !c.frames[f].remote { return }
+    if far && c.frames[f].remote { c.tell_front("{\"op\":\"worker_info\",\"id\":\"$id\",\"url\":${q(c.frames[f].url)}}"); return }
+    let up = c.frames[f].parent
+    if far {
+        let home = c.home_of(up)
+        let above = if home == 0 { "" } else { c.frames[home].id.clone() }
+        c.frames[f].remote = true
+        c.tell_front("{\"op\":\"worker\",\"iframe\":true,\"id\":\"$id\",\"owner\":\"$above\",\"frame\":\"${c.frames[up].id}\",\"url\":${q(c.frames[f].url)},\"title\":\"\"}")
+        c.emit_swap(up, "Page.frameDetached", "{\"frameId\":\"$id\",\"reason\":\"swap\"}")
+        return
+    }
+    c.frames[f].remote = false
+    c.sess.retain { s => s.worker != f }
+    c.tell_front("{\"op\":\"worker_gone\",\"id\":\"$id\"}")
+    c.emit_swap(up, "Page.frameAttached", "{\"frameId\":\"$id\",\"parentFrameId\":\"${c.frames[up].id}\"}")
+}
+
+/// The client's name for the frame of `doc`, which may be another window's page.
+priv fn frame_id_of(c: Cdp, h: web.Host, doc: u32) -> str {
+    for f in c.frames { if f.live && f.doc == doc { return f.id.clone() } }
+    let window = h.window_of(doc)
+    if h.window_doc(window) == doc && h.tools.names.lookup(window) is .Some(id) { return id }
+    c.frames[0].id.clone()
+}
+
+priv fn origin_of(url: str) -> str {
+    let u = std.url.parse(url) ?? return "://"
+    if u.host == "" { "://" } else { u.origin() }
+}
+
+priv fn frame_json(c: Cdp, p: web.Page, f: u32) -> str {
+    let r: view FrameRec = c.frames[f]
+    let mime: str = "text/html"
+    let doc = r.doc
+    if doc == p.host.at { mime = p.host.doc.content_type.clone() }
+    let parent = if r.parent == NONE_IX { "" } else { ",\"parentId\":\"${c.frames[r.parent].id}\"" }
+    let name = if r.name == "" { "" } else { ",\"name\":${q(r.name)}" }
+    let cut = r.url.find("#") ?? r.url.len()
+    let hash = if cut < r.url.len() { ",\"urlFragment\":${q(r.url[cut..])}" } else { "" }
+    let origin = origin_of(r.url)
+    let secure = origin.starts_with("https:") || origin.contains("//127.0.0.1") || origin.contains("//localhost")
+    "{\"id\":\"${r.id}\"$parent,\"loaderId\":\"${r.loader}\"$name,\"url\":${q(r.url[..cut])}$hash,\"domainAndRegistry\":\"\",\"securityOrigin\":${q(origin)},\"mimeType\":${q(mime)},\"secureContextType\":\"${if secure { "Secure" } else { "InsecureScheme" }}\",\"crossOriginIsolatedContextType\":\"NotIsolated\",\"gatedAPIFeatures\":[]}"
+}
+
+priv fn frame_tree(c: Cdp, p: web.Page, f: u32) -> str {
+    let kids: Vec<str> = []
+    for i in 0..c.frames.len() { if c.frames[i].live && c.frames[i].parent == f && (!c.frames[i].remote || c.whole) { kids.push(frame_tree(c, p, i.to_u32())) } }
+    let more = if kids.is_empty() { "" } else { ",\"childFrames\":[${std.text.join(kids, ",")}]" }
+    // A joining driver did not see the original frameNavigated event.
+    // Carry its navigation identity only on the driver's private snapshot.
+    let r: view FrameRec = c.frames[f]
+    let commit = if c.whole && r.reported_loader == r.loader && r.refused == "" { ",\"committedLoaderId\":${q(r.loader)}" } else { "" }
+    "{\"frame\":${frame_json(c, p, f)}$commit$more}"
+}
+
+priv fn context_json(c: Cdp, w: World) -> str {
+    let f: view FrameRec = c.frames[w.frame]
+    "{\"context\":{\"id\":${w.id},\"origin\":${q(if w.addon == "" { origin_of(f.url) } else { w.addon.clone() })},\"name\":${q(w.name)},\"uniqueId\":\"${w.id}.${f.loader}\",\"auxData\":{\"isDefault\":${w.main},\"type\":\"${if w.main { "default" } else { "isolated" }}\",\"frameId\":\"${f.id}\"}}}"
+}
+
+pub fn Cdp.add_world(mut c: Cdp, frame: u32, name: str, main: bool) -> u32 {
+    // Asking for a world by a name it has in this frame gives the same one.
+    if !main && name != "" {
+        for w in c.worlds { if w.live && !w.main && w.frame == frame && w.name == name { return w.id } }
+    }
+    c.next_ctx += 1
+    let w = World { id: c.next_ctx, frame, name: base.own(name), main }
+    let text = context_json(c, w)
+    c.worlds.push(move w)
+    c.emit_in(frame, .Runtime, "Runtime.executionContextCreated", text)
+    c.next_ctx
+}
+
+/// The contexts of a new document: the page's own, then one for each isolated world by name.
+pub fn Cdp.make_worlds(mut c: Cdp, frame: u32) {
+    let _ = c.add_world(frame, "", true)
+    for i in 0..c.world_names.len() {
+        let name = c.world_names[i].clone()
+        let _ = c.add_world(frame, name, false)
+    }
+}
+
+/// The document of `frame` has gone, and with it its contexts, objects and unfinished evaluations.
+pub fn Cdp.drop_worlds(mut c: Cdp, mut p: web.Page, frame: u32) {
+    if frame == 0 && p.host.observe { p.host.end_observation(); p.host.changes = web.ChangeLog {} }
+    if frame == 0 && c.saved_checkpoint.is_some() { clear_checkpoint(mut c, mut p) }
+    c.frames[frame].refs = []
+    let doc = c.frames[frame].doc
+    for i in 0..c.worlds.len() {
+        if !c.worlds[i].live || c.worlds[i].frame != frame { continue }
+        c.worlds[i].live = false
+        let id = c.worlds[i].id
+        c.emit_in(frame, .Runtime, "Runtime.executionContextDestroyed", "{\"executionContextId\":$id,\"executionContextUniqueId\":\"$id.${c.frames[frame].loader}\"}")
+    }
+    c.worlds.retain { w => w.live }
+    forget_objects(mut c, mut p, { r => r.doc == doc }, .HeapGone)
+    let i: u64 = 0
+    while i < c.waits.len() {
+        if c.waits[i].doc != doc { i += 1; continue }
+        let w = c.waits.remove(i) catch { NotFound {} => return }
+        c.answer(w.session, w.id, .Err(cdp_fail("Execution context was destroyed.")))
+    }
+}
+
+/// Tell the front process of workers that came and went. Each has a frame record, for its document's
+/// contexts and requests, that no client sees as a frame.
+priv fn sync_workers(mut c: Cdp, mut p: web.Page, retire: bool) {
+    let now = p.host.running_workers()
+    now.retain { w => p.host.worker_window(w.ix) == c.window }
+    for i in 1..c.frames.len() {
+        if !c.frames[i].live || c.frames[i].worker == 0 { continue }
+        let serial = c.frames[i].worker
+        if now.find_index({ w => w.serial == serial }) is .Some(k) {
+            if now[k].loaded && !c.frames[i].seen.commit {
+                c.frames[i].seen.commit = true
+                for s in 0..c.sess.len() { if c.sess[s].worker == i { let to = c.sess[s].ix; c.emit_to(to, "Inspector.workerScriptLoaded", "{}") } }
+            }
+            continue
+        }
+        // The script may be closing itself in a Runtime command. Its
+        // reply and any pending exception precede target detachment.
+        if !retire { continue }
+        drop_frame(mut c,mut p,i.to_u32())
+    }
+    for w in now {
+        if c.frames.any({ f => f.live && f.worker == w.serial }) { continue }
+        let n = c.frames.len().to_u32()
+        let url = p.host.worker_url(w.ix)
+        let by = c.frame_of_doc(w.owner)
+        if w.service && c.asleep.find_index({ a => a.reg == w.reg }) is .Some(k) {
+            let AsleepWorker { id, url, ctx, sess, .. } = c.asleep.remove(k) catch { NotFound {} => continue }
+            c.frames.push(FrameRec { id: id.clone(), doc: w.doc, parent: NONE_IX, loader: move id, url: move url, worker: w.serial, by, service: w.reg, seen: Steps { commit: true } })
+            c.worlds.push(World { id: ctx, frame: n, name: "", main: true })
+            for s in move sess { s.worker = n; c.sess.push(move s) }
+            continue
+        }
+        let id = c.fresh_id()
+        c.frames.push(FrameRec { id: id.clone(), doc: w.doc, parent: NONE_IX, loader: id.clone(), name: p.host.worker_name(w.ix), url: url.clone(), worker: w.serial, by, service: if w.service { w.reg } else { NONE_IX } })
+        let world = c.add_world(n, "", true)
+        if c.driver.session != 0 { driver_worker_created(mut c,n,world,w.shared) }
+        let around = c.home_of(by)
+        let above = if around != 0 { c.frames[around].id.clone() } else { "" }
+        c.tell_front("{\"op\":\"worker\",\"id\":\"$id\",\"owner\":\"$above\",\"shared\":${w.shared},\"service\":${w.service},\"paused\":${w.paused},\"frame\":\"${c.frames[frame_for_clients(c, by)].id}\",\"url\":${q(url)},\"title\":${q(c.frames[n].name)}}")
+    }
+}
+
+/// The frame clients know a request or message by: a worker's belong to the frame that made it.
+priv fn frame_for_clients(c: Cdp, frame: u32) -> u32 {
+    let f = frame
+    for _i in 0..64 { if c.frames[f].worker == 0 { break }; f = c.frames[f].by }
+    f
+}
+
+/// Compare the frames clients know with the documents the page has.
+priv fn sync_frames(mut c: Cdp, mut p: web.Page) {
+    // Gone first. A document stays parked when its frame leaves the tree, so ask the parent.
+    for i in 1..c.frames.len() {
+        if !c.frames[i].live || c.frames[i].worker != 0 { continue }
+        let doc = c.frames[i].doc
+        let gone = doc >= p.host.documents()
+        if !gone {
+            let up = c.frames[c.frames[i].parent].doc
+            let owner = c.frames[i].owner
+            let there = false
+            p.host.enter(up)
+            let child = p.host.view.frames.lookup(owner.ix) ?? web.NO_SLOT
+            there = child < p.host.documents() && in_document(p.host.doc, owner)
+            p.host.enter(p.top)
+            gone = !there || !c.frames[c.frames[i].parent].live
+            if !gone && child != doc {
+                // A src/srcdoc mutation navigates the existing browsing context.
+                // Removing and reinserting its owner creates a different context.
+                p.host.enter(doc)
+                let old = p.host.view.context
+                p.host.enter(child)
+                gone = old == web.NO_SLOT || p.host.view.context != old
+                let url = p.host.doc.url.clone()
+                let phase = p.host.view.phase
+                p.host.enter(p.top)
+                if !gone {
+                    let f = i.to_u32()
+                    cancel_frame_request(mut c, mut p, f)
+                    for k in 1..c.frames.len() {
+                        if c.frames[k].live && c.frames[k].parent == f { drop_frame(mut c, mut p, k.to_u32()) }
+                    }
+                    c.drop_worlds(mut p, f)
+                    let loader = c.fresh_id()
+                    c.frames[i].loader = move loader
+                    c.frames[i].doc = child
+                    c.frames[i].url = move url
+                    c.frames[i].go = .None
+                    c.frames[i].seen = Steps {}
+                    c.frames[i].opens = 0
+                    first_step(mut c, mut p, f)
+                    c.start_loading(f)
+                    if phase is .Loading | .Interactive | .Complete { c.committed(p, f) }
+                }
+            }
+        }
+        if gone { drop_frame(mut c, mut p, i.to_u32()) }
+    }
+    for doc in 0..p.host.documents() {
+        if c.frames.any({ f => f.live && f.doc == doc }) || p.host.window_of(doc) != c.window { continue }
+        p.host.enter(doc)
+        let up = p.host.view.parent
+        let owner = p.host.view.owner
+        let url = p.host.doc.url.clone()
+        let phase = p.host.view.phase
+        if up == web.NO_SLOT || p.host.view.retired { p.host.enter(p.top); continue }
+        p.host.enter(up)
+        let there = p.host.view.frames.lookup(owner.ix) == .Some(doc) && web.connected(p.host.doc, owner)
+        let name = base.own(web.attr_or_empty(p.host.doc, owner, base.atom.NAME))
+        if name == "" { name = base.own(web.attr_or_empty(p.host.doc, owner, base.atom.ID)) }
+        p.host.enter(p.top)
+        if !there { continue }
+        let parent = c.frame_of_doc(up)
+        if c.frames[parent].doc != up { continue }
+        let id = c.fresh_id()
+        let loader = c.fresh_id()
+        let n = c.frames.len().to_u32()
+        p.name_frame(doc,id)
+        c.frames.push(FrameRec { id: id.clone(), doc, parent, loader, name, owner })
+        c.emit_in(parent, .Page, "Page.frameAttached", "{\"frameId\":\"$id\",\"parentFrameId\":\"${c.frames[parent].id}\"}")
+        p.host.enter(doc)
+        let asleep = p.host.view.asleep
+        let script = p.host.view.initial_script_url
+        p.host.enter(p.top)
+        if asleep { c.frames[n].seen.commit = true; c.frames[n].url = ""; continue }
+        // An initial javascript: URL runs against the existing empty
+        // document. The frame and worlds exist even if no navigation
+        // commits (e.g. the script returns void or policy blocks it).
+        if script && url == "about:blank" {
+            c.frames[n].seen.commit = true
+            c.lifecycle(n, "init")
+            c.make_worlds(n)
+            continue
+        }
+        c.frames[n].url = ""
+        first_step(mut c, mut p, n)
+        c.frames[n].url = "about:blank"
+        c.start_loading(n)
+        // A frame that has its document already is told of before the frames inside it, or clients take
+        // those for its old document's.
+        if url == "about:blank" || phase is .Loading | .Interactive | .Complete {
+            c.frames[n].url = url
+            c.committed(p, n)
+        }
+    }
+}
+
+/// What a frame that its page made is to show: every address but a blank one is a navigation.
+priv fn first_step(mut c: Cdp, mut p: web.Page, f: u32) {
+    p.host.enter(c.frames[f].doc)
+    let url = p.host.doc.url.clone()
+    let refused = p.host.view.refused.clone()
+    p.host.enter(p.top)
+    c.frames[f].refused = ""
+    if refused != "" { url = refused.clone() }
+    if url == "" || url == "about:blank" { return }
+    let loader = c.frames[f].loader.clone()
+    c.started(f, url, loader)
+    if refused != "" { c.refused_frame(f, refused, loader) }
+}
+
+/// Shadow trees count: a frame there is a frame of the page.
+priv fn in_document(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && n.ix < d.nodes.len() && web.connected(d, n) }
+
+/// `inner`: the frame around it goes too.
+priv fn drop_frame(mut c: Cdp, mut p: web.Page, f: u32, inner: bool = false) {
+    if !c.frames[f].live { return }
+    cancel_frame_request(mut c, mut p, f)
+    if c.frames[f].worker != 0 {
+        c.drop_worlds(mut p, f)
+        c.frames[f].live = false
+        c.sess.retain { s => s.worker != f }
+        c.tell_front("{\"op\":\"worker_gone\",\"id\":\"${c.frames[f].id}\"}")
+        return
+    }
+    for i in 1..c.frames.len() { if c.frames[i].live && c.frames[i].parent == f { drop_frame(mut c, mut p, i.to_u32(), true) } }
+    c.drop_worlds(mut p, f)
+    c.frames[f].live = false
+    if c.frames[f].remote {
+        c.sess.retain { s => s.worker != f }
+        c.emit_in(c.frames[f].parent, .Page, "Page.frameDetached", "{\"frameId\":\"${c.frames[f].id}\",\"reason\":\"remove\"}")
+        c.tell_front("{\"op\":\"worker_gone\",\"id\":\"${c.frames[f].id}\"}")
+        return
+    }
+    c.emit_in(c.frames[f].parent, .Page, "Page.frameDetached", "{\"frameId\":\"${c.frames[f].id}\",\"reason\":\"remove\"${if inner { ",\"inner\":true" } else { "" }}}")
+}
+
+/// Before the page's document goes: keep what clients know of its service workers.
+priv fn put_workers_to_sleep(mut c: Cdp, mut p: web.Page) {
+    for i in 1..c.frames.len() {
+        if !c.frames[i].live || c.frames[i].service == NONE_IX || !p.host.service_lasts(c.frames[i].service) { continue }
+        let f = i.to_u32()
+        let ctx = main_world(c, f)
+        let sess: Vec<PageSess> = []
+        let k: u64 = 0
+        while k < c.sess.len() {
+            if c.sess[k].worker != f { k += 1; continue }
+            let s = c.sess.remove(k) catch { NotFound {} => break }
+            sess.push(move s)
+        }
+        cancel_frame_request(mut c, mut p, f)
+        c.drop_worlds(mut p, f)
+        c.frames[i].live = false
+        c.asleep.push(AsleepWorker { id: c.frames[i].id.clone(), url: c.frames[i].url.clone(), reg: c.frames[i].service, ctx, sess: move sess })
+    }
+}
+
+/// A command for a worker that sleeps: start it again, and let its script run first.
+priv fn wake_worker(mut c: Cdp, mut p: web.Page, session: u32) {
+    let k = c.asleep.find_index({ a => a.sess.any({ s => s.ix == session }) }) ?? return
+    let reg = c.asleep[k].reg
+    if !p.host.wake_service(reg) { return }
+    for _ in 0..8 { if !p.catch_up() { break } }
+    sync_workers(mut c, mut p, false)
+}
+
+priv fn find_world(c: Cdp, id: u32) -> Option<u32> {
+    for w in c.worlds { if w.live && w.id == id { return .Some(w.frame) } }
+    .None
+}
+
+/// Open the heap of a context, with its globals in force.
+priv fn open_context(c: Cdp, mut p: web.Page, id: u32) -> web.Heap fails { CdpError } {
+    for w in c.worlds {
+        if !w.live || w.id != id { continue }
+        return p.open_world(c.frames[w.frame].doc, world_key(w)) ?? fail cdp_fail("Scripts are disabled")
+    }
+    fail cdp_fail("Cannot find context with specified id")
+}
+
+/// The context of `frame` for a world as the engine calls it.
+priv fn world_by_key(mut c: Cdp, frame: u32, key: str) -> u32 {
+    if key == "" { return main_world(c, frame) }
+    for w in c.worlds { if w.live && w.frame == frame && world_key(w) == key { return w.id } }
+    c.add_world(frame, key, false)
+}
+
+priv fn main_world(c: Cdp, frame: u32) -> u32 {
+    for w in c.worlds { if w.live && w.main && w.frame == frame { return w.id } }
+    0
+}
+
+/// Remote handles and explicit execution contexts are scoped to one target.
+priv fn in_target(c: Cdp, ctx: u32) -> bool {
+    let .Some(f) = find_world(c, ctx) else { return false }
+    c.reaches(c.home_of(f))
+}
+
+/// The world a command names, or the main one of the main frame.
+priv fn world_param(c: Cdp, v: std.json.Value, key: str) -> u32 fails { CdpError } {
+    if j_has(v, "uniqueContextId") {
+        let n = (std.num.parse_u64(j_str(v, "uniqueContextId").split(".")[0]) ?? 0).to_u32()
+        if !in_target(c, n) { fail cdp_params("uniqueContextId not found") }
+        return n
+    }
+    if !j_has(v, key) { return main_world(c, c.home) }
+    let n = j_num(v, key, 0.0).to_u32()
+    if !in_target(c, n) { fail cdp_fail("Cannot find context with specified id") }
+    n
+}
+
+/// `world` is the engine's key, `None` for a function in every world.
+priv struct BindingRec { name: str, world: Option<str> }

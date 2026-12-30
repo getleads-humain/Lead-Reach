@@ -1,0 +1,44 @@
+namespace app
+
+/// Capture launch policy once per isolated user context. Popup and explicit
+/// creation both go through open_target, before the first network request.
+priv struct DriverUser { id: str, config: CdpPageConfig, prompts: std.json.Value }
+
+priv fn driver_initial_config(d: Driver, id: str) -> CdpPageConfig {
+    for u in d.users { if u.id == id { return u.config.clone() } }
+    d.config.clone()
+}
+
+priv fn driver_handler(d: Driver, id: str, kind: str) -> str {
+    for u in d.users {
+        if u.id != id { continue }
+        if j_has(u.prompts,kind) { return j_str(u.prompts,kind) }
+        if j_has(u.prompts,"default") { return j_str(u.prompts,"default") }
+        break
+    }
+    if j_has(d.prompt_handlers,kind) { return j_str(d.prompt_handlers,kind) }
+    j_str(d.prompt_handlers,"default")
+}
+
+priv fn create_driver_user(mut f: Front, d: u64, v: std.json.Value) -> str needs { std.sys.Random } fails { DriverError } {
+    let page = f.drivers[d].config.clone()
+    if v.get_view("acceptInsecureCerts").is_some() {
+        if !j_at(v,"acceptInsecureCerts").is_bool() { fail invalid_arg("Expected acceptInsecureCerts boolean") }
+        page.insecure = j_bool(v,"acceptInsecureCerts",false)
+    }
+    if v.get_view("proxy").is_some() {
+        let proxy = j_at(v,"proxy")
+        if j_str(proxy,"proxyType") == "pac" { let _ = wd_string(proxy,"proxyAutoconfigUrl")? }
+        if !driver_proxy(mut page,proxy)? { fail wd_error("unsupported operation","Proxy configuration not supported") }
+        if !page.private_networks && (page.proxy != f.cfg.page.proxy || page.no_proxy != f.cfg.page.no_proxy) {
+            fail wd_error("unsupported operation","Remote clients cannot override the configured proxy")
+        }
+    }
+    if f.drivers[d].contexts.len() >= 32 { fail wd_error("unknown error","Context limit") }
+    let id = hex_id()
+    if id == "" { fail wd_error("unknown error","Random source unavailable") }
+    f.contexts.push(Context { id: id.clone(), downloads: f.drivers[d].downloads.clone(), storage: Map.new() })
+    f.drivers[d].contexts.push(id.clone())
+    f.drivers[d].users.push(DriverUser { id: id.clone(), config: move page, prompts: j_at(v,"unhandledPromptBehavior") })
+    "{\"userContext\":\"$id\"}"
+}

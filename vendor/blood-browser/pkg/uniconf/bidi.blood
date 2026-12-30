@@ -1,0 +1,89 @@
+namespace uniconf
+
+/// A character of each class, for a test file that only names classes.
+priv fn sample(class: str) -> str {
+    match class {
+        "L" => "a", "R" => "\u{5D0}", "AL" => "\u{627}", "EN" => "1", "ES" => "+", "ET" => "$$", "AN" => "\u{661}"
+        "CS" => ",", "NSM" => "\u{300}", "BN" => "\u{AD}", "B" => "\u{2029}", "S" => "\t", "WS" => " ", "ON" => "!"
+        "LRE" => "\u{202A}", "RLE" => "\u{202B}", "PDF" => "\u{202C}", "LRO" => "\u{202D}", "RLO" => "\u{202E}"
+        "LRI" => "\u{2066}", "RLI" => "\u{2067}", "FSI" => "\u{2068}", "PDI" => "\u{2069}"
+        _ => ""
+    }
+}
+
+/// Compares levels and visual order. `x` in `levels` marks what the algorithm removes.
+priv fn agrees(text: str, base: Option<bool>, levels: Vec<str>, order: str) -> bool {
+    let got = fonts.bidi_levels(text, base)
+    let starts: Vec<u64> = []
+    for i in 0..text.len() {
+        if text.byte(i) & 0xC0 != 0x80 { starts.push(i) }
+    }
+    if starts.len() != levels.len() { return false }
+    for k in 0..levels.len() {
+        if levels[k] != "x" && levels[k] != "${got[starts[k]]}" { return false }
+    }
+    // Every byte of a character has its level.
+    for i in 1..text.len() {
+        if text.byte(i) & 0xC0 == 0x80 && got[i] != got[i - 1] { return false }
+    }
+    let seen = ""
+    for r in fonts.bidi_reorder(got) {
+        let from: u64 = 0
+        while starts[from] < r.start.to_u64() { from += 1 }
+        let to: u64 = from
+        while to < starts.len() && starts[to] < r.end.to_u64() { to += 1 }
+        for j in from..to {
+            let k: u64 = if r.is_rtl() { to - 1 - (j - from) } else { j }
+            if levels[k] == "x" { continue }
+            if seen.len() > 0 { seen.push(" ") }
+            seen.push_u64(k)
+        }
+    }
+    seen == order
+}
+
+pub fn bidi_test(mut t: Tally, file: str) needs { std.sys.Stdio } {
+    let levels: Vec<str> = []
+    let order = ""
+    for line in file.lines() {
+        if line.starts_with("#") || line.len() == 0 { continue }
+        if line.starts_with("@Levels:") {
+            levels = words(line[8..line.len()])
+            continue
+        }
+        if line.starts_with("@Reorder:") {
+            order = line[9..line.len()].trim()
+            continue
+        }
+        if line.starts_with("@") { continue }
+        let f = line.split(";")
+        let text = ""
+        for w in words(f[0]) { text.push(sample(w)) }
+        let mask = hex(f[1].trim())
+        for k in 0..3 {
+            if (mask >> k.to_u32()) & 1 == 0 { continue }
+            let base: Option<bool> = if k == 0 { .None } else { .Some(k == 2) }
+            t.check(agrees(text, base, levels, order)) { => "$line base ${k}" }
+        }
+    }
+}
+
+pub fn bidi_character_test(mut t: Tally, file: str) needs { std.sys.Stdio } {
+    for line in file.lines() {
+        if line.starts_with("#") || line.len() == 0 { continue }
+        let f = line.split(";")
+        let text = text_of(f[0])
+        let base: Option<bool> = if f[1] == "2" { .None } else { .Some(f[1] == "1") }
+        // Field 2 is the resolved paragraph level.
+        let level_ok = f[1] != "2" || (fonts.bidi_first_strong(text) ?? false) == (f[2] == "1")
+        t.check(level_ok && agrees(text, base, words(f[3]), f[4].trim())) { => line.clone() }
+    }
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.replace("\t", " ").split(" ") {
+        if w.len() > 0 { out.push("${w}") }
+    }
+    out
+}

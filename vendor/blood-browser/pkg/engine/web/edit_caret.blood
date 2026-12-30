@@ -1,0 +1,319 @@
+/// Where a caret can be in editable text, and how keys move it.
+///
+/// The text is laid out as a list of the things a caret passes: characters, line breaks, pictures and
+/// the edges between blocks. White space that isn't shown isn't in it. A position is an index into the
+/// list; `caret_place` and `caret_index` go to and from places in the tree.
+namespace web
+
+@derive(Copy, Eq)
+priv enum SpotKind { Char, Break, Object, Edge }
+
+@derive(Copy)
+priv struct Spot {
+    kind: SpotKind
+    /// Its place: a text node and an offset in it, or a parent and the index of a child.
+    at: Bound
+    /// The place just after it.
+    end: Bound
+    /// The character. '\n' ends a line: a break, or the edge between two blocks.
+    ch: u32
+}
+
+priv struct Spots {
+    list: Vec<Spot> = []
+    /// The last place, after everything.
+    tail: Bound
+    /// The text control they are from. Its lines end at '\n' only.
+    field: bool = false
+}
+
+priv fn edit_block(d: dom.Document, n: base.NodeId) -> bool {
+    html_tag(d, n) is "address" | "article" | "aside" | "blockquote" | "body" | "center" | "dd" | "details" | "dialog" | "div" | "dl" | "dt" | "fieldset"
+        | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "li" | "main" | "menu" | "nav" | "ol"
+        | "p" | "pre" | "section" | "summary" | "table" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" | "ul"
+}
+
+/// One thing to the caret, whatever is in it.
+priv fn edit_atomic(d: dom.Document, n: base.NodeId) -> bool {
+    html_tag(d, n) is "img" | "input" | "textarea" | "select" | "button" | "video" | "audio" | "canvas" | "iframe" | "object" | "embed" | "svg" | "hr"
+        || ElementContentEditable_content_editable(d, n) == "false"
+}
+
+/// The outermost editable element around `n`, which edits don't leave.
+priv fn editing_host(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let best = base.NO_NODE
+    let at = n
+    while at.is_some() {
+        if d.at(at).kind is .Element {
+            if ElementContentEditable_is_content_editable(d, at) { best = at } else { return best }
+        }
+        at = d.at(at).parent
+    }
+    best
+}
+
+priv fn block_of(d: dom.Document, n: base.NodeId, top: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() && at != top {
+        if d.at(at).kind is .Element && edit_block(d, at) { return at }
+        at = d.at(at).parent
+    }
+    top
+}
+
+/// Whether white space in `n` is shown as it is.
+priv fn keeps_space(h: Host, n: base.NodeId) -> bool {
+    let b = css_box(h, n)
+    if b == layout.NONE { return false }
+    let style = h.view.tree.boxes[b].style
+    if style >= h.view.styles.pool.len() { return false }
+    let text = h.view.styles.pool[style].text
+    text < h.view.styles.texts.len() && h.view.styles.texts[text].white_space is .Pre | .PreWrap | .BreakSpaces
+}
+
+/// Between blocks: the caret goes from the end of one to `to`.
+priv fn add_edge(mut out: Vec<Spot>, to: Bound) {
+    if out.is_empty() { return }
+    let last = out[out.len() - 1]
+    let at = last.end
+    // The break that ends a block, or holds an empty one open, starts no line of its own.
+    if last.kind is .Break { out.truncate(out.len() - 1); at = last.at }
+    out.push(Spot { kind: .Edge, at, end: to, ch: '\n' })
+}
+
+/// Everything a caret passes in `top`, which is laid out.
+priv fn caret_spots(mut h: Host, top: base.NodeId) -> Spots {
+    h.ensure_layout()
+    let out: Vec<Spot> = []
+    let edge = false
+    // After white space, or at the start of a line, more of it isn't shown.
+    let spaced = true
+    let n = h.doc.at(top).first
+    while n.is_some() {
+        let inside = false
+        let k = h.doc.at(n).kind
+        if k is .Text && css_box(h, n) != layout.NONE {
+            let keep = keeps_space(h, n)
+            let unit: u32 = 0
+            for c in h.doc.at(n).text.chars() {
+                let ch: u32 = 0u32 + c
+                let next = unit + if ch > 65535 { 2 } else { 1 }
+                let blank = !keep && (ch == ' ' || ch == '\n' || ch == '\t' || ch == 13)
+                if !(blank && spaced) {
+                    if edge { add_edge(mut out, Bound { node: n, at: unit }); edge = false }
+                    out.push(Spot { kind: .Char, at: Bound { node: n, at: unit }, end: Bound { node: n, at: next }, ch: if blank { ' ' } else { ch } })
+                    spaced = blank
+                }
+                unit = next
+            }
+        } else if k is .Element {
+            let i = h.doc.index_of(n)
+            let p = h.doc.at(n).parent
+            let here = Bound { node: p, at: i }
+            let shown = css_box(h, n) != layout.NONE
+            if html_tag(h.doc, n) == "br" || (edit_atomic(h.doc, n) && shown) {
+                if edge { add_edge(mut out, here); edge = false }
+                let br = html_tag(h.doc, n) == "br"
+                out.push(Spot { kind: if br { .Break } else { .Object }, at: here, end: Bound { node: p, at: i + 1 }, ch: if br { '\n' } else { 0xfffc } })
+                spaced = br
+            } else if shown || h.doc.at(n).first.is_some() {
+                inside = h.doc.at(n).first.is_some()
+                if edit_block(h.doc, n) { edge = !out.is_empty(); spaced = true }
+            }
+        }
+        if inside { n = h.doc.at(n).first; continue }
+        loop {
+            if h.doc.at(n).kind is .Element && edit_block(h.doc, n) { edge = !out.is_empty(); spaced = true }
+            if h.doc.at(n).next.is_some() || h.doc.at(n).parent == top { break }
+            n = h.doc.at(n).parent
+        }
+        n = h.doc.at(n).next
+    }
+    // White space at the end of a line isn't shown either, but a caret can stand after what was typed.
+    if out.is_empty() { return Spots { list: out, tail: first_place(h.doc, top) } }
+    let last = out[out.len() - 1]
+    let tail = last.end
+    if last.kind is .Break { out.truncate(out.len() - 1); tail = last.at }
+    Spots { list: out, tail }
+}
+
+/// Where typing starts in an element that shows nothing.
+priv fn first_place(d: dom.Document, top: base.NodeId) -> Bound {
+    let at = top
+    loop {
+        let c = d.at(at).first
+        while c.is_some() && !(d.at(c).kind is .Element | .Text) { c = d.at(c).next }
+        if c.is_none() || (d.at(c).kind is .Element && (html_tag(d, c) == "br" || edit_atomic(d, c))) { break }
+        at = c
+        if d.at(c).kind is .Text { break }
+    }
+    Bound { node: at }
+}
+
+/// The text of a control, as a list like that of an element.
+priv fn field_spots(text: str, n: base.NodeId) -> Spots {
+    let out: Vec<Spot> = []
+    let unit: u32 = 0
+    for c in text.chars() {
+        let ch: u32 = 0u32 + c
+        let next = unit + if ch > 65535 { 2 } else { 1 }
+        out.push(Spot { kind: .Char, at: Bound { node: n, at: unit }, end: Bound { node: n, at: next }, ch })
+        unit = next
+    }
+    Spots { list: out, tail: Bound { node: n, at: unit }, field: true }
+}
+
+/// The place of position `k`. Between two pieces of text it's the end of the first, as typing goes on there.
+priv fn caret_place(c: Spots, k: u64) -> Bound {
+    if k > 0 && k <= c.list.len() {
+        let s = c.list[k - 1]
+        if s.kind is .Char && s.ch != '\n' { return s.end }
+    }
+    if k < c.list.len() { c.list[k].at } else { c.tail }
+}
+
+/// The position of a place in the tree.
+priv fn caret_index(d: dom.Document, c: Spots, b: Bound) -> u64 {
+    // The first thing that ends after it.
+    let lo: u64 = 0
+    let hi = c.list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = c.list[mid].end
+        let after = if e.node == b.node { e.at > b.at } else { compare_bounds(d, e, b) > 0 }
+        if after { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+priv fn letter_class(ch: u32) -> u32 {
+    if ch == ' ' || ch == '\n' || ch == '\t' || ch == 0xa0 { 0 }
+    else if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || (ch > 127 && ch != 0xfffc && !(ch >= 0x2000 && ch <= 0x206f)) { 1 }
+    else { 2 }
+}
+
+priv fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+/// One user-perceived character on: an accent goes with its letter, a flag is one step.
+priv fn caret_step(c: Spots, k: u64, right: bool) -> u64 {
+    if right {
+        if k >= c.list.len() { return k }
+        let s = ""
+        let i = k
+        while i < c.list.len() && i < k + 24 && c.list[i].kind is .Char { s.push_scalar(c.list[i].ch); i += 1 }
+        let cuts = fonts.grapheme_breaks(s)
+        if cuts.len() < 2 { return k + 1 }
+        return k + std.num.max(1, char_len(s[..cuts[1]]))
+    }
+    if k == 0 { return 0 }
+    let from = k
+    while from > 0 && k - from < 24 && c.list[from - 1].kind is .Char { from -= 1 }
+    let s = ""
+    for i in from..k { s.push_scalar(c.list[i].ch) }
+    let cuts = fonts.grapheme_breaks(s)
+    if cuts.len() < 2 { return k - 1 }
+    k - std.num.max(1, char_len(s[cuts[cuts.len() - 2]..]))
+}
+
+priv fn caret_word(c: Spots, k: u64, right: bool) -> u64 {
+    let i = k
+    if right {
+        while i < c.list.len() && letter_class(c.list[i].ch) == 0 { i += 1 }
+        if i < c.list.len() {
+            let class = letter_class(c.list[i].ch)
+            while i < c.list.len() && letter_class(c.list[i].ch) == class { i += 1 }
+        }
+        return i
+    }
+    while i > 0 && letter_class(c.list[i - 1].ch) == 0 { i -= 1 }
+    if i > 0 {
+        let class = letter_class(c.list[i - 1].ch)
+        while i > 0 && letter_class(c.list[i - 1].ch) == class { i -= 1 }
+    }
+    i
+}
+
+/// Where thing `i` is drawn, if it's text.
+priv fn spot_rect(mut h: Host, c: Spots, i: u64) -> Option<base.Rect> {
+    if c.field || !(c.list[i].kind is .Char) { return .None }
+    let s = c.list[i]
+    let out = text_rects(mut h, s.at.node, s.at.at, s.end.at)
+    if out.is_empty() { .None } else { .Some(out[0]) }
+}
+
+/// Whether things `i` and `i + 1` are on different lines though no break is between them.
+priv fn wraps_after(mut h: Host, c: Spots, i: u64) -> bool {
+    let .Some(a) = spot_rect(mut h, c, i) else { return false }
+    let .Some(b) = spot_rect(mut h, c, i + 1) else { return false }
+    b.y > a.y + a.h * 0.5 && b.x < a.x
+}
+
+/// The start of the line position `k` is on.
+priv fn line_from(mut h: Host, c: Spots, k: u64) -> u64 {
+    let i = k
+    while i > 0 && c.list[i - 1].ch != '\n' {
+        if i < c.list.len() && i < k && wraps_after(mut h, c, i - 1) { break }
+        if i == k && i < c.list.len() && c.list[i].ch != '\n' && wraps_after(mut h, c, i - 1) { break }
+        i -= 1
+    }
+    i
+}
+priv fn line_to(mut h: Host, c: Spots, k: u64) -> u64 {
+    let i = k
+    while i < c.list.len() && c.list[i].ch != '\n' {
+        if i + 1 < c.list.len() && wraps_after(mut h, c, i) { return if c.list[i].ch == ' ' { i } else { i + 1 } }
+        i += 1
+    }
+    i
+}
+
+/// How far along its line position `k` is: in pixels, or in characters where there is no drawing to ask.
+priv fn caret_x(mut h: Host, c: Spots, from: u64, k: u64) -> f32 {
+    if !c.field {
+        if k > from { if spot_rect(mut h, c, k - 1) is .Some(r) { return r.right() } }
+        if k < c.list.len() { if spot_rect(mut h, c, k) is .Some(r) { return r.x } }
+    }
+    (k - from).to_f32()
+}
+
+priv fn caret_line(mut h: Host, c: Spots, k: u64, down: bool) -> u64 {
+    let from = line_from(mut h, c, k)
+    let x = caret_x(mut h, c, from, k)
+    let start: u64 = 0
+    let stop: u64 = 0
+    if down {
+        let e = line_to(mut h, c, k)
+        if e >= c.list.len() { return c.list.len() }
+        start = if c.list[e].ch == '\n' || c.list[e].ch == ' ' { e + 1 } else { e }
+        stop = line_to(mut h, c, start)
+    } else {
+        if from == 0 { return 0 }
+        let e = from - 1
+        start = line_from(mut h, c, e)
+        stop = e
+    }
+    let best = start
+    let gap = 1.0e30
+    for i in start..=stop {
+        let d = (caret_x(mut h, c, start, i) - x).abs()
+        if d < gap { gap = d; best = i }
+    }
+    best
+}
+
+/// Where `key` takes the caret from `k`, or nothing if it isn't a key that moves it.
+priv fn caret_move(mut h: Host, c: Spots, k: u64, key: str, word: bool) -> Option<u64> {
+    match key {
+        "ArrowLeft" => .Some(if word { caret_word(c, k, false) } else { caret_step(c, k, false) })
+        "ArrowRight" => .Some(if word { caret_word(c, k, true) } else { caret_step(c, k, true) })
+        "ArrowUp" => .Some(caret_line(mut h, c, k, false))
+        "ArrowDown" => .Some(caret_line(mut h, c, k, true))
+        "Home" => .Some(if word { 0 } else { line_from(mut h, c, k) })
+        "End" => .Some(if word { c.list.len() } else { line_to(mut h, c, k) })
+        _ => .None
+    }
+}

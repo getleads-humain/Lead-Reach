@@ -1,0 +1,184 @@
+namespace web
+
+/// A page whose scripts wrote to `L`, once it has loaded and `want` is there.
+priv fn heard(body: str, want: str) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("<script>var L=[];addEventListener('load',()=>L.push('window'));document.addEventListener('DOMContentLoaded',()=>L.push('ready'))</script>$body")?
+    defer p.close()
+    let _ = p.wait_for_function("L.join(' ')==='$want'", 1500) catch { LoadError { .. } => {} }
+    p.evaluate("L.join(' ')")?
+}
+
+/// The same without the page's own events: tasks may come before or after those.
+priv fn tasks(body: str, count: u32) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("<script>var L=[]</script>$body")?
+    defer p.close()
+    let _ = p.wait_for_function("L.length>=$count", 1500) catch { LoadError { .. } => {} }
+    // One too many would come right after.
+    let _ = p.evaluate("new Promise(r=>setTimeout(r,20))")?
+    p.evaluate("L.join(' ')")?
+}
+
+test "markup: <details open> fires toggle once, from the parser, innerHTML and a copy" {
+    assert tasks("<details open ontoggle='L.push(event.type+event.oldState+event.newState)'>x</details><script>L.push('after')</script>", 2)? == "\"after toggleclosedopen\""
+    assert heard("<details open ontoggle='L.push(event.newState)'>x</details><details open id=q>y</details><script>q.addEventListener('toggle',()=>L.push('q'))</script>", "open q ready window")? == "\"open q ready window\""
+    assert tasks("<details ontoggle='L.push(1)'>x</details>", 0)? == "\"\""
+    assert tasks("<div id=d></div><script>d.innerHTML='<details open ontoggle=L.push(event.newState)>x</details>';L.push('sync')</script>", 2)? == "\"sync open\""
+    assert tasks("<details open id=q>x</details><script>c=q.cloneNode(true);c.ontoggle=()=>L.push('copy');document.body.append(c)</script>", 1)? == "\"copy\""
+}
+
+test "markup: <details open> closed before its toggle gets one event" {
+    assert tasks("<details open id=q ontoggle='L.push(event.oldState+event.newState)'>x</details><script>q.open=false</script>", 1)? == "\"closedclosed\""
+}
+
+test "markup: slots that the parser filled hear slotchange once" {
+    assert heard("<div><template shadowrootmode=open><slot onslotchange='L.push(this.assignedNodes().length)'></slot><slot name=empty onslotchange='L.push(9)'></slot></template>x<b>y</b></div>", "2 ready window")? == "\"2 ready window\""
+}
+
+test "markup: outermost drawings hear load right before the window, others don't" {
+    assert heard("<svg onload='L.push(this.childNodes.length+event.type+event.bubbles)'><rect/><rect/></svg>", "ready 2loadfalse window")? == "\"ready 2loadfalse window\""
+    assert heard("<svg onload='L.push(\"outer\")'><g onload='L.push(\"g\")'></g><svg onload='L.push(\"inner\")'></svg></svg>", "inner ready outer window")? == "\"inner ready outer window\""
+    assert heard("<svg id=s></svg><script>s.addEventListener('load',()=>L.push('svg'))</script>", "ready svg window")? == "\"ready svg window\""
+    assert heard("<template><svg onload='L.push(1)'></svg></template>", "ready window")? == "\"ready window\""
+}
+
+test "markup: an inner drawing from innerHTML hears load at once, an outer one doesn't" {
+    assert heard("<script>x=document.createElement('div');x.innerHTML='<svg><svg onload=L.push(1)></svg></svg><svg onload=L.push(2)></svg>';L.push('sync')</script>", "1 sync ready window")? == "\"1 sync ready window\""
+}
+
+test "markup: handlers in a sandbox or against the policy stay silent" {
+    assert heard("<iframe sandbox srcdoc='<svg onload=parent.L.push(1)></svg><details open ontoggle=parent.L.push(2)>'></iframe>", "ready window")? == "\"ready window\""
+    assert heard("<meta http-equiv=content-security-policy content=\"script-src-attr 'none'\"><svg onload='L.push(1)'></svg><details open ontoggle='L.push(2)'>x</details>", "ready window")? == "\"ready window\""
+}
+
+test "markup: an animation's handler runs on a page without any script" {
+    let p = input_page("<style>@keyframes a{from{top:0}}</style><b id=b style='animation:a 1s' onanimationstart='this.title=event.type'>x</b>")?
+    defer p.close()
+    p.wait_for_function("b.title==='animationstart'", 1500)?
+}
+
+test "markup: a toggle that hasn't been is work left on the page" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    assert !hydration_task(h, now())
+    h.schedule(.Details, 1, 0, false)
+    assert hydration_task(h, now())
+}
+
+test "markup: setHTML and cue text fire nothing that the sanitizer takes out" {
+    let bad = "<svg><svg onload=L.push(1)></svg></svg><details open ontoggle=L.push(2)>x</details>"
+    assert tasks("<div id=d></div><script>d.setHTML('$bad');L.push('sync')</script>", 1)? == "\"sync\""
+    assert tasks("<div id=d></div><script>d.setHTML('$bad',{sanitizer:{elements:['details'],attributes:['open']}});d.firstChild.addEventListener('toggle',()=>L.push('kept'))</script>", 1)? == "\"kept\""
+    assert tasks("<script>new VTTCue(0,1,'$bad').getCueAsHTML();L.push('sync')</script>", 1)? == "\"sync\""
+}
+
+test "markup: handlers in a template run only for what is on the page when their event comes" {
+    let inside = "<details open ontoggle='L.push(1)'>x</details><svg><svg onload='L.push(2)'></svg></svg>"
+    assert tasks("<p><template id=t>$inside</template>", 0)? == "\"\""
+    for how in ["t.content.cloneNode(true)", "document.importNode(t.content,true)", "t.content"] {
+        assert tasks("<p><template id=t>$inside</template><script>document.body.append($how);L.push('sync')</script>", 2)? == "\"sync 1\""
+    }
+    assert tasks("<p><script>t=document.createElement('template');t.innerHTML=\"$inside\";L.push('sync')</script>", 1)? == "\"sync\""
+}
+
+test "markup: elements around a drawing that capture load hear it" {
+    assert heard("<div id=d><script>d.addEventListener('load',e=>L.push(e.target.id),true)</script><svg id=o><svg id=i></svg></svg></div>", "i ready o window")? == "\"i ready o window\""
+    assert heard("<div id=d><script>d.addEventListener('load',e=>L.push(e.target.id))</script><svg id=o></svg></div>", "ready window")? == "\"ready window\""
+}
+
+test "markup: a drawing that hasn't ended yet hears nothing" {
+    let doc = dom.Document.new()
+    let p = html.Parser.new(html.Options {})
+    p.feed_text(mut doc, "<svg><svg id=i><rect/>")
+    let _ = p.run(mut doc)
+    let svgs: Vec<base.NodeId> = []
+    for i in 0..doc.nodes.len() { if doc.nodes[i].name == base.atom.SVG { svgs.push(base.NodeId { ix: i.to_u32() }) } }
+    assert svgs.len() == 2 && p.is_open(svgs[1])
+    p.feed_text(mut doc, "</svg>")
+    let _ = p.run(mut doc)
+    assert p.is_open(svgs[0]) && !p.is_open(svgs[1])
+}
+
+test "markup: a document opened again before load doesn't hear load for the old one" {
+    assert tasks("<script>var n=0;document.onreadystatechange=()=>{if(document.readyState=='complete'&&!n++){document.open();document.write('<svg onload=L.push(document.readyState)></svg>');setTimeout(()=>document.close(),10)}}</script>", 1)? == "\"complete\""
+}
+
+test "markup: setHTML tells details in kept template contents" {
+    assert tasks("<div id=d></div><script>d.setHTML('<template id=t><details open>x</details></template>',{sanitizer:{elements:['template','details'],attributes:['open']}});document.body.append(d.firstChild.content);document.body.lastChild.addEventListener('toggle',()=>L.push('kept'))</script>", 1)? == "\"kept\""
+}
+
+test "markup: document capture observes dispatched SVG loads but does not trigger them" {
+    // Chrome 151, with and without an element listening to the same drawing.
+    let listen = "<script>document.addEventListener('load',e=>L.push(e.target.id),true)</script>"
+    assert heard("$listen<svg id=o><svg id=i></svg></svg>", "ready window")? == "\"ready window\""
+    assert heard("$listen<svg id=o onload='void 0'><svg id=i onload='void 0'></svg></svg>", "i ready o window")? == "\"i ready o window\""
+    assert heard("$listen<div id=d><script>d.addEventListener('load',()=>{},true)</script><svg id=o><svg id=i></svg></svg></div>", "i ready o window")? == "\"i ready o window\""
+}
+
+test "markup: SVG playback keeps the same time origin across SVG and window load" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let url = "https://clock.test/markup"
+    p.host.platform.realm.timing.nav = ResourceClock { initiator: "navigation", url: url.clone() }
+    let _ = p.set_content("""
+        <script>var held, running, atLoad, beforeWindow;
+        window.addEventListener('load', () => {
+            atLoad = other.getCurrentTime();
+            running = paused.getCurrentTime();
+        })</script>
+        <svg id=paused onload="this.pauseAnimations();held=this.getCurrentTime();beforeWindow=performance.getEntriesByType('navigation')[0].loadEventStart"></svg>
+        <svg id=other></svg>
+        """, url)
+    p.wait(.Load, 2000)?
+    assert p.evaluate("beforeWindow===0 && paused.animationsPaused() && running===held && atLoad>=held")? == "true"
+}
+
+test "markup: peer imports notify open details in the importing document" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var L=[], d=document.querySelector('iframe').contentDocument;
+        var section=d.createElement('section');
+        section.innerHTML='<details open></details>';
+        var copy=document.importNode(section,true);
+        copy.firstChild.addEventListener('toggle', e=>L.push(e.oldState+e.newState));
+        document.body.append(copy)
+        """)?
+    p.wait_for_function("L.length>0", 1500)?
+    assert p.evaluate("L.join(' ')")? == "\"closedopen\""
+}
+
+test "markup: nested drawings load in closing order across siblings" {
+    let drawings = "<svg><svg onload='L.push(1)'><g><svg onload='L.push(2)'/></g><svg onload='L.push(3)'/></svg><svg onload='L.push(4)'/></svg>"
+    assert heard(drawings, "2 3 1 4 ready window")? == "\"2 3 1 4 ready window\""
+    assert tasks("<div id=d></div><script>d.innerHTML=\"$drawings\";L.push('sync')</script>", 5)? == "\"2 3 1 4 sync\""
+}
+
+test "markup: inspecting template contents leaves details inert until later insertion" {
+    assert tasks("<p><template id=t><details open>x</details></template><script>let f=t.content;f.firstChild.addEventListener('toggle',()=>L.push('open'));addEventListener('load',()=>{L.push('insert');document.body.append(f)})</script>", 2)? == "\"insert open\""
+}
+
+test "markup: an open SVG waits across writes while its closed children load" {
+    let p = input_page("<p>start")?
+    defer p.close()
+    let _ = p.evaluate("var L=[];document.open();document.write('<svg><svg onload=L.push(1)><svg onload=L.push(2)></svg>')")?
+    let _ = script_tasks(mut p)
+    assert p.evaluate("L.join(' ')")? == "\"2\""
+    let _ = p.evaluate("document.write('<svg onload=L.push(3)></svg></svg></svg>');document.close()")?
+    p.wait(.Load, 2000)?
+    assert p.evaluate("L.join(' ')")? == "\"2 3 1\""
+}
+
+test "markup: a detached toggle consumes the deferred template toggle" {
+    assert tasks("""
+        <p><template id=t><details open></details></template>
+        <script>
+        const box=document.createElement('div'), d=t.content.firstChild;
+        box.append(d);
+        d.addEventListener('toggle', e=>L.push(e.oldState+e.newState));
+        d.open=false;
+        d.open=true;
+        setTimeout(()=>{ document.body.append(box); L.push('insert') }, 0);
+        </script>
+        """, 2)? == "\"openopen insert\""
+}

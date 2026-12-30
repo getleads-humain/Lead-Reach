@@ -1,0 +1,103 @@
+namespace app
+
+priv fn bidi_open(mut f: Front, i: u64, path: str, key: str) needs { std.sys.Poll, Sys } {
+    if path != "/session" && path != "/" {
+        if !path.starts_with("/session/") { http_answer(mut f, i, 404, "text/plain", "Unknown path"); return }
+        let d = driver_index(f, path[9..]) ?? { driver_fail(mut f, i, -1, invalid_session()); return }
+        if !f.drivers[d].socket { driver_fail(mut f, i, -1, invalid_session()); return }
+        f.peers[i].driver = f.drivers[d].id.clone()
+    }
+    f.peers[i].ws = true
+    f.peers[i].bidi = true
+    f.peers[i].tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_accept(key)}\r\n\r\n")
+    flush_peer(mut f, i)
+}
+
+priv fn bidi_message(mut f: Front, i: u64, body: [u8]) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let v = std.json.decode_value_bytes(body, 64) ?? .Null
+    let id = j_at(v, "id").as_i64() ?? -1
+    let params = j_at(v, "params")
+    if id < 0 || id > 9007199254740991 || !params.is_object() || !j_at(v, "method").is_str() {
+        driver_fail(mut f, i, id, invalid_arg("Expected command id, method and params"))
+        return
+    }
+    match try bidi_command(mut f, i, id, j_str(v, "method"), params) {
+        .Ok(.Some(r)) => driver_reply(mut f, i, id, r)
+        .Ok(.None) => {}
+        .Err(e) => driver_fail(mut f, i, id, e)
+    }
+}
+
+priv fn bidi_command(mut f: Front, i: u64, id: i64, op: str, v: std.json.Value) -> Option<str> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { DriverError } {
+    if op == "session.status" { return .Some("{\"ready\":${f.peers[i].driver == ""},\"message\":\"blood-browser\"}") }
+    if op == "session.new" {
+        if f.peers[i].driver != "" { fail wd_error("session not created", "Already connected") }
+        if f.calls.len() >= MAX_CALLS { fail wd_error("session not created","Command limit") }
+        if f.cfg.bidi { return join_shared(mut f, i, id, j_at(v, "capabilities"))? }
+        let result = driver_new(mut f, j_at(v, "capabilities"), true, "")?
+        let n = f.drivers.len() - 1
+        f.drivers[n].owner_tag = f.peers[i].tag
+        f.peers[i].driver = f.drivers[n].id.clone()
+        // The first page and a newly created sibling can run in either
+        // order. Wait behind Runtime.enable on the initial transport, as
+        // for browsingContext.create. Never send the session ID to a page.
+        let t = driver_target(f,n,f.drivers[n].current)?
+        driver_send(mut f,n,i,id,t,"driver.ready",.Null)?
+        let last = f.calls.len()-1
+        f.calls[last].opening = result
+        return .None
+    }
+    let d = driver_index(f, f.peers[i].driver)?
+    if f.drivers[d].shared && op is "session.end" | "browser.close" {
+        if op == "browser.close" { f.quit = true }
+        leave_shared(mut f, i, d)
+        f.peers[i].closing = true
+        return .Some("{}")
+    }
+    if op == "session.end" || op == "browser.close" { driver_end(mut f, d); return .Some("{}") }
+    if op is "storage.getCookies" | "storage.setCookie" | "storage.deleteCookies" { return .Some(driver_cookies(mut f, d, op, v)?) }
+    validate_bidi(f, d, op, v)?
+    if op == "permissions.setPermission" { return .Some(driver_grant(mut f,d,v,true)?) }
+    if op == "goog:cdp.getSession" {
+        let t = bidi_target(f,d,wd_string(v,"context")?)?
+        return .Some("{\"session\":${q(f.targets[t].id)}}")
+    }
+    if op == "goog:cdp.sendCommand" { return bridge_command(mut f,i,d,id,v)? }
+    if op == "network.setCacheBehavior" || op == "userAgentClientHints.setClientHintsOverride" || op.starts_with("emulation.") || op == "browsingContext.setViewport" && j_has(v,"userContexts") { return emulate(mut f,i,d,id,op,v)? }
+    if op.starts_with("network.") { return bidi_network(mut f, i, d, id, op, v)? }
+    if op == "script.getRealms" && !f.drivers[d].worlds.is_empty() { return .Some(driver_realms(f,d,v)?) }
+    if op is "webExtension.install" | "webExtension.uninstall" { return .Some(bidi_addon(mut f,d,op,v)?) }
+    if op == "browsingContext.close" && j_bool(v,"promptUnload",false) {
+        let ctx = wd_string(v,"context")?
+        let t = bidi_target(f,d,ctx)?
+        if ctx != f.targets[t].id { fail invalid_arg("Expected top-level context") }
+        driver_send(mut f,d,i,id,t,"driver.beforeClose",v)?
+        return .None
+    }
+    if op == "browsingContext.create" {
+        // Wait for the new page's initial realm before answering create.
+        let result = bidi_browser(mut f,i,d,op,v)?
+        let info = std.json.Value.parse(result) ?? fail no_frame()
+        let t = driver_target(f,d,j_str(info,"context"))?
+        driver_send(mut f,d,i,id,t,"driver.ready",info)?
+        return .None
+    }
+    if op.starts_with("session.") || op.starts_with("browser.") || op is "browsingContext.getTree" | "browsingContext.close" | "browsingContext.activate" {
+        return .Some(bidi_browser(mut f, i, d, op, v)?)
+    }
+    if op is "script.addPreloadScript" | "script.removePreloadScript" { return bidi_preload(mut f,i,d,id,op,v)? }
+    let ctx = if op.starts_with("script.") { j_str(j_at(v, "target"), "context") } else { j_str(v, "context") }
+    if op.starts_with("script.") && ctx == "" {
+        let target = j_at(v, "target")
+        if j_has(target, "realm") { ctx = j_str(target, "realm").split(".")[0].clone() }
+        else if op == "script.getRealms" { ctx = j_str(v, "context"); if ctx == "" { ctx = f.drivers[d].current.clone() } }
+    }
+    if ctx == "" {
+        if v.get_view("context").is_some() || j_at(v,"target").get_view("context").is_some() { fail no_frame() }
+        fail wd_error("unknown command", op)
+    }
+    let t = bidi_target(f,d,ctx)?
+    if op == "browsingContext.handleUserPrompt" { return handle_dialog(mut f, t, d, op, v)? }
+    driver_send(mut f, d, i, id, t, op, v)?
+    .None
+}

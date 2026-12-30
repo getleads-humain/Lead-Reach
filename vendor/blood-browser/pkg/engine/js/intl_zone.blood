@@ -1,0 +1,147 @@
+namespace js
+
+priv fn ic_offset_name(offset: i64, long: bool) -> str {
+    let sign = if offset < 0 { "-" } else { "+" }
+    let magnitude = if offset < 0 { -offset } else { offset }
+    let h = ic_pad("${magnitude/60}",if long { 2 } else { 1 })
+    if !long && magnitude%60 == 0 { return "$sign$h" }
+    "$sign$h:${ic_pad("${magnitude%60}",2)}"
+}
+
+priv fn ic_fixed_zone(s: str) -> i64 {
+    if s.len() < 3 || (s.byte(0) != '-' && s.byte(0) != '+') { return 2000 }
+    let b = base.own(s[1..]).replace(":","")
+    if (s.len() != 3 && s.len() != 5 && !(s.len() == 6 && s.byte(3) == ':')) ||
+        (b.len() != 2 && b.len() != 4) || !ic_digits(b) { return 2000 }
+    let h = std.num.parse_i64(b[..2]) ?? 24
+    let m = std.num.parse_i64(b[2..]) ?? 0
+    if h >= 24 || m >= 60 { return 2000 }
+    (h*60+m)*(if s.byte(0) == '-' { -1 } else { 1 })
+}
+
+// A link has a case-normalized identifier of its own. Only offset and
+// display-name lookup should use the linked zone instead.
+priv fn ic_zone_link(name: str) -> Option<(str,str)> {
+    if name.len() > 80 || name.contains(" ") || name.contains(":") { return .None }
+    let entry = ic_alias(IC_ZONE_ALIAS,name)
+    if entry == name { return .None }
+    let pair = entry.split(",")
+    .Some((pair[0].clone(),pair[1].clone()))
+}
+
+priv fn ic_zone_target(identifier: str) -> str {
+    if ic_zone_link(std.text.ascii_lower_str(identifier)) is .Some(pair) { return pair.1 }
+    base.own(identifier)
+}
+
+priv fn ic_zone(mut rt: Runtime, o: Value) -> str fails { Throw } {
+    ic_zone_target(ic_zone_identifier(mut rt,o)?)
+}
+
+priv fn ic_zone_identifier(mut rt: Runtime, o: Value) -> str fails { Throw } {
+    let v = ic_read(mut rt,o,"timeZone")?
+    if v.is_undefined() {
+        if rt.host.tools.zone_name.is_empty() { return "UTC" }
+        v = rt.str(rt.host.tools.zone_name)
+    }
+    let name = std.text.ascii_lower_str(rt.to_text(v)?)
+    if name == "utc" { return "UTC" }
+    let offset = ic_fixed_zone(name)
+    if offset != 2000 { return ic_offset_name(offset,true) }
+    if name.starts_with("etc/gmt+") || name.starts_with("etc/gmt-") {
+        let n = std.num.parse_i64(name[8..]) ?? 99
+        if n > 0 && n <= (if name.byte(7) == '+' { 12 } else { 14 }) && name[8..] == "$n" {
+            return "Etc/GMT${name[7..]}"
+        }
+    }
+    if ic_zone_link(name) is .Some(pair) { return pair.0 }
+    if name.len() <= 80 {
+        for t in IC_TIMEZONE.split(" ") {
+            if std.text.ascii_lower_str(t) == name { return t.clone() }
+        }
+    }
+    fail rt.range_error("Invalid time zone")
+}
+
+/// Other names of a time zone, spelled as its file may be: systems keep old names in a package of
+/// their own.
+pub fn zone_spellings(name: str) -> Vec<str> {
+    let main = ic_zone_target(name)
+    let out: Vec<str> = []
+    if main != name { out.push(main.clone()) }
+    let key = std.text.ascii_lower_str(main)
+    for entry in IC_ZONE_ALIAS.split(" ") {
+        let dot = entry.find(":") ?? continue
+        let pair = base.own(entry[dot+1..]).split(",")
+        if std.text.ascii_lower_str(pair[1]) == key { out.push(pair[0].clone()) }
+    }
+    out
+}
+
+/// Minutes east of UTC that `GMT+10:00` and the like say, `None` for anything else.
+pub fn zone_offset(name: str) -> Option<i64> {
+    if !name.starts_with("GMT") && !name.starts_with("UTC") && !name.starts_with("+") && !name.starts_with("-") { return .None }
+    let rest = if name.starts_with("GMT") || name.starts_with("UTC") { base.own(name[3..]) } else { base.own(name) }
+    let m = ic_fixed_zone(rest)
+    if m == 2000 { .None } else { .Some(m) }
+}
+
+priv fn ic_zone_id(name: str) -> i64 {
+    if name == "UTC" { return 0 }
+    if name.starts_with("Etc/GMT") { return -(std.num.parse_i64(name[7..]) ?? 0)*60 }
+    let fixed = ic_fixed_zone(name)
+    if fixed != 2000 { return fixed }
+    let ix = ic_index(IC_TIMEZONE,name)
+    2000+(std.num.parse_i64(IC_ZIDS.split(" ").get(ix) ?? "0") ?? 0)
+}
+
+// Only the selected zone's stream is read. A byte addresses the most
+// frequent spans / UTC offsets; !decimal! escapes an uncommon value.
+priv fn ic_tz_field(s: str, mut i: u64, table: Vec<str>) -> i64 {
+    if i >= s.len() { return 0 }
+    let code = s.byte(i)
+    i += 1
+    if code != '!' { return std.num.parse_i64(table[code-35]) ?? 0 }
+    let start = i
+    i = s.find_from("!",i) ?? s.len()
+    let n = std.num.parse_i64(s[start..i]) ?? 0
+    i += 1
+    n
+}
+
+priv fn ic_offset(zone: i64, ms: i64) -> i64 {
+    if zone < 2000 { return zone }
+    let s = ic_history((zone-2000).to_u64())
+    let i = s.find(" ") ?? s.len()
+    let value = std.num.parse_i64(s[..i]) ?? 0
+    i += 1
+    let minute: i64 = 0
+    let spans = IC_SPANS.split(" ")
+    let offsets = IC_OFFSETS.split(" ")
+    while i < s.len() {
+        minute += ic_tz_field(s,mut i,spans)
+        if minute*60000 > ms { break }
+        value = ic_tz_field(s,mut i,offsets)
+    }
+    value
+}
+
+priv const IC_ZTYPES: str = "short long shortOffset longOffset shortGeneric longGeneric"
+
+priv fn ic_zone_label(c: IC, zone_type: str, offset: i64, data: Vec<str>) -> str {
+    let zone = ic_zone_target(ic(c,"timeZone"))
+    let k = ic_index(IC_ZTYPES,zone_type)
+    if zone == "UTC" && k < 6 { return data[66+k].clone() }
+    let city = ic_index(IC_CITIES,zone)
+    if city < 21 && k != 2 && k != 3 {
+        let labels = ic_zlabels(c.id).split("|")
+        let idx = city*8+(if k >= 4 { k-2 } else { k })*2
+        if idx+1 < labels.len() {
+            let summer = labels[idx+1] != "" && offset == ic_offset(ic_num(c,"_zone"),1751328000000)
+            return labels[if summer { idx+1 } else { idx }].clone()
+        }
+    }
+    let prefix = if data[68].starts_with("UTC") { "UTC" } else { "GMT" }
+    if offset == 0 && !zone.starts_with("+") { return prefix }
+    "$prefix${ic_offset_name(offset,k%2==1)}"
+}

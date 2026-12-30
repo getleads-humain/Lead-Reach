@@ -1,0 +1,373 @@
+/// `IntersectionObserver`.
+///
+/// The implicit root is the viewport, so what's below the fold isn't intersecting until it's scrolled
+/// to. A picture of the whole page (`PageOptions.load_lazy`) shows everything: there the implicit root
+/// is the whole page.
+namespace web
+
+@derive(Copy)
+priv struct Seen { node: base.NodeId, index: i32 = -1, inside: bool = false, visible: bool = false, sent: f64 = 0.0 }
+@derive(Copy, Eq)
+pub struct Margin { pub v: f32 = 0.0, pub pct: bool = false }
+pub struct IntersectionObserver {
+    pub callback: js.Value = js.UNDEFINED
+    /// The element or document to intersect with, `NO_NODE` for the viewport.
+    pub root: base.NodeId = base.NO_NODE
+    pub margin: [Margin; 4] = [Margin {}; 4]
+    pub scroll_margin: [Margin; 4] = [Margin {}; 4]
+    pub thresholds: Vec<f64> = []
+    pub delay: i32 = 0
+    pub track: bool = false
+    priv targets: Vec<Seen> = []
+    pub queue: Vec<js.Value> = []
+}
+pub fn IntersectionObserver.trace(o: IntersectionObserver, mut m: Trace) {
+    m.value(o.callback)
+    for v in o.queue { m.value(v) }
+}
+pub struct IntersectionObserverEntry {
+    pub time: f64 = 0.0
+    pub root_bounds: js.Value = js.NULL
+    pub rect: js.Value = js.UNDEFINED
+    pub shared: js.Value = js.UNDEFINED
+    pub inside: bool = false
+    pub visible: bool = false
+    pub ratio: f64 = 0.0
+    pub target: base.NodeId = base.NO_NODE
+}
+pub fn IntersectionObserverEntry.trace(e: IntersectionObserverEntry, mut m: Trace) {
+    m.value(e.root_bounds)
+    m.value(e.rect)
+    m.value(e.shared)
+}
+
+/// `rootMargin`: one to four absolute lengths or percentages.
+priv fn margins(text: str) -> Option<[Margin; 4]> {
+    let v: Vec<Margin> = []
+    let s = css.tokenize(text)
+    for i in 0..s.toks.len() - 1 {
+        let t = s.toks[i]
+        match t.kind {
+            .Ws => {}
+            .Pct => v.push(Margin { v: t.num.to_f32(), pct: true })
+            .Dim => {
+                if !(t.unit is .Px | .Cm | .Mm | .Q | .In | .Pt | .Pc) { return .None }
+                let px = css.absolute(t.num, t.unit)?
+                v.push(Margin { v: std.f64.floor(px).to_f32() })
+            }
+            .Num if t.num == 0.0 => v.push(Margin {})
+            _ => return .None
+        }
+    }
+    if v.is_empty() { return .Some([Margin {}; 4]) }
+    if v.len() > 4 { return .None }
+    // Missing sides copy the opposite one, as in `margin`.
+    if v.len() == 1 { v.push(v[0]) }
+    if v.len() == 2 { v.push(v[0]) }
+    if v.len() == 3 { v.push(v[1]) }
+    .Some([v[0], v[1], v[2], v[3]])
+}
+priv fn margin_text(m: [Margin; 4]) -> str {
+    let out = ""
+    for i in 0..4 {
+        if i > 0 { out.push(" ") }
+        out.push(css.num_text(m[i].v.to_f64()))
+        out.push(if m[i].pct { "%" } else { "px" })
+    }
+    out
+}
+priv fn widened(r: base.Rect, m: [Margin; 4]) -> base.Rect {
+    let t = if m[0].pct { r.h * m[0].v / 100.0 } else { m[0].v }
+    let e = if m[1].pct { r.w * m[1].v / 100.0 } else { m[1].v }
+    let b = if m[2].pct { r.h * m[2].v / 100.0 } else { m[2].v }
+    let l = if m[3].pct { r.w * m[3].v / 100.0 } else { m[3].v }
+    base.Rect { x: r.x - l, y: r.y - t, w: r.w + l + e, h: r.h + t + b }
+}
+
+pub fn IntersectionObserver_new(mut rt: js.Runtime, callback: js.Value, options: IntersectionObserverInit) -> Handle fails { js.Throw } {
+    let .Some(margin) = margins(options.root_margin) else { fail dom_error(mut rt, "SyntaxError", "rootMargin must be specified in pixels or percent.") }
+    let .Some(scroll_margin) = margins(options.scroll_margin) else { fail dom_error(mut rt, "SyntaxError", "scrollMargin must be specified in pixels or percent.") }
+    let thresholds: Vec<f64> = match options.threshold { .Double(x) => [x], .DoubleList(xs) => xs.clone() }
+    for x in thresholds { if !(x >= 0.0 && x <= 1.0) { fail rt.range_error("Threshold values must be numbers between 0 and 1") } }
+    thresholds.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    if thresholds.is_empty() { thresholds.push(0.0) }
+    if options.track_visibility && options.delay < 100 { fail dom_error(mut rt, "NotSupportedError", "Visibility tracking requires a delay of at least 100ms.") }
+    let delay = std.num.max(0, options.delay)
+    let root = base.NO_NODE
+    if options.root is .Some(r) { root = match r { .Element(n) => n, .Document(n) => n } }
+    add_intersection_observer(mut rt, IntersectionObserver { callback, root, margin, scroll_margin, thresholds: move thresholds, delay, track: options.track_visibility })
+}
+priv fn io(rt: js.Runtime, this: Handle) -> view IntersectionObserver { rt.host.slots.intersection_observer.at[this.ix] }
+pub fn IntersectionObserver_root(rt: js.Runtime, this: Handle) -> base.NodeId { io(rt, this).root }
+pub fn IntersectionObserver_root_margin(rt: js.Runtime, this: Handle) -> str { margin_text(io(rt, this).margin) }
+pub fn IntersectionObserver_scroll_margin(rt: js.Runtime, this: Handle) -> str { margin_text(io(rt, this).scroll_margin) }
+pub fn IntersectionObserver_thresholds(rt: js.Runtime, this: Handle) -> Vec<f64> { io(rt, this).thresholds.clone() }
+pub fn IntersectionObserver_delay(rt: js.Runtime, this: Handle) -> i32 { io(rt, this).delay }
+pub fn IntersectionObserver_track_visibility(rt: js.Runtime, this: Handle) -> bool { io(rt, this).track }
+pub fn IntersectionObserver_observe(mut rt: js.Runtime, this: Handle, target: base.NodeId) {
+    for t in io(rt, this).targets { if t.node == target { return } }
+    rt.host.slots.intersection_observer.at[this.ix].targets.push(Seen { node: target })
+    watch(mut rt, .Intersection, this, true)
+    observed(mut rt)
+}
+pub fn IntersectionObserver_unobserve(mut rt: js.Runtime, this: Handle, target: base.NodeId) {
+    rt.host.slots.intersection_observer.at[this.ix].targets.retain { t => t.node != target }
+    if io(rt, this).targets.is_empty() { watch(mut rt, .Intersection, this, false) }
+}
+pub fn IntersectionObserver_disconnect(mut rt: js.Runtime, this: Handle) {
+    if !rt.host.html_api.bridge.twins.is_empty() { let o = wrap_intersection_observer(mut rt, this); far_disconnect(mut rt, o, CLS_INTERSECTION_OBSERVER) }
+    rt.host.slots.intersection_observer.at[this.ix].targets.clear()
+    watch(mut rt, .Intersection, this, false)
+}
+pub fn IntersectionObserver_take_records(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let q = std.mem.take(mut rt.host.slots.intersection_observer.at[this.ix].queue)
+    rt.new_array(q)
+}
+
+/// Like `Rect.intersect`, but touching edges still meet: a rectangle without area, not nothing.
+priv fn meet(a: base.Rect, b: base.Rect) -> Option<base.Rect> {
+    let x0 = std.f32.max(a.x, b.x)
+    let y0 = std.f32.max(a.y, b.y)
+    let x1 = std.f32.min(a.right(), b.right())
+    let y1 = std.f32.min(a.bottom(), b.bottom())
+    if x1 < x0 || y1 < y0 { return .None }
+    .Some(base.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+priv fn clips(h: Host, b: u32) -> bool {
+    let s = h.view.tree.boxes[b].style
+    if s >= h.view.styles.pool.len() || h.view.tree.boxes[b].kind is .Inline { return false }
+    let n = h.view.tree.boxes[b].node
+    if n.is_some() && viewport_takes(h, n) { return false }
+    let p: view css.ComputedStyle = h.view.styles.pool[s]
+    !(p.overflow_x is .Visible) || !(p.overflow_y is .Visible) || p.contain & 4 != 0
+}
+priv fn padding_rect(h: Host, b: u32) -> base.Rect {
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    base.Rect { x: x.border.l, y: x.border.t, w: x.w - x.border.l - x.border.r, h: x.h - x.border.t - x.border.b }
+}
+/// The rectangle of the root in client coordinates, with its margins. `None` when it isn't laid out.
+priv fn root_rect(h: Host, o: IntersectionObserver) -> Option<base.Rect> {
+    if o.root.is_none() || o.root == h.doc.root {
+        let r = base.Rect { x: 0.0, y: 0.0, w: h.view.size.w, h: h.view.size.h }
+        if h.o.load_lazy {
+            r = base.Rect { x: 0.0 - h.view.scroll.x, y: 0.0 - h.view.scroll.y, w: std.f32.max(r.w, h.view.tree.page.w), h: std.f32.max(r.h, h.view.tree.page.h) }
+        }
+        return .Some(root_margins(r, o, h.view.tree.page.h > h.view.size.h || h.view.tree.page.w > h.view.size.w))
+    }
+    let b = if o.root.ix < h.view.tree.of_node.len() { h.view.tree.of_node[o.root.ix] } else { layout.NONE }
+    if !has_padding_box(h, b) { return .None }
+    let own = if clips(h, b) { padding_rect(h, b) } else { base.Rect { x: 0.0, y: 0.0, w: h.view.tree.boxes[b].w, h: h.view.tree.boxes[b].h } }
+    .Some(map_bounds(box_matrix(h, b, layout.NONE), root_margins(own, o, scrolls(h, o.root))))
+}
+/// Both percentages resolve against the unexpanded root.
+priv fn root_margins(r: base.Rect, o: IntersectionObserver, scrollable: bool) -> base.Rect {
+    let a = widened(r, o.margin)
+    if !scrollable { return a }
+    let b = widened(r, o.scroll_margin)
+    base.Rect { x: a.x + (b.x - r.x), y: a.y + (b.y - r.y), w: a.w + (b.w - r.w), h: a.h + (b.h - r.h) }
+}
+
+/// Clip in the ancestor's own coordinates, before its transform. A
+/// scrollMargin can extend a scrollport but cannot open up a clip-path.
+priv fn observer_clip(h: Host, b: u32, o: IntersectionObserver, r: base.Rect, overflow: bool) -> Option<base.Rect> {
+    let id = box_style(h, b)
+    if id >= h.view.styles.pool.len() { return .Some(r) }
+    let box: view layout.LBox = h.view.tree.boxes[b]
+    let out = r
+    if overflow && clips(h, b) {
+        let clip = padding_rect(h, b)
+        if box.node.is_some() && scrolls(h, box.node) { clip = widened(clip, o.scroll_margin) }
+        out = meet(out, clip)?
+    }
+    let path: view str = h.view.styles.pool[id].clip_path
+    if path.starts_with("inset(") && path.ends_with(")") {
+        let inset = base.own(path[6..path.len()-1])
+        let parts = inset.split(" round ")
+        if margins(parts[0]) is .Some(m) {
+            let edges = m
+            for i in 0..4 { edges[i].v = 0.0 - edges[i].v }
+            out = meet(out, widened(base.Rect { x: 0.0, y: 0.0, w: box.w, h: box.h }, edges))?
+        }
+    }
+    .Some(out)
+}
+
+/// What shows of the target inside the root, in client coordinates.
+priv fn shared_rect(h: Host, o: IntersectionObserver, target: base.NodeId, bounds: base.Rect) -> Option<base.Rect> {
+    let b = h.view.tree.of_node[target.ix]
+    let explicit = o.root.is_some() && o.root != h.doc.root
+    let top = if explicit { h.view.tree.of_node[o.root.ix] } else { layout.NONE }
+    if explicit && (o.root == target || !host_including_ancestor(h.doc, o.root, target)) { return .None }
+    let inline = h.view.tree.boxes[b].kind is .Inline | .Text | .Break
+    let at = if inline { line_owner(h, b) } else { b }
+    if at == layout.NONE { return .None }
+    let r = if inline { bounds_of(frag_rects(h, b, at)) } else { base.Rect { x: 0.0, y: 0.0, w: h.view.tree.boxes[b].w, h: h.view.tree.boxes[b].h } }
+    // Inline fragments are relative to the line owner's unscrolled content.
+    if inline { r = r.offset(-h.view.tree.boxes[at].scroll_x, -h.view.tree.boxes[at].scroll_y) }
+    r = observer_clip(h, at, o, r, inline && at != top)?
+    while at != top {
+        r = map_bounds(box_matrix_step(h, at), r)
+        let up = h.view.tree.boxes[at].origin
+        if up == layout.NONE { break }
+        if up == 0 {
+            if explicit { return .None }
+            r = r.offset(0.0 - h.view.scroll.x, 0.0 - h.view.scroll.y)
+            break
+        }
+        // In the coordinates of `up`, scrolled.
+        r = r.offset(0.0 - h.view.tree.boxes[up].scroll_x, 0.0 - h.view.tree.boxes[up].scroll_y)
+        r = observer_clip(h, up, o, r, up != top)?
+        at = up
+    }
+    if explicit { r = map_bounds(box_matrix(h, top, layout.NONE), r) }
+    meet(r, bounds)
+}
+/// From a box's own coordinates to those of its origin, before scrolling.
+priv fn box_matrix_step(h: Host, b: u32) -> base.Affine {
+    let place = moved(h.view.tree.boxes[b].x, h.view.tree.boxes[b].y)
+    if own_transform(h, b) is .Some(t) { place.mul(t) } else { place }
+}
+
+priv fn intersection_step(mut rt: js.Runtime, stamp: f64) {
+    let list = watchers_of(rt.host, .Intersection)
+    if list.is_empty() { return }
+    rt.host.layout_for("intersection")
+    let framed = rt.host.view.parent != NO_SLOT && !rt.host.o.load_lazy
+    let window: Option<base.Rect> = if framed { seen_window(mut rt.host, 0) } else { .None }
+    for o in list {
+        for i in 0..rt.host.slots.intersection_observer.at[o.ix].targets.len() { look(mut rt, o, i, stamp, framed, window) }
+    }
+    for o in list {
+        let q = std.mem.take(mut rt.host.slots.intersection_observer.at[o.ix].queue)
+        if q.is_empty() { continue }
+        let f = io(rt, o).callback
+        let me = wrap_intersection_observer(mut rt, o)
+        let entries = rt.new_array(q)
+        if rt.host.o.trace_turns { mark_turn(mut rt.host, "intersection", o.ix.to_u64()) }
+        let _ = rt.call(f, me, [entries, me]) catch { js.Throw { v } => { report_event_error(mut rt, v); js.UNDEFINED } }
+        settle(mut rt)
+    }
+}
+/// What of this document's viewport shows in the windows and scrollers around its frame: the implicit root is the
+/// viewport of the page, not of the frame. `None` when nothing does.
+priv fn seen_window(mut h: Host, depth: u32) -> Option<base.Rect> {
+    let own = base.Rect { x: 0.0, y: 0.0, w: h.view.size.w, h: h.view.size.h }
+    if h.view.parent == NO_SLOT || depth > 32 { return .Some(own) }
+    let back = h.at
+    let owner = h.view.owner
+    let up = h.view.parent
+    h.enter(up)
+    let around: Option<base.Rect> = if connected(h.doc, owner) { seen_window(mut h, depth + 1) } else { .None }
+    let shows: Option<base.Rect> = .None
+    if around is .Some(port) && frame_matrix(mut h, owner) is .Some(m) && turned_back(m) is .Some(inverse) {
+        if shared_rect(h, IntersectionObserver {}, owner, port) is .Some(r) { shows = .Some(map_bounds(inverse, r)) }
+    }
+    h.enter(back)
+    if shows is .Some(r) { meet(own, r) } else { .None }
+}
+
+priv fn look(mut rt: js.Runtime, o: Handle, i: u64, stamp: f64, framed: bool, window: Option<base.Rect>) {
+    let t = rt.host.slots.intersection_observer.at[o.ix].targets[i]
+    let zero = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let rect = zero
+    let bounds = zero
+    let shared = zero
+    let inside = false
+    let shown = t.node.ix < rt.host.view.tree.of_node.len() && rt.host.view.tree.of_node[t.node.ix] != layout.NONE && connected(rt.host.doc, t.node)
+    if shown {
+        rect = bounding_rect(mut rt.host, t.node)
+        if root_rect(rt.host, io(rt, o)) is .Some(r) {
+            bounds = r
+            let part = shared_rect(rt.host, io(rt, o), t.node, bounds)
+            let implicit = io(rt, o).root.is_none()
+            if framed && implicit && part is .Some(s) { part = if window is .Some(w) { meet(s, w) } else { .None } }
+            if part is .Some(s) { shared = s; inside = true }
+        }
+    }
+    let area = rect.w.to_f64() * rect.h.to_f64()
+    let ratio: f64 = if !inside { 0.0 } else if area > 0.0 { std.f64.min(shared.w.to_f64() * shared.h.to_f64() / area, 1.0) } else { 1.0 }
+    let index: i32 = 0
+    if inside { for x in io(rt, o).thresholds { if x <= ratio { index += 1 } } }
+    // Inside, but under the first threshold: not intersecting as far as the page is told.
+    if inside && index == 0 && io(rt, o).thresholds[0] > ratio { inside = false }
+    let track = io(rt, o).track
+    let visible = track && inside && target_visible(mut rt.host, t.node, shared)
+    if index == t.index && inside == t.inside && visible == t.visible { return }
+    // A changed target is checked again at its deadline, not polled
+    // every frame. Recompute then rather than sending a stale rectangle.
+    let left = t.sent + io(rt, o).delay.to_f64() - stamp
+    if t.index >= 0 && left > 0.0 { rt.host.request_frame(left); return }
+    rt.host.slots.intersection_observer.at[o.ix].targets[i] = Seen { node: t.node, index, inside, visible, sent: stamp }
+    let a = new_rect(mut rt, bounds, CLS_DOM_RECT_READ_ONLY)
+    let b = new_rect(mut rt, rect, CLS_DOM_RECT_READ_ONLY)
+    let c = new_rect(mut rt, shared, CLS_DOM_RECT_READ_ONLY)
+    let e = IntersectionObserverEntry {
+        time: stamp, root_bounds: wrap_dom_rect_read_only(mut rt, a), rect: wrap_dom_rect_read_only(mut rt, b)
+        shared: wrap_dom_rect_read_only(mut rt, c), inside, visible, ratio, target: t.node
+    }
+    let h = add_intersection_observer_entry(mut rt, move e)
+    let v = wrap_intersection_observer_entry(mut rt, h)
+    rt.host.slots.intersection_observer.at[o.ix].queue.push(v)
+}
+
+priv fn rect_from(mut rt: js.Runtime, r: DOMRectInit) -> js.Value {
+    let h = DOMRectReadOnly_new(mut rt, r.x, r.y, r.width, r.height)
+    wrap_dom_rect_read_only(mut rt, h)
+}
+pub fn IntersectionObserverEntry_new(mut rt: js.Runtime, init: IntersectionObserverEntryInit) -> Handle {
+    let root_bounds = if init.root_bounds is .Some(r) { rect_from(mut rt, r) } else { js.NULL }
+    let rect = rect_from(mut rt, init.bounding_client_rect)
+    let shared = rect_from(mut rt, init.intersection_rect)
+    add_intersection_observer_entry(mut rt, IntersectionObserverEntry { time: init.time, root_bounds, rect, shared, inside: init.is_intersecting, visible: init.is_visible, ratio: init.intersection_ratio, target: init.target })
+}
+priv fn seen(rt: js.Runtime, this: Handle) -> view IntersectionObserverEntry { rt.host.slots.intersection_observer_entry.at[this.ix] }
+priv fn rect_handle(rt: js.Runtime, v: js.Value) -> Handle { if v.is_object() { Handle { ix: unwrap(rt, v).ix } } else { NO_HANDLE } }
+pub fn IntersectionObserverEntry_time(rt: js.Runtime, this: Handle) -> f64 { seen(rt, this).time }
+pub fn IntersectionObserverEntry_root_bounds(rt: js.Runtime, this: Handle) -> Handle { rect_handle(rt, seen(rt, this).root_bounds) }
+pub fn IntersectionObserverEntry_bounding_client_rect(rt: js.Runtime, this: Handle) -> Handle { rect_handle(rt, seen(rt, this).rect) }
+pub fn IntersectionObserverEntry_intersection_rect(rt: js.Runtime, this: Handle) -> Handle { rect_handle(rt, seen(rt, this).shared) }
+pub fn IntersectionObserverEntry_is_intersecting(rt: js.Runtime, this: Handle) -> bool { seen(rt, this).inside }
+pub fn IntersectionObserverEntry_is_visible(rt: js.Runtime, this: Handle) -> bool { seen(rt, this).visible }
+pub fn IntersectionObserverEntry_intersection_ratio(rt: js.Runtime, this: Handle) -> f64 { seen(rt, this).ratio }
+pub fn IntersectionObserverEntry_target(rt: js.Runtime, this: Handle) -> base.NodeId { seen(rt, this).target }
+
+/// Only visibility observers pay for paint-order checks. Translation and
+/// uniform upscaling are safe; filters and translucent ancestors are not.
+/// Probe the centre and corners of the visible portion. This approximates
+/// occlusion: thin objects between probes and non-box ink can be missed.
+priv fn target_visible(mut h: Host, n: base.NodeId, r: base.Rect) -> bool {
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let b = h.view.tree.of_node[n.ix]
+    let m = box_matrix(h, b, layout.NONE)
+    if m.a < 1.0 || m.a != m.d || m.b != 0.0 || m.c != 0.0 { return false }
+    let at = b
+    while at != layout.NONE {
+        let id = box_style(h, at)
+        if id < h.view.styles.pool.len() {
+            let style: view css.ComputedStyle = h.view.styles.pool[id]
+            if style.opacity != 1.0 || !style.filters.is_empty() || !style.backdrop_filters.is_empty() { return false }
+            if at == b && !(h.view.styles.texts[style.text].visibility is .Visible) { return false }
+        }
+        at = h.view.tree.boxes[at].parent
+    }
+    let dx = std.f32.min(r.w * 0.5, 0.5)
+    let dy = std.f32.min(r.h * 0.5, 0.5)
+    for p in [(r.x + r.w * 0.5, r.y + r.h * 0.5), (r.x + dx, r.y + dy), (r.right() - dx, r.y + dy),
+              (r.x + dx, r.bottom() - dy), (r.right() - dx, r.bottom() - dy)] {
+        let list = hits_at(mut h, p.0, p.1)
+        let i = list.len()
+        while i > 0 {
+            i -= 1
+            let hit = list[i].box
+            let node = element_of(h, hit)
+            if node.is_none() { continue }
+            if h.doc.is_inclusive_ancestor(n, node) { break }
+            let id = box_style(h, hit)
+            if id >= h.view.styles.pool.len() { continue }
+            let style: view css.ComputedStyle = h.view.styles.pool[id]
+            if style.opacity <= 0.0 || !(h.view.styles.texts[style.text].visibility is .Visible) { continue }
+            if style.background.a != 0 || !style.filters.is_empty() || h.view.tree.boxes[hit].kind is .Text | .Replaced { return false }
+        }
+    }
+    true
+}

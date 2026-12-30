@@ -1,0 +1,45 @@
+/// Single-file JS test realm with local HTTP. No Internet fallback: outside
+/// loopback even absolute URLs must go through a closed local proxy.
+namespace webprobe
+
+priv fn run(move io: net.Handle, url: str, code: Vec<str>, wait: u64) -> str {
+    let p = web.Page.open(move io,web.PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><title>test</title>",url)
+    p.host.deadline = web.deadline_in(6000)
+    for i in 0..code.len() {
+        let _ = p.evaluate(code[i]) catch { web.ScriptError { message } => return "script $i: $message" }
+    }
+    // Give scripts a separate execution budget. Expiring the VM inside
+    // Page.wait would lose partial results when a test never finishes.
+    let until = web.deadline_in(wait)
+    p.host.deadline = web.deadline_in(wait + 1000)
+    while std.perf.now_ns() < until {
+        if (p.evaluate("__finished") ?? "false") == "true" { break }
+        if !p.pump(until) { break }
+    }
+    p.host.deadline = web.deadline_in(1000)
+    p.evaluate("[__finished,__results,__status]") catch { web.ScriptError { message } => "result: $message" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 3 { return 2 }
+        let wait = std.num.parse_u64(args[1]) ?? 1500
+        let code: Vec<str> = []
+        for i in 2..args.len() {
+            let text = std.sys.Fs.read_text(args[i]) catch { _ => return 2 }
+            code.push(move text)
+        }
+        let cfg = net.Config {
+            allow_file:false,timeout_ms:2000,max_time_ms:6000,connect_timeout_ms:1000
+            proxy:(try net.parse_proxy("http://127.0.0.1:1")).ok()
+            no_proxy:["127.0.0.1","localhost"]
+        }
+        if std.sys.Env.var("WEBPROBE_CA") is .Some(path) { cfg.ca_files.push(path.clone()) }
+        let r = net.with_io(cfg,{ move h => run(move h,args[0],code,wait) })
+        let _ = try std.sys.Stdio.write_out(r)
+        0
+    }
+}

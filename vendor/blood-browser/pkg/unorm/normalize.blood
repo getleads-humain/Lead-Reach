@@ -1,0 +1,165 @@
+/// Unicode normalization (UAX 15). All public offsets elsewhere in the browser are byte
+/// offsets; these functions take complete UTF-8 spans, not lone UTF-16 surrogate units.
+namespace unorm
+
+pub fn nfc(text: str) -> str { normalize(text, 1) }
+pub fn nfd(text: str) -> str { normalize(text, 2) }
+pub fn nfkc(text: str) -> str { normalize(text, 4) }
+pub fn nfkd(text: str) -> str { normalize(text, 8) }
+
+priv fn quick(text: str, form: u16) -> bool {
+    let last: u16 = 0
+    for c in text.chars() {
+        if c < 128 {
+            last = 0
+            continue
+        }
+        let rec = NORM_REC[norm_of(c).to_u64()]
+        let cc = rec >> 8
+        if rec & form != 0 || (cc != 0 && last > cc) { return false }
+        last = cc
+    }
+    true
+}
+
+priv fn expand(c: u32, compat: bool, mut v: Vec<u32>) {
+    if c >= 0xAC00 && c <= 0xD7A3 {
+        let s = c - 0xAC00
+        v.push(0x1100 + s / 588)
+        v.push(0x1161 + (s % 588) / 28)
+        if s % 28 != 0 { v.push(0x11A7 + s % 28) }
+        return
+    }
+    let i = decomp_of(c).to_u64()
+    let len = (DECOMP[i] >> 8).to_u64()
+    let k = (DECOMP[i] & 255).to_u64()
+    i += 1
+    if compat && k != 0 {
+        i += len
+        len = k
+    }
+    if len == 0 {
+        v.push(c)
+        return
+    }
+    let end = i + len
+    while i < end {
+        let x = DECOMP[i].to_u32()
+        i += 1
+        if x >= 0xD800 && x < 0xDC00 {
+            x = 0x10000 + ((x - 0xD800) << 10) + (DECOMP[i].to_u32() - 0xDC00)
+            i += 1
+        }
+        v.push(x)
+    }
+}
+
+/// Stable counting sort only on disordered runs. In particular, a long sequence of
+/// alternating accents does not make normalization quadratic.
+priv fn reorder(mut v: Vec<u32>, start: u64, end: u64, mut scratch: Vec<u32>) {
+    if end - start <= 24 {
+        for i in start + 1..end {
+            let c = v[i]
+            let cc = combining_class(c)
+            let j = i
+            while j > start && combining_class(v[j - 1]) > cc {
+                v[j] = v[j - 1]
+                j -= 1
+            }
+            v[j] = c
+        }
+        return
+    }
+    let counts: Vec<u64> = Vec.with_capacity(256)
+    for _ in 0..256 { counts.push(0) }
+    scratch.clear()
+    for i in start..end {
+        let c = v[i]
+        counts[combining_class(c).to_u64()] += 1
+        scratch.push(c)
+    }
+    let offset = start
+    for j in 0..256 {
+        let n = counts[j]
+        counts[j] = offset
+        offset += n
+    }
+    for c in scratch {
+        let j = combining_class(c).to_u64()
+        v[counts[j]] = c
+        counts[j] += 1
+    }
+}
+
+priv fn compose(a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return 0xAC00 + (a - 0x1100) * 588 + (b - 0x1161) * 28
+    }
+    if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 {
+        return a + (b - 0x11A7)
+    }
+    if a > 0xFFFF || b > 0xFFFF {
+        let i: u64 = 0
+        while i < COMP_HIGH.len() {
+            if COMP_HIGH[i] == a && COMP_HIGH[i + 1] == b { return COMP_HIGH[i + 2] }
+            i += 3
+        }
+        return 0
+    }
+    let key = (a << 16) | b
+    let lo: u64 = 0
+    let hi = COMP_KEY.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if COMP_KEY[m] < key { lo = m + 1 }
+        else if COMP_KEY[m] > key { hi = m }
+        else { return COMP_VAL[m].to_u32() }
+    }
+    0
+}
+
+priv fn normalize(text: str, form: u16) -> str {
+    if quick(text, form) { return text.clone() }
+    let v: Vec<u32> = Vec.with_capacity(text.len())
+    for c in text.chars() { expand(c, form >= 4, mut v) }
+    let last: u8 = 0
+    let start: u64 = 0
+    let sort = false
+    let scratch: Vec<u32> = []
+    for i in 0..v.len() {
+        let cc = combining_class(v[i])
+        if cc == 0 {
+            if sort { reorder(mut v, start, i, mut scratch) }
+            start = i + 1
+            sort = false
+        } else if cc < last { sort = true }
+        last = cc
+    }
+    let total = v.len()
+    if sort { reorder(mut v, start, total, mut scratch) }
+    if form & 5 != 0 {
+        let n: u64 = 0
+        let starter = v.len()
+        last = 0
+        for i in 0..v.len() {
+            let c = v[i]
+            let r = NORM_REC[norm_of(c).to_u64()]
+            let cc = (r >> 8).to_u8()
+            if starter < n && r & 16 != 0 && (last == 0 || last < cc) {
+                let x = compose(v[starter], c)
+                if x != 0 {
+                    v[starter] = x
+                    continue
+                }
+            }
+            if cc == 0 { starter = n }
+            v[n] = c
+            n += 1
+            last = cc
+        }
+        v.truncate(n)
+    }
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for c in v { let _ = out.push_scalar(c) }
+    std.bytes.to_str(out) ?? ""
+}

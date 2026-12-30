@@ -1,0 +1,80 @@
+namespace uniconf
+
+/// The test files mark each boundary: `÷ 0061 × 0308 ÷`. Answers the text and the byte offsets of the breaks.
+pub fn marked(line: str) -> (str, Vec<u64>) {
+    let b: Vec<u8> = []
+    let breaks: Vec<u64> = []
+    for w in line.split(" ") {
+        if w == "÷" {
+            breaks.push(b.len())
+        } else if w != "×" && w.len() > 0 {
+            let _ = b.push_scalar(hex(w))
+        }
+    }
+    (std.bytes.to_str(b) ?? "", move breaks)
+}
+
+pub fn line_break_test(mut t: Tally, file: str) needs { std.sys.Stdio } {
+    for line in file.lines() {
+        let s = body(line)
+        if s.len() == 0 { continue }
+        let (text, want) = marked(s)
+        let got = fonts.line_breaks_with(text, fonts.LineBreakOptions { plain: true })
+        let ok = true
+        for i in 1..text.len() {
+            if (got[i] != 0) != want.contains(i) { ok = false }
+        }
+        t.check(ok) { => line.clone() }
+    }
+}
+
+/// For comparing with Chrome (tools/linebreak_chrome.mjs): `file` holds one text per line in hex code
+/// points. Prints the code point indexes where a line may start. `how` holds words: `loose`, `normal`,
+/// `strict`, `anywhere`, `break-all`, `keep-all`, `cjk`.
+pub fn dump_line_breaks(file: str, how: str) -> str {
+    let o = fonts.LineBreakOptions {
+        strictness: if how.contains("loose") { .Loose } else if how.contains("strict") { .Strict } else if how.contains("anywhere") { .Anywhere } else { .Auto }
+        word_break: if how.contains("break-all") { .BreakAll } else if how.contains("keep-all") { .KeepAll } else { .Normal }
+        cjk: how.contains("cjk")
+    }
+    let out = ""
+    for line in file.lines() {
+        let text = text_of(line)
+        let got = fonts.line_breaks_with(text, o)
+        let k: u64 = 0
+        let sep = ""
+        for i in 0..text.len() {
+            if text.byte(i) & 0xC0 == 0x80 { continue }
+            if got[i] != 0 {
+                out.push(sep)
+                out.push_u64(k)
+                sep = " "
+            }
+            k += 1
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn segment_test(mut t: Tally, file: str) needs { std.sys.Stdio } {
+    for line in file.lines() {
+        let s = body(line)
+        if s.len() == 0 { continue }
+        if t.suite == "variation" {
+            let f = s.split(";")
+            let x = text_of(f[0])
+            t.check(fonts.wants_emoji(x) == (f[1].trim() == "emoji style") && fonts.grapheme_breaks(x).len() == 2) { => line.clone() }
+        } else if t.suite == "emoji" {
+            let f = s.split(";")
+            if f[1].trim() == "fully-qualified" {
+                let text = text_of(f[0])
+                t.check(fonts.wants_emoji(text) && fonts.grapheme_breaks(text).len() == 2) { => line.clone() }
+            }
+        } else {
+            let (text, want) = marked(s)
+            let got = if t.suite == "word" { fonts.word_breaks(text) } else { fonts.grapheme_breaks(text) }
+            t.check(got == want) { => line.clone() }
+        }
+    }
+}

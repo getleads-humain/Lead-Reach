@@ -1,0 +1,490 @@
+/// Decoders of the Encoding Standard. All take chunks of any size.
+namespace html
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Utf8, Single, Gb, Big5, EucJp, Iso2022Jp, ShiftJis, EucKr, Replacement, Utf16Be, Utf16Le, UserDefined }
+
+const E_UTF8: u64 = 0
+const E_WINDOWS_1252: u64 = 21
+const E_UTF16BE: u64 = 37
+const E_UTF16LE: u64 = 38
+const E_USER_DEFINED: u64 = 39
+
+/// The index in `ENCODINGS` of a label such as "latin1", if it's known.
+priv fn find_encoding(label: str) -> Option<u64> {
+    let b: [u8] = label
+    let from = skip_space(b, 0)
+    let to = b.len()
+    while to > from && is_space(b[to - 1]) { to -= 1 }
+    if to - from > 32 { return .None }
+    let want: str = ""
+    for i in from..to {
+        if b[i] >= 128 { return .None }
+        want.push_scalar(lower(b[i]).to_u32())
+    }
+    let lo: u64 = 0
+    let hi: u64 = LABELS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if LABELS[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < LABELS.len() && LABELS[lo] == want { .Some(LABEL_OF[lo].to_u64()) } else { .None }
+}
+
+priv fn kind_of(e: u64) -> Kind {
+    match ENCODINGS[e] {
+        "UTF-8" => .Utf8
+        "GBK" | "gb18030" => .Gb
+        "Big5" => .Big5
+        "EUC-JP" => .EucJp
+        "ISO-2022-JP" => .Iso2022Jp
+        "Shift_JIS" => .ShiftJis
+        "EUC-KR" => .EucKr
+        "replacement" => .Replacement
+        "UTF-16BE" => .Utf16Be
+        "UTF-16LE" => .Utf16Le
+        "x-user-defined" => .UserDefined
+        _ => .Single
+    }
+}
+
+/// How ISO-2022-JP reads its bytes.
+@derive(Copy, Eq)
+priv enum Jis { Ascii, Roman, Katakana, Lead, Trail, EscapeStart, Escape }
+
+pub struct Decoder {
+    pub malformed: bool = false
+    kind: Kind
+    /// Code points by pointer, 0xFFFD where there is none; for ISO-2022-JP and EUC-JP JIS X 0208.
+    table: Vec<u32>
+    /// JIS X 0212 for EUC-JP, half-width katakana for ISO-2022-JP.
+    second: Vec<u32>
+    /// Bytes of a character that isn't complete.
+    held: Vec<u8> = []
+    /// UTF-16: the first half of a pair.
+    high: u32 = 0
+    jis: Jis = .Ascii
+    jis_out: Jis = .Ascii
+    jis_lead: u8 = 0
+    jis_flag: bool = false
+    sent: bool = false
+}
+
+priv fn load_table(s: str) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(s.len() / 3)
+    for c in s.chars() {
+        let u: u32 = c
+        v.push(u)
+    }
+    v
+}
+
+fn Decoder.new(e: u64) -> Decoder {
+    let kind = kind_of(e)
+    let table: Vec<u32> = match kind {
+        .Single => load_table(SINGLE[e])
+        .Gb => load_table(GB18030)
+        .Big5 => load_table(BIG5)
+        .EucKr => load_table(EUC_KR)
+        .EucJp | .ShiftJis | .Iso2022Jp => load_table(JIS0208)
+        _ => []
+    }
+    let second: Vec<u32> = match kind {
+        .EucJp => load_table(JIS0212)
+        .Iso2022Jp => load_table(KATAKANA)
+        _ => []
+    }
+    Decoder { kind, table: move table, second: move second }
+}
+
+const BAD: u32 = 0xFFFD
+
+@inline
+fn Decoder.at(d: Decoder, pointer: u32) -> u32 { if pointer < d.table.len() { d.table[pointer] } else { BAD } }
+
+/// Decode `b` onto the end of `out`. `last` says that nothing follows.
+pub fn Decoder.push(mut d: Decoder, b: [u8], last: bool, mut out: str) {
+    match d.kind {
+        .Utf8 => { d.utf8(b, last, mut out) }
+        .Single | .UserDefined => {
+            let i: u64 = 0
+            while i < b.len() {
+                let j = i
+                while j < b.len() && b[j] < 128 { j += 1 }
+                if j > i { push_ascii(mut out, b[i..j]) }
+                i = j
+                while i < b.len() && b[i] >= 128 {
+                    let c = if d.kind is .Single { d.at(b[i].to_u32() - 128) } else { 0xF700 + b[i].to_u32() }
+                    if c == BAD { d.malformed = true }
+                    out.push_scalar(c)
+                    i += 1
+                }
+            }
+        }
+        .Utf16Be | .Utf16Le => { d.utf16(b, last, mut out) }
+        .Replacement => {
+            if b.len() > 0 && !d.sent {
+                d.sent = true
+                d.malformed = true; out.push("\u{fffd}")
+            }
+        }
+        .Iso2022Jp => {
+            for i in 0..b.len() { d.jis_byte(b[i], mut out) }
+            if last { d.jis_end(mut out) }
+        }
+        _ => { d.multibyte(b, last, mut out) }
+    }
+}
+
+/// `b` is all ASCII, so it is valid text.
+priv fn push_ascii(mut out: str, b: [u8]) { let _ = try out.push_utf8(b) }
+
+/// The length of the character that starts with `c`, 0 when none does.
+@inline
+priv fn utf8_len(c: u8) -> u64 {
+    if c < 0x80 { 1 } else if c < 0xC2 { 0 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else if c < 0xF5 { 4 } else { 0 }
+}
+
+priv fn utf8_possible(bytes: [u8]) -> bool {
+    if bytes.len() < 2 { return true }
+    match bytes[0] {
+        0xe0 => bytes[1] >= 0xa0
+        0xed => bytes[1] < 0xa0
+        0xf0 => bytes[1] >= 0x90
+        0xf4 => bytes[1] < 0x90
+        _ => true
+    }
+}
+
+fn Decoder.utf8(mut d: Decoder, b: [u8], last: bool, mut out: str) {
+    let from: u64 = 0
+    if d.held.len() > 0 {
+        // Finish the character the last chunk broke off, a few bytes at a time.
+        while from < b.len() && d.held.len() < 8 && d.held.len() < utf8_len(d.held[0]) && b[from] & 0xC0 == 0x80 {
+            d.held.push(b[from])
+            from += 1
+        }
+        if from == b.len() && !last && d.held.len() < utf8_len(d.held[0]) && utf8_possible(d.held) { return }
+        if !std.bytes.is_valid_utf8(d.held) { d.malformed = true }
+        out.push(std.text.from_utf8_lossy(d.held))
+        d.held.clear()
+    }
+    let end = b.len()
+    if !last {
+        // Hold back a character that isn't complete.
+        let back: u64 = 1
+        while back <= 3 && back <= end - from {
+            let c = b[end - back]
+            if c & 0xC0 != 0x80 {
+                if utf8_len(c) > back && utf8_possible(b[end-back..end]) { end -= back }
+                break
+            }
+            back += 1
+        }
+    }
+    let ok = try { out.push_utf8(b[from..end])?; true } catch { std.Malformed { .. } => false }
+    if !ok { d.malformed = true; out.push(std.text.from_utf8_lossy(b[from..end])) }
+    for i in end..b.len() { d.held.push(b[i]) }
+}
+
+fn Decoder.utf16(mut d: Decoder, b: [u8], last: bool, mut out: str) {
+    let i: u64 = 0
+    while i < b.len() {
+        if d.held.len() == 0 {
+            d.held.push(b[i])
+            i += 1
+            continue
+        }
+        let x = d.held[0].to_u32()
+        let y = b[i].to_u32()
+        d.held.clear()
+        i += 1
+        let u = if d.kind is .Utf16Be { x << 8 | y } else { y << 8 | x }
+        if d.high != 0 {
+            let h = d.high
+            d.high = 0
+            if u >= 0xDC00 && u < 0xE000 {
+                out.push_scalar(0x10000 + ((h - 0xD800) << 10) + (u - 0xDC00))
+                continue
+            }
+            d.malformed = true; out.push("\u{fffd}")
+        }
+        if u >= 0xD800 && u < 0xDC00 { d.high = u } else if u >= 0xDC00 && u < 0xE000 { d.malformed = true; out.push("\u{fffd}") } else { out.push_scalar(u) }
+    }
+    if last && (d.held.len() > 0 || d.high != 0) {
+        d.held.clear()
+        d.high = 0
+        d.malformed = true; out.push("\u{fffd}")
+    }
+}
+
+/// What the first bytes of `t` are: `used` 0 means that more are needed.
+@derive(Copy)
+priv struct Char { literal: bool = false, used: u64, c1: u32, c2: u32 = 0 }
+
+fn Decoder.multibyte(mut d: Decoder, b: [u8], last: bool, mut out: str) {
+    let i: u64 = 0
+    while d.held.len() > 0 && i < b.len() {
+        d.held.push(b[i])
+        i += 1
+        d.drain_held(mut out)
+    }
+    while i < b.len() {
+        if b[i] < 128 {
+            let j = i + 1
+            while j < b.len() && b[j] < 128 { j += 1 }
+            push_ascii(mut out, b[i..j])
+            i = j
+            continue
+        }
+        let c = d.read(b[i..])
+        if c.used == 0 { break }
+        if c.c1 == BAD && !c.literal { d.malformed = true }
+        out.push_scalar(c.c1)
+        if c.c2 != 0 { out.push_scalar(c.c2) }
+        i += c.used
+    }
+    for k in i..b.len() { d.held.push(b[k]) }
+    if last && d.held.len() > 0 {
+        d.held.clear()
+        d.malformed = true; out.push("\u{fffd}")
+    }
+}
+
+fn Decoder.drain_held(mut d: Decoder, mut out: str) {
+    while d.held.len() > 0 {
+        let c = d.read(d.held)
+        if c.used == 0 { return }
+        if c.c1 == BAD && !c.literal { d.malformed = true }
+        out.push_scalar(c.c1)
+        if c.c2 != 0 { out.push_scalar(c.c2) }
+        let rest: Vec<u8> = d.held.slice(c.used, d.held.len())
+        d.held = move rest
+    }
+}
+
+/// One character of a double-byte encoding. An ASCII byte after a bad lead byte is read again.
+fn Decoder.read(d: Decoder, t: [u8]) -> Char {
+    let a = t[0]
+    if a < 128 { return Char { used: 1, c1: a.to_u32() } }
+    match d.kind {
+        .Gb => { return d.read_gb(t) }
+        .ShiftJis => {
+            if a >= 0xA1 && a <= 0xDF { return Char { used: 1, c1: 0xFF61 - 0xA1 + a.to_u32() } }
+            if a == 0x80 { return Char { used: 1, c1: 0x80 } }
+            if a == 0xA0 || a > 0xFC { return Char { used: 1, c1: BAD } }
+        }
+        .EucJp => { if a != 0x8E && a != 0x8F && (a < 0xA1 || a == 0xFF) { return Char { used: 1, c1: BAD } } }
+        _ => { if a < 0x81 || a == 0xFF { return Char { used: 1, c1: BAD } } }
+    }
+    if t.len() < 2 { return Char { used: 0, c1: 0 } }
+    let c = t[1]
+    let x = a.to_u32()
+    let y = c.to_u32()
+    let r = BAD
+    match d.kind {
+        .Big5 => {
+            if (c >= 0x40 && c <= 0x7E) || (c >= 0xA1 && c <= 0xFE) {
+                let p = (x - 0x81) * 157 + y - (if c < 0x7F { 0x40 } else { 0x62 })
+                if p == 1133 { return Char { used: 2, c1: 0xCA, c2: 0x304 } }
+                if p == 1135 { return Char { used: 2, c1: 0xCA, c2: 0x30C } }
+                if p == 1164 { return Char { used: 2, c1: 0xEA, c2: 0x304 } }
+                if p == 1166 { return Char { used: 2, c1: 0xEA, c2: 0x30C } }
+                r = d.at(p)
+            }
+        }
+        .EucKr => { if c >= 0x41 && c <= 0xFE { r = d.at((x - 0x81) * 190 + y - 0x41) } }
+        .ShiftJis => {
+            if (c >= 0x40 && c <= 0x7E) || (c >= 0x80 && c <= 0xFC) {
+                let p = (x - (if a < 0xA0 { 0x81 } else { 0xC1 })) * 188 + y - (if c < 0x7F { 0x40 } else { 0x41 })
+                r = if p >= 8836 && p <= 10715 { 0xE000 - 8836 + p } else { d.at(p) }
+            }
+        }
+        _ => {
+            if a == 0x8E {
+                if c >= 0xA1 && c <= 0xDF { r = 0xFF61 - 0xA1 + y }
+            } else if a == 0x8F {
+                if c >= 0xA1 && c <= 0xFE {
+                    if t.len() < 3 { return Char { used: 0, c1: 0 } }
+                    let e = t[2]
+                    if e >= 0xA1 && e <= 0xFE {
+                        let p = (y - 0xA1) * 94 + e.to_u32() - 0xA1
+                        r = if p < d.second.len() { d.second[p] } else { BAD }
+                    }
+                    if r == BAD && e < 128 { return Char { used: 2, c1: BAD } }
+                    return Char { used: 3, c1: r }
+                }
+            } else if c >= 0xA1 && c <= 0xFE { r = d.at((x - 0xA1) * 94 + y - 0xA1) }
+        }
+    }
+    if r == BAD && c < 128 { return Char { used: 1, c1: BAD } }
+    Char { used: 2, c1: r }
+}
+
+fn Decoder.read_gb(d: Decoder, t: [u8]) -> Char {
+    let a = t[0]
+    if a == 0x80 { return Char { used: 1, c1: 0x20AC } }
+    if a == 0xFF { return Char { used: 1, c1: BAD } }
+    if t.len() < 2 { return Char { used: 0, c1: 0 } }
+    let b = t[1]
+    if is_digit(b) {
+        if t.len() < 3 { return Char { used: 0, c1: 0 } }
+        let c = t[2]
+        if c < 0x81 || c > 0xFE { return Char { used: 1, c1: BAD } }
+        if t.len() < 4 { return Char { used: 0, c1: 0 } }
+        if !is_digit(t[3]) { return Char { used: 1, c1: BAD } }
+        let p = (((a.to_u32() - 0x81) * 10 + b.to_u32() - 0x30) * 126 + c.to_u32() - 0x81) * 10 + t[3].to_u32() - 0x30
+        return Char { used: 4, literal: p <= 39419 || (p >= 189000 && p <= 1237575), c1: gb_range(p) }
+    }
+    let r = BAD
+    if (b >= 0x40 && b <= 0x7E) || (b >= 0x80 && b <= 0xFE) {
+        r = d.at((a.to_u32() - 0x81) * 190 + b.to_u32() - (if b < 0x7F { 0x40 } else { 0x41 }))
+    }
+    if r == BAD && b < 128 { return Char { used: 1, c1: BAD } }
+    Char { used: 2, c1: r }
+}
+
+priv fn gb_range(p: u32) -> u32 {
+    if (p > 39419 && p < 189000) || p > 1237575 { return BAD }
+    if p == 7457 { return 0xE7C7 }
+    let i = GB_RANGES.len() - 1
+    while i > 0 && GB_RANGES[i][0] > p { i -= 1 }
+    GB_RANGES[i][1] + p - GB_RANGES[i][0]
+}
+
+fn Decoder.jis_byte(mut d: Decoder, first: u8, mut out: str) {
+    let c = first
+    match d.jis {
+        .EscapeStart => {
+            if c == '$' || c == '(' {
+                d.jis_lead = c
+                d.jis = .Escape
+                return
+            }
+            d.jis_flag = false
+            d.jis = d.jis_out
+            d.malformed = true; out.push("\u{fffd}")
+            d.jis_byte(c, mut out)
+            return
+        }
+        .Escape => {
+            let l = d.jis_lead
+            d.jis_lead = 0
+            let next: Option<Jis> = if l == '(' && c == 'B' { .Some(.Ascii) } else if l == '(' && c == 'J' { .Some(.Roman) } else if l == '(' && c == 'I' {
+                .Some(.Katakana)
+            } else if l == '$' && (c == '@' || c == 'B') { .Some(.Lead) } else { .None }
+            if next is .Some(n) {
+                d.jis = n
+                d.jis_out = n
+                let flag = d.jis_flag
+                d.jis_flag = true
+                if flag { d.malformed = true; out.push("\u{fffd}") }
+                return
+            }
+            d.jis_flag = false
+            d.jis = d.jis_out
+            d.malformed = true; out.push("\u{fffd}")
+            d.jis_byte(l, mut out)
+            d.jis_byte(c, mut out)
+            return
+        }
+        .Trail => {
+            if c == 0x1B {
+                d.jis = .EscapeStart
+                d.malformed = true; out.push("\u{fffd}")
+                return
+            }
+            d.jis = .Lead
+            if c >= 0x21 && c <= 0x7E { let cp = d.at((d.jis_lead.to_u32() - 0x21) * 94 + c.to_u32() - 0x21); if cp == BAD { d.malformed = true }; out.push_scalar(cp) } else { d.malformed = true; out.push("\u{fffd}") }
+            return
+        }
+        _ => {}
+    }
+    if c == 0x1B {
+        d.jis = .EscapeStart
+        return
+    }
+    d.jis_flag = false
+    match d.jis {
+        .Katakana if c >= 0x21 && c <= 0x5F => { out.push_scalar(0xFF61 - 0x21 + c.to_u32()) }
+        .Lead if c >= 0x21 && c <= 0x7E => {
+            d.jis_lead = c
+            d.jis = .Trail
+        }
+        .Roman if c == 0x5C => { out.push("\u{a5}") }
+        .Roman if c == 0x7E => { out.push("\u{203e}") }
+        .Ascii | .Roman if c < 128 && c != 0x0E && c != 0x0F => { out.push_byte(c) }
+        _ => { d.malformed = true; out.push("\u{fffd}") }
+    }
+}
+
+fn Decoder.jis_end(mut d: Decoder, mut out: str) {
+    match d.jis {
+        .EscapeStart | .Trail => { d.malformed = true; out.push("\u{fffd}") }
+        .Escape => {
+            // The byte after the escape is read again as text.
+            let l = d.jis_lead
+            d.jis_flag = false
+            d.jis = d.jis_out
+            d.malformed = true; out.push("\u{fffd}")
+            d.jis_byte(l, mut out)
+            if d.jis is .Trail { d.malformed = true; out.push("\u{fffd}") }
+        }
+        _ => {}
+    }
+    d.jis = .Ascii
+    d.jis_out = .Ascii
+}
+
+/// The encoding a byte order mark names, and its length.
+priv fn read_bom(b: [u8]) -> Option<(u64, u64)> {
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { return .Some((E_UTF8, 3)) }
+    if b.len() >= 2 && b[0] == 0xFE && b[1] == 0xFF { return .Some((E_UTF16BE, 2)) }
+    if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE { return .Some((E_UTF16LE, 2)) }
+    .None
+}
+
+/// Text in any encoding of the standard. A byte order mark wins over `label`, and a label nobody
+/// knows means UTF-8.
+pub fn decode(bytes: [u8], label: str) -> str {
+    let e = find_encoding(label) ?? E_UTF8
+    let from: u64 = 0
+    if read_bom(bytes) is .Some(m) {
+        e = m.0
+        from = m.1
+    }
+    decode_plain(bytes[from..], e)
+}
+
+/// Decode with the encoding at index `e` and leave a byte order mark in.
+priv fn decode_plain(bytes: [u8], e: u64) -> str {
+    let d = Decoder.new(e)
+    let out: str = ""
+    d.push(bytes, true, mut out)
+    out
+}
+
+/// The standard's name for a label: "windows-1252" for "latin1". `None` when it isn't a label.
+pub fn encoding_name(label: str) -> Option<str> {
+    let .Some(e) = find_encoding(label) else { return .None }
+    .Some(ENCODINGS[e].clone())
+}
+
+
+/// Encoding API: do not sniff or consume a BOM. TextDecoder handles that
+/// separately, and can distinguish malformed input from a literal U+FFFD.
+pub fn Decoder.for_label(label: str) -> Decoder { Decoder.new(find_encoding(label) ?? E_UTF8) }
+
+/// Front end for the URL/form encoder: reuse the decoder's WHATWG index,
+/// and (for ISO-2022-JP) the half-width Katakana conversion table.
+pub fn output_tables(label: str) -> (Vec<u32>,Vec<u32>) {
+    let decoder = Decoder.for_label(label)
+    (std.mem.take(mut decoder.table),std.mem.take(mut decoder.second))
+}
+
+pub fn gb18030_pointer(cp: u32) -> u32 {
+    if cp == 0xe7c7 { return 7457 }
+    let i = GB_RANGES.len()-1
+    while i > 0 && GB_RANGES[i][1] > cp { i -= 1 }
+    GB_RANGES[i][0]+cp.saturating_sub(GB_RANGES[i][1])
+}

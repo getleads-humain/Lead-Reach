@@ -1,0 +1,399 @@
+namespace web
+
+priv const API_FETCH: u32 = 0x46455443
+priv const API_BEACON: u32 = 0x42454143
+
+priv fn pump_network(mut p: Page) -> bool {
+    let ev = p.host.bound.remove(0) catch { NotFound {} => return false }
+    if ev.doc >= p.host.documents() { return true }
+    let back = p.host.at
+    p.host.enter(ev.doc)
+    let _ = dispatch(mut p,.Network(move ev))
+    p.host.enter(back)
+    true
+}
+
+priv fn report_blocked_redirect(mut h: Host, api: u32, event: net.Event) {
+    if event is .Failed { kind: .Blocked, blocked_url, .. } {
+        let name = if api == API_WORKER { "worker-src" } else { "connect-src" }
+        csp_redirect_note(mut h, name, base.NO_NODE, blocked_url)
+    }
+}
+
+/// The token is a root in the initiating JS heap, never a global slot
+/// index. Host.on_event already checked the request id and document.
+priv fn network_event(mut rt: js.Runtime, move e: BoundEvent) {
+    let previous = rt.host.cause
+    defer { rt.host.cause = previous }
+    rt.host.cause = rt.host.live_cause(e.cause)
+    let BoundEvent { api,token,event,.. } = move e
+    report_blocked_redirect(mut rt.host, api, event)
+    if rt.host.observe && rt.host.cause.epoch == rt.host.observation && event is .Head | .Data | .Done {
+        rt.host.cause.response = event_id(event)
+    }
+    let last = event is .Done | .Failed | .WsClosed
+    if last { let _ = rt.host.network.persistent.remove(event_id(event)) }
+    if api == API_SERVICE { service_script(mut rt,token,move event); return }
+    if api == API_WORKER { worker_loaded(mut rt.host,token,move event); return }
+    if api == API_BEACON {
+        if last { rt.host.network.keepalive = rt.host.network.keepalive.saturating_sub(token.to_u64()) }
+        return
+    }
+    if api == API_SSE {
+        let root = js.Root { ix:token }
+        let h = value_handle(rt,rt.rooted(root))
+        source_event(mut rt,h,move event)
+        if last { rt.unroot(root) }
+        return
+    }
+    if api == API_WS {
+        let root = js.Root { ix:token }
+        let h = value_handle(rt,rt.rooted(root))
+        let _ = try socket_event(mut rt,h,move event)
+        if last { rt.unroot(root) }
+        return
+    }
+    if api == API_XHR {
+        let root = js.Root { ix:token }
+        let h = value_handle(rt,rt.rooted(root))
+        xhr_event(mut rt,h,move event)
+        if last { rt.unroot(root) }
+        return
+    }
+    if api != API_FETCH { return }
+    let root = js.Root { ix:token }
+    let obj = rt.rooted(root)
+    let h = value_handle(rt,obj)
+    fetch_event(mut rt,h,move event) catch { js.Throw { v } => fetch_failure(mut rt,h,v) }
+    if last {
+        let q = rt.host.slots.request.at[h.ix].quota
+        rt.host.network.keepalive = rt.host.network.keepalive.saturating_sub(q)
+        fetch_unlisten(mut rt,h)
+        rt.host.slots.request.at[h.ix].id = 0
+        rt.unroot(root)
+    }
+}
+
+priv fn fetch_signal(mut rt: js.Runtime, parent: Handle) -> js.Value {
+    let h = if parent.is_some() { AbortSignal_any(mut rt,[parent]) } else { add_abort_signal(mut rt,AbortSignal {}) }
+    wrap_abort_signal(mut rt,h)
+}
+
+priv fn fetch_unlisten(mut rt: js.Runtime, h: Handle) {
+    let listener = rt.host.slots.request.at[h.ix].listener
+    if listener.is_undefined() { return }
+    let signal = unwrap(rt,Request_signal(rt,h))
+    let _ = try EventTarget_remove_event_listener(mut rt,signal,"abort",listener,js.UNDEFINED)
+    rt.host.slots.request.at[h.ix].listener = js.UNDEFINED
+}
+
+priv fn fetch_failure(mut rt: js.Runtime, h: Handle, err: js.Value) {
+    if rt.host.slots.request.at[h.ix].uploading {
+        let body = value_handle(rt,rt.host.slots.request.at[h.ix].body)
+        rt.host.slots.request.at[h.ix].uploading = false
+        let _ = read_cancel(mut rt,body,err)
+    }
+    let stream = rt.host.slots.request.at[h.ix].received
+    if stream.is_object() {
+        let s = value_handle(rt,stream)
+        read_fail(mut rt,s,err)
+    }
+    let p = rt.host.slots.request.at[h.ix].promise
+    rt.reject(p,err)
+}
+
+priv fn fetch_callback(mut rt: js.Runtime, h: Handle, id: u32, arg: js.Value) {
+    if id == 10 {
+        let sig = value_handle(rt,Request_signal(rt,h))
+        if !AbortSignal_aborted(rt,sig) { return }
+        let reason = AbortSignal_reason(rt,sig)
+        let stream = rt.host.slots.request.at[h.ix].received
+        if stream.is_object() {
+            let index = value_handle(rt,stream).ix
+            rt.host.slots.readable_stream.at[index].aborted = true
+        }
+        let n = rt.host.slots.request.at[h.ix].id
+        if n != 0 { cancel_binding(mut rt.host,net.ReqId { raw:n }) }
+        fetch_failure(mut rt,h,reason)
+        fetch_unlisten(mut rt,h)
+        return
+    }
+    if id == 9 { fetch_failure(mut rt,h,arg); fetch_unlisten(mut rt,h); return }
+    try {
+        let bytes = source_bytes(mut rt,arg)?
+        fetch_start(mut rt,h,move bytes)?
+    } catch { js.Throw { v } => { fetch_failure(mut rt,h,v); fetch_unlisten(mut rt,h) } }
+}
+
+priv fn wire_request(rt: js.Runtime, r: Request, move body: Vec<u8>) -> net.Request {
+    let mode: net.Mode = match r.mode { .NoCors => .NoCors, .SameOrigin => .SameOrigin, _ => .Cors }
+    let credentials: net.Credentials = match r.credentials { .Omit => .Omit, .Include => .Include, .SameOrigin => .SameOrigin }
+    let redirect: net.Redirect = match r.redirect { .Error => .Error, .Follow => .Follow, .Manual => .Manual }
+    let cache: net.CacheMode = match r.cache {
+        .Default => .Default, .NoStore => .NoStore, .Reload => .Reload, .NoCache => .NoCache
+        .ForceCache => .ForceCache, .OnlyIfCached => .OnlyIfCached
+    }
+    let fields = value_handle(rt,r.headers)
+    let headers = rt.host.slots.headers.at[fields.ix].list.clone()
+    let byte_fields = rt.host.slots.headers.at[fields.ix].names.clone()
+    // netio also uses referrer as the origin for cookies and CORS. Never
+    // substitute a script-supplied referrer for the real requesting page.
+    net.Request { url:strip_fragment(r.url), fragment:base.own(r.url[r.url.find("#") ?? r.url.len()..]), method:r.method.clone(), dest:.Fetch, stream:true,
+        referer_source:r.referrer.clone(), referer_policy:base.own(r.policy.text()),
+        blob_upload:r.blob_upload, disk_parts:r.disk_parts.clone(), force_preflight:r.streaming, non_replayable:r.streaming,
+        mode, credentials, redirect, cache, byte_fields:move byte_fields, headers:move headers, body:move body, referrer:requesting_page(rt.host.doc) }
+}
+
+priv fn fetch_start(mut rt: js.Runtime, h: Handle, move bytes: Vec<u8>) fails { js.Throw } {
+    let sig = value_handle(rt,Request_signal(rt,h))
+    AbortSignal_throw_if_aborted(rt,sig)?
+    if Request_keepalive(rt,h) {
+        if bytes.len() + rt.host.network.keepalive > 65536 { fail rt.type_error("Failed to fetch") }
+        rt.host.network.keepalive += bytes.len()
+        rt.host.slots.request.at[h.ix].quota = bytes.len()
+    }
+    let req = wire_request(rt,rt.host.slots.request.at[h.ix],move bytes)
+    let obj = wrap_request(mut rt,h)
+    let root = rt.root(obj)
+    let snapshot = rt.host.slots.request.at[h.ix].snapshot
+    let before = (rt.host.scheduler.data_activity, rt.host.scheduler.stir_wall)
+    // Opaque: the script itself asked not to be told what another origin says.
+    let deaf = Request_keepalive(rt,h) || rt.host.slots.request.at[h.ix].mode is .NoCors && fetch_origin(req.url) != frame_origin(rt.host,rt.host.at)
+    let id = submit_request(mut rt,move req,API_FETCH,root.ix,snapshot)
+    if deaf { mute_request(mut rt.host, id, before) }
+    rt.host.slots.request.at[h.ix].id = id.raw
+    if Request_keepalive(rt,h) { let _ = rt.host.network.persistent.insert(id.raw) }
+}
+
+pub fn WindowOrWorkerGlobalScope_fetch(mut rt: js.Runtime, input: RequestInfo, init: RequestInit) -> js.Value fails { js.Throw } {
+    let h = Request_new(mut rt,input,init)?
+    let req = wrap_request(mut rt,h)
+    let signal = unwrap(rt,Request_signal(rt,h))
+    let sig = Handle { ix:signal.ix }
+    if AbortSignal_aborted(rt,sig) {
+        let reason = AbortSignal_reason(rt,sig)
+        let body = rt.host.slots.request.at[h.ix].body
+        if body.is_object() {
+            let stream = value_handle(rt,body)
+            let _ = read_cancel(mut rt,stream,reason)
+        }
+        fail js.Throw { v:reason }
+    }
+    let p = rt.new_promise()
+    rt.host.slots.request.at[h.ix].promise = p
+    let abort = stream_native(mut rt,10,[req])
+    rt.host.slots.request.at[h.ix].listener = abort
+    EventTarget_add_event_listener(mut rt,signal,"abort",abort,js.UNDEFINED)?
+    if rt.host.slots.request.at[h.ix].streaming {
+        let body = rt.host.slots.request.at[h.ix].body
+        let stream = value_handle(rt,body)
+        let _ = acquire_reader(mut rt,stream,false)?
+        rt.host.slots.readable_stream.at[stream.ix].disturbed = true
+        // Local responses such as data: have no upload transport.
+        let network = rt.host.slots.request.at[h.ix].url.starts_with("https:") || rt.host.slots.request.at[h.ix].url.starts_with("http:")
+        rt.host.slots.request.at[h.ix].uploading = network
+        fetch_start(mut rt,h,[])?
+    } else if rt.host.slots.request.at[h.ix].body.is_object() {
+        // Known-length sources can be replayed after a redirect.
+        let body = consume_body(mut rt,Ref { cls:CLS_REQUEST,ix:h.ix },2)?
+        let ok = stream_native(mut rt,8,[req])
+        let err = stream_native(mut rt,9,[req])
+        let _ = rt.then(body,ok,err)
+    } else { fetch_start(mut rt,h,[])? }
+    p
+}
+
+priv fn response_headers(list: Vec<net.Header>) -> Vec<net.Header> {
+    let out: Vec<net.Header> = []
+    for field in list { header_change(mut out,"response",field.name,field.value,true) }
+    out
+}
+
+priv fn fetch_head(mut rt: js.Runtime, h: Handle, head: net.Head) {
+    let manual = Request_redirect(rt,h) is .Manual && head.status is 301 | 302 | 303 | 307 | 308
+    let opaque = manual || head.opaque
+    let r = Response { status:0,kind:if manual { .Opaqueredirect } else { .Opaque } }
+    let headers = Headers { guard:"immutable" }
+    if manual { r.url = strip_fragment(head.url) }
+    if !opaque {
+        r.status = head.status
+        r.text = head.status_text.clone()
+        r.url = strip_fragment(head.url)
+        r.redirected = head.redirected
+        r.kind = if head.cors || !r.url.starts_with("data:") && fetch_origin(r.url) != frame_origin(rt.host, rt.host.at) { .Cors } else { .Basic }
+        headers.list = response_headers(head.headers)
+        if !null_status(head.status) && rt.host.slots.request.at[h.ix].method != "HEAD" {
+            let net_id = rt.host.slots.request.at[h.ix].id
+            let response_epoch = rt.host.cause.epoch
+            let stream = add_readable_stream(mut rt,ReadableStream { bytes:true,high:0.0,net_id,response_epoch,response_id:net_id })
+            r.body = wrap_readable_stream(mut rt,stream)
+            rt.host.slots.request.at[h.ix].received = r.body
+        }
+    }
+    let fields = add_headers(mut rt,move headers)
+    r.headers = wrap_headers(mut rt,fields)
+    let res = add_response(mut rt,move r)
+    let v = wrap_response(mut rt,res)
+    let p = rt.host.slots.request.at[h.ix].promise
+    rt.resolve(p,v)
+}
+
+priv fn fetch_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { js.Throw } {
+    let sig = value_handle(rt,Request_signal(rt,h))
+    if AbortSignal_aborted(rt,sig) { return }
+    let done = ev is .Done
+    match move ev {
+        .UploadReady(_) => {
+            let stream = rt.host.slots.request.at[h.ix].body
+            let obj = wrap_request(mut rt,h)
+            let p = internal_read(mut rt,stream,js.UNDEFINED,1)?
+            let ok = stream_native(mut rt,18,[obj])
+            let err = stream_native(mut rt,19,[obj])
+            let _ = rt.then(p,ok,err)
+        }
+        .Head { head,.. } => {
+            // Netio rejects every redirect that would replay a stream.
+            // A followed 303 is a new GET: no more upload credits can
+            // arrive, even if the original source never closed.
+            if head.redirected && rt.host.slots.request.at[h.ix].uploading {
+                let body = value_handle(rt,rt.host.slots.request.at[h.ix].body)
+                rt.host.slots.request.at[h.ix].uploading = false
+                let p = read_cancel(mut rt,body,js.UNDEFINED)
+                let ignore = stream_native(mut rt,37,[js.UNDEFINED])
+                let _ = rt.then(p,ignore,ignore)
+            }
+            if head.status == 401 && rt.host.slots.request.at[h.ix].streaming {
+                let id = net.ReqId { raw:rt.host.slots.request.at[h.ix].id }
+                cancel_binding(mut rt.host,id)
+                fail rt.type_error("Failed to fetch")
+            }
+            if !rt.host.slots.request.at[h.ix].uploading && rt.host.slots.request.at[h.ix].integrity.is_empty() { fetch_head(mut rt,h,head) }
+            else { rt.host.slots.request.at[h.ix].held_head = .Some(move head) }
+        }
+        .Data { bytes,.. } | .Done { bytes,.. } => {
+            let data = move bytes
+            if done && rt.host.slots.request.at[h.ix].uploading { fail rt.type_error("Response ended during upload") }
+            // SRI must verify all decoded bytes before exposing the response.
+            if rt.host.slots.request.at[h.ix].held_head.is_some() {
+                rt.host.slots.request.at[h.ix].held_data.append_move(move data)
+                if !done { return }
+                let head = std.mem.replace(mut rt.host.slots.request.at[h.ix].held_head,.None)
+                let .Some(meta) = head else { return }
+                data = std.mem.replace(mut rt.host.slots.request.at[h.ix].held_data,[])
+                if meta.opaque || !integrity_matches(rt.host.slots.request.at[h.ix].integrity,data) {
+                    rt.host.note("Failed to verify the response integrity digest")
+                    fail rt.type_error("Failed to fetch")
+                }
+                fetch_head(mut rt,h,meta)
+            }
+            let v = rt.host.slots.request.at[h.ix].received
+            if !v.is_object() { return }
+            let stream = value_handle(rt,v)
+            if rt.host.slots.readable_stream.at[stream.ix].ended { return }
+            if rt.host.slots.readable_stream.at[stream.ix].consumer.is_object() {
+                consume_packet(mut rt,stream,move data,done)?
+                return
+            }
+            if !data.is_empty() {
+                let b = rt.bytes_object(move data,true)?
+                read_enqueue(mut rt,stream,b)?
+            }
+            if done { read_close(mut rt,stream)? }
+        }
+        .Failed { message,kind,.. } => {
+            let url = Request_url(rt,h)
+            if kind is .Cors {
+                let from = frame_origin(rt.host, rt.host.at)
+                rt.host.note("Access to fetch at '$url' from origin '$from' has been blocked by CORS policy: $message")
+            } else { rt.host.note("Failed to fetch $url: $message") }
+            let err = rt.type_error("Failed to fetch")
+            fetch_failure(mut rt,h,err.v)
+        }
+        _ => {}
+    }
+}
+
+pub fn Navigator_send_beacon(mut rt: js.Runtime, url: str, data: Option<BodyInit>) -> bool fails { js.Throw } {
+    let target = request_url(mut rt,url)?
+    if !target.starts_with("http:") && !target.starts_with("https:") { fail rt.type_error("Invalid beacon URL") }
+    let (bytes,mime) = if data is .Some(b) { extract_bytes(mut rt,b)? } else { (Vec.new<u8>(),"") }
+    let n = bytes.len()
+    if rt.host.network.keepalive + n > 65536 { return false }
+    let mode: net.Mode = if mime.is_empty() || no_cors_safe("content-type",mime) { .NoCors } else { .Cors }
+    let headers: Vec<net.Header> = []
+    if !mime.is_empty() { headers.push(net.Header { name:"content-type",value:move mime }) }
+    let req = net.Request { url:move target,method:"POST",body:move bytes,headers:move headers,
+        mode,credentials:.Include,dest:.Fetch,referrer:requesting_page(rt.host.doc) }
+    rt.host.network.keepalive += n
+    let id = rt.host.fetch(move req,API_BEACON,n.to_u32())
+    let _ = rt.host.network.persistent.insert(id.raw)
+    true
+}
+
+/// Only the strongest supported algorithm participates. Each digest is
+/// computed once, not once per candidate supplied by the script.
+priv fn integrity_matches(metadata: str, data: [u8]) -> bool {
+    let words = metadata.replace("\n"," ").replace("\r"," ").replace("\t"," ").replace("\u{c}"," ").split(" ")
+    let best: u32 = 0
+    let candidates: Vec<str> = []
+    for word in words {
+        let rank: u32 = if word.starts_with("sha512-") { 3 } else if word.starts_with("sha384-") { 2 } else if word.starts_with("sha256-") { 1 } else { 0 }
+        if rank == 0 || rank < best { continue }
+        let end = word.find("?") ?? word.len()
+        if end <= 7 { continue }
+        let encoded = base.own(word[7..end]).replace("-","+").replace("_","/")
+        let n = encoded.len()
+        while n > 0 && encoded.byte(n-1) == 61 { n -= 1 }
+        if encoded.len()-n > 2 || n == 0 { continue }
+        let valid = true
+        for i in 0..n {
+            let c = std.text.ascii_lower(encoded.byte(i))
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/') { valid = false; break }
+        }
+        if !valid { continue }
+        if rank > best { candidates.clear(); best = rank }
+        candidates.push(base.own(encoded[..n]))
+    }
+    if best == 0 { return true }
+    let digest = match best {
+        3 => std.enc.base64_str(std.crypto.sha512(data),.StandardNoPad)
+        2 => std.enc.base64_str(std.crypto.sha384(data),.StandardNoPad)
+        _ => std.enc.base64_str(std.crypto.sha256(data),.StandardNoPad)
+    }
+    candidates.contains(digest)
+}
+
+/// Each credit from the transport permits one more read. No outstanding
+/// reads across cancellation, and no response exposure before upload EOF.
+priv fn upload_step(mut rt: js.Runtime, h: Handle, op: u32, arg: js.Value) {
+    let i = h.ix
+    if !rt.host.slots.request.at[i].uploading { return }
+    let id = net.ReqId { raw:rt.host.slots.request.at[i].id }
+    if id.raw == 0 { return }
+    try {
+        if op == 19 { fail js.Throw { v:arg } }
+        let last = rt.get(arg,js.sym.DONE)? == js.TRUE
+        let bytes = if last { Vec.new<u8>() } else {
+            let chunk = rt.get(arg,js.sym.VALUE)?
+            if rt.class_of(chunk) != js.CLASS_TYPED_ARRAY || rt.hidden(chunk,3).ix() != 1 {
+                fail rt.type_error("Expected a Uint8Array upload chunk")
+            }
+            source_bytes(mut rt,chunk)?
+        }
+        rt.host.io.send(.Upload { id,bytes:move bytes,last })
+        if last {
+            rt.host.slots.request.at[i].uploading = false
+            if rt.host.slots.request.at[i].integrity.is_empty() {
+                let held = std.mem.replace(mut rt.host.slots.request.at[i].held_head,.None)
+                if held is .Some(meta) {
+                    fetch_head(mut rt,h,meta)
+                    let data = std.mem.replace(mut rt.host.slots.request.at[i].held_data,[])
+                    if !data.is_empty() { fetch_event(mut rt,h,.Data { id,bytes:move data })? }
+                }
+            }
+        }
+    } catch { js.Throw { v } => {
+        cancel_binding(mut rt.host,id)
+        fetch_failure(mut rt,h,v)
+    } }
+}

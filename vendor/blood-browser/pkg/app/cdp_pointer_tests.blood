@@ -1,0 +1,15 @@
+namespace app
+
+// Chrome 151 says hover and fine in both headless modes and with a window (measured on Linux).
+test "a headless page has a mouse, or touch when that is emulated" {
+    let o = page_options_of(CdpPageConfig {})
+    let size = base.Size { w:800.0,h:600.0 }
+    let plain = web.media_of(o,size)
+    assert css.media_matches(plain,"(hover:hover) and (any-pointer:fine)")
+    assert !css.media_matches(plain,"(hover:none), (pointer:none)")
+    o.pointing = .Touch
+    let touch = web.media_of(o,size)
+    assert css.media_matches(touch,"(hover:none) and (pointer:coarse)")
+    let mouse = web.media_of(web.PageOptions {},size)
+    assert css.media_matches(mouse,"(hover:hover) and (pointer:fine)")
+}

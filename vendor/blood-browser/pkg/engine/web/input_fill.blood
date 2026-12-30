@@ -1,0 +1,61 @@
+/// Replacing what a field holds, as somebody does who selects it all and types.
+namespace web
+
+/// The first match, or nothing: an element that is still to come.
+priv fn input_present(p: Page, selector: str) -> base.NodeId fails { LoadError } {
+    let n = p.find(selector) catch {
+        LoadError { kind: .NoSuchElement, .. } => base.NO_NODE
+        e => fail e
+    }
+    n
+}
+
+/// Fails for what no text can be typed into.
+priv fn input_fillable(d: dom.Document, n: base.NodeId) fails { LoadError } {
+    let field = d.is_element(n, base.atom.INPUT)
+    if field && !focus_text_control(d, n) {
+        fail LoadError { kind: .Unsupported, message: "Expected a text field, not an input of type ${input_type(d, n)}" }
+    }
+    if !field && !d.is_element(n, base.atom.TEXTAREA) {
+        if editing_host(d, n) != n { fail LoadError { kind: .Unsupported, message: "Expected a text field" } }
+        return
+    }
+    if d.has_attr(n, base.atom.READONLY) { fail LoadError { kind: .Unsupported, message: "The field is read-only" } }
+}
+
+pub fn Page.fill(mut p: Page, selector: str, value: str) fails { LoadError } {
+    // A wrong kind of element is said at once, not after waiting until it can be used.
+    let there = input_present(p, selector)?
+    if there.is_some() { input_fillable(p.host.doc, there)? }
+    let _ = input_target(mut p, selector)?
+    let node = p.find(selector)?
+    input_fillable(p.host.doc, node)?
+    let text = value.replace("\r\n", "\n").replace("\r", "\n")
+    // Enter in a field of one line would submit its form.
+    if p.host.doc.is_element(node, base.atom.INPUT) { text = text.replace("\n", " ") }
+    let number = p.host.doc.is_element(node, base.atom.INPUT) && input_type(p.host.doc, node) == "number"
+    if number && !text.is_empty() && !input_num(text).is_finite() {
+        fail LoadError { kind: .Unsupported, message: "Expected a number for this field" }
+    }
+    // On the way to a number are texts that aren't one, such as "-" and "1.", and the field drops those.
+    // So a number goes in as a whole.
+    send_input(mut p, InputAction { kind: .Fill, node, text: if number { text.clone() } else { "" } })?
+    if text.is_empty() { p.press("Backspace")? }
+    else if !number { input_type_text(mut p, base.NO_NODE, text)? }
+}
+
+/// Focus the field and select what it holds. `text`, if any, takes its place in one piece.
+priv fn input_fill(mut rt: js.Runtime, n: base.NodeId, text: str) -> bool {
+    if !can_focus(rt.host.doc, n) || !modal_focusable(rt.host, active_modal(rt.host.doc), n) { return false }
+    rt.host.events.input.pointer_focus = false
+    let was_keyboard = rt.host.events.input.keyboard_focus
+    rt.host.events.input.keyboard_focus = true
+    defer { rt.host.events.input.keyboard_focus = was_keyboard }
+    dialog_gesture(mut rt.host)
+    input_focus(mut rt, n)
+    // A listener may have given the focus to something else, which the text isn't for.
+    if input_focused(rt.host) != n { return false }
+    select_all(mut rt, n)
+    user_text(mut rt, text)
+    true
+}

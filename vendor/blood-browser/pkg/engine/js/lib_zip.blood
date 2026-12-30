@@ -1,0 +1,150 @@
+namespace js
+
+/// Iterator.zip and zipKeyed keep their iterator records in a traced
+/// list: mode, count, then object, next, padding and key per input.
+/// Exhausted iterators lose their object immediately.
+priv const ZIP_SHORTEST: u32 = 0
+priv const ZIP_LONGEST: u32 = 1
+priv const ZIP_STRICT: u32 = 2
+
+priv fn zip_close(mut rt: Runtime, s: u32) fails { Throw } {
+    let count = rt.list_get(s, 1).ix()
+    let failure = EMPTY
+    while count > 0 {
+        count -= 1
+        let at = 2 + count * 4
+        let obj = rt.list_get(s, at)
+        if obj.is_undefined() { continue }
+        rt.list_set(s, at, UNDEFINED)
+        rt.close_iter(Iter { object: obj, next: UNDEFINED }) catch {
+            Throw { v } => { if failure.is_empty() { failure = v } }
+        }
+    }
+    if !failure.is_empty() { fail Throw { v: failure } }
+}
+
+priv fn zip_push(mut rt: Runtime, mut s: u32, x: Value, key: Value) fails { Throw } {
+    let n = rt.list_get(s, 1).ix()
+    if n >= rt.max_stack { fail rt.range_error("Too many zip inputs") }
+    let it = flattenable(mut rt, x, false)?
+    let at = 2 + 4 * n
+    if at + 4 > rt.list_cap(s) { s = rt.grow_list(s, at * 2 + 4) }
+    rt.list_set(s, at, it.object)
+    rt.list_set(s, at + 1, it.next)
+    rt.list_set(s, at + 2, UNDEFINED)
+    rt.list_set(s, at + 3, key)
+    rt.list_set(s, 1, Value.raw(n.to_u64() + 1))
+}
+
+priv fn zip_inputs(mut rt: Runtime, mut s: u32, keyed: bool, input: Value, padding: Value) fails { Throw } {
+    if keyed {
+        for k in rt.own_keys(input.ix())? {
+            let .Some(d) = rt.get_own(input.ix(), k)? else { continue }
+            if d.flags & ENUMERABLE == 0 { continue }
+            let v = rt.get(input, k)?
+            if !v.is_undefined() { zip_push(mut rt, mut s, v, rt.key_value(k))? }
+        }
+    } else {
+        let it = rt.iterate(input)?
+        while rt.step(it)? is .Some(v) {
+            zip_push(mut rt, mut s, v, UNDEFINED) catch {
+                e => {
+                    zip_after_throw(mut rt, s)
+                    close_after_throw(mut rt, it)
+                    fail e
+                }
+            }
+        }
+    }
+    if padding.is_undefined() { return }
+    let count = rt.list_get(s, 1).ix()
+    if keyed {
+        for i in 0u32..count {
+            let at = 2 + 4 * i
+            let k = rt.to_key(rt.list_get(s, at + 3))?
+            let v = rt.get(padding, k)?
+            rt.list_set(s, at + 2, v)
+        }
+    } else {
+        let it = rt.iterate(padding)?
+        for i in 0u32..count {
+            let .Some(v) = rt.step(it)? else { return }
+            rt.list_set(s, 4 + 4 * i, v)
+        }
+        rt.close_iter(it)?
+    }
+}
+
+priv fn make_zip(mut rt: Runtime, id: u32, input: Value, opts: Value) -> Value fails { Throw } {
+    if !input.is_object() || (!opts.is_object() && !opts.is_undefined()) { fail rt.type_error("Expected zip inputs and options") }
+    let mode = ZIP_SHORTEST
+    let padding = UNDEFINED
+    if opts.is_object() {
+        let v = rt.get_str(opts, "mode")?
+        if !v.is_undefined() {
+            if !v.is_string() { fail rt.type_error("Invalid zip mode") }
+            let name = rt.to_utf8(v)
+            if name == "longest" { mode = ZIP_LONGEST }
+            else if name == "strict" { mode = ZIP_STRICT }
+            else if name != "shortest" { fail rt.type_error("Invalid zip mode") }
+        }
+        if mode == ZIP_LONGEST {
+            padding = rt.get_str(opts, "padding")?
+            if !padding.is_object() && !padding.is_undefined() { fail rt.type_error("Invalid padding") }
+        }
+    }
+    let s = rt.new_list(10)
+    rt.list_set(s, 0, Value.raw(mode.to_u64()))
+    rt.list_set(s, 1, Value.raw(0))
+    zip_inputs(mut rt, mut s, id == HELP_KEYED, input, padding) catch {
+        e => { zip_after_throw(mut rt, s); fail e }
+    }
+    make_helper(mut rt, id, Iter { object: UNDEFINED, next: UNDEFINED }, Value.cell(s))
+}
+
+priv fn zip_next(mut rt: Runtime, s: u32, keyed: bool) -> Option<Value> fails { Throw } {
+    let mode = rt.list_get(s, 0).ix()
+    let count = rt.list_get(s, 1).ix()
+    let result = if keyed { rt.new_object_with(NULL, CLASS_OBJECT, 0) } else { rt.new_array([]) }
+    let check_done = false
+    let any = false
+    for i in 0u32..count {
+        let at = 2 + 4 * i
+        let it = Iter { object: rt.list_get(s, at), next: rt.list_get(s, at + 1) }
+        let v = rt.list_get(s, at + 2)
+        if it.object.is_object() {
+            // A failing step is not itself closed. In strict mode only
+            // inspect done, not value, once the first iterator finishes.
+            rt.list_set(s, at, UNDEFINED)
+            if check_done {
+                if step_only(mut rt, it)? {
+                    rt.list_set(s, at, it.object)
+                    fail rt.type_error("Unequal zip inputs")
+                }
+                continue
+            }
+            if rt.step(it)? is .Some(value) {
+                rt.list_set(s, at, it.object)
+                v = value
+                any = true
+            } else if mode == ZIP_SHORTEST {
+                zip_close(mut rt, s)?
+                return .None
+            } else if mode == ZIP_STRICT {
+                if i != 0 { fail rt.type_error("Unequal zip inputs") }
+                check_done = true
+                continue
+            }
+        }
+        if keyed {
+            let key = rt.to_key(rt.list_get(s, at + 3))?
+            rt.define(result, key, v)
+        } else { rt.array_push(result, v) }
+    }
+    if any { .Some(result) } else { .None }
+}
+
+/// As in close_after_throw, the caller is already propagating a throw.
+priv fn zip_after_throw(mut rt: Runtime, s: u32) {
+    zip_close(mut rt, s) catch { Throw { .. } => { return } }
+}

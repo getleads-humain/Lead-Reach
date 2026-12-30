@@ -1,0 +1,279 @@
+/// The HTML elements the tree builder treats by name, and what it knows about each.
+namespace html
+
+@derive(Copy, Eq, Show)
+priv enum Tag {
+    /// Any other HTML element, and everything in SVG and MathML.
+    Other
+    A
+    Address
+    Applet
+    Area
+    Article
+    Aside
+    B
+    Base
+    Basefont
+    Bgsound
+    Big
+    Blockquote
+    Body
+    Br
+    Button
+    Caption
+    Center
+    Code
+    Col
+    Colgroup
+    Dd
+    Details
+    Dialog
+    Dir
+    Div
+    Dl
+    Dt
+    Em
+    Embed
+    Fieldset
+    Figcaption
+    Figure
+    Font
+    Footer
+    Form
+    Frame
+    Frameset
+    H1
+    H2
+    H3
+    H4
+    H5
+    H6
+    Head
+    Header
+    Hgroup
+    Hr
+    Html
+    I
+    Iframe
+    Image
+    Img
+    Input
+    Keygen
+    Li
+    Link
+    Listing
+    Main
+    Marquee
+    Menu
+    Meta
+    Nav
+    Nobr
+    Noembed
+    Noframes
+    Noscript
+    Object
+    Ol
+    Optgroup
+    Option
+    P
+    Param
+    Plaintext
+    Pre
+    Rb
+    Rp
+    Rt
+    Rtc
+    Ruby
+    S
+    Script
+    Search
+    Section
+    Select
+    Selectedcontent
+    Small
+    Source
+    Span
+    Strike
+    Strong
+    Style
+    Sub
+    Summary
+    Sup
+    Svg
+    Math
+    Table
+    Tbody
+    Td
+    Template
+    Textarea
+    Tfoot
+    Th
+    Thead
+    Title
+    Tr
+    Track
+    Tt
+    U
+    Ul
+    Var
+    Wbr
+    Xmp
+}
+
+/// "Special" in the standard's sense.
+const SPECIAL: u32 = 1
+const FORMATTING: u32 = 2
+/// Ends a search for an element "in scope", in list item scope, button scope or table scope.
+const SCOPE: u32 = 4
+const LIST: u32 = 8
+const BUTTON: u32 = 16
+const TABLE_SCOPE: u32 = 32
+/// Has an implied end tag, or one when closing a template.
+const IMPLIED: u32 = 64
+const THOROUGH: u32 = 128
+const HEADING: u32 = 256
+/// Serializes without an end tag.
+const VOID: u32 = 512
+/// MathML text and HTML integration points.
+const MATH_TEXT: u32 = 1024
+const HTML_POINT: u32 = 2048
+/// Set by `push_open` from the entries below, so that the commonest searches don't walk the stack:
+/// a `p` in button scope, a `select` in scope, and the `li` or the `dd`/`dt` that a new one closes.
+const HAS_P: u32 = 4096
+const HAS_SELECT: u32 = 8192
+const HAS_LI: u32 = 16384
+const HAS_DD: u32 = 32768
+
+@derive(Copy)
+priv struct TagInfo { tag: Tag, flags: u32 }
+
+/// Indexed by atom: every name here is one of the known atoms, which have fixed numbers.
+const TAG_SLOTS: u64 = 1024
+const TAGS: [TagInfo; 1024] = tag_table()
+
+@inline
+priv fn tag_info(a: base.Atom) -> TagInfo { if a.ix < TAG_SLOTS { TAGS[a.ix] } else { TagInfo { tag: .Other, flags: 0 } } }
+
+priv fn tag_table() -> [TagInfo; 1024] {
+    let t: [TagInfo; 1024] = [TagInfo { tag: .Other, flags: 0 }; 1024]
+    t[base.atom.A.ix] = TagInfo { tag: .A, flags: FORMATTING }
+    t[base.atom.ADDRESS.ix] = TagInfo { tag: .Address, flags: SPECIAL }
+    t[base.atom.APPLET.ix] = TagInfo { tag: .Applet, flags: SPECIAL | SCOPE }
+    t[base.atom.AREA.ix] = TagInfo { tag: .Area, flags: SPECIAL | VOID }
+    t[base.atom.ARTICLE.ix] = TagInfo { tag: .Article, flags: SPECIAL }
+    t[base.atom.ASIDE.ix] = TagInfo { tag: .Aside, flags: SPECIAL }
+    t[base.atom.B.ix] = TagInfo { tag: .B, flags: FORMATTING }
+    t[base.atom.BASE.ix] = TagInfo { tag: .Base, flags: SPECIAL | VOID }
+    t[base.atom.BASEFONT.ix] = TagInfo { tag: .Basefont, flags: SPECIAL | VOID }
+    t[base.atom.BGSOUND.ix] = TagInfo { tag: .Bgsound, flags: SPECIAL | VOID }
+    t[base.atom.BIG.ix] = TagInfo { tag: .Big, flags: FORMATTING }
+    t[base.atom.BLOCKQUOTE.ix] = TagInfo { tag: .Blockquote, flags: SPECIAL }
+    t[base.atom.BODY.ix] = TagInfo { tag: .Body, flags: SPECIAL }
+    t[base.atom.BR.ix] = TagInfo { tag: .Br, flags: SPECIAL | VOID }
+    t[base.atom.BUTTON.ix] = TagInfo { tag: .Button, flags: SPECIAL | BUTTON }
+    t[base.atom.CAPTION.ix] = TagInfo { tag: .Caption, flags: SPECIAL | SCOPE | THOROUGH }
+    t[base.atom.CENTER.ix] = TagInfo { tag: .Center, flags: SPECIAL }
+    t[base.atom.CODE.ix] = TagInfo { tag: .Code, flags: FORMATTING }
+    t[base.atom.COL.ix] = TagInfo { tag: .Col, flags: SPECIAL | VOID }
+    t[base.atom.COLGROUP.ix] = TagInfo { tag: .Colgroup, flags: SPECIAL | THOROUGH }
+    t[base.atom.DD.ix] = TagInfo { tag: .Dd, flags: SPECIAL | IMPLIED | THOROUGH }
+    t[base.atom.DETAILS.ix] = TagInfo { tag: .Details, flags: SPECIAL }
+    t[base.atom.DIALOG.ix] = TagInfo { tag: .Dialog, flags: 0 }
+    t[base.atom.DIR.ix] = TagInfo { tag: .Dir, flags: SPECIAL }
+    t[base.atom.DIV.ix] = TagInfo { tag: .Div, flags: SPECIAL }
+    t[base.atom.DL.ix] = TagInfo { tag: .Dl, flags: SPECIAL }
+    t[base.atom.DT.ix] = TagInfo { tag: .Dt, flags: SPECIAL | IMPLIED | THOROUGH }
+    t[base.atom.EM.ix] = TagInfo { tag: .Em, flags: FORMATTING }
+    t[base.atom.EMBED.ix] = TagInfo { tag: .Embed, flags: SPECIAL | VOID }
+    t[base.atom.FIELDSET.ix] = TagInfo { tag: .Fieldset, flags: SPECIAL }
+    t[base.atom.FIGCAPTION.ix] = TagInfo { tag: .Figcaption, flags: SPECIAL }
+    t[base.atom.FIGURE.ix] = TagInfo { tag: .Figure, flags: SPECIAL }
+    t[base.atom.FONT.ix] = TagInfo { tag: .Font, flags: FORMATTING }
+    t[base.atom.FOOTER.ix] = TagInfo { tag: .Footer, flags: SPECIAL }
+    t[base.atom.FORM.ix] = TagInfo { tag: .Form, flags: SPECIAL }
+    t[base.atom.FRAME.ix] = TagInfo { tag: .Frame, flags: SPECIAL | VOID }
+    t[base.atom.FRAMESET.ix] = TagInfo { tag: .Frameset, flags: SPECIAL }
+    t[base.atom.H1.ix] = TagInfo { tag: .H1, flags: SPECIAL | HEADING }
+    t[base.atom.H2.ix] = TagInfo { tag: .H2, flags: SPECIAL | HEADING }
+    t[base.atom.H3.ix] = TagInfo { tag: .H3, flags: SPECIAL | HEADING }
+    t[base.atom.H4.ix] = TagInfo { tag: .H4, flags: SPECIAL | HEADING }
+    t[base.atom.H5.ix] = TagInfo { tag: .H5, flags: SPECIAL | HEADING }
+    t[base.atom.H6.ix] = TagInfo { tag: .H6, flags: SPECIAL | HEADING }
+    t[base.atom.HEAD.ix] = TagInfo { tag: .Head, flags: SPECIAL }
+    t[base.atom.HEADER.ix] = TagInfo { tag: .Header, flags: SPECIAL }
+    t[base.atom.HGROUP.ix] = TagInfo { tag: .Hgroup, flags: SPECIAL }
+    t[base.atom.HR.ix] = TagInfo { tag: .Hr, flags: SPECIAL | VOID }
+    t[base.atom.HTML.ix] = TagInfo { tag: .Html, flags: SPECIAL | SCOPE | TABLE_SCOPE }
+    t[base.atom.I.ix] = TagInfo { tag: .I, flags: FORMATTING }
+    t[base.atom.IFRAME.ix] = TagInfo { tag: .Iframe, flags: SPECIAL }
+    t[base.atom.IMAGE.ix] = TagInfo { tag: .Image, flags: 0 }
+    t[base.atom.IMG.ix] = TagInfo { tag: .Img, flags: SPECIAL | VOID }
+    t[base.atom.INPUT.ix] = TagInfo { tag: .Input, flags: SPECIAL | VOID }
+    t[base.atom.KEYGEN.ix] = TagInfo { tag: .Keygen, flags: SPECIAL | VOID }
+    t[base.atom.LI.ix] = TagInfo { tag: .Li, flags: SPECIAL | IMPLIED | THOROUGH }
+    t[base.atom.LINK.ix] = TagInfo { tag: .Link, flags: SPECIAL | VOID }
+    t[base.atom.LISTING.ix] = TagInfo { tag: .Listing, flags: SPECIAL }
+    t[base.atom.MAIN.ix] = TagInfo { tag: .Main, flags: SPECIAL }
+    t[base.atom.MARQUEE.ix] = TagInfo { tag: .Marquee, flags: SPECIAL | SCOPE }
+    t[base.atom.MENU.ix] = TagInfo { tag: .Menu, flags: SPECIAL }
+    t[base.atom.META.ix] = TagInfo { tag: .Meta, flags: SPECIAL | VOID }
+    t[base.atom.NAV.ix] = TagInfo { tag: .Nav, flags: SPECIAL }
+    t[base.atom.NOBR.ix] = TagInfo { tag: .Nobr, flags: FORMATTING }
+    t[base.atom.NOEMBED.ix] = TagInfo { tag: .Noembed, flags: SPECIAL }
+    t[base.atom.NOFRAMES.ix] = TagInfo { tag: .Noframes, flags: SPECIAL }
+    t[base.atom.NOSCRIPT.ix] = TagInfo { tag: .Noscript, flags: SPECIAL }
+    t[base.atom.OBJECT.ix] = TagInfo { tag: .Object, flags: SPECIAL | SCOPE }
+    t[base.atom.OL.ix] = TagInfo { tag: .Ol, flags: SPECIAL | LIST }
+    t[base.atom.OPTGROUP.ix] = TagInfo { tag: .Optgroup, flags: IMPLIED | THOROUGH }
+    t[base.atom.OPTION.ix] = TagInfo { tag: .Option, flags: IMPLIED | THOROUGH }
+    t[base.atom.P.ix] = TagInfo { tag: .P, flags: SPECIAL | IMPLIED | THOROUGH }
+    t[base.atom.PARAM.ix] = TagInfo { tag: .Param, flags: SPECIAL | VOID }
+    t[base.atom.PLAINTEXT.ix] = TagInfo { tag: .Plaintext, flags: SPECIAL }
+    t[base.atom.PRE.ix] = TagInfo { tag: .Pre, flags: SPECIAL }
+    t[base.atom.RB.ix] = TagInfo { tag: .Rb, flags: IMPLIED | THOROUGH }
+    t[base.atom.RP.ix] = TagInfo { tag: .Rp, flags: IMPLIED | THOROUGH }
+    t[base.atom.RT.ix] = TagInfo { tag: .Rt, flags: IMPLIED | THOROUGH }
+    t[base.atom.RTC.ix] = TagInfo { tag: .Rtc, flags: IMPLIED | THOROUGH }
+    t[base.atom.RUBY.ix] = TagInfo { tag: .Ruby, flags: 0 }
+    t[base.atom.S.ix] = TagInfo { tag: .S, flags: FORMATTING }
+    t[base.atom.SCRIPT.ix] = TagInfo { tag: .Script, flags: SPECIAL }
+    t[base.atom.SEARCH.ix] = TagInfo { tag: .Search, flags: SPECIAL }
+    t[base.atom.SECTION.ix] = TagInfo { tag: .Section, flags: SPECIAL }
+    t[base.atom.SELECT.ix] = TagInfo { tag: .Select, flags: SPECIAL | SCOPE }
+    t[base.atom.SELECTEDCONTENT.ix] = TagInfo { tag: .Selectedcontent, flags: 0 }
+    t[base.atom.SMALL.ix] = TagInfo { tag: .Small, flags: FORMATTING }
+    t[base.atom.SOURCE.ix] = TagInfo { tag: .Source, flags: SPECIAL | VOID }
+    t[base.atom.SPAN.ix] = TagInfo { tag: .Span, flags: 0 }
+    t[base.atom.STRIKE.ix] = TagInfo { tag: .Strike, flags: FORMATTING }
+    t[base.atom.STRONG.ix] = TagInfo { tag: .Strong, flags: FORMATTING }
+    t[base.atom.STYLE.ix] = TagInfo { tag: .Style, flags: SPECIAL }
+    t[base.atom.SUB.ix] = TagInfo { tag: .Sub, flags: 0 }
+    t[base.atom.SUMMARY.ix] = TagInfo { tag: .Summary, flags: SPECIAL }
+    t[base.atom.SUP.ix] = TagInfo { tag: .Sup, flags: 0 }
+    t[base.atom.SVG.ix] = TagInfo { tag: .Svg, flags: 0 }
+    t[base.atom.MATH.ix] = TagInfo { tag: .Math, flags: 0 }
+    t[base.atom.TABLE.ix] = TagInfo { tag: .Table, flags: SPECIAL | SCOPE | TABLE_SCOPE }
+    t[base.atom.TBODY.ix] = TagInfo { tag: .Tbody, flags: SPECIAL | THOROUGH }
+    t[base.atom.TD.ix] = TagInfo { tag: .Td, flags: SPECIAL | SCOPE | THOROUGH }
+    t[base.atom.TEMPLATE.ix] = TagInfo { tag: .Template, flags: SPECIAL | SCOPE | TABLE_SCOPE }
+    t[base.atom.TEXTAREA.ix] = TagInfo { tag: .Textarea, flags: SPECIAL }
+    t[base.atom.TFOOT.ix] = TagInfo { tag: .Tfoot, flags: SPECIAL | THOROUGH }
+    t[base.atom.TH.ix] = TagInfo { tag: .Th, flags: SPECIAL | SCOPE | THOROUGH }
+    t[base.atom.THEAD.ix] = TagInfo { tag: .Thead, flags: SPECIAL | THOROUGH }
+    t[base.atom.TITLE.ix] = TagInfo { tag: .Title, flags: SPECIAL }
+    t[base.atom.TR.ix] = TagInfo { tag: .Tr, flags: SPECIAL | THOROUGH }
+    t[base.atom.TRACK.ix] = TagInfo { tag: .Track, flags: SPECIAL | VOID }
+    t[base.atom.TT.ix] = TagInfo { tag: .Tt, flags: FORMATTING }
+    t[base.atom.U.ix] = TagInfo { tag: .U, flags: FORMATTING }
+    t[base.atom.UL.ix] = TagInfo { tag: .Ul, flags: SPECIAL | LIST }
+    t[base.atom.VAR.ix] = TagInfo { tag: .Var, flags: 0 }
+    t[base.atom.WBR.ix] = TagInfo { tag: .Wbr, flags: SPECIAL | VOID }
+    t[base.atom.XMP.ix] = TagInfo { tag: .Xmp, flags: SPECIAL }
+    t
+}
+
+test "tag table" {
+    assert base.KNOWN_ATOMS.len() < TAG_SLOTS
+    assert tag_info(base.atom.TEXTAREA).tag is .Textarea
+    assert tag_info(base.atom.SPAN).flags == 0 && tag_info(base.atom.LI).flags == SPECIAL | IMPLIED | THOROUGH
+}

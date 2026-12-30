@@ -1,0 +1,35 @@
+namespace web
+
+test "JSON imports require a well-formed media type, not just a suffix" {
+    assert worker_mime(.Json,"application/ld+json")
+    assert worker_mime(.Json,"text/json")
+    for invalid in ["text+json","/x+json","text/json/json+json","application/a b+json","image/json"] {
+        assert !worker_mime(.Json,invalid)
+    }
+}
+
+test "opaque child can load a blob supplied by the parent without script access" {
+    let p = input_page("<body></body>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        let done=false, child=document.createElement('iframe');
+        child.setAttribute('sandbox','');
+        child.onload=()=>done=true;
+        child.src=URL.createObjectURL(new Blob(['<p>child'],{type:'text/html'}));
+        document.body.append(child)
+        """)?
+    p.wait(.Function("done"), 1000)?
+    assert p.evaluate("child.contentDocument === null")? == "true"
+}
+
+test "repeated frame reinsertion cannot hold the initial load forever" {
+    let p = input_page("""
+        <body><script>var turns=0; function again() {
+            turns++; const el=document.querySelector('iframe');
+            el.remove(); document.body.append(el);
+        }</script><iframe srcdoc="<body onload='parent.again()'>"></iframe>
+        """)?
+    defer p.close()
+    p.wait(.Load, 5000)?
+    assert p.evaluate("turns > 0")? == "true"
+}

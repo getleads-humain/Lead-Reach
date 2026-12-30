@@ -1,0 +1,61 @@
+/// Annex B global escape and unescape operate on individual UTF-16 code
+/// units, not URI scalars. Malformed escapes remain literal.
+namespace js
+
+priv fn install_escape(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: escape_dispatch })
+    rt.install(rt.global(), m, [Def { name: "escape", id: 0, len: 1 }, Def { name: "unescape", id: 1, len: 1 }])
+}
+
+priv fn escape_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let x = rt.arg(Args { base, argc }, 0)
+    let v = legacy_escape(mut rt, x, id == 0) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn legacy_digits(rt: Runtime, c: Chars, at: u32, n: u32) -> Option<u32> {
+    if at + n > c.len { return .None }
+    let v: u32 = 0
+    for i in at..at + n {
+        let d = uri_nibble(rt.unit(c, i))
+        if d > 15 { return .None }
+        v = (v << 4) | d
+    }
+    .Some(v)
+}
+
+priv fn legacy_escape(mut rt: Runtime, x: Value, encode: bool) -> Value fails { Throw } {
+    let s = rt.to_string(x)?
+    let c = rt.chars(s)
+    let b = StrBuf.new()
+    let i: u32 = 0
+    let start: u32 = 0
+    while i < c.len {
+        let u = rt.unit(c, i)
+        if encode {
+            if (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || u is '@' | '*' | '_' | '+' | '-' | '.' | '/' {
+                i += 1
+                continue
+            }
+            b.push_chars(rt, c, start, i)
+            if u < 256 { escape_octet(mut b, u) } else {
+                b.push_ascii("%u")
+                for sh in [12u32,8,4,0] { b.push_unit("0123456789ABCDEF".byte(((u >> sh) & 15).to_u64()).to_u32()) }
+            }
+            i += 1
+        } else {
+            if u != '%' { i += 1; continue }
+            let wide = i + 1 < c.len && rt.unit(c, i + 1) == 'u'
+            let .Some(v) = legacy_digits(rt, c, i + (if wide { 2 } else { 1 }), if wide { 4 } else { 2 }) else { i += 1; continue }
+            b.push_chars(rt, c, start, i)
+            b.push_unit(v)
+            i += if wide { 6 } else { 3 }
+        }
+        start = i
+        if b.len() + (c.len - i).to_u64() > std.num.min(rt.heap_limit, MAX_STRING.to_u64()) { fail rt.range_error("Invalid string length") }
+    }
+    if start == 0 { return s }
+    b.push_chars(rt, c, start, c.len)
+    rt.build(move b)
+}

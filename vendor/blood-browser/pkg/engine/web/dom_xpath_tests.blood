@@ -1,0 +1,53 @@
+namespace web
+
+test "XPath: compile once, evaluate at different roots with attribute name predicates" {
+    verify_page("<section><p data-live='1'></p><b note='x'></b><div><i flag-off=''></i></div></section><aside><u note=''></u></aside>", """
+        const xp=new XPathEvaluator().createExpression(".//*[@*[ starts-with(name(), 'data-') or starts-with(name(), 'flag-') ]]")
+        const result=xp.evaluate(doc.querySelector('section'))
+        J(result.resultType,result.iterateNext().localName,result.iterateNext().localName,
+          result.iterateNext()===null,xp.evaluate(doc.querySelector('aside')).iterateNext()===null)
+        """, "4,p,i,true,true")?
+}
+
+test "XPath: ordered node sets deduplicate overlapping descendants and preserve snapshots" {
+    verify_page("<div><div><b>A</b></div><b>B</b></div><b>C</b>", """
+        const path='//div//b/text()'
+        const a=doc.evaluate(path,doc,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE)
+        const b=doc.evaluate(path,doc)
+        doc.body.textContent='done'
+        let e;try{b.iterateNext()}catch(err){e=err.name}
+        J(a.snapshotLength,a.snapshotItem(0).data,a.snapshotItem(1).data,a.snapshotItem(2)===null,
+          a.invalidIteratorState,b.invalidIteratorState,e)
+        """, "2,A,B,true,false,true,InvalidStateError")?
+}
+
+test "XPath: scalar conversions, context, child steps and syntax errors" {
+    verify_page("<main><b id='x'>42</b><b id='y'>2</b></main>", """
+        let error;try{doc.createExpression('//b[')}catch(e){error=e.name}
+        const main=doc.body.firstChild
+        J(doc.evaluate("./b[@id='y']",main,null,9).singleNodeValue.id,
+          doc.evaluate("b[contains(@id,'x')]",main,null,1).numberValue,
+          doc.evaluate("/html/body/main/b[@id]",main,null,2).stringValue,
+          doc.evaluate(".//b",main.firstChild,null,3).booleanValue,error)
+        """, "y,42,42,false,SyntaxError")?
+}
+
+test "XPath: operators, functions, axes and positions" {
+    let m = "<ul><li id='a' class='x'>1</li><li id='b'>2</li><li id='c' class='x'>30</li></ul><p>a  b</p>"
+    let e = "const v=(s,c)=>{const r=doc.evaluate(s,c||doc,null,0);return r.resultType==1?r.numberValue:r.resultType==2?r.stringValue:r.resultType==3?r.booleanValue:(()=>{let o='',n;while(n=r.iterateNext())o+=(n.id||n.nodeName)+' ';return o})()};"
+    verify_page(m, "$e J(v('1+2*3 - 4 div 2'),v('7 mod 4'),v('-(2)'),v('2 > 1 and 1 != 1'),v('sum(//li)'),v('count(//li[@class])'))", "5,3,-2,false,33,2")?
+    verify_page(m, "$e J(v('//li[2]'),v('//li[last()]'),v('//li[position()<3]'),v('//li[@class][2]'),v('//li[2]/preceding-sibling::*'),v('//li[1]/following::li'),v('//li[3]/ancestor::*'))", "b ,c ,a b ,c ,a ,b c ,HTML BODY UL ")?
+    verify_page(m, "$e J(v('normalize-space(//p)'),v('substring(\"12345\",2,3)'),v('translate(\"bar\",\"abc\",\"AB\")'),v('concat(\"a\",1,true())'),v('string(1 div 0)'),v('string(0.00000001)'),v('substring-after(\"a=b\",\"=\")'))", "a b,234,BAr,a1true,Infinity,0.00000001,b")?
+    verify_page(m, "$e J(v('//li[.=2]|//li[.=1]'),v('id(\"c a\")'),v('name(//li/@class)'),v('//li/@class/..'),v('.//li[@id=\"b\"]',doc.body))", "a b ,a c ,class,a c ,b ")?
+}
+
+test "XPath: errors, prefixes and expired scans" {
+    verify_page("<svg><path/></svg>", "const t=s=>{try{return doc.evaluate(s,doc,p=>p=='s'?'http://www.w3.org/2000/svg':null,0).iterateNext().localName}catch(e){return e.name}};J(t('//s:path'),t('//q:path'),t('//li['),t('foo()'),t('1 1'),t('//path'))", "path,NamespaceError,SyntaxError,SyntaxError,SyntaxError,TypeError")?
+    let deep = ""
+    for _i in 0..5000 { deep.push("(") }
+    let d = dom.Document.new()
+    assert (try parse_xpath(mut d, deep, [])).is_err()
+    let e = parse_xpath(mut d, "1", []) catch { _ => XPathExpression {} }
+    let w = XBudget { left: 0, deadline: 1 }
+    assert (try eval_x(d, e, e.top, XContext { node: XNode { n: d.root } }, 0, mut w)).is_err()
+}

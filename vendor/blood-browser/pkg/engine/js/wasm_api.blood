@@ -1,0 +1,340 @@
+namespace js.wasm
+
+priv const CLASSES: [str;9] = ["Module","Instance","Memory","Table","Global","Tag","CompileError","LinkError","RuntimeError"]
+priv const KINDS: [str;5] = ["function","table","memory","global","tag"]
+
+pub fn install(mut rt: js.Runtime) {
+    let m = rt.add_mod(js.NativeMod { f: dispatch })
+    let ns = rt.new_object()
+    rt.set_tag(ns,"WebAssembly")
+    let protos: Vec<js.Value> = []
+    for i in 0u32..9 {
+        let name = CLASSES[i]
+        let p = rt.new_object_with(rt.proto(if i >= 6 { js.P_ERROR } else { js.P_OBJECT }),js.CLASS_OBJECT,0)
+        let ctor = rt.new_ctor(m,i,name,1,p)
+        if i >= 6 {
+            let parent = rt.get(rt.proto(js.P_ERROR),js.sym.CONSTRUCTOR) ?? js.UNDEFINED
+            if parent.is_object() { rt.change_proto(ctor.ix(),parent.ix()) }
+            rt.define_flags(p,js.sym.NAME,rt.str(name),js.HIDDEN)
+            rt.define_flags(p,js.sym.MESSAGE,js.EMPTY_STRING,js.HIDDEN)
+        } else { rt.set_tag(p,"WebAssembly.$name") }
+        rt.define_flags(ns,rt.key(name),ctor,js.HIDDEN)
+        match i {
+            0 => rt.install(ctor,m,[
+                js.Def { name: "imports", id: 14, len: 1 }
+                js.Def { name: "exports", id: 15, len: 1 }
+                js.Def { name: "customSections", id: 16, len: 2 }
+            ])
+            1 => rt.install(p,m,[js.Def { name: "exports", id: 17, kind: .Getter, flags: js.PLAIN }])
+            2 => rt.install(p,m,[
+                js.Def { name: "buffer", id: 18, kind: .Getter, flags: js.PLAIN }
+                js.Def { name: "grow", id: 19, len: 1, flags: js.PLAIN }
+            ])
+            3 => rt.install(p,m,[
+                js.Def { name: "length", id: 20, kind: .Getter, flags: js.PLAIN }
+                js.Def { name: "grow", id: 21, len: 1, flags: js.PLAIN }
+                js.Def { name: "get", id: 22, len: 1, flags: js.PLAIN }
+                js.Def { name: "set", id: 23, len: 1, flags: js.PLAIN }
+            ])
+            4 => rt.install(p,m,[
+                js.Def { name: "value", id: 24, kind: .Getter, flags: js.PLAIN }
+                js.Def { name: "value", id: 25, kind: .Setter, flags: js.PLAIN }
+                js.Def { name: "valueOf", id: 24, flags: js.PLAIN }
+            ])
+            _ => {}
+        }
+        protos.push(p)
+        rt.consts.push(p)
+    }
+    rt.install(ns,m,[
+        js.Def { name: "validate", id: 9, len: 1, flags: js.PLAIN }
+        js.Def { name: "compile", id: 10, len: 1, flags: js.PLAIN }
+        js.Def { name: "instantiate", id: 11, len: 1, flags: js.PLAIN }
+        js.Def { name: "compileStreaming", id: 12, len: 1, flags: js.PLAIN }
+        js.Def { name: "instantiateStreaming", id: 13, len: 1, flags: js.PLAIN }
+    ])
+    rt.wasm.realms.push(Realm { dispatcher: m, proto: move protos })
+    rt.define_global("WebAssembly",ns)
+}
+
+priv fn dispatch(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base, argc }
+    let v = api(mut rt,id,a) catch { js.Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn value_type(mut rt: js.Runtime, v: js.Value) -> u8 fails { js.Throw } {
+    let text = rt.to_text(v)?
+    match text {
+        "i32" => I32
+        "i64" => I64
+        "f32" => F32
+        "f64" => F64
+        "externref" => EXTERN
+        "anyfunc" => FUNC
+        _ => fail rt.type_error("Unknown WebAssembly value type")
+    }
+}
+
+priv fn limit_value(mut rt: js.Runtime, addr: u8, v: js.Value) -> u64 fails { js.Throw } {
+    if addr == I64 {
+        let x = js.to_big(mut rt,v,false)?
+        if rt.bigint_negative(x) || rt.bigint_digits(x).len() > 1 { fail rt.type_error("Invalid 64-bit size") }
+        return from_js(mut rt,I64,x)?.lo
+    }
+    let n = rt.to_number(v)?
+    if n != n || n <= -1.0 || n >= 4294967296.0 { fail rt.type_error("Invalid size") }
+    n.to_u64()
+}
+
+priv fn address_value(mut rt: js.Runtime, addr: u8, n: u64) -> js.Value {
+    if addr == I32 { return js.Value.uint(n) }
+    if n == 0 { return rt.new_bigint(false,[]) }
+    rt.new_bigint(false,[n])
+}
+
+priv fn descriptor(mut rt: js.Runtime, x: js.Value, table: bool) -> Limits fails { js.Throw } {
+    let l = Limits {}
+    if table {
+        let elem = rt.get_str(x,"element")?
+        l.elem = value_type(mut rt,elem)?
+        if !reference(l.elem) { fail rt.type_error("Expected reference type") }
+    }
+    let addr = rt.get_str(x,"address")?
+    if !addr.is_undefined() {
+        let t = rt.to_text(addr)?
+        if t == "i64" { l.addr = I64 } else if t != "i32" { fail rt.type_error("Invalid address type") }
+    }
+    let initial = rt.get_str(x,"initial")?
+    l.min = limit_value(mut rt,l.addr,initial)?
+    let max = rt.get_str(x,"maximum")?
+    if !max.is_undefined() { l.max = limit_value(mut rt,l.addr,max)? }
+    if l.min > l.max { fail rt.range_error("Maximum below initial size") }
+    if !table {
+        let cap: u64 = if l.addr == I32 { PAGE } else { 1u64 << 48 }
+        if l.min > cap || !max.is_undefined() && l.max > cap { fail rt.range_error("Too many pages") }
+        let shared = rt.get_str(x,"shared")?
+        l.shared = rt.truthy(shared)
+        if l.shared && max.is_undefined() { fail rt.type_error("Shared memory requires maximum") }
+    }
+    l
+}
+
+priv fn default_value(t: u8) -> Slot {
+    if t == EXTERN { return Slot { lo: js.UNDEFINED.bits } }
+    zero(t)
+}
+
+priv fn construct(mut rt: js.Runtime, id: u32, a: js.Args, x: js.Value, y: js.Value) -> js.Value fails { js.Throw } {
+    if id >= 6 {
+        let msg = if x.is_undefined() { "" } else { rt.to_text(x)? }
+        return error(mut rt,id,msg).v
+    }
+    if rt.new_target.is_undefined() { fail rt.type_error("WebAssembly constructor requires new") }
+    if id == 0 { return compile_module(mut rt,x,false)? }
+    if id == 1 {
+        let m = unwrap(mut rt,x,0)?
+        return instance(mut rt,m,y)?
+    }
+    if !x.is_object() { fail rt.type_error("Expected WebAssembly descriptor") }
+    if id == 2 {
+        let l = descriptor(mut rt,x,false)?
+        let i = memory(mut rt,l)?
+        return rt.wasm.mem[i].obj
+    }
+    if id == 3 {
+        let l = descriptor(mut rt,x,true)?
+        let v = if a.argc < 2 { default_value(l.elem) } else { from_js(mut rt,l.elem,y)? }
+        let i = new_table(mut rt,l,v)?
+        return rt.wasm.tables[i].obj
+    }
+    if id == 4 {
+        let flag = rt.get_str(x,"mutable")?
+        let writable = rt.truthy(flag)
+        let value = rt.get_str(x,"value")?
+        let t = value_type(mut rt,value)?
+        let v = if a.argc < 2 || y.is_undefined() && !reference(t) { default_value(t) } else { from_js(mut rt,t,y)? }
+        let i = global_cell(mut rt,t,writable,v)?
+        return rt.wasm.globals[i].obj
+    }
+    let params = rt.get_str(x,"parameters")?
+    if !params.is_object() { fail rt.type_error("Expected tag parameters") }
+    let length = rt.get(params,js.sym.LENGTH)?
+    let n = rt.to_index(length)?
+    if n > 1000 { fail rt.type_error("Too many parameters") }
+    let sig = Sig {}
+    for j in 0..n {
+        let p = rt.get(params,js.Key.index(j.to_u32()))?
+        sig.args.push(value_type(mut rt,p)?)
+    }
+    let i = tag(mut rt,move sig)?
+    rt.wasm.tags[i].obj
+}
+
+priv fn compile_module(mut rt: js.Runtime, x: js.Value, validate: bool) -> js.Value fails { js.Throw } {
+    let .Some(s) = rt.buffer_span(x) else { fail rt.type_error("Expected WebAssembly buffer source") }
+    // The policy counts for any bytes, also those that turn out malformed. Validating compiles nothing.
+    if !validate && web.csp_wasm(mut rt) is .Some(why) { fail error(mut rt,6,why) }
+    if s.2 > 33554432 {
+        if validate { return js.FALSE }
+        fail error(mut rt,6,"Module too large")
+    }
+    let bytes = rt.buffers[s.0].slice(s.1,s.1+s.2)
+    let m = decode(move bytes) catch {
+        Bad => {
+            if validate { return js.FALSE }
+            fail error(mut rt,6,"Invalid or unsupported WebAssembly module")
+        }
+    }
+    if validate { return js.TRUE }
+    account(mut rt,m.cost+512)?
+    let ix = rt.wasm.modules.len().to_u32()
+    rt.wasm.modules.push(move m)
+    wrapper(mut rt,0,ix)
+}
+
+priv fn describe(mut rt: js.Runtime, id: u32, x: js.Value, y: js.Value) -> js.Value fails { js.Throw } {
+    let m = unwrap(mut rt,x,0)?
+    let arr = rt.new_array([])
+    if id == 16 {
+        let key = rt.to_text(y)?
+        for i in 0..rt.wasm.modules[m].custom.len() {
+            if rt.wasm.modules[m].custom[i].key == key {
+                let bytes = rt.wasm.modules[m].custom[i].data.clone()
+                let b = rt.bytes_object(move bytes,false)?
+                rt.array_push(arr,b)
+            }
+        }
+        return arr
+    }
+    let n = if id == 14 { rt.wasm.modules[m].imports.len() } else { rt.wasm.modules[m].exports.len() }
+    for i in 0..n {
+        let item = if id == 14 { rt.wasm.modules[m].imports[i].clone() } else { rt.wasm.modules[m].exports[i].clone() }
+        let obj = rt.new_object()
+        if id == 14 { rt.define(obj,rt.key("module"),rt.str(item.from)) }
+        rt.define(obj,js.sym.NAME,rt.str(item.field))
+        rt.define(obj,rt.key("kind"),rt.str(KINDS[item.kind]))
+        rt.array_push(arr,obj)
+    }
+    arr
+}
+
+priv fn asynchronous(mut rt: js.Runtime, id: u32, x: js.Value, y: js.Value) -> js.Value fails { js.Throw } {
+    if id == 12 || id == 13 {
+        let p = rt.promise_of(x)?
+        let callback = rt.new_native_with(dispatcher(rt),31,"",1,[js.Value.raw(id.to_u64()),y])
+        return rt.then(p,callback,js.UNDEFINED)
+    }
+    let p = rt.new_promise()
+    let result = try {
+        let existing = id == 11 && rt.is_state(x,800)
+        let module = if existing { x } else { compile_module(mut rt,x,false)? }
+        if id == 10 { module } else {
+            let callback = rt.new_native_with(dispatcher(rt),32,"",1,[module,y,js.Value.bool(existing)])
+            rt.resolve(p,js.UNDEFINED)
+            return rt.then(p,callback,js.UNDEFINED)
+        }
+    }
+    match result {
+        .Ok(v) => rt.resolve(p,v)
+        .Err(e) => rt.reject(p,e.v)
+    }
+    p
+}
+
+priv fn response(mut rt: js.Runtime, x: js.Value, f: js.Value) -> js.Value fails { js.Throw } {
+    if !x.is_object() { fail rt.type_error("Expected Response") }
+    let headers = rt.get_str(x,"headers")?
+    let key = rt.key("get")
+    let content = rt.str("Content-Type")
+    let mime = rt.invoke(headers,key,[content])?
+    let ok = rt.get_str(x,"ok")?
+    if !rt.truthy(ok) || !mime.is_string() || rt.to_utf8(mime) != "application/wasm" { fail rt.type_error("Invalid Wasm response") }
+    let method = rt.key("arrayBuffer")
+    let bytes = rt.invoke(x,method,[])?
+    let p = rt.promise_of(bytes)?
+    let args = rt.hidden(f,3)
+    let callback = rt.new_native_with(dispatcher(rt),33,"",1,[rt.hidden(f,2),args])
+    rt.then(p,callback,js.UNDEFINED)
+}
+
+priv fn api(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { js.Throw } {
+    let x = rt.arg(a,0)
+    let y = rt.arg(a,1)
+    if id <= 8 { return construct(mut rt,id,a,x,y)? }
+    if id == 9 { return compile_module(mut rt,x,true)? }
+    if id <= 13 { return asynchronous(mut rt,id,x,y)? }
+    if id == 16 && a.argc < 2 { fail rt.type_error("Expected custom section name") }
+    if id <= 16 { return describe(mut rt,id,x,y)? }
+    let this = rt.this(a)
+    if id == 17 {
+        let _ = unwrap(mut rt,this,1)?
+        return rt.hidden(this,2)
+    }
+    if id <= 19 {
+        let i = unwrap(mut rt,this,2)?
+        if id == 18 { return rt.wasm.mem[i].buffer }
+        let addr = rt.wasm.mem[i].limits.addr
+        let n = limit_value(mut rt,addr,x)?
+        let old = grow(mut rt,i,n)
+        if old == std.u64.MAX { fail rt.range_error("Cannot grow memory") }
+        return address_value(mut rt,addr,old)
+    }
+    if id <= 23 {
+        let i = unwrap(mut rt,this,3)?
+        let l = rt.wasm.tables[i].limits
+        if id == 20 { return address_value(mut rt,l.addr,rt.wasm.tables[i].items.len()) }
+        let n = limit_value(mut rt,l.addr,x)?
+        if id == 21 {
+            let v = if a.argc < 2 { default_value(l.elem) } else { from_js(mut rt,l.elem,y)? }
+            let old = grow_table(mut rt,i,n,v)
+            if old == std.u64.MAX { fail rt.range_error("Cannot grow table") }
+            return address_value(mut rt,l.addr,old)
+        }
+        if n >= rt.wasm.tables[i].items.len() { fail rt.range_error("Table index out of bounds") }
+        if id == 22 { return js.Value { bits: rt.wasm.tables[i].items[n].lo } }
+        let v = if a.argc < 2 { default_value(l.elem) } else { from_js(mut rt,l.elem,y)? }
+        rt.wasm.tables[i].items[n] = v
+        return js.UNDEFINED
+    }
+    if id <= 25 {
+        let i = unwrap(mut rt,this,4)?
+        let t = rt.wasm.globals[i].t
+        if id == 24 {
+            let value = rt.wasm.globals[i].value
+            return to_js(mut rt,t,value)?
+        }
+        if !rt.wasm.globals[i].writable { fail rt.type_error("Cannot set WebAssembly global") }
+        let v = from_js(mut rt,t,x)?
+        rt.wasm.globals[i].value = v
+        return js.UNDEFINED
+    }
+    if id == 30 { return invoke(mut rt,a)? }
+    let f = rt.callee(a)
+    if id == 31 { return response(mut rt,x,f)? }
+    let module = rt.hidden(f,2)
+    let imports = rt.hidden(f,3)
+    if id == 33 { return asynchronous(mut rt,module.ix()-2,x,imports)? }
+    let obj = instance(mut rt,rt.hidden(module,1).ix(),imports)?
+    if rt.hidden(f,4) == js.TRUE { return obj }
+    let result = rt.new_object()
+    rt.define(result,rt.key("module"),module)
+    rt.define(result,rt.key("instance"),obj)
+    result
+}
+
+/// A copy of the module behind `v`, to send to another heap; `None` for anything else.
+pub fn module_copy(rt: js.Runtime, v: js.Value) -> Option<Module> {
+    if !rt.is_state(v, 800) { return .None }
+    let ix = rt.hidden(v, 1).ix()
+    if ix.to_u64() < rt.wasm.modules.len() { .Some(rt.wasm.modules[ix].clone()) } else { .None }
+}
+
+/// A `WebAssembly.Module` of this heap for one that came from another.
+pub fn module_adopt(mut rt: js.Runtime, move m: Module) -> js.Value fails { js.Throw } {
+    account(mut rt, m.cost + 512)?
+    let ix = rt.wasm.modules.len().to_u32()
+    rt.wasm.modules.push(move m)
+    wrapper(mut rt, 0, ix)
+}

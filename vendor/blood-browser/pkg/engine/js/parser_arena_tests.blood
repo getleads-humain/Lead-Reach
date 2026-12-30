@@ -1,0 +1,32 @@
+namespace js.parse
+
+test "a dense script keeps its remaining lazy syntax without doubling the arena" {
+    let source = "(function(){"
+    for i in 0..12000 {
+        source.push("function f$i(a,b){let y=(a+b)*2;return y>0?y-1:y+1}")
+    }
+    source.push(" return f11999(1,2); })();")
+    let tree = script(source)?
+    assert tree.funcs.len() == 12002
+    assert tree.nodes.cap() < tree.nodes.len() * 3 / 2
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    assert rt.eval_program(move tree,"large.js")? == js.Value.int(5)
+}
+
+test "a large sparse array does not retain large declaration tables" {
+    let holes = std.text.repeat(",", 65536)
+    let source = "function f(x) { return [$holes x] }"
+    for lazy in [true, false] {
+        let tree = parse(source, js.ast.Goal.Script, Options { lazy })?
+        assert tree.funcs.len() == 2
+        assert tree.funcs.cap() < 1024
+        assert tree.spans.cap() < 1024
+        assert tree.scopes.cap() < 1024
+        assert tree.bindings.cap() < 1024
+        if lazy {
+            assert is_absent(tree, 1)
+            assert reparse(mut tree, 1).is_some()
+        }
+    }
+}

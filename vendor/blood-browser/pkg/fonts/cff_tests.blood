@@ -1,0 +1,39 @@
+namespace fonts
+
+test "Type 2 cubic and CFF2 blended line" {
+    let q = Query { families: ["Fix Cubic"], weight: 600 }
+    let db = fix_db(FIX_CFF)
+    let p = db.outline(db.select(q, 'A'), 1)
+    assert p.verbs == [.Move, .Cubic, .Line, .Close]
+    assert near(p.pts[4], 0.4, 0.0)
+    let two = fix_db(FIX_CFF2)
+    let v = two.outline(two.select(q, 'A'), 1)
+    assert v.verbs == p.verbs
+    assert near(v.pts[4], 0.45, 0.0)
+}
+
+test "offsets past 2^24 are read exactly" {
+    // 29 and four bytes, as a Private DICT's size and offset are written: 34 and 22,219,869.
+    let d: Vec<u8> = [173, 29, 1, 83, 12, 93, 18]
+    let dict = c_dict(d, Tab { at: 0, len: d.len() })
+    assert dict.private_len == 34 && dict.private_at == 22_219_869
+}
+
+/// Heights in 64ths of a pixel that a glyph with these stems gets at `size`.
+priv fn fitted(b: Blues, stems: Vec<(f32,f32)>, size: f32, ys: Vec<f32>) -> Vec<i64> {
+    let h = new_hinter(b, 1000, size)
+    for s in stems { h.stems.push(Stem { min: to_fixed(s.0), max: to_fixed(s.1) }) }
+    let out: Vec<i64> = []
+    for y in ys { out.push(std.f32.round(hint_point(mut h, 0.0, y).1 * size * 64.0).to_i64()) }
+    out
+}
+
+test "CFF stems go to whole pixels as FreeType puts them" {
+    // Noto Sans CJK SC, FreeType 2.13.2, light hinting: U+4E00, U+5341 and U+5DE5.
+    let han = Blues { values: [-250.0,-250.0,1100.0,1100.0], language: 1.0 }
+    assert fitted(han,[(349.0,431.0)],16.0,[349.0,431.0]) == [363,448]
+    assert fitted(han,[(349.0,431.0)],24.0,[349.0,431.0]) == [514,640]
+    assert fitted(han,[(389.0,466.0)],16.0,[-80.0,389.0,466.0,839.0]) == [-118,384,462,881]
+    assert fitted(han,[(-3.0,72.0),(650.0,727.0)],16.0,[-3.0,72.0,650.0,727.0]) == [-13,64,689,768]
+    assert fitted(han,[(-3.0,72.0),(650.0,727.0)],100.0,[-3.0,72.0,650.0,727.0]) == [-33,448,4179,4672]
+}

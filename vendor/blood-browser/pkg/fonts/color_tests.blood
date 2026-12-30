@@ -1,0 +1,52 @@
+namespace fonts
+
+test "mixed COLR v0 and v1 layers, translation, palette, foreground and alpha" {
+    let db = fix_db(FIX_COLOR)
+    let id = db.select(Query { families: ["Fix Color"] }, 'A')
+    let a = db.color_ops(id, 2, 1, base.BLACK)
+    assert a.len() == 6
+    assert a[0] is .Clip(3) && a[1] is .Solid(c) && c.b == 255
+    assert a[4] is .Solid(current) && current == base.BLACK
+    let b = db.color_ops(id, 3, 0, base.WHITE)
+    assert b.len() == 5 && b[0] is .Transform(m) && m.e > 0.049 && m.e < 0.051
+    assert b[1] is .Clip(4) && b[2] is .Solid(red) && red.r == 255 && red.a == 128
+}
+
+test "sbix and CBLC strikes hand the same PNG and bearings to paint" {
+    let db = fix_db(FIX_SBIX)
+    let other = fix_db(FIX_CBDT)
+    let q = Query { families: ["Fix Bitmap"] }
+    let a = db.bitmap(db.select(q, 'A'), 2, 12.0)
+    let b = other.bitmap(other.select(q, 'A'), 2, 18.0)
+    assert a is .Some(x) && b is .Some(y) && x.png == y.png && x.png.len() > 60
+    assert a is .Some(s) && s.top == 4 && s.left == -1 && s.ppem == 16
+    assert b is .Some(t) && t.top == 4 && t.left == -1 && t.ppem == 16
+}
+
+test "emoji clusters prefer color coverage without changing text fallback" {
+    let db = fix_db(FIX_SIMPLE)
+    let q = Query { families: ["Fix Sans"] }
+    let text = db.select(q, 'A')
+    assert db.emoji_face(text, 'A') == text
+    db.index_file("/emoji.ttf", 1, 0, FIX_CBDT)
+    let color = db.emoji_face(text, 'A')
+    assert color != text && db.info(color).color
+    assert db.select(q, 'A') == text
+    assert db.emoji_face(text, 0x10FFFF) == text
+    let _ = db.shape("A", color, ShapeOptions { size: 12.0 })
+    assert db.missing() == ["/emoji.ttf"]
+    assert emoji_len("1️⃣abc") == "1️⃣".len()
+    assert emoji_len("1abc") == 0 && emoji_len("☺text") == 0
+    assert emoji_len("😀︎x") == 0 && emoji_len("😀x") == 4
+    assert emoji_len("👩🏾‍🚀!") == "👩🏾‍🚀".len()
+}
+
+test "named outline coverage precedes emoji fallback but not an explicit presentation sequence" {
+    let db = fix_db(FIX_SIMPLE)
+    let id = db.select(Query { families:["Fix Sans"] },'A')
+    db.index_file("/emoji.ttf",1,0,FIX_CBDT)
+    assert db.emoji_in(id,'A',["Absent","Fix Sans"],false,.Normal) == id
+    let color = db.emoji_in(id,'A',["Fix Sans"],true,.Italic)
+    assert db.info(color).color && db.synth(color).1
+    assert db.info(db.emoji_in(id,'A',["sans-serif"],false,.Normal)).color
+}

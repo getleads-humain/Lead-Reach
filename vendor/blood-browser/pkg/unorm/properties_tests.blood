@@ -1,0 +1,8 @@
+namespace unorm
+
+test "identifier properties are not ECMAScript additions" {
+    assert id_start(0x03B2) && id_start(0x10400)
+    assert !id_start(95) && id_continue(95)
+    assert !id_continue(36) && id_continue(0x0300)
+    assert !id_continue(0x110000)
+}

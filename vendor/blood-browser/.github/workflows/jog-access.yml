@@ -1,0 +1,68 @@
+name: Jog PR access
+
+on:
+  workflow_call:
+    outputs:
+      eligible:
+        value: ${{ jobs.check.outputs.eligible }}
+
+permissions:
+  actions: read
+  pull-requests: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      eligible: ${{ steps.access.outputs.eligible }}
+    steps:
+      # Public author associations can hide membership. Never check out PR code here.
+      - id: access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        shell: python
+        run: |
+          import json, os, subprocess
+          from urllib.parse import quote
+
+          env = os.environ
+          repo = env["GITHUB_REPOSITORY"]
+
+          def api(path, *args):
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/{path}", *args], timeout=20))
+
+          def eligible():
+              with open(env["GITHUB_EVENT_PATH"]) as event:
+                  pr = json.load(event)["pull_request"]
+              if pr["head"]["repo"]["id"] != pr["base"]["repo"]["id"]:
+                  return False
+
+              # Jog checks every author on this branch, including closed PRs.
+              actors = {env["GITHUB_ACTOR"], env["TRIGGERING_ACTOR"], pr["user"]["login"]}
+              head = f'{env["GITHUB_REPOSITORY_OWNER"]}:{pr["head"]["ref"]}'
+              pages = api("pulls", "--paginate", "--slurp", "-X", "GET",
+                          "-f", "state=all", "-f", "per_page=100", "-f", f"head={head}")
+              authors = {p["number"]: p["user"]["login"] for page in pages for p in page}
+              actors.update(authors.values())
+              run = api(f'actions/runs/{env["GITHUB_RUN_ID"]}')
+              for linked in run["pull_requests"]:
+                  number = linked["number"]
+                  if number not in authors:
+                      actors.add(api(f"pulls/{number}")["user"]["login"])
+
+              for login in actors - {"dependabot[bot]"}:
+                  access = api(f"collaborators/{quote(login, safe='')}/permission")
+                  if access["permission"] not in {"admin", "maintain", "write"}:
+                      return False
+              return True
+
+          try:
+              allowed = eligible()
+          except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+              print("::warning::Could not verify Jog access. Using GitHub-hosted runners.")
+              allowed = False
+          with open(env["GITHUB_OUTPUT"], "a") as output:
+              print(f"eligible={str(allowed).lower()}", file=output)

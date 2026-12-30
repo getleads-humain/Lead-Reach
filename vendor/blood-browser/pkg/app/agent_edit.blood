@@ -1,0 +1,329 @@
+/// One line of input. The editor owns exactly one row of the terminal and
+/// scrolls sideways, so long lines, wide characters, narrow windows and
+/// resizing can't leave copies behind.
+namespace app
+
+priv const TAG_INPUT:u64 = 3
+
+priv enum AgentKey { Byte(u8), Idle, End }
+
+/// The next byte, or `Idle` after `ms`. The browser is served meanwhile.
+priv fn agent_byte(mut f:Front,signals:std.sys.SignalWatcher,poll:bool,ms:u64) -> AgentKey needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if poll {
+        f.local_input = false
+        let until = web.deadline_in(ms)
+        while !f.local_input {
+            if !(agent_poll(mut f,signals,ms*1_000_000) ?? false) || f.quit { return .End }
+            if !f.local_input && std.perf.now_ns() >= until { return .Idle }
+        }
+    }
+    let b:[u8;1] = [0]
+    if (Sys.read(0,mut b) ?? 0) != 1 { return .End }
+    .Byte(b[0])
+}
+
+/// Kernel termios on Linux and Darwin, standard library fallback elsewhere.
+priv struct AgentTty { kernel:std.os.SockValue, other:std.sys.TtyMode, raw:bool }
+
+priv fn agent_ioctl(request:u64,mut v:std.os.SockValue) -> bool needs { std.os.Libc } {
+    (try std.os.Libc.ioctl(0i32,request,mut v)).is_ok()
+}
+
+/// Darwin LP64 termios is 72 bytes: four 64-bit flags, then c_cc.
+/// Both Darwin architectures are little-endian. Touch only the low
+/// flag bits and VMIN/VTIME. Layout also checked by std/os/sys_abi_tests.
+priv fn agent_darwin_raw(mut next:std.os.SockValue) {
+    let input = next.load_u32_le(0)
+    let output = next.load_u32_le(8)
+    let control = next.load_u32_le(16)
+    let local = next.load_u32_le(24)
+    next.put_u32_le(0,input & ~0x3EBu32)
+    next.put_u32_le(8,output & ~1u32)
+    next.put_u32_le(16,control & ~0x1300u32 | 0x300)
+    next.put_u32_le(24,local & ~0x598u32)
+    next.bytes[48] = 1
+    next.bytes[49] = 0
+}
+
+/// Raw mode without dropping what was typed while a command ran, which
+/// `std.sys.Tty.raw_mode` does (it sets the mode with a flush).
+priv fn agent_raw(fd:std.os.Fd) -> Option<AgentTty> needs { std.sys.Tty,std.os.Libc } {
+    if std.os.target() is .Linux {
+        let old = std.os.SockValue { bytes:[0; 128] }
+        if !agent_ioctl(0x5401,mut old) { return .None }
+        let next = old
+        // What cfmakeraw clears: input, output, control and local flags.
+        next.put_u32_le(0,old.load_u32_le(0) & ~0x5EBu32)
+        next.put_u32_le(4,old.load_u32_le(4) & ~0x1u32)
+        next.put_u32_le(8,old.load_u32_le(8) & ~0x130u32 | 0x30)
+        next.put_u32_le(12,old.load_u32_le(12) & ~0x804Bu32)
+        next.bytes[22] = 0
+        next.bytes[23] = 1
+        if !agent_ioctl(0x5402,mut next) { return .None }
+        return .Some(AgentTty { kernel:old,other:std.sys.TtyMode { words:[0; 9] },raw:false })
+    }
+    if std.os.target() is .MacOs {
+        let old = std.os.SockValue { bytes:[0;128] }
+        // TIOCGETA, TIOCSETA. No TIOCSETAF: F drops queued keystrokes.
+        if !agent_ioctl(0x40487413,mut old) { return .None }
+        let next = old
+        agent_darwin_raw(mut next)
+        if !agent_ioctl(0x80487414,mut next) { return .None }
+        return .Some(AgentTty { kernel:old,other:std.sys.TtyMode { words:[0;9] },raw:false })
+    }
+    let other = std.sys.Tty.raw_mode(fd) ?? return .None
+    .Some(AgentTty { kernel:std.os.SockValue { bytes:[0; 128] },other,raw:true })
+}
+
+priv fn agent_cooked(fd:std.os.Fd,saved:AgentTty) needs { std.sys.Tty,std.os.Libc } {
+    if saved.raw { let _ = try std.sys.Tty.restore(fd,saved.other) }
+    else { let v = saved.kernel; let _ = agent_ioctl(if std.os.target() is .MacOs { 0x80487415 } else { 0x5403 },mut v) }
+}
+
+priv fn agent_columns() -> u64 needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0i32)
+    let cols = if (try std.sys.Tty.winsize(fd)) is .Ok(size) { size.cols.to_u64() } else { 80 }
+    let _ = std.os.into_raw(move fd)
+    if cols == 0 { 80 } else { cols }
+}
+
+/// Line breaks and tabs as one visible cell each.
+priv fn agent_flat(s:str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        if ch == 10 { out.push("⏎") }
+        else if ch < 32 || ch >= 127 && ch < 160 { out.push(" ") }
+        else { out.push_scalar(ch) }
+    }
+    out
+}
+
+/// The start of `s` that fits in `room` cells.
+priv fn agent_fit(s:str,room:u64) -> str {
+    let k:u64 = 0
+    let used:u64 = 0
+    while k < s.len() {
+        let next = std.text.next_grapheme(s,k)
+        used += std.text.grapheme_width(s[k..next])
+        if used > room { break }
+        k = next
+    }
+    base.own(s[..k])
+}
+
+/// The row to draw and the cell the cursor is in. A `‹` or `›` says that
+/// more of the line is out of sight.
+priv fn agent_view(label:str,text:str,cursor:u64,hint:str,cols:u64,dim:bool) -> (str,u64) {
+    let width = std.num.max(cols,4)-1
+    let tag = if std.text.str_width(label)+8 <= width { base.own(label) } else { agent_fit(label,std.num.min(2,width/4)) }
+    let lead = std.text.str_width(tag)
+    let room = width-lead
+    let before = agent_flat(text[..cursor])
+    let after = agent_flat(text[cursor..])
+    let left = std.text.str_width(before)
+    let cut = ""
+    // One cell for the mark and one for the cursor at the end of the line.
+    if left+1 > room {
+        let k:u64 = 0
+        while k < before.len() && left+2 > room {
+            let next = std.text.next_grapheme(before,k)
+            left -= std.text.grapheme_width(before[k..next])
+            k = next
+        }
+        before = base.own(before[k..])
+        cut = "‹"
+    }
+    let at = std.text.str_width(cut)+std.text.str_width(before)
+    let shown = agent_fit(after,room-at)
+    let more = shown.len() < after.len()
+    if more { shown = "${agent_fit(after,if room > at+1 { room-at-1 } else { 0 })}${if room > at+1 { "›" } else { "" }}" }
+    let used = at+std.text.str_width(shown)
+    let ghost = if more || cut != "" || hint == "" || used+2 >= room { "" } else { agent_fit(hint,room-used-1) }
+    if ghost != "" && dim { ghost = "\u{1b}[2m$ghost\u{1b}[0m" }
+    ("$tag$cut$before$shown$ghost",lead+at)
+}
+
+priv fn agent_draw(label:str,text:str,cursor:u64,hint:str,cols:u64) needs { std.sys.Stdio } {
+    let (row,at) = agent_view(label,text,cursor,hint,cols,true)
+    let go = if at == 0 { "" } else { "\u{1b}[${at}C" }
+    let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[2K$row\r$go")
+}
+
+priv fn agent_word_left(s:str,at:u64) -> u64 {
+    let k = at
+    while k > 0 && s.byte(k-1) <= 32 { k -= 1 }
+    while k > 0 && s.byte(k-1) > 32 { k -= 1 }
+    k
+}
+
+priv fn agent_word_right(s:str,at:u64) -> u64 {
+    let k = at
+    while k < s.len() && s.byte(k) <= 32 { k += 1 }
+    while k < s.len() && s.byte(k) > 32 { k += 1 }
+    k
+}
+
+priv fn agent_left(s:str,at:u64) -> u64 {
+    let k:u64 = 0
+    let last:u64 = 0
+    // Clusters can't be found backwards. Start at the line's last ASCII byte.
+    let from = at
+    while from > 0 && at-from < 256 { from -= 1; if s.byte(from) < 128 && at-from > 1 { break } }
+    k = s.floor_char_boundary(from)
+    last = k
+    while k < at { last = k; k = std.text.next_grapheme(s,k) }
+    last
+}
+
+/// Without a terminal, plain lines.
+priv fn agent_plain(mut f:Front,signals:std.sys.SignalWatcher,poll:bool) -> Option<str> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        match agent_byte(mut f,signals,poll,30000) {
+            .Byte(b) => {
+                if b == 10 { return .Some(bytes.into_str_lossy()) }
+                if bytes.len() >= 1048576 { std.sys.Stdio.eprintln("Error: input line over 1 MiB"); return .None }
+                bytes.push_byte(b)
+            }
+            .Idle => continue
+            .End => break
+        }
+    }
+    if bytes.len() == 0 || f.quit { return .None }
+    .Some(bytes.into_str_lossy())
+}
+
+/// `None` ends the session. Ctrl+C gives an empty line.
+priv fn agent_line(mut f:Front,a:Agent,signals:std.sys.SignalWatcher,label:str,command:bool) -> Option<str> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    // Regular files are not pollable on Linux; they can be read directly.
+    // TTYs and pipes must also service page IPC and termination while idle.
+    let poll = (try std.sys.Poll.register(mut f.poller,0,std.sys.Token { raw:TAG_INPUT },std.sys.Interest.of(.Readable))).is_ok()
+    defer { if poll { let _ = try std.sys.Poll.deregister(mut f.poller,0) } }
+    if !std.sys.Stdio.is_tty(0) { return agent_plain(mut f,signals,poll) }
+    let fd = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move fd) }
+    let mode = agent_raw(fd) ?? return .None
+    let smart = !(agent_env("TERM") is "dumb" | "")
+    defer {
+        let _ = try std.sys.Stdio.write_err_bytes(if smart { "\u{1b}[?2004l\r\n" } else { "\r\n" })
+        agent_cooked(fd,mode)
+    }
+    if smart { let _ = try std.sys.Stdio.write_err_bytes("\u{1b}[?2004h") }
+    let s = ""
+    let cursor:u64 = 0
+    let hist = a.history.len()
+    let draft = ""
+    let cut = ""
+    let paste = false
+    let crlf = false
+    let cols = agent_columns()
+    let draw = true
+    loop {
+        if draw && !paste { cols = agent_columns(); agent_draw(label,s,cursor,if command && smart && cursor == s.len() { agent_hint(s) } else { "" },cols) }
+        draw = true
+        let ch:u8 = 0
+        match agent_byte(mut f,signals,poll,if paste { 5000 } else { 250 }) {
+            .Byte(b) => ch = b
+            .End => return .None
+            .Idle => {
+                // A paste whose end never came must not swallow the keyboard.
+                if paste { paste = false; continue }
+                let now = agent_columns()
+                draw = now != cols
+                cols = now
+                continue
+            }
+        }
+        if ch == 27 {
+            let kind:u8 = 0
+            match agent_byte(mut f,signals,poll,60) { .Byte(b) => kind = b, .Idle => { draw = false; continue }, .End => return .None }
+            if !paste && kind is 'b' | 'f' { cursor = if kind == 'b' { agent_word_left(s,cursor) } else { agent_word_right(s,cursor) }; continue }
+            if !paste && kind == 127 { let k = agent_word_left(s,cursor); cut = base.own(s[k..cursor]); s = "${s[..k]}${s[cursor..]}"; cursor = k; continue }
+            if !paste && kind is 13 | 10 { s = "${s[..cursor]}\n${s[cursor..]}"; cursor += 1; continue }
+            if !(kind is '[' | 'O') { continue }
+            let key = ""
+            for _i in 0..16 {
+                match agent_byte(mut f,signals,poll,60) {
+                    .Byte(b) => { key.push_scalar(b.to_u32()); if b >= 64 { break } }
+                    .Idle => break
+                    .End => return .None
+                }
+            }
+            if key == "200~" { paste = true; continue }
+            if key == "201~" { paste = false; continue }
+            if paste { continue }
+            match key {
+                "D" => { if cursor > 0 { cursor = agent_left(s,cursor) } }
+                "C" => { if cursor < s.len() { cursor = std.text.next_grapheme(s,cursor) } }
+                "1;5D" | "1;3D" => cursor = agent_word_left(s,cursor)
+                "1;5C" | "1;3C" => cursor = agent_word_right(s,cursor)
+                "H" | "1~" | "7~" => cursor = 0
+                "F" | "4~" | "8~" => cursor = s.len()
+                "3~" => { if cursor < s.len() { s = "${s[..cursor]}${s[std.text.next_grapheme(s,cursor)..]}" } }
+                "A" => ch = 16
+                "B" => ch = 14
+                _ => { draw = false }
+            }
+            if ch == 27 { continue }
+        }
+        if !paste {
+            match ch {
+                3 => { if s == "" && command { let _ = try std.sys.Stdio.write_err_bytes("\r\n(Ctrl+D or /quit leaves)") }; return .Some("") }
+                4 => { if s == "" { return .None }; if cursor < s.len() { s = "${s[..cursor]}${s[std.text.next_grapheme(s,cursor)..]}" }; continue }
+                // Input typed ahead of the prompt has its Enter as a line feed.
+                13 | 10 => { agent_draw(label,s,s.len(),"",cols); return .Some(s) }
+                1 => { cursor = 0; continue }
+                5 => { cursor = s.len(); continue }
+                2 => { if cursor > 0 { cursor = agent_left(s,cursor) }; continue }
+                6 => { if cursor < s.len() { cursor = std.text.next_grapheme(s,cursor) }; continue }
+                11 => { cut = base.own(s[cursor..]); s = base.own(s[..cursor]); continue }
+                21 => { cut = base.own(s[..cursor]); s = base.own(s[cursor..]); cursor = 0; continue }
+                23 => { let k = agent_word_left(s,cursor); cut = base.own(s[k..cursor]); s = "${s[..k]}${s[cursor..]}"; cursor = k; continue }
+                25 => { s = "${s[..cursor]}$cut${s[cursor..]}"; cursor += cut.len(); continue }
+                12 => { let _ = try std.sys.Stdio.write_err_bytes("\u{1b}[H\u{1b}[2J"); continue }
+                16 | 14 => {
+                    if !command { continue }
+                    if hist == a.history.len() { draft = s.clone() }
+                    if ch == 16 && hist > 0 { hist -= 1 }
+                    if ch == 14 && hist < a.history.len() { hist += 1 }
+                    s = if hist < a.history.len() { a.history[hist].clone() } else { draft.clone() }
+                    cursor = s.len()
+                    continue
+                }
+                9 => {
+                    if !command || cursor != s.len() { continue }
+                    let matches = agent_choices(s)
+                    let next = agent_complete(s,matches)
+                    if next == s && !matches.is_empty() { let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[2K${std.text.join(matches,"  ")}\r\n") }
+                    s = next
+                    cursor = s.len()
+                    continue
+                }
+                127 | 8 => {
+                    if cursor > 0 {
+                        let k = agent_left(s,cursor)
+                        s = "${s[..k]}${s[cursor..]}"
+                        cursor = k
+                    }
+                    continue
+                }
+                _ => {}
+            }
+        }
+        if ch < 32 && !(paste && ch is 10 | 13 | 9) { draw = false; continue }
+        // Terminals send CR for a pasted line break, some send CR LF.
+        if paste && ch == 10 && crlf { crlf = false; continue }
+        crlf = ch == 13
+        if s.len() > 1048576 { std.sys.Stdio.eprintln("\r\nInput is limited to 1 MiB."); return .Some("") }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_byte(if ch == 13 { 10 } else { ch })
+        let n:u64 = if ch >= 240 { 3 } else if ch >= 224 { 2 } else if ch >= 192 { 1 } else { 0 }
+        for i in 0..n {
+            match agent_byte(mut f,signals,poll,250) { .Byte(b) => bytes.push_byte(b), .Idle => break, .End => return .None }
+        }
+        let part = bytes.into_str_lossy()
+        if cursor == s.len() { s.push(part) }
+        else { s = "${s[..cursor]}$part${s[cursor..]}" }
+        cursor += part.len()
+    }
+}

@@ -1,0 +1,13 @@
+namespace net
+
+test "opaque resource policy distinguishes siblings, unrelated hosts and IP ports" {
+    let dst = std.url.parse("https://cdn.example.test/lib")?
+    let headers: Vec<Header> = [Header { name:"cross-origin-resource-policy", value:"same-origin" }]
+    assert corp_blocks(headers, dst, .SameSite)
+    headers[0].value = "same-site"
+    assert !corp_blocks(headers, dst, .SameSite)
+    assert corp_blocks(headers, dst, .Cross)
+    assert corp_blocks(headers, std.url.parse("http://127.0.0.1:8000/lib")?, .SameSite)
+    headers[0].value = "cross-origin"
+    assert !corp_blocks(headers, dst, .Cross)
+}

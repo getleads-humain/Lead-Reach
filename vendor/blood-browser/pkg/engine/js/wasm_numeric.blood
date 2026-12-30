@@ -1,0 +1,195 @@
+namespace js.wasm
+
+pub struct Trap { msg: str }
+
+priv fn bit(v: bool) -> u64 { if v { 1 } else { 0 } }
+
+priv fn compare(op: u32, a: u64, b: u64) -> u64 {
+    let x = a.to_u32()
+    let y = b.to_u32()
+    if op < 91 {
+        return bit(match op {
+            69 => x == 0
+            70 => x == y
+            71 => x != y
+            72 => x.to_i32() < y.to_i32()
+            73 => x < y
+            74 => x.to_i32() > y.to_i32()
+            75 => x > y
+            76 => x.to_i32() <= y.to_i32()
+            77 => x <= y
+            78 => x.to_i32() >= y.to_i32()
+            79 => x >= y
+            80 => a == 0
+            81 => a == b
+            82 => a != b
+            83 => a.to_i64() < b.to_i64()
+            84 => a < b
+            85 => a.to_i64() > b.to_i64()
+            86 => a > b
+            87 => a.to_i64() <= b.to_i64()
+            88 => a <= b
+            89 => a.to_i64() >= b.to_i64()
+            _ => a >= b
+        })
+    }
+    let f = if op < 97 { std.f32.from_bits(x).to_f64() } else { std.f64.from_bits(a) }
+    let g = if op < 97 { std.f32.from_bits(y).to_f64() } else { std.f64.from_bits(b) }
+    bit(match op {
+        91 | 97 => f == g
+        92 | 98 => f != g
+        93 | 99 => f < g
+        94 | 100 => f > g
+        95 | 101 => f <= g
+        _ => f >= g
+    })
+}
+
+@overflow(wrap)
+priv fn integer(op: u32, a: u64, b: u64) -> u64 fails { Trap } {
+    if op < 121 {
+        let x = a.to_u32()
+        let y = b.to_u32()
+        if op >= 109 && op <= 112 && y == 0 { fail Trap { msg: "divide by zero" } }
+        if op == 109 && x == 0x80000000 && y == 0xffffffff { fail Trap { msg: "integer overflow" } }
+        let result = match op {
+            103 => x.leading_zeros()
+            104 => x.trailing_zeros()
+            105 => x.popcount()
+            106 => x+y
+            107 => x-y
+            108 => x*y
+            109 => (x.to_i32()/y.to_i32()).to_u32()
+            110 => x/y
+            111 => if y == 0xffffffff { 0 } else { (x.to_i32()%y.to_i32()).to_u32() }
+            112 => x%y
+            113 => x & y
+            114 => x | y
+            115 => x ^ y
+            116 => x << y
+            117 => (x.to_i32() >> y.to_i32()).to_u32()
+            118 => x >> y
+            119 => x.rotate_left(y)
+            _ => x.rotate_right(y)
+        }
+        return result.to_u64()
+    }
+    if op >= 127 && op <= 130 && b == 0 { fail Trap { msg: "divide by zero" } }
+    if op == 127 && a == 0x8000000000000000 && b == std.u64.MAX { fail Trap { msg: "integer overflow" } }
+    match op {
+        121 => a.leading_zeros()
+        122 => a.trailing_zeros()
+        123 => a.popcount()
+        124 => a+b
+        125 => a-b
+        126 => a*b
+        127 => (a.to_i64()/b.to_i64()).to_u64()
+        128 => a/b
+        129 => if b == std.u64.MAX { 0 } else { (a.to_i64()%b.to_i64()).to_u64() }
+        130 => a%b
+        131 => a & b
+        132 => a | b
+        133 => a ^ b
+        134 => a << b
+        135 => (a.to_i64() >> b.to_i64()).to_u64()
+        136 => a >> b
+        137 => a.rotate_left(b)
+        _ => a.rotate_right(b)
+    }
+}
+
+priv fn floating(op: u32, a: u64, b: u64) -> u64 {
+    if op < 153 {
+        let x = a.to_u32()
+        let y = b.to_u32()
+        let f = std.f32.from_bits(x)
+        let g = std.f32.from_bits(y)
+        let v = match op {
+            139 => { return (x & 0x7fffffff).to_u64() }
+            140 => { return (x ^ 0x80000000).to_u64() }
+            141 => f.ceil()
+            142 => f.floor()
+            143 => f.trunc()
+            144 => if f != f { std.f32.from_bits(x | 0x400000) } else { f.round_ties_even() }
+            145 => f.sqrt()
+            146 => f+g
+            147 => f-g
+            148 => f*g
+            149 => f/g
+            150 | 151 => {
+                if f != f || g != g { return 0x7fc00000 }
+                if f == g { return (if op == 150 { x | y } else { x & y }).to_u64() }
+                if (f < g) == (op == 150) { f } else { g }
+            }
+            _ => { return (x & 0x7fffffff | y & 0x80000000).to_u64() }
+        }
+        return v.to_bits().to_u64()
+    }
+    let f = std.f64.from_bits(a)
+    let g = std.f64.from_bits(b)
+    let v = match op {
+        153 => { return a & 0x7fffffffffffffff }
+        154 => { return a ^ 0x8000000000000000 }
+        155 => f.ceil()
+        156 => f.floor()
+        157 => f.trunc()
+        158 => if f != f { std.f64.from_bits(a | 0x8000000000000) } else { f.round_ties_even() }
+        159 => f.sqrt()
+        160 => f+g
+        161 => f-g
+        162 => f*g
+        163 => f/g
+        164 | 165 => {
+            if f != f || g != g { return 0x7ff8000000000000 }
+            if f == g { return if op == 164 { a | b } else { a & b } }
+            if (f < g) == (op == 164) { f } else { g }
+        }
+        _ => { return a & 0x7fffffffffffffff | b & 0x8000000000000000 }
+    }
+    v.to_bits()
+}
+
+priv fn convert(op: u32, a: u64) -> u64 fails { Trap } {
+    match op {
+        167 | 173 | 188 | 190 => a.to_u32().to_u64()
+        172 | 196 => a.to_i32().to_u64()
+        178 => a.to_i32().to_f32().to_bits().to_u64()
+        179 => a.to_u32().to_f32().to_bits().to_u64()
+        180 => a.to_i64().to_f32().to_bits().to_u64()
+        181 => a.to_f32().to_bits().to_u64()
+        182 => std.f64.from_bits(a).to_f32().to_bits().to_u64()
+        183 => a.to_i32().to_f64().to_bits()
+        184 => a.to_u32().to_f64().to_bits()
+        185 => a.to_i64().to_f64().to_bits()
+        186 => a.to_f64().to_bits()
+        187 => std.f32.from_bits(a.to_u32()).to_f64().to_bits()
+        189 | 191 => a
+        192 => a.to_i8().to_u32().to_u64()
+        193 => a.to_i16().to_u32().to_u64()
+        194 => a.to_i8().to_u64()
+        195 => a.to_i16().to_u64()
+        _ => {
+            let mode = if op >= 256 { op-256 } else if op >= 174 { op-170 } else { op-168 }
+            let f = if mode & 2 == 0 { std.f32.from_bits(a.to_u32()).to_f64() } else { std.f64.from_bits(a) }
+            let limit: f64 = if mode < 4 { 4294967296.0 } else { 18446744073709551616.0 }
+            let signed = mode & 1 == 0
+            if op < 256 {
+                if f != f { fail Trap { msg: "invalid conversion to integer" } }
+                let x = f.trunc()
+                if (if signed { x < -limit/2.0 || x >= limit/2.0 } else { x < 0.0 || x >= limit }) {
+                    fail Trap { msg: "integer overflow" }
+                }
+            }
+            if mode < 4 {
+                if signed { f.to_i32().to_u32().to_u64() } else { f.to_u32().to_u64() }
+            } else if signed { f.to_i64().to_u64() } else { f.to_u64() }
+        }
+    }
+}
+
+priv fn number(op: u32, a: u64, b: u64) -> u64 fails { Trap } {
+    if op < 103 { return compare(op,a,b) }
+    if op < 139 { return integer(op,a,b)? }
+    if op < 167 { return floating(op,a,b) }
+    convert(op,a)?
+}

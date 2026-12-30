@@ -1,0 +1,716 @@
+/// Finding what a document needs: stylesheets, images, frames, `<base>` and `<meta>` refresh.
+/// Nodes are looked at in the order they were made, so a document that streams in is walked once.
+namespace web
+
+/// Look at the nodes made since the last scan. `done` when no more are coming.
+priv fn scan(mut h: Host, done: bool) {
+    let n = h.doc.nodes.len().to_u32()
+    let i = h.view.seen
+    while i < n {
+        if h.doc.nodes[i].kind is .Element {
+            // The text of a <style> comes after its element, in pieces.
+            if !done && h.doc.nodes[i].name == base.atom.STYLE && i + 2 >= n { break }
+            let node = base.NodeId { ix: i }
+            queue_autofocus(mut h, node)
+            if h.view.malformed && h.doc.is_element(node, base.atom.STYLE) {
+                if h.o.styles && connected(h.doc, node) { add_style(mut h, node, true) }
+            } else { discover(mut h, node) }
+        }
+        i += 1
+    }
+    h.view.seen = i
+}
+
+/// Whether `n` is in the document rather than in a template or a detached tree.
+pub fn connected(d: dom.Document, n: base.NodeId) -> bool {
+    let at = n
+    loop {
+        if at == d.root { return true }
+        let up = d.nodes[at.ix].parent
+        if up.is_none() {
+            if d.nodes[at.ix].flags & dom.F_SHADOW_ROOT == 0 { return false }
+            up = d.nodes[at.ix].host
+            if up.is_none() { return false }
+        }
+        at = up
+    }
+}
+
+/// A subtree was put into the document by a script: load what it needs.
+pub fn Host.inserted(mut h: Host, top: base.NodeId) {
+    if !connected(h.doc, top) { return }
+    // Text put into a script that hasn't run yet makes it run.
+    let up = h.doc.nodes[top.ix].parent
+    if up.is_some() && h.doc.is_element(up, base.atom.SCRIPT) { queue_script(mut h, up, false) }
+    let at = top
+    while at.is_some() {
+        if h.doc.nodes[at.ix].kind is .Element {
+            if h.doc.is_element(at, base.atom.IMG) && h.o.scripts {
+                if !h.view.csp.is_empty() && h.doc.has_attr(at, base.atom.STYLE) { csp_style_attribute(mut h, at) }
+                image_connected(mut h, at, top)
+            } else { discover(mut h, at) }
+            if h.doc.is_element(at, base.atom.DETAILS) && h.view.scripts.template_details.remove(at.ix) {
+                note_unfolded(mut h, at)
+            }
+            queue_autofocus(mut h, at)
+            if is_script(h.doc, at) { queue_script(mut h, at, false) }
+        }
+        // A script may populate a detached host's shadow root before
+        // connecting the host. It received no discovery pass while detached.
+        at = next_composed(h.doc,at,top)
+    }
+    let up = h.doc.at(top).parent
+    if h.doc.is_element(top, base.atom.SOURCE) { h.sources_changed(up) }
+}
+
+/// A `<source>` came or went: the pictures beside it choose again. Pages take
+/// one out to swap a placeholder for the real thing.
+pub fn Host.sources_changed(mut h: Host, parent: base.NodeId) {
+    if parent.is_none() || !h.doc.is_element(parent, base.atom.PICTURE) { return }
+    let at = h.doc.at(parent).first
+    while at.is_some() {
+        if h.doc.is_element(at, base.atom.IMG) && h.o.visuals { note_image(mut h, at, true) }
+        at = h.doc.at(at).next
+    }
+}
+
+priv fn take_base(mut h: Host, n: base.NodeId) {
+    if h.view.base_node.is_none() { h.view.base_before = h.doc.base_url.clone() }
+    h.view.base_node = n
+    h.doc.base_url = h.view.base_before.clone()
+    let from: view str = if h.view.base_before.is_empty() { h.doc.url } else { h.view.base_before }
+    let u = url_resolve(from, attr_or_empty(h.doc, n, base.atom.HREF))
+    if u is .Some(v) && csp_url(mut h, "base-uri", v.text, n, true, false) {
+        if v.scheme != "data" && v.scheme != "javascript" { h.doc.base_url = v.text.clone() }
+    }
+}
+
+/// The `<base>` in use changed or went: the first one there is counts.
+priv fn find_base(mut h: Host) {
+    h.doc.base_url = h.view.base_before.clone()
+    h.view.base_node = base.NO_NODE
+    let at = h.doc.root
+    while at.is_some() {
+        if h.doc.is_element(at, base.atom.BASE) && h.doc.has_attr(at, base.atom.HREF) { take_base(mut h, at); return }
+        at = h.doc.next_in(at, h.doc.root)
+    }
+}
+
+/// An attribute of `n` changed: load again what it names.
+pub fn Host.attr_changed(mut h: Host, n: base.NodeId, name: base.Atom) {
+    pop_attribute(mut h, n, name)
+    if name == base.atom.STYLE && !h.view.csp.is_empty() { csp_style_attribute(mut h, n) }
+    selection_attribute(mut h.doc, n, name)
+    if name == base.atom.WIDTH || name == base.atom.HEIGHT { canvas_resized(mut h, n) }
+    let attached = connected(h.doc,n)
+    let tag = h.doc.nodes[n.ix].name
+    if tag == base.atom.META && attached { h.view.phone_dirty = true }
+    if name == base.atom.DISABLED && tag == base.atom.LINK && !h.doc.has_attr(n, name) { let _ = h.view.enabled_links.insert(n.ix) }
+    // Attached or not, and also without a visual output: a script can wait for `load` before it inserts.
+    if tag == base.atom.IMG && h.doc.nodes[n.ix].ns is .Html {
+        if name == base.atom.SRC || name == base.atom.SRCSET || name == base.atom.SIZES || name == base.atom.CROSSORIGIN ||
+            name == base.atom.REFERRERPOLICY || name == base.atom.LOADING { image_changed(mut h, n, name) }
+        return
+    }
+    if !attached { return }
+    if h.doc.at(n).ns is .Svg { timing_attribute(mut h, n, name) }
+    if name == base.atom.HREF && tag == base.atom.BASE && h.doc.at(n).ns is .Html && h.doc.root_of(n) == h.doc.root {
+        if h.view.base_node.is_none() { take_base(mut h, n) } else { find_base(mut h) }
+        return
+    }
+    if name == base.atom.HREF && h.doc.at(n).ns is .Svg {
+        if tag == base.atom.USE { svg_instance(mut h,n) }
+        if tag == base.atom.IMAGE { svg_image(mut h,n) }
+        return
+    }
+    // A loader may append an empty script and only then supply its URL.
+    // Both setAttribute and the reflected src property come through here.
+    if tag == base.atom.SCRIPT && name == base.atom.SRC && h.doc.nodes[n.ix].ns is .Html {
+        if h.doc.has_attr(n, name) { queue_script(mut h, n, false) }
+        return
+    }
+    if holds_document(h.doc, n) && (name == base.atom.DATA || name == base.atom.SRC || name == base.atom.TYPE) {
+        if h.view.frames.contains(n.ix) { retire_frame(mut h, n) }
+        add_object(mut h, n)
+        if !h.view.frames.contains(n.ix) { maybe_complete(mut h) }
+        return
+    }
+    if (tag == base.atom.IFRAME || tag == base.atom.FRAME) && (name == base.atom.SRCDOC || name == base.atom.SRC) {
+        if name == base.atom.SRC && h.doc.has_attr(n, base.atom.SRCDOC) { return }
+        if h.view.frames.contains(n.ix) { replace_child_frame(mut h, n); return }
+    }
+    if name == base.atom.LOADING && tag == base.atom.IFRAME && !std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, name), "lazy") {
+        wake_frame(mut h, n)
+        return
+    }
+    if name == base.atom.NAME && (tag == base.atom.IFRAME || tag == base.atom.FRAME) && h.view.frames.lookup(n.ix) is .Some(child) {
+        h.window_names.insert(context_of(h, child), base.own(attr_or_empty(h.doc, n, name)))
+    }
+    if name == base.atom.MEDIA && (tag == base.atom.STYLE || (tag == base.atom.LINK && has_sheet(h.view, n))) {
+        let media = attr_or_empty(h.doc,n,name)
+        for i in 0..h.view.sheets.len() {
+            if h.view.sheets[i].owner != n || h.view.sheets[i].dead || h.view.sheets[i].depth != 0 { continue }
+            h.view.sheets[i].media = base.own(media)
+            if h.cssom.by_slot.lookup((h.at.to_u64() << 32) | i.to_u32().to_u64()) is .Some(id) { h.cssom.sheets[id].media = css.media_list(media) }
+            h.view.sheets_dirty = true
+        }
+        return
+    }
+    if tag == base.atom.LINK && (name == base.atom.HREF || name == base.atom.REL || name == base.atom.MEDIA || name == base.atom.DISABLED) {
+        // `onload="this.rel='stylesheet'"` sets what is already there: loading again would fire `load` again, for ever.
+        if same_sheet(h, n) { return }
+        for i in 0..h.view.sheets.len() {
+            if h.view.sheets[i].owner == n { h.view.sheets[i].dead = true }
+        }
+        h.view.sheets_dirty = true
+        discover(mut h, n)
+        return
+    }
+    if tag == base.atom.SOURCE && (name == base.atom.SRCSET || name == base.atom.SIZES || name == base.atom.MEDIA || name == base.atom.TYPE) {
+        let parent = h.doc.at(n).parent
+        if parent.is_some() && h.doc.is_element(parent,base.atom.PICTURE) {
+            // Only later images consult this source, and only the direct
+            // children of this picture. Never rescan unrelated subtrees.
+            let sibling = h.doc.at(n).next
+            while sibling.is_some() {
+                if h.doc.is_element(sibling,base.atom.IMG) && h.o.visuals { note_image(mut h, sibling, true) }
+                sibling = h.doc.at(sibling).next
+            }
+        }
+        return
+    }
+    if name == base.atom.SRC || name == base.atom.SRCSET || name == base.atom.SIZES || name == base.atom.SRCDOC || name == base.atom.POSTER {
+        discover(mut h, n)
+    }
+}
+
+/// The live sheet `n` owns itself, not one it imports.
+priv fn own_sheet(v: View, n: base.NodeId) -> Option<u64> {
+    for i in 0..v.sheets.len() { if v.sheets[i].owner == n && !v.sheets[i].dead && v.sheets[i].depth == 0 { return .Some(i) } }
+    .None
+}
+
+/// Whether link `n` still asks for the sheet it has.
+priv fn same_sheet(h: Host, n: base.NodeId) -> bool {
+    let .Some(i) = own_sheet(h.view, n) else { return false }
+    let rel: view str = attr_or_empty(h.doc, n, base.atom.REL)
+    if !has_word(rel, "stylesheet") || h.doc.has_attr(n, base.atom.DISABLED) { return false }
+    if has_word(rel, "alternate") && !h.view.enabled_links.contains(n.ix) { return false }
+    let .Some(url) = h.resolve(attr_or_empty(h.doc, n, base.atom.HREF)) else { return false }
+    url == h.view.sheets[i].url
+}
+
+/// Start what one element needs. Harmless to repeat: what is already loading isn't asked for again.
+priv fn discover(mut h: Host, n: base.NodeId) {
+    if !h.view.csp.is_empty() && h.doc.has_attr(n, base.atom.STYLE) { csp_style_attribute(mut h, n) }
+    let tag = h.doc.nodes[n.ix].name
+    match h.doc.nodes[n.ix].ns {
+        .Html => {}
+        .Svg => {
+            if tag == base.atom.SVG && h.o.scripts && connected(h.doc,n) { start_svg_clock(mut h,n) }
+            if tag == base.atom.STYLE && connected(h.doc, n) { add_style(mut h, n, false) }
+            if tag == base.atom.USE && connected(h.doc,n) { svg_instance(mut h,n) }
+            if connected(h.doc, n) { note_timed(mut h, n) }
+            if tag == base.atom.IMAGE && connected(h.doc, n) { svg_image(mut h, n) }
+            return
+        }
+        _ => return
+    }
+    if tag == base.atom.DIALOG && h.doc.has_attr(n, base.atom.OPEN) { dialog_connected(mut h, n) }
+    if tag == base.atom.IMG || tag == base.atom.INPUT || tag == base.atom.VIDEO {
+        if h.o.visuals && connected(h.doc, n) {
+            // The scan also comes past what scripts made: `decide_images` has seen to that, or will.
+            if tag == base.atom.IMG && undecided_image(h, n) { return }
+            if tag == base.atom.IMG && waits_for_view(h, n) {
+                if !h.view.lazy.contains(n) { h.view.lazy.push(n) }
+            } else {
+                image_element(mut h, n)
+            }
+        }
+    } else if tag == base.atom.LINK {
+        if h.o.styles && connected(h.doc, n) { add_link(mut h, n) }
+    } else if tag == base.atom.STYLE {
+        if h.o.styles && connected(h.doc, n) { add_style(mut h, n, false) }
+    } else if tag == base.atom.OBJECT || tag == base.atom.EMBED {
+        if connected(h.doc, n) { add_object(mut h, n) }
+    } else if tag == base.atom.IFRAME || tag == base.atom.FRAME {
+        if connected(h.doc, n) { add_frame(mut h, n) }
+    } else if tag == base.atom.BASE && h.doc.root_of(n) == h.doc.root {
+        if h.doc.has_attr(n, base.atom.HREF) && connected(h.doc, n) && (h.view.base_node.is_none() || h.doc.precedes(n, h.view.base_node)) { take_base(mut h, n) }
+    } else if tag == base.atom.META && h.doc.root_of(n) == h.doc.root {
+        h.view.phone_dirty = true
+        if connected(h.doc, n) && std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.HTTP_EQUIV), "content-security-policy") { csp_meta(mut h, n) }
+        if connected(h.doc, n) && std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.HTTP_EQUIV), "refresh") && h.view.declared is .None && h.view.refresh is .None {
+            if parse_refresh(attr_or_empty(h.doc, n, base.atom.CONTENT)) is .Some(r) {
+                declare_refresh(mut h, r)
+            }
+        }
+    }
+}
+
+pub struct Refresh { pub seconds: f64, pub url: str }
+
+/// `content` of `<meta http-equiv=refresh>`: "5", "0; url=/next", "3,URL='x'". The address is "" for
+/// a plain reload.
+pub fn parse_refresh(text: str) -> Option<Refresh> {
+    let b: [u8] = text
+    let i = skip_space(b, 0)
+    let from = i
+    let seconds: f64 = 0.0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        seconds = seconds * 10.0 + (b[i] - '0').to_f64()
+        i += 1
+    }
+    if i == from && (i >= b.len() || b[i] != '.') { return .None }
+    while i < b.len() && (b[i] == '.' || (b[i] >= '0' && b[i] <= '9')) { i += 1 }
+    let after = i
+    i = skip_space(b, i)
+    if i >= b.len() { return .Some(Refresh { seconds, url: "" }) }
+    if b[i] == ';' || b[i] == ',' { i = skip_space(b, i + 1) } else if i == after { return .None }
+    if i >= b.len() { return .Some(Refresh { seconds, url: "" }) }
+    // An optional `url =` in any case.
+    if i + 3 <= b.len() && std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(b[i..i + 3]), "url") {
+        let k = skip_space(b, i + 3)
+        if k < b.len() && b[k] == '=' { i = skip_space(b, k + 1) }
+    }
+    if i >= b.len() { return .Some(Refresh { seconds, url: "" }) }
+    let end = b.len()
+    if b[i] == '"' || b[i] == '\'' {
+        let q = b[i]
+        i += 1
+        for k in i..b.len() {
+            if b[k] == q {
+                end = k
+                break
+            }
+        }
+    }
+    .Some(Refresh { seconds, url: std.text.from_utf8_lossy(b[i..end]).trim() })
+}
+
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12 }
+
+pub fn skip_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_space(b[i]) { i += 1 }
+    i
+}
+
+/// Whether the word `word` is in a space-separated list, in any case.
+pub fn has_word(list: str, word: str) -> bool {
+    let b: [u8] = list
+    let i = skip_space(b, 0)
+    while i < b.len() {
+        let from = i
+        while i < b.len() && !is_space(b[i]) { i += 1 }
+        if i - from == word.len() && same_ascii(b[from..i], word) { return true }
+        i = skip_space(b, i)
+    }
+    false
+}
+
+priv fn same_ascii(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+// Stylesheets
+
+priv fn has_sheet(v: View, owner: base.NodeId) -> bool {
+    for i in 0..v.sheets.len() {
+        if v.sheets[i].owner == owner && !v.sheets[i].dead { return true }
+    }
+    false
+}
+
+priv fn new_slot(owner: base.NodeId, url: str, media: str, depth: u32) -> SheetSlot {
+    SheetSlot {
+        owner, url: base.own(url), media: base.own(media), state: .Loading, sheet: css.parse_sheet("", ""), imports: [], depth
+        disabled: false, blocking: true, dead: false
+    }
+}
+
+/// XML that isn't well-formed goes through the HTML parser, which takes style contents
+/// as raw text. Decode the XML character data before CSS tokenization. Do not
+/// apply this to external sheets, HTML or script-created text nodes.
+priv fn style_chars(raw: str) -> str {
+    if !raw.contains("<") && !raw.contains("&") { return base.own(raw) }
+    let .Some(xml) = (try html.parse_xml_checked("<style>$raw</style>")).ok() else { return base.own(raw) }
+    xml.text_content(xml.root)
+}
+
+priv fn root_sheet(h: Host, ix: u32) -> u32 {
+    let at = ix
+    while h.view.sheets[at].importer != NO_SLOT { at = h.view.sheets[at].importer }
+    at
+}
+
+/// Whether something that sheet `ix` imports, also in several steps, is still on its way.
+priv fn imports_open(h: Host, ix: u32) -> bool {
+    for i in 0..h.view.sheets.len() { if h.view.sheets[i].importer != NO_SLOT && h.view.sheets[i].state is .Loading && root_sheet(h, i.to_u32()) == ix { return true } }
+    false
+}
+
+/// An imported sheet came, or didn't.
+priv fn import_ended(mut h: Host, ix: u32) {
+    if h.view.sheets[ix].importer == NO_SLOT { return }
+    let root = root_sheet(h, ix)
+    if h.view.sheets[ix].state is .Failed { h.view.sheets[root].broken = true }
+    if !h.view.sheets[root].waits || imports_open(h, root) { return }
+    h.view.sheets[root].waits = false
+    if h.o.scripts && !h.view.sheets[root].dead { h.view.scripts.resources.push((h.view.sheets[root].owner, !h.view.sheets[root].broken)) }
+}
+
+priv fn add_style(mut h: Host, n: base.NodeId, xml: bool) {
+    if has_sheet(h.view, n) { return }
+    let t: view str = attr_or_empty(h.doc, n, base.atom.TYPE)
+    if !t.is_empty() && !std.text.eq_ignore_ascii_case(t, "text/css") { return }
+    let text = h.doc.text_content(n)
+    if !csp_inline(mut h, "style-src-elem", n, text) { return }
+    let slot = new_slot(n, "", attr_or_empty(h.doc, n, base.atom.MEDIA), 0)
+    let ix = h.view.sheets.len().to_u32()
+    slot.text = text.clone()
+    // sync_owners compares against DOM raw text, not the decoded CSS source.
+    if xml { text = style_chars(text) }
+    slot.disabled = !title_applies(mut h, n, false)
+    h.view.sheets.push(move slot)
+    let from: str = if h.doc.base_url.is_empty() { h.doc.url.clone() } else { h.doc.base_url.clone() }
+    sheet_text(mut h, ix, text, from)
+    if imports_open(h, ix) { h.view.sheets[ix].waits = true } else if h.o.scripts { h.view.scripts.resources.push((n, true)) }
+}
+
+priv fn add_link(mut h: Host, n: base.NodeId) {
+    preload_link(mut h, n)
+    let rel: view str = attr_or_empty(h.doc, n, base.atom.REL)
+    if !has_word(rel, "stylesheet") || has_sheet(h.view, n) { return }
+    // An alternate loads, as a script may turn it on, but it is off and nothing waits for it.
+    let alternate = has_word(rel, "alternate")
+    if alternate && (!h.o.scripts || attr_or_empty(h.doc, n, base.atom.TITLE).is_empty()) { return }
+    let t: view str = attr_or_empty(h.doc, n, base.atom.TYPE)
+    if !t.is_empty() && essence(t) != "text/css" { return }
+    if h.doc.has_attr(n, base.atom.DISABLED) { return }
+    let href: view str = attr_or_empty(h.doc, n, base.atom.HREF)
+    if href.is_empty() { return }
+    let media = base.own(attr_or_empty(h.doc, n, base.atom.MEDIA))
+    // Scripts may wait for its `load` event; without them a sheet that can't apply isn't worth asking for.
+    if !h.o.scripts && !media_ok(h, media) { return }
+    let .Some(url) = h.resolve(href) else { return }
+    if !csp_url(mut h, "style-src-elem", url, n, true, false) { if h.o.scripts { h.view.scripts.resources.push((n, false)) }; return }
+    let slot = new_slot(n, url, media, 0)
+    slot.disabled = !title_applies(mut h, n, alternate)
+    slot.blocking = !alternate
+    let _ = start_sheet(mut h, move slot)
+}
+/// CSSOM, "add a CSS style sheet": the first title names the preferred set, and sheets of other sets are off.
+priv fn title_applies(mut h: Host, n: base.NodeId, alternate: bool) -> bool {
+    if h.view.enabled_links.contains(n.ix) { return true }
+    let title = base.own(attr_or_empty(h.doc, n, base.atom.TITLE))
+    if title.is_empty() || tree_root(h.doc, n) != h.doc.root { return !alternate }
+    if !alternate && h.view.preferred.is_empty() {
+        h.view.preferred = title.clone()
+        for i in 0..h.view.sheets.len() {
+            if h.view.sheets[i].dead || h.view.sheets[i].depth != 0 || attr_or_empty(h.doc, h.view.sheets[i].owner, base.atom.TITLE) != title { continue }
+            h.view.sheets[i].disabled = false
+            h.view.sheets_dirty = true
+        }
+    }
+    title == h.view.preferred
+}
+
+/// The `crossorigin` attribute of `n`: the answer has to allow this page's origin.
+priv fn ask_with_cors(d: dom.Document, n: base.NodeId, mut req: net.Request) {
+    if n.is_none() || !d.has_attr(n, base.atom.CROSSORIGIN) { return }
+    req.mode = .Cors
+    if !std.text.eq_ignore_ascii_case(attr_or_empty(d, n, base.atom.CROSSORIGIN), "use-credentials") { req.credentials = .SameOrigin }
+}
+
+/// A sheet of the same address that is on its way already, asked for in the same manner: one request does for both.
+priv fn loading_twin(h: Host, slot: SheetSlot) -> u32 {
+    let wanted = sheet_manner(h, slot)
+    for i in 0..h.view.sheets.len() {
+        let s: view SheetSlot = h.view.sheets[i]
+        if s.state is .Loading && s.twin == NO_SLOT && s.url == slot.url && sheet_manner(h, s) == wanted { return i.to_u32() }
+    }
+    NO_SLOT
+}
+
+/// Whose rules the request for a sheet follows, and how urgent it is.
+priv fn sheet_manner(h: Host, s: SheetSlot) -> str {
+    let link = h.doc.is_element(s.owner, base.atom.LINK)
+    let cors = if link && h.doc.has_attr(s.owner, base.atom.CROSSORIGIN) { "c${lower(attr_or_empty(h.doc, s.owner, base.atom.CROSSORIGIN))}" } else { "" }
+    let priority = fetch_priority(h.doc, s.owner, if media_ok(h, s.media) && !s.disabled { .Auto } else { .Low })
+    "$cors ${match priority { .High => "h", .Low => "l", _ => "a" }}"
+}
+
+/// Ask for a sheet's bytes and keep its place in the list. Returns its slot.
+priv fn start_sheet(mut h: Host, move slot: SheetSlot) -> u32 {
+    let ix = h.view.sheets.len().to_u32()
+    let url = slot.url.clone()
+    let twin = loading_twin(h, slot)
+    h.view.sheets.push(move slot)
+    h.view.pending += 1
+    if twin != NO_SLOT { h.view.sheets[ix].twin = twin; return ix }
+    let referrer = h.doc.url.clone()
+    let slot_ref: view SheetSlot = h.view.sheets[ix]
+    let priority = fetch_priority(h.doc, slot_ref.owner, if media_ok(h, slot_ref.media) && !slot_ref.disabled { .Auto } else { .Low })
+    let owner = slot_ref.owner
+    let req = net.Request { url: move url, dest: .Style, referrer: move referrer, priority }
+    // With `crossorigin` another origin must allow it, also the one a redirect leads to.
+    if h.doc.is_element(owner, base.atom.LINK) { ask_with_cors(h.doc, owner, mut req) }
+    let _ = h.request(move req, .Sheet(ix))
+    ix
+}
+
+/// Parse a sheet's text into its slot and start its imports.
+priv fn sheet_text(mut h: Host, ix: u32, text: str, base_url: str) {
+    let start = now()
+    if h.o.visuals { h.view.sheets[ix].faces = face_rules(text, base_url) }
+    let depth = h.view.sheets[ix].depth
+    let wanted = import_urls(text)
+    h.view.sheets[ix].cascade_index = NO_SLOT
+    h.view.sheets[ix].sheet = memo_sheet(mut h.font.assets,text,base_url,h.doc.quirks,h.o.reader)
+    h.cssom.editions += 1
+    h.view.sheets[ix].edition = h.cssom.editions
+    h.clock.add("css parse", (now() - start) / 1000)
+    h.view.sheets[ix].state = .Done
+    h.view.sheets_dirty = true
+    let owner = h.view.sheets[ix].owner
+    for i in 0..wanted.len() {
+        let media: view str = wanted[i].1
+        let modifiers = wanted[i].2
+        if modifiers.supports is .Some(cond) && !css.supports(cond) {
+            h.view.sheets[ix].imports.push(NO_SLOT)
+            continue
+        }
+        if depth + 1 >= MAX_IMPORT_DEPTH || h.view.sheets.len() >= 4096 || !media_ok(h, media) {
+            h.view.sheets[ix].imports.push(NO_SLOT)
+            continue
+        }
+        let resolved = try std.url.resolve(base_url, wanted[i].0)
+        if resolved is .Ok(u) {
+            if import_cycle(h.view.sheets, ix, u.text) {
+                h.view.sheets[ix].imports.push(NO_SLOT)
+                continue
+            }
+            let slot = new_slot(owner, u.text, media, depth + 1)
+            slot.importer = ix
+            slot.import_scopes = h.view.sheets[ix].import_scopes.clone()
+            if modifiers.scope is .Some(text) { slot.import_scopes.push(text.clone()) }
+            slot.import_layer = h.view.sheets[ix].import_layer.clone()
+            if modifiers.layer is .Some(layer) {
+                if slot.import_layer != "" { slot.import_layer.push(".") }
+                if layer == "" { slot.import_layer.push("@import-${ix}-$i") }
+                else { slot.import_layer.push(layer) }
+            }
+            let k = start_sheet(mut h, move slot)
+            h.view.sheets[ix].imports.push(k)
+        } else {
+            h.view.sheets[ix].imports.push(NO_SLOT)
+        }
+    }
+}
+
+/// Reject ancestors, but allow independent imports of the same sheet in the cascade.
+priv fn import_cycle(slots: [SheetSlot], parent: u32, url: str) -> bool {
+    let i = parent
+    let end = url.find("#") ?? url.len()
+    while i != NO_SLOT {
+        let s: view str = slots[i].url
+        let z = s.find("#") ?? s.len()
+        if s[..z] == url[..end] { return true }
+        i = slots[i].importer
+    }
+    false
+}
+
+/// Whether a media query list applies now. "" always does.
+pub fn media_ok(h: Host, media: str) -> bool {
+    if media.is_empty() { return true }
+    css.media_matches(media_of(h.o, h.view.size), media)
+}
+
+// Frames
+
+/// Re-evaluate the container at navigation time, not just at insertion.
+/// Descendants cannot relax restrictions imposed by an outer sandbox.
+priv fn frame_sandbox(mut v: View, parent: View, doc: dom.Document, owner: base.NodeId) {
+    let boxed = doc.has_attr(owner, base.atom.SANDBOX)
+    let flags = if boxed { base.own(attr_or_empty(doc, owner, base.atom.SANDBOX)).ascii_lower_str() } else { "" }
+    v.sandbox_scripts = parent.sandbox_scripts || (boxed && !has_word(flags, "allow-scripts"))
+    v.boxed = parent.boxed || boxed
+    v.no_top = parent.no_top || (boxed && !has_word(flags, "allow-top-navigation"))
+    v.opaque_origin = parent.opaque_origin || (boxed && !has_word(flags, "allow-same-origin"))
+    v.no_popups = parent.no_popups || (boxed && !has_word(flags, "allow-popups"))
+    v.no_modals = parent.no_modals || (boxed && !has_word(flags, "allow-modals"))
+    v.free_popups = if boxed { (!parent.boxed || parent.free_popups) && has_word(flags, "allow-popups-to-escape-sandbox") } else { parent.free_popups }
+}
+
+priv fn add_frame(mut h: Host, n: base.NodeId) {
+    if !h.o.visuals && !h.o.scripts { return }
+    if h.view.frames.contains(n.ix) || h.view.depth >= MAX_FRAME_DEPTH || h.crowded() { return }
+    // A child can remove and reinsert its owner on every load. Reclaiming
+    // old heaps must not let an unbounded chain delay the parent's load.
+    // Once loaded, only the live-frame limit applies.
+    if !h.view.scripts.loaded && h.documents().saturating_sub(h.at) > MAX_FRAMES { return }
+    let parent = h.at
+    let depth = h.view.depth + 1
+    let url: str = ""
+    let text: Option<str> = .None
+    let object = holds_document(h.doc, n)
+    if !object && h.doc.attr(n, base.atom.SRCDOC) is .Some(t) {
+        text = .Some(base.own(t))
+        url = "about:srcdoc"
+    } else {
+        let src = if object { object_address(h.doc, n) } else { base.own(attr_or_empty(h.doc, n, base.atom.SRC)) }
+        if src.trim_view().is_empty() {
+            text = .Some("")
+            url = "about:blank"
+        } else {
+            url = h.resolve(src) ?? ""
+        }
+    }
+    let up = h.at
+    // Where there is nothing to load a frame still has its blank document, which counts as loaded.
+    let code: Option<str> = if is_script_url(url) { .Some(url.clone()) } else { .None }
+    if text is .None && (url.is_empty() || url.starts_with("javascript:") || frame_loop(h, url)) {
+        text = .Some("")
+        url = "about:blank"
+    }
+    let woken = h.view.awake.remove(n.ix)
+    // Its page loads when it comes near the viewport, as pictures do.
+    // Without scripts it could tell whoever sent the page how far it was scrolled, so then nothing waits.
+    let asleep = text is .None && !h.o.load_lazy && !h.view.sandbox_scripts && !h.tools.scripts_off && h.o.visuals && !woken && std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.LOADING), "lazy")
+    if asleep {
+        if !h.view.lazy.contains(n) { h.view.lazy.push(n) }
+        text = .Some("")
+        url = "about:blank"
+    }
+    let refused = ""
+    if text is .None && !object && !csp_url(mut h, "frame-src", url, n, true, false) { refused = url; text = .Some(""); url = "about:blank" }
+    // Explicit about:blank is an inline document too. Filter its own
+    // referrer with the element policy, but inherit the creator's policy
+    // for later requests just like a frame without a src attribute.
+    if url == "about:blank" && text.is_none() { text = .Some("") }
+    let size = base.Size { w: number_attr(h.doc, n, base.atom.WIDTH, 300.0), h: number_attr(h.doc, n, base.atom.HEIGHT, 150.0) }
+    let v = View.new(h.o, size)
+    frame_sandbox(mut v, h.view, h.doc, n)
+    v.parent = up
+    v.owner = n
+    v.depth = depth
+    v.secure_context = h.view.secure_context || mixed_client(h).starts_with("https:")
+    v.asleep = asleep
+    v.refused = refused
+    // What has no address of its own keeps to the rules of the page that made it.
+    if text is .Some(_) || url.starts_with("data:") || url.starts_with("blob:") {
+        v.csp = h.view.csp.clone()
+        v.referer_policy = h.view.referer_policy.clone()
+    }
+    let referrer = h.doc.url.clone()
+    let nav_policy = navigation_referrer_policy(h.doc, n, h.view.referer_policy.clone())
+    let fallback = if h.doc.base_url.is_empty() { h.doc.url.clone() } else { h.doc.base_url.clone() }
+    let ix = h.add_document(move v)
+    h.parked[ix].view.context = ix
+    if h.doc.attr(n, base.atom.NAME) is .Some(t) { h.window_names.insert(ix, base.own(t)) }
+    // Resolve the navigation in the initiating parent. A sandboxed child
+    // starts opaque and cannot itself fetch or revoke the parent's blob.
+    let frame_blob = url.starts_with("blob:") && blob_access(h,strip_fragment(url))
+    h.view.frames.insert(n.ix, ix)
+    h.view.pending += 1
+    journal_begin(mut h, ix, url, if url == "about:srcdoc" { text.clone() } else { .None })
+    if url == "about:blank" { h.parked[ix].view.blank = true }
+    h.enter(ix)
+    if text is .Some(t) {
+        h.view.referrer = document_referrer_policy(referrer, url, nav_policy)
+        h.doc.base_url = move fallback
+        h.set_content(t, url)
+        if code is .Some(c) {
+            h.view.initial_script_url = true
+            h.view.script_urls.push((c.clone(), NavigationSource {}))
+        }
+    } else {
+        h.navigate(url, referrer, frame_blob, nav_policy)
+    }
+    h.enter(parent)
+}
+
+/// A page that frames itself would never end. Chrome puts up with one page around itself, no more.
+priv fn frame_loop(h: Host, url: str) -> bool {
+    let same = 0u32
+    let bare = url.find("#") ?? url.len()
+    let ix = h.at
+    loop {
+        let u: view str = if ix == h.at { h.doc.url } else { h.parked[ix].doc.url }
+        let e = u.find("#") ?? u.len()
+        if u[..e] == url[..bare] {
+            same += 1
+            if same == 2 { return true }
+        }
+        let up = if ix == h.at { h.view.parent } else { h.parked[ix].view.parent }
+        if up == NO_SLOT { return false }
+        ix = up
+    }
+}
+
+/// The leading number of an attribute such as `width="640"` or `"640px"`.
+pub fn number_attr(d: dom.Document, n: base.NodeId, name: base.Atom, fallback: f32) -> f32 {
+    let t: view str = attr_or_empty(d, n, name)
+    let b: [u8] = t
+    let i = skip_space(b, 0)
+    let from = i
+    let v: f32 = 0.0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' && i - from < 9 {
+        v = v * 10.0 + (b[i] - '0').to_f32()
+        i += 1
+    }
+    if i == from || (i < b.len() && b[i] == '%') { fallback } else { v }
+}
+
+/// Imports come before every other rule but `@charset` and `@layer`, so the start of a sheet nearly always
+/// says that there are none, without the tokens of the rest. True when in doubt.
+priv fn may_import(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] is 9 | 10 | 12 | 13 | 32 { i += 1; continue }
+        if b[i] == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        // Old pages put `<!--` here, which counts as nothing, and a byte order mark may be left.
+        if b[i] is '<' | '-' || b[i] >= 128 { return text.contains("@") }
+        if b[i] != '@' { return false }
+        // An escape can stand for any letter of the name.
+        return i + 1 < b.len() && b[i + 1] is 'c' | 'C' | 'i' | 'I' | 'l' | 'L' | '\\'
+    }
+    false
+}
+
+priv fn import_urls(text: str) -> Vec<(str, str, css.ImportParts)> {
+    let out: Vec<(str, str, css.ImportParts)> = []
+    if !may_import(text) { return out }
+    let s = css.tokenize(text)
+    let end = s.toks.len().to_u32() - 1
+    let i = unspace(s, 0, end)
+    while i < end && s.toks[i].kind is .At {
+        let name = lower(css.tok_text(s, i))
+        if name != "charset" && name != "import" && name != "layer" { break }
+        let a = unspace(s, i + 1, end)
+        while i < end && !(s.toks[i].kind is .Semi | .LBrace) { i = css.skip_one(s, i, end) }
+        if s.toks[i].kind is .LBrace { break }
+        if name == "import" && a < i {
+            let z = css.skip_one(s, a, i)
+            let path = if s.toks[a].kind is .Func && lower(css.tok_text(s, a)) == "url" { unspace(s, a + 1, z) } else { a }
+            if path < z && s.toks[path].kind is .Url | .Str {
+                let parts = css.import_parts(s.text[s.toks[a].ufrom_start()..s.toks[i].ufrom_start()])
+                out.push((css.tok_text(s, path), parts.media.clone(), move parts))
+            }
+        }
+        i = unspace(s, i + 1, end)
+    }
+    out
+}

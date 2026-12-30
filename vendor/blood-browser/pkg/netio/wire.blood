@@ -1,0 +1,516 @@
+/// What flows over a finished connection: HTTP/1.1 exchanges one after another, or HTTP/2 streams
+/// side by side. Heads and bodies are handed to `exchange.blood` by job.
+namespace net
+
+priv const H2_STREAMS: u64 = 100
+priv const H2_WINDOW: u32 = 6_291_456
+priv const H2_CONN_WINDOW: u32 = 15_728_640
+
+/// The connection can carry requests.
+pub fn Io.conn_ready(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = ci.to_u64()
+    io.conns[c].ready_ns = io.now
+    io.conns[c].stage = .Ready
+    io.conns[c].deadline_ns = io.now + IDLE_NS
+    if io.conns[c].ws != NONE { io.ws_connected(ci); return }
+    let g = io.conns[c].group
+    if !io.conns[c].inner.is_empty() && io.conns[c].inner[0].alpn == "h2" {
+        let out = std.bytes.Bytes.new()
+        let h = H2.open(H2_WINDOW, H2_CONN_WINDOW, mut out)
+        io.conns[c].h2.push(move h)
+        io.conn_put(c, out)
+        if g != NONE { io.groups[g.to_u64()].proto = .H2 }
+        if !io.conn_flush(ci) { return }
+    } else if g != NONE { io.groups[g.to_u64()].proto = .H1 }
+    if g != NONE { io.touch(g) }
+}
+
+/// Hand waiting jobs to connections, and open more connections while they would help.
+pub fn Io.dispatch(mut io: Io, g: u32)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    let gi = g.to_u64()
+    if io.groups[gi].paused || io.groups[gi].root_pending { return }
+    while !io.groups[gi].waiting.is_empty() {
+        let best: u64 = 0
+        let rank: u32 = 99
+        for i in 0..io.groups[gi].waiting.len() {
+            let req: view net.Request = io.jobs[io.groups[gi].waiting[i].to_u64()].req
+            let r = request_rank(req)
+            if r < rank { rank = r; best = i }
+        }
+        let j = io.groups[gi].waiting[best]
+        let connecting: u64 = 0
+        let usable: u64 = 0
+        let pick = NONE
+        for k in 0..io.groups[gi].conns.len() {
+            let ci = io.groups[gi].conns[k]
+            let c = ci.to_u64()
+            if io.conns[c].stage != .Ready { connecting += 1; usable += 1; continue }
+            if !io.conns[c].h2.is_empty() {
+                if io.conns[c].h2[0].draining() { continue }
+                usable += 1
+                if io.conns[c].streams.len() < H2_STREAMS { pick = ci; break }
+            } else {
+                usable += 1
+                if io.conns[c].job == NONE && !io.conns[c].drain { pick = ci; break }
+            }
+        }
+        if pick != NONE {
+            io.groups[gi].waiting.remove(best) ?? 0
+            io.jobs[j.to_u64()].conn = pick
+            if io.config.trace_transport {
+                io.jobs[j.to_u64()].sent_ns = io.now
+                io.jobs[j.to_u64()].reused = io.conns[pick].dispatched
+                io.jobs[j.to_u64()].parallel = io.conns[pick].streams.len()
+                io.conns[pick].dispatched = true
+            }
+            if io.conns[pick.to_u64()].h2.is_empty() { io.h1_send(pick, j) } else if !io.h2_send(pick, j) {
+                // The server takes no more streams for now. A finished one brings us back here.
+                io.jobs[j.to_u64()].conn = NONE
+                io.groups[gi].waiting.push(j)
+                return
+            }
+            continue
+        }
+        let limit: u64 = if io.groups[gi].proto == .H2 { 1 }
+            else if io.groups[gi].proto == .Unknown && io.groups[gi].secure && io.config.http2 { 1 }
+            else { std.num.max(io.config.max_per_host.to_u64(), 1) }
+        if connecting >= io.groups[gi].waiting.len() || usable >= limit { return }
+        if io.open >= MAX_SOCKETS {
+            if !io.shut_idle() { return }
+        }
+        let host = io.groups[gi].host.clone()
+        let secure = io.groups[gi].secure
+        if secure || (io.config.proxy_to(secure) is .Some(p) && p.scheme == "https") { io.load_roots() }
+        let _ = io.conn_open(g, host, io.groups[gi].port, secure, NONE)
+    }
+}
+
+/// Make room by closing a connection nobody uses.
+priv fn Io.shut_idle(mut io: Io) -> bool needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..io.conns.len_linear() {
+        if io.conns[i].live && io.conns[i].stage == .Ready && io.conns[i].job == NONE && io.conns[i].streams.is_empty() && io.conns[i].ws == NONE {
+            io.conn_shut(i.to_u32(), true)
+            return true
+        }
+    }
+    false
+}
+
+/// What a page needs first.
+priv fn request_rank(req: net.Request) -> u32 {
+    let rank = dest_rank(req.dest)
+    if rank == 0 { return 0 }
+    match req.priority {
+        .High => 1, .Low => rank + 8, .Auto => rank
+    }
+}
+
+priv fn dest_rank(d: net.Dest) -> u32 {
+    match d {
+        .Document | .Frame => 0, .Style => 1, .Script | .Worker => 2, .Font => 3
+        .Fetch | .Xhr => 4, .Other | .WebSocket => 5, .Image => 6, .Media => 7
+    }
+}
+
+priv fn url_target(u: std.url.Url) -> str {
+    // Chrome escapes vertical bars in HTTP paths but not in queries.
+    // Do this before appending the query, preserving existing escapes.
+    let t = if u.path.is_empty() { "/" }
+        else if u.path.contains("|") { u.path.replace("|", "%7C") }
+        else { u.path.clone() }
+    if u.query is .Some(q) { t.push("?"); t.push(q) }
+    t
+}
+
+priv fn url_authority(u: std.url.Url) -> str {
+    let a = u.host.clone()
+    if u.port is .Some(p) { a.push(":$p") }
+    a
+}
+
+priv fn Io.h1_send(mut io: Io, ci: u32, j: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = ci.to_u64()
+    let ji = j.to_u64()
+    if io.jobs[ji].req.non_replayable && !io.jobs[ji].preflight {
+        io.jobs[ji].conn = NONE
+        io.job_fail(j,.Protocol,"streaming upload requires HTTP/2")
+        return
+    }
+    let headers = io.job_headers(ji, false)
+    let m = std.bytes.Bytes.with_capacity(1024)
+    m.push_str(if io.jobs[ji].preflight { "OPTIONS" } else { io.jobs[ji].method.clone() })
+    m.push_str(" ")
+    if io.conns[c].via == .Plain { m.push_str("http://${url_authority(io.jobs[ji].url)}") }
+    m.push_str(url_target(io.jobs[ji].url))
+    m.push_str(" HTTP/1.1\r\nHost: ${url_authority(io.jobs[ji].url)}\r\n")
+    if !has_header(headers, "connection") { m.push_str("Connection: keep-alive\r\n") }
+    if io.conns[c].via == .Plain && io.config.proxy_to(false) is .Some(p) && (!p.user.is_empty() || !p.password.is_empty()) {
+        m.push_str("Proxy-Authorization: ${basic_auth(p.user, p.password)}\r\n")
+    }
+    for h in headers {
+        push_http_field(mut m,h,io.jobs[ji].req)
+    }
+    m.push_str("\r\n")
+    if !io.jobs[ji].preflight && !io.jobs[ji].req.body.is_empty() {
+        if has_header(headers, "expect") {
+            io.conns[c].continue_ns = io.now + SEC
+            io.soon(io.conns[c].continue_ns)
+        } else { m.push_bytes(io.jobs[ji].req.body) }
+    }
+    io.jobs[ji].sent = move headers
+    io.conns[c].job = j
+    io.conns[c].method = if io.jobs[ji].preflight { "OPTIONS" } else { io.jobs[ji].method.clone() }
+    io.conns[c].reading = .Head
+    io.conns[c].scan = 0
+    io.jobs[ji].phase = .Sent
+    io.job_alive(ji)
+    io.conn_put(c, m)
+    let _ = io.conn_flush(ci)
+}
+
+/// `false` when the server allows no more streams at once.
+priv fn Io.h2_send(mut io: Io, ci: u32, j: u32) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = ci.to_u64()
+    let ji = j.to_u64()
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", if io.jobs[ji].preflight { "OPTIONS" } else { io.jobs[ji].method.clone() })
+        http.H2Field.new(":authority", url_authority(io.jobs[ji].url))
+        http.H2Field.new(":scheme", io.jobs[ji].url.scheme)
+        http.H2Field.new(":path", url_target(io.jobs[ji].url))
+    ]
+    let headers = io.job_headers(ji, true)
+    for h in headers { fields.push(http.H2Field.new(h.name, h.value)) }
+    let out = std.bytes.Bytes.new()
+    io.jobs[ji].sent = move headers
+    let uploading = io.jobs[ji].req.non_replayable && !io.jobs[ji].preflight
+    let empty = !uploading && (io.jobs[ji].preflight || io.jobs[ji].req.body.is_empty())
+    let .Some(id) = io.conns[c].h2[0].request(fields, empty, mut out) else { return false }
+    if !empty && !uploading { let _ = io.conns[c].h2[0].send(id, io.jobs[ji].req.body, true, mut out) }
+    io.conn_put(c, out)
+    io.conns[c].streams.push((id, j))
+    io.jobs[ji].stream = id
+    if uploading {
+        io.jobs[ji].upload_open = true
+        io.emit(.UploadReady(io.jobs[ji].id))
+    }
+    io.jobs[ji].phase = .Sent
+    io.job_alive(ji)
+    let _ = io.conn_flush(ci)
+    true
+}
+
+/// Read what has arrived.
+pub fn Io.conn_process(mut io: Io, ci: u32)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    let c = ci.to_u64()
+    if !io.conns[c].live || io.conns[c].stage != .Ready { return }
+    if io.conns[c].ws != NONE { io.ws_read(ci); return }
+    if !io.conns[c].h2.is_empty() { io.h2_read(ci) } else { io.h1_read(ci) }
+    if io.conns[c].live && !io.conns[c].inner.is_empty() && io.conns[c].inner[0].step == .Closed { io.wire_eof(ci, "") }
+}
+
+priv fn Io.h1_read(mut io: Io, ci: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let c = ci.to_u64()
+    let gen = io.conns[c].gen
+    let rx = std.mem.replace(mut io.conns[c].rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while io.conns[c].live && io.conns[c].gen == gen {
+        if io.conns[c].job == NONE && !io.conns[c].drain {
+            // Bytes nobody asked for: the connection can't be trusted any more.
+            if at < rx.len() { io.conn_shut(ci, true); return }
+            break
+        }
+        if io.conns[c].reading == .Head {
+            if at >= rx.len() { break }
+            let got = try read_head(rx.view_range(at, rx.len()), mut io.conns[c].scan)
+            match move got {
+                .Err(e) => { io.conns[c].used = false; io.conn_fail(ci, .Protocol, e.why); return }
+                .Ok(.None) => break
+                .Ok(.Some((h, n))) => {
+                    at += n
+                    if h.status == 100 { io.continue_upload(ci); continue }
+                    if h.status >= 100 && h.status < 200 && h.status != 101 { continue }
+                    io.conns[c].continue_ns = 0
+                    if h.status == 407 && io.conns[c].via == .Plain {
+                        io.conns[c].used = false
+                        io.proxy_challenge(ci, h.headers)
+                        return
+                    }
+                    let framed = try body_framing(h, io.conns[c].method)
+                    let (framing, length) = match framed {
+                        .Ok(f) => f
+                        .Err(e) => { io.conns[c].used = false; io.conn_fail(ci, .Protocol, e.why); return }
+                    }
+                    let said = header_all(h.headers, "connection")
+                    if io.conns[c].via == .Plain { said.push(","); said.push(header_all(h.headers, "proxy-connection")) }
+                    io.conns[c].reuse = framing != .UntilClose && h.status != 101 && if h.minor == 0 { header_has(said, "keep-alive") } else { !header_has(said, "close") }
+                    io.conns[c].framing = framing
+                    io.conns[c].left = length
+                    io.conns[c].chunks = Chunks {}
+                    io.conns[c].reading = .Body
+                    io.conns[c].used = true
+                    let j = io.conns[c].job
+                    if !io.job_head(j, h.status, h.reason, h.headers, "http/1.1") {
+                        // The job has moved on. What is left of this answer is thrown away.
+                        if !io.conns[c].live || io.conns[c].gen != gen { return }
+                        io.conns[c].job = NONE
+                        io.conns[c].drain = true
+                        io.conns[c].draining = 0
+                        if !io.conns[c].reuse || (framing == .Length && length > DRAIN_MAX) { io.conn_shut(ci, true); return }
+                    }
+                    if framing == .None { io.h1_done(ci); if !io.conns[c].live { return } }
+                }
+            }
+            continue
+        }
+        if at >= rx.len() { break }
+        let j = io.conns[c].job
+        match io.conns[c].framing {
+            .None => io.h1_done(ci)
+            .Length => {
+                let n = std.num.min(io.conns[c].left, rx.len() - at)
+                io.conns[c].left -= n
+                let end = io.conns[c].left == 0
+                if j != NONE { io.job_body(j, rx.view_range(at, at + n)) }
+                at += n
+                if !io.conns[c].live || io.conns[c].gen != gen { return }
+                if end { io.h1_done(ci) }
+            }
+            .UntilClose => {
+                if j != NONE { io.job_body(j, rx.view_range(at, rx.len())) }
+                at = rx.len()
+            }
+            .Chunked => {
+                let out: Vec<u8> = []
+                let ch = io.conns[c].chunks
+                let fed = try ch.feed(rx.view_range(at, rx.len()), mut out)
+                io.conns[c].chunks = ch
+                match fed {
+                    .Err(e) => {
+                        if j != NONE && !out.is_empty() { io.job_body(j, out) }
+                        if io.conns[c].live && io.conns[c].gen == gen { io.conn_fail(ci, .Protocol, e.why) }
+                        return
+                    }
+                    .Ok(n) => {
+                        at += n
+                        if j != NONE {
+                            let i = j.to_u64()
+                            io.jobs[i].encoded = io.jobs[i].encoded.saturating_add(n.saturating_sub(out.len()))
+                        }
+                        if j != NONE && !out.is_empty() { io.job_body(j, out) }
+                        if !io.conns[c].live || io.conns[c].gen != gen { return }
+                        if j == NONE {
+                            io.conns[c].draining += out.len()
+                            if io.conns[c].draining > DRAIN_MAX { io.conn_shut(ci, true); return }
+                        }
+                        if ch.done() { io.h1_done(ci) }
+                    }
+                }
+            }
+        }
+    }
+    if !io.conns[c].live || io.conns[c].gen != gen { return }
+    rx.consume(at)
+    io.conns[c].rx = move rx
+}
+
+/// A response is complete: the connection goes back to the pool or is closed, then the job ends.
+priv fn Io.h1_done(mut io: Io, ci: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let c = ci.to_u64()
+    let j = io.conns[c].job
+    io.conns[c].job = NONE
+    io.conns[c].drain = false
+    io.conns[c].reading = .Head
+    if j != NONE { io.jobs[j.to_u64()].conn = NONE }
+    if io.conns[c].reuse && io.conns[c].tx.is_empty() {
+        io.conns[c].deadline_ns = io.now + IDLE_NS
+        io.soon(io.conns[c].deadline_ns)
+        if io.conns[c].group != NONE { io.touch(io.conns[c].group) }
+    } else { io.conn_shut(ci, true) }
+    if j != NONE { io.job_end(j) }
+}
+
+pub fn Io.h2_job(io: Io, c: u64, stream: u32) -> u32 {
+    for s in io.conns[c].streams { if s.0 == stream { return s.1 } }
+    NONE
+}
+
+pub fn Io.h2_forget(mut io: Io, c: u64, stream: u32) {
+    io.conns[c].streams.retain({ s => s.0 != stream })
+    if io.conns[c].streams.is_empty() {
+        io.conns[c].deadline_ns = io.now + IDLE_NS
+        io.soon(io.conns[c].deadline_ns)
+    }
+    if io.conns[c].group != NONE { io.touch(io.conns[c].group) }
+}
+
+priv fn Io.h2_read(mut io: Io, ci: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let c = ci.to_u64()
+    let gen = io.conns[c].gen
+    let rx = std.mem.replace(mut io.conns[c].rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    let out = std.bytes.Bytes.new()
+    while io.conns[c].live && io.conns[c].gen == gen {
+        match move (try io.conns[c].h2[0].receive(rx, mut at, mut out)) {
+            .Ok(.None) => break
+            .Ok(.Some(ev)) => io.h2_event(ci, move ev, mut out)
+            .Err(e) => {
+                io.conn_put(c, out)
+                let _ = io.conn_send(c)
+                io.conn_fail(ci, .Protocol, "HTTP/2: ${e.why}")
+                return
+            }
+        }
+    }
+    if !io.conns[c].live || io.conns[c].gen != gen { return }
+    // A settings frame can raise MAX_CONCURRENT_STREAMS without an
+    // associated stream event.
+    if io.conns[c].group != NONE && !io.groups[io.conns[c].group.to_u64()].waiting.is_empty() { io.touch(io.conns[c].group) }
+    rx.clear()
+    io.conns[c].rx = move rx
+    io.conn_put(c, out)
+    if io.conns[c].streams.is_empty() && io.conns[c].h2[0].draining() { io.conn_shut(ci, true); return }
+    let _ = io.conn_flush(ci)
+}
+
+priv fn Io.h2_event(mut io: Io, ci: u32, move ev: H2Event, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let c = ci.to_u64()
+    io.conns[c].used = true
+    match move ev {
+        .Head { stream, status, headers, end } => {
+            let j = io.h2_job(c, stream)
+            if j == NONE { return }
+            let wants = io.job_head(j, status, "", headers, "h2")
+            if !io.conns[c].live { return }
+            if !wants {
+                io.h2_forget(c, stream)
+                io.conns[c].h2[0].cancel(stream, mut out)
+            } else if end { io.h2_end(c, stream, j) }
+        }
+        .Data { stream, bytes, end } => {
+            let j = io.h2_job(c, stream)
+            if j == NONE { return }
+            io.job_body(j, bytes)
+            // The body may have been too large, and the job gone.
+            if io.conns[c].live && end && io.h2_job(c, stream) == j { io.h2_end(c, stream, j) }
+        }
+        .End { stream } => {
+            let j = io.h2_job(c, stream)
+            if j != NONE { io.h2_end(c, stream, j) }
+        }
+        .Broken { stream, why } => {
+            let j = io.h2_job(c, stream)
+            io.h2_forget(c, stream)
+            if j != NONE {
+                io.jobs[j.to_u64()].conn = NONE
+                io.job_cut(j, "HTTP/2: $why")
+            }
+        }
+        .Reset { stream, code } => {
+            let j = io.h2_job(c, stream)
+            io.h2_forget(c, stream)
+            if j == NONE { return }
+            io.jobs[j.to_u64()].conn = NONE
+            // REFUSED_STREAM: the server did nothing with it. HTTP_1_1_REQUIRED: ask that way.
+            if code == 13 && io.conns[c].group != NONE {
+                let g = io.conns[c].group.to_u64()
+                io.groups[g].old_way = true
+                io.groups[g].proto = .H1
+                io.conns[c].h2[0].retire()
+            }
+            if (code == 7 || code == 13) && io.jobs[j.to_u64()].phase == .Sent && !io.jobs[j].req.non_replayable && io.jobs[j.to_u64()].retries < 2 {
+                io.jobs[j.to_u64()].retries += 1
+                io.job_queue(j)
+            } else { io.job_cut(j, "the server gave the request up (HTTP/2 code $code)") }
+        }
+        .GoAway { last } => {
+            let lost: Vec<(u32, u32)> = []
+            for s in io.conns[c].streams { if s.0 > last { lost.push(s) } }
+            for s in lost {
+                io.h2_forget(c, s.0)
+                io.jobs[s.1.to_u64()].conn = NONE
+                if !io.jobs[s.1].req.non_replayable && io.jobs[s.1.to_u64()].retries < 3 {
+                    io.jobs[s.1.to_u64()].retries += 1
+                    io.job_queue(s.1)
+                } else { io.job_fail(s.1, .Protocol, "the server keeps closing the connection") }
+            }
+        }
+    }
+}
+
+priv fn Io.h2_end(mut io: Io, c: u64, stream: u32, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    io.h2_forget(c, stream)
+    io.jobs[j.to_u64()].conn = NONE
+    io.job_end(j)
+}
+
+/// The server closed a finished connection.
+pub fn Io.wire_eof(mut io: Io, ci: u32, why: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    let c = ci.to_u64()
+    if !io.conns[c].live { return }
+    if io.conns[c].ws != NONE { io.ws_eof(ci); return }
+    let j = io.conns[c].job
+    if j == NONE && io.conns[c].streams.is_empty() { io.conn_shut(ci, true); return }
+    if j != NONE && io.conns[c].reading == .Body {
+        io.conns[c].job = NONE
+        io.jobs[j.to_u64()].conn = NONE
+        let clean = io.conns[c].framing == .UntilClose && why.is_empty()
+        io.conn_shut(ci, true)
+        if clean { io.job_end(j) } else { io.job_cut(j, "the server closed the connection before the end of the answer") }
+        return
+    }
+    if j != NONE && why.is_empty() && io.conns[c].h2.is_empty() && io.conns[c].reading == .Head {
+        let method = io.conns[c].method.clone()
+        if move head_at_eof(mut io.conns[c].rx,method) is .Some(h) {
+            io.conns[c].job = NONE
+            io.jobs[j.to_u64()].conn = NONE
+            io.conn_shut(ci,true)
+            if io.job_head(j,h.status,h.reason,h.headers,"http/1.1") { io.job_end(j) }
+            return
+        }
+    }
+    // Part of a head came, so this is no idle connection closing.
+    if !io.conns[c].rx.is_empty() { io.conns[c].used = false }
+    io.conn_fail(ci, .Protocol, if why.is_empty() { "the server closed the connection without answering" } else { net.own(why) })
+}
+
+
+/// A silent peer gets the body after one second; a final response cancels it.
+pub fn Io.continue_upload(mut io: Io, ci: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let c = ci.to_u64()
+    if io.conns[c].continue_ns == 0 { return }
+    io.conns[c].continue_ns = 0
+    let j = io.conns[c].job
+    if j == NONE { return }
+    let bytes = io.jobs[j.to_u64()].req.body.clone()
+    io.conn_put(c, bytes)
+    let _ = io.conn_flush(ci)
+}
+
+/// One reply to an UploadReady. `H2.send` queues bytes behind H2 flow
+/// control and enforces the connection's bound on pending writes.
+pub fn Io.upload_chunk(mut io: Io, id: ReqId, bytes: [u8], last: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(j) = io.ids.lookup(id.raw) else { return }
+    if !io.jobs[j].upload_open || !(io.jobs[j].phase is .Sent | .Body) { return }
+    if bytes.len() > io.config.max_body.saturating_sub(io.jobs[j].uploaded) {
+        io.job_fail(j,.TooLarge,"upload too large")
+        return
+    }
+    let ci = io.jobs[j].conn
+    if ci == NONE || io.conns[ci].h2.is_empty() { return }
+    let stream = io.jobs[j].stream
+    let out = std.bytes.Bytes.new()
+    if !io.conns[ci].h2[0].send(stream, bytes, last, mut out) {
+        io.job_fail(j,.Protocol,"HTTP/2 upload failed")
+        return
+    }
+    io.jobs[j].uploaded += bytes.len()
+    io.jobs[j].upload_open = !last
+    io.job_alive(j.to_u64())
+    if !last { io.emit(.UploadReady(id)) }
+    io.conn_put(ci.to_u64(),out)
+    let _ = io.conn_flush(ci)
+}

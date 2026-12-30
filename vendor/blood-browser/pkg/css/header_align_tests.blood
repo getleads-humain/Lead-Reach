@@ -1,0 +1,24 @@
+namespace css
+
+test "header cells honor an aligned row and default to centered only for start" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    let row = d.create_element("tr")
+    let cell = d.create_element("th")
+    let explicit = d.create_element("th")
+    d.append(d.root,table)
+    d.append(table,row)
+    d.append(row,cell)
+    d.append(row,explicit)
+    d.set_attr(explicit,base.atom.STYLE,"text-align:start")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s,cell,.None,"text-align") == "center"
+    d.set_attr(table,base.atom.STYLE,"text-align:left")
+    s = e.style_all(mut d)
+    assert computed_text(s,cell,.None,"text-align") == "left"
+    assert computed_text(s,explicit,.None,"text-align") == "start"
+    d.set_attr(row,base.atom.STYLE,"text-align:right")
+    s = e.style_all(mut d)
+    assert computed_text(s,cell,.None,"text-align") == "right"
+}

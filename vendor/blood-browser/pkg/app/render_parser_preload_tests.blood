@@ -1,0 +1,20 @@
+namespace app
+
+test "speculative requests beyond a blocking script cannot starve the next style link's load event" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = """
+            <!doctype html><title>wait</title>
+            <script src="data:text/javascript,void%200"></script>
+            <link rel=preload as=style href="data:text/css,body%7Bcolor:lime%7D"
+                  onload="this.onload=null;this.rel='stylesheet';document.title='ready'">
+            <body>
+            """
+        for i in 0..60 {
+            html.push("<script defer src='data:text/javascript,void%20$i'></script>")
+        }
+        let o = render(Job { what:.Evaluate,until:.Load,advance_ms:1000,html:.Some(move html),
+            source:"[document.title,getComputedStyle(document.body).color]" })
+        assert o.ok()
+        assert std.text.from_utf8(o.body)? == "[\"ready\",\"rgb(0, 255, 0)\"]"
+    }
+}

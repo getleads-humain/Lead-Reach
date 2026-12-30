@@ -1,0 +1,67 @@
+namespace web
+
+test "sheet edits: rules come and go through the CSSOM" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style id=s>.a{width:10px}</style><div id=d class=a></div>")
+    assert run(mut rt, "d.offsetWidth") == "10"
+    assert run(mut rt, "for (let i = 0; i < 20; i++) { s.sheet.insertRule('.css-' + i + '{width:' + i + 'px}', s.sheet.cssRules.length); d.offsetWidth } d.offsetWidth") == "10"
+    assert run(mut rt, "d.className = 'css-7'; d.offsetWidth") == "7"
+    assert run(mut rt, "s.sheet.cssRules[8].style.width = '70px'; d.offsetWidth") == "70"
+    assert run(mut rt, "s.sheet.deleteRule(8); d.className = 'a'; d.offsetWidth") == "10"
+    assert run(mut rt, "s.sheet.insertRule('@media (min-width: 1px) { .a { width: 12px } }', 1); s.sheet.cssRules[1].cssRules[0].selectorText = '#d'; d.offsetWidth") == "12"
+    assert run(mut rt, "s.sheet.cssRules[1].media.mediaText = '(max-width: 1px)'; d.offsetWidth") == "10"
+    assert run(mut rt, "s.append('.a{width:33px}'); d.offsetWidth + ' ' + s.sheet.cssRules.length") == "33 2"
+}
+
+/// Random changes through the DOM and the CSSOM. After each, everything computed must be what a page gets
+/// that is styled from nothing in the same state.
+test "sheet edits: styles stay those of a page styled from nothing" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><head><style id=s1>.a{color:red}.b .c{width:5px}</style><style id=s2>p{height:3px}</style></head><body><div class=a><p class=b><i class=c>x</i></p><p>y</p></div><div class='b d'><i class='a c'>z</i></div></body>")
+    assert run(mut rt, """
+        var seed = 7, R = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 8) % n), pick = a => a[R(a.length)];
+        var rules = ['.a{color:red}', '.b{color:blue;width:9px}', '.c{height:4px}', '.a .c{color:lime}', '.d>i{width:8px}', 'p+p{height:7px}', '.n{color:pink}', '.b:has(.a){color:tan}', ':root{--w:6px}', 'p{width:var(--w,1px)}',
+          '@media (min-width:1px){.c{width:2px} .q{top:0}}', '@layer k{p{color:navy}}', '@layer z,k;', 'i::before{content:"b";color:gray}', '.a{& p{height:11px}}', '@keyframes f{to{top:0}}', '@supports (top:0){.d{color:teal}}', '*{padding-left:1px}'];
+        var made = new CSSStyleSheet(), all = () => [s1, s2, ...document.querySelectorAll('style.x')].filter(e => e.sheet), els = [...document.querySelectorAll('html,body,div,p,i')];
+        document.adoptedStyleSheets = [made];
+        function change() {
+          var sheet = R(4) ? pick(all()).sheet : made, n = sheet.cssRules.length, e;
+          switch (R(11)) {
+            case 0: case 1: case 2: try { sheet.insertRule(pick(rules), pick([0, n, R(n + 1)])) } catch {} break;
+            case 3: if (n) sheet.deleteRule(R(n)); break;
+            case 4: e = n && sheet.cssRules[R(n)]; if (e && e.style) e.style.color = pick(['red', 'blue', '', 'gold']); break;
+            case 5: e = n && sheet.cssRules[R(n)]; if (e && e.selectorText) e.selectorText = pick(['.a', '.c', 'p', '.zz']); break;
+            case 6: e = document.createElement('style'); e.className = 'x'; e.textContent = pick(rules) + pick(rules); pick([document.head, document.body, els[2]]).prepend(e); break;
+            case 7: e = pick([...document.querySelectorAll('style.x')]) ; if (e) R(2) ? e.remove() : e.append(pick(rules)); break;
+            case 8: sheet.disabled = !sheet.disabled; break;
+            case 9: pick(els.slice(1)).className = pick(['a', 'b', 'c', 'd', 'a b', 'n', '']); break;
+            case 10: R(2) ? made.replaceSync(pick(rules) + pick(rules)) : document.adoptedStyleSheets = pick([[], [made]]); break;
+          }
+        }
+        var look = () => els.map(e => ['', '::before'].map(p => { var c = getComputedStyle(e, p); return [c.color, c.width, c.height, c.paddingLeft, c.content, c.getPropertyValue('--w')].join() }).join('/')).join('\\n');
+        look(); 1
+        """) == "1"
+    for step in 0..400 {
+        assert run(mut rt, "for (let i = 1 + R(2); i--;) change(); 1") == "1"
+        let got = run(mut rt, "look()")
+        rt.host.view.sheets_dirty = true
+        let want = run(mut rt, "look()")
+        assert got == want
+        let _ = step
+    }
+}
+
+test "sheet edits: alternate and titled sheets are off until they're asked for" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style title=one>#d{width:1px}</style><style title=two>#d{width:2px}</style><style>#d{height:3px}</style><div id=d></div>")
+    assert run(mut rt, "[...document.styleSheets].map(s => s.disabled).join() + d.offsetWidth + d.offsetHeight") == "false,true,false13"
+    assert run(mut rt, "document.styleSheets[1].disabled = false; document.styleSheets[0].disabled = true; d.offsetWidth") == "2"
+    // Taking `disabled` away turns a link on for good, but only if it was there.
+    assert run(mut rt, "var l = document.createElement('link'); l.disabled = false; 1") == "1"
+    assert rt.host.view.enabled_links.is_empty()
+    assert run(mut rt, "l.disabled = true; l.disabled = false; l.disabled") == "false"
+    assert rt.host.view.enabled_links.len() == 1
+}

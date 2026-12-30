@@ -1,0 +1,333 @@
+/// Images: decoding once, fitting into a box, and what a missing one looks like.
+namespace paint
+
+/// Draw picture `ix` into `dst`. `part` is the piece of it to show, as fractions of its size.
+priv fn paint_picture(mut p: Painter, mut db: fonts.FontDb, images: Images, ix: u32, dst: base.Rect, part: base.Rect, q: raster.Sampling, alpha: f32) {
+    if ix >= images.items.len() || dst.is_empty() || part.is_empty() || !sees(p, dst) { return }
+    if p.c.record && images.items[ix] is .Pixels | .Encoded { p.c.ops.push(.Picture(ix, dst, part, alpha)); return }
+    match images.items[ix] {
+        .Pixels(bm) => draw_bitmap(mut p.c.canvas, bm, dst, part, q, alpha)
+        .Encoded(e) => {
+            decode_once(mut p, ix, e, dst, part)
+            if p.cache.decoded.get_view(ix) is .Some(bm) { draw_bitmap(mut p.c.canvas, bm, dst, part, q, alpha) }
+        }
+        .Vector(d) => {
+            if alpha < 1.0 { p.c.push_layer(alpha, .SrcOver, []) }
+            paint_vector(mut p, mut db, images, ix, d, dst, part)
+            if alpha < 1.0 { p.c.pop_layer() }
+        }
+        .Broken => {}
+    }
+}
+
+priv fn draw_bitmap(mut c: raster.Canvas, bm: raster.Bitmap, dst: base.Rect, part: base.Rect, q: raster.Sampling, alpha: f32) {
+    let w = bm.w.to_f32()
+    let h = bm.h.to_f32()
+    c.image(bm, rect(part.x * w, part.y * h, part.w * w, part.h * h), dst, q, alpha, .SrcOver)
+}
+
+/// Decode an image the first time it's painted, at about the size it's needed. A bitmap with no
+/// pixels remembers a file that can't be decoded.
+priv fn decode_once(mut p: Painter, ix: u32, e: Encoded, dst: base.Rect, part: base.Rect) {
+    let k = scale_of(p.m)
+    ensure_size(mut p.cache,ix,e,dst.w / part.w * k,dst.h / part.h * k)
+}
+
+priv fn ensure_size(mut cache: Cache,ix: u32,e: Encoded,need_w: f32,need_h: f32) {
+    if cache.decoded.get_view(ix) is .Some(had) {
+        // Good enough, unless it was shrunk for a smaller use before.
+        let full = had.w >= e.w || had.h >= e.h || had.w == 0
+        if full || (had.w.to_f32() >= need_w * 0.99 && had.h.to_f32() >= need_h * 0.99) { return }
+    }
+    // A URL may also occur at a different scale or earlier in stacking
+    // order than planned. Never let speculative work affect its pixels.
+    if !cache.pending.is_empty() {
+        let pending = cache.pending.remove(ix)
+        if move pending is .Some(item) {
+            if item.job.size.w == need_w && item.job.size.h == need_h {
+                cache.decoded.insert(ix,move item.bitmap)
+                return
+            }
+        }
+    }
+    let bm = e.decode(need_w, need_h) ?? raster.Bitmap { w: 0, h: 0, px: [] }
+    cache.decoded.insert(ix, move bm)
+}
+
+/// Match layout's density correction for object-fit:none. The other
+/// modes use only the ratio or, for scale-down, Chrome's pixel-size cap.
+/// CSS-generated content doesn't take the replaced image's descriptor.
+priv fn object_natural(v: View, b: u32, ix: u32, s: css.ComputedStyle) -> layout.Replaced {
+    let size = v.images.items[ix].natural()
+    if s.object_fit is .None && !v.tree.generated.contains(b) &&
+        v.images.density.lookup(v.tree.boxes[b].node.ix) is .Some(k) && k > 0.0 && k.is_finite() {
+        let w = size.w / k
+        let h = size.h / k
+        if w.is_finite() && h.is_finite() { size.w = w; size.h = h }
+    }
+    size
+}
+
+/// Where a replaced element's content goes in its box: `object-fit` and `object-position`.
+priv fn fit_object(st: css.Styles, s: css.ComputedStyle, area: base.Rect, nat: layout.Replaced) -> base.Rect {
+    let ratio = nat.ratio
+    if !(ratio > 0.0) && !(nat.w > 0.0 && nat.h > 0.0) || area.is_empty() { return area }
+    if !(ratio > 0.0) { ratio = nat.w / nat.h }
+    let inside = contain(area, ratio)
+    let own = if nat.w > 0.0 && nat.h > 0.0 { base.Size { w: nat.w, h: nat.h } } else { inside }
+    let size = match s.object_fit {
+        .Contain => inside
+        .Cover => cover(area, ratio)
+        .None => own
+        .ScaleDown => if own.w <= inside.w { own } else { inside }
+        .Fill => base.Size { w: area.w, h: area.h }
+    }
+    rect(area.x + st.resolve(s.object_position.0, area.w - size.w), area.y + st.resolve(s.object_position.1, area.h - size.h), size.w, size.h)
+}
+
+/// The content of an element whose inside CSS doesn't lay out.
+priv fn paint_replaced(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
+    if p.text_mask { return }
+    let n = v.tree.boxes[b].node
+    // A hidden inline SVG can still contain explicitly visible children.
+    if !visible(text_style(v,b)) && !(n.is_some() && n.ix < v.doc.nodes.len() &&
+        v.doc.nodes[n.ix].ns is .Svg && v.doc.nodes[n.ix].name == base.atom.SVG) { return }
+    let area = content_box(v, b)
+    // An anonymous image in a pseudo-element has no DOM node. CSS content
+    // on an element also takes precedence over that node's normal picture.
+    if v.tree.generated.lookup(b) is .Some(k) {
+        let s = style(v,b)
+        if k < s.content.len() && s.content[k] is .Url(url) && v.images.find(url) is .Some(ix) &&
+            ix < v.images.items.len() && !(v.images.items[ix] is .Broken) {
+            paint_object(mut p,mut db,v,b,area,ix)
+        }
+        return
+    }
+    if n.is_none() || n.ix >= v.doc.nodes.len() { return }
+    let name = v.doc.nodes[n.ix].name
+    if v.doc.nodes[n.ix].ns is .Svg {
+        if name == base.atom.SVG {
+            // Inline SVG starts on a device pixel but establishes its
+            // viewBox transform using the fractional CSS viewport size.
+            let origin = snap(area,v.scale)
+            paint_inline_svg(mut p,mut db,v,b,rect(origin.x,origin.y,area.w,area.h))
+        }
+        return
+    }
+    if v.images.by_node.get_view(n.ix) is .Some(i) {
+        let ix = i.to_owned()
+        if ix < v.images.items.len() && !(v.images.items[ix] is .Broken) {
+            paint_object(mut p, mut db, v, b, area, ix)
+            // Data that breaks off after a good header leaves an empty box, without the icon.
+            return
+        }
+    }
+    if name == base.atom.IMG || (name == base.atom.INPUT && is_type(v.doc, n, "image")) {
+        // An element that never had a picture shows its alternative text, a failed one an icon too.
+        paint_missing(mut p, mut db, v, b, area)
+        return
+    }
+    paint_control(mut p, mut db, v, b, name)
+}
+
+priv fn is_type(doc: dom.Document, n: base.NodeId, want: str) -> bool {
+    if doc.attr(n, base.atom.TYPE) is .Some(t) { is_word(std.text.trim_view(t), want) } else { false }
+}
+
+priv fn paint_object(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, area: base.Rect, ix: u32) {
+    let s = style(v, b)
+    let whole = border_box(v, b)
+    let show = snap(area, v.scale)
+    let fitted = fit_object(v.css, s, area, object_natural(v,b,ix,s))
+    let dst = snap(fitted,v.scale)
+    let shape = shrink(radii(v.css, s, whole, snap(whole, v.scale)), edges_add(snapped_border(v, b), v.tree.boxes[b].padding))
+    shape.r = show
+    let over = dst.x < show.x || dst.y < show.y || dst.right() > show.right() || dst.bottom() > show.bottom()
+    let clip = is_round(shape) || over
+    if clip { save(mut p); clip_box(mut p, shape) }
+    // Resolve SVG preserveAspectRatio in the unsnapped object viewport,
+    // then fit that picture to the device rectangle just like a bitmap.
+    // Fitting the viewBox directly to rounded edges can add letterboxing.
+    if v.images.items[ix] is .Vector(_) && !fitted.is_empty() && !dst.is_empty() &&
+        (dst.w != fitted.w || dst.h != fitted.h) {
+        save(mut p)
+        concat(mut p,translate(dst.x,dst.y).mul(scaling(dst.w/fitted.w,dst.h/fitted.h)))
+        paint_picture(mut p,mut db,v.images,ix,rect(0.0,0.0,fitted.w,fitted.h),rect(0.0,0.0,1.0,1.0),sampling(v,b),1.0)
+        restore(mut p)
+    } else {
+        paint_picture(mut p,mut db,v.images,ix,dst,rect(0.0,0.0,1.0,1.0),sampling(v,b),1.0)
+    }
+    if clip { restore(mut p) }
+}
+
+priv fn sampling(v: View,b: u32) -> raster.Sampling {
+    if resolved(v.css,v.tree.boxes[b].style,css.prop.IMAGE_RENDERING) is .Some(x) {
+        if x is .Kw(css.kw.PIXELATED) | .Kw(css.kw.CRISP_EDGES) { return .Nearest }
+        return .Smooth
+    }
+    let d = v.doc
+    let n = v.tree.boxes[b].node
+    if n.is_none() { return .Smooth }
+    match prop(d,n,"image-rendering") { "pixelated" | "crisp-edges" => .Nearest, _ => .Smooth }
+}
+
+/// An `<img>` with nothing to show: a small icon and the alternative text.
+priv fn paint_missing(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32, area: base.Rect) {
+    let n = v.tree.boxes[b].node
+    let label = layout.missing_label(v.doc, n)
+    let asked = v.doc.has_attr(n, base.atom.SRC) || v.doc.has_attr(n, base.atom.SRCSET)
+    if area.w < 4.0 || area.h < 4.0 { return }
+    save(mut p)
+    clip_rect(mut p, area)
+    let x = area.x
+    let y = area.y
+    if label.is_empty() && area.w > 16.0 && area.h > 16.0 {
+        // Nothing says what is missing, so a thin frame shows how big it is.
+        paint_border(mut p,v.scale,[css.BorderSide { width:1.0,style:.Solid,color:rgb(192,192,192) };4],plain(area),base.Edges { t:1.0,r:1.0,b:1.0,l:1.0 })
+        x += 2.0
+        y += 2.0
+    }
+    if (asked || !label.is_empty()) && area.right() - x >= 16.0 && area.bottom() - y >= 16.0 {
+        broken_icon(mut p, x, y)
+        x += 16.0
+    }
+    if !label.is_empty() {
+        let ts = text_style(v, b)
+        let m = primary_metrics(mut db, ts)
+        let height = match ts.line_height { .Normal => m.ascent.round() + m.descent.round(), .Number(n) => n * ts.size, .Px(h) => h }
+        let half = std.f32.floor((height - m.ascent.round() - m.descent.round()) / 2.0)
+        // The lines break as layout broke them.
+        let words: Vec<str> = []
+        let sizes = layout.AltWords { gap: shape_line(mut db, ts, " ").width }
+        for w in label.split_whitespace() { if words.len() < 512 { words.push(base.own(w)); sizes.words.push(shape_line(mut db, ts, w).width) } }
+        let breaks = layout.alt_breaks(sizes, area.w)
+        for k in 0..breaks.len() {
+            let to = if k + 1 < breaks.len() { breaks[k + 1] } else { words.len() }
+            if breaks[k] < to {
+                let text = words[breaks[k]].clone()
+                for i in breaks[k] + 1..to { text.push(" "); text.push(words[i]) }
+                let line = shape_line(mut db, ts, text)
+                draw_label(mut p, mut db, line, label, if k == 0 { x } else { area.x }, y + k.to_f32() * height + half + m.ascent, ts.fill ?? ts.color)
+            }
+        }
+    }
+    restore(mut p)
+}
+
+/// A landscape on a sheet of paper with a folded corner, torn across, 16 by 16.
+priv fn broken_icon(mut p: Painter, x: f32, y: f32) {
+    save(mut p)
+    concat(mut p, translate(x, y))
+    // The tear is a gap: the page shows through it.
+    broken_half(mut p, [(0.0,0.0),(16.0,0.0),(16.0,7.5),(7.5,16.0),(0.0,16.0)])
+    broken_half(mut p, [(16.0,10.5),(16.0,16.0),(10.5,16.0)])
+    restore(mut p)
+}
+
+priv fn polygon(points: [(f32, f32)]) -> raster.Path {
+    let q = raster.Path.new()
+    for i in 0..points.len() { if i == 0 { q.move_to(points[i].0, points[i].1) } else { q.line_to(points[i].0, points[i].1) } }
+    q.close()
+    q
+}
+
+priv fn broken_half(mut p: Painter, part: [(f32, f32)]) {
+    let line = rgb(155, 155, 155)
+    save(mut p)
+    p.c.clip_path(polygon(part), .NonZero)
+    p.c.fill(polygon([(0.0,0.0),(11.0,0.0),(16.0,5.0),(16.0,16.0),(0.0,16.0)]), .NonZero, .Solid(line), .SrcOver)
+    p.c.fill(polygon([(1.0,1.0),(10.0,1.0),(10.0,6.0),(15.0,6.0),(15.0,15.0),(1.0,15.0)]), .NonZero, .Solid(rgb(201, 218, 247)), .SrcOver)
+    p.c.fill(polygon([(11.0,1.4),(14.6,5.0),(11.0,5.0)]), .NonZero, .Solid(rgb(228, 228, 228)), .SrcOver)
+    let cloud = raster.Path.new()
+    add_ellipse(mut cloud, 4.6, 4.6, 2.3, 1.2)
+    add_ellipse(mut cloud, 5.4, 3.8, 1.5, 1.1)
+    p.c.fill(cloud, .NonZero, .Solid(base.WHITE), .SrcOver)
+    clip_rect(mut p, rect(1.0, 1.0, 14.0, 14.0))
+    let hill = raster.Path.new()
+    add_ellipse(mut hill, 7.6, 15.6, 6.4, 5.4)
+    p.c.fill(hill, .NonZero, .Solid(rgb(88, 170, 52)), .SrcOver)
+    restore(mut p)
+}
+
+/// Optional preparation before render_with: collect the largest visible use
+/// of each encoded image so a thumbnail does not dictate the decode size.
+/// The render path still handles images revealed by a later scroll or SVG.
+pub fn Cache.prepare(mut cache: Cache,tree: layout.Tree,doc: dom.Document,styles: css.Styles,images: Images,o: Options) {
+    if tree.boxes.is_empty() || images.items.is_empty() || !valid_links(tree,doc,styles) { return }
+    let scene = build(tree,doc,styles)
+    let scale = clamp3(o.scale,0.01,100.0)
+    let v = View { tree,doc,css: styles,images,scene,scale }
+    let wanted: Vec<base.Size> = Vec.filled(images.items.len(),base.Size { w: 0.0,h: 0.0 })
+    let todo: Vec<(u32,base.Affine,base.Rect)> = [(0,base.IDENTITY,o.clip)]
+    while (try todo.pop()).ok() is .Some(job) {
+        let b = job.0
+        let m = job.1
+        let clip = job.2
+        let bx: view layout.LBox = tree.boxes[b]
+        if b != 0 {
+            let s = style(v,b)
+            let r = border_box(v,b)
+            if s.opacity <= 0.0 { continue }
+            if !s.transform.is_empty() && !(bx.kind is .Inline | .Text) { m = m.mul(box_transform(styles,s,r)) }
+            let canvas = b == scene.canvas_bg
+            if (canvas || !map_rect(m,r).intersect(clip).is_empty()) && visible(text_style(v,b)) {
+                let k = scale*scale_of(m)
+                if bx.kind is .Replaced && images.by_node.lookup(bx.node.ix) is .Some(i) && i < images.items.len() && images.items[i] is .Encoded(_) {
+                    let dst = fit_object(styles,s,content_box(v,b),object_natural(v,b,i,s))
+                    request_size(mut wanted,i,dst.w*k,dst.h*k)
+                }
+                let box = BgBox { r,border: bx.border,padding: bx.padding,shape: plain(r) }
+                for l in s.bg_layers { request_tile(mut wanted,v,l,box,k) }
+                for l in s.mask_layers { request_tile(mut wanted,v,l,box,k) }
+            }
+            if clips(v,b) { clip = clip.intersect(map_rect(m,padding_box(v,b))) }
+        }
+        if clip.is_empty() { continue }
+        let c = bx.first
+        while c != NONE {
+            if !(tree.boxes[c].kind is .Text | .Break | .WordBreak) { todo.push((c,m,clip)) }
+            c = tree.boxes[c].next
+        }
+    }
+    for i in 0..wanted.len() {
+        let size = wanted[i]
+        if size.w > 0.0 && size.h > 0.0 && images.items[i] is .Encoded(e) { ensure_size(mut cache,i.to_u32(),e,size.w,size.h) }
+    }
+}
+
+priv fn request_size(mut wanted: Vec<base.Size>,i: u32,w: f32,h: f32) {
+    wanted[i].w = max2(w,wanted[i].w)
+    wanted[i].h = max2(h,wanted[i].h)
+}
+
+priv fn request_tile(mut wanted: Vec<base.Size>,v: View,l: css.BgLayer,box: BgBox,k: f32) {
+    if l.image is .Url(url) && v.images.find(url) is .Some(i) && i < wanted.len() && v.images.items[i] is .Encoded(_) {
+        let area = if l.fixed { rect(0.0,0.0,v.tree.viewport.w,v.tree.viewport.h) }
+            else if l.origin is .BorderBox { box.r }
+            else if l.origin is .ContentBox { inset(box.r,edges_add(box.border,box.padding)) }
+            else { inset(box.r,box.border) }
+        let size = layer_size(v.css,l,area,v.images.items[i].natural())
+        request_size(mut wanted,i,size.w*k,size.h*k)
+    }
+}
+
+/// Snapshot an image at natural resolution for Canvas 2D. In particular use the
+/// same SVG renderer, EXIF orientation and premultiplication as page paint.
+pub fn picture_bitmap(mut db: fonts.FontDb, images: Images, ix: u32) -> Option<raster.Bitmap> {
+    if ix >= images.items.len() { return .None }
+    match images.items[ix] {
+        .Pixels(b) => return .Some(b.clone())
+        .Encoded(e) => return e.decode(e.w.to_f32(), e.h.to_f32())
+        .Broken => return .None
+        .Vector(_) => {}
+    }
+    let size = images.items[ix].natural()
+    let w = if size.w > 0.0 { size.w } else { 300.0 }
+    let h = if size.h > 0.0 { size.h } else if size.ratio > 0.0 { w / size.ratio } else { 150.0 }
+    let c = raster.Canvas.new(w.ceil().to_u32(), h.ceil().to_u32())
+    if c.w == 0 || c.h == 0 { return .None }
+    let dst = rect(0.0,0.0,w,h)
+    let p = Painter { c: Device { canvas: move c }, cache: Cache.new(), m: base.IDENTITY, cull: dst, states: [], depth: 0, text_mask: false }
+    paint_picture(mut p, mut db, images, ix, dst, rect(0.0,0.0,1.0,1.0), .Linear, 1.0)
+    .Some(p.c.canvas.finish())
+}

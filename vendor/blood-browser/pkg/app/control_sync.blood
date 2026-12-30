@@ -1,0 +1,153 @@
+/// Synchronous script requests use the same Fetch decisions and response
+/// gate as the event loop. While JavaScript is on the stack, only pump
+/// this request (including its redirects and OPTIONS) and wire decisions
+/// for its current pause. Never run evaluation, timers or page commands.
+namespace app
+
+priv fn sync_policy(c: Cdp, mut p: web.Page) {
+    let policy = web.SyncPolicy { id: c.id.clone(), agent: c.agent(), auth: c.fetch.auth, blocked: c.net.blocked.clone(), extra: c.net.extra.clone() }
+    for pat in c.fetch.patterns { policy.patterns.push((pat.url.clone(), pat.kind.clone(), pat.response)) }
+    for s in c.sess {
+        if (!s.network && !s.fetch) || s.worker >= c.frames.len() { continue }
+        policy.sessions.push(web.SyncClient { ix: s.ix, sid: s.sid.clone(), doc: if s.worker == 0 { web.NO_SLOT } else { c.frames[s.worker].doc }, fetch: s.fetch, network: s.network, all: s.ix == c.driver.session })
+    }
+    p.host.tools.sync_net.windows.insert(c.window, move policy)
+}
+
+/// Cache only small routing metadata, never a copy of the page or its log.
+priv fn sync_addresses(c: Cdp, mut p: web.Page) {
+    if !p.host.tools.sync_net.windows.contains(c.window) { return }
+    for i in 0..c.frames.len() {
+        let f: view FrameRec = c.frames[i]
+        if !f.live { continue }
+        let visible = frame_for_clients(c, i.to_u32())
+        if p.host.tools.sync_net.frames.get_view(f.doc) is .Some(old) && old.1 == f.loader && old.0 == c.frames[visible].id { continue }
+        p.host.tools.sync_net.frames.insert(f.doc, (c.frames[visible].id.clone(), f.loader.clone()))
+    }
+}
+
+priv fn sync_controller(h: web.Host, raw: u64) -> Option<Cdp> {
+    let window = h.window_of(h.at)
+    let .Some(s) = h.tools.sync_net.windows.get_view(window) else { return .None }
+    let c = Cdp {
+        window, id: s.id.clone(), config: CdpPageConfig { user_agent: s.agent.clone() }
+        objects: Map.new(), functions: Map.new(), streams: Map.new(), rng: raw, tx: std.bytes.Bytes.new()
+        net: NetLog { reqs: Map.new(), synchronous: true, extra: s.extra.clone(), blocked: s.blocked.clone() }
+        cover: Coverage { used: Set.new() }, trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }
+    }
+    let address = h.tools.sync_net.frames.lookup(h.at) ?? (s.id.clone(), s.id.clone())
+    c.frames.push(FrameRec { doc: h.at, id: address.0.clone(), loader: address.1.clone(), url: h.doc.url.clone() })
+    let worker_net = s.sessions.any({ v => v.doc == h.at && v.network })
+    let worker_fetch = s.sessions.any({ v => v.doc == h.at && v.fetch })
+    // As with a worker's other requests, only its own sessions hear of them. The page's once heard them begin
+    // and never end, and a client that waits for a quiet network waited for good.
+    let worker = h.in_worker()
+    for v in s.sessions {
+        let network = v.network && (v.all || if worker_net || worker { v.doc == h.at } else { v.doc == web.NO_SLOT })
+        let fetch = v.fetch && (if worker_fetch { v.doc == h.at } else { v.doc == web.NO_SLOT })
+        if network || fetch { c.sess.push(PageSess { ix: v.ix, sid: v.sid.clone(), network, fetch }) }
+    }
+    c.fetch.auth = s.auth
+    // Disjoint from normal interception handles and IO streams.
+    c.fetch.next = (1u64 << 62) | ((raw & 0x0000_FFFF_FFFF_FFFF) << 12)
+    c.next_stream = c.fetch.next
+    for pat in s.patterns { c.fetch.patterns.push(FetchPattern { url: pat.0.clone(), kind: pat.1.clone(), response: pat.2 }) }
+    .Some(move c)
+}
+
+priv fn sync_decision(mut c: Cdp, mut p: web.Page, f: [u8]) -> bool {
+    if f.len() < 5 || f[0] != FRAME_CDP { return false }
+    let session = std.bytes.load_u32_le(f, 1)
+    let invited = false
+    for s in c.sess { if s.ix == session && s.fetch { invited = true } }
+    if !invited { return false }
+    let v = std.json.decode_value_bytes(f[5..], 64) ?? return false
+    let cmd = j_at(v, "id").as_i64() ?? 0
+    let method = j_str(v, "method")
+    let params = j_at(v, "params")
+    if method == "Fetch.disable" {
+        // Release this blocked call now. Replay the command on the
+        // owning controller to change policy and send the sole reply.
+        disable_interception(mut c, mut p)
+        c.fetch.patterns.clear()
+        return false
+    }
+    let stream = method is "IO.read" | "IO.close"
+    if stream {
+        let name = j_str(params, "handle")
+        let found = false
+        for r in c.net.reqs.values_view() { if r.stream == name { found = true } }
+        if name == "" || !found { return false }
+    } else if !method.starts_with("Fetch.") || (try find_paused(c, j_str(params, "requestId"))).is_err() { return false }
+    let result = try sync_answer(mut c, mut p, session, cmd, method, params)
+    match result {
+        .Ok(.Some(answer)) => c.answer(session, cmd, .Ok(answer.clone()))
+        .Err(e) => c.answer(session, cmd, .Err(CdpError { code: e.code, message: e.message.clone() }))
+        _ => {}
+    }
+    true
+}
+
+priv fn sync_network(mut h: web.Host, raw: u64, until: u64) {
+    if !h.io.tap.notes.any({ n => n is .Start { id, .. } && id.raw == raw }) { return }
+    let .Some(c) = sync_controller(h, raw) else { return }
+    // Borrow the live Host for the network-only commands. No heap is
+    // installed in this shell, and its offline handle never does I/O.
+    let dummy = net.Handle.offline() ?? return
+    let p = web.Page.open(move dummy, web.PageOptions { visuals: false })
+    std.mem.swap(mut h, mut p.host)
+    let patient = p.host.io.tap.patient
+    p.host.io.tap.patient = true
+    drive_sync(mut c, mut p, raw, until)
+    p.host.io.tap.patient = patient
+    std.mem.swap(mut h, mut p.host)
+    p.close()
+}
+
+priv fn drive_sync(mut c: Cdp, mut p: web.Page, raw: u64, until: u64) {
+    let deferred: Vec<net.TapNote> = []
+    let finished: Vec<net.TapNote> = []
+    let probes: Set<u64> = Set.new()
+    let last = false
+    loop {
+        let notes = std.mem.take(mut p.host.io.tap.notes)
+        for n in move notes {
+            let k = note_id(n)
+            if n is .Start { req, .. } && req.probe is .Some(parent) && parent.raw == raw { let _ = probes.insert(k) }
+            if k != raw && !probes.contains(k) { deferred.push(move n); continue }
+            if k == raw && n is .Head | .Data | .Done | .Failed {
+                if n is .Done | .Failed { last = true }
+                finished.push(move n)
+            } else { p.host.io.tap.notes.push(move n) }
+        }
+        net_notes(mut c, mut p)
+        if p.host.tools.out is .Some(s) { send_out(mut c, s.tx) }
+        if last { break }
+        let t = std.perf.now_ns()
+        if t >= until { break }
+        if !p.host.io.tap.notes.is_empty() { continue }
+        let .Some(e) = p.host.io.next(until - t) else { continue }
+        match move e {
+            .WsMessage { id, text, bytes } if id == net.WIRE => {
+                if bytes.is_empty() { p.host.tools.wire.push(move bytes); break }
+                if !sync_decision(mut c, mut p, bytes) { p.host.tools.wire.push(move bytes) }
+            }
+            other => p.host.backlog.push(move other)
+        }
+    }
+    if !last { p.host.io.cancel(net.ReqId { raw }) }
+    // The normal controller retains the response for later getResponseBody
+    // and emits the final events. It must not announce or pause it again.
+    if c.net.reqs.remove(raw) is .Some(r) {
+        p.host.tools.sync_net.reported.insert(raw, (c.window, p.host.at))
+        deferred.push(.Start { id: net.ReqId { raw }, req: r.req.clone(), held: false, at: p.host.io.now_ms() })
+    }
+    deferred.append_move(move finished)
+    deferred.append_move(std.mem.take(mut p.host.io.tap.notes))
+    p.host.io.tap.notes = move deferred
+}
+
+priv fn sync_answer(mut c: Cdp, mut p: web.Page, session: u32, cmd: i64, method: str, params: std.json.Value) -> Option<str> fails { CdpError } {
+    if method.starts_with("IO.") { return paused_stream(mut c, p, session, cmd, params, method == "IO.close")? }
+    fetch_command(mut c, mut p, session, cmd, method, params)?
+}

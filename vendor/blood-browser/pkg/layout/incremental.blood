@@ -1,0 +1,263 @@
+namespace layout
+
+/// Rebuild the cheap structural skeleton (including counters, controls
+/// and anonymous wrappers). Use only validated leaves from the last solve.
+/// Call with the same font database; its version invalidates all shaping.
+pub fn Tree.relayout(mut t:Tree,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,replaced:Map<u32,Replaced>,o:Options) {
+    let empty = Tree { boxes:[],lines:[],frags:[],runs:[],text:std.bytes.Bytes.new(),of_node:[],viewport:t.viewport,page:t.page,version:0 }
+    let prev = std.mem.replace(mut t,move empty)
+    t = solve_tree(d,d.root,s,mut db,replaced,o,[move prev],false)
+}
+
+/// Whether the next solve can take measured text from this tree.
+pub fn Tree.has_inputs(t:Tree) -> bool { !t.retained.is_empty() }
+
+/// The lookup by box number is a hint, not an identity. A hit requires
+/// equal raw bytes, transformation, font query, metrics and break rules.
+/// Use the old text arena itself as the key only when prep was lossless.
+priv struct Leaves {
+    index:Vec<u32> = []
+    entries:Vec<Leaf> = []
+    fonts:Map<u32,FaceKey> = Map.new()
+    rows:Vec<SavedRow> = []
+    quirky:bool = false
+    // Same prepared arenas: rows can be replayed in place without
+    // rebuilding the snapshot for every unchanged paragraph.
+    in_place:bool = false
+}
+
+priv struct FaceKey {
+    families:Vec<str>
+    lang:str
+    features:Vec<(str,u32)>
+    variants:Vec<(u16,str,u32)>
+    weight:u16
+    slant:base.Slant
+    stretch:f32
+    space_all:bool
+    optical_sizing:bool
+    variations:Vec<(str,f32)>
+    kerning:bool
+    ligatures:bool
+    size:f32
+    letter:f32
+    word:f32
+}
+
+@derive(Copy)
+priv struct Leaf {
+    ifc:u32
+    tx:u32
+    min:f32 = std.f32.NAN
+    max:f32 = std.f32.NAN
+    bx:f32 = 0.0
+    x:f32 = 0.0
+    y:f32 = 0.0
+    width:f32 = 0.0
+    end:f32 = 0.0
+    from:u32 = 0
+    to:u32 = 0
+    prior:u32 = NONE
+    /// The block's own style changes its first and last line.
+    trim:u8 = 0
+}
+
+@derive(Copy)
+priv struct SavedRow { line:Line, frag:Frag, cut:Cut }
+
+// Do not admit runs whose glyphs depend on the alternate case,
+// orientation or per-face size machinery. Check at both insertion
+// and lookup, including after a style pool rebuild.
+priv fn basic_font_key(t:css.TextStyle) -> bool {
+    t.zoom == 1.0 && t.adjust_ratio == -1.0 && !t.small_caps &&
+    t.writing_mode is .HorizontalTb && t.orientation is .Mixed
+}
+
+priv fn font_matches(a:FaceKey,b:css.TextStyle) -> bool {
+    basic_font_key(b) && a.size == b.size && a.weight == b.weight && a.slant == b.slant && a.stretch == b.stretch &&
+    a.letter == b.letter_spacing && a.word == b.word_spacing && a.lang == b.lang &&
+    a.space_all == b.space_all && a.optical_sizing == b.optical_sizing && a.variations == b.variations &&
+    a.kerning == b.kerning && a.ligatures == b.ligatures && a.features == b.features && a.variants == b.variants && a.families == b.families
+}
+
+priv fn remember_font(mut cache:Leaves,tx:u32,t:css.TextStyle) -> bool {
+    if !basic_font_key(t) { return false }
+    if cache.fonts.contains(tx) { return true }
+    if cache.fonts.len() >= 512 || t.variations.len() > 32 || t.features.len() > 32 || t.families.len() > 32 || t.lang.len() > 128 { return false }
+    for f in t.families { if f.len() > 128 { return false } }
+    cache.fonts.insert(tx,FaceKey { families:t.families.clone(),lang:t.lang.clone(),features:t.features.clone(),variants:t.variants.clone(),
+        space_all:t.space_all,optical_sizing:t.optical_sizing,variations:t.variations.clone(),
+        weight:t.weight,slant:t.slant,stretch:t.stretch,kerning:t.kerning,ligatures:t.ligatures,
+        size:t.size,letter:t.letter_spacing,word:t.word_spacing })
+    true
+}
+
+priv fn simple_child(c:Ctx,b:u32) -> u32 {
+    let x = c.t.boxes[b].first
+    if x == NONE || x != c.t.boxes[b].last || !(c.t.boxes[x].kind is .Text) ||
+        c.t.boxes[x].node.is_none() || c.w[x].src != NONE || c.st(b).text != c.st(x).text ||
+        c.tx(b).indent is .Expr(_) || c.st(b).line_clamp > 0 { return NONE }
+    x
+}
+
+priv fn remember_leaf(mut c:Ctx,d:dom.Document,s:css.Styles,b:u32,prior:u32) {
+    if c.leaves.index.is_empty() || c.leaves.entries.len() >= 40000 { return }
+    let x = simple_child(c,b)
+    if x == NONE { return }
+    let q = c.ifcs[c.w[b].ifc]
+    if q.to != q.from + 1 || q.bidi { return }
+    let it = c.items[q.from]
+    if !(it.k is .Text) || it.run == NONE || it.from != q.text_from || it.to != q.text_to { return }
+    let raw:view str = d.at(c.t.boxes[x].node).text
+    if raw.len() > 16384 || raw.contains("\u{AD}") || !c.t.text.view_of()[it.from..it.to].eq(raw) { return }
+    if !remember_font(mut c.leaves,it.tx,s.texts[it.tx]) { return }
+    c.leaves.index[b] = c.leaves.entries.len().to_u32()
+    let leaf = Leaf { ifc:c.w[b].ifc,tx:it.tx,prior }
+    if prior != NONE {
+        leaf.min = c.previous[0].leaves.entries[prior].min
+        leaf.max = c.previous[0].leaves.entries[prior].max
+    }
+    c.leaves.entries.push(leaf)
+}
+
+priv fn same_metrics(a:TStyle,b:TStyle) -> bool {
+    // These are populated lazily for tabs and soft hyphens elsewhere.
+    let x = a
+    let y = b
+    x.space = 0.0
+    y.space = 0.0
+    x.hyphen = 0.0
+    y.hyphen = 0.0
+    // Paint's business. `collapsed` is what a table sees of visibility.
+    x.hidden = false
+    y.hidden = false
+    x == y
+}
+
+priv fn reuse_leaf(mut c:Ctx,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,b:u32) -> u32 {
+    if c.previous.is_empty() || b >= c.previous[0].leaves.index.len() { return NONE }
+    let idx = c.previous[0].leaves.index[b]
+    if idx == NONE { return NONE }
+    let x = simple_child(c,b)
+    if x == NONE { return NONE }
+    let old = c.previous[0]
+    let leaf = old.leaves.entries[idx]
+    let tx = c.st(b).text
+    if !same_metrics(c.ts[tx],old.ts[leaf.tx]) { return NONE }
+    let .Some(font) = old.leaves.fonts.get_view(leaf.tx) else { return NONE }
+    if !font_matches(font,s.texts[tx]) { return NONE }
+    let q = old.ifcs[leaf.ifc]
+    let it = old.items[q.from]
+    if it.run == NONE || !settled(mut c,s,mut db,tx) || !db.kept_since(c.previous[0].runs[it.run].face,c.previous[0].version) { return NONE }
+    let raw:view str = d.at(c.t.boxes[x].node).text
+    if c.t.text.len() + raw.len() > MAX_TEXT || !old.source.view_of()[it.from..it.to].eq(raw) { return NONE }
+    let from = c.t.text.len().to_u32()
+    c.t.text.push_str(raw)
+    let to = c.t.text.len().to_u32()
+    let s0 = c.segs.len().to_u32()
+    for j in it.s0..it.s1 {
+        let seg = old.segs[j]
+        seg.to = from + (seg.to - it.from)
+        c.segs.push(seg)
+    }
+    let run = c.runs.len().to_u32()
+    let r = c.previous[0].runs[it.run]
+    let out = fonts.Run { face:r.face,size:r.size,rtl:r.rtl,synth_italic:r.synth_italic,synth_bold:r.synth_bold,width:r.width,glyphs:[] }
+    out.glyphs = std.mem.take(mut c.previous[0].runs[it.run].glyphs)
+    c.runs.push(move out)
+    let first = c.items.len().to_u32()
+    c.items.push(Item { from,to,s0,s1:c.segs.len().to_u32(),run,tx,box:x,..it })
+    c.t.boxes[x].text_from = from
+    c.t.boxes[x].text_to = to
+    c.w[b].ifc = c.ifcs.len().to_u32()
+    c.ifcs.push(Ifc { b,from:first,to:first+1,text_from:from,text_to:to })
+    c.previous[0].items[q.from].run = NONE
+    c.taken += if leaf.ifc.to_u64() + 1 == c.ifcs.len() { 1 } else { 0 }
+    c.t.reused_text += 1
+    idx
+}
+
+/// Snapshot before settle(), vertical alignment, column shifts and
+/// ellipsis. Copying final coordinates and undoing a shift loses bits.
+/// The surrounding block still resolves its own (possibly collapsing)
+/// margins. Never replay across a float or a shared clamp budget.
+priv fn cached_lines(mut c:Ctx,mut f:Bfc,mut k:Cont) {
+    let b = k.b
+    if c.leaves.index.is_empty() || c.leaves.index[b] == NONE {
+        c.layout_lines(mut f,mut k)
+        return
+    }
+    let i = c.leaves.index[b]
+    let leaf = c.leaves.entries[i]
+    if f.standard || f.remaining != NONE || !f.pend.is_empty() || !f.floats.is_empty() {
+        c.leaves.entries[i].to = leaf.from
+        c.layout_lines(mut f,mut k)
+        return
+    }
+    let y = f.y + f.sum()
+    let x = k.x
+    let width = k.w
+    let prior = if c.leaves.in_place { i } else { leaf.prior }
+    if prior != NONE && replay_lines(mut c,mut f,mut k,prior,y) {
+        c.t.reused_lines += 1
+        if c.leaves.in_place {
+            c.leaves.entries[i].bx = k.bx
+            return
+        }
+    } else {
+        c.layout_lines(mut f,mut k)
+    }
+    c.leaves.entries[i].to = leaf.from
+    if c.leaves.rows.len() >= 50000 { return }
+    let start = c.t.boxes[b].lines_from
+    let stop = c.t.boxes[b].lines_to
+    if stop == start || stop - start > 256 || !k.resolved || f.pos != 0.0 || f.neg != 0.0 { return }
+    let at = c.leaves.rows.len().to_u32()
+    let q = c.ifcs[leaf.ifc]
+    for j in start..stop {
+        let line = c.t.lines[j]
+        if line.to != line.from + 1 { c.leaves.rows.truncate(at.to_u64()); return }
+        let frag = c.t.frags[line.from]
+        if frag.text_from < q.text_from || frag.text_to < q.text_from || frag.text_to > q.text_to ||
+            c.cuts[line.from].run != c.items[q.from].run { c.leaves.rows.truncate(at.to_u64()); return }
+        // Save offsets within the source so a different preceding
+        // paragraph doesn't force us to break these lines again.
+        frag.text_from -= q.text_from
+        frag.text_to -= q.text_from
+        c.leaves.rows.push(SavedRow { line,frag,cut:c.cuts[line.from] })
+    }
+    c.leaves.entries[i] = Leaf { from:at,to:c.leaves.rows.len().to_u32(),bx:k.bx,x,y,width,end:f.y,trim:c.st(b).trim,..leaf }
+}
+
+priv fn replay_lines(mut c:Ctx,mut f:Bfc,mut k:Cont,prior:u32,y:f32) -> bool {
+    let old = if c.leaves.in_place { c.leaves.entries[prior] } else { c.previous[0].leaves.entries[prior] }
+    if old.to == old.from || old.trim != c.st(k.b).trim || old.x != k.x || old.y != y || old.width != k.w ||
+        (!c.leaves.in_place && c.quirky_lines != c.previous[0].leaves.quirky) { return false }
+    let b = k.b
+    c.resolve(mut f,mut k)
+    let q = c.ifcs[c.w[b].ifc]
+    let it = c.items[q.from]
+    if c.resuming { c.laid.push(b) }
+    c.t.boxes[b].lines_from = c.t.lines.len().to_u32()
+    for j in old.from..old.to {
+        let row = if c.leaves.in_place { c.leaves.rows[j] } else { c.previous[0].leaves.rows[j] }
+        let from = c.t.frags.len().to_u32()
+        c.t.lines.push(Line { from,to:from+1,..row.line })
+        c.t.frags.push(Frag { box:it.box,text_from:it.from+row.frag.text_from,text_to:it.from+row.frag.text_to,..row.frag })
+        c.cuts.push(Cut { run:it.run,..row.cut })
+    }
+    c.t.boxes[b].lines_to = c.t.lines.len().to_u32()
+    f.y = old.end
+    true
+}
+
+priv fn cached_intrinsic(mut c:Ctx,b:u32) -> (f32,f32) {
+    if c.leaves.index.is_empty() || c.leaves.index[b] == NONE { return c.lines_intrinsic(b) }
+    let i = c.leaves.index[b]
+    let leaf = c.leaves.entries[i]
+    if !leaf.min.is_nan() { return (leaf.min,leaf.max) }
+    let r = c.lines_intrinsic(b)
+    c.leaves.entries[i].min = r.0
+    c.leaves.entries[i].max = r.1
+    r
+}

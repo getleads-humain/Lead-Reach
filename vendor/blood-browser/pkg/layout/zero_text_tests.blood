@@ -1,0 +1,16 @@
+namespace layout
+
+test "zero advance content still makes a line, unlike collapsed blanks" {
+    let p = page()
+    let block = add(mut p,0,style(.Block))
+    let zw = add(mut p,block,style(.Inline))
+    let _ = words(mut p,zw,"\u{200B}")
+    let empty = add(mut p,0,style(.Block))
+    let _ = words(mut p,empty,"   ")
+    let br = add(mut p,0,style(.Block))
+    let _ = element(mut p,br,"wbr",style(.Inline))
+    let t = solve(p)
+    assert rect(t,block).h == 20.0
+    assert rect(t,empty).h == 0.0
+    assert rect(t,br).h == 20.0
+}

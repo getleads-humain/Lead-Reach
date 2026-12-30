@@ -1,0 +1,153 @@
+namespace web
+
+priv fn input_focused(h: Host) -> base.NodeId {
+    let n = h.html_api.focused.get(h.at) ?? base.NO_NODE
+    if n.ix < h.doc.nodes.len() && h.doc.at(n).flags & dom.F_FOCUS != 0 && connected(h.doc, n) { n } else { base.NO_NODE }
+}
+
+pub fn DocumentOrShadowRoot_active_element(rt: js.Runtime, this: base.NodeId) -> base.NodeId {
+    let n = input_focused(rt.host)
+    if n.is_some() {
+        let adjusted = event_retarget(rt.host.doc, node_target(rt.host.doc, n), node_target(rt.host.doc, this)).as_node()
+        if adjusted.is_some() && rt.host.doc.root_of(adjusted) == this { return adjusted }
+    }
+    if this != rt.host.doc.root { return base.NO_NODE }
+    let body = rt.host.doc.find(this, base.atom.BODY)
+    if body.is_some() { return body }
+    let frames = rt.host.doc.find(this, base.atom.FRAMESET)
+    if frames.is_some() { frames } else { rt.host.doc.find(this, base.atom.HTML) }
+}
+
+priv fn focus_event(mut rt: js.Runtime, n: base.NodeId, name: str, bubbles: bool, related: base.NodeId) {
+    let base_init = EventInit { bubbles, composed: true }
+    let ui = UIEventInit { base: move base_init, r#view: WINDOW }
+    let other = if related.is_some() && connected(rt.host.doc, related) { node_target(rt.host.doc, related) } else { NO_REF }
+    let event = FocusEvent_new(mut rt, name, FocusEventInit { base: move ui, related_target: other })
+    let target = node_target(rt.host.doc, n)
+    let _ = dispatch_event(mut rt, target, event, true)
+}
+
+priv fn input_commit(mut rt: js.Runtime, n: base.NodeId) {
+    if n.is_some() && rt.host.events.input.edited == n {
+        rt.host.events.input.edited = base.NO_NODE
+        let r = node_target(rt.host.doc, n)
+        let _ = fire_event(mut rt, r, "change", true, false, false)
+    }
+}
+
+priv fn input_focus(mut rt: js.Runtime, n: base.NodeId) {
+    input_focus_options(mut rt, n, true)
+}
+
+priv fn input_focus_options(mut rt: js.Runtime, n: base.NodeId, visible: bool, reveal: bool = false) {
+    let _ = focus_and_watch_selection(mut rt, n, visible, reveal)
+}
+
+priv fn focus_and_watch_selection(mut rt: js.Runtime, n: base.NodeId, visible: bool, reveal: bool) -> bool {
+    let old = input_focused(rt.host)
+    if n == old { return false }
+    rt.host.html_api.focus_moves += 1
+    let at = rt.host.at
+    if old.is_some() {
+        let _ = rt.host.html_api.focused.remove(at)
+        html_flag(mut rt.host.doc, old, dom.F_FOCUS | dom.F_NO_RING, false)
+        input_commit(mut rt, old)
+        // A frame's element only stands for what had the focus inside.
+        if !rt.host.view.frames.contains(old.ix) {
+            focus_event(mut rt, old, "blur", false, n)
+            focus_event(mut rt, old, "focusout", true, n)
+        }
+    }
+    if n.is_none() || !connected(rt.host.doc, n) || input_focused(rt.host).is_some() { return false }
+    focus_window(mut rt)
+    rt.host.html_api.focused.insert(at, n)
+    html_flag(mut rt.host.doc, n, dom.F_FOCUS, true)
+    html_flag(mut rt.host.doc, n, dom.F_NO_RING, !visible)
+    focus_selection(mut rt, n)
+    // The focus listener observes the revealed target and may deliberately
+    // restore its scroller. Do not undo that choice after focusin.
+    if reveal { scroll_to_show(mut rt.host, n, .None, .Center, .Center, false, true) }
+    // Sample after focus_selection installs the default caret. Preserve only
+    // changes made by the synchronous focus and focusin listeners.
+    let editor = editing_host(rt.host.doc, n) == n
+    let before = rt.host.dom.selection.moves
+    focus_event(mut rt, n, "focus", false, old)
+    if input_focused(rt.host) == n { focus_event(mut rt, n, "focusin", true, old) }
+    editor && before != rt.host.dom.selection.moves
+}
+
+/// What has the focus here loses it. For a frame's element, what has it inside comes first. A listener can give the
+/// focus to something else in a document in `between`, but not in the one that asked.
+priv fn focus_lost(mut rt: js.Runtime, between: bool = false) {
+    let at = input_focused(rt.host)
+    if rt.host.view.frames.lookup(at.ix) is .Some(d) && rt.host.html_api.focused.contains(d) && d < rt.host.documents() && !frame_view(rt.host, d).retired {
+        if (try peer_enter(mut rt, d)).ok() is .Some(back) {
+            focus_lost(mut rt, true)
+            peer_leave(mut rt, back)
+        }
+        if between && input_focused(rt.host) != at { return }
+    }
+    input_focus(mut rt, base.NO_NODE)
+}
+
+/// One element of a window has the focus. Documents around this one show the frame it's in as active,
+/// and in the others whatever had it loses it.
+priv fn focus_window(mut rt: js.Runtime) {
+    let at = rt.host.at
+    let around: Vec<(u32, base.NodeId)> = []
+    let d = at
+    while frame_view(rt.host, d).parent != NO_SLOT && around.len() < 64 {
+        let v = frame_view(rt.host, d)
+        around.push((v.parent, v.owner))
+        d = around[around.len() - 1].0
+    }
+    let window = rt.host.window_of(at)
+    for d in rt.host.html_api.focused.keys() {
+        if d == at || d >= rt.host.documents() || frame_view(rt.host, d).retired || rt.host.window_of(d) != window { continue }
+        let frame = base.NO_NODE
+        for x in around { if x.0 == d { frame = x.1 } }
+        if rt.host.html_api.focused.lookup(d) == .Some(frame) { continue }
+        let back = peer_enter(mut rt, d) catch { js.Throw { .. } => continue }
+        input_focus_options(mut rt, base.NO_NODE, false)
+        peer_leave(mut rt, back)
+    }
+    // The frames themselves hear nothing of it, as in browsers.
+    for x in around {
+        rt.host.html_api.focused.insert(x.0, x.1)
+        rt.host.enter(x.0)
+        html_flag(mut rt.host.doc, x.1, dom.F_FOCUS, true)
+    }
+    rt.host.enter(at)
+}
+
+priv fn can_focus(d: dom.Document, n: base.NodeId) -> bool {
+    if !(d.at(n).kind is .Element) || !connected(d, n) || input_disabled(d, n) { return false }
+    let parent = n
+    while parent.is_some() {
+        if d.has_attr(parent, base.atom.HIDDEN) || has_html(d, parent, "inert") { return false }
+        if d.at(parent).flags & dom.F_SHADOW_ROOT != 0 { parent = d.at(parent).host } else { parent = d.at(parent).parent }
+    }
+    if d.is_element(n, base.atom.INPUT) && input_type(d, n) == "hidden" { return false }
+    if d.is_element(n, base.atom.DIALOG) { return d.has_attr(n, base.atom.OPEN) }
+    if web.bind.integer(ha(d, n, "tabindex")).is_some() { return true }
+    if d.at(n).name == base.atom.A && !d.has_attr(n, base.atom.HREF) { return false }
+    HTMLOrSVGOrMathMLElement_tab_index(d, n) >= 0 || editing_host(d, n) == n
+}
+
+priv fn focus_text_control(d: dom.Document, n: base.NodeId) -> bool {
+    html_tag(d, n) == "textarea" || (html_tag(d, n) == "input" &&
+        input_type(d, n) is "text" | "search" | "tel" | "url" | "password" | "number" | "email")
+}
+
+priv fn focus_mouse(mut rt: js.Runtime, n: base.NodeId) -> bool {
+    let at = n
+    while at.is_some() && !can_focus(rt.host.doc, at) { at = rt.host.doc.at(at).parent }
+    // Clicking an editable link places the caret in the editing host.
+    if at.is_some() && rt.host.doc.is_element(at, base.atom.A) {
+        let host = editing_host(rt.host.doc, at)
+        if host.is_some() && can_focus(rt.host.doc, host) { at = host }
+    }
+    let ring = at.is_some() && (focus_text_control(rt.host.doc, at) || ElementContentEditable_is_content_editable(rt.host.doc, at))
+    rt.host.events.input.pointer_focus = true
+    focus_and_watch_selection(mut rt, at, ring, false)
+}

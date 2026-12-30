@@ -1,0 +1,29 @@
+namespace paint
+
+test "individual transform resets let a fixed descendant outpaint positioned siblings" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let host = d.create_element("section")
+    let panel = d.create_element("aside")
+    let sibling = d.create_element("article")
+    d.append(d.root,h)
+    d.append(h,host)
+    d.append(host,panel)
+    d.append(h,sibling)
+    let e = css.Engine.new(css.Media { width:80.0,height:60.0 })
+    let db = fonts.FontDb.new()
+    e.set_sheets([css.parse_sheet("""
+        aside { position:fixed; inset:0; z-index:20; background:lime }
+        article { position:relative; height:50px; z-index:1; background:red }
+    ""","")])
+    for sample in [("translate:none",false),("rotate:none",false),("all:initial",false),
+                          ("all:unset",false),("rotate:0deg",true),("translate:0px",true),("scale:1",true)] {
+        let (decl,traps) = sample
+        d.set_attr(host,base.atom.STYLE,"$decl;display:block")
+        let s = e.style_all(mut d)
+        let tree = layout.run(d,s,mut db,Map.new(),layout.Options { viewport:base.Size { w:80.0,h:60.0 } })
+        let bm = render(tree,d,s,mut db,Images.new(),Options {clip:rect(0.0,0.0,80.0,60.0)})
+        let expected = if traps { rgb(255,0,0) } else { rgb(0,255,0) }
+        assert pixel(bm,10,10) == expected
+    }
+}

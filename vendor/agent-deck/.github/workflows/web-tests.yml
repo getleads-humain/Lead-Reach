@@ -1,0 +1,153 @@
+# Web UI test suite — Vitest unit + Playwright e2e + screenshot regression.
+#
+# Triggered on any change that could affect the rendered UI or the parity
+# contract documented in tests/web/PARITY_MATRIX.md.
+#
+# See documentation/webui-overhaul-plan.md for context on why this suite
+# exists. Failure modes it defends against:
+#   1. Visual regression — unintended pixel diffs against baselines.
+#   2. State drift — web sees something the TUI doesn't, or vice versa.
+#   3. Parity-matrix gap — a documented MISSING action quietly gets added
+#      via the web without updating the matrix.
+
+name: Web tests
+
+on:
+  pull_request:
+    paths:
+      - 'internal/web/**'
+      - 'cmd/agent-deck/web_cmd.go'
+      - 'tests/web/**'
+      - 'documentation/webui-overhaul-plan.md'
+      - '.github/workflows/web-tests.yml'
+      - 'Makefile'
+      - 'go.mod'
+      - 'go.sum'
+  workflow_dispatch: {}
+  # Nightly backstop (post-tag CI queue): the PR trigger above stays
+  # path-filtered; this run covers changes that reach this code from
+  # outside those paths.
+  schedule: [{ cron: '40 3 * * *' }]
+
+# Every job here builds or launches the agent-deck binary. Since v1.16.7 a
+# TUI or daemon installs a newer release on its own and restarts in place;
+# a release landing mid-run must never hijack a test (issue #2251). The
+# binary also refuses under go test, CI=true and without a TTY, this is the
+# one switch that covers every spawn in this workflow.
+env:
+  AGENTDECK_SKIP_UPDATE_CHECK: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unit:
+    name: vitest (unit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: tests/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: tests/web/package-lock.json
+
+      - name: Install npm deps
+        run: npm ci --no-audit --no-fund
+
+      - name: Run Vitest
+        run: npm run test:unit
+
+  e2e:
+    name: playwright (e2e + screenshots)
+    # Pinned: ubuntu-latest moved to 26.04, which Playwright's chromium
+    # install (--with-deps) does not support yet. Move back once it does.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: tests/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: tests/web/package-lock.json
+
+      - name: Install npm deps
+        run: npm ci --no-audit --no-fund
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-ubuntu-${{ hashFiles('tests/web/package-lock.json') }}
+          restore-keys: playwright-ubuntu-
+
+      - name: Install Playwright (chromium only)
+        run: npx playwright install --with-deps chromium
+
+      - name: Build fixture binary
+        working-directory: .
+        env:
+          GOTOOLCHAIN: go1.26.12
+        run: go build -o tests/web/.tmp/web-fixture ./tests/web/fixtures/cmd/web-fixture/
+
+      - name: Run Playwright e2e
+        run: npm run test:e2e
+
+      # On failure, upload the screenshot diffs and HTML report so reviewers
+      # can see what changed without reproducing locally.
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: playwright-report
+          path: tests/web/playwright-report
+          retention-days: 14
+
+      - name: Upload screenshot diffs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: playwright-screenshots
+          path: tests/web/e2e-output
+          retention-days: 14
+
+  parity-go:
+    name: go parity (web vs mutator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Run TestParity_*
+        env:
+          GOTOOLCHAIN: go1.26.12
+        run: go test ./internal/web/ -run TestParity -race -count=1

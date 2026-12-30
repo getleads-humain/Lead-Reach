@@ -1,0 +1,11 @@
+/// Nonces that scripts give to what they make.
+namespace web
+
+test "a script with the policy's nonce as a property runs, one without doesn't" {
+    let p = input_page("<div id=d></div>")?
+    defer p.close()
+    let _ = p.set_content("<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-Ab1' 'unsafe-eval'\"></head><body></body>", "https://events.test/")
+    let _ = try p.wait(.Load, 1000)
+    let _ = p.evaluate("var log=[]; 1")?
+    assert goes(mut p, "var put=x=>log.push(String(x)),add=n=>{const s=document.createElement('script');if(n)s.nonce=n;s.text='put(\"'+n+'\")';document.head.append(s);return s};add('Ab1');add('');add('ab1');put(add('Ab1').nonce)", "Ab1|Ab1|Ab1")?
+}

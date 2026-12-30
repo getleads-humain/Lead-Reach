@@ -1,0 +1,361 @@
+// CSS Typed OM, from interfaces/css-typed-om.idl of web-platform-tests at commit
+// 38815ba225aac5315b7a87d3f9e300f48053e2e7, cut to what this browser has.
+
+[Exposed=(Window,Worker)]
+interface CSSStyleValue {
+  stringifier;
+  [Exposed=Window] static CSSStyleValue parse(USVString property, USVString cssText);
+  [Exposed=Window] static sequence<CSSStyleValue> parseAll(USVString property, USVString cssText);
+};
+
+[Exposed=(Window,Worker)]
+interface StylePropertyMapReadOnly {
+  iterable<USVString, sequence<CSSStyleValue>>;
+  any get(USVString property);
+  sequence<CSSStyleValue> getAll(USVString property);
+  boolean has(USVString property);
+  readonly attribute unsigned long size;
+};
+
+[Exposed=Window]
+interface StylePropertyMap : StylePropertyMapReadOnly {
+  undefined set(USVString property, any... values);
+  undefined append(USVString property, any... values);
+  undefined delete(USVString property);
+  undefined clear();
+};
+
+partial interface Element {
+  [SameObject] StylePropertyMapReadOnly computedStyleMap();
+};
+partial interface CSSStyleRule {
+  [SameObject] readonly attribute StylePropertyMap styleMap;
+};
+partial interface mixin ElementCSSInlineStyle {
+  [SameObject] readonly attribute StylePropertyMap attributeStyleMap;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSUnparsedValue : CSSStyleValue {
+  constructor(sequence<any> members);
+  iterable<any>;
+  readonly attribute unsigned long length;
+  getter any (unsigned long index);
+  setter undefined (unsigned long index, any val);
+};
+
+[Exposed=(Window,Worker)]
+interface CSSVariableReferenceValue {
+  constructor(USVString variable, optional CSSUnparsedValue? fallback = null);
+  attribute USVString variable;
+  readonly attribute CSSUnparsedValue? fallback;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSKeywordValue : CSSStyleValue {
+  constructor(USVString value);
+  attribute USVString value;
+};
+
+enum CSSNumericBaseType { "length", "angle", "time", "frequency", "resolution", "flex", "percent" };
+
+dictionary CSSNumericType {
+  long length;
+  long angle;
+  long time;
+  long frequency;
+  long resolution;
+  long flex;
+  long percent;
+  CSSNumericBaseType percentHint;
+};
+
+// Numbers and values together, (double or CSSNumericValue), are taken as `any` and checked by hand.
+[Exposed=(Window,Worker)]
+interface CSSNumericValue : CSSStyleValue {
+  CSSNumericValue add(any... values);
+  CSSNumericValue sub(any... values);
+  CSSNumericValue mul(any... values);
+  CSSNumericValue div(any... values);
+  CSSNumericValue min(any... values);
+  CSSNumericValue max(any... values);
+  boolean equals(any... value);
+  CSSUnitValue to(USVString unit);
+  CSSMathSum toSum(USVString... units);
+  CSSNumericType type();
+  [Exposed=Window] static CSSNumericValue parse(USVString cssText);
+};
+
+[Exposed=(Window,Worker)]
+interface CSSUnitValue : CSSNumericValue {
+  constructor(double value, USVString unit);
+  attribute double value;
+  readonly attribute USVString unit;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSMathValue : CSSNumericValue {
+  readonly attribute CSSMathOperator operator;
+};
+enum CSSMathOperator { "sum", "product", "negate", "invert", "min", "max", "clamp" };
+
+[Exposed=(Window,Worker)]
+interface CSSMathSum : CSSMathValue {
+  constructor(any... args);
+  [SameObject] readonly attribute CSSNumericArray values;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSMathProduct : CSSMathValue {
+  constructor(any... args);
+  [SameObject] readonly attribute CSSNumericArray values;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSMathMin : CSSMathValue {
+  constructor(any... args);
+  [SameObject] readonly attribute CSSNumericArray values;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSMathMax : CSSMathValue {
+  constructor(any... args);
+  [SameObject] readonly attribute CSSNumericArray values;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSMathNegate : CSSMathValue {
+  constructor(any arg);
+  readonly attribute CSSNumericValue value;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSMathInvert : CSSMathValue {
+  constructor(any arg);
+  readonly attribute CSSNumericValue value;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSMathClamp : CSSMathValue {
+  constructor(any lower, any value, any upper);
+  readonly attribute CSSNumericValue lower;
+  readonly attribute CSSNumericValue value;
+  readonly attribute CSSNumericValue upper;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSNumericArray {
+  iterable<CSSNumericValue>;
+  readonly attribute unsigned long length;
+  getter CSSNumericValue (unsigned long index);
+};
+
+partial namespace CSS {
+  CSSUnitValue number(double value);
+  CSSUnitValue percent(double value);
+  CSSUnitValue cap(double value);
+  CSSUnitValue ch(double value);
+  CSSUnitValue em(double value);
+  CSSUnitValue ex(double value);
+  CSSUnitValue ic(double value);
+  CSSUnitValue lh(double value);
+  CSSUnitValue rcap(double value);
+  CSSUnitValue rch(double value);
+  CSSUnitValue rem(double value);
+  CSSUnitValue rex(double value);
+  CSSUnitValue ric(double value);
+  CSSUnitValue rlh(double value);
+  CSSUnitValue vw(double value);
+  CSSUnitValue vh(double value);
+  CSSUnitValue vi(double value);
+  CSSUnitValue vb(double value);
+  CSSUnitValue vmin(double value);
+  CSSUnitValue vmax(double value);
+  CSSUnitValue svw(double value);
+  CSSUnitValue svh(double value);
+  CSSUnitValue svi(double value);
+  CSSUnitValue svb(double value);
+  CSSUnitValue svmin(double value);
+  CSSUnitValue svmax(double value);
+  CSSUnitValue lvw(double value);
+  CSSUnitValue lvh(double value);
+  CSSUnitValue lvi(double value);
+  CSSUnitValue lvb(double value);
+  CSSUnitValue lvmin(double value);
+  CSSUnitValue lvmax(double value);
+  CSSUnitValue dvw(double value);
+  CSSUnitValue dvh(double value);
+  CSSUnitValue dvi(double value);
+  CSSUnitValue dvb(double value);
+  CSSUnitValue dvmin(double value);
+  CSSUnitValue dvmax(double value);
+  CSSUnitValue cqw(double value);
+  CSSUnitValue cqh(double value);
+  CSSUnitValue cqi(double value);
+  CSSUnitValue cqb(double value);
+  CSSUnitValue cqmin(double value);
+  CSSUnitValue cqmax(double value);
+  CSSUnitValue cm(double value);
+  CSSUnitValue mm(double value);
+  CSSUnitValue Q(double value);
+  CSSUnitValue in(double value);
+  CSSUnitValue pt(double value);
+  CSSUnitValue pc(double value);
+  CSSUnitValue px(double value);
+  CSSUnitValue deg(double value);
+  CSSUnitValue grad(double value);
+  CSSUnitValue rad(double value);
+  CSSUnitValue turn(double value);
+  CSSUnitValue s(double value);
+  CSSUnitValue ms(double value);
+  CSSUnitValue Hz(double value);
+  CSSUnitValue kHz(double value);
+  CSSUnitValue dpi(double value);
+  CSSUnitValue dpcm(double value);
+  CSSUnitValue dppx(double value);
+  CSSUnitValue fr(double value);
+};
+
+[Exposed=(Window,Worker)]
+interface CSSTransformValue : CSSStyleValue {
+  constructor(sequence<any> transforms);
+  iterable<any>;
+  readonly attribute unsigned long length;
+  getter any (unsigned long index);
+  setter undefined (unsigned long index, any val);
+  readonly attribute boolean is2D;
+  DOMMatrix toMatrix();
+};
+
+[Exposed=(Window,Worker)]
+interface CSSTransformComponent {
+  stringifier;
+  attribute boolean is2D;
+  DOMMatrix toMatrix();
+};
+
+[Exposed=(Window,Worker)]
+interface CSSTranslate : CSSTransformComponent {
+  constructor(any x, any y, optional any z);
+  attribute any x;
+  attribute any y;
+  attribute any z;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSRotate : CSSTransformComponent {
+  constructor(any angle);
+  constructor(any x, any y, any z, any angle);
+  attribute any x;
+  attribute any y;
+  attribute any z;
+  attribute any angle;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSScale : CSSTransformComponent {
+  constructor(any x, any y, optional any z);
+  attribute any x;
+  attribute any y;
+  attribute any z;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSSkew : CSSTransformComponent {
+  constructor(any ax, any ay);
+  attribute any ax;
+  attribute any ay;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSSkewX : CSSTransformComponent {
+  constructor(any ax);
+  attribute any ax;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSSkewY : CSSTransformComponent {
+  constructor(any ay);
+  attribute any ay;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSPerspective : CSSTransformComponent {
+  constructor(any length);
+  attribute any length;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSMatrixComponent : CSSTransformComponent {
+  constructor(DOMMatrixReadOnly matrix, optional CSSMatrixComponentOptions options = {});
+  attribute DOMMatrix matrix;
+};
+dictionary CSSMatrixComponentOptions {
+  boolean is2D;
+};
+
+[Exposed=(Window,Worker)]
+interface CSSImageValue : CSSStyleValue {
+};
+
+// Colour channels accept CSS numeric and keyword objects as well as numbers.
+// The channel's dimension and bare-number conversion depend on the space.
+[Exposed=(Window,Worker)] interface CSSColorValue : CSSStyleValue {
+  [Exposed=Window] static CSSStyleValue parse(USVString cssText);
+};
+
+[Exposed=(Window,Worker)] interface CSSRGB : CSSColorValue {
+  constructor(any r, any g, any b, optional any alpha);
+  attribute any r;
+  attribute any g;
+  attribute any b;
+  attribute any alpha;
+};
+
+[Exposed=(Window,Worker)] interface CSSHSL : CSSColorValue {
+  constructor(any h, any s, any l, optional any alpha);
+  attribute any h;
+  attribute any s;
+  attribute any l;
+  attribute any alpha;
+};
+
+[Exposed=(Window,Worker)] interface CSSHWB : CSSColorValue {
+  constructor(any h, any w, any b, optional any alpha);
+  attribute any h;
+  attribute any w;
+  attribute any b;
+  attribute any alpha;
+};
+
+[Exposed=(Window,Worker)] interface CSSLab : CSSColorValue {
+  constructor(any l, any a, any b, optional any alpha);
+  attribute any l;
+  attribute any a;
+  attribute any b;
+  attribute any alpha;
+};
+
+[Exposed=(Window,Worker)] interface CSSLCH : CSSColorValue {
+  constructor(any l, any c, any h, optional any alpha);
+  attribute any l;
+  attribute any c;
+  attribute any h;
+  attribute any alpha;
+};
+
+[Exposed=(Window,Worker)] interface CSSOKLab : CSSColorValue {
+  constructor(any l, any a, any b, optional any alpha);
+  attribute any l;
+  attribute any a;
+  attribute any b;
+  attribute any alpha;
+};
+
+[Exposed=(Window,Worker)] interface CSSOKLCH : CSSColorValue {
+  constructor(any l, any c, any h, optional any alpha);
+  attribute any l;
+  attribute any c;
+  attribute any h;
+  attribute any alpha;
+};

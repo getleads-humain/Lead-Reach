@@ -1,0 +1,21 @@
+/// Small bridge to typed.blood's checked spans. No named property access:
+/// byteOffset and length can be shadowed, and the backing store can detach.
+namespace js
+
+@derive(Copy)
+pub struct PixelSpan { pub index: u32, pub off: u64, pub bytes: u64, pub half: bool }
+
+pub fn pixel_span(rt: Runtime, data: Value) -> Option<PixelSpan> {
+    if rt.class_of(data) != CLASS_TYPED_ARRAY { return .None }
+    let kind = rt.hidden(data, 3).ix()
+    if kind != 2 && kind != 9 { return .None }
+    let buffer = rt.hidden(data, 0)
+    if rt.hidden(buffer, 2) == TRUE || !rt.hidden(buffer, 1).is_undefined() { return .None }
+    let s = view_span(rt, data)?
+    .Some(PixelSpan { index: s.index, off: s.off, bytes: s.bytes, half: kind == 9 })
+}
+
+pub fn pixel_array(mut rt: Runtime, len: u64, half: bool) -> Value fails { Throw } {
+    let kind: u32 = if half { 9 } else { 2 }
+    typed_alloc(mut rt, rt.proto(P_INT8_ARRAY + kind), kind, len)?
+}

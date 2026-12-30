@@ -1,0 +1,936 @@
+/// The heap: every object, string header, symbol, scope and list of values is a cell in one array
+/// of 64-bit words, named by the index of its first word. Allocation bumps an index; collection is
+/// mark and sweep, and nothing ever moves, so an index stays good for as long as its cell lives.
+///
+/// A cell starts with a header word:
+///   bits 0..32   what its kind says (an object's shape, a string's length, a list's capacity)
+///   bits 32..40  kind: `KIND_*`, or for objects the class (`CLASS_*`, all >= CLASS_OBJECT)
+///   bits 40..48  flags, `HF_*`
+///   bits 48..64  size in words, for kinds that don't derive it from the low half
+/// Cells are an even number of words long and cell 0 is an empty list, so an index of 0 can stand
+/// for "no elements" without a test.
+///
+/// Text lives outside, in `latin` (Latin-1) and `wide` (UTF-16). Flat strings are ranges of those,
+/// so a substring costs one cell; a collection slides the live ranges together.
+namespace js
+
+pub const KIND_FREE: u8 = 0
+/// Values, `cap` of them in the low half. Elements, overflow slots, tables of maps.
+pub const KIND_LIST: u8 = 1
+/// Low half: length in code units. Word 1: offset | hash << 32, or for a rope left | right << 32.
+pub const KIND_STRING: u8 = 2
+/// Word 1: description (a string or undefined).
+pub const KIND_SYMBOL: u8 = 3
+/// Low half: number of 64-bit digits, least significant first. HF_NEG is the sign.
+pub const KIND_BIGINT: u8 = 4
+/// Low half: parent scope or 0. Then values.
+pub const KIND_SCOPE: u8 = 5
+/// Words 1 and 2: getter and setter, each a function or undefined.
+pub const KIND_ACCESSOR: u8 = 6
+/// Low half: number of words the collector must not look into.
+pub const KIND_RAW: u8 = 7
+
+pub const HF_MARK: u64 = 0x8000_0000_0000
+pub const HF_WIDE: u64 = 0x0100_0000_0000
+pub const HF_ROPE: u64 = 0x0200_0000_0000
+/// Interned: equal text means equal cell, and it isn't an array index.
+pub const HF_ATOM: u64 = 0x0400_0000_0000
+/// Symbols: a private name. BigInts: negative.
+pub const HF_PRIVATE: u64 = 0x0100_0000_0000
+pub const HF_NEG: u64 = 0x0100_0000_0000
+/// Scopes: slot 0 holds the object of a `with`, or of the variables a sloppy `eval` declared.
+pub const HF_OBJECT_SCOPE: u64 = 0x0100_0000_0000
+/// Scopes: slot 0 holds the number of a `ScopeInfo`, so names can be looked up at run time.
+pub const HF_NAMED_SCOPE: u64 = 0x0200_0000_0000
+/// Scopes: a function's, where `var` in a sloppy `eval` goes.
+pub const HF_VAR_SCOPE: u64 = 0x0400_0000_0000
+/// Objects: some inline cache relies on this one keeping its properties (see `Runtime.epoch`).
+pub const HF_WATCHED: u64 = 0x0100_0000_0000
+/// Functions: `length`, `name` and `prototype` haven't been made yet.
+pub const HF_LAZY: u64 = 0x0200_0000_0000
+/// Objects: this object is some shape's prototype.
+pub const HF_PROTO: u64 = 0x0400_0000_0000
+
+/// Objects: dense elements can't be written, or can't be deleted and reconfigured.
+pub const HF_FROZEN_ELEMS: u64 = 0x0800_0000_0000
+pub const HF_SEALED_ELEMS: u64 = 0x1000_0000_0000
+/// Objects: not extensible. The shape has `SF_NO_EXTEND` too.
+pub const HF_NO_EXTEND: u64 = 0x2000_0000_0000
+/// Arrays: `length` can't be written.
+pub const HF_FIXED_LENGTH: u64 = 0x4000_0000_0000
+
+const REGION: u32 = 32768
+const SMALL_LISTS: u32 = 33
+
+@inline(always)
+priv fn head(kind: u8, low: u32, words: u32) -> u64 {
+    low.to_u64() | (kind.to_u64() << 32) | (words.to_u64() << 48)
+}
+
+@inline(always)
+pub fn Runtime.word(rt: Runtime, at: u32) -> u64 { rt.heap[at] }
+
+@inline(always)
+pub fn Runtime.kind_of(rt: Runtime, cell: u32) -> u8 { (rt.heap[cell] >> 32).to_u8() }
+
+@inline(always)
+pub fn Runtime.val(rt: Runtime, at: u32) -> Value { Value { bits: rt.heap[at] } }
+
+@inline(always)
+pub fn Runtime.set_val(mut rt: Runtime, at: u32, v: Value) { rt.heap[at] = v.bits }
+
+@overflow(wrap)
+priv fn cell_words(h: u64) -> u32 {
+    match (h >> 32).to_u8() {
+        KIND_FREE => h.to_u32()
+        KIND_LIST => (h.to_u32() + 2) & 0xFFFF_FFFE
+        KIND_RAW => (h.to_u32() + 2) & 0xFFFF_FFFE
+        KIND_BIGINT => (h.to_u32() + 2) & 0xFFFF_FFFE
+        _ => (h >> 48).to_u32()
+    }
+}
+
+/// Room for `words` words, an even number of at least 2. The caller fills all of them before
+/// anything can collect.
+@inline
+@overflow(wrap)
+pub fn Runtime.alloc(mut rt: Runtime, words: u32) -> u32 {
+    // A callback may use only a few words of a large free run. Count
+    // the words it uses, including those taken from the current bump range.
+    if rt.entry.level != 0 { rt.handed += words.to_u64() }
+    let at = rt.bump
+    if rt.bump_end - at >= words {
+        rt.bump = at + words
+        return at
+    }
+    rt.alloc_slow(words)
+}
+
+@inline(never)
+pub fn Runtime.alloc_slow(mut rt: Runtime, words: u32) -> u32 {
+    let class = words / 2
+    if class < SMALL_LISTS {
+        let at = rt.free_lists[class]
+        if at != 0 {
+            rt.free_lists[class] = rt.heap[at + 1].to_u32()
+            hand_out(mut rt, at, at + words)
+            return at
+        }
+    }
+    // Search retired runs (newest first) when a run large enough can exist.
+    // On a miss, tighten `max_run` to the true maximum so future large
+    // allocations skip the scan in O(1) until another large run is retired.
+    let n = rt.runs.len()
+    if n > 0 && rt.max_run >= words {
+        let best: u32 = 0
+        for back in 0u64..n {
+            let i = n - 1 - back
+            let run = rt.runs[i]
+            let len = (run >> 32).to_u32()
+            if len >= words {
+                let at = run.to_u32()
+                let _ = try rt.runs.swap_remove(i)
+                hand_out(mut rt, at, at + len)
+                if words >= 1024 {
+                    rt.retire(at + words, at + len)
+                    return at
+                }
+                rt.retire(rt.bump, rt.bump_end)
+                rt.bump = at + words
+                rt.bump_end = at + len
+                return at
+            }
+            if len > best { best = len }
+        }
+        rt.max_run = best
+    }
+    let end = rt.heap.len().to_u32()
+    if rt.bump_end != end {
+        rt.retire(rt.bump, rt.bump_end)
+        rt.bump = end
+    }
+    let have = end - rt.bump
+    let need = words - have
+    let grow = if need > REGION { need } else if end < REGION { std.num.max(8192u32, need) } else { REGION }
+    let left = grow
+    while left > 0 {
+        let n = std.num.min(left, REGION).to_u64()
+        grow_words(mut rt, n)
+        left -= n.to_u32()
+    }
+    rt.bump_end = end + grow
+    hand_out(mut rt, end, end + grow)
+    rt.charge(grow.to_u64() * 8)
+    let at = rt.bump
+    rt.bump += words
+    at
+}
+
+/// Ensure `rt.bump_end - rt.bump >= words` (`words < 1024`) from `rt.runs` or heap growth (never `free_lists`).
+@inline(never)
+pub fn Runtime.ensure_bump(mut rt: Runtime, words: u32) {
+    if rt.bump_end - rt.bump >= words { return }
+    let n = rt.runs.len()
+    for back in 0u64..std.num.min(n, 8) {
+        let i = n - 1 - back
+        let run = rt.runs[i]
+        let len = (run >> 32).to_u32()
+        if len >= words {
+            let at = run.to_u32()
+            let _ = try rt.runs.swap_remove(i)
+            hand_out(mut rt, at, at + len)
+            rt.retire(rt.bump, rt.bump_end)
+            rt.bump = at
+            rt.bump_end = at + len
+            return
+        }
+    }
+    let end = rt.heap.len().to_u32()
+    if rt.bump_end != end {
+        rt.retire(rt.bump, rt.bump_end)
+        rt.bump = end
+    }
+    let have = end - rt.bump
+    let need = words - have
+    let grow = if need > REGION { need } else if end < REGION { std.num.max(8192u32, need) } else { REGION }
+    let left = grow
+    while left > 0 {
+        let m = std.num.min(left, REGION).to_u64()
+        grow_words(mut rt, m)
+        left -= m.to_u32()
+    }
+    rt.bump_end = end + grow
+    hand_out(mut rt, end, end + grow)
+    rt.charge(grow.to_u64() * 8)
+}
+
+/// Remember that what lies in `from..to` was allocated under the present `entry`.
+@inline
+priv fn hand_out(mut rt: Runtime, from: u32, to: u32) {
+    if rt.entry.level != 0 {
+        rt.young.push((from.to_u64() << 32) | to.to_u64())
+    }
+}
+
+/// Keep non-swept storage in the budget after collection. Charging only allocation
+/// debt lets repeated eval grow the unit, code and shape tables without a limit.
+priv fn charge_metadata(mut rt: Runtime, bytes: u64) {
+    rt.metadata_bytes += bytes
+    rt.charge(bytes)
+}
+
+/// The same for a script that is linked. All of it is in use, so it's no reason to look for garbage, only to
+/// let syntax go when there is a lot (`shed_syntax`).
+priv fn charge_syntax(mut rt: Runtime, bytes: u64) {
+    rt.metadata_bytes += bytes
+    rt.live_bytes += bytes
+    if rt.metadata_bytes >= rt.shed_at { rt.full_due = true; rt.fuel = 0 }
+    rt.charge(0)
+}
+
+/// `bytes` of a script's syntax are gone.
+priv fn release_syntax(mut rt: Runtime, bytes: u64) {
+    rt.metadata_bytes -= std.num.min(rt.metadata_bytes, bytes)
+    rt.live_bytes -= std.num.min(rt.live_bytes, bytes)
+}
+
+/// Count `bytes` towards the next collection.
+@inline
+pub fn Runtime.charge(mut rt: Runtime, bytes: u64) {
+    rt.debt += bytes
+    // Match poll's bounded read reserve. During a snapshot of an already
+    // over-budget page the ordinary limit would collect on every charge.
+    let limit = if rt.asked { rt.read_heap } else { rt.heap_limit }
+    // Ask once. While a native keeps the collection waiting, asking again would only empty the fuel, and
+    // send each call and loop through `poll`.
+    if rt.debt > rt.gc_at && !rt.gc_due || rt.live_bytes + rt.debt > limit { rt.want_gc() }
+}
+
+/// Give words `from..to` back.
+pub fn Runtime.retire(mut rt: Runtime, from: u32, to: u32) {
+    if to <= from { return }
+    let len = to - from
+    rt.heap[from] = len.to_u64()
+    if len / 2 < SMALL_LISTS {
+        rt.heap[from + 1] = rt.free_lists[len / 2].to_u64()
+        rt.free_lists[len / 2] = from
+    } else {
+        rt.heap[from + 1] = 0
+        if len > rt.max_run { rt.max_run = len }
+        rt.runs.push(from.to_u64() | (len.to_u64() << 32))
+    }
+}
+
+/// A list with room for at least `cap` values, all `EMPTY`. The real capacity is `list_cap`.
+@overflow(wrap)
+pub fn Runtime.new_list(mut rt: Runtime, cap: u32) -> u32 {
+    let n = cap | 1
+    let at = rt.alloc(n + 1)
+    rt.heap[at] = n.to_u64() | (KIND_LIST.to_u64() << 32)
+    for i in at + 1..at + 1 + n { rt.heap[i] = EMPTY.bits }
+    at
+}
+
+@inline(always)
+pub fn Runtime.list_cap(rt: Runtime, list: u32) -> u32 { rt.heap[list].to_u32() }
+
+/// Value `i` of a list, which must be below its capacity.
+@inline(always)
+pub fn Runtime.list_get(rt: Runtime, list: u32, i: u32) -> Value { Value { bits: rt.heap[list + 1 + i] } }
+
+@inline(always)
+pub fn Runtime.list_set(mut rt: Runtime, list: u32, i: u32, v: Value) { rt.heap[list + 1 + i] = v.bits }
+
+/// A copy of `list` with room for `cap`; the old one is freed at once, so nothing else may hold it.
+@overflow(wrap)
+pub fn Runtime.grow_list(mut rt: Runtime, list: u32, cap: u32) -> u32 {
+    let old = rt.list_cap(list)
+    let at = rt.new_list(cap)
+    let n = std.num.min(old, rt.list_cap(at))
+    if n > 0 { rt.heap.copy_within((at + 1).to_u64(), (list + 1).to_u64(), n.to_u64()) }
+    if list != 0 { rt.retire(list, list + old + 1) }
+    at
+}
+
+pub fn Runtime.new_accessor(mut rt: Runtime, get: Value, set: Value) -> u32 {
+    let at = rt.alloc(4)
+    rt.heap[at] = head(KIND_ACCESSOR, 0, 4)
+    rt.heap[at + 1] = get.bits
+    rt.heap[at + 2] = set.bits
+    rt.heap[at + 3] = 0
+    at
+}
+
+/// A scope with `n` values, all `EMPTY`, starting at word 1.
+@inline
+@overflow(wrap)
+pub fn Runtime.new_scope(mut rt: Runtime, parent: u32, n: u32) -> u32 {
+    let words = (n + 2) & 0xFFFE
+    let at = rt.alloc(words)
+    rt.heap[at] = head(KIND_SCOPE, parent, words)
+    for i in at + 1..at + words { rt.heap[i] = EMPTY.bits }
+    at
+}
+
+/// A BigInt of sign and magnitude; `digits` least significant first, without leading zeros.
+pub fn Runtime.new_bigint(mut rt: Runtime, negative: bool, digits: [u64]) -> Value {
+    let n = digits.len().to_u32()
+    let at = rt.alloc((n + 2) & 0xFFFF_FFFE)
+    rt.heap[at] = n.to_u64() | (KIND_BIGINT.to_u64() << 32) | (if negative && n > 0 { HF_NEG } else { 0 })
+    rt.heap[at + (n | 1)] = 0
+    for i in 0u32..n { rt.heap[at + 1 + i] = digits[i] }
+    Value.bigint(at)
+}
+
+/// The magnitude of a BigInt, least significant digit first.
+pub fn Runtime.bigint_digits(rt: Runtime, v: Value) -> [u64] {
+    let at = v.ix().to_u64()
+    rt.heap[at + 1..at + 1 + rt.heap[at].to_u32().to_u64()]
+}
+
+pub fn Runtime.bigint_negative(rt: Runtime, v: Value) -> bool { rt.heap[v.ix()] & HF_NEG != 0 }
+
+// -- Collection -----------------------------------------------------------------------------------
+
+/// A value that must outlive the current task: a callback held by the page, a wrapper, a promise a
+/// request will settle. Release it with `unroot`.
+@derive(Copy, Eq)
+pub struct Root {
+    pub ix: u32
+    /// `Runtime.serial` of the heap it's in. Events and answers for clients can come up after a navigation has
+    /// put another heap in its place. 0 when whoever made the root from a number knows the heap.
+    pub heap: u32 = 0
+}
+
+pub fn Runtime.root(mut rt: Runtime, v: Value) -> Root {
+    if rt.free_roots.len() > 0 {
+        let ix = rt.free_roots[rt.free_roots.len() - 1]
+        rt.free_roots.truncate(rt.free_roots.len() - 1)
+        rt.roots[ix] = v
+        return Root { ix, heap: rt.serial }
+    }
+    rt.roots.push(v)
+    Root { ix: rt.roots.len().to_u32() - 1, heap: rt.serial }
+}
+
+/// False when the heap that `r` was made in is gone.
+pub fn Runtime.owns(rt: Runtime, r: Root) -> bool { r.ix < rt.roots.len() && (r.heap == 0 || r.heap == rt.serial) }
+
+/// The value, or undefined when its heap is gone.
+pub fn Runtime.rooted(rt: Runtime, r: Root) -> Value { if rt.owns(r) { rt.roots[r.ix] } else { UNDEFINED } }
+
+pub fn Runtime.set_root(mut rt: Runtime, r: Root, v: Value) { if rt.owns(r) { rt.roots[r.ix] = v } }
+
+pub fn Runtime.unroot(mut rt: Runtime, r: Root) {
+    if !rt.owns(r) { return }
+    rt.roots[r.ix] = UNDEFINED
+    rt.free_roots.push(r.ix)
+}
+
+@inline(always)
+pub fn Runtime.mark(mut rt: Runtime, v: Value) {
+    if v.bits >= OBJECT_BITS { rt.mark_cell(v.ix()) }
+}
+
+@inline
+pub fn Runtime.mark_cell(mut rt: Runtime, cell: u32) {
+    let h = rt.heap[cell]
+    if h & HF_MARK == 0 {
+        rt.heap[cell] = h | HF_MARK
+        rt.marks.push(cell)
+    }
+}
+
+priv fn mark_words(mut rt: Runtime, from: u32, to: u32) {
+    for i in from..to {
+        let v = Value { bits: rt.heap[i] }
+        if v.bits >= OBJECT_BITS { rt.mark_cell(v.ix()) }
+    }
+}
+
+priv fn mark_shape(mut rt: Runtime, shape: u32) {
+    if rt.shapes[shape].marked { return }
+    rt.shapes[shape].marked = true
+    let s = rt.shapes[shape]
+    if s.proto != 0 { rt.mark_cell(s.proto) }
+    if !rt.tables[s.table].marked {
+        rt.tables[s.table].marked = true
+        for i in 0..rt.tables[s.table].props.len() {
+            let k = rt.tables[s.table].props[i].key
+            if k >= OBJECT_BITS { rt.mark_cell(k.to_u32()) }
+        }
+    }
+}
+
+priv fn drain_marks(mut rt: Runtime) {
+    while rt.marks.len() > 0 {
+        let n = rt.marks.len() - 1
+        let at = rt.marks[n]
+        rt.marks.truncate(n)
+        let h = rt.heap[at]
+        if !rt.private_slots.is_empty() && (h >> 32).to_u8() >= CLASS_OBJECT {
+            if rt.private_slots.lookup(at) is .Some(record) { rt.mark(record) }
+        }
+        match (h >> 32).to_u8() {
+            KIND_LIST => mark_words(mut rt, at + 1, at + 1 + h.to_u32())
+            KIND_STRING => {
+                if h & HF_ROPE != 0 {
+                    let w = rt.heap[at + 1]
+                    rt.mark_cell(w.to_u32())
+                    rt.mark_cell((w >> 32).to_u32())
+                }
+            }
+            KIND_SYMBOL => mark_words(mut rt, at + 1, at + 2)
+            KIND_SCOPE => {
+                if h.to_u32() != 0 { rt.mark_cell(h.to_u32()) }
+                mark_words(mut rt, at + 1, at + (h >> 48).to_u32())
+            }
+            KIND_ACCESSOR => mark_words(mut rt, at + 1, at + 3)
+            KIND_BIGINT => {}
+            KIND_RAW => {}
+            KIND_FREE => {}
+            CLASS_WEAK_REF => {
+                // The target in slot 0 isn't marked; `clear_weak` looks at it later.
+                mark_shape(mut rt, h.to_u32())
+                let w = rt.heap[at + 1]
+                rt.mark_cell(w.to_u32())
+                rt.mark_cell((w >> 32).to_u32())
+                mark_words(mut rt, at + 3, at + (h >> 48).to_u32())
+                rt.weak.push(at)
+            }
+            CLASS_WEAK_MAP => {
+                // Slot 0 is the table, a list of key, value pairs. See `mark_ephemerons`.
+                mark_shape(mut rt, h.to_u32())
+                let w = rt.heap[at + 1]
+                rt.mark_cell(w.to_u32())
+                rt.mark_cell((w >> 32).to_u32())
+                mark_words(mut rt, at + 3, at + (h >> 48).to_u32())
+                rt.weak.push(at)
+            }
+            _ => {
+                let kind = (h >> 32).to_u8()
+                if kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL || kind == CLASS_GLOBAL { web.trace_binding(mut rt, at) }
+                mark_shape(mut rt, h.to_u32())
+                let w = rt.heap[at + 1]
+                rt.mark_cell(w.to_u32())
+                rt.mark_cell((w >> 32).to_u32())
+                mark_words(mut rt, at + 2, at + (h >> 48).to_u32())
+            }
+        }
+    }
+}
+
+/// During a collection: whether cell `o` was reached.
+@inline(always)
+pub fn Runtime.reached(rt: Runtime, o: u32) -> bool { rt.heap[o] & HF_MARK != 0 }
+
+priv fn is_marked(rt: Runtime, v: Value) -> bool { v.bits < OBJECT_BITS || rt.heap[v.ix()] & HF_MARK != 0 }
+
+/// Mark the values of weak maps whose keys turned out to be alive, until nothing changes.
+/// `WeakRef` targets kept until the end of the task: there is none.
+pub fn Runtime.kept_clear(mut rt: Runtime) { if rt.frames.is_empty() { rt.kept.clear() } }
+
+priv fn mark_ephemerons(mut rt: Runtime) {
+    let again = true
+    while again {
+        again = false
+        let k: u64 = 0
+        while k < rt.weak.len() {
+            let o = rt.weak[k]
+            k += 1
+            if rt.kind_of(o) != CLASS_WEAK_MAP { continue }
+            let t = rt.val(o + 2)
+            if !t.is_cell() { continue }
+            let table = t.ix()
+            rt.heap[table] |= HF_MARK
+            let cap = rt.list_cap(table)
+            let i: u32 = 0
+            while i + 1 < cap {
+                let key = rt.list_get(table, i)
+                if !key.is_empty() && key.bits >= OBJECT_BITS && is_marked(rt, key) {
+                    let v = rt.list_get(table, i + 1)
+                    if !is_marked(rt, v) {
+                        rt.mark(v)
+                        again = true
+                    }
+                }
+                i += 2
+            }
+        }
+        drain_marks(mut rt)
+        // Nodes keep each other's wrappers alive in ways only the page knows.
+        if web.mark_trees(mut rt) {
+            drain_marks(mut rt)
+            again = true
+        }
+    }
+    web.drop_wrappers(mut rt)
+    for k in 0..rt.weak.len() {
+        let o = rt.weak[k]
+        let t = rt.val(o + 2)
+        if rt.kind_of(o) == CLASS_WEAK_REF {
+            if !is_marked(rt, t) { clear_weak_ref(mut rt, o) }
+            continue
+        }
+        if !t.is_cell() { continue }
+        let table = t.ix()
+        let i: u32 = 0
+        while i + 1 < rt.list_cap(table) {
+            let key = rt.list_get(table, i)
+            if key.bits >= OBJECT_BITS && !is_marked(rt, key) {
+                // A deleted entry: keeps probe sequences whole.
+                rt.list_set(table, i, NULL)
+                rt.list_set(table, i + 1, EMPTY)
+            }
+            i += 2
+        }
+    }
+}
+
+/// Ask for a collection at the next call or back edge. Those only look at the fuel.
+@inline
+pub fn Runtime.want_gc(mut rt: Runtime) {
+    rt.gc_due = true
+    rt.fuel = 0
+}
+
+/// Steps until the next look at the clock and the collector. A collection that has to wait asks again
+/// with the next memory it needs (`charge`), or then.
+@inline(always)
+pub fn Runtime.refuel(mut rt: Runtime) { rt.fuel = if rt.gc_stress { 0 } else { 256 } }
+
+/// Collect now if enough was allocated and no native on the stack holds bare values.
+@inline
+pub fn Runtime.safepoint(mut rt: Runtime) {
+    // A long job may be followed by one that runs under a native and
+    // can't reclaim anything from this job. Don't wait for exhaustion
+    // if we've already used most of the heap and can collect in full.
+    if rt.no_gc == 0 && (rt.full_due || (rt.debt >= 4 * LEFTOVER && heap_pressure(rt))) {
+        rt.collect()
+    } else if rt.gc_due || rt.gc_stress {
+        if rt.no_gc == 0 { rt.collect() }
+        else if rt.no_gc == rt.entry.level { rt.collect_young() }
+    }
+}
+
+/// `safepoint` for a host between scripts. What ran out of memory gets another chance.
+pub fn Runtime.tidy(mut rt: Runtime) {
+    if !rt.gc_due && !rt.full_due && !rt.gc_stress || rt.no_gc != 0 || !rt.frames.is_empty() { return }
+    rt.collect()
+    if rt.live_bytes <= rt.heap_limit { rt.out_of_memory = false }
+}
+
+/// Run what `f` calls with collections allowed, though the host holds the heap: for scripts it starts
+/// itself, while it keeps no bare values. Returns what `restrict` needs afterwards.
+pub fn Runtime.relax(mut rt: Runtime) -> u32 {
+    let held = rt.no_gc
+    if held == 1 && rt.frames.is_empty() { rt.no_gc = 0 }
+    held
+}
+pub fn Runtime.restrict(mut rt: Runtime, held: u32) { rt.no_gc = held }
+
+/// Collect now. Everything reachable from the stack below `top`, the roots, code and jobs survives;
+/// values held only in Blood variables do not.
+@inline(never)
+pub fn Runtime.collect(mut rt: Runtime) {
+    rt.entry = Entry {}
+    rt.young.clear()
+    rt.handed = 0
+    collection(mut rt, false)
+}
+
+/// The state of the heap when a native called into a script. The native and everything below it on
+/// the stack are suspended until that returns, so what they hold in variables was there by then.
+@derive(Copy)
+struct Entry {
+    /// `no_gc` at that time; 0 when no native is waiting.
+    level: u32 = 0
+    /// Length of `young`, and the unused rest of the region that cells were being cut from.
+    young: u64 = 0
+    from: u32 = 0
+    to: u32 = 0
+    /// Lengths of the text stores: a native may hold offsets into what is below.
+    latin: u64 = 0
+    wide: u64 = 0
+    /// `handed`.
+    handed: u64 = 0
+    /// `std.perf.heap_bytes`, which only goes up: a clock for the state of web objects.
+    clock: u64 = 0
+}
+
+/// Begin running a script. Give the result to `leave`.
+@inline
+priv fn enter(mut rt: Runtime) -> Entry {
+    let before = rt.entry
+    if rt.no_gc != before.level {
+        rt.entry = if rt.no_gc == 0 { Entry {} } else {
+            Entry {
+                level: rt.no_gc, young: rt.young.len(), from: rt.bump, to: rt.bump_end, handed: rt.handed
+                latin: rt.latin.len(), wide: rt.wide.len(), clock: std.perf.heap_bytes()
+            }
+        }
+    }
+    before
+}
+
+/// The script gives `result` back to the native that waits, or throws it. From then on the native may
+/// hold anything, so this is the last chance for what the script left behind. Only worth it after much
+/// work: it takes time in proportion to the whole heap.
+@inline
+priv fn last_chance(mut rt: Runtime, result: Value) {
+    if rt.entry.level == 0 || rt.no_gc != rt.entry.level { return }
+    // A collection further in has been through part of it already. With natives inside natives each would
+    // else begin again on the way out.
+    let seen = rt.sifted_to.saturating_sub(std.num.max(rt.sifted_from, rt.entry.handed))
+    let words = rt.handed - rt.entry.handed - seen
+    if !worth_collecting(rt, words) { return }
+    let top = rt.top
+    let _ = rt.push(result)
+    rt.collect_young()
+    rt.top = top
+}
+const LEFTOVER: u64 = 8_388_608
+
+@inline
+priv fn worth_collecting(rt: Runtime, words: u64) -> bool {
+    words * 8 >= LEFTOVER && words * 32 >= rt.live_bytes
+}
+
+@inline
+priv fn leave(mut rt: Runtime, before: Entry) {
+    rt.entry = before
+    if before.level == 0 {
+        rt.young.clear()
+        // No entry refers to the old counts now. A young collection can
+        // reclaim only its own range, leaving earlier callbacks to a full one.
+        if rt.sifted_to != 0 {
+            rt.handed -= rt.sifted_to - rt.sifted_from
+            rt.sifted_from = 0
+            rt.sifted_to = 0
+        }
+        if worth_collecting(rt, rt.handed) { rt.full_due = true }
+    }
+}
+
+/// Collect while natives further down the stack hold values nobody can see. They were allocated before
+/// `entry`, so whatever is older stays, with all it refers to, reachable or not. Garbage of the script
+/// that runs now goes; the rest waits for `collect`.
+@inline(never)
+pub fn Runtime.collect_young(mut rt: Runtime) { collection(mut rt, true) }
+
+/// `young` from `entry` on as ascending ranges that don't touch, and mark every cell outside them.
+priv fn mark_older(mut rt: Runtime) {
+    let e = rt.entry
+    if e.to > e.from { rt.young.push((e.from.to_u64() << 32) | e.to.to_u64()) }
+    let list = rt.young.slice(e.young, rt.young.len())
+    std.slice.sort_u64(mut list)
+    rt.young.truncate(e.young)
+    for r in list {
+        let n = rt.young.len()
+        if n > e.young && (r >> 32) <= (rt.young[n - 1] & 0xFFFF_FFFF) {
+            let last = rt.young[n - 1]
+            rt.young[n - 1] = (last & 0xFFFF_FFFF_0000_0000) | std.num.max(last & 0xFFFF_FFFF, r & 0xFFFF_FFFF)
+        } else { rt.young.push(r) }
+    }
+    let k = e.young
+    let at: u32 = 2
+    let end = rt.heap.len().to_u32()
+    while at < end {
+        let h = rt.heap[at]
+        if h & HF_MARK == 0 {
+            let kind = (h >> 32).to_u8()
+            if kind != KIND_FREE {
+                while k < rt.young.len() && (rt.young[k] & 0xFFFF_FFFF).to_u32() <= at { k += 1 }
+                let old = k >= rt.young.len() || (rt.young[k] >> 32).to_u32() > at
+                // The native may know a web object by the number of its state, which goes with its last wrapper.
+                if old || (kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL) && !web.made_since(rt, at, e.clock) {
+                    rt.mark_cell(at)
+                }
+            }
+        }
+        at += cell_words(h)
+    }
+    drain_marks(mut rt)
+}
+
+priv fn heap_pressure(rt: Runtime) -> bool {
+    let cap = std.num.min(rt.heap_limit, page_limit(rt))
+    rt.live_bytes + rt.debt >= cap - cap / 4
+}
+
+/// Syntax beyond this goes with a full collection. Whatever runs later is parsed again on its own.
+priv const SYNTAX_KEPT: u64 = 16_777_216
+
+priv fn shed_syntax(mut rt: Runtime) {
+    if rt.metadata_bytes < SYNTAX_KEPT && !rt.gc_stress { return }
+    for i in 0..rt.units.len() {
+        // The top level is never parsed again, and what frames share isn't here.
+        if rt.funcs[rt.units[i].first].start == NIL || rt.units[i].syntax_loan || rt.units[i].frame_program != NIL { continue }
+        if rt.host.html_api.bridge.publishing_heap == rt.serial && rt.host.html_api.bridge.publishing_unit == i.to_u32() { continue }
+        let freed = js.parse.shed(mut rt.units[i].tree)
+        if freed == 0 { continue }
+        rt.units[i].reusable = false
+        release_syntax(mut rt, freed)
+    }
+    rt.shed_at = rt.metadata_bytes + SYNTAX_KEPT
+}
+
+priv fn collection(mut rt: Runtime, partial: bool) {
+    let t0 = std.perf.now_ns()
+    if !partial { shed_syntax(mut rt) }
+    rt.retire(rt.bump, rt.bump_end)
+    rt.bump = 0
+    rt.bump_end = 0
+    rt.marks.clear()
+    rt.weak.clear()
+    for i in 0..rt.shapes.len() { rt.shapes[i].marked = false }
+    for i in 0..rt.tables.len() { rt.tables[i].marked = false }
+    mark_roots(mut rt)
+    drain_marks(mut rt)
+    if partial { mark_older(mut rt) }
+    mark_ephemerons(mut rt)
+    // Forget atoms nobody uses. Symbols of `Symbol.for` are in `roots`.
+    for i in 0..rt.atoms.len() {
+        let c = rt.atoms[i]
+        if c != 0 && rt.heap[c] & HF_MARK == 0 { rt.atoms[i] = DEAD_ATOM }
+    }
+    sweep(mut rt, partial)
+    rt.gc_count += 1
+    // I_JSON_* shape caches refer to append-only rt.shapes (permanently marked in mark_roots) and are epoch-guarded.
+    rt.debt = 0
+    rt.gc_due = false
+    rt.sifted_from = if partial { rt.entry.handed } else { 0 }
+    rt.sifted_to = rt.handed
+    if !partial { rt.gc_at = std.num.max(rt.gc_min, rt.live_bytes) }
+    let size = std.perf.rss_bytes() ?? 0
+    rt.gc_size = enough(size)
+    rt.gc_ns += std.perf.now_ns() - t0
+    // A partial collection counts the older generation as live, even
+    // when it is no longer reachable after the native returns. A full
+    // collection can clear that provisional failure. Never resume the
+    // interrupted task: only set_deadline can clear terminated.
+    if !partial && rt.full_due && rt.live_bytes <= rt.heap_limit { rt.out_of_memory = false }
+    rt.full_due = partial && (rt.full_due || heap_pressure(rt) || rt.live_bytes > rt.gc_at.saturating_mul(2))
+    if rt.live_bytes > rt.heap_limit { rt.out_of_memory = true }
+}
+
+priv fn mark_roots(mut rt: Runtime) {
+    js.wasm.trace(mut rt)
+    for i in 0..rt.kept.len() { rt.mark(Value { bits: rt.kept.items_view()[i] }) }
+    for i in 0..rt.intrinsics.len() { rt.mark(rt.intrinsics[i]) }
+    for i in 0..rt.realms.len() { rt.mark(rt.realms[i].lexical) }
+    for i in 0..rt.symbol_registry.len() { rt.mark(rt.symbol_registry[i]) }
+    for i in 0..rt.unhandled.len() { rt.mark(rt.unhandled[i]) }
+    let top = rt.top.to_u64()
+    for i in 0..std.num.min(top, rt.stack.len()) { rt.mark(rt.stack[i]) }
+    // What is above is left over; wipe it, or it could name a cell that is freed now and marked later.
+    for i in top..rt.stack.len() { rt.stack[i] = UNDEFINED }
+    for i in 0..rt.roots.len() { rt.mark(rt.roots[i]) }
+    for i in 0..rt.consts.len() { rt.mark(rt.consts[i]) }
+    // Linker strings are already owned by the unit. Do not retain a
+    // second vector of identical roots in the LOAD constant arena.
+    for i in 0..rt.units.len() {
+        for j in 0..rt.units[i].names.len() { rt.mark(rt.units[i].names[j]) }
+    }
+    for i in 0..rt.jobs.len() {
+        let j = rt.jobs[i]
+        rt.mark(j.a)
+        rt.mark(j.b)
+        rt.mark(j.c)
+        rt.mark(j.d)
+    }
+    for i in 0..rt.handlers.len() { rt.mark(rt.handlers[i].env) }
+    for i in 0..rt.frames.len() { rt.mark(rt.frames[i].new_target) }
+    rt.mark(rt.ret)
+    rt.mark(rt.exc)
+    rt.mark(rt.new_target)
+    // Shapes in inline caches and in the table of root shapes stay: caches are not told of deaths.
+    for i in 1..rt.shapes.len() { mark_shape(mut rt, i.to_u32()) }
+}
+
+priv fn sweep(mut rt: Runtime, partial: bool) {
+    for i in 0..rt.free_lists.len() { rt.free_lists[i] = 0 }
+    rt.runs.clear()
+    rt.max_run = 0
+    rt.live_chars.clear()
+    rt.live_wide.clear()
+    let at: u32 = 2
+    let end = rt.heap.len().to_u32()
+    let run: u32 = 0
+    let live: u64 = 0
+    while at < end {
+        let h = rt.heap[at]
+        let n = cell_words(h)
+        if h & HF_MARK != 0 {
+            rt.heap[at] = h & ~HF_MARK
+            if (h >> 32).to_u8() == KIND_STRING && h & HF_ROPE == 0 {
+                // Strings completely within [0, entry.latin/wide) cannot move during partial GC
+                // and cannot extend compact_text's initial pinned range.
+                let off = rt.heap[at + 1].to_u32().to_u64()
+                let wide = h & HF_WIDE != 0
+                let lim = if wide { rt.entry.wide } else { rt.entry.latin }
+                if off + h.to_u32().to_u64() > lim {
+                    let e = (off << 32) | at.to_u64()
+                    if wide { rt.live_wide.push(e) } else { rt.live_chars.push(e) }
+                }
+            }
+            if run != 0 {
+                rt.retire(run, at)
+                run = 0
+            }
+            live += n.to_u64()
+        } else {
+            let kind = (h >> 32).to_u8()
+            if kind == KIND_STRING && !rt.response_cells.is_empty() { let _ = rt.response_cells.remove(at) }
+            if kind >= CLASS_OBJECT && !rt.private_slots.is_empty() { let _ = rt.private_slots.remove(at) }
+            if kind == CLASS_HOST || kind == CLASS_HOST_EXOTIC || kind == CLASS_HOST_ALL { web.free_binding(mut rt, at) }
+            if kind == CLASS_ARRAY_BUFFER { finalize_buffer(mut rt, at) }
+            if run == 0 { run = at }
+        }
+        at += n
+    }
+    if run != 0 {
+        if !partial && run >= 2 { rt.heap.truncate(run.to_u64()) }
+        else { rt.retire(run, end) }
+    }
+    rt.heap[0] = KIND_LIST.to_u64() << 32
+    let before = rt.latin.len() + rt.wide.len() * 2
+    if before > 1_048_576 || before > rt.heap_limit / 4 { compact_text(mut rt) }
+    rt.live_bytes = live * 8 + rt.latin.len() + rt.wide.len() * 2 + rt.buffer_bytes + rt.metadata_bytes
+}
+
+/// Every object there is after a full collection, by address, for tools that look at the whole heap.
+pub fn Runtime.all_objects(mut rt: Runtime) -> Vec<u32> {
+    rt.collect()
+    let out: Vec<u32> = []
+    let at: u32 = 2
+    let end = rt.heap.len().to_u32()
+    while at < end {
+        let h = rt.heap[at]
+        let n = cell_words(h)
+        if n == 0 { break }
+        // What was swept lies in free runs, whose headers say how long they are.
+        if (h >> 32).to_u8() >= CLASS_OBJECT { out.push(at) }
+        at += n
+    }
+    out
+}
+/// How many bytes the cell of an object takes, without what it points to.
+pub fn Runtime.cell_bytes(rt: Runtime, o: u32) -> u64 { cell_words(rt.heap[o]).to_u64() * 8 }
+
+priv fn finalize_buffer(mut rt: Runtime, o: u32) {
+    let v = rt.val(o + 2)
+    if v.is_int() && v.as_int() >= 0 {
+        let i = v.as_int().to_u64()
+        if i < rt.buffers.len() {
+            rt.buffer_bytes -= std.num.min(rt.buffer_bytes, rt.buffers[i].len())
+            rt.buffers[i] = []
+            rt.free_buffers.push(i.to_u32())
+        }
+    }
+}
+
+/// Slide live text to the front. Ranges that overlap (substrings) stay overlapping. What was there at
+/// `entry` counts as one live range from the start, so it stays where it is.
+priv fn compact_text(mut rt: Runtime) {
+    std.slice.sort_u64(mut rt.live_chars)
+    let to: u64 = 0
+    let from: u64 = 0
+    let end = rt.entry.latin
+    for i in 0..rt.live_chars.len() {
+        let cell = rt.live_chars[i].to_u32()
+        let off = rt.live_chars[i] >> 32
+        let len = rt.heap[cell].to_u32().to_u64()
+        if off >= end {
+            if end > from {
+                if to != from { rt.latin.copy_within(to, from, end - from) }
+                to += end - from
+            }
+            from = off
+            end = off
+        }
+        if off + len > end { end = off + len }
+        rt.heap[cell + 1] = (rt.heap[cell + 1] & 0xFFFF_FFFF_0000_0000) | (to + (off - from))
+    }
+    if end > from {
+        if to != from { rt.latin.copy_within(to, from, end - from) }
+        to += end - from
+    }
+    rt.latin.truncate(to)
+    std.slice.sort_u64(mut rt.live_wide)
+    to = 0
+    from = 0
+    end = rt.entry.wide
+    for i in 0..rt.live_wide.len() {
+        let cell = rt.live_wide[i].to_u32()
+        let off = rt.live_wide[i] >> 32
+        let len = rt.heap[cell].to_u32().to_u64()
+        if off >= end {
+            if end > from {
+                if to != from { rt.wide.copy_within(to, from, end - from) }
+                to += end - from
+            }
+            from = off
+            end = off
+        }
+        if off + len > end { end = off + len }
+        rt.heap[cell + 1] = (rt.heap[cell + 1] & 0xFFFF_FFFF_0000_0000) | (to + (off - from))
+    }
+    if end > from {
+        if to != from { rt.wide.copy_within(to, from, end - from) }
+        to += end - from
+    }
+    rt.wide.truncate(to)
+}
+
+const NO_WORDS: [u64; 256] = [0; 256]
+
+priv fn grow_words(mut rt: Runtime, n: u64) {
+    let len = rt.heap.len()
+    if len + n > rt.heap.cap() { rt.heap.reserve(std.num.max(n, len)) }
+    let i: u64 = 0
+    while i < n {
+        std.buf.copy_from_slice<u64>(mut rt.heap.items, len + i, NO_WORDS, 0, std.num.min(256, n - i))
+        i += 256
+    }
+}

@@ -1,0 +1,276 @@
+namespace web
+
+priv fn ha(d: dom.Document, n: base.NodeId, key: str) -> view str from { d } {
+    let .Some(a) = d.atoms.find(key) else { return "" }
+    attr_or_empty(d, n, a)
+}
+
+priv fn has_html(d: dom.Document, n: base.NodeId, key: str) -> bool {
+    d.atoms.find(key) is .Some(a) && d.has_attr(n, a)
+}
+
+priv fn html_tag(d: dom.Document, n: base.NodeId) -> view str {
+    if n.is_none() || !(d.at(n).ns is .Html) { return "" }
+    d.atoms.text(d.at(n).name)
+}
+
+priv fn html_attr(mut rt: js.Runtime, n: base.NodeId, key: str, value: Option<str>) {
+    let a = rt.host.doc.atoms.intern(key)
+    hook_change_attribute(mut rt, n, a, value)
+}
+
+priv fn html_flag(mut d: dom.Document, n: base.NodeId, mask: u32, on: bool) {
+    let old = d.at(n).flags
+    let bits = if on { old | mask } else { old & ~mask }
+    if bits != old {
+        let top = dom.F_TOP
+        d.nodes[n.ix].flags = bits
+        d.note_state(n, mask & ~(dom.F_HOVER | dom.F_ACTIVE | dom.F_FOCUS | dom.F_NO_RING) == 0)
+        if old & top == 0 && bits & top != 0 { d.top_layer.insert(n.ix,d.version) }
+        if old & top != 0 && bits & top == 0 { let _ = d.top_layer.shift_remove(n.ix) }
+    }
+}
+
+priv fn html_error(mut rt: js.Runtime, name: str) -> js.Throw {
+    dom_error(mut rt, name, name)
+}
+
+priv fn html_text(mut d: dom.Document, n: base.NodeId, s: str) {
+    while d.at(n).first.is_some() {
+        let c = d.at(n).first
+        d.remove(c)
+    }
+    if !s.is_empty() {
+        let c = d.create_text(s)
+        d.append(n, c)
+    }
+}
+
+pub struct DOMStringMap { pub owner: base.NodeId = base.NO_NODE }
+pub fn HTMLOrSVGOrMathMLElement_dataset(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    add_dom_string_map(mut rt, DOMStringMap { owner: this })
+}
+
+priv fn data_attr(name: str) -> Option<str> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("data-")
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '-' && i + 1 < name.len() && name.byte(i + 1) >= 'a' && name.byte(i + 1) <= 'z' { return .None }
+        if c >= 'A' && c <= 'Z' { b.push_byte('-'); b.push_byte(c + 32) }
+        else { b.push_byte(c) }
+    }
+    .Some(b.to_str() ?? "")
+}
+
+pub fn DOMStringMap_named_keys(rt: js.Runtime, this: Handle) -> Vec<str> {
+    let n = rt.host.slots.dom_string_map.at[this.ix].owner
+    let keys: Vec<str> = []
+    for a in rt.host.doc.at(n).attrs {
+        if !(a.ns is .None) { continue }
+        let name: view str = rt.host.doc.atoms.text(a.name)
+        if !name.starts_with("data-") { continue }
+        let b = std.bytes.Bytes.new()
+        let ok = true
+        let i: u64 = 5
+        while i < name.len() {
+            let c = name.byte(i)
+            if c >= 'A' && c <= 'Z' { ok = false; break }
+            if c == '-' && i + 1 < name.len() && name.byte(i + 1) >= 'a' && name.byte(i + 1) <= 'z' {
+                i += 1
+                c = name.byte(i) - 32
+            }
+            b.push_byte(c)
+            i += 1
+        }
+        if ok { keys.push(b.to_str() ?? "") }
+    }
+    keys
+}
+
+pub fn DOMStringMap_named_get(rt: js.Runtime, this: Handle, name: str) -> Option<str> {
+    let n = rt.host.slots.dom_string_map.at[this.ix].owner
+    let .Some(key) = data_attr(name) else { return .None }
+    let .Some(a) = rt.host.doc.atoms.find(key) else { return .None }
+    if rt.host.doc.attr(n, a) is .Some(s) { return .Some(base.own(s)) }
+    .None
+}
+
+pub fn DOMStringMap_named_set(mut rt: js.Runtime, this: Handle, name: str, value: str) fails { js.Throw } {
+    let n = rt.host.slots.dom_string_map.at[this.ix].owner
+    let .Some(key) = data_attr(name) else { fail html_error(mut rt, "SyntaxError") }
+    for c in name.chars() {
+        if c <= 32 || c is '/' | '>' | '=' | '<' | '"' | '\'' { fail html_error(mut rt, "InvalidCharacterError") }
+    }
+    html_attr(mut rt, n, key, .Some(base.own(value)))
+}
+
+pub fn DOMStringMap_named_delete(mut rt: js.Runtime, this: Handle, name: str) {
+    let n = rt.host.slots.dom_string_map.at[this.ix].owner
+    if data_attr(name) is .Some(key) { html_attr(mut rt, n, key, .None) }
+}
+
+pub fn HTMLElement_hidden(mut rt: js.Runtime, this: base.NodeId) -> js.Value {
+    if std.text.eq_ignore_ascii_case(ha(rt.host.doc, this, "hidden"), "until-found") { return rt.str("until-found") }
+    js.Value.bool(has_html(rt.host.doc, this, "hidden"))
+}
+
+pub fn HTMLElement_set_hidden(mut rt: js.Runtime, this: base.NodeId, x: js.Value) fails { js.Throw } {
+    if !rt.truthy(x) { html_attr(mut rt, this, "hidden", .None); return }
+    let until = !x.is_number() && std.text.eq_ignore_ascii_case(rt.to_text(x)?, "until-found")
+    html_attr(mut rt, this, "hidden", .Some(if until { "until-found" } else { "" }))
+}
+
+priv fn inherited_switch(d: dom.Document, n: base.NodeId, key: str, yes: str, no: str, fallback: bool) -> bool {
+    let at = n
+    while at.is_some() {
+        if has_html(d, at, key) {
+            let v: view str = ha(d, at, key)
+            if v.is_empty() || std.text.eq_ignore_ascii_case(v, yes) { return true }
+            if std.text.eq_ignore_ascii_case(v, no) { return false }
+        }
+        at = d.at(at).parent
+    }
+    fallback
+}
+
+pub fn HTMLElement_translate(d: dom.Document, this: base.NodeId) -> bool { inherited_switch(d, this, "translate", "yes", "no", true) }
+pub fn HTMLElement_set_translate(mut rt: js.Runtime, this: base.NodeId, v: bool) {
+    html_attr(mut rt, this, "translate", .Some(if v { "yes" } else { "no" }))
+}
+pub fn HTMLElement_access_key_label() -> str { "" }
+pub fn HTMLElement_draggable(d: dom.Document, this: base.NodeId) -> bool {
+    let v = lower(ha(d, this, "draggable"))
+    if v == "true" || v == "false" { return v == "true" }
+    d.is_element(this, base.atom.IMG) || (d.is_element(this, base.atom.A) && d.has_attr(this, base.atom.HREF))
+}
+pub fn HTMLElement_set_draggable(mut rt: js.Runtime, this: base.NodeId, v: bool) { html_attr(mut rt, this, "draggable", .Some("$v")) }
+pub fn HTMLElement_spellcheck(d: dom.Document, this: base.NodeId) -> bool {
+    inherited_switch(d, this, "spellcheck", "true", "false", !d.is_element(this, base.atom.INPUT))
+}
+pub fn HTMLElement_set_spellcheck(mut rt: js.Runtime, this: base.NodeId, v: bool) { html_attr(mut rt, this, "spellcheck", .Some("$v")) }
+pub fn HTMLElement_autocorrect(d: dom.Document, this: base.NodeId) -> bool { inherited_switch(d, this, "autocorrect", "on", "off", true) }
+pub fn HTMLElement_set_autocorrect(mut rt: js.Runtime, this: base.NodeId, v: bool) {
+    html_attr(mut rt, this, "autocorrect", .Some(if v { "on" } else { "off" }))
+}
+pub fn HTMLElement_writing_suggestions(d: dom.Document, this: base.NodeId) -> str {
+    if inherited_switch(d, this, "writingsuggestions", "true", "false", true) { "true" } else { "false" }
+}
+pub fn HTMLElement_autocapitalize(d: dom.Document, this: base.NodeId) -> str {
+    let s = lower(ha(d, this, "autocapitalize"))
+    match s {
+        "" => ""
+        "off" | "none" => "none"
+        "characters" | "words" => s
+        _ => "sentences"
+    }
+}
+
+pub fn ElementContentEditable_content_editable(d: dom.Document, this: base.NodeId) -> str {
+    if !has_html(d, this, "contenteditable") { return "inherit" }
+    let s = lower(ha(d, this, "contenteditable"))
+    match s {
+        "" | "true" => "true"
+        "false" | "plaintext-only" => s
+        _ => "inherit"
+    }
+}
+pub fn ElementContentEditable_set_content_editable(mut rt: js.Runtime, this: base.NodeId, value: str) fails { js.Throw } {
+    let s = lower(value)
+    match s {
+        "inherit" => html_attr(mut rt, this, "contenteditable", .None)
+        "true" | "false" | "plaintext-only" => html_attr(mut rt, this, "contenteditable", .Some(s))
+        _ => fail html_error(mut rt, "SyntaxError")
+    }
+}
+pub fn ElementContentEditable_is_content_editable(d: dom.Document, this: base.NodeId) -> bool {
+    let n = this
+    while n.is_some() {
+        let v = ElementContentEditable_content_editable(d, n)
+        if v != "inherit" { return v != "false" }
+        n = d.at(n).parent
+    }
+    d.at(d.at(this).owner).flags & dom.F_DESIGN_MODE != 0
+}
+
+pub fn HTMLOrSVGOrMathMLElement_tab_index(d: dom.Document, this: base.NodeId) -> i32 {
+    if web.bind.integer(ha(d, this, "tabindex")) is .Some(x) { return x }
+    if d.at(this).ns is .Svg && d.at(this).name == base.atom.A { return 0 }
+    match html_tag(d, this) {
+        "a" | "area" | "button" | "frame" | "iframe" | "input" | "select" | "textarea" | "object" => 0
+        "audio" | "video" => if has_html(d, this, "controls") { 0 } else { -1 }
+        "summary" => {
+            let p = d.at(this).parent
+            if html_tag(d, p) == "details" && d.find(p, d.at(this).name) == this { 0 } else { -1 }
+        }
+        _ => -1
+    }
+}
+
+pub fn HTMLOrSVGOrMathMLElement_focus(mut rt: js.Runtime, this: base.NodeId, options: FocusOptions) {
+    focus_request(mut rt, this, options)
+}
+pub fn HTMLOrSVGOrMathMLElement_blur(mut rt: js.Runtime, this: base.NodeId) {
+    let n = input_focused(rt.host)
+    if n == this || (n.is_some() && rt.host.doc.at(this).shadow.is_some() && host_including_ancestor(rt.host.doc, this, n)) {
+        focus_lost(mut rt)
+    }
+}
+
+/// The parser and clone routines build the complete subtree in the same
+/// arena. Give the fragment its own real owner before exposing any of it:
+/// removal must keep that owner, and adoption needs it for reactions.
+pub fn HTMLTemplateElement_content(mut rt: js.Runtime, this: base.NodeId) -> base.NodeId {
+    let f = rt.host.doc.at(this).content
+    if f.is_some() && template_content(rt.host, f) && rt.host.doc.at(f).flags & dom.F_CONTENT_READY == 0 {
+        let doc = rt.host.doc.at(this).owner
+        let owner = inert_document(mut rt, doc)
+        rt.host.doc.adopt(f, owner)
+        adopt_registries(mut rt.host, f, owner)
+        rt.host.doc.nodes[f.ix].flags |= dom.F_CONTENT_READY
+    }
+    f
+}
+pub fn HTMLTitleElement_text(d: dom.Document, this: base.NodeId) -> str { d.text_content(this) }
+pub fn HTMLTitleElement_set_text(mut rt: js.Runtime, this: base.NodeId, value: str) { set_text_content(mut rt, this, value) }
+
+priv fn html_event(mut rt: js.Runtime, n: base.NodeId, name: str, bubbles: bool, cancel: bool) -> bool {
+    let target = Ref { cls: node_class(rt.host.doc, n), ix: n.ix }
+    let cls = match name {
+        "click" => CLS_POINTER_EVENT
+        "focus" | "blur" | "focusin" | "focusout" => CLS_FOCUS_EVENT
+        "toggle" | "beforetoggle" => CLS_TOGGLE_EVENT
+        _ => CLS_EVENT
+    }
+    let e = new_event(mut rt, cls, name, EventInit { bubbles, cancelable: cancel, composed: name is "input" | "click" | "focus" | "blur" | "focusin" | "focusout" })
+    dispatch_event(mut rt, target, e, name != "click")
+}
+
+pub fn HTMLElement_click(mut rt: js.Runtime, this: base.NodeId) {
+    let tag = base.own(html_tag(rt.host.doc, this))
+    if (tag is "button" | "select" | "textarea" | "input") && control_disabled(rt.host.doc, this) { return }
+    let i = field_ix(mut rt.host, this)
+    if rt.host.html_api.data[i].clicking { return }
+    rt.host.html_api.data[i].clicking = true
+    defer { rt.host.html_api.data[i].clicking = false }
+    synthetic_click(mut rt, this, false)
+}
+
+priv fn html_activate_button(mut rt: js.Runtime, this: base.NodeId) {
+    let tag = base.own(html_tag(rt.host.doc, this))
+    if control_disabled(rt.host.doc, this) { return }
+    let form = form_owner(rt.host.doc, this)
+    if form.is_some() {
+        if submit_control(rt.host.doc, this) { submit_form(mut rt, form, this, true); return }
+        let t = if tag == "input" { input_type(rt.host.doc, this) } else { HTMLButtonElement_type(rt.host.doc, this) }
+        if t == "reset" { HTMLFormElement_reset(mut rt, form); return }
+    }
+    if tag == "button" { button_command(mut rt, this) }
+    if tag == "input" && !(input_type(rt.host.doc, this) is "button" | "submit" | "reset" | "image") { return }
+    let target = PopoverTargetAttributes_popover_target_element(rt, this)
+    if target.is_some() {
+        let action = lower(ha(rt.host.doc, this, "popovertargetaction"))
+        let forced: Option<bool> = match action { "show" => .Some(true), "hide" => .Some(false), _ => .None }
+        pop_invoke(mut rt, target, forced, this)
+    }
+}

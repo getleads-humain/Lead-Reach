@@ -1,0 +1,273 @@
+/// Module declarations are mostly tables. Local exports are linked only at EOF,
+/// so they can refer to later declarations, including destructured bindings.
+namespace js.parse
+
+priv fn module_item(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    if p.tok.kind == K_IMPORT {
+        let t = peek(mut p)?
+        if t.kind != T_LPAREN && t.kind != T_DOT {
+            import_decl(mut p)?
+            return add(mut p, js.ast.Op.Empty, 0, 0, 0, 0, pos)
+        }
+    }
+    if p.tok.kind != K_EXPORT { return statement(mut p, true)? }
+    next_token(mut p)?
+    if eat(mut p, K_DEFAULT)? {
+        let node = NIL
+        let local = N_DEFAULT_BINDING
+        if p.tok.kind == K_CLASS {
+            node = class_decl(mut p, true)?
+        } else if p.tok.kind == K_FUNCTION || async_function(mut p)? {
+            let at = p.tok.from
+            let async_ = p.tok.kind != K_FUNCTION
+            if async_ { next_token(mut p)? }
+            node = function_declaration(mut p, async_, at, true)?
+        } else {
+            let b = declare_lexical(mut p, local, js.ast.BindKind.Const, pos, false)?
+            let r = add_ref(mut p, local)
+            p.refs[r.to_u64()].decl = true
+            p.refs[r.to_u64()].write = true
+            let e = assign(mut p)?
+            semicolon(mut p)?
+            p.binds[b.to_u64()].init = ref_count(p)
+            node = add(mut p, js.ast.Op.ExportDefault, 0, e, r, 0, pos)
+        }
+        // The default name belongs to the function/class, not an extra
+        // lexical binding. Install it before static initializers can run.
+        let value = p.nodes[node]
+        if value.op is .ExportDefault { value = p.nodes[value.a] }
+        if (value.op is .Function | .Arrow) && p.funcs[value.a].name == NIL {
+            p.funcs[value.a].name = N_DEFAULT
+        }
+        if (value.op is .Class | .ClassDecl) && p.classes[value.a].name == NIL {
+            p.classes[value.a].name = N_DEFAULT
+        }
+        local = p.refs[p.nodes[node.to_u64()].b.to_u64()].name
+        local_export(mut p, local, N_DEFAULT, pos)
+        return node
+    }
+    if eat(mut p, T_MUL)? {
+        let name = NIL
+        if at_word(p, N_AS) {
+            next_token(mut p)?
+            name = module_name(mut p)?
+        }
+        let req = request(mut p, true, 0)?
+        p.exports.push(js.ast.ExportEntry { name, binding: NIL, module: req, import_name: NIL, whole: true, pos })
+        return add(mut p, js.ast.Op.Empty, 0, 0, 0, 0, pos)
+    }
+    if eat(mut p, T_LBRACE)? {
+        let first = p.exports.len()
+        let invalid = NIL
+        while p.tok.kind != T_RBRACE {
+            let at = p.tok.from
+            if p.tok.kind != T_NAME { invalid = at }
+            let local = module_name(mut p)?
+            let name = local
+            if at_word(p, N_AS) {
+                next_token(mut p)?
+                name = module_name(mut p)?
+            }
+            p.exports.push(js.ast.ExportEntry { name, binding: NIL, module: NIL, import_name: local, whole: false, pos: at })
+            if !eat(mut p, T_COMMA)? { break }
+        }
+        next_token(mut p)?
+        if at_word(p, N_FROM) {
+            let req = request(mut p, true, 0)?
+            for i in first..p.exports.len() { p.exports[i].module = req }
+        } else {
+            if invalid != NIL { fail fault(mut p, invalid, "Expected a local binding name") }
+            semicolon(mut p)?
+            for i in first..p.exports.len() {
+                let x = p.exports[i]
+                p.local_exports.push(LocalExport { entry: i.to_u32(), local: x.import_name, pos: x.pos })
+            }
+        }
+        return add(mut p, js.ast.Op.Empty, 0, 0, 0, 0, pos)
+    }
+    let first = ref_count(p)
+    if p.tok.kind != K_FUNCTION && p.tok.kind != K_CLASS && !async_function(mut p)? {
+        let d = decl_start(mut p, false)?
+        if d > 2 { fail unexpected(mut p) }
+    }
+    let s = statement(mut p, true)?
+    for i in first.to_u64()..p.refs.len() {
+        let r = p.refs[i]
+        if r.decl && r.scope == UNCLAIMED { local_export(mut p, r.name, r.name, pos) }
+    }
+    s
+}
+
+priv fn async_function(mut p: Parser) -> bool fails { Bad } {
+    if !at_word(p, N_ASYNC) { return false }
+    let t = peek(mut p)?
+    !t.nl && t.kind == K_FUNCTION
+}
+
+priv fn local_export(mut p: Parser, local: u32, name: u32, pos: u32) {
+    p.local_exports.push(LocalExport { entry: p.exports.len().to_u32(), local, pos })
+    p.exports.push(js.ast.ExportEntry { name, binding: NIL, module: NIL, import_name: NIL, whole: false, pos })
+}
+
+priv fn resolve_exports(mut p: Parser) fails { Bad } {
+    let seen: Set<u32> = []
+    for i in 0..p.exports.len() {
+        let e = p.exports[i]
+        if e.name != NIL && !seen.insert(e.name) { fail fault(mut p, e.pos, "Duplicate export") }
+    }
+    let imports: Map<u32,u32> = []
+    for i in 0..p.imports.len() { imports.insert(p.imports[i].binding, i.to_u32()) }
+    for i in 0..p.local_exports.len() {
+        let x = p.local_exports[i]
+        let b = p.names.info[x.local.to_u64()].bind
+        if b == NIL { fail fault(mut p, x.pos, "Exported binding is not declared") }
+        let at = x.entry.to_u64()
+        if imports.lookup(b) is .Some(j) {
+            let link = p.imports[j.to_u64()]
+            p.exports[at].module = link.module
+            p.exports[at].import_name = link.name
+            p.exports[at].whole = link.whole
+        } else {
+            p.exports[at].binding = b
+            p.exports[at].import_name = NIL
+        }
+    }
+}
+
+priv fn module_name(mut p: Parser) -> u32 fails { Bad } {
+    if !is_word(p.tok.kind) && p.tok.kind != T_STR { fail unexpected(mut p) }
+    let name = word(p)
+    if p.tok.kind == T_STR && !name_bytes(p, name).is_valid_utf8() { fail fault(mut p, p.tok.from, "Unpaired surrogate in module name") }
+    next_token(mut p)?
+    name
+}
+
+priv fn name_bytes(p: Parser, name: u32) -> [u8] {
+    let r = p.names.strs[name.to_u64()]
+    let at = (r.from & 0x7FFF_FFFF).to_u64()
+    if r.from >= IN_EXTRA { return p.extra[at..at + r.len.to_u64()] }
+    p.src[at..at + r.len.to_u64()]
+}
+
+priv fn import_decl(mut p: Parser) fails { Bad } {
+    next_token(mut p)?
+    let first = p.imports.len()
+    let bare = p.tok.kind == T_STR
+    let more = !bare
+    let phase: u16 = 0
+    if p.tok.kind == T_NAME {
+        let local = p.tok
+        let source = at_word(p, N_SOURCE)
+        let deferred = at_word(p, N_DEFER)
+        next_token(mut p)?
+        if deferred && p.tok.kind == T_MUL {
+            phase = js.ast.F_DEFER
+        } else if source && p.tok.kind == T_NAME && (!at_word(p, N_FROM) || (peek(mut p)?).kind == T_NAME) {
+            phase = js.ast.F_SOURCE
+            import_binding(mut p, NIL, p.tok)?
+            next_token(mut p)?
+            more = false
+        } else {
+            import_binding(mut p, N_DEFAULT, local)?
+            more = eat(mut p, T_COMMA)?
+        }
+    }
+    if more {
+        if eat(mut p, T_MUL)? {
+            if !at_word(p, N_AS) { fail unexpected(mut p) }
+            next_token(mut p)?
+            import_binding(mut p, NIL, p.tok)?
+            next_token(mut p)?
+        } else {
+            expect(mut p, T_LBRACE)?
+            while p.tok.kind != T_RBRACE {
+                let tok = p.tok
+                let name = module_name(mut p)?
+                if at_word(p, N_AS) {
+                    next_token(mut p)?
+                    tok = p.tok
+                    next_token(mut p)?
+                }
+                import_binding(mut p, name, tok)?
+                if !eat(mut p, T_COMMA)? { break }
+            }
+            next_token(mut p)?
+        }
+    }
+    let req = request(mut p, !bare, phase)?
+    for i in first..p.imports.len() { p.imports[i].module = req }
+}
+
+priv fn import_binding(mut p: Parser, name: u32, tok: Token) fails { Bad } {
+    if tok.kind != T_NAME { fail fault(mut p, tok.from, "Expected local import name") }
+    if tok.val < N_SPECIAL_END { check_name(mut p, tok.val, tok.from, true)? }
+    let binding = declare_lexical(mut p, tok.val, js.ast.BindKind.Import, tok.from, false)?
+    p.binds[binding.to_u64()].init = NIL - 1
+    p.imports.push(js.ast.ImportEntry { module: NIL, name, binding, whole: name == NIL, pos: tok.from })
+}
+
+priv fn request(mut p: Parser, from: bool, phase: u16) -> u32 fails { Bad } {
+    if from {
+        if !at_word(p, N_FROM) { fail unexpected(mut p) }
+        next_token(mut p)?
+    }
+    if p.tok.kind != T_STR { fail unexpected(mut p) }
+    let specifier = p.tok.val
+    next_token(mut p)?
+    let base = p.tmp.len()
+    if p.tok.kind == K_WITH {
+        next_token(mut p)?
+        expect(mut p, T_LBRACE)?
+        while p.tok.kind != T_RBRACE {
+            if !is_word(p.tok.kind) && p.tok.kind != T_STR { fail unexpected(mut p) }
+            let key = word(p)
+            let pos = p.tok.from
+            next_token(mut p)?
+            expect(mut p, T_COLON)?
+            if p.tok.kind != T_STR { fail unexpected(mut p) }
+            let i = p.tmp.len()
+            p.tmp.push(key)
+            p.tmp.push(p.tok.val)
+            while i > base {
+                let prev = p.tmp[i - 2]
+                if key == prev { fail fault(mut p, pos, "Duplicate import attribute") }
+                if !before(name_bytes(p, key), name_bytes(p, prev)) { break }
+                p.tmp[i] = prev
+                p.tmp[i + 1] = p.tmp[i - 1]
+                i -= 2
+            }
+            p.tmp[i] = key
+            p.tmp[i + 1] = p.tok.val
+            next_token(mut p)?
+            if !eat(mut p, T_COMMA)? { break }
+        }
+        next_token(mut p)?
+    }
+    semicolon(mut p)?
+    for i in 0..p.requests.len() {
+        let r = p.requests[i]
+        if r.phase != phase || r.specifier != specifier { continue }
+        let j = r.attributes.to_u64()
+        if p.lists[j].to_u64() != p.tmp.len() - base { continue }
+        let same = true
+        for k in 0..p.tmp.len() - base {
+            if p.lists[j + 1 + k] != p.tmp[base + k] { same = false }
+        }
+        if same {
+            p.tmp.truncate(base)
+            return i.to_u32()
+        }
+    }
+    let attributes = list_from(mut p, base)
+    let id = p.requests.len().to_u32()
+    p.requests.push(js.ast.Request { specifier, attributes, phase })
+    id
+}
+
+priv fn before(a: [u8], b: [u8]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}

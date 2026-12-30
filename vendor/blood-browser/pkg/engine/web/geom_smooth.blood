@@ -1,0 +1,151 @@
+/// Smooth scrolling shares the document's frame clock. No timers and no
+/// separate render loop: observers and rAF see the same offsets as scroll.
+namespace web
+
+/// One box on its way. Each has a clock of its own, as requests can share boxes.
+@derive(Copy)
+priv struct ScrollLeg {
+    box: Scroller
+    from: base.Point
+    last: base.Point
+    to: base.Point
+    start: f64
+    duration: f64
+}
+
+/// All scrollports moved by one scrollIntoView share one completion.
+pub struct SmoothScroll {
+    priv doc: u32
+    priv legs: Vec<ScrollLeg>
+    priv promise: js.Root
+    /// A box of it went to another request, moved otherwise, or left. The others scroll on.
+    priv cut: bool = false
+}
+
+priv fn scroll_result(mut rt: js.Runtime, p: js.Value, interrupted: bool) {
+    let o = rt.new_object()
+    let k = rt.key("interrupted")
+    rt.define(o, k, if interrupted { js.TRUE } else { js.FALSE })
+    rt.resolve(p, o)
+}
+priv fn scroll_done(mut rt: js.Runtime) -> js.Value {
+    let p = rt.new_promise()
+    scroll_result(mut rt, p, false)
+    p
+}
+
+priv fn smooth_for(h: Host, s: Scroller, behavior: ScrollBehavior) -> bool {
+    // One-shot renders take the destination immediately. DevTools and
+    // jobs with explicit waits or actions can observe intermediate frames.
+    if !(h.tools.on || h.o.observe_wait || h.hurry) || behavior is .Instant { return false }
+    if behavior is .Smooth { return true }
+    let n = match s { .Viewport => root_element(h.doc), .Box(m) => m }
+    n.is_some() && css.computed_text(h.view.styles, n, .None, "scroll-behavior") == "smooth"
+}
+priv fn smooth_due(h: Host) -> bool {
+    for x in h.cssom.smooth { if x.doc == h.at { return true } }
+    false
+}
+priv fn still_moving(h: Host, n: base.NodeId) -> bool {
+    let s = if n == h.doc.root { Scroller.Viewport } else { Scroller.Box(n) }
+    for x in h.cssom.smooth {
+        if x.doc != h.at { continue }
+        for leg in x.legs { if leg.box == s { return true } }
+    }
+    false
+}
+
+priv fn resolve_scroll(mut rt: js.Runtime, root: js.Root, interrupted: bool) {
+    let p = rt.rooted(root)
+    rt.unroot(root)
+    if p.is_object() { scroll_result(mut rt, p, interrupted) }
+}
+
+/// A new scroll of a box takes it from the earlier request, also to stop where it is; the other boxes
+/// of that request go on. A script that asks for the same place again and again, in every scroll event
+/// for example, doesn't begin again each time: the box keeps its clock.
+priv fn start_scroll(mut rt: js.Runtime, plan: [(Scroller, base.Point)], behavior: ScrollBehavior) -> js.Value {
+    let doc = rt.host.at
+    let under_way: Vec<ScrollLeg> = []
+    for x in mut rt.host.cssom.smooth {
+        if x.doc != doc { continue }
+        let left: Vec<ScrollLeg> = []
+        for leg in x.legs { if planned(plan, leg.box) { under_way.push(leg) } else { left.push(leg) } }
+        if left.len() != x.legs.len() {
+            x.cut = true
+            x.legs = move left
+        }
+    }
+    let legs: Vec<ScrollLeg> = []
+    for step in plan {
+        let s = step.0
+        // Explicitly staying at the current offset overrides a pending reload too.
+        if s is .Viewport { rt.host.view.scroll_pending = .None }
+        let from = scroll_offset(rt.host, s)
+        let aim = snapped_end(mut rt.host, s, step.1, false)
+        let to = within_range(rt.host, s, aim)
+        if from == to { continue }
+        if !smooth_for(rt.host, s, behavior) {
+            let _ = scroll_to(mut rt.host, s, to)
+            continue
+        }
+        let old: Option<ScrollLeg> = .None
+        for leg in under_way { if leg.box == s && leg.to == to && leg.last == from { old = .Some(leg) } }
+        if old is .Some(leg) { legs.push(leg); continue }
+        let distance = std.f32.max((to.x - from.x).abs(), (to.y - from.y).abs())
+        let duration = std.f64.min(400.0, 100.0 + std.f64.sqrt(distance.to_f64()) * 4.0)
+        legs.push(ScrollLeg { box: s, from, last: from, to, start: rt.host.cssom.clock, duration })
+    }
+    let p = rt.new_promise()
+    if !legs.is_empty() {
+        let promise = rt.root(p)
+        rt.host.cssom.smooth.push(SmoothScroll { doc, legs: move legs, promise })
+    } else { scroll_result(mut rt, p, false) }
+    finish_scrolls(mut rt)
+    p
+}
+
+priv fn planned(plan: [(Scroller, base.Point)], s: Scroller) -> bool {
+    for step in plan { if step.0 == s { return true } }
+    false
+}
+
+/// Tell the scripts whose requests have no box left on its way.
+priv fn finish_scrolls(mut rt: js.Runtime) {
+    let done: Vec<(js.Root, bool)> = []
+    let doc = rt.host.at
+    for x in rt.host.cssom.smooth { if x.doc == doc && x.legs.is_empty() { done.push((x.promise, x.cut)) } }
+    if done.is_empty() { return }
+    rt.host.cssom.smooth.retain { x => x.doc != doc || !x.legs.is_empty() }
+    for d in done { resolve_scroll(mut rt, d.0, d.1) }
+}
+
+priv fn smooth_step(mut rt: js.Runtime, stamp: f64) {
+    if !smooth_due(rt.host) { return }
+    rt.host.layout_for("scroll")
+    let doc = rt.host.at
+    let all = std.mem.take(mut rt.host.cssom.smooth)
+    for x in mut all {
+        if x.doc != doc { continue }
+        let left: Vec<ScrollLeg> = []
+        for leg in x.legs {
+            // It isn't a scroller any more, or user input or reflow moved it underneath this request.
+            let gone = if leg.box is .Box(n) { !connected(rt.host.doc, n) || !scrolls(rt.host, n) } else { false }
+            if gone || scroll_offset(rt.host, leg.box) != leg.last { x.cut = true; continue }
+            let t = std.num.clamp((stamp - leg.start) / leg.duration, 0.0, 1.0)
+            let f = (t * t * (3.0 - 2.0 * t)).to_f32()
+            let p = if t >= 1.0 { leg.to } else { base.Point {
+                x: leg.from.x + (leg.to.x - leg.from.x) * f
+                y: leg.from.y + (leg.to.y - leg.from.y) * f
+            } }
+            let _ = scroll_to(mut rt.host, leg.box, p)
+            if t >= 1.0 { continue }
+            let next = leg
+            next.last = scroll_offset(rt.host, leg.box)
+            left.push(next)
+        }
+        x.legs = move left
+    }
+    rt.host.cssom.smooth = move all
+    finish_scrolls(mut rt)
+}

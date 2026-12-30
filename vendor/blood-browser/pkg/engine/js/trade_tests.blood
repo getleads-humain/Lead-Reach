@@ -1,0 +1,21 @@
+namespace js
+
+test "trading heaps leaves no field of a runtime behind" {
+    provide { std.sys.SystemFs } {
+        let source = std.sys.Fs.read_text("pkg/engine/js/runtime.blood")?
+        let trade = std.sys.Fs.read_text("pkg/engine/js/trade.blood")?
+        let from = source.find("pub linear struct Runtime {")?
+        let fields: u64 = 0
+        let missing: str = ""
+        for line in source[from..source.find_from("\n}\n", from)?].lines() {
+            let x = line.trim().replace("pub ", "").replace("priv ", "")
+            if x.starts_with("//") || !line.starts_with("    ") || !x.contains(": ") { continue }
+            let name = x[..x.find(":")?].clone()
+            fields += 1
+            if name == "host" || name == "peer_heaps" { continue }
+            if !trade.contains("swap(mut a.$name, mut b.$name)") { missing.push(" $name") }
+        }
+        assert missing == ""
+        assert fields > 100
+    }
+}

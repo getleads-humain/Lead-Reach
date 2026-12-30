@@ -1,0 +1,594 @@
+/// What the front process answers itself: `Browser`, `Target`, cookies, and who is attached to what.
+namespace app
+
+/// What we say we are. Puppeteer and Playwright read the version for features they may use.
+pub const CDP_PRODUCT: str = "Chrome/151.0.0.0"
+
+/// The engine's own `User-Agent`: `net.DEFAULT_USER_AGENT`, which this package can name.
+priv const CDP_AGENT: str = net.DEFAULT_USER_AGENT
+
+priv fn agent_of(f: Front) -> str { if f.cfg.page.user_agent == "" { CDP_AGENT } else { f.cfg.page.user_agent.clone() } }
+
+priv fn find_target(f: Front, id: str) -> Option<u32> {
+    for i in 0..f.targets.len() { if f.targets[i].live && (f.targets[i].id == id || f.targets[i].tab == id) { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn find_context(f: Front, id: str) -> Option<u64> {
+    f.contexts.find_index { c => c.id == id }
+}
+
+priv fn target_info(f: Front, t: u32, kind: SessKind) -> str {
+    let x: view Target = f.targets[t]
+    let tab = kind is .Tab
+    let data = if tab { tab_data(f,t) } else { "" }
+    let address = if tab && x.addon != "" { "" } else { x.url.clone() }
+    let opener = if x.opener == "" || tab { "" } else { ",\"openerId\":\"${x.opener}\"" }
+    "{\"targetId\":\"${if tab { x.tab } else { x.id }}\",\"type\":\"${if tab { "tab" } else if x.inspected != "" { "other" } else if x.background { "service_worker" } else { "page" }}\",\"title\":${q(x.title)},\"url\":${q(address)},\"attached\":${attached(f, t, kind)}$data$opener,\"canAccessOpener\":false,\"browserContextId\":\"${x.ctx}\"}"
+}
+
+priv fn browser_info(f: Front) -> str { "{\"targetId\":\"${f.browser_id}\",\"type\":\"browser\",\"title\":\"\",\"url\":\"\",\"attached\":true,\"canAccessOpener\":false}" }
+
+/// Start a page. `None` when its process can't be started.
+priv fn open_target(mut f: Front, ctx: str, url: str, opener: str) -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    start_target(mut f,ctx,url,opener,AddonStart {})
+}
+
+priv fn start_target(mut f:Front, ctx:str, url:str, opener:str, addon:AddonStart, inspected:str = "", standalone:bool = false) -> Option<u32> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let c = find_context(f, ctx) ?? return .None
+    if f.cfg.tool_policy.enabled {
+        let tabs:u64 = 0
+        let live:u64 = 0
+        for x in f.targets {
+            if !x.live { continue }
+            live += 1
+            if x.ctx == ctx { tabs += 1 }
+        }
+        if tabs >= 16 || live >= 128 { return .None }
+    }
+    let driver = f.drivers.find_index({ d => d.contexts.contains(f.contexts[c].id) })
+    let sole = driver is .Some(d) && !f.drivers[d].shared
+    if sole && driver_windows(f,driver ?? 0).len() >= 32 { return .None }
+    let id = hex_id()
+    let t = f.targets.len()
+    let made = Target {
+        id: id.clone(), tab: hex_id(), ctx: f.contexts[c].id.clone(), opener: base.own(opener), url: if url is "" | "about:blank" { "about:blank" } else { "" }
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new()
+    }
+    if addon.id != "" {
+        made.background = addon.background
+        made.addon = addon.id.clone()
+        made.url = base.own(url)
+    }
+    if inspected != "" {
+        made.inspected = base.own(inspected)
+        made.url = web.INSPECTOR_URL
+    }
+    if f.free_targets.len() > 256 {
+        t = (f.free_targets.remove(0) ?? t.to_u32()).to_u64()
+        f.targets[t] = move made
+    } else { f.targets.push(move made) }
+    let ok = try { start_page(mut f, t)?; true } catch {
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("blood-browser: a page process didn't start (error $code)"); false }
+    }
+    if !ok { f.targets[t].live = false; return .None }
+    let page = if driver is .Some(d) { driver_initial_config(f.drivers[d],f.contexts[c].id) } else { f.cfg.page.clone() }
+    page.standalone = standalone
+    if !sole { page.browser_insecure = f.contexts[c].browser_insecure }
+    if f.contexts[c].proxy != "" { page.proxy = f.contexts[c].proxy.clone(); page.no_proxy = f.contexts[c].no_proxy.clone() }
+    if page.user_agent == "" { page.user_agent = CDP_AGENT }
+    let extra = if f.targets[t].dormant { ",\"blankSince\":${std.perf.now_ns()}" } else { "" }
+    if addon.id != "" {
+        page.files = false
+        extra = ",\"extensionId\":${q(addon.id)},\"background\":${addon.background},\"module\":${addon.module},\"source\":${q(addon.source)}"
+    }
+    if inspected != "" {
+        page.files = false
+        extra = ",\"inspected\":${q(inspected)}"
+    }
+    let stores: Vec<str> = []
+    f.contexts[c].storage.for_each { origin, items => stores.push("[${q(origin)},${storage_items_json(items)}]") }
+    control(mut f, t, "{\"op\":\"open\"$extra,\"id\":\"$id\",\"context\":\"${f.contexts[c].id}\",\"url\":${q(url)},\"config\":${std.json.encode<CdpPageConfig>(page)},\"cookies\":${f.contexts[c].cookies},\"storage\":[${std.text.join(stores, ",")}],\"downloads\":${f.contexts[c].downloads},\"grants\":${f.contexts[c].grants}}")
+    if inspected == "" && !addon.background && !sole {
+        f.tab_serial = f.tab_serial.wrapping_add(1)
+        f.targets[t].desktop_window = ClientWindow { t:f.tab_serial,width:page.width,height:page.height }
+        f.targets[t].tab_order = f.tab_serial
+        f.targets[t].display_owner = f.contexts[c].id.clone()
+    }
+    if !f.addons.is_empty() { addon_config(mut f,t) }
+    send_databases(mut f, c, t)
+    announce(mut f, t)
+    if f.cfg.auto_inspect && inspected == "" && addon.id == "" && !sole {
+        let _ = open_inspector(mut f,t.to_u32())
+    }
+    .Some(t.to_u32())
+}
+
+/// Tell clients of a new target and attach those that want to be.
+priv fn announce(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    for s in 1..f.sessions.len() {
+        if !f.sessions[s].live || !f.sessions[s].discover || !sees(f, f.sessions[s].peer, f.targets[t].ctx) { continue }
+        for kind in [SessKind.Tab, SessKind.Page] {
+            if advertises(f.targets[t],f.sessions[s].seen,kind) {
+                let info = target_info(f, t.to_u32(), kind)
+                tell(mut f, s.to_u32(), "Target.targetCreated", "{\"targetInfo\":$info}")
+            }
+        }
+    }
+    let n = f.sessions.len()
+    for s in 1..n { auto_attach_one(mut f, s.to_u32(), t.to_u32()) }
+    let driver = f.drivers.find_index({ d => d.contexts.contains(f.targets[t].ctx) })
+    if driver is .Some(d) && f.targets[t].addon == "" { driver_opened(mut f,d,t.to_u32()) }
+    maybe_run(mut f, t.to_u32())
+}
+
+priv fn close_target(mut f: Front, t: u32) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    if !f.targets[t].live { return }
+    if inspector_of(f,t) is .Some(i) { close_target(mut f,i) }
+    driver_closed(mut f,t)
+    f.targets[t].live = false
+    closed_tab(mut f,t)
+    f.targets[t].fresh = false
+    // The process stays while it shows another window.
+    let at = host_of(f, t.to_u64())
+    let shared = false
+    for i in 0..f.targets.len() { if f.targets[i].live && host_of(f, i) == at { shared = true } }
+    if shared { control(mut f, t.to_u64(), "{\"op\":\"close_window\"}") } else if !park_page(mut f, at) { stop_page(mut f, at) }
+    for w in 0..f.workers.len() { if f.workers[w].live && f.workers[w].target == t { worker_went(mut f, w.to_u32()) } }
+    let n = f.sessions.len()
+    // Pages go before their tabs, which would otherwise take them along unannounced.
+    for s in 1..n { if f.sessions[s].live && f.sessions[s].target == t && f.sessions[s].kind is .Page { drop_session(mut f, s.to_u32()) } }
+    for s in 1..n { if f.sessions[s].live && f.sessions[s].target == t && f.sessions[s].kind is .Tab { drop_session(mut f, s.to_u32()) } }
+    // A closed opener still owns the transport until the last popup closes.
+    if !shared || t != at { f.free_targets.push(t) }
+    if !shared && t != at { f.free_targets.push(at.to_u32()) }
+    let page = f.targets[t].id.clone()
+    let tab = f.targets[t].tab.clone()
+    for s in 1..n {
+        if !f.sessions[s].live || !f.sessions[s].discover || !sees(f, f.sessions[s].peer, f.targets[t].ctx) { continue }
+        if advertises(f.targets[t],f.sessions[s].seen,.Page) { tell(mut f, s.to_u32(), "Target.targetDestroyed", "{\"targetId\":\"$page\"}") }
+        if advertises(f.targets[t],f.sessions[s].seen,.Tab) { tell(mut f, s.to_u32(), "Target.targetDestroyed", "{\"targetId\":\"$tab\"}") }
+    }
+}
+
+/// A page process ended by itself. Its sessions hear of it, what they asked fails, and the target stays
+/// to be closed. One that a driver runs goes at once.
+priv fn page_crashed(mut f: Front, t: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let id = f.targets[t].id.clone()
+    let n = f.sessions.len()
+    for s in 1..n {
+        if !f.sessions[s].live { continue }
+        if f.sessions[s].target == t.to_u32() && f.sessions[s].kind is .Page { tell(mut f, s.to_u32(), "Inspector.targetCrashed", "{}") }
+        if f.sessions[s].discover { tell(mut f, s.to_u32(), "Target.targetCrashed", "{\"targetId\":\"$id\",\"status\":\"crashed\",\"errorCode\":0}") }
+    }
+    // Its socket closes a moment before it can be waited for.
+    let st = std.sys.SpawnStatus { value: 0 }
+    let r: i32 = 0
+    let tries: u64 = 0
+    while f.targets[t].pid > 0 && r == 0 && tries < 50 {
+        r = std.sys.ProcSys.wait(f.targets[t].pid, mut st, 1) ?? -1
+        if r == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        tries += 1
+    }
+    if r != 0 { f.targets[t].pid = 0 }
+    let how = if r > 0 { status_text(st.value) } else { "it closed its pipe" }
+    if !f.cfg.tool_policy.enabled { std.sys.Stdio.eprintln("blood-browser: a page process ended unexpectedly, $how: ${origin_for_log(f.targets[t].url)}") }
+    if sole_driver(f, f.targets[t].ctx).is_some() || f.targets[t].addon != "" || f.cfg.tool_policy.enabled { close_target(mut f, t.to_u32()); return }
+    f.targets[t].crashed = true
+    f.targets[t].fresh = false
+    for s in 1..n {
+        if !f.sessions[s].live || f.sessions[s].target != t.to_u32() || f.sessions[s].kind is .Browser | .Tab { continue }
+        let asked = std.mem.take(mut f.sessions[s].asked)
+        let peer = f.sessions[s].peer
+        let sid = f.sessions[s].sid.clone()
+        for id in asked { reply(mut f, peer, id, sid, .Err(cdp_fail("Target crashed"))) }
+    }
+    for w in 0..f.workers.len() { if f.workers[w].live && f.workers[w].target == t.to_u32() { worker_went(mut f, w.to_u32()) } }
+}
+
+priv fn dispose_context(mut f: Front, id: str) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    for t in 0..f.targets.len() { if f.targets[t].live && f.targets[t].ctx == id { close_target(mut f, t.to_u32()) } }
+    f.contexts.retain { c => c.id != id }
+    if shared_driver(f) is .Some(d) { f.drivers[d].contexts.retain { c => c != id } }
+}
+
+/// What a page process tells the front process.
+priv fn page_control(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let v = std.json.decode_value_bytes(body, 32) catch { std.json.Bad { .. } => return }
+    let ctx = find_context(f, f.targets[t].ctx) ?? return
+    match j_str(v, "op") {
+        "tool" => {
+            if f.local_call != 0 { agent_reply(mut f,t,v) }
+            else { mcp_tool_reply(mut f,t,v) }
+        }
+        "info" => {
+            f.targets[t].url = j_str(v, "url")
+            f.targets[t].title = j_str(v, "title")
+            inspector_update(mut f,t.to_u32())
+            changed(mut f, t.to_u32(), .Tab)
+            changed(mut f, t.to_u32(), .Page)
+        }
+        "cookie_changes" => {
+            let changes = std.json.decode<Vec<net.Cookie>>(j_at(v,"list").encode()) ?? return
+            let unix = std.sys.Clock.wall().ns / 1_000_000_000
+            let all = net.merge_cookie_changes(jar_of(f,ctx),changes,unix)
+            f.contexts[ctx].cookies = cookies_json(all)
+            if ctx == 0 { f.unsaved = true }
+            share_cookies(mut f, ctx)
+        }
+        "database" => share_database(mut f, ctx, t, v)
+        "storage_change" => {
+            let origin = j_str(v,"origin")
+            if origin.is_empty() || origin == "null" { return }
+            let old = merge_storage_change(mut f.contexts[ctx],v)
+            if ctx == 0 { f.unsaved = true }
+            let from = host_of(f,t)
+            for i in 0..f.targets.len() {
+                if (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == f.contexts[ctx].id {
+                    let msg = storage_change_frame(origin,storage_change_value(j_at(v,"key")),old.clone(),storage_change_value(j_at(v,"value")),j_str(v,"url"),i != from)
+                    to_page(mut f,i,FRAME_CTL,0,msg)
+                }
+            }
+        }
+        "popup" => {
+            let id = f.contexts[ctx].id.clone()
+            let opener = if j_bool(v, "alone", false) { "" } else { f.targets[t].id.clone() }
+            let _ = open_target(mut f, id, j_str(v, "url"), opener)
+        }
+        "worker" => worker_came(mut f, t.to_u32(), v)
+        "worker_info" => if find_worker(f, j_str(v, "id")) is .Some(w) { worker_moved(mut f, w, j_str(v, "url")) }
+        "worker_gone" => if find_worker(f, j_str(v, "id")) is .Some(w) { worker_went(mut f, w) }
+        "download" | "downloaded" | "progress" => front_download(mut f, ctx, v)
+        "close" => close_target(mut f, t.to_u32())
+        _ => {}
+    }
+}
+
+priv fn reply(mut f: Front, peer: u64, id: i64, sid: str, r: Result<str, CdpError>) needs { std.sys.Poll, Sys } {
+    let text = match r { .Ok(body) => cdp_result(id, sid, body), .Err(e) => cdp_error(id, sid, e) }
+    say(mut f, peer, text)
+}
+
+/// Methods that aren't in a page's hands though a page session may send them.
+priv fn front_method(method: str) -> bool {
+    method.starts_with("Target.") || method.starts_with("Browser.") || method.starts_with("SystemInfo.")
+        || method is "Page.bringToFront" | "Emulation.getScreenInfos" | "Emulation.addScreen" | "Emulation.removeScreen"
+        || method is "Storage.getCookies" | "Storage.setCookies" | "Storage.clearCookies"
+        || method is "Network.getCookies" | "Network.getAllCookies" | "Network.setCookie" | "Network.setCookies"
+        || method is "Network.deleteCookies" | "Network.clearBrowserCookies"
+}
+
+priv struct CommandHeader {
+    id: Option<i64> = .None
+    method: str = ""
+    sid: str = ""
+}
+
+/// Scan and validate the entire envelope, including params, but don't
+/// allocate an owned DOM in the front just to send it to the page.
+/// next_field (not field) preserves last-key-wins. Any ambiguity, e.g.
+/// more nesting than Cursor supports, goes through the normal decoder.
+priv fn command_header(body: [u8]) -> Option<CommandHeader> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let h = CommandHeader {}
+    while c.next_field()? is .Some(field) {
+        if field.key_eq("id") { h.id = .Some(field.value.as_i64()?) }
+        else if field.key_eq("sessionId") { h.sid = field.value.as_str()? }
+        else if field.key_eq("method") { h.method = field.value.as_str()? }
+    }
+    if !c.at_end() || h.sid == "" || h.id.is_none() || h.method == "" || front_method(h.method) { return .None }
+    .Some(move h)
+}
+
+/// Page processes record independently, so arbitrate before forwarding.
+/// The reservation includes starts whose reply has not arrived yet.
+priv fn trace_reserve(mut f: Front, s: u32, method: str, id: i64) fails { CdpError } {
+    // Workers have no page recorder. In particular a suspended service
+    // worker must never need to boot just to reject a tracing command.
+    if f.sessions[s].kind is .Worker | .SharedWorker | .ServiceWorker { fail unknown(method) }
+    if method == "Tracing.start" {
+        for owner in f.sessions {
+            if !owner.live || !owner.tracing || f.targets[owner.target].crashed { continue }
+            if !f.cfg.private_clients || owner.peer == f.sessions[s].peer || owner.target == f.sessions[s].target {
+                fail cdp_fail("Tracing has already been started (possibly in another tab).")
+            }
+        }
+        f.sessions[s].tracing = true
+        f.sessions[s].trace_start = .Some(id)
+    } else {
+        if !f.sessions[s].tracing || f.sessions[s].trace_end.is_some() {
+            fail cdp_fail("Tracing is not started in this session")
+        }
+        f.sessions[s].trace_end = .Some(id)
+    }
+}
+
+priv fn client_message(mut f: Front, peer: u64, move body: Vec<u8>) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let v = std.json.Value.Null
+    let h = command_header(body) ?? .None
+    if h.is_none() {
+        v = std.json.decode_value_bytes(body, 512) catch {
+            std.json.Bad { .. } => { say(mut f, peer, "{\"error\":{\"code\":-32700,\"message\":\"Message must be a valid JSON\"}}"); return }
+        }
+        h = .Some(CommandHeader { id: j_at(v, "id").as_i64(), sid: j_str(v, "sessionId"), method: j_str(v, "method") })
+    }
+    let CommandHeader { id: number, sid, method } = h ?? return
+    let .Some(id) = number else {
+        say(mut f, peer, "{\"error\":{\"code\":-32600,\"message\":\"Message must have integer 'id' property\"}${sid_member(if is_hex(sid) { sid } else { "" })}}")
+        return
+    }
+    let s = f.peers[peer].root
+    if sid != "" {
+        s = f.by_sid.get_cloned(sid) ?? 0
+        if s == 0 || f.sessions[s].peer != peer {
+            say(mut f, peer, cdp_error(id, if is_hex(sid) { sid } else { "" }, CdpError { code: E_SESSION, message: "Session with given id not found." }))
+            return
+        }
+    }
+    if method == "" { reply(mut f, peer, id, sid, .Err(CdpError { code: -32600, message: "Message must have string 'method' property" })); return }
+    let page = f.sessions[s].kind is .Page | .Worker | .SharedWorker | .ServiceWorker | .Iframe
+    if method == "Runtime.runIfWaitingForDebugger" {
+        let t = f.sessions[s].target
+        let held = f.sessions[s].holding
+        f.sessions[s].holding = false
+        reply(mut f, peer, id, sid, .Ok("{}"))
+        if held { if f.sessions[s].worker != NONE_IX { run_worker(mut f, f.sessions[s].worker) } else { maybe_run(mut f, t) } }
+        return
+    }
+    if page && !front_method(method) {
+        let t = f.sessions[s].target.to_u64()
+        if f.targets[t].crashed {
+            if method == "Page.close" { reply(mut f, peer, id, sid, .Ok("{}")); close_target(mut f, t.to_u32()) }
+            else { reply(mut f, peer, id, sid, .Err(cdp_fail("Target crashed"))) }
+            return
+        }
+        // The reply to a trace command decides the reservation. Don't let
+        // another in-flight page command share that request ID.
+        let tracing = method is "Tracing.start" | "Tracing.end"
+        if f.sessions[s].trace_start == .Some(id) || f.sessions[s].trace_end == .Some(id) || tracing && f.sessions[s].asked.contains(id) {
+            reply(mut f, peer, id, sid, .Err(cdp_params("Duplicate pending command id")))
+            return
+        }
+        if tracing {
+            trace_reserve(mut f, s, method, id) catch {
+                CdpError { code, message } => { reply(mut f, peer, id, sid, .Err(CdpError { code, message })); return }
+            }
+        }
+        f.sessions[s].asked.push(id)
+        to_page(mut f, t, FRAME_CDP, s, body)
+        return
+    }
+    // A forwarded command already has its parameters in body. Don't
+    // clone, e.g., a whole upload just to throw the clone away.
+    // A non-page session can receive a method normally handled by a
+    // page. Such a command still needs its params before dispatch here.
+    if v.is_null() { v = std.json.decode_value_bytes(body, 512) ?? return }
+    let params = j_at(v, "params")
+    if method.starts_with("PWA.") {
+        if sid != "" || !f.peers[peer].pipe || f.cfg.private_clients || f.cfg.token != "" {
+            reply(mut f,peer,id,sid,.Err(cdp_fail("Application control requires the local browser pipe")))
+        } else if method == "PWA.install" {
+            install_start(mut f,peer,id,params) catch { CdpError {code,message} => reply(mut f,peer,id,sid,.Err(CdpError {code,message})) }
+        } else {
+            let result = try app_command(mut f,method,params)
+            reply(mut f,peer,id,sid,result)
+        }
+        return
+    }
+    let r = try front_command(mut f, s, method, params)
+    reply(mut f, peer, id, sid, r)
+    // After the answer, as Chrome does it.
+    if r.is_ok() {
+        match method {
+            "Target.closeTarget" => { if find_target(f, j_str(params, "targetId")) is .Some(t) { control(mut f, t.to_u64(), "{\"op\":\"unload\"}"); close_target(mut f, t) } }
+            // One client may not close the browser of the others.
+            "Browser.close" => if f.cfg.private_clients { f.peers[peer].closing = true } else { f.quit = true }
+            _ => {}
+        }
+    }
+}
+
+priv fn is_hex(s: str) -> bool {
+    for c in octets(s) { if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) { return false } }
+    s.len() > 0
+}
+
+priv fn need_context(f: Front, s: u32, params: std.json.Value) -> u64 fails { CdpError } {
+    let peer = f.sessions[s].peer
+    let id = j_str(params, "browserContextId")
+    if id == "" { id = f.peers[peer].home.clone() }
+    if sees(f, peer, id) && find_context(f, id) is .Some(c) { return c }
+    fail cdp_fail("Failed to find browser context with id $id")
+}
+
+priv fn context_of(f: Front, s: u32, params: std.json.Value) -> u64 fails { CdpError } {
+    if j_has(params, "browserContextId") || f.sessions[s].kind is .Browser { return need_context(f, s, params)? }
+    find_context(f, f.targets[f.sessions[s].target].ctx) ?? 0
+}
+
+priv fn need_target(f: Front, s: u32, params: std.json.Value) -> u32 fails { CdpError } {
+    let t = find_target(f, j_str(params, "targetId")) ?? fail cdp_params("No target with given id found")
+    if !sees(f, f.sessions[s].peer, f.targets[t].ctx) { fail cdp_params("No target with given id found") }
+    t
+}
+
+priv fn front_command(mut f: Front, s: u32, method: str, params: std.json.Value) -> str
+    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { CdpError } {
+    if method.starts_with("Extensions.") { return addon_command(mut f,s,method,params)? }
+    match method {
+        "Browser.getVersion" => "{\"protocolVersion\":\"1.3\",\"product\":\"$CDP_PRODUCT\",\"revision\":\"blood-browser $VERSION\",\"userAgent\":${q(agent_of(f))},\"jsVersion\":\"0\"}"
+        "Browser.close" => "{}"
+        "Browser.getWindowForTarget" | "Browser.getWindowBounds" | "Browser.setWindowBounds" | "Browser.setContentsSize"
+        | "Page.bringToFront" | "Emulation.getScreenInfos" | "Emulation.addScreen" | "Emulation.removeScreen" =>
+            desktop_command(mut f,s,method,params)?
+        // Only macOS has a dock. Elsewhere Chrome does nothing either, and the Playwright inspector asks.
+        "Browser.setDockTile" => "{}"
+        "Browser.grantPermissions" | "Browser.setPermission" | "Browser.resetPermissions" => {
+            let ctx = context_of(f, s, params)?
+            apply_grants(mut f, ctx, method, params)?
+            "{}"
+        }
+        "Browser.cancelDownload" => {
+            let ctx = need_context(f, s, params)?
+            front_cancel_download(mut f, ctx, j_str(params, "guid"))
+            "{}"
+        }
+        "Browser.setDownloadBehavior" => {
+            let c = need_context(f, s, params)?
+            f.contexts[c].downloads = params.encode()
+            f.contexts[c].watchers.retain { x => x != s }
+            if j_bool(params, "eventsEnabled", false) { f.contexts[c].watchers.push(s) }
+            "{}"
+        }
+        "Browser.getBrowserCommandLine" => "{\"arguments\":[]}"
+        "SystemInfo.getInfo" => "{\"gpu\":{\"devices\":[],\"driverBugWorkarounds\":[],\"videoDecoding\":[],\"videoEncoding\":[],\"imageDecoding\":[]},\"modelName\":\"\",\"modelVersion\":\"\",\"commandLine\":\"\"}"
+        "SystemInfo.getProcessInfo" => "{\"processInfo\":[]}"
+
+        "Target.setDiscoverTargets" => {
+            let on = j_bool(params, "discover", false)
+            let was = f.sessions[s].discover
+            f.sessions[s].discover = on
+            if on && !was {
+                let filter = read_filter(params)
+                f.sessions[s].seen = filter.clone()
+                if lets(filter, .Browser) { tell(mut f, s, "Target.targetCreated", "{\"targetInfo\":${browser_info(f)}}") }
+                for t in 0..f.targets.len() {
+                    if !f.targets[t].live || !sees(f, f.sessions[s].peer, f.targets[t].ctx) { continue }
+                    for kind in [SessKind.Tab, SessKind.Page] {
+                        if !advertises(f.targets[t],filter,kind) { continue }
+                        let info = target_info(f, t.to_u32(), kind)
+                        tell(mut f, s, "Target.targetCreated", "{\"targetInfo\":$info}")
+                    }
+                }
+                for w in 0..f.workers.len() {
+                    if f.workers[w].live && sees(f, f.sessions[s].peer, f.targets[f.workers[w].target].ctx) && lets(filter, f.workers[w].kind) { tell(mut f, s, "Target.targetCreated", "{\"targetInfo\":${worker_info(f, w.to_u32())}}") }
+                }
+            }
+            "{}"
+        }
+        "Target.setAutoAttach" => {
+            if !j_bool(params, "flatten", false) { fail cdp_params("Only flatten protocol is supported with browser level auto-attach") }
+            f.sessions[s].auto = j_bool(params, "autoAttach", false)
+            f.sessions[s].wait = j_bool(params, "waitForDebuggerOnStart", false)
+            f.sessions[s].filter = read_filter(params)
+            if f.sessions[s].auto { auto_attach(mut f, s) }
+            "{}"
+        }
+        "Target.getBrowserContexts" => {
+            let all: Vec<str> = []
+            let peer = f.sessions[s].peer
+            for i in 1..f.contexts.len() { if f.contexts[i].id != f.peers[peer].home && sees(f, peer, f.contexts[i].id) { all.push("\"${f.contexts[i].id}\"") } }
+            "{\"browserContextIds\":[${std.text.join(all, ",")}],\"defaultBrowserContextId\":\"${f.peers[peer].home}\"}"
+        }
+        "Target.createBrowserContext" => {
+            let id = hex_id()
+            let owner: Option<u64> = if f.cfg.private_clients || j_bool(params, "disposeOnDetach", false) { .Some(f.sessions[s].peer) } else { .None }
+            let home = find_context(f, f.peers[f.sessions[s].peer].home)
+            let browser_insecure = if home is .Some(i) { f.contexts[i].browser_insecure } else { false }
+            f.contexts.push(Context { id: id.clone(), owner, browser_insecure, proxy: j_str(params, "proxyServer"), no_proxy: j_str(params, "proxyBypassList"), storage: Map.new(), names: Map.new() })
+            if shared_driver(f) is .Some(d) { f.drivers[d].contexts.push(id.clone()) }
+            "{\"browserContextId\":\"$id\"}"
+        }
+        "Target.disposeBrowserContext" => {
+            let c = need_context(f, s, params)?
+            if c == 0 || f.contexts[c].id == f.peers[f.sessions[s].peer].home { fail cdp_fail("Failed to find browser context with id ${j_str(params, "browserContextId")}") }
+            dispose_context(mut f, f.contexts[c].id.clone())
+            "{}"
+        }
+        "Target.createTarget" => {
+            let c = need_context(f, s, params)?
+            let id = f.contexts[c].id.clone()
+            let initial = ClientWindow { t:0,width:f.cfg.page.width,height:f.cfg.page.height }
+            let win = parse_bounds(params,initial)?
+            let home = f.peers[f.sessions[s].peer].home.clone()
+            let separate = j_bool(params,"newWindow",false) || j_has(params,"width") || j_has(params,"height") || j_has(params,"windowState") || j_has(params,"left") || j_has(params,"top")
+            let t = open_target(mut f, id, j_str(params, "url"), "") ?? fail cdp_fail("could not start a page process")
+            init_tab(mut f,t,home,win,separate,j_bool(params,"background",false))
+            "{\"targetId\":\"${if j_bool(params, "forTab", false) { f.targets[t].tab } else { f.targets[t].id }}\"}"
+        }
+        "Target.closeTarget" => {
+            if j_str(params,"targetId")==f.browser_id { return "{\"success\":false}" }
+            if visible_worker(f, s, j_str(params, "targetId")) is .Some(w) { control(mut f, f.workers[w].target.to_u64(), "{\"op\":\"worker_close\",\"id\":\"${f.workers[w].id}\"}") }
+            else { let _ = need_target(f, s, params)? }
+            "{\"success\":true}"
+        }
+        "Target.activateTarget" => { let t = need_target(f,s,params)?; activate_tab(mut f,t); "{}" }
+        "Target.getTargets" => {
+            let filter = read_filter(params)
+            let all: Vec<str> = []
+            if lets(filter, .Browser) { all.push(browser_info(f)) }
+            for t in 0..f.targets.len() {
+                if !f.targets[t].live || !sees(f, f.sessions[s].peer, f.targets[t].ctx) { continue }
+                for kind in [SessKind.Tab, SessKind.Page] { if advertises(f.targets[t],filter,kind) { all.push(target_info(f, t.to_u32(), kind)) } }
+            }
+            for w in 0..f.workers.len() { if f.workers[w].live && sees(f, f.sessions[s].peer, f.targets[f.workers[w].target].ctx) && lets(filter, f.workers[w].kind) { all.push(worker_info(f, w.to_u32())) } }
+            "{\"targetInfos\":[${std.text.join(all, ",")}]}"
+        }
+        "Target.openDevTools" | "Target.getDevToolsTarget" => {
+            let t = need_target(f,s,params)?
+            let i = if method == "Target.openDevTools" {
+                open_inspector(mut f,t) ?? fail cdp_fail("Could not open DevTools for this target")
+            } else { inspector_of(f,t) ?? return "{}" }
+            "{\"targetId\":\"${f.targets[i].id}\"}"
+        }
+        "Target.getTargetInfo" => {
+            let id = j_str(params, "targetId")
+            if id == "" && f.sessions[s].kind is .Browser || id == f.browser_id { return "{\"targetInfo\":${browser_info(f)}}" }
+            if visible_worker(f, s, id) is .Some(w) { return "{\"targetInfo\":${worker_info(f, w)}}" }
+            if id == "" && f.sessions[s].worker != NONE_IX { return "{\"targetInfo\":${worker_info(f, f.sessions[s].worker)}}" }
+            let t = if id == "" { f.sessions[s].target } else { need_target(f, s, params)? }
+            let kind = if id == f.targets[t].tab || (id == "" && f.sessions[s].kind is .Tab) { SessKind.Tab } else { SessKind.Page }
+            "{\"targetInfo\":${target_info(f, t, kind)}}"
+        }
+        "Target.attachToTarget" => {
+            if !j_bool(params, "flatten", false) { fail cdp_params("Only flat sessions are supported: pass flatten: true") }
+            if visible_worker(f, s, j_str(params, "targetId")) is .Some(w) { let n = attach_worker(mut f, s, w, false); return "{\"sessionId\":\"${f.sessions[n].sid}\"}" }
+            let t = need_target(f, s, params)?
+            let kind = if j_str(params, "targetId") == f.targets[t].tab { SessKind.Tab } else { SessKind.Page }
+            let n = attach(mut f, s, t, kind, false)
+            "{\"sessionId\":\"${f.sessions[n].sid}\"}"
+        }
+        "Target.attachToBrowserTarget" => {
+            let sid = hex_id()
+            let peer = f.sessions[s].peer
+            let _ = new_session(mut f, sid, .Browser, peer, 0, s)
+            tell(mut f, s, "Target.attachedToTarget", "{\"sessionId\":\"$sid\",\"targetInfo\":${browser_info(f)},\"waitingForDebugger\":false}")
+            "{\"sessionId\":\"$sid\"}"
+        }
+        "Target.detachFromTarget" => {
+            let sid = j_str(params, "sessionId")
+            let x = f.by_sid.get_cloned(sid) ?? 0
+            if x == 0 || f.sessions[x].peer != f.sessions[s].peer { fail cdp_params("No session with given id") }
+            end_session(mut f, x, true)
+            "{}"
+        }
+        "Target.setRemoteLocations" | "Target.autoAttachRelated" => "{}"
+
+        _ if method.starts_with("Storage.") || method.starts_with("Network.") => storage_command(mut f, s, method, params)?
+        // The browser itself has nothing to say in these domains, but libraries turn them on for every session.
+        "Security.setIgnoreCertificateErrors" => {
+            // A private client's browser is its visible contexts only.
+            // Never apply a CDP exception to a native WebDriver session.
+            let peer = f.sessions[s].peer
+            let ignore = j_bool(params, "ignore", false)
+            for i in 0..f.contexts.len() {
+                let id = f.contexts[i].id.clone()
+                if sees(f, peer, id) { browser_tls(mut f, i, ignore) }
+            }
+            "{}"
+        }
+        _ => fail CdpError { code: E_METHOD, message: "'$method' wasn't found" }
+    }
+}
+
+/// A script in the process of target `at` opened a window, number `win` there.
+priv fn window_came(mut f: Front, at: u64, win: u32, body: [u8]) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let v = std.json.decode_value_bytes(body, 32) catch { std.json.Bad { .. } => return }
+    if j_str(v, "op") != "window" { return }
+    let n = f.targets.len()
+    f.targets.push(Target {
+        id: j_str(v, "id"), tab: hex_id(), ctx: f.targets[at].ctx.clone(), opener: j_str(v, "opener"), url: if j_bool(v,"pending",false) { "" } else { "about:blank" }
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), host: .Some(at), win
+    })
+    announce(mut f, n)
+}

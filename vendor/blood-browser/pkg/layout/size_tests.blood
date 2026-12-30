@@ -1,0 +1,48 @@
+namespace layout
+
+test "calc-size resolves automatic block, intrinsic width and flex-basis independently" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    let a = d.create_element("section")
+    let b = d.create_element("p")
+    let c = d.create_element("article")
+    let f = d.create_element("span")
+    d.append(d.root,root)
+    d.append(root,a)
+    d.append(a,b)
+    d.append(root,c)
+    d.append(c,f)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("""
+    section {width:calc-size(max-content, size / 2);height:calc-size(auto, size + 8px);padding:4px}
+    p {width:100px;height:20px;margin:0}
+    article {display:flex;width:calc-size(auto, size * 0.5)}
+    span {flex-basis:calc-size(auto, size + 10px);width:20px;min-width:0}
+    ""","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:400.0,h:300.0 } })
+    assert rect(t,a.ix).w == 58.0 && rect(t,a.ix).h == 36.0
+    assert rect(t,c.ix).w == 200.0
+    assert rect(t,f.ix).w == 30.0
+}
+
+test "calc-size flex minimum applies after taking the specified and content minimum" {
+    let d = dom.Document.new()
+    let h = d.create_element("main")
+    d.append(d.root,h)
+    let item = d.create_element("div")
+    d.append(h,item)
+    let child = d.create_element("p")
+    d.append(item,child)
+    let db = fonts.FontDb.new()
+    for axis in ["row","column"] {
+        let engine = css.Engine.new(css.Media {})
+        let src = "main{display:flex;flex-direction:$axis;width:0;height:0}div{width:80px;height:80px;min-width:calc-size(auto, size + 40px);min-height:calc-size(auto, size + 40px)}p{width:60px;height:60px;margin:0}"
+        engine.set_sheets([css.parse_sheet(src,"")])
+        let s = engine.style_all(mut d)
+        let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:300.0,h:200.0 } })
+        let r = rect(t,item.ix)
+        if axis == "row" { assert r.w == 100.0 } else { assert r.h == 100.0 }
+    }
+}

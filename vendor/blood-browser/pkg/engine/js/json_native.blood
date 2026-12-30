@@ -1,0 +1,1615 @@
+namespace js
+
+priv const RAW_JSON: u32 = 90
+
+priv fn install_json(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: json_dispatch })
+    let obj = rt.new_object()
+    rt.set_tag(obj, "JSON")
+    rt.install(obj, m, [
+        Def { name: "parse", id: 0, len: 2 }, Def { name: "stringify", id: 1, len: 3 }
+        Def { name: "rawJSON", id: 2, len: 1 }, Def { name: "isRawJSON", id: 3, len: 1 }
+    ])
+    rt.define_global("JSON", obj)
+}
+
+priv fn json_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = json_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = result
+    true
+}
+
+priv fn json_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let arg = rt.arg(a, 0)
+    if id == 0 && a.argc == 1 && arg.is_string() {
+        let fast = json_parse_latin_fast(mut rt, arg)?
+        if !fast.is_empty() { return fast }
+    }
+    if id == 1 { return json_stringify(mut rt, arg, rt.arg(a, 1), rt.arg(a, 2))? }
+    if id == 3 { return Value.bool(rt.is_state(arg, RAW_JSON)) }
+    let text = rt.to_string(arg)?
+    if id == 0 && !rt.is_callable(rt.arg(a, 1)) {
+        let fast = json_parse_latin_fast(mut rt, text)?
+        if !fast.is_empty() { return fast }
+    }
+    let b = rt.to_wtf8(text)
+    js.json.validate(b) catch { js.json.Bad { .. } => { let said = json_message(b); fail rt.syntax_error(said) } }
+    if id == 2 {
+        let t = json_token(mut rt, b, 0)?
+        if t.start != 0 || t.end != b.len() || t.kind is .Object | .Array { fail rt.syntax_error("Expected a JSON primitive") }
+        let raw = rt.new_state_object(NULL, RAW_JSON, [text])
+        let k = rt.key("rawJSON")
+        rt.define_flags(raw, k, text, ENUMERABLE)
+        let _ = rt.prevent_extensions(raw.ix())?
+        return raw
+    }
+    json_parse(mut rt, b, rt.arg(a, 1))?
+}
+
+priv fn json_token(mut rt: Runtime, b: [u8], at: u64) -> js.json.Token fails { Throw } {
+    js.json.scan(b, at) catch { js.json.Bad { .. } => fail rt.syntax_error("Invalid JSON") }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct JsonPlace { holder: u32, key: u64 }
+
+@derive(Copy)
+priv struct JsonSource { value: Value, start: u64, end: u64 }
+
+/// The grammar is already checked. Build directly into the JS heap, keeping
+/// only open containers, and only retain source ranges if there's a reviver.
+priv fn json_parse(mut rt: Runtime, b: [u8], reviver: Value, response: u64 = 0) -> Value fails { Throw } {
+    let revive = rt.is_callable(reviver)
+    let sources: Map<JsonPlace, JsonSource> = []
+    let root = rt.new_object()
+    let empty = rt.key("")
+    let stack: Vec<Value> = []
+    let holder = root
+    let key = empty
+    let scratch: Vec<u16> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let t = json_token(mut rt, b, at)?
+        at = t.end
+        // The validator has already established that this is a property
+        // name. Repeated ASCII keys usually already have an atom; don't
+        // allocate another string just to find it. Index keys still go
+        // through key_of, as do escapes and non-ASCII text.
+        if t.kind == .String && !t.escaped && key.bits == 0 && holder != root && rt.class_of(holder) != CLASS_ARRAY {
+            let name = b[t.start + 1..t.end - 1]
+            if is_ascii(name) && rt.find_key(name) is .Some(k) { key = k; continue }
+        }
+        let v = match t.kind {
+            .Eof => break
+            .Comma | .Colon => continue
+            .EndObject | .EndArray => { holder = stack.pop() ?? root; continue }
+            .Object => rt.new_object()
+            .Array => rt.new_array([])
+            .Null => NULL, .True => TRUE, .False => FALSE
+            .Number => Value.num(js.num.decimal_value(b, t.start, t.end))
+            .String => {
+                if !t.escaped { rt.str_wtf8(b[t.start + 1..t.end - 1]) } else {
+                    scratch.clear()
+                    js.json.unquote(b[t.start..t.end], mut scratch) catch { js.json.Bad { .. } => fail rt.syntax_error("Invalid string") }
+                    rt.str_utf16(scratch)
+                }
+            }
+        }
+        let array = rt.class_of(holder) == CLASS_ARRAY
+        if array {
+            key = Key.index(rt.array_len(holder.ix()))
+            rt.array_push(holder, v)
+        } else {
+            if holder != root && key.bits == 0 { key = rt.key_of(v); continue }
+            rt.define(holder, key, v)
+        }
+        if response != 0 && v.is_string() { rt.tag_response(v, response) }
+        if revive && !v.is_object() {
+            sources.insert(JsonPlace { holder: holder.ix(), key: key.bits }, JsonSource { value: v, start: t.start, end: t.end })
+        }
+        key = Key { bits: 0 }
+        if v.is_object() { stack.push(holder); holder = v }
+        if rt.debt >= rt.heap_limit { rt.poll()? }
+    }
+    if !revive { return rt.get(root, empty)? }
+    json_revive(mut rt, root, empty, reviver, b, sources)?
+}
+
+priv fn enumerable_names(mut rt: Runtime, obj: Value) -> Vec<Key> fails { Throw } {
+    let result: Vec<Key> = []
+    let keys = rt.own_keys(obj.ix())?
+    for k in keys {
+        if k.is_symbol() { continue }
+        if rt.get_own(obj.ix(), k)? is .Some(d) && (d.flags & ENUMERABLE) != 0 { result.push(k) }
+    }
+    result
+}
+
+priv fn json_revive(mut rt: Runtime, obj: Value, key: Key, reviver: Value, b: [u8], sources: Map<JsonPlace, JsonSource>) -> Value fails { Throw } {
+    if rt.nesting >= MAX_DATA_NESTING { fail rt.range_error("Maximum call stack size exceeded") }
+    rt.nesting += 1
+    defer { rt.nesting -= 1 }
+    let v = rt.get(obj, key)?
+    let context = rt.new_object()
+    if v.is_object() {
+        let array = rt.is_array(v)?
+        let keys: Vec<Key> = if array { [] } else { enumerable_names(mut rt, v)? }
+        let n = if array { rt.length_of(v)? } else { keys.len() }
+        for i in 0..n {
+            let k = if array { rt.key_at(i) } else { keys[i] }
+            let child = json_revive(mut rt, v, k, reviver, b, sources)?
+            if child.is_undefined() { let _ = rt.delete(v, k)? }
+            else { let _ = rt.define_own(v.ix(), k, Desc.data(child, PLAIN))? }
+        }
+    } else if sources.lookup(JsonPlace { holder: obj.ix(), key: key.bits }) is .Some(src) && rt.same_value(v, src.value) {
+        let text = rt.str_wtf8(b[src.start..src.end])
+        let k = rt.key("source")
+        rt.define(context, k, text)
+    }
+    let name = rt.key_value(key)
+    rt.call(reviver, obj, [name, v, context])?
+}
+
+priv struct JsonWriter {
+    out: std.bytes.Bytes, gap: Vec<u8>, path: Vec<Value>
+    replacer: Value, filter: bool, names: Vec<Key>
+    // One shape per serialization, no JS values kept between rows.
+    record: u32 = 0, collection: u64 = 0, parent_shape: u32 = 0
+    headers: std.bytes.Bytes = std.bytes.Bytes.new()
+    offsets: [u32; 9] = [0; 9]
+}
+
+priv fn json_stringify(mut rt: Runtime, v: Value, replacer: Value, space: Value) -> Value fails { Throw } {
+    if replacer.is_undefined() && space.is_undefined() && rt.class_of(v) == CLASS_ARRAY {
+        let direct = json_stringify_dense_direct(mut rt, v)?
+        if !direct.is_empty() { return direct }
+    }
+    let callable = rt.is_callable(replacer)
+    let filter = !callable && rt.is_array(replacer)?
+    let names: Vec<Key> = []
+    if filter {
+        let count = rt.length_of(replacer)?
+        let seen: Set<u64> = []
+        for i in 0..count {
+            if i % 1024 == 0 { rt.poll()? }
+            let idx = rt.key_at(i)
+            let x = rt.get(replacer, idx)?
+            if x.is_number() || x.is_string() || rt.class_of(x) is CLASS_STRING | CLASS_NUMBER {
+                let s = rt.to_string(x)?
+                let k = rt.key_of(s)
+                if seen.insert(k.bits) { names.push(k) }
+            }
+        }
+    }
+    let pad = match rt.class_of(space) {
+        CLASS_NUMBER => Value.num(rt.to_number(space)?)
+        CLASS_STRING => rt.to_string(space)?
+        _ => space
+    }
+    let gap: Vec<u8> = []
+    if pad.is_number() { gap = Vec.filled(std.num.min(10, pad.as_num().to_u64()), 32) }
+    if pad.is_string() {
+        let prefix = rt.substring(pad, 0, std.num.min(rt.str_len(pad), 10))
+        gap = rt.to_wtf8(prefix)
+    }
+    let w = JsonWriter { out: std.bytes.Bytes.new(), gap, path: [], replacer: if callable { replacer } else { UNDEFINED }, filter, names }
+    let root = rt.new_object()
+    let empty = rt.key("")
+    rt.define(root, empty, v)
+    if !json_write(mut rt, mut w, root, empty)? { return UNDEFINED }
+    rt.str_wtf8(w.out)
+}
+
+priv fn json_indent(mut w: JsonWriter) {
+    if !w.gap.is_empty() {
+        w.out.push_byte('\n')
+        for i in 0..w.path.len() { w.out.push_bytes(w.gap) }
+    }
+}
+
+/// No less than the bytes `json_quote` writes, and exact for plain ASCII.
+priv fn quoted_size(rt: Runtime, c: Chars) -> u64 {
+    let n: u64 = 2
+    for i in 0u32..c.len {
+        let u = rt.unit(c, i)
+        n += if u < 32 || (u >= 0xd800 && u <= 0xdfff) { 6 } else if u < 128 && u != '"' && u != '\\' { 1 } else if u < 2048 { 2 } else { 3 }
+    }
+    n
+}
+
+priv fn json_quote(mut rt: Runtime, mut w: JsonWriter, v: Value) {
+    let c = rt.chars(v)
+    if c.wide { js.json.quote(mut w.out, rt.units(c)) } else { js.json.quote_latin1(mut w.out, rt.narrow(c)) }
+}
+
+priv fn json_write(mut rt: Runtime, mut w: JsonWriter, obj: Value, k: Key, slot: u32 = 0) -> bool fails { Throw } {
+    let v = if slot != 0 { rt.val(slot) } else { rt.get(obj, k)? }
+    if v.is_object() || v.is_bigint() {
+        let method = rt.get(v, js.sym.TO_JSON)?
+        if rt.is_callable(method) {
+            let name = rt.key_value(k)
+            v = rt.call(method, v, [name])?
+        }
+    }
+    if !w.replacer.is_undefined() {
+        let name = rt.key_value(k)
+        v = rt.call(w.replacer, obj, [name, v])?
+    }
+    match rt.class_of(v) {
+        CLASS_NUMBER => { v = Value.num(rt.to_number(v)?) }
+        CLASS_STRING => { v = rt.to_string(v)? }
+        CLASS_BOOLEAN | CLASS_BIGINT => { v = rt.hidden(v, 0) }
+        _ => {}
+    }
+    if v.is_string() {
+        let c = rt.chars(v)
+        if c.len > 1_048_576 { rt.room(quoted_size(rt, c))? }
+        json_quote(mut rt, mut w, v)
+    }
+    else if v.is_int() { json_integer(mut w.out, v.as_int()) }
+    else if v.is_number() {
+        if v.as_num().is_finite() { w.out.push_str(js.num.to_text(v.as_num())) } else { w.out.push_str("null") }
+    } else if v.is_null() { w.out.push_str("null") }
+    else if v.is_bool() { w.out.push_str(if v == TRUE { "true" } else { "false" }) }
+    else if v.is_bigint() { fail rt.type_error("Cannot serialize BigInt") }
+    else if rt.is_state(v, RAW_JSON) {
+        let raw = rt.to_wtf8(rt.hidden(v, 1))
+        w.out.push_bytes(raw)
+    } else if !v.is_object() || rt.is_callable(v) { return false }
+    else { json_container(mut rt, mut w, v)? }
+    if w.out.len() > std.num.min(MAX_STRING.to_u64(), rt.heap_limit) { fail rt.range_error("JSON output too long") }
+    true
+}
+
+/// A record of primitive values cannot run a getter or toJSON while we
+/// visit it. Its shape is the ordered key list. Check the entire record
+/// before writing anything: even a nested object could mutate its parent.
+priv fn json_record(rt: Runtime, v: Value) -> u32 {
+    let o = v.ix()
+    if rt.kind_of(o) != CLASS_OBJECT || rt.heap[o] & HF_LAZY != 0 || rt.elems(o) != 0 { return 0 }
+    let shape = rt.shape_of(o)
+    let s = rt.shapes[shape]
+    if s.flags & (SF_DICT | SF_INDEXES) != 0 { return 0 }
+    for i in 0u32..s.count {
+        let p = rt.prop_at(shape, i)
+        if p.key >> 48 != TAG_STRING || p.flags & (ENUMERABLE | ACCESSOR) != ENUMERABLE { return 0 }
+        let x = rt.val(rt.slot_at(o, shape, p.slot))
+        if x.is_object() || x.is_bigint() { return 0 }
+    }
+    shape
+}
+
+/// Repeated compact records: keep the quoted property names of one
+/// immutable shape. The outer property lookup (including toJSON) has
+/// already run. Validate every value *before* producing any output.
+priv fn compact_row(mut rt: Runtime, mut w: JsonWriter, obj: Value) -> bool fails { Throw } {
+    let o = obj.ix()
+    if rt.kind_of(o) != CLASS_OBJECT || rt.heap[o] & HF_LAZY != 0 || rt.elems(o) != 0 { return false }
+    let shape = rt.shape_of(o)
+    let s = rt.shapes[shape]
+    if s.count == 0 || s.count > 8 || s.hidden != 0 || s.count > s.inline_slots || s.flags & (SF_DICT | SF_INDEXES) != 0 { return false }
+    if w.record != shape || w.collection != rt.gc_count {
+        w.record = 0
+        w.headers.clear()
+        for i in 0u32..s.count {
+            let p = rt.prop_at(shape, i)
+            if p.key >> 48 != TAG_STRING || p.slot != i || p.flags & (ENUMERABLE | ACCESSOR) != ENUMERABLE { return false }
+            let name = rt.chars(Value { bits: p.key })
+            if name.wide || name.len > 64 { return false }
+            w.headers.push_byte(if i == 0 { '{' } else { ',' })
+            js.json.quote_latin1(mut w.headers, rt.narrow(name))
+            w.headers.push_byte(':')
+            w.offsets[i+1] = w.headers.len().to_u32()
+        }
+        w.record = shape
+        w.collection = rt.gc_count
+        // Certify an absent toJSON on an ordinary one-hop prototype.
+        // Dictionaries can change in place and never qualify.
+        w.parent_shape = 0
+        if s.proto == rt.proto(P_OBJECT).ix() && rt.heap[s.proto] & HF_LAZY == 0 &&
+            rt.find_prop(shape, js.sym.TO_JSON) == NIL {
+            let parent = rt.shape_of(s.proto)
+            if rt.shapes[parent].proto == 0 && rt.shapes[parent].flags & SF_DICT == 0 &&
+                rt.find_prop(parent, js.sym.TO_JSON) == NIL { w.parent_shape = parent }
+        }
+    }
+    let values: [Value; 8] = [UNDEFINED; 8]
+    for i in 0u32..s.count {
+        let v = rt.val(o+2+i)
+        if !(v.is_int() || v.is_bool() || v.is_null() || (v.is_string() && rt.str_len(v) <= 1_048_576)) { return false }
+        values[i] = v
+    }
+    rt.poll()?
+    for i in 0u32..s.count {
+        w.out.push_bytes(w.headers.view_range(w.offsets[i].to_u64(), w.offsets[i+1].to_u64()))
+        let v = values[i]
+        if v.is_int() { json_integer(mut w.out, v.as_int()) }
+        else if v.is_string() { json_quote(mut rt, mut w, v) }
+        else { w.out.push_str(if v == TRUE { "true" } else if v == FALSE { "false" } else { "null" }) }
+        if w.out.len() > std.num.min(MAX_STRING.to_u64(), rt.heap_limit) { fail rt.range_error("JSON output too long") }
+    }
+    w.out.push_byte('}')
+    true
+}
+
+priv fn json_container(mut rt: Runtime, mut w: JsonWriter, v: Value) fails { Throw } {
+    if w.path.contains(v) { fail rt.type_error("Converting circular structure to JSON") }
+    if rt.nesting >= MAX_DATA_NESTING { fail rt.range_error("Maximum call stack size exceeded") }
+    rt.nesting += 1
+    defer { rt.nesting -= 1 }
+    if w.gap.is_empty() && !w.filter && w.replacer.is_undefined() && compact_row(mut rt, mut w, v)? { return }
+    let array = rt.is_array(v)?
+    let shape = if array || w.filter || !w.replacer.is_undefined() { 0 } else { json_record(rt, v) }
+    let keys: Vec<Key> = if array || w.filter || shape != 0 { [] } else { enumerable_names(mut rt, v)? }
+    let count = if array { rt.length_of(v)? } else if w.filter { w.names.len() }
+        else if shape != 0 { rt.shapes[shape].count.to_u64() } else { keys.len() }
+    w.path.push(v)
+    w.out.push_byte(if array { '[' } else { '{' })
+    let any = false
+    let dense = array && !w.filter && w.gap.is_empty() && w.replacer.is_undefined() && rt.class_of(v) == CLASS_ARRAY
+    let done = 0u64
+    for i in 0..count {
+        if i < done { continue }
+        if i % 1024 == 0 { rt.poll()? }
+        // The first record prepared a checked key list. No names or
+        // values survive outside this one stringify. A miss continues
+        // at the first unread row, never replaying an observable hook.
+        if i == 1 && dense && count >= 8 && count <= 1024 && w.path.len() == 1 &&
+            w.record != 0 && w.parent_shape != 0 && w.collection == rt.gc_count &&
+            rt.nesting < MAX_DATA_NESTING && w.out.len()+1048576 < rt.heap_limit &&
+            w.out.len()+1048576 < MAX_STRING {
+            done = write_dense_rows(mut rt, mut w, v, count)?
+            if i < done { continue }
+        }
+        let slot: u32 = 0
+        let k = if shape != 0 {
+            let p = rt.prop_at(shape, i.to_u32())
+            slot = rt.slot_at(v.ix(), shape, p.slot)
+            Key { bits: p.key }
+        } else if array { rt.key_at(i) } else if w.filter { w.names[i] } else { keys[i] }
+        let checkpoint = w.out.len()
+        if any { w.out.push_byte(',') }
+        json_indent(mut w)
+        if !array {
+            let name = rt.key_value(k)
+            json_quote(mut rt, mut w, name)
+            w.out.push_byte(':')
+            if !w.gap.is_empty() { w.out.push_byte(' ') }
+        }
+        // The array or its prototype could have changed on the last
+        // general-path element. Check again before every direct read.
+        if dense && w.parent_shape != 0 && w.record != 0 && w.collection == rt.gc_count && rt.nesting < MAX_DATA_NESTING {
+            let list = rt.elems(v.ix())
+            if i < rt.list_cap(list) {
+                let x = rt.list_get(list, i.to_u32())
+                if x.is_object() && rt.shape_of(x.ix()) == w.record &&
+                    rt.shape_of(rt.shapes[w.record].proto) == w.parent_shape && !w.path.contains(x) &&
+                    compact_row(mut rt, mut w, x)? {
+                    if w.out.len() > std.num.min(MAX_STRING.to_u64(), rt.heap_limit) { fail rt.range_error("JSON output too long") }
+                    any = true
+                    continue
+                }
+            }
+        }
+        if !json_write(mut rt, mut w, v, k, slot)? {
+            if !array { w.out.truncate(checkpoint); continue }
+            w.out.push_str("null")
+        }
+        any = true
+        if w.out.len() > rt.heap_limit { fail rt.range_error("JSON output too long") }
+    }
+    w.path.truncate(w.path.len() - 1)
+    if any { json_indent(mut w) }
+    w.out.push_byte(if array { ']' } else { '}' })
+}
+
+/// Two to four decimal digits in a single packed little-endian write.
+/// Other integers still use the ordinary signed decimal writer.
+@inline
+priv fn json_integer(mut out: std.bytes.Bytes, x: i32) {
+    let v = x.to_u32()
+    if v < 10 { out.push_byte(48 + v.to_u8()); return }
+    if v >= 10000 { out.push_i64(x.to_i64()); return }
+    let low = 0x3030 + (((v/10)%10) | ((v%10)<<8))
+    if v < 100 { out.push_u16_le(low.to_u16()); return }
+    let high = v/100
+    if high < 10 { out.push_u24_le((48+high) | (low<<8)); return }
+    out.push_u32_le((0x3030 + ((high/10) | ((high%10)<<8))) | (low<<16))
+}
+
+/// Reject non-ASCII, controls and either escape. Comparing complete
+/// words (including a possibly overlapping final word) avoids a second
+/// byte-at-a-time quote loop. Only use this for small flat strings.
+@inline(always)
+@overflow(wrap)
+priv fn json_plain_word(w: u64) -> bool {
+    let quote = w ^ 0x2222_2222_2222_2222
+    let slash = w ^ 0x5C5C_5C5C_5C5C_5C5C
+    (w | (w-0x2020_2020_2020_2020) |
+        (quote-0x0101_0101_0101_0101) | (slash-0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080 == 0
+}
+
+@inline(never)
+priv fn write_dense_rows(mut rt: Runtime, mut w: JsonWriter, array: Value, count: u64) -> u64 fails { Throw } {
+    let list = rt.elems(array.ix())
+    if count > rt.list_cap(list) || count > rt.array_len(array.ix()) { return 1 }
+    let shape = w.record
+    let s = rt.shapes[shape]
+    if s.proto != rt.proto(P_OBJECT).ix() || rt.shape_of(s.proto) != w.parent_shape ||
+        s.flags & (SF_DICT|SF_INDEXES) != 0 || s.hidden != 0 || s.count > s.inline_slots || s.count > 8 { return 1 }
+    let headers:[u64;16] = [0;16]
+    for i in 0u32..s.count {
+        let start = w.offsets[i].to_u64()
+        let n = w.offsets[i+1].to_u64()-start
+        if n > 16 { return 1 }
+        let bytes = w.headers.view_range(start,start+n)
+        for j in 0..n { headers[2*i.to_u64()+j/8] |= bytes[j].to_u64() << (8*(j%8)) }
+    }
+    for i in 1u64..count {
+        let x = rt.heap[list.to_u64()+1+i]
+        if x>>48 != TAG_OBJECT { return i }
+        let o = x.to_u32()
+        let h = rt.heap[o]
+        if h.to_u32() != shape || (h>>32).to_u8() != CLASS_OBJECT || h & HF_LAZY != 0 ||
+            rt.heap[o+1].to_u32() != 0 { return i }
+        // No callbacks, flattening or JS heap allocation here; the
+        // ordinary path handles every unsupported or escaping value.
+        let saved = w.out.len()
+        w.out.push_byte(',')
+        for j in 0u32..s.count {
+            let at = w.out.len()
+            let len = (w.offsets[j+1]-w.offsets[j]).to_u64()
+            let v = Value { bits:rt.heap[o+2+j] }
+            w.out.push_u64_le(headers[2*j])
+            if len > 8 { w.out.push_u64_le(headers[2*j+1]) }
+            if len&7 != 0 { w.out.truncate(at+len) }
+            if v.is_int() { json_integer(mut w.out,v.as_int()) }
+            else if v.is_bool() || v.is_null() {
+                if v == TRUE { w.out.push_u32_le(0x65757274) }
+                else if v == FALSE { w.out.push_u32_le(0x736C6166); w.out.push_byte('e') }
+                else { w.out.push_u32_le(0x6C6C756E) }
+            } else if v.is_string() {
+                let cell = v.ix()
+                let head = rt.heap[cell]
+                let n = head.to_u32().to_u64()
+                if head & (HF_ROPE|HF_WIDE) != 0 || n > 128 {
+                    w.out.truncate(saved)
+                    return i
+                }
+                let pos = rt.heap[cell+1].to_u32().to_u64()
+                if n < 8 {
+                    for ci in 0..n {
+                        let ch = rt.latin[pos + ci]
+                        if ch < 32 || ch >= 128 || ch == '"' || ch == '\\' {
+                            w.out.truncate(saved)
+                            return i
+                        }
+                    }
+                } else {
+                    let checked = 0u64
+                    loop {
+                        if !json_plain_word(std.bytes.load_u64_le(rt.latin,pos+checked)) {
+                            w.out.truncate(saved)
+                            return i
+                        }
+                        if checked+8 >= n { break }
+                        checked = std.num.min(checked+8,n-8)
+                    }
+                }
+                w.out.push_byte('"')
+                w.out.push_bytes(rt.latin[pos..pos+n])
+                w.out.push_byte('"')
+            } else {
+                w.out.truncate(saved)
+                return i
+            }
+        }
+        w.out.push_byte('}')
+        if i & 255 == 0 { rt.poll()? }
+    }
+    if rt.host.o.timings { rt.host.clock.add("js packed records #n",count-1) }
+    count
+}
+
+@derive(Copy)
+priv struct JsonStrPlan {
+    fcount: u32 = 0
+    hpos: u32 = 0
+    est_row: u32 = 0
+    hbuf: [u8; 128] = [0; 128]
+    hoff: [u32; 8] = [0; 8]
+    hlen: [u32; 8] = [0; 8]
+}
+
+priv const DEC2_U16: [u16; 100] = [
+    0x3030u16, 0x3130u16, 0x3230u16, 0x3330u16, 0x3430u16, 0x3530u16, 0x3630u16, 0x3730u16, 0x3830u16, 0x3930u16, 0x3031u16, 0x3131u16, 0x3231u16, 0x3331u16, 0x3431u16, 0x3531u16, 0x3631u16, 0x3731u16, 0x3831u16, 0x3931u16, 0x3032u16, 0x3132u16, 0x3232u16, 0x3332u16, 0x3432u16, 0x3532u16, 0x3632u16, 0x3732u16, 0x3832u16, 0x3932u16, 0x3033u16, 0x3133u16, 0x3233u16, 0x3333u16, 0x3433u16, 0x3533u16, 0x3633u16, 0x3733u16, 0x3833u16, 0x3933u16, 0x3034u16, 0x3134u16, 0x3234u16, 0x3334u16, 0x3434u16, 0x3534u16, 0x3634u16, 0x3734u16, 0x3834u16, 0x3934u16, 0x3035u16, 0x3135u16, 0x3235u16, 0x3335u16, 0x3435u16, 0x3535u16, 0x3635u16, 0x3735u16, 0x3835u16, 0x3935u16, 0x3036u16, 0x3136u16, 0x3236u16, 0x3336u16, 0x3436u16, 0x3536u16, 0x3636u16, 0x3736u16, 0x3836u16, 0x3936u16, 0x3037u16, 0x3137u16, 0x3237u16, 0x3337u16, 0x3437u16, 0x3537u16, 0x3637u16, 0x3737u16, 0x3837u16, 0x3937u16, 0x3038u16, 0x3138u16, 0x3238u16, 0x3338u16, 0x3438u16, 0x3538u16, 0x3638u16, 0x3738u16, 0x3838u16, 0x3938u16, 0x3039u16, 0x3139u16, 0x3239u16, 0x3339u16, 0x3439u16, 0x3539u16, 0x3639u16, 0x3739u16, 0x3839u16, 0x3939u16
+]
+
+@inline
+@overflow(wrap)
+priv fn slice_write_i32(mut buf: [u8], bp0: u64, x: i32) -> u64 {
+    let bp = bp0
+    let v: u32 = if x < 0 {
+        buf[bp] = 45u8
+        bp += 1
+        (0i64 - x.to_i64()).to_u32()
+    } else { x.to_u32() }
+    if v < 10 {
+        buf[bp] = 48u8 + v.to_u8()
+        return bp + 1
+    }
+    if v < 100 {
+        std.bytes.store_u16_le_slice(mut buf, bp, DEC2_U16[v.to_u64()])
+        return bp + 2
+    }
+    if v < 1000 {
+        let q = v / 100
+        let r = (v - q * 100).to_u64()
+        buf[bp] = 48u8 + q.to_u8()
+        std.bytes.store_u16_le_slice(mut buf, bp + 1, DEC2_U16[r])
+        return bp + 3
+    }
+    if v < 10000 {
+        let q = (v / 100).to_u64()
+        let r = (v - q.to_u32() * 100).to_u64()
+        std.bytes.store_u32_le_slice(mut buf, bp, DEC2_U16[q].to_u32() | (DEC2_U16[r].to_u32() << 16))
+        return bp + 4
+    }
+    if v < 100000 {
+        let top = v / 10000
+        let rem = v - top * 10000
+        let q = (rem / 100).to_u64()
+        let r = (rem - q.to_u32() * 100).to_u64()
+        buf[bp] = 48u8 + top.to_u8()
+        std.bytes.store_u32_le_slice(mut buf, bp + 1, DEC2_U16[q].to_u32() | (DEC2_U16[r].to_u32() << 16))
+        return bp + 5
+    }
+    let tmp: [u8; 12] = [0; 12]
+    let k: u64 = 0
+    while v > 0 {
+        tmp[k] = 48u8 + (v % 10).to_u8()
+        v /= 10
+        k += 1
+    }
+    while k > 0 {
+        k -= 1
+        buf[bp] = tmp[k]
+        bp += 1
+    }
+    bp
+}
+
+@inline
+@overflow(wrap)
+priv fn slice_write_str_checked(rt: Runtime, spos: u64, slen: u64, mut buf: [u8], bp0: u64) -> (bool, u64) {
+    let bp = bp0
+    buf[bp] = 34u8; bp += 1
+    if slen == 0 { buf[bp] = 34u8; return (true, bp + 1) }
+    if slen <= 8 && spos + 8 <= rt.latin.len() {
+        let w = std.bytes.load_u64_le(rt.latin, spos)
+        let mask: u64 = if slen == 8 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << (slen * 8)) - 1 }
+        let padded = (w & mask) | (0x2020_2020_2020_2020u64 & (mask ^ 0xFFFF_FFFF_FFFF_FFFFu64))
+        if !json_plain_word(padded) { return (false, 0) }
+        std.bytes.store_u64_le_slice(mut buf, bp, w)
+        buf[bp + slen] = 34u8
+        return (true, bp + slen + 1)
+    }
+    let ci: u64 = 0
+    while ci + 8 <= slen {
+        let w = std.bytes.load_u64_le(rt.latin, spos + ci)
+        if !json_plain_word(w) { return (false, 0) }
+        std.bytes.store_u64_le_slice(mut buf, bp, w)
+        bp += 8
+        ci += 8
+    }
+    while ci < slen {
+        let ch = rt.latin[spos + ci]
+        if ch < 32u8 || ch >= 128u8 || ch == 34u8 || ch == 92u8 { return (false, 0) }
+        buf[bp] = ch
+        bp += 1
+        ci += 1
+    }
+    buf[bp] = 34u8
+    (true, bp + 1)
+}
+
+@inline
+@overflow(wrap)
+priv fn stringify_build_headers(mut rt: Runtime, ashape: u32, shape: u32, mut hw0: [u64], mut hw1: [u64], mut hlen: [u64]) -> (bool, u32, u64) {
+    let cs = rt.proto(I_JSON_STR_SHAPE)
+    let ca = rt.proto(I_JSON_STR_ASHAPE)
+    let ce = rt.proto(I_JSON_STR_EPOCH)
+    let verified = cs.is_int() && ca.is_int() && ce.is_int() &&
+        cs.as_int().to_u32() == shape && ca.as_int().to_u32() == ashape && ce.as_int().to_u32() == rt.epoch
+    let ss = rt.shapes[shape]
+    if !verified {
+        let ap = rt.proto(P_ARRAY).ix()
+        let op = rt.proto(P_OBJECT).ix()
+        if rt.shapes[ashape].proto != ap || rt.find_prop(ashape, js.sym.TO_JSON) != NIL { return (false, 0, 0) }
+        let ap_shape = rt.shape_of(ap)
+        let op_shape = rt.shape_of(op)
+        if rt.shapes[ap_shape].proto != op || rt.shapes[ap_shape].flags & SF_DICT != 0 ||
+            rt.find_prop(ap_shape, js.sym.TO_JSON) != NIL { return (false, 0, 0) }
+        if rt.shapes[op_shape].proto != 0 || rt.shapes[op_shape].flags & SF_DICT != 0 ||
+            rt.find_prop(op_shape, js.sym.TO_JSON) != NIL { return (false, 0, 0) }
+        if ss.proto != op || ss.count == 0 || ss.count > 8 || ss.hidden != 0 || ss.count > ss.inline_slots ||
+            ss.flags & (SF_DICT | SF_INDEXES) != 0 || rt.find_prop(shape, js.sym.TO_JSON) != NIL { return (false, 0, 0) }
+    }
+    let fcount = ss.count
+    let est_row: u64 = 4
+    for j in 0u32..fcount {
+        let pr = rt.prop_at(shape, j)
+        if !verified && (pr.key >> 48 != TAG_STRING || pr.slot != j || pr.flags & (ENUMERABLE | ACCESSOR) != ENUMERABLE) { return (false, 0, 0) }
+        let kcell = pr.key.to_u32()
+        let kh = rt.heap[kcell]
+        let klen = kh.to_u32().to_u64()
+        if !verified && (kh & (HF_WIDE | HF_ROPE) != 0 || klen > 12) { return (false, 0, 0) }
+        let koff = rt.heap[kcell + 1].to_u32().to_u64()
+        let w0: u64 = if j == 0 { 0x227Bu64 } else { 0x222Cu64 }
+        let w1: u64 = 0u64
+        if verified && klen <= 4 && koff + 8 <= rt.latin.len() {
+            let km = (1u64 << (klen * 8)) - 1
+            let kb = std.bytes.load_u64_le(rt.latin, koff) & km
+            w0 |= (kb << 16) | (0x3A22u64 << ((2 + klen) * 8))
+        } else if verified && klen <= 6 && koff + 8 <= rt.latin.len() {
+            let km = (1u64 << (klen * 8)) - 1
+            let kb = std.bytes.load_u64_le(rt.latin, koff) & km
+            w0 |= kb << 16
+            let tail = 0x3A22u64
+            if klen == 5 {
+                w0 |= 34u64 << 56
+                w1 = 58u64
+            } else {
+                w1 = tail
+            }
+        } else {
+            for k in 0..klen {
+                let ch = rt.latin[koff + k]
+                if !verified && (ch < 32u8 || ch >= 128u8 || ch == 34u8 || ch == 92u8) { return (false, 0, 0) }
+                let pos = 2 + k
+                if pos < 8 { w0 |= ch.to_u64() << (pos * 8) } else { w1 |= ch.to_u64() << ((pos - 8) * 8) }
+            }
+            let qpos = 2 + klen
+            if qpos < 8 { w0 |= 34u64 << (qpos * 8) } else { w1 |= 34u64 << ((qpos - 8) * 8) }
+            let cpos = 3 + klen
+            if cpos < 8 { w0 |= 58u64 << (cpos * 8) } else { w1 |= 58u64 << ((cpos - 8) * 8) }
+        }
+        hw0[j] = w0
+        hw1[j] = w1
+        let raw_len = 4 + klen
+        hlen[j] = raw_len
+        est_row += raw_len + 16
+    }
+    if !verified && rt.shapes[ashape].flags & SF_DICT == 0 {
+        let ap = rt.proto(P_ARRAY).ix()
+        let op = rt.proto(P_OBJECT).ix()
+        rt.heap[ap] |= HF_WATCHED
+        rt.heap[op] |= HF_WATCHED
+        rt.set_intrinsic(I_JSON_STR_SHAPE, Value.int(shape.to_i32()))
+        rt.set_intrinsic(I_JSON_STR_ASHAPE, Value.int(ashape.to_i32()))
+        rt.set_intrinsic(I_JSON_STR_EPOCH, Value.int(rt.epoch.to_i32()))
+    }
+    (true, fcount, est_row)
+}
+
+@inline
+@overflow(wrap)
+priv fn stringify_flush_buf(mut rt: Runtime, start: u64, buf: [u8], bp: u64) -> bool {
+    if rt.latin.len() + bp > rt.latin.cap() {
+        let cur = (rt.latin.len() - start) + bp
+        if cur > rt.heap_limit / 2 || rt.live_bytes + rt.debt + cur + 4096 > rt.heap_limit {
+            rt.latin.truncate(start)
+            return false
+        }
+        rt.latin.reserve(std.num.max(bp + 128, rt.latin.len() + 4096))
+    }
+    let dst = rt.latin.len()
+    std.buf.copy_from_slice<u8>(mut rt.latin.items, dst, buf[0..bp], 0, bp)
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn stringify_rows_with_buf(mut rt: Runtime, list: u32, n: u64, shape: u32, fcount: u32, hw0: [u64], hw1: [u64], hlen: [u64], start: u64, mut buf: [u8], bcap: u64) -> Value fails { Throw } {
+    buf[0] = 91u8
+    let bp: u64 = 1
+    let lim = bcap - 176
+    for i in 0..n {
+        if i != 0 && i & 255 == 0 { rt.poll() catch { e => { rt.latin.truncate(start); fail e } } }
+        let x = rt.heap[list.to_u64() + 1 + i]
+        if x >> 48 != TAG_OBJECT { rt.latin.truncate(start); return EMPTY }
+        let o = x.to_u32()
+        let h = rt.heap[o]
+        if h.to_u32() != shape || (h >> 32).to_u8() != CLASS_OBJECT || h & HF_LAZY != 0 ||
+            rt.heap[o + 1].to_u32() != 0 { rt.latin.truncate(start); return EMPTY }
+        if i != 0 {
+            if bp >= lim {
+                if !stringify_flush_buf(mut rt, start, buf, bp) { return EMPTY }
+                bp = 0
+            }
+            buf[bp] = 44u8; bp += 1
+        }
+        for j in 0u32..fcount {
+            if bp >= lim {
+                if !stringify_flush_buf(mut rt, start, buf, bp) { return EMPTY }
+                bp = 0
+            }
+            std.bytes.store_u64_le_slice(mut buf, bp, hw0[j])
+            let hl = hlen[j]
+            if hl > 8 { std.bytes.store_u64_le_slice(mut buf, bp + 8, hw1[j]) }
+            bp += hl
+            let val = Value { bits: rt.heap[o + 2 + j] }
+            if val.is_int() {
+                bp = slice_write_i32(mut buf, bp, val.as_int())
+            } else if val == TRUE {
+                std.bytes.store_u32_le_slice(mut buf, bp, 0x6575_7274u32); bp += 4
+            } else if val == FALSE {
+                std.bytes.store_u32_le_slice(mut buf, bp, 0x736c_6166u32); buf[bp + 4] = 101u8; bp += 5
+            } else if val == NULL {
+                std.bytes.store_u32_le_slice(mut buf, bp, 0x6c6c_756eu32); bp += 4
+            } else if val.is_string() {
+                let cell = val.ix()
+                let sh = rt.heap[cell]
+                let slen = sh.to_u32().to_u64()
+                if sh & (HF_ROPE | HF_WIDE) != 0 || slen > 128 { rt.latin.truncate(start); return EMPTY }
+                let spos = rt.heap[cell + 1].to_u32().to_u64()
+                let (ok_s, nbp) = slice_write_str_checked(rt, spos, slen, mut buf, bp)
+                if !ok_s { rt.latin.truncate(start); return EMPTY }
+                bp = nbp
+            } else {
+                rt.latin.truncate(start)
+                return EMPTY
+            }
+        }
+        buf[bp] = 125u8; bp += 1
+    }
+    buf[bp] = 93u8; bp += 1
+    if rt.latin.len() + bp > rt.latin.cap() { rt.latin.reserve(bp + 64) }
+    let dst_end = rt.latin.len()
+    std.buf.copy_from_slice<u8>(mut rt.latin.items, dst_end, buf[0..bp], 0, bp)
+    let total = rt.latin.len() - start
+    if total > MAX_STRING.to_u64() { rt.latin.truncate(start); return EMPTY }
+    rt.charge(total)
+    if rt.host.o.timings { rt.host.clock.add("js packed records #n", n) }
+    string_cell(mut rt, start.to_u32(), total.to_u32(), false)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn stringify_rows_tiny(mut rt: Runtime, list: u32, n: u64, shape: u32, fcount: u32, hw0: [u64], hw1: [u64], hlen: [u64], start: u64) -> Value fails { Throw } {
+    let buf: [u8; 448] = [0; 448]
+    stringify_rows_with_buf(mut rt, list, n, shape, fcount, hw0, hw1, hlen, start, mut buf[0..448], 448)?
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn stringify_rows_med(mut rt: Runtime, list: u32, n: u64, shape: u32, fcount: u32, hw0: [u64], hw1: [u64], hlen: [u64], start: u64) -> Value fails { Throw } {
+    let buf: [u8; 1536] = [0; 1536]
+    stringify_rows_with_buf(mut rt, list, n, shape, fcount, hw0, hw1, hlen, start, mut buf[0..1536], 1536)?
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn stringify_rows_large(mut rt: Runtime, list: u32, n: u64, shape: u32, fcount: u32, hw0: [u64], hw1: [u64], hlen: [u64], start: u64) -> Value fails { Throw } {
+    let buf: [u8; 4096] = [0; 4096]
+    stringify_rows_with_buf(mut rt, list, n, shape, fcount, hw0, hw1, hlen, start, mut buf[0..4096], 4096)?
+}
+
+/// Direct-to-`rt.latin` serializer for dense arrays of uniform plain inline objects
+/// with no replacer/space. Uses packed 64-bit header words, store_u64/u32/u16, and tiered buffers.
+@overflow(wrap)
+priv fn json_stringify_dense_direct(mut rt: Runtime, array: Value) -> Value fails { Throw } {
+    let n = rt.array_len(array.ix()).to_u64()
+    if n == 0 || n > 16384 { return EMPTY }
+    let list = rt.elems(array.ix())
+    if n > rt.list_cap(list).to_u64() { return EMPTY }
+    let ah = rt.heap[array.ix()]
+    if ah & HF_LAZY != 0 { return EMPTY }
+    let ashape = ah.to_u32()
+    let first_bits = rt.heap[list.to_u64() + 1]
+    if first_bits >> 48 != TAG_OBJECT { return EMPTY }
+    let o0 = first_bits.to_u32()
+    let h0 = rt.heap[o0]
+    let shape = h0.to_u32()
+    if (h0 >> 32).to_u8() != CLASS_OBJECT || h0 & HF_LAZY != 0 || rt.heap[o0 + 1].to_u32() != 0 { return EMPTY }
+    let hw0: [u64; 8] = [0; 8]
+    let hw1: [u64; 8] = [0; 8]
+    let hlen: [u64; 8] = [0; 8]
+    let (ok_c, fcount, est_row) = stringify_build_headers(mut rt, ashape, shape, mut hw0[0..8], mut hw1[0..8], mut hlen[0..8])
+    if !ok_c { return EMPTY }
+    let est = n * est_row + 128
+    if est > rt.heap_limit / 2 || rt.live_bytes + rt.debt + est + 4096 > rt.heap_limit { return EMPTY }
+    let start = rt.latin.len()
+    if start + est > rt.latin.cap() { rt.latin.reserve(std.num.max(est, start + 4096)) }
+    if n <= 4 {
+        return stringify_rows_tiny(mut rt, list, n, shape, fcount, hw0[0..8], hw1[0..8], hlen[0..8], start)?
+    }
+    if n <= 24 {
+        return stringify_rows_med(mut rt, list, n, shape, fcount, hw0[0..8], hw1[0..8], hlen[0..8], start)?
+    }
+    stringify_rows_large(mut rt, list, n, shape, fcount, hw0[0..8], hw1[0..8], hlen[0..8], start)?
+}
+@inline
+@overflow(wrap)
+priv fn latin_push_i32(mut rt: Runtime, x: i32) {
+    let v: u32 = if x < 0 {
+        rt.latin.push('-')
+        (0i64 - x.to_i64()).to_u32()
+    } else { x.to_u32() }
+    if v < 10 { rt.latin.push(48 + v.to_u8()); return }
+    if v < 100 {
+        rt.latin.push(48 + (v / 10).to_u8())
+        rt.latin.push(48 + (v % 10).to_u8())
+        return
+    }
+    if v < 1000 {
+        rt.latin.push(48 + (v / 100).to_u8())
+        let rem = v % 100
+        rt.latin.push(48 + (rem / 10).to_u8())
+        rt.latin.push(48 + (rem % 10).to_u8())
+        return
+    }
+    let buf: [u8; 12] = [0; 12]
+    let i: u64 = 12
+    let t = v
+    while t > 0 {
+        i -= 1
+        buf[i] = 48 + (t % 10).to_u8()
+        t /= 10
+    }
+    for k in i..12 { rt.latin.push(buf[k]) }
+}
+
+/// Fast single-pass recursive-descent JSON parser for flat ASCII/Latin-1 inputs without a reviver.
+/// Uses V8-style object shape prediction for homogeneous arrays of records and inline int32 parsing.
+/// Falls back cleanly (returning EMPTY) on any escape, non-ASCII byte, deep nesting, or syntax error.
+priv struct FastJson {
+    base: u64
+    len: u64
+    pos: u64
+    root_obj_shape: u32
+    pred_shape: u32
+    pred_count: u32
+    pred_keys: [Key; 8]
+    pred_koff: [u32; 8]
+    pred_klen: [u32; 8]
+    bad: bool = false
+}
+
+@inline
+priv fn fj_skip_ws(rt: Runtime, mut p: FastJson) {
+    let base = p.base
+    let len = p.len
+    let i = p.pos
+    while i < len {
+        let c = rt.latin[base + i]
+        if c == 32 || c == 10 || c == 13 || c == 9 { i += 1 } else { break }
+    }
+    p.pos = i
+}
+
+@overflow(wrap)
+priv fn fj_string(mut rt: Runtime, mut p: FastJson) -> Value {
+    let base = p.base
+    let len = p.len
+    let start = p.pos + 1
+    let i = start
+    while i < len {
+        let c = rt.latin[base + i]
+        if c == '"' {
+            p.pos = i + 1
+            let slen = i - start
+            if slen == 0 { return EMPTY_STRING }
+            if slen == 1 { return rt.str_unit(rt.latin[base + start].to_u32()) }
+            return string_cell(mut rt, (base + start).to_u32(), slen.to_u32(), false)
+        }
+        if c < 32 || c == '\\' || c >= 128 { p.bad = true; return EMPTY }
+        i += 1
+    }
+    p.bad = true
+    EMPTY
+}
+
+@overflow(wrap)
+priv fn fj_number(rt: Runtime, mut p: FastJson) -> Value {
+    let base = p.base
+    let len = p.len
+    let start = p.pos
+    let i = start
+    let neg = false
+    if i < len && rt.latin[base + i] == '-' { neg = true; i += 1 }
+    if i >= len { p.bad = true; return EMPTY }
+    let c0 = rt.latin[base + i]
+    if c0 < '0' || c0 > '9' { p.bad = true; return EMPTY }
+    let acc: i32 = 0
+    let digits: u64 = 0
+    if c0 == '0' {
+        i += 1
+        if i < len && rt.latin[base + i] >= '0' && rt.latin[base + i] <= '9' { p.bad = true; return EMPTY }
+        digits = 1
+    } else {
+        while i < len {
+            let c = rt.latin[base + i]
+            if c < '0' || c > '9' { break }
+            if digits < 9 { acc = acc * 10 + (c - '0').to_i32() }
+            digits += 1
+            i += 1
+        }
+    }
+    let is_float = false
+    if i < len && rt.latin[base + i] == '.' {
+        is_float = true
+        i += 1
+        if i >= len || rt.latin[base + i] < '0' || rt.latin[base + i] > '9' { p.bad = true; return EMPTY }
+        while i < len && rt.latin[base + i] >= '0' && rt.latin[base + i] <= '9' { i += 1 }
+    }
+    if i < len && (rt.latin[base + i] | 32) == 'e' {
+        is_float = true
+        i += 1
+        if i < len && (rt.latin[base + i] == '-' || rt.latin[base + i] == '+') { i += 1 }
+        if i >= len || rt.latin[base + i] < '0' || rt.latin[base + i] > '9' { p.bad = true; return EMPTY }
+        while i < len && rt.latin[base + i] >= '0' && rt.latin[base + i] <= '9' { i += 1 }
+    }
+    p.pos = i
+    if !is_float && digits <= 9 {
+        if neg {
+            if acc == 0 { return Value.double(-0.0) }
+            return Value.int(-acc)
+        }
+        return Value.int(acc)
+    }
+    Value.num(js.num.decimal_value(rt.latin, base + start, base + i))
+}
+
+@inline
+priv fn fj_bytes_eq(rt: Runtime, a: u64, b: u64, n: u64) -> bool {
+    for i in 0..n { if rt.latin[a + i] != rt.latin[b + i] { return false } }
+    true
+}
+
+priv fn fj_key_span(rt: Runtime, mut p: FastJson) -> (u64, u64) {
+    let base = p.base
+    let len = p.len
+    if p.pos >= len || rt.latin[base + p.pos] != '"' { p.bad = true; return (0, 0) }
+    let start = p.pos + 1
+    let i = start
+    while i < len {
+        let c = rt.latin[base + i]
+        if c == '"' { p.pos = i + 1; return (start, i - start) }
+        if c < 32 || c == '\\' || c >= 128 { p.bad = true; return (0, 0) }
+        i += 1
+    }
+    p.bad = true
+    (0, 0)
+}
+
+priv fn fj_value(mut rt: Runtime, mut p: FastJson, depth: u32) -> Value fails { Throw } {
+    if depth > 64 || p.bad { p.bad = true; return EMPTY }
+    fj_skip_ws(rt, mut p)
+    if p.pos >= p.len { p.bad = true; return EMPTY }
+    let c = rt.latin[p.base + p.pos]
+    if c == '"' { return fj_string(mut rt, mut p) }
+    if c == '-' || (c >= '0' && c <= '9') { return fj_number(rt, mut p) }
+    if c == '{' { return fj_object(mut rt, mut p, depth + 1)? }
+    if c == '[' { return fj_array(mut rt, mut p, depth + 1)? }
+    if c == 't' && p.pos + 4 <= p.len &&
+        rt.latin[p.base + p.pos + 1] == 'r' && rt.latin[p.base + p.pos + 2] == 'u' && rt.latin[p.base + p.pos + 3] == 'e' {
+        p.pos += 4; return TRUE
+    }
+    if c == 'f' && p.pos + 5 <= p.len &&
+        rt.latin[p.base + p.pos + 1] == 'a' && rt.latin[p.base + p.pos + 2] == 'l' &&
+        rt.latin[p.base + p.pos + 3] == 's' && rt.latin[p.base + p.pos + 4] == 'e' {
+        p.pos += 5; return FALSE
+    }
+    if c == 'n' && p.pos + 4 <= p.len &&
+        rt.latin[p.base + p.pos + 1] == 'u' && rt.latin[p.base + p.pos + 2] == 'l' && rt.latin[p.base + p.pos + 3] == 'l' {
+        p.pos += 4; return NULL
+    }
+    p.bad = true
+    EMPTY
+}
+
+@overflow(wrap)
+priv fn fj_prep_keys(rt: Runtime, p: FastJson, mut kw: [u64; 8], mut km: [u64; 8], mut ks: [u64; 8]) -> bool {
+    let n = p.pred_count
+    if n == 0 || n > 8 || p.pred_shape == 0 { return false }
+    let sh = rt.shapes[p.pred_shape]
+    if sh.class != CLASS_OBJECT || sh.count != n || sh.hidden != 0 || sh.count > sh.inline_slots { return false }
+    for j in 0u32..n {
+        let kl = p.pred_klen[j].to_u64()
+        if kl == 0 || kl > 5 { return false }
+        let ko = p.pred_koff[j].to_u64()
+        let word: u64 = if ko + 8 <= rt.latin.len() {
+            let kbits = std.bytes.load_u64_le(rt.latin, ko) & ((1u64 << (kl * 8)) - 1)
+            34u64 | (kbits << 8) | (0x3A22u64 << ((kl + 1) * 8))
+        } else {
+            let w: u64 = 34u64
+            for k in 0..kl { w |= rt.latin[ko + k].to_u64() << ((k + 1) * 8) }
+            w | (34u64 << ((kl + 1) * 8)) | (58u64 << ((kl + 2) * 8))
+        }
+        let step = kl + 3
+        let mask: u64 = if step == 8 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << (step * 8)) - 1 }
+        kw[j] = word
+        km[j] = mask
+        ks[j] = step
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn fj_scan_uint(rt: Runtime, base: u64, len: u64, pos0: u64) -> (u64, Value) {
+    let c = rt.latin[base + pos0]
+    let pos = pos0 + 1
+    if c == 48u8 {
+        if pos < len {
+            let c1 = rt.latin[base + pos]
+            if (c1 >= 48u8 && c1 <= 57u8) || c1 == 46u8 || c1 == 101u8 || c1 == 69u8 { return (0, EMPTY) }
+        }
+        return (pos, Value.int(0))
+    }
+    let v: u64 = (c - 48).to_u64()
+    if pos < len {
+        let d1 = rt.latin[base + pos]
+        if d1 == 44u8 || d1 == 125u8 { return (pos, Value.int(v.to_i32())) }
+        if d1 >= 48u8 && d1 <= 57u8 {
+            v = v * 10 + (d1 - 48).to_u64()
+            pos += 1
+            if pos < len {
+                let d2 = rt.latin[base + pos]
+                if d2 == 44u8 || d2 == 125u8 { return (pos, Value.int(v.to_i32())) }
+                if d2 >= 48u8 && d2 <= 57u8 {
+                    v = v * 10 + (d2 - 48).to_u64()
+                    pos += 1
+                    if pos < len {
+                        let d3 = rt.latin[base + pos]
+                        if d3 == 44u8 || d3 == 125u8 { return (pos, Value.int(v.to_i32())) }
+                    }
+                }
+            }
+        }
+    }
+    let digits: u32 = (pos - pos0).to_u32()
+    while pos < len {
+        let d = rt.latin[base + pos]
+        if d < 48u8 || d > 57u8 { break }
+        v = v * 10 + (d - 48).to_u64()
+        pos += 1
+        digits += 1
+    }
+    if digits > 9 { return (0, EMPTY) }
+    if pos < len {
+        let e = rt.latin[base + pos]
+        if e == 46u8 || e == 101u8 || e == 69u8 { return (0, EMPTY) }
+    }
+    (pos, Value.int(v.to_i32()))
+}
+
+@inline
+@overflow(wrap)
+priv fn fj_scan_str_bump(mut rt: Runtime, base: u64, len: u64, pos0: u64, str_hdr: u64) -> (u64, Value) {
+    let s0 = pos0 + 1
+    let pos = s0
+    while pos + 8 <= len {
+        let w = std.bytes.load_u64_le(rt.latin, base + pos)
+        if json_plain_word(w) { pos += 8; continue }
+        // Quote or escape/control is inside the 8-byte register word `w` — scan in register!
+        let k: u64 = 0
+        while k < 8 {
+            let sc = ((w >> (k * 8)) & 255u64).to_u8()
+            if sc == 34u8 {
+                let end = pos + k
+                let slen = end - s0
+                if slen == 0 { return (end + 1, EMPTY_STRING) }
+                if slen == 1 { return (end + 1, Value.string(CHAR_CELLS + rt.latin[base + s0].to_u32() * 2)) }
+                let scell = rt.bump
+                rt.bump = scell + 2
+                rt.heap[scell] = str_hdr | slen
+                rt.heap[scell + 1] = base + s0
+                return (end + 1, Value.string(scell))
+            }
+            if sc < 32u8 || sc == 92u8 || sc >= 128u8 { return (0, EMPTY) }
+            k += 1
+        }
+        return (0, EMPTY)
+    }
+    while pos < len {
+        let sc = rt.latin[base + pos]
+        if sc == 34u8 {
+            let slen = pos - s0
+            if slen == 0 { return (pos + 1, EMPTY_STRING) }
+            if slen == 1 { return (pos + 1, Value.string(CHAR_CELLS + rt.latin[base + s0].to_u32() * 2)) }
+            let scell = rt.bump
+            rt.bump = scell + 2
+            rt.heap[scell] = str_hdr | slen
+            rt.heap[scell + 1] = base + s0
+            return (pos + 1, Value.string(scell))
+        }
+        if sc < 32u8 || sc == 92u8 || sc >= 128u8 { return (0, EMPTY) }
+        pos += 1
+    }
+    (0, EMPTY)
+}
+
+@inline
+@overflow(wrap)
+priv fn fj_fast_one_record_at(mut rt: Runtime, base: u64, len: u64, pos_body: u64, pred_n: u32, obj_words: u32, obj_hdr: u64, str_hdr: u64, kw: [u64], km: [u64], ks: [u64]) -> (u64, Value) {
+    let o = rt.bump
+    rt.bump = o + obj_words
+    rt.heap[o] = obj_hdr
+    rt.heap[o + 1] = 0
+    let pos = pos_body
+    for j in 0u32..pred_n {
+        if j != 0 {
+            if pos >= len || rt.latin[base + pos] != 44u8 { rt.bump = o; return (0, EMPTY) }
+            pos += 1
+        }
+        if pos + 8 > len || (std.bytes.load_u64_le(rt.latin, base + pos) & km[j]) != kw[j] {
+            rt.bump = o; return (0, EMPTY)
+        }
+        pos += ks[j]
+        if pos >= len { rt.bump = o; return (0, EMPTY) }
+        let c = rt.latin[base + pos]
+        if c >= 48u8 && c <= 57u8 {
+            let (np, v) = fj_scan_uint(rt, base, len, pos)
+            if v.is_empty() { rt.bump = o; return (0, EMPTY) }
+            pos = np
+            rt.heap[o + 2 + j] = v.bits
+        } else if c == 34u8 {
+            let (np, v) = fj_scan_str_bump(mut rt, base, len, pos, str_hdr)
+            if v.is_empty() { rt.bump = o; return (0, EMPTY) }
+            pos = np
+            rt.heap[o + 2 + j] = v.bits
+        } else if c == 116u8 && pos + 4 <= len && std.bytes.load_u32_le(rt.latin, base + pos) == 0x6575_7274u32 {
+            pos += 4; rt.heap[o + 2 + j] = TRUE.bits
+        } else if c == 102u8 && pos + 5 <= len && std.bytes.load_u32_le(rt.latin, base + pos) == 0x736c_6166u32 && rt.latin[base + pos + 4] == 101u8 {
+            pos += 5; rt.heap[o + 2 + j] = FALSE.bits
+        } else if c == 110u8 && pos + 4 <= len && std.bytes.load_u32_le(rt.latin, base + pos) == 0x6c6c_756eu32 {
+            pos += 4; rt.heap[o + 2 + j] = NULL.bits
+        } else {
+            rt.bump = o; return (0, EMPTY)
+        }
+    }
+    if pos >= len || rt.latin[base + pos] != 125u8 { rt.bump = o; return (0, EMPTY) }
+    if pred_n + 2 < obj_words { for k in pred_n..(obj_words - 2) { rt.heap[o + 2 + k] = UNDEFINED.bits } }
+    if rt.entry.level != 0 { rt.handed += (rt.bump - o).to_u64() }
+    (pos + 1, Value.object(o))
+}
+
+@inline
+priv fn fj_arr_shape(mut rt: Runtime) -> u32 {
+    let cv = rt.proto(I_JSON_ARR_SHAPE)
+    if cv.is_int() { return cv.as_int().to_u32() }
+    let sh = rt.root_shape(rt.proto(P_ARRAY).ix(), CLASS_ARRAY, 1, 0)
+    rt.set_intrinsic(I_JSON_ARR_SHAPE, Value.int(sh.to_i32()))
+    sh
+}
+
+@inline
+priv fn fj_make_array_slice(mut rt: Runtime, arr_shape: u32, sbuf: [u64], items: Vec<Value>, count: u32) -> Value {
+    let cap = count | 1
+    let lwords = cap + 1
+    let awords = rt.shapes[arr_shape].words.to_u32()
+    if lwords + awords < 1024 && rt.bump_end - rt.bump < lwords + awords {
+        rt.ensure_bump(lwords + awords)
+    }
+    if rt.bump_end - rt.bump >= lwords + awords {
+        let list = rt.bump
+        let o = list + lwords
+        rt.bump = o + awords
+        if rt.entry.level != 0 { rt.handed += (lwords + awords).to_u64() }
+        rt.heap[list] = cap.to_u64() | (KIND_LIST.to_u64() << 32)
+        if items.is_empty() {
+            for i in 0..count.to_u64() { rt.heap[list.to_u64() + 1 + i] = sbuf[i] }
+        } else {
+            for i in 0..count.to_u64() { rt.heap[list.to_u64() + 1 + i] = items[i].bits }
+        }
+        if cap > count { rt.heap[list.to_u64() + 1 + count.to_u64()] = EMPTY.bits }
+        rt.heap[o] = head(CLASS_ARRAY, arr_shape, awords)
+        rt.heap[o + 1] = list.to_u64()
+        rt.heap[o + 2] = Value.uint(count.to_u64()).bits
+        for k in 3u32..awords { rt.heap[o + k] = UNDEFINED.bits }
+        return Value.object(o)
+    }
+    if !items.is_empty() { return rt.new_array(items) }
+    let v = rt.new_array_sized(count)
+    let list = rt.elems(v.ix())
+    for i in 0..count.to_u64() { rt.heap[list.to_u64() + 1 + i] = sbuf[i] }
+    v
+}
+
+@inline
+@overflow(wrap)
+priv fn fj_prep_keys_from_shape(rt: Runtime, shape: u32, mut kw: [u64], mut km: [u64], mut ks: [u64]) -> u32 {
+    if shape == 0 || shape >= rt.shapes.len().to_u32() { return 0 }
+    let sh = rt.shapes[shape]
+    if sh.class != CLASS_OBJECT || sh.proto != rt.proto(P_OBJECT).ix() || sh.count == 0 || sh.count > 8 ||
+        sh.hidden != 0 || sh.count > sh.inline_slots || sh.flags & (SF_DICT | SF_INDEXES) != 0 { return 0 }
+    for j in 0u32..sh.count {
+        let pr = rt.prop_at(shape, j)
+        if pr.slot != j || pr.flags != PLAIN || pr.key >> 48 != TAG_STRING { return 0 }
+        let kcell = pr.key.to_u32()
+        let kh = rt.heap[kcell]
+        let kl = kh.to_u32().to_u64()
+        if kh & (HF_WIDE | HF_ROPE) != 0 || kl == 0 || kl > 5 { return 0 }
+        let ko = rt.heap[kcell + 1].to_u32().to_u64()
+        let word: u64 = if ko + 8 <= rt.latin.len() {
+            let kbits = std.bytes.load_u64_le(rt.latin, ko) & ((1u64 << (kl * 8)) - 1)
+            34u64 | (kbits << 8) | (0x3A22u64 << ((kl + 1) * 8))
+        } else {
+            let w: u64 = 34u64
+            for k in 0..kl { w |= rt.latin[ko + k].to_u64() << ((k + 1) * 8) }
+            w | (34u64 << ((kl + 1) * 8)) | (58u64 << ((kl + 2) * 8))
+        }
+        let step = kl + 3
+        let mask: u64 = if step == 8 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << (step * 8)) - 1 }
+        kw[j] = word
+        km[j] = mask
+        ks[j] = step
+    }
+    sh.count
+}
+
+@inline
+@overflow(wrap)
+priv fn fj_fast_array_loop_at(mut rt: Runtime, base: u64, len: u64, pos0: u64, shape: u32, pred_n: u32, kw: [u64], km: [u64], ks: [u64], mut sbuf: [u64], scap: u32) -> (u64, Value) {
+    let pos = pos0
+    let obj_words = rt.shapes[shape].words.to_u32()
+    let need_words = obj_words + pred_n * 2
+    let est_rows = std.num.min(std.num.max(2u64, (len - pos) / 28 + 2), 384u64).to_u32()
+    let batch_words = std.num.min(est_rows * need_words + est_rows + 8, 8192u32)
+    if rt.bump_end - rt.bump < batch_words { rt.ensure_bump(batch_words) }
+    if rt.bump_end - rt.bump < need_words { rt.ensure_bump(need_words) }
+    let obj_hdr = head(CLASS_OBJECT, shape, obj_words)
+    let str_hdr = head(KIND_STRING, 0, 2)
+    let (np0, obj0) = fj_fast_one_record_at(mut rt, base, len, pos + 1, pred_n, obj_words, obj_hdr, str_hdr, kw, km, ks)
+    if obj0.is_empty() { return (pos0, EMPTY) }
+    sbuf[0] = obj0.bits
+    let count: u32 = 1
+    let items: Vec<Value> = []
+    pos = np0
+    while pos + 2 < len && rt.latin[base + pos] == 44u8 && rt.latin[base + pos + 1] == 123u8 {
+        if rt.bump_end - rt.bump < need_words { rt.ensure_bump(std.num.min(need_words * 32, 4096u32)) }
+        let (np, obj) = fj_fast_one_record_at(mut rt, base, len, pos + 2, pred_n, obj_words, obj_hdr, str_hdr, kw[0..8], km[0..8], ks[0..8])
+        if obj.is_empty() { break }
+        pos = np
+        if count < scap && items.is_empty() {
+            sbuf[count] = obj.bits
+        } else {
+            if items.is_empty() {
+                let est = std.num.min(std.num.max(scap.to_u64() * 2, (len - pos0) / 28), 2048)
+                items = Vec.with_capacity(est)
+                for i in 0..scap.to_u64() { items.push(Value { bits: sbuf[i] }) }
+            }
+            items.push(obj)
+        }
+        count += 1
+    }
+    if pos < len && rt.latin[base + pos] == 93u8 {
+        let arr_shape = fj_arr_shape(mut rt)
+        return (pos + 1, fj_make_array_slice(mut rt, arr_shape, sbuf, items, count))
+    }
+    (pos0, EMPTY)
+}
+
+@inline
+@overflow(wrap)
+priv fn fj_fast_array_tiny(mut rt: Runtime, base: u64, len: u64, pos0: u64, shape: u32, pred_n: u32, kw: [u64], km: [u64], ks: [u64]) -> (u64, Value) {
+    let sbuf: [u64; 16] = [0; 16]
+    let pos = pos0
+    let obj_words = rt.shapes[shape].words.to_u32()
+    let need_words = obj_words + pred_n * 2
+    let arr_shape = fj_arr_shape(mut rt)
+    let awords = rt.shapes[arr_shape].words.to_u32()
+    let est_rows = std.num.min(16u64, std.num.max(2u64, (len - pos0) / 36 + 2)).to_u32()
+    let batch_words = est_rows * need_words + est_rows + 4u32 + awords
+    if rt.bump_end - rt.bump < batch_words { rt.ensure_bump(batch_words) }
+    if rt.bump_end - rt.bump < need_words { return (pos0, EMPTY) }
+    let obj_hdr = head(CLASS_OBJECT, shape, obj_words)
+    let str_hdr = head(KIND_STRING, 0, 2)
+    let (np0, obj0) = fj_fast_one_record_at(mut rt, base, len, pos + 1, pred_n, obj_words, obj_hdr, str_hdr, kw, km, ks)
+    if obj0.is_empty() { return (pos0, EMPTY) }
+    sbuf[0] = obj0.bits
+    let count: u32 = 1
+    pos = np0
+    while pos + 2 < len && rt.latin[base + pos] == 44u8 && rt.latin[base + pos + 1] == 123u8 {
+        if count >= 16u32 { return (pos0, EMPTY) }
+        if rt.bump_end - rt.bump < need_words {
+            rt.ensure_bump(need_words * 4u32 + 20u32 + awords)
+            if rt.bump_end - rt.bump < need_words { return (pos0, EMPTY) }
+        }
+        let (np, obj) = fj_fast_one_record_at(mut rt, base, len, pos + 2, pred_n, obj_words, obj_hdr, str_hdr, kw, km, ks)
+        if obj.is_empty() { return (pos0, EMPTY) }
+        pos = np
+        sbuf[count] = obj.bits
+        count += 1
+    }
+    if pos < len && rt.latin[base + pos] == 93u8 {
+        let cap = count | 1
+        let lwords = cap + 1
+        if rt.bump_end - rt.bump < lwords + awords {
+            rt.ensure_bump(lwords + awords)
+            if rt.bump_end - rt.bump < lwords + awords { return (pos0, EMPTY) }
+        }
+        let list = rt.bump
+        let o = list + lwords
+        rt.bump = o + awords
+        if rt.entry.level != 0 { rt.handed += (lwords + awords).to_u64() }
+        rt.heap[list] = cap.to_u64() | (KIND_LIST.to_u64() << 32)
+        for i in 0..count.to_u64() { rt.heap[list.to_u64() + 1 + i] = sbuf[i] }
+        if cap > count { rt.heap[list.to_u64() + 1 + count.to_u64()] = EMPTY.bits }
+        rt.heap[o] = head(CLASS_ARRAY, arr_shape, awords)
+        rt.heap[o + 1] = list.to_u64()
+        rt.heap[o + 2] = Value.uint(count.to_u64()).bits
+        for k in 3u32..awords { rt.heap[o + k] = UNDEFINED.bits }
+        return (pos + 1, Value.object(o))
+    }
+    (pos0, EMPTY)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fj_fast_array_med(mut rt: Runtime, base: u64, len: u64, pos0: u64, shape: u32, pred_n: u32, kw: [u64], km: [u64], ks: [u64]) -> (u64, Value) {
+    let sbuf: [u64; 64] = [0; 64]
+    fj_fast_array_loop_at(mut rt, base, len, pos0, shape, pred_n, kw, km, ks, mut sbuf[0..64], 64)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fj_fast_array_large(mut rt: Runtime, base: u64, len: u64, pos0: u64, shape: u32, pred_n: u32, kw: [u64], km: [u64], ks: [u64]) -> (u64, Value) {
+    let sbuf: [u64; 256] = [0; 256]
+    fj_fast_array_loop_at(mut rt, base, len, pos0, shape, pred_n, kw, km, ks, mut sbuf[0..256], 256)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fj_fast_array_direct(mut rt: Runtime, base: u64, len: u64, pos0: u64, shape: u32) -> (u64, Value) {
+    let kw: [u64; 8] = [0; 8]
+    let km: [u64; 8] = [0; 8]
+    let ks: [u64; 8] = [0; 8]
+    let pred_n = fj_prep_keys_from_shape(rt, shape, mut kw[0..8], mut km[0..8], mut ks[0..8])
+    if pred_n == 0 { return (pos0, EMPTY) }
+    let rem = len - pos0
+    if rem <= 768 {
+        let (np_t, vt) = fj_fast_array_tiny(mut rt, base, len, pos0, shape, pred_n, kw[0..8], km[0..8], ks[0..8])
+        if !vt.is_empty() { return (np_t, vt) }
+    }
+    if rem <= 4096 {
+        return fj_fast_array_med(mut rt, base, len, pos0, shape, pred_n, kw[0..8], km[0..8], ks[0..8])
+    }
+    fj_fast_array_large(mut rt, base, len, pos0, shape, pred_n, kw[0..8], km[0..8], ks[0..8])
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fj_fast_array_from_hint(mut rt: Runtime, mut p: FastJson) -> Value {
+    let hv = rt.proto(I_JSON_PARSE_SHAPE)
+    if !hv.is_int() { return EMPTY }
+    let (np, v) = fj_fast_array_direct(mut rt, p.base, p.len, p.pos, hv.as_int().to_u32())
+    if !v.is_empty() { p.pos = np }
+    v
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fj_fast_records(mut rt: Runtime, mut p: FastJson, mut items: Vec<Value>) {
+    let kw: [u64; 8] = [0; 8]
+    let km: [u64; 8] = [0; 8]
+    let ks: [u64; 8] = [0; 8]
+    if !fj_prep_keys(rt, p, mut kw, mut km, mut ks) { return }
+    let base = p.base
+    let len = p.len
+    let pred_n = p.pred_count
+    let shape = p.pred_shape
+    let obj_words = rt.shapes[shape].words.to_u32()
+    rt.set_intrinsic(I_JSON_PARSE_SHAPE, Value.int(shape.to_i32()))
+    let obj_hdr = head(CLASS_OBJECT, shape, obj_words)
+    let str_hdr = head(KIND_STRING, 0, 2)
+    let need_words = obj_words + pred_n * 2
+    let pos = p.pos
+    while pos + 2 < len && rt.latin[base + pos] == 44u8 && rt.latin[base + pos + 1] == 123u8 {
+        if rt.bump_end - rt.bump < need_words { rt.ensure_bump(need_words) }
+        let (np, obj) = fj_fast_one_record_at(mut rt, base, len, pos + 2, pred_n, obj_words, obj_hdr, str_hdr, kw, km, ks)
+        if obj.is_empty() { break }
+        pos = np
+        items.push(obj)
+    }
+    p.pos = pos
+}
+
+priv fn fj_array(mut rt: Runtime, mut p: FastJson, depth: u32) -> Value fails { Throw } {
+    p.pos += 1
+    fj_skip_ws(rt, mut p)
+    if p.pos < p.len && rt.latin[p.base + p.pos] == 93u8 {
+        p.pos += 1
+        return rt.new_array([])
+    }
+    if p.pos + 2 < p.len && rt.latin[p.base + p.pos] == 123u8 {
+        let fast = fj_fast_array_from_hint(mut rt, mut p)
+        if !fast.is_empty() { return fast }
+    }
+
+    let init_cap = std.num.min(std.num.max(8, (p.len - p.pos) / 32), 1024)
+    let items: Vec<Value> = Vec.with_capacity(init_cap)
+    loop {
+        let v = fj_value(mut rt, mut p, depth)?
+        if p.bad { return EMPTY }
+        items.push(v)
+        if p.pred_shape != 0 && p.pos + 2 < p.len && rt.latin[p.base + p.pos] == 44u8 && rt.latin[p.base + p.pos + 1] == 123u8 {
+            fj_fast_records(mut rt, mut p, mut items)
+        }
+        fj_skip_ws(rt, mut p)
+        if p.pos >= p.len { p.bad = true; return EMPTY }
+        let c = rt.latin[p.base + p.pos]
+        if c == 93u8 { p.pos += 1; break }
+        if c != 44u8 { p.bad = true; return EMPTY }
+        p.pos += 1
+    }
+    let arr_shape = fj_arr_shape(mut rt)
+    let dummy: [u64; 1] = [0; 1]
+    fj_make_array_slice(mut rt, arr_shape, dummy[0..1], items, items.len().to_u32())
+}
+priv fn fj_object(mut rt: Runtime, mut p: FastJson, depth: u32) -> Value fails { Throw } {
+    p.pos += 1
+    fj_skip_ws(rt, mut p)
+    if p.pos < p.len && rt.latin[p.base + p.pos] == '}' {
+        p.pos += 1
+        return Value.object(rt.new_cell(p.root_obj_shape))
+    }
+    // Fast path: match predicted shape from the previous sibling object (V8-style JSON map cache).
+    // Save outer prediction locally before recursing into `fj_value`, because nested objects
+    // overwrite `p.pred_*` while parsing their own fields.
+    let pred_n = p.pred_count
+    if pred_n != 0 {
+        let pred_shape = p.pred_shape
+        let pred_keys = p.pred_keys
+        let pred_koff = p.pred_koff
+        let pred_klen = p.pred_klen
+        let saved_pos = p.pos
+        let vals: [Value; 8] = [UNDEFINED; 8]
+        let matched = true
+        for j in 0u32..pred_n {
+            if j != 0 {
+                fj_skip_ws(rt, mut p)
+                if p.pos >= p.len || rt.latin[p.base + p.pos] != ',' { matched = false; break }
+                p.pos += 1
+                fj_skip_ws(rt, mut p)
+            }
+            let klen = pred_klen[j].to_u64()
+            let koff = pred_koff[j].to_u64()
+            if p.pos + klen + 2 > p.len || rt.latin[p.base + p.pos] != '"' ||
+                rt.latin[p.base + p.pos + 1 + klen] != '"' ||
+                !fj_bytes_eq(rt, p.base + p.pos + 1, koff, klen) {
+                matched = false
+                break
+            }
+            p.pos += klen + 2
+            fj_skip_ws(rt, mut p)
+            if p.pos >= p.len || rt.latin[p.base + p.pos] != ':' { matched = false; break }
+            p.pos += 1
+            let v = fj_value(mut rt, mut p, depth)?
+            if p.bad { return EMPTY }
+            vals[j] = v
+        }
+        if matched {
+            fj_skip_ws(rt, mut p)
+            if p.pos < p.len && rt.latin[p.base + p.pos] == '}' {
+                p.pos += 1
+                let o = rt.new_cell(pred_shape)
+                for j in 0u32..pred_n { rt.heap[o + 2 + j] = vals[j].bits }
+                p.pred_shape = pred_shape
+                p.pred_count = pred_n
+                p.pred_keys = pred_keys
+                p.pred_koff = pred_koff
+                p.pred_klen = pred_klen
+                return Value.object(o)
+            }
+        }
+        p.pos = saved_pos
+    }
+    // Generic single-pass object creation, recording shape for subsequent sibling objects.
+    let o_val = Value.object(rt.new_cell(p.root_obj_shape))
+    let o_ix = o_val.ix()
+    let rec_ok = true
+    let rec_n: u32 = 0
+    let rec_keys: [Key; 8] = [Key { bits: 0 }; 8]
+    let rec_koff: [u32; 8] = [0; 8]
+    let rec_klen: [u32; 8] = [0; 8]
+    loop {
+        fj_skip_ws(rt, mut p)
+        let (kstart, klen) = fj_key_span(rt, mut p)
+        if p.bad { return EMPTY }
+        fj_skip_ws(rt, mut p)
+        if p.pos >= p.len || rt.latin[p.base + p.pos] != ':' { p.bad = true; return EMPTY }
+        p.pos += 1
+        // Resolve key via atom table without creating a throwaway JS string if already interned.
+        let key = if rt.find_key(rt.latin[p.base + kstart..p.base + kstart + klen]) is .Some(k) { k } else {
+            let s = if klen == 0 { EMPTY_STRING } else if klen == 1 { rt.str_unit(rt.latin[p.base + kstart].to_u32()) } else {
+                let dst = rt.latin.len()
+                latin_room(mut rt, klen)
+                std.buf.copy_within<u8>(mut rt.latin.items, dst, p.base + kstart, klen)
+                string_cell(mut rt, dst.to_u32(), klen.to_u32(), false)
+            }
+            rt.key_of(s)
+        }
+        let v = fj_value(mut rt, mut p, depth)?
+        if p.bad { return EMPTY }
+        rt.define(o_val, key, v)
+        if rec_ok {
+            if rec_n < 8 && !key.is_index() && key.bits >> 48 == TAG_STRING {
+                let kcell = key.bits.to_u32()
+                if rt.heap[kcell] & (HF_WIDE | HF_ROPE) == 0 {
+                    rec_keys[rec_n] = key
+                    rec_koff[rec_n] = rt.heap[kcell + 1].to_u32()
+                    rec_klen[rec_n] = rt.heap[kcell].to_u32()
+                    rec_n += 1
+                } else { rec_ok = false }
+            } else { rec_ok = false }
+        }
+        fj_skip_ws(rt, mut p)
+        if p.pos >= p.len { p.bad = true; return EMPTY }
+        let c = rt.latin[p.base + p.pos]
+        if c == '}' { p.pos += 1; break }
+        if c != ',' { p.bad = true; return EMPTY }
+        p.pos += 1
+    }
+    if rec_ok && rec_n > 0 {
+        let final_shape = rt.shape_of(o_ix)
+        let fs = rt.shapes[final_shape]
+        if fs.count == rec_n && fs.hidden == 0 && fs.count <= fs.inline_slots &&
+            fs.flags & (SF_DICT | SF_INDEXES) == 0 && rt.elems(o_ix) == 0 {
+            let slots_linear = true
+            for j in 0u32..rec_n {
+                let pr = rt.prop_at(final_shape, j)
+                if pr.slot != j || pr.key != rec_keys[j].bits || pr.flags != PLAIN { slots_linear = false; break }
+            }
+            if slots_linear {
+                p.pred_shape = final_shape
+                p.pred_count = rec_n
+                p.pred_keys = rec_keys
+                p.pred_koff = rec_koff
+                p.pred_klen = rec_klen
+            }
+        }
+    }
+    o_val
+}
+
+priv fn json_parse_latin_fast(mut rt: Runtime, text: Value) -> Value fails { Throw } {
+    if rt.heap[text.ix()] & (HF_WIDE | HF_ROPE) != 0 { return EMPTY }
+    if rt.gc_stress { return EMPTY }
+    if (rt.gc_due || rt.full_due) && rt.no_gc == 0 {
+        rt.roots.push(text)
+        if rt.full_due { rt.collect() } else { rt.collect_young() }
+        rt.roots.truncate(rt.roots.len() - 1)
+    }
+    if rt.gc_due || rt.full_due { return EMPTY }
+    let c = rt.chars(text)
+    let len = c.len.to_u64()
+    if len == 0 || len > 262144 { return EMPTY }
+    // Ensure enough heap headroom so GC will not relocate rt.latin mid-parse.
+    if rt.live_bytes + rt.debt + len * 16 + 16384 > rt.heap_limit { return EMPTY }
+    let base = c.off.to_u64()
+    let saved_no_gc = rt.no_gc
+    rt.no_gc += 1
+    defer { rt.no_gc = saved_no_gc }
+    // Ultra-fast direct path for dense record arrays `[{...}]` with cached shape (zero root_shape lookup, zero FastJson init).
+    if len >= 4 && rt.latin[base] == 91u8 && rt.latin[base + 1] == 123u8 {
+        let hv = rt.proto(I_JSON_PARSE_SHAPE)
+        if hv.is_int() {
+            let (np, fast) = fj_fast_array_direct(mut rt, base, len, 1, hv.as_int().to_u32())
+            if !fast.is_empty() && np == len { return fast }
+        }
+    }
+    let root_obj_shape = rt.root_shape(rt.proto(P_OBJECT).ix(), CLASS_OBJECT, 0, 4)
+    let p = FastJson {
+        base, len, pos: 0, root_obj_shape
+        pred_shape: 0, pred_count: 0
+        pred_keys: [Key { bits: 0 }; 8], pred_koff: [0; 8], pred_klen: [0; 8]
+    }
+    let v = fj_value(mut rt, mut p, 0)?
+    if p.bad { return EMPTY }
+    fj_skip_ws(rt, mut p)
+    if p.pos != p.len { return EMPTY }
+    v
+}

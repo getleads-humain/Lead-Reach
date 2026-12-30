@@ -1,0 +1,876 @@
+/// The Navigation API: https://html.spec.whatwg.org/multipage/nav-history-apis.html#navigation-api.
+/// It shows the journal of win_journal.blood: the entries of this frame, back and forth from the current one as far
+/// as they are of its origin. A page that never reads `navigation` pays nothing: without the object no event is made
+/// and no entry gets a key.
+namespace web
+
+pub struct Navigation {
+    /// The navigation under way, 0 for none. Handlers that settle late compare theirs with it.
+    priv turn: u32 = 0
+    priv last: u32 = 0
+    /// Handlers that haven't settled.
+    priv left: u32 = 0
+    /// Its handlers for before the commit are still at work.
+    priv waits: bool = false
+    /// Its place in the history is taken.
+    priv done: bool = false
+    /// Host.html_api.focus_moves when it began: whoever moves the focus meanwhile keeps it there.
+    priv focus: u64 = 0
+    priv ask: NavAsk = NavAsk {}
+    /// The current entry when it began.
+    priv origin: js.Value = js.UNDEFINED
+    /// Steps through the history asked for and not begun.
+    priv travels: Vec<NavTravel> = []
+    priv activation: js.Value = js.UNDEFINED
+    priv event: js.Value = js.UNDEFINED
+    priv signal: js.Value = js.UNDEFINED
+    priv transition: js.Value = js.NULL
+    priv committed: js.Value = js.UNDEFINED
+    priv finished: js.Value = js.UNDEFINED
+}
+pub fn Navigation.trace(n: Navigation, mut m: Trace) {
+    for v in [n.event, n.signal, n.transition, n.committed, n.finished, n.ask.classic, n.ask.state, n.ask.info] { m.value(v) }
+    m.value(n.activation)
+    m.value(n.origin)
+    for t in n.travels { for v in [t.out, t.committed, t.finished, t.info] { m.value(v) } }
+}
+/// To which entry, by its id, and what the caller was given.
+priv struct NavTravel { id: str = "", out: js.Value = js.UNDEFINED, committed: js.Value = js.UNDEFINED, finished: js.Value = js.UNDEFINED, info: js.Value = js.UNDEFINED }
+/// The copy of a journal entry that stays when the entry has gone.
+pub struct NavigationHistoryEntry {
+    priv url: str = ""
+    priv key: str = ""
+    priv id: str = ""
+    priv state: Option<WireGraph> = .None
+}
+pub struct NavigationDestination {
+    priv url: str = ""
+    priv same: bool = false
+    priv state: js.Value = js.UNDEFINED
+    /// The entry that is gone back or forward to.
+    priv entry: js.Value = js.UNDEFINED
+}
+pub fn NavigationDestination.trace(d: NavigationDestination, mut m: Trace) { m.value(d.state); m.value(d.entry) }
+/// What an `intercept({precommitHandler})` gets to change the navigation with.
+pub struct NavigationPrecommitController { priv turn: u32 = 0, priv event: js.Value = js.UNDEFINED }
+pub fn NavigationPrecommitController.trace(c: NavigationPrecommitController, mut m: Trace) { m.value(c.event) }
+pub struct NavigationTransition {
+    priv kind: NavigationType = .Push
+    priv from: js.Value = js.UNDEFINED
+    priv to: js.Value = js.UNDEFINED
+    priv committed: js.Value = js.UNDEFINED
+    priv finished: js.Value = js.UNDEFINED
+}
+pub fn NavigationTransition.trace(t: NavigationTransition, mut m: Trace) { for v in [t.from, t.to, t.committed, t.finished] { m.value(v) } }
+pub struct NavigationActivation { priv entry: js.Value = js.UNDEFINED, priv from: js.Value = js.NULL, priv kind: NavigationType = .Push }
+pub fn NavigationActivation.trace(a: NavigationActivation, mut m: Trace) { m.value(a.entry); m.value(a.from) }
+
+/// What somebody wants to go to.
+priv struct NavAsk {
+    kind: NavigationType = .Push
+    url: str = ""
+    /// This document stays, whether or not a script takes the navigation over.
+    same: bool = false
+    /// Only the fragment changes.
+    hash: bool = false
+    /// The entry to go back or forward to, by its place in the journal.
+    to: u64 = 0
+    /// The page has been asked: only the change is left.
+    asked: bool = false
+    classic: js.Value = js.NULL
+    state: js.Value = js.UNDEFINED
+    info: js.Value = js.UNDEFINED
+    user: bool = false
+    source: base.NodeId = base.NO_NODE
+    form: js.Value = js.NULL
+    /// The name `<a download>` gives.
+    download: Option<str> = .None
+    committed: js.Value = js.UNDEFINED
+    finished: js.Value = js.UNDEFINED
+}
+
+pub fn Window_navigation(mut rt: js.Runtime) -> js.Value {
+    sync_world(mut rt)
+    if rt.host.bindings.singletons.lookup(CLS_NAVIGATION) is .Some(v) { return v }
+    let h = add_navigation(mut rt, Navigation {})
+    let v = wrap_navigation(mut rt, h)
+    let _ = rt.root(v)
+    rt.host.bindings.singletons.insert(CLS_NAVIGATION, v)
+    v
+}
+/// The page Navigation is shared by browser changes. An isolated script falls
+/// back to its own object only when the page has never asked for Navigation.
+priv fn nav_object(rt: js.Runtime) -> Option<js.Value> {
+    if rt.host.bindings.world != 0 {
+        let page = rt.host.bindings.parked[0].singletons.lookup(CLS_NAVIGATION)
+        if page.is_some() || rt.realm == 0 { return page }
+    }
+    rt.host.bindings.singletons.lookup(CLS_NAVIGATION)
+}
+
+/// The first empty document of a frame, documents that are gone and those of nobody's origin have no entries.
+priv fn nav_off(rt: js.Runtime) -> bool { rt.host.view.retired || rt.host.view.opaque_origin || rt.host.view.blank || rt.host.doc.url.is_empty() }
+
+// -- The journal, as this frame sees it. A slot is 0 for a frame's first entry and otherwise the number of its step --
+pub fn Journal.at_slot(j: Journal, context: u32, slot: u64) -> Option<view Showing> {
+    if slot > 0 { return if slot <= j.steps.len() && j.steps[slot - 1].context == context { .Some(j.steps[slot - 1]) } else { .None } }
+    for i in 0..j.first.len() { if j.first[i].context == context { return .Some(j.first[i]) } }
+    .None
+}
+/// `about:` and `blob:` documents have the origin of who made them.
+priv fn nav_kin(a: str, b: str) -> bool { a.starts_with("about:") || b.starts_with("about:") || a.starts_with("blob:") || b.starts_with("blob:") || same_origin_url(a, b) }
+/// The slots `entries()` shows and which of them is the current one.
+priv fn nav_slots(h: Host) -> (Vec<u64>, u64) {
+    let context = context_of(h, h.at)
+    let own: Vec<u64> = []
+    let .Some(j) = h.journals.get_view(h.window_of(h.at)) else { return ([], 0) }
+    if j.at_slot(context, 0).is_some() { own.push(0) }
+    for i in 0..j.steps.len() { if j.steps[i].context == context { own.push(i + 1) } }
+    let now: u64 = if j.own_step(context, j.at) is .Some(i) { i + 1 } else { 0 }
+    let here = own.find_index({ s => s == now }) ?? return ([], 0)
+    let from = here
+    let to = here + 1
+    let url = h.doc.url
+    while from > 0 { if j.at_slot(context, own[from - 1]) is .Some(e) && nav_kin(e.url, url) { from -= 1 } else { break } }
+    while to < own.len() { if j.at_slot(context, own[to]) is .Some(e) && nav_kin(e.url, url) { to += 1 } else { break } }
+    let out: Vec<u64> = []
+    for i in from..to { out.push(own[i]) }
+    (out, here - from)
+}
+/// Give the entry in `slot` a key and an id if it has none, and copy it.
+priv fn nav_showing(mut rt: js.Runtime, slot: u64) -> Option<Showing> {
+    // A window without a page around it has no journal yet.
+    let context = context_of(rt.host, rt.host.at)
+    if !rt.host.journals.contains(rt.host.window_of(rt.host.at)) { let doc = rt.host.at; let url = rt.host.doc.url.clone(); journal_begin(mut rt.host, doc, url, .None) }
+    let blank = if rt.host.journals.get_view(rt.host.window_of(rt.host.at)) is .Some(j) && j.at_slot(context, slot) is .Some(e) { e.id.is_empty() } else { return .None }
+    let key = if blank { nav_key(mut rt) } else { "" }
+    let id = if blank { nav_key(mut rt) } else { "" }
+    nav_change(mut rt.host, slot, { mut e =>
+        if blank { if e.key.is_empty() { e.key = key.clone() }; e.id = id.clone() }
+    })
+    let .Some(j) = rt.host.journals.get_view(rt.host.window_of(rt.host.at)) else { return .None }
+    let .Some(e) = j.at_slot(context, slot) else { return .None }
+    .Some(e.to_owned())
+}
+priv fn nav_change(mut h: Host, slot: u64, f: (mut Showing) -> ()) {
+    let doc = h.at
+    let context = context_of(h, doc)
+    let j = take_journal(mut h, doc)
+    if slot > 0 { if slot <= j.steps.len() { f(mut j.steps[slot - 1]) } }
+    else { for i in 0..j.first.len() { if j.first[i].context == context { f(mut j.first[i]) } } }
+    put_journal(mut h, doc, move j)
+}
+priv fn nav_graph(mut rt: js.Runtime, v: js.Value) -> Option<WireGraph> fails { js.Throw } {
+    if v.is_undefined() { return .None }
+    let graph = WireGraph {}
+    let _ = wire_encode(mut rt, mut graph, v, 0)?
+    .Some(move graph)
+}
+priv fn nav_value(mut rt: js.Runtime, graph: Option<WireGraph>) -> js.Value fails { js.Throw } {
+    let .Some(g) = graph else { return js.UNDEFINED }
+    let copy = g.clone()
+    wire_decode(mut rt, mut copy)?
+}
+
+priv fn nav_key(mut rt: js.Runtime) -> str {
+    // Without a random source (no page around it) the time will do: nothing outside sees this name.
+    let made = try Crypto_random_uuid(mut rt)
+    if move made is .Ok(s) { return move s }
+    let t = now().rotate_left(21)
+    let bytes: Vec<u8> = []
+    while bytes.len() < 6 { bytes.push(t.to_u8()); t = t.rotate_right(8) }
+    "00000000-0000-4000-8000-${std.enc.hex_str(bytes)}"
+}
+/// The object for the entry in `slot`, made the first time somebody asks.
+priv fn entry_object(mut rt: js.Runtime, slot: u64) -> js.Value {
+    let .Some(e) = nav_showing(mut rt, slot) else { return js.NULL }
+    for f in rt.host.platform.realm.nav.faces { if f.0 == e.id { return rt.rooted(f.1) } }
+    let h = add_navigation_history_entry(mut rt, NavigationHistoryEntry { url: e.url.clone(), key: e.key.clone(), id: e.id.clone(), state: e.kept.clone() })
+    let v = wrap_navigation_history_entry(mut rt, h)
+    let root = rt.root(v)
+    rt.host.platform.realm.nav.faces.push((e.id.clone(), root))
+    v
+}
+/// The slot of an entry by its id, of all the frame has.
+priv fn nav_slot_of(h: Host, id: str) -> Option<u64> {
+    let context = context_of(h, h.at)
+    let .Some(j) = h.journals.get_view(h.window_of(h.at)) else { return .None }
+    for s in 0..=j.steps.len() { if j.at_slot(context, s) is .Some(e) && e.id == id { return .Some(s) } }
+    .None
+}
+/// Objects whose entries have left the history hear of it.
+priv fn tell_gone(mut rt: js.Runtime) {
+    let kept: Vec<(str, js.Root)> = []
+    let gone: Vec<js.Root> = []
+    for f in std.mem.take(mut rt.host.platform.realm.nav.faces) { if nav_slot_of(rt.host, f.0).is_some() { kept.push(f.clone()) } else { gone.push(f.1) } }
+    rt.host.platform.realm.nav.faces = move kept
+    for r in gone {
+        let target = unwrap(rt, rt.rooted(r))
+        let _ = fire_event(mut rt, target, "dispose", false, false, false)
+        rt.unroot(r)
+    }
+}
+
+// -- The entries --
+pub fn Navigation_current_entry(mut rt: js.Runtime) -> js.Value {
+    if nav_off(rt) { return js.NULL }
+    let _ = nav_showing(mut rt, 0)
+    let (slots, here) = nav_slots(rt.host)
+    if slots.is_empty() { js.NULL } else { entry_object(mut rt, slots[here]) }
+}
+pub fn Navigation_entries(mut rt: js.Runtime) -> js.Value {
+    let out: Vec<js.Value> = []
+    if !nav_off(rt) {
+        let _ = nav_showing(mut rt, 0)
+        for s in nav_slots(rt.host).0 { out.push(entry_object(mut rt, s)) }
+    }
+    rt.new_array(out)
+}
+pub fn Navigation_can_go_back(rt: js.Runtime) -> bool { !nav_off(rt) && nav_slots(rt.host).1 > 0 }
+pub fn Navigation_can_go_forward(rt: js.Runtime) -> bool { let s = nav_slots(rt.host); !nav_off(rt) && s.1 + 1 < s.0.len() }
+pub fn Navigation_transition(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.navigation.at[this.ix].transition }
+pub fn Navigation_activation(mut rt: js.Runtime, this: Handle) -> js.Value {
+    if nav_off(rt) { return js.NULL }
+    let old = rt.host.slots.navigation.at[this.ix].activation
+    if old.is_object() { return old }
+    let entry = Navigation_current_entry(mut rt)
+    let made = NavigationActivation { entry }
+    let context = context_of(rt.host, rt.host.at)
+    let came: Option<Came> = if rt.host.came.get_view(context) is .Some(c) { .Some(Came { how: c.how, from: c.from.clone() }) } else { .None }
+    if came is .Some(c) {
+        made.kind = match c.how { .Replace => .Replace, .Reload => .Reload, .Traverse => .Traverse, _ => .Push }
+        if c.from is .Some(e) {
+            // The entry itself, or what is left of one that was replaced.
+            made.from = if !e.id.is_empty() && nav_slot_of(rt.host, e.id) is .Some(s) { entry_object(mut rt, s) } else {
+                let h = add_navigation_history_entry(mut rt, NavigationHistoryEntry { url: e.url.clone(), key: e.key.clone(), id: e.id.clone(), state: e.kept.clone() })
+                wrap_navigation_history_entry(mut rt, h)
+            }
+        }
+    }
+    let h = add_navigation_activation(mut rt, move made)
+    let v = wrap_navigation_activation(mut rt, h)
+    rt.host.slots.navigation.at[this.ix].activation = v
+    v
+}
+pub fn NavigationActivation_from(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.navigation_activation.at[this.ix].from }
+pub fn NavigationActivation_entry(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.navigation_activation.at[this.ix].entry }
+pub fn NavigationActivation_navigation_type(rt: js.Runtime, this: Handle) -> NavigationType { rt.host.slots.navigation_activation.at[this.ix].kind }
+
+pub fn NavigationHistoryEntry_url(rt: js.Runtime, this: Handle) -> str { if rt.host.view.retired { "" } else { rt.host.slots.navigation_history_entry.at[this.ix].url.clone() } }
+pub fn NavigationHistoryEntry_key(rt: js.Runtime, this: Handle) -> str { if rt.host.view.retired { "" } else { rt.host.slots.navigation_history_entry.at[this.ix].key.clone() } }
+pub fn NavigationHistoryEntry_id(rt: js.Runtime, this: Handle) -> str { if rt.host.view.retired { "" } else { rt.host.slots.navigation_history_entry.at[this.ix].id.clone() } }
+pub fn NavigationHistoryEntry_index(rt: js.Runtime, this: Handle) -> i64 {
+    if nav_off(rt) { return -1 }
+    let slot = nav_slot_of(rt.host, rt.host.slots.navigation_history_entry.at[this.ix].id) ?? return -1
+    let at = nav_slots(rt.host).0.find_index({ s => s == slot }) ?? return -1
+    at.to_i64()
+}
+pub fn NavigationHistoryEntry_same_document(rt: js.Runtime, this: Handle) -> bool {
+    if nav_off(rt) { return false }
+    let slot = nav_slot_of(rt.host, rt.host.slots.navigation_history_entry.at[this.ix].id) ?? return false
+    let .Some(j) = rt.host.journals.get_view(rt.host.window_of(rt.host.at)) else { return false }
+    if j.at_slot(context_of(rt.host, rt.host.at), slot) is .Some(e) { e.doc == rt.host.at } else { false }
+}
+/// A copy each time: what a page changes in it stays with that page.
+pub fn NavigationHistoryEntry_get_state(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if rt.host.view.retired { return js.UNDEFINED }
+    let graph = rt.host.slots.navigation_history_entry.at[this.ix].state.clone()
+    nav_value(mut rt, graph)?
+}
+pub fn NavigationDestination_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.navigation_destination.at[this.ix].url.clone() }
+priv fn destination_entry(rt: js.Runtime, this: Handle) -> Option<Handle> {
+    let v = rt.host.slots.navigation_destination.at[this.ix].entry
+    if v.is_object() { .Some(Handle { ix: unwrap(rt, v).ix }) } else { .None }
+}
+pub fn NavigationDestination_key(rt: js.Runtime, this: Handle) -> str { if destination_entry(rt, this) is .Some(e) { NavigationHistoryEntry_key(rt, e) } else { "" } }
+pub fn NavigationDestination_id(rt: js.Runtime, this: Handle) -> str { if destination_entry(rt, this) is .Some(e) { NavigationHistoryEntry_id(rt, e) } else { "" } }
+pub fn NavigationDestination_index(rt: js.Runtime, this: Handle) -> i64 { if destination_entry(rt, this) is .Some(e) { NavigationHistoryEntry_index(rt, e) } else { -1 } }
+pub fn NavigationDestination_same_document(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.navigation_destination.at[this.ix].same }
+pub fn NavigationDestination_get_state(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let v = rt.host.slots.navigation_destination.at[this.ix].state
+    if v.is_undefined() { v } else { clone_value(mut rt, v)? }
+}
+pub fn NavigationTransition_navigation_type(rt: js.Runtime, this: Handle) -> NavigationType { rt.host.slots.navigation_transition.at[this.ix].kind }
+pub fn NavigationTransition_from(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.navigation_transition.at[this.ix].from }
+pub fn NavigationTransition_to(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.navigation_transition.at[this.ix].to }
+pub fn NavigationTransition_committed(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.navigation_transition.at[this.ix].committed }
+pub fn NavigationTransition_finished(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.navigation_transition.at[this.ix].finished }
+
+// -- Methods of `navigation` --
+/// `{committed, finished}`. Nobody has to listen for the failure of the second.
+priv fn nav_result(mut rt: js.Runtime) -> (js.Value, js.Value, js.Value) {
+    let out = rt.new_object()
+    let committed = rt.new_promise()
+    let finished = rt.new_promise()
+    rt.set_hidden(finished, 4, js.TRUE)
+    win_put(mut rt, out, "committed", committed)
+    win_put(mut rt, out, "finished", finished)
+    (out, committed, finished)
+}
+priv fn nav_refuse(mut rt: js.Runtime, r: (js.Value, js.Value, js.Value), e: js.Value) -> js.Value {
+    rt.reject(r.1, e)
+    rt.reject(r.2, e)
+    r.0
+}
+pub fn Navigation_navigate(mut rt: js.Runtime, url: str, options: NavigationNavigateOptions) -> js.Value {
+    let r = nav_result(mut rt)
+    let .Some(to) = rt.host.resolve(url) else { let e = win_error(mut rt, "SyntaxError", "Invalid URL '$url'."); return nav_refuse(mut rt, r, e.v) }
+    if to.starts_with("javascript:") { let e = win_error(mut rt, "NotSupportedError", "A navigation with a javascript: URL can't be tracked"); return nav_refuse(mut rt, r, e.v) }
+    let state = if options.state.is_undefined() { js.UNDEFINED } else { clone_value(mut rt, options.state) catch { js.Throw { v } => return nav_refuse(mut rt, r, v) } }
+    if rt.host.view.retired { let e = win_error(mut rt, "InvalidStateError", "The document is not active"); return nav_refuse(mut rt, r, e.v) }
+    if options.history is .Push && rt.host.doc.url == "about:blank" { let e = win_error(mut rt, "NotSupportedError", "The initial about:blank can only be replaced"); return nav_refuse(mut rt, r, e.v) }
+    if is_unloading(rt.host, rt.host.at) { let e = win_error(mut rt, "InvalidStateError", "The document is being left"); return nav_refuse(mut rt, r, e.v) }
+    let early = !rt.host.view.load_over && !(options.history is .Push)
+    let replace = options.history is .Replace || early || (options.history is .Auto && to == rt.host.doc.url)
+    let same = fragment_only(rt.host.doc.url, to)
+    let ask = NavAsk { kind: if replace { .Replace } else { .Push }, url: to.clone(), same, hash: same, state, info: options.base.info, committed: r.1, finished: r.2 }
+    let go = navigate_turn(mut rt, ask) catch { js.Throw { v } => return nav_refuse(mut rt, r, v) }
+    if go {
+        let graph = nav_graph(mut rt, state) ?? Option<WireGraph>.None
+        let context = context_of(rt.host, rt.host.at)
+        rt.host.carry = if move graph is .Some(g) { .Some((context, move g)) } else { .None }
+        leave_for(mut rt, to, if options.history is .Push { .Push } else if replace { .Replace } else { .Auto }, navigation_source(rt.host))
+    }
+    r.0
+}
+pub fn Navigation_reload(mut rt: js.Runtime, options: NavigationReloadOptions) -> js.Value {
+    let r = nav_result(mut rt)
+    let state = if options.state.is_undefined() { js.UNDEFINED } else { clone_value(mut rt, options.state) catch { js.Throw { v } => return nav_refuse(mut rt, r, v) } }
+    if rt.host.view.retired { let e = win_error(mut rt, "InvalidStateError", "The document is not active"); return nav_refuse(mut rt, r, e.v) }
+    let url = rt.host.doc.url.clone()
+    let ask = NavAsk { kind: .Reload, url: url.clone(), state, info: options.base.info, committed: r.1, finished: r.2 }
+    let go = navigate_turn(mut rt, ask) catch { js.Throw { v } => return nav_refuse(mut rt, r, v) }
+    // A lazy frame that hasn't loaded yet has nothing to load again.
+    if go && !rt.host.view.asleep {
+        if !state.is_undefined() { let _ = try keep_state(mut rt, state) }
+        rt.host.view.refresh = .Some((0.0, move url, navigation_source(rt.host)))
+        rt.host.view.arrival = .Reload
+    }
+    r.0
+}
+/// The current entry has `state`, a copy of the caller's, from now on.
+priv fn keep_state(mut rt: js.Runtime, state: js.Value) fails { js.Throw } {
+    let graph = nav_graph(mut rt, state)?
+    let v = Navigation_current_entry(mut rt)
+    if v.is_object() { rt.host.slots.navigation_history_entry.at[unwrap(rt, v).ix].state = graph.clone() }
+    let (slots, here) = nav_slots(rt.host)
+    if !slots.is_empty() { nav_change(mut rt.host, slots[here], { mut e => e.kept = graph.clone() }) }
+}
+
+/// Like every step through the history this happens in a later task. Asking for the same place twice is one step.
+priv fn nav_travel(mut rt: js.Runtime, this: Handle, to: Option<u64>, info: js.Value, wrong: str) -> js.Value {
+    let r = nav_result(mut rt)
+    if rt.host.view.retired || is_unloading(rt.host, rt.host.at) { let e = win_error(mut rt, "InvalidStateError", "The document is not active"); return nav_refuse(mut rt, r, e.v) }
+    let .Some(slot) = to else { let e = win_error(mut rt, "InvalidStateError", wrong); return nav_refuse(mut rt, r, e.v) }
+    let entry = entry_object(mut rt, slot)
+    if entry == Navigation_current_entry(mut rt) {
+        rt.resolve(r.1, entry)
+        rt.resolve(r.2, entry)
+        return r.0
+    }
+    let id = rt.host.slots.navigation_history_entry.at[unwrap(rt, entry).ix].id.clone()
+    for t in rt.host.slots.navigation.at[this.ix].travels { if t.id == id { return t.out } }
+    rt.host.slots.navigation.at[this.ix].travels.push(NavTravel { id, out: r.0, committed: r.1, finished: r.2, info })
+    win_job(mut rt, 30, [entry], 0)
+    r.0
+}
+/// Job 30: the entry may have gone by now.
+priv fn travel_turn(mut rt: js.Runtime, entry: js.Value) {
+    let id = rt.host.slots.navigation_history_entry.at[unwrap(rt, entry).ix].id.clone()
+    let slot = if rt.host.view.retired { Option<u64>.None } else { nav_slot_of(rt.host, id) }
+    let .Some(to) = slot else {
+        let e = win_error(mut rt, "InvalidStateError", "The entry is gone")
+        let t = taken_travel(mut rt, id)
+        if t.out.is_object() { rt.reject(t.committed, e.v); rt.reject(t.finished, e.v) }
+        return
+    }
+    let window = rt.host.window_of(rt.host.at)
+    let by = rt.host.at
+    let delta: i64 = 0
+    if rt.host.journals.get_view(window) is .Some(j) {
+        for i in std.num.min(to, j.at)..std.num.max(to, j.at) { if has_place(rt.host, j.steps[i].context, window) { delta += if to > j.at { 1 } else { -1 } } }
+    }
+    rt.host.travel(window, delta, by)
+}
+priv fn taken_travel(mut rt: js.Runtime, id: str) -> NavTravel {
+    // A travel belongs to the Navigation that called it. Browser notifications
+    // use the page Navigation, so search every world rather than losing an
+    // isolated caller's promises.
+    for n in 0..rt.host.slots.navigation.at.len() {
+        if rt.host.slots.navigation.cls[n] != CLS_NAVIGATION { continue }
+        let i = rt.host.slots.navigation.at[n].travels.find_index({ t => t.id == id }) ?? continue
+        return rt.host.slots.navigation.at[n].travels.remove(i) ?? NavTravel {}
+    }
+    NavTravel {}
+}
+pub fn Navigation_traverse_to(mut rt: js.Runtime, this: Handle, key: str, options: NavigationOptions) -> js.Value {
+    let to: Option<u64> = .None
+    if !nav_off(rt) { for s in nav_slots(rt.host).0 { if nav_showing(mut rt, s) is .Some(e) && e.key == key { to = .Some(s) } } }
+    nav_travel(mut rt, this, to, options.info, "Invalid key")
+}
+pub fn Navigation_back(mut rt: js.Runtime, this: Handle, options: NavigationOptions) -> js.Value {
+    let (slots, here) = nav_slots(rt.host)
+    let to: Option<u64> = if !nav_off(rt) && here > 0 { .Some(slots[here - 1]) } else { .None }
+    nav_travel(mut rt, this, to, options.info, "Cannot go back")
+}
+pub fn Navigation_forward(mut rt: js.Runtime, this: Handle, options: NavigationOptions) -> js.Value {
+    let (slots, here) = nav_slots(rt.host)
+    let to: Option<u64> = if !nav_off(rt) && here + 1 < slots.len() { .Some(slots[here + 1]) } else { .None }
+    nav_travel(mut rt, this, to, options.info, "Cannot go forward")
+}
+pub fn Navigation_update_current_entry(mut rt: js.Runtime, options: NavigationUpdateCurrentEntryOptions) fails { js.Throw } {
+    let v = Navigation_current_entry(mut rt)
+    if v == js.NULL { fail win_error(mut rt, "InvalidStateError", "There is no current entry") }
+    let state = clone_value(mut rt, options.state)?
+    keep_state(mut rt, state)?
+    entry_changed(mut rt, .None, v)
+}
+
+// -- A navigation --
+/// Whether `to` is another place in the document at `from`.
+priv fn fragment_only(from: str, to: str) -> bool {
+    let a = from.find("#") ?? from.len()
+    let b = to.find("#") ?? to.len()
+    b < to.len() && from[..a] == to[..b]
+}
+/// Whether a document may take the address without being loaded from it.
+priv fn may_become(from: str, to: str) -> bool {
+    let .Ok(a) = try std.url.parse(from) else { return false }
+    let .Ok(b) = try std.url.parse(to) else { return false }
+    if a.scheme != b.scheme || a.userinfo != b.userinfo || a.host != b.host || a.port != b.port { return false }
+    a.scheme is "http" | "https" || (a.path == b.path && (a.scheme == "file" || a.query == b.query))
+}
+
+/// `navigate` for whoever listens, then the change itself where this document stays. True if another document
+/// is to be loaded: that is the caller's part.
+priv fn navigate_turn(mut rt: js.Runtime, ask: NavAsk) -> bool fails { js.Throw } {
+    let found = if nav_off(rt) { Option<js.Value>.None } else { nav_object(rt) }
+    let .Some(nav) = found else {
+        if ask.same { commit_ask(mut rt, ask, false)? }
+        return !ask.same
+    }
+    let n = unwrap(rt, nav).ix
+    // Its handlers for before the commit are through: the page has been asked.
+    if ask.kind is .Traverse && rt.host.slots.navigation.at[n].turn != 0 && rt.host.slots.navigation.at[n].ask.asked && rt.host.slots.navigation.at[n].ask.to == ask.to { return true }
+    stop_navigation(mut rt)
+    let mine = rt.host.slots.navigation.at[n].last.wrapping_add(1)
+    if mine == 0 { mine = 1 }
+    let reachable = ask.same || ask.kind is .Reload || may_become(rt.host.doc.url, ask.url)
+    let place = NavigationDestination { url: ask.url.clone(), same: ask.same, state: ask.state }
+    if ask.kind is .Traverse {
+        let entry = entry_object(mut rt, ask.to)
+        let graph = if entry.is_object() { rt.host.slots.navigation_history_entry.at[unwrap(rt, entry).ix].state.clone() } else { Option<WireGraph>.None }
+        let state = nav_value(mut rt, graph)?
+        place = NavigationDestination { url: ask.url.clone(), same: ask.same, state, entry }
+    } else if ask.kind is .Reload && ask.state.is_undefined() {
+        let entry = Navigation_current_entry(mut rt)
+        if entry.is_object() { let graph = rt.host.slots.navigation_history_entry.at[unwrap(rt, entry).ix].state.clone(); place.state = nav_value(mut rt, graph)? }
+    }
+    let destination = add_navigation_destination(mut rt, move place)
+    let to = wrap_navigation_destination(mut rt, destination)
+    let sh = add_abort_signal(mut rt, AbortSignal {})
+    let signal = wrap_abort_signal(mut rt, sh)
+    // Only a page as a whole can be kept from going back.
+    let cancelable = !(ask.kind is .Traverse) || rt.host.view.parent == NO_SLOT
+    let h = new_event(mut rt, CLS_NAVIGATE_EVENT, "navigate", EventInit { cancelable })
+    let kind = rt.str(ask.kind.text())
+    let source = wrap_node(mut rt, ask.source)
+    let download = if ask.download is .Some(name) { rt.str(name) } else { js.NULL }
+    for f in [("navigationType", kind), ("destination", to), ("canIntercept", js.Value.bool(reachable)), ("userInitiated", js.Value.bool(ask.user)),
+        ("hashChange", js.Value.bool(ask.hash)), ("signal", signal), ("formData", ask.form), ("downloadRequest", download), ("info", ask.info), ("sourceElement", source)] {
+        event_field(mut rt, h, f.0, f.1)
+    }
+    let event = wrap_event(mut rt, h)
+    let travels = std.mem.take(mut rt.host.slots.navigation.at[n].travels)
+    let activation = rt.host.slots.navigation.at[n].activation
+    rt.host.slots.navigation.at[n] = Navigation { turn: mine, last: mine, event, signal, committed: ask.committed, finished: ask.finished, ask: ask.clone(), travels: move travels, activation, focus: rt.host.html_api.focus_moves }
+    let origin = Navigation_current_entry(mut rt)
+    rt.host.slots.navigation.at[n].origin = origin
+    let go = dispatch_event(mut rt, Ref { cls: CLS_NAVIGATION, ix: n }, h, true)
+    if rt.host.slots.navigation.at[n].turn != mine { return false }
+    if !go || rt.host.view.retired {
+        let e = win_error(mut rt, "AbortError", "Navigation was aborted")
+        end_navigation(mut rt, n, e.v)
+        return false
+    }
+    let taken = field_or(mut rt, h, "taken", js.FALSE) == js.TRUE
+    // It stays under way until the document goes, or `stop()`.
+    if !taken && !ask.same { return true }
+    if taken {
+        let from = origin
+        let committed = rt.new_promise()
+        let finished = rt.new_promise()
+        rt.set_hidden(committed, 4, js.TRUE)
+        rt.set_hidden(finished, 4, js.TRUE)
+        let t = add_navigation_transition(mut rt, NavigationTransition { kind: ask.kind, from, to, committed, finished })
+        rt.host.slots.navigation.at[n].transition = wrap_navigation_transition(mut rt, t)
+    }
+    let early = field_or(mut rt, h, "early", js.UNDEFINED)
+    if early.is_object() {
+        rt.host.slots.navigation.at[n].waits = true
+        let c = add_navigation_precommit_controller(mut rt, NavigationPrecommitController { turn: mine, event })
+        let controller = wrap_navigation_precommit_controller(mut rt, c)
+        let waits = call_handlers(mut rt, early, [controller])?
+        if rt.host.slots.navigation.at[n].turn == mine { await_handlers(mut rt, n, waits, 32) } else { for p in waits { rt.set_hidden(p, 4, js.TRUE) } }
+        return false
+    }
+    // The journal goes first, then `commit_travel`.
+    if ask.kind is .Traverse { rt.host.slots.navigation.at[n].ask.asked = true; return true }
+    commit_navigation(mut rt, n) catch { js.Throw { v } => { if rt.host.slots.navigation.at[n].turn == mine { end_navigation(mut rt, n, v) }; fail js.Throw { v } } }
+    false
+}
+/// `history.go`, `navigation.traverseTo` or the person is about to take this document to another entry. `Host.stay` is
+/// the answer.
+priv fn ask_travel(mut rt: js.Runtime, url: str, slot: u64, same: bool) {
+    if nav_object(rt).is_none() || nav_off(rt) || !nav_kin(url, rt.host.doc.url) { return }
+    let t = NavTravel {}
+    if nav_showing(mut rt, slot) is .Some(e) { t = taken_travel(mut rt, e.id) }
+    let hash = url != rt.host.doc.url && strip_fragment(url) == strip_fragment(rt.host.doc.url)
+    let ask = NavAsk { kind: .Traverse, url: base.own(url), same, hash, to: slot, info: t.info, committed: t.committed, finished: t.finished }
+    rt.host.stay = !(navigate_turn(mut rt, ask) ?? true)
+}
+/// The journal shows another entry of this document now.
+priv fn commit_travel(mut rt: js.Runtime, url: str) {
+    let old = rt.host.doc.url.clone()
+    let taken = false
+    let done = false
+    if nav_object(rt) is .Some(nav) && !nav_off(rt) {
+        let n = unwrap(rt, nav).ix
+        if rt.host.slots.navigation.at[n].turn != 0 && rt.host.slots.navigation.at[n].ask.asked {
+            taken = rt.host.slots.navigation.at[n].transition.is_object()
+            let _ = try commit_navigation(mut rt, n)
+            done = true
+            // Promises first, `popstate` then.
+            settle(mut rt)
+        }
+    }
+    if !done { let _ = try commit_ask(mut rt, NavAsk { kind: .Traverse, url: base.own(url), same: true }, false) }
+    if rt.host.view.retired { return }
+    fire_popstate(mut rt)
+    hash_event(mut rt, old)
+    if !taken { entry_scroll(mut rt) }
+}
+/// Whatever is under way ends here: another one begins, or the page is told to stop.
+priv fn stop_navigation(mut rt: js.Runtime) {
+    let .Some(nav) = nav_object(rt) else { return }
+    let n = unwrap(rt, nav).ix
+    // Who hears of the end may begin another.
+    for _ in 0..64 {
+        if rt.host.slots.navigation.at[n].turn == 0 { return }
+        let e = win_error(mut rt, "AbortError", "Navigation was aborted")
+        end_navigation(mut rt, n, e.v)
+    }
+}
+priv fn call_handlers(mut rt: js.Runtime, list: js.Value, args: [js.Value]) -> Vec<js.Value> fails { js.Throw } {
+    let waits: Vec<js.Value> = []
+    for i in 0u32..rt.array_len(list.ix()) {
+        let f = rt.get(list, js.Key.index(i))?
+        let settled = try rt.call(f, js.UNDEFINED, args)
+        waits.push(match settled {
+            .Ok(v) => rt.promise_of(v) catch { js.Throw { v: e } => { let p = rt.new_promise(); rt.reject(p, e); p } }
+            .Err(e) => { let p = rt.new_promise(); rt.reject(p, e.v); p }
+        })
+    }
+    waits
+}
+/// Go on with job `next` when all have come, or with 29 when one fails.
+priv fn await_handlers(mut rt: js.Runtime, n: u32, move waits: Vec<js.Value>, next: u32) {
+    if waits.is_empty() { let p = rt.new_promise(); rt.resolve(p, js.UNDEFINED); waits.push(p) }
+    let mine = js.Value.uint(rt.host.slots.navigation.at[n].turn.to_u64())
+    rt.host.slots.navigation.at[n].left = waits.len().to_u32()
+    let m = nav_module(mut rt)
+    let owner = js.Value.raw(n.to_u64())
+    let done = rt.new_native_with(m, next, "", 1, [mine, owner])
+    let failed = rt.new_native_with(m, 29, "", 1, [mine, owner])
+    for p in waits { let _ = rt.then(p, done, failed) }
+}
+/// The place in the history is taken, then the page's handlers do their work.
+priv fn commit_navigation(mut rt: js.Runtime, n: u32) fails { js.Throw } {
+    let mine = rt.host.slots.navigation.at[n].turn
+    let event = Handle { ix: unwrap(rt, rt.host.slots.navigation.at[n].event).ix }
+    let transition = rt.host.slots.navigation.at[n].transition
+    let ask = rt.host.slots.navigation.at[n].ask.clone()
+    rt.host.slots.navigation.at[n].waits = false
+    // What waits for a promise hears after all of this, not between two events of it.
+    rt.host.events.quiet += 1
+    defer { rt.host.events.quiet -= 1 }
+    commit_ask(mut rt, ask, transition.is_object())?
+    if rt.host.slots.navigation.at[n].turn != mine { return }
+    let handlers = field_or(mut rt, event, "handlers", js.UNDEFINED)
+    let waits = if handlers.is_object() { call_handlers(mut rt, handlers, [])? } else { [] }
+    if rt.host.slots.navigation.at[n].turn != mine { for p in waits { rt.set_hidden(p, 4, js.TRUE) }; return }
+    await_handlers(mut rt, n, waits, 28)
+}
+/// Who asked hears that its entry is there. That stands, whatever happens to the navigation now.
+priv fn say_committed(mut rt: js.Runtime) {
+    let .Some(nav) = nav_object(rt) else { return }
+    let n = unwrap(rt, nav).ix
+    if rt.host.slots.navigation.at[n].turn == 0 { return }
+    rt.host.slots.navigation.at[n].done = true
+    let entry = Navigation_current_entry(mut rt)
+    let p = rt.host.slots.navigation.at[n].committed
+    if p.is_object() { rt.resolve(p, entry) }
+    let t = rt.host.slots.navigation.at[n].transition
+    if t.is_object() { let q = rt.host.slots.navigation_transition.at[unwrap(rt, t).ix].committed; rt.resolve(q, js.UNDEFINED) }
+}
+priv fn nav_module(mut rt: js.Runtime) -> u32 {
+    if rt.host.platform.realm.task_mod == NO_SLOT {
+        let m = rt.add_mod(js.NativeMod { f: win_run_job })
+        rt.host.platform.realm.task_mod = m
+    }
+    rt.host.platform.realm.task_mod
+}
+
+/// A handler settled, from `win_run_job`: 28 well, 29 badly, 32 well before the commit. The navigation goes on with
+/// the last of them, or ends with the first bad one.
+priv fn navigation_settled(mut rt: js.Runtime, id: u32, f: js.Value, result: js.Value) {
+    let owner = rt.hidden(f, 3)
+    let n = owner.bits.to_u32()
+    if n >= rt.host.slots.navigation.at.len() || rt.host.slots.navigation.cls[n] != CLS_NAVIGATION { return }
+    let mine = rt.host.slots.navigation.at[n].turn
+    if rt.hidden(f, 2) != js.Value.uint(mine.to_u64()) { return }
+    if id == 29 { end_navigation(mut rt, n, result); return }
+    rt.host.slots.navigation.at[n].left = rt.host.slots.navigation.at[n].left.saturating_sub(1)
+    if rt.host.slots.navigation.at[n].left != 0 { return }
+    if id == 32 && rt.host.slots.navigation.at[n].ask.kind is .Traverse {
+        // Only now may the journal move. It comes back here through `ask_travel`.
+        rt.host.slots.navigation.at[n].ask.asked = true
+        let to = rt.host.slots.navigation.at[n].ask.to
+        let e = nav_showing(mut rt, to)
+        if e is .Some(x) { let id = x.id.clone(); for f in rt.host.platform.realm.nav.faces { if f.0 == id { let v = rt.rooted(f.1); travel_turn(mut rt, v); return } } }
+        return
+    }
+    if id == 32 {
+        commit_navigation(mut rt, n) catch { js.Throw { v } => if rt.host.slots.navigation.at[n].turn == mine { end_navigation(mut rt, n, v) } }
+        return
+    }
+    let finished = rt.host.slots.navigation.at[n].finished
+    let transition = rt.host.slots.navigation.at[n].transition
+    let event = Handle { ix: unwrap(rt, rt.host.slots.navigation.at[n].event).ix }
+    if transition.is_object() { after_focus(mut rt, n, event); after_scroll(mut rt, n, event) }
+    rt.host.slots.navigation.at[n].turn = 0
+    rt.host.slots.navigation.at[n].event = js.UNDEFINED
+    rt.host.slots.navigation.at[n].signal = js.UNDEFINED
+    let _ = fire_event(mut rt, Ref { cls: CLS_NAVIGATION, ix: n }, "navigatesuccess", false, false, false)
+    if rt.host.slots.navigation.at[n].transition == transition { rt.host.slots.navigation.at[n].transition = js.NULL }
+    let entry = Navigation_current_entry(mut rt)
+    if finished.is_object() { rt.resolve(finished, entry) }
+    if transition.is_object() { let q = rt.host.slots.navigation_transition.at[unwrap(rt, transition).ix].finished; rt.resolve(q, js.UNDEFINED) }
+}
+/// The navigation under way failed: its signal, `navigateerror`, then its promises say why.
+priv fn end_navigation(mut rt: js.Runtime, n: u32, reason: js.Value) {
+    let signal = rt.host.slots.navigation.at[n].signal
+    let committed = rt.host.slots.navigation.at[n].committed
+    let finished = rt.host.slots.navigation.at[n].finished
+    let transition = rt.host.slots.navigation.at[n].transition
+    let event = rt.host.slots.navigation.at[n].event
+    if event.is_object() {
+        let h = Handle { ix: unwrap(rt, event).ix }
+        if rt.host.slots.event.at[h.ix].dispatching { rt.host.slots.event.at[h.ix].canceled = true }
+        if transition.is_object() && rt.host.slots.navigation.at[n].done { after_focus(mut rt, n, h) }
+    }
+    rt.host.slots.navigation.at[n].turn = 0
+    rt.host.slots.navigation.at[n].event = js.UNDEFINED
+    rt.host.slots.navigation.at[n].signal = js.UNDEFINED
+    rt.host.slots.navigation.at[n].committed = js.UNDEFINED
+    rt.host.slots.navigation.at[n].finished = js.UNDEFINED
+    if signal.is_object() { let r = unwrap(rt, signal); abort_signal(mut rt, r, reason) }
+    let said = rt.to_text(reason) ?? "exception"
+    // An error of the browser's own is from the page as it is now, one of a script from the script.
+    let made_here = reason.is_object() && unwrap(rt, reason).cls == CLS_DOM_EXCEPTION
+    let init = ErrorEventInit { message: "Uncaught $said", filename: if made_here { rt.host.doc.url.clone() } else { strip_fragment(rt.host.doc.url) }, lineno: 1, colno: 1, error: reason }
+    let h = ErrorEvent_new(mut rt, "navigateerror", init)
+    let _ = dispatch_event(mut rt, Ref { cls: CLS_NAVIGATION, ix: n }, h, true)
+    // Those that were kept already stay so.
+    if committed.is_object() { rt.reject(committed, reason) }
+    if finished.is_object() { rt.reject(finished, reason) }
+    if transition.is_object() {
+        let t = unwrap(rt, transition).ix
+        let early = rt.host.slots.navigation_transition.at[t].committed
+        let late = rt.host.slots.navigation_transition.at[t].finished
+        rt.reject(early, reason)
+        rt.reject(late, reason)
+        if rt.host.slots.navigation.at[n].transition == transition { rt.host.slots.navigation.at[n].transition = js.NULL }
+    }
+}
+
+/// The address and the history change here, and the events that say so. `taken`: a page's handler does the rest,
+/// scrolling included.
+priv fn commit_ask(mut rt: js.Runtime, ask: NavAsk, taken: bool) fails { js.Throw } {
+    let old = rt.host.doc.url.clone()
+    let heard = nav_object(rt).is_some() && !nav_off(rt)
+    // For a step the journal has moved already: where from is what the transition was made with.
+    let from = if !heard { js.UNDEFINED } else if ask.kind is .Traverse { nav_origin(rt) } else { Navigation_current_entry(mut rt) }
+    if !(ask.kind is .Traverse) { journal_scroll(mut rt.host) }
+    match ask.kind {
+        .Push => history_write(mut rt, ask.url.clone(), ask.classic, false)?
+        .Replace => history_write(mut rt, ask.url.clone(), ask.classic, true)?
+        .Traverse => {
+            rt.host.doc.url = ask.url.clone()
+            drop_state(mut rt)
+            rt.host.view.scripts.moves = rt.host.view.scripts.moves.wrapping_add(1)
+        }
+        .Reload => {}
+    }
+    if heard {
+        if ask.kind is .Push | .Replace || !ask.state.is_undefined() && ask.kind is .Reload { keep_state(mut rt, ask.state)? }
+        say_committed(mut rt)
+        entry_changed(mut rt, .Some(ask.kind), from)
+        tell_gone(mut rt)
+    }
+    // `commit_travel` does the rest of a step through the history. A page that takes a new fragment over hears of
+    // nothing more.
+    if ask.kind is .Traverse || !ask.hash || taken { return }
+    let _ = fragment_scroll(mut rt)
+    fire_popstate(mut rt)
+    hash_event(mut rt, old)
+}
+/// The entry a step through the history leaves.
+priv fn nav_origin(rt: js.Runtime) -> js.Value {
+    let .Some(nav) = nav_object(rt) else { return js.UNDEFINED }
+    rt.host.slots.navigation.at[unwrap(rt, nav).ix].origin
+}
+priv fn entry_changed(mut rt: js.Runtime, kind: Option<NavigationType>, from: js.Value) {
+    let .Some(nav) = nav_object(rt) else { return }
+    let r = unwrap(rt, nav)
+    let h = NavigationCurrentEntryChangeEvent_new(mut rt, "currententrychange", NavigationCurrentEntryChangeEventInit { navigation_type: kind, from })
+    let _ = dispatch_event(mut rt, r, h, true)
+}
+// -- The events --
+pub fn NavigateEvent_new(mut rt: js.Runtime, name: str, init: NavigateEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_NAVIGATE_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn NavigateEvent_navigation_type(mut rt: js.Runtime, this: Handle) -> js.Value { let push = rt.str("push"); field_or(mut rt, this, "navigationType", push) }
+pub fn NavigateEvent_destination(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "destination", js.NULL) }
+pub fn NavigateEvent_can_intercept(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "canIntercept", js.FALSE) }
+pub fn NavigateEvent_user_initiated(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "userInitiated", js.FALSE) }
+pub fn NavigateEvent_hash_change(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "hashChange", js.FALSE) }
+pub fn NavigateEvent_signal(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "signal", js.NULL) }
+pub fn NavigateEvent_form_data(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "formData", js.NULL) }
+pub fn NavigateEvent_download_request(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "downloadRequest", js.NULL) }
+pub fn NavigateEvent_info(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "info", js.UNDEFINED) }
+pub fn NavigateEvent_has_ua_visual_transition(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "hasUAVisualTransition", js.FALSE) }
+pub fn NavigateEvent_source_element(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "sourceElement", js.NULL) }
+pub fn NavigateEvent_intercept(mut rt: js.Runtime, this: Handle, options: NavigationInterceptOptions) fails { js.Throw } {
+    if !Event_is_trusted(rt, this) { fail win_error(mut rt, "SecurityError", "Failed to execute 'intercept' on 'NavigateEvent': intercept() may only be called on a trusted event.") }
+    if NavigateEvent_can_intercept(mut rt, this) != js.TRUE { fail win_error(mut rt, "SecurityError", "Failed to execute 'intercept' on 'NavigateEvent': A navigation to this URL cannot be intercepted by this document.") }
+    if !rt.host.slots.event.at[this.ix].dispatching { fail win_error(mut rt, "InvalidStateError", "Failed to execute 'intercept' on 'NavigateEvent': intercept() may only be called while the navigate event is being dispatched.") }
+    if rt.host.slots.event.at[this.ix].canceled { fail win_error(mut rt, "InvalidStateError", "Failed to execute 'intercept' on 'NavigateEvent': intercept() may not be called if the event has been canceled.") }
+    if !options.precommit_handler.is_nullish() && !rt.host.slots.event.at[this.ix].cancelable { fail win_error(mut rt, "InvalidStateError", "Failed to execute 'intercept' on 'NavigateEvent': precommitHandler can only be used if the navigation can be cancelled.") }
+    event_field(mut rt, this, "taken", js.TRUE)
+    if !options.precommit_handler.is_nullish() { add_handler(mut rt, this, "early", options.precommit_handler) }
+    if !options.handler.is_nullish() { add_handler(mut rt, this, "handlers", options.handler) }
+    if options.focus_reset is .Some(x) { event_field(mut rt, this, "keepFocus", js.Value.bool(x is .Manual)) }
+    if options.scroll is .Some(x) { event_field(mut rt, this, "keepScroll", js.Value.bool(x is .Manual)) }
+}
+priv fn add_handler(mut rt: js.Runtime, h: Handle, key: str, f: js.Value) {
+    let list = field_or(mut rt, h, key, js.UNDEFINED)
+    if !list.is_object() { list = rt.new_array([]); event_field(mut rt, h, key, list) }
+    rt.array_push(list, f)
+}
+pub fn NavigateEvent_scroll(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    if !Event_is_trusted(rt, this) { fail win_error(mut rt, "SecurityError", "Failed to execute 'scroll' on 'NavigateEvent': scroll() may only be called on a trusted event.") }
+    let running: Option<u32> = .None
+    if nav_object(rt) is .Some(nav) {
+        let n = unwrap(rt, nav).ix
+        if rt.host.slots.navigation.at[n].turn != 0 && rt.host.slots.navigation.at[n].done && unwrap(rt, rt.host.slots.navigation.at[n].event).ix == this.ix { running = .Some(n) }
+    }
+    let .Some(n) = running else { fail win_error(mut rt, "InvalidStateError", "Failed to execute 'scroll' on 'NavigateEvent': scroll() must be called after the navigation has been intercepted and committed, and before it finishes.") }
+    if field_or(mut rt, this, "scrolled", js.FALSE) == js.TRUE { fail win_error(mut rt, "InvalidStateError", "Failed to execute 'scroll' on 'NavigateEvent': scroll() already called") }
+    event_field(mut rt, this, "keepScroll", js.FALSE)
+    after_scroll(mut rt, n, this)
+}
+priv fn precommit_event(mut rt: js.Runtime, this: Handle) -> (u32, Handle) fails { js.Throw } {
+    let c: view NavigationPrecommitController = rt.host.slots.navigation_precommit_controller.at[this.ix]
+    let turn = c.turn
+    let h = Handle { ix: unwrap(rt, c.event).ix }
+    if nav_object(rt) is .Some(nav) {
+        let n = unwrap(rt, nav).ix
+        if rt.host.slots.navigation.at[n].turn == turn && rt.host.slots.navigation.at[n].waits { return (n, h) }
+    }
+    fail win_error(mut rt, "InvalidStateError", "The navigation has already been committed or aborted.")
+}
+pub fn NavigationPrecommitController_add_handler(mut rt: js.Runtime, this: Handle, f: js.Value) fails { js.Throw } {
+    let (_, h) = precommit_event(mut rt, this)?
+    add_handler(mut rt, h, "handlers", f)
+}
+pub fn NavigationPrecommitController_redirect(mut rt: js.Runtime, this: Handle, url: str, options: NavigationNavigateOptions) fails { js.Throw } {
+    let (n, h) = precommit_event(mut rt, this)?
+    if !(rt.host.slots.navigation.at[n].ask.kind is .Push | .Replace) { fail win_error(mut rt, "InvalidStateError", "Only push and replace navigations can be redirected.") }
+    let .Some(to) = rt.host.resolve(url) else { fail win_error(mut rt, "SyntaxError", "Invalid URL '$url'.") }
+    if !may_become(rt.host.doc.url, to) { fail win_error(mut rt, "SecurityError", "The document can't have the URL '$to'.") }
+    if !options.state.is_undefined() {
+        let state = clone_value(mut rt, options.state)?
+        rt.host.slots.navigation.at[n].ask.state = state
+    }
+    if options.history is .Push { rt.host.slots.navigation.at[n].ask.kind = .Push } else if options.history is .Replace { rt.host.slots.navigation.at[n].ask.kind = .Replace }
+    let kind = rt.str(rt.host.slots.navigation.at[n].ask.kind.text())
+    event_field(mut rt, h, "navigationType", kind)
+    if rt.host.slots.navigation.at[n].transition.is_object() { let t = unwrap(rt, rt.host.slots.navigation.at[n].transition).ix; rt.host.slots.navigation_transition.at[t].kind = rt.host.slots.navigation.at[n].ask.kind }
+    if !options.base.info.is_undefined() { event_field(mut rt, h, "info", options.base.info) }
+    let d = NavigateEvent_destination(mut rt, h)
+    if d.is_object() {
+        let i = unwrap(rt, d).ix
+        rt.host.slots.navigation_destination.at[i].url = to.clone()
+        rt.host.slots.navigation_destination.at[i].state = rt.host.slots.navigation.at[n].ask.state
+    }
+    rt.host.slots.navigation.at[n].ask.hash = fragment_only(rt.host.doc.url, to)
+    rt.host.slots.navigation.at[n].ask.url = move to
+}
+/// To the fragment of the address, or the top.
+priv fn navigation_scroll(mut rt: js.Runtime) {
+    if fragment_scroll(mut rt) || at_scroll_origin(rt.host) { return }
+    let _ = Window_scroll_to_2(mut rt, 0.0, 0.0)
+}
+/// To the element or the top that the fragment of the address names. False if it names nothing here.
+priv fn fragment_scroll(mut rt: js.Runtime) -> bool {
+    let url = rt.host.doc.url.clone()
+    let at = url.find("#") ?? return false
+    let name = base.own(url[at + 1..])
+    let on = if name.is_empty() { base.NO_NODE } else { html_by_id(rt.host.doc, rt.host.doc.root, name) }
+    if on.is_none() && !name.is_empty() {
+        let plain = ""
+        std.url.decode_segment(name, mut plain) catch { std.Malformed { .. } => return false }
+        on = html_by_id(rt.host.doc, rt.host.doc.root, plain)
+        name = move plain
+    }
+    if on.is_some() { let _ = try Element_scroll_into_view(mut rt, on, js.UNDEFINED); return true }
+    if !name.is_empty() && lower(name) != "top" { return false }
+    if !at_scroll_origin(rt.host) { let _ = Window_scroll_to_2(mut rt, 0.0, 0.0) }
+    true
+}
+/// Back to where the page was scrolled when it left this entry.
+priv fn entry_scroll(mut rt: js.Runtime) {
+    if rt.host.view.manual_scroll { return }
+    let to = rt.host.view.scroll
+    if rt.host.journals.get_view(rt.host.window_of(rt.host.at)) is .Some(j) && j.entry(context_of(rt.host, rt.host.at), j.at) is .Some(e) { to = e.scroll }
+    if to != rt.host.view.scroll { let _ = Window_scroll_to_2(mut rt, to.x.to_f64(), to.y.to_f64()) }
+}
+/// What an intercepted navigation does by itself in the end, unless the page said it does so.
+priv fn after_scroll(mut rt: js.Runtime, n: u32, h: Handle) {
+    if field_or(mut rt, h, "keepScroll", js.FALSE) == js.TRUE || field_or(mut rt, h, "scrolled", js.FALSE) == js.TRUE { return }
+    event_field(mut rt, h, "scrolled", js.TRUE)
+    if rt.host.slots.navigation.at[n].ask.kind is .Traverse { entry_scroll(mut rt) } else { navigation_scroll(mut rt) }
+}
+/// The focus goes back to the page, or to what asks for it, if nobody has moved it since.
+priv fn after_focus(mut rt: js.Runtime, n: u32, h: Handle) {
+    if field_or(mut rt, h, "keepFocus", js.FALSE) == js.TRUE || rt.host.html_api.focus_moves != rt.host.slots.navigation.at[n].focus { return }
+    let at = rt.host.doc.find(rt.host.doc.root, base.atom.BODY)
+    let top = at
+    while at.is_some() {
+        if rt.host.doc.at(at).kind is .Element && rt.host.doc.has_attr(at, base.atom.AUTOFOCUS) && focus_target(mut rt.host, at).is_some() { break }
+        at = rt.host.doc.next_in(at, top)
+    }
+    input_focus(mut rt, at)
+}
+pub fn NavigationCurrentEntryChangeEvent_new(mut rt: js.Runtime, name: str, init: NavigationCurrentEntryChangeEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_NAVIGATION_CURRENT_ENTRY_CHANGE_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn NavigationCurrentEntryChangeEvent_navigation_type(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "navigationType", js.NULL) }
+pub fn NavigationCurrentEntryChangeEvent_from(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "from", js.NULL) }

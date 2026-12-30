@@ -1,0 +1,572 @@
+/// Single steps of a person's input, for a client that sends each one itself: a button going down, a
+/// key coming up. Built on the events and default actions of `input_mouse.blood` and
+/// `input_keyboard.blood`, whose own entry points do whole clicks and keystrokes.
+namespace web
+
+/// A mouse button or movement. Buttons are numbered as in `MouseEvent.button`.
+pub struct Pointer {
+    pub at: base.Point
+    pub button: i16 = 0
+    /// Every button held after this step, as in `MouseEvent.buttons`.
+    pub buttons: u16 = 0
+    pub count: i32 = 0
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+    pub pen: Option<PenState> = .None
+}
+
+/// What a pen reports besides its place.
+@derive(Copy)
+pub struct PenState {
+    pub pressure: f32 = 0.5
+    pub tangential: f32 = 0.0
+    pub twist: i32 = 0
+    pub tilt_x: Option<i32> = .None
+    pub tilt_y: Option<i32> = .None
+    pub altitude: Option<f64> = .None
+    pub azimuth: Option<f64> = .None
+}
+
+pub struct Key {
+    pub key: str
+    pub code: str = ""
+    pub vk: u32 = 0
+    /// What it types, "" for nothing.
+    pub text: str = ""
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub meta: bool = false
+    /// As in `KeyboardEvent.location`: left, right, or the number pad.
+    pub location: u32 = 0
+    /// Held down and sent again. A key known to be down is a repeat anyway.
+    pub repeat: bool = false
+}
+
+/// Boxes of a node in page coordinates.
+pub fn node_boxes(mut h: Host, n: base.NodeId) -> Vec<base.Rect> {
+    let out: Vec<base.Rect> = []
+    for r in client_rects(mut h, n) { out.push(r.offset(h.view.scroll.x, h.view.scroll.y)) }
+    out
+}
+
+priv fn css_box(h: Host, n: base.NodeId) -> u32 { if n.ix < h.view.tree.of_node.len() { h.view.tree.of_node[n.ix] } else { layout.NONE } }
+
+pub fn scroll_to_node(mut h: Host, n: base.NodeId) {
+    h.ensure_layout()
+    let rects = client_rects(mut h, n)
+    if rects.is_empty() {
+        // `display: contents`: what's in it counts.
+        let c = h.doc.at(n).first
+        while c.is_some() {
+            if !client_rects(mut h, c).is_empty() { scroll_to_node(mut h, c); return }
+            c = h.doc.next_in(c, n)
+        }
+        return
+    }
+    scroll_to_show(mut h, n, .None, .Center, .Center, false, true)
+    let shown = bounding_rect(mut h, n)
+    show_frame(mut h, shown)
+}
+
+/// Scroll the documents around this one so that `r` of its viewport shows.
+priv fn show_frame(mut h: Host, r: base.Rect) {
+    let at = h.at
+    let up = h.view.parent
+    if up == NO_SLOT || up >= h.documents() || h.window_of(up) != h.window_of(at) { return }
+    let frame = h.view.owner
+    let size = h.view.size
+    // Only what the frame itself shows of it counts.
+    let part = r.intersect(base.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h })
+    h.enter(up)
+    scroll_to_show(mut h, frame, .Some(part), .Center, .Center, false, true)
+    let there = target_rect(mut h, frame, .Some(part))
+    show_frame(mut h, there)
+    h.enter(at)
+}
+
+pub fn user_focusable(mut h: Host, n: base.NodeId) -> bool { input_focusable(mut h, n) }
+
+pub fn user_focus(mut rt: js.Runtime, n: base.NodeId) { HTMLOrSVGOrMathMLElement_focus(mut rt, n, FocusOptions {}) }
+
+pub fn user_resized(mut rt: js.Runtime) { let _ = fire_event(mut rt, WINDOW, "resize", false, false, false) }
+
+priv fn hold(mut rt: js.Runtime, p: Pointer) {
+    rt.host.events.input.pen = p.pen
+    rt.host.events.input.button = p.button
+    rt.host.events.input.mask = p.buttons
+    rt.host.events.input.mods = (if p.shift { 1u32 } else { 0 }) | (if p.ctrl { 2u32 } else { 0 }) | (if p.alt { 4u32 } else { 0 }) | (if p.meta { 8u32 } else { 0 })
+}
+
+/// `n` is what lies under the pointer, or nothing.
+pub fn user_move(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
+    hold(mut rt, p)
+    if rt.host.events.input.dragging {
+        // One that a client carries on with moves by `user_drag`.
+        if !rt.host.events.input.caught { drag_over(mut rt, n, p.at) }
+        return
+    }
+    input_move(mut rt, n, p.at)
+    if rt.host.events.input.sizing is .Some(s) { resize_to(mut rt, s, p.at); return }
+    let grabbed = rt.host.events.input.grabbed
+    if grabbed.is_some() {
+        let from = rt.host.events.input.from
+        let dx = p.at.x - from.x
+        let dy = p.at.y - from.y
+        if dx * dx + dy * dy < 9.0 { return }
+        rt.host.events.input.grabbed = base.NO_NODE
+        rt.host.events.input.point = from
+        let go = start_drag(mut rt, grabbed)
+        rt.host.events.input.point = p.at
+        if go {
+            rt.host.events.input.grabbed = grabbed
+            if rt.host.tools.hold_drags {
+                rt.host.events.input.caught = true
+                let doc = rt.host.at
+                let data = drag_data(rt)
+                rt.host.tools.drags.push(ToolDrag { doc, items: data, mask: drag_mask(rt) })
+            } else { drag_over(mut rt, n, p.at) }
+        }
+        return
+    }
+    if rt.host.events.input.press is .Some(span) && p.buttons & 1 != 0 { drag_select(mut rt, span, p.at) }
+}
+
+/// What a press on `n` would drag.
+priv fn draggable(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() && d.at(at).kind is .Element {
+        let set = lower(ha(d, at, "draggable"))
+        if set == "true" { return at }
+        if set != "false" && (html_tag(d, at) == "img" || (html_tag(d, at) == "a" && d.has_attr(at, base.atom.HREF))) { return at }
+        at = d.at(at).parent
+    }
+    base.NO_NODE
+}
+
+priv fn start_drag(mut rt: js.Runtime, n: base.NodeId) -> bool {
+    let store = DataTransfer_new(mut rt)
+    let v = wrap_data_transfer(mut rt, store)
+    let _ = rt.root(v)
+    let items = DataTransfer_items(rt, store)
+    rt.host.events.input.transfer = store
+    rt.host.slots.data_transfer.at[store.ix].allowed = "uninitialized"
+    let go = mouse_notify(mut rt, n, "dragstart", 0, base.NO_NODE)
+    // The page may only look at what is carried once it's dropped.
+    rt.host.slots.data_transfer_item_list.at[items.ix].writable = false
+    rt.host.slots.data_transfer_item_list.at[items.ix].protected = true
+    if !go { rt.host.events.input.transfer = NO_HANDLE; return false }
+    let _ = mouse_notify(mut rt, n, "pointercancel", 0, base.NO_NODE)
+    rt.host.events.input.dragging = true
+    rt.host.events.input.accepts = false
+    rt.host.events.input.over = base.NO_NODE
+    true
+}
+
+/// The operations the source allows, as in `DataTransfer.effectAllowed`: copy 1, link 2, move 16.
+priv fn drag_mask(rt: js.Runtime) -> u32 {
+    match rt.host.slots.data_transfer.at[rt.host.events.input.transfer.ix].allowed {
+        "none" => 0, "copy" => 1, "link" => 2, "move" => 16, "copyLink" => 3, "copyMove" => 17, "linkMove" => 18, _ => 19
+    }
+}
+
+priv fn drag_data(rt: js.Runtime) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let list = DataTransfer_items(rt, rt.host.events.input.transfer)
+    for v in rt.host.slots.data_transfer_item_list.at[list.ix].entries {
+        let item: view DataTransferItem = rt.host.slots.data_transfer_item.at[unwrap(rt, v).ix]
+        if item.file.is_null() { out.push((item.mime.clone(), item.text.clone())) }
+    }
+    out
+}
+
+priv fn drag_enter(mut rt: js.Runtime, n: base.NodeId) {
+    let last = rt.host.events.input.over
+    if last == n { return }
+    rt.host.events.input.over = n
+    let _ = mouse_notify(mut rt, n, "dragenter", 0, last)
+    if last.is_some() { let _ = mouse_notify(mut rt, last, "dragleave", 0, n) }
+}
+
+priv fn drag_over(mut rt: js.Runtime, n: base.NodeId, at: base.Point) {
+    let source = rt.host.events.input.grabbed
+    rt.host.events.input.point = at
+    let _ = mouse_notify(mut rt, source, "drag", 0, base.NO_NODE)
+    drag_enter(mut rt, n)
+    let store = rt.host.events.input.transfer
+    // "" says that the page didn't choose.
+    rt.host.slots.data_transfer.at[store.ix].effect = ""
+    let took = n.is_some() && !mouse_notify(mut rt, n, "dragover", 0, base.NO_NODE)
+    let mask = drag_mask(rt)
+    let effect: str = match rt.host.slots.data_transfer.at[store.ix].effect {
+        "" => if mask == 19 { "copy" } else if mask & 16 != 0 { "move" } else if mask & 1 != 0 { "copy" } else if mask & 2 != 0 { "link" } else { "none" }
+        "copy" => if mask & 1 != 0 { "copy" } else { "none" }
+        "link" => if mask & 2 != 0 { "link" } else { "none" }
+        "move" => if mask & 16 != 0 { "move" } else { "none" }
+        _ => "none"
+    }
+    rt.host.events.input.accepts = took && effect != "none"
+    rt.host.slots.data_transfer.at[store.ix].effect = if took { effect } else { "none" }
+}
+
+/// Let go over `n`, or nowhere when the drag is given up.
+priv fn end_drag(mut rt: js.Runtime, n: base.NodeId, drop: bool) {
+    let source = rt.host.events.input.grabbed
+    let store = rt.host.events.input.transfer
+    let ok = drop && rt.host.events.input.accepts
+    let items = DataTransfer_items(rt, store)
+    rt.host.slots.data_transfer_item_list.at[items.ix].protected = !ok
+    // One that is given up just ends.
+    if n.is_some() && drop { let _ = mouse_notify(mut rt, n, if ok { "drop" } else { "dragleave" }, 0, base.NO_NODE) }
+    if !ok { rt.host.slots.data_transfer.at[store.ix].effect = "none" }
+    let _ = mouse_notify(mut rt, source, "dragend", 0, base.NO_NODE)
+    rt.host.slots.data_transfer_item_list.at[items.ix].protected = true
+    rt.host.events.input.transfer = NO_HANDLE
+    rt.host.events.input.dragging = false
+    rt.host.events.input.caught = false
+    rt.host.events.input.accepts = false
+    rt.host.events.input.over = if drop { base.NO_NODE } else { n }
+    rt.host.events.input.grabbed = base.NO_NODE
+}
+
+/// One step of a drag that a client carries on with itself.
+pub fn user_drag(mut rt: js.Runtime, n: base.NodeId, kind: str, p: Pointer) {
+    if !rt.host.events.input.dragging { return }
+    hold(mut rt, p)
+    rt.host.events.input.point = p.at
+    match kind {
+        "dragEnter" => drag_enter(mut rt, n)
+        "dragOver" => drag_over(mut rt, n, p.at)
+        "drop" => { drag_over(mut rt, n, p.at); end_drag(mut rt, n, true) }
+        _ => { let over = rt.host.events.input.over; end_drag(mut rt, over, false) }
+    }
+}
+/// Escape gives up a drag. False when there is none.
+priv fn drop_drag(mut rt: js.Runtime) -> bool {
+    if !rt.host.events.input.dragging { return false }
+    let over = rt.host.events.input.over
+    end_drag(mut rt, over, false)
+    true
+}
+
+pub fn user_down(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
+    if p.pen.is_some() && !rt.host.events.input.dragging { hold(mut rt, p); pointer_target(mut rt, n, p.at, false) } else { user_move(mut rt, n, p) }
+    activate(mut rt.host)
+    rt.host.events.input.pressed = n
+    rt.host.events.input.backdrop_press = base.NO_NODE
+    rt.host.events.input.pop_light_primary = p.button == 0 && n.is_some()
+    rt.host.events.input.pop_light_down = if rt.host.events.input.pop_light_primary { pop_light_target(rt, n) } else { base.NO_NODE }
+    if n.is_none() { return }
+    // A modal backdrop is retargeted to the dialog after hit testing. Compare
+    // the original coordinates with its box before that retargeting result is
+    // used, so a press on dialog content never becomes light-dismissal.
+    if p.button == 0 && rt.host.doc.at(n).flags & dom.F_MODAL != 0 {
+        let r = bounding_rect(mut rt.host, n)
+        if p.at.x < r.x || p.at.x >= r.x + r.w || p.at.y < r.y || p.at.y >= r.y + r.h {
+            rt.host.events.input.backdrop_press = n
+        }
+    }
+    rt.host.events.input.from = p.at
+    rt.host.events.input.grabbed = if p.button == 0 { draggable(rt.host.doc, n) } else { base.NO_NODE }
+    let (compat, go_on, preserve_selection) = input_down(mut rt, n, p.count)
+    rt.host.events.input.compat = compat
+    focus_window(mut rt)
+    if p.button == 0 && go_on {
+        rt.host.events.input.sizing = resize_corner(mut rt.host, n, p.at)
+        if rt.host.events.input.sizing.is_some() { rt.host.events.input.grabbed = base.NO_NODE } else if preserve_selection && is_field(rt.host.doc, n) {
+            // Focus handlers run during input_down. Keep their explicit text-control
+            // selection, but clear stale drag state as press_select does.
+            rt.host.events.input.styles.clear()
+            let i = field_ix(mut rt.host, n)
+            let at = field_place(mut rt, n, p.at)
+            rt.host.events.input.press = .Some((Bound { node: n, at: rt.host.html_api.data[i].start }, Bound { node: n, at: rt.host.html_api.data[i].end }))
+        } else if preserve_selection {
+            rt.host.events.input.styles.clear()
+            let h = selected(rt)
+            if h.is_some() {
+                let range = range_at(rt, h)
+                rt.host.events.input.press = .Some((range.start, range.end))
+            } else { rt.host.events.input.press = .None }
+        } else { press_select(mut rt, n, p) }
+    }
+    if p.button == 2 { let _ = mouse_notify(mut rt, n, "contextmenu", 0, base.NO_NODE) }
+}
+
+/// Cancel the press without synthesizing a mouseup, click or drop.
+pub fn user_cancel_press(mut rt: js.Runtime) {
+    let from = rt.host.events.input.pressed
+    let cap = rt.host.events.input.captured
+    rt.host.events.input.down = false
+    rt.host.events.input.mask = 0
+    let target = if cap.is_some() { cap } else { from }
+    if target.is_some() { let _ = mouse_notify(mut rt, target, "pointercancel", 0, base.NO_NODE) }
+    rt.host.events.input.press = .None
+    rt.host.events.input.sizing = .None
+    rt.host.events.input.pop_light_primary = false
+    rt.host.events.input.pop_light_down = base.NO_NODE
+    rt.host.events.input.pressed = base.NO_NODE
+    rt.host.events.input.backdrop_press = base.NO_NODE
+    rt.host.events.input.captured = base.NO_NODE
+    if from.is_some() { html_flag(mut rt.host.doc, from, dom.F_ACTIVE, false) }
+    if !drop_drag(mut rt) { rt.host.events.input.grabbed = base.NO_NODE }
+    if cap.is_some() { let _ = mouse_notify(mut rt, cap, "lostpointercapture", 0, base.NO_NODE) }
+}
+
+pub fn user_up(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
+    let input: view InputState = rt.host.events.input
+    let still = input.dragging && input.over == n && input.point.x == p.at.x && input.point.y == p.at.y
+    if !still { user_move(mut rt, n, p) }
+    let from = rt.host.events.input.pressed
+    let backdrop = rt.host.events.input.backdrop_press
+    let light_down = rt.host.events.input.pop_light_down
+    let light_primary = rt.host.events.input.pop_light_primary
+    rt.host.events.input.pop_light_primary = false
+    rt.host.events.input.pop_light_down = base.NO_NODE
+    rt.host.events.input.pressed = base.NO_NODE
+    rt.host.events.input.backdrop_press = base.NO_NODE
+    rt.host.events.input.sizing = .None
+    if n.is_none() && from.is_none() { return }
+    let compat = rt.host.events.input.compat
+    if rt.host.events.input.dragging {
+        end_drag(mut rt, n, true)
+        rt.host.events.input.down = false
+        html_flag(mut rt.host.doc, from, dom.F_ACTIVE, false)
+        return
+    }
+    rt.host.events.input.grabbed = base.NO_NODE
+    let slid = if rt.host.events.input.press is .Some(x) { x.0.node } else { base.NO_NODE }
+    rt.host.events.input.press = .None
+    if light_primary && p.button == 0 { pop_light_dismiss(mut rt, light_down, n) }
+    input_up(mut rt, from, n, p.count, compat)
+    // Only a matching down/up on the same top modal's backdrop is a light
+    // dismiss request. Pointer capture, drags, and inside clicks do not match.
+    if p.button == 0 && n == backdrop && backdrop.is_some() && connected(rt.host.doc, backdrop) && rt.host.doc.at(backdrop).flags & dom.F_MODAL != 0 {
+        let r = bounding_rect(mut rt.host, backdrop)
+        if p.at.x < r.x || p.at.x >= r.x + r.w || p.at.y < r.y || p.at.y >= r.y + r.h {
+            dialog_light_dismiss(mut rt, backdrop)
+        }
+    }
+    if slid.is_some() && connected(rt.host.doc, slid) && is_slider(rt.host.doc, slid) { input_commit(mut rt, slid) }
+    // A click goes to what contains both ends of it.
+    let on = from
+    while on.is_some() && !(n.is_some() && rt.host.doc.is_inclusive_ancestor(on, n)) { on = rt.host.doc.at(on).parent }
+    if on.is_none() || !connected(rt.host.doc, on) || !(rt.host.doc.at(on).kind is .Element) { return }
+    let off = on
+    while off.is_some() {
+        if click_disabled(rt.host.doc, off) { return }
+        off = rt.host.doc.at(off).parent
+    }
+    if p.button != 0 {
+        let go = mouse_notify(mut rt, on, "auxclick", p.count, base.NO_NODE)
+        if go && p.button == 1 && connected(rt.host.doc, on) { middle_click(mut rt, on) }
+        return
+    }
+    let layers = rt.host.doc.top_layer.len()
+    if !connected(rt.host.doc, on) { return }
+    let _ = mouse_notify(mut rt, on, "click", p.count, base.NO_NODE)
+    if p.count > 0 && p.count % 2 == 0 && connected(rt.host.doc, on) { let _ = mouse_notify(mut rt, on, "dblclick", 2, base.NO_NODE) }
+    // A click can hide its own target or put a backdrop over it.
+    focus_fixup(mut rt)
+    if layers != rt.host.doc.top_layer.len() {
+        let over = pointer_hit(mut rt.host,p.at.x,p.at.y)
+        pointer_target(mut rt,over,p.at,false)
+    }
+}
+
+/// False when neither the page took the turn nor anything in this document scrolled.
+pub fn user_wheel(mut rt: js.Runtime, n: base.NodeId, p: Pointer, dx: f32, dy: f32) -> bool {
+    hold(mut rt, p)
+    input_wheel(mut rt, if n.is_some() { n } else { rt.host.doc.root }, p.at, base.Point { x: dx, y: dy })
+}
+
+/// Native touch panning uses the scroll default action directly; it must not emit wheel events.
+pub fn touch_scroll(mut rt: js.Runtime, n: base.NodeId, dx: f32, dy: f32) -> bool {
+    wheel_scroll(mut rt.host, if n.is_some() { n } else { rt.host.doc.root }, base.Point { x: dx, y: dy })
+}
+
+/// What a tap does once its own events are through: the mouse events that pages without touch rely on,
+/// unless `quiet`, and the click.
+pub fn user_tap(mut rt: js.Runtime, n: base.NodeId, p: Pointer, finger: i32, quiet: bool) {
+    rt.host.events.input.finger = finger
+    rt.host.events.input.finger_only = quiet
+    let press = p
+    press.buttons = 1
+    press.count = 1
+    user_down(mut rt, n, press)
+    press.buttons = 0
+    // The page may have moved things.
+    let there = if connected(rt.host.doc, n) { n } else { base.NO_NODE }
+    user_up(mut rt, there, press)
+    rt.host.events.input.finger = 0
+    rt.host.events.input.finger_only = false
+}
+
+priv fn stroke(k: Key) -> KeyStroke {
+    let ch: u32 = 0
+    for c in k.text.chars() { ch = 0u32 + c; break }
+    KeyStroke { key: k.key.clone(), code: k.code.clone(), vk: k.vk, character: ch, shift: k.shift, ctrl: k.ctrl, alt: k.alt, meta: k.meta, location: k.location, repeat: k.repeat }
+}
+
+/// `raw`: what the key types comes on its own as `user_char`.
+pub fn user_key_down(mut rt: js.Runtime, k: Key, raw: bool = false) {
+    rt.host.events.input.pointer_focus = false
+    let was_keyboard = rt.host.events.input.keyboard_focus
+    rt.host.events.input.keyboard_focus = true
+    defer { rt.host.events.input.keyboard_focus = was_keyboard }
+    let s = stroke(k)
+    if k.key != "Escape" { activate(mut rt.host) }
+    if k.code != "" {
+        if rt.host.events.input.keys.contains(k.code) { s.repeat = true } else { rt.host.events.input.keys.push(k.code.clone()) }
+    }
+    let target = key_node(rt.host)
+    if !key_notify(mut rt, target, "keydown", s) { return }
+    let now = key_node(rt.host)
+    if raw && (s.character != 0 || k.key == "Enter") { return }
+    if s.character == 0 { key_default(mut rt, now, s) } else { user_char(mut rt, k) }
+}
+
+/// The `char` step on its own.
+pub fn user_char(mut rt: js.Runtime, k: Key) {
+    rt.host.events.input.pointer_focus = false
+    let was_keyboard = rt.host.events.input.keyboard_focus
+    rt.host.events.input.keyboard_focus = true
+    defer { rt.host.events.input.keyboard_focus = was_keyboard }
+    let s = stroke(k)
+    if s.character == 0 { return }
+    let n = key_node(rt.host)
+    if !(s.ctrl || s.meta || s.alt) && !key_notify(mut rt, n, "keypress", s) { return }
+    // A line feed isn't what the key sends, and types nothing.
+    if k.text == "\n" { return }
+    if s.key.len() > 1 && !(s.key is "Enter") && k.text.len() > 0 && s.character >= ' ' { s.key = k.text.clone() }
+    let to = key_node(rt.host)
+    key_default(mut rt, to, s)
+}
+
+pub fn user_key_up(mut rt: js.Runtime, k: Key) {
+    rt.host.events.input.pointer_focus = false
+    let was_keyboard = rt.host.events.input.keyboard_focus
+    rt.host.events.input.keyboard_focus = true
+    defer { rt.host.events.input.keyboard_focus = was_keyboard }
+    let s = stroke(k)
+    rt.host.events.input.keys.retain { x => x != k.code }
+    let up = key_node(rt.host)
+    let allowed = key_notify(mut rt, up, "keyup", s)
+    if allowed && s.key == " " && (html_tag(rt.host.doc, up) is "button" | "summary" ||
+        (html_tag(rt.host.doc, up) == "input" && input_type(rt.host.doc, up) is "checkbox" | "radio" | "button" | "submit")) {
+        synthetic_click(mut rt, up, true)
+    }
+}
+
+/// Text that no key makes, as an input method or a paste would put it in.
+/// Whether a control has its value picked, not typed: a date, a time, a slider or a color.
+pub fn user_picks(d: dom.Document, n: base.NodeId) -> bool {
+    if html_tag(d, n) != "input" { return false }
+    let t = input_type(d, n)
+    temporal(t) || t is "range" | "color"
+}
+
+/// Whether an input can hold `value` as it's given, and not something else or nothing in its place.
+pub fn user_takes(d: dom.Document, n: base.NodeId, value: str) -> bool {
+    if html_tag(d, n) != "input" { return true }
+    let t = input_type(d, n)
+    if t == "color" {
+        let color = cv_color(value) ?? return false
+        return color.a == 255 || has_html(d, n, "alpha")
+    }
+    if t == "range" { return input_num(value).is_finite() && input_num(range_value(d, n, value)) == input_num(value) }
+    !(temporal(t) || t == "number") || value == "" || input_parse(t, value).is_finite()
+}
+
+/// Pick a value `user_takes` allows. A picker tells `input` and `change` at once.
+pub fn user_pick(mut rt: js.Runtime, n: base.NodeId, value: str) -> bool {
+    user_focus(mut rt, n)
+    // A focus listener may have taken the control away or made another of it.
+    if !connected(rt.host.doc, n) || !user_picks(rt.host.doc, n) { return false }
+    if control_disabled(rt.host.doc, n) || has_html(rt.host.doc, n, "readonly") { return false }
+    if !user_takes(rt.host.doc, n, value) { return false }
+    HTMLInputElement_set_value(mut rt, n, value) catch { js.Throw { .. } => return false }
+    let target = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, target, "input", true, false, true)
+    let _ = fire_event(mut rt, target, "change", true, false, false)
+    true
+}
+
+pub fn user_text(mut rt: js.Runtime, text: str) {
+    if text.is_empty() { return }
+    let n = edit_place(rt)
+    if n.is_none() || !edit_notify(mut rt, n, "insertText", .Some(base.own(text)), true) { return }
+    if !connected(rt.host.doc, n) || !text_input(mut rt, n, text) { return }
+    let _ = edit_apply(mut rt, n, "insertText", .Some(base.own(text)))
+}
+
+/// A person did something. What only they may start is allowed for a while.
+priv fn activate(mut h: Host) {
+    dialog_gesture(mut h)
+    h.html_api.activated = now()
+    h.html_api.ever_active = true
+}
+pub fn Page.user_gesture(mut p: Page) { activate(mut p.host) }
+priv fn user_active(h: Host) -> bool { h.html_api.activated != 0 && now() - h.html_api.activated < 5_000_000_000 }
+/// Use the activation up, if there is one.
+priv fn take_activation(mut h: Host) -> bool {
+    let yes = user_active(h)
+    h.html_api.activated = 0
+    yes
+}
+
+pub fn Navigator_user_activation(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_USER_ACTIVATION) }
+pub fn UserActivation_has_been_active(rt: js.Runtime) -> bool { rt.host.html_api.ever_active }
+pub fn UserActivation_is_active(rt: js.Runtime) -> bool { user_active(rt.host) }
+
+/// Take the focus on through the frames, after a Tab in document `doc` that left it.
+pub fn Page.follow_tab(mut p: Page, doc: u32, reverse: bool) {
+    let at = doc
+    let from = base.NO_NODE
+    let first = true
+    for _i in 0..32 {
+        let h = p.open_heap(at) ?? return
+        let ix = h.ix
+        if !first { input_tab(mut p.runtimes[ix], from, reverse) }
+        first = false
+        let leap = std.mem.replace(mut p.runtimes[ix].host.events.input.leap, .None)
+        let up = p.runtimes[ix].host.view.parent
+        let owner = p.runtimes[ix].host.view.owner
+        let child: Option<u32> = if leap is .Into(n) { p.runtimes[ix].host.view.frames.lookup(n.ix) } else { .None }
+        p.close_heap(h)
+        match leap {
+            .None => return
+            .Out => { from = owner; at = up }
+            .Into(_) => { from = base.NO_NODE; at = child ?? return }
+        }
+    }
+}
+
+/// Choose files for `<input type=file>`. False when it takes none, or not so many.
+/// The file chooser of input `n` closed with nothing chosen, or with what was there.
+pub fn user_cancel(mut rt: js.Runtime, n: base.NodeId) {
+    let target = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, target, "cancel", true, false, false)
+}
+pub fn user_files(mut rt: js.Runtime, n: base.NodeId, move files: Vec<Upload>, append: bool = false) -> bool { input_upload(mut rt, n, move files, append) }
+
+/// Where scripts and links asked document `doc` to go by now, as the request to make.
+pub fn Page.take_navigation(mut p: Page, doc: u32) -> Option<net.Request> {
+    for top in mut p.host.tops {
+        if top.doc == doc && top.submission.is_some() { return std.mem.take(mut top.submission) }
+    }
+    if p.host.html_api.nav_doc == doc {
+        let form = std.mem.take(mut p.host.html_api.navigation)
+        if form is .Some(r) { return .Some(r.clone()) }
+    }
+    let back = p.host.at
+    p.host.enter(doc)
+    let ix = p.host.view.scripts.realm
+    p.host.enter(back)
+    if ix == NO_SLOT || ix >= p.runtimes.len_linear() { return .None }
+    let nav = std.mem.replace(mut p.runtimes[ix].host.events.navigation, .None)
+    let .Some(pair) = nav else { return .None }
+    .Some(net.Request { url: pair.0.clone(), dest: .Document, mode: .Navigate, stream: true,
+        referrer: pair.1.url.clone(), referer_policy: pair.1.policy.clone() })
+}

@@ -1,0 +1,82 @@
+namespace web
+
+priv fn dense_library(op:str) -> str {
+    let source = "var counter=0;"
+    for i in 0..1200 { source.push("function calc$i(n){return n>0?n*3+1:n-1}") }
+    source.push("function step(n){counter++;return calc1199(n)+counter}")
+    source.push("function callPeer(peer){return peer.step(5)+calc71(4)}")
+    source.push("function late(n){return n${op}2}")
+    move source
+}
+
+test "frame syntax loans preserve lazy functions, nested peer calls and independent globals" {
+    let lib = dense_library("+")
+    let alt = dense_library("-")
+    let text = "<iframe srcdoc='<script>$lib</script>'></iframe>"
+    let p = input_page("${text}${text}<iframe srcdoc='<script>$alt</script>'></iframe>")?
+    defer p.close()
+    // Give each heap an independent task boundary, as well as synchronous
+    // calls from the parent and between two users of one syntax slot.
+    for i in 1u32..4 {
+        let .Some(h) = p.open_heap(i) else { assert false; return }
+        p.close_heap(h)
+    }
+    assert p.host.html_api.bridge.syntax.pool.len() == 2
+    let used:u64 = 0
+    for heap in p.host.html_api.bridge.syntax.heaps { used += heap.slots.len() }
+    assert used == 3
+    assert p.evaluate("frames[0].step(1)")? == "5"
+    assert p.evaluate("frames[1].step(2)")? == "8"
+    assert p.evaluate("frames[0].callPeer(frames[1])")? == "31"
+    assert p.evaluate("frames[1].calc534(6)")? == "19"
+    assert p.evaluate("frames[0].counter+frames[1].counter")? == "3"
+    assert p.evaluate("[frames[0].late(4),frames[2].late(4)]")? == "[6,2]"
+    let _ = p.set_content("<p>fresh</p>","https://events.test/")
+    assert p.host.html_api.bridge.syntax.pool.is_empty()
+}
+
+test "two identical scripts in a single frame never borrow the same syntax" {
+    let lib = dense_library("+")
+    let p = input_page("<script>var start=1;</script><iframe srcdoc='<script>$lib</script><script>$lib</script>'></iframe>")?
+    defer p.close()
+    assert p.evaluate("frames[0].calc899(3)")? == "10"
+    assert p.host.html_api.bridge.syntax.pool.len() == 1
+}
+
+test "parked frame syntax cannot enter the cross-page cache as an incomplete tree" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.scripts = true
+    rt.host.script_cache.enabled = true
+    let _ = rt.eval_external(dense_library("+"), "library.js")?
+    assert rt.units[0].reusable
+    let store = FrameSyntax {}
+    park_new_syntax(mut store, 0, rt.serial, mut rt.units)
+    assert store.pool.len() == 1 && rt.units[0].tree.nodes.is_empty()
+    assert !rt.units[0].reusable
+}
+
+test "recycled heap slots drop stale syntax loans without retiring a sibling's program" {
+    let lib = dense_library("+")
+    let p = input_page("<script>var live=1</script><iframe srcdoc='<script>$lib</script>'></iframe><iframe srcdoc='<script>$lib</script>'></iframe>")?
+    defer p.close()
+    assert p.host.html_api.bridge.syntax.pool.len() == 1
+    for doc in 1u32..3 {
+        p.host.enter(doc)
+        let ix = p.host.view.scripts.realm
+        assert ix != NO_SLOT
+        let fresh = js.Runtime.new()?
+        frame_exchange(mut p.runtimes[ix],mut fresh)
+        fresh.close()
+        enter_heap(mut p,ix)
+        assert p.runtimes[ix].host.html_api.bridge.syntax.heaps[ix].slots.is_empty()
+        leave_heap(mut p,ix)
+        p.host.enter(0)
+        if doc == 1 {
+            assert p.evaluate("frames[1].calc913(3)")? == "10"
+            assert p.host.html_api.bridge.syntax.free.is_empty()
+        }
+    }
+    assert p.host.html_api.bridge.syntax.free.len() == 1
+    assert p.host.html_api.bridge.syntax.pool[0].nodes.is_empty()
+}

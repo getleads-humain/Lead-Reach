@@ -1,0 +1,305 @@
+namespace css
+
+@budget(max_heap_allocs: 0)
+priv fn check_folded_attr_ops_zero_alloc(v: str, value: str, long_v: str, long_val: str) -> bool {
+    attr_op_fold(v, '=', value) && attr_op_fold(v, '|', value) && attr_op_fold(v, '~', value) &&
+        attr_op_fold(v, '^', "te") && attr_op_fold(v, '$', "xt") && attr_op_fold(v, '*', "ex") &&
+        !attr_op_fold(long_v, '=', long_val) && !attr_op_fold(long_v, '|', long_val) &&
+        !attr_op_fold(long_v, '~', long_val) && !attr_op_fold(long_v, '^', long_val) &&
+        !attr_op_fold(long_v, '$', long_val) && !attr_op_fold(long_v, '*', long_val)
+}
+
+test "folded attribute comparisons avoid lower-case copies without changing answers" {
+    let pairs = [("", ""), ("Text", "text"), ("TEXT", "text"), ("en-US", "en"), ("en-US", "EN-us"),
+        ("one two", "TWO"), ("one two", "one"), ("abcdef", "CD"), ("éCLAIR", "éclair"), ("a-b", "A-B"),
+        ("é", "a"), ("aé", "ab"), ("éa", "ba"), ("É", "é"), ("é-x", "a"), ("-", ""), ("a", ""), ("", "a"),
+        ("a b", "a b"), ("one\ttwo\nthree", "TWO"), ("0123456789ABCDEF0123456789abcdef", "0123456789abcdef0123456789ABCDEF")]
+    for op in ["=", "|", "~", "^", "$", "*", "."] {
+        for (v, value) in pairs {
+            assert attr_op_fold(v, op.byte(0), value) == attr_op(to_lower(v), op.byte(0), to_lower(value))
+        }
+    }
+    assert attr_op_fold("xSibling-Index", '*', "sibling-")
+    assert check_folded_attr_ops_zero_alloc(
+        "TeXt", "text",
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789",
+        "missing-needle-over-23-bytes-long"
+    )
+
+    // End-to-end matching: HTML legacy folding, explicit i/s flags, non-HTML sensitivity, and UTF-8 values.
+    let d = dom.Document.new()
+    let html_in = d.create_element("input")
+    d.append(d.root, html_in)
+    d.set_attr(html_in, base.atom.TYPE, "TeXt")
+    let svg_in = d.create_element_ns(base.atom.INPUT, .Svg)
+    d.append(d.root, svg_in)
+    d.set_attr(svg_in, base.atom.TYPE, "TeXt")
+    let utf8_el = d.create_element("div")
+    d.append(d.root, utf8_el)
+    let title = d.atoms.intern("title")
+    d.set_attr(utf8_el, title, "aé")
+
+    for sel in [
+        "input[type=text]", "input[type=text i]", "input[type|=text i]", "input[type~=text i]",
+        "input[type^=te i]", "input[type$=xt i]", "input[type*=ex i]", "input[type=TeXt s]"
+    ] { assert matches(d, html_in, parse_selector(sel)?) }
+    assert !matches(d, html_in, parse_selector("input[type=text s]")?)
+    assert !matches(d, svg_in, parse_selector("input[type=text]")?)
+    assert matches(d, svg_in, parse_selector("input[type=text i]")?)
+    assert matches(d, svg_in, parse_selector("input[type=TeXt]")?)
+    for sel in ["div[title^=a i]", "div[title$=b i]", "div[title|=a i]", "div[title*=ab i]"] {
+        assert matches(d, utf8_el, parse_selector(sel)?) == (sel == "div[title^=a i]")
+    }
+}
+
+test "relative, structural, attribute and forgiving selectors use one matcher" {
+    let d = dom.Document.new()
+    let a = d.create_element("ul")
+    let root = d.root
+    d.append(root, a)
+    let b = d.create_element("li")
+    let c = d.create_element("li")
+    d.append(a, b)
+    d.append(a, c)
+    d.set_attr(c, base.atom.CLASS, "active x")
+    let list = parse_selector("ul:has(> li + .active) > :is(li,:bogus):nth-child(2n of li)[class~=X i]")?
+    assert matches(d, c, list)
+    assert !matches(d, b, list)
+    assert query(d, root, list, false).len() == 1
+    assert closest(d, c, parse_selector("ul:not(.active)")?) == a
+    assert (try parse_selector("div > ")).is_err()
+}
+
+test "form states, flags, language, target and shadow host" {
+    let d = dom.Document.new()
+    let root = d.root
+    let field = d.create_element("fieldset")
+    let a = d.create_element("input")
+    d.append(root, field)
+    d.append(field, a)
+    d.url = "about:blank#choice"
+    d.set_attr(field, base.atom.LANG, "en-US")
+    d.set_attr(a, base.atom.ID, "choice")
+    d.set_attr(a, base.atom.TYPE, "number")
+    d.set_attr(a, base.atom.VALUE, "8")
+    let min = d.atoms.intern("min")
+    d.set_attr(a, min, "10")
+    assert matches(d, a, parse_selector(":lang(en):out-of-range:invalid:target")?)
+    d.set_attr(field, base.atom.DISABLED, "")
+    assert matches(d, a, parse_selector(":disabled:not(:invalid)")?)
+    d.set_attr(a, base.atom.TYPE, "checkbox")
+    d.nodes[a.ix].flags |= dom.F_CHECKED | dom.F_CHECKED_DIRTY | dom.F_FOCUS
+    assert matches(d, a, parse_selector(":checked:focus")?)
+    let shadow = d.create_fragment()
+    d.nodes[field.ix].shadow = shadow
+    d.nodes[shadow.ix].host = field
+    assert matches(d, field, parse_selector(":host(fieldset):focus-within")?)
+    assert matches(d, a, parse_selector("::slotted(input)")?)
+}
+
+test "sibling selectors over a long list take bounded time and near matches stay" {
+    let d = dom.Document.new()
+    let ul = d.create_element("ul")
+    d.append(d.root, ul)
+    let last = base.NO_NODE
+    for i in 0..30000 {
+        last = d.create_element(if i == 29998 { "i" } else { "li" })
+        d.append(ul, last)
+    }
+    let start = std.perf.now_ns()
+    let far = query(d, d.root, parse_selector(":is(b,u,s,q) ~ li, p ~ li, li:nth-last-child(2n+1 of li)")?, false)
+    let near = query(d, d.root, parse_selector("i ~ li")?, false)
+    assert std.perf.now_ns() - start < 20_000_000_000
+    assert !far.is_empty() && near.len() == 1 && near[0] == last
+}
+
+test "reverse nth selectors need only the short tail of a long list" {
+    let d = dom.Document.new()
+    let ul = d.create_element("ul")
+    d.append(d.root, ul)
+    let target = base.NO_NODE
+    for i in 0..256 {
+        let li = d.create_element("li")
+        d.append(ul, li)
+        if i == 238 { target = li }
+    }
+    // Enough to check the 17 following siblings, but not the 238 preceding ones.
+    for sel in [":nth-last-child(18)", ":nth-last-of-type(18)", ":nth-last-child(even)", ":nth-last-child(18 of li)"] {
+        let budget = Work { left:32 }
+        let list = parse_selector(sel)?
+        assert any_sel(d, target, list, target, 0, mut budget)
+        // Visit both neighbors with the same cache, then come back from the other direction.
+        for n in [d.at(target).prev, d.at(target).next] {
+            budget.left = 32
+            assert !any_sel(d, n, list, target, 0, mut budget)
+            budget.left = 32
+            assert any_sel(d, target, list, target, 0, mut budget)
+        }
+    }
+}
+
+test "sibling and nth selectors match every element of a long list" {
+    let d = dom.Document.new()
+    let body = d.create_element("body")
+    d.append(d.root, body)
+    let head = d.create_element("h2")
+    d.append(body, head)
+    for _i in 0..20000 {
+        let p = d.create_element("p")
+        d.append(body, p)
+    }
+    for (list, want) in [("h2 ~ p", 20000u64), ("h2 ~ p ~ p", 19999u64), ("i ~ p", 0u64), ("p:not(i ~ p)", 20000u64),
+        ("p:nth-child(n of p)", 20000u64), ("p:nth-last-child(n+2 of p)", 19999u64), ("p:nth-child(15000 of p)", 1u64),
+        ("p:nth-last-child(15000 of p)", 1u64), ("p:nth-child(odd)", 10000u64), ("p:nth-last-child(odd)", 10000u64),
+        ("p:nth-of-type(15000)", 1u64), ("p:nth-last-of-type(15000)", 1u64)] {
+        assert query(d, d.root, parse_selector(list)?, false).len() == want
+    }
+    // Nothing found out about the list is left when it changes.
+    d.remove(head)
+    assert query(d, d.root, parse_selector("h2 ~ p")?, false).is_empty()
+    assert query(d, d.root, parse_selector("p:nth-child(20000)")?, false).len() == 1
+}
+
+test "what is remembered about a list gives the same matches as looking at each element alone" {
+    let d = dom.Document.new()
+    let root = d.create_element("main")
+    d.append(d.root, root)
+    let names = ["p", "p", "i", "p", "b", "p", "p", "i", "p", "p", "u"]
+    for k in 0..24 {
+        let list = d.create_element(if k % 5 == 3 { "ul" } else { "div" })
+        d.append(root, list)
+        for j in 0..k * 2 {
+            let text = d.create_text(" ")
+            d.append(list, text)
+            let x = d.create_element(names[(j * j + k) % 11])
+            d.append(list, x)
+            let y = d.create_element("s")
+            d.append(x, y)
+        }
+    }
+    for list in ["u ~ p", "u ~ i ~ p", "b + p ~ i", "ul ~ div > u ~ p s", "p:not(u ~ p, b ~ i)", "div:has(u ~ b ~ i)", "p:has(~ u ~ i)",
+        ":nth-child(3n+1)", ":nth-last-child(3n+1)", ":nth-child(2n of p)", ":nth-last-child(2n of p)", ":nth-child(9 of p, i)",
+        ":nth-last-child(9 of p, i)", "p:nth-of-type(20)", "p:nth-last-of-type(20)", "i:nth-of-type(odd) ~ p:nth-last-child(even) s",
+        "p:nth-child(3) ~ i", "p:nth-child(-n+18) ~ p:nth-last-child(5)", "u:first-of-type, u:last-of-type, :only-of-type",
+        "div:nth-child(even) p:nth-child(even of u ~ p)"] {
+        let s = parse_selector(list)?
+        let found = query(d, d.root, s, false)
+        let count: u64 = 0
+        for i in 0..d.nodes.len().to_u32() {
+            let n = base.NodeId { ix:i }
+            if !(d.at(n).kind is .Element) || !matches(d, n, s) { continue }
+            count += 1
+            assert found.contains(n)
+        }
+        assert found.len() == count
+    }
+}
+
+test "extended language ranges, singleton boundaries and automatic direction" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    d.set_attr(h,base.atom.LANG,"fr-Latn-CH")
+    d.set_attr(h,base.atom.DIR,"auto")
+    let t = d.create_text("123 שלום")
+    d.append(h,t)
+    assert matches(d,h,parse_selector(":lang(fr-CH):lang(\"*-Latn\"):dir(RTL)")?)
+    d.set_attr(h,base.atom.LANG,"fr-x-CH")
+    assert !matches(d,h,parse_selector(":lang(fr-CH)")?)
+    assert matches(d,h,parse_selector(":lang(fr-x)")?)
+    assert (try parse_selector(":dir('rtl')")).is_err()
+    assert (try parse_selector(":lang(en,0)")).is_err()
+    assert (try parse_selector(":has(.a:has(span))")).is_err()
+    assert matches(d,h,parse_selector("&")?)
+}
+
+test "type selectors preserve foreign case in buckets and scope roots" {
+    let d = dom.Document.new()
+    let h = d.create_element("section")
+    d.append(d.root,h)
+    let fo = d.atoms.intern("foreignObject")
+    let n = d.create_element_ns(fo,.Svg)
+    d.append(h,n)
+    let target = d.create_element("div")
+    d.append(n,target)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    SECTION { margin:2px }
+    foreignObject { color:green }
+    foreignobject { color:red }
+    @scope (foreignObject) { div { padding:3px } }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"margin") == "2px"
+    assert computed_text(st,n,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(st,target,.None,"padding") == "3px"
+}
+
+test "implicit document scope and ordinary :scope have distinct roots" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    d.append(d.root,h)
+    let b = d.create_element("body")
+    d.append(h,b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    :scope { padding:3px }
+    @scope { > html { margin:5px } > body { padding:7px } :scope { padding:9px } }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"padding") == "3px"
+    assert computed_text(st,h,.None,"margin") == "5px"
+    assert computed_text(st,b,.None,"padding") == "0px"
+}
+
+test "namespace prefixes have to be declared, and declared first" {
+    let count = "a|b{color:red} c{color:red}"
+    assert parse_sheet(count, "").rules.len() == 1
+    assert parse_sheet("@namespace a url(http://www.w3.org/2000/svg);$count", "").rules.len() == 2
+    assert parse_sheet("@import 'x.css'; @layer q; @namespace a url(http://www.w3.org/2000/svg);$count", "").rules.len() == 2
+    // Too late: after a rule, or inside one.
+    assert parse_sheet("p{top:0}@namespace a url(http://www.w3.org/2000/svg);$count", "").rules.len() == 2
+    assert parse_sheet("@media all{p{top:0}} @namespace a url(http://www.w3.org/2000/svg);$count", "").rules.len() == 2
+    assert parse_sheet("x :not(a|*){all:unset} x :is(a|b, c){top:0} *|p, |q{top:0}", "").rules.len() == 2
+    for bad in ["a|b", "x :not(a|*)", "p, a|b"] { assert (try parse_selector(bad)).is_err() }
+    for good in ["*|b", "|b", "[a|=b]", "x:is(a|b, c)"] { assert (try parse_selector(good)).is_ok() }
+}
+
+test "prefixed parts are valid and match nothing, so the rest of a list counts" {
+    assert parse_selector("summary::-webkit-details-marker, summary::marker")?.items.len() == 2
+    assert parse_selector("a::-webkit-scrollbar-button:start:decrement")?.items.len() == 1
+    assert (try parse_selector("a::-moz-focus-inner, a")).is_err()
+    assert (try parse_selector("a::-webkit-foo b")).is_err()
+}
+
+test ":has() finds children, siblings and deeper subjects where they can be, and only there" {
+    let doc = html.parse(std.bytes.of_str("<main class=m><p class=a><i class=x><b class=y></b></i></p>text<p class=b><b class=y></b></p><p class=c></p></main>"), html.Options {})
+    for (list, want) in [
+        ("p:has(> .x)", "a"), ("p:has(.y)", "a b"), ("p:has(> .y)", "b"), ("p:has(+ .b)", "a"), ("p:has(+ .c)", "b"), ("p:has(~ .c)", "a b")
+        ("p:has(+ p .y)", "a"), ("p:has(+ p > .y)", "a"), ("p:has(~ p .y)", "a"), ("p:has(+ p + .c)", "a"), ("p:has(+ p ~ .c)", "a"), ("p:has(> i .y)", "a")
+        ("p:has(> i > b)", "a"), ("p:has(.never)", ""), ("p:has(.never, > .x)", "a"), ("p:has(:is(.m .y))", "a b"), ("p:has(> *)", "a b"), ("p:has(+ .a)", "")
+    ] {
+        let got = ""
+        for n in query(doc, doc.root, parse_selector(list)?, false) {
+            if got != "" { got.push(" ") }
+            got.push(doc.attr(n, base.atom.CLASS) ?? "")
+        }
+        assert got == want
+    }
+}
+
+test "the end of the text closes an attribute selector that is still open, as in Chrome" {
+    for s in ["meta[name=\"description\"", "meta[name=\"description", "meta[name=description", "meta[name", "meta[name=\"description\" i", "p:not([class", "p:not(.a, [id=\"q\"", "*:is([name=\"d\""] {
+        assert (try parse_selector(s)) is .Ok(_)
+    }
+    for s in ["meta[", "meta[name=", "p:not(", "p:not([class)", "a[b(]"] { assert (try parse_selector(s)) is .Err(_) }
+}
+
+test "the end of the text closes an open attribute selector" {
+    for t in ["[a", "[b=\"x y\"", "[b=\"x y", "p, [a", ":not([a=\"1\"", ":where([a", "[a='"] { let _ = parse_selector(t)? }
+    for t in ["[a=1", "[", "[a=", "[a]]", "[a=1 i", ":not("] {
+        let ok = true
+        let _ = parse_selector(t) catch { _ => { ok = false; parse_selector("*")? } }
+        assert !ok
+    }
+}

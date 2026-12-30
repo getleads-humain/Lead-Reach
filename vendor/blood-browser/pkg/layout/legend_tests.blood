@@ -1,0 +1,62 @@
+namespace layout
+
+test "legend spans the top edge before padding and keeps its intrinsic width" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let group = d.create_element("fieldset")
+    d.append(root,group)
+    d.set_attr(group,base.atom.STYLE,"border:4px solid;padding:10px")
+    let legend = d.create_element("legend")
+    d.append(group,legend)
+    d.set_attr(legend,base.atom.STYLE,"padding:0;height:20px")
+    d.set_attr(legend,base.atom.ALIGN,"center")
+    let title = d.create_element("div")
+    d.append(legend,title)
+    d.set_attr(title,base.atom.STYLE,"width:40px")
+    let item = d.create_element("div")
+    d.append(group,item)
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,st,mut db,Map.new(),Options { viewport:base.Size { w:300.0,h:200.0 } })
+    let label = t.boxes[t.of_node[legend.ix]]
+    assert label.w == 40.0 && label.y == 0.0
+    assert t.page_rect(t.of_node[legend.ix]).x == 130.0
+    assert t.boxes[t.of_node[item.ix]].y == 30.0
+}
+
+test "the first legend sits outside the fieldset grid and its gaps" {
+    let p = page()
+    let s = style(.Grid)
+    s.width = px(240.0)
+    s.row_gap = px(8.0)
+    let group = element(mut p,0,"fieldset",move s)
+    let head = style(.Block)
+    head.margin[0] = .Len(.Px(9.0))
+    head.margin[2] = .Len(.Px(6.0))
+    let label = element(mut p,group,"legend",move head)
+    let _ = add(mut p,label,sized(58.0,20.0))
+    let first = add(mut p,group,sized(100.0,25.0))
+    let second = element(mut p,group,"legend",sized(50.0,25.0))
+    let t = solve(p)
+    assert rect(t,label).y == 0.0 && rect(t,label).w == 58.0
+    assert rect(t,first).y == 26.0 && rect(t,second).y == 59.0
+    assert rect(t,group).h == 84.0
+}
+
+test "a flex fieldset reserves legend height before stretching items" {
+    let p = page()
+    let s = style(.Flex)
+    s.width = px(200.0)
+    s.height = px(80.0)
+    s.column_gap = px(12.0)
+    let group = element(mut p,0,"fieldset",move s)
+    let label = element(mut p,group,"legend",sized(64.0,20.0))
+    let item = style(.Block)
+    item.flex_grow = 1.0
+    let a = add(mut p,group,move item)
+    let t = solve(p)
+    assert rect(t,label).w == 64.0
+    assert rect(t,a) == base.Rect { x:0.0,y:20.0,w:200.0,h:60.0 }
+}

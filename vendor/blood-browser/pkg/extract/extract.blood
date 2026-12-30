@@ -1,0 +1,15 @@
+/// Content out of a finished page. Everything reads the live DOM, plus styles when there are any,
+/// so hidden elements can be left out.
+namespace extract
+
+pub struct Options {
+    /// Resolve links and image sources against this.
+    pub base_url: str = ""
+    /// Drop navigation, sidebars, cookie banners and other boilerplate.
+    pub main_only: bool = false
+    pub links: bool = true
+    pub images: bool = true
+}
+
+@derive(std.Json)
+pub struct Link { pub url: str, pub text: str, pub rel: str, pub internal: bool = false }

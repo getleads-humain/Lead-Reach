@@ -1,0 +1,86 @@
+namespace web
+
+/// Normalize and clone inputs on the caller's turn. Resolve reads, index
+/// conflicts and key-generator values only after the transaction owns its
+/// scope. No callback or heap object from another document enters this queue.
+priv enum IdbWork {
+    Put { data:js.Value, key:js.Value, add:bool }
+    Read { range:IDBKeyRange, kind:IdbRead, count:Option<u32>, direction:str }
+    Erase(IDBKeyRange)
+    Clear
+}
+
+priv fn overlaps(a:IDBTransaction, b:IDBTransaction) -> bool {
+    if a.mode == "versionchange" || b.mode == "versionchange" { return true }
+    if a.mode == "readonly" && b.mode == "readonly" { return false }
+    for name in a.names { if b.names.contains(name) { return true } }
+    false
+}
+
+/// Earlier *waiting* writers also count. Otherwise a later reader could
+/// pass a writer while the writer was waiting for a long-lived reader.
+priv fn can_begin(rt:js.Runtime, db:u32, t:u32) -> bool {
+    for v in rt.host.slots.idb_database.at[db].transactions {
+        let ix = unwrap(rt,v).ix
+        if ix == t { break }
+        if overlaps(rt.host.slots.idb_transaction.at[t],rt.host.slots.idb_transaction.at[ix]) { return false }
+    }
+    true
+}
+
+priv fn unlock_idb(mut rt:js.Runtime, db:u32, tx:js.Value) {
+    rt.host.slots.idb_database.at[db].transactions.retain { v => v != tx }
+    for i in 0..rt.host.slots.idb_database.at[db].transactions.len() {
+        let v = rt.host.slots.idb_database.at[db].transactions[i]
+        let t = unwrap(rt,v).ix
+        if !rt.host.slots.idb_transaction.at[t].waiting || !can_begin(rt,db,t) { continue }
+        rt.host.slots.idb_transaction.at[t].waiting = false
+        let requests = std.mem.take(mut rt.host.slots.idb_transaction.at[t].queue)
+        if requests.is_empty() { win_job(mut rt,8,[v],0) }
+        for r in requests { win_job(mut rt,7,[r],0) }
+    }
+    if rt.host.slots.idb_database.at[db].transactions.is_empty() {
+        let opens = std.mem.take(mut rt.host.slots.idb_database.at[db].opens)
+        for v in opens { win_job(mut rt,6,[v],0) }
+    }
+}
+
+priv fn enqueue_idb(mut rt:js.Runtime, h:Handle, source:js.Value, move action:IdbWork) -> Handle {
+    let tx = IDBObjectStore_transaction(rt,h)
+    let t = unwrap(rt,tx).ix
+    let store = rt.host.slots.idb_object_store.at[h.ix].store
+    let req = add_idb_request(mut rt, IDBRequest { source, tx, store, work:.Some(move action) })
+    let wrapper = wrap_idb_request(mut rt,req)
+    rt.host.slots.idb_transaction.at[t].pending += 1
+    if rt.host.slots.idb_transaction.at[t].waiting { rt.host.slots.idb_transaction.at[t].queue.push(wrapper) }
+    else { win_job(mut rt,7,[wrapper],0) }
+    req
+}
+
+priv fn execute_idb(mut rt:js.Runtime, t:u32, req:js.Value, move action:IdbWork) -> js.Value fails { js.Throw } {
+    let i = unwrap(rt,req).ix
+    let db = rt.host.slots.idb_transaction.at[t].db
+    let s = rt.host.slots.idb_request.at[i].store
+    if s >= rt.host.slots.idb_database.at[db].stores.len() { fail win_error(mut rt,"InvalidStateError","Deleted store") }
+    // A readwrite abort restores only the stores it touched. In particular
+    // it cannot rewind a concurrent transaction on a disjoint scope.
+    if !(action is .Read { .. }) && rt.host.slots.idb_transaction.at[t].mode == "readwrite" && !rt.host.slots.idb_transaction.at[t].undo.contains(s) {
+        let copy = rt.host.slots.idb_database.at[db].stores[s].clone()
+        rt.host.slots.idb_transaction.at[t].undo.insert(s,move copy)
+    }
+    let write = !(action is .Read { .. })
+    let result = match move action {
+        .Put { data,key,add } => apply_put(mut rt,db,s,data,key,add)?
+        .Read { range,kind,count,direction } => {
+            let source = rt.host.slots.idb_request.at[i].source
+            apply_read(mut rt,db,s,req,source,range,kind,count,direction)?
+        }
+        .Erase(range) => {
+            rt.host.slots.idb_database.at[db].stores[s].rows.retain { row => !idb_contains(range,row.bytes) }
+            js.UNDEFINED
+        }
+        .Clear => { rt.host.slots.idb_database.at[db].stores[s].rows.clear(); js.UNDEFINED }
+    }
+    if write { rt.host.slots.idb_transaction.at[t].changed = true }
+    result
+}

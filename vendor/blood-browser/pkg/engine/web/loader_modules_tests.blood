@@ -1,0 +1,75 @@
+namespace web
+
+test "page hands the full module graph to JS and resumes a dynamic request" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.module_loader = .Some(page_module_loader())
+    rt.host.o.scripts = true
+    let url = "https://example.test/index.html"
+    rt.host.set_content(r#"<script type=importmap>{"imports":{"pkg":"./a.js"}}</script>
+        <script type=module>import {x} from 'pkg';globalThis.answer=x;import('./data.json',{with:{type:'json'}}).then(m=>answer+=m.default)</script>
+        <script type=module>globalThis.answer++</script>"#, url)
+    assert rt.host.view.scripts.items.len() == 3
+    script_response(mut rt.host, 1, 200, "text/javascript", "export let x=40", .None)
+    eval_module(mut rt, 0)?
+    rt.run_jobs()?
+    assert rt.host.view.scripts.items.len() == 4 && rt.host.view.scripts.items[3].importing
+    eval_module(mut rt, 2)?
+    script_response(mut rt.host, 3, 200, "application/json", "1", .None)
+    eval_module(mut rt, 3)?
+    rt.run_jobs()?
+    assert rt.eval_script("answer", url)? == js.Value.int(42)
+    // From a tool's own script, which has a name instead of an address.
+    let _ = rt.eval_script("import('https://example.test/far.js'); import('./near.js'); import('pkg').then(m => answer = m.x)", "evaluate")?
+    rt.run_jobs()?
+    let asked = rt.host.view.scripts.items
+    assert asked.len() == 6 && asked[4].url == "https://example.test/far.js" && asked[5].url == "https://example.test/near.js"
+}
+
+test "a script can import more than a thousand modules, and one that imports too many is an uncaught error" {
+    for (count, asked) in [(1100u64, 1100u64), (js.MAX_MODULES + 1, js.MAX_MODULES)] {
+        let rt = js.Runtime.new()?
+        defer rt.close()
+        rt.module_loader = .Some(page_module_loader())
+        rt.host.o.scripts = true
+        let source = "<script type=module>"
+        for i in 0..count { source.push("import './m${i}.js';") }
+        source.push("globalThis.all = ran</script>")
+        rt.host.set_content(source, "https://example.test/")
+        assert rt.host.view.scripts.items.len() == asked + 1
+        for i in 0..asked {
+            assert !runnable(mut rt.host.view.scripts, 0)
+            script_response(mut rt.host, i.to_u32() + 1, 200, "text/javascript", "globalThis.ran = (globalThis.ran || 0) + 1", .None)
+        }
+        assert runnable(mut rt.host.view.scripts, 0) && graph_loaded(rt.host.view.scripts, 0)
+        let said = ""
+        eval_module(mut rt, 0) catch { js.Throw { v } => { said = rt.to_utf8(rt.to_string(v)?) } }
+        assert said.contains("Module graph limit") == (count > asked)
+        if count == asked { assert rt.eval_script("all", "check")? == js.Value.int(1100) }
+    }
+}
+
+test "a module that didn't come is the element's affair, one with wrong code or a throw is an uncaught error" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.module_loader = .Some(page_module_loader())
+    rt.host.o.scripts = true
+    rt.host.set_content(r#"<script type=module>import './gone.js'</script><script type=module>import './wrong.js'</script><script type=module>import 'react'</script>
+        <script type=module>import {x} from './fine.js'</script><script type=module>throw new RangeError('boom')</script>"#, "https://example.test/")
+    let ids: Map<str, u32> = Map.new()
+    for i in 0..rt.host.view.scripts.items.len() { ids.insert(rt.host.view.scripts.items[i].url.clone(), i.to_u32()) }
+    let at = [ids.get("https://example.test/gone.js") ?? 0, ids.get("https://example.test/wrong.js") ?? 0, ids.get("https://example.test/fine.js") ?? 0]
+    script_response(mut rt.host, at[0], 404, "text/javascript", "", .None)
+    script_response(mut rt.host, at[1], 200, "text/javascript", "let a=;", .None)
+    script_response(mut rt.host, at[2], 200, "text/javascript", "export let y=1", .None)
+    let roots: Vec<u32> = []
+    for i in 0..rt.host.view.scripts.items.len() { if rt.host.view.scripts.items[i].node.is_some() { roots.push(i.to_u32()) } }
+    assert roots.len() == 5 && !graph_loaded(rt.host.view.scripts, roots[0])
+    let want = ["SyntaxError", "Failed to resolve module specifier \"react\"", "The requested module './fine.js' does not provide an export named 'x'", "RangeError: boom"]
+    for i in 1..5 {
+        assert graph_loaded(rt.host.view.scripts, roots[i])
+        let said = ""
+        eval_module(mut rt, roots[i]) catch { js.Throw { v } => { said = rt.to_utf8(rt.to_string(v)?) } }
+        assert said.contains(want[i - 1])
+    }
+}

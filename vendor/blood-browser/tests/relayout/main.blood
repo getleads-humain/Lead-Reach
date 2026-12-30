@@ -1,0 +1,78 @@
+namespace reflowprobe
+
+priv fn visit(mut p:web.Page, args:Vec<str>) fails { web.LoadError } {
+    let loaded = p.goto_timed(args[0],10000)?
+    if loaded.status != 200 { fail web.LoadError { kind:.Timeout,message:"bad response" } }
+    p.wait(.Load,10000)?
+    if args[4] != "interactive" && !args[3].is_empty() { p.wait(.Function(args[3].clone()),5000)? }
+    p.host.layout_for("output")
+}
+
+priv fn probe(move io:net.Handle, args:Vec<str>, width:f32, height:f32, mode:web.LayoutMode) -> str {
+    let p = web.Page.open(move io,web.PageOptions { width,height,scripts:true,visuals:true,layout_mode:mode,
+        random_seed:if args.len() == 9 { args[8].clone() } else { "" },
+        trace_layout:true,check_layout:args[4] != "load",dark:args[5] == "dark" })
+    defer p.close()
+    visit(mut p,args) catch { web.LoadError { .. } => return "" }
+    if args[4] == "interactive" {
+        let _ = p.evaluate(args[3]) ?? return ""
+        p.host.layout_for("output")
+    }
+    if args[4] == "check" {
+        // Force successive edits even for static pages. The trace measures
+        // load only; do not time the checked run.
+        let _ = p.evaluate("""
+            (() => {
+              const d = document.createElement('div');
+              const root = document.body || document.documentElement;
+              if (!root) return;
+              d.textContent = 'words across a line';
+              root.appendChild(d); d.offsetHeight;
+              d.style.color = 'red'; d.offsetHeight;
+              d.style.width = '27px'; d.offsetHeight;
+              d.style.width = '81px'; d.offsetHeight;
+              d.firstChild.data = 'two words'; d.offsetHeight;
+              d.style.cssText = 'position:relative;width:200px;height:80px;overflow:auto';
+              const a = document.createElement('div');
+              a.textContent = 'move';
+              a.style.cssText = 'position:absolute;top:3px;left:2px;width:50px;height:20px';
+              d.appendChild(a); d.offsetHeight;
+              a.style.left = '40px'; a.getBoundingClientRect();
+              a.style.left = '260px'; d.scrollWidth;
+              d.scrollLeft = 100;
+              d.style.color = 'blue'; a.getBoundingClientRect();
+              d.remove(); root.offsetHeight;
+            })()
+            """) ?? return ""
+    }
+    std.json.encode(p.host.clock.layouts)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.len() != 6 && a.len() != 9 { return 2 }
+        let w = std.num.parse_u64(a[1]) ?? return 2
+        let h = std.num.parse_u64(a[2]) ?? return 2
+        let config = net.Config { allow_file:a.len() == 6 && a[4] == "interactive" }
+        if a.len() == 9 {
+            let port = std.num.parse_u64(a[6]) ?? return 2
+            if port == 0 || port > 65535 { return 2 }
+            config.proxy = .Some(net.Proxy { scheme:"http",host:"127.0.0.1",port:port.to_u16(),user:"",password:"" })
+            config.clock_ms = std.num.parse_f64(a[7]) ?? return 2
+            config.insecure = true
+        }
+        let mode:web.LayoutMode = match std.sys.Env.var("BB_REFLOW_MODE") ?? "batch" {
+            "current" => .Current
+            "incremental" => .Incremental
+            "demand" => .Demand
+            "broad" => .Broad
+            "batch" => .Batch
+            _ => return 2
+        }
+        let data = net.with_io(config, { move io => probe(move io,a,w.to_f32(),h.to_f32(),mode) })
+        if data.is_empty() { return 3 }
+        std.sys.Stdio.write_out(data) ?? return 4
+        0
+    }
+}

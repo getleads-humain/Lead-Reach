@@ -1,0 +1,570 @@
+/// What the tree builder's modes are made of: the stack of open elements, the list of active
+/// formatting elements, and putting nodes into the document.
+namespace html
+
+@derive(Copy)
+priv struct Open {
+    node: base.NodeId
+    name: base.Atom
+    tag: Tag
+    ns: dom.Ns
+    flags: u32
+}
+
+/// An entry of the list of active formatting elements. A marker has `NO_NODE`.
+@derive(Copy)
+priv struct Fmt {
+    node: base.NodeId
+    tag: Tag
+    /// Index + 1 in `p.kept`. Until a script can have changed the element, its own attributes are
+    /// still those of its token and nothing is kept.
+    kept: u32 = 0
+}
+
+/// Elements nested deeper than this become siblings instead of children, as in Chrome and WebKit.
+/// Whoever walks the tree later may recurse this far.
+const MAX_DEPTH: u64 = 512
+
+// ---- The stack of open elements -------------------------------------------------------------
+
+@inline
+priv fn top(p: Parser) -> Open { p.open[p.open.len() - 1] }
+
+@inline
+priv fn top_is(p: Parser, t: Tag) -> bool { p.open[p.open.len() - 1].tag == t }
+
+/// An attribute's value in lower case, "" when there is none.
+priv fn attr_lower(doc: dom.Document, n: base.NodeId, name: base.Atom) -> str {
+    if doc.attr(n, name) is .Some(v) { lowered(v) } else { "" }
+}
+
+/// The facts about an element that the modes ask for. Only an `annotation-xml` needs its attributes.
+priv fn describe(doc: dom.Document, n: base.NodeId) -> Open {
+    let name = doc.nodes[n.ix].name
+    let ns = doc.nodes[n.ix].ns
+    if ns is .Html {
+        let t = tag_info(name)
+        return Open { node: n, name, tag: t.tag, ns, flags: t.flags }
+    }
+    let flags: u32 = 0
+    if ns is .MathMl {
+        if name == base.atom.MI || name == base.atom.MO || name == base.atom.MN || name == base.atom.MS || name == base.atom.MTEXT {
+            flags = SPECIAL | SCOPE | MATH_TEXT
+        } else if name == base.atom.ANNOTATION_XML {
+            flags = SPECIAL | SCOPE
+            let e = attr_lower(doc, n, base.atom.ENCODING)
+            if e == "text/html" || e == "application/xhtml+xml" { flags = flags | HTML_POINT }
+        }
+    } else if ns is .Svg {
+        if name == base.atom.FOREIGN_OBJECT || name == base.atom.DESC || name == base.atom.TITLE { flags = SPECIAL | SCOPE | HTML_POINT }
+    }
+    Open { node: n, name, tag: .Other, ns, flags }
+}
+
+const HAS: u32 = HAS_P | HAS_SELECT | HAS_LI | HAS_DD
+
+/// What an entry's `HAS_` bits are, on top of an entry with the bits `below`.
+priv fn inherit(e: Open, below: u32) -> u32 {
+    let f = (below & HAS) | (e.flags & ~HAS)
+    if e.flags & (SCOPE | BUTTON) != 0 { f = f & ~HAS_P }
+    if e.flags & SCOPE != 0 { f = f & ~HAS_SELECT }
+    if e.flags & SPECIAL != 0 && !(e.tag is .Address | .Div | .P) { f = f & ~(HAS_LI | HAS_DD) }
+    match e.tag {
+        .P => { f = f | HAS_P }
+        .Select => { f = f | HAS_SELECT }
+        .Li => { f = f | HAS_LI }
+        .Dd | .Dt => { f = f | HAS_DD }
+        _ => {}
+    }
+    f
+}
+
+priv fn push_open(mut p: Parser, mut doc: dom.Document, e: Open) {
+    let below = if p.open.len() > 0 { top(p).flags } else { 0 }
+    let e2 = e
+    e2.flags = inherit(e, below)
+    p.open.push(e2)
+    doc.nodes[e.node.ix].flags = doc.nodes[e.node.ix].flags | dom.F_PARSER_OPEN
+    count(mut p, e, true)
+}
+
+/// `p.counts` says how many open HTML elements have each name, so that looking for one that
+/// isn't there is free however deep the stack is.
+@inline
+priv fn count(mut p: Parser, e: Open, up: bool) {
+    if !(e.ns is .Html) { return }
+    while e.name.ix >= p.counts.len() { p.counts.push(0) }
+    if up { p.counts[e.name.ix] += 1 } else { p.counts[e.name.ix] -= 1 }
+}
+
+@inline
+priv fn is_open_name(p: Parser, name: base.Atom) -> bool { name.ix < p.counts.len() && p.counts[name.ix] > 0 }
+
+@inline
+priv fn is_open(doc: dom.Document, n: base.NodeId) -> bool { doc.nodes[n.ix].flags & dom.F_PARSER_OPEN != 0 }
+
+/// Drop everything from index `to` up. The root element stays until the parser is done.
+priv fn cut_open(mut p: Parser, mut doc: dom.Document, to: u64) {
+    let i = p.open.len()
+    while i > to {
+        i -= 1
+        let e = p.open[i]
+        doc.nodes[e.node.ix].flags = doc.nodes[e.node.ix].flags & ~dom.F_PARSER_OPEN
+        count(mut p, e, false)
+        if e.tag is .Select { finish_select(mut doc, e.node, mut p.clone_budget) }
+    }
+    p.open.truncate(to)
+}
+
+@inline
+priv fn pop(mut p: Parser, mut doc: dom.Document) {
+    let n = p.open.len()
+    if n > 0 { cut_open(mut p, mut doc, n - 1) }
+}
+
+/// Take one entry out of the middle.
+priv fn remove_open(mut p: Parser, mut doc: dom.Document, at: u64) {
+    let e = p.open[at]
+    doc.nodes[e.node.ix].flags = doc.nodes[e.node.ix].flags & ~dom.F_PARSER_OPEN
+    count(mut p, e, false)
+    let _ = try p.open.remove(at)
+    refresh(mut p, at)
+}
+
+/// Work out the `HAS_` bits again from index `from` up.
+priv fn refresh(mut p: Parser, from: u64) {
+    for i in from..p.open.len() {
+        let below = if i > 0 { p.open[i - 1].flags } else { 0 }
+        let e = p.open[i]
+        p.open[i].flags = inherit(e, below)
+    }
+}
+
+/// The highest index of `n` on the stack.
+priv fn open_index(p: Parser, n: base.NodeId) -> Option<u64> {
+    let i = p.open.len()
+    while i > 0 {
+        i -= 1
+        if p.open[i].node == n { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the nearest open HTML element with this name, if no element with one of the
+/// `limits` flags is nearer.
+priv fn find_in_scope(p: Parser, name: base.Atom, limits: u32) -> Option<u64> {
+    if !is_open_name(p, name) { return .None }
+    let i = p.open.len()
+    while i > 0 {
+        i -= 1
+        if p.open[i].name == name && p.open[i].ns is .Html { return .Some(i) }
+        if p.open[i].flags & limits != 0 { return .None }
+    }
+    .None
+}
+
+@inline
+priv fn in_scope(p: Parser, name: base.Atom) -> bool { find_in_scope(p, name, SCOPE).is_some() }
+
+@inline
+priv fn in_table_scope(p: Parser, name: base.Atom) -> bool { find_in_scope(p, name, TABLE_SCOPE).is_some() }
+
+/// Pop up to and including the nearest element with this name.
+priv fn pop_through(mut p: Parser, mut doc: dom.Document, name: base.Atom) {
+    let i = p.open.len()
+    while i > 1 {
+        i -= 1
+        if p.open[i].name == name && p.open[i].ns is .Html { break }
+    }
+    cut_open(mut p, mut doc, i)
+}
+
+/// Generate implied end tags, except for `but`.
+priv fn implied_ends(mut p: Parser, mut doc: dom.Document, but: Tag) {
+    while top(p).flags & IMPLIED != 0 && top(p).tag != but { pop(mut p, mut doc) }
+}
+
+priv fn close_p(mut p: Parser, mut doc: dom.Document) {
+    if top(p).flags & HAS_P == 0 { return }
+    pop_through(mut p, mut doc, base.atom.P)
+}
+
+/// Clear the stack back to a table, table body or table row context.
+priv fn clear_to_table(mut p: Parser, mut doc: dom.Document) {
+    while !(top(p).tag is .Table | .Template | .Html) { pop(mut p, mut doc) }
+}
+
+priv fn clear_to_body(mut p: Parser, mut doc: dom.Document) {
+    while !(top(p).tag is .Tbody | .Tfoot | .Thead | .Template | .Html) { pop(mut p, mut doc) }
+}
+
+priv fn clear_to_row(mut p: Parser, mut doc: dom.Document) {
+    while !(top(p).tag is .Tr | .Template | .Html) { pop(mut p, mut doc) }
+}
+
+/// The element that decides whether tokens are foreign: the context element when only the root of
+/// a fragment is open.
+@inline
+priv fn adjusted(p: Parser) -> Open {
+    if p.open.len() == 1 && p.context.node.is_some() { p.context } else { top(p) }
+}
+
+/// Whether CDATA sections are allowed here.
+priv fn in_foreign(p: Parser) -> bool { p.open.len() > 0 && !(adjusted(p).ns is .Html) }
+
+// ---- Placing nodes --------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Place { parent: base.NodeId, before: base.NodeId = base.NO_NODE }
+
+/// The appropriate place for inserting a node into `target`, an open element.
+priv fn place_in(p: Parser, doc: dom.Document, target: base.NodeId, tag: Tag) -> Place {
+    if p.foster && tag is .Table | .Tbody | .Tfoot | .Thead | .Tr { return foster_place(p, doc) }
+    let content = doc.nodes[target.ix].content
+    if content.is_some() { return Place { parent: content } }
+    Place { parent: target }
+}
+
+priv fn foster_place(p: Parser, doc: dom.Document) -> Place {
+    let i = p.open.len()
+    while i > 1 {
+        i -= 1
+        let e = p.open[i]
+        if e.tag is .Template { return Place { parent: doc.nodes[e.node.ix].content } }
+        if e.tag is .Table {
+            let up = doc.nodes[e.node.ix].parent
+            if up.is_some() { return Place { parent: up, before: e.node } }
+            return place_in_plain(doc, p.open[i - 1].node)
+        }
+    }
+    Place { parent: p.open[0].node }
+}
+
+priv fn place_in_plain(doc: dom.Document, n: base.NodeId) -> Place {
+    let content = doc.nodes[n.ix].content
+    Place { parent: if content.is_some() { content } else { n } }
+}
+
+/// The place for the next node, with the depth limit applied.
+@inline
+priv fn place(p: Parser, doc: dom.Document) -> Place {
+    let t = top(p)
+    let at = place_in(p, doc, t.node, t.tag)
+    if p.open.len() > MAX_DEPTH && at.before.is_none() {
+        let up = doc.nodes[at.parent.ix].parent
+        if up.is_some() && !(doc.nodes[up.ix].kind is .Document) { return Place { parent: up } }
+    }
+    at
+}
+
+/// Scripts can have moved things so that an element may not go where the parser wants it.
+priv fn may_insert(doc: dom.Document, at: Place, n: base.NodeId) -> bool {
+    if doc.nodes[at.parent.ix].kind is .Document {
+        let c = doc.nodes[at.parent.ix].first
+        while c.is_some() {
+            if doc.nodes[c.ix].kind is .Element && c != n { return false }
+            c = doc.nodes[c.ix].next
+        }
+    }
+    true
+}
+
+/// Whether `n` holds `target`, looking out of template contents and shadow roots as well.
+priv fn holds(doc: dom.Document, n: base.NodeId, target: base.NodeId) -> bool {
+    let at = target
+    while at.is_some() {
+        if at == n { return true }
+        let up = doc.nodes[at.ix].parent
+        at = if up.is_some() { up } else { doc.nodes[at.ix].host }
+    }
+    false
+}
+
+/// Insert an element for the current tag and make it the current node.
+priv fn insert_tag(mut p: Parser, mut doc: dom.Document) -> base.NodeId {
+    let attrs = std.mem.take(mut p.attrs)
+    let name = p.tag_name
+    insert_element(mut p, mut doc, name, .Html, move attrs)
+}
+
+/// An element the source has no tag for.
+priv fn insert_plain(mut p: Parser, mut doc: dom.Document, name: base.Atom) -> base.NodeId {
+    insert_element(mut p, mut doc, name, .Html, [])
+}
+
+priv fn insert_element(mut p: Parser, mut doc: dom.Document, name: base.Atom, ns: dom.Ns, move attrs: Vec<dom.Attr>) -> base.NodeId {
+    let n = doc.create_element_with(name, ns, base.NO_ATOM, move attrs)
+    let at = place(p, doc)
+    if may_insert(doc, at, n) {
+        let parent: view dom.Node = doc.nodes[at.parent.ix]
+        let deferred = !doc.nodes[n.ix].attrs.is_empty() && doc.atoms.find("customelementregistry") is .Some(key) && doc.has_attr(n, key)
+        if deferred || parent.flags & dom.F_NULL_REGISTRY != 0 || (parent.kind is .Fragment && parent.host.is_some() && parent.flags & dom.F_SHADOW_ROOT == 0) {
+            doc.nodes[n.ix].flags |= dom.F_NULL_REGISTRY
+        }
+        doc.insert(at.parent, n, at.before)
+    }
+    if ns is .Html && p.form.is_some() && p.templates.is_empty() {
+        let control = name == base.atom.INPUT || name == base.atom.TEXTAREA || name == base.atom.BUTTON
+            || name == base.atom.FIELDSET || name == base.atom.SELECT || name == base.atom.OBJECT || name == base.atom.OUTPUT
+        if (name == base.atom.IMG || (control && !doc.has_attr(n, base.atom.FORM))) &&
+            !doc.is_inclusive_ancestor(p.form, n) && doc.root_of(n) == doc.root_of(p.form) {
+            doc.parser_forms.insert(n.ix, p.form)
+        }
+    }
+    let e = describe(doc, n)
+    push_open(mut p, mut doc, e)
+    n
+}
+
+/// An element that is closed at once.
+priv fn insert_void(mut p: Parser, mut doc: dom.Document) -> base.NodeId {
+    let n = insert_tag(mut p, mut doc)
+    pop(mut p, mut doc)
+    n
+}
+
+priv fn insert_text(mut p: Parser, mut doc: dom.Document, s: str) {
+    if s.len() == 0 { return }
+    insert_text_at(mut doc, place(p, doc), s)
+}
+
+priv fn insert_text_at(mut doc: dom.Document, at: Place, s: str) {
+    let parent = at.parent
+    let last = if at.before.is_some() { doc.nodes[at.before.ix].prev } else { doc.nodes[parent.ix].last }
+    if last.is_some() && doc.nodes[last.ix].kind is .Text {
+        doc.append_text(last, s)
+        return
+    }
+    if doc.nodes[parent.ix].kind is .Document { return }
+    let t = doc.create_text(s)
+    doc.insert(parent, t, at.before)
+}
+
+/// Move all children of `from` to the end of `to`.
+priv fn move_children(mut doc: dom.Document, from: base.NodeId, to: base.NodeId) {
+    while doc.nodes[from.ix].first.is_some() {
+        let c = doc.nodes[from.ix].first
+        doc.insert(to, c, base.NO_NODE)
+    }
+}
+
+// ---- Active formatting elements -------------------------------------------------------------
+
+priv fn push_marker(mut p: Parser) { p.fmt.push(Fmt { node: base.NO_NODE, tag: .Other }) }
+
+/// The attributes of the token this entry was made for.
+priv fn fmt_attrs(p: Parser, doc: dom.Document, f: Fmt) -> view Vec<dom.Attr> {
+    if f.kept != 0 { p.kept[f.kept - 1] } else { doc.nodes[f.node.ix].attrs }
+}
+
+priv fn same_attrs(a: Vec<dom.Attr>, b: Vec<dom.Attr>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        // Nearly always in the same order.
+        if a[i].name == b[i].name && a[i].value == b[i].value { continue }
+        let found = false
+        for j in 0..b.len() {
+            if a[i].name == b[j].name && a[i].value == b[j].value { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// How far back the search for three equal formatting elements goes. The standard has no limit,
+/// but a page can open any number of different ones.
+const MAX_SAME_SEARCH: u64 = 256
+
+/// Add the current node to the list, dropping the oldest of three equal ones.
+priv fn push_fmt(mut p: Parser, doc: dom.Document, n: base.NodeId) {
+    let tag = tag_info(doc.nodes[n.ix].name).tag
+    let same: u64 = 0
+    let oldest: u64 = 0
+    let i = p.fmt.len()
+    let steps: u64 = 0
+    while i > 0 && p.fmt[i - 1].node.is_some() && steps < MAX_SAME_SEARCH {
+        i -= 1
+        steps += 1
+        if p.fmt[i].tag == tag && same_attrs(fmt_attrs(p, doc, p.fmt[i]), doc.nodes[n.ix].attrs) {
+            same += 1
+            oldest = i
+        }
+    }
+    if same >= 3 { let _ = try p.fmt.remove(oldest) }
+    p.fmt.push(Fmt { node: n, tag })
+}
+
+priv fn fmt_index(p: Parser, n: base.NodeId) -> Option<u64> {
+    let i = p.fmt.len()
+    while i > 0 {
+        i -= 1
+        if p.fmt[i].node == n { return .Some(i) }
+    }
+    .None
+}
+
+/// The last entry for this tag after the last marker.
+priv fn fmt_of_tag(p: Parser, tag: Tag) -> Option<u64> {
+    let i = p.fmt.len()
+    while i > 0 && p.fmt[i - 1].node.is_some() {
+        i -= 1
+        if p.fmt[i].tag == tag { return .Some(i) }
+    }
+    .None
+}
+
+priv fn clear_to_marker(mut p: Parser) {
+    let i = p.fmt.len()
+    while i > 0 {
+        i -= 1
+        if p.fmt[i].node.is_none() { break }
+    }
+    p.fmt.truncate(i)
+    if i == 0 { p.kept.clear() }
+}
+
+/// Another element like the one `f` stands for.
+priv fn remake(p: Parser, mut doc: dom.Document, f: Fmt) -> base.NodeId {
+    let attrs: Vec<dom.Attr> = fmt_attrs(p, doc, f).to_owned()
+    let name = doc.nodes[f.node.ix].name
+    doc.create_element_with(name, .Html, base.NO_ATOM, move attrs)
+}
+
+/// Reopen the formatting elements that were cut off by the end of a block.
+@inline
+priv fn reconstruct(mut p: Parser, mut doc: dom.Document) {
+    let n = p.fmt.len()
+    if n == 0 { return }
+    let last = p.fmt[n - 1].node
+    if last.is_none() || is_open(doc, last) { return }
+    reopen(mut p, mut doc)
+}
+
+priv fn reopen(mut p: Parser, mut doc: dom.Document) {
+    let i = p.fmt.len() - 1
+    while i > 0 && p.fmt[i - 1].node.is_some() && !is_open(doc, p.fmt[i - 1].node) { i -= 1 }
+    for k in i..p.fmt.len() {
+        let n = remake(p, mut doc, p.fmt[k])
+        let at = place(p, doc)
+        if may_insert(doc, at, n) { doc.insert(at.parent, n, at.before) }
+        let e = describe(doc, n)
+        push_open(mut p, mut doc, e)
+        p.fmt[k].node = n
+    }
+}
+
+/// Before a script runs: it may change the attributes of elements that will be made again.
+priv fn keep_fmt_attrs(mut p: Parser, doc: dom.Document) {
+    for i in 0..p.fmt.len() {
+        if p.fmt[i].node.is_some() && p.fmt[i].kept == 0 {
+            p.kept.push(doc.nodes[p.fmt[i].node.ix].attrs.clone())
+            p.fmt[i].kept = p.kept.len().to_u32()
+        }
+    }
+}
+
+// ---- The adoption agency --------------------------------------------------------------------
+
+/// The end tag (or a second start tag) of the formatting element `name`.
+priv fn adoption(mut p: Parser, mut doc: dom.Document, name: base.Atom) {
+    let tag = tag_info(name).tag
+    if top(p).tag == tag && fmt_index(p, top(p).node).is_none() {
+        pop(mut p, mut doc)
+        return
+    }
+    for _ in 0..8 {
+        let .Some(fi) = fmt_of_tag(p, tag) else {
+            end_other(mut p, mut doc, name)
+            return
+        }
+        let formatting = p.fmt[fi]
+        if !is_open(doc, formatting.node) {
+            let _ = try p.fmt.remove(fi)
+            return
+        }
+        // Down the stack to the element, noting the special ones above it.
+        let si = p.open.len()
+        let block: u64 = 0
+        let blocked = false
+        while si > 0 {
+            si -= 1
+            if p.open[si].node == formatting.node { break }
+            if p.open[si].flags & SCOPE != 0 { blocked = true }
+            if p.open[si].flags & SPECIAL != 0 { block = si }
+        }
+        if blocked { return }
+        if block == 0 {
+            cut_open(mut p, mut doc, si)
+            let _ = try p.fmt.remove(fi)
+            return
+        }
+        let furthest = p.open[block]
+        let common = p.open[if si > 0 { si - 1 } else { 0 }]
+        let bookmark = fi
+        let moved = false
+        let last = furthest.node
+        // The entries between the two that stay open, in reverse.
+        let between: Vec<Open> = []
+        let inner: u64 = 0
+        let k = block
+        while k > si + 1 {
+            k -= 1
+            inner += 1
+            let e = p.open[k]
+            let mi = fmt_index(p, e.node)
+            if inner > 3 && mi is .Some(m) {
+                let _ = try p.fmt.remove(m)
+                if m < bookmark { bookmark -= 1 }
+                mi = .None
+            }
+            doc.nodes[e.node.ix].flags = doc.nodes[e.node.ix].flags & ~dom.F_PARSER_OPEN
+            let .Some(m) = mi else {
+                count(mut p, e, false)
+                continue
+            }
+            let made = remake(p, mut doc, p.fmt[m])
+            doc.nodes[made.ix].flags = doc.nodes[made.ix].flags | dom.F_PARSER_OPEN
+            p.fmt[m].node = made
+            let e2 = e
+            e2.node = made
+            between.push(e2)
+            if !moved {
+                bookmark = m + 1
+                moved = true
+            }
+            if !holds(doc, last, made) { doc.insert(made, last, base.NO_NODE) }
+            last = made
+        }
+        let at = place_in(p, doc, common.node, common.tag)
+        doc.remove(last)
+        // The place may have been worked out next to what has just left it.
+        if at.before.is_some() && doc.nodes[at.before.ix].parent != at.parent { at.before = base.NO_NODE }
+        if !holds(doc, last, at.parent) && may_insert(doc, at, last) { doc.insert(at.parent, last, at.before) }
+        let fresh = remake(p, mut doc, formatting)
+        let inside = place_in_plain(doc, furthest.node).parent
+        move_children(mut doc, inside, fresh)
+        doc.insert(inside, fresh, base.NO_NODE)
+        // The list: the new element at the bookmark instead of the old one.
+        let kept = formatting.kept
+        let now = fmt_index(p, formatting.node) ?? 0
+        let _ = try p.fmt.remove(now)
+        if now < bookmark { bookmark -= 1 }
+        let _ = try p.fmt.insert(std.num.min(bookmark, p.fmt.len()), Fmt { node: fresh, tag, kept })
+        // The stack: without the old one, and with the new one just above the furthest block.
+        doc.nodes[formatting.node.ix].flags = doc.nodes[formatting.node.ix].flags & ~dom.F_PARSER_OPEN
+        doc.nodes[fresh.ix].flags = doc.nodes[fresh.ix].flags | dom.F_PARSER_OPEN
+        let above: Vec<Open> = p.open.slice(block + 1, p.open.len())
+        let entry = p.open[si]
+        entry.node = fresh
+        p.open.truncate(si)
+        let j = between.len()
+        while j > 0 {
+            j -= 1
+            p.open.push(between[j])
+        }
+        p.open.push(furthest)
+        p.open.push(entry)
+        for x in above { p.open.push(x) }
+        refresh(mut p, si)
+    }
+}

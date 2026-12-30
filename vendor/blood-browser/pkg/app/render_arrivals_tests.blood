@@ -1,0 +1,40 @@
+namespace app
+
+test "page advance delivers a local script response queued during the last busy callback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what:.Evaluate, until:.Load, advance_ms:40, timeout_ms:2500,
+            html:.Some("""
+                <!doctype html><title>wait</title><script>
+                onload=()=>setTimeout(()=>{
+                    const tag=document.createElement('script');
+                    tag.src='data:text/javascript,document.title%3D%27loaded%27';
+                    document.head.appendChild(tag);
+                    setTimeout(()=>document.title='too late',4000);
+                    const stop=performance.now()+70;
+                    while(performance.now()<stop){}
+                },1)
+                </script>
+                """),
+            source:"document.title" })
+        assert o.ok() && std.text.from_utf8(o.body)? == "\"loaded\""
+    }
+}
+
+test "a posted startup message survives a busy final turn without following a rearming loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what:.Evaluate, until:.Load, advance_ms:40, timeout_ms:2500,
+            html:.Some("""
+                <!doctype html><script>
+                var count=0,c=new MessageChannel;
+                c.port1.onmessage=()=>{count++;c.port2.postMessage(0)};
+                onload=()=>setTimeout(()=>{
+                    c.port2.postMessage(0);
+                    const stop=performance.now()+70;
+                    while(performance.now()<stop){}
+                },1)
+                </script>
+                """),
+            source:"count" })
+        assert o.ok() && std.text.from_utf8(o.body)? == "1"
+    }
+}

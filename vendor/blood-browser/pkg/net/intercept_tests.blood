@@ -1,0 +1,115 @@
+namespace net
+
+priv fn gate_head(url: str) -> Head {
+    Head { status: 200, status_text: "OK", url: base.own(url), redirected: false, headers: [], protocol: "http/1.1" }
+}
+
+test "a paused stream cannot reach the loader, and unrelated events still pass" {
+    let h = Handle.offline()?
+    h.tap.mode = .Watch
+    let tx = h.rx.sink()
+    let id = h.fresh_id()
+    let other = h.fresh_id()
+    h.tap.gate.armed.insert(id.raw, true)
+    let _ = tx.send(.Head { id, head: gate_head("http://x/") })
+    assert h.next(0).is_none()
+    let _ = tx.send(.Data { id, bytes: [0, 255] })
+    assert h.next(0).is_none()
+    let _ = tx.send(.Done { id: other, bytes: [] })
+    assert h.next(0) is .Some(.Done { id: got, .. }) && got == other
+    let _ = tx.send(.Done { id, bytes: [] })
+    assert h.next(0).is_none()
+    assert h.tap.gate.paused.get_view(id.raw) is .Some(x) && x.done && x.body == [0, 255]
+    h.resume_response(id, .Some(gate_head("http://y/")))
+    assert h.next(0) is .Some(.Head { head, .. }) && head.url == "http://y/"
+    assert h.next(0) is .Some(.Data { bytes, .. }) && bytes == [0, 255]
+    assert h.next(0) is .Some(.Done { id: got, .. }) && got == id
+    assert h.next(0).is_none()
+    tx.release()
+    h.close()
+}
+
+test "an auth retry never delivers late bytes of the previous answer" {
+    let h = Handle.offline()?
+    h.tap.mode = .Watch
+    let tx = h.rx.sink()
+    let id = h.fresh_id()
+    h.tap.gate.armed.insert(id.raw, false)
+    let _ = tx.send(.Head { id, head: gate_head("http://x/") })
+    assert h.next(0).is_none()
+    h.drop_response(id)
+    let _ = tx.send(.Done { id, bytes: [123] })
+    assert h.next(0).is_none()
+    let _ = tx.send(.Head { id, head: gate_head("http://x/") })
+    assert h.next(0) is .Some(.Head { .. })
+    tx.release()
+    h.close()
+}
+
+test "the wire observer sees raw fields while fetch only receives allowed fields" {
+    let h = Handle.offline()?
+    h.tap.mode = .Watch
+    let tx = h.rx.sink()
+    let id = h.fresh_id()
+    let head = gate_head("http://x/")
+    head.wire = .Some(WireHeaders { sent: [], received: [Header { name: "set-cookie", value: "a=b" }] })
+    let _ = tx.send(.Head { id, head: move head })
+    assert h.next(0) is .Some(.Head { head: visible, .. }) && visible.wire.is_none() && visible.headers.is_empty()
+    assert h.tap.notes[0] is .Head { head: logged, .. } && logged.wire.is_some()
+    tx.release()
+    h.close()
+}
+
+test "redirect inspection pauses each hop but only delivers the final response" {
+    let h = Handle.offline()?
+    h.tap.mode = .Hold
+    let tx = h.rx.sink()
+    let id = h.fresh_id()
+    let head = gate_head("http://x/")
+    head.status = 302
+    head.hop = [Request { url: "http://x/next", chain: Chain { hops: 1 } }]
+    h.tap.gate.armed.insert(id.raw, true)
+    let _ = tx.send(.Head { id, head: move head })
+    assert h.next(0).is_none() && h.tap.notes[0] is .Pause(_)
+    h.resume_response(id, .None)
+    assert h.tap.notes[1] is .Hop { .. } && h.tap.notes[2] is .Start { held: true, .. }
+    assert h.tap.held[0].0 == id && h.tap.held[0].1.url == "http://x/next"
+    let _ = h.release(id, .None)
+    let _ = tx.send(.Head { id, head: gate_head("http://x/next") })
+    assert h.next(0) is .Some(.Head { head: final, .. }) && final.status == 200
+    tx.release()
+    h.close()
+}
+
+test "cancel retires an unsent pause without waiting for a nonexistent I/O job" {
+    let h = Handle.offline()?
+    h.tap.mode = .Hold
+    let id = h.start(Request { url: "http://example.test/x" })
+    h.cancel(id)
+    assert !h.release(id, .None)
+    assert h.next(0) is .Some(.Failed { id: got, kind: .Aborted, .. }) && got == id
+    assert h.next(0).is_none()
+    h.close()
+}
+
+test "waiting for one answer goes on past an event the tap kept, and ends with the channel" {
+    let h = Handle.offline()?
+    h.tap.mode = .Watch
+    // The channel has room for one event.
+    let tx = h.rx.sink()
+    let held = h.fresh_id()
+    let wanted = h.fresh_id()
+    h.tap.gate.armed.insert(held.raw, false)
+    let _ = tx.send(.Head { id: held, head: gate_head("http://x/") })
+    let start = std.perf.now_ns()
+    assert h.next_until(start + 50_000_000).is_none()
+    assert std.perf.now_ns() - start >= 50_000_000 && h.tap.gate.paused.contains(held.raw)
+    let _ = tx.send(.Done { id: wanted, bytes: [1] })
+    assert h.next_until(std.perf.now_ns() + 5_000_000_000) is .Some(.Done { id, .. }) && id == wanted
+    h.rx.close()
+    let closed = std.perf.now_ns()
+    assert h.next_until(closed + 5_000_000_000).is_none()
+    assert std.perf.now_ns() - closed < 1_000_000_000
+    tx.release()
+    h.close()
+}

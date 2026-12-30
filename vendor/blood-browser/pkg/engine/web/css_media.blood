@@ -1,0 +1,76 @@
+/// `matchMedia` and the visual viewport.
+namespace web
+
+pub struct MediaQueryList { pub text: str = "", pub matched: bool = false }
+
+pub fn Window_match_media(mut rt: js.Runtime, query: str) -> Handle {
+    sync_frame_viewport(mut rt.host)
+    let text = css.media_text(query)
+    let matched = query_matches(rt.host, text)
+    let h = add_media_query_list(mut rt, MediaQueryList { text: move text, matched })
+    // A list with a listener reports changes though no script holds it, so the page keeps them, within
+    // reason.
+    if rt.host.cssom.queries.len() < 4096 {
+        let v = wrap_media_query_list(mut rt, h)
+        let keep = rt.root(v)
+        let doc = rt.host.at
+        rt.host.cssom.queries.push((doc, h, keep))
+        frame_state(mut rt.host)
+    }
+    h
+}
+priv fn query_matches(h: Host, text: str) -> bool { css.media_matches(media_of(h.o, h.view.size), text) }
+pub fn MediaQueryList_media(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_query_list.at[this.ix].text.clone() }
+pub fn MediaQueryList_matches(mut rt: js.Runtime, this: Handle) -> bool {
+    sync_frame_viewport(mut rt.host)
+    query_matches(rt.host,rt.host.slots.media_query_list.at[this.ix].text)
+}
+pub fn MediaQueryList_add_listener(mut rt: js.Runtime, this: Handle, callback: js.Value) fails { js.Throw } {
+    EventTarget_add_event_listener(mut rt, Ref { cls: CLS_MEDIA_QUERY_LIST, ix: this.ix }, "change", callback, js.UNDEFINED)?
+}
+pub fn MediaQueryList_remove_listener(mut rt: js.Runtime, this: Handle, callback: js.Value) fails { js.Throw } {
+    EventTarget_remove_event_listener(mut rt, Ref { cls: CLS_MEDIA_QUERY_LIST, ix: this.ix }, "change", callback, js.UNDEFINED)?
+}
+pub fn MediaQueryListEvent_new(mut rt: js.Runtime, name: str, init: MediaQueryListEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_MEDIA_QUERY_LIST_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn MediaQueryListEvent_media(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "media", js.EMPTY_STRING) }
+pub fn MediaQueryListEvent_matches(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "matches", js.FALSE) }
+
+/// Tell the lists whose answer changed since the last frame.
+priv fn media_events(mut rt: js.Runtime) {
+    let doc = rt.host.at
+    let now = rt.host.view.css.media
+    if rt.host.cssom.frames.remove(doc) is .Some(f) {
+        rt.host.cssom.frames.insert(doc, FrameWork { version: f.version, moves: f.moves, size: f.size, media: now, fresh: f.fresh })
+    }
+    let mine: Vec<Handle> = []
+    for q in rt.host.cssom.queries { if q.0 == doc { mine.push(q.1) } }
+    for q in mine {
+        let matches = query_matches(rt.host,rt.host.slots.media_query_list.at[q.ix].text)
+        if matches == rt.host.slots.media_query_list.at[q.ix].matched { continue }
+        rt.host.slots.media_query_list.at[q.ix].matched = matches
+        let media = rt.host.slots.media_query_list.at[q.ix].text.clone()
+        let e = MediaQueryListEvent_new(mut rt, "change", MediaQueryListEventInit { media, matches, ..MediaQueryListEventInit {} })
+        let _ = dispatch_event(mut rt, Ref { cls: CLS_MEDIA_QUERY_LIST, ix: q.ix }, e, true)
+        settle(mut rt)
+    }
+}
+
+/// Nothing zooms here, so the visual viewport is the layout viewport.
+pub struct VisualViewport {}
+pub fn Window_visual_viewport(mut rt: js.Runtime) -> Handle { add_visual_viewport(mut rt, VisualViewport {}) }
+pub fn VisualViewport_offset_left(this: Handle) -> f64 { let _ = this; 0.0 }
+pub fn VisualViewport_offset_top(this: Handle) -> f64 { let _ = this; 0.0 }
+pub fn VisualViewport_page_left(rt: js.Runtime, this: Handle) -> f64 { let _ = this; rt.host.view.scroll.x.to_f64() }
+pub fn VisualViewport_page_top(rt: js.Runtime, this: Handle) -> f64 { let _ = this; rt.host.view.scroll.y.to_f64() }
+priv fn visual_viewport(mut rt: js.Runtime) -> (base.Size, f32) {
+    if rt.host.tools.mobile && rt.host.view.parent == NO_SLOT { rt.host.ensure_layout() }
+    rt.host.shown_size()
+}
+pub fn VisualViewport_width(mut rt: js.Runtime, this: Handle) -> f64 { let _ = this; visual_viewport(mut rt).0.w.to_f64() }
+pub fn VisualViewport_height(mut rt: js.Runtime, this: Handle) -> f64 { let _ = this; visual_viewport(mut rt).0.h.to_f64() }
+pub fn VisualViewport_scale(mut rt: js.Runtime, this: Handle) -> f64 { let _ = this; visual_viewport(mut rt).1.to_f64() }

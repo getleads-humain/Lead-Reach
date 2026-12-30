@@ -1,0 +1,154 @@
+/// UAX 29 default boundaries. Both APIs include byte 0 and the end (once for empty text).
+namespace fonts
+
+pub fn grapheme_breaks(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let i: u64 = 0
+    while i < text.len() {
+        i = next_cluster(text, i)
+        out.push(i)
+    }
+    out
+}
+
+priv fn ignored(k: u8) -> bool { k >= WB_EXTEND && k <= WB_FORMAT }
+priv fn newline(k: u8) -> bool { k >= WB_CR && k <= WB_NEWLINE }
+priv fn ah(k: u8) -> bool { k == WB_ALETTER || k == WB_HEBREW_LETTER }
+priv fn mid(k: u8) -> bool { k == WB_MIDNUMLET || k == WB_SINGLE_QUOTE }
+priv fn extender(k: u8) -> bool { ah(k) || k == WB_NUMERIC || k == WB_KATAKANA || k == WB_EXTENDNUMLET }
+
+priv fn following(b: [u8], from: u64, intl: bool) -> u8 {
+    let i = from
+    while i < b.len() {
+        let d = decode_at(b, i)
+        let w = ((SEG_REC[seg_of(d & 0xFF_FFFF).to_u64()] >> 7) & 31).to_u8()
+        if !ignored(w) { return tailored_word(w,d & 0xFFFFFF,intl) }
+        i += (d >> 24).to_u64()
+    }
+    WB_OTHER
+}
+
+priv fn word_join(p: u8, a: u8, b: u8, z: u8, odd: bool) -> bool {
+    if ah(a) {
+        if ah(b) || b == WB_NUMERIC { return true }
+        if (mid(b) || b == WB_MIDLETTER) && ah(z) { return true }
+        if a == WB_HEBREW_LETTER && (b == WB_SINGLE_QUOTE || (b == WB_DOUBLE_QUOTE && z == WB_HEBREW_LETTER)) { return true }
+    }
+    if ah(p) && (mid(a) || a == WB_MIDLETTER) && ah(b) { return true }
+    if p == WB_HEBREW_LETTER && a == WB_DOUBLE_QUOTE && b == WB_HEBREW_LETTER { return true }
+    if a == WB_NUMERIC {
+        if b == WB_NUMERIC || ah(b) { return true }
+        if (mid(b) || b == WB_MIDNUM) && z == WB_NUMERIC { return true }
+    }
+    if p == WB_NUMERIC && (mid(a) || a == WB_MIDNUM) && b == WB_NUMERIC { return true }
+    if a == WB_KATAKANA && b == WB_KATAKANA { return true }
+    if (a == WB_EXTENDNUMLET && extender(b)) || (b == WB_EXTENDNUMLET && extender(a)) { return true }
+    odd && b == WB_REGIONAL_INDICATOR
+}
+
+pub fn word_breaks(text: str) -> Vec<u64> { word_segments(text,false) }
+
+/// Browser word boundaries. Keep CJK script runs together when there
+/// isn't a dictionary, but distinguish them from Latin words and numbers.
+pub fn intl_word_breaks(text: str) -> Vec<u64> { word_segments(text,true) }
+
+priv fn tailored_word(k: u8, c: u32, intl: bool) -> u8 {
+    if !intl { return k }
+    if c == '.' { return WB_MIDNUM }
+    if k == WB_OTHER && ((c >= 0xE01 && c <= 0xE46) || (c >= 0xE81 && c <= 0xEC6) ||
+        (c >= 0x1780 && c <= 0x17B3) || (c >= 0x1000 && c <= 0x102A)) { return WB_ALETTER }
+    k
+}
+
+priv fn word_group(c: u32) -> u8 {
+    if c >= 0xAC00 && c <= 0xD7A3 || c >= 0x1100 && c <= 0x11FF { return 1 }
+    if c >= 0x3400 && c <= 0x9FFF || c >= 0x20000 && c <= 0x323AF { return 2 }
+    if c >= 0x3041 && c <= 0x3096 { return 3 }
+    0
+}
+
+priv fn word_segments(text: str, intl: bool) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let p = WB_OTHER
+    let a = WB_OTHER
+    let raw = WB_OTHER
+    let last: u8 = 0
+    let odd = false
+    let i: u64 = 0
+    while i < text.len() {
+        let d = decode_at(text, i)
+        let rec = SEG_REC[seg_of(d & 0xFF_FFFF).to_u64()]
+        let b = tailored_word(((rec >> 7) & 31).to_u8(),d & 0xFFFFFF,intl)
+        let group: u8 = if intl { word_group(d & 0xFFFFFF) } else { 0 }
+        let j = i + (d >> 24).to_u64()
+        // WB3..3d use the original sequence; WB4 absorbs marks for all later rules.
+        let hard = newline(raw) || newline(b)
+        let join = if hard { raw == WB_CR && b == WB_LF }
+            else if raw == WB_ZWJ && rec & 64 != 0 { true }
+            else if raw == WB_WSEGSPACE && b == WB_WSEGSPACE { true }
+            else if ignored(b) { true }
+            else if group != last { false }
+            else if group != 0 { true }
+            else {
+                let z = if b >= WB_SINGLE_QUOTE && b <= WB_MIDNUM { following(text,j,intl) } else { WB_OTHER }
+                word_join(p, a, b, z, odd)
+            }
+        if i > 0 && !join { out.push(i) }
+        if !ignored(b) || hard || i == 0 {
+            last = group
+            p = a
+            a = b
+            odd = b == WB_REGIONAL_INDICATOR && !odd
+        }
+        raw = b
+        i = j
+    }
+    if i > 0 { out.push(i) }
+    out
+}
+
+/// GB9c needs a linking consonant *before* the linker. Blood 0.0.21's std joins
+/// even an isolated virama to a following consonant. Use our pinned records throughout.
+priv fn next_cluster(b: [u8], at: u64) -> u64 {
+    let i = at
+    let a = GCB_OTHER
+    let indic: u8 = 0
+    let pict = false
+    let joined = false
+    let odd = false
+    while i < b.len() {
+        let d = decode_at(b, i)
+        let rec = SEG_REC[seg_of(d & 0xFF_FFFF).to_u64()]
+        let g = (rec & 15).to_u8()
+        let ic = ((rec >> 4) & 3).to_u8()
+        let ep = rec & 64 != 0
+        if i != at {
+            if a == GCB_CR && g == GCB_LF { return i + 1 }
+            if (a >= GCB_CR && a <= GCB_CONTROL) || (g >= GCB_CR && g <= GCB_CONTROL) { break }
+            let hangul = (a == GCB_L && (g == GCB_L || g == GCB_V || g == GCB_LV || g == GCB_LVT))
+                || ((a == GCB_LV || a == GCB_V) && (g == GCB_V || g == GCB_T))
+                || ((a == GCB_LVT || a == GCB_T) && g == GCB_T)
+            if !hangul && g != GCB_EXTEND && g != GCB_ZWJ && g != GCB_SPACINGMARK && a != GCB_PREPEND
+                && !(indic == 2 && ic == INCB_CONSONANT) && !(joined && ep)
+                && !(odd && g == GCB_REGIONAL_INDICATOR) { break }
+        }
+        if ic == INCB_CONSONANT { indic = 1 }
+        else if ic == INCB_LINKER && indic != 0 { indic = 2 }
+        else if ic != INCB_EXTEND { indic = 0 }
+        joined = pict && g == GCB_ZWJ
+        pict = ep || (pict && g == GCB_EXTEND)
+        odd = !odd && g == GCB_REGIONAL_INDICATOR
+        a = g
+        i += (d >> 24).to_u64()
+    }
+    i
+}
+
+/// Intl.Segmenter isWordLike for a word span. Han and kana are letters even when
+/// UAX 29 gives each ideograph a boundary; punctuation and emoji alone aren't words.
+pub fn is_word_like(segment: str) -> bool {
+    for c in segment.chars() {
+        if emoji_of(c) & 32 != 0 { return true }
+    }
+    false
+}

@@ -1,0 +1,277 @@
+namespace css
+
+test "recover declarations, expand and edit" {
+    let b = parse_declarations("color:#f00; broken; padding: 1px 2em 3px!important; border: 1px solid red; flex:2; background:#fff; font: bold 24px/1.5 Arial")
+    assert b.declarations.len() == 6
+    assert b.get_property_value("padding-left") == "2em"
+    assert b.get_property_value("border-right-style") == "solid"
+    assert b.get_property_value("flex-basis") == "0%"
+    assert b.get_property_value("font-size") == "24px"
+    assert b.set_property("color", "blue", true)
+    assert b.serialize().ends_with("color: blue !important;")
+}
+
+test "nested and conditional rules" {
+    let s = parse_sheet("@layer a,b; @media screen { a { color:red; & > b { margin:auto } } }", "")
+    assert s.rules.len() == 2 && s.layers.len() == 2
+    assert s.rules[1].selector_text == ":is(a) > b"
+    assert media_matches(Media {}, "screen and (400px <= width < 100em) and (hover: hover)")
+    assert !media_matches(Media {}, "(orientation: portrait), (min-resolution: 2dppx)")
+    assert supports("(display: grid) and selector(:has(img))")
+    assert !supports("(display: banana)")
+}
+
+test "scope proximity, container sizes, registered variables, namespace and descriptor preservation" {
+    let d = dom.Document.new()
+    let root = d.root
+    let a = d.create_element("main")
+    let b = d.create_element("article")
+    let c = d.create_element("span")
+    d.append(root, a)
+    d.append(a, b)
+    d.append(b, c)
+    let src = """
+    @namespace h "http://www.w3.org/1999/xhtml";
+    @property --w { syntax: "<length>"; inherits:false; initial-value: 15px; }
+    @font-face { font-family: Fancy; src:url(a.woff2) }
+    @keyframes fade { from { opacity:0 } to { opacity:1 } }
+    @page { margin: 1cm }
+    @counter-style custom { system: cyclic; symbols:"x" }
+    article { container: card / inline-size; width:400px; --w:30px }
+    @scope (article) { span { color:blue } }
+    @scope (main) { span { color:red } }
+    @container card (width >= 350px) { h|span { padding:5cqw; margin:var(--w) } }
+    """
+    let sh = parse_sheet(src, "")
+    assert sh.at_rules[2].descriptor("src") == "url(a.woff2)"
+    assert sh.at_rules.len() == 9
+    let e = Engine.new(Media {})
+    e.set_sheets([move sh])
+    let st = e.style_all(mut d)
+    assert computed_text(st, c, .None, "color") == "rgb(0, 0, 255)"
+    assert computed_text(st, c, .None, "margin") == "15px"
+    assert computed_text(st, c, .None, "padding") == "20px"
+}
+
+test "CSSOM changes one longhand without dropping sibling values or retaining old importance" {
+    let b = parse_declarations("margin:10px 20px!important; color:teal")
+    assert b.set_property("margin-right", "3px", false)
+    assert b.get_property_priority("margin-top") == "important"
+    assert b.get_property_priority("margin-right") == ""
+    assert b.get_property_value("margin-left") == "20px"
+    assert !b.set_property("color", "red;background:blue", false)
+    assert b.get_property_value("color") == "teal"
+    let _ = b.remove_property("margin")
+    assert b.serialize() == "color: teal;"
+    b.set_css_text("padding:0")
+    assert b.get_property_value("padding-left") == "0px"
+}
+
+test "special shorthand grammars and malformed position recovery" {
+    let b = parse_declarations("""
+      grid-template: "hero hero" auto "side main" 1fr / 20px 1fr;
+      border-image: url(test.png) 10 / 2 / 4px round;
+      font-synthesis:weight small-caps;
+      transition: opacity 1s ease-in, transform 2s linear;
+      animation:fade 2s infinite;
+      background-position: left left top right;
+      """)
+    assert b.declarations.len() == 5
+    assert b.get_property_value("grid-template-rows") == "auto 1fr"
+    assert b.get_property_value("grid-template-columns") == "20px 1fr"
+    assert b.get_property_value("border-image-width") == "2"
+    assert b.get_property_value("font-synthesis-style") == "none"
+    assert b.get_property_value("transition-duration") == "1s, 2s"
+    assert b.get_property_value("animation-name") == "fade"
+}
+
+test "logical shorthands have physical defaults in CSSOM" {
+    let d = Decls.parse("border-inline:solid; border-block-end: 2px dashed red")
+    assert d.get("border-inline-start-width") == "medium"
+    assert d.get("border-inline") == "solid"
+    assert d.get("border-block-end") == "2px dashed red"
+    assert !d.serialize().is_empty()
+}
+
+test "validate var fallbacks before cascading; preserve token boundaries across substitution" {
+    assert !supports("(color:var(--x,!important))")
+    assert !supports("(--x:var(--a,;))")
+    assert !supports("(color:var(--a);)")
+    assert supports("(--x:var(--a,fn(;)))")
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    d.set_attr(a, base.atom.STYLE,"--a:orange; --b:red; color: var(--a)var(--b); --x:15; width:var(--x)px; --pad:3px; --pad:var(--b,!);padding:var(--pad)")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    assert computed_text(st,a,.None,"width") == "auto"
+    assert computed_text(st,a,.None,"padding") == "3px"
+    assert computed_text(st,a,.None,"color") == "rgb(0, 0, 0)"
+}
+
+test "media feature calculations and ratios share CSS math" {
+    assert media_matches(Media {}, "(width > calc(10em + 2rem)) and (resolution >= calc(2x - 96dpi))")
+    assert media_matches(Media {}, "(aspect-ratio > calc(16 - 1) / calc(8 + 1))")
+    assert !media_matches(Media {}, "(width > calc(100vw + 1px))")
+}
+
+test "a var() or env() without a proper name drops its declaration, as browsers do" {
+    for v in ["var(10px,red)","var(var(--n),red)","var(foo,red)","var(--n --m,red)","var(--,red)","var()","var(,red)","var(--n a)","var(--n,var(1px,red))","rgb(var(1px,2) 0 0)",
+              "env()","env(10px,red)","env(var(--n),red)","env(foo 1.5,red)","env(foo -1,red)","env(foo bar,red)"] {
+        assert !supports("(color:$v)")
+        assert !supports("(--a:$v)")
+    }
+    for v in ["var(--n)","var( --n , a b)","var(--n,)","VAR(--n)","var(--n/**/)","var(/**/--n)","var(--0)","env(foo)","env(--x,red)","env(foo 2 3,red)"] { assert supports("(color:$v)") }
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root,a)
+    d.set_attr(a,base.atom.STYLE,"--gutter:20px;--gutter:var(10px, 80px);padding:var(--gutter);color:var(--none,green)")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    assert computed_text(st,a,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(st,a,.None,"padding") == "20px"
+}
+
+test "unknown media features remain unknown under negation and in query lists" {
+    let m = Media {}
+    for q in ["(color-gamut:dci-p3)","(unknown)","(display-mode:none)","(prefers-color-scheme:light dark)","(orientation > 3px)","(aspect-ratio > -1)"] {
+        assert !media_matches(m, "$q, not all and $q")
+    }
+    assert media_matches(m,"not all and (prefers-reduced-motion)")
+    assert media_matches(m,"not print and (min-width:1000px)")
+    assert media_matches(m,"(update:fast) and (overflow-inline:scroll) and (dynamic-range:standard)")
+    assert !media_matches(m,"(not (monochrome) or (color))")
+    assert !media_matches(m,"not layer")
+    assert !media_matches(m,"not ((unknown) or (monochrome))")
+    assert media_matches(m,"(max-aspect-ratio: 2/calc(-1))")
+    assert media_text("(--FOO: bar)") == "(--FOO: bar)"
+    assert media_text("(resolution:calc(1x + 2x))") == "(resolution: calc(3dppx))"
+}
+
+test "nesting preserves attribute strings and scope roots, and ignores nested layer statements" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    d.set_attr(h,base.atom.ID,"x")
+    let c = d.create_element("p")
+    d.append(h,c)
+    d.set_attr(c,base.atom.TITLE,"&")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    div { @layer second, first; }
+    @layer first,second;
+    @layer second { #x { color:green } }
+    @layer first { #x { color:red } }
+    #x { @scope (&) { padding:2px; } [title='&'] { padding:3px } }
+    ""","")])
+    let s = e.style_all(mut d)
+    assert computed_text(s,h,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(s,h,.None,"padding") == "2px"
+    assert computed_text(s,c,.None,"padding") == "3px"
+}
+
+test "layer statements inside scope determine order outside the scope" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root,a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("@scope (div){@layer base,theme;@layer theme {:scope{color:green}}} @layer base {div{color:red}}","")])
+    let s = e.style_all(mut d)
+    assert computed_text(s,a,.None,"color") == "rgb(0, 128, 0)"
+}
+
+test "repeated imports use separate scope anchors and limits" {
+    let p = import_parts("url(a.css) layer(base) supports(display:grid) scope((.box) to (.stop)) screen")
+    assert p.scope == .Some("(.box) to (.stop)") && p.media == "screen"
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    d.set_attr(h,base.atom.CLASS,"box")
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    d.append(h,a)
+    d.append(h,b)
+    d.set_attr(b,base.atom.CLASS,"stop")
+    let sh = parse_sheet("div{padding:10px}:scope > div{margin:2px}","")
+    sh.include_in(["(.box) to (.stop)"],"base")
+    let e = Engine.new(Media {})
+    e.set_sheets([move sh])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"padding") == "0px"
+    assert computed_text(st,a,.None,"padding") == "10px"
+    assert computed_text(st,a,.None,"margin") == "2px"
+    assert computed_text(st,b,.None,"padding") == "0px"
+}
+
+test "standalone display mode distinguishes app windows from browser tabs" {
+    assert media_matches(Media {standalone:true},"(display-mode:standalone)")
+    assert !media_matches(Media {standalone:true},"(display-mode:browser)")
+    assert media_matches(Media {},"(display-mode:browser)")
+}
+
+test "scope starts inherit the enclosing style rule, but limits bind the new root" {
+    let d = dom.Document.new()
+    let h = d.create_element("main")
+    let a = d.create_element("article")
+    let b = d.create_element("article")
+    let c = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(h,b)
+    d.append(a,c)
+    d.set_attr(a,base.atom.CLASS,"box stop")
+    d.set_attr(c,base.atom.CLASS,"stop")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    .box { @scope (article) { :scope { padding:9px } } }
+    main { @scope (> .box) to (.stop, > aside) {
+        :scope { margin:2px }
+        span { margin:3px }
+    } }
+    main { @scope (.box) to (&.stop) { :scope { padding:7px } } }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,a,.None,"margin") == "2px"
+    assert computed_text(st,c,.None,"margin") == "0px"
+    assert computed_text(st,a,.None,"padding") == "0px"
+    assert computed_text(st,b,.None,"padding") == "0px"
+}
+
+test "relative arms in nested scopes anchor at the innermost stylesheet owner" {
+    let d = dom.Document.new()
+    let h = d.create_element("main")
+    let p = d.create_element("section")
+    let a = d.create_element("p")
+    let b = d.create_element("p")
+    let owner = d.create_element("style")
+    d.append(d.root,h)
+    d.append(h,p)
+    d.append(p,owner)
+    d.append(p,a)
+    d.append(a,b)
+    let css = "@scope (main) { @scope { @scope (.other, > p) { :scope { padding:4px } } } }"
+    let sh = parse_sheet(css,"")
+    sh.owner = owner
+    let e = Engine.new(Media {})
+    e.set_sheets([move sh])
+    let st = e.style_all(mut d)
+    assert computed_text(st,a,.None,"padding") == "4px"
+    assert computed_text(st,b,.None,"padding") == "0px"
+    let rules = parse_rules(css)
+    assert rules[0].kids[0].kids.len() == 1
+    assert parse_rules("@scope (> p) {}").is_empty()
+}
+
+test "display takes the inner keyword alone, and a line's list item stays in the line" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let a = d.create_element("div")
+    d.append(root,a)
+    for (v,out) in [("flow","block"),("FLOW","block"),("flow-root","flow-root"),("inline flow","inline"),("inline ruby","ruby"),("inline list-item","inline"),("list-item inline flow-root","inline-block"),("flow list-item","list-item")] {
+        d.set_attr(a,base.atom.STYLE,"display:$v")
+        let e = Engine.new(Media {})
+        let st = e.style_all(mut d)
+        assert computed_text(st,a,.None,"display") == out
+    }
+}

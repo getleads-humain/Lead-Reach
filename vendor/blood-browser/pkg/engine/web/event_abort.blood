@@ -1,0 +1,112 @@
+namespace web
+
+pub struct AbortController { pub signal: js.Value = js.NULL }
+pub struct AbortSignal {
+    pub reason: js.Value = js.UNDEFINED
+    /// Of a TaskSignal.
+    priv priority: TaskPriority = .UserVisible
+    priv changing: bool = false
+    priv dependents: Vec<js.Value> = []
+}
+
+pub fn AbortController.trace(c: AbortController, mut m: Trace) { m.value(c.signal) }
+pub fn AbortSignal.trace(s: AbortSignal, mut m: Trace) {
+    m.value(s.reason)
+    for d in s.dependents { m.value(d) }
+}
+
+pub fn AbortController_new(mut rt: js.Runtime) -> Handle {
+    let h = add_abort_signal(mut rt, AbortSignal {})
+    let signal = wrap_abort_signal(mut rt, h)
+    add_abort_controller(mut rt, AbortController { signal })
+}
+pub fn AbortController_signal(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.abort_controller.at[this.ix].signal }
+pub fn AbortSignal_reason(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.abort_signal.at[this.ix].reason }
+pub fn AbortSignal_aborted(rt: js.Runtime, this: Handle) -> bool { !AbortSignal_reason(rt, this).is_undefined() }
+pub fn AbortSignal_throw_if_aborted(rt: js.Runtime, this: Handle) fails { js.Throw } {
+    if AbortSignal_aborted(rt, this) { fail js.Throw { v: AbortSignal_reason(rt, this) } }
+}
+
+priv fn abort_reason(mut rt: js.Runtime, v: js.Value) -> js.Value {
+    if !v.is_undefined() { return v }
+    let e = dom_error(mut rt, "AbortError", "signal is aborted without reason").v
+    // Thrown later, by others: not in the name of the function that throws it.
+    rt.made = js.UNDEFINED
+    e
+}
+
+pub fn AbortSignal_abort(mut rt: js.Runtime, v: js.Value) -> Handle {
+    let reason = abort_reason(mut rt, v)
+    add_abort_signal(mut rt, AbortSignal { reason })
+}
+
+pub fn AbortController_abort(mut rt: js.Runtime, this: Handle, v: js.Value) {
+    let r = unwrap(rt, AbortController_signal(rt, this))
+    abort_signal(mut rt, r, v)
+}
+
+pub fn AbortSignal_any(mut rt: js.Runtime, signals: Vec<Handle>) -> Handle {
+    for s in signals {
+        if AbortSignal_aborted(rt, s) {
+            let reason = AbortSignal_reason(rt, s)
+            return add_abort_signal(mut rt, AbortSignal { reason })
+        }
+    }
+    let h = add_abort_signal(mut rt, AbortSignal {})
+    let v = wrap_abort_signal(mut rt, h)
+    for s in signals { rt.host.slots.abort_signal.at[s.ix].dependents.push(v) }
+    h
+}
+
+priv fn abort_signal(mut rt: js.Runtime, r: Ref, v: js.Value) {
+    if AbortSignal_aborted(rt, Handle { ix: r.ix }) { return }
+    let reason = abort_reason(mut rt, v)
+    rt.host.slots.abort_signal.at[r.ix].reason = reason
+    // Mark *all* dependents before running any abort algorithms.
+    let pending: Vec<Ref> = [r]
+    let i: u64 = 0
+    while i < pending.len() {
+        let ds = std.mem.take(mut rt.host.slots.abort_signal.at[pending[i].ix].dependents)
+        for d in ds {
+            let dep = unwrap(rt, d)
+            if !AbortSignal_aborted(rt, Handle { ix: dep.ix }) {
+                rt.host.slots.abort_signal.at[dep.ix].reason = reason
+                pending.push(dep)
+            }
+        }
+        i += 1
+    }
+    for s in pending {
+        let signal = wrap(mut rt, s)
+        detector_aborted(mut rt,signal)
+        locks_aborted(mut rt, signal)
+        tasks_aborted(mut rt, signal)
+        watchers_aborted(mut rt, signal)
+        model_aborted(mut rt,signal)
+        let depth = rt.host.events.depth
+        for list in mut rt.host.events.lists {
+            for l in mut list { if l.signal == signal { l.removed = true } }
+            if depth == 0 { list.retain { l => !l.removed } }
+        }
+        far_unlisten(mut rt, signal)
+        let _ = fire_event(mut rt, s, "abort", false, false, false)
+    }
+}
+
+/// A scheduled abort holds the signal wrapper in the JS heap until it fires.
+/// Its timer is not addressable via clearTimeout.
+pub fn AbortSignal_timeout(mut rt: js.Runtime, milliseconds: u64) -> Handle {
+    let h = add_abort_signal(mut rt, AbortSignal {})
+    let signal = wrap_abort_signal(mut rt, h)
+    let id = rt.root(signal)
+    rt.host.schedule(.Abort, id.ix, std.num.min(milliseconds, 4294967295).to_u32(), false)
+    h
+}
+
+priv fn timeout_signal(mut rt: js.Runtime, handle: u32) {
+    let root = js.Root { ix: handle }
+    let r = unwrap(rt, rt.rooted(root))
+    rt.unroot(root)
+    let reason = dom_error(mut rt, "TimeoutError", "signal timed out").v
+    abort_signal(mut rt, r, reason)
+}

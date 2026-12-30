@@ -1,0 +1,55 @@
+namespace app
+
+priv fn masked(first: u8, body: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let mask: [u8; 4] = [1, 2, 3, 4]
+    b.push_byte(first)
+    if body.len() < 126 { b.push_byte(0x80 | body.len().to_u8()) } else { b.push_byte(0xFE); b.push_u16_be(body.len().to_u16()) }
+    b.push_bytes(mask)
+    for i in 0..body.len() { b.push_byte(body.byte(i) ^ mask[i & 3]) }
+    b
+}
+
+priv fn step_text(mut rx: std.bytes.Bytes, mut p: WsParts) -> str {
+    match ws_read(mut rx, mut p) {
+        .More => "more", .Close => "close", .Bad => "bad"
+        .Ping(b) => "ping ${std.text.from_utf8_lossy(b)}"
+        .Message(b) => "text ${std.text.from_utf8_lossy(b)}"
+    }
+}
+
+test "a WebSocket handshake answer is the one in RFC 6455" {
+    assert ws_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "WebSocket messages come whole, in pieces and with a ping between" {
+    let rx = masked(0x81, "hello")
+    rx.push_bytes(masked(0x01, "one "))
+    rx.push_bytes(masked(0x89, "p"))
+    rx.push_bytes(masked(0x80, "two"))
+    let long: str = ""
+    for _i in 0..300 { long.push("x") }
+    rx.push_bytes(masked(0x81, long))
+    let p = WsParts { body: std.bytes.Bytes.new() }
+    assert step_text(mut rx, mut p) == "text hello"
+    assert step_text(mut rx, mut p) == "ping p"
+    assert step_text(mut rx, mut p) == "text one two"
+    assert step_text(mut rx, mut p) == "text $long"
+    assert step_text(mut rx, mut p) == "more"
+}
+
+test "broken WebSocket frames are refused" {
+    let p = WsParts { body: std.bytes.Bytes.new() }
+    let unmasked = std.bytes.Bytes.new()
+    ws_push(mut unmasked, WS_TEXT, "hi")
+    assert step_text(mut unmasked, mut p) == "bad"
+    let orphan = masked(0x80, "tail")
+    assert step_text(mut orphan, mut p) == "bad"
+    let huge = std.bytes.Bytes.new()
+    huge.push_byte(0x81)
+    huge.push_byte(0xFF)
+    huge.push_u64_be(std.u64.MAX)
+    assert step_text(mut huge, mut p) == "bad"
+    let closing = masked(0x88, "")
+    assert step_text(mut closing, mut p) == "close"
+}

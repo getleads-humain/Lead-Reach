@@ -1,0 +1,12 @@
+namespace net
+
+test "only loopback is offline; absent information and other links are not" {
+    let header = "Inter-| Receive | Transmit\n face |bytes packets|bytes packets\n"
+    let local = "    lo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n"
+    let link = "  lan0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+    assert !loopback_only("")
+    assert !loopback_only(header)
+    assert loopback_only("${header}${local}")
+    assert !loopback_only("${header}${local}${link}")
+    assert !loopback_only("${link}${local}")
+}

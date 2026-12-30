@@ -1,0 +1,75 @@
+/// The Navigation API, prioritized tasks, trusted types, and close watchers. What Chrome answers is in
+/// tests/apis/cases/globals.chrome.txt.
+namespace web
+
+priv fn travel_lab() -> Page fails { std.sys.IoError } {
+    let p = input_page("<body style='height:5000px'><p id=a style='margin-top:3000px'>x</p></body>")?
+    let _ = try p.wait(.Delay(20), 1000)
+    let _ = try p.evaluate("var log=[], put=x=>log.push(String(x)), bad=e=>log.push(e.name+': '+e.message), N=navigation; 1")
+    p
+}
+/// Run `code`, give the page time for it, then compare the log.
+priv fn goes(mut p: Page, code: str, want: str) -> bool fails { LoadError, ScriptError } {
+    let _ = p.evaluate("log.length=0; $code; 1")?
+    p.wait(.Delay(40), 2000)?
+    let got = p.evaluate("log.join('|')")?
+    let same = got == "\"${want.replace("\"", "\\\"")}\""
+    if !same { let _ = dbg(got.clone()) }
+    same
+}
+
+test "navigation: entries, their keys and their state" {
+    let p = travel_lab()?
+    defer p.close()
+    assert goes(mut p, "var e=N.currentEntry; put([N.entries().length, e.index, e===N.entries()[0], e.key.length, e.id.length, e.url===location.href, e.sameDocument, N.canGoBack, N.transition])", "1,0,true,36,36,true,true,false,")?
+    assert goes(mut p, "N.updateCurrentEntry({state:{a:1}}); put([e.getState().a, e.getState()===e.getState()]); try{N.updateCurrentEntry({})}catch(x){bad(x)}", "1,false|TypeError: Failed to execute 'updateCurrentEntry' on 'Navigation': Failed to read the 'state' property from 'NavigationUpdateCurrentEntryOptions': Required member is undefined.")?
+    assert goes(mut p, "history.pushState(null,'','#b'); put([N.entries().length, N.currentEntry.index, N.canGoBack, N.currentEntry.key===e.key]); var k=N.currentEntry.key; history.back()", "2,1,true,false")?
+    assert goes(mut p, "e.ondispose=()=>put('gone'); put([N.currentEntry===e, N.canGoForward]); history.replaceState(null,'','#c'); put([N.currentEntry===e, N.currentEntry.key===e.key, N.currentEntry.id===e.id, e.index])", "true,true|gone|false,true,false,-1")?
+    assert goes(mut p, "N.traverseTo(k).finished.then(x=>put([x.key===k, location.hash])); N.traverseTo('zz').finished.catch(bad); N.forward().committed.then(x=>put(x.key===k)); N.back().committed.catch(bad)", "InvalidStateError: Invalid key|InvalidStateError: Cannot go back|true|true,#b")?
+}
+test "navigate: who may see what, and in which order" {
+    let p = travel_lab()?
+    defer p.close()
+    assert goes(mut p, "N.onnavigate=e=>put(['n',e.navigationType,e.canIntercept,e.hashChange,e.userInitiated,new URL(e.destination.url).hash,e.destination.sameDocument]); N.oncurrententrychange=e=>put(['c',e.navigationType,new URL(e.from.url).hash]); N.onnavigatesuccess=()=>put('s'); onpopstate=()=>put('p'); onhashchange=()=>put('h'); location.hash='q'; put('.')",
+        "n,push,true,true,false,#q,true|c,push,|p|.|s|h")?
+    assert goes(mut p, "history.replaceState({x:1},'','#r')", "n,replace,true,false,false,#r,true|c,replace,#q|s")?
+    assert goes(mut p, "history.back()", "n,traverse,true,true,false,,true|c,traverse,#r|s|p|h")?
+}
+test "navigate: intercepted, cancelled, failing and overtaken navigations" {
+    let p = travel_lab()?
+    defer p.close()
+    assert goes(mut p, "var h=e=>{put('navigate'); e.intercept({handler:async()=>put('handler '+location.hash+' '+N.transition.navigationType)})}; N.addEventListener('navigate',h); var names=['navigatesuccess','currententrychange']; for(const n of names)N.addEventListener(n,e=>put(e.type+' '+!!N.transition)); var r=N.navigate('#spa',{state:5}); put(Object.keys(r)); r.committed.then(c=>put([c===N.currentEntry,c.getState()])); r.finished.then(f=>put(f===N.currentEntry))",
+        "navigate|currententrychange true|handler #spa push|committed,finished|navigatesuccess true|true,5|true")?
+    assert goes(mut p, "N.removeEventListener('navigate',h); N.onnavigate=e=>e.preventDefault(); N.navigate('#never').committed.catch(bad); put(location.hash); history.back()", "#spa|AbortError: Navigation was aborted")?
+    assert goes(mut p, "put(location.hash); N.onnavigateerror=e=>put([e.type,e.message]); N.onnavigate=e=>e.intercept({handler:async()=>{throw new RangeError('no')}}); N.navigate('#two').finished.catch(bad)", "#spa|currententrychange true|navigateerror,Uncaught RangeError: no|RangeError: no")?
+    assert goes(mut p, "N.onnavigate=e=>e.intercept({handler:()=>new Promise(()=>{e.signal.onabort=()=>put('abort')})}); r=N.navigate('#x'); r.committed.then(()=>put('there')); r.finished.catch(x=>put('1 '+x.name)); N.navigate('#y'); put([location.hash, new URL(N.transition.from.url).hash])", "currententrychange true|abort|navigateerror,Uncaught AbortError: Navigation was aborted|currententrychange true|#y,#x|there|1 AbortError")?
+}
+test "navigate: a handler before the commit waits, redirects or refuses; the end scrolls and gives the focus back" {
+    let p = travel_lab()?
+    defer p.close()
+    assert goes(mut p, "N.onnavigate=e=>e.intercept({precommitHandler:async c=>{put('pre '+location.hash); await 0; c.redirect('#new',{state:7}); c.addHandler(async()=>put('handler '+location.hash))}}); N.navigate('#old').finished.then(x=>put([x.getState(),location.hash])); put(location.hash)", "pre ||handler #new|7,#new")?
+    assert goes(mut p, "N.onnavigate=e=>e.intercept({precommitHandler:async()=>{throw new RangeError('no')}}); N.navigate('#not').committed.catch(x=>put([x.name,location.hash]))", "RangeError,#new")?
+    assert goes(mut p, "var b=document.body.appendChild(document.createElement('button')); b.focus({preventScroll:true}); N.onnavigate=e=>e.intercept({handler:async()=>put([scrollY,document.activeElement===b])}); N.navigate('#a').finished.then(()=>put([scrollY>2000,document.activeElement===b]))", "0,true|true,false")?
+    assert goes(mut p, "N.onnavigate=null; history.back()", "")? && goes(mut p, "put([location.hash,scrollY])", "#new,0")?
+}
+test "scheduler: urgent tasks first, and signals change or end them" {
+    let rt = doc_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "scheduler.postTask(()=>put('bg'),{priority:'background'}); scheduler.postTask(()=>put('uv')); scheduler.postTask(()=>put('ub'),{priority:'user-blocking'})", "ub|uv|bg")?
+    assert nav_gives(mut rt, "var c=new TaskController({priority:'background'}); c.signal.onprioritychange=e=>put([e.type,e.previousPriority,c.signal.priority]); scheduler.postTask(()=>put('mine'),{signal:c.signal}); scheduler.postTask(()=>put('other')); c.setPriority('user-blocking'); put(c.signal instanceof AbortSignal)", "prioritychange,background,user-blocking|true|mine|other")?
+    assert nav_gives(mut rt, "scheduler.postTask(()=>put('never'),{signal:c.signal}).catch(bad); c.abort(); scheduler.postTask(()=>1,{signal:c.signal}).catch(bad); scheduler.postTask(()=>{throw new RangeError('t')}).catch(bad); put(TaskSignal.any([c.signal],{priority:'background'}).priority)", "background|AbortError: signal is aborted without reason|AbortError: signal is aborted without reason|RangeError: t")?
+    assert nav_gives(mut rt, "scheduler.postTask(()=>1,{priority:'zz'}).catch(bad)", "TypeError: Failed to execute 'postTask' on 'Scheduler': Failed to read the 'priority' property from 'SchedulerPostTaskOptions': The provided value 'zz' is not a valid enum value of type TaskPriority.")?
+}
+test "trusted types: policies make values that are their text" {
+    let rt = doc_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "var p=trustedTypes.createPolicy('p',{createHTML:(s,a)=>'<b>'+s+a+'</b>',createScriptURL:()=>null}); var h=p.createHTML('x',5); document.body.innerHTML=h; put([p.name,h+'',JSON.stringify(h),document.body.innerHTML,trustedTypes.isHTML(h),trustedTypes.isScript(h),trustedTypes.isHTML('x'),p.createScriptURL('q')+'|',trustedTypes.defaultPolicy])", "p,<b>x5</b>,\"<b>x5</b>\",<b>x5</b>,true,false,false,|,")?
+    assert nav_gives(mut rt, "try{p.createScript('x')}catch(e){bad(e)}; put([trustedTypes.getAttributeType('script','src'),trustedTypes.getAttributeType('div','onclick'),trustedTypes.getAttributeType('a','onzz'),trustedTypes.getPropertyType('p','innerHTML'),trustedTypes.emptyHTML===trustedTypes.emptyHTML])", "TypeError: Failed to execute 'createScript' on 'TrustedTypePolicy': Policy p's TrustedTypePolicyOptions did not specify a 'createScript' member.|TrustedScriptURL,TrustedScript,,TrustedHTML,true")?
+}
+test "close watchers and old names" {
+    let rt = doc_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "var w=new CloseWatcher; w.oncancel=e=>put(['cancel',e.cancelable]); w.onclose=()=>put('close'); w.requestClose(); w.close(); var v=new CloseWatcher; v.onclose=()=>put('no'); v.destroy(); v.close()", "cancel,false|close")?
+    assert nav_gives(mut rt, "put([webkitURL===URL, WebKitCSSMatrix===DOMMatrix, new WebKitMutationObserver(()=>{}) instanceof MutationObserver, window.TEMPORARY, typeof LayoutShift, performance.eventCounts.get('click'), performance.eventCounts.size, performance.interactionCount]); try{new LargestContentfulPaint}catch(e){bad(e)}", "true,true,true,0,function,0,36,0|TypeError: Failed to construct 'LargestContentfulPaint': Illegal constructor")?
+    assert nav_gives(mut rt, "document.body.innerHTML='<p>a</p>'; var u=new SecurityPolicyViolationEvent('x',{violatedDirective:'b',statusCode:5}); put([u.violatedDirective,u.statusCode,u.disposition,new ReportingObserver(()=>{}).takeRecords().length]); document.querySelector('p').click(); put(performance.eventCounts.get('click'))", "b,5,enforce,0|0")?
+}

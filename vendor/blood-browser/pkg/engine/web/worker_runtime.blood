@@ -1,0 +1,438 @@
+namespace web
+
+/// Workers share the page process. 128 MiB admits substantial application
+/// workers while keeping each realm bounded; the existing worker-count and
+/// process page-memory limits still constrain aggregate use.
+priv const WORKER_HEAP_LIMIT: u64 = 134_217_728
+
+/// A hidden document gives each worker the page loop's existing realm swap,
+/// timer queue and lifetime. Only the worker interfaces go on its global.
+priv struct WorkerInfo {
+    service: u32 = NO_SLOT
+    serial: u64
+    paused: bool
+    started: bool = false
+    inbox: Vec<u32> = []
+    fetch: Option<net.ReqId> = .None
+    valid: bool = false
+    fetched: bool = false
+    doc: u32
+    owner: u32
+    endpoint: u32
+    url: str
+    origin: str
+    creator_origin: str = ""
+    /// The origin that owns an inherited blob/data worker CSP.
+    policy_origin: str = ""
+    name: str
+    shared: bool
+    module: bool
+    credentials: RequestCredentials
+    extended: bool
+    stopped: bool = false
+    /// Earliest time at which this worker may draw another frame after a slow one.
+    frame_after: u64 = 0
+    /// Its script is here and starts to run.
+    loaded: bool = false
+    source: Option<str> = .None
+}
+priv enum MailKind { Start, Message, Connect, Error, Broadcast, Routed, Stream(StreamFlight) }
+priv struct WorkerMail {
+    kind: MailKind
+    worker: u32
+    target: u32 = NO_SLOT
+    sender: u32 = NO_SLOT
+    remote: u32 = NO_SLOT
+    graph: WireGraph = WireGraph {}
+    channel: str = ""
+    origin: str = ""
+    before: u64 = 0
+    /// Where an error was thrown. `origin` holds the address of the script then.
+    line: u32 = 0
+    column: u32 = 0
+}
+pub struct Worker { priv ix: u32 = NO_SLOT }
+pub struct SharedWorker { priv port: js.Value = js.NULL }
+pub fn SharedWorker.trace(w: SharedWorker, mut m: Trace) { m.value(w.port) }
+
+priv fn mail_size(mail: WorkerMail) -> u64 {
+    mail.channel.len() + mail.origin.len() + mail.graph.bytes + mail.graph.nodes.len() * 160
+}
+
+priv fn post_worker(mut h: Host, doc: u32, move mail: WorkerMail) {
+    if h.platform.mail.len() >= 4096 || doc >= h.documents() || frame_view(h,doc).gone { return }
+    let size = mail_size(mail)
+    if h.platform.mail_bytes + size > 67108864 { h.note("Worker queue full"); return }
+    let old = h.at
+    h.enter(doc)
+    let index = h.platform.realm.worker_ix
+    if index < h.platform.workers.len() && h.platform.workers[index].stopped {
+        h.enter(old)
+        return
+    }
+    h.platform.mail_bytes += size
+    h.platform.mail_id = h.platform.mail_id.wrapping_add(1)
+    let id = h.platform.mail_id | 0x80000000
+    let hold = index < h.platform.workers.len() && !h.platform.workers[index].started && !(mail.kind is .Start)
+    h.platform.mail.insert(id, move mail)
+    if hold { h.platform.workers[index].inbox.push(id) }
+    else { h.schedule(.Platform, id, 0, false) }
+    h.enter(old)
+}
+
+priv fn start_worker(mut rt: js.Runtime, url: str, name: str, shared: bool, module: bool, credentials: RequestCredentials, extended: bool, endpoint: u32) -> u32 fails { js.Throw } {
+    if !rt.host.o.scripts { fail win_error(mut rt, "InvalidStateError", "Workers need a page event loop") }
+    let .Some(script) = rt.host.resolve(url) else { fail win_error(mut rt, "SyntaxError", "Invalid worker URL") }
+    let origin = WindowOrWorkerGlobalScope_origin(rt)
+    let blob_key = if script.starts_with("blob:") { strip_fragment(script) } else { "" }
+    let own = !blob_key.is_empty() && rt.host.network.objects.contains(blob_key) && blob_access(rt.host,blob_key)
+    if !own && !script.starts_with("data:") && (fetch_origin(script) != origin || origin == "null") {
+        return NO_SLOT
+    }
+    // The worker's hidden document has no policy of its own yet, so the
+    // creator's worker-src has to decide before any request starts.
+    if !csp_worker_source(mut rt.host, script) { return NO_SLOT }
+    if shared {
+        for i in 0..rt.host.platform.workers.len() {
+            let w: view WorkerInfo = rt.host.platform.workers[i]
+            if !w.stopped && w.shared && w.creator_origin == origin && (origin != "null" || w.owner == rt.host.at) && w.url == script && w.name == name {
+                if w.module != module || w.credentials != credentials || w.extended != extended { return NO_SLOT }
+                return i.to_u32()
+            }
+        }
+    }
+    let active: u32 = 0
+    for worker in rt.host.platform.workers { if !worker.stopped { active += 1 } }
+    if active >= 16 || rt.host.crowded() {
+        fail win_error(mut rt, "QuotaExceededError", "Too many workers")
+    }
+    let owner = rt.host.at
+    let state = View.new(rt.host.o, rt.host.view.size)
+    let doc = rt.host.add_document(move state)
+    let ix = rt.host.platform.workers.len().to_u32()
+    let source: Option<str> = .None
+    if own && rt.host.network.objects.get_view(blob_key) is .Some(blob) && blob.data.len() <= 8388608 {
+        // Keep the worker URL (including its fragment) for location and
+        // import.meta; only lookup drops the fragment. Revocation after
+        // Worker() returns must not invalidate this fetch.
+        source = .Some(std.text.from_utf8_lossy(blob.data))
+    }
+    rt.host.platform.next_worker = rt.host.platform.next_worker.wrapping_add(1)
+    let serial = rt.host.platform.next_worker
+    let paused = rt.host.platform.pause_workers
+    // A data: worker has its own opaque global. Only matching a shared
+    // worker uses the constructor's origin; nested fetches must not.
+    let principal = if script.starts_with("data:") { "null" } else { origin.clone() }
+    // A worker created from another local URL inherits the same policy owner.
+    let parent = rt.host.platform.realm.worker_ix
+    let policy_origin = if (script.starts_with("blob:") || script.starts_with("data:")) && parent < rt.host.platform.workers.len() {
+        rt.host.platform.workers[parent].policy_origin.clone()
+    } else { origin.clone() }
+    rt.host.platform.workers.push(WorkerInfo { serial, paused, doc, owner, endpoint, url: script.clone(), origin:move principal, creator_origin:move origin, policy_origin:move policy_origin, name: base.own(name), shared, module, credentials, extended, source: move source })
+    // One without an address of its own has the policies of who makes it; `worker_load.blood` reads the others.
+    let policies = if script.starts_with("blob:") || script.starts_with("data:") { rt.host.view.csp.clone() } else { [] }
+    rt.host.enter(doc)
+    rt.host.view.csp = move policies
+    rt.host.doc.url = script.clone()
+    rt.host.platform.realm.worker_cls = if shared { CLS_SHARED_WORKER_GLOBAL_SCOPE } else { CLS_DEDICATED_WORKER_GLOBAL_SCOPE }
+    rt.host.platform.realm.worker_ix = ix
+    rt.host.platform.realm.epoch = now()
+    rt.host.enter(owner)
+    if !paused { post_worker(mut rt.host, doc, WorkerMail { kind: .Start, worker: ix }) }
+    ix
+}
+
+pub fn Worker_new(mut rt: js.Runtime, url: str, opts: WorkerOptions) -> js.Value fails { js.Throw } {
+    rt.room(url.len() * 8)?
+    let h = add_worker(mut rt, Worker {})
+    let v = wrap_worker(mut rt, h)
+    let root = rt.root(v)
+    let ix = start_worker(mut rt, url, opts.name, false, opts.r#type is .Module, opts.credentials, false, root.ix) catch {
+        js.Throw { v: e } => { rt.unroot(root); fail js.Throw { v: e } }
+    }
+    if ix == NO_SLOT {
+        rt.unroot(root)
+        let event = rt.new_object()
+        win_event(mut rt, v, "error", event)
+    }
+    rt.host.slots.worker.at[h.ix].ix = ix
+    v
+}
+pub fn Worker_terminate(mut rt: js.Runtime, this: Handle) {
+    let ix = rt.host.slots.worker.at[this.ix].ix
+    retire_worker(mut rt.host,ix)
+}
+pub fn DedicatedWorkerGlobalScope_close(mut rt: js.Runtime) {
+    let ix = rt.host.platform.realm.worker_ix
+    retire_worker(mut rt.host,ix)
+}
+pub fn SharedWorkerGlobalScope_close(mut rt: js.Runtime) { DedicatedWorkerGlobalScope_close(mut rt) }
+pub fn WorkerGlobalScope_self(rt: js.Runtime) -> js.Value { rt.global() }
+pub fn WorkerGlobalScope_location(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_WORKER_LOCATION) }
+pub fn WorkerGlobalScope_navigator(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_WORKER_NAVIGATOR) }
+pub fn DedicatedWorkerGlobalScope_name(rt: js.Runtime) -> str {
+    let i = rt.host.platform.realm.worker_ix
+    if i < rt.host.platform.workers.len() { rt.host.platform.workers[i].name.clone() } else { "" }
+}
+pub fn SharedWorkerGlobalScope_name(rt: js.Runtime) -> str { DedicatedWorkerGlobalScope_name(rt) }
+
+priv fn worker_send(mut rt: js.Runtime, ix: u32, doc: u32, target: u32, value: js.Value, transfer: Vec<js.Value>) fails { js.Throw } {
+    if ix >= rt.host.platform.workers.len() || rt.host.platform.workers[ix].stopped { return }
+    let graph = worker_graph(mut rt, doc, value, transfer)?
+    let sender = rt.host.at
+    post_worker(mut rt.host, doc, WorkerMail { kind: .Message, worker: ix, target, sender, graph: move graph })
+}
+pub fn Worker_post_message(mut rt: js.Runtime, this: Handle, value: js.Value, transfer: Vec<js.Value>) fails { js.Throw } {
+    let ix = rt.host.slots.worker.at[this.ix].ix
+    if ix >= rt.host.platform.workers.len() { return }
+    let doc = rt.host.platform.workers[ix].doc
+    worker_send(mut rt, ix, doc, NO_SLOT, value, transfer)?
+}
+pub fn Worker_post_message_2(mut rt: js.Runtime, this: Handle, value: js.Value, opts: StructuredSerializeOptions) fails { js.Throw } {
+    Worker_post_message(mut rt, this, value, opts.transfer)?
+}
+pub fn DedicatedWorkerGlobalScope_post_message(mut rt: js.Runtime, value: js.Value, transfer: Vec<js.Value>) fails { js.Throw } {
+    let ix = rt.host.platform.realm.worker_ix
+    if ix >= rt.host.platform.workers.len() { return }
+    let doc = rt.host.platform.workers[ix].owner
+    let target = rt.host.platform.workers[ix].endpoint
+    worker_send(mut rt, ix, doc, target, value, transfer)?
+}
+pub fn DedicatedWorkerGlobalScope_post_message_2(mut rt: js.Runtime, value: js.Value, opts: StructuredSerializeOptions) fails { js.Throw } {
+    DedicatedWorkerGlobalScope_post_message(mut rt, value, opts.transfer)?
+}
+
+pub fn SharedWorker_new(mut rt: js.Runtime, url: str, opts: js.Value) -> js.Value fails { js.Throw } {
+    let options = if opts.is_object() { SharedWorkerOptions.from_js(mut rt, opts)? } else { SharedWorkerOptions {} }
+    if !opts.is_object() && !opts.is_nullish() { options.base.name = rt.to_text(opts)? }
+    let h = add_shared_worker(mut rt, SharedWorker {})
+    let obj = wrap_shared_worker(mut rt, h)
+    let root = rt.root(obj)
+    let ix = start_worker(mut rt, url, options.base.name, true, options.base.r#type is .Module, options.base.credentials, options.extended_lifetime, root.ix) catch {
+        js.Throw { v } => { rt.unroot(root); fail js.Throw { v } }
+    }
+    if ix == NO_SLOT {
+        rt.unroot(root)
+        let port = add_message_port(mut rt, MessagePort { closed: true })
+        rt.host.slots.shared_worker.at[h.ix].port = wrap_message_port(mut rt, port)
+        let event = rt.new_object()
+        win_event(mut rt, obj, "error", event)
+        return obj
+    }
+    if rt.host.platform.workers[ix].owner != rt.host.at || rt.host.platform.workers[ix].endpoint != root.ix { rt.unroot(root) }
+    let shared = h
+    let doc = rt.host.platform.workers[ix].doc
+    let h = add_message_port(mut rt, MessagePort { worker: ix, remote_doc: doc })
+    let port = wrap_message_port(mut rt, h)
+    let root = rt.root(port)
+    let sender = rt.host.at
+    rt.host.slots.message_port.at[h.ix].remote = root.ix
+    post_worker(mut rt.host, doc, WorkerMail { kind: .Connect, worker: ix, sender, remote: root.ix })
+    rt.host.slots.shared_worker.at[shared.ix].port = port
+    obj
+}
+pub fn SharedWorker_port(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.shared_worker.at[this.ix].port }
+
+/// A worker as clients see it. `owner` is the document that made it, itself a worker's for nested ones.
+@derive(Copy)
+pub struct WorkerView { pub paused:bool, pub service:bool, pub reg:u32, pub serial: u64, pub ix: u32, pub doc: u32, pub owner: u32, pub shared: bool, pub loaded: bool }
+
+/// The workers that run now.
+pub fn Host.running_workers(h: Host) -> Vec<WorkerView> {
+    let out: Vec<WorkerView> = []
+    for i in 0..h.platform.workers.len() {
+        let w: view WorkerInfo = h.platform.workers[i]
+        if !w.stopped { out.push(WorkerView { paused:w.paused, service:w.service != NO_SLOT, reg:w.service, serial: w.serial, ix: i.to_u32(), doc: w.doc, owner: w.owner, shared: w.shared, loaded: w.loaded }) }
+    }
+    out
+}
+/// The window whose documents made it, through other workers or not.
+pub fn Host.worker_window(h: Host, ix: u32) -> u32 {
+    let owner = h.platform.workers[ix].owner
+    for _i in 0..h.platform.workers.len() {
+        if h.platform.workers.find_index({ w => w.doc == owner }) is .Some(j) { owner = h.platform.workers[j].owner } else { break }
+    }
+    h.window_of(owner)
+}
+/// Whether document `doc` is a worker's.
+pub fn Host.is_worker(h: Host, doc: u32) -> bool { h.platform.workers.any({ w => w.doc == doc }) }
+pub fn Host.worker_url(h: Host, ix: u32) -> str { h.platform.workers[ix].url.clone() }
+pub fn Host.worker_name(h: Host, ix: u32) -> str { h.platform.workers[ix].name.clone() }
+
+/// Dedicated workers go with the document that made them, and take theirs along.
+priv fn stop_workers_of(mut h: Host, doc: u32) {
+    for i in 0..h.platform.workers.len() {
+        if h.platform.workers[i].stopped || h.platform.workers[i].shared || h.platform.workers[i].owner != doc { continue }
+        retire_worker(mut h, i.to_u32())
+    }
+}
+
+priv fn install_worker(mut rt: js.Runtime) {
+    install_bindings(mut rt, true)
+    rt.module_loader = .Some(js.ModuleLoader { load: worker_dependency })
+    let cls = rt.host.platform.realm.worker_cls
+    let p = prototype(mut rt, cls)
+    let g = rt.global()
+    rt.change_proto(g.ix(), p.ix())
+    // The common worker installation exposes the dedicated constructor.
+    // Shared realms must expose their own interface object instead.
+    if cls == CLS_SHARED_WORKER_GLOBAL_SCOPE || cls == CLS_SERVICE_WORKER_GLOBAL_SCOPE {
+        let ctor = rt.host.bindings.ctor[cls]
+        rt.define_global(IFACES[cls].name,ctor)
+        let dedicated = rt.key("DedicatedWorkerGlobalScope")
+        let _ = try rt.delete(g,dedicated)
+    }
+    web.bind.members(mut rt, CLS_WORKER_GLOBAL_SCOPE, g, js.UNDEFINED, true)
+    web.bind.members(mut rt, cls, g, js.UNDEFINED, true)
+    // XMLHttpRequest is available in workers but its document-valued
+    // attribute is [Exposed=Window] (member exposure isn't generated).
+    let xhr = prototype(mut rt,CLS_XML_HTTP_REQUEST)
+    let key = rt.key("responseXML")
+    let _ = try rt.delete(xhr,key)
+    install_loop(mut rt, js.NULL)
+    rt.set_heap_limit(WORKER_HEAP_LIMIT)
+    if rt.host.tools.zone is .Some(z) { rt.date_zone = z.clone() }
+    tools_world(mut rt)
+}
+
+priv fn run_worker(mut rt: js.Runtime, ix: u32) fails { js.Throw } {
+    let url = rt.host.platform.workers[ix].url.clone()
+    let snapshot = std.mem.take(mut rt.host.platform.workers[ix].source)
+    let source = if move snapshot is .Some(s) { s.clone() } else {
+        if rt.host.platform.workers[ix].fetched { fail win_error(mut rt,"NetworkError","Worker request failed") }
+        rt.host.platform.script_url = ""
+        let .Some(text) = worker_source(mut rt.host, url, .Entry, rt.sync_hook) else { fail win_error(mut rt, "NetworkError", "Worker script unavailable") }
+        // Relative addresses start from where the script really was.
+        if !rt.host.platform.script_url.is_empty() {
+            url = rt.host.platform.script_url.clone()
+            rt.host.doc.url = url.clone()
+        }
+        text.source.clone()
+    }
+    rt.host.platform.workers[ix].loaded = true
+    let module = rt.host.platform.workers[ix].module
+    let tree = js.parse.parse(source, if module { .Module } else { .Script }, js.parse.Options {}) catch {
+        js.ast.SyntaxError { message, .. } => fail win_error(mut rt, "SyntaxError", message)
+    }
+    let run = rt.eval_program(move tree, url) catch { js.Throw { v } => {
+        // A module only throws here when it or an import could not be loaded, so none of it ran.
+        // A service worker whose script throws is not registered, and one that hit a limit is over.
+        if rt.terminated || module || rt.host.platform.workers[ix].service != NO_SLOT { fail js.Throw { v } }
+        // Any other goes on after an error, like a page does.
+        report_script_error(mut rt, v, NO_SLOT)
+        js.UNDEFINED
+    } }
+    // What the code of a module throws is in its promise.
+    if module && rt.class_of(run) == js.CLASS_PROMISE && rt.hidden(run, 0).bits == 2 {
+        rt.set_hidden(run, 4, js.TRUE)
+        let v = rt.hidden(run, 1)
+        if rt.terminated || rt.host.platform.workers[ix].service != NO_SLOT { fail js.Throw { v } }
+        report_script_error(mut rt, v, NO_SLOT)
+    }
+}
+
+/// Tell the `Worker` object about an error that nothing in its worker handled.
+priv fn raise_worker_error(mut h: Host, message: str, place: str, line: u32, column: u32) {
+    let ix = h.platform.realm.worker_ix
+    if ix >= h.platform.workers.len() || h.platform.workers[ix].shared || h.platform.workers[ix].service != NO_SLOT { return }
+    let doc = h.platform.workers[ix].owner
+    let target = h.platform.workers[ix].endpoint
+    post_worker(mut h, doc, WorkerMail { kind: .Error, worker: ix, target, channel: base.own(message), origin: base.own(place), line, column })
+}
+
+priv fn receive_worker(mut rt: js.Runtime, id: u32) fails { js.Throw } {
+    let mail = match move rt.host.platform.mail.remove(id) { .Some(m) => m, .None => return }
+    rt.host.platform.mail_bytes -= mail_size(mail)
+    if mail.kind is .Stream(flight) { stream_deliver(mut rt,flight,mut mail.graph)?; return }
+    if mail.kind is .Routed {
+        if mail.target >= rt.host.platform.routes.len() { return }
+        let route = rt.host.platform.routes[mail.target]
+        if route.doc != rt.host.at || route.root >= rt.roots.len() { return }
+        let target = rt.rooted(js.Root { ix: route.root })
+        unpack_message(mut rt, mut mail.graph, target, js.NULL, "")?
+        return
+    }
+    if mail.kind is .Broadcast {
+        if mail.origin != doc_location_origin(rt.host.doc) { return }
+        let name = mail.channel.clone()
+        let origin = mail.origin.clone()
+        let data = wire_decode(mut rt, mut mail.graph)?
+        broadcast_here(mut rt, data, name, origin, NO_SLOT, mail.before)?
+        return
+    }
+    let ix = mail.worker
+    if ix >= rt.host.platform.workers.len() { return }
+    if mail.kind is .Error {
+        if mail.target < rt.roots.len() {
+            let v = rt.rooted(js.Root { ix: mail.target })
+            if mail.channel.is_empty() { let _ = idb_fire(mut rt, v, "error") }
+            else {
+                let filename = if mail.origin.is_empty() { rt.host.platform.workers[ix].url.clone() } else { mail.origin.clone() }
+                let e = ErrorEvent_new(mut rt, "error", ErrorEventInit { base: EventInit { cancelable: true }, message: mail.channel.clone(), filename, lineno: mail.line, colno: mail.column, error: js.NULL })
+                let _ = dispatch_event(mut rt, unwrap(rt, v), e, true)
+            }
+        }
+        return
+    }
+    if rt.host.platform.workers[ix].stopped && rt.host.at == rt.host.platform.workers[ix].doc { return }
+    if mail.kind is .Start {
+        if !rt.host.platform.workers[ix].fetched && rt.host.io.waker.is_some() && (rt.host.doc.url.starts_with("https://") || rt.host.doc.url.starts_with("http://")) {
+            fetch_worker(mut rt.host,ix)
+            return
+        }
+        rt.host.platform.workers[ix].started = true
+        let ids = std.mem.take(mut rt.host.platform.workers[ix].inbox)
+        for pending in ids { rt.host.schedule(.Platform,pending,0,false) }
+        run_worker(mut rt, ix) catch { js.Throw { v } => {
+            // Keep the exception rooted until the controller has reported
+            // it in the worker's own execution context.
+            if rt.host.platform.workers[ix].loaded { tools_exception(mut rt, v, false) }
+            retire_worker(mut rt.host,ix)
+            let doc = rt.host.platform.workers[ix].owner
+            let target = rt.host.platform.workers[ix].endpoint
+            let message = rt.format_uncaught(v)
+            let channel = if rt.class_of(v) == js.CLASS_ERROR { message.clone() } else { "" }
+            if rt.host.platform.workers[ix].shared && !channel.is_empty() {
+                rt.host.note("Shared worker: $message")
+                return
+            }
+            post_worker(mut rt.host, doc, WorkerMail { kind: .Error, worker: ix, target, channel: move channel })
+            rt.host.note("Worker: $message")
+        } }
+        return
+    }
+    if mail.kind is .Connect {
+        let p = add_message_port(mut rt, MessagePort { worker: ix, remote_doc: mail.sender, remote: mail.remote })
+        let port = wrap_message_port(mut rt, p)
+        let root = rt.root(port)
+        let code = mail.sender.to_u64() << 32 | mail.remote.to_u64()
+        rt.host.platform.realm.connections.insert(code, root)
+        let e = new_event(mut rt, CLS_MESSAGE_EVENT, "connect", EventInit {})
+        let ports = rt.new_array([port])
+        event_field(mut rt, e, "ports", ports)
+        event_field(mut rt, e, "source", port)
+        let _ = dispatch_event(mut rt, unwrap(rt, rt.global()), e, true)
+        return
+    }
+    let target = rt.global()
+    if mail.target != NO_SLOT {
+        if rt.host.platform.realm.worker_ix == ix && rt.host.platform.workers[ix].shared {
+            let code = mail.sender.to_u64() << 32 | mail.target.to_u64()
+            let .Some(root) = rt.host.platform.realm.connections.lookup(code) else { return }
+            target = rt.rooted(root)
+        } else {
+            if mail.target >= rt.roots.len() { return }
+            target = rt.rooted(js.Root { ix: mail.target })
+        }
+    }
+    unpack_message(mut rt, mut mail.graph, target, js.NULL, "")?
+}
+pub fn WorkerLocation_href(d: dom.Document) -> str { doc_location_href(d) }
+pub fn WorkerLocation_origin(d: dom.Document) -> str { doc_location_origin(d) }
+pub fn WorkerLocation_protocol(d: dom.Document) -> str { doc_location_protocol(d) }
+pub fn WorkerLocation_host(d: dom.Document) -> str { doc_location_host(d) }
+pub fn WorkerLocation_hostname(d: dom.Document) -> str { doc_location_hostname(d) }
+pub fn WorkerLocation_port(d: dom.Document) -> str { doc_location_port(d) }
+pub fn WorkerLocation_pathname(d: dom.Document) -> str { doc_location_pathname(d) }
+pub fn WorkerLocation_search(d: dom.Document) -> str { doc_location_search(d) }
+pub fn WorkerLocation_hash(d: dom.Document) -> str { doc_location_hash(d) }

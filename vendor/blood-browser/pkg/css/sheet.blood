@@ -1,0 +1,238 @@
+namespace css
+
+pub const OWN_RULES: u32 = 0xFFFF_FFFF
+
+pub struct Sheet {
+    pub tree: base.NodeId = base.NO_NODE
+    pub owner: base.NodeId = base.NO_NODE
+    pub base_url: str
+    pub source: str
+    pub at_rules: Vec<AtRule> = []
+    pub rules: Vec<Rule> = []
+    pub layers: Vec<str> = []
+    /// The same number for the same rules, given by whoever parses and edits them; 0 when nobody does.
+    pub edition: u64 = 0
+    /// Place among the author sheets of the one that holds the rules, when several trees adopt the same sheet.
+    pub same: u32 = OWN_RULES
+}
+/// Kept even for rules consumed outside style resolution (fonts, imports, printing, animations).
+pub struct AtRule { priv layer_name: str = "", priv conditions: Vec<(str,str)> = [], pub name: str, pub prelude: str, pub body: str, pub text: str }
+pub struct Rule {
+    pub selector_text: str
+    pub selectors: SelectorList
+    pub block: Block
+    pub conditions: Vec<(str, str)> = []
+    priv scopes: Vec<Scope> = []
+    pub layer_name: str = ""
+}
+pub fn Rule.serialize(r: Rule) -> str {
+    let out = r.selector_text.clone()
+    out.push(" { ")
+    out.push(r.block.serialize())
+    out.push(" }")
+    out
+}
+pub fn Sheet.serialize(s: Sheet) -> str { s.source.clone() }
+
+pub fn parse_sheet(text: str, base_url: str) -> Sheet {
+    parse_document_sheet(text, base_url, .No)
+}
+
+pub fn parse_document_sheet(text: str, base_url: str, mode: dom.Quirks) -> Sheet { sheet_of(text, base_url, mode, false) }
+
+priv fn sheet_of(text: str, base_url: str, mode: dom.Quirks, reader: bool) -> Sheet {
+    let s = tokenize(text)
+    s.reader = reader
+    s.quirks = mode is .Yes
+    sheet_namespaces(mut s)
+    let sheet = Sheet { base_url: base.own(base_url), source: "" }
+    let ctx = RuleCtx {}
+    rules(mut sheet, s, 0, end_of(s), move ctx, 0)
+    sheet.source = move s.text
+    sheet
+}
+priv struct RuleCtx {
+    parent: str = ""
+    // Unexpanded selector: indices into the sheet tokenizer, even when
+    // inherited through a nested at-rule. Nested selectors with :is()
+    // substitution still have to tokenize the synthesized text.
+    from: u32 = 0
+    to: u32 = 0
+    conditions: Vec<(str, str)> = []
+    scope_body: bool = false
+    layer_name: str = ""
+}
+priv fn flush(mut sheet: Sheet, s: Src, move ctx: RuleCtx, mut b: Block) {
+    if b.declarations.is_empty() || ctx.parent.is_empty() { return }
+    let scopes: Vec<Scope> = []
+    for condition in ctx.conditions {
+        if condition.0 != "scope" { continue }
+        let item = parse_scope(condition.1, !scopes.is_empty(), s.prefixes)
+        if move item is .Some(entry) { scopes.push(move entry) }
+        else { b.declarations.clear(); return }
+    }
+    let list = if ctx.to > ctx.from {
+        selectors(s, ctx.from, ctx.to, 0, false, false) ?? SelectorList {}
+    } else { selector_with_prefixes(ctx.parent,s.prefixes) ?? SelectorList {} }
+    if list.items.is_empty() { b.declarations.clear(); return }
+    resolve_urls(mut b, sheet.base_url)
+    sheet.rules.push(Rule { scopes: move scopes, selector_text: move ctx.parent, selectors: move list,
+        layer_name: move ctx.layer_name, conditions: move ctx.conditions, block: Block { declarations: std.mem.take(mut b.declarations) } })
+}
+priv fn nested(s: Src, start: u32, stop: u32, parent: str) -> str {
+    if parent == "" { return span_text(s, start, stop) }
+    let anchor = if parent == ":host" { ":host" } else { ":is($parent)" }
+    let out = ""
+    let i = start
+    while i < stop {
+        let a = i
+        while i < stop && !(s.toks[i].kind is .Comma) { i = skip_one(s, i, stop) }
+        let x = span_text(s, a, i)
+        if x.is_empty() || x.len() > 65536 || anchor.len() > 65536 { return "" }
+        if !out.is_empty() { out.push(", ") }
+        let tokens = tokenize(x)
+        let offset:u32 = 0
+        let relative = x.starts_with(">") || x.starts_with("+") || x.starts_with("~")
+        if relative { out.push(anchor); out.push(" ") }
+        for tok in tokens.toks {
+            if tok.kind is .Delim && tok.ch == '&' {
+                if out.len() + anchor.len() > 65536 { return "" }
+                out.push(x[offset..tok.from])
+                out.push(anchor)
+                offset = tok.to
+            }
+        }
+        if offset == 0 && !relative { out.push(anchor); out.push(" ") }
+        out.push(x[offset..])
+        if out.len() > 65536 { return "" }
+        i += 1
+    }
+    out
+}
+priv fn only_opening(list: [AtRule]) -> bool {
+    for at in list { if !(at.name is "charset" | "import" | "namespace") && !(at.name == "layer" && at.body.is_empty()) { return false } }
+    true
+}
+
+priv fn rules(mut sheet: Sheet, s: Src, start: u32, stop: u32, move ctx: RuleCtx, depth: u32) {
+    if depth > 24 { return }
+    let b = Block {}
+    let i = start
+    while i < stop {
+        // Outside any block a stray `}` or `;` is part of the next rule's prelude, and spoils that rule.
+        if s.toks[i].kind is .Ws | .Cdo | .Cdc || depth > 0 && s.toks[i].kind is .Semi | .RBrace { i += 1; continue }
+        let a = i
+        let at = s.toks[a].kind is .At
+        let first = s.toks[a]
+        let custom = !ctx.parent.is_empty() && first.kind is .Ident &&
+            (if first.esc { tok_text(s,a).starts_with("--") } else { s.text[first.from..first.to].starts_with("--") })
+        while i < stop && !((at || depth > 0) && s.toks[i].kind is .Semi) && (custom || !(s.toks[i].kind is .LBrace)) { i = skip_one(s, i, stop) }
+        let z = i
+        let body = i < stop && s.toks[i].kind is .LBrace
+        let end = z
+        if body {
+            i = skip_one(s, z, stop)
+            end = if s.toks[i - 1].kind is .RBrace { i - 1 } else { i }
+        } else if i < stop { i += 1 }
+        if !body && !at {
+            if !ctx.parent.is_empty() {
+                let one = parse_decl(s, a, z)
+                if move one is .Some(d) {
+                    if i == stop && b.declarations.is_empty() { b.declarations.reserve(1) }
+                    b.declarations.push(move d)
+                }
+            }
+            continue
+        }
+        // The last flush moves the selector, layer and conditions into
+        // the rule. Only declarations interrupted by nested rules need a copy.
+        if !b.declarations.is_empty() { flush(mut sheet, s, ctx.clone(), mut b) }
+        let next = ctx.clone()
+        if at {
+            let name = to_lower(tok_text(s, a))
+            let pre = span_text(s, a + 1, z)
+            // `@namespace` counts only before everything but `@charset`, `@import` and names of layers.
+            if name == "namespace" && (depth > 0 || body || !sheet.rules.is_empty() || !only_opening(sheet.at_rules)) { continue }
+            if ctx.parent != "" && !ctx.scope_body && (!body || !(name == "layer" || name == "media" || name == "container" ||
+                name == "supports" || name == "scope" || name == "starting-style")) { continue }
+            if name == "namespace" && (a >= s.header_end || body || namespace_decl(s,a+1,z).is_none()) { continue }
+            let layers:Vec<str> = []
+            if name == "layer" {
+                let .Some(names) = layer_names(s,a+1,z,body) else { continue }
+                layers = move names
+            }
+            sheet.at_rules.push(AtRule { layer_name: ctx.layer_name.clone(), conditions: ctx.conditions.clone(), name: name.clone(), prelude: pre.clone(), body: if body && !(s.reader && name is "media" | "supports" | "container") { span_text(s, z + 1, end) } else { "" }, text: if s.reader { "" } else { span_text(s, a, i) } })
+            if name == "layer" {
+                for part in layers {
+                    let layer = part.clone()
+                    if layer == "" { layer = "#${sheet.at_rules.len()}" }
+                    if ctx.layer_name != "" { layer = "${ctx.layer_name}.$layer" }
+                    if !sheet.layers.contains(layer) { sheet.layers.push(layer.clone()) }
+                    next.layer_name = move layer
+                }
+            } else if name == "starting-style" {
+                if !body || !pre.is_empty() { continue }
+                next.conditions.push((move name, move pre))
+            } else if name == "media" || name == "supports" || name == "scope" || name == "container" {
+                if name == "scope" {
+                    // Only the start inherits the enclosing style selector.
+                    // In the limit, & belongs to the new scope instead.
+                    if !ctx.scope_body && ctx.parent != "" {
+                        let j = a + 1
+                        skip_ws(s, mut j, z)
+                        if j < z && s.toks[j].kind is .LPar {
+                            let after = skip_one(s, j, z)
+                            let start_sel = nested(s, j + 1, inner_end(s, after), ctx.parent)
+                            if start_sel.is_empty() { continue }
+                            pre = "($start_sel) ${span_text(s, after, z)}"
+                        } else { pre = "(${ctx.parent}) $pre" }
+                    }
+                    next.from = 0
+                    next.to = 0
+                    next.scope_body = true
+                    next.parent = ":where(:scope)"
+                }
+                next.conditions.push((move name, move pre))
+            } else { continue }
+        } else {
+            next.from = a
+            next.to = if ctx.parent == "" { end_trim(s,a,z) } else { 0 }
+            if ctx.scope_body {
+                let text = span_text(s, a, z)
+                if text.starts_with(">") || text.starts_with("+") || text.starts_with("~") { next.parent = ":where(:scope) $text" }
+                else { next.parent = text.replace("&",":where(:scope)") }
+                next.scope_body = false
+            } else { next.parent = nested(s, a, z, ctx.parent) }
+            if next.parent == "" { continue }
+        }
+        if body { rules(mut sheet, s, z + 1, end, move next, depth + 1) }
+    }
+    flush(mut sheet, s, move ctx, mut b)
+}
+
+/// A layer name consists of adjacent identifiers and dots; whitespace is
+/// permitted around commas but not next to a dot. An empty block is anonymous.
+priv fn layer_names(s:Src, start:u32, end:u32, block:bool) -> Option<Vec<str>> {
+    let names:Vec<str> = []
+    let i = start
+    skip_ws(s,mut i,end)
+    if i == end && block { return .Some([""]) }
+    loop {
+        let name = ""
+        loop {
+            if i >= end || !(s.toks[i].kind is .Ident) || is_wide(tok_kw(s,i)) { return .None }
+            push_ident(mut name,tok_text(s,i))
+            i += 1
+            if i >= end || !is_delim(s,i,'.') { break }
+            name.push(".")
+            i += 1
+        }
+        names.push(move name)
+        skip_ws(s,mut i,end)
+        if i >= end { break }
+        if block || !(s.toks[i].kind is .Comma) { return .None }
+        i += 1
+        skip_ws(s,mut i,end)
+    }
+    .Some(move names)
+}

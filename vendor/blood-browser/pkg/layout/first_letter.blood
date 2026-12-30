@@ -1,0 +1,107 @@
+/// First-letter boxes are real inline boxes (or floats), so shaping, paint,
+/// selection geometry and the line breaker all see the same boundaries.
+namespace layout
+
+/// Opening, closing, quoting and other punctuation (Ps, Pe, Pi, Pf, Po) goes with a first letter. Dashes,
+/// currency and mathematical signs don't.
+priv fn letter_punct(ch:u32) -> bool {
+    if ch < 128 {
+        return ch is '!' | '"' | '#' | '%' | '&' | 39 | '(' | ')' | '*' | ',' | '.' | '/' | ':' | ';' | '?' | '@' | '[' | 92 | ']' | '{' | '}'
+    }
+    let lo:u64 = 0
+    let hi:u64 = LETTER_PUNCT.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if LETTER_PUNCT[mid].1 < ch { lo = mid + 1 } else { hi = mid }
+    }
+    lo < LETTER_PUNCT.len() && LETTER_PUNCT[lo].0 <= ch
+}
+
+test "a first letter takes all punctuation along, not dashes or currency" {
+    for ch in [0x2E0Cu32,0x2991,0x201E,0x3001,0x10100,0xFF01] { assert letter_punct(ch) }
+    for ch in [0x2013u32,0x20AC,0xB1,0x41,0x301C] { assert !letter_punct(ch) }
+}
+
+priv fn letter_span(t:str,lang:str,ws:css.WhiteSpace) -> Option<(u64,u64)> {
+    let a:u64 = 0
+    while a < t.len() {
+        let v = t.byte(a)
+        if !(v is ' ' | '\t' | '\n' | '\r') { break }
+        if v == '\n' && !(ws is .Normal | .NoWrap) { return .None }
+        a += 1
+    }
+    if a == t.len() { return .None }
+    let rest:view str = t[a..]
+    let breaks = fonts.grapheme_breaks(rest)
+    let i:u64 = 0
+    let found = false
+    while i + 1 < breaks.len() {
+        let j = breaks[i]
+        let ch = std.text.decode_char(rest,j).c
+        if !letter_punct(ch) {
+            if found || ch is ' ' | '\n' | '\r' | '\t' { break }
+            found = true
+            if (ch == 'i' || ch == 'I') && (lang == "nl" || lang.starts_with("nl-")) && i + 2 < breaks.len() {
+                let next = rest.byte(breaks[i+1])
+                if (ch == 'i' && next == 'j') || (ch == 'I' && next == 'J') { i += 1 }
+            }
+        }
+        i += 1
+    }
+    if i == 0 { return .None }
+    .Some((a,a+breaks[i]))
+}
+
+/// Walk up through the leading inline sequence only. A preceding in-flow
+/// block, even one that ended up empty, prevents a later sibling qualifying.
+priv fn letter_owner(c:Ctx,s:css.Styles,parent:u32) -> Option<(base.NodeId,u32)> {
+    let at = parent
+    let child = NONE
+    while at != NONE && at != 0 {
+        let box = c.t.boxes[at]
+        let x = box.first
+        while x != NONE && x != child {
+            if c.t.boxes[x].pseudo is .FirstLetter { return .None }
+            if !c.has(x,W_SPACE | W_OOF | W_FLOAT | W_MARKER_OUT) { return .None }
+            x = c.t.boxes[x].next
+        }
+        if box.kind is .Block | .TableCell | .TableCaption {
+            if box.node.is_some() && box.pseudo is .None && s.pseudos.lookup((box.node.ix,css.Pseudo.FirstLetter)) is .Some(id) {
+                return .Some((box.node,id))
+            }
+            if box.inline_level || c.has(at,W_FLOAT | W_OOF) { return .None }
+        } else if !(box.kind is .Inline) { return .None }
+        child = at
+        at = box.parent
+    }
+    .None
+}
+
+priv fn piece_text(mut c:Ctx,mut b:Builder,s:css.Styles,p:u32,id:u32,node:base.NodeId,t:str) {
+    if t.is_empty() { return }
+    let src = b.texts.len().to_u32()
+    b.texts.push(base.own(t))
+    add_text(mut c,s,p,id,node,src,t)
+}
+
+priv fn formatted_text(mut c:Ctx,mut b:Builder,doc:dom.Document,s:css.Styles,p:u32,id:u32,node:base.NodeId,t:str) {
+    if b.letters && c.w[p].depth < MAX_DEPTH - 1 && !all_space(t) && letter_owner(c,s,p) is .Some(pair) {
+        let tx = s.texts[s.pool[id].text]
+        if letter_span(t,tx.lang,tx.white_space) is .Some(span) {
+            piece_text(mut c,mut b,s,p,id,node,t[0..span.0])
+            let ls = c.style_of(s,pair.1)
+            let first = make(mut c,doc,s,p,pair.0,.FirstLetter,pair.1,ls,0,0)
+            let whose = (c.by,c.by_pseudo)
+            c.by = pair.0.ix
+            c.by_pseudo = .FirstLetter
+            piece_text(mut c,mut b,s,first,pair.1,node,t[span.0..span.1])
+            c.fix_children(first)
+            c.by = whose.0
+            c.by_pseudo = whose.1
+            piece_text(mut c,mut b,s,p,id,node,t[span.1..])
+            return
+        }
+    }
+    if node.is_some() { add_text(mut c,s,p,id,node,NONE,t) }
+    else { piece_text(mut c,mut b,s,p,id,node,t) }
+}

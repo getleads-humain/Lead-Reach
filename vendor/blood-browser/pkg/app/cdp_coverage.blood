@@ -1,0 +1,383 @@
+/// What `page.coverage` needs: scripts and their sources (`Debugger`), which functions ran
+/// (`Profiler`), and which style rules match (`CSS`).
+///
+/// Precise coverage tracks function hits per interval. Best effort uses compilation as evidence
+/// of execution over the script's lifetime. Both give boolean counts only. A style rule counts as
+/// used when it matches something at the time of asking, or did when tracking was asked before.
+namespace app
+
+priv struct ScriptRec { id: u64, frame: u32, loader: str, unit: u32, url: str }
+
+priv struct Coverage {
+    scripts: Vec<ScriptRec> = []
+    next: u64 = 0
+    /// Sessions with `Debugger` and `CSS` on.
+    debug: Vec<u32> = []
+    /// One final synchronization clears the flags after the last disable or detach.
+    had_debug: bool = false
+    css: Vec<u32> = []
+    sheets: Vec<str> = []
+    used: Set<str>
+}
+
+/// Where byte `at` of UTF-8 text is in UTF-16, asked for in rising order.
+priv struct Utf16 { byte: u64 = 0, unit: u64 = 0 }
+
+priv fn Utf16.at(mut u: Utf16, text: [u8], at: u64) -> u64 {
+    if at < u.byte { u.byte = 0; u.unit = 0 }
+    let end = std.num.min(at, text.len())
+    while u.byte < end {
+        let b = text[u.byte]
+        if b < 0x80 || b >= 0xC0 { u.unit += if b >= 0xF0 { 2 } else { 1 } }
+        u.byte += 1
+    }
+    u.unit
+}
+
+priv fn doc_realm(mut p: web.Page, doc: u32) -> Option<u32> {
+    p.host.enter(doc)
+    let ix = p.host.view.scripts.realm
+    p.host.enter(0)
+    if ix < p.runtimes.len_linear() { .Some(ix) } else { .None }
+}
+
+/// Page and iframe targets have distinct subscriptions. Use the same
+/// mapping for retaining named evals, notifications and source lookup.
+priv fn debug_sessions(c: Cdp, frame: u32) -> Vec<u32> {
+    let home = c.home_of(frame)
+    let to: Vec<u32> = []
+    for s in c.sess {
+        if c.cover.debug.contains(s.ix) && (s.worker == home || s.whole && c.frames[home].remote) { to.push(s.ix) }
+    }
+    to
+}
+
+priv fn refresh_debug(c: Cdp, mut p: web.Page) {
+    for i in 0..c.frames.len() {
+        if !c.frames[i].live { continue }
+        let watching = !debug_sessions(c, i.to_u32()).is_empty()
+        p.host.view_at(c.frames[i].doc) { mut v => v.debug_evals = watching }
+    }
+}
+
+/// Tell debuggers of scripts that are new since the last turn, and CSS clients of sheets.
+priv fn sync_coverage(mut c: Cdp, mut p: web.Page, best_effort: bool = false) {
+    if !c.cover.debug.is_empty() || c.cover.had_debug {
+        refresh_debug(c, mut p)
+        c.cover.had_debug = !c.cover.debug.is_empty()
+    }
+    if !c.cover.debug.is_empty() || best_effort || c.sess.any({ s => s.precise_since != 0 }) {
+        for i in 0..c.frames.len() {
+            if !c.frames[i].live { continue }
+            let ix = doc_realm(mut p, c.frames[i].doc) ?? continue
+            let f = i.to_u32()
+            let loader = c.frames[i].loader.clone()
+            let seen: u32 = 0
+            for s in c.cover.scripts { if s.frame == f && s.loader == loader { seen = std.num.max(seen, s.unit + 1) } }
+            for u in seen..p.runtimes[ix].units.len().to_u32() {
+                c.cover.next += 1
+                let url = p.runtimes[ix].units[u].name.clone()
+                if url is "<eval>" | "eval" { url = "" }
+                c.cover.scripts.push(ScriptRec { id: c.cover.next, frame: f, loader: loader.clone(), unit: u, url })
+                let text = script_parsed(c, p.runtimes[ix], c.cover.scripts[c.cover.scripts.len() - 1])
+                let to = debug_sessions(c, f)
+                for s in to { c.emit_to(s, "Debugger.scriptParsed", text) }
+            }
+        }
+        // Scripts of documents that are gone.
+        let live: Vec<str> = []
+        for x in c.frames { if x.live { live.push(x.loader.clone()) } }
+        c.cover.scripts.retain { s => live.contains(s.loader) }
+    }
+    if !c.cover.css.is_empty() {
+        for i in 0..c.frames.len() {
+            if !c.frames[i].live { continue }
+            p.host.enter(c.frames[i].doc)
+            for k in 0..p.host.view.sheets.len() {
+                if !(p.host.view.sheets[k].state is .Done) || p.host.view.sheets[k].dead { continue }
+                let id = "${c.frames[i].loader}.$k"
+                if c.cover.sheets.contains(id) { continue }
+                c.cover.sheets.push(id.clone())
+                let text = "{\"header\":${sheet_header(c, p.host.view.sheets[k], id, i.to_u32(), p.host.doc.at(p.host.view.sheets[k].owner).flags & dom.F_SCRIPT_MADE == 0)}}"
+                let to = c.cover.css.clone()
+                for s in to { c.emit_to(s, "CSS.styleSheetAdded", text) }
+            }
+        }
+        p.host.enter(0)
+    }
+}
+
+priv fn script_parsed(c: Cdp, rt: js.Runtime, s: ScriptRec) -> str {
+    if s.unit >= rt.units.len() { return "{\"scriptId\":\"${s.id}\",\"url\":${q(s.url)}}" }
+    let src: [u8] = rt.units[s.unit].tree.text()
+    let lines: u64 = 0
+    let last: u64 = 0
+    for i in 0..src.len() { if src[i] == '\n' { lines += 1; last = i + 1 } }
+    "{\"scriptId\":\"${s.id}\",\"url\":${q(s.url)},\"startLine\":0,\"startColumn\":0,\"endLine\":$lines,\"endColumn\":${src.len() - last},\"executionContextId\":${main_world(c, s.frame)},\"hash\":\"\",\"isLiveEdit\":false,\"sourceMapURL\":\"\",\"hasSourceURL\":${!js.source_url(src).is_empty()},\"isModule\":${rt.units[s.unit].tree.is_module},\"length\":${src.len()},\"scriptLanguage\":\"JavaScript\"}"
+}
+
+/// A stored source belongs to its original loader and CDP target.
+priv fn script_visible(c: Cdp, s: ScriptRec) -> bool {
+    s.frame < c.frames.len() && c.frames[s.frame].live && c.frames[s.frame].loader == s.loader && c.reaches(c.home_of(s.frame))
+}
+
+priv fn debugger_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    match method {
+        "Debugger.enable" => {
+            if !c.cover.debug.contains(session) {
+                c.cover.debug.push(session)
+                let known = c.cover.scripts.clone()
+                for s in known {
+                    if !script_visible(c, s) { continue }
+                    let ix = doc_realm(mut p, c.frames[s.frame].doc) ?? continue
+                    let text = script_parsed(c, p.runtimes[ix], s)
+                    c.emit_to(session, "Debugger.scriptParsed", text)
+                }
+                sync_coverage(mut c, mut p)
+            }
+            .Some("{\"debuggerId\":\"1.1\"}")
+        }
+        "Debugger.disable" => { c.cover.debug.retain { s => s != session }; .Some("{}") }
+        "Debugger.getScriptSource" => {
+            let id = std.num.parse_u64(j_str(v, "scriptId")) ?? 0
+            for s in c.cover.scripts {
+                if s.id != id || !script_visible(c, s) { continue }
+                let ix = doc_realm(mut p, c.frames[s.frame].doc) ?? break
+                if s.unit >= p.runtimes[ix].units.len() { break }
+                let text = std.text.from_utf8_lossy(p.runtimes[ix].units[s.unit].tree.text())
+                return .Some("{\"scriptSource\":${q(text)}}")
+            }
+            fail cdp_fail("No script for id: ${j_str(v, "scriptId")}")
+        }
+        // Nothing here ever pauses, so what tunes pausing is done already.
+        "Debugger.setSkipAllPauses" | "Debugger.setPauseOnExceptions" | "Debugger.setAsyncCallStackDepth" | "Debugger.setBlackboxPatterns" | "Debugger.setBlackboxedRanges" => .Some("{}")
+        _ => fail cdp_fail("$method isn't supported by blood-browser: scripts can't be paused")
+    }
+}
+
+priv fn profiler_command(mut c: Cdp, mut p: web.Page, session: u32, method: str) -> Option<str> fails { CdpError } {
+    let k = c.sess.find_index({ s => s.ix == session }) ?? fail cdp_fail("No such session.")
+    match method {
+        "Profiler.enable" => {}
+        "Profiler.disable" | "Profiler.stopPreciseCoverage" => c.sess[k].precise_since = 0
+        "Profiler.startPreciseCoverage" => {
+            p.host.tools.recording_coverage = true
+            p.host.tools.coverage_epoch += 1
+            c.sess[k].precise_since = p.host.tools.coverage_epoch
+            sync_coverage(mut c, mut p)
+            return .Some("{\"timestamp\":${num(mono())}}")
+        }
+        "Profiler.takePreciseCoverage" | "Profiler.getBestEffortCoverage" => {
+            let best = method == "Profiler.getBestEffortCoverage"
+            let since: u64 = if best { 0 } else { c.sess[k].precise_since }
+            if !best && since == 0 { fail cdp_fail("Precise coverage has not been started.") }
+            sync_coverage(mut c, mut p, best)
+            let out: Vec<str> = []
+            for s in c.cover.scripts {
+                if !script_visible(c, s) { continue }
+                let ix = doc_realm(mut p, c.frames[s.frame].doc) ?? continue
+                out.push(unit_coverage(p.runtimes[ix], s, since))
+            }
+            // Advancing this session leaves overlapping recordings intact.
+            if !best {
+                p.host.tools.coverage_epoch += 1
+                c.sess[k].precise_since = p.host.tools.coverage_epoch
+            }
+            return .Some("{\"result\":[${std.text.join(out, ",")}],\"timestamp\":${num(mono())}}")
+        }
+        _ => fail cdp_fail("$method isn't supported by blood-browser")
+    }
+    .Some("{}")
+}
+
+priv fn unit_coverage(rt: js.Runtime, s: ScriptRec, since: u64) -> str {
+    // The page can have gone on to another document since, with fewer scripts.
+    if s.unit >= rt.units.len() || rt.units[s.unit].first.to_u64() + rt.units[s.unit].tree.funcs.len() > rt.funcs.len() {
+        return "{\"scriptId\":\"${s.id}\",\"url\":${q(s.url)},\"functions\":[]}"
+    }
+    let first = rt.units[s.unit].first
+    let out: Vec<str> = []
+    let src: [u8] = rt.units[s.unit].tree.text()
+    let pos = Utf16 {}
+    for i in 0..rt.units[s.unit].tree.funcs.len() {
+        let f = rt.units[s.unit].tree.funcs[i]
+        let n = first + i.to_u32()
+        let ran = if since == 0 { rt.funcs[n].start != std.u32.MAX }
+            else { n < rt.coverage_hits.len() && rt.coverage_hits[n] >= since }
+        let from = if i == 0 { 0 } else { pos.at(src, f.from.to_u64()) }
+        let to = if i == 0 { pos.at(src, src.len()) } else { pos.at(src, f.to.to_u64()) }
+        let name = if i > 0 && f.name != std.u32.MAX { std.text.from_utf8_lossy(rt.units[s.unit].tree.str(f.name)) } else { "" }
+        out.push("{\"functionName\":${q(name)},\"ranges\":[{\"startOffset\":$from,\"endOffset\":$to,\"count\":${if ran { "1" } else { "0" }}}],\"isBlockCoverage\":false}")
+    }
+    "{\"scriptId\":\"${s.id}\",\"url\":${q(s.url)},\"functions\":[${std.text.join(out, ",")}]}"
+}
+
+// -- Styles ----------------------------------------------------------------------------------------
+
+/// The name a sheet gives itself with a `sourceURL` comment at its end.
+priv fn css_source_name(text: str) -> str {
+    let at = text.rfind("# sourceURL=") ?? return ""
+    if at < 2 || text.byte(at - 1) != '*' || text.byte(at - 2) != '/' { return "" }
+    let end = text[at..].find("*/") ?? return ""
+    let name = text[at + 12..at + end].trim()
+    if name.contains(" ") || name.contains("\n") { "" } else { base.own(name) }
+}
+
+priv fn sheet_header(c: Cdp, s: web.SheetSlot, id: str, frame: u32, parsed: bool) -> str {
+    let given = css_source_name(s.sheet.source)
+    // Sheets that scripts put in have no address.
+    let url = if given != "" { given.clone() } else if s.url != "" { s.url.clone() } else if parsed { c.frames[frame].url.clone() } else { "" }
+    "{\"styleSheetId\":\"$id\",\"frameId\":\"${c.frames[frame].id}\",\"sourceURL\":${q(url)},\"origin\":\"regular\",\"title\":\"\",\"disabled\":${s.disabled}${if given != "" { ",\"hasSourceURL\":true" } else { "" }},\"isInline\":${s.url == ""},\"isMutable\":false,\"isConstructed\":false,\"startLine\":0,\"startColumn\":0,\"length\":${s.sheet.source.len()},\"endLine\":0,\"endColumn\":0}"
+}
+
+/// A sheet by the id clients know: the frame's place and the sheet's.
+priv fn find_sheet(c: Cdp, id: str) -> Option<(u32, u64)> {
+    let dot = id.find(".") ?? return .None
+    let k = std.num.parse_u64(id[dot + 1..]) ?? return .None
+    for i in 0..c.frames.len() { if c.frames[i].live && c.frames[i].loader == id[..dot] { return .Some((i.to_u32(), k)) } }
+    .None
+}
+
+/// Style rules of a sheet's text: where each starts and ends, and where its selector does. Rules
+/// inside `@media` and the like are found too, with the conditions they're in; those in `@keyframes`
+/// and `@font-face` aren't rules.
+priv struct RuleAt { from: u64, to: u64, head: u64, within: Vec<(u64, u64)> = [] }
+
+priv fn rule_ranges(src: [u8]) -> Vec<RuleAt> {
+    let out: Vec<RuleAt> = []
+    let open: Vec<(u64, u64, bool)> = []
+    let start: Option<u64> = .None
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        if b == '/' && i + 1 < src.len() && src[i + 1] == '*' {
+            i += 2
+            while i + 1 < src.len() && !(src[i] == '*' && src[i + 1] == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        if b == '"' || b == '\'' {
+            if start.is_none() { start = .Some(i) }
+            i += 1
+            while i < src.len() && src[i] != b { if src[i] == '\\' { i += 1 }; i += 1 }
+            i += 1
+            continue
+        }
+        match b {
+            '{' => {
+                let at = start ?? i
+                open.push((at, i, src[at] == '@'))
+                start = .None
+            }
+            '}' => {
+                if (try open.pop()).ok() is .Some(o) {
+                    let quiet = false
+                    for x in open { if !x.2 || starts_word(src, x.0, "@keyframes") || starts_word(src, x.0, "@-webkit-keyframes") { quiet = true } }
+                    if !o.2 && !quiet {
+                        let within: Vec<(u64, u64)> = []
+                        for x in open { within.push((x.0, x.1)) }
+                        out.push(RuleAt { from: o.0, to: i + 1, head: o.1, within: move within })
+                    }
+                }
+                start = .None
+            }
+            ';' => start = .None
+            _ => if b > ' ' && start.is_none() { start = .Some(i) }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn starts_word(src: [u8], at: u64, word: str) -> bool {
+    if at + word.len() > src.len() { return false }
+    for i in 0..word.len() { if src[at + i] != word.byte(i) { return false } }
+    true
+}
+
+/// Mark every rule that matches something now.
+priv fn mark_rules(mut c: Cdp, mut p: web.Page) {
+    let ids = c.cover.sheets.clone()
+    for id in ids {
+        let (f, k) = find_sheet(c, id) ?? continue
+        p.host.enter(c.frames[f].doc)
+        if k >= p.host.view.sheets.len() { continue }
+        let text = p.host.view.sheets[k].sheet.source.clone()
+        for r in rule_ranges(text) {
+            let key = "$id ${r.from}"
+            if c.cover.used.contains(key) { continue }
+            let off = false
+            for w in r.within { if starts_word(text, w.0, "@media") && !web.media_ok(p.host, text[w.0 + 6..w.1].trim()) { off = true } }
+            if off { continue }
+            let list = css.parse_selector(text[r.from..r.head]) catch { css.BadSelector { .. } => continue }
+            if !css.query(p.host.doc, p.host.doc.root, list, true).is_empty() { let _ = c.cover.used.insert(key) }
+        }
+    }
+    p.host.enter(0)
+}
+
+priv fn css_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    match method {
+        "CSS.enable" => {
+            if !c.cover.css.contains(session) {
+                c.cover.css.push(session)
+                c.cover.sheets.clear()
+                sync_coverage(mut c, mut p)
+            }
+        }
+        "CSS.disable" => c.cover.css.retain { s => s != session }
+        "CSS.getStyleSheetText" => {
+            let id = j_str(v, "styleSheetId")
+            let (f, k) = find_sheet(c, id) ?? fail cdp_fail("No style sheet with given id found")
+            p.host.enter(c.frames[f].doc)
+            if k >= p.host.view.sheets.len() { fail cdp_fail("No style sheet with given id found") }
+            return .Some("{\"text\":${q(p.host.view.sheets[k].sheet.source)}}")
+        }
+        "CSS.startRuleUsageTracking" => c.cover.used = Set.new()
+        "CSS.stopRuleUsageTracking" | "CSS.takeCoverageDelta" => {
+            sync_coverage(mut c, mut p)
+            mark_rules(mut c, mut p)
+            let out: Vec<str> = []
+            let ids = c.cover.sheets.clone()
+            for id in ids {
+                let (f, k) = find_sheet(c, id) ?? continue
+                p.host.enter(c.frames[f].doc)
+                if k >= p.host.view.sheets.len() { continue }
+                let text = p.host.view.sheets[k].sheet.source.clone()
+                let pos = Utf16 {}
+                let told: Vec<u64> = []
+                for r in rule_ranges(text) {
+                    let used = c.cover.used.contains("$id ${r.from}")
+                    // A condition counts by what stands behind its name, once a rule in it is used.
+                    if used {
+                        for w in r.within {
+                            if told.contains(w.0) { continue }
+                            told.push(w.0)
+                            let from = w.0
+                            while from < w.1 && text.byte(from) > ' ' { from += 1 }
+                            while from < w.1 && text.byte(from) <= ' ' { from += 1 }
+                            if from < w.1 { out.push("{\"styleSheetId\":\"$id\",\"startOffset\":${pos.at(text, from)},\"endOffset\":${pos.at(text, w.1)},\"used\":true}") }
+                        }
+                    }
+                    out.push("{\"styleSheetId\":\"$id\",\"startOffset\":${pos.at(text, r.from)},\"endOffset\":${pos.at(text, r.to)},\"used\":$used}")
+                }
+            }
+            p.host.enter(0)
+            let list = std.text.join(out, ",")
+            return .Some(if method == "CSS.stopRuleUsageTracking" { "{\"ruleUsage\":[$list]}" } else { "{\"coverage\":[$list],\"timestamp\":${num(mono())}}" })
+        }
+        "CSS.getComputedStyleForNode" => {
+            let a = node_param(c, mut p, v)?
+            p.host.enter(a.doc)
+            p.host.ensure_style()
+            let out: Vec<str> = []
+            for name in ["color", "background-color", "display", "position", "visibility", "opacity", "font-size", "font-family", "font-weight", "line-height", "width", "height", "margin-top", "margin-right", "margin-bottom", "margin-left", "padding-top", "padding-right", "padding-bottom", "padding-left", "z-index", "overflow-x", "overflow-y", "text-align"] {
+                out.push("{\"name\":\"$name\",\"value\":${q(css.computed_text(p.host.view.styles, a.node, .None, name))}}")
+            }
+            p.host.enter(0)
+            return .Some("{\"computedStyle\":[${std.text.join(out, ",")}]}")
+        }
+        _ => fail unknown(method)
+    }
+    .Some("{}")
+}

@@ -1,0 +1,52 @@
+namespace layout
+
+test "a wrapping column container is as wide as its columns together" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let outer = d.create_element("section")
+    let box = d.create_element("div")
+    d.append(d.root,h)
+    d.append(h,outer)
+    d.append(outer,box)
+    for w in [50u32,30,40,20,50] {
+        let p = d.create_element("p")
+        d.set_attr(p,base.atom.STYLE,"width:${w}px;height:10px;margin:0")
+        d.append(box,p)
+    }
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media {})
+    // Chrome's widths: columns of 50, 40 and 50.
+    let cases:Vec<(str,str,f32)> = [
+        ("","float:left;height:25px",140.0), ("","float:left;max-height:25px",140.0), ("","float:left;height:25px;column-gap:7px",154.0), ("","width:max-content;height:25px;gap:5px",150.0)
+        ("","width:fit-content;height:25px;padding:3px;border:1px solid;box-sizing:border-box",198.0), ("height:50px","float:left;height:50%",140.0)
+        ("width:120px","float:left;height:25px",120.0), ("","float:left;height:25px;flex-wrap:wrap-reverse",140.0), ("display:flex","height:25px",140.0)
+        ("","width:min-content;height:25px",50.0), ("","float:left",50.0), ("","float:left;min-height:25px",50.0), ("","float:left;height:25px;flex-wrap:nowrap",50.0)
+    ]
+    for c in cases {
+        d.set_attr(outer,base.atom.STYLE,c.0)
+        d.set_attr(box,base.atom.STYLE,"display:flex;flex-flow:column wrap;${c.1}")
+        let s = e.style_all(mut d)
+        let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:400.0,h:300.0 } })
+        assert rect(t,box.ix).w == c.2
+    }
+}
+
+test "percentages and ratios of the items count in the width of a wrapping column container as they do in Chrome" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let box = d.create_element("div")
+    d.append(d.root,h)
+    d.append(h,box)
+    let items = [d.create_element("p"),d.create_element("p"),d.create_element("p")]
+    for x in items { d.append(box,x) }
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media {})
+    for c in [("max-height:25px","width:50px;height:100%",50.0f32),("height:25px","width:50px;height:100%",150.0),("max-height:25px;row-gap:20%","width:50px;height:10px",100.0),("height:25px;row-gap:30%","width:50px;height:10px",150.0)
+            ("height:25px","height:20px;flex:0 0 10px;min-height:0;aspect-ratio:5",200.0),("height:25px","height:10px;aspect-ratio:2",40.0)] {
+        d.set_attr(box,base.atom.STYLE,"float:left;display:flex;flex-flow:column wrap;${c.0}")
+        for x in items { d.set_attr(x,base.atom.STYLE,"margin:0;${c.1}") }
+        let s = e.style_all(mut d)
+        let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:400.0,h:300.0 } })
+        assert rect(t,box.ix).w == c.2
+    }
+}

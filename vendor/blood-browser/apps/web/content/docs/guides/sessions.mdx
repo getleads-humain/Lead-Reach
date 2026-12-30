@@ -1,0 +1,61 @@
+---
+title: Cookies and sessions
+description: Keep cookies between jobs without keeping a tab open.
+---
+
+New commands and unnamed HTTP jobs start fresh. Use
+[actions](/docs/guides/forms) for the same document or a
+[Playwright context](/docs/guides/contexts) for tabs and local storage.
+
+## Reuse a local cookie jar
+
+Run in a private directory. The URLs give two local documents the same
+origin.
+
+```sh
+blood-browser eval https://guide.test/a --html '<p>First</p>' \
+  --cookie-jar visit.json --script 'document.cookie="theme=dark; Path=/"' -o first.json
+blood-browser eval https://guide.test/b --html '<p>Next</p>' \
+  --cookie-jar visit.json --script 'document.cookie'
+```
+
+Expect `"theme=dark"`. The first job writes the jar. The second reads it.
+Use one URL per job and never share the file between concurrent jobs.
+The jar can contain credentials. Delete it after use.
+
+For read-only input, `--cookie-file` accepts a JSON name/value object,
+cookie records in a JSON array, a Netscape file or one pair per line.
+Use `--cookie` only for non-sensitive values.
+
+## Reuse an HTTP session
+
+Start the [local HTTP service](/docs/service). Run this Python 3 script
+with the standard library. The random session name stays out of the URL.
+
+```python
+import json
+import os
+import secrets
+from urllib.request import Request, urlopen
+
+port = os.environ.get("BB_PORT", "9222")
+endpoint = f"http://127.0.0.1:{port}/v1/evaluate"
+session = secrets.token_hex(24)
+
+def visit(script):
+    body = {"session": session, "url": "https://guide.test/",
+            "html": "<p>Guide</p>", "script": script}
+    request = Request(endpoint, json.dumps(body).encode(),
+                      {"Content-Type": "application/json"})
+    with urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+visit('document.cookie="theme=dark; Path=/"')
+print(visit("document.cookie"))
+```
+
+Expect `theme=dark`. The service keeps cookies and a bounded HTTP cache,
+not the DOM. Up to 64 sessions persist until restart or 15 idle minutes.
+
+Send one request at a time per session. A concurrent request gets 409.
+Anyone with service access and the session name can reuse it.

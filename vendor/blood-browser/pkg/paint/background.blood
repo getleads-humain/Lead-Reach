@@ -1,0 +1,723 @@
+/// Backgrounds and masks: colours, gradients and images in layers, and the page canvas.
+namespace paint
+
+/// The box a background is painted into: a border box, its edges, and its rounded shape.
+@derive(Copy)
+priv struct BgBox { r: base.Rect, border: base.Edges, padding: base.Edges, shape: RBox }
+
+priv fn bg_area(b:BgBox, which:css.BoxArea) -> RBox { b.area(which) }
+
+priv fn BgBox.area(b: BgBox, which: css.BoxArea) -> RBox {
+    match which {
+        .BorderBox | .Text => b.shape
+        .PaddingBox => shrink(b.shape, b.border)
+        .ContentBox => shrink(b.shape, edges_add(b.border, b.padding))
+    }
+}
+
+/// The used corner radii of a box: percentages are of the unsnapped border box.
+priv fn radii(st: css.Styles, s: css.ComputedStyle, whole: base.Rect, r: base.Rect) -> RBox {
+    let out = plain(r)
+    let any = false
+    for i in 0u64..4 {
+        let x = st.resolve(s.radius[i].x, whole.w)
+        let y = st.resolve(s.radius[i].y, whole.h)
+        if x > 0.0 && y > 0.0 {
+            out.rx[i] = min2(x, FAR)
+            out.ry[i] = min2(y, FAR)
+            any = true
+        }
+    }
+    if any { fit(out) } else { out }
+}
+
+priv fn snapped_border(v: View, b: u32) -> base.Edges {
+    let e = v.tree.boxes[b].border
+    base.Edges { t: snap_width(e.t, v.scale), r: snap_width(e.r, v.scale), b: snap_width(e.b, v.scale), l: snap_width(e.l, v.scale) }
+}
+
+/// Shadows, background and border of a box that has geometry of its own.
+/// A table's box without its captions.
+priv fn grid_area(v: View, b: u32, whole: base.Rect) -> base.Rect {
+    let r = whole
+    let at = v.tree.boxes[b].first
+    while at != NONE && at < v.tree.boxes.len() {
+        let x: view layout.LBox = v.tree.boxes[at]
+        if x.kind is .TableCaption {
+            let taken = x.h+x.margin.t+x.margin.b
+            r.h -= taken
+            if !text_style(v,at).caption_bottom { r.y += taken }
+        }
+        at = x.next
+    }
+    r.h = max2(r.h,0.0)
+    r
+}
+
+priv fn paint_decor(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
+    paint_frame(mut p, mut db, v, b)
+    if !p.text_mask && !(v.tree.boxes[b].kind is .Viewport | .Text | .Inline | .Marker) { paint_column_rules(mut p, v, b) }
+}
+
+priv fn paint_frame(mut p: Painter, mut db: fonts.FontDb, v: View, b: u32) {
+    if p.text_mask { return }
+    let k = v.tree.boxes[b].kind
+    if k is .Viewport | .Text | .Inline | .Marker { return }
+    // An anonymous box has the style of its parent's text, never a background.
+    if v.tree.boxes[b].node.is_none() && v.tree.boxes[b].pseudo is .None { return }
+    let s = style(v, b)
+    let painted = b != v.scene.canvas_bg && has_background(s)
+    let source = resolved(v.css,v.tree.boxes[b].style,css.prop.BORDER_IMAGE_SOURCE)
+    let bordered = (has_border(s) || source is .Some(.Url(_)) | .Some(.Fn { .. })) && !(k is .TableRow | .TableGroup | .TableColumn)
+    if !painted && !bordered && s.box_shadows.len() == 0 { return }
+    let whole = border_box(v, b)
+    if !sees(p, own_ink(s, whole)) { return }
+    let ts = text_style(v, b)
+    if !visible(ts) { return }
+    if k is .TableCell && ts.empty_cells_hide && ts.border_collapse is .Separate && v.tree.boxes[b].first == NONE { return }
+    // The caption is in the table's box, but outside its background and border.
+    if k is .Table { whole = grid_area(v,b,whole) }
+    let legend = legend_box(v,b)
+    if legend is .Some(label) {
+        let inset = max2(0.0,(label.h-v.tree.boxes[b].border.t)*0.5)
+        whole.y += inset
+        whole.h -= inset
+    }
+    let r = snap(whole, v.scale)
+    let box = BgBox { r, border: snapped_border(v, b), padding: v.tree.boxes[b].padding, shape: radii(v.css, s, whole, r) }
+    // A native menu paints the field surface, not the computed ButtonFace.
+    // Once styled by the page it uses ordinary CSS backgrounds and borders.
+    let n = v.tree.boxes[b].node
+    let ix = v.tree.boxes[b].style
+    if n.is_some() && v.doc.is_element(n,base.atom.SELECT) && v.tree.boxes[b].pseudo is .None
+        && !s.appearance_none && ix < v.css.resolved.len() && !v.css.resolved[ix].styled_frame
+        && !v.doc.has_attr(n,base.atom.MULTIPLE) && number_attr(v.doc,n,"size",1.0) <= 1.0 {
+        // Square, but for the four corner pixels.
+        if !s.box_shadows.is_empty() { paint_outer_shadows(mut p,s,box.shape,false) }
+        select_frame(mut p,r,s.border[0].color,ts.dark)
+        return
+    }
+    if native_frame(v,b) {
+        if !s.box_shadows.is_empty() { paint_outer_shadows(mut p,s,box.shape,false) }
+        if k is .Block && !frameless(v.doc,v.tree.boxes[b].node) {
+            let edge = if ts.dark { rgb(133,133,133) } else { rgb(118,118,118) }
+            if css.disabled(v.doc,v.tree.boxes[b].node) { edge = with_alpha(edge,0.3) }
+            widget(mut p,r,2.0,edge,theme_face(s.background,true))
+        }
+        return
+    }
+    if legend is .Some(label) && bordered {
+        paint_box(mut p, mut db, v, s, box, painted, false, b)
+        // The interruption belongs to the border only. A transparent
+        // legend still shows the fieldset background underneath it.
+        let cut = raster.Path.new()
+        cut.rect(grow(r,1.0))
+        cut.rect(rect(label.x,r.y-1.0,label.w,box.border.t+1.0))
+        save(mut p)
+        p.c.clip_path(cut,.EvenOdd)
+        paint_border(mut p,v.scale,border_sides(v,s,b),box.shape,box.border)
+        restore(mut p)
+        return
+    }
+    paint_box(mut p, mut db, v, s, box, painted, bordered && !(k is .TableCell | .Table && ts.border_collapse is .Collapse), b)
+}
+
+/// Shadows, background, inset shadows, border: in that order.
+priv fn paint_box(mut p: Painter, mut db: fonts.FontDb, v: View, s: css.ComputedStyle, box: BgBox, painted: bool, bordered: bool, b: u32, fragment:Option<(u32,f32,f32)> = .None) {
+    if p.c.economy && !v.css.texts[s.text].print_exact {
+        if bordered { paint_border(mut p, v.scale, border_sides(v, s, b), box.shape, box.border) }
+        return
+    }
+    if s.box_shadows.len() > 0 { paint_outer_shadows(mut p, s, box.shape, painted) }
+    if painted {
+        if s.bg_layers.len() > 0 && s.bg_layers[s.bg_layers.len() - 1].clip is .Text {
+            paint_text_background(mut p, mut db, v, s, box, b,fragment)
+        } else {
+            paint_background(mut p, mut db, v, s, if bordered && b != NONE { tucked(box,border_sides(v,s,b),v.scale) } else { box })
+        }
+    }
+    if s.box_shadows.len() > 0 { paint_inset_shadows(mut p, s, shrink(box.shape, box.border)) }
+    if bordered && !border_image(mut p,mut db,v,b,box) { paint_border(mut p, v.scale, border_sides(v, s, b), box.shape, box.border) }
+}
+
+/// An opaque border hides the background under it, so pull the background's
+/// round edge in a little. At the very edge both are half see-through, and
+/// the colour below would show as a ring around a picture's white frame.
+priv fn tucked(box: BgBox, sides: [css.BorderSide; 4], scale: f32) -> BgBox {
+    let e = box.border
+    if !is_round(box.shape) { return box }
+    for side in sides {
+        if side.color.a != 255 || !(side.style is .Solid | .Inset | .Outset | .Groove | .Ridge) { return box }
+    }
+    let by = min2(1.0 / scale,min2(min2(e.t,e.b),min2(e.l,e.r)) / 2.0)
+    if !(by > 0.0) { return box }
+    BgBox { r: box.r, padding: box.padding, border: base.Edges { t: e.t - by, r: e.r - by, b: e.b - by, l: e.l - by }
+        shape: shrink(box.shape,base.Edges { t: by, r: by, b: by, l: by }) }
+}
+
+/// Blend against this background's lower layers and color only, never
+/// the page behind the element. Keep ordinary backgrounds allocation-free.
+priv fn isolate_background(mut p: Painter, s: css.ComputedStyle, bounds: base.Rect) -> bool {
+    for l in s.bg_layers {
+        if l.blend != 0 && !(l.image is .None) {
+            save(mut p)
+            clip_rect(mut p, grow(bounds, 1.0))
+            p.c.push_layer(1.0, .SrcOver, [])
+            return true
+        }
+    }
+    false
+}
+
+priv fn paint_background(mut p: Painter, mut db: fonts.FontDb, v: View, s: css.ComputedStyle, box: BgBox) {
+    let isolated = isolate_background(mut p, s, box.r)
+    if s.background.a != 0 {
+        let clip: css.BoxArea = if s.bg_layers.len() > 0 { s.bg_layers[s.bg_layers.len() - 1].clip } else { .BorderBox }
+        fill_box(mut p, box.area(clip), s.background)
+    }
+    paint_layers(mut p, mut db, v, s.bg_layers, box)
+    if isolated { p.c.pop_layer(); restore(mut p) }
+}
+
+/// `background-clip: text`: the background shows only where the box's own text would.
+priv fn paint_text_background(mut p: Painter, mut db: fonts.FontDb, v: View, s: css.ComputedStyle, box: BgBox, b: u32, fragment:Option<(u32,f32,f32)>) {
+    save(mut p)
+    clip_rect(mut p, box.r)
+    p.c.push_layer(1.0, .SrcOver, [])
+    paint_background(mut p, mut db, v, s, box)
+    p.c.push_layer(1.0, .DstIn, [])
+    p.text_mask = true
+    if fragment is .Some(at) {
+        inline_text_mask(mut p,mut db,v,b,at.0,at.1,at.2)
+    } else if b != NONE { paint_inside(mut p, mut db, v, b) }
+    p.text_mask = false
+    p.c.pop_layer()
+    p.c.pop_layer()
+    restore(mut p)
+}
+
+priv fn fill_box(mut p: Painter, b: RBox, color: base.Color) {
+    if color.a == 0 || b.r.is_empty() { return }
+    if is_round(b) {
+        p.c.fill(path(b), .NonZero, .Solid(color), .SrcOver)
+    } else {
+        let r = b.r.intersect(grow(p.cull, 1.0))
+        if !r.is_empty() { p.c.fill_rect(r, color) }
+    }
+}
+
+/// The page's own background over the whole canvas. Its images are placed in the root element's box.
+priv fn paint_canvas(mut p: Painter, mut db: fonts.FontDb, v: View, page: base.Rect) {
+    let b = v.scene.canvas_bg
+    if b == NONE { return }
+    let s = style(v, b)
+    if p.c.economy && !v.css.texts[s.text].print_exact { return }
+    let all = grow(page, 1.0)
+    let isolated = isolate_background(mut p, s, all)
+    if s.background.a != 0 { p.c.fill_rect(all, s.background) }
+    if s.bg_layers.len() == 0 { return }
+    let root = b
+    for _ in 0..MAX_DEPTH {
+        let parent = v.tree.boxes[root].parent
+        if parent == NONE || parent == 0 { break }
+        root = parent
+    }
+    // Resolve percentage positions against the actual root dimensions,
+    // including the fractional height of a line containing replaced content.
+    let r = border_box(v, root)
+    let shape = plain(r)
+    let i = s.bg_layers.len()
+    while i > 0 {
+        i -= 1
+        paint_layer(mut p, mut db, v, s.bg_layers[i], BgBox { r, border: snapped_border(v, root), padding: v.tree.boxes[root].padding, shape }, plain(all))
+    }
+    if isolated { p.c.pop_layer(); restore(mut p) }
+}
+
+/// Layers from the bottom up: the first one listed is on top.
+priv fn paint_layers(mut p: Painter, mut db: fonts.FontDb, v: View, layers: Vec<css.BgLayer>, box: BgBox) {
+    let i = layers.len()
+    while i > 0 {
+        i -= 1
+        if layers[i].image is .None { continue }
+        paint_layer(mut p, mut db, v, layers[i], box, box.area(layers[i].clip), i + 1 == layers.len())
+    }
+}
+
+/// One tile of a layer, and how it repeats, on the page.
+@derive(Copy)
+priv struct Tiling { tile: base.Rect, step_x: f32, step_y: f32, repeat_x: bool, repeat_y: bool }
+
+/// `last`: the lowest one, which has nothing to be cut with.
+priv fn paint_layer(mut p: Painter, mut db: fonts.FontDb, v: View, l: css.BgLayer, box: BgBox, clip: RBox, last: bool = false) {
+    // Where it isn't, a mask layer that is cut with those below leaves nothing of them.
+    let cut: Option<raster.Blend> = if last { .None } else { match l.composite { .Add => .None, .Subtract => .Some(.SrcOut), .Intersect => .Some(.SrcIn), .Exclude => .Some(.Xor) } }
+    if cut is .Some(how) {
+        p.c.push_layer(1.0, how, [])
+        if sees(p, clip.r) { draw_layer(mut p, mut db, v, l, box, clip) }
+        p.c.pop_layer()
+        return
+    }
+    if !sees(p, clip.r) { return }
+    if l.blend != 0 { p.c.push_layer(1.0, blend_mode(l.blend), []) }
+    draw_layer(mut p, mut db, v, l, box, clip)
+    if l.blend != 0 { p.c.pop_layer() }
+}
+
+/// SVG 2 §8.12: the CSS layer uses definite axes and the viewBox
+/// ratio to size its tile. preserveAspectRatio controls the mapping
+/// *into* that viewport, not its size. Keep Picture.natural's separate
+/// replaced-element sizing behavior for HTML images.
+priv fn layer_natural(pic: Picture) -> layout.Replaced {
+    if pic is .Vector(d) { return svg_natural(d,svg_root(d)) }
+    pic.natural()
+}
+
+priv fn draw_layer(mut p: Painter, mut db: fonts.FontDb, v: View, l: css.BgLayer, box: BgBox, clip: RBox) {
+    let area = if l.fixed { rect(0.0, 0.0, v.tree.viewport.w, v.tree.viewport.h) } else { box.area(l.origin).r }
+    if area.is_empty() { return }
+    let pic = NONE
+    let natural = layout.Replaced { w: 0.0, h: 0.0, ratio: 0.0 }
+    if l.image is .Url(url) {
+        let .Some(i) = v.images.find(url) else { return }
+        if i >= v.images.items.len() { return }
+        pic = i
+        natural = layer_natural(v.images.items[i])
+        if v.images.items[i] is .Broken { return }
+    } else if l.image is .None { return }
+    let size = layer_size(v.css, l, area, natural)
+    if !(size.w > 0.0) || !(size.h > 0.0) { return }
+    let t = place_tiles(v.css, l, area, size, v.scale)
+    let show = clip.r.intersect(p.cull)
+    if show.is_empty() { return }
+    let covers = !t.repeat_x && !t.repeat_y
+    let bounds = if covers { show.intersect(t.tile) } else { show }
+    if bounds.is_empty() { return }
+    // A gradient that fills its box needs no clip: fill the box's own shape with it.
+    if pic == NONE && t.tile.x <= clip.r.x && t.tile.y <= clip.r.y && t.tile.right() >= clip.r.right() && t.tile.bottom() >= clip.r.bottom() {
+        if source_of(v.css, l.image, t.tile) is .Some(src) { p.c.fill(path(clip), .NonZero, src, .SrcOver) }
+        return
+    }
+    save(mut p)
+    clip_box(mut p, clip)
+    paint_tiles(mut p, mut db, v, l.image, pic, t)
+    restore(mut p)
+}
+
+/// `background-size` (css-backgrounds 3.9).
+priv fn layer_size(st: css.Styles, l: css.BgLayer, area: base.Rect, nat: layout.Replaced) -> base.Size {
+    // Without a natural size (a gradient, some SVG) `auto` fits the area, keeping a ratio if any.
+    let ratio = nat.ratio
+    let fit = if ratio > 0.0 { contain(area, ratio) } else { base.Size { w: area.w, h: area.h } }
+    let own = if nat.w > 0.0 && nat.h > 0.0 { base.Size { w: nat.w, h: nat.h } }
+        else if nat.w > 0.0 { base.Size { w: nat.w, h: if ratio > 0.0 { nat.w / ratio } else { area.h } } }
+        else if nat.h > 0.0 { base.Size { w: if ratio > 0.0 { nat.h * ratio } else { area.w }, h: nat.h } }
+        else { fit }
+    match l.size {
+        .Auto => own
+        .Contain => fit
+        .Cover => if ratio > 0.0 { cover(area, ratio) } else { base.Size { w: area.w, h: area.h } }
+        .Dims { w, h } => {
+            let dw = dim_px(st, w, area.w)
+            let dh = dim_px(st, h, area.h)
+            if dw is .Some(x) {
+                if dh is .Some(y) { return base.Size { w: x, h: y } }
+                return base.Size { w: x, h: if ratio > 0.0 { x / ratio } else if nat.h > 0.0 { nat.h } else { area.h } }
+            }
+            if dh is .Some(y) { return base.Size { w: if ratio > 0.0 { y * ratio } else if nat.w > 0.0 { nat.w } else { area.w }, h: y } }
+            own
+        }
+    }
+}
+
+priv fn dim_px(st: css.Styles, d: css.Dim, whole: f32) -> Option<f32> {
+    if d is .Len(l) { .Some(max2(st.resolve(l, whole), 0.0)) } else { .None }
+}
+
+priv fn contain(a: base.Rect, ratio: f32) -> base.Size {
+    if a.w / ratio <= a.h { base.Size { w: a.w, h: a.w / ratio } } else { base.Size { w: a.h * ratio, h: a.h } }
+}
+
+priv fn cover(a: base.Rect, ratio: f32) -> base.Size {
+    if a.w / ratio >= a.h { base.Size { w: a.w, h: a.w / ratio } } else { base.Size { w: a.h * ratio, h: a.h } }
+}
+
+priv fn place_tiles(st: css.Styles, l: css.BgLayer, area: base.Rect, size: base.Size, scale: f32) -> Tiling {
+    let w = size.w
+    let h = size.h
+    // Fitted images repeat at the snapped device size. Do not lose a
+    // subpixel tile, or change the count calculation for round or space.
+    if l.size is .Contain | .Cover && l.image is .Url(_) {
+        if l.repeat_x is .Repeat && w*scale >= 1.0 { w = (w*scale).round()/scale }
+        if l.repeat_y is .Repeat && h*scale >= 1.0 { h = (h*scale).round()/scale }
+    }
+    // `round` stretches the tile so a whole number of them fits.
+    if l.repeat_x is .Round && w > 0.0 { w = area.w / max2(std.f32.floor(area.w / w + 0.5), 1.0) }
+    if l.repeat_y is .Round && h > 0.0 { h = area.h / max2(std.f32.floor(area.h / h + 0.5), 1.0) }
+    if l.repeat_x is .Round && l.size is .Auto && !(l.repeat_y is .Round) && size.w > 0.0 { h = size.h * w / size.w }
+    if l.repeat_y is .Round && l.size is .Auto && !(l.repeat_x is .Round) && size.h > 0.0 { w = size.w * h / size.h }
+    // Resolve the phase against the specified size, before fitting a
+    // whole number of round tiles. Only the repeat period is stretched.
+    let x = area.x + st.resolve(l.x, area.w - (if l.repeat_x is .Round { size.w } else { w }))
+    let y = area.y + st.resolve(l.y, area.h - (if l.repeat_y is .Round { size.h } else { h }))
+    let t = Tiling { tile: rect(x, y, w, h), step_x: w, step_y: h, repeat_x: !(l.repeat_x is .NoRepeat), repeat_y: !(l.repeat_y is .NoRepeat) }
+    if l.repeat_x is .Space {
+        let n = std.f32.floor(area.w / w)
+        if n >= 2.0 { t.step_x = w + (area.w - n * w) / (n - 1.0); t.tile.x = area.x } else { t.repeat_x = false }
+    }
+    if l.repeat_y is .Space {
+        let n = std.f32.floor(area.h / h)
+        if n >= 2.0 { t.step_y = h + (area.h - n * h) / (n - 1.0); t.tile.y = area.y } else { t.repeat_y = false }
+    }
+    // One image on whole pixels isn't blurred by resampling.
+    if !t.repeat_x && !t.repeat_y {
+        t.tile = snap(t.tile, scale)
+        t.tile.w = (w*scale+0.5).floor()/scale
+        t.tile.h = (h*scale+0.5).floor()/scale
+    }
+    t
+}
+
+/// Draw enough copies of the tile to cover what shows.
+priv fn paint_tiles(mut p: Painter, mut db: fonts.FontDb, v: View, img: css.Image, pic: u32, t: Tiling) {
+    let show = p.cull
+    if !(t.step_x > 0.0 && t.step_y > 0.0) { return }
+    if !p.c.record && pic != NONE && (t.repeat_x || t.repeat_y) {
+        // A spaced image is a repeating transparent cell. Rasterize the
+        // image and its gutter together, then filter the repeated cell.
+        // Interpolating source pixels directly across the gap makes the
+        // edge softness depend on the resolution of the original file.
+        if (t.step_x > t.tile.w || t.step_y > t.tile.h) && !(v.images.items[pic] is .Vector(_))
+            && tile_block(mut p,mut db,v,img,pic,t,t.tile,1.0,1.0) { return }
+        let area = show
+        if !t.repeat_x { area = area.intersect(rect(t.tile.x,show.y,t.tile.w,show.h)) }
+        if !t.repeat_y { area = area.intersect(rect(show.x,t.tile.y,show.w,t.tile.h)) }
+        if area.is_empty() { return }
+        let gap = base.Size { w: max2(0.0,t.step_x-t.tile.w), h: max2(0.0,t.step_y-t.tile.h) }
+        match v.images.items[pic] {
+            .Pixels(bm) => { p.c.canvas.tile(bm,area,t.tile,gap,.Smooth,1.0,.SrcOver); return }
+            .Encoded(e) => {
+                decode_once(mut p,pic,e,t.tile,rect(0.0,0.0,1.0,1.0))
+                if p.cache.decoded.get_view(pic) is .Some(bm) { p.c.canvas.tile(bm,area,t.tile,gap,.Smooth,1.0,.SrcOver) }
+                return
+            }
+            _ => {}
+        }
+    }
+    let first_x: f32 = 0.0
+    let first_y: f32 = 0.0
+    let nx: f32 = 1.0
+    let ny: f32 = 1.0
+    if t.repeat_x {
+        first_x = std.f32.floor((show.x - t.tile.x) / t.step_x)
+        nx = std.f32.ceil((show.right() - t.tile.x) / t.step_x) - first_x
+    }
+    if t.repeat_y {
+        first_y = std.f32.floor((show.y - t.tile.y) / t.step_y)
+        ny = std.f32.ceil((show.bottom() - t.tile.y) / t.step_y) - first_y
+    }
+    if !(nx >= 1.0) || !(ny >= 1.0) || !std.f32.is_finite(nx*ny) { return }
+    let at = t.tile.offset(first_x * t.step_x, first_y * t.step_y)
+    if nx * ny > 12.0 {
+        // Many tiles: paint one block of them at device resolution, then repeat the block.
+        if tile_block(mut p, mut db, v, img, pic, t, at, nx, ny) { return }
+    }
+    if nx * ny > 40_000.0 { return }
+    for j in 0u32..ny.to_u32() {
+        for i in 0u32..nx.to_u32() {
+            paint_tile(mut p, mut db, v, img, pic, at.offset(i.to_f32() * t.step_x, j.to_f32() * t.step_y))
+        }
+    }
+}
+
+priv fn paint_tile(mut p: Painter, mut db: fonts.FontDb, v: View, img: css.Image, pic: u32, r: base.Rect) {
+    if !sees(p, r) { return }
+    if pic != NONE { paint_picture(mut p, mut db, v.images, pic, r, rect(0.0, 0.0, 1.0, 1.0), .Smooth, 1.0); return }
+    if source_of(v.css, img, r) is .Some(src) {
+        let q = raster.Path.new()
+        q.rect(r)
+        p.c.fill(q, .NonZero, src, .SrcOver)
+    }
+}
+
+/// Paint small tiles into a bitmap of whole device pixels and repeat that. Gives up (false) when
+/// the canvas is turned or the tile has a fractional size that would drift.
+priv fn tile_block(mut p: Painter, mut db: fonts.FontDb, v: View, img: css.Image, pic: u32, t: Tiling, at: base.Rect, nx: f32, ny: f32) -> bool {
+    if p.m.b != 0.0 || p.m.c != 0.0 || p.m.a <= 0.0 || p.m.d <= 0.0 { return false }
+    let dw = t.step_x * p.m.a
+    let dh = t.step_y * p.m.d
+    // Repeat until the block is worth the trouble and its size is near a whole number of pixels.
+    let kx = whole_repeats(dw, nx)
+    let ky = whole_repeats(dh, ny)
+    let spaced = t.step_x > t.tile.w || t.step_y > t.tile.h
+    let bw = if spaced { (dw*kx).ceil() } else { (dw*kx).round() }
+    let bh = if spaced { (dh*ky).ceil() } else { (dh*ky).round() }
+    if kx*ky > 65536.0 || !(bw >= 1.0 && bh >= 1.0) || bw * bh > 4_000_000.0 { return false }
+    let sub = Painter {
+        c: Device { canvas: raster.Canvas.new(bw.to_u32(), bh.to_u32()) }, cache: std.mem.replace(mut p.cache, Cache.new()), m: base.IDENTITY
+        cull: rect(0.0, 0.0, bw, bh), states: [], depth: p.depth, text_mask: false,
+        in_foreign: p.in_foreign, foreign_budget: p.foreign_budget
+    }
+    concat(mut sub, scaling(bw / (t.step_x * kx), bh / (t.step_y * ky)))
+    for j in 0u32..ky.to_u32() {
+        for i in 0u32..kx.to_u32() {
+            paint_tile(mut sub, mut db, v, img, pic, rect(i.to_f32() * t.step_x, j.to_f32() * t.step_y, t.tile.w, t.tile.h))
+        }
+    }
+    p.foreign_budget = sub.foreign_budget
+    p.cache = move sub.cache
+    let bm = sub.c.canvas.finish()
+    let area = p.cull
+    if !t.repeat_x { area = area.intersect(rect(at.x,area.y,at.w,area.h)) }
+    if !t.repeat_y { area = area.intersect(rect(area.x,at.y,area.w,at.h)) }
+    if p.c.record {
+        let q = raster.Path.new()
+        q.rect(area)
+        let m = translate(at.x,at.y).mul(scaling(kx*t.step_x/bw,ky*t.step_y/bh))
+        p.c.ops.push(.Pattern(move q,.NonZero,move bm,m,1.0))
+        return true
+    }
+    let origin = p.m.apply(at.x,at.y)
+    let aligned = origin.x == origin.x.round() && origin.y == origin.y.round() && dw*kx == bw && dh*ky == bh
+    let sampling = if aligned { raster.Sampling.Nearest } else { raster.Sampling.Linear }
+    p.c.canvas.tile(bm,area,rect(at.x,at.y,kx*t.step_x,ky*t.step_y),base.Size { w: 0.0,h: 0.0 },sampling,1.0,.SrcOver)
+    true
+}
+
+/// How many copies of a `d`-pixel tile to join: enough for about 256 pixels, and a whole number of
+/// pixels if some count up to 16 gives one.
+priv fn whole_repeats(d: f32, most: f32) -> f32 {
+    if most <= 1.0 { return 1.0 }
+    let unit: f32 = 1.0
+    for i in 1u32..17 {
+        let len = d * i.to_f32()
+        if abs1(len - std.f32.floor(len + 0.5)) < 0.01 { unit = i.to_f32(); break }
+    }
+    let k = unit * max2(std.f32.floor(256.0 / max2(d * unit, 1.0)), 1.0)
+    if k > most && unit <= most { max2(std.f32.ceil(most / unit), 1.0) * unit } else { min2(k, max2(most, unit)) }
+}
+
+/// A gradient over `r` as a paint source. `None` for anything else.
+priv fn source_of(st: css.Styles, img: css.Image, r: base.Rect) -> Option<raster.Source> {
+    match img {
+        .Linear { angle, corner, stops, repeating } => {
+            let a = angle * DEG
+            if corner is .Some(c) {
+                // Towards a corner: the 50% line runs through the other two corners.
+                a = std.f32.atan2(c.0.to_f32() * r.h, 0.0 - c.1.to_f32() * r.w)
+            }
+            let (s, c) = std.f32.sin_cos(a)
+            let half = (abs1(r.w * s) + abs1(r.h * c)) / 2.0
+            let cx = r.x + r.w / 2.0
+            let cy = r.y + r.h / 2.0
+            let list = place_stops(st, stops, half * 2.0)
+            line_source(cx - s * half, cy + c * half, cx + s * half, cy - c * half, move list, repeating)
+        }
+        .Radial { circle, size, rx, ry, x, y, stops, repeating } => {
+            let cx = r.x + st.resolve(x, r.w)
+            let cy = r.y + st.resolve(y, r.h)
+            let e = radial_size(circle, size, st.resolve(rx, r.w), st.resolve(ry, r.h), rect(cx - r.x, cy - r.y, r.w, r.h))
+            let ew = max2(e.w, 0.001)
+            let eh = max2(e.h, 0.001)
+            let list = place_stops(st, stops, ew)
+            let r0: f32 = 0.0
+            let r1 = ew
+            if repeating && list.len() > 0 {
+                let lo = list[0].at
+                let hi = list[list.len() - 1].at
+                if hi - lo > 0.0001 {
+                    for q in mut list { q.at = (q.at - lo) / (hi - lo) }
+                    r0 = lo * ew
+                    r1 = hi * ew
+                    // A negative inner radius means the same circles as whole periods further out.
+                    let period = r1 - r0
+                    if r0 < 0.0 { let k = std.f32.ceil((0.0 - r0) / period); r0 += k * period; r1 += k * period }
+                }
+            } else { r1 = stretch_stops(mut list, ew) }
+            .Some(.Radial {
+                c0: base.Point { x: cx, y: cy }, r0, c1: base.Point { x: cx, y: cy }, r1, stops: move list
+                spread: if repeating { .Repeat } else { .Pad }
+                map: translate(0.0, cy).mul(scaling(1.0, eh / ew)).mul(translate(0.0, 0.0 - cy))
+            })
+        }
+        .Conic { angle, x, y, stops, repeating } => {
+            let list = place_stops(st, stops, 360.0)
+            if repeating { list = repeat_conic(list) }
+            .Some(.Conic {
+                center: base.Point { x: r.x + st.resolve(x, r.w), y: r.y + st.resolve(y, r.h) }, angle: angle * DEG
+                stops: clip_stops(list), spread: .Pad
+            })
+        }
+        .Between { x0, y0, r0, x1, y1, r1, radial, stops } => {
+            let list = clip_stops([raster.Stop { at: q.0, color: q.1 } for q in stops])
+            let from = base.Point { x: r.x + st.resolve(x0, r.w), y: r.y + st.resolve(y0, r.h) }
+            let to = base.Point { x: r.x + st.resolve(x1, r.w), y: r.y + st.resolve(y1, r.h) }
+            if list.is_empty() { return .Some(.Solid(base.TRANSPARENT)) }
+            // Between a place and itself there is only what comes after.
+            if from == to && r0 == r1 { return .Some(.Solid(list[list.len() - 1].color)) }
+            if radial { return .Some(.Radial { c0: from, r0, c1: to, r1, stops: move list, spread: .Pad, map: base.IDENTITY }) }
+            .Some(.Linear { from, to, stops: move list, spread: .Pad })
+        }
+        _ => .None
+    }
+}
+
+priv fn line_source(x0: f32, y0: f32, x1: f32, y1: f32, move list: Vec<raster.Stop>, repeating: bool) -> Option<raster.Source> {
+    if list.len() == 0 { return .None }
+    let lo = list[0].at
+    let hi = list[list.len() - 1].at
+    let from = base.Point { x: x0, y: y0 }
+    let to = base.Point { x: x1, y: y1 }
+    // Stops outside 0..1 (and every repeating gradient) move the line's ends instead.
+    if (repeating || lo < 0.0 || hi > 1.0) && hi - lo > 0.0001 {
+        for q in mut list { q.at = (q.at - lo) / (hi - lo) }
+        from = base.Point { x: x0 + (x1 - x0) * lo, y: y0 + (y1 - y0) * lo }
+        to = base.Point { x: x0 + (x1 - x0) * hi, y: y0 + (y1 - y0) * hi }
+    } else if hi - lo <= 0.0001 && (repeating || lo < 0.0 || hi > 1.0) {
+        return .Some(.Solid(list[list.len() - 1].color))
+    }
+    .Some(.Linear { from, to, stops: move list, spread: if repeating { .Repeat } else { .Pad } })
+}
+
+/// Bring stops past 100% inside by growing the radius they're measured against.
+priv fn stretch_stops(mut list: Vec<raster.Stop>, r: f32) -> f32 {
+    if list.len() == 0 { return r }
+    let hi = list[list.len() - 1].at
+    if hi <= 1.0 { return r }
+    for q in mut list { q.at = q.at / hi }
+    r * hi
+}
+
+priv fn repeat_conic(list: Vec<raster.Stop>) -> Vec<raster.Stop> {
+    let out: Vec<raster.Stop> = []
+    if list.len() == 0 { return out }
+    let lo = list[0].at
+    let period = list[list.len() - 1].at - lo
+    if period < 0.001 { return [raster.Stop { at: 0.0, color: list[list.len() - 1].color }] }
+    let k = std.f32.floor((0.0 - lo) / period)
+    while lo + k * period < 1.0 && out.len() < 4096 {
+        for q in list { out.push(raster.Stop { at: q.at + k * period, color: q.color }) }
+        k += 1.0
+    }
+    out
+}
+
+/// Cut a sorted list to 0..1, with colours worked out where it's cut.
+priv fn clip_stops(list: Vec<raster.Stop>) -> Vec<raster.Stop> {
+    let out: Vec<raster.Stop> = []
+    for i in 0..list.len() {
+        let q = list[i]
+        if q.at < 0.0 {
+            if i + 1 < list.len() && list[i + 1].at > 0.0 {
+                out.push(raster.Stop { at: 0.0, color: mix(q.color, list[i + 1].color, (0.0 - q.at) / (list[i + 1].at - q.at)) })
+            } else if i + 1 == list.len() { out.push(raster.Stop { at: 0.0, color: q.color }) }
+        } else if q.at > 1.0 {
+            if i > 0 && list[i - 1].at < 1.0 {
+                out.push(raster.Stop { at: 1.0, color: mix(list[i - 1].color, q.color, (1.0 - list[i - 1].at) / (q.at - list[i - 1].at)) })
+            } else if i == 0 { out.push(raster.Stop { at: 1.0, color: q.color }) }
+        } else { out.push(q) }
+    }
+    out
+}
+
+/// `a` to `b` at `t`, mixed premultiplied as CSS gradients are.
+priv fn mix(a: base.Color, b: base.Color, t: f32) -> base.Color {
+    let aa = a.a.to_f32() * (1.0 - t)
+    let ba = b.a.to_f32() * t
+    let al = aa + ba
+    if !(al > 0.0) { return base.TRANSPARENT }
+    base.Color {
+        r: ((a.r.to_f32() * aa + b.r.to_f32() * ba) / al + 0.5).to_u8()
+        g: ((a.g.to_f32() * aa + b.g.to_f32() * ba) / al + 0.5).to_u8()
+        b: ((a.b.to_f32() * aa + b.b.to_f32() * ba) / al + 0.5).to_u8()
+        a: (al + 0.5).to_u8()
+    }
+}
+
+priv fn between(a: css.GradientStop, b: css.GradientStop, t: f32) -> base.Color {
+    if a.endpoint is .Some(x) && b.endpoint is .Some(y) {
+        return css.mix_wide(x, y, t.to_f64(), a.hue).to_srgb()
+    }
+    mix(a.color,b.color,t)
+}
+
+/// Give every stop a position (css-images 3.4.3): unplaced ones spread out evenly, none goes
+/// backwards, and a hint becomes a few stops along its curve.
+priv fn place_stops(st: css.Styles, stops: Vec<css.GradientStop>, len: f32) -> Vec<raster.Stop> {
+    let n = stops.len()
+    let out: Vec<raster.Stop> = []
+    if n == 0 { return out }
+    let at: Vec<f32> = std.Vec.with_capacity(n)
+    let known: Vec<bool> = std.Vec.with_capacity(n)
+    let per = if len > 0.0 { 1.0 / len } else { 0.0 }
+    let reached: f32 = 0.0 - FAR
+    for i in 0..n {
+        if stops[i].at is .Some(l) {
+            let q = max2(sane(st.resolve(l, len) * per), reached)
+            reached = q
+            at.push(q)
+            known.push(true)
+        } else if i == 0 { at.push(0.0); known.push(true); reached = 0.0 } else if i + 1 == n { at.push(max2(1.0, reached)); known.push(true) } else { at.push(0.0); known.push(false) }
+    }
+    let i: u64 = 0
+    while i < n {
+        if known[i] { i += 1; continue }
+        let j = i
+        while !known[j] { j += 1 }
+        let from = at[i - 1]
+        let step = (at[j] - from) / (j - i + 1).to_f32()
+        for k in i..j { at[k] = from + step * (k - i + 1).to_f32() }
+        i = j
+    }
+    for i in 0..n {
+        if !stops[i].hint {
+            // Approximate non-linear color paths by short sRGB segments.
+            // Never expand a pathological list by more than 4096 samples.
+            if i > 0 && at[i] > at[i-1] && stops[i-1].endpoint.is_some() && stops[i].endpoint.is_some()
+                && out.len() < i + 4096 {
+                for j in 1u32..32 {
+                    let t = j.to_f32()/32.0
+                    out.push(raster.Stop { at: at[i-1] + t*(at[i]-at[i-1]), color: between(stops[i-1],stops[i],t) })
+                }
+            }
+            out.push(raster.Stop { at: at[i], color: stops[i].color })
+            continue
+        }
+        if i == 0 || i + 1 >= n { continue }
+        let a = at[i - 1]
+        let b = at[i + 1]
+        if !(b > a) { continue }
+        let mid = clamp3((at[i] - a) / (b - a), 0.0, 1.0)
+        if mid <= 0.0 { out.push(raster.Stop { at: a, color: stops[i + 1].color }); continue }
+        if mid >= 1.0 { out.push(raster.Stop { at: b, color: stops[i - 1].color }); continue }
+        let e = std.f32.ln(0.5) / std.f32.ln(mid)
+        for k in 1u32..16 {
+            let t = k.to_f32() / 16.0
+            out.push(raster.Stop { at: a + (b - a) * t, color: between(stops[i - 1], stops[i + 1], std.f32.pow(t, e)) })
+        }
+    }
+    out
+}
+
+/// Radii of a radial gradient's ending shape. `c` is the centre relative to the box, then its size.
+priv fn radial_size(circle: bool, size: u8, rx: f32, ry: f32, c: base.Rect) -> base.Size {
+    if size >= 4 { return base.Size { w: abs1(rx), h: if circle { abs1(rx) } else { abs1(ry) } } }
+    let l = abs1(c.x)
+    let r = abs1(c.w - c.x)
+    let t = abs1(c.y)
+    let b = abs1(c.h - c.y)
+    let near_x = min2(l, r)
+    let near_y = min2(t, b)
+    let far_x = max2(l, r)
+    let far_y = max2(t, b)
+    let near = size == 0 || size == 1
+    let sx = if near { near_x } else { far_x }
+    let sy = if near { near_y } else { far_y }
+    if size == 0 || size == 2 {
+        if circle { let q = if near { min2(sx, sy) } else { max2(sx, sy) }; return base.Size { w: q, h: q } }
+        return base.Size { w: sx, h: sy }
+    }
+    if circle { let q = std.f32.hypot(sx, sy); return base.Size { w: q, h: q } }
+    // An ellipse through the corner with the ratio of the matching side ellipse.
+    base.Size { w: sx * 1.414_213_6, h: sy * 1.414_213_6 }
+}

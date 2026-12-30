@@ -1,0 +1,11 @@
+namespace app
+
+test "retire a worker before retained RSS crowds out the next script" {
+    let c = PoolConfig { memory: 3072 * 1048576, max_pages: 100 }
+    assert !c.recycle(99, js.PAGE_LIMIT / 4)
+    assert c.recycle(1, js.PAGE_LIMIT / 4 + 1)
+    assert c.recycle(100, 0)
+    c.memory = 64 * 1048576
+    assert !c.recycle(1, c.memory / 2)
+    assert c.recycle(1, c.memory / 2 + 1)
+}

@@ -1,0 +1,275 @@
+namespace web
+
+priv fn win_eval(mut rt: js.Runtime, s: str) -> js.Value fails { js.Throw } {
+    rt.eval_script(s, "platform.js") catch {
+        js.Throw { v } => {
+            let text = rt.to_text(v) ?? "<thrown>"
+            let _ = dbg(text)
+            fail js.Throw { v }
+        }
+    }
+}
+
+test "window globals, document identity and microtask ordering" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "window === self && top === parent && frames === window && document.defaultView === self")? == js.TRUE
+    assert win_eval(mut rt, "navigator === clientInformation && navigator.language === 'en-US' && screen.width === innerWidth && performance.now() >= 0")? == js.TRUE
+    assert win_eval(mut rt, "var w = 3; queueMicrotask(function(){w++}); w")? == js.Value.int(3)
+    rt.run_jobs()?
+    assert win_eval(mut rt, "w")? == js.Value.int(4)
+}
+
+test "origin areas isolate session, retain order and implement named properties" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/a"
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "var a = localStorage; a.x = 2; a.setItem('z',null); a.length === 2 && a.key(0)==='x' && a.getItem('x')==='2' && a.z==='null' && sessionStorage.length===0")? == js.TRUE
+    rt.collect()
+    assert win_eval(mut rt, "delete a.x; a.key(0)==='z' && a.key(1)===null && a.getItem('x')===null && a.x===undefined")? == js.TRUE
+    rt.host.doc.url = "https://other.test/"
+    assert win_eval(mut rt, "localStorage !== a && localStorage.length === 0")? == js.TRUE
+}
+
+test "console captures substitutions, assertions and groups" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, "console.log('hello %s %d %f', 'world', 4.3, '3.2px'); console.assert(true); console.group('test'); console.count(); console.groupEnd(); console.assert(false,'oops')")?
+    assert rt.host.platform.output.len() == 4
+    assert rt.host.platform.output[0].text == "hello world 4 3.2"
+    assert rt.host.platform.output[2].text == "  default: 1"
+    assert rt.host.platform.output[3].text == "Assertion failed: oops"
+}
+
+test "structured clone preserves graph, offsets, and only detaches on success" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "var b=new ArrayBuffer(16), t=new Uint8Array(b,3,2); t[0]=42; var a=[t,t,b]; a[3]=a; var c=structuredClone(a,{transfer:[b]}); c!==a && c[0]===c[1] && c[0][0]===42 && c[2]===c[0].buffer && c[3]===c && b.byteLength===0")? == js.TRUE
+    assert win_eval(mut rt, "var ok=false; try {structuredClone(function(){},{transfer:[c[2]]})}catch(e){ok=e.name==='DataCloneError'} ok && c[2].byteLength===16")? == js.TRUE
+}
+
+test "named access follows connected nodes without shadowing window members" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let n = rt.host.doc.create_element("form")
+    rt.host.doc.set_attr(n, base.atom.NAME, "testform")
+    rt.host.doc.set_attr(n, base.atom.ID, "theform")
+    let root = rt.host.doc.root
+    rt.host.doc.append(root, n)
+    let v = wrap_node(mut rt, n)
+    assert win_eval(mut rt, "window.theform")? == v
+    assert win_eval(mut rt, "testform")? == v
+    rt.host.doc.remove(n)
+    assert win_eval(mut rt, "window.theform")? == js.UNDEFINED
+}
+
+test "location, cloned state and asynchronous traversal" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("", "https://a.test:8080/a")
+    p.wait(.Load, 1000)?
+    assert p.evaluate("var x = {value:7}; history.pushState(x,'','b?c#d'); x.value=0; location.host==='a.test:8080' && location.pathname==='/b' && location.search==='?c' && location.hash==='#d' && history.state.value===7 && history.length===2")? == "true"
+    assert p.evaluate("var seen=''; onhashchange=function(e){seen=e.newURL}; location.hash='new'; history.length===3")? == "true"
+    p.wait(.Function("seen===location.href"), 1000)?
+    let _ = p.evaluate("var popped; onpopstate=function(e){popped=e.state.value}; history.back(); 1")?
+    p.wait(.Function("popped===7 && history.state.value===7 && location.hash==='#d'"), 1000)?
+    p.wait(.Function("seen===location.href"), 1000)?
+    assert p.evaluate("var bad=false; try{history.replaceState(null,'','https://b.test/')}catch(e){bad=e.name==='SecurityError'} bad")? == "true"
+}
+
+test "channel and window messaging clone at send, target origin filters delivery" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/p"
+    let _ = win_eval(mut rt, "var ch=new MessageChannel(), list='', obj={x:1}; ch.port1.onmessage=function(e){list+=e.data.x}; ch.port2.postMessage(obj); obj.x=9; onmessage=function(e){list+=e.data}; postMessage('z','https://b.test'); postMessage('w','*')")?
+    rt.collect()
+    rt.run_jobs()?
+    assert win_eval(mut rt, "list==='1w'")? == js.TRUE
+    let _ = win_eval(mut rt, "var b=new BroadcastChannel('t'); var c=new BroadcastChannel('t'); b.onmessage=function(e){list+=e.data}; c.postMessage('b'); var port=structuredClone(ch.port2,{transfer:[ch.port2]});port.postMessage({x:4})")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "list==='1wb4'")? == js.TRUE
+}
+
+test "page delivers MessageEvent after microtasks and to event listeners" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var order=''; window.addEventListener('message',function(e){order+=e.data}); postMessage('b','*'); queueMicrotask(function(){order+='a'})")?
+    assert p.evaluate("order")? == "\"a\""
+    p.wait(.Function("order==='ab'"), 500)?
+}
+
+test "user timing clones detail, sorts entries and batches observer records" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, "var p=performance,n=0, obs=new PerformanceObserver(function(list){n+=list.getEntries().length});obs.observe({entryTypes:['measure','mark']}); var d={x:2},a=p.mark('a',{startTime:5,detail:d}); d.x=3; p.mark('b',{startTime:1});var m=p.measure('m',{start:'b',end:'a'})")?
+    rt.collect()
+    assert win_eval(mut rt, "a.detail.x===2 && m.duration===4 && p.getEntries()[0].name==='b' && p.getEntriesByName('m')[0]===m && n===0")? == js.TRUE
+    rt.run_jobs()?
+    assert win_eval(mut rt, "obs.disconnect(); p.clearMarks(); n===3 && p.getEntries().length===1")? == js.TRUE
+}
+
+test "clipboard stays local, cross-origin service worker cannot register and geolocation is denied" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    let _ = win_eval(mut rt, "var device=navigator, err, access, value, sw; device.clipboard.writeText('isolated'); device.clipboard.readText().then(function(x){value=x}); device.permissions.query({name:'geolocation'}).then(function(x){access=x.state}); device.geolocation.getCurrentPosition(function(){},function(e){err=e.code});device.serviceWorker.register('https://b.test/sw.js').catch(function(x){sw=x.name==='SecurityError'})")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "device.userAgentData.mobile===false && Notification.permission==='default' && access==='prompt' && err===1 && sw && value==='isolated'")? == js.TRUE
+}
+
+test "resource timeline uses loader metadata and withholds cross-origin response details" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/p"
+    rt.host.o.scripts = true
+    for url in ["https://a.test/a","https://b.test/b"] {
+        let id = rt.host.fetch(net.Request { url: url.clone(), dest: .Fetch }, 0, 0)
+        let head = net.Head { status: 200, status_text: "OK", protocol: "h2", redirected: false, url: url.clone(), headers: [] }
+        rt.host.on_event(.Head { id, head: move head })
+        rt.host.on_event(.Done { id, bytes: [1,2,3] })
+    }
+    assert win_eval(mut rt, "var entries=performance.getEntriesByType('resource'); entries.length===2 && entries[0].decodedBodySize===3 && entries[0].responseStatus===200 && entries[1].decodedBodySize===0 && entries[1].responseStatus===0")? == js.TRUE
+}
+
+test "console is a writable data property with an empty intermediate prototype" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let d = win_eval(mut rt, "var d=Object.getOwnPropertyDescriptor(self,'console'); d.writable && d.configurable && !d.enumerable && d.value===console && Object.getOwnPropertyNames(Object.getPrototypeOf(console)).length===0")?
+    assert d == js.TRUE
+}
+
+test "structured clone preserves Map and Set cycles and handles binary base64" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "var m=new Map(), s=new Set();s.add(m);m.set(s,m);var o=structuredClone([s,m]);o[0].has(o[1]) && o[1].get(o[0])===o[1]")? == js.TRUE
+    assert win_eval(mut rt, "btoa(atob(' /w '))==='/w==' && btoa('hello')==='aGVsbG8='")? == js.TRUE
+}
+
+test "installing onmessage releases queued port messages" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, "var ch=new MessageChannel(), out;ch.port1.postMessage(8)")?
+    rt.run_jobs()?
+    let _ = win_eval(mut rt, "ch.port2.onmessage=function(e){out=e.data}")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "out")? == js.Value.int(8)
+}
+
+test "page idle and animation callbacks carry real deadlines and honor cancellation" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var canceled=false,frame=false,idle=false;var i=requestIdleCallback(function(){canceled=true});cancelIdleCallback(i);requestIdleCallback(function(d){idle=d instanceof IdleDeadline && !d.didTimeout && d.timeRemaining()<=50 && d.timeRemaining()>=0});requestAnimationFrame(function(n){frame=typeof n==='number' && n>=0})")?
+    p.wait(.Function("idle && frame"), 500)?
+    assert p.evaluate("canceled")? == "false"
+}
+
+test "location scheme validation and protocol handler registration are origin constrained" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/p"
+    assert win_eval(mut rt, "var bad='';try{location.protocol='1bad'}catch(e){bad=e.name};bad==='SyntaxError' && location.pathname==='/p'")? == js.TRUE
+    assert win_eval(mut rt, "navigator.registerProtocolHandler('web+Music','/play?u=%s');try{navigator.registerProtocolHandler('mailto','https://b.test/%s')}catch(e){bad=e.name};bad==='SecurityError'")? == js.TRUE
+}
+test "detached frame location mutations do not navigate its embedder" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<body><iframe></iframe></body>", "https://a.test/p")
+    assert p.evaluate("var f=document.querySelector('iframe'),w=f.contentWindow,l=w.location,anc=l.ancestorOrigins; f.remove();l.href='/other';l.reload();l.hash='test';l===w.location && anc===l.ancestorOrigins && l.href==='about:blank' && l.ancestorOrigins.length===0 && location.href==='https://a.test/p'")? == "true"
+    assert p.host.view.refresh.is_none()
+}
+
+test "srcdoc replies through a frame proxy and preserves source identity" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<body><iframe srcdoc=\"<script>onmessage=e=>parent.postMessage(e.data+1,'*')</script>\"></iframe>", "https://a.test/p")
+    let _ = p.evaluate("var f=document.querySelector('iframe').contentWindow,answer;onmessage=e=>{if(e.source===f) answer=e.data};f.postMessage(10,'https://a.test')")?
+    p.wait(.Function("answer===11"), 500)?
+}
+test "blank child shares storage but not the parent's wrapper or change events" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<body><iframe></iframe>", "https://a.test/p")
+    let _ = p.evaluate("var f=document.querySelector('iframe').contentWindow,seen='';f.addEventListener('storage',e=>{if(e.storageArea===f.localStorage)seen+=e.newValue});localStorage.x='a';f.localStorage.x='b'")?
+    p.wait(.Function("seen==='a' && f.localStorage!==localStorage && localStorage.x==='b'"), 500)?
+}
+
+test "observer delivery is chronological and supported types are cached" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, "var first;var obs=new PerformanceObserver(list=>first=list.getEntries()[0].name);obs.observe({entryTypes:['mark'],buffered:true});performance.mark('later',{startTime:3});performance.mark('earlier',{startTime:2})")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "first==='earlier' && PerformanceObserver.supportedEntryTypes===PerformanceObserver.supportedEntryTypes")? == js.TRUE
+}
+
+test "document.write does not resume a frame parser closed by its inline script" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<body><iframe></iframe></body>", "https://a.test/p")
+    assert p.evaluate("""
+        var d = document.querySelector("iframe").contentDocument;
+        var source = "<script>document.write('<b>done</b>');document.close()</script>";
+        for (var i = 0; i < source.length; i++) d.write(source[i]);
+        d.body.textContent;
+        """)? == "\"done\""
+}
+
+test "Location pins valueOf, primitive conversion, extensibility and prototype" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/a#old"
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "var vo=Object.prototype.valueOf; Object.prototype.valueOf=()=>0; location.valueOf===vo && Object.hasOwn(location,Symbol.toPrimitive) && !Reflect.deleteProperty(location,'valueOf')")? == js.TRUE
+    assert win_eval(mut rt, "Reflect.setPrototypeOf(location,Location.prototype) && !Reflect.setPrototypeOf(location,null) && !Reflect.preventExtensions(location) && Object.isExtensible(location)")? == js.TRUE
+    assert win_eval(mut rt, "location.hash=''; location.href==='https://example.test/a#'")? == js.TRUE
+}
+
+test "History validates the state and origin even after a burst" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/a"
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "for(let i=0;i<201;i++)history.replaceState(i,'','#'+i);history.state===199")? == js.TRUE
+    assert win_eval(mut rt, "var err; try{history.pushState(()=>0,'')}catch(e){err=e.name} err==='DataCloneError'")? == js.TRUE
+    assert win_eval(mut rt, "try{history.replaceState(null,'','https://other.test/')}catch(e){err=e.name} err==='SecurityError'")? == js.TRUE
+}
+
+test "setting the empty hash on an address without a fragment does not navigate" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/a"
+    install_bindings(mut rt,false)
+    assert win_eval(mut rt,"location.hash=''; location.href==='https://example.test/a' && history.length===1")? == js.TRUE
+}
+
+test "permission overrides prefer exact origins and update existing status objects" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/path"
+    rt.host.tools.grants = [
+        PermissionOverride { origin: "https://a.test", name: "notifications", state: "granted" }
+        PermissionOverride { origin: "", name: "", state: "denied" }
+    ]
+    let _ = win_eval(mut rt, "var grant; navigator.permissions.query({name:'notifications'}).then(x=>grant=x)")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "grant.state==='granted' && Notification.permission==='granted'")? == js.TRUE
+    rt.host.tools.grants.clear()
+    // As headless Chrome without an override.
+    assert win_eval(mut rt, "grant.state==='prompt'")? == js.TRUE
+}

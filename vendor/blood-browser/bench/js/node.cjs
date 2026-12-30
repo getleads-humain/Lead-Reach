@@ -1,0 +1,13 @@
+const vm = require('node:vm');
+const fs = require('node:fs');
+const [file, setup] = process.argv.slice(2);
+const src = fs.readFileSync(file, 'utf8');
+const now = process.hrtime.bigint;
+const start = now();
+const cx = vm.createContext(vm.constants.DONT_CONTEXTIFY);
+const realm = now() - start;
+if (setup) vm.runInContext(fs.readFileSync(setup, 'utf8'), cx);
+const t = now();
+const result = vm.runInContext(src, cx, {displayErrors:false});
+const ns = now() - t;
+console.log([realm, ns, 0, JSON.stringify(String(result))].join('\t'));

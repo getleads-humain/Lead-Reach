@@ -1,0 +1,105 @@
+namespace web
+
+priv fn salt_length(mut rt: js.Runtime, alg: js.Value, pss: bool) -> u32 fails { js.Throw } {
+    if !pss { return 0 }
+    let raw = rt.get_str(alg, "saltLength")?
+    if raw.is_undefined() { fail rt.type_error("Missing RSA-PSS saltLength") }
+    let n = rt.to_number(raw)?
+    if !n.is_finite() || n < 0.0 || n > 4294967295.0 { fail rt.type_error("Invalid salt length") }
+    if n > 1024.0 { fail win_error(mut rt, "OperationError", "Salt too long") }
+    n.to_u32()
+}
+
+priv fn asym_signature(mut rt: js.Runtime, alg: js.Value, h: Handle, name: str, message: [u8]) -> js.Value fails { js.Throw } {
+    let output: Vec<u8> = []
+    if name.starts_with("RSA") {
+        let pss = name == "RSA-PSS"
+        let size = salt_length(mut rt, alg, pss)?
+        let salt = random_bytes(mut rt, size.to_u64())?
+        let blind = random_bytes(mut rt, 32)?
+        let k: view CryptoKey = rt.host.slots.crypto_key.at[h.ix]
+        output = webcrypto.sign_rsa(k.material,k.hash,pss,message,salt,blind) catch {
+            _ => fail win_error(mut rt, "OperationError", "RSA signing failed")
+        }
+    } else {
+        let hash = if name == "ECDSA" { key_hash(mut rt, alg)? } else { "" }
+        output = webcrypto.sign_curve(rt.host.slots.crypto_key.at[h.ix].material,hash,message) catch {
+            _ => fail win_error(mut rt, "OperationError", "Signing failed")
+        }
+    }
+    rt.bytes_object(move output, false)?
+}
+priv fn asym_verify(mut rt: js.Runtime, alg: js.Value, h: Handle, name: str, message: [u8], signature: [u8]) -> js.Value fails { js.Throw } {
+    if name.starts_with("RSA") {
+        let pss = name == "RSA-PSS"
+        let n = salt_length(mut rt, alg, pss)?
+        let k: view CryptoKey = rt.host.slots.crypto_key.at[h.ix]
+        return js.Value.bool(webcrypto.verify_rsa(k.material,k.hash,pss,message,signature,n))
+    }
+    let hash = if name == "ECDSA" { key_hash(mut rt, alg)? } else { "" }
+    js.Value.bool(webcrypto.verify_curve(rt.host.slots.crypto_key.at[h.ix].material,hash,message,signature))
+}
+
+priv fn agree_bits(mut rt: js.Runtime, alg: js.Value, h: Handle, bits: Option<u32>) -> Vec<u8> fails { js.Throw } {
+    let v = rt.get_str(alg, "public")?
+    let r = unwrap(rt, v)
+    if r.cls != CLS_CRYPTO_KEY { fail rt.type_error("Expected a public CryptoKey") }
+    let k: view CryptoKey = rt.host.slots.crypto_key.at[h.ix]
+    let peer: view CryptoKey = rt.host.slots.crypto_key.at[r.ix]
+    if peer.material.is_private() || peer.name != k.name || peer.material.curve != k.material.curve {
+        fail win_error(mut rt, "InvalidAccessError", "Incompatible public key")
+    }
+    let bytes = webcrypto.agreement(k.material,peer.material) catch {
+        _ => fail win_error(mut rt, "OperationError", "Key agreement failed")
+    }
+    if bits is .Some(n) {
+        if n.to_u64() > bytes.len()*8 { fail win_error(mut rt, "OperationError", "Insufficient bits") }
+        let length = (n.to_u64()+7)/8
+        bytes.truncate(length)
+        if n%8 != 0 { bytes[length-1] &= 0xff << (8-n%8).to_u8() }
+    }
+    bytes
+}
+
+priv fn encrypt_mode(mut rt: js.Runtime, name: str, alg: js.Value, h: Handle, data: [u8], encrypt: bool) -> js.Value fails { js.Throw } {
+    let out: Vec<u8> = []
+    if name == "RSA-OAEP" {
+        let v = rt.get_str(alg, "label")?
+        let label: Vec<u8> = if v.is_undefined() { [] } else { crypto_bytes(mut rt, v)? }
+        let size = if encrypt { crypto_hash_length(rt.host.slots.crypto_key.at[h.ix].hash) } else { 32 }
+        let seed = random_bytes(mut rt, size)?
+        let k: view CryptoKey = rt.host.slots.crypto_key.at[h.ix]
+        out = webcrypto.oaep(k.material, k.hash, label, data, encrypt, seed) catch { _ => fail win_error(mut rt, "OperationError", "RSA-OAEP failed") }
+    } else if name == "ChaCha20-Poly1305" {
+        let nonce = crypto_bytes(mut rt, rt.get_str(alg,"iv")?)?
+        let ad = rt.get_str(alg,"additionalData")?
+        let aad: Vec<u8> = if ad.is_undefined() { [] } else { crypto_bytes(mut rt,ad)? }
+        if nonce.len() != 12 || rt.host.slots.crypto_key.at[h.ix].bytes.len() != 32 {
+            fail win_error(mut rt,"OperationError","ChaCha20-Poly1305 requires a 96-bit nonce")
+        }
+        let iv: [u8;12] = [0;12]
+        let key: [u8;32] = [0;32]
+        defer std.mem.volatile_zero(mut key)
+        for i in 0u64..12 { iv[i] = nonce[i] }
+        for i in 0u64..32 { key[i] = rt.host.slots.crypto_key.at[h.ix].bytes[i] }
+        let result = std.bytes.Bytes.new()
+        let ok = if encrypt { (try std.crypto.chacha20_poly1305_seal(key,iv,aad,data,mut result)).is_ok() }
+            else { (try std.crypto.chacha20_poly1305_open(key,iv,aad,data,mut result)).is_ok() }
+        if !ok { fail win_error(mut rt,"OperationError","ChaCha20-Poly1305 operation failed") }
+        out = result.into_vec()
+    } else if name == "AES-KW" {
+        out = webcrypto.kw(rt.host.slots.crypto_key.at[h.ix].bytes,data,encrypt) catch {
+            _ => fail win_error(mut rt, "OperationError", "AES key wrap failed")
+        }
+    } else if name == "AES-CBC" {
+        let iv = crypto_bytes(mut rt, rt.get_str(alg,"iv")?)?
+        out = webcrypto.cbc(rt.host.slots.crypto_key.at[h.ix].bytes,iv,data,encrypt) catch { _ => fail win_error(mut rt, "OperationError", "AES-CBC failed") }
+    } else if name == "AES-CTR" {
+        let counter = crypto_bytes(mut rt, rt.get_str(alg,"counter")?)?
+        let length = rt.get_str(alg, "length")?
+        if length.is_undefined() { fail rt.type_error("Missing counter length") }
+        let bits = rt.to_uint32(length)?
+        out = webcrypto.ctr(rt.host.slots.crypto_key.at[h.ix].bytes,counter,bits,data) catch { _ => fail win_error(mut rt, "OperationError", "Invalid AES-CTR parameters") }
+    } else { fail win_error(mut rt, "NotSupportedError", "Unsupported cipher") }
+    rt.bytes_object(move out, false)?
+}

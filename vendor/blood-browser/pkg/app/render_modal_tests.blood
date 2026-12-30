@@ -1,0 +1,33 @@
+namespace app
+
+test "modal dialog escapes transformed clips and paints its backdrop above page stacking contexts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what:.Screenshot,width:100,height:90,
+            html:.Some(r#"<style>body{margin:0}main{transform:translateX(6px);overflow:hidden;width:2px;height:2px}
+            aside{position:fixed;inset:0;background:red;z-index:9999}
+            dialog{border:0;padding:0;width:20px;height:20px;background:lime}
+            dialog::backdrop{background:blue}</style>
+            <main><dialog id="d"></dialog></main><aside></aside>
+            <script>document.getElementById('d').showModal()</script>"#) })
+        assert o.ok()
+        let png = image.decode(o.body,image.Caps.default())?
+        assert png.w == 100 && png.h == 90
+        assert png.pixels[0] == 0 && png.pixels[2] == 255
+        let mid:u64 = (45*100+50)*4
+        assert png.pixels[mid+1] == 255 && png.pixels[mid+2] == 0
+    }
+}
+
+test "modal activation order beats DOM order and close removes the backdrop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what:.Screenshot,width:100,height:90,
+            html:.Some(r#"<style>dialog{border:0;padding:0;width:20px;height:20px;background:red}
+            #a{background:lime}#a::backdrop{background:blue}#b::backdrop{background:red}</style>
+            <dialog id="a"></dialog><dialog id="b"></dialog><dialog id="c"></dialog>
+            <script>b.showModal();a.showModal();c.showModal();c.close()</script>"#) })
+        assert o.ok()
+        let png = image.decode(o.body,image.Caps.default())?
+        let mid:u64 = (45*100+50)*4
+        assert png.pixels[2] == 255 && png.pixels[mid+1] == 255
+    }
+}

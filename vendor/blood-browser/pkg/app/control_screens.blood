@@ -1,0 +1,238 @@
+/// CDP's headless desktop. The browser connection owns the displays;
+/// contexts keep their own tab strips. Window ids outlive the selected
+/// tab and are never process ids or reusable vector indices.
+namespace app
+
+priv struct Display {
+    id:str
+    x:i32 = 0, y:i32 = 0
+    width:u32, height:u32
+    l:u32 = 0, r:u32 = 0, t:u32 = 0, b:u32 = 0
+    angle:u32 = 0
+    depth:u32 = 24
+    scale:f64 = 1.0
+    label:str = ""
+    internal:bool = false
+}
+
+priv fn coord(v:std.json.Value, key:str, old:i32) -> i32 fails { CdpError } {
+    if !j_has(v,key) { return old }
+    let n = j_at(v,key).as_i64() ?? fail cdp_params("Expected integer $key")
+    if n < -10000000 || n > 10000000 { fail cdp_params("Invalid coordinate") }
+    n.to_i32()
+}
+
+priv fn extent(v:std.json.Value,key:str,old:u32) -> u32 fails { CdpError } {
+    let n = coord(v,key,old.to_i32())?
+    if n <= 0 || n > 65535 { fail cdp_params("Invalid $key") }
+    n.to_u32()
+}
+
+priv fn add_display(v:std.json.Value, id:str) -> Display fails { CdpError } {
+    let width = extent(v,"width",0)?
+    let height = extent(v,"height",0)?
+    let insets = j_at(v,"workAreaInsets")
+    let l = coord(insets,"left",0)?
+    let r = coord(insets,"right",0)?
+    let t = coord(insets,"top",0)?
+    let b = coord(insets,"bottom",0)?
+    if l<0 || r<0 || t<0 || b<0 || l+r >= width.to_i32() || t+b >= height.to_i32() { fail cdp_params("Invalid work area") }
+    let angle = coord(v,"rotation",0)?
+    if !(angle is 0 | 90 | 180 | 270) { fail cdp_params("Invalid display rotation") }
+    let depth = extent(v,"colorDepth",24)?
+    let scale = j_num(v,"devicePixelRatio",1.0)
+    if depth > 64 || !(scale > 0.0 && scale <= 16.0) { fail cdp_params("Invalid display parameters") }
+    Display { id:base.own(id),x:coord(v,"left",0)?,y:coord(v,"top",0)?,width,height,
+              l:l.to_u32(),r:r.to_u32(),t:t.to_u32(),b:b.to_u32(),angle:angle.to_u32(),
+              depth,scale,label:j_str(v,"label"),internal:j_bool(v,"isInternal",false) }
+}
+
+priv fn display_json(d:Display, extended:bool) -> str {
+    let landscape = d.width >= d.height
+    let primary = d.angle < 180
+    let kind = if landscape { if primary { "landscapePrimary" } else { "landscapeSecondary" } }
+        else { if primary { "portraitPrimary" } else { "portraitSecondary" } }
+    "{\"id\":${q(d.id)},\"left\":${d.x},\"top\":${d.y},\"width\":${d.width},\"height\":${d.height},\"availWidth\":${d.width-d.l-d.r},\"availHeight\":${d.height-d.t-d.b},\"availLeft\":${d.x+d.l.to_i32()},\"availTop\":${d.y+d.t.to_i32()},\"colorDepth\":${d.depth},\"devicePixelRatio\":${num(d.scale)},\"isExtended\":$extended,\"isPrimary\":${d.id=="0"},\"isInternal\":${d.internal},\"label\":${q(d.label)},\"orientation\":{\"angle\":${d.angle},\"type\":\"$kind\"}}"
+}
+
+priv fn primary_display(f:Front) -> Display {
+    Display { id:"0",width:std.num.max(f.cfg.page.width,1),height:std.num.max(f.cfg.page.height,1) }
+}
+
+priv fn display_at(f:Front, home:u64, win:ClientWindow) -> Display {
+    let x = win.x + win.width.to_i32()/2
+    let y = win.y + win.height.to_i32()/2
+    for d in f.contexts[home].screens {
+        if x >= d.x && y >= d.y && x < d.x+d.width.to_i32() && y < d.y+d.height.to_i32() { return d.clone() }
+    }
+    primary_display(f)
+}
+
+priv fn placed(win:ClientWindow, d:Display) -> ClientWindow {
+    let actual = win.clone()
+    if win.state == "fullscreen" || win.state == "maximized" {
+        actual.x = d.x
+        actual.y = d.y
+        actual.width = d.width
+        actual.height = d.height
+        if win.state == "maximized" {
+            actual.x += d.l.to_i32()
+            actual.y += d.t.to_i32()
+            actual.width -= d.l+d.r
+            actual.height -= d.t+d.b
+        }
+    }
+    actual
+}
+
+priv fn parse_bounds(v:std.json.Value, old:ClientWindow) -> ClientWindow fails { CdpError } {
+    let state = if j_has(v,"windowState") { j_str(v,"windowState") } else { "normal" }
+    if !(state is "normal" | "fullscreen" | "maximized" | "minimized") { fail cdp_params("Invalid window state") }
+    ClientWindow { t:old.t,state,x:coord(v,"left",old.x)?,y:coord(v,"top",old.y)?,
+                   width:extent(v,"width",old.width)?,height:extent(v,"height",old.height)? }
+}
+
+priv fn browser_bounds(w:ClientWindow) -> str {
+    "{\"left\":${w.x},\"top\":${w.y},\"width\":${w.width},\"height\":${w.height},\"windowState\":${q(w.state)}}"
+}
+
+priv fn tab_data(f:Front,t:u32) -> str {
+    let target:view Target = f.targets[t]
+    let index:u64 = 0
+    for other in f.targets {
+        if other.live && !other.background && other.ctx==target.ctx && other.desktop_window.t==target.desktop_window.t &&
+            other.tab_order < target.tab_order { index += 1 }
+    }
+    ",\"embedderData\":{\"tabStripIndex\":$index,\"tabActive\":${target.active_tab},\"tabPinned\":false}"
+}
+
+priv fn sync_window(mut f:Front,t:u32) needs { std.sys.Poll, Sys } {
+    let target:view Target = f.targets[t]
+    if !target.live || target.background || target.desktop_window.t==0 { return }
+    let home = find_context(f,target.display_owner) ?? return
+    let d = display_at(f,home,target.desktop_window)
+    let w = placed(target.desktop_window,d)
+    let hidden = !target.active_tab || w.state=="minimized"
+    let text = "{\"op\":\"desktop\",\"bounds\":${browser_bounds(w)},\"hidden\":$hidden,\"screenWidth\":${d.width},\"screenHeight\":${d.height}}"
+    control(mut f,t.to_u64(),text)
+}
+
+priv fn activate_tab(mut f:Front,t:u32) needs { std.sys.Poll, Sys } {
+    if !f.targets[t].live || f.targets[t].background { return }
+    let win = f.targets[t].desktop_window.t
+    if win == 0 { return }
+    for i in 0..f.targets.len() {
+        if i==t || !f.targets[i].live || !f.targets[i].active_tab || f.targets[i].desktop_window.t != win { continue }
+        f.targets[i].active_tab = false
+        sync_window(mut f,i.to_u32())
+        changed(mut f,i.to_u32(),.Tab)
+    }
+    f.targets[t].active_tab = true
+    sync_window(mut f,t)
+    changed(mut f,t,.Tab)
+}
+
+priv fn init_tab(mut f:Front,t:u32,home:str,win:ClientWindow,separate:bool,background:bool) needs { std.sys.Poll, Sys } {
+    f.tab_serial = f.tab_serial.wrapping_add(1)
+    f.targets[t].tab_order = f.tab_serial
+    f.targets[t].display_owner = base.own(home)
+    let desk = win.clone()
+    desk.t = f.tab_serial
+    if !separate {
+        for i in 0..f.targets.len() {
+            if i==t || !f.targets[i].live || !f.targets[i].active_tab || f.targets[i].ctx!=f.targets[t].ctx || f.targets[i].desktop_window.t==0 { continue }
+            desk = f.targets[i].desktop_window.clone()
+            break
+        }
+    }
+    f.targets[t].desktop_window = move desk
+    f.targets[t].active_tab = !background
+    if background { sync_window(mut f,t) } else { activate_tab(mut f,t) }
+}
+
+priv fn closed_tab(mut f:Front,t:u32) needs { std.sys.Poll, Sys } {
+    let win = f.targets[t].desktop_window.t
+    if !f.targets[t].active_tab || win==0 { return }
+    for i in 0..f.targets.len() {
+        if f.targets[i].live && i!=t && f.targets[i].desktop_window.t==win { activate_tab(mut f,i.to_u32());return }
+    }
+}
+
+priv fn desktop_command(mut f:Front,s:u32,method:str,v:std.json.Value) -> str needs { std.sys.Host, Sys } fails { CdpError } {
+    let peer = f.sessions[s].peer
+    let home = find_context(f,f.peers[peer].home) ?? fail cdp_fail("Unknown browser context")
+    if method == "Emulation.getScreenInfos" {
+        let extra = !f.contexts[home].screens.is_empty()
+        let info:Vec<str> = [display_json(primary_display(f),extra)]
+        for d in f.contexts[home].screens { info.push(display_json(d,true)) }
+        return "{\"screenInfos\":[${std.text.join(info,",")}]}"
+    }
+    if method == "Emulation.addScreen" {
+        if f.contexts[home].screens.len()>=32 { fail cdp_fail("Too many displays") }
+        let d = add_display(v,hex_id())?
+        let json = display_json(d,true)
+        f.contexts[home].screens.push(move d)
+        return "{\"screenInfo\":$json}"
+    }
+    if method == "Emulation.removeScreen" {
+        let id = j_str(v,"screenId")
+        let i = f.contexts[home].screens.find_index({ d => d.id==id }) ?? fail cdp_params("Unknown secondary screen")
+        let _ = try f.contexts[home].screens.remove(i)
+        for t in 0..f.targets.len() {
+            if f.targets[t].live && f.targets[t].display_owner==f.contexts[home].id { sync_window(mut f,t.to_u32()) }
+        }
+        return "{}"
+    }
+    let t = 0u32
+    if method == "Browser.getWindowForTarget" || method == "Page.bringToFront" {
+        if method=="Browser.getWindowForTarget" && j_has(v,"targetId") { t=need_target(f,s,v)? }
+        else if f.sessions[s].kind is .Page | .Tab { t=f.sessions[s].target }
+        else { fail cdp_params("Missing page target") }
+    } else {
+        let id = j_num(v,"windowId",0.0)
+        if !(id>0.0 && id<=4294967295.0) { fail cdp_params("Invalid window id") }
+        let i = f.targets.find_index({ target => target.live && target.desktop_window.t.to_f64()==id && sees(f,peer,target.ctx) }) ?? fail cdp_fail("Browser window not found")
+        t = i.to_u32()
+    }
+    if method=="Page.bringToFront" { activate_tab(mut f,t);return "{}" }
+    let w = f.targets[t].desktop_window.clone()
+    if w.t==0 { fail cdp_fail("Target has no window") }
+    if method=="Browser.getWindowForTarget" || method=="Browser.getWindowBounds" {
+        let rect = placed(w,display_at(f,home,w))
+        let prefix = if method=="Browser.getWindowForTarget" { "\"windowId\":${w.t}," } else { "" }
+        return "{$prefix\"bounds\":${browser_bounds(rect)}}"
+    }
+    let bounds = if method=="Browser.setContentsSize" { v.clone() } else { j_at(v,"bounds") }
+    let win = parse_bounds(bounds,w)?
+    for i in 0..f.targets.len() {
+        if f.targets[i].live && f.targets[i].desktop_window.t==win.t && sees(f,peer,f.targets[i].ctx) {
+            f.targets[i].desktop_window = win.clone()
+            sync_window(mut f,i.to_u32())
+        }
+    }
+    "{}"
+}
+
+priv fn apply_desktop(mut c:Cdp,mut p:web.Page,v:std.json.Value) {
+    let w = j_at(v,"bounds")
+    let hidden = j_bool(v,"hidden",false)
+    let changed = p.host.tools.minimized != hidden
+    p.host.tools.minimized = hidden
+    p.host.tools.window_x = j_num(w,"left",0.0).to_i32()
+    p.host.tools.window_y = j_num(w,"top",0.0).to_i32()
+    c.actual_screen = .Some(base.Size { w:j_num(v,"screenWidth",800.0).to_f32(), h:j_num(v,"screenHeight",600.0).to_f32() })
+    if !c.override_screen { let screen = c.actual_screen.clone(); set_desktop(mut c, mut p, screen) }
+    c.config.width = j_num(w,"width",800.0).to_u32()
+    c.config.height = j_num(w,"height",600.0).to_u32()
+    p.host.tools.outer_size = .Some(base.Size { w:c.config.width.to_f32(),h:c.config.height.to_f32() })
+    if !c.override_size {
+        let scale = p.host.o.scale
+        resize(mut c,mut p,c.config.width.to_f32(),c.config.height.to_f32(),scale)
+    }
+    if changed && p.host.view.scripts.realm != web.NO_SLOT && p.open_heap(p.top) is .Some(h) {
+        let doc = p.runtimes[h.ix].host.doc.root
+        let target = web.node_target(p.runtimes[h.ix].host.doc,doc)
+        let _ = web.fire_event(mut p.runtimes[h.ix],target,"visibilitychange",true,false,false)
+        p.close_heap(h)
+    }
+}

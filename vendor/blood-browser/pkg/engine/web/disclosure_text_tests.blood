@@ -1,0 +1,21 @@
+namespace web
+
+test "DOM: innerText skips locked content and includes a visible disclosure slot" {
+    let markup = "<div id=a>Start<details><summary>More</summary>body<i id=x>tail</i></details>End</div>"
+    verify_page(markup, "doc.getElementById('a').innerText.replace(/\\n/g,'|')", "Start|More|End")?
+    verify_page(markup, "doc.getElementById('x').innerText", "")?
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<!doctype html><style>details::details-content{content-visibility:visible}</style>$markup")
+    assert run(mut rt,"a.innerText.replace(/\\n/g,'|')") == "Start|More|bodytail|End"
+    verify_page("<div id=a>First<span style='content-visibility:hidden;display:inline-block'>skip</span>Last</div>", "doc.getElementById('a').innerText", "FirstLast")?
+}
+
+/// Answers of Chrome 151. The children of a shadow host are in the text where a slot shows them.
+test "innerText leaves out children of a shadow host that no slot shows" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<!doctype html><div id=q>before<div id=h1>text<p id=p1>none <b>b</b></p></div>after</div><div id=h2>raw<p slot=a id=p2>named</p><p id=p3>plain</p></div><div id=h3><p id=p4>hidden slot</p></div><div id=h4><p id=p5 slot=in>inner</p></div>")
+    let _ = run(mut rt,"{const S=(e,h)=>{e.attachShadow({mode:'closed'}).innerHTML=h};S(h1,'<i>shadow</i>');S(h2,'<slot name=a></slot>');S(h3,'<div style=\"display:none\"><slot></slot></div>');S(h4,'<slot name=in style=\"display:none\"></slot>')}")
+    assert run(mut rt,"[q,h1,p1,p1.firstElementChild,h2,p2,p3,h3,p4,h4,p5].map(e=>e.innerText.replace(/\\n/g,'|')).join()") == "before|after,,none b,b,named,named,plain,,hidden slot,,inner"
+}

@@ -1,0 +1,99 @@
+namespace app
+
+/// A binding only carries strings. Keep the actual argument in its own world
+/// until the next checkpoint, so functions, nodes and handles retain identity.
+priv struct ChannelBinding {
+    name: str
+    world: str
+}
+
+priv fn channel_install(mut c: Cdp, mut p: web.Page, world: str) -> str fails { DriverError } {
+    for b in c.driver.channels { if b.world == world { return b.name.clone() } }
+    if c.driver.channels.len() >= 64 { fail wd_error("unknown error", "Too many channel worlds") }
+    let name = "__channel_${c.fresh_id()}"
+    let json = "{\"name\":${q(name)},\"executionContextName\":${q(world)}}"
+    let opts = std.json.Value.parse(json) ?? fail invalid_arg("Invalid sandbox")
+    let _ = runtime_command(mut c, mut p, 0, 0, "Runtime.addBinding", opts) ?? fail script_error("Cannot install channel")
+    c.driver.channels.push(ChannelBinding { name: name.clone(), world: base.own(world) })
+    name
+}
+
+priv fn channel_code(binding: str, v: std.json.Value) -> str fails { DriverError } {
+    validate_serialization(v)?
+    let name = wd_string(v, "channel")?
+    if v.get_view("ownership").is_some() && !(j_str(v,"ownership") is "none" | "root") { fail invalid_arg("Unknown ownership") }
+    let own = j_str(v,"ownership") == "root"
+    let depth = j_at(j_at(v, "serializationOptions"), "maxObjectDepth").as_u64() ?? 48
+    let opts = node_options(v)
+    // Put data only in quoted literals. Use a single shared FIFO per world.
+    "((send) => value => { const queue = send.queue || (send.queue = []); if (queue.length >= 4096) throw Error('Channel queue full'); queue.push(value); send(${q("{\"channel\":${q(name)},\"own\":$own,\"depth\":$depth,\"domDepth\":${opts.depth},\"shadow\":${q(opts.shadow)}}")}); })(globalThis[${q(binding)}])"
+}
+
+priv fn channel_arg(c: Cdp, mut rt: js.Runtime, mode: ScriptMode, v: std.json.Value) -> js.Value fails { DriverError } {
+    let i = c.worlds.find_index({ w => w.id == mode.world }) ?? fail no_frame()
+    let name = c.worlds[i].name.clone()
+    let k = c.driver.channels.find_index({ b => b.world == name }) ?? fail script_error("No channel binding")
+    let code = channel_code(c.driver.channels[k].name, v)?
+    rt.eval_script(code, "") ?? fail script_error("Cannot create channel")
+}
+
+priv fn channel_value(mut c: Cdp, mut rt: js.Runtime, mode: ScriptMode, binding: str) -> str fails { DriverError } {
+    let fn_value = rt.get_str(rt.global(), binding) ?? fail script_error("Missing channel")
+    let queue = rt.get_str(fn_value, "queue") ?? fail script_error("Missing queue")
+    let shift = rt.get_str(queue, "shift") ?? fail script_error("Missing shift")
+    let x = rt.call(shift, queue, []) ?? fail script_error("Empty queue")
+    let seen: Vec<u64> = []
+    let budget: u64 = 100000
+    script_value(mut c, mut rt, mode, x, mut seen, mut budget)?
+}
+
+priv fn channel_events(mut c: Cdp, mut p: web.Page) {
+    if !p.host.tools.events.is_empty() { file_dialogs(mut c,mut p) }
+    if !p.host.tools.prompts.is_empty() { device_prompts(mut c,mut p) }
+    // A new window's messages wait until there is somebody to tell.
+    if c.driver.session == 0 || c.driver.channels.is_empty() || p.host.tools.events.is_empty() { return }
+    let calls: Vec<(u32,str,str)> = []
+    // A popup shares its channels' names with its opener: each takes what was said in its own window.
+    let mine: Set<u32> = Set.new()
+    for e in p.host.tools.events { if e is .Binding { doc, .. } && p.host.window_of(doc) == c.window { mine.insert(doc) } }
+    p.host.tools.events.retain { e =>
+        let keep = true
+        if e is .Binding { doc, name, payload, .. } && mine.contains(doc) && c.driver.channels.any({ b => b.name == name }) {
+            calls.push((doc, name.clone(), payload.clone()))
+            keep = false
+        }
+        keep
+    }
+    for call in calls {
+        let v = std.json.Value.parse(call.2) ?? continue
+        let channel = j_str(v, "channel")
+        let k = c.driver.channels.find_index({ b => b.name == call.1 }) ?? continue
+        let frame = c.frame_of_doc(call.0)
+        let i = c.worlds.find_index({ w => w.live && w.frame == frame && w.name == c.driver.channels[k].world }) ?? continue
+        let world = c.worlds[i].id
+        let mode = ScriptMode { frame, world, bidi: true, nodes: NodeOptions { depth: std.num.min(48,j_at(v,"domDepth").as_u64() ?? 0), shadow: j_str(v,"shadow") }, own: j_bool(v,"own",false), depth: j_at(v,"depth").as_u64() ?? 48 }
+        let h = open_context(c,mut p,world) ?? continue
+        p.runtimes[h.ix].set_deadline(std.perf.now_ns() + 1000000000)
+        let data = channel_value(mut c, mut p.runtimes[h.ix], mode, call.1) ?? ""
+        p.runtimes[h.ix].set_deadline(0)
+        p.close_heap(h)
+        if data == "" { continue }
+        let info = "{\"channel\":${q(channel)},\"data\":$data,\"source\":{\"realm\":\"${c.id}.$world\",\"context\":${q(c.frames[frame].id)}}}"
+        c.emit_to(c.driver.session, "Driver.message", info)
+    }
+}
+
+/// The arguments of a console call by value, as BiDi has them: null for one that can't be read.
+priv fn log_values(mut c: Cdp, mut rt: js.Runtime, doc: u32, world: u32, args: [js.Root]) -> str {
+    let mode = ScriptMode { frame: c.frame_of_doc(doc), world, bidi: true, own: false, depth: 48 }
+    let out: Vec<str> = []
+    rt.set_deadline(std.perf.now_ns() + 1000000000)
+    for a in args {
+        let seen: Vec<u64> = []
+        let budget: u64 = 5000
+        let v = rt.rooted(a)
+        out.push(script_value(mut c, mut rt, mode, v, mut seen, mut budget) ?? "null")
+    }
+    rt.set_deadline(0)
+    "[${std.text.join(out,",")}]"
+}

@@ -1,0 +1,247 @@
+namespace layout
+
+priv fn add_label(mut d:dom.Document,p:base.NodeId,tag:str,value:str) -> base.NodeId {
+    let n = d.create_element(tag)
+    let t = d.create_text(value)
+    d.append(n,t)
+    d.append(p,n)
+    n
+}
+
+test "append to block and table reuses shaped text and solved lines without stale columns" {
+    for table in [true,false] {
+        let d = dom.Document.new()
+        let root = d.create_element(if table { "table" } else { "div" })
+        d.append(d.root,root)
+        let e = css.Engine.new(css.Media {})
+        e.set_sheets([css.parse_sheet("div{width:120px}p{margin:7px 0 -3px}td{padding:1px}","")])
+        let db = fonts.FontDb.new()
+        let o = Options { viewport:base.Size { w:290.0,h:120.0 } }
+        let s = e.style_all(mut d)
+        let t = run(d,s,mut db,Map.new(),o)
+        for i in 0..18 {
+            let item = if table { d.create_element("tr") } else { root }
+            if table { d.append(root,item) }
+            let _ = add_label(mut d,item,if table { "td" } else { "p" },
+                if i == 13 { "Superlongunbreakableword" } else { "a line of text with more words" })
+            if table { let _ = add_label(mut d,item,"td","number $i") }
+            s = e.style_all(mut d)
+            t.relayout(d,s,mut db,Map.new(),o)
+            let full = run(d,s,mut db,Map.new(),o)
+            assert t.matches_layout(full)
+            if i == 11 {
+                assert t.reused_text >= 10
+                assert t.reused_lines >= 10
+            }
+        }
+    }
+}
+
+test "size and content changes invalidate the right level of the text cache" {
+    let d = dom.Document.new()
+    let root = d.create_element("main")
+    d.append(d.root,root)
+    let a = add_label(mut d,root,"div","words to wrap and shift")
+    let b = add_label(mut d,root,"div","more words to wrap and shift")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:140.0,h:100.0 } }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    for value in ["height:20px","height:20px;width:50px","float:left;width:30px","letter-spacing:1px","position:absolute","contain:layout","overflow:hidden"] {
+        d.set_attr(a,base.atom.STYLE,value)
+        s = e.style_all(mut d)
+        t.relayout(d,s,mut db,Map.new(),o)
+        assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+    }
+    let child = d.at(b).first
+    d.set_text(child,"changed")
+    s = e.style_all(mut d)
+    t.relayout(d,s,mut db,Map.new(),o)
+    assert t.reused_text == 1
+    assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+    db.version += 1
+    t.relayout(d,s,mut db,Map.new(),o)
+    assert t.reused_text == 0
+}
+
+test "differential reflow with random tree, style, text, table and float changes" (seed:u64) {
+    check_edits(seed)
+}
+
+test "converging text styles retain another paragraph's discretionary hyphen width" {
+    check_edits(374)
+}
+
+priv fn check_edits(seed:u64) {
+    let rng = seed
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.25,h:200.0 } }
+    let modes = ["","overflow:hidden;height:53px","contain:layout","display:flex;flex-wrap:wrap",
+        "display:grid;grid-template-columns:1fr 2fr","position:relative","display:table","column-count:2"]
+    let props = ["","width:80px","width:80px;overflow:hidden","position:fixed;top:7px;width:63px",
+        "position:absolute;top:5px;width:55px","float:left","clear:both","position:sticky;top:1px",
+        "margin:8px 0 -12px","font-size:0","line-height:1.75","display:table-cell","white-space:nowrap;text-overflow:ellipsis;overflow:hidden;width:40px"]
+    let words = ["abc def ghi jkl mno","one two","abc","\t","x y\nz","soft\u{AD}hyphen","עברי","漢字","  ","åbc def"]
+    let nodes:Vec<base.NodeId> = []
+    for _ in 0..10 { nodes.push(add_label(mut d,root,"div","words to wrap and some more words")) }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    for _ in 0..50 {
+        let n = nodes[draw(mut rng,nodes.len())]
+        let k = draw(mut rng,270)
+        match draw(mut rng,9) {
+            0 => d.set_attr(root,base.atom.STYLE,modes[draw(mut rng,modes.len())])
+            1 => { let first = d.at(n).first; d.set_text(first,words[draw(mut rng,words.len())]) }
+            2 => d.append(root,n)
+            3 => d.remove(n)
+            4 => d.set_attr(n,base.atom.STYLE,props[draw(mut rng,props.len())])
+            _ => {
+                let v = d.attr(n,base.atom.STYLE) ?? ""
+                let property = ["color:red","left:${k}px","padding-left:${k}.75px","width:${k}px"][draw(mut rng,4)]
+                let edit = "$v;$property"
+                d.set_attr(n,base.atom.STYLE,edit)
+            }
+        }
+        e.restyle(mut d,mut s)
+        if !t.try_update(d,s) && !t.try_reflow(d,s,mut db,Map.new(),o) {
+            t.relayout(d,s,mut db,Map.new(),o)
+        }
+        assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+    }
+}
+
+test "size-adjusted, vertical and small-cap labels do not reuse an ordinary shaped run" {
+    let d = dom.Document.new()
+    let x = d.create_element("div")
+    d.append(d.root,x)
+    let label = add_label(mut d,x,"div","words to wrap")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:180.0,h:120.0 } }
+    let s = e.style_all(mut d)
+    let tree = run(d,s,mut db,Map.new(),o)
+    tree.relayout(d,s,mut db,Map.new(),o)
+    for value in ["zoom:2","font-size-adjust:0.6","writing-mode:vertical-rl","font-variant-caps:small-caps"] {
+        d.set_attr(label,base.atom.STYLE,value)
+        s = e.style_all(mut d)
+        tree.relayout(d,s,mut db,Map.new(),o)
+        assert tree.matches_layout(run(d,s,mut db,Map.new(),o))
+        assert tree.reused_text == 0
+        d.remove_attr(label,base.atom.STYLE,.None)
+        s = e.style_all(mut d)
+        tree.relayout(d,s,mut db,Map.new(),o)
+        assert tree.matches_layout(run(d,s,mut db,Map.new(),o))
+        assert tree.reused_text == 0
+    }
+}
+
+test "cold comparison includes published grid tracks and scroll direction" {
+    let d = dom.Document.new()
+    let x = d.create_element("div")
+    d.append(d.root,x)
+    let _ = add_label(mut d,x,"div","one")
+    d.set_attr(x,base.atom.STYLE,"display:grid;grid-template-columns:30px 1fr")
+    let e = css.Engine.new(css.Media {})
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:180.0,h:120.0 } }
+    let tree = run(d,s,mut db,Map.new(),o)
+    let full = run(d,s,mut db,Map.new(),o)
+    assert tree.matches_layout(full)
+    assert !full.grids.is_empty() && !full.grids[0].columns.is_empty()
+    full.grids[0].columns[0] += 1.0
+    assert !tree.matches_layout(full)
+    full.grids[0].columns[0] -= 1.0
+    assert tree.matches_layout(full)
+    full.boxes[1].scroll_back ^= 2
+    assert !tree.matches_layout(full)
+}
+
+test "splicing a row into a table group extends a clipped rowspan" {
+    for span in ["2","0"] {
+        let d = dom.Document.new()
+        let table = d.create_element("table")
+        let group = d.create_element("tbody")
+        let first = d.create_element("tr")
+        d.append(d.root,table)
+        d.append(table,group)
+        d.append(group,first)
+        let cell = add_label(mut d,first,"td","spanning")
+        d.set_attr(cell,base.atom.ROWSPAN,span)
+        let _ = add_label(mut d,first,"td","one")
+        let e = css.Engine.new(css.Media {})
+        let db = fonts.FontDb.new()
+        let o = Options { viewport:base.Size { w:300.0,h:120.0 },retain:true }
+        let s = e.style_all(mut d)
+        let t = run(d,s,mut db,Map.new(),o)
+        let x = t.of_node[cell.ix]
+        assert t.boxes[x].row_span == 1
+
+        let next = d.create_element("tr")
+        let other = add_label(mut d,next,"td","two")
+        d.append(group,next)
+        e.restyle(mut d,mut s)
+        assert t.try_restyle(d,s,mut db,Map.new(),o,[Touched { node:next,at:group }])
+        assert t.spliced && t.of_node[cell.ix] == x
+        assert t.boxes[x].row_span == 2
+        assert t.boxes[t.of_node[other.ix]].col == 1
+        assert t.same_result(run(d,s,mut db,Map.new(),o))
+    }
+}
+
+test "splicing out a preceding cell restores a colspan clipped at the track limit" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    let row = d.create_element("tr")
+    d.append(d.root,table)
+    d.append(table,row)
+    let first = add_label(mut d,row,"td","one")
+    let last = add_label(mut d,row,"td","two")
+    d.set_attr(first,base.atom.COLSPAN,"${TRACK_LIMIT - 1}")
+    d.set_attr(last,base.atom.COLSPAN,"2")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.0,h:120.0 },retain:true }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    let x = t.of_node[last.ix]
+    assert t.boxes[x].col_span == 1
+
+    d.remove(first)
+    e.restyle(mut d,mut s)
+    assert t.try_restyle(d,s,mut db,Map.new(),o,[Touched { node:first,at:row }])
+    assert t.spliced && t.of_node[last.ix] == x
+    assert t.boxes[x].col_span == 2
+    assert t.same_result(run(d,s,mut db,Map.new(),o))
+}
+
+test "splicing the last row out of a table group clears its rectangle" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    let group = d.create_element("tbody")
+    let row = d.create_element("tr")
+    d.append(d.root,table)
+    d.append(table,group)
+    d.append(group,row)
+    let _ = add_label(mut d,row,"td","only row")
+    d.set_attr(group,base.atom.STYLE,"position:relative;left:15px;top:30px")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:40.0,h:10.0 },retain:true }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    let g = t.of_node[group.ix]
+    assert t.boxes[g].h > 0.0
+
+    d.remove(row)
+    e.restyle(mut d,mut s)
+    assert t.try_restyle(d,s,mut db,Map.new(),o,[Touched { node:row,at:group }])
+    assert t.spliced && t.of_node[group.ix] == g
+    assert t.boxes[g].h == 0.0 && t.boxes[g].w == 0.0
+    assert t.same_result(run(d,s,mut db,Map.new(),o))
+}

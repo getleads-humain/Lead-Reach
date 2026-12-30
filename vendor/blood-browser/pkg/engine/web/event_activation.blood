@@ -1,0 +1,253 @@
+namespace web
+
+@derive(Copy)
+priv struct Activation {
+    node: base.NodeId = base.NO_NODE
+    other: base.NodeId = base.NO_NODE
+    checkable: bool = false
+    old: bool = false
+    mixed: bool = false
+    toggle: bool = false
+}
+
+/// `<a>` of SVG with an address.
+priv fn svg_link(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && d.at(n).kind is .Element && d.at(n).ns is .Svg && d.at(n).name == base.atom.A && !SVGURIReference_link(d, n).is_empty() }
+
+priv fn pre_activate(mut rt: js.Runtime, h: Handle, name: str) -> Activation {
+    let c = rt.host.slots.event.cls[h.ix]
+    if name != "click" || c < CLS_MOUSE_EVENT || c > CLS_MOUSE_EVENT_END { return Activation {} }
+    let n = base.NO_NODE
+    for step in rt.host.slots.event.at[h.ix].path {
+        let candidate = step.invocation.as_node()
+        if svg_link(rt.host.doc, candidate) { n = candidate; break }
+        if html_tag(rt.host.doc, candidate) is "input" | "button" | "label" | "a" | "area" | "summary" | "select" | "textarea" {
+            n = candidate
+            break
+        }
+        if !Event_bubbles(rt, h) { break }
+    }
+    if n.is_none() { return Activation {} }
+    let a = Activation { node: n }
+    if !rt.host.doc.is_element(n, base.atom.INPUT) { return a }
+    let t = input_type(rt.host.doc, n)
+    if t == "image" { note_spot(mut rt, h, n) }
+    if !(t is "checkbox" | "radio") { return a }
+    a.checkable = true
+    a.old = HTMLInputElement_checked(rt.host.doc, n)
+    a.mixed = HTMLInputElement_indeterminate(rt, n)
+    a.toggle = t == "checkbox" || !a.old
+    if t == "radio" && !a.old {
+        for other in radio_group(rt.host.doc, n) {
+            if HTMLInputElement_checked(rt.host.doc, other) { a.other = other; break }
+        }
+    }
+    if a.toggle { HTMLInputElement_set_checked(mut rt.host.doc, n, !a.old) }
+    if t == "checkbox" { HTMLInputElement_set_indeterminate(mut rt, n, false) }
+    a
+}
+
+/// An image button sends where it was clicked. A click from the keyboard or a script is at its corner.
+priv fn note_spot(mut rt: js.Runtime, h: Handle, n: base.NodeId) {
+    let x = 0i32
+    let y = 0i32
+    if field_or(mut rt, h, "pointerId", js.Value.int(0)) != js.Value.int(-1) {
+        let b = fresh_box(mut rt.host, n)
+        // As the button itself sees the point, whatever transforms are around it.
+        if b != layout.NONE && turned_back(box_matrix(rt.host, b, layout.NONE)) is .Some(back) {
+            let at = back.apply(MouseEvent_x(mut rt, h).as_num().to_f32(), MouseEvent_y(mut rt, h).as_num().to_f32())
+            let edge = rt.host.view.tree.boxes[b].border
+            x = (at.x - edge.l).to_i32()
+            y = (at.y - edge.t).to_i32()
+        }
+    }
+    let i = field_ix(mut rt.host, n)
+    rt.host.html_api.data[i].spot_x = x
+    rt.host.html_api.data[i].spot_y = y
+}
+
+priv fn input_changed(mut rt: js.Runtime, n: base.NodeId) {
+    let target = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, target, "input", true, false, true)
+    let _ = fire_event(mut rt, target, "change", true, false, false)
+}
+
+priv fn post_activate(mut rt: js.Runtime, a: Activation, allowed: bool, trusted: bool) {
+    let n = a.node
+    if n.is_none() { return }
+    if !allowed {
+        if a.checkable {
+            HTMLInputElement_set_checked(mut rt.host.doc, n, a.old)
+            if a.other.is_some() && radio_group(rt.host.doc, n).contains(a.other) { HTMLInputElement_set_checked(mut rt.host.doc, a.other, true) }
+            HTMLInputElement_set_indeterminate(mut rt, n, a.mixed)
+        }
+        return
+    }
+    if a.checkable {
+        if a.toggle && connected(rt.host.doc, n) { input_changed(mut rt, n) }
+        return
+    }
+    if svg_link(rt.host.doc, n) {
+        let link = SVGURIReference_link(rt.host.doc, n)
+        if rt.host.resolve(link) is .Some(url) {
+            if trusted && opens_tab(rt) && url.starts_with("http") { let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone()); open_apart(mut rt.host, url, false, "", true, policy); return }
+            if !follow_elsewhere(mut rt, n, url) { input_follow(mut rt, url, n, trusted) }
+        }
+        return
+    }
+    match html_tag(rt.host.doc, n) {
+        "summary" => {
+            let p = rt.host.doc.at(n).parent
+            if html_tag(rt.host.doc, p) == "details" && rt.host.doc.find(p, base.atom.SUMMARY) == n {
+                let open = rt.host.doc.has_attr(p, base.atom.OPEN)
+                HTMLDetailsElement_set_open(mut rt, p, !open)
+            }
+        }
+        "label" => {
+            let control = HTMLLabelElement_control(rt.host.doc, n)
+            if control.is_some() && !rt.host.doc.has_attr(control, base.atom.DISABLED) {
+                HTMLOrSVGOrMathMLElement_focus(mut rt, control, FocusOptions {})
+                synthetic_click(mut rt, control, trusted)
+            }
+        }
+        "input" | "button" => {
+            let t = if rt.host.doc.is_element(n, base.atom.INPUT) { input_type(rt.host.doc, n) } else { HTMLButtonElement_type(rt.host.doc, n) }
+            if t == "file" && rt.host.tools.on && take_activation(mut rt.host) {
+                let many = rt.host.doc.has_attr(n, base.atom.MULTIPLE)
+                let doc = rt.host.at
+                rt.host.tools.events.push(.Chooser { doc, node: n, many })
+            }
+            html_activate_button(mut rt, n)
+        }
+        "a" | "area" => {
+            if rt.host.doc.has_attr(n, base.atom.HREF) && rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) {
+                if rt.host.doc.has_attr(n, base.atom.DOWNLOAD) && nav_object(rt).is_some() {
+                    let name = base.own(ha(rt.host.doc, n, "download"))
+                    if !(navigate_turn(mut rt, NavAsk { url: url.clone(), source: n, user: trusted, download: .Some(move name) }) ?? false) { return }
+                }
+                if rt.host.tools.on && rt.host.doc.has_attr(n, base.atom.DOWNLOAD) {
+                    if rt.host.tools.downloads.len() >= 128 { return }
+                    let snapshot: Option<Vec<u8>> = .None
+                    if url.starts_with("blob:") {
+                        if fetch_origin(url) != fetch_origin(rt.host.doc.url) { return }
+                        let key = strip_fragment(url)
+                        let .Some(blob) = rt.host.network.objects.get_view(key) else { return }
+                        let size = blob.data.len()
+                        for link in rt.host.tools.downloads { if link.2 is .Some(bytes) { size += bytes.len() } }
+                        if size > 67_108_864 { return }
+                        snapshot = .Some(blob.data.clone())
+                    }
+                    rt.host.tools.downloads.push((url.clone(), base.own(ha(rt.host.doc, n, "download")), move snapshot))
+                    return
+                }
+                if trusted && opens_tab(rt) && url.starts_with("http") { let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone()); open_apart(mut rt.host, url, false, "", true, policy); return }
+                if follow_elsewhere(mut rt, n, url) { return }
+                input_follow(mut rt, url, n, trusted)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the click that runs asks for a page of its own: with Ctrl, Cmd or Shift held. Only a client
+/// can say that they are.
+priv fn opens_tab(rt: js.Runtime) -> bool { rt.host.tools.on && rt.host.events.input.mods & 11 != 0 }
+
+/// The middle button opens links the same way.
+priv fn middle_click(mut rt: js.Runtime, on: base.NodeId) {
+    let n = on
+    while n.is_some() && !(html_tag(rt.host.doc, n) is "a" | "area" && rt.host.doc.has_attr(n, base.atom.HREF)) { n = rt.host.doc.at(n).parent }
+    if n.is_none() || !rt.host.tools.on { return }
+    if rt.host.resolve(ha(rt.host.doc, n, "href")) is .Some(url) {
+        if url.starts_with("http") {
+            let policy = navigation_referrer_policy(rt.host.doc, n, rt.host.view.referer_policy.clone())
+            open_apart(mut rt.host, url, false, "", true, policy)
+        }
+    }
+}
+
+pub fn synthetic_click(mut rt: js.Runtime, n: base.NodeId, trusted: bool) {
+    let ui = UIEventInit { base: EventInit { bubbles: true, cancelable: true, composed: true } }
+    let mouse = MouseEventInit { base: EventModifierInit { base: move ui } }
+    let h = PointerEvent_new(mut rt, "click", PointerEventInit { base: move mouse, pointer_id: -1 })
+    let target = node_target(rt.host.doc, n)
+    let _ = dispatch_event(mut rt, target, h, trusted)
+}
+
+priv fn input_follow(mut rt: js.Runtime, url: str, source: base.NodeId, user: bool) {
+    if is_script_url(url) {
+        let here = rt.host.at
+        send_script_url(mut rt.host, here, url)
+        return
+    }
+    let old = rt.host.doc.url.clone()
+    let same = fragment_only(old, url)
+    let kind: NavigationType = if old == url { .Replace } else { .Push }
+    let ask = NavAsk { kind, url: base.own(url), same, hash: same, source, user }
+    if same {
+        let _ = navigate_turn(mut rt, ask) catch { js.Throw { v } => { report_event_error(mut rt, v); false } }
+    } else if url.starts_with("https://") || url.starts_with("http://") || url == "about:blank" || (old.starts_with("file:") && url.starts_with("file:")) {
+        // The event for a download has been.
+        if !rt.host.doc.has_attr(source, base.atom.DOWNLOAD) && !(navigate_turn(mut rt, ask) ?? false) { return }
+        // Navigation replaces the runtime. Never start it on a listener's stack.
+        let policy = navigation_referrer_policy(rt.host.doc, source, rt.host.view.referer_policy.clone())
+        let from = NavigationSource { doc: rt.host.at, url: rt.host.doc.url.clone(), policy }
+        rt.host.events.navigation = .Some((base.own(url), from))
+        rt.host.view.arrival = .Auto
+        rt.host.view.initiator = rt.host.at
+    }
+}
+
+priv fn input_submit(mut rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) {
+    // With no default button, a second blocking field prevents implicit submission.
+    if submitter.is_none() {
+        let root = html_tree_root(rt.host.doc, form)
+        let at = root
+        let found = false
+        while at.is_some() {
+            if rt.host.doc.is_element(at, base.atom.INPUT) && form_owner(rt.host.doc, at) == form {
+                let typ = input_type(rt.host.doc, at)
+                if typ is "text" | "search" | "url" | "tel" | "email" | "password" | "date" | "month" | "week" | "time" | "datetime-local" | "number" {
+                    if found { return }
+                    found = true
+                }
+            }
+            at = rt.host.doc.next_in(at, root)
+        }
+    }
+    submit_form(mut rt, form, submitter, true)
+}
+
+priv fn input_close_dialog(mut rt: js.Runtime, n: base.NodeId) {
+    HTMLDialogElement_close(mut rt, n, .None)
+}
+
+/// Several changes before the task runs share a single notification, from
+/// the first old state to the current one. This includes detached details.
+priv fn queue_details(mut rt: js.Runtime, n: base.NodeId, was_open: bool) {
+    if !rt.host.doc.is_element(n, base.atom.DETAILS) || rt.host.events.details.contains(n.ix) || rt.host.view.scripts.unfolded.contains(n.ix) { return }
+    rt.host.events.details.insert(n.ix, was_open)
+    rt.host.schedule(.Details, n.ix, 0, false)
+}
+
+priv fn notify_details(mut rt: js.Runtime, ix: u32) {
+    let changed = rt.host.events.details.remove(ix)
+    let fresh = rt.host.view.scripts.unfolded.contains(ix)
+    if fresh { rt.host.view.scripts.unfolded.retain { x => x != ix } }
+    let was_open = changed ?? false
+    if changed.is_none() && !fresh { return }
+    if ix >= rt.host.doc.nodes.len() { return }
+    let node = base.NodeId { ix }
+    // Fragment parsing can put the node in a template after queuing its task.
+    if in_template(rt.host, node) {
+        if fresh { let _ = rt.host.view.scripts.template_details.insert(ix) }
+        return
+    }
+    // A detached toggle also satisfies any notification deferred by a template.
+    let _ = rt.host.view.scripts.template_details.remove(ix)
+    let open = rt.host.doc.has_attr(node, base.atom.OPEN)
+    let h = ToggleEvent_new(mut rt, "toggle", ToggleEventInit {
+        old_state: if was_open { "open" } else { "closed" }, new_state: if open { "open" } else { "closed" }
+    })
+    let r = node_target(rt.host.doc, node)
+    let _ = dispatch_event(mut rt, r, h, true)
+}

@@ -1,0 +1,152 @@
+namespace layout
+
+test "missing inline images with alt text size to icon and label until loaded" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let small = style(.Inline)
+    small.width = px(60.0)
+    small.aspect_ratio = 0.5
+    small.aspect_auto = true
+    let a = element(mut p,root,"img",small.clone())
+    let b = element(mut p,root,"img",move small)
+    p.doc.set_attr(base.NodeId { ix:a },base.atom.ALT,"A")
+    let t = solve(p)
+    assert rect(t,a).w > 16.0 && rect(t,a).w < 40.0 && rect(t,a).h == 20.0
+    assert rect(t,b).w == 60.0 && rect(t,b).h == 120.0
+    p.images.insert(a,Replaced { w:80.0,h:40.0,ratio:2.0 })
+    let loaded = solve(p)
+    assert rect(loaded,a).w == 60.0 && rect(loaded,a).h == 30.0
+}
+
+test "missing image icon reserves space unless explicitly decorative" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let label = element(mut p,root,"img",style(.Inline))
+    let icon = element(mut p,root,"img",style(.Inline))
+    let blank = element(mut p,root,"img",style(.Inline))
+    for n in [label,icon,blank] {
+        p.doc.set_attr(base.NodeId { ix:n },base.atom.SRC,"missing")
+    }
+    p.doc.set_attr(base.NodeId { ix:label },base.atom.ALT,"A")
+    p.doc.set_attr(base.NodeId { ix:blank },base.atom.ALT,"")
+    let t = solve(p)
+    assert rect(t,icon).w == 16.0 && rect(t,icon).h == 16.0
+    assert rect(t,blank).w == 0.0
+    assert rect(t,label).y + 15.0 == rect(t,icon).y + 16.0
+}
+
+test "a missing picture that is a block fills its line, and an icon alone ignores a single side" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let block = element(mut p,root,"img",style(.Block))
+    p.doc.set_attr(base.NodeId { ix:block },base.atom.ALT,"A")
+    let titled = element(mut p,root,"img",style(.InlineBlock))
+    p.doc.set_attr(base.NodeId { ix:titled },base.atom.TITLE,"A")
+    let tall = style(.Inline)
+    tall.height = px(48.0)
+    let icon = element(mut p,root,"img",move tall)
+    let ratio = style(.Block)
+    ratio.width = px(50.0)
+    ratio.aspect_ratio = 0.5
+    let shaped = element(mut p,root,"img",move ratio)
+    p.doc.set_attr(base.NodeId { ix:shaped },base.atom.ALT,"A")
+    let both = style(.Inline)
+    both.width = px(40.0)
+    both.height = px(48.0)
+    let sized = element(mut p,root,"img",move both)
+    for n in [block,titled,icon,sized] { p.doc.set_attr(base.NodeId { ix:n },base.atom.SRC,"missing") }
+    let t = solve(p)
+    assert rect(t,block).w == rect(t,root).w && rect(t,block).h == 20.0
+    assert rect(t,titled).w > 16.0
+    assert rect(t,icon).w == 16.0 && rect(t,icon).h == 16.0
+    assert rect(t,shaped).h == 100.0
+    assert rect(t,sized).w == 40.0 && rect(t,sized).h == 48.0
+}
+
+test "missing block and flex images retain an alt line and respect specified sizes" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let wide = element(mut p,root,"img",style(.Block))
+    let flex = style(.Flex)
+    flex.flex_direction = .Column
+    flex.align_items = .Center
+    let row = add(mut p,root,move flex)
+    let s = style(.Block)
+    s.width = px(120.0)
+    let child = element(mut p,row,"img",move s)
+    for n in [wide,child] { p.doc.set_attr(base.NodeId { ix:n },base.atom.ALT,"Example") }
+    let t = solve(p)
+    assert rect(t,wide).w == 400.0 && rect(t,wide).h == 20.0
+    assert rect(t,child).w == 120.0 && rect(t,child).h == 20.0
+    assert rect(t,row).h == 20.0
+    p.images.insert(child,Replaced { w:240.0,h:120.0,ratio:2.0 })
+    let loaded = solve(p)
+    assert rect(loaded,child).w == 120.0 && rect(loaded,child).h == 60.0
+}
+
+test "quirks mirrors the declared length of a broken image, not its used size" {
+    let p = page()
+    p.doc.quirks = .Yes
+    let root = add(mut p,0,sized(300.0,120.0))
+    let icon = style(.Inline)
+    icon.width = .Len(.Pct(50.0))
+    let a = element(mut p,root,"img",icon.clone())
+    let b = element(mut p,root,"img",move icon)
+    for n in [a,b] { p.doc.set_attr(base.NodeId { ix:n },base.atom.SRC,"missing") }
+    p.images.insert(b,Replaced { w:20.0,h:10.0,ratio:2.0 })
+    let q = solve(p)
+    assert rect(q,a).w == 150.0 && rect(q,a).h == 60.0
+    assert rect(q,b).w == 150.0 && rect(q,b).h == 75.0
+    p.doc.quirks = .Limited
+    let limited = solve(p)
+    assert rect(limited,a).w == 16.0 && rect(limited,a).h == 16.0
+}
+
+test "empty src does not draw an icon and broken block image fills the available width" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let a = element(mut p,root,"img",style(.Block))
+    p.doc.set_attr(base.NodeId { ix:a },base.atom.SRC,"")
+    let t = solve(p)
+    assert rect(t,a).w == 400.0 && rect(t,a).h == 0.0
+}
+
+test "a failed picture with both sides given holds its container open, whatever share it may have of it" {
+    for x in [(true, 250.0f32), (false, 230.0)] {
+        let p = page()
+        let s = style(.Block)
+        s.width = px(230.0)
+        let root = add(mut p,0,move s)
+        let f = style(.Block)
+        f.float = .Left
+        let float = add(mut p,root,move f)
+        let i = style(.Inline)
+        i.width = px(250.0)
+        i.height = px(250.0)
+        i.max_width = .Len(.Pct(100.0))
+        let img = element(mut p,float,"img",move i)
+        p.doc.set_attr(base.NodeId { ix:img },base.atom.SRC,"x.png")
+        if !x.0 { p.images.insert(img,Replaced { w:250.0,h:250.0,ratio:1.0 }) }
+        let t = solve(p)
+        assert rect(t,float).w == x.1 && rect(t,img).w == x.1
+    }
+}
+
+test "the words of a picture that didn't come break like text, after a small icon" {
+    let wide = 0.0f32
+    for x in [(400.0f32, 1.0f32, 0.0f32), (0.0, 3.0, 0.0), (400.0, 3.0, 1.0)] {
+        let p = page()
+        let s = style(.Block)
+        s.width = if x.0 > 0.0 { px(x.0) } else { .MinContent }
+        let root = add(mut p,0,move s)
+        let i = style(.Inline)
+        if x.2 > 0.0 { i.max_width = px(x.2) }
+        let img = element(mut p,root,"img",move i)
+        p.doc.set_attr(base.NodeId { ix:img },base.atom.SRC,"x.png")
+        p.doc.set_attr(base.NodeId { ix:img },base.atom.ALT,"aaaaaaaa bbbbbbbb cccccccc")
+        let t = solve(p)
+        let line = p.s.texts[0].size
+        if x.1 == 1.0 { wide = rect(t,img).w; assert wide > 40.0 && rect(t,img).h <= line * 2.0 }
+        else { assert rect(t,img).w < wide && rect(t,img).h >= x.1 * 16.0 }
+    }
+}

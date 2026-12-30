@@ -1,0 +1,47 @@
+namespace paint.probe
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--decode" { return decode_probe() }
+    if args.len() < 3 { return 2 }
+    let bytes = std.sys.Fs.read(args[0]) ?? return 3
+    let doc = html.parse(bytes,html.Options { charset: "utf-8" })
+
+    let db = fonts.FontDb.new()
+    let file = std.sys.Fs.read(args[2]) ?? return 4
+    db.add_file(args[2],move file)
+    let bench = args.len() > 3
+    let w: f32 = if bench { 1280.0 } else { 360.0 }
+    let h: f32 = if bench { 720.0 } else { 240.0 }
+    let engine = css.Engine.new(css.Media { width: w, height: h })
+    let sheets: Vec<css.Sheet> = []
+    for node in doc.nodes {
+        if node.name == base.atom.STYLE && node.first.is_some() { sheets.push(css.parse_sheet(doc.at(node.first).text,"")) }
+    }
+    engine.set_sheets(move sheets)
+    let styles = engine.style_all(mut doc)
+    let tree = layout.run(doc,styles,mut db,Map.new(),layout.Options { viewport: base.Size { w,h } })
+    let options = paint.Options { clip: base.Rect { x: 0.0,y: 0.0,w,h } }
+    let cache = paint.Cache.new()
+    let images = paint.Images.new()
+    let bm = paint.render_with(mut cache,tree,doc,styles,mut db,images,options)
+    if bench {
+        let start = std.sys.Clock.now()
+        for _ in 0..40 { bm = paint.render_with(mut cache,tree,doc,styles,mut db,images,options) }
+        let ms = (std.sys.Clock.now()-start).to_f64()/40_000_000.0
+        let im = image.Image { w: bm.w, h: bm.h, pixels: bm.px.clone() }
+        let t = std.sys.Clock.now()
+        let bytes: u64 = 0
+        for _ in 0..10 { bytes += (image.png_encode(im) ?? return 5).len() }
+        let enc = (std.sys.Clock.now()-t).to_f64()/10_000_000.0
+        let t2 = std.sys.Clock.now()
+        let size: u64 = 0
+        for _ in 0..10 { size += (paint.png_encode(bm.clone()) ?? return 7).len() }
+        let fast = (std.sys.Clock.now()-t2).to_f64()/10_000_000.0
+        let report = "${tree.boxes.len()} boxes, ${tree.runs.len()} runs, warm paint $ms ms, image.png_encode $enc ms, ${bytes/10} bytes, paint.png_encode incl clone $fast ms, ${size/10} bytes\n"
+        std.sys.Stdio.write_out(report) ?? return 6
+    }
+    let png = paint.png_encode(move bm) ?? return 7
+    std.sys.Fs.write(args[1],png) ?? return 8
+    0
+}

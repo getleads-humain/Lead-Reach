@@ -1,0 +1,361 @@
+/// Session cache, record framing and message dispatch. See api.blood for the public interface.
+namespace tls12
+
+/// The message a connection waits for.
+@derive(Copy, Eq)
+priv enum Step {
+    Hello
+    // TLS 1.3 (RFC 8446 A.1)
+    Extensions13, Cert13, Verify13, Fin13
+    // TLS 1.2 (RFC 5246 7.3)
+    Cert12, Key12, Done12, Ccs12, Fin12
+    Connected
+}
+
+/// A session a later connection can take up again.
+priv struct Ticket {
+    priv host: str
+    priv v13: bool
+    priv suite: u64
+    /// The TLS 1.3 pre-shared key, or the TLS 1.2 master secret.
+    priv secret: [u8; 48]
+    priv ticket: Vec<u8>
+    priv issued: i64
+    priv until: i64
+    priv age_add: u32
+    priv not_after: i64
+}
+
+priv const MAX_TICKETS: u64 = 256
+priv const MAX_TICKETS_PER_HOST: u64 = 6
+/// RFC 8446 4.6.1 caps a ticket's life at a week. TLS 1.2 servers often say nothing.
+priv const TICKET_LIFE: i64 = 604800
+priv const TICKET_LIFE_UNSAID: i64 = 7200
+/// The longest handshake message taken. Certificate chains stay far below it.
+priv const MAX_HANDSHAKE: u64 = 131072
+/// Records in a row that carry nothing (empty data, warnings, key updates) before giving up.
+priv const MAX_IDLE: u32 = 64
+
+priv fn discard_ticket(mut cl: Client, i: u64) {
+    wipe(mut cl.tickets[i].secret)
+    let _ = (try cl.tickets.remove(i)).ok()
+}
+
+priv fn save_ticket(mut cl: Client, move t: Ticket) {
+    let same: u64 = 0
+    for old in cl.tickets { if old.host == t.host { same += 1 } }
+    // A new TLS 1.2 ticket replaces the old one; TLS 1.3 tickets are used once, so keep a few.
+    if same > 0 && (!t.v13 || same >= MAX_TICKETS_PER_HOST) {
+        for i in 0u64..cl.tickets.len() {
+            if cl.tickets[i].host == t.host {
+                discard_ticket(mut cl, i)
+                break
+            }
+        }
+    }
+    if cl.tickets.len() >= MAX_TICKETS { discard_ticket(mut cl, 0) }
+    cl.tickets.push(move t)
+}
+
+priv fn take_ticket(mut cl: Client, host: str, now: i64) -> Option<Ticket> {
+    let i = cl.tickets.len()
+    while i > 0 {
+        i -= 1
+        if cl.tickets[i].host != host { continue }
+        let usable = match cl.options.versions {
+            .Both => true
+            .Only13 => cl.tickets[i].v13
+            .Only12 => !cl.tickets[i].v13
+        }
+        if !usable { continue }
+        if cl.tickets[i].until <= now || cl.tickets[i].issued > now {
+            discard_ticket(mut cl, i)
+            continue
+        }
+        if !cl.tickets[i].v13 { return .Some(cl.tickets[i].clone()) }
+        return (try cl.tickets.remove(i)).ok()
+    }
+    .None
+}
+
+priv fn wipe_all(mut c: Conn) {
+    half_wipe(mut c.read)
+    half_wipe(mut c.write)
+    wipe(mut c.seed)
+    wipe(mut c.secret)
+    wipe(mut c.read_secret)
+    wipe(mut c.write_secret)
+    wipe(mut c.resumption)
+    wipe(mut c.shared)
+    c.offer = .None
+    c.hs.zeroize()
+    c.inbox.clear()
+}
+
+priv fn fail_with(mut c: Conn, move e: Error, mut wire: std.bytes.Bytes) {
+    if e.answer != 255 { push_alert(mut c, 2, e.answer, mut wire) }
+    c.error = move e
+    c.state = .Failed
+    wipe_all(mut c)
+}
+
+priv fn push_alert(mut c: Conn, level: u8, code: u8, mut wire: std.bytes.Bytes) {
+    let body: [u8; 2] = [level, code]
+    if c.write.on { half_seal(mut c.write, REC_ALERT, body, mut wire) } else { push_plain(REC_ALERT, 0x0303, body, mut wire) }
+}
+
+/// Send one handshake message, protected once there are keys.
+priv fn push_message(mut c: Conn, msg: [u8], mut wire: std.bytes.Bytes) {
+    if c.write.on { half_seal(mut c.write, REC_HANDSHAKE, msg, mut wire) } else { push_plain(REC_HANDSHAKE, 0x0303, msg, mut wire) }
+}
+
+/// Change our TLS 1.3 key and optionally ask the peer to rotate too (RFC 8446 4.6.3).
+priv fn update_keys(mut c: Conn, request: bool, mut wire: std.bytes.Bytes) {
+    half_seal(mut c.write, REC_HANDSHAKE, [HS_KEY_UPDATE, 0, 0, 1, if request { 1 } else { 0 }], mut wire)
+    half_ratchet(mut c.write, SUITES[c.suite], mut c.write_secret)
+}
+
+priv fn count_idle(mut c: Conn) fails { Error } {
+    c.idle += 1
+    if c.idle > MAX_IDLE { fail broken(AL_UNEXPECTED, "The server keeps sending TLS records that carry nothing.") }
+}
+
+/// The length of the record at the front of `b` with its header, or 0 until the header is there.
+priv fn frame(c: Conn, b: [u8]) -> u64 fails { Error } {
+    if b.len < HEADER {
+        // Only the type can be judged yet.
+        return 0
+    }
+    let n = std.bytes.load_u16_be(b, 3).to_u64()
+    if b[0] < REC_CCS || b[0] > REC_DATA || b[1] != 3 {
+        if c.step is .Hello {
+            let http = b[0] == 'H' && b[1] == 'T' && b[2] == 'T' && b[3] == 'P'
+            fail Error { kind: .Protocol, message: if http { "The server answered in plain HTTP: this port doesn't speak TLS." } else { "The server's answer isn't TLS." } }
+        }
+        fail broken(AL_UNEXPECTED, "The server sent a record that isn't TLS.")
+    }
+    if !c.v13 && !(c.step is .Hello) && b[2] != 3 {
+        fail broken(AL_VERSION, "The server changed the TLS record version after ServerHello.")
+    }
+    let most = if !c.read.on || b[0] == REC_CCS && c.v13 { MAX_PLAIN } else if c.v13 { MAX_PLAIN + 256 } else { MAX_CIPHER }
+    if n > most { fail broken(AL_OVERFLOW, "The server sent a TLS record that is too long.") }
+    HEADER + n
+}
+
+/// Cut the bytes into records. Whole records are read where they lie; only a part is kept.
+priv fn feed(mut c: Conn, mut cl: Client, bytes: [u8], mut plain: std.bytes.Bytes, mut wire: std.bytes.Bytes) fails { Error } {
+    let at: u64 = 0
+    while c.inbox.len() > 0 {
+        let have = c.inbox.len()
+        let whole = frame(c, c.inbox.view_of())?
+        let want = if whole == 0 { HEADER } else { whole }
+        if have < want {
+            let n = std.num.min<u64>(want - have, bytes.len - at)
+            if n == 0 { return }
+            c.inbox.push_bytes(bytes[at..at + n])
+            at += n
+            continue
+        }
+        let rec = std.mem.replace<std.bytes.Bytes>(mut c.inbox, std.bytes.Bytes.new())
+        record(mut c, mut cl, rec.view_of(), mut plain, mut wire)?
+        rec.clear()
+        c.inbox = move rec
+        if c.state is .Closed { return }
+    }
+    while at < bytes.len {
+        let whole = frame(c, bytes[at..bytes.len])?
+        if whole == 0 || whole > bytes.len - at {
+            c.inbox.push_bytes(bytes[at..bytes.len])
+            return
+        }
+        record(mut c, mut cl, bytes[at..at + whole], mut plain, mut wire)?
+        if c.state is .Closed { return }
+        at += whole
+    }
+}
+
+priv fn record(mut c: Conn, mut cl: Client, rec: [u8], mut plain: std.bytes.Bytes, mut wire: std.bytes.Bytes) fails { Error } {
+    let kind = rec[0]
+    if c.write.on && c.write.seq >= RECORD_LIMIT - 1 { fail key_limit() }
+    if c.v13 || c.step is .Hello && !(c.versions is .Only12) {
+        // TLS 1.3 sends one for old middleboxes and it means nothing (RFC 8446 5).
+        if kind == REC_CCS {
+            if c.step is .Connected || rec.len != HEADER + 1 || rec[HEADER] != 1 || c.hs.len() > 0 {
+                fail broken(AL_UNEXPECTED, "The server sent a stray change_cipher_spec.")
+            }
+            count_idle(mut c)?
+            return
+        }
+    }
+    if !c.read.on {
+        match kind {
+            22 => {
+                if rec.len == HEADER { fail broken(AL_UNEXPECTED, "The server sent an empty handshake record.") }
+                c.hs.push_bytes(rec[HEADER..rec.len])
+                messages(mut c, mut cl, mut wire)?
+            }
+            21 => alert(mut c, rec[HEADER..rec.len], mut wire)?
+            20 => change_cipher(mut c, rec[HEADER..rec.len])?
+            _ => fail broken(AL_UNEXPECTED, "The server sent data before the TLS handshake was over.")
+        }
+        return
+    }
+    if c.v13 && kind != REC_DATA { fail broken(AL_UNEXPECTED, "The server sent an unprotected record after the keys were set.") }
+    let mark = plain.len()
+    let inner = half_open(mut c.read, rec, mut plain)?
+    if c.v13 && c.step is .Connected && c.read.seq == REKEY_AFTER { update_keys(mut c, true, mut wire) }
+    if inner == REC_DATA {
+        if !(c.step is .Connected) || c.hs.len() > 0 {
+            plain.truncate(mark)
+            fail broken(AL_UNEXPECTED, "The server sent data in the middle of a TLS handshake.")
+        }
+        if plain.len() == mark { count_idle(mut c)? } else { c.idle = 0 }
+        return
+    }
+    // Anything else was only passing through `plain`.
+    if inner == REC_HANDSHAKE {
+        let empty = plain.len() == mark
+        c.hs.push_bytes(plain.view_range(mark, plain.len()))
+        plain.truncate(mark)
+        if empty { fail broken(AL_UNEXPECTED, "The server sent an empty handshake record.") }
+        messages(mut c, mut cl, mut wire)?
+        return
+    }
+    if inner == REC_ALERT {
+        let body: [u8; 2] = [0, 0]
+        let n = plain.len() - mark
+        if n != 2 {
+            plain.truncate(mark)
+            fail broken(AL_DECODE, "The server sent a TLS alert of the wrong length.")
+        } else {
+            body[0] = plain.byte(mark)
+            body[1] = plain.byte(mark + 1)
+        }
+        plain.truncate(mark)
+        alert(mut c, body, mut wire)?
+        return
+    }
+    plain.truncate(mark)
+    fail broken(AL_UNEXPECTED, "The server sent a TLS record of a type that doesn't belong here.")
+}
+
+priv fn alert(mut c: Conn, body: [u8], mut wire: std.bytes.Bytes) fails { Error } {
+    if body.len != 2 || (c.hs.len() > 0 && c.v13) { fail broken(AL_DECODE, "The server sent a TLS alert that can't be read.") }
+    let level = body[0]
+    let code = body[1]
+    if !c.v13 && level != 1 && level != 2 { fail broken(AL_DECODE, "The server sent an invalid TLS alert level.") }
+    if code == AL_CLOSE {
+        if c.state is .Open && c.step is .Connected {
+            push_alert(mut c, 1, AL_CLOSE, mut wire)
+            c.state = .Closed
+            wipe_all(mut c)
+            return
+        }
+        fail Error { kind: .Alert, message: "The server ended the TLS handshake without a reason.", code }
+    }
+    // A warning is not the end in TLS 1.2: servers send `unrecognized_name` and go on. In TLS 1.3
+    // only `user_canceled` is one (RFC 8446 6).
+    if (!c.v13 && level == 1) || (c.v13 && code == 90) {
+        count_idle(mut c)?
+        return
+    }
+    if code == AL_VERSION {
+        let message = match c.versions {
+            .Both => "The server supports neither TLS 1.2 nor TLS 1.3."
+            .Only12 => "The server doesn't support TLS 1.2."
+            .Only13 => "The server doesn't support TLS 1.3."
+        }
+        fail Error { kind: .Unsupported, message, code }
+    }
+    if code == AL_HANDSHAKE && c.step is .Hello {
+        fail Error { kind: .Unsupported, message: "The server and this browser have no TLS settings in common (handshake_failure).", code }
+    }
+    fail Error { kind: .Alert, message: "The server refused the TLS connection: ${alert_name(code)}.", code }
+}
+
+priv fn alert_name(code: u8) -> str {
+    match code {
+        10 => "unexpected_message"
+        20 => "bad_record_mac"
+        22 => "record_overflow"
+        40 => "handshake_failure"
+        42 => "bad_certificate"
+        43 => "unsupported_certificate"
+        44 => "certificate_revoked"
+        45 => "certificate_expired"
+        46 => "certificate_unknown"
+        47 => "illegal_parameter"
+        48 => "unknown_ca"
+        49 => "access_denied"
+        50 => "decode_error"
+        51 => "decrypt_error"
+        70 => "protocol_version"
+        71 => "insufficient_security"
+        80 => "internal_error"
+        86 => "inappropriate_fallback"
+        90 => "user_canceled"
+        109 => "missing_extension"
+        110 => "unsupported_extension"
+        112 => "unrecognized_name"
+        113 => "bad_certificate_status_response"
+        115 => "unknown_psk_identity"
+        116 => "certificate_required, it wants a client certificate"
+        120 => "no_application_protocol"
+        _ => "alert $code"
+    }
+}
+
+/// Handle every whole handshake message that has arrived.
+priv fn messages(mut c: Conn, mut cl: Client, mut wire: std.bytes.Bytes) fails { Error } {
+    let hs = std.mem.replace<std.bytes.Bytes>(mut c.hs, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while hs.len() - at >= 4 {
+        let b = hs.view_range(at, hs.len())
+        let n = (b[1].to_u64() << 16) | (b[2].to_u64() << 8) | b[3].to_u64()
+        if n > MAX_HANDSHAKE { fail broken(AL_DECODE, "The server sent a TLS handshake message that is too long.") }
+        if b.len < 4 + n { break }
+        let last = b.len == 4 + n
+        message(mut c, mut cl, b[0..4 + n], last, mut wire)?
+        at += 4 + n
+    }
+    hs.consume(at)
+    c.hs = move hs
+}
+
+/// The keys change after this message, so nothing may share its record (RFC 8446 5.1).
+priv fn at_boundary(last: bool) fails { Error } {
+    if !last { fail broken(AL_UNEXPECTED, "The server sent handshake bytes across a change of keys.") }
+}
+
+/// One whole message with its 4-byte header.
+priv fn message(mut c: Conn, mut cl: Client, msg: [u8], last: bool, mut wire: std.bytes.Bytes) fails { Error } {
+    let ty = msg[0]
+    if ty == HS_HELLO_REQUEST && !c.v13 {
+        if msg.len != 4 { fail broken(AL_DECODE, "The server sent a HelloRequest that can't be read.") }
+        // Renegotiation is refused politely (RFC 5746 4.5); most servers then carry on. During a
+        // handshake the request is ignored (RFC 5246 7.4.1.1).
+        count_idle(mut c)?
+        if c.step is .Connected { push_alert(mut c, 1, AL_NO_RENEGOTIATION, mut wire) }
+        return
+    }
+    if !(c.step is .Connected) { c.idle = 0 }
+    match c.step {
+        .Hello if ty == HS_SERVER_HELLO => on_hello(mut c, msg, last, mut wire)?
+        .Extensions13 if ty == HS_ENCRYPTED_EXTENSIONS => on_extensions(mut c, msg)?
+        .Cert13 if ty == HS_CERTIFICATE_REQUEST && !c.asked_cert => on_request13(mut c, msg)?
+        .Cert13 if ty == HS_CERTIFICATE => on_certificate(mut c, cl, msg)?
+        .Verify13 if ty == HS_CERTIFICATE_VERIFY => on_verify13(mut c, msg)?
+        .Fin13 if ty == HS_FINISHED => on_finished13(mut c, msg, last, mut wire)?
+        .Cert12 if ty == HS_CERTIFICATE => on_certificate(mut c, cl, msg)?
+        .Key12 if ty == HS_KEY_EXCHANGE => on_key12(mut c, msg)?
+        .Done12 if ty == HS_CERTIFICATE_REQUEST && !c.asked_cert => {
+            on_request12(mut c, msg)?
+        }
+        .Done12 if ty == HS_HELLO_DONE => on_done12(mut c, msg, last, mut wire)?
+        .Ccs12 if ty == HS_TICKET && c.wants_ticket => on_ticket12(mut c, msg)?
+        .Fin12 if ty == HS_FINISHED => on_finished12(mut c, mut cl, msg, last, mut wire)?
+        .Connected if c.v13 && ty == HS_TICKET => on_ticket13(mut c, mut cl, msg)?
+        .Connected if c.v13 && ty == HS_KEY_UPDATE => on_key_update(mut c, msg, last, mut wire)?
+        _ => fail broken(AL_UNEXPECTED, "The server sent TLS handshake message $ty out of turn.")
+    }
+}

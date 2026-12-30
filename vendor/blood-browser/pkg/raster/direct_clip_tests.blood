@@ -1,0 +1,47 @@
+namespace raster
+
+test "direct editing rejects layers and soft clips" {
+    let c = Canvas.new(16,16)
+    c.clip_rect(base.Rect { x:1.0, y:2.0, w:6.0, h:7.0 })
+    assert c.direct_clip() == .Some(base.Rect { x:1.0, y:2.0, w:6.0, h:7.0 })
+    c.push_layer(0.5,.SrcOver,[])
+    assert c.direct_clip().is_none()
+    c.pop_layer()
+    c.clip_rect(base.Rect { x:1.25, y:3.0, w:4.0, h:4.0 })
+    assert c.direct_clip().is_none()
+}
+
+test "direct interior respects both path edges and fractional rectangles" {
+    let c = Canvas.new(30,30)
+    let p = Path.new()
+    p.ellipse(15.0,15.0,14.0,14.0)
+    c.clip_path(p,.NonZero)
+    assert c.direct_clip().is_none()
+    assert c.direct_inside(11,10,8,12)
+    assert !c.direct_inside(3,3,12,12)
+    assert !c.direct_inside(std.i64.MAX,3,12,12)
+    c.clip_rect(base.Rect { x:11.2,y:4.0,w:14.0,h:18.0 })
+    assert !c.direct_inside(11,10,8,12)
+    assert c.direct_inside(12,10,7,12)
+    c.push_layer(0.5,.SrcOver,[])
+    assert !c.direct_inside(12,10,7,12)
+    c.pop_layer()
+}
+
+test "a hard rectangle wholly within opaque mask rows admits direct editing" {
+    let c = Canvas.new(100,80)
+    let p = Path.new()
+    p.move_to(10.0,0.0)
+    p.line_to(90.0,0.0)
+    p.line_to(100.0,80.0)
+    p.line_to(0.0,80.0)
+    p.close()
+    c.clip_path(p,.NonZero)
+    assert c.direct_clip().is_none()
+    c.save()
+    let inner = base.Rect { x:15.0,y:15.0,w:70.0,h:50.0 }
+    c.clip_rect(inner)
+    assert c.direct_clip() == .Some(inner)
+    c.restore()
+    assert c.direct_clip().is_none()
+}

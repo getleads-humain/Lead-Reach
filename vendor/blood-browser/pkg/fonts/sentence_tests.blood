@@ -1,0 +1,7 @@
+namespace fonts
+test "sentence terminals with abbreviations, whitespace and CRLF" {
+    let a = sentence_breaks("3.14 is pi. Next!\r\nYes")
+    assert a.len() == 4 && a[1] == 12 && a[2] == 19
+    assert sentence_breaks("e.g. cats. Dogs.").len() == 3
+    assert sentence_breaks("").len() == 1
+}

@@ -1,0 +1,107 @@
+namespace web
+
+/// Hidden native slots root captured values, including across collection
+/// between a task's creation and its delivery.
+priv fn win_job(mut rt: js.Runtime, id: u32, state: [js.Value], delay: u32) {
+    if rt.host.platform.realm.task_mod == NO_SLOT {
+        let m = rt.add_mod(js.NativeMod { f: win_run_job })
+        rt.host.platform.realm.task_mod = m
+    }
+    let job = rt.new_native_with(rt.host.platform.realm.task_mod, id, "", 0, state)
+    // No page loop in a standalone Runtime: use its job queue there.
+    if !rt.host.o.scripts { rt.enqueue(job); return }
+    let root = rt.root(job)
+    let kind: Callback = if id == 8 && rt.host.tools.on { .DatabaseCommit } else { .Platform }
+    rt.host.schedule(kind, root.ix, delay, false)
+}
+
+priv fn platform_task(mut rt: js.Runtime, handle: u32) fails { js.Throw } {
+    if handle == STORAGE_TASK { storage_event(mut rt)?; return }
+    if handle == TIMING_TASK { sync_timing(mut rt); return }
+    if handle >= 0x80000000 { receive_worker(mut rt, handle)?; return }
+    let root = js.Root { ix: handle }
+    let job = rt.rooted(root)
+    rt.unroot(root)
+    let _ = rt.call(job, js.UNDEFINED, [])?
+}
+
+priv fn win_run_job(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let f = rt.callee(js.Args { base, argc })
+    if id == 10 { pbkdf_step(mut rt,f); rt.ret = js.UNDEFINED; return true }
+    if id == 25 { screen_turn(mut rt); rt.ret = js.UNDEFINED; return true }
+    if id >= 26 {
+        let result = rt.arg(js.Args { base, argc }, 0)
+        match id {
+            26 => task_turn(mut rt, rt.hidden(f, 2).as_num().to_u32()) catch { js.Throw { v } => return rt.threw(v) }
+            27 => { let target = unwrap(rt, rt.hidden(f, 2)); let e = Handle { ix: unwrap(rt, rt.hidden(f, 3)).ix }; let _ = dispatch_event(mut rt, target, e, true) }
+            31 => { let p = rt.hidden(f, 2); rt.resolve(p, js.UNDEFINED) }
+            33 => transition_start(mut rt, f)
+            34 | 35 => transition_settle(mut rt, id, f, result)
+            28 | 29 | 32 => navigation_settled(mut rt, id, f, result)
+            _ => { let entry = rt.hidden(f, 2); travel_turn(mut rt, entry) }
+        }
+        rt.ret = js.UNDEFINED
+        return true
+    }
+    if id >= 20 {
+        let result = rt.arg(js.Args { base, argc }, 0)
+        if id == 24 { let _ = rt.call(rt.hidden(f, 2), js.UNDEFINED, [rt.hidden(f, 3), rt.hidden(f, 4)]) catch { js.Throw { v } => return rt.threw(v) } }
+        else { lock_turn(mut rt, id, f, result) }
+        rt.ret = js.UNDEFINED
+        return true
+    }
+    if id == 9 {
+        let response = rt.arg(js.Args { base, argc }, 0)
+        rt.ret = cache_fetched(mut rt, f, response) catch { js.Throw { v } => return rt.threw(v) }
+        return true
+    }
+    win_deliver(mut rt, id, f) catch { js.Throw { v } => return rt.threw(v) }
+    rt.ret = js.UNDEFINED
+    true
+}
+
+priv fn win_deliver(mut rt: js.Runtime, id: u32, f: js.Value) fails { js.Throw } {
+    let a = rt.hidden(f, 2)
+    if id == 14 { deliver_position(mut rt, a.as_int(), rt.hidden(f, 3))?; return }
+    if id == 12 || id == 13 { speech_failed(mut rt, a, id == 13)?; return }
+    if id == 11 {
+        let t = unwrap(rt,a)
+        if rt.host.slots.idle_detector.at[t.ix].started && rt.host.slots.idle_detector.at[t.ix].signal == rt.hidden(f,3) { let _ = fire_event(mut rt,t,"change",false,false,false) }
+        return
+    }
+    if id == 1 {
+        let event = rt.hidden(f, 3)
+        let name = rt.to_text(rt.hidden(f, 4))?
+        let r = unwrap(rt, a)
+        if r.cls == CLS_BROADCAST_CHANNEL && rt.host.slots.broadcast_channel.at[r.ix].closed { return }
+        if r.cls == CLS_MESSAGE_PORT && rt.host.slots.message_port.at[r.ix].closed { return }
+        let handler = event_handler_get(mut rt, r, name)
+        if r.cls == CLS_MESSAGE_PORT && !rt.host.slots.message_port.at[r.ix].started {
+            if !rt.is_callable(handler) {
+                rt.host.slots.message_port.at[r.ix].pending.push(event)
+                return
+            }
+            rt.host.slots.message_port.at[r.ix].started = true
+        }
+        let cls = if name == "message" { CLS_MESSAGE_EVENT } else if name == "popstate" { CLS_POP_STATE_EVENT } else if name == "hashchange" { CLS_HASH_CHANGE_EVENT } else { CLS_EVENT }
+        let h = new_event(mut rt, cls, name, EventInit {})
+        rt.host.slots.event.at[h.ix].data = event
+        let wrapper = wrap_event(mut rt, h)
+        for k in rt.own_keys(event.ix())? {
+            if rt.has(wrapper, k)? { continue }
+            let v = rt.get(event, k)?
+            rt.define_flags(wrapper, k, v, js.ENUMERABLE)
+        }
+        let _ = dispatch_event(mut rt, r, h, true)
+        return
+    }
+    if id >= 6 && id <= 8 { idb_job(mut rt, id, a)?; return }
+    if id == 5 { let _ = rt.call(a, js.UNDEFINED, [rt.hidden(f, 3)])?; return }
+    if id == 4 { deliver_performance(mut rt, a)?; return }
+    if id == 3 { traverse_history(mut rt, a.as_int()); return }
+}
+
+priv fn win_event(mut rt: js.Runtime, target: js.Value, name: str, event: js.Value) {
+    let s = rt.str(name)
+    win_job(mut rt, 1, [target, event, s], 0)
+}

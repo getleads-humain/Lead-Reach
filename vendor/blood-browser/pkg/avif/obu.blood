@@ -1,0 +1,61 @@
+namespace avif
+priv struct PictureData { seq:Seq,frame:Frame,bytes:Vec<u8>,parts:Vec<Span> }
+priv fn obu(move bytes:Vec<u8>) -> PictureData fails { Bad } {
+    let r = Bits { b:move bytes }
+    let s = Seq {}
+    let f = Frame { w:0,h:0,up:0 }
+    let parts:Vec<Span> = []
+    for i in 0u64..2048 {
+        r.end = r.b.len()*8
+        let tag = get(mut r,8)
+        if (tag&129)!=0 || r.bad { fail .Invalid }
+        let extension = if (tag&4)!=0 { get(mut r,8) } else { 0u64 }
+        if (tag&2)!=0 {
+            let size:u64 = 0
+            for j in 0u64..8 {
+                let b = get(mut r,8)
+                size |= (b&127)<<(7*j)
+                if b<128 { break }
+                if j==7 { fail .Invalid }
+            }
+            if size>(r.end-r.at)/8 { fail .Invalid }
+            r.end = r.at+size*8
+        }
+        let ty = tag>>3
+        if ty==1 {
+            // Do not replace the sequence configuration of an open tile group.
+            if f.w!=0 { fail .Invalid }
+            s = sequence(mut r)?
+        }
+        if ty==3 || ty==6 {
+            if s.w==0 || f.w!=0 { fail .Invalid }
+            f = header(mut r,s,extension)?
+            if ty==6 { while (r.at&7)!=0 { if flag(mut r) || r.bad { fail .Invalid } } }
+        }
+        if ty==4 || ty==6 {
+            if f.w==0 { fail .Invalid }
+            let count = (f.xs.len()-1)*(f.ys.len()-1)
+            let start:u64 = 0
+            let stop = count
+            if count>1 && flag(mut r) {
+                start = get(mut r,f.tile_bits)
+                stop = get(mut r,f.tile_bits)+1
+            }
+            if start!=parts.len() || stop<=start || stop>count { fail .Invalid }
+            while (r.at&7)!=0 { if flag(mut r) || r.bad { fail .Invalid } }
+            for j in start..stop {
+                let size:u64 = 1
+                if j+1<stop {
+                    for k in 0..f.size_bytes { size += get(mut r,8)<<(8*k) }
+                } else { size = (r.end-r.at)/8 }
+                if r.bad || size==0 || size>(r.end-r.at)/8 { fail .Invalid }
+                parts.push(Span { pos:r.at/8,end:r.at/8+size })
+                r.at += size*8
+            }
+            if stop==count { return PictureData { seq:move s,frame:move f,bytes:move r.b,parts:move parts } }
+        }
+        if r.bad { fail .Invalid }
+        r.at = r.end
+    }
+    fail .Invalid
+}

@@ -1,0 +1,147 @@
+/// Undo and redo, and the clipboard's keys, for text controls and editable elements.
+namespace web
+
+/// What an edit changed: the value of a control, or the markup of an editable element, before and after,
+/// and what was selected.
+priv struct Snap { text: str = "", from: u32 = 0, to: u32 = 0 }
+
+priv struct EditStep { node: base.NodeId, kind: str, before: Snap, after: Snap }
+
+priv struct EditHistory {
+    done: Vec<EditStep> = []
+    undone: Vec<EditStep> = []
+}
+
+priv const MAX_EDITS: u64 = 256
+priv const MAX_EDIT_BYTES: u64 = 8_388_608
+
+priv fn is_field(d: dom.Document, n: base.NodeId) -> bool { html_tag(d, n) is "input" | "textarea" }
+
+priv fn snap(mut rt: js.Runtime, n: base.NodeId) -> Snap {
+    if is_field(rt.host.doc, n) {
+        let i = field_ix(mut rt.host, n)
+        return Snap { text: edit_value(rt, n), from: rt.host.html_api.data[i].start, to: rt.host.html_api.data[i].end }
+    }
+    let c = caret_spots(mut rt.host, n)
+    let (a, f) = edit_ends(mut rt, n)
+    Snap { text: Element_inner_html(rt, n), from: caret_index(rt.host.doc, c, a).to_u32(), to: caret_index(rt.host.doc, c, f).to_u32() }
+}
+
+/// Remember an edit. Typing on, or deleting on, from where the last one ended is one step with it.
+priv fn remember(mut rt: js.Runtime, n: base.NodeId, kind: str, move before: Snap) {
+    let after = snap(mut rt, n)
+    if after.text == before.text { return }
+    let h = std.mem.replace(mut rt.host.events.edits, EditHistory {})
+    h.undone.clear()
+    let last = h.done.len()
+    if last > 0 && h.done[last - 1].node == n && h.done[last - 1].kind == kind && kind is "insertText" | "deleteContentBackward" | "deleteContentForward"
+        && h.done[last - 1].after.text == before.text && h.done[last - 1].after.from == before.from && h.done[last - 1].after.to == before.to {
+        h.done[last - 1].after = after
+    } else { h.done.push(EditStep { node: n, kind: base.own(kind), before, after }) }
+    let size: u64 = 0
+    for s in h.done { size += s.before.text.len() + s.after.text.len() }
+    while h.done.len() > 1 && (h.done.len() > MAX_EDITS || size > MAX_EDIT_BYTES) {
+        let old = h.done.remove(0) catch { NotFound {} => break }
+        size -= old.before.text.len() + old.after.text.len()
+    }
+    rt.host.events.edits = h
+}
+
+/// Take back the last edit, or make it again.
+priv fn travel_edit(mut rt: js.Runtime, back: bool) -> bool {
+    let h = std.mem.replace(mut rt.host.events.edits, EditHistory {})
+    let last: Option<EditStep> = if back { (try h.done.pop()).ok() } else { (try h.undone.pop()).ok() }
+    let .Some(step) = last else { rt.host.events.edits = h; return false }
+    let n = step.node
+    let kind = if back { "historyUndo" } else { "historyRedo" }
+    let live = n.ix < rt.host.doc.nodes.len() && connected(rt.host.doc, n)
+    if !live || !edit_notify(mut rt, n, kind, .None, true) {
+        if live { if back { h.done.push(step) } else { h.undone.push(step) } }
+        rt.host.events.edits = h
+        return false
+    }
+    let to = if back { step.before.clone() } else { step.after.clone() }
+    if is_field(rt.host.doc, n) {
+        if html_tag(rt.host.doc, n) == "textarea" { HTMLTextAreaElement_set_value(mut rt, n, to.text) }
+        else { HTMLInputElement_set_value(mut rt, n, to.text) catch { js.Throw { .. } => {} } }
+        edit_set(mut rt.host, n, to.from, to.to)
+        rt.host.events.input.edited = n
+    } else {
+        set_inner_html(mut rt, n, to.text, false) catch { js.Throw { .. } => {} }
+        let c = caret_spots(mut rt.host, n)
+        select_between(mut rt, caret_place(c, std.num.min(to.from.to_u64(), c.list.len())), caret_place(c, std.num.min(to.to.to_u64(), c.list.len())))
+    }
+    if back { h.undone.push(step) } else { h.done.push(step) }
+    rt.host.events.edits = h
+    let _ = edit_notify(mut rt, n, kind, .None, false)
+    true
+}
+
+/// What is selected, as text: in the focused control, else in the page.
+priv fn chosen_text(mut rt: js.Runtime) -> str {
+    let n = input_focused(rt.host)
+    if n.is_some() && is_field(rt.host.doc, n) {
+        if input_type(rt.host.doc, n) == "password" { return "" }
+        let i = field_ix(mut rt.host, n)
+        return units_slice(edit_value(rt, n), rt.host.html_api.data[i].start, rt.host.html_api.data[i].end)
+    }
+    let h = rt.host.dom.selection.range
+    if h.is_none() { return "" }
+    range_lines(mut rt, range_at(rt, h))
+}
+
+/// The text of a range as it shows: blocks on lines of their own.
+priv fn range_lines(mut rt: js.Runtime, r: AbstractRange) -> str {
+    let top = common(rt.host.doc, r)
+    if text_node(rt.host.doc, top) { return units_slice(rt.host.doc.at(top).text, r.start.at, r.end.at).replace("\u{a0}", " ") }
+    let c = caret_spots(mut rt.host, top)
+    let from = caret_index(rt.host.doc, c, r.start)
+    let to = caret_index(rt.host.doc, c, r.end)
+    let out = ""
+    for i in from..to { if !(c.list[i].kind is .Object) { out.push_scalar(if c.list[i].ch == 0xa0 { ' ' } else { c.list[i].ch }) } }
+    out
+}
+
+/// Send `copy`, `cut` or `paste`. Returns what the event carries and whether the browser goes on with it.
+priv fn clip_event(mut rt: js.Runtime, name: str, text: str) -> (Handle, bool) {
+    let store = DataTransfer_new(mut rt)
+    let v = wrap_data_transfer(mut rt, store)
+    let keep = rt.root(v)
+    defer { rt.unroot(keep) }
+    if text != "" { DataTransfer_set_data(mut rt, store, "text/plain", text) catch { js.Throw { .. } => {} } }
+    let items = DataTransfer_items(rt, store)
+    if name == "paste" { rt.host.slots.data_transfer_item_list.at[items.ix].writable = false }
+    let h = ClipboardEvent_new(mut rt, name, ClipboardEventInit { base: EventInit { bubbles: true, cancelable: true, composed: true }, clipboard_data: store })
+    let n = key_node(rt.host)
+    let sel = rt.host.dom.selection.range
+    if input_focused(rt.host).is_none() && sel.is_some() { n = range_at(rt, sel).start.node }
+    let go = dispatch_event(mut rt, node_target(rt.host.doc, n), h, true)
+    (store, go)
+}
+
+/// `copy`, `cut` and `paste`, by key or by `execCommand`.
+priv fn clip_command(mut rt: js.Runtime, name: str) -> bool {
+    if name == "paste" {
+        let text = rt.host.platform.realm.clipboard.clone()
+        let (_, go) = clip_event(mut rt, "paste", text)
+        if !go { return true }
+        let n = key_node(rt.host)
+        if text == "" || !edit_notify(mut rt, n, "insertFromPaste", if is_field(rt.host.doc, n) { .Some(text.clone()) } else { Option<str>.None }, true) { return false }
+        return edit_apply(mut rt, n, "insertFromPaste", .Some(text))
+    }
+    let (store, go) = clip_event(mut rt, name, "")
+    if !go {
+        clipboard_clear(mut rt)
+        rt.host.platform.realm.clipboard = DataTransfer_get_data(rt, store, "text/plain")
+        return true
+    }
+    let text = chosen_text(mut rt)
+    if text == "" { return false }
+    clipboard_clear(mut rt)
+    rt.host.platform.realm.clipboard = text
+    if name == "cut" {
+        let n = key_node(rt.host)
+        if edit_notify(mut rt, n, "deleteByCut", .None, true) { return edit_apply(mut rt, n, "deleteByCut", .None) }
+    }
+    true
+}

@@ -1,0 +1,23 @@
+namespace js
+
+test "proxy accessors use receiver, reject frozen lies and preserve revocation" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let x = rt.eval_script("var p = new Proxy({get x(){return this.y}}, {}); Reflect.get(p,'x',{y:4})", "receiver.js")?
+    assert x == Value.int(4)
+    let y = try rt.eval_script("new Proxy(Object.freeze({x:1}), {get(){return 2}}).x", "invariant.js")
+    assert y.is_err()
+    let z = try rt.eval_script("var r=Proxy.revocable({},{}); r.revoke(); r.revoke(); Reflect.ownKeys(r.proxy)", "revoke.js")
+    assert z.is_err()
+}
+
+test "proxy descriptor, call and key-list traps" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let a = rt.eval_script("Reflect.apply(new Proxy(function(){}, {apply(t,s,a){return s+a[0]}}),2,[5])", "apply.js")?
+    assert a == Value.int(7)
+    let b = try rt.eval_script("Reflect.ownKeys(new Proxy({}, {ownKeys(){return ['x','x']}}))", "duplicate.js")
+    assert b.is_err()
+    let c = try rt.eval_script("Reflect.defineProperty(new Proxy({}, {defineProperty(){return true}}),'x',{configurable:false})", "define.js")
+    assert c.is_err()
+}

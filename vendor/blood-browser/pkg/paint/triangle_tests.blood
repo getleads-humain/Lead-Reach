@@ -1,0 +1,12 @@
+namespace paint
+
+test "transparent neighboring edges cut a mitre from a solid side on a zero-size box" {
+    let pg = page(40.0,26.0)
+    let b = add_box(mut pg,1,"div",rect(4.0,4.0,24.0,12.0),base.TRANSPARENT)
+    pg.t.boxes[b].border = base.Edges { t:12.0,r:12.0,b:0.0,l:12.0 }
+    pg.s.pool[b].border = [css.BorderSide { width:12.0,style:.Solid,color:base.TRANSPARENT };4]
+    pg.s.pool[b].border[0].color = base.BLACK
+    let bm = shot(mut pg)
+    assert pixel(bm,6,4) == base.BLACK && pixel(bm,16,12) == base.BLACK
+    assert pixel(bm,6,13) == base.WHITE && pixel(bm,24,12) == base.WHITE
+}

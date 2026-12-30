@@ -1,0 +1,30 @@
+/// What `PerformanceResourceTiming` says about a response besides the times the loader measures.
+namespace web
+
+/// All values of a header, as one list.
+priv fn joined_header(head: net.Head, name: str) -> str {
+    let out = ""
+    for h in head.headers {
+        if h.name != name { continue }
+        if !out.is_empty() { out.push(", ") }
+        out.push(h.value)
+    }
+    out
+}
+
+/// `Timing-Allow-Origin`: whether a response from elsewhere lets `origin` see its details.
+priv fn timing_allowed(head: net.Head, origin: str) -> bool {
+    for part in joined_header(head, "timing-allow-origin").split(",") {
+        let v: view str = part.trim_view()
+        if v == "*" || v == origin { return true }
+    }
+    false
+}
+
+/// The network layer doesn't report the handshake: it took no time, for a page that may know there was one.
+pub fn PerformanceResourceTiming_secure_connection_start(rt: js.Runtime, this: Handle) -> f64 {
+    if rt.host.slots.performance_entry.at[this.ix].name.starts_with("https:") { resource_start(rt, this) } else { 0.0 }
+}
+pub fn PerformanceResourceTiming_delivery_type(rt: js.Runtime, this: Handle) -> str {
+    if rt.host.slots.performance_entry.at[this.ix].clock.protocol == "cache" { "cache" } else { "" }
+}

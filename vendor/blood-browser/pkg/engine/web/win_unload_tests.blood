@@ -1,0 +1,117 @@
+namespace web
+
+priv const LISTEN: str = "<script>for (const n of ['beforeunload', 'pagehide', 'unload']) addEventListener(n, () => parent.log.push(name + ' ' + n)); document.addEventListener('visibilitychange', () => parent.log.push(name + ' ' + document.visibilityState))</script>"
+
+test "unload: a frame that is taken out hears that it goes, with a parent it can still reach" {
+    let p = input_page("<script>var log = []</script><iframe id=f name=w srcdoc=\"$LISTEN\"></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    p.wait(.Delay(20), 1000)?
+    let _ = p.evaluate("f.remove(); 1")?
+    assert p.evaluate("log.join()")? == "\"w pagehide,w hidden,w unload\""
+}
+
+test "unload: a frame that goes elsewhere is asked first, and hears it once" {
+    let p = input_page("<script>var log = []</script><iframe id=f name=w srcdoc=\"$LISTEN\"></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    p.wait(.Delay(20), 1000)?
+    let _ = p.evaluate("f.contentWindow.location = 'about:blank'; 1")?
+    p.wait(.Function("log.length >= 4"), 1000)?
+    p.wait(.Delay(20), 1000)?
+    assert p.evaluate("log.join()")? == "\"w beforeunload,w pagehide,w hidden,w unload\""
+    let _ = p.evaluate("log.length = 0; f.srcdoc = \"<p>two\"; 1")?
+    p.wait(.Delay(20), 1000)?
+    assert p.evaluate("log.length")? == "0"
+}
+
+test "unload: frames inside go too, after the frame around them; what they start then is ignored" {
+    let p = input_page("<script>var log = []</script><iframe id=f></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("""
+        var w = f.contentWindow, inner = w.document.createElement('iframe'); w.document.body.append(inner);
+        w.addEventListener('unload', () => log.push('outer'));
+        inner.contentWindow.addEventListener('unload', () => { log.push('inner'); inner.contentWindow.location = '/x' });
+        var ticks = 0; inner.contentWindow.setInterval(() => ticks++, 1); 1
+    """)?
+    p.wait(.Function("ticks > 1"), 1000)?
+    let _ = p.evaluate("f.remove(); 1")?
+    assert p.evaluate("log.join()")? == "\"outer,inner\""
+    let _ = p.evaluate("ticks = 0; 1")?
+    p.wait(.Delay(30), 1000)?
+    assert p.evaluate("ticks")? == "0"
+}
+
+test "clone: objects of another frame are copied where they live" {
+    let p = input_page("<iframe id=f></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("var far = f.contentWindow.eval('({ list: [1, { d: new Date(5) }], m: new Map([[1, 2]]) })'), c = structuredClone({ far }).far; 1")?
+    assert p.evaluate("[c.list[1].d instanceof Date, +c.list[1].d, c.m.get(1), Array.isArray(c.list)].join()")? == "\"true,5,2,true\""
+    assert p.evaluate("f.contentWindow.history.replaceState({ a: [3] }, ''); JSON.stringify(f.contentWindow.history.state)")? == "\"{\\\"a\\\":[3]}\""
+    assert p.evaluate("try { structuredClone({ x: f.contentWindow.eval('({ f() {} })') }); 'no' } catch (e) { e.name }")? == "\"DataCloneError\""
+    // One object met twice stays one, and what's around it is copied too.
+    assert p.evaluate("var o = f.contentWindow.eval('({ n: 7 })'), t = structuredClone([o, { o, own: new Set([1]) }]); [t[0] === t[1].o, t[0] !== o, t[0].n, t[1].own.has(1), Object.getPrototypeOf(t[0]) === Object.prototype].join()")? == "\"true,true,7,true,true\""
+}
+
+test "javascript: addresses run as a task where they're sent; a string becomes the page" {
+    let p = input_page("<a id=k href='javascript:void(done++)' onclick='late = done'>k</a><iframe id=f src=\"javascript:'<b>made</b>'\"></iframe><script>var done = 0, late = -1</script>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    assert p.evaluate("f.contentDocument.body.innerHTML")? == "\"<b>made</b>\""
+    assert p.evaluate("k.click(); [late, done].join()")? == "\"0,0\""
+    p.wait(.Function("done === 1"), 1000)?
+    let _ = p.evaluate("f.src = 'javascript:parent.done = document.body.textContent; undefined'; 1")?
+    p.wait(.Function("done === 'made'"), 1000)?
+    assert p.evaluate("history.length")? == "1"
+}
+
+test "window.name stays with the frame, not with its document" {
+    let p = input_page("<iframe id=f name=one srcdoc=x></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    assert p.evaluate("var was = f.contentWindow.name, same = one === f.contentWindow; f.contentWindow.name = 'two'; [was, same, two === f.contentWindow].join()")? == "\"one,true,true\""
+    let _ = p.evaluate("f.srcdoc = '<i>y'; 1")?
+    p.wait(.Function("!!f.contentDocument.querySelector('i')"), 1000)?
+    assert p.evaluate("f.contentWindow.name")? == "\"two\""
+    let _ = p.evaluate("f.name = 'three'; 1")?
+    assert p.evaluate("[f.contentWindow.name, three === f.contentWindow].join()")? == "\"three,true\""
+}
+
+test "javascript: document.open cancels the initial navigation before it can replace the written page" {
+    let p = input_page("")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("""
+        var f = document.createElement('iframe');
+        f.src = "javascript:'<p>stale</p>'";
+        document.body.appendChild(f);
+        var d = f.contentDocument;
+        d.open(); d.write('<div>new</div>'); d.close(); 1
+    """)?
+    p.wait(.Delay(30), 1000)?
+    assert p.evaluate("f.contentDocument.body.innerHTML")? == "\"<div>new</div>\""
+}
+
+test "unload: its target is the document, and nothing sends the window elsewhere meanwhile" {
+    let p = input_page("<script>var log = []</script><iframe id=f src=about:blank></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("""
+        var w = f.contentWindow, d = f.contentDocument;
+        w.addEventListener('unload', e => { log.push(e.target === d, e.currentTarget === w); f.contentWindow.location.href = 'about:blank?no' });
+        f.srcdoc = '<p>next'; 1
+    """)?
+    p.wait(.Delay(40), 1000)?
+    assert p.evaluate("log.join() + ' ' + f.contentDocument.URL")? == "\"true,true about:srcdoc\""
+}
+
+test "javascript: a navigation after it takes its place" {
+    let p = input_page("<iframe id=f name=t></iframe><a id=k target=t href='about:blank#there' onclick=\"f.contentWindow.location = 'javascript:parent.ran = 1; 0'\">k</a><script>var ran = 0</script>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("k.click(); 1")?
+    p.wait(.Delay(40), 1000)?
+    assert p.evaluate("[ran, f.contentWindow.location.hash].join()")? == "\"0,#there\""
+}

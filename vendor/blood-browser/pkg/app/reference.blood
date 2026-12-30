@@ -1,0 +1,92 @@
+namespace app
+
+priv const DRIVER_HELP: str = """
+blood-browser serve --webdriver [OPTIONS]
+WebDriver HTTP and WebDriver BiDi server. Keep it private.
+  --token=TOKEN  Require a bearer token; prefer BLOOD_BROWSER_TOKEN
+  --allow-local-files  Permit local file access even with a token
+  --allow-private-networks  Permit private destinations even with a token
+  --port=N  Listen on port N (9222; 0 picks a port)
+  --host=IP  Default 127.0.0.1; non-loopback requires a token
+  --max-clients=N  Shared WebSocket limit (256); also caps WebDriver sessions
+  --block-request=HOST,METHOD,TYPE  Block matching requests (* for any field, repeatable)
+  --max-sessions=N  WebDriver session limit (16; range 1 to 128)
+  --url-base=PATH  Prefix WebDriver routes, not DevTools routes
+  --process-per-page  Start a fresh process for every independent page; disable reuse
+  --cdp  Also accept DevTools connections on this port
+"""
+
+priv const CDP_HELP: str = """
+blood-browser serve --cdp [--webdriver] [OPTIONS] [URL]
+blood-browser serve --webdriver [--cdp] [OPTIONS]
+Browser control server, separate from the rendering API.
+  --webdriver  WebDriver HTTP and WebDriver BiDi (/session or webSocketUrl)
+  --cdp  DevTools WebSocket and HTTP discovery
+  --port=N, --remote-debugging-port=N  Listen on port N (9222; 0 picks a port)
+  --host=IP, --remote-debugging-address=IP  Default 127.0.0.1
+  --token=TEXT  Prefer BLOOD_BROWSER_TOKEN. Required off loopback.
+  --max-clients=N  Shared WebSocket limit (256); also caps WebDriver sessions
+  --block-request=HOST,METHOD,TYPE  Block matching requests (* for any field, repeatable)
+  --page-memory-mb=N  CDP page memory budget in MiB (768 to 1536, default 768)
+  --process-per-page  Start a fresh process for every independent page; disable reuse
+  --allow-origin URL  Limit browser requests to this exact origin (repeatable)
+  --allow-private-networks  Allow private destinations with a token
+  --allow-local-files  Allow file access with a token
+  --shared  Share a browser between clients instead of isolating connections
+  --no-first-page  Do not open an initial page
+  --remote-debugging-pipe  Use the launcher pipe instead of a listener
+  --no-startup-window  Do not open an initial page
+  --user-data-dir=DIR  DevToolsActivePort; also persistent cookies and local storage for an unauthenticated shared browser
+  --enable-back-forward-cache  Enable the back/forward cache
+  --host-resolver-rules=RULES  Look names up as others: MAP *.test 127.0.0.1, EXCLUDE localhost
+  --site-per-process  Show frames of other sites as targets of their own (they stay in the page's process)
+  --disable-back-forward-cache  Disable the back/forward cache
+  --enable-features=LIST, --disable-features=LIST  BackForwardCache and WebMCP are recognized
+  --enable-automation, --enable-unsafe-extension-debugging  Local launch only: request extension debugging
+  --auto-open-devtools-for-tabs  Open the built-in inspector for new tabs
+  --disable-extensions  Disable extension debugging
+  --disable-frame-rate-limit  Run page frames up to 1000 times a second instead of 60
+  --window-size=W,H  Initial viewport width and height
+  --user-agent=TEXT  User-Agent
+  --lang=TEXT  Language
+  --proxy-server=URL  Proxy for page requests
+  --no-proxy-server  Disable proxying, overriding --proxy-server
+  --proxy-bypass-list=HOSTS  Hosts that skip the proxy
+  --ignore-certificate-errors  Skip certificate verification
+"""
+
+@derive(std.Json)
+priv struct JobErrorInfo { kind: str, code: str, http_status: u16, cli_exit: u8 }
+
+@derive(std.Json)
+priv struct Reference { environment: Vec<Pair>, errors: Vec<JobErrorInfo> }
+
+/// Describe the variables without reading them. The service token must never appear here.
+priv fn reference_json() -> str {
+    let errors: Vec<JobErrorInfo> = []
+    for k in [FailKind.BadJob, .BadUrl, .Dns, .Connect, .Tls, .Proxy, .Protocol, .Timeout, .TooLarge,
+              .TooManyRedirects, .Blocked, .NotFound, .NoSuchElement, .Script, .Unsupported, .Internal] {
+        errors.push(JobErrorInfo { kind: "$k", code: fail_code(k), http_status: fail_status(k), cli_exit: page_exit(k) })
+    }
+    let environment: Vec<Pair> = [
+        Pair { name: "BLOOD_BROWSER_TOKEN", value: "Bearer token for HTTP, DevTools and WebDriver. A token file (HTTP only) or explicit token takes precedence." },
+        Pair { name: "TZ", value: "Default time zone for command-line and HTTP page jobs when no timezone field or --timezone is supplied. Named zones need host zoneinfo; UTC and numeric offsets work without it." },
+        Pair { name: "BLOOD_TRACE_CLI", value: "Set to 1 with --timings for CLI start and finish timestamps in nanoseconds on stderr (one page)." },
+        Pair { name: "BLOOD_LOAD_TRACE", value: "Set to 1 with --timings to list the order of page tasks and network turns, for diagnosis." },
+        Pair { name: "BLOOD_DATA_CAP", value: "Milliseconds the default wait gives an answer that can hardly change a finished page. Defaults to 150." },
+        Pair { name: "BLOOD_JS_JIT", value: "Automatic on supported Linux x86-64 hosts. Set to 0 for interpreter only or trace for local diagnostics." },
+        Pair { name: "BLOOD_JS_CACHE", value: "Set to 0 to keep render workers from sharing compiled scripts between pages." },
+        Pair { name: "BLOOD_BROWSER_PAGE_FORK", value: "Experimental, Linux: set to 1 to start pages of a local DevTools server from a prepared process." },
+        Pair { name: "BLOOD_REPLAY_TASKS", value: "Experimental: set to 1 to break ties between tasks in a fixed order. Only with a fixed clock and random seed." },
+        Pair { name: "BLOOD_REPLAY_IO", value: "Experimental: set to 1 to take ready network answers in a fixed order. Only with a fixed clock and random seed." },
+        Pair { name: "BLOOD_CC", value: "Clang executable for the build and doctor check." },
+        Pair { name: "USERPROFILE", value: "Windows user home directory." },
+        Pair { name: "LOCALAPPDATA", value: "Windows user data directory for fonts and the blood-browser profile directory." },
+        Pair { name: "SystemRoot", value: "Windows system directory for font discovery. Defaults to C:/Windows." },
+        Pair { name: "HOME", value: "Base directory for user fonts and default cache paths." },
+        Pair { name: "XDG_DATA_HOME", value: "User data directory for font discovery. Defaults to .local/share under HOME." },
+        Pair { name: "XDG_CACHE_HOME", value: "Cache root. Defaults to Library/Caches on macOS, .cache elsewhere, under HOME." },
+        Pair { name: "FONTCONFIG_FILE", value: "Font configuration file. Defaults to /etc/fonts/fonts.conf." }
+    ]
+    std.json.encode<Reference>(Reference { environment, errors })
+}

@@ -1,0 +1,604 @@
+/// Navigation and load states: from `Page.navigate` or a link to the document shown, the session
+/// history, and the lifecycle events that tell of it.
+namespace app
+
+/// Ask the page's `beforeunload` handlers, and a person if they object. Pages nobody touched can't.
+pub fn Cdp.leaving(mut c: Cdp, mut p: web.Page, doc: u32) -> bool {
+    let frame = c.frame_of_doc(doc)
+    control_leave(c, mut p, frame)
+}
+
+priv fn same_but_fragment(a: str, b: str) -> bool {
+    let i = a.find("#") ?? a.len()
+    let j = b.find("#") ?? return false
+    a[..i] == b[..j]
+}
+
+/// Start going somewhere. The old document stays until the new one's response is here. Gives the
+/// answer to `Page.navigate` when there is one already.
+priv fn navigate(mut c: Cdp, mut p: web.Page, frame: u32, url: str, referrer: str, session: u32, cmd: i64, force_load: bool = false, policy: str = "") -> Option<str> fails { CdpError } {
+    // A client's own navigation adds to the history, whatever a script had begun.
+    if session != 0 { let doc = c.frames[frame].doc; p.host.view_at(doc) { v => v.arrival = .Auto } }
+    let u = std.url.parse(url) catch { std.Malformed { .. } => fail cdp_fail("Cannot navigate to invalid URL") }
+    let target = u.text.clone()
+    // Chrome's own address for it. The front tells clients that the page has crashed.
+    if frame == 0 && cmd != 0 && target is "chrome://crash" | "chrome://crash/" { assert false }
+    let fid = c.frames[frame].id.clone()
+    if frame != 0 {
+        if (force_load || !same_but_fragment(c.frames[frame].url,target)) && !control_leave(c,mut p,frame) {
+            return .Some("{\"frameId\":\"$fid\",\"errorText\":\"net::ERR_ABORTED\"}")
+        }
+        let loader = c.fresh_id()
+        cancel_frame_request(mut c, mut p, frame)
+        c.frames[frame].refused = ""
+        c.started(frame, target, loader)
+        if !p.frame_may_go(c.frames[frame].doc, target) {
+            c.refused_frame(frame, target, loader)
+            return .Some("{\"frameId\":\"$fid\",\"loaderId\":\"$loader\",\"errorText\":\"net::ERR_BLOCKED_BY_CSP\"}")
+        }
+        c.frames[frame].loading = false
+        c.start_loading(frame)
+        let req = net.Request { url: target, dest: .Frame, mode: .Navigate, stream: true, referrer: if referrer == "" { c.frames[c.frames[frame].parent].url.clone() } else { base.own(referrer) } }
+        req.referer_policy = if cmd != 0 && referrer != "" { "unsafe-url" } else { base.own(policy) }
+        if c.form is .Some(f) {
+            req.method = f.method.clone()
+            req.headers = f.headers.clone()
+            take_body(mut req, f)
+        }
+        // A service worker may answer for frames as it does for the page.
+        let start_ns = std.perf.now_ns()
+        let id = p.host.start_control_navigation(move req)
+        c.frames[frame].pending_request = id.raw
+        c.frames[frame].pending_start = start_ns
+        c.frames[frame].pending_loader = loader.clone()
+        return .Some("{\"frameId\":\"$fid\",\"loaderId\":\"$loader\"}")
+    }
+    // Clients hear that it starts before the page may object to leaving.
+    let loader = c.fresh_id()
+    let form_navigation = c.form.is_some()
+    let said = force_load || form_navigation || !same_but_fragment(c.frames[0].url, target)
+    if said {
+        if cmd == 0 && c.form is .Some(req) {
+            let reason = if req.method == "POST" { "formSubmissionPost" } else { "anchorClick" }
+            c.emit(.Page, "Page.frameRequestedNavigation", "{\"frameId\":\"$fid\",\"reason\":\"$reason\",\"url\":${q(target)},\"disposition\":\"currentTab\"}")
+        }
+        c.started(0, target, loader)
+        // The page may stop here for a prompt: what was said so far has to be out. Pages nobody touched
+        // can't, and sending from here costs the page two more threads for each later message (web.Relay).
+        if c.touched && p.host.tools.out is .Some(s) { send_out(mut c, s.tx) }
+    }
+    if said && !c.leaving(mut p, p.top) {
+        c.frames[0].url = p.host.doc.url.clone()
+        c.failed_start(0, target, loader)
+        return .Some("{\"frameId\":\"$fid\",\"errorText\":\"net::ERR_ABORTED\"}")
+    }
+    if c.nav is .Some(old) {
+        let id = old.req
+        let who = old.session
+        let old_cmd = old.cmd
+        let old_loader = old.loader.clone()
+        abort_control(mut c, mut p, id)
+        c.nav = .None
+        request_failed(mut c, id, "net::ERR_ABORTED", true)
+        if who != 0 { c.answer(who, old_cmd, .Ok("{\"frameId\":\"$fid\",\"loaderId\":\"$old_loader\",\"errorText\":\"net::ERR_ABORTED\"}")) }
+    }
+    if p.host.view.arrival is .Traverse && c.config.history_cache && !c.wanted(.Fetch) {
+        let saved = p.host.cached_loader()
+        if !saved.is_empty() && p.can_restore(saved) {
+            c.start_loading(0)
+            c.restoring = true
+            replace_document(mut c, mut p, target, saved)
+            c.committed(p, 0)
+            c.restoring = false
+            sync_frames(mut c, mut p)
+            // Cached child views may have outlived their debug sessions.
+            refresh_debug(c, mut p)
+            p.transition("pageshow", true)
+            return .Some("{\"frameId\":\"$fid\",\"loaderId\":\"$saved\"}")
+        }
+    }
+    if !force_load && !form_navigation && same_but_fragment(c.frames[0].url, target) && !(p.host.view.arrival is .Reload | .Traverse) {
+        if p.open_heap(p.top) is .Some(h) {
+            let location = web.Window_location(mut p.runtimes[h.ix])
+            let handle = web.Handle { ix: web.unwrap(p.runtimes[h.ix], location).ix }
+            let _ = try web.Location_assign(mut p.runtimes[h.ix], handle, target)
+            p.close_heap(h)
+        } else { p.host.doc.url = target.clone() }
+        c.frames[0].url = target.clone()
+        c.frames[0].moves = p.host.view.scripts.moves
+        c.emit(.Page, "Page.navigatedWithinDocument", "{\"frameId\":\"$fid\",\"url\":${q(target)},\"navigationType\":\"fragment\"}")
+        return .Some("{\"frameId\":\"$fid\"}")
+    }
+    if !said { c.started(0, target, loader) }
+    c.frames[0].loading = false
+    c.start_loading(0)
+    if target.starts_with("about:") {
+        replace_document(mut c, mut p, target, loader)
+        let rule = if c.form is .Some(f) { f.referer_policy.clone() } else { base.own(policy) }
+        p.host.view.referrer = web.document_referrer_policy(referrer, target, rule)
+        p.host.view.referer_policy = move rule
+        let _ = p.host.set_content("", target)
+        c.committed(p, 0)
+        return .Some("{\"frameId\":\"$fid\",\"loaderId\":\"$loader\"}")
+    }
+    let req = net.Request { url: target.clone(), dest: .Document, mode: .Navigate, stream: true, referrer: base.own(referrer), redirect: .Manual }
+    // An explicit browser-supplied Referer isn't the old document's
+    // policy. Keep normal policy for page-initiated navigations.
+    req.referer_policy = if cmd != 0 && referrer != "" { "unsafe-url" } else { base.own(policy) }
+    if c.form is .Some(f) {
+        req.method = f.method.clone()
+        req.headers = f.headers.clone()
+        take_body(mut req, f)
+    }
+    req.cache = c.net.reload
+    let start_ns = std.perf.now_ns()
+    let id = p.host.start_control_navigation(move req)
+    c.nav = .Some(Nav { req: id.raw, frame, url: target, referrer: base.own(referrer), loader, session, cmd, start_ns })
+    .None
+}
+
+/// The old documents of the page go; `loader` names the new one.
+priv fn replace_document(mut c: Cdp, mut p: web.Page, url: str, loader: str) {
+    let spare = c.config.history_cache && !(p.host.view.arrival is .Reload | .Replace) && c.frames[0].loader != loader && c.parkable && !c.wanted(.Fetch) && p.can_park()
+    if c.config.history_cache && c.frames[0].loader != loader {
+        if spare { p.transition("pagehide", true) } else { p.depart() }
+        runtime_events(mut c, mut p)
+        publish_storage(mut c, mut p)
+        publish_databases(mut c, mut p)
+    }
+    retire_network(mut c,p,loader)
+    put_workers_to_sleep(mut c, mut p)
+    let i = c.frames.len()
+    while i > 1 { i -= 1; drop_frame(mut c, mut p, i.to_u32()) }
+    c.opening = false
+    c.touched = false
+    c.drop_worlds(mut p, 0)
+    c.functions = Map.new()
+    c.past.clear()
+    c.emit(.Runtime, "Runtime.executionContextsCleared", "{}")
+    c.frames.truncate(1)
+    p.host.enter(p.top)
+    let old = c.frames[0].loader.clone()
+    let keep = spare && p.can_park()
+    if c.restoring {
+        let saved = p.restore_history(old, keep)
+        if !saved { c.restoring = false; p.fresh_document(url) }
+    } else if !keep || !p.park_history(old, url) { p.fresh_document(url) }
+    c.parkable = c.restoring
+    p.top = p.host.at
+    // The top frame survives navigation. A fresh document starts at zero;
+    // a restored document may already have been opened before it was parked.
+    c.frames[0].opens = p.host.view.scripts.opens
+    c.frames[0].doc = p.top
+    c.window = p.host.window_of(p.top)
+    p.host.tools.names.insert(c.window, c.id.clone())
+    sync_preload(c, mut p)
+    // The new document's preload scripts can run before the next settle.
+    refresh_debug(c, mut p)
+    c.frames[0].url = base.own(url)
+    c.frames[0].loader = base.own(loader)
+    c.frames[0].seen = Steps {}
+    c.input = InputState { x: c.input.x, y: c.input.y }
+}
+
+/// The response of the navigation is here: show it, follow it, or give up.
+priv fn nav_head(mut c: Cdp, mut p: web.Page, head: net.Head) {
+    let .Some(nav) = c.nav.clone() else { return }
+    let fid = c.frames[0].id.clone()
+    let place = web.header(head, "location")
+    if redirect_status(head.status) && place != "" {
+        let next = (try std.url.resolve(nav.url, place)).ok()
+        if nav.hops < 20 && next is .Some(u) {
+            let to = u.text.clone()
+            if nav.url.contains("#") && !to.contains("#") { to.push(nav.url[nav.url.find("#") ?? 0..]) }
+            if !(u.scheme is "http" | "https") || !u.userinfo.is_empty() {
+                p.host.io.send(.Cancel(net.ReqId { raw: nav.req }))
+                nav_failed(mut c, mut p, "net::ERR_UNSAFE_REDIRECT")
+                return
+            }
+            p.host.io.send(.Cancel(net.ReqId { raw: nav.req }))
+            let req = net.Request { url: to.clone(), dest: .Document, mode: .Navigate, stream: true, referrer: nav.referrer.clone(), redirect: .Manual }
+            if c.net.reqs.get_view(nav.req) is .Some(previous) {
+                redirect_upload(mut req, previous.req, head.status)
+                redirect_referrer(mut req, previous.req, head)
+            } else { req.referer_source = "" }
+            let id = p.host.start_control_navigation(move req)
+            c.nav = .Some(Nav { req: id.raw, url: to, hops: nav.hops + 1, frame: 0, referrer: nav.referrer.clone(), loader: nav.loader.clone(), session: nav.session, cmd: nav.cmd, start_ns: nav.start_ns })
+            return
+        }
+        nav_failed(mut c, mut p, "net::ERR_TOO_MANY_REDIRECTS")
+        return
+    }
+    let attached = std.text.trim_view(web.header(head, "content-disposition"))
+    let download = std.text.eq_ignore_ascii_case(attached[..attached.find(";") ?? attached.len()].trim(), "attachment")
+    if head.status == 204 || head.status == 205 || download || (web.essence(web.header(head, "content-type")) != "" && web.shape_of(web.essence(web.header(head, "content-type"))).is_none()) {
+        // The document loader stops even when a download keeps using
+        // the connection. A renderer-requested navigation needs exactly
+        // one terminal event or automation waits forever for its commit.
+        request_failed(mut c, nav.req, "net::ERR_ABORTED", true)
+        if head.status == 204 || head.status == 205 {
+            p.host.io.send(.Cancel(net.ReqId { raw: nav.req }))
+            if c.driver.session != 0 { c.driver.failed = "net::ERR_ABORTED" }
+        } else {
+            nav_download(mut c, mut p, nav.req, head, nav.url)
+            c.nav_file = true
+        }
+        nav_failed(mut c, mut p, "net::ERR_ABORTED")
+        c.nav_file = false
+        return
+    }
+    c.nav = .None
+    if nav.session != 0 { c.answer(nav.session, nav.cmd, .Ok("{\"frameId\":\"$fid\",\"loaderId\":\"${nav.loader}\"}")) }
+    // Events of this response that wait in the backlog must survive the change of documents.
+    let backlog = std.mem.take(mut p.host.backlog)
+    let get = c.net.reqs.get_view(nav.req) is .Some(r) && r.req.method == "GET"
+    let from = committed_referrer(c, nav.req, head)
+    replace_document(mut c, mut p, nav.url, nav.loader)
+    c.parkable = get && head.status == 200 && (nav.url.starts_with("https://") || nav.url.starts_with("http://"))
+    p.host.view.phase = .Requested
+    p.host.view.referrer = move from
+    p.host.doc.url = nav.url.clone()
+    p.host.commit_control_navigation(nav.req)
+    p.host.timing_control_navigation(nav.req, net.Request { url: nav.url.clone(), dest: .Document, mode: .Navigate }, nav.start_ns)
+    p.host.loads.insert(nav.req, web.Pending { doc: p.top, what: .Document })
+    p.host.active += 1
+    let waiting = backlog.any({ e => match e { .Head { id, .. } => id.raw == nav.req, _ => false } })
+    p.host.backlog = move backlog
+    let done = head.clone()
+    // Control navigation follows redirects itself, so preserve that history for
+    // PerformanceNavigationTiming when the final response is dispatched.
+    if nav.hops > 0 { done.redirected = true }
+    done.wire = .None
+    // The page took redirects apart itself, so tell it the address it asked for last.
+    // A Fetch.continueRequest URL override changes the transport
+    // address, not the document address. HTTP redirects updated nav.url.
+    done.url = nav.url.clone()
+    if waiting { p.host.backlog.retain { e => match e { .Head { id, .. } => id.raw != nav.req, _ => true } } }
+    p.host.on_event(.Head { id: net.ReqId { raw: nav.req }, head: move done })
+    c.frames[0].url = p.host.doc.url.clone()
+    c.committed(p, 0)
+    // Scripts for new documents run before anything is parsed.
+    if !p.host.tools.preload.is_empty() || !p.host.tools.bindings.is_empty() { if p.open_heap(p.top) is .Some(h) { p.close_heap(h) } }
+}
+
+priv fn nav_failed(mut c: Cdp, mut p: web.Page, error: str) {
+    if c.tools.seq != 0 {
+        if c.nav_file { c.tools.file = true }
+        else { c.tools.navigation_error = base.own(error) }
+    }
+    if c.driver.session != 0 && error != "net::ERR_ABORTED" { c.driver.failed = base.own(error) }
+    let .Some(nav) = c.nav.clone() else { return }
+    c.nav = .None
+    c.opening = false
+    if error != "net::ERR_ABORTED" && !c.nav_file { c.unreached = nav.url.clone() }
+    let fid = c.frames[0].id.clone()
+    if nav.session != 0 { c.answer(nav.session, nav.cmd, .Ok("{\"frameId\":\"$fid\",\"loaderId\":\"${nav.loader}\",\"errorText\":${q(error)}${if c.nav_file { ",\"isDownload\":true" } else { "" }}}")) }
+    c.frames[0].loading = false
+    c.emit(.Page, "Page.frameStoppedLoading", "{\"frameId\":\"$fid\"}")
+}
+
+@derive(Copy)
+priv struct Steps { commit: bool = false, dom: bool = false, load: bool = false, almost: bool = false, idle: bool = false }
+
+/// A navigation whose response hasn't come.
+priv struct Nav {
+    req: u64
+    frame: u32
+    url: str
+    referrer: str
+    loader: str
+    /// Who gets the answer to `Page.navigate`: session index and command id. Session 0 is nobody.
+    session: u32
+    cmd: i64
+    hops: u32 = 0
+    start_ns: u64
+}
+
+pub fn Cdp.lifecycle(mut c: Cdp, frame: u32, name: str) {
+    let r: view FrameRec = c.frames[frame]
+    let text = "{\"frameId\":\"${r.id}\",\"loaderId\":\"${r.loader}\",\"name\":\"$name\",\"timestamp\":${num(mono())}}"
+    c.emit_in(frame, .Lifecycle, "Page.lifecycleEvent", text)
+}
+
+/// Tell clients that `frame` shows a new document.
+pub fn Cdp.committed(mut c: Cdp, p: web.Page, frame: u32) {
+    if frame == 0 { c.unreached = "" }
+    // A document that comes back keeps its count.
+    c.frames[frame].moves = if c.restoring && frame == 0 { p.host.view.scripts.moves } else { 0 }
+    c.frames[frame].seen = Steps { commit: true }
+    swap_frame(mut c, p, frame)
+    c.lifecycle(frame, "init")
+    let kind = if c.restoring && frame == 0 { "BackForwardCacheRestore" } else { "Navigation" }
+    let text = "{\"frame\":${frame_json(c, p, frame)},\"type\":\"$kind\"}"
+    c.frames[frame].reported_loader = c.frames[frame].loader.clone()
+    c.emit_in(frame, .Page, "Page.frameNavigated", text)
+    // The top-level frame must be known before clients invalidate their node tree.
+    if frame == 0 || c.frames[frame].remote {
+        for s in mut c.sess { if s.worker == frame { s.expanded = []; s.dom_sent = Map.new(); s.tree_depth = 0; s.searches = Map.new() } }
+        c.emit_in(frame, .Dom, "DOM.documentUpdated", "{}")
+    }
+    c.lifecycle(frame, "commit")
+    c.make_worlds(frame)
+}
+
+/// A navigation to another document begins.
+pub fn Cdp.started(mut c: Cdp, frame: u32, url: str, loader: str) {
+    c.emit_in(frame, .Page, "Page.frameStartedNavigating", "{\"frameId\":\"${c.frames[frame].id}\",\"url\":${q(url)},\"loaderId\":\"$loader\",\"navigationType\":\"differentDocument\"}")
+}
+
+/// It ended without a document. CDP clients see that in the answer or the request.
+pub fn Cdp.failed_start(mut c: Cdp, frame: u32, url: str, loader: str) {
+    if c.driver.session != 0 { c.emit_to(c.driver.session, "Driver.navigationFailed", "{\"frameId\":\"${c.frames[frame].id}\",\"url\":${q(url)},\"loaderId\":\"$loader\"}") }
+}
+
+pub fn Cdp.refused_frame(mut c: Cdp, frame: u32, url: str, loader: str) {
+    c.frames[frame].refused = base.own(url)
+    c.failed_start(frame, url, loader)
+}
+
+pub fn Cdp.start_loading(mut c: Cdp, frame: u32) {
+    if c.frames[frame].loading { return }
+    c.frames[frame].loading = true
+    c.emit_in(frame, .Page, "Page.frameStartedLoading", "{\"frameId\":\"${c.frames[frame].id}\"}")
+}
+
+/// Report how far each document has got since the last turn.
+priv fn sync_phases(mut c: Cdp, mut p: web.Page) {
+    let loaded_now: Vec<u32> = []
+    for i in 0..c.frames.len() {
+        if c.frames[i].worker != 0 { continue }
+        if !c.frames[i].live { continue }
+        let f = i.to_u32()
+        p.host.enter(c.frames[i].doc)
+        let phase = p.host.view.phase
+        let stopped = p.host.view.stopped
+        let url = p.host.doc.url.clone()
+        let on = p.host.o.scripts
+        let opens = p.host.view.scripts.opens
+        let moves = p.host.view.scripts.moves
+        let bare = p.host.view.scripts.realm == web.NO_SLOT
+        let dom_ready = if on { p.host.view.scripts.dom_ready } else { phase is .Interactive | .Complete }
+        let loaded = if on { p.host.view.scripts.loaded } else { phase is .Complete }
+        p.host.enter(p.top)
+        let past = phase is .Loading | .Interactive | .Complete | .Failed
+        // Scripts for every new document run in those without scripts of their own, too.
+        if bare && on && c.frames[i].seen.commit && past && p.host.tools.preload.any({ s => s.source != "" }) {
+            if p.open_heap(c.frames[i].doc) is .Some(h) { p.close_heap(h) }
+        }
+        if f != 0 && !c.frames[i].seen.commit && past {
+            p.host.enter(c.frames[i].doc)
+            let refused = p.host.view.refused.clone()
+            p.host.enter(p.top)
+            if refused != "" && c.frames[i].refused == "" { let loader = c.frames[i].loader.clone(); c.refused_frame(f, refused, loader) }
+            c.frames[i].url = url
+            c.committed(p, f)
+        } else if c.frames[i].seen.commit && (url != c.frames[i].url || moves != c.frames[i].moves) && phase != .Requested && !(f == 0 && c.opening) {
+            // `history.pushState`, a fragment, `document.open`.
+            c.frames[i].url = url.clone()
+            c.frames[i].moves = moves
+            c.emit_in(f, .Page, "Page.navigatedWithinDocument", "{\"frameId\":\"${c.frames[i].id}\",\"url\":${q(url)},\"navigationType\":\"historyApi\"}")
+        }
+        if !c.frames[i].seen.commit { continue }
+        if f == 0 && stopped { continue }
+        // `document.open` starts a finished document again.
+        if opens != c.frames[i].opens {
+            c.frames[i].opens = opens
+            c.frames[i].seen = Steps { commit: true }
+            c.start_loading(f)
+            c.lifecycle(f, "init")
+        }
+        if (dom_ready || phase is .Failed) && !c.frames[i].seen.dom {
+            c.frames[i].seen.dom = true
+            addon_content(mut c,mut p,f)
+            if f == 0 || c.frames[i].remote { c.emit_in(f, .Page, "Page.domContentEventFired", "{\"timestamp\":${num(mono())}}") }
+            c.lifecycle(f, "DOMContentLoaded")
+        }
+        if (loaded || phase is .Failed) && !c.frames[i].seen.load && !(f == 0 && c.opening) {
+            loaded_now.push(f)
+        }
+        if c.frames[i].seen.dom && !c.frames[i].seen.almost && c.nav.is_none() && p.host.active <= 2
+            && std.perf.now_ns() >= p.host.quiet_two_since + IDLE_AFTER {
+            c.frames[i].seen.almost = true
+            c.lifecycle(f, "networkAlmostIdle")
+        }
+        if c.frames[i].seen.dom && !c.frames[i].seen.idle && c.nav.is_none() && p.host.active == 0
+            && std.perf.now_ns() >= p.host.quiet_since + IDLE_AFTER {
+            c.frames[i].seen.idle = true
+            c.lifecycle(f, "networkIdle")
+        }
+    }
+    // A page has loaded once its frames have: what's inside comes first, as its events did.
+    loaded_now.reverse()
+    for f in loaded_now {
+        let i = f.to_u64()
+        c.frames[i].seen.load = true
+        if f == 0 || c.frames[i].remote { c.emit_in(f, .Page, "Page.loadEventFired", "{\"timestamp\":${num(mono())}}") }
+        c.lifecycle(f, "load")
+        c.frames[i].loading = false
+        c.emit_in(f, .Page, "Page.frameStoppedLoading", "{\"frameId\":\"${c.frames[i].id}\"}")
+    }
+}
+
+priv const IDLE_AFTER: u64 = 500_000_000
+
+/// When the loop must look again though nothing happens.
+priv fn next_look(c: Cdp, p: web.Page) -> u64 {
+    let now = std.perf.now_ns()
+    let far = now + 3_600_000_000_000
+    for f in c.frames { if f.live && f.go is .Some(g) { far = std.num.min(far, std.num.max(now, g.0)) } }
+    if c.tools.seq != 0 {
+        let when = if c.tools.ready > now { c.tools.ready } else { now + 10_000_000 }
+        far = std.num.min(far,std.num.min(c.tools.deadline,when))
+    }
+    if !c.driver.runs.is_empty() || !c.driver.pending.is_empty() || !c.driver.scripts.is_empty() || !c.driver.finds.is_empty() { far = std.num.min(far, now + 10_000_000) }
+    if c.nav.is_some() || p.host.active > 2 { return far }
+    for f in c.frames {
+        if !f.live || f.worker != 0 || !f.seen.dom { continue }
+        if !f.seen.almost { far = std.num.min(far, std.num.max(now + 1_000_000, p.host.quiet_two_since + IDLE_AFTER)) }
+        if !f.seen.idle && p.host.active == 0 { far = std.num.min(far, std.num.max(now + 1_000_000, p.host.quiet_since + IDLE_AFTER)) }
+    }
+    far
+}
+
+/// Send the durable state before an evaluation reply. Otherwise a
+/// browser.close immediately after the reply can race the profile snapshot.
+priv fn share_page_storage(mut c:Cdp,mut p:web.Page) {
+    if p.host.tools.cookies_dirty {
+        p.host.tools.cookies_dirty = false
+        let changes = p.cookie_changes()
+        p.host.tools.send_cookie_changes(c.win,changes)
+    }
+}
+
+/// Actions which may replace the document must wait for the command reply.
+priv fn page_wishes(mut c: Cdp, mut p: web.Page) {
+    link_downloads(mut c, mut p)
+    let i: u64 = 0
+    while i < p.host.tools.popups.len() {
+        if p.host.tools.popups[i].window != c.window { i += 1; continue }
+        let u = p.host.tools.popups.remove(i) catch { NotFound {} => break }
+        c.tell_front("{\"op\":\"popup\",\"url\":${q(u.url)},\"referrer\":${q(u.referrer)},\"alone\":${u.alone}}")
+    }
+    if p.host.tools.closing == .Some(c.window) {
+        p.host.tools.closing = .None
+        c.tell_front("{\"op\":\"close\"}")
+    }
+    if !c.started { return }
+    for i in 0..c.frames.len() {
+        // A navigation to about:blank is over at once, and takes the document's own frames with it.
+        if i >= c.frames.len() { break }
+        if !c.frames[i].live || !c.frames[i].seen.commit { continue }
+        if p.take_navigation(c.frames[i].doc) is .Some(req) {
+            // An in-flight user navigation wins over the outgoing
+            // document's location writes.
+            if i == 0 && c.nav is .Some(active) && active.cmd != 0 { continue }
+            let url = req.url.clone()
+            // Force a real load for a repeated request without clearing the
+            // committed URL: sync_phases would see a spurious history change.
+            let repeat = url == c.frames[i].url
+            c.form = .Some(req.clone())
+            let from = req.referrer.clone()
+            let _ = try navigate(mut c, mut p, i.to_u32(), url, from, 0, 0, repeat)
+            c.form = .None
+            continue
+        }
+        if p.take_refresh(c.frames[i].doc) is .Some(r) { c.frames[i].go = .Some((web.deadline_in((r.0 * 1000.0).to_u64()), r.1.clone(), r.2.clone())) }
+        if c.frames[i].go is .Some(g) && std.perf.now_ns() >= g.0 {
+            let url = g.1.clone()
+            let source = g.2.clone()
+            c.frames[i].go = .None
+            if i == 0 && c.nav is .Some(active) && active.cmd != 0 { continue }
+            let repeat = url == c.frames[i].url
+            let _ = try navigate(mut c, mut p, i.to_u32(), url, source.url, 0, 0, repeat, source.policy)
+        }
+    }
+}
+
+/// Go to step `n` of the window's history. A page that has to be loaded again is on its way after this.
+priv fn history_to(mut c: Cdp, mut p: web.Page, n: u64) fails { CdpError } {
+    let (_, at) = p.host.page_history(c.window)
+    if n == at { return }
+    p.host.travel(c.window, n.to_i64() - at.to_i64())
+    p.make_journeys()
+    if p.take_refresh(p.top) is .Some(r) { let _ = navigate(mut c, mut p, 0, r.1, r.2.url, 0, 0, false, r.2.policy)? }
+}
+
+priv fn redirect_status(code: u16) -> bool { code is 301 | 302 | 303 | 307 | 308 }
+
+priv fn take_body(mut to: net.Request, from: net.Request) {
+    // A navigation controlled by DevTools rebuilds the request, including
+    // for an embedded frame. Preserve the initiating client's restrictions.
+    to.referer_policy = from.referer_policy.clone()
+    to.referer_source = from.referer_source.clone()
+    to.chain.secure_context = from.chain.secure_context
+    to.chain.form_submission = from.chain.form_submission
+    to.body = from.body.clone()
+    to.blob_upload = from.blob_upload
+    to.disk_parts = from.disk_parts.clone()
+}
+
+/// Intercepted responses need not have crossed the transport. Use the
+/// request that was actually committed, never the unfiltered client URL.
+priv fn committed_referrer(c: Cdp, raw: u64, head: net.Head) -> str {
+    if head.navigation_referrer is .Some(value) { return value.clone() }
+    if c.net.reqs.get_view(raw) is .Some(r) { return net.inspector_referer(r.req) }
+    ""
+}
+
+/// As in the transport, apply a redirect's policy only *after* reducing the
+/// source to what this hop could send. Even a GET rewrite must do this.
+priv fn redirect_referrer(mut next: net.Request, old: net.Request, head: net.Head) {
+    next.referer_source = if head.navigation_referrer is .Some(value) { value.clone() } else { net.inspector_referer(old) }
+    let policy = net.response_referrer_policy(head.headers)
+    next.referer_policy = if policy.is_empty() { old.referer_policy.clone() } else { move policy }
+}
+
+priv fn redirect_upload(mut next: net.Request, old: net.Request, status: u16) {
+    next.cache = old.cache
+    // A redirect may drop the body without changing who submitted it.
+    next.chain.secure_context = old.chain.secure_context
+    next.chain.form_submission = old.chain.form_submission
+    next.chain.dropped_body = old.chain.dropped_body
+    if status == 303 && old.method != "HEAD" || ((status == 301 || status == 302) && old.method == "POST") {
+        next.chain.dropped_body = next.chain.dropped_body || old.method != "GET"
+        return
+    }
+    next.method = old.method.clone()
+    take_body(mut next, old)
+    // Never replay client credentials or interception headers across origins.
+    for h in old.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "content-type") || std.text.eq_ignore_ascii_case(h.name, "content-encoding") {
+            next.headers.push(h.clone())
+        }
+    }
+}
+
+priv fn abort_control(mut c: Cdp, mut p: web.Page, raw: u64) {
+    let id = net.ReqId { raw }
+    p.host.cancel_control_navigation(raw)
+    finish_pause(mut c, raw)
+    let _ = p.host.io.withhold(id)
+    p.host.io.drop_response(id)
+    p.host.io.send(.Cancel(id))
+}
+
+priv fn cancel_frame_request(mut c: Cdp, mut p: web.Page, frame: u32) {
+    let raw = c.frames[frame].pending_request
+    if raw == 0 { return }
+    c.frames[frame].pending_request = 0
+    abort_control(mut c, mut p, raw)
+    request_failed(mut c, raw, "net::ERR_ABORTED", true)
+}
+
+priv fn finish_frame_request(mut c: Cdp, mut p: web.Page, id: net.ReqId, response: Option<net.Head>) {
+    let ix = c.frames.find_index({ f => f.live && f.pending_request == id.raw }) ?? return
+    let frame = ix.to_u32()
+    c.frames[frame].pending_request = 0
+    let loader = std.mem.take(mut c.frames[frame].pending_loader)
+    let start_ns = c.frames[frame].pending_start
+    if response is .Some(head) && head.status != 204 && head.status != 205 {
+        let field = web.header(head, "content-disposition")
+        let mime = web.essence(web.header(head, "content-type"))
+        if std.text.eq_ignore_ascii_case(field[..field.find(";") ?? field.len()].trim(), "attachment") || (mime != "" && web.shape_of(mime).is_none()) {
+            nav_download(mut c, mut p, id.raw, head, head.url)
+        } else {
+            let from = committed_referrer(c, id.raw, head)
+            c.drop_worlds(mut p, frame)
+            let i = c.frames.len()
+            while i > 1 {
+                i -= 1
+                if c.frames[i].live && c.frames[i].parent == frame { drop_frame(mut c, mut p, i.to_u32()) }
+            }
+            c.frames[frame].loader = loader
+            c.frames[frame].seen = Steps {}
+            c.frames[frame].opens = 0
+            c.frames[frame].doc = p.commit_frame(c.frames[frame].doc, id, from, head.clone(), start_ns)
+            p.host.enter(c.frames[frame].doc)
+            p.host.commit_control_navigation(id.raw)
+            p.host.enter(p.top)
+            return
+        }
+    }
+    c.frames[frame].loading = false
+    c.emit_in(frame, .Page, "Page.frameStoppedLoading", "{\"frameId\":\"${c.frames[frame].id}\"}")
+}

@@ -1,0 +1,31 @@
+// Minimal deterministic offline PCM rendering. Real-time audio remains unsupported.
+[Exposed=Window]
+interface AudioBuffer {
+  readonly attribute float sampleRate;
+  readonly attribute long length;
+  readonly attribute double duration;
+  readonly attribute long numberOfChannels;
+  Float32Array getChannelData(long channel);
+  undefined copyToChannel(Float32Array source, long channelNumber, optional long startInChannel = 0);
+};
+
+[Exposed=Window]
+interface AudioDestinationNode {};
+
+[Exposed=Window]
+interface AudioBufferSourceNode {
+  attribute AudioBuffer? buffer;
+  AudioDestinationNode connect(AudioDestinationNode destination);
+  undefined start(optional double when = 0, optional double offset = 0, optional double duration);
+};
+
+[Exposed=Window]
+interface OfflineAudioContext {
+  constructor(long numberOfChannels, long length, float sampleRate);
+  readonly attribute AudioDestinationNode destination;
+  readonly attribute long length;
+  readonly attribute float sampleRate;
+  AudioBuffer createBuffer(long numberOfChannels, long length, float sampleRate);
+  AudioBufferSourceNode createBufferSource();
+  Promise<AudioBuffer> startRendering();
+};

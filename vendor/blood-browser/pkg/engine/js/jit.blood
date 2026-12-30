@@ -1,0 +1,913 @@
+/// Small numeric loop tier. Matching the *whole* condition and body is
+/// important: no unguarded calls, stores, control flow or skipped reads.
+/// NATIVE_LOOP runs after the original test. Success executes N bodies
+/// and N-1 internal latches. The last step and test always interpret.
+namespace js
+
+priv const CAPTURE: u32 = 0x8000_0000
+priv const RAW_ELEMENT: u32 = 126
+
+@derive(Copy)
+priv struct Kernel {
+    heat: u32 = 64
+    sum: bool = false
+    factor: bool = false
+    test_pc: u32 = 0
+    exit_slot: u32 = 0
+    callback: u32 = 0
+    update: u32 = NIL
+    filter: bool = false
+    callee: u32 = NIL
+    method: u32 = NIL
+    forwarded: u32 = NIL
+    guard: u32 = 0
+    projection: bool = false
+    xor_input: u32 = NIL
+    calls: u32 = 0
+    call_op: u32 = 0
+    constant: bool = false
+    owner_id: u64 = 0
+    slot: u32 = 0
+    charged: bool = false
+    owner_realm: u32 = NIL
+    mode: u32 = NIL
+    counter: u32 = 0
+    acc: u32 = 0
+    limit: u32 = 0
+    length_site: u32 = NIL
+    predicate: ScanGuard = ScanGuard {}
+    descending: bool = false
+    inclusive: bool = false
+    // Input descriptors: register, immediate, or environment depth and slot.
+    inputs: [u32; 8] = [0; 8]
+    count: u32 = 0
+    array: u32 = NIL
+    destination: u32 = NIL
+    shift: u32 = NIL
+    field: u32 = NIL
+    child: u32 = NIL
+    dynamic: u32 = NIL
+    key_bits: u64 = 0
+    closure: bool = false
+    require_object: bool = false
+    append: bool = false
+    stream: bool = false
+    feedback: Feedback = Feedback {}
+    ops: [u32; 56] = [0; 56]
+    length: u32 = 0
+}
+
+priv const KERNEL_WORDS: u64 = 108
+
+@inline priv fn kernel_count(rt: Runtime) -> u64 { rt.kernels.len() / KERNEL_WORDS }
+@inline priv fn kernel_heat(rt: Runtime, id: u32) -> u32 { rt.kernels[id.to_u64() * KERNEL_WORDS] }
+@inline priv fn set_kernel_heat(mut rt: Runtime, id: u32, heat: u32) { rt.kernels[id.to_u64() * KERNEL_WORDS] = heat }
+@inline priv fn kernel_len(rt: Runtime, id: u32) -> u32 { rt.kernels[id.to_u64() * KERNEL_WORDS + 4] }
+@inline priv fn kernel_charged(rt: Runtime, id: u32) -> bool { (rt.kernels[id.to_u64() * KERNEL_WORDS + 1] & 32) != 0 }
+@inline priv fn set_kernel_charged(mut rt: Runtime, id: u32) { rt.kernels[id.to_u64() * KERNEL_WORDS + 1] |= 32 }
+@inline priv fn kernel_owner(rt: Runtime, id: u32) -> u64 {
+    let b = id.to_u64() * KERNEL_WORDS
+    rt.kernels[b + 103].to_u64() | (rt.kernels[b + 104].to_u64() << 32)
+}
+@inline priv fn kernel_slot(rt: Runtime, id: u32) -> u32 { rt.kernels[id.to_u64() * KERNEL_WORDS + 105] }
+@inline priv fn set_kernel_slot(mut rt: Runtime, id: u32, owner: u64, slot: u32) {
+    let b = id.to_u64() * KERNEL_WORDS
+    rt.kernels[b + 103] = owner.to_u32()
+    rt.kernels[b + 104] = (owner >> 32).to_u32()
+    rt.kernels[b + 105] = slot
+}
+priv fn clear_kernel_slots(mut rt: Runtime) {
+    let n = kernel_count(rt)
+    for i in 0u64..n {
+        let b = i * KERNEL_WORDS
+        rt.kernels[b + 103] = 0
+        rt.kernels[b + 104] = 0
+        rt.kernels[b + 105] = 0
+    }
+}
+@inline priv fn set_kernel_mode_realm(mut rt: Runtime, id: u32, mode: u32, realm: u32) {
+    let b = id.to_u64() * KERNEL_WORDS
+    rt.kernels[b + 2] = realm
+    rt.kernels[b + 3] = mode
+}
+
+priv fn write_kernel_words(mut rt: Runtime, base: u64, k: Kernel) {
+    let flags: u32 = (if k.sum { 1u32 } else { 0 }) | (if k.factor { 2u32 } else { 0 }) |
+        (if k.filter { 4u32 } else { 0 }) | (if k.projection { 8u32 } else { 0 }) |
+        (if k.constant { 16u32 } else { 0 }) | (if k.charged { 32u32 } else { 0 }) |
+        (if k.descending { 64u32 } else { 0 }) | (if k.inclusive { 128u32 } else { 0 }) |
+        (if k.closure { 256u32 } else { 0 }) | (if k.require_object { 512u32 } else { 0 }) |
+        (if k.append { 1024u32 } else { 0 }) | (if k.stream { 2048u32 } else { 0 }) |
+        (if k.feedback.subtract { 4096u32 } else { 0 })
+    rt.kernels[base + 0] = k.heat
+    rt.kernels[base + 1] = flags
+    rt.kernels[base + 2] = k.owner_realm
+    rt.kernels[base + 3] = k.mode
+    rt.kernels[base + 4] = k.length
+    rt.kernels[base + 5] = k.test_pc
+    rt.kernels[base + 6] = k.exit_slot
+    rt.kernels[base + 7] = k.callback
+    rt.kernels[base + 8] = k.update
+    rt.kernels[base + 9] = k.callee
+    rt.kernels[base + 10] = k.method
+    rt.kernels[base + 11] = k.forwarded
+    rt.kernels[base + 12] = k.guard
+    rt.kernels[base + 13] = k.xor_input
+    rt.kernels[base + 14] = k.calls
+    rt.kernels[base + 15] = k.call_op
+    rt.kernels[base + 16] = k.counter
+    rt.kernels[base + 17] = k.acc
+    rt.kernels[base + 18] = k.limit
+    rt.kernels[base + 19] = k.length_site
+    rt.kernels[base + 20] = k.count
+    rt.kernels[base + 21] = k.array
+    rt.kernels[base + 22] = k.destination
+    rt.kernels[base + 23] = k.shift
+    rt.kernels[base + 24] = k.field
+    rt.kernels[base + 25] = k.child
+    rt.kernels[base + 26] = k.dynamic
+    rt.kernels[base + 27] = k.key_bits.to_u32()
+    rt.kernels[base + 28] = (k.key_bits >> 32).to_u32()
+    rt.kernels[base + 29] = k.predicate.source
+    rt.kernels[base + 30] = k.predicate.field
+    rt.kernels[base + 31] = k.predicate.method
+    rt.kernels[base + 32] = k.predicate.fold
+    rt.kernels[base + 33] = k.predicate.argument
+    rt.kernels[base + 34] = k.predicate.slice_end
+    rt.kernels[base + 35] = k.predicate.regex
+    rt.kernels[base + 36] = k.feedback.end
+    rt.kernels[base + 37] = k.feedback.scale
+    rt.kernels[base + 38] = k.feedback.term
+    for i in 0u64..8 { rt.kernels[base + 39 + i] = k.inputs[i] }
+    for i in 0u64..56 { rt.kernels[base + 47 + i] = k.ops[i] }
+    rt.kernels[base + 103] = k.owner_id.to_u32()
+    rt.kernels[base + 104] = (k.owner_id >> 32).to_u32()
+    rt.kernels[base + 105] = k.slot
+    rt.kernels[base + 106] = 0
+    rt.kernels[base + 107] = 0
+}
+
+priv fn kernel(rt: Runtime, id: u32) -> Kernel {
+    let b = id.to_u64() * KERNEL_WORDS
+    let flags = rt.kernels[b + 1]
+    let inputs: [u32; 8] = [0; 8]
+    for i in 0u64..8 { inputs[i] = rt.kernels[b + 39 + i] }
+    let ops: [u32; 56] = [0; 56]
+    for i in 0u64..56 { ops[i] = rt.kernels[b + 47 + i] }
+    Kernel {
+        heat: rt.kernels[b + 0]
+        sum: flags & 1 != 0, factor: flags & 2 != 0, filter: flags & 4 != 0
+        projection: flags & 8 != 0, constant: flags & 16 != 0, charged: flags & 32 != 0
+        descending: flags & 64 != 0, inclusive: flags & 128 != 0, closure: flags & 256 != 0
+        require_object: flags & 512 != 0, append: flags & 1024 != 0, stream: flags & 2048 != 0
+        owner_realm: rt.kernels[b + 2], mode: rt.kernels[b + 3], length: rt.kernels[b + 4]
+        test_pc: rt.kernels[b + 5], exit_slot: rt.kernels[b + 6], callback: rt.kernels[b + 7]
+        update: rt.kernels[b + 8], callee: rt.kernels[b + 9], method: rt.kernels[b + 10]
+        forwarded: rt.kernels[b + 11], guard: rt.kernels[b + 12], xor_input: rt.kernels[b + 13]
+        calls: rt.kernels[b + 14], call_op: rt.kernels[b + 15], counter: rt.kernels[b + 16]
+        acc: rt.kernels[b + 17], limit: rt.kernels[b + 18], length_site: rt.kernels[b + 19]
+        count: rt.kernels[b + 20], array: rt.kernels[b + 21], destination: rt.kernels[b + 22]
+        shift: rt.kernels[b + 23], field: rt.kernels[b + 24], child: rt.kernels[b + 25]
+        dynamic: rt.kernels[b + 26]
+        key_bits: rt.kernels[b + 27].to_u64() | (rt.kernels[b + 28].to_u64() << 32)
+        owner_id: rt.kernels[b + 103].to_u64() | (rt.kernels[b + 104].to_u64() << 32)
+        slot: rt.kernels[b + 105]
+        predicate: ScanGuard {
+            source: rt.kernels[b + 29], field: rt.kernels[b + 30], method: rt.kernels[b + 31]
+            fold: rt.kernels[b + 32], argument: rt.kernels[b + 33], slice_end: rt.kernels[b + 34]
+            regex: rt.kernels[b + 35]
+        }
+        feedback: Feedback {
+            end: rt.kernels[b + 36], scale: rt.kernels[b + 37], term: rt.kernels[b + 38]
+            subtract: flags & 4096 != 0
+        }
+        inputs, ops
+    }
+}
+
+priv fn set_kernel(mut rt: Runtime, id: u32, k: Kernel) {
+    write_kernel_words(mut rt, id.to_u64() * KERNEL_WORDS, k)
+}
+
+priv fn push_kernel(mut rt: Runtime, k: Kernel) -> u32 {
+    let id = kernel_count(rt).to_u32()
+    let base = rt.kernels.len()
+    for _ in 0u64..KERNEL_WORDS { rt.kernels.push(0) }
+    write_kernel_words(mut rt, base, k)
+    id
+}
+
+priv fn append_kernels(mut rt: Runtime, items: [Kernel]) {
+    for k in items { let _ = push_kernel(mut rt, k) }
+}
+
+priv fn input_lane(mut k: Kernel, source: u32) -> u32 {
+    if k.count == 8 { return NIL }
+    k.inputs[k.count] = source
+    k.count += 1
+    k.count + 2
+}
+
+/// Narrow, side-effect-free bytecodes to SSA. Input 0 is the carried
+/// accumulator, 1 the counter, 2 the element, 3..10 the invariant inputs.
+/// 11..30 are earlier results. Every computed temporary must be defined
+/// here. Only the final instruction writes a live register.
+priv fn lower_loop(code: [u32], mut k: Kernel, scratch: u32, first_site: u32) -> bool {
+    let regs: [u32; 128] = [NIL; 128]
+    if k.callback == 4 {
+        regs[k.acc] = 0
+        regs[k.counter] = RAW_ELEMENT
+    } else if k.callback == 0 {
+        regs[k.acc] = 0
+        regs[k.counter] = 1
+    } else if k.update != NIL {
+        regs[5] = RAW_ELEMENT
+        regs[k.acc] = 0
+    } else {
+        if k.callback == 2 { regs[5] = 0 }
+        regs[4+k.callback] = RAW_ELEMENT
+    }
+    let read_element = false
+    let i: u64 = 0
+    while i < code.len() {
+        let w = code[i]
+        i += 1
+        let op = w & 127
+        let a = (w >> 8) & 255
+        let b = (w >> 16) & 255
+        let c = w >> 24
+        if w & 128 != 0 {
+            if i + 3 > code.len() { return false }
+            a = code[i]
+            b = code[i+1]
+            c = code[i+2]
+            i += 3
+        }
+        if a >= 128 || (if i == code.len() { a != k.acc } else { a < scratch }) { return false }
+        if k.method != NIL && a >= k.method && a <= k.method+2 { return false }
+        if op == SCOPED {
+            if b >= 256 || c >= 65536 || i == code.len() { return false }
+            regs[a] = input_lane(mut k, CAPTURE | (b << 16) | c)
+            if regs[a] == NIL { return false }
+            continue
+        }
+        if b >= 128 { return false }
+        if regs[b] == NIL && b >= 5 && b < scratch { regs[b] = input_lane(mut k, b) }
+        let x = regs[b]
+        if x == NIL { return false }
+        if op == MOV && i < code.len() { regs[a] = x; continue }
+        if k.callback == 0 && op == INDEX && i < code.len() {
+            if x == RAW_ELEMENT && c < 128 && !read_element && k.field == NIL {
+                if regs[c] == NIL && c >= 5 && c < scratch { regs[c] = input_lane(mut k, c) }
+                if regs[c] < 3 || regs[c] >= 11 || regs[c] == k.array { return false }
+                k.dynamic = regs[c]
+                k.field = 0
+                regs[a] = 2
+                continue
+            }
+            if k.array != NIL || x < 3 || x >= 11 || c >= 128 || regs[c] != 1 { return false }
+            k.array = x
+            regs[a] = RAW_ELEMENT
+            continue
+        }
+        if k.callback == 0 && op == GET && i < code.len() {
+            // Reserve the entire contiguous target, receiver and
+            // literal-this window until the forwarded call is consumed.
+            if x >= 3 && x <= 10 && a+4 < 128 && b == a+1 && k.calls == 0 &&
+                k.callee == NIL && code[i]&65535 == (LOAD | ((a+2)<<8)) {
+                k.forwarded = first_site+c
+                k.method = a
+                k.callee = x
+                regs[a] = x
+                regs[a+2] = NIL
+                i += 1
+                continue
+            }
+            if x != RAW_ELEMENT || k.field != NIL || read_element { return false }
+            k.field = first_site + c
+            if i+1 < code.len() && code[i] & 0xFF00FF == (GET | (a << 16)) {
+                // Both projections are required. The intermediate
+                // scratch must never be consumed again.
+                regs[a] = NIL
+                k.child = first_site + (code[i] >> 24)
+                a = (code[i] >> 8) & 255
+                if a < scratch || a >= 128 { return false }
+                i += 1
+            }
+            regs[a] = 2
+            continue
+        }
+        if k.callback == 0 && op == INVOKE && i < code.len() && x == RAW_ELEMENT &&
+            k.field == NIL && !read_element && k.calls == 0 {
+            k.projection = true
+            k.field = first_site + c
+            k.calls = 1
+            regs[a] = 2
+            continue
+        }
+        // A direct binary leaf, or the immediate application of a
+        // closure factory. Its result has no other user. Do not elide
+        // an escaping closure, evaluate an argument early, or assume a
+        // particular function still occupies the captured slot.
+        if k.callback == 0 && op == CALL && b == k.method && k.calls == 0 && c == 3 &&
+            x == k.callee && regs[b+1] == x && a >= scratch {
+            k.calls = 1
+            k.call_op = k.length
+            x = regs[b+3]
+            if x == NIL { return false }
+            c = b+4
+            op = BIN
+        }
+        if k.callback == 0 && op == CALL && x == RAW_ELEMENT && c == 1 && k.calls == 0 &&
+            !read_element && k.field == NIL && b >= scratch && b+2 < 128 &&
+            regs[b+1] == k.array && a >= scratch {
+            // An indexed call must have a lexical receiver and a
+            // single captured integer plus argument. Check each element.
+            k.closure = true
+            k.calls = 1
+            k.field = 0
+            x = 2
+            c = b+2
+            op = BIN
+        }
+        if k.callback == 0 && op == BARE_CALL {
+            if k.calls != 0 || k.callee != NIL || x < 3 || x >= 11 || b < scratch || b+3 >= 128 || a < scratch { return false }
+            k.callee = x
+            k.call_op = k.length
+            x = regs[b+2]
+            if x == NIL { return false }
+            regs[b+1] = NIL
+            if c == 2 {
+                k.calls = 1
+                c = b+3
+            } else if c == 1 && x == RAW_ELEMENT && k.field == NIL && !read_element &&
+                !(i+2 < code.len() && code[i+1] & 255 == BARE_CALL) {
+                // A method-free field reader can use the same per-item
+                // guards as a GET in the caller, with the callee's site.
+                k.projection = true
+                k.calls = 1
+                k.field = 0 // resolved at entry
+                regs[a] = 2
+                continue
+            } else if c == 1 && !(i+2 < code.len() && code[i+1] & 255 == BARE_CALL) {
+                // Invariant unary call. At entry prove the *entire*
+                // function is an affine reduction. Keep both parameters
+                // live in lanes 9 and 10; never retain a captured value.
+                if x == RAW_ELEMENT || k.length > 18 { return false }
+                k.calls = 1
+                k.factor = true
+                k.ops[k.length] = 3 | (x << 8) | (9 << 16)
+                k.length += 1
+                k.ops[k.length] = ((10+k.length) << 8) | (10 << 16)
+                regs[a] = 11 + k.length
+                k.length += 1
+                continue
+            } else if c == 1 && i+2 < code.len() {
+                let arg = code[i]
+                let call = code[i+1]
+                if a+2 >= 128 || (arg & 65535) != (MOV | ((a+2)<<8)) || (call & 0xFFFF_00FF) != (BARE_CALL | (a<<16) | (1<<24)) { return false }
+                c = arg >> 16
+                if c < 5 || c >= scratch { return false }
+                regs[a] = NIL
+                regs[a+1] = NIL
+                regs[a+2] = NIL
+                a = (call >> 8) & 255
+                if a < scratch || a >= 128 { return false }
+                i += 2
+                k.calls = 2
+            } else { return false }
+            op = BIN // guarded additive leaf, checked on every entry
+        }
+        if k.callback == 1 && i == code.len() && op >= BIN+12 && op < BIN+20 { k.filter = true }
+        if !k.filter && !(op is BIN || op == BIN+1 || op == BIN+2 || op == BIN+6 || op == BIN+7 || (op >= BIN+9 && op <= BIN+11)) { return false }
+        if c >= CAPTURE || k.length >= 20 { return false }
+        if c >= RHS_CONST {
+            k.constant = true
+        }
+        let y = if c >= 256 { input_lane(mut k, c) } else if c >= 128 { c } else {
+            if regs[c] == NIL && c >= 5 && c < scratch { regs[c] = input_lane(mut k, c) }
+            regs[c]
+        }
+        if y == NIL { return false }
+        if x == RAW_ELEMENT || y == RAW_ELEMENT {
+            if k.field != NIL { return false }
+            read_element = true
+            if x == RAW_ELEMENT { x = 2 }
+            if y == RAW_ELEMENT { y = 2 }
+        }
+        if x == k.array || y == k.array { return false }
+        if (op == BIN+6 || op == BIN+7) && y < 128 { return false }
+        k.ops[k.length] = (op - BIN) | (x << 8) | (y << 16)
+        regs[a] = 11 + k.length
+        k.length += 1
+    }
+    if k.method != NIL && (k.calls != 1 || k.closure || k.projection) { return false }
+    if k.factor && (k.count > 6 || k.array != NIL) { return false }
+    if k.array != NIL || k.callee != NIL {
+        if k.array == k.callee { return false }
+        for j in 0u32..k.length {
+            let x = (k.ops[j] >> 8) & 255
+            let y = k.ops[j] >> 16
+            if x == k.array || y == k.array || x == k.callee || y == k.callee || x == k.dynamic || y == k.dynamic { return false }
+        }
+    }
+    if k.callback != 0 && !read_element { return false }
+    // A discarded load mustn't hide a hole, prototype lookup or TDZ.
+    k.length != 0 && (k.array == NIL || read_element || k.field != NIL)
+}
+
+/// A short straight-line initializer may already rule out numeric
+/// speculation. Only a profitability filter; an unknown stays eligible.
+priv fn nonnumeric_initial(b: Builder, stop: u32, acc: u32) -> bool {
+    if stop > 32 { return false }
+    let reject = false
+    for pc in 0u32..stop {
+        let w = b.code[pc]
+        let op = w & 255
+        if !(op is ARG | LOAD | MOV | SCOPED) { return false }
+        if (w >> 8) & 255 != acc { continue }
+        reject = false
+        if op == LOAD {
+            let at = w >> 16
+            if at >= b.const_base && at-b.const_base < b.values.len() {
+                let v = b.values[at-b.const_base]
+                reject = !v.is_number()
+            }
+        }
+    }
+    reject
+}
+
+priv fn plan_loop(mut b: Builder, u: Unit, step: u32, start: u32, end: u32, scratch: u32) {
+    if b.kernel_base + b.kernels.len().to_u32() > 1024 || scratch >= 128 { return }
+    let i = start - b.origin
+    if end == NIL || end < i+2 || end > i+5 || end+2 >= b.code.len() || b.code.len() - (end+2).to_u64() > 160 { return }
+    let n = u.tree.nodes[step]
+    if !(n.op is .Update) { return }
+    let r = mutable_local(b, u, u.tree.nodes[n.a])
+    let compare = b.code[end-2]
+    let rel = compare >> 24
+    let dec = n.flags & js.ast.F_DEC != 0
+    if (compare & 0xFF_FFFF) != (JFCMP | 128) || (if dec { rel != 18 && rel != 19 } else { rel != 16 && rel != 17 }) { return }
+    if r < 5 || r >= scratch { return }
+    let limit = b.code[end+1]
+    let length_site = NIL
+    if end == i+4 || end == i+5 {
+        // MOV tmp, i; GET len, local, site; JFCMP tmp, exit, len.
+        // The property read is pure only for the genuine array length.
+        let copy = b.code[i]
+        let get = b.code[end-3]
+        let lhs = b.code[end-1]
+        if lhs < scratch || lhs >= 128 || limit < scratch || limit >= 128 || lhs == limit ||
+            copy != (MOV | (lhs << 8) | (r << 16)) || get & 65535 != (GET | (limit << 8)) { return }
+        limit = (get >> 16) & 255
+        if end == i+5 {
+            let w = b.code[i+1]
+            if limit < scratch || limit == lhs || limit >= 128 || w&65535 != (SCOPED | (limit<<8)) { return }
+            limit = CAPTURE | (((w>>16)&255)<<16) | (w>>24)
+        } else if limit < 5 || limit >= scratch { return }
+        length_site = b.site_base + (get >> 24)
+    } else if r != b.code[end-1] { return }
+    else if end == i+3 {
+        let w = b.code[i]
+        if w & 255 != SCOPED || limit < scratch || limit >= 128 || ((w >> 8) & 255) != limit { return }
+        limit = CAPTURE | (((w >> 16) & 255) << 16) | (w >> 24)
+    } else if limit < 5 || limit >= RHS_CONST || (limit < 128 && limit >= scratch) { return }
+    let last = b.code[b.code.len()-1]
+    if !dec && rel == 16 && length_site == NIL && limit != r && (last&255 is SETINDEX | PUT) {
+        let transfer = Kernel { counter:r, limit }
+        if lower_transfer(b.code[(end+2).to_u64()..], mut transfer, scratch, b.site_base) {
+            enter_body(mut b, end+2, transfer)
+        }
+        return
+    }
+    let acc = (last >> 8) & 255
+    if acc < 5 || acc >= scratch || acc == r || acc == limit || r == limit { return }
+    let k = Kernel { counter:r, acc, limit, length_site, descending:dec, inclusive:rel == 17 || rel == 19 }
+    if b.code.len()-(end+2).to_u64() > 48 || !lower_loop(b.code[(end+2).to_u64()..], mut k, scratch, b.site_base) {
+        if rel == 16 {
+            let scan = Kernel { heat:1, counter:r, acc, limit, length_site, test_pc:start, exit_slot:b.origin+end, sum:true }
+            if plan_mask(b, end+2, mut scan, scratch) {
+                b.emit(NATIVE_MASK, r, b.kernel_base-1+b.kernels.len().to_u32(), 0)
+                b.kernels.push(scan)
+            } else if !dec && length_site != NIL {
+                plan_flow(mut b,end+2,Kernel { counter:r, acc, limit, length_site, test_pc:start, exit_slot:b.origin+end },scratch)
+            }
+        }
+        return
+    }
+    if nonnumeric_initial(b, i, acc) {
+        if plan_append(mut k) {
+            k.append = true
+            enter_body(mut b,end+2,k)
+        }
+        return
+    }
+    k.test_pc = start
+    k.exit_slot = b.origin+end
+    k.sum = additive(k)
+    if k.constant && !k.sum { return }
+    // A bitwise transform of one input is independent of the total.
+    if k.length == 2 && k.array != NIL && k.field == NIL && k.calls == 0 &&
+        (k.ops[0] & 65535) == (11 | (2 << 8)) && k.ops[0] >> 16 >= 3 &&
+        k.ops[1] == (11 << 16) {
+        k.xor_input = k.ops[0] >> 16
+        k.sum = true
+    }
+    enter_body(mut b, end+2, k)
+}
+
+priv fn enter_body(mut b: Builder, at: u32, k: Kernel) {
+    // No internal branches, handlers, labels or suspension points in
+    // this straight-line region. All jumps target the condition or
+    // body entry. Keep the original calls' source positions on exits.
+    let body = b.code[at.to_u64()..].to_vec()
+    b.code.truncate(at.to_u64())
+    let j = b.call_positions.len()
+    while j > 0 {
+        j -= 1
+        let p = b.call_positions[j]
+        if p.0 <= b.origin+at { break }
+        b.call_positions[j] = (p.0+4, p.1)
+    }
+    b.emit(NATIVE_LOOP, k.counter, b.kernel_base - 1 + b.kernels.len().to_u32(), body.len().to_u32())
+    b.code.append_move(move body)
+    let kk = k
+    if kk.factor { kk.heat = 1 }
+    b.kernels.push(kk)
+}
+
+@inline
+priv fn kernel_input(rt: Runtime, frame: Frame, source: u32) -> Value {
+    if source < 128 { return rt.stack[frame.base + source] }
+    if source < RHS_CONST { return Value.int((source - 128).to_i32()) }
+    if source < CAPTURE { return rt.consts[source & ~RHS_CONST] }
+    let env = scope_out(rt, rt.stack[frame.base + 1], (source >> 16) & 255)
+    rt.val(env_slot(rt, env, source & 65535))
+}
+
+/// Only shape-checked own data slots. Never use a cached prototype
+/// address: it may require a new epoch or an accessor call.
+priv fn element_slot(rt: Runtime, x: Value, site: u32) -> u32 {
+    let found = field_slot(rt, x, site)
+    if found != 0 { return found }
+    if !x.is_object() { return 0 }
+    let shape = rt.shape_of(x.ix())
+    for i in 1u32..4 {
+        if rt.sites[site].shapes[i] == shape && rt.sites[site].watched & (1u8 << i.to_u8()) == 0 {
+            return own_address(rt, x.ix(), rt.sites[site].slots[i])
+        }
+    }
+    data_address(rt, x, rt.sites[site].key)
+}
+
+priv fn data_address(rt: Runtime, x: Value, key: Key) -> u32 {
+    if rt.class_of(x) != CLASS_OBJECT || rt.heap[x.ix()] & HF_LAZY != 0 || key.is_index() { return 0 }
+    let shape = rt.shape_of(x.ix())
+    if rt.shapes[shape].flags & SF_DICT != 0 { return 0 }
+    let pos = rt.find_prop(shape, key)
+    if pos == NIL { return 0 }
+    let p = rt.prop_at(shape, pos)
+    if p.flags & ACCESSOR != 0 { return 0 }
+    rt.slot_at(x.ix(), shape, p.slot)
+}
+
+/// This copy of k is private to the guarded request. Never publish
+/// the live atom in rt.kernels or send it to the worker.
+priv fn resolve_key(rt: Runtime, frame: Frame, mut k: Kernel) -> bool {
+    let v = kernel_input(rt, frame, k.inputs[k.dynamic-3])
+    if !v.is_string() || rt.heap[v.ix()] & HF_ATOM == 0 { return false }
+    k.key_bits = v.bits
+    true
+}
+
+priv fn projected_slot(rt: Runtime, x: Value, k: Kernel) -> u32 {
+    if k.dynamic != NIL { return data_address(rt, x, Key { bits:k.key_bits }) }
+    if k.closure {
+        if rt.class_of(x) != CLASS_FUNCTION || rt.host.tools.recording_coverage ||
+            rt.frames.len() >= 15997 || rt.recursion_guard && rt.depth >= rt.native_limit { return 0 }
+        let info = rt.funcs[rt.hidden(x,0).ix()]
+        if !(info.kind is .Arrow) || info.prefix != 1 || rt.units[info.unit].realm != rt.realm ||
+            info.expression.op != BIN || info.expression.left != (FROM_NAME | FROM_SCOPE) ||
+            info.expression.right != 0 || rt.top.to_u64()+info.regs.to_u64() > rt.max_stack { return 0 }
+        return env_slot(rt, rt.hidden(x,1).ix(), 0)
+    }
+    if k.projection && k.callee == NIL { return method_field_slot(rt, x, k.field) }
+    if k.require_object && rt.class_of(x) != CLASS_OBJECT { return 0 }
+    let slot = element_slot(rt, x, k.field)
+    if slot == 0 && k.child == NIL && !k.projection { return accessor_field_slot(rt, x, k.field) }
+    if slot == 0 || k.child == NIL { return slot }
+    element_slot(rt, rt.val(slot), k.child)
+}
+
+priv fn projection(rt: Runtime, getter: Func, mut k: Kernel) -> bool {
+    if getter.prefix != 1 || rt.top.to_u64()+getter.regs.to_u64() > rt.max_stack ||
+        rt.units[getter.unit].realm != rt.realm { return false }
+    if getter.expression.op == GET && getter.expression.left == 0 {
+        k.field = getter.expression.right
+        return true
+    }
+    // A guarded early return can be bypassed only for an ordinary
+    // object and a true branch that goes directly to GET then RET.
+    let pc = getter.start+1
+    if pc+4 >= getter.end || rt.code[pc] != (JT | 128) || rt.code[pc+1] != 5 { return false }
+    let at = rt.code[pc+2]
+    if at < pc+4 || at >= getter.end-1 { return false }
+    let get = rt.code[at]
+    if get & 0xFF00FF != (GET | (5<<16)) || rt.code[at+1] != (RET | (get & 0xFF00)) { return false }
+    k.require_object = true
+    k.field = getter.first_site+(get >> 24)
+    true
+}
+
+/// No borrows into the heap cross the channel. Both the array and the
+/// monomorphic field cache are rechecked every time, including after GC.
+priv fn snapshot(mut rt: Runtime, array: Value, first: u32, n: u32, k: Kernel) -> bool {
+    if rt.class_of(array) == CLASS_TYPED_ARRAY {
+        if first > 0x7FFF_FFFF || k.field != NIL || !fixed_integer_view(rt, array) { return false }
+        if k.descending && first < n-1 { return false }
+        for i in 0u32..n {
+            let at = if k.descending { first-i } else { first+i }
+            let v = typed_get_quick(rt, array.ix(), at)
+            if !v.is_int() { return false }
+            rt.packet[jsjit.LANES+i] = v.bits
+        }
+        return true
+    }
+    if rt.class_of(array) != CLASS_ARRAY { return false }
+    let list = rt.elems(array.ix())
+    if first >= rt.list_cap(list) { return false }
+    if k.descending {
+        if n > first+1 { return false }
+    } else if n > rt.list_cap(list)-first { return false }
+    let at = list + 1 + first
+    if k.field == NIL && !k.descending {
+        std.buf.copy_from_slice<u64>(mut rt.packet.items, jsjit.LANES.to_u64(), rt.heap, at.to_u64(), n.to_u64())
+        return true
+    }
+    for i in 0u32..n {
+        let x = rt.val(if k.descending { at-i } else { at+i })
+        if k.field != NIL {
+            let slot = projected_slot(rt, x, k)
+            if slot == 0 { return false }
+            x = rt.val(slot)
+        }
+        rt.packet[jsjit.LANES+i] = x.bits
+    }
+    true
+}
+
+@inline(never)
+priv fn run_loop(mut rt: Runtime, frame: Frame, id: u32) -> bool fails { Throw } {
+    if rt.fuel <= 0 || rt.terminated || rt.full_due || rt.gc_due || rt.gc_stress || rt.out_of_memory || rt.host.jit.is_none() { return false }
+    let k = kernel(rt, id)
+    if k.append { return append_chunk(mut rt,frame,k) }
+    if k.stream { return fold_flow(mut rt,frame,id,k)? }
+    if k.destination != NIL { return transfer_chunk(mut rt, frame, k) }
+    if k.dynamic != NIL && !resolve_key(rt, frame, mut k) { set_kernel_heat(mut rt, id, 128); return false }
+    if k.calls != 0 && !k.factor && !k.closure && k.callee != NIL {
+        let f = kernel_input(rt, frame, k.inputs[k.callee-3])
+        if k.forwarded != NIL && !forwarded_leaf(rt,f,k.forwarded) { set_kernel_heat(mut rt, id, 128); return false }
+        if k.projection {
+            if rt.class_of(f) != CLASS_FUNCTION || rt.host.tools.recording_coverage ||
+                rt.frames.len() >= 15999 || rt.recursion_guard && rt.depth >= rt.native_limit { return false }
+            let getter = rt.funcs[rt.hidden(f, 0).ix()]
+            if !projection(rt, getter, mut k) { set_kernel_heat(mut rt, id, 128); return false }
+        } else if !inline_add(rt, f, k.calls) && !(k.sum && guarded_leaf(rt, f, mut k)) {
+            // A stable subtraction leaf can also be folded locally, never
+            // under the native ticket for addition.
+            if k.calls != 1 || !k.sum || !inline_add(rt, f, k.calls, true) {
+                set_kernel_heat(mut rt, id, 128)
+                return false
+            }
+            k.ops[k.call_op] |= 1
+            if !additive(k) { set_kernel_heat(mut rt, id, 128); return false }
+            k.constant = true
+        }
+    }
+    let index = rt.stack[frame.base+k.counter]
+    let bound = kernel_input(rt, frame, k.limit)
+    if k.length_site != NIL {
+        if rt.sites[k.length_site].key != js.sym.LENGTH || rt.class_of(bound) != CLASS_ARRAY {
+            set_kernel_heat(mut rt, id, 128)
+            return false
+        }
+        bound = Value.uint(rt.array_len(bound.ix()).to_u64())
+    }
+    let acc = rt.stack[frame.base+k.acc]
+    if !index.is_int() || !bound.is_int() || (!k.sum && !acc.is_int()) { set_kernel_heat(mut rt, id, 128); return false }
+    let left = index.as_int().to_i64()
+    let right = bound.as_int().to_i64()
+    let distance = (if k.descending { left-right } else { right-left }) + (if k.inclusive { 1 } else { 0 })
+    if distance < (if k.sum || k.factor { 2 } else { 96 }) { set_kernel_heat(mut rt, id, if k.factor { 1 } else { 32 }); return false }
+    let n = std.num.min(distance, jsjit.BATCH.to_i64()).to_u32()
+    let step: i32 = if k.descending { -1 } else { 1 }
+    if rt.live_bytes + rt.debt + jsjit.WORDS.to_u64()*8 + 4096 > rt.heap_limit { return false }
+    let .Some(port) = rt.host.jit else { return false }
+    // Below the handoff threshold or after publication, exact
+    // reductions can run locally even when totals cross int32.
+    if k.sum && (k.constant || jsjit.slot_ready(port, k.owner_id, k.slot) || !acc.is_int() || n < 2048) {
+        let v = fold_add(rt, frame, k, index.as_int(), step, n, acc)
+        if v.is_empty() { set_kernel_heat(mut rt, id, 128); return false }
+        pay_backedges(mut rt, n*(k.calls+1)-1)?
+        jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, n.to_u64())
+        rt.stack[frame.base+k.acc] = v
+        rt.stack[frame.base+k.counter] = Value.int(index.as_int() + step*(n.to_i32()-1))
+        return true
+    }
+    if rt.packet.is_empty() {
+        rt.packet = Vec.filled(jsjit.WORDS.to_u64(), 0)
+        charge_metadata(mut rt, jsjit.WORDS.to_u64()*8)
+    }
+    let turns = 0u32
+    let charges = k.calls+1
+    if k.factor {
+        let f = kernel_input(rt, frame, k.inputs[k.callee-3])
+        let nonneg = false
+        for oi in 0u32..k.length {
+            let ow = k.ops[oi]
+            if (ow & 255) == 3 && (ow >> 16) == 9 {
+                let asrc = (ow >> 8) & 255
+                if asrc == 1 && !k.descending && index.as_int() >= 0 { nonneg = true }
+                else if asrc >= 11 && asrc < 11 + oi && (k.ops[asrc - 11] & 255) == 9 && (k.ops[asrc - 11] >> 16) >= 128 { nonneg = true }
+                break
+            }
+        }
+        let shape = factor_reduction(mut rt, frame, f, EMPTY, nonneg)
+        if shape.turns == 0 {
+            let nest_n = std.num.min(distance, 32768i64).to_u32()
+            if nested_flow(mut rt, frame, id, k, f, index.as_int(), nest_n, acc)? { return true }
+            let dse_n = std.num.min(distance, 65536i64).to_u32()
+            if execute_dse_outer(mut rt, frame, k, f, index.as_int(), dse_n, acc)? { return true }
+            set_kernel_heat(mut rt, id, 256)
+            return false
+        }
+        turns = shape.turns
+        charges += shape.cost
+        rt.packet[9] = shape.slope.to_u32().to_u64()
+        rt.packet[10] = shape.base.to_u32().to_u64()
+    }
+    rt.packet[0] = acc.ix().to_u64()
+    rt.packet[1] = index.as_int().to_u32().to_u64()
+    for i in 0u32..k.count {
+        let v = kernel_input(rt, frame, k.inputs[i])
+        if i+3 == k.callee || i+3 == k.dynamic { continue }
+        if i+3 == k.array {
+            if !snapshot(mut rt, v, rt.packet[1].to_u32(), n, k) { set_kernel_heat(mut rt, id, 128); return false }
+        } else {
+            if !v.is_int() { set_kernel_heat(mut rt, id, 128); return false }
+            rt.packet[3+i] = v.ix().to_u64()
+        }
+    }
+    if !execute_kernel(mut rt, id, n, if k.descending { 1 } else { 0 })? { return false }
+    pay_backedges(mut rt, n*charges-1)?
+    jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, n.to_u64()*turns.to_u64())
+    rt.stack[frame.base+k.acc] = Value.int(rt.packet[0].to_i32())
+    rt.stack[frame.base+k.counter] = Value.int(index.as_int() + step*(n.to_i32()-1))
+    true
+}
+
+priv fn execute_kernel(mut rt: Runtime, id: u32, n: u32, mode: u32) -> bool fails { Throw } {
+    let .Some(port) = rt.host.jit else { return false }
+    let k = kernel(rt, id)
+    // Only immutable instructions, never values, survive this lookup.
+    // In one live realm the same SSA and direction can share a page
+    // even when different captures and field offsets supplied the inputs.
+    if !jsjit.slot_ready(port, k.owner_id, k.slot) && jsjit.stat_pages(rt.host.jit_stats) != 0 {
+        let limit = std.num.min(kernel_count(rt), 256)
+        let klen = k.length.to_u64()
+        for j in 0u64..limit {
+            let jb = j * KERNEL_WORDS
+            let jo = rt.kernels[jb + 103].to_u64() | (rt.kernels[jb + 104].to_u64() << 32)
+            let js_slot = rt.kernels[jb + 105]
+            if rt.kernels[jb + 2] == rt.realm && rt.kernels[jb + 3] == mode &&
+                rt.kernels[jb + 4] == k.length && jsjit.slot_ready(port, jo, js_slot) &&
+                rt.kernels[jb + 47..jb + 47 + klen].eq(k.ops[..klen]) {
+                k.owner_id = jo
+                k.slot = js_slot
+                break
+            }
+        }
+    }
+    let fresh = !jsjit.slot_ready(port, k.owner_id, k.slot)
+    if !fresh && (mode == 4 && k.feedback.end != 0 && n <= 512 || mode == 5 && n <= SHORT_OUTPUT) {
+        let until = rt.deadline_ns
+        if fold_columns(mut rt.packet,k,n,until,mode == 5) {
+            jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, n.to_u64())
+            return true
+        }
+    }
+    let started = if fresh { std.perf.now_ns() } else { 0 }
+    let ok = jsjit.execute_slot(port, mut k.owner_id, mut k.slot, k.ops[..k.length.to_u64()], mode, mut rt.packet, n, rt.deadline_ns)
+    set_kernel_slot(mut rt, id, k.owner_id, k.slot)
+    if fresh {
+        if !jsjit.slot_ready(port, k.owner_id, k.slot) {
+            jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_REFUSED, 1)
+            set_kernel_heat(mut rt, id, NIL)
+            // A late allocation/policy failure before first publication:
+            // release the last sender so the worker can retire immediately.
+            if jsjit.stat_pages(rt.host.jit_stats) == 0 { rt.host.attach_jit(.None) }
+            return false
+        }
+        set_kernel_mode_realm(mut rt, id, mode, rt.realm)
+        jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_PAGES, 1u64)
+        jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_PUBLISHED, 1)
+        jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_BUILD_NS, std.perf.now_ns() - started)
+        // The metadata charge survives checkpointing or parking. Do
+        // not accrue another 4 KiB for replaying the very same program.
+        if !kernel_charged(rt, id) {
+            set_kernel_charged(mut rt, id)
+            charge_metadata(mut rt, 4096)
+        }
+        rt.poll(true)?
+        if rt.fuel <= 0 { return false }
+    }
+    jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_BATCHES, 1)
+    if !ok {
+        jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_EXITS, 1)
+        set_kernel_heat(mut rt, id, 128)
+        rt.poll(true)?
+        return false
+    }
+    jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_ITERATIONS, n.to_u64())
+    true
+}
+
+priv fn pay_backedges(mut rt: Runtime, n: u32) fails { Throw } {
+    pay_backedges_u64(mut rt, n.to_u64())?
+}
+
+priv fn pay_backedges_u64(mut rt: Runtime, n: u64) fails { Throw } {
+    // Commit barrier. Charge skipped backedges with an immediate safepoint + clock/heap poll
+    // without looping thousands of redundant clock_gettime syscalls on large folded batches.
+    let fuel = std.num.max(0i64, rt.fuel.to_i64()).to_u64()
+    if n >= fuel {
+        let over = n - fuel
+        rt.fuel = 0
+        rt.safepoint()
+        rt.poll(true)?
+        rt.refuel()
+        if rt.fuel > 0 {
+            rt.fuel -= (over % rt.fuel.to_u64()).to_i32()
+        }
+        return
+    }
+    rt.fuel -= n.to_i32()
+}
+
+/// Match every instruction up through return. The captured cell has
+/// exactly the initialized parameter in slot zero, and the returned
+/// arrow reads only that parameter plus its own argument. Requiring
+/// numbers in the kernel excludes any observable conversion.
+priv fn inline_add(rt: Runtime, f: Value, calls: u32, subtract: bool = false) -> bool {
+    if rt.class_of(f) != CLASS_FUNCTION || rt.host.tools.recording_coverage ||
+        rt.frames.len() >= 15999 || rt.recursion_guard && rt.depth >= rt.native_limit { return false }
+    let n = rt.hidden(f, 0).ix()
+    let outer = rt.funcs[n]
+    if rt.units[outer.unit].realm != rt.realm || rt.top.to_u64()+outer.regs.to_u64() > rt.max_stack { return false }
+    if calls == 1 { return outer.leaf == ((if subtract { BIN+1 } else { BIN }) | (1 << 16)) }
+    if outer.start == NIL || outer.async_fn || outer.generator || !(outer.kind is .Normal | .Arrow) { return false }
+    let i = outer.start
+    if outer.end-i < 8 || rt.code[i] != (ENV | 128) || rt.code[i+1] != 1 || rt.code[i+3] != 1 ||
+        rt.shapes[rt.code[i+2]].count != 1 || rt.code[i+4] != (ARG | (5<<8)) ||
+        rt.code[i+5] != (SET_SCOPED | (5<<8) | (1<<16)) { return false }
+    let make = rt.code[i+6]
+    if (make & 65535) != (CLOSURE | (5<<8)) || rt.code[i+7] != (RET | (5<<8)) { return false }
+    let inner = rt.funcs[make >> 16]
+    inner.kind is .Arrow && inner.unit == outer.unit && inner.prefix == 1 &&
+        inner.expression.op == BIN && inner.expression.left == (FROM_NAME | FROM_SCOPE) &&
+        inner.expression.right == 0 && rt.top.to_u64()+inner.regs.to_u64() <= rt.max_stack
+}
+
+/// Recheck the live inherited data method, not just its name.
+priv fn forwarded_leaf(rt: Runtime, f: Value, site: u32) -> bool {
+    if rt.class_of(f) != CLASS_FUNCTION || !rt.funcs[rt.hidden(f,0).ix()].strict { return false }
+    let entry = rt.sites[site]
+    entry.inherited == rt.shape_of(f.ix()) && entry.epoch == rt.epoch &&
+        entry.slot == DATA_SLOT && entry.holder != 0 && rt.val(entry.holder) == rt.proto(F_FUNCTION_CALL)
+}
+
+/// An early-return guard on the element can be speculated only when
+/// every read is a tagged integer taking the direct addition branch.
+/// The alternative body may have effects and is never executed here.
+priv fn guarded_leaf(rt: Runtime, f: Value, mut k: Kernel) -> bool {
+    if k.calls != 1 || k.array == NIL || k.field != NIL || k.ops[k.call_op]&65535 != (2<<8) ||
+        rt.class_of(f) != CLASS_FUNCTION || rt.host.tools.recording_coverage ||
+        rt.frames.len() >= 15997 || rt.recursion_guard && rt.depth >= rt.native_limit { return false }
+    let callee = rt.funcs[rt.hidden(f,0).ix()]
+    if callee.prefix != 2 || rt.units[callee.unit].realm != rt.realm ||
+        rt.top.to_u64()+callee.regs.to_u64() > rt.max_stack || callee.end-callee.start < 8 { return false }
+    let pc = callee.start+2
+    let cmp = rt.code[pc]
+    let rel = cmp>>24
+    let target = rt.code[pc+2]
+    let limit = rt.code[pc+3]
+    if cmp&0xFFFFFF != (JFCMP | 128) || rel < 12 || rel >= 20 || rt.code[pc+1] != 5 ||
+        limit < 128 || limit >= 256 || target < pc+4 || target >= callee.end-1 { return false }
+    let plus = rt.code[target]
+    if plus & 0xFFFF00FF != (BIN | (5<<16) | (6<<24)) ||
+        rt.code[target+1] != (RET | (plus&0xFF00)) { return false }
+    k.guard = rel | ((limit-128)<<8)
+    k.constant = true
+    true
+}

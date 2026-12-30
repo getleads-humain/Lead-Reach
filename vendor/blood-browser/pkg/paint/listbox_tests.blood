@@ -1,0 +1,29 @@
+namespace paint
+
+test "multiple select paints visible rows, selection and no menu arrow" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let n = d.create_element("select")
+    d.append(root,n)
+    d.set_attr(n,base.atom.MULTIPLE,"")
+    d.set_attr(n,base.atom.SIZE,"2")
+    d.set_attr(n,base.atom.STYLE,"width:100px;display:block")
+    for i in 0..3 {
+        let o = d.create_element("option")
+        d.append(n,o)
+        if i > 0 { d.set_attr(o,base.atom.SELECTED,"") }
+        let text = d.create_text("item")
+        d.append(o,text)
+    }
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:240.0,h:120.0 } })
+    let bm = render(t,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,240.0,120.0) })
+    let bottom = t.boxes[t.of_node[n.ix]].h.to_u32()
+    assert bottom >= 20 && bottom < 100
+    assert pixel(bm,80,5) == base.WHITE
+    assert pixel(bm,80,bottom-5) == rgb(206,206,206)
+    assert pixel(bm,80,bottom+1) == base.WHITE
+}

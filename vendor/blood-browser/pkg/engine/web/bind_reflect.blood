@@ -1,0 +1,77 @@
+namespace web.bind
+
+pub fn resolve_url(d: dom.Document, s: str) -> str {
+    let url: view str = if d.base_url.is_empty() { d.url } else { d.base_url }
+    match try std.url.resolve(url, s) {
+        .Ok(u) => u.text.clone()
+        .Err(_) => base.own(s)
+    }
+}
+
+/// HTML's integer microsyntax accepts a prefix, unlike WebIDL's JS-to-number conversions.
+pub fn integer(s: str) -> Option<i32> { read_integer(s, false) }
+
+priv fn read_integer(s: str, saturate: bool) -> Option<i32> {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != 32 && c != 9 && c != 10 && c != 12 && c != 13 { break }
+        i += 1
+    }
+    if i == s.len() { return .None }
+    let negative = s.byte(i) == '-'
+    if negative || s.byte(i) == '+' { i += 1 }
+    let start = i
+    let x: i64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { break }
+        x = x * 10 + c.to_i64() - 48
+        if x > 2147483647 && saturate && !negative { return .Some(2147483647) }
+        if x > 2147483648 { return .None }
+        i += 1
+    }
+    if start == i || (!negative && x > 2147483647) { return .None }
+    .Some((if negative { -x } else { x }).to_i32())
+}
+
+pub fn reflected_integer(d: web.Reflected, s: str) -> i32 {
+    let fallback = if d.kind == 13 { (std.num.parse_i64(d.text) ?? 0).to_i32() } else { d.a }
+    let .Some(n) = read_integer(s, d.kind == 13) else { return fallback }
+    if n < 0 && d.kind != 2 { return fallback }
+    if d.kind == 13 { return std.num.clamp(n, d.a, d.b) }
+    if n == 0 && (d.kind == 7 || d.kind == 8) { return fallback }
+    n
+}
+
+priv fn folded_eq(s: str, key: str) -> bool {
+    if s.len() != key.len() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if c != key.byte(i) { return false }
+    }
+    true
+}
+
+/// First two fields are missing and invalid defaults, remaining fields are keywords or
+/// keyword:canonical pairs. The sentinel byte distinguishes null from the empty string.
+pub fn keyword(spec: str, s: str, present: bool) -> view str from { spec } {
+    let split = spec.find("|") ?? spec.len()
+    if !present || split == spec.len() { return spec[..split] }
+    let invalid = split + 1
+    let end = spec.find_from("|", invalid) ?? spec.len()
+    if end == spec.len() { return spec[invalid..end] }
+    let i = end + 1
+    while i <= spec.len() {
+        let j = spec.find_from("|", i) ?? spec.len()
+        let part: view str = spec[i..j]
+        let colon = part.find(":") ?? part.len()
+        if folded_eq(s, part[..colon]) {
+            if colon < part.len() { return part[colon + 1..] }
+            return part
+        }
+        i = j + 1
+    }
+    spec[invalid..end]
+}

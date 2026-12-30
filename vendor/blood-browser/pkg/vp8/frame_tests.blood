@@ -1,0 +1,37 @@
+namespace vp8
+
+test "lossy WebP handles odd sizes, alpha and the full range of quality" {
+    let p: Vec<u8> = Vec.filled(17*19*4,255)
+    for i in 0..323u32 {
+        p[4*i] = ((i*29)&255).to_u8()
+        p[4*i+1] = ((i*47)&255).to_u8()
+    }
+    let small = encode(p,17,19,10)
+    let large = encode(p,17,19,95)
+    assert std.bytes.eq(small[0..4],b"RIFF")
+    assert std.bytes.eq(small[8..16],b"WEBPVP8 ")
+    assert small[26] == 17 && small[28] == 19
+    assert small.len() < large.len()
+    p[3] = 7
+    let a = encode(p,17,19,75)
+    assert std.bytes.eq(a[12..16],b"VP8X")
+    assert std.bytes.eq(a[30..34],b"ALPH")
+    assert a[39] == 7
+    assert std.bytes.eq(a[362..366],b"VP8 ")
+    assert encode(p,0,0,10).is_empty()
+    assert encode(p,1,1,10).is_empty()
+}
+
+test "subsampled chroma weights the visible part of a transparent edge" {
+    let p: Vec<u8> = Vec.filled(16,0)
+    p[0] = 255
+    for plane in [1u32,2] {
+        assert chroma(p,2,2,0,0,plane) == 128
+    }
+    p[3] = 255
+    assert chroma(p,2,2,0,0,1) == u_of(p,2,2,0,0)
+    assert chroma(p,2,2,0,0,2) == v_of(p,2,2,0,0)
+    p[6] = 255
+    p[7] = 85
+    assert chroma(p,2,2,0,0,2) == (3*v_of(p,2,2,0,0)+v_of(p,2,2,1,0)+2)/4
+}

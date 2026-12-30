@@ -1,0 +1,104 @@
+namespace app
+
+priv const HOME: str = """
+blood-browser $VERSION
+GET /health /ready /metrics /openapi.json
+GET /v1/text?url=example.com
+POST /v1/screenshot with Content-Type: application/json
+{"html":"<p>Hello</p>","width":640,"height":480}
+
+Replace screenshot with render, markdown, html, text, links, metadata, tables, extract, evaluate or pdf.
+Send json=true or Accept: application/json for a JSON envelope; binary is base64.
+Use Authorization: Bearer when a token is configured. No file: access.
+"""
+
+priv fn metrics(s: Server) -> str needs { std.sys.Host, Sys } {
+    let bytes: u64 = 0
+    for w in s.pool.workers { bytes += resident(w.pid, s.pool.page_size) }
+    let parent = resident(std.sys.Process.pid().to_i32(), s.pool.page_size)
+    let stats = s.pool.stats
+    let out = """
+    # TYPE blood_browser_requests_total counter
+    blood_browser_requests_total ${s.requests}
+    # TYPE blood_browser_failures_total counter
+    blood_browser_failures_total ${s.failures}
+    # TYPE blood_browser_request_duration_seconds summary
+    blood_browser_request_duration_seconds_count ${s.requests}
+    blood_browser_request_duration_seconds_sum ${s.duration_us.to_f64() / 1000000.0}
+    # TYPE blood_browser_queue gauge
+    blood_browser_queue ${s.queued}
+    # TYPE blood_browser_connections gauge
+    blood_browser_connections ${s.connections}
+    # TYPE blood_browser_workers gauge
+    blood_browser_workers{state="idle"} ${count(s.pool, .Idle)}
+    blood_browser_workers{state="busy"} ${count(s.pool, .Busy)}
+    blood_browser_workers{state="starting"} ${count(s.pool, .Starting)}
+    blood_browser_worker_starts_total ${stats.started}
+    blood_browser_worker_crashes_total ${stats.crashed}
+    blood_browser_worker_timeouts_total ${stats.timed_out}
+    blood_browser_worker_memory_kills_total ${stats.memory}
+    blood_browser_worker_cancellations_total ${stats.cancelled}
+    blood_browser_worker_recycles_total ${stats.recycled}
+    # TYPE blood_browser_memory_bytes gauge
+    blood_browser_memory_bytes{role="service"} $parent
+    blood_browser_memory_bytes{role="workers"} $bytes
+    """
+    out.push("\n")
+    out
+}
+
+priv fn field_schema(name: str) -> str {
+    match name {
+        "landscape" | "print_background" | "header_footer" | "tagged_pdf" | "javascript" | "dark" | "json" | "reduced_motion" | "print_media" | "full_page" | "transparent" | "main_only" | "links" | "images" | "insecure" | "http2" | "timings" => r#"{"type":"boolean"}"#
+        "width" | "height" | "timeout_ms" | "settle_ms" | "delay_ms" | "advance_ms" | "quality" => r#"{"type":"integer"}"#
+        "clock_ms" => r#"{"type":"number","minimum":0,"maximum":8000000000000000}"#
+        "timezone" => r#"{"type":"string","description":"Time zone for Date and Intl. UTC and numeric offsets always work; named IANA zones need host zoneinfo."}"#
+        "scale" => r#"{"type":"number","minimum":0.1,"maximum":8}"#
+        "block" | "block_hosts" | "no_proxy" => r#"{"type":"array","items":{"type":"string"}}"#
+        "cookies" => r#"{"oneOf":[{"type":"object"},{"type":"array","items":{"type":"object"}}]}"#
+        "prefer_markdown" => r#"{"type":"boolean","default":false,"description":"Markdown only. Prefer text/markdown to HTML on document requests."}"#
+        "session" => r#"{"type":"string","maxLength":128,"description":"Bearer-like name of an in-memory cookie jar and HTTP cache. Compatible jobs can reuse network connections. Submit one request at a time."}"#
+        "spec" => "{}"
+        "outputs" => r#"{"type":"array","minItems":1,"maxItems":5,"uniqueItems":true,"items":{"enum":["screenshot","markdown","html","text","data"]},"description":"For render only. Include script for data."}"#
+        "actions" => r#"{"type":"array","items":{"type":"object"},"description":"Steps done in order after the initial wait. Each object is one of click, type (with text), fill (with value), press, select (with value), check (checked false unchecks), hover, scroll, wait_for, wait_function, delay_ms or evaluate."}"#
+        "viewport" | "clip" | "headers" => r#"{"type":"object"}"#
+        "wait_until" => r#"{"type":"string","default":"settled","enum":["settled","settled-virtual","load","domcontentloaded","networkidle","networkidle0","networkidle2"]}"#
+        "animations" => r#"{"type":"string","enum":["run","finish","freeze"]}"#
+        "format" => r#"{"type":"string","enum":["png","jpeg","jpg","json","csv"],"description":"For tables: json or csv. For pictures: png, jpeg or jpg."}"#
+        "text_aa" => r#"{"type":"string","enum":["grayscale","lcd"],"default":"grayscale"}"#
+        _ => r#"{"type":"string"}"#
+    }
+}
+
+priv fn openapi() -> str {
+    let out = r#"{"openapi":"3.0.3","info":{"title":"blood-browser","version":""#
+    out.push(VERSION)
+    out.push(r#""},"security":[{},{"bearer":[]}],"components":{"securitySchemes":{"bearer":{"type":"http","scheme":"bearer"}},"schemas":{"Page":{"type":"object","description":"Supply url or html. evaluate needs script; extract needs spec. Use json for a result envelope.","properties":{"#)
+    let first = true
+    for f in FIELDS {
+        if f is "cookie" | "header" { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push("\"$f\":${field_schema(f)}")
+    }
+    out.push(r#"}}}},"paths":{"#)
+    for path in ["/","/health","/ready","/metrics","/openapi.json"] {
+        out.push("\"$path\":{\"get\":{\"responses\":{\"200\":{\"description\":\"$path\"}}}},")
+    }
+    let responses = r#""responses":{"200":{"description":"Native page output or JSON envelope (content, data or base64). X-Request-Id identifies this request."},"default":{"description":"JSON error with code, message and request_id"}}}"#
+    first = true
+    for op in ["render","screenshot","markdown","html","text","links","metadata","tables","extract","evaluate","pdf"] {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"/v1/$op\":{\"get\":{\"parameters\":[")
+        for f in ["url","html","json","width","height","scale","timeout_ms","selector","wait_for","script","spec"] {
+            if f != "url" { out.push(",") }
+            out.push("{\"name\":\"$f\",\"in\":\"query\",\"schema\":${field_schema(f)}}")
+        }
+        out.push("],$responses,")
+        out.push(r##""post":{"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Page"}}}},"##)
+        out.push("$responses}")
+    }
+    out.push("}}")
+    out
+}

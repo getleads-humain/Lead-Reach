@@ -1,0 +1,44 @@
+namespace web
+
+test "same-origin borrowed document operations use the receiver heap, not the method's frame" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0], d=w.document, make=w.Document.prototype.createElement;
+        var local=make.call(document,'p');
+        var remote=Reflect.apply(Document.prototype.createElement,d,['b']);
+        local.ownerDocument===document && remote.ownerDocument===d &&
+          w.Node.prototype.appendChild.call(document.body,local)===local &&
+          Node.prototype.appendChild.call(d.body,remote)===remote &&
+          local.parentNode===document.body && remote.parentNode===d.body
+        """)? == "true"
+}
+
+test "borrowing a clean accessor bypasses a local override and keeps wrapper identity" {
+    let p = input_page("<iframe></iframe><b></b>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0], b=document.querySelector('b');
+        var text=Object.getOwnPropertyDescriptor(w.Node.prototype,'textContent');
+        var doc=Object.getOwnPropertyDescriptor(w.Node.prototype,'ownerDocument');
+        Object.defineProperty(b,'textContent',{get(){throw 3}});
+        b.setAttribute=()=>{throw 4};
+        w.Element.prototype.setAttribute.apply(b,['data-a','ok']);
+        text.set.call(b,'hello');
+        b.getAttribute('data-a')==='ok' && text.get.call(b)==='hello' &&
+          doc.get.call(b)===document && b.firstChild.data==='hello'
+        """)? == "true"
+}
+
+test "borrowed members keep brand and origin restrictions, and restore the caller after a throw" {
+    let p = input_page("<iframe></iframe><iframe sandbox=allow-scripts></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0], make=w.Document.prototype.createElement, count=0;
+        try{make.call(new Proxy(document,{}),'a')}catch(e){if(e.name==='TypeError')count++}
+        try{make.call(document.body,'a')}catch(e){if(e.name==='TypeError')count++}
+        try{make.call(document,'1bad')}catch(e){if(e.name==='InvalidCharacterError')count++}
+        try{frames[1].Document.prototype.createElement.call(document,'a')}catch(e){if(e.name==='SecurityError')count++}
+        count===4 && make.call(document,'aside').ownerDocument===document
+        """)? == "true"
+}

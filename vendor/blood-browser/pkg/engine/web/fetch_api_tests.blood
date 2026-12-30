@@ -1,0 +1,823 @@
+namespace web
+
+priv fn check_web(src: str, expected: str) fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://example.test/a/page"
+    rt.set_deadline(std.perf.now_ns() + 2000000000)
+    let actual = try {
+        let v = rt.eval_script(src, "api.js")?
+        let result = rt.root(v)
+        defer rt.unroot(result)
+        rt.run_jobs()?
+        rt.to_text(v)?
+    } catch { js.Throw { v } => rt.format_uncaught(v) }
+    assert actual == expected
+}
+
+test "URL resolves relative names and keeps the query list live" {
+    check_web("""
+        let u = new URL('../r?x=20&z=+&x=3', 'https://EXAMPLE.COM:443/base/a');
+        let p = u.searchParams;
+        p.set('x','~');
+        u.hash = 'ab cd';
+        let first = u.href;
+        u.search = '?k=%ff&k=%2b';
+        p.delete('k', '+');
+        first + ' ' + u.search + ' ' + p.size
+        """, "https://example.com/r?x=%7E&z=+#ab%20cd ?k=%EF%BF%BD 1")?
+}
+
+test "URLSearchParams constructors, ordering, and entries" {
+    check_web("""
+        let p = new URLSearchParams({z:'a', b:3});
+        p.append('b', 1);
+        p.sort();
+        let q = new URLSearchParams(p);
+        q.toString() + ' ' + q.entries().next().value[1]
+        """, "b=3&b=1&z=a 3")?
+}
+
+test "Headers guards against line injection and iterates in lowercase order" {
+    check_web("""
+        let h = new Headers([['Z','1'],['z',' 2 '],['A','ok']]);
+        let s = '';
+        h.forEach((v,k)=>s+=k+':'+v+';');
+        try { h.set('x','a\\nb') } catch(e) { s+='bad' }
+        s
+        """, "a:ok;z:1, 2;bad")?
+}
+
+test "Encoding streams split UTF-8 BOM, byte offsets, and fatal errors" {
+    check_web("""
+        let e = new TextEncoder();
+        let v = new Uint8Array(6);
+        let counts = e.encodeInto('😀é', v.subarray(1));
+        let d = new TextDecoder('utf8',{fatal:true});
+        let s = d.decode(new Uint8Array([239]),{stream:true});
+        s += d.decode(new Uint8Array([187,191]),{stream:true});
+        s += d.decode(v.subarray(1,5));
+        try {d.decode(new Uint8Array([255]))} catch(e) {s+='!'}
+        s + counts.read + ':' + counts.written
+        ""","😀!2:4")?
+}
+
+test "File is a Blob and snapshots views, MIME, name and lastModified" {
+    check_web("""
+        let v = new Uint8Array([0,65,66]);
+        let f = new File([v.subarray(1),'c'], 'a/b', {type:'TEXT/PLAIN', lastModified:1});
+        v[1] = 0;
+        f.name + ':' + f.type + ':' + f.lastModified + ':' + f.slice(-2).size + ':' + (f instanceof Blob)
+        ""","a/b:text/plain:1:2:true")?
+}
+
+test "Object URL holds bytes until revoked" {
+    check_web("""
+        let url = URL.createObjectURL(new Blob(['hello']));
+        let result = new URL(url).origin;
+        URL.revokeObjectURL(url);
+        result
+        ""","https://example.test")?
+}
+
+test "FormData appends named File entries and replaces duplicates in place" {
+    check_web("""
+        let f = new FormData();
+        f.append('a',1);
+        f.append('b',new Blob(['AB']),'abc');
+        f.append('a',3);
+        f.set('a',2);
+        f.getAll('a').length + ':' + f.get('b').name + ':' + f.entries().next().value[1]
+        ""","1:abc:2")?
+}
+
+priv fn check_jobs(src: str, expected: str) fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://example.test/a/page"
+    rt.set_deadline(std.perf.now_ns()+3000000000)
+    let actual = try {
+        let _ = rt.eval_script("var result=''; $src","jobs.js")?
+        rt.run_jobs()?
+        rt.collect()
+        rt.to_text(rt.eval_script("result","result.js")?)?
+    } catch { js.Throw { v } => rt.format_uncaught(v) }
+    assert actual == expected
+}
+
+test "reader pulls after start, locks and closes" {
+    check_jobs("""
+        const s = new ReadableStream({pull(c){ c.enqueue('abc'); c.close() }});
+        const r = s.getReader();
+        result += s.locked;
+        r.read().then(x=>result+=x.value);
+        r.read().then(x=>{result+=x.done; r.releaseLock(); result+=s.locked});
+        ""","trueabctruefalse")?
+}
+
+test "BYOB reads preserve remainders and expose a pull-into view" {
+    check_jobs("""
+        const s = new ReadableStream({type:'bytes',pull(c){
+          let b = c.byobRequest; b.view[0]=42; b.respond(1); c.close()
+        }});
+        s.getReader({mode:'byob'}).read(new Uint8Array(8)).then(x=>result+=x.value[0]);
+        let r = new Blob(['abc']).stream().getReader({mode:'byob'});
+        r.read(new Uint8Array(1)).then(x=>result+=x.value[0]);
+        r.read(new Uint8Array(3)).then(x=>result+=x.value.length);
+        ""","97242")?
+}
+
+test "Request and Response constructors validate and filter headers" {
+    check_web("""
+        let req = new Request('/x',{method:'post',body:new URLSearchParams('a=b'),headers:{Host:'no',a:1}});
+        let res = Response.json({a:2},{status:201});
+        req.url+' '+req.method+' '+req.headers.has('host')+' '+res.headers.get('Content-Type')+' '+res.status
+        ""","https://example.test/x POST false application/json 201")?
+}
+
+test "Fetch body MIME extraction honors quoted commas and runs of matching types" {
+    check_jobs("""
+        const r = new Response('body');
+        r.headers.set('Content-Type', 'Text/Plain; charset=GBK, invalid');
+        r.headers.append('Content-Type', 'TEXT/plain; x="a,b"; X=c, */*');
+        const q = new Request('/test', {headers: {'Content-Type': 'text/html;charset=GBK,text/plain'}});
+        Promise.all([r.blob(), q.blob()]).then(([a,b]) => result = a.type + '|' + b.type);
+        ""","text/plain;x=\"a,b\";charset=GBK|text/plain")?
+}
+
+test "XHR reads only an opening XML declaration and stops at the closing encoding quote" {
+    let x = XMLHttpRequest { state:4, mime:"text/xml" }
+    let text = "<r><?example encoding='windows-1252'?>é</r>"
+    x.data = std.bytes.of_str(text)
+    assert xhr_text(x) == text
+    x.data = std.bytes.of_str("<?xml version='1.0' encoding = 'windows-1252' standalone='yes'?><r>")
+    x.data.push(233)
+    x.data.push_bytes("</r>")
+    assert xhr_text(x).ends_with("<r>é</r>")
+    x.kind = .Text
+    assert xhr_text(x).ends_with("<r>�</r>")
+}
+
+test "XHR missing and overridden charsets are distinct from overridden MIME types" {
+    check_web("""
+        const url = URL.createObjectURL(new Blob([new Uint8Array([233])], {type:'text/plain;charset=windows-1252'}));
+        function read(mime) {
+            const x = new XMLHttpRequest();
+            x.open('GET', url, false);
+            x.overrideMimeType(mime);
+            x.send();
+            return x.responseText;
+        }
+        [read('text/xml'),read('invalid;charset=UTF-8'),read('text/plain;charset=bogus')].join(',')
+        ""","é,é,�")?
+}
+
+test "Response clone tees the stream and bodies are single use" {
+    check_jobs("""
+        let r = Response.json({a:42});
+        let s = r.clone();
+        let p = r.json();
+        result += r.bodyUsed;
+        p.then(v=>result+=v.a);
+        s.text().then(x=>result+=x);
+        ""","true42{\"a\":42}")?
+}
+
+test "FormData multipart round trip preserves binary bytes" {
+    check_jobs("""
+        let f = new FormData();
+        f.append('s','text');
+        f.append('f',new Blob([new Uint8Array([0,255,1])]),'a');
+        new Response(f).formData().then(v=>{result+=v.get('s'); return v.get('f').bytes()}).then(b=>result+=b[1]);
+        ""","text255")?
+}
+
+test "fetch consumes an object URL in the requesting runtime, even after revoke" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    let _ = p.evaluate("""
+        var url=URL.createObjectURL(new Blob(['hello'],{type:'text/plain'}));
+        var answer='';
+        fetch(url).then(r=>{answer+=r.status;return r.text()}).then(t=>answer+=t);
+        URL.revokeObjectURL(url);
+        """)?
+    p.wait(.Function("answer === '200hello'"),1000)?
+    assert p.evaluate("answer")? == "\"200hello\""
+}
+
+test "fetch abort and signal propagation preserve reason" {
+    check_jobs("""
+        let a=new AbortController();
+        let req=new Request('/x',{signal:a.signal});
+        let p=fetch(req);
+        a.abort('stop');
+        p.catch(e=>result+=e);
+        result+=req.signal.aborted;
+        ""","truestop")?
+}
+
+test "XHR synchronous reads object URLs" {
+    check_web("""
+        let x=new XMLHttpRequest();
+        x.open('GET',URL.createObjectURL(new Blob(['hello'],{type:'text/plain'})),false);
+        x.send();
+        x.status+':'+x.responseText+':'+x.getResponseHeader('Content-Type')
+        ""","200:hello:text/plain")?
+}
+
+test "XHR synchronous options are restricted on Window but not in workers" {
+    check_web("""
+        let x = new XMLHttpRequest(), errors = [];
+        x.open('GET', '/', false);
+        try { x.timeout = 100 } catch (e) { errors.push(e.name) }
+        try { x.responseType = 'json' } catch (e) { errors.push(e.name) }
+        errors.join(',')
+        ""","InvalidAccessError,InvalidAccessError")?
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    let _ = p.evaluate("""
+        var answer, worker = new Worker(URL.createObjectURL(new Blob([`
+            const x = new XMLHttpRequest();
+            x.responseType = 'text';
+            x.timeout = 1000;
+            x.open('GET', URL.createObjectURL(new Blob(['42'])), false);
+            x.timeout = 2000;
+            x.responseType = 'json';
+            x.send();
+            x.responseType = 'document';
+            postMessage([x.responseType, x.timeout, x.response]);
+        `])));
+        worker.onmessage = e => answer = e.data;
+        """)?
+    p.wait(.Function("answer && answer[0]==='json' && answer[1]===2000 && answer[2]===42"),1000)?
+}
+
+test "Synchronous XHR distinguishes its own deadline from an early transport timeout" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    for expired in [false,true] {
+        let h = XMLHttpRequest_new(mut rt)
+        let id = rt.host.io.fresh_id()
+        rt.host.slots.xml_http_request.at[h.ix].sync = true
+        rt.host.slots.xml_http_request.at[h.ix].sent = true
+        rt.host.slots.xml_http_request.at[h.ix].id = id.raw
+        if expired { rt.host.backlog.push(.Done { id, bytes:[42] }) }
+        else { rt.host.backlog.push(.Failed { id, kind:.Timeout, message:"connection timed out" }) }
+        let deadline = if expired { 0 } else { deadline_in(5000) }
+        let name = try {
+            xhr_sync(mut rt,h,id.raw,deadline)?
+            "no error"
+        } catch { js.Throw { v } => { let prop = rt.get_str(v,"name")?; rt.to_text(prop)? } }
+        assert name == (if expired { "TimeoutError" } else { "NetworkError" })
+        assert XMLHttpRequest_ready_state(rt,h) == 4
+    }
+}
+
+test "XHR asynchronous progress, JSON response and event order" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    let _ = p.evaluate("""
+        var x = new XMLHttpRequest(), log='';
+        x.onreadystatechange=()=>log+=x.readyState;
+        x.open('GET',URL.createObjectURL(new Blob(['{"a":3}'])));
+        x.responseType='json';
+        x.onprogress=e=>log+=':'+e.loaded+':';
+        x.onload=()=>log+=x.response.a;
+        x.send();
+        """)?
+    p.wait(.Function("x.readyState===4"),1000)?
+    assert p.evaluate("log")? == "\"123:7:43\""
+}
+
+test "FileReader is asynchronous and abort invalidates a queued read" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    let _ = p.evaluate("""
+        var r=new FileReader(), log='';
+        r.onabort=()=>log+='A';
+        r.onload=()=>log+=r.result;
+        r.readAsText(new Blob(['bad'])); r.abort();
+        r.readAsText(new Blob(['ok']));
+        """)?
+    p.wait(.Function("r.readyState===2"),1000)?
+    assert p.evaluate("log")? == "\"Aok\""
+}
+
+test "EventSource handles BOM, comments, CRLF and multiline messages" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    let _ = p.evaluate("""
+        var log='', src=new EventSource(URL.createObjectURL(new Blob(['\\uFEFFid: 5\\r\\n:hi\\ndata: x\\rdata:y\\n\\n'],{type:'text/event-stream'})));
+        src.onmessage=e=>{log=e.lastEventId+e.data;src.close()};
+        """)?
+    p.wait(.Function("src.readyState===2"),1000)?
+    assert p.evaluate("log")? == "\"5x\\ny\""
+}
+
+test "WebSocket protocol validation and connecting state" {
+    check_web("""
+        let s='';
+        try { new WebSocket('/echo',['a','a']) } catch(e){ s+=e.name }
+        let w = new WebSocket('/echo');
+        try { w.send('too soon') } catch(e) { s+=' '+e.name }
+        s+' '+w.url
+        ""","SyntaxError InvalidStateError wss://example.test/echo")?
+}
+
+test "URL setters encode trailing controls and USV record keys coalesce" {
+    check_web("""
+        let u=new URL('https://x/');
+        u.search='\\0';
+        let p=new URLSearchParams({'\\ud800':'x','\\ud801':'y'});
+        u.href+':'+p.size+':'+p.get('�')
+        ""","https://x/?%00:1:y")?
+}
+
+test "Blob range requests validate and clamp before slicing" {
+    assert blob_range("bytes= 2 - 100",4) is .Some((2,4))
+    assert blob_range("bytes=-2",9) is .Some((7,9))
+    assert blob_range("bytes=4-",4).is_none()
+    assert blob_range("bytes=0-1,2-",4).is_none()
+}
+
+test "writer serializes an asynchronous sink and resolves ready on drain" {
+    check_jobs("""
+        let w = new WritableStream({
+            write(x) { return Promise.resolve().then(()=>result+=x) },
+            close() { result+='!' }
+        }).getWriter();
+        w.write('a'); w.write('b'); result+=w.desiredSize;
+        w.close().then(()=>result+='.');
+        ""","-1ab!.")?
+}
+
+test "transform honors pull pressure and flushes before close" {
+    check_jobs("""
+        let t = new TransformStream({transform(v,c){ c.enqueue(v+1) },flush(c){c.enqueue(9)}});
+        let w = t.writable.getWriter();
+        w.write(1); w.close();
+        let r = t.readable.getReader();
+        r.read().then(x=>result+=x.value);
+        r.read().then(x=>result+=x.value);
+        r.read().then(x=>result+=x.done);
+        ""","29true")?
+}
+
+test "stream codecs round trip bounded data" {
+    for fmt in ["gzip","deflate","deflate-raw","brotli"] {
+        check_jobs("""
+            let c = new CompressionStream('$fmt'), d = new DecompressionStream('$fmt');
+            let w=c.writable.getWriter();
+            w.write(new TextEncoder().encode('abc')); w.close();
+            c.readable.getReader().read().then(x=>{
+                let t=d.writable.getWriter();
+                t.write(x.value); t.close();
+                return new Response(d.readable).text()
+            }).then(v=>result=v);
+            ""","abc")?
+    }
+}
+
+test "pipeThrough chains transforms and closes the destination" {
+    check_jobs("""
+        let source = ReadableStream.from(['ab','c']);
+        let sink = new WritableStream({write(v){result+=v},close(){result+='!'}});
+        source.pipeThrough(new TextEncoderStream()).pipeThrough(new TextDecoderStream()).pipeTo(sink).then(()=>result+=sink.locked);
+        ""","abc!false")?
+}
+
+test "async iterator consumes chunks then releases the stream" {
+    check_jobs("""
+        let s = new Blob(['x']).textStream();
+        let it = s.values();
+        it.next().then(x=>{result+=x.value;return it.next()}).then(x=>{result+=x.done;result+=s.locked});
+        ""","xtruefalse")?
+}
+
+test "stream pipe rejects on abort and releases its locks" {
+    check_jobs("""
+        let src=new ReadableStream(), dst=new WritableStream();
+        let a=new AbortController();
+        src.pipeTo(dst,{signal:a.signal}).catch(e=>{result+=e;result+=src.locked;result+=dst.locked});
+        a.abort('stop');
+        ""","stopfalsefalse")?
+}
+
+test "FileReader loadstart promise can abort before load" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    let _ = p.evaluate("""
+        var r=new FileReader(), log='';
+        r.onloadstart=()=>Promise.resolve().then(()=>r.abort());
+        r.onabort=()=>log+='A';
+        r.onload=()=>log+='L';
+        r.readAsText(new Blob(['bad']));
+        """)?
+    p.wait(.Function("r.readyState===2"),1000)?
+    assert p.evaluate("log")? == "\"A\""
+    assert blob_range("bytes = 2-",5) is .Some((2,5))
+}
+
+test "WebSocket close while connecting queues an error then close" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    let _ = p.evaluate("""
+        var log='', w=new WebSocket('/echo');
+        w.onerror=()=>log+='E'; w.onclose=e=>log+=e.code; w.close(); log+=w.readyState;
+        """)?
+    p.wait(.Function("w.readyState===3"),1000)?
+    assert p.evaluate("log")? == "\"2E1006\""
+}
+
+test "byte streams transfer inputs and keep BYOB alignment across chunks" {
+    check_jobs("""
+        let a=new Uint8Array([1,0,2]),b=new Uint8Array([0]);
+        let s=new ReadableStream({type:'bytes',start(c){c.enqueue(a);c.enqueue(b);c.close()}});
+        let v=new Uint16Array(2);
+        let p=s.getReader({mode:'byob'}).read(v,{min:2});
+        result+=a.byteLength+':'+v.byteLength;
+        p.then(x=>result+=':'+x.value[0]+':'+x.value[1]);
+        ""","0:0:1:2")?
+}
+
+test "integrity gates the response on the strongest digest" {
+    let hash = std.enc.base64_str(std.crypto.sha256("ok"),.Standard)
+    assert integrity_matches("sha256-$hash","ok")
+    assert !integrity_matches("sha256-$hash","bad")
+    assert !integrity_matches("sha512-deadbeef sha256-$hash","ok")
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    let _ = p.evaluate("""
+        var url=URL.createObjectURL(new Blob(['bad'])), result='';
+        fetch(url,{integrity:'sha256-$hash'}).then(()=>result='bad',e=>result=e.name);
+        """)?
+    p.wait(.Function("result"),1000)?
+    assert p.evaluate("result")? == "\"TypeError\""
+}
+
+test "URLPattern groups, escapes and relative base" {
+    check_web("""
+        let p=new URLPattern('https://:sub.example.org/books/:id([0-9]+)');
+        let m=p.exec('/books/123','https://shop.example.org/');
+        let q=new URLPattern({pathname:'/b/:title?'});
+        m.hostname.groups.sub+':'+m.pathname.groups.id+':'+p.hasRegExpGroups+':'+q.test({pathname:'/b'})
+        ""","shop:123:true:true")?
+}
+
+test "fatal decoder resets after a streaming error" {
+    check_web("""
+        let d = new TextDecoder('utf-8',{fatal:true});
+        try {d.decode(new Uint8Array([255,226]),{stream:true})} catch(e){}
+        d.decode(new Uint8Array([239,187,191,65]))
+        ""","A")?
+}
+
+test "abort after headers rejects each body read with the signal reason" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://example.test/a"
+    let _ = rt.eval_script("""
+        let c=new AbortController(), r, log='';
+        fetch('/a',{signal:c.signal}).then(v=>r=v);
+        ""","start")?
+    let id = net.ReqId { raw:rt.host.io.next_id }
+    rt.host.on_event(.Head { id,head:net.Head { status:200,status_text:"OK",url:"https://example.test/a",redirected:false,headers:[],protocol:"h2" } })
+    let head = rt.host.bound.pop()?
+    network_event(mut rt,move head)
+    rt.run_jobs()?
+    let _ = rt.eval_script("c.abort('stop');r.text().catch(e=>log+=e);r.text().catch(e=>log+=e)","abort")?
+    rt.run_jobs()?
+    assert rt.to_text(rt.eval_script("log","result")?)? == "stopstop"
+}
+
+test "WebSocket option dictionaries check subprotocols and address constraints" {
+    check_web("""
+        let log='';
+        try { new WebSocket('/echo',{protocols:['a','A']}) } catch(e) {log+=e.name}
+        try { new WebSocket('/echo',{targetAddressSpace:'unknown'}) } catch(e) {log+=e.name}
+        log
+        ""","SyntaxErrorTypeError")?
+}
+
+test "upload reads one chunk per credit; response stays hidden until upload EOF" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://example.test/"
+    let _ = rt.eval_script("""
+        let reads=0, log='';
+        let body=new ReadableStream({pull(c){reads++; if(reads===2)c.close();else c.enqueue(new Uint8Array([42]))}},{highWaterMark:0});
+        fetch('/echo',{method:'POST',duplex:'half',body}).then(r=>r.text()).then(s=>log=s)
+        ""","upload")?
+    rt.run_jobs()?
+    assert rt.eval_script("reads","check")? == js.Value.int(0)
+    let id = net.ReqId { raw:rt.host.io.next_id }
+    let events: Vec<net.Event> = [
+        .UploadReady(id)
+        .Head { id,head:net.Head { status:200,status_text:"",url:"https://example.test/echo",redirected:false,headers:[],protocol:"h2" } }
+        .Data { id,bytes:[42] }
+        .UploadReady(id)
+        .Done { id,bytes:[] }
+    ]
+    for ev in move events {
+        rt.host.on_event(move ev)
+        let next = rt.host.bound.pop()?
+        network_event(mut rt,move next)
+        rt.run_jobs()?
+    }
+    assert rt.to_text(rt.eval_script("reads+log","check")?)? == "2*"
+}
+
+test "local fetch with streaming body need not wait for transport credits" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://example.test/a"
+    let _ = rt.eval_script("""
+        var log='';
+        fetch('data:,ok',{method:'POST',duplex:'half',body:new ReadableStream()}).then(r=>r.text()).then(s=>log=s)
+        ""","data")?
+    let id = net.ReqId { raw:rt.host.io.next_id }
+    let events: Vec<net.Event> = [
+        .Head { id,head:net.Head { status:200,status_text:"OK",url:"data:,ok",redirected:false,headers:[],protocol:"data" } }
+        .Done { id,bytes:[111,107] }
+    ]
+    for ev in move events {
+        rt.host.on_event(move ev)
+        let next = rt.host.bound.pop()?
+        network_event(mut rt,move next)
+        rt.run_jobs()?
+    }
+    assert rt.to_text(rt.eval_script("log","check")?)? == "ok"
+}
+
+test "Fetch and XHR reject shared BodyInit buffers and views without starting a request" {
+    check_web("""
+        const shared = new WebAssembly.Memory({initial:1,maximum:1,shared:true}).buffer;
+        const x = new XMLHttpRequest();
+        x.open('POST','/test');
+        let count = 0;
+        for (const body of [shared, new Uint8Array(shared), new DataView(shared)]) {
+            for (const use of [b => new Request('/test',{method:'POST',body:b}),
+                               b => new Response(b), b => x.send(b)]) {
+                try { use(body) } catch (e) { if (e instanceof TypeError) ++count; }
+            }
+        }
+        count + ':' + x.readyState
+        ""","9:1")?
+}
+
+test "RequestInit distinguishes omitted signal and explicit null" {
+    check_web("""
+        let c=new AbortController();
+        let original=new Request('/',{signal:c.signal});
+        let a=new Request(original), b=new Request(original,{signal:null});
+        c.abort('gone');
+        a.signal.reason+':'+b.signal.aborted
+        ""","gone:false")?
+}
+
+test "XHR.open and Request snapshot a blob before revoke" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    let _ = p.evaluate("""
+        var url=URL.createObjectURL(new Blob(['ok'])), req=new Request(url),x=new XMLHttpRequest();
+        x.open('GET',url,false);
+        URL.revokeObjectURL(url);
+        x.send();
+        var log=x.responseText;
+        fetch(req.clone()).then(r=>r.text()).then(s=>log+=s);
+        """)?
+    p.wait(.Function("log==='okok'"),1000)?
+    assert p.evaluate("log")? == "\"okok\""
+}
+
+test "URL protocol setter does not strip leading controls" {
+    check_web("let u=new URL('a:b');u.protocol='\\0x:';u.href","a:b")?
+}
+
+test "independent page loads do not repeat request cache busters" {
+    let a = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer a.close()
+    let b = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer b.close()
+    let _ = a.set_content("<p>a","https://example.test/a")
+    let _ = b.set_content("<p>b","https://example.test/b")
+    assert a.evaluate("Math.random()")? != b.evaluate("Math.random()")?
+}
+
+test "XHR keeps overrideMimeType through open and reconciles UTF-8 request headers" {
+    assert xhr_utf8_type("text/plain;charset=latin1") == "text/plain;charset=UTF-8"
+    check_web("""
+        let x = new XMLHttpRequest();
+        x.overrideMimeType('text/plain;charset=windows-1252');
+        x.open('GET',URL.createObjectURL(new Blob([new Uint8Array([233])])),false);
+        x.send();
+        x.responseText
+        ""","é")?
+}
+
+test "XHR upload listeners only force preflight for an actual asynchronous body" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("""
+        function start(method, body) {
+            const x = new XMLHttpRequest();
+            x.open(method, 'https://other.test/upload');
+            x.upload.addEventListener('progress', () => {});
+            x.send(body);
+        }
+        start('POST', null);
+        start('GET', 'ignored');
+        start('POST', '');
+        """)?
+    assert p.host.io.tap.held.len() == 3
+    assert !p.host.io.tap.held[0].1.force_preflight
+    assert !p.host.io.tap.held[1].1.force_preflight
+    assert p.host.io.tap.held[2].1.force_preflight
+}
+
+test "upload events are disabled if listeners were absent at send" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://example.test/a"
+    let x = XMLHttpRequest_new(mut rt)
+    let _ = wrap_xml_http_request(mut rt,x)
+    XMLHttpRequest_open(mut rt,x,"POST","/")?
+    let v = rt.str("body")
+    XMLHttpRequest_send(mut rt,x,v)?
+    assert !rt.host.slots.xml_http_request.at[x.ix].uploading
+    assert forbidden_header("available-dictionary","x")
+}
+
+test "response cloning copies non-byte stream chunks, plain tee does not" {
+    check_jobs("""
+        let a=new Uint16Array([9]);
+        let s=new ReadableStream({start(c){c.enqueue(a);c.close()}});
+        let r=new Response(s);
+        let b=r.clone();
+        b.body.getReader().read().then(x=>result=(x.value.buffer===a.buffer)+':'+x.value[0]);
+        ""","false:9")?
+}
+
+test "pre-aborted fetch cancels upload synchronously" {
+    check_web("""
+        let reason='';
+        let body=new ReadableStream({cancel(e){reason=e}});
+        fetch('/',{method:'POST',duplex:'half',body,signal:AbortSignal.abort('stop')}).catch(()=>{});
+        reason
+        ""","stop")?
+}
+
+test "network body mixins consume packet buffers and remain locked" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://example.test/a"
+    let _ = rt.eval_script("""
+        let log='';
+        fetch('/data').then(r=>{
+            let p=r.json();
+            log+=r.bodyUsed+':'+r.body.locked;
+            return p;
+        }).then(x=>log+=':'+x[0])
+        ""","json")?
+    let id = net.ReqId { raw:rt.host.io.next_id }
+    let events: Vec<net.Event> = [
+        .Head { id,head:net.Head { status:200,status_text:"OK",url:"https://example.test/data",redirected:false,headers:[],protocol:"h2" } }
+        .Data { id,bytes:[239,187] }
+        .Data { id,bytes:[191,91,49] }
+        .Done { id,bytes:[50,93] }
+    ]
+    for ev in move events {
+        rt.host.on_event(move ev)
+        let next = rt.host.bound.pop()?
+        network_event(mut rt,move next)
+        rt.run_jobs()?
+    }
+    assert rt.to_text(rt.eval_script("log","check")?)? == "true:true:12"
+}
+
+test "Headers converts enumerable symbol record keys and WebIDL iterator next is enumerable" {
+    check_web("""
+        let k=Symbol(), o={a:1}, log='';
+        o[k]=2;
+        try { new Headers(o) } catch(e) { log+=e.name }
+        Object.defineProperty(o,k,{enumerable:false});
+        let i=new Headers(o).entries();
+        log+':'+Object.getOwnPropertyDescriptor(Object.getPrototypeOf(i),'next').enumerable
+        ""","TypeError:true")?
+}
+
+test "blob range units are case sensitive and empty unquoted MIME parameters are ignored" {
+    assert blob_range("Bytes=0-1",3).is_none()
+    assert blob_range("bytes=0-1",3) == .Some((0,2))
+    assert mime_param("multipart/form-data; boundary= ;boundary=x","boundary") == .Some("x")
+    assert mime_param("multipart/form-data; boundary=\"\";boundary=x","boundary") == .Some("")
+}
+
+test "a followed 303 stops waiting for upload credits and exposes the new GET" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://example.test/"
+    let _ = rt.eval_script("""
+        let log='', canceled=false;
+        const body=new ReadableStream({cancel(){canceled=true}});
+        fetch('/post',{method:'POST',duplex:'half',body}).then(r=>r.text()).then(s=>log=s)
+        ""","redirect")?
+    rt.run_jobs()?
+    let id = net.ReqId { raw:rt.host.io.next_id }
+    let events:Vec<net.Event> = [
+        .UploadReady(id)
+        .Head {id,head:net.Head {status:200,status_text:"",url:"https://example.test/get",redirected:true,headers:[],protocol:"h2"}}
+        .Done {id,bytes:[111,107]}
+    ]
+    for ev in move events {
+        rt.host.on_event(move ev)
+        let next = rt.host.bound.pop()?
+        network_event(mut rt,move next)
+        rt.run_jobs()?
+    }
+    assert rt.eval_script("canceled && log==='ok'","check")? == js.TRUE
+}
+
+test "XHR request headers retain first spelling and ByteStrings separately from policy names" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://example.test/a"
+    let x = XMLHttpRequest_new(mut rt)
+    XMLHttpRequest_open(mut rt,x,"POST","/")?
+    XMLHttpRequest_set_request_header(mut rt,x,"X-Example","  é ")?
+    XMLHttpRequest_set_request_header(mut rt,x,"x-EXAMPLE","second")?
+    XMLHttpRequest_set_request_header(mut rt,x,"Cookie","ignored")?
+    let fields = rt.host.slots.xml_http_request.at[x.ix].headers.clone()
+    let headers = xhr_request_headers(mut fields,"text/plain;charset=UTF-8",true)
+    assert fields.len() == 1 && fields[0].name == "X-Example" && fields[0].value == "é, second"
+    assert headers.len() == 2 && headers[0].name == "x-example" && headers[0].value == fields[0].value
+    assert headers[1].name == "content-type"
+    XMLHttpRequest_open(mut rt,x,"POST","/")?
+    assert rt.host.slots.xml_http_request.at[x.ix].headers.is_empty()
+}
+
+test "XHR rewrites only an effective non-UTF-8 charset" {
+    let same = "Text/Plain;  CHARSET=\"utf-8\";charset=latin1"
+    assert xhr_utf8_type(same) == same
+    assert xhr_utf8_type("notmime; charset=gbk") == "notmime; charset=gbk"
+    assert xhr_utf8_type("Text/Plain; X=\"a;charset=fake\";charset=\"a;b\";y=Z") == "text/plain;x=\"a;charset=fake\";charset=UTF-8;y=Z"
+}
+
+test "XHR XML upload restores shadowed namespace bindings" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://example.test/a")
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("""
+        const doc = new DOMParser().parseFromString(
+            '<r xmlns:p="urn:a"><m xmlns:p="urn:b"><p:n xmlns:p="urn:a"/><p:k/></m><p:s/></r>',
+            'application/xml');
+        const x = new XMLHttpRequest();
+        x.open('POST', '/upload');
+        x.send(doc);
+        """)?
+    assert p.host.io.tap.held.len() == 1
+    let sent = std.text.from_utf8_lossy(p.host.io.tap.held[0].1.body)
+    assert sent == "<r xmlns:p=\"urn:a\"><m xmlns:p=\"urn:b\"><p:n xmlns:p=\"urn:a\"/><p:k/></m><p:s/></r>"
+}
+
+test "XHR has no document for malformed XML, and one that came knows its address" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://example.test/a"
+    // Each: the type, the body, and whether there is a document.
+    for v in [("text/xml","<a><b></a>",false), ("image/svg+xml","",false), ("text/xml","<a href='x'/>",true), ("text/html","<a href=x>",true)] {
+        let x = XMLHttpRequest_new(mut rt)
+        rt.host.slots.xml_http_request.at[x.ix] = XMLHttpRequest { state:4, status:200, mime:base.own(v.0), kind:.Document, response_url:"https://example.test/data/list", data:std.bytes.of_str(v.1) }
+        let got = XMLHttpRequest_response_xml(mut rt,x)?
+        assert got.is_null() == !v.2
+        // Asked again, the answer is the same one.
+        assert XMLHttpRequest_response_xml(mut rt,x)? == got
+        if !v.2 { continue }
+        let doc = unwrap(rt,got).as_node()
+        let .Some(info) = rt.host.doc.more.get_cloned(doc.ix) else { assert false; return }
+        assert info.url == "https://example.test/data/list"
+    }
+}

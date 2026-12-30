@@ -1,0 +1,28 @@
+namespace layout
+
+/// The width of a fixed box over its whole container, in a box 300 wide with this `will-change` in a window of 800.
+priv fn fixed_width(value:str) -> f32 {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    d.append(d.root,a)
+    d.append(a,b)
+    d.set_attr(a,base.atom.STYLE,"width:300px;height:100px;will-change:$value")
+    d.set_attr(b,base.atom.STYLE,"position:fixed;left:0;right:0;top:0;height:10px")
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div{display:block}","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:800.0,h:600.0 } })
+    t.boxes[t.of_node[b.ix]].w
+}
+
+test "only a will-change that announces a transform or a filter holds fixed boxes" {
+    // As in Chrome. `scroll-position` on the root element is common, and `opacity` everywhere.
+    for value in ["auto","opacity","scroll-position","contents","top","width","color","opacity, scroll-position","z-index","mask"] {
+        assert fixed_width(value) == 800.0
+    }
+    for value in ["transform","-webkit-transform","translate","filter","backdrop-filter","perspective","contain","opacity, transform"] {
+        assert fixed_width(value) == 300.0
+    }
+}

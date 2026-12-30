@@ -1,0 +1,104 @@
+---
+title: Scrape a shop
+description: Collect prices, export orders, monitor stock and archive receipts on a local site.
+---
+
+Use the [installed browser](/docs/install) with the demo shop in the
+checkout. It serves test data on loopback. No account or API key is needed.
+
+In the checkout root, start the shop with Node 24:
+
+```sh
+node tests/docs/shop.mjs
+```
+
+Copy the printed export line into a second terminal. Work in a new private
+directory there. The examples create files and replace any with the same
+names. Keep the shop running until you're done.
+
+## Collect prices after JavaScript runs
+
+The shop fetches products after opening the page. Wait for the shelf to
+finish updating. Read each price relative to its product.
+
+```sh
+blood-browser extract "$SHOP_URL/" --wait-for '#shelf.ready' \
+  --spec '{"products":{"selector":"li","all":true,"fields":{
+    "name":"a",
+    "price":{"selector":"b","regex":"USD ","replace":"","type":"number"},
+    "url":{"selector":"a","attr":"href","absolute":true}
+  }}}' -o products.json
+```
+
+Expect three records. Rose has a `null` price; Earl Grey still has its own
+price of `8`. Don't convert missing prices to zero.
+
+## Sign in and export orders
+
+The demo accepts the name `demo` and issues an HttpOnly cookie. No real
+password belongs in a command argument.
+
+```sh
+umask 077
+blood-browser text "$SHOP_URL/sign-in" --cookie-jar member-cookies.json \
+  --actions '[{"type":"#name","text":"demo"},
+              {"click":"button"},{"wait_for":"#account"}]' &&
+blood-browser tables "$SHOP_URL/orders" --cookie-jar member-cookies.json \
+  --format csv -o orders.csv
+```
+
+Check for `Welcome` and two orders in `orders.csv`. The comma in
+`Tea, loose` is part of the name. Use a CSV reader. Delete the cookie
+jar when finished. Don't use a Playwright storage file as a CLI jar.
+
+## Monitor stock without false alerts
+
+Run this Python 3 script once against a fresh shop. The second request
+returns a 503 with a readable page. Keep the previous good value rather
+than reporting a stock change.
+
+```python
+import json
+import os
+import subprocess
+
+url = os.environ["SHOP_URL"] + "/stock"
+last = None
+for _ in range(3):
+    output = subprocess.check_output([
+        "blood-browser", "text", url, "--selector", "#stock", "--json"
+    ])
+    page = json.loads(output)
+    if page["status"] != 200 or page["notes"]:
+        print("Skipped", page["status"])
+        continue
+    current = page["content"]
+    if last is not None and current != last:
+        print(last, "->", current)
+    last = current
+```
+
+Expect `Skipped 503`, then `Sold out -> Available`. The demo changes on
+each request. For a real monitor, space out checks, respect site limits
+and save the last good value between runs.
+
+## Screenshot the product list
+
+```sh
+blood-browser screenshot -j 2 --viewport 320x180 -o 'item-{n}.png' \
+  "$SHOP_URL/product/mint" "$SHOP_URL/product/rose" "$SHOP_URL/product/grey"
+```
+
+The suffix follows input order, not completion order. `item-1.png` is
+Mint. Don't add `--json` unless you want envelopes instead of PNGs.
+
+## Archive invoices
+
+```sh
+blood-browser pdf --paper A4 --header-footer -o 'receipt-{n}.pdf' \
+  "$SHOP_URL/invoice/701" "$SHOP_URL/invoice/702"
+```
+
+Search `receipt-1.pdf` for `Invoice 701`. The file number isn't the
+invoice number. Keep the URL list alongside the files. Stop the shop
+with Ctrl+C.

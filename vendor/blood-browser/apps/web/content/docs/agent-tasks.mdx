@@ -1,0 +1,84 @@
+---
+title: Record and replay a task
+description: Save a sequence as JavaScript and check what will run again.
+---
+
+Use the [agent quickstart](/docs/agent) setup with `SHOP_URL` still
+exported. Choose new filenames. The browser won't overwrite a script.
+
+## Save a read-only task
+
+```sh
+blood-browser agent --no-llm --allow-private-networks \
+  --url "$SHOP_URL/product/mint" --task '/extract {"name":"h1"}' \
+  --save product.js --trace 2> steps.jsonl
+```
+
+Open `product.js`. It navigates to the product and returns an extraction.
+The command writes the script instead of printing the answer. Check
+`steps.jsonl` for `verified` and one replay. Verification uses a fresh
+browser, so the site receives a second visit. It checks that the steps
+run, not that the extracted values are correct.
+
+Review the file before running it:
+
+```sh
+blood-browser run product.js --allow-private-networks
+```
+
+Expect a JSON object with `name` set to `Mint`. The file contains the
+actual URL. If you restart the shop on another port, update it.
+
+## Record an action
+
+```sh
+blood-browser agent --no-llm --allow-private-networks \
+  --download-dir . --url "$SHOP_URL/product/mint" <<'END'
+/click selector=#add
+/extract {"units":"output"}
+/save cart.js
+/quit
+END
+```
+
+The click happened once. Expect `Not replayed`: saving doesn't repeat
+a sequence with a click. Running `cart.js` or using `/load cart.js`
+will click again. Check for side effects before either. Use a simple
+`.js` filename inside the directory granted with `--download-dir`.
+
+Prefer a unique CSS selector. A short element reference belongs to one
+document. Saving needs a reusable locator. Tabs replay by position in the live tabs list,
+so start in a clean browser and check the order. The recorded upload
+names a file, not its contents. Bind that name with `run FILE.js --attach PATH`
+using a matching basename (up to 1 MiB). Keep credentials and private URLs out of files.
+
+## Search without sending the query off the machine
+
+The `web` search engine opens a results page. This example points it
+at the local shop. The prefix ends just before the query value.
+
+```sh
+blood-browser agent --no-llm --allow-private-networks \
+  --search-engine web --search-url "$SHOP_URL/search?q=" <<'END'
+/search mint tea
+/wait selector=a timeoutMs=3000
+/extract {"first":"a"}
+/quit
+END
+```
+
+Expect `Mint`. Without the local override, web search goes to an
+external site. Selecting [Context.dev](https://link.context.dev/blood), Tavily or Brave sends the query
+to the chosen API instead. Check the [search settings](/docs/environment#agent)
+and [test coverage](/docs/agent#what-was-tested). Disabling the model
+doesn't disable network requests.
+
+## Start over
+
+`/clear` clears the conversation but keeps the tab and recording.
+`/reset` starts with a fresh browser and clears both. Neither deletes
+saved files. Preferences and the command history, without typed values, are kept per
+working directory under `~/.blood-browser-agent`.
+
+Stop the shop with Ctrl+C. See [saved scripts](/docs/saved-scripts)
+to edit a replay or add a condition.

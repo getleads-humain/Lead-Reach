@@ -1,0 +1,156 @@
+/// Trusted types as a policy demands them: `require-trusted-types-for 'script'` keeps plain strings out of what could
+/// run a script, and `trusted-types` says which policies a page may make. The glue sends every such string through
+/// `trusted` (`[Trusted="Html:Element innerHTML"]` in the IDL). Without a policy that is the ordinary conversion.
+namespace web
+
+pub enum Trust { Html, Script, Url }
+priv fn Trust.name(k: Trust) -> view str { match k { .Html => "TrustedHTML", .Script => "TrustedScript", .Url => "TrustedScriptURL" } }
+
+/// What policies say about strings: 0 nothing, 1 only to be told, 2 they are refused.
+priv fn demands(h: Host) -> u32 {
+    let out: u32 = 0
+    for p in h.view.csp { if wants_types(p) { out = std.num.max(out, if p.report { 1u32 } else { 2u32 }) } }
+    out
+}
+priv fn wants_types(p: CspPolicy) -> bool { p.rules.any({ r => r.name == "require-trusted-types-for" && r.sources.any({ s => base.own(s).ascii_lower_str() == "'script'" }) }) }
+
+/// The text of `v` if it is a trusted value of this kind.
+priv fn trusted_value(rt: js.Runtime, v: js.Value, kind: Trust) -> Option<str> {
+    if !v.is_object() { return .None }
+    let r = unwrap(rt, v)
+    match kind {
+        .Html => if r.cls == CLS_TRUSTED_HTML { .Some(rt.host.slots.trusted_html.at[r.ix].text.clone()) } else { .None }
+        .Script => if r.cls == CLS_TRUSTED_SCRIPT { .Some(rt.host.slots.trusted_script.at[r.ix].text.clone()) } else { .None }
+        .Url => if r.cls == CLS_TRUSTED_SCRIPT_URL { .Some(rt.host.slots.trusted_script_url.at[r.ix].text.clone()) } else { .None }
+    }
+}
+/// `v` as the text for `sink`.
+pub fn trusted(mut rt: js.Runtime, v: js.Value, kind: Trust, sink: str) -> str fails { js.Throw } {
+    if rt.host.view.csp.is_empty() { return web.bind.to_text(mut rt, v)? }
+    if trusted_value(rt, v, kind) is .Some(s) { return s.clone() }
+    let text = web.bind.to_text(mut rt, v)?
+    trusted_text(mut rt, text, kind, sink)?
+}
+/// The same where `null` is no text at all.
+pub fn trusted_or_empty(mut rt: js.Runtime, v: js.Value, kind: Trust, sink: str) -> str fails { js.Throw } { if v.is_null() { trusted(mut rt, js.EMPTY_STRING, kind, sink)? } else { trusted(mut rt, v, kind, sink)? } }
+/// A plain string: the page's default policy may turn it into one that is allowed.
+priv fn trusted_text(mut rt: js.Runtime, text: str, kind: Trust, sink: str) -> str fails { js.Throw } {
+    let how = demands(rt.host)
+    if how == 0 { return base.own(text) }
+    let made = default_text(mut rt, text, kind, sink)?
+    if made is .Some(s) { return s.clone() }
+    types_breach(mut rt, sink, text)
+    if how == 2 { fail rt.type_error("This document requires '${kind.name()}' assignment.") }
+    base.own(text)
+}
+priv fn default_text(mut rt: js.Runtime, text: str, kind: Trust, sink: str) -> Option<str> fails { js.Throw } {
+    let .Some(root) = rt.host.platform.realm.default_policy else { return .None }
+    let p: view TrustedTypePolicy = rt.host.slots.trusted_type_policy.at[unwrap(rt, rt.rooted(root)).ix]
+    let f = match kind { .Html => p.html, .Script => p.script, .Url => p.url }
+    if !f.is_object() { return .None }
+    let args = [rt.str(text), rt.str(kind.name()), rt.str(sink)]
+    let v = rt.call(f, js.UNDEFINED, args)?
+    if v.is_nullish() { .None } else { .Some(rt.to_text(v)?) }
+}
+priv fn types_breach(mut rt: js.Runtime, sink: str, text: str) {
+    for i in 0..rt.host.view.csp.len() {
+        if !wants_types(rt.host.view.csp[i]) { continue }
+        let report = rt.host.view.csp[i].report
+        let k = rt.host.view.csp[i].rules.find_index({ r => r.name == "require-trusted-types-for" }) ?? continue
+        let all = csp_text(rt.host.view.csp[i].rules[k])
+        csp_breach(mut rt.host, "require-trusted-types-for", all, "trusted-types-sink", report, base.NO_NODE)
+        breach_sample(mut rt.host, "$sink|${first_units(text, 40)}")
+    }
+}
+/// What the last breach was about.
+priv fn breach_sample(mut h: Host, text: str) { let n = h.view.csp_told.len(); if n > 0 { h.view.csp_told[n - 1].sample = base.own(text) } }
+priv fn first_units(s: str, n: u64) -> str {
+    let out = ""
+    let left = n
+    for c in s.chars() {
+        let code = 0u32 + c
+        let w: u64 = if code > 0xffff { 2 } else { 1 }
+        if w > left { break }
+        left -= w
+        out.push_scalar(code)
+    }
+    out
+}
+
+/// Whether the page may make a policy of this name.
+priv fn check_policy_name(mut rt: js.Runtime, name: str) fails { js.Throw } {
+    let refused = false
+    let again = rt.host.platform.realm.policy_names.contains(name)
+    for i in 0..rt.host.view.csp.len() {
+        let k = rt.host.view.csp[i].rules.find_index({ r => r.name == "trusted-types" }) ?? continue
+        let r: view CspRule = rt.host.view.csp[i].rules[k]
+        let doubled = r.sources.any({ s => base.own(s).ascii_lower_str() == "'allow-duplicates'" })
+        let named = r.sources.any({ s => s == "*" || s == name })
+        if named && !(again && !doubled) { continue }
+        let all = csp_text(r)
+        let report = rt.host.view.csp[i].report
+        csp_breach(mut rt.host, "trusted-types", all, "trusted-types-policy", report, base.NO_NODE)
+        breach_sample(mut rt.host, first_units(name, 40))
+        if !report { refused = true }
+    }
+    if refused { fail rt.type_error("Policy \"$name\" disallowed.") }
+    if name == "default" && rt.host.platform.realm.default_policy.is_some() { fail rt.type_error("Policy with name \"default\" already exists.") }
+    if !again { rt.host.platform.realm.policy_names.push(base.own(name)) }
+}
+
+// -- Attributes: the element and the name say what kind of text it is --
+priv fn attribute_trust(d: dom.Document, n: base.NodeId, name: str, plain: bool) -> Option<(Trust, str)> {
+    let e: view dom.Node = d.at(n)
+    let tag = d.atoms.text(e.name)
+    if e.ns is .Svg && tag == "script" && name is "href" | "xlink:href" { return .Some((.Url, "SVGScriptElement href")) }
+    if !plain { return .None }
+    if name.starts_with("on") && (e.ns is .Html | .Svg | .MathMl) { if handler_attribute(name[2..]) { return .Some((.Script, "Element $name")) } }
+    if !(e.ns is .Html) { return .None }
+    match tag {
+        "iframe" if name == "srcdoc" => .Some((.Html, "HTMLIFrameElement srcdoc"))
+        "script" if name == "src" => .Some((.Url, "HTMLScriptElement src"))
+        "embed" if name == "src" => .Some((.Url, "HTMLEmbedElement src"))
+        "object" if name == "data" => .Some((.Url, "HTMLObjectElement data"))
+        "object" if name == "codebase" => .Some((.Url, "HTMLObjectElement codeBase"))
+        _ => .None
+    }
+}
+/// The value for attribute `name` of `n`; `plain` if it is in no namespace.
+priv fn attribute_text(mut rt: js.Runtime, n: base.NodeId, name: str, plain: bool, v: js.Value) -> str fails { js.Throw } {
+    if rt.host.view.csp.is_empty() || demands(rt.host) == 0 { return web.bind.to_text(mut rt, v)? }
+    let .Some(t) = attribute_trust(rt.host.doc, n, name, plain) else { return web.bind.to_text(mut rt, v)? }
+    trusted(mut rt, v, t.0, t.1)?
+}
+
+// -- Code from strings --
+/// What `eval` got: the text to run, or a value that isn't code.
+pub fn eval_code(mut rt: js.Runtime, v: js.Value) -> js.Value fails { js.Throw } {
+    if v.is_object() { return if trusted_value(rt, v, .Script) is .Some(s) { rt.str(s) } else { v } }
+    if !v.is_string() || rt.host.view.csp.is_empty() || rt.host.tools.asked { return v }
+    let text = rt.to_utf8(v)
+    code_allowed(mut rt, text, "eval")?
+    v
+}
+/// The text of `new Function(...)`; `safe` if every part of it was a trusted script.
+pub fn function_code(mut rt: js.Runtime, text: str, safe: bool) fails { js.Throw } {
+    if !safe && !rt.host.view.csp.is_empty() && !rt.host.tools.asked { code_allowed(mut rt, text, "Function")? }
+}
+pub fn is_trusted_script(rt: js.Runtime, v: js.Value) -> bool { trusted_value(rt, v, .Script).is_some() }
+/// The default policy may allow code but not change it.
+priv fn code_allowed(mut rt: js.Runtime, text: str, sink: str) fails { js.Throw } {
+    let how = demands(rt.host)
+    if how == 0 { return }
+    if default_text(mut rt, text, .Script, sink)? is .Some(s) && s == text { return }
+    types_breach(mut rt, sink, text)
+    if how == 2 { fail js.Throw { v: rt.new_error(js.P_EVAL_ERROR, "Evaluating a string as JavaScript violates this document's Trusted Type policy: it requires 'TrustedScript'.") } }
+}
+
+/// The text of an inline script that didn't come from the parser, or `None` if it may not run. Text that a trusted value
+/// put there is as good as the value.
+priv fn script_text(mut rt: js.Runtime, node: base.NodeId, text: str) -> Option<str> {
+    if rt.host.view.csp.is_empty() || demands(rt.host) == 0 { return .Some(base.own(text)) }
+    if rt.host.html_api.trusted_scripts.get_view(node.ix) is .Some(s) && s == text { return .Some(base.own(text)) }
+    let sink = if rt.host.doc.at(node).ns is .Svg { "SVGScriptElement text" } else { "HTMLScriptElement text" }
+    let made = trusted_text(mut rt, text, .Script, sink) catch { js.Throw { v } => { rt.host.note("A script was not run: this document requires 'TrustedScript'"); let _ = v; return .None } }
+    .Some(move made)
+}

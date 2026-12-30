@@ -1,0 +1,108 @@
+[document.fullscreenEnabled, document.fullscreen, document.fullscreenElement, document.webkitIsFullScreen, document.webkitCurrentFullScreenElement, document.webkitFullscreenEnabled, document.webkitFullscreenElement]
+await document.body.requestFullscreen()
+await document.createElement('p').requestFullscreen()
+document.body.webkitRequestFullscreen()
+document.body.webkitRequestFullScreen()
+await document.exitFullscreen()
+document.webkitExitFullscreen()
+document.webkitCancelFullScreen()
+await new Promise(r => { document.onfullscreenerror = e => { document.onfullscreenerror = null; r([e.type, e.bubbles, e.composed, e.target.nodeName, e.isTrusted]) }; document.body.requestFullscreen().catch(() => {}) })
+(document.fullscreenElement = 5, document.fullscreenElement)
+document.pointerLockElement
+document.exitPointerLock()
+await document.body.requestPointerLock()
+/^\d\d\/\d\d\/\d{4} \d\d:\d\d:\d\d$/.test(document.lastModified)
+document.designMode
+(document.designMode = 'ON', [document.designMode, document.body.isContentEditable])
+(document.designMode = 'x', document.designMode)
+(document.designMode = 'off', [document.designMode, document.body.isContentEditable])
+typeof document.all
+[!document.all, document.all == null, document.all === undefined, document.all.length === document.getElementsByTagName('*').length, String(document.all)]
+[document.all[0].nodeName, document.all.p.nodeName, document.all('p').nodeName, document.all.item('p').nodeName, document.all.item(0).nodeName, document.all('zz'), document.all.namedItem('zz'), document.all.item()]
+[typeof HTMLAllCollection, document.all instanceof HTMLAllCollection]
+document.queryCommandEnabled('bold')
+document.queryCommandState('bold')
+document.queryCommandIndeterm('bold')
+document.queryCommandValue('bold')
+document.queryCommandValue('fontName')
+document.queryCommandSupported('bold')
+document.queryCommandSupported('copy')
+document.queryCommandSupported('zz')
+document.queryCommandEnabled('zz')
+document.queryCommandState()
+document.queryCommandEnabled('selectAll')
+document.queryCommandEnabled('copy')
+(() => { const d = document.body.appendChild(document.createElement('div')); d.contentEditable = true; d.innerHTML = '<b>a</b>c'; getSelection().setBaseAndExtent(d.firstChild.firstChild, 0, d.firstChild.firstChild, 1); const r = [document.queryCommandState('bold'), document.queryCommandEnabled('bold'), document.queryCommandValue('bold'), document.queryCommandState('italic'), document.queryCommandValue('fontSize'), document.queryCommandValue('foreColor'), document.queryCommandValue('formatBlock'), document.queryCommandState('justifyLeft')]; d.remove(); return r })()
+[document.prerendering, document.wasDiscarded, document.webkitHidden, document.webkitVisibilityState]
+document.rootElement
+new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg"/>', 'image/svg+xml').rootElement.nodeName
+await document.hasStorageAccess()
+await document.requestStorageAccess()
+await document.hasUnpartitionedCookieAccess()
+await document.requestStorageAccessFor('https://a.test')
+[document.pictureInPictureEnabled, document.pictureInPictureElement]
+await document.exitPictureInPicture()
+await document.createElement('video').requestPictureInPicture()
+[document.captureEvents(), document.releaseEvents(), document.clear()]
+[document.xmlEncoding, document.xmlVersion, document.xmlStandalone]
+document.applets.length
+document.featurePolicy
+document.fragmentDirective
+document.activeViewTransition
+typeof document.startViewTransition
+await (async () => { const log = []; const t = document.startViewTransition(async () => { log.push('cb'); await 0; log.push('cb end') }); log.push(String(t), t.updateCallbackDone instanceof Promise); await t.updateCallbackDone; log.push('done'); await t.ready.then(() => log.push('ready'), e => log.push(e.name)); await t.finished; log.push('finished'); return log })()
+await (async () => { const t = document.startViewTransition(() => { throw new RangeError('x') }); const out = []; for (const p of [t.updateCallbackDone, t.ready, t.finished]) out.push(await p.then(() => 'ok', e => e)); return out })()
+await (async () => { const t = document.startViewTransition(() => {}); t.skipTransition(); const out = []; for (const p of [t.updateCallbackDone, t.ready, t.finished]) out.push(await p.then(() => 'ok', e => e)); return out })()
+await (async () => { const a = document.startViewTransition(() => {}), b = document.startViewTransition(() => {}); const out = []; for (const p of [a.updateCallbackDone, a.ready, a.finished, b.ready, b.finished]) out.push(await p.then(() => 'ok', e => e)); return out })()
+await document.startViewTransition().finished
+await document.startViewTransition({update: () => 1, types: ['a']}).updateCallbackDone
+document.startViewTransition(5)
+[document.onfreeze, document.onresume, document.onprerenderingchange, document.onsearch, document.onmousewheel, document.onbeforecopy, document.onwebkitfullscreenchange]
+[document.body.onbeforecopy, document.body.onsearch, document.body.onmousewheel, document.body.onbeforexrselect, document.body.onscrollsnapchange]
+(() => { const d = document.createElement('div'), a = document.body.appendChild(document.createElement('i')); a.id = 'aria1'; document.body.append(d); d.setAttribute('aria-labelledby', 'aria1 zz p'); const r = [d.ariaLabelledByElements.map(x => x.id), d.ariaDescribedByElements, d.ariaActiveDescendantElement, Object.isFrozen(d.ariaLabelledByElements), d.ariaLabelledByElements === d.ariaLabelledByElements]; d.remove(); a.remove(); return r })()
+(() => { const d = document.body.appendChild(document.createElement('div')); d.ariaLabelledByElements = [document.body]; d.ariaActiveDescendantElement = document.querySelector('#p'); const r = [d.outerHTML, d.ariaLabelledByElements.map(x => x.nodeName), d.ariaActiveDescendantElement?.nodeName]; d.ariaLabelledByElements = null; r.push(d.outerHTML, d.ariaLabelledByElements); d.setAttribute('aria-activedescendant', 'zz'); r.push(d.ariaActiveDescendantElement); d.remove(); return r })()
+(document.body.ariaLabelledByElements = [5])
+(document.body.ariaActiveDescendantElement = 5)
+[document.body.part.length, String(document.body.part), document.body.part.constructor.name]
+(() => { const d = document.createElement('i'); d.part = 'a b'; d.part.add('c'); return [d.outerHTML, d.part.value] })()
+document.body.scrollIntoViewIfNeeded()
+document.body.scrollIntoViewIfNeeded(false)
+[document.body.elementTiming, (() => { const i = document.createElement('img'); i.elementTiming = 'x'; return i.outerHTML })()]
+(document.body.innerHTML = '<p id=p>x</p>', document.body.innerHTML)
+typeof Sanitizer
+new Sanitizer().get().elements.length > 50
+(() => { const d = document.createElement('div'); d.setHTML('<a href="javascript:1" onclick=1 title=t data-x=1>k</a><iframe></iframe><custom-x>z</custom-x><!--c--><svg><use href="#a"/></svg>'); return d.innerHTML })()
+(() => { const d = document.createElement('div'); d.setHTMLUnsafe('<a onclick=1>k</a>'); return d.innerHTML })()
+Document.parseHTML('<p onclick=1>a').body.innerHTML
+document.createElement('video').requestVideoFrameCallback(() => 1)
+document.createElement('video').cancelVideoFrameCallback(1)
+[new MouseEvent('x').fromElement, new MouseEvent('x').toElement]
+(() => { const a = document.createElement('i'), b = document.createElement('b'); let r; a.addEventListener('mouseover', e => r = [e.fromElement === b, e.toElement === a]); a.dispatchEvent(new MouseEvent('mouseover', {relatedTarget:b})); return r })()
+(() => { const a = document.createElement('i'), b = document.createElement('b'); let r; a.addEventListener('mouseout', e => r = [e.fromElement === a, e.toElement === b]); a.dispatchEvent(new MouseEvent('mouseout', {relatedTarget:b})); return r })()
+(() => { const s = getSelection(); s.collapse(document.body, 0); return [s.baseNode === document.body, s.baseOffset, s.extentNode === document.body, s.extentOffset, s.direction, s.type] })()
+(() => { const e = new WheelEvent('wheel', {deltaX:1, deltaY:100}); return [e.wheelDelta, e.wheelDeltaX, e.wheelDeltaY] })()
+(() => { const e = new UIEvent('x'); return [e.sourceCapabilities, e.which] })()
+document.body.when
+document.when
+await new Promise(r => document.body.when('zed').subscribe({next: e => r(e.type)}) || document.body.dispatchEvent(new Event('zed')))
+document.customElementRegistry === customElements
+document.body.customElementRegistry === customElements
+document.body.pseudo('::before')
+document.body.ariaNotify('x')
+[document.createElement('input').incremental, document.createElement('input').webkitdirectory, document.createElement('input').webkitEntries]
+(() => { const f = new File(['a'], 'a', {lastModified: 5}); return [f.lastModifiedDate instanceof Date, +f.lastModifiedDate, f.webkitRelativePath] })()
+[document.body.virtualKeyboardPolicy, document.body.editContext]
+(() => { const s = document.documentElement.style; return [document.body.style.cssFloat, 'webkitTransform' in s, 'webkitUserSelect' in s, 'WebkitTransform' in s, 'wordWrap' in s, 'gridGap' in s, 'webkitAppearance' in s, 'webkitZz' in s] })()
+(() => { const s = document.createElement('p').style; s.webkitTransform = 'scale(2)'; s.wordWrap = 'break-word'; s.webkitBorderRadius = '3px'; s.gridGap = '4px'; s.webkitUserSelect = 'none'; return s.cssText })()
+document.createRange().expand('word')
+(() => { const v = document.createElement('video'); return [v.disablePictureInPicture, v.disableRemotePlayback, String(v.controlsList), v.sinkId, v.mediaKeys, v.webkitDecodedFrameCount, v.webkitDroppedFrameCount, v.webkitAudioDecodedByteCount, String(v.remote)] })()
+[document.createElement('iframe').csp, document.createElement('iframe').credentialless, document.createElement('iframe').allowPaymentRequest]
+(() => { const m = document.createElement('marquee'); return [m.start(), m.stop(), m.scrollAmount, m.loop] })()
+(() => { const o = document.createElement('object'); return [o.contentDocument, o.contentWindow, o.getSVGDocument()] })()
+document.activeElement.nodeName
+document.caretPositionFromPoint
+document.hasPrivateToken
+[screen.availTop, screen.availLeft, screen.isExtended, screen.onchange, typeof screen.addEventListener]
+[external + '', typeof external.AddSearchProvider, external.IsSearchProviderInstalled()]
+[window.find('zzzz'), window.offscreenBuffering, window.styleMedia.type, window.styleMedia.matchMedium('screen')]
+[performance.memory + '', typeof performance.memory.usedJSHeapSize, performance.interactionCount, performance.eventCounts + '', performance.eventCounts.size, performance.eventCounts.get('click')]

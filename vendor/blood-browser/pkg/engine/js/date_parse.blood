@@ -1,0 +1,476 @@
+/// Date.parse. Try the ECMAScript date time grammar first, then the
+/// month-name, US numeric and RFC forms accepted by browsers.
+namespace js.date
+
+@derive(Copy)
+priv struct Reader { text: [u8], at: u64 = 0 }
+
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text[r.at] } else { 0 } }
+
+priv fn Reader.eat(mut r: Reader, c: u8) -> bool {
+    if r.peek() != c { return false }
+    r.at += 1
+    true
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Consume all digits but saturate before any intermediate can overflow.
+priv fn Reader.number(mut r: Reader) -> i64 {
+    let v: i64 = 0
+    while digit(r.peek()) {
+        if v < 10000000 { v = v * 10 + (r.peek() - '0').to_i64() }
+        r.at += 1
+    }
+    v
+}
+
+priv fn Reader.field(mut r: Reader, width: u64, max: i64) -> Option<i64> {
+    let a = r.at
+    let x = r.number()
+    if r.at - a != width || x > max { .None } else { .Some(x) }
+}
+
+priv fn Reader.fraction(mut r: Reader, midnight: bool) -> Option<i64> {
+    if !digit(r.peek()) { return .None }
+    let scale: i64 = 100
+    let ms: i64 = 0
+    while digit(r.peek()) {
+        if midnight && r.peek() != '0' { return .None }
+        ms += (r.peek() - '0').to_i64() * scale
+        scale /= 10
+        r.at += 1
+    }
+    .Some(ms)
+}
+
+priv struct Stamp {
+    year: i64 = 2001, month: i64 = 1, day: i64 = 1
+    h: i64 = 0, m: i64 = 0, s: i64 = 0, ms: i64 = 0
+    offset: Option<i64> = .None
+}
+
+priv fn Stamp.value(d: Stamp, zone: Zone) -> f64 {
+    if d.month < 1 || d.month > 12 || d.day < 1 || d.day > 31 || d.h > 24 || d.m > 59 || d.s > 59
+        || (d.h == 24 && (d.m != 0 || d.s != 0 || d.ms != 0)) { return js.num.NAN }
+    let days = make_day(d.year.to_f64(), (d.month - 1).to_f64(), d.day.to_f64())
+    let t = make_date(days, make_time(d.h.to_f64(), d.m.to_f64(), d.s.to_f64(), d.ms.to_f64()))
+    if d.offset is .Some(off) { return clip(t - off.to_f64() * 60000.0) }
+    clip(utc(t, zone))
+}
+
+priv fn iso(text: [u8], zone: Zone) -> Option<f64> {
+    let r = Reader { text }
+    let d = Stamp {}
+    let neg = r.eat('-')
+    if neg || r.eat('+') {
+        d.year = r.field(6, 999999)?
+        if neg {
+            if d.year == 0 { return .None }
+            d.year = 0 - d.year
+        }
+    } else { d.year = r.field(4, 9999)? }
+    if r.eat('-') {
+        d.month = r.field(2, 12)?
+        if d.month == 0 { return .None }
+        if r.eat('-') {
+            d.day = r.field(2, 31)?
+            if d.day == 0 { return .None }
+        }
+    }
+    if r.peek() == 0 {
+        d.offset = .Some(0)
+        return .Some(d.value(zone))
+    }
+    if !r.eat('T') && !r.eat('t') { return .None }
+    .Some(iso_clock(mut r, mut d, zone) ?? js.num.NAN)
+}
+
+priv fn iso_clock(mut r: Reader, mut d: Stamp, zone: Zone) -> Option<f64> {
+    d.h = r.field(2, 24)?
+    if !r.eat(':') { return .None }
+    d.m = r.field(2, 59)?
+    if r.eat(':') {
+        d.s = r.field(2, 59)?
+        if r.eat('.') { d.ms = r.fraction(d.h == 24)? }
+    }
+    if r.eat('Z') || r.eat('z') {
+        d.offset = .Some(0)
+    } else if r.peek() != 0 {
+        let neg = r.eat('-')
+        if !neg && !r.eat('+') { return .None }
+        let start = r.at
+        let hh = r.number()
+        let mm: i64 = 0
+        if r.at - start == 2 && r.eat(':') {
+            mm = r.field(2, 59)?
+        } else if r.at - start == 4 {
+            mm = hh % 100
+            hh /= 100
+        } else { return .None }
+        if hh > 23 || mm > 59 { return .None }
+        let off = hh * 60 + mm
+        d.offset = .Some(if neg { 0 - off } else { off })
+    }
+    if r.peek() != 0 { return .None }
+    .Some(d.value(zone))
+}
+
+priv fn named_zone(w: str) -> Option<i64> {
+    match w {
+        "ut" | "utc" | "gmt" | "z" => .Some(0)
+        "edt" => .Some(-240)
+        "est" | "cdt" => .Some(-300)
+        "cst" | "mdt" => .Some(-360)
+        "mst" | "pdt" => .Some(-420)
+        "pst" => .Some(-480)
+        _ => .None
+    }
+}
+
+priv fn named_month(w: str) -> i64 {
+    if w.len() < 3 { return 0 }
+    match w[..3] {
+        "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4, "may" => 5, "jun" => 6
+        "jul" => 7, "aug" => 8, "sep" => 9, "oct" => 10, "nov" => 11, "dec" => 12
+        _ => 0
+    }
+}
+
+priv fn legacy_offset(mut r: Reader) -> Option<i64> {
+    let neg = r.peek() == '-'
+    r.at += 1
+    let start = r.at
+    let h = r.number()
+    let n = r.at - start
+    let m: i64 = 0
+    if r.eat(':') {
+        m = r.number()
+        if m > 59 || h > 596522 { return .None }
+    } else if n == 3 || n == 4 {
+        m = h % 100
+        h /= 100
+    } else if n != 1 && n != 2 { return .None }
+    let off = h * 60 + m
+    .Some(if neg { 0 - off } else { off })
+}
+
+priv fn legacy_clock(mut r: Reader, mut d: Stamp, h: i64) -> bool {
+    d.h = h
+    d.m = r.number()
+    if r.eat(':') {
+        d.s = r.number()
+        if r.eat('.') { d.ms = r.fraction(false) ?? 1000 }
+        if d.ms > 999 { return false }
+    }
+    let c = r.peek()
+    c == 0 || js.num.is_space(c.to_u32()) || c == '+' || c == '-' || c == 'z' || c == 'Z'
+}
+
+priv fn legacy(text: [u8], zone: Zone) -> Option<f64> {
+    let r = Reader { text }
+    let d = Stamp {}
+    let nums: [i64; 3] = [1, 1, 1]
+    let n: u64 = 0
+    let month: i64 = 0
+    let clock = false
+    let meridian: i64 = -1
+    while r.peek() != 0 {
+        let c = r.peek()
+        if digit(c) {
+            let v = r.number()
+            if r.eat(':') {
+                if clock || !legacy_clock(mut r, mut d, v) { return .None }
+                // In the legacy grammar a number that cannot occupy
+                // the seconds slot is a date component instead.
+                if d.s > 59 {
+                    if n == 3 { return .None }
+                    nums[n] = d.s
+                    n += 1
+                    d.s = 0
+                    d.ms = 0
+                }
+                clock = true
+            } else {
+                if n == 3 { return .None }
+                nums[n] = v
+                n += 1
+                if r.peek() == '-' { r.at += 1 }
+            }
+        } else if c == '(' {
+            let depth: u64 = 1
+            r.at += 1
+            while depth != 0 && r.peek() != 0 {
+                if r.peek() == '(' { depth += 1 }
+                if r.peek() == ')' { depth -= 1 }
+                r.at += 1
+            }
+        } else if c == '+' || c == '-' {
+            if clock || d.offset is .Some(0) {
+                d.offset = .Some(legacy_offset(mut r)?)
+            } else if n != 0 { return .None }
+            else {
+                r.at += 1
+                if r.at == 1 && digit(r.peek()) {
+                    let v = r.number()
+                    if r.at == 7 && c == '-' {
+                        if v != 0 { nums[0] = 0 - v; n = 1 }
+                        if r.peek() == '-' { r.at += 1 }
+                    } else { r.at = 1 }
+                }
+            }
+        } else if js.num.is_space(c.to_u32()) { r.at += 1 }
+        else if c >= 'A' {
+            let b = std.bytes.Bytes.new()
+            while r.peek() >= 'A' && !js.num.is_space(r.peek().to_u32()) {
+                if b.len() < 4 { b.push_byte(std.num.min(r.peek() | 32, 127)) }
+                r.at += 1
+            }
+            let w = b.to_str() ?? ""
+            let mon = named_month(w)
+            if mon != 0 {
+                month = mon
+                if r.peek() == '-' { r.at += 1 }
+            } else if clock && (w == "am" || w == "pm") {
+                meridian = if w == "pm" { 12 } else { 0 }
+            } else if (n != 0 || clock) && named_zone(w) is .Some(off) {
+                d.offset = .Some(off)
+            } else if n != 0 || clock || digit(r.peek()) { return .None }
+        } else {
+            if c == ')' && (n != 0 || clock) { return .None }
+            r.at += 1
+        }
+    }
+    if n == 0 { return .None }
+    if meridian >= 0 {
+        if d.h > 12 { return .None }
+        d.h = d.h % 12 + meridian
+    }
+    let year_first = nums[0] < 1 || nums[0] > 31
+    if month != 0 {
+        d.month = month
+        d.year = if year_first { nums[0] } else { nums[1] }
+        d.day = if year_first { nums[1] } else { nums[0] }
+    } else if year_first {
+        d.year = nums[0]
+        d.month = nums[1]
+        d.day = nums[2]
+    } else {
+        d.month = nums[0]
+        d.day = nums[1]
+        d.year = nums[2]
+    }
+    if d.year >= 0 && d.year <= 99 { d.year += if d.year < 50 { 2000 } else { 1900 } }
+    .Some(d.value(zone))
+}
+
+pub fn parse_in(text: [u8], zone: Zone) -> f64 {
+    if iso(text, zone) is .Some(t) { return t }
+    legacy(text, zone) ?? js.num.NAN
+}
+
+pub fn parse(text: [u8]) -> f64 { parse_in(text, Zone {}) }
+
+// Read the host's TZif bytes here rather than granting engine filesystem
+// authority (even a dependency on Blood's time package requires .Fs).
+// JS uses Unix seconds, not the leap-second-aware "right" database.
+
+@derive(Copy)
+priv struct Change { at: i64, offset: i32 }
+
+@derive(Copy)
+priv struct Rule {
+    month: i64 = 0, week: i64 = 0, day: i64 = 0
+    julian: bool = false, seconds: i64 = 7200
+}
+
+priv struct Tail {
+    standard: i32 = 0, summer: i32 = 0
+    start: Rule = Rule {}, end: Rule = Rule {}
+}
+
+pub struct Zone {
+    pub name: str = "UTC"
+    priv first: i32 = 0
+    priv changes: Vec<Change> = []
+    priv tail: Option<Tail> = .None
+}
+
+priv fn be32(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + 4 { v = (v << 8) | b[i].to_u64() }
+    v
+}
+
+@derive(Copy)
+priv struct Header { count: u64, types: u64, end: u64 }
+
+priv fn header(b: [u8], at: u64, width: u64) -> Option<Header> {
+    if at + 44 > b.len() || be32(b, at) != 0x545a6966 || be32(b, at + 28) != 0 { return .None }
+    let count = be32(b, at + 32)
+    let types = be32(b, at + 36)
+    let end = at + 44 + count * (width + 1) + types * 6 + be32(b, at + 40) + be32(b, at + 20) + be32(b, at + 24)
+    if types == 0 || types > 256 || end > b.len() { return .None }
+    .Some(Header { count, types, end })
+}
+
+pub fn Zone.utc() -> Zone { Zone {} }
+
+/// Always so many minutes east of UTC.
+pub fn Zone.fixed(name: str, minutes: i64) -> Zone { Zone { name: base.own(name), first: (minutes * 60).to_i32() } }
+
+/// The name is a label, never a path.
+pub fn Zone.parse(name: str, b: [u8]) -> Option<Zone> {
+    if b.len() > 1048576 { return .None }
+    let h = header(b, 0, 4)?
+    let width: u64 = 4
+    let at: u64 = 44
+    if b[4] != 0 {
+        if b[4] < '2' || b[4] > '4' { return .None }
+        width = 8
+        at += h.end
+        h = header(b, h.end, width)?
+    }
+    let indexes = at + width * h.count
+    let base = indexes + h.count
+    let offsets: Vec<i32> = []
+    for i in 0..h.types {
+        let v = be32(b, base + i * 6).to_i32()
+        if v < -86400 || v > 86400 { return .None }
+        offsets.push(v)
+    }
+    let z = Zone { name: name.clone(), first: offsets[0] }
+    for i in 0..h.count {
+        let idx = b[indexes + i].to_u64()
+        if idx >= h.types { return .None }
+        let hi = be32(b, at)
+        let s = if width == 4 { hi.to_i32().to_i64() } else { ((hi << 32) | be32(b, at + 4)).to_i64() }
+        if i > 0 && s <= z.changes[i - 1].at { return .None }
+        z.changes.push(Change { at: s, offset: offsets[idx] })
+        at += width
+    }
+    if width == 8 {
+        if b.len() < h.end + 2 || b[h.end] != '\n' || b[b.len() - 1] != '\n' { return .None }
+        if b.len() > h.end + 2 { z.tail = .Some(footer(b[h.end + 1..b.len() - 1])?) }
+    }
+    .Some(z)
+}
+
+pub fn Zone.offset_at(zone: Zone, seconds: i64) -> i32 {
+    let hi = zone.changes.len()
+    if hi == 0 || seconds > zone.changes[hi - 1].at {
+        if zone.tail is .Some(t) { return tail_offset(t, seconds) }
+    }
+    let lo: u64 = 0
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if seconds < zone.changes[mid].at { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == 0 { zone.first } else { zone.changes[lo - 1].offset }
+}
+
+priv fn designation(mut r: Reader) -> bool {
+    if r.eat('<') {
+        while r.peek() != 0 && r.peek() != '>' { r.at += 1 }
+        return r.eat('>')
+    }
+    let begin = r.at
+    while (r.peek() | 32) >= 'a' && (r.peek() | 32) <= 'z' { r.at += 1 }
+    r.at - begin >= 3
+}
+
+priv fn hms(mut r: Reader, limit: i64) -> Option<i64> {
+    let neg = r.eat('-')
+    if !neg && r.peek() == '+' { r.at += 1 }
+    if !digit(r.peek()) { return .None }
+    let h = r.number()
+    let m = if r.eat(':') { r.number() } else { 0 }
+    let s = if r.eat(':') { r.number() } else { 0 }
+    if h > limit || m > 59 || s > 59 { return .None }
+    let value = h * 3600 + m * 60 + s
+    .Some(if neg { 0 - value } else { value })
+}
+
+priv fn rule(mut r: Reader) -> Option<Rule> {
+    if !r.eat(',') { return .None }
+    let v = Rule {}
+    if r.eat('M') {
+        v.month = r.number()
+        if v.month < 1 || v.month > 12 || !r.eat('.') { return .None }
+        v.week = r.number()
+        if v.week < 1 || v.week > 5 || !r.eat('.') { return .None }
+        v.day = r.number()
+        if v.day > 6 { return .None }
+    } else {
+        v.julian = r.eat('J')
+        if !digit(r.peek()) { return .None }
+        v.day = r.number()
+        if v.day > 365 || (v.julian && v.day == 0) { return .None }
+    }
+    if r.eat('/') { v.seconds = hms(mut r, 167)? }
+    .Some(v)
+}
+
+priv fn footer(b: [u8]) -> Option<Tail> {
+    let r = Reader { text: b }
+    if !designation(mut r) { return .None }
+    let base = (0 - hms(mut r, 24)?).to_i32()
+    if r.at == b.len() { return .Some(Tail { standard: base, summer: base }) }
+    if !designation(mut r) { return .None }
+    let summer = if r.peek() == ',' { base + 3600 } else { (0 - hms(mut r, 24)?).to_i32() }
+    let start = rule(mut r)?
+    let end = rule(mut r)?
+    if r.at != b.len() { return .None }
+    .Some(Tail { standard: base, summer, start, end })
+}
+
+priv fn transition(y: i32, rule: Rule, offset: i32) -> i64 {
+    let day: i64 = 0
+    if rule.month == 0 {
+        day = std.time.days_from_civil(std.time.Date { year: y, month: 1, day: 1 }) + rule.day
+        if rule.julian && (rule.day < 60 || !std.time.is_leap(y)) { day -= 1 }
+    } else {
+        let m = std.time.Month(rule.month.to_u8())
+        let first = std.time.days_from_civil(std.time.Date { year: y, month: m, day: 1 })
+        let dow = (first % 7 + 11) % 7
+        let delta = (rule.day + 7 - dow) % 7 + 7 * (rule.week - 1)
+        if delta >= std.time.days_in_month(y, m).to_i64() { delta -= 7 }
+        day = first + delta
+    }
+    day * 86400 + rule.seconds - offset.to_i64()
+}
+
+priv fn tail_offset(t: Tail, seconds: i64) -> i32 {
+    if t.standard == t.summer || seconds < -9000000000000 || seconds > 9000000000000 { return t.standard }
+    let year = parts(seconds * 1000).year
+    // Include neighbouring years: the rule's local day and its UTC
+    // instant need not even be in the same year.
+    let latest = std.i64.MIN
+    let result = t.standard
+    for i in 0..3 {
+        let y = year + i.to_i32() - 1
+        let start = transition(y, t.start, t.standard)
+        let end = transition(y, t.end, t.summer)
+        if start <= seconds && start > latest { latest = start; result = t.summer }
+        if end <= seconds && end > latest { latest = end; result = t.standard }
+    }
+    result
+}
+
+/// Common en-US display names. For other zones keep the supplied IANA
+/// identifier; the abbreviation in TZif is not a localized long name.
+pub fn Zone.label(zone: Zone, offset: i64) -> str {
+    match zone.name {
+        "UTC" | "Etc/UTC" | "" => return "Coordinated Universal Time"
+        "GMT" | "Etc/GMT" => return "Greenwich Mean Time"
+        _ => {}
+    }
+    // Winter and summer of 2026 tell which offset is the standard one.
+    let standard = std.num.min(zone.offset_at(1_768_435_200), zone.offset_at(1_784_073_600)).to_i64()
+    let name = long_name(zone.name, offset > standard)
+    if name != "" { return name }
+    let m = (if offset < 0 { -offset } else { offset }) / 60
+    let h = m / 60
+    let r = m % 60
+    "GMT${if offset < 0 { "-" } else { "+" }}${if h < 10 { "0" } else { "" }}$h:${if r < 10 { "0" } else { "" }}$r"
+}

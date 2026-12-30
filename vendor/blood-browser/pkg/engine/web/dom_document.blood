@@ -1,0 +1,230 @@
+/// `Document`, `DOMImplementation`, `DocumentType`, and making nodes.
+namespace web
+
+/// What a document that a script made says about itself; the page's own is in `dom.Document`.
+priv fn info_of(d: dom.Document, doc: base.NodeId) -> dom.DocInfo {
+    if doc == dom.PAGE { return dom.DocInfo { url: d.url.clone(), content_type: d.content_type.clone(), encoding: d.encoding.clone(), quirks: d.quirks } }
+    d.more.get_cloned(doc.ix) ?? dom.DocInfo {}
+}
+
+pub fn Document_new(mut rt: js.Runtime) -> base.NodeId {
+    rt.host.doc.create_document(dom.DocInfo { content_type: "application/xml" }, dom.F_XML)
+}
+pub fn Document_url(d: dom.Document, this: base.NodeId) -> str { info_of(d, this).url }
+pub fn Document_document_uri(d: dom.Document, this: base.NodeId) -> str { info_of(d, this).url }
+pub fn Document_compat_mode(d: dom.Document, this: base.NodeId) -> str { if info_of(d, this).quirks is .Yes { "BackCompat" } else { "CSS1Compat" } }
+pub fn Document_character_set(d: dom.Document, this: base.NodeId) -> str { info_of(d, this).encoding }
+pub fn Document_charset(d: dom.Document, this: base.NodeId) -> str { info_of(d, this).encoding }
+pub fn Document_input_encoding(d: dom.Document, this: base.NodeId) -> str { info_of(d, this).encoding }
+pub fn Document_content_type(d: dom.Document, this: base.NodeId) -> str { info_of(d, this).content_type }
+
+pub fn Document_doctype(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let c = d.nodes[this.ix].first
+    while c.is_some() && !(d.nodes[c.ix].kind is .Doctype) { c = d.nodes[c.ix].next }
+    c
+}
+pub fn Document_document_element(d: dom.Document, this: base.NodeId) -> base.NodeId { element_from(d, d.nodes[this.ix].first, false) }
+
+pub fn NonElementParentNode_get_element_by_id(d: dom.Document, this: base.NodeId, id: str) -> base.NodeId {
+    if d.atoms.find(id) is .Some(a) { d.by_id(d.root_of(this), a) } else { base.NO_NODE }
+}
+
+/// "Create an element" as `createElement` does, for a name that is right already.
+pub fn make_element(mut rt: js.Runtime, owner: base.NodeId, name: base.Atom, ns: dom.Namespace, prefix: base.Atom) -> base.NodeId {
+    let n = rt.host.doc.create_element_ns(name, ns.ns)
+    if owner != dom.PAGE { rt.host.doc.adopt(n, owner) }
+    if prefix != base.NO_ATOM { rt.host.doc.nodes[n.ix].prefix = prefix }
+    if ns.uri != base.NO_ATOM { rt.host.doc.nodes[n.ix].uri = ns.uri }
+    rt.host.doc.nodes[n.ix].flags |= dom.F_SCRIPT_MADE
+    if ns.ns is .Html && name == base.atom.SCRIPT { rt.host.doc.nodes[n.ix].flags |= dom.F_FORCE_ASYNC }
+    n
+}
+
+/// The `is` of the creation options.
+priv fn is_option(o: TextOrElementCreationOptions) -> Option<str> {
+    match o { .ElementCreationOptions(x) => x.is.clone(), .Text(_) => .None }
+}
+
+pub fn Document_create_element(mut rt: js.Runtime, this: base.NodeId, name: str, options: TextOrElementCreationOptions) -> base.NodeId fails { js.Throw } {
+    let b: [u8] = name
+    let all_lower = b.len() > 0 && b[0] >= 'a' && b[0] <= 'z'
+    if all_lower {
+        for i in 1..b.len() {
+            let c = b[i]
+            if c < 'a' || c > 'z' { all_lower = false; break }
+        }
+    }
+    if !all_lower && !valid_element_name(name) { fail dom_error(mut rt, "InvalidCharacterError", "The tag name provided ('$name') is not a valid name.") }
+    let html = rt.host.doc.is_html(this)
+    let a = if all_lower || !html { rt.host.doc.atoms.intern(name) } else { lower_atom(mut rt.host.doc, name) }
+    let ns: dom.Ns = if html || info_of(rt.host.doc, this).content_type == "application/xhtml+xml" { .Html } else { .None }
+    create_using(mut rt, this, a, dom.Namespace { ns }, base.NO_ATOM, options)?
+}
+
+pub fn Document_create_element_ns(mut rt: js.Runtime, this: base.NodeId, ns: Option<str>, name: str, options: TextOrElementCreationOptions) -> base.NodeId fails { js.Throw } {
+    let q = extract_name(mut rt, ns, name, true)?
+    create_using(mut rt, this, q.name, q.ns, q.prefix, options)?
+}
+
+priv fn owned_by(mut rt: js.Runtime, n: base.NodeId, owner: base.NodeId) -> base.NodeId {
+    rt.host.doc.nodes[n.ix].owner = owner
+    n
+}
+
+pub fn Document_create_document_fragment(mut rt: js.Runtime, this: base.NodeId) -> base.NodeId { let n = rt.host.doc.create_fragment(); owned_by(mut rt, n, this) }
+pub fn Document_create_text_node(mut rt: js.Runtime, this: base.NodeId, data: str) -> base.NodeId { new_text(mut rt, data, this) }
+pub fn Document_create_comment(mut rt: js.Runtime, this: base.NodeId, data: str) -> base.NodeId { let n = rt.host.doc.create_comment(data); owned_by(mut rt, n, this) }
+
+pub fn Document_create_cdata_section(mut rt: js.Runtime, this: base.NodeId, data: str) -> base.NodeId fails { js.Throw } {
+    if rt.host.doc.is_html(this) { fail dom_error(mut rt, "NotSupportedError", "HTML documents have no CDATA sections") }
+    if data.contains("]]>") { fail dom_error(mut rt, "InvalidCharacterError", "The data contains ']]>'") }
+    let n = rt.host.doc.create_cdata(data)
+    owned_by(mut rt, n, this)
+}
+
+priv fn make_pi(mut rt: js.Runtime, target: str, data: str, owner: base.NodeId) -> base.NodeId fails { js.Throw } {
+    if !valid_xml_name(target) || data.contains("?>") { fail dom_error(mut rt, "InvalidCharacterError", "Not a valid processing instruction") }
+    let n = rt.host.doc.create_pi(target, data)
+    owned_by(mut rt, n, owner)
+}
+pub fn Document_create_processing_instruction(mut rt: js.Runtime, this: base.NodeId, target: str, data: str) -> base.NodeId fails { js.Throw } { make_pi(mut rt, target, data, this)? }
+pub fn ProcessingInstruction_new(mut rt: js.Runtime, target: str, data: str) -> base.NodeId fails { js.Throw } { make_pi(mut rt, target, data, dom.PAGE)? }
+
+/// A character of the `NCName` production of XML; `first` for the first one.
+pub fn xml_name_char(c: u32, first: bool) -> bool {
+    if c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xF6)
+        || (c >= 0xF8 && c <= 0x2FF) || (c >= 0x370 && c <= 0x37D) || (c >= 0x37F && c <= 0x1FFF) || c == 0x200C || c == 0x200D
+        || (c >= 0x2070 && c <= 0x218F) || (c >= 0x2C00 && c <= 0x2FEF) || (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF)
+        || (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF) { return true }
+    !first && (c == '-' || c == '.' || (c >= '0' && c <= '9') || c == 0xB7 || (c >= 0x300 && c <= 0x36F) || c == 0x203F || c == 0x2040)
+}
+
+/// The `Name` production of XML.
+pub fn valid_xml_name(s: str) -> bool {
+    let first = true
+    for c in s.chars() {
+        if c != ':' && !xml_name_char(c, first) { return false }
+        first = false
+    }
+    !first
+}
+
+priv fn make_attr(mut rt: js.Runtime, owner: base.NodeId, name: base.Atom, ns: dom.Namespace, prefix: base.Atom) -> base.NodeId {
+    rt.host.doc.create_attr(name, ns, prefix, owner)
+}
+pub fn Document_create_attribute(mut rt: js.Runtime, this: base.NodeId, name: str) -> base.NodeId fails { js.Throw } {
+    if !valid_attribute_name(name) { fail dom_error(mut rt, "InvalidCharacterError", "'$name' is not a valid attribute name") }
+    let a = if rt.host.doc.is_html(this) { lower_atom(mut rt.host.doc, name) } else { rt.host.doc.atoms.intern(name) }
+    make_attr(mut rt, this, a, dom.Namespace { ns: .None }, base.NO_ATOM)
+}
+pub fn Document_create_attribute_ns(mut rt: js.Runtime, this: base.NodeId, ns: Option<str>, name: str) -> base.NodeId fails { js.Throw } {
+    let q = extract_name(mut rt, ns, name, false)?
+    make_attr(mut rt, this, q.name, q.ns, q.prefix)
+}
+
+pub fn Document_import_node(mut rt: js.Runtime, this: base.NodeId, value: js.Value, options: BooleanOrImportNodeOptions) -> base.NodeId fails { js.Throw } {
+    let deep = match options { .Boolean(b) => b, .ImportNodeOptions(o) => !o.self_only }
+    if far_node(rt,value) is .Some(pair) {
+        let made = rt.host.doc.nodes.len()
+        let copy = import_peer(mut rt, this, pair.0, pair.1.as_node(), deep, false)?
+        let _ = markup_made(mut rt.host, made)
+        return copy
+    }
+    let node = web.bind.to_node(mut rt,value,CLS_NODE,CLS_NODE_END)?
+    if rt.host.doc.nodes[node.ix].kind is .Document || rt.host.doc.nodes[node.ix].flags & dom.F_SHADOW_ROOT != 0 {
+        let why = "The node provided is a ${if rt.host.doc.nodes[node.ix].kind is .Document { "document" } else { "shadow root" }}, which may not be imported."; fail dom_error(mut rt, "NotSupportedError", why)
+    }
+    if deep { copy_room(mut rt, node)? }
+    let registry = registry_of(rt.host, this)
+    if options is .ImportNodeOptions(o) && !o.custom_element_registry.is_none() { registry = o.custom_element_registry.ix }
+    let made = rt.host.doc.nodes.len()
+    let copy = clone_using(mut rt, node, deep, this, .Some(registry))
+    let _ = markup_made(mut rt.host, made)
+    images_made(mut rt, copy, this)
+    copy
+}
+
+pub fn Document_adopt_node(mut rt: js.Runtime, this: base.NodeId, value: js.Value) -> base.NodeId fails { js.Throw } {
+    let node = taken_node(mut rt, value, CLS_NODE, CLS_NODE_END)?
+    let e: view dom.Node = rt.host.doc.nodes[node.ix]
+    if e.kind is .Document { fail dom_error(mut rt, "NotSupportedError", "The node provided is of type '#document', which may not be adopted.") }
+    if e.flags & dom.F_SHADOW_ROOT != 0 { fail dom_error(mut rt, "HierarchyRequestError", "The node provided is a shadow root, which may not be adopted.") }
+    let host = e.host
+    if e.kind is .Attribute && host.is_some() { let _ = Element_remove_attribute_node(mut rt, host, node)? }
+    if rt.host.doc.nodes[node.ix].parent.is_some() { remove_node(mut rt, node) }
+    adopt_tree(mut rt, node, this)
+    node
+}
+
+priv fn clone_document(mut rt: js.Runtime, n: base.NodeId, subtree: bool) -> base.NodeId {
+    let kept = rt.host.doc.nodes[n.ix].flags & (dom.F_XML | dom.F_XML_DOCUMENT)
+    let info = info_of(rt.host.doc, n)
+    info.template_owner = false
+    let c = rt.host.doc.create_document(move info, kept)
+    if !subtree { return c }
+    let at = rt.host.doc.nodes[n.ix].first
+    while at.is_some() {
+        let x = clone_into(mut rt, at, true, c)
+        rt.host.doc.append(c, x)
+        at = rt.host.doc.nodes[at.ix].next
+    }
+    c
+}
+
+// Implementation
+
+pub struct DOMImplementation { of: base.NodeId = base.NO_NODE }
+pub fn Document_implementation(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_dom_implementation(mut rt, DOMImplementation { of: this }) }
+pub fn DOMImplementation_has_feature(this: Handle) -> bool { true }
+
+pub fn DOMImplementation_create_document_type(mut rt: js.Runtime, this: Handle, name: str, public_id: str, system_id: str) -> base.NodeId fails { js.Throw } {
+    if !valid_doctype_name(name) { fail dom_error(mut rt, "InvalidCharacterError", "'$name' is not a valid doctype name") }
+    let owner = rt.host.slots.dom_implementation.at[this.ix].of
+    let n = rt.host.doc.create_doctype(name, public_id, system_id)
+    owned_by(mut rt, n, owner)
+}
+
+pub fn DOMImplementation_create_document(mut rt: js.Runtime, this: Handle, ns: Option<str>, name: str, doctype: base.NodeId) -> base.NodeId fails { js.Throw } {
+    let uri = ns ?? ""
+    let content_type = match uri { "http://www.w3.org/1999/xhtml" => "application/xhtml+xml", "http://www.w3.org/2000/svg" => "image/svg+xml", _ => "application/xml" }
+    let top = base.NO_NODE
+    if !name.is_empty() {
+        let q = extract_name(mut rt, .Some(uri.clone()), name, true)?
+        top = make_element(mut rt, dom.PAGE, q.name, q.ns, q.prefix)
+    }
+    let doc = rt.host.doc.create_document(dom.DocInfo { content_type: move content_type }, dom.F_XML | dom.F_XML_DOCUMENT)
+    if doctype.is_some() { insert_node(mut rt, doc, doctype, base.NO_NODE) }
+    if top.is_some() { insert_node(mut rt, doc, top, base.NO_NODE) }
+    doc
+}
+
+pub fn DOMImplementation_create_html_document(mut rt: js.Runtime, this: Handle, title: Option<str>) -> base.NodeId {
+    let doc = rt.host.doc.create_document(dom.DocInfo {}, 0)
+    let t = rt.host.doc.create_doctype("html", "", "")
+    let html = rt.host.doc.create_element("html")
+    let head = rt.host.doc.create_element("head")
+    rt.host.doc.append(html, head)
+    if title is .Some(s) {
+        let e = rt.host.doc.create_element("title")
+        let x = rt.host.doc.create_text(s)
+        rt.host.doc.append(e, x)
+        rt.host.doc.append(head, e)
+    }
+    let body = rt.host.doc.create_element("body")
+    rt.host.doc.append(html, body)
+    rt.host.doc.adopt(html, doc)
+    rt.host.doc.adopt(t, doc)
+    rt.host.doc.append(doc, t)
+    rt.host.doc.append(doc, html)
+    doc
+}
+
+pub fn DocumentType_name(d: dom.Document, this: base.NodeId) -> str { base.own(d.atoms.text(d.nodes[this.ix].name)) }
+pub fn DocumentType_public_id(d: dom.Document, this: base.NodeId) -> str { doctype_id(d, this, true) }
+pub fn DocumentType_system_id(d: dom.Document, this: base.NodeId) -> str { doctype_id(d, this, false) }
+priv fn doctype_id(d: dom.Document, n: base.NodeId, first: bool) -> str {
+    let s: view str = d.nodes[n.ix].text
+    let cut = s.find("\0") ?? s.len()
+    if first { return base.own(s[..cut]) }
+    if cut < s.len() { base.own(s[cut + 1..]) } else { "" }
+}

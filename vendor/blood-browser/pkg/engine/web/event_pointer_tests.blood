@@ -1,0 +1,39 @@
+namespace web
+
+test "events: fractional pointer coordinates and floor for mouse, wheel and click" {
+    verify_events("""
+    const init={clientX:-0.75,screenY:1.75};
+    let p=new PointerEvent('pointermove',init),c=new PointerEvent('click',init);
+    let m=new MouseEvent('mousemove',init),w=new WheelEvent('wheel',init);
+    p.x===-0.75&&p.pageX===-0.75&&p.offsetX===-0.75&&p.screenY===1.75&&c.x===-1&&m.x===-1&&w.screenY===1
+    ""","true")?
+}
+test "events: stylus angles derived in either direction and mixed dictionaries preserved" {
+    verify_events("""
+    let up=new PointerEvent('p',{tiltY:-45});
+    let right=new PointerEvent('p',{azimuthAngle:Math.PI/2,altitudeAngle:0});
+    let mixed=new PointerEvent('p',{tiltX:30,azimuthAngle:1});
+    up.azimuthAngle===3*Math.PI/2&&up.altitudeAngle===Math.PI/4&&right.tiltX===0&&right.tiltY===90&&mixed.altitudeAngle===Math.PI/2
+    ""","true")?
+}
+test "events: touch handlers receive the changed touch even when no touches remain" {
+    verify_events("""
+    var count=0;btn.ontouchend=e=>count+=e.changedTouches.item(0).identifier;
+    btn.dispatchEvent(new TouchEvent('touchend',{changedTouches:[new Touch({identifier:3,target:btn})]}));count
+    ""","3",true)?
+}
+
+test "touch attribute presence follows device capability, not TouchEvent availability" {
+    let source = """
+        [globalThis,doc,btn,HTMLElement.prototype,SVGElement.prototype].every(o=>
+          ['ontouchstart','ontouchend','ontouchmove','ontouchcancel'].every(k=>
+            (k in o)===(navigator.maxTouchPoints>0))) &&
+          typeof TouchEvent==='function' && typeof Touch==='function'
+        """
+    verify_events(source, "true")?
+    verify_events(source, "true", true)?
+    verify_events("""
+        var fired=0; btn.addEventListener('touchstart',()=>fired++);
+        btn.dispatchEvent(new TouchEvent('touchstart')); fired
+        ""","1")?
+}

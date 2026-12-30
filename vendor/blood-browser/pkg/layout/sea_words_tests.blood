@@ -1,0 +1,51 @@
+namespace layout
+
+test "Khmer keeps the longest dictionary words intact and preserves word separators" {
+    let s = "A សៀវភៅកម្ពុជា B"
+    let ops = fonts.line_breaks(s)
+    dictionary_breaks(s,mut ops)
+    assert ops[2] == 1 && ops[17] == 1 && ops[39] == 1
+    for i in 3..38 { if i != 17 { assert ops[i] == 0 } }
+}
+
+test "Myanmar introduces a break between complete words, never inside a syllable" {
+    let s = "စာအုပ်ကျောင်းသား"
+    let ops = fonts.line_breaks(s)
+    dictionary_breaks(s,mut ops)
+    assert ops[18] == 1
+    for i in 0..ops.len() { if i != 18 { assert ops[i] == 0 } }
+}
+
+test "dictionary refinement preserves adjacent hard breaks and unrelated text" {
+    let s = "A\nកម្ពុជា\nမြန်မာ\nB"
+    let ops = fonts.line_breaks(s)
+    dictionary_breaks(s,mut ops)
+    assert ops[2] == 2 && ops[24] == 2 && ops[ops.len()-1] == 2
+}
+
+test "Khmer compound constituents offer a break without detaching short suffixes" {
+    let text = "សុខភាព"
+    let ops = fonts.line_breaks(text)
+    dictionary_breaks(text,mut ops)
+    assert ops[9] == 1
+    let single = "កម្ពុជា"
+    let keep = fonts.line_breaks(single)
+    dictionary_breaks(single,mut keep)
+    for v in keep { assert v == 0 }
+}
+
+test "long Khmer compounds can break before a complete constituent with stacked letters" {
+    let text = "ទិវាអន្តរជាតិ"
+    let ops = fonts.line_breaks(text)
+    dictionary_breaks(text,mut ops)
+    assert ops["ទិវា".len()] == 1 && ops["ទិវាអន្តរ".len()] == 1
+    let edges = fonts.grapheme_breaks(text)
+    for i in 0..ops.len() { if ops[i] != 0 { assert edges.contains(i) } }
+}
+
+test "a dictionary prefix consisting of one Khmer cluster stays attached" {
+    let text = "ព្រះរាជាណាចក្រ"
+    let ops = fonts.line_breaks(text)
+    dictionary_breaks(text,mut ops)
+    assert ops["ព្រះ".len()] == 0
+}

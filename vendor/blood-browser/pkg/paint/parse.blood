@@ -1,0 +1,438 @@
+/// Reading the small languages painting meets in strings: numbers, lengths, transform lists and
+/// path data. Everything takes the bytes and a position to move, and stops at what it can't read.
+namespace paint
+
+@inline
+priv fn is_ws(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '-' || c == '_' || c >= 128 }
+
+priv fn skip_ws(b: [u8], mut at: u64) { while at < b.len() && is_ws(b[at]) { at += 1 } }
+
+/// Spaces with at most one comma among them.
+priv fn skip_sep(b: [u8], mut at: u64) {
+    skip_ws(b, mut at)
+    if at < b.len() && b[at] == ',' { at += 1; skip_ws(b, mut at) }
+}
+
+/// A number as SVG writes it: `-.5e2`, and `1.5.5` is two of them.
+priv fn read_number(b: [u8], mut at: u64) -> Option<f32> {
+    let i = at
+    let neg = false
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { neg = b[i] == '-'; i += 1 }
+    let v: f64 = 0.0
+    let digits: u32 = 0
+    while i < b.len() && is_digit(b[i]) {
+        v = v * 10.0 + (b[i] - '0').to_f64()
+        digits += 1
+        i += 1
+    }
+    if i < b.len() && b[i] == '.' {
+        let k: f64 = 0.1
+        let j = i + 1
+        while j < b.len() && is_digit(b[j]) {
+            v += (b[j] - '0').to_f64() * k
+            k = k * 0.1
+            digits += 1
+            j += 1
+        }
+        if digits > 0 { i = j }
+    }
+    if digits == 0 { return .None }
+    if i + 1 < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        let j = i + 1
+        let down = false
+        if b[j] == '-' || b[j] == '+' { down = b[j] == '-'; j += 1 }
+        if j < b.len() && is_digit(b[j]) {
+            let e: u32 = 0
+            while j < b.len() && is_digit(b[j]) {
+                if e < 1000 { e = e * 10 + (b[j] - '0').to_u32() }
+                j += 1
+            }
+            for _ in 0..min_u32(e, 60) { v = if down { v / 10.0 } else { v * 10.0 } }
+            i = j
+        }
+    }
+    at = i
+    let out = (if neg { 0.0 - v } else { v }).to_f32()
+    if std.f32.is_finite(out) { .Some(out) } else { .Some(0.0) }
+}
+
+priv fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+/// Numbers separated by spaces or commas, up to the first thing that isn't one.
+priv fn read_numbers(b: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    skip_ws(b, mut at)
+    while read_number(b, mut at) is .Some(n) {
+        out.push(n)
+        skip_sep(b, mut at)
+    }
+    out
+}
+
+/// What relative lengths are measured against.
+@derive(Copy)
+priv struct Units { em: f32, whole: f32, vw: f32, vh: f32 }
+
+/// A length in px: a number with an optional unit, a percentage, or `calc()`.
+priv fn read_length(b: [u8], mut at: u64, u: Units) -> Option<f32> { read_len(b, mut at, u, 0) }
+
+priv fn read_len(b: [u8], mut at: u64, u: Units, depth: u32) -> Option<f32> {
+    skip_ws(b, mut at)
+    if at >= b.len() || depth > 16 { return .None }
+    if b[at] == '(' || name_at(b, at, "calc") {
+        while at < b.len() && b[at] != '(' { at += 1 }
+        at += 1
+        let v = read_sum(b, mut at, u, depth + 1)
+        skip_ws(b, mut at)
+        if at < b.len() && b[at] == ')' { at += 1 }
+        return v
+    }
+    let .Some(n) = read_number(b, mut at) else { return .None }
+    let from = at
+    if at < b.len() && b[at] == '%' { at += 1; return .Some(n * u.whole / 100.0) }
+    while at < b.len() && b[at] >= 'A' && b[at] <= 'z' { at += 1 }
+    let unit = b[from..at]
+    if unit.len() == 0 { return .Some(n) }
+    let k: f32 = if is_word(unit, "px") { 1.0 }
+        else if is_word(unit, "em") { u.em }
+        else if is_word(unit, "rem") { 16.0 }
+        else if is_word(unit, "ex") || is_word(unit, "ch") { u.em / 2.0 }
+        else if is_word(unit, "pt") { 4.0 / 3.0 }
+        else if is_word(unit, "pc") { 16.0 }
+        else if is_word(unit, "in") { 96.0 }
+        else if is_word(unit, "cm") { 96.0 / 2.54 }
+        else if is_word(unit, "mm") { 96.0 / 25.4 }
+        else if is_word(unit, "vw") { u.vw / 100.0 }
+        else if is_word(unit, "vh") { u.vh / 100.0 }
+        else if is_word(unit, "vmin") { min2(u.vw, u.vh) / 100.0 }
+        else if is_word(unit, "vmax") { max2(u.vw, u.vh) / 100.0 }
+        else { return .None }
+    .Some(n * k)
+}
+
+priv fn read_sum(b: [u8], mut at: u64, u: Units, depth: u32) -> Option<f32> {
+    let .Some(v) = read_product(b, mut at, u, depth) else { return .None }
+    loop {
+        skip_ws(b, mut at)
+        if at >= b.len() || !(b[at] == '+' || b[at] == '-') { return .Some(v) }
+        let minus = b[at] == '-'
+        at += 1
+        let .Some(w) = read_product(b, mut at, u, depth) else { return .None }
+        v = if minus { v - w } else { v + w }
+    }
+}
+
+priv fn read_product(b: [u8], mut at: u64, u: Units, depth: u32) -> Option<f32> {
+    let .Some(v) = read_len(b, mut at, u, depth) else { return .None }
+    loop {
+        skip_ws(b, mut at)
+        if at >= b.len() || !(b[at] == '*' || b[at] == '/') { return .Some(v) }
+        let over = b[at] == '/'
+        at += 1
+        let .Some(w) = read_len(b, mut at, u, depth) else { return .None }
+        v = if over { if w == 0.0 { 0.0 } else { v / w } } else { v * w }
+    }
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// ASCII case-insensitive equality; `word` is lower case.
+priv fn is_word(b: [u8], word: str) -> bool {
+    let w: [u8] = word
+    if b.len() != w.len() { return false }
+    for i in 0..w.len() { if lower(b[i]) != w[i] { return false } }
+    true
+}
+
+/// `word` stands at `at`, and the name ends there.
+priv fn name_at(b: [u8], at: u64, word: str) -> bool {
+    let n = word.len()
+    if at > b.len() || b.len() - at < n { return false }
+    is_word(b[at..at + n], word) && (at + n == b.len() || !is_name(b[at + n]))
+}
+
+/// The next name, or an empty slice.
+priv fn read_name(b: [u8], mut at: u64) -> (u64, u64) {
+    skip_ws(b, mut at)
+    let from = at
+    while at < b.len() && is_name(b[at]) { at += 1 }
+    (from, at)
+}
+
+/// The inside of a function whose `(` is at `at`, moving past its `)`.
+priv fn read_parens(b: [u8], mut at: u64) -> (u64, u64) {
+    if at >= b.len() || b[at] != '(' { return (at, at) }
+    let from = at + 1
+    let deep: u32 = 0
+    while at < b.len() {
+        if b[at] == '(' { deep += 1 }
+        if b[at] == ')' {
+            deep -= 1
+            if deep == 0 { at += 1; return (from, at - 1) }
+        }
+        at += 1
+    }
+    (from, at)
+}
+
+/// The fragment of a `url(#name)`, without quotes. "" when it's something else.
+priv fn url_fragment(s: str) -> view str {
+    let b: [u8] = s
+    let at: u64 = 0
+    skip_ws(b, mut at)
+    if !name_at(b, at, "url") { return "" }
+    at += 3
+    let r = read_parens(b, mut at)
+    let from = r.0
+    let to = r.1
+    while from < to && (is_ws(b[from]) || b[from] == '"' || b[from] == '\'') { from += 1 }
+    while to > from && (is_ws(b[to - 1]) || b[to - 1] == '"' || b[to - 1] == '\'') { to -= 1 }
+    // Only a reference into this document: what follows the last `#`.
+    let i = from
+    while i < to && b[i] != '#' { i += 1 }
+    if i >= to { return "" }
+    s[i + 1..to]
+}
+
+/// An SVG or CSS transform list with unitless or px lengths, as in the `transform` attribute.
+priv fn read_transforms(s: str) -> Option<base.Affine> {
+    let b: [u8] = s
+    let at: u64 = 0
+    let m = base.IDENTITY
+    loop {
+        skip_sep(b, mut at)
+        if at >= b.len() { return .Some(m) }
+        let name = read_name(b, mut at)
+        if name.0 == name.1 { return .None }
+        skip_ws(b, mut at)
+        if at >= b.len() || b[at] != '(' { return .None }
+        let r = read_parens(b, mut at)
+        let a: Vec<f32> = []
+        let i = r.0
+        let part = b[..r.1]
+        skip_ws(part, mut i)
+        while i < r.1 {
+            let .Some(n) = read_number(part, mut i) else { return .None }
+            let from = i
+            while i < r.1 && b[i] >= 'a' && b[i] <= 'z' { i += 1 }
+            let unit = b[from..i]
+            if is_word(unit, "rad") { n = n / DEG } else if is_word(unit, "turn") { n = n * 360.0 } else if is_word(unit, "grad") { n = n * 0.9 }
+            a.push(n)
+            skip_sep(part, mut i)
+        }
+        let n = a.len()
+        if n == 0 { return .None }
+        let w = b[name.0..name.1]
+        let step = if is_word(w, "matrix") {
+            if n < 6 { return .None }
+            base.Affine { a: a[0], b: a[1], c: a[2], d: a[3], e: a[4], f: a[5] }
+        } else if is_word(w, "translate") { translate(a[0], if n > 1 { a[1] } else { 0.0 }) }
+        else if is_word(w, "translatex") { translate(a[0], 0.0) }
+        else if is_word(w, "translatey") { translate(0.0, a[0]) }
+        else if is_word(w, "scale") { scaling(a[0], if n > 1 { a[1] } else { a[0] }) }
+        else if is_word(w, "scalex") { scaling(a[0], 1.0) }
+        else if is_word(w, "scaley") { scaling(1.0, a[0]) }
+        else if is_word(w, "rotate") {
+            if n >= 3 { translate(a[1], a[2]).mul(rotation(a[0])).mul(translate(0.0 - a[1], 0.0 - a[2])) } else { rotation(a[0]) }
+        } else if is_word(w, "skewx") { skewing(a[0], 0.0) }
+        else if is_word(w, "skewy") { skewing(0.0, a[0]) }
+        else { return .None }
+        m = m.mul(step)
+    }
+}
+
+/// An SVG path. An error ends it, keeping what came before, as the standard asks.
+priv fn read_path(s: str) -> raster.Path {
+    let b: [u8] = s
+    let q = raster.Path.new()
+    let at: u64 = 0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    // Last control point, for the smooth commands.
+    let kx: f32 = 0.0
+    let ky: f32 = 0.0
+    let last: u8 = 0
+    let cmd: u8 = 0
+    let open = false
+    loop {
+        skip_sep(b, mut at)
+        if at >= b.len() { return q }
+        let c = b[at]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            cmd = c
+            at += 1
+            skip_ws(b, mut at)
+        } else if cmd == 0 || cmd == 'z' || cmd == 'Z' { return q }
+        else if cmd == 'm' { cmd = 'l' }
+        else if cmd == 'M' { cmd = 'L' }
+        let rel = cmd >= 'a'
+        let ox = if rel { x } else { 0.0 }
+        let oy = if rel { y } else { 0.0 }
+        let up = lower(cmd)
+        if q.verbs.len() == 0 && up != 'm' { return q }
+        if up == 'z' {
+            if open { q.close() }
+            open = false
+            x = sx
+            y = sy
+            last = up
+            continue
+        }
+        let need: u64 = match up { 'm' | 'l' | 't' => 2, 'h' | 'v' => 1, 'c' => 6, 's' | 'q' => 4, 'a' => 7, _ => return q }
+        let n: [f32; 7] = [0.0; 7]
+        for i in 0..need {
+            if i > 0 { skip_sep(b, mut at) }
+            if up == 'a' && (i == 3 || i == 4) {
+                // Flags are single digits and may stand right against what follows.
+                if at >= b.len() || !(b[at] == '0' || b[at] == '1') { return q }
+                n[i] = (b[at] - '0').to_f32()
+                at += 1
+                continue
+            }
+            let .Some(v) = read_number(b, mut at) else { return q }
+            n[i] = v
+        }
+        if up != 'm' && !open {
+            q.move_to(x, y)
+            open = true
+        }
+        match up {
+            'm' => {
+                x = ox + n[0]
+                y = oy + n[1]
+                sx = x
+                sy = y
+                q.move_to(x, y)
+                open = true
+            }
+            'l' => { x = ox + n[0]; y = oy + n[1]; q.line_to(x, y) }
+            'h' => { x = ox + n[0]; q.line_to(x, y) }
+            'v' => { y = oy + n[0]; q.line_to(x, y) }
+            'c' => {
+                q.cubic_to(ox + n[0], oy + n[1], ox + n[2], oy + n[3], ox + n[4], oy + n[5])
+                kx = ox + n[2]; ky = oy + n[3]
+                x = ox + n[4]; y = oy + n[5]
+            }
+            's' => {
+                let smooth = last == 'c' || last == 's'
+                q.cubic_to(if smooth { 2.0 * x - kx } else { x }, if smooth { 2.0 * y - ky } else { y }, ox + n[0], oy + n[1], ox + n[2], oy + n[3])
+                kx = ox + n[0]; ky = oy + n[1]
+                x = ox + n[2]; y = oy + n[3]
+            }
+            'q' => {
+                q.quad_to(ox + n[0], oy + n[1], ox + n[2], oy + n[3])
+                kx = ox + n[0]; ky = oy + n[1]
+                x = ox + n[2]; y = oy + n[3]
+            }
+            't' => {
+                let smooth = last == 'q' || last == 't'
+                kx = if smooth { 2.0 * x - kx } else { x }
+                ky = if smooth { 2.0 * y - ky } else { y }
+                q.quad_to(kx, ky, ox + n[0], oy + n[1])
+                x = ox + n[0]; y = oy + n[1]
+            }
+            _ => {
+                add_arc(mut q, x, y, n[0], n[1], n[2], n[3] != 0.0, n[4] != 0.0, ox + n[5], oy + n[6])
+                x = ox + n[5]; y = oy + n[6]
+            }
+        }
+        last = up
+        if q.pts.len() > 4_000_000 { return q }
+    }
+}
+
+/// An elliptical arc from the current point to `x`, `y`, as cubics (SVG appendix B.2).
+priv fn add_arc(mut q: raster.Path, x0: f32, y0: f32, rx_in: f32, ry_in: f32, turn: f32, large: bool, sweep: bool, x: f32, y: f32) {
+    let rx = abs1(rx_in)
+    let ry = abs1(ry_in)
+    if x0 == x && y0 == y { return }
+    if !(rx > 0.0) || !(ry > 0.0) { q.line_to(x, y); return }
+    let (s, c) = std.f32.sin_cos(std.f32.rem_euclid(turn, 360.0) * DEG)
+    let dx = (x0 - x) / 2.0
+    let dy = (y0 - y) / 2.0
+    let px = c * dx + s * dy
+    let py = c * dy - s * dx
+    let grow_by = px * px / (rx * rx) + py * py / (ry * ry)
+    if grow_by > 1.0 { let k = std.f32.sqrt(grow_by); rx = rx * k; ry = ry * k }
+    let num = rx * rx * ry * ry - rx * rx * py * py - ry * ry * px * px
+    let den = rx * rx * py * py + ry * ry * px * px
+    let k = if den > 0.0 { std.f32.sqrt(max2(num / den, 0.0)) } else { 0.0 }
+    if large == sweep { k = 0.0 - k }
+    let cxp = k * rx * py / ry
+    let cyp = 0.0 - k * ry * px / rx
+    let cx = c * cxp - s * cyp + (x0 + x) / 2.0
+    let cy = s * cxp + c * cyp + (y0 + y) / 2.0
+    let a0 = std.f32.atan2((py - cyp) / ry, (px - cxp) / rx)
+    let a1 = std.f32.atan2((0.0 - py - cyp) / ry, (0.0 - px - cxp) / rx)
+    let span = a1 - a0
+    if sweep && span < 0.0 { span += 6.283_185_5 }
+    if !sweep && span > 0.0 { span -= 6.283_185_5 }
+    if !std.f32.is_finite(span) || !std.f32.is_finite(cx) || !std.f32.is_finite(cy) { q.line_to(x, y); return }
+    let n = clamp3(std.f32.ceil(abs1(span) / 1.570_8), 1.0, 5.0)
+    let step = span / n
+    let h = 4.0 / 3.0 * std.f32.tan(step / 4.0)
+    let a = a0
+    for i in 0u32..n.to_u32() {
+        let (s0, c0) = std.f32.sin_cos(a)
+        let (s1, c1) = std.f32.sin_cos(a + step)
+        let ex = c1
+        let ey = s1
+        let ax = c0 - h * s0
+        let ay = s0 + h * c0
+        let bx = c1 + h * s1
+        let by = s1 - h * c1
+        let last = i + 1 == n.to_u32()
+        q.cubic_to(
+            cx + c * rx * ax - s * ry * ay, cy + s * rx * ax + c * ry * ay
+            cx + c * rx * bx - s * ry * by, cy + s * rx * bx + c * ry * by
+            if last { x } else { cx + c * rx * ex - s * ry * ey }, if last { y } else { cy + s * rx * ex + c * ry * ey }
+        )
+        a += step
+    }
+}
+
+test "numbers the SVG way" {
+    assert read_numbers("1.5.5-2e1, 3") == [1.5, 0.5, -20.0, 3.0]
+    assert read_numbers("").is_empty() && read_numbers("e5").is_empty() && read_numbers("-").is_empty()
+    assert read_numbers("1e99999999999").len() == 1
+}
+
+test "lengths" {
+    let u = Units { em: 10.0, whole: 200.0, vw: 1000.0, vh: 500.0 }
+    let at: u64 = 0
+    assert read_length("calc(50% - 2em)", mut at, u) == .Some(80.0)
+    at = 0
+    assert read_length("12px", mut at, u) == .Some(12.0) && at == 4
+    at = 0
+    assert read_length("1furlong", mut at, u).is_none()
+}
+
+test "transform lists" {
+    let .Some(m) = read_transforms("translate(10, 20) scale(2)") else { assert false; return }
+    assert m.apply(1.0, 1.0) == base.Point { x: 12.0, y: 22.0 }
+    let .Some(r) = read_transforms("rotate(90 10 10)") else { assert false; return }
+    assert r.apply(20.0, 10.0) == base.Point { x: 10.0, y: 20.0 }
+    assert read_transforms("bogus(1)").is_none() && read_transforms("scale(").is_none()
+}
+
+test "paths" {
+    let q = read_path("M10 10h10v10H10z m5 5 l1 1 2 2")
+    assert q.verbs.len() == 8 && q.pts[5] == base.Point { x: 16.0, y: 16.0 }
+    let a = read_path("M0 0A5 5 0 0110 0")
+    assert a.verbs.len() == 3 && abs1(path_bounds(a).y + 5.0) < 1.7
+    assert read_path("L5 5").verbs.is_empty()
+    assert read_path("M0 0 L 5").verbs.len() == 1
+    // After a close, drawing goes on from the start of the last subpath.
+    let z = read_path("M1 1L5 1ZL9 9")
+    assert z.verbs.len() == 5 && z.pts[2] == base.Point { x: 1.0, y: 1.0 }
+}
+
+test "url fragments" {
+    assert url_fragment("url(#a)") == "a" && url_fragment(" url( \"x.svg#b\" ) red") == "b" && url_fragment("red") == "" && url_fragment("url(") == ""
+}

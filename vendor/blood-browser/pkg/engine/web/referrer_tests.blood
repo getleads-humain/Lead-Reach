@@ -1,0 +1,31 @@
+namespace web
+
+test "referrer is a string and cannot leak a fragment, credentials or cross-origin path" {
+    let source = "https://user:pass@news.example.test/from?x=3#fragment"
+    assert document_referrer_text(source, "https://news.example.test/other") == "https://news.example.test/from?x=3"
+    assert document_referrer_text(source, "https://other.example.test/") == "https://news.example.test/"
+    assert document_referrer_text(source, "http://news.example.test/") == ""
+    assert document_referrer_text("", "https://news.example.test/") == ""
+    verify_page("", "doc.referrer.indexOf('#')", "-1")?
+}
+
+test "async rejection reporter reading the referrer does not reject recursively" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("""
+        <body><script>
+        var count=0, ref;
+        window.addEventListener('unhandledrejection',async event=>{
+          if (++count < 12) {
+            try { await event.promise }
+            catch (err) { ref = document.referrer.indexOf('#') }
+          }
+        });
+        Promise.reject(new Error('initial'));
+        </script>
+        """, "https://example.test/")
+    p.wait(.Load, 2000)?
+    p.wait(.Delay(25), 1000)?
+    assert p.evaluate("[count,ref]")? == "[1,-1]"
+    assert p.host.notes.len() == 1
+}

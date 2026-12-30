@@ -1,0 +1,177 @@
+/// Clips: a rectangle that may cut pixels, and at most one coverage mask that already holds
+/// every path clip before it.
+namespace raster
+
+priv const NO_MASK: u32 = 0xFFFF_FFFF
+
+/// In device pixels.
+@derive(Copy)
+struct Clip {
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+    /// The rectangle itself cuts pixels at its border: use `f*` for coverage.
+    soft: bool = false
+    fx0: f32 = 0.0
+    fy0: f32 = 0.0
+    fx1: f32 = 0.0
+    fy1: f32 = 0.0
+    /// Index into `Canvas.masks`.
+    mask: u32 = 0xFFFF_FFFF
+}
+
+/// A mask that knows, for each row, the stretch where it's solid.
+struct ClipMask { m: Mask, solid: Vec<Run> }
+
+fn Clip.is_empty(c: Clip) -> bool { c.x1 <= c.x0 || c.y1 <= c.y0 }
+
+/// A device coordinate as an integer, for bounds.
+@inline
+fn to_px(v: f32) -> i32 {
+    if v > 1.0e9 { 1_000_000_000 } else if v > -1.0e9 { v.to_i32() } else { -1_000_000_000 }
+}
+
+/// Distances below this from a pixel edge can't change a byte of coverage much; treating them
+/// as on the edge keeps rectangles on the fast path after inexact arithmetic.
+priv const SNAP: f32 = 0.001
+
+fn is_whole(v: f32) -> bool {
+    let d = v - (v + 0.5).floor()
+    d < SNAP && d > 0.0 - SNAP
+}
+
+@inline
+fn imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+@inline
+fn imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// Adds the rectangle with these device edges to the clip.
+fn Clip.cut(mut c: Clip, x0: f32, y0: f32, x1: f32, y1: f32) {
+    // Written so that NaN empties the clip.
+    if !(x1 > x0 && y1 > y0) {
+        c.x1 = c.x0
+        return
+    }
+    if is_whole(x0) && is_whole(y0) && is_whole(x1) && is_whole(y1) {
+        c.x0 = imax(c.x0, to_px((x0 + 0.5).floor()))
+        c.y0 = imax(c.y0, to_px((y0 + 0.5).floor()))
+        c.x1 = imin(c.x1, to_px((x1 + 0.5).floor()))
+        c.y1 = imin(c.y1, to_px((y1 + 0.5).floor()))
+        return
+    }
+    if !c.soft {
+        c.fx0 = c.x0.to_f32()
+        c.fy0 = c.y0.to_f32()
+        c.fx1 = c.x1.to_f32()
+        c.fy1 = c.y1.to_f32()
+        c.soft = true
+    }
+    c.fx0 = max32(c.fx0, x0)
+    c.fy0 = max32(c.fy0, y0)
+    c.fx1 = min32(c.fx1, x1)
+    c.fy1 = min32(c.fy1, y1)
+    c.x0 = imax(c.x0, to_px(c.fx0.floor()))
+    c.y0 = imax(c.y0, to_px(c.fy0.floor()))
+    c.x1 = imin(c.x1, to_px(c.fx1.ceil()))
+    c.y1 = imin(c.y1, to_px(c.fy1.ceil()))
+}
+
+/// The runs of a rectangle with device edges on row `y`, relative to window column `wx`.
+/// The caller has already limited rows and columns to where the rectangle is.
+fn rect_runs(mut runs: Vec<Run>, x0: f32, y0: f32, x1: f32, y1: f32, wx: i32, w: u32, y: i32) {
+    let fy = y.to_f32()
+    let vy = min32(fy + 1.0, y1) - max32(fy, y0)
+    if !(vy > 0.0) { return }
+    let l = to_px(x0.floor())
+    let r = to_px(x1.ceil())
+    if r - l <= 1 {
+        cover_run(mut runs, l, r, vy * (x1 - x0), wx, w)
+        return
+    }
+    let lf = l.to_f32() + 1.0 - x0
+    let rf = x1 - (r.to_f32() - 1.0)
+    cover_run(mut runs, l, l + 1, vy * lf, wx, w)
+    cover_run(mut runs, l + 1, r - 1, vy, wx, w)
+    cover_run(mut runs, r - 1, r, vy * rf, wx, w)
+}
+
+priv fn cover_run(mut runs: Vec<Run>, x0: i32, x1: i32, k: f32, wx: i32, w: u32) {
+    let a = imax(x0, wx) - wx
+    let b = imin(x1, wx + w.to_i32()) - wx
+    if b <= a { return }
+    let v = (k * 255.0 + 0.5).to_u32()
+    if v == 0 { return }
+    push_run(mut runs, a.to_u32(), b.to_u32(), if v > 255 { 255 } else { v })
+}
+
+/// Limits the scan's current runs to the clip on device row `y`.
+fn clip_runs(mut s: Scan, c: Clip, masks: Vec<ClipMask>, y: i32) {
+    if s.runs.len() == 0 { return }
+    if c.soft {
+        s.clip.clear()
+        rect_runs(mut s.clip, c.fx0, c.fy0, c.fx1, c.fy1, s.x, s.w, y)
+        let none: [u8; 1] = [0]
+        meet(mut s.runs, mut s.runs2, mut s.cov, s.clip, none, 0)
+    }
+    if c.mask != NO_MASK {
+        let k = masks[c.mask]
+        let row = y - k.m.y
+        s.clip.clear()
+        if row >= 0 && row < k.m.h.to_i32() {
+            let q = k.solid[row.to_u32()]
+            let dx = k.m.x - s.x
+            mask_run(mut s.clip, dx, dx + q.x0.to_i32(), FROM_COV, s.w)
+            mask_run(mut s.clip, dx + q.x0.to_i32(), dx + q.x1.to_i32(), 255, s.w)
+            mask_run(mut s.clip, dx + q.x1.to_i32(), dx + k.m.w.to_i32(), FROM_COV, s.w)
+            let at = row.to_u64() * k.m.w.to_u64()
+            meet(mut s.runs, mut s.runs2, mut s.cov, s.clip, k.m.a[at..at + k.m.w.to_u64()], dx)
+        } else {
+            s.runs.clear()
+        }
+    }
+}
+
+priv fn mask_run(mut runs: Vec<Run>, x0: i32, x1: i32, v: u32, w: u32) {
+    let a = imax(x0, 0)
+    let b = imin(x1, w.to_i32())
+    if b > a { runs.push(Run { x0: a.to_u32(), x1: b.to_u32(), v }) }
+}
+
+/// Multiplies runs by other runs. Coverage of the second set at column x is `other[x - dx]`.
+priv fn meet(mut runs: Vec<Run>, mut out: Vec<Run>, mut cov: [u8], by: Vec<Run>, other: [u8], dx: i32) {
+    out.clear()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < runs.len() && j < by.len() {
+        let a = runs[i]
+        let b = by[j]
+        let x0 = if a.x0 > b.x0 { a.x0 } else { b.x0 }
+        let x1 = if a.x1 < b.x1 { a.x1 } else { b.x1 }
+        if x0 < x1 {
+            let from = (x0.to_i32() - dx).to_u32().to_u64()
+            let n = (x1 - x0).to_u64()
+            let at = x0.to_u64()
+            if b.v == 255 {
+                push_run(mut out, x0, x1, a.v)
+            } else if b.v != FROM_COV && a.v != FROM_COV {
+                push_run(mut out, x0, x1, mul255(a.v, b.v))
+            } else if b.v != FROM_COV {
+                for k in at..at + n { cov[k] = mul255(cov[k].to_u32(), b.v).to_u8() }
+                push_run(mut out, x0, x1, FROM_COV)
+            } else if a.v == 255 {
+                let _ = std.slice.copy_from(mut cov[at..at + n], other[from..from + n])
+                push_run(mut out, x0, x1, FROM_COV)
+            } else {
+                for k in 0..n {
+                    let v = if a.v == FROM_COV { cov[at + k].to_u32() } else { a.v }
+                    cov[at + k] = mul255(v, other[from + k].to_u32()).to_u8()
+                }
+                push_run(mut out, x0, x1, FROM_COV)
+            }
+        }
+        if a.x1 <= b.x1 { i += 1 } else { j += 1 }
+    }
+    std.mem.swap(mut runs, mut out)
+}

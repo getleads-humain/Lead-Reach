@@ -1,0 +1,237 @@
+/// TLS 1.2 after ServerHello (RFC 5246, RFC 5288, RFC 7627, RFC 7905, RFC 8422).
+namespace tls12
+
+/// The server took our ticket: no certificate and no key exchange, its Finished comes next.
+priv fn resume12(mut c: Conn, last: bool) fails { Error } {
+    at_boundary(last)?
+    let .Some(t) = c.offer else { fail broken(AL_ILLEGAL, "The server resumed a session nobody offered.") }
+    if t.v13 { fail broken(AL_ILLEGAL, "The server resumed a session nobody offered.") }
+    if t.suite != c.suite { fail broken(AL_ILLEGAL, "The server resumed a session with another cipher suite.") }
+    // Only sessions with the extended master secret are kept, and they stay that way (RFC 7627 5.3).
+    if !c.extended { fail broken(AL_HANDSHAKE, "The server resumed a session without the extended master secret.") }
+    c.secret = t.secret
+    c.not_after = t.not_after
+    c.offer = .None
+    c.resumed = true
+    c.step = .Ccs12
+}
+
+/// ServerKeyExchange: the server's ephemeral key, signed by its certificate.
+priv fn on_key12(mut c: Conn, msg: [u8]) fails { Error } {
+    let r = Reader_over(msg, 4)
+    let start = r.at
+    if get8(mut r, msg)? != 3 { fail broken(AL_ILLEGAL, "The server used a curve without a name.") }
+    let group = get16(mut r, msg)?
+    let peer = get_vec(mut r, msg, 1)?
+    let end = r.at
+    let code = get16(mut r, msg)?
+    let sig = get_vec(mut r, msg, 2)?
+    done(r)?
+    let known = false
+    for g in GROUPS { if g == group { known = true } }
+    if !known { fail broken(AL_ILLEGAL, "The server used a key exchange group nobody offered.") }
+    let alg = signature12(code) ?? fail broken(AL_ILLEGAL, "The server signed with an algorithm nobody offered.")
+    let .Some(key) = c.key else { fail broken(AL_BAD_CERT, "Missing server public key.") }
+    let rsa = key is tls.PublicKey.Rsa { .. }
+    if rsa == SUITES[c.suite].ecdsa { fail broken(AL_ILLEGAL, "The server's certificate doesn't fit its cipher suite.") }
+    let signed = std.bytes.Bytes.with_capacity(64 + end - start)
+    signed.push_bytes(c.client_random)
+    signed.push_bytes(c.server_random)
+    signed.push_bytes(msg[start..end])
+    check_signature(alg, key, c.leaf.view_of(), signed.view_of(), of(msg, sig))?
+    c.group = group
+    c.share = std.slice.to_vec(of(msg, peer))
+    // A bad point fails here, not after our flight.
+    c.shared_len = agree(c.seed, group, c.share.view_of(), mut c.shared)?
+    absorb(mut c.transcript, msg)
+    c.step = .Done12
+}
+
+priv fn part(src: [u8], s: std.bytes.Span) -> [u8] { src[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()] }
+
+/// Key exchange without a key of the server's own (RFC 5246 7.4.7.1): we choose the secret, and encrypt it to the
+/// certificate. The server shows with its Finished that it could read it.
+priv fn seal12(mut c: Conn) fails { Error } {
+    let .Some(tls.PublicKey.Rsa { n: ns, e: es, form }) = c.key else { fail broken(AL_ILLEGAL, "The server's certificate doesn't fit its cipher suite.") }
+    let n = std.slice.to_vec(part(c.leaf.view_of(), ns))
+    let e = std.slice.to_vec(part(c.leaf.view_of(), es))
+    if !(form is .Rsae) || !tls.rsa_key_ok(n, e) { fail broken(AL_ILLEGAL, "The server's certificate doesn't fit its cipher suite.") }
+    let size = n.len()
+    // 0, 2, at least eight random bytes that aren't 0, 0, and the secret, which begins with the version offered.
+    let block: Vec<u8> = Vec.with_capacity(size)
+    block.push(0)
+    block.push(2)
+    let round: u32 = 0
+    while block.len() < size - 49 {
+        let some = expand(c.seed, "rsa padding $round")
+        for b in some { if b != 0 && block.len() < size - 49 { block.push(b) } }
+        round += 1
+    }
+    block.push(0)
+    let secret: [u8; 48] = [0; 48]
+    tls.hkdf_expand(.Sha256, c.seed, "rsa secret", mut secret)
+    secret[0] = 3
+    secret[1] = 3
+    block.push_bytes(secret)
+    let out = std.bytes.Bytes.with_capacity(size)
+    tls.rsa_modpow(block, e, n, mut out)
+    c.group = 0
+    c.share = std.slice.to_vec(out.view_of())
+    c.shared = secret
+    c.shared_len = 48
+    wipe(mut secret)
+    for i in 0..block.len() { block[i] = 0 }
+}
+
+/// In TLS 1.2 an ECDSA code names the hash only, not the curve (RFC 8446 4.2.3).
+priv fn signature12(code: u16) -> Option<tls.SigAlg> {
+    match code {
+        0x0401 => .Some(tls.SigAlg.RsaPkcs1 { hash: .Sha256 })
+        0x0501 => .Some(tls.SigAlg.RsaPkcs1 { hash: .Sha384 })
+        0x0601 => .Some(tls.SigAlg.RsaPkcs1 { hash: .Sha512 })
+        0x0403 => .Some(tls.SigAlg.Ecdsa { hash: .Sha256 })
+        0x0503 => .Some(tls.SigAlg.Ecdsa { hash: .Sha384 })
+        0x0804 => .Some(tls.SigAlg.RsaPss { hash: .Sha256 })
+        0x0805 => .Some(tls.SigAlg.RsaPss { hash: .Sha384 })
+        0x0806 => .Some(tls.SigAlg.RsaPss { hash: .Sha512 })
+        0x0807 => .Some(tls.SigAlg.Ed25519)
+        _ => .None
+    }
+}
+
+/// Check the request even though we have no client identity to send (RFC 5246 7.4.4).
+priv fn on_request12(mut c: Conn, msg: [u8]) fails { Error } {
+    let r = Reader_over(msg, 4)
+    let types = get_vec(mut r, msg, 1)?
+    let sigs = get_vec(mut r, msg, 2)?
+    let names = get_vec(mut r, msg, 2)?
+    done(r)?
+    if left(types) == 0 || left(sigs) == 0 || left(sigs) % 2 != 0 {
+        fail broken(AL_DECODE, "The server sent an invalid client certificate request.")
+    }
+    while left(names) > 0 {
+        let name = get_vec(mut names, msg, 2)?
+        if left(name) == 0 { fail broken(AL_DECODE, "The server sent an empty authority name.") }
+    }
+    c.asked_cert = true
+    absorb(mut c.transcript, msg)
+}
+
+/// ServerHelloDone: our whole flight goes out.
+priv fn on_done12(mut c: Conn, msg: [u8], last: bool, mut wire: std.bytes.Bytes) fails { Error } {
+    if msg.len != 4 { fail broken(AL_DECODE, "The server sent a ServerHelloDone that can't be read.") }
+    at_boundary(last)?
+    absorb(mut c.transcript, msg)
+    if c.asked_cert {
+        let none: [u8; 7] = [HS_CERTIFICATE, 0, 0, 3, 0, 0, 0]
+        push_message(mut c, none, mut wire)
+        absorb(mut c.transcript, none)
+    }
+    let kx = std.bytes.Bytes.with_capacity(128)
+    kx.push_byte(HS_CLIENT_KEY)
+    let body = open(mut kx, 3)
+    if SUITES[c.suite].sealed {
+        let sealed = open(mut kx, 2)
+        kx.push_bytes(c.share)
+        shut(mut kx, sealed, 2)
+    } else {
+        let point = open(mut kx, 1)
+        push_share(c.seed, c.group, mut kx)
+        shut(mut kx, point, 1)
+    }
+    shut(mut kx, body, 3)
+    push_message(mut c, kx.view_of(), mut wire)
+    absorb(mut c.transcript, kx.view_of())
+    wipe(mut c.seed)
+    let alg = SUITES[c.suite].hash
+    let pms: [u8] = c.shared[0..c.shared_len]
+    let master: [u8; 48] = [0; 48]
+    if c.extended {
+        let sum: [u8; 48] = [0; 48]
+        let n = digest(c.transcript, mut sum)
+        prf(alg, pms, "extended master secret", sum[0..n], "", mut master)
+    } else {
+        prf(alg, pms, "master secret", c.client_random, c.server_random, mut master)
+    }
+    c.secret = master
+    wipe(mut master)
+    wipe(mut c.shared)
+    send_finished12(mut c, mut wire)
+    c.step = .Ccs12
+    // ALPN is not authenticated until Finished. Keep the application behind that boundary:
+    // neither an early EOF nor an unverified protocol selection can look like success.
+}
+
+/// Set one direction's keys from the master secret (RFC 5246 6.3).
+priv fn keys12(mut c: Conn, ours: bool) {
+    let suite = SUITES[c.suite]
+    let k = suite.aead.key_len()
+    let iv: u64 = if suite.aead is .ChaCha20Poly1305 { 12 } else { 4 }
+    let block: [u8; 88] = [0; 88]
+    prf(suite.hash, c.secret, "key expansion", c.server_random, c.client_random, mut block[0..2 * k + 2 * iv])
+    if ours {
+        half_set(mut c.write, suite.aead, false, block[0..k], block[2 * k..2 * k + iv])
+    } else {
+        half_set(mut c.read, suite.aead, false, block[k..2 * k], block[2 * k + iv..2 * k + 2 * iv])
+    }
+    wipe(mut block)
+}
+
+priv fn finished12(c: Conn, label: str) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    out[0] = HS_FINISHED
+    out[3] = 12
+    let sum: [u8; 48] = [0; 48]
+    let n = digest(c.transcript, mut sum)
+    prf(SUITES[c.suite].hash, c.secret, label, sum[0..n], "", mut out[4..16])
+    out
+}
+
+priv fn send_finished12(mut c: Conn, mut wire: std.bytes.Bytes) {
+    push_plain(REC_CCS, 0x0303, [1], mut wire)
+    keys12(mut c, true)
+    let fin = finished12(c, "client finished")
+    push_message(mut c, fin, mut wire)
+    absorb(mut c.transcript, fin)
+}
+
+/// The server's change_cipher_spec: what follows is protected.
+priv fn change_cipher(mut c: Conn, body: [u8]) fails { Error } {
+    if !(c.step is .Ccs12) || c.hs.len() > 0 || body.len != 1 || body[0] != 1 {
+        fail broken(AL_UNEXPECTED, "The server sent a stray change_cipher_spec.")
+    }
+    keys12(mut c, false)
+    c.step = .Fin12
+}
+
+/// The ticket comes before the server's Finished, so it is kept aside until that has been checked.
+priv fn on_ticket12(mut c: Conn, msg: [u8]) fails { Error } {
+    let r = Reader_over(msg, 4)
+    let life = get32(mut r, msg)?.to_i64()
+    let ticket = get_vec(mut r, msg, 2)?
+    done(r)?
+    c.wants_ticket = false
+    absorb(mut c.transcript, msg)
+    if left(ticket) == 0 || left(ticket) > 8192 || !c.resume || !c.extended { return }
+    let until = ticket_end(c, if life == 0 { TICKET_LIFE_UNSAID } else { life })
+    c.offer = .Some(Ticket {
+        host: c.host.clone(), v13: false, suite: c.suite, secret: c.secret, ticket: std.slice.to_vec(of(msg, ticket)),
+        issued: c.now, until, age_add: 0, not_after: c.not_after,
+    })
+}
+
+priv fn on_finished12(mut c: Conn, mut cl: Client, msg: [u8], last: bool, mut wire: std.bytes.Bytes) fails { Error } {
+    at_boundary(last)?
+    let want = finished12(c, "server finished")
+    if !std.crypto.ct_eq(want, msg) { fail broken(AL_DECRYPT, "The TLS handshake was changed on the way: the server's Finished doesn't match.") }
+    absorb(mut c.transcript, msg)
+    if c.resumed { send_finished12(mut c, mut wire) }
+    let kept = std.mem.replace<Option<Ticket>>(mut c.offer, .None)
+    match move kept {
+        .Some(t) => save_ticket(mut cl, move t)
+        .None => ()
+    }
+    wipe(mut c.secret)
+    c.step = .Connected
+    c.state = .Open
+}

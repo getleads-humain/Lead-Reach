@@ -1,0 +1,145 @@
+namespace web
+
+/// Floating-point attributes accept a numeric prefix, unlike the value
+/// sanitization algorithm for the number control.
+priv fn html_real(s: str, fallback: f64) -> f64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) is 9 | 10 | 12 | 13 | 32 { i += 1 }
+    let start = i
+    if i < s.len() && s.byte(i) is '+' | '-' { i += 1 }
+    let first = i
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    let trailing_dot = false
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let dec = i
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i == dec { if dec == first + 1 { return fallback }; trailing_dot = true }
+    }
+    if i == first { return fallback }
+    if i < s.len() && s.byte(i) is 'e' | 'E' {
+        let mark = i
+        i += 1
+        if i < s.len() && s.byte(i) is '+' | '-' { i += 1 }
+        let exponent = i
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if exponent == i { i = mark }
+    }
+    let x = if trailing_dot { std.num.parse_f64(base.own(s[start..i]).replace(".", "")) ?? fallback }
+        else { std.num.parse_f64(s[start..i]) ?? fallback }
+    if x.is_finite() { x } else { fallback }
+}
+
+pub fn HTMLProgressElement_max(d: dom.Document, this: base.NodeId) -> f64 {
+    let x = html_real(ha(d, this, "max"), 1.0)
+    if x > 0.0 { x } else { 1.0 }
+}
+pub fn HTMLProgressElement_set_max(mut rt: js.Runtime, this: base.NodeId, value: f64) {
+    if value > 0.0 { html_attr(mut rt, this, "max", .Some(js.num.to_text(value))) }
+}
+pub fn HTMLProgressElement_value(d: dom.Document, this: base.NodeId) -> f64 {
+    std.num.clamp(html_real(ha(d, this, "value"), 0.0), 0.0, HTMLProgressElement_max(d, this))
+}
+pub fn HTMLProgressElement_position(d: dom.Document, this: base.NodeId) -> f64 {
+    if !has_html(d, this, "value") { return -1.0 }
+    HTMLProgressElement_value(d, this) / HTMLProgressElement_max(d, this)
+}
+pub fn HTMLMeterElement_min(d: dom.Document, this: base.NodeId) -> f64 { html_real(ha(d, this, "min"), 0.0) }
+pub fn HTMLMeterElement_max(d: dom.Document, this: base.NodeId) -> f64 {
+    std.num.max(HTMLMeterElement_min(d, this), html_real(ha(d, this, "max"), 1.0))
+}
+pub fn HTMLMeterElement_value(d: dom.Document, this: base.NodeId) -> f64 {
+    std.num.clamp(html_real(ha(d, this, "value"), 0.0), HTMLMeterElement_min(d, this), HTMLMeterElement_max(d, this))
+}
+pub fn HTMLMeterElement_low(d: dom.Document, this: base.NodeId) -> f64 {
+    let lo = HTMLMeterElement_min(d, this)
+    std.num.clamp(html_real(ha(d, this, "low"), lo), lo, HTMLMeterElement_max(d, this))
+}
+pub fn HTMLMeterElement_high(d: dom.Document, this: base.NodeId) -> f64 {
+    let hi = HTMLMeterElement_max(d, this)
+    std.num.clamp(html_real(ha(d, this, "high"), hi), HTMLMeterElement_low(d, this), hi)
+}
+pub fn HTMLMeterElement_optimum(d: dom.Document, this: base.NodeId) -> f64 {
+    let lo = HTMLMeterElement_min(d, this)
+    let hi = HTMLMeterElement_max(d, this)
+    std.num.clamp(html_real(ha(d, this, "optimum"), lo / 2.0 + hi / 2.0), lo, hi)
+}
+pub fn HTMLMapElement_areas(mut rt: js.Runtime, this: base.NodeId) -> Handle { html_collection(mut rt, this, .Areas) }
+
+pub fn HTMLMarqueeElement_loop(d: dom.Document, this: base.NodeId) -> i32 {
+    let n = web.bind.integer(ha(d, this, "loop")) ?? -1
+    if n > 0 { n } else { -1 }
+}
+pub fn HTMLMarqueeElement_set_loop(mut rt: js.Runtime, this: base.NodeId, value: i32) fails { js.Throw } {
+    if value < -1 || value == 0 { fail html_error(mut rt, "IndexSizeError") }
+    html_attr(mut rt, this, "loop", .Some("$value"))
+}
+
+pub fn HTMLStyleElement_disabled(mut rt: js.Runtime, this: base.NodeId) -> bool {
+    let sheet = LinkStyle_sheet(mut rt, this)
+    sheet.is_some() && StyleSheet_disabled(rt, sheet)
+}
+pub fn HTMLStyleElement_set_disabled(mut rt: js.Runtime, this: base.NodeId, disabled: bool) {
+    let sheet = LinkStyle_sheet(mut rt, this)
+    if sheet.is_some() { StyleSheet_set_disabled(mut rt, sheet, disabled) }
+}
+
+pub fn HTMLOrSVGOrMathMLElement_nonce(rt: js.Runtime, this: base.NodeId) -> str { csp_nonce(rt.host, this) }
+pub fn HTMLOrSVGOrMathMLElement_set_nonce(mut rt: js.Runtime, this: base.NodeId, nonce: str) {
+    let i = field_ix(mut rt.host, this)
+    rt.host.html_api.data[i].nonce = .Some(base.own(nonce))
+}
+
+pub fn HTMLButtonElement_command(d: dom.Document, this: base.NodeId) -> str {
+    let v: view str = ha(d, this, "command")
+    if v.starts_with("--") { return base.own(v) }
+    let s = lower(v)
+    if s is "show-modal" | "request-close" | "close" | "show-popover" | "hide-popover" | "toggle-popover" { return s }
+    ""
+}
+pub fn HTMLButtonElement_command_for_element(rt: js.Runtime, this: base.NodeId) -> base.NodeId {
+    if !has_html(rt.host.doc, this, "commandfor") { return base.NO_NODE }
+    let id: view str = ha(rt.host.doc, this, "commandfor")
+    if id == "" && rt.host.html_api.fields.get_view(html_key(rt.host, this)) is .Some(i) { return rt.host.html_api.data[i.to_owned()].command_target }
+    html_by_id(rt.host.doc, this, id)
+}
+pub fn HTMLButtonElement_set_command_for_element(mut rt: js.Runtime, this: base.NodeId, value: base.NodeId) {
+    let i = field_ix(mut rt.host, this)
+    rt.host.html_api.data[i].command_target = value
+    html_attr(mut rt, this, "commandfor", if value.is_some() { .Some("") } else { .None })
+}
+priv fn button_command(mut rt: js.Runtime, n: base.NodeId) {
+    let target = HTMLButtonElement_command_for_element(rt, n)
+    if target.is_none() { return }
+    let command = HTMLButtonElement_command(rt.host.doc, n)
+    if command.is_empty() || !html_event(mut rt, target, "command", false, true) { return }
+    if html_tag(rt.host.doc, target) == "dialog" {
+        let v = base.own(ha(rt.host.doc, n, "value"))
+        if command == "show-modal" { let _ = try HTMLDialogElement_show_modal(mut rt, target) }
+        if command == "request-close" { HTMLDialogElement_request_close(mut rt, target, .Some(v)) }
+        else if command == "close" { HTMLDialogElement_close(mut rt, target, .Some(v)) }
+    }
+    if command is "show-popover" | "hide-popover" | "toggle-popover" {
+        let force: Option<bool> = if command == "toggle-popover" { .None } else { .Some(command == "show-popover") }
+        pop_invoke(mut rt, target, force, n)
+    }
+}
+
+priv fn body_color(d: dom.Document, root: base.NodeId, key: str) -> str {
+    let n = Document_body(d, root)
+    if html_tag(d, n) == "body" { base.own(ha(d, n, key)) } else { "" }
+}
+priv fn set_body_color(mut rt: js.Runtime, root: base.NodeId, key: str, v: str) {
+    let n = Document_body(rt.host.doc, root)
+    if html_tag(rt.host.doc, n) == "body" { html_attr(mut rt, n, key, .Some(base.own(v))) }
+}
+pub fn Document_fg_color(d: dom.Document, this: base.NodeId) -> str { body_color(d, this, "text") }
+pub fn Document_set_fg_color(mut rt: js.Runtime, this: base.NodeId, value: str) { set_body_color(mut rt, this, "text", value) }
+pub fn Document_link_color(d: dom.Document, this: base.NodeId) -> str { body_color(d, this, "link") }
+pub fn Document_set_link_color(mut rt: js.Runtime, this: base.NodeId, value: str) { set_body_color(mut rt, this, "link", value) }
+pub fn Document_vlink_color(d: dom.Document, this: base.NodeId) -> str { body_color(d, this, "vlink") }
+pub fn Document_set_vlink_color(mut rt: js.Runtime, this: base.NodeId, value: str) { set_body_color(mut rt, this, "vlink", value) }
+pub fn Document_alink_color(d: dom.Document, this: base.NodeId) -> str { body_color(d, this, "alink") }
+pub fn Document_set_alink_color(mut rt: js.Runtime, this: base.NodeId, value: str) { set_body_color(mut rt, this, "alink", value) }
+pub fn Document_bg_color(d: dom.Document, this: base.NodeId) -> str { body_color(d, this, "bgcolor") }
+pub fn Document_set_bg_color(mut rt: js.Runtime, this: base.NodeId, value: str) { set_body_color(mut rt, this, "bgcolor", value) }

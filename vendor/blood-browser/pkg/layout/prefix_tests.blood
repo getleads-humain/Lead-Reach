@@ -1,0 +1,94 @@
+namespace layout
+
+test "resume after a collapsing margin, then invalidate on an earlier edit" {
+    let d = dom.Document.new()
+    let root = d.create_element("main")
+    d.append(d.root,root)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("main{display:block;width:130px}p{margin:8px 0 -3px;padding:1.75px}","")])
+    let db = fonts.FontDb.new()
+    let o = Options { cache_prefix:true, viewport:base.Size { w:300.25,h:200.0 } }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    let first = add_label(mut d,root,"p","a line of text with more words")
+    for _ in 0..34 { let _ = add_label(mut d,root,"p","a line of text with more words") }
+    for i in 0..7 {
+        if i == 3 {
+            let child = d.at(first).first
+            d.set_text(child,"entirely different")
+        }
+        let _ = add_label(mut d,root,"p","long paragraph item $i")
+        s = e.style_all(mut d)
+        t.relayout(d,s,mut db,Map.new(),o)
+        assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+        if i == 0 || i == 3 { assert t.resumed == 0 }
+        else { assert t.resumed >= 35 }
+    }
+}
+
+test "a former last child, reordered text, floats and changed constraints break the prefix" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet(".changed p:last-child{padding:10px}","")])
+    let db = fonts.FontDb.new()
+    let o = Options { cache_prefix:true, viewport:base.Size { w:300.25,h:200.0 } }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    let first = add_label(mut d,root,"p","one two")
+    for _ in 0..40 { let _ = add_label(mut d,root,"p","three four") }
+    for i in 0..11 {
+        if i == 2 { d.append(root,first) }
+        if i == 3 { d.set_attr(root,base.atom.CLASS,"changed") }
+        if i == 4 { d.remove_attr(root,base.atom.CLASS,.None) }
+        if i == 5 { d.set_attr(first,base.atom.STYLE,"float:left") }
+        if i == 6 { d.remove_attr(first,base.atom.STYLE,.None) }
+        if i == 7 { o.viewport.w = 65.0 }
+        if i == 8 { d.set_attr(root,base.atom.STYLE,"padding-left:7px") }
+        if i == 10 { db.version += 1 }
+        let _ = add_label(mut d,root,"p","tail $i")
+        s = e.style_all(mut d)
+        t.relayout(d,s,mut db,Map.new(),o)
+        assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+        if i == 1 || i == 9 { assert t.resumed > 0 } else { assert t.resumed == 0 }
+    }
+}
+
+test "differential block continuation across fractional constraints and changing append boundaries" (seed:u64) {
+    let rng = seed
+    let d = dom.Document.new()
+    let wrapper = d.create_element("div")
+    let root = d.create_element("div")
+    d.append(d.root,wrapper)
+    d.append(wrapper,root)
+    let e = css.Engine.new(css.Media {})
+    let w = draw(mut rng,256)
+    let line = draw(mut rng,55)
+    let bottom = draw(mut rng,30)
+    e.set_sheets([css.parse_sheet("div div{margin-top:5px;width:${w}.375px;padding-left:1.75px}p{line-height:${line}.5px;margin:6px 0 -${bottom}.75px}","")])
+    let db = fonts.FontDb.new()
+    let o = Options { cache_prefix:true,viewport:base.Size { w:300.25,h:200.0 } }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    let labels:Vec<base.NodeId> = []
+    for _ in 0..34 { labels.push(add_label(mut d,root,"p","common text of varying width")) }
+    for i in 0..12 {
+        let n = labels[draw(mut rng,labels.len())]
+        if i >= 2 {
+            match draw(mut rng,8) {
+                0 => d.append(root,n)
+                1 => { let x = d.at(n).first; d.set_text(x,"different $i") }
+                2 => d.set_attr(wrapper,base.atom.STYLE,"padding:${i}px")
+                3 => d.set_attr(n,base.atom.STYLE,"margin-left:3px")
+                4 => d.set_attr(root,base.atom.STYLE,"width:${i}px")
+                _ => {}
+            }
+        }
+        let text = if draw(mut rng,4) == 1 { "numbers 1 2 3" } else { "item $i" }
+        labels.push(add_label(mut d,root,"p",text))
+        s = e.style_all(mut d)
+        t.relayout(d,s,mut db,Map.new(),o)
+        assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+    }
+}

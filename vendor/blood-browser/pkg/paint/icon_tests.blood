@@ -1,0 +1,16 @@
+namespace paint
+
+test "ICO bottom-up DIB and AND mask, directory and plane truncation" {
+    let bytes: Vec<u8> = [
+        0,0,1,0,1,0, 1,2,0,0,1,0,24,0,56,0,0,0,22,0,0,0,
+        40,0,0,0,1,0,0,0,4,0,0,0,1,0,24,0,0,0,0,0,8,0,0,0,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        255,0,0,0, 0,0,255,0, 128,0,0,0, 0,0,0,0
+    ]
+    let .Pixels(b) = probe(bytes.clone()) else { assert false; return }
+    assert pixel(b,0,0) == rgb(255,0,0)
+    assert pixel(b,0,1) == base.TRANSPARENT
+    for i in 0..bytes.len() { assert probe(bytes.slice(0,i)) is .Broken }
+    bytes[14] = 50
+    assert probe(move bytes) is .Broken
+}

@@ -1,0 +1,22 @@
+namespace web
+
+test "inert registrations keep the world lazy; line separators and real scripts are never skipped" {
+    assert inert_world(ToolScript { world: "side", source: " // note\r\n\t// annotation" })
+    assert !inert_world(ToolScript { world: "side", source: "// note\u{2028}window.active=1" })
+    assert !inert_world(ToolScript { world: "side", source: "// note\rwindow.active=1" })
+    assert !inert_world(ToolScript { world: "side", source: "/" })
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("", "https://example.test/")
+    p.host.tools.on = true
+    p.host.tools.preload.push(ToolScript { world: "side", source: "// annotation" })
+    let .Some(h) = p.open_heap(0) else { assert false; return }
+    assert !p.runtimes[h.ix].worlds
+    // A process beyond the first threshold collects whatever the page holds, and all tests share one process.
+    assert p.runtimes[h.ix].gc_count == 0 || (std.perf.rss_bytes() ?? 0) >= 33_554_432
+    p.close_heap(h)
+    let .Some(w) = p.open_world(0,"side") else { assert false; return }
+    assert p.runtimes[w.ix].worlds
+    assert p.runtimes[w.ix].realm != 0
+    p.close_heap(w)
+}

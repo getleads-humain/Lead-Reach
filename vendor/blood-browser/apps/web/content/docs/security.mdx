@@ -1,0 +1,124 @@
+---
+title: Tokens and security
+description: Require a token and check that unauthorized clients are rejected.
+---
+
+Use an isolated test host. Blood is pre-alpha and its TLS is unaudited.
+Worker processes aren't a sandbox for untrusted tenants.
+
+## Protect the HTTP service
+
+In a private directory, put a long random token in an owner-only file
+named `token`. Use printable ASCII without spaces, at most 4096 bytes.
+
+```sh
+blood-browser serve --token-file token --port "${BB_PORT:-9222}"
+```
+
+In another terminal in the same directory, run this Python 3 check.
+The first request omits the token.
+
+```python
+import os
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+port = os.environ.get("BB_PORT", "9222")
+url = f"http://127.0.0.1:{port}/health"
+try:
+    with urlopen(url, timeout=5):
+        raise RuntimeError("Server allowed a request without a token")
+except HTTPError as error:
+    if error.code != 401:
+        raise
+
+token = Path("token").read_text().strip()
+request = Request(url, headers={"Authorization": "Bearer " + token})
+with urlopen(request, timeout=5) as response:
+    print(response.read().decode())
+```
+
+Expect `ok` set to true. Send the same header for readiness, metrics,
+the schema and all jobs. The service also reads `BLOOD_BROWSER_TOKEN`.
+Avoid `--token`: process arguments can be visible.
+
+## Limit access in both directions
+
+- Keep listeners on loopback. Off loopback, authentication is required.
+  Use an encrypted private transport: the token doesn't encrypt traffic.
+- With a token, the HTTP service blocks private destinations and per-job
+  proxies. `--allow-private-networks` permits both. Without a token,
+  the local service can already reach private addresses, unless you start
+  it with `--block-private-networks`.
+- Limit network and file access outside the browser too. Even literal
+  HTML can run scripts and request resources.
+
+## Open addresses from other people
+
+Page commands can reach private addresses and local files by default.
+If someone else chooses the URL, use
+`blood-browser markdown "$URL" --block-private-networks`. It refuses
+private, loopback, link-local and other non-public addresses, and `file:`
+URLs, for the page, its redirects and everything it loads, WebSockets
+included. The check uses the address the browser is about to connect to,
+so a name that resolves to a private address doesn't get through.
+
+`--allow-origin https://example.org` limits the page to that exact origin.
+Repeat it for more. Subdomains, other ports and `wss://` addresses are
+origins of their own. It also refuses `file:` URLs, but it doesn't block
+private addresses, so combine the two if you need both.
+
+A refused page fails with `blocked` and exit code 4. If only something on
+the page is refused, the command still succeeds without it.
+
+These options don't cover:
+
+- **Proxies.** The proxy you set may have a private address. The browser
+  looks up the target and refuses private results, but an `http`, `https`
+  or `socks5h` proxy looks the name up again and may get another address.
+  With `socks5`, the proxy receives the address that was checked.
+- **Public addresses in your own network.** Servers there with public
+  IPv4 or IPv6 addresses stay reachable. Use a firewall for those.
+- **Name lookups.** The DNS server is still asked about private names.
+
+## Protect DevTools and WebDriver
+
+Set `BLOOD_BROWSER_TOKEN` separately for each process. Send the bearer
+header on every HTTP request and WebSocket upgrade. The URL returned
+by discovery doesn't contain the token. Don't add it to URLs or logs.
+
+Stop the earlier listener. Start DevTools on a free port from the
+directory containing the token file.
+
+```sh
+token=$(cat token) &&
+  BLOOD_BROWSER_TOKEN="${token:?empty token}" blood-browser serve --cdp --port "${CDP_PORT:-9222}"
+```
+
+Use [Puppeteer](/docs/puppeteer) in another terminal in that directory:
+
+```js
+import { readFileSync } from 'node:fs';
+import puppeteer from 'puppeteer-core';
+
+const port = process.env.CDP_PORT || 9222;
+const token = readFileSync('token', 'utf8').trim();
+const browser = await puppeteer.connect({
+  browserWSEndpoint: `ws://127.0.0.1:${port}/devtools/browser`,
+  headers: { Authorization: 'Bearer ' + token }
+});
+try {
+  const page = await browser.newPage();
+  await page.setContent('<title>Private tab</title>');
+  console.log(await page.title());
+  await page.close();
+} finally {
+  await browser.disconnect();
+}
+```
+
+Expect `Private tab`. A token restricts local files and private destinations
+by default. Don't enable `--allow-local-files` or `--allow-private-networks`
+for untrusted clients. The rendering service's `--token-file` doesn't apply
+to the automation listener.

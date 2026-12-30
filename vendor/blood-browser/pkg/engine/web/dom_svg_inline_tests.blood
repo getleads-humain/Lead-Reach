@@ -1,0 +1,12 @@
+namespace web
+
+test "copy SVG text runs, not hidden descriptions, metadata or stray characters" {
+    let m = "<main>head<svg>loose<title>label</title><desc>help</desc><metadata>creator</metadata><tspan>stray</tspan><text>one<tspan>two</tspan><a>three</a></text><text>four</text><a>other</a></svg>tail</main>"
+    verify_page(m, "doc.body.innerText.replace(/\\n/g,'|')", "head|onetwothree|four|tail")?
+    verify_page(m, "doc.body.textContent", "headlooselabelhelpcreatorstrayonetwothreefourothertail")?
+}
+
+test "SVG foreignObject text and HTML namesakes remain copyable" {
+    let m = "<main>begin<svg><foreignObject width=40 height=30>box<span>inline</span></foreignObject></svg><desc>html</desc>end</main>"
+    verify_page(m, "doc.body.innerText.replace(/\\n/g,'|')", "begin|boxinline|htmlend")?
+}

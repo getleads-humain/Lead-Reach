@@ -1,0 +1,66 @@
+namespace web
+
+test "classic scripts retain currentScript through their microtask checkpoint only" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("""
+        <script id=a>
+        let log=[];
+        function read(){log.push(document.currentScript?.id || '-')}
+        read(); Promise.resolve().then(read);queueMicrotask(read);
+        setTimeout(read,0);
+        </script>
+        <script type=module id=m>read(); Promise.resolve().then(read)</script>
+        """, "https://example.test/")
+    p.wait(.Load, 2000)?
+    p.wait(.Delay(20), 1000)?
+    assert p.evaluate("log.join(',')")? == "\"a,a,a,-,-,-\""
+}
+
+test "async false dynamically inserted scripts run in order without blocking other scripts" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("""
+        <body><script>
+        let log='';
+        for(let path of ['one','two','free']){
+          let el=document.createElement('script');
+          if(path!=='free')el.async=false;
+          el.src='/'+path;
+          document.body.appendChild(el);
+        }
+        </script>
+        """, "https://example.test/")
+    let free = p.host.io.next_id
+    p.host.on_event(.Done { id: net.ReqId { raw: free-1 }, bytes: std.bytes.of_str("log+='2'") })
+    let _ = script_tasks(mut p)
+    p.host.on_event(.Done { id: net.ReqId { raw: free }, bytes: std.bytes.of_str("log+='f'") })
+    let _ = script_tasks(mut p)
+    assert p.evaluate("log")? == "\"f\""
+    p.host.on_event(.Done { id: net.ReqId { raw: free-2 }, bytes: std.bytes.of_str("log+='1'") })
+    p.wait(.Load, 2000)?
+    assert p.evaluate("log")? == "\"f12\""
+}
+
+test "a caller's script ends with the job's limit, and gets a moment when the page used all of it" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>x", "https://example.test/")
+    p.wait(.Load, 2000)?
+    p.host.deadline = std.perf.now_ns() + 400_000_000
+    let start = std.perf.now_ns()
+    assert (try p.evaluate("while(true){}")).is_err()
+    let took = std.perf.now_ns() - start
+    assert took >= 390_000_000 && took < 900_000_000
+    p.host.deadline = std.perf.now_ns() - 1
+    assert p.evaluate("1+1")? == "2"
+}
+
+test "a picture of a page that asked for document.fonts doesn't look for them outside its heap" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true })
+    defer p.close()
+    let _ = p.set_content("<p>x<script>document.fonts.ready.then(()=>document.title='ready')</script>", "https://example.test/")
+    p.wait(.Load, 2000)?
+    p.finish_for_export(deadline_in(1000))
+    assert p.evaluate("document.fonts.status")? == "\"loaded\""
+}

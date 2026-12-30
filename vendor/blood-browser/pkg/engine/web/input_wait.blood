@@ -1,0 +1,146 @@
+namespace web
+
+@derive(Copy, Eq)
+pub enum SelectorState { Attached, Visible, Hidden, Detached }
+
+/// How long one action may take when no job limits it, as when a client controls the page.
+priv const INPUT_TIMEOUT: u64 = 5000
+
+/// The milliseconds an action has: all that is left of its job, or `INPUT_TIMEOUT` without one.
+priv fn input_time(p: Page) -> u64 {
+    if p.action_deadline == std.u64.MAX { return INPUT_TIMEOUT }
+    p.action_deadline.saturating_sub(now()) / 1_000_000
+}
+
+priv fn input_visible(v: View, i: u32, hit: bool) -> bool {
+    if i >= v.tree.boxes.len() { return false }
+    let style = v.tree.boxes[i].style
+    if style >= v.styles.pool.len() { return false }
+    let text = v.styles.pool[style].text
+    if text >= v.styles.texts.len() { return false }
+    let t: view css.TextStyle = v.styles.texts[text]
+    t.visibility is .Visible && (!hit || t.pointer_events)
+}
+
+priv fn input_rect(v: View, i: u32) -> base.Rect { v.tree.page_rect(i).offset(-v.scroll.x, -v.scroll.y) }
+
+priv fn input_bounds(mut h: Host, n: base.NodeId) -> Option<base.Rect> {
+    h.ensure_layout()
+    if n.ix >= h.view.tree.of_node.len() { return .None }
+    let i = h.view.tree.of_node[n.ix]
+    if !input_visible(h.view, i, false) { return .None }
+    let r = input_rect(h.view, i)
+    if h.view.tree.boxes[i].kind is .Inline {
+        for j in 0u32..h.view.tree.boxes.len().to_u32() {
+            let b: view layout.LBox = h.view.tree.boxes[j]
+            for k in b.lines_from..b.lines_to {
+                let l = h.view.tree.lines[k]
+                for ix in l.from..l.to {
+                    let f = h.view.tree.frags[ix]
+                    if f.box == i && f.w > 0.0 && f.h > 0.0 {
+                        let owner = input_rect(h.view, j)
+                        return .Some(base.Rect { x: owner.x + f.x, y: owner.y + f.y, w: f.w, h: f.h })
+                    }
+                }
+            }
+        }
+    }
+    if r.w > 0.0 && r.h > 0.0 { .Some(r) } else { .None }
+}
+
+priv fn input_frame(mut p: Page, until: u64) {
+    let end = std.num.min(until, deadline_in(17))
+    while now() < end && p.pump(end) {}
+}
+
+pub fn Page.wait_for_selector(mut p: Page, selector: str, state: SelectorState, timeout_ms: u64) fails { LoadError } {
+    let until = std.num.min(p.action_deadline, deadline_in(timeout_ms))
+    p.host.deadline = until
+    loop {
+        let n = p.find(selector) catch {
+            LoadError { kind: .NoSuchElement, .. } => base.NO_NODE
+            e => fail e
+        }
+        let visible = n.is_some() && (state is .Visible | .Hidden) && input_bounds(mut p.host, n).is_some()
+        if match state {
+            .Attached => n.is_some()
+            .Detached => n.is_none()
+            .Visible => visible
+            .Hidden => !visible
+        } { return }
+        if now() >= until { fail late(selector) }
+        input_frame(mut p, until)
+    }
+}
+
+pub fn Page.wait_for_function(mut p: Page, source: str, timeout_ms: u64) fails { LoadError } {
+    p.wait(.Function(base.own(source)), timeout_ms)?
+}
+
+pub fn Page.wait_for_text(mut p: Page, text: str, timeout_ms: u64) fails { LoadError } {
+    let until = std.num.min(p.action_deadline, deadline_in(timeout_ms))
+    p.host.deadline = until
+    let needle = collapse(text)
+    loop {
+        let body = p.host.doc.find(p.host.doc.root, base.atom.BODY)
+        if body.is_some() {
+            p.host.ensure_layout()
+            let content = ""
+            let at = p.host.doc.at(body).first
+            while at.is_some() {
+                if p.host.doc.at(at).kind is .Text && at.ix < p.host.view.tree.of_node.len() && input_visible(p.host.view, p.host.view.tree.of_node[at.ix], false) {
+                    content.push(p.host.doc.at(at).text)
+                }
+                at = p.host.doc.next_in(at, body)
+            }
+            if collapse(content).contains(needle) { return }
+        }
+        if now() >= until { fail late(text) }
+        input_frame(mut p, until)
+    }
+}
+
+priv fn input_scroll_to(mut v: View, x: f32, y: f32) {
+    v.scroll_pending = .None
+    v.scroll.x = v.tree.clamp_scroll_x(0,x,v.tree.page.w - v.size.w)
+    v.scroll.y = std.f32.max(0.0, std.f32.min(y, v.tree.page.h - v.size.h))
+    v.tree.repin(v.scroll)
+}
+
+/// `input_ready` for as long as the action may take.
+priv fn input_target(mut p: Page, selector: str) -> (base.NodeId, base.Point) fails { LoadError } {
+    let ms = input_time(p)
+    input_ready(mut p, selector, ms)?
+}
+
+/// Retry the selector (not a stale node) after every frame. Require two
+/// identical bounds and the element or a descendant at the visible midpoint.
+priv fn input_ready(mut p: Page, selector: str, timeout_ms: u64) -> (base.NodeId, base.Point) fails { LoadError } {
+    let until = std.num.min(p.action_deadline, deadline_in(timeout_ms))
+    p.host.deadline = until
+    let previous = base.NO_NODE
+    let before = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    loop {
+        let n = p.find(selector) catch {
+            LoadError { kind: .NoSuchElement, .. } => base.NO_NODE
+            e => fail e
+        }
+        if n.is_some() && !p.host.doc.has_attr(n, base.atom.DISABLED) && input_bounds(mut p.host, n) is .Some(r) {
+            let viewport = base.Rect { x: 0.0, y: 0.0, w: p.host.view.size.w, h: p.host.view.size.h }
+            let visible = r.intersect(viewport)
+            if visible.is_empty() {
+                let pos = p.host.view.scroll
+                input_scroll_to(mut p.host.view, pos.x + r.x + (r.w - viewport.w) * 0.5, pos.y + r.y + (r.h - viewport.h) * 0.5)
+            } else if n == previous && before == r {
+                let x = visible.x + visible.w * 0.5
+                let y = visible.y + visible.h * 0.5
+                let hit = hit_test(mut p.host, x, y)
+                if hit.is_some() && p.host.doc.is_inclusive_ancestor(n, hit) { return (hit, base.Point { x, y }) }
+            }
+            previous = n
+            before = r
+        } else { previous = base.NO_NODE }
+        if now() >= until { fail late("an actionable $selector") }
+        input_frame(mut p, until)
+    }
+}

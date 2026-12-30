@@ -1,0 +1,11 @@
+namespace web
+
+test "a document without a window takes what is written to it" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><p>page</p>")
+    assert run(mut rt, "globalThis.d=document.implementation.createHTMLDocument('t');Document.prototype.open.call(d);d.write('<p>x');d.write('</p><i>y');d.body.innerHTML") == "<p>x</p><i>y</i>"
+    assert run(mut rt, "d.close();d.write('z');d.body.innerHTML") == "z"
+    assert run(mut rt, "document.body.firstChild.textContent") == "page"
+    assert run(mut rt, "globalThis.r='';try{new DOMParser().parseFromString('<p/>','text/xml').write('a')}catch(e){r=e.name};r") == "InvalidStateError"
+}

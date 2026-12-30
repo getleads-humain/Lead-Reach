@@ -1,0 +1,54 @@
+namespace base
+
+/// An interned name. Two atoms of one table are equal exactly when their text is. `0` is the empty
+/// name, and the names in `KNOWN_ATOMS` have the same number in every table (`base.atom.DIV`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Atom { pub ix: u32 }
+
+pub const NO_ATOM: Atom = Atom { ix: 0 }
+
+/// The interning table: one per `dom.Document`, shared by its tag names, attribute names, ids and
+/// classes and by the selectors matched against it. The map is unseeded, so a page can make its own
+/// lookups slow; the page's time limit is what bounds that.
+pub struct Atoms {
+    priv names: Vec<str>
+    priv ids: Map<str, u32>
+}
+
+pub fn Atoms.new() -> Atoms {
+    let t = Atoms { names: Vec.with_capacity(1024), ids: Map.new() }
+    t.names.push("")
+    t.ids.insert("", 0)
+    for i in 0..KNOWN_ATOMS.len() {
+        let n: str = KNOWN_ATOMS[i].clone()
+        t.ids.insert(n.clone(), t.names.len().to_u32())
+        t.names.push(move n)
+    }
+    t
+}
+
+/// The atom for `name`, adding it if it's new. Case matters: lower-case HTML names first.
+pub fn Atoms.intern(mut t: Atoms, name: str) -> Atom {
+    if t.ids.get_view(name) is .Some(ix) { return Atom { ix: ix.to_owned() } }
+    let ix = t.names.len().to_u32()
+    t.names.push(own(name))
+    t.ids.insert(own(name), ix)
+    Atom { ix }
+}
+
+/// The atom for `name` if some node or rule already uses it. A selector for a name no node has
+/// can't match, so lookups never need to grow the table.
+pub fn Atoms.find(t: Atoms, name: str) -> Option<Atom> {
+    if t.ids.get_view(name) is .Some(ix) { .Some(Atom { ix: ix.to_owned() }) } else { .None }
+}
+
+pub fn Atoms.text(t: Atoms, a: Atom) -> view str { t.names[a.ix] }
+
+test "known atoms keep their numbers and new ones are added once" {
+    let t = Atoms.new()
+    assert t.intern("div") == base.atom.DIV
+    assert t.text(base.atom.VIEW_BOX) == "viewBox"
+    let a = t.intern("data-x")
+    assert t.intern("data-x") == a && t.text(a) == "data-x"
+    assert t.find("nope").is_none()
+}

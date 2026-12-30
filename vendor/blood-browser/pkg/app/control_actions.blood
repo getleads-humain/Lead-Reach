@@ -1,0 +1,363 @@
+namespace app
+
+/// A held source contributes exactly one inverse action. Explicit ups
+/// remove their entries; releaseActions unwinds the rest across devices.
+@derive(Copy, Eq)
+priv enum Inverse { Key(u32), Button(u64), Touch(u64) }
+
+priv struct ActionState {
+    undo: Vec<Inverse> = []
+    /// Where each mouse or pen is. `x` and `y` are the last one's to act.
+    places: Vec<(str, f64, f64)> = []
+    /// The pen of this step.
+    pen: str = ""
+    modifiers: u64 = 0
+    keys: Vec<u32> = []
+    buttons: u16 = 0
+    contacts: Vec<Contact> = []
+    last_down: u64 = 0
+    last_button: u64 = 0
+    last_x: f64 = 0.0
+    last_y: f64 = 0.0
+    clicks: u64 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+}
+
+priv struct ActionRun {
+    s: u32, id: i64, bidi: bool
+    actions: std.json.Value
+    frame: str
+    /// Moves and scrolls of this tick that take time, and when it began.
+    glides: Vec<Glide> = []
+    began: u64 = 0
+    end: u64 = 0
+    tick: u64 = 0
+    count: u64 = 0
+    due: u64 = 0
+    deadline: u64
+}
+
+/// One source on its way: from where to where, how far, and what of a scroll is already sent.
+priv struct Glide { source: u64, step: std.json.Value, x0: f64, y0: f64, x1: f64, y1: f64, duration: u64, sent_x: f64 = 0.0, sent_y: f64 = 0.0 }
+
+priv fn action_number(a: std.json.Value, key: str) -> f64 fails { DriverError } {
+    let x = j_at(a, key).as_i64() ?? fail invalid_arg("$key must be an integer")
+    if x < -9007199254740991 || x > 9007199254740991 { fail invalid_arg("Integer outside safe range") }
+    x.to_f64()
+}
+
+/// A coordinate: BiDi takes fractions, classic whole numbers.
+priv fn action_place(a: std.json.Value, key: str, bidi: bool) -> f64 fails { DriverError } {
+    if !bidi { return action_number(a,key)? }
+    let x = j_at(a,key).as_f64() ?? fail invalid_arg("$key must be a number")
+    if !(x >= -9007199254740991.0 && x <= 9007199254740991.0) { fail invalid_arg("Number outside safe range") }
+    x
+}
+
+priv fn action_key(mut c: Cdp, mut p: web.Page, ch: u32, down: bool) fails { DriverError } {
+    if down { c.touched = true }
+    let mask = wd_modifier(ch)
+    let repeat = down && c.driver.input.keys.contains(ch)
+    if down {
+        if !repeat {
+            if c.driver.input.keys.len() >= 512 { fail invalid_arg("Held key limit") }
+            c.driver.input.keys.push(ch)
+            c.driver.input.undo.push(.Key(ch))
+        }
+        c.driver.input.modifiers |= mask
+    } else {
+        if !c.driver.input.keys.contains(ch) { return }
+        c.driver.input.keys.retain { x => x != ch }
+        c.driver.input.undo.retain { item => item != Inverse.Key(ch) }
+        c.driver.input.modifiers &= (mask ^ std.u64.MAX)
+    }
+    let key = wd_key(ch, c.driver.input.modifiers)
+    key.repeat = repeat
+    let doc = c.key_target(mut p)
+    let h = p.open_heap(doc) ?? fail no_window()
+    if down { web.user_key_down(mut p.runtimes[h.ix], key) }
+    else { web.user_key_up(mut p.runtimes[h.ix], key) }
+    p.close_heap(h)
+}
+
+priv fn action_mouse(mut c: Cdp, mut p: web.Page, kind: str, button: u64, dx: f64, dy: f64) fails { DriverError } {
+    let state: view ActionState = c.driver.input
+    let name: str = match button { 1 => "middle", 2 => "right", 3 => "back", 4 => "forward", _ => "left" }
+    // Only the matching press carries a pending click count. Releasing
+    // older buttons in a chord must not reuse the newest click detail.
+    let count: u64 = if kind == "mouseMoved" || kind == "mouseWheel" || button != state.last_button { 0 } else { state.clicks }
+    let msg = "{\"type\":\"$kind\",\"x\":${num(state.x)},\"y\":${num(state.y)},\"button\":\"$name\",\"clickCount\":$count,\"buttons\":${state.buttons},\"modifiers\":${state.modifiers},\"deltaX\":${num(dx)},\"deltaY\":${num(dy)}${state.pen}}"
+    mouse_command(mut c, mut p, std.json.Value.parse(msg) ?? .Null) ?? fail invalid_arg("Invalid pointer action")
+}
+
+priv fn action_button(mut c: Cdp, mut p: web.Page, b: u64, down: bool) fails { DriverError } {
+    if b > 4 { fail invalid_arg("Unsupported button") }
+    let mask = button_mask(b.to_i16())
+    if (c.driver.input.buttons & mask != 0) == down { return }
+    if down {
+        let now = std.perf.now_ns()
+        let input: view ActionState = c.driver.input
+        let repeat = input.last_button == b && now < input.last_down + 500000000 &&
+            std.f64.abs(input.last_x - input.x) <= 2.0 && std.f64.abs(input.last_y - input.y) <= 2.0
+        let count = if repeat { std.num.min(input.clicks + 1,1000000) } else { 1 }
+        c.driver.input.clicks = count
+        c.driver.input.last_button = b
+        c.driver.input.last_down = now
+        c.driver.input.last_x = c.driver.input.x
+        c.driver.input.last_y = c.driver.input.y
+    }
+    if down { c.driver.input.undo.push(.Button(b)) }
+    else { c.driver.input.undo.retain { item => item != Inverse.Button(b) } }
+    c.driver.input.buttons ^= mask
+    action_mouse(mut c, mut p, if down { "mousePressed" } else { "mouseReleased" }, b, 0.0, 0.0)?
+}
+
+/// More than one character goes in as one key that types them all.
+priv fn action_cluster(mut c: Cdp, mut p: web.Page, value: str, down: bool) fails { DriverError } {
+    let doc = c.key_target(mut p)
+    let h = p.open_heap(doc) ?? fail no_window()
+    let key = web.Key { key: base.own(value) }
+    if down {
+        c.touched = true
+        web.user_key_down(mut p.runtimes[h.ix], key)
+        web.user_text(mut p.runtimes[h.ix], value)
+    } else { web.user_key_up(mut p.runtimes[h.ix], key) }
+    p.close_heap(h)
+}
+
+priv fn pointer_kind(src: std.json.Value) -> str { j_str(j_at(src,"parameters"),"pointerType") }
+
+/// What a pen adds to a mouse event, in the words of `Input.dispatchMouseEvent`.
+priv fn pen_fields(src: std.json.Value, a: std.json.Value) -> str {
+    if pointer_kind(src) != "pen" { return "" }
+    let out: str = ",\"pointerType\":\"pen\",\"force\":${num(j_num(a,"pressure",0.5))}"
+    for k in ["tangentialPressure","twist","tiltX","tiltY","altitudeAngle","azimuthAngle"] {
+        if j_at(a,k).as_f64() is .Some(x) { out.push(",${q(k)}:${num(x)}") }
+    }
+    out
+}
+
+/// Each mouse and pen has a place of its own; the shared state follows the one that acts.
+priv fn take_place(mut c: Cdp, src: std.json.Value) {
+    let id = j_str(src,"id")
+    for place in c.driver.input.places {
+        if place.0 == id { c.driver.input.x = place.1; c.driver.input.y = place.2; return }
+    }
+    if c.driver.input.places.is_empty() { return }
+    c.driver.input.x = 0.0
+    c.driver.input.y = 0.0
+}
+
+priv fn keep_place(mut c: Cdp, src: std.json.Value) fails { DriverError } {
+    let id = j_str(src,"id")
+    c.driver.input.places.retain { place => place.0 != id }
+    if c.driver.input.places.len() >= 512 { fail invalid_arg("Pointer source limit") }
+    let x = c.driver.input.x
+    let y = c.driver.input.y
+    c.driver.input.places.push((id,x,y))
+}
+
+/// Where a move or a scroll goes, in the page's viewport.
+priv fn action_point(mut c: Cdp, mut p: web.Page, f: u32, src: std.json.Value, a: std.json.Value, bidi: bool, slot: u64) -> (f64,f64) fails { DriverError } {
+    let source = j_str(src,"type")
+    let touch = pointer_kind(src) == "touch"
+    let x = action_place(a, "x", bidi)?
+    let y = action_place(a, "y", bidi)?
+    let origin = j_at(a, "origin")
+    if origin.is_object() {
+        let id = if j_has(origin, ELEMENT) { wd_string(origin, ELEMENT)? } else { wd_string(j_at(origin, "element"), "sharedId")? }
+        let doc = c.frames[f].doc
+        p.host.enter(doc)
+        let n = if j_has(origin,ELEMENT) { control_node(c,p.host.doc,f,id,false)? }
+            else { control_node(c,p.host.doc,f,id,false) ?? fail no_element() }
+        if !(p.host.doc.at(n).kind is .Element) { fail no_element() }
+        p.host.enter(p.top)
+        if source == "wheel" && !bidi { control_scroll(mut p, NodeAt { doc, node: n }) }
+        let point = element_center(mut p,NodeAt { doc,node: n }) ?? fail wd_error("move target out of bounds","No in-view center")
+        x += point.x.to_f64()
+        y += point.y.to_f64()
+    } else if j_str(a, "origin") == "pointer" && source == "pointer" {
+        x += if touch { c.driver.input.contacts[slot].x } else { c.driver.input.x }
+        y += if touch { c.driver.input.contacts[slot].y } else { c.driver.input.y }
+    } else if origin.is_null() || origin.as_str() == .Some("viewport") {
+        let off = doc_offset(mut p, c.frames[f].doc)
+        x += off.x.to_f64()
+        y += off.y.to_f64()
+    } else { fail invalid_arg("Invalid origin") }
+    if x < 0.0 || y < 0.0 || x > p.host.o.width.to_f64() || y > p.host.o.height.to_f64() { fail wd_error("move target out of bounds", "Outside viewport") }
+    (x,y)
+}
+
+/// Put a source somewhere on its way, `part` of the way along.
+priv fn action_glide(mut c: Cdp, mut p: web.Page, src: std.json.Value, mut g: Glide, part: f64) fails { DriverError } {
+    if j_str(src,"type") == "wheel" {
+        let dx = action_number(g.step,"deltaX")?
+        let dy = action_number(g.step,"deltaY")?
+        // Whole pixels each time, that add up to the whole.
+        let nx = std.f64.round(dx * part) - g.sent_x
+        let ny = std.f64.round(dy * part) - g.sent_y
+        if part < 1.0 && nx == 0.0 && ny == 0.0 { return }
+        g.sent_x += nx
+        g.sent_y += ny
+        // The wheel is not the mouse, which stays where it is.
+        let x = c.driver.input.x
+        let y = c.driver.input.y
+        c.driver.input.x = g.x1
+        c.driver.input.y = g.y1
+        c.driver.input.pen = ""
+        let sent = try action_mouse(mut c, mut p, "mouseWheel", 0, nx, ny)
+        c.driver.input.x = x
+        c.driver.input.y = y
+        if sent is .Err(e) { fail wd_error(e.code,e.message) }
+        return
+    }
+    let x = g.x0 + (g.x1 - g.x0) * part
+    let y = g.y0 + (g.y1 - g.y0) * part
+    if pointer_kind(src) == "touch" {
+        let slot = contact_slot(mut c.driver.input,wd_string(src,"id")?)?
+        c.driver.input.contacts[slot].x = x
+        c.driver.input.contacts[slot].y = y
+        contact_action(mut c,mut p,slot,"pointerMove",g.step)?
+        return
+    }
+    take_place(mut c,src)
+    let still = c.driver.input.x == x && c.driver.input.y == y
+    c.driver.input.x = x
+    c.driver.input.y = y
+    keep_place(mut c,src)?
+    c.driver.input.pen = pen_fields(src,g.step)
+    // A pointer that stays where it is says nothing, nor does a pen above the surface.
+    if still || c.driver.input.pen != "" && c.driver.input.buttons == 0 { return }
+    action_mouse(mut c, mut p, "mouseMoved", 0, 0.0, 0.0)?
+}
+
+/// Do a step at once, or answer the way it still has to go.
+priv fn action_one(mut c: Cdp, mut p: web.Page, f: u32, index: u64, src: std.json.Value, a: std.json.Value, bidi: bool, tick: u64) -> Option<Glide> fails { DriverError } {
+    let kind = wd_string(a, "type")?
+    if kind == "pause" { return .None }
+    let source = j_str(src, "type")
+    if source == "key" && kind is "keyDown" | "keyUp" {
+        let value = wd_string(a, "value")?
+        let ch: u32 = 0
+        let count: u64 = 0
+        for scalar in value.chars() { ch = 0u32 + scalar; count += 1 }
+        if ch == 0 { fail invalid_arg("Empty key") }
+        if count > 1 { action_cluster(mut c, mut p, value, kind == "keyDown")? }
+        else { action_key(mut c, mut p, ch, kind == "keyDown")? }
+        return .None
+    }
+    let touch = pointer_kind(src) == "touch"
+    let slot = if touch { contact_slot(mut c.driver.input,wd_string(src,"id")?)? } else { 0 }
+    if source == "pointer" && !touch { take_place(mut c,src) }
+    if source == "pointer" && kind is "pointerDown" | "pointerUp" {
+        let button = j_at(a, "button").as_u64() ?? fail invalid_arg("Expected button")
+        if touch { contact_action(mut c,mut p,slot,kind,a)?; return .None }
+        c.driver.input.pen = pen_fields(src,a)
+        action_button(mut c, mut p, button, kind == "pointerDown")?
+        return .None
+    }
+    if !(source == "pointer" && kind == "pointerMove" || source == "wheel" && kind == "scroll") { fail invalid_arg("Invalid action type") }
+    let to = action_point(mut c, mut p, f, src, a, bidi, slot)?
+    let (x0,y0) = if touch { (c.driver.input.contacts[slot].x,c.driver.input.contacts[slot].y) } else { (c.driver.input.x,c.driver.input.y) }
+    let duration = if j_has(a,"duration") { j_at(a,"duration").as_u64() ?? fail invalid_arg("Invalid duration") } else { tick }
+    let g = Glide { source: index, step: a.clone(), x0, y0, x1: to.0, y1: to.1, duration: std.num.min(duration,60000) }
+    if g.duration == 0 { action_glide(mut c, mut p, src, mut g, 1.0)?; return .None }
+    .Some(g)
+}
+
+priv fn release_actions(mut c: Cdp, mut p: web.Page) fails { DriverError } {
+    while !c.driver.input.undo.is_empty() {
+        let item = c.driver.input.undo.pop() ?? break
+        match item {
+            .Key(ch) => action_key(mut c,mut p,ch,false)?
+            .Button(b) => action_button(mut c,mut p,b,false)?
+            .Touch(slot) => contact_action(mut c,mut p,slot,"pointerCancel",.Null)?
+        }
+    }
+    c.driver.input = ActionState {}
+}
+
+/// Start a tick: it lasts as long as its longest step.
+priv fn action_tick(mut c: Cdp, mut p: web.Page, mut run: ActionRun) -> u64 fails { DriverError } {
+    let delay: u64 = 0
+    let f = c.frame_of(run.frame) ?? fail no_window()
+    for i in 0..run.actions.len() {
+        let .Some(src) = run.actions.at_view(i) else { fail invalid_arg("Expected action source") }
+        let .Some(steps) = src.get_view("actions") else { fail invalid_arg("Missing actions") }
+        let .Some(step) = steps.at_view(run.tick) else { continue }
+        if j_has(step, "duration") {
+            let duration = j_at(step, "duration").as_u64() ?? fail invalid_arg("Invalid duration")
+            delay = std.num.max(delay, duration)
+        }
+    }
+    delay = std.num.min(delay,60000)
+    let glides: Vec<Glide> = []
+    for i in 0..run.actions.len() {
+        let src = j_item(run.actions,i)
+        let step = j_item(j_at(src,"actions"),run.tick)
+        if step.is_null() { continue }
+        if action_one(mut c, mut p, f, i, src, step, run.bidi, delay)? is .Some(g) { glides.push(g.clone()) }
+    }
+    run.glides = glides
+    run.began = std.perf.now_ns()
+    delay
+}
+
+priv fn j_item(v: std.json.Value, i: u64) -> std.json.Value { if v.at_view(i) is .Some(x) { x.to_owned() } else { .Null } }
+
+/// Take everything that moves on to where it should be by now.
+priv fn action_glides(mut c: Cdp, mut p: web.Page, mut run: ActionRun, now: u64) fails { DriverError } {
+    let on: Vec<Glide> = []
+    let list = std.mem.take(mut run.glides)
+    for g0 in list {
+        let g = g0.clone()
+        let part = std.num.min(now - run.began,g.duration * 1000000).to_f64() / (g.duration * 1000000).to_f64()
+        let src = j_item(run.actions,g.source)
+        action_glide(mut c, mut p, src, mut g, part)?
+        if part < 1.0 { on.push(g) }
+    }
+    run.glides = on
+}
+
+priv const FRAME_NS: u64 = 16_000_000
+
+priv fn action_check(mut c: Cdp, mut p: web.Page) {
+    if c.driver.runs.is_empty() || c.driver.runs[0].due > std.perf.now_ns() && c.driver.runs[0].deadline > std.perf.now_ns() { return }
+    let run = c.driver.runs.remove(0) ?? return
+    if std.perf.now_ns() >= run.deadline { control_fail(mut c, run.s, run.id, wd_error("timeout", "Actions timed out")); return }
+    for _i in 0..64 {
+        let now = std.perf.now_ns()
+        if !run.glides.is_empty() {
+            action_glides(mut c, mut p, mut run, now) catch { e => { p.host.enter(p.top); control_fail(mut c, run.s, run.id, e); return } }
+            if !run.glides.is_empty() { run.due = std.num.min(now + FRAME_NS,run.end); if run.due <= now { run.due = now + 1000000 }; break }
+        }
+        if now < run.end { run.due = run.end; break }
+        if run.tick == run.count { control_ok(mut c, run.s, run.id, if run.bidi { "{}" } else { "null" }); return }
+        let delay = action_tick(mut c, mut p, mut run) catch { e => { p.host.enter(p.top); control_fail(mut c, run.s, run.id, e); return } }
+        run.tick += 1
+        run.end = run.began + delay * 1000000
+        if delay > 0 { run.due = if run.glides.is_empty() { run.end } else { std.num.min(run.began + FRAME_NS,run.end) }; break }
+    }
+    // One after the other, as the standard has it: what comes later begins where this ends.
+    c.driver.runs.insert(0, move run) ?? ()
+}
+
+priv fn start_actions(mut c: Cdp, s: u32, id: i64, bidi: bool, v: std.json.Value, deadline: u64) fails { DriverError } {
+    let actions = j_at(v, "actions")
+    if !actions.is_array() || actions.len() > 64 { fail invalid_arg("Expected actions array") }
+    let count: u64 = 0
+    let ids: Vec<str> = []
+    for i in 0..actions.len() {
+        let .Some(src) = actions.at_view(i) else { fail invalid_arg("Expected action source") }
+        let name = wd_string(src, "id")?
+        if ids.contains(name) || !(j_str(src, "type") is "none" | "key" | "pointer" | "wheel") { fail invalid_arg("Invalid input source") }
+        ids.push(name)
+        let steps = j_at(src, "actions")
+        if !steps.is_array() || steps.len() > 10000 { fail invalid_arg("Invalid action sequence") }
+        validate_steps(src, steps, bidi)?
+        count = std.num.max(count, steps.len())
+    }
+    let frame = if bidi { j_str(v,"context") } else { c.driver.frame.clone() }
+    c.driver.runs.push(ActionRun { s, id, bidi, actions, frame, count, deadline })
+}

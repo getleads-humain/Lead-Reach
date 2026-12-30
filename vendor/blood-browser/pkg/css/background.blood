@@ -1,0 +1,290 @@
+namespace css
+
+priv fn absolute_url(base_url: str, url: str) -> str {
+    if base_url != "" && (try std.url.resolve(base_url, url)).ok() is .Some(u) { return u.text.clone() }
+    base.own(url)
+}
+priv fn absolutize(v: Val, base_url: str) -> Val {
+    match v {
+        // A fragment-only URL is a local reference even in an external
+        // stylesheet: the referenced SVG resource lives in the styled tree.
+        .Url(url) => if url.starts_with("#") { v.clone() } else { .Url(absolute_url(base_url, url)) }
+        .Seq(xs) => .Seq([absolutize(x, base_url) for x in xs])
+        .Commas(xs) => .Commas([absolutize(x, base_url) for x in xs])
+        .Fn { name, args } => .Fn { name, args: [absolutize(x, base_url) for x in args] }
+        _ => v.clone()
+    }
+}
+priv fn resolve_urls(mut block: Block, base_url: str) {
+    if base_url == "" { return }
+    for d in mut block.declarations {
+        if !d.value.contains("(") { continue }
+        for f in mut d.fields { f.v = absolutize(f.v, base_url) }
+    }
+}
+
+priv fn image_value(mut st: Styles, v: Val, cc: ColorCtx) -> Image {
+    if v is .Url(u) { return Image.Url(u.clone()) }
+    let .Fn { name, args } = v else { return Image.None }
+    if name is kw.IMAGE_SET | kw.IMAGE && !args.is_empty() { return image_value(mut st, args[0], cc) }
+    if name == kw.WEBKIT_GRADIENT { return old_picture(args, cc) }
+    if !is_gradient(name) { return Image.None }
+    let repeating = KW_NAMES[name].contains("repeating-")
+    let radial = KW_NAMES[name].contains("radial-")
+    let conic = KW_NAMES[name].contains("conic-")
+    let angle: f32 = if conic { 0.0 } else { 180.0 }
+    let dx: i8 = 0
+    let dy: i8 = 0
+    let circle = false
+    let size: u8 = 3
+    let rx = Len.Px(0.0)
+    let ry = rx
+    let x = Len.Pct(50.0)
+    let y = x
+    let space: Option<Space> = .None
+    let hue = kw.SHORTER
+    let stops: Vec<GradientStop> = []
+    for arg in args {
+        if arg is .Comma { continue }
+        let .Seq(xs) = arg else {
+            stops.push(GradientStop { color: base.TRANSPARENT, at: .Some(length(mut st, arg)), hint: true })
+            continue
+        }
+        if xs.is_empty() { continue }
+        if color_value(xs[0]) {
+            let paint = resolve_color(xs[0], cc)
+            let color = paint.c
+            let endpoint: Option<WideColor> = .None
+            if space is .Some(target) { endpoint = .Some(convert(widen(paint), target)) }
+            if xs.len() == 1 { stops.push(GradientStop { color, endpoint, hue, at: .None }) }
+            for j in 1..xs.len() { stops.push(GradientStop { color, endpoint, hue, at: .Some(length(mut st, xs[j])) }) }
+        } else {
+            for j in 0..xs.len() {
+                let item = xs[j]
+                match key(item) {
+                    kw.IN => if item is .Seq(method) && method.len() >= 2 {
+                        space = space_kw(key(method[1]))
+                        if method.len() >= 3 { hue = key(method[2]) }
+                    }
+                    kw.CIRCLE => circle = true
+                    kw.CLOSEST_SIDE | kw.CONTAIN => size = 0
+                    kw.CLOSEST_CORNER => size = 1
+                    kw.FARTHEST_SIDE => size = 2
+                    kw.LEFT => dx = -1
+                    kw.RIGHT => dx = 1
+                    kw.TOP => dy = -1
+                    kw.BOTTOM => dy = 1
+                    kw.AT if j + 1 < xs.len() => {
+                        x = length(mut st, pick(xs[j + 1], 0))
+                        y = length(mut st, pick(xs[j + 1], 1))
+                    }
+                    _ => {
+                        if item is .Dim { .. } | .Calc(_) {
+                            if !radial { angle = scalar(item) }
+                            else if size == 4 { ry = length(mut st, item) }
+                            else { rx = length(mut st, item); ry = rx; size = 4 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if stops.is_empty() { return Image.None }
+    if conic { return Image.Conic { angle, x, y, stops: move stops, repeating } }
+    if radial { return Image.Radial { circle, size, x, y, rx, ry, stops: move stops, repeating } }
+    if KW_NAMES[name].starts_with("-webkit-") { dx = -dx; dy = -dy }
+    let corner: Option<(i8, i8)> = .None
+    if dx != 0 && dy != 0 { corner = .Some((dx, dy)) }
+    else if dx == 1 { angle = 90.0 }
+    else if dx == -1 { angle = 270.0 }
+    else if dy == -1 { angle = 0.0 }
+    .Linear { angle, corner, stops: move stops, repeating }
+}
+priv fn color_value(v: Val) -> bool {
+    match v {
+        .Color(_) | .Wide(_) => true
+        .Kw(k) => color_kw(k).is_some()
+        .Fn { name, .. } => name is kw.RGB | kw.RGBA | kw.HSL | kw.HSLA | kw.HWB | kw.LAB | kw.LCH | kw.OKLAB | kw.OKLCH | kw.COLOR | kw.COLOR_MIX | kw.LIGHT_DARK | kw.CONTRAST_COLOR
+        _ => false
+    }
+}
+priv fn layer_item(v: Val, i: u64) -> view Val {
+    if v is .Commas(xs) && !xs.is_empty() { return xs[i % xs.len()] }
+    v
+}
+priv fn position_len(mut st: Styles, v: Val) -> Len {
+    if v is .Seq(xs) && xs.len() == 2 {
+        let l = length(mut st, xs[1])
+        if key(xs[0]) is kw.RIGHT | kw.BOTTOM {
+            match l {
+                .Px(x) => return Len.Calc { px: -x, pct: 100.0 }
+                .Pct(x) => return Len.Pct(100.0 - x)
+                .Calc { px, pct } => return Len.Calc { px: -px, pct: 100.0 - pct }
+                .Expr(i) => {
+                    // Keep the percentage base live until the fitted size is known.
+                    let whole = leaf(mut st, .Pct(100.0))
+                    let neg = expr(mut st, LenExpr.Mul(i, -1.0))
+                    return Len.Expr(expr(mut st, LenExpr.Add(whole, neg)))
+                }
+            }
+        }
+        return l
+    }
+    length(mut st, v)
+}
+pub fn composite_of(k: u16) -> Composite {
+    match k { kw.SUBTRACT => .Subtract, kw.INTERSECT => .Intersect, kw.EXCLUDE => .Exclude, _ => .Add }
+}
+priv fn build_layers(mut st: Styles, props: Fields, mask: bool, cc: ColorCtx) -> Vec<BgLayer> {
+    let first = if mask { prop.MASK_IMAGE } else { prop.BACKGROUND_IMAGE }
+    let count: u64 = 1
+    if read_field(props, first) is .Some(Val.Commas(xs)) { count = xs.len() }
+    let layers: Vec<BgLayer> = []
+    for i in 0..count {
+        let l = BgLayer { image: .None, x: .Pct(0.0), y: .Pct(0.0), size: .Auto,
+            repeat_x: .Repeat, repeat_y: .Repeat, origin: if mask { .BorderBox } else { .PaddingBox }, clip: .BorderBox }
+        let last = if mask { prop.MASK_CLIP } else { prop.BACKGROUND_CLIP }
+        for p in first..=last {
+            let .Some(list) = read_field(props, p) else { continue }
+            let v = layer_item(list, i)
+            if v is .Global(_) { continue }
+            let k = key(v)
+            match p {
+                prop.BACKGROUND_IMAGE | prop.MASK_IMAGE => l.image = image_value(mut st, v, cc)
+                prop.BACKGROUND_POSITION_X | prop.WEBKIT_MASK_POSITION_X => l.x = position_len(mut st, v)
+                prop.BACKGROUND_POSITION_Y | prop.WEBKIT_MASK_POSITION_Y => l.y = position_len(mut st, v)
+                prop.BACKGROUND_SIZE | prop.MASK_SIZE => {
+                    if k == kw.COVER { l.size = .Cover }
+                    else if k == kw.CONTAIN { l.size = .Contain }
+                    else {
+                        let h = Dim.Auto
+                        if v is .Seq(xs) && xs.len() > 1 { h = dimension(mut st, xs[1]) }
+                        l.size = .Dims { w: dimension(mut st, pick(v, 0)), h }
+                    }
+                }
+                prop.BACKGROUND_REPEAT | prop.MASK_REPEAT => {
+                    if k == kw.REPEAT_X { l.repeat_y = .NoRepeat }
+                    else if k == kw.REPEAT_Y { l.repeat_x = .NoRepeat }
+                    else { l.repeat_x = as_repeat(k); l.repeat_y = as_repeat(key(pick(v, 1))) }
+                }
+                prop.BACKGROUND_ATTACHMENT => l.fixed = k == kw.FIXED
+                prop.BACKGROUND_ORIGIN | prop.MASK_ORIGIN => l.origin = as_boxarea(k)
+                prop.BACKGROUND_CLIP | prop.MASK_CLIP => l.clip = as_boxarea(k)
+                _ => {}
+            }
+        }
+        if !mask && read_field(props, prop.BACKGROUND_BLEND_MODE) is .Some(modes) {
+            l.blend = blend_id(key(layer_item(modes, i)))
+        }
+        if mask && read_field(props, prop.MASK_COMPOSITE) is .Some(list) { l.composite = composite_of(key(layer_item(list, i))) }
+        layers.push(move l)
+    }
+    layers
+}
+
+priv fn layer_axis(s: Src, p: u16, start: u32, stop: u32) -> Option<Val> {
+    let i = start
+    let list: Vec<Val> = []
+    let x = p == prop.BACKGROUND_POSITION_X
+    loop {
+        skip_ws(s,mut i,stop)
+        if i >= stop { return .None }
+        if s.toks[i].kind is .Ident {
+            let k = tok_kw(s,i)
+            let side = if x { k is kw.LEFT | kw.RIGHT } else { k is kw.TOP | kw.BOTTOM }
+            let logical = if x { k is kw.X_START | kw.X_END } else { k is kw.Y_START | kw.Y_END }
+            if !side && !logical && k != kw.CENTER { return .None }
+            i += 1
+            skip_ws(s,mut i,stop)
+            if side && i < stop && !(s.toks[i].kind is .Comma) {
+                list.push(.Seq([.Kw(k),parse_type(s,ty.LP,mut i,stop,0)?]))
+            } else { list.push(.Kw(k)) }
+        } else { list.push(parse_type(s,ty.LP,mut i,stop,0)?) }
+        skip_ws(s,mut i,stop)
+        if i == stop { break }
+        if !eat_comma(s,mut i,stop) { return .None }
+    }
+    .Some(Val.Commas(move list))
+}
+
+priv fn canonical_layer(p: u16, v: Val) -> Option<Val> {
+    if v is .Commas(xs) {
+        let out: Vec<Val> = []
+        for x in xs { out.push(canonical_layer(p,x)?) }
+        return .Some(Val.Commas(move out))
+    }
+    // A second `auto` goes without saying.
+    if p == prop.BACKGROUND_SIZE || p == prop.MASK_SIZE {
+        if v is .Seq(xs) && xs.len() == 2 && key(xs[1]) == kw.AUTO { return .Some(xs[0].clone()) }
+    }
+    if p == prop.BACKGROUND_REPEAT && v is .Seq(xs) && xs.len() == 2 {
+        let a = key(xs[0])
+        let b = key(xs[1])
+        if a == b { return .Some(Val.Kw(a)) }
+        if a == kw.REPEAT && b == kw.NO_REPEAT { return .Some(Val.Kw(kw.REPEAT_X)) }
+        if b == kw.REPEAT && a == kw.NO_REPEAT { return .Some(Val.Kw(kw.REPEAT_Y)) }
+    }
+    if p == prop.BOX_SHADOW && v is .Seq(xs) {
+        let out: Vec<Val> = []
+        let inset = false
+        let lengths: u32 = 0
+        for x in xs {
+            if color_value(x) { out.push(x.clone()) }
+            if key(x) == kw.INSET { inset = true }
+        }
+        for x in xs {
+            if x is .Dim { .. } | .Calc(_) {
+                if lengths == 2 {
+                    if x is .Dim { v: blur, .. } { if blur < 0.0 { return .None } }
+                }
+                lengths += 1
+                out.push(x.clone())
+            }
+        }
+        if inset { out.push(.Kw(kw.INSET)) }
+        return .Some(Val.Seq(move out))
+    }
+    .Some(v.clone())
+}
+
+priv fn axis_text(v: Val) -> str {
+    if v is .Commas(xs) { return std.text.join([axis_text(x) for x in xs], ", ") }
+    if v is .Seq(pair) && pair.len() == 2 {
+        if key(pair[0]) is kw.LEFT | kw.TOP { return val_text(pair[1]) }
+        if pair[1] is .Dim { v: n, u: .Pct } { return "${num_text(100.0 - n)}%" }
+        if pair[1] is .Dim { v: n, u: .Px } {
+            if n == 0.0 { return "100%" }
+            if n < 0.0 { return "calc(100% + ${num_text(-n)}px)" }
+            return "calc(100% - ${num_text(n)}px)"
+        }
+    }
+    match key(v) {
+        kw.CENTER => "50%"
+        kw.TOP | kw.LEFT => "0%"
+        kw.RIGHT | kw.BOTTOM => "100%"
+        _ => val_text(v)
+    }
+}
+
+priv fn parse_clip(s:Src, start:u32, z:u32) -> Option<Val> {
+    let i = start
+    let layers:Vec<Val> = []
+    loop {
+        skip_ws(s,mut i,z)
+        if i >= z || !(s.toks[i].kind is .Ident) { return .None }
+        let k = tok_kw(s,i)
+        if !(k is kw.BORDER_BOX | kw.PADDING_BOX | kw.CONTENT_BOX | kw.BORDER_AREA | kw.TEXT) { return .None }
+        i += 1
+        skip_ws(s,mut i,z)
+        if i < z && s.toks[i].kind is .Ident {
+            let other = tok_kw(s,i)
+            if !((k == kw.TEXT && other == kw.BORDER_AREA) || (k == kw.BORDER_AREA && other == kw.TEXT)) { return .None }
+            layers.push(.Seq([.Kw(kw.BORDER_AREA),.Kw(kw.TEXT)]))
+            i += 1
+            skip_ws(s,mut i,z)
+        } else { layers.push(.Kw(k)) }
+        if i == z { break }
+        if !eat_comma(s,mut i,z) { return .None }
+    }
+    .Some(Val.Commas(move layers))
+}

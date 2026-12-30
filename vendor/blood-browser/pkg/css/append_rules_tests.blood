@@ -1,0 +1,154 @@
+namespace css
+
+test "append_rules: incremental indexing preserves generation and matches style_all" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    let body = d.create_element("body")
+    let box = d.create_element("div")
+    let item = d.create_element("span")
+    let other = d.create_element("p")
+    d.append(d.root, html)
+    d.append(html, body)
+    d.append(body, box)
+    d.append(box, item)
+    d.append(body, other)
+    d.set_attr(box, base.atom.CLASS, "card")
+    d.set_attr(item, base.atom.CLASS, "label hit")
+    d.set_attr(other, base.atom.CLASS, "untouched")
+
+    let e = Engine.new(Media { width: 800.0, height: 600.0 })
+    e.set_sheets([parse_sheet(".card { padding: 4px } .untouched { color: green }", "")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let gen0 = e.generation
+    let untouched_style = st.of_node[other.ix]
+
+    assert e.can_append_rules(d.quirks)
+    assert e.can_append_sheet(0)
+
+    // Append class rule, higher-specificity override, pseudo-element, and hover rule.
+    let batch1 = parse_sheet("""
+        .hit { color: red; width: 40px }
+        .card .hit { width: 65px }
+        .hit::before { content: "ok"; color: blue }
+        .hit:hover { height: 22px }
+    """, "")
+    e.append_rules(0, move batch1.rules, move batch1.at_rules)
+    assert e.generation == gen0
+    e.restyle(mut d, mut st)
+    assert e.generation == gen0
+    assert st.of_node[other.ix] == untouched_style
+    assert computed_text(st, item, .None, "color") == "rgb(255, 0, 0)"
+    assert computed_text(st, item, .None, "width") == "65px"
+    assert computed_text(st, item, .Before, "color") == "rgb(0, 0, 255)"
+    assert computed_text(st, item, .None, "height") == "auto"
+    assert first_difference(d, st, e.style_all(mut d)) == ""
+
+    // Hover state change after incremental append must invalidate via indexed state/reads.
+    d.nodes[item.ix].flags |= dom.F_HOVER
+    d.note_state(item, true)
+    e.restyle(mut d, mut st)
+    assert computed_text(st, item, .None, "height") == "22px"
+    assert first_difference(d, st, e.style_all(mut d)) == ""
+    d.changes.clear()
+
+    // Cascade order: later appended rule with equal specificity overrides earlier rule.
+    let batch2 = parse_sheet(".card .hit { width: 90px } .untouched { margin-left: 7px }", "")
+    e.append_rules(0, move batch2.rules, move batch2.at_rules)
+    e.restyle(mut d, mut st)
+    assert e.generation == gen0
+    assert computed_text(st, item, .None, "width") == "90px"
+    assert computed_text(st, other, .None, "margin-left") == "7px"
+    assert first_difference(d, st, e.style_all(mut d)) == ""
+}
+
+test "append_rules: media queries, relational selectors, universal rules and namespace guard" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    let body = d.create_element("body")
+    let wrap = d.create_element("section")
+    let a = d.create_element("div")
+    let b = d.create_element("p")
+    d.append(d.root, html)
+    d.append(html, body)
+    d.append(body, wrap)
+    d.append(wrap, a)
+    d.append(wrap, b)
+    d.set_attr(wrap, base.atom.CLASS, "wrap")
+    d.set_attr(a, base.atom.CLASS, "lead")
+
+    let e = Engine.new(Media { width: 800.0, height: 600.0 })
+    e.set_sheets([parse_sheet(".wrap { padding: 2px }", "")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let gen0 = e.generation
+
+    // Active and inactive @media rules plus relational :has() and descendant wildcard.
+    let batch = parse_sheet("""
+        @media (min-width: 500px) { .lead { width: 33px } }
+        @media (max-width: 400px) { .lead { width: 77px } }
+        section:has(.lead) { height: 50px }
+        .wrap * { margin-top: 3px }
+    """, "")
+    e.append_rules(0, move batch.rules, move batch.at_rules)
+    e.restyle(mut d, mut st)
+    assert e.generation == gen0
+    assert computed_text(st, a, .None, "width") == "33px"
+    assert computed_text(st, wrap, .None, "height") == "50px"
+    assert computed_text(st, b, .None, "margin-top") == "3px"
+    assert first_difference(d, st, e.style_all(mut d)) == ""
+
+    // Removing .lead must trigger :has() invalidation recorded by append_rules.
+    d.remove_attr(a, base.atom.CLASS, .None)
+    e.restyle(mut d, mut st)
+    assert computed_text(st, wrap, .None, "height") == "auto"
+    assert first_difference(d, st, e.style_all(mut d)) == ""
+    d.changes.clear()
+
+    // Re-add .lead and shrink viewport so the previously inactive @media rule activates.
+    d.set_attr(a, base.atom.CLASS, "lead")
+    e.media.width = 320.0
+    assert !e.can_append_rules(d.quirks)
+    e.restyle(mut d, mut st)
+    assert computed_text(st, a, .None, "width") == "77px"
+    assert first_difference(d, st, e.style_all(mut d)) == ""
+
+    // Sheets with @namespace must not advertise incremental append eligibility.
+    let e_ns = Engine.new(Media { width: 800.0, height: 600.0 })
+    e_ns.set_sheets([parse_sheet("@namespace svg url(http://www.w3.org/2000/svg); div { color: red }", "")])
+    let _ = e_ns.style_all(mut d)
+    assert !e_ns.can_append_sheet(0)
+}
+
+test "append_rules: shadow tree sheet stays scoped and invalidates shadow host" {
+    let d = dom.Document.new()
+    let outer = d.create_element("p")
+    let host = d.create_element("div")
+    d.append(d.root, outer)
+    d.append(d.root, host)
+    let shadow = d.create_shadow(host, 0)
+    let inner = d.create_element("p")
+    d.set_attr(inner, base.atom.CLASS, "inside")
+    d.append(shadow, inner)
+
+    let sh = parse_sheet(".inside { color: green }", "")
+    sh.in_tree(shadow)
+    let e = Engine.new(Media { width: 800.0, height: 600.0 })
+    e.discover_shadow_styles = false
+    e.set_sheets([move sh])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let gen0 = e.generation
+
+    let extra = parse_sheet(".inside { width: 44px; color: red } p { margin-left: 5px } :host { height: 19px }", "")
+    e.append_rules(0, move extra.rules, move extra.at_rules)
+    e.restyle(mut d, mut st)
+    assert e.generation == gen0
+    assert computed_text(st, inner, .None, "width") == "44px"
+    assert computed_text(st, inner, .None, "color") == "rgb(255, 0, 0)"
+    assert computed_text(st, inner, .None, "margin-left") == "5px"
+    assert computed_text(st, host, .None, "height") == "19px"
+    // Outer document <p> must NOT be affected by the shadow-scoped sheet.
+    assert computed_text(st, outer, .None, "margin-left") == "0px"
+    assert first_difference(d, st, e.style_all(mut d)) == ""
+}

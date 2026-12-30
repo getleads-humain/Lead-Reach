@@ -1,0 +1,24 @@
+#!/bin/bash
+# Client tooling only; no model, browser download or AI account.
+set -eu
+cd "$(dirname "$0")/../.."
+BIN=$(realpath "${1:?pass the blood-browser executable}")
+test -x "$BIN"
+if [ ! -x out/mcp-python/bin/python ] || [ ! -x tests/mcp/node_modules/.bin/mcp-inspector ]; then
+  timeout 420 tests/mcp/setup.sh
+fi
+timeout 35 node tests/mcp/client.mjs "$BIN"
+timeout 70 python3 tests/mcp/transport.py "$BIN"
+timeout 35 out/mcp-python/bin/python tests/mcp/python_http.py "$BIN"
+timeout 20 python3 tests/mcp/rpc.py "$BIN"
+timeout 80 out/mcp-python/bin/python tests/mcp/flows.py "$BIN"
+timeout 25 tests/mcp/node_modules/.bin/mcp-inspector --cli "$BIN" mcp --method tools/list >out/mcp-inspector-list.json
+timeout 25 tests/mcp/node_modules/.bin/mcp-inspector --cli "$BIN" mcp --method tools/call --tool-name evaluate --tool-arg 'expression=6*7' >out/mcp-inspector-call.json
+python3 - <<'PY'
+import json
+a=json.load(open("out/mcp-inspector-list.json"))
+b=json.load(open("out/mcp-inspector-call.json"))
+assert len(a["tools"])==24 and not b["isError"] and b["content"][0]["text"].endswith("42")
+print("Inspector CLI listed 24 tools and evaluated 6*7")
+PY
+if [ "${2:-}" = --configs ]; then timeout 85 python3 tests/mcp/configs.py "$BIN"; fi

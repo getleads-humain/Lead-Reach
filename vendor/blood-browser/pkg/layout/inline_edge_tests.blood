@@ -1,0 +1,41 @@
+namespace layout
+
+test "a block splitting an inline only sees the adjoining edge on each line" {
+    for rtl in [false,true] {
+        for left in [false,true] {
+            let p = page()
+            if rtl { p.s.texts[0].direction = .Rtl }
+            let root = add(mut p,0,style(.Block))
+            let link = style(.Inline)
+            if left { link.padding[3] = .Px(7.0) }
+            else { link.margin[1] = .Len(.Px(7.0)) }
+            let a = element(mut p,root,"a",move link)
+            let _ = words(mut p,a," ")
+            let middle = add(mut p,a,sized(150.0,30.0))
+            let _ = words(mut p,a," ")
+            let t = solve(p)
+            assert rect(t,middle).y == (if left != rtl { 20.0 } else { 0.0 })
+            assert rect(t,root).h == 50.0
+        }
+    }
+}
+
+test "the trailing inline edge after a block clears a float only if it cannot fit" {
+    for w in [190.0f32,191.0f32,200.0f32] {
+        let p = page()
+        let root = add(mut p,0,style(.Block))
+        let s = style(.FlowRoot)
+        s.width = px(200.0)
+        let container = add(mut p,root,move s)
+        let link = style(.Inline)
+        link.margin[1] = .Len(.Px(10.0))
+        let a = element(mut p,container,"a",move link)
+        let inner = add(mut p,a,style(.Block))
+        let item = sized(w,55.0)
+        item.float = .Left
+        let child = add(mut p,inner,move item)
+        let t = solve(p)
+        assert rect(t,child).y == 0.0
+        assert rect(t,container).h == (if w > 190.0 { 75.0 } else { 55.0 })
+    }
+}

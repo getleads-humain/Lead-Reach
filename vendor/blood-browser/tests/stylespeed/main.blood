@@ -1,0 +1,153 @@
+namespace stylespeed
+
+// Compare by node, not by pool index: the degree of sharing may change.
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 { (h ^ x) * 1099511628211 }
+
+priv fn digest(h: u64, bytes: [u8]) -> u64 {
+    let v = mix(h, bytes.len())
+    for b in bytes { v = mix(v, b.to_u64()) }
+    v
+}
+
+priv fn style_hash(st: css.Styles, n: u32, p: css.Pseudo, id: u32, mut seen: Map<u32,u64>) -> u64 {
+    if seen.get_view(id) is .Some(x) { return x.to_owned() }
+    let h: u64 = 0
+    for i in 0..css.COMPUTED_COUNT {
+        h = digest(h, css.computed_text(st, base.NodeId { ix:n }, p, css.computed_name(i)))
+    }
+    // Visit every effective name in the observable CSSOM order on BOTH
+    // builds. Storage order of the inherited maps is not a CSS property.
+    for key in css.custom_props(st,id) {
+        h = digest(h, key)
+        h = digest(h, css.computed_text(st, base.NodeId { ix:n }, p, key))
+    }
+    seen.insert(id,h)
+    h
+}
+
+priv fn snapshot(st: css.Styles, t: layout.Tree, canonical: bool) -> str {
+    let seen: Map<u32,u64> = Map.new()
+    let h: u64 = 0
+    for i in 0..st.of_node.len().to_u32() {
+        let id = st.of_node[i]
+        if id != css.NO_STYLE { h = mix(mix(h,i.to_u64()),style_hash(st,i,.None,id,mut seen)) }
+    }
+    let pseudo_keys: Vec<(u32,css.Pseudo)> = st.pseudos.keys_view().to_vec()
+    // Partial restyles reinsert entries. Only the comparison of incremental
+    // and full passes needs canonical order; keep the original static hashes.
+    if canonical {
+        pseudo_keys.sort_by { a,b => if a.0 == b.0 { std.text.show(a.1).cmp(std.text.show(b.1)) } else { a.0.cmp(b.0) } }
+    }
+    for k in pseudo_keys {
+        let id = st.pseudos.get(k) ?? continue
+        h = mix(digest(h,"$k"),style_hash(st,k.0,k.1,id,mut seen))
+    }
+    let g = digest(0,t.text.view_of())
+    for b in t.boxes {
+        g = digest(g,"${b.node} ${b.kind} ${b.pseudo} ${b.origin} ${b.parent} ${b.lines_from} ${b.lines_to}")
+        for v in [b.x,b.y,b.w,b.h,b.baseline,b.last_baseline,b.scroll_w,b.scroll_h,b.scroll_x,b.scroll_y] {
+            g = mix(g,std.f32.to_bits(v).to_u64())
+        }
+        for e in [b.border,b.margin,b.padding] {
+            for v in [e.t,e.r,e.b,e.l] { g = mix(g,std.f32.to_bits(v).to_u64()) }
+        }
+    }
+    for l in t.lines { g = digest(g,"$l") }
+    for f in t.frags { g = digest(g,"$f") }
+    for r in t.runs {
+        g = digest(g,"${r.face} ${r.size} ${r.width} ${r.rtl} ${r.synth_bold} ${r.synth_italic}")
+        for glyph in r.glyphs { g = digest(g,"$glyph") }
+    }
+    "style=$h geometry=$g"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 { return 2 }
+    let bytes = std.sys.Fs.read(args[0]) ?? return 3
+    let count = std.num.parse_u64(args[1]) ?? return 4
+    let db = fonts.FontDb.new()
+    let mode = if args.len() > 2 && args[2].starts_with("--") { args[2].clone() } else { "" }
+    if mode == "--pixels" {
+        let im = image.decode(bytes,image.Caps { max_pixels:16777216,max_chunks:1024 }) ?? return 11
+        let bitmap = raster.Bitmap { w:im.w,h:im.h,px:move im.pixels }
+        return encode(bitmap,count)
+    }
+    if mode == "--parse" {
+        for i in 0..=count {
+            let at = std.sys.Clock.now()
+            let doc = html.parse(bytes,html.Options { charset:"utf-8" })
+            let elapsed = std.sys.Clock.now()-at
+            std.sys.Stdio.write_out("parse $elapsed ${doc.nodes.len()}\n") ?? return 6
+        }
+        return 0
+    }
+    let from:u64 = if mode == "" { 2 } else { 3 }
+    for i in from..args.len() {
+        let file = std.sys.Fs.read(args[i]) ?? return 5
+        db.add_file(args[i],move file)
+    }
+    let start = std.sys.Clock.now()
+    let doc = html.parse(bytes,html.Options { charset:"utf-8" })
+    let parsed = std.sys.Clock.now()
+    if mode == "--sheets" {
+        // Extract once. Do not charge destruction of the previous index
+        // or inline stylesheet text extraction to the next cold pass.
+        let texts:Vec<str> = []
+        for i in 0..doc.nodes.len().to_u32() {
+            if doc.nodes[i].name == base.atom.STYLE { texts.push(doc.text_content(base.NodeId { ix:i })) }
+        }
+        for i in 0..=count {
+            let engine = css.Engine.new(css.Media { width:1280.0, height:720.0 })
+            let a = std.sys.Clock.now()
+            let author:Vec<css.Sheet> = []
+            let rules:u64 = 0
+            for source in texts {
+                let sheet = css.parse_sheet(source,"")
+                rules += sheet.rules.len()
+                author.push(move sheet)
+            }
+            let b = std.sys.Clock.now()
+            engine.set_sheets(move author)
+            let c = std.sys.Clock.now()
+            std.sys.Stdio.write_out("sheets ${b-a} ${c-b} $rules\n") ?? return 6
+        }
+        return 0
+    }
+    let e = css.Engine.new(css.Media { width:1280.0, height:720.0 })
+    let ua = std.sys.Clock.now()
+    let sheets: Vec<css.Sheet> = []
+    for i in 0..doc.nodes.len().to_u32() {
+        if doc.nodes[i].name == base.atom.STYLE {
+            sheets.push(css.parse_sheet(doc.text_content(base.NodeId { ix:i }),""))
+        }
+    }
+    e.set_sheets(move sheets)
+    let ready = std.sys.Clock.now()
+    std.sys.Stdio.write_out("setup ${parsed-start} ${ua-parsed} ${ready-ua} ${doc.nodes.len()}\n") ?? return 6
+    if mode != "" && mode != "--png" && mode != "--stages" { return mutate(mut doc,mut e,mut db,count,mode) }
+    for i in 0..=count {
+        let a = std.sys.Clock.now()
+        let st = e.style_all(mut doc)
+        let b = std.sys.Clock.now()
+        let tree = layout.run(doc,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:1280.0,h:720.0 } })
+        let c = std.sys.Clock.now()
+        std.sys.Stdio.write_out("iter ${b-a} ${c-b} ${st.pool.len()} ${tree.boxes.len()}\n") ?? return 6
+        if mode == "--png" || mode == "--stages" {
+            if tree.boxes.len() > 0 { tree.boxes[0].style = 0 }
+            let draw = std.sys.Clock.now()
+            let bm = paint.render(tree,doc,st,mut db,paint.Images.new(),paint.Options { clip:base.Rect { x:0.0,y:0.0,w:1280.0,h:720.0 } })
+            if mode == "--stages" {
+                let painted = std.sys.Clock.now()
+                let png = paint.png_balanced(move bm) ?? return 10
+                let encoded = std.sys.Clock.now()
+                std.sys.Stdio.write_out("stages ${painted-draw} ${encoded-painted} ${png.len()} ${digest(0,png)}\n") ?? return 6
+                return 0
+            }
+            return encode(bm,count)
+        }
+        if count == 0 { std.sys.Stdio.write_out("check ${snapshot(st,tree,false)}\n") ?? return 6 }
+    }
+    0
+}

@@ -1,0 +1,218 @@
+/// A page process: this same executable, started by the pool with its end of a socket pair as
+/// descriptor 0. It reads a job, renders it, writes the output and waits for the next. A page that
+/// traps, spins or eats memory takes down this process and nothing else.
+namespace app
+
+/// The first argument that selects this mode. Not in `--help`.
+pub const WORKER_ARG: str = "__worker"
+
+/// The few system calls the service and its workers need that `std.sys` doesn't offer on plain
+/// descriptor numbers.
+pub shareable extern service Sys {
+    @target(os: "windows")
+    fn resolve_root(der: [u8]) -> i32 = "blood_windows_chain";
+    @target(os: "linux")
+    fn parent_pid() -> i32 = "getppid";
+    @target(os: "linux")
+    fn own_pid() -> i32 = "getpid";
+    @target(os: "linux")
+    fn split_page() -> i32 = "fork";
+    @target(os: "linux")
+    fn duplicate(fd: i32, to: i32) -> i32 = "dup2";
+    @target(os: "linux")
+    fn local_stream(domain: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    @target(os: "linux")
+    fn local_bind(fd: i32, addr: PageAddress, size: u32) -> i32 = "bind";
+    @target(os: "linux")
+    fn local_listen(fd: i32, backlog: i32) -> i32 = "listen";
+    @target(os: "linux")
+    fn local_connect(fd: i32, addr: PageAddress, size: u32) -> i32 = "connect";
+    @target(os: "linux")
+    fn local_accept(fd: i32, addr: u64, size: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+    @target(os: "linux")
+    fn peer_cred(fd: i32, level: i32, option: i32, mut cred: PagePeer, mut size: PagePeerSize) -> i32 = "getsockopt";
+    @target(os: "linux")
+    fn getcpuclockid(pid:i32,mut clock:i32) -> i32 = "clock_getcpuclockid";
+    @target(os: "linux")
+    fn gettime(clock:i32,mut time:CpuTime) -> i32 = "clock_gettime";
+    @target(os: "linux")
+    fn memfd_create(name:std.ffi.CStr,flags:u32) -> i32 fails { std.os.Errno } = "memfd_create";
+    @target(os: "linux")
+    fn relay_pipe(mut fds:RawPipe,flags:i32) -> i32 fails { std.os.Errno } = "pipe2";
+    @target(os: "linux")
+    fn splice(input:i32,off_in:u64,output:i32,off_out:u64,len:u64,flags:u32) -> i64 fails { std.os.Errno } = "splice";
+    @target(os: "linux")
+    fn sendfile(output:i32,input:i32,mut offset:i64,count:u64) -> i64 fails { std.os.Errno } = "sendfile";
+    fn getpagesize() -> i32 = "getpagesize";
+    @target(os: "macos")
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, mut info: TaskInfo, size: i32) -> i32 = "proc_pidinfo";
+    @target(os: "linux")
+    fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
+    fn setrlimit(what: i32, limit: Rlimit) -> i32 = "setrlimit";
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn recv(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn send(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+@derive(Copy) @repr(C)
+pub struct Rlimit { cur: u64, max: u64 }
+
+/// Darwin sys/proc_info.h: proc_taskinfo starts with two byte counts,
+/// followed by four more uint64_t and twelve int32_t fields.
+@derive(Copy) @repr(C)
+pub struct TaskInfo { virtual_bytes: u64, resident_bytes: u64, rest: [u64; 10] }
+
+const MSG_NOSIGNAL: i32 = if std.os.target() is .MacOs { 0x80000 } else { std.os.MSG_NOSIGNAL }
+const MSG_DONTWAIT: i32 = if std.os.target() is .Linux { 0x40 } else { 0x80 }
+const PR_SET_PDEATHSIG: i32 = 1
+const PR_SET_DUMPABLE: i32 = 4
+const PR_SET_NO_NEW_PRIVS: i32 = 38
+const RLIMIT_DATA: i32 = 2
+const RLIMIT_CORE: i32 = 4
+
+/// Fills `into` from descriptor 0. False at end of input or on an error.
+priv fn read_full(mut into: [u8]) -> bool needs { Sys } {
+    let at: u64 = 0
+    while at < into.len() {
+        let n: i64 = try { Sys.read(0, mut into[at..])? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
+        if n == -2 { continue }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn write_full(bytes: [u8]) -> bool needs { Sys } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n: i64 = try { Sys.send(0, bytes[at..], MSG_NOSIGNAL)? } catch { std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 } }
+        if n == -2 { continue }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn write_frame(body: [u8]) -> bool needs { Sys } {
+    // A worker has one writer. The pool already accepts split headers and
+    // short reads; don't allocate and copy another entire large PNG merely
+    // to prepend four bytes. Coalesce small answers to save a system call.
+    if body.len() >= 16_384 {
+        let header: [u8; 4] = [0; 4]
+        std.bytes.store_u32_le_slice(mut header, 0, body.len().to_u32())
+        return write_full(header) && write_full(body)
+    }
+    let b = std.bytes.Bytes.with_capacity(body.len() + 4)
+    b.push_u32_le(body.len().to_u32())
+    b.push_bytes(body)
+    write_full(b)
+}
+
+/// Keep the large body in its original allocation. Only the two
+/// length fields and the JSON metadata need to be assembled.
+priv fn write_answer(o:Output) -> bool needs { Sys } {
+    if o.body.len() < 16384 { return write_frame(o.encode()) }
+    let head = output_head(o)
+    let size = 4+head.len()+o.body.len()
+    if size > MAX_FRAME { return false }
+    let prefix = std.bytes.Bytes.with_capacity(8+head.len())
+    prefix.push_u32_le(size.to_u32())
+    prefix.push_u32_le(head.len().to_u32())
+    prefix.push_str(head)
+    write_full(prefix) && write_full(o.body)
+}
+
+/// The longest frame either side accepts, whatever the limits say: lengths are 32 bits.
+const MAX_FRAME: u64 = 0xF000_0000
+
+/// Serves jobs until the pool closes the other end. `args` are the output limit and the hard memory
+/// limit in bytes.
+pub fn worker_main(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.sys.Env, Sys, jsjit.Native } {
+    let max_output = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+    let hard = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
+    if max_output == 0 {
+        std.sys.Stdio.eprintln("$WORKER_ARG is how blood-browser starts its own page processes; run blood-browser help")
+        return 2
+    }
+    worker_limits(hard)
+    if args.len()>3 && args[3]=="warm" {
+        let scripts = std.sys.Env.var("BLOOD_JS_CACHE") != .Some("0")
+        let replay = std.sys.Env.var("BLOOD_REPLAY_TASKS") == .Some("1")
+        let timezone = std.sys.Env.var("TZ") ?? ""
+        let mode = std.sys.Env.var("BLOOD_JS_JIT") ?? ""
+        return net.with_io(net.Config {}, { move io => page_loop(move io,max_output,scripts,replay,timezone,mode) })
+    }
+    // An empty frame says we are up.
+    if !write_frame([]) { return 0 }
+    let head: [u8; 4] = [0; 4]
+    let fonts = web.WorkerFonts.new(true)
+    loop {
+        if !read_full(mut head) { return 0 }
+        let n = std.bytes.load_u32_le(head, 0).to_u64()
+        if n == 0 || n > MAX_FRAME { return 1 }
+        let frame = std.bytes.Bytes.zeroed(n)
+        if !read_full(mut frame.slice_mut(0, n)) { return 0 }
+        let out = try {
+            let text = std.bytes.Bytes.into_str(move frame)?
+            let job = Job.decode(text)?
+            render_assigned(job, mut fonts)
+        } catch { std.Malformed { .. } | BadFrame {} => Output.failed(.BadJob, "the job didn't decode") }
+        if out.body.len() > max_output {
+            out = Output.failed(.TooLarge, "the result is ${out.body.len()} bytes, over the limit of $max_output")
+        }
+        if !write_answer(out) { return 0 }
+    }
+}
+
+priv fn page_loop(move pipe:net.Handle,max_output:u64,scripts:bool,replay:bool,timezone:str,mode:str) -> u8 needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Sys, jsjit.Native } {
+    let io = move pipe
+    let head: [u8; 4] = [0; 4]
+    let fonts = web.WorkerFonts.new(true)
+    fonts.allow_scripts = scripts
+    fonts.replay_tasks = replay
+    fonts.prime(css.UaCache.parse())
+    let code:u8 = 0
+    if write_frame([]) {
+        loop {
+            if !read_full(mut head) { break }
+            let n = std.bytes.load_u32_le(head, 0).to_u64()
+            if n == 0 || n > MAX_FRAME { code = 1; break }
+            let frame = std.bytes.Bytes.zeroed(n)
+            if !read_full(mut frame.slice_mut(0, n)) { break }
+            let parsed: Option<Job> = try {
+                let text = std.bytes.Bytes.into_str(move frame)?
+                Job.decode(text)?
+            }
+            let out = if move parsed is .Some(job) {
+                let zone = if job.timezone.is_empty() { timezone.clone() } else { job.timezone.clone() }
+                let (o,next) = render_pooled(job,zone,move io,mut fonts,mode)
+                io = move next
+                move o
+            } else { Output.failed(.BadJob, "the job didn't decode") }
+            if out.body.len() > max_output {
+                out = Output.failed(.TooLarge, "the result is ${out.body.len()} bytes, over the limit of $max_output")
+            }
+            if !write_answer(out) { break }
+        }
+    }
+    io.close()
+    code
+}
+
+/// Darwin has no PR_SET_PDEATHSIG: a closed socket ends the worker
+/// between jobs. RSS enforcement stays in the supervisor on both OSes.
+priv fn worker_limits(hard: u64) needs { Sys } {
+    let _ = Sys.setrlimit(RLIMIT_CORE, Rlimit { cur: 0, max: 0 })
+    if std.os.target() is .Linux {
+        // Die with the service even while a script runs, leave no core files with page contents in them,
+        // and never gain privileges.
+        let _ = Sys.prctl(PR_SET_PDEATHSIG, 9, 0, 0, 0)
+        let _ = Sys.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+        // The pool watches resident memory and reports what it kills. This is the backstop for memory
+        // that grows faster than it looks.
+        if hard > 0 { let _ = Sys.setrlimit(RLIMIT_DATA, Rlimit { cur: hard, max: hard }) }
+    }
+}

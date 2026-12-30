@@ -1,0 +1,65 @@
+/// A fresh Windows profile populates trusted roots lazily. Ask the OS to build
+/// the missing end of a chain in a bounded child, without stalling the I/O loop.
+/// Success only triggers a new handshake using the updated system trust store.
+namespace net
+
+priv linear struct RootCheck {
+    group: u32
+    until_ns: u64
+    child: std.sys.IoChild
+}
+
+pub fn Io.check_root(mut io: Io, ci: u32, der: Vec<u8>) -> bool
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll } {
+    let c = ci.to_u64()
+    let g = io.conns[c].group
+    if g == NONE || io.conns[c].via != .Direct || der.is_empty() || der.len() > 16384 { return false }
+    let gi = g.to_u64()
+    if io.groups[gi].root_pending { io.conn_shut(ci, false); return true }
+    // A fetched intermediate can change the chain tip. Retry each distinct chain only once.
+    let fingerprint = std.crypto.sha256(der)
+    if io.groups[gi].root_attempts.len() >= 3 || io.groups[gi].root_attempts.contains(fingerprint) { return false }
+    if io.root_checks.len_linear() >= 8 || io.groups[gi].waiting.is_empty() { return false }
+    let exe = std.sys.Process.self_path() ?? return false
+    let cmd = std.sys.argv_command([move exe, "__windows_root", std.enc.base64_str(der, .Standard)])
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false }
+    let child = std.sys.spawn_io(cmd, opts) ?? return false
+    io.root_checks.push_linear(RootCheck { group: g, until_ns: io.now + 3 * SEC, child: move child })
+    io.groups[gi].root_attempts.push(fingerprint)
+    io.groups[gi].root_pending = true
+    io.conn_shut(ci, false)
+    true
+}
+
+pub fn Io.poll_roots(mut io: Io) needs { std.sys.Process, std.sys.Fs, std.sys.TlsRoots } {
+    let pending = std.mem.replace(mut io.root_checks, Vec.new_linear<RootCheck>())
+    while move (try pending.pop_linear()) is .Ok(check) {
+        let g = check.group
+        let gi = g.to_u64()
+        let active = false
+        for j in io.groups[gi].waiting {
+            if io.jobs[j.to_u64()].end_ns > io.now && io.jobs[j.to_u64()].idle_ns > io.now { active = true; break }
+        }
+        let refresh = false
+        if active && io.now < check.until_ns {
+            match try check.child.try_wait() {
+                .Ok(.None) => {
+                    io.soon(std.num.min(check.until_ns, io.now + 10000000))
+                    io.root_checks.push_linear(move check)
+                    continue
+                }
+                .Ok(.Some(status)) => refresh = status is .Code { code: 0 }
+                .Err(_) => {}
+            }
+        }
+        let RootCheck { child, .. } = move check
+        if refresh {
+            let _ = try child.close_exit()
+            let store = io.read_roots()
+            io.roots[0].replace_roots(move store)
+        } else { child.abort() }
+        io.groups[gi].root_pending = false
+        io.touch(g)
+    }
+    Vec.drain_with(move pending, { move item => { let RootCheck { child, .. } = move item; child.abort() } })
+}

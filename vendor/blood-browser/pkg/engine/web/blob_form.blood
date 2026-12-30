@@ -1,0 +1,176 @@
+namespace web
+
+pub struct FormData { pub fields: Vec<(str, js.Value)> = [] }
+pub fn FormData.trace(f: FormData, mut m: Trace) { for entry in f.fields { m.value(entry.1) } }
+
+pub fn FormData_new(mut rt: js.Runtime, form: base.NodeId, submitter: base.NodeId) -> Handle fails { js.Throw } {
+    if form.is_none() { return add_form_data(mut rt, FormData {}) }
+    let h = html_form_data(mut rt, form, submitter)?
+    // The formdata event can retain its FormData; the constructor gets a copy.
+    let data = rt.host.slots.form_data.at[h.ix].clone()
+    add_form_data(mut rt, move data)
+}
+pub fn FormData_pair_at(rt: js.Runtime, this: Handle, i: u32) -> Option<(str, js.Value)> {
+    rt.host.slots.form_data.at[this.ix].fields.get_cloned(i.to_u64())
+}
+pub fn FormData_get(rt: js.Runtime, this: Handle, name: str) -> js.Value {
+    for e in rt.host.slots.form_data.at[this.ix].fields { if e.0 == name { return e.1 } }
+    js.NULL
+}
+pub fn FormData_get_all(rt: js.Runtime, this: Handle, name: str) -> Vec<js.Value> {
+    let out: Vec<js.Value> = []
+    for e in rt.host.slots.form_data.at[this.ix].fields { if e.0 == name { out.push(e.1) } }
+    out
+}
+pub fn FormData_has(rt: js.Runtime, this: Handle, name: str) -> bool { FormData_get(rt,this,name) != js.NULL }
+pub fn FormData_delete(mut rt: js.Runtime, this: Handle, name: str) {
+    rt.host.slots.form_data.at[this.ix].fields.retain { p => p.0 != name }
+}
+priv fn form_file(mut rt: js.Runtime, b: Handle, name: Option<str>) -> js.Value {
+    let file = rt.host.slots.blob.cls[b.ix] == CLS_FILE
+    if file && name.is_none() { return wrap_blob(mut rt,b) }
+    let copy = rt.host.slots.blob.at[b.ix].clone()
+    if !file { copy.modified = rt.host.io.now_ms().to_i64() }
+    copy.name = base.own(name ?? "blob")
+    let f = rt.host.slots.blob.add(move copy, CLS_FILE)
+    wrap_blob(mut rt,f)
+}
+priv fn form_put(mut f: FormData, name: str, value: js.Value, replace: bool) {
+    if replace {
+        let old = std.mem.replace(mut f.fields,[])
+        let found = false
+        for e in move old {
+            if e.0 != name { f.fields.push(move e) }
+            else if !found { f.fields.push((base.own(name),value)); found = true }
+        }
+        if found { return }
+    }
+    f.fields.push((base.own(name),value))
+}
+pub fn FormData_append(mut rt: js.Runtime, this: Handle, name: str, value: str) {
+    let v = rt.str(value)
+    form_put(mut rt.host.slots.form_data.at[this.ix],name,v,false)
+}
+pub fn FormData_append_2(mut rt: js.Runtime, this: Handle, name: str, b: Handle, filename: Option<str>) {
+    let v = form_file(mut rt,b,filename)
+    form_put(mut rt.host.slots.form_data.at[this.ix],name,v,false)
+}
+pub fn FormData_set(mut rt: js.Runtime, this: Handle, name: str, value: str) {
+    let v = rt.str(value)
+    form_put(mut rt.host.slots.form_data.at[this.ix],name,v,true)
+}
+pub fn FormData_set_2(mut rt: js.Runtime, this: Handle, name: str, b: Handle, filename: Option<str>) {
+    let v = form_file(mut rt,b,filename)
+    form_put(mut rt.host.slots.form_data.at[this.ix],name,v,true)
+}
+
+priv fn form_lines(s: str) -> str { s.replace("\r\n","\n").replace("\r","\n").replace("\n","\r\n") }
+priv fn form_escape(s: str) -> str { s.replace("\r","%0D").replace("\n","%0A").replace("\"","%22") }
+priv fn multipart(mut rt: js.Runtime, h: Handle) -> (Vec<u8>, str) fails { js.Throw } {
+    let boundary = "----BloodForm${fetch_nonce(mut rt.host)}"
+    let out = std.bytes.Bytes.new()
+    let disk: Vec<(u64, u64)> = []
+    let files = false
+    for e in rt.host.slots.form_data.at[h.ix].fields {
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${form_escape(form_lines(e.0))}\"")
+        if e.1.is_string() {
+            out.push_str("\r\n\r\n")
+            out.push_str(form_lines(rt.to_utf8(e.1)))
+        } else {
+            let r = unwrap(rt,e.1)
+            if r.cls != CLS_FILE { continue }
+            let b: view Blob = rt.host.slots.blob.at[r.ix]
+            let mime = if b.mime.is_empty() { "application/octet-stream" } else { b.mime.clone() }
+            let shown = if b.place.is_empty() { b.name.clone() } else { b.place.clone() }
+            out.push_str("; filename=\"${form_escape(shown)}\"\r\nContent-Type: $mime\r\n\r\n")
+            files = true
+            if b.disk && !b.data.is_empty() { disk.push((out.len(), b.data.len())) }
+            out.push_bytes(b.data)
+        }
+        out.push_str("\r\n")
+        if out.len() > rt.heap_limit { fail rt.range_error("Form data too large") }
+    }
+    out.push_str("--$boundary--\r\n")
+    rt.host.network.body_files = if files { .Some(move disk) } else { .None }
+    (out.into_vec(), "multipart/form-data; boundary=$boundary")
+}
+
+/// Parse MIME parameters without splitting inside quoted strings.
+priv fn mime_param(s: str, key: str) -> Option<str> {
+    let i = s.find(";") ?? s.len()
+    while i < s.len() {
+        i += 1
+        let a = i
+        while i < s.len() && s.byte(i) != '=' && s.byte(i) != ';' { i += 1 }
+        if i >= s.len() || s.byte(i) == ';' { continue }
+        let name = http_trim(s[a..i])
+        i += 1
+        let value: str = ""
+        if i < s.len() && s.byte(i) == '"' {
+            i += 1
+            let raw = std.bytes.Bytes.new()
+            while i < s.len() && s.byte(i) != '"' {
+                if s.byte(i) == 92 && i+1 < s.len() { i += 1 }
+                raw.push_byte(s.byte(i))
+                i += 1
+            }
+            value = raw.to_str() ?? ""
+            while i < s.len() && s.byte(i) != ';' { i += 1 }
+        } else {
+            let from = i
+            while i < s.len() && s.byte(i) != ';' { i += 1 }
+            value = http_trim(s[from..i])
+            if value.is_empty() { continue }
+        }
+        if std.text.eq_ignore_ascii_case(name,key) { return .Some(move value) }
+    }
+    .None
+}
+
+priv fn form_parse(mut rt: js.Runtime, data: [u8], mime: str) -> js.Value fails { js.Throw } {
+    let f = FormData {}
+    let kind = mime_essence(mime)
+    if kind == "application/x-www-form-urlencoded" {
+        let text = std.text.from_utf8_lossy(data)
+        for pair in url_pairs(text) { f.fields.push((pair.0.clone(),rt.str(pair.1))) }
+    } else if kind == "multipart/form-data" {
+        let .Some(boundary) = mime_param(mime,"boundary") else { fail rt.type_error("Missing boundary") }
+        if boundary.is_empty() || boundary.len() > 1024 { fail rt.type_error("Invalid boundary") }
+        let delim = "--$boundary"
+        let next = "\r\n$delim"
+        let at = std.bytes.find(data,0,data.len(),delim)
+        loop {
+            if at >= data.len() { fail rt.type_error("Missing multipart delimiter") }
+            at += delim.len()
+            if std.bytes.starts_with(data[at..],"--") { break }
+            if !std.bytes.starts_with(data[at..],"\r\n") { fail rt.type_error("Invalid delimiter") }
+            at += 2
+            let end = std.bytes.find(data,at,data.len(),"\r\n\r\n")
+            if end == data.len() { fail rt.type_error("Missing multipart headers") }
+            let fields = std.text.from_utf8_lossy(data[at..end])
+            let disposition: str = ""
+            let content_type: str = "text/plain"
+            for line in fields.split("\r\n") {
+                let col = line.find(":") ?? line.len()
+                if col == line.len() { continue }
+                if std.text.eq_ignore_ascii_case(line[..col],"content-disposition") { disposition = http_trim(line[col+1..]) }
+                if std.text.eq_ignore_ascii_case(line[..col],"content-type") { content_type = http_trim(line[col+1..]) }
+            }
+            let .Some(name) = mime_param(disposition,"name") else { fail rt.type_error("Missing form name") }
+            let start = end+4
+            let finish = std.bytes.find(data,start,data.len(),next)
+            if finish == data.len() { fail rt.type_error("Incomplete multipart data") }
+            let value = if mime_param(disposition,"filename") is .Some(filename) {
+                let b: Vec<u8> = []
+                for i in start..finish { b.push(data[i]) }
+                let blob = Blob { data:move b, mime:blob_type(content_type), name:filename.clone(), modified:rt.host.io.now_ms().to_i64() }
+                let h = rt.host.slots.blob.add(move blob,CLS_FILE)
+                wrap_blob(mut rt,h)
+            } else { rt.str(std.text.from_utf8_lossy(data[start..finish])) }
+            f.fields.push((name.clone(),value))
+            at = finish+2
+        }
+    } else { fail rt.type_error("Cannot parse body as FormData") }
+    let h = add_form_data(mut rt,move f)
+    wrap_form_data(mut rt,h)
+}

@@ -1,0 +1,250 @@
+/// Building and measuring paths.
+namespace raster
+
+/// The path with every point moved by `m`.
+pub fn Path.transformed(p: Path, m: base.Affine) -> Path {
+    let out = Path { verbs: p.verbs.clone(), pts: Vec.with_capacity(p.pts.len()) }
+    for q in p.pts { out.pts.push(m.apply(q.x, q.y)) }
+    out
+}
+
+priv const TAU: f64 = 6.283185307179586
+priv const KAPPA: f32 = 0.55228475
+
+/// The two axes of an ellipse and its centre. Double precision matters for SVG arcs:
+/// both endpoints can be very close on a very large ellipse.
+@derive(Copy)
+priv struct Oval { x: f64, y: f64, ax: f64, ay: f64, bx: f64, by: f64 }
+
+priv fn Oval.point(o: Oval, u: f64, v: f64) -> base.Point {
+    base.Point { x: (o.x + u * o.ax + v * o.bx).to_f32(), y: (o.y + u * o.ay + v * o.by).to_f32() }
+}
+
+/// Cubic pieces of at most a quarter turn, sharing endpoint tangents.
+priv fn sweep_arc(mut p: Path, o: Oval, start: f64, sweep: f64) {
+    let n = (sweep.abs() / (TAU * 0.25)).ceil().to_u32()
+    if n == 0 || n > 5 { return }
+    let step = sweep / n.to_f64()
+    let (a, b) = (step * 0.25).sin_cos()
+    let k = 4.0 * a / (3.0 * b)
+    let (s, c) = start.sin_cos()
+    for i in 1..=n {
+        let (t, d) = (start + i.to_f64() * step).sin_cos()
+        let q = o.point(c - k * s, s + k * c)
+        let r = o.point(d + k * t, t - k * d)
+        let e = o.point(d, t)
+        p.cubic_to(q.x, q.y, r.x, r.y, e.x, e.y)
+        s = t
+        c = d
+    }
+}
+
+/// Radians from +x. Positive sweeps turn clockwise on a y-down canvas. Connects
+/// the current subpath to the start, or starts one on an empty path.
+pub fn Path.arc(mut p: Path, x: f32, y: f32, radius: f32, start: f32, sweep: f32) {
+    p.ellipse_arc(x, y, radius, radius, 0.0, start, sweep)
+}
+
+pub fn Path.ellipse_arc(mut p: Path, x: f32, y: f32, rx: f32, ry: f32, rotation: f32, start: f32, sweep: f32) {
+    if !finite2(x, y) || !finite2(rx, ry) || rx < 0.0 || ry < 0.0 || !finite2(start, sweep) || !rotation.is_finite() { return }
+    let (s, c) = rotation.to_f64().sin_cos()
+    let o = Oval { x: x.to_f64(), y: y.to_f64(), ax: c * rx.to_f64(), ay: s * rx.to_f64(), bx: -s * ry.to_f64(), by: c * ry.to_f64() }
+    let (u, v) = start.to_f64().sin_cos()
+    let q = o.point(v, u)
+    if p.pts.is_empty() { p.move_to(q.x, q.y) } else { p.line_to(q.x, q.y) }
+    let a = sweep.to_f64()
+    sweep_arc(mut p, o, start.to_f64(), if a > TAU { TAU } else if a < -TAU { -TAU } else { a })
+}
+
+/// Starts a closed clockwise contour.
+pub fn Path.ellipse(mut p: Path, x: f32, y: f32, rx: f32, ry: f32) {
+    if !finite2(x, y) || !finite2(rx, ry) || rx < 0.0 || ry < 0.0 { return }
+    p.move_to(x + rx, y)
+    sweep_arc(mut p, Oval { x: x.to_f64(), y: y.to_f64(), ax: rx.to_f64(), ay: 0.0, bx: 0.0, by: ry.to_f64() }, 0.0, TAU)
+    p.close()
+}
+
+/// SVG endpoint parameterization. Rotation in degrees.
+priv fn endpoint_arc(mut p: Path, a: base.Point, b: base.Point, rx: f32, ry: f32, rot: f32, large: bool, positive: bool) {
+    if a == b { return }
+    if rx == 0.0 || ry == 0.0 { p.line_to(b.x, b.y); return }
+    let (s, c) = (rot.to_f64() * (TAU / 360.0)).sin_cos()
+    let dx = (a.x.to_f64() - b.x.to_f64()) * 0.5
+    let dy = (a.y.to_f64() - b.y.to_f64()) * 0.5
+    let w = rx.to_f64().abs()
+    let h = ry.to_f64().abs()
+    let u = (dx * c + dy * s) / w
+    let v = (dy * c - dx * s) / h
+    let d = u * u + v * v
+    if !(d > 0.0) { p.line_to(b.x, b.y); return }
+    if d > 1.0 {
+        let scale = d.sqrt()
+        w *= scale
+        h *= scale
+        u /= scale
+        v /= scale
+        d = 1.0
+    }
+    let k = ((1.0 - d) / d).sqrt()
+    if large == positive { k = -k }
+    let x = k * v
+    let y = -k * u
+    let o = Oval {
+        x: a.x.to_f64() - dx + c * w * x - s * h * y
+        y: a.y.to_f64() - dy + s * w * x + c * h * y
+        ax: c * w, ay: s * w, bx: -s * h, by: c * h
+    }
+    let start = (v - y).atan2(u - x)
+    let turn = 2.0 * d.sqrt().asin()
+    if large { turn = TAU - turn }
+    let n = p.pts.len()
+    sweep_arc(mut p, o, start, if positive { turn } else { -turn })
+    // Don't accumulate roundoff when the next command is relative.
+    if p.pts.len() > n { p.pts[p.pts.len() - 1] = b } else { p.line_to(b.x, b.y) }
+}
+
+priv fn radius(v: base.Size, scale: f32) -> base.Size {
+    if v.w > 0.0 && v.h > 0.0 && finite2(v.w, v.h) { base.Size { w: v.w * scale, h: v.h * scale } }
+    else { base.Size { w: 0.0, h: 0.0 } }
+}
+
+/// CSS corners: reduce all radii by the same factor if any two overlap.
+/// Keep the same four lines and cubics even for square corners; shadows recognize this layout.
+pub fn Path.round_rect(mut p: Path, r: base.Rect, corners: Radii) {
+    if r.is_empty() || !finite2(r.x, r.y) || !finite2(r.w, r.h) { return }
+    let a = radius(corners.tl, 1.0)
+    let b = radius(corners.tr, 1.0)
+    let c = radius(corners.br, 1.0)
+    let d = radius(corners.bl, 1.0)
+    let k = max32(1.0, max32(max32(a.w + b.w, c.w + d.w) / r.w, max32(a.h + d.h, b.h + c.h) / r.h))
+    a = radius(a, 1.0 / k)
+    b = radius(b, 1.0 / k)
+    c = radius(c, 1.0 / k)
+    d = radius(d, 1.0 / k)
+    let l = r.x
+    let t = r.y
+    let x = r.right()
+    let y = r.bottom()
+    let f = 1.0 - KAPPA
+    p.move_to(l + a.w, t)
+    p.line_to(x - b.w, t)
+    p.cubic_to(x - f * b.w, t, x, t + f * b.h, x, t + b.h)
+    p.line_to(x, y - c.h)
+    p.cubic_to(x, y - f * c.h, x - f * c.w, y, x - c.w, y)
+    p.line_to(l + d.w, y)
+    p.cubic_to(l + f * d.w, y, l, y - f * d.h, l, y - d.h)
+    p.line_to(l, t + a.h)
+    p.cubic_to(l, t + f * a.h, l + f * a.w, t, l + a.w, t)
+    p.close()
+}
+
+/// A shared walk for measurement and flattening. Quadratics are degree-elevated.
+priv fn walk_path(p: Path, visit: (Verb, Curve) -> ()) -> bool {
+    let zero = base.Point { x: 0.0, y: 0.0 }
+    let a = zero
+    let first = zero
+    let i: u64 = 0
+    for v in p.verbs {
+        let n: u64 = match v { .Close => 0, .Quad => 2, .Cubic => 3, _ => 1 }
+        if i + n > p.pts.len() { return false }
+        for j in i..i + n { if !finite2(p.pts[j].x, p.pts[j].y) { return false } }
+        let b = if n == 0 { first } else { p.pts[i + n - 1] }
+        if v is .Move { first = b; a = b }
+        let q = a
+        let r = b
+        if n == 2 {
+            let t = p.pts[i]
+            q = base.Point { x: (a.x + 2.0 * t.x) / 3.0, y: (a.y + 2.0 * t.y) / 3.0 }
+            r = base.Point { x: (b.x + 2.0 * t.x) / 3.0, y: (b.y + 2.0 * t.y) / 3.0 }
+        } else if n == 3 {
+            q = p.pts[i]
+            r = p.pts[i + 1]
+        }
+        visit(v, Curve { x0: a.x, y0: a.y, x1: q.x, y1: q.y, x2: r.x, y2: r.y, x3: b.x, y3: b.y })
+        i += n
+        a = b
+    }
+    true
+}
+
+priv fn extrema(mut lo: f32, mut hi: f32, p: f32, q: f32, r: f32, s: f32) {
+    lo = min32(lo, min32(p, s))
+    hi = max32(hi, max32(p, s))
+    if q >= lo && q <= hi && r >= lo && r <= hi { return }
+    let c = q.to_f64() - p.to_f64()
+    let b = r.to_f64() - q.to_f64() - c
+    let a = s.to_f64() - r.to_f64() - c - 2.0 * b
+    let d = b * b - a * c
+    if d < 0.0 { return }
+    let k = if b < 0.0 { -b + d.sqrt() } else { -b - d.sqrt() }
+    let roots = [k / a, c / k]
+    for t in roots {
+        if t > 0.0 && t < 1.0 {
+            let x = (p.to_f64() + t * (3.0 * c + t * (3.0 * b + t * a))).to_f32()
+            lo = min32(lo, x)
+            hi = max32(hi, x)
+        }
+    }
+}
+
+/// Tight axis-aligned bounds including moves; the zero rectangle for an empty or invalid path.
+pub fn Path.bounds(p: Path) -> base.Rect {
+    let l: f32 = 1.0e15
+    let t: f32 = l
+    let r = -l
+    let b = -l
+    let valid = walk_path(p) { _, c =>
+        extrema(mut l, mut r, c.x0, c.x1, c.x2, c.x3)
+        extrema(mut t, mut b, c.y0, c.y1, c.y2, c.y3)
+    }
+    if !valid || r < l { return base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    base.Rect { x: l, y: t, w: r - l, h: b - t }
+}
+
+/// Replaces curves with chords, retaining subpaths and closes. Tolerance in path units.
+pub fn Path.flattened(p: Path, tolerance: f32) -> Path {
+    let out = Path.new()
+    let tol = if tolerance > 0.0 { tolerance } else { FLAT }
+    let valid = walk_path(p) { v, c =>
+        if out.pts.len() < 1000000 {
+            match v {
+                .Move => out.move_to(c.x3, c.y3)
+                .Line => out.line_to(c.x3, c.y3)
+                .Close => out.close()
+                _ => {
+                    let n = curve_chords(c, tol)
+                    for i in 1..n {
+                        let q = c.at(i.to_f32() / n.to_f32())
+                        out.line_to(q.x, q.y)
+                    }
+                    out.line_to(c.x3, c.y3)
+                }
+            }
+        }
+    }
+    if valid && out.pts.len() < 1000000 { out } else { Path.new() }
+}
+
+/// Fill hit testing includes points on an edge. Close open contours for the test only.
+pub fn Path.contains(p: Path, x: f32, y: f32, rule: FillRule) -> bool {
+    if !finite2(x, y) { return false }
+    let flat = p.flattened(0.001)
+    let wind: i32 = 0
+    let start = base.Point { x: 0.0, y: 0.0 }
+    let a = start
+    let i: u64 = 0
+    for j in 0..=flat.verbs.len() {
+        let v = if j < flat.verbs.len() { flat.verbs[j] } else { Verb.Close }
+        let b = if v is .Line { flat.pts[i] } else { start }
+        if a != b {
+            let cross = (b.x - a.x).to_f64() * (y - a.y).to_f64() - (b.y - a.y).to_f64() * (x - a.x).to_f64()
+            if cross == 0.0 && x >= min32(a.x, b.x) && x <= max32(a.x, b.x) && y >= min32(a.y, b.y) && y <= max32(a.y, b.y) { return true }
+            if a.y <= y && b.y > y && cross > 0.0 { wind += 1 }
+            if b.y <= y && a.y > y && cross < 0.0 { wind -= 1 }
+        }
+        a = b
+        if v is .Move { start = flat.pts[i]; a = start }
+        if !(v is .Close) { i += 1 }
+    }
+    if rule is .EvenOdd { wind % 2 != 0 } else { wind != 0 }
+}

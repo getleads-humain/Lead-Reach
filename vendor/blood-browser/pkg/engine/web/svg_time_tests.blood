@@ -1,0 +1,51 @@
+namespace web
+
+test "SVG playback controls isolate nested viewports and follow advanced page time" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<body><svg id=a><svg id=b></svg></svg><svg id=c></svg><main></main>", "https://playback.test/")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("""
+        var outer=document.getElementById("a"), inner=document.getElementById("b"), other=document.getElementById("c");
+        outer.pauseAnimations();outer.pauseAnimations();
+        outer.setCurrentTime(7);inner.setCurrentTime(3);other.unpauseAnimations();
+        document.querySelector("main").textContent="ready";
+        outer.animationsPaused() && !inner.animationsPaused() && !other.animationsPaused()
+        """)? == "true"
+    p.wait(.Advance(1000), 2000)?
+    assert p.evaluate("""
+        outer.getCurrentTime()===7 && inner.getCurrentTime()>3.8 && other.getCurrentTime()>0.8 &&
+        document.querySelector("main").textContent==="ready"
+        """)? == "true"
+    let _ = p.evaluate("outer.unpauseAnimations();outer.unpauseAnimations();inner.pauseAnimations();var held=inner.getCurrentTime()")?
+    p.wait(.Advance(1000), 2000)?
+    assert p.evaluate("inner.getCurrentTime()===held && outer.getCurrentTime()>7.8")? == "true"
+}
+
+test "SVG seek before insertion, clamping, argument checks and reduced-motion startup" {
+    let p = input_page("<body><section></section>")?
+    defer p.close()
+    assert p.evaluate("""
+        var art=document.createElementNS("http://www.w3.org/2000/svg","svg");
+        art.pauseAnimations(); art.setCurrentTime(8);
+        art.animationsPaused() && art.getCurrentTime()===0
+        """)? == "true"
+    assert p.evaluate("""
+        document.body.appendChild(art);
+        art.getCurrentTime()===8 && art.animationsPaused()
+        """)? == "true"
+    assert p.evaluate("""
+        art.setCurrentTime(-3);
+        var rejected=0;
+        for(const v of [Infinity,NaN]){try{art.setCurrentTime(v)}catch(e){if(e instanceof TypeError)rejected++}}
+        art.getCurrentTime()===0 && rejected===2
+        """)? == "true"
+    assert p.evaluate("""
+        function start(media){
+          if(media.matches)art.pauseAnimations();else art.unpauseAnimations();
+          document.querySelector("section").textContent="shown"
+        }
+        start(matchMedia("(prefers-reduced-motion: reduce)"));
+        document.querySelector("section").textContent==="shown"
+        """)? == "true"
+}

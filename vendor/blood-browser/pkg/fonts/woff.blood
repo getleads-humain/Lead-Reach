@@ -1,0 +1,303 @@
+/// Web font containers. The decoder reconstructs the sfnt directory, not the OpenType
+/// tables' semantics; the normal font reader still validates reads inside each table.
+namespace fonts
+
+priv const WEB_LIMIT: u64 = 67_108_864
+priv const WOFF_TAGS: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+
+@derive(Copy)
+priv struct BadWebFont {}
+
+/// Return an sfnt or TTC; malformed or over-budget containers return an empty vector.
+/// Already unwrapped sfnt inputs are copied. Input and decoded output each have a 64 MiB cap.
+pub fn unwrap(bytes: [u8]) -> Vec<u8> {
+    if bytes.len() > WEB_LIMIT || bytes.len() < 12 { return [] }
+    let sig = rd32(bytes, 0)
+    if sig == tag4("wOFF") || sig == tag4("wOF2") {
+        return web_decode(bytes, sig == tag4("wOF2")) ?? []
+    }
+    if sfnt_flavor(sig) || sig == tag4("ttcf") { return web_copy(bytes, 0, bytes.len()) }
+    []
+}
+
+priv fn sfnt_flavor(v: u32) -> bool {
+    v == 0x10000 || v == tag4("OTTO") || v == tag4("true") || v == tag4("typ1")
+}
+
+priv fn web_copy(b: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(len)
+    out.copy_from_slice(0, b, start, len)
+    out
+}
+
+priv fn put16(mut b: Vec<u8>, p: u64, x: u32) {
+    b[p] = (x >> 8).to_u8()
+    b[p + 1] = x.to_u8()
+}
+
+priv fn put32(mut b: Vec<u8>, p: u64, x: u32) {
+    put16(mut b, p, x >> 16)
+    put16(mut b, p + 2, x)
+}
+
+priv fn pad4(n: u64) -> u64 { (n + 3) & 0xFFFF_FFFF_FFFF_FFFC }
+
+priv struct WebTable {
+    tag: u32
+    orig: u64
+    off: u64
+    len: u64
+    transformed: bool
+    data: Vec<u8> = []
+    ready: bool = false
+    dest: u64 = 0
+    sum: u32 = 0
+}
+
+priv struct WebFaceDir {
+    flavor: u32
+    /// Sort by tag; low 32 bits index the shared table list.
+    keys: Vec<u64>
+}
+
+@derive(Copy)
+priv struct WebStream { pos: u64, end: u64 }
+
+/// Return the start of the next n bytes, never advancing past the end of this substream.
+priv fn consume(mut s: WebStream, n: u64) -> u64 fails { BadWebFont } {
+    let p = s.pos
+    if n > s.end - p { fail BadWebFont {} }
+    s.pos += n
+    p
+}
+
+priv fn uint255(b: [u8], mut s: WebStream) -> u64 fails { BadWebFont } {
+    let v = b[consume(mut s, 1)?]
+    if v == 253 { return off16(b, consume(mut s, 2)?) }
+    if v == 254 { return 506 + b[consume(mut s, 1)?].to_u64() }
+    if v == 255 { return 253 + b[consume(mut s, 1)?].to_u64() }
+    v.to_u64()
+}
+
+priv fn web_length(b: [u8], mut s: WebStream) -> u64 fails { BadWebFont } {
+    let n: u64 = 0
+    for j in 0..5 {
+        let v = b[consume(mut s, 1)?]
+        if j == 0 && v == 128 { fail BadWebFont {} }
+        n = (n << 7) | (v & 127).to_u64()
+        if n > 0xFFFF_FFFF { fail BadWebFont {} }
+        if v < 128 { return n }
+    }
+    fail BadWebFont {}
+}
+
+priv fn web_two(b: [u8], mut s: WebStream, offset: u64) -> WebTable fails { BadWebFont } {
+    let flags = b[consume(mut s, 1)?]
+    let id = (flags & 63).to_u64()
+    let tag = if id == 63 { rd32(b, consume(mut s, 4)?) } else { rd32(WOFF_TAGS, id * 4) }
+    let version = flags >> 6
+    let outline = tag == tag4("glyf") || tag == tag4("loca")
+    let transformed = if outline { version != 3 } else { version != 0 }
+    if transformed && !(outline && version == 0) && !(tag == tag4("hmtx") && version == 1) { fail BadWebFont {} }
+    let orig = web_length(b, mut s)?
+    let len = if transformed { web_length(b, mut s)? } else { orig }
+    if transformed && tag == tag4("loca") && len != 0 { fail BadWebFont {} }
+    WebTable { tag, off: offset, len, orig, transformed }
+}
+
+priv fn web_one(b: [u8], mut s: WebStream) -> WebTable fails { BadWebFont } {
+    let p = consume(mut s, 20)?
+    let off = off32(b, p + 4)
+    let len = off32(b, p + 8)
+    let orig = off32(b, p + 12)
+    if off % 4 != 0 || len > orig || off + len > b.len() { fail BadWebFont {} }
+    WebTable { tag: rd32(b, p), off, len, orig, transformed: false }
+}
+
+priv fn web_dirs(b: [u8], mut s: WebStream, tabs: Vec<WebTable>, flavor: u32) -> Vec<WebFaceDir> fails { BadWebFont } {
+    let coll = flavor == tag4("ttcf")
+    let count: u64 = 1
+    if coll {
+        let v = rd32(b, consume(mut s, 4)?)
+        if v != 0x10000 && v != 0x20000 { fail BadWebFont {} }
+        count = uint255(b, mut s)?
+        if count == 0 || count > 1024 { fail BadWebFont {} }
+    }
+    let faces: Vec<WebFaceDir> = []
+    let total: u64 = 0
+    for _ in 0..count {
+        let n = if coll { uint255(b, mut s)? } else { tabs.len() }
+        let kind = if coll { rd32(b, consume(mut s, 4)?) } else { flavor }
+        total += n
+        if !sfnt_flavor(kind) || n == 0 || n > 4095 || n > tabs.len() || total > 65536 { fail BadWebFont {} }
+        let keys: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n {
+            let idx = if coll { uint255(b, mut s)? } else { i }
+            if idx >= tabs.len() { fail BadWebFont {} }
+            keys.push((tabs[idx].tag.to_u64() << 32) | idx)
+        }
+        keys.sort()
+        for i in 1..n {
+            if keys[i] >> 32 == keys[i - 1] >> 32 { fail BadWebFont {} }
+        }
+        faces.push(WebFaceDir { flavor: kind, keys })
+    }
+    faces
+}
+
+/// Validate optional blocks too: metadata and private bytes cannot alias font data.
+priv fn extras(b: [u8], p: u64, end: u64) -> bool {
+    let last = end
+    for i in 0..2 {
+        let x = p + 12 * i
+        let at = off32(b, x)
+        let n = off32(b, x + 4)
+        if at == 0 {
+            if n != 0 || (i == 0 && rd32(b, x + 8) != 0) { return false }
+        } else {
+            if at != pad4(last) || n == 0 || at + n > b.len() { return false }
+            last = at + n
+        }
+    }
+    last <= b.len() && b.len() <= pad4(last)
+}
+
+/// A Brotli stream and what may stand after its end: some font tools count the padding into its length, and
+/// browsers don't mind. Nothing when it isn't one.
+priv fn unpacked(b: [u8], limit: u64) -> Vec<u8> {
+    let low: u64 = 0
+    let high = b.len()
+    let tries: u64 = 0
+    // Shorter than the stream it's cut off, longer there's garbage. The padding is up to three bytes.
+    let at = high
+    while tries < 40 && high > low {
+        tries += 1
+        match try brotli.decompress(b[..at], limit) {
+            .Ok(v) => return v.clone()
+            .Err(.TrailingGarbage) => high = at
+            .Err(.Truncated) => { if at == b.len() { return [] }; low = at + 1 }
+            .Err(_) => return []
+        }
+        at = if tries <= 3 && high > low { high - 1 } else { (low + high) / 2 }
+    }
+    []
+}
+
+priv fn web_decode(b: [u8], two: bool) -> Vec<u8> fails { BadWebFont } {
+    let header: u64 = if two { 48 } else { 44 }
+    let n = off16(b, 12)
+    let flavor = rd32(b, 4)
+    let coll = flavor == tag4("ttcf")
+    if b.len() < header || off32(b, 8) != b.len() || n == 0 || (!two && (coll || rd16(b, 14) != 0)) { fail BadWebFont {} }
+    let s = WebStream { pos: header, end: b.len() }
+    let tabs: Vec<WebTable> = []
+    let total: u64 = 0
+    let physical: Vec<u64> = []
+    for i in 0..n {
+        let t = if two { web_two(b, mut s, total)? } else { web_one(b, mut s)? }
+        total += if two { t.len } else { pad4(t.orig) }
+        if total > WEB_LIMIT { fail BadWebFont {} }
+        if !two { physical.push((t.off << 32) | i) }
+        tabs.push(t)
+    }
+    let faces = web_dirs(b, mut s, tabs, flavor)?
+    if two {
+        let len = off32(b, 20)
+        let p = consume(mut s, len)?
+        if !extras(b, 28, s.pos) || total == 0 { fail BadWebFont {} }
+        let raw = unpacked(b[p..s.pos], total)
+        if raw.len() != total { fail BadWebFont {} }
+        for t in mut tabs {
+            t.data = web_copy(raw, t.off, t.len)
+            t.ready = !t.transformed
+        }
+        let budget = WEB_LIMIT
+        for f in faces { restore_tables(mut tabs, f, coll, mut budget)? }
+    } else {
+        if total + 12 + n * 16 != off32(b, 16) { fail BadWebFont {} }
+        physical.sort()
+        let last = s.pos
+        for key in physical {
+            let i = key & 0xFFFF_FFFF
+            let p = tabs[i].off
+            let len = tabs[i].len
+            let want = tabs[i].orig
+            if p != pad4(last) { fail BadWebFont {} }
+            last = p + len
+            if len == want {
+                tabs[i].data = web_copy(b, p, len)
+            } else {
+                let opts = std.compress.deflate.Options { max_out: want, size_hint: want }
+                let data = std.compress.deflate.inflate_zlib(b[p..last], opts) ?? []
+                if data.len() != want { fail BadWebFont {} }
+                tabs[i].data = data
+            }
+            tabs[i].ready = true
+        }
+        if !extras(b, 24, last) { fail BadWebFont {} }
+    }
+    sfnt_output(mut tabs, faces, coll)?
+}
+
+@overflow(wrap)
+priv fn web_sum(b: [u8]) -> u32 {
+    let sum: u32 = 0
+    let p: u64 = 0
+    while p + 4 <= b.len() {
+        sum += rd32(b, p)
+        p += 4
+    }
+    for j in p..b.len() { sum += b[j].to_u32() << ((3 - (j - p)) * 8).to_u32() }
+    sum
+}
+
+priv fn sfnt_output(mut tabs: Vec<WebTable>, faces: Vec<WebFaceDir>, coll: bool) -> Vec<u8> fails { BadWebFont } {
+    let p: u64 = if coll { 12 + faces.len() * 4 } else { 0 }
+    let size = p
+    for f in faces { size += 12 + f.keys.len() * 16 }
+    let head: u64 = 0
+    for t in mut tabs {
+        if !t.ready { fail BadWebFont {} }
+        t.dest = size
+        if t.tag == tag4("head") {
+            if t.data.len() < 12 { fail BadWebFont {} }
+            put32(mut t.data, 8, 0)
+            head = size
+        }
+        size += pad4(t.data.len())
+        if size > WEB_LIMIT { fail BadWebFont {} }
+        t.sum = web_sum(t.data)
+    }
+    let out = Vec.zeroed_u8(size)
+    if coll {
+        put32(mut out, 0, tag4("ttcf"))
+        put32(mut out, 4, 0x10000)
+        put32(mut out, 8, faces.len().to_u32())
+    }
+    for j in 0..faces.len() {
+        if coll { put32(mut out, 12 + j * 4, p.to_u32()) }
+        let count = faces[j].keys.len().to_u32()
+        let k: u32 = 0
+        while (2u32 << k) <= count { k += 1 }
+        put32(mut out, p, faces[j].flavor)
+        put16(mut out, p + 4, count)
+        put16(mut out, p + 6, 16 << k)
+        put16(mut out, p + 8, k)
+        put16(mut out, p + 10, count * 16 - (16 << k))
+        p += 12
+        for key in faces[j].keys {
+            let i = key & 0xFFFF_FFFF
+            put32(mut out, p, tabs[i].tag)
+            put32(mut out, p + 4, tabs[i].sum)
+            put32(mut out, p + 8, tabs[i].dest.to_u32())
+            put32(mut out, p + 12, tabs[i].data.len().to_u32())
+            p += 16
+        }
+    }
+    for t in tabs { out.copy_from_slice(t.dest, t.data, 0, t.data.len()) }
+    if !coll && head != 0 {
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(web_sum(out))
+        put32(mut out, head + 8, adj)
+    }
+    out
+}

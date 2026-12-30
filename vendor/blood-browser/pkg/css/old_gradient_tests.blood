@@ -1,0 +1,19 @@
+namespace css
+
+test "-webkit-gradient() is checked and written back as Chrome does" {
+    for x in [
+        ("linear,0% 0%,0% 100%,from(#f00),to(#00f)", "linear, 0% 0%, 0% 100%, from(rgb(255, 0, 0)), to(rgb(0, 0, 255))"),
+        ("linear,left top,right bottom,to(#f00),from(#00f)", "linear, 0% 0%, 100% 100%, to(rgb(255, 0, 0)), from(rgb(0, 0, 255))"),
+        ("linear,left top,left bottom", "linear, 0% 0%, 0% 100%"),
+        ("radial,center center,0,center center,460,from(red),color-stop(0.5,blue),color-stop(120%,green)", "radial, 50% 50%, 0, 50% 50%, 460, from(red), color-stop(0.5, blue), color-stop(1.2, green)"),
+        ("linear, 10 20.5, 30 40, from(red), to(blue)", "linear, 10 20.5, 30 40, from(red), to(blue)"),
+        ("linear,left 10px,left bottom,from(red),to(blue)", ""), ("radial,left top,0px,left top,40px,from(red),to(blue)", ""),
+        ("linear,top left,bottom left,from(red),to(blue)", ""), ("linear,left top,left bottom,from(currentcolor),to(blue)", ""),
+        ("linear,left,right,from(red),to(blue)", ""), ("radial,50% 50%,0,50% 50%,from(red),to(blue)", ""),
+        ("linear,left top,left bottom,from(red) to(blue)", ""), ("linear,left top,left bottom,red,blue", "")
+    ] {
+        let b = parse_declarations("background-image:-webkit-gradient(${x.0})")
+        let got = if b.declarations.is_empty() { "" } else { val_text(b.declarations[0].fields[0].v) }
+        assert got == if x.1 == "" { "" } else { "-webkit-gradient(${x.1})" }
+    }
+}

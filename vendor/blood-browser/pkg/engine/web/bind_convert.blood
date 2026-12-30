@@ -1,0 +1,183 @@
+namespace web.bind
+
+@inline
+pub fn arg(rt: js.Runtime, a: js.Args, i: u32) -> js.Value { rt.arg(a, i) }
+pub fn need(mut rt: js.Runtime, a: js.Args, n: u32, name: str) fails { js.Throw } {
+    if a.argc < n { fail rt.type_error("$n argument${if n == 1 { "" } else { "s" }} required, but only ${a.argc} present.") }
+}
+/// `web.name_error` makes it "parameter 1 is not of type" when `v` was an argument.
+pub fn no_match(mut rt: js.Runtime, v: js.Value, name: str) -> js.Throw {
+    let e = rt.type_error("The provided value is not of type '$name'.")
+    rt.host.bindings.refused = v
+    e
+}
+pub fn bad_enum(mut rt: js.Runtime, s: str, name: str) -> js.Throw { rt.type_error("The provided value '$s' is not a valid enum value of type $name.") }
+/// A dictionary's member with a word it doesn't know: the member is named first, and the function in front of that.
+@inline(never)
+pub fn in_member(mut rt: js.Runtime, e: js.Value, dict: str, field: str) -> js.Throw {
+    if e != rt.made { return js.Throw { v: e } }
+    let said = web.error_message(mut rt, e)
+    rt.type_error("Failed to read the '$field' property from '$dict': $said")
+}
+pub fn required(mut rt: js.Runtime, name: str, field: str) -> js.Throw { rt.type_error("Failed to read the '$field' property from '$name': Required member is undefined.") }
+
+@inline
+pub fn branded(rt: js.Runtime, v: js.Value, lo: u16, hi: u16) -> bool {
+    let c = web.unwrap(rt, v).cls
+    c >= lo && c <= hi
+}
+@inline
+pub fn to_ref(mut rt: js.Runtime, v: js.Value, lo: u16, hi: u16) -> web.Ref fails { js.Throw } {
+    let r = web.unwrap(rt, v)
+    if r.cls < lo || r.cls > hi {
+        // Events keep only that there is a view.
+        if lo == web.CLS_WINDOW && web.is_far_window(rt, v) { return web.WINDOW }
+        fail web.far_missed(mut rt, v, no_match(mut rt, v, web.IFACES[lo].name))
+    }
+    r
+}
+@inline
+pub fn to_node(mut rt: js.Runtime, v: js.Value, lo: u16, hi: u16) -> base.NodeId fails { js.Throw } {
+    let r = to_ref(mut rt, v, lo, hi)?
+    base.NodeId { ix: r.ix }
+}
+@inline
+pub fn to_slot(mut rt: js.Runtime, v: js.Value, lo: u16, hi: u16) -> web.Handle fails { js.Throw } {
+    let r = to_ref(mut rt, v, lo, hi)?
+    web.Handle { ix: r.ix }
+}
+@inline
+pub fn this_value(mut rt: js.Runtime, a: js.Args, lo: u16, hi: u16) -> js.Value fails { js.Throw } {
+    let v = rt.this(a)
+    if !branded(rt, v, lo, hi) { fail rt.type_error("Illegal invocation") }
+    v
+}
+pub fn is_callable(rt: js.Runtime, v: js.Value) -> bool { rt.is_callable(v) }
+pub fn to_callback(mut rt: js.Runtime, v: js.Value) -> js.Value fails { js.Throw } {
+    if !rt.is_callable(v) { fail no_match(mut rt, v, "Function") }
+    v
+}
+pub fn to_handler(v: js.Value) -> js.Value { if v.is_object() { v } else { js.NULL } }
+pub fn to_object(mut rt: js.Runtime, v: js.Value) -> js.Value fails { js.Throw } {
+    if !v.is_object() { fail no_match(mut rt, v, "Object") }
+    v
+}
+pub fn to_symbol(mut rt: js.Runtime, v: js.Value) -> js.Value fails { js.Throw } {
+    if !v.is_symbol() { fail rt.type_error("Expected a symbol") }
+    v
+}
+pub fn to_bigint(mut rt: js.Runtime, v: js.Value) -> js.Value fails { js.Throw } {
+    if !v.is_bigint() { fail rt.type_error("Expected a BigInt") }
+    v
+}
+pub fn is_buffer(rt: js.Runtime, v: js.Value, name: str) -> bool {
+    let k = rt.class_of(v)
+    let any = name == "BufferSource"
+    let views = any || name == "ArrayBufferView"
+    if k == js.CLASS_ARRAY_BUFFER { return any || name == "ArrayBuffer" }
+    if k == js.CLASS_DATA_VIEW { return views || name == "DataView" }
+    k == js.CLASS_TYPED_ARRAY && (views || name.ends_with("Array"))
+}
+pub fn to_buffer(mut rt: js.Runtime, v: js.Value, name: str) -> js.Value fails { js.Throw } {
+    if !is_buffer(rt, v, name) { fail no_match(mut rt, v, name) }
+    v
+}
+pub fn to_buffer_or_null(mut rt: js.Runtime, v: js.Value, name: str) -> js.Value fails { js.Throw } {
+    if v.is_nullish() { return js.NULL }
+    to_buffer(mut rt, v, name)?
+}
+pub fn check_dict(mut rt: js.Runtime, v: js.Value) fails { js.Throw } {
+    if !v.is_nullish() && !v.is_object() { fail rt.type_error("The provided value is not an object.") }
+}
+pub fn member(mut rt: js.Runtime, v: js.Value, i: u32) -> js.Value fails { js.Throw } {
+    if v.is_nullish() { return js.UNDEFINED }
+    rt.get_str(v, web.MEMBER_KEYS[i])?
+}
+pub fn set_member(mut rt: js.Runtime, o: js.Value, i: u32, v: js.Value) {
+    set_text_key(mut rt, o, web.MEMBER_KEYS[i], v)
+}
+pub fn set_text_key(mut rt: js.Runtime, o: js.Value, name: str, v: js.Value) {
+    let key = rt.key(name)
+    rt.define(o, key, v)
+}
+pub fn object(mut rt: js.Runtime) -> js.Value { rt.new_object() }
+pub fn array(mut rt: js.Runtime, move out: Vec<js.Value>, frozen: bool) -> js.Value {
+    let a = rt.new_array(out)
+    if frozen {
+        rt.lock_elems(a.ix(), true)
+        rt.heap[a.ix()] |= js.HF_FIXED_LENGTH
+        let _ = rt.prevent_extensions(a.ix()) ?? false
+    }
+    a
+}
+@inline
+pub fn text(mut rt: js.Runtime, s: str) -> js.Value { rt.str(s) }
+pub fn atom_text(mut rt: js.Runtime, a: base.Atom) -> js.Value {
+    let s = base.own(rt.host.doc.atoms.text(a))
+    rt.str(s)
+}
+pub fn to_atom(mut rt: js.Runtime, v: js.Value) -> base.Atom fails { js.Throw } {
+    let s = rt.to_text(v)?
+    rt.host.doc.atoms.intern(s)
+}
+/// Natives keep what they are given at least once more, and often parse it.
+pub fn to_text(mut rt: js.Runtime, v: js.Value) -> str fails { js.Throw } {
+    let s = rt.to_text(v)?
+    if s.len() > 1_048_576 { rt.room(s.len() * 3)? }
+    s
+}
+pub fn to_text_or_empty(mut rt: js.Runtime, v: js.Value) -> str fails { js.Throw } {
+    if v == js.NULL { return "" }
+    to_text(mut rt, v)?
+}
+pub fn to_byte_string(mut rt: js.Runtime, v: js.Value) -> str fails { js.Throw } {
+    let s = rt.to_string(v)?
+    let chars = rt.chars(s)
+    if chars.wide {
+        for i in 0u32..chars.len {
+            if rt.unit(chars, i) > 255 { fail rt.type_error("String contains non ISO-8859-1 code point.") }
+        }
+    }
+    rt.to_utf8(s)
+}
+@inline
+pub fn int(x: i32) -> js.Value { js.Value.int(x) }
+@inline
+pub fn uint(x: u32) -> js.Value { js.Value.uint(x.to_u64()) }
+@inline
+pub fn number(x: f64) -> js.Value { js.Value.num(x) }
+@inline
+pub fn boolean(x: bool) -> js.Value { js.Value.bool(x) }
+@inline
+pub fn to_bool(rt: js.Runtime, x: js.Value) -> bool { rt.truthy(x) }
+pub fn to_uf64(mut rt: js.Runtime, v: js.Value) -> f64 fails { js.Throw } { rt.to_number(v)? }
+pub fn to_uf32(mut rt: js.Runtime, v: js.Value) -> f32 fails { js.Throw } { rt.to_number(v)?.to_f32() }
+pub fn to_f64(mut rt: js.Runtime, v: js.Value) -> f64 fails { js.Throw } {
+    let n = rt.to_number(v)?
+    if !n.is_finite() { fail rt.type_error("The provided double value is non-finite.") }
+    n
+}
+pub fn to_f32(mut rt: js.Runtime, v: js.Value) -> f32 fails { js.Throw } {
+    let n = rt.to_number(v)?.to_f32()
+    if !n.is_finite() { fail rt.type_error("The provided float value is non-finite.") }
+    n
+}
+
+priv fn ranged(mut rt: js.Runtime, v: js.Value, lo: f64, hi: f64, clamp: bool) -> f64 fails { js.Throw } {
+    let n = rt.to_number(v)?
+    if !clamp {
+        if !n.is_finite() || n.trunc() < lo || n.trunc() > hi { fail rt.type_error("Value is outside the range of its type.") }
+        return n.trunc()
+    }
+    if n.is_nan() { return 0.0 }
+    if n <= lo { return lo }
+    if n >= hi { return hi }
+    let i = n.floor()
+    if n - i > 0.5 || (n - i == 0.5 && i.to_i64() & 1 != 0) { i + 1.0 } else { i }
+}
+
+pub fn is_iterable(mut rt: js.Runtime, v: js.Value) -> bool fails { js.Throw } {
+    if !v.is_object() { return false }
+    let f = rt.get_method(v, js.sym.AT_ITERATOR)?
+    !f.is_undefined()
+}

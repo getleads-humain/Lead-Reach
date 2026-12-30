@@ -1,0 +1,700 @@
+/// Values between two computed values, and one value on top of another: css-values, css-color and
+/// css-transforms' rules for animation.
+namespace css
+
+/// `a` at 0 and `b` at 1, or beyond. `None` when these two only switch.
+pub fn interpolate(p: u16, a: Val, b: Val, t: f64) -> Option<Val> {
+    let v = match p {
+        prop.VISIBILITY => {
+            if key(a) != kw.VISIBLE && key(b) != kw.VISIBLE { return .None }
+            return .Some(if t <= 0.0 { a.clone() } else if t >= 1.0 { b.clone() } else { Val.Kw(kw.VISIBLE) })
+        }
+        prop.TRANSFORM => mix_transforms(a, b, t)?
+        prop.TRANSLATE | prop.SCALE | prop.ROTATE => mix_single(p, a, b, t)?
+        prop.BOX_SHADOW | prop.TEXT_SHADOW => mix_shadows(a, b, t)?
+        prop.FILTER | prop.BACKDROP_FILTER => mix_filters(a, b, t)?
+        prop.BACKGROUND_IMAGE | prop.MASK_IMAGE | prop.BORDER_IMAGE_SOURCE | prop.LIST_STYLE_IMAGE | prop.CONTENT | prop.FONT_FAMILY => {
+            if val_text(a) != val_text(b) { return .None }
+            a.clone()
+        }
+        prop.BACKGROUND_POSITION_X | prop.BACKGROUND_POSITION_Y | prop.BACKGROUND_SIZE | prop.WEBKIT_MASK_POSITION_X | prop.WEBKIT_MASK_POSITION_Y | prop.MASK_SIZE | prop.STROKE_DASHARRAY => mix_repeated(a, b, t)?
+        _ => mix(a, b, t)?
+    }
+    .Some(limited(p, v))
+}
+/// What a property can't go beyond, and whole numbers.
+priv fn limited(p: u16, v: Val) -> Val {
+    match v {
+        .Num(x) => match p {
+            prop.Z_INDEX | prop.ORDER | prop.COLUMN_COUNT | prop.ORPHANS | prop.WIDOWS | prop.WEBKIT_LINE_CLAMP | prop.MATH_DEPTH => {
+                let r = std.f64.floor(x + 0.5)
+                Val.Num(if p is prop.Z_INDEX | prop.ORDER | prop.MATH_DEPTH { r } else { std.num.max(r, 1.0) })
+            }
+            prop.FONT_WEIGHT => Val.Num(std.num.clamp(x, 1.0, 1000.0))
+            prop.OPACITY | prop.FILL_OPACITY | prop.STROKE_OPACITY | prop.STOP_OPACITY | prop.FLOOD_OPACITY | prop.SHAPE_IMAGE_THRESHOLD => Val.Num(std.num.clamp(x, 0.0, 1.0))
+            _ => if never_negative(p) && x < 0.0 { Val.Num(0.0) } else { Val.Num(x) }
+        }
+        .Dim { v: x, u } => if x < 0.0 && never_negative(p) { Val.Dim { v: 0.0, u } } else { Val.Dim { v: x, u } }
+        .Seq(xs) => .Seq([limited(p, x) for x in xs])
+        .Commas(xs) => .Commas([limited(p, x) for x in xs])
+        _ => v.clone()
+    }
+}
+priv fn never_negative(p: u16) -> bool {
+    if p >= prop.WIDTH && p <= prop.MAX_HEIGHT || p >= prop.PADDING_TOP && p <= prop.PADDING_LEFT { return true }
+    if p >= prop.BORDER_TOP_WIDTH && p <= prop.BORDER_LEFT_WIDTH || p >= prop.BORDER_TOP_LEFT_RADIUS && p <= prop.BORDER_BOTTOM_LEFT_RADIUS { return true }
+    p is prop.OUTLINE_WIDTH | prop.COLUMN_RULE_WIDTH | prop.COLUMN_WIDTH | prop.COLUMN_GAP | prop.ROW_GAP | prop.FLEX_GROW | prop.FLEX_SHRINK | prop.FLEX_BASIS
+        | prop.FONT_SIZE | prop.LINE_HEIGHT | prop.PERSPECTIVE | prop.STROKE_WIDTH | prop.STROKE_MITERLIMIT | prop.BACKGROUND_SIZE | prop.MASK_SIZE | prop.SHAPE_MARGIN | prop.TAB_SIZE
+        | prop.WEBKIT_BORDER_HORIZONTAL_SPACING | prop.WEBKIT_BORDER_VERTICAL_SPACING | prop.R | prop.RX | prop.RY | prop.STROKE_DASHARRAY | prop.FONT_STRETCH | prop.BORDER_IMAGE_WIDTH | prop.BORDER_IMAGE_OUTSET | prop.BORDER_IMAGE_SLICE
+}
+priv fn lerp(a: f64, b: f64, t: f64) -> f64 { if t == 0.0 { a } else if t == 1.0 { b } else { a + (b - a) * t } }
+
+priv fn is_color(v: Val) -> bool { v is .Color(_) | .Wide(_) }
+priv fn mix_color(a: Val, b: Val, t: f64) -> Val {
+    let x = widen(resolve_color(a, ColorCtx {}))
+    let y = widen(resolve_color(b, ColorCtx {}))
+    let legacy = a is .Color(_) && b is .Color(_)
+    if !legacy {
+        let m = mix_wide(convert(x, .Oklab), convert(y, .Oklab), t, kw.SHORTER)
+        m.a = std.f32.min(std.f32.max(m.a, 0.0), 1.0)
+        return .Wide(m)
+    }
+    let aa = x.a.to_f64()
+    let ab = y.a.to_f64()
+    let alpha = lerp(aa, ab, t)
+    if alpha <= 0.0 { return .Color(base.TRANSPARENT) }
+    let c: [u8; 3] = [0; 3]
+    for i in 0..3 { c[i] = unit_byte(lerp(x.c[i].to_f64() * aa, y.c[i].to_f64() * ab, t) / alpha) }
+    .Color(base.Color { r: c[0], g: c[1], b: c[2], a: unit_byte(std.num.min(alpha, 1.0)) })
+}
+/// A length, percentage or number as a sum the other side can be added to.
+priv fn as_calc(v: Val) -> Option<Calc> {
+    match v {
+        .Dim { v: x, u } => .Some(Calc.Dim { v: x, u })
+        .Num(x) => .Some(Calc.Num(x))
+        .Calc(c) => .Some(c.clone())
+        _ => .None
+    }
+}
+priv fn from_calc(c: Calc) -> Val {
+    match c { .Dim { v, u } => Val.Dim { v, u }, .Num(x) => Val.Num(x), _ => Val.Calc(c.clone()) }
+}
+/// `a * ka + b * kb` of two lengths, percentages or numbers of kinds that may be added.
+priv fn weighted(a: Val, ka: f64, b: Val, kb: f64) -> Option<Val> {
+    let x = as_calc(a)?
+    let y = as_calc(b)?
+    let sum = simplify(Calc.Sum([Calc.Prod([Calc.Num(ka), move x]), Calc.Prod([Calc.Num(kb), move y])]))
+    let _ = calc_type(sum)?
+    .Some(from_calc(sum))
+}
+priv fn mix(a: Val, b: Val, t: f64) -> Option<Val> {
+    match a {
+        .Num(x) if b is .Num(_) => {
+            let y = if b is .Num(y) { y } else { 0.0 }
+            .Some(Val.Num(lerp(x, y, t)))
+        }
+        .Dim { v: x, u } => {
+            if b is .Dim { v: y, u: w } && u == w { return .Some(Val.Dim { v: lerp(x, y, t), u }) }
+            if b is .Dim { .. } | .Calc(_) { return weighted(a, 1.0 - t, b, t) }
+            .None
+        }
+        .Calc(_) if b is .Dim { .. } | .Calc(_) | .Num(_) => weighted(a, 1.0 - t, b, t)
+        .Color(_) | .Wide(_) => if is_color(b) { .Some(mix_color(a, b, t)) } else { .None }
+        .Fn { name, args } => {
+            let .Fn { name: n2, args: more } = b else { return .None }
+            if name != n2 { return .None }
+            .Some(Val.Fn { name, args: mix_all(args, more, t)? })
+        }
+        .Seq(xs) => {
+            let .Seq(ys) = b else { return .None }
+            .Some(Val.Seq(mix_all(xs, ys, t)?))
+        }
+        .Commas(xs) => {
+            let .Commas(ys) = b else { return .None }
+            .Some(Val.Commas(mix_all(xs, ys, t)?))
+        }
+        _ => if val_text(a) == val_text(b) { .Some(a.clone()) } else { .None }
+    }
+}
+priv fn mix_all(xs: [Val], ys: [Val], t: f64) -> Option<Vec<Val>> {
+    if xs.len() != ys.len() { return .None }
+    let out: Vec<Val> = []
+    for i in 0..xs.len() { out.push(mix(xs[i], ys[i], t)?) }
+    .Some(move out)
+}
+priv fn items(v: Val) -> Vec<Val> { if v is .Commas(xs) { xs.clone() } else { [v.clone()] } }
+priv fn listed(move xs: Vec<Val>) -> Val {
+    if xs.len() == 1 { return xs.pop() ?? Val.Kw(kw.NONE) }
+    .Commas(move xs)
+}
+/// Lists of positions and sizes repeat to a common length.
+priv fn mix_repeated(a: Val, b: Val, t: f64) -> Option<Val> {
+    if key(a) == kw.NONE || key(b) == kw.NONE { return .None }
+    let xs = items(a)
+    let ys = items(b)
+    let n = xs.len()
+    while n % ys.len() != 0 { n += xs.len(); if n > 4096 { return .None } }
+    let out: Vec<Val> = []
+    for i in 0..n { out.push(mix(xs[i % xs.len()], ys[i % ys.len()], t)?) }
+    .Some(listed(move out))
+}
+
+// -- Shadows and filters ----------------------------------------------------------------------------------
+
+/// A shadow's parts in one order: x, y, blur, spread, colour, inset.
+priv struct ShadowParts { n: [Val; 4], color: Val, inset: bool }
+priv fn zero() -> Val { Val.Dim { v: 0.0, u: .Px } }
+priv fn shadow_parts(v: Val) -> ShadowParts {
+    let out = ShadowParts { n: [zero(), zero(), zero(), zero()], color: Val.Color(base.TRANSPARENT), inset: false }
+    let i: u64 = 0
+    let one: Vec<Val> = [v.clone()]
+    let xs: [Val] = if v is .Seq(ys) { ys } else { one }
+    for x in xs {
+        if is_color(x) || has_context(x) { out.color = x.clone() }
+        else if key(x) == kw.INSET { out.inset = true }
+        else if i < 4 { out.n[i] = x.clone(); i += 1 }
+    }
+    out
+}
+priv fn shadow_val(s: ShadowParts, box: bool) -> Val {
+    let out: Vec<Val> = [s.color.clone(), s.n[0].clone(), s.n[1].clone(), s.n[2].clone()]
+    if box { out.push(s.n[3].clone()) }
+    if s.inset { out.push(.Kw(kw.INSET)) }
+    .Seq(move out)
+}
+priv fn spread_given(v: Val) -> bool {
+    let n: u64 = 0
+    if v is .Seq(xs) { for x in xs { if x is .Dim { .. } | .Calc(_) { n += 1 } } }
+    n > 3
+}
+priv fn mix_shadows(a: Val, b: Val, t: f64) -> Option<Val> {
+    let xs = if key(a) == kw.NONE { [] } else { items(a) }
+    let ys = if key(b) == kw.NONE { [] } else { items(b) }
+    if xs.is_empty() && ys.is_empty() { return .Some(a.clone()) }
+    let out: Vec<Val> = []
+    for i in 0..std.num.max(xs.len(), ys.len()) {
+        let empty = ShadowParts { n: [zero(), zero(), zero(), zero()], color: Val.Color(base.TRANSPARENT), inset: false }
+        let x = if i < xs.len() { shadow_parts(xs[i]) } else { empty.clone() }
+        let y = if i < ys.len() { shadow_parts(ys[i]) } else { empty.clone() }
+        if i >= xs.len() { x.inset = y.inset }
+        if i >= ys.len() { y.inset = x.inset }
+        if x.inset != y.inset { return .None }
+        let r = ShadowParts { n: [zero(), zero(), zero(), zero()], color: mix_color(x.color, y.color, t), inset: x.inset }
+        for k in 0..4 { r.n[k] = mix(x.n[k], y.n[k], t)? }
+        if r.n[2] is .Dim { v, .. } && v < 0.0 { r.n[2] = zero() }
+        out.push(shadow_val(r, i < xs.len() && spread_given(xs[i]) || i < ys.len() && spread_given(ys[i])))
+    }
+    .Some(listed(move out))
+}
+priv fn functions(v: Val) -> Vec<Val> {
+    if key(v) == kw.NONE { return [] }
+    if v is .Seq(xs) { xs.clone() } else { [v.clone()] }
+}
+priv fn chained(move xs: Vec<Val>) -> Val {
+    if xs.is_empty() { return .Kw(kw.NONE) }
+    if xs.len() == 1 { return xs.pop() ?? Val.Kw(kw.NONE) }
+    .Seq(move xs)
+}
+priv fn filter_rest(name: u16) -> Option<Val> {
+    match name {
+        kw.BLUR => .Some(Val.Fn { name, args: [zero()] })
+        kw.HUE_ROTATE => .Some(Val.Fn { name, args: [Val.Dim { v: 0.0, u: .Deg }] })
+        kw.BRIGHTNESS | kw.CONTRAST | kw.OPACITY | kw.SATURATE => .Some(Val.Fn { name, args: [Val.Num(1.0)] })
+        kw.GRAYSCALE | kw.INVERT | kw.SEPIA => .Some(Val.Fn { name, args: [Val.Num(0.0)] })
+        _ => .None
+    }
+}
+/// A missing argument is its default, and percentages are numbers.
+priv fn filter_full(v: Val) -> Val {
+    let .Fn { name, args } = v else { return v.clone() }
+    if args.is_empty() { return if name is kw.BLUR | kw.HUE_ROTATE { filter_rest(name) ?? v.clone() } else { Val.Fn { name, args: [Val.Num(1.0)] } } }
+    if args.len() == 1 && args[0] is .Dim { v: x, u: .Pct } { return Val.Fn { name, args: [Val.Num(x / 100.0)] } }
+    v.clone()
+}
+priv fn mix_filters(a: Val, b: Val, t: f64) -> Option<Val> {
+    let xs = functions(a)
+    let ys = functions(b)
+    let out: Vec<Val> = []
+    for i in 0..std.num.max(xs.len(), ys.len()) {
+        let x = if i < xs.len() { filter_full(xs[i]) } else { Val.Kw(kw.NONE) }
+        let y = if i < ys.len() { filter_full(ys[i]) } else { Val.Kw(kw.NONE) }
+        let name = if x is .Fn { name, .. } { name } else if y is .Fn { name, .. } { name } else { return .None }
+        if name == kw.DROP_SHADOW {
+            let p = if x is .Fn { args, .. } { Val.Seq(args.clone()) } else { Val.Kw(kw.NONE) }
+            let q = if y is .Fn { name: other, args } { if other != name { return .None }; Val.Seq(args.clone()) } else { Val.Kw(kw.NONE) }
+            let m = mix_shadows(p, q, t)?
+            out.push(Val.Fn { name, args: if m is .Seq(parts) { parts.clone() } else { [move m] } })
+            continue
+        }
+        if x is .Kw(_) { x = filter_rest(name)? }
+        if y is .Kw(_) { y = filter_rest(name)? }
+        let m = mix(x, y, t)?
+        if m is .Fn { name: f, args } && f != kw.HUE_ROTATE && args.len() == 1 {
+            if args[0] is .Num(v) {
+                let top: f64 = if f is kw.GRAYSCALE | kw.INVERT | kw.SEPIA | kw.OPACITY { 1.0 } else { std.f64.INFINITY }
+                m = Val.Fn { name: f, args: [Val.Num(std.num.clamp(v, 0.0, top))] }
+            } else if args[0] is .Dim { v, u } && v < 0.0 { m = Val.Fn { name: f, args: [Val.Dim { v: 0.0, u }] } }
+        }
+        out.push(move m)
+    }
+    .Some(chained(move out))
+}
+
+// -- Transforms -----------------------------------------------------------------------------------------------
+
+priv fn fn_args(v: Val) -> Vec<Val> {
+    let .Fn { args, .. } = v else { return [] }
+    if args.len() == 1 && args[0] is .Commas(xs) { return xs.clone() }
+    let out: Vec<Val> = []
+    for a in args { if !(a is .Comma) { out.push(a.clone()) } }
+    out
+}
+priv fn call(name: u16, move args: Vec<Val>) -> Val { Val.Fn { name, args: if args.len() == 1 { move args } else { [Val.Commas(move args)] } } }
+priv fn deg(x: f64) -> Val { Val.Dim { v: x, u: .Deg } }
+priv fn ratio(v: Val) -> Val { if v is .Dim { v: x, u: .Pct } { Val.Num(x / 100.0) } else { v.clone() } }
+/// Numbers and percentages as numbers; `None` when there is anything else, such as a `calc()`.
+priv fn ratios(vs: [Val]) -> Option<Vec<Val>> {
+    for v in vs { if !(v is .Num(_) | .Dim { u: .Pct, .. }) { return .None } }
+    .Some([ratio(v) for v in vs])
+}
+/// The general form of a transform function: `translateX(a)` is `translate(a, 0)`, and with `deep` its 3D form.
+priv fn general(v: Val, deep: bool) -> Val {
+    let .Fn { name, .. } = v else { return v.clone() }
+    let a = fn_args(v)
+    if a.is_empty() { return v.clone() }
+    let one = Val.Num(1.0)
+    let xyz: Option<(u16, [Val; 3])> = match name {
+        kw.TRANSLATEX => .Some((kw.TRANSLATE, [a[0].clone(), zero(), zero()]))
+        kw.TRANSLATEY => .Some((kw.TRANSLATE, [zero(), a[0].clone(), zero()]))
+        kw.TRANSLATEZ => .Some((kw.TRANSLATE3D, [zero(), zero(), a[0].clone()]))
+        kw.TRANSLATE => .Some((kw.TRANSLATE, [a[0].clone(), if a.len() > 1 { a[1].clone() } else { zero() }, zero()]))
+        kw.TRANSLATE3D if a.len() == 3 => .Some((kw.TRANSLATE3D, [a[0].clone(), a[1].clone(), a[2].clone()]))
+        kw.SCALEX => .Some((kw.SCALE, [ratio(a[0]), one.clone(), one.clone()]))
+        kw.SCALEY => .Some((kw.SCALE, [one.clone(), ratio(a[0]), one.clone()]))
+        kw.SCALEZ => .Some((kw.SCALE3D, [one.clone(), one.clone(), ratio(a[0])]))
+        kw.SCALE => .Some((kw.SCALE, [ratio(a[0]), ratio(if a.len() > 1 { a[1] } else { a[0] }), one.clone()]))
+        kw.SCALE3D if a.len() == 3 => .Some((kw.SCALE3D, [ratio(a[0]), ratio(a[1]), ratio(a[2])]))
+        _ => .None
+    }
+    if xyz is .Some(f) {
+        if f.0 is kw.TRANSLATE3D | kw.SCALE3D || deep {
+            return call(if f.0 is kw.TRANSLATE | kw.TRANSLATE3D { kw.TRANSLATE3D } else { kw.SCALE3D }, [f.1[0].clone(), f.1[1].clone(), f.1[2].clone()])
+        }
+        return call(f.0, [f.1[0].clone(), f.1[1].clone()])
+    }
+    match name {
+        kw.ROTATEZ if !deep => call(kw.ROTATE, [a[0].clone()])
+        kw.ROTATE | kw.ROTATEZ if deep => call(kw.ROTATE3D, [Val.Num(0.0), Val.Num(0.0), one, a[0].clone()])
+        kw.ROTATEX if deep => call(kw.ROTATE3D, [one, Val.Num(0.0), Val.Num(0.0), a[0].clone()])
+        kw.ROTATEY if deep => call(kw.ROTATE3D, [Val.Num(0.0), one, Val.Num(0.0), a[0].clone()])
+        _ => v.clone()
+    }
+}
+/// The function that does nothing where `like` does something.
+priv fn neutral(like: Val) -> Option<Val> {
+    let .Fn { name, .. } = like else { return .None }
+    let a = fn_args(like)
+    let out: Vec<Val> = []
+    match name {
+        kw.SCALE | kw.SCALE3D | kw.SCALEX | kw.SCALEY | kw.SCALEZ => { for _ in a { out.push(Val.Num(1.0)) } }
+        kw.MATRIX => { for i in 0..6 { out.push(Val.Num(if i == 0 || i == 3 { 1.0 } else { 0.0 })) } }
+        kw.ROTATE3D => { if a.len() != 4 { return .None }; for i in 0..3 { out.push(a[i].clone()) }; out.push(deg(0.0)) }
+        kw.PERSPECTIVE => out.push(.Kw(kw.NONE))
+        kw.MATRIX3D => return .None
+        _ => { for x in a { out.push(match x { .Dim { u, .. } => Val.Dim { v: 0.0, u }, .Calc(_) => zero(), _ => Val.Num(0.0) }) } }
+    }
+    .Some(call(name, move out))
+}
+priv fn mix_pair(a: Val, b: Val, t: f64) -> Option<Val> {
+    let .Fn { name: n1, .. } = a else { return .None }
+    let .Fn { name: n2, .. } = b else { return .None }
+    let x = a.clone()
+    let y = b.clone()
+    if n1 != n2 {
+        x = general(a, false)
+        y = general(b, false)
+        if fn_name(x) != fn_name(y) {
+            x = general(a, true)
+            y = general(b, true)
+            if fn_name(x) != fn_name(y) { return .None }
+        }
+    }
+    let name = fn_name(x)
+    let xs = fn_args(x)
+    let ys = fn_args(y)
+    if name == kw.MATRIX { return mix_matrices(x, y, t) }
+    if name == kw.MATRIX3D { return .None }
+    if name == kw.PERSPECTIVE {
+        // Interpolates as one over the distance.
+        let p = if xs[0] is .Dim { v, .. } { 1.0 / std.num.max(v, 1.0) } else { 0.0 }
+        let q = if ys[0] is .Dim { v, .. } { 1.0 / std.num.max(v, 1.0) } else { 0.0 }
+        let r = lerp(p, q, t)
+        return .Some(call(name, [if r <= 0.0 { Val.Kw(kw.NONE) } else { Val.Dim { v: 1.0 / r, u: .Px } }]))
+    }
+    if name == kw.ROTATE3D {
+        if xs.len() != 4 || ys.len() != 4 { return .None }
+        let turn_x = scalar(xs[3]).to_f64()
+        let turn_y = scalar(ys[3]).to_f64()
+        let u = axis_of(xs)
+        let v = axis_of(ys)
+        // A turn by nothing has the other's axis; two different axes go through a quaternion.
+        if turn_x == 0.0 { u = v } else if turn_y == 0.0 { v = u }
+        if (u[0] - v[0]).abs() < 1.0e-6 && (u[1] - v[1]).abs() < 1.0e-6 && (u[2] - v[2]).abs() < 1.0e-6 {
+            return .Some(call(name, [Val.Num(u[0]), Val.Num(u[1]), Val.Num(u[2]), deg(lerp(turn_x, turn_y, t))]))
+        }
+        let q = slerp(quat(u, turn_x), quat(v, turn_y), t)
+        let half = std.f64.acos(std.num.clamp(q[3], -1.0, 1.0))
+        let s = std.f64.sin(half)
+        if s.abs() < 1.0e-9 { return .Some(call(name, [Val.Num(0.0), Val.Num(0.0), Val.Num(1.0), deg(0.0)])) }
+        return .Some(call(name, [Val.Num(q[0] / s), Val.Num(q[1] / s), Val.Num(q[2] / s), deg(half * 2.0 * 57.29577951308232)]))
+    }
+    if name == kw.SKEW {
+        if xs.len() < 2 { xs.push(deg(0.0)) }
+        if ys.len() < 2 { ys.push(deg(0.0)) }
+    }
+    if name is kw.TRANSLATE | kw.SCALE {
+        let full = general(x, false)
+        let more = general(y, false)
+        return .Some(call(name, mix_all(fn_args(full), fn_args(more), t)?))
+    }
+    if mix_all(xs, ys, t) is .Some(out) { return .Some(call(name, move out)) }
+    if !(name is kw.SCALE3D | kw.SCALEX | kw.SCALEY | kw.SCALEZ) { return .None }
+    // `50%` has to mix with the `1` of what does nothing.
+    .Some(call(name, mix_all(ratios(xs)?, ratios(ys)?, t)?))
+}
+priv fn fn_name(v: Val) -> u16 { if v is .Fn { name, .. } { name } else { 0 } }
+priv fn axis_of(a: [Val]) -> [f64; 3] {
+    let v: [f64; 3] = [scalar(a[0]).to_f64(), scalar(a[1]).to_f64(), scalar(a[2]).to_f64()]
+    let n = std.f64.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if n > 0.0 { [v[0] / n, v[1] / n, v[2] / n] } else { [0.0, 0.0, 1.0] }
+}
+priv fn quat(axis: [f64; 3], turn: f64) -> [f64; 4] {
+    let h = turn * 0.017453292519943295 / 2.0
+    let s = std.f64.sin(h)
+    [axis[0] * s, axis[1] * s, axis[2] * s, std.f64.cos(h)]
+}
+priv fn slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    let dot = std.num.clamp(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3], -1.0, 1.0)
+    if dot.abs() == 1.0 { return a }
+    let theta = std.f64.acos(dot)
+    let w = std.f64.sin(t * theta) / std.f64.sqrt(1.0 - dot * dot)
+    let out: [f64; 4] = [0.0; 4]
+    for i in 0..4 { out[i] = a[i] * (std.f64.cos(t * theta) - dot * w) + b[i] * w }
+    out
+}
+priv fn mix_transforms(a: Val, b: Val, t: f64) -> Option<Val> {
+    let xs = functions(a)
+    let ys = functions(b)
+    let n = std.num.max(xs.len(), ys.len())
+    if n == 0 { return .Some(Val.Kw(kw.NONE)) }
+    let out: Vec<Val> = []
+    for i in 0..n {
+        let x = if i < xs.len() { xs[i].clone() } else { neutral(ys[i]) ?? Val.Kw(kw.NONE) }
+        let y = if i < ys.len() { ys[i].clone() } else { neutral(xs[i]) ?? Val.Kw(kw.NONE) }
+        if mix_pair(x, y, t) is .Some(v) { out.push(v.clone()); continue }
+        // From the first pair that doesn't fit, the rest goes as matrices.
+        let p = list_matrix(if i < xs.len() { xs[i..] } else { xs[0..0] })?
+        let q = list_matrix(if i < ys.len() { ys[i..] } else { ys[0..0] })?
+        out.push(mix_flat(p, q, t)?)
+        break
+    }
+    .Some(chained(move out))
+}
+/// The 2D matrix of functions whose lengths are all in px; `None` with percentages or depth.
+priv fn list_matrix(xs: [Val]) -> Option<[f64; 6]> {
+    let m: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    for x in xs {
+        let g = general(x, false)
+        let a = fn_args(g)
+        let v: [f64; 6] = [0.0; 6]
+        for i in 0..a.len() {
+            if i >= 6 || a[i] is .Dim { u: .Pct, .. } | .Calc(_) { return .None }
+            v[i] = scalar(a[i]).to_f64()
+        }
+        let k: [f64; 6] = match fn_name(g) {
+            kw.MATRIX => v
+            kw.TRANSLATE => [1.0, 0.0, 0.0, 1.0, v[0], v[1]]
+            kw.SCALE => [v[0], 0.0, 0.0, v[1], 0.0, 0.0]
+            kw.ROTATE => {
+                let r = v[0] * 0.017453292519943295
+                [std.f64.cos(r), std.f64.sin(r), 0.0 - std.f64.sin(r), std.f64.cos(r), 0.0, 0.0]
+            }
+            kw.SKEW => [1.0, std.f64.tan(v[1] * 0.017453292519943295), std.f64.tan(v[0] * 0.017453292519943295), 1.0, 0.0, 0.0]
+            kw.SKEWX => [1.0, 0.0, std.f64.tan(v[0] * 0.017453292519943295), 1.0, 0.0, 0.0]
+            kw.SKEWY => [1.0, std.f64.tan(v[0] * 0.017453292519943295), 0.0, 1.0, 0.0, 0.0]
+            _ => return .None
+        }
+        m = [m[0] * k[0] + m[2] * k[1], m[1] * k[0] + m[3] * k[1], m[0] * k[2] + m[2] * k[3], m[1] * k[2] + m[3] * k[3]
+            , m[0] * k[4] + m[2] * k[5] + m[4], m[1] * k[4] + m[3] * k[5] + m[5]]
+    }
+    .Some(m)
+}
+priv fn mix_matrices(a: Val, b: Val, t: f64) -> Option<Val> { mix_flat(list_matrix([a.clone()])?, list_matrix([b.clone()])?, t) }
+/// css-transforms-1, "Interpolation of 2D matrices": take both apart, mix the parts, put together.
+priv fn mix_flat(a: [f64; 6], b: [f64; 6], t: f64) -> Option<Val> {
+    let p = taken_apart(a)?
+    let q = taken_apart(b)?
+    // sx, sy, angle, m11, m12, m21, m22, tx, ty
+    if p[0] < 0.0 && q[1] < 0.0 || p[1] < 0.0 && q[0] < 0.0 {
+        p[0] = 0.0 - p[0]
+        p[1] = 0.0 - p[1]
+        p[2] += if p[2] < 0.0 { 180.0 } else { -180.0 }
+    }
+    if p[2] == 0.0 { p[2] = 360.0 }
+    if q[2] == 0.0 { q[2] = 360.0 }
+    if (p[2] - q[2]).abs() > 180.0 { if p[2] > q[2] { p[2] -= 360.0 } else { q[2] -= 360.0 } }
+    let r: [f64; 9] = [0.0; 9]
+    for i in 0..9 { r[i] = lerp(p[i], q[i], t) }
+    let th = r[2] * 0.017453292519943295
+    let c = std.f64.cos(th)
+    let s = std.f64.sin(th)
+    // [m11 m12 m21 m22] turned by the angle, then scaled.
+    let m0 = r[3] * c + r[5] * s
+    let m1 = r[4] * c + r[6] * s
+    let m2 = r[5] * c - r[3] * s
+    let m3 = r[6] * c - r[4] * s
+    let v: [f64; 6] = [m0 * r[0], m1 * r[0], m2 * r[1], m3 * r[1], r[7], r[8]]
+    let out: Vec<Val> = []
+    for i in 0..6 { out.push(Val.Num(if v[i].abs() < 1.0e-12 { 0.0 } else { v[i] })) }
+    .Some(call(kw.MATRIX, move out))
+}
+priv fn taken_apart(m: [f64; 6]) -> Option<[f64; 9]> {
+    let a = m[0]
+    let b = m[1]
+    let c = m[2]
+    let d = m[3]
+    let det = a * d - b * c
+    if det == 0.0 || !det.is_finite() { return .None }
+    let sx = std.f64.sqrt(a * a + b * b)
+    let sy = std.f64.sqrt(c * c + d * d)
+    if det < 0.0 { if a < d { sx = 0.0 - sx } else { sy = 0.0 - sy } }
+    if sx != 0.0 { a = a / sx; b = b / sx }
+    if sy != 0.0 { c = c / sy; d = d / sy }
+    let angle = std.f64.atan2(b, a)
+    let sn = 0.0 - b
+    let cs = a
+    if angle != 0.0 {
+        let m11 = a
+        let m12 = b
+        let m21 = c
+        let m22 = d
+        a = cs * m11 + sn * m21
+        b = cs * m12 + sn * m22
+        c = 0.0 - sn * m11 + cs * m21
+        d = 0.0 - sn * m12 + cs * m22
+    }
+    .Some([sx, sy, angle * 57.29577951308232, a, b, c, d, m[4], m[5]])
+}
+/// `translate`, `scale` and `rotate`, where `none` is the neutral value.
+priv fn mix_single(p: u16, a: Val, b: Val, t: f64) -> Option<Val> {
+    let none_a = key(a) == kw.NONE
+    let none_b = key(b) == kw.NONE
+    if none_a && none_b { return .Some(a.clone()) }
+    let xs = parts_of(p, a)
+    let ys = parts_of(p, b)
+    if p == prop.ROTATE {
+        if xs.len() == 1 && ys.len() == 1 { return mix(xs[0], ys[0], t) }
+        // With an axis: as `rotate3d()`, and back to axis and angle.
+        let m = mix_pair(turn_about(xs), turn_about(ys), t)?
+        let r = fn_args(m)
+        if r.len() != 4 { return .None }
+        return .Some(Val.Seq(move r))
+    }
+    while xs.len() < ys.len() { xs.push(if p == prop.SCALE { Val.Num(1.0) } else { zero() }) }
+    while ys.len() < xs.len() { ys.push(if p == prop.SCALE { Val.Num(1.0) } else { zero() }) }
+    let out = mix_all(xs, ys, t)?
+    .Some(shortened(p, move out))
+}
+priv fn turn_about(v: [Val]) -> Val {
+    let up = Val.Num(1.0)
+    let no = Val.Num(0.0)
+    if v.len() == 4 { return call(kw.ROTATE3D, [v[0].clone(), v[1].clone(), v[2].clone(), v[3].clone()]) }
+    if v.len() == 2 {
+        // `x 45deg`: a letter and an angle, in either order.
+        let k = if v[0] is .Kw(k) { k } else { key(v[1]) }
+        let a = if v[0] is .Kw(_) { v[1].clone() } else { v[0].clone() }
+        return if k == kw.X { call(kw.ROTATE3D, [up, no.clone(), no, a]) } else if k == kw.Y { call(kw.ROTATE3D, [no.clone(), up, no, a]) } else { call(kw.ROTATE3D, [no.clone(), no, up, a]) }
+    }
+    call(kw.ROTATE3D, [no.clone(), no, up, if v.is_empty() { deg(0.0) } else { v[0].clone() }])
+}
+priv fn parts_of(p: u16, v: Val) -> Vec<Val> {
+    if key(v) == kw.NONE { return if p == prop.SCALE { [Val.Num(1.0), Val.Num(1.0)] } else if p == prop.ROTATE { [deg(0.0)] } else { [zero(), zero()] } }
+    let xs: Vec<Val> = if v is .Seq(ys) { ys.clone() } else { [v.clone()] }
+    if p == prop.SCALE {
+        for x in mut xs { x = ratio(x) }
+        if xs.len() == 1 { xs.push(xs[0].clone()) }
+    }
+    if p == prop.TRANSLATE && xs.len() == 1 { xs.push(zero()) }
+    xs
+}
+priv fn shortened(p: u16, move v: Vec<Val>) -> Val {
+    let rest = if p == prop.SCALE { "1" } else { "0px" }
+    if v.len() == 3 && val_text(v[2]) == rest { v.truncate(2) }
+    if v.len() == 2 {
+        if p == prop.TRANSLATE && val_text(v[1]) == rest { v.truncate(1) }
+        else if p == prop.SCALE && val_text(v[1]) == val_text(v[0]) { v.truncate(1) }
+    }
+    if v.len() == 1 { return v.pop() ?? Val.Kw(kw.NONE) }
+    .Seq(move v)
+}
+
+// -- One value on top of another -----------------------------------------------------------------------------
+
+/// `composite: add` (or `accumulate`): `b` on top of `under`. `b` itself where nothing adds up.
+pub fn compose(p: u16, under: Val, b: Val, accumulate: bool) -> Val {
+    let out: Option<Val> = match p {
+        prop.TRANSFORM => {
+            if key(b) == kw.NONE { return under.clone() }
+            if key(under) == kw.NONE { return b.clone() }
+            if accumulate { sum_transforms(under, b) } else { .None }
+        }
+        prop.FILTER | prop.BACKDROP_FILTER => {
+            if key(b) == kw.NONE { return under.clone() }
+            if key(under) == kw.NONE { return b.clone() }
+            if accumulate { sum_filters(under, b) } else { .None }
+        }
+        prop.BOX_SHADOW | prop.TEXT_SHADOW => {
+            if key(b) == kw.NONE { return under.clone() }
+            if key(under) == kw.NONE { return b.clone() }
+            if accumulate { sum_shadows(under, b) } else {
+                let xs = items(under)
+                xs.append_move(items(b))
+                .Some(listed(move xs))
+            }
+        }
+        prop.TRANSLATE | prop.SCALE => {
+            let xs = parts_of(p, under)
+            let ys = parts_of(p, b)
+            while xs.len() < ys.len() { xs.push(if p == prop.SCALE { Val.Num(1.0) } else { zero() }) }
+            while ys.len() < xs.len() { ys.push(if p == prop.SCALE { Val.Num(1.0) } else { zero() }) }
+            let sum: Vec<Val> = []
+            for i in 0..xs.len() {
+                if p == prop.SCALE {
+                    let x = scalar(xs[i]).to_f64()
+                    let y = scalar(ys[i]).to_f64()
+                    sum.push(Val.Num(if accumulate { x + y - 1.0 } else { x * y }))
+                } else { sum.push(added(xs[i], ys[i]) ?? ys[i].clone()) }
+            }
+            .Some(shortened(p, move sum))
+        }
+        prop.VISIBILITY => .None
+        _ => added(under, b)
+    }
+    if out is .Some(v) { return limited(p, v) }
+    if p is prop.TRANSFORM | prop.FILTER | prop.BACKDROP_FILTER && !accumulate {
+        let xs = functions(under)
+        xs.append_move(functions(b))
+        return chained(move xs)
+    }
+    b.clone()
+}
+priv fn added(a: Val, b: Val) -> Option<Val> {
+    match a {
+        .Num(x) => if b is .Num(y) { .Some(Val.Num(x + y)) } else { .None }
+        .Dim { .. } | .Calc(_) => if b is .Dim { .. } | .Calc(_) { weighted(a, 1.0, b, 1.0) } else { .None }
+        .Color(x) => {
+            let .Color(y) = b else { return .None }
+            let c: [f64; 4] = [0.0; 4]
+            let ax = x.a.to_f64() / 255.0
+            let ay = y.a.to_f64() / 255.0
+            c[0] = x.r.to_f64() * ax + y.r.to_f64() * ay
+            c[1] = x.g.to_f64() * ax + y.g.to_f64() * ay
+            c[2] = x.b.to_f64() * ax + y.b.to_f64() * ay
+            let alpha = std.num.min(ax + ay, 1.0)
+            if alpha <= 0.0 { return .Some(Val.Color(base.TRANSPARENT)) }
+            .Some(Val.Color(base.Color { r: unit_byte(c[0] / alpha / 255.0), g: unit_byte(c[1] / alpha / 255.0), b: unit_byte(c[2] / alpha / 255.0), a: unit_byte(alpha) }))
+        }
+        .Seq(xs) => {
+            let .Seq(ys) = b else { return .None }
+            if xs.len() != ys.len() { return .None }
+            let out: Vec<Val> = []
+            for i in 0..xs.len() { out.push(added(xs[i], ys[i])?) }
+            .Some(Val.Seq(move out))
+        }
+        .Commas(xs) => {
+            let .Commas(ys) = b else { return .None }
+            if xs.len() != ys.len() { return .None }
+            let out: Vec<Val> = []
+            for i in 0..xs.len() { out.push(added(xs[i], ys[i])?) }
+            .Some(Val.Commas(move out))
+        }
+        _ => .None
+    }
+}
+priv fn sum_transforms(a: Val, b: Val) -> Option<Val> {
+    let xs = functions(a)
+    let ys = functions(b)
+    let out: Vec<Val> = []
+    for i in 0..std.num.max(xs.len(), ys.len()) {
+        if i >= xs.len() { out.push(ys[i].clone()); continue }
+        if i >= ys.len() { out.push(xs[i].clone()); continue }
+        let x = general(xs[i], false)
+        let y = general(ys[i], false)
+        if fn_name(x) != fn_name(y) { return .None }
+        let p = fn_args(x)
+        let q = fn_args(y)
+        if p.len() != q.len() { return .None }
+        let r: Vec<Val> = []
+        for k in 0..p.len() {
+            // Factors count from 1: two scales by 2 accumulate to 3.
+            if fn_name(x) is kw.SCALE | kw.SCALE3D { r.push(Val.Num(scalar(p[k]).to_f64() + scalar(q[k]).to_f64() - 1.0)) }
+            else { r.push(added(p[k], q[k])?) }
+        }
+        out.push(call(fn_name(x), move r))
+    }
+    .Some(chained(move out))
+}
+priv fn sum_filters(a: Val, b: Val) -> Option<Val> {
+    let xs = functions(a)
+    let ys = functions(b)
+    let out: Vec<Val> = []
+    for i in 0..std.num.max(xs.len(), ys.len()) {
+        if i >= xs.len() { out.push(ys[i].clone()); continue }
+        if i >= ys.len() { out.push(xs[i].clone()); continue }
+        let x = filter_full(xs[i])
+        let y = filter_full(ys[i])
+        let name = fn_name(x)
+        if name != fn_name(y) { return .None }
+        let p = fn_args(x)
+        let q = fn_args(y)
+        if p.len() != q.len() { return .None }
+        let one = name is kw.BRIGHTNESS | kw.CONTRAST | kw.OPACITY | kw.SATURATE
+        let r: Vec<Val> = []
+        for k in 0..p.len() { r.push(if one { Val.Num(scalar(p[k]).to_f64() + scalar(q[k]).to_f64() - 1.0) } else { added(p[k], q[k])? }) }
+        out.push(Val.Fn { name, args: move r })
+    }
+    .Some(chained(move out))
+}
+priv fn sum_shadows(a: Val, b: Val) -> Option<Val> {
+    let xs = items(a)
+    let ys = items(b)
+    let out: Vec<Val> = []
+    for i in 0..std.num.max(xs.len(), ys.len()) {
+        if i >= xs.len() { out.push(ys[i].clone()); continue }
+        if i >= ys.len() { out.push(xs[i].clone()); continue }
+        let x = shadow_parts(xs[i])
+        let y = shadow_parts(ys[i])
+        if x.inset != y.inset { return .None }
+        let r = ShadowParts { n: [zero(), zero(), zero(), zero()], color: added(x.color, y.color)?, inset: x.inset }
+        for k in 0..4 { r.n[k] = added(x.n[k], y.n[k])? }
+        out.push(shadow_val(r, spread_given(xs[i]) || spread_given(ys[i])))
+    }
+    .Some(listed(move out))
+}
+/// How far apart two values are, for paced animation and `transition` reversal: 0 when equal.
+pub fn same_value(a: Val, b: Val) -> bool {
+    if val_text(a) == val_text(b) { return true }
+    let xs = functions(a)
+    let ys = functions(b)
+    if xs.is_empty() || xs.len() != ys.len() { return false }
+    for i in 0..xs.len() {
+        if xs[i] == ys[i] { continue }
+        // `scaleX(50%)` is `scaleX(0.5)`.
+        let name = fn_name(xs[i])
+        if name != fn_name(ys[i]) || !(name is kw.SCALE | kw.SCALE3D | kw.SCALEX | kw.SCALEY | kw.SCALEZ) { return false }
+        let .Some(p) = ratios(fn_args(xs[i])) else { return false }
+        let .Some(q) = ratios(fn_args(ys[i])) else { return false }
+        if p != q { return false }
+    }
+    true
+}

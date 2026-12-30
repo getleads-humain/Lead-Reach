@@ -1,0 +1,103 @@
+/// A described action is a selection problem, not an invitation to invent
+/// CSS. Give the model the relevant controls and the real list of ref IDs.
+/// The ordinary validator and approval path still handle the returned call.
+namespace app
+
+priv fn agent_candidate(op:str,role:str) -> bool {
+    match op {
+        "click" => role is "button" | "link" | "checkbox" | "radio" | "switch" | "DisclosureTriangle" | "menuitem" | "tab" | "generic"
+        "fill" => role is "textbox" | "searchbox" | "spinbutton" | "combobox"
+        "select" => role is "combobox" | "listbox"
+        "check" => role is "checkbox" | "radio"
+        _ => false
+    }
+}
+
+priv fn agent_focus(mut g:AgentGuard,words:str,tree:str) -> str {
+    if !(g.forced is "click" | "fill" | "select" | "check") { return base.own(tree) }
+    let rows = ""
+    for line in tree.lines() {
+        let row = line.trim()
+        let parts = row.split(" ")
+        if parts.len() < 2 { continue }
+        if parts[0] == "Frame" { rows.push("$row\n"); continue }
+        if !agent_ref(parts[0]) || row.ends_with(" disabled") { continue }
+        if g.forced == "select" && parts[1] == "option" { rows.push("  $row\n"); continue }
+        if !agent_candidate(g.forced,parts[1]) { continue }
+        g.refs.push(parts[0].clone())
+        rows.push("$row\n")
+    }
+    if g.refs.is_empty() { return base.own(tree) }
+    if g.forced == "check" {
+        let lower = lower_ascii(words)
+        g.uncheck = lower.starts_with("uncheck ") || lower.starts_with("untick ") || lower.starts_with("clear ") || lower.ends_with(" off")
+    }
+    // With an explicit value, the user (not the model) supplies spelling,
+    // punctuation and capitalization. Other phrasings use a value argument.
+    if g.forced == "fill" && (try words.find(" with ")) is .Ok(at) {
+        let v = words[at+6..].trim()
+        if v != "" {
+            if v.starts_with("\"") && v.ends_with("\"") {
+                if (try std.json.Value.parse(v)) is .Ok(value) { g.literal = value.as_str() }
+            } else { g.literal = .Some(base.own(v)) }
+        }
+    }
+    rows
+}
+
+priv fn agent_focus_schema(g:AgentGuard) -> str {
+    if g.refs.is_empty() { return "" }
+    let props = "\"ref\":{\"type\":\"string\",\"enum\":${std.json.encode<Vec<str>>(g.refs)}}"
+    let required = "\"ref\""
+    if g.forced == "select" || g.forced == "fill" && g.literal.is_none() {
+        let tip = if g.forced == "select" { "Use the option value, not its label." } else { "Exact text the user wants entered." }
+        props.push(",\"value\":{\"type\":\"string\",\"description\":${q(tip)}}")
+        required.push(",\"value\"")
+    }
+    "{\"type\":\"object\",\"properties\":{$props},\"required\":[$required],\"additionalProperties\":false}"
+}
+
+priv fn agent_focus_args(g:AgentGuard,args:std.json.Value) -> std.json.Value {
+    let v = agent_refit(args)
+    if g.refs.is_empty() { return v }
+    let out = std.json.object()
+    for k in j_keys(v) {
+        if g.forced == "check" && k == "checked" { continue }
+        if g.literal.is_some() && (k == "value" || k == "text" && (j_has(v,"selector") || j_has(v,"ref"))) { continue }
+        out.push(k,j_at(v,k))
+    }
+    if g.literal is .Some(value) { out.push("value",.Str(value.clone())) }
+    if g.forced == "check" { out.push("checked",.Bool(!g.uncheck)) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// Supply the current form before asking the helper to plan. Reading
+/// the controls uses ordinary inspection, never a credential value.
+priv fn agent_helper_controls(mut g:AgentGuard,tree:str) -> str {
+    let rows = ""
+    for line in tree.lines() {
+        let row = line.trim()
+        let parts = row.split(" ")
+        if parts.len() < 2 || !agent_ref(parts[0]) || row.ends_with(" disabled") { continue }
+        if g.helper == "login" && agent_candidate("fill",parts[1]) { g.fields.push(parts[0].clone()) }
+        else if agent_candidate("click",parts[1]) { g.buttons.push(parts[0].clone()) }
+        else { continue }
+        rows.push("$row\n")
+    }
+    rows
+}
+
+/// Limit the advertised action inputs for a small model when we have
+/// control references. The broker still validates the full returned call.
+priv fn agent_helper_schema(g:AgentGuard,name:str) -> str {
+    if name == "fill" && !g.fields.is_empty() && !g.grants.is_empty() {
+        let fields = std.json.encode<Vec<str>>(g.fields)
+        let names = std.json.encode<Vec<str>>(g.grants)
+        return "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\",\"enum\":$fields},\"secret\":{\"type\":\"string\",\"enum\":$names}},\"required\":[\"ref\",\"secret\"],\"additionalProperties\":false}"
+    }
+    if name == "click" && !g.buttons.is_empty() {
+        let buttons = std.json.encode<Vec<str>>(g.buttons)
+        return "{\"type\":\"object\",\"properties\":{\"ref\":{\"type\":\"string\",\"enum\":$buttons}},\"required\":[\"ref\"],\"additionalProperties\":false}"
+    }
+    ""
+}

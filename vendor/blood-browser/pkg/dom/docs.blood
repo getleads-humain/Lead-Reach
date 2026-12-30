@@ -1,0 +1,452 @@
+namespace dom
+
+// What scripts need beyond what the parsers do: several documents in one arena, elements by id,
+// clones and namespaces.
+
+/// A document made by a script (`new Document`, `DOMParser`, `createHTMLDocument`). Its nodes share
+/// the arena of the page's document, so moving one between documents only changes `Node.owner`.
+pub struct DocInfo {
+    pub url: str = "about:blank"
+    pub content_type: str = "text/html"
+    pub encoding: str = "UTF-8"
+    pub quirks: Quirks = .No
+    pub template_owner: bool = false
+}
+
+/// Document nodes only: not an HTML document, so names keep their case and `innerHTML` is XML.
+pub const F_XML: u32 = 0x1_0000
+/// Document nodes only: scripts see an `XMLDocument`, not a plain `Document`.
+pub const F_XML_DOCUMENT: u32 = 0x2_0000
+
+/// A template contents owner is a Document even when it uses HTML rules.
+pub fn Document.is_template_owner(d: Document, doc: base.NodeId) -> bool {
+    d.more.get_view(doc.ix) is .Some(i) && i.template_owner
+}
+
+/// This template fragment has its own owner, no longer a parser or clone placeholder.
+pub const F_CONTENT_READY: u32 = 0x4000_0000
+
+/// Elements only: made by `createElement` and not by a parser, so an `is` attribute means nothing.
+pub const F_SCRIPT_MADE: u32 = 0x8_0000
+/// Its custom element constructor failed, or is running.
+pub const F_CUSTOM_FAILED: u32 = 0x10_0000
+/// `createElement` made it in place of a custom element whose constructor failed.
+pub const F_CUSTOM_UNKNOWN: u32 = 0x20_0000
+
+/// Some mutation observer watches this node itself.
+pub const F_WATCHED: u32 = 0x4_0000
+
+/// A new document node beside the page's own.
+pub fn Document.create_document(mut d: Document, move info: DocInfo, flags: u32) -> base.NodeId {
+    let id = add(mut d, Node { kind: .Document, flags })
+    d.nodes[id.ix].owner = id
+    d.more.insert(id.ix, move info)
+    id
+}
+
+pub fn Document.is_html(d: Document, doc: base.NodeId) -> bool {
+    if d.nodes[doc.ix].flags & F_XML != 0 { return false }
+    // Pages of plain text, JSON and pictures are HTML documents of the browser's own making.
+    if doc != PAGE || d.content_type == "text/html" { return true }
+    !(d.content_type is "text/xml" | "application/xml" || d.content_type.ends_with("+xml"))
+}
+
+/// The page's own document node, whatever `Document.root` is set to for a while.
+pub const PAGE: base.NodeId = base.NodeId { ix: 0 }
+
+/// The top of the tree `n` is in: a document, a fragment, a shadow root or `n` itself.
+pub fn Document.root_of(d: Document, n: base.NodeId) -> base.NodeId {
+    let at = n
+    while d.nodes[at.ix].parent.is_some() { at = d.nodes[at.ix].parent }
+    at
+}
+
+/// Whether `n` is in a document, through shadow roots.
+pub fn Document.is_connected(d: Document, n: base.NodeId) -> bool {
+    let at = n
+    loop {
+        at = d.root_of(at)
+        if d.nodes[at.ix].kind is .Document { return true }
+        if d.nodes[at.ix].flags & F_SHADOW_ROOT == 0 { return false }
+        at = d.nodes[at.ix].host
+        if at.is_none() { return false }
+    }
+}
+
+/// Keeps the list of elements with each id: a list through the nodes, its head found by atom.
+priv fn reindex_id(mut d: Document, n: base.NodeId, id: base.Atom) {
+    let was = d.nodes[n.ix].id
+    if was == id { return }
+    if was != base.NO_ATOM {
+        let next = d.nodes[n.ix].id_next
+        let at = d.id_heads[was.ix]
+        if at == n { d.id_heads[was.ix] = next } else {
+            while at.is_some() && d.nodes[at.ix].id_next != n { at = d.nodes[at.ix].id_next }
+            if at.is_some() { d.nodes[at.ix].id_next = next }
+        }
+        d.nodes[n.ix].id_next = base.NO_NODE
+    }
+    d.nodes[n.ix].id = id
+    if id == base.NO_ATOM { return }
+    let need = id.ix.to_u64() + 1
+    if d.id_heads.len() < need {
+        d.id_heads.reserve(need - d.id_heads.len())
+        while d.id_heads.len() < need { d.id_heads.push(base.NO_NODE) }
+    }
+    d.nodes[n.ix].id_next = d.id_heads[id.ix]
+    d.id_heads[id.ix] = n
+}
+
+/// The index covers the whole arena, including detached elements and other trees.
+pub fn Document.has_duplicate_id(d: Document, id: base.Atom) -> bool {
+    if id.ix >= d.id_heads.len() { return false }
+    let head = d.id_heads[id.ix]
+    head.is_some() && d.nodes[head.ix].id_next.is_some()
+}
+
+/// The first element in tree order with this id in the tree whose top is `root` (not in shadow trees
+/// below it). Costs no walk of the document unless many elements share the id.
+pub fn Document.by_id(d: Document, root: base.NodeId, id: base.Atom) -> base.NodeId {
+    if id == base.NO_ATOM || id.ix >= d.id_heads.len() { return base.NO_NODE }
+    let best = base.NO_NODE
+    let at = d.id_heads[id.ix]
+    let steps = 0u32
+    while at.is_some() {
+        steps += 1
+        if steps > 64 { return first_by_walk(d, root, id) }
+        if d.root_of(at) == root && (best.is_none() || d.precedes(at, best)) { best = at }
+        at = d.nodes[at.ix].id_next
+    }
+    best
+}
+
+/// Whether more than one node has `id`, in any tree.
+pub fn Document.id_shared(d: Document, id: base.Atom) -> bool {
+    if id == base.NO_ATOM || id.ix >= d.id_heads.len() || d.id_heads[id.ix].is_none() { return false }
+    d.nodes[d.id_heads[id.ix].ix].id_next.is_some()
+}
+
+priv fn first_by_walk(d: Document, root: base.NodeId, id: base.Atom) -> base.NodeId {
+    let at = d.next_in(root, root)
+    while at.is_some() {
+        if d.nodes[at.ix].id == id { return at }
+        at = d.next_in(at, root)
+    }
+    base.NO_NODE
+}
+
+priv fn depth_of(d: Document, n: base.NodeId) -> u32 {
+    let k = 0u32
+    let at = d.nodes[n.ix].parent
+    while at.is_some() { k += 1; at = d.nodes[at.ix].parent }
+    k
+}
+
+/// Whether `a` comes before `b` in tree order. Both are in one tree; an ancestor comes first.
+pub fn Document.precedes(d: Document, a: base.NodeId, b: base.NodeId) -> bool {
+    if a == b { return false }
+    let da = depth_of(d, a)
+    let db = depth_of(d, b)
+    let x = a
+    let y = b
+    while da > db { x = d.nodes[x.ix].parent; da -= 1 }
+    while db > da { y = d.nodes[y.ix].parent; db -= 1 }
+    if x == y { return x == a }
+    while d.nodes[x.ix].parent != d.nodes[y.ix].parent {
+        x = d.nodes[x.ix].parent
+        y = d.nodes[y.ix].parent
+    }
+    // Siblings: look outwards from `x` both ways, so near ones are found fast.
+    let after = x
+    let before = x
+    while after.is_some() || before.is_some() {
+        if after == y { return true }
+        if before == y { return false }
+        if after.is_some() { after = d.nodes[after.ix].next }
+        if before.is_some() { before = d.nodes[before.ix].prev }
+    }
+    false
+}
+
+/// How many siblings come before `n`.
+pub fn Document.index_of(d: Document, n: base.NodeId) -> u32 {
+    let i = 0u32
+    let at = d.nodes[n.ix].prev
+    while at.is_some() { i += 1; at = d.nodes[at.ix].prev }
+    i
+}
+
+@inline
+pub fn Document.child_count(d: Document, n: base.NodeId) -> u32 { d.nodes[n.ix].kids }
+
+/// Child `i`, looked for from the nearer end.
+pub fn Document.child_at(d: Document, n: base.NodeId, i: u32) -> base.NodeId {
+    let count = d.nodes[n.ix].kids
+    if i >= count { return base.NO_NODE }
+    if i > count / 2 {
+        let at = d.nodes[n.ix].last
+        for _k in i + 1..count { at = d.nodes[at.ix].prev }
+        return at
+    }
+    let at = d.nodes[n.ix].first
+    for _k in 0..i { at = d.nodes[at.ix].next }
+    at
+}
+
+/// A copy of one node without its children, parent or shadow tree, owned by document `owner`.
+/// Scripts that have run stay so in the copy.
+pub fn Document.clone_one(mut d: Document, n: base.NodeId, owner: base.NodeId) -> base.NodeId {
+    let kept = F_SCRIPT_STARTED | F_CHECKED | F_CHECKED_DIRTY | F_SCRIPT_MADE
+    let src: view Node = d.nodes[n.ix]
+    let attrs: Vec<Attr> = if src.attrs.is_empty() { [] } else { src.attrs.clone() }
+    let classes: Vec<base.Atom> = if src.classes.is_empty() { [] } else { src.classes.clone() }
+    let text: str = if src.text.is_empty() { "" } else { src.text.clone() }
+    let copy = Node {
+        kind: src.kind, ns: src.ns, uri: src.uri, name: src.name, prefix: src.prefix
+        attrs: move attrs, classes: move classes, text: move text
+        owner, flags: src.flags & kept
+    }
+    let template = src.content.is_some()
+    let id = src.id
+    let made = add(mut d, move copy)
+    if id != base.NO_ATOM { reindex_id(mut d, made, id) }
+    if template {
+        let c = add(mut d, Node { kind: .Fragment, host: made, owner })
+        d.nodes[made.ix].content = c
+    }
+    made
+}
+
+@derive(Copy)
+priv struct Copying { from: base.NodeId, to: base.NodeId }
+
+/// A copy of `n` and everything below it, `<template>` contents included, owned by `owner`.
+/// Shadow roots aren't copied.
+pub fn Document.clone_tree(mut d: Document, n: base.NodeId, owner: base.NodeId) -> base.NodeId {
+    let top = d.clone_one(n, owner)
+    let work: Vec<Copying> = [Copying { from: n, to: top }]
+    while (try work.pop()).ok() is .Some(w) {
+        let from = w.from
+        let to = w.to
+        // Walk the children of `from` in order, down and up, without a stack per level.
+        let at = d.nodes[from.ix].first
+        let up = to
+        while at.is_some() {
+            let c = d.clone_one(at, owner)
+            link_last(mut d, up, c)
+            if d.nodes[at.ix].content.is_some() { work.push(Copying { from: d.nodes[at.ix].content, to: d.nodes[c.ix].content }) }
+            if d.nodes[at.ix].first.is_some() {
+                at = d.nodes[at.ix].first
+                up = c
+                continue
+            }
+            while at != from && d.nodes[at.ix].next.is_none() {
+                at = d.nodes[at.ix].parent
+                if at != from { up = d.nodes[up.ix].parent }
+            }
+            if at == from { break }
+            at = d.nodes[at.ix].next
+        }
+        if d.nodes[from.ix].content.is_some() && from == n { work.push(Copying { from: d.nodes[from.ix].content, to: d.nodes[to.ix].content }) }
+    }
+    top
+}
+
+/// Append a node nobody has seen yet: no change is recorded.
+priv fn link_last(mut d: Document, parent: base.NodeId, n: base.NodeId) {
+    let prev = d.nodes[parent.ix].last
+    d.nodes[n.ix].parent = parent
+    d.nodes[n.ix].prev = prev
+    if prev.is_some() { d.nodes[prev.ix].next = n } else { d.nodes[parent.ix].first = n }
+    d.nodes[parent.ix].last = n
+    d.nodes[parent.ix].kids += 1
+}
+
+/// Copy a node of another arena, and what is below it, into this one. It has no parent.
+pub fn Document.graft(mut d: Document, from: Document, n: base.NodeId, deep: bool = true) -> base.NodeId {
+    let top = graft_one(mut d, from, n)
+    if !deep { return top }
+    let work: Vec<Copying> = [Copying { from: n, to: top }]
+    while (try work.pop()).ok() is .Some(w) {
+        let c = from.nodes[w.from.ix].first
+        while c.is_some() {
+            let x = graft_one(mut d, from, c)
+            link_last(mut d, w.to, x)
+            work.push(Copying { from: c, to: x })
+            c = from.nodes[c.ix].next
+        }
+        if from.nodes[w.from.ix].content.is_some() { work.push(Copying { from: from.nodes[w.from.ix].content, to: d.nodes[w.to.ix].content }) }
+    }
+    top
+}
+
+priv fn graft_one(mut d: Document, from: Document, n: base.NodeId) -> base.NodeId {
+    let e: view Node = from.nodes[n.ix]
+    let attrs: Vec<Attr> = Vec.with_capacity(e.attrs.len())
+    for a in e.attrs {
+        attrs.push(Attr {
+            name: d.atoms.intern(from.atoms.text(a.name)), value: a.value.clone(), ns: a.ns
+            prefix: d.atoms.intern(from.atoms.text(a.prefix)), uri: d.atoms.intern(from.atoms.text(a.uri))
+        })
+    }
+    let name = d.atoms.intern(from.atoms.text(e.name))
+    let prefix = d.atoms.intern(from.atoms.text(e.prefix))
+    let uri = d.atoms.intern(from.atoms.text(e.uri))
+    if e.kind is .Element {
+        let id = d.create_element_with(name, e.ns, prefix, move attrs)
+        d.nodes[id.ix].uri = uri
+        return id
+    }
+    add(mut d, Node { kind: e.kind, name, text: e.text.clone() })
+}
+
+pub const HTML_NS: str = "http://www.w3.org/1999/xhtml"
+
+/// The address of a namespace, "" for no namespace.
+pub fn Document.ns_uri(d: Document, ns: Ns, uri: base.Atom) -> view str {
+    if ns is .Other { return d.atoms.text(uri) }
+    known_ns(ns)
+}
+
+priv fn known_ns(ns: Ns) -> view str {
+    match ns {
+        .Html => "http://www.w3.org/1999/xhtml"
+        .Svg => "http://www.w3.org/2000/svg"
+        .MathMl => "http://www.w3.org/1998/Math/MathML"
+        .XLink => "http://www.w3.org/1999/xlink"
+        .Xml => "http://www.w3.org/XML/1998/namespace"
+        .XmlNs => "http://www.w3.org/2000/xmlns/"
+        _ => ""
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Namespace { pub ns: Ns, pub uri: base.Atom = base.NO_ATOM }
+
+pub fn Document.namespace(mut d: Document, uri: str) -> Namespace {
+    let ns: Ns = match uri {
+        "" => .None
+        "http://www.w3.org/1999/xhtml" => .Html
+        "http://www.w3.org/2000/svg" => .Svg
+        "http://www.w3.org/1998/Math/MathML" => .MathMl
+        "http://www.w3.org/1999/xlink" => .XLink
+        "http://www.w3.org/XML/1998/namespace" => .Xml
+        "http://www.w3.org/2000/xmlns/" => .XmlNs
+        _ => .Other
+    }
+    if ns is .Other { return Namespace { ns, uri: d.atoms.intern(uri) } }
+    Namespace { ns }
+}
+
+/// Make `owner` the document of `n` and everything below it, shadow trees and templates included.
+pub fn Document.adopt(mut d: Document, n: base.NodeId, owner: base.NodeId) {
+    if d.nodes[n.ix].owner == owner { return }
+    let work: Vec<base.NodeId> = [n]
+    while (try work.pop()).ok() is .Some(top) {
+        let at = top
+        while at.is_some() {
+            d.nodes[at.ix].owner = owner
+            if d.nodes[at.ix].shadow.is_some() { work.push(d.nodes[at.ix].shadow) }
+            let content = d.nodes[at.ix].content
+            if content.is_some() {
+                // Adopting the host re-associates its contents with the new document.
+                d.nodes[content.ix].flags &= ~F_CONTENT_READY
+                work.push(content)
+            }
+            at = d.next_in(at, top)
+        }
+    }
+}
+
+/// An `Attr` node on its own.
+pub fn Document.create_attr(mut d: Document, name: base.Atom, space: Namespace, prefix: base.Atom, owner: base.NodeId) -> base.NodeId {
+    add(mut d, Node { kind: .Attribute, name, prefix, ns: space.ns, uri: space.uri, owner })
+}
+
+/// Something no other change shows, such as `:defined`, is different: styles must be done again.
+pub fn Document.note_state(mut d: Document, n: base.NodeId, looks: bool = false) {
+    d.version += 1
+    if d.log_mutations { d.changes.push(.State { target: n, looks }); changed_at(mut d, n, PLACE_STATE) }
+}
+pub fn Document.log_restyle(mut d: Document) { d.changes.clear() }
+
+/// Take all children of `n` out at once and give them in order. One change is recorded.
+pub fn Document.take_children(mut d: Document, n: base.NodeId) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    let at = d.nodes[n.ix].first
+    if at.is_none() { return out }
+    while at.is_some() {
+        let next = d.nodes[at.ix].next
+        d.nodes[at.ix].parent = base.NO_NODE
+        d.nodes[at.ix].prev = base.NO_NODE
+        d.nodes[at.ix].next = base.NO_NODE
+        if d.nodes[at.ix].kind is .Element { d.elements += 1 }
+        out.push(at)
+        at = next
+    }
+    d.nodes[n.ix].first = base.NO_NODE
+    d.nodes[n.ix].last = base.NO_NODE
+    d.nodes[n.ix].kids = 0
+    d.version += 1
+    d.shape += 1
+    if d.log_mutations { d.changes.push(.Children { target: n, added: [], removed: out.clone(), prev: base.NO_NODE, next: base.NO_NODE }); changed_at(mut d, n, PLACE_CHILDREN) }
+    out
+}
+
+test "ids are found in tree order, only in their own tree" {
+    let d = Document.new()
+    let root = d.root
+    let a = d.create_element("p")
+    let b = d.create_element("p")
+    let loose = d.create_element("p")
+    for n in [b, a, loose] { d.set_attr(n, base.atom.ID, "x") }
+    d.append(root, a)
+    d.append(a, b)
+    let x = d.atoms.intern("x")
+    assert d.by_id(root, x) == a && d.by_id(loose, x) == loose
+    d.set_attr(a, base.atom.ID, "y")
+    assert d.by_id(root, x) == b
+    d.remove_attr(b, base.atom.ID, .None)
+    assert d.by_id(root, x).is_none()
+    assert d.precedes(a, b) && !d.precedes(b, a)
+}
+
+test "a clone has the same shape, attributes and template content" {
+    let d = Document.new()
+    let top = d.create_element("div")
+    let p = d.create_element("p")
+    let q = d.create_element("q")
+    let t = d.create_element("template")
+    let inner = d.create_text("in")
+    d.append(top, p)
+    d.append(p, q)
+    d.append(top, t)
+    let inside = d.at(t).content
+    d.append(inside, inner)
+    d.set_attr(q, base.atom.CLASS, "k l")
+    let c = d.clone_tree(top, d.root)
+    let p2 = d.at(c).first
+    let q2 = d.at(p2).first
+    let t2 = d.at(c).last
+    assert p2 != p && d.at(p2).parent == c && d.at(q2).classes.len() == 2 && d.at(p2).next == t2
+    assert d.text_content(d.at(t2).content) == "in" && d.at(t2).content != d.at(t).content
+    let only = d.clone_tree(t, d.root)
+    assert d.text_content(d.at(only).content) == "in"
+}
+
+test "the number of children follows every way to change them" {
+    let d = Document.new()
+    let top = d.create_element("div")
+    let list: Vec<base.NodeId> = []
+    for _i in 0..5 { list.push(d.create_element("p")) }
+    for n in list { d.append(top, n) }
+    assert d.child_count(top) == 5
+    for i in 0u32..5 { assert d.child_at(top, i) == list[i] }
+    assert d.child_at(top, 5).is_none()
+    d.insert(top, list[4], list[0])
+    d.remove(list[2])
+    assert d.child_count(top) == 4 && d.child_at(top, 0) == list[4] && d.child_at(top, 3) == list[3]
+    let copy = d.clone_tree(top, d.root)
+    assert d.child_count(copy) == 4
+    assert d.take_children(top).len() == 4 && d.child_count(top) == 0 && d.child_at(top, 0).is_none()
+}

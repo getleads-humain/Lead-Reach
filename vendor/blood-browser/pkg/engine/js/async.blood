@@ -1,0 +1,162 @@
+namespace js
+
+priv const AWAIT_VALUE: u32 = 107
+priv const REJECT_ASYNC: u32 = 108
+priv const G_AWAIT: u32 = 6
+
+// Ordinary async functions have one capability for their whole life.
+// Async generators instead have a FIFO of {promise, mode, input, next}.
+// Only the head request runs, including across nested awaits.
+priv const G_PROMISE: u32 = 7
+priv const G_HEAD: u32 = 8
+priv const G_TAIL: u32 = 9
+priv const G_RETURNING: u32 = 10
+
+priv fn start_async(mut rt: Runtime) -> Value {
+    let g = rt.new_object_with(NULL, CLASS_GENERATOR, 8)
+    let p = rt.new_promise()
+    rt.set_hidden(g, G_STATE, Value.raw(G_RUNNING.to_u64()))
+    rt.set_hidden(g, G_PROMISE, p)
+    g
+}
+
+priv fn await_input(mut rt: Runtime, g: Value, x: Value) fails { Throw } {
+    if !x.is_object() {
+        let cause = rt.host.cause
+        enqueue_reaction(mut rt, g, UNDEFINED, x, false, cause)
+        return
+    }
+    // PromiseResolve can run a then getter before the temporary wrapper
+    // has been recorded anywhere in the heap.
+    rt.no_gc += 1
+    defer { rt.no_gc -= 1 }
+    let p = rt.promise_of(x)?
+    react(mut rt, p, UNDEFINED, UNDEFINED, g)
+}
+
+priv fn resume_async(mut rt: Runtime, g: Value, x: Value, rejected: bool) fails { Throw } {
+    let mode = if rejected { FALSE } else { UNDEFINED }
+    if rt.hidden(g, G_ASYNC).is_undefined() {
+        let _ = resume_frame(mut rt, g, mode, x)?
+    } else {
+        if rt.hidden(g, G_RETURNING) == TRUE {
+            rt.set_hidden(g, G_RETURNING, FALSE)
+            if !rejected { mode = TRUE }
+        }
+        rt.no_gc += 1
+        defer { rt.no_gc -= 1 }
+        drain_generator(mut rt, g, true, mode, x)?
+    }
+}
+
+priv fn enqueue_generator(mut rt: Runtime, g: Value, id: u32, x: Value) -> Value fails { Throw } {
+    let p = rt.new_promise()
+    if rt.class_of(g) != CLASS_GENERATOR || rt.hidden(g, G_ASYNC) != TRUE {
+        let e = rt.type_error("Not an AsyncGenerator")
+        rt.reject(p, e.v)
+        return p
+    }
+    let mode = if id == 0 { UNDEFINED } else { Value.bool(id == 1) }
+    let cause = rt.host.cause
+    let track = rt.host.observe && (cause.action != 0 || cause.response != 0)
+    let request = rt.new_list(if track { 8 } else { 4 })
+    if track {
+        rt.list_set(request, 4, Value.raw(cause.epoch.to_u64()))
+        rt.list_set(request, 5, Value.raw(cause.action.to_u64()))
+        rt.list_set(request, 6, Value.raw(cause.response & 0xFFFF_FFFF))
+        rt.list_set(request, 7, Value.raw(cause.response >> 32))
+    }
+    rt.list_set(request, 0, p)
+    rt.list_set(request, 1, mode)
+    rt.list_set(request, 2, x)
+    let tail = rt.hidden(g, G_TAIL)
+    rt.set_hidden(g, G_TAIL, Value.cell(request))
+    if tail.is_cell() { rt.list_set(tail.ix(), 3, Value.cell(request)) }
+    else {
+        rt.set_hidden(g, G_HEAD, Value.cell(request))
+        drain_generator(mut rt, g, false, UNDEFINED, UNDEFINED)?
+    }
+    p
+}
+
+priv fn drain_generator(mut rt: Runtime, g: Value, resumed: bool, mode: Value, x: Value) fails { Throw } {
+    let sent = x
+    let kind = mode
+    let ready = resumed
+    let outer = rt.host.cause
+    defer { rt.host.cause = outer }
+    while rt.hidden(g, G_HEAD).is_cell() {
+        rt.poll()?
+        let head = rt.hidden(g, G_HEAD).ix()
+        let p = rt.list_get(head, 0)
+        let state = rt.hidden(g, G_STATE).ix()
+        if !ready {
+            // A queued request runs for the action that made it, not the one that resumed the generator.
+            rt.host.cause = request_cause(rt, head, outer)
+            kind = rt.list_get(head, 1)
+            sent = rt.list_get(head, 2)
+            if kind == TRUE {
+                rt.set_hidden(g, G_RETURNING, TRUE)
+                match try await_input(mut rt, g, sent) {
+                    .Ok(_) => { return }
+                    .Err(e) => { rt.set_hidden(g, G_RETURNING, FALSE); kind = FALSE; sent = e.v }
+                }
+            }
+        }
+        ready = false
+        let result = UNDEFINED
+        let error = false
+        if state == G_DONE || (state == G_START && !kind.is_undefined()) {
+            finish_generator(mut rt, g)
+            if !kind.is_undefined() { result = sent }
+            error = kind == FALSE
+        } else {
+            result = resume_frame(mut rt, g, kind, sent) catch {
+                Throw { v } => { error = true; v }
+            }
+            if rt.hidden(g, G_STATE).ix() == G_AWAIT { return }
+        }
+        if error { rt.reject(p, result) }
+        else {
+            let item = rt.iter_result(result, rt.hidden(g, G_STATE).ix() == G_DONE)
+            rt.resolve(p, item)
+        }
+        let next = rt.list_get(head, 3)
+        rt.set_hidden(g, G_HEAD, next)
+        if !next.is_cell() { rt.set_hidden(g, G_TAIL, UNDEFINED) }
+    }
+}
+
+priv fn request_cause(rt: Runtime, request: u32, outer: web.Cause) -> web.Cause {
+    if !rt.host.observe { return outer }
+    if rt.list_cap(request) >= 8 && rt.list_get(request, 4).ix() == rt.host.observation {
+        return web.Cause {
+            epoch: rt.host.observation, action: rt.list_get(request, 5).ix()
+            response: rt.list_get(request, 6).bits | (rt.list_get(request, 7).bits << 32)
+        }
+    }
+    web.Cause { epoch: rt.host.observation }
+}
+
+priv const ASYNC_ITER: u32 = 109
+priv const ASYNC_NEXT: u32 = 110
+priv const ASYNC_CLOSE: u32 = 99
+priv const CHECK_RESULT: u32 = 100
+priv const ASYNC_DELEGATE: u32 = 101
+priv const NO_THROW: u32 = 102
+
+// Async yield* awaits method results, not the value of an async iterator
+// result. Missing throw requires AsyncIteratorClose before the TypeError.
+priv fn async_delegate(mut rt: Runtime, state: Value, input: Value, reg: u32) -> Value fails { Throw } {
+    let obj = rt.hidden(state, 1)
+    let mode = rt.stack[reg]
+    rt.stack[reg + 1] = UNDEFINED
+    if mode.is_undefined() { return rt.call(rt.hidden(state, 2), obj, [input])? }
+    let f = rt.get_method(obj, if mode == TRUE { js.sym.RETURN } else { js.sym.THROW })?
+    if !f.is_undefined() { return rt.call(f, obj, [input])? }
+    rt.stack[reg + 1] = mode
+    if mode == TRUE { return input }
+    let close = rt.get_method(obj, js.sym.RETURN)?
+    if close.is_undefined() { fail rt.type_error("Missing throw method") }
+    rt.call(close, obj, [])?
+}

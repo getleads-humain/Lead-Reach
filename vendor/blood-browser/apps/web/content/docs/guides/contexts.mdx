@@ -1,0 +1,71 @@
+---
+title: Contexts and storage state
+description: Share a visit across tabs, isolate a second visitor or restore saved state.
+---
+
+A Playwright browser context groups tabs. Pages in one context can share
+cookies and same-origin local storage. Open a second context for a separate
+visitor. Use [HTTP sessions](/docs/guides/sessions) instead for independent
+render jobs.
+
+## Save and restore a visit
+
+Start the [Playwright listener](/docs/playwright). Run this Node module in
+a private scratch directory. It starts a local site and writes `visit.json`
+on the client. The file is a Playwright snapshot, not a CLI cookie jar.
+
+```js
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { chromium } from 'playwright-core';
+
+const port = process.env.CDP_PORT || 9222;
+const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+const site = createServer((req, res) => res.end('<title>Library</title>'));
+try {
+  site.listen(0, '127.0.0.1');
+  await once(site, 'listening');
+  const url = `http://127.0.0.1:${site.address().port}/`;
+
+  async function read(context) {
+    const tab = await context.newPage();
+    await tab.goto(url);
+    return tab.evaluate(() => [document.cookie, localStorage.getItem('book')]);
+  }
+
+  const visitor = await browser.newContext();
+  const page = await visitor.newPage();
+  await page.goto(url);
+  await page.evaluate(() => {
+    document.cookie = 'language=en; Path=/';
+    localStorage.setItem('book', 'Atlas');
+  });
+  console.log(JSON.stringify(await read(visitor)));
+  await visitor.storageState({ path: 'visit.json' });
+  await visitor.close();
+
+  const guest = await browser.newContext();
+  console.log(JSON.stringify(await read(guest)));
+  await guest.close();
+
+  const restored = await browser.newContext({ storageState: 'visit.json' });
+  console.log(JSON.stringify(await read(restored)));
+  await restored.close();
+} finally {
+  site.close();
+  await browser.close();
+}
+```
+
+The second tab and the restored context should both print
+`["language=en","Atlas"]`. The guest prints `["",null]`.
+
+## What comes back?
+
+Restore the file before opening a page. For local storage, the scheme,
+host and port must match. A restart of this example picks a different
+port. The snapshot doesn't reopen tabs, restore JavaScript variables
+or save session storage. Don't assume it contains IndexedDB.
+
+A real snapshot can contain sign-in cookies. Keep it out of version
+control, restrict access and delete it when done.

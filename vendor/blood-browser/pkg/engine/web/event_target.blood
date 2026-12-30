@@ -1,0 +1,165 @@
+namespace web
+
+pub struct Events {
+    priv index: Map<u64, u32> = Map.new()
+    priv attrs: Map<u64, str> = Map.new()
+    priv forwarded: Map<u32, base.NodeId> = Map.new()
+    priv details: Map<u32, bool> = Map.new()
+    priv rejections: Vec<js.Root> = []
+    priv muted: Set<u32> = Set.new()
+    priv reporting: bool = false
+    priv submitting: bool = false
+    priv input: InputState = InputState {}
+    priv edits: EditHistory = EditHistory {}
+    priv clip_items: Vec<js.Root> = []
+    priv clip_module: u32 = NO_SLOT
+    priv navigation: Option<(str, NavigationSource)> = .None
+    priv lists: Vec<Vec<EventListenerRecord>> = []
+    /// A bit for each name that ever got a listener, shared by many names: `hears` is asked whenever a script leaves a frame.
+    priv heard: u64 = 0
+    priv free: Vec<u32> = []
+    priv current: js.Value = js.UNDEFINED
+    priv depth: u32 = 0
+    /// Not zero: promises wait until several events are over.
+    priv quiet: u32 = 0
+}
+
+pub struct EventTarget {}
+pub fn EventTarget_new(mut rt: js.Runtime) -> Handle { add_event_target(mut rt, EventTarget {}) }
+
+priv struct EventListenerRecord {
+    name: str
+    callback: js.Value
+    capture: bool = false
+    once: bool = false
+    passive: bool = false
+    handler: bool = false
+    /// Each world has its own `onclick`; attributes of the markup belong to the page's.
+    world: u32 = 0
+    signal: js.Value = js.NULL
+    removed: bool = false
+}
+
+priv fn event_key(r: Ref) -> u64 { (r.cls.to_u64() << 32) | r.ix.to_u64() }
+
+pub fn target_trace(h: Host, r: Ref, mut m: Trace) {
+    let .Some(i) = h.events.index.lookup(event_key(r)) else { return }
+    for l in h.events.lists[i] {
+        if !l.removed { m.value(l.callback); m.value(l.signal) }
+    }
+}
+
+pub fn target_free(mut h: Host, r: Ref) {
+    if h.events.index.remove(event_key(r)) is .Some(i) {
+        h.events.lists[i] = []
+        // An event on its way may still go through this list: nobody else gets the place before that ends.
+        if h.events.depth == 0 { h.events.free.push(i) }
+    }
+}
+
+/// Whether anything listens for events of this name.
+pub fn Events.hears(e: Events, name: str) -> bool {
+    if e.heard & name_bit(name) == 0 { return false }
+    for l in e.lists { for x in l { if x.name == name && !x.removed { return true } } }
+    false
+}
+
+priv fn name_bit(name: str) -> u64 {
+    if name.is_empty() { return 1 }
+    1u64 << ((name.len() * 5 + name.byte(0).to_u64() * 3 + name.byte(name.len() - 1).to_u64()) & 63)
+}
+
+/// Add to list `i`: the only way in.
+priv fn listen(mut s: Events, i: u32, move l: EventListenerRecord) {
+    s.heard |= name_bit(l.name)
+    s.lists[i].push(move l)
+}
+
+priv fn listener_list(mut s: Events, target: Ref) -> u32 {
+    let key = event_key(target)
+    if s.index.lookup(key) is .Some(i) { return i }
+    let i = s.free.pop() catch { NotFound {} => {
+        let n = s.lists.len().to_u32()
+        s.lists.push([])
+        n
+    } }
+    s.index.insert(key, i)
+    i
+}
+
+priv fn forget_listener(mut s: Events, i: u32, j: u64) {
+    if s.depth != 0 { s.lists[i][j].removed = true }
+    else { let _ = try s.lists[i].remove(j) }
+}
+
+priv fn default_passive(d: dom.Document, target: Ref, name: str) -> bool {
+    if name != "wheel" && name != "mousewheel" && name != "touchstart" && name != "touchmove" { return false }
+    let n = target.as_node()
+    target == WINDOW || n == d.root || (n.is_some() && (d.at(n).parent == d.root || d.is_element(n, base.atom.BODY)))
+}
+
+pub fn EventTarget_add_event_listener(mut rt: js.Runtime, this: Ref, name: str, callback: js.Value, options: js.Value) fails { js.Throw } {
+    if !callback.is_nullish() && !callback.is_object() { fail rt.type_error("Expected EventListener") }
+    let l = EventListenerRecord { name: base.own(name), callback, passive: default_passive(rt.host.doc, this, name) }
+    if options.is_object() {
+        let capture = rt.get_str(options, "capture")?
+        l.capture = rt.truthy(capture)
+        let once = rt.get_str(options, "once")?
+        l.once = rt.truthy(once)
+        let passive = rt.get_str(options, "passive")?
+        if !passive.is_undefined() { l.passive = rt.truthy(passive) }
+        let signal = rt.get_str(options, "signal")?
+        if !signal.is_undefined() {
+            let aborted = if far_aborted(rt, signal) is .Some(x) { x } else {
+                let a = web.bind.to_slot(mut rt, signal, CLS_ABORT_SIGNAL, CLS_ABORT_SIGNAL)?
+                AbortSignal_aborted(rt, a)
+            }
+            if aborted { return }
+            l.signal = signal
+        }
+    } else { l.capture = rt.truthy(options) }
+    if callback.is_nullish() { return }
+    sync_handler(mut rt, this, name)
+    let i = listener_list(mut rt.host.events, this)
+    for x in rt.host.events.lists[i] {
+        if !x.removed && !x.handler && x.callback == callback && x.capture == l.capture && x.name == name { return }
+    }
+    listen(mut rt.host.events, i, move l)
+}
+
+pub fn EventTarget_remove_event_listener(mut rt: js.Runtime, this: Ref, name: str, callback: js.Value, options: js.Value) fails { js.Throw } {
+    if !callback.is_nullish() && !callback.is_object() { fail rt.type_error("Expected EventListener") }
+    let v = if options.is_object() { rt.get_str(options, "capture")? } else { options }
+    let capture = rt.truthy(v)
+    let .Some(i) = rt.host.events.index.lookup(event_key(this)) else { return }
+    for j in 0..rt.host.events.lists[i].len() {
+        let x: view EventListenerRecord = rt.host.events.lists[i][j]
+        if !x.removed && !x.handler && x.callback == callback && x.capture == capture && x.name == name {
+            forget_listener(mut rt.host.events, i, j)
+            return
+        }
+    }
+}
+
+priv fn get_handler(rt: js.Runtime, target: Ref, event: str) -> js.Value {
+    let .Some(i) = rt.host.events.index.lookup(event_key(target)) else { return js.NULL }
+    let world = world_number(rt)
+    for l in rt.host.events.lists[i] {
+        if !l.removed && l.handler && l.world == world && l.name == event { return l.callback }
+    }
+    js.NULL
+}
+
+priv fn set_handler(mut rt: js.Runtime, target: Ref, event: str, v: js.Value) {
+    let i = listener_list(mut rt.host.events, target)
+    let world = world_number(rt)
+    for j in 0..rt.host.events.lists[i].len() {
+        let l: view EventListenerRecord = rt.host.events.lists[i][j]
+        if !l.removed && l.handler && l.world == world && l.name == event {
+            if v.is_object() || v.is_undefined() { rt.host.events.lists[i][j].callback = v }
+            else { forget_listener(mut rt.host.events, i, j) }
+            return
+        }
+    }
+    if v.is_object() { listen(mut rt.host.events, i, EventListenerRecord { name: base.own(event), callback: v, handler: true, world }) }
+}

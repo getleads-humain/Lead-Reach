@@ -1,0 +1,295 @@
+/// `CSSRule` and everything derived from it. An object names a `RuleNode`.
+namespace web
+
+pub struct CSSRule { pub id: u32 = NO_SLOT }
+
+/// The object of a rule, the same one as long as a script holds it.
+pub fn rule_handle(mut rt: js.Runtime, id: u32) -> Handle {
+    if id == NO_SLOT { return NO_HANDLE }
+    let old = rt.host.cssom.rules[id].obj
+    if old.is_some() && old.ix < rt.host.slots.css_rule.at.len() && rt.host.slots.css_rule.cls[old.ix] != 0 && rt.host.slots.css_rule.at[old.ix].id == id { return old }
+    let r: view RuleNode = rt.host.cssom.rules[id]
+    let cls = match r.name {
+        "" => CLS_CSS_STYLE_RULE
+        "&" => CLS_CSS_NESTED_DECLARATIONS
+        "%" => CLS_CSS_KEYFRAME_RULE
+        "media" => CLS_CSS_MEDIA_RULE
+        "supports" => CLS_CSS_SUPPORTS_RULE
+        "container" => CLS_CSS_CONTAINER_RULE
+        "scope" => CLS_CSS_SCOPE_RULE
+        "starting-style" => CLS_CSS_STARTING_STYLE_RULE
+        "layer" => if r.block { CLS_CSS_LAYER_BLOCK_RULE } else { CLS_CSS_LAYER_STATEMENT_RULE }
+        "import" => CLS_CSS_IMPORT_RULE
+        "keyframes" => CLS_CSS_KEYFRAMES_RULE
+        "font-face" => CLS_CSS_FONT_FACE_RULE
+        "page" => CLS_CSS_PAGE_RULE
+        "namespace" => CLS_CSS_NAMESPACE_RULE
+        "property" => CLS_CSS_PROPERTY_RULE
+        "counter-style" => CLS_CSS_COUNTER_STYLE_RULE
+        n => if css.is_margin_box(n) { CLS_CSS_MARGIN_RULE } else { CLS_CSS_RULE }
+    }
+    let made = add_css_rule(mut rt, CSSRule { id })
+    rt.host.slots.css_rule.cls[made.ix] = cls
+    rt.host.cssom.rules[id].obj = made
+    made
+}
+priv fn rule_id(rt: js.Runtime, h: Handle) -> u32 { rt.host.slots.css_rule.at[h.ix].id }
+
+/// Declarations of a rule for its style object, copied when the rule changed.
+priv fn rule_decls(mut h: Host, ix: u32, r: u32) {
+    if h.slots.css_style_declaration.at[ix].seen == h.cssom.rules[r].version { return }
+    h.slots.css_style_declaration.at[ix].seen = h.cssom.rules[r].version
+    h.slots.css_style_declaration.at[ix].decls = h.cssom.rules[r].decls.clone()
+}
+priv fn rule_store(mut h: Host, ix: u32, r: u32) {
+    h.cssom.rules[r].decls = h.slots.css_style_declaration.at[ix].decls.clone()
+    h.cssom.rules[r].version += 1
+    h.slots.css_style_declaration.at[ix].seen = h.cssom.rules[r].version
+    touch(mut h, h.cssom.rules[r].sheet)
+}
+
+/// `cssText`, laid out as Chrome does.
+pub fn rule_text(h: Host, id: u32) -> str {
+    let r: view RuleNode = h.cssom.rules[id]
+    let body = r.decls.serialize()
+    let space = if r.prelude.is_empty() { "" } else { " " }
+    match r.name {
+        "&" => return body
+        "" | "%" => {
+            let head = "${r.prelude} { "
+            if r.kids.is_empty() { return if body.is_empty() { "$head}" } else { "$head$body }" } }
+            let out = "${r.prelude} {\n"
+            if !body.is_empty() { out.push("  $body\n") }
+            for k in r.kids { let part = rule_text(h,k); if part != "" { out.push("  $part\n") } }
+            out.push("}")
+            return out
+        }
+        "import" => {
+            let text = import_prelude(css.import_parts(r.prelude))
+            return "@import $text;"
+        }
+        "namespace" => {
+            let p = css.namespace_parts(r.prelude)
+            return if p.0.is_empty() { "@namespace ${css.url_text(p.1)};" } else { "@namespace ${p.0} ${css.url_text(p.1)};" }
+        }
+        "keyframes" => {
+            let out = "@keyframes ${css.ident_text(r.prelude)} { \n"
+            for k in r.kids { let part = rule_text(h,k); if part != "" { out.push("  $part\n") } }
+            out.push("}")
+            return out
+        }
+        "layer" if !r.block => return "@layer ${r.prelude};"
+        "page" => {
+            let out = "@page$space${r.prelude} { "
+            for d in r.descs { out.push("${d.0}: ${d.1}; ") }
+            if !body.is_empty() { out.push("$body ") }
+            for k in r.kids { out.push("${rule_text(h, k)} ") }
+            out.push("}")
+            return out
+        }
+        "font-face" => return "@font-face { $body }"
+        _ => {}
+    }
+    if css.is_margin_box(r.name) { return if body.is_empty() { "@${r.name} { }" } else { "@${r.name} { $body }" } }
+    if !r.descs.is_empty() || r.name == "counter-style" || r.name == "property" {
+        let out = "@${r.name}$space${r.prelude} { "
+        for d in r.descs { out.push("${d.0}: ${d.1}; ") }
+        out.push("}")
+        return out
+    }
+    let out = "@${r.name}$space${r.prelude} {\n"
+    for k in r.kids { let part = rule_text(h,k); if part != "" { out.push("  $part\n") } }
+    out.push("}")
+    out
+}
+
+pub fn CSSRule_css_text(rt: js.Runtime, this: Handle) -> str { rule_text(rt.host, rule_id(rt, this)) }
+/// Setting it does nothing, as the standard says.
+pub fn CSSRule_set_css_text(this: Handle, text: str) { let _ = (this, text.len()) }
+pub fn CSSRule_parent_rule(mut rt: js.Runtime, this: Handle) -> Handle {
+    let up = rt.host.cssom.rules[rule_id(rt, this)].parent
+    rule_handle(mut rt, up)
+}
+pub fn CSSRule_parent_style_sheet(mut rt: js.Runtime, this: Handle) -> Handle {
+    let s = rt.host.cssom.rules[rule_id(rt, this)].sheet
+    sheet_handle(mut rt, s)
+}
+pub fn CSSRule_type(rt: js.Runtime, this: Handle) -> u16 {
+    match rt.host.cssom.rules[rule_id(rt, this)].name {
+        "" => 1, "import" => 3, "media" => 4, "font-face" => 5, "page" => 6, "keyframes" => 7, "%" => 8
+        "namespace" => 10, "counter-style" => 11, "supports" => 12
+        n => if css.is_margin_box(n) { 9 } else { 0 }
+    }
+}
+priv fn style_for(mut rt: js.Runtime, this: Handle, cls: u16) -> Handle {
+    let id = rule_id(rt, this)
+    add_css_style_declaration_as(mut rt, CSSStyleDeclaration { of: .Rule(id) }, cls)
+}
+pub fn CSSStyleRule_style(mut rt: js.Runtime, this: Handle) -> Handle { style_for(mut rt, this, CLS_CSS_STYLE_PROPERTIES) }
+pub fn CSSNestedDeclarations_style(mut rt: js.Runtime, this: Handle) -> Handle { style_for(mut rt, this, CLS_CSS_STYLE_PROPERTIES) }
+pub fn CSSKeyframeRule_style(mut rt: js.Runtime, this: Handle) -> Handle { style_for(mut rt, this, CLS_CSS_STYLE_PROPERTIES) }
+pub fn CSSFontFaceRule_style(mut rt: js.Runtime, this: Handle) -> Handle { style_for(mut rt, this, CLS_CSS_STYLE_DECLARATION) }
+pub fn CSSMarginRule_style(mut rt: js.Runtime, this: Handle) -> Handle { style_for(mut rt, this, CLS_CSS_STYLE_DECLARATION) }
+pub fn CSSMarginRule_name(rt: js.Runtime, this: Handle) -> str { rt.host.cssom.rules[rule_id(rt, this)].name.clone() }
+priv fn prelude_of(rt: js.Runtime, this: Handle) -> str { rt.host.cssom.rules[rule_id(rt, this)].prelude.clone() }
+priv fn set_prelude(mut h: Host, id: u32, move text: str) {
+    h.cssom.rules[id].prelude = move text
+    touch(mut h, h.cssom.rules[id].sheet)
+}
+pub fn CSSStyleRule_selector_text(rt: js.Runtime, this: Handle) -> str { prelude_of(rt, this) }
+pub fn CSSStyleRule_set_selector_text(mut rt: js.Runtime, this: Handle, text: str) {
+    let id = rule_id(rt, this)
+    let up = rt.host.cssom.rules[id].parent
+    // Use the same nearest grouping context as insertRule: a scoped
+    // selector can begin with a combinator but needs no nesting prefix.
+    let context = grouping_context(rt.host,up)
+    if css.valid_selector(text,context == "style" || context == "scope") {
+        let sel = css.normal_selector(text)
+        if context == "style" { sel = css.relative_selector(sel) }
+        set_prelude(mut rt.host,id,move sel)
+    }
+}
+pub fn CSSPageRule_selector_text(rt: js.Runtime, this: Handle) -> str { prelude_of(rt, this) }
+
+pub fn CSSGroupingRule_css_rules(mut rt: js.Runtime, this: Handle) -> Handle {
+    let id = rule_id(rt, this)
+    add_css_rule_list(mut rt, CSSRuleList { of: .Rule(id) })
+}
+pub fn CSSGroupingRule_insert_rule(mut rt: js.Runtime, this: Handle, rule: str, index: u32) -> u32 fails { js.Throw } {
+    let id = rule_id(rt, this)
+    insert_rule(mut rt, .Rule(id), rule, index)?
+}
+pub fn CSSGroupingRule_delete_rule(mut rt: js.Runtime, this: Handle, index: u32) fails { js.Throw } {
+    let id = rule_id(rt, this)
+    delete_rule(mut rt, .Rule(id), index)?
+}
+pub fn CSSConditionRule_condition_text(rt: js.Runtime, this: Handle) -> str { prelude_of(rt, this) }
+pub fn CSSMediaRule_media(mut rt: js.Runtime, this: Handle) -> Handle {
+    let id = rule_id(rt, this)
+    add_media_list(mut rt, MediaList { of: .Rule(id) })
+}
+pub fn CSSMediaRule_matches(rt: js.Runtime, this: Handle) -> bool { css.media_matches(rt.host.view.css.media, prelude_of(rt, this)) }
+pub fn CSSSupportsRule_matches(rt: js.Runtime, this: Handle) -> bool { css.supports(prelude_of(rt, this)) }
+pub fn CSSContainerRule_container_name(rt: js.Runtime, this: Handle) -> str {
+    let t = prelude_of(rt, this)
+    if t.starts_with("(") || t.starts_with("not ") || t.starts_with("style(") { return "" }
+    base.own(t[0..t.find(" ") ?? t.len()])
+}
+pub fn CSSContainerRule_container_query(rt: js.Runtime, this: Handle) -> str {
+    let t = prelude_of(rt, this)
+    let name = CSSContainerRule_container_name(rt, this)
+    base.own(t[name.len()..].trim())
+}
+priv fn scope_part(text: str, last: bool) -> Option<str> {
+    let to = text.find(" to ") ?? (if text.starts_with("to ") { 0 } else { text.len() })
+    let part: view str = if last { if to < text.len() { text[to..] } else { "" } } else { text[..to] }
+    let a = part.find("(") ?? part.len()
+    if a == part.len() || !part.ends_with(")") { return .None }
+    .Some(base.own(part[a + 1..part.len() - 1].trim()))
+}
+pub fn CSSScopeRule_start(rt: js.Runtime, this: Handle) -> Option<str> { scope_part(prelude_of(rt, this).trim(), false) }
+pub fn CSSScopeRule_end(rt: js.Runtime, this: Handle) -> Option<str> { scope_part(prelude_of(rt, this).trim(), true) }
+pub fn CSSLayerBlockRule_name(rt: js.Runtime, this: Handle) -> str { prelude_of(rt, this) }
+pub fn CSSLayerStatementRule_name_list(rt: js.Runtime, this: Handle) -> Vec<str> { prelude_of(rt, this).split(", ") }
+
+priv fn import_prelude(p:css.ImportParts) -> str {
+    let out = css.url_text(p.url)
+    if p.layer is .Some(l) { out.push(if l.is_empty() { " layer" } else { " layer($l)" }) }
+    if p.supports is .Some(s) { out.push(" supports($s)") }
+    if p.scope is .Some(scope) { out.push(" scope($scope)") }
+    if !p.media.is_empty() { out.push(" ${p.media}") }
+    out
+}
+pub fn CSSImportRule_href(rt: js.Runtime, this: Handle) -> str { css.import_parts(prelude_of(rt, this)).url.clone() }
+pub fn CSSImportRule_layer_name(rt: js.Runtime, this: Handle) -> Option<str> { css.import_parts(prelude_of(rt, this)).layer.clone() }
+pub fn CSSImportRule_supports_text(rt: js.Runtime, this: Handle) -> Option<str> { css.import_parts(prelude_of(rt, this)).supports.clone() }
+/// The slot of the imported sheet: the n-th import rule has the n-th import.
+priv fn import_slot(h: Host, id: u32) -> u32 {
+    let sheet = h.cssom.rules[id].sheet
+    if sheet == NO_SLOT { return NO_SLOT }
+    let slot = h.cssom.sheets[sheet].slot
+    if slot == NO_SLOT { return NO_SLOT }
+    let k: u64 = 0
+    for r in h.cssom.sheets[sheet].rules {
+        if r == id { return if k < h.view.sheets[slot].imports.len() { h.view.sheets[slot].imports[k] } else { NO_SLOT } }
+        if h.cssom.rules[r].name == "import" { k += 1 }
+    }
+    NO_SLOT
+}
+pub fn CSSImportRule_style_sheet(mut rt: js.Runtime, this: Handle) -> Handle {
+    let slot = import_slot(rt.host, rule_id(rt, this))
+    if slot == NO_SLOT || !(rt.host.view.sheets[slot].state is .Done) { return NO_HANDLE }
+    let id = sheet_of_slot(mut rt.host, slot)
+    sheet_handle(mut rt, id)
+}
+pub fn CSSImportRule_media(mut rt: js.Runtime, this: Handle) -> Handle {
+    // An import still has its media queries if no sheet was fetched.
+    let id = rule_id(rt,this)
+    add_media_list(mut rt, MediaList { of:.Rule(id) })
+}
+pub fn CSSNamespaceRule_namespace_uri(rt: js.Runtime, this: Handle) -> str { css.namespace_parts(prelude_of(rt, this)).1.clone() }
+pub fn CSSNamespaceRule_prefix(rt: js.Runtime, this: Handle) -> str { css.namespace_parts(prelude_of(rt, this)).0.clone() }
+
+pub fn CSSKeyframeRule_key_text(rt: js.Runtime, this: Handle) -> str { prelude_of(rt, this) }
+pub fn CSSKeyframeRule_set_key_text(mut rt: js.Runtime, this: Handle, text: str) fails { js.Throw } {
+    let keys = css.frame_keys(text)
+    if keys.is_empty() { fail dom_error(mut rt, "SyntaxError", "The key '$text' is invalid and cannot be parsed") }
+    let id = rule_id(rt, this)
+    set_prelude(mut rt.host, id, move keys)
+}
+pub fn CSSKeyframesRule_name(rt: js.Runtime, this: Handle) -> str { prelude_of(rt, this) }
+pub fn CSSKeyframesRule_set_name(mut rt: js.Runtime, this: Handle, name: str) {
+    let id = rule_id(rt, this)
+    set_prelude(mut rt.host, id, base.own(name))
+}
+pub fn CSSKeyframesRule_css_rules(mut rt: js.Runtime, this: Handle) -> Handle { CSSGroupingRule_css_rules(mut rt, this) }
+pub fn CSSKeyframesRule_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.cssom.rules[rule_id(rt, this)].kids.len().to_u32() }
+pub fn CSSKeyframesRule_indexed_get(mut rt: js.Runtime, this: Handle, index: u32) -> Handle {
+    let kids = rt.host.cssom.rules[rule_id(rt, this)].kids.clone()
+    if index >= kids.len() { NO_HANDLE } else { rule_handle(mut rt, kids[index]) }
+}
+pub fn CSSKeyframesRule_append_rule(mut rt: js.Runtime, this: Handle, rule: str) {
+    let raw = css.parse_rules("@keyframes x { $rule }")
+    if raw.len() != 1 || raw[0].kids.len() != 1 { return }
+    let id = rule_id(rt, this)
+    let sheet = rt.host.cssom.rules[id].sheet
+    let k = keep_rule(mut rt.host, raw[0].kids[0], sheet, id)
+    rt.host.cssom.rules[id].kids.push(k)
+    touch(mut rt.host, sheet)
+}
+/// The last frame with these keys wins, so that's the one meant.
+priv fn frame_at(h: Host, id: u32, select: str) -> Option<u64> {
+    let keys = css.frame_keys(select)
+    if keys.is_empty() { return .None }
+    let i = h.cssom.rules[id].kids.len()
+    while i > 0 {
+        i -= 1
+        if h.cssom.rules[h.cssom.rules[id].kids[i]].prelude == keys { return .Some(i) }
+    }
+    .None
+}
+pub fn CSSKeyframesRule_find_rule(mut rt: js.Runtime, this: Handle, select: str) -> Handle {
+    let id = rule_id(rt, this)
+    let .Some(i) = frame_at(rt.host, id, select) else { return NO_HANDLE }
+    let k = rt.host.cssom.rules[id].kids[i]
+    rule_handle(mut rt, k)
+}
+pub fn CSSKeyframesRule_delete_rule(mut rt: js.Runtime, this: Handle, select: str) {
+    let id = rule_id(rt, this)
+    let .Some(i) = frame_at(rt.host, id, select) else { return }
+    drop_rule(mut rt.host, rt.host.cssom.rules[id].kids[i])
+    let _ = try rt.host.cssom.rules[id].kids.remove(i)
+    let sheet = rt.host.cssom.rules[id].sheet
+    touch(mut rt.host, sheet)
+}
+
+priv fn desc_of(rt: js.Runtime, this: Handle, name: str) -> Option<str> {
+    for d in rt.host.cssom.rules[rule_id(rt, this)].descs { if d.0 == name { return .Some(d.1.clone()) } }
+    .None
+}
+priv fn unquoted(t: str) -> str { if t.len() >= 2 && t.starts_with("\"") { base.own(t[1..t.len() - 1]) } else { base.own(t) } }
+pub fn CSSPropertyRule_name(rt: js.Runtime, this: Handle) -> str { prelude_of(rt, this) }
+pub fn CSSPropertyRule_syntax(rt: js.Runtime, this: Handle) -> str { unquoted(desc_of(rt, this, "syntax") ?? "") }
+pub fn CSSPropertyRule_inherits(rt: js.Runtime, this: Handle) -> bool { desc_of(rt, this, "inherits") == .Some("true") }
+pub fn CSSPropertyRule_initial_value(rt: js.Runtime, this: Handle) -> Option<str> { desc_of(rt, this, "initial-value") }
+pub fn CSSCounterStyleRule_name(rt: js.Runtime, this: Handle) -> str { prelude_of(rt, this) }

@@ -1,0 +1,21 @@
+namespace layout
+
+test "nested percentage measures use the truncated parent width" {
+    let p = page()
+    let outer = style(.Block)
+    outer.width = .Len(.Pct(58.0))
+    let a = add(mut p,0,move outer)
+    let inner = style(.Block)
+    inner.width = .Len(.Pct(63.0))
+    let b = add(mut p,a,move inner)
+    let db = fonts.FontDb.new()
+    let t = run(p.doc,p.s,mut db,p.images,Options { viewport:base.Size { w:1280.0,h:720.0 } })
+    assert rect(t,a).w == 742.390625 && rect(t,b).w == 467.703125
+}
+
+test "a fractional fixed width cannot create extra space before rounding" {
+    let p = page()
+    let a = add(mut p,0,sized(10.12,12.0))
+    let t = solve(p)
+    assert rect(t,a).w == 10.109375
+}

@@ -1,0 +1,29 @@
+namespace web
+
+test "virtual frames group siblings before a nested request and preserve callback order" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    p.execute("""
+        var seen=[];
+        setTimeout(()=>{
+            requestAnimationFrame(t=>{
+                seen.push(t);
+                requestAnimationFrame(u=>seen.push(u))
+            });
+            requestAnimationFrame(t=>seen.push(t));
+        },100);
+    """)?
+    p.wait(.Advance(600),3000)?
+    assert p.evaluate("seen.length===3 && seen[0]===seen[1] && seen[2]>seen[1]")? == "true"
+}
+
+test "explicit clock jumps shift independent realm origins with the main timeline" {
+    let p = input_page("<p>Test</p>")?
+    defer p.close()
+    let epoch = now()
+    p.host.platform.realm.epoch = epoch
+    let before = performance_epoch(p.host)
+    let step = std.num.min(100000000u64,epoch)
+    jump(mut p.host,step)
+    assert performance_epoch(p.host) == before - step
+}

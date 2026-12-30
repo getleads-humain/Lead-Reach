@@ -1,0 +1,136 @@
+/// `deepSerializedValue`: a value with everything in it to a depth, as WebDriver BiDi describes values.
+/// Puppeteer over BiDi, and any BiDi mapper on top of this protocol, reads nothing else.
+namespace app
+
+priv struct Deep {
+    /// How deep to go into objects, -1 for all the way, and into the DOM.
+    max: i64 = -1
+    nodes: i64 = 0
+    doc: u32 = 0
+    loader: str = ""
+    frame: str = ""
+}
+
+/// Objects met on the way, by heap index: how often, and the number shown for those met twice.
+priv struct Met { times: Map<u32, u32>, numbers: Map<u32, u32>, next: u32 = 1, work: u64 = 0 }
+
+priv fn deep_kind(rt: js.Runtime, v: js.Value) -> str {
+    if v == rt.global() { return "window" }
+    let r = web.unwrap(rt, v)
+    if !r.is_none() {
+        if r.as_node().is_some() { return "node" }
+        return match web.IFACES[r.cls].name { "NodeList" => "nodelist", "HTMLCollection" => "htmlcollection", _ => "object" }
+    }
+    if rt.is_callable(v) { return "function" }
+    let sub = subtype_of(rt, v)
+    if sub == "" { "object" } else { sub }
+}
+
+priv fn deep_text(mut rt: js.Runtime, v: js.Value, o: Deep) -> str {
+    let met = Met { times: Map.new(), numbers: Map.new() }
+    let _ = deep(mut rt, v, o, 0, mut met)
+    met.work = 0
+    // Known now is what comes twice; the second pass says so where it comes first.
+    met.numbers.insert(std.u32.MAX, 0)
+    deep(mut rt, v, o, 0, mut met)
+}
+
+priv fn deep(mut rt: js.Runtime, v: js.Value, o: Deep, depth: i64, mut met: Met) -> str {
+    if v.is_undefined() { return "{\"type\":\"undefined\"}" }
+    if v.is_null() { return "{\"type\":\"null\"}" }
+    if v.is_bool() { return "{\"type\":\"boolean\",\"value\":${v == js.TRUE}}" }
+    if v.is_string() { return "{\"type\":\"string\",\"value\":${q(rt.to_utf8(v))}}" }
+    if v.is_number() {
+        let odd = odd_number(v.as_num())
+        return "{\"type\":\"number\",\"value\":${if odd != "" { "\"$odd\"" } else { num(v.as_num()) }}}"
+    }
+    if v.is_bigint() { return "{\"type\":\"bigint\",\"value\":\"${rt.to_text(v) ?? "0"}\"}" }
+    if v.is_symbol() { return "{\"type\":\"symbol\"}" }
+    let final = met.numbers.contains(std.u32.MAX)
+    let kind = deep_kind(rt, v)
+    let ix = v.ix()
+    let mark = ""
+    met.work += 1
+    if final {
+        if (met.times.lookup(ix) ?? 0) > 1 {
+            let known = met.numbers.lookup(ix)
+            let n = known ?? met.next
+            if known.is_none() { met.numbers.insert(ix, n); met.next += 1 }
+            mark = ",\"weakLocalObjectReference\":$n"
+            if known.is_some() { return "{\"type\":\"$kind\"$mark}" }
+        }
+    } else {
+        let n = met.times.lookup(ix) ?? 0
+        met.times.insert(ix, n + 1)
+        if n > 0 { return "" }
+    }
+    if met.work > 1_000_000 || depth > 290 { return "{\"type\":\"$kind\"$mark}" }
+    let inside = o.max < 0 || depth < o.max
+    let plain = web.unwrap(rt, v).is_none()
+    let value = match kind {
+        "node" => { let n = web.unwrap(rt, v).as_node(); deep_node(rt, n, o, o.nodes) }
+        "window" => "{\"context\":\"${o.frame}\"}"
+        "date" => q(rt.to_text(rt.invoke(v, rt.key("toISOString"), []) ?? js.EMPTY_STRING) ?? "")
+        "regexp" => {
+            let src = rt.get_str(v, "source") ?? js.EMPTY_STRING
+            let flags = rt.get_str(v, "flags") ?? js.EMPTY_STRING
+            "{\"pattern\":${q(rt.to_text(src) ?? "")},\"flags\":${q(rt.to_text(flags) ?? "")}}"
+        }
+        "array" | "nodelist" | "htmlcollection" if inside => {
+            let out: Vec<str> = []
+            let len = rt.get_str(v, "length") ?? js.UNDEFINED
+            let n = if len.is_number() { len.as_num().to_u32() } else { 0 }
+            for i in 0..n { let x = rt.get(v, js.Key.index(i)) ?? js.UNDEFINED; out.push(deep(mut rt, x, o, depth + 1, mut met)) }
+            "[${std.text.join(out, ",")}]"
+        }
+        "set" | "map" if inside => {
+            let out: Vec<str> = []
+            for x in rt.iterate_to_vec(v) ?? [] {
+                if kind == "set" { out.push(deep(mut rt, x, o, depth + 1, mut met)); continue }
+                let k = rt.get(x, js.Key.index(0)) ?? js.UNDEFINED
+                let y = rt.get(x, js.Key.index(1)) ?? js.UNDEFINED
+                let key = if k.is_string() { q(rt.to_utf8(k)) } else { deep(mut rt, k, o, depth + 1, mut met) }
+                out.push("[$key,${deep(mut rt, y, o, depth + 1, mut met)}]")
+            }
+            "[${std.text.join(out, ",")}]"
+        }
+        "object" if inside && plain => {
+            let out: Vec<str> = []
+            for k in rt.own_keys(ix) ?? [] {
+                if k.is_symbol() { continue }
+                let d = rt.get_own(ix, k) catch { js.Throw { .. } => .None }
+                let .Some(x) = d else { continue }
+                if x.flags & js.ENUMERABLE == 0 { continue }
+                let y = rt.get(v, k) ?? js.UNDEFINED
+                out.push("[${q(rt.key_text(k))},${deep(mut rt, y, o, depth + 1, mut met)}]")
+            }
+            "[${std.text.join(out, ",")}]"
+        }
+        _ => ""
+    }
+    if value == "" { "{\"type\":\"$kind\"$mark}" } else { "{\"type\":\"$kind\",\"value\":$value$mark}" }
+}
+
+priv fn deep_node(rt: js.Runtime, n: base.NodeId, o: Deep, depth: i64) -> str {
+    let d: view dom.Document = rt.host.doc
+    let x: view dom.Node = d.at(n)
+    let kind: u32 = match x.kind { .Element => 1, .Attribute => 2, .Text => 3, .CData => 4, .ProcessingInstruction => 7, .Comment => 8, .Document => 9, .Doctype => 10, .Fragment => 11 }
+    let kids: Vec<str> = []
+    let count: u64 = 0
+    let k = x.first
+    while k.is_some() { count += 1; if depth != 0 { kids.push("{\"type\":\"node\",\"value\":${deep_node(rt, k, o, depth - 1)}}") }; k = d.at(k).next }
+    let t = "{\"nodeType\":$kind,"
+    if x.kind is .Text | .Comment | .CData | .ProcessingInstruction { t.push("\"nodeValue\":${q(x.text)},") }
+    t.push("\"childNodeCount\":$count,\"backendNodeId\":${node_number(o.doc, n)},\"loaderId\":\"${o.loader}\"")
+    if x.kind is .Element {
+        let ns = match x.ns { .Html => "\"http://www.w3.org/1999/xhtml\"", .Svg => "\"http://www.w3.org/2000/svg\"", .MathMl => "\"http://www.w3.org/1998/Math/MathML\"", _ => "null" }
+        let at: Vec<str> = []
+        for a in x.attrs { at.push("${q(d.atoms.text(a.name))}:${q(a.value)}") }
+        let shadow = if x.shadow.is_some() { "{\"type\":\"node\",\"value\":${deep_node(rt, x.shadow, o, 0)}}" } else { "null" }
+        t.push(",\"shadowRoot\":$shadow,\"localName\":${q(d.atoms.text(x.name))},\"namespaceURI\":$ns,\"attributes\":{${std.text.join(at, ",")}}")
+    }
+    if x.kind is .Fragment && x.host.is_some() { t.push(",\"mode\":\"${if x.flags & dom.F_SHADOW_CLOSED != 0 { "closed" } else { "open" }}\"") }
+    if depth != 0 { t.push(",\"children\":[${std.text.join(kids, ",")}]") }
+    t.push("}")
+    t
+}

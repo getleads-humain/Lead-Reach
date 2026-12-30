@@ -1,0 +1,28 @@
+/// Test double linked ONLY into a temporary copy by tests/service/fixture.sh.
+/// Echo inputs so the transport tests can inspect both sides of the actual worker protocol.
+namespace app
+
+pub fn render(job: Job) -> Output needs { std.sys.Clock, std.tasks.Tasks } {
+    let html = job.html ?? ""
+    if job.delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(job.delay_ms.to_i64())) }
+    if job.what is .Metadata | .Links | .Evaluate | .Extract {
+        return Output { url: job.url.clone(), content_type: "application/json", body: std.bytes.of_str(job.encode()) }
+    }
+    if job.what is .Screenshot | .Pdf {
+        return Output { url: job.url.clone(), content_type: "application/octet-stream", body: [0, 255, 0, 1] }
+    }
+    Output { url: job.url.clone(), content_type: "text/plain", body: std.bytes.of_str(html) }
+}
+
+priv fn render_cli(job: Job) -> Output needs { std.sys.Clock, std.tasks.Tasks } {
+    render(job)
+}
+
+priv fn render_assigned(job: Job, mut cache: web.WorkerFonts) -> Output needs { std.sys.Clock, std.tasks.Tasks } {
+    render(job)
+}
+
+priv fn render_pooled(job:Job,timezone:str,move io:net.Handle,mut cache:web.WorkerFonts,mode:str) -> (Output,net.Handle)
+    needs { std.sys.Clock, std.tasks.Tasks } {
+    (render(job),move io)
+}

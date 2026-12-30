@@ -1,0 +1,346 @@
+namespace web
+
+pub fn WindowOrWorkerGlobalScope_crypto(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_CRYPTO) }
+pub fn Crypto_subtle(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_SUBTLE_CRYPTO) }
+
+/// The I/O thread supplies the secret once. Domain-separate this stream from
+/// other seed consumers, and never rewind its counter across navigation.
+priv fn random_bytes(mut rt: js.Runtime, length: u64) -> Vec<u8> fails { js.Throw } {
+    if rt.host.io.seed == [0; 32] { fail win_error(mut rt, "OperationError", "No randomness in an offline realm") }
+    let bytes: Vec<u8> = Vec.with_capacity(length)
+    let input = std.bytes.Bytes.new()
+    while bytes.len() < length {
+        if rt.host.platform.random_counter == std.u64.MAX { fail win_error(mut rt, "OperationError", "Random source exhausted") }
+        rt.host.platform.random_counter += 1
+        input.clear()
+        input.push_str("blood-browser/WebCrypto/v1")
+        input.push_u64_be(rt.host.platform.random_counter)
+        let block = std.crypto.hmac_sha256(rt.host.io.seed, input)
+        for i in 0..std.num.min(length - bytes.len(), 32) { bytes.push(block[i]) }
+    }
+    bytes
+}
+pub fn Crypto_get_random_values(mut rt: js.Runtime, array: js.Value) -> js.Value fails { js.Throw } {
+    if rt.class_of(array) != js.CLASS_TYPED_ARRAY || rt.hidden(array, 3).ix() >= 9 {
+        fail win_error(mut rt, "TypeMismatchError", "The provided ArrayBufferView is not an integer array type.")
+    }
+    let .Some(span) = js.platform_span(rt, array) else { fail rt.type_error("Invalid view") }
+    if span.2 > 65536 { fail win_error(mut rt, "QuotaExceededError", "Failed to execute 'getRandomValues' on 'Crypto': The ArrayBufferView's byte length (${span.2}) exceeds the number of bytes of entropy available via this API (65536).") }
+    let bytes = random_bytes(mut rt, span.2)?
+    for i in 0..span.2 { rt.buffers[span.0][span.1 + i] = bytes[i] }
+    array
+}
+pub fn Crypto_random_uuid(mut rt: js.Runtime) -> str fails { js.Throw } {
+    let b = random_bytes(mut rt, 16)?
+    b[6] = (b[6] & 15) | 64
+    b[8] = (b[8] & 63) | 128
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789abcdef"
+    for i in 0..b.len() {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        out.push_byte(hex.byte((b[i] >> 4).to_u64()))
+        out.push_byte(hex.byte((b[i] & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn crypto_bytes(mut rt: js.Runtime, v: js.Value) -> Vec<u8> fails { js.Throw } {
+    let .Some(span) = js.platform_span(rt, v) else {
+        // Normalization can call a user getter that transfers this buffer.
+        // WebIDL's copy operation then sees an empty sequence, never the
+        // old backing-store index. Shared buffers remain invalid.
+        let kind = rt.class_of(v)
+        let buf = if kind == js.CLASS_TYPED_ARRAY || kind == js.CLASS_DATA_VIEW { rt.hidden(v,0) } else { v }
+        if rt.class_of(buf) == js.CLASS_ARRAY_BUFFER && rt.hidden(buf,0).as_int() < 0 { return [] }
+        fail rt.type_error("Invalid BufferSource")
+    }
+    if span.2 > 67108864 { fail rt.range_error("Buffer too large") }
+    rt.buffers[span.0].slice(span.1, span.1 + span.2)
+}
+priv fn algorithm_name(mut rt: js.Runtime, alg: js.Value) -> str fails { js.Throw } {
+    let key = if alg.is_object() { rt.get_str(alg, "name")? } else { alg }
+    if key.is_undefined() { fail rt.type_error("Missing algorithm name") }
+    let text = rt.to_text(key)?
+    for i in 0..text.len() { if text.byte(i) > 127 { fail win_error(mut rt,"NotSupportedError","Unknown algorithm") } }
+    let name = std.text.ascii_upper_str(text)
+    match name {
+        "CHACHA20-POLY1305" => "ChaCha20-Poly1305"
+        "ED25519" => "Ed25519"
+        "X25519" => "X25519"
+        "RSASSA-PKCS1-V1_5" => "RSASSA-PKCS1-v1_5"
+        _ => name
+    }
+}
+priv fn crypto_hash_length(name: str) -> u64 {
+    match name { "SHA-1" => 20, "SHA-256" => 32, "SHA-384" => 48, "SHA-512" => 64, _ => 0 }
+}
+priv fn crypto_hash(mut rt: js.Runtime, name: str, data: [u8]) -> js.Value fails { js.Throw } {
+    match name {
+        "SHA3-256" => js.platform_buffer(mut rt, std.crypto.sha3_256(data))?
+        "SHA3-384" => js.platform_buffer(mut rt, std.crypto.sha3_384(data))?
+        "SHA3-512" => js.platform_buffer(mut rt, std.crypto.sha3_512(data))?
+        "SHA-1" => js.platform_buffer(mut rt, std.crypto.sha1(data))?
+        "SHA-256" => js.platform_buffer(mut rt, std.crypto.sha256(data))?
+        "SHA-384" => js.platform_buffer(mut rt, std.crypto.sha384(data))?
+        "SHA-512" => js.platform_buffer(mut rt, std.crypto.sha512(data))?
+        _ => fail win_error(mut rt, "NotSupportedError", "Failed to execute 'digest' on 'SubtleCrypto': Algorithm: Unrecognized name")
+    }
+}
+pub fn SubtleCrypto_digest(mut rt: js.Runtime, alg: js.Value, value: js.Value) -> js.Value fails { js.Throw } {
+    let name = algorithm_name(mut rt, alg)?
+    let data = crypto_bytes(mut rt, value)?
+    crypto_hash(mut rt, name, data)?
+}
+
+/// JS receives metadata, never a reference into the secret backing vector.
+/// Authorisation always uses the private algorithm and usage fields.
+pub struct CryptoKey {
+    priv material: webcrypto.Key = webcrypto.Key {}
+    priv name: str = ""
+    priv hash: str = ""
+    priv bytes: Vec<u8> = []
+    priv usages: Vec<str> = []
+    priv extractable: bool = false
+    priv metadata: js.Value = js.UNDEFINED
+    priv permissions: js.Value = js.UNDEFINED
+}
+pub fn CryptoKey.trace(k: CryptoKey, mut m: Trace) { m.value(k.metadata); m.value(k.permissions) }
+pub fn CryptoKey_type(rt: js.Runtime, this: Handle) -> KeyType {
+    let k: view CryptoKey = rt.host.slots.crypto_key.at[this.ix]
+    if !asymmetric(k.name) { .Secret } else if k.material.is_private() { .Private } else { .Public }
+}
+pub fn CryptoKey_extractable(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.crypto_key.at[this.ix].extractable }
+pub fn CryptoKey_algorithm(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.crypto_key.at[this.ix].metadata }
+pub fn CryptoKey_usages(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.crypto_key.at[this.ix].permissions }
+
+priv fn key_hash(mut rt: js.Runtime, alg: js.Value) -> str fails { js.Throw } {
+    let field = rt.get_str(alg, "hash")?
+    let hash = algorithm_name(mut rt, field)?
+    if crypto_hash_length(hash) == 0 { fail win_error(mut rt, "NotSupportedError", "Unsupported hash") }
+    hash
+}
+priv fn key_length(mut rt: js.Runtime, alg: js.Value, name: str) -> u64 fails { js.Throw } {
+    if name == "ChaCha20-Poly1305" { return 32 }
+    let value = rt.get_str(alg, "length")?
+    if value.is_undefined() && name == "HMAC" {
+        let hash = key_hash(mut rt, alg)?
+        return if crypto_hash_length(hash) <= 32 { 64 } else { 128 }
+    }
+    let bits = rt.to_number(value)?
+    if name == "HMAC" && (!bits.is_finite() || bits < 0.0 || bits >= 4294967296.0) {
+        fail rt.type_error("HMAC length must be an unsigned long")
+    }
+    if aes_algorithm(name) && (!bits.is_finite() || bits < 0.0 || bits >= 65536.0) {
+        fail rt.type_error("AES length must be an unsigned short")
+    }
+    if !bits.is_finite() || bits < 8.0 || bits > 524288.0 || bits.to_u64() % 8 != 0 {
+        fail win_error(mut rt, "OperationError", "Invalid key length")
+    }
+    bits.to_u64() / 8
+}
+priv fn raw_key(mut rt: js.Runtime, alg: js.Value, move name: str, move bytes: Vec<u8>, extractable: bool, usages: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    let kdf = name == "PBKDF2" || name == "HKDF"
+    if !kdf && name != "HMAC" && name != "ChaCha20-Poly1305" && !aes_algorithm(name) { fail win_error(mut rt, "NotSupportedError", "Unsupported key algorithm") }
+    if kdf && extractable { fail win_error(mut rt, "SyntaxError", "KDF keys cannot be extractable") }
+    if usages.is_empty() { fail win_error(mut rt, "SyntaxError", "Key usages required") }
+    let labels: Vec<str> = []
+    let values: Vec<js.Value> = []
+    for usage in usages {
+        let s: view str = usage.text()
+        let allowed = if kdf { s == "deriveKey" || s == "deriveBits" }
+            else if name == "HMAC" { s == "sign" || s == "verify" }
+            else if name == "AES-KW" { s == "wrapKey" || s == "unwrapKey" }
+            else { s == "encrypt" || s == "decrypt" || s == "wrapKey" || s == "unwrapKey" }
+        if !allowed { fail win_error(mut rt, "SyntaxError", "Invalid key usage") }
+        if !labels.contains(s) { labels.push(base.own(s)); values.push(rt.str(s)) }
+    }
+    let hash = ""
+    let meta = rt.new_object()
+    win_text(mut rt, meta, "name", name)
+    if name == "HMAC" {
+        if bytes.is_empty() { fail win_error(mut rt, "DataError", "Empty HMAC key") }
+        hash = key_hash(mut rt, alg)?
+        let obj = rt.new_object()
+        win_text(mut rt, obj, "name", hash)
+        win_put(mut rt, meta, "hash", obj)
+    }
+    if aes_algorithm(name) && bytes.len() != 16 && bytes.len() != 32 && bytes.len() != 24 { fail win_error(mut rt, "DataError", "Invalid AES key length") }
+    if name == "ChaCha20-Poly1305" && bytes.len() != 32 { fail win_error(mut rt, "DataError", "Invalid key length") }
+    if !kdf && name != "ChaCha20-Poly1305" { win_put(mut rt, meta, "length", js.Value.uint(bytes.len() * 8)) }
+    let permissions = web.bind.array(mut rt, move values, true)
+    let slot = add_crypto_key(mut rt, CryptoKey { name: move name, hash: move hash, bytes: move bytes, usages: move labels, extractable, metadata: meta, permissions })
+    wrap_crypto_key(mut rt, slot)
+}
+pub fn SubtleCrypto_import_key(mut rt: js.Runtime, format: KeyFormat, data: js.Value, alg: js.Value, extractable: bool, usages: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    let name = algorithm_name(mut rt, alg)?
+    if asymmetric(name) { return import_asymmetric(mut rt, format, data, alg, name, extractable, usages)? }
+    if format is .Jwk { return import_jwk(mut rt, data, alg, extractable, usages)? }
+    if !(format is .Raw | .RawSecret) { fail win_error(mut rt, "NotSupportedError", "Expected raw key material") }
+    let bytes = crypto_bytes(mut rt, data)?
+    raw_key(mut rt, alg, move name, move bytes, extractable, usages)?
+}
+pub fn SubtleCrypto_generate_key(mut rt: js.Runtime, alg: js.Value, extractable: bool, usages: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    let name = algorithm_name(mut rt, alg)?
+    if asymmetric(name) { return generate_pair(mut rt, name, alg, extractable, usages)? }
+    if name != "HMAC" && name != "ChaCha20-Poly1305" && !aes_algorithm(name) { fail win_error(mut rt, "NotSupportedError", "Unsupported key algorithm") }
+    if aes_algorithm(name) {
+        for u in usages {
+            if !(u is .WrapKey | .UnwrapKey) && (name == "AES-KW" || !(u is .Encrypt | .Decrypt)) {
+                fail win_error(mut rt,"SyntaxError","Unsupported AES usage")
+            }
+        }
+    }
+    let n = key_length(mut rt, alg, name)?
+    if aes_algorithm(name) && n != 16 && n != 32 && n != 24 {
+        fail win_error(mut rt, "OperationError", "Invalid AES length")
+    }
+    let bytes = random_bytes(mut rt, n)?
+    raw_key(mut rt, alg, move name, move bytes, extractable, usages)?
+}
+pub fn SubtleCrypto_export_key(mut rt: js.Runtime, format: KeyFormat, key: Handle) -> js.Value fails { js.Throw } {
+    if rt.host.slots.crypto_key.at[key.ix].name is "HKDF" | "PBKDF2" { fail win_error(mut rt,"NotSupportedError","Derivation keys have no export operation") }
+    if !CryptoKey_extractable(rt, key) { fail win_error(mut rt, "InvalidAccessError", "Key is not extractable") }
+    if asymmetric(rt.host.slots.crypto_key.at[key.ix].name) { return export_asymmetric(mut rt, format, key)? }
+    if format is .Jwk { return export_jwk(mut rt, key) }
+    if !(format is .Raw | .RawSecret) { fail win_error(mut rt, "NotSupportedError", "Only raw export supported") }
+    let bytes = rt.host.slots.crypto_key.at[key.ix].bytes.clone()
+    js.platform_buffer(mut rt, bytes)?
+}
+
+priv fn check_usage(mut rt: js.Runtime, key: Handle, alg: js.Value, usage: str) -> str fails { js.Throw } {
+    let name = algorithm_name(mut rt, alg)?
+    let k: view CryptoKey = rt.host.slots.crypto_key.at[key.ix]
+    if k.name != name || !k.usages.contains(usage) { fail win_error(mut rt, "InvalidAccessError", "Key usage not allowed") }
+    name
+}
+priv fn sign_hmac(k: CryptoKey, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match k.hash {
+        "SHA-1" => out.push_bytes(std.crypto.hmac_sha1(k.bytes, data))
+        "SHA-256" => out.push_bytes(std.crypto.hmac_sha256(k.bytes, data))
+        "SHA-384" => out.push_bytes(std.crypto.hmac_sha384(k.bytes, data))
+        "SHA-512" => out.push_bytes(std.crypto.hmac_sha512(k.bytes, data))
+        _ => ()
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+pub fn SubtleCrypto_sign(mut rt: js.Runtime, alg: js.Value, key: Handle, value: js.Value) -> js.Value fails { js.Throw } {
+    let name = check_usage(mut rt, key, alg, "sign")?
+    let data = crypto_bytes(mut rt, value)?
+    if asymmetric(name) { return asym_signature(mut rt, alg, key, name, data)? }
+    let out = sign_hmac(rt.host.slots.crypto_key.at[key.ix], data)
+    js.platform_buffer(mut rt, out)?
+}
+pub fn SubtleCrypto_verify(mut rt: js.Runtime, alg: js.Value, key: Handle, sig: js.Value, value: js.Value) -> js.Value fails { js.Throw } {
+    let name = check_usage(mut rt, key, alg, "verify")?
+    let data = crypto_bytes(mut rt, value)?
+    let signature = crypto_bytes(mut rt, sig)?
+    if asymmetric(name) { return asym_verify(mut rt, alg, key, name, data, signature)? }
+    let out = sign_hmac(rt.host.slots.crypto_key.at[key.ix], data)
+    js.Value.bool(std.crypto.ct_eq(out, signature))
+}
+
+priv fn crypt_buffer(mut rt: js.Runtime, alg: js.Value, key: Handle, value: js.Value, encrypt: bool, usage: str) -> js.Value fails { js.Throw } {
+    let name = check_usage(mut rt, key, alg, usage)?
+    let data = crypto_bytes(mut rt, value)?
+    if name != "AES-GCM" { return encrypt_mode(mut rt, name, alg, key, data, encrypt)? }
+    let iv = rt.get_str(alg, "iv")?
+    let nonce = crypto_bytes(mut rt, iv)?
+    let ad = rt.get_str(alg, "additionalData")?
+    let aad: Vec<u8> = if ad.is_undefined() { [] } else { crypto_bytes(mut rt, ad)? }
+    let tag = rt.get_str(alg, "tagLength")?
+    let bits = if tag.is_undefined() { 128u32 } else { rt.to_uint32(tag)? }
+    if !(bits is 32 | 64 | 96 | 104 | 112 | 120 | 128) {
+        fail win_error(mut rt, "OperationError", "Invalid AES-GCM tag length")
+    }
+    let k: view CryptoKey = rt.host.slots.crypto_key.at[key.ix]
+    if bits != 128 || nonce.len() != 12 || k.bytes.len() == 24 {
+        let bytes = webcrypto.gcm(k.bytes, nonce, aad, data, bits.to_u64()/8, encrypt) catch {
+            _ => fail win_error(mut rt, "OperationError", "AES-GCM operation failed")
+        }
+        return rt.bytes_object(move bytes, false)?
+    }
+    let out = std.bytes.Bytes.new()
+    let ok = if encrypt { try std.crypto.aes_gcm_seal(k.bytes, nonce, aad, data, mut out) }
+        else { try std.crypto.aes_gcm_open(k.bytes, nonce, aad, data, mut out) }
+    if ok.is_err() { fail win_error(mut rt, "OperationError", "AES-GCM operation failed") }
+    js.platform_buffer(mut rt, out)?
+}
+pub fn SubtleCrypto_encrypt(mut rt: js.Runtime, alg: js.Value, key: Handle, data: js.Value) -> js.Value fails { js.Throw } {
+    crypt_buffer(mut rt, alg, key, data, true, "encrypt")?
+}
+pub fn SubtleCrypto_decrypt(mut rt: js.Runtime, alg: js.Value, key: Handle, data: js.Value) -> js.Value fails { js.Throw } {
+    crypt_buffer(mut rt, alg, key, data, false, "decrypt")?
+}
+
+priv fn derive_material(mut rt: js.Runtime, alg: js.Value, key: Handle, name: str, length: u64) -> Vec<u8> fails { js.Throw } {
+    if name == "ECDH" || name == "X25519" { return agree_bits(mut rt, alg, key, .Some((length*8).to_u32()))? }
+    let hash = key_hash(mut rt, alg)?
+    let salt = crypto_bytes(mut rt, rt.get_str(alg, "salt")?)?
+    if length > 65536 { fail win_error(mut rt, "OperationError", "Invalid output length") }
+    let out: Vec<u8> = []
+    if name == "HKDF" {
+        let info = crypto_bytes(mut rt, rt.get_str(alg, "info")?)?
+        let secret: [u8] = rt.host.slots.crypto_key.at[key.ix].bytes
+        if hash == "SHA-1" { out = hkdf_sha1(salt, secret, info, length) }
+        if hash == "SHA-256" { out = std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract(salt, secret), info, length) ?? [] }
+        if hash == "SHA-384" { out = std.crypto.hkdf_sha384_expand(std.crypto.hkdf_sha384_extract(salt, secret), info, length) ?? [] }
+        if hash == "SHA-512" { out = std.crypto.hkdf_sha512_expand(std.crypto.hkdf_sha512_extract(salt, secret), info, length) ?? [] }
+    }
+    if out.len() != length { fail win_error(mut rt, "OperationError", "Key derivation failed") }
+    out
+}
+pub fn SubtleCrypto_derive_bits(mut rt: js.Runtime, alg: js.Value, key: Handle, length: Option<u32>) -> js.Value fails { js.Throw } {
+    if asymmetric(rt.host.slots.crypto_key.at[key.ix].name) {
+        let _ = check_usage(mut rt, key, alg, "deriveBits")?
+        let out = agree_bits(mut rt, alg, key, length)?
+        return rt.bytes_object(move out, false)?
+    }
+    if length.is_none() { fail win_error(mut rt, "OperationError", "Missing length") }
+    let bits = length ?? 0
+    if bits % 8 != 0 { fail win_error(mut rt, "OperationError", "Expected whole bytes") }
+    let source = check_usage(mut rt,key,alg,"deriveBits")?
+    if source == "PBKDF2" { return begin_pbkdf(mut rt,alg,key,bits.to_u64()/8,Derivation {})? }
+    let data = derive_material(mut rt, alg, key, source, bits.to_u64() / 8)?
+    js.platform_buffer(mut rt, data)?
+}
+pub fn SubtleCrypto_derive_key(mut rt: js.Runtime, alg: js.Value, key: Handle, target: js.Value, extractable: bool, usages: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    let name = algorithm_name(mut rt, target)?
+    if name == "HKDF" || name == "PBKDF2" {
+        // KDFs have no fixed key length. Agreement produces the entire
+        // shared value; a KDF itself requires an explicit output length.
+        let source = check_usage(mut rt,key,alg,"deriveKey")?
+        if source != "ECDH" && source != "X25519" { fail win_error(mut rt,"OperationError","Missing output length") }
+        let bytes = agree_bits(mut rt,alg,key,.None)?
+        return raw_key(mut rt,target,move name,move bytes,extractable,usages)?
+    }
+    let n = key_length(mut rt, target, name)?
+    let source = check_usage(mut rt,key,alg,"deriveKey")?
+    if source == "PBKDF2" {
+        let hash = if name == "HMAC" { key_hash(mut rt,target)? } else { "" }
+        let output = Derivation { name:move name, hash:move hash, extractable, usages:usages.clone() }
+        return begin_pbkdf(mut rt,alg,key,n,move output)?
+    }
+    let bytes = derive_material(mut rt, alg, key, source, n)?
+    raw_key(mut rt, target, move name, move bytes, extractable, usages)?
+}
+
+priv fn hkdf_sha1(salt: [u8], secret: [u8], info: [u8], length: u64) -> Vec<u8> {
+    if length > 255 * 20 { return [] }
+    let prk = std.crypto.hmac_sha1(salt, secret)
+    defer std.mem.volatile_zero(mut prk)
+    let out = std.bytes.Bytes.new()
+    let block = std.bytes.Bytes.new()
+    defer block.zeroize()
+    let previous: [u8; 20] = [0; 20]
+    defer std.mem.volatile_zero(mut previous)
+    for i in 0..((length + 19)/20) {
+        block.clear()
+        if i != 0 { block.push_bytes(previous) }
+        block.push_bytes(info)
+        block.push_byte((i+1).to_u8())
+        previous = std.crypto.hmac_sha1(prk, block)
+        out.push_bytes(previous[..std.num.min(20u64,length-out.len())])
+    }
+    out.into_vec()
+}

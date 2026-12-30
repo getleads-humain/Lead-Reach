@@ -1,0 +1,378 @@
+namespace webgl
+
+/// Images are normalized to RGBA when specified. Ordinary images stay byte packed; the others keep floats,
+/// or a depth and a stencil value for each texel.
+priv struct Level {
+    w: u32 = 0
+    h: u32 = 0
+    d: u32 = 1
+    format: Format = Format {}
+    rgba: Vec<u8> = []
+    fp: Vec<f32> = []
+    depth: Vec<f32> = []
+    stencil: Vec<u8> = []
+}
+priv struct Texture {
+    target: u32 = 0
+    levels: Vec<Level> = []
+    with: Sampler = Sampler {}
+    base_level: u32 = 0
+    max_level: u32 = 1000
+    immutable: bool = false
+    /// Levels in a row from the first, each half the last, and how many a whole pyramid has.
+    chain: u32 = 0
+    whole: u32 = 0
+}
+priv struct Textures {
+    samplers: Vec<Sampler> = [Sampler {}]
+    sampler: [u32;32] = [0;32]
+    textures: Vec<Texture> = [Texture {}]
+    units: [[u32;4];32] = [[0;4];32]
+    active: u32 = 0
+    /// The extension that lets 32-bit floats be filtered.
+    float_linear: bool = false
+    flip: bool = false
+    premul: bool = false
+    pack: u32 = 4
+    unpack: u32 = 4
+    row_length: u32 = 0
+    skip_rows: u32 = 0
+    skip_pixels: u32 = 0
+}
+priv fn tex_slot(target: u32) -> u32 {
+    match target {
+        3553 => 0
+        34067 | 34069 | 34070 | 34071 | 34072 | 34073 | 34074 => 1
+        32879 => 2
+        35866 => 3
+        _ => 4
+    }
+}
+priv fn level_key(target: u32, level: u32) -> u32 {
+    if target >= 34069 && target <= 34074 { return level*6+target-34069 }
+    if target == 34067 { return level*6 }
+    level
+}
+priv fn level_bytes(l: Level) -> u64 { l.rgba.len()+(l.fp.len()+l.depth.len())*4+l.stencil.len() }
+priv fn texture_bytes(t: Texture) -> u64 {
+    let n: u64 = 0
+    for level in t.levels { n += level_bytes(level) }
+    n
+}
+priv fn texel(l: Level, x: u32, y: u32, z: u32) -> [f32;4] {
+    let i = (z*l.h+y)*l.w+x
+    let j = i*4
+    if l.format.store == 0 {
+        if j+3 >= l.rgba.len() { return [0.0,0.0,0.0,1.0] }
+        let v = std.bytes.load_u32_le(l.rgba,j.to_u64())
+        let a = (v>>24).to_f32()/255.0
+        if l.format.srgb { return [LINEAR[v&255],LINEAR[(v>>8)&255],LINEAR[(v>>16)&255],a] }
+        return [(v&255).to_f32()/255.0,((v>>8)&255).to_f32()/255.0,((v>>16)&255).to_f32()/255.0,a]
+    }
+    if l.format.store == 3 { return [if i < l.depth.len() { l.depth[i] } else { 0.0 },0.0,0.0,1.0] }
+    if j+3 >= l.fp.len() { return [0.0,0.0,0.0,1.0] }
+    [l.fp[j],l.fp[j+1],l.fp[j+2],l.fp[j+3]]
+}
+/// Texel `i` of a level. `linear` colours are encoded for an sRGB one; client data is encoded already.
+priv fn write_texel(mut l: Level, i: u32, color: [f32;4], linear: bool) {
+    let j = i*4
+    match l.format.store {
+        0 => {
+            for c in 0u32..4 { l.rgba[j+c] = byte(if linear && l.format.srgb && c < 3 { to_srgb(color[c]) } else { color[c] }) }
+        }
+        3 => {
+            l.depth[i] = depth_kept(color[0],l.format.depth)
+            if l.format.stencil { l.stencil[i] = color[1].to_bits().to_u8() }
+        }
+        2 => { for c in 0u32..4 { l.fp[j+c] = half(color[c]) } }
+        _ => { for c in 0u32..4 { l.fp[j+c] = color[c] } }
+    }
+}
+priv fn wrap_texel(x: i32, extent: u32, wrap: u32) -> u32 {
+    let n = extent.to_i32()
+    if wrap == 33071 { return std.num.max(0i32,std.num.min(n-1,x)).to_u32() }
+    let i = (x%(n*2)+n*2)%(n*2)
+    if i < n { i.to_u32() } else if wrap == 33648 { (n*2-1-i).to_u32() } else { (i-n).to_u32() }
+}
+priv fn blend4(a: [f32;4], b: [f32;4], f: f32) -> [f32;4] {
+    let out: [f32;4] = [0.0;4]
+    for i in 0..4 { out[i] = a[i] + (b[i]-a[i])*f }
+    out
+}
+
+
+priv fn allocate(mut l: Level, w: u32, h: u32, d: u32, format: Format, mut bytes: u64) -> bool {
+    if w > 8192 || h > 8192 || d > 256 { return false }
+    let n = w.to_u64()*h.to_u64()*d.to_u64()
+    let need = n*(match format.store { 0 => 4u64, 3 => if format.stencil { 5u64 } else { 4u64 }, _ => 16u64 })
+    let used = bytes-level_bytes(l)
+    if used+need > 134217728 { return false }
+    bytes = used+need
+    l = Level { w,h,d,format }
+    if format.store == 3 {
+        l.depth = Vec.filled(n,0.0)
+        if format.stencil { l.stencil = Vec.filled(n,0) }
+    } else if format.store == 0 {
+        l.rgba = Vec.filled(n*4,0)
+        if format.channels < 4 { for i in 0..n { l.rgba[i*4+3] = 255 } }
+    } else {
+        l.fp = Vec.filled(n*4,0.0)
+        if format.channels < 4 { for i in 0..n { l.fp[i*4+3] = if format.store == 4 { as_bits(1) } else { 1.0 } } }
+    }
+    true
+}
+priv fn image(mut st: Textures, i: u32, name: str, a: Args, mut bytes: u64) -> u32 {
+    let sub = name.starts_with("texSub")
+    let three = name.ends_with("3D")
+    let u = a.u
+    let level = u[1]
+    if level > 13 { return 1281 }
+    let key = level_key(u[0],level)
+    let off: u32 = if sub { if three { 5 } else { 4 } } else { 3 }
+    let w = u[off]
+    let h = u[off+1]
+    let d: u32 = if three { u[off+2] } else { 1 }
+    if w > 8192 || h > 8192 || d > 256 { return 1281 }
+    let x: u32 = if sub { u[2] } else { 0 }
+    let y: u32 = if sub { u[3] } else { 0 }
+    let z: u32 = if sub && three { u[4] } else { 0 }
+    let fmt_i: u32 = if three { if sub { 8 } else { 7 } } else { 6 }
+    let fmt = u[fmt_i]
+    let kind = u[fmt_i+1]
+    if !sub && u[fmt_i-1] != 0 { return 1281 }
+    let n = channels(fmt)
+    let size = component_size(kind)
+    let stride: u32 = if a.source { 4 } else if packed(kind) != 0 { packed(kind) } else { size*n }
+    if n == 0 || stride == 0 { return 1280 }
+    let alignment: u64 = if a.source { 1 } else { st.unpack.to_u64() }
+    let row = if !a.source && st.row_length != 0 { st.row_length } else { w }
+    if row > 65536 || st.skip_rows > 65536 || st.skip_pixels > 65536 { return 1281 }
+    let pitch = (row.to_u64()*stride.to_u64()+alignment-1)/alignment*alignment
+    let start: u64 = if a.source { 0 } else { st.skip_rows.to_u64()*pitch+st.skip_pixels.to_u64()*stride.to_u64() }
+    if !a.storage && w != 0 && h != 0 && d != 0 && start+pitch*(h*d-1).to_u64()+(w*stride).to_u64() > a.bytes.len() { return 1282 }
+    if sub {
+        if key >= st.textures[i].levels.len() { return 1282 }
+        let l: view Level = st.textures[i].levels[key]
+        if x > l.w || y > l.h || z > l.d || x+w > l.w || y+h > l.h || z+d > l.d { return 1281 }
+    } else {
+        if st.textures[i].immutable { return 1282 }
+        while key >= st.textures[i].levels.len() { st.textures[i].levels.push(Level {}) }
+        let .Some(format) = format_of(u[2],kind) else { return 1280 }
+        // Integers go with integers and depth with depth.
+        if (format.store == 4) != (fmt is 36244 | 33320 | 36248 | 36249) || (format.store == 3) != (fmt == 6402 || fmt == 34041) { return 1282 }
+        if !allocate(mut st.textures[i].levels[key],w,h,d,format,mut bytes) { return 1285 }
+    }
+    if a.storage || w == 0 || h == 0 || d == 0 { return 0 }
+    let width = st.textures[i].levels[key].w
+    let height = st.textures[i].levels[key].h
+    let kept = st.textures[i].levels[key].format
+    let plain_bytes = kept.store == 0 && kept.channels == 4 && fmt == 6408 && kind == 5121 && (!st.premul || a.bitmap)
+    for layer in 0u32..d {
+        for j in 0u32..h {
+            let fy = if st.flip && !a.bitmap { h-1-j } else { j }
+            let at = start+(layer*h+fy).to_u64()*pitch
+            if plain_bytes {
+                let to = (((z+layer)*height+y+j)*width+x).to_u64()*4
+                let n = w.to_u64()*4
+                let _ = std.slice.copy_bytes(mut st.textures[i].levels[key].rgba[to..to+n],a.bytes[at..at+n])
+                continue
+            }
+            for k in 0u32..w {
+                let off = at+(k*stride).to_u64()
+                let c = if a.source { decode_color(a.bytes,off,6408,5121,4,1) } else { decode_color(a.bytes,off,fmt,kind,n,size) }
+                if st.premul && !a.bitmap && kept.store < 3 { for q in 0..3 { c[q] *= c[3] } }
+                if a.source {
+                    if fmt == 6406 { c = [0.0,0.0,0.0,c[3]] }
+                    if fmt == 6409 || fmt == 6410 { c = [c[0],c[0],c[0],if fmt == 6409 { 1.0 } else { c[3] }] }
+                    if fmt == 6407 || fmt == 35904 { c[3] = 1.0 }
+                    if fmt == 6403 { c = [c[0],0.0,0.0,1.0] }
+                    if fmt == 33319 { c = [c[0],c[1],0.0,1.0] }
+                    if kind == 32819 || kind == 32820 || kind == 33635 {
+                        for q in 0..4 {
+                            let scale: f32 = if kind == 32819 { 15.0 } else if q == 3 { 1.0 }
+                                else if kind == 33635 && q == 1 { 63.0 } else { 31.0 }
+                            c[q] = (c[q]*scale).round()/scale
+                        }
+                    }
+                }
+                let dst = ((z+layer)*height+y+j)*width+x+k
+                write_texel(mut st.textures[i].levels[key],dst,c,false)
+            }
+        }
+    }
+    0
+}
+
+
+priv fn mip(mut t: Texture, mut bytes: u64, storage: bool, levels: u32) -> u32 {
+    let faces: u32 = if t.target == 34067 { 6 } else { 1 }
+    for face in 0u32..faces {
+        if face >= t.levels.len() || t.levels[face].w == 0 || t.levels[face].h == 0 || t.levels[face].d == 0 { return 1282 }
+        for j in 1u32..levels {
+            let at = j*faces+face
+            let prev = at-faces
+            let w = t.levels[prev].w
+            let h = t.levels[prev].h
+            let d = t.levels[prev].d
+            let volume = t.target == 32879
+            if w == 1 && h == 1 && (!volume || d == 1) { break }
+            let nw = std.num.max(1u32,w/2)
+            let nh = std.num.max(1u32,h/2)
+            let nd = if volume { std.num.max(1u32,d/2) } else { d }
+            let out = Level {}
+            if !allocate(mut out,nw,nh,nd,t.levels[prev].format,mut bytes) { return 1285 }
+            if !storage {
+                for z in 0u32..nd {
+                    for y in 0u32..nh {
+                        for x in 0u32..nw {
+                            let uv = [(x.to_f32()+0.5)/nw.to_f32(),(y.to_f32()+0.5)/nh.to_f32(),
+                                if volume { (z.to_f32()+0.5)/nd.to_f32() } else { z.to_f32() }]
+                            let value = filtered(t.levels[prev],Tap { wrap:[33071;3],linear:true,volume },uv)
+                            write_texel(mut out,(z*nh+y)*nw+x,value,true)
+                        }
+                    }
+                }
+            }
+            while at >= t.levels.len() { t.levels.push(Level {}) }
+            bytes -= level_bytes(t.levels[at])
+            t.levels[at] = move out
+        }
+    }
+    0
+}
+
+priv fn pixel_store(mut g: Context, key: u32, x: u32) -> Reply {
+    if (key == 3317 || key == 3333) && x != 1 && x != 2 && x != 4 && x != 8 { return error(mut g,1281) }
+    match key {
+        3317 => g.tex.unpack = x
+        3333 => g.tex.pack = x
+        3314 => g.tex.row_length = x
+        3315 => g.tex.skip_rows = x
+        3316 => g.tex.skip_pixels = x
+        37440 => g.tex.flip = x != 0
+        37441 => g.tex.premul = x != 0
+        37443 | 32877 | 32878 => {}
+        _ => return error(mut g,1280)
+    }
+    .Void
+}
+priv fn tex_call(mut g: Context, name: str, a: Args) -> Reply {
+    let u = a.u
+    let k = u[0]
+    if name == "createTexture" {
+        if g.tex.textures.len() > 16384 { let _ = error(mut g,1285); return .Null }
+        g.tex.textures.push(Texture {})
+        return .New(TEXTURE,g.tex.textures.len().to_u32()-1)
+    }
+    if name == "deleteTexture" {
+        let i = a.id[0]
+        if i != 0 && i < g.tex.textures.len() {
+            g.bytes -= texture_bytes(g.tex.textures[i])
+            g.tex.textures[i] = Texture {}
+            for unit in 0..32 {
+                for slot in 0..4 {
+                    if g.tex.units[unit][slot] == i { g.tex.units[unit][slot] = 0 }
+                }
+            }
+        }
+        return .Void
+    }
+    if name == "pixelStorei" { return pixel_store(mut g,k,u[1]) }
+    if name == "activeTexture" {
+        if k < 33984 || k >= 34016 { return error(mut g,1280) }
+        g.tex.active = k-33984
+        return .Void
+    }
+    let slot = tex_slot(k)
+    if slot == 4 || (slot > 1 && !g.settings.two) { return error(mut g,1280) }
+    let unit = g.tex.active
+    if name == "bindTexture" {
+        let i = a.id[1]
+        if i >= g.tex.textures.len() { return error(mut g,1282) }
+        if slot == 1 && k != 34067 { return error(mut g,1280) }
+        if i != 0 {
+            let old = g.tex.textures[i].target
+            if old != 0 && old != k { return error(mut g,1282) }
+            g.tex.textures[i].target = k
+        }
+        g.tex.units[unit][slot] = i
+        if k == 34067 && i != 0 { measure(mut g.tex.textures[i]) }
+        return .Void
+    }
+    let i = g.tex.units[unit][slot]
+    if i == 0 { return error(mut g,1282) }
+    if name == "texImage2D" || name == "texSubImage2D" || name == "texImage3D" || name == "texSubImage3D" {
+        let code = image(mut g.tex,i,name,a,mut g.bytes)
+        if code != 0 { return error(mut g,code) }
+    } else if name == "texStorage2D" || name == "texStorage3D" {
+        if u[1] == 0 || u[1] > 14 || u[3] == 0 || u[4] == 0 { return error(mut g,1281) }
+        if g.tex.textures[i].immutable { return error(mut g,1282) }
+        let d: u32 = if name == "texStorage2D" { 1 } else { u[5] }
+        let .Some(format) = format_of(u[2],0) else { return error(mut g,1280) }
+        let faces: u32 = if k == 34067 { 6 } else { 1 }
+        for j in 0u32..faces {
+            if g.tex.textures[i].levels.len() <= j { g.tex.textures[i].levels.push(Level {}) }
+            if !allocate(mut g.tex.textures[i].levels[j],u[3],u[4],d,format,mut g.bytes) { return error(mut g,1285) }
+        }
+        let code = mip(mut g.tex.textures[i],mut g.bytes,true,u[1])
+        if code != 0 { return error(mut g,code) }
+        g.tex.textures[i].immutable = true
+    } else if name == "generateMipmap" {
+        if !g.tex.textures[i].levels.is_empty() && g.tex.textures[i].levels[0].format.store >= 3 { return error(mut g,1282) }
+        let code = mip(mut g.tex.textures[i],mut g.bytes,false,14)
+        if code != 0 { return error(mut g,code) }
+    } else if name == "getTexParameter" {
+        let t: view Texture = g.tex.textures[i]
+        match u[1] {
+            33084 => return .Int(t.base_level.to_i32())
+            33085 => return .Int(t.max_level.to_i32())
+            0x912f => return .Bool(t.immutable)
+            0x82df => return .Int(if t.immutable { t.chain.to_i32() } else { 0 })
+            0x84fe => return .Float(1.0)
+            _ => {}
+        }
+        return parameter_of(mut g,t.with,u[1])
+    } else {
+        match u[1] {
+            33084 => g.tex.textures[i].base_level = std.num.min(u[2],1000)
+            33085 => g.tex.textures[i].max_level = u[2]
+            0x84fe => {}
+            _ => {
+                let s = g.tex.textures[i].with
+                let code = set_parameter(mut s,u[1],u[2],a.f[2])
+                if code != 0 { return error(mut g,code) }
+                g.tex.textures[i].with = s
+            }
+        }
+    }
+    measure(mut g.tex.textures[i])
+    .Void
+}
+/// Counts the levels that can be sampled.
+priv fn measure(mut t: Texture) {
+    t.chain = 0
+    t.whole = 0
+    let faces: u32 = if t.target == 34067 { 6 } else { 1 }
+    let first = t.base_level*faces
+    if first+faces > t.levels.len() { return }
+    let w = t.levels[first].w
+    let h = t.levels[first].h
+    let d = t.levels[first].d
+    if w == 0 || h == 0 || d == 0 { return }
+    let format = t.levels[first].format
+    let size = std.num.max(w,std.num.max(h,if t.target == 32879 { d } else { 1 }))
+    while size > 0 { t.whole += 1; size >>= 1 }
+    if t.max_level >= t.base_level { t.whole = std.num.min(t.whole,t.max_level-t.base_level+1) }
+    while t.chain < t.whole {
+        for f in 0u32..faces {
+            let at = first+t.chain*faces+f
+            if at >= t.levels.len() { return }
+            let l: view Level = t.levels[at]
+            if l.w != w || l.h != h || l.d != d || l.format.store != format.store || l.format.srgb != format.srgb { return }
+        }
+        t.chain += 1
+        w = std.num.max(1u32,w/2)
+        h = std.num.max(1u32,h/2)
+        if t.target == 32879 { d = std.num.max(1u32,d/2) }
+    }
+}

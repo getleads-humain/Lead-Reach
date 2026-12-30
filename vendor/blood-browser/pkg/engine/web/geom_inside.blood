@@ -1,0 +1,190 @@
+/// Where things are that layout has no boxes for: the shapes of an inline `<svg>` and the rows of a list
+/// box. And the points that belong to them.
+namespace web
+
+/// The outermost `<svg>` around an element inside one, or nothing.
+priv fn svg_top(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    if n.is_none() || !(d.at(n).kind is .Element) || !(d.at(n).ns is .Svg) { return base.NO_NODE }
+    let best = base.NO_NODE
+    let at = d.at(n).parent
+    while at.is_some() && d.at(at).kind is .Element && d.at(at).ns is .Svg {
+        if d.atoms.text(d.at(at).name) == "svg" { best = at }
+        at = d.at(at).parent
+    }
+    best
+}
+
+/// The shapes of `<svg>` element `top`, and how to get from their coordinates to the viewport's.
+priv fn svg_shapes(mut h: Host, top: base.NodeId) -> (Vec<paint.SvgPlace>, base.Affine) {
+    let b = fresh_box(mut h, top)
+    if b == layout.NONE { return ([], base.IDENTITY) }
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    let area = base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t, w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
+    (paint.svg_places(h.doc, h.view.styles, mut h.db, top, area), box_matrix(h, b, layout.NONE))
+}
+
+/// The rectangle of an element that has no box of its own but shows something.
+priv fn inside_rect(mut h: Host, n: base.NodeId) -> Option<base.Rect> {
+    let top = svg_top(h.doc, n)
+    if top.is_some() {
+        let (list, m) = svg_shapes(mut h, top)
+        let rects: Vec<base.Rect> = []
+        for s in list { if h.doc.is_inclusive_ancestor(n, s.node) { rects.push(s.path.transformed(m).bounds()) } }
+        return if rects.is_empty() { .None } else { .Some(bounds_of(rects)) }
+    }
+    if !(html_tag(h.doc, n) is "option" | "optgroup") { return .None }
+    let list = h.doc.at(n).parent
+    while list.is_some() && html_tag(h.doc, list) is "optgroup" | "option" | "div" { list = h.doc.at(list).parent }
+    if html_tag(h.doc, list) != "select" { return .None }
+    let rows = web.bind.integer(ha(h.doc, list, "size")) ?? (if has_html(h.doc, list, "multiple") { 4 } else { 1 })
+    if rows <= 1 && !has_html(h.doc, list, "multiple") { return .None }
+    let b = fresh_box(mut h, list)
+    if b == layout.NONE { return .None }
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    let w = x.w - x.border.l - x.border.r - x.padding.l - x.padding.r
+    let each = (x.h - x.border.t - x.border.b - x.padding.t - x.padding.b) / std.num.max(rows, 1).to_f32()
+    // Every label and option before it is a row above it, and those inside are its own.
+    let above: u32 = 0
+    let own: u32 = 0
+    let at = h.doc.at(list).first
+    while at.is_some() {
+        let tag = html_tag(h.doc, at)
+        if tag is "option" | "optgroup" {
+            if row_hidden(h, at) {
+                if at == n { return .None }
+                at = h.doc.next_skipping(at, list)
+                continue
+            }
+            if h.doc.is_inclusive_ancestor(n, at) { own += 1 } else if own == 0 { above += 1 }
+        }
+        at = h.doc.next_in(at, list)
+    }
+    if own == 0 { return .None }
+    let r = base.Rect { x: x.border.l + x.padding.l, y: x.border.t + x.padding.t + each * above.to_f32() - x.scroll_y, w, h: each * own.to_f32() }
+    .Some(map_bounds(box_matrix(h, b, layout.NONE), r))
+}
+
+priv fn row_hidden(h: Host, n: base.NodeId) -> bool {
+    let id = style_of(h, n)
+    if id != css.NO_STYLE { return h.view.styles.pool[id].display is .None }
+    has_html(h.doc, n, "hidden")
+}
+
+/// The shape of `<svg>` element `n` at a point of the viewport, or the element itself.
+priv fn svg_hit(mut h: Host, n: base.NodeId, x: f32, y: f32) -> base.NodeId {
+    if !(h.doc.at(n).ns is .Svg) { return n }
+    let (list, m) = svg_shapes(mut h, n)
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        let s: view paint.SvgPlace = list[i]
+        let id = style_of(h, s.node)
+        if id != css.NO_STYLE {
+            let text = h.view.styles.pool[id].text
+            if text < h.view.styles.texts.len() && !h.view.styles.texts[text].pointer_events { continue }
+        }
+        let q = s.path.transformed(m)
+        let b = q.bounds()
+        let near = s.stroke * 0.5
+        if x < b.x - near || y < b.y - near || x > b.right() + near || y > b.bottom() + near { continue }
+        if (s.filled && q.contains(x, y, s.rule)) || (near > 0.0 && on_outline(q, x, y, near)) { return s.node }
+    }
+    n
+}
+
+priv fn on_outline(q: raster.Path, x: f32, y: f32, near: f32) -> bool {
+    let flat = q.flattened(0.1)
+    let start = base.Point { x: 0.0, y: 0.0 }
+    let a = start
+    let i: u64 = 0
+    for v in flat.verbs {
+        let b = start
+        if !(v is .Close) {
+            if i >= flat.pts.len() { break }
+            b = flat.pts[i]
+            i += 1
+        }
+        if v is .Move { start = b; a = b; continue }
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len = dx * dx + dy * dy
+        let t = if len > 0.0 { std.f32.max(0.0, std.f32.min(1.0, ((x - a.x) * dx + (y - a.y) * dy) / len)) } else { 0.0 }
+        let ex = a.x + dx * t - x
+        let ey = a.y + dy * t - y
+        if ex * ex + ey * ey <= near * near { return true }
+        a = b
+    }
+    false
+}
+
+/// Whether a node shows anything, itself or by what is in it.
+pub fn shows(mut h: Host, n: base.NodeId) -> bool {
+    if fresh_box(mut h, n) != layout.NONE || inside_rect(mut h, n).is_some() { return true }
+    let id = style_of(h, n)
+    if id == css.NO_STYLE || !(h.view.styles.pool[id].display is .Contents) { return false }
+    let c = h.doc.at(n).first
+    while c.is_some() {
+        if fresh_box(mut h, c) != layout.NONE { return true }
+        c = h.doc.next_in(c, n)
+    }
+    false
+}
+
+// -- Through transforms and frames ------------------------------------------------------------------
+
+priv fn turned_back(m: base.Affine) -> Option<base.Affine> {
+    let det = m.a * m.d - m.b * m.c
+    if !(det.abs() > 1.0e-12) { return .None }
+    let k = 1.0 / det
+    .Some(base.Affine { a: m.d * k, b: -m.b * k, c: -m.c * k, d: m.a * k, e: (m.c * m.f - m.d * m.e) * k, f: (m.b * m.e - m.a * m.f) * k })
+}
+
+/// The corners of what a node shows, in the document's viewport: one shape for a block, one a line for
+/// an inline. Transforms turn them.
+pub fn node_quads(mut h: Host, n: base.NodeId) -> Vec<[base.Point; 4]> {
+    let out: Vec<[base.Point; 4]> = []
+    let b = fresh_box(mut h, n)
+    if b == layout.NONE {
+        if inside_rect(mut h, n) is .Some(r) { out.push(corners(base.IDENTITY, r)); return out }
+        // `display: contents`: what is in it.
+        if n.ix < h.doc.nodes.len() && shows(mut h, n) {
+            let c = h.doc.at(n).first
+            while c.is_some() { out.append_move(node_quads(mut h, c)); c = h.doc.at(c).next }
+        }
+        return out
+    }
+    if h.view.tree.boxes[b].kind is .Inline | .Text | .Break {
+        let owner = line_owner(h, b)
+        if owner == layout.NONE { return out }
+        let m = box_matrix(h, owner, layout.NONE)
+        for r in frag_rects(h, b, owner) { out.push(corners(m, r)) }
+        return out
+    }
+    out.push(corners(box_matrix(h, b, layout.NONE), base.Rect { x: 0.0, y: 0.0, w: h.view.tree.boxes[b].w, h: h.view.tree.boxes[b].h }))
+    out
+}
+
+priv fn corners(m: base.Affine, r: base.Rect) -> [base.Point; 4] {
+    [m.apply(r.x, r.y), m.apply(r.right(), r.y), m.apply(r.right(), r.bottom()), m.apply(r.x, r.bottom())]
+}
+
+/// From the viewport of the document in frame element `n` to that of the document it's in.
+pub fn frame_matrix(mut h: Host, n: base.NodeId) -> Option<base.Affine> {
+    let b = fresh_box(mut h, n)
+    if b == layout.NONE { return .None }
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    .Some(box_matrix(h, b, layout.NONE).mul(moved(x.border.l + x.padding.l, x.border.t + x.padding.t)))
+}
+
+/// A point of this document's viewport, in that of the document in frame element `n`. Nothing when it's
+/// outside of it.
+pub fn into_frame(mut h: Host, n: base.NodeId, p: base.Point) -> Option<base.Point> {
+    let m = frame_matrix(mut h, n)?
+    let back = turned_back(m)?
+    let q = back.apply(p.x, p.y)
+    let b = fresh_box(mut h, n)
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    let w = x.w - x.border.l - x.border.r - x.padding.l - x.padding.r
+    let t = x.h - x.border.t - x.border.b - x.padding.t - x.padding.b
+    if q.x < 0.0 || q.y < 0.0 || q.x >= w || q.y >= t { .None } else { .Some(q) }
+}

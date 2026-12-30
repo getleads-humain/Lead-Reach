@@ -1,0 +1,193 @@
+/// The outline that lines wrap to beside a float with a `shape-outside` (css-shapes 1).
+namespace layout
+
+pub enum Outline {
+    /// A box with elliptic corners from the top left on, clockwise. Circles and ellipses are all corner.
+    Round(base.Rect, [f32; 4], [f32; 4])
+    /// Corners of a polygon, and how far around it to stay away.
+    Edges(Vec<base.Point>, f32)
+}
+
+/// Left and right end of what the outline covers between two heights.
+priv fn outline_extent(o: Outline, y0: f32, y1: f32) -> Option<(f32, f32)> {
+    match o {
+        .Round(r, rx, ry) => {
+            let top = r.y
+            let bottom = r.y + r.h
+            if r.w <= 0.0 || r.h <= 0.0 || y1 < top || y0 >= bottom || y1 == top && y1 > y0 { return .None }
+            let a = fmax(y0, top)
+            let b = fmin(y1, bottom)
+            .Some((r.x + bend(a, b, top, bottom, rx[0], ry[0], rx[3], ry[3]), r.x + r.w - bend(a, b, top, bottom, rx[1], ry[1], rx[2], ry[2])))
+        }
+        .Edges(p, margin) => edges_extent(p, margin, y0, y1)
+    }
+}
+
+/// How far the corners of one side leave it at its best place between `a` and `b`.
+priv fn bend(a: f32, b: f32, top: f32, bottom: f32, tx: f32, ty: f32, bx: f32, by: f32) -> f32 {
+    if b < top + ty { return tx - tx * corner_at((top + ty - b) / ty) }
+    if a > bottom - by { return bx - bx * corner_at((a - bottom + by) / by) }
+    0.0
+}
+priv fn corner_at(d: f32) -> f32 { std.f32.sqrt(fmax(0.0, 1.0 - d * d)) }
+
+priv fn edges_extent(p: Vec<base.Point>, margin: f32, y0: f32, y1: f32) -> Option<(f32, f32)> {
+    let l = std.f32.INFINITY
+    let r = -std.f32.INFINITY
+    for i in 0..p.len() {
+        let a = p[i]
+        let b = p[(i + 1) % p.len()]
+        // A circle around the corner, and the edge moved out to both sides.
+        let away = if a.y < y0 { y0 - a.y } else if a.y > y1 { a.y - y1 } else { 0.0 }
+        if away <= margin && (margin > 0.0 || away == 0.0) {
+            let half = std.f32.sqrt(margin * margin - away * away)
+            l = fmin(l, a.x - half)
+            r = fmax(r, a.x + half)
+        }
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let long = std.f32.sqrt(dx * dx + dy * dy)
+        if long == 0.0 { continue }
+        for side in [margin, 0.0 - margin] {
+            let nx = dy / long * side
+            let ny = 0.0 - dx / long * side
+            let from = base.Point { x: a.x + nx, y: a.y + ny }
+            let t0:f32 = 0.0
+            let t1:f32 = 1.0
+            if dy == 0.0 { if from.y < y0 || from.y > y1 { continue } }
+            else {
+                let u = (y0 - from.y) / dy
+                let v = (y1 - from.y) / dy
+                t0 = fmax(0.0, fmin(u, v))
+                t1 = fmin(1.0, fmax(u, v))
+                if t0 > t1 { continue }
+            }
+            for t in [t0, t1] {
+                l = fmin(l, from.x + dx * t)
+                r = fmax(r, from.x + dx * t)
+            }
+            if margin == 0.0 { break }
+        }
+    }
+    if l > r { .None } else { .Some((l, r)) }
+}
+
+/// The outline of the float `b`, whose margin box starts at `x` and `y`, in the context's coordinates.
+priv fn float_outline(c: Ctx, b: u32, x: f32, y: f32, avail: f32) -> Outline {
+    let box = c.t.boxes[b]
+    let m = box.margin
+    // The border box, and how far the reference box is outside it.
+    let e = base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 }
+    let .Some(s) = c.exprs.shapes.get_view(box.style) else { return .Edges([], 0.0) }
+    match s.area {
+        .Margin => { e = m }
+        .Border => {}
+        .HalfBorder => { e = base.Edges { t: box.border.t / -2.0, r: box.border.r / -2.0, b: box.border.b / -2.0, l: box.border.l / -2.0 } }
+        .Padding => { e = base.Edges { t: 0.0 - box.border.t, r: 0.0 - box.border.r, b: 0.0 - box.border.b, l: 0.0 - box.border.l } }
+        .Content => {
+            e = base.Edges { t: 0.0 - box.border.t - box.padding.t, r: 0.0 - box.border.r - box.padding.r
+                b: 0.0 - box.border.b - box.padding.b, l: 0.0 - box.border.l - box.padding.l }
+        }
+    }
+    let r = base.Rect { x: x + m.l - e.l, y: y + m.t - e.t, w: fmax(0.0, box.w + e.l + e.r), h: fmax(0.0, box.h + e.t + e.b) }
+    let gap = fmax(0.0, sane(c.len(s.margin, avail)))
+    let zero: [f32; 4] = [0.0; 4]
+    match s.kind {
+        .Whole => {
+            let corners = s.radius
+            let rx = zero
+            let ry = zero
+            for i in 0u64..4 { rx[i] = sane(c.len(corners[i].x, box.w)); ry[i] = sane(c.len(corners[i].y, box.h)) }
+            let k = shrink_corners(box.w, box.h, rx, ry)
+            let around = base.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
+            let sides: [f32; 4] = [e.t, e.r, e.b, e.l]
+            for i in 0u64..4 {
+                let across = if i == 0 || i == 3 { sides[3] } else { sides[1] }
+                let down = if i < 2 { sides[0] } else { sides[2] }
+                rx[i] = moved_corner(rx[i] * k, across)
+                ry[i] = moved_corner(ry[i] * k, down)
+                if rx[i] == 0.0 || ry[i] == 0.0 { rx[i] = 0.0; ry[i] = 0.0 }
+            }
+            swollen(around, rx, ry, gap)
+        }
+        .Circle(reach, spot) => {
+            let cx = sane(c.len(spot.x, r.w))
+            let cy = sane(c.len(spot.y, r.h))
+            let near = fmin(fmin(cx.abs(), (r.w - cx).abs()), fmin(cy.abs(), (r.h - cy).abs()))
+            let far = fmax(fmax(cx.abs(), (r.w - cx).abs()), fmax(cy.abs(), (r.h - cy).abs()))
+            let size = match reach { .Closest => near, .Farthest => far, .Size(l) => sane(c.len(l, std.f32.sqrt((r.w * r.w + r.h * r.h) * 0.5))) }
+            ellipse(r.x + cx, r.y + cy, fmax(0.0, size), fmax(0.0, size), gap)
+        }
+        .Ellipse(across, down, spot) => {
+            let cx = sane(c.len(spot.x, r.w))
+            let cy = sane(c.len(spot.y, r.h))
+            let rx = match across { .Closest => fmin(cx.abs(), (r.w - cx).abs()), .Farthest => fmax(cx.abs(), (r.w - cx).abs()), .Size(l) => sane(c.len(l, r.w)) }
+            let ry = match down { .Closest => fmin(cy.abs(), (r.h - cy).abs()), .Farthest => fmax(cy.abs(), (r.h - cy).abs()), .Size(l) => sane(c.len(l, r.h)) }
+            ellipse(r.x + cx, r.y + cy, fmax(0.0, rx), fmax(0.0, ry), gap)
+        }
+        .Inset(v, a, d) => {
+            let t = sane(c.len(v[0], r.h))
+            let right = sane(c.len(v[1], r.w))
+            let l = sane(c.len(v[3], r.w))
+            rounded_shape(c, base.Rect { x: r.x + l, y: r.y + t, w: r.w - l - right, h: r.h - t - sane(c.len(v[2], r.h)) }, r, a, d, gap)
+        }
+        .Rect(v, a, d) => {
+            let t = if v[0] is .Len(l) { sane(c.len(l, r.h)) } else { 0.0 }
+            let right = if v[1] is .Len(l) { sane(c.len(l, r.w)) } else { r.w }
+            let low = if v[2] is .Len(l) { sane(c.len(l, r.h)) } else { r.h }
+            let left = if v[3] is .Len(l) { sane(c.len(l, r.w)) } else { 0.0 }
+            rounded_shape(c, base.Rect { x: r.x + left, y: r.y + t, w: right - left, h: low - t }, r, a, d, gap)
+        }
+        .Xywh(v, a, d) => rounded_shape(c, base.Rect { x: r.x + sane(c.len(v[0], r.w)), y: r.y + sane(c.len(v[1], r.h)), w: sane(c.len(v[2], r.w)), h: sane(c.len(v[3], r.h)) }, r, a, d, gap)
+        .Polygon(points) => {
+            let out: Vec<base.Point> = []
+            for p in points { out.push(base.Point { x: r.x + sane(c.len(p.x, r.w)), y: r.y + sane(c.len(p.y, r.h)) }) }
+            .Edges(out, gap)
+        }
+    }
+}
+
+priv fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32, gap: f32) -> Outline {
+    if rx == 0.0 && ry == 0.0 && gap == 0.0 { return .Edges([], 0.0) }
+    let a = rx + gap
+    let b = ry + gap
+    .Round(base.Rect { x: cx - a, y: cy - b, w: 2.0 * a, h: 2.0 * b }, [a, a, a, a], [b, b, b, b])
+}
+
+priv fn rounded_shape(c: Ctx, r: base.Rect, of: base.Rect, a: [css.Len; 4], d: [css.Len; 4], gap: f32) -> Outline {
+    let r = r
+    // Insets that meet leave a line, at a place in proportion to them.
+    if r.w < 0.0 { r.x += r.w / 2.0; r.w = 0.0 }
+    if r.h < 0.0 { r.y += r.h / 2.0; r.h = 0.0 }
+    let rx: [f32; 4] = [0.0; 4]
+    let ry: [f32; 4] = [0.0; 4]
+    for i in 0u64..4 { rx[i] = fmax(0.0, sane(c.len(a[i], of.w))); ry[i] = fmax(0.0, sane(c.len(d[i], of.h))) }
+    let k = shrink_corners(r.w, r.h, rx, ry)
+    for i in 0u64..4 { rx[i] *= k; ry[i] *= k }
+    swollen(r, rx, ry, gap)
+}
+
+/// The factor by which corners shrink so that no two on a side overlap.
+priv fn shrink_corners(w: f32, h: f32, rx: [f32; 4], ry: [f32; 4]) -> f32 {
+    let k:f32 = 1.0
+    let sums: [(f32, f32); 4] = [(rx[0] + rx[1], w), (rx[3] + rx[2], w), (ry[0] + ry[3], h), (ry[1] + ry[2], h)]
+    for s in sums { if s.0 > s.1 && s.0 > 0.0 { k = fmin(k, s.1 / s.0) } }
+    k
+}
+
+/// A corner of a box `by` further out: small ones grow less, so that a sharp corner stays sharp.
+priv fn moved_corner(r: f32, by: f32) -> f32 {
+    if r <= 0.0 { return 0.0 }
+    if by <= 0.0 { return fmax(0.0, r + by) }
+    if r >= by { return r + by }
+    let q = r / by - 1.0
+    r + by * (1.0 + q * q * q)
+}
+
+priv fn swollen(r: base.Rect, rx: [f32; 4], ry: [f32; 4], gap: f32) -> Outline {
+    if gap == 0.0 { return .Round(r, rx, ry) }
+    let rx = rx
+    let ry = ry
+    for i in 0u64..4 { rx[i] = moved_corner(rx[i], gap); ry[i] = moved_corner(ry[i], gap) }
+    .Round(base.Rect { x: r.x - gap, y: r.y - gap, w: r.w + 2.0 * gap, h: r.h + 2.0 * gap }, rx, ry)
+}

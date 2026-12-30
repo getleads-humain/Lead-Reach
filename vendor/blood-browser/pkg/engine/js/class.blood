@@ -1,0 +1,254 @@
+namespace js
+
+/// Constructors keep two internal lists of (key, initializer, kind) triples. The static list
+/// runs once after all methods are installed. The instance list runs on each new this.
+priv fn make_class(mut rt: Runtime, unit: u32, id: u32, parent: Value, env: Value) -> Value fails { Throw } {
+    let c = rt.units[unit].tree.classes[id]
+    let name = if c.name == NIL { EMPTY_STRING } else { rt.unit_name(unit, c.name) }
+    let base = rt.proto(P_FUNCTION)
+    let proto = rt.proto(P_OBJECT)
+    if c.heritage != NIL {
+        if parent.is_null() { proto = NULL }
+        else {
+            if !rt.is_constructor(parent) { fail rt.type_error("Invalid class heritage") }
+            proto = rt.get(parent, js.sym.PROTOTYPE)?
+            if !proto.is_null() && !proto.is_object() { fail rt.type_error("Invalid superclass prototype") }
+            base = parent
+        }
+    }
+    let fields = rt.new_array([])
+    let statics = rt.new_array([])
+    let ctor = UNDEFINED
+    if c.constructor == NIL {
+        ctor = native_cell(mut rt, rt.class_mod, 0, 0, NATIVE_CTOR, name, [parent, fields, statics, Value.raw(unit.to_u64()), Value.raw(id.to_u64())])
+        rt.unlazy(ctor.ix())
+    } else {
+        let number = rt.units[unit].first + c.constructor
+        ctor = closure(mut rt, number, env)
+        rt.set_hidden(ctor, 3, fields)
+        rt.set_hidden(ctor, 4, name)
+        rt.set_hidden(ctor, 5, statics)
+        rt.unlazy(ctor.ix())
+    }
+    rt.change_proto(ctor.ix(), base.ix())
+    let p = rt.new_object_with(proto, CLASS_OBJECT, 0)
+    rt.define_flags(p, js.sym.CONSTRUCTOR, ctor, HIDDEN)
+    rt.define_flags(ctor, js.sym.PROTOTYPE, p, 0)
+    if c.constructor != NIL { rt.set_hidden(ctor, 2, p) }
+    ctor
+}
+
+/// Unit and number of the class whose constructor `f` is, when the class didn't write one itself.
+priv fn default_class(rt: Runtime, f: Value) -> Option<(u32, u32)> {
+    if rt.class_of(f) != CLASS_NATIVE { return .None }
+    let raw = rt.hidden(f, 0).bits
+    // Nothing else of this module is a constructor.
+    if (raw & 0xFFF).to_u32() != rt.class_mod || ((raw >> 36) & 15).to_u32() != NATIVE_CTOR { return .None }
+    .Some((rt.hidden(f, 5).bits.to_u32(), rt.hidden(f, 6).bits.to_u32()))
+}
+
+priv fn static_list(rt: Runtime, ctor: Value) -> Value {
+    rt.hidden(ctor, if rt.class_of(ctor) == CLASS_NATIVE { 4 } else { 5 })
+}
+
+priv fn set_home(mut rt: Runtime, f: Value, home: Value, key: Key) {
+    if rt.class_of(f) != CLASS_FUNCTION { return }
+    rt.set_hidden(f, 2, home)
+    let info = rt.funcs[rt.hidden(f, 0).ix()]
+    let kind = rt.units[info.unit].tree.funcs[info.index].kind
+    let name = property_name(mut rt, key)
+    if kind is .Getter | .Setter {
+        let t = rt.to_utf8(name)
+        name = rt.str(if kind is .Getter { "get $t" } else { "set $t" })
+    }
+    rt.set_hidden(f, 4, name)
+}
+
+priv fn add_member(mut rt: Runtime, unit: u32, id: u32, ctor: Value, name: Value, env: Value) fails { Throw } {
+    let member = rt.units[unit].tree.members[id]
+    let proto = rt.get(ctor, js.sym.PROTOTYPE)?
+    let obj = if member.is_static { ctor } else { proto }
+    let key = rt.to_key(name)?
+    if member.is_static && key == js.sym.PROTOTYPE { fail rt.type_error("Invalid static member") }
+    let f = UNDEFINED
+    if member.func != NIL {
+        let number = rt.units[unit].first + member.func
+        f = closure(mut rt, number, env)
+        set_home(mut rt, f, obj, key)
+    }
+    if member.private || (member.kind is .Field | .StaticBlock | .Accessor) {
+        let fields = if member.is_static { static_list(rt, ctor) } else { rt.hidden(ctor, 3) }
+        let k = if member.kind is .StaticBlock { UNDEFINED } else { rt.key_value(key) }
+        if member.kind is .Accessor {
+            k = auto_accessor(mut rt, obj, fields, key, member.private)?
+        }
+        rt.array_push(fields, k)
+        rt.array_push(fields, f)
+        let kind: u64 = match member.kind {
+            .Method => 1
+            .Getter => 2
+            .Setter => 3
+            .Accessor => AUTO_SLOT.to_u64()
+            _ => 0
+        }
+        rt.array_push(fields, Value.raw(kind))
+    } else if member.kind is .Method {
+        rt.define_flags(obj, key, f, HIDDEN)
+    } else {
+        let getter = member.kind is .Getter
+        let d = Desc {
+            get: if getter { f } else { UNDEFINED }, set: if getter { UNDEFINED } else { f }
+            value: UNDEFINED, flags: HAS_CONFIGURABLE | CONFIGURABLE | HAS_ENUMERABLE | (if getter { HAS_GET } else { HAS_SET })
+        }
+        let _ = rt.define_own(obj.ix(), key, d)?
+    }
+}
+
+// Low bits: field, method, getter, setter. Mark all three internal
+// entries of a private auto-accessor, including its pass-zero brand.
+priv const AUTO_SLOT: u32 = 4
+
+/// Accessors share a fresh private backing name per declaration, never
+/// the public or private element key itself. The caller queues the backing
+/// field in declaration order; private methods are installed in pass zero.
+priv fn auto_accessor(mut rt: Runtime, obj: Value, fields: Value, key: Key, private: bool) -> Value fails { Throw } {
+    let name = property_name(mut rt, key)
+    let storage = Value { bits: rt.new_private_name(name).bits }
+    let text = rt.to_utf8(name)
+    let getter = rt.new_native_with(rt.class_mod, 1, "get $text", 0, [storage])
+    let setter = rt.new_native_with(rt.class_mod, 2, "set $text", 1, [storage])
+    if private {
+        let member = rt.key_value(key)
+        rt.array_push(fields, member)
+        rt.array_push(fields, getter)
+        rt.array_push(fields, Value.raw(AUTO_SLOT.to_u64() | 2))
+        rt.array_push(fields, member)
+        rt.array_push(fields, setter)
+        rt.array_push(fields, Value.raw(AUTO_SLOT.to_u64() | 3))
+    } else {
+        let _ = rt.define_own(obj.ix(), key, Desc.accessor(getter, setter, CONFIGURABLE))?
+    }
+    storage
+}
+
+priv fn init_fields(mut rt: Runtime, obj: Value, fields: Value) fails { Throw } {
+    if !fields.is_object() { return }
+    let list = rt.elems(fields.ix())
+    let n = rt.array_len(fields.ix()) / 3
+    // Methods and accessors are installed before any field initializer runs.
+    for pass in 0u32..2 {
+        for i in 0u32..n {
+            let tag = rt.list_get(list, i * 3 + 2).ix()
+            let kind = tag & ~AUTO_SLOT
+            if (kind == 0) != (pass == 1) { continue }
+            let key = rt.list_get(list, i * 3)
+            let init = rt.list_get(list, i * 3 + 1)
+            let value = if kind == 0 && !init.is_undefined() { rt.call(init, obj, [])? } else { init }
+            if key.is_undefined() { continue }
+            let k = rt.to_key(key)?
+            if kind == 0 && rt.class_of(init) == CLASS_FUNCTION {
+                let info = rt.funcs[rt.hidden(init, 0).ix()]
+                if info.names_value { name_value(mut rt, value, k) }
+            }
+            if is_private(rt, k) { install_private(mut rt, obj, k, kind, value, tag & AUTO_SLOT != 0)? }
+            else { rt.create(obj, k, value)? }
+        }
+    }
+}
+
+priv fn is_private(rt: Runtime, k: Key) -> bool {
+    k.is_symbol() && rt.heap[k.ix()] & HF_PRIVATE != 0
+}
+
+priv fn install_private(mut rt: Runtime, obj: Value, k: Key, kind: u32, v: Value, internal: bool) fails { Throw } {
+    // Neither the auto-accessor brand nor its backing slot creates
+    // an ordinary property. Leave explicit private member policy intact.
+    if !internal && rt.heap[obj.ix()] & HF_NO_EXTEND != 0 { fail rt.type_error("Cannot add private member") }
+    let record = rt.private_slots.lookup(obj.ix()) ?? UNDEFINED
+    if record.is_undefined() {
+        record = rt.new_object_with(NULL, CLASS_OBJECT, 0)
+        rt.private_slots.insert(obj.ix(), record)
+    }
+    if ordinary_get_own(mut rt, record.ix(), k) is .Some(d) {
+        if kind < 2 || !d.is_accessor() || !(if kind == 2 { d.get } else { d.set }).is_undefined() {
+            fail rt.type_error("Duplicate private member")
+        }
+    }
+    if kind < 2 { rt.define_flags(record, k, v, if kind == 0 { WRITABLE } else { 0 }) }
+    else {
+        let d = Desc {
+            get: if kind == 2 { v } else { UNDEFINED }, set: if kind == 3 { v } else { UNDEFINED }
+            value: UNDEFINED, flags: HAS_CONFIGURABLE | CONFIGURABLE | (if kind == 2 { HAS_GET } else { HAS_SET })
+        }
+        let _ = rt.ordinary_define(record.ix(), k, d)
+    }
+}
+
+priv fn private_access(mut rt: Runtime, obj: Value, k: Key, write: bool, value: Value) -> Value fails { Throw } {
+    if !obj.is_object() { fail rt.type_error("Invalid private field receiver") }
+    let .Some(record) = rt.private_slots.lookup(obj.ix()) else { fail rt.type_error("Private member not present") }
+    let .Some(d) = ordinary_get_own(mut rt, record.ix(), k) else { fail rt.type_error("Private member not present") }
+    if d.is_accessor() {
+        let f = if write { d.set } else { d.get }
+        if f.is_undefined() { fail rt.type_error("Missing private accessor") }
+        if write { return rt.call(f, obj, [value])? }
+        return rt.call(f, obj, [])?
+    }
+    if !write { return d.value }
+    if d.flags & WRITABLE == 0 { fail rt.type_error("Cannot overwrite private method") }
+    rt.set(record, k, value)?
+    value
+}
+
+priv fn default_ctor(mut rt: Runtime, a: Args) -> Value fails { Throw } {
+    let f = rt.callee(a)
+    let target = rt.new_target
+    if target.is_undefined() { fail rt.type_error("Class constructor requires new") }
+    let parent = rt.hidden(f, 2)
+    let obj = if parent.is_undefined() {
+        let p = rt.proto_from_new_target(P_OBJECT)?
+        new_instance(mut rt, p, f, 0, target)
+    } else {
+        if !rt.is_constructor(parent) { fail rt.type_error("Invalid superclass") }
+        let args = rt.stack.slice(a.base.to_u64(), (a.base + a.argc).to_u64())
+        apply(mut rt, parent, UNDEFINED, args, target)?
+    }
+    let fields = rt.hidden(f, 3)
+    init_fields(mut rt, obj, fields)?
+    obj
+}
+
+priv fn class_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    let result = try {
+        if id == 0 { default_ctor(mut rt, a)? }
+        else {
+            let key = Key { bits: rt.hidden(rt.callee(a), 2).bits }
+            private_access(mut rt, rt.this(a), key, id == 2, rt.arg(a, 0))?
+        }
+    } catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = if id == 2 { UNDEFINED } else { result }
+    true
+}
+
+priv fn property_name(mut rt: Runtime, key: Key) -> Value {
+    if !key.is_symbol() { return rt.key_value(key) }
+    let description = rt.val(key.ix() + 1)
+    if !description.is_string() { return EMPTY_STRING }
+    if rt.heap[key.ix()] & HF_PRIVATE != 0 { return description }
+    let s = rt.to_utf8(description)
+    rt.str("[$s]")
+}
+
+/// NamedEvaluation of an anonymous function or class. A static class member called
+/// name overrides the inferred name and must not be read (it can be a getter).
+priv fn name_value(mut rt: Runtime, value: Value, key: Key) {
+    let name = property_name(mut rt, key)
+    if rt.class_of(value) == CLASS_FUNCTION && rt.heap[value.ix()] & HF_LAZY != 0 {
+        rt.set_hidden(value, 4, name)
+    } else if rt.is_callable(value) {
+        if ordinary_get_own(mut rt, value.ix(), js.sym.NAME) is .Some(d) && d.value == EMPTY_STRING && d.flags & 7 == CONFIGURABLE {
+            rt.define_flags(value, js.sym.NAME, name, CONFIGURABLE)
+        }
+    }
+}

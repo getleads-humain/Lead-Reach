@@ -1,0 +1,214 @@
+// Device and permission interfaces that hang off `navigator`, from the standards of the same names. A headless
+// browser has none of the devices, and says so the way Chrome does without them.
+// Left out on purpose, because scripts test for them and then need them to work: WebAuthn's PublicKeyCredential,
+// FedCM's IdentityCredential, WebGPU, WebUSB, WebHID, Web Serial, WebXR, MIDI, storage buckets.
+
+// ---- web-locks ----
+interface mixin NavigatorLocks {
+  [SecureContext, SameObject] readonly attribute LockManager locks;
+};
+Navigator includes NavigatorLocks;
+WorkerNavigator includes NavigatorLocks;
+
+[SecureContext, Exposed=(Window,Worker)]
+interface LockManager {
+  Promise<any> request(DOMString name, LockGrantedCallback callback);
+  Promise<any> request(DOMString name, LockOptions options, LockGrantedCallback callback);
+  Promise<object> query();
+};
+callback LockGrantedCallback = Promise<any> (Lock? lock);
+enum LockMode { "shared", "exclusive" };
+dictionary LockOptions {
+  LockMode mode = "exclusive";
+  boolean ifAvailable = false;
+  boolean steal = false;
+  AbortSignal signal;
+};
+[SecureContext, Exposed=(Window,Worker)]
+interface Lock {
+  readonly attribute DOMString name;
+  readonly attribute LockMode mode;
+};
+
+// ---- mediacapture-main, screen-capture ----
+partial interface Navigator {
+  [SecureContext, SameObject] readonly attribute MediaDevices mediaDevices;
+  [SecureContext] undefined getUserMedia(object constraints, Function successCallback, Function errorCallback);
+  undefined webkitGetUserMedia(object constraints, Function successCallback, Function errorCallback);
+};
+[SecureContext, Exposed=Window]
+interface MediaDevices : EventTarget {
+  attribute EventHandler ondevicechange;
+  Promise<sequence<object>> enumerateDevices();
+  object getSupportedConstraints();
+  Promise<object> getUserMedia(optional MediaStreamConstraints constraints = {});
+  Promise<object> getDisplayMedia(optional DisplayMediaStreamOptions options = {});
+};
+dictionary MediaStreamConstraints {
+  any video = false;
+  any audio = false;
+};
+dictionary DisplayMediaStreamOptions {
+  any video = true;
+  any audio = false;
+};
+
+// ---- credential-management ----
+partial interface Navigator {
+  [SecureContext, SameObject] readonly attribute CredentialsContainer credentials;
+};
+[SecureContext, Exposed=Window]
+interface CredentialsContainer {
+  Promise<any> get(optional object options);
+  Promise<any> store(any credential);
+  Promise<any> create(optional object options);
+  Promise<undefined> preventSilentAccess();
+};
+
+// ---- screen-wake-lock ----
+partial interface Navigator {
+  [SecureContext, SameObject] readonly attribute WakeLock wakeLock;
+};
+[SecureContext, Exposed=Window]
+interface WakeLock {
+  Promise<WakeLockSentinel> request(optional WakeLockType type = "screen");
+};
+enum WakeLockType { "screen" };
+[SecureContext, Exposed=Window]
+interface WakeLockSentinel : EventTarget {
+  readonly attribute boolean released;
+  readonly attribute WakeLockType type;
+  Promise<undefined> release();
+  attribute EventHandler onrelease;
+};
+
+// ---- mediasession ----
+partial interface Navigator {
+  [SameObject] readonly attribute MediaSession mediaSession;
+};
+enum MediaSessionPlaybackState { "none", "paused", "playing" };
+enum MediaSessionAction { "play", "pause", "previoustrack", "nexttrack", "seekbackward", "seekforward", "skipad", "stop", "seekto", "togglemicrophone", "togglecamera", "hangup", "previousslide", "nextslide", "enterpictureinpicture" };
+[Exposed=Window]
+interface MediaSession {
+  attribute MediaMetadata? metadata;
+  attribute MediaSessionPlaybackState playbackState;
+  undefined setActionHandler(MediaSessionAction action, Function? handler);
+  undefined setPositionState(optional MediaPositionState state = {});
+  Promise<undefined> setMicrophoneActive(boolean active);
+  Promise<undefined> setCameraActive(boolean active);
+};
+[Exposed=Window]
+interface MediaMetadata {
+  constructor(optional MediaMetadataInit init = {});
+  attribute DOMString title;
+  attribute DOMString artist;
+  attribute DOMString album;
+  attribute FrozenArray<MediaImage> artwork;
+};
+dictionary MediaMetadataInit {
+  DOMString title = "";
+  DOMString artist = "";
+  DOMString album = "";
+  sequence<MediaImage> artwork = [];
+};
+dictionary MediaImage {
+  required USVString src;
+  DOMString sizes = "";
+  DOMString type = "";
+};
+dictionary MediaPositionState {
+  unrestricted double duration;
+  double playbackRate = 1.0;
+  double position = 0.0;
+};
+
+// ---- web-share, vibration, badging, get-installed-related-apps ----
+partial interface Navigator {
+  boolean vibrate(VibratePattern pattern);
+  [SecureContext] Promise<undefined> setAppBadge(optional [EnforceRange] unsigned long long contents);
+  [SecureContext] Promise<undefined> clearAppBadge();
+  [SecureContext] Promise<sequence<object>> getInstalledRelatedApps();
+};
+typedef (unsigned long or sequence<unsigned long>) VibratePattern;
+
+// ---- battery-status, gamepad ----
+partial interface Navigator {
+  [SecureContext] Promise<BatteryManager> getBattery();
+  [SecureContext] sequence<any> getGamepads();
+};
+[SecureContext, Exposed=Window]
+interface BatteryManager : EventTarget {
+  readonly attribute boolean charging;
+  readonly attribute unrestricted double chargingTime;
+  readonly attribute unrestricted double dischargingTime;
+  readonly attribute double level;
+  attribute EventHandler onchargingchange;
+  attribute EventHandler onchargingtimechange;
+  attribute EventHandler ondischargingtimechange;
+  attribute EventHandler onlevelchange;
+};
+
+// ---- tracking-dnt, device-memory, is-input-pending ----
+partial interface Navigator {
+  readonly attribute DOMString? doNotTrack;
+  [SecureContext] readonly attribute double deviceMemory;
+  [SameObject] readonly attribute Scheduling scheduling;
+};
+partial interface WorkerNavigator {
+  [SecureContext] readonly attribute double deviceMemory;
+};
+[Exposed=Window]
+interface Scheduling {
+  boolean isInputPending(optional IsInputPendingOptions options = {});
+};
+dictionary IsInputPendingOptions {
+  boolean includeContinuous = false;
+};
+
+// ---- media-capabilities, encrypted-media ----
+interface mixin NavigatorMediaCapabilities {
+  [SameObject] readonly attribute MediaCapabilities mediaCapabilities;
+};
+Navigator includes NavigatorMediaCapabilities;
+WorkerNavigator includes NavigatorMediaCapabilities;
+[Exposed=(Window,Worker)]
+interface MediaCapabilities {
+  Promise<object> decodingInfo(MediaDecodingConfiguration configuration);
+  Promise<object> encodingInfo(MediaEncodingConfiguration configuration);
+};
+enum MediaDecodingType { "file", "media-source", "webrtc" };
+enum MediaEncodingType { "webrtc" };
+dictionary MediaDecodingConfiguration {
+  required MediaDecodingType type;
+  MediaVideoConfiguration video;
+  MediaAudioConfiguration audio;
+};
+dictionary MediaEncodingConfiguration {
+  required MediaEncodingType type;
+  MediaVideoConfiguration video;
+  MediaAudioConfiguration audio;
+};
+dictionary MediaVideoConfiguration {
+  required DOMString contentType;
+  required unsigned long width;
+  required unsigned long height;
+  required unsigned long long bitrate;
+  required double framerate;
+};
+dictionary MediaAudioConfiguration {
+  required DOMString contentType;
+};
+partial interface Navigator {
+  [SecureContext] Promise<object> requestMediaKeySystemAccess(DOMString keySystem, sequence<object> supportedConfigurations);
+};
+
+// ---- netinfo (the rest is in window.idl), quota API that shipped with a prefix ----
+partial interface Navigator {
+  readonly attribute DeprecatedStorageQuota webkitTemporaryStorage;
+  readonly attribute DeprecatedStorageQuota webkitPersistentStorage;
+};
+[Exposed=Window, LegacyNoInterfaceObject]
+interface DeprecatedStorageQuota {
+  undefined queryUsageAndQuota(Function successCallback, optional Function errorCallback);
+  undefined requestQuota(unsigned long long newQuotaInBytes, optional Function successCallback, optional Function errorCallback);
+};

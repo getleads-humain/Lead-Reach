@@ -1,0 +1,362 @@
+/// `innerText` and `outerText`: the text as it would be if it were copied from the screen.
+namespace web
+
+priv struct TextOut {
+    out: std.bytes.Bytes
+    /// Line breaks owed to blocks before the next text, and whether a collapsed space is.
+    breaks: u32 = 0
+    space: bool = false
+    /// Nothing on this line yet, so spaces go.
+    fresh: bool = true
+}
+
+priv fn TextOut.owe(mut t: TextOut, n: u32) {
+    if n > t.breaks { t.breaks = n }
+    t.fresh = true
+    t.space = false
+}
+
+/// Whether the next letter goes on with a word already begun.
+priv fn TextOut.in_word(t: TextOut) -> bool {
+    if t.space || t.fresh || t.breaks > 0 { return false }
+    let b: [u8] = t.out.view_of()
+    let from = if b.len() > 24 { b.len() - 24 } else { 0 }
+    while from < b.len() && b[from] & 0xC0 == 0x80 { from += 1 }
+    layout.inside_word(std.text.from_utf8_lossy(b[from..]))
+}
+
+/// Pay the owed breaks (none before the first text) or the owed space.
+priv fn TextOut.settle(mut t: TextOut) {
+    if t.breaks > 0 {
+        if t.out.len() > 0 { for _i in 0..t.breaks { t.out.push_byte('\n') } }
+        t.breaks = 0
+    }
+    if t.space && !t.fresh { t.out.push_byte(' ') }
+    t.space = false
+}
+
+priv fn TextOut.text(mut t: TextOut, s: str, ws: css.WhiteSpace) {
+    let keep_spaces = ws is .Pre | .PreWrap | .BreakSpaces
+    let keep_lines = keep_spaces || ws is .PreLine
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\n' && keep_lines {
+            if !keep_spaces { t.space = false }
+            t.settle()
+            t.out.push_byte('\n')
+            t.fresh = true
+            i += 1
+        } else if !keep_spaces && (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+            t.space = true
+            i += 1
+        } else {
+            let from = i
+            while i < b.len() && !(b[i] == '\n' && keep_lines) && (keep_spaces || !(b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r')) { i += 1 }
+            t.settle()
+            t.out.push_bytes(b[from..i])
+            t.fresh = false
+        }
+    }
+}
+
+/// Elements that show something of their own, whose children aren't text on the page.
+priv fn is_replaced(name: base.Atom) -> bool {
+    name == base.atom.TEXTAREA || name == base.atom.INPUT || name == base.atom.IMG || name == base.atom.VIDEO || name == base.atom.AUDIO
+        || name == base.atom.CANVAS || name == base.atom.IFRAME || name == base.atom.OBJECT || name == base.atom.METER || name == base.atom.PROGRESS
+}
+
+priv fn style_ix(s: css.Styles, n: base.NodeId) -> u32 { if n.ix < s.of_node.len() { s.of_node[n.ix] } else { css.NO_STYLE } }
+
+/// Whether another cell or row follows `n` in its table part.
+priv fn has_next(h: Host, n: base.NodeId, row: bool) -> bool {
+    let at = h.doc.nodes[n.ix].next
+    while at.is_some() {
+        let k = style_ix(h.view.styles, at)
+        if k != css.NO_STYLE { if (row && h.view.styles.pool[k].display is .TableRow) || (!row && h.view.styles.pool[k].display is .TableCell) { return true } }
+        at = h.doc.nodes[at.ix].next
+    }
+    // Rows go on in the next row group.
+    let p = h.doc.nodes[n.ix].parent
+    if !row || p.is_none() { return false }
+    let g = h.doc.nodes[p.ix].next
+    while g.is_some() {
+        let k = style_ix(h.view.styles, g)
+        if k != css.NO_STYLE { if h.view.styles.pool[k].display is .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow && h.doc.nodes[g.ix].first.is_some() { return true } }
+        g = h.doc.nodes[g.ix].next
+    }
+    false
+}
+
+priv fn starts_block(d: css.Display) -> bool {
+    d is .Block | .FlowRoot | .Flex | .Grid | .ListItem | .Table | .TableCaption
+}
+
+/// What an element adds before its children, or after them.
+priv fn text_edge(h: Host, n: base.NodeId, st: css.ComputedStyle, option: bool, after: bool, mut t: TextOut) {
+    // An atomic inline participates as a single item in the surrounding
+    // line, but its own contents start and end a separate line context.
+    // Preserve spaces outside the box and discard collapsed edge spaces
+    // inside it. Preformatted spaces have already been written as text.
+    if st.display is .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable {
+        if !after && t.space && !t.fresh { t.settle() }
+        t.space = false
+        t.fresh = !after
+        return
+    }
+    let name = h.doc.nodes[n.ix].name
+    let svg_block = h.doc.nodes[n.ix].ns is .Svg && (name == base.atom.TEXT || name == base.atom.FOREIGN_OBJECT)
+    // The parts of a formula are boxes of their own.
+    let part = h.doc.nodes[n.ix].ns is .MathMl && h.doc.atoms.text(name) != "math"
+    if name == base.atom.P && h.doc.nodes[n.ix].ns is .Html { t.owe(2) } else if svg_block || part || option || starts_block(st.display) || st.float is .Left | .Right || st.position is .Absolute | .Fixed { t.owe(1) }
+    if !after { return }
+    // The end of a cell is the end of its last line: a collapsed space there isn't text.
+    if st.display is .TableCell { t.space = false }
+    if st.display is .TableCell && has_next(h, n, false) {
+        t.settle()
+        t.out.push_byte('\t')
+        t.fresh = true
+    }
+    if st.display is .TableRow && has_next(h, n, true) {
+        t.settle()
+        t.out.push_byte('\n')
+        t.fresh = true
+    }
+}
+
+/// Generated content adds no text, but it stands in the line: a space beside it stays.
+priv fn text_generated(h: Host, n: base.NodeId, p: css.Pseudo, mut t: TextOut) {
+    let k = h.view.styles.pseudos.get((n.ix, p)) ?? css.NO_STYLE
+    if k == css.NO_STYLE { return }
+    let st: view css.ComputedStyle = h.view.styles.pool[k]
+    if st.display is .None || st.float is .Left | .Right || st.position is .Absolute | .Fixed { return }
+    if st.content.is_empty() || st.content[0] is .Normal | .None { return }
+    let ends_in_space = false
+    if !(st.display is .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable) {
+        let shows = false
+        for c in st.content {
+            match c {
+                .Alt => break
+                .Str(s) => if !s.is_empty() { shows = true; ends_in_space = s.ends_with(" ") }
+                .NoOpenQuote | .NoCloseQuote => {}
+                _ => { shows = true; ends_in_space = false }
+            }
+        }
+        if !shows { return }
+    }
+    if t.space && !t.fresh { t.settle() }
+    t.space = false
+    t.fresh = ends_in_space || starts_block(st.display)
+}
+
+priv fn collapsed_details(h:Host, n:base.NodeId) -> bool {
+    if !h.doc.is_element(n,base.atom.DETAILS) { return false }
+    let slot = css.style_id(h.view.styles,n,.DetailsContent)
+    if slot < h.view.styles.pool.len() {
+        return h.view.styles.pool[slot].content_visibility_hidden || h.view.styles.pool[slot].display is .None
+    }
+    !h.doc.has_attr(n,base.atom.OPEN)
+}
+
+/// A closed disclosure renders only its first summary. In particular,
+/// direct text children have no element on which to test computed display.
+priv fn text_first(h:Host, n:base.NodeId) -> base.NodeId {
+    let d:view dom.Document = h.doc
+    let child = d.at(n).first
+    if collapsed_details(h,n) {
+        while child.is_some() && !d.is_element(child,base.atom.SUMMARY) { child = d.at(child).next }
+    }
+    child
+}
+
+/// Text nodes have no computed style of their own. In a disclosure they
+/// can be assigned directly to the skipped content slot, with no child
+/// element on which to observe content-visibility.
+/// A child of a shadow host is only there if a slot shows it: without one, or with a slot in a part of the
+/// shadow tree that isn't displayed, it has a style and no box.
+priv fn unslotted(h: Host, n: base.NodeId) -> bool {
+    let parent = h.doc.at(n).parent
+    if parent.is_none() || h.doc.at(parent).shadow.is_none() { return false }
+    let up = slot_of(h,n)
+    if up.is_none() { return true }
+    while up.is_some() {
+        let id = style_ix(h.view.styles,up)
+        if id != css.NO_STYLE && h.view.styles.pool[id].display is .None { return true }
+        if unslotted(h,up) { return true }
+        up = h.doc.at(up).parent
+    }
+    false
+}
+priv fn in_skipped_slot(h:Host,n:base.NodeId) -> bool {
+    if unslotted(h,n) { return true }
+    let up = h.doc.at(n).parent
+    if up.is_none() || !h.doc.is_element(up,base.atom.DETAILS) || h.doc.is_element(n,base.atom.SUMMARY) { return false }
+    let slot = css.style_id(h.view.styles,up,.DetailsContent)
+    slot < h.view.styles.pool.len() && h.view.styles.pool[slot].content_visibility_hidden
+}
+
+/// SVG does not lay out arbitrary character data. In particular, text in
+/// a symbol, description or shape is not a label in the rendered document.
+/// A tspan, textPath or link can continue an enclosing text run.
+priv fn rendered_text_parent(d: dom.Document, parent: base.NodeId) -> bool {
+    if !(d.nodes[parent.ix].ns is .Svg) { return true }
+    let at = parent
+    while at.is_some() && d.nodes[at.ix].ns is .Svg {
+        let name = d.nodes[at.ix].name
+        if name == base.atom.TEXT || name == base.atom.FOREIGN_OBJECT { return true }
+        if name != base.atom.TSPAN && name != base.atom.TEXT_PATH && name != base.atom.A { return false }
+        at = d.nodes[at.ix].parent
+    }
+    false
+}
+
+pub fn inner_text(mut rt: js.Runtime, n: base.NodeId) -> str {
+    if !connected(rt.host.doc, n) { return rt.host.doc.text_content(n) }
+    rt.host.ensure_style()
+    // Only auto-skipping needs the current scroll-relative boxes. Ordinary
+    // innerText reads should not force layout on top of a style flush.
+    if rt.host.view.layout_dirty && rt.host.view.styles.pool.any({ s => s.content_visibility_auto }) {
+        rt.host.ensure_layout()
+    }
+    inner_text_now(rt.host, n)
+}
+
+/// The same with the styles as they are.
+pub fn inner_text_now(h: Host, n: base.NodeId) -> str {
+    if style_ix(h.view.styles, n) == css.NO_STYLE { return h.doc.text_content(n) }
+    // A non-rendered root falls back to textContent. Skipped contents
+    // of an otherwise rendered box, on the other hand, contribute nothing.
+    let up = n
+    while up.is_some() {
+        let id = style_ix(h.view.styles,up)
+        if id != css.NO_STYLE {
+            let box = h.view.styles.pool[id]
+            if box.display is .None || unslotted(h,up) { return h.doc.text_content(n) }
+            if box.content_visibility_hidden || (box.content_visibility_auto && auto_skipped(h,up)) { return "" }
+        }
+        let parent = h.doc.at(up).parent
+        if parent.is_some() && collapsed_details(h,parent) && up != text_first(h,parent) { return "" }
+        if in_skipped_slot(h,up) { return "" }
+        up = parent
+    }
+    let t = TextOut { out: std.bytes.Bytes.new() }
+    // Down and up without a stack; `done` when a node's children are behind us.
+    let at = text_first(h,n)
+    let done = false
+    if is_replaced(h.doc.nodes[n.ix].name) && h.doc.nodes[n.ix].ns is .Html { return h.doc.text_content(n) }
+    text_generated(h, n, .Before, mut t)
+    while at.is_some() && at != n {
+        let e: view dom.Node = h.doc.nodes[at.ix]
+        let down = false
+        // text_first and sibling traversal already account for the computed disclosure slot.
+        if e.kind is .Text | .CData {
+            let k = style_ix(h.view.styles, e.parent)
+            if k != css.NO_STYLE && !in_skipped_slot(h,at) && rendered_text_parent(h.doc,e.parent) {
+                let st: view css.TextStyle = h.view.styles.texts[h.view.styles.pool[k].text]
+                if st.visibility is .Visible {
+                    match st.transform {
+                        .Uppercase => t.text(unorm.upper_locale(e.text, st.lang), st.white_space)
+                        .Lowercase => t.text(unorm.lower_locale(e.text, st.lang), st.white_space)
+                        .Capitalize => t.text(layout.capitalize(e.text, unorm.case_language(st.lang), t.in_word()), st.white_space)
+                        _ => t.text(e.text, st.white_space)
+                    }
+                }
+            }
+        } else if e.kind is .Element {
+            let k = style_ix(h.view.styles, at)
+            if k != css.NO_STYLE && !(h.view.styles.pool[k].display is .None) &&
+                !h.view.styles.pool[k].content_visibility_hidden && !in_skipped_slot(h,at) &&
+                !(h.view.styles.pool[k].content_visibility_auto && auto_skipped(h,at)) {
+                let html = e.ns is .Html
+                let option = html && (e.name == base.atom.OPTION || e.name == base.atom.OPTGROUP)
+                let visible = h.view.styles.texts[h.view.styles.pool[k].text].visibility is .Visible
+                if !visible {
+                    down = !done && text_first(h,at).is_some() && !(html && is_replaced(e.name))
+                } else if !done && html && e.name == base.atom.BR {
+                    t.space = false
+                    t.settle()
+                    t.out.push_byte('\n')
+                    t.fresh = true
+                } else if html && is_replaced(e.name) {
+                    // An atomic inline separates whitespace on either side,
+                    // but doesn't emit text. Don't consume a pending block
+                    // break just because an empty form control was visited.
+                    if !done {
+                        if t.space && !t.fresh { t.settle() }
+                        t.space = false
+                        t.fresh = false
+                    }
+                } else {
+                    if done { text_generated(h, at, .After, mut t) }
+                    text_edge(h, at, h.view.styles.pool[k], option, done, mut t)
+                    if !done { text_generated(h, at, .Before, mut t) }
+                    down = !done && text_first(h,at).is_some()
+                    if !done && !down {
+                        text_generated(h, at, .After, mut t)
+                        text_edge(h, at, h.view.styles.pool[k], option, true, mut t)
+                    }
+                }
+            }
+        }
+        done = false
+        if down { at = text_first(h,at); continue }
+        if e.next.is_some() && !collapsed_details(h,e.parent) { at = e.next; continue }
+        at = e.parent
+        done = true
+    }
+    text_generated(h, n, .After, mut t)
+    t.out.to_str() ?? ""
+}
+
+pub fn HTMLElement_inner_text(mut rt: js.Runtime, this: base.NodeId) -> str { inner_text(mut rt, this) }
+pub fn HTMLElement_outer_text(mut rt: js.Runtime, this: base.NodeId) -> str { inner_text(mut rt, this) }
+
+/// Text with a `<br>` for every line break.
+priv fn rendered_fragment(mut rt: js.Runtime, s: str, owner: base.NodeId) -> base.NodeId {
+    let f = rt.host.doc.create_fragment()
+    rt.host.doc.nodes[f.ix].owner = owner
+    let first = true
+    for line in s.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        if !first {
+            let br = make_element(mut rt, owner, base.atom.BR, dom.Namespace { ns: .Html }, base.NO_ATOM)
+            rt.host.doc.append(f, br)
+        }
+        first = false
+        if line.is_empty() { continue }
+        let t = new_text(mut rt, line, owner)
+        rt.host.doc.append(f, t)
+    }
+    f
+}
+
+pub fn HTMLElement_set_inner_text(mut rt: js.Runtime, this: base.NodeId, value: str) {
+    let f = rendered_fragment(mut rt, value, doc_of(rt.host.doc, this))
+    replace_all(mut rt, this, f)
+}
+
+pub fn HTMLElement_set_outer_text(mut rt: js.Runtime, this: base.NodeId, value: str) fails { js.Throw } {
+    let parent = rt.host.doc.nodes[this.ix].parent
+    if parent.is_none() { fail dom_error(mut rt, "NoModificationAllowedError", "The element has no parent") }
+    let owner = doc_of(rt.host.doc, this)
+    let f = rendered_fragment(mut rt, value, owner)
+    if rt.host.doc.nodes[f.ix].first.is_none() {
+        let t = new_text(mut rt, "", owner)
+        rt.host.doc.append(f, t)
+    }
+    let prev = rt.host.doc.nodes[this.ix].prev
+    let next = rt.host.doc.nodes[this.ix].next
+    replace_node(mut rt, parent, f, this)?
+    // The new text joins text on either side.
+    if next.is_some() { join_next(mut rt, rt.host.doc.nodes[next.ix].prev)? }
+    if prev.is_some() { join_next(mut rt, prev)? }
+}
+
+priv fn join_next(mut rt: js.Runtime, n: base.NodeId) fails { js.Throw } {
+    if n.is_none() || !(rt.host.doc.nodes[n.ix].kind is .Text) { return }
+    let x = rt.host.doc.nodes[n.ix].next
+    if x.is_none() || !(rt.host.doc.nodes[x.ix].kind is .Text) { return }
+    let more = rt.host.doc.nodes[x.ix].text.clone()
+    CharacterData_append_data(mut rt, n, more)?
+    remove_node(mut rt, x)
+}

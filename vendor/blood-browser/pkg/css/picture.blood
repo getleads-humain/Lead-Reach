@@ -1,0 +1,52 @@
+namespace css
+
+/// Image types this browser can show. JPEG XL and others fall through to the next `<source>`.
+pub fn image_type_ok(t: str) -> bool {
+    let end = t.find(";") ?? t.len()
+    let e = std.text.ascii_lower_str(t[..end].trim())
+    e == "image/avif" || e == "image/png" || e == "image/jpeg" || e == "image/jpg" || e == "image/gif" || e == "image/webp" || e == "image/svg+xml"
+        || e == "image/bmp" || e == "image/x-icon" || e == "image/vnd.microsoft.icon" || e == "image/apng"
+}
+
+/// Source choice is shared by the loader and cascade. In particular it
+/// must work before layout, before lazy images have been requested, and
+/// without copying source attributes into the img's observable DOM.
+pub fn picture_source(d:dom.Document,n:base.NodeId,media:Media) -> Option<base.NodeId> {
+    let parent = d.at(n).parent
+    if parent.is_none() || !d.is_element(parent,base.atom.PICTURE) { return .None }
+    let at = d.at(parent).first
+    while at.is_some() && at != n {
+        let s = at
+        at = d.at(at).next
+        if !d.is_element(s,base.atom.SOURCE) { continue }
+        let .Some(set) = d.attr(s,base.atom.SRCSET) else { continue }
+        if d.attr(s,base.atom.TYPE) is .Some(t) && !t.trim().is_empty() && !image_type_ok(t) { continue }
+        if d.attr(s,base.atom.MEDIA) is .Some(query) && !query.is_empty() && !media_matches(media,query) { continue }
+        let i:u64 = 0
+        if dom.next_srcset(set,mut i).is_some() { return .Some(s) }
+    }
+    .None
+}
+
+priv fn source_hints(d:dom.Document,n:base.NodeId,media:Media,mut src:str) {
+    let .Some(s) = picture_source(d,n,media) else { return }
+    let has_w = d.has_attr(s,base.atom.WIDTH)
+    let has_h = d.has_attr(s,base.atom.HEIGHT)
+    if !has_w && !has_h { return }
+    let w:f64 = 0.0
+    let h:f64 = 0.0
+    for attr in [base.atom.WIDTH,base.atom.HEIGHT] {
+        let name = d.atoms.text(attr)
+        let .Some(value) = d.attr(s,attr) else { src.push("$name:auto;"); continue }
+        if media_dimension(value) is .Some(size) {
+            let v = size.0
+            if size.1 { src.push("$name:$v%;") }
+            else {
+                src.push("$name:${v}px;")
+                if attr == base.atom.WIDTH { w = v } else { h = v }
+            }
+        }
+    }
+    if !has_w || !has_h { src.push("aspect-ratio:auto;") }
+    else if w>0.0 && h>0.0 { src.push("aspect-ratio:auto $w / $h;") }
+}

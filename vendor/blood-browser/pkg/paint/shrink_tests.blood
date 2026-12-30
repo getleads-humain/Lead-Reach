@@ -1,0 +1,28 @@
+namespace paint
+
+test "packed thumbnail reduction keeps per-byte rounding and drops odd edges" {
+    let b = raster.Bitmap { w:17,h:9,px:[] }
+    for i in 0u64..612 { b.px.push((i*37+i/11).to_u8()) }
+    let small = halve(b)
+    assert small.w == 8 && small.h == 4 && small.px.len() == 128
+    for y in 0u64..4 {
+        for x in 0u64..8 {
+            for k in 0u64..4 {
+                let i = y*136+x*8+k
+                let v = b.px[i].to_u32()+b.px[i+4].to_u32()+b.px[i+68].to_u32()+b.px[i+72].to_u32()
+                assert small.px[y*32+x*4+k] == ((v+2)/4).to_u8()
+            }
+        }
+    }
+}
+
+test "opaque alpha skip stops at each translucent lane" {
+    for k in 0u64..17 {
+        let v = Vec.filled<u8>(68,255)
+        v[k*4+3] = 50
+        premultiply(mut v)
+        for i in 0u64..17 { assert v[i*4] == v[i*4+3] }
+        unpremultiply(mut v)
+        for i in 0u64..17 { assert v[i*4] == 255 }
+    }
+}

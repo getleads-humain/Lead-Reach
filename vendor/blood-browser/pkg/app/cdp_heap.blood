@@ -1,0 +1,105 @@
+/// What looks at the whole heap of a document: `Runtime.queryObjects` and heap snapshots.
+namespace app
+
+/// All objects that have the given one on their prototype chain.
+priv fn query_objects(mut c: Cdp, mut p: web.Page, session: u32, v: std.json.Value) -> str fails { CdpError } {
+    let r = find_object(c, j_str(v, "prototypeObjectId"))?
+    let h = open_context(c, mut p, r.ctx)?
+    let b = Book { next: c.next_object, made: [] }
+    let proto = p.runtimes[h.ix].rooted(r.root)
+    let found: Vec<js.Value> = []
+    if proto.is_object() {
+        for o in p.runtimes[h.ix].all_objects() {
+            let at = js.Value.object(o)
+            for _i in 0..1000 {
+                at = p.runtimes[h.ix].plain_proto(at)
+                if !at.is_object() { break }
+                if at == proto { found.push(js.Value.object(o)); break }
+            }
+        }
+    }
+    // Nothing is collected before they're in the list.
+    let list = p.runtimes[h.ix].new_array(found)
+    let text = remote(mut p.runtimes[h.ix], list, r.ctx, mut b)
+    p.close_heap(h)
+    let group = if j_has(v, "objectGroup") { j_str(v, "objectGroup") } else { r.group.clone() }
+    c.keep(b, r.doc, r.ctx, group, session)
+    if !proto.is_object() { fail cdp_fail("Prototype should be instance of Object") }
+    "{\"objects\":$text}"
+}
+
+/// Strings of a snapshot, each once.
+priv struct HeapNames { list: Vec<str> = [], at: Map<str, u32> }
+
+priv fn heap_name(mut n: HeapNames, text: str) -> u32 {
+    if n.at.lookup(text) is .Some(i) { return i }
+    let i = n.list.len().to_u32()
+    n.list.push(base.own(text))
+    n.at.insert(base.own(text), i)
+    i
+}
+
+/// The objects of the page's heap and the properties that lead from one to another, in V8's format.
+/// Sizes are of the objects' cells. Closures' variables and internal structures aren't in it.
+priv fn heap_snapshot(mut c: Cdp, mut p: web.Page, session: u32) {
+    let doc = c.frames[c.home].doc
+    let names = HeapNames { at: Map.new() }
+    let nodes = std.bytes.Bytes.new()
+    let edges = std.bytes.Bytes.new()
+    let edge_count: u64 = 0
+    let count: u64 = 1
+    if p.open_heap(doc) is .Some(h) {
+        let all = p.runtimes[h.ix].all_objects()
+        count += all.len()
+        let place: Map<u32, u32> = Map.with_capacity(all.len())
+        for i in 0..all.len() { place.insert(all[i], i.to_u32() + 1) }
+        // Looking at a function may make its properties: nothing may move or go meanwhile.
+        p.runtimes[h.ix].no_gc += 1
+        let global = p.runtimes[h.ix].global()
+        nodes.push_str("9,${heap_name(mut names, "")},1,0,1,0")
+        if place.lookup(global.ix()) is .Some(g) { edges.push_str("1,0,${g.to_u64() * 6}"); edge_count += 1 }
+        for i in 0..all.len() {
+            let o = js.Value.object(all[i])
+            let kind = p.runtimes[h.ix].class_of(o)
+            let name = if kind == js.CLASS_PROXY { "Proxy" } else if o == global { "Window" } else { class_name(mut p.runtimes[h.ix], o) }
+            let callable = p.runtimes[h.ix].is_callable(o)
+            let out: u64 = 0
+            if kind != js.CLASS_PROXY {
+                let keys = p.runtimes[h.ix].own_keys(all[i]) catch { js.Throw { .. } => [] }
+                for k in keys {
+                    let d = p.runtimes[h.ix].get_own(all[i], k) catch { js.Throw { .. } => .None }
+                    let .Some(desc) = d else { continue }
+                    if !desc.value.is_object() { continue }
+                    let .Some(to) = place.lookup(desc.value.ix()) else { continue }
+                    let kv = p.runtimes[h.ix].key_value(k)
+                    let text = if kv.is_symbol() { "<symbol>" } else { p.runtimes[h.ix].to_text(kv) catch { js.Throw { .. } => "" } }
+                    if edge_count > 0 { edges.push_byte(',') }
+                    edges.push_str("2,${heap_name(mut names, text)},${to.to_u64() * 6}")
+                    edge_count += 1
+                    out += 1
+                }
+            }
+            nodes.push_str(",${if callable { "5" } else if kind == js.CLASS_REGEXP { "6" } else { "3" }},${heap_name(mut names, name)},${(i + 1) * 2 + 1},${p.runtimes[h.ix].cell_bytes(all[i])},$out,0")
+        }
+        p.runtimes[h.ix].no_gc -= 1
+        p.close_heap(h)
+    }
+    let meta = "{\"node_fields\":[\"type\",\"name\",\"id\",\"self_size\",\"edge_count\",\"detachedness\"],\"node_types\":[[\"hidden\",\"array\",\"string\",\"object\",\"code\",\"closure\",\"regexp\",\"number\",\"native\",\"synthetic\",\"concatenated string\",\"sliced string\",\"symbol\",\"bigint\",\"object shape\"],\"string\",\"number\",\"number\",\"number\",\"number\"],\"edge_fields\":[\"type\",\"name_or_index\",\"to_node\"],\"edge_types\":[[\"context\",\"element\",\"property\",\"internal\",\"hidden\",\"shortcut\",\"weak\"],\"string_or_number\",\"node\"],\"trace_function_info_fields\":[],\"trace_node_fields\":[],\"sample_fields\":[],\"location_fields\":[\"object_index\",\"script_id\",\"line\",\"column\"]}"
+    let strings: Vec<str> = []
+    for s in names.list { strings.push(q(s)) }
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"snapshot\":{\"meta\":$meta,\"node_count\":$count,\"edge_count\":$edge_count,\"trace_function_count\":0},\"nodes\":[")
+    text.push_bytes(nodes)
+    text.push_str("],\"edges\":[")
+    text.push_bytes(edges)
+    text.push_str("],\"trace_function_infos\":[],\"trace_tree\":[],\"samples\":[],\"locations\":[],\"strings\":[${std.text.join(strings, ",")}]}")
+    let at: u64 = 0
+    let raw: [u8] = text
+    while at < text.len() {
+        // Pieces end between characters.
+        let to = std.num.min(text.len(), at + 102_400)
+        while to < text.len() && raw[to] & 0xC0 == 0x80 { to -= 1 }
+        c.emit_to(session, "HeapProfiler.addHeapSnapshotChunk", "{\"chunk\":${q(std.text.from_utf8_lossy(text.view_range(at, to)))}}")
+        at = to
+    }
+}

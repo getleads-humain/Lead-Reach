@@ -1,0 +1,55 @@
+namespace raster
+
+/// Device rectangle for a pixel editor that only handles hard clips on
+/// the root bitmap. Fall back to the normal compositor for all other cases.
+pub fn Canvas.direct_clip(c: Canvas) -> Option<base.Rect> {
+    if !c.layers.is_empty() || c.clip.soft { return .None }
+    if c.clip.mask != NO_MASK {
+        // The text viewport inside a rounded field often excludes all
+        // four rounded corners. Prove full coverage from the scanline
+        // runs already stored with the mask, never from its bounds alone.
+        let box = c.clip
+        if box.is_empty() || box.y1-box.y0 > 512 { return .None }
+        let k = c.masks[box.mask]
+        let top = box.y0 - k.m.y
+        let end = box.y1 - k.m.y
+        if top < 0 || end.to_u64() > k.solid.len() { return .None }
+        let scan: u64 = 4096
+        for y in top.to_u64()..end.to_u64() {
+            let r = k.solid[y]
+            if k.m.x+r.x0.to_i32() <= box.x0 && k.m.x+r.x1.to_i32() >= box.x1 { continue }
+            // Mixed-coverage spans can include whole interior pixels.
+            // Cap inspection so an ambiguous mask cannot force a full
+            // scan on every draw.
+            let width = (box.x1-box.x0).to_u64()
+            if width > scan || box.x0 < k.m.x || box.x1-k.m.x > k.m.w.to_i32() { return .None }
+            scan -= width
+            let i = y*k.m.w.to_u64() + (box.x0-k.m.x).to_u64()
+            for j in i..i+width { if k.m.a[j] != 255 { return .None } }
+        }
+    }
+    .Some(c.clip_bounds())
+}
+
+/// Is an entire device rectangle safe to edit directly? Unlike direct_clip
+/// this can also prove that a glyph is strictly inside a rounded corner or
+/// soft clip. A false result must go through the ordinary compositor.
+pub fn Canvas.direct_inside(c: Canvas, x: i64, y: i64, w: u32, h: u32) -> bool {
+    if !c.layers.is_empty() || x < c.clip.x0.to_i64() || y < c.clip.y0.to_i64() ||
+        x > c.clip.x1.to_i64() || y > c.clip.y1.to_i64() { return false }
+    let right = x+w.to_i64()
+    let bottom = y+h.to_i64()
+    if right > c.clip.x1.to_i64() || bottom > c.clip.y1.to_i64() { return false }
+    if c.clip.soft && (x.to_f32() < c.clip.fx0 || y.to_f32() < c.clip.fy0 ||
+        right.to_f32() > c.clip.fx1 || bottom.to_f32() > c.clip.fy1) { return false }
+    if c.clip.mask == NO_MASK { return true }
+    let k = c.masks[c.clip.mask]
+    let start = y-k.m.y.to_i64()
+    if start < 0 || start+h.to_i64() > k.solid.len().to_i64() { return false }
+    let left = x-k.m.x.to_i64()
+    for i in start..start+h.to_i64() {
+        let span = k.solid[i.to_u64()]
+        if left < span.x0.to_i64() || left+w.to_i64() > span.x1.to_i64() { return false }
+    }
+    true
+}

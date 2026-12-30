@@ -1,0 +1,21 @@
+<!doctype html>
+<title>Wasm scalar dispatch</title>
+<output id="result">pending</output>
+<script>
+// sum(n): accumulate i32 values while counting down. The loop contains
+// local.get/local.get/add and local.get/const/sub, with a branch back.
+const body = [
+  1, 1, 127, 3, 64, 32, 0, 32, 1, 106, 33, 1, 32, 0, 65, 1, 107,
+  34, 0, 65, 0, 74, 13, 0, 11, 32, 1, 11
+];
+const bytes = new Uint8Array([
+  0,97,115,109,1,0,0,0,
+  1,6,1,96,1,127,1,127, 3,2,1,0, 7,7,1,3,115,117,109,0,0,
+  10,body.length+2,1,body.length,...body
+]);
+const {sum} = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+const n = 1000000;
+const actual = sum(n);
+if (actual !== ((n * (n + 1) / 2) | 0)) throw Error("incorrect sum");
+document.getElementById("result").textContent = "sum=" + actual;
+</script>

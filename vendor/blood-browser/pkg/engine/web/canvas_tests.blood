@@ -1,0 +1,462 @@
+namespace web
+
+priv fn canvas_test_element(mut rt: js.Runtime) -> base.NodeId {
+    install_bindings(mut rt, false)
+    let n = rt.host.doc.create_element("canvas")
+    let o = wrap_node(mut rt, n)
+    rt.define_global("canvas", o)
+    n
+}
+
+test "canvas JS: identity, compositing, state, clear and reflected sizes" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let n = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var ctx = canvas.getContext("2d");
+        ctx.fillStyle = 'red';
+        ctx.save();
+        ctx.fillStyle = '#00ff00';
+        ctx.fillRect(0,0,3,1);
+        ctx.restore();
+        ctx.fillRect(1,0,1,1);
+        ctx.clearRect(2,0,1,1);
+        ctx.canvas === canvas && ctx === canvas.getContext("2d") &&
+            canvas.width === 300 && canvas.height === 150 && canvas.getContext('webgl') === null &&
+            ctx.fillStyle === '#ff0000'
+        """, "canvas")? == js.TRUE
+    let r = rt.host.canvases.nodes.get(cv_key(rt.host, n))?
+    let row: [u8] = cv(rt, r).surface.pixels().px
+    assert row[..12].eq(b"\0\xff\0\xff\xff\0\0\xff\0\0\0\0")
+    rt.collect()
+    assert rt.eval_script("canvas.width = 300; ctx.fillStyle === '#000000'", "canvas")? == js.TRUE
+    assert cv(rt, r).surface.pixels().px[3] == 0
+}
+
+test "canvas JS: collectible offscreen context owns pixels and settings" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert rt.eval_script("""
+        var c = new OffscreenCanvas(2, 1);
+        var g = c.getContext("2d", {alpha:false});
+        g.fillRect(0,0,1,1);
+        g.canvas === c && g.getContextAttributes().alpha === false && c.getContext('webgl') === null
+        """, "canvas")? == js.TRUE
+    rt.collect()
+    assert rt.eval_script("c.width=7; c.width===7 && g===c.getContext('2d')", "canvas")? == js.TRUE
+}
+
+test "canvas JS: ImageData shares the clamped view; dirty write uses image coordinates" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var ctx = canvas.getContext("2d");
+        var a = new Uint8ClampedArray(16).subarray(4);
+        var im = new ImageData(a,3);
+        a[4]=300; a[7]=128;
+        ctx.globalAlpha=0;
+        ctx.putImageData(im,-1,0,2,1,-1,-1);
+        var r = ctx.getImageData(1,1,-2,-1);
+        im.data === a && im.height === 1 && r.data[3] === 0 && r.data[4] === 255 &&
+            r.data[7] === 128 && ctx.createImageData(im).data[4]===0
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: SVG, transforms, default path, arcTo, line dashes, clip" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var ctx = canvas.getContext("2d"), p = new Path2D("M0 0h9v9h-9z");
+        ctx.save(); ctx.translate(10,0);
+        ctx.rect(0,0,9,9); ctx.clip(p);
+        ctx.fillStyle = '#00f'; ctx.fillRect(-10,0,30,30);
+        ctx.restore();
+        var a = ctx.isPointInPath(13,5) && !ctx.isPointInPath(p,13,5);
+        var b = ctx.getImageData(13,5,1,1).data[2]===255 && !ctx.getImageData(5,5,1,1).data[3];
+        ctx.beginPath(); ctx.moveTo(0,0); ctx.arcTo(10,0,10,10,5);
+        ctx.lineWidth=2; var c = ctx.isPointInStroke(10,5);
+        ctx.setTransform({a:2, d:3}); ctx.setLineDash([3,5,7]);
+        var rr = new Path2D(); rr.roundRect(0,0,10,10,[2,{x:3,y:3}]);
+        a && b && c && ctx.getTransform().d===3 && ctx.getLineDash().length===6 &&
+          ctx.isPointInPath(rr,10,15) && !ctx.isPointInPath(rr,0,0)
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: live gradient, shadow, filters and degenerate rectangles" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var ctx = canvas.getContext("2d");
+        var grad = ctx.createLinearGradient(0,0,10,0);
+        ctx.fillStyle = grad; grad.addColorStop(1,"lime"); grad.addColorStop(0,"lime");
+        ctx.shadowColor="blue"; ctx.shadowOffsetX=10; ctx.fillRect(0,0,10,5);
+        var a = ctx.getImageData(5,2,11,1).data;
+        ctx.filter="invert(100%)"; ctx.fillRect(0,10,10,5);
+        var b = ctx.getImageData(5,12,1,1).data;
+        ctx.lineWidth=200;ctx.lineCap="round";ctx.strokeRect(10,10,0,0);
+        a[1]===255 && a[42]===255 && b[0]===255 && b[1]===0 && ctx.getImageData(5,2,1,1).data[1]===255
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: snapshot patterns, bitmaprenderer transfer and createImageBitmap" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var ctx = canvas.getContext("2d"), o = new OffscreenCanvas(2,2);
+        var g = o.getContext('2d'); g.fillStyle='lime'; g.fillRect(0,0,2,2);
+        var p = ctx.createPattern(o,'repeat'); p.setTransform({a:2,d:2});
+        var bmp = o.transferToImageBitmap();
+        var sink = new OffscreenCanvas(2,2).getContext('bitmaprenderer');
+        sink.transferFromImageBitmap(bmp);
+        ctx.fillStyle=p; ctx.fillRect(0,0,20,20);
+        ctx.drawImage(sink.canvas,0,0,2,2,20,0,4,4);
+        var ok=false;
+        createImageBitmap(ctx.getImageData(0,0,2,2),{resizeWidth:5}).then(function(im){ok=im.width===5 && im.height===5});
+        bmp.width===0 && ctx.getImageData(12,1,1,1).data[1]===255 &&
+            ctx.getImageData(21,1,1,1).data[1]===255 && !g.getImageData(0,0,1,1).data[3]
+        ""","canvas")? == js.TRUE
+    rt.run_jobs()?
+    assert rt.eval_script("ok","canvas")? == js.TRUE
+}
+
+test "canvas JS: snapshot PNG, Blob callback and decode round trip" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        canvas.width=4; canvas.height=3;
+        var ctx=canvas.getContext("2d"); ctx.fillStyle="red"; ctx.fillRect(0,0,4,3);
+        var ok=false;
+        canvas.toBlob(function(b){
+          createImageBitmap(b).then(function(im){ctx.drawImage(im,0,0);ok=b.type==='image/png' && ctx.getImageData(1,1,1,1).data[0]===255})
+        });
+        var url=canvas.toDataURL();ctx.reset();
+        url.indexOf('data:image/png;base64,iVBOR')===0 && !ok
+        ""","canvas")? == js.TRUE
+    rt.run_jobs()?
+    assert rt.eval_script("ok","canvas")? == js.TRUE
+}
+
+test "canvas JS: font shorthand, spacing, text metrics and state" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var ctx=canvas.getContext('2d'); ctx.font='20px serif';
+        var a=ctx.measureText('abc');
+        ctx.save();ctx.textBaseline='top';ctx.textAlign='center';ctx.letterSpacing='2px';
+        var b=ctx.measureText('abc');ctx.fillText('abc',20,10);ctx.restore();
+        ctx.font==='20px serif' && ctx.textAlign==='start' && a.width>0 && b.width===a.width+6 &&
+          b.alphabeticBaseline<0 && a.emHeightAscent+a.emHeightDescent===20
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas page: screenshot uses parked realm pixels and repaints without stale cache" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { width:80.0,height:60.0,scripts:true,visuals:false })
+    defer p.close()
+    p.host.set_content("<!doctype html><canvas id=plot width=24 height=20></canvas>","https://example.test/")
+    let _ = p.evaluate("var g = window.plot.getContext('2d'); g.fillStyle='lime'; g.fillRect(0,0,24,20)")?
+    let first = p.screenshot(ShotOptions { selector:"#plot" })?
+    assert first.w == 24 && first.h == 20
+    assert first.px[0] == 0 && first.px[1] == 255 && first.px[2] == 0
+    let _ = p.evaluate("g.fillStyle='red';g.fillRect(0,0,24,20)")?
+    let second = p.screenshot(ShotOptions { selector:"#plot" })?
+    assert second.px[0] == 255 && second.px[1] == 0
+}
+
+test "canvas JS: shadow and source composite separately, clear ignores alpha" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var ctx=canvas.getContext("2d");ctx.fillRect(0,0,20,10);
+        ctx.globalCompositeOperation="xor";ctx.shadowColor="blue";ctx.shadowOffsetX=4;
+        ctx.fillStyle="lime";ctx.fillRect(0,0,20,10);
+        var x = ctx.getImageData(7,3,1,1).data[1];
+        ctx.globalCompositeOperation="clear";ctx.globalAlpha=.5;ctx.fillRect(0,0,20,10);
+        x===255 && !ctx.getImageData(7,3,1,1).data[3]
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: group opacity is applied once; save and layer pairs cannot cross" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var ctx=canvas.getContext("2d");ctx.globalAlpha=.5;ctx.beginLayer();
+        var errors=0;
+        try { ctx.restore() } catch(e) { if(e.name==="InvalidStateError")errors++ }
+        try { ctx.getImageData(0,0,1,1) } catch(e) { if(e.name==="InvalidStateError")errors++ }
+        ctx.fillRect(0,0,20,20);ctx.fillRect(0,0,20,20);ctx.endLayer();
+        errors===2 && ctx.globalAlpha===.5 && ctx.getImageData(3,3,1,1).data[3]===128
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: colour conversion happens on straight pixels, before premultiplication" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var ctx = canvas.getContext("2d",{colorSpace:"display-p3"});
+        var im = new ImageData(new Uint8ClampedArray([5,250,128,255]),1);
+        ctx.putImageData(im,0,0);
+        var a = ctx.getImageData(0,0,1,1);
+        var b = ctx.getImageData(0,0,1,1,{colorSpace:"srgb"});
+        a.colorSpace==="display-p3" && a.data[0]===115 && b.data[0]===9
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: chart resolution subscriptions use a live media query" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var mq=matchMedia("(min-resolution: 0.999dppx) and (max-resolution: 1.001dppx)");
+        mq.addEventListener('change', function(){});
+        mq.matches
+        ""","canvas")? == js.TRUE
+    rt.host.o.scale = 2.0
+    assert rt.eval_script("mq.matches","canvas")? == js.FALSE
+}
+
+test "canvas page: HTML dimension prefixes, not CSS units or percentages" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.set_content("<!doctype html><canvas id=plot width=100% height=20e1></canvas>", "https://example.test/")
+    install_bindings(mut rt,false)
+    assert rt.eval_script("""
+        var el=document.getElementById("plot");el.getContext("2d");
+        el.width===100 && el.height===20 && getComputedStyle(el).width==="100px" && getComputedStyle(el).height==="20px"
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: transfer revalidates after getters and preserves typed view identity" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var o=new OffscreenCanvas(2,2);
+        var x=structuredClone(o,{transfer:[o]});
+        var g=x.getContext('2d'); g.fillRect(0,0,2,2);
+        var b=x.transferToImageBitmap();
+        try { structuredClone({get f(){throw 42}}, {transfer:[b]}) } catch(e) {}
+        var a=b.width;
+        var y=structuredClone(b,{transfer:[b]});
+        var d=g.createImageData(1,1);
+        var pair=structuredClone([d,d.data]);
+        o.width===0 && a===2 && b.width===0 && y.width===2 && pair[0].data===pair[1] && pair[1]!==d.data
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: transfer keeps P3 red and disconnected em size uses the canvas default" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var ctx=canvas.getContext("2d",{colorSpace:"display-p3"});
+        var other=new OffscreenCanvas(2,2);
+        var g=other.getContext("2d",{colorSpace:"display-p3"});
+        g.fillStyle="color(display-p3 1 0 0)"; g.fillRect(0,0,2,2);
+        ctx.drawImage(other.transferToImageBitmap(),0,0);
+        ctx.font="2em serif";
+        ctx.getImageData(0,0,1,1).data[0]===255 && ctx.font==="20px serif"
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: transferred placeholder follows offscreen size and getters can detach" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var off=canvas.transferControlToOffscreen();off.width=41;
+        var moved=false;
+        try {off.getContext("2d",{get alpha(){structuredClone(off,{transfer:[off]});return true}})}
+        catch(e){moved=e.name==="InvalidStateError"}
+        moved && canvas.width===41 && off.width===0
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas bitmap glyphs scale strike bearings and retain color and alpha" {
+    let png = paint.png_encode(raster.Bitmap { w:1, h:1, px:[0,128,0,128] })?
+    let glyph = fonts.GlyphBitmap { png,ppem:16,left:-1,top:2 }
+    let stamps = CvStrikes {}
+    let index = cv_stamp(mut stamps,glyph,32.0) ?? 99
+    assert index == 0
+    cv_place_stamp(mut stamps,index,3.0,5.0)
+    assert stamps.placements[0].dst == base.Rect { x:1.0,y:1.0,w:2.0,h:2.0 }
+    let surface = raster.Canvas.new(4,4)
+    cv_draw_stamps(mut surface,.Some(stamps),0.5,.SrcOver)
+    let out = surface.finish()
+    assert out.px[3] == 0 && out.px[20] == 0 && out.px[21] == 64 && out.px[23] == 64
+    stamps.remaining = 0
+    assert cv_stamp(mut stamps,glyph,32.0).is_none()
+}
+
+test "a picture that scripts draw again and again is decoded once, and old ones make room" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.set_content("<img src=a.png>", "https://a.test/")
+    let one = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+    image_arrived(mut h, h.want_image("https://a.test/a.svg"), .Some(std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><image href='$one'/></svg>")), "image/svg+xml")
+    let k = h.pictures.by_url.get(one) ?? 0
+    let first = cv_picture(mut h, k) ?? raster.Bitmap.new(0, 0)
+    let again = cv_picture(mut h, k) ?? raster.Bitmap.new(0, 0)
+    assert first.w == 1 && first.px.view_of().eq(again.px) && h.canvases.decoded.len() == 1
+    let list: Vec<DecodedPicture> = []
+    for i in 0u32..4 { list.push(DecodedPicture { ix: i, bytes: 1, used: (5 - i).to_u64(), bm: raster.Bitmap.new(10, 10) }) }
+    make_room(mut list, 400, 1300)
+    assert list.len() == 2 && list.all({ d => d.ix < 2 })
+}
+
+test "canvas JS: float16 fills, clips and unbounded compositing do not quantize to bytes" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        canvas.width = 3; canvas.height = 1;
+        const ctx = canvas.getContext("2d", {colorType:"float16",colorSpace:"display-p3"});
+        const opts = {pixelFormat:"rgba-float16"};
+        const read = () => ctx.getImageData(0,0,3,1,opts).data;
+        ctx.fillStyle = "color(display-p3 1.25 -0.5 0.125 / 0.5)";
+        ctx.globalAlpha = 0.5;
+        ctx.fillRect(0,0,3,1);
+        ctx.beginPath(); ctx.rect(1,0,2,1); ctx.clip();
+        ctx.globalCompositeOperation = "copy";
+        ctx.fillStyle = "color(display-p3 0.375 0.5 0.625)";
+        ctx.fillRect(1,0,1,1);
+        const fp = read();
+        const bytes = ctx.getImageData(0,0,1,1).data;
+        ctx.reset();
+        fp.join() === '1.25,-0.5,0.125,0.25,0.375,0.5,0.625,0.5,0,0,0,0' &&
+            bytes.join() === '255,0,32,64' && read().every(v => v === 0)
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: float16 dirty ImageData upload retains extended channels through a blend" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert rt.eval_script("""
+        const ctx = new OffscreenCanvas(2,1).getContext("2d",{colorType:"float16"});
+        const opts = {pixelFormat:"rgba-float16"};
+        const src = new ImageData(new Float16Array([1,1,1,1, -1,2,0.25,0.5]),2,1,opts);
+        ctx.putImageData(src,0,0,1,0,1,1);
+        ctx.fillStyle = "black"; ctx.globalAlpha = 0.5;
+        ctx.fillRect(1,0,1,1);
+        const p = ctx.getImageData(0,0,2,1,opts).data;
+        ctx.canvas.width = 1;
+        p[3] === 0 && p[4] === Math.f16round(-1/3) && p[5] === Math.f16round(2/3) &&
+            p[7] === 0.75 && ctx.getImageData(0,0,1,1,opts).data[3] === 0
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: float16 legacy colors keep fractional channels but serialize like unorm8" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        const ctx = canvas.getContext("2d", {colorType:"float16"});
+        const other = new OffscreenCanvas(1,1).getContext("2d");
+        const styles = ["rgba(255,0,0,0.001)", "rgb(50% 0% 0%)", "hsl(0 100% 25%)", "hwb(0 0% 50%)"];
+        const same = styles.every((s,i) => {
+            ctx.fillStyle = other.fillStyle = s;
+            ctx.fillRect(i,0,1,1);
+            return ctx.fillStyle === other.fillStyle;
+        });
+        const p = ctx.getImageData(0,0,4,1,{pixelFormat:"rgba-float16"}).data;
+        same && p[0] === 1 && p[3] === Math.f16round(0.001) &&
+            p[4] === 0.5 && p[8] === 0.5 && p[12] === 0.5
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: opaque half canvas copies extended RGB to the bitmap preview" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        const src = new OffscreenCanvas(1,1);
+        const ctx = src.getContext("2d", {alpha:false,colorType:"float16"});
+        ctx.globalCompositeOperation = "copy";
+        ctx.fillStyle = "color(srgb 2 0 0 / 0.5)";
+        ctx.fillRect(0,0,1,1);
+        const expected = ctx.getImageData(0,0,1,1).data.join();
+        const dest = canvas.getContext("2d");
+        dest.drawImage(src.transferToImageBitmap(),0,0);
+        expected === "255,0,0,255" && dest.getImageData(0,0,1,1).data.join() === expected
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: repairing opaque alpha leaves preview pixels outside the clip alone" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        canvas.width = 2; canvas.height = 1;
+        const ctx = canvas.getContext("2d", {alpha:false, colorType:"float16"});
+        ctx.fillStyle = "color(srgb 0.90001 0 0)";
+        ctx.fillRect(0,0,1,1);
+        const dest = new OffscreenCanvas(2,1).getContext("2d");
+        const sample = () => {
+            dest.drawImage(canvas,0,0);
+            return dest.getImageData(0,0,1,1).data[0];
+        };
+        const before = sample();
+        ctx.rect(1,0,1,1); ctx.clip();
+        ctx.globalCompositeOperation = "copy";
+        ctx.fillStyle = "color(srgb 2 0 0 / 0.5)";
+        ctx.fillRect(1,0,1,1);
+        sample() === before && dest.getImageData(1,0,1,1).data[0] === 255
+        ""","canvas")? == js.TRUE
+}
+
+test "rows of image data in the canvas's colour space round like the general rules" {
+    let src: Vec<u8> = []
+    for a in 0u32..256 { for v in 0u32..256 { for x in [v, 255 - v, 0, a] { src.push(x.to_u8()) } } }
+    let straight: Vec<u8> = Vec.filled(src.len(), 9)
+    let pre: Vec<u8> = Vec.filled(src.len(), 9)
+    let solid: Vec<u8> = Vec.filled(src.len(), 9)
+    cv_straight_row(mut straight, src)
+    cv_premultiplied_row(mut pre, src, false)
+    cv_premultiplied_row(mut solid, src, true)
+    let bad: u32 = 0
+    for i in 0u64..src.len() {
+        let a = src[i | 3]
+        let v = src[i]
+        if i % 4 == 3 {
+            if straight[i] != a || pre[i] != a || solid[i] != 255 { bad += 1 }
+            continue
+        }
+        if straight[i] != (if a == 0 { 0u8 } else { cv_byte(v.to_f32() / a.to_f32()) }) { bad += 1 }
+        if pre[i] != ((v.to_u32() * a.to_u32() + 127) / 255).to_u8() || solid[i] != v { bad += 1 }
+    }
+    assert bad == 0
+}
+
+test "canvas JS: image data with edges outside the canvas, dirty boxes and opaque canvases" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert rt.eval_script("""
+        const src = new ImageData(12,3);
+        for (let i = 0; i < 36; i++) src.data.set([i * 7, 255 - i, i, [255,128,0,1][i >> 2 & 3]], i * 4);
+        const run = options => {
+            const ctx = new OffscreenCanvas(11,3).getContext("2d",options), out = [];
+            ctx.putImageData(src,-2,1);
+            out.push(ctx.getImageData(-1,-1,14,5).data);
+            ctx.putImageData(src,1,-1,9,3,-6,-2);
+            out.push(ctx.getImageData(12,3,-13,-4).data);
+            return out.map(d => Array.from(d));
+        };
+        const wide = run({colorType:"float16"}), plain = run(), opaque = run({alpha:false});
+        const near = plain.every((d,n) => d.every((v,i) => i % 4 === 3 ? v === wide[n][i] : d[i | 3] === 1 || Math.abs(v - wide[n][i]) <= 1));
+        const inside = (n,x,y) => n ? x >= 1 && x < 12 && y >= 1 : x >= 1 && x < 12 && y >= 1 && y < 4;
+        const solid = opaque.every((d,n) => d.every((v,i) => i % 4 !== 3 || v === (inside(n, (i >> 2) % (n ? 13 : 14), Math.floor((i >> 2) / (n ? 13 : 14))) ? 255 : 0)));
+        near && solid && opaque[0][14 * 8 + 4 + 0] === src.data[8] && plain[0].some(v => v)
+        ""","canvas")? == js.TRUE
+}

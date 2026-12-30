@@ -1,0 +1,404 @@
+namespace web
+
+priv fn verify_events(source: str, expected: str, touch: bool = false) fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.tools.touch = touch
+    install_bindings(mut rt, false)
+    let doc = rt.host.doc.root
+    let a = rt.host.doc.create_element("div")
+    let b = rt.host.doc.create_element("button")
+    let attr = rt.host.doc.atoms.intern("ondblclick")
+    rt.host.doc.set_attr(b, attr, "log += event.type; return false")
+    let sr = rt.host.doc.create_shadow(a, dom.F_SHADOW_CLOSED)
+    let c = rt.host.doc.create_element("p")
+    rt.host.doc.append(doc, a)
+    rt.host.doc.append(a, b)
+    rt.host.doc.append(sr, c)
+    for pair in [(a, "parentNode"), (b, "btn"), (c, "inner"), (sr, "shadow"), (doc, "doc")] {
+        let v = wrap_node(mut rt, pair.0)
+        rt.define_global(pair.1, v)
+    }
+    rt.set_deadline(deadline_in(3000))
+    let actual = try { let v = rt.eval_script(source, "events.js")?; rt.to_text(v)? } catch {
+        js.Throw { v } => rt.format_uncaught(v)
+    }
+    assert actual == expected
+}
+
+test "events: capture, at-target, bubbling, cleanup, passive and once" {
+    verify_events("""
+    var log = '', e = new CustomEvent('click',{bubbles:true,cancelable:true,detail:4});
+    function f(e){log+=e.eventPhase; e.preventDefault()}
+    parentNode.addEventListener('click',f,{capture:true,passive:true});
+    btn.addEventListener('click',e=>log+=e.defaultPrevented);
+    btn.addEventListener('click',f,{once:true});
+    btn.addEventListener('click',f);
+    parentNode.addEventListener('click',f);
+    log = String(btn.dispatchEvent(e))+log+e.detail+e.composedPath().length;
+    log
+    """, "false1false2340")?
+}
+
+test "events: removal during dispatch and nested once" {
+    verify_events("""
+    var t=new EventTarget(), log='', f=()=>log+='bad';
+    t.addEventListener('x', function(e){
+        log+='a'; t.removeEventListener('x',f); t.addEventListener('x',()=>log+='c');
+        t.dispatchEvent(new Event('x'));
+    }, {once:true});
+    t.addEventListener('x',f);
+    t.addEventListener('x',{handleEvent(e){log+=e.currentTarget===t?'b':'!'}});
+    t.dispatchEvent(new Event('x')); log
+    """, "abcb")?
+}
+
+test "events: closed shadow path and composed non-bubbling host" {
+    verify_events("""
+    var log='', e=new Event('x',{composed:true});
+    doc.addEventListener('x',e=>log+=e.composedPath().length,true);
+    inner.addEventListener('x',e=>log+=e.composedPath().length);
+    parentNode.addEventListener('x',e=>log+=e.eventPhase);
+    inner.dispatchEvent(e); log+(e.target===parentNode)
+    """, "352true")?
+}
+
+test "events: signal abort removes listeners and aborts dependents before notification" {
+    verify_events("""
+    var log='', c=new AbortController(), s=AbortSignal.any([c.signal]);
+    c.signal.onabort=()=>log+=s.reason;
+    s.onabort=()=>log+='x';
+    btn.addEventListener('click',()=>log+='bad',{signal:s});
+    c.abort(5); c.abort(6); btn.dispatchEvent(new Event('click'));
+    try{s.throwIfAborted()}catch(e){log+=e}
+    log
+    """, "5x5")?
+}
+
+test "events: legacy cancellation and redispatch" {
+    verify_events("""
+    var log='', e=new Event('click',{cancelable:true});
+    btn.onclick=function(ev){
+        try{btn.dispatchEvent(ev)}catch(x){log+=x.name}
+        return false
+    };
+    btn.dispatchEvent(e); log+e.defaultPrevented+e.cancelBubble+e.eventPhase
+    """, "InvalidStateErrortruefalse0")?
+}
+
+
+test "events: pointer inheritance, legacy mouse and keyboard state" {
+    verify_events("""
+    let p=new PointerEvent('click',{button:2,clientX:7,altKey:true,pointerType:'pen'});
+    let e=doc.createEvent('MouseEvents');
+    e.initMouseEvent('click',true,true,null,2,0,0,15,16);
+    let k=new KeyboardEvent('keydown',{key:'a',ctrlKey:true,keyCode:65});
+    [p instanceof MouseEvent,p.x,p.which,p.getModifierState('Alt'),p.width,p.pointerType,e.detail,e.clientY,k.key,k.which,k.ctrlKey].join(',')
+    """, "true,7,3,true,1,pen,2,16,a,65,true")?
+}
+
+test "events: message, input, touch and progress payloads" {
+    verify_events("""
+    let t=new Touch({identifier:4,target:btn});
+    let e=new TouchEvent('touchend',{changedTouches:[t]});
+    let a=new MessageEvent('message',{data:btn});
+    let i=new InputEvent('input',{data:'x',inputType:'insertText'});
+    let p=new ProgressEvent('progress',{loaded:13});
+    [e.changedTouches.item(0)===t,e.changedTouches[0]===t,t.target===btn,a.data===btn,i.data,i.inputType,p.loaded].join(',')
+    """, "true,true,true,true,x,insertText,13")?
+}
+
+test "events: unqualified Window methods" {
+    verify_events("var count=0; addEventListener('b',()=>count++); dispatchEvent(new Event('b')); count", "1")?
+}
+
+test "events: handler attributes compile at first access and keep position" {
+    verify_events("""
+    var log='';
+    btn.addEventListener('dblclick',()=>log+='!');
+    var f=btn.ondblclick;
+    var ok=btn.dispatchEvent(new Event('dblclick',{cancelable:true}));
+    log+ok+(f===btn.ondblclick)
+    """, "dblclick!falsetrue")?
+}
+test "events: reportError and thrown listeners use window.onerror arguments" {
+    verify_events("""
+    var log=''; globalThis.onerror=(m,s,l,c,e)=>{log+=e;return true};
+    globalThis.reportError(42);
+    btn.addEventListener('x',()=>{throw 7});
+    btn.addEventListener('x',()=>log+='!');
+    btn.dispatchEvent(new Event('x'));log
+    ""","427!")?
+}
+
+test "events: parser load events, rejected promises and timeout on the page queue" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("""
+    <script>
+    var log='';
+    document.addEventListener('DOMContentLoaded',()=>log+='D');
+    addEventListener('load',e=>log+=(e.target===document?'L':'?'));
+    onunhandledrejection=e=>{log+=e.reason; e.preventDefault()};
+    Promise.reject('R');
+    const signal=AbortSignal.timeout(0);
+    signal.onabort=()=>log+=signal.reason.name;
+    </script>
+    """, "https://events.test/")
+    p.wait(.Load, 2000)?
+    p.wait(.Function("signal.aborted"), 2000)?
+    let res = p.evaluate("log")?
+    assert res == "\"RDLTimeoutError\""
+}
+test "events: subclass native construction and detached global listener" {
+    verify_events("""
+    class Emitter extends EventTarget { emit(){ this.dispatchEvent(new Event('a')) } }
+    let obj=new Emitter(), log='';
+    obj.addEventListener('a',()=>log+='A'); obj.emit();
+    addEventListener('b',()=>log+='B'); dispatchEvent(new Event('b')); log
+    """, "AB")?
+}
+
+test "events: own non-configurable isTrusted shares one getter in the realm" {
+    verify_events("""
+    const a=Object.getOwnPropertyDescriptor(new Event('a'),'isTrusted');
+    const b=Object.getOwnPropertyDescriptor(new MouseEvent('b'),'isTrusted');
+    a.get===b.get&&!a.configurable&&a.set===undefined
+    ""","true")?
+}
+
+test "events: invalid attribute keeps position, non-callable IDL handler ignores handleEvent" {
+    verify_events("""
+    var log='';
+    btn.addEventListener('click',()=>log+='A');
+    btn.setAttribute('onclick','bad(');btn.onclick;
+    btn.addEventListener('click',()=>log+='C');
+    btn.setAttribute('onclick',"log+='B'");
+    btn.click();
+    btn.onclick={handleEvent(){log+='!'}};
+    btn.click();log
+    ""","ABCAC")?
+}
+test "events: disconnected body handlers forward to Window, unlike ordinary error handlers" {
+    verify_events("""
+    var body=doc.createElement('body');
+    body.setAttribute('onerror','return true');
+    var same=body.onerror===window.onerror && typeof body.onerror==='function';
+    body.removeAttribute('onerror');
+    same && window.onerror===null && new ErrorEvent('error').error===undefined
+    """, "true")?
+}
+
+test "events: disabled controls suppress click() but not MouseEvent preactivation" {
+    verify_events("""
+    let c=doc.createElement('input');c.type='checkbox';c.disabled=true;c.click();
+    let before=c.checked;c.dispatchEvent(new MouseEvent('click'));!before&&c.checked
+    ""","true")?
+}
+test "events: legacy device events must be initialized before dispatch" {
+    verify_events("""
+    const e=doc.createEvent('DeviceOrientationEvent');
+    let caught=false;
+    try{btn.dispatchEvent(e)}catch(ex){caught=ex instanceof DOMException && ex.name==='InvalidStateError'}
+    e.initEvent('deviceorientation');
+    caught && e instanceof DeviceOrientationEvent && btn.dispatchEvent(e)
+    ""","true")?
+}
+
+test "events: HTMLCollection iteration can register listeners on every child" {
+    verify_events("""
+    const root=doc.createElement('div');root.innerHTML='<a></a><b></b>';
+    let count=0;for(let el of root.children){el.onclick=()=>count++;el.click()}
+    count
+    ""","2")?
+}
+
+test "events: timeStamp lies between coarsened performance samples" {
+    verify_events("let before=performance.now();let t=new Event('x').timeStamp;before<=t&&t<=performance.now()", "true")?
+}
+
+test "events: rejectionhandled only for later catches; same-turn handlers suppress reporting" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("""
+    <script>
+    var log='';
+    onunhandledrejection=e=>{log+='R'+e.reason;e.preventDefault()};
+    onrejectionhandled=e=>log+='H'+e.reason;
+    var a=Promise.reject(1), b=Promise.reject(2), c=Promise.reject(3), d=Promise.reject(4);
+    b.catch(()=>{});
+    </script>
+    """, "https://events.test/")
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate("c.catch(()=>{});c.catch(()=>{});")?
+    p.wait_for_function("log.includes('H')", 1000)?
+    assert p.evaluate("log")? == "\"R1R3R4H3\""
+}
+
+test "events: legacy aliases apply only to trusted events without an unprefixed listener" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = rt.eval_script("""
+    var log='';
+    window.addEventListener('webkitAnimationStart',e=>log+=e.type);
+    window.dispatchEvent(new Event('animationstart'));
+    """, "legacy")?
+    assert fire_event(mut rt, WINDOW, "animationstart", true, false, false)
+    let _ = rt.eval_script("window.addEventListener('animationstart',e=>log+=e.type)", "legacy")?
+    assert fire_event(mut rt, WINDOW, "animationstart", true, false, false)
+    let result = rt.eval_script("log", "legacy")?
+    assert rt.to_utf8(result) == "webkitAnimationStartanimationstart"
+}
+
+test "events: slot traversal crosses a closed root even for a non-composed event from light DOM" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let root = rt.host.doc.root
+    let host = rt.host.doc.create_element("div")
+    let slotted = rt.host.doc.create_element("span")
+    let sr = rt.host.doc.create_shadow(host, dom.F_SHADOW_CLOSED)
+    let slot = rt.host.doc.create_element("slot")
+    rt.host.doc.append(root, host)
+    rt.host.doc.append(host, slotted)
+    rt.host.doc.append(sr, slot)
+    let s = wrap_node(mut rt, slot)
+    rt.define_global("slot", s)
+    let light = wrap_node(mut rt, slotted)
+    rt.define_global("light", light)
+    let result = rt.eval_script("""
+    var log='';
+    slot.addEventListener('x',e=>log+=e.composedPath().length);
+    document.addEventListener('x',e=>log+=e.composedPath().length);
+    light.dispatchEvent(new Event('x',{bubbles:true}));log
+    """, "slot")?
+    assert rt.to_utf8(result) == "64"
+}
+
+test "events: relatedTarget prevents delivery past a shadow host shared by both endpoints" {
+    let p = input_page("<div id=h></div>")?
+    defer p.close()
+    let actual = p.evaluate("""
+    var host=document.querySelector('#h'),sr=host.attachShadow({mode:'closed'});
+    var a=document.createElement('a'),b=document.createElement('b'), log='';
+    sr.append(a,b);
+    host.addEventListener('mouseout',()=>log+='H');
+    sr.addEventListener('mouseout',e=>log+=(e.relatedTarget===b&&e.target===a?'S':'?'));
+    var ev=new MouseEvent('mouseout',{relatedTarget:b,bubbles:true,composed:true});
+    a.dispatchEvent(ev);log+(ev.target===null&&ev.relatedTarget===null)
+    """)?
+    assert actual == "\"Strue\""
+}
+
+test "events: mixed-case prefixed handlers and case-sensitive listener types" {
+    verify_events("""
+    var count=0;
+    btn.onwebkitanimationend=()=>count++;
+    btn.addEventListener('webkitanimationend',()=>count+=10);
+    btn.dispatchEvent(new Event('webkitAnimationEnd'));
+    btn.dispatchEvent(new Event('webkitanimationend'));
+    count
+    ""","11")?
+}
+test "events: a shadow relatedTarget retargeted to the target is cleared even on early return" {
+    verify_events("""
+    const e=new FocusEvent('focus',{relatedTarget:inner});
+    parentNode.onfocus=()=>{throw 0};
+    parentNode.dispatchEvent(e);e.target===null&&e.relatedTarget===null
+    ""","true")?
+}
+test "events: listener callbacks and their signal survive collection but removal still takes effect" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = rt.eval_script("""
+    var n=0,c=new AbortController(),t=new EventTarget();
+    t.addEventListener('x',()=>n++,{signal:c.signal});
+    ""","gc")?
+    rt.collect()
+    let _ = rt.eval_script("t.dispatchEvent(new Event('x'));c.abort()", "gc")?
+    rt.collect()
+    assert rt.eval_script("t.dispatchEvent(new Event('x'));n", "gc")? == js.Value.int(1)
+}
+
+test "events: reportError gives the calling script position without running object conversion" {
+    verify_events("""
+    var invoked=false,seen=false;
+    onerror=(msg,url,line,col,error)=>{seen=url==='events.js'&&line>0&&col>0;return true};
+    reportError({toString(){invoked=true}});
+    seen&&!invoked
+    ""","true")?
+}
+
+test "events: detached details dispatch a coalesced asynchronous toggle" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    assert p.evaluate("""
+    var log='',d=document.createElement('details');
+    d.ontoggle=e=>log+=e.oldState+'-'+e.newState;
+    d.setAttribute('open','');d.removeAttribute('open');d.setAttribute('open','');log
+    """)? == "\"\""
+    p.wait_for_function("log.length>0", 500)?
+    assert p.evaluate("log")? == "\"closed-open\""
+}
+
+test "events: error previews preserve data messages without invoking getters" {
+    verify_events("""
+    let log=[], invoked=false;
+    onerror=msg=>{log.push(msg);return true};
+    let e=new Error('details');
+    reportError(e);
+    Object.defineProperty(e,'message',{get(){invoked=true;return 'unsafe'}});
+    reportError(e);
+    !invoked && log[0]==='Uncaught Error: details' && log[1]==='Uncaught Error'
+    ""","true")?
+}
+
+test "events: an uncaught DOMException has its name and message in the event" {
+    verify_events("""
+    let log=[];
+    onerror=msg=>{log.push(msg);return true};
+    reportError(new DOMException('q','AbortError'));
+    reportError(new DOMException('','NotFoundError'));
+    log.join('|')==='Uncaught AbortError: q|Uncaught NotFoundError'
+    ""","true")?
+}
+
+test "events: what is around the target hears one whose related target is there too" {
+    let p = input_page("<div id=g tabindex=0><div id=s tabindex=0><input id=h></div></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        (() => {
+          const by=n=>document.getElementById(n), all=[]; let log=[];
+          by('h').focus();
+          for(const type of ['focusin','focusout','mouseout']) {
+            for(const n of ['h','s','g']) by(n).addEventListener(type,e=>log.push(n+e.relatedTarget.id));
+            addEventListener(type,()=>log.push(type),true);
+          }
+          const say=f=>{log=[]; f(); all.push(log.join(' '))};
+          say(()=>by('s').focus()); say(()=>by('h').focus()); say(()=>by('g').focus());
+          say(()=>by('h').dispatchEvent(new MouseEvent('mouseout',{bubbles:true,relatedTarget:by('s')})));
+          return all.join('; ');
+        })()
+        """)? == "\"focusout hs ss gs focusin sh gh; focusout sh gh focusin hs ss gs; focusout hg sg gg focusin gh; mouseout hs ss gs\""
+}
+
+test "events: one that moves from a shadow tree to its host ends in the tree, and one from an assigned node does not" {
+    let p = input_page("<div id=g><div id=host><b id=light></b></div></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        (() => {
+          const by=n=>document.getElementById(n), host=by('host'), root=host.attachShadow({mode:'open'}), all=[]; let log=[];
+          root.innerHTML='<p id=around><slot id=slot></slot></p><i id=inner></i>';
+          const around=root.getElementById('around'), slot=root.getElementById('slot'), inner=root.getElementById('inner');
+          for(const n of [by('light'),slot,around,inner,host,by('g')]) n.addEventListener('mouseout',e=>log.push(n.id+'<'+e.relatedTarget.id));
+          root.addEventListener('mouseout',e=>log.push('root<'+e.relatedTarget.id));
+          for(const composed of [true,false]) {
+            const say=(n,to)=>{log=[]; n.dispatchEvent(new MouseEvent('mouseout',{bubbles:true,composed,relatedTarget:to})); all.push(log.join(' '))};
+            say(inner,host); say(inner,by('g')); say(inner,around); say(by('light'),host); say(by('light'),around); say(by('light'),by('g'));
+          }
+          return all.join('; ');
+        })()
+        """)? == "\"inner<host root<host; inner<g root<g host<g g<g; inner<around root<around; light<host slot<host around<host root<host host<host g<host; light<host slot<around around<around root<around host<host g<host; light<g slot<g around<g root<g host<g g<g; inner<host root<host; inner<g root<g; inner<around root<around; light<host slot<host around<host root<host host<host g<host; light<host slot<around around<around root<around host<host g<host; light<g slot<g around<g root<g host<g g<g\""
+}

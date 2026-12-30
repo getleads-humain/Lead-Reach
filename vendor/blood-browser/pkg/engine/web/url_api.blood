@@ -1,0 +1,385 @@
+namespace web
+
+pub struct URL {
+    pub data: std.url.Url = std.url.Url { text: "", scheme: "", userinfo: "", host: "", port: .None, path: "", query: .None, fragment: .None }
+    pub params: js.Value = js.UNDEFINED
+}
+
+pub struct URLSearchParams {
+    pub pairs: Vec<(str, str)> = []
+    pub owner: js.Value = js.UNDEFINED
+}
+
+pub fn URL.trace(x: URL, mut m: Trace) { m.value(x.params) }
+pub fn URLSearchParams.trace(x: URLSearchParams, mut m: Trace) { m.value(x.owner) }
+
+// Validate the base before resolving even an absolute reference: parsing
+// serializes Unicode hosts to ASCII, which loses the original context.
+priv fn url_resolve(parent: str, input: str) -> Option<std.url.Url> {
+    let base_url = (try std.url.parse(parent)).ok()?
+    if !valid_url_context(parent,base_url,"") { return .None }
+    let u = (try base_url.resolve(input)).ok()?
+    if !valid_url_context(input,u,base_url.scheme) { return .None }
+    .Some(move u)
+}
+
+priv fn url_read(input: str, parent: Option<str>) -> Option<std.url.Url> {
+    if parent is .Some(p) { return url_resolve(p,input) }
+    let u = (try std.url.parse(input)).ok()?
+    if !valid_url_context(input,u,"") { return .None }
+    .Some(move u)
+}
+
+pub fn URL_parse(mut rt: js.Runtime, input: str, parent: Option<str>) -> Handle {
+    match move url_read(input, parent) {
+        .Some(data) => add_url(mut rt, URL { data: move data })
+        .None => NO_HANDLE
+    }
+}
+
+pub fn URL_can_parse(input: str, parent: Option<str>) -> bool { url_read(input, parent).is_some() }
+
+pub fn URL_new(mut rt: js.Runtime, input: str, parent: Option<str>) -> Handle fails { js.Throw } {
+    let h = URL_parse(mut rt, input, parent)
+    if h.ix == NO_HANDLE.ix {
+        let base_ok = if parent is .Some(p) { (try std.url.parse(p)) is .Ok(_) } else { true }
+        fail rt.type_error(if base_ok { "Invalid URL" } else { "Invalid base URL" })
+    }
+    h
+}
+
+pub fn URL_href(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url.at[this.ix].data.href() }
+pub fn URL_to_json(rt: js.Runtime, this: Handle) -> str { URL_href(rt, this) }
+pub fn URL_origin(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url.at[this.ix].data.origin() }
+pub fn URL_protocol(rt: js.Runtime, this: Handle) -> str { "${rt.host.slots.url.at[this.ix].data.scheme}:" }
+pub fn URL_username(rt: js.Runtime, this: Handle) -> str { base.own(rt.host.slots.url.at[this.ix].data.username()) }
+pub fn URL_password(rt: js.Runtime, this: Handle) -> str { base.own(rt.host.slots.url.at[this.ix].data.password()) }
+pub fn URL_hostname(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url.at[this.ix].data.host.clone() }
+pub fn URL_port(rt: js.Runtime, this: Handle) -> str {
+    if rt.host.slots.url.at[this.ix].data.port is .Some(n) { "$n" } else { "" }
+}
+pub fn URL_host(rt: js.Runtime, this: Handle) -> str {
+    let name = URL_hostname(rt, this)
+    if rt.host.slots.url.at[this.ix].data.port is .Some(n) { "$name:$n" } else { name }
+}
+pub fn URL_pathname(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url.at[this.ix].data.path.clone() }
+pub fn URL_search(rt: js.Runtime, this: Handle) -> str {
+    if rt.host.slots.url.at[this.ix].data.query is .Some(s) && !s.is_empty() { "?$s" } else { "" }
+}
+pub fn URL_hash(rt: js.Runtime, this: Handle) -> str {
+    if rt.host.slots.url.at[this.ix].data.fragment is .Some(s) && !s.is_empty() { "#$s" } else { "" }
+}
+
+priv fn url_replace(mut rt: js.Runtime, h: Handle, move u: std.url.Url) {
+    let p = unwrap(rt, rt.host.slots.url.at[h.ix].params)
+    if p.cls == CLS_URL_SEARCH_PARAMS {
+        rt.host.slots.url_search_params.at[p.ix].pairs = url_pairs(u.query ?? "")
+    }
+    rt.host.slots.url.at[h.ix].data = move u
+}
+
+pub fn URL_set_href(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } {
+    let .Some(u) = url_read(s,.None) else { fail rt.type_error("Invalid URL") }
+    url_replace(mut rt, this, move u)
+}
+
+priv fn url_special(s: str) -> bool { s is "https" | "http" | "wss" | "ws" | "file" | "ftp" }
+
+priv fn url_credential(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c <= 32 || c >= 127 || c is '"' | '#' | '<' | '>' | '?' | 96 | '{' | '}' | '/' | ':' | ';' | '=' | '@' | '[' | 92 | ']' | '^' | '|' {
+            let t: str = ""
+            t.push_scalar(c)
+            std.url.encode_component(mut out, t)
+        } else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// Setters run with a parser state override. Escape delimiters that must not
+/// switch states, and preserve the distinction between absent and empty.
+priv fn url_edit(u: std.url.Url, key: str, val: str) -> Option<std.url.Url> {
+    let authority = u.text.starts_with("${u.scheme}://")
+    let opaque = !authority && !u.path.starts_with("/")
+    let scheme = u.scheme.clone()
+    let host = u.host.clone()
+    let user = base.own(u.username())
+    let pass = base.own(u.password())
+    let port = if u.port is .Some(n) { ":$n" } else { "" }
+    let path = u.path.clone()
+    let query = if u.query is .Some(s) { "?$s" } else { "" }
+    let hash = if u.fragment is .Some(s) { "#$s" } else { "" }
+    let v = val.replace("\n","").replace("\r","").replace("\t","")
+    match key {
+        "protocol" => {
+            let end = v.find(":") ?? v.len()
+            if !valid_scheme(v[..end]) { return .None }
+            scheme = std.text.ascii_lower_str(base.own(v[..end]))
+            if url_special(scheme) != url_special(u.scheme) || scheme == "file" && (!u.userinfo.is_empty() || u.port.is_some()) || u.scheme == "file" && u.host.is_empty() { return .None }
+        }
+        "username" | "password" | "port" => {
+            if host.is_empty() || scheme == "file" { return .None }
+            if key == "username" { user = url_credential(val) }
+            else if key == "password" { pass = url_credential(val) }
+            else {
+                let i: u64 = 0
+                while i < v.len() && v.byte(i) >= '0' && v.byte(i) <= '9' { i += 1 }
+                if i > 0 { port = ":${v[..i]}" }
+                else if val.is_empty() { port = "" }
+            }
+        }
+        "host" | "hostname" => {
+            if opaque { return .None }
+            let end = v.len()
+            let split = v.len()
+            let bracket = false
+            for i in 0..v.len() {
+                let c = v.byte(i)
+                if c is '/' | '?' | '#' || c == 92 && url_special(scheme) { end = i; break }
+                if c == '@' { return .None }
+                if c == '[' { bracket = true }
+                if c == ']' { bracket = false }
+                if c == ':' && !bracket { split = i; break }
+            }
+            if split < end {
+                if key == "hostname" || scheme == "file" || split == 0 { return .None }
+                let i = split + 1
+                while i < end && v.byte(i) >= '0' && v.byte(i) <= '9' { i += 1 }
+                if i > split + 1 && (std.num.parse_u64(v[split+1..i]) ?? 65536) <= 65535 { port = base.own(v[split..i]) }
+                end = split
+            }
+            if end == 0 && (url_special(scheme) && scheme != "file" || !port.is_empty() || !u.userinfo.is_empty()) { return .None }
+            host = base.own(v[..end])
+            authority = true
+        }
+        "pathname" => {
+            if opaque { return .None }
+            path = v.replace("?", "%3F").replace("#", "%23")
+            if !path.starts_with("/") && !(url_special(scheme) && path.starts_with("\\")) && (!path.is_empty() || !authority) { path = "/$path" }
+        }
+        "search" => {
+            query = v.replace("#", "%23")
+            if !val.is_empty() && !val.starts_with("?") { query = "?$query" }
+        }
+        "hash" => {
+            hash = v.clone()
+            if !val.is_empty() && !val.starts_with("#") { hash = "#$hash" }
+        }
+        _ => return .None
+    }
+    let s = "$scheme:"
+    if authority {
+        s.push("//")
+        if !user.is_empty() || !pass.is_empty() {
+            s.push(user)
+            if !pass.is_empty() { s.push(":$pass") }
+            s.push("@")
+        }
+        s.push(host)
+        s.push(port)
+    } else if path.starts_with("//") { s.push("/.") }
+    s.push(path)
+    s.push(query)
+    s.push(hash)
+    // Parsing a full URL strips trailing spaces; state overrides encode them.
+    if !hash.is_empty() || !query.is_empty() || !opaque {
+        let i = s.len()
+        while i > 0 && s.byte(i - 1) <= 32 { i -= 1 }
+        if i < s.len() {
+            let tail: str = ""
+            for j in i..s.len() {
+                tail.push("%")
+                tail.push_scalar(std.enc.hex_digit_upper((s.byte(j) >> 4).to_u64()).to_u32())
+                tail.push_scalar(std.enc.hex_digit_upper((s.byte(j) & 15).to_u64()).to_u32())
+            }
+            s = "${s[..i]}$tail"
+        }
+    }
+    let edited = (try std.url.parse(s)).ok()?
+    if key is "host" | "hostname" && url_special(scheme) && edited.host.contains("xn--") &&
+        unicode_host(host) && !valid_domain_context(edited.host) { return .None }
+    .Some(move edited)
+}
+
+priv fn url_set(mut rt: js.Runtime, h: Handle, key: str, s: str) {
+    let result = url_edit(rt.host.slots.url.at[h.ix].data, key, s)
+    if move result is .Some(u) { url_replace(mut rt, h, move u) }
+}
+
+pub fn URL_set_protocol(mut rt: js.Runtime, this: Handle, s: str) { url_set(mut rt, this, "protocol", s) }
+pub fn URL_set_username(mut rt: js.Runtime, this: Handle, s: str) { url_set(mut rt, this, "username", s) }
+pub fn URL_set_password(mut rt: js.Runtime, this: Handle, s: str) { url_set(mut rt, this, "password", s) }
+pub fn URL_set_host(mut rt: js.Runtime, this: Handle, s: str) { url_set(mut rt, this, "host", s) }
+pub fn URL_set_hostname(mut rt: js.Runtime, this: Handle, s: str) { url_set(mut rt, this, "hostname", s) }
+pub fn URL_set_port(mut rt: js.Runtime, this: Handle, s: str) { url_set(mut rt, this, "port", s) }
+pub fn URL_set_pathname(mut rt: js.Runtime, this: Handle, s: str) { url_set(mut rt, this, "pathname", s) }
+pub fn URL_set_search(mut rt: js.Runtime, this: Handle, s: str) { url_set(mut rt, this, "search", s) }
+pub fn URL_set_hash(mut rt: js.Runtime, this: Handle, s: str) { url_set(mut rt, this, "hash", s) }
+
+pub fn URL_search_params(mut rt: js.Runtime, this: Handle) -> Handle {
+    let old = unwrap(rt, rt.host.slots.url.at[this.ix].params)
+    if old.cls == CLS_URL_SEARCH_PARAMS { return Handle { ix: old.ix } }
+    let owner = wrap_url(mut rt, this)
+    let pairs = url_pairs(rt.host.slots.url.at[this.ix].data.query ?? "")
+    let p = add_url_search_params(mut rt, URLSearchParams { pairs: move pairs, owner })
+    let wrapper = wrap_url_search_params(mut rt, p)
+    rt.host.slots.url.at[this.ix].params = wrapper
+    p
+}
+
+priv fn url_hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    let b = std.text.ascii_lower(c)
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    16
+}
+
+priv fn url_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            let hi = url_hex(s.byte(i + 1))
+            let lo = url_hex(s.byte(i + 2))
+            if hi < 16 && lo < 16 { out.push_byte(hi * 16 + lo); i += 3; continue }
+        }
+        out.push_byte(if b == '+' { 32 } else { b })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn url_pairs(s: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let pos: u64 = 0
+    while pos < s.len() {
+        let end = s.find_from("&", pos) ?? s.len()
+        if pos < end {
+            let part: view str = s[pos..end]
+            let i = part.find("=") ?? part.len()
+            out.push((url_unescape(part[..i]), if i < part.len() { url_unescape(part[i+1..]) } else { "" }))
+        }
+        pos = end + 1
+    }
+    out
+}
+
+pub fn URLSearchParams_new(mut rt: js.Runtime, move init: SearchParamsInit) -> Handle fails { js.Throw } {
+    let pairs: Vec<(str, str)> = []
+    match move init {
+        .Usv(s) => pairs = if s.starts_with("?") { url_pairs(s[1..]) } else { url_pairs(s) }
+        .UsvRecord(items) => {
+            // Conversion to USVString may collapse different property keys.
+            let index: Map<str,u64> = Map.new()
+            for item in move items {
+                if index.lookup(item.0) is .Some(i) { pairs[i] = move item }
+                else { index.insert(item.0.clone(),pairs.len()); pairs.push(move item) }
+            }
+        }
+        .UsvListList(items) => {
+            for pair in items {
+                if pair.len() != 2 { fail rt.type_error("Expected a sequence of pairs") }
+                pairs.push((pair[0].clone(), pair[1].clone()))
+            }
+        }
+    }
+    add_url_search_params(mut rt, URLSearchParams { pairs: move pairs })
+}
+
+pub fn URLSearchParams_size(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.url_search_params.at[this.ix].pairs.len().to_u32() }
+pub fn URLSearchParams_pair_at(rt: js.Runtime, this: Handle, i: u32) -> Option<(str, str)> {
+    rt.host.slots.url_search_params.at[this.ix].pairs.get_cloned(i.to_u64())
+}
+pub fn URLSearchParams_to_string(rt: js.Runtime, this: Handle) -> str {
+    let s: str = ""
+    for pair in rt.host.slots.url_search_params.at[this.ix].pairs {
+        if !s.is_empty() { s.push("&") }
+        std.url.encode_form(mut s, pair.0)
+        s.push("=")
+        std.url.encode_form(mut s, pair.1)
+    }
+    s
+}
+priv fn params_update(mut rt: js.Runtime, p: Handle) {
+    let r = unwrap(rt, rt.host.slots.url_search_params.at[p.ix].owner)
+    if r.cls != CLS_URL { return }
+    let s = URLSearchParams_to_string(rt, p)
+    let result = url_edit(rt.host.slots.url.at[r.ix].data, "search", s)
+    if move result is .Some(u) { rt.host.slots.url.at[r.ix].data = move u }
+}
+
+pub fn URLSearchParams_append(mut rt: js.Runtime, this: Handle, move name: str, move value: str) {
+    rt.host.slots.url_search_params.at[this.ix].pairs.push((move name, move value))
+    params_update(mut rt, this)
+}
+pub fn URLSearchParams_set(mut rt: js.Runtime, this: Handle, name: str, value: str) {
+    let pairs = std.mem.replace(mut rt.host.slots.url_search_params.at[this.ix].pairs, [])
+    let found = false
+    for p in move pairs {
+        if p.0 != name { rt.host.slots.url_search_params.at[this.ix].pairs.push(move p) }
+        else if !found {
+            rt.host.slots.url_search_params.at[this.ix].pairs.push((base.own(name), base.own(value)))
+            found = true
+        }
+    }
+    if !found { rt.host.slots.url_search_params.at[this.ix].pairs.push((base.own(name), base.own(value))) }
+    params_update(mut rt, this)
+}
+priv fn params_match(p: (str, str), name: str, value: Option<str>) -> bool {
+    p.0 == name && (value.is_none() || value is .Some(v) && p.1 == v)
+}
+pub fn URLSearchParams_delete(mut rt: js.Runtime, this: Handle, name: str, value: Option<str>) {
+    rt.host.slots.url_search_params.at[this.ix].pairs.retain { p => !params_match(p, name, value) }
+    params_update(mut rt, this)
+}
+pub fn URLSearchParams_get(rt: js.Runtime, this: Handle, name: str) -> Option<str> {
+    for p in rt.host.slots.url_search_params.at[this.ix].pairs {
+        if p.0 == name { return .Some(p.1.clone()) }
+    }
+    .None
+}
+pub fn URLSearchParams_get_all(rt: js.Runtime, this: Handle, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in rt.host.slots.url_search_params.at[this.ix].pairs {
+        if p.0 == name { out.push(p.1.clone()) }
+    }
+    out
+}
+pub fn URLSearchParams_has(rt: js.Runtime, this: Handle, name: str, value: Option<str>) -> bool {
+    for p in rt.host.slots.url_search_params.at[this.ix].pairs {
+        if params_match(p, name, value) { return true }
+    }
+    false
+}
+
+// Code points above the BMP start with a surrogate in UTF-16, before U+E000.
+priv fn params_key(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c >= 0xe000 && c <= 0xffff { out.push_scalar(0x10ffff); out.push_scalar(c) }
+        else if c == 0x10ffff { out.push_scalar(c); out.push_scalar(0) }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+pub fn URLSearchParams_sort(mut rt: js.Runtime, this: Handle) {
+    let pairs = std.mem.replace(mut rt.host.slots.url_search_params.at[this.ix].pairs, [])
+    let order: Vec<(str, u64)> = []
+    for i in 0..pairs.len() { order.push((params_key(pairs[i].0), i)) }
+    order.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { std.text.cmp(a.0, b.0) } }
+    for k in order {
+        rt.host.slots.url_search_params.at[this.ix].pairs.push(std.mem.replace(mut pairs[k.1], ("", "")))
+    }
+    params_update(mut rt, this)
+}
+
+priv fn valid_scheme(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = std.text.ascii_lower(s.byte(i))
+        if !(b >= 'a' && b <= 'z' || i != 0 && (b >= '0' && b <= '9' || b is '+' | '-' | '.')) { return false }
+    }
+    true
+}

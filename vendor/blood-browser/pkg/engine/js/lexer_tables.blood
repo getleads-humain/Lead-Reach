@@ -1,0 +1,181 @@
+/// Token kinds and the names every parse starts with. The order matters, as the comments say.
+namespace js.parse
+
+// Kinds up to T_ARROW can't continue an expression, so parsers return early on them.
+
+priv const T_EOF: u8 = 0
+priv const T_SEMI: u8 = 1
+priv const T_COMMA: u8 = 2
+priv const T_RPAREN: u8 = 3
+priv const T_RBRACK: u8 = 4
+priv const T_RBRACE: u8 = 5
+priv const T_COLON: u8 = 6
+priv const T_ARROW: u8 = 7
+priv const T_ASSIGN: u8 = 8
+priv const T_ADD_A: u8 = 9
+priv const T_SUB_A: u8 = 10
+priv const T_MUL_A: u8 = 11
+priv const T_DIV_A: u8 = 12
+priv const T_MOD_A: u8 = 13
+priv const T_EXP_A: u8 = 14
+priv const T_SHL_A: u8 = 15
+priv const T_SHR_A: u8 = 16
+priv const T_USHR_A: u8 = 17
+priv const T_AND_A: u8 = 18
+priv const T_OR_A: u8 = 19
+priv const T_XOR_A: u8 = 20
+priv const T_LAND_A: u8 = 21
+priv const T_LOR_A: u8 = 22
+priv const T_NULLISH_A: u8 = 23
+priv const T_QUESTION: u8 = 24
+priv const T_NULLISH: u8 = 25
+priv const T_LOR: u8 = 26
+priv const T_LAND: u8 = 27
+priv const T_BOR: u8 = 28
+priv const T_BXOR: u8 = 29
+priv const T_BAND: u8 = 30
+priv const T_EQ: u8 = 31
+priv const T_NE: u8 = 32
+priv const T_SEQ: u8 = 33
+priv const T_SNE: u8 = 34
+priv const T_LT: u8 = 35
+priv const T_LE: u8 = 36
+priv const T_GT: u8 = 37
+priv const T_GE: u8 = 38
+priv const T_SHL: u8 = 39
+priv const T_SHR: u8 = 40
+priv const T_USHR: u8 = 41
+priv const T_ADD: u8 = 42
+priv const T_SUB: u8 = 43
+priv const T_MUL: u8 = 44
+priv const T_DIV: u8 = 45
+priv const T_MOD: u8 = 46
+priv const T_EXP: u8 = 47
+priv const T_LPAREN: u8 = 48
+priv const T_LBRACK: u8 = 49
+priv const T_LBRACE: u8 = 50
+priv const T_DOT: u8 = 51
+priv const T_OPTDOT: u8 = 52
+priv const T_ELLIPSIS: u8 = 53
+priv const T_NOT: u8 = 54
+priv const T_TILDE: u8 = 55
+priv const T_INC: u8 = 56
+priv const T_DEC: u8 = 57
+priv const T_BACKTICK: u8 = 58
+priv const T_NUM: u8 = 59
+priv const T_BIGINT: u8 = 60
+priv const T_STR: u8 = 61
+priv const T_PRIVATE: u8 = 62
+priv const T_ESCKW: u8 = 63
+priv const T_NAME: u8 = 64
+/// A reserved word is T_KEYWORD plus its index into the seeded names.
+priv const T_KEYWORD: u8 = 72
+priv const K_BREAK: u8 = 72
+priv const K_CASE: u8 = 73
+priv const K_CATCH: u8 = 74
+priv const K_CLASS: u8 = 75
+priv const K_CONST: u8 = 76
+priv const K_CONTINUE: u8 = 77
+priv const K_DEBUGGER: u8 = 78
+priv const K_DEFAULT: u8 = 79
+priv const K_DELETE: u8 = 80
+priv const K_DO: u8 = 81
+priv const K_ELSE: u8 = 82
+priv const K_ENUM: u8 = 83
+priv const K_EXPORT: u8 = 84
+priv const K_EXTENDS: u8 = 85
+priv const K_FALSE: u8 = 86
+priv const K_FINALLY: u8 = 87
+priv const K_FOR: u8 = 88
+priv const K_FUNCTION: u8 = 89
+priv const K_IF: u8 = 90
+priv const K_IMPORT: u8 = 91
+priv const K_IN: u8 = 92
+priv const K_INSTANCEOF: u8 = 93
+priv const K_NEW: u8 = 94
+priv const K_NULL: u8 = 95
+priv const K_RETURN: u8 = 96
+priv const K_SUPER: u8 = 97
+priv const K_SWITCH: u8 = 98
+priv const K_THIS: u8 = 99
+priv const K_THROW: u8 = 100
+priv const K_TRUE: u8 = 101
+priv const K_TRY: u8 = 102
+priv const K_TYPEOF: u8 = 103
+priv const K_VAR: u8 = 104
+priv const K_VOID: u8 = 105
+priv const K_WHILE: u8 = 106
+priv const K_WITH: u8 = 107
+
+// Indexes into `strs` that every program has. Reserved words come first, then the words reserved
+// only in some code.
+priv const N_RESERVED: u32 = 36
+/// Below this and at or above N_RESERVED: reserved in strict code.
+priv const N_STRICT_END: u32 = 45
+/// Names below this need a look before they can be an identifier.
+priv const N_SPECIAL_END: u32 = 48
+priv const N_DEFAULT: u32 = 7
+priv const N_THIS: u32 = 27
+priv const N_LET: u32 = 38
+priv const N_STATIC: u32 = 43
+priv const N_YIELD: u32 = 44
+priv const N_AWAIT: u32 = 45
+priv const N_EVAL: u32 = 46
+priv const N_ARGUMENTS: u32 = 47
+priv const N_ASYNC: u32 = 48
+priv const N_OF: u32 = 49
+priv const N_GET: u32 = 50
+priv const N_SET: u32 = 51
+priv const N_FROM: u32 = 52
+priv const N_AS: u32 = 53
+priv const N_USING: u32 = 54
+priv const N_TARGET: u32 = 55
+priv const N_META: u32 = 56
+priv const N_CONSTRUCTOR: u32 = 57
+priv const N_PROTOTYPE: u32 = 58
+priv const N_PROTO: u32 = 59
+priv const N_EMPTY: u32 = 60
+priv const N_NEW_TARGET: u32 = 61
+priv const N_CALLEE: u32 = 62
+priv const N_DEFAULT_BINDING: u32 = 63
+priv const N_USE_STRICT: u32 = 64
+priv const N_PRIV_CONSTRUCTOR: u32 = 65
+priv const N_UNDEFINED: u32 = 66
+priv const N_SOURCE: u32 = 67
+priv const N_DEFER: u32 = 68
+/// The seeded names, one a line.
+priv const SEEDS: str = "break\ncase\ncatch\nclass\nconst\ncontinue\ndebugger\ndefault\ndelete\ndo\nelse\nenum\nexport\nextends\nfalse\nfinally\nfor\nfunction\nif\nimport\nin\ninstanceof\nnew\nnull\nreturn\nsuper\nswitch\nthis\nthrow\ntrue\ntry\ntypeof\nvar\nvoid\nwhile\nwith\nimplements\ninterface\nlet\npackage\nprivate\nprotected\npublic\nstatic\nyield\nawait\neval\narguments\nasync\nof\nget\nset\nfrom\nas\nusing\ntarget\nmeta\nconstructor\nprototype\n__proto__\n\nnew.target\n%callee\n*default*\nuse strict\n#constructor\nundefined\nsource\ndefer\n"
+/// Binding power of a binary operator, by token kind; 0 for everything else.
+priv const PREC: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7,
+    7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 11, 11, 11, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+/// `js.ast.Binary` as a number, for operators and their assignments.
+priv const BINARY: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 10, 11, 9, 12,
+    13, 14, 15, 16, 17, 18, 19, 6, 7, 8, 0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 21, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+/// What a token starting with a byte is: 1 identifier, 2 digit, 3 space, 4 line end, 5 quote,
+/// 6 beyond ASCII, 0 look closer, 16 and up a token of its own.
+priv const CLASS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 4, 3, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    3, 0, 5, 0, 1, 0, 0, 5, 64, 19, 0, 0, 18, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 22, 17, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 65, 0, 20, 0, 1,
+    74, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 66, 0, 21, 71, 0,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+]

@@ -1,0 +1,477 @@
+/// The worker processes: starting them ahead of time, giving each one job at a time, and ending the
+/// ones that crash, run out of time or grow too large. Runs on its caller's poller and never blocks,
+/// so the service and the command line's many-URL mode share it.
+namespace app
+
+pub struct PoolConfig {
+    /// Program to start. "" is this executable.
+    pub exe: str = ""
+    pub size: u64 = 4
+    pub warm: bool = false
+    pub max_output: u64 = 134_217_728
+    /// Resident bytes at which a worker is ended.
+    pub memory: u64 = 1_073_741_824
+    /// A worker is replaced after this many pages.
+    pub max_pages: u64 = 200
+}
+
+/// The interpreter weighs the whole process, including retained allocator
+/// pages. A higher supervisor limit doesn't raise that budget. Keep at least
+/// half the supervisor budget free. Leave three quarters of the process
+/// budget for a new heap, its parser and the native page it creates.
+pub fn PoolConfig.recycle(c: PoolConfig, pages: u64, rss: u64) -> bool {
+    pages >= c.max_pages || rss > std.num.min(c.memory / 2, js.PAGE_LIMIT / 4)
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkerState { Empty, Starting, Idle, Busy, Dying }
+
+pub struct Worker {
+    pub state: WorkerState = .Empty
+    pub pid: i32 = 0
+    pub fd: i32 = -1
+    /// Changes each time the slot gets a new process, so a late event for the old one is recognised.
+    pub gen: u64 = 0
+    pub pages: u64 = 0
+    /// The caller's name for the job it has.
+    pub ticket: u64 = 0
+    pub deadline: u64 = 0
+    sample:Activity = Activity {}
+    pub idle_since: u64 = 0
+    pub started: u64 = 0
+    pub rss: u64 = 0
+    pub raw:bool = false
+    relay:Relay = Relay {}
+    tx: std.bytes.Bytes
+    tx_at: u64 = 0
+    rx: std.bytes.Bytes
+}
+
+/// How a job ended.
+pub enum End {
+    Answer(Output)
+    /// The process ended by itself; the text says how.
+    Crashed(str)
+    TimedOut
+    Memory(u64)
+    TooLarge
+}
+
+pub struct Finished { relay:Relay = Relay {}, pub ticket: u64, pub end: End, pub pid: i32 }
+
+@derive(Copy)
+pub struct PoolStats {
+    pub started: u64 = 0, pub crashed: u64 = 0, pub timed_out: u64 = 0, pub memory: u64 = 0
+    pub cancelled: u64 = 0, pub recycled: u64 = 0, pub spawn_failed: u64 = 0
+}
+
+pub struct Pool {
+    pub config: PoolConfig
+    pub workers: Vec<Worker>
+    /// Killed processes we still have to wait for.
+    dead: Vec<i32>
+    pub finished: Vec<Finished>
+    pub stats: PoolStats
+    env: Vec<str>
+    /// Deaths before a worker said it was up, in a row: starting backs off.
+    flops: u64
+    retry_at: u64
+    next_look: u64
+    page_size: u64
+    scratch: std.bytes.Bytes
+}
+
+/// Poll tokens for workers have this bit; the caller's must not.
+pub const WORKER_TOKEN: u64 = 0x8000_0000_0000_0000
+
+/// Variables a page process has no business seeing.
+priv const HIDDEN_ENV: [str; 4] = ["BLOOD_BROWSER_TOKEN=", "CREDENTIALS_DIRECTORY=", "NOTIFY_SOCKET=", "INVOCATION_ID="]
+
+pub fn Pool.new(move config: PoolConfig) -> Pool needs { std.sys.ProcSys, Sys } {
+    let env: Vec<str> = []
+    for e in std.sys.inherited_env() {
+        let hide = false
+        for h in HIDDEN_ENV { if e.starts_with(h) { hide = true } }
+        if !hide { env.push(e.clone()) }
+    }
+    let workers: Vec<Worker> = []
+    for _i in 0..config.size { workers.push(Worker { tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }) }
+    Pool {
+        config: move config, workers, dead: [], finished: [], stats: PoolStats {}, env, flops: 0, retry_at: 0, next_look: 0
+        page_size: Sys.getpagesize().to_u64(), scratch: std.bytes.Bytes.zeroed(262_144)
+    }
+}
+
+priv fn token_of(slot: u64, gen: u64) -> std.sys.Token { std.sys.Token { raw: WORKER_TOKEN | ((gen & 0xFFFF_FFFF) << 24) | slot } }
+
+pub fn count(p: Pool, s: WorkerState) -> u64 {
+    let n: u64 = 0
+    for w in p.workers { if w.state == s { n += 1 } }
+    n
+}
+
+/// Starts one process on a fresh socket pair and returns its pid and our end.
+priv fn start_process(p: Pool) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
+    spawn_page(p.config.exe, ["blood-browser", WORKER_ARG, "${p.config.max_output}", "${p.config.memory * 4 + 2_147_483_648}", if p.config.warm { "warm" } else { "fresh" }], p.env)?
+}
+
+/// Starts `program` ("" is this executable) with its end of a socket pair as descriptor 0.
+priv fn spawn_page(program: str, argv: Vec<str>, env: Vec<str>) -> (i32, i32) needs { std.os.Libc, std.sys.ProcSys, std.sys.Process, Sys } fails { std.os.Errno } {
+    let own = program == ""
+    // Through /proc the kernel starts the very file we run, even if an upgrade has replaced it on disk.
+    let exe: str = if !own { program.clone() } else if std.os.target() is .Linux { "/proc/self/exe" } else { std.sys.Process.self_path() ?? "" }
+    let (ours, theirs) = std.os.unix_pair()?
+    let our_raw = std.os.into_raw(move ours)
+    let their_raw = std.os.into_raw(move theirs)
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let rc: i32 = 0
+    // On macOS a large send on a Unix socket can block despite MSG_DONTWAIT.
+    // Keep the parent free to drain replies while the child reads a command.
+    if std.os.target() is .MacOs {
+        std.os.fcntl_nonblocking(our_raw, true) catch { std.os.Errno { code } => { rc = code } }
+    }
+    if rc == 0 { rc = std.sys.ProcSys.actions_init(mut actions) }
+    if rc == 0 {
+        rc = std.sys.ProcSys.actions_dup(mut actions, their_raw, 0)
+        if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_WRONLY, 0) }
+        // A renderer trap or console diagnostic must not put page data in server logs.
+        if rc == 0 { rc = std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0) }
+        if rc == 0 {
+            rc = try { std.sys.ProcSys.spawn_attrs(mut pid, exe, .Some(actions), .None, argv, env)? } catch { std.os.Errno { code } => code }
+        }
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    }
+    let _ = Sys.close(their_raw)
+    if rc != 0 {
+        let _ = Sys.close(our_raw)
+        fail std.os.Errno { code: rc }
+    }
+    (pid.value, our_raw)
+}
+
+/// Fills empty slots. After a process that died before it was up, waits longer each time, to 5 s.
+pub fn Pool.fill(mut p: Pool, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let now = std.perf.now_ns()
+    if now < p.retry_at { return }
+    for i in 0..p.config.size {
+        if !(p.workers[i].state is .Empty) { continue }
+        try {
+            let (pid, fd) = start_process(p)?
+            let gen = p.workers[i].gen + 1
+            p.workers[i] = Worker { state: .Starting, pid, fd, gen, started: now, tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }
+            p.stats.started += 1
+            std.sys.Poll.register(mut poller, fd, token_of(i, gen), std.sys.Interest.of(.Readable))?
+        } catch {
+            std.os.Errno { code } => { spawn_flop(mut p, now, "error $code"); return }
+            std.sys.IoError { .. } => { p.end_worker(mut poller, i); spawn_flop(mut p, now, "the poller refused it"); return }
+        }
+    }
+}
+
+priv fn spawn_flop(mut p: Pool, now: u64, why: str) needs { std.sys.Stdio } {
+    p.stats.spawn_failed += 1
+    p.flops += 1
+    let wait = std.num.min(5_000_000_000, 50_000_000 << std.num.min(p.flops, 8))
+    p.retry_at = now + wait
+    if p.flops < 4 || p.flops % 32 == 0 { std.sys.Stdio.eprintln("{\"event\":\"spawn_failed\",\"reason\":\"$why\",\"retry_ms\":${wait / 1_000_000}}") }
+}
+
+/// Kills the process in `slot` and frees the slot. Says nothing about its job.
+pub fn Pool.end_worker(mut p: Pool, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    release_relay(mut p.workers[slot].relay)
+    let pid = p.workers[slot].pid
+    let fd = p.workers[slot].fd
+    if fd >= 0 {
+        std.sys.Poll.deregister(mut poller, fd) ?? ()
+        let _ = Sys.close(fd)
+    }
+    if pid > 0 {
+        let _ = std.sys.ProcSys.kill(pid, 9)
+        p.dead.push(pid)
+    }
+    let gen = p.workers[slot].gen
+    p.workers[slot] = Worker { gen, tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }
+}
+
+/// An idle worker, the one used least so that all of them warm up.
+pub fn Pool.idle(p: Pool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let pages: u64 = 0
+    for i in 0..p.workers.len() {
+        if p.workers[i].state is .Idle && (best.is_none() || p.workers[i].pages < pages) { best = .Some(i); pages = p.workers[i].pages }
+    }
+    best
+}
+
+/// Gives `job` (as `Job.encode` wrote it) to the idle worker in `slot`. It's killed at `deadline`.
+pub fn Pool.give(mut p: Pool, mut poller: std.sys.Poller, slot: u64, ticket: u64, job: [u8], deadline: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    p.workers[slot].state = .Busy
+    p.workers[slot].ticket = ticket
+    p.workers[slot].deadline = deadline
+    p.workers[slot].tx.clear()
+    p.workers[slot].tx.push_u32_le(job.len().to_u32())
+    p.workers[slot].tx.push_bytes(job)
+    p.workers[slot].tx_at = 0
+    p.push_out(mut poller, slot)
+}
+
+/// Sends what the socket takes, and asks to hear when it takes more.
+priv fn Pool.push_out(mut p: Pool, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Poll, Sys } {
+    let fd = p.workers[slot].fd
+    while p.workers[slot].tx_at < p.workers[slot].tx.len() {
+        let at = p.workers[slot].tx_at
+        let end = p.workers[slot].tx.len()
+        let n: i64 = try { Sys.send(fd, p.workers[slot].tx.view_range(at, end), MSG_NOSIGNAL | MSG_DONTWAIT)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { -1 } else { -2 }
+        }
+        if n == -1 {
+            std.sys.Poll.modify(mut poller, fd, token_of(slot, p.workers[slot].gen), std.sys.Interest.of(.Readable).with(.Writable)) ?? ()
+            return
+        }
+        // A broken pipe shows up as a hangup on the read side, which knows how to report it.
+        if n < 0 { break }
+        p.workers[slot].tx_at += n.to_u64()
+    }
+    if p.workers[slot].tx.len() > 0 {
+        p.workers[slot].tx = std.bytes.Bytes.new()
+        p.workers[slot].tx_at = 0
+        std.sys.Poll.modify(mut poller, fd, token_of(slot, p.workers[slot].gen), std.sys.Interest.of(.Readable)) ?? ()
+    }
+}
+
+/// Drops the job a caller no longer wants. The worker goes with it: rendering can't be interrupted.
+pub fn Pool.cancel(mut p: Pool, mut poller: std.sys.Poller, ticket: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    for i in 0..p.workers.len() {
+        if p.workers[i].state is .Busy && p.workers[i].ticket == ticket {
+            p.stats.cancelled += 1
+            p.end_worker(mut poller, i)
+            return
+        }
+    }
+}
+
+priv fn Pool.finish(mut p: Pool, mut poller: std.sys.Poller, slot: u64, move end: End) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    let ticket = p.workers[slot].ticket
+    let pid = p.workers[slot].pid
+    p.end_worker(mut poller, slot)
+    p.finished.push(Finished { ticket, end: move end, pid })
+}
+
+/// Handles an event whose token has `WORKER_TOKEN`. What finished is in `p.finished` afterwards.
+pub fn Pool.on_event(mut p: Pool, mut poller: std.sys.Poller, ev: std.sys.PollEvent) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let slot = ev.token.raw & 0xFF_FFFF
+    if slot >= p.workers.len() || token_of(slot, p.workers[slot].gen) != ev.token || p.workers[slot].fd < 0 { return }
+    if ev.writable { p.push_out(mut poller, slot) }
+    if !(ev.readable || ev.hangup || ev.error) { return }
+    let fd = p.workers[slot].fd
+    // Do not receive any of a large raw body in the supervisor heap.
+    // First read the two lengths. A fragmented prefix simply waits for
+    // the next wakeup. Metadata always follows the normal decoder.
+    for _i in 0..10 {
+        let have = p.workers[slot].rx.len()
+        let want:u64 = 262144
+        if p.workers[slot].raw && std.os.target() is .Linux {
+            if have < 8 { want = 8-have }
+            else {
+                let size = std.bytes.load_u32_le(p.workers[slot].rx,0).to_u64()
+                let meta = std.bytes.load_u32_le(p.workers[slot].rx,4).to_u64()
+                if size > p.config.max_output+16777216 || meta+4 > size || size-meta-4 > p.config.max_output {
+                    p.finish(mut poller,slot,.TooLarge)
+                    return
+                }
+                let length = size-meta-4
+                if length < RELAY_MIN { p.workers[slot].raw = false }
+                else if have < 8+meta { want = std.num.min(want,8+meta-have) }
+                else {
+                    if p.workers[slot].relay.file < 0 {
+                        p.workers[slot].relay = open_relay(length)
+                        if p.workers[slot].relay.file < 0 { p.workers[slot].raw=false; continue }
+                    }
+                    // Bound each pass even when producer and consumer are
+                    // both fast. The poller is level triggered.
+                    for _turn in 0..64 {
+                        let n = relay_read(mut p.workers[slot].relay,fd)
+                        if n < 0 { return }
+                        if n == 0 { p.finish(mut poller,slot,.Crashed("worker transfer interrupted")); return }
+                        if p.workers[slot].relay.transferred == length { break }
+                    }
+                    break
+                }
+            }
+        }
+        let n: i64 = try { Sys.recv(fd, mut p.scratch.slice_mut(0, want), MSG_DONTWAIT)? } catch {
+            std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { -1 } else { 0 }
+        }
+        if n < 0 { break }
+        if n == 0 { p.lost(mut poller, slot); return }
+        p.workers[slot].rx.push_bytes(p.scratch.view_range(0, n.to_u64()))
+        if n.to_u64() < want { break }
+    }
+    if p.workers[slot].rx.len() < 4 { return }
+    let size = std.bytes.load_u32_le(p.workers[slot].rx, 0).to_u64()
+    if p.workers[slot].state is .Starting {
+        p.flops = 0
+        p.workers[slot].rx.clear()
+        p.workers[slot].state = .Idle
+        p.workers[slot].idle_since = std.perf.now_ns()
+        return
+    }
+    // An idle worker still has the ticket of the job it answered. Bytes it sends now are nobody's result.
+    if !(p.workers[slot].state is .Busy) { p.end_worker(mut poller, slot); return }
+    if size > p.config.max_output + 16_777_216 { p.finish(mut poller, slot, .TooLarge); return }
+    let received = p.workers[slot].rx.len()+p.workers[slot].relay.transferred
+    if received < 4 + size { return }
+    if received > 4 + size { p.finish(mut poller, slot, .Crashed("it broke the protocol")); return }
+    // Re-check at completion: a whole short job may fit between two samples.
+    if std.perf.now_ns() >= p.workers[slot].deadline {
+        p.stats.timed_out += 1
+        p.finish(mut poller, slot, .TimedOut)
+        return
+    }
+    let rss = resident(p.workers[slot].pid, p.page_size)
+    if rss > p.config.memory {
+        p.stats.memory += 1
+        p.finish(mut poller, slot, .Memory(rss))
+        return
+    }
+    let meta_end = p.workers[slot].rx.len()
+    let end: End = try { .Answer(Output.decode(p.workers[slot].rx.view_range(4,meta_end))?) } catch { BadFrame {} => .Crashed("its answer didn't decode") }
+    if end is .Crashed(_) { p.finish(mut poller, slot, move end); return }
+    let relay = std.mem.replace(mut p.workers[slot].relay,Relay {})
+    release_pipe(mut relay)
+    relay.transferred = 0
+    p.workers[slot].raw = false
+    p.finished.push(Finished { relay:move relay,ticket: p.workers[slot].ticket, end: move end, pid: p.workers[slot].pid })
+    p.workers[slot].rx = std.bytes.Bytes.new()
+    p.workers[slot].state = .Idle
+    p.workers[slot].idle_since = std.perf.now_ns()
+    p.workers[slot].pages += 1
+    // Pages leave garbage behind however careful we are: start over before it adds up.
+    if p.config.recycle(p.workers[slot].pages, rss) {
+        p.stats.recycled += 1
+        p.end_worker(mut poller, slot)
+    }
+}
+
+/// The other end closed: the process has crashed or exited. Its status says how, once it's a zombie.
+priv fn Pool.lost(mut p: Pool, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    std.sys.Poll.deregister(mut poller, p.workers[slot].fd) ?? ()
+    let _ = Sys.close(p.workers[slot].fd)
+    p.workers[slot].fd = -1
+    if p.workers[slot].state is .Starting { spawn_flop(mut p, std.perf.now_ns(), "it exited at once") }
+    if !(p.workers[slot].state is .Busy) { p.workers[slot].ticket = 0 }
+    p.workers[slot].state = .Dying
+    p.workers[slot].deadline = std.perf.now_ns() + 1_000_000_000
+    p.reap(mut poller)
+}
+
+priv fn signal_text(n: i32) -> str {
+    if n == (if std.os.target() is .Linux { 7 } else { 10 }) { return "SIGBUS" }
+    match n { 4 => "SIGILL", 6 => "SIGABRT", 8 => "SIGFPE", 9 => "SIGKILL", 11 => "SIGSEGV", 15 => "SIGTERM", _ => "signal $n" }
+}
+
+priv fn status_text(status: i32) -> str {
+    let sig = status & 127
+    if sig == 0 { "it exited with status ${(status >> 8) & 255}" } else { "it was ended by ${signal_text(sig)}" }
+}
+
+/// Collects processes that have ended, and reports the crashed jobs among them.
+priv fn Pool.reap(mut p: Pool, mut poller: std.sys.Poller) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let i: u64 = 0
+    while i < p.dead.len() {
+        let st = std.sys.SpawnStatus { value: 0 }
+        let r = std.sys.ProcSys.wait(p.dead[i], mut st, 1) ?? -1
+        if r == 0 { i += 1 } else { let _ = p.dead.swap_remove(i) ?? 0 }
+    }
+    for s in 0..p.workers.len() {
+        if !(p.workers[s].state is .Dying) { continue }
+        let st = std.sys.SpawnStatus { value: 0 }
+        let r = std.sys.ProcSys.wait(p.workers[s].pid, mut st, 1) ?? -1
+        if r == 0 && std.perf.now_ns() < p.workers[s].deadline { continue }
+        let ticket = p.workers[s].ticket
+        let pid = p.workers[s].pid
+        if r != 0 { p.workers[s].pid = 0 }
+        p.end_worker(mut poller, s)
+        p.stats.crashed += 1
+        if ticket != 0 {
+            let how: str = if r > 0 { status_text(st.value) } else { "it closed its pipe" }
+            p.finished.push(Finished { ticket, end: .Crashed(move how), pid })
+        }
+    }
+}
+
+/// Resident bytes of a process, 0 when it can't be read.
+pub fn resident(pid: i32, page: u64) -> u64 needs { std.sys.Fs, Sys } {
+    if pid <= 0 { return 0 }
+    if std.os.target() is .MacOs {
+        let task = TaskInfo { virtual_bytes: 0, resident_bytes: 0, rest: [0; 10] }
+        let bytes = std.mem.size_of<TaskInfo>().to_i32()
+        // PROC_PIDTASKINFO
+        if Sys.proc_pidinfo(pid, 4, 0, mut task, bytes) != bytes { return 0 }
+        return task.resident_bytes
+    }
+    let text = std.sys.Fs.read_text("/proc/$pid/statm") ?? ""
+    let f = text.split(" ")
+    if f.len() < 2 { return 0 }
+    (std.num.parse_u64(f[1]) ?? 0) * page
+}
+
+/// Deadlines, memory and the dead. Call it at least as often as `Pool.pause` asks.
+pub fn Pool.tick(mut p: Pool, mut poller: std.sys.Poller) needs { std.sys.Host, std.sys.ProcSys, Sys } {
+    let now = std.perf.now_ns()
+    p.reap(mut poller)
+    let look = now >= p.next_look
+    if look { p.next_look = now + 50_000_000 }
+    for i in 0..p.workers.len() {
+        if p.workers[i].state is .Starting && now > p.workers[i].started + 10_000_000_000 {
+            spawn_flop(mut p, now, "it said nothing for 10 s")
+            p.end_worker(mut poller, i)
+        }
+        if !(p.workers[i].state is .Busy) { continue }
+        if now >= p.workers[i].deadline {
+            p.stats.timed_out += 1
+            p.finish(mut poller, i, .TimedOut)
+            continue
+        }
+        if look {
+            let rss = resident(p.workers[i].pid, p.page_size)
+            p.workers[i].rss = rss
+            if rss > p.config.memory {
+                p.stats.memory += 1
+                p.finish(mut poller, i, .Memory(rss))
+            }
+        }
+    }
+}
+
+/// How long the caller may sleep before the next `tick`, or `None` for as long as nothing happens.
+pub fn Pool.pause(p: Pool) -> Option<u64> {
+    if p.dead.len() > 0 { return .Some(5_000_000) }
+    let best: Option<u64> = .None
+    let now = std.perf.now_ns()
+    for i in 0..p.config.size {
+        let w:view Worker = p.workers[i]
+        let t: u64 = match w.state {
+            .Dying => 1_000_000
+            .Busy => std.num.min(50_000_000, if w.deadline > now { w.deadline - now } else { 0 })
+            .Starting => 1_000_000_000
+            .Empty => if p.retry_at > now { p.retry_at - now } else { 0 }
+            .Idle => continue
+        }
+        if best is .Some(b) && b <= t { continue }
+        best = .Some(t)
+    }
+    best
+}
+
+/// Ends every process and waits for them.
+pub fn Pool.stop(mut p: Pool, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    for f in mut p.finished { release_relay(mut f.relay) }
+    for i in 0..p.workers.len() { p.end_worker(mut poller, i) }
+    for pid in p.dead {
+        let st = std.sys.SpawnStatus { value: 0 }
+        let _ = std.sys.ProcSys.wait(pid, mut st, 0) ?? 0
+    }
+    p.dead.clear()
+}

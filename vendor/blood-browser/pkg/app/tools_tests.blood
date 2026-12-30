@@ -1,0 +1,270 @@
+namespace app
+
+test "browser tools share a strict model-readable contract" {
+    let names: Set<str> = Set.new()
+    for t in browser_tools() {
+        assert !names.contains(t.name)
+        let _ = names.insert(t.name.clone())
+        let obj = std.json.Value.parse(tool_schema(t))?
+        let schema = j_at(obj,"inputSchema")
+        assert j_str(schema,"type") == "object" && !j_bool(schema,"additionalProperties",true)
+        let hints = j_at(obj,"annotations")
+        assert j_keys(hints).len() == 4 && j_bool(hints,"readOnlyHint",false) == t.read
+        assert !(t.destructive && t.read)
+    }
+    let go = tool_named("goto") ?? fail bad("goto missing")
+    assert tool_validate(go,std.json.Value.parse("{}")?) != ""
+    assert tool_validate(go,std.json.Value.parse("{\"url\":\"https://fixture.test/\"}")?) == ""
+    assert tool_validate(go,std.json.Value.parse("{\"url\":false}")?) != ""
+    assert tool_validate(go,std.json.Value.parse("{\"url\":\"u\",\"timeoutMs\":-2}")?) != ""
+    assert tool_validate(go,std.json.Value.parse("{\"url\":\"u\",\"unknown\":true}")?) != ""
+}
+
+test "small tool limits only exceed the budget for an indivisible character" {
+    assert tool_slice("# Mint",std.json.Value.parse(r#"{"limit":1}"#)?) == "nextOffset=1\n#"
+    assert tool_slice("# Mint",std.json.Value.parse(r#"{"limit":2}"#)?) == "nextOffset=2\n# "
+    assert tool_slice("# Mint",std.json.Value.parse(r#"{"limit":3}"#)?) == "nextOffset=3\n# M"
+    assert tool_slice("a🍎b",std.json.Value.parse(r#"{"limit":3}"#)?) == "nextOffset=1\na"
+    assert tool_slice("a🍎b",std.json.Value.parse(r#"{"limit":1,"offset":1}"#)?) == "nextOffset=5\n🍎"
+}
+
+test "tool windows advance across UTF-8 boundaries and queries are data" {
+    let s = "a🍎bc"
+    assert tool_slice(s,std.json.Value.parse("{\"limit\":4}")?) == "nextOffset=1\na"
+    assert tool_slice(s,std.json.Value.parse("{\"limit\":4,\"offset\":1}")?) == "nextOffset=5\n🍎"
+    assert tool_query("a? &x=#") == "a%3F%20%26x%3D%23"
+}
+
+test "tool pagination tracks next_offset out of band without stripping page content" {
+    let whole = tool_sliced("nextOffset=100\n\n",std.json.Value.parse("{\"limit\":64000}")?)
+    assert whole.next_offset == 0 && whole.text == "nextOffset=100\n\n"
+    assert agent_page_body(whole.text,whole.next_offset) == "nextOffset=100\n\n"
+
+    let multi = "nextOffset=1\nnextOffset=99\ntail"
+    let first = tool_sliced(multi,std.json.Value.parse("{\"limit\":13}")?)
+    assert first.next_offset == 13 && first.text == "nextOffset=13\nnextOffset=1\n"
+    let second = tool_sliced(multi,std.json.Value.parse("{\"offset\":13,\"limit\":64000}")?)
+    assert second.next_offset == 0 && second.text == "nextOffset=99\ntail"
+    assert "${agent_page_body(first.text,first.next_offset)}${agent_page_body(second.text,second.next_offset)}" == multi
+
+    let masked = tool_output(ToolBrowser { context:"test",masks:["secret"] },tool_sliced("secret-more",std.json.Value.parse("{\"limit\":6}")?))
+    assert masked.next_offset == 6 && agent_page_body(masked.text,masked.next_offset) == "[redacted]"
+}
+
+test "MCP names are decoded, then matched exactly" {
+    assert mcp_name_matches("=?base64?dHJlZQ==?=","tree")
+    assert !mcp_name_matches("=?base64?dHJlZQ==?=","click")
+    assert !mcp_name_matches("=?base64?%%%?=","tree")
+    assert !mcp_name_matches("","")
+    assert mcp_name_matches("goto","goto") && !mcp_name_matches("GOTO","goto")
+}
+
+test "tool windows and grants do not leak the unmasked value" {
+    let v = "two words"
+    let text = tool_mask("two words|two%20words",[v])
+    assert text == "[redacted]|[redacted]"
+    assert tool_slice(text,std.json.Value.parse("{\"offset\":1,\"limit\":5}")?).ends_with("redac")
+    let rate = ToolRate {}
+    for i in 0..256 { assert tool_admit(mut rate,i) }
+    assert !tool_admit(mut rate,300)
+    assert tool_admit(mut rate,1_000_000_000)
+}
+
+test "controls are found by name on a page that was never laid out" {
+    let html = "<!doctype html><label>Email <input></label><button>Go</button><a href=/z>Help</a>"
+    let asks = [("textbox","Email"),("button","Go"),("link","Help")]
+    for ask in asks {
+        // A new page each time: the first lookup would lay it out for the next.
+        let c = Cdp {
+            id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+            net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+            trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+        }
+        c.frames.push(FrameRec { doc: 0, id: "target", loader: "first" })
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content(html, "https://names.test/")
+        let args = std.json.Value.parse("{\"role\":\"${ask.0}\",\"name\":\"${ask.1}\"}")?
+        assert tool_nodes(c, mut p, args, true)?.len() == 1
+        let q = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer q.close()
+        let _ = q.set_content(html, "https://names.test/")
+        assert tool_tree(mut c, mut q, "find", args)?.contains("${ask.0} \"${ask.1}\"")
+    }
+}
+
+test "a text finds one control when only its own words or its label match too" {
+    // The page, the text, and the id of the one match, or how many are left when the call is to be refused.
+    let cases = [
+        ("<button id=w><span>Sign in</span></button>", "Sign in", "w"),
+        ("<a id=w href=/z><h3>Tea</h3><p>Green tea</p></a>", "tea", "w"),
+        ("<label>Name <input id=w></label>", "Name", "w"),
+        ("<label for=w><span>Name</span></label><input id=w>", "Name", "w"),
+        ("<label><input id=w type=checkbox> <span>Remember me</span></label>", "Remember", "w"),
+        ("<h2><a id=w href=/z>News</a></h2>", "News", "w"),
+        ("<div role=menuitem><a id=w href=/z>Open</a></div>", "Open", "w"),
+        ("<div aria-label=Save><span id=w>Save</span></div>", "Save", "w"),
+        ("<div tabindex=0 aria-label=Save onkeydown='save()'><span>Save</span></div>", "Save", "2"),
+        ("<button>Save</button><button>Save</button>", "Save", "2"),
+        ("<button><span>Save</span></button><p>Save</p>", "Save", "2"),
+        ("<label>Name <input></label><label>Name <input></label>", "Name", "2"),
+        ("<label><input type=checkbox> I accept the terms <a href=/z>terms</a></label>", "terms", "2"),
+        ("<h2>News <a href=/z>News</a></h2>", "News", "2"),
+        ("<div role=button>Save <a href=/z>Save as</a></div>", "Save", "2")
+    ]
+    let wrong = ""
+    for t in cases {
+        let c = Cdp {
+            id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+            net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+            trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+        }
+        c.frames.push(FrameRec { doc: 0, id: "target", loader: "first" })
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<!doctype html>${t.0}", "https://words.test/")
+        let args = std.json.Value.parse("{\"text\":${q(t.1)}}")?
+        let nodes = tool_nodes(c, mut p, args, true)?
+        let got = if nodes.len() == 1 { attr_text(p.host.doc, nodes[0].node, "id") } else { "${nodes.len()}" }
+        if got != t.2 { wrong.push("${t.0}: wanted ${t.2}, got $got; ") }
+    }
+    assert wrong == ""
+}
+
+test "fill sets dates, sliders and colors, and refuses what they can't hold" {
+    // The control, the value given, and what it holds after; "!" when the call is to fail.
+    let cases = [
+        ("type=date", "2027-01-15", "2027-01-15"), ("type=time", "09:30", "09:30"), ("type=datetime-local", "2027-01-15T09:30", "2027-01-15T09:30"),
+        ("type=month", "2027-01", "2027-01"), ("type=week", "2027-W03", "2027-W03"), ("type=date value=2020-02-02", "", ""),
+        ("type=range", "30", "30"), ("type=range min=0 max=1 step=0.1", "0.3", "0.3"), ("type=COLOR", "#C9523B", "#c9523b"),
+        ("type=number value=7", "12.99", "12.99"), ("type=text value=old", "new", "new"),
+        ("type=date value=2020-02-02", "15/01/2027", "!2020-02-02"), ("type=date value=2020-02-02", "2027-02-30", "!2020-02-02"),
+        ("type=time value=08:00", "9.30am", "!08:00"), ("type=range value=20", "200", "!20"), ("type=range value=20", "20.5", "!20"),
+        ("type=color value=#112233", "reddish", "!#112233"), ("type=number value=7", "abc", "!7"),
+        ("type=date value=2020-02-02 readonly", "2027-01-15", "!2020-02-02"), ("type=range value=20 disabled", "30", "!20"),
+        ("type=range value=5 max=100 onfocus='this.max=10'", "30", "!5"),
+        ("type=range value=5 onfocus='this.disabled=true'", "30", "!5"),
+        ("type=date value=2020-02-02 onfocus='this.readOnly=true'", "2027-01-15", "!2020-02-02"),
+        ("type=color value=#112233", "#ff000080", "!#112233"),
+        ("type=color value=#112233", "#ff0000ff", "#ff0000"),
+        ("type=color alpha", "#ff000080", "rgba(255, 0, 0, 0.5)")
+    ]
+    let wrong = ""
+    for t in cases {
+        let c = Cdp {
+            id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+            net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+            trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+        }
+        c.frames.push(FrameRec { doc: 0, id: "target", loader: "first" })
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<!doctype html><input id=x ${t.0}>", "https://fill.test/")
+        let _ = p.evaluate("var told='';for(const k of ['input','change'])x.addEventListener(k,e=>told+=k[0]+x.value+' ')")?
+        let args = std.json.Value.parse("{\"selector\":\"#x\",\"value\":${q(t.1)}}")?
+        let nodes = tool_nodes(c, mut p, args, true)?
+        let failed = (try tool_action(mut c, mut p, "fill", args, nodes[0])).is_err()
+        let mark = if failed { "!" } else { "" }
+        let value = p.evaluate("x.value")?.replace("\"", "")
+        let got = "$mark$value"
+        if got != t.2 { wrong.push("${t.0} given ${t.1}: wanted ${t.2}, got $got; ") }
+        let told = p.evaluate("told")?
+        if t.0 == "type=date" && told != "\"i2027-01-15 c2027-01-15 \"" { wrong.push("events: $told; ") }
+        if failed && told != "\"\"" { wrong.push("${t.0} was refused and still told $told; ") }
+    }
+    assert wrong == ""
+}
+
+test "check fails when the page keeps the control as it was" {
+    let wrong = ""
+    // The control, the state asked for, and what it holds after; "!" when the call is to fail.
+    for t in [("type=checkbox", "true", "true"), ("type=checkbox checked", "false", "false"), ("type=radio", "true", "true"),
+        ("type=checkbox onclick='event.preventDefault()'", "true", "!false"), ("type=checkbox checked onclick='event.preventDefault()'", "false", "!true"),
+        ("type=checkbox onchange='this.checked=false'", "true", "!false"), ("type=checkbox checked onclick='event.preventDefault()'", "true", "true")] {
+        let c = Cdp {
+            id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+            net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+            trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+        }
+        c.frames.push(FrameRec { doc: 0, id: "target", loader: "first" })
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: true })
+        defer p.close()
+        let _ = p.set_content("<!doctype html><input id=x ${t.0}>", "https://check.test/")
+        let args = std.json.Value.parse("{\"selector\":\"#x\",\"checked\":${t.1}}")?
+        let nodes = tool_nodes(c, mut p, args, true)?
+        let mark = if (try tool_action(mut c, mut p, "check", args, nodes[0])).is_err() { "!" } else { "" }
+        let got = "$mark${p.evaluate("x.checked")?}"
+        if got != t.2 { wrong.push("${t.0} asked for ${t.1}: wanted ${t.2}, got $got; ") }
+    }
+    assert wrong == ""
+}
+
+test "check succeeds when a canceled click removes the checkbox's frame" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: true })
+    defer p.close()
+    let html = r#"<!doctype html><iframe srcdoc="<input type=checkbox onclick='event.preventDefault(); frameElement.remove()'>"></iframe>"#
+    let _ = p.set_content(html, "https://check.test/")
+    sync_frames(mut c, mut p)
+    let args = std.json.Value.parse(r#"{"selector":"input"}"#)?
+    let nodes = tool_nodes(c, mut p, args, true)?
+    assert nodes.len() == 1
+    tool_action(mut c, mut p, "check", args, nodes[0])?
+    p.host.enter(p.top)
+    assert p.evaluate("document.querySelector('iframe') === null")? == "true"
+}
+
+test "MCP forms and select treat options inside a disabled optgroup as disabled" {
+    let c = Cdp {
+        id: "target", config: CdpPageConfig {}, objects: Map.new(), functions: Map.new()
+        net: NetLog { reqs: Map.new() }, streams: Map.new(), cover: Coverage { used: Set.new() }
+        trace: Trace { events: std.bytes.Bytes.new(), before: Map.new() }, tx: std.bytes.Bytes.new(), rng: 0
+    }
+    c.frames.push(FrameRec { doc: 0, id: "target", loader: "first", url: "http://127.0.0.1:8080/form" })
+    let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts: true, visuals: true })
+    defer p.close()
+    let html = "<select id=\"s\"><option value=\"a\">A</option><optgroup label=\"Disabled\" disabled><option value=\"b\">B</option></optgroup><option value=\"c\" disabled>C</option><optgroup label=\"Enabled\"><option value=\"d\">D</option></optgroup></select>"
+    let _ = p.set_content(html, "http://127.0.0.1:8080/form")
+
+    let forms = tool_tree(mut c, mut p, "forms", std.json.Value.parse("{}")?)?
+    assert forms.contains("value=\"b\" disabled")
+    assert forms.contains("value=\"c\" disabled")
+    assert !forms.contains("value=\"a\" disabled")
+    assert !forms.contains("value=\"d\" disabled")
+
+    let found = tool_nodes(c, mut p, std.json.Value.parse("{\"selector\":\"#s\"}")?, true)?
+    assert found.len() == 1
+    let sel = found[0]
+
+    tool_action(mut c, mut p, "select", std.json.Value.parse("{\"value\":\"d\"}")?, sel)?
+    assert p.evaluate("document.querySelector('#s').value")? == "\"d\""
+
+    assert (try tool_action(mut c, mut p, "select", std.json.Value.parse("{\"value\":\"c\"}")?, sel)).is_err()
+    assert p.evaluate("document.querySelector('#s').value")? == "\"d\""
+
+    assert (try tool_action(mut c, mut p, "select", std.json.Value.parse("{\"value\":\"b\"}")?, sel)).is_err()
+    assert p.evaluate("document.querySelector('#s').value")? == "\"d\""
+
+    let opt_b = tool_nodes(c, mut p, std.json.Value.parse("{\"selector\":\"option[value='b']\"}")?, true)?
+    assert opt_b.len() == 1
+    option_click(mut p, opt_b[0])?
+    assert p.evaluate("document.querySelector('#s').value")? == "\"d\""
+}
+
+test "tab continuations record a read without the previous tab binding" {
+    let a = Agent { browser:ToolBrowser { context:"test" } }
+    for args in [r#"{"action":"close","tab":"old","offset":20,"limit":10}"#,r#"{"action":"switch","tab":"old","offset":20,"limit":10}"#] {
+        agent_record(mut a,"tabs",std.json.Value.parse(args)?,"")
+    }
+    assert a.steps.len() == 2
+    for step in a.steps {
+        let saved = std.json.Value.parse(step.json)?
+        assert step.read && j_str(saved,"action") == "list" && !j_has(saved,"tab")
+        assert j_num(saved,"offset",0.0) == 20.0 && j_num(saved,"limit",0.0) == 10.0
+    }
+}

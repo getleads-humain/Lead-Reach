@@ -1,0 +1,173 @@
+/// `probe HOST PORT [options]`: connect, shake hands, optionally GET, and print one line of
+/// `key=value` fields. Exit status 0 when the handshake succeeded, 1 when it failed.
+///
+///   --connect ADDR    dial this address rather than resolving HOST
+///   --ca FILE         trust these PEM certificates instead of the system's
+///   --extra FILE      an intermediate the server may forget (DER or PEM)
+///   --insecure  --only12  --only13  --alpn a,b
+///   --get PATH        send an HTTP/1.1 request and read the answer to its end
+///   --show            also print the answer
+///   --times N         N connections in a row, sharing one client, so later ones may resume
+///   --now UNIX        pretend it is this second
+///   --slice N         hand received bytes over N at a time
+///   --record FILE     TEST ONLY, --connect 127.0.0.1 required: save server bytes to FILE.0, FILE.1,
+///                     ... with predictable client seeds 1, 2, ... repeated 32 times for replay
+namespace tls12.probe
+
+priv struct Args {
+    priv host: str = ""
+    priv port: u16 = 443
+    priv connect: str = ""
+    priv ca: str = ""
+    priv extra: str = ""
+    priv insecure: bool = false
+    priv versions: tls12.Versions = .Both
+    priv alpn: Vec<str> = []
+    priv get: str = ""
+    priv show: bool = false
+    priv times: u64 = 1
+    priv now: i64 = 0
+    priv slice: u64 = 0
+    priv record: str = ""
+}
+
+priv fn read_args(a: Vec<str>) -> Args {
+    let out = Args {}
+    let i: u64 = 0
+    let pos: u64 = 0
+    while i < a.len() {
+        let k: view str = a[i]
+        let v = a.get_cloned(i + 1) ?? ""
+        i += 1
+        match k {
+            "--insecure" => out.insecure = true
+            "--only12" => out.versions = .Only12
+            "--only13" => out.versions = .Only13
+            "--show" => out.show = true
+            "--connect" => { out.connect = v; i += 1 }
+            "--ca" => { out.ca = v; i += 1 }
+            "--extra" => { out.extra = v; i += 1 }
+            "--alpn" => { out.alpn = v.split(","); i += 1 }
+            "--get" => { out.get = v; i += 1 }
+            "--times" => { out.times = std.num.parse_u64(v) ?? 1; i += 1 }
+            "--now" => { out.now = std.num.parse_i64(v) ?? 0; i += 1 }
+            "--slice" => { out.slice = std.num.parse_u64(v) ?? 0; i += 1 }
+            "--record" => { out.record = v; i += 1 }
+            _ => {
+                if pos == 0 { out.host = a[i - 1].clone() } else { out.port = (std.num.parse_u64(k) ?? 443).to_u16() }
+                pos += 1
+            }
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let a = read_args(std.os.args())
+    if !a.record.is_empty() && (a.connect != "127.0.0.1" || a.times > 255) {
+        return say("error=recording_requires_loopback_and_at_most_255_connections", 2)
+    }
+    try { run(a)? } catch {
+        std.sys.IoError { path, kind } => say("error=io kind=$kind path=$path", 2)
+        std.Malformed { .. } => say("error=malformed", 2)
+        std.os.Errno { code } => say("error=errno code=$code", 2)
+        err => say("error=setup host=${a.host} detail=$err", 2)
+    }
+}
+
+priv fn say(line: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") ?? ()
+    code
+}
+
+priv fn run(a: Args) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, std.Malformed, std.os.Errno, tls.Error } {
+    let t0 = std.sys.Clock.now()
+    let roots = if a.ca.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(std.sys.Fs.read(a.ca)?)? }
+    let load = std.sys.Clock.now() - t0
+    let client = tls12.Client.new(move roots, tls12.Options { insecure: a.insecure, versions: a.versions })
+    if !a.extra.is_empty() { let _ = client.add_intermediate(std.sys.Fs.read(a.extra)?) }
+    let addr = if a.connect.is_empty() {
+        let found = try { std.sys.Dns.resolve(a.host)? } catch { e => return say("error=dns host=${a.host} detail=$e", 2) }
+        if found.is_empty() { return say("error=dns host=${a.host}", 2) }
+        std.sys.SocketAddr.parse_ip(found[0], a.port)?
+    } else { std.sys.SocketAddr.parse_ip(a.connect, a.port)? }
+    let code: u8 = 0
+    for n in 0..a.times {
+        let status = connect(a, mut client, addr, load, n)?
+        if status != 0 { code = status }
+    }
+    code
+}
+
+priv fn connect(a: Args, mut client: tls12.Client, addr: std.sys.SocketAddr, load: u64, nth: u64) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let now = if a.now != 0 { a.now } else { std.sys.Clock.wall().ns / 1000000000 }
+    let seed: [u8; 32] = [(nth + 1).to_u8(); 32]
+    if a.record.is_empty() { seed = tls.array32(std.sys.Random.bytes(32)?) }
+    let taken = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    let c = tls12.Conn.new(mut client, a.host, a.alpn, seed, now, mut wire)
+    let cpu = std.sys.Clock.now() - start
+    let shaken: u64 = 0
+    let asked = false
+    let bytes_in: u64 = 0
+    let bulk_from: u64 = 0
+    loop {
+        if wire.len() > 0 {
+            if c.state() is .Failed | .Closed {
+                // A failed attempt at a final alert must not mask the original error.
+                let _ = (try std.sys.Net.send(fd, wire.view_of())).is_ok()
+            } else { std.sys.Net.send(fd, wire.view_of())? }
+            wire.clear()
+        }
+        if c.state() is .Failed | .Closed { break }
+        if c.state() is .Open && !asked {
+            asked = true
+            shaken = std.sys.Clock.now() - start
+            if !a.get.is_empty() {
+                let _ = c.send("GET ${a.get} HTTP/1.1\r\nHost: ${a.host}\r\nUser-Agent: blood-browser\r\nAccept: */*\r\nConnection: close\r\n\r\n", mut wire)
+                bulk_from = cpu
+                continue
+            }
+        }
+        // Without a request, stop once the server's own Finished has been checked.
+        if a.get.is_empty() && c.confirmed() { break }
+        rx.clear()
+        let n = std.sys.Net.recv_upto(fd, mut rx, 262144)?
+        if n == 0 {
+            let _ = c.eof()
+            break
+        }
+        if !a.record.is_empty() { taken.push_bytes(rx.view_of()) }
+        let t = std.sys.Clock.now()
+        let at: u64 = 0
+        while at < n {
+            let m = if a.slice == 0 { n - at } else { std.num.min<u64>(a.slice, n - at) }
+            let _ = c.receive(mut client, rx.view_range(at, at + m), mut plain, mut wire)
+            at += m
+        }
+        cpu += std.sys.Clock.now() - t
+        if bulk_from > 0 {
+            bytes_in += plain.len()
+            if a.show { std.sys.Stdio.write_out(plain.view_of()) ?? () }
+            plain.clear()
+        }
+    }
+    if !a.record.is_empty() { std.sys.Fs.write("${a.record}.$nth", std.slice.to_vec(taken.view_of()))? }
+    let result: u8 = if c.state() is .Failed { 1 } else { 0 }
+    if result == 1 {
+        let e = c.error()
+        return say("ok=no host=${a.host} kind=${e.kind} code=${e.code} issuer=${e.issuer_url} message=${e.message}", 1)
+    }
+    let i = c.info()
+    let truncated = c.truncated()
+    let alpn = c.alpn()
+    c.close(mut wire)
+    if !wire.is_empty() { let _ = (try std.sys.Net.send(fd, wire.view_of())).is_ok() }
+    let mbs = if bytes_in > 0 && cpu > bulk_from { bytes_in * 1000 / (cpu - bulk_from) } else { 0 }
+    say("ok=yes host=${a.host} version=${i.version} suite=${i.suite} group=${i.group} alpn=$alpn resumed=${i.resumed} truncated=$truncated shake_us=${shaken / 1000} cpu_us=${(if bulk_from > 0 { bulk_from } else { cpu }) / 1000} roots_us=${load / 1000} bytes=$bytes_in MB_s=$mbs", 0)
+}

@@ -1,0 +1,553 @@
+namespace web
+
+priv fn html_fixture(mut rt: js.Runtime, markup: str) {
+    install_bindings(mut rt, false)
+    let d = html.parse(markup, html.Options { charset: "utf-8" })
+    d.url = "https://example.test/dir/page"
+    rt.host.doc = move d
+    for i in 0..rt.host.doc.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        let name = base.own(ha(rt.host.doc, n, "id"))
+        if name != "" {
+            let v = wrap_node(mut rt, n)
+            rt.define_global(name, v)
+        }
+    }
+}
+
+priv fn check_html(mut rt: js.Runtime, source: str) fails { js.Throw } {
+    let v = rt.eval_script(source, "html.test")?
+    assert v == js.TRUE
+}
+
+test "HTML: dataset maps camel case, stays live and keeps identity" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<div id=el data-x-y=z data-a--b=second></div>")
+    check_html(mut rt, "el.dataset === el.dataset && el.dataset.xY === 'z' && el.dataset['a-B'] === 'second'")?
+    check_html(mut rt, "el.dataset.longName = 42; delete el.dataset.xY; el.dataset.longName === '42' && el.dataset.xY === undefined")?
+    let n = rt.host.doc.find(rt.host.doc.root, base.atom.DIV)
+    assert ha(rt.host.doc, n, "data-long-name") == "42"
+    assert !has_html(rt.host.doc, n, "data-x-y")
+}
+
+test "HTML: inherited editability, focus and hidden" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<div id=el contenteditable><span id=child></span></div>")
+    check_html(mut rt, "child.isContentEditable && child.contentEditable === 'inherit' && el.tabIndex === -1")?
+    check_html(mut rt, "child.contentEditable = 'FALSE'; child.hidden = 'until-found'; !child.isContentEditable && child.hidden === 'until-found'")?
+    check_html(mut rt, "el.focus(); el.contentEditable === 'true'")?
+    let n = rt.host.doc.find(rt.host.doc.root, base.atom.DIV)
+    assert rt.host.doc.at(n).flags & dom.F_FOCUS != 0
+    check_html(mut rt, "el.blur(); child.hidden = 0; child.hidden === false")?
+    assert rt.host.doc.at(n).flags & dom.F_FOCUS == 0
+}
+
+test "HTML: dirty values, sanitization, radio exclusion and click" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<form id=f><input id=x value=q><input id=c type=checkbox><input type=radio name=g checked id=r><input type=radio name=g id=s><textarea id=t>old</textarea></form>")
+    check_html(mut rt, "x.form === f && x.value === 'q' && c.value === 'on' && r.checked && !s.checked")?
+    check_html(mut rt, r"x.value='a\nb'; x.defaultValue='new'; x.value === 'ab' && x.defaultValue === 'new'")?
+    check_html(mut rt, "x.type='number'; x.value === '' && x.type === 'number'")?
+    check_html(mut rt, "x.value='3.7'; x.value === '3.7'")?
+    check_html(mut rt, "s.checked=true; c.indeterminate=true; c.click(); s.checked && !r.checked && r.defaultChecked && c.checked && !c.indeterminate")?
+    check_html(mut rt, r"t.value='x\r\ny'; t.value === 'x\ny' && t.defaultValue === 'old' && t.textLength === 3")?
+}
+
+test "HTML: Image factory shares prototype; link components resolve and update" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<a id=a href='../a?x#f'>Go</a><script id=s></script>")
+    check_html(mut rt, "var im=new Image(12,5); im instanceof HTMLImageElement && im.width === 12 && im.height === 5 && im.complete && im.naturalWidth === 0")?
+    check_html(mut rt, "a.href === 'https://example.test/a?x#f' && a.protocol === 'https:' && a.host === 'example.test' && a.hash === '#f'")?
+    check_html(mut rt, "a.pathname='b c'; a.port='8443'; a.hash='z'; a.href === 'https://example.test:8443/b%20c?x#z'")?
+    check_html(mut rt, "s.text='42'; s.src='file.js'; s.textContent === '42' && s.src === 'https://example.test/dir/file.js'")?
+}
+
+test "HTML: date conversions, strict numbers and steps" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<input id=x type=date>")
+    check_html(mut rt, "x.value='2023-02-29'; x.value === '' && x.valueAsDate === null")?
+    check_html(mut rt, "x.value='1970-01-02'; x.valueAsNumber === 86400000 && x.valueAsDate.getUTCDate() === 2")?
+    check_html(mut rt, "x.valueAsDate=new Date(0); x.value === '1970-01-01'")?
+    check_html(mut rt, "x.type='month'; x.value='1969-12'; x.valueAsNumber === -1 && x.valueAsDate.getUTCMonth() === 11")?
+    check_html(mut rt, "x.type='week'; x.value='1970-W01'; x.valueAsNumber === -259200000")?
+    check_html(mut rt, "x.stepUp(); x.value === '1970-W02'")?
+    check_html(mut rt, "x.type='datetime-local'; x.value='2024-02-29 12:34:00.010'; x.value === '2024-02-29T12:34:00.01' && x.valueAsDate === null")?
+    check_html(mut rt, "x.type='number'; x.value='1.'; x.value === '' && isNaN(x.valueAsNumber)")?
+    check_html(mut rt, "x.value='1e2'; x.step='5'; x.stepDown(2); x.value === '90'")?
+}
+
+test "HTML: selection offsets count UTF16 units" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<input id=x><textarea id=t></textarea>")
+    check_html(mut rt, "x.value='a🍒b'; x.selectionStart === 4 && x.selectionEnd === 4")?
+    check_html(mut rt, "x.setSelectionRange(1,3,'backward'); x.selectionDirection === 'backward'")?
+    check_html(mut rt, "x.setRangeText('c'); x.value === 'acb' && x.selectionStart === 1 && x.selectionEnd === 2")?
+    check_html(mut rt, "t.value='abcde'; t.setRangeText('XYZ',1,3,'end'); t.value === 'aXYZde' && t.selectionStart === 4")?
+    check_html(mut rt, "x.type='number'; x.selectionEnd === null")?
+}
+
+test "HTML: live options collections and selectedness" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<select id=s><option disabled>no<option id=o> hello   world <option value=b>Bee</select>")
+    check_html(mut rt, "var opts=s.options; opts===s.options && opts.length===3 && opts[1]===o && opts.o===o && s[1]===o")?
+    check_html(mut rt, "s.selectedIndex===1 && s.value==='hello world' && o.selected && o.index===1")?
+    check_html(mut rt, "s.value='b'; s.selectedOptions[0]===opts[2] && opts.selectedIndex===2 && !o.selected")?
+    check_html(mut rt, "var extra=new Option('Extra','x'); s.add(extra, o); opts.length===4 && s[1]===extra && o.index===2")?
+    check_html(mut rt, "opts[1]=null; s.length===3 && s[1]===o")?
+    check_html(mut rt, "opts.length=5; s.length===5 && s[4].text===''")?
+}
+
+test "HTML: form named controls, external owner, radio lists and labels" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<form id=f><label id=l for=i>label</label><input id=i name=one><input type=radio name=g value=a checked><input type=radio name=g value=b></form><input id=j form=f>")
+    check_html(mut rt, "f.elements.length===4 && f.length===4 && f.one===i && f[3]===j && j.form===f")?
+    check_html(mut rt, "i.labels[0]===l && l.form===f && l.control===i")?
+    check_html(mut rt, "var group=f.elements.g; group.length===2 && group.value==='a'")?
+    check_html(mut rt, "group.value='b'; group[1].checked && !group[0].checked && f.g.value==='b'")?
+}
+
+test "HTML: live labels follow id winners, type, wrapping and tree order" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<label id=a for=x>A</label><label id=b>B<input id=x><input id=y></label><label id=c for=x>C</label>")
+    check_html(mut rt, "var xs=x.labels, ys=y.labels; xs.length===3 && xs[0]===a && xs.item(1)===b && xs[2]===c && ys.length===0")?
+    check_html(mut rt, "a.htmlFor='y'; ys[0]===a && ys.length===1 && xs.length===2 && xs[0]===b")?
+    check_html(mut rt, "x.type='hidden'; x.labels===null && ys.length===2 && ys[1]===b && xs.length===0")?
+    check_html(mut rt, "x.type='text'; var dup=document.createElement('span'); dup.id='x'; document.body.prepend(dup); xs.length===1 && xs[0]===b && c.control===null")?
+    check_html(mut rt, "dup.remove(); b.before(c); xs[0]===c && xs[1]===b && ys.length===1")?
+    check_html(mut rt, "x.id='other'; xs.length===1 && xs[0]===b && c.control===null")?
+    check_html(mut rt, "b.prepend(y); xs.length===0 && ys.length===2 && ys[1]===b")?
+}
+
+test "HTML: labels stay in the control's tree across shadow and detached roots" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<div id=box></div><label id=l for=x>Outside</label><input id=x>")
+    check_html(mut rt, "var outer=x.labels, shadow=box.attachShadow({mode:'open'}); shadow.innerHTML='<label for=x>Inside</label><input id=x>'; var inner=shadow.lastChild.labels; inner[0]===shadow.firstChild && outer.item(0)===l && inner.length===1 && outer.length===1")?
+    check_html(mut rt, "var wrap=document.createElement('label'); wrap.append(x); outer[0]===wrap && outer.length===1 && inner[0]===shadow.firstChild")?
+    check_html(mut rt, "document.body.append(wrap); outer.length===2 && outer[0]===l && outer[1]===wrap && inner.length===1")?
+}
+
+test "HTML: live validity, pattern, required and disabled fieldsets" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<form id=f><input required id=x pattern='[a-z]+'><input type=number min=3 max=8 step=2 id=y><fieldset disabled><legend><input id=a></legend><input id=b required></fieldset></form>")
+    check_html(mut rt, "var v=x.validity; x.validity===v && v.valueMissing && !f.checkValidity() && a.willValidate && !b.willValidate")?
+    check_html(mut rt, "x.value='42'; v.patternMismatch && !v.valueMissing && !x.reportValidity()")?
+    check_html(mut rt, "x.value='yes'; v.valid && x.validationMessage==='' && f.checkValidity()")?
+    check_html(mut rt, "x.setCustomValidity('oops'); v.customError && x.validationMessage==='oops'")?
+    check_html(mut rt, "y.value='10'; y.validity.rangeOverflow && y.validity.stepMismatch")?
+    check_html(mut rt, "y.value='3'; y.validity.valid")?
+}
+
+test "HTML: successful controls, validation and GET and POST submission" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<form id=f action='/go?old#frag'><input name=q id=q required><input type=checkbox name=c id=c><textarea id=t name=d></textarea><button id=b name=s value=ok>Go</button></form><input form=f name=extra value=z>")
+    check_html(mut rt, "f.requestSubmit(); !f.checkValidity()")?
+    assert rt.host.html_api.navigation.is_none()
+    check_html(mut rt, r"q.value='a b&'; c.click(); t.value='a\nb'; b.click(); true")?
+    let .Some(g) = rt.host.html_api.navigation else { fail rt.type_error("missing GET") }
+    assert g.url == "https://example.test/go?q=a+b%26&c=on&d=a%0D%0Ab&s=ok&extra=z#frag"
+    check_html(mut rt, "f.method='post'; f.enctype='text/plain'; f.submit(); true")?
+    let .Some(p) = rt.host.html_api.navigation else { fail rt.type_error("missing POST") }
+    assert p.method == "POST" && p.url == "https://example.test/go?old#frag"
+    assert std.text.from_utf8(p.body)? == "q=a b&\r\nc=on\r\nd=a\r\nb\r\nextra=z\r\n"
+    check_html(mut rt, "f.enctype='multipart/form-data'; f.submit(); f.reset(); q.value==='' && !c.checked && t.value===''")?
+    let .Some(m) = rt.host.html_api.navigation else { fail rt.type_error("missing multipart") }
+    assert m.headers[0].value.starts_with("multipart/form-data; boundary=")
+    assert std.text.from_utf8(m.body)?.contains("name=\"q\"\r\n\r\na b&\r\n")
+}
+
+test "HTML: event cancellation, FormData and files reflect live control state" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<form id=f><input id=x name=x><input type=checkbox name=c id=c><input type=file name=upload id=up></form>")
+    check_html(mut rt, "c.onclick=function(e){e.preventDefault()}; c.click(); !c.checked")?
+    check_html(mut rt, "x.value='changed'; var data=new FormData(f); data.get('x')==='changed' && !data.has('c') && data.get('upload').name===''")?
+    check_html(mut rt, "up.files===up.files && up.files.length===0 && x.files===null")?
+    check_html(mut rt, "f.addEventListener('submit',function(e){e.preventDefault()}); f.requestSubmit(); true")?
+    assert rt.host.html_api.navigation.is_none()
+}
+
+test "HTML: table insertion, row order and cell indices" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<table id=t><tfoot><tr id=f></tr></tfoot><tbody><tr id=r><td id=c></td></tr></tbody></table>")
+    check_html(mut rt, "var rows=t.rows; rows.length===2 && rows[0]===r && f.rowIndex===1 && f.sectionRowIndex===0")?
+    check_html(mut rt, "var head=t.createTHead(), first=head.insertRow(); head===t.tHead && rows[0]===first && r.rowIndex===1")?
+    check_html(mut rt, "var before=t.insertRow(1); before.sectionRowIndex===0 && t.tBodies[0].rows[1]===r")?
+    check_html(mut rt, "var cell=r.insertCell(0); cell.cellIndex===0 && c.cellIndex===1 && r.cells.length===2")?
+    check_html(mut rt, "r.deleteCell(-1); t.deleteRow(-1); t.deleteTHead(); rows.length===2 && f.rowIndex===-1 && c.cellIndex===-1 && t.tHead===null")?
+}
+
+test "HTML: SVG animated class and viewBox plus path geometry" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<svg id=svg viewBox='10 20 100 200'><path id=p class='hi' d='M1 2L4 6H14'/></svg>")
+    check_html(mut rt, "p.ownerSVGElement===svg && svg.viewBox.baseVal.width===100 && p.className.baseVal==='hi'")?
+    check_html(mut rt, "p.className.baseVal='new'; p.className.animVal==='new' && p.getTotalLength()===15")?
+    check_html(mut rt, "var box=p.getBBox(); box.x===1 && box.width===13 && box.height===4 && p.getPointAtLength(5).y===6")?
+}
+
+test "HTML: media playback is unavailable" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<video id=vid></video>")
+    check_html(mut rt, "var audio=new Audio('missing.mp3'); audio.canPlayType('audio/mpeg')==='probably' && audio.paused && vid.readyState===0 && isNaN(vid.duration)")?
+    check_html(mut rt, "audio.volume=0.25; audio.muted=true; audio.volume===0.25 && audio.muted && !audio.defaultMuted && vid.buffered.length===0")?
+    check_html(mut rt, "var unsupported=false; audio.play().catch(function(e){unsupported=e.name==='NotSupportedError'}); true")?
+    rt.run_jobs()?
+    check_html(mut rt, "unsupported")?
+}
+
+test "HTML: dialog close, popover toggles and exclusive details" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<dialog id=d><form method=dialog><button id=b value=yes>OK</button></form></dialog><div id=p popover></div><details id=m name=g open></details><details name=g id=n><summary id=s>open</summary></details>")
+    check_html(mut rt, "d.showModal(); d.open && d.closedBy==='closerequest'")?
+    check_html(mut rt, "b.click(); !d.open && d.returnValue==='yes'")?
+    check_html(mut rt, "p.togglePopover() && p.togglePopover(true) && !p.togglePopover(false)")?
+    check_html(mut rt, "s.click(); n.open && !m.open")?
+}
+
+test "HTML: decimal steps, wrapping times, CSS colours, IDN and autocomplete" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<input id=x type=number step=0.3><input id=y type=email multiple value='test@exämle.com, user@お.com' autocomplete='Work EMAIL'>")
+    check_html(mut rt, "x.value='1.2'; x.stepDown(); x.value==='0.9'")?
+    check_html(mut rt, "x.type='time'; x.valueAsNumber=-3600000; x.value==='23:00'")?
+    check_html(mut rt, "x.valueAsNumber=2.7343337071894478e26; x.value==='10:54:10.944'")?
+    check_html(mut rt, "x.type='color'; x.value='crimson'; x.value==='#dc143c'")?
+    check_html(mut rt, "y.autocomplete==='work email' && y.value==='test@xn--exmle-hra.com,user@xn--t8j.com'")?
+}
+
+test "HTML: decode rejects empty images and settles pending images with load" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<img id=img>")
+    check_html(mut rt, "var reason=''; img.decode().catch(function(e){reason=e.name}); true")?
+    rt.run_jobs()?
+    check_html(mut rt, "reason==='EncodingError'")?
+    let n = rt.host.doc.find(rt.host.doc.root, base.atom.IMG)
+    rt.host.images.push(ImageSlot { url: "test", state: .Loading, w: 0.0, h: 0.0, ratio: 0.0, svg: false, users: [0] })
+    rt.host.view.images.insert(n.ix, ImageUse { ix: 0, density: 1.0 })
+    rt.host.o.scripts = true
+    rt.host.view.scripts.images.push_entry(0, n)
+    check_html(mut rt, "var loaded=false,decoded=false; img.onload=function(){loaded=true}; img.decode().then(function(){decoded=true}); !img.complete")?
+    assert !resource_ready(rt.host)
+    let svg = std.bytes.of_str("<svg width='32' height='16'></svg>")
+    rt.host.view.pending = 1
+    image_arrived(mut rt.host, 0, .Some(move svg), "image/svg+xml")
+    assert resource_ready(rt.host)
+    resource_events(mut rt)
+    assert rt.host.view.scripts.resources.len() == 1
+    let event = rt.host.view.scripts.resources[0]
+    assert event.0 == n && event.1
+    lifecycle_event(mut rt, "load", n)
+    rt.run_jobs()?
+    check_html(mut rt, "loaded && decoded && img.complete && img.naturalWidth===32 && img.naturalHeight===16")?
+}
+
+test "HTML: reflected length limits throw DOMException, not RangeError" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<input id=x><textarea id=t></textarea>")
+    check_html(mut rt, "var reason=''; try {x.maxLength=-1} catch(e){reason=e.name} reason==='IndexSizeError'")?
+    check_html(mut rt, "var code=0; try {x.size=0} catch(e){code=e.code} code===1")?
+    check_html(mut rt, "t.rows=0; x.size=4294967295; t.getAttribute('rows')==='2' && x.getAttribute('size')==='20'")?
+}
+
+test "HTML: cloning keeps dirty form values but not future edits" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<form id=f><input id=x value=old><textarea id=t>old</textarea></form>")
+    check_html(mut rt, "x.value='changed'; t.value='also'; var copy=f.cloneNode(true); x.value='original'; copy[0].value==='changed' && copy[1].value==='also' && copy[0].defaultValue==='old'")?
+}
+
+test "HTML: slot distribution, manual assignment, fallback and elements only" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<div id=host>text<span id=a></span><i id=b slot=n></i></div>")
+    let host = rt.host.doc.find(rt.host.doc.root, base.atom.DIV)
+    let root = rt.host.doc.create_shadow(host, 0)
+    let slot = rt.host.doc.create_element("slot")
+    rt.host.doc.append(root, slot)
+    let v = wrap_node(mut rt, slot)
+    rt.define_global("slot", v)
+    check_html(mut rt, "slot.assignedNodes().length===2 && slot.assignedElements()[0]===a")?
+    check_html(mut rt, "slot.name='n'; slot.assignedElements()[0]===b")?
+    rt.host.doc.nodes[root.ix].flags |= dom.F_SHADOW_MANUAL_SLOTS
+    check_html(mut rt, "slot.assign(a,b,a); slot.assignedNodes().length===2 && slot.assignedNodes()[0]===a")?
+    check_html(mut rt, "slot.innerHTML='<i>fallback</i>'; slot.assign(); slot.assignedNodes().length===0 && slot.assignedElements({flatten:true})[0].textContent==='fallback'")?
+}
+
+test "HTML: internals expose live validity, states and form values" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<form id=f><x-field id=x name=price></x-field></form>")
+    check_html(mut rt, "var reason=''; try {x.attachInternals()} catch(e){reason=e.name} reason==='NotSupportedError'")?
+    check_html(mut rt, "class PriceField extends HTMLElement {}; PriceField.formAssociated=true; customElements.define('x-field',PriceField); x instanceof PriceField")?
+    check_html(mut rt, "var intern=x.attachInternals(); intern.form===f && intern.validity.valid")?
+    check_html(mut rt, "intern.states.add('busy'); intern.states.has('busy') && intern.states.size===1")?
+    check_html(mut rt, "intern.setValidity({rangeOverflow:true},'too high'); intern.validity.rangeOverflow && !f.checkValidity() && intern.validationMessage==='too high'")?
+    check_html(mut rt, "intern.setValidity({}); intern.setFormValue('7'); f.checkValidity() && new FormData(f).get('price')==='7'")?
+}
+
+test "HTML: srcdoc exposes a live same-origin document and denies sandbox access" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<iframe id=f srcdoc='<title>hello</title><b>frame</b>'></iframe><iframe id=s sandbox srcdoc='blocked'></iframe>")
+    check_html(mut rt, "var w=f.contentWindow; w===f.contentWindow && w.document===f.contentDocument && w.document.title==='hello'")?
+    check_html(mut rt, "var denied=false; try {s.contentWindow.document} catch(e){denied=e.name==='SecurityError'} w.frameElement===f && w.document.body.textContent==='frame' && s.contentDocument===null && denied")?
+    check_html(mut rt, "f.srcdoc='<p>next</p>'; f.contentDocument.body.textContent==='next'")?
+}
+
+test "HTML: meters clamp, progress can be indeterminate and nonce stays private" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<meter id=m min=2 max=6 low=5 high=3></meter><progress id=p></progress><script id=s nonce=x></script>")
+    check_html(mut rt, "m.high===5 && m.optimum===4 && m.value===2 && p.position===-1")?
+    check_html(mut rt, "p.max=4; p.value=3; p.position===0.75")?
+    check_html(mut rt, "s.nonce='y'; s.nonce==='y' && s.getAttribute('nonce')==='x'")?
+}
+
+test "HTML: immutable text controls, invalid patterns, message newlines and direct text" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<input required disabled id=x><textarea id=t>hello</textarea><span id=s>ignored</span>")
+    check_html(mut rt, "t.appendChild(s); t.defaultValue==='hello' && t.value==='hello' && !x.validity.valueMissing")?
+    check_html(mut rt, "x.disabled=false; x.value='abc'; x.pattern='a)(b'; !x.validity.patternMismatch")?
+    check_html(mut rt, r"x.setCustomValidity('a\r\nb\rc'); x.validationMessage==='a\nb\nc'")?
+}
+
+test "HTML: DataTransfer exposes a live FileList consumed by form controls" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<form id=f><input type=file name=upload id=x required></form>")
+    check_html(mut rt, "var dt=new DataTransfer(), file=new File(['hi'],'a.txt'); dt.items.add(file); dt.setData('text','ok'); dt.items.length===2 && dt.files.length===1 && dt.getData('text/plain')==='ok'")?
+    check_html(mut rt, r"x.files=dt.files; x.files===dt.files && x.value==='C:\\fakepath\\a.txt' && x.checkValidity() && new FormData(f).get('upload')===file")?
+    rt.collect()
+    check_html(mut rt, "dt.clearData(); dt.items[0].getAsFile()===file && dt.items.length===1")?
+    check_html(mut rt, "dt.items.remove(0); !x.checkValidity() && dt.files.length===0")?
+}
+
+test "HTML: dynamic script defaults, stylesheet disabled and anchor URL editing" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<style id=sty>body{color:red}</style><a id=a href='https://example.test/x'></a><div id=el></div>")
+    check_html(mut rt, "var s=el.ownerDocument.createElement('script'); s.async && HTMLScriptElement.supports('module') && HTMLScriptElement.supports('importmap')")?
+    check_html(mut rt, "s.async=false; !s.async && !s.hasAttribute('async')")?
+    check_html(mut rt, "a.port='80tail'; a.username='foo:bar'; a.port==='80' && a.username==='foo%3Abar'")?
+    let root = rt.host.doc.root
+    rt.host.inserted(root)
+    check_html(mut rt, "var sheet=sty.sheet; sty.disabled=true; sheet.disabled && sty.sheet===sheet")?
+    check_html(mut rt, "sheet.disabled=false; !sty.disabled")?
+}
+
+test "HTML: typed and scripted text have different length validation" {
+    let p = input_page("<input minlength=4 id=x>")?
+    defer p.close()
+    p.type_text("#x", "hi")?
+    assert p.evaluate("var x=document.querySelector('#x'); x.validity.tooShort")? == "true"
+    assert p.evaluate("x.value='ok'; x.validity.tooShort")? == "false"
+}
+
+test "HTML: selection fallback, past names and cloned indeterminateness" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<form id=f><input id=x name=old><input name=g><input name=g><select id=s><option>a<option>b</select></form>")
+    check_html(mut rt, "f.g===f.g && f.old===x")?
+    check_html(mut rt, "x.name='new'; f.old===x && !f.elements.old && f.new===x")?
+    check_html(mut rt, "x.indeterminate=true; x.cloneNode().indeterminate")?
+    check_html(mut rt, "s[1].selected=true; s[1].selected=false; s.selectedIndex===0")?
+    check_html(mut rt, "s.selectedIndex=-1; s.selectedIndex===-1")?
+    check_html(mut rt, "s[0].remove(); s.selectedIndex===0 && s.value==='b'")?
+}
+
+test "HTML: LegacyNullToEmptyString also applies to the shared reflection setter" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<font id=f></font><table id=t></table>")
+    check_html(mut rt, "f.color=null; t.cellPadding=null; f.getAttribute('color')==='' && t.cellPadding===''")?
+    check_html(mut rt, "f.color=undefined; f.color==='undefined'")?
+}
+
+test "HTML: media reports no decoded frames and retains text track metadata" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<video id=v><track id=cap kind=captions srclang=en></video>")
+    check_html(mut rt, "v.getVideoPlaybackQuality().totalVideoFrames===0 && v.textTracks[0]===cap.track && cap.track.kind==='captions'")?
+    check_html(mut rt, "var extra=v.addTextTrack('subtitles','French','fr'); v.textTracks[1]===extra && v.textTracks.length===2 && extra.mode==='hidden'")?
+    rt.collect()
+    check_html(mut rt, "v.textTracks.getTrackById('cap')===cap.track && extra.language==='fr' && v.srcObject===null")?
+}
+
+test "HTML: reopening from an async script invalidates the whole old script queue" {
+    let p = input_page("<title>before</title>")?
+    defer p.close()
+    // The parser is finished. A dynamically loaded script can replace the
+    // document (and its sibling script slots) before returning to the pump.
+    for source in ["document.open();document.write('<title>after</title>');document.close()", "document.title='stale'"] {
+        let n = p.host.doc.create_element("script")
+        p.host.view.scripts.items.push(Script { node: n, order: .Async, module: false, state: .Done, src: base.own(source), url: "https://events.test/async.js", external: true })
+        p.host.view.pending += 1
+    }
+    assert script_tasks(mut p)
+    assert p.evaluate("document.title")? == "\"after\""
+}
+
+test "HTML: parser form pointer survives moving a table, not splitting the tree" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<form id=out></form><table id=t><form id=f><tr><td><input id=x name=q><input form=out id=y><img name=pic id=i><button id=b></button></td></tr></table></form>")
+    check_html(mut rt, "!f.contains(x) && x.form===f && b.form===f && y.form===out && f.pic===i && f.q===x && f.elements.length===2")?
+    check_html(mut rt, "t.remove(); x.form===f && f.pic===i && y.form===null")?
+    check_html(mut rt, "out.appendChild(t); x.form===f && f.pic===i && !out.pic")?
+    check_html(mut rt, "f.remove(); x.form===out && b.form===out && out.pic===i && !f.pic && f.elements.length===0")?
+    check_html(mut rt, "out.appendChild(f); x.form===out && out.pic===i")?
+}
+
+test "HTML: form attribute overrides and clears exceptional parser ownership" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<table><form id=f><tr><td><textarea name=q id=x></textarea><select id=s></select><object id=o></object></td></tr></table></form>")
+    check_html(mut rt, "x.form===f && s.form===f && o.form===f")?
+    check_html(mut rt, "x.setAttribute('form','missing'); x.removeAttribute('form'); !x.form && f.elements.length===2")?
+}
+
+test "HTML: document colour aliases and dir reflect to the body and root" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<body id=b>")
+    check_html(mut rt, "var doc=b.ownerDocument; doc.fgColor='red'; doc.linkColor='green'; doc.dir='RTL'; b.text==='red' && b.link==='green' && doc.dir==='rtl'")?
+    check_html(mut rt, "doc.bgColor=null; b.getAttribute('bgcolor')===''")?
+}
+
+test "HTML: large clamped spans, canvas dimensions and progress decimal exponent" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<canvas id=c></canvas><progress max='1.e2' id=p></progress><table><tr><td id=x colspan=4294967296 rowspan=999999999999999999999></td></tr></table>")
+    check_html(mut rt, "x.colSpan===1000 && x.rowSpan===65534 && p.max===100")?
+    check_html(mut rt, "c.width=-1; c.height=2147483648; c.getAttribute('width')==='300' && c.getAttribute('height')==='150'")?
+}
+
+test "HTML: popover stacks distinguish manual, hint and invoker ancestors" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<div id=a popover><button id=b popovertarget=p>next</button></div><div popover id=p></div><div id=m popover=manual></div><div id=h popover=hint></div><div id=x popover></div>")
+    check_html(mut rt, "var from=null; p.onbeforetoggle=e=>from=e.source; a.showPopover(); m.showPopover(); b.click(); a.matches(':popover-open') && p.matches(':popover-open') && from===b")?
+    check_html(mut rt, "h.showPopover(); h.matches(':popover-open') && a.matches(':popover-open')")?
+    check_html(mut rt, "x.showPopover(); x.matches(':popover-open') && m.matches(':popover-open') && !a.matches(':popover-open') && !p.matches(':popover-open') && !h.matches(':popover-open')")?
+    check_html(mut rt, "x.remove(); !x.matches(':popover-open')")?
+    check_html(mut rt, "m.removeAttribute('popover'); !m.matches(':popover-open')")?
+}
+test "HTML: toggle dispatch is asynchronous and coalesces changes with the original oldState" {
+    let p = input_page("<div id=tip popover></div>")?
+    defer p.close()
+    assert p.evaluate("var tip=document.querySelector('#tip'), log=''; tip.ontoggle=e=>log+=e.oldState+'-'+e.newState; tip.showPopover(); tip.hidePopover(); log")? == "\"\""
+    p.wait(.Function("log!==''"), 500)?
+    assert p.evaluate("log")? == "\"closed-closed\""
+}
+
+test "HTML: selectedcontent tracks select value and excludes active subtrees" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<select id=s><button><selectedcontent id=c></selectedcontent></button><option value=a>one<option value=b><b>two</b><script>no()</script></select>")
+    check_html(mut rt, "c.textContent==='one' && s.length===2")?
+    check_html(mut rt, "s.value='b'; c.innerHTML==='<b>two</b>' && s.length===2")?
+    check_html(mut rt, "s.selectedIndex=-1; c.innerHTML===''")?
+    check_html(mut rt, "s[0].selected=true; c.textContent==='one'")?
+}
+test "HTML: selectedcontent reflects option mutation and optgroup disability" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<select id=s><button><selectedcontent id=c></selectedcontent></button><optgroup id=g disabled><option>A</optgroup><option disabled id=b>B</select>")
+    check_html(mut rt, "c.textContent==='' && s.selectedIndex===-1")?
+    check_html(mut rt, "g.disabled=false; c.textContent==='A' && s.selectedIndex===0")?
+    check_html(mut rt, "b.defaultSelected=true; c.textContent==='B' && s.selectedIndex===1")?
+    check_html(mut rt, "s.multiple=true; c.children.length===2 && s.options.length===2")?
+}
+
+test "HTML: option text fallback skips HTML images and respects an empty label" {
+    verify_page("", """
+        let o = doc.createElement('option'), span = doc.createElement('span');
+        let img = doc.createElement('img'), other = doc.createElementNS('urn:test', 'img');
+        img.alt = 'alternative';
+        img.append('hidden');
+        other.append(' visible ');
+        span.append(' a', img, 'b ', other);
+        o.append(span, ' c ');
+        let initial = J(o.text, o.value, o.label);
+        o.label = '';
+        let empty = o.label;
+        o.removeAttribute('label');
+        J(initial, empty, o.label, o.textContent.includes('hidden'))
+        """, "ab visible c,ab visible c,ab visible c,,ab visible c,true")?
+}
+
+test "HTML: an option says it is selected exactly when its select lists it" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<div id=box></div>")
+    let _ = rt.eval_script("box.same = s => [...s.options].every(o => o.selected === [...s.selectedOptions].includes(o)); box.put = h => { box.innerHTML = h; return box.firstChild }; box.on = s => [...s.options].map(o => +o.selected).join('')", "setup.js")?
+    for c in [
+        ("<select><option>a<option>b<option>c</select>", "100")
+        ("<select><option disabled>a<optgroup disabled><option>b</optgroup><option>c<option>d</select>", "0010")
+        ("<select><option selected>a<option>b<option selected>c</select>", "001")
+        ("<select size=3><option>a<option>b</select>", "00")
+        ("<select multiple><option selected>a<option>b<option selected>c</select>", "101")
+        ("<select><option disabled>a<option disabled>b</select>", "00")
+        ("<select><optgroup><option>a<option selected>b</optgroup><hr><option>c</select>", "010")
+        ("<select></select>", "")
+    ] {
+        check_html(mut rt, "{ let s = box.put('${c.0}'); box.on(s) === '${c.1}' && box.same(s) }")?
+    }
+    check_html(mut rt, "{ let s = box.put('<select><option>a<option>b<option>c</select>'); s.selectedIndex = -1; let x = box.on(s); s.options[1].selected = true; let y = box.on(s); s.options[1].selected = false; x === '000' && y === '010' && box.on(s) === '100' && box.same(s) }")?
+    check_html(mut rt, "{ let s = box.put('<select><option>a<option>b</select>'); s.value = 'none'; let x = box.on(s); s.options[1].remove(); s.add(new Option('n', 'n', false, true)); x === '00' && box.on(s) === '01' && box.same(s) }")?
+}
+
+test "HTML: rows and cells know their numbers in every part of a table" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, "<table id=t><tfoot><tr><td>f1<tr><td>f2</tfoot><tbody><tr><th>a<td>b<td>c<tr><td>d</tbody><thead><tr><td>h</thead><tbody><tr><td>e</tbody></table>")
+    let same = "[...t.rows].every((r, i) => r.rowIndex === i && r.sectionRowIndex === (r.parentNode === t ? i : [...r.parentNode.rows].indexOf(r)) && [...r.cells].every((c, k) => c.cellIndex === k))"
+    check_html(mut rt, "$same && [...t.rows].map(r => r.cells[0].textContent).join() === 'h,a,d,e,f1,f2'")?
+    // Rows right in the table, between the bodies, and other nodes in every place.
+    check_html(mut rt, "let r = document.createElement('tr'); t.insertBefore(r, t.tBodies[1]); t.insertBefore(document.createElement('caption'), t.firstChild); t.tBodies[0].insertBefore(document.createElement('div'), t.tBodies[0].firstChild); t.tBodies[0].insertBefore(new Text(' '), t.tBodies[0].firstChild); t.append(document.createElement('tr')); $same && r.rowIndex === 3 && t.rows.length === 8")?
+    check_html(mut rt, "let u = document.createElement('tr'), w = document.createElement('tbody'), x = document.createElement('tr'); w.append(document.createElement('tr'), x); u.rowIndex === -1 && u.sectionRowIndex === -1 && x.rowIndex === -1 && x.sectionRowIndex === 1 && document.createElement('td').cellIndex === -1")?
+}
+
+test "table part replacement reports removal and insertion in order" {
+    let p = input_page("<table id=t><caption><x-part></x-part></caption><thead><tr><td><x-part></x-part></td></tr></thead><tfoot><tr><td><x-part></x-part></td></tr></tfoot></table><table id=u></table>")?
+    defer p.close()
+    assert p.evaluate("""
+        (()=>{
+            const events=[];
+            customElements.define('x-part', class extends HTMLElement {
+                connectedCallback(){ events.push('in') }
+                disconnectedCallback(){ events.push('out') }
+            });
+            const observer=new MutationObserver(()=>{});
+            for(const el of [t,u]) observer.observe(el,{childList:true});
+            for(const dest of [t,u]) for(const key of ['caption','tHead','tFoot']){
+                events.length=0;
+                const part=t[key];
+                dest[key]=part;
+                const records=observer.takeRecords();
+                if(dest[key]!==part || events.join()!=='out,in' || records.length!==2) return false;
+                if(records[0].target!==t || records[0].removedNodes[0]!==part) return false;
+                if(records[1].target!==dest || records[1].addedNodes[0]!==part) return false;
+            }
+            return true;
+        })()
+        """)? == "true"
+}

@@ -1,0 +1,74 @@
+namespace web
+
+test "media types get the answers that lead a page to its player" {
+    for (t, want) in [("", ""), ("video/mp4", "maybe"), ("VIDEO/MP4", "maybe"), ("video/webm", "maybe"), ("application/vnd.apple.mpegurl", "maybe"), ("audio/mpeg", "probably")
+        ("video/quicktime", ""), ("video/mp2t", ""), ("text/plain", ""), ("application/dash+xml", ""), ("audio/mpeg;", "probably")
+        ("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"", "probably"), ("video/mp4;codecs=avc1.42E01E", "probably"), ("video/mp4; codecs=\"avc1\"", "maybe")
+        ("video/mp4; codecs=\"\"", "maybe"), ("video/mp4; codecs=\"foo\"", ""), ("video/mp4; codecs=\"hvc1.1.6.L93.B0\"", ""), ("video/webm; codecs=\"vp9, opus\"", "probably")
+        ("video/webm; codecs=\"vp8, vorbis\"", "probably"), ("video/ogg; codecs=\"theora, vorbis\"", ""), ("audio/ogg; codecs=opus", "probably"), ("audio/wav; codecs=\"1\"", "probably")] {
+        assert HTMLMediaElement_can_play_type(t) == want
+    }
+}
+
+priv fn wav_header(format: u16, channels: u16, rate: u32, byte_rate: u32, align: u16, data: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(b"RIFF")
+    b.push_u32_le(36 + data)
+    b.push_bytes(b"WAVE")
+    b.push_bytes(b"fmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(format)
+    b.push_u16_le(channels)
+    b.push_u32_le(rate)
+    b.push_u32_le(byte_rate)
+    b.push_u16_le(align)
+    b.push_u16_le(16)
+    b.push_bytes(b"data")
+    b.push_u32_le(data)
+    for _i in 0..data { b.push(0) }
+    b
+}
+
+test "PCM WAV metadata is bounded and validates its header" {
+    let good = wav_header(1, 2, 8000, 32000, 4, 64000)
+    assert pcm_wav_metadata(good).is_some(); let .Some(info) = pcm_wav_metadata(good) else { return }
+    assert info.channels == 2 && info.sample_rate == 8000 && info.duration == 2.0
+    assert pcm_wav_metadata(good[..20]).is_none()
+    assert pcm_wav_metadata(good[..44]).is_none()
+    let bad_format = wav_header(3, 2, 8000, 32000, 4, 64000)
+    assert pcm_wav_metadata(bad_format).is_none()
+    let bad_rate = wav_header(1, 2, 8000, 1, 4, 64000)
+    assert pcm_wav_metadata(bad_rate).is_none()
+    let bad_data = wav_header(1, 1, 8000, 8000, 2, 3)
+    assert pcm_wav_metadata(bad_data).is_none()
+}
+
+priv fn wav_chunk(mut b: Vec<u8>, name: [u8], size: u32) {
+    b.push_bytes(name); b.push_u32_le(size)
+    for _i in 0..size { b.push(0) }
+    if size & 1 != 0 { b.push(0) }
+}
+
+test "PCM WAV metadata walks bounded RIFF chunks" {
+    let good = wav_header(1,1,8000,16000,2,8000)
+    let padded: Vec<u8> = []
+    padded.push_bytes(b"RIFF")
+    padded.push_u32_le(8036 + 12 + 12)
+    padded.push_bytes(b"WAVE")
+    wav_chunk(mut padded, b"JUNK", 3)
+    padded.push_bytes(good[12..36])
+    wav_chunk(mut padded, b"LIST", 4)
+    padded.push_bytes(good[36..])
+    let .Some(info) = pcm_wav_metadata(padded) else { assert false; return }
+    assert info.duration == 0.5
+    let long_fmt = good.clone(); long_fmt[16] = 30
+    assert pcm_wav_metadata(long_fmt).is_none()
+    let short_riff = good.clone(); short_riff[4] = 20; short_riff[5] = 0
+    assert pcm_wav_metadata(short_riff).is_none()
+    let truncated = good[..good.len()-1]
+    assert pcm_wav_metadata(truncated).is_none()
+    let bits = good.clone(); bits[34] = 8; bits[35] = 0
+    assert pcm_wav_metadata(bits).is_none()
+    let zero_rate = good.clone(); zero_rate[24] = 0; zero_rate[25] = 0; zero_rate[26] = 0; zero_rate[27] = 0
+    assert pcm_wav_metadata(zero_rate).is_none()
+}

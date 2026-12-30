@@ -1,0 +1,185 @@
+namespace js
+
+/// An ephemeron table uses CLASS_WEAK_MAP for both kinds. The collector
+/// replaces dead keys with NULL, leaving the probe chain intact. Slot 1
+/// counts occupied buckets including tombstones, slot 2 distinguishes Set.
+priv fn weak_key(rt: Runtime, x: Value) -> bool {
+    x.is_object() || (x.is_symbol() && !rt.symbol_registry.contains(x))
+}
+
+priv fn weak_slot(rt: Runtime, list: u32, key: Value) -> u32 {
+    let mask = rt.list_cap(list) / 2 - 1
+    let i = lib_mix(key.ix()) & mask
+    let deleted: u32 = 0
+    loop {
+        let p = list + 1 + 2 * i
+        let k = rt.val(p)
+        if k == key { return p }
+        if k.is_empty() { return if deleted != 0 { deleted } else { p } }
+        if k.is_null() && deleted == 0 { deleted = p }
+        i = (i + 1) & mask
+    }
+}
+
+priv fn weak_grow(mut rt: Runtime, o: Value) fails { Throw } {
+    let old = rt.hidden(o, 0).ix()
+    let n = rt.list_cap(old) / 2
+    let live: u32 = 0
+    for i in 0u32..n {
+        let x = rt.list_get(old, i * 2)
+        if x.is_object() || x.is_symbol() { live += 1 }
+    }
+    let size = std.num.max(8u32, if live > n / 4 { 2 * n } else { n })
+    if size > 8388608 { fail rt.range_error("Weak collection too large") }
+    let list = rt.new_list(size * 2)
+    for i in 0u32..n {
+        let x = rt.list_get(old, i * 2)
+        if x.is_object() || x.is_symbol() {
+            let at = weak_slot(rt, list, x)
+            rt.set_val(at, x)
+            rt.set_val(at + 1, rt.list_get(old, i * 2 + 1))
+        }
+    }
+    if old != 0 { rt.retire(old, old + 1 + rt.list_cap(old)) }
+    rt.set_hidden(o, 0, Value.cell(list))
+    rt.set_hidden(o, 1, Value.raw(live.to_u64()))
+}
+
+priv fn weak_call(mut rt: Runtime, op: u32, set: bool, o: Value, x: Value, y: Value) -> Value fails { Throw } {
+    if op == 0 {
+        if rt.new_target.is_undefined() { fail rt.type_error("Weak collection requires new") }
+        let proto = rt.proto_from_new_target(if set { P_WEAK_SET } else { P_WEAK_MAP })?
+        let obj = rt.new_object_with(proto, CLASS_WEAK_MAP, 3)
+        rt.set_hidden(obj, 1, Value.raw(0))
+        rt.set_hidden(obj, 2, Value.bool(set))
+        return fill_collection(mut rt, obj, x, set)?
+    }
+    if rt.class_of(o) != CLASS_WEAK_MAP || rt.hidden(o, 2) != Value.bool(set) {
+        fail rt.type_error("Invalid weak collection receiver")
+    }
+    if op == 6 && !rt.is_callable(y) { fail rt.type_error("Callback is not callable") }
+    if !weak_key(rt, x) {
+        if op == 4 { return UNDEFINED }
+        if op < 3 { return FALSE }
+        fail rt.type_error("Invalid weak key")
+    }
+    let table = rt.hidden(o, 0).ix()
+    let at = if table != 0 { weak_slot(rt, table, x) } else { 0 }
+    let found = at != 0 && rt.val(at) == x
+    if op <= 2 {
+        if found && op == 1 { rt.set_val(at, NULL); rt.set_val(at + 1, EMPTY) }
+        return Value.bool(found)
+    }
+    if op != 3 && found { return rt.val(at + 1) }
+    if op == 4 { return UNDEFINED }
+    let value = if op == 6 { rt.call(y, UNDEFINED, [x])? } else if set { TRUE } else { y }
+    table = rt.hidden(o, 0).ix()
+    if rt.hidden(o, 1).ix() >= rt.list_cap(table) / 4 {
+        weak_grow(mut rt, o)?
+        table = rt.hidden(o, 0).ix()
+    }
+    at = weak_slot(rt, table, x)
+    if rt.val(at).is_empty() { rt.set_hidden(o, 1, Value.raw(rt.hidden(o, 1).bits + 1)) }
+    rt.set_val(at, x)
+    rt.set_val(at + 1, value)
+    if op == 3 { o } else { value }
+}
+
+priv fn install_weak(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: weak_dispatch })
+    let p = rt.proto(P_WEAK_REF)
+    let ctor = rt.new_ctor(m, 0, "WeakRef", 1, p)
+    rt.define_global("WeakRef", ctor)
+    rt.set_tag(p, "WeakRef")
+    rt.install(p, m, [Def { name: "deref", id: 1 }])
+    let f = rt.proto(P_FINALIZATION_REGISTRY)
+    let reg = rt.new_ctor(m, 2, "FinalizationRegistry", 1, f)
+    rt.define_global("FinalizationRegistry", reg)
+    rt.set_tag(f, "FinalizationRegistry")
+    rt.install(f, m, [Def { name: "register", id: 3, len: 2 }, Def { name: "unregister", id: 4, len: 1 }])
+}
+
+priv fn weak_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = weak_reference(mut rt, id, Args { base, argc }) catch {
+        Throw { v } => { return rt.threw(v) }
+    }
+    rt.ret = result
+    true
+}
+
+priv fn make_weak_ref(mut rt: Runtime, proto: Value, x: Value) -> Value {
+    let obj = rt.new_object_with(proto, CLASS_WEAK_REF, 2)
+    rt.set_hidden(obj, 0, x)
+    obj
+}
+
+/// The GC only queues an existing function; no heap allocation or user
+/// code until the next job checkpoint. Unregister can still cancel it.
+priv fn clear_weak_ref(mut rt: Runtime, at: u32) {
+    rt.set_val(at + 2, UNDEFINED)
+    let cleanup = rt.val(at + 3)
+    if cleanup.is_object() { rt.enqueue(cleanup) }
+}
+
+priv fn weak_reference(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let x = rt.arg(a, 0)
+    let this = rt.this(a)
+    if id == 0 {
+        if rt.new_target.is_undefined() || !weak_key(rt, x) { fail rt.type_error("Invalid WeakRef target") }
+        let proto = rt.proto_from_new_target(P_WEAK_REF)?
+        let _ = rt.kept.insert(x.bits)
+        return make_weak_ref(mut rt, proto, x)
+    }
+    if id == 1 {
+        if rt.class_of(this) != CLASS_WEAK_REF { fail rt.type_error("Invalid WeakRef receiver") }
+        let obj = rt.hidden(this, 0)
+        if !obj.is_undefined() { let _ = rt.kept.insert(obj.bits) }
+        return obj
+    }
+    if id == 2 {
+        if rt.new_target.is_undefined() || !rt.is_callable(x) { fail rt.type_error("Expected cleanup callback") }
+        let proto = rt.proto_from_new_target(P_FINALIZATION_REGISTRY)?
+        return rt.new_state_object(proto, STATE_FINALIZATION, [x, UNDEFINED])
+    }
+    if id == 5 {
+        let cleanup = rt.callee(a)
+        let registry = rt.hidden(cleanup, 2)
+        if !registry.is_undefined() {
+            let held = rt.hidden(cleanup, 3)
+            let _ = unlink_registration(mut rt, registry, cleanup, true)
+            let _ = rt.call(rt.hidden(registry, 1), UNDEFINED, [held])?
+        }
+        return UNDEFINED
+    }
+    if !rt.is_state(this, STATE_FINALIZATION) || !weak_key(rt, x) { fail rt.type_error("Invalid registry or target") }
+    if id == 4 { return Value.bool(unlink_registration(mut rt, this, x, false)) }
+    let held = rt.arg(a, 1)
+    let token = rt.arg(a, 2)
+    if held == x || (!token.is_undefined() && !weak_key(rt, token)) { fail rt.type_error("Invalid registration") }
+    let target = make_weak_ref(mut rt, NULL, x)
+    let weak = if token.is_undefined() { UNDEFINED } else { make_weak_ref(mut rt, NULL, token) }
+    let m = rt.hidden(rt.callee(a), 0).ix() & 4095
+    let cleanup = rt.new_native_with(m, 5, "", 0, [this, held, weak, rt.hidden(this, 2), target])
+    rt.set_hidden(target, 1, cleanup)
+    rt.set_hidden(this, 2, cleanup)
+    UNDEFINED
+}
+
+priv fn unlink_registration(mut rt: Runtime, reg: Value, key: Value, single: bool) -> bool {
+    let prev = reg
+    let slot: u32 = 2
+    let removed = false
+    loop {
+        let cur = rt.hidden(prev, slot)
+        if !cur.is_object() { break }
+        let weak = rt.hidden(cur, 4)
+        if (single && cur == key) || (!single && weak.is_object() && rt.hidden(weak, 0) == key) {
+            rt.set_hidden(prev, slot, rt.hidden(cur, 5))
+            rt.set_hidden(rt.hidden(cur, 6), 1, UNDEFINED)
+            for i in 2u32..7 { rt.set_hidden(cur, i, UNDEFINED) }
+            removed = true
+            if single { break }
+        } else { prev = cur; slot = 5 }
+    }
+    removed
+}

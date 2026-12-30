@@ -1,0 +1,18 @@
+namespace layout
+
+test "sticky translated inside a padded containing block cannot enter its padding" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let container = sized(200.0,100.0)
+    container.padding = [css.Len.Px(10.0);4]
+    container.border = [css.BorderSide { width:2.0,style:.Solid,color:base.BLACK };4]
+    let parent = add(mut p,root,move container)
+    let s = sized(200.0,25.0)
+    s.position = .Sticky
+    s.inset[3] = .Len(.Px(40.0))
+    s.inset[0] = .Len(.Px(120.0))
+    let pin = add(mut p,parent,move s)
+    let t = solve(p)
+    assert rect(t,pin).x == 12.0
+    assert rect(t,pin).y == 87.0
+}

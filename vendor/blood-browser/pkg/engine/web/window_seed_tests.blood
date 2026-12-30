@@ -1,0 +1,151 @@
+namespace web
+
+test "a prepared HTML window binds the actual page once, after blank, before script" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false, width: 712.0 })
+    defer p.close()
+    let template = WindowSeed.prepare()?
+    defer template.close()
+    let seed = WindowSeed.empty()
+    template.instantiate(mut seed)
+    p.seed_window(mut seed)
+    seed.close()
+    p.host.tools.on = true
+    let _ = p.set_content("", "about:blank")
+    assert !p.seed.ready.is_empty_linear() && p.runtimes.is_empty_linear()
+    p.host.tools.preload.push(ToolScript { source: "window.saved=document" })
+    let _ = p.set_content("<title>Actual</title><p id=test>Hello</p><script>window.seen = saved === document; queueMicrotask(()=>window.n=17)</script>", "https://example.test/one")
+    assert p.seed.ready.is_empty_linear()
+    assert p.evaluate("[seen,n,document.title,innerWidth,location.pathname,document.querySelector('#test').textContent]")? == "[true,17,\"Actual\",712,\"/one\",\"Hello\"]"
+    let _ = p.set_content("<title>Next</title>", "https://example.test/two")
+    assert p.evaluate("[typeof n,document.title,saved===document]")? == "[\"undefined\",\"Next\",true]"
+}
+
+test "an XML document cannot take the HTML document wrapper" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let seed = WindowSeed.prepare()?
+    p.seed_window(mut seed)
+    seed.close()
+    p.host.doc.content_type = "text/xml"
+    assert !use_window_seed(mut p)
+    assert p.runtimes.is_empty_linear()
+}
+
+test "prepared bindings cannot override device or origin exposure" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let seed = WindowSeed.prepare()?
+    p.seed_window(mut seed)
+    seed.close()
+    p.host.tools.touch = true
+    assert !use_window_seed(mut p)
+    p.host.tools.touch = false
+    p.host.doc.url = "http://example.test/"
+    assert !use_window_seed(mut p)
+    p.host.doc.url = "http://127.0.0.1/"
+    assert use_window_seed(mut p)
+}
+
+test "window copies own even nested bootstrap tables and document roots" {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    for i in 0..3 {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let copy = WindowSeed.empty()
+        source.instantiate(mut copy)
+        assert !copy.ready.is_empty_linear()
+        p.seed_window(mut copy)
+        copy.close()
+        p.host.tools.on = true
+        let _ = p.set_content("<title>Fresh</title>", "https://example.test/")
+        assert p.evaluate("new WebAssembly.Memory({initial:1}).buffer.byteLength")? == "65536"
+        assert p.evaluate("[Object.prototype.changed,typeof document.createElement,document.title,typeof Math.max]")? == "[null,\"function\",\"Fresh\",\"function\"]"
+        assert p.evaluate("Object.prototype.changed=42; delete Document.prototype.createElement; Math.max=42; document.title='Old'; document.title")? == "\"Old\""
+        assert p.seed.ready.is_empty_linear()
+    }
+}
+
+test "the same target can consume a private bootstrap on every navigation" {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.host.tools.on = true
+    for i in 0..5 {
+        p.prepare_navigation(source)
+        p.prepare_navigation(source)
+        assert p.seed.ready.len_linear() == 1
+        let _ = p.set_content("<title>$i</title><script>window.got=typeof Object.prototype.old; Object.prototype.old=location.pathname</script>", "https://example.test/$i")
+        assert p.seed.ready.is_empty_linear()
+        assert p.evaluate("[got,({}).old,document.title]")? == "[\"undefined\",\"/$i\",\"$i\"]"
+    }
+}
+
+test "a copied window answers small built-ins, absent properties and dense arrays like any other" {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let copy = WindowSeed.empty()
+    source.instantiate(mut copy)
+    p.seed_window(mut copy)
+    copy.close()
+    let _ = p.set_content("""
+        <form id=f><input name=who></form><script>
+        var r=[], q=[], o=document.createElement('p');
+        for(let i=0;i<3;i++)r.push('az'.charCodeAt(1),Math.floor(1.5),typeof o.missing,o.missing===undefined,'x'.nope===undefined);
+        for(let i=0;i<9;i++)q.push(i); q.unshift(q.pop()); r.push(q.shift(),q.length,q.indexOf(7),q[99],[,1][0]);
+        r.push(window===self,Array.isArray(q),({a:1}).hasOwnProperty('a'),f.who.name,typeof f.addEventListener,f.missing);
+        </script>
+        """, "https://example.test/")
+    assert p.evaluate("r.map(String).join()")? == "\"122,1,undefined,true,true,122,1,undefined,true,true,122,1,undefined,true,true,8,8,7,undefined,undefined,true,true,true,who,function,undefined\""
+}
+
+test "window copies answer small built-ins and absent properties like a heap of their own" {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    let copy = WindowSeed.empty()
+    source.instantiate(mut copy)
+    defer copy.close()
+    assert !copy.ready.is_empty_linear()
+    // Each table that calls and property reads go by without asking has to come along.
+    assert copy.ready[0].quick == source.ready[0].quick && copy.ready[0].quick.len() > 0
+    assert copy.ready[0].absent == source.ready[0].absent && copy.ready[0].absent != 0
+}
+
+test "the built-in sheet goes from page to page unchanged, whatever a page styles" {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    for i in 0..3 {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: true, styles: true })
+        defer p.close()
+        p.lend_sheet(mut source)
+        assert !source.ua.ready()
+        for j in 0..2 {
+            let _ = p.set_content("<style>b{font-weight:100!important;display:block} p{margin:$j}</style><p>a<b>b</b>", "https://example.test/$j")
+            assert p.evaluate("[getComputedStyle(document.querySelector('b')).fontWeight,getComputedStyle(document.querySelector('p')).display]")? == "[\"100\",\"block\"]"
+        }
+        p.return_sheet(mut source)
+        assert source.ua.ready() && source.ua.is_builtin()
+    }
+}
+
+test "a prepared window cannot hide WebMCP from a feature-enabled page" {
+    let source = WindowSeed.prepare()?
+    defer source.close()
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    // A copy may already exist when the automation client enables WebMCP.
+    p.prepare_navigation(source)
+    assert !p.seed.ready.is_empty_linear()
+    p.host.platform.model_context = true
+    let _ = p.set_content("""
+        <script>
+        document.modelContext.registerTool({name:'lookup', description:'Look up an item', execute() {}});
+        </script>
+        """, "https://example.test/")
+    assert p.evaluate("document.modelContext instanceof ModelContext")? == "true"
+    let tools = p.host.model_tools()
+    assert tools.len() == 1 && tools[0].name == "lookup"
+}

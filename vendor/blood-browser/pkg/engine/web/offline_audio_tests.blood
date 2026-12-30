@@ -1,0 +1,51 @@
+namespace web
+
+test "offline sources retain separate scheduled samples across edits and GC" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, """
+        var ctx = new OfflineAudioContext(1,4,8000), result;
+        (function() {
+            const b = ctx.createBuffer(1,2,8000);
+            for (let i=0; i<2; i++) {
+                b.getChannelData(0).fill((i+1)/4);
+                const src = ctx.createBufferSource();
+                src.connect(ctx.destination);
+                if (i===0) src.buffer = b;
+                src.start(i*2/8000);
+                if (i===1) src.buffer = b;
+            }
+            b.getChannelData(0).fill(-1);
+        })()
+        """)?
+    rt.collect()
+    let _ = win_eval(mut rt, "ctx.startRendering().then(b=>result=Array.from(b.getChannelData(0)).join())")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "result==='0.25,0.25,0.5,0.5'")? == js.TRUE
+}
+
+test "detached channels silence the entire source and closed contexts never acquire" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, """
+        var ctx = new OfflineAudioContext(1,2,8000), result;
+        var b = ctx.createBuffer(2,2,8000);
+        b.getChannelData(0).fill(1);
+        b.getChannelData(1).buffer.transferToFixedLength();
+        var a = ctx.createBufferSource(), s = ctx.createBufferSource();
+        a.connect(ctx.destination); a.buffer=b; a.start();
+        s.connect(ctx.destination); s.start(); s.buffer=b;
+        ctx.startRendering().then(b=>result=Array.from(b.getChannelData(0)).join());
+        """)?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "result==='0,0'")? == js.TRUE
+    let _ = win_eval(mut rt, """
+        var live = ctx.createBuffer(1,2,8000);
+        var before = ctx.createBufferSource(), after = ctx.createBufferSource();
+        before.buffer=live; before.start();
+        after.start(); after.buffer=live;
+        """)?
+    for source in rt.host.slots.audio_buffer_source_node.at { assert source.acquired.is_empty() }
+}

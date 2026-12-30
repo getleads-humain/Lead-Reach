@@ -1,0 +1,273 @@
+/// Iterative even for deep script-built trees.
+namespace html
+
+pub fn serialize(doc: dom.Document, n: base.NodeId, outer: bool) -> str {
+    markup(doc, n, outer, Serialization {}, false)
+}
+
+pub fn serialize_with_scripting(doc: dom.Document, n: base.NodeId, outer: bool, scripting: bool) -> str {
+    markup(doc, n, outer, Serialization { scripting }, false)
+}
+
+/// getHTML can include serializable roots or a caller-supplied list of shadow
+/// roots (including closed roots). innerHTML and outerHTML never include them.
+pub struct Serialization {
+    pub scripting: bool = true
+    pub serializable_shadow_roots: bool = false
+    pub shadow_roots: Vec<base.NodeId> = []
+}
+
+pub fn serialize_with(doc: dom.Document, n: base.NodeId, outer: bool, options: Serialization) -> str {
+    markup(doc, n, outer, options, false)
+}
+
+pub fn serialize_xml(doc: dom.Document, n: base.NodeId, outer: bool) -> str {
+    markup(doc, n, outer, Serialization { scripting: false }, true)
+}
+
+priv fn serial_void(n: dom.Node) -> bool {
+    if !(n.ns is .Html) { return false }
+    tag_info(n.name).tag is .Area | .Base | .Basefont | .Bgsound | .Br | .Col | .Embed | .Frame | .Hr |
+        .Img | .Input | .Keygen | .Link | .Meta | .Param | .Source | .Track | .Wbr
+}
+
+priv fn literal_parent(doc: dom.Document, parent: base.NodeId, scripting: bool) -> bool {
+    if parent.is_none() || !(doc.at(parent).ns is .Html) { return false }
+    let t = tag_info(doc.at(parent).name).tag
+    t is .Script | .Style | .Xmp | .Iframe | .Noembed | .Noframes | .Plaintext || (scripting && t is .Noscript)
+}
+
+priv fn escaped(mut out: str, s: str, attr: bool, xml_mode: bool) {
+    let b: [u8] = s
+    let start: u64 = 0
+    for i in 0..b.len() {
+        let entity: str = match b[i] {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' if attr => "&quot;"
+            '\r' if xml_mode => "&#13;"
+            '\n' if xml_mode && attr => "&#10;"
+            '\t' if xml_mode && attr => "&#9;"
+            194 if !xml_mode && i + 1 < b.len() && b[i + 1] == 160 => "&nbsp;"
+            _ => ""
+        }
+        if entity.len() == 0 { continue }
+        if i > start { out.push(s[start..i]) }
+        out.push(entity)
+        start = i + (if b[i] == 194 { 2 } else { 1 })
+    }
+    if start < b.len() { out.push(s[start..]) }
+}
+
+priv fn tag_markup(mut out: str, doc: dom.Document, id: base.NodeId, closing: bool, xml_mode: bool) {
+    let n: view dom.Node = doc.at(id)
+    out.push(if closing { "</" } else { "<" })
+    if n.prefix != base.NO_ATOM && (xml_mode || !(n.ns is .Html | .Svg | .MathMl)) {
+        out.push(doc.atoms.text(n.prefix))
+        out.push(":")
+    }
+    out.push(doc.atoms.text(n.name))
+    if closing {
+        out.push(">")
+        return
+    }
+    // Emit the boundary once, without changing the live attribute list.
+    if !doc.registries.is_empty() || n.flags & dom.F_NULL_REGISTRY != 0 {
+        let own = doc.registry(id)
+        let parent = if n.parent.is_some() { n.parent } else { n.owner }
+        if own != 0 && own != doc.registry(parent) && !(doc.atoms.find("customelementregistry") is .Some(key) && doc.has_attr(id, key)) {
+            out.push(" customelementregistry=\"\"")
+        }
+    }
+    // Polyfills look for this to see whether customized built-in elements work, and take over if it's missing.
+    if !xml_mode && !doc.is_names.is_empty() && doc.is_names.lookup(id.ix) is .Some(is) && !(doc.atoms.find("is") is .Some(key) && doc.has_attr(id, key)) {
+        out.push(" is=\"")
+        escaped(mut out, doc.atoms.text(is), true, false)
+        out.push("\"")
+    }
+    for a in n.attrs {
+        out.push(" ")
+        match a.ns {
+            .Xml => { out.push("xml:") }
+            .XLink if !xml_mode || a.prefix == base.NO_ATOM => { out.push("xlink:") }
+            .XmlNs if doc.atoms.text(a.name) != "xmlns" => { out.push("xmlns:") }
+            _ if a.prefix != base.NO_ATOM => {
+                out.push(doc.atoms.text(a.prefix))
+                out.push(":")
+            }
+            _ => {}
+        }
+        out.push(doc.atoms.text(a.name))
+        out.push("=\"")
+        escaped(mut out, a.value, true, xml_mode)
+        out.push("\"")
+    }
+}
+
+priv fn leaf_markup(mut out: str, doc: dom.Document, n: dom.Node, scripting: bool, xml_mode: bool) {
+    match n.kind {
+        .CData if xml_mode => {
+            out.push("<![CDATA[")
+            out.push(n.text.replace("]]>", "]]]]><![CDATA[>"))
+            out.push("]]>")
+        }
+        .Text | .CData => {
+            if !xml_mode && literal_parent(doc, n.parent, scripting) { out.push(n.text) }
+            else { escaped(mut out, n.text, false, xml_mode) }
+        }
+        .Comment => {
+            out.push("<!--")
+            out.push(n.text)
+            out.push("-->")
+        }
+        .ProcessingInstruction => {
+            out.push("<?")
+            out.push(doc.atoms.text(n.name))
+            out.push(" ")
+            out.push(n.text)
+            out.push("?>")
+        }
+        .Doctype => {
+            out.push("<!DOCTYPE ")
+            out.push(doc.atoms.text(n.name))
+            if xml_mode {
+                let ids = n.text.split("\0")
+                if ids.len() == 2 {
+                    if ids[0] != "" { out.push(" PUBLIC \"${ids[0]}\" \"${ids[1]}\"") }
+                    else if ids[1] != "" { out.push(" SYSTEM \"${ids[1]}\"") }
+                }
+            }
+            out.push(">")
+        }
+        _ => {}
+    }
+}
+
+priv fn serial_first(doc: dom.Document, n: dom.Node) -> base.NodeId {
+    if n.content.is_some() { doc.at(n.content).first } else { n.first }
+}
+
+@derive(Copy)
+priv struct Visit { node: base.NodeId, close: bool = false, siblings: bool = false, detached: bool = false, default_ns: dom.Ns = .None }
+
+priv fn markup(doc: dom.Document, root: base.NodeId, outer: bool, options: Serialization, xml_mode: bool) -> str {
+    if root.is_none() || (!outer && !xml_mode && serial_void(doc.at(root))) { return "" }
+    let out: str = ""
+    let stack: Vec<Visit> = [Visit { node: if outer { root } else { serial_first(doc, doc.at(root)) }, siblings: !outer, detached: true }]
+    if !outer { shadow_markup(mut out, mut stack, doc, doc.at(root), options) }
+    while stack.len() > 0 {
+        let v = stack.pop() ?? Visit { node: base.NO_NODE }
+        if v.node.is_none() { continue }
+        let n = doc.at(v.node)
+        if v.close {
+            if n.kind is .Fragment { out.push("</template>") }
+            else { tag_markup(mut out, doc, v.node, true, xml_mode) }
+            continue
+        }
+        if v.siblings && n.next.is_some() { stack.push(Visit { node: n.next, siblings: true, detached: v.detached, default_ns: v.default_ns }) }
+        let ns = v.default_ns
+        if n.kind is .Element {
+            tag_markup(mut out, doc, v.node, false, xml_mode)
+            if xml_mode {
+                ns = xml_namespaces(mut out, doc, n, ns, v.detached)
+                if serial_first(doc, n).is_none() {
+                    out.push("/>")
+                    continue
+                }
+            }
+            out.push(">")
+            if !xml_mode && serial_void(n) { continue }
+            stack.push(Visit { node: v.node, close: true })
+        } else if !(n.kind is .Document | .Fragment) {
+            leaf_markup(mut out, doc, n, options.scripting, xml_mode)
+            continue
+        }
+        let first = serial_first(doc, n)
+        if first.is_some() { stack.push(Visit { node: first, siblings: true, default_ns: ns }) }
+        shadow_markup(mut out, mut stack, doc, n, options)
+    }
+    out
+}
+
+priv fn shadow_markup(mut out: str, mut stack: Vec<Visit>, doc: dom.Document, host: dom.Node, options: Serialization) {
+    let root = host.shadow
+    if root.is_none() { return }
+    let flags = doc.at(root).flags
+    let serializable = flags & dom.F_SHADOW_SERIALIZABLE != 0
+    if !(options.serializable_shadow_roots && serializable) && !options.shadow_roots.contains(root) { return }
+    out.push("<template shadowrootmode=\"")
+    out.push(if flags & dom.F_SHADOW_CLOSED == 0 { "open\"" } else { "closed\"" })
+    if flags & dom.F_SHADOW_DELEGATES_FOCUS != 0 { out.push(" shadowrootdelegatesfocus=\"\"") }
+    if serializable { out.push(" shadowrootserializable=\"\"") }
+    if flags & dom.F_SHADOW_MANUAL_SLOTS != 0 { out.push(" shadowrootslotassignment=\"manual\"") }
+    if flags & dom.F_SHADOW_CLONABLE != 0 { out.push(" shadowrootclonable=\"\"") }
+    if flags & dom.F_REGISTRY_MARK != 0 { out.push(" shadowrootcustomelementregistry=\"\"") }
+    out.push(">")
+    stack.push(Visit { node: root, close: true })
+    stack.push(Visit { node: root })
+}
+
+priv fn xml_uri(ns: dom.Ns) -> str {
+    match ns {
+        .Html => "http://www.w3.org/1999/xhtml"
+        .Svg => "http://www.w3.org/2000/svg"
+        .MathMl => "http://www.w3.org/1998/Math/MathML"
+        .XLink => "http://www.w3.org/1999/xlink"
+        .Xml => "http://www.w3.org/XML/1998/namespace"
+        .XmlNs => "http://www.w3.org/2000/xmlns/"
+        _ => ""
+    }
+}
+
+/// When a subtree is serialized alone, its inherited declarations aren't on
+/// the output stack. Preserve the nearest binding for each prefix, including
+/// unrecognized vocabularies represented by Ns.Other.
+priv fn xml_namespaces(mut out: str, doc: dom.Document, n: dom.Node, inherited: dom.Ns, detached: bool) -> dom.Ns {
+    let declared = false
+    let xlink = false
+    let linked = false
+    let ns = inherited
+    let seen: Set<base.Atom> = Set.new()
+    for a in n.attrs {
+        if a.ns is .XmlNs {
+            if a.prefix == base.NO_ATOM {
+                declared = true
+                ns = xml_ns(a.value)
+            }
+            if detached { let _ = seen.insert(a.name) }
+            if doc.atoms.text(a.name) == "xlink" { linked = true }
+        }
+        if a.ns is .XLink && (a.prefix == base.NO_ATOM || doc.atoms.text(a.prefix) == "xlink") { xlink = true }
+    }
+    if detached {
+        let at = n.parent
+        while at.is_some() {
+            for a in doc.at(at).attrs {
+                if !(a.ns is .XmlNs) || !seen.insert(a.name) { continue }
+                if a.prefix == base.NO_ATOM {
+                    ns = xml_ns(a.value)
+                    if n.prefix == base.NO_ATOM && ns != n.ns { continue }
+                    declared = true
+                    out.push(" xmlns=\"")
+                } else {
+                    if doc.atoms.text(a.name) == "xlink" { linked = true }
+                    out.push(" xmlns:")
+                    out.push(doc.atoms.text(a.name))
+                    out.push("=\"")
+                }
+                escaped(mut out, a.value, true, true)
+                out.push("\"")
+            }
+            at = doc.at(at).parent
+        }
+    }
+    if xlink && !linked { out.push(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"") }
+    if n.prefix != base.NO_ATOM { return ns }
+    if !declared && ns != n.ns && !(n.ns is .Other) {
+        out.push(" xmlns=\"")
+        out.push(xml_uri(n.ns))
+        out.push("\"")
+    }
+    n.ns
+}

@@ -1,0 +1,121 @@
+namespace web
+
+/// A document with some nodes, and one script after another, each in the world it names.
+priv fn worlds(steps: [(str, str, str)]) -> str fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.scripts = true
+    install_bindings(mut rt, false)
+    let root = rt.host.doc.root
+    let doc = wrap_node(mut rt, root)
+    install_loop(mut rt, doc)
+    let body = rt.host.doc.create_element("body")
+    let b = rt.host.doc.create_element("button")
+    let id = rt.host.doc.atoms.intern("id")
+    rt.host.doc.set_attr(b, id, "b")
+    let html = rt.host.doc.create_element("html")
+    rt.host.doc.append(root, html)
+    rt.host.doc.append(html, body)
+    rt.host.doc.append(body, b)
+    let wrong: Vec<str> = []
+    for s in steps {
+        let actual = in_world(mut rt, s.0, s.1)
+        if actual != s.2 { wrong.push("[${s.0}] $actual, not ${s.2}") }
+    }
+    std.text.join(wrong, "; ")
+}
+
+priv fn in_world(mut rt: js.Runtime, key: str, source: str) -> str {
+    let .Some(realm) = open_world(mut rt, key) else { return "no world" }
+    rt.realm = realm
+    rt.set_deadline(deadline_in(5000))
+    let out = try { let v = rt.eval_script(source, "world.js")?; rt.to_text(v)? } catch {
+        js.Throw { v } => rt.format_uncaught(v)
+    }
+    rt.realm = 0
+    rt.run_jobs() catch { js.Throw { .. } => {} }
+    rt.collect()
+    out
+}
+
+test "worlds: globals, expandos and built-ins are each world's own" {
+    assert worlds([
+        ("", "var page = 1; let lexical = 2; window.shared = 3; Array.prototype.map = () => 'evil'; JSON.stringify = () => 'evil'; b.expando = 5; Node.prototype.extra = 1; 'ok'", "ok")
+        ("util", "typeof page + typeof lexical + typeof shared + [1].map(x => x + 1) + JSON.stringify([1]) + b.expando + ('extra' in b)", "undefinedundefinedundefined2[1]undefinedfalse")
+        ("util", "Element.prototype.remove = null; Object.prototype.leak = 1; globalThis.mine = 7; mine", "7")
+        ("", "typeof b.remove + ({}).leak + typeof mine", "functionundefinedundefined")
+        ("other", "typeof mine + typeof b.remove", "undefinedfunction")
+        ("util", "mine", "7")
+    ])? == ""
+}
+
+test "worlds: one tree, a wrapper for each world" {
+    assert worlds([
+        ("util", "b.textContent = 'from util'; b.setAttribute('data-x', '1'); var kept = document.body.firstChild; kept === b && b instanceof HTMLButtonElement && document.defaultView === window", "true")
+        ("", "b.textContent + b.dataset.x + (b instanceof HTMLButtonElement) + (document.defaultView === window)", "from util1truetrue")
+        ("", "document.body.innerHTML = '<p>new</p>'; 1", "1")
+        ("util", "document.querySelector('p').textContent + kept.isConnected + (kept.ownerDocument === document)", "newfalsetrue")
+    ])? == ""
+}
+
+test "worlds: an event reaches listeners of every world, with that world's objects" {
+    assert worlds([
+        ("", "var log = []; b.addEventListener('click', e => { log.push(e instanceof MouseEvent, e.target === b, e.currentTarget === b, e.view === null || e.view === window); e.note = 'page' }); b.onclick = e => log.push('handler'); 1", "1")
+        ("util", "var log = []; b.addEventListener('click', function(e) { log.push(e instanceof MouseEvent, e.target === b, this === b, e.note, e.composedPath()[0] === b); e.preventDefault() }); b.onclick === null", "true")
+        ("util", "b.onclick = () => log.push('util handler'); b.click(); log.join()", "true,true,true,,true,util handler")
+        ("", "log.join()", "true,true,true,true,handler")
+        ("", "b.dispatchEvent(new MouseEvent('click', { cancelable: true }))", "false")
+    ])? == ""
+}
+
+test "worlds: data on events is copied, functions don't cross" {
+    assert worlds([
+        ("util", "var got; b.addEventListener('x', e => { got = e.detail }); 1", "1")
+        ("", "var sent = { list: [1, { two: 2 }], node: b, f() {}, map: new Map([[1, 2]]) }; b.dispatchEvent(new CustomEvent('x', { detail: sent })); sent.list[1].two", "2")
+        ("util", "[got instanceof Object, got.list instanceof Array, got.list[1].two, got.node === b, got.f, got.map instanceof Map, got.map.get(1)].join()", "true,true,2,true,,true,2")
+        ("util", "got.list[1].two = 9; got.__proto__ === Object.prototype", "true")
+        ("", "sent.list[1].two", "2")
+    ])? == ""
+}
+
+test "worlds: observers of one world see changes another makes" {
+    assert worlds([
+        ("util", "var seen = []; new MutationObserver((list, o) => { for (const r of list) seen.push(list instanceof Array, r instanceof MutationRecord, r.target === b, r.attributeName, o instanceof MutationObserver) }).observe(b, { attributes: true }); 1", "1")
+        ("", "b.setAttribute('title', 't'); 1", "1")
+        ("util", "seen.join()", "true,true,true,title,true")
+    ])? == ""
+}
+
+test "worlds: custom elements belong to the page" {
+    assert worlds([
+        ("", "var made = []; customElements.define('x-a', class extends HTMLElement { constructor() { super(); made.push(this instanceof HTMLElement) } connectedCallback() { made.push('in'); this.secret = 1 } attributeChangedCallback(n, o, v) { made.push(n + v) } static observedAttributes = ['k'] }); 1", "1")
+        ("util", "var x = document.createElement('x-a'); document.body.appendChild(x); x.setAttribute('k', 'v'); [customElements, x instanceof HTMLElement, x.secret, x.localName].join()", ",true,,x-a")
+        ("", "made.join()", "true,in,kv")
+    ])? == ""
+}
+
+test "worlds: page attributes compile in the page's world" {
+    assert worlds([
+        ("", "var hits = 0; b.setAttribute('onclick', 'hits++; this.last = event.type'); 1", "1")
+        ("util", "b.click(); typeof hits + b.last + b.onclick", "undefinedundefinednull")
+        ("", "hits + b.last", "1click")
+    ])? == ""
+}
+
+test "worlds: ShadowRealm and errors keep to their world" {
+    assert worlds([
+        ("util", "try { b.appendChild(1) } catch (e) { e instanceof TypeError }", "true")
+        ("util", "try { document.createElement('1') } catch (e) { e instanceof DOMException }", "true")
+        ("util", "try { b.dispatchEvent(1) } catch (e) { e.constructor === TypeError }", "true")
+        ("util", "navigator === navigator && navigator instanceof Navigator && location === document.location", "true")
+        ("", "navigator.mark = 1; location instanceof Location", "true")
+        ("util", "navigator.mark", "undefined")
+    ])? == ""
+}
+
+test "worlds: scripts a world inserts run in the page's world" {
+    assert worlds([
+        ("util", "var s = document.createElement('script'); s.textContent = 'var inserted = 3; b.fromPage = typeof s'; document.body.appendChild(s); typeof inserted + typeof b.fromPage", "undefinedundefined")
+        ("", "inserted + b.fromPage", "3undefined")
+    ])? == ""
+}

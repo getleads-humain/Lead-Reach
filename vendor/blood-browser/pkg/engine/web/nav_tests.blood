@@ -1,0 +1,109 @@
+namespace web
+
+priv fn nav_lab() -> js.Runtime fails { std.sys.IoError } {
+    let rt = js.Runtime.new()?
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    let _ = try win_eval(mut rt, "var log=[], put=x=>log.push(String(x)), bad=e=>log.push(e.name+': '+e.message), L=navigator.locks")
+    rt
+}
+/// Run `code`, then all jobs, then compare the log.
+priv fn nav_gives(mut rt: js.Runtime, code: str, want: str) -> bool fails { js.Throw } {
+    let _ = win_eval(mut rt, "log.length=0; $code")?
+    rt.run_jobs()?
+    let v = win_eval(mut rt, "log.join('|')")?
+    let got = rt.to_utf8(v)
+    if got != want { let _ = dbg(got.clone()) }
+    got == want
+}
+
+test "locks: exclusive ones wait, shared ones share, and later shared ones don't pass a waiting exclusive" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "var free, wait=new Promise(r=>free=r); L.request('a',{mode:'shared'},()=>{put('s1');return wait}); L.request('a',{mode:'shared'},()=>put('s2')); L.request('a',()=>put('x')); L.request('a',{mode:'shared'},()=>put('s3')); L.request('b',l=>put(l.name+l.mode))", "s1|s2|bexclusive")?
+    assert nav_gives(mut rt, "L.query().then(q=>put([q.held.length,q.held[0].mode,q.pending.map(p=>p.mode),q.held[0].clientId.length].join()))", "1,shared,exclusive,shared,32")?
+    assert nav_gives(mut rt, "free()", "x|s3")?
+    assert nav_gives(mut rt, "L.request('a',()=>{throw new RangeError('q')}).catch(bad); L.request('a',async()=>5).then(put)", "RangeError: q|5")?
+}
+test "locks: ifAvailable, steal, signals and wrong options" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "L.request('a',()=>new Promise(()=>{})).catch(bad); L.request('a',{ifAvailable:true},l=>put(l)); L.request('b',{ifAvailable:true},l=>put(l.name))", "null|b")?
+    assert nav_gives(mut rt, "var c=new AbortController; L.request('a',{signal:c.signal},()=>put('never')).catch(bad); c.abort()", "AbortError: signal is aborted without reason")?
+    assert nav_gives(mut rt, "L.request('a',{steal:true},()=>put('mine'))", "AbortError: Lock broken by another request with the 'steal' option.|mine")?
+    assert nav_gives(mut rt, "L.request('-a',()=>1).catch(bad); L.request('a').catch(bad)", "NotSupportedError: Failed to execute 'request' on 'LockManager': Names cannot start with '-'.|TypeError: Failed to execute 'request' on 'LockManager': 2 arguments required, but only 1 present.")?
+}
+test "devices: none, and each request for one fails as it does without them" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "navigator.mediaDevices.enumerateDevices().then(l=>put(l.length)); navigator.mediaDevices.getUserMedia({audio:true}).catch(bad); navigator.mediaDevices.getUserMedia().catch(bad)", "0|NotFoundError: Requested device not found|TypeError: Failed to execute 'getUserMedia' on 'MediaDevices': At least one of audio and video must be requested")?
+    assert nav_gives(mut rt, "navigator.getBattery().then(b=>put([b.level,b.charging,b.dischargingTime]))", "1,true,Infinity")?
+    assert nav_gives(mut rt, "navigator.credentials.get({password:true}).then(put); navigator.credentials.get().catch(bad); navigator.share({title:'a'}).catch(e=>put(e.name))", "null|NotSupportedError: No credential type was specified in the request.|NotAllowedError")?
+    assert nav_gives(mut rt, "navigator.wakeLock.request().then(s=>{ s.onrelease=()=>put('off'); put(s.type+s.released); return s.release().then(()=>put(s.released)) })", "screenfalse|off|true")?
+    assert nav_gives(mut rt, "put(navigator.getBattery()===navigator.getBattery()); put(navigator.vibrate(1)); put(navigator.plugins.length+navigator.plugins.toString()); put('PublicKeyCredential' in window)", "true|false|0[object PluginArray]|false")?
+}
+test "media session keeps what it's told, and nothing can be decoded" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "var m=new MediaMetadata({title:'t',artwork:[{src:'/x.png'}]}); navigator.mediaSession.metadata=m; put(navigator.mediaSession.metadata===m); put(m.artwork[0].src+Object.isFrozen(m.artwork[0])); navigator.mediaSession.setActionHandler('play',()=>1); try{navigator.mediaSession.setActionHandler('zz',null)}catch(e){bad(e)}", "true|https://a.test/x.pngtrue|TypeError: Failed to execute 'setActionHandler' on 'MediaSession': The provided value 'zz' is not a valid enum value of type MediaSessionAction.")?
+    rt.collect()
+    assert nav_gives(mut rt, "put(navigator.mediaSession.metadata.title); navigator.mediaCapabilities.decodingInfo({type:'file',audio:{contentType:'audio/mpeg'}}).then(i=>put(i.supported)); navigator.requestMediaKeySystemAccess('a',[{}]).catch(bad)", "t|false|NotSupportedError: Unsupported keySystem or supportedConfigurations.")?
+}
+test "errors name the function that was called, only when it made them" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "for (const f of [()=>document.createElement('p').appendChild(), ()=>document.createElement('p').appendChild(5), ()=>new MutationObserver, ()=>new MutationObserver(()=>1).observe(null), ()=>Node.prototype.appendChild.call({},1), ()=>new Lock]) try{f()}catch(e){bad(e)}", "TypeError: Failed to execute 'appendChild' on 'Node': 1 argument required, but only 0 present.|TypeError: Failed to execute 'appendChild' on 'Node': parameter 1 is not of type 'Node'.|TypeError: Failed to construct 'MutationObserver': 1 argument required, but only 0 present.|TypeError: Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.|TypeError: Illegal invocation|TypeError: Failed to construct 'Lock': Illegal constructor")?
+    assert nav_gives(mut rt, "try{ document.createElement('p').setAttribute('a',{toString(){null.x}}) }catch(e){put(e.message.startsWith('Failed'))} try{document.createElement('p').querySelector('[')}catch(e){put(e.stack.split('\\n')[0])}", "false|SyntaxError: Failed to execute 'querySelector' on 'Element': '[' is not a valid selector.")?
+}
+
+test "locks: a signal takes back a request until its callback is called" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "var c=new AbortController; L.request('s',{signal:c.signal},()=>put('never')).catch(bad); c.abort(); L.request('s',()=>put('next'))", "AbortError: signal is aborted without reason|next")?
+}
+test "globals that are made late look like plain properties to who asks for the descriptor" {
+    let rt = nav_lab()?
+    defer rt.close()
+    assert nav_gives(mut rt, "var d=Object.getOwnPropertyDescriptor(window,'LockManager'), u=Reflect.getOwnPropertyDescriptor(window,'webkitURL'); put([d.value===LockManager,'get' in d,d.enumerable,d.writable,d.configurable,u.value===URL])", "true,false,false,true,true,true")?
+}
+test "timers take what isn't a function as the text of a script" {
+    let p = travel_lab()?
+    defer p.close()
+    assert goes(mut p, "setTimeout(undefined); setTimeout({toString:()=>'put(1)'}); setTimeout('put(2)',1); try{requestAnimationFrame(undefined)}catch(e){put(e.name)}", "TypeError|1|2")?
+}
+test "a window sent to another fragment of its page only moves there, and its page hears navigate" {
+    let p = input_page("<iframe name=w id=f srcdoc='<p id=x>a</p>'></iframe><a id=k href='about:srcdoc#x' target=w>go</a>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("var log=[], w=f.contentWindow, d=w.document; w.onhashchange=()=>log.push(w.location.hash); w.navigation.onnavigate=e=>log.push(e.navigationType+e.hashChange); k.click(); 1")?
+    p.wait(.Function("log.length > 1"), 5000)?
+    assert p.evaluate("[log, w.document===d].join()")? == "\"pushtrue,#x,true\""
+}
+test "paint entries come once there is something to see" {
+    let p = input_page("<p>word</p><script>var seen=[]; new PerformanceObserver(l=>seen.push(...l.getEntries().map(e=>e.name))).observe({type:'paint',buffered:true})</script>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("requestAnimationFrame(()=>0); 1")?
+    p.wait(.Delay(60), 2000)?
+    assert p.evaluate("[seen, performance.getEntriesByType('paint').length, performance.getEntriesByName('first-contentful-paint')[0].startTime>0].join()")? == "\"first-paint,first-contentful-paint,2,true\""
+}
+test "a link of SVG is a link" {
+    let p = input_page("<svg width=50 height=50><a id=k href='#there'><rect id=r width=50 height=50 /></a></svg>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("r.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true})); 1")?
+    p.wait(.Delay(30), 1000)?
+    assert p.evaluate("location.hash")? == "\"#there\""
+}
+
+test "entries for long tasks, first input and the largest text" {
+    let p = input_page("<h1 id=big style='font-size:60px'>A large heading here</h1><p>small</p><script>var seen={}; for(const type of ['longtask','largest-contentful-paint','first-input']) new PerformanceObserver(l=>{for(const e of l.getEntries()) (seen[type]??=[]).push(e)}).observe({type,buffered:true})</script>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    let _ = p.evaluate("setTimeout(()=>{const t=performance.now(); while(performance.now()-t<70);}); 1")?
+    p.wait(.Delay(150), 3000)?
+    assert p.evaluate("[seen.longtask.length>0, seen.longtask[0].duration>=50, seen.longtask[0].attribution[0].containerType, seen['largest-contentful-paint'].at(-1).element===big, seen['largest-contentful-paint'].at(-1).size>1000, performance.getEntriesByType('longtask').length].join()")? == "\"true,true,window,true,true,0\""
+    p.click_at(60.0, 30.0)?
+    p.wait(.Delay(50), 1000)?
+    assert p.evaluate("[seen['first-input'].length, seen['first-input'][0].entryType, seen['first-input'][0].processingStart>0].join()")? == "\"1,first-input,true\""
+}

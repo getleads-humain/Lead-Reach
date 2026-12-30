@@ -1,0 +1,167 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+
+/* Fumadocs in Context.dev's brand: design/DESIGN.md, "Docs". Rules here sit outside Tailwind's layers, so
+   they win over the utility classes in Fumadocs' own components. */
+:root, .dark, .dark #nd-sidebar {
+  --color-fd-background: var(--bg);
+  --color-fd-foreground: var(--ink);
+  --color-fd-muted: var(--control);
+  --color-fd-muted-foreground: var(--quiet);
+  --color-fd-popover: var(--surface);
+  --color-fd-popover-foreground: var(--ink);
+  --color-fd-card: var(--surface);
+  --color-fd-card-foreground: var(--ink);
+  --color-fd-border: var(--line);
+  --color-fd-primary: var(--link);
+  --color-fd-primary-foreground: var(--bg);
+  --color-fd-secondary: var(--control);
+  --color-fd-secondary-foreground: var(--ink);
+  --color-fd-accent: var(--hover);
+  --color-fd-accent-foreground: var(--ink);
+  --color-fd-ring: var(--accent);
+  --color-fd-overlay: rgb(0 0 0 / .4);
+  --color-fd-info: var(--accent);
+  --color-fd-warning: var(--accent);
+  --color-fd-error: var(--accent);
+  --color-fd-success: var(--accent);
+  --color-fd-idea: var(--accent);
+  --default-font-family: var(--sans);
+  --default-mono-font-family: var(--mono);
+  --font-mono: var(--mono);
+}
+/* One weight. Size and colour carry the hierarchy. */
+body :is(h1, h2, h3, h4, h5, h6, b, strong, th, a, button, p, span, summary, code, kbd, dt, mark) { font-weight: 400; }
+.dark .on-light, html:not(.dark) .on-dark { display: none; }
+code, kbd, pre { font-family: var(--mono); }
+
+/* Top bar */
+#nd-subnav { background: var(--bg); backdrop-filter: none; }
+#nd-subnav [data-header-body] { height: 64px; align-items: center; }
+#nd-notebook-layout, #nd-docs-layout { --fd-header-height: 64px; }
+button[data-search-full] { background: var(--bg); border: 1px solid var(--cross); border-radius: 99px; height: 40px; padding: 0 8px 0 16px; color: var(--quiet); font-size: 14px; }
+button[data-search-full]:hover { background: var(--bg); border-color: var(--accent); color: var(--ink); }
+button[data-search-full] kbd { background: none; border: 0; color: var(--quiet); font: 14px var(--sans); padding: 0 2px; }
+[data-theme-toggle] { border-radius: 99px; }
+
+/* Sidebar: plain text between hairlines, the current page in blood */
+#nd-sidebar { background: var(--bg); border-right: 1px solid var(--line); }
+#nd-sidebar a, #nd-sidebar button:not([data-theme-toggle] button), #nd-sidebar-mobile a { border-radius: 8px; }
+#nd-sidebar a, #nd-sidebar-mobile a { color: var(--text); padding-block: 6px; }
+#nd-sidebar a:hover, #nd-sidebar-mobile a:hover { color: var(--ink); background: none; }
+:is(#nd-sidebar, #nd-sidebar-mobile) a[data-active=true] { color: var(--link); background: none; }
+:is(#nd-sidebar, #nd-sidebar-mobile) p { color: var(--ink); font-size: 14px; }
+:is(#nd-sidebar, #nd-sidebar-mobile) p:not(:first-child) { margin-top: 20px; padding-top: 20px; border-top: 1px solid var(--line); width: 100%; }
+#nd-sidebar-mobile { box-shadow: none; }
+
+/* Page */
+#nd-page { max-width: 860px; }
+#nd-page > * { max-width: 720px; width: 100%; }
+#nd-page h1 { font-size: clamp(34px, 8vw, 44px); line-height: 1.12; letter-spacing: -.035em; text-wrap: balance; }
+#nd-page > h1 + p { font-size: 18px; line-height: 1.5; color: var(--quiet); margin: 0; }
+.docs-tools { display: flex; align-items: center; gap: 20px; padding-bottom: 20px; border-bottom: 1px solid var(--line); font-size: 14px; line-height: 1.3; }
+.docs-tools :is(a, button) { background: none; border: 0; padding: 4px 0; height: auto; border-radius: 4px; color: var(--quiet); font-size: 14px; line-height: 1.3; gap: 7px; }
+.docs-tools :is(a, button):hover { background: none; color: var(--link); }
+.docs-tools button svg { color: inherit; }
+
+/* The front page opens on blood, with commands to run and the drop that fills up */
+.docs-start { display: grid; gap: 40px; align-items: center; margin: 8px 0; padding: 14px; border-radius: 24px; background: var(--panel); color: #fff; }
+.docs-start figure.shiki { margin: 0; min-width: 0; box-shadow: none; }
+.docs-start pre { margin: 0; padding: 20px; background: none !important; }
+.docs-start pre code { padding: 0; }
+.docs-start .line { padding-left: 2ch; }
+.docs-start .drop { display: none; }
+@media (min-width: 760px) {
+  .docs-start { grid-template-columns: 1fr 150px; padding-right: 48px; }
+  .docs-start .drop, .docs-start .drop svg { display: block; width: 100%; height: auto; }
+}
+
+/* Rethink Sans draws "(1)" as one circled digit. In documentation that's a different character. */
+#nd-page { font-variant-ligatures: none; }
+.prose { color: var(--text); font-size: 16px; line-height: 1.6; --tw-prose-body: var(--text); --tw-prose-headings: var(--ink); --tw-prose-bold: var(--ink); }
+.prose :is(h2, h3, h4) a { color: inherit; }
+.prose :is(h2, h3, h4) { color: var(--ink); line-height: 1.2; letter-spacing: -.02em; }
+.prose h2 { font-size: 32px; margin-top: 56px; margin-bottom: 16px; letter-spacing: -.03em; }
+.prose h3 { font-size: 24px; margin-top: 40px; margin-bottom: 12px; }
+.prose h4 { font-size: 20px; margin-top: 32px; }
+.prose :is(strong, b) { color: var(--ink); }
+.prose :where(a:not([data-card], .not-prose *, h1 a, h2 a, h3 a, h4 a)) { color: var(--link); text-decoration: none; }
+.prose :where(a:not([data-card], .not-prose *, h1 a, h2 a, h3 a, h4 a)):hover { text-decoration: underline; text-underline-offset: 3px; }
+.prose :not(pre) > code { background: var(--control); border: 0; border-radius: 6px; padding: 2px 6px; font-size: .875em; color: var(--ink); }
+.whole, .flag { white-space: nowrap; }
+.prose ul > li::marker { color: var(--accent); }
+.prose ul { list-style: none; padding-left: 24px; }
+.prose ul > li { position: relative; padding-left: 0; }
+.prose ul:not(.not-prose *) > li::before { content: ''; position: absolute; left: -22px; top: .62em; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.prose ul ul > li::before { background: none !important; border: 1px solid var(--accent); }
+.prose hr { border-color: var(--line); }
+
+/* Tables: hairlines only */
+.prose table { background: none; border: 0; border-radius: 0; font-size: 15px; line-height: 1.5; }
+.prose .overflow-auto:has(> table) { border: 0; border-radius: 0; }
+.prose :is(th, td) { background: none; border: 0; border-bottom: 1px solid var(--line); padding: 12px 24px 12px 0; vertical-align: top; }
+@media (min-width: 640px) { .prose td:first-child code { white-space: nowrap; } }
+@media (max-width: 639px) {
+  .prose :is(th, td) { padding-right: 14px; overflow-wrap: anywhere; }
+  .prose :is(th, td):last-child { padding-right: 0; }
+  .prose table { font-size: 14px; }
+  .prose td:first-child { min-width: 88px; }
+  /* Four columns and more: one block per row, its first cell on top and the others under their headings. */
+  .prose table[data-cols]:not([data-cols='1'], [data-cols='2'], [data-cols='3']) :is(&, tbody, tr, td) { display: block; }
+  .prose table[data-cols]:not([data-cols='1'], [data-cols='2'], [data-cols='3']) thead { display: none; }
+  .prose table[data-cols]:not([data-cols='1'], [data-cols='2'], [data-cols='3']) tr { padding: 14px 0; border-bottom: 1px solid var(--line); }
+  .prose table[data-cols]:not([data-cols='1'], [data-cols='2'], [data-cols='3']) td { border: 0; padding: 3px 0; }
+  .prose table[data-cols]:not([data-cols='1'], [data-cols='2'], [data-cols='3']) td:not(:first-child) { display: flow-root; padding-left: 108px; }
+  .prose table[data-cols]:not([data-cols='1'], [data-cols='2'], [data-cols='3']) td:not(:first-child)::before { content: attr(data-label); float: left; width: 96px; margin-left: -108px; color: var(--quiet); }
+}
+.prose th { color: var(--quiet); font-size: 14px; border-bottom-color: var(--cross); }
+
+/* Code windows: near-black in both themes, in a frame of blood */
+figure.shiki { background: var(--code); color: #f4f4f5; border: 0; border-radius: 14px; box-shadow: 0 0 0 6px var(--frame); margin: 30px 6px; }
+.dark figure.shiki { outline: 1px solid #262628; outline-offset: -1px; }
+figure.shiki pre { font-size: 14px; line-height: 1.7; }
+/* Long commands wrap with a hanging indent, clear of the copy button: nothing hides behind a scroll. */
+figure.shiki pre { width: auto; min-width: 0; }
+figure.shiki pre code { display: grid; min-width: 0; padding-right: 36px; }
+.prose figure.shiki .line, figure.shiki .line { white-space: pre-wrap; overflow-wrap: anywhere; padding-left: calc(16px + 2ch); text-indent: -2ch; min-height: 1.7em; }
+figure.shiki code span { color: var(--shiki-dark, inherit); }
+figure.shiki > div[class*='fd-scroll'], figure.shiki [class*='fd-scroll'] { padding-block: 18px; font-size: 14px; }
+figure.shiki > div:first-child:not([class*='fd-scroll']) { border-color: #262628; color: #b2b2b2; }
+figure.shiki button { color: #999; background: var(--code); }
+figure.shiki button:hover { color: #fff; background: #262628; }
+figure.shiki :focus-visible { outline-color: var(--blood-60); }
+
+/* Tabs */
+.prose [role=tablist] { background: var(--control); border-radius: 12px; padding: 4px; gap: 0; width: fit-content; max-width: 100%; border: 0; flex-wrap: wrap; }
+.prose [role=tab] { border: 0; border-radius: 9px; padding: 8px 14px; font-size: 14px; color: var(--quiet); }
+.prose [role=tab]:hover { color: var(--ink); }
+.prose [role=tab]:is([data-active], [aria-selected=true]) { background: var(--surface); color: var(--ink); }
+.prose [role=tab] > div { display: none; }
+.prose div:has(> [role=tablist]) { background: none; border: 0; border-radius: 0; overflow: visible; }
+.prose [role=tabpanel] { background: none; padding: 0; overflow: visible; }
+.prose [role=tabpanel] figure.shiki { margin-top: 18px; }
+
+/* Callouts say what they are in words and an icon; the frame is the same for all */
+.prose div[style*='--callout-color'] { background: var(--surface); border: 1px solid var(--ring); border-radius: 14px; box-shadow: 0 0 0 6px var(--frame); margin: 30px 6px; padding: 16px; font-size: 15px; }
+.prose div[style*='--callout-color'] > div:first-child:empty { display: none; }
+
+/* Cards, previous and next */
+[data-card]:not(:is(h1, h2, h3, h4) a), #nd-page a.border { background: var(--surface); border: 1px solid var(--ring); border-radius: 14px; box-shadow: none; }
+[data-card]:not(:is(h1, h2, h3, h4) a):hover, #nd-page a.border:hover { background: var(--hover); }
+[data-card] h3 { color: var(--ink); font-size: 18px; margin: 0; }
+
+/* Contents of the page */
+#nd-toc, #nd-toc a { font-size: 14px; line-height: 1.4; }
+#nd-toc a[data-active=true] { color: var(--link); }
+
+/* Search */
+[role=dialog] { box-shadow: none; }
+[role=dialog]:has(input) { background: var(--surface); border: 1px solid var(--ring); border-radius: 14px; box-shadow: 0 0 0 8px var(--frame); }
+[role=dialog] input:focus-visible { outline: none; }
+[role=dialog] mark { background: none; color: var(--link); text-decoration: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation: none !important; transition: none !important; } }
+
+/* Room under the sidebar's last links and footer for the fixed Context.dev badge. */
+@media (min-width: 768px) { #nd-sidebar { padding-bottom: 72px; } }

@@ -1,0 +1,67 @@
+/// Names that the tokenizer has put in lower case and SVG and MathML spell otherwise.
+namespace html
+
+const SVG_ATTRS: [str; 58] = [
+    "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode", "clipPathUnits", "diffuseConstant",
+    "edgeMode", "filterUnits", "glyphRef", "gradientTransform", "gradientUnits", "kernelMatrix", "kernelUnitLength",
+    "keyPoints", "keySplines", "keyTimes", "lengthAdjust", "limitingConeAngle", "markerHeight", "markerUnits",
+    "markerWidth", "maskContentUnits", "maskUnits", "numOctaves", "pathLength", "patternContentUnits", "patternTransform",
+    "patternUnits", "pointsAtX", "pointsAtY", "pointsAtZ", "preserveAlpha", "preserveAspectRatio", "primitiveUnits",
+    "refX", "refY", "repeatCount", "repeatDur", "requiredExtensions", "requiredFeatures", "specularConstant",
+    "specularExponent", "spreadMethod", "startOffset", "stdDeviation", "stitchTiles", "surfaceScale", "systemLanguage",
+    "tableValues", "targetX", "targetY", "textLength", "viewBox", "viewTarget", "xChannelSelector", "yChannelSelector",
+    "zoomAndPan",
+]
+
+const SVG_NAMES: [str; 37] = [
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion", "animateTransform", "clipPath",
+    "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting",
+    "feDisplacementMap", "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR",
+    "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset", "fePointLight", "feSpecularLighting",
+    "feSpotLight", "feTile", "feTurbulence", "foreignObject", "glyphRef", "linearGradient", "radialGradient",
+    "textPath",
+]
+
+/// From the name in lower case to the right spelling, filled when the first foreign element comes.
+priv struct Spellings { ready: bool = false, attrs: Map<u32, base.Atom> = Map.new(), names: Map<u32, base.Atom> = Map.new() }
+
+priv fn load_spellings(mut s: Spellings, mut doc: dom.Document) {
+    if s.ready { return }
+    s.ready = true
+    for i in 0..SVG_ATTRS.len() {
+        let low = doc.atoms.intern(lowered(SVG_ATTRS[i]))
+        s.attrs.insert(low.ix, doc.atoms.intern(SVG_ATTRS[i]))
+    }
+    for i in 0..SVG_NAMES.len() {
+        let low = doc.atoms.intern(lowered(SVG_NAMES[i]))
+        s.names.insert(low.ix, doc.atoms.intern(SVG_NAMES[i]))
+    }
+}
+
+priv fn fix_svg_name(s: Spellings, name: base.Atom) -> base.Atom { (s.names.get_cloned(name.ix)) ?? name }
+
+priv fn fix_attr(s: Spellings, mut doc: dom.Document, mut a: dom.Attr, ns: dom.Ns) {
+    if ns is .Svg {
+        a.name = (s.attrs.get_cloned(a.name.ix)) ?? a.name
+    } else if doc.atoms.text(a.name) == "definitionurl" {
+        a.name = base.atom.DEFINITION_URL
+    }
+    let full: str = base.own(doc.atoms.text(a.name))
+    if full == "xmlns" {
+        a.ns = .XmlNs
+    } else if full == "xmlns:xlink" {
+        split_attr(mut doc, mut a, .XmlNs, "xmlns", "xlink")
+    } else if full == "xml:lang" || full == "xml:space" {
+        split_attr(mut doc, mut a, .Xml, "xml", full[4..])
+    } else if full.starts_with("xlink:") {
+        let local: view str = full[6..]
+        if local == "actuate" || local == "arcrole" || local == "href" || local == "role" || local == "show" || local == "title"
+            || local == "type" { split_attr(mut doc, mut a, .XLink, "xlink", local) }
+    }
+}
+
+priv fn split_attr(mut doc: dom.Document, mut a: dom.Attr, ns: dom.Ns, prefix: str, local: str) {
+    a.ns = ns
+    a.prefix = doc.atoms.intern(prefix)
+    a.name = doc.atoms.intern(local)
+}

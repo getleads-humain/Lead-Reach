@@ -1,0 +1,23 @@
+namespace css
+
+/// The legacy clip property uses offsets from the border-box origin.
+/// Unlike clip-path it only applies to absolutely positioned boxes and
+/// does not create a stacking context. An empty rectangle is not auto.
+pub fn Styles.position_clip(s:Styles,id:u32,w:f32,h:f32) -> Option<base.Rect> {
+    if id >= s.resolved.len() || id >= s.pool.len() || !(s.pool[id].position is .Absolute | .Fixed) { return .None }
+    let .Some(value) = s.resolved[id].props.get_view(prop.CLIP) else { return .None }
+    let .Fn { name,args } = value else { return .None }
+    if name != kw.RECT { return .None }
+    let side = [0.0f32,w,h,0.0]
+    let i:u32 = 0
+    for v in args {
+        if v is .Comma { continue }
+        if i >= 4 { return .None }
+        if v is .Dim { v:x,u:.Px } { side[i] = x.to_f32() * s.texts[s.pool[id].text].zoom }
+        else if v is .Num(n) && n == 0.0 { side[i] = 0.0 }
+        else if !(v is .Kw(kw.AUTO)) { return .None }
+        i += 1
+    }
+    if i != 4 { return .None }
+    .Some(base.Rect { x:side[3],y:side[0],w:std.f32.max(0.0,side[1]-side[3]),h:std.f32.max(0.0,side[2]-side[0]) })
+}

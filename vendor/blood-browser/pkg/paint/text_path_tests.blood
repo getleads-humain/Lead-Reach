@@ -1,0 +1,45 @@
+namespace paint
+
+test "SVG text baselines follow tangent and skip gaps between contours" {
+    let path = read_path("M 2 3 L 22 3 M 50 10 L 50 30 Z")
+    let track = baseline(path,translate(3.0,4.0))
+    let .Some(a) = baseline_at(track,10.0) else { assert false; return }
+    assert a.apply(0.0,0.0) == base.Point { x:15.0,y:7.0 }
+    let .Some(b) = baseline_at(track,25.0) else { assert false; return }
+    assert b.apply(1.0,2.0) == base.Point { x:51.0,y:20.0 }
+    assert baseline_at(track,-1.0).is_none() && baseline_at(track,61.0).is_none()
+    assert path_text("   ab\n\tcd\r\u{A0}\u{A0}ef ") == "ab cd \u{A0}\u{A0}ef"
+}
+
+test "textPath paints a tspan along a curved baseline, not at the text origin" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    let svg = element(mut d,html,"svg",[("width","180"),("height","100")])
+    let defs = element(mut d,svg,"defs",[])
+    let _ = element(mut d,defs,"path",[("id","bend"),("d","M 10 90 Q 90 -30 170 90")])
+    let text = element(mut d,svg,"text",[("fill","blue"),("font-size","16")])
+    let path = element(mut d,text,"textPath",[("href","#bend"),("startOffset","5%"),("textLength","180")])
+    let span = element(mut d,path,"tspan",[])
+    let chars = d.create_text("ABC DEF GHI")
+    d.append(span,chars)
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:180.0,h:100.0 } })
+    let bm = render(tree,d,st,mut db,Images.new(),Options {clip:rect(0.0,0.0,180.0,100.0)})
+    let left = false
+    let center = false
+    let right = false
+    for y in 0u32..100 {
+        for x in 0u32..180 {
+            let color = pixel(bm,x,y)
+            if color.b == 255 && color.r < 180 {
+                if x < 50 && y > 45 { left = true }
+                if x > 60 && x < 120 && y < 40 { center = true }
+                if x > 130 && y > 45 { right = true }
+            }
+        }
+    }
+    assert left && center && right
+}

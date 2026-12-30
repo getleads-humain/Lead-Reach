@@ -1,0 +1,27 @@
+namespace css
+
+/// Answers of Chrome 151 at 1280 by 720.
+test "a value of the wrong kind makes a media query invalid and leaves its text as it was" {
+    let m = Media {}
+    for c in [
+        ("(min-width:-1)",false,"(min-width:-1)"), ("(min-width:-1px)",true,"(min-width: -1px)"), ("(min-width:5)",false,"(min-width:5)"), ("(min-width:0)",true,"(min-width: 0)")
+        ("(width>=-1)",false,"(width>=-1)"), ("(min-width:calc(-1))",false,"(min-width:calc(-1))"), ("(min-width:1e3px)",true,"(min-width: 1000px)"), ("(min-width:.5)",false,"(min-width:.5)")
+        ("(min-resolution:1)",false,"(min-resolution:1)"), ("(min-resolution:1x)",true,"(min-resolution: 1x)"), ("(min-aspect-ratio:1)",true,"(min-aspect-ratio: 1 / 1)")
+        ("(min-aspect-ratio:-1)",false,"(min-aspect-ratio:-1)"), ("(min-color:1.5)",false,"(min-color:1.5)"), ("(min-width:5%)",false,"(min-width:5%)")
+        ("(-webkit-min-device-pixel-ratio:1)",true,"(-webkit-min-device-pixel-ratio: 1)"), ("(-webkit-min-device-pixel-ratio:1.5)",false,"(-webkit-min-device-pixel-ratio: 1.5)")
+        ("(-webkit-max-device-pixel-ratio:1.5)",true,"(-webkit-max-device-pixel-ratio: 1.5)"), ("(1<width<=5000px)",false,"(1<width<=5000px)"), ("(1px<width<=5000px)",true,"(1px < width <= 5000px)")
+        ("(min-width:-1), print",false,"(min-width:-1), print"), ("not all and (min-width:5)",false,"not all and (min-width:5)"), ("screen and (min-width:0) and (min-width:1px)",true,"screen and (min-width: 0) and (min-width: 1px)")
+    ] {
+        assert media_matches(m,c.0) == c.1
+        assert media_text(c.0) == c.2
+    }
+}
+
+/// Answers of Chrome 151. Feature tests put a rule under both spellings and look whether it applied.
+test "the prefixed question for 3D transforms is answered, the others aren't known" {
+    let m = Media {}
+    for c in [
+        ("(-webkit-transform-3d)",true), ("(-webkit-transform-3d:1)",true), ("(-webkit-transform-3d:0)",false), ("not all and (-webkit-transform-3d)",false)
+        ("(transform-3d),(-webkit-transform-3d)",true), ("(transform-3d)",false), ("(-webkit-transform-2d)",false), ("(-webkit-animation)",false), ("(-webkit-transition)",false)
+    ] { assert media_matches(m,c.0) == c.1 }
+}

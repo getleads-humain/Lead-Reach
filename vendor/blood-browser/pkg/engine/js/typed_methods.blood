@@ -1,0 +1,367 @@
+namespace js
+
+priv fn install_typed_methods(mut rt: Runtime, p: Value, m: u32) {
+    rt.install(p, m, [
+        Def { name: "at", id: 80, len: 1 }, Def { name: "set", id: 81, len: 1 }
+        Def { name: "subarray", id: 82, len: 2 }, Def { name: "slice", id: 83, len: 2 }
+        Def { name: "fill", id: 84, len: 1 }, Def { name: "copyWithin", id: 85, len: 2 }
+        Def { name: "reverse", id: 86 }, Def { name: "toReversed", id: 87 }
+        Def { name: "with", id: 88, len: 2 }, Def { name: "join", id: 89, len: 1 }
+        Def { name: "toLocaleString", id: 91 }
+        Def { name: "keys", id: 92 }, Def { name: "entries", id: 93 }, Def { name: "values", id: 94 }
+        Def { name: "includes", id: 95, len: 1 }, Def { name: "indexOf", id: 96, len: 1 }, Def { name: "lastIndexOf", id: 97, len: 1 }
+    ])
+    rt.install(p, m, [
+        Def { name: "every", id: 100, len: 1 }, Def { name: "some", id: 101, len: 1 }
+        Def { name: "map", id: 102, len: 1 }, Def { name: "filter", id: 103, len: 1 }
+        Def { name: "find", id: 104, len: 1 }, Def { name: "findIndex", id: 105, len: 1 }
+        Def { name: "findLast", id: 106, len: 1 }, Def { name: "findLastIndex", id: 107, len: 1 }
+        Def { name: "reduce", id: 108, len: 1 }, Def { name: "reduceRight", id: 109, len: 1 }
+        Def { name: "forEach", id: 110, len: 1 }, Def { name: "sort", id: 111, len: 1 }
+        Def { name: "toSorted", id: 112, len: 1 }
+    ])
+    let f = rt.get_str(p, "values") ?? UNDEFINED
+    rt.define_flags(p, js.sym.AT_ITERATOR, f, HIDDEN)
+}
+
+priv fn typed_method(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let v = rt.this(a)
+    if id == 71 || id == 72 { return typed_static(mut rt, id, a)? }
+    if rt.class_of(v) != CLASS_TYPED_ARRAY || (id != 82 && view_span(rt, v).is_none()) { fail rt.type_error("Invalid typed array") }
+    let x = rt.arg(a, 0)
+    let y = rt.arg(a, 1)
+    let len = typed_length(rt, v)
+    let kind = rt.hidden(v, 3).ix()
+    let width = WIDTHS[kind]
+    if (id == 81 || (id >= 84 && id <= 86) || id == 111) && immutable_view(rt, v) { fail rt.type_error("Immutable buffer") }
+    if id >= 100 { return typed_each(mut rt, id, a, v, len, kind)? }
+    if id == 80 {
+        let i = rt.to_integer(x)?
+        if i < 0.0 { i += len.to_f64() }
+        if i < 0.0 { return UNDEFINED }
+        return typed_read(mut rt, v, i.to_u64())
+    }
+    if id == 81 {
+        let off = rt.to_index(y)?
+        if view_span(rt, v).is_none() { fail rt.type_error("Invalid target") }
+        let available = typed_length(rt, v)
+        let src = rt.to_object(x)?
+        let typed = rt.class_of(src) == CLASS_TYPED_ARRAY
+        if typed && (view_span(rt, src).is_none() || is_big_type(kind) != is_big_type(rt.hidden(src, 3).ix())) {
+            fail rt.type_error("Invalid source")
+        }
+        let count = if typed { typed_length(rt, src) } else { rt.length_of(src)? }
+        if off + count > available { fail rt.range_error("Source too large") }
+        if typed && copy_elements(mut rt, v, off, src, 0, count, true) { return UNDEFINED }
+        let temp: Vec<Value> = []
+        let overlap = typed && shared_owner(rt, rt.hidden(src, 0)) == shared_owner(rt, rt.hidden(v, 0))
+        if overlap {
+            if count > rt.heap_limit / 8 { fail rt.range_error("Source too large") }
+            for i in 0..count { temp.push(typed_read(mut rt, src, i)) }
+        }
+        for i in 0..count {
+            let item = if overlap { temp[i] } else if typed { typed_read(mut rt, src, i) } else { rt.get(src, Key.index(i.to_u32()))? }
+            typed_write(mut rt, v, off + i, item)?
+            if i % 4096 == 0 { rt.poll()? }
+        }
+        return UNDEFINED
+    }
+    if id == 82 || id == 83 {
+        let start = rt.to_position(x, len, 0)?
+        let count = rt.to_position(y, len, len)?.saturating_sub(start)
+        let p = rt.proto(P_INT8_ARRAY + kind)
+        if id == 82 {
+            let offset = rt.hidden(v, 1).as_num().to_u64() + start * width
+            let bytes = if y.is_undefined() && rt.hidden(v, 2).is_undefined() { UNDEFINED } else { Value.uint(count * width) }
+            let ctor = view_species(mut rt, v)?
+            if ctor.is_undefined() { return new_view(mut rt, p, rt.hidden(v, 0), offset, bytes, kind, false)? }
+            let buffer = rt.hidden(v, 0)
+            let result = if bytes.is_undefined() {
+                rt.construct(ctor, [buffer, Value.uint(offset)])?
+            } else { rt.construct(ctor, [buffer, Value.uint(offset), Value.uint(count)])? }
+            return checked_species(mut rt, result, kind, 0, false)?
+        }
+        let dest = typed_species(mut rt, v, kind, count)?
+        if count > 0 && view_span(rt, v).is_none() { fail rt.type_error("Invalid view") }
+        let left = std.num.min(count, typed_length(rt, v).saturating_sub(start))
+        if copy_elements(mut rt, dest, 0, v, start, left) { return dest }
+        for i in 0..left {
+            let item = typed_read(mut rt, v, i + start)
+            typed_write(mut rt, dest, i, item)?
+            if i % 4096 == 0 { rt.poll()? }
+        }
+        return dest
+    }
+    if id == 84 || id == 85 {
+        let raw = if id == 84 { encode_element(mut rt, kind, x)? } else { 0 }
+        let target = if id == 85 { rt.to_position(x, len, 0)? } else { 0 }
+        let start = rt.to_position(y, len, 0)?
+        let end = rt.to_position(rt.arg(a, 2), len, len)?
+        let .Some(span) = view_span(rt, v) else { fail rt.type_error("Invalid view") }
+        let n = std.num.min(span.bytes / width, len)
+        let count = std.num.min(n.saturating_sub(target), std.num.min(end, n).saturating_sub(start))
+        for i in 0..count {
+            let j = if target > start { count - 1 - i } else { i }
+            let bits = if id == 84 { raw } else { read_bits(rt, span, (start + j) * width, width, true) }
+            write_bits(mut rt, span, ((if id == 84 { start } else { target }) + j) * width, width, true, bits)
+        }
+        return v
+    }
+    if id >= 86 && id <= 88 {
+        let at = if id == 88 { rt.to_integer(x)? } else { 0.0 }
+        if at < 0.0 { at += len.to_f64() }
+        let replace = if id == 88 { encode_element(mut rt, kind, y)? } else { 0 }
+        if id == 88 && (at < 0.0 || at >= typed_length(rt, v).to_f64()) { fail rt.range_error("Invalid index") }
+        let dest = if id == 86 { v } else { typed_alloc(mut rt, rt.proto(P_INT8_ARRAY + kind), kind, len)? }
+        let .Some(src) = view_span(rt, v) else { fail rt.type_error("Invalid view") }
+        let .Some(dst) = view_span(rt, dest) else { fail rt.type_error("Invalid view") }
+        for i in 0..(if id == 86 { len / 2 } else { len }) {
+            let j = if id == 88 { i } else { len - 1 - i }
+            let bits = if id == 88 && i == at.to_u64() { replace } else if j >= src.bytes / width {
+                encode_element(mut rt, kind, UNDEFINED)?
+            } else { read_bits(rt, src, j * width, width, true) }
+            if id == 86 { write_bits(mut rt, src, j * width, width, true, read_bits(rt, src, i * width, width, true)) }
+            write_bits(mut rt, dst, i * width, width, true, bits)
+        }
+        return dest
+    }
+    if id <= 91 {
+        let sep = if id != 89 || x.is_undefined() { rt.str_unit(44) } else { rt.to_string(x)? }
+        let b = StrBuf.new()
+        for i in 0..len {
+            if i > 0 { append_string(mut rt, mut b, sep)? }
+            let val = typed_read(mut rt, v, i)
+            if !val.is_undefined() {
+                // Read and dispatch one element at a time: an override can
+                // resize the view or replace the next element's formatter.
+                let item = if id == 91 { rt.invoke(val, js.sym.TO_LOCALE_STRING, [x, y])? } else { val }
+                let s = rt.to_string(item)?
+                append_string(mut rt, mut b, s)?
+            }
+            if i % 4096 == 0 { rt.poll()? }
+        }
+        return rt.build(move b)
+    }
+    if id <= 94 {
+        return rt.new_state_object(rt.proto(P_ARRAY_ITERATOR), STATE_ARRAY_ITERATOR, [v, Value.int(0), Value.raw(id.to_u64() - 91)])
+    }
+    let miss = if id == 95 { FALSE } else { Value.int(-1) }
+    if len == 0 { return miss }
+    let start = if id == 97 && a.argc < 2 { len.to_f64() - 1.0 } else { rt.to_integer(y)? }
+    if start < 0.0 { start += len.to_f64() }
+    if id == 97 && start < 0.0 { return miss }
+    let i = if id == 97 { std.num.min(len - 1, start.to_u64()) } else { start.to_u64() }
+    // Converting fromIndex can resize or detach the buffer. Search only the original
+    // range, and leave a shortened view to the per-element rules below.
+    if width == 1 && x.is_number() && i < len && view_span(rt, v) is .Some(span) && span.bytes >= len {
+        let byte = x.as_num().to_i32().to_u8()
+        let value = if kind == 0 { byte.to_i8().to_i32() } else { byte.to_i32() }
+        if value.to_f64() != x.as_num() { return miss }
+        let bytes = rt.buffers[span.index].view_range(span.off, span.off + len)
+        if id == 97 {
+            if std.bytes.rfind_byte(bytes[..i + 1], byte) is .Some(at) { return Value.uint(at) }
+            return miss
+        }
+        let at = std.bytes.find_byte(bytes, i, len, byte)
+        if id == 95 { return Value.bool(at < len) }
+        return if at < len { Value.uint(at) } else { miss }
+    }
+    while i < len {
+        let val = typed_read(mut rt, v, i)
+        if id == 95 && rt.same_value_zero(val, x) { return TRUE }
+        if id != 95 && !val.is_undefined() && rt.strict_eq(val, x) { return Value.uint(i) }
+        if id == 97 { if i == 0 { break }; i -= 1 } else { i += 1 }
+    }
+    miss
+}
+
+priv fn typed_target(mut rt: Runtime, ctor: Value, n: u64) -> Value fails { Throw } {
+    let result = rt.construct(ctor, [Value.uint(n)])?
+    if rt.class_of(result) != CLASS_TYPED_ARRAY || immutable_view(rt, result) || view_span(rt, result).is_none() || typed_length(rt, result) < n { fail rt.type_error("Invalid typed array result") }
+    result
+}
+
+/// `from(string, map)` without a result object and a list entry per character: `Uint8Array.from(atob(data),
+/// c => c.charCodeAt(0))` is how pages, and Playwright's file uploads, decode many megabytes.
+priv fn typed_from_string(mut rt: Runtime, ctor: Value, text: Value, map: Value, receiver: Value) -> Value fails { Throw } {
+    let c = rt.chars(text)
+    let n = c.len.to_u64()
+    if c.wide {
+        n = 0
+        let at = 0u32
+        while at < c.len {
+            // poll can collect, so do not retain `c` across it; the text itself remains rooted.
+            let now = rt.chars(text)
+            at = char_end(rt, now, at)
+            n += 1
+            if n % 4096 == 0 { rt.poll()? }
+        }
+    }
+    let result = typed_target(mut rt, ctor, n)?
+    let at = 0u32
+    for i in 0..n {
+        // The callback may collect, which moves the text.
+        let now = rt.chars(text)
+        let end = char_end(rt, now, at)
+        let val = rt.substring(text, at, end)
+        at = end
+        if !map.is_undefined() { val = rt.call(map, receiver, [val, Value.uint(i)])? }
+        typed_write(mut rt, result, i, val)?
+        if i % 4096 == 0 { rt.poll()? }
+    }
+    result
+}
+
+priv fn typed_static(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let ctor = rt.this(a)
+    if !rt.is_constructor(ctor) { fail rt.type_error("Expected a constructor") }
+    let map = if id == 71 { rt.arg(a, 1) } else { UNDEFINED }
+    if !map.is_undefined() && !rt.is_callable(map) { fail rt.type_error("Expected a callback") }
+    let x = rt.arg(a, 0)
+    let method = if id == 71 { rt.get_method(x, js.sym.AT_ITERATOR)? } else { UNDEFINED }
+    if walks_string(mut rt, x, method)? { return typed_from_string(mut rt, ctor, x, map, rt.arg(a, 2))? }
+    let values = typed_iter_values(mut rt, x, method)?
+    let n = if id == 72 { a.argc.to_u64() } else if method.is_undefined() { rt.length_of(x)? } else { values.len() }
+    let result = typed_target(mut rt, ctor, n)?
+    for i in 0..n {
+        let val = if id == 72 { rt.arg(a, i.to_u32()) } else if method.is_undefined() { rt.get(x, Key.index(i.to_u32()))? } else { values[i] }
+        if !map.is_undefined() { val = rt.call(map, rt.arg(a, 2), [val, Value.uint(i)])? }
+        typed_write(mut rt, result, i, val)?
+    }
+    result
+}
+
+priv fn typed_each(mut rt: Runtime, id: u32, a: Args, v: Value, len: u64, kind: u32) -> Value fails { Throw } {
+    let f = rt.arg(a, 0)
+    let receiver = rt.arg(a, 1)
+    if id >= 111 { return typed_sort(mut rt, v, kind, len, f, id == 112)? }
+    if !rt.is_callable(f) { fail rt.type_error("Expected a callable") }
+    let right = id == 106 || id == 107 || id == 109
+    let reduce = id == 108 || id == 109
+    let acc = receiver
+    let result = if id == 102 { typed_species(mut rt, v, kind, len)? } else { UNDEFINED }
+    let selected: Vec<Value> = []
+    if reduce && len == 0 && a.argc < 2 { fail rt.type_error("No initial value") }
+    for j in 0..len {
+        let i = if right { len - j - 1 } else { j }
+        let x = typed_read(mut rt, v, i)
+        if reduce {
+            if j == 0 && a.argc < 2 { acc = x }
+            else { acc = rt.call(f, UNDEFINED, [acc, x, Value.uint(i), v])? }
+            continue
+        }
+        let r = rt.call(f, receiver, [x, Value.uint(i), v])?
+        let test_result = rt.truthy(r)
+        match id {
+            100 => { if !test_result { return FALSE } }
+            101 => { if test_result { return TRUE } }
+            102 => typed_write(mut rt, result, i, r)?
+            103 => {
+                if test_result {
+                    if selected.len() >= rt.heap_limit / 8 { fail rt.range_error("Too many elements") }
+                    selected.push(x)
+                }
+            }
+            104 | 106 => { if test_result { return x } }
+            105 | 107 => { if test_result { return Value.uint(i) } }
+            _ => {}
+        }
+    }
+    match id {
+        100 => TRUE, 101 => FALSE, 102 => result
+        103 => {
+            let arr = typed_species(mut rt, v, kind, selected.len())?
+            for i in 0..selected.len() { typed_write(mut rt, arr, i, selected[i])? }
+            arr
+        }
+        105 | 107 => Value.int(-1), 108 | 109 => acc
+        _ => UNDEFINED
+    }
+}
+
+priv fn typed_compare(mut rt: Runtime, f: Value, x: Value, y: Value) -> Ordering fails { Throw } {
+    if !f.is_undefined() {
+        let r = rt.call(f, UNDEFINED, [x, y])?
+        let n = rt.to_number(r)?
+        return if n < 0.0 { .Less } else if n > 0.0 { .Greater } else { .Equal }
+    }
+    if x.is_bigint() { return runtime_big(rt, x).cmp(runtime_big(rt, y)) }
+    let a = x.as_num()
+    let b = y.as_num()
+    if a.is_nan() { return if b.is_nan() { .Equal } else { .Greater } }
+    if b.is_nan() || a < b { return .Less }
+    if a > b { return .Greater }
+    if a == 0.0 { return b.to_bits().cmp(a.to_bits()) }
+    .Equal
+}
+
+/// Sort `from..to`, the same in both, into `out`.
+priv fn halves(mut rt: Runtime, f: Value, mut work: Vec<Value>, mut out: Vec<Value>, from: u64, to: u64) fails { Throw } {
+    if to - from < 2 { return }
+    let mid = from + ((to - from) >> 1)
+    halves(mut rt, f, mut out, mut work, from, mid)?
+    halves(mut rt, f, mut out, mut work, mid, to)?
+    let l = from
+    let r = mid
+    for i in from..to {
+        if l < mid && (r >= to || !(typed_compare(mut rt, f, work[l], work[r])? is .Greater)) { out[i] = work[l]; l += 1 }
+        else { out[i] = work[r]; r += 1 }
+    }
+    rt.poll()?
+}
+
+/// Stable merge sort on a snapshot. A comparison callback can detach or
+/// resize the original, so the write-back goes through typed_write.
+priv fn typed_sort(mut rt: Runtime, v: Value, kind: u32, len: u64, f: Value, copy: bool) -> Value fails { Throw } {
+    if !f.is_undefined() && !rt.is_callable(f) { fail rt.type_error("Expected a comparator") }
+    if len > rt.heap_limit / 16 { fail rt.range_error("Too many elements") }
+    let dest = if copy { typed_alloc(mut rt, rt.proto(P_INT8_ARRAY + kind), kind, len)? } else { v }
+    let src = Vec.with_capacity<Value>(len)
+    let tmp = Vec.with_capacity<Value>(len)
+    for i in 0..len { src.push(typed_read(mut rt, v, i)) }
+    if !f.is_undefined() {
+        // The pairs in V8's order, for comparators that break the rules: `lib_sort.blood`.
+        for x in src { tmp.push(x) }
+        halves(mut rt, f, mut tmp, mut src, 0, len)?
+        for i in 0..len { typed_write(mut rt, dest, i, src[i])? }
+        return dest
+    }
+    let step: u64 = 1
+    while step < len {
+        let start: u64 = 0
+        while start < len {
+            let mid = std.num.min(start + step, len)
+            let end = std.num.min(mid + step, len)
+            let i = start
+            let j = mid
+            while i < mid || j < end {
+                if j == end || (i < mid && !(typed_compare(mut rt, f, src[i], src[j])? is .Greater)) {
+                    tmp.push(src[i])
+                    i += 1
+                } else { tmp.push(src[j]); j += 1 }
+            }
+            start = end
+        }
+        std.mem.swap(mut src, mut tmp)
+        tmp.clear()
+        step *= 2
+        rt.poll()?
+    }
+    for i in 0..len { typed_write(mut rt, dest, i, src[i])? }
+    dest
+}
+
+priv fn typed_species(mut rt: Runtime, src: Value, kind: u32, length: u64) -> Value fails { Throw } {
+    let f = view_species(mut rt, src)?
+    if f.is_undefined() { return typed_alloc(mut rt, rt.proto(P_INT8_ARRAY + kind), kind, length)? }
+    let v = rt.construct(f, [Value.uint(length)])?
+    checked_species(mut rt, v, kind, length, true)?
+}
+
+priv fn checked_species(mut rt: Runtime, v: Value, kind: u32, length: u64, writing: bool) -> Value fails { Throw } {
+    if rt.class_of(v) != CLASS_TYPED_ARRAY || view_span(rt, v).is_none() || typed_length(rt, v) < length
+        || is_big_type(rt.hidden(v, 3).ix()) != is_big_type(kind) || (writing && immutable_view(rt, v)) {
+        fail rt.type_error("Invalid typed array species result")
+    }
+    v
+}

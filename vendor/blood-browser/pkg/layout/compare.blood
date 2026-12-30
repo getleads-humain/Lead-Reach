@@ -1,0 +1,247 @@
+namespace layout
+
+/// Count local geometry changes between passes. Match principal boxes by
+/// node (an insertion renumbers the arena), other boxes by slot. Excludes
+/// removals, style IDs and offsets into the line/text arenas.
+pub fn Tree.changed_boxes(t:Tree, boxes:Vec<LBox>, nodes:Vec<u32>) -> u64 {
+    let count:u64 = 0
+    for i in 0..t.boxes.len() {
+        let b = t.boxes[i]
+        let n = b.node.ix
+        let j = if n < nodes.len() && t.of_node[n] == i { nodes[n].to_u64() } else { i }
+        if j >= boxes.len() || !same_geometry(boxes[j],b) { count += 1 }
+    }
+    count
+}
+
+priv fn same_geometry(a:LBox,b:LBox) -> bool {
+    a.node == b.node && a.kind == b.kind && a.pseudo == b.pseudo &&
+    a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h &&
+    a.border == b.border && a.padding == b.padding && a.margin == b.margin &&
+    a.gutter_l == b.gutter_l && a.gutter_r == b.gutter_r &&
+    a.scroll_back == b.scroll_back && a.scrolls_left == b.scrolls_left && a.scroll_w == b.scroll_w && a.scroll_h == b.scroll_h &&
+    same(a.baseline,b.baseline) && same(a.last_baseline,b.last_baseline) &&
+    a.row == b.row && a.col == b.col && a.row_span == b.row_span && a.col_span == b.col_span
+}
+
+/// Differential test oracle. Compare the entire published result (not
+/// private solver caches). NaN means no baseline or an auto inset.
+pub fn Tree.matches_layout(t:Tree, full:Tree) -> bool {
+    if t.boxes.len() != full.boxes.len() || t.of_node != full.of_node ||
+        t.grids != full.grids || t.cut != full.cut || t.generated.len() != full.generated.len() || t.version != full.version || t.viewport != full.viewport || t.page != full.page ||
+        t.controls != full.controls || t.text.view_of() != full.text.view_of() || t.lines.len() != full.lines.len() || t.frags != full.frags ||
+        t.pins.len() != full.pins.len() || t.elisions.len() != full.elisions.len() ||
+        t.runs.len() != full.runs.len() { return false }
+    for i in 0..t.lines.len() {
+        let a = t.lines[i]
+        let b = full.lines[i]
+        // A phantom line at a block interruption has no baseline.
+        if a.x != b.x || a.y != b.y || a.w != b.w || a.h != b.h ||
+            !same(a.baseline,b.baseline) || a.from != b.from || a.to != b.to { return false }
+    }
+    for i in 0..t.boxes.len() {
+        let a = t.boxes[i]
+        let b = full.boxes[i]
+        if !same_geometry(a,b) || a.style != b.style || a.inline_level != b.inline_level ||
+            a.parent != b.parent || a.first != b.first || a.last != b.last || a.next != b.next ||
+            a.origin != b.origin || a.scroll_x != b.scroll_x || a.scroll_y != b.scroll_y ||
+            a.lines_from != b.lines_from || a.lines_to != b.lines_to ||
+            a.text_from != b.text_from || a.text_to != b.text_to { return false }
+    }
+    for i in 0..t.pins.len() {
+        let a = t.pins[i]
+        let b = full.pins[i]
+        if a.box != b.box || a.port != b.port || a.x != b.x || a.y != b.y || a.fixed != b.fixed ||
+            !same(a.inset.t,b.inset.t) || !same(a.inset.r,b.inset.r) ||
+            !same(a.inset.b,b.inset.b) || !same(a.inset.l,b.inset.l) { return false }
+    }
+    for key in t.generated.keys_view() {
+        if t.generated.lookup(key) != full.generated.lookup(key) { return false }
+    }
+    for key in t.elisions.keys_view() {
+        if t.elisions.lookup(key) != full.elisions.lookup(key) { return false }
+    }
+    for i in 0..t.runs.len() {
+        let a = t.runs[i]
+        let b = full.runs[i]
+        if a.face != b.face || a.size != b.size || a.rtl != b.rtl ||
+            a.synth_bold != b.synth_bold || a.synth_italic != b.synth_italic ||
+            a.width != b.width || a.glyphs != b.glyphs { return false }
+    }
+    true
+}
+
+/// The box of `full` that stands for each box of `t`, walking both trees
+/// from the root. Empty when they don't have the same shape. Boxes that
+/// hang nowhere have no counterpart.
+pub fn Tree.pairs(t:Tree,full:Tree) -> Vec<u32> {
+    let map:Vec<u32> = Vec.filled(t.boxes.len(),NONE)
+    if t.boxes.is_empty() || full.boxes.is_empty() { return if t.boxes.is_empty() && full.boxes.is_empty() { move map } else { [] } }
+    let todo:Vec<(u32,u32)> = [(0,0)]
+    let count:u64 = 0
+    let hidden = unlinked(t)
+    let other = unlinked(full)
+    while count < todo.len() {
+        let x = todo[count]
+        count += 1
+        if t.boxes[x.0].kind != full.boxes[x.1].kind || map[x.0] != NONE && map[x.0] != x.1 { return [] }
+        map[x.0] = x.1
+        let a = t.boxes[x.0].first
+        let b = full.boxes[x.1].first
+        while a != NONE && b != NONE {
+            todo.push((a,b))
+            a = t.boxes[a].next
+            b = full.boxes[b].next
+        }
+        if a != b { return [] }
+        let x1 = hidden.lookup(x.0) ?? NONE
+        let x2 = other.lookup(x.1) ?? NONE
+        if (x1 == NONE) != (x2 == NONE) { return [] }
+        if x1 != NONE { todo.push((x1,x2)) }
+    }
+    move map
+}
+
+/// The contents of a closed <details> only have a link to it, none back.
+priv fn unlinked(t:Tree) -> Map<u32,u32> {
+    let child:Vec<bool> = Vec.filled(t.boxes.len(),false)
+    for b in t.boxes {
+        let at = b.first
+        while at != NONE { child[at] = true; at = t.boxes[at].next }
+    }
+    let out:Map<u32,u32> = Map.new()
+    for i in 1..t.boxes.len() { if !child[i] && t.boxes[i].parent != NONE { out.insert(t.boxes[i].parent,i.to_u32()) } }
+    out
+}
+
+/// matches_layout for a tree that kept the boxes and lines of an earlier
+/// solve in place: the same boxes in the same tree, each with the same
+/// lines, fragments, glyphs and text, wherever those are in their arenas.
+/// Garbage between them doesn't count.
+pub fn Tree.same_result(t:Tree,full:Tree) -> bool {
+    if t.of_node.len() != full.of_node.len() || t.cut != full.cut || t.version != full.version ||
+        t.viewport != full.viewport || t.page != full.page || t.boxes.len() < full.boxes.len() && !t.spliced ||
+        t.pins.len() != full.pins.len() || t.grids.len() != full.grids.len() || t.generated.len() != full.generated.len() { return false }
+    let map = t.pairs(full)
+    if map.is_empty() && !t.boxes.is_empty() { return false }
+    for i in 0..t.of_node.len() {
+        let a = t.of_node[i]
+        let b = full.of_node[i]
+        if (a == NONE) != (b == NONE) || a != NONE && map[a] != b { return false }
+    }
+    for g in t.grids {
+        let found = false
+        for h in full.grids {
+            if map[g.box] == h.box && g.columns == h.columns && g.rows == h.rows && g.column_names == h.column_names && g.row_names == h.row_names { found = true; break }
+        }
+        if !found { return false }
+    }
+    let text = t.text.view_of()
+    let other = full.text.view_of()
+    for i in 0..t.boxes.len() {
+        if map[i] == NONE { continue }
+        let a = t.boxes[i]
+        let b = full.boxes[map[i]]
+        if !same_geometry(a,b) || a.style != b.style || a.inline_level != b.inline_level ||
+            a.parent != NONE && map[a.parent] != b.parent || a.parent == NONE && b.parent != NONE ||
+            a.origin != NONE && map[a.origin] != b.origin || a.origin == NONE && b.origin != NONE ||
+            a.scroll_x != b.scroll_x || a.scroll_y != b.scroll_y ||
+            a.lines_to - a.lines_from != b.lines_to - b.lines_from ||
+            !text[a.text_from..a.text_to].eq(other[b.text_from..b.text_to]) { return false }
+        for j in 0..a.lines_to - a.lines_from {
+            let x = t.lines[a.lines_from + j]
+            let y = full.lines[b.lines_from + j]
+            if x.x != y.x || x.y != y.y || x.w != y.w || x.h != y.h || !same(x.baseline,y.baseline) || x.to - x.from != y.to - y.from { return false }
+            for k in 0..x.to - x.from {
+                let f = t.frags[x.from + k]
+                let g = full.frags[y.from + k]
+                if t.elisions.lookup(x.from + k) != full.elisions.lookup(y.from + k) || (f.run == NONE) != (g.run == NONE) ||
+                    map[f.box] != g.box || !text[f.text_from..f.text_to].eq(other[g.text_from..g.text_to]) ||
+                    f.x != g.x || f.y != g.y || f.w != g.w || f.h != g.h || f.ascent != g.ascent || f.starts != g.starts || f.ends != g.ends { return false }
+                if f.run != NONE {
+                    let p = t.runs[f.run]
+                    let q = full.runs[g.run]
+                    if p.face != q.face || p.size != q.size || p.rtl != q.rtl || p.synth_bold != q.synth_bold ||
+                        p.synth_italic != q.synth_italic || p.width != q.width || p.glyphs != q.glyphs { return false }
+                }
+            }
+        }
+    }
+    for i in 0..t.pins.len() {
+        let a = t.pins[i]
+        let b = full.pins[i]
+        if map[a.box] != b.box || map[a.port] != b.port || a.x != b.x || a.y != b.y || a.fixed != b.fixed ||
+            !same(a.inset.t,b.inset.t) || !same(a.inset.r,b.inset.r) ||
+            !same(a.inset.b,b.inset.b) || !same(a.inset.l,b.inset.l) { return false }
+    }
+    true
+}
+
+/// Where the two first differ, in numbers and kinds only: nothing of the
+/// page itself may end up in a log. "" when they don't.
+pub fn Tree.difference(t:Tree,full:Tree) -> str {
+    if t.same_result(full) { return "" }
+    let out:str = "boxes ${t.boxes.len()} for ${full.boxes.len()}, spliced ${t.spliced}, resumed ${t.resumed_boxes}, page ${t.page.w}x${t.page.h} for ${full.page.w}x${full.page.h}, pins ${t.pins.len()} for ${full.pins.len()}, grids ${t.grids.len()} for ${full.grids.len()}"
+    let map = t.pairs(full)
+    if map.is_empty() {
+        mismatch(t,full,0,0,0,mut out)
+        return out
+    }
+    // Those with nothing different inside come first: the rest follows from them.
+    let bad:Vec<bool> = []
+    for i in 0..map.len() { bad.push(map[i] != NONE && !alike(t.boxes[i],full.boxes[map[i]],map)) }
+    let around:Vec<bool> = Vec.filled(map.len(),false)
+    for i in 0..map.len() { if bad[i] && t.boxes[i].parent != NONE { around[t.boxes[i].parent] = true } }
+    let left:u32 = 5
+    for i in 0..map.len() {
+        if !bad[i] || around[i] || left == 0 { continue }
+        let a = t.boxes[i]
+        let b = full.boxes[map[i]]
+        left -= 1
+        out.push("\n box $i/${map[i]} ${a.kind} in ${a.parent}: ${numbers(a)}\n     for ${numbers(b)}, same style ${a.style == b.style}, same origin ${a.origin == NONE || map[a.origin] == b.origin}")
+        let up = a.parent
+        out.push("\n     within")
+        for _ in 0..12 {
+            if up == NONE { break }
+            out.push(" $up:${t.boxes[up].kind}")
+            up = t.boxes[up].parent
+        }
+    }
+    out
+}
+
+priv fn alike(a:LBox,b:LBox,map:Vec<u32>) -> bool {
+    same_geometry(a,b) && a.style == b.style && a.lines_to - a.lines_from == b.lines_to - b.lines_from &&
+        (a.origin == NONE || map[a.origin] == b.origin) && a.text_to - a.text_from == b.text_to - b.text_from
+}
+
+priv fn numbers(b:LBox) -> str {
+    "${b.x},${b.y} ${b.w}x${b.h} scroll ${b.scroll_w}x${b.scroll_h} at ${b.scroll_x},${b.scroll_y} margin ${b.margin.t} ${b.margin.r} ${b.margin.b} ${b.margin.l} padding ${b.padding.t} ${b.padding.l} base ${b.baseline} ${b.last_baseline} lines ${b.lines_to - b.lines_from} text ${b.text_to - b.text_from} cell ${b.row} ${b.col} ${b.row_span} ${b.col_span}"
+}
+
+/// The first children that don't match, below boxes that do.
+priv fn mismatch(t:Tree,full:Tree,a:u32,b:u32,depth:u32,mut out:str) -> bool {
+    let x = t.boxes[a].first
+    let y = full.boxes[b].first
+    while x != NONE || y != NONE {
+        let same = x != NONE && y != NONE && t.boxes[x].kind == full.boxes[y].kind
+        if !same {
+            out.push("\n under box $a/$b (${t.boxes[a].kind}, depth $depth)")
+            for tree in 0..2 {
+                out.push(if tree == 0 { "\n   got " } else { "\n   for " })
+                let at = if tree == 0 { t.boxes[a].first } else { full.boxes[b].first }
+                for _ in 0..24 {
+                    if at == NONE { break }
+                    let box = if tree == 0 { t.boxes[at] } else { full.boxes[at] }
+                    out.push(" ${box.kind}:${box.node.ix}")
+                    at = box.next
+                }
+            }
+            return true
+        }
+        if depth < 560 && mismatch(t,full,x,y,depth+1,mut out) { return true }
+        x = t.boxes[x].next
+        y = full.boxes[y].next
+    }
+    false
+}

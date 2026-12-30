@@ -1,0 +1,595 @@
+/// A page as the command line and the service see it: open it, go somewhere, wait, take what you need.
+namespace web
+
+/// `top` is the document of the window a client acts on: 0 but for popups in this process.
+pub linear struct Page { priv saved: Vec<Frozen> = Vec.new_linear<Frozen>(), priv frozen: Vec<Frozen> = Vec.new_linear<Frozen>(), pub sync_hook: Option<SyncHook> = .None, pub top: u32 = 0, pub host: Host, pub runtimes: Vec<js.Runtime>, priv seed: WindowSeed = WindowSeed.empty(), priv active: Vec<js.Runtime> = Vec.new_linear<js.Runtime>(), priv hops: u32 = 0, pub action_deadline: u64 = std.u64.MAX }
+
+/// What to wait for after `goto`.
+pub enum Wait {
+    /// Load, plus a bounded quiet window for application data and DOM updates.
+    Settled
+    /// Everything the page asked for has arrived, frames included.
+    Load
+    /// The tree is whole. Stylesheets and images may still be on their way.
+    DomReady
+    /// After DOM ready, at most zero or two requests for a continuous 500 ms.
+    NetworkIdle, NetworkIdle2
+    Selector(str), Function(str)
+    /// Milliseconds.
+    Delay(u64)
+    /// `Load`, and then this many milliseconds of the page's own time, passed as fast as they can be.
+    Advance(u64)
+}
+
+/// The document `goto` ended up with. `status` is 0 when the protocol has none.
+pub struct Loaded { pub url: str, pub status: u32, pub content_type: str }
+
+pub struct ShotOptions {
+    /// The whole page rather than the viewport.
+    pub full_page: bool = false
+    /// Only the first element that matches, "" for none.
+    pub selector: str = ""
+    /// Only this part of the page, in CSS px.
+    pub clip: Option<base.Rect> = .None
+    /// Leave out the white behind the page's own background.
+    pub transparent: bool = false
+    /// CSS and script animations as they are at this moment, all at their end (those without one at
+    /// their start), or all at their start.
+    pub motion: Motion = .Run
+}
+
+/// Refreshes followed by `goto`: a `<meta http-equiv=refresh>` with no more than this many seconds.
+const REFRESH_SECONDS: f64 = 1.0
+const MAX_REFRESHES: u32 = 10
+const IDLE_NS: u64 = 500_000_000
+/// No bitmap bigger than this many pixels: 1 GiB of RGBA.
+const MAX_SHOT_PIXELS: f64 = 268_435_456.0
+
+pub fn Page.open(move io: net.Handle, move o: PageOptions) -> Page {
+    let h = Host.new(move io, move o)
+    // Give navigation priority over the synchronous directory walk on
+    // the same I/O thread. A failed navigation needs no system fonts.
+    h.font.enabled = h.o.visuals
+    Page { host: move h, runtimes: Vec.new_linear<js.Runtime>() }
+}
+
+/// Return the borrowed script trees and successful new parses. No script
+/// object, global, inline cache or host handle crosses this boundary.
+pub fn Page.release_reusing(move p: Page, mut cache: js.ScriptCache) -> net.Handle {
+    std.mem.swap(mut p.host.script_cache, mut cache)
+    while move (try p.runtimes.pop_linear()) is .Ok(rt) { rt.close_reusing(mut cache) }
+    Page.release_io(move p)
+}
+
+pub fn Page.close(move p: Page) {
+    let io = Page.release_io(move p)
+    io.close()
+}
+
+/// Destroy all page state and roots; a worker can reuse just the pipe
+/// to the network thread after completing a page boundary on that pipe.
+pub fn Page.release_io(move p: Page) -> net.Handle {
+    let Page { host, runtimes, active, frozen, saved, seed, .. } = move p
+    saved.drain_with { move old => discard_frozen(move old) }
+    frozen.drain_with { move old => discard_frozen(move old) }
+    seed.close()
+    runtimes.drain_with { move rt => rt.close() }
+    active.drain_with { move rt => rt.close() }
+    storage_flush(host)
+    let Host { io, tools, gl_pool, jit, .. } = move host
+    if move jit is .Some(port) { port.close() }
+    if move gl_pool is .Some(pool) { pool.close() }
+    tools.close()
+    move io
+}
+
+fn now() -> u64 { std.perf.now_ns() }
+
+pub fn deadline_in(timeout_ms: u64) -> u64 {
+    let t = now()
+    if timeout_ms > (std.u64.MAX - t) / 1_000_000 { return std.u64.MAX }
+    t + timeout_ms * 1_000_000
+}
+
+/// Handle events until one has been handled or `until` has passed. False when time is up.
+pub fn Page.pump(mut p: Page, until: u64) -> bool {
+    if now() >= until { return false }
+    if pending_navigation(mut p) { return true }
+    let progress = pump_one(mut p, until)
+    if pending_navigation(mut p) { return true }
+    progress
+}
+
+/// `pump` for a controller with something else to wait for: it never waits. Answers when the page next
+/// needs a turn if nothing happens before, or 0 when it did something.
+pub fn Page.pump_ready(mut p: Page, until: u64) -> u64 {
+    p.host.tools.outside = true
+    p.host.tools.wake = 0
+    let _ = p.pump(until)
+    p.host.tools.outside = false
+    p.host.tools.wake
+}
+
+priv fn pump_one(mut p: Page, until: u64) -> bool {
+    if script_tasks(mut p) { return true }
+    if p.host.o.replay_io && !p.host.scheduler.network_burst { collect_ready(mut p.host) }
+    // A synchronous font or resource lookup may leave a whole stack of
+    // completed requests queued. Don't postpone every DOM-ready callback
+    // until after window load. Only take tasks that were already due, never
+    // the ones they schedule themselves. Then give the queued I/O a turn.
+    if p.host.view.scripts.dom_ready && p.host.view.phase is .Interactive && !p.host.backlog.is_empty() &&
+        (p.host.o.replay_io || !p.host.scheduler.network_burst) {
+        let at = now()
+        for _ in 0..64 {
+            if now() >= until || next_task(mut p,at) != 0 { break }
+            if pending_navigation(mut p) || p.host.unsettled { return true }
+        }
+    }
+    if !p.host.backlog.is_empty() {
+        let ev = p.host.backlog.remove(0) catch { NotFound {} => return true }
+        if p.host.o.replay_io { p.host.scheduler.network_burst = true }
+        p.host.on_event(move ev)
+        let _ = script_tasks(mut p)
+        return true
+    }
+    p.host.scheduler.network_burst = false
+    let started = now()
+    let wake = next_task(mut p, until)
+    if wake == 0 {
+        // A timer can keep scheduling itself at zero until the parser
+        // reaches <body>. Alternate ready tasks with already-arrived I/O
+        // so the blocking script/style response can actually be consumed.
+        // What a client sends comes the same way, and a page that is always
+        // busy with messages to itself must not keep it out.
+        if !p.host.o.replay_io && (p.host.active != 0 || p.host.tools.on) && p.host.backlog.is_empty() {
+            // A slow frame can rearm itself already overdue. Give replies
+            // that arrived during it a bounded turn before the next frame,
+            // otherwise each header, chunk and completion costs a full draw.
+            if !p.host.tools.on && now() - started >= FRAME_NS {
+                collect_ready(mut p.host)
+                p.host.scheduler.network_burst = !p.host.backlog.is_empty()
+            } else if move p.host.io.next(0) is .Some(ev) { p.host.backlog.push(move ev) }
+        }
+        return true
+    }
+    let t = now()
+    if t >= wake { return t < until }
+    if p.host.scheduler.sprint && advance_gap(mut p.host, t, wake, p.runtimes) { return true }
+    p.host.io.tap.patient = true
+    let incoming = p.host.io.next(if p.host.tools.outside { 0 } else { wake - t })
+    p.host.io.tap.patient = false
+    p.host.scheduler.idle += now() - t
+    if p.host.o.timings && !(p.host.view.phase is .Requested) {
+        p.host.clock.add("event wait", (now() - t) / 1000)
+    }
+    if move incoming is .Some(ev) {
+        p.host.on_event(move ev)
+        let _ = script_tasks(mut p)
+        true
+    } else {
+        if p.host.tools.outside { p.host.tools.wake = wake }
+        now() < until
+    }
+}
+
+/// Load `url` and return once its response has started. Follow it with `wait`.
+pub fn Page.goto(mut p: Page, url: str) -> Loaded fails { LoadError } { p.goto_timed(url, 30_000)? }
+
+pub fn Page.goto_timed(mut p: Page, url: str, timeout_ms: u64) -> Loaded fails { LoadError } {
+    let until = deadline_in(timeout_ms)
+    p.host.deadline = until
+    let target = absolute(url)?
+    p.hops = 0
+    p.host.view.arrival = .Auto
+    if p.host.view.phase is .Empty { journal_begin(mut p.host, p.host.at, target, .None) } else { restart_window(mut p, target) }
+    p.host.navigate(target, "")
+    p.committed(until)?
+}
+
+/// Load `text` as the document at `url`.
+pub fn Page.set_content(mut p: Page, text: str, url: str) -> Loaded {
+    p.hops = 0
+    let place = if url.is_empty() { "about:blank" } else { base.own(url) }
+    p.host.view.arrival = .Auto
+    if p.host.view.phase is .Empty { journal_begin(mut p.host, p.host.at, place, .None) } else { restart_window(mut p, place) }
+    p.host.set_content(text, place)
+    let _ = script_tasks(mut p)
+    p.loaded()
+}
+
+priv fn Page.committed(mut p: Page, until: u64) -> Loaded fails { LoadError } {
+    while p.host.view.phase is .Requested {
+        if !p.pump(until) { fail LoadError { kind: .Timeout, message: "no answer from ${p.host.doc.url}" } }
+    }
+    if p.host.view.error is .Some(e) { fail LoadError { kind: e.kind, message: e.message.clone() } }
+    p.loaded()
+}
+
+pub fn Page.loaded(p: Page) -> Loaded {
+    let status: u32 = if p.host.view.head is .Some(hd) { hd.status.to_u32() } else { 0 }
+    Loaded { url: p.host.doc.url.clone(), status, content_type: p.host.doc.content_type.clone() }
+}
+
+/// An address as a person types it: `example.com` and `localhost:3000/x` get a scheme.
+pub fn absolute(url: str) -> str fails { LoadError } {
+    let text = url.trim()
+    let full = base.own(text)
+    let colon = text.find(":") ?? text.len()
+    let scheme: view str = text[..colon]
+    let known = text.contains("://") || scheme == "about" || scheme == "data" || scheme == "file" || scheme == "blob"
+    if !known { full = if is_local(text) { "http://$text" } else { "https://$text" } }
+    let u = std.url.parse(full) catch { std.Malformed { .. } => fail LoadError { kind: .Net(.BadUrl), message: "not a URL: $text" } }
+    u.text.clone()
+}
+
+priv fn is_local(text: str) -> bool {
+    text.starts_with("localhost") || text.starts_with("127.") || text.starts_with("[::1]") || text.starts_with("0.0.0.0")
+}
+
+/// Run the page until `w` holds. `Timeout` when it doesn't in time: the page is still usable.
+pub fn Page.wait(mut p: Page, w: Wait, timeout_ms: u64) fails { LoadError } {
+    let until = deadline_in(timeout_ms)
+    p.host.deadline = until
+    p.host.settling = w is .NetworkIdle | .NetworkIdle2 | .Delay(_) | .Selector(_) | .Function(_)
+    defer {
+        p.host.settling = false
+        p.host.settle_barrier = .None
+        p.host.settle_until = 0
+    }
+    match w {
+        .DomReady => {
+            while p.host.view.phase is .Loading || (p.host.view.phase is .Interactive && !p.host.view.scripts.dom_ready) {
+                if !p.pump(until) { fail late("the document") }
+            }
+            p.check()?
+        }
+        .Settled => {
+            p.wait_load(until)?
+            wait_for_data(mut p, until)?
+        }
+        .Load => p.wait_load(until)?
+        .NetworkIdle => network_idle(mut p, until, 0)?
+        .NetworkIdle2 => network_idle(mut p, until, 2)?
+        .Selector(s) => {
+            let list = css.parse_selector(s) catch { css.BadSelector { .. } => fail LoadError { kind: .BadSelector, message: "not a selector: $s" } }
+            loop {
+                if !css.query(p.host.doc, p.host.doc.root, list, true).is_empty() { return }
+                // A partial snapshot is useful, but cannot satisfy a missing selector.
+                if settle_limit(mut p.host, false) { fail LoadError { kind: .NoSuchElement, message: "nothing matched $s in time" } }
+                if p.host.active == 0 && !p.host.o.scripts { fail LoadError { kind: .NoSuchElement, message: "nothing matches $s" } }
+                if !p.pump(settle_wake(p.host, until)) && !settle_limit(mut p.host, false) { fail LoadError { kind: .NoSuchElement, message: "nothing matched $s in time" } }
+            }
+        }
+        .Function(source) => wait_function(mut p, source, until)?
+        .Advance(ms) => advance(mut p, ms, until)?
+        .Delay(ms) => {
+            let end = deadline_in(ms)
+            // Sleeping by request is not work. Only an active retry loop
+            // can cut an explicit delay short.
+            while now() < end && now() < until {
+                if settle_limit(mut p.host, true) { return }
+                if !p.pump(settle_wake(p.host, std.num.min(end, until))) && now() >= end { break }
+            }
+            if end > until { fail late("the requested delay") }
+        }
+    }
+}
+
+/// The interval starts on crossing into the allowed range. A request
+/// finishing while already under the threshold must not restart it.
+priv fn network_idle(mut p: Page, until: u64, limit: u32) fails { LoadError } {
+    let tail: Option<u64> = .None
+    defer { settle_times(mut p.host, 0) }
+    let next_scan: u64 = 0
+    loop {
+        if p.host.view.error is .Some(e) { fail LoadError { kind: e.kind, message: e.message.clone() } }
+        let ready = p.host.view.scripts.dom_ready
+        if ready && settle_limit(mut p.host, true) { return }
+        if ready && p.host.o.visuals && (!p.host.view.styled || p.host.active <= limit) && !blocked(p.host) {
+            // A burst of already runnable callbacks should not force style
+            // and layout for every intermediate DOM. Discover resources
+            // once per frame, and always before going idle or sleeping.
+            let stamp = now()
+            let last = if limit == 0 { p.host.quiet_since } else { p.host.quiet_two_since }
+            if stamp >= next_scan || stamp >= last + IDLE_NS || !p.host.view.styled || !timer_burst(p.host, stamp) {
+                let _ = p.host.start_late_loads()
+                next_scan = now() + FRAME_NS
+            }
+        }
+        let since = if limit == 0 { p.host.quiet_since } else { p.host.quiet_two_since }
+        let wake = if ready && p.host.active <= limit { since + IDLE_NS } else { std.u64.MAX }
+        let t = now()
+        if t >= wake {
+            // A slow child can finish after the parent was visited in this
+            // pass. The quiet window may already have expired when that
+            // queues the parent's load. Drain ready lifecycle work before
+            // returning; its handlers can start a new round of requests.
+            if t >= until || !p.host.o.scripts { return }
+            if !p.host.view.scripts.loaded && script_tasks(mut p) { continue }
+            // The interval can elapse *inside* the last long script. Give
+            // already queued callbacks a turn, not a second quiet period.
+            // Never sleep for future timers or follow a rearming loop.
+            if p.host.active == 0 && !p.host.scheduler.alarms.is_empty() {
+                let left = tail ?? std.num.min(p.host.scheduler.alarms.len(), 16)
+                if left > 0 {
+                    tail = .Some(left - 1)
+                    if next_task(mut p, until) == 0 {
+                        let _ = pending_navigation(mut p)
+                        continue
+                    }
+                }
+            }
+            return
+        }
+        if t >= until { fail late("the network to go quiet") }
+        let _ = p.pump(settle_wake(p.host, std.num.min(wake, until)))
+    }
+}
+
+priv fn timer_burst(h: Host, at: u64) -> bool {
+    if !h.view.scripts.loaded || h.unsettled { return false }
+    for a in h.scheduler.alarms {
+        if a.doc == h.at && a.kind is .Timer && a.at <= at { return true }
+    }
+    false
+}
+
+priv fn late(what: str) -> LoadError { LoadError { kind: .Timeout, message: "gave up waiting for $what" } }
+
+priv fn Page.check(p: Page) fails { LoadError } {
+    if p.host.view.error is .Some(e) { fail LoadError { kind: e.kind, message: e.message.clone() } }
+}
+
+priv fn Page.wait_load(mut p: Page, until: u64) fails { LoadError } {
+    loop {
+        while !(p.host.view.phase is .Complete | .Failed) || (p.host.view.phase is .Complete && p.host.o.scripts && !p.host.view.scripts.loaded) {
+            // Start backgrounds and requested fonts while independent images
+            // and frames are still in flight, not in a second serial waterfall.
+            // Lazy images that show wait for no more than the first frame.
+            let looks = p.host.o.visuals && p.host.view.scripts.dom_ready && !blocked(p.host)
+            let first = looks && !p.host.view.lazy.is_empty() && !p.host.view.lazy_looked
+            if looks && !p.host.view.styled || first && drawn(p.host) {
+                let _ = p.host.start_late_loads()
+                p.host.view.lazy_looked = p.host.view.lazy_looked || first && drawn(p.host)
+            }
+            let wake = font_deadline(mut p.host, until)
+            let frame = if first && !drawn(p.host) { p.host.view.ready_at + FRAME_NS } else { until }
+            if !p.pump(std.num.min(wake, frame)) && wake == until && frame >= until { fail late("the page to load") }
+        }
+        p.check()?
+        if pending_navigation(mut p) { continue }
+        // Images named by styles, lazy images and web fonts are known only now, some only once others came.
+        for _round in 0..8 {
+            if !p.host.start_late_loads() && !pictures_due(p.host, p.runtimes) { break }
+            while pictures_due(p.host, p.runtimes) {
+                let wake = font_deadline(mut p.host, until)
+                if !pictures_due(p.host, p.runtimes) { break }
+                if !p.pump(wake) && wake == until { fail late("images and fonts") }
+            }
+        }
+        // A page without scripts may never have had a frame.
+        if p.host.view.styled { wake_sections(mut p.host) }
+        // The page may have gone elsewhere meanwhile: a new document isn't loaded yet.
+        if pending_navigation(mut p) || !(p.host.view.phase is .Complete | .Failed) { continue }
+        break
+    }
+}
+
+/// `wait_load` for the package's other files.
+priv fn loaded_by(mut p: Page, until: u64) fails { LoadError } { p.wait_load(until)? }
+
+/// Go where a script or a refresh sends the page, and wait for that to load. True when it did: waiting starts anew.
+priv fn moved_on(mut p: Page, end: u64, limit: u64, sprint: bool) -> bool fails { LoadError } {
+    if !pending_navigation(mut p) {
+        if p.host.view.phase is .Complete { return false }
+        // `window.stop()` ends a load for good. There is nothing to wait for, and to start anew would never end.
+        if p.host.view.phase is .Failed { p.check()?; return false }
+    }
+    p.host.scheduler.sprint = false
+    p.wait_load(end)?
+    let t = now()
+    p.host.scheduler.standing = false
+    p.host.scheduler.shown_wall = 0
+    p.host.scheduler.code_idle = 0
+    p.host.scheduler.wait_wall = t
+    p.host.scheduler.stir_wall = t
+    p.host.settle_until = limit.saturating_sub(p.host.scheduler.skipped)
+    p.host.scheduler.sprint = sprint
+    true
+}
+
+priv fn wait_for_data(mut p: Page, until: u64) fails { LoadError } {
+    if !p.host.o.scripts || p.host.unsettled { return }
+    let start = now()
+    defer { settle_times(mut p.host, start) }
+    // A client that is connected can act at any time, and lives in real time.
+    let sprint = !p.host.tools.on
+    p.host.scheduler.sprint = sprint
+    defer { p.host.scheduler.sprint = false }
+    let since = if hydration_task(p.host, start) { start } else { 0 }
+    heard_preloads(mut p.host, p.runtimes)
+    if since == 0 && p.host.scheduler.data_activity == 0 { return }
+    let limit = deadline_in(p.host.o.settle_ms)
+    let end = std.num.min(limit, until)
+    let tail: Option<u64> = .None
+    p.host.settling = true
+    p.host.settle_until = limit
+    p.host.scheduler.skipped = 0
+    p.host.scheduler.stir_wall = start
+    p.host.scheduler.standing = false
+    p.host.scheduler.shown_wall = 0
+    p.host.scheduler.wait_wall = start
+    p.host.scheduler.code_idle = 0
+    defer { p.host.scheduler.standing = false }
+    loop {
+        if p.host.unsettled { return }
+        let skip = p.host.scheduler.skipped
+        heard_preloads(mut p.host, p.runtimes)
+        // Only what is out can make waiting worth it. What the page shows is measured then, and again after a while.
+        let answers = awaits_answer(p.host, p.runtimes)
+        if answers && p.host.scheduler.shown_wall == 0 {
+            p.host.scheduler.shown = page_shows(mut p.host)
+            p.host.scheduler.shown_wall = now()
+            p.host.scheduler.shown_idle = p.host.scheduler.idle
+        } else if answers { let _ = stands(mut p.host, now()) }
+        let wake = data_wake(p.host, since.saturating_sub(skip), p.runtimes, p.host.scheduler.standing)
+        let t = now()
+        if t >= wake {
+            if t < end && at_work(p.host, t) && next_task(mut p, t + 1) == 0 {
+                if moved_on(mut p, end, limit, sprint)? { since = now() }
+                continue
+            }
+            // The previous callback can have straddled the horizon.
+            // A timer that was due inside it mustn't vanish merely
+            // because that callback happened to be slow this run.
+            if t < end && !p.host.scheduler.alarms.is_empty() {
+                let left = tail ?? std.num.min(p.host.scheduler.alarms.len(), 16)
+                if left > 0 {
+                    tail = .Some(left - 1)
+                    if next_task(mut p, wake) == 0 {
+                        if moved_on(mut p, end, limit, sprint)? { since = now() }
+                        continue
+                    }
+                }
+            }
+            // A promise reaction can ask for another page in the very step that found nothing left to do.
+            if moved_on(mut p, end, limit, sprint)? { since = now(); continue }
+            mark_turn(mut p.host, "quiet", 0)
+            break
+        }
+        if t >= limit.saturating_sub(skip) { stop_scripts(mut p.host); return }
+        if t >= until { fail late("application data") }
+        if !output_pending(p.host, wake, p.runtimes) {
+            if moved_on(mut p, end, limit, sprint)? { since = now(); continue }
+            mark_turn(mut p.host, "drained", 0)
+            break
+        }
+        let reason = if p.host.o.timings { next_producer(p.host, wake, t) } else { "" }
+        // Time that has to be waited for, beside a picture that is still coming, is short.
+        let calm = p.host.scheduler.stir_wall + DATA_QUIET
+        let pause = if sprint && calm > t && calm < wake { calm } else { wake }
+        let left = calm_left(p.host)
+        if answers && sprint && !p.host.scheduler.standing && left > 0 { pause = std.num.min(pause, t + left) }
+        let _ = p.pump(std.num.min(until, std.num.min(limit.saturating_sub(skip), pause)))
+        if p.host.o.timings { p.host.clock.add(reason, (now() - t) / 1000) }
+        // A scheduled navigation can replace the whole scheduler and
+        // document. Do not return an uncommitted replacement as settled.
+        if !(p.host.view.phase is .Complete) && moved_on(mut p, end, limit, sprint)? { since = now() }
+    }
+    // Newly inserted styles and pictures need the usual late-load pass.
+    if p.host.o.visuals && p.host.scheduler.dom_activity >= start.saturating_sub(p.host.scheduler.skipped) {
+        p.host.scheduler.sprint = false
+        p.wait_load(end)?
+    }
+}
+
+/// Round both edges up before bounding allocations. A very narrow rectangle can
+/// otherwise conceal an arbitrarily large height, including inside an iframe.
+priv fn paintable(r: base.Rect, scale: f32) -> bool {
+    if !r.x.is_finite() || !r.y.is_finite() || !(scale > 0.0) { return false }
+    let w = std.f32.ceil(r.w * scale)
+    let h = std.f32.ceil(r.h * scale)
+    w > 0.0 && w <= 65535.0 && h > 0.0 && h <= 1_000_000.0 && w.to_f64() * h.to_f64() <= MAX_SHOT_PIXELS
+}
+
+/// The document's markup as it is now.
+pub fn Page.html(mut p: Page) -> str { html.serialize(p.host.doc, p.host.doc.root, false) }
+
+pub fn Page.outer_html(p: Page, node: base.NodeId) -> str { html.serialize(p.host.doc, node, true) }
+
+pub fn Page.title(p: Page) -> str {
+    let t = p.host.doc.find(p.host.doc.root, base.atom.TITLE)
+    if t.is_none() { return "" }
+    collapse(p.host.doc.text_content(t))
+}
+
+/// Runs of whitespace as one space, none at the ends.
+pub fn collapse(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let b: [u8] = text
+    let gap = false
+    for i in 0..b.len() {
+        if is_space(b[i]) {
+            gap = out.len() > 0
+        } else {
+            if gap { out.push_byte(' ') }
+            gap = false
+            out.push_byte(b[i])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The first element that matches, in document order.
+pub fn Page.find(p: Page, selector: str) -> base.NodeId fails { LoadError } {
+    let list = css.parse_selector(selector) catch { css.BadSelector { .. } => fail LoadError { kind: .BadSelector, message: "not a selector: $selector" } }
+    let found = css.query(p.host.doc, p.host.doc.root, list, true)
+    if found.is_empty() { fail LoadError { kind: .NoSuchElement, message: "nothing matches $selector" } }
+    found[0]
+}
+
+pub fn Page.screenshot(mut p: Page, o: ShotOptions) -> raster.Bitmap fails { LoadError } {
+    let clip = p.screenshot_clip(o)?
+    p.host.paint(clip,if o.transparent { base.TRANSPARENT } else { base.WHITE })
+}
+
+/// Resolve the requested clip and update layout before painting.
+pub fn Page.screenshot_clip(mut p:Page,o:ShotOptions) -> base.Rect fails { LoadError } {
+    let target: Option<base.NodeId> = if o.selector.is_empty() { .None } else { .Some(p.find(o.selector)?) }
+    let motion = std.mem.replace(mut p.host.cssom.motion, o.motion)
+    if !(o.motion is .Run) { p.host.cssom.motion_dirty = true }
+    // The painter asks for styles and boxes again. It must find these, not those of the running animations.
+    defer {
+        p.host.cssom.at_rest = !(o.motion is .Run)
+        p.host.cssom.motion = motion
+    }
+    p.host.clock.start()
+    tick(mut p.host, true)
+    if o.full_page && !p.host.view.sections_all {
+        p.host.view.sections_all = true
+        if p.host.view.styles.pool.any({ s => s.content_visibility_auto }) { p.host.view.tree = empty_tree(p.host.view.size); p.host.view.layout_dirty = true }
+    }
+    wake_sections(mut p.host)
+    p.host.layout_for("output")
+    // Painting would lay a spliced tree out again, by then with the animations running.
+    tree_in_order(mut p.host)
+    let vw = p.host.view.size.w
+    let vh = p.host.view.size.h
+    let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: vw, h: vh }
+    if o.full_page {
+        clip.x = 0.0
+        clip.y = 0.0
+        clip.w = std.f32.max(vw, p.host.view.tree.page.w)
+        if !p.host.view.tree.boxes.is_empty() && p.host.view.tree.boxes[0].scrolls_left { clip.x = vw - clip.w }
+        clip.h = std.f32.max(vh, p.host.view.tree.page.h)
+        // A dialog that locks scrolling fixes the body in place, and the
+        // document shrinks to one screen. The picture still shows the page.
+        let body = Document_body(p.host.doc, p.host.doc.root)
+        if body.is_some() && body.ix < p.host.view.tree.of_node.len() && p.host.view.tree.of_node[body.ix] != layout.NONE {
+            let r = p.host.view.tree.page_rect(p.host.view.tree.of_node[body.ix])
+            if r.bottom() > clip.h + 1.0 { clip.h = r.bottom() }
+        }
+    }
+    if o.clip is .Some(r) { clip = r }
+    if target is .Some(n) {
+        let b = if n.ix < p.host.view.tree.of_node.len() { p.host.view.tree.of_node[n.ix] } else { layout.NONE }
+        if b == layout.NONE { fail LoadError { kind: .NoSuchElement, message: "${o.selector} has no box" } }
+        // Client bounds include transforms and nested scrolling. Paint takes page coordinates.
+        clip = rect_of_box(p.host, b).offset(p.host.view.scroll.x, p.host.view.scroll.y)
+    }
+    if !(clip.w > 0.0 && clip.h > 0.0) { fail LoadError { kind: .NoSuchElement, message: "nothing to show: the area is empty" } }
+    if !paintable(clip, p.host.o.scale) {
+        fail LoadError { kind: .Unsupported, message: "the picture would be ${clip.w.to_u32()} by ${clip.h.to_u32()} CSS px, too big" }
+    }
+    snapshot_ranges(mut p)
+    cv_prepare(mut p)
+    clip
+}
+
+/// Chrome's first paint is gated by matching stylesheets, not by the full
+/// load event. A deadline still leaves the partial document usable.
+pub fn Page.before_snapshot(mut p: Page, until: u64) {
+    while blocked(p.host) {
+        if !p.pump(until) { p.host.note("gave up waiting for render-blocking stylesheets"); return }
+    }
+}

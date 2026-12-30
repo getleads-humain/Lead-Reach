@@ -1,0 +1,10 @@
+namespace layout
+
+test "dictionary segmentation preserves clusters and non-Thai breaks" {
+    let text = "next ภาษาไทยภาษาไทย stop"
+    let ops = fonts.line_breaks(text)
+    thai_breaks(text,mut ops)
+    assert ops[5] == 1 && ops[8] == 0
+    assert ops[17] == 1 && ops[26] == 1 && ops[38] == 1
+    assert ops[48] == 1
+}

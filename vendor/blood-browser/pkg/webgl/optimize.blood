@@ -1,0 +1,218 @@
+/// Shorter code for the same values. The compiler gives every step of an expression registers of its own and copies
+/// between them; half of a long shader is copies.
+///
+/// A register written once, by a copy, is the register it was copied from, if that one doesn't change afterwards. Such
+/// copies inside branches and loops are of values that nothing outside of them reads: a variable from outside
+/// is written through a mask there.
+namespace webgl
+
+/// How each register is used. `ranged`: one of several in a row that an instruction takes together, so it can't be
+/// renamed. `kept`: read from outside after the program ran.
+priv struct Uses {
+    writes: Vec<u32>
+    at: Vec<u32>
+    reads: Vec<u32>
+    first: Vec<u32>
+    ranged: Vec<bool>
+    kept: Vec<bool>
+}
+priv fn note_read(mut u: Uses, r: u32, at: u32) {
+    u.reads[r] += 1
+    if at < u.first[r] { u.first[r] = at }
+}
+priv fn note_range(mut u: Uses, r: u32, n: u32, at: u32) {
+    for i in 0..n { note_read(mut u,r+i,at); u.ranged[r+i] = true }
+}
+priv fn note_write(mut u: Uses, r: u32, n: u32, at: u32) {
+    for i in 0..n { u.writes[r+i] += 1; u.at[r+i] = at }
+}
+priv fn uses_of(s: Stage) -> Uses {
+    let n = s.seed.len()
+    let u = Uses { writes:Vec.filled(n,0),at:Vec.filled(n,0),reads:Vec.filled(n,0),first:Vec.filled(n,0xffffffff),ranged:Vec.filled(n,false),kept:Vec.filled(n,false) }
+    for i in 0..std.num.min(n,21) { u.kept[i] = true }
+    for i in 0u32..4 { u.kept[s.output+i] = true }
+    for v in s.vars { for i in 0u32..v.v.total() { u.kept[v.v.at+i] = true } }
+    for k in 0u32..s.code.len().to_u32() {
+        let c = s.code[k]
+        match c.op {
+            .Repeat | .Skip | .Stop => note_read(mut u,c.a,k)
+            .Fill => { note_read(mut u,c.a,k); note_write(mut u,c.dst,c.b,k) }
+            .Load => {
+                let t = s.steps[c.c]
+                // All that the steps can reach, counted for each component.
+                for i in 0..t.count { note_range(mut u,c.a+i*t.stride,1,k) }
+                note_read(mut u,c.b,k)
+                note_write(mut u,c.dst,1,k)
+            }
+            .Store => {
+                let t = s.steps[c.c]
+                note_read(mut u,c.a,k)
+                note_read(mut u,c.b,k)
+                note_range(mut u,t.mask,1,k)
+                for i in 0..t.count { let r = c.dst+i*t.stride; note_range(mut u,r,1,k); note_write(mut u,r,1,k); note_write(mut u,r,1,k) }
+            }
+            .Sample | .Size => {
+                let l = s.lookups[c.c]
+                note_range(mut u,l.unit,1,k)
+                note_range(mut u,l.lod,1,k)
+                note_range(mut u,l.compare,1,k)
+                note_range(mut u,l.at,3,k)
+                note_range(mut u,l.dx,3,k)
+                note_range(mut u,l.dy,3,k)
+                let parts: u32 = if c.op is .Sample { 4 } else if l.slot >= 2 { 3 } else { 2 }
+                note_write(mut u,c.dst,parts,k)
+                for i in 0..parts { u.ranged[c.dst+i] = true }
+            }
+            _ => {
+                note_read(mut u,c.a,k)
+                note_read(mut u,c.b,k)
+                if c.op is .Sel | .Mad { note_read(mut u,c.c,k) }
+                note_write(mut u,c.dst,1,k)
+            }
+        }
+    }
+    move u
+}
+/// Instructions with one result and up to three single registers.
+priv fn is_plain(op: Op) -> bool { !(op is .Repeat | .Skip | .Stop | .Fill | .Load | .Store | .Sample | .Size) }
+priv fn touches(c: Ins, r: u32) -> bool { c.dst == r || c.a == r || c.b == r || c.c == r }
+
+/// Leave out what `gone` marks, and let jumps go where they went.
+priv fn compact(mut s: Stage, gone: [bool]) {
+    let to: Vec<u32> = Vec.with_capacity(s.code.len()+1)
+    let n: u32 = 0
+    for g in gone { to.push(n); if !g { n += 1 } }
+    to.push(n)
+    let code: Vec<Ins> = Vec.with_capacity(n.to_u64())
+    for i in 0..s.code.len() {
+        if gone[i] { continue }
+        let c = s.code[i]
+        if c.op is .Repeat | .Skip { c.dst = to[c.dst] }
+        code.push(c)
+    }
+    s.code = move code
+}
+priv fn forward_copies(mut s: Stage) {
+    let u = uses_of(s)
+    let same: Vec<u32> = []
+    for i in 0u32..s.seed.len().to_u32() { same.push(i) }
+    let gone: Vec<bool> = Vec.filled(s.code.len(),false)
+    for k in 0u32..s.code.len().to_u32() {
+        let c = s.code[k]
+        if c.op is .Repeat | .Skip | .Stop | .Fill { c.a = same[c.a] }
+        else if c.op is .Load { c.b = same[c.b] }
+        else if c.op is .Store { c.a = same[c.a]; c.b = same[c.b] }
+        else if is_plain(c.op) {
+            c.a = same[c.a]
+            c.b = same[c.b]
+            if c.op is .Sel | .Mad { c.c = same[c.c] }
+        }
+        s.code[k] = c
+        if !(c.op is .Mov) { continue }
+        if c.a == c.dst { gone[k] = true; continue }
+        if u.writes[c.dst] != 1 || u.kept[c.dst] || u.ranged[c.dst] || u.first[c.dst] <= k { continue }
+        if u.writes[c.a] == 0 || (u.writes[c.a] == 1 && u.at[c.a] < k) { same[c.dst] = c.a; gone[k] = true }
+    }
+    compact(mut s,gone)
+}
+/// How far to look for the instruction that made a value.
+priv const NEAR: u32 = 48
+/// A value made only to be copied is made in the copy's place; a product made only to be added is one step with it.
+priv fn join_steps(mut s: Stage) {
+    let u = uses_of(s)
+    let gone: Vec<bool> = Vec.filled(s.code.len(),false)
+    // Places that jumps go to: nothing moves past them.
+    let landing: Vec<bool> = Vec.filled(s.code.len()+1,false)
+    for c in s.code { if c.op is .Repeat | .Skip { landing[c.dst] = true } }
+    for k in 0u32..s.code.len().to_u32() {
+        let c = s.code[k]
+        if !(c.op is .Mov | .Add) { continue }
+        for side in 0u32..(if c.op is .Mov { 1u32 } else { 2u32 }) {
+            let from = if side == 0 { c.a } else { c.b }
+            if u.writes[from] != 1 || u.reads[from] != (if c.op is .Mov && c.a == c.b { 2u32 } else { 1u32 }) || u.kept[from] || u.ranged[from] || u.at[from] >= k { continue }
+            let w = u.at[from]
+            let made = s.code[w]
+            if gone[w] || k-w > NEAR || !is_plain(made.op) || (c.op is .Add && !(made.op is .Mul)) { continue }
+            let clear = !landing[k]
+            for j in w+1..k {
+                let x = s.code[j]
+                if gone[j] { if landing[j] { clear = false; break }; continue }
+                if landing[j] || !is_plain(x.op) { clear = false; break }
+                if c.op is .Mov { if touches(x,c.dst) { clear = false; break } }
+                else if x.dst == made.a || x.dst == made.b { clear = false; break }
+            }
+            if !clear { continue }
+            if c.op is .Mov {
+                made.dst = c.dst
+                s.code[w] = made
+                gone[k] = true
+            } else {
+                gone[w] = true
+                s.code[k] = Ins { op:.Mad,dst:c.dst,a:made.a,b:made.b,c:if side == 0 { c.b } else { c.a } }
+            }
+            break
+        }
+    }
+    compact(mut s,gone)
+}
+priv fn drop_unread(mut s: Stage) -> bool {
+    let u = uses_of(s)
+    let gone: Vec<bool> = Vec.filled(s.code.len(),false)
+    let any = false
+    for k in 0..s.code.len() {
+        let c = s.code[k]
+        if !is_plain(c.op) && !(c.op is .Load) || u.reads[c.dst] != 0 || u.kept[c.dst] { continue }
+        gone[k] = true
+        any = true
+    }
+    if any { compact(mut s,gone) }
+    any
+}
+priv fn optimize(mut s: Stage) {
+    for _ in 0..2 {
+        forward_copies(mut s)
+        for _ in 0..8 { if !drop_unread(mut s) { break } }
+        join_steps(mut s)
+    }
+    if !s.vertex {
+        s.sets_depth = uses_of(s).writes[17] != 0
+        draw_constants(mut s)
+    }
+}
+
+/// Pure expressions of constants and uniforms have the same value for
+/// every quad. Move only private, single-assignment temporaries. A masked
+/// branch may skip their use, but computing them has no side effects.
+priv fn draw_constants(mut s: Stage) {
+    let u = uses_of(s)
+    let fixed: Vec<bool> = Vec.filled(s.seed.len(),false)
+    for i in 0..s.seed.len() { fixed[i] = u.writes[i] == 0 && !u.kept[i] }
+    fixed[0] = true
+    fixed[1] = true
+    for v in s.vars {
+        if v.kind / 100000 != 1 { continue }
+        for i in 0u32..v.v.total() {
+            let r = v.v.at+i
+            fixed[r] = u.writes[r] == 0
+        }
+    }
+    let gone: Vec<bool> = Vec.filled(s.code.len(),false)
+    let code: Vec<Ins> = []
+    for k in 0u32..s.code.len().to_u32() {
+        let c = s.code[k]
+        if !is_plain(c.op) || u.kept[c.dst] || u.writes[c.dst] != 1 || u.first[c.dst] <= k { continue }
+        if !fixed[c.a] || !fixed[c.b] || (c.op is .Mad | .Sel) && !fixed[c.c] { continue }
+        fixed[c.dst] = true
+        gone[k] = true
+        code.push(c)
+    }
+    if code.is_empty() { return }
+    s.per_draw = code.len()
+    compact(mut s,gone)
+    for ins in s.code {
+        let c = ins
+        if c.op is .Repeat | .Skip { c.dst += s.per_draw.to_u32() }
+        code.push(c)
+    }
+    s.code = move code
+}

@@ -1,0 +1,92 @@
+/// A scroll progress timeline is sampled from the last layout. It must
+/// never request layout from inside sample_motion or wake a wall timer.
+namespace web
+
+@derive(Copy)
+pub struct ScrollSource {
+    pub source: base.NodeId
+    pub axis: ScrollAxis
+    /// For scroll(nearest), find the ancestor again after reparenting.
+    pub nearest: bool = false
+}
+
+priv fn scroll_source(h: Host, spec: ScrollSource) -> base.NodeId {
+    if !spec.nearest { return spec.source }
+    if spec.source.ix >= h.doc.nodes.len() { return base.NO_NODE }
+    let at = flat_parent(h.doc, spec.source)
+    while at.is_some() {
+        if scrolls(h, at) { return at }
+        at = flat_parent(h.doc, at)
+    }
+    scrolling_element(h)
+}
+
+priv fn scroll_progress(h: Host, spec: ScrollSource) -> Option<f64> {
+    let n = scroll_source(h, spec)
+    if n.is_none() || n.ix >= h.doc.nodes.len() || !connected(h.doc, n) { return .None }
+    let root = n == scrolling_element(h)
+    if !root && !scrolls(h, n) { return .None }
+    let s = if root { Scroller.Viewport } else { Scroller.Box(n) }
+    let pos = scroll_offset(h, s)
+    let (all, port) = size_of(h, s)
+    let id = style_of(h, n)
+    let vertical = id != css.NO_STYLE && !(h.view.styles.texts[h.view.styles.pool[id].text].writing_mode is .HorizontalTb)
+    let x = spec.axis is .X || spec.axis is .Block && vertical || spec.axis is .Inline && !vertical
+    let range = if x { all.w - port.w } else { all.h - port.h }
+    if !(range > 0.0) { return .None }
+    let offset = if x { pos.x } else { pos.y }
+    .Some(std.num.clamp(offset.abs().to_f64() / range.to_f64(), 0.0, 1.0))
+}
+
+priv fn anonymous_scroll(h: Host, n: base.NodeId, text: str) -> Option<ScrollSource> {
+    if !text.starts_with("scroll(") || !text.ends_with(")") { return .None }
+    let spec = ScrollSource { source: n, nearest: true, axis: .Block }
+    let args = base.own(text[7..text.len()-1])
+    for word in args.split(" ") {
+        if word == "root" { spec.nearest = false; spec.source = scrolling_element(h) }
+        else if word == "self" { spec.nearest = false }
+        else if word != "" && word != "nearest" { spec.axis = ScrollAxis.parse(word)? }
+    }
+    .Some(spec)
+}
+
+priv fn make_scroll_timeline(mut rt: js.Runtime, spec: ScrollSource) -> Handle {
+    let t = add_animation_timeline(mut rt, AnimationTimeline { scroll: .Some(spec) })
+    rt.host.slots.animation_timeline.cls[t.ix] = CLS_SCROLL_TIMELINE
+    t
+}
+
+pub fn ScrollTimeline_new(mut rt: js.Runtime, options: ScrollTimelineOptions) -> Handle {
+    let source = options.source ?? scrolling_element(rt.host)
+    make_scroll_timeline(mut rt, ScrollSource { source, axis: options.axis })
+}
+pub fn ScrollTimeline_source(mut rt: js.Runtime, this: Handle) -> base.NodeId {
+    let .Some(s) = rt.host.slots.animation_timeline.at[this.ix].scroll else { return base.NO_NODE }
+    if s.nearest { rt.host.ensure_layout() }
+    scroll_source(rt.host, s)
+}
+pub fn ScrollTimeline_axis(rt: js.Runtime, this: Handle) -> ScrollAxis {
+    if rt.host.slots.animation_timeline.at[this.ix].scroll is .Some(s) { s.axis } else { .Block }
+}
+priv fn scroll_percent(mut rt: js.Runtime, progress: f64) -> js.Value {
+    let v = unit_value(mut rt, progress * 100.0, .Pct)
+    wrap_css_style_value(mut rt, v)
+}
+
+priv fn attach_timeline(mut rt: js.Runtime, a: u32, timeline: js.Value) {
+    let r = unwrap(rt, timeline)
+    let scroll = if r.cls == CLS_SCROLL_TIMELINE { rt.host.slots.animation_timeline.at[r.ix].scroll } else { Option<ScrollSource>.None }
+    rt.host.cssom.anims[a].scroll = scroll
+    let e = rt.host.cssom.anims[a].effect
+    if scroll.is_some() && e != NO_SLOT && rt.host.cssom.effects[e].duration.is_none() {
+        rt.host.cssom.effects[e].duration = .Some(100.0)
+    }
+}
+
+priv fn pending_range(h: Host) -> bool {
+    if h.view.styled && !h.view.layout_dirty && !h.view.sheets_dirty && h.view.styles.version == h.doc.version { return false }
+    for x in h.cssom.anims {
+        if x.doc == h.at && x.scroll.is_some() && x.effect != NO_SLOT && !(x.pending is .None) { return true }
+    }
+    false
+}

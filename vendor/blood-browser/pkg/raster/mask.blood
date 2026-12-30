@@ -1,0 +1,53 @@
+/// Small coverage masks: glyphs.
+namespace raster
+
+/// Coverage of a filled path (nonzero) under `m`, cropped to where it is. For glyph caches: put
+/// subpixel offsets in `m`.
+pub fn mask(p: Path, m: base.Affine) -> Mask {
+    let empty = Mask { x: 0, y: 0, w: 0, h: 0, a: [] }
+    let .Some(b) = device_bounds(p, m) else { return empty }
+    let x0 = to_px(b.x0.floor())
+    let y0 = to_px(b.y0.floor())
+    let w = to_px(b.x1.ceil()) - x0
+    let h = to_px(b.y1.ceil()) - y0
+    if w <= 0 || h <= 0 || w > 16384 || h > 16384 || w.to_u64() * h.to_u64() > 16777216 { return empty }
+    let s = Scan.new()
+    s.begin(x0, y0, w.to_u32(), h.to_u32())
+    scan_mask(mut s, p, m, .NonZero)
+}
+
+/// Draws a glyph with its origin at device pixel (`x`, `y`).
+pub fn Canvas.draw_mask(mut c: Canvas, m: Mask, x: i32, y: i32, color: base.Color) {
+    if color.a == 0 { return }
+    let lum = (54 * color.r.to_u32() + 183 * color.g.to_u32() + 19 * color.b.to_u32() + 128) >> 8
+    c.cover(m, x, y, premul(color), (lum >> 5).to_u64() * 33)
+}
+
+/// Chrome Linux software text coverage: eight foreground luminance bins,
+/// samples every 1/32 coverage. See tests/raster/gamma.py. Correct on draw
+/// so a cache entry stays independent of colour and opacity.
+priv const TEXT: [u8; 264] = [
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 71, 79, 87, 95, 102, 110, 118, 125, 132, 140, 147, 155, 163, 170, 178, 186, 193, 201, 209, 217, 226, 234, 243, 255
+    0, 8, 17, 26, 34, 42, 49, 57, 65, 75, 83, 91, 99, 106, 113, 121, 129, 136, 144, 153, 161, 169, 176, 184, 191, 199, 207, 215, 224, 232, 240, 248, 255
+    0, 8, 17, 25, 35, 42, 50, 59, 67, 76, 84, 91, 99, 108, 115, 123, 132, 139, 147, 154, 163, 171, 178, 186, 193, 202, 210, 217, 224, 233, 241, 248, 255
+    0, 9, 17, 26, 35, 44, 51, 59, 68, 77, 84, 93, 101, 110, 117, 126, 133, 140, 148, 157, 164, 171, 180, 187, 196, 203, 211, 218, 225, 234, 241, 248, 255
+    0, 9, 17, 26, 35, 44, 52, 59, 68, 77, 86, 94, 101, 110, 117, 126, 133, 140, 148, 157, 164, 173, 180, 187, 196, 203, 210, 217, 225, 232, 239, 248, 255
+    0, 10, 18, 27, 36, 45, 55, 62, 71, 78, 87, 95, 104, 112, 120, 128, 136, 143, 151, 158, 165, 174, 182, 189, 196, 203, 212, 219, 226, 233, 241, 248, 255
+    0, 10, 20, 29, 38, 48, 56, 65, 73, 83, 90, 99, 107, 115, 123, 130, 137, 144, 153, 161, 168, 176, 183, 190, 198, 205, 212, 220, 227, 234, 241, 248, 255
+    0, 14, 25, 35, 44, 54, 62, 71, 80, 88, 96, 104, 112, 120, 128, 135, 143, 149, 157, 164, 171, 179, 186, 193, 200, 207, 214, 221, 228, 235, 241, 248, 255
+]
+
+priv fn text_row(mut dest: [u8], src: [u8], table: u64) {
+    for i in 0..src.len() {
+        let v = src[i].to_u32()
+        let j = table + (v >> 3).to_u64()
+        let t = v & 7
+        dest[i] = if v == 255 { 255 } else { ((TEXT[j].to_u32() * (8 - t) + TEXT[j + 1].to_u32() * t + 4) >> 3).to_u8() }
+    }
+}
+
+/// Blend a mask that has already been adjusted for foreground contrast.
+/// Unlike draw_mask this must not apply another text transfer curve.
+pub fn Canvas.draw_coverage(mut c: Canvas, m: Mask, x: i32, y: i32, color: base.Color) {
+    if color.a != 0 { c.cover(m, x, y, premul(color), 264) }
+}

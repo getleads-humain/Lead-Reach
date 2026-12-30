@@ -1,0 +1,70 @@
+namespace app
+
+test "options read a script or JSON from a file and accept Windows text files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-options")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = tmp.join("read title.js")?
+        std.sys.Fs.write(script, b"\xef\xbb\xbf// Title\r\ndocument.title\r\n")?
+        let source = "// Title\r\ndocument.title\r\n"
+        let named = parse_batch(.Evaluate, ["eval", "a.test", "--script", "@$script"])?
+        let last = parse_batch(.Evaluate, ["eval", "a.test", "b.test", "@$script"])?
+        assert named.job.source == source && named.urls == ["https://a.test"]
+        assert last.job.source == source && last.urls == ["https://a.test", "https://b.test"]
+        let spec = tmp.join("shop.json")?
+        std.sys.Fs.write(spec, b"{\"about\":\"p\"}\n")?
+        let shop = parse_batch(.Extract, ["extract", "a.test", "--spec=@$spec"])?
+        let operand = parse_batch(.Extract, ["extract", "a.test", "@$spec"])?
+        assert shop.job.spec == "{\"about\":\"p\"}\n" && operand.job.spec == shop.job.spec && operand.urls == shop.urls
+        let steps = tmp.join("login.json")?
+        std.sys.Fs.write(steps, b"\xef\xbb\xbf[\r\n  {\"click\":\"#go\"},\r\n  {\"wait_for\":\"#in\"}\r\n]\r\n")?
+        let read = parse_batch(.Text, ["text", "a.test", "--actions", "@$steps"])?
+        let typed = parse_batch(.Text, ["text", "a.test", "--actions", "[{\"click\":\"#go\"},{\"wait_for\":\"#in\"}]"])?
+        assert read.job.actions.len() == 2 && read.job.encode() == typed.job.encode()
+    }
+}
+
+test "a script that starts with @ needs a space before it" {
+    provide { std.sys.Host } {
+        let b = parse_batch(.Evaluate, ["eval", "a.test", "--script", " @tag class A {}"])?
+        assert b.job.source == " @tag class A {}"
+        // Only the first character counts.
+        assert parse_batch(.Evaluate, ["eval", "a.test", "'a@b'"])?.job.source == "'a@b'"
+    }
+}
+
+priv fn option_error(given: str, used: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let stdin = used.clone()
+    try { let _ = option_text("spec", given, mut stdin)?; "" } catch {
+        ApiError { message, .. } => message.clone()
+        std.sys.IoError { .. } => "I/O error"
+    }
+}
+
+test "option files that can't be used are errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("browser-options")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("spec.json")?
+        assert option_error("@$path", "") == "I/O error"
+        assert option_error("@", "") == "--spec needs a file name after @, or - for standard input"
+        assert option_error("@-", "script") == "--script and --spec can't both read standard input"
+        std.sys.Fs.write(path, b"\xef\xbb\xbf\r\n")?
+        assert option_error("@$path", "") == "--spec: $path is empty"
+        // Windows PowerShell 5.1 writes UTF-16 with `>`.
+        std.sys.Fs.write(path, b"\xff\xfe{\0}\0")?
+        assert option_error("@$path", "") == "--spec: $path isn't UTF-8"
+        let big: Vec<u8> = []
+        for _i in 0..1_048_576 { big.push(32) }
+        std.sys.Fs.write(path, big)?
+        assert option_error("@$path", "") == "--spec: $path is empty"
+        big[0] = 120
+        std.sys.Fs.write(path, big)?
+        let stdin = ""
+        let text = option_text("script", "@$path", mut stdin)?
+        assert text.len() == 1_048_576 && text.starts_with("x")
+        big.push(32)
+        std.sys.Fs.write(path, big)?
+        assert option_error("@$path", "") == "--spec: $path is over 1 MiB"
+    }
+}

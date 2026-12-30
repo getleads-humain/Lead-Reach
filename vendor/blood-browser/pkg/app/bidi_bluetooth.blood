@@ -1,0 +1,93 @@
+namespace app
+
+/// The simulation is scoped to the top-level traversable. Bluetooth
+/// parameters must be decoded before looking up or releasing a device.
+priv fn bluetooth_validate(op: str, v: std.json.Value) fails { DriverError } {
+    let _ = wd_string(v,"context")?
+    match op {
+        "bluetooth.disableSimulation" => {}
+        "bluetooth.handleRequestDevicePrompt" => {
+            let _ = wd_string(v,"prompt")?
+            if !j_at(v,"accept").is_bool() { fail invalid_arg("Expected accept") }
+            if j_bool(v,"accept",false) { let _ = wd_string(v,"device")? }
+        }
+        "bluetooth.simulateAdapter" => {
+            if !(wd_string(v,"state")? is "absent" | "powered-off" | "powered-on") { fail invalid_arg("Invalid adapter state") }
+        }
+        "bluetooth.simulatePreconnectedPeripheral" => {
+            let _ = wd_string(v,"address")?
+            let _ = wd_string(v,"name")?
+            let items = j_at(v,"manufacturerData")
+            if !items.is_array() { fail invalid_arg("Expected manufacturer data") }
+            for i in 0..items.len() {
+                let .Some(entry) = items.at_view(i) else { fail invalid_arg("Invalid manufacturer data") }
+                if !wd_integer(j_at(entry,"key"),0.0,65535.0) { fail invalid_arg("Expected manufacturer ID") }
+                let _ = from_base64(wd_string(entry,"data")?) ?? fail invalid_arg("Invalid data")
+            }
+            let uuids = j_at(v,"knownServiceUuids")
+            if !uuids.is_array() { fail invalid_arg("Expected service UUIDs") }
+            for i in 0..uuids.len() {
+                let .Some(uuid) = uuids.at_view(i) else { fail invalid_arg("Missing UUID") }
+                if !uuid.is_str() { fail invalid_arg("Expected UUID string") }
+            }
+        }
+        "bluetooth.simulateGattConnectionResponse" | "bluetooth.simulateGattDisconnection" => {
+            let _ = wd_string(v,"address")?
+            if op == "bluetooth.simulateGattConnectionResponse" && !wd_integer(j_at(v,"code"),0.0,65535.0) { fail invalid_arg("Invalid connection response") }
+        }
+        _ => fail wd_error("unknown command",op)
+    }
+}
+
+priv fn bluetooth_page(c: Cdp, mut p: web.Page, op: str, v: std.json.Value) -> str fails { DriverError } {
+    let win = c.window
+    if op == "bluetooth.disableSimulation" {
+        let _ = p.host.tools.radios.remove(win)
+        let _ = p.host.tools.nearby.remove(win)
+        return "{}"
+    }
+    if op == "bluetooth.simulateAdapter" {
+        p.host.tools.radios.insert(win,j_str(v,"state"))
+        for frame in c.frames {
+            if !frame.live || frame.worker != 0 { continue }
+            let h = p.open_heap(frame.doc) ?? continue
+            web.expose_adapter(mut p.runtimes[h.ix])
+            p.close_heap(h)
+        }
+        return "{}"
+    }
+    if !p.host.tools.radios.contains(win) { fail wd_error("unknown error","Bluetooth simulation is disabled") }
+    if op == "bluetooth.simulatePreconnectedPeripheral" {
+        let near = p.host.tools.nearby.get_cloned(win) ?? []
+        let address = j_str(v,"address")
+        near.retain { d => d.address != address }
+        if near.len() >= 256 { fail wd_error("unknown error","Too many simulated devices") }
+        let services: Vec<str> = []
+        let uuids = j_at(v,"knownServiceUuids")
+        for i in 0..uuids.len() { if uuids.at_view(i) is .Some(uuid) { services.push(lower_ascii(uuid.as_str() ?? "")) } }
+        near.push(web.NearbyDevice { address, name: j_str(v,"name"), services })
+        p.host.tools.nearby.insert(win,near)
+        return "{}"
+    }
+    if op == "bluetooth.handleRequestDevicePrompt" {
+        let device: Option<str> = if j_bool(v,"accept",false) { .Some(j_str(v,"device")) } else { .None }
+        if !p.answer_device_prompt(win,j_str(v,"prompt"),device) { fail wd_error("no such prompt","No such device prompt or device") }
+        return "{}"
+    }
+    fail wd_error("unsupported operation","No simulated GATT service backend")
+}
+
+/// Tell the client of pages that wait for a device to be chosen.
+priv fn device_prompts(mut c: Cdp, mut p: web.Page) {
+    if c.driver.session == 0 { return }
+    for i in 0..p.host.tools.prompts.len() {
+        if p.host.tools.prompts[i].told || p.host.tools.prompts[i].window != c.window { continue }
+        p.host.tools.prompts[i].told = true
+        let ask: view web.DevicePrompt = p.host.tools.prompts[i]
+        let devices: Vec<str> = []
+        for d in ask.devices { devices.push("{\"id\":${q(d.0)},\"name\":${q(d.1)}}") }
+        let frame = c.frame_of_doc(ask.doc)
+        let info = "{\"context\":${q(c.frames[frame].id)},\"prompt\":${q(ask.id)},\"devices\":[${std.text.join(devices,",")}]}"
+        c.emit_to(c.driver.session,"Driver.devicePrompt",info)
+    }
+}

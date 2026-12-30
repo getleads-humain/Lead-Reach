@@ -1,0 +1,8 @@
+namespace web
+
+test "AVIF sources and still and sequence document sniffing" {
+    assert image_type_ok("image/avif")
+    assert sniff(b"\x00\x00\x00\x20ftypavif") == "image/avif"
+    assert sniff(b"\x00\x00\x00\x20ftypavis") == "image/avif"
+    assert sniff(b"\x00\x00\x00\x20ftypheic") != "image/avif"
+}

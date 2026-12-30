@@ -1,0 +1,461 @@
+/// CSS transitions and CSS animations: made, changed and ended as styles change, with their events.
+namespace web
+
+/// An event of a CSS animation or transition. `at` orders those of one frame.
+pub struct MotionEvent { pub doc: u32, pub at: f64, pub anim: u32, pub name: str, pub elapsed: f64 }
+
+/// Styles as they were before a pass: who had which style, and the pool if the pass replaced it.
+pub struct StylesBefore { priv of_node: Vec<u32>, priv bases: Map<(u32, css.Pseudo), u32>, priv pseudos: Map<(u32, css.Pseudo), u32>, priv styled: bool, priv epoch: u64 = 0 }
+
+pub fn styles_before(mut h: Host) -> StylesBefore {
+    let watch = h.view.styled && (h.view.styles.motion != 0 || !h.cssom.anims.is_empty())
+    h.view.css.keep_old = h.view.styled
+    if !h.view.styled { return StylesBefore { of_node: [], bases: Map.new(), pseudos: Map.new(), styled: false } }
+    if h.view.layout_dirty && !watch {
+        return StylesBefore { of_node: [], bases: Map.new(), pseudos: Map.new(), styled: true, epoch: h.view.styles.epoch }
+    }
+    StylesBefore { of_node: h.view.styles.of_node.clone(), bases: h.view.styles.bases.clone(), pseudos: h.view.styles.pseudos.clone(), styled: true, epoch: h.view.styles.epoch }
+}
+
+priv fn plain_id(st: css.Styles, n: u32, p: css.Pseudo) -> u32 {
+    if st.bases.lookup((n, p)) is .Some(b) { return b }
+    css.style_id(st, base.NodeId { ix: n }, p)
+}
+priv fn old_id(b: StylesBefore, n: u32, p: css.Pseudo) -> u32 {
+    if b.bases.lookup((n, p)) is .Some(x) { return x }
+    if p is .None { return if n < b.of_node.len() { b.of_node[n] } else { css.NO_STYLE } }
+    b.pseudos.lookup((n, p)) ?? css.NO_STYLE
+}
+priv fn hidden(h: Host, n: base.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        let id = css.style_id(h.view.styles, at, .None)
+        if h.doc.at(at).kind is .Element && (id == css.NO_STYLE || h.view.styles.pool[id].display is .None) { return true }
+        at = flat_parent(h.doc, at)
+    }
+    false
+}
+
+/// After a style pass: what it means for transitions and CSS animations.
+/// True when the old IDs are still in the current pool. Only the
+/// no-motion path can use them to rebind an attribute journal.
+/// `sheets`: other rules may be in force, among them keyframes.
+pub fn styles_changed(mut h: Host, before: StylesBefore, sheets: bool = false) -> bool {
+    let old = h.view.css.take_old()
+    let any = h.view.styles.motion
+    let have = false
+    // Index just the transitions that predate this pass. Each site is
+    // visited once and a transition can only be created for that site.
+    let prior:Map<(u32,css.Pseudo),Vec<u32>> = Map.new()
+    for i in 0..h.cssom.anims.len().to_u32() {
+        let anim:view Anim = h.cssom.anims[i]
+        if anim.doc != h.at || anim.loose || anim.kind is .Script { continue }
+        have = true
+        if anim.kind is .Transition { node,pseudo,.. } { prior.push_entry((node.ix,pseudo),i) }
+    }
+    let retained = before.styled && h.view.css.keep_old && old.is_none() && before.epoch == h.view.styles.epoch
+    if any == 0 && !have { return retained }
+    // A style that is still the same asks for the same transitions and animations.
+    let every = !before.styled || old.is_some() || sheets || before.epoch != h.view.styles.epoch
+    let sites: Vec<(u32, css.Pseudo)> = []
+    // Look an element up only if its style is another one, or was or is animated.
+    let bare = before.bases.is_empty() && h.view.styles.bases.is_empty()
+    let old_len = before.of_node.len()
+    for i in 0..h.view.styles.of_node.len() {
+        let id = h.view.styles.of_node[i]
+        if id == css.NO_STYLE { continue }
+        if !every && i < old_len && before.of_node[i] == id && (bare || !before.bases.contains((i.to_u32(), css.Pseudo.None)) && !h.view.styles.bases.contains((i.to_u32(), css.Pseudo.None))) { continue }
+        if every || plain_id(h.view.styles, i.to_u32(), .None) != old_id(before, i.to_u32(), .None) { sites.push((i.to_u32(), css.Pseudo.None)) }
+    }
+    // The two maps are nearly always the same one with the same order.
+    let keys = h.view.styles.pseudos.keys_view()
+    let now = h.view.styles.pseudos.values_view()
+    let old_keys = before.pseudos.keys_view()
+    let was = before.pseudos.values_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !every && bare && i < old_keys.len() && old_keys[i] == k && was[i] == now[i] { continue }
+        if every || plain_id(h.view.styles, k.0, k.1) != old_id(before, k.0, k.1) { sites.push((k.0, k.1)) }
+    }
+    if have || any & 1 != 0 && (before.styled || !h.view.styles.starts.is_empty()) {
+        // Siblings often share both style IDs. Cache equal pairs only
+        // within this pass; cancellation still runs per element.
+        let equal:Set<(u32,u32)> = Set.new()
+        let known:Map<(u32,u32),bool> = Map.new()
+        let same_start:Set<(u32,u32)> = Set.new()
+        for s in sites {
+            let now = plain_id(h.view.styles, s.0, s.1)
+            let was = old_id(before, s.0, s.1)
+            if old is .None && now == was { continue }
+            if now == css.NO_STYLE { continue }
+            let runs: Vec<u32> = if prior.is_empty() { [] } else { prior.get_cloned(s) ?? [] }
+            if !runs.is_empty() || css.has_transition(h.view.styles,now) {
+                // A newly rendered element has no before-change style.
+                // Compare two ids from the new pool, not one from each.
+                let shown = if old is .Some(o) { css.rendered_style(o, was) } else { css.rendered_style(h.view.styles, was) }
+                if shown { transitions_for(mut h,s.0,s.1,now,was,old,mut equal,mut known,runs.view_of()) }
+                else if h.view.styles.starts.lookup(now) is .Some(start) { transitions_for(mut h,s.0,s.1,now,start,.None,mut same_start,mut known,runs.view_of()) }
+            }
+        }
+    }
+    if have || any & 2 != 0 {
+        for s in sites {
+            let now = plain_id(h.view.styles, s.0, s.1)
+            if now != css.NO_STYLE && css.has_animation(h.view.styles, now) { animations_for(mut h, s.0, s.1, now) }
+        }
+    }
+    // Those whose element has gone, isn't shown, or no longer asks for them.
+    for a in 0..h.cssom.anims.len().to_u32() {
+        if h.cssom.anims[a].doc != h.at || h.cssom.anims[a].loose { continue }
+        let site: Option<(base.NodeId, css.Pseudo)> = match h.cssom.anims[a].kind { .Script => .None, .Css { node, pseudo, .. } => .Some((node, pseudo)), .Transition { node, pseudo, .. } => .Some((node, pseudo)) }
+        let .Some(w) = site else { continue }
+        let id = plain_id(h.view.styles, w.0.ix, w.1)
+        let gone = id == css.NO_STYLE || !connected(h.doc, w.0) || hidden(h, w.0) || !(h.cssom.anims[a].kind is .Transition { .. }) && !css.has_animation(h.view.styles, id)
+        if gone { let_go(mut h, a) }
+    }
+    retained
+}
+/// CSS takes its animation back.
+priv fn let_go(mut h: Host, a: u32) {
+    if h.cssom.anims[a].loose { return }
+    end_event(mut h, a)
+    anim_cancel(mut h, a)
+    h.cssom.anims[a].loose = true
+    h.cssom.anims[a].phase = .Idle
+}
+/// `animationcancel` or `transitioncancel` when it hadn't ended.
+priv fn end_event(mut h: Host, a: u32) {
+    let e = h.cssom.anims[a].effect
+    if e == NO_SLOT || h.cssom.anims[a].phase is .Idle | .After { return }
+    let t = current_time(h, a) ?? 0.0
+    let elapsed = std.num.max(t - h.cssom.effects[e].delay, 0.0)
+    let name = if h.cssom.anims[a].kind is .Transition { .. } { "transitioncancel" } else { "animationcancel" }
+    let doc = h.at
+    h.cssom.motion_events.push(MotionEvent { doc, at: h.cssom.clock, anim: a, name, elapsed: elapsed / 1000.0 })
+}
+
+// -- Transitions ------------------------------------------------------------------------------------------
+
+priv fn ms_of(t: str) -> f64 {
+    if t.ends_with("ms") { return std.num.parse_f64(t[0..t.len() - 2]) ?? 0.0 }
+    if t.ends_with("s") { return (std.num.parse_f64(t[0..t.len() - 1]) ?? 0.0) * 1000.0 }
+    0.0
+}
+priv struct TransitionRule { duration: f64, delay: f64, easing: str, discrete: bool }
+/// The last item of `transition-property` that names `p`.
+priv fn transition_rule(st: css.Styles, id: u32, p: u16) -> Option<TransitionRule> {
+    let props = css.list_of(st, id, css.prop.TRANSITION_PROPERTY)
+    let i = props.len()
+    while i > 0 {
+        i -= 1
+        let q = css.prop_find(props[i])
+        let hit = q == css.prop.ALL
+        if q != 0 && !hit {
+            if css.is_short(q) {
+                let k: u16 = 0
+                loop {
+                    let l = css.short_long(q, k)
+                    if l == 0 { break }
+                    if css.physical_in(st, id, l) == p { hit = true }
+                    k += 1
+                }
+            } else { hit = css.physical_in(st, id, q) == p }
+        }
+        if !hit { continue }
+        let d = css.list_of(st, id, css.prop.TRANSITION_DURATION)
+        let w = css.list_of(st, id, css.prop.TRANSITION_DELAY)
+        let e = css.list_of(st, id, css.prop.TRANSITION_TIMING_FUNCTION)
+        let b = css.list_of(st, id, css.prop.TRANSITION_BEHAVIOR)
+        return .Some(TransitionRule { duration: std.num.max(ms_of(d[i % d.len()]), 0.0), delay: ms_of(w[i % w.len()]), easing: e[i % e.len()].clone(), discrete: b[i % b.len()] == "allow-discrete" })
+    }
+    .None
+}
+priv fn transition_of(h: Host, runs:[u32], p:u16) -> Option<u32> {
+    for a in runs {
+        let x: view Anim = h.cssom.anims[a]
+        if !x.loose && x.kind is .Transition { prop, .. } && prop == p { return .Some(a) }
+    }
+    .None
+}
+/// Another animation has this property now, so a change underneath doesn't show and starts nothing.
+priv fn covered(h: Host, n: base.NodeId, pseudo: css.Pseudo, p: u16) -> bool {
+    for a in 0..h.cssom.anims.len().to_u32() {
+        let x: view Anim = h.cssom.anims[a]
+        if x.doc != h.at || x.effect == NO_SLOT || x.replaced == 1 || x.kind is .Transition { .. } && !x.loose { continue }
+        let e: view Effect = h.cssom.effects[x.effect]
+        if e.target != n || e.pseudo != pseudo { continue }
+        if compute_timing(e, current_time(h, a), x.rate < 0.0).progress is .None { continue }
+        for k in e.keys { for d in k.decls.items { if d.id == p { return true } } }
+    }
+    false
+}
+priv fn transitions_for(mut h: Host, n: u32, pseudo: css.Pseudo, now: u32, was: u32, old: Option<css.Styles>, mut equal:Set<(u32,u32)>, mut known:Map<(u32,u32),bool>, runs:[u32]) {
+    let node = base.NodeId { ix: n }
+    let props: Vec<u16> = []
+    if was != css.NO_STYLE && !equal.contains((was,now)) {
+        props = if old is .Some(o) { css.changed_since(o,was,h.view.styles,now,false,mut known) }
+            else { css.changed_since(h.view.styles,was,h.view.styles,now,true,mut known) }
+        if props.is_empty() && equal.len() < 4096 { equal.insert((was,now)) }
+    }
+    // Running ones whose rule went away.
+    for a in runs {
+        if h.cssom.anims[a].kind is .Transition { prop,.. } && transition_rule(h.view.styles,now,prop) is .None {
+            let_go(mut h,a)
+        }
+    }
+    if props.is_empty() || was == css.NO_STYLE || hidden(h, node) { return }
+    let shown = if old is .Some(o) { !(css.display_of(o, was) is .None) } else { !(css.display_of(h.view.styles, was) is .None) }
+    if !shown { return }
+    for p in props {
+        // The loop above has already cancelled every transition whose
+        // rule disappeared. Unlisted properties cannot start a new one.
+        let .Some(r) = transition_rule(h.view.styles,now,p) else { continue }
+        let running = transition_of(h,runs,p)
+        if running is .None && covered(h, node, pseudo, p) { continue }
+        let after = css.computed_value(h.view.styles, now, p)
+        let from = if old is .Some(o) { css.computed_value(o, was, p) } else { css.computed_value(h.view.styles, was, p) }
+        if running is .Some(a) && css.same_value(h.cssom.anims[a].to, after) { continue }
+        let turn: f64 = 1.0
+        let back = from.clone()
+        if running is .Some(a) {
+            let e = h.cssom.anims[a].effect
+            let c = if e == NO_SLOT { Computed { phase: .Idle, progress: .None, iteration: .None, before: false } } else { compute_timing(h.cssom.effects[e], current_time(h, a), false) }
+            let live = play_state(h, a) is .Running | .Paused && !(c.phase is .After | .Idle)
+            if live {
+                let way = h.cssom.anims[a].way.at(c.progress ?? 0.0, false)
+                let x = h.cssom.anims[a].from.clone()
+                let y = h.cssom.anims[a].to.clone()
+                from = css.interpolate(p, x, y, way) ?? (if way < 0.5 { x.clone() } else { y.clone() })
+                back = from.clone()
+                if css.same_value(h.cssom.anims[a].reverse_from, after) {
+                    let old_turn = h.cssom.anims[a].shortening
+                    turn = std.num.clamp((way * old_turn + (1.0 - old_turn)).abs(), 0.0, 1.0)
+                    back = y.clone()
+                }
+            }
+            let_go(mut h, a)
+        }
+        if r.duration + r.delay <= 0.0 || css.same_value(from, after) { continue }
+        if css.interpolate(p, from, after, 0.5) is .None && !r.discrete { continue }
+        let delay = if r.delay < 0.0 { r.delay * turn } else { r.delay }
+        let ease = css.ease_named(r.easing)
+        let way = ease.clone()
+        let keys: Vec<KeyFrame> = [
+            KeyFrame { offset: .Some(0.0), at: 0.0, easing: ease.clone(), decls: css.Decls { items: [css.Decl { id: p, v: from.clone() }] } }
+            KeyFrame { offset: .Some(1.0), at: 1.0, easing: move ease, decls: css.Decls { items: [css.Decl { id: p, v: after.clone() }] } }
+        ]
+        let e = new_effect(mut h, Effect { target: node, pseudo, pseudo_text: pseudo_text(pseudo), delay, duration: .Some(r.duration * turn), fill: .Backwards, keys: move keys })
+        let a = new_anim(mut h, e, .Transition { prop: p, node, pseudo })
+        h.cssom.anims[a].reverse_from = move back
+        h.cssom.anims[a].from = from.clone()
+        h.cssom.anims[a].to = after.clone()
+        h.cssom.anims[a].way = move way
+        h.cssom.anims[a].shortening = turn
+        anim_play(mut h, a, true) catch { AnimError { .. } => {} }
+    }
+}
+pub fn pseudo_text(p: css.Pseudo) -> Option<str> {
+    match p {
+        .Scrollbar => .Some("::-webkit-scrollbar"), .Vendor => .None
+        .None => .None, .Before => .Some("::before"), .After => .Some("::after"), .Marker => .Some("::marker"), .FirstLine => .Some("::first-line"), .FirstLetter => .Some("::first-letter")
+        .DetailsContent => .Some("::details-content")
+        .Placeholder => .Some("::placeholder"), .Selection => .Some("::selection"), .Backdrop => .Some("::backdrop"), .FileSelectorButton => .Some("::file-selector-button")
+    }
+}
+
+// -- CSS animations ------------------------------------------------------------------------------------------
+
+priv fn animations_for(mut h: Host, n: u32, pseudo: css.Pseudo, id: u32) {
+    let node = base.NodeId { ix: n }
+    let names = css.list_of(h.view.styles, id, css.prop.ANIMATION_NAME)
+    if hidden(h, node) { return }
+    let mine: Vec<u32> = []
+    for a in h.cssom.anims_of.get((h.at, n)) ?? [] {
+        let x: view Anim = h.cssom.anims[a]
+        if !x.loose && x.doc == h.at && x.kind is .Css { node: m, pseudo: q, .. } && m == node && q == pseudo { mine.push(a) }
+    }
+    let used: Vec<u32> = []
+    let made: Vec<(u32, u32)> = []
+    // The last item of a name keeps the last animation of that name.
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        if names[i] == "none" { continue }
+        let found: Option<u32> = .None
+        for a in mine { if !used.contains(a) && h.cssom.anims[a].kind is .Css { name, .. } && name == names[i] { found = .Some(a) } }
+        if animation_item(mut h, node, pseudo, id, i, names[i], found) is .Some(a) {
+            used.push(a)
+            made.push((a, i.to_u32()))
+        }
+    }
+    for m in made { h.cssom.anims[m.0].index = m.1 }
+    for a in mine { if !used.contains(a) { let_go(mut h, a) } }
+}
+priv fn nth(st: css.Styles, id: u32, p: u16, i: u64) -> str {
+    let v = css.list_of(st, id, p)
+    v[i % v.len()].clone()
+}
+/// One item of the `animation-*` lists: change the animation it has, or begin one.
+priv fn animation_item(mut h: Host, node: base.NodeId, pseudo: css.Pseudo, id: u32, i: u64, name: str, old: Option<u32>) -> Option<u32> {
+    let timeline = nth(h.view.styles, id, css.prop.ANIMATION_TIMELINE, i)
+    let scroll = anonymous_scroll(h, node, timeline)
+    if timeline != "auto" && timeline != "none" && scroll.is_none() { return .None }
+    let ease = nth(h.view.styles, id, css.prop.ANIMATION_TIMING_FUNCTION, i)
+    let how = nth(h.view.styles, id, css.prop.ANIMATION_COMPOSITION, i)
+    let rule = h.view.css.keyframes(name)
+    let .Some(r) = rule else { return .None }
+    let keys = css_frames(r, css.ease_named(ease))
+    let d = nth(h.view.styles, id, css.prop.ANIMATION_DURATION, i)
+    let count = nth(h.view.styles, id, css.prop.ANIMATION_ITERATION_COUNT, i)
+    let e = Effect {
+        target: node, pseudo, pseudo_text: pseudo_text(pseudo), keys: move keys, composite: composite_of(how)
+        delay: ms_of(nth(h.view.styles, id, css.prop.ANIMATION_DELAY, i)), duration: .Some(if scroll.is_some() { 100.0 } else if d == "auto" { 0.0 } else { ms_of(d) })
+        iterations: if count == "infinite" { std.f64.INFINITY } else { std.num.parse_f64(count) ?? 1.0 }
+        direction: PlaybackDirection.parse(nth(h.view.styles, id, css.prop.ANIMATION_DIRECTION, i)) ?? PlaybackDirection.Normal
+        fill: FillMode.parse(nth(h.view.styles, id, css.prop.ANIMATION_FILL_MODE, i)) ?? FillMode.None
+    }
+    let paused = nth(h.view.styles, id, css.prop.ANIMATION_PLAY_STATE, i) == "paused"
+    if old is .Some(a) {
+        h.cssom.anims[a].scroll = scroll
+        h.cssom.anims[a].timeline = timeline != "none"
+        let at = h.cssom.anims[a].effect
+        if at != NO_SLOT {
+            let taken = h.cssom.effects[at].taken
+            if taken & 1 == 0 { h.cssom.effects[at].keys = std.mem.take(mut e.keys); h.cssom.effects[at].composite = e.composite }
+            if taken & 2 == 0 {
+                h.cssom.effects[at].delay = e.delay
+                h.cssom.effects[at].duration = e.duration
+                h.cssom.effects[at].iterations = e.iterations
+                h.cssom.effects[at].direction = e.direction
+                h.cssom.effects[at].fill = e.fill
+            }
+            h.cssom.motion_dirty = true
+        }
+        if !h.cssom.anims[a].ruled {
+            let state = play_state(h, a)
+            if paused && state is .Running { anim_pause(mut h, a) catch { AnimError { .. } => {} } }
+            if !paused && state is .Paused { anim_play(mut h, a, false) catch { AnimError { .. } => {} } }
+        }
+        return .Some(a)
+    }
+    let ix = new_effect(mut h, move e)
+    let a = new_anim(mut h, ix, .Css { name: base.own(name), node, pseudo })
+    h.cssom.anims[a].timeline = timeline != "none"
+    h.cssom.anims[a].scroll = scroll
+    if paused { anim_pause(mut h, a) catch { AnimError { .. } => {} } } else { anim_play(mut h, a, true) catch { AnimError { .. } => {} } }
+    .Some(a)
+}
+pub fn composite_of(t: str) -> u8 { if t == "add" { 1 } else if t == "accumulate" { 2 } else { 0 } }
+/// The frames of an `@keyframes` rule by offset. A frame's own `animation-timing-function` and
+/// `animation-composition` are its easing and composite, not values.
+priv fn css_frames(rule: css.RawRule, ease: css.Easing) -> Vec<KeyFrame> {
+    let out: Vec<KeyFrame> = []
+    for k in rule.kids {
+        let own = k.decls.get("animation-timing-function")
+        let comp = k.decls.get("animation-composition")
+        let easing = if own.is_empty() { ease.clone() } else { css.Easing.parse(own) ?? ease.clone() }
+        // Without one of its own a frame has "auto": what the element says, kept in the effect.
+        let composite: Option<u8> = if comp.is_empty() { .None } else { .Some(composite_of(comp)) }
+        let decls = k.decls.clone()
+        decls.items.retain { d => d.id == 0 || css.can_animate(d.id) }
+        for part in k.prelude.split(",") {
+            let t = part.trim()
+            let at = (std.num.parse_f64(t[0..t.len() - 1]) ?? 0.0) / 100.0
+            // Frames at one offset are one, unless they move differently.
+            let done = false
+            for f in mut out {
+                if f.at != at || f.easing.text() != easing.text() || f.composite != composite { continue }
+                for d in decls.items {
+                    f.decls.items.retain { x => x.id != d.id || x.name != d.name }
+                    f.decls.items.push(d.clone())
+                }
+                done = true
+            }
+            if !done { out.push(KeyFrame { offset: .Some(at), at, easing: easing.clone(), composite, decls: decls.clone() }) }
+        }
+    }
+    out.sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { Ordering.Greater } else { Ordering.Equal } }
+    out
+}
+
+// -- Events ---------------------------------------------------------------------------------------------------
+
+/// Notice what CSS animations and transitions went through since the last frame.
+priv fn notice_phases(mut h: Host) {
+    let doc = h.at
+    for a in 0..h.cssom.anims.len().to_u32() {
+        if h.cssom.anims[a].doc != doc || h.cssom.anims[a].loose || h.cssom.anims[a].kind is .Script { continue }
+        let ix = h.cssom.anims[a].effect
+        if ix == NO_SLOT { continue }
+        let t = current_time(h, a)
+        let c = compute_timing(h.cssom.effects[ix], t, h.cssom.anims[a].rate < 0.0)
+        let was = h.cssom.anims[a].phase
+        let last = h.cssom.anims[a].iteration
+        let k = c.iteration ?? last
+        h.cssom.anims[a].phase = c.phase
+        if c.iteration is .Some(x) { h.cssom.anims[a].iteration = x }
+        let start_delay = h.cssom.effects[ix].delay
+        let active = active_duration(h.cssom.effects[ix])
+        let first = std.num.min(std.num.max(0.0 - start_delay, 0.0), active) / 1000.0
+        let begun = (h.cssom.anims[a].start ?? h.cssom.clock) + start_delay
+        let css_anim = h.cssom.anims[a].kind is .Css { .. }
+        let list: Vec<(str, f64, f64)> = []
+        if css_anim {
+            let enter = was is .Idle | .Before && c.phase is .Active
+            let skip = was is .Idle | .Before && c.phase is .After
+            let back = was is .After && c.phase is .Active
+            if enter || skip || back { list.push(("animationstart", if back { active / 1000.0 } else { first }, begun)) }
+            if was is .Active && c.phase is .Before { list.push(("animationend", first, h.cssom.clock)) }
+            if was is .Active && c.phase is .Active && k != last {
+                let at = (k - h.cssom.effects[ix].iteration_start) * (h.cssom.effects[ix].duration ?? 0.0)
+                list.push(("animationiteration", at / 1000.0, begun + at))
+            }
+            if was is .Active && c.phase is .After || skip { list.push(("animationend", active / 1000.0, begun + active)) }
+            if was is .After && c.phase is .Before { list.push(("animationstart", active / 1000.0, begun)); list.push(("animationend", first, begun)) }
+        } else {
+            let pending = !(h.cssom.anims[a].pending is .None)
+            if pending { c.phase = .Before; h.cssom.anims[a].phase = .Before }
+            if was is .Idle && !(c.phase is .Idle) { list.push(("transitionrun", first, begun - start_delay)) }
+            if was is .Idle | .Before && c.phase is .Active | .After { list.push(("transitionstart", first, begun)) }
+            if !(was is .After) && c.phase is .After { list.push(("transitionend", active / 1000.0, begun + active)) }
+            if was is .After && c.phase is .Active { list.push(("transitionstart", active / 1000.0, h.cssom.clock)) }
+            if was is .After && c.phase is .Before { list.push(("transitionstart", active / 1000.0, h.cssom.clock)) }
+            if was is .After | .Active && c.phase is .Before { list.push(("transitionend", first, h.cssom.clock)) }
+        }
+        for e in list { h.cssom.motion_events.push(MotionEvent { doc, at: e.2, anim: a, name: e.0.clone(), elapsed: e.1 }) }
+        // A transition that ran out makes room for the next.
+        if !css_anim && c.phase is .After && play_state(h, a) is .Finished { h.cssom.anims[a].loose = true }
+    }
+}
+/// Send what waits, by time, cancels first, then composite order.
+priv fn send_motion_events(mut rt: js.Runtime, move mine: Vec<MotionEvent>) {
+    if mine.is_empty() { return }
+    let place = places(rt.host, mine.len())
+    mine.sort_by { x, y =>
+        // A cancel comes before the start of what took its place at that time.
+        let p = x.name == "transitioncancel" || x.name == "animationcancel"
+        let q = y.name == "transitioncancel" || y.name == "animationcancel"
+        if x.at < y.at { Ordering.Less } else if x.at > y.at { Ordering.Greater } else if p != q { if p { Ordering.Less } else { Ordering.Greater } } else { anim_before(rt.host, x.anim, y.anim, place) }
+    }
+    for m in mine {
+        let target = base.NO_NODE
+        let what = ""
+        let pseudo = css.Pseudo.None
+        let transition = false
+        match rt.host.cssom.anims[m.anim].kind {
+            .Script => continue
+            .Css { name, node, pseudo: q } => { what = name.clone(); target = node; pseudo = q }
+            .Transition { prop, node, pseudo: q } => { what = css.prop_name(prop); target = node; pseudo = q; transition = true }
+        }
+        let where = pseudo_text(pseudo) ?? ""
+        let init = EventInit { bubbles: true, ..EventInit {} }
+        let h = if transition {
+            TransitionEvent_new(mut rt, m.name, TransitionEventInit { base: init, property_name: what, elapsed_time: m.elapsed, pseudo_element: where })
+        } else {
+            AnimationEvent_new(mut rt, m.name, AnimationEventInit { base: init, animation_name: what, elapsed_time: m.elapsed, pseudo_element: where })
+        }
+        let to = node_target(rt.host.doc, target)
+        let _ = dispatch_event(mut rt, to, h, true)
+        settle(mut rt)
+    }
+}

@@ -1,0 +1,14 @@
+namespace web
+
+pub fn Page.select_value(mut p: Page, selector: str, value: str) fails { LoadError } {
+    let n = p.find(selector)?
+    if !p.host.doc.is_element(n, base.atom.SELECT) || p.host.doc.has_attr(n, base.atom.DISABLED) {
+        fail LoadError { kind: .Unsupported, message: "expected an enabled select" }
+    }
+    let found = false
+    for opt in select_items(p.host.doc, n) {
+        if !option_disabled(p.host.doc, opt) && HTMLOptionElement_value(p.host.doc, opt) == value { found = true; break }
+    }
+    if !found { fail LoadError { kind: .NoSuchElement, message: "no enabled option has this value" } }
+    send_input(mut p, InputAction { kind: .Select, node: n, text: base.own(value) })?
+}

@@ -1,0 +1,47 @@
+---
+title: Many pages in parallel
+description: Process a batch and keep results in input order.
+---
+
+Pass each URL as a separate quoted argument, or [read them from a
+file](#read-the-urls-from-a-file). Here `-j 2` allows two jobs at once.
+
+```sh
+blood-browser text -j 2 'data:text/plain,North' 'data:text/plain,South'
+```
+
+Expect two JSON lines: `North` then `South` under `content`. A slow first
+page can delay later output. Check each line for `error` and check the
+[exit code](/docs/errors).
+
+## Write one file per input
+
+```sh
+blood-browser text -j 2 -o 'stop-{n}.txt' \
+  'data:text/plain,North' 'data:text/plain,South'
+```
+
+This writes `stop-1.txt` and `stop-2.txt`. Use a fresh directory.
+With `eval` and `extract`, supply `--script` or `--spec` explicitly or the
+last argument can be read as the script or specification.
+
+## Read the URLs from a file
+
+```sh
+printf '%s\n' '# Stops' 'data:text/plain,North' 'data:text/plain,South' > stops.txt
+blood-browser text -j 2 --urls-file stops.txt
+```
+
+Write one URL per line. Empty lines and lines that start with `#` are
+skipped. Use `--urls-file -` to read the list from standard input. These URLs
+come after any on the command line and count toward `{n}` in the same order.
+The file must be UTF-8. A list without any URL is a usage error, exit 2.
+
+Use a file for long lists: Windows limits a command line to about 32,000
+characters.
+
+## Choose a concurrency
+
+Start with low concurrency and respect site limits. For steady traffic,
+use the [service queue](/docs/limits). Serialize requests that share a
+[session](/docs/guides/sessions).

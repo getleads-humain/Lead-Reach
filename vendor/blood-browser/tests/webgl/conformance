@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Run the pinned Khronos lists in fresh Blood pages. No edits to the tests."""
+import html, argparse, collections, concurrent.futures, functools, http.server, json, os, pathlib, subprocess, sys, threading
+pin = "2b9666b8a8d14939e0f3133b6b1e74f0e41b8d4b"
+p = argparse.ArgumentParser()
+p.add_argument('browser')
+p.add_argument('folders', nargs='*', help="prefixes e.g. conformance/context")
+p.add_argument('--repo', type=pathlib.Path, default=pathlib.Path.home()/'.cache/blood-browser/webgl'/pin)
+p.add_argument('--version', type=int, choices=[1,2], default=1)
+p.add_argument('--jobs', type=int, default=3)
+p.add_argument('--limit', type=int)
+p.add_argument('--offset', type=int, default=0)
+p.add_argument('--output', type=pathlib.Path, required=True)
+a = p.parse_args()
+def git(*args):
+    return subprocess.check_output(['git', '-C', a.repo, *args], timeout=300, text=True).strip()
+if not (a.repo/'.git').is_dir():
+    a.repo.mkdir(parents=True,exist_ok=True)
+    git('init','-q')
+    git('sparse-checkout','init','--cone')
+    git('sparse-checkout','set','sdk/tests')
+    git('fetch','-q','--depth=1','https://github.com/KhronosGroup/WebGL',pin)
+    git('checkout','-q','--detach','FETCH_HEAD')
+if git('rev-parse','HEAD') != pin or git('status','--porcelain','--','sdk/tests'):
+    sys.exit('Khronos checkout differs from pin')
+root = a.repo/'sdk/tests'
+class Local(http.server.SimpleHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def do_GET(self):
+        # The older "more" and dEQP runners report only to a parent window.
+        if self.path.startswith('/__harness__/'):
+            page = """<!doctype html><script>
+                window.results={done:false,pass:0,fail:0};
+                window.webglTestHarness={
+                    reportResults(path,ok,msg,skipped){
+                        if(skipped)return;
+                        if(ok)results.pass++;
+                        else{results.fail++;results.error??=String(msg).slice(0,320);}
+                    },
+                    notifyFinished(){results.done=true;}
+                };
+                </script><iframe width="800" height="600" src="%s"></iframe>""" % html.escape(self.path[12:])
+            data = page.encode()
+            self.send_response(200)
+            self.send_header('Content-Type','text/html')
+            self.send_header('Content-Length',str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            super().do_GET()
+def listing(path):
+    for line in path.read_text().splitlines():
+        s = line.split('//')[0].strip().split()
+        if not s or s[0].startswith('#'): continue
+        def v(key,default):
+            return int(s[s.index(key)+1].split('.')[0]) if key in s else default
+        if not v('--min-version',1) <= a.version <= v('--max-version',2): continue
+        f = path.parent/s[-1]
+        if f.suffix == '.txt':
+            yield from listing(f)
+        elif f.suffix == '.html':
+            name = str(f.relative_to(root))
+            if not a.folders or any(name.startswith(prefix) for prefix in a.folders):
+                yield name
+expr = """(()=>({done:!!window._didNotifyFinishedToHarness,
+ pass:typeof RESULTS==='object'?RESULTS.pass:0,fail:typeof RESULTS==='object'?RESULTS.fail:0,
+ error:document.querySelector('#console .fail')?.parentNode.textContent.slice(0,320)}))()"""
+def run(name):
+    frame = name.startswith(('conformance/more/', 'deqp/'))
+    path = '__harness__/'+name if frame else name
+    url = f'http://127.0.0.1:{server.server_port}/{path}?quiet=1&webglVersion={a.version}'
+    cmd = [a.browser,'eval','--timeout-ms','14000','--settle-ms','8000','--script','window.results' if frame else expr,url]
+    if name.startswith('conformance/ogles/'):
+        cmd.extend(['--wait-function','window._didNotifyFinishedToHarness'])
+    row = dict(name=name)
+    try:
+        ret = subprocess.run(cmd, capture_output=True, timeout=18)
+        if ret.returncode:
+            row.update(exit=ret.returncode,reason=ret.stderr[:300].decode(errors='replace'))
+        else:
+            row.update(json.loads(ret.stdout))
+    except (subprocess.TimeoutExpired,ValueError,TypeError) as err:
+        row['reason'] = str(err)[:300]
+    row['ok'] = bool(row.get('done') and row.get('pass') and row.get('fail') == 0)
+    return row
+files = list(dict.fromkeys(listing(root/'00_test_list.txt')))[a.offset:][:a.limit]
+groups = collections.defaultdict(collections.Counter)
+with http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(Local,directory=root)) as server:
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    try:
+        with a.output.open('w') as log, concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+            for row in pool.map(run,files):
+                print(json.dumps(row), file=log, flush=True)
+                for k in ('/'.join(row['name'].split('/')[:2]),'total'):
+                    groups[k]['n'] += 1
+                    groups[k]['pass'] += row['ok']
+                    groups[k]['incomplete'] += not row.get('done')
+    finally:
+        server.shutdown()
+for k,g in sorted(groups.items()):
+    print(f"{k:35} {g['pass']:5}/{g['n']:<5} {g['pass']*100/g['n']:5.1f}%  incomplete {g['incomplete']}")

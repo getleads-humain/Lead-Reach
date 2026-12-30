@@ -1,0 +1,44 @@
+namespace web
+
+test "animate: timer fills, resolves finished and paints without rewriting inline CSS" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { width:80.0,height:60.0,scripts:true,visuals:false })
+    defer p.close()
+    p.host.set_content("<!doctype html><body style='margin:0'><div id=box style='width:10px;height:10px;background:red'></div>", "https://example.test/")
+    let _ = p.evaluate("""
+        var state='', a=box.animate([{transform:'none'}, {transform:'translateX(40px)'}],
+                                   {duration:10,fill:'forwards'});
+        a.finished.then(x=>{ if(x===a) state=x.playState });
+        """)?
+    p.wait(.Function("state==='finished'"),1000)?
+    assert p.evaluate("[box.getBoundingClientRect().left,box.style.transform]")? == "[40,\"\"]"
+    let shot = p.screenshot(ShotOptions {})?
+    assert shot.px[1] == 255 && shot.px[41 * 4 + 1] == 0
+    assert p.evaluate("a.cancel();box.getBoundingClientRect().left")? == "0"
+}
+
+test "animate: property-indexed effects honor important, reverse, cancel and no fill" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>div{height:5px!important;width:12px}</style><div id=b></div><div id=c></div>")
+    assert run(mut rt, """
+        var a=b.animate({width:['23px','40px'],height:'1px'},{duration:200,fill:'both',direction:'reverse'});
+        [a.playState,b.offsetWidth,c.offsetWidth].join()
+        """) == "running,40,12"
+    assert run(mut rt, "a.finish(); [a.playState,b.offsetWidth,b.offsetHeight].join()") == "finished,23,5"
+    assert run(mut rt, "a.cancel(); [a.playState,b.offsetWidth].join()") == "idle,12"
+    assert run(mut rt, "b.animate([{width:'5px'},{width:'100px'}],20).finish();b.offsetWidth") == "12"
+}
+
+test "animation start times round-trip exactly across a control-navigation clock offset" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    // Give the document a distinct epoch, as control navigation does.  The
+    // scheduler clock stays internal while JS sees the document clock.
+    let epoch = rt.host.scheduler.epoch
+    rt.host.platform.realm.epoch = epoch.saturating_sub(1_000_000_000)
+    assert run(mut rt, "let x=a.animate({opacity:[0,1]},1000);let t=document.timeline.currentTime;x.startTime=t;[x.currentTime,Object.is(x.currentTime,-0)].join()") == "0,false"
+    // Legitimate past/future starts and reverse playback remain signed; this
+    // is an exact coordinate transform, not a clamp of animation time.
+    assert run(mut rt, "{let t=document.timeline.currentTime;let past=a.animate({opacity:[0,1]},1000);past.startTime=t-25;let future=a.animate({opacity:[0,1]},1000);future.startTime=t+25;let backwards=a.animate({opacity:[0,1]},1000);backwards.playbackRate=-1;backwards.startTime=t+25;[past.currentTime>0,future.currentTime<0,backwards.currentTime>0].join()}") == "true,true,true"
+}

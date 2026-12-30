@@ -1,0 +1,200 @@
+/// Linux, one replayed document per process. Report resident KiB and selected backing stores in bytes.
+/// No accounting code or host services in the engine.
+namespace memprobe
+
+priv fn field(text: str, key: str) -> u64 {
+    for line in text.lines() {
+        if line.starts_with(key) { return std.num.parse_u64(line[key.len()..line.len()-2].trim()) ?? 0 }
+    }
+    0
+}
+
+priv fn snapshot() -> u64 needs { std.sys.Fs } {
+    field(std.sys.Fs.read_text("/proc/self/smaps_rollup") ?? "", "Rss:")
+}
+
+@derive(std.Json)
+priv struct Sample {
+    parse: u64 = 0, style: u64 = 0, layout: u64 = 0, paint: u64 = 0, encode: u64 = 0
+    heap: u64 = 0, code: u64 = 0, syntax: u64 = 0, fonts: u64 = 0, images: u64 = 0
+    heap_used: u64 = 0, heap_words: u64 = 0, buffers: u64 = 0, string_bytes: u64 = 0
+    metadata: u64 = 0, debt: u64 = 0, last_gc_live: u64 = 0, collector: u64 = 0
+    syntax_used: u64 = 0, syntax_nodes: u64 = 0, syntax_refs: u64 = 0
+    frame_trees: u64 = 0, frame_syntax: u64 = 0
+    unentered: u64 = 0, unentered_bytes: u64 = 0
+    pending_scripts: u64 = 0, preloads: u64 = 0, src_css: u64 = 0
+    decoded: u64 = 0, encoded: u64 = 0, realms: u64 = 0
+    net: u64 = 0, nodes: u64 = 0, styles: u64 = 0, notes: u64 = 0, gc: u64 = 0
+    dom: u64 = 0, style_arrays: u64 = 0, boxes: u64 = 0, fragments: u64 = 0
+    runs: u64 = 0, bitmap: u64 = 0, png: u64 = 0, source: u64 = 0
+    shape_tables: u64 = 0, source_units: u64 = 0, funcs: u64 = 0, lazy: u64 = 0
+    start: u64 = 0, hwm: u64 = 0, digest: str = "", error: str = ""
+}
+
+priv fn bytes<T>(v: Vec<T>) -> u64 { v.cap() * std.mem.size_of<T>() }
+
+priv fn used<T>(v: Vec<T>) -> u64 { v.len() * std.mem.size_of<T>() }
+
+priv fn syntax_bytes(t: js.ast.Program) -> u64 {
+    used(t.nodes) + used(t.lists) + used(t.nums) + used(t.strs) + used(t.extra)
+        + used(t.funcs) + used(t.classes) + used(t.members) + used(t.scopes)
+        + used(t.bindings) + used(t.refs)
+}
+
+priv fn arenas(p: web.Page, mut s: Sample) {
+    for i in 0..p.runtimes.len_linear() {
+        let rt = p.runtimes[i]
+        s.heap += bytes(rt.heap) + bytes(rt.latin) + bytes(rt.wide) + rt.buffer_bytes
+        s.realms += rt.realms.len()
+        s.heap_words += used(rt.heap)
+        s.string_bytes += used(rt.latin) + used(rt.wide)
+        s.buffers += rt.buffer_bytes
+        s.collector += bytes(rt.marks) + bytes(rt.weak) + bytes(rt.live_chars) + bytes(rt.live_wide)
+        s.metadata += rt.metadata_bytes
+        s.debt += rt.debt
+        s.last_gc_live += rt.live_bytes
+        s.gc += rt.gc_count
+        s.funcs += rt.funcs.len()
+        s.shape_tables += bytes(rt.atoms) + bytes(rt.shapes) + bytes(rt.tables) + bytes(rt.transitions)
+        for table in rt.tables { s.shape_tables += bytes(table.props) + bytes(table.index) }
+        for f in rt.funcs { if f.start == std.u32.MAX { s.lazy += 1 } }
+        s.code += bytes(rt.code) + bytes(rt.sites) + bytes(rt.call_positions) + bytes(rt.consts) + bytes(rt.funcs)
+        for u in rt.units {
+            let t = u.tree
+            let syntax = syntax_bytes(t) + used(u.names) + used(u.keys)
+            if !t.is_module && rt.funcs[u.first].start == std.u32.MAX {
+                s.unentered += 1
+                s.unentered_bytes += syntax
+            }
+            s.syntax_used += syntax
+            s.syntax_nodes += used(t.nodes)
+            s.syntax_refs += used(t.refs)
+            s.source_units += 1
+            s.source += bytes(t.source)
+            s.code += bytes(u.bindings) + bytes(u.lines)
+            s.syntax += bytes(t.nodes) + bytes(t.lists) + bytes(t.nums) + bytes(t.strs) + bytes(t.extra)
+            s.syntax += bytes(t.funcs) + bytes(t.classes) + bytes(t.members) + bytes(t.scopes)
+            s.syntax += bytes(t.bindings) + bytes(t.refs) + bytes(u.names) + bytes(u.keys)
+        }
+    }
+    // Inline scripts may instead share the page's between-task loans.
+    for t in p.host.html_api.bridge.syntax.pool {
+        if t.nodes.is_empty() { continue }
+        s.frame_trees += 1
+        let live = used(t.nodes) + used(t.lists) + used(t.refs) + used(t.scopes) + used(t.bindings)
+        s.frame_syntax += live
+        s.syntax_used += live
+        s.syntax_nodes += used(t.nodes)
+        s.syntax_refs += used(t.refs)
+        s.syntax += bytes(t.nodes) + bytes(t.lists) + bytes(t.refs) + bytes(t.scopes) + bytes(t.bindings)
+    }
+    for t in p.host.html_api.bridge.programs {
+        s.frame_trees += 1
+        s.frame_syntax += syntax_bytes(t)
+        s.syntax_used += syntax_bytes(t)
+        s.syntax_nodes += used(t.nodes)
+        s.syntax_refs += used(t.refs)
+        s.syntax += bytes(t.nodes) + bytes(t.lists) + bytes(t.nums) + bytes(t.strs) + bytes(t.extra)
+        s.syntax += bytes(t.funcs) + bytes(t.classes) + bytes(t.members) + bytes(t.scopes)
+        s.syntax += bytes(t.bindings) + bytes(t.refs)
+        s.source += bytes(t.source)
+    }
+    s.heap_used = s.heap_words + s.string_bytes + s.buffers
+    for script in p.host.view.scripts.items {
+        s.pending_scripts += script.src.len()
+        for t in script.program { s.pending_scripts += syntax_bytes(t) + used(t.source) }
+    }
+    for slot in p.host.view.sheets { s.src_css += slot.sheet.source.len() }
+    s.preloads = p.host.view.spec.buffered
+    for f in p.host.db.files { s.fonts += bytes(f.data) }
+    for b in p.host.paint_cache.decoded.values_view() { s.decoded += bytes(b.px) }
+    for picture in p.host.pictures.items {
+        match picture {
+            .Encoded(e) => s.encoded += bytes(e.bytes)
+            .Pixels(b) => s.decoded += bytes(b.px)
+            _ => ()
+        }
+    }
+    s.images = s.decoded + s.encoded
+    s.net = p.host.view.body.cap()
+    for ev in p.host.backlog {
+        match ev {
+            .Done { bytes: data, .. } | .Data { bytes: data, .. } => s.net += bytes(data)
+            _ => ()
+        }
+    }
+    s.nodes = p.host.doc.nodes.len()
+    s.styles = p.host.view.styles.pool.len()
+    s.notes = p.host.notes.len()
+    s.dom = bytes(p.host.doc.nodes) + bytes(p.host.doc.changes)
+    for n in p.host.doc.nodes {
+        s.dom += bytes(n.attrs) + bytes(n.classes) + n.text.len()
+        for attr in n.attrs { s.dom += attr.value.len() }
+    }
+    let st = p.host.view.styles
+    s.style_arrays = bytes(st.pool) + bytes(st.of_node) + bytes(st.resolved) + bytes(st.texts) + bytes(st.exprs) + bytes(st.strings)
+    let tree = p.host.view.tree
+    s.boxes = bytes(tree.boxes) + bytes(tree.of_node)
+    s.fragments = bytes(tree.lines) + bytes(tree.frags) + tree.text.cap()
+    s.runs = bytes(tree.runs)
+    for r in tree.runs { s.runs += bytes(r.glyphs) }
+}
+
+priv fn visit(mut p: web.Page, a: [str], mut s: Sample) needs { std.sys.Fs } fails { web.LoadError } {
+    s.start = snapshot()
+    let _ = p.goto(a[0])?
+    p.wait(.DomReady, 30000)?
+    while p.host.view.phase is .Interactive {
+        if !p.pump(p.host.deadline) { fail web.LoadError { kind: .Timeout, message: "load" } }
+    }
+    s.parse = snapshot()
+    p.host.ensure_style()
+    s.style = snapshot()
+    p.wait(.Load, 30000)?
+    if a.len() > 5 && !a[5].is_empty() { p.wait(.Function(a[5].clone()), 30000)? }
+    if a.len() > 6 && a[6] == "settled" { p.wait(.Settled, 30000)? }
+    s.layout = snapshot()
+    let map = p.screenshot(web.ShotOptions { motion: .Finish })?
+    s.paint = snapshot()
+    s.bitmap = bytes(map.px)
+    let png = paint.png_balanced(move map) ?? []
+    s.encode = snapshot()
+    s.png = bytes(png)
+    s.hwm = field(std.sys.Fs.read_text("/proc/self/status") ?? "", "VmHWM:")
+    arenas(p, mut s)
+    if a.len() > 7 && a[7] == "digest" { s.digest = snapshot_hash(p.host.view.styles, p.host.view.tree) }
+    if png.is_empty() { s.error = "encode" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.is_empty() { return 2 }
+        let cfg = net.Config { clock_ms: 1735689600000.0 }
+        if a.len() > 4 && !a[4].is_empty() {
+            cfg.proxy = .Some(net.parse_proxy(a[4]) ?? return 2)
+            cfg.insecure = true
+        } else if a[0].starts_with("file:///") { cfg.block_hosts = ["*"] }
+        else if !a[0].starts_with("http://127.0.0.1:") { return 2 }
+        let s = net.with_io(cfg, { move io =>
+            let o = web.PageOptions { scripts: true, random_seed: "corpus" }
+            if a.len() > 2 {
+                o.width = (std.num.parse_u64(a[1]) ?? 1280).to_f32()
+                o.height = (std.num.parse_u64(a[2]) ?? 720).to_f32()
+            }
+            if a.len() > 3 { o.dark = a[3] == "dark" }
+            let p = web.Page.open(move io, o)
+            defer p.close()
+            let row = Sample {}
+            visit(mut p,a,mut row) catch { web.LoadError { .. } => row.error = "load" }
+            row
+        })
+        std.sys.Stdio.write_out(std.json.encode(s)) catch { std.sys.IoError { .. } => return 3 }
+        if s.error != "" || s.parse == 0 { return 1 }
+        0
+    }
+}
+
+test "read resident KiB, not proportional or virtual" {
+    assert field("Pss: 35 kB\nRss:    100 kB\n", "Rss:") == 100
+}

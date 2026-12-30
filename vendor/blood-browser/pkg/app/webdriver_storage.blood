@@ -1,0 +1,166 @@
+/// Both wire formats use the same context jar as document.cookie and the
+/// network. Classic commands see only cookies associated with the active URL.
+namespace app
+
+priv fn wd_cookie(c: net.Cookie, bidi: bool) -> str {
+    let domain = if c.host_only { c.domain.clone() } else { ".${c.domain}" }
+    let expires = if c.expires is .Some(x) { ",\"expiry\":$x" } else { "" }
+    let same = if c.same_site == "" { if bidi { "Default" } else { "Lax" } } else { c.same_site.clone() }
+    let value = if bidi { "{\"type\":\"string\",\"value\":${q(c.value)}}" } else { q(c.value) }
+    let size = if bidi { ",\"size\":${c.name.len() + c.value.len()},\"goog:sourceScheme\":${q(cookie_scheme(c))}${cookie_partition_fields(c,"goog:")}" } else { "" }
+    "{\"name\":${q(c.name)},\"value\":$value,\"domain\":${q(domain)},\"path\":${q(c.path)},\"secure\":${c.secure},\"httpOnly\":${c.http_only},\"sameSite\":${q(if bidi { lower_ascii(same) } else { same })}$size$expires}"
+}
+
+priv fn bytes_value(v: std.json.Value) -> str fails { DriverError } {
+    let s = wd_string(v, "value")?
+    match wd_string(v, "type")? {
+        "string" => s
+        "base64" => {
+            let b = from_base64(s) ?? fail invalid_arg("Invalid base64")
+            std.text.from_utf8_slice(b) ?? fail wd_error("unsupported operation", "Expected UTF-8 bytes")
+        }
+        _ => fail invalid_arg("Invalid bytes type")
+    }
+}
+
+priv fn cookie_input(v: std.json.Value, url: str, bidi: bool) -> net.Cookie fails { DriverError } {
+    let name = wd_string(v, "name")?
+    let value = if bidi { bytes_value(j_at(v, "value"))? } else { wd_string(v, "value")? }
+    if name.contains(";") || name.contains("=") || value.contains(";") || name.contains("\n") || name.contains("\r") || value.contains("\n") || value.contains("\r") || name.len() + value.len() > 4096 {
+        fail wd_error("unable to set cookie", "Invalid cookie name or value")
+    }
+    let host: str = ""
+    if !bidi {
+        let u = std.url.parse(url) ?? fail wd_error("invalid cookie domain", "No current domain")
+        if !(u.scheme is "https" | "http") { fail wd_error("invalid cookie domain", "Cookie-averse document") }
+        host = u.host.clone()
+    }
+    let domain = if bidi || j_has(v, "domain") { lower_ascii(wd_string(v, "domain")?) } else { host.clone() }
+    let host_only = if bidi { !domain.starts_with(".") } else { !j_has(v, "domain") || domain == host && (is_loopback_name(host) || !host.contains(".")) }
+    if domain.starts_with(".") { domain = base.own(domain[1..]) }
+    if domain == "" || domain.contains("/") || domain.contains("\n") || domain.contains("\r") { fail invalid_arg("Invalid cookie domain") }
+    let ck = net.Cookie { name, value, domain, host_only }
+    if !bidi && !domain_covers(ck, host) { fail wd_error("invalid cookie domain", "Domain mismatch") }
+    if j_has(v, "path") { ck.path = wd_string(v, "path")? }
+    if j_has(v, "secure") { ck.secure = j_at(v, "secure").as_bool() ?? fail invalid_arg("secure") }
+    if j_has(v, "httpOnly") { ck.http_only = j_at(v, "httpOnly").as_bool() ?? fail invalid_arg("httpOnly") }
+    if j_has(v, "expiry") {
+        // Clients write whole seconds as 1.0 too.
+        let when = j_at(v, "expiry")
+        if !wd_integer(when,0.0,9007199254740991.0) { fail invalid_arg("expiry") }
+        ck.expires = .Some((when.as_f64() ?? 0.0).to_i64())
+    }
+    if j_has(v, "sameSite") {
+        let policy = wd_string(v, "sameSite")?
+        if !bidi && !(policy is "Lax" | "Strict" | "None") { fail invalid_arg("sameSite") }
+        ck.same_site = match lower_ascii(policy) {
+            "none" => "None", "lax" => "Lax", "strict" => "Strict", "default" => "", _ => fail invalid_arg("sameSite")
+        }
+    }
+    ck
+}
+
+/// Validate once, before inspecting or mutating the jar. Invalid filters
+/// must not match everything (notably deleteCookies on a non-object).
+priv fn validate_cookie_fields(v: std.json.Value, filter: bool) fails { DriverError } {
+    if !v.is_object() { fail invalid_arg("Expected cookie object") }
+    for k in ["name","domain","path"] { if v.get_view(k).is_some() { let _ = wd_string(v,k)? } }
+    for k in ["httpOnly","secure"] {
+        if v.get_view(k).is_some() && !j_at(v,k).is_bool() { fail invalid_arg("Expected $k boolean") }
+    }
+    if v.get_view("value").is_some() { let _ = bytes_value(j_at(v,"value"))? }
+    if v.get_view("sameSite").is_some() && !(j_str(v,"sameSite") is "none" | "strict" | "lax" | "default") { fail invalid_arg("Invalid sameSite") }
+    action_range(v,"expiry",0.0,9007199254740991.0,true)?
+    if filter { action_range(v,"size",0.0,9007199254740991.0,true)? }
+}
+
+priv fn cookie_match(c: net.Cookie, filter: std.json.Value) -> bool {
+    if !filter.is_object() { return true }
+    let fields = std.json.Value.parse(wd_cookie(c, true)) ?? return false
+    for k in j_keys(filter) {
+        if k == "value" {
+            if (bytes_value(j_at(filter, k)) ?? return false) != c.value { return false }
+        } else if j_at(fields, k).encode() != j_at(filter, k).encode() { return false }
+    }
+    true
+}
+
+priv fn driver_cookies(mut f: Front, d: u64, op: str, v: std.json.Value) -> str needs { std.sys.Host, Sys } fails { DriverError } {
+    let bidi = op.starts_with("storage.")
+    if bidi && op == "storage.setCookie" { validate_cookie_fields(j_at(v,"cookie"),false)? }
+    if bidi && op != "storage.setCookie" && v.get_view("filter").is_some() { validate_cookie_fields(j_at(v,"filter"),true)? }
+    let ctx = f.drivers[d].contexts[0].clone()
+    let site: str = ""
+    let origin: str = ""
+    let context_site: str = ""
+    let url: str = ""
+    if !bidi {
+        let t = driver_target(f, d, f.drivers[d].current)?
+        url = f.targets[t].url.clone()
+        ctx = f.targets[t].ctx.clone()
+    } else if v.get_view("partition").is_some() {
+        let part = j_at(v, "partition")
+        match wd_string(part, "type")? {
+            "context" => {
+                let t = bidi_target(f,d,wd_string(part,"context")?)?
+                ctx = f.targets[t].ctx.clone()
+                context_site = net.cookie_site(f.targets[t].url)
+            }
+            "storageKey" => {
+                let user = if part.get_view("userContext").is_some() { wd_string(part,"userContext")? } else { "default" }
+                if user != "default" { ctx = user }
+                if !f.drivers[d].contexts.contains(ctx) { fail wd_error("no such user context", ctx) }
+                if part.get_view("sourceOrigin").is_some() {
+                    let source = wd_string(part,"sourceOrigin")?
+                    site = net.cookie_site(source)
+                    if site == "" { fail invalid_arg("Invalid cookie source origin") }
+                    origin = origin_of(source)
+                }
+            }
+            _ => fail invalid_arg("Unknown partition")
+        }
+    }
+    let c = find_context(f, ctx) ?? fail invalid_session()
+    let all = jar_of(f, c)
+    let now = std.sys.Clock.wall().ns / 1000000000
+    all.retain { ck => ck.expires.is_none() || (ck.expires ?? 0) > now }
+    let source_field = if origin == "" { "" } else { ",\"sourceOrigin\":${q(origin)}" }
+    let partition = "\"partitionKey\":{\"userContext\":${q(user_context(f.drivers[d], ctx))}$source_field}"
+    if op is "POST cookie" | "storage.setCookie" {
+        let ck = cookie_input(j_at(v, "cookie"), url, bidi)?
+        ck.partition = site.clone()
+        if bidi {
+            let input = j_at(v,"cookie")
+            let scheme = j_str(input,"goog:sourceScheme")
+            if j_has(input,"goog:url") {
+                let source = std.url.parse(wd_string(input,"goog:url")?) ?? fail invalid_arg("Invalid cookie URL")
+                if !(source.scheme is "http" | "https") || !domain_covers(ck,source.host) { fail invalid_arg("Cookie URL does not match domain") }
+                if !j_has(input,"secure") { ck.secure = source.scheme == "https" }
+                ck.source_scheme = if source.scheme == "https" || ck.secure { "Secure" } else { "NonSecure" }
+            }
+            if scheme is "Secure" | "NonSecure" | "Unset" { ck.source_scheme = scheme }
+        } else { ck.source_scheme = if url.starts_with("https:") { "Secure" } else { "NonSecure" } }
+        if ck.partition != "" && !ck.secure { fail wd_error("unable to set cookie","Partitioned cookies require Secure") }
+        put_cookie(mut all, move ck, now)
+    } else {
+        let name = if op.starts_with("GET cookie/") { percent_decoded(base.own(op[11..])) } else if op.starts_with("DELETE cookie/") { percent_decoded(base.own(op[14..])) } else { "" }
+        let filter = j_at(v, "filter")
+        let matched: Vec<str> = []
+        let delete = op.starts_with("DELETE ") || op == "storage.deleteCookies"
+        all.retain { ck =>
+            let yes = if bidi {
+                (site == "" || site == ck.partition) && (context_site == "" || ck.partition == "" || context_site == ck.partition) && cookie_match(ck,filter)
+            } else { cookie_applies(ck,url,url) && (name == "" || ck.name == name) }
+            if yes && !delete { matched.push(wd_cookie(ck, bidi)) }
+            !(delete && yes)
+        }
+        if !delete {
+            if name != "" { return matched.get(0) ?? fail wd_error("no such cookie", name) }
+            let list = "[${std.text.join(matched, ",")}]"
+            return if bidi { "{\"cookies\":$list,$partition}" } else { list }
+        }
+    }
+    f.contexts[c].cookies = cookies_json(all)
+    share_cookies(mut f, c)
+    if bidi { "{$partition}" } else { "null" }
+}

@@ -1,0 +1,131 @@
+namespace fonts
+
+test "fixed generic uses the mono member of the default metric-compatible trio" {
+    let names = generic_names_for("monospace", false)
+    assert names[0] == "dejavu sans mono"
+    assert names.contains("liberation mono")
+    let mac = generic_names_for("monospace", true)
+    assert mac[0] == "courier" && mac.contains("menlo")
+    assert generic_names("monospace") == (if std.os.target() is .MacOs { mac } else { names })
+}
+
+test "fixed generic matches the platform default, not a CDP font override" {
+    let names = generic_names("monospace")
+    if std.os.target() is .MacOs {
+        assert names[0] == "courier" && names.contains("menlo")
+    } else {
+        assert names[0] == "dejavu sans mono"
+        assert names.contains("liberation mono")
+    }
+}
+
+test "input columns include one wide glyph and round the total upwards" {
+    assert field_span(9.27,29.53,20.0) == 207.0
+    assert field_span(7.72,24.61,10.0) == 97.0
+    assert field_span(9.23,54.74,1.0) == 55.0
+}
+
+test "East Asian system fallback follows language and the requested generic" {
+    let serif = Query { families:["Missing","serif"] }
+    assert cjk_fallback(serif,"zh-Hant") == "noto serif cjk tc"
+    assert cjk_fallback(serif,"ko-KR") == "noto serif cjk kr"
+    assert cjk_fallback(Query { families:["sans-serif"] },"zh") == "noto sans cjk sc"
+    assert cjk_fallback(Query { families:["monospace"] },"ja") == "noto sans mono cjk jp"
+    assert east_asian(0x9AA8) && !east_asian('A')
+}
+
+test "label fallback groups a combining mark with its base and switches back" {
+    let db = fix_db(FIX_SIMPLE)
+    let q = Query { families:["Fix Sans"] }
+    let parts = db.label_faces(q,"","A\u{301}zB")
+    assert parts.len() == 3 && parts[0].1 == 3 && parts[1].1 == 4 && parts[2].1 == 5
+    assert parts[0].0 == parts[2].0 && parts[1].0 != parts[0].0
+}
+
+test "the fixed generic can set a regional primary face even for ASCII" {
+    assert fixed_locale("ja-JP") == "noto sans mono cjk jp"
+    assert fixed_locale("hi") == "noto sans mono"
+    assert fixed_locale("ne-Deva") == "noto sans mono"
+    assert fixed_locale("en") == ""
+}
+
+test "RTL form labels preserve LTR numbers and embedded Latin text" {
+    let db = FontDb.new()
+    let q = Query { families: [] }
+    let s = "אב 123"
+    let runs = db.label_spans(q,"he",s,true)
+    assert runs.len() == 2 && !runs[0].rtl && runs[1].rtl
+    assert s[runs[0].start..runs[0].end] == "123"
+    assert s[runs[1].start..runs[1].end] == "אב "
+    let latin = db.label_spans(q,"ar","Order 45",true)
+    assert latin.len() == 1 && !latin[0].rtl
+}
+
+test "generic sans follows Devanagari locales including explicit script subtags" {
+    if std.os.target() is .MacOs { return }
+    for tag in ["mr-IN","hi","en-Deva"] {
+        assert native_family(tag,false) == .Some("noto sans devanagari")
+    }
+    assert native_family("hi-Latn",false).is_none() && native_family("en",false).is_none()
+}
+
+test "the fixed preference is reversible, respects named faces and is not part of the installed index" {
+    let db = FontDb.new()
+    db.files.push(FontFile { path:"test" })
+    for name in ["DejaVu Sans Mono","Courier","Custom","Named"] {
+        db_add_entry(mut db,FaceInfo { families:[base.own(name)],coverage:[32,126] },0,0)
+    }
+    let mono = Query { families:["monospace"] }
+    let default_face = db.select(mono,'A')
+    db.set_fixed_family("CUSTOM")
+    assert db.info(db.select(mono,'A')).families[0] == "Custom"
+    assert db.info(db.select(Query { families:["Named","monospace"] },'A')).families[0] == "Named"
+    db.set_fixed_family("Missing")
+    assert db.select(mono,'A') == default_face
+    db.set_fixed_family("Custom")
+    let .Some(clean) = FontDb.into_installed(move db) else { assert false; return }
+    assert clean.fixed_family.is_empty()
+}
+
+test "the Latin companion to Devanagari generic sans uses regular widths under bold" {
+    if std.os.target() is .MacOs { return }
+    let db = FontDb.new()
+    db.files.push(FontFile { path:"test" })
+    db_add_entry(mut db,FaceInfo { families:["Noto Sans Devanagari"],coverage:[0x900,0x97F] },0,0)
+    db_add_entry(mut db,FaceInfo { families:["Liberation Sans"],coverage:[32,126] },0,0)
+    db_add_entry(mut db,FaceInfo { families:["Noto Sans"],coverage:[32,126] },0,0)
+    db_add_entry(mut db,FaceInfo { families:["Noto Sans"],weight_min:700.0,weight_max:700.0,coverage:[32,126] },0,0)
+    let id = db.select_language(Query { families:["sans-serif"],weight:700 },'H',"hi")
+    assert db.info(id).families[0] == "Noto Sans" && db.synth(id).0
+    let named = db.select_language(Query { families:["Noto Sans","sans-serif"],weight:700 },'H',"hi")
+    assert !db.synth(named).0 && db.info(named).weight_min == 700.0
+}
+
+test "other Chinese languages, Maithili and Konkani have their script's generic font" {
+    if std.os.target() is .MacOs { return }
+    assert native_family("yue",false) == .Some("noto sans cjk tc") && native_family("wuu",true) == .Some("noto serif cjk sc")
+    assert native_family("mai",false) == native_family("hi",false) && native_family("bh",false).is_none()
+}
+
+test "a plain symbol comes from a symbol font before the color emoji font" {
+    let db = FontDb.new()
+    // The emoji font is found first, but it is the last in line.
+    db.index_file("/emoji.ttf",1,0,FIX_CBDT)
+    db.index_file("/symbols.ttf",1,0,FIX_SIMPLE)
+    db.by_family.insert("noto color emoji",[0])
+    db.by_family.insert("noto sans symbols2",[1])
+    let order = db.fallback_order(Query { families:["Nope"] },'A')
+    assert order.len() >= 2 && !db.info(order[0]).color && db.info(order[1]).color
+}
+
+test "a weight whose file can't be had goes on to the next family instead of being made from another weight" {
+    let db = fix_db(FIX_SIMPLE)
+    let regular = db.declare_web(WebFace { family:"Shop",weight_min:400.0,weight_max:400.0 })
+    assert db.load_web(regular,fix(FIX_CFF))
+    let bold = db.declare_web(WebFace { family:"Shop",weight_min:700.0,weight_max:700.0 })
+    let light = Query { families:["Shop","Fix Sans"] }
+    let heavy = Query { families:["Shop","Fix Sans"],weight:700 }
+    db.fail_web(bold)
+    assert db.faces[db.select(light,'A').ix].rule.is_some()
+    assert db.faces[db.select(heavy,'A').ix].rule.is_none() && db.info(db.select(heavy,'A')).families[0] == "Fix Sans"
+}

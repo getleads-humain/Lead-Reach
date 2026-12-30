@@ -1,0 +1,398 @@
+/// Non-RegExp String methods. All indices and lengths are UTF-16 code units.
+namespace js
+
+priv fn install_strings(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: string_dispatch })
+    let p = rt.new_object_with(rt.proto(P_OBJECT), CLASS_STRING, 1)
+    rt.set_hidden(p, 0, EMPTY_STRING)
+    rt.set_intrinsic(P_STRING, p)
+    let ctor = rt.new_ctor(m, 0, "String", 1, p)
+    rt.define_global("String", ctor)
+    rt.install(ctor, m, [
+        Def { name: "fromCharCode", id: 1, len: 1 }, Def { name: "fromCodePoint", id: 2, len: 1 }
+        Def { name: "raw", id: 3, len: 1 }
+    ])
+    rt.install(p, m, [
+        Def { name: "toString", id: 5, len: 0 }
+        Def { name: "valueOf", id: 6, len: 0 }
+        Def { name: "at", id: 7, len: 1 }
+        Def { name: "charAt", id: 8, len: 1 }
+        Def { name: "charCodeAt", id: 9, len: 1 }
+        Def { name: "codePointAt", id: 10, len: 1 }
+        Def { name: "concat", id: 11, len: 1 }
+        Def { name: "endsWith", id: 12, len: 1 }
+        Def { name: "includes", id: 13, len: 1 }
+        Def { name: "indexOf", id: 14, len: 1 }
+        Def { name: "lastIndexOf", id: 15, len: 1 }
+        Def { name: "startsWith", id: 16, len: 1 }
+        Def { name: "localeCompare", id: 17, len: 1 }
+        Def { name: "normalize", id: 18, len: 0 }
+        Def { name: "padEnd", id: 19, len: 1 }
+        Def { name: "padStart", id: 20, len: 1 }
+        Def { name: "repeat", id: 21, len: 1 }
+        Def { name: "slice", id: 22, len: 2 }
+        Def { name: "substr", id: 23, len: 2 }
+        Def { name: "substring", id: 24, len: 2 }
+        Def { name: "toLocaleLowerCase", id: 25, len: 0 }
+        Def { name: "toLocaleUpperCase", id: 26, len: 0 }
+        Def { name: "toLowerCase", id: 27, len: 0 }
+        Def { name: "toUpperCase", id: 28, len: 0 }
+        Def { name: "trim", id: 29, len: 0 }
+        Def { name: "trimEnd", id: 30, len: 0 }
+        Def { name: "trimStart", id: 31, len: 0 }
+        Def { name: "isWellFormed", id: 32, len: 0 }
+        Def { name: "toWellFormed", id: 33, len: 0 }
+        Def { name: "anchor", id: 35, len: 1 }
+        Def { name: "big", id: 36, len: 0 }
+        Def { name: "blink", id: 37, len: 0 }
+        Def { name: "bold", id: 38, len: 0 }
+        Def { name: "fixed", id: 39, len: 0 }
+        Def { name: "fontcolor", id: 40, len: 1 }
+        Def { name: "fontsize", id: 41, len: 1 }
+        Def { name: "italics", id: 42, len: 0 }
+        Def { name: "link", id: 43, len: 1 }
+        Def { name: "small", id: 44, len: 0 }
+        Def { name: "strike", id: 45, len: 0 }
+        Def { name: "sub", id: 46, len: 0 }
+        Def { name: "sup", id: 47, len: 0 }
+    ])
+    for i in 0..2 {
+        let f = rt.get_str(p, if i == 0 { "trimStart" } else { "trimEnd" }) ?? UNDEFINED
+        let k = rt.key(if i == 0 { "trimLeft" } else { "trimRight" })
+        rt.define_flags(p, k, f, HIDDEN)
+    }
+}
+
+priv fn string_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let v = string_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn string_static(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let first = rt.arg(a, 0)
+    if id == 0 {
+        if first.is_symbol() && rt.new_target.is_undefined() { return describe_symbol(mut rt, first)? }
+        let s = if a.argc == 0 { EMPTY_STRING } else { rt.to_string(first)? }
+        if rt.new_target.is_undefined() { return s }
+        let p = rt.proto_from_new_target(P_STRING)?
+        let obj = rt.new_object_with(p, CLASS_STRING, 1)
+        rt.set_hidden(obj, 0, s)
+        return obj
+    }
+    let b = StrBuf.new()
+    if id == 3 {
+        let template = rt.to_object(first)?
+        let raw = rt.get_str(template, "raw")?
+        let o = rt.to_object(raw)?
+        let len = rt.length_of(o)?
+        for i in 0..len {
+            if i % 1024 == 0 { rt.poll()? }
+            if i != 0 && i < a.argc {
+                let sub = rt.to_string(rt.arg(a, i.to_u32()))?
+                append_string(mut rt, mut b, sub)?
+            }
+            let k = rt.key_at(i)
+            let elem = rt.get(o, k)?
+            let s = rt.to_string(elem)?
+            append_string(mut rt, mut b, s)?
+        }
+    } else {
+        for i in 0u32..a.argc {
+            let v = rt.arg(a, i)
+            if id == 1 { b.push_unit(rt.to_uint32(v)? & 65535) }
+            else {
+                let x = rt.to_number(v)?
+                if x < 0.0 || x > 1114111.0 || x.trunc() != x { fail rt.range_error("Invalid code point") }
+                b.push_code_point(x.to_u32())
+            }
+        }
+    }
+    rt.build(move b)
+}
+
+priv fn append_string(mut rt: Runtime, mut b: StrBuf, s: Value) fails { Throw } {
+    if b.len() + rt.str_len(s).to_u64() > std.num.min(rt.heap_limit, MAX_STRING.to_u64()) { fail rt.range_error("Invalid string length") }
+    b.push_value(mut rt, s)
+}
+
+priv fn string_point(rt: Runtime, c: Chars, i: u32) -> u32 {
+    let u = rt.unit(c, i)
+    if u >= 0xd800 && u <= 0xdbff && i + 1 < c.len {
+        let v = rt.unit(c, i + 1)
+        if v >= 0xdc00 && v <= 0xdfff { return 65536 + ((u - 0xd800) << 10) + v - 0xdc00 }
+    }
+    u
+}
+
+
+priv fn string_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    if id <= 3 { return string_static(mut rt, id, a)? }
+    let receiver = rt.this(a)
+    if id <= 6 {
+        if receiver.is_string() { return receiver }
+        if rt.class_of(receiver) == CLASS_STRING { return rt.hidden(receiver, 0) }
+        fail rt.type_error("String method requires a string")
+    }
+    if receiver.is_nullish() { fail rt.type_error("Cannot convert null or undefined") }
+    let s = rt.to_string(receiver)?
+    let arg = rt.arg(a, 0)
+    let arg2 = rt.arg(a, 1)
+    let len = rt.str_len(s)
+    if id <= 10 {
+        let n = rt.to_integer(arg)?
+        if id == 7 && n < 0.0 { n += len.to_f64() }
+        if n < 0.0 || n >= len.to_f64() { return if id == 8 { EMPTY_STRING } else if id == 9 { NAN } else { UNDEFINED } }
+        let c = rt.chars(s)
+        let i = n.to_u32()
+        if id == 10 { return Value.int(string_point(rt, c, i).to_i32()) }
+        let u = rt.unit(c, i)
+        return if id == 9 { Value.int(u.to_i32()) } else { rt.str_unit(u) }
+    }
+    if id == 11 {
+        let result = s
+        for i in 0u32..a.argc {
+            let t = rt.to_string(rt.arg(a, i))?
+            result = rt.concat(result, t)?
+        }
+        return result
+    }
+    if id <= 17 { return string_search(mut rt, id, s, arg, arg2)? }
+    if id == 18 || (id >= 25 && id <= 28) { return unicode_map(mut rt, id, s, arg)? }
+    if id <= 21 { return string_pad(mut rt, id, s, arg, arg2)? }
+    if id <= 24 {
+        let start = rt.to_integer(arg)?
+        let end = if arg2.is_undefined() { len.to_f64() } else { rt.to_integer(arg2)? }
+        if id == 24 {
+            let x = std.num.min(start.to_u32(), len)
+            let y = std.num.min(end.to_u32(), len)
+            return rt.substring(s, std.num.min(x, y), std.num.max(x, y))
+        }
+        let x = js.num.relative_index(start, len.to_u64()).to_u32()
+        let y = if id == 22 { js.num.relative_index(end, len.to_u64()).to_u32() } else { x + std.num.min(len - x, end.to_u32()) }
+        return rt.substring(s, x, y)
+    }
+    let c = rt.chars(s)
+    if id <= 31 {
+        let x: u32 = 0
+        let y = len
+        if id != 30 { while x < y && js.num.is_space(rt.unit(c, x)) { x += 1 } }
+        if id != 31 { while y > x && js.num.is_space(rt.unit(c, y - 1)) { y -= 1 } }
+        return rt.substring(s, x, y)
+    }
+    if id <= 33 {
+        let i: u32 = 0
+        let b = StrBuf.new()
+        let begin: u32 = 0
+        while i < len {
+            let cp = string_point(rt, c, i)
+            if cp >= 0xd800 && cp <= 0xdfff {
+                if id == 32 { return FALSE }
+                b.push_chars(rt, c, begin, i)
+                b.push_unit(0xfffd)
+                begin = i + 1
+            }
+            i += if cp >= 65536 { 2 } else { 1 }
+        }
+        if id == 32 { return TRUE }
+        if begin == 0 { return s }
+        b.push_chars(rt, c, begin, len)
+        return rt.build(move b)
+    }
+    string_html(mut rt, id - 35, s, arg)?
+}
+
+priv fn string_pad(mut rt: Runtime, id: u32, s: Value, count: Value, pad: Value) -> Value fails { Throw } {
+    let len = rt.str_len(s).to_u64()
+    let n: u64 = 0
+    let fill = s
+    if id == 21 {
+        let times = rt.to_integer(count)?
+        if times < 0.0 || times == js.num.INF { fail rt.range_error("Invalid repeat count") }
+        if times == 0.0 || len == 0 { return EMPTY_STRING }
+        if times > MAX_STRING.to_f64() { fail rt.range_error("Invalid string length") }
+        n = len * times.to_u64()
+    } else {
+        let target = rt.to_length(count)?
+        if target <= len { return s }
+        fill = if pad.is_undefined() { rt.str_unit(32) } else { rt.to_string(pad)? }
+        if rt.str_len(fill) == 0 { return s }
+        n = target - len
+    }
+    let total = n + (if id == 21 { 0 } else { len })
+    if total > std.num.min(rt.heap_limit, MAX_STRING.to_u64()) { fail rt.range_error("Invalid string length") }
+    let result = EMPTY_STRING
+    let tail = rt.substring(fill, 0, (n % rt.str_len(fill).to_u64()).to_u32())
+    let copies = n / rt.str_len(fill).to_u64()
+    while copies > 0 {
+        if (copies & 1) != 0 { result = rt.concat(result, fill)? }
+        copies >>= 1
+        if copies > 0 { fill = rt.concat(fill, fill)? }
+    }
+    result = rt.concat(result, tail)?
+    if id == 21 { return result }
+    if id == 19 { rt.concat(s, result)? } else { rt.concat(result, s)? }
+}
+
+priv fn match_units(rt: Runtime, c: Chars, pattern: Chars, at: u32) -> bool {
+    if pattern.len > c.len - at { return false }
+    if !c.wide && !pattern.wide { return rt.narrow(c)[at..at + pattern.len].eq(rt.narrow(pattern)) }
+    for i in 0u32..pattern.len { if rt.unit(c, at + i) != rt.unit(pattern, i) { return false } }
+    true
+}
+
+priv fn string_search(mut rt: Runtime, id: u32, s: Value, arg: Value, pos: Value) -> Value fails { Throw } {
+    if (id == 12 || id == 13 || id == 16) && arg.is_object() {
+        let marker = rt.get(arg, js.sym.AT_MATCH)?
+        if (if marker.is_undefined() { rt.class_of(arg) == CLASS_REGEXP } else { rt.truthy(marker) }) {
+            fail rt.type_error("Expected a non-RegExp argument")
+        }
+    }
+    let needle = rt.to_string(arg)?
+    if id == 17 {
+        return Value.int(match rt.str_cmp(s, needle) { .Less => -1, .Greater => 1, .Equal => 0 })
+    }
+    let len = rt.str_len(s)
+    let n = rt.to_number(pos)?
+    let start = if (id == 12 && pos.is_undefined()) || (id == 15 && n.is_nan()) { len } else { std.num.min(n.to_u32(), len) }
+    let c = rt.chars(s)
+    let pat = rt.chars(needle)
+    if id == 12 { return Value.bool(start >= pat.len && match_units(rt, c, pat, start - pat.len)) }
+    if id == 16 { return Value.bool(match_units(rt, c, pat, start)) }
+    let absent = if id == 13 { FALSE } else { Value.int(-1) }
+    if pat.len > len { return absent }
+    let last = len - pat.len
+    if id != 15 {
+        if start > last { return absent }
+        let found: i32 = match find_text(rt, c, pat, start) {
+            .At(i) => i.to_i32()
+            .Nowhere => -1
+            .Slow(from) => search_linear(mut rt, c, pat, from, false)?
+        }
+        return if id == 13 { Value.bool(found >= 0) } else { Value.int(found) }
+    }
+    // Long, repetitive needles otherwise take quadratic time.
+    if pat.len >= 32 && last >= 64 { return Value.int(search_linear(mut rt, c, pat, start, true)?) }
+    let i = std.num.min(start, last)
+    loop {
+        if match_units(rt, c, pat, i) { return Value.int(i.to_i32()) }
+        if (i & 4095) == 0 { rt.poll()? }
+        if i == 0 { return absent }
+        i -= 1
+    }
+}
+
+/// The store may move on reservation. Fold only in the newly
+/// appended tail, never in the (possibly shared) input.
+priv fn ascii_case(mut rt: Runtime, s: Value, c: Chars, lower: bool) -> Value {
+    let first: u8 = if lower { 'A' } else { 'a' }
+    let src = rt.latin[c.off.to_u64()..c.off.to_u64() + c.len.to_u64()]
+    let changed = false
+    for b in src {
+        if b >= first && b <= first + 25 { changed = true; break }
+    }
+    if !changed { return s }
+    let off = rt.latin.len()
+    append_latin(mut rt, c.off, c.len)
+    let bytes = rt.latin.slice_mut(off, off+c.len.to_u64())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        bytes[i] = if b >= first && b <= first+25 { b ^ 32 } else { b }
+    }
+    string_cell(mut rt, off.to_u32(), c.len, false)
+}
+
+/// unorm takes Unicode scalar strings. Split only at lone surrogates,
+/// preserving every unmatched code unit across normalization and casing.
+priv fn unicode_map(mut rt: Runtime, id: u32, s: Value, arg: Value) -> Value fails { Throw } {
+    let opt = if id == 18 {
+        if arg.is_undefined() { "NFC" } else { rt.to_text(arg)? }
+    } else if (id == 25 || id == 26) && arg.is_string() { rt.to_utf8(arg) } else { "" }
+    if id == 18 && opt != "NFC" && opt != "NFD" && opt != "NFKC" && opt != "NFKD" { fail rt.range_error("Invalid normalization form") }
+    let c = rt.chars(s)
+    if (id == 27 || id == 28) && c.len > 1 && !c.wide && is_ascii(rt.narrow(c)) {
+        return ascii_case(mut rt, s, c, id == 27)
+    }
+    let units: Vec<u16> = []
+    let i: u32 = 0
+    let start: u32 = 0
+    while i <= c.len {
+        let cp = if i < c.len { string_point(rt, c, i) } else { 0 }
+        if i == c.len || (cp >= 0xd800 && cp <= 0xdfff) {
+            let sub = rt.substring(s, start, i)
+            let text = rt.to_utf8(sub)
+            let mapped = match id {
+                25 | 27 => unorm.lower_locale(text, opt)
+                26 | 28 => unorm.upper_locale(text, opt)
+                _ => match opt {
+                    "NFD" => unorm.nfd(text), "NFKC" => unorm.nfkc(text), "NFKD" => unorm.nfkd(text)
+                    _ => unorm.nfc(text)
+                }
+            }
+            std.utf16.utf8_to_utf16_into(mapped, mut units)
+            if i < c.len { units.push(cp.to_u16()) }
+            start = i + 1
+        }
+        i += if cp >= 65536 { 2 } else { 1 }
+    }
+    rt.str_utf16(units)
+}
+
+priv fn string_html(mut rt: Runtime, index: u32, s: Value, arg: Value) -> Value fails { Throw } {
+    let tags: [str; 13] = ["a","big","blink","b","tt","font","font","i","a","small","strike","sub","sup"]
+    let attr = match index { 0 => "name", 5 => "color", 6 => "size", 8 => "href", _ => "" }
+    let b = StrBuf.new()
+    b.push_ascii("<")
+    b.push_ascii(tags[index])
+    if attr != "" {
+        b.push_ascii(" ")
+        b.push_ascii(attr)
+        b.push_ascii("=\"")
+        let x = rt.to_string(arg)?
+        let c = rt.chars(x)
+        for i in 0u32..c.len {
+            let ch = rt.unit(c, i)
+            if ch == '"' { b.push_ascii("&quot;") } else { b.push_unit(ch) }
+            if b.len() > rt.heap_limit { fail rt.range_error("Invalid string length") }
+        }
+        b.push_unit(34)
+    }
+    b.push_unit(62)
+    append_string(mut rt, mut b, s)?
+    b.push_ascii("</")
+    b.push_ascii(tags[index])
+    b.push_unit(62)
+    rt.build(move b)
+}
+
+/// Prefix function for UTF-16 units. For lastIndexOf scan forward up
+/// through the last possible matching end and retain overlapping hits.
+priv fn search_linear(mut rt: Runtime, text: Chars, pat: Chars, start: u32, reverse: bool) -> i32 fails { Throw } {
+    let first = if reverse { 0 } else { start }
+    let end = if reverse { std.num.min(start + pat.len, text.len) } else { text.len }
+    if end - first < pat.len { return -1 }
+    if pat.len.to_u64() * 4 > rt.heap_limit { fail rt.range_error("Search pattern too long") }
+    let prefix = Vec.filled<u32>(pat.len.to_u64(), 0)
+    let k: u32 = 0
+    for i in 1u32..pat.len {
+        let c = rt.unit(pat, i)
+        while k != 0 && c != rt.unit(pat, k) { k = prefix[k - 1] }
+        if c == rt.unit(pat, k) { k += 1 }
+        prefix[i] = k
+        if i % 16384 == 0 { rt.poll()? }
+    }
+    k = 0
+    let found: i32 = -1
+    for i in first..end {
+        let c = rt.unit(text, i)
+        while k != 0 && c != rt.unit(pat, k) { k = prefix[k - 1] }
+        if c == rt.unit(pat, k) { k += 1 }
+        if k == pat.len {
+            found = (i + 1 - k).to_i32()
+            if !reverse { return found }
+            k = prefix[k - 1]
+        }
+        if i % 16384 == 0 { rt.poll()? }
+    }
+    found
+}

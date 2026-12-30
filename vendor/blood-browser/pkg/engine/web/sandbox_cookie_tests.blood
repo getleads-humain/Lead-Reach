@@ -1,0 +1,33 @@
+/// `document.cookie` and opaque origins.
+namespace web
+
+test "cookie: a sandboxed document without allow-same-origin cannot read or write cookies" {
+    let p = input_page("""
+        <iframe sandbox=allow-scripts srcdoc='<script>
+        onmessage=()=>{
+          let out;
+          try { out="read:"+document.cookie } catch (e) { out="read:"+e.name }
+          try { document.cookie="x=1"; out+=" set:ok" } catch (e) { out+=" set:"+e.name }
+          parent.postMessage(out,"*");
+        }
+        </script>'></iframe>
+        """)?
+    defer p.close()
+    let _ = p.evaluate("var reply=''; onmessage=e=>reply=e.data; document.querySelector('iframe').contentWindow.postMessage('go','*')")?
+    p.wait(.Function("reply !== ''"), 1000)?
+    assert p.evaluate("reply")? == "\"read:SecurityError set:SecurityError\""
+}
+
+test "cookie: data and non-inheriting about:blank documents deny access, file and http pages keep it" {
+    let q = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer q.close()
+    let _ = q.set_content("<p>data", "data:text/html,page")
+    assert q.evaluate("(() => { try { return document.cookie } catch (e) { return e.name } })()")? == "\"SecurityError\""
+    let _ = q.set_content("<p>blank", "about:blank")
+    assert q.evaluate("(() => { try { document.cookie = 'a=1'; return 'ok' } catch (e) { return e.name } })()")? == "\"SecurityError\""
+    let _ = q.set_content("<p>file", "file:///tmp/page.html")
+    assert q.evaluate("(() => { try { document.cookie = 'a=1'; return 'ok:' + document.cookie } catch (e) { return e.name } })()")? == "\"ok:\""
+    let p = input_page("<p>https</p>")?
+    defer p.close()
+    assert p.evaluate("(() => { try { document.cookie = 'a=1'; return 'ok' } catch (e) { return e.name } })()")? == "\"ok\""
+}

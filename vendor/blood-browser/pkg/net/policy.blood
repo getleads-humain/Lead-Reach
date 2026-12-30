@@ -1,0 +1,123 @@
+/// Which addresses, hosts and request types a page may reach.
+namespace net
+
+/// Whether an address is on the public internet. Everything else (loopback, private, link-local,
+/// carrier NAT, cloud metadata, multicast, documentation) is refused when `Config.allow_private`
+/// is off. IPv6 forms that carry an IPv4 address are judged by that address.
+pub fn is_public(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => is_public_v4(a.addr)
+        .V6(a) => is_public_v6(a.hi, a.lo)
+    }
+}
+
+@derive(Copy)
+priv struct V4Block { priv base: u32, priv bits: u32 }
+
+/// The IANA special-purpose registry, less what is globally reachable.
+priv const V4_BLOCKS: [V4Block; 16] = [
+    V4Block { base: 0x0000_0000, bits: 8 }
+    V4Block { base: 0x0a00_0000, bits: 8 }
+    V4Block { base: 0x6440_0000, bits: 10 }
+    V4Block { base: 0x7f00_0000, bits: 8 }
+    V4Block { base: 0xa9fe_0000, bits: 16 }
+    V4Block { base: 0xac10_0000, bits: 12 }
+    V4Block { base: 0xc000_0000, bits: 24 }
+    V4Block { base: 0xc000_0200, bits: 24 }
+    V4Block { base: 0xc058_6300, bits: 24 }
+    V4Block { base: 0xc0a8_0000, bits: 16 }
+    V4Block { base: 0xc612_0000, bits: 15 }
+    V4Block { base: 0xc633_6400, bits: 24 }
+    V4Block { base: 0xcb00_7100, bits: 24 }
+    V4Block { base: 0xe000_0000, bits: 4 }
+    V4Block { base: 0xf000_0000, bits: 4 }
+    // Azure's wire server, reachable only from inside a virtual machine.
+    V4Block { base: 0xa83f_8110, bits: 32 }
+]
+
+priv fn is_public_v4(a: u32) -> bool {
+    for b in V4_BLOCKS {
+        let shift: u32 = 32 - b.bits
+        if (a >> shift) == (b.base >> shift) { return false }
+    }
+    true
+}
+
+priv fn is_public_v6(hi: u64, lo: u64) -> bool {
+    // ::ffff:a.b.c.d and ::a.b.c.d
+    if hi == 0 && ((lo >> 32) == 0xffff || (lo >> 32) == 0) { return is_public_v4((lo & 0xffff_ffff).to_u32()) }
+    // 64:ff9b::a.b.c.d, NAT64
+    if hi == 0x0064_ff9b_0000_0000 && (lo >> 32) == 0 { return is_public_v4((lo & 0xffff_ffff).to_u32()) }
+    // Only 2000::/3 is global unicast.
+    if (hi >> 61) != 1 { return false }
+    let top: u64 = hi >> 32
+    // 2001::/23 is for protocols (Teredo among them), 2001:db8::/32 and 3fff::/20 for documentation.
+    if (top >> 9) == (0x2001_0000 >> 9) || top == 0x2001_0db8 || (top >> 12) == 0x3fff0 { return false }
+    // 2002:a.b.c.d::, 6to4
+    if (hi >> 48) == 0x2002 { return is_public_v4(((hi >> 16) & 0xffff_ffff).to_u32()) }
+    true
+}
+
+/// Whether `host` matches one entry of a host list: `example.com` (that name and those under it),
+/// `.example.com` (the same), `*.example.com`, `*`, or an address. A `:port` or CIDR suffix in the
+/// entry is not understood and never matches.
+pub fn host_in_list(host: str, list: Vec<str>) -> bool {
+    let candidate = policy_host(host)
+    for raw in list {
+        if host_matches_entry(host, candidate, policy_host(raw.trim())) { return true }
+    }
+    false
+}
+
+priv fn policy_host(host: str) -> str {
+    let name = net.lower(host)
+    if name.ends_with(".") { net.own(name[0..name.len() - 1]) } else { name }
+}
+
+priv fn host_matches_entry(host: str, candidate: str, entry: str) -> bool {
+    if entry.is_empty() { return false }
+    if entry == "*" { return true }
+    let from: u64 = if entry.starts_with("*.") { 2 } else if entry.starts_with(".") { 1 } else { 0 }
+    let bare: view str = entry[from..]
+    if candidate == bare || (bare.starts_with("[") && bare_host(bare) == candidate) { return true }
+    candidate.len() > bare.len() && candidate.ends_with(bare) &&
+        candidate.byte(candidate.len() - bare.len() - 1) == '.' && host_ip(host).is_none()
+}
+
+/// Match the current request, including the new method and URL after a redirect.
+pub fn request_blocked(config: Config, host: str, method: str, dest: Dest) -> bool {
+    if config.block_requests.is_empty() { return false }
+    let bare = bare_host(host)
+    let candidate = policy_host(bare)
+    for rule in config.block_requests {
+        if rule.dest is .Some(d) && dest != d { continue }
+        if rule.method != "*" && !std.text.eq_ignore_ascii_case(rule.method, method) { continue }
+        if host_matches_entry(bare, candidate, rule.host) { return true }
+    }
+    false
+}
+
+/// The address a URL's host spells out, if it is one: `1.2.3.4` or `[::1]`.
+pub fn host_ip(host: str) -> Option<std.sys.IpAddr> {
+    if host.is_empty() { return .None }
+    let n = host.len()
+    let c = host.byte(0)
+    if c == '[' {
+        if n < 3 || host.byte(n - 1) != ']' { return .None }
+        return try { .Some(std.sys.IpAddr.parse_bytes(host[1..n - 1])?) } catch { std.Malformed { .. } => .None }
+    }
+    let last = host.byte(n - 1)
+    if last < '0' || last > '9' { return .None }
+    try { .Some(std.sys.IpAddr.parse_bytes(host)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// `host` without the brackets of an IPv6 literal.
+pub fn bare_host(host: str) -> str from {} {
+    if host.starts_with("[") && host.ends_with("]") { net.own(host[1..host.len() - 1]) } else { net.own(host) }
+}
+
+/// Apply on every hop, before DNS, cache lookup, proxy or socket dial.
+/// Keep ports and protocols distinct (including WebSocket handshakes).
+pub fn origin_allowed(config:Config,url:std.url.Url) -> bool {
+    config.allow_origins.is_empty() || config.allow_origins.contains(url.origin())
+}

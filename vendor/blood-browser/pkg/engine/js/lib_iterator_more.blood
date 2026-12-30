@@ -1,0 +1,124 @@
+namespace js
+
+priv const HELP_INCLUDES: u32 = 23
+priv const HELP_JOIN: u32 = 24
+priv const HELP_CHUNKS: u32 = 25
+priv const HELP_WINDOWS: u32 = 26
+priv const HELP_ZIP: u32 = 27
+priv const HELP_KEYED: u32 = 28
+
+priv fn install_more_helpers(mut rt: Runtime, m: u32, p: Value, ctor: Value) {
+    rt.install(p, m, [
+        Def { name: "includes", id: HELP_INCLUDES, len: 1 }
+        Def { name: "join", id: HELP_JOIN, len: 1 }
+        Def { name: "chunks", id: HELP_CHUNKS, len: 1 }
+        Def { name: "windows", id: HELP_WINDOWS, len: 1 }
+    ])
+    rt.install(ctor, m, [
+        Def { name: "zip", id: HELP_ZIP, len: 1 }
+        Def { name: "zipKeyed", id: HELP_KEYED, len: 1 }
+    ])
+}
+
+priv fn extra_argument(mut rt: Runtime, id: u32, x: Value, y: Value) -> Value fails { Throw } {
+    if id == HELP_JOIN { return if x.is_undefined() { rt.str_unit(44) } else { rt.to_string(x)? } }
+    let skip = id == HELP_INCLUDES
+    let arg = if skip { y } else { x }
+    if skip && arg.is_undefined() { return Value.int(0) }
+    if !arg.is_number() { fail rt.type_error("Expected a numeric count") }
+    let n = arg.as_num()
+    if js.num.to_integer(n) != n || (!skip && (n == js.num.INF || n == -js.num.INF)) {
+        fail rt.type_error("Expected an integral count")
+    }
+    if skip {
+        if n < 0.0 || (n != js.num.INF && n > 9007199254740991.0) { fail rt.range_error("Invalid skip count") }
+        return arg
+    }
+    if n < 1.0 || n > 4294967295.0 { fail rt.range_error("Invalid group size") }
+    let partial = id == HELP_CHUNKS
+    if id == HELP_WINDOWS && !y.is_undefined() {
+        if !y.is_string() { fail rt.type_error("Invalid undersized option") }
+        let mode = rt.to_utf8(y)
+        partial = mode == "allow-partial"
+        if !partial && mode != "only-full" { fail rt.type_error("Invalid undersized option") }
+    }
+    let list = rt.new_list(3)
+    rt.list_set(list, 0, arg)
+    rt.list_set(list, 1, Value.bool(partial))
+    Value.cell(list)
+}
+
+priv fn more_helpers(mut rt: Runtime, id: u32, o: Value, x: Value, y: Value) -> Value fails { Throw } {
+    if id >= HELP_ZIP { return make_zip(mut rt, id, x, y)? }
+    if !o.is_object() { fail rt.type_error("Iterator must be an object") }
+    let arg = extra_argument(mut rt, id, x, y) catch {
+        e => {
+            close_after_throw(mut rt, Iter { object: o, next: UNDEFINED })
+            fail e
+        }
+    }
+    let it = direct_iterator(mut rt, o)?
+    if id >= HELP_CHUNKS { return make_helper(mut rt, id, it, arg) }
+    if id == HELP_INCLUDES {
+        let n = arg.as_num()
+        while n > 0.0 {
+            if !step_only(mut rt, it)? { return FALSE }
+            n -= 1.0
+        }
+        while rt.step(it)? is .Some(v) {
+            if rt.same_value_zero(v, x) { rt.close_iter(it)?; return TRUE }
+        }
+        return FALSE
+    }
+    let first = true
+    let buf = StrBuf.new()
+    while rt.step(it)? is .Some(v) {
+        if !first { buf.push_value(mut rt, arg) }
+        first = false
+        if !v.is_nullish() {
+            let s = rt.to_string(v) catch { e => { close_after_throw(mut rt, it); fail e } }
+            buf.push_value(mut rt, s)
+        }
+        if buf.len() > MAX_STRING || buf.len() > rt.heap_limit / 2 {
+            close_after_throw(mut rt, it)
+            fail rt.range_error("Invalid string length")
+        }
+    }
+    rt.build(move buf)
+}
+
+priv fn step_only(mut rt: Runtime, it: Iter) -> bool fails { Throw } {
+    let v = rt.call(it.next, it.object, [])?
+    if !v.is_object() { fail rt.type_error("Iterator result must be an object") }
+    let done = rt.get(v, js.sym.DONE)?
+    !rt.truthy(done)
+}
+
+/// Grow only as input arrives: a size of 2^32 - 1 is legal even on
+/// tiny iterators. Never share a window's mutable elements with the caller.
+priv fn group_next(mut rt: Runtime, o: Value, it: Iter, id: u32, s: u32) -> Option<Value> fails { Throw } {
+    if it.object.is_undefined() { return .None }
+    let n = rt.list_get(s, 0).as_num().to_u32()
+    let buf = rt.list_get(s, 2)
+    if !buf.is_object() { buf = rt.new_array([]) }
+    let full = rt.array_len(buf.ix()) == n
+    loop {
+        let .Some(v) = rt.step(it)? else {
+            rt.set_hidden(o, 2, UNDEFINED)
+            if !full && rt.list_get(s, 1) == TRUE && rt.array_len(buf.ix()) > 0 { return .Some(buf) }
+            return .None
+        }
+        if full {
+            let start = rt.elems(buf.ix()).to_u64() + 1
+            if n > 1 { rt.heap.copy_within(start, start + 1, n.to_u64() - 1) }
+            rt.list_set(rt.elems(buf.ix()), n - 1, v)
+        } else { rt.array_push(buf, v) }
+        if rt.array_len(buf.ix()) == n { break }
+    }
+    if id == HELP_CHUNKS { return .Some(buf) }
+    rt.list_set(s, 2, buf)
+    let out = rt.new_array_sized(n)
+    if rt.elems(out.ix()) == 0 { rt.heap[out.ix() + 1] = rt.new_list(n).to_u64() }
+    rt.heap.copy_within(rt.elems(out.ix()).to_u64() + 1, rt.elems(buf.ix()).to_u64() + 1, n.to_u64())
+    .Some(out)
+}

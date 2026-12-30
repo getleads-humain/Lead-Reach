@@ -1,0 +1,140 @@
+namespace js
+
+priv fn install_big_symbol(mut rt: Runtime, m: u32) {
+    let p = rt.proto(P_BIGINT)
+    let f = rt.new_ctor(m, 20, "BigInt", 1, p)
+    rt.define_global("BigInt", f)
+    rt.set_tag(p, "BigInt")
+    rt.install(f, m, [Def { name: "asIntN", id: 21, len: 2 }, Def { name: "asUintN", id: 22, len: 2 }])
+    rt.install(p, m, [Def { name: "valueOf", id: 23 }, Def { name: "toString", id: 24 }, Def { name: "toLocaleString", id: 25 }])
+    let sp = rt.proto(P_SYMBOL)
+    let sf = rt.new_ctor(m, 30, "Symbol", 0, sp)
+    rt.set_tag(sp, "Symbol")
+    rt.define_global("Symbol", sf)
+    rt.install(sf, m, [Def { name: "for", id: 31, len: 1 }, Def { name: "keyFor", id: 32, len: 1 }])
+    rt.install(sp, m, [
+        Def { name: "valueOf", id: 33 }, Def { name: "toString", id: 34 }
+        Def { name: "description", id: 35, kind: .Getter }, Def { name: "@@toPrimitive", id: 36, len: 1, flags: CONFIGURABLE }
+    ])
+    for i in 0..js.sym.SYMBOLS.len() {
+        let key = rt.key(js.sym.SYMBOLS[i])
+        rt.define_flags(sf, key, Value.symbol(js.sym.FIRST_SYMBOL + i.to_u32() * 2), 0)
+    }
+}
+
+/// std.bigint keeps its limbs private. Bridge via base 16 (linear in
+/// the number of limbs), avoiding text for the one-limb case.
+pub fn runtime_big(rt: Runtime, v: Value) -> std.bigint.BigInt {
+    let limbs = rt.bigint_digits(v)
+    let mag = if limbs.len() < 2 {
+        js.big.from_u64(if limbs.len() == 0 { 0 } else { limbs[0] })
+    } else {
+        let b = std.bytes.Bytes.with_capacity(limbs.len() * 16)
+        let hex: [u8; 16] = b"0123456789abcdef"
+        for i in 0..limbs.len() {
+            let n = limbs[limbs.len() - 1 - i]
+            for j in 0..16 { b.push_byte(hex[(n >> (60 - j * 4)) & 15]) }
+        }
+        std.bigint.BigInt.parse_radix(b.to_str() ?? "", 16) ?? js.big.from_u64(0)
+    }
+    if rt.bigint_negative(v) { mag.neg() } else { mag }
+}
+
+pub fn store_big(mut rt: Runtime, n: std.bigint.BigInt) -> Value {
+    if n.is_zero() { return rt.new_bigint(false, []) }
+    if n.bit_len() <= 64 { return rt.new_bigint(n.is_neg(), [n.abs().to_u64_wrapping()]) }
+    let s = n.to_str_radix(16)
+    let limbs: Vec<u64> = []
+    let i = s.len()
+    let begin: u64 = if n.is_neg() { 1 } else { 0 }
+    while i > begin {
+        let j = std.num.max(begin, i.saturating_sub(16))
+        let word: u64 = 0
+        for k in j..i {
+            let c = s.byte(k)
+            word = (word << 4) | (if c <= '9' { c - '0' } else { c - 'a' + 10 }).to_u64()
+        }
+        limbs.push(word)
+        i = j
+    }
+    rt.new_bigint(n.is_neg(), limbs)
+}
+
+pub fn to_big(mut rt: Runtime, v: Value, allow_number: bool) -> Value fails { Throw } {
+    let x = rt.to_primitive(v, .Number)?
+    if x.is_bigint() { return x }
+    if x.is_bool() { return if x == TRUE { rt.new_bigint(false, [1]) } else { rt.new_bigint(false, []) } }
+    if x.is_string() {
+        let b = numeric_bytes(mut rt, x)
+        let .Some(n) = js.big.from_text(b) else { fail rt.syntax_error("Invalid BigInt") }
+        return store_big(mut rt, n)
+    }
+    if x.is_number() && allow_number {
+        let .Some(n) = js.big.from_f64(x.as_num()) else { fail rt.range_error("BigInt requires an integer") }
+        return store_big(mut rt, n)
+    }
+    fail rt.type_error("Cannot convert to BigInt")
+}
+
+priv fn describe_symbol(mut rt: Runtime, v: Value) -> Value fails { Throw } {
+    let d = rt.val(v.ix() + 1)
+    let left = rt.str("Symbol(")
+    let right = rt.str(")")
+    let s = if d.is_undefined() { left } else { rt.concat(left, d)? }
+    rt.concat(s, right)?
+}
+
+priv fn big_symbol_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let arg = rt.arg(a, 0)
+    let receiver = rt.this(a)
+    // Both have [[Construct]] (e.g. as Reflect.construct's newTarget)
+    // but their own constructor algorithms reject a defined newTarget.
+    if (id == 20 || id == 30) && !rt.new_target.is_undefined() { fail rt.type_error("Cannot construct this primitive") }
+    if id == 20 { return to_big(mut rt, arg, true)? }
+    if id == 21 || id == 22 {
+        let bits = rt.to_index(arg)?
+        let v = to_big(mut rt, rt.arg(a, 1), false)?
+        let n = runtime_big(rt, v)
+        let result = if id == 21 { js.big.as_int_n(bits, n) } else { js.big.as_uint_n(bits, n) }
+        let .Some(x) = result else { fail rt.range_error("BigInt too large") }
+        return store_big(mut rt, x)
+    }
+    if id < 30 {
+        let v = if rt.class_of(receiver) == CLASS_BIGINT { rt.hidden(receiver, 0) } else { receiver }
+        if !v.is_bigint() { fail rt.type_error("BigInt method requires a BigInt") }
+        if id == 23 { return v }
+        let r = if id == 24 { radix_arg(mut rt, arg)? } else { 10 }
+        let text = js.big.to_text(runtime_big(rt, v), r)
+        return rt.str(text)
+    }
+    if id == 30 {
+        let s = if arg.is_undefined() { UNDEFINED } else { rt.to_string(arg)? }
+        return rt.new_symbol(s)
+    }
+    if id == 31 {
+        let name = rt.to_string(arg)?
+        return rt.registered_symbol(name)
+    }
+    if id == 32 {
+        if !arg.is_symbol() { fail rt.type_error("Not a Symbol") }
+        return if rt.symbol_registry.contains(arg) { rt.val(arg.ix() + 1) } else { UNDEFINED }
+    }
+    let v = if rt.class_of(receiver) == CLASS_SYMBOL { rt.hidden(receiver, 0) } else { receiver }
+    if !v.is_symbol() { fail rt.type_error("Symbol method requires a Symbol") }
+    if id == 34 { return describe_symbol(mut rt, v)? }
+    if id == 35 { return rt.val(v.ix() + 1) }
+    v
+}
+
+/// Internal Symbol.for. A same-agent frame bridge must enter the target
+/// registry without invoking an author replacement of Symbol.for.
+pub fn Runtime.registered_symbol(mut rt: Runtime, name: Value) -> Value {
+    for i in 0..rt.symbol_registry.len() {
+        let v = rt.symbol_registry[i]
+        let d = rt.val(v.ix() + 1)
+        if rt.str_eq(name, d) { return v }
+    }
+    let v = rt.new_symbol(name)
+    rt.symbol_registry.push(v)
+    v
+}

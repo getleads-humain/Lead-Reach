@@ -1,0 +1,10 @@
+namespace web
+
+test "navigator starts with the network hint and respects later emulation" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "navigator.onLine")? == js.FALSE
+    rt.host.tools.offline = false
+    assert win_eval(mut rt, "navigator.onLine")? == js.TRUE
+}

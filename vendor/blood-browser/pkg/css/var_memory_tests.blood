@@ -1,0 +1,55 @@
+namespace css
+
+test "a local custom property stores a delta, with invalid entries masking inherited values" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root, root)
+    let e = Engine.new(Media {})
+    let sheet = "div{--a:1px;--b:var(--a);--c:4px;"
+    for i in 0..100 { sheet.push("--other$i:green;") }
+    sheet.push("}p{--a:2px;--c:initial}i{--a:var(--a);width:var(--a,9px);height:var(--b)}")
+    e.set_sheets([parse_sheet(sheet, "")])
+    let p = d.create_element("p")
+    let n = d.create_element("i")
+    d.append(root,p)
+    d.append(p,n)
+    let st = e.style_all(mut d)
+    assert st.resolved[st.of_node[p.ix]].vars.len() == 2
+    assert st.resolved[st.of_node[n.ix]].vars.len() == 1
+    assert computed_text(st,n,.None,"width") == "9px"
+    assert computed_text(st,n,.None,"height") == "1px"
+    assert computed_text(st,n,.None,"--c") == ""
+    assert computed_text(st,n,.None,"--other99") == "green"
+    assert computed_text(st,p,.None,"--a") == "2px"
+}
+
+test "3000 root variables and 5000 elements fit a bounded cascade, even with inline overrides" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let e = Engine.new(Media {})
+    let sheet = ":root{"
+    for i in 0..3000 { sheet.push("--theme-$i:${i}px;") }
+    sheet.push("}div{width:var(--theme-13);height:var(--theme-2999)}")
+    e.set_sheets([parse_sheet(sheet,"")])
+    let nodes: Vec<base.NodeId> = []
+    for i in 0..5000 {
+        let n = d.create_element("div")
+        d.append(root,n)
+        if i % 4 == 0 { d.set_attr(n,base.atom.STYLE,"--theme-13:${i}px;--local:var(--theme-2999)") }
+        nodes.push(n)
+    }
+    // Cumulative main-thread heap traffic bounds temporary copies too,
+    // unlike checking just the size of the surviving style pool.
+    let before = std.perf.heap_bytes()
+    let st = e.style_all(mut d)
+    let allocated = std.perf.heap_bytes() - before
+    let entries: u64 = 0
+    for r in st.resolved { entries += r.vars.len() }
+    assert allocated > 0 && allocated < 96 * 1024 * 1024
+    assert entries == 3000 + 2 * 1250
+    assert computed_text(st,nodes[4996],.None,"width") == "4996px"
+    assert computed_text(st,nodes[4996],.None,"--local") == "2999px"
+    assert computed_text(st,nodes[4997],.None,"width") == "13px"
+    assert computed_text(st,nodes[4999],.None,"height") == "2999px"
+}

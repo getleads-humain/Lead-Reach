@@ -1,0 +1,207 @@
+namespace css
+
+priv struct Registration { name: str, inherits: bool, initial: Option<str>, syntax: str, canonical: Option<str> = .None }
+@derive(Copy, Eq)
+pub enum RegisterResult { Applied, BadSyntax, Duplicate }
+
+/// Script registrations are per document and outrank @property. They survive
+/// replacing author stylesheets; duplicate script registrations must throw.
+pub fn Engine.register_property(mut e: Engine, name: str, syntax: str, inherits: bool, initial: Option<str>) -> RegisterResult {
+    if !name.starts_with("--") || name.len() == 2 { return .BadSyntax }
+    for reg in e.script_regs { if reg.name == name { return .Duplicate } }
+    let item = make_registration(name, syntax.trim(), inherits, initial)
+    if move item is .Some(reg) {
+        e.script_regs.push(move reg)
+        reindex(mut e)
+        return .Applied
+    }
+    .BadSyntax
+}
+
+priv fn registration(r: AtRule) -> Option<Registration> {
+    if r.name != "property" || !r.prelude.starts_with("--") || r.prelude.len() == 2 { return .None }
+    let inherits = to_lower(r.descriptor("inherits"))
+    if inherits != "true" && inherits != "false" { return .None }
+    let grammar = tokenize(r.descriptor("syntax"))
+    if end_of(grammar) != 1 || !(grammar.toks[0].kind is .Str) { return .None }
+    let initial = r.descriptor("initial-value")
+    let value: Option<str> = .None
+    if initial != "" || to_lower(r.body).contains("initial-value:") { value = .Some(move initial) }
+    make_registration(r.prelude, tok_text(grammar, 0).trim(), inherits == "true", value)
+}
+
+priv fn reg_type(v: str) -> u8 {
+    if v == "<length>" { ty.LEN } else if v == "<percentage>" { ty.PCT }
+    else if v == "<length-percentage>" { ty.LP } else if v == "<number>" { ty.NUM }
+    else if v == "<integer>" { ty.INT } else if v == "<angle>" { ty.ANGLE }
+    else if v == "<color>" { ty.COLOR } else if v == "<time>" { ty.TIME }
+    else if v == "<custom-ident>" { ty.IDENT } else if v == "<resolution>" { ty.RES }
+    else if v == "<image>" { ty.IMAGE } else if v == "<url>" { ty.URL }
+    else if v == "<string>" { ty.STR } else if v == "<transform-list>" || v == "<transform-function>" { 254 }
+    else { 255 }
+}
+priv fn base_syntax(v: str) -> str {
+    if v.ends_with("#") || v.ends_with("+") { return base.own(v[0..v.len()-1]) }
+    base.own(v)
+}
+priv fn make_registration(name: str, syntax: str, inherits: bool, initial: Option<str>) -> Option<Registration> {
+    if syntax == "" { return .None }
+    if syntax != "*" {
+        for branch in syntax.split("|") {
+            let v = base_syntax(branch.trim())
+            if reg_type(v) == 255 {
+                let s = tokenize(v)
+                if end_of(s) != 1 || !(s.toks[0].kind is .Ident) || is_wide(tok_kw(s,0)) || tok_kw(s,0) == kw.DEFAULT { return .None }
+            }
+        }
+    }
+    let canonical:Option<str> = .None
+    if initial is .Some(x) {
+        let s = tokenize(x)
+        for i in 0..end_of(s) {
+            let t = s.toks[i]
+            if t.kind is .Func && tok_kw(s,i) is kw.VAR | kw.ATTR | kw.ENV { return .None }
+            if syntax != "*" && t.kind is .Dim && t.unit is .Em | .Rem | .Ex | .Ch | .Lh | .Rlh | .Ic | .Cap | .Rcap | .Ric | .Rch | .Rex { return .None }
+        }
+        let .Some(v) = typed_custom(syntax,x) else { return .None }
+        if v is .Color(_) | .Num(_) | .Dim { u:.Px,.. } | .Dim { u:.Pct,.. } {
+            canonical = .Some(val_text(v))
+        }
+    }
+    .Some(Registration { name: base.own(name), syntax: base.own(syntax), initial: initial.clone(), inherits, canonical:move canonical })
+}
+
+priv fn typed_custom(syntax: str, text: str) -> Option<Val> {
+    if syntax == "*" { return .Some(Val.Raw(base.own(text))) }
+    let s = tokenize(text)
+    for branch in syntax.split("|") {
+        let full = branch.trim()
+        let v = base_syntax(full)
+        let ty_id = reg_type(v)
+        let i: u32 = 0
+        let z = end_of(s)
+        skip_ws(s, mut i, z)
+        if i >= z { continue }
+        if ty_id == 254 {
+            if parse_longhand(s,prop.TRANSFORM,i,z) is .Some(t) && key(t) != kw.NONE { return .Some(t.clone()) }
+            continue
+        }
+        let items: Vec<Val> = []
+        let comma = full.ends_with("#")
+        while i < z {
+            let old = i
+            if ty_id == 255 {
+                if !(s.toks[i].kind is .Ident) || tok_text(s,i) != v { break }
+                items.push(.Ident(base.own(v)))
+                i += 1
+            } else {
+                let one = parse_type(s, ty_id, mut i, z, 0)
+                if move one is .Some(t) { items.push(move t) } else { i = old; break }
+            }
+            if old == i { break }
+            skip_ws(s, mut i, z)
+            if i == z {
+                if comma { return .Some(Val.Commas(move items)) }
+                return .Some(collapse(move items))
+            }
+            if comma {
+                if !eat_comma(s, mut i, z) { break }
+                skip_ws(s, mut i, z)
+            } else if !full.ends_with("+") { break }
+        }
+    }
+    .None
+}
+
+priv fn install_registration(mut list: Vec<Registration>, move reg: Registration) {
+    for old in mut list {
+        if old.name == reg.name { old = move reg; return }
+    }
+    list.push(move reg)
+}
+priv fn default_value(reg:Registration) -> Option<str> {
+    if reg.canonical.is_some() { reg.canonical.clone() } else { reg.initial.clone() }
+}
+priv fn is_default(reg:Registration, v:str) -> bool {
+    if reg.canonical is .Some(fixed) { return v == fixed }
+    reg.initial is .Some(x) && v == x
+}
+priv fn set_default(mut vars:Map<str,Option<str>>, reg:Registration) {
+    vars.insert(reg.name.clone(),default_value(reg))
+}
+priv fn variable_owner(st:Styles, id:u32) -> u32 {
+    let owner = st.resolved[id].var_source
+    if owner == NO_STYLE { id } else { owner }
+}
+priv fn compute_registered(mut vars: Map<str,Option<str>>, regs: Vec<Registration>, units: Units, save:bool, mut constant:bool) -> Map<str,str> {
+    let overrides:Map<str,str> = Map.new()
+    for reg in regs {
+        if reg.syntax == "*" { continue }
+        let .Some(entry) = vars.get_view(reg.name) else { continue }
+        let .Some(raw) = entry else { continue }
+        let value = if reg.canonical is .Some(fixed) && reg.initial is .Some(original) && raw == original {
+            if fixed == raw { continue }
+            fixed.clone()
+        } else {
+            let .Some(v) = typed_custom(reg.syntax,raw) else { continue }
+            // Only reuse across font sizes for known unit-independent
+            // values. Relative lengths and compound values keep the full key.
+            if !(v is .Color(_) | .Num(_) | .Dim { u:.Px,.. }) { constant = false }
+            val_text(normalized(v,units))
+        }
+        if value == raw { continue }
+        if save { overrides.insert(reg.name.clone(),base.own(raw)) }
+        vars.insert(reg.name.clone(),.Some(move value))
+    }
+    overrides
+}
+
+/// Only em, rem and lh vary within one style walk. On a hit no parsing
+/// or cloning is required, including for non-inheriting registrations.
+priv fn finish_registration(mut cache: VarCache, mut st: Styles, id: u32, regs: Vec<Registration>, u: Units) {
+    let source = cache.pending
+    let constant = true
+    if source == NO_STYLE {
+        if st.resolved[id].var_source == NO_STYLE { let _ = compute_registered(mut st.resolved[id].vars,regs,u,false,mut constant) }
+        return
+    }
+    if cache.fixed.get_view(source) is .Some(owner) {
+        st.resolved[id].var_source = owner.to_owned()
+        return
+    }
+    let k = (source,std.f64.to_bits(u.em),std.f64.to_bits(u.rem),std.f64.to_bits(u.lh))
+    if cache.units.get_view(k) is .Some(owner) {
+        st.resolved[id].var_source = owner.to_owned()
+        return
+    }
+    if source != id {
+        let vars = st.resolved[source].vars.clone()
+        if cache.raw.get_view(source) is .Some(raw) {
+            for i in 0..raw.len() { vars.insert(raw.keys_view()[i].clone(),.Some(raw.values_view()[i].clone())) }
+        }
+        st.resolved[id].vars = move vars
+        st.resolved[id].var_source = NO_STYLE
+    }
+    let overrides = compute_registered(mut st.resolved[id].vars,regs,u,source == id,mut constant)
+    if !overrides.is_empty() { cache.raw.insert(id,move overrides) }
+    // A reset often computes right back to the inherited values. Canonicalize
+    // that identity so a long chain of wrappers doesn't make a map per level.
+    let parent = st.resolved[id].parent
+    let owner = st.resolved[parent].var_source
+    if owner == NO_STYLE { owner = parent }
+    let a = st.resolved[id].vars
+    // Compare the delta against the effective parent, not just its
+    // local entries. Both share the same fallback chain by construction.
+    let same = true
+    for i in 0..a.len() {
+        let v = inherited_var(st,owner,a.keys_view()[i])
+        if a.values_view()[i] is .Some(text) {
+            if !(v is .Some(raw) && raw == text) { same = false; break }
+        } else if v.is_some() { same = false; break }
+    }
+    if same {
+        st.resolved[id].vars = Map.new()
+        st.resolved[id].var_source = owner
+    } else { owner = id }
+    if constant && source == id { cache.fixed.insert(source,owner) } else { cache.units.insert(k,owner) }
+}

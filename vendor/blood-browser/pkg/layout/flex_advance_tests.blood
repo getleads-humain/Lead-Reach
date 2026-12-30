@@ -1,0 +1,39 @@
+namespace layout
+
+test "auto flex bases round at the item boundary, not just at client rect readout" {
+    let p = page()
+    let row = add(mut p,0,style(.Flex))
+    let ids: Vec<u32> = []
+    for i in 0..3 {
+        let item = add(mut p,row,style(.Block))
+        let _ = words(mut p,item,"last")
+        ids.push(item)
+    }
+    let t = solve(p)
+    assert rect(t,ids[0]).w == 24.90625
+    assert rect(t,ids[2]).x == 49.8125
+}
+
+test "inline flex shrink-to-fit width includes the same layout units as its flex bases" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let row = add(mut p,root,style(.InlineFlex))
+    for i in 0..5 {
+        let item = add(mut p,row,style(.Block))
+        let _ = words(mut p,item,"last")
+    }
+    let t = solve(p)
+    assert rect(t,row).w == 124.53125
+}
+
+test "fractional flex bases do not wrap a label inside an unconstrained inline flex" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let row = add(mut p,root,style(.InlineFlex))
+    for i in 0..5 {
+        let item = add(mut p,row,style(.Block))
+        let _ = words(mut p,item,if i == 0 { "first label" } else { "2" })
+    }
+    let t = solve(p)
+    assert rect(t,row).h == 20.0
+}

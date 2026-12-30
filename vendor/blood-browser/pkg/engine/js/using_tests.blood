@@ -1,0 +1,19 @@
+namespace js
+
+test "resource acquisition, suppression, disposal on return and loop exit" {
+    verify_script("let out='';function f(){using x={[Symbol.dispose](){out+='x'}}, y={[Symbol.dispose](){out+='y'}};return 5}let x=f();out+x","yx5")?
+    verify_script("try {using x={[Symbol.dispose](){throw 1}},y={[Symbol.dispose](){throw 2}};throw 3}catch(e){e.error+10*e.suppressed.error+100*e.suppressed.suppressed}","321")?
+    verify_script("let out='';let o={[Symbol.dispose](){out+='x'}};for(using x of [o,o]){out+='y';continue}out","yxyx")?
+    verify_script("let out='';function* g(){using x={[Symbol.dispose](){out+='x'}};yield 2}let i=g();i.next();i.return();out","x")?
+}
+
+test "async resource disposal awaits fallbacks and errors" {
+    verify_async("let out='';(async()=>{{await using x={[Symbol.asyncDispose]:async()=>{out+=await 'x'}},y={[Symbol.dispose](){out+='y'}}}out+='z'})()","yxz")?
+    verify_async("let out='';(async()=>{let o={[Symbol.asyncDispose]:async()=>{out+=await 'x'}};for await(await using x of [o,o]){out+='y';break}out+='z'})()","yxz")?
+    verify_async("let out; (async()=>{try{await using x={[Symbol.asyncDispose]:async()=>{throw 7}};throw 1}catch(e){out=e.error+e.suppressed}})()", "8")?
+}
+
+test "using of of begins an assignment, await using of of a declaration" {
+    verify_script("var using,of=[[9],[8],[7]],result=[];for(using of of[0,1,2])result.push(using);result.join(',')", "7")?
+    verify_async("let out=0;(async()=>{for(await using of of [null])out++})()", "1")?
+}

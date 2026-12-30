@@ -1,0 +1,230 @@
+namespace web
+
+/// The pictures a page asked for after `script`, in order, by the last part of their addresses.
+priv fn asked_for(script: str, visuals: bool = true) -> str fails { std.sys.IoError, ScriptError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals, scripts: true, width: 800.0, height: 600.0 })
+    defer p.close()
+    let _ = p.set_content("<div style='height:5000px'></div><div id=h style='display:none'></div>", "https://pictures.test/")
+    let _ = p.evaluate("var img=()=>document.createElement('img');$script;0")?
+    asked(p)
+}
+priv fn asked(p: Page) -> str {
+    let out = ""
+    for x in p.host.images {
+        if !out.is_empty() { out.push(" ") }
+        out.push(x.url[(x.url.rfind("/") ?? 0) + 1..])
+        if x.reader != "" { out.push("+cors") }
+    }
+    out
+}
+
+test "a script's image is decided once, with all attributes as they are after it" {
+    let cases = [
+        ("i=img();i.src='a';i.loading='lazy';h.append(i)", ""),
+        ("i=img();i.setAttribute('src','a');i.setAttribute('loading','lazy');h.append(i)", ""),
+        ("i=img();i.src='a';i.loading='lazy'", ""),
+        ("i=img();i.loading='lazy';i.src='a';h.append(i)", ""),
+        ("i=new Image;i.src='a';i.loading='lazy'", ""),
+        ("i=img();i.src='a';Promise.resolve().then(()=>{i.loading='lazy'});h.append(i)", "a"),
+        ("i=img();i.src='a';i.src='b';h.append(i)", "b"),
+        ("i=img();i.src='a';i.removeAttribute('src');h.append(i)", ""),
+        ("i=img();i.src='a';i.src=''", ""),
+        ("i=img();i.src='a';i.srcset='b 1x';h.append(i)", "b"),
+        ("i=img();i.srcset='a 100w, b 2000w';i.sizes='50px';h.append(i)", "a"),
+        ("i=img();i.src='a';i.crossOrigin='anonymous';h.append(i)", "a+cors"),
+        ("i=img();i.loading='lazy';i.src='a';i.loading='eager'", "a"),
+        ("i=img();i.src='a';i.decode();i.loading='lazy'", ""),
+        ("i=img();i.src='a';h.append(i);i.remove()", "a"),
+        // No parent and no source to begin with.
+        ("i=img();i.loading='eager';i.sizes='1px';i.decode().catch(()=>0);document.createElement('div').append(i)", "")]
+    for c in cases { let got = asked_for(c.0)?; assert "${c.0} gives $got" == "${c.0} gives ${c.1}" }
+}
+
+test "a picture's sources count as they are when its image is decided" {
+    let made = "p=document.createElement('picture');s=document.createElement('source');i=img();"
+    let cases = [
+        ("${made}i.src='a';p.append(i);s.srcset='b';p.prepend(s);h.append(p)", "b"),
+        ("${made}s.srcset='b';p.append(s);i.src='a';i.loading='lazy';p.append(i);h.append(p)", ""),
+        ("${made}s.srcset='b';p.append(s);i.src='a';p.append(i)", "b"),
+        ("h.innerHTML='<picture><source srcset=a><img src=b></picture>';h.querySelector('source').remove()", "b"),
+        ("h.innerHTML='<picture><source srcset=a><img src=b></picture>';s=h.querySelector('source');s.srcset='c';s.media='print'", "b")]
+    for c in cases { let got = asked_for(c.0)?; assert "${c.0} gives $got" == "${c.0} gives ${c.1}" }
+}
+
+test "markup and copies load their images in the page, attached or not, but not in a template" {
+    let cases = [
+        ("h.innerHTML='<img src=a><img src=b loading=lazy>'", "a"),
+        ("h.innerHTML='<img src=a>';h.firstChild.src='b'", "b"),
+        ("h.innerHTML='<img src=a>';h.innerHTML=''", "a"),
+        ("document.createElement('div').innerHTML='<img src=a>'", "a"),
+        ("i=img();i.loading='lazy';i.src='a';c=i.cloneNode();c.loading='eager'", "a"),
+        ("t=document.createElement('template');t.innerHTML='<img src=a>';t.content.firstChild.cloneNode()", ""),
+        ("t=document.createElement('template');t.innerHTML='<img src=a>';document.importNode(t.content,true)", "a"),
+        ("new DOMParser().parseFromString('<img src=a>','text/html')", ""),
+        ("d=new DOMParser().parseFromString('<img src=a>','text/html');d.images[0].src='b'", ""),
+        ("d=document.implementation.createHTMLDocument('');i=d.createElement('img');i.src='a';d.body.append(i)", ""),
+        ("t=document.createElement('template');i=img();t.content.append(i);i.src='a'", ""),
+        ("s=document.createElement('p').attachShadow({mode:'open'});i=img();s.append(i);i.src='a'", "a")]
+    for c in cases { let got = asked_for(c.0)?; assert "${c.0} gives $got" == "${c.0} gives ${c.1}" }
+}
+
+test "without pictures only a script that can wait for one makes a request, and never for a lazy one" {
+    // Offline there is nobody to ask, and then nothing is wanted.
+    assert asked_for("i=img();i.src='a'", false)? == ""
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.visuals = false
+    rt.host.o.scripts = true
+    rt.host.doc.url = "https://pictures.test/"
+    let n = rt.host.doc.create_element("img")
+    rt.host.doc.append(rt.host.doc.root, n)
+    rt.host.doc.set_attr(n, base.atom.SRC, "a")
+    rt.host.doc.set_attr(n, base.atom.LOADING, "lazy")
+    decide_image(mut rt.host, n, true)
+    assert rt.host.images.is_empty() && rt.host.view.lazy.is_empty()
+    rt.host.doc.remove_attr_in(n, base.atom.LOADING, dom.Namespace { ns: .None })
+    decide_image(mut rt.host, n, true)
+    assert rt.host.images.len() == 1
+}
+
+/// A document that has the picture `a`, 20 by 10.
+priv fn with_picture(mut rt: js.Runtime) {
+    rt.host.o.visuals = true
+    rt.host.o.scripts = true
+    lab(mut rt, "<!doctype html><div id=h></div>")
+    let url = "https://example.test/a"
+    rt.host.image_ix.insert(url.clone(), rt.host.images.len().to_u32())
+    rt.host.images.push(ImageSlot { url: url.clone(), state: .Done, w: 20.0, h: 10.0, ratio: 2.0, svg: false, users: [] })
+    let _ = rt.host.want_image(url)
+}
+
+test "a picture that is here already is there on the next line, any other only later" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    with_picture(mut rt)
+    assert run(mut rt, "var i=document.createElement('img');var before=i.complete;i.src='a';[before,i.complete,i.naturalWidth,i.currentSrc.slice(-1)].join()") == "true,true,20,a"
+    assert run(mut rt, "i.src='b';[i.complete,i.naturalWidth,i.currentSrc.slice(-1)].join()") == "false,20,a"
+    rt.host.decide_images()
+    assert run(mut rt, "[i.complete,i.naturalWidth,i.currentSrc].join()") == "false,0,"
+    // It can be lazy and still be there; read with CORS it's another one.
+    assert run(mut rt, "i=document.createElement('img');i.loading='lazy';i.src='a';i.complete+','+i.naturalWidth") == "true,20"
+    assert run(mut rt, "i=document.createElement('img');i.crossOrigin='';i.src='a';''+i.complete") == "false"
+    assert run(mut rt, "i=document.createElement('img');i.srcset='a 1x';''+i.complete") == "true"
+}
+
+test "an image without a source is empty at once, and says so when the source is there but empty" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    with_picture(mut rt)
+    for c in [("i.src=''", 1u64), ("i.removeAttribute('src')", 0u64)] {
+        let _ = run(mut rt, "i=document.createElement('img');i.src='a'")
+        rt.host.decide_images()
+        rt.host.view.scripts.resources.clear()
+        assert run(mut rt, "${c.0};[i.complete,i.naturalWidth,i.currentSrc].join()") == "true,0,"
+        rt.host.decide_images()
+        assert rt.host.view.scripts.resources.len() == c.1
+        for r in rt.host.view.scripts.resources { assert !r.1 }
+    }
+}
+
+test "asking for the same picture again loads it again, but not for ever" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    with_picture(mut rt)
+    let _ = run(mut rt, "var i=document.createElement('img');i.src='a'")
+    assert rt.host.view.scripts.resources.len() == 1
+    let _ = run(mut rt, "i.src='a';i.setAttribute('src','a')")
+    assert rt.host.view.scripts.resources.len() == 3
+    // Neither is its place asking, nor an attribute that says the same in other words.
+    let _ = run(mut rt, "h.append(i);i.referrerPolicy='nonsense';i.removeAttribute('crossorigin');i.loading='eager'")
+    rt.host.decide_images()
+    assert rt.host.view.scripts.resources.len() == 3
+    let _ = run(mut rt, "i.sizes='50px'")
+    rt.host.decide_images()
+    let _ = run(mut rt, "i.referrerPolicy='origin'")
+    rt.host.decide_images()
+    assert rt.host.view.scripts.resources.len() == 5
+    let _ = run(mut rt, "for(let k=0;k<500;k++)i.src='a'")
+    assert rt.host.view.scripts.resources.len() < 120
+}
+
+test "referrerpolicy counts when it is set after src" {
+    let d = html.parse("<img referrerpolicy='No-Referrer'><img referrerpolicy=nonsense><img>", html.Options {})
+    let list: Vec<str> = []
+    let at = d.root
+    while at.is_some() {
+        if d.is_element(at, base.atom.IMG) { list.push(referrer_rule(d, at)) }
+        at = d.next_in(at, d.root)
+    }
+    assert list == ["no-referrer", "", ""]
+    let seen: Set<u32> = Set.new()
+    for r in ["", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"] { assert seen.insert(rule_code(r)) }
+}
+
+test "lazy images are judged when the page is drawn, not at its load event" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true })
+    defer p.close()
+    assert !drawn(p.host)
+    p.host.view.ready_at = now()
+    assert !drawn(p.host)
+    p.host.view.ready_at = now() - FRAME_NS
+    assert drawn(p.host)
+    p.host.view.ready_at = 0
+    p.host.view.scripts.loaded = true
+    assert drawn(p.host)
+}
+
+test "an image that is still to come is laid out as that, not as broken" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    with_picture(mut rt)
+    assert run(mut rt, "var i=document.createElement('img');i.alt='Words that are wider than the picture';i.width=50;i.height=40;i.src='b';h.append(i);[i.offsetWidth,i.offsetHeight].join()") == "50,40"
+    assert run(mut rt, "i.removeAttribute('width');i.removeAttribute('height');''+i.offsetWidth") == "0"
+    rt.host.decide_images()
+    assert run(mut rt, "''+i.offsetWidth") == "0"
+    assert run(mut rt, "i.src='a';''+i.offsetWidth") == "20"
+}
+
+test "a picture chooses again for an image that comes or goes, not when it moves as a whole" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    with_picture(mut rt)
+    let _ = run(mut rt, "h.innerHTML='<picture id=p></picture><p id=q></p>';var p=h.firstChild,q=h.lastChild,i=document.createElement('img');i.src='a'")
+    rt.host.decide_images()
+    for step in [("p.append(i)", 1u64), ("q.append(p)", 0u64), ("s=document.createElement('source');s.srcset='a 2x';p.prepend(s)", 1u64), ("s.media='all'", 1u64), ("s.remove()", 1u64), ("q.append(i)", 1u64), ("h.append(i)", 0u64),
+        ("p.remove();s.srcset='c';p.append(i,s)", 1u64), ("p.prepend(s)", 0u64), ("h.append(p)", 0u64)] {
+        rt.host.view.scripts.resources.clear()
+        let _ = run(mut rt, step.0)
+        rt.host.decide_images()
+        assert "${step.0}: ${rt.host.view.scripts.resources.len()}" == "${step.0}: ${step.1}"
+    }
+    // The picture was put together elsewhere. Its source counts now.
+    assert rt.host.images[rt.host.images.len() - 1].url == "https://example.test/c"
+}
+
+test "addresses that lead nowhere are an error, and data is known at once" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    with_picture(mut rt)
+    let _ = run(mut rt, "var i=document.createElement('img');i.src='//['")
+    rt.host.decide_images()
+    assert rt.host.view.scripts.resources.len() == 1 && !rt.host.view.scripts.resources[0].1
+    assert run(mut rt, "[i.complete,i.currentSrc,i.naturalWidth].join()") == "true,//[,0"
+    let _ = run(mut rt, "i.src='data:,x'")
+    assert run(mut rt, "i.currentSrc+i.complete") == "false"
+    rt.host.decide_images()
+    assert run(mut rt, "i.currentSrc") == "data:,x"
+}
+
+test "decode() fails as soon as the source changes under it" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true })
+    defer p.close()
+    let _ = p.set_content("<p>x</p>", "https://pictures.test/")
+    let _ = p.evaluate("var i=new Image,log=[];i.src='a';i.decode().then(()=>log.push('yes'),e=>log.push(e.name));i.src='b';0")?
+    assert p.evaluate("new Promise(r=>setTimeout(()=>r(log.join()),20))")? == "\"EncodingError\""
+    let _ = p.evaluate("log=[];var j=new Image,q=document.createElement('picture');q.innerHTML='<source srcset=c>';j.src='a';j.decode().then(()=>log.push('yes'),e=>log.push(e.name));q.append(j);document.body.append(j);q.append(j);document.body.append(q);0")?
+    assert p.evaluate("new Promise(r=>setTimeout(()=>r(log.join()),20))")? == "\"EncodingError\""
+    // A lazy one that nobody sees keeps its promise open, and nobody waits for that.
+    let _ = p.evaluate("var l=new Image;l.loading='lazy';l.src='c';l.decode();0")?
+    assert !decode_expected(p.host)
+}

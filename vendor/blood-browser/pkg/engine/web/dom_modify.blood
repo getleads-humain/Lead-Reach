@@ -1,0 +1,175 @@
+/// `Selection.modify`: moving the caret as keys do, by characters, words, lines and larger pieces.
+namespace web
+
+/// The text the page shows, block after block with a line break between, and where each byte that
+/// starts a character is in the tree.
+priv struct Shown { text: str = "", from: Vec<u64> = [], at: Vec<Bound> = [] }
+
+priv fn shown_text(mut h: Host) -> Shown {
+    h.ensure_layout()
+    let out = Shown {}
+    let b = std.bytes.Bytes.new()
+    let last: u32 = NO_BOX
+    let end = Bound {}
+    let space = true
+    let n = h.doc.at(h.doc.root).first
+    while n.is_some() {
+        let box = if h.doc.at(n).kind is .Text && n.ix < h.view.tree.of_node.len() { h.view.tree.of_node[n.ix] } else { NO_BOX }
+        let owner = if box == NO_BOX { NO_BOX } else { line_owner(h, box) }
+        if owner != NO_BOX {
+            if last != NO_BOX && owner != last {
+                out.from.push(b.len())
+                out.at.push(end)
+                b.push_byte('\n')
+                space = true
+            }
+            last = owner
+            let unit: u32 = 0
+            for c in h.doc.at(n).text.chars() {
+                let blank = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+                // Collapsed white space can't hold a caret.
+                if !(blank && space) {
+                    out.from.push(b.len())
+                    out.at.push(Bound { node: n, at: unit })
+                    if blank { b.push_byte(' ') } else { let t = ""; t.push_char(c); b.push_str(t) }
+                }
+                space = blank
+                unit += if c > 0xFFFF { 2 } else { 1 }
+            }
+            end = Bound { node: n, at: unit }
+        }
+        n = h.doc.next_in(n, h.doc.root)
+    }
+    out.from.push(b.len())
+    out.at.push(end)
+    out.text = b.to_str() ?? ""
+    out
+}
+
+/// The byte a place in the tree is at, or the next one that shows.
+priv fn Shown.find(s: Shown, d: dom.Document, b: Bound) -> u64 {
+    let lo: u64 = 0
+    let hi = s.at.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if compare_bounds(d, s.at[mid], b) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < s.from.len() { s.from[lo] } else { s.text.len() }
+}
+
+priv fn Shown.place(s: Shown, byte: u64) -> Bound {
+    let lo: u64 = 0
+    let hi = s.from.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.from[mid] < byte { lo = mid + 1 } else { hi = mid }
+    }
+    s.at[std.num.min(lo, s.at.len() - 1)]
+}
+
+priv fn word_like(text: str) -> bool {
+    for c in text.chars() { if c > 0x7F || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' { return true } }
+    false
+}
+
+/// The next break after `at`, or the last before it.
+priv fn step_break(breaks: Vec<u64>, at: u64, ahead: bool, end: u64) -> u64 {
+    if ahead {
+        for b in breaks { if b > at { return b } }
+        return end
+    }
+    let best: u64 = 0
+    for b in breaks { if b < at { best = b } }
+    best
+}
+
+priv fn step_word(text: str, at: u64, ahead: bool) -> u64 {
+    let breaks = fonts.word_breaks(text)
+    let from: u64 = 0
+    let best: u64 = 0
+    for b in breaks {
+        if b > from && word_like(text[from..b]) {
+            if ahead && b > at { return b }
+            if !ahead && from < at { best = from }
+        }
+        from = b
+    }
+    if ahead { text.len() } else { best }
+}
+
+/// The nearest line above or below, at the same distance from the side; or, with `edge`, an end of the
+/// line the caret is on.
+priv fn step_line(mut rt: js.Runtime, s: Shown, at: u64, ahead: bool, edge: bool) -> Option<Bound> {
+    let here = s.place(at)
+    let next = if at < s.text.len() { s.place(at + 1) } else { here }
+    let probe = if next == here || next.node != here.node { Bound { node: here.node, at: node_length(rt.host.doc, here.node) } } else { next }
+    let start = if probe == here && here.at > 0 { Bound { node: here.node, at: here.at - 1 } } else { here }
+    let range = new_range(mut rt, start, probe)
+    let r = bounds_of(range_rects(mut rt, range))
+    if r.h <= 0.0 { return .None }
+    let x = if start == here { r.x } else { r.x + r.w }
+    if edge {
+        let far = if ahead { rt.host.view.size.w - 1.0 } else { 0.0 }
+        return caret_at(mut rt.host, far, r.y + r.h / 2.0)
+    }
+    let y = r.y + r.h / 2.0
+    for i in 1..40 {
+        let to = y + r.h * 0.5 * i.to_f32() * (if ahead { 1.0f32 } else { -1.0f32 })
+        let .Some(b) = caret_at(mut rt.host, x, to) else { return .None }
+        let p = s.find(rt.host.doc, b)
+        let there = new_range(mut rt, s.place(p), s.place(std.num.min(p + 1, s.text.len())))
+        let q = bounds_of(range_rects(mut rt, there))
+        if (ahead && q.y >= r.y + r.h * 0.5) || (!ahead && q.y + q.h <= r.y + r.h * 0.5) { return .Some(b) }
+    }
+    .None
+}
+
+pub fn Selection_modify(mut rt: js.Runtime, this: Handle, alter: Option<str>, direction: Option<str>, granularity: Option<str>) {
+    let _ = this
+    let how = (alter ?? "").ascii_lower_str()
+    let way = (direction ?? "").ascii_lower_str()
+    let by = (granularity ?? "").ascii_lower_str()
+    if selected(rt).is_none() || !(how is "move" | "extend") || !(way is "forward" | "backward" | "left" | "right") { return }
+    let focus = ends(rt, false)
+    let s = shown_text(mut rt.host)
+    if s.at.len() < 2 { return }
+    let ahead = way == "forward" || way == "right"
+    if way is "left" | "right" {
+        let e = if rt.host.doc.at(focus.node).kind is .Element { focus.node } else { rt.host.doc.at(focus.node).parent }
+        if e.is_some() && css.computed_text(rt.host.view.styles, e, .None, "direction") == "rtl" { ahead = !ahead }
+    }
+    let at = s.find(rt.host.doc, focus)
+    let end = s.text.len()
+    // A selection that isn't a caret collapses to its end on that side first.
+    if how == "move" && by == "character" && !Selection_is_collapsed(rt, this) {
+        let r = range_at(rt, selected(rt))
+        let b = if ahead { r.end } else { r.start }
+        select_between(mut rt, b, b)
+        return
+    }
+    let to = focus
+    match by {
+        "character" => to = s.place(step_break(fonts.grapheme_breaks(s.text), at, ahead, end))
+        "word" => to = s.place(step_word(s.text, at, ahead))
+        "sentence" | "sentenceboundary" => to = s.place(step_break(fonts.sentence_breaks(s.text), at, ahead, end))
+        "line" => to = step_line(mut rt, s, at, ahead, false) ?? s.place(if ahead { end } else { 0 })
+        "lineboundary" => to = step_line(mut rt, s, at, ahead, true) ?? focus
+        "paragraph" => to = s.place(if ahead { if line_end(s.text, at) is .Some(i) { i + 1 } else { end } } else { line_start(s.text, if at > 0 { at - 1 } else { 0 }) })
+        "paragraphboundary" => to = s.place(if ahead { line_end(s.text, at) ?? end } else { line_start(s.text, at) })
+        "documentboundary" => to = s.place(if ahead { end } else { 0 })
+        _ => return
+    }
+    if to.node.is_none() { return }
+    let from = if how == "extend" { ends(rt, true) } else { to }
+    select_between(mut rt, from, to)
+}
+
+priv fn line_end(text: str, from: u64) -> Option<u64> {
+    for i in from..text.len() { if text.byte(i) == '\n' { return .Some(i) } }
+    .None
+}
+priv fn line_start(text: str, before: u64) -> u64 {
+    let i = before
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}

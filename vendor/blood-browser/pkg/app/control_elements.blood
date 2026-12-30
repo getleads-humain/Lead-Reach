@@ -1,0 +1,266 @@
+/// Handles name a document generation and node. Keeping the JS wrapper rooted also
+/// prevents detached DOM slots being recycled while a client can still name them.
+namespace app
+
+priv fn no_element() -> DriverError { wd_error("no such element", "Element not found") }
+priv fn stale() -> DriverError { wd_error("stale element reference", "Node is no longer connected") }
+priv fn bad_selector() -> DriverError { wd_error("invalid selector", "Invalid locator expression") }
+priv fn no_frame() -> DriverError { wd_error("no such frame", "Frame not found") }
+priv fn inactive() -> DriverError { wd_error("element not interactable", "Element is not interactable") }
+
+priv fn hold_node(mut c: Cdp, mut rt: js.Runtime, f: u32, n: base.NodeId) -> str fails { DriverError } {
+    if n.is_none() || n.ix >= rt.host.doc.nodes.len() { fail no_element() }
+    if !c.frames[f].refs.contains(n.ix) {
+        if c.frames[f].refs.len() >= 100000 { fail wd_error("unknown error", "Too many element references") }
+        let wrapper = web.wrap_node(mut rt, n)
+        c.frames[f].refs.insert(n.ix, rt.root(wrapper))
+    }
+    "${c.frames[f].id}.${c.frames[f].loader}-${n.ix}"
+}
+
+priv fn element_ref(mut c: Cdp, mut rt: js.Runtime, f: u32, n: base.NodeId) -> str fails { DriverError } {
+    if n.is_none() || n.ix >= rt.host.doc.nodes.len() { fail no_element() }
+    if !rt.host.doc.is_connected(n) {
+        if rt.host.doc.at(n).flags & dom.F_SHADOW_ROOT != 0 { fail wd_error("detached shadow root", "Shadow root was detached") }
+        fail stale()
+    }
+    let id = hold_node(mut c, mut rt, f, n)?
+    let name = if rt.host.doc.at(n).kind is .Fragment { SHADOW } else { ELEMENT }
+    "{\"$name\":\"$id\"}"
+}
+
+priv fn control_node(c: Cdp, d: dom.Document, f: u32, id: str, shadow: bool) -> base.NodeId fails { DriverError } {
+    let n = known_node(c,d,f,id,shadow)?
+    if shadow != (d.at(n).kind is .Fragment) { fail if shadow { wd_error("no such shadow root","Not a shadow root") } else { no_element() } }
+    if !d.is_connected(n) { fail if shadow { wd_error("detached shadow root","Shadow root was detached") } else { stale() } }
+    n
+}
+
+/// BiDi shared IDs can refer to detached, still rooted nodes in this realm.
+priv fn known_node(c: Cdp, d: dom.Document, f: u32, id: str, shadow: bool) -> base.NodeId fails { DriverError } {
+    let missing = if shadow { wd_error("no such shadow root", "Unknown shadow root") } else { no_element() }
+    let old = if shadow { wd_error("detached shadow root", "Shadow root was detached") } else { stale() }
+    let cut = id.find("-") ?? fail missing
+    let ix = std.num.parse_u64(id[cut + 1..]) ?? fail missing
+    if cut != 65 || !id.starts_with("${c.frames[f].id}.") || !is_hex(id[33..cut]) { fail missing }
+    if id[33..cut] != c.frames[f].loader { fail old }
+    if ix >= d.nodes.len() || !c.frames[f].refs.contains(ix.to_u32()) { fail missing }
+    base.NodeId { ix: ix.to_u32() }
+}
+
+/// Classic rendered text preserves non-breaking spaces through whitespace
+/// collapse, then returns ordinary spaces to the client.
+priv fn rendered_text(mut rt: js.Runtime, n: base.NodeId) -> str {
+    if unseen(rt.host, n) { return "" }
+    web.inner_text(mut rt, n).trim().replace("\u{a0}", " ")
+}
+
+priv fn locate(mut rt: js.Runtime, root: base.NodeId, using: str, value: str, single: bool) -> Vec<base.NodeId> fails { DriverError } {
+    if using == "css selector" || using == "css" {
+        let list = css.parse_selector(value) ?? fail bad_selector()
+        return css.query(rt.host.doc, root, list, single)
+    }
+    let out: Vec<base.NodeId> = []
+    if using == "xpath" {
+        let result = web.XPathEvaluatorBase_evaluate(mut rt, value, root, js.NULL, 7, web.NO_HANDLE) catch {
+            js.Throw { v } => {
+                // The locator is invalid with a syntax error and when it gives something else than nodes; an
+                // unknown prefix is another matter.
+                let name = rt.get_str(v,"name") ?? js.UNDEFINED
+                if name.is_string() && rt.to_utf8(name) == "NamespaceError" { fail wd_error("unknown error","Cannot evaluate the XPath expression") }
+                fail bad_selector()
+            }
+        }
+        let count = web.XPathResult_snapshot_length(mut rt, result) ?? fail bad_selector()
+        for i in 0..count {
+            let n = web.XPathResult_snapshot_item(mut rt, result, i) ?? fail bad_selector()
+            if n.is_none() || !(rt.host.doc.at(n).kind is .Element) { fail bad_selector() }
+            out.push(n)
+            if single { break }
+        }
+        return out
+    }
+    if !(using is "tag name" | "link text" | "partial link text" | "role" | "label" | "innerText") { fail invalid_arg("Unknown locator strategy") }
+    rt.host.ensure_style()
+    if using is "role" | "label" { rt.host.ensure_layout() }
+    let labels = if using is "role" | "label" { ax_labels(rt.host) } else { AxLabels {} }
+    let n = rt.host.doc.at(root).first
+    while n.is_some() {
+        if rt.host.doc.at(n).kind is .Element {
+            let tag = tag_of(rt.host.doc, n)
+            let yes = match using {
+                "tag name" => value == "*" || tag == lower_ascii(value)
+                "role" => ax_role(rt.host, labels, n) == value
+                "label" => ax_text(rt.host, labels, n) == value
+                "innerText" => web.inner_text(mut rt, n).trim() == value
+                _ => if tag == "a" {
+                    let text = rendered_text(mut rt, n)
+                    if using == "link text" { text.trim() == value } else { text.contains(value) }
+                } else { false }
+            }
+            if yes { out.push(n); if single { break } }
+            // What assistive technology sees goes on into shadow trees.
+            let inner = rt.host.doc.at(n).shadow
+            if using is "role" | "label" && inner.is_some() {
+                out.append_move(locate(mut rt, inner, using, value, single)?)
+                if single && !out.is_empty() { break }
+            }
+        }
+        n = rt.host.doc.next_in(n, root)
+    }
+    out
+}
+
+priv fn find_elements(mut c: Cdp, mut rt: js.Runtime, f: u32, root: base.NodeId, v: std.json.Value, single: bool) -> str fails { DriverError } {
+    let using = wd_string(v, "using")?
+    if using == "css" || using == "innerText" { fail invalid_arg("Invalid locator strategy") }
+    let nodes = locate(mut rt, root, using, wd_string(v, "value")?, single)?
+    let out: Vec<str> = []
+    for n in nodes {
+        let r = element_ref(mut c, mut rt, f, n)?
+        if single { return r }
+        out.push(r)
+    }
+    if single { fail no_element() }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn switch_frame(mut c: Cdp, rt: js.Runtime, f: u32, v: std.json.Value) -> str fails { DriverError } {
+    let id = j_at(v, "id")
+    if v.get_view("id").is_none() { fail invalid_arg("Missing frame id") }
+    if id.is_null() { c.driver.frame = ""; return "null" }
+    let n = base.NO_NODE
+    let index = id.as_u64() ?? 65536
+    if id.is_object() { n = control_node(c, rt.host.doc, f, wd_string(id, ELEMENT)?, false)? }
+    else if index > 65535 { fail invalid_arg("Expected a frame element, index or null") }
+    for child in c.frames {
+        if !child.live || child.parent != f { continue }
+        if n == child.owner || index == 0 { c.driver.frame = child.id.clone(); return "null" }
+        index -= 1
+    }
+    fail no_frame()
+}
+
+priv fn element_command(mut c: Cdp, mut p: web.Page, op: str, v: std.json.Value, deadline: u64 = 0) -> str fails { DriverError } {
+    if op == "POST frame" && v.get_view("id").is_some() && j_at(v, "id").is_null() { c.driver.frame = ""; return "null" }
+    let f = c.frame_of(c.driver.frame) ?? fail no_window()
+    if op == "POST frame/parent" {
+        if f != 0 { c.driver.frame = c.frames[c.frames[f].parent].id.clone() }
+        return "null"
+    }
+    let doc = c.frames[f].doc
+    let parts = op.split("/")
+    let n = base.NO_NODE
+    // Locator argument errors precede resolving the starting node.
+    if parts.len() == 3 && parts[0] is "POST element" | "POST shadow" && parts[2] is "element" | "elements" {
+        let using = wd_string(v,"using")?
+        if !(using is "css selector" | "xpath" | "tag name" | "link text" | "partial link text" | "role" | "label") { fail invalid_arg("Unknown locator strategy") }
+        let _ = wd_string(v,"value")?
+    }
+    if parts.len() >= 3 && parts[0] is "GET element" | "POST element" | "POST shadow" {
+        p.host.enter(doc)
+        n = control_node(c, p.host.doc, f, parts[1], parts[0] == "POST shadow")?
+        p.host.enter(p.top)
+        if parts.len() == 3 && op.starts_with("POST element/") && parts[2] is "click" | "value" | "clear" {
+            return element_input(mut c, mut p, NodeAt { doc, node: n }, parts[2], v)?
+        }
+    }
+    let h = p.open_heap(doc) ?? fail no_window()
+    // A property getter or a toJSON hook can run page script. Bound both
+    // inside the VM so the front watchdog needn't discard the whole page.
+    let property = parts.len() == 4 && parts[0] == "GET element" && parts[2] == "property"
+    if property { p.runtimes[h.ix].set_deadline(deadline) }
+    let result = try element_in(mut c, mut p.runtimes[h.ix], f, n, parts, v)
+    let late = property && p.runtimes[h.ix].terminated
+    if property { p.runtimes[h.ix].set_deadline(0) }
+    p.close_heap(h)
+    if late { fail script_timeout() }
+    match result { .Ok(s) => s.clone(), .Err(e) => fail wd_error(e.code, e.message) }
+}
+
+priv fn element_in(mut c: Cdp, mut rt: js.Runtime, f: u32, n: base.NodeId, parts: [str], v: std.json.Value) -> str fails { DriverError } {
+    let verb: view str = parts[0]
+    let root = rt.host.doc.root
+    if verb == "POST frame" { return switch_frame(mut c, rt, f, v)? }
+    if parts.len() == 1 && verb is "POST element" | "POST elements" { return find_elements(mut c, mut rt, f, root, v, verb == "POST element")? }
+    if parts.len() == 2 && verb == "GET element" && parts[1] == "active" {
+        let active = web.DocumentOrShadowRoot_active_element(rt, root)
+        return element_ref(mut c, mut rt, f, active)?
+    }
+    if n.is_none() || parts.len() < 3 { fail wd_error("unknown command", verb) }
+    let action: view str = parts[2]
+    if parts.len() == 3 && verb.starts_with("POST ") && action is "element" | "elements" {
+        return find_elements(mut c, mut rt, f, n, v, action == "element")?
+    }
+    if verb != "GET element" { fail wd_error("unknown command", action) }
+    let tag = tag_of(rt.host.doc, n)
+    rt.host.ensure_layout()
+    if parts.len() == 4 {
+        let key = percent_decoded(parts[3])
+        match action {
+            "attribute" => {
+                let value = attr_of(rt.host.doc, n, lower_ascii(key)) ?? return "null"
+                if lower_ascii(key) is "allowfullscreen" | "async" | "autofocus" | "autoplay" | "checked" | "controls"
+                    | "default" | "defer" | "disabled" | "formnovalidate" | "hidden" | "inert" | "ismap" | "itemscope"
+                    | "loop" | "multiple" | "muted" | "nomodule" | "novalidate" | "open" | "playsinline" | "readonly"
+                    | "required" | "reversed" | "selected" { return q("true") }
+                return q(value)
+            }
+            "css" => return q(css.computed_text(rt.host.view.styles, n, .None, key))
+            "property" => {
+                let obj = web.wrap_node(mut rt, n)
+                let x = rt.get_str(obj, key) ?? fail script_error("Reading element property")
+                // Properties return the same WebDriver JSON clone as Execute Script,
+                // including references scoped to the element's frame.
+                let mode = ScriptMode { frame: f, world: main_world(c, f), bidi: false, own: false, depth: DEEPEST_VALUE }
+                return script_result(mut c, mut rt, mode, x, false)?
+            }
+            _ => fail wd_error("unknown command", action)
+        }
+    }
+    match action {
+        "name" => q(tag)
+        "text" => q(rendered_text(mut rt, n))
+        "computedrole" => { rt.host.ensure_layout(); q(ax_role(rt.host, ax_labels(rt.host), n)) }
+        "computedlabel" => { rt.host.ensure_layout(); q(ax_text(rt.host, ax_labels(rt.host), n)) }
+        "shadow" => {
+            let shadow = rt.host.doc.at(n).shadow
+            if shadow.is_none() { fail wd_error("no such shadow root", "No shadow root attached") }
+            element_ref(mut c, mut rt, f, shadow)?
+        }
+        "rect" => {
+            let boxes = web.node_boxes(mut rt.host, n)
+            let r = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            for b in boxes { r = if r.is_empty() { b } else { r.union(b) } }
+            "{\"x\":${num(r.x.to_f64())},\"y\":${num(r.y.to_f64())},\"width\":${num(r.w.to_f64())},\"height\":${num(r.h.to_f64())}}"
+        }
+        "enabled" => {
+            let list = css.parse_selector(":disabled") ?? fail bad_selector()
+            "${!css.matches(rt.host.doc, n, list)}"
+        }
+        "selected" => "${(tag == "option" && web.HTMLOptionElement_selected(rt.host.doc, n)) || (tag == "input" && web.HTMLInputElement_checked(rt.host.doc, n))}"
+        "displayed" => "${!unseen(rt.host, n) && not_hidden(rt.host, n) && !web.node_boxes(mut rt.host, n).is_empty()}"
+        _ => fail wd_error("unknown command", action)
+    }
+}
+
+/// Its own `visibility`, which it may have from around it.
+priv fn not_hidden(h: web.Host, n: base.NodeId) -> bool {
+    let t = h.view.styles.pool[css.style_id(h.view.styles, n, .None)].text
+    t >= h.view.styles.texts.len() || h.view.styles.texts[t].visibility is .Visible
+}
+
+/// Nothing of `n` is painted: it or something around it has no box, or lets everything through.
+priv fn unseen(h: web.Host, n: base.NodeId) -> bool {
+    let at = n
+    while at.is_some() && !(h.doc.at(at).kind is .Document) {
+        if h.doc.at(at).kind is .Element {
+            let s = css.style_id(h.view.styles, at, .None)
+            if s == css.NO_STYLE || h.view.styles.pool[s].display is .None || h.view.styles.pool[s].opacity <= 0.0 { return true }
+        }
+        at = if h.doc.at(at).flags & dom.F_SHADOW_ROOT != 0 { h.doc.at(at).host } else { h.doc.at(at).parent }
+    }
+    false
+}
+
+priv fn empty_refs() -> Map<u32, js.Root> { Map.new() }

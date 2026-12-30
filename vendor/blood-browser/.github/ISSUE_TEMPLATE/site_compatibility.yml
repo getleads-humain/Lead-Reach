@@ -1,0 +1,60 @@
+name: Site compatibility report
+description: Report a website that behaves differently in Blood Browser than Chromium.
+title: "compat: "
+labels: [compatibility]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please provide a small, reproducible report. Remove credentials, cookies, tokens, personal data, and private URLs from all fields, screenshots, and logs. For security issues, use the private reporting path in SECURITY.md instead.
+  - type: input
+    id: version
+    attributes:
+      label: Blood Browser version
+      description: Run `blood-browser --version`.
+      placeholder: "e.g. 0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: Include version and architecture where relevant.
+      placeholder: "e.g. macOS 15 arm64"
+    validations:
+      required: true
+  - type: input
+    id: website
+    attributes:
+      label: Affected website
+      description: Provide a public URL when possible. Do not share private URLs or credentials.
+      placeholder: "https://example.com/path"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Give the smallest public URL, command, script, or HTML needed to reproduce the behavior.
+      placeholder: |
+        blood-browser screenshot https://example.com/path -o page.png
+    validations:
+      required: true
+  - type: textarea
+    id: expected_chromium
+    attributes:
+      label: Expected Chromium behavior
+      description: State what Chromium does, including its version if known.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Blood Browser behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Sanitized screenshots or logs
+      description: Attach or paste screenshots/logs only after removing sensitive information. If none are available, say so.

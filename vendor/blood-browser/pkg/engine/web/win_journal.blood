@@ -1,0 +1,578 @@
+/// The session history of a window: one list of steps for the page and all its frames, as the HTML
+/// standard has it ("joint session history").
+///
+/// Going to a new document, a fragment or `pushState` in any frame adds a step. What a frame shows at a
+/// step is the entry of the last step up to there that was its own, or its first entry. So going from
+/// one step to another changes just the frames that have a step between the two.
+///
+/// Entries hold the address and the state as data, not values of a heap: they outlive documents.
+/// `Host.reset` leaves the history alone; `journal_reset` tells it that every document is gone.
+namespace web
+
+/// What a navigation does to the history when its document arrives: `View.arrival` of the document it
+/// leaves.
+@derive(Copy, Eq)
+pub enum Arrival { Auto, Replace, Push, Reload, Traverse }
+
+/// What a frame or page shows at some step.
+pub struct Showing {
+    /// The browsing context, or `NO_SLOT` once its frame has gone.
+    context: u32
+    pub url: str
+    /// The document that showed it last, `NO_SLOT` when that's gone.
+    doc: u32
+    state: WireGraph = WireGraph {}
+    has_state: bool = false
+    /// The text of a `srcdoc` document.
+    text: Option<str> = .None
+    manual: bool = false
+    cached: str = ""
+    /// Of the Navigation API, given when a script first asks: the place in the history, and what is there.
+    key: str = ""
+    id: str = ""
+    /// `navigation.navigate(url, {state})`.
+    kept: Option<WireGraph> = .None
+    scroll: base.Point = base.Point { x: 0.0, y: 0.0 }
+    /// Of the document, as last told by `name_page`.
+    title: str = ""
+    /// User-entered state for non-sensitive controls, saved before a document leaves.
+    form: Vec<FormState> = []
+}
+
+priv struct FormState {
+    tag: str
+    kind: str
+    ident: str
+    ordinal: u32
+    value: str = ""
+    checked: bool = false
+}
+
+priv fn history_input_value(h: Host, n: base.NodeId) -> str {
+    let t = input_type(h.doc, n)
+    if (t == "radio" || t == "checkbox") && !has_html(h.doc, n, "value") { return "on" }
+    if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) {
+        let f = h.html_api.data[i.to_owned()]
+        if f.dirty { return input_clean(h.doc, n, t, f.value) }
+    }
+    input_clean(h.doc, n, t, base.own(ha(h.doc, n, "value")))
+}
+
+priv fn history_textarea_value(h: Host, n: base.NodeId) -> str {
+    if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) {
+        let f = h.html_api.data[i.to_owned()]
+        if f.dirty { return f.value.clone() }
+    }
+    html_lf(child_text(h.doc, n))
+}
+
+priv fn history_set_value(mut h: Host, n: base.NodeId, value: str) {
+    let v = if html_tag(h.doc, n) == "textarea" { html_lf(value) } else { input_clean(h.doc, n, input_type(h.doc, n), value) }
+    field_set(mut h, n, move v, false)
+}
+
+/// Keep only a small, safe subset of form state in a same-origin history entry.
+priv const MAX_FORM_STATE: u32 = 256
+priv const MAX_FORM_VALUE: u64 = 65_536
+priv const MAX_FORM_BYTES: u64 = 1_048_576
+priv const MAX_FORM_IDENT: u64 = 4096
+
+priv fn form_autocomplete_tokens(d: dom.Document, n: base.NodeId) -> Vec<str> {
+    let v = lower(ha(d, n, "autocomplete")).replace("\t", " ").replace("\n", " ").replace("\r", " ").replace("\x0c", " ")
+    let tokens = v.split(" ")
+    tokens.retain({ x => x != "" })
+    tokens
+}
+
+priv fn form_autocomplete_off(d: dom.Document, n: base.NodeId) -> bool {
+    let tokens = form_autocomplete_tokens(d, n)
+    if tokens.len() == 1 && tokens[0] == "off" { return true }
+    let form = form_owner(d, n)
+    if form.is_none() { return false }
+    let v = lower(ha(d, form, "autocomplete")).replace("\t", " ").replace("\n", " ").replace("\r", " ").replace("\x0c", " ").trim_view()
+    v == "off"
+}
+
+/// Password, files, hidden controls, and autocomplete-off controls never enter session history.
+priv fn form_sensitive_autocomplete(d: dom.Document, n: base.NodeId) -> bool {
+    let tokens = form_autocomplete_tokens(d, n)
+    for token in tokens { if token is "current-password" | "new-password" | "one-time-code" || token.starts_with("cc-") { return true } }
+    false
+}
+
+priv fn form_restorable(d: dom.Document, n: base.NodeId) -> bool {
+    if form_autocomplete_off(d, n) || form_sensitive_autocomplete(d, n) { return false }
+    let tag = html_tag(d, n)
+    if tag == "textarea" { return true }
+    if tag != "input" { return false }
+    let t = input_type(d, n)
+    !(t is "password" | "file" | "hidden" | "submit" | "image" | "reset" | "button")
+}
+
+/// Position is deliberate: duplicate ids/names must not receive another control's value.
+priv fn form_identity(d: dom.Document, n: base.NodeId, ordinal: u32) -> str {
+    let id = ha(d, n, "id")
+    if !id.is_empty() { return "#$id" }
+    let name = ha(d, n, "name")
+    if !name.is_empty() { return "@$name" }
+    "[$ordinal]"
+}
+
+priv fn save_form_state(mut h: Host) {
+    if h.view.opaque_origin || !(h.doc.url.starts_with("https://") || h.doc.url.starts_with("http://")) { return }
+    let context = context_of(h, h.at)
+    let j = take_journal(mut h, h.at)
+    if j.entry(context, j.at) is .Some(e) && e.url == h.doc.url && e.doc == h.at {
+        let now = e.to_owned()
+        now.form.clear()
+        let root = h.doc.root
+        let ordinal: u32 = 0
+        let bytes: u64 = 0
+        let at = h.doc.next_in(root, root)
+        while at.is_some() {
+            let control = html_tag(h.doc, at) is "input" | "textarea"
+            if control && form_restorable(h.doc, at) {
+                let tag = html_tag(h.doc, at)
+                let value = if tag == "textarea" { history_textarea_value(h, at) } else { history_input_value(h, at) }
+                let ident = form_identity(h.doc, at, ordinal)
+                if ident.len() <= MAX_FORM_IDENT && value.len() <= MAX_FORM_VALUE && bytes.saturating_add(ident.len()).saturating_add(value.len()) <= MAX_FORM_BYTES {
+                    let state_bytes = ident.len().saturating_add(value.len())
+                    now.form.push(FormState { tag: base.own(tag), kind: if tag == "input" { input_type(h.doc, at) } else { "" },
+                        ident, ordinal, value, checked: tag == "input" && HTMLInputElement_checked(h.doc, at) })
+                    bytes += state_bytes
+                    if now.form.len() >= MAX_FORM_STATE { break }
+                }
+            }
+            if control { ordinal += 1 }
+            at = h.doc.next_in(at, root)
+        }
+        j.set_entry(move now)
+    }
+    put_journal(mut h, h.at, move j)
+}
+
+/// Saved controls and document controls are both in document order, so this is O(n), not O(n²).
+priv fn restore_form_state(mut h: Host, form: [FormState]) {
+    if h.view.opaque_origin || !(h.doc.url.starts_with("https://") || h.doc.url.starts_with("http://")) { return }
+    let root = h.doc.root
+    let ordinal: u32 = 0
+    let saved: u64 = 0
+    let at = h.doc.next_in(root, root)
+    while at.is_some() && saved < form.len() {
+        let control = html_tag(h.doc, at) is "input" | "textarea"
+        if control && form_restorable(h.doc, at) {
+            let tag = html_tag(h.doc, at)
+            let ident = form_identity(h.doc, at, ordinal)
+            while saved < form.len() && form[saved].ordinal < ordinal { saved += 1 }
+            if saved < form.len() {
+                let state = form[saved]
+                if state.tag == tag && state.ident == ident && state.ordinal == ordinal &&
+                    (tag != "input" || state.kind == input_type(h.doc, at)) {
+                if tag == "textarea" { history_set_value(mut h, at, state.value.clone()) }
+                else if state.kind is "checkbox" | "radio" { HTMLInputElement_set_checked(mut h.doc, at, state.checked) }
+                else { history_set_value(mut h, at, state.value.clone()) }
+                    saved += 1
+                }
+            }
+        }
+        if control { ordinal += 1 }
+        at = h.doc.next_in(at, root)
+    }
+}
+
+
+/// Called only after the replacement document has been parsed. The state is
+/// consumed once, so redirects and later documents cannot inherit it.
+pub fn restore_history_form_state(mut h: Host) {
+    let form = std.mem.take(mut h.view.form_restore)
+    let source = std.mem.take(mut h.view.form_restore_url)
+    if form.is_empty() || source != h.doc.url || !same_origin_url(source, h.doc.url) { return }
+    restore_form_state(mut h, form)
+}
+
+/// How a document came to be shown, for `navigation.activation`.
+priv struct Came { how: Arrival, from: Option<Showing> = .None }
+
+pub struct Journal {
+    /// Where each context began: before any step of its own.
+    first: Vec<Showing> = []
+    pub steps: Vec<Showing> = []
+    /// How many of the steps lie behind: 0 is where everything began.
+    pub at: u64 = 0
+    previous: u64 = 0
+}
+
+/// As many entries as Chrome keeps, the first ones included.
+priv const MAX_STEPS: u64 = 49
+
+/// The number of `context`'s entry after `at` steps, or `None` for its first.
+pub fn Journal.own_step(j: Journal, context: u32, at: u64) -> Option<u64> {
+    let i = at
+    while i > 0 { i -= 1; if j.steps[i].context == context { return .Some(i) } }
+    .None
+}
+
+pub fn Journal.entry(j: Journal, context: u32, at: u64) -> Option<view Showing> {
+    if j.own_step(context, at) is .Some(i) { return .Some(j.steps[i]) }
+    for i in 0..j.first.len() { if j.first[i].context == context { return .Some(j.first[i]) } }
+    .None
+}
+
+/// Change the entry `context` shows now, making a first one if it has none.
+pub fn Journal.set_entry(mut j: Journal, move e: Showing) {
+    // What takes another's place has its key.
+    if e.key.is_empty() { if j.entry(e.context, j.at) is .Some(old) { e.key = old.key.clone() } }
+    if j.own_step(e.context, j.at) is .Some(i) { j.steps[i] = move e; return }
+    for i in 0..j.first.len() { if j.first[i].context == e.context { j.first[i] = move e; return } }
+    j.first.push(move e)
+}
+
+pub fn Journal.push_entry(mut j: Journal, move e: Showing) {
+    j.steps.truncate(j.at)
+    j.steps.push(move e)
+    if j.steps.len() > MAX_STEPS {
+        let old = j.steps.remove(0) catch { NotFound {} => return }
+        let c = old.context
+        j.first.retain { x => x.context != c }
+        j.first.push(move old)
+    }
+    j.at = j.steps.len()
+}
+
+priv fn context_of(h: Host, doc: u32) -> u32 {
+    let c = frame_view(h, doc).context
+    if c == NO_SLOT { doc } else { c }
+}
+
+/// Take the history of the window document `doc` is in, to change it; `put_journal` gives it back.
+priv fn take_journal(mut h: Host, doc: u32) -> Journal {
+    let w = h.window_of(doc)
+    h.journals.remove(w) ?? Journal {}
+}
+priv fn put_journal(mut h: Host, doc: u32, move j: Journal) {
+    let w = h.window_of(doc)
+    h.journals.insert(w, move j)
+}
+
+/// The document `doc` of a frame that has just been made, or of a new window.
+priv fn journal_begin(mut h: Host, doc: u32, url: str, text: Option<str>) {
+    let context = context_of(h, doc)
+    let j = take_journal(mut h, doc)
+    j.first.retain { x => x.context != context }
+    j.first.push(Showing { context, url: base.own(url), doc, text: text.clone() })
+    put_journal(mut h, doc, move j)
+}
+
+/// Document `doc` is on its way to `url` in the place of one whose navigation said `how`. `from` is the
+/// address that one had, and `blank` whether it was the frame's first, empty one.
+priv fn journal_arrive(mut h: Host, doc: u32, how: Arrival, from: str, blank: bool, url: str, text: Option<str>) {
+    let context = context_of(h, doc)
+    let j = take_journal(mut h, doc)
+    let old: Option<Showing> = if j.entry(context, j.at) is .Some(e) { .Some(e.to_owned()) } else { .None }
+    if how is .Traverse | .Reload && old is .Some(e) && e.url == url {
+        let form = e.form.clone()
+        let now = e.clone()
+        now.doc = doc
+        now.cached = ""
+        if e.has_state { let state = e.state.clone(); h.view_at(doc) { v => v.restore = .Some(state.clone()) } }
+        if how is .Traverse { h.view_at(doc) { v => { v.form_restore = form.clone(); v.form_restore_url = e.url.clone() } } }
+        let manual = e.manual
+        h.view_at(doc) { v => v.manual_scroll = manual }
+        if how is .Reload { let to = e.scroll; h.view_at(doc) { v => v.scroll_due = .Some(to) } }
+        j.set_entry(move now)
+        h.came.insert(context, Came { how, from: .None })
+    } else {
+        let e = Showing { context, url: base.own(url), doc, text: text.clone() }
+        if move (std.mem.take(mut h.carry)) is .Some(c) && c.0 == context { e.kept = .Some(move c.1) }
+        let instead = old.is_none() || blank || how is .Replace | .Reload | .Traverse || (how is .Auto && from == url)
+        let before: Option<Showing> = if !blank && old is .Some(x) && same_origin_url(x.url, url) { .Some(x.clone()) } else { .None }
+        h.came.insert(context, Came { how: if instead { .Replace } else { .Push }, from: move before })
+        if old.is_none() || blank || how is .Replace | .Reload | .Traverse || (how is .Auto && from == url) { j.set_entry(move e) } else { j.push_entry(move e) }
+    }
+    put_journal(mut h, doc, move j)
+}
+
+/// The document `doc` got its final address, after redirects.
+priv fn journal_address(mut h: Host, doc: u32, url: str) {
+    let context = context_of(h, doc)
+    let j = take_journal(mut h, doc)
+    let old: Option<Showing> = if j.entry(context, j.at) is .Some(e) { .Some(e.to_owned()) } else { .None }
+    if old is .Some(e) && e.doc == doc && e.url != url {
+        let now = e.clone()
+        if !same_origin_url(now.url, url) {
+            now.has_state = false
+            now.state = WireGraph {}
+            h.view_at(doc) { v => { v.restore = .None; v.form_restore.clear(); v.form_restore_url = "" } }
+            now.form.clear()
+        }
+        h.view_at(doc) { v => { v.scroll_due = .None; v.scroll_pending = .None } }
+        now.url = base.own(url)
+        j.set_entry(move now)
+    }
+    put_journal(mut h, doc, move j)
+}
+
+/// `pushState`, `replaceState` or a fragment in the current document.
+priv fn journal_write(mut h: Host, url: str, state: Option<WireGraph>, replace: bool) {
+    let doc = h.at
+    let context = context_of(h, doc)
+    let e = Showing { context, url: base.own(url), doc, manual: h.view.manual_scroll }
+    if state is .Some(g) { e.has_state = true; e.state = g.clone() }
+    let j = take_journal(mut h, doc)
+    if j.entry(context, j.at).is_none() { j.first.push(Showing { context, url: h.doc.url.clone(), doc }) }
+    if replace { j.set_entry(move e) } else { j.push_entry(move e) }
+    put_journal(mut h, doc, move j)
+}
+
+/// Every document of window `from` is gone and it goes on as window `to`.
+priv fn journal_reset(mut h: Host, from: u32, to: u32) {
+    let j = h.journals.remove(from) ?? return
+    h.journals = Map.new()
+    for i in 0..j.first.len() { forget_document(mut j.first[i], from, to) }
+    for i in 0..j.steps.len() { forget_document(mut j.steps[i], from, to) }
+    j.first.retain { e => e.context != NO_SLOT }
+    h.journals.insert(to, move j)
+}
+
+priv fn forget_document(mut e: Showing, from: u32, to: u32) {
+    e.context = if e.context == from { to } else { NO_SLOT }
+    e.doc = NO_SLOT
+    if e.context == NO_SLOT { e.form.clear() }
+}
+
+/// `history.length` for every document of the window.
+priv fn journal_length(h: Host) -> u32 {
+    if h.journals.get_view(h.window_of(h.at)) is .Some(j) { j.steps.len().to_u32() + 1 } else { 1 }
+}
+
+// What a client sees of it
+
+/// The address the page itself has at each step, and the step it's at.
+pub fn Host.page_history(h: Host, window: u32) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let .Some(j) = h.journals.get_view(window) else { return ([], 0) }
+    for i in 0..=j.steps.len() { out.push(if j.entry(window, i) is .Some(e) { e.url.clone() } else { "about:blank" }) }
+    (out, j.at)
+}
+
+/// The document that shows in a window has this title.
+pub fn Host.name_page(mut h: Host, window: u32, title: str) {
+    let j = h.journals.remove(window) ?? return
+    if j.entry(window, j.at) is .Some(e) { let now = e.to_owned(); now.title = base.own(title); j.set_entry(move now) }
+    h.journals.insert(window, move j)
+}
+pub fn Host.page_titles(h: Host, window: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(j) = h.journals.get_view(window) else { return [] }
+    for i in 0..=j.steps.len() { out.push(if j.entry(window, i) is .Some(e) { e.title.clone() } else { "" }) }
+    out
+}
+
+/// Forget every step but the current one.
+pub fn Host.clear_history(mut h: Host, window: u32) {
+    let j = h.journals.remove(window) ?? return
+    let now: Vec<Showing> = []
+    for e in j.first { if j.entry(e.context, j.at) is .Some(x) { now.push(x.to_owned()) } }
+    h.journals.insert(window, Journal { first: move now })
+}
+
+/// Go `delta` steps, as `history.go` does: once no script runs.
+pub fn Host.travel(mut h: Host, window: u32, delta: i64, by: u32 = NO_SLOT) { h.travels.push((window, delta, by)) }
+
+/// Whether a context still has a place: the page itself, or a frame that's there.
+priv fn has_place(h: Host, context: u32, window: u32) -> bool {
+    if context == NO_SLOT { return false }
+    if context == window { return true }
+    let d = frame_current(h, context)
+    d < h.documents() && !frame_view(h, d).retired
+}
+
+pub fn Page.make_journeys(mut p: Page) { let _ = run_travels(mut p) }
+
+/// Make the journeys that scripts and clients asked for. True when there were any.
+priv fn run_travels(mut p: Page) -> bool {
+    if p.host.travels.is_empty() { return false }
+    let all = std.mem.take(mut p.host.travels)
+    for t in all { journey(mut p, t.0, t.1, t.2) }
+    true
+}
+
+/// Whether the sandbox of document `by` lets it send `context` through the history.
+priv fn may_send(h: Host, by: u32, context: u32, window: u32) -> bool {
+    if by >= h.documents() || !frame_view(h, by).boxed || context_of(h, by) == context { return true }
+    if context == window { return !frame_view(h, by).no_top }
+    is_under(h, frame_current(h, context), by)
+}
+
+priv fn journey(mut p: Page, window: u32, delta: i64, by: u32) {
+    let .Some(j) = p.host.journals.lookup(window) else { return }
+    // Steps of frames that have gone don't count.
+    let to = j.at
+    let left = delta
+    let fits = true
+    while left != 0 {
+        if left < 0 {
+            if to == 0 { fits = false; break }
+            to -= 1
+            if has_place(p.host, j.steps[to].context, window) { left += 1 }
+        } else {
+            if to >= j.steps.len() { fits = false; break }
+            if has_place(p.host, j.steps[to].context, window) { left -= 1 }
+            to += 1
+        }
+    }
+    if !fits || to == j.at { return }
+    let changed: Vec<u32> = []
+    for i in std.num.min(to, j.at)..std.num.max(to, j.at) {
+        let c = j.steps[i].context
+        if has_place(p.host, c, window) && !changed.contains(c) { changed.push(c) }
+    }
+    if changed.any({ c => !may_send(p.host, by, c, window) }) { return }
+    if !ask_pages(mut p, j, changed, window, to) { return }
+    if p.host.journals.index_of_opt(window) is .Some(k) { p.host.journals.with_value_mut(k, { mut x => { x.previous = x.at; x.at = to } }) }
+    for c in changed {
+        let .Some(e) = j.entry(c, to) else { continue }
+        let doc = if c == window { p.host.window_doc(c) } else { frame_current(p.host, c) }
+        if doc == NO_SLOT { continue }
+        arrive_at(mut p, doc, e)
+    }
+}
+
+/// Before anything moves, the documents that go somewhere hear `navigate`, and the page itself may stay. Their
+/// scroll positions are kept with the entries they leave.
+priv fn ask_pages(mut p: Page, j: Journal, changed: [u32], window: u32, to: u64) -> bool {
+    let back = p.host.at
+    let stay = false
+    for c in changed {
+        let .Some(e) = j.entry(c, to) else { continue }
+        let doc = if c == window { p.host.window_doc(c) } else { frame_current(p.host, c) }
+        if doc == NO_SLOT || frame_view(p.host, doc).scripts.realm == NO_SLOT { continue }
+        p.host.enter(doc)
+        journal_scroll(mut p.host)
+        p.host.stay = false
+        let _ = dispatch(mut p, .AskTravel { url: e.url.clone(), slot: if j.own_step(c, to) is .Some(i) { i + 1 } else { 0 }, same: e.doc == doc })
+        if p.host.stay { stay = true }
+        p.host.enter(back)
+        if stay { return false }
+    }
+    true
+}
+/// Remember page state at the entry it shows before a navigation replaces it.
+priv fn journal_scroll(mut h: Host) {
+    save_form_state(mut h)
+    let context = context_of(h, h.at)
+    let p = h.view.scroll
+    let manual = h.view.manual_scroll
+    let j = take_journal(mut h, h.at)
+    if j.entry(context, j.at) is .Some(e) && e.url == h.doc.url && e.doc == h.at && (e.scroll != p || e.manual != manual) {
+        let now = e.to_owned()
+        now.scroll = p
+        now.manual = manual
+        j.set_entry(move now)
+    }
+    put_journal(mut h, h.at, move j)
+}
+
+/// A page that was loaded again goes back to where it was scrolled, unless it does that by itself.
+priv fn reload_scroll(mut h: Host) {
+    let .Some(to) = std.mem.take(mut h.view.scroll_due) else { return }
+    if h.view.manual_scroll || to == h.view.scroll { return }
+    h.layout_for("scroll")
+    apply_reload_scroll(mut h, to)
+}
+
+/// Remember the same snap target as a normal scroll. Retry only if the
+/// document was too small, never to override an intentional snap offset.
+priv fn apply_reload_scroll(mut h: Host, to: base.Point) {
+    let clamped = within_range(h, .Viewport, to)
+    let end = snapped_end(mut h, .Viewport, clamped, false)
+    let _ = scroll_to(mut h, .Viewport, end)
+    if clamped != to { h.view.scroll_pending = .Some(to) }
+}
+
+/// Show entry `e` where document `doc` is: in that document if it was its, else by loading it again.
+priv fn arrive_at(mut p: Page, doc: u32, e: Showing) {
+    let back = p.host.at
+    p.host.enter(doc)
+    if e.doc == doc {
+        let _ = dispatch(mut p, .Traverse { url: e.url.clone(), state: if e.has_state { .Some(e.state.clone()) } else { .None } })
+    } else if e.text is .Some(text) && p.host.view.parent != NO_SLOT {
+        p.host.view.arrival = .Traverse
+        let from = if p.host.doc.base_url.is_empty() { p.host.doc.url.clone() } else { p.host.doc.base_url.clone() }
+        replace_frame(mut p, 0, e.url)
+        p.host.doc.base_url = move from
+        p.host.set_content(text, e.url)
+    } else {
+        p.host.view.refresh = .Some((0.0, e.url.clone(), navigation_source(p.host)))
+        p.host.view.arrival = .Traverse
+    }
+    p.host.enter(back)
+}
+
+/// Only the exact step frozen in the page cache can resume without a navigation.
+pub fn Host.cached_loader(h: Host) -> str {
+    if h.journals.get_view(0) is .Some(j) && j.entry(0, j.at) is .Some(e) { return e.cached.clone() }
+    ""
+}
+
+priv fn mark_cached(mut h: Host, loader: str) {
+    let j = take_journal(mut h, 0)
+    let target = j.at
+    if h.view.arrival is .Traverse && j.previous <= j.steps.len() { j.at = j.previous }
+    if j.entry(0, j.at) is .Some(e) {
+        let now = e.to_owned()
+        now.cached = base.own(loader)
+        j.set_entry(move now)
+    }
+    j.at = target
+    put_journal(mut h, 0, move j)
+}
+
+/// The live journal contains all navigations since parking. Preserve the frozen
+/// tree's frame entries, and rebind the restored top entry to its actual heap.
+priv fn resume_journal(mut live: Host, mut frozen: Host, save: bool) {
+    let j = take_journal(mut live, 0)
+    let old = take_journal(mut frozen, 0)
+    if save { put_journal(mut live, 0, j.clone()) }
+    for e in mut j.first { forget_document(mut e, 0, 0) }
+    for e in mut j.steps { forget_document(mut e, 0, 0) }
+    j.first.retain { e => e.context == 0 }
+    for e in old.first { if e.context != 0 { j.first.push(e.clone()) } }
+    if j.entry(0, j.at) is .Some(e) {
+        let here = e.to_owned()
+        here.doc = 0
+        here.cached = ""
+        j.set_entry(move here)
+    }
+    frozen.view.arrival = .Auto
+    put_journal(mut frozen, 0, move j)
+}
+
+/// The current document goes to another of its entries.
+priv fn traverse_here(mut rt: js.Runtime, url: str, state: Option<WireGraph>) {
+    rt.host.view.restore = state.clone()
+    commit_travel(mut rt, url)
+}
+
+priv fn drop_state(mut rt: js.Runtime) {
+    if rt.host.platform.realm.nav.state is .Some(r) { rt.unroot(r) }
+    rt.host.platform.realm.nav.state = .None
+}
+
+/// `history.state`: read from the data on first use.
+priv fn current_state(mut rt: js.Runtime) -> js.Value {
+    if rt.host.platform.realm.nav.state is .Some(r) { return rt.rooted(r) }
+    let v = js.NULL
+    if move (std.mem.replace(mut rt.host.view.restore, Option<WireGraph>.None)) is .Some(g) {
+        let graph = move g
+        v = wire_decode(mut rt, mut graph) catch { js.Throw { .. } => js.NULL }
+    }
+    rt.host.platform.realm.nav.state = .Some(rt.root(v))
+    v
+}
+
+priv fn fire_popstate(mut rt: js.Runtime) {
+    let state = current_state(mut rt)
+    let e = PopStateEvent_new(mut rt, "popstate", PopStateEventInit { state })
+    let _ = dispatch_event(mut rt, WINDOW, e, true)
+}

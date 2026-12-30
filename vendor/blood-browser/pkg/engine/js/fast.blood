@@ -1,0 +1,321 @@
+namespace js
+
+/// Binary RHS: registers 0..127 as-is, nonnegative integer literals
+/// biased by 128, constants with bit 30 and larger registers with bit
+/// 31 set (wide form).
+priv fn rhs_reg(r: u32) -> u32 { if r < 128 { r } else { r | 0x8000_0000 } }
+
+@inline(never)
+priv fn operand(rt: Runtime, base: u32, c: u32) -> Value {
+    if c < 128 { return rt.stack[base + c] }
+    if c < RHS_CONST { return Value.int((c - 128).to_i32()) }
+    if c < 0x8000_0000 { return rt.consts[c & ~RHS_CONST] }
+    rt.stack[base + (c & 0x7FFF_FFFF)]
+}
+
+@inline(never)
+priv fn step_slow(mut rt: Runtime, v: Value, op: u32) -> Value fails { Throw } {
+    let x = rt.to_numeric(v)?
+    let one = if x.is_bigint() { rt.new_bigint(false, [1]) } else { Value.int(1) }
+    binary(mut rt, op, x, one)?
+}
+
+/// Summarize the complete straight-line bytecode ARG* [LOAD] BIN RET
+/// for numeric callbacks. Pack the operation and two argument numbers
+/// (128..255 are immediate 0..127). This is only a fast entry: no
+/// rewriting, speculation across calls, or change to generic bytecode.
+priv fn numeric_leaf(code: [u32], values: [Value], first: u32) -> u32 {
+    let i: u64 = 0
+    while i < code.len() && code[i] & 255 == ARG {
+        // Consecutive locals only; no duplicate params or destructuring.
+        if i >= 8 || (code[i] >> 8) != ((i.to_u32() + 5) | (i.to_u32() << 8)) { return 0 }
+        i += 1
+    }
+    let argc = i.to_u32()
+    if argc == 0 { return 0 }
+    let reg = NIL
+    let literal: u32 = 0
+    if i < code.len() && code[i] & 127 == LOAD {
+        let ins = code[i]
+        reg = (ins >> 8) & 255
+        let index = ins >> 16
+        i += 1
+        if ins & 128 != 0 {
+            if i + 3 > code.len() { return 0 }
+            reg = code[i]
+            index = code[i + 1] | (code[i + 2] << 8)
+            i += 3
+        }
+        if index < first || index - first >= values.len() { return 0 }
+        let v = values[index - first]
+        if !v.is_int() || v.ix() >= 128 { return 0 }
+        literal = v.ix() + 128
+    }
+    if i + 2 > code.len() { return 0 }
+    let ins = code[i]
+    let op = ins & 255
+    if op < BIN || op >= BIN + 20 || code[i + 1] != (RET | (ins & 0xFF00)) { return 0 }
+    let b = (ins >> 16) & 255
+    let c = ins >> 24
+    let x = if b == reg { literal } else if b >= 5 && b < 5 + argc { b - 5 } else { return 0 }
+    let y = if c >= 128 { c } else if c == reg { literal } else if c >= 5 && c < 5 + argc { c - 5 } else { return 0 }
+    op | (x << 8) | (y << 16)
+}
+
+@inline
+priv fn leaf_value(leaf: u32, args: [Value]) -> Value {
+    let a = (leaf >> 8) & 255
+    let b = leaf >> 16
+    let x = if a >= 128 { Value.int((a - 128).to_i32()) } else if a < args.len() { args[a] } else { return EMPTY }
+    let y = if b >= 128 { Value.int((b - 128).to_i32()) } else if b < args.len() { args[b] } else { return EMPTY }
+    // Keep the leaf path as cheap as the generic binary fast path.  Small
+    // integers are especially common in framework counters and loop helpers;
+    // preserving their tagged representation avoids two double conversions
+    // and an allocation-free-but-still-expensive numeric dispatch.
+    let op = (leaf & 255) - BIN
+    if x.is_int() && y.is_int() && op < 2 {
+        let a = x.as_int().to_i64()
+        let b = y.as_int().to_i64()
+        let n = if op == 0 { a + b } else { a - b }
+        if n.to_i32().to_i64() == n { return Value.int(n.to_i32()) }
+        return Value.double(n.to_f64())
+    }
+    if !x.is_number() || !y.is_number() { return EMPTY }
+    numeric(op, x.as_num(), y.as_num())
+}
+
+/// Keep mutating and otherwise unsupported callbacks off the scratch
+/// path entirely, instead of trying part of the body on every element.
+priv fn simple_callback(code: [u32], prefix: u32, regs: u32) -> bool {
+    if prefix == 0 || regs > 16 || code.len() > prefix + 32 { return false }
+    let i = prefix
+    while i < code.len() {
+        let w = code[i]
+        let op = w & 127
+        if !(op is MOV | LOAD | SCOPED | GET | RET | JT | JF | JFCMP | JMP) && (op < BIN || op >= BIN + 20) { return false }
+        i += if w & 128 == 0 { 1 } else { 4 }
+    }
+    true
+}
+
+/// A frequent comparator is two live own fields, subtraction and an
+/// optional tie-breaker. Skip only a branch straight to the matching RET;
+/// replay ties, type changes, accessors and all other shapes normally.
+priv fn compare_sites(rt: Runtime, pc: u32, end: u32, first: u32) -> Option<(u32, u32, bool)> {
+    if pc > end || end-pc < 4 { return .None }
+    let l = rt.code[pc]
+    let r = rt.code[pc+1]
+    let sub = rt.code[pc+2]
+    let a = (l >> 8) & 255
+    let b = (r >> 8) & 255
+    if (l & 0xFF00FF) != (GET | (5 << 16)) || (r & 0xFF00FF) != (GET | (6 << 16)) ||
+        a == 6 || a == b || b >= 128 || (sub & 0xFFFF00FF) != ((BIN+1) | (a << 16) | (b << 24)) { return .None }
+    let ret = RET | (sub & 0xFF00)
+    let tie = rt.code[pc+3] != ret
+    if tie {
+        if end-pc < 8 || rt.code[pc+3] != (JT | 128) || rt.code[pc+4] != ((sub >> 8) & 255) { return .None }
+        let target = rt.code[pc+5]
+        if target < pc+7 || target >= end || rt.code[target] != ret { return .None }
+    }
+    .Some((first+(l >> 24), first+(r >> 24), tie))
+}
+
+priv fn compare_fields(rt: Runtime, pc: u32, end: u32, first: u32, args: [Value]) -> Value {
+    let .Some(sites) = compare_sites(rt, pc, end, first) else { return EMPTY }
+    let tie = sites.2
+    let x = field_slot(rt, args[0], sites.0)
+    let y = field_slot(rt, args[1], sites.1)
+    if x == 0 || y == 0 { return EMPTY }
+    let left = rt.val(x)
+    let right = rt.val(y)
+    if !left.is_int() || !right.is_int() || (tie && left == right) { return EMPTY }
+    Value.num(left.as_int().to_f64() - right.as_int().to_f64())
+}
+
+/// Short callbacks from native iterators. Execute the existing bytecode
+/// in scratch registers, without publishing another argument window or
+/// interpreter entry. Only reads and numeric operations: a miss can
+/// restart at the beginning, even after a branch. No backward edges.
+@inline(never)
+priv fn callback_value(rt: Runtime, n: u32, f: Value, args: [Value]) -> Value {
+    // Only simple, synchronous functions get an ARG prefix. Registers
+    // 1..4 (environment, this, callee and new.target) stay unavailable.
+    let prefix = rt.funcs[n].prefix.to_u32()
+    if prefix > args.len() { return EMPTY }
+    let pc = rt.funcs[n].start + prefix
+    let end = rt.funcs[n].end
+    if prefix == 2 && end-pc >= 4 && (rt.code[pc] & 255) == GET {
+        let v = compare_fields(rt, pc, end, rt.funcs[n].first_site, args)
+        if !v.is_empty() { return v }
+    }
+    let r: [Value; 16] = [EMPTY; 16]
+    r[0] = UNDEFINED
+    for i in 0u32..prefix { r[5 + i] = args[i] }
+    while pc < end {
+        let w = rt.code[pc]
+        pc += 1
+        let op = w & 127
+        let a = (w >> 8) & 255
+        let b = (w >> 16) & 255
+        let c = w >> 24
+        if w & 128 != 0 {
+            a = rt.code[pc]
+            b = rt.code[pc + 1]
+            c = rt.code[pc + 2]
+            pc += 3
+        }
+        if op == RET { return r[a] }
+        if op == MOV { r[a] = r[b] }
+        else if op == LOAD { r[a] = rt.consts[b | (c << 8)] }
+        else if op == SCOPED {
+            let at = env_slot(rt, scope_out(rt, rt.hidden(f, 1), b), c)
+            r[a] = rt.val(at)
+            if r[a].is_empty() { return EMPTY } // TDZ
+        } else if op == GET {
+            let at = field_slot(rt, r[b], rt.funcs[n].first_site + c)
+            if at == 0 { return EMPTY }
+            r[a] = rt.val(at)
+        } else if op == JMP {
+            if b < pc { return EMPTY }
+            pc = b
+        } else if op == JT || op == JF {
+            if b < pc || r[a].is_empty() { return EMPTY }
+            if rt.truthy(r[a]) == (op == JT) { pc = b }
+        } else if op == JFCMP || (op >= BIN && op < BIN + 20) {
+            let x = if op == JFCMP { r[a] } else { r[b] }
+            let y = if c < 16 { r[c] } else if c >= 128 && c < RHS_CONST { Value.int((c - 128).to_i32()) }
+                else if c >= RHS_CONST && c < 0x8000_0000 { rt.consts[c ^ RHS_CONST] } else { return EMPTY }
+            if !x.is_number() || !y.is_number() { return EMPTY }
+            if op == JFCMP {
+                if b < pc { return EMPTY }
+                if numeric(w >> 24, x.as_num(), y.as_num()) == FALSE { pc = b }
+            } else { r[a] = numeric(op - BIN, x.as_num(), y.as_num()) }
+        } else { return EMPTY }
+    }
+    EMPTY
+}
+
+/// Only a normal object adding a plain inline slot, with no inherited
+/// descriptor anywhere on the chain. Watch even the last prototype so
+/// adding a setter or a read-only property invalidates the transition.
+priv fn cache_transition(mut rt: Runtime, site: u32, before: u32, after: u32, key: Key) {
+    let s = rt.shapes[before]
+    if s.flags & (SF_DICT | SF_NO_EXTEND) != 0 || s.hidden != 0 || s.count >= s.inline_slots || key.is_index() { return }
+    if find_transition(rt, before, key.bits, PLAIN) != after { return }
+    let at = s.proto
+    for _ in 0..8 {
+        if at == 0 {
+            remember_method(mut rt.sites[site], rt.epoch)
+            rt.sites[site].inherited = before
+            rt.sites[site].holder = 0
+            rt.sites[site].slot = after
+            rt.sites[site].epoch = rt.epoch
+            return
+        }
+        if is_exotic(rt.kind_of(at)) || rt.heap[at] & HF_LAZY != 0 { return }
+        let shape = rt.shape_of(at)
+        if rt.find_prop(shape, key) != NIL { return }
+        rt.heap[at] |= HF_WATCHED
+        at = rt.shapes[shape].proto
+    }
+}
+
+/// Immutable non-dictionary shapes keep their table prefix alive through
+/// GC. When the prototype contributes no keys, that prefix itself is the
+/// snapshot; the high 16 bits of the raw payload hold the next position.
+priv fn enumeration_shape(rt: Runtime, src: Value) -> u32 {
+    if rt.class_of(src) != CLASS_OBJECT || rt.elems(src.ix()) != 0 { return 0 }
+    let shape = rt.shape_of(src.ix())
+    let s = rt.shapes[shape]
+    if s.flags & (SF_DICT | SF_INDEXES) != 0 || s.count > 65535 { return 0 }
+    if s.proto != 0 {
+        if s.proto != rt.proto(P_OBJECT).ix() || rt.elems(s.proto) != 0 { return 0 }
+        let parent = rt.shapes[rt.shape_of(s.proto)]
+        if parent.proto != 0 || parent.count > 64 { return 0 }
+        for i in 0u32..parent.count {
+            let p = rt.tables[parent.table].props[i]
+            if p.key != 0 && p.flags & ENUMERABLE != 0 { return 0 }
+        }
+    }
+    for i in 0u32..s.count {
+        let p = rt.tables[s.table].props[i]
+        if p.flags & ENUMERABLE == 0 || p.key >> 48 != TAG_STRING { return 0 }
+    }
+    shape
+}
+
+/// Receiver shape + watched chain guarantee the accessor's location,
+/// not its getter or setter. Re-read the pair even on hits. Native
+/// accessors get a rooted scratch window, including through reentry.
+priv fn accessor_hit(mut rt: Runtime, site: u32, o: Value, x: Value, get: bool, strict: bool) -> Value fails { Throw } {
+    let at = rt.sites[site].holder
+    let pair = rt.heap[if rt.sites[site].slot == OWN_ACCESS { own_address(rt, o.ix(), at) } else { at }].to_u32()
+    let f = Value { bits: rt.heap[pair + (if get { 1 } else { 2 })] }
+    if f.is_undefined() {
+        if !get && strict { let name = rt.key_text(rt.sites[site].key); fail rt.type_error("Cannot assign to read only property '$name' of object") }
+        return UNDEFINED
+    }
+    call_accessor(mut rt, f, o, x, get)?
+}
+
+/// The getter `f` of `o`, for a name that was found without looking.
+priv fn call_getter(mut rt: Runtime, f: Value, o: Value) -> Value fails { Throw } {
+    if f.is_undefined() { UNDEFINED } else { call_accessor(mut rt, f, o, UNDEFINED, true)? }
+}
+
+priv fn call_accessor(mut rt: Runtime, f: Value, o: Value, x: Value, get: bool) -> Value fails { Throw } {
+    if !f.is_object() || (rt.heap[f.ix()] >> 32).to_u8() != CLASS_NATIVE {
+        if get && rt.class_of(f) == CLASS_FUNCTION {
+            // The getters of a bundle's exports only read a variable.
+            let n = rt.heap[f.ix() + 2].to_u32()
+            let at = rt.top
+            if rt.funcs[n].expression.op != 0 && rt.units[rt.funcs[n].unit].realm == rt.realm && at.to_u64() + 2 <= rt.max_stack {
+                rt.reserve_stack(at + 2)
+                rt.stack[at] = f
+                rt.stack[at + 1] = o
+                let v = inline_expr(mut rt, n, f, at, 0)
+                if !v.is_empty() { record_hit(mut rt, n); return v }
+            }
+        }
+        if get { return rt.call(f, o, [])? }
+        return rt.call(f, o, [x])?
+    }
+    let top = rt.top
+    let argc: u32 = if get { 0 } else { 1 }
+    if top.to_u64() + 2 + argc.to_u64() > rt.max_stack {
+        rt.terminated = true
+        fail rt.range_error("Maximum call stack size exceeded")
+    }
+    // Match the native window's resource and realm checks. Only skip
+    // building that window for reads which cannot allocate or run code.
+    let raw = rt.heap[f.ix() + 2]
+    if get && rt.class_of(o) == CLASS_TYPED_ARRAY && quick_number(rt, f) == Q_TYPED_LENGTH { return Value.uint(typed_length(rt, o)) }
+    if get && raw & (NATIVE_NODE_GETTER.to_u64() << 36) != 0 &&
+        !rt.worlds && rt.realm == rt.host.bindings.realm && raw >> 40 == rt.realm.to_u64() &&
+        rt.depth < rt.max_depth && rt.fuel > 4 && !rt.terminated && !rt.out_of_memory &&
+        rt.live_bytes + rt.debt <= rt.heap_limit {
+        let v = web.node_projection(mut rt, o, rt.heap[f.ix() + 4].to_u32())
+        if !v.is_empty() {
+            rt.fuel -= 4
+            rt.ret = UNDEFINED
+            return v
+        }
+    }
+    rt.top = top + 2 + argc
+    defer { rt.top = top }
+    if rt.top > rt.stack.len() { rt.reserve_stack(rt.top) }
+    rt.stack[top] = f
+    rt.stack[top + 1] = o
+    if !get { rt.stack[top + 2] = x }
+    native_window(mut rt, f, top + 2, argc)?
+}
+
+priv fn method_lookup(mut rt: Runtime, site: u32, receiver: Value) -> Value fails { Throw } {
+    let at = cached_slot(mut rt, site, receiver, true)
+    if at == NIL { return accessor_hit(mut rt, site, receiver, UNDEFINED, true, false)? }
+    if at != 0 { return rt.val(at) }
+    let key = rt.sites[site].key
+    let value = rt.get(receiver, key)?
+    fill_site(mut rt, site, receiver, true)
+    value
+}

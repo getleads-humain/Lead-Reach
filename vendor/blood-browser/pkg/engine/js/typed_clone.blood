@@ -1,0 +1,151 @@
+/// Structured clone for JS values. Record each object before traversing
+/// its children. Delay detaching transfers until the whole graph succeeds.
+namespace js
+
+priv fn install_clone(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: clone_dispatch })
+    let f = rt.new_native(m, 0, "structuredClone", 1)
+    rt.define_global("structuredClone", f)
+}
+
+priv fn clone_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = clone_call(mut rt, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = result
+    true
+}
+
+priv fn clone_error(mut rt: Runtime) -> Throw {
+    let err = rt.new_error(P_ERROR, "Value could not be cloned")
+    let name = rt.str("DataCloneError")
+    rt.define_flags(err, js.sym.NAME, name, HIDDEN)
+    Throw { v: err }
+}
+
+priv fn clone_call(mut rt: Runtime, a: Args) -> Value fails { Throw } {
+    if a.argc == 0 { fail rt.type_error("structuredClone requires a value") }
+    let opts = rt.arg(a, 1)
+    let list = if opts.is_nullish() { UNDEFINED } else { rt.get_str(opts, "transfer")? }
+    let transfer: Vec<Value> = if list.is_undefined() { [] } else { rt.iterate_to_vec(list)? }
+    let set: Set<u32> = []
+    for buffer in transfer {
+        if rt.class_of(buffer) != CLASS_ARRAY_BUFFER || rt.hidden(buffer, 2) == TRUE
+            || detached(rt, buffer) || immutable_buffer(rt, buffer) || wasm_locked(rt, buffer) || !set.insert(buffer.ix()) { fail clone_error(mut rt) }
+    }
+    let copy = structured_clone(mut rt, rt.arg(a, 0))?
+    for buffer in transfer { if detached(rt, buffer) { fail clone_error(mut rt) } }
+    for buffer in transfer { detach_buffer(mut rt, buffer) }
+    copy
+}
+
+pub fn structured_clone(mut rt: Runtime, value: Value) -> Value fails { Throw } {
+    rt.no_gc += 1
+    defer { rt.no_gc -= 1 }
+    let seen: Map<u32, Value> = []
+    clone_value(mut rt, value, mut seen)?
+}
+
+priv fn clone_value(mut rt: Runtime, x: Value, mut seen: Map<u32, Value>) -> Value fails { Throw } {
+    if x.is_symbol() { fail clone_error(mut rt) }
+    if !x.is_object() { return x }
+    if seen.lookup(x.ix()) is .Some(v) { return v }
+    if rt.nesting >= MAX_DATA_NESTING { fail rt.range_error("Maximum call stack size exceeded") }
+    rt.nesting += 1
+    defer { rt.nesting -= 1 }
+    let class = rt.class_of(x)
+    let v = match class {
+        CLASS_ARRAY => rt.new_array_sized(rt.array_len(x.ix()))
+        CLASS_OBJECT => rt.new_object()
+        CLASS_MAP | CLASS_SET => ordered_new(mut rt, rt.proto(if class == CLASS_MAP { P_MAP } else { P_SET }), class)
+        CLASS_STRING | CLASS_BOOLEAN | CLASS_BIGINT | CLASS_NUMBER => rt.to_object(rt.hidden(x, 0))?
+        CLASS_DATE => {
+            let d = rt.new_object_with(rt.proto(P_DATE), CLASS_DATE, 1)
+            rt.set_hidden(d, 0, rt.hidden(x, 0))
+            d
+        }
+        CLASS_REGEXP => rt.new_regexp(rt.hidden(x, 0), rt.hidden(x, 1))?
+        CLASS_ERROR => {
+            let message = rt.get(x, js.sym.MESSAGE)?
+            let text = rt.to_text(message)?
+            let name = rt.get(x, js.sym.NAME)?
+            let which = match rt.to_text(name)? {
+                "TypeError" => P_TYPE_ERROR, "RangeError" => P_RANGE_ERROR, "SyntaxError" => P_SYNTAX_ERROR
+                "ReferenceError" => P_REFERENCE_ERROR, "EvalError" => P_EVAL_ERROR, "URIError" => P_URI_ERROR
+                _ => P_ERROR
+            }
+            rt.new_error(which, text)
+        }
+        CLASS_ARRAY_BUFFER => {
+            if detached(rt, x) { fail clone_error(mut rt) }
+            if rt.hidden(x, 2) == TRUE {
+                // A raw (non-int) backing index makes this a non-owning
+                // alias to the GC. Slot 3 roots the owning buffer instead.
+                let owner = shared_owner(rt, x)
+                let alias = rt.new_object_with(rt.proto(P_SHARED_ARRAY_BUFFER), CLASS_ARRAY_BUFFER, 4)
+                rt.set_hidden(alias, 0, Value.raw(rt.hidden(owner, 0).ix().to_u64()))
+                rt.set_hidden(alias, 1, rt.hidden(owner, 1))
+                rt.set_hidden(alias, 2, TRUE)
+                rt.set_hidden(alias, 3, owner)
+                alias
+            } else {
+                let b = new_buffer(mut rt, rt.proto(P_ARRAY_BUFFER), buffer_size(rt, x), rt.hidden(x, 1), false)?
+                copy_buffer(mut rt, b, x, 0)
+                if immutable_buffer(rt, x) { rt.set_hidden(b, 3, TRUE) }
+                b
+            }
+        }
+        CLASS_DATA_VIEW | CLASS_TYPED_ARRAY => {
+            if view_span(rt, x).is_none() { fail clone_error(mut rt) }
+            let b = clone_value(mut rt, rt.hidden(x, 0), mut seen)?
+            let kind = rt.hidden(x, 3).ix()
+            let data = class == CLASS_DATA_VIEW
+            let proto = rt.proto(if data { P_DATA_VIEW } else { P_INT8_ARRAY + kind })
+            new_view(mut rt, proto, b, rt.hidden(x, 1).as_num().to_u64(), rt.hidden(x, 2), kind, data)?
+        }
+        _ => fail clone_error(mut rt)
+    }
+    seen.insert(x.ix(), v)
+    if class == CLASS_MAP || class == CLASS_SET {
+        // Snapshot the insertion log before cloning children: a getter
+        // reached through a key could mutate or clear the collection.
+        let entries: Vec<(Value, Value)> = []
+        let cursor = OrderedCursor {}
+        loop {
+            let at = ordered_next(rt, x, mut cursor)
+            if at == 0 { break }
+            entries.push((rt.val(at), rt.val(at + 1)))
+        }
+        for item in entries {
+            let k = clone_value(mut rt, item.0, mut seen)?
+            let val = if class == CLASS_SET { k } else { clone_value(mut rt, item.1, mut seen)? }
+            ordered_insert(mut rt, v, k, val)?
+        }
+    }
+    if class == CLASS_OBJECT || class == CLASS_ARRAY {
+        let keys = enumerable_names(mut rt, x)?
+        for k in keys {
+            let child = rt.get(x, k)?
+            let copy = clone_value(mut rt, child, mut seen)?
+            rt.define(v, k, copy)
+            if rt.debt >= rt.heap_limit { rt.poll()? }
+        }
+    }
+    v
+}
+
+priv fn shared_owner(rt: Runtime, b: Value) -> Value {
+    if rt.hidden(b, 0).is_int() { b } else { rt.hidden(b, 3) }
+}
+
+/// Keys and values of a Map, or the members of a Set twice, in order and without running a script.
+pub fn Runtime.collection_entries(rt: Runtime, x: Value) -> Vec<(Value, Value)> {
+    let out: Vec<(Value, Value)> = []
+    let class = rt.class_of(x)
+    if class != CLASS_MAP && class != CLASS_SET { return out }
+    let cursor = OrderedCursor {}
+    loop {
+        let at = ordered_next(rt, x, mut cursor)
+        if at == 0 { break }
+        out.push((rt.val(at), rt.val(at + 1)))
+    }
+    out
+}

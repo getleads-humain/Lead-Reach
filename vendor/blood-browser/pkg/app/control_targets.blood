@@ -1,0 +1,60 @@
+namespace app
+
+/// Run before the initial navigation so script-created popups and tabs
+/// created by clients inherit the same policies and event subscriptions.
+priv fn driver_opened(mut f: Front, d: u64, t: u32) needs { std.sys.Poll, Sys } {
+    let _ = control_session(mut f,t)
+    if f.drivers[d].foreground == "" { f.drivers[d].foreground = f.targets[t].id.clone() }
+    let win = client_window(f,d,t)
+    window_update(mut f,d,win)
+    net_setup(mut f,d,t)
+    if !f.drivers[d].headers.is_empty() { send_extra_headers(mut f,d,t) }
+    apply_overrides(mut f,d,t)
+    install_preloads(mut f,d,t)
+    let data = context_info(f.targets[t],f.drivers[d],"null")
+    bidi_emit(mut f,t.to_u64(),"browsingContext.contextCreated",data)
+}
+
+/// The front recycles target slots. Remove every reference before that slot
+/// can point at a different page, possibly even in a different session.
+priv fn driver_closed(mut f: Front, t: u32) needs { std.sys.Clock, std.sys.Poll, Sys } {
+    if f.targets[t].addon != "" { return }
+    let idx = f.drivers.find_index({ d => d.contexts.contains(f.targets[t].ctx) })
+    if idx is .Some(d) {
+        let inside: Vec<str> = [f.targets[t].id.clone()]
+        for frame in f.drivers[d].frames { if frame.t == t { inside.push(frame.id.clone()) } }
+        let ended: Vec<str> = []
+        for w in f.drivers[d].worlds { if w.t == t { ended.push(w.id.clone()) } }
+        ended.reverse()
+        for realm in ended { bidi_emit(mut f,t.to_u64(),"script.realmDestroyed","{\"realm\":${q(realm)}}") }
+        let data = tree_item(f,d,t.to_u64(),f.targets[t].id,32,true) ?? context_info(f.targets[t],f.drivers[d],"[]")
+        bidi_emit(mut f,t.to_u64(),"browsingContext.contextDestroyed",data)
+        for id in inside { end_navigation(mut f,d,t.to_u64(),id) }
+        f.drivers[d].frames.retain { frame => frame.t != t }
+        f.drivers[d].worlds.retain { world => world.t != t }
+        f.drivers[d].traffic.retain { record => record.t != t }
+        let tab = f.targets[t].id.clone()
+        f.drivers[d].log_buffer.retain { log => log.context != tab }
+        f.drivers[d].navigating.retain { n => n.context != tab }
+        f.drivers[d].overrides.retain { o => o.tab != tab }
+        f.drivers[d].headers.retain { h => h.tab != tab }
+        f.drivers[d].windows.retain { win => win.t != t }
+        if f.drivers[d].foreground == tab {
+            f.drivers[d].foreground = ""
+            if !f.drivers[d].windows.is_empty() {
+                let next = f.drivers[d].windows[0].t
+                activate_driver_tab(mut f,d,next)
+            }
+        }
+        f.drivers[d].transfers.retain { file => file.t != t }
+    }
+    while f.calls.find_index({ x => x.target == t }) is .Some(i) {
+        let call = f.calls.swap_remove(i) ?? break
+        if call.frames { page_adopted(mut f, call); continue }
+        if call.batch != 0 { f.calls.retain { other => other.batch != call.batch } }
+        if f.peers[call.peer].tag == call.tag { 
+            let bidi = f.peers[call.peer].bidi && !call.input
+            driver_fail(mut f,call.peer,call.client,if bidi { wd_error("unknown error","Browsing context was closed") } else { no_window() })
+        }
+    }
+}

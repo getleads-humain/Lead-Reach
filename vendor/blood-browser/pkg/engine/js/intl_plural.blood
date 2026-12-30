@@ -1,0 +1,81 @@
+namespace js
+
+priv fn ic_rules(c: IC) -> str {
+    if ic(c,"type") == "ordinal" { ic_ordinal(c.id) } else { ic_cardinal(c.id) }
+}
+
+// CLDR operands required by the selected locales. Integer relations use
+// exact low decimal digits even if the formatted integer exceeds 2^53.
+priv fn ic_relation(s: str, integer: i64, visible: i64, fraction: i64, exponent: i64) -> bool {
+    let p = s.split(" ")
+    let n = match p[0] {
+        "i" | "n" => integer
+        "v" => visible
+        "f" | "t" => fraction
+        "e" => exponent
+        _ => 0i64
+    }
+    if p.len() == 5 { n %= std.num.parse_i64(p[2]) ?? 1 }
+    let negative = p[p.len()-2] == "!="
+    if p[0] == "n" && fraction != 0 { return negative }
+    for bounds in p[p.len()-1].split(",") {
+        let pair = bounds.split("..")
+        let lo = std.num.parse_i64(pair[0]) ?? 0
+        let hi = std.num.parse_i64(pair[pair.len()-1]) ?? lo
+        if n >= lo && n <= hi { return !negative }
+    }
+    negative
+}
+
+priv fn ic_category(c: IC, r: ICRounded) -> str {
+    let n: i64 = 0
+    for ch in r.whole.chars() {
+        n = n*10+(ch-'0').to_i64()
+        if n >= 2000000 { n = 1000000+n%1000000 }
+    }
+    let f: i64 = 0
+    for ch in r.fraction.chars() {
+        f = f*10+(ch-'0').to_i64()
+        if f >= 2000000 { f = 1000000+f%1000000 }
+    }
+    let exponent = if ic(c,"notation") == "compact" { ic_magnitude(c,r.whole.len().to_i64()-1).0 } else { 0i64 }
+    for entry in ic_rules(c).split("|") {
+        let parts = entry.split(":")
+        if parts[0] == "other" { break }
+        for term in parts[1].split(" or ") {
+            let ok = for rel in term.split(" and ") {
+                if !ic_relation(rel,n,r.fraction.len().to_i64(),f,exponent) { break false }
+            } else { true }
+            if ok { return parts[0].clone() }
+        }
+    }
+    "other"
+}
+
+priv fn ic_variant(pattern: str, category: str) -> str {
+    let p = pattern.split("~")
+    if category == "other" { return p[0].clone() }
+    for i in 1..p.len() {
+        if p[i].byte(0) == category.byte(0) { return base.own(p[i][1..]) }
+    }
+    p[0].clone()
+}
+
+priv fn ic_plural(mut rt: Runtime, c: IC, x: Value, y: Value, range: bool) -> Value fails { Throw } {
+    if range && (x.is_undefined() || y.is_undefined()) { fail rt.type_error("Missing range endpoint") }
+    let a = ic_input(mut rt,x)?
+    let b = if range { ic_input(mut rt,y)? } else { a.clone() }
+    if range && (a.special == "nan" || b.special == "nan") { fail rt.range_error("Invalid range") }
+    if b.special != "" { return rt.str("other") }
+    let r = ic_round(c,b,0)
+    let cat = ic_category(c,r)
+    if !range { return rt.str(cat) }
+    let left = ic_round(c,a,0)
+    if left.whole == r.whole && left.fraction == r.fraction && a.neg == b.neg { return rt.str(cat) }
+    let pair = "${ic_category(c,left)}-$cat"
+    for rule in ic_ranges(c.id).split("|") {
+        let parts = rule.split(":")
+        if parts.len() == 2 && parts[0] == pair { return rt.str(parts[1]) }
+    }
+    rt.str("other")
+}

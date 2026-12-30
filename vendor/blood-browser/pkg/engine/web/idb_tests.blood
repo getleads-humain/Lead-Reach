@@ -1,0 +1,168 @@
+namespace web
+
+test "indexedDB keys are ordered lexicographically with open bounds and validated" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, "indexedDB.cmp(-2,-1)===-1 && indexedDB.cmp(-0,0)===0 && indexedDB.cmp([1,'x'],[1])===1 && IDBKeyRange.bound(1,3,true,false).includes(3) && !IDBKeyRange.lowerBound('a',true).includes('a')")? == js.TRUE
+    assert win_eval(mut rt, "var bad=false;try{indexedDB.cmp(NaN,1)}catch(e){bad=e.name==='DataError'}bad")? == js.TRUE
+}
+
+test "IndexedDB creates stores on upgrade and returns sorted cursors and index values" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, "var open=indexedDB.open('db',2), seq='', hit, committed=false; open.onupgradeneeded=function(e){var store=open.result.createObjectStore('books',{keyPath:'id',autoIncrement:true}); store.createIndex('byName','name'); store.add({name:'b'});store.add({name:'a'})};open.onsuccess=function(){var t=open.result.transaction('books');var store=t.objectStore('books');var req=store.index('byName').openCursor();req.onsuccess=function(){var c=req.result;if(c){seq+=c.value.id; c.continue()}}; var read=store.get(1);read.onsuccess=function(){hit=read.result.name};t.oncomplete=function(){committed=true}}")?
+    rt.collect()
+    rt.run_jobs()?
+    assert win_eval(mut rt, "seq==='21' && hit==='b' && committed && open.result.version===2")? == js.TRUE
+}
+
+test "IndexedDB transaction abort restores prior values and key generator" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, "var open=indexedDB.open('db'), count=-1;open.onupgradeneeded=function(){open.result.createObjectStore('s',{autoIncrement:true}).put('ok')};open.onsuccess=function(){var db=open.result,t=db.transaction('s','readwrite');t.objectStore('s').put('undo');t.onabort=function(){var r=db.transaction('s').objectStore('s').count(); r.onsuccess=function(){count=r.result}};t.abort()}")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "count===1")? == js.TRUE
+}
+
+test "IndexedDB compound paths, renames, record options and unique indexes" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, "var open=indexedDB.open('db'), good=false, duplicate=false;open.onupgradeneeded=function(){var s=open.result.createObjectStore('temp',{keyPath:['x','y']});s.name='data';var idx=s.createIndex('byName','name',{unique:true});idx.name='names';s.add({name:'a',x:'p',y:1});s.add({name:'b',x:'p',y:2});var r=s.put({name:'b',x:'p',y:3});r.onerror=function(e){e.preventDefault();duplicate=true}};open.onsuccess=function(){var s=open.result.transaction('data').objectStore('data');var r=s.index('names').getAllRecords({direction:'prev',count:1});r.onsuccess=function(){var a=r.result;good=a.length===1 && a[0].primaryKey[1]===2 && a[0].key==='b'}}")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "duplicate && good")? == js.TRUE
+}
+
+test "IndexedDB multiEntry deduplicates per row and continuePrimaryKey seeks a duplicate" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, "var open=indexedDB.open('db'), count, out='';open.onupgradeneeded=function(){var s=open.result.createObjectStore('s'); s.createIndex('i','tags',{multiEntry:true});s.put({tags:['a','a','b']},1);s.put({tags:['a']},2);s.put({tags:['a']},3)};open.onsuccess=function(){var i=open.result.transaction('s').objectStore('s').index('i');var n=i.count('a');n.onsuccess=function(){count=n.result};var q=i.openCursor();q.onsuccess=function(){var c=q.result;out+=c.primaryKey;if(c.primaryKey===1)c.continuePrimaryKey('a',3)}}")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "count===3 && out==='13'")? == js.TRUE
+}
+test "IndexedDB listener exceptions abort a transaction even if its error was canceled" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt, false)
+    let _ = win_eval(mut rt, "var open=indexedDB.open('db'), err;open.onupgradeneeded=function(){open.result.createObjectStore('s')};open.onsuccess=function(){var t=open.result.transaction('s','readwrite',{durability:'strict'}),s=t.objectStore('s');s.add(0,1);s.add(1,1);t.onerror=function(e){e.preventDefault();throw Error('abort')};t.onabort=function(){err=t.error.name+t.durability}}")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "err==='AbortErrorstrict'")? == js.TRUE
+}
+
+test "IndexedDB denies opaque origin, protects serialization and rolls back an upgrade immediately" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt,false)
+    rt.host.view.opaque_origin = true
+    assert win_eval(mut rt,"var blocked=false;try{indexedDB.open('db')}catch(e){blocked=e.name==='SecurityError'}blocked")? == js.TRUE
+    rt.host.view.opaque_origin = false
+    let _ = win_eval(mut rt,"var blockedRead='',same=false,gone='',r=indexedDB.open('ok'); r.onupgradeneeded=()=>{let s=r.result.createObjectStore('s'),idx=s.createIndex('i','key');idx.name='new';same=s.index('new')===idx;s.put({get key(){try{s.get(1)}catch(e){blockedRead=e.name}return 'a'}},1);r.transaction.abort();try{s.get(1)}catch(e){gone=e.name}}")?
+    rt.run_jobs()?
+    assert win_eval(mut rt,"blockedRead==='TransactionInactiveError' && same && gone==='InvalidStateError'")? == js.TRUE
+}
+
+test "IDB cursor retains its current row during advance, and indexes file properties" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt,false)
+    let _ = win_eval(mut rt,"var r=indexedDB.open('files'),log='';r.onupgradeneeded=()=>{let s=r.result.createObjectStore('files',{keyPath:'name'});s.add(new File(['1'],'a'));s.add(new File(['2'],'b'))};r.onsuccess=()=>{let req=r.result.transaction('files').objectStore('files').openCursor();req.onsuccess=()=>{let c=req.result;if(c){let f=c.value;c.advance(1);if(c.value===f)log+=c.key}}}")?
+    rt.run_jobs()?
+    assert win_eval(mut rt,"log==='ab'")? == js.TRUE
+}
+
+test "inactive cursor outranks a reverted object store" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt,false)
+    let _ = win_eval(mut rt,"var r=indexedDB.open('db'),err;r.onupgradeneeded=()=>{let s=r.result.createObjectStore('s');s.put(1,1);let q=s.openCursor();q.onsuccess=()=>{let c=q.result;q.transaction.abort();try{c.advance(1)}catch(e){err=e.name}}}")?
+    rt.run_jobs()?
+    assert win_eval(mut rt,"err==='TransactionInactiveError'")? == js.TRUE
+}
+
+test "conflicting transactions run in creation order and do not see aborted keys or generator state" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt,false)
+    let _ = win_eval(mut rt,"""
+        var r=indexedDB.open('orders'),log='',hit;
+        r.onupgradeneeded=()=>r.result.createObjectStore('books',{autoIncrement:true});
+        r.onsuccess=()=>{
+          let db=r.result;
+          let a=db.transaction('books','readwrite');
+          let b=db.transaction('books','readwrite');
+          let c=db.transaction('books','readonly');
+          let item={name:'queued'};
+          let read=c.objectStore('books').get(1);
+          read.onsuccess=()=>{hit=read.result.name;log+='r'};
+          let put=b.objectStore('books').add(item);
+          item.name='modified';
+          put.onsuccess=()=>log+='k'+put.result;
+          b.oncomplete=()=>log+='b';
+          a.objectStore('books').add('rollback').onsuccess=()=>a.abort();
+          a.onabort=()=>log+='a';
+        }
+        """)?
+    rt.collect()
+    rt.run_jobs()?
+    assert win_eval(mut rt,"hit==='queued' && log==='ak1br'")? == js.TRUE
+}
+
+test "disjoint readwrite transactions do not rewind one another on abort" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt,false)
+    let _ = win_eval(mut rt,"""
+        var r=indexedDB.open('parallel'),got=[];
+        r.onupgradeneeded=()=>{r.result.createObjectStore('a');r.result.createObjectStore('b')};
+        r.onsuccess=()=>{
+          const db=r.result, a=db.transaction('a','readwrite'), b=db.transaction('b','readwrite');
+          a.objectStore('a').put('drop',1);
+          b.objectStore('b').put('keep',1).onsuccess=()=>a.abort();
+          const c=db.transaction(['a','b']);
+          for(const name of ['a','b']) {
+            let req=c.objectStore(name).count();
+            req.onsuccess=()=>got.push(req.result);
+          }
+        }
+        """)?
+    rt.run_jobs()?
+    assert win_eval(mut rt,"got.join()==='0,1'")? == js.TRUE
+}
+
+test "waiting writer blocks new readers; readers with compatible scopes may overlap" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idb.test/"
+    install_bindings(mut rt,false)
+    let _ = win_eval(mut rt,"""
+        var r=indexedDB.open('serial'),order=[];
+        r.onupgradeneeded=()=>r.result.createObjectStore('s');
+        r.onsuccess=()=>{
+          const db=r.result;
+          const a=db.transaction('s'), b=db.transaction('s'), w=db.transaction('s','readwrite'), c=db.transaction('s');
+          a.objectStore('s').count().onsuccess=()=>order.push('a');
+          b.objectStore('s').count().onsuccess=()=>order.push('b');
+          w.objectStore('s').put('first',0).onsuccess=()=>order.push('w');
+          w.commit();
+          const x=c.objectStore('s').get(0);
+          x.onsuccess=()=>order.push(x.result);
+        }
+        """)?
+    rt.run_jobs()?
+    assert win_eval(mut rt,"order.join()==='a,b,w,first'")? == js.TRUE
+}

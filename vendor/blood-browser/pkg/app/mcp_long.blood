@@ -1,0 +1,61 @@
+/// A stdio request over the size limit is dropped as it comes in, without keeping it. Clients wait for an
+/// answer with their id, and many write the id after the params, so it is picked out on the way.
+namespace app
+
+/// More of a string or number than this isn't a key or an id we answer to.
+priv const LONG_TOKEN: u64 = 256
+
+priv struct LongLine {
+    /// Between the limit and the end of the line.
+    active: bool = false
+    depth: u64 = 0
+    quoted: bool = false
+    escaped: bool = false
+    /// The key, string or number being read in the outermost object.
+    token: std.bytes.Bytes
+    is_id: bool = false
+    id: str = "null"
+}
+
+priv fn long_line() -> LongLine { LongLine { token: std.bytes.Bytes.new() } }
+
+priv fn long_keep(mut l: LongLine, b: u8) {
+    if l.depth == 1 && l.token.len() <= LONG_TOKEN { l.token.push_byte(b) }
+}
+
+/// The value of a key in the outermost object is over.
+priv fn long_value_end(mut l: LongLine) {
+    if l.is_id {
+        let v = (try std.json.decode_value_bytes(l.token.view_of(), 4)).ok() ?? std.json.Value.Null
+        l.id = if v.as_str().is_some() || v.as_i64().is_some() { v.encode() } else { "null" }
+    }
+    l.is_id = false
+    l.token.clear()
+}
+
+priv fn long_feed(mut l: LongLine, bytes: [u8]) {
+    for b in bytes {
+        if l.quoted {
+            long_keep(mut l,b)
+            if l.escaped { l.escaped = false }
+            else if b == '\\' { l.escaped = true }
+            else if b == '"' { l.quoted = false }
+            continue
+        }
+        match b {
+            '"' => { l.quoted = true; long_keep(mut l,b) }
+            '{' | '[' => { long_keep(mut l,b); l.depth += 1 }
+            '}' | ']' => {
+                if l.depth == 1 { long_value_end(mut l) }
+                if l.depth > 0 { l.depth -= 1 }
+            }
+            ':' => if l.depth == 1 {
+                l.is_id = (std.json.decode_bytes<str>(l.token.view_of()) ?? "") == "id"
+                l.token.clear()
+            }
+            ',' => if l.depth == 1 { long_value_end(mut l) }
+            ' ' | '\t' | '\r' => {}
+            _ => long_keep(mut l,b)
+        }
+    }
+}

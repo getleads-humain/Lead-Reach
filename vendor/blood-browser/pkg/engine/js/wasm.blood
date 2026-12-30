@@ -1,0 +1,349 @@
+/// Binary format. Section and body limits are independent: no read can
+/// borrow a continuation byte from the next section or function.
+namespace js.wasm
+
+pub struct Bad {}
+priv const NONE: u32 = 0xffffffff
+priv const I32: u8 = 127
+priv const I64: u8 = 126
+priv const F32: u8 = 125
+priv const F64: u8 = 124
+priv const V128: u8 = 123
+priv const FUNC: u8 = 112
+priv const EXTERN: u8 = 111
+priv const PAGE: u64 = 65536
+
+priv struct Reader { bytes: Vec<u8>, at: u64 = 0, end: u64 }
+
+priv fn byte(mut r: Reader) -> u8 fails { Bad } {
+    if r.at >= r.end { fail Bad {} }
+    r.at += 1
+    r.bytes[r.at-1]
+}
+
+priv fn leb(mut r: Reader, width: u32, signed: bool) -> u64 fails { Bad } {
+    let v: u64 = 0
+    let shift: u32 = 0
+    loop {
+        let b = byte(mut r)?
+        let left = width-shift
+        if left <= 7 {
+            let mask: u8 = 255 << (if signed { left-1 } else { left }).to_u8()
+            if b & 128 != 0 || (b & mask != 0 && (!signed || b & mask != mask & 127)) { fail Bad {} }
+        }
+        v |= (b & 127).to_u64() << shift
+        shift += 7
+        if b < 128 {
+            if signed && b & 64 != 0 && shift < 64 { v |= std.u64.MAX << shift }
+            return v
+        }
+    }
+    fail Bad {}
+}
+
+priv fn nat(mut r: Reader) -> u32 fails { Bad } { leb(mut r,32,false)?.to_u32() }
+
+priv fn index(mut r: Reader, size: u64) -> u32 fails { Bad } {
+    let n = nat(mut r)?
+    if n >= size { fail Bad {} }
+    n
+}
+
+priv fn count(mut r: Reader) -> u32 fails { Bad } {
+    let n = nat(mut r)?
+    if n > 250000 || n > r.end-r.at { fail Bad {} }
+    n
+}
+
+priv fn blob(mut r: Reader) -> Vec<u8> fails { Bad } {
+    let n = nat(mut r)?.to_u64()
+    if n > r.end-r.at { fail Bad {} }
+    r.at += n
+    r.bytes.slice(r.at-n,r.at)
+}
+
+priv fn name(mut r: Reader) -> str fails { Bad } {
+    let b = blob(mut r)?
+    std.text.from_utf8(b) catch { std.Malformed { .. } => fail Bad {} }
+}
+
+priv fn fixed(mut r: Reader, n: u32) -> u64 fails { Bad } {
+    let v: u64 = 0
+    for i in 0..n { v |= byte(mut r)?.to_u64() << (8*i) }
+    v
+}
+
+priv fn reference(t: u8) -> bool { t == FUNC || t == EXTERN || t == 110 || t == 109 }
+
+priv fn val(t: u8) -> u8 fails { Bad } {
+    if !reference(t) && (t < V128 || t > I32) { fail Bad {} }
+    t
+}
+
+priv fn types(mut r: Reader) -> Vec<u8> fails { Bad } {
+    let n = count(mut r)?
+    if n > 1000 { fail Bad {} }
+    let list: Vec<u8> = []
+    for _ in 0..n { list.push(val(byte(mut r)?)?) }
+    list
+}
+
+@derive(Eq)
+priv struct Sig { args: Vec<u8> = [], results: Vec<u8> = [] }
+@derive(Copy)
+priv struct Limits { min: u64 = 0, max: u64 = std.u64.MAX, addr: u8 = I32, elem: u8 = 0, shared: bool = false }
+@derive(Copy)
+priv struct Literal { op: u8, bits: u64, hi: u64 = 0 }
+priv struct Init { ops: Vec<Literal> = [] }
+priv struct Global { t: u8, writable: bool, init: Init }
+priv struct Segment {
+    target: u32 = NONE
+    declarative: bool = false
+    offset: Init = Init {}
+    elem: u8 = FUNC
+    items: Vec<Init> = []
+    bytes: Vec<u8> = []
+}
+priv struct Link { from: str = "", field: str, kind: u8, ix: u32 }
+priv struct Function { sig: u32, raw: Vec<u8> = [], body: Body = Body {} }
+priv struct Custom { key: str, data: Vec<u8> }
+
+pub struct Module {
+    sigs: Vec<Sig> = []
+    funcs: Vec<Function> = []
+    tables: Vec<Limits> = []
+    mem: Vec<Limits> = []
+    globals: Vec<Global> = []
+    tags: Vec<u32> = []
+    imports: Vec<Link> = []
+    exports: Vec<Link> = []
+    custom: Vec<Custom> = []
+    data: Vec<Segment> = []
+    elements: Vec<Segment> = []
+    declared: Set<u32> = Set.new()
+    start: u32 = NONE
+    imported: u32 = 0
+    data_count: u32 = NONE
+    cost: u64 = 0
+}
+
+priv fn limits(mut r: Reader, table: bool) -> Limits fails { Bad } {
+    let elem: u8 = if table { byte(mut r)? } else { 0 }
+    let flags = byte(mut r)?
+    let shared = flags & 2 != 0
+    if flags > 7 || shared && (table || flags & 1 == 0) || table && !reference(elem) { fail Bad {} }
+    let wide = flags & 4 != 0
+    let width: u32 = if wide { 64 } else { 32 }
+    let limit: u64 = if table { if wide { std.u64.MAX } else { 4294967295 } } else if wide { 1u64 << 48 } else { PAGE }
+    let min = leb(mut r,width,false)?
+    let max = if flags & 1 != 0 { leb(mut r,width,false)? } else { std.u64.MAX }
+    if min > limit || max < min || flags & 1 != 0 && max > limit { fail Bad {} }
+    Limits { min, max, elem, shared, addr: if wide { I64 } else { I32 } }
+}
+
+priv fn literal(mut r: Reader, op: u8) -> Literal fails { Bad } {
+    let bits = match op {
+        65 => leb(mut r,32,true)?.to_u32().to_u64()
+        66 => leb(mut r,64,true)?
+        67 => fixed(mut r,4)?
+        68 => fixed(mut r,8)?
+        253 => {
+            if nat(mut r)? != 12 { fail Bad {} }
+            return Literal { op, bits: fixed(mut r,8)?, hi: fixed(mut r,8)? }
+        }
+        _ => fail Bad {}
+    }
+    Literal { op, bits }
+}
+
+priv fn init(mut r: Reader, mut m: Module, t: u8) -> Init fails { Bad } {
+    let expr = Init {}
+    let depth: u32 = 0
+    loop {
+        let op = byte(mut r)?
+        if op == 11 { break }
+        let x = Literal { op, bits: 0 }
+        match op {
+            35 => {
+                let i = index(mut r,m.globals.len())?
+                if m.globals[i].t != t || m.globals[i].writable { fail Bad {} }
+                x.bits = i.to_u64()
+            }
+            208 => { if !reference(t) || byte(mut r)? != t { fail Bad {} } }
+            210 => {
+                if t != FUNC { fail Bad {} }
+                let i = index(mut r,m.funcs.len())?
+                let _ = m.declared.insert(i)
+                x.bits = i.to_u64()
+            }
+            106 | 107 | 108 | 124 | 125 | 126 => {
+                if depth < 2 || t != (if op < 124 { I32 } else { I64 }) { fail Bad {} }
+                depth -= 2
+            }
+            _ => {
+                x = literal(mut r,op)?
+                if t != (if op == 253 { V128 } else { 192-op }) { fail Bad {} }
+            }
+        }
+        depth += 1
+        expr.ops.push(x)
+        if expr.ops.len() > 4096 { fail Bad {} }
+    }
+    if depth != 1 { fail Bad {} }
+    expr
+}
+
+priv fn size(m: Module, kind: u8) -> u64 fails { Bad } {
+    match kind {
+        0 => m.funcs.len()
+        1 => m.tables.len()
+        2 => m.mem.len()
+        3 => m.globals.len()
+        4 => m.tags.len()
+        _ => fail Bad {}
+    }
+}
+
+priv fn declare(mut r: Reader, mut m: Module, kind: u8, imported: bool) fails { Bad } {
+    match kind {
+        0 => {
+            let sig = index(mut r,m.sigs.len())?
+            m.funcs.push(Function { sig })
+            if imported { m.imported += 1 }
+        }
+        1 => m.tables.push(limits(mut r,true)?)
+        2 => {
+            if m.mem.len() >= 100 { fail Bad {} }
+            m.mem.push(limits(mut r,false)?)
+        }
+        3 => {
+            let t = val(byte(mut r)?)?
+            let flag = byte(mut r)?
+            if flag > 1 { fail Bad {} }
+            let expr = if imported { Init {} } else { init(mut r,mut m,t)? }
+            m.globals.push(Global { t, writable: flag == 1, init: move expr })
+        }
+        4 => {
+            if byte(mut r)? != 0 { fail Bad {} }
+            let sig = index(mut r,m.sigs.len())?
+            if !m.sigs[sig].results.is_empty() { fail Bad {} }
+            m.tags.push(sig)
+        }
+        _ => fail Bad {}
+    }
+}
+
+priv fn segment(mut r: Reader, mut m: Module, data: bool) fails { Bad } {
+    let mode = nat(mut r)?
+    if mode > (if data { 2 } else { 7 }) { fail Bad {} }
+    let s = Segment { declarative: mode & 3 == 3 }
+    if mode & 1 == 0 {
+        let i: u32 = if mode & 2 != 0 { nat(mut r)? } else { 0 }
+        if i >= (if data { m.mem.len() } else { m.tables.len() }) { fail Bad {} }
+        s.target = i
+        let addr = if data { m.mem[i].addr } else { m.tables[i].addr }
+        s.offset = init(mut r,mut m,addr)?
+    }
+    if data {
+        s.bytes = blob(mut r)?
+        m.data.push(move s)
+        return
+    }
+    if mode & 3 != 0 {
+        let kind = byte(mut r)?
+        if mode < 4 {
+            if kind != 0 { fail Bad {} }
+        } else {
+            if !reference(kind) { fail Bad {} }
+            s.elem = kind
+        }
+    }
+    if s.target != NONE && s.elem != m.tables[s.target].elem { fail Bad {} }
+    for _ in 0..count(mut r)? {
+        if mode >= 4 { s.items.push(init(mut r,mut m,s.elem)?) }
+        else {
+            let i = index(mut r,m.funcs.len())?
+            let _ = m.declared.insert(i)
+            s.items.push(Init { ops: [Literal { op: 210, bits: i.to_u64() }] })
+        }
+    }
+    m.elements.push(move s)
+}
+
+priv fn section(mut r: Reader, mut m: Module, id: u8) fails { Bad } {
+    if id == 0 {
+        let key = name(mut r)?
+        m.custom.push(Custom { key: move key, data: r.bytes.slice(r.at,r.end) })
+        r.at = r.end
+        return
+    }
+    if id == 8 {
+        m.start = index(mut r,m.funcs.len())?
+        let sig = m.funcs[m.start].sig
+        if !m.sigs[sig].args.is_empty() || !m.sigs[sig].results.is_empty() { fail Bad {} }
+        return
+    }
+    if id == 12 { m.data_count = nat(mut r)?; return }
+    let n = count(mut r)?
+    if id == 10 && n + m.imported != m.funcs.len() { fail Bad {} }
+    let fields: Set<str> = []
+    for i in 0..n {
+        match id {
+            1 => {
+                if byte(mut r)? != 96 { fail Bad {} }
+                m.sigs.push(Sig { args: types(mut r)?, results: types(mut r)? })
+            }
+            2 => {
+                let from = name(mut r)?
+                let field = name(mut r)?
+                let kind = byte(mut r)?
+                let ix = size(m,kind)?.to_u32()
+                declare(mut r,mut m,kind,true)?
+                m.imports.push(Link { from: move from, field: move field, kind, ix })
+            }
+            3 | 4 | 5 | 6 | 13 => declare(mut r,mut m,if id == 13 { 4 } else { id-3 },false)?
+            7 => {
+                let field = name(mut r)?
+                if !fields.insert(field.clone()) { fail Bad {} }
+                let kind = byte(mut r)?
+                let ix = index(mut r,size(m,kind)?)?
+                if kind == 0 { let _ = m.declared.insert(ix) }
+                m.exports.push(Link { field: move field, kind, ix })
+            }
+            9 | 11 => segment(mut r,mut m,id == 11)?
+            10 => {
+                let raw = blob(mut r)?
+                if raw.is_empty() || raw.len() > 2000000 { fail Bad {} }
+                m.funcs[i+m.imported].raw = move raw
+            }
+            _ => fail Bad {}
+        }
+    }
+}
+
+pub fn decode(move bytes: Vec<u8>) -> Module fails { Bad } {
+    let end = bytes.len()
+    if end > 33554432 { fail Bad {} }
+    let r = Reader { bytes: move bytes, end }
+    if fixed(mut r,8)? != 0x000000016d736100 { fail Bad {} }
+    let m = Module { cost: end*3 }
+    let last: u8 = 0
+    let order: [u8;14] = [0,1,2,3,4,5,7,8,9,10,12,13,11,6]
+    while r.at < end {
+        let id = byte(mut r)?
+        if id >= order.len() || id != 0 && order[id] <= last { fail Bad {} }
+        if id != 0 { last = order[id] }
+        let len = nat(mut r)?.to_u64()
+        if len > end-r.at { fail Bad {} }
+        r.end = r.at+len
+        section(mut r,mut m,id)?
+        if r.at != r.end { fail Bad {} }
+        r.end = end
+    }
+    if m.data_count != NONE && m.data_count != m.data.len() { fail Bad {} }
+    for i in m.imported..m.funcs.len().to_u32() {
+        let _ = translate(m,i,false)?
+    }
+    m.cost += (m.funcs.len()+m.imports.len()+m.tables.len()+m.globals.len()+m.sigs.len()+m.custom.len()+m.elements.len()+m.data.len()+m.exports.len())*128
+    move m
+}

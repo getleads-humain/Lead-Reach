@@ -1,0 +1,477 @@
+/// System and web fonts. `fonts.FontDb` says what it lacks after each layout; this file gets it.
+///
+/// System fonts are indexed once per machine: names, weights and coverage go to a cache file, and
+/// a page then reads only the files of the faces its text uses.
+namespace web
+
+/// How far the font index is.
+@derive(Copy, Eq, Show)
+pub enum FontsPhase { Off, Listing, Indexing, Ready }
+
+/// Longest wait for the list of fonts and for the files of a layout. Text is measured with
+/// estimates when it runs out.
+const FONT_WAIT_NS: u64 = 5_000_000_000
+
+/// Names and metrics often follow the outlines. Read both ends for the
+/// index and leave the large glyph data on disk until layout needs it.
+priv const FONT_HEAD: u64 = 1_048_576
+priv const FONT_TAIL: u64 = 524_288
+@derive(Copy)
+pub struct FontRead { pub ix: u32, pub sampled: bool }
+
+/// At most one reusable system index per worker. ListFonts must verify
+/// *all* source files again before even one entry can be used.
+pub struct WorkerFonts {
+    /// Other reusable parse results travel with the worker's UA sheet.
+    pub scripts: js.ScriptCache = js.ScriptCache.new()
+    pub allow_scripts: bool = false
+    pub replay_tasks: bool = false
+    priv assets:WorkerAssets = WorkerAssets {}
+    priv ua: css.UaCache
+    pub enabled: bool = false
+    priv previous: Vec<Installed> = []
+}
+
+pub fn WorkerFonts.has_ua(c: WorkerFonts) -> bool { c.ua.ready() }
+pub fn WorkerFonts.prime(mut c: WorkerFonts, move ua: css.UaCache) {
+    if ua.ready() { c.ua = move ua }
+}
+
+pub fn WorkerFonts.new(enabled: bool) -> WorkerFonts { WorkerFonts { enabled, ua:css.UaCache.empty() } }
+
+priv struct Installed { db: fonts.FontDb, files: Vec<net.FontFile>, watch: Vec<net.FontFile> }
+
+pub fn Host.borrow_fonts(mut h: Host, mut cache: WorkerFonts) {
+    h.view.css.borrow_ua(mut cache.ua)
+    std.mem.swap(mut h.font.assets,mut cache.assets)
+    if cache.enabled { h.font.previous = std.mem.take(mut cache.previous) }
+}
+
+pub fn Host.return_fonts(mut h: Host, mut cache: WorkerFonts) {
+    std.mem.swap(mut h.font.assets,mut cache.assets)
+    if cache.enabled && h.at == 0 {
+        let blank = css.Engine.deferred(h.view.css.media)
+        let engine = std.mem.replace(mut h.view.css, move blank)
+        cache.ua = css.Engine.release_ua(move engine)
+    }
+    // A nonvisual job need not measure text. Keep its untouched cache;
+    // a job that did measure can only replace (not append to) the old one.
+    if cache.enabled && h.font.phase is .Off {
+        cache.previous = std.mem.take(mut h.font.previous)
+        return
+    }
+    if h.font.watch.is_empty() || !cache.enabled || !(h.font.phase is .Ready) || h.font.reading != 0 { return }
+    for f in h.font.files { if f.ino == 0 || f.ctime == 0 { return } }
+    let db = std.mem.replace(mut h.db, fonts.FontDb.new())
+    let clean = fonts.FontDb.into_installed(move db)
+    if move clean is .Some(index) {
+        cache.previous.push(Installed { db: move index, files: std.mem.take(mut h.font.files), watch: std.mem.take(mut h.font.watch) })
+    }
+}
+
+pub struct FontState {
+    priv assets:WorkerAssets = WorkerAssets {}
+    priv previous: Vec<Installed> = []
+    priv watch: Vec<net.FontFile> = []
+    pub phase: FontsPhase = .Off
+    pub enabled: bool = false
+    priv started: u64 = 0
+    /// Only the scan that acquired the index lock may release it.
+    priv scan: Option<net.ReqId> = .None
+    /// Files being read: path by index, for `Load.FontFile`.
+    pub files: Vec<net.FontFile> = []
+    /// How many of them haven't come yet.
+    pub reading: u32 = 0
+    /// Web fonts asked for, for `Load.Font`.
+    pub wants: Vec<FontWant> = []
+}
+
+/// A web font on its way: the rule and which of its sources is being tried.
+pub struct FontWant { pub id: fonts.WebId, pub sources: Vec<FontSource>, pub at: u32, pub doc: u32, pub display: FontDisplay, pub expires: u64 = 0, pub request: u64 = 0 }
+
+/// One entry of `src`. `local` names an installed font instead of a URL.
+pub struct FontSource { pub url: str, pub local: str }
+
+/// Ask what fonts the system has on first demand.
+pub fn Host.start_fonts(mut h: Host) {
+    if !(h.font.phase is .Off) { return }
+    h.font.phase = .Listing
+    h.font.started = now()
+    let id = h.io.local_id()
+    h.loads.insert(id.raw, Pending { doc: 0, what: .FontIndex })
+    if h.font.previous.is_empty() {
+        h.font.scan = .Some(id)
+        h.io.send(.ListFonts(id))
+    } else {
+        let files = std.mem.take(mut h.font.previous[0].files)
+        let watch = std.mem.take(mut h.font.previous[0].watch)
+        h.io.send(.CheckFonts { id, files, watch })
+    }
+}
+
+priv fn finish_font_scan(mut h: Host) {
+    h.font.phase = .Ready
+    if h.font.scan is .Some(id) {
+        h.io.send(.FinishFonts(id))
+        h.font.scan = .None
+    }
+}
+
+/// The answer to `ListFonts`. Files the saved index doesn't know are read once.
+pub fn Host.fonts_listed(mut h: Host, move files: Vec<net.FontFile>, move watch: Vec<net.FontFile>, hit: bool, move saved: Vec<u8> = []) {
+    let listed = now()
+    h.font.watch = move watch
+    if move (try h.font.previous.pop()) is .Ok(cached) {
+        if hit {
+            h.db = move cached.db
+            h.db.enter_document(h.at)
+            h.db.set_fixed_family(h.o.fixed_font)
+            h.font.files = move files
+            h.font.phase = .Ready
+            if h.o.timings { h.clock.add("font scan span", (listed - h.font.started) / 1000) }
+            return
+        }
+        // Stale. Use the normal on-disk index and re-scan exactly once.
+        h.font.phase = .Off
+        h.start_fonts()
+        return
+    }
+    h.font.files.clear()
+    let now: Map<str, (u64, i64)> = Map.new()
+    for f in move files {
+        if is_font_path(f.path) {
+            now.insert(f.path.clone(), (f.size, f.mtime))
+            h.font.files.push(move f)
+        }
+    }
+    h.font.files.sort_by { a, b => a.path.cmp(b.path) }
+    let known = h.db.load_index(saved, now)
+    if h.o.timings {
+        h.clock.add("font scan span", (listed - h.font.started) / 1000)
+        h.clock.add("font decode", (std.perf.now_ns() - listed) / 1000)
+    }
+    h.font.phase = .Indexing
+    if known == h.font.files.len() {
+        if known > 0 && fonts.old_index(saved) {
+            h.io.send(.SaveCache { name: net.FONT_CACHE, bytes: h.db.save_index() })
+        }
+        finish_font_scan(mut h)
+        return
+    }
+    for i in 0..h.font.files.len() {
+        if !h.db.has_file(h.font.files[i].path) {
+            let sample = h.font.files[i].size > FONT_HEAD + FONT_TAIL
+            read_font_file(mut h, i.to_u32(), sample)
+        }
+    }
+    if h.font.reading == 0 { finish_font_scan(mut h) }
+}
+
+/// Every file is indexed: keep that for the next run. Loading it back puts the files in the same
+/// order that run will see, so both choose the same faces.
+priv fn save_fonts(mut h: Host) {
+    let bytes = h.db.save_index()
+    let now: Map<str, (u64, i64)> = Map.new()
+    for i in 0..h.font.files.len() { now.insert(h.font.files[i].path.clone(), (h.font.files[i].size, h.font.files[i].mtime)) }
+    let db = fonts.FontDb.new()
+    let _ = db.load_index(bytes, now)
+    h.db = move db
+    h.db.enter_document(h.at)
+    h.db.set_fixed_family(h.o.fixed_font)
+    h.io.send(.SaveCache { name: net.FONT_CACHE, bytes: move bytes })
+    finish_font_scan(mut h)
+}
+
+priv fn is_font_path(path: str) -> bool {
+    let p = lower(path)
+    p.ends_with(".ttf") || p.ends_with(".otf") || p.ends_with(".ttc") || p.ends_with(".otc") || p.ends_with(".dfont")
+}
+
+priv fn read_font_file(mut h: Host, ix: u32, sampled: bool = false) {
+    let id = h.io.local_id()
+    h.loads.insert(id.raw, Pending { doc: 0, what: .FontFile(FontRead { ix, sampled }) })
+    h.font.reading += 1
+    let sample: Option<net.FileSample> = if sampled {
+        .Some(net.FileSample { size: h.font.files[ix].size, head: FONT_HEAD, tail: FONT_TAIL })
+    } else { .None }
+    h.io.send(.ReadFile { id, path: h.font.files[ix].path.clone(), sample })
+}
+
+pub fn Host.font_file_arrived(mut h: Host, read: FontRead, move bytes: Option<Vec<u8>>) {
+    if h.font.reading > 0 { h.font.reading -= 1 }
+    let ix = read.ix
+    let data = (move bytes).unwrap_or([])
+    if read.sampled || h.font.phase is .Indexing {
+        let head = if read.sampled { FONT_HEAD } else { 0 }
+        h.db.index_file(h.font.files[ix].path, h.font.files[ix].size, h.font.files[ix].mtime, data, head)
+        if !h.db.has_file(h.font.files[ix].path) {
+            // A table fell in the gap or the file changed since listing.
+            // Retry once with the full file before giving up on this path.
+            if read.sampled { read_font_file(mut h, ix) }
+            else { h.font.watch.clear() }
+        }
+        if h.font.reading == 0 && h.font.phase is .Indexing { save_fonts(mut h) }
+    } else {
+        // Empty bytes mark the file as unusable, so it isn't asked for again.
+        h.db.add_file(h.font.files[ix].path, move data)
+    }
+}
+
+priv fn system_font_event(h: Host, ev: net.Event) -> bool {
+    if h.loads.get_view(event_id(ev)) is .Some(p) { p.what is .FontFile(_) | .FontIndex } else { false }
+}
+
+/// Handle only font events until the condition's work is done, keeping every other event for
+/// later: this may run inside a script, which mustn't see the page change under it.
+priv fn wait_fonts(mut h: Host, indexing: bool) {
+    let until = std.num.min(h.deadline, std.perf.now_ns() + FONT_WAIT_NS)
+    // Whoever else waited inside a script (document.cookie, a synchronous request) may have put our
+    // answer aside already: it won't come again.
+    let at: u64 = 0
+    while at < h.backlog.len() {
+        if !system_font_event(h, h.backlog[at]) { at += 1; continue }
+        let ev = h.backlog.remove(at) catch { NotFound {} => break }
+        h.on_event(move ev)
+    }
+    while (indexing && !(h.font.phase is .Ready | .Off)) || (!indexing && h.font.reading > 0) {
+        let t = std.perf.now_ns()
+        if t >= until {
+            h.note("gave up waiting for system fonts")
+            // Late retries can finish out of order without the path-order
+            // rebuild in save_fonts. Don't carry that index to another page.
+            if indexing { h.font.watch.clear() }
+            finish_font_scan(mut h)
+            return
+        }
+        if h.io.next(until - t) is .Some(ev) {
+            if system_font_event(h, ev) { h.on_event(move ev) } else { h.backlog.push(move ev) }
+        }
+    }
+}
+
+/// Before the first layout: the index must be there.
+pub fn Host.fonts_ready(mut h: Host) {
+    // Nonvisual jobs do not start an index at open. A geometry or canvas
+    // measurement is the first point they need real faces. Offline JS heaps
+    // have no I/O thread and must not wait on their dummy channel.
+    if h.font.phase is .Off && h.io.waker is .Some(_) { h.start_fonts() }
+    if !(h.font.phase is .Listing | .Indexing) { return }
+    h.clock.start()
+    wait_fonts(mut h, true)
+    h.clock.mark("font index")
+}
+
+/// Get the system files that the last layout found missing. True when it should run again.
+pub fn Host.load_missing_fonts(mut h: Host) -> bool {
+    let paths = h.db.missing()
+    if paths.is_empty() { return false }
+    h.clock.start()
+    for i in 0..paths.len() {
+        for k in 0..h.font.files.len() {
+            if h.font.files[k].path == paths[i] { read_font_file(mut h, k.to_u32()) }
+        }
+    }
+    wait_fonts(mut h, false)
+    h.clock.mark("font files")
+    true
+}
+
+/// Ask for the web fonts that text of the current document wanted and that weren't asked for yet.
+/// True when a request started or a local font was used instead.
+pub fn Host.load_wanted_fonts(mut h: Host) -> bool {
+    let ids = h.db.wanted_web()
+    let any = false
+    for i in 0..ids.len() {
+        for k in 0..h.font.wants.len() {
+            if h.font.wants[k].id == ids[i] && h.font.wants[k].at == 0 {
+                let limit: u64 = match h.font.wants[k].display {
+                    .Optional => 100, .Fallback => 3100, _ => 0
+                }
+                if limit > 0 { h.font.wants[k].expires = deadline_in(limit) }
+                next_source(mut h, k.to_u32())
+                // This path starts only after laying out with a fallback.
+                // Keep it for a cold optional transfer. A matching preload
+                // started before layout and gets the brief block period;
+                // local and explicit FontFace.load requests are independent.
+                let want = h.font.wants[k]
+                if want.display is .Optional && want.request != 0 && want.at > 0 && want.at <= want.sources.len() {
+                    let url = want.sources[want.at - 1].url
+                    if cold_font(h.view.spec,url) { h.db.commit_fallback(ids[i]) }
+                }
+                any = true
+            }
+        }
+    }
+    any
+}
+
+/// A script that measures text asks for its fonts right away, and sees those whose preload has already come: Chrome takes
+/// them from memory within the same layout. True when text must be measured again.
+priv fn fonts_at_hand(mut h: Host) -> bool {
+    if !h.o.visuals || h.io.waker.is_none() || h.font.wants.is_empty() { return false }
+    let before: Vec<u64> = []
+    for w in h.font.wants { before.push(w.request) }
+    if !h.load_wanted_fonts() { return false }
+    let taken: Vec<u64> = []
+    for i in 0..h.font.wants.len() {
+        let w = h.font.wants[i]
+        if w.request == 0 || w.request == before[i] || w.at != 1 { continue }
+        if !cold_font(h.view.spec, w.sources[0].url) { taken.push(w.request) }
+    }
+    if !taken.is_empty() {
+        while h.backlog.len() < 512 && move h.io.next(0) is .Some(ev) { h.backlog.push(move ev) }
+        let at: u64 = 0
+        while at < h.backlog.len() {
+            if !taken.contains(event_id(h.backlog[at])) { at += 1; continue }
+            let ev = h.backlog.remove(at) catch { NotFound {} => break }
+            h.on_event(move ev)
+        }
+    }
+    h.view.layout_dirty
+}
+
+/// Several weight/range rules can name the same bytes. Only one
+/// can claim the preload id, but all share its head start.
+priv fn cold_font(spec: Speculation, url: str) -> bool {
+    if !url.starts_with("https:") && !url.starts_with("http:") { return false }
+    for e in spec.entries {
+        if e.dest is .Font && e.mode is .Cors && e.credentials is .SameOrigin && e.url == url { return false }
+    }
+    true
+}
+
+/// Try the next source of a web font.
+priv fn next_source(mut h: Host, k: u32) {
+    let id = h.font.wants[k].id
+    while h.font.wants[k].at < h.font.wants[k].sources.len() {
+        let s = h.font.wants[k].at
+        h.font.wants[k].at += 1
+        let local = h.font.wants[k].sources[s].local.clone()
+        if !local.is_empty() {
+            if h.db.local_web(id, local) {
+                h.view.layout_dirty = true
+                return
+            }
+            continue
+        }
+        let url = h.font.wants[k].sources[s].url.clone()
+        h.font.wants[k].doc = h.at
+        h.view.pending += 1
+        let referrer = h.doc.url.clone()
+        let req = h.request(net.Request { url: move url, dest: .Font, mode: .Cors, credentials: .SameOrigin, referrer: move referrer }, .Font(k))
+        h.font.wants[k].request = req.raw
+        return
+    }
+    h.db.fail_web(id)
+    h.view.layout_dirty = true
+}
+
+pub fn Host.font_arrived(mut h: Host, ix: u32, move bytes: Option<Vec<u8>>) {
+    h.font.wants[ix].request = 0
+    let id = h.font.wants[ix].id
+    let ok = false
+    if move bytes is .Some(b) {
+        ok = if h.font.assets.active { h.db.load_cached(id,move b,mut h.font.assets.fonts) }
+            else { h.db.load_web(id,move b) }
+    }
+    if ok {
+        for d in 0..h.documents() { h.view_at(d) { mut v => v.layout_dirty = true } }
+    } else {
+        next_source(mut h, ix)
+    }
+    load_ended(mut h)
+}
+
+/// A single, final screenshot waits through the swap period. Optional and fallback
+/// fonts have finite swap periods, so stop waiting for them independently of the job.
+priv fn font_deadline(mut h: Host, until: u64) -> u64 {
+    let wake = until
+    let t = now()
+    let back = h.at
+    let looked = false
+    for i in 0..h.font.wants.len() {
+        let id = h.font.wants[i].request
+        let expires = h.font.wants[i].expires
+        if id == 0 || expires == 0 { continue }
+        if expires > t {
+            wake = std.num.min(wake, expires)
+            continue
+        }
+        // Scripts and layout can hold this thread past the time while the answer is already here: that font came in time.
+        if !looked {
+            looked = true
+            while h.backlog.len() < 512 && move h.io.next(0) is .Some(ev) { h.backlog.push(move ev) }
+        }
+        let here = false
+        for ev in h.backlog { if event_id(ev) == id { here = true; break } }
+        if here { continue }
+        h.io.cancel(net.ReqId { raw: id })
+        h.font.wants[i].request = 0
+        h.db.fail_web(h.font.wants[i].id)
+        if finish_load(mut h, id) is .Some(p) {
+            h.enter(p.doc)
+            h.view.layout_dirty = true
+            load_ended(mut h)
+        }
+    }
+    h.enter(back)
+    wake
+}
+
+/// No @font-face from the previous page may be selected after navigation.
+priv fn clear_web_fonts(mut h: Host) {
+    if h.font.wants.is_empty() { return }
+    h.font.wants.clear()
+    let bytes = h.db.save_index()
+    let files: Map<str, (u64, i64)> = Map.new()
+    for f in h.font.files { files.insert(f.path.clone(), (f.size, f.mtime)) }
+    h.db = fonts.FontDb.new()
+    let _ = h.db.load_index(bytes, files)
+    h.db.enter_document(h.at)
+    h.db.set_fixed_family(h.o.fixed_font)
+}
+
+priv fn snapshot_font_event(h:Host,ev:net.Event) -> bool {
+    if h.loads.get_view(event_id(ev)) is .Some(p) { return p.doc == h.at && p.what is .Font(_) }
+    false
+}
+
+priv fn pending_font(h:Host) -> bool {
+    for w in h.font.wants { if w.doc == h.at && w.request != 0 { return true } }
+    false
+}
+
+/// A final action, an animation end handler or a soft script cutoff can
+/// leave the final layout using a previously unrequested font. Finish just
+/// this document's font transfers. Never run more script, wait for an
+/// unrelated request or extend a caller's deadline to do so.
+pub fn Host.snapshot_fonts(mut h:Host, until:u64) {
+    if h.io.waker.is_none() || now() >= until { return }
+    if h.font.wants.is_empty() && !h.view.sheets_dirty && !has_face_rules(h.view) { return }
+    let stop = std.num.min(until,deadline_in(250))
+    for _round in 0..4 {
+        h.ensure_layout()
+        if now() >= stop { return }
+        let started = h.load_wanted_fonts()
+        if !started && !pending_font(h) { return }
+        let at:u64 = 0
+        while pending_font(h) && now() < stop {
+            let wake = font_deadline(mut h,stop)
+            if !pending_font(h) { break }
+            // Preload claims and blob URLs can queue an event directly.
+            while at < h.backlog.len() && !snapshot_font_event(h,h.backlog[at]) { at += 1 }
+            if at < h.backlog.len() {
+                let ev = h.backlog.remove(at) catch { NotFound {} => return }
+                h.on_event(move ev)
+                continue
+            }
+            let t = now()
+            if t >= wake { continue }
+            if h.io.next(wake-t) is .Some(ev) {
+                if snapshot_font_event(h,ev) { h.on_event(move ev) }
+                else { h.backlog.push(move ev) }
+            }
+        }
+        if !h.view.layout_dirty || now() >= stop { return }
+    }
+}

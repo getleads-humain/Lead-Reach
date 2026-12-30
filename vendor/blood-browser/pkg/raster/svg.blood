@@ -1,0 +1,111 @@
+/// SVG path data, including compact signs, decimals and adjacent arc flags.
+namespace raster
+
+priv fn white(d: [u8], mut i: u64) {
+    while i < d.len() && (d[i] == ' ' || d[i] == '\t' || d[i] == '\n' || d[i] == '\r') { i += 1 }
+}
+
+priv fn digits(d: [u8], mut i: u64) -> bool {
+    let a = i
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
+    i > a
+}
+
+priv fn number(data: str, mut i: u64, comma: bool, flag: bool) -> Option<f32> {
+    let d: [u8] = data
+    white(d, mut i)
+    if comma && i < d.len() && d[i] == ',' { i += 1; white(d, mut i) }
+    if i == d.len() { return .None }
+    let a = i
+    if flag {
+        if d[i] != '0' && d[i] != '1' { return .None }
+        i += 1
+        return .Some((d[a] - '0').to_f32())
+    }
+    if d[i] == '-' || d[i] == '+' { i += 1 }
+    let have = digits(d, mut i)
+    if i < d.len() && d[i] == '.' {
+        i += 1
+        if !digits(d, mut i) && !have { return .None }
+    } else if !have { return .None }
+    if i < d.len() && (d[i] == 'e' || d[i] == 'E') {
+        i += 1
+        if i < d.len() && (d[i] == '-' || d[i] == '+') { i += 1 }
+        if !digits(d, mut i) { return .None }
+    }
+    if i - a > 256 { return .None }
+    let t = (std.num.parse_f64(data[a..i]) ?? std.f64.from_bits(0x7ff8000000000000)).to_f32()
+    if t.is_finite() { .Some(t) } else { .None }
+}
+
+/// Parses through the last complete segment before an error, as SVG does.
+/// The initial moveto is mandatory; further coordinate pairs imply lineto.
+pub fn parse_svg_path(data: str) -> Path {
+    let out = Path.new()
+    let d: [u8] = data
+    let i: u64 = 0
+    let cmd: u8 = 0
+    let prev: u8 = 0
+    let zero = base.Point { x: 0.0, y: 0.0 }
+    let cur = zero
+    let first = zero
+    let ctrl = zero
+    while out.pts.len() < 1000000 && out.verbs.len() < 1000000 {
+        white(d, mut i)
+        if i == d.len() { break }
+        let letter = (d[i] >= 'A' && d[i] <= 'Z') || (d[i] >= 'a' && d[i] <= 'z')
+        if letter { cmd = d[i]; i += 1 }
+        let k = cmd & 0xDF
+        if cmd == 0 || (prev == 0 && k != 'M') { break }
+        if k == 'Z' {
+            out.close()
+            cur = first
+            prev = k
+            cmd = 0
+            continue
+        }
+        let count: u64 = match k {
+            'H' | 'V' => 1
+            'M' | 'L' | 'T' => 2
+            'S' | 'Q' => 4
+            'C' => 6
+            'A' => 7
+            _ => return out
+        }
+        let v: [f32; 7] = [0.0; 7]
+        for j in 0..count {
+            let .Some(n) = number(data, mut i, !letter || j > 0, k == 'A' && (j == 3 || j == 4)) else { return out }
+            v[j] = n
+        }
+        let o = if cmd >= 'a' { cur } else { zero }
+        let e = if k == 'H' { base.Point { x: o.x + v[0], y: cur.y } }
+            else if k == 'V' { base.Point { x: cur.x, y: o.y + v[0] } }
+            else { base.Point { x: o.x + v[count - 2], y: o.y + v[count - 1] } }
+        if !finite2(e.x, e.y) { break }
+        let q = base.Point { x: o.x + v[0], y: o.y + v[1] }
+        let reflected = base.Point { x: 2.0 * cur.x - ctrl.x, y: 2.0 * cur.y - ctrl.y }
+        match k {
+            'M' => {
+                out.move_to(e.x, e.y)
+                first = e
+                cmd = if cmd == 'm' { 'l' } else { 'L' }
+            }
+            'Q' | 'T' => {
+                ctrl = if k == 'Q' { q } else if prev == 'Q' || prev == 'T' { reflected } else { cur }
+                if !finite2(ctrl.x, ctrl.y) { return out }
+                out.quad_to(ctrl.x, ctrl.y, e.x, e.y)
+            }
+            'C' | 'S' => {
+                let a = if k == 'C' { q } else if prev == 'C' || prev == 'S' { reflected } else { cur }
+                ctrl = base.Point { x: o.x + v[count - 4], y: o.y + v[count - 3] }
+                if !finite2(a.x, a.y) || !finite2(ctrl.x, ctrl.y) { return out }
+                out.cubic_to(a.x, a.y, ctrl.x, ctrl.y, e.x, e.y)
+            }
+            'A' => endpoint_arc(mut out, cur, e, v[0], v[1], v[2], v[3] == 1.0, v[4] == 1.0)
+            _ => out.line_to(e.x, e.y)
+        }
+        cur = e
+        prev = k
+    }
+    out
+}

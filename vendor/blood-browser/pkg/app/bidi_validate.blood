@@ -1,0 +1,117 @@
+namespace app
+
+priv fn validate_bidi(f: Front, d: u64, op: str, v: std.json.Value) fails { DriverError } {
+    if op.starts_with("bluetooth.") { bluetooth_validate(op,v)? }
+    if op.starts_with("emulation.") || op.starts_with("network.") || op.starts_with("userAgentClientHints.") || op is "script.addPreloadScript" | "browsingContext.setViewport" | "session.subscribe" {
+        if v.get_view("contexts").is_some() && v.get_view("userContexts").is_some() { fail invalid_arg("Conflicting context selectors") }
+        if v.get_view("contexts").is_some() {
+            let ids = bidi_list(v, "contexts")?
+            for id in ids { let _ = bidi_target(f,d,id)? }
+        }
+        if v.get_view("userContexts").is_some() {
+            let ids = bidi_list(v, "userContexts")?
+            for id in ids { if id != "default" && !f.drivers[d].contexts.contains(id) { fail wd_error("no such user context", id) } }
+        }
+    }
+    if op == "browser.createUserContext" && v.get_view("unhandledPromptBehavior").is_some() {
+        let config = j_at(v, "unhandledPromptBehavior")
+        if !config.is_object() { fail invalid_arg("Expected prompt handlers") }
+        for k in j_keys(config) {
+            if !(j_str(config,k) is "accept" | "dismiss" | "ignore") { fail invalid_arg("Invalid prompt handler") }
+        }
+    }
+    if op == "webExtension.install" {
+        let data = j_at(v,"extensionData")
+        let kind = wd_string(data, "type")?
+        if !(kind is "path" | "archivePath" | "base64") { fail invalid_arg("Expected extension data") }
+        let _ = wd_string(data, if kind == "base64" { "value" } else { "path" })?
+    }
+    if op == "webExtension.uninstall" { let _ = wd_string(v, "extension")? }
+    if op is "script.callFunction" | "script.evaluate" | "script.disown" {
+        let target = j_at(v, "target")
+        if !j_at(target, "realm").is_str() && !j_at(target, "context").is_str() { fail invalid_arg("Expected script target") }
+        if target.get_view("sandbox").is_some() && !j_at(target,"sandbox").is_str() { fail invalid_arg("Invalid sandbox") }
+        if op != "script.disown" {
+            if !j_at(v, "awaitPromise").is_bool() { fail invalid_arg("Expected awaitPromise") }
+            if v.get_view("resultOwnership").is_some() && !(j_str(v, "resultOwnership") is "none" | "root") { fail invalid_arg("Invalid resultOwnership") }
+            if v.get_view("userActivation").is_some() && !j_at(v, "userActivation").is_bool() { fail invalid_arg("Expected userActivation") }
+        }
+    }
+    if op == "script.getRealms" && v.get_view("context").is_some() { let _ = wd_string(v,"context")? }
+    if op.starts_with("script.") || op == "browsingContext.locateNodes" { validate_serialization(v)? }
+    if op == "network.disownData" || op == "network.getData" {
+        if v.get_view("disown").is_some() && !j_at(v,"disown").is_bool() { fail invalid_arg("disown must be boolean") }
+        if j_bool(v,"disown",false) || op == "network.disownData" || v.get_view("collector").is_some() { let _ = wd_string(v,"collector")? }
+        if !(j_str(v, "dataType") is "request" | "response") { fail invalid_arg("Invalid data type") }
+    }
+    if op.starts_with("browsingContext.") && !(op is "browsingContext.create" | "browsingContext.getTree" | "browsingContext.setViewport") || op.starts_with("input.") {
+        let _ = wd_string(v, "context")?
+    }
+    if op == "browsingContext.handleUserPrompt" {
+        if v.get_view("accept").is_some() && !j_at(v,"accept").is_bool() { fail invalid_arg("Expected accept boolean") }
+        if v.get_view("userText").is_some() { let _ = wd_string(v,"userText")? }
+    }
+    if op == "browsingContext.traverseHistory" {
+        let _ = action_number(v,"delta")?
+        let id = wd_string(v,"context")?
+        let t = bidi_target(f,d,id)?
+        if id != f.targets[t].id { fail invalid_arg("Expected a top-level context") }
+    }
+    if op == "browsingContext.reload" && v.get_view("ignoreCache").is_some() && !j_at(v,"ignoreCache").is_bool() { fail invalid_arg("Expected ignoreCache boolean") }
+    if op == "browsingContext.setViewport" {
+        if v.get_view("context").is_some() == v.get_view("userContexts").is_some() { fail invalid_arg("Expected either context or userContexts") }
+        if !j_has(v,"userContexts") {
+            let id = wd_string(v,"context")?
+            let t = bidi_target(f,d,id)?
+            if f.targets[t].id != id { fail invalid_arg("Expected a top-level context") }
+        }
+        let size = j_at(v,"viewport")
+        if !size.is_null() && (!size.is_object() || !wd_integer(j_at(size,"width"),1.0,16384.0) || !wd_integer(j_at(size,"height"),1.0,16384.0)) {
+            fail invalid_arg("Expected viewport dimensions")
+        }
+        if j_has(v,"devicePixelRatio") {
+            let scale = j_at(v,"devicePixelRatio").as_f64() ?? fail invalid_arg("Expected numeric devicePixelRatio")
+            if scale <= 0.0 || scale > 8.0 { fail invalid_arg("Invalid devicePixelRatio") }
+        }
+    }
+    if op == "browsingContext.close" && v.get_view("promptUnload").is_some() && !j_at(v,"promptUnload").is_bool() { fail invalid_arg("Expected promptUnload boolean") }
+    if op == "browsingContext.create" {
+        if !(j_str(v,"type") is "window" | "tab") { fail invalid_arg("Invalid type") }
+        if v.get_view("background").is_some() && !j_at(v,"background").is_bool() { fail invalid_arg("Expected background boolean") }
+        if v.get_view("userContext").is_some() { let _ = wd_string(v,"userContext")? }
+        if v.get_view("referenceContext").is_some() {
+            let ref = wd_string(v,"referenceContext")?
+            let t = bidi_target(f,d,ref)?
+            if ref != f.targets[t].id { fail invalid_arg("Expected a top-level reference context") }
+        }
+    }
+    if op == "browsingContext.getTree" {
+        if v.get_view("root").is_some() { let _ = wd_string(v,"root")? }
+        action_range(v, "maxDepth", 0.0, 9007199254740991.0, true)?
+    }
+    if op == "browsingContext.locateNodes" {
+        let locator = j_at(v, "locator")
+        let kind = wd_string(locator,"type")?
+        if kind == "innerText" {
+            action_range(locator,"maxDepth",0.0,9007199254740991.0,true)?
+            if locator.get_view("ignoreCase").is_some() && !j_at(locator,"ignoreCase").is_bool() { fail invalid_arg("Expected ignoreCase boolean") }
+            if locator.get_view("matchType").is_some() && !(j_str(locator,"matchType") is "full" | "partial") { fail invalid_arg("Invalid matchType") }
+        }
+        if kind == "accessibility" {
+            let value = j_at(locator,"value")
+            if !value.is_object() { fail invalid_arg("Expected name or role") }
+            if value.len() == 0 { fail bad_selector() }
+            for k in ["name","role"] { if value.get_view(k).is_some() { let _ = wd_string(value,k)? } }
+        } else if !(kind is "css" | "xpath" | "innerText" | "context") { fail invalid_arg("Unknown locator") }
+        action_range(v, "maxNodeCount", 1.0, 9007199254740991.0, true)?
+    }
+}
+
+priv fn validate_serialization(v: std.json.Value) fails { DriverError } {
+    if v.get_view("serializationOptions").is_some() {
+        let opts = j_at(v, "serializationOptions")
+        if !opts.is_object() { fail invalid_arg("Expected serializationOptions") }
+        for k in ["maxDomDepth","maxObjectDepth"] { if j_has(opts,k) { action_range(opts,k,0.0,9007199254740991.0,true)? } }
+        if opts.get_view("includeShadowTree").is_some() && !(j_str(opts,"includeShadowTree") is "none" | "open" | "all") { fail invalid_arg("Invalid includeShadowTree") }
+    }
+}

@@ -1,0 +1,43 @@
+namespace app
+
+test "local storage mutations from stale pages retain independent keys and removals" {
+    let context = Context { id:"test",storage:Map.new() }
+    let a = std.json.Value.parse(storage_change_frame("https://a.test",.Some("a"),.None,.Some("one"),"https://a.test/"))?
+    let b = std.json.Value.parse(storage_change_frame("https://a.test",.Some("b"),.None,.Some("two"),"https://a.test/"))?
+    assert merge_storage_change(mut context,a).is_none()
+    assert merge_storage_change(mut context,b).is_none()
+    let items = std.json.Value.parse(storage_items_json(context.storage.lookup("https://a.test") ?? Map.new()))?
+    assert j_str(items,"a") == "one" && j_str(items,"b") == "two"
+    let remove = std.json.Value.parse(storage_change_frame("https://a.test",.Some("a"),.Some("one"),.None,"https://a.test/"))?
+    assert merge_storage_change(mut context,remove) == .Some("one")
+    let items = std.json.Value.parse(storage_items_json(context.storage.lookup("https://a.test") ?? Map.new()))?
+    assert !j_has(items,"a") && j_str(items,"b") == "two"
+    let other = std.json.Value.parse(storage_change_frame("https://b.test",.Some("b"),.None,.Some("other"),"https://b.test/"))?
+    let _ = merge_storage_change(mut context,other)
+    let clear = std.json.Value.parse(storage_change_frame("https://a.test",.None,.None,.None,"https://a.test/"))?
+    let _ = merge_storage_change(mut context,clear)
+    assert storage_items_json(context.storage.lookup("https://a.test") ?? Map.new()) == "{}"
+    assert j_str(std.json.Value.parse(storage_items_json(context.storage.lookup("https://b.test") ?? Map.new()))?,"b") == "other"
+}
+
+test "front storage ordering replaces only the last writer's key" {
+    let context = Context { id:"test",storage:Map.new() }
+    for value in ["first","last"] {
+        let frame = std.json.Value.parse(storage_change_frame("https://a.test",.Some("key"),.None,.Some(value.clone()),"https://a.test/"))?
+        let _ = merge_storage_change(mut context,frame)
+    }
+    assert j_str(std.json.Value.parse(storage_items_json(context.storage.lookup("https://a.test") ?? Map.new()))?,"key") == "last"
+}
+
+test "storage launch and profile objects retain insertion order and string values" {
+    let items = storage_items_of(std.json.Value.parse("{\"b\":\"one\",\"a\":\"two\"}")?)
+    assert storage_items_json(items) == "{\"b\":\"one\",\"a\":\"two\"}"
+    let context = Context { id:"test",storage:Map.new() }
+    context.storage.insert("https://a.test",items)
+    let updates: Vec<(str,Option<str>)> = [("b",.Some("updated")),("b",.None),("b",.Some("last"))]
+    for (key,value) in updates {
+        let frame = std.json.Value.parse(storage_change_frame("https://a.test",.Some(key.clone()),.None,value.clone(),"https://a.test/"))?
+        let _ = merge_storage_change(mut context,frame)
+    }
+    assert storage_items_json(context.storage.lookup("https://a.test") ?? Map.new()) == "{\"a\":\"two\",\"b\":\"last\"}"
+}

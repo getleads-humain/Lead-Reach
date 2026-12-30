@@ -1,0 +1,20 @@
+namespace css
+
+test "logical float and clearance follow inherited direction" {
+    let d = dom.Document.new()
+    let parent = d.create_element("div")
+    d.append(d.root,parent)
+    let a = d.create_element("aside")
+    let b = d.create_element("aside")
+    d.append(parent,a)
+    d.append(parent,b)
+    d.set_attr(parent,base.atom.STYLE,"direction:rtl")
+    d.set_attr(b,base.atom.STYLE,"direction:ltr")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("aside { float:inline-end; clear:inline-start }","")])
+    let s = e.style_all(mut d)
+    let x = s.pool[s.of_node[a.ix]]
+    let y = s.pool[s.of_node[b.ix]]
+    assert x.float is .Left && x.clear is .Right
+    assert y.float is .Right && y.clear is .Left
+}

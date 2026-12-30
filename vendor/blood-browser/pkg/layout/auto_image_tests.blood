@@ -1,0 +1,53 @@
+namespace layout
+
+test "auto image slots keep shrink-to-fit text widths independent of fetched density" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let row = d.create_element("div")
+    d.append(root,row)
+    d.set_attr(row,base.atom.STYLE,"float:left;display:flex")
+    let link = d.create_element("a")
+    d.append(row,link)
+    d.set_attr(link,base.atom.STYLE,"width:40%;min-width:0")
+    let img = d.create_element("img")
+    d.append(link,img)
+    d.set_attr(img,base.atom.WIDTH,"200")
+    d.set_attr(img,base.atom.HEIGHT,"100")
+    d.set_attr(img,base.atom.SIZES,"auto, 50vw")
+    d.set_attr(img,base.atom.STYLE,"display:block;width:100%;height:auto")
+    let text = d.create_element("span")
+    d.append(row,text)
+    d.set_attr(text,base.atom.STYLE,"width:60%")
+    let title = d.create_text("An ordinary caption")
+    d.append(text,title)
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let images:Map<u32,Replaced> = Map.new()
+    images.insert(img.ix,Replaced { w:36.0,h:12.0,ratio:3.0 })
+    let t = run(d,st,mut db,images,Options { viewport:base.Size { w:250.0,h:180.0 } })
+    assert rect(t,row.ix).w == 250.0
+    assert rect(t,text.ix).w == 150.0
+    assert rect(t,img.ix).w == 100.0 && rect(t,img.ix).h == 50.0
+}
+
+test "size-contained flex images can shrink to leave room for their margins" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let row = d.create_element("div")
+    d.append(root,row)
+    d.set_attr(row,base.atom.STYLE,"display:flex;width:80px")
+    let img = d.create_element("img")
+    d.append(row,img)
+    d.set_attr(img,base.atom.WIDTH,"160")
+    d.set_attr(img,base.atom.HEIGHT,"80")
+    d.set_attr(img,base.atom.SIZES,"auto")
+    d.set_attr(img,base.atom.STYLE,"width:auto;height:auto;max-width:100%;margin-right:16px;padding-right:4px;box-sizing:border-box")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,st,mut db,Map.new(),Options { viewport:base.Size { w:250.0,h:180.0 } })
+    assert rect(t,img.ix).w == 64.0 && rect(t,img.ix).h == 30.0
+}

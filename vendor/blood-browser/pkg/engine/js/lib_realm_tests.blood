@@ -1,0 +1,21 @@
+namespace js
+
+test "proxy default prototype follows target realm, call arguments use caller realm" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let g = rt.create_realm()?
+    rt.define_global("other", g)
+    assert rt.eval_script("var C=new other.Function(); C.prototype=null; Object.getPrototypeOf(Reflect.construct(Map,[],new Proxy(C,{})))===other.Map.prototype", "realm.js")? == TRUE
+    assert rt.eval_script("var f=other.eval('new Proxy(function(){}, {apply(t,s,a){return a}})'); f().constructor===Array", "realm.js")? == TRUE
+    assert rt.eval_script("var make=other.eval('(function(){return []})'); make() instanceof other.Array && !(make() instanceof Array)", "realm.js")? == TRUE
+    assert rt.realm == 0
+}
+
+test "post-body constructor errors use the calling realm" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let g = rt.create_realm()?
+    rt.define_global("other", g)
+    let ok = rt.eval_script("var C=other.eval('(class extends Object { constructor(){return null} })');var t; try {new C()}catch(e){t=e} t instanceof TypeError", "construct.js")?
+    assert ok == TRUE
+}

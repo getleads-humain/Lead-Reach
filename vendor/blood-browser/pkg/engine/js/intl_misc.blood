@@ -1,0 +1,254 @@
+namespace js
+
+priv fn ic_misc_options(mut rt: Runtime, n: u32, o: Value, mut c: IC, tag: str) fails { Throw } {
+    if n == 7 {
+        if o.is_undefined() { fail rt.type_error("DisplayNames options required") }
+        ic_option(mut rt,o,mut c,"style",IC_WIDTH,"long")?
+        ic_option(mut rt,o,mut c,"type","language region script currency calendar dateTimeField","")?
+        if ic(c,"type") == "" { fail rt.type_error("DisplayNames type required") }
+        ic_option(mut rt,o,mut c,"fallback","code none","code")?
+        let ld = ic_choose(mut rt,o,"languageDisplay","dialect standard","dialect")?
+        if ic(c,"type") == "language" { ic_put(mut c,"languageDisplay",ld) }
+    } else {
+        ic_numbering(mut rt,o,mut c,tag)?
+        if n == 3 {
+            ic_option(mut rt,o,mut c,"style",IC_WIDTH,"long")?
+            ic_option(mut rt,o,mut c,"numeric","always auto","always")?
+            let nu = ic(c,"numberingSystem")
+            let _ = c.data.shift_remove("numberingSystem")
+            ic_put(mut c,"numberingSystem",nu)
+        } else { ic_duration_options(mut rt,o,mut c)? }
+    }
+}
+
+priv fn ic_show_name(mut rt: Runtime, c: IC, x: Value) -> Value fails { Throw } {
+    let s = rt.to_text(x)?
+    let kind = ic(c,"type")
+    let code = match kind {
+        "language" => {
+            let t = ic_canon(s)
+            if t != ic_base(t) { "" } else { t }
+        }
+        "region" if ic_region(s) => if s.len() == 2 { ic_alias(IC_REG_ALIAS,unorm.upper(s)) } else { s.clone() }
+        "script" if s.len() == 4 && ic_letters(s) => "${unorm.upper(s[..1])}${unorm.lower(s[1..])}"
+        "currency" if s.len() == 3 && ic_letters(s) => unorm.upper(s)
+        "calendar" if ic_type(s) => unorm.lower(s)
+        "dateTimeField" if ic_in("era year quarter month weekOfYear weekday day dayPeriod hour minute second timeZoneName",s) => s.clone()
+        _ => ""
+    }
+    if code == "" { fail rt.range_error("Invalid display name code") }
+    let names = ic_display(c.id).split("|")
+    let i = ic_index(IC_DISPLAY,"$kind:$code")
+    if kind == "language" && code.contains("-") && (i >= names.len() || ic(c,"languageDisplay") == "standard") {
+        let pieces = code.split("-")
+        let a = ic_index(IC_DISPLAY,"language:${pieces[0]}")
+        let b = ic_index(IC_DISPLAY,"region:${pieces[1]}")
+        if a < names.len() && b < names.len() { return rt.str("${names[a]} (${names[b]})") }
+    }
+    if i < names.len() {
+        let width = ic(c,"style")
+        // Short and narrow forms are indexed by the original region.
+        // An alias without its own form inherits the target's long name.
+        if width != "long" && !(kind == "region" && code != unorm.upper(s)) {
+            let variants = ic_display_options(c.id).split("|")
+            if width == "narrow" && variants[2*i+1] != "" { return rt.str(variants[2*i+1]) }
+            if variants[2*i] != "" { return rt.str(variants[2*i]) }
+        }
+        return rt.str(names[i])
+    }
+    if kind == "currency" && c.id != 0 {
+        let cur = ic_index(IC_MONEY,code)
+        let table = ic_names(c.id).split("|")
+        if cur < table.len() { return rt.str(ic_variant(table[cur],"one")) }
+    }
+    if c.id == 0 {
+        let canonical = match kind {
+            "currency" => ic_alias(IC_WORLD_CURRENCY,code)
+            "language" => ic_alias(IC_WORLD_LANGUAGE,code)
+            "region" => ic_alias(IC_WORLD_REGION,code)
+            _ => code.clone()
+        }
+        if canonical != code { return rt.str(canonical.replace("_"," ")) }
+    }
+    if ic(c,"fallback") == "none" { return UNDEFINED }
+    rt.str(code)
+}
+
+priv fn ic_plain(c: IC, places: i64) -> IC {
+    let num = IC { id:c.id }
+    ic_put(mut num,"numberingSystem",ic(c,"numberingSystem"))
+    ic_put(mut num,"maximumFractionDigits","$places")
+    ic_put(mut num,"roundingMode","halfExpand")
+    ic_put(mut num,"useGrouping","auto")
+    num
+}
+
+priv fn ic_relative_time(mut rt: Runtime, c: IC, x: Value, y: Value, parts: bool) -> Value fails { Throw } {
+    let n = rt.to_number(x)?
+    let unit = rt.to_text(y)?
+    if !n.is_finite() { fail rt.range_error("Invalid relative time") }
+    if unit.ends_with("s") { unit = base.own(unit[..unit.len()-1]) }
+    let ix = ic_index(IC_RELATIVES,unit)
+    if ix == 9999 { fail rt.range_error("Invalid unit") }
+    let row = ic_relative(c.id).split("|")
+    let base_ix = (ic_index("long short narrow",ic(c,"style"))*8+ix)*7
+    let out: Vec<ICPart> = []
+    if ic(c,"numeric") == "auto" && n.abs() <= 2.0 && n == n.trunc() {
+        let auto = row[base_ix+2+(n+2.0).to_u64()]
+        if auto != "" {
+            ic_add(mut out,"literal",auto)
+            return ic_finish(mut rt,out,parts)
+        }
+    }
+    let num = ic_plain(c,3)
+    let decimal = ic_decimal(n.abs())
+    let r = ic_round(num,decimal,0)
+    let cat = ic_category(c,r)
+    let idx = base_ix+(n.to_bits()>>63)
+    let spec = ic_variant(row[idx],cat)
+    let i = spec.find("#") ?? spec.len()
+    ic_add(mut out,"literal",spec[..i])
+    if i < spec.len() {
+        let number = ic_render_number(num,move decimal)
+        for p in mut number { p.unit = unit.clone() }
+        out.append_move(move number)
+        ic_add(mut out,"literal",spec[i+1..])
+    }
+    ic_finish(mut rt,out,parts)
+}
+
+priv const IC_DURATION: [str;10] = [
+    "years","months","weeks","days","hours","minutes","seconds","milliseconds","microseconds","nanoseconds"
+]
+
+priv fn ic_duration_options(mut rt: Runtime, o: Value, mut c: IC) fails { Throw } {
+    let style = ic_choose(mut rt,o,"style","long short narrow digital","short")?
+    ic_put(mut c,"style",style)
+    let digital = style == "digital"
+    let numeric = false
+    for i in 0..10u64 {
+        let name = IC_DURATION[i]
+        let allowed = if i < 4 { IC_WIDTH } else if i <= 6 { "short long narrow numeric 2-digit" } else { "short long narrow numeric" }
+        let w = ic_choose(mut rt,o,name,allowed,"")?
+        let def = if (digital && i >= 4 && i <= 6) || w != "" && !(i > 6 && w == "numeric") || numeric && i <= 6 { "always" } else { "auto" }
+        if w == "" {
+            w = if numeric || digital && i >= 4 { "numeric" } else if digital { "short" } else { style.clone() }
+        }
+        let display = ic_choose(mut rt,o,"${name}Display","auto always",def)?
+        if numeric && !ic_in("numeric 2-digit",w) || i > 6 && w == "numeric" && display == "always" {
+            fail rt.range_error("Invalid duration options")
+        }
+        if numeric && i <= 6 { w = "2-digit" }
+        numeric = ic_in("numeric 2-digit",w)
+        ic_put(mut c,name,w)
+        ic_put(mut c,"${name}Display",display)
+    }
+    let fd = ic_integer(mut rt,o,"fractionalDigits",0,9,-1)?
+    if fd >= 0 { ic_put(mut c,"fractionalDigits","$fd") }
+}
+
+priv fn ic_duration(mut rt: Runtime, c: IC, x: Value, parts: bool) -> Value fails { Throw } {
+    let record = if x.is_string() {
+        let .Some(d) = tp_parse_duration(rt.to_utf8(x)) else { fail rt.range_error("Invalid duration string") }
+        d
+    } else if rt.is_state(x,TP_STATE+7) {
+        tp_load_duration(rt,x)
+    } else {
+        if !x.is_object() { fail rt.type_error("Duration record required") }
+        let d = TpDuration {}
+        let any = false
+        // Alphabetical property access is observable for ordinary objects.
+        for i in [3u64,4,8,7,5,1,9,6,2,0] {
+            let v = rt.get_str(x,IC_DURATION[i])?
+            if v.is_undefined() { continue }
+            let n = rt.to_number(v)?
+            if !n.is_finite() || n.trunc() != n { fail rt.range_error("Invalid duration field") }
+            d.parts[i] = n
+            any = true
+        }
+        if !any { fail rt.type_error("Empty duration") }
+        d
+    }
+    // Keep the exact normalized-seconds check below for every input form.
+    let values: [f64;10] = [0.0;10]
+    let neg = tp_sign(record) < 0
+    for i in 0..10u64 {
+        let n = record.parts[i]
+        if !n.is_finite() || (n != 0.0 && (n < 0.0) != neg) { fail rt.range_error("Invalid duration") }
+        values[i] = n.abs()
+    }
+    for i in 0..3u64 {
+        if values[i] >= 4294967296.0 { fail rt.range_error("Duration out of range") }
+    }
+    let total = ic_duration_sum(values,3)
+    if total.len() > 25 || (total.len() == 25 && total >= "9007199254740992000000000") {
+        fail rt.range_error("Duration out of range")
+    }
+    let groups: Vec<Vec<ICPart>> = []
+    let clock = false
+    for i in 0..10u64 {
+        let name = IC_DURATION[i]
+        let width = ic(c,name)
+        let unit = base.own(name[..name.len()-1])
+        let num = ic_plain(c,0)
+        let decimal = ic_decimal(values[i])
+        let numeric = ic_in("numeric 2-digit",width)
+        let merge = i >= 6 && i < 9 && ic(c,IC_DURATION[i+1]) == "numeric"
+        if merge {
+            let d = ic_duration_sum(values,i)
+            let point = d.len().to_i64()-3*(9-i.to_i64())
+            decimal = ICDecimal { digits:d,point }
+            let digits = ic(c,"fractionalDigits")
+            ic_put(mut num,"minimumFractionDigits",digits)
+            ic_put(mut num,"maximumFractionDigits",if digits == "" { "9" } else { digits.clone() })
+            ic_put(mut num,"roundingMode","trunc")
+        }
+        let need_minute = i == 5 && clock && (values[6]+values[7]+values[8]+values[9] != 0.0 || ic(c,"secondsDisplay") == "always")
+        if decimal.digits == "0" && ic(c,"${name}Display") == "auto" && !need_minute {
+            if merge { break }
+            continue
+        }
+        if numeric {
+            if width == "2-digit" { ic_put(mut num,"minimumIntegerDigits","2") }
+            ic_put(mut num,"useGrouping","false")
+        } else {
+            ic_put(mut num,"style","unit")
+            ic_put(mut num,"unit",unit)
+            ic_put(mut num,"unitDisplay",width)
+        }
+        decimal.neg = neg
+        neg = false
+        let rendered = ic_render_number(num,move decimal)
+        for p in mut rendered { p.unit = unit.clone() }
+        if numeric && clock && groups.len() > 0 {
+            let last = groups.len()-1
+            ic_add(mut groups[last],"literal",if c.id == 11 || c.id == 9 { "." } else { ":" })
+            groups[last].append_move(move rendered)
+        } else { groups.push(move rendered) }
+        clock = numeric
+        if merge { break }
+    }
+    let style = ic(c,"style")
+    let g = ic_glue(c,"unit",if style == "digital" { "short" } else { style.clone() })
+    let len = groups.len()
+    let out: Vec<ICPart> = []
+    let i: u64 = 0
+    for group in move groups {
+        if i != 0 { ic_add(mut out,"literal",ic_separator(g,i,len)) }
+        out.append_move(move group)
+        i += 1
+    }
+    ic_finish(mut rt,out,parts)
+}
+
+// Exact integer nanoseconds, including integer doubles beyond 2^53.
+// Never add a fractional subsecond in binary64 before rounding.
+priv fn ic_duration_sum(v: [f64], start: u64) -> str {
+    let value = js.big.from_u64(0)
+    for i in start..10u64 {
+        let radix: u64 = match i { 4 => 24,5 | 6 => 60,_ => 1000 }
+        let addend = js.big.from_f64(v[i]) ?? js.big.from_u64(0)
+        value = value.mul(js.big.from_u64(radix)).add(addend)
+    }
+    js.big.to_text(value,10)
+}

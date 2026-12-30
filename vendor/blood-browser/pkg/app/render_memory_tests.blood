@@ -1,0 +1,14 @@
+namespace app
+
+test "reclaiming export scratch preserves the page and its next painting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = web.Page.open(net.Handle.offline()?,web.PageOptions { width:128.0,height:80.0,scripts:true,visuals:true })
+        defer p.close()
+        let _ = p.set_content("<!doctype html><div style='width:45px;color:blue'>test</div>","about:blank")
+        let first = p.screenshot(web.ShotOptions {})?
+        release_export_cache(mut p,400 * 1024 * 1024)
+        assert p.evaluate("document.querySelector('div').getBoundingClientRect().width")? == "45"
+        let second = p.screenshot(web.ShotOptions {})?
+        assert first.px == second.px
+    }
+}

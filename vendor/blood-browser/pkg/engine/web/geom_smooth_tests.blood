@@ -1,0 +1,60 @@
+namespace web
+
+test "smooth: one-shot outputs jump and settle, live requests move before scroll events" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='height:100px;overflow:auto'><div style='height:600px'></div></div>")
+    assert run(mut rt, "a.scrollTo({top:200,behavior:'smooth'}); a.scrollTop") == "200"
+    run_frame(mut rt, [], 16.0)
+    assert !frame_due(rt)
+    rt.host.o.observe_wait = true
+    assert run(mut rt, """
+        var log = [], done = null;
+        a.addEventListener('scroll', () => log.push('s'));
+        a.addEventListener('scrollend', () => log.push('e'));
+        a.scrollBy({top:200,behavior:'smooth'}).then(x => done=x.interrupted);
+        a.scrollTop
+        """) == "200"
+    assert frame_due(rt)
+    run_frame(mut rt, [], 80.0)
+    assert run(mut rt, "a.scrollTop>200 && a.scrollTop<400 && done===null && log.join('')==='s'") == "true"
+    run_frame(mut rt, [], 500.0)
+    assert run(mut rt, "[a.scrollTop, done, log.join('')].join()") == "400,false,sse"
+    assert !frame_due(rt)
+}
+
+test "smooth: CSS auto behavior, instant override and interrupted scrollIntoView" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='height:100px;overflow:auto;scroll-behavior:smooth'><div style='height:600px'></div><div id=b>target</div></div>")
+    rt.host.o.observe_wait = true
+    assert run(mut rt, "var done; b.scrollIntoView({container:'nearest'}).then(x => done=x.interrupted); a.scrollTop") == "0"
+    run_frame(mut rt, [], 80.0)
+    assert run(mut rt, "a.scrollTop>0 && a.scrollTop<500") == "true"
+    assert run(mut rt, "a.scrollTo({top:30, behavior:'instant'}); a.scrollTop") == "30"
+    run_frame(mut rt, [], 500.0)
+    settle(mut rt)
+    assert run(mut rt, "[done,a.scrollTop].join()") == "true,30"
+    assert !frame_due(rt)
+}
+
+test "smooth: asking for the same place again goes on, and boxes of one request end on their own" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='height:100px;overflow:auto'><div style='height:300px'></div><div id=b style='height:100px;overflow:auto'><div style='height:600px'></div><div id=c>target</div></div><div style='height:300px'></div></div>")
+    rt.host.o.observe_wait = true
+    assert run(mut rt, "a.scrollTo({top:200,behavior:'smooth'}); a.scrollTop") == "0"
+    for i in 1u32..40 {
+        run_frame(mut rt, [], i.to_f64() * 16.0)
+        let _ = run(mut rt, "a.scrollTo({top:200,behavior:'smooth'}); 1")
+    }
+    assert run(mut rt, "a.scrollTop") == "200" && !frame_due(rt)
+    // Both boxes move; taking the inner one away leaves the outer on its way to where it was going.
+    assert run(mut rt, "a.scrollTo({top:0,behavior:'instant'}); var done; c.scrollIntoView({behavior:'smooth'}).then(x => done = x.interrupted); 1") == "1"
+    run_frame(mut rt, [], 720.0)
+    assert run(mut rt, "a.scrollTop > 0 && b.scrollTop > 0 && b.scrollTop < 500") == "true"
+    assert run(mut rt, "b.scrollTo({top:7,behavior:'instant'}); b.scrollTop") == "7"
+    run_frame(mut rt, [], 1300.0)
+    settle(mut rt)
+    assert run(mut rt, "[a.scrollTop > 200, b.scrollTop, done].join()") == "true,7,true"
+}

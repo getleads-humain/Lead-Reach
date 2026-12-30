@@ -1,0 +1,68 @@
+namespace app
+
+test "service policy cannot be set by callers" {
+    let r = read_request(.Html, "", "url=example.com")?
+    policy(mut r, false)?
+    assert !r.job.allow_file && !r.job.allow_private
+    assert (try read_request(.Html, "", "url=example.com&allow_file=true")).is_err()
+    for url in ["file:///etc/hosts","FILE:/a","http://127.0.0.1/","http://[::1]/","http://localhost:9000","http://10.1.2.3","http://169.254.169.254","http://172.31.0.5","http://192.168.3.2","http://2130706433"] {
+        r.job.url = url.clone()
+        assert (try policy(mut r, false)).is_err()
+    }
+    r.job.url = "http://localhost"
+    policy(mut r, true)?
+    assert r.job.allow_private && !r.job.allow_file
+}
+
+test "only bearer authorization" {
+    let h = ReqHead { method: "GET", path: "/", query: "", authorization: "bearer abc" }
+    assert authorized(h, "abc") && !authorized(h, "ab") && !authorized(h, "abcd")
+    h.authorization = "Basic abc"
+    assert !authorized(h, "abc")
+}
+
+test "openapi is JSON and lists all page endpoints" {
+    let v = std.json.decode_value_bytes(openapi(), 32)?
+    let paths = v.get("paths")?
+    let fields = v.get("components")?.get("schemas")?.get("Page")?.get("properties")?
+    for name in ["landscape","print_background","header_footer","tagged_pdf"] {
+        assert fields.get(name)?.get("type")?.as_str() == .Some("boolean")
+    }
+    let names = fields.get("outputs")?.get("items")?.get("enum")?
+    assert names.len() == 5
+    let bundle = Job { what: .Render }
+    for i in 0..names.len() {
+        let name = names.at(i)?.as_str() ?? ""
+        add_output(mut bundle, name)?
+    }
+    assert bundle.outputs.contains(.Text) && bundle.outputs.contains(.Evaluate)
+    assert fields.get("clock_ms")?.get("type")?.as_str() == .Some("number")
+    assert fields.get("format")?.get("enum")?.encode().contains(r#""csv""#)
+    for op in ["render","screenshot","markdown","html","text","links","metadata","tables","extract","evaluate","pdf"] {
+        let path = paths.get("/v1/$op")?
+        assert path.get_view("get").is_some() && path.get_view("post").is_some()
+    }
+}
+
+test "wire syntax and local targets fail closed" {
+    assert refused("GET / HTTP/1.9\r\nHost: a\r\n\r\n") == 505
+    assert refused("GET / HTTP/1.1\r\nHost: a\r\nAuthorization:\r\nAuthorization: Bearer x\r\n\r\n") == 400
+    assert refused("GET / HTTP/1.1\r\nHost: a\n\r\n\r\n") == 400
+    assert (try tidy_url("fi\nle:/tmp")).is_err()
+    assert local_target("http://[::ffff:127.0.0.1]/") && local_target("https://168.63.129.16/")
+    assert !local_target("https://[2606:4700:4700::1111]/") && !local_target("https://1.1.1.1/")
+}
+
+test "non-loopback configuration requires auth and defaults to private networks off" {
+    provide { std.sys.Host, std.os.Libc } {
+        let options = cli.matches(service_spec(), ["--host", "0.0.0.0", "--token", "example"])?
+        let c = config(options)?
+        assert !c.private_networks && c.host == "0.0.0.0"
+        let limited = cli.matches(service_spec(), ["--block-private-networks"])?
+        assert !config(limited)?.private_networks
+        let both = cli.matches(service_spec(), ["--token", "example", "--allow-private-networks", "--block-private-networks"])?
+        assert try { let _ = config(both)?; false } catch { ApiError { .. } | std.sys.IoError { .. } => true }
+        let blank = cli.matches(service_spec(), ["--host", "0.0.0.0", "--token="])?
+        assert try { let _ = config(blank)?; false } catch { ApiError { .. } | std.sys.IoError { .. } => true }
+    }
+}

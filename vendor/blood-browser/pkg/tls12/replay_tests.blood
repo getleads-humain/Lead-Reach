@@ -1,0 +1,204 @@
+/// Whole handshakes, replayed from recordings of `openssl s_server` (`recorded_tests.blood`).
+namespace tls12
+
+priv const T_HOST: str = "site.example.test"
+priv const T_NOW: i64 = 1790000000
+
+priv struct Recording { priv first: str, priv second: str, priv v13: bool, priv suite: str, priv group: str, priv alpn: str }
+
+priv fn recordings() -> Vec<Recording> {
+    [
+        Recording { first: REC_RSA12_1, second: REC_RSA12_2, v13: false, suite: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", group: "x25519", alpn: "http/1.1" },
+        Recording { first: REC_EC12_1, second: REC_EC12_2, v13: false, suite: "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", group: "secp384r1", alpn: "" },
+        Recording { first: REC_CHACHA12_1, second: REC_CHACHA12_2, v13: false, suite: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256", group: "secp256r1", alpn: "" },
+        Recording { first: REC_SEALED12_1, second: REC_SEALED12_2, v13: false, suite: "TLS_RSA_WITH_AES_256_GCM_SHA384", group: "", alpn: "" },
+        Recording { first: REC_RSA13_1, second: REC_RSA13_2, v13: true, suite: "TLS_AES_128_GCM_SHA256", group: "x25519", alpn: "http/1.1" },
+        Recording { first: REC_RETRY13_1, second: REC_RETRY13_2, v13: true, suite: "TLS_AES_256_GCM_SHA384", group: "secp256r1", alpn: "" },
+    ]
+}
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2)
+    let b: [u8] = s
+    for i in 0..b.len / 2 { out.push(((std.enc.hex_nibble(b[2 * i]) ?? 0) << 4) | (std.enc.hex_nibble(b[2 * i + 1]) ?? 0)) }
+    out
+}
+
+priv fn test_client(move options: Options) -> Client {
+    let roots = tls.TrustStore.new()
+    try { roots.insert_der(unhex(REC_ROOT))? } catch { _ => assert false }
+    Client.new(move roots, move options)
+}
+
+/// A connection with the fixed random bytes of recording number `n` (from 1).
+priv fn test_conn(mut cl: Client, n: u8, mut wire: std.bytes.Bytes) -> Conn {
+    Conn.new(mut cl, T_HOST, ["http/1.1"], [n; 32], T_NOW, mut wire)
+}
+
+test "recorded handshakes and their resumptions replay" {
+    for r in recordings() {
+        let cl = test_client(Options {})
+        for n in 1u8..=2u8 {
+            let wire = std.bytes.Bytes.new()
+            let plain = std.bytes.Bytes.new()
+            let c = test_conn(mut cl, n, mut wire)
+            assert c.state() is .Handshaking && !c.send("too early", mut wire)
+            let state = c.receive(mut cl, unhex(if n == 1 { r.first } else { r.second }), mut plain, mut wire)
+            assert c.error().message == ""
+            assert state is .Closed
+            let i = c.info()
+            assert (i.version is .Tls13) == r.v13 && i.suite == r.suite
+            assert i.resumed == (n == 2)
+            assert i.group == (if n == 2 && !r.v13 { "" } else { r.group })
+            assert c.alpn() == r.alpn
+            assert i.not_after == 2208988800
+            assert (plain.to_str() ?? "").contains("hello from the test server")
+            assert c.eof() is .Closed && !c.truncated()
+        }
+    }
+}
+
+test "the same bytes in any slices give the same result" {
+    for r in recordings() {
+        let bytes = unhex(r.first)
+        for step in [1u64, 5u64, 6u64, 1000u64] {
+            let cl = test_client(Options {})
+            let wire = std.bytes.Bytes.new()
+            let plain = std.bytes.Bytes.new()
+            let c = test_conn(mut cl, 1, mut wire)
+            let at: u64 = 0
+            while at < bytes.len() {
+                let n = std.num.min<u64>(step, bytes.len() - at)
+                let _ = c.receive(mut cl, bytes.view_of()[at..at + n], mut plain, mut wire)
+                at += n
+            }
+            assert c.state() is .Closed
+            assert (plain.to_str() ?? "").contains("hello from the test server")
+        }
+    }
+}
+
+test "a cut connection is told apart from a finished one" {
+    for r in recordings() {
+        let bytes = unhex(r.first)
+        let cl = test_client(Options {})
+        let wire = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let c = test_conn(mut cl, 1, mut wire)
+        let _ = c.receive(mut cl, bytes.view_of()[0..100], mut plain, mut wire)
+        assert c.eof() is .Failed && c.error().kind is .Truncated
+        let d = test_conn(mut cl, 1, mut wire)
+        // Without the last byte the server's goodbye is missing.
+        let _ = d.receive(mut cl, bytes.view_of()[0..bytes.len() - 1], mut plain, mut wire)
+        assert d.state() is .Open && d.eof() is .Closed && d.truncated()
+    }
+}
+
+test "every flipped bit is noticed" {
+    // One flip per connection, spread over the whole recording. Nothing that was changed may come
+    // through as if it were whole.
+    for r in recordings() {
+        let bytes = unhex(r.first)
+        let clean = unhex(r.first)
+        for k in 0u64..40u64 {
+            let at = k * (bytes.len() - 1) / 39
+            // The version bytes of a record header mean nothing in TLS 1.3 (RFC 8446 5.1).
+            bytes[at] = bytes[at] ^ (1u8 << (k % 8).to_u8())
+            let cl = test_client(Options {})
+            let wire = std.bytes.Bytes.new()
+            let plain = std.bytes.Bytes.new()
+            let c = test_conn(mut cl, 1, mut wire)
+            let _ = c.receive(mut cl, bytes, mut plain, mut wire)
+            let ended = c.eof()
+            let whole = ended is .Closed && !c.truncated()
+            assert !whole || header_version(clean, at) || r.v13 && header_version(clean, at - 1)
+            bytes[at] = clean[at]
+        }
+    }
+}
+
+/// Whether byte `at` is the minor version of an unprotected record's header.
+priv fn header_version(b: Vec<u8>, at: u64) -> bool {
+    let i: u64 = 0
+    while i + 5 <= b.len() {
+        if at == i + 2 { return true }
+        i += 5 + std.bytes.load_u16_be(b, i + 3).to_u64()
+    }
+    false
+}
+
+test "certificate checks can be turned off, and only then" {
+    for r in recordings() {
+        let wire = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let strict = Client.new(tls.TrustStore.new(), Options {})
+        let c = test_conn(mut strict, 1, mut wire)
+        assert c.receive(mut strict, unhex(r.first), mut plain, mut wire) is .Failed
+        assert c.error().kind is .UnknownIssuer && c.error().kind.is_certificate()
+        assert plain.len() == 0
+        let loose = Client.new(tls.TrustStore.new(), Options { insecure: true })
+        let d = test_conn(mut loose, 1, mut wire)
+        assert d.receive(mut loose, unhex(r.first), mut plain, mut wire) is .Closed
+        assert plain.len() > 0
+    }
+}
+
+test "the server Finished gates application writes and ticket caching even with ALPN" {
+    let cl = test_client(Options {})
+    let wire = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let c = test_conn(mut cl, 1, mut wire)
+    let bytes = unhex(REC_RSA12_1)
+    let at: u64 = 0
+    while bytes[at] == REC_HANDSHAKE { at += 5 + std.bytes.load_u16_be(bytes, at + 3).to_u64() }
+    assert bytes[at] == REC_CCS
+    assert c.receive(mut cl, bytes[0..at], mut plain, mut wire) is .Handshaking
+    assert c.alpn() == "http/1.1" && !c.send("no", mut wire) && !c.has_ticket(cl)
+    assert c.eof() is .Failed && c.error().kind is .Truncated
+    assert !c.has_ticket(cl)
+}
+
+test "insecure connections cannot seed the verified ticket cache or skip possession checks" {
+    let cl = Client.new(tls.TrustStore.new(), Options { insecure: true })
+    let plain = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    for r in recordings() {
+        let c = test_conn(mut cl, 1, mut wire)
+        assert c.receive(mut cl, unhex(r.first), mut plain, mut wire) is .Closed
+        assert !c.has_ticket(cl)
+    }
+    let c = test_conn(mut cl, 1, mut wire)
+    let hello12 = hello(0x0303, [0u8; 8], 0xc02f, "")
+    assert c.receive(mut cl, hello12, mut plain, mut wire) is .Handshaking
+    assert c.receive(mut cl, [22,3,3,0,11,11,0,0,7,0,0,4,0,0,1,0], mut plain, mut wire) is .Failed
+    assert c.error().kind is .BadCertificate
+}
+
+test "handshake messages can share a record or split even within their headers" {
+    for r in recordings() {
+        let bytes = unhex(r.first)
+        let flight = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while bytes[at] == REC_HANDSHAKE && bytes[at + 5] != HS_TICKET {
+            let end = at + 5 + std.bytes.load_u16_be(bytes, at + 3).to_u64()
+            flight.push_bytes(bytes[at + 5..end])
+            at = end
+        }
+        for size in [1u64, 3u64, MAX_PLAIN] {
+            let cl = test_client(Options {})
+            let input = std.bytes.Bytes.new()
+            let wire = std.bytes.Bytes.new()
+            let plain = std.bytes.Bytes.new()
+            let c = test_conn(mut cl, 1, mut wire)
+            let i: u64 = 0
+            while i < flight.len() {
+                let end = std.num.min(size + i, flight.len())
+                push_plain(REC_HANDSHAKE, 0x0303, flight.view_range(i, end), mut input)
+                i = end
+            }
+            input.push_bytes(bytes[at..])
+            assert c.receive(mut cl, input, mut plain, mut wire) is .Closed
+            assert c.confirmed() && plain.to_str()?.contains("hello from the test server")
+        }
+    }
+}

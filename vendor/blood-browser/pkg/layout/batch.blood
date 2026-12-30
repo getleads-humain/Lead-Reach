@@ -1,0 +1,60 @@
+namespace layout
+
+/// Several writes, one style pass, no geometry pass. Accept only a
+/// complete journal of CSS-only attributes with stable resource inputs
+/// and append-only style pools. Compare every changed style, not just
+/// the written nodes: sibling selectors and :has can change others.
+/// No box changes until the entire proof succeeds.
+pub fn Tree.try_attributes(mut t:Tree,d:dom.Document,s:css.Styles,was:Vec<u32>,pseudos:Map<(u32,css.Pseudo),u32>) -> bool {
+    if t.cut || d.shadows != 0 || !(d.quirks is .No) || d.version != s.version ||
+        d.nodes.len() != t.of_node.len() || was.len() != s.of_node.len() ||
+        !s.containers.is_empty() || !s.font_lengths.is_empty() || !s.ch_sizes.is_empty() ||
+        !s.metric_sizes.is_empty() || pseudos.len() != s.pseudos.len() { return false }
+    for key in pseudos.keys_view() {
+        if pseudos.lookup(key) != s.pseudos.lookup(key) { return false }
+    }
+    let changed = false
+    for i in 0..was.len() {
+        let old = was[i]
+        let id = s.of_node[i]
+        if old == id { continue }
+        changed = true
+        if id >= s.pool.len() || old >= s.pool.len() || i >= d.nodes.len() { return false }
+        let p = d.nodes[i].parent.ix
+        if p >= was.len() || !s.same_batch_layout(old,id,was[p],s.of_node[p]) { return false }
+    }
+    if changed {
+        let fixes:Vec<(u32,u32)> = []
+        for i in 1..t.boxes.len() {
+            let b = t.boxes[i]
+            // Pseudo styles (and generated text and images) stayed
+            // identical. A default marker instead uses the item's ID.
+            if !(b.pseudo is .None | .Marker) { continue }
+            let n = b.node
+            if n.is_none() {
+                if b.kind is .Text | .Replaced { continue }
+                // Anonymous block/table wrappers inherit their owner's
+                // paint ID, not that of the child which caused the wrap.
+                let at = b.parent
+                while at != NONE && t.boxes[at].node.is_none() { at = t.boxes[at].parent }
+                if at == NONE || !(t.boxes[at].pseudo is .None) { return false }
+                n = t.boxes[at].node
+            } else if b.kind is .Text {
+                // Includes dropped whitespace and display:contents.
+                n = d.at(n).parent
+            }
+            if n.ix >= was.len() { return false }
+            if was[n.ix] == s.of_node[n.ix] { continue }
+            if b.style != was[n.ix] {
+                if b.kind is .Marker && s.pseudos.lookup((n.ix,css.Pseudo.Marker)) == .Some(b.style) { continue }
+                return false
+            }
+            if b.kind is .Replaced && reframed(s,b.style,s.of_node[n.ix]) { return false }
+            fixes.push((i.to_u32(),s.of_node[n.ix]))
+        }
+        for f in fixes { t.boxes[f.0].style = f.1 }
+        if !t.retained.is_empty() { t.retained[0].rebound = true; t.retained[0].prefix.clear() }
+    }
+    t.version = d.version
+    true
+}

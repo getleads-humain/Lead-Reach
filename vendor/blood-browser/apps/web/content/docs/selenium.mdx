@@ -1,0 +1,58 @@
+---
+title: Selenium
+description: Fill a form, wait for the result and save a screenshot in Python.
+---
+
+Use the [installed executable](/docs/install) as the driver. You don't
+need Chrome or ChromeDriver.
+
+Activate a Python 3.12 virtual environment and install `selenium==4.55.0`
+with pip. On minimal Ubuntu, install `python3-venv` first.
+
+## Run the test
+
+Save as `search.py` in a scratch directory. Run it with that Python
+interpreter, with `blood-browser` on PATH and `BLOOD_BROWSER_TOKEN` unset.
+
+```python
+from shutil import which
+from urllib.parse import quote
+
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+
+binary = which("blood-browser")
+if not binary:
+    raise SystemExit("Put blood-browser on PATH first")
+
+html = """
+<title>Search</title>
+<input id="query">
+<button onclick="setTimeout(() => {
+  document.querySelector('p').textContent = document.querySelector('input').value
+}, 75)">Search</button>
+<p></p>
+"""
+
+with webdriver.Chrome(service=Service(binary)) as driver:
+    driver.get("data:text/html;charset=utf-8," + quote(html))
+    driver.find_element(By.ID, "query").send_keys("café")
+    driver.find_element(By.TAG_NAME, "button").click()
+    result = WebDriverWait(driver, 4).until(
+        lambda page: page.find_element(By.CSS_SELECTOR, "p").text
+    )
+    print(driver.title, result)
+    driver.save_screenshot("results.png")
+```
+
+Expect `Search café` and a screenshot in `results.png`. The paragraph
+already exists when you click. Wait for its text, not its presence.
+
+## Why the Chrome class?
+
+Selenium starts the executable passed to `Service`. Setting the Chrome
+browser path instead would still require a separate driver.
+
+To connect to an existing listener, use [WebDriver Remote](/docs/webdriver).

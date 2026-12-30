@@ -1,0 +1,26 @@
+namespace paint
+
+test "waves straddle a pixel center and extend away from text" {
+    let h = line_height_px(2.2,1.0)
+    assert wave_center(46.0,h,1.0) == 49.5
+    assert wave_center(22.0,h,-1.0) == 19.5
+    assert wave_center(36.0,h,0.0) == 36.5
+}
+
+test "square dots stay on a fixed pitch and rounded dots fit the end" {
+    assert decoration_gap(111.0,2.0,2.0,true) == 2.0
+    assert decoration_gap(111.0,4.0,4.0,false) > 4.0
+}
+
+test "a nested larger fragment retains the parent strike distance from its top" {
+    assert strike_top(150.0,21.0,2.0,1.0) == 163.0
+}
+
+test "fractional decoration origins round independently of font offsets" {
+    assert decoration_top(37.75,1.0,.Dotted,1.0) == 37.0
+    assert decoration_top(37.75,1.0,.Dashed,1.0) == 37.0
+    assert decoration_top(37.75,1.0,.Solid,1.0) == 38.0
+    assert decoration_top(9.75,1.0,.Dotted,-1.0) == 10.0
+    let strike = strike_top(150.4,20.0,2.0,1.0)
+    assert decoration_top(strike,1.0,.Double,0.0) == 162.0
+}

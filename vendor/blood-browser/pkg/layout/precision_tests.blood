@@ -1,0 +1,140 @@
+namespace layout
+
+test "page scroll size rounds the final edge without rounding boxes" {
+    let p = page()
+    let x = add(mut p,0,sized(420.75,320.25))
+    let t = solve(p)
+    assert t.page == base.Size { w:421.0,h:320.0 }
+    assert rect(t,x).h == 320.25
+}
+
+test "fractional leading rounds to a layout unit per line, not a pixel per page" {
+    for height in [css.LineHeight.Number(1.55),css.LineHeight.Px(24.79)] {
+        let p = page()
+        p.s.texts[0].white_space = .Pre
+        p.s.texts[0].line_height = height
+        let x = add(mut p,0,style(.Block))
+        let lines = ""
+        for _ in 0..100 { lines.push("a\n") }
+        let _text = words(mut p,x,lines)
+        let t = solve(p)
+        assert t.lines.len() == 100
+        assert rect(t,x).h == 2479.6875
+        assert t.page.h == 2480.0
+    }
+}
+
+test "unitless line height truncates after multiplication, px rounds" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    p.s.texts[0].line_height = .Number(1.2)
+    let x = add(mut p,0,style(.Block))
+    let _ = words(mut p,x,"one\ntwo")
+    let t = solve(p)
+    assert rect(t,x).h == 38.375
+    p.s.texts[0].line_height = .Px(19.2)
+    let t2 = solve(p)
+    assert rect(t2,x).h == 38.40625
+}
+
+test "outside marker preserves trailing margin collapse" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let li = element(mut p,root,"li",style(.ListItem))
+    let child = sized(40.0,12.0)
+    child.margin[2] = .Len(.Px(8.0))
+    let _ = add(mut p,li,move child)
+    let t = solve(p)
+    assert rect(t,li).h == 20.0
+    assert rect(t,root).h == 28.0
+}
+
+test "fractional margins and padding resolve before accumulating positions" {
+    let p = page()
+    let s = style(.Block)
+    s.padding[0] = .Px(1.02)
+    let x = add(mut p,0,move s)
+    let child = sized(40.0,10.0)
+    child.margin[0] = .Len(.Px(3.92))
+    let y = add(mut p,x,move child)
+    let t = solve(p)
+    assert rect(t,y).y == 4.921875
+}
+
+test "unitless and fixed line heights use different layout-unit conversions" {
+    let p = page()
+    let x = add(mut p,0,style(.Block))
+    let _text = words(mut p,x,"one\ntwo")
+    p.s.texts[0].white_space = .Pre
+    p.s.texts[0].line_height = .Number(1.4)
+    let t = solve(p)
+    assert rect(t,x).h == 44.78125
+    p.s.texts[0].line_height = .Px(22.4)
+    let fixed = solve(p)
+    assert rect(fixed,x).h == 44.8125
+}
+
+test "text field in a flex row honors inherited leading without resizing other widgets" {
+    let p = page()
+    let x = add(mut p,0,style(.Flex))
+    let a = element(mut p,x,"input",style(.Block))
+    let b = element(mut p,x,"input",style(.Block))
+    p.doc.set_attr(base.NodeId { ix:b },base.atom.TYPE,"checkbox")
+    p.s.pool[p.s.of_node[x]].align_items = .Start
+    p.s.texts[0].line_height = .Number(1.55)
+    let t = solve(p)
+    assert rect(t,a).h == 24.796875
+    assert rect(t,b).h == 13.0
+}
+
+test "superscript uses a fractional baseline shift, not a whole pixel" {
+    let p = page()
+    let x = add(mut p,0,style(.Block))
+    let _a = words(mut p,x,"normal")
+    let s = style(.Inline)
+    s.vertical_align = .Super
+    let raised = add(mut p,x,move s)
+    let _b = words(mut p,raised,"raised")
+    let t = solve(p)
+    assert rect(t,x).h == 26.328125
+}
+
+test "single-line popup measures a label override and ignores unrelated leading" {
+    let p = page()
+    let x = add(mut p,0,style(.Block))
+    let a = element(mut p,x,"select",style(.InlineBlock))
+    let option = element(mut p,a,"option",style(.Block))
+    let _v = words(mut p,option,"a very long hidden value")
+    p.doc.set_attr(base.NodeId { ix:option },base.atom.LABEL,"AB")
+    p.s.texts[0].line_height = .Number(2.0)
+    let t = solve(p)
+    assert rect(t,a).w > 20.0 && rect(t,a).w < 50.0
+    assert rect(t,a).h < 32.0
+}
+
+test "fractional borders occupy the same device pixels when measured and placed" {
+    let p = page()
+    let row = add(mut p,0,style(.Block))
+    let label = style(.InlineBlock)
+    label.border[0] = css.BorderSide { width:0.4,style:.Solid,color:base.BLACK }
+    label.border[1] = css.BorderSide { width:4.8,style:.Solid,color:base.TRANSPARENT }
+    label.border[3] = label.border[1]
+    let icon = add(mut p,row,move label)
+    let t = solve(p)
+    assert rect(t,icon).w == 8.0 && rect(t,icon).h == 1.0
+    let db = fonts.FontDb.new()
+    let scaled = run(p.doc,p.s,mut db,p.images,Options { viewport:base.Size { w:400.0,h:300.0 },scale:2.0 })
+    assert rect(scaled,icon).w == 9.0 && rect(scaled,icon).h == 0.5
+}
+
+test "ch sized text columns use the actual zero advance of the chosen font" {
+    let p = page()
+    let outer = add(mut p,0,style(.Block))
+    let s = style(.Block)
+    s.max_width = px(80.0)
+    let child = add(mut p,outer,move s)
+    p.s.ch_sizes.push((p.s.of_node[child],css.prop.MAX_WIDTH,10.0))
+    let zero = words(mut p,child,"0")
+    let t = solve(p)
+    assert (rect(t,child).w - 10.0 * rect(t,zero).w).abs() < EPS
+}

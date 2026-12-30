@@ -1,0 +1,497 @@
+namespace js
+
+priv const NIL: u32 = 0xFFFF_FFFF
+@derive(Copy)
+pub struct Func {
+    pub unit: u32, pub index: u32, pub start: u32, pub regs: u32, pub end: u32
+    pub ctor: bool, pub strict: bool
+    pub kind: js.ast.FuncKind
+    pub generator: bool, pub async_fn: bool
+    /// Initial contiguous ARG instructions that frame setup can copy directly.
+    pub prefix: u8 = 0
+    pub callback: bool = false
+    pub batch: u16 = 0
+    pub reduction: u16 = 0
+    pub leaf: u32 = 0
+    pub expression: InlineExpr = InlineExpr {}
+    pub first_site: u32 = 0
+    pub scalar: u32 = 0
+    pub self_name: u32 = 0
+    /// Of a field initializer: its value takes the field's name, being a function without one.
+    pub names_value: bool = false
+    /// Names the function sets on `this`: how many properties its instances will have room for.
+    pub slots: u8 = 0
+    /// Name of the captured `this` of a derived constructor, or NIL.
+    pub this_name: u32 = NIL
+}
+pub struct Unit {
+    pub reusable: bool = false
+    pub compiled: u32 = 0
+    pub frame_program: u32 = NIL
+    /// Parameter names of compiled functions whose `arguments` share variables with them.
+    pub shared_params: Map<u32, Vec<u32>> = Map.new()
+    /// The page may lend the same arena to a sibling on its next turn.
+    pub syntax_loan: bool = false
+    pub realm: u32
+    pub tree: js.ast.Program
+    pub name: str
+    /// Actual host referrer when a sourceURL pragma supplies a different diagnostic name.
+    pub referrer: Option<str> = .None
+    pub first: u32
+    pub names: Vec<Value>
+    /// Empty until a key is needed, except for module linking.
+    pub keys: Vec<Key>
+    /// Empty until a top-level lookup can be cached.
+    pub bindings: Vec<NameIC>
+    /// Byte where each line starts, made when the first error needs a position.
+    pub lines: Vec<u32> = []
+    /// Where its first character is in the document it's written in, from 0.
+    pub row: u32 = 0
+    pub column: u32 = 0
+    /// For code from `eval`: "eval at NAME (PLACE)".
+    pub origin: str = ""
+    /// UTF-16 offsets at 1 KiB boundaries, populated only for long stack locations.
+    pub columns: Vec<u32> = []
+}
+pub struct ScopeInfo { pub names: Vec<Key> }
+pub struct Realm { pub lexical: Value }
+
+priv fn unlazy_closure(mut rt: Runtime, f: Value) {
+    let n = rt.hidden(f, 0).ix()
+    let info = rt.funcs[n]
+    let previous = rt.realm
+    rt.realm = rt.units[info.unit].realm
+    defer { rt.realm = previous }
+    let arity = rt.units[info.unit].tree.funcs[info.index].arity
+    rt.define_flags(f, js.sym.LENGTH, Value.uint(arity.to_u64()), CONFIGURABLE)
+    rt.define_flags(f, js.sym.NAME, rt.hidden(f, 4), CONFIGURABLE)
+    let ast = rt.units[info.unit].tree.funcs[info.index]
+    if ast.is_generator {
+        let parent = rt.proto(if ast.is_async { P_ASYNC_GENERATOR } else { P_GENERATOR })
+        let prototype = rt.new_object_with(parent, CLASS_OBJECT, 0)
+        rt.define_flags(f, js.sym.PROTOTYPE, prototype, WRITABLE)
+    }
+    if info.ctor && ast.kind is .Normal {
+        let p = rt.new_object()
+        rt.define_flags(p, js.sym.CONSTRUCTOR, f, HIDDEN)
+        rt.define_flags(f, js.sym.PROTOTYPE, p, WRITABLE)
+    }
+}
+
+pub fn Runtime.is_callable(rt: Runtime, v: Value) -> bool {
+    match rt.class_of(v) {
+        CLASS_NATIVE | CLASS_FUNCTION | CLASS_BOUND | CLASS_HOST_ALL => true
+        CLASS_PROXY => rt.hidden(v, 2).bits & 3 != 0
+        _ => false
+    }
+}
+
+pub fn Runtime.is_constructor(rt: Runtime, v: Value) -> bool {
+    let f = v
+    while rt.class_of(f) == CLASS_BOUND { f = rt.hidden(f, 0) }
+    match rt.class_of(f) {
+        CLASS_NATIVE => rt.hidden(f, 0).bits & (1u64 << 36) != 0
+        CLASS_FUNCTION => rt.funcs[rt.hidden(f, 0).ix()].ctor
+        CLASS_PROXY => rt.hidden(f, 2).bits & 3 == 2
+        _ => false
+    }
+}
+
+pub fn Runtime.proto_from_new_target(mut rt: Runtime, fallback: u32) -> Value fails { Throw } {
+    if rt.new_target.is_object() {
+        let target = rt.new_target
+        let p = rt.get(target, js.sym.PROTOTYPE)?
+        if p.is_object() { return p }
+        return default_prototype(mut rt, target, fallback)?
+    }
+    rt.proto(fallback)
+}
+
+/// Calls which skip frame setup (numeric leaves, getters, inline expressions,
+/// scalar calls and hot methods) also record their successful fast path.
+@inline
+priv fn record_hit(mut rt: Runtime, n: u32) {
+    if !rt.host.tools.recording_coverage { return }
+    while rt.coverage_hits.len() <= n { rt.coverage_hits.push(0) }
+    rt.coverage_hits[n] = rt.host.tools.coverage_epoch
+}
+
+/// Nothing is collected while `f` runs, so the caller may hold values in variables.
+pub fn Runtime.call(mut rt: Runtime, f: Value, this: Value, args: [Value]) -> Value fails { Throw } {
+    let v = call_leaf(mut rt, f, args)
+    if !v.is_empty() { return v }
+    apply(mut rt, f, this, args, UNDEFINED)?
+}
+
+/// Only for bodies that need no allocations, coercions or handlers.
+/// EMPTY means to run the original body with a frame.
+@inline
+priv fn call_leaf(mut rt: Runtime, f: Value, args: [Value], receiver: Value = EMPTY) -> Value {
+    if rt.no_gc != 0 && rt.depth != 0 && rt.class_of(f) == CLASS_FUNCTION && rt.fuel > 0 &&
+        !rt.terminated && !rt.out_of_memory && rt.depth < rt.max_depth && rt.frames.len() < 16384 {
+        let n = rt.hidden(f, 0).ix()
+        let leaf = rt.funcs[n].leaf
+        if leaf == 0 && !rt.funcs[n].callback { return EMPTY }
+        if rt.top.to_u64() + args.len() + 2 + rt.funcs[n].regs.to_u64() > rt.max_stack { return EMPTY }
+        if leaf != 0 {
+            let v = leaf_value(leaf, args)
+            if !v.is_empty() { record_hit(mut rt, n); rt.fuel -= 1; return v }
+        } else if (receiver.is_nullish() || receiver.is_object()) && rt.units[rt.funcs[n].unit].realm == rt.realm &&
+            (!rt.recursion_guard || (rt.depth < rt.native_limit && rt.frames.len() < 16000)) &&
+            rt.fuel > 8 && rt.live_bytes + rt.debt <= rt.heap_limit && !rt.gc_due && !rt.full_due && !rt.gc_stress && !rt.open {
+            // Rooted callbacks only. Match both ticks (apply and execute);
+            // leave realm changes, boxing and safepoints to ordinary entry.
+            let v = callback_value(rt, n, f, args)
+            if !v.is_empty() { record_hit(mut rt, n); rt.fuel -= 8; return v }
+        }
+    }
+    EMPTY
+}
+
+/// `call` for a caller that needs none of its values afterwards, or has them on the runtime's stack or
+/// in a live object: collections may run meanwhile, unless someone further up forbids them. Whole
+/// programs run below such calls, and would end at the heap limit without them.
+pub fn Runtime.call_open(mut rt: Runtime, f: Value, this: Value, args: [Value]) -> Value fails { Throw } {
+    rt.open = true
+    apply(mut rt, f, this, args, UNDEFINED)?
+}
+
+/// `call` for a native's loop over a script's callback, when all the native needs afterwards is on the
+/// runtime's stack or in objects there. Garbage of one turn can then go during the next. Without effect
+/// when somebody else is waiting between the native and the script before it.
+pub fn Runtime.call_rooted(mut rt: Runtime, f: Value, this: Value, args: [Value]) -> Value fails { Throw } {
+    let v = call_leaf(mut rt, f, args, this)
+    if !v.is_empty() { return v }
+    if rt.no_gc != rt.entry.level + 1 { return apply(mut rt, f, this, args, UNDEFINED)? }
+    // `apply` publishes the callback arguments before entering `execute`.
+    // Tell it this rooted native is the one boundary where a pending request
+    // may be serviced; it keeps the normal stack-limit check and all values live.
+    rt.no_gc -= 1
+    defer { rt.no_gc += 1 }
+    rt.open = true
+    apply(mut rt, f, this, args, UNDEFINED, true)?
+}
+
+pub fn Runtime.construct(mut rt: Runtime, f: Value, args: [Value]) -> Value fails { Throw } {
+    if !rt.is_constructor(f) { fail rt.type_error("Not a constructor") }
+    apply(mut rt, f, UNDEFINED, args, f)?
+}
+
+pub fn Runtime.set_deadline(mut rt: Runtime, deadline_ns: u64) {
+    rt.deadline_ns = deadline_ns
+    rt.terminated = false
+    rt.fuel = 0
+}
+
+pub fn Runtime.set_heap_limit(mut rt: Runtime, bytes: u64) {
+    rt.heap_limit = bytes
+    rt.read_heap = 0
+    // Every new page raises its limit. Nothing in a heap that was just filled is garbage.
+    if rt.live_bytes + rt.debt > bytes { rt.want_gc() }
+    rt.out_of_memory = false
+}
+
+/// A caller finishing a long operation can ask for a clock read without
+/// also forcing a second RSS sample before a pending collection can run.
+pub fn Runtime.poll(mut rt: Runtime, force_clock: bool = false) fails { Throw } {
+    let limit = if rt.asked { rt.read_heap } else { rt.heap_limit }
+    if (rt.out_of_memory && !rt.asked) || rt.live_bytes + rt.debt > limit {
+        rt.terminated = true
+        fail rt.range_error("JavaScript heap limit exceeded")
+    }
+    let made = std.perf.heap_bytes()
+    let heavy = rt.unweighed == 0 || made.wrapping_sub(rt.weighed) >= WEIGH_STEP
+    // The time limit is seconds and a poll covers microseconds; reading the clock at each was 1% of a page's CPU. Weighing
+    // starts the count again, so it has to look at the clock too, or a script that allocates fast enough would never end.
+    if rt.terminated || (rt.deadline_ns != 0 && (force_clock || heavy || rt.unweighed & 15 == 0) && std.perf.now_ns() >= rt.deadline_ns) {
+        rt.terminated = true
+        fail rt.range_error("Script execution timed out")
+    }
+    if heavy {
+        rt.weighed = made
+        weigh(mut rt)?
+    }
+    rt.unweighed -= 1
+}
+
+/// `poll`, but look at the clock only every so often.
+@inline
+pub fn Runtime.tick(mut rt: Runtime) fails { Throw } {
+    rt.fuel -= 4
+    if rt.fuel <= 0 || rt.terminated || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit {
+        rt.poll()?
+        rt.refuel()
+    }
+}
+
+/// The page process must stay below this. The heap limit counts what scripts hold, but not the nodes,
+/// streams, canvases, compiled code and styles they make through natives.
+/// Pictures and fonts count too: one real page in 35 passes 400 MB. Target: no page over 1 GB.
+pub const PAGE_LIMIT: u64 = 805_306_368
+
+/// The largest trusted local CDP override. Browser and worker defaults stay at PAGE_LIMIT.
+pub const MAX_PAGE_LIMIT: u64 = 1_610_612_736
+
+priv fn page_limit(rt: Runtime) -> u64 { rt.host.o.memory_limit }
+const WEIGH_STEP: u64 = 8_388_608
+
+/// A read may start with more memory live than the page can allocate:
+/// JS may have exhausted the heap, or a render may have filled the RSS
+/// budget. Allow a small result, not an unbounded exemption. Keep the
+/// ceiling fixed until usage returns to the ordinary budget.
+priv const READ_RESERVE: u64 = 16_777_216
+priv fn read_limit(used: u64, budget: u64, prior: u64) -> u64 {
+    if used > budget && prior > budget { return prior }
+    std.num.max(budget, used.saturating_add(READ_RESERVE))
+}
+pub fn Runtime.begin_read(mut rt: Runtime) {
+    rt.read_heap = read_limit(rt.live_bytes + rt.debt,rt.heap_limit,rt.read_heap)
+    rt.read_rss = read_limit(std.perf.rss_bytes() ?? 0,page_limit(rt),rt.read_rss)
+    rt.asked = true
+    rt.unweighed = 0
+}
+pub fn Runtime.end_read(mut rt: Runtime) {
+    rt.asked = false
+    rt.unweighed = 0
+}
+
+/// A just-discarded layout tree can still be resident in the allocator.
+/// Trim at most once per pressure episode, never on every failed poll.
+priv fn claim_trim(mut rt: Runtime, rss: u64, pending: u64) -> bool {
+    if rss < page_limit(rt) - 4 * WEIGH_STEP {
+        rt.trimmed_pressure = false
+        return false
+    }
+    if rt.trimmed_pressure || pending > page_limit(rt) || rss.saturating_add(pending) <= page_limit(rt) { return false }
+    rt.trimmed_pressure = true
+    true
+}
+
+priv fn resident(mut rt: Runtime, pending: u64) -> u64 {
+    let size = std.perf.rss_bytes() ?? 0
+    if claim_trim(mut rt, size, pending) {
+        let _ = std.mem.trim_heap()
+        // The budget is unchanged. An unavailable measurement or a trim
+        // that didn't release enough pages still goes through the guard.
+        return std.perf.rss_bytes() ?? size
+    }
+    size
+}
+
+/// For a native about to use about `bytes` more in one go, more than `poll` can see coming: copies of
+/// large trees and strings, large markup to parse. A script may catch this error and go on.
+pub fn Runtime.room(mut rt: Runtime, bytes: u64) fails { Throw } {
+    if bytes < WEIGH_STEP / 4 { return }
+    let limit = if rt.asked { rt.read_rss } else { page_limit(rt) }
+    if resident(mut rt, bytes).saturating_add(bytes) > limit {
+        rt.want_gc()
+        fail rt.range_error("Page memory limit exceeded")
+    }
+}
+
+/// How large the process may get from `size` until a collection looks for native state to let go.
+priv fn enough(size: u64) -> u64 { size + std.num.max(size / 2, 33_554_432) }
+
+/// After every few megabytes of new memory, and now and then because reserved memory fills without any
+/// allocation (more often in a large process): is the process growing? A collection retires the native
+/// state of dead wrappers, so ask for one when it has grown by half, and give up when that didn't help.
+priv fn weigh(mut rt: Runtime) fails { Throw } {
+    let limit = if rt.asked { rt.read_rss } else { page_limit(rt) }
+    let size = resident(mut rt, 0)
+    rt.unweighed = if size > page_limit(rt) / 2 { 64 } else { 1024 }
+    if size <= limit {
+        rt.over = false
+        // The first look only says where growth begins.
+        if rt.gc_size == 0 { rt.gc_size = enough(size) }
+        if size > rt.gc_size {
+            // Mostly it's styles, boxes and pictures that grew. A collection under a native has to keep all
+            // older wrappers with their state, and to mark them, so it's for when memory is short. Otherwise
+            // wait until nothing is in the way of a full one: after this task at the latest.
+            if size > page_limit(rt) / 2 { rt.full_due = true; rt.want_gc() }
+            else { rt.full_due = true; rt.fuel = 0 }
+        }
+        return
+    }
+    if rt.no_gc == rt.entry.level && !rt.over {
+        rt.over = true
+        rt.want_gc()
+        return
+    }
+    rt.terminated = true
+    fail rt.range_error("Page memory limit exceeded")
+}
+
+priv fn apply(mut rt: Runtime, f: Value, this: Value, args: [Value], target: Value, rooted_callback: bool = false) -> Value fails { Throw } {
+    let open = std.mem.replace(mut rt.open, false)
+    // Scripts count their own steps. What a native costs can't be known, so ask the clock before one.
+    if rt.class_of(f) == CLASS_FUNCTION { rt.tick()? } else { rt.poll()?; if rt.fuel <= 0 { rt.refuel() } }
+    if rt.depth >= rt.max_depth || rt.top.to_u64() + args.len() + 2 > rt.max_stack {
+        fail rt.range_error("Maximum call stack size exceeded")
+    }
+    if rt.recursion_guard && rt.depth >= rt.native_limit {
+        fail rt.range_error("Maximum call stack size exceeded")
+    }
+    if !open { rt.no_gc += 1 }
+    let top = rt.top
+    let saved = rt.new_target
+    rt.depth += 1
+    rt.new_target = target
+    defer {
+        rt.top = top
+        rt.new_target = saved
+        rt.depth -= 1
+        if !open { rt.no_gc -= 1 }
+    }
+    // Reserve the whole checked argument window once. Publish all its
+    // roots before realm handling or a callback safepoint can run.
+    let end = top + 2 + args.len().to_u32()
+    rt.reserve_stack(end)
+    rt.stack[top] = f
+    rt.stack[top + 1] = this
+    for i in 0..args.len() { rt.stack[top.to_u64() + 2 + i] = args[i] }
+    rt.top = end
+    if rt.worlds {
+        let realm = target_realm(mut rt, f)?
+        if realm != rt.realm && web.crosses(rt, realm) { return web.world_call(mut rt, f, this, args, target, realm)? }
+    }
+    if rt.class_of(f) == CLASS_HOST_ALL {
+        return web.all_call(mut rt, f, args)?
+    }
+    if rt.class_of(f) == CLASS_PROXY { return proxy_call(mut rt, f, this, args, target)? }
+    if rt.class_of(f) == CLASS_BOUND {
+        let callee = rt.hidden(f, 0)
+        let receiver = rt.hidden(f, 1)
+        let list = rt.hidden(f, 2)
+        let all_args = elements(mut rt, list)?
+        for x in args { all_args.push(x) }
+        rt.open = open
+        return apply(mut rt, callee, receiver, all_args, if target == f { callee } else { target }, rooted_callback)?
+    }
+    if rt.class_of(f) == CLASS_FUNCTION {
+        // Open rooted callbacks have already published f, this and args above.
+        // Service allocation pressure only here, never while bare native locals exist.
+        if rooted_callback && rt.no_gc == rt.entry.level && (rt.gc_due || rt.full_due || rt.gc_stress) { rt.safepoint() }
+        return execute(mut rt, top, args.len().to_u32(), target)?
+    }
+    if rt.class_of(f) != CLASS_NATIVE { fail rt.type_error("${value_text(mut rt, f)} is not a function") }
+    native_window(mut rt, f, top + 2, args.len().to_u32(), target, false)?
+}
+
+/// `Runtime.call`, or with a `target` `construct`, for a caller that has entered the realm of `f`.
+pub fn Runtime.apply_here(mut rt: Runtime, f: Value, this: Value, args: [Value], target: Value) -> Value fails { Throw } {
+    apply(mut rt, f, this, args, target)?
+}
+
+/// CALL already placed the receiver and arguments, but still needs to
+/// enter a native frame. apply() has already entered one (window=false).
+/// Keep the same GC/realm and result protocol for both entry paths.
+priv fn native_window(mut rt: Runtime, f: Value, base: u32, argc: u32, target: Value = UNDEFINED, window: bool = true) -> Value fails { Throw } {
+    let top = rt.top
+    let saved = rt.new_target
+    if window {
+        if rt.terminated || rt.out_of_memory { rt.poll()? }
+        if rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) {
+            fail rt.range_error("Maximum call stack size exceeded")
+        }
+        if target.is_object() {
+            if !rt.is_constructor(f) { fail rt.type_error("Not a constructor") }
+            rt.stack[base - 1] = UNDEFINED
+        }
+        rt.depth += 1
+        rt.new_target = target
+    }
+    defer {
+        if window {
+            rt.top = top
+            rt.new_target = saved
+            rt.depth -= 1
+        }
+    }
+    let raw = rt.heap[f.ix() + 2]
+    let previous = rt.realm
+    rt.realm = (raw >> 40).to_u32()
+    defer { rt.realm = previous }
+    let dispatch = rt.mods[raw & 4095].f
+    let protect = raw & (2u64 << 36) == 0
+    if protect { rt.no_gc += 1 }
+    let ok = dispatch(mut rt, (raw >> 12).to_u32() & 65535, base, argc)
+    if protect { rt.no_gc -= 1 }
+    if rt.worlds && (raw & 4095).to_u32() >= rt.core_mods {
+        // Page state may hold a value another world stored there.
+        let v = if ok { rt.ret } else { rt.exc }
+        if v.is_object() {
+            let realm = rt.realm
+            v = web.into_world(mut rt, v, realm)
+            if ok { rt.ret = v } else { rt.exc = v }
+        }
+    }
+    if !ok { fail Throw { v: rt.exc } }
+    // Native allocation can request a collection by emptying fuel. Preserve
+    // that request for the next script loop edge or call, where temporary
+    // native values are no longer rooted. Ordinary native calls still refill
+    // their amortized clock budget after polling.
+    if window { rt.fuel -= 4 }
+    if !window || rt.fuel <= 0 || rt.terminated || rt.out_of_memory || rt.live_bytes + rt.debt > rt.heap_limit {
+        rt.poll()?
+        if window && !rt.gc_due && !rt.full_due { rt.refuel() }
+    }
+    let result = rt.ret
+    rt.ret = UNDEFINED
+    result
+}
+
+pub fn Runtime.capture_stack(mut rt: Runtime, e: Value) {
+    let stack = stack_text(mut rt, e, UNDEFINED)
+    if rt.class_of(e) == CLASS_ERROR {
+        rt.set_hidden(e, 0, stack)
+        let get = rt.proto(F_STACK_GET)
+        if !get.is_undefined() {
+            let _ = rt.ordinary_define(e.ix(), js.sym.STACK, Desc.accessor(get, rt.proto(F_STACK_SET), CONFIGURABLE))
+        }
+    } else { rt.define_flags(e, js.sym.STACK, stack, HIDDEN) }
+}
+
+/// `String(v)` for a message, whatever `v` is. Scripts can't run after a limit was hit, so the text of
+/// its error is put together from what it holds.
+pub fn Runtime.describe(mut rt: Runtime, v: Value) -> str {
+    if !rt.terminated && (try rt.to_text(v)) is .Ok(s) { return s.clone() }
+    if rt.class_of(v) == CLASS_ERROR && (try rt.get_own(v.ix(), js.sym.MESSAGE)) is .Ok(.Some(d)) && d.value.is_string() {
+        let text = rt.to_utf8(d.value)
+        return "RangeError: $text"
+    }
+    "<unprintable exception>"
+}
+
+pub fn Runtime.format_uncaught(mut rt: Runtime, v: Value) -> str {
+    // No calls after termination, even to the built-in Error.stack getter.
+    if rt.terminated {
+        let saved = if rt.class_of(v) == CLASS_ERROR { rt.hidden(v, 0) } else { UNDEFINED }
+        return if saved.is_string() { rt.to_utf8(saved) } else { rt.describe(v) }
+    }
+    if v.is_object() {
+        let s = rt.get(v, js.sym.STACK) ?? UNDEFINED
+        if s.is_string() { return rt.to_utf8(s) }
+    }
+    rt.describe(v)
+}
+
+/// GetPrototypeFromConstructor falls back to the *target's* realm, not the
+/// currently executing constructor's. Unwrap bound functions and proxy chains.
+priv fn default_prototype(mut rt: Runtime, target: Value, fallback: u32) -> Value fails { Throw } {
+    let realm = target_realm(mut rt, target)?
+    rt.intrinsics[realm * INTRINSICS + fallback]
+}
+
+/// The realm a function's code runs in.
+pub fn target_realm(mut rt: Runtime, target: Value) -> u32 fails { Throw } {
+    let v = target
+    while rt.class_of(v) == CLASS_BOUND || rt.class_of(v) == CLASS_PROXY {
+        v = rt.hidden(v, 0)
+        if v.is_null() { fail rt.type_error("Revoked new.target") }
+    }
+    match rt.class_of(v) {
+        CLASS_NATIVE => (rt.hidden(v, 0).bits >> 40).to_u32()
+        CLASS_FUNCTION => rt.units[rt.funcs[rt.hidden(v, 0).ix()].unit].realm
+        _ => rt.realm
+    }
+}

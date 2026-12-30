@@ -1,0 +1,14 @@
+namespace net
+
+test "proxy URLs" {
+    let p = parse_proxy("socks5h://us%40er:p%3Ass@Proxy.Example:9050")?
+    assert p.scheme == "socks5h" && p.host == "proxy.example" && p.port == 9050 && p.user == "us@er" && p.password == "p:ss"
+    let q = parse_proxy("10.0.0.1:3128")?
+    assert q.scheme == "http" && q.host == "10.0.0.1" && q.port == 3128 && q.user == ""
+    assert parse_proxy("https://p.example")?.port == 443
+    assert parse_proxy("https://p.example:80/")?.port == 80
+    assert parse_proxy("socks5://[::1]:1")?.host == "[::1]"
+    assert (try parse_proxy("ftp://x")) is .Err(_)
+    assert (try parse_proxy("http://")) is .Err(_)
+    assert parse_no_proxy("a.com, .b.com c.com") == ["a.com", ".b.com", "c.com"]
+}

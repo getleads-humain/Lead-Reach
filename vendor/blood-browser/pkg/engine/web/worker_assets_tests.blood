@@ -1,0 +1,32 @@
+namespace web
+
+test "a reused sheet has the original base and text but no later CSSOM changes" {
+    let c = WorkerFonts.new(true)
+    c.begin_assets(false,true)
+    let text = ""
+    for i in 0..32 { text.push(".x$i{background:url(img.png);color:green}") }
+    let a = memo_sheet(mut c.assets,text,"https://a.test/p/",.No,false)
+    let n = a.rules.len()
+    a.rules.clear()
+    let b = memo_sheet(mut c.assets,text,"https://a.test/p/",.No,false)
+    assert b.rules.len()==n && n==32 && c.assets.sheets.len()==1
+    let _ = memo_sheet(mut c.assets,text,"https://b.test/p/",.No,false)
+    let _ = memo_sheet(mut c.assets,text,"https://a.test/p/",.Yes,false)
+    let _ = memo_sheet(mut c.assets,text.replace("green","black"),"https://a.test/p/",.No,false)
+    assert c.assets.sheets.len()==4
+    c.begin_assets(false,true)
+    assert c.assets.sheets.is_empty()
+}
+
+test "worker script reuse needs a session boundary and can be disabled" {
+    let c = WorkerFonts.new(true)
+    c.begin_assets(false,true)
+    assert !c.scripts.enabled
+    c.allow_scripts = true
+    c.begin_assets(false,true)
+    assert c.scripts.enabled
+    c.begin_assets(true,true)
+    assert c.scripts.enabled
+    c.begin_assets(false,false)
+    assert !c.scripts.enabled
+}

@@ -1,0 +1,415 @@
+/// XPath 1.0: from text to a flat tree of expressions. Names become atoms and prefixes namespaces
+/// here, so an expression can be evaluated many times without running scripts.
+namespace web
+
+@derive(Copy, Eq)
+priv enum XOp { Or, And, Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod, Neg, Union, Number, Text, Call, Path, Filter }
+
+@derive(Copy, Eq)
+priv enum XAxis { Child, Descendant, Parent, Ancestor, FollowingSibling, PrecedingSibling, Following, Preceding, Attribute, Namespace, This, DescendantOrThis, AncestorOrThis }
+
+@derive(Copy, Eq)
+priv enum XTest { Node, Text, Comment, Pi, Any, AnyIn, Name }
+
+priv struct XStep {
+    axis: XAxis
+    what: XTest
+    /// The name as given and in lower case, for HTML elements in HTML documents.
+    name: base.Atom = base.NO_ATOM
+    low: base.Atom = base.NO_ATOM
+    /// Unset for a name without a prefix.
+    ns: Option<dom.Namespace> = .None
+    preds: Vec<u32> = []
+}
+
+priv struct XExpr {
+    op: XOp
+    a: u32 = NO_SLOT
+    b: u32 = NO_SLOT
+    num: f64 = 0.0
+    /// A literal, or the name of a function.
+    text: str = ""
+    args: Vec<u32> = []
+    steps: Vec<XStep> = []
+    /// Path from the top of the tree.
+    root: bool = false
+}
+
+pub struct XPathExpression { simple: Option<SimplePath> = .None, exprs: Vec<XExpr> = [], top: u32 = 0 }
+
+priv enum XBad { Syntax, Prefix(str) }
+
+@derive(Copy, Eq)
+priv enum XTok { End, Number, Text, Name, Star, Symbol, Bad }
+
+priv struct XParser {
+    src: str
+    /// The token at hand: its kind, text and value; `at` is after it.
+    kind: XTok = .End
+    from: u64 = 0
+    at: u64 = 0
+    num: f64 = 0.0
+    /// The token before could end an operand, so a name or `*` now is an operator.
+    operand: bool = false
+    /// The name is an operator (`and`, `or`, `div`, `mod`, or `*` for multiplying).
+    oper: bool = false
+    exprs: Vec<XExpr> = []
+    depth: u32 = 0
+    /// Prefixes with their namespaces, resolved before parsing.
+    known: Vec<(str, dom.Namespace)> = []
+}
+
+priv const MAX_X_DEPTH: u32 = 128
+priv const MAX_X_SIZE: u64 = 20000
+
+priv fn x_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// The end of the NCName at `from`; `from` when there's none.
+priv fn name_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == ':' { break }
+        let c = std.text.decode_char(s, i)
+        if !xml_name_char(c.c, i == from) { break }
+        i += c.len
+    }
+    i
+}
+
+priv fn XParser.next(mut p: XParser) {
+    let s: view str = p.src
+    p.operand = p.kind is .Number | .Text || (p.kind is .Name && !p.oper) || (p.kind is .Star && !p.oper) || (p.kind is .Symbol && (s[p.from..p.at] == ")" || s[p.from..p.at] == "]" || s[p.from..p.at] == "." || s[p.from..p.at] == ".."))
+    p.oper = false
+    let i = p.at
+    while i < s.len() && x_space(s.byte(i)) { i += 1 }
+    p.from = i
+    p.at = i
+    if i >= s.len() { p.kind = .End; return }
+    let c = s.byte(i)
+    let d: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+    let digit = c >= '0' && c <= '9'
+    if digit || (c == '.' && d >= '0' && d <= '9') {
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i < s.len() && s.byte(i) == '.' { i += 1 }
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        p.kind = .Number
+        p.num = x_number(s[p.from..i])
+        p.at = i
+        return
+    }
+    if c == '"' || c == '\'' {
+        i += 1
+        while i < s.len() && s.byte(i) != c { i += 1 }
+        if i >= s.len() { p.kind = .Bad; return }
+        p.kind = .Text
+        p.at = i + 1
+        return
+    }
+    if c == '*' {
+        p.kind = .Star
+        p.oper = p.operand
+        p.at = i + 1
+        return
+    }
+    let z = name_end(s, i)
+    if z > i {
+        p.kind = .Name
+        p.at = z
+        if p.operand {
+            let w: view str = s[i..z]
+            p.oper = w == "and" || w == "or" || w == "div" || w == "mod"
+            if !p.oper { p.kind = .Bad }
+        }
+        return
+    }
+    p.kind = .Symbol
+    let two = (c == '/' && d == '/') || (c == '.' && d == '.') || (c == ':' && d == ':') || ((c == '!' || c == '<' || c == '>') && d == '=')
+    p.at = i + (if two { 2 } else { 1 })
+    if !two && !(c == '(' || c == ')' || c == '[' || c == ']' || c == '.' || c == '@' || c == ',' || c == '/' || c == '|' || c == '+' || c == '-' || c == '=' || c == '<' || c == '>' || c == ':') { p.kind = .Bad }
+}
+
+priv fn XParser.is(p: XParser, sym: str) -> bool { p.kind is .Symbol && p.src[p.from..p.at] == sym }
+priv fn XParser.take(mut p: XParser, sym: str) -> bool {
+    if !p.is(sym) { return false }
+    p.next()
+    true
+}
+priv fn XParser.need(mut p: XParser, sym: str) fails { XBad } { if !p.take(sym) { fail .Syntax } }
+/// The first byte after white space from here on.
+priv fn XParser.peek(p: XParser) -> u8 {
+    let i = p.at
+    while i < p.src.len() && x_space(p.src.byte(i)) { i += 1 }
+    if i < p.src.len() { p.src.byte(i) } else { 0 }
+}
+
+priv fn XParser.add(mut p: XParser, move e: XExpr) -> u32 fails { XBad } {
+    if p.exprs.len() >= MAX_X_SIZE { fail .Syntax }
+    p.exprs.push(move e)
+    p.exprs.len().to_u32() - 1
+}
+
+/// The binary operator at hand if it's of this precedence: 0 `or`, 1 `and`, 2 equality, 3 relation,
+/// 4 sums, 5 products.
+priv fn XParser.operator(p: XParser, level: u32) -> Option<XOp> {
+    let t: view str = p.src[p.from..p.at]
+    if p.kind is .Star | .Name {
+        if !p.oper { return .None }
+        return match t {
+            "or" if level == 0 => .Some(.Or)
+            "and" if level == 1 => .Some(.And)
+            "*" if level == 5 => .Some(.Mul)
+            "div" if level == 5 => .Some(.Div)
+            "mod" if level == 5 => .Some(.Mod)
+            _ => .None
+        }
+    }
+    if !(p.kind is .Symbol) { return .None }
+    match t {
+        "=" if level == 2 => .Some(.Eq)
+        "!=" if level == 2 => .Some(.Ne)
+        "<" if level == 3 => .Some(.Lt)
+        "<=" if level == 3 => .Some(.Le)
+        ">" if level == 3 => .Some(.Gt)
+        ">=" if level == 3 => .Some(.Ge)
+        "+" if level == 4 => .Some(.Add)
+        "-" if level == 4 => .Some(.Sub)
+        _ => .None
+    }
+}
+
+priv fn XParser.expr(mut p: XParser, mut d: dom.Document, level: u32) -> u32 fails { XBad } {
+    if level == 6 { return p.unary(mut d)? }
+    if level == 0 {
+        p.depth += 1
+        if p.depth > MAX_X_DEPTH { fail .Syntax }
+    }
+    let a = p.expr(mut d, level + 1)?
+    while p.operator(level) is .Some(op) {
+        p.next()
+        let b = p.expr(mut d, level + 1)?
+        a = p.add(XExpr { op, a, b })?
+    }
+    if level == 0 { p.depth -= 1 }
+    a
+}
+
+priv fn XParser.unary(mut p: XParser, mut d: dom.Document) -> u32 fails { XBad } {
+    let minus: u32 = 0
+    while p.take("-") { minus += 1 }
+    let a = p.path(mut d)?
+    while p.take("|") {
+        let b = p.path(mut d)?
+        a = p.add(XExpr { op: .Union, a, b })?
+    }
+    if minus == 0 { return a }
+    // Two minuses still make a number of it.
+    let n = p.add(XExpr { op: .Neg, a })?
+    if minus % 2 == 0 { p.add(XExpr { op: .Neg, a: n })? } else { n }
+}
+
+priv fn node_type(s: str) -> bool { s == "node" || s == "text" || s == "comment" || s == "processing-instruction" }
+
+priv fn XParser.path(mut p: XParser, mut d: dom.Document) -> u32 fails { XBad } {
+    let call = p.kind is .Name && p.peek() == '(' && !node_type(p.src[p.from..p.at])
+    if !(p.kind is .Number | .Text) && !p.is("(") && !call { return p.location(mut d, NO_SLOT)? }
+    let a = p.primary(mut d)?
+    if p.is("[") {
+        let args = p.predicates(mut d)?
+        a = p.add(XExpr { op: .Filter, a, args: move args })?
+    }
+    if p.is("/") || p.is("//") { p.location(mut d, a)? } else { a }
+}
+
+priv fn XParser.primary(mut p: XParser, mut d: dom.Document) -> u32 fails { XBad } {
+    if p.kind is .Number {
+        let num = p.num
+        p.next()
+        return p.add(XExpr { op: .Number, num })?
+    }
+    if p.kind is .Text {
+        let text = base.own(p.src[p.from + 1..p.at - 1])
+        p.next()
+        return p.add(XExpr { op: .Text, text: move text })?
+    }
+    if p.take("(") {
+        let a = p.expr(mut d, 0)?
+        p.need(")")?
+        return a
+    }
+    let text = base.own(p.src[p.from..p.at])
+    p.next()
+    p.need("(")?
+    let args: Vec<u32> = []
+    if !p.is(")") {
+        args.push(p.expr(mut d, 0)?)
+        while p.take(",") { args.push(p.expr(mut d, 0)?) }
+    }
+    p.need(")")?
+    let (lo, hi) = x_arity(text)
+    if args.len() < lo || args.len() > hi { fail .Syntax }
+    p.add(XExpr { op: .Call, text: move text, args: move args })?
+}
+
+/// How few and how many arguments a function takes; an impossible range for unknown names.
+priv fn x_arity(name: str) -> (u64, u64) {
+    match name {
+        "last" | "position" | "true" | "false" => (0, 0)
+        "count" | "id" | "boolean" | "not" | "lang" | "sum" | "floor" | "ceiling" | "round" => (1, 1)
+        "local-name" | "namespace-uri" | "name" | "string" | "string-length" | "normalize-space" | "number" => (0, 1)
+        "concat" => (2, MAX_X_SIZE)
+        "starts-with" | "contains" | "substring-before" | "substring-after" => (2, 2)
+        "substring" => (2, 3)
+        "translate" => (3, 3)
+        _ => (1, 0)
+    }
+}
+
+priv fn XParser.predicates(mut p: XParser, mut d: dom.Document) -> Vec<u32> fails { XBad } {
+    let out: Vec<u32> = []
+    while p.take("[") {
+        out.push(p.expr(mut d, 0)?)
+        p.need("]")?
+    }
+    out
+}
+
+/// A location path; `from` is the expression it goes on from, if any.
+priv fn XParser.location(mut p: XParser, mut d: dom.Document, from: u32) -> u32 fails { XBad } {
+    let steps: Vec<XStep> = []
+    let root = false
+    if p.is("/") || p.is("//") {
+        root = from == NO_SLOT
+        let deep = p.is("//")
+        p.next()
+        if deep { steps.push(XStep { axis: .DescendantOrThis, what: .Node }) } else if root && !p.starts_step() {
+            return p.add(XExpr { op: .Path, root: true })?
+        }
+    }
+    loop {
+        steps.push(p.step(mut d)?)
+        if p.take("/") { continue }
+        if !p.take("//") { break }
+        steps.push(XStep { axis: .DescendantOrThis, what: .Node })
+    }
+    p.add(XExpr { op: .Path, a: from, root, steps: move steps })?
+}
+
+priv fn XParser.starts_step(p: XParser) -> bool { (p.kind is .Name | .Star && !p.oper) || p.is(".") || p.is("..") || p.is("@") }
+
+priv fn axis_named(s: str) -> Option<XAxis> {
+    match s {
+        "child" => .Some(.Child)
+        "descendant" => .Some(.Descendant)
+        "parent" => .Some(.Parent)
+        "ancestor" => .Some(.Ancestor)
+        "following-sibling" => .Some(.FollowingSibling)
+        "preceding-sibling" => .Some(.PrecedingSibling)
+        "following" => .Some(.Following)
+        "preceding" => .Some(.Preceding)
+        "attribute" => .Some(.Attribute)
+        "namespace" => .Some(.Namespace)
+        "self" => .Some(.This)
+        "descendant-or-self" => .Some(.DescendantOrThis)
+        "ancestor-or-self" => .Some(.AncestorOrThis)
+        _ => .None
+    }
+}
+
+priv fn XParser.step(mut p: XParser, mut d: dom.Document) -> XStep fails { XBad } {
+    if p.take(".") { return XStep { axis: .This, what: .Node } }
+    if p.take("..") { return XStep { axis: .Parent, what: .Node } }
+    let axis: XAxis = .Child
+    if p.take("@") { axis = .Attribute } else if p.kind is .Name && p.peek() == ':' {
+        let word = base.own(p.src[p.from..p.at])
+        let i = p.at
+        while i < p.src.len() && x_space(p.src.byte(i)) { i += 1 }
+        if p.src[i..].starts_with("::") {
+            let .Some(x) = axis_named(word) else { fail .Syntax }
+            axis = x
+            p.next()
+            p.need("::")?
+        }
+    }
+    let s = p.node_test(mut d, axis)?
+    s.preds = p.predicates(mut d)?
+    s
+}
+
+priv fn XParser.node_test(mut p: XParser, mut d: dom.Document, axis: XAxis) -> XStep fails { XBad } {
+    if p.kind is .Star && !p.oper {
+        p.next()
+        return XStep { axis, what: .Any }
+    }
+    if !(p.kind is .Name) || p.oper { fail .Syntax }
+    let word = base.own(p.src[p.from..p.at])
+    if p.peek() == '(' {
+        p.next()
+        p.need("(")?
+        let s = XStep { axis, what: match word { "node" => .Node, "text" => .Text, "comment" => .Comment, "processing-instruction" => .Pi, _ => fail .Syntax } }
+        if s.what is .Pi && p.kind is .Text {
+            s.name = d.atoms.intern(p.src[p.from + 1..p.at - 1])
+            p.next()
+        }
+        p.need(")")?
+        return s
+    }
+    // `prefix:name` and `prefix:*` have no space inside.
+    if p.at < p.src.len() && p.src.byte(p.at) == ':' && !p.src[p.at..].starts_with("::") {
+        let ns = p.namespace(word)?
+        let from = p.at + 1
+        if from < p.src.len() && p.src.byte(from) == '*' {
+            p.kind = .Star
+            p.oper = false
+            p.from = from
+            p.at = from + 1
+            p.next()
+            return XStep { axis, what: .AnyIn, ns: .Some(ns) }
+        }
+        let z = name_end(p.src, from)
+        if z == from { fail .Syntax }
+        let name = d.atoms.intern(p.src[from..z])
+        let low = lower_atom(mut d, p.src[from..z])
+        p.at = z
+        p.next()
+        return XStep { axis, what: .Name, name, low, ns: .Some(ns) }
+    }
+    p.next()
+    XStep { axis, what: .Name, name: d.atoms.intern(word), low: lower_atom(mut d, word) }
+}
+
+priv fn XParser.namespace(p: XParser, prefix: str) -> dom.Namespace fails { XBad } {
+    for i in 0..p.known.len() { if p.known[i].0 == prefix { return p.known[i].1 } }
+    fail XBad.Prefix(base.own(prefix))
+}
+
+priv fn parse_xpath(mut d: dom.Document, src: str, move known: Vec<(str, dom.Namespace)>) -> XPathExpression fails { XBad } {
+    let p = XParser { src: base.own(src), known: move known }
+    p.next()
+    let top = p.expr(mut d, 0)?
+    if !(p.kind is .End) { fail .Syntax }
+    let exprs = std.mem.take(mut p.exprs)
+    XPathExpression { exprs: move exprs, top }
+}
+
+/// A string as XPath's `number()` reads it.
+pub fn x_number(s: str) -> f64 {
+    let b: [u8] = s
+    let i: u64 = 0
+    let z = b.len()
+    while i < z && x_space(b[i]) { i += 1 }
+    while z > i && x_space(b[z - 1]) { z -= 1 }
+    let from = i
+    if i < z && b[i] == '-' { i += 1 }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    while i < z {
+        if b[i] == '.' { dots += 1 } else if b[i] >= '0' && b[i] <= '9' { digits += 1 } else { return std.f64.NAN }
+        i += 1
+    }
+    if digits == 0 || dots > 1 { return std.f64.NAN }
+    // The library wants digits on both sides of the point.
+    let t = base.own(s[from..z])
+    if t.starts_with("-.") { t = "-0${t[1..]}" } else if t.starts_with(".") { t = "0$t" }
+    if t.ends_with(".") { t.push("0") }
+    std.num.parse_f64(t) ?? std.f64.NAN
+}

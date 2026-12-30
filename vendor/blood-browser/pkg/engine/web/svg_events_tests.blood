@@ -1,0 +1,84 @@
+namespace web
+
+/// What a page with `body` wrote to `L`, once there are `count` entries and a little later.
+priv fn svg_heard(body: str, count: u32) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("<script>var L=[]</script>$body")?
+    defer p.close()
+    let _ = p.wait_for_function("L.length>=$count", 1500) catch { LoadError { .. } => {} }
+    let _ = p.evaluate("new Promise(r=>setTimeout(r,20))")?
+    p.evaluate("L.join(' ')")?
+}
+
+test "markup: SVG animations say when they would begin and end" {
+    assert svg_heard("<svg><animate onbegin='L.push(event.type)' onend='L.push(event.type)' attributeName=x dur=.05s></svg>", 2)? == "\"beginEvent endEvent\""
+    assert svg_heard("<svg><set id=a begin=indefinite onbegin='L.push(1)'/><animate id=b begin='q.click;20ms' attributeName=x /></svg><script>b.addEventListener('beginEvent',e=>L.push(e.target.id))</script>", 1)? == "\"b\""
+    assert svg_heard("<div id=d></div><script>onload=()=>setTimeout(()=>d.innerHTML='<svg><animateMotion onbegin=L.push(this.tagName)>',5)</script>", 1)? == "\"animateMotion\""
+}
+
+test "SVG clock values" {
+    assert clock_value("01:30:00.5") == .Some(5400.5) && clock_value("2:10") == .Some(130.0)
+    assert clock_value(" 2min ") == .Some(120.0) && clock_value("250ms") == .Some(0.25) && clock_value(".5") == .Some(0.5)
+    assert clock_value("indefinite").is_none() && clock_value("").is_none() && clock_offset("-1s") == .Some(-1.0)
+}
+
+priv fn interval(attrs: str, now: f64) -> str fails { std.sys.IoError, LoadError } {
+    let p = input_page("<svg><animate id=a attributeName=x $attrs /></svg>")?
+    defer p.close()
+    let n = p.find("#a")?
+    if next_interval(p.host.doc, n, now, Timing {}) is .Some(x) { "${x.0} ${x.1}" } else { "none" }
+}
+
+test "SVG animations: intervals as Chromium has them" {
+    assert interval("dur=1s", 0.0)? == "0.0 1.0"
+    assert interval("dur=1s", 2.0)? == "none"
+    assert interval("begin='4s;1s;s.click' dur=2s", 0.0)? == "1.0 3.0"
+    assert interval("begin='4s;1s' dur=2s", 3.5)? == "4.0 6.0"
+    assert interval("begin='0s;1s' dur=2s", 0.0)? == "0.0 1.0"
+    assert interval("begin='0s;1s' dur=2s restart=whenNotActive", 0.0)? == "0.0 2.0"
+    assert interval("dur=1s repeatCount=2.5", 0.0)? == "0.0 2.5"
+    assert interval("dur=1s repeatCount=5 repeatDur=3s", 0.0)? == "0.0 3.0"
+    assert interval("dur=9s end='4s;2s'", 0.0)? == "0.0 2.0"
+    assert interval("begin=2s dur=9s end='1s;5s'", 0.0)? == "2.0 5.0"
+    assert interval("begin=2s dur=1s end=1s", 0.0)? == "none"
+    assert interval("begin=2s dur=1s end='1s;indefinite'", 0.0)? == "2.0 3.0"
+    assert interval("begin=indefinite dur=1s", 0.0)? == "none"
+}
+
+test "SVG animations: repeats, a zero length and one that began before the document" {
+    let log = "onbegin=L.push(event.type[0]) onend=L.push(event.type[0]) onrepeat=L.push(event.type[0])"
+    assert svg_heard("<svg><animate $log attributeName=x dur=.03s repeatCount=3 /></svg>", 4)? == "\"b r r e\""
+    assert svg_heard("<svg><animate $log attributeName=x dur=0s /></svg>", 1)? == "\"b\""
+    assert svg_heard("<svg><animate $log attributeName=x begin=-.02s dur=.05s /></svg>", 1)? == "\"e\""
+}
+
+test "SVG animations: a stopped clock, an edited time and a move in a load listener" {
+    let log = "onbegin=L.push(event.type[0]) onend=L.push(event.type[0])"
+    assert svg_heard("<svg id=s><animate $log attributeName=x begin=.03s dur=.02s /></svg><script>s.pauseAnimations();setTimeout(()=>{L.push('go');s.unpauseAnimations()},120)</script>", 3)? == "\"go b e\""
+    assert svg_heard("<svg><animate id=a $log attributeName=x begin=.05s dur=.02s /></svg><script>onload=()=>{a.setAttribute('begin','indefinite');setTimeout(()=>L.push('later'),120)}</script>", 1)? == "\"later\""
+    assert svg_heard("<svg id=s><animate id=a $log attributeName=x begin=indefinite dur=.5s /></svg><script>onload=()=>setTimeout(()=>{a.setAttribute('begin','0s');s.setCurrentTime(.49)},20)</script>", 2)? == "\"b e\""
+    assert svg_heard("<svg><animate id=a $log attributeName=x begin=indefinite dur=.01s /></svg><script>onload=()=>setTimeout(()=>a.setAttribute('begin','0s;.02s'),90)</script>", 4)? == "\"b e b e\""
+    assert svg_heard("<svg id=s></svg><template id=t><svg><animate id=a $log attributeName=x dur=.01s /></svg></template><script>onload=()=>setTimeout(()=>{s.append(t.content.querySelector('animate'));setTimeout(()=>L.push('later'),60)},60)</script>", 1)? == "\"later\""
+    assert svg_heard("<svg id=s><animate $log attributeName=x begin=.05s dur=.5s /></svg><script>onload=()=>setTimeout(()=>s.setCurrentTime(0),90)</script>", 3)? == "\"b e b\""
+    assert svg_heard("<svg id=s><animate id=a $log attributeName=x begin=9s dur=9s /></svg><script>onload=()=>setTimeout(()=>{s.pauseAnimations();a.setAttribute('begin','0s')},20)</script>", 1)? == "\"b\""
+    assert svg_heard("<svg><animate id=a $log attributeName=x dur=.02s /></svg><svg id=z></svg><script>onload=()=>z.append(a)</script>", 2)? == "\"b e\""
+}
+
+test "SVG animations: repeats survive listeners installed after begin and overdue callbacks" {
+    assert svg_heard("<svg><animate id=a attributeName=x dur=.02s repeatCount=3 /></svg><script>setTimeout(function(){a.addEventListener('repeatEvent',function(e){L.push(e.type)})},5);setTimeout(function(){a.addEventListener('endEvent',function(e){L.push(e.type)})},5)</script>", 3)? == "\"repeatEvent repeatEvent endEvent\""
+    assert svg_heard("<svg><animate id=a attributeName=x begin=-.01s dur=.04s repeatCount=3 /></svg><script>onload=function(){a.addEventListener('repeatEvent',function(e){L.push(e.type)})}</script>", 2)? == "\"repeatEvent repeatEvent\""
+    assert svg_heard("<svg><animate attributeName=x dur=.01s repeatCount=4 onrepeat='L.push(event.type)' onend='L.push(event.type)' /></svg><script>onload=function(){let e=Date.now()+80;while(Date.now()<e){}}</script>", 4)? == "\"repeatEvent repeatEvent repeatEvent endEvent\""
+}
+
+test "SVG animations: handlers hear their own events only" {
+    assert svg_heard("<svg><animate id=a attributeName=x begin=indefinite onend=L.push(event.type) /></svg><script>a.dispatchEvent(new Event('end'));a.dispatchEvent(new Event('endEvent'))</script>", 1)? == "\"endEvent\""
+}
+
+test "SVG begin events that are due are work left on the page" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.schedule(.Timed, 1, 60_000, false)
+    assert !hydration_task(h, now())
+    h.schedule(.Timed, 1, 0, false)
+    assert hydration_task(h, now())
+}

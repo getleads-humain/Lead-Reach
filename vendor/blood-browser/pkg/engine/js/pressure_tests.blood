@@ -1,0 +1,129 @@
+namespace js
+
+test "dynamic functions allocate only name caches they use" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.eval_script("let sum=0;for(let i=0;i<200;i++)sum+=new Function('x','return x+1')(1);sum", "dynamic-caches")? == Value.int(400)
+    let count: u64 = 0
+    for u in rt.units {
+        if u.name != "<Function>" { continue }
+        assert !u.names.is_empty()
+        assert u.keys.is_empty()
+        assert u.bindings.is_empty()
+        count += 1
+    }
+    assert count == 200
+    rt.collect()
+    assert rt.eval_script("sum", "after")? == Value.int(400)
+}
+
+test "lazy name caches support globals and mutation after collection" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.eval_script("globalThis.G=3;globalThis.read=new Function('x','return G+x');globalThis.write=new Function('x','G=x;return G');read(4)", "lazy-global")? == Value.int(7)
+    rt.collect()
+    assert rt.eval_script("write(9)+read(4)", "after")? == Value.int(22)
+    for u in rt.units {
+        if u.name != "<Function>" { continue }
+        assert u.keys.len() == u.names.len()
+        assert u.bindings.len() == u.names.len()
+    }
+}
+
+test "a name materialized before its key still makes an index key" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let value = rt.eval_script("'0'", "lazy-index-key")?
+    let unit = rt.units.len().to_u32() - 1
+    let id: u32 = NIL
+    let numeric: [u8] = "0"
+    for i in 0..rt.units[unit].tree.strs.len() {
+        if rt.units[unit].tree.str(i.to_u32()) == numeric { id = i.to_u32(); break }
+    }
+    assert id != NIL
+    assert rt.unit_name(unit, id) == value
+    let before = rt.metadata_bytes
+    let bytes = rt.units[unit].names.len() * 8
+    assert rt.unit_key(unit, id).is_index()
+    assert rt.metadata_bytes == before + bytes
+    assert rt.unit_name(unit, id) == value
+    assert rt.unit_key(unit, id).is_index() && rt.metadata_bytes == before + bytes
+}
+
+test "page memory guard reclaims allocator scratch once and still refuses excess reservations" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert !claim_trim(mut rt, PAGE_LIMIT, 0)
+    assert claim_trim(mut rt, PAGE_LIMIT + 1, 0)
+    assert !claim_trim(mut rt, PAGE_LIMIT + 1, 0)
+    assert !claim_trim(mut rt, PAGE_LIMIT - 1, WEIGH_STEP)
+    assert !claim_trim(mut rt, PAGE_LIMIT / 2, 0)
+    assert claim_trim(mut rt, PAGE_LIMIT - 1, WEIGH_STEP)
+    assert (try rt.room(std.u64.MAX)).is_err()
+    assert rt.gc_due
+}
+
+test "a collection is asked for once, and not for a limit that is raised or a process that was never weighed" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.collect()
+    rt.set_heap_limit(rt.heap_limit * 2)
+    assert !rt.gc_due
+    rt.poll()?
+    assert !rt.gc_due && !rt.full_due && rt.gc_size > 0
+    // Under a native that holds the heap: asked once, the fuel lasts until the next look.
+    rt.no_gc = 1
+    rt.charge(rt.gc_at + 1)
+    assert rt.gc_due && rt.fuel == 0
+    rt.refuel()
+    let fuel = rt.fuel
+    rt.charge(64)
+    assert rt.gc_due && rt.fuel == fuel
+    // A process that grew waits for a full collection.
+    rt.gc_due = false
+    rt.gc_size = 1
+    rt.unweighed = 0
+    rt.poll()?
+    assert !rt.gc_due && rt.full_due
+    let before = rt.gc_count
+    rt.safepoint()
+    assert rt.gc_count == before
+    rt.no_gc = 0
+    rt.safepoint()
+    assert rt.gc_count == before + 1 && !rt.full_due
+    // A limit below what is there is another matter.
+    rt.set_heap_limit(1)
+    assert rt.gc_due
+}
+
+test "scripts inside natives inside scripts don't mark the whole heap once per level on the way out" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // Each level makes a little; only the innermost makes much.
+    let source = "let keep = Array.from({length: 40000}, (_, i) => ({ i })); function down(n) { if (n) return [n].map(() => down(n - 1))[0]; let x = 0; for (let i = 0; i < 400000; i++) x += [i, i].length; return x }"
+    let _ = rt.eval_script(source, "setup")?
+    rt.collect()
+    let before = rt.gc_count
+    assert rt.eval_script("down(0)", "flat")? == Value.int(800000)
+    let flat = rt.gc_count - before
+    before = rt.gc_count
+    assert rt.eval_script("down(12)", "deep")? == Value.int(800000)
+    let deep = rt.gc_count - before
+    assert flat > 0 && deep <= flat + 3
+}
+
+test "linking a script is no reason to look for garbage, but much syntax is one to let it go" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.collect()
+    let before = rt.gc_count
+    let part = "function f(a, b) { return a + b * 2 - (a ? b : 1) }\n"
+    let _ = rt.eval_script(std.text.repeat(part, 20000), "large")?
+    assert rt.metadata_bytes > rt.gc_at && rt.gc_count == before && rt.debt < rt.gc_at
+    let at: u32 = 0
+    while rt.metadata_bytes < SYNTAX_KEPT && at < 64 { let _ = rt.eval_script(std.text.repeat(part, 20000), "more")?; at += 1 }
+    let much = rt.metadata_bytes
+    let _ = rt.eval_script("for (let i = 0; i < 999; i++);", "after")?
+    assert rt.gc_count == before + 1 && rt.metadata_bytes < much && !rt.units[0].tree.is_whole()
+    assert rt.eval_script("f(2, 3)", "after")? == Value.int(5)
+}

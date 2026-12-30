@@ -1,0 +1,58 @@
+namespace css
+
+test "quirks ID and class matching agrees in selectors and indexed cascade" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    d.append(d.root, a)
+    d.append(a, b)
+    d.set_attr(a, base.atom.ID, "Outer")
+    d.set_attr(b, base.atom.CLASS, "Foo a b c d")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet(".FOO{width:37px} #outer > .fOo{height:42px}", "")])
+    let sel = parse_selector("#outer > .FOO")?
+    d.quirks = .Yes
+    let s = e.style_all(mut d)
+    assert matches(d, b, sel)
+    assert !matches(d, b, parse_selector("[class~=foo]")?)
+    assert s.pool[s.of_node[b.ix]].width == Dim.Len(.Px(37.0))
+    assert s.pool[s.of_node[b.ix]].height == Dim.Len(.Px(42.0))
+    d.quirks = .Limited
+    e.restyle(mut d, mut s)
+    assert !matches(d, b, sel)
+    assert s.pool[s.of_node[b.ix]].width is .Auto
+}
+
+test "only full quirks accepts bare dimensions in authored CSS and style attributes" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    d.set_attr(a, base.atom.STYLE, "height:100;margin-left:-7;padding-top:-1;line-height:2")
+    let e = Engine.new(Media {})
+    for mode in [dom.Quirks.Yes, dom.Quirks.Limited, dom.Quirks.No] {
+        d.quirks = mode
+        e.set_sheets([parse_document_sheet("div{width:200;max-height:-3}", "", mode)])
+        let s = e.style_all(mut d)
+        let b = s.pool[s.of_node[a.ix]]
+        assert b.padding[0] == Len.Px(0.0)
+        assert s.texts[b.text].line_height == LineHeight.Number(2.0)
+        if mode is .Yes {
+            assert b.width == Dim.Len(.Px(200.0))
+            assert b.height == Dim.Len(.Px(100.0))
+            assert b.margin[3] == LenAuto.Len(.Px(-7.0))
+        } else {
+            assert b.width is .Auto && b.height is .Auto
+        }
+    }
+    assert parse_property("width", "20").is_none()
+}
+
+test "the unitless quirk does not leak from longhands into font, inset and border" {
+    let bad = document_declarations("font:14 Arial;inset:2 3;border:2 solid red;border-radius:4", .Yes, false)
+    assert bad.declarations.is_empty()
+    let b = document_declarations("padding:1 2;margin:4 -5 6;border-width:3;text-indent:2;word-spacing:-1;letter-spacing:1", .Yes, false)
+    assert b.declarations.len() == 6
+    assert b.get_property_value("padding-left") == "2px"
+    assert b.get_property_value("margin-left") == "-5px"
+    assert b.get_property_value("border-top-width") == "3px"
+}

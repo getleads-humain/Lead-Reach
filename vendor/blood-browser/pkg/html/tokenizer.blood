@@ -1,0 +1,1305 @@
+/// The tokenizer of the standard, as a machine that can stop after any byte: input arrives in
+/// chunks and through `document.write`. States that pass over long runs take them whole, and a
+/// tag that is all there takes `fast_tag` instead of the states.
+namespace html
+
+@derive(Copy, Eq, Show)
+priv enum State {
+    Data
+    Rcdata
+    Rawtext
+    Script
+    Plaintext
+    TagOpen
+    EndTagOpen
+    TagName
+    /// `<`, `</` and `</name` inside RCDATA, raw text and script text. `raw_state` is the way back.
+    RawLess
+    RawEndOpen
+    RawEndName
+    ScriptEscapeStart
+    ScriptEscapeStartDash
+    ScriptEscaped
+    ScriptEscapedDash
+    ScriptEscapedDashDash
+    ScriptEscapedLess
+    ScriptDoubleEscapeStart
+    ScriptDouble
+    ScriptDoubleDash
+    ScriptDoubleDashDash
+    ScriptDoubleLess
+    ScriptDoubleEscapeEnd
+    BeforeAttrName
+    AttrName
+    AfterAttrName
+    BeforeAttrValue
+    ValueDouble
+    ValueSingle
+    ValueBare
+    AfterValue
+    SelfClosing
+    BogusComment
+    Markup
+    CommentStart
+    CommentStartDash
+    Comment
+    CommentLess
+    CommentLessBang
+    CommentLessBangDash
+    CommentLessBangDashDash
+    CommentEndDash
+    CommentEnd
+    CommentEndBang
+    Doctype
+    BeforeDoctypeName
+    DoctypeName
+    AfterDoctypeName
+    AfterPublicWord
+    BeforePublic
+    PublicDouble
+    PublicSingle
+    AfterPublic
+    BetweenIds
+    AfterSystemWord
+    BeforeSystem
+    SystemDouble
+    SystemSingle
+    AfterSystem
+    BogusDoctype
+    Cdata
+    CdataBracket
+    CdataEnd
+    PiOpen
+    PiTarget
+    AfterPiTarget
+    PiData
+    PiQuestion
+    /// Collecting `&...` in `tmp` until it can be read. `ref_state` is the way back.
+    CharRef
+}
+
+/// U+FFFD in UTF-8.
+const FFFD: [u8; 3] = b"\xEF\xBF\xBD"
+
+/// Run over `text` from `p.at` until its end or until `p.pause` is set.
+priv fn tokenize(mut p: Parser, mut doc: dom.Document, text: str) {
+    let b: [u8] = text
+    let n = b.len()
+    let i = p.at
+    while i < n && !p.pause && doc.nodes.len() <= p.max_len {
+        match p.state {
+            .Data => {
+                let c0 = b[i]
+                if c0 == '<' {
+                    let e = fast_tag(mut p, mut doc, text, i)
+                    if e != 0 {
+                        i = e
+                    } else {
+                        p.state = .TagOpen
+                        i += 1
+                    }
+                } else {
+                    let j = scan3_short(b, i, '<', '&', 0)
+                    if j < n && b[j] == '&' && !p.skip_lf {
+                        i = data_text_with_refs(mut p, mut doc, text, b, i, j)
+                    } else {
+                        if j > i {
+                            let span: view str = text[i..j]
+                            on_text(mut p, mut doc, span)
+                            i = j
+                        }
+                        if i < n {
+                            let c = b[i]
+                            if c == '<' {
+                                let e = fast_tag(mut p, mut doc, text, i)
+                                if e != 0 {
+                                    i = e
+                                } else {
+                                    p.state = .TagOpen
+                                    i += 1
+                                }
+                            } else if c == '&' {
+                                i = text_ref(mut p, mut doc, text, i, .Data)
+                            } else {
+                                on_null(mut p, mut doc)
+                                i += 1
+                            }
+                        }
+                    }
+                }
+            }
+            .Rcdata => {
+                let j = scan3(b, i, '<', '&', 0)
+                if j > i {
+                    let span:view str = text[i..j]
+                    on_text(mut p, mut doc, span)
+                    i = j
+                }
+                if i < n {
+                    if b[i] == '&' {
+                        i = text_ref(mut p, mut doc, text, i, .Rcdata)
+                    } else {
+                        i = raw_special(mut p, mut doc, b, i)
+                    }
+                }
+            }
+            .Rawtext | .Script => {
+                // Only `</` and `<!` can matter, and a script is full of other `<`.
+                let j = scan2(b, i, '<', 0)
+                while j + 1 < n && b[j] == '<' && b[j + 1] != '/' && b[j + 1] != '!' { j = scan2(b, j + 1, '<', 0) }
+                if j > i {
+                    let span:view str = text[i..j]
+                    on_text(mut p, mut doc, span)
+                    i = j
+                }
+                if i < n { i = raw_special(mut p, mut doc, b, i) }
+            }
+            .Plaintext => {
+                let j = scan1(b, i, 0)
+                if j > i { on_text(mut p, mut doc, text[i..j]) }
+                i = j
+                if i < n {
+                    on_text(mut p, mut doc, "\u{fffd}")
+                    i += 1
+                }
+            }
+            .TagOpen | .EndTagOpen | .TagName | .BeforeAttrName | .AttrName | .AfterAttrName | .BeforeAttrValue
+                | .ValueDouble | .ValueSingle | .ValueBare | .AfterValue | .SelfClosing => {
+                i = tag_state(mut p, mut doc, b, i)
+            }
+            .RawLess | .RawEndOpen | .RawEndName | .ScriptEscapeStart | .ScriptEscapeStartDash | .ScriptEscaped
+                | .ScriptEscapedDash | .ScriptEscapedDashDash | .ScriptEscapedLess | .ScriptDoubleEscapeStart
+                | .ScriptDouble | .ScriptDoubleDash | .ScriptDoubleDashDash | .ScriptDoubleLess
+                | .ScriptDoubleEscapeEnd => {
+                i = raw_state(mut p, mut doc, text, i)
+            }
+            .Cdata => {
+                let j = scan2(b, i, ']', 0)
+                if j > i { on_text(mut p, mut doc, text[i..j]) }
+                i = j
+                if i < n {
+                    if b[i] == 0 { on_null(mut p, mut doc) } else { p.state = .CdataBracket }
+                    i += 1
+                }
+            }
+            .CdataBracket => {
+                if b[i] == ']' {
+                    p.state = .CdataEnd
+                    i += 1
+                } else {
+                    on_text(mut p, mut doc, "]")
+                    p.state = .Cdata
+                }
+            }
+            .CdataEnd => {
+                if b[i] == '>' {
+                    p.state = .Data
+                    i += 1
+                } else if b[i] == ']' {
+                    on_text(mut p, mut doc, "]")
+                    i += 1
+                } else {
+                    on_text(mut p, mut doc, "]]")
+                    p.state = .Cdata
+                }
+            }
+            .CharRef => { i = ref_state(mut p, mut doc, b, i) }
+            .BogusComment | .Markup | .CommentStart | .CommentStartDash | .Comment | .CommentLess | .CommentLessBang
+                | .CommentLessBangDash | .CommentLessBangDashDash | .CommentEndDash | .CommentEnd | .CommentEndBang => {
+                i = comment_state(mut p, mut doc, b, i)
+            }
+            .PiOpen | .PiTarget | .AfterPiTarget | .PiData | .PiQuestion => { i = pi_state(mut p, mut doc, b, i) }
+            _ => { i = doctype_state(mut p, mut doc, b, i) }
+        }
+    }
+    p.at = i
+}
+
+// ---- Character references -------------------------------------------------------------------
+
+const REF_BUF_LIMIT: u64 = 4096
+
+/// Coalesce one bounded batch of ordinary text and references in the data state.
+priv fn data_text_with_refs(mut p: Parser, mut doc: dom.Document, text: str, b: [u8], start: u64, first_amp: u64) -> u64 {
+    let n = b.len()
+    let out = std.mem.take(mut p.ref_buf)
+    out.clear()
+    let i = start
+    let j = first_amp
+    // Leave room for one reference: at most two scalars, or a literal &name;.
+    while out.len() + (j - i) <= REF_BUF_LIMIT - (MAX_REF_NAME + 2) {
+        if j > i { out.push(text[i..j]) }
+        i = j
+        if j == n || b[j] != '&' { break }
+        let end = ref_extent(b, j)
+        if end == n && b[end - 1] != ';' {
+            if out.len() > 0 { on_text(mut p, mut doc, out) }
+            out.clear()
+            p.ref_buf = move out
+            begin_ref(mut p, .Data)
+            return j + 1
+        }
+        let r = read_ref(b[j..end], 0, false)
+        if r.used == 0 {
+            out.push(text[j..end])
+            i = end
+        } else {
+            out.push_scalar(r.c1)
+            if r.c2 != 0 { out.push_scalar(r.c2) }
+            i = j + r.used
+        }
+        j = scan3_short(b, i, '<', '&', 0)
+    }
+    if out.len() > 0 { on_text(mut p, mut doc, out) }
+    out.clear()
+    p.ref_buf = move out
+    // The scanned span didn't fit. Borrow it whole rather than copying or splitting UTF-8.
+    if j > i {
+        let span: view str = text[i..j]
+        on_text(mut p, mut doc, span)
+    }
+    j
+}
+
+@inline
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// The `&` at `i` in text.
+priv fn text_ref(mut p: Parser, mut doc: dom.Document, text: str, i: u64, back: State) -> u64 {
+    let b: [u8] = text
+    let end = ref_extent(b, i)
+    if end == b.len() && b[end - 1] != ';' {
+        begin_ref(mut p, back)
+        return i + 1
+    }
+    let r = read_ref(b[i..end], 0, false)
+    if r.used == 0 {
+        on_text(mut p, mut doc, text[i..end])
+        return end
+    }
+    if r.c2 == 0 {
+        let lit: str = match r.c1 {
+            '&' => "&"
+            '<' => "<"
+            '>' => ">"
+            '"' => "\""
+            '\'' => "'"
+            0xA0 => "\u{a0}"
+            _ => ""
+        }
+        if lit.len() > 0 {
+            on_text(mut p, mut doc, lit)
+            return i + r.used
+        }
+    }
+    let s = ref_text(r)
+    on_text(mut p, mut doc, s)
+    i + r.used
+}
+
+priv fn ref_text(r: Ref) -> str {
+    let s: str = ""
+    s.push_scalar(r.c1)
+    if r.c2 != 0 { s.push_scalar(r.c2) }
+    s
+}
+
+priv fn begin_ref(mut p: Parser, back: State) {
+    p.ref_state = back
+    p.tmp.clear()
+    p.tmp.push_byte('&')
+    p.state = .CharRef
+}
+
+priv fn ref_state(mut p: Parser, mut doc: dom.Document, b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        // Only the end of `tmp` decides whether the next byte still belongs.
+        let c = b[i]
+        if !ref_goes_on(p.tmp, c) { break }
+        p.tmp.push_byte(c)
+        i += 1
+        if c == ';' {
+            end_ref(mut p, mut doc, 0)
+            return i
+        }
+    }
+    if i < b.len() { end_ref(mut p, mut doc, b[i]) }
+    i
+}
+
+priv fn ref_goes_on(t: [u8], c: u8) -> bool {
+    let n = t.len()
+    if n == 1 { return c == '#' || is_alnum(c) }
+    if t[1] != '#' { return c == ';' || (is_alnum(c) && n <= MAX_REF_NAME) }
+    if n == 2 { return is_digit(c) || (c | 32) == 'x' }
+    if (t[2] | 32) == 'x' { return is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'f') || (c == ';' && n > 3) }
+    is_digit(c) || c == ';'
+}
+
+/// `tmp` holds a whole reference, or what turned out not to be one. `next` is the byte after it.
+priv fn end_ref(mut p: Parser, mut doc: dom.Document, next: u8) {
+    let t = std.mem.take(mut p.tmp)
+    let in_value = p.ref_state is .ValueDouble | .ValueSingle | .ValueBare
+    let r = read_ref(t, next, in_value)
+    let s = if r.used == 0 { "" } else { ref_text(r) }
+    s.push(t.to_str_range(r.used, t.len()) ?? "")
+    p.state = p.ref_state
+    if in_value { p.val.push_str(s) } else { on_text(mut p, mut doc, s) }
+    t.clear()
+    p.tmp = move t
+}
+
+// ---- Tags -----------------------------------------------------------------------------------
+
+/// Take the whole tag at `i`, where the `<` is, when it's all in this chunk and has nothing odd in
+/// it. Answers where to go on, or 0 to leave it to the states.
+priv fn fast_tag(mut p: Parser, mut doc: dom.Document, text: str, at: u64) -> u64 {
+    let b: [u8] = text
+    let n = b.len()
+    let i = at + 1
+    if i >= n { return 0 }
+    if b[i] == '/' {
+        i += 1
+        if i >= n || !is_alpha(b[i]) { return 0 }
+        let from = i
+        i += 1
+        while i < n && is_name_byte(b[i]) { i += 1 }
+        if i >= n || b[i] != '>' { return 0 }
+        p.tag_name = intern_lower_bytes(mut p, mut doc, text, b, from, i)
+        p.is_end = true
+        p.self_closing = false
+        p.attrs.clear()
+        on_tag(mut p, mut doc)
+        return i + 1
+    }
+    if !is_alpha(b[i]) { return 0 }
+    let from = i
+    i += 1
+    while i < n && is_name_byte(b[i]) { i += 1 }
+    if i >= n || b[i] == 0 { return 0 }
+    let name = intern_lower_bytes(mut p, mut doc, text, b, from, i)
+    p.attrs.clear()
+    if b[i] == '>' {
+        p.tag_name = name
+        p.is_end = false
+        p.self_closing = false
+        on_tag(mut p, mut doc)
+        return i + 1
+    }
+    let closing = false
+    let attr_count: u32 = 0
+    while true {
+        while i < n && is_space(b[i]) { i += 1 }
+        if i >= n { return 0 }
+        let c = b[i]
+        if c == '>' { break }
+        if c == '/' {
+            i += 1
+            if i >= n { return 0 }
+            if b[i] == '>' {
+                closing = true
+                break
+            }
+            continue
+        }
+        if c == '=' || c == 0 { return 0 }
+        let name_from = i
+        i += 1
+        while i < n && is_attr_byte(b[i]) { i += 1 }
+        if i >= n || b[i] == 0 { return 0 }
+        let attr = intern_lower_bytes(mut p, mut doc, text, b, name_from, i)
+        while i < n && is_space(b[i]) { i += 1 }
+        if i >= n { return 0 }
+        let value: str = ""
+        if b[i] == '=' {
+            i += 1
+            while i < n && is_space(b[i]) { i += 1 }
+            if i >= n { return 0 }
+            let q = b[i]
+            if q == '"' || q == '\'' {
+                i += 1
+                let value_from = i
+                let refs = false
+                i = scan3_short(b, i, q, '&', 0)
+                while i < n && b[i] == '&' {
+                    refs = true
+                    i = scan3_short(b, i + 1, q, '&', 0)
+                }
+                if i >= n || b[i] == 0 { return 0 }
+                let part: view str = text[value_from..i]
+                if refs {
+                    if part.len() > 22 { value.reserve(part.len()) }
+                    push_decoded(mut value, part, true)
+                } else { value.push(part) }
+                i += 1
+            } else if q != '>' {
+                let value_from = i
+                let refs = false
+                i = scan_bare(b, i)
+                while i < n && b[i] == '&' {
+                    refs = true
+                    i = scan_bare(b, i + 1)
+                }
+                if i >= n || b[i] == 0 { return 0 }
+                let part: view str = text[value_from..i]
+                if refs {
+                    if part.len() > 22 { value.reserve(part.len()) }
+                    push_decoded(mut value, part, true)
+                } else { value.push(part) }
+            }
+        }
+        if attr_count == 0 {
+            p.attrs.push(dom.Attr { name: attr, value: move value })
+            attr_count = 1
+        } else {
+            if attr_count == 1 {
+                p.tag_serial += 1
+                let first_attr = p.attrs[0].name
+                let _ = first_time(mut p, first_attr)
+                attr_count = 2
+            }
+            if first_time(mut p, attr) { p.attrs.push(dom.Attr { name: attr, value: move value }) }
+        }
+    }
+    p.tag_name = name
+    p.is_end = false
+    p.self_closing = closing
+    on_tag(mut p, mut doc)
+    i + 1
+}
+
+@inline
+priv fn is_name_byte(c: u8) -> bool { (CHAR_CLASS[c] & C_NAME) != 0 }
+
+@inline
+priv fn is_attr_byte(c: u8) -> bool { (CHAR_CLASS[c] & C_ATTR) != 0 }
+
+/// True the first time a tag has this attribute; later ones are dropped.
+@inline
+priv fn first_time(mut p: Parser, a: base.Atom) -> bool {
+    if a.ix >= p.seen.len() { grow_seen(mut p, a.ix) }
+    if p.seen[a.ix] == p.tag_serial { return false }
+    p.seen[a.ix] = p.tag_serial
+    true
+}
+
+priv fn grow_seen(mut p: Parser, ix: u32) {
+    let need = ix.to_u64() + 1
+    p.seen.reserve(need - p.seen.len())
+    while p.seen.len() < need { p.seen.push(0) }
+}
+
+/// The atom of `text[from..to]` in lower case. Nearly every name in a page has been seen before
+/// and fits 16 bytes, so a small table in front of the atoms answers most of them.
+priv fn intern_lower(mut p: Parser, mut doc: dom.Document, text: str, from: u64, to: u64) -> base.Atom {
+    let b: [u8] = text
+    intern_lower_bytes(mut p, mut doc, text, b, from, to)
+}
+
+@inline
+priv fn intern_lower_bytes(mut p: Parser, mut doc: dom.Document, text: str, b: [u8], from: u64, to: u64) -> base.Atom {
+    let len = to - from
+    // Key by spelling, folding only on misses. The first and last eight
+    // bytes cover every byte of names up to 16, including an overlap.
+    // The short tail of a streaming chunk never reads beyond its input.
+    if len == 0 || len > 16 || b.len() - from < 8 || p.names.is_empty() { return intern_long(mut doc, text[from..to]) }
+    let lo = std.bytes.load_u64_le(b, from)
+    let hi: u64 = 0
+    if len <= 8 { lo &= std.u64.MAX >> ((8 - len) * 8) }
+    else { hi = std.bytes.load_u64_le(b, to - 8) }
+    let slot = ((lo ^ hi.rotate_left(23) ^ len << 60).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55)
+    let e = p.names[slot]
+    if e.lo == lo && e.hi == hi && e.len == len.to_u32() { return e.atom }
+    intern_cache_miss(mut p, mut doc, text, from, to, slot, lo, hi, len.to_u32())
+}
+
+priv fn intern_cache_miss(mut p: Parser, mut doc: dom.Document, text: str, from: u64, to: u64, slot: u64, lo: u64, hi: u64, len: u32) -> base.Atom {
+    let atom = intern_long(mut doc, text[from..to])
+    p.names[slot] = CachedName { lo, hi, len, atom }
+    atom
+}
+
+priv fn intern_long(mut doc: dom.Document, name: str) -> base.Atom {
+    let b: [u8] = name
+    for i in 0..b.len() {
+        if b[i] >= 'A' && b[i] <= 'Z' {
+            let low = lowered(name)
+            return doc.atoms.intern(low)
+        }
+    }
+    doc.atoms.intern(name)
+}
+
+@derive(Copy)
+priv struct CachedName { lo: u64 = 0, hi: u64 = 0, len: u32 = 0, atom: base.Atom = base.NO_ATOM }
+
+priv fn begin_tag(mut p: Parser, is_end: bool) {
+    p.is_end = is_end
+    p.self_closing = false
+    p.name.clear()
+    p.val.clear()
+    p.attrs.clear()
+    p.tag_serial += 1
+    p.attr_open = false
+    p.naming_tag = true
+}
+
+/// The name in `p.name` is complete, or the value in `p.val` is.
+priv fn end_piece(mut p: Parser, mut doc: dom.Document) {
+    if p.naming_tag {
+        p.naming_tag = false
+        let s = p.name.to_str() ?? ""
+        p.tag_name = doc.atoms.intern(s)
+        p.name.clear()
+    } else if p.attr_open {
+        p.attr_open = false
+        let s = p.name.to_str() ?? ""
+        let name = doc.atoms.intern(s)
+        if first_time(mut p, name) { p.attrs.push(dom.Attr { name, value: p.val.to_str() ?? "" }) }
+        p.name.clear()
+        p.val.clear()
+    }
+}
+
+priv fn emit_tag(mut p: Parser, mut doc: dom.Document) {
+    end_piece(mut p, mut doc)
+    p.state = .Data
+    if p.is_end { p.attrs.clear() }
+    on_tag(mut p, mut doc)
+}
+
+priv fn begin_attr(mut p: Parser, mut doc: dom.Document) {
+    end_piece(mut p, mut doc)
+    p.attr_open = true
+    p.state = .AttrName
+}
+
+priv fn push_lower(mut out: std.bytes.Bytes, b: [u8]) {
+    for i in 0..b.len() { out.push_byte(lower(b[i])) }
+}
+
+priv fn tag_state(mut p: Parser, mut doc: dom.Document, b: [u8], at: u64) -> u64 {
+    let c = b[at]
+    match p.state {
+        .TagOpen => {
+            if is_alpha(c) {
+                begin_tag(mut p, false)
+                p.state = .TagName
+                return at
+            }
+            if c == '/' {
+                p.state = .EndTagOpen
+                return at + 1
+            }
+            if c == '!' {
+                p.tmp.clear()
+                p.state = .Markup
+                return at + 1
+            }
+            if c == '?' {
+                p.tmp.clear()
+                p.state = .PiOpen
+                return at + 1
+            }
+            p.state = .Data
+            on_text(mut p, mut doc, "<")
+            return at
+        }
+        .EndTagOpen => {
+            if is_alpha(c) {
+                begin_tag(mut p, true)
+                p.state = .TagName
+                return at
+            }
+            if c == '>' {
+                p.state = .Data
+                return at + 1
+            }
+            p.comment.clear()
+            p.state = .BogusComment
+            return at
+        }
+        .TagName => {
+            let i = at
+            while i < b.len() && is_name_byte(b[i]) { i += 1 }
+            push_lower(mut p.name, b[at..i])
+            if i == b.len() { return i }
+            if b[i] == 0 { p.name.push_bytes(FFFD) } else if b[i] == '/' { p.state = .SelfClosing } else if b[i] == '>' {
+                emit_tag(mut p, mut doc)
+            } else { p.state = .BeforeAttrName }
+            return i + 1
+        }
+        .BeforeAttrName => {
+            if is_space(c) { return skip_space(b, at) }
+            if c == '/' || c == '>' {
+                p.state = .AfterAttrName
+                return at
+            }
+            begin_attr(mut p, mut doc)
+            if c == '=' {
+                p.name.push_byte('=')
+                return at + 1
+            }
+            return at
+        }
+        .AttrName => {
+            let i = at
+            while i < b.len() && is_attr_byte(b[i]) { i += 1 }
+            push_lower(mut p.name, b[at..i])
+            if i == b.len() { return i }
+            if b[i] == 0 {
+                p.name.push_bytes(FFFD)
+                return i + 1
+            }
+            if b[i] == '=' {
+                p.state = .BeforeAttrValue
+                return i + 1
+            }
+            p.state = .AfterAttrName
+            return i
+        }
+        .AfterAttrName => {
+            if is_space(c) { return skip_space(b, at) }
+            if c == '/' { p.state = .SelfClosing } else if c == '=' { p.state = .BeforeAttrValue } else if c == '>' {
+                emit_tag(mut p, mut doc)
+            } else {
+                begin_attr(mut p, mut doc)
+                return at
+            }
+            return at + 1
+        }
+        .BeforeAttrValue => {
+            if is_space(c) { return skip_space(b, at) }
+            if c == '"' { p.state = .ValueDouble } else if c == '\'' { p.state = .ValueSingle } else if c == '>' {
+                emit_tag(mut p, mut doc)
+            } else {
+                p.state = .ValueBare
+                return at
+            }
+            return at + 1
+        }
+        .ValueDouble | .ValueSingle => {
+            let q: u8 = if p.state is .ValueDouble { '"' } else { '\'' }
+            let i = scan3(b, at, q, '&', 0)
+            p.val.push_bytes(b[at..i])
+            if i == b.len() { return i }
+            if b[i] == '&' {
+                let back = p.state
+                begin_ref(mut p, back)
+            } else if b[i] == 0 { p.val.push_bytes(FFFD) } else { p.state = .AfterValue }
+            return i + 1
+        }
+        .ValueBare => {
+            let i = scan_bare(b, at)
+            p.val.push_bytes(b[at..i])
+            if i == b.len() { return i }
+            if b[i] == '&' { begin_ref(mut p, .ValueBare) } else if b[i] == 0 { p.val.push_bytes(FFFD) } else if b[i] == '>' {
+                emit_tag(mut p, mut doc)
+            } else { p.state = .BeforeAttrName }
+            return i + 1
+        }
+        .AfterValue => {
+            if c == '/' { p.state = .SelfClosing } else if c == '>' { emit_tag(mut p, mut doc) } else {
+                p.state = .BeforeAttrName
+                return at
+            }
+            return at + 1
+        }
+        _ => {
+            // After a `/` in a tag.
+            if c == '>' {
+                p.self_closing = true
+                emit_tag(mut p, mut doc)
+                return at + 1
+            }
+            p.state = .BeforeAttrName
+            return at
+        }
+    }
+}
+
+// ---- RCDATA, raw text and scripts -----------------------------------------------------------
+
+/// The `<` or NUL at `i` in RCDATA, raw text or a script.
+priv fn raw_special(mut p: Parser, mut doc: dom.Document, b: [u8], i: u64) -> u64 {
+    if b[i] == 0 { on_text(mut p, mut doc, "\u{fffd}") } else {
+        p.raw_state = p.state
+        p.state = .RawLess
+    }
+    i + 1
+}
+
+/// Whether `tmp` names the element whose text this is.
+priv fn is_own_end_tag(p: Parser, doc: dom.Document) -> bool {
+    let name: [u8] = doc.atoms.text(p.last_start)
+    let t: [u8] = p.tmp
+    if t.len() != name.len() || t.len() == 0 { return false }
+    for i in 0..t.len() {
+        if lower(t[i]) != name[i] { return false }
+    }
+    true
+}
+
+priv fn raw_state(mut p: Parser, mut doc: dom.Document, text: str, at: u64) -> u64 {
+    let b: [u8] = text
+    let c = b[at]
+    match p.state {
+        .RawLess => {
+            if c == '/' {
+                p.tmp.clear()
+                p.state = .RawEndOpen
+                return at + 1
+            }
+            if c == '!' && p.raw_state is .Script {
+                p.state = .ScriptEscapeStart
+                on_text(mut p, mut doc, "<!")
+                return at + 1
+            }
+            p.state = p.raw_state
+            on_text(mut p, mut doc, "<")
+            return at
+        }
+        .RawEndOpen => {
+            if is_alpha(c) { p.state = .RawEndName } else {
+                p.state = p.raw_state
+                on_text(mut p, mut doc, "</")
+            }
+            return at
+        }
+        .RawEndName => {
+            let i = at
+            while i < b.len() && is_alpha(b[i]) { i += 1 }
+            p.tmp.push_bytes(b[at..i])
+            if i == b.len() { return i }
+            if (is_space(b[i]) || b[i] == '/' || b[i] == '>') && is_own_end_tag(p, doc) {
+                begin_tag(mut p, true)
+                p.naming_tag = false
+                p.tag_name = p.last_start
+                if b[i] == '>' { emit_tag(mut p, mut doc) } else if b[i] == '/' { p.state = .SelfClosing } else {
+                    p.state = .BeforeAttrName
+                }
+                return i + 1
+            }
+            p.state = p.raw_state
+            let s: str = "</"
+            s.push(p.tmp.to_str() ?? "")
+            on_text(mut p, mut doc, s)
+            return i
+        }
+        .ScriptEscapeStart | .ScriptEscapeStartDash => {
+            if c == '-' {
+                p.state = if p.state is .ScriptEscapeStart { .ScriptEscapeStartDash } else { .ScriptEscapedDashDash }
+                on_text(mut p, mut doc, "-")
+                return at + 1
+            }
+            p.state = .Script
+            return at
+        }
+        .ScriptEscaped | .ScriptDouble => {
+            let double = p.state is .ScriptDouble
+            let i = scan3(b, at, '-', '<', 0)
+            if i > at { on_text(mut p, mut doc, text[at..i]) }
+            if i == b.len() { return i }
+            if b[i] == '-' {
+                p.state = if double { .ScriptDoubleDash } else { .ScriptEscapedDash }
+                on_text(mut p, mut doc, "-")
+            } else if b[i] == 0 { on_text(mut p, mut doc, "\u{fffd}") } else if double {
+                p.state = .ScriptDoubleLess
+                on_text(mut p, mut doc, "<")
+            } else { p.state = .ScriptEscapedLess }
+            return i + 1
+        }
+        .ScriptEscapedDash | .ScriptEscapedDashDash | .ScriptDoubleDash | .ScriptDoubleDashDash => {
+            let double = p.state is .ScriptDoubleDash | .ScriptDoubleDashDash
+            let two = p.state is .ScriptEscapedDashDash | .ScriptDoubleDashDash
+            if c == '-' {
+                p.state = if double { .ScriptDoubleDashDash } else { .ScriptEscapedDashDash }
+                on_text(mut p, mut doc, "-")
+            } else if c == '<' {
+                p.state = if double { .ScriptDoubleLess } else { .ScriptEscapedLess }
+                if double { on_text(mut p, mut doc, "<") }
+            } else if c == '>' && two {
+                p.state = .Script
+                on_text(mut p, mut doc, ">")
+            } else {
+                p.state = if double { .ScriptDouble } else { .ScriptEscaped }
+                return at
+            }
+            return at + 1
+        }
+        .ScriptEscapedLess => {
+            p.tmp.clear()
+            if c == '/' {
+                p.raw_state = .ScriptEscaped
+                p.state = .RawEndOpen
+                return at + 1
+            }
+            p.state = if is_alpha(c) { .ScriptDoubleEscapeStart } else { .ScriptEscaped }
+            on_text(mut p, mut doc, "<")
+            return at
+        }
+        .ScriptDoubleLess => {
+            if c == '/' {
+                p.tmp.clear()
+                p.state = .ScriptDoubleEscapeEnd
+                on_text(mut p, mut doc, "/")
+                return at + 1
+            }
+            p.state = .ScriptDouble
+            return at
+        }
+        _ => {
+            // `<script` inside an escaped script starts a doubly escaped part, `</script` ends it.
+            let starting = p.state is .ScriptDoubleEscapeStart
+            let i = at
+            while i < b.len() && is_alpha(b[i]) { i += 1 }
+            push_lower(mut p.tmp, b[at..i])
+            if i > at { on_text(mut p, mut doc, text[at..i]) }
+            if i == b.len() { return i }
+            if is_space(b[i]) || b[i] == '/' || b[i] == '>' {
+                let script = p.tmp.view_of().eq(b"script")
+                p.state = if script == starting { .ScriptDouble } else { .ScriptEscaped }
+                on_text(mut p, mut doc, text[i..i + 1])
+                return i + 1
+            }
+            p.state = if starting { .ScriptEscaped } else { .ScriptDouble }
+            return i
+        }
+    }
+}
+
+// ---- Comments and declarations --------------------------------------------------------------
+
+priv fn emit_comment(mut p: Parser, mut doc: dom.Document) {
+    p.state = .Data
+    let s = p.comment.to_str() ?? ""
+    p.comment.clear()
+    on_comment(mut p, mut doc, s)
+}
+
+priv fn comment_state(mut p: Parser, mut doc: dom.Document, b: [u8], at: u64) -> u64 {
+    let c = b[at]
+    match p.state {
+        .Markup => {
+            let k = p.tmp.len()
+            let more = if k < 2 && c == '-' && (k == 0 || p.tmp.view_of()[0] == '-') { true } else {
+                k < 7 && (k == 0 || p.tmp.view_of()[0] != '-') && (lower(c) == DOCTYPE_WORD[k] && (k == 0 || p.tmp.view_of()[0] != '[')
+                    || c == CDATA_WORD[k] && (k == 0 || p.tmp.view_of()[0] == '['))
+            }
+            if !more {
+                p.comment.clear()
+                let t = p.tmp.to_str() ?? ""
+                p.comment.push_str(t)
+                p.state = .BogusComment
+                return at
+            }
+            p.tmp.push_byte(c)
+            if k == 1 && c == '-' {
+                p.comment.clear()
+                p.state = .CommentStart
+            } else if k == 6 && c == '[' {
+                if in_foreign(p) { p.state = .Cdata } else {
+                    p.comment.clear()
+                    p.comment.push_bytes(CDATA_WORD)
+                    p.state = .BogusComment
+                }
+            } else if k == 6 { p.state = .Doctype }
+            return at + 1
+        }
+        .BogusComment => {
+            let i = scan2(b, at, '>', 0)
+            p.comment.push_bytes(b[at..i])
+            if i == b.len() { return i }
+            if b[i] == 0 { p.comment.push_bytes(FFFD) } else { emit_comment(mut p, mut doc) }
+            return i + 1
+        }
+        .CommentStart | .CommentStartDash => {
+            if c == '>' {
+                emit_comment(mut p, mut doc)
+                return at + 1
+            }
+            let dash = p.state is .CommentStartDash
+            if c == '-' {
+                p.state = if dash { .CommentEnd } else { .CommentStartDash }
+                return at + 1
+            }
+            if dash { p.comment.push_byte('-') }
+            p.state = .Comment
+            return at
+        }
+        .Comment => {
+            let i = scan3(b, at, '-', '<', 0)
+            p.comment.push_bytes(b[at..i])
+            if i == b.len() { return i }
+            if b[i] == 0 { p.comment.push_bytes(FFFD) } else if b[i] == '-' { p.state = .CommentEndDash } else {
+                p.comment.push_byte('<')
+                p.state = .CommentLess
+            }
+            return i + 1
+        }
+        .CommentLess => {
+            if c == '!' || c == '<' {
+                p.comment.push_byte(c)
+                if c == '!' { p.state = .CommentLessBang }
+                return at + 1
+            }
+            p.state = .Comment
+            return at
+        }
+        .CommentLessBang => {
+            if c == '-' {
+                p.state = .CommentLessBangDash
+                return at + 1
+            }
+            p.state = .Comment
+            return at
+        }
+        .CommentLessBangDash => {
+            if c == '-' {
+                p.state = .CommentLessBangDashDash
+                return at + 1
+            }
+            p.state = .CommentEndDash
+            return at
+        }
+        .CommentLessBangDashDash => {
+            p.state = .CommentEnd
+            return at
+        }
+        .CommentEndDash => {
+            if c == '-' {
+                p.state = .CommentEnd
+                return at + 1
+            }
+            p.comment.push_byte('-')
+            p.state = .Comment
+            return at
+        }
+        .CommentEnd => {
+            if c == '>' { emit_comment(mut p, mut doc) } else if c == '!' { p.state = .CommentEndBang } else if c == '-' {
+                p.comment.push_byte('-')
+            } else {
+                p.comment.push_bytes(b"--")
+                p.state = .Comment
+                return at
+            }
+            return at + 1
+        }
+        _ => {
+            // `--!`
+            if c == '>' {
+                emit_comment(mut p, mut doc)
+                return at + 1
+            }
+            p.comment.push_bytes(b"--!")
+            if c == '-' {
+                p.state = .CommentEndDash
+                return at + 1
+            }
+            p.state = .Comment
+            return at
+        }
+    }
+}
+
+const DOCTYPE_WORD: [u8; 7] = b"doctype"
+const CDATA_WORD: [u8; 7] = b"[CDATA["
+
+// ---- Processing instructions ----------------------------------------------------------------
+
+priv fn pi_to_comment(mut p: Parser) {
+    p.comment.clear()
+    p.comment.push_byte('?')
+    let t = p.tmp.to_str() ?? ""
+    p.comment.push_str(t)
+    p.state = .BogusComment
+}
+
+priv fn pi_state(mut p: Parser, mut doc: dom.Document, b: [u8], at: u64) -> u64 {
+    let c = b[at]
+    match p.state {
+        .PiOpen => {
+            if is_alpha(c) || c == '_' { p.state = .PiTarget } else { pi_to_comment(mut p) }
+            return at
+        }
+        .PiTarget => {
+            if is_alnum(c) || c == '-' || c == '_' {
+                p.tmp.push_byte(c)
+                return at + 1
+            }
+            if is_space(c) || c == '?' || c == '>' {
+                let t = p.tmp.to_str() ?? ""
+                let low = lowered(t)
+                if low == "xml" || low == "xml-stylesheet" { pi_to_comment(mut p) } else {
+                    p.pi_target = move t
+                    p.comment.clear()
+                    p.state = .AfterPiTarget
+                }
+            } else { pi_to_comment(mut p) }
+            return at
+        }
+        .AfterPiTarget => {
+            if is_space(c) { return skip_space(b, at) }
+            p.state = .PiData
+            return at
+        }
+        .PiData => {
+            let i = scan2(b, at, '?', '>')
+            p.comment.push_bytes(b[at..i])
+            if i == b.len() { return i }
+            if b[i] == '?' { p.state = .PiQuestion } else { emit_pi(mut p, mut doc) }
+            return i + 1
+        }
+        _ => {
+            if c == '>' {
+                emit_pi(mut p, mut doc)
+                return at + 1
+            }
+            p.comment.push_byte('?')
+            p.state = .PiData
+            return at
+        }
+    }
+}
+
+priv fn emit_pi(mut p: Parser, mut doc: dom.Document) {
+    p.state = .Data
+    let data = p.comment.to_str() ?? ""
+    p.comment.clear()
+    let target = std.mem.take(mut p.pi_target)
+    on_pi(mut p, mut doc, target, data)
+}
+
+// ---- DOCTYPE --------------------------------------------------------------------------------
+
+priv struct DoctypeToken {
+    /// Each is `None` when the source leaves it out, which isn't the same as empty.
+    name: Option<str> = .None
+    public_id: Option<str> = .None
+    system_id: Option<str> = .None
+    quirks: bool = false
+}
+
+/// The text gathered in `val` is the name (0), the public (1) or the system identifier (2).
+priv fn end_doctype_piece(mut p: Parser, which: u8) {
+    let s = p.val.to_str() ?? ""
+    p.val.clear()
+    if which == 0 { p.doctype.name = .Some(move s) } else if which == 1 { p.doctype.public_id = .Some(move s) } else {
+        p.doctype.system_id = .Some(move s)
+    }
+}
+
+priv fn emit_doctype(mut p: Parser, mut doc: dom.Document) {
+    p.state = .Data
+    let d = std.mem.replace(mut p.doctype, DoctypeToken {})
+    on_doctype(mut p, mut doc, d)
+}
+
+priv fn doctype_state(mut p: Parser, mut doc: dom.Document, b: [u8], at: u64) -> u64 {
+    let c = b[at]
+    match p.state {
+        .Doctype => {
+            p.doctype = DoctypeToken {}
+            p.val.clear()
+            p.state = .BeforeDoctypeName
+            return at
+        }
+        .BeforeDoctypeName => {
+            if is_space(c) { return at + 1 }
+            if c == '>' {
+                p.doctype.quirks = true
+                emit_doctype(mut p, mut doc)
+                return at + 1
+            }
+            p.state = .DoctypeName
+            return at
+        }
+        .DoctypeName => {
+            if is_space(c) || c == '>' {
+                end_doctype_piece(mut p, 0)
+                p.tmp.clear()
+                p.state = .AfterDoctypeName
+                return at
+            }
+            if c == 0 { p.val.push_bytes(FFFD) } else { p.val.push_byte(lower(c)) }
+            return at + 1
+        }
+        .AfterDoctypeName => {
+            let k = p.tmp.len()
+            if k == 0 {
+                if is_space(c) { return at + 1 }
+                if c == '>' {
+                    emit_doctype(mut p, mut doc)
+                    return at + 1
+                }
+            }
+            let public = k == 0 || p.tmp.view_of()[0] == 'p'
+            let system = k == 0 || p.tmp.view_of()[0] == 's'
+            if !(public && lower(c) == PUBLIC_WORD[k] || system && lower(c) == SYSTEM_WORD[k]) {
+                p.doctype.quirks = true
+                p.state = .BogusDoctype
+                return at
+            }
+            p.tmp.push_byte(lower(c))
+            if k == 5 { p.state = if public { .AfterPublicWord } else { .AfterSystemWord } }
+            return at + 1
+        }
+        .AfterPublicWord | .BeforePublic => {
+            if is_space(c) {
+                p.state = .BeforePublic
+                return at + 1
+            }
+            if c == '"' || c == '\'' {
+                p.state = if c == '"' { .PublicDouble } else { .PublicSingle }
+                return at + 1
+            }
+            p.doctype.quirks = true
+            if c == '>' {
+                emit_doctype(mut p, mut doc)
+                return at + 1
+            }
+            p.state = .BogusDoctype
+            return at
+        }
+        .AfterSystemWord | .BeforeSystem => {
+            if is_space(c) {
+                p.state = .BeforeSystem
+                return at + 1
+            }
+            if c == '"' || c == '\'' {
+                p.state = if c == '"' { .SystemDouble } else { .SystemSingle }
+                return at + 1
+            }
+            p.doctype.quirks = true
+            if c == '>' {
+                emit_doctype(mut p, mut doc)
+                return at + 1
+            }
+            p.state = .BogusDoctype
+            return at
+        }
+        .PublicDouble | .PublicSingle | .SystemDouble | .SystemSingle => {
+            let q: u8 = if p.state is .PublicDouble | .SystemDouble { '"' } else { '\'' }
+            let public = p.state is .PublicDouble | .PublicSingle
+            let i = scan3(b, at, q, '>', 0)
+            p.val.push_bytes(b[at..i])
+            if i == b.len() { return i }
+            if b[i] == 0 {
+                p.val.push_bytes(FFFD)
+                return i + 1
+            }
+            end_doctype_piece(mut p, if public { 1 } else { 2 })
+            if b[i] == '>' {
+                p.doctype.quirks = true
+                emit_doctype(mut p, mut doc)
+            } else { p.state = if public { .AfterPublic } else { .AfterSystem } }
+            return i + 1
+        }
+        .AfterPublic | .BetweenIds => {
+            if is_space(c) {
+                p.state = .BetweenIds
+                return at + 1
+            }
+            if c == '>' {
+                emit_doctype(mut p, mut doc)
+                return at + 1
+            }
+            if c == '"' || c == '\'' {
+                p.state = if c == '"' { .SystemDouble } else { .SystemSingle }
+                return at + 1
+            }
+            p.doctype.quirks = true
+            p.state = .BogusDoctype
+            return at
+        }
+        .AfterSystem => {
+            if is_space(c) { return at + 1 }
+            if c == '>' {
+                emit_doctype(mut p, mut doc)
+                return at + 1
+            }
+            p.state = .BogusDoctype
+            return at
+        }
+        _ => {
+            let i = scan1(b, at, '>')
+            if i == b.len() { return i }
+            emit_doctype(mut p, mut doc)
+            return i + 1
+        }
+    }
+}
+
+const PUBLIC_WORD: [u8; 6] = b"public"
+const SYSTEM_WORD: [u8; 6] = b"system"
+
+// ---- The end --------------------------------------------------------------------------------
+
+/// What each state does when the input ends. An unfinished tag is dropped.
+priv fn tokenize_end(mut p: Parser, mut doc: dom.Document) {
+    if p.state is .CharRef { end_ref(mut p, mut doc, 0) }
+    match p.state {
+        .TagOpen | .RawLess => { on_text(mut p, mut doc, "<") }
+        .EndTagOpen | .RawEndOpen => { on_text(mut p, mut doc, "</") }
+        .RawEndName => {
+            let s: str = "</"
+            s.push(p.tmp.to_str() ?? "")
+            on_text(mut p, mut doc, s)
+        }
+        .ScriptEscapedLess => { on_text(mut p, mut doc, "<") }
+        .Markup => {
+            let t = p.tmp.to_str() ?? ""
+            on_comment(mut p, mut doc, t)
+        }
+        .BogusComment | .CommentStart | .CommentStartDash | .Comment | .CommentLess | .CommentLessBang
+            | .CommentLessBangDash | .CommentLessBangDashDash | .CommentEndDash | .CommentEnd | .CommentEndBang => {
+            emit_comment(mut p, mut doc)
+        }
+        .CdataBracket => { on_text(mut p, mut doc, "]") }
+        .CdataEnd => { on_text(mut p, mut doc, "]]") }
+        .Doctype | .BeforeDoctypeName => {
+            p.doctype = DoctypeToken { quirks: true }
+            emit_doctype(mut p, mut doc)
+        }
+        .DoctypeName => {
+            end_doctype_piece(mut p, 0)
+            p.doctype.quirks = true
+            emit_doctype(mut p, mut doc)
+        }
+        .PublicDouble | .PublicSingle => {
+            end_doctype_piece(mut p, 1)
+            p.doctype.quirks = true
+            emit_doctype(mut p, mut doc)
+        }
+        .SystemDouble | .SystemSingle => {
+            end_doctype_piece(mut p, 2)
+            p.doctype.quirks = true
+            emit_doctype(mut p, mut doc)
+        }
+        .AfterDoctypeName | .AfterPublicWord | .BeforePublic | .AfterPublic | .BetweenIds | .AfterSystemWord
+            | .BeforeSystem | .AfterSystem => {
+            p.doctype.quirks = true
+            emit_doctype(mut p, mut doc)
+        }
+        .BogusDoctype => { emit_doctype(mut p, mut doc) }
+        _ => {}
+    }
+    p.state = .Data
+}

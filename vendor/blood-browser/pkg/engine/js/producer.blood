@@ -1,0 +1,200 @@
+namespace js
+
+/// Scalar replacement of a private map/filter followed by a single
+/// dense summation. A miss can do the original native call, unchanged.
+/// There must be no other observer of the result or of a partial prefix.
+@derive(Copy)
+priv struct ProjectionSum {
+    target: u32 = 0
+    dst: u32 = 0
+    items: u32 = NIL
+    value: i64 = 0
+}
+
+priv fn default_array_species(rt: Runtime, x: Value) -> bool {
+    if rt.class_of(x) != CLASS_ARRAY || rt.heap[x.ix()] & HF_LAZY != 0 { return false }
+    let shape = rt.shape_of(x.ix())
+    let p = rt.proto(P_ARRAY).ix()
+    if rt.shapes[shape].proto != p || rt.find_prop(shape, js.sym.CONSTRUCTOR) != NIL { return false }
+    let ps = rt.shape_of(p)
+    let i = rt.find_prop(ps, js.sym.CONSTRUCTOR)
+    if i == NIL { return false }
+    let own = rt.prop_at(ps, i)
+    let ctor = rt.proto(F_ARRAY)
+    if own.flags & ACCESSOR != 0 || rt.val(rt.slot_at(p, ps, own.slot)) != ctor { return false }
+    let cs = rt.shape_of(ctor.ix())
+    let j = rt.find_prop(cs, js.sym.AT_SPECIES)
+    if j == NIL { return false }
+    let accessor = rt.prop_at(cs,j)
+    if accessor.flags & ACCESSOR == 0 { return false }
+    let getter = rt.val(rt.val(rt.slot_at(ctor.ix(),cs,accessor.slot)).ix()+1)
+    rt.class_of(getter) == CLASS_NATIVE && quick_number(rt,getter) == Q_ARRAY_SPECIES &&
+        rt.heap[getter.ix()+2]>>40 == rt.realm.to_u64()
+}
+
+priv fn projection_parameter(rt: Runtime, f: Value, k: Kernel, operand: u32) -> Value {
+    if operand >= 128 { return Value.int((operand-128).to_i32()) }
+    if operand < 3 || operand >= k.count+3 { return EMPTY }
+    let source = k.inputs[operand-3]
+    if source >= CAPTURE {
+        return rt.val(env_slot(rt, scope_out(rt, rt.hidden(f,1), (source>>16)&255), source&65535))
+    }
+    kernel_input_constant(rt,source)
+}
+
+priv fn kernel_input_constant(rt: Runtime, s: u32) -> Value {
+    if s >= RHS_CONST { rt.consts[s^RHS_CONST] } else { Value.int((s-128).to_i32()) }
+}
+
+priv fn sum_projection(rt: Runtime, array: Value, n: u32, cb: Value, k: Kernel, filter: bool) -> ProjectionSum {
+    if k.callback != 1 || k.filter != filter || k.length == 0 || k.length > 2 { return ProjectionSum {} }
+    let list = rt.elems(array.ix())
+    if n > rt.list_cap(list) { return ProjectionSum {} }
+    let start = list.to_u64()+1
+    let words = rt.heap[start..start+n.to_u64()]
+    let by = 0i64
+    let a = k.ops[0]
+    if !filter || k.length == 2 {
+        if a & 65535 != (2 << 8) { return ProjectionSum {} }
+        let v = projection_parameter(rt, cb, k, a>>16)
+        if !v.is_int() { return ProjectionSum {} }
+        by = v.as_int().to_i64()
+    }
+    if !filter {
+        if k.length != 1 || k.count > 1 { return ProjectionSum {} }
+        let total = sum_words(words)
+        if total == std.i64.MAX { return ProjectionSum {} }
+        // Every intermediate x+by and every sum of <=4096 such
+        // terms is exact in binary64, even if a mapped value widens.
+        return ProjectionSum { items:n, value:total+n.to_i64()*by }
+    }
+    let relation = k.ops[k.length-1]
+    if (relation>>8)&255 != (if k.length == 1 { 2 } else { 11 }) || k.count > k.length { return ProjectionSum {} }
+    let rhs = projection_parameter(rt, cb, k, relation>>16)
+    if !rhs.is_int() { return ProjectionSum {} }
+    let limit = rhs.as_int().to_i64()
+    let count = 0u32
+    let total = 0i64
+    for bits in words {
+        let v = Value { bits }
+        if !v.is_int() { return ProjectionSum {} }
+        let x = v.as_int().to_i64()
+        let y = x+by
+        let hit = match relation & 255 {
+            12 | 14 => y == limit, 13 | 15 => y != limit
+            16 => y < limit, 17 => y <= limit, 18 => y > limit, 19 => y >= limit
+            _ => return ProjectionSum {}
+        }
+        if hit { total += x; count += 1 }
+    }
+    ProjectionSum { items:count, value:total }
+}
+
+/// The only following instructions can initialize the two locals and
+/// completion, check the loop condition, add the indexed element to the
+/// total, advance the induction variable and return the total. No alias,
+/// closure, exceptional handler, or continuation may inspect the array.
+@inline(never)
+priv fn projected_total(rt: Runtime, frame: Frame, pc: u32, dst: u32, at: u32, filter: bool) -> ProjectionSum {
+    let owner = rt.funcs[frame.func]
+    if owner.reduction == 0 || !owner.strict || frame.flags != 0 || rt.handlers.len() != frame.handler ||
+        dst < frame.base+5 || rt.host.tools.recording_coverage || rt.host.jit.is_none() ||
+        rt.fuel <= 8 || rt.full_due || rt.gc_due || rt.gc_stress || rt.terminated || rt.out_of_memory || rt.open ||
+        rt.no_gc != rt.entry.level || rt.frames.len() >= 15998 || rt.depth+2 >= rt.max_depth ||
+        rt.recursion_guard && rt.depth+2 >= rt.native_limit || rt.heap[rt.stack[at].ix()+2]>>40 != rt.realm.to_u64() { return ProjectionSum {} }
+    let loop_plan = kernel(rt, owner.reduction.to_u32()-1)
+    if loop_plan.test_pc != pc+3 || loop_plan.heat != 0 || loop_plan.calls != 0 ||
+        loop_plan.inclusive || loop_plan.descending || loop_plan.field != NIL || loop_plan.array != 3 ||
+        loop_plan.count != 1 || loop_plan.inputs[0] != dst-frame.base ||
+        loop_plan.length != 1 || loop_plan.ops[0] != (2<<16) { return ProjectionSum {} }
+    let exit = rt.code[loop_plan.exit_slot]
+    if exit >= owner.end || rt.code[exit] != (RET | (loop_plan.acc<<8)) { return ProjectionSum {} }
+    let counter = rt.code[pc+1]
+    let acc = rt.code[pc]
+    if (counter & 65535) != (LOAD | (loop_plan.counter<<8)) ||
+        (acc & 65535) != (LOAD | (loop_plan.acc<<8)) ||
+        rt.consts[counter>>16] != Value.int(0) || rt.consts[acc>>16] != Value.int(0) ||
+        (rt.code[pc+2]&65535) != LOAD || rt.consts[rt.code[pc+2]>>16] != UNDEFINED { return ProjectionSum {} }
+    let array = rt.stack[at+1]
+    let f = rt.stack[at+2]
+    if !default_array_species(rt,array) || rt.class_of(f) != CLASS_FUNCTION { return ProjectionSum {} }
+    let n = rt.array_len(array.ix())
+    if n < 16 || n > jsjit.BATCH || rt.live_bytes+rt.debt+65536 > rt.heap_limit { return ProjectionSum {} }
+    if loop_plan.length_site != NIL {
+        if loop_plan.limit != dst-frame.base || rt.sites[loop_plan.length_site].key != js.sym.LENGTH { return ProjectionSum {} }
+    } else if filter || loop_plan.limit == dst-frame.base ||
+        kernel_input(rt,frame,loop_plan.limit) != Value.int(n.to_i32()) { return ProjectionSum {} }
+    let inner = rt.funcs[rt.hidden(f,0).ix()]
+    if inner.batch == 0 || rt.units[inner.unit].realm != rt.realm ||
+        rt.top.to_u64()+inner.regs.to_u64()+8 > rt.max_stack { return ProjectionSum {} }
+    let cb = kernel(rt, inner.batch.to_u32()-1)
+    if cb.heat != 0 { return ProjectionSum {} }
+    // Even a discarded lexical read must respect its TDZ.
+    for i in 0u32..cb.count {
+        if !projection_parameter(rt,f,cb,i+3).is_int() { return ProjectionSum {} }
+    }
+    let result = sum_projection(rt,array,n,f,cb,filter)
+    if result.items == NIL { return ProjectionSum {} }
+    result.target = exit
+    result.dst = frame.base + loop_plan.acc
+    result
+}
+
+/// All guards succeeded. Keep the actual built-in species lookup, in
+/// its native window, then pay the same rooted callback and loop costs.
+/// There are no JS effects, and the inputs remain in the caller's frame.
+priv fn pay_projection(mut rt: Runtime, array: Value, n: u32, leaf: bool = false, fresh: bool = false) fails { Throw } {
+    let saved = rt.new_target
+    rt.depth += 1
+    rt.new_target = UNDEFINED
+    defer { rt.depth -= 1; rt.new_target = saved }
+    projection_body(mut rt, array, n,leaf,fresh)?
+    rt.fuel -= 4
+    if rt.fuel <= 0 || rt.terminated || rt.out_of_memory || rt.live_bytes+rt.debt > rt.heap_limit {
+        rt.poll()?
+        if !rt.gc_due && !rt.full_due { rt.refuel() }
+    }
+}
+
+priv fn projection_body(mut rt: Runtime, array: Value, n: u32, leaf: bool, fresh: bool) fails { Throw } {
+    rt.no_gc += 1
+    defer { rt.no_gc -= 1 }
+    if fresh {
+        // Only *subsequent*, virtual default-species arrays. The real
+        // first call reserved the stack window and established the same
+        // intrinsic getter in this realm. Its body returns 'this', takes
+        // no arguments and cannot run JS. Match apply's entry poll and
+        // native_window(window=false)'s exit poll under its GC guard.
+        rt.poll()?
+        if rt.fuel <= 0 { rt.refuel() }
+        rt.no_gc += 1
+        defer { rt.no_gc -= 1 }
+        rt.poll()?
+    } else { let _ = array_species_ctor(mut rt,array)? }
+    let remaining = n
+    while remaining > 0 {
+        rt.poll()?
+        let part = std.num.min(256u32,remaining)
+        remaining -= part
+        while part > 0 {
+            if leaf && rt.fuel > 0 {
+                // call_leaf consumes one unit, including its last
+                // positive unit; at zero a full rooted callback runs.
+                let take = std.num.min(part,rt.fuel.to_u32())
+                rt.fuel -= take.to_i32()
+                part -= take
+            } else if rt.fuel > 8 && !rt.gc_due && !rt.full_due {
+                let take = std.num.min((rt.fuel.to_u32()-1)/8, part)
+                rt.fuel -= (take*8).to_i32()
+                part -= take
+            } else {
+                rt.no_gc -= 1
+                defer { rt.no_gc += 1 }
+                rt.tick()?
+                if rt.gc_due || rt.full_due { rt.safepoint() }
+                rt.tick()?
+                part -= 1
+            }
+        }
+    }
+}

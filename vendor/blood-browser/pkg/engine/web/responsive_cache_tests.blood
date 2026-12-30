@@ -1,0 +1,38 @@
+namespace web
+
+test "responsive images prefer a denser completed candidate in the same document only" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let h = rt.host.doc.create_element("img")
+    rt.host.doc.url = "https://example.test/"
+    let url = "https://example.test/large"
+    rt.host.image_ix.insert(url.clone(),0)
+    rt.host.images.push(ImageSlot { url:url.clone(),state:.Done,w:300.0,h:100.0,ratio:3.0,svg:false,users:[] })
+    rt.host.doc.set_attr(h,base.atom.SRCSET,"small 1x, large 2x, bigger 3x")
+    assert source_of(rt.host,h) is .Some(a) && a.0 == "small"
+    let _ = rt.host.want_image(url)
+    assert source_of(rt.host,h) is .Some(b) && b.0 == "large" && b.1 == 2.0
+    rt.host.doc.set_attr(h,base.atom.SRCSET,"small 1x, other 2x, large 2x")
+    assert source_of(rt.host,h) is .Some(c) && c.0 == "small"
+    rt.host.doc.set_attr(h,base.atom.SRCSET,"large 1x, large 2x")
+    image_element(mut rt.host,h)
+    assert HTMLImageElement_natural_width(rt,h) == 150
+    rt.host.doc.set_attr(h,base.atom.SIZES,"200px")
+    rt.host.doc.set_attr(h,base.atom.SRCSET,"small 200w, large 400w")
+    assert source_of(rt.host,h) is .Some(d) && d.0 == "large" && d.1 == 2.0
+}
+
+test "one file named for two densities counts for the higher, as it does in Chrome once it is asked for" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/"
+    let n = rt.host.doc.create_element("img")
+    rt.host.doc.append(rt.host.doc.root,n)
+    for x in [("logo 1x, logo 2x", 2.0f32), ("logo 1x, other 2x", 1.0f32), ("logo 1x, other 2x, logo 3x", 3.0f32)] {
+        rt.host.doc.set_attr(n,base.atom.SRCSET,x.0)
+        assert source_of(rt.host,n) is .Some(s) && s.0 == "logo" && s.1 == x.1
+    }
+    // The look-ahead doesn't see what a script makes.
+    rt.host.doc.nodes[n.ix].flags |= dom.F_SCRIPT_MADE
+    assert source_of(rt.host,n) is .Some(s) && s.1 == 1.0
+}

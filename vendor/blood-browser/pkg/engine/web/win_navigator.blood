@@ -1,0 +1,427 @@
+namespace web
+
+/// This browser has no installed-app titlebar or overlay.
+pub fn Navigator_window_controls_overlay(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_WINDOW_CONTROLS_OVERLAY) }
+pub fn WindowControlsOverlay_visible() -> bool { false }
+pub fn WindowControlsOverlay_get_titlebar_area_rect(mut rt: js.Runtime) -> Handle {
+    DOMRect_new(mut rt,0.0,0.0,0.0,0.0)
+}
+
+pub fn WorkerNavigator_user_agent_data(mut rt: js.Runtime) -> js.Value { Navigator_user_agent_data(mut rt) }
+pub fn WorkerNavigator_connection(mut rt: js.Runtime) -> js.Value { Navigator_connection(mut rt) }
+pub fn Navigator_user_agent_data(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_NAVIGATOR_UA_DATA) }
+priv fn ua_text(rt: js.Runtime, key: str, fallback: str) -> str {
+    if rt.host.tools.client_hints.get_view(key) is .Some(value) { return value.as_str() ?? base.own(fallback) }
+    base.own(fallback)
+}
+
+priv fn ua_bool(rt: js.Runtime, key: str) -> bool {
+    if rt.host.tools.client_hints.get_view(key) is .Some(value) { return value.as_bool() ?? false }
+    false
+}
+
+pub fn NavigatorUAData_mobile(rt: js.Runtime) -> bool { ua_bool(rt,"mobile") }
+pub fn NavigatorUAData_platform(rt: js.Runtime) -> str { ua_text(rt,"platform","Linux") }
+
+priv fn ua_brands(mut rt: js.Runtime, key: str, version: str) -> js.Value {
+    let list: Vec<js.Value> = []
+    let supplied = rt.host.tools.client_hints.get_view(key).is_some()
+    if supplied {
+        let data = rt.host.tools.client_hints.clone()
+        if data.get_view(key) is .Some(items) {
+            for i in 0..items.len() {
+                let .Some(item) = items.at_view(i) else { continue }
+                let .Some(brand) = item.get_view("brand") else { continue }
+                let .Some(v) = item.get_view("version") else { continue }
+                let entry = rt.new_object()
+                win_text(mut rt,entry,"brand",brand.as_str() ?? "")
+                win_text(mut rt,entry,"version",v.as_str() ?? "")
+                list.push(entry)
+            }
+        }
+    } else {
+        let b = rt.new_object()
+        win_text(mut rt,b,"brand","blood-browser")
+        win_text(mut rt,b,"version",version)
+        list.push(b)
+    }
+    web.bind.array(mut rt,move list,key == "brands")
+}
+
+pub fn NavigatorUAData_brands(mut rt: js.Runtime) -> js.Value { ua_brands(mut rt,"brands","0") }
+
+pub fn NavigatorUAData_to_json(mut rt: js.Runtime) -> js.Value {
+    let o = rt.new_object()
+    let brands = NavigatorUAData_brands(mut rt)
+    let mobile = if NavigatorUAData_mobile(rt) { js.TRUE } else { js.FALSE }
+    let platform = NavigatorUAData_platform(rt)
+    win_put(mut rt,o,"brands",brands)
+    win_put(mut rt,o,"mobile",mobile)
+    win_text(mut rt,o,"platform",platform)
+    o
+}
+pub fn NavigatorUAData_get_high_entropy_values(mut rt: js.Runtime, hints: Vec<str>) -> js.Value {
+    let o = NavigatorUAData_to_json(mut rt)
+    for pair in [("architecture","x86"),("bitness","64"),("platformVersion",""),("model",""),("uaFullVersion","0.1")] {
+        if hints.contains(pair.0) {
+            let text = ua_text(rt,pair.0,pair.1)
+            win_text(mut rt,o,pair.0,text)
+        }
+    }
+    if hints.contains("fullVersionList") {
+        let versions = ua_brands(mut rt,"fullVersionList","0.1")
+        win_put(mut rt,o,"fullVersionList",versions)
+    }
+    if hints.contains("wow64") {
+        let value = if ua_bool(rt,"wow64") { js.TRUE } else { js.FALSE }
+        win_put(mut rt,o,"wow64",value)
+    }
+    if hints.contains("formFactors") {
+        let data = rt.host.tools.client_hints.clone()
+        let factors = rt.new_array([])
+        if data.get_view("formFactors") is .Some(items) {
+            for i in 0..items.len() {
+                if items.at_view(i) is .Some(x) {
+                    let text = rt.str(x.as_str() ?? "")
+                    rt.array_push(factors,text)
+                }
+            }
+        } else {
+            let desktop = rt.str("Desktop")
+            rt.array_push(factors,desktop)
+        }
+        win_put(mut rt,o,"formFactors",factors)
+    }
+    o
+}
+pub fn Navigator_connection(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_NETWORK_INFORMATION) }
+pub fn NetworkInformation_type() -> str { "unknown" }
+/// Megabits per second, at most 10: more would tell connections apart. The network isn't measured, so
+/// without an emulated one it's taken for a good one.
+pub fn NetworkInformation_downlink(rt: js.Runtime) -> f64 {
+    let down = rt.host.tools.net_down
+    if down <= 0.0 { return 10.0 }
+    std.f64.min(10.0, std.f64.round(down * 8.0 / 1_000_000.0 / 0.05) * 0.05)
+}
+pub fn NetworkInformation_rtt(rt: js.Runtime) -> f64 {
+    let delay = rt.host.tools.net_delay
+    if delay <= 0.0 { 50.0 } else { std.f64.min(3000.0, std.f64.round(delay / 50.0) * 50.0) }
+}
+/// By the limits of the Network Information API.
+pub fn NetworkInformation_effective_type(rt: js.Runtime) -> str {
+    let delay = rt.host.tools.net_delay
+    let kbit = if rt.host.tools.net_down <= 0.0 { 1.0e9 } else { rt.host.tools.net_down * 8.0 / 1000.0 }
+    if delay >= 2010.0 || kbit < 50.0 { "slow-2g" } else if delay >= 1420.0 || kbit < 70.0 { "2g" } else if delay >= 272.0 || kbit < 700.0 { "3g" } else { "4g" }
+}
+pub fn NetworkInformation_save_data() -> bool { false }
+pub fn Navigator_service_worker(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_SERVICE_WORKER_CONTAINER) }
+
+/// Clipboard isolation is stricter than same-origin: no data leaves the realm.
+pub fn Navigator_clipboard(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_CLIPBOARD) }
+pub fn Clipboard_write_text(mut rt: js.Runtime, move value: str) -> js.Value {
+    clipboard_clear(mut rt)
+    rt.host.platform.realm.clipboard = move value
+    js.UNDEFINED
+}
+pub fn Clipboard_read_text(mut rt: js.Runtime) -> js.Value fails { js.Throw } { clipboard_text(mut rt)? }
+pub fn Navigator_permissions(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_PERMISSIONS) }
+pub fn WorkerNavigator_permissions(mut rt: js.Runtime) -> js.Value { Navigator_permissions(mut rt) }
+priv const KNOWN_PERMISSIONS: str = "geolocation notifications push midi camera microphone background-fetch background-sync persistent-storage accelerometer gyroscope magnetometer screen-wake-lock display-capture clipboard-read clipboard-write payment-handler idle-detection periodic-background-sync storage-access window-management local-fonts captured-surface-control keyboard-lock pointer-lock fullscreen local-network-access"
+pub fn known_permission(name: str) -> bool { name != "" && !name.contains(" ") && " $KNOWN_PERMISSIONS top-level-storage-access ambient-light-sensor nfc ".contains(" $name ") }
+/// `told` is the state its owner knows.
+pub struct PermissionStatus { priv name: str = "", priv told: PermissionState = .Prompt }
+
+/// Fire `change` at the statuses whose permission isn't what it was.
+pub fn permissions_changed(mut rt: js.Runtime) {
+    if !rt.host.platform.realm.positions.is_empty() && page_permission(rt.host, "geolocation") != .Granted {
+        geolocation_changed(mut rt)
+    }
+    for i in 0..rt.host.slots.permission_status.at.len() {
+        let name = rt.host.slots.permission_status.at[i].name.clone()
+        if name == "" { continue }
+        let now = page_permission(rt.host, name)
+        if now == rt.host.slots.permission_status.at[i].told { continue }
+        rt.host.slots.permission_status.at[i].told = now
+        let _ = fire_event(mut rt, Ref { cls: CLS_PERMISSION_STATUS, ix: i.to_u32() }, "change", false, false, false)
+    }
+}
+pub fn Permissions_query(mut rt: js.Runtime, desc: js.Value) -> js.Value fails { js.Throw } {
+    if !desc.is_object() { fail web.bind.no_match(mut rt, desc, "object") }
+    let value = rt.get_str(desc, "name")?
+    if value.is_undefined() { fail web.bind.required(mut rt, "PermissionDescriptor", "name") }
+    let name = rt.to_text(value)?
+    let gesture = name == "fullscreen" && rt.get_str(desc, "allowWithoutGesture")? != js.TRUE
+    // As Chrome says it, for what it knows and doesn't do.
+    let wrong = match name {
+        "speaker-selection" => "The Speaker Selection API is not enabled."
+        "ambient-light-sensor" => "GenericSensorExtraClasses flag is not enabled."
+        "nfc" => "Web NFC is not enabled."
+        "system-wake-lock" => "System Wake Lock is not enabled."
+        "web-app-installation" => "The Web App Install API is not enabled."
+        "top-level-storage-access" => "The requested origin is invalid."
+        "fullscreen" if gesture => "Fullscreen Permission only supports allowWithoutGesture:true."
+        _ => ""
+    }
+    if wrong != "" { fail rt.type_error(wrong) }
+    if !(" $KNOWN_PERMISSIONS ".contains(" $name ")) {
+        let e = web.bind.bad_enum(mut rt, name, "PermissionName")
+        fail web.bind.in_member(mut rt, e.v, "PermissionDescriptor", "name")
+    }
+    if name == "push" && rt.get_str(desc, "userVisibleOnly")? != js.TRUE {
+        fail win_error(mut rt, "NotSupportedError", "Failed to execute 'query' on 'Permissions': Push Permission without userVisibleOnly:true isn't supported yet.")
+    }
+    let told = page_permission(rt.host, name)
+    let h = add_permission_status(mut rt, PermissionStatus { name: move name, told })
+    wrap_permission_status(mut rt, h)
+}
+pub fn PermissionStatus_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.permission_status.at[this.ix].name.clone() }
+priv fn page_permission(h: Host, name: str) -> PermissionState {
+    if !h.tools.grants.is_empty() {
+        let origin = frame_origin(h,h.at)
+        let score: u32 = 0
+        let decision: PermissionState = .Prompt
+        for g in h.tools.grants {
+            if g.origin != "" && g.origin != origin { continue }
+            if g.name != "" && g.name != name { continue }
+            let priority: u32 = 1 + (if g.origin.is_empty() { 0u32 } else { 2u32 }) + (if g.name.is_empty() { 0u32 } else { 1u32 })
+            if priority < score { continue }
+            score = priority
+            decision = match g.state { "granted" => .Granted, "denied" => .Denied, _ => .Prompt }
+        }
+        if score != 0 { return decision }
+    }
+    // A frame of another site has to ask for its cookies.
+    if name == "storage-access" && h.view.parent != NO_SLOT && net.cookie_site(frame_origin(h,h.at)) != net.cookie_site(frame_origin(h,h.window_doc(h.window_of(h.at)))) { return .Prompt }
+    // Standalone pages have only their own scratch clipboard. Browser
+    // contexts have a permission controller, but no UI for a read prompt.
+    if name == "clipboard-read" { return if h.tools.on { .Prompt } else { .Granted } }
+    // What Chrome allows without asking.
+    match name {
+        "clipboard-write" | "background-fetch" | "background-sync" | "accelerometer" | "gyroscope" | "magnetometer" | "screen-wake-lock"
+            | "payment-handler" | "storage-access" | "keyboard-lock" | "pointer-lock" => .Granted
+        "periodic-background-sync" => .Denied
+        _ => .Prompt
+    }
+}
+
+pub fn PermissionStatus_state(rt: js.Runtime, this: Handle) -> PermissionState {
+    page_permission(rt.host, rt.host.slots.permission_status.at[this.ix].name)
+}
+pub fn Notification_permission(rt: js.Runtime) -> NotificationPermission {
+    match page_permission(rt.host, "notifications") { .Granted => .Granted, .Denied => .Denied, .Prompt => .Default }
+}
+pub fn Notification_max_actions() -> u32 { 2 }
+pub fn Notification_request_permission(mut rt: js.Runtime, cb: js.Value) -> js.Value {
+    let granted = page_permission(rt.host, "notifications") is .Granted
+    let value = rt.str(if granted { "granted" } else { "denied" })
+    if rt.is_callable(cb) { win_job(mut rt, 5, [cb, value], 0) }
+    value
+}
+pub fn Navigator_geolocation(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_GEOLOCATION) }
+pub struct GeolocationCoordinates { priv latitude: f64 = 0.0, priv longitude: f64 = 0.0, priv accuracy: f64 = 0.0, priv altitude: Option<f64> = .None, priv altitude_accuracy: Option<f64> = .None, priv heading: Option<f64> = .None, priv speed: Option<f64> = .None }
+pub struct GeolocationPosition { priv coords: Handle = NO_HANDLE, priv at: f64 = 0.0 }
+pub struct GeolocationPositionError { priv code: u16 = 1 }
+pub fn GeolocationCoordinates_latitude(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.geolocation_coordinates.at[this.ix].latitude }
+pub fn GeolocationCoordinates_longitude(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.geolocation_coordinates.at[this.ix].longitude }
+pub fn GeolocationCoordinates_accuracy(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.geolocation_coordinates.at[this.ix].accuracy }
+pub fn GeolocationCoordinates_altitude(rt: js.Runtime, this: Handle) -> Option<f64> { rt.host.slots.geolocation_coordinates.at[this.ix].altitude }
+pub fn GeolocationCoordinates_altitude_accuracy(rt: js.Runtime, this: Handle) -> Option<f64> { rt.host.slots.geolocation_coordinates.at[this.ix].altitude_accuracy }
+pub fn GeolocationCoordinates_heading(rt: js.Runtime, this: Handle) -> Option<f64> { rt.host.slots.geolocation_coordinates.at[this.ix].heading }
+pub fn GeolocationCoordinates_speed(rt: js.Runtime, this: Handle) -> Option<f64> { rt.host.slots.geolocation_coordinates.at[this.ix].speed }
+pub fn GeolocationCoordinates_to_json(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let c = rt.host.slots.geolocation_coordinates.at[this.ix].clone()
+    let o = rt.new_object()
+    win_put(mut rt, o, "accuracy", js.Value.num(c.accuracy))
+    win_put(mut rt, o, "latitude", js.Value.num(c.latitude))
+    win_put(mut rt, o, "longitude", js.Value.num(c.longitude))
+    let more = [("altitude",c.altitude), ("altitudeAccuracy",c.altitude_accuracy), ("heading",c.heading), ("speed",c.speed)]
+    for field in more { win_put(mut rt, o, field.0, if field.1 is .Some(x) { js.Value.num(x) } else { js.NULL }) }
+    o
+}
+pub fn GeolocationPosition_coords(rt: js.Runtime, this: Handle) -> Handle { rt.host.slots.geolocation_position.at[this.ix].coords }
+pub fn GeolocationPosition_timestamp(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.geolocation_position.at[this.ix].at }
+pub fn GeolocationPosition_to_json(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let p = rt.host.slots.geolocation_position.at[this.ix].clone()
+    let o = rt.new_object()
+    let coords = GeolocationCoordinates_to_json(mut rt, p.coords)
+    win_put(mut rt, o, "coords", coords)
+    win_put(mut rt, o, "timestamp", js.Value.num(p.at))
+    o
+}
+pub fn GeolocationPositionError_code(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.geolocation_position_error.at[this.ix].code }
+pub fn GeolocationPositionError_message(rt: js.Runtime, this: Handle) -> str {
+    if GeolocationPositionError_code(rt, this) == 1 { "User denied Geolocation" } else { "Position unavailable" }
+}
+pub fn Geolocation_get_current_position(mut rt: js.Runtime, success: js.Value, error: js.Value, opts: PositionOptions) fails { js.Throw } {
+    if !rt.is_callable(success) { fail rt.type_error("Expected a position callback") }
+    let allowed = page_permission(rt.host, "geolocation") is .Granted
+    if allowed && rt.host.tools.place is .Some(at) {
+        let v = position_snapshot(mut rt, at)
+        win_job(mut rt, 5, [success, v], 0)
+        return
+    }
+    if rt.is_callable(error) {
+        // No position is known here unless a client gives one, or says there is none.
+        let h = add_geolocation_position_error(mut rt, GeolocationPositionError { code: if allowed && rt.host.tools.no_place { 2 } else { 1 } })
+        let v = wrap_geolocation_position_error(mut rt, h)
+        win_job(mut rt, 5, [error, v], 0)
+    }
+}
+priv fn position_snapshot(mut rt: js.Runtime, at: (f64, f64, f64)) -> js.Value {
+    let place = GeolocationCoordinates { latitude: at.0, longitude: at.1, accuracy: at.2, altitude: rt.host.tools.altitude, altitude_accuracy: rt.host.tools.altitude_accuracy
+        heading: rt.host.tools.heading, speed: rt.host.tools.speed }
+    let coords = add_geolocation_coordinates(mut rt, place)
+    let now = rt.host.io.now_ms().floor()
+    let h = add_geolocation_position(mut rt, GeolocationPosition { coords, at: now })
+    wrap_geolocation_position(mut rt, h)
+}
+
+@derive(Copy)
+priv struct PositionWatch {
+    success: js.Root
+    error: js.Root
+    denied: bool = false
+}
+
+pub fn Geolocation_watch_position(mut rt: js.Runtime, success: js.Value, error: js.Value, opts: PositionOptions) -> i32 fails { js.Throw } {
+    if !rt.is_callable(success) { fail rt.type_error("Expected a position callback") }
+    if !position_active(rt.host.view) { return 0 }
+    let id = rt.host.platform.realm.next_position
+    loop {
+        id = if id == 0x7fff_ffff { 1 } else { id + 1 }
+        if !rt.host.platform.realm.positions.contains(id) { break }
+    }
+    rt.host.platform.realm.next_position = id
+    let watch = PositionWatch { success: rt.root(success), error: rt.root(error) }
+    rt.host.platform.realm.positions.insert(id, watch)
+    queue_position(mut rt, id)
+    id.to_i32()
+}
+
+pub fn Geolocation_clear_watch(mut rt: js.Runtime, id: i32) {
+    if id <= 0 { return }
+    let .Some(watch) = rt.host.platform.realm.positions.remove(id.to_u32()) else { return }
+    rt.unroot(watch.success)
+    rt.unroot(watch.error)
+}
+
+/// Queue one snapshot per watch. A missing fix is transient; losing permission
+/// instead terminates the watch, even if permission returns before delivery.
+priv fn queue_position(mut rt: js.Runtime, id: u32) {
+    let v = js.UNDEFINED
+    if page_permission(rt.host, "geolocation") != .Granted {
+        let .Some(watch) = rt.host.platform.realm.positions.lookup(id) else { return }
+        watch.denied = true
+        rt.host.platform.realm.positions.insert(id, watch)
+    } else if rt.host.tools.place is .Some(at) {
+        v = position_snapshot(mut rt, at)
+    }
+    win_job(mut rt, 14, [js.Value.int(id.to_i32()), v], 0)
+}
+
+// Retained references can keep a detached frame's heap alive after unload.
+priv fn position_active(v: View) -> bool { !v.retired && !v.departed && !v.gone }
+
+pub fn Page.geolocation_changed(mut p: Page) {
+    for doc in 0..p.host.documents() {
+        if !p.has_heap(doc) || !position_active(frame_view(p.host, doc)) { continue }
+        if p.open_heap(doc) is .Some(h) {
+            geolocation_changed(mut p.runtimes[h.ix])
+            p.close_heap(h)
+        }
+    }
+}
+
+priv fn geolocation_changed(mut rt: js.Runtime) {
+    // Permission changes can reach an inactive heap too.
+    if !position_active(rt.host.view) { return }
+    for id in rt.host.platform.realm.positions.keys() { queue_position(mut rt, id) }
+}
+
+/// Look up the watch again: clearWatch also cancels already queued updates.
+priv fn deliver_position(mut rt: js.Runtime, id: i32, v: js.Value) fails { js.Throw } {
+    if !position_active(rt.host.view) { return }
+    let .Some(watch) = rt.host.platform.realm.positions.lookup(id.to_u32()) else { return }
+    let denied = watch.denied || page_permission(rt.host, "geolocation") != .Granted
+    if !denied && !v.is_undefined() {
+        let cb = rt.rooted(watch.success)
+        let _ = rt.call(cb, js.UNDEFINED, [v])?
+        return
+    }
+    let cb = rt.rooted(watch.error)
+    if denied { Geolocation_clear_watch(mut rt, id) }
+    if rt.is_callable(cb) {
+        let h = add_geolocation_position_error(mut rt, GeolocationPositionError { code: if denied { 1 } else { 2 } })
+        let err = wrap_geolocation_position_error(mut rt, h)
+        let _ = rt.call(cb, js.UNDEFINED, [err])?
+    }
+}
+
+pub fn Screen_orientation(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_SCREEN_ORIENTATION) }
+pub fn ScreenOrientation_type(rt: js.Runtime) -> OrientationType {
+    match rt.host.tools.orientation {
+        "portrait-primary" => .PortraitPrimary
+        "landscape-primary" => .LandscapePrimary
+        "portrait-secondary" => .PortraitSecondary
+        "landscape-secondary" => .LandscapeSecondary
+        _ => if Screen_width(rt) >= Screen_height(rt) { .LandscapePrimary } else { .PortraitPrimary }
+    }
+}
+pub fn ScreenOrientation_angle(rt: js.Runtime) -> u16 { rt.host.tools.orientation_angle }
+pub fn ScreenOrientation_unlock() {}
+pub fn ScreenOrientation_lock(mut rt: js.Runtime, kind: OrientationLockType) -> js.Value fails { js.Throw } {
+    fail win_error(mut rt, "NotSupportedError", "Screen orientation is fixed")
+}
+pub fn Window_orientation(rt: js.Runtime) -> i16 {
+    let a = ScreenOrientation_angle(rt)
+    if !rt.host.tools.mobile { 0 } else if a == 270 { -90 } else { a.to_i16() }
+}
+/// The device was turned.
+pub fn user_turned(mut rt: js.Runtime) {
+    let _ = fire_event(mut rt, Ref { cls: CLS_SCREEN_ORIENTATION, ix: 0 }, "change", false, false, false)
+    let _ = fire_event(mut rt, WINDOW, "orientationchange", false, false, false)
+}
+pub fn NavigatorStorage_storage(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_STORAGE_MANAGER) }
+pub fn StorageManager_persisted() -> js.Value { js.FALSE }
+pub fn StorageManager_persist() -> js.Value { js.FALSE }
+pub fn StorageManager_estimate(mut rt: js.Runtime) -> js.Value {
+    let origin = doc_location_origin(rt.host.doc)
+    let o = rt.new_object()
+    let used: u64 = 0
+    for area in rt.host.platform.areas { if area.origin == origin && !area.session { used = area.data.bytes } }
+    win_put(mut rt, o, "usage", js.Value.uint(used))
+    win_put(mut rt, o, "quota", js.Value.uint(STORAGE_BYTES))
+    o
+}
+
+/// Validate web protocol handlers without registering anything on the OS.
+/// Scheme errors precede template errors, and templates never cross origins.
+priv fn protocol_handler(mut rt: js.Runtime, scheme: str, url: str, add: bool) fails { js.Throw } {
+    let name = std.text.ascii_lower_str(scheme)
+    let valid = match name {
+        "bitcoin" | "ftp" | "ftps" | "geo" | "im" | "irc" | "ircs" | "magnet" |
+        "mailto" | "matrix" | "mms" | "news" | "nntp" | "openpgp4fpr" | "sftp" |
+        "sip" | "sms" | "smsto" | "ssh" | "tel" | "urn" | "webcal" | "wtai" | "xmpp" => true
+        _ => false
+    }
+    if name.starts_with("web+") && name.len() > 4 {
+        valid = true
+        for i in 4u64..name.len() {
+            if name.byte(i) < 'a' || name.byte(i) > 'z' { valid = false; break }
+        }
+    }
+    if !valid { fail win_error(mut rt, "SecurityError", "Scheme is not registrable") }
+    if !url.contains("%s") { fail win_error(mut rt, "SyntaxError", "Handler URL needs a %s placeholder") }
+    let .Some(handler) = rt.host.resolve(url) else { fail win_error(mut rt,"SyntaxError","Invalid handler URL") }
+    let origin = doc_location_origin(rt.host.doc)
+    if !(handler.starts_with("https://") || handler.starts_with("http://")) || origin == "null" || fetch_origin(handler) != origin {
+        fail win_error(mut rt, "SecurityError", "Protocol handler must be same-origin")
+    }
+    if add { rt.host.note("Protocol handler request ignored: $name") }
+}
+pub fn NavigatorContentUtils_register_protocol_handler(mut rt: js.Runtime, scheme: str, url: str) fails { js.Throw } {
+    protocol_handler(mut rt, scheme, url, true)?
+}
+pub fn NavigatorContentUtils_unregister_protocol_handler(mut rt: js.Runtime, scheme: str, url: str) fails { js.Throw } {
+    protocol_handler(mut rt, scheme, url, false)?
+}

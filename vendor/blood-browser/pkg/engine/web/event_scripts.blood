@@ -1,0 +1,45 @@
+namespace web
+
+priv fn script_failure(mut rt: js.Runtime, node: u32) {
+    if node >= rt.host.doc.nodes.len() { return }
+    let r = node_target(rt.host.doc, base.NodeId { ix: node })
+    let _ = fire_event(mut rt, r, "error", false, false, false)
+}
+
+priv fn mute_errors(h: Host, index: u32) -> bool {
+    if index >= h.view.scripts.items.len() { return false }
+    let script: view Script = h.view.scripts.items[index]
+    if script.module || !script.external || script.node.is_none() || script.url.starts_with("data:") { return false }
+    !h.doc.has_attr(script.node, base.atom.CROSSORIGIN) && fetch_origin(script.url) != fetch_origin(h.doc.url)
+}
+
+/// Preserve muted-errors on the code unit, not the current script element:
+/// functions called later retain their script's origin and fetch mode.
+priv fn eval_classic_script(mut rt: js.Runtime, source: str, url: str, index: u32) fails { js.Throw } {
+    let unit = rt.units.len().to_u32()
+    let muted = mute_errors(rt.host, index)
+    if muted { let _ = rt.host.events.muted.insert(unit) }
+    defer {
+        if muted && unit == rt.units.len() { let _ = rt.host.events.muted.remove(unit) }
+    }
+    if index != NO_SLOT && index < rt.host.view.scripts.items.len() {
+        rt.origin_row = rt.host.view.scripts.items[index].row
+        rt.origin_column = rt.host.view.scripts.items[index].column
+    }
+    let held = rt.relax()
+    defer { rt.restrict(held) }
+    if index < rt.host.view.scripts.items.len() && rt.host.view.scripts.items[index].external && (rt.host.at != 0 || rt.ran_before(source)) {
+        let _ = rt.eval_frame_script(source, url)?
+    } else if rt.host.script_cache.enabled && index < rt.host.view.scripts.items.len()
+        && rt.host.view.scripts.items[index].external && !url.starts_with("data:") {
+        let _ = rt.eval_external(source, url)?
+    } else {
+        let _ = rt.eval_script(source, url)?
+    }
+}
+
+pub fn muted_script(rt: js.Runtime) -> bool {
+    if rt.host.events.muted.is_empty() || rt.frames.is_empty() { return false }
+    let frame = rt.frames[rt.frames.len()-1]
+    rt.host.events.muted.contains(rt.funcs[frame.func].unit)
+}

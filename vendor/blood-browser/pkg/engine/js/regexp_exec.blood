@@ -1,0 +1,805 @@
+/// The matcher: backtracking over an explicit stack, with an undo log instead of copied captures.
+///
+/// Patterns whose backtracking explodes are caught by a step count. Then, if the pattern has no
+/// back reference, every state (a place in the code and in the text, and what the enclosing loops
+/// have done) that is entered is remembered, and entering one a second time fails at once, because
+/// the first time failed. That bounds the work by the number of states, linear in the text.
+namespace js.regexp
+
+/// Not a position: a register that holds nothing.
+priv const NONE: u32 = 0xFFFF_FFFF
+
+/// What to do when matching fails. `Undo` comes back to a register's old value, the others are
+/// other ways to go on.
+@derive(Copy, Eq)
+priv enum Kept {
+    /// Register `pc` was `a`.
+    Undo
+    /// Go on at `pc` from position `a`.
+    Try
+    /// The greedy loop at `pc` can end anywhere in `a..b`.
+    Shorter
+    /// The lazy loop at `pc` stands at `a` and may go on until `b`.
+    Longer
+}
+
+@derive(Copy)
+priv struct Frame { kind: Kept, pc: u32, a: u32, b: u32 }
+
+/// Working memory of a search. Reuse one to save allocations; it holds nothing between searches.
+pub struct Scratch {
+    regs: Vec<u32>
+    stack: Vec<Frame>
+    /// One bit for each state entered, when `memo`.
+    seen: Vec<u64>
+    memo: bool
+    /// The start of the search, and positions from there on.
+    base: u64
+    span: u64
+    /// Steps not yet given to `attempt`.
+    left: u64
+    fuel: i64
+    full: bool
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch { regs: [], stack: [], seen: [], memo: false, base: 0, span: 0, left: 0, fuel: 0, full: false }
+}
+
+/// Backtracking may use this many frames (16 bytes each).
+priv const MAX_STACK: u64 = 1 << 23
+/// And remember this many states.
+priv const MAX_SEEN: u64 = 1 << 30
+
+/// Searches `input` from `start`, or only at `start` for a sticky pattern. On a match `caps` holds
+/// the start and end of the match and of every group, -1 for a group that took no part. Never
+/// traps, whatever the pattern and the input.
+pub fn Regex.exec<T: Unit>(r: Regex, input: [T], start: u64, mut caps: Vec<i64>, mut scratch: Scratch, budget: u64) -> Outcome {
+    search(r, input, start, r.flags.sticky, mut caps, mut scratch, budget)
+}
+
+/// `exec`, with stickiness chosen by the caller.
+@overflow(wrap)
+pub fn search<T: Unit>(r: Regex, input: [T], start: u64, sticky: bool, mut caps: Vec<i64>, mut s: Scratch, budget: u64) -> Outcome {
+    let n: u64 = input.len()
+    if start > n { return .NoMatch }
+    if n > 0x7FFF_FFF0 { return .Budget }
+    let points: bool = T.pairs() && (r.flags.unicode || r.flags.unicode_sets)
+    let at: u64 = start
+    // A search that begins inside a pair begins with the pair.
+    if points && splits_pair(input, at) { at -= 1 }
+    // A literal search has no alternative, registers or backtracking stack.
+    // Unicode lone surrogates compile to Point, never Char/Text.
+    if r.code.len() == 2 && r.group_count == 0 && budget >= 6 {
+        let i = r.code[0]
+        if i.op == .Char {
+            if !sticky { at = T.find(input, at, n, i.a) }
+            if at == n || (sticky && T.at(input, at) != i.a) { return .NoMatch }
+            return literal_result(mut caps, at, 1)
+        }
+        if i.op == .Text && i.b <= 64 {
+            let a = i.a.to_u64()
+            let want: [u16] = r.text.view_of()[a..a + i.b.to_u64()]
+            if sticky {
+                if !same_text(input, at, want) { return .NoMatch }
+            } else {
+                at = T.find_text(input, at, n, want)
+                if at == n { return .NoMatch }
+            }
+            return literal_result(mut caps, at, want.len())
+        }
+    }
+    s.memo = false
+    s.full = false
+    s.base = at
+    s.span = n - at + 1
+    // Remembering costs a pass over its memory, so let ordinary work finish without.
+    let easy: u64 = 2000 + 8 * s.span
+    let now: u64 = if budget < easy { budget } else { easy }
+    s.fuel = now.to_i64()
+    s.left = budget - now
+    let regs: u64 = r.regs.to_u64()
+    if s.regs.len() < regs { s.regs = Vec.filled(regs, NONE) }
+    for i in 0..regs { s.regs[i] = NONE }
+    if s.stack.is_empty() { s.stack = Vec.filled(64, Frame { kind: .Undo, pc: 0, a: 0, b: 0 }) }
+    let need: u64 = 0
+    let lead: u32 = r.lead
+    loop {
+        if !sticky {
+            at = candidate(r, input, at, points)
+            if at > n { return .NoMatch }
+            if r.need != EOF && at >= need {
+                need = T.find(input, at, n, r.need)
+                if need == n { return .NoMatch }
+                need += 1
+            }
+        }
+        let end: u8 = attempt(r, input, at.to_u32(), mut s)
+        if end == 1 {
+            fill(r, s, mut caps)
+            return .Match
+        }
+        if end == 2 { return .Budget }
+        if sticky || at >= n { return .NoMatch }
+        if r.seek == .Start { return .NoMatch }
+        if lead != 0 {
+            let l: Loop = r.loops[(lead - 1).to_u64()]
+            at = if l.points && points { run_points(r, l.class, input, at, 0, INF).end } else { T.run(r, l.class, input, at, n) }
+            if at >= n { return .NoMatch }
+        }
+        at += if points { width(point_at(input, at)) } else { 1 }
+    }
+}
+
+@inline
+priv fn literal_result(mut caps: Vec<i64>, at: u64, len: u64) -> Outcome {
+    caps.clear()
+    caps.push(at.to_i64())
+    caps.push((at + len).to_i64())
+    .Match
+}
+
+priv fn fill(r: Regex, s: Scratch, mut caps: Vec<i64>) {
+    let n: u64 = (r.group_count.to_u64() + 1) * 2
+    caps.clear()
+    for i in 0..n {
+        let v: u32 = s.regs[i]
+        caps.push(if v == NONE { -1 } else { v.to_i64() })
+    }
+}
+
+/// Skip impossible sticky starts up to the caller's next poll. Only use
+/// single-unit filters: a longer prefix could straddle the boundary.
+pub fn Regex.skip_misses<T: Unit>(r: Regex, xs: [T], from: u64, to: u64) -> u64 {
+    match r.seek {
+        .Unit => T.find(xs, from, to, r.seek_from),
+        .Class => T.run(r, r.seek_class, xs, from, to),
+        _ => from,
+    }
+}
+
+/// The next position a match could start at, or one past the end of the input for none.
+@overflow(wrap)
+priv fn candidate<T: Unit>(r: Regex, xs: [T], from: u64, points: bool) -> u64 {
+    let n: u64 = xs.len()
+    let at: u64 = from
+    match r.seek {
+        .Every => at,
+        .Start => if at == 0 { 0 } else { n + 1 },
+        .Unit => {
+            loop {
+                at = T.find(xs, at, n, r.seek_from)
+                if at >= n { return n + 1 }
+                if !points || !splits_pair(xs, at) { return at }
+                at += 1
+            }
+        },
+        .Text => {
+            let a: u64 = r.seek_from.to_u64()
+            loop {
+                at = T.find_text(xs, at, n, r.text.view_of()[a..a + r.seek_len.to_u64()])
+                if at >= n { return n + 1 }
+                if !points || !splits_pair(xs, at) { return at }
+                at += 1
+            }
+        },
+        .Class => {
+            loop {
+                at = T.run(r, r.seek_class, xs, at, n)
+                if at >= n { return if r.seek_end { n } else { n + 1 } }
+                if !points || !splits_pair(xs, at) { return at }
+                at += 1
+            }
+        },
+    }
+}
+
+/// Room for `room` more frames above `sp`. `false` when the stack is as large as it may get.
+@cold
+@overflow(wrap)
+priv fn grow(mut s: Scratch, sp: u64, room: u64) -> bool {
+    let n: u64 = s.stack.len() * 2
+    while n < sp + room { n = n * 2 }
+    if n > MAX_STACK {
+        s.full = true
+        return false
+    }
+    s.stack.reserve(n - s.stack.len())
+    while s.stack.len() < n { s.stack.push(Frame { kind: .Undo, pc: 0, a: 0, b: 0 }) }
+    true
+}
+
+/// More steps, or 0 when there are none. The first call turns remembering on if it can.
+@cold
+@overflow(wrap)
+priv fn refuel(mut s: Scratch, r: Regex) -> i64 {
+    if s.full || s.left == 0 { return 0 }
+    if !s.memo && r.slots > 0 && r.slots <= MAX_SEEN / s.span {
+        s.memo = true
+        let words: u64 = (r.slots * s.span + 63) >> 6
+        if s.seen.len() < words { s.seen = Vec.filled(words, 0) }
+        for i in 0..words { s.seen[i] = 0 }
+    }
+    let more: u64 = if s.left < 1 << 40 { s.left } else { 1 << 40 }
+    s.left -= more
+    more.to_i64()
+}
+
+/// Marks the state of instruction `pc` at `at`; `true` if it was marked before. `fresh` says that
+/// `at` is past every position the enclosing loops noted.
+@overflow(wrap)
+priv fn seen(r: Regex, mut s: Scratch, pc: u32, at: u64, fresh: bool) -> bool {
+    let k: u32 = r.memo[pc.to_u64()]
+    if k == 0 { return false }
+    let p: Spot = r.spots[(k - 1).to_u64()]
+    let slot: u64 = 0
+    let still: u64 = 0
+    for i in p.from..p.to {
+        let l: Live = r.live[i.to_u64()]
+        let v: u32 = s.regs[l.reg.to_u64()]
+        if l.dim == 0 {
+            if !fresh && v.to_u64() == at { still += 1 }
+        } else {
+            slot = slot * l.dim.to_u64() + (if v < l.dim { v } else { l.dim - 1 }).to_u64()
+        }
+    }
+    slot = p.base + slot * (p.checks + 1).to_u64() + still
+    let bit: u64 = slot * s.span + (at - s.base)
+    let w: u64 = bit >> 6
+    let m: u64 = 1u64 << (bit & 63)
+    let old: u64 = s.seen[w]
+    if (old & m) != 0 { return true }
+    s.seen[w] = old | m
+    false
+}
+
+@inline
+priv fn is_word(c: u32, folded: bool) -> bool {
+    if c < 128 { is_letter(c) || is_digit(c) || c == '_' } else { folded && (c == 0x17F || c == 0x212A) }
+}
+
+@inline
+priv fn is_line_end(c: u32) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+@overflow(wrap)
+priv fn at_word_edge<T: Unit>(xs: [T], at: u64, folded: bool) -> bool {
+    let a: bool = at > 0 && is_word(T.at(xs, at - 1), folded)
+    let b: bool = at < xs.len() && is_word(T.at(xs, at), folded)
+    a != b
+}
+
+/// Where the text of group `g` ends when it is read again at `at`, or `NONE` if it isn't there.
+@overflow(wrap)
+priv fn again<T: Unit>(r: Regex, xs: [T], s: Scratch, g: u32, at: u64, flags: u8, mut fuel: i64) -> u32 {
+    let from: u32 = s.regs[(g * 2).to_u64()]
+    let to: u32 = s.regs[(g * 2 + 1).to_u64()]
+    if from == NONE || to == NONE || to <= from { return at.to_u32() }
+    let n: u64 = (to - from).to_u64()
+    let back: bool = (flags & F_BEHIND) != 0
+    if if back { at < n } else { at + n > xs.len() } { return NONE }
+    let a: u64 = if back { at - n } else { at }
+    fuel -= if (flags & F_ON) == 0 { (n >> 4).to_i64() } else { n.to_i64() }
+    let b: u64 = from.to_u64()
+    let points: bool = T.pairs() && (r.flags.unicode || r.flags.unicode_sets)
+    if (flags & F_ON) == 0 {
+        for i in 0..n {
+            if T.at(xs, a + i) != T.at(xs, b + i) { return NONE }
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let c: u32 = if points { point_at(xs, b + i) } else { T.at(xs, b + i) }
+            let d: u32 = if points { point_at(xs, a + i) } else { T.at(xs, a + i) }
+            if c != d && canon(r.canon_from, r.canon_to, c) != canon(r.canon_from, r.canon_to, d) { return NONE }
+            i += if points { width(c) } else { 1 }
+        }
+    }
+    let end: u64 = if back { a } else { a + n }
+    if points && splits_pair(xs, end) { return NONE }
+    end.to_u32()
+}
+
+/// Pushes one way to go on for each string at `at`, the longest last.
+@overflow(wrap)
+priv fn strings<T: Unit>(r: Regex, xs: [T], mut s: Scratch, from: u64, i: Inst, pc: u32, start: u32, mut fuel: i64) -> u64 {
+    let t: view Trie = r.tries[i.a.to_u64()]
+    let back: bool = (i.flags & F_BEHIND) != 0
+    let fold: bool = (i.flags & F_ON) != 0
+    let sp: u64 = from
+    let at: u64 = start.to_u64()
+    let node: TrieNode = t.nodes[0]
+    loop {
+        fuel -= 1
+        if node.end {
+            if sp >= s.stack.len() && !grow(mut s, sp, 1) { return sp }
+            s.stack[sp] = Frame { kind: .Try, pc, a: at.to_u32(), b: 0 }
+            sp += 1
+        }
+        if if back { at == 0 } else { at >= xs.len() } { return sp }
+        let c: u32 = if back { point_before(xs, at) } else { point_at(xs, at) }
+        at = if back { at - width(c) } else { at + width(c) }
+        if fold { c = canon(r.canon_from, r.canon_to, c) }
+        let lo: u64 = node.from.to_u64()
+        let hi: u64 = node.to.to_u64()
+        while lo < hi {
+            let mid: u64 = (lo + hi) >> 1
+            if t.chars[mid] < c { lo = mid + 1 } else { hi = mid }
+        }
+        if lo >= node.to.to_u64() || t.chars[lo] != c { return sp }
+        node = t.nodes[t.to[lo].to_u64()]
+    }
+}
+
+/// Drops the ways to go on above `from` but keeps the undo log, for an assertion that held.
+@overflow(wrap)
+priv fn commit(mut s: Scratch, from: u64, sp: u64) -> u64 {
+    let out: u64 = from
+    for i in from..sp {
+        let f: Frame = s.stack[i]
+        if f.kind == .Undo {
+            s.stack[out] = f
+            out += 1
+        }
+    }
+    out
+}
+
+/// The last `c` in `lo..hi`, or `NONE`.
+@overflow(wrap)
+priv fn last_of<T: Unit>(xs: [T], lo: u32, hi: u32, c: u32) -> u32 {
+    let i: u32 = hi
+    while i > lo {
+        i -= 1
+        if T.at(xs, i.to_u64()) == c { return i }
+    }
+    NONE
+}
+
+/// Matches at `start` only: 0 no, 1 yes, 2 out of steps or memory.
+@overflow(wrap)
+priv fn attempt<T: Unit>(r: Regex, xs: [T], start: u32, mut s: Scratch) -> u8 {
+    let code: [Inst] = r.code
+    let n: u32 = xs.len().to_u32()
+    let points: bool = T.pairs()
+    let pc: u32 = 0
+    let at: u32 = start
+    let sp: u64 = 0
+    let fuel: i64 = s.fuel
+    loop {
+        if fuel <= 0 {
+            let more = refuel(mut s, r)
+            fuel += more
+            if fuel <= 0 { return 2 }
+        }
+        fuel -= 1
+        let i: Inst = code[pc.to_u64()]
+        // The most frames one instruction pushes, `Strings` apart.
+        if sp + 3 > s.stack.len() && !grow(mut s, sp, 3) { return 2 }
+        pc += 1
+        let ok: bool = match i.op {
+            .Char => {
+                let yes: bool = at < n && T.at(xs, at.to_u64()) == i.a
+                at += 1
+                yes
+            },
+            .Pair => {
+                let yes: bool = false
+                if at < n {
+                    let c: u32 = T.at(xs, at.to_u64())
+                    yes = c == i.a || c == i.b
+                }
+                at += 1
+                yes
+            },
+            .Set => {
+                let yes: bool = at < n && in_class(r, i.a, T.at(xs, at.to_u64()))
+                at += 1
+                yes
+            },
+            .Point => {
+                let yes: bool = false
+                if at < n {
+                    let c: u32 = point_at(xs, at.to_u64())
+                    yes = in_class(r, i.a, c)
+                    at += width(c).to_u32()
+                }
+                yes
+            },
+            .Text => {
+                fuel -= (i.b >> 4).to_i64()
+                let a: u64 = i.a.to_u64()
+                let yes: bool = same_text(xs, at.to_u64(), r.text.view_of()[a..a + i.b.to_u64()])
+                at += i.b
+                yes
+            },
+            .CharBack => {
+                let yes: bool = at > 0 && T.at(xs, (at - 1).to_u64()) == i.a
+                at -= 1
+                yes
+            },
+            .SetBack => {
+                let yes: bool = at > 0 && in_class(r, i.a, T.at(xs, (at - 1).to_u64()))
+                at -= 1
+                yes
+            },
+            .PointBack => {
+                let yes: bool = false
+                if at > 0 {
+                    let c: u32 = point_before(xs, at.to_u64())
+                    yes = in_class(r, i.a, c)
+                    at -= width(c).to_u32()
+                }
+                yes
+            },
+            .Save => {
+                let k: u64 = i.a.to_u64()
+                s.stack[sp] = Frame { kind: .Undo, pc: i.a, a: s.regs[k], b: 0 }
+                sp += 1
+                s.regs[k] = at
+                true
+            },
+            .Clear => {
+                fuel -= ((i.b - i.a) >> 4).to_i64()
+                if sp + (i.b - i.a).to_u64() > s.stack.len() && !grow(mut s, sp, (i.b - i.a).to_u64()) { return 2 }
+                for k in i.a..i.b {
+                    let v: u32 = s.regs[k.to_u64()]
+                    if v == NONE { continue }
+                    s.stack[sp] = Frame { kind: .Undo, pc: k, a: v, b: 0 }
+                    sp += 1
+                    s.regs[k.to_u64()] = NONE
+                }
+                true
+            },
+            .Moved => s.regs[i.a.to_u64()] != at,
+            .MovedCount => s.regs[i.a.to_u64()] != at || s.regs[i.b.to_u64()] <= i.c,
+            .Jump => {
+                pc = i.a
+                true
+            },
+            .Split => {
+                let way: u8 = 3
+                if i.c != EOF {
+                    let k: u32 = if at < n { std.num.min(T.at(xs, at.to_u64()), 256) } else { 257 }
+                    way = r.tables[(i.c + k).to_u64()]
+                }
+                // Even a deterministic split can be reached from many search starts.
+                if s.memo && seen(r, mut s, pc - 1, at.to_u64(), false) {
+                    false
+                } else if way == 3 {
+                    s.stack[sp] = Frame { kind: .Try, pc: i.b, a: at, b: 0 }
+                    sp += 1
+                    pc = i.a
+                    true
+                } else {
+                    pc = if way == 1 { i.a } else { i.b }
+                    way != 0
+                }
+            },
+            .Zero => {
+                let k: u64 = i.a.to_u64()
+                s.stack[sp] = Frame { kind: .Undo, pc: i.a, a: s.regs[k], b: 0 }
+                sp += 1
+                s.regs[k] = 0
+                true
+            },
+            .Count => {
+                let l: Loop = r.loops[i.a.to_u64()]
+                let k: u32 = s.regs[l.reg.to_u64()]
+                if s.memo && seen(r, mut s, pc - 1, at.to_u64(), false) {
+                    false
+                } else {
+                    if k >= l.least {
+                        if k >= l.most {
+                            pc = l.exit
+                        } else {
+                            s.stack[sp] = Frame { kind: .Try, pc: if l.lazy { pc } else { l.exit }, a: at, b: 0 }
+                            sp += 1
+                            if l.lazy { pc = l.exit }
+                        }
+                    }
+                    true
+                }
+            },
+            .Enter => {
+                let l: Loop = r.loops[i.a.to_u64()]
+                let k: u64 = l.reg.to_u64()
+                let v: u32 = s.regs[k]
+                s.stack[sp] = Frame { kind: .Undo, pc: l.reg, a: v, b: 0 }
+                sp += 1
+                if l.most != INF || v <= l.least { s.regs[k] = v + 1 }
+                true
+            },
+            .Run => {
+                let l: Loop = r.loops[i.a.to_u64()]
+                let floor: u32 = at + l.least
+                let end: u32 = at
+                let count: u32 = 0
+                // In memo mode scan only the mandatory part in bulk. Walking the rest
+                // has to stop at the first visited position, not rescan to the end.
+                let walk: bool = s.memo && l.most == INF
+                let limit: u32 = if walk { l.least } else { l.most }
+                if points && l.points {
+                    let p: Points = run_points(r, l.class, xs, at.to_u64(), l.least, limit)
+                    end = p.end.to_u32()
+                    floor = p.floor.to_u32()
+                    count = p.count
+                } else {
+                    let to: u32 = if limit < n - at { at + limit } else { n }
+                    end = T.run(r, l.class, xs, at.to_u64(), to.to_u64()).to_u32()
+                    count = end - at
+                }
+                fuel -= 1 + (count >> 4).to_i64()
+                if count < l.least {
+                    false
+                } else {
+                    let yes: bool = true
+                    if walk {
+                        loop {
+                            if seen(r, mut s, pc - 1, end.to_u64(), end != at) {
+                                if end == floor || l.whole {
+                                    yes = false
+                                } else {
+                                    end -= 1
+                                    if points && l.points && splits_pair(xs, end.to_u64()) { end -= 1 }
+                                }
+                                break
+                            }
+                            if end == n { break }
+                            let c: u32 = if points && l.points { point_at(xs, end.to_u64()) } else { T.at(xs, end.to_u64()) }
+                            if !in_class(r, l.class, c) { break }
+                            end += if points && l.points { width(c).to_u32() } else { 1 }
+                            fuel -= 1
+                        }
+                    } else if s.memo {
+                        yes = !seen(r, mut s, pc - 1, at.to_u64(), false)
+                    }
+                    if yes && !l.whole {
+                        if l.next != EOF && (end >= n || T.at(xs, end.to_u64()) != l.next) {
+                            fuel -= ((end - floor) >> 4).to_i64()
+                            end = last_of(xs, floor, end, l.next)
+                            yes = end != NONE
+                        }
+                        if yes && end > floor {
+                            s.stack[sp] = Frame { kind: .Shorter, pc, a: floor, b: end }
+                            sp += 1
+                        }
+                    }
+                    at = end
+                    yes
+                }
+            },
+            .RunLazy => {
+                let l: Loop = r.loops[i.a.to_u64()]
+                let floor: u64 = at.to_u64()
+                fuel -= (std.num.min(n - at, l.least) >> 4).to_i64()
+                let to: u32 = if l.most < n - at { at + l.most } else { n }
+                let yes: bool = true
+                if points && l.points {
+                    let p: Points = run_points(r, l.class, xs, floor, l.least, l.least)
+                    yes = p.count == l.least
+                    floor = p.floor
+                } else {
+                    let need: u64 = floor + l.least.to_u64()
+                    if need > n { yes = false } else { yes = T.run(r, l.class, xs, floor, need) == need }
+                    floor = need
+                }
+                if yes {
+                    // For a bounded loop the start determines how far it may go. Two
+                    // continuations at q can have different amounts left, so only memoize
+                    // its entry. An unbounded loop can memoize every continuation.
+                    let walk: bool = s.memo && l.most == INF
+                    let q: u32 = if walk { floor.to_u32() } else { lazy_stop(r, xs, l, floor.to_u32(), to, mut fuel) }
+                    let key: u32 = if walk { q } else { at }
+                    if q == NONE || (s.memo && seen(r, mut s, pc - 1, key.to_u64(), key != at)) {
+                        yes = false
+                    } else {
+                        s.stack[sp] = Frame { kind: .Longer, pc, a: q, b: to }
+                        sp += 1
+                        at = q
+                    }
+                }
+                yes
+            },
+            .BackRef => {
+                at = again(r, xs, s, i.a, at.to_u64(), i.flags, mut fuel)
+                at != NONE
+            },
+            .NameRef => {
+                // At most one of the groups that share a name can hold anything.
+                let g: u32 = r.refs[i.a.to_u64()]
+                fuel -= (i.b >> 4).to_i64()
+                for k in i.a..i.a + i.b {
+                    let h: u32 = r.refs[k.to_u64()]
+                    if s.regs[(h * 2).to_u64()] != NONE && s.regs[(h * 2 + 1).to_u64()] != NONE { g = h }
+                }
+                at = again(r, xs, s, g, at.to_u64(), i.flags, mut fuel)
+                at != NONE
+            },
+            .Bol => at == 0,
+            .BolLine => at == 0 || is_line_end(T.at(xs, (at - 1).to_u64())),
+            .Eol => at == n,
+            .EolLine => at == n || is_line_end(T.at(xs, at.to_u64())),
+            // \Z can also match before a final line terminator or CRLF, without consuming it.
+            .EolFinal => at == n
+                || (n - at == 1 && is_line_end(T.at(xs, at.to_u64())))
+                || (n - at == 2 && T.at(xs, at.to_u64()) == 13 && T.at(xs, at.to_u64() + 1) == 10),
+            .Word => at_word_edge(xs, at.to_u64(), (i.flags & F_ON) != 0),
+            .NotWord => !at_word_edge(xs, at.to_u64(), (i.flags & F_ON) != 0),
+            .Look => {
+                s.stack[sp] = Frame { kind: .Undo, pc: i.a, a: s.regs[i.a.to_u64()], b: 0 }
+                s.stack[sp + 1] = Frame { kind: .Undo, pc: i.b, a: s.regs[i.b.to_u64()], b: 0 }
+                sp += 2
+                s.regs[i.a.to_u64()] = sp.to_u32()
+                s.regs[i.b.to_u64()] = at
+                true
+            },
+            .LookEnd => {
+                sp = commit(mut s, s.regs[i.a.to_u64()].to_u64(), sp)
+                at = s.regs[i.b.to_u64()]
+                true
+            },
+            .Not => {
+                s.stack[sp] = Frame { kind: .Undo, pc: i.a, a: s.regs[i.a.to_u64()], b: 0 }
+                s.regs[i.a.to_u64()] = sp.to_u32()
+                s.stack[sp + 1] = Frame { kind: .Try, pc: i.c, a: at, b: 0 }
+                sp += 2
+                true
+            },
+            .NotEnd => {
+                // Matched, so the assertion fails: undo it all, and the way on past it too.
+                let from: u64 = s.regs[i.a.to_u64()].to_u64()
+                while sp > from {
+                    sp -= 1
+                    let f: Frame = s.stack[sp]
+                    if f.kind == .Undo { s.regs[f.pc.to_u64()] = f.a }
+                }
+                false
+            },
+            .Strings => {
+                if !s.memo || !seen(r, mut s, pc - 1, at.to_u64(), false) {
+                    sp = strings(r, xs, mut s, sp, i, pc, at, mut fuel)
+                }
+                false
+            },
+            .Match => {
+                if s.full { return 2 }
+                s.regs[0] = start
+                s.regs[1] = at
+                s.fuel = fuel
+                return 1
+            },
+        }
+        if ok { continue }
+        // Back to the latest other way.
+        loop {
+            if sp == 0 {
+                s.fuel = fuel
+                return if s.full { 2 } else { 0 }
+            }
+            sp -= 1
+            let f: Frame = s.stack[sp]
+            if f.kind == .Undo {
+                s.regs[f.pc.to_u64()] = f.a
+                continue
+            }
+            fuel -= 1
+            if f.kind == .Try {
+                pc = f.pc
+                at = f.a
+                break
+            }
+            let l: Loop = r.loops[code[(f.pc - 1).to_u64()].a.to_u64()]
+            if f.kind == .Shorter {
+                let q: u32 = f.b - 1
+                if l.next != EOF {
+                    q = last_of(xs, f.a, f.b, l.next)
+                    if q == NONE { continue }
+                    fuel -= ((f.b - q) >> 4).to_i64()
+                } else if points && l.points && q > f.a && splits_pair(xs, q.to_u64()) {
+                    q -= 1
+                }
+                if q > f.a {
+                    s.stack[sp].b = q
+                    sp += 1
+                }
+                pc = f.pc
+                at = q
+                break
+            }
+            // Longer: take one more, then stop where the rest could match.
+            if f.a >= f.b { continue }
+            let c: u32 = if points && l.points { point_at(xs, f.a.to_u64()) } else { T.at(xs, f.a.to_u64()) }
+            if !in_class(r, l.class, c) { continue }
+            let more: u32 = f.a + (if points && l.points { width(c).to_u32() } else { 1 })
+            let walk: bool = s.memo && l.most == INF
+            let q: u32 = if walk { more } else { lazy_stop(r, xs, l, more, f.b, mut fuel) }
+            if q == NONE || (walk && seen(r, mut s, f.pc - 1, q.to_u64(), true)) { continue }
+            s.stack[sp].a = q
+            sp += 1
+            pc = f.pc
+            at = q
+            break
+        }
+    }
+}
+
+/// The first place from `from` where a lazy loop may stop: where `next` stands, if it's known.
+@inline
+@overflow(wrap)
+priv fn lazy_stop<T: Unit>(r: Regex, xs: [T], l: Loop, from: u32, to: u32, mut fuel: i64) -> u32 {
+    if l.next == EOF { return from }
+    let q: u64 = T.run(r, l.skip, xs, from.to_u64(), to.to_u64())
+    fuel -= ((q - from.to_u64()) >> 4).to_i64()
+    if q < xs.len() && T.at(xs, q) == l.next { q.to_u32() } else { NONE }
+}
+
+/// Fast zero-allocation matcher for linear non-backtracking ASCII/Latin-1 patterns.
+/// Returns true on match and writes capture start/end offsets into `out[0..(group_count+1)*2]`.
+@overflow(wrap)
+pub fn Regex.exec_linear_latin(r: Regex, input: [u8], start: u64, sticky: bool, mut out: [i64; 20]) -> bool {
+    let n: u64 = input.len()
+    if start > n { return false }
+    let at: u64 = start
+    let nregs: u64 = (r.group_count.to_u64() + 1) * 2
+    loop {
+        if !sticky {
+            if r.seek == .Start {
+                if at != 0 { return false }
+            } else {
+                at = candidate(r, input, at, false)
+                if at > n { return false }
+            }
+        }
+        let pos: u64 = at
+        let ok = true
+        for k in 2..nregs { out[k] = -1 }
+        out[0] = at.to_i64()
+        let pc: u64 = 0
+        while pc < r.code.len() {
+            let inst = r.code[pc]
+            pc += 1
+            match inst.op {
+                .Match => { out[1] = pos.to_i64(); return true }
+                .Bol => if pos != 0 { ok = false; break }
+                .Eol => if pos != n { ok = false; break }
+                .Char => {
+                    if pos >= n || input[pos].to_u32() != inst.a { ok = false; break }
+                    pos += 1
+                }
+                .Text => {
+                    let tlen = inst.b.to_u64()
+                    if pos + tlen > n { ok = false; break }
+                    let off = inst.a.to_u64()
+                    let matched = true
+                    for k in 0..tlen {
+                        if input[pos + k].to_u16() != r.text[off + k] { matched = false; break }
+                    }
+                    if !matched { ok = false; break }
+                    pos += tlen
+                }
+                .Set => {
+                    if pos >= n || !in_bits(r, inst.a, input[pos].to_u32()) { ok = false; break }
+                    pos += 1
+                }
+                .Run => {
+                    let l = r.loops[inst.a.to_u64()]
+                    let max_end = if l.most == INF || l.most.to_u64() > n - pos { n } else { pos + l.most.to_u64() }
+                    let end = pos
+                    let row = l.class.to_u64() * 4
+                    while end < max_end {
+                        let ch = input[end]
+                        if ((r.bits[row + (ch >> 6).to_u64()] >> (ch & 63).to_u64()) & 1) == 0 { break }
+                        end += 1
+                    }
+                    if end - pos < l.least.to_u64() { ok = false; break }
+                    pos = end
+                }
+                .Save => { out[inst.a.to_u64()] = pos.to_i64() }
+                _ => { ok = false; break }
+            }
+        }
+        if ok { out[1] = pos.to_i64(); return true }
+        if sticky || at >= n || r.seek == .Start { return false }
+        at += 1
+    }
+}

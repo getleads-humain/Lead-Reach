@@ -1,0 +1,559 @@
+namespace web
+
+pub fn Page.press(mut p: Page, key: str) fails { LoadError } {
+    send_input(mut p, InputAction { kind: .Key, text: base.own(key) })?
+}
+pub fn Page.press_on(mut p: Page, selector: str, key: str) fails { LoadError } {
+    let (node, _) = input_target(mut p, selector)?
+    send_input(mut p, InputAction { kind: .Key, node, text: base.own(key) })?
+}
+pub fn Page.press_at(mut p: Page, x: f32, y: f32, key: str) fails { LoadError } {
+    p.click_at(x, y)?
+    p.press(key)?
+}
+
+pub fn Page.type_text(mut p: Page, selector: str, text: str) fails { LoadError } {
+    let (node, _) = input_target(mut p, selector)?
+    input_type_text(mut p, node, text)?
+}
+pub fn Page.type_at(mut p: Page, x: f32, y: f32, text: str) fails { LoadError } {
+    p.click_at(x, y)?
+    input_type_text(mut p, base.NO_NODE, text)?
+}
+
+priv fn input_type_text(mut p: Page, node: base.NodeId, text: str) fails { LoadError } {
+    // Each key gets a task and microtask checkpoint. Do not retain node ids
+    // over a navigation or force focus back if a listener deliberately moved it.
+    let target = node
+    for ch in text.chars() {
+        let s = ""
+        s.push_scalar(ch)
+        send_input(mut p, InputAction { kind: .Text, node: target, text: move s })?
+        target = base.NO_NODE
+    }
+}
+
+priv struct KeyStroke {
+    key: str
+    code: str
+    vk: u32
+    character: u32
+    shift: bool
+    ctrl: bool
+    alt: bool
+    meta: bool
+    location: u32 = 0
+    repeat: bool = false
+}
+
+priv fn key_info(s: str) -> KeyStroke {
+    let name = s.split("+")
+    let key = if s.ends_with("+") { "+" } else { name[name.len()-1].clone() }
+    if key == "\n" || key == "\r" { key = "Enter" }
+    if key == "Space" { key = " " }
+    if key == "Esc" { key = "Escape" }
+    let ch: u32 = 0
+    for c in key.chars() {
+        if ch != 0 { ch = 0; break }
+        ch = 0u32 + c
+    }
+    let shift = name.contains("Shift") || (ch >= 'A' && ch <= 'Z')
+    if shift && ch >= 'a' && ch <= 'z' {
+        ch -= 32
+        key = ""
+        key.push_scalar(ch)
+    }
+    let code = key.clone()
+    let vk: u32 = match key {
+        "Backspace" => 8, "Tab" => 9, "Enter" => 13, "Shift" => 16, "Control" => 17, "Alt" => 18
+        "Escape" => 27, " " => 32, "PageUp" => 33, "PageDown" => 34, "End" => 35, "Home" => 36
+        "ArrowLeft" => 37, "ArrowUp" => 38, "ArrowRight" => 39, "ArrowDown" => 40, "Delete" => 46
+        _ => if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+    }
+    if vk >= 'A' && vk <= 'Z' {
+        code = "Key"
+        code.push_scalar(vk)
+    } else if vk >= '0' && vk <= '9' { code = "Digit$key" }
+    else if key == " " { code = "Space" }
+    else if key == "Enter" { ch = 13 }
+    else if key is "Control" | "Shift" | "Meta" | "Alt" { code = "${key}Left" }
+    else if ch > 127 { code = ""; vk = 0 }
+    KeyStroke { key, code, vk, character: ch, shift, ctrl: name.contains("Control") || name.contains("Ctrl"), alt: name.contains("Alt"), meta: name.contains("Meta") }
+}
+
+priv fn key_node(h: Host) -> base.NodeId {
+    let n = input_focused(h)
+    if n.is_some() { return n }
+    let body = h.doc.find(h.doc.root, base.atom.BODY)
+    if body.is_some() { body } else { h.doc.root }
+}
+
+priv fn key_notify(mut rt: js.Runtime, node: base.NodeId, name: str, k: KeyStroke) -> bool {
+    let flags = EventInit { bubbles: true, cancelable: true, composed: true }
+    let ui = UIEventInit { base: move flags, r#view: WINDOW }
+    let mods = EventModifierInit { base: move ui, shift_key: k.shift, ctrl_key: k.ctrl, alt_key: k.alt, meta_key: k.meta }
+    let ch: u32 = if name == "keypress" { k.character } else { 0 }
+    let location: u32 = if k.location != 0 { k.location } else if k.code.starts_with("Numpad") { 3 }
+        else if k.code is "ShiftLeft" | "AltLeft" | "ControlLeft" | "MetaLeft" { 1 }
+        else if k.code is "ShiftRight" | "AltRight" | "ControlRight" | "MetaRight" { 2 }
+        else { 0 }
+    let h = KeyboardEvent_new(mut rt, name, KeyboardEventInit { base: move mods, location, repeat: k.repeat, key: k.key.clone(), code: k.code.clone(), key_code: if ch > 0 { ch } else { k.vk }, char_code: ch })
+    let target = node_target(rt.host.doc, node)
+    dispatch_event(mut rt, target, h, true)
+}
+
+priv fn input_key(mut rt: js.Runtime, n: base.NodeId, text: str) -> bool {
+    rt.host.events.input.pointer_focus = false
+    let was_keyboard = rt.host.events.input.keyboard_focus
+    rt.host.events.input.keyboard_focus = true
+    defer { rt.host.events.input.keyboard_focus = was_keyboard }
+    if text.is_empty() { return false }
+    if n.is_some() && (!can_focus(rt.host.doc, n) || !modal_focusable(rt.host, active_modal(rt.host.doc), n)) { return false }
+    let k = key_info(text)
+    // Focusing a targeted key's recipient may itself open a dialog.
+    if k.key != "Escape" { dialog_gesture(mut rt.host) }
+    if n.is_some() { input_focus(mut rt, n) }
+    let target = key_node(rt.host)
+    if key_notify(mut rt, target, "keydown", k) {
+        let current = key_node(rt.host)
+        if k.character == 0 || k.ctrl || k.meta || k.alt || key_notify(mut rt, current, "keypress", k) {
+            key_default(mut rt, current, k)
+        }
+    }
+    let up = key_node(rt.host)
+    let allowed = key_notify(mut rt, up, "keyup", k)
+    if allowed && k.key == " " && target == up && (html_tag(rt.host.doc, up) is "button" | "summary" ||
+        (html_tag(rt.host.doc, up) == "input" && input_type(rt.host.doc, up) is "checkbox" | "radio" | "button" | "submit")) {
+        synthetic_click(mut rt, up, true)
+    }
+    true
+}
+
+/// The newest modal dialog makes every other document subtree inert for focus.
+priv fn active_modal(d: dom.Document) -> base.NodeId {
+    let modal = base.NO_NODE
+    let rank: u64 = 0
+    for n in d.top_layer.keys_view() {
+        let at = base.NodeId { ix: n }
+        if d.nodes[n].flags & dom.F_MODAL == 0 || !connected(d, at) { continue }
+        let here = d.top_layer.lookup(n) ?? 0
+        if modal.is_none() || here >= rank { modal = at; rank = here }
+    }
+    modal
+}
+
+/// Whether a candidate is in the modal dialog currently owning keyboard focus.
+priv fn modal_focusable(h: Host, modal: base.NodeId, n: base.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if has_html(h.doc, at, "inert") { return false }
+        if at == modal { return true }
+        at = shown_parent(h, at)
+    }
+    modal.is_none()
+}
+
+/// What Tab stops at in this document, in order. Shadow trees are where their hosts are.
+priv fn tab_stops(mut h: Host, from: base.NodeId, reverse: bool) -> Vec<base.NodeId> {
+    h.ensure_layout()
+    let modal = active_modal(h.doc)
+    let list: Vec<(i32, base.NodeId)> = []
+    let todo: Vec<base.NodeId> = [h.doc.root]
+    let start: Option<u64> = .None
+    while !todo.is_empty() {
+        let at = todo.pop() catch { NotFound {} => break }
+        if at == from { start = .Some(list.len()) }
+        if h.doc.at(at).kind is .Element && can_focus(h.doc, at) && input_bounds(mut h, at).is_some() {
+            let rank = HTMLOrSVGOrMathMLElement_tab_index(h.doc, at)
+            if rank >= 0 && modal_focusable(h, modal, at) && !quiet_radio(mut h, modal, at) { list.push((if rank == 0 { 2147483647 } else { rank }, at)) }
+        }
+        // An explicitly negative host excludes its whole focus scope from
+        // outside traversal. A script may already have focused a child.
+        if h.doc.at(at).shadow.is_some() && web.bind.integer(ha(h.doc,at,"tabindex")) is .Some(index)
+            && index < 0 && (at == from || from.is_none() || !host_including_ancestor(h.doc,at,from)) { continue }
+        // Reach only the nodes layout projects at a slot. In particular a
+        // manual assignment can exist in the DOM while layout still renders
+        // the fallback children. Use the same projection check as layout.
+        if is_slot(h.doc,at) {
+            let assigned = slot_nodes(h, at)
+            if !assigned.is_empty() && css.assigned_slot(h.doc,assigned[0]) == at {
+                let i = assigned.len()
+                while i > 0 { i -= 1; todo.push(assigned[i]) }
+                continue
+            }
+        }
+        let shadow = h.doc.at(at).shadow
+        let c = h.doc.at(if shadow.is_some() { shadow } else { at }).last
+        while c.is_some() { todo.push(c); c = h.doc.at(c).prev }
+    }
+    // The position was recorded during the shadow-aware walk, before
+    // positive tabindex sorting. An omitted stop has a directional neighbor
+    // in tree order, or reaches the normal document boundary.
+    if start is .Some(i) && (i == list.len() || list[i].1 != from) {
+        if reverse {
+            if i == 0 { return [] }
+            return [list[i-1].1]
+        }
+        if i == list.len() { return [] }
+        return [list[i].1]
+    }
+    list.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out: Vec<base.NodeId> = []
+    for x in list { out.push(x.1) }
+    out
+}
+
+/// A radio button whose group has another one checked: Tab goes to that one only.
+priv fn quiet_radio(mut h: Host, modal: base.NodeId, n: base.NodeId) -> bool {
+    if !h.doc.is_element(n, base.atom.INPUT) || input_type(h.doc, n) != "radio" || HTMLInputElement_checked(h.doc, n) { return false }
+    for other in radio_group(h.doc, n) {
+        if other != n && HTMLInputElement_checked(h.doc, other) && modal_focusable(h, modal, other) &&
+            HTMLOrSVGOrMathMLElement_tab_index(h.doc, other) >= 0 && can_focus(h.doc, other) && input_bounds(mut h, other).is_some() { return true }
+    }
+    false
+}
+
+/// Tab from `from`, or into this document when that is nothing. Going past an end leaves a frame, and
+/// from the page itself goes to the browser, which leaves nothing focused.
+priv fn input_tab(mut rt: js.Runtime, from: base.NodeId, reverse: bool) {
+    let list = tab_stops(mut rt.host, from, reverse)
+    if reverse { list.reverse() }
+    let modal = active_modal(rt.host.doc)
+    let next: u64 = 0
+    for i in 0..list.len() { if list[i] == from { next = i + 1; break } }
+    if next < list.len() {
+        let n = list[next]
+        if rt.host.view.frames.contains(n.ix) { rt.host.events.input.leap = .Into(n); return }
+        input_focus(mut rt, n)
+        if input_focused(rt.host) == n {
+            scroll_into_view(mut rt.host, n, .Nearest, .Nearest, false)
+            if html_tag(rt.host.doc, n) == "input" && text_control(rt.host.doc, n) { edit_set(mut rt.host, n, 0, html_units(edit_value(rt, n))) }
+        }
+        return
+    }
+    // A modal confines sequential focus to this document, even in a frame.
+    // Its boundary has the normal body turn before traversal re-enters it.
+    if modal.is_none() && rt.host.view.parent != NO_SLOT {
+        rt.host.events.input.leap = .Out
+    } else {
+        input_focus(mut rt, base.NO_NODE)
+    }
+}
+
+priv fn key_default(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
+    if k.key == "Tab" && !k.ctrl && !k.alt && !k.meta { let from = input_focused(rt.host); input_tab(mut rt, from, k.shift); return }
+    if edit_shortcut(mut rt, n, k) { return }
+    if k.key == "Escape" {
+        if drop_drag(mut rt) { return }
+        if watcher_escape(mut rt) || pop_escape(mut rt) || escape_fullscreen(mut rt) { return }
+        dialog_escape(mut rt)
+        return
+    }
+    let tag = base.own(html_tag(rt.host.doc, n))
+    let typ = if tag == "input" { input_type(rt.host.doc, n) } else { "" }
+    if tag == "select" {
+        select_key(mut rt,n,k)
+        return
+    }
+    let editing_host = tag != "textarea" && tag != "input" && ElementContentEditable_is_content_editable(rt.host.doc, n)
+    if k.key == "Enter" && tag != "textarea" && !editing_host {
+        if (tag is "button" | "summary" | "a") || typ is "submit" | "button" | "reset" {
+            synthetic_click(mut rt, n, true)
+        } else if tag == "input" {
+            input_commit(mut rt, n)
+            if typ == "search" {
+                let r = node_target(rt.host.doc, n)
+                let _ = fire_event(mut rt, r, "search", true, false, false)
+            }
+            let form = form_owner(rt.host.doc, n)
+            if form.is_some() {
+                // The first submit button owned by the form wins, even outside it.
+                let root = html_tree_root(rt.host.doc, form)
+                let at = root
+                while at.is_some() {
+                    if submit_control(rt.host.doc, at) && form_owner(rt.host.doc, at) == form {
+                        if !control_disabled(rt.host.doc, at) { synthetic_click(mut rt, at, true) }
+                        return
+                    }
+                    at = rt.host.doc.next_in(at, root)
+                }
+                input_submit(mut rt, form, base.NO_NODE)
+            }
+        }
+        return
+    }
+    if editing_host { rich_key(mut rt, n, k); return }
+    if tag != "textarea" && !(typ is "text" | "password" | "search" | "url" | "email" | "tel" | "number") { control_key(mut rt, n, typ, k); return }
+    edit_key(mut rt, n, k)
+}
+
+/// The kind of edit a key makes, "" for none.
+priv fn edit_kind(k: KeyStroke, rich: bool) -> str {
+    let word = k.ctrl || k.alt
+    match k.key {
+        "Backspace" => if k.meta { "deleteSoftLineBackward" } else if word { "deleteWordBackward" } else { "deleteContentBackward" }
+        "Delete" => if word { "deleteWordForward" } else { "deleteContentForward" }
+        "Enter" => if rich && !k.shift { "insertParagraph" } else { "insertLineBreak" }
+        _ => if k.character != 0 && !k.ctrl && !k.meta && !k.alt { "insertText" } else { "" }
+    }
+}
+
+/// Ctrl or Cmd with a letter: select all, the clipboard, undo and redo.
+priv fn edit_shortcut(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) -> bool {
+    if !(k.ctrl || k.meta) || k.alt { return false }
+    match lower(k.key) {
+        "a" => { if !k.shift { select_all(mut rt, n) } }
+        "c" => { let _ = clip_command(mut rt, "copy") }
+        "x" => { let _ = clip_command(mut rt, "cut") }
+        "v" => { let _ = clip_command(mut rt, "paste") }
+        "z" => { let _ = travel_edit(mut rt, !k.shift) }
+        "y" => { let _ = travel_edit(mut rt, false) }
+        _ => return false
+    }
+    true
+}
+
+/// Everything in the control or editable element that has the keys, else in the page.
+priv fn select_all(mut rt: js.Runtime, n: base.NodeId) {
+    if is_field(rt.host.doc, n) { edit_set(mut rt.host, n, 0, html_units(edit_value(rt, n))); return }
+    let top = editing_host(rt.host.doc, n)
+    if top.is_none() { top = rt.host.doc.find(rt.host.doc.root, base.atom.BODY) }
+    if top.is_none() { return }
+    let c = caret_spots(mut rt.host, top)
+    select_between(mut rt, caret_place(c, 0), c.tail)
+}
+
+priv fn rich_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
+    let top = editing_host(rt.host.doc, n)
+    if rich_move(mut rt, top, k) { return }
+    let kind = edit_kind(k, true)
+    if kind == "" { return }
+    let data: Option<str> = if kind == "insertText" { .Some(k.key.clone()) } else { .None }
+    if !edit_notify(mut rt, n, kind, data, true) || !connected(rt.host.doc, n) { return }
+    if data is .Some(piece) { if !text_input(mut rt, n, piece) { return } }
+    let _ = edit_apply(mut rt, n, kind, data)
+}
+
+/// Arrow keys on controls that aren't text: another option, another radio button, a step of a range.
+priv fn control_key(mut rt: js.Runtime, n: base.NodeId, typ: str, k: KeyStroke) {
+    if k.ctrl || k.alt || k.meta || control_disabled(rt.host.doc, n) { return }
+    let on = k.key is "ArrowDown" | "ArrowRight"
+    let back = k.key is "ArrowUp" | "ArrowLeft"
+    if html_tag(rt.host.doc, n) == "select" {
+        if !(on || back || k.key is "Home" | "End") { return }
+        let all = select_items(rt.host.doc, n)
+        all.retain { o => !option_disabled(rt.host.doc, o) }
+        if all.is_empty() { return }
+        let at: i64 = -1
+        for i in 0..all.len() { if HTMLOptionElement_selected(rt.host.doc, all[i]) { at = i.to_i64() } }
+        let end = all.len().to_i64() - 1
+        let to = if k.key == "Home" { 0 } else if k.key == "End" { end } else { std.num.max(0, std.num.min(end, at + if on { 1 } else { -1 })) }
+        if to == at { return }
+        select_only(mut rt.host.doc, n, all[to.to_u64()])
+        input_changed(mut rt, n)
+    } else if typ == "radio" && (on || back) {
+        let all = radio_group(rt.host.doc, n)
+        all.retain { o => can_focus(rt.host.doc, o) }
+        for i in 0..all.len() {
+            if all[i] != n { continue }
+            let to = all[if on { (i + 1) % all.len() } else { (i + all.len() - 1) % all.len() }]
+            if to == n { return }
+            input_focus(mut rt, to)
+            synthetic_click(mut rt, to, true)
+            return
+        }
+    } else if typ == "range" && (on || back) { step_input(mut rt, n, k.key is "ArrowUp" | "ArrowRight") }
+}
+
+priv fn step_input(mut rt: js.Runtime, n: base.NodeId, up: bool) {
+    if has_html(rt.host.doc, n, "readonly") { return }
+    let old = HTMLInputElement_value(rt, n)
+    if up { HTMLInputElement_step_up(mut rt, n, 1) catch { js.Throw { .. } => return } }
+    else { HTMLInputElement_step_down(mut rt, n, 1) catch { js.Throw { .. } => return } }
+    if HTMLInputElement_value(rt, n) != old { input_changed(mut rt, n) }
+}
+
+priv fn edit_value(rt: js.Runtime, n: base.NodeId) -> str {
+    if rt.host.doc.is_element(n, base.atom.TEXTAREA) { return HTMLTextAreaElement_value(rt, n) }
+    if rt.host.doc.is_element(n, base.atom.INPUT) { return HTMLInputElement_value(rt, n) }
+    rt.host.doc.text_content(n)
+}
+
+priv fn edit_notify(mut rt: js.Runtime, n: base.NodeId, kind: str, data: Option<str>, before: bool) -> bool {
+    let flags = EventInit { bubbles: true, composed: true, cancelable: before }
+    let init = InputEventInit { base: UIEventInit { base: move flags, r#view: WINDOW }, input_type: base.own(kind), data: data.clone() }
+    if before { init.target_ranges = edit_target_ranges(mut rt, n, kind) }
+    let has_ranges = !init.target_ranges.is_empty()
+    let h = InputEvent_new(mut rt, if before { "beforeinput" } else { "input" }, init)
+    let target = node_target(rt.host.doc, n)
+    let accepted = dispatch_event(mut rt, target, h, true)
+    // The snapshots can be retained, but the event exposes them only during dispatch.
+    if has_ranges { event_field(mut rt, h, "targetRanges", js.NULL) }
+    accepted
+}
+
+priv fn edit_set(mut h: Host, n: base.NodeId, anchor: u32, focus: u32) {
+    let i = field_ix(mut h, n)
+    h.html_api.data[i].start = std.num.min(anchor, focus)
+    h.html_api.data[i].end = std.num.max(anchor, focus)
+    h.html_api.data[i].direction = if focus < anchor { "backward" } else if focus == anchor { "none" } else { "forward" }
+    h.html_api.data[i].selection_moves += 1
+}
+
+priv fn edit_key(mut rt: js.Runtime, n: base.NodeId, k: KeyStroke) {
+    let tag = base.own(html_tag(rt.host.doc, n))
+    if tag == "input" && input_type(rt.host.doc, n) == "number" && k.key is "ArrowUp" | "ArrowDown" { step_input(mut rt, n, k.key == "ArrowUp"); return }
+    let c = field_spots(edit_value(rt, n), n)
+    let i = field_ix(mut rt.host, n)
+    let len = c.tail.at
+    let end = std.num.min(rt.host.html_api.data[i].end, len)
+    let start = std.num.min(rt.host.html_api.data[i].start, end)
+    let back = rt.host.html_api.data[i].direction == "backward"
+    let anchor = if back { end } else { start }
+    let focus = caret_index(rt.host.doc, c, Bound { node: n, at: if back { start } else { end } })
+    let word = k.ctrl || k.alt
+    if caret_move(mut rt.host, c, focus, k.key, word) is .Some(to) {
+        let next = caret_place(c, to).at
+        if !k.shift && !word && start != end && k.key is "ArrowLeft" | "ArrowRight" { next = if k.key == "ArrowRight" { end } else { start } }
+        edit_set(mut rt.host, n, if k.shift { anchor } else { next }, next)
+        return
+    }
+    if rt.host.doc.has_attr(n, base.atom.READONLY) { return }
+    let kind = edit_kind(k, false)
+    if kind == "" { return }
+    let data: Option<str> = if kind == "insertText" { .Some(k.key.clone()) } else { .None }
+    if !edit_notify(mut rt, n, kind, data, true) || !connected(rt.host.doc, n) { return }
+    if data is .Some(piece) { if !text_input(mut rt, n, piece) { return } }
+    let _ = edit_apply(mut rt, n, kind, data)
+}
+
+/// `textInput` is the legacy, independently cancelable step between `beforeinput` and the mutation, for typed
+/// and for inserted text. React hydrates a server-rendered field in it: without it the first event it hears is
+/// `input`, when the new value is already there, and hydration puts the old one back.
+priv fn text_input(mut rt: js.Runtime, n: base.NodeId, text: str) -> bool {
+    let event = new_event(mut rt, CLS_TEXT_EVENT, "textInput", EventInit { bubbles: true, cancelable: true, composed: true })
+    let t = rt.str(text)
+    event_field(mut rt, event, "data", t)
+    let window = rt.global()
+    event_field(mut rt, event, "view", window)
+    let target = node_target(rt.host.doc, n)
+    dispatch_event(mut rt, target, event, true)
+}
+
+/// Shared by real key input and insertText. Read selection *after* beforeinput:
+/// the listener may have replaced the value, moved the caret or disabled editing.
+priv fn edit_apply(mut rt: js.Runtime, n: base.NodeId, kind: str, data: Option<str>) -> bool {
+    if !connected(rt.host.doc, n) { return false }
+    let field = is_field(rt.host.doc, n)
+    let top = if field { n } else { editing_host(rt.host.doc, n) }
+    if top.is_none() { return false }
+    // Ranges and nodes are in nobody's hands but ours meanwhile.
+    rt.no_gc += 1
+    defer { rt.no_gc -= 1 }
+    let before = snap(mut rt, top)
+    // Several lines go into an editable element as if typed, one at a time.
+    let lines: Vec<str> = if !field && kind == "insertText" { (data.clone() ?? "").replace("\r\n", "\n").split("\n") } else { [] }
+    if lines.len() > 1 {
+        for i in 0..lines.len() {
+            if i > 0 && (rich_edit(mut rt, top, "insertParagraph", "") catch { js.Throw { .. } => false }) { let _ = edit_notify(mut rt, n, kind, .None, false) }
+            if lines[i] != "" && (rich_edit(mut rt, top, kind, lines[i]) catch { js.Throw { .. } => false }) { let _ = edit_notify(mut rt, n, kind, .Some(lines[i].clone()), false) }
+        }
+        remember(mut rt, top, kind, move before)
+        return true
+    }
+    let shown: Option<str> = if !field && kind is "insertFromPaste" | "insertHTML" { .None } else { data.clone() }
+    let done = if field { field_edit(mut rt, n, kind, mut shown) } else { rich_edit(mut rt, top, kind, data ?? "") catch { js.Throw { .. } => false } }
+    if !done { return false }
+    remember(mut rt, top, kind, move before)
+    let _ = edit_notify(mut rt, n, if kind == "insertHTML" { "" } else { kind }, shown, false)
+    true
+}
+
+priv fn field_edit(mut rt: js.Runtime, n: base.NodeId, kind: str, mut data: Option<str>) -> bool {
+    if has_html(rt.host.doc, n, "readonly") || has_html(rt.host.doc, n, "disabled") { return false }
+    let tag = base.own(html_tag(rt.host.doc, n))
+    if tag == "input" && !(input_type(rt.host.doc, n) is "text" | "search" | "tel" | "password" | "url" | "email" | "number") { return false }
+    let i = field_ix(mut rt.host, n)
+    let current = edit_value(rt, n)
+    let text = rt.str(current)
+    let units = rt.str_len(text)
+    let b = std.num.min(rt.host.html_api.data[i].end, units)
+    let a = std.num.min(rt.host.html_api.data[i].start, b)
+    if a == b && kind.starts_with("delete") {
+        let c = field_spots(current, n)
+        let k = caret_index(rt.host.doc, c, Bound { node: n, at: a })
+        let to = caret_place(c, delete_reach(mut rt.host, c, k, kind)).at
+        a = std.num.min(a, to)
+        b = std.num.max(b, to)
+    }
+    let insert = if kind is "insertLineBreak" | "insertParagraph" { "\n" } else { data.clone() ?? "" }
+    // One line stays one: line breaks in what is pasted become spaces.
+    if tag == "input" { if insert == "\n" { return false }; insert = insert.replace("\r\n", " ").replace("\n", " ") }
+    let added = html_units(insert)
+    let max = web.bind.integer(ha(rt.host.doc, n, "maxlength")) ?? -1
+    if added > 0 && max >= 0 && !(tag == "input" && input_type(rt.host.doc, n) == "number") {
+        // The selection is replaced. Count only the UTF-16 units that survive it.
+        let kept = units.to_u64() - (b-a).to_u64()
+        if kept >= max.to_u64() { return false }
+        let room = max.to_u64() - kept
+        if added.to_u64() > room {
+            insert = first_units(insert, room)
+            if insert.is_empty() { return false }
+            added = html_units(insert)
+            data = .Some(insert.clone())
+        }
+    }
+    let l = rt.substring(text, 0, a)
+    let r = rt.substring(text, b, units)
+    let next = rt.to_utf8(l)
+    next.push(insert)
+    next.push(rt.to_utf8(r))
+    // The same text over itself is an edit all the same: the caret goes behind it.
+    if next == current && added == 0 { return false }
+    if tag == "textarea" { HTMLTextAreaElement_set_value(mut rt, n, next) }
+    else { HTMLInputElement_set_value(mut rt, n, next) catch { js.Throw { .. } => return false } }
+    let caret = std.num.min(a.to_u64() + added.to_u64(), html_units(edit_value(rt, n)).to_u64()).to_u32()
+    edit_set(mut rt.host, n, caret, caret)
+    rt.host.events.input.edited = n
+    rt.host.html_api.data[i].user_edited = true
+    rt.host.html_api.data[i].bad_input = tag == "input" && input_type(rt.host.doc, n) == "number" && next != "" && !input_num(next).is_finite()
+    true
+}
+
+/// Where `execCommand` and inserted text go: the focused control, or the editable element that has the
+/// focus or the selection.
+priv fn edit_place(rt: js.Runtime) -> base.NodeId {
+    let n = input_focused(rt.host)
+    if n.is_some() && (is_field(rt.host.doc, n) || editing_host(rt.host.doc, n).is_some()) { return n }
+    let h = rt.host.dom.selection.range
+    if h.is_none() { return base.NO_NODE }
+    editing_host(rt.host.doc, range_at(rt, h).start.node)
+}
+
+pub fn Document_exec_command(mut rt: js.Runtime, this: base.NodeId, command: str, show_ui: bool, given: js.Value) -> bool fails { js.Throw } {
+    let _ = show_ui
+    let value = if given.is_undefined() { "" } else if lower(command) == "inserthtml" { trusted(mut rt, given, .Html, "Document execCommand")? } else { web.bind.to_text(mut rt, given)? }
+    if this != rt.host.doc.root { return false }
+    let name = lower(command)
+    let n = edit_place(rt)
+    match name {
+        "copy" | "cut" => return user_active(rt.host) && clip_command(mut rt, name)
+        "selectall" => { select_all(mut rt, if n.is_some() { n } else { this }); return true }
+        "undo" => return travel_edit(mut rt, true)
+        "redo" => return travel_edit(mut rt, false)
+        _ => {}
+    }
+    if n.is_none() { return false }
+    let kind = match name {
+        "inserttext" => "insertText", "delete" => "deleteContentBackward", "forwarddelete" => "deleteContentForward"
+        "insertlinebreak" => "insertLineBreak", "insertparagraph" => "insertParagraph"
+        "inserthtml" => if is_field(rt.host.doc, n) { return false } else { "insertHTML" }
+        _ => return false
+    }
+    let data: Option<str> = if name is "inserttext" | "inserthtml" { .Some(base.own(value)) } else { .None }
+    edit_apply(mut rt, n, kind, data)
+}
+
+pub fn Document_query_command_supported(this: base.NodeId, command: str) -> bool {
+    lower(command) is "copy" | "cut" | "selectall" | "undo" | "redo" | "inserttext" | "delete" | "forwarddelete" | "insertlinebreak" | "insertparagraph" | "inserthtml"
+}

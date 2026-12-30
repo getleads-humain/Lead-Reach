@@ -1,0 +1,548 @@
+/// `DOMMatrix`: a 4x4 matrix in column order, `m[4 * (column - 1) + row - 1]`.
+namespace web
+
+@derive(Copy)
+pub struct DOMMatrixReadOnly {
+    pub m: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    pub flat: bool = true
+}
+/// `a` applied after `b`.
+pub fn DOMMatrixReadOnly.times(a: DOMMatrixReadOnly, b: DOMMatrixReadOnly) -> DOMMatrixReadOnly {
+    let out = DOMMatrixReadOnly { flat: a.flat && b.flat }
+    for c in 0..4 {
+        for r in 0..4 {
+            let sum: f64 = 0.0
+            for k in 0..4 {
+                let x = a.m[k * 4 + r]
+                let y = b.m[c * 4 + k]
+                // Zeros of a flat matrix must not turn an infinite entry into NaN elsewhere.
+                if x == 0.0 && out.flat || y == 0.0 && out.flat { continue }
+                sum += x * y
+            }
+            out.m[c * 4 + r] = sum
+        }
+    }
+    out
+}
+pub fn DOMMatrixReadOnly.point(a: DOMMatrixReadOnly, x: f64, y: f64, z: f64, w: f64) -> [f64; 4] {
+    let out: [f64; 4] = [0.0; 4]
+    for r in 0..4 { out[r] = a.m[r] * x + a.m[4 + r] * y + a.m[8 + r] * z + a.m[12 + r] * w }
+    out
+}
+pub fn mat_flat(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> DOMMatrixReadOnly {
+    DOMMatrixReadOnly { m: [a, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, e, f, 0.0, 1.0] }
+}
+pub fn mat_translate(x: f64, y: f64, z: f64) -> DOMMatrixReadOnly {
+    let m = DOMMatrixReadOnly { flat: z == 0.0 }
+    m.m[12] = x
+    m.m[13] = y
+    m.m[14] = z
+    m
+}
+pub fn mat_scale(x: f64, y: f64, z: f64) -> DOMMatrixReadOnly {
+    let m = DOMMatrixReadOnly { flat: z == 1.0 }
+    m.m[0] = x
+    m.m[5] = y
+    m.m[10] = z
+    m
+}
+/// Turn by `deg` about an axis that needn't have length 1.
+pub fn mat_rotate(x: f64, y: f64, z: f64, deg: f64) -> DOMMatrixReadOnly {
+    let len = std.f64.sqrt(x * x + y * y + z * z)
+    if !(len > 0.0) { return DOMMatrixReadOnly {} }
+    if x == 0.0 && y == 0.0 {
+        let r = rotation(if z < 0.0 { 0.0 - deg } else { deg })
+        // `rotation` is exact for quarter turns; others keep all of f64.
+        let q = deg / 90.0
+        if q == std.f64.floor(q) { return mat_flat(r.a.to_f64(), r.b.to_f64(), r.c.to_f64(), r.d.to_f64(), 0.0, 0.0) }
+        let t = (if z < 0.0 { 0.0 - deg } else { deg }) * RAD
+        return mat_flat(std.f64.cos(t), std.f64.sin(t), 0.0 - std.f64.sin(t), std.f64.cos(t), 0.0, 0.0)
+    }
+    let ux = x / len
+    let uy = y / len
+    let uz = z / len
+    let half = deg * RAD / 2.0
+    let sc = std.f64.sin(half) * std.f64.cos(half)
+    let sq = std.f64.sin(half) * std.f64.sin(half)
+    let m = DOMMatrixReadOnly { flat: false }
+    m.m[0] = 1.0 - 2.0 * (uy * uy + uz * uz) * sq
+    m.m[1] = 2.0 * (ux * uy * sq + uz * sc)
+    m.m[2] = 2.0 * (ux * uz * sq - uy * sc)
+    m.m[4] = 2.0 * (ux * uy * sq - uz * sc)
+    m.m[5] = 1.0 - 2.0 * (ux * ux + uz * uz) * sq
+    m.m[6] = 2.0 * (uy * uz * sq + ux * sc)
+    m.m[8] = 2.0 * (ux * uz * sq + uy * sc)
+    m.m[9] = 2.0 * (uy * uz * sq - ux * sc)
+    m.m[10] = 1.0 - 2.0 * (ux * ux + uy * uy) * sq
+    m
+}
+pub fn mat_skew(x: f64, y: f64) -> DOMMatrixReadOnly { mat_flat(1.0, std.f64.tan(y * RAD), std.f64.tan(x * RAD), 1.0, 0.0, 0.0) }
+/// `None` when there's no inverse.
+pub fn DOMMatrixReadOnly.inverted(a: DOMMatrixReadOnly) -> Option<DOMMatrixReadOnly> {
+    if a.flat {
+        let det = a.m[0] * a.m[5] - a.m[1] * a.m[4]
+        if det == 0.0 || !det.is_finite() { return .None }
+        let e = a.m[12]
+        let f = a.m[13]
+        return .Some(mat_flat(a.m[5] / det, 0.0 - a.m[1] / det, 0.0 - a.m[4] / det, a.m[0] / det
+            , (a.m[4] * f - a.m[5] * e) / det, (a.m[1] * e - a.m[0] * f) / det))
+    }
+    // Gauss-Jordan with the largest pivot.
+    let m = a.m
+    let v = DOMMatrixReadOnly {}.m
+    for c in 0..4 {
+        let best = c
+        for r in c..4 { if m[c * 4 + r].abs() > m[c * 4 + best].abs() { best = r } }
+        let p = m[c * 4 + best]
+        if p == 0.0 || !p.is_finite() { return .None }
+        for k in 0..4 {
+            let t = m[k * 4 + c]
+            m[k * 4 + c] = m[k * 4 + best] / p
+            m[k * 4 + best] = if best == c { m[k * 4 + c] } else { t }
+            let u = v[k * 4 + c]
+            v[k * 4 + c] = v[k * 4 + best] / p
+            v[k * 4 + best] = if best == c { v[k * 4 + c] } else { u }
+        }
+        for r in 0..4 {
+            if r == c { continue }
+            let q = m[c * 4 + r]
+            if q == 0.0 { continue }
+            for k in 0..4 {
+                m[k * 4 + r] -= q * m[k * 4 + c]
+                v[k * 4 + r] -= q * v[k * 4 + c]
+            }
+        }
+    }
+    .Some(DOMMatrixReadOnly { m: v, flat: false })
+}
+/// As CSS writes it: `matrix(...)` or `matrix3d(...)`.
+pub fn DOMMatrixReadOnly.text(a: DOMMatrixReadOnly) -> str {
+    let out = if a.flat { "matrix(" } else { "matrix3d(" }
+    let flat: [u64; 6] = [0, 1, 4, 5, 12, 13]
+    let n: u64 = if a.flat { 6 } else { 16 }
+    for i in 0..n {
+        if i > 0 { out.push(", ") }
+        out.push(js.num.to_text(a.m[if a.flat { flat[i] } else { i }]))
+    }
+    out.push(")")
+    out
+}
+
+/// The matrix of a transform list with absolute lengths, `None` when it isn't one.
+pub fn matrix_from_css(text: str) -> Option<DOMMatrixReadOnly> {
+    if text.trim().is_empty() { return .Some(DOMMatrixReadOnly {}) }
+    let v = css.parse_value(css.prop.TRANSFORM, text)?
+    transform_matrix(v, .None)
+}
+/// The matrix of a parsed `transform`. Percentages are of `size`, and refused without one.
+pub fn transform_matrix(v: css.Val, size: Option<base.Size>) -> Option<DOMMatrixReadOnly> {
+    match v {
+        .Kw(css.kw.NONE) => .Some(DOMMatrixReadOnly {})
+        .Seq(xs) => {
+            let m = DOMMatrixReadOnly {}
+            for x in xs { m = m.times(transform_matrix(x, size)?) }
+            .Some(m)
+        }
+        .Fn { name, args } => one_transform(name, args, size)
+        _ => .None
+    }
+}
+priv fn length_in(v: css.Val, whole: Option<f32>) -> Option<f64> {
+    match v {
+        .Num(x) => .Some(x)
+        .Dim { v: x, u: .Pct } => .Some(whole?.to_f64() * x / 100.0)
+        .Dim { v: x, u: .Px } => .Some(x)
+        .Dim { v: x, u } => css.absolute(x, u)
+        .Calc(_) => css.calc_px(v, whole)
+        _ => .None
+    }
+}
+priv fn degrees(v: css.Val) -> f64 {
+    match v { .Dim { v: x, u } => css.absolute(x, u) ?? 0.0, .Num(x) => x, .Calc(_) => css.calc_px(v, .None) ?? 0.0, _ => 0.0 }
+}
+priv fn factor(v: css.Val) -> f64 { match v { .Num(x) => x, .Dim { v: x, u: .Pct } => x / 100.0, .Calc(_) => css.calc_px(v, .None) ?? 0.0, _ => 0.0 } }
+priv fn one_transform(name: u16, items: [css.Val], size: Option<base.Size>) -> Option<DOMMatrixReadOnly> {
+    let a: Vec<css.Val> = []
+    for x in items { if !(x is .Comma) { a.push(x.clone()) } }
+    if a.len() == 1 && a[0] is .Commas(xs) { let more = xs.clone(); a = move more }
+    if a.is_empty() { return .None }
+    let w: Option<f32> = if size is .Some(s) { .Some(s.w) } else { .None }
+    let h: Option<f32> = if size is .Some(s) { .Some(s.h) } else { .None }
+    match name {
+        css.kw.MATRIX => {
+            if a.len() != 6 { return .None }
+            .Some(mat_flat(factor(a[0]), factor(a[1]), factor(a[2]), factor(a[3]), factor(a[4]), factor(a[5])))
+        }
+        css.kw.MATRIX3D => {
+            if a.len() != 16 { return .None }
+            let m = DOMMatrixReadOnly { flat: false }
+            for i in 0..16 { m.m[i] = factor(a[i]) }
+            .Some(m)
+        }
+        css.kw.TRANSLATE => .Some(mat_translate(length_in(a[0], w)?, if a.len() > 1 { length_in(a[1], h)? } else { 0.0 }, 0.0))
+        css.kw.TRANSLATEX => .Some(mat_translate(length_in(a[0], w)?, 0.0, 0.0))
+        css.kw.TRANSLATEY => .Some(mat_translate(0.0, length_in(a[0], h)?, 0.0))
+        css.kw.TRANSLATEZ => .Some(deep(mat_translate(0.0, 0.0, length_in(a[0], .None)?)))
+        css.kw.TRANSLATE3D => {
+            if a.len() != 3 { return .None }
+            .Some(deep(mat_translate(length_in(a[0], w)?, length_in(a[1], h)?, length_in(a[2], .None)?)))
+        }
+        css.kw.SCALE => .Some(mat_scale(factor(a[0]), factor(if a.len() > 1 { a[1] } else { a[0] }), 1.0))
+        css.kw.SCALEX => .Some(mat_scale(factor(a[0]), 1.0, 1.0))
+        css.kw.SCALEY => .Some(mat_scale(1.0, factor(a[0]), 1.0))
+        css.kw.SCALEZ => .Some(deep(mat_scale(1.0, 1.0, factor(a[0]))))
+        css.kw.SCALE3D => {
+            if a.len() != 3 { return .None }
+            .Some(deep(mat_scale(factor(a[0]), factor(a[1]), factor(a[2]))))
+        }
+        css.kw.ROTATE => .Some(mat_rotate(0.0, 0.0, 1.0, degrees(a[0])))
+        css.kw.ROTATEZ => .Some(deep(mat_rotate(0.0, 0.0, 1.0, degrees(a[0]))))
+        css.kw.ROTATEX => .Some(mat_rotate(1.0, 0.0, 0.0, degrees(a[0])))
+        css.kw.ROTATEY => .Some(mat_rotate(0.0, 1.0, 0.0, degrees(a[0])))
+        css.kw.ROTATE3D => {
+            if a.len() != 4 { return .None }
+            .Some(deep(mat_rotate(factor(a[0]), factor(a[1]), factor(a[2]), degrees(a[3]))))
+        }
+        css.kw.SKEW => .Some(mat_skew(degrees(a[0]), if a.len() > 1 { degrees(a[1]) } else { 0.0 }))
+        css.kw.SKEWX => .Some(mat_skew(degrees(a[0]), 0.0))
+        css.kw.SKEWY => .Some(mat_skew(0.0, degrees(a[0])))
+        css.kw.PERSPECTIVE => {
+            let m = DOMMatrixReadOnly { flat: false }
+            if a[0] is .Kw(_) { return .Some(m) }
+            let d = length_in(a[0], .None)?
+            m.m[11] = -1.0 / (if d < 1.0 { 1.0 } else { d })
+            .Some(m)
+        }
+        _ => .None
+    }
+}
+priv fn deep(m: DOMMatrixReadOnly) -> DOMMatrixReadOnly { DOMMatrixReadOnly { m: m.m, flat: false } }
+
+// -- Objects ----------------------------------------------------------------------------------------
+
+priv fn mat(rt: js.Runtime, h: Handle) -> DOMMatrixReadOnly { rt.host.slots.dom_matrix_read_only.at[h.ix] }
+priv fn new_mat(mut rt: js.Runtime, m: DOMMatrixReadOnly) -> Handle {
+    let h = add_dom_matrix_read_only(mut rt, m)
+    rt.host.slots.dom_matrix_read_only.cls[h.ix] = CLS_DOM_MATRIX
+    h
+}
+priv fn same_number(a: f64, b: f64) -> bool { a == b || a.is_nan() && b.is_nan() }
+priv fn alias(mut rt: js.Runtime, a: Option<f64>, b: Option<f64>, fallback: f64) -> f64 fails { js.Throw } {
+    if a is .Some(x) {
+        if b is .Some(y) { if !same_number(x, y) { fail rt.type_error("The matrix has two different values for one entry") } }
+        return x
+    }
+    b ?? fallback
+}
+pub fn matrix_from_init(mut rt: js.Runtime, o: DOMMatrixInit) -> DOMMatrixReadOnly fails { js.Throw } {
+    let m = mat_flat(alias(mut rt, o.base.m11, o.base.a, 1.0)?, alias(mut rt, o.base.m12, o.base.b, 0.0)?
+        , alias(mut rt, o.base.m21, o.base.c, 0.0)?, alias(mut rt, o.base.m22, o.base.d, 1.0)?
+        , alias(mut rt, o.base.m41, o.base.e, 0.0)?, alias(mut rt, o.base.m42, o.base.f, 0.0)?)
+    let flat = o.m13 == 0.0 && o.m14 == 0.0 && o.m23 == 0.0 && o.m24 == 0.0 && o.m31 == 0.0 && o.m32 == 0.0 && o.m33 == 1.0 && o.m34 == 0.0 && o.m43 == 0.0 && o.m44 == 1.0
+    if o.is2_d is .Some(two) {
+        if two && !flat { fail rt.type_error("The matrix isn't 2D") }
+        m.flat = two
+    } else { m.flat = flat }
+    m.m[2] = o.m13
+    m.m[3] = o.m14
+    m.m[6] = o.m23
+    m.m[7] = o.m24
+    m.m[8] = o.m31
+    m.m[9] = o.m32
+    m.m[10] = o.m33
+    m.m[11] = o.m34
+    m.m[14] = o.m43
+    m.m[15] = o.m44
+    m
+}
+priv fn from_numbers(mut rt: js.Runtime, v: [f64]) -> DOMMatrixReadOnly fails { js.Throw } {
+    if v.len() == 6 { return mat_flat(v[0], v[1], v[2], v[3], v[4], v[5]) }
+    if v.len() != 16 { fail rt.type_error("A matrix takes 6 or 16 numbers") }
+    let m = DOMMatrixReadOnly { flat: false }
+    for i in 0..16 { m.m[i] = v[i] }
+    m
+}
+priv fn read_init(mut rt: js.Runtime, init: js.Value) -> DOMMatrixReadOnly fails { js.Throw } {
+    if init.is_undefined() { return DOMMatrixReadOnly {} }
+    if init.is_object() {
+        let iter = rt.get(init, js.sym.AT_ITERATOR)?
+        if !iter.is_nullish() {
+            let v: Vec<f64> = []
+            for x in rt.iterate_to_vec(init)? { v.push(rt.to_number(x)?) }
+            return from_numbers(mut rt, v)?
+        }
+    }
+    let text = rt.to_text(init)?
+    let .Some(m) = matrix_from_css(text) else { fail dom_error(mut rt, "SyntaxError", "Failed to parse '$text'.") }
+    m
+}
+pub fn DOMMatrixReadOnly_new(mut rt: js.Runtime, init: js.Value) -> Handle fails { js.Throw } {
+    let m = read_init(mut rt, init)?
+    add_dom_matrix_read_only(mut rt, m)
+}
+pub fn DOMMatrix_new(mut rt: js.Runtime, init: js.Value) -> Handle fails { js.Throw } {
+    let m = read_init(mut rt, init)?
+    new_mat(mut rt, m)
+}
+pub fn DOMMatrixReadOnly_from_matrix(mut rt: js.Runtime, other: DOMMatrixInit) -> Handle fails { js.Throw } {
+    let m = matrix_from_init(mut rt, other)?
+    add_dom_matrix_read_only(mut rt, m)
+}
+pub fn DOMMatrix_from_matrix(mut rt: js.Runtime, other: DOMMatrixInit) -> Handle fails { js.Throw } {
+    let m = matrix_from_init(mut rt, other)?
+    new_mat(mut rt, m)
+}
+priv fn from_typed(mut rt: js.Runtime, array: js.Value) -> DOMMatrixReadOnly fails { js.Throw } {
+    let v: Vec<f64> = []
+    for x in rt.iterate_to_vec(array)? { v.push(rt.to_number(x)?) }
+    from_numbers(mut rt, v)?
+}
+pub fn DOMMatrixReadOnly_from_float32_array(mut rt: js.Runtime, array32: js.Value) -> Handle fails { js.Throw } {
+    let m = from_typed(mut rt, array32)?
+    add_dom_matrix_read_only(mut rt, m)
+}
+pub fn DOMMatrixReadOnly_from_float64_array(mut rt: js.Runtime, array64: js.Value) -> Handle fails { js.Throw } { DOMMatrixReadOnly_from_float32_array(mut rt, array64)? }
+pub fn DOMMatrix_from_float32_array(mut rt: js.Runtime, array32: js.Value) -> Handle fails { js.Throw } {
+    let m = from_typed(mut rt, array32)?
+    new_mat(mut rt, m)
+}
+pub fn DOMMatrix_from_float64_array(mut rt: js.Runtime, array64: js.Value) -> Handle fails { js.Throw } { DOMMatrix_from_float32_array(mut rt, array64)? }
+priv fn to_typed(mut rt: js.Runtime, this: Handle, name: str) -> js.Value fails { js.Throw } {
+    let m = mat(rt, this)
+    let items: Vec<js.Value> = []
+    for i in 0..16 { items.push(js.Value.num(m.m[i])) }
+    let list = rt.new_array(items)
+    let c = rt.get_str(rt.global(), name)?
+    rt.construct(c, [list])?
+}
+pub fn DOMMatrixReadOnly_to_float32_array(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { to_typed(mut rt, this, "Float32Array")? }
+pub fn DOMMatrixReadOnly_to_float64_array(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } { to_typed(mut rt, this, "Float64Array")? }
+
+pub fn DOMMatrixReadOnly_a(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[0] }
+pub fn DOMMatrix_set_a(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[0] = v }
+pub fn DOMMatrixReadOnly_b(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[1] }
+pub fn DOMMatrix_set_b(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[1] = v }
+pub fn DOMMatrixReadOnly_c(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[4] }
+pub fn DOMMatrix_set_c(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[4] = v }
+pub fn DOMMatrixReadOnly_d(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[5] }
+pub fn DOMMatrix_set_d(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[5] = v }
+pub fn DOMMatrixReadOnly_e(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[12] }
+pub fn DOMMatrix_set_e(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[12] = v }
+pub fn DOMMatrixReadOnly_f(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[13] }
+pub fn DOMMatrix_set_f(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[13] = v }
+pub fn DOMMatrixReadOnly_m11(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[0] }
+pub fn DOMMatrix_set_m11(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[0] = v }
+pub fn DOMMatrixReadOnly_m12(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[1] }
+pub fn DOMMatrix_set_m12(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[1] = v }
+pub fn DOMMatrixReadOnly_m13(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[2] }
+pub fn DOMMatrix_set_m13(mut rt: js.Runtime, this: Handle, v: f64) { set_deep(mut rt, this, 2, v) }
+pub fn DOMMatrixReadOnly_m14(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[3] }
+pub fn DOMMatrix_set_m14(mut rt: js.Runtime, this: Handle, v: f64) { set_deep(mut rt, this, 3, v) }
+pub fn DOMMatrixReadOnly_m21(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[4] }
+pub fn DOMMatrix_set_m21(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[4] = v }
+pub fn DOMMatrixReadOnly_m22(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[5] }
+pub fn DOMMatrix_set_m22(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[5] = v }
+pub fn DOMMatrixReadOnly_m23(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[6] }
+pub fn DOMMatrix_set_m23(mut rt: js.Runtime, this: Handle, v: f64) { set_deep(mut rt, this, 6, v) }
+pub fn DOMMatrixReadOnly_m24(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[7] }
+pub fn DOMMatrix_set_m24(mut rt: js.Runtime, this: Handle, v: f64) { set_deep(mut rt, this, 7, v) }
+pub fn DOMMatrixReadOnly_m31(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[8] }
+pub fn DOMMatrix_set_m31(mut rt: js.Runtime, this: Handle, v: f64) { set_deep(mut rt, this, 8, v) }
+pub fn DOMMatrixReadOnly_m32(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[9] }
+pub fn DOMMatrix_set_m32(mut rt: js.Runtime, this: Handle, v: f64) { set_deep(mut rt, this, 9, v) }
+pub fn DOMMatrixReadOnly_m33(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[10] }
+pub fn DOMMatrix_set_m33(mut rt: js.Runtime, this: Handle, v: f64) { set_deep(mut rt, this, 10, v) }
+pub fn DOMMatrixReadOnly_m34(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[11] }
+pub fn DOMMatrix_set_m34(mut rt: js.Runtime, this: Handle, v: f64) { set_deep(mut rt, this, 11, v) }
+pub fn DOMMatrixReadOnly_m41(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[12] }
+pub fn DOMMatrix_set_m41(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[12] = v }
+pub fn DOMMatrixReadOnly_m42(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[13] }
+pub fn DOMMatrix_set_m42(mut rt: js.Runtime, this: Handle, v: f64) { rt.host.slots.dom_matrix_read_only.at[this.ix].m[13] = v }
+pub fn DOMMatrixReadOnly_m43(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[14] }
+pub fn DOMMatrix_set_m43(mut rt: js.Runtime, this: Handle, v: f64) { set_deep(mut rt, this, 14, v) }
+pub fn DOMMatrixReadOnly_m44(rt: js.Runtime, this: Handle) -> f64 { mat(rt, this).m[15] }
+pub fn DOMMatrix_set_m44(mut rt: js.Runtime, this: Handle, v: f64) { set_deep(mut rt, this, 15, v) }
+/// An entry a 2D matrix doesn't have: any other value makes it 3D.
+priv fn set_deep(mut rt: js.Runtime, this: Handle, i: u64, v: f64) {
+    rt.host.slots.dom_matrix_read_only.at[this.ix].m[i] = v
+    if v != (if i == 10 || i == 15 { 1.0 } else { 0.0 }) { rt.host.slots.dom_matrix_read_only.at[this.ix].flat = false }
+}
+pub fn DOMMatrixReadOnly_is2_d(rt: js.Runtime, this: Handle) -> bool { mat(rt, this).flat }
+pub fn DOMMatrixReadOnly_is_identity(rt: js.Runtime, this: Handle) -> bool {
+    let m = mat(rt, this)
+    let one = DOMMatrixReadOnly {}
+    for i in 0..16 { if m.m[i] != one.m[i] { return false } }
+    true
+}
+pub fn DOMMatrixReadOnly_to_string(mut rt: js.Runtime, this: Handle) -> str fails { js.Throw } {
+    let m = mat(rt, this)
+    for i in 0..16 { if !m.m[i].is_finite() { fail dom_error(mut rt, "InvalidStateError", "The matrix has entries that aren't finite") } }
+    m.text()
+}
+pub fn DOMMatrixReadOnly_to_json(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let o = rt.new_object()
+    let m = mat(rt, this)
+    num_field(mut rt, o, "a", m.m[0])
+    num_field(mut rt, o, "b", m.m[1])
+    num_field(mut rt, o, "c", m.m[4])
+    num_field(mut rt, o, "d", m.m[5])
+    num_field(mut rt, o, "e", m.m[12])
+    num_field(mut rt, o, "f", m.m[13])
+    num_field(mut rt, o, "m11", m.m[0])
+    num_field(mut rt, o, "m12", m.m[1])
+    num_field(mut rt, o, "m13", m.m[2])
+    num_field(mut rt, o, "m14", m.m[3])
+    num_field(mut rt, o, "m21", m.m[4])
+    num_field(mut rt, o, "m22", m.m[5])
+    num_field(mut rt, o, "m23", m.m[6])
+    num_field(mut rt, o, "m24", m.m[7])
+    num_field(mut rt, o, "m31", m.m[8])
+    num_field(mut rt, o, "m32", m.m[9])
+    num_field(mut rt, o, "m33", m.m[10])
+    num_field(mut rt, o, "m34", m.m[11])
+    num_field(mut rt, o, "m41", m.m[12])
+    num_field(mut rt, o, "m42", m.m[13])
+    num_field(mut rt, o, "m43", m.m[14])
+    num_field(mut rt, o, "m44", m.m[15])
+    let two = rt.key("is2D")
+    rt.define(o, two, js.Value.bool(m.flat))
+    let same = rt.key("isIdentity")
+    rt.define(o, same, js.Value.bool(DOMMatrixReadOnly_is_identity(rt, this)))
+    o
+}
+
+/// Either a new matrix (`self` false) or the receiver, changed.
+priv fn put_mat(mut rt: js.Runtime, this: Handle, m: DOMMatrixReadOnly, self_too: bool) -> Handle {
+    if !self_too { return new_mat(mut rt, m) }
+    rt.host.slots.dom_matrix_read_only.at[this.ix] = m
+    this
+}
+priv fn scaled(m: DOMMatrixReadOnly, x: f64, y: f64, z: f64, ox: f64, oy: f64, oz: f64) -> DOMMatrixReadOnly {
+    let r = m.times(mat_translate(ox, oy, oz)).times(mat_scale(x, y, z)).times(mat_translate(0.0 - ox, 0.0 - oy, 0.0 - oz))
+    // An origin off the plane counts even when it cancels out.
+    r.flat = m.flat && z == 1.0 && oz == 0.0
+    r
+}
+priv fn turned(m: DOMMatrixReadOnly, x: f64, y: Option<f64>, z: Option<f64>) -> DOMMatrixReadOnly {
+    let only_z = y.is_none() && z.is_none()
+    let a: f64 = if only_z { 0.0 } else { x }
+    let b: f64 = y ?? 0.0
+    let c: f64 = if only_z { x } else { z ?? 0.0 }
+    let r = m
+    if c != 0.0 { r = r.times(mat_rotate(0.0, 0.0, 1.0, c)) }
+    if b != 0.0 { r = r.times(mat_rotate(0.0, 1.0, 0.0, b)) }
+    if a != 0.0 { r = r.times(mat_rotate(1.0, 0.0, 0.0, a)) }
+    r
+}
+priv fn flipped(m: DOMMatrixReadOnly, x: bool) -> DOMMatrixReadOnly { m.times(if x { mat_scale(-1.0, 1.0, 1.0) } else { mat_scale(1.0, -1.0, 1.0) }) }
+priv fn undone(m: DOMMatrixReadOnly) -> DOMMatrixReadOnly {
+    if m.inverted() is .Some(r) { return r }
+    DOMMatrixReadOnly { m: [std.f64.NAN; 16], flat: false }
+}
+pub fn DOMMatrixReadOnly_translate(mut rt: js.Runtime, this: Handle, tx: f64, ty: f64, tz: f64) -> Handle {
+    let m = mat(rt, this).times(mat_translate(tx, ty, tz))
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrix_translate_self(mut rt: js.Runtime, this: Handle, tx: f64, ty: f64, tz: f64) -> Handle {
+    let m = mat(rt, this).times(mat_translate(tx, ty, tz))
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrixReadOnly_scale(mut rt: js.Runtime, this: Handle, scale_x: f64, scale_y: Option<f64>, scale_z: f64, origin_x: f64, origin_y: f64, origin_z: f64) -> Handle {
+    let m = scaled(mat(rt, this), scale_x, scale_y ?? scale_x, scale_z, origin_x, origin_y, origin_z)
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrix_scale_self(mut rt: js.Runtime, this: Handle, scale_x: f64, scale_y: Option<f64>, scale_z: f64, origin_x: f64, origin_y: f64, origin_z: f64) -> Handle {
+    let m = scaled(mat(rt, this), scale_x, scale_y ?? scale_x, scale_z, origin_x, origin_y, origin_z)
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrixReadOnly_scale3d(mut rt: js.Runtime, this: Handle, scale: f64, origin_x: f64, origin_y: f64, origin_z: f64) -> Handle {
+    let m = scaled(mat(rt, this), scale, scale, scale, origin_x, origin_y, origin_z)
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrix_scale3d_self(mut rt: js.Runtime, this: Handle, scale: f64, origin_x: f64, origin_y: f64, origin_z: f64) -> Handle {
+    let m = scaled(mat(rt, this), scale, scale, scale, origin_x, origin_y, origin_z)
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrixReadOnly_scale_non_uniform(mut rt: js.Runtime, this: Handle, scale_x: f64, scale_y: f64) -> Handle {
+    let m = scaled(mat(rt, this), scale_x, scale_y, 1.0, 0.0, 0.0, 0.0)
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrixReadOnly_rotate(mut rt: js.Runtime, this: Handle, rot_x: f64, rot_y: Option<f64>, rot_z: Option<f64>) -> Handle {
+    let m = turned(mat(rt, this), rot_x, rot_y, rot_z)
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrix_rotate_self(mut rt: js.Runtime, this: Handle, rot_x: f64, rot_y: Option<f64>, rot_z: Option<f64>) -> Handle {
+    let m = turned(mat(rt, this), rot_x, rot_y, rot_z)
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrixReadOnly_rotate_from_vector(mut rt: js.Runtime, this: Handle, x: f64, y: f64) -> Handle {
+    let m = mat(rt, this).times(if x == 0.0 && y == 0.0 { DOMMatrixReadOnly {} } else { mat_rotate(0.0, 0.0, 1.0, std.f64.atan2(y, x) / RAD) })
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrix_rotate_from_vector_self(mut rt: js.Runtime, this: Handle, x: f64, y: f64) -> Handle {
+    let m = mat(rt, this).times(if x == 0.0 && y == 0.0 { DOMMatrixReadOnly {} } else { mat_rotate(0.0, 0.0, 1.0, std.f64.atan2(y, x) / RAD) })
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrixReadOnly_rotate_axis_angle(mut rt: js.Runtime, this: Handle, x: f64, y: f64, z: f64, angle: f64) -> Handle {
+    let m = mat(rt, this).times(mat_rotate(x, y, z, angle))
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrix_rotate_axis_angle_self(mut rt: js.Runtime, this: Handle, x: f64, y: f64, z: f64, angle: f64) -> Handle {
+    let m = mat(rt, this).times(mat_rotate(x, y, z, angle))
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrixReadOnly_skew_x(mut rt: js.Runtime, this: Handle, sx: f64) -> Handle {
+    let m = mat(rt, this).times(mat_skew(sx, 0.0))
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrix_skew_x_self(mut rt: js.Runtime, this: Handle, sx: f64) -> Handle {
+    let m = mat(rt, this).times(mat_skew(sx, 0.0))
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrixReadOnly_skew_y(mut rt: js.Runtime, this: Handle, sy: f64) -> Handle {
+    let m = mat(rt, this).times(mat_skew(0.0, sy))
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrix_skew_y_self(mut rt: js.Runtime, this: Handle, sy: f64) -> Handle {
+    let m = mat(rt, this).times(mat_skew(0.0, sy))
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrixReadOnly_flip_x(mut rt: js.Runtime, this: Handle) -> Handle {
+    let m = flipped(mat(rt, this), true)
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrixReadOnly_flip_y(mut rt: js.Runtime, this: Handle) -> Handle {
+    let m = flipped(mat(rt, this), false)
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrixReadOnly_inverse(mut rt: js.Runtime, this: Handle) -> Handle {
+    let m = undone(mat(rt, this))
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrix_invert_self(mut rt: js.Runtime, this: Handle) -> Handle {
+    let m = undone(mat(rt, this))
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrixReadOnly_multiply(mut rt: js.Runtime, this: Handle, other: DOMMatrixInit) -> Handle fails { js.Throw } {
+    let b = matrix_from_init(mut rt, other)?
+    let m = mat(rt, this).times(b)
+    put_mat(mut rt, this, m, false)
+}
+pub fn DOMMatrix_multiply_self(mut rt: js.Runtime, this: Handle, other: DOMMatrixInit) -> Handle fails { js.Throw } {
+    let b = matrix_from_init(mut rt, other)?
+    let m = mat(rt, this).times(b)
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrix_pre_multiply_self(mut rt: js.Runtime, this: Handle, other: DOMMatrixInit) -> Handle fails { js.Throw } {
+    let b = matrix_from_init(mut rt, other)?
+    let m = b.times(mat(rt, this))
+    put_mat(mut rt, this, m, true)
+}
+pub fn DOMMatrixReadOnly_transform_point(mut rt: js.Runtime, this: Handle, point: DOMPointInit) -> Handle {
+    let q = mat(rt, this).point(point.x, point.y, point.z, point.w)
+    DOMPoint_new(mut rt, q[0], q[1], q[2], q[3])
+}
+pub fn DOMMatrix_set_matrix_value(mut rt: js.Runtime, this: Handle, transform_list: str) -> Handle fails { js.Throw } {
+    let .Some(m) = matrix_from_css(transform_list) else { fail dom_error(mut rt, "SyntaxError", "Failed to parse '$transform_list'.") }
+    put_mat(mut rt, this, m, true)
+}

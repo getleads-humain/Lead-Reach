@@ -1,0 +1,196 @@
+/// The parts of `Document` that know HTML, and what the loader hears of changes.
+namespace web
+
+/// Something left the tree: sheets whose element isn't in the document any more stop applying.
+pub fn Host.after_removal(mut h: Host) {
+    dismiss_removed(mut h)
+    dialogs_removed(mut h)
+    screen_removed(mut h)
+    if !h.view.frames.is_empty() { discard_removed_frames(mut h) }
+    for i in 0..h.view.sheets.len() {
+        if h.view.sheets[i].dead || h.doc.is_connected(h.view.sheets[i].owner) { continue }
+        h.view.sheets[i].dead = true
+        h.view.sheets_dirty = true
+    }
+}
+
+/// The children or the text of a `<style>` or `<script>` changed.
+pub fn Host.children_changed(mut h: Host, n: base.NodeId) {
+    if h.doc.nodes[n.ix].name == base.atom.STYLE {
+        for i in 0..h.view.sheets.len() {
+            if h.view.sheets[i].owner == n { h.view.sheets[i].dead = true }
+        }
+        h.view.sheets_dirty = true
+    }
+    h.inserted(n)
+}
+
+priv fn html_child(d: dom.Document, n: base.NodeId, name: base.Atom) -> base.NodeId {
+    let c = d.nodes[n.ix].first
+    while c.is_some() && !d.is_element(c, name) { c = d.nodes[c.ix].next }
+    c
+}
+
+priv fn html_top(d: dom.Document, doc: base.NodeId) -> base.NodeId {
+    let e = Document_document_element(d, doc)
+    if e.is_some() && d.is_element(e, base.atom.HTML) { e } else { base.NO_NODE }
+}
+
+pub fn Document_head(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let e = html_top(d, this)
+    if e.is_none() { e } else { html_child(d, e, base.atom.HEAD) }
+}
+
+pub fn Document_body(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let e = html_top(d, this)
+    if e.is_none() { return e }
+    let c = d.nodes[e.ix].first
+    while c.is_some() && !d.is_element(c, base.atom.BODY) && !d.is_element(c, base.atom.FRAMESET) { c = d.nodes[c.ix].next }
+    c
+}
+
+pub fn Document_set_body(mut rt: js.Runtime, this: base.NodeId, v: base.NodeId) fails { js.Throw } {
+    if v.is_none() || !(rt.host.doc.is_element(v, base.atom.BODY) || rt.host.doc.is_element(v, base.atom.FRAMESET)) {
+        fail dom_error(mut rt, "HierarchyRequestError", "The new body must be a body or frameset element")
+    }
+    let old = Document_body(rt.host.doc, this)
+    if old == v { return }
+    if old.is_some() { return replace_node(mut rt, rt.host.doc.nodes[old.ix].parent, v, old)? }
+    let top = Document_document_element(rt.host.doc, this)
+    if top.is_none() { fail dom_error(mut rt, "HierarchyRequestError", "The document has no element") }
+    pre_insert(mut rt, top, v, base.NO_NODE)?
+}
+
+priv fn title_element(d: dom.Document, doc: base.NodeId) -> base.NodeId {
+    let e = Document_document_element(d, doc)
+    if e.is_some() && d.nodes[e.ix].ns is .Svg {
+        let c = d.nodes[e.ix].first
+        while c.is_some() && !(d.nodes[c.ix].ns is .Svg && d.nodes[c.ix].name == base.atom.TITLE) { c = d.nodes[c.ix].next }
+        return c
+    }
+    d.find(doc, base.atom.TITLE)
+}
+
+/// The text children of `n` joined.
+pub fn child_text(d: dom.Document, n: base.NodeId) -> str {
+    let out = ""
+    let c = d.nodes[n.ix].first
+    while c.is_some() {
+        if d.nodes[c.ix].kind is .Text | .CData { out.push(d.nodes[c.ix].text) }
+        c = d.nodes[c.ix].next
+    }
+    out
+}
+
+/// White space trimmed and collapsed.
+pub fn squeeze(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let i = skip_space(b, 0)
+    while i < b.len() {
+        let from = i
+        while i < b.len() && !is_space(b[i]) { i += 1 }
+        if out.len() > 0 { out.push_byte(' ') }
+        out.push_bytes(b[from..i])
+        i = skip_space(b, i)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Document_title(d: dom.Document, this: base.NodeId) -> str {
+    let t = title_element(d, this)
+    if t.is_none() { "" } else { squeeze(child_text(d, t)) }
+}
+
+pub fn Document_set_title(mut rt: js.Runtime, this: base.NodeId, v: str) {
+    let t = title_element(rt.host.doc, this)
+    if t.is_none() {
+        let e = Document_document_element(rt.host.doc, this)
+        if e.is_none() { return }
+        let svg = rt.host.doc.nodes[e.ix].ns is .Svg
+        let parent = if svg { e } else { Document_head(rt.host.doc, this) }
+        if parent.is_none() { return }
+        t = make_element(mut rt, this, base.atom.TITLE, dom.Namespace { ns: if svg { .Svg } else { .Html } }, base.NO_ATOM)
+        insert_node(mut rt, parent, t, if svg { rt.host.doc.nodes[parent.ix].first } else { base.NO_NODE })
+    }
+    set_text_content(mut rt, t, v)
+}
+
+priv fn collection(mut rt: js.Runtime, root: base.NodeId, kind: ListKind) -> Handle {
+    add_html_collection(mut rt, HTMLCollection { f: Found { kind, root } })
+}
+pub fn Document_links(mut rt: js.Runtime, this: base.NodeId) -> Handle { collection(mut rt, this, .Links) }
+pub fn Document_forms(mut rt: js.Runtime, this: base.NodeId) -> Handle { collection(mut rt, this, .Forms) }
+pub fn Document_scripts(mut rt: js.Runtime, this: base.NodeId) -> Handle { collection(mut rt, this, .Scripts) }
+pub fn Document_images(mut rt: js.Runtime, this: base.NodeId) -> Handle { collection(mut rt, this, .Images) }
+pub fn Document_embeds(mut rt: js.Runtime, this: base.NodeId) -> Handle { collection(mut rt, this, .Embeds) }
+pub fn Document_plugins(mut rt: js.Runtime, this: base.NodeId) -> Handle { collection(mut rt, this, .Embeds) }
+pub fn Document_anchors(mut rt: js.Runtime, this: base.NodeId) -> Handle { collection(mut rt, this, .Anchors) }
+
+pub fn Document_get_elements_by_name(mut rt: js.Runtime, this: base.NodeId, name: str) -> Handle {
+    let a = rt.host.doc.atoms.intern(name)
+    add_node_list(mut rt, NodeList { f: Found { kind: .Named, root: this, name: a } })
+}
+
+pub fn Document_ready_state(rt: js.Runtime, this: base.NodeId) -> DocumentReadyState {
+    if this != dom.PAGE { return .Complete }
+    match rt.host.view.phase { .Complete | .Failed => .Complete, .Interactive => .Interactive, _ => .Loading }
+}
+pub fn Document_current_script(rt: js.Runtime, this: base.NodeId) -> base.NodeId {
+    let n = rt.host.view.scripts.current
+    if this != dom.PAGE || n.is_none() || rt.host.doc.nodes[rt.host.doc.root_of(n).ix].flags & dom.F_SHADOW_ROOT != 0 { base.NO_NODE } else { n }
+}
+
+/// How reflected URL attributes read: against the node's own document.
+pub fn resolve_url(mut rt: js.Runtime, n: base.NodeId, s: str) -> str {
+    let at = base_of(rt.host.doc, doc_of(rt.host.doc, n))
+    match try std.url.resolve(at, s) { .Ok(u) => u.text.clone(), .Err(_) => base.own(s) }
+}
+
+pub fn Document_hidden(rt: js.Runtime, this: base.NodeId) -> bool { this != dom.PAGE || rt.host.view.hidden || rt.host.tools.minimized }
+pub fn Document_visibility_state(rt: js.Runtime, this: base.NodeId) -> DocumentVisibilityState { if !Document_hidden(rt, this) { .Visible } else { .Hidden } }
+pub fn Document_dir(d: dom.Document, this: base.NodeId) -> str {
+    let e = html_top(d, this)
+    if e.is_none() { return "" }
+    let v = lower(attr_or_empty(d, e, base.atom.DIR))
+    if v == "ltr" || v == "rtl" || v == "auto" { v } else { "" }
+}
+pub fn Document_set_dir(mut rt: js.Runtime, this: base.NodeId, v: str) {
+    let e = html_top(rt.host.doc, this)
+    if e.is_some() { change_attribute(mut rt, e, base.atom.DIR, .Some(base.own(v))) }
+}
+
+/// Local documents have no transport. Blank documents inherit their
+/// creator's origin, so filter them as a same-origin navigation.
+pub fn document_referrer_policy(from: str, to: str, policy: str) -> str {
+    if from.is_empty() { return "" }
+    let source = std.url.parse(from) ?? return ""
+    if to == "about:blank" || to == "about:srcdoc" { return net.policy_referer(policy, source, source) }
+    let target = std.url.parse(to) ?? return ""
+    net.policy_referer(policy, source, target)
+}
+
+priv fn document_referrer_text(from: str, to: str) -> str { document_referrer_policy(from, to, "") }
+
+/// The policy a navigation started by `n` uses: `rel=noreferrer`, then the
+/// element's `referrerpolicy`, then the document's policy.
+pub fn navigation_referrer_policy(d: dom.Document, n: base.NodeId, doc_policy: str) -> str {
+    if n.is_some() && has_word(lower(attr_or_empty(d, n, base.atom.REL)), "noreferrer") { return "no-referrer" }
+    let own = if n.is_some() { referrer_rule(d, n) } else { "" }
+    if own != "" { own } else { doc_policy }
+}
+
+/// A form's noreferrer applies even when a submitter supplies its own policy.
+pub fn form_navigation_referrer_policy(d: dom.Document, form: base.NodeId, button: base.NodeId, doc_policy: str) -> str {
+    if has_word(lower(attr_or_empty(d, form, base.atom.REL)), "noreferrer") { return "no-referrer" }
+    if button.is_some() {
+        let own = referrer_rule(d, button)
+        if own != "" { return own }
+    }
+    navigation_referrer_policy(d, form, doc_policy)
+}
+
+pub fn Document_referrer(rt: js.Runtime, this: base.NodeId) -> str {
+    if this != dom.PAGE { return "" }
+    rt.host.view.referrer.clone()
+}

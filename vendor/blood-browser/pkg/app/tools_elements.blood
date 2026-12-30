@@ -1,0 +1,336 @@
+namespace app
+
+priv fn tool_has_locator(v:std.json.Value) -> bool {
+    for k in ["ref","selector","text","role","name"] { if j_str(v,k) != "" { return true } }
+    false
+}
+
+priv fn tool_interactive(d:dom.Document,n:base.NodeId,role:str) -> bool {
+    if role is "button" | "link" | "textbox" | "searchbox" | "combobox" | "listbox" | "checkbox" | "radio" | "spinbutton" | "slider" | "menuitem" | "tab" | "switch" | "DisclosureTriangle" { return true }
+    attr_of(d,n,"tabindex").is_some() || attr_of(d,n,"onclick").is_some() || attr_of(d,n,"contenteditable").is_some()
+}
+
+/// Search the light DOM and shadow trees in document order. Never use a
+/// page-defined querySelector or assign attributes to manufacture a locator.
+priv fn tool_scan(h:web.Host,args:std.json.Value,kind:str) -> Vec<base.NodeId> fails { DriverError } {
+    let d: view dom.Document = h.doc
+    let sel = j_str(args,"selector")
+    let role = j_str(args,"role")
+    let label = j_str(args,"name")
+    let text = lower_ascii(j_str(args,"text"))
+    let matches: Set<u32> = Set.new()
+    if sel != "" {
+        let list = css.parse_selector(sel) ?? fail bad_selector()
+        for x in css.query(d,d.root,list,false) { let _ = matches.insert(x.ix) }
+    }
+    let out: Vec<base.NodeId> = []
+    let labels = ax_labels(h)
+    let stack: Vec<base.NodeId> = [d.root]
+    let count: u64 = 0
+    while !stack.is_empty() && count < 200000 && out.len() < 10000 {
+        let n = stack.remove(stack.len()-1) ?? break
+        count += 1
+        let element = d.at(n).kind is .Element
+        if element && ax_hidden(h,n) { continue }
+        let child = d.at(n).last
+        while child.is_some() && stack.len() < 200000 {
+            stack.push(child)
+            child = d.at(child).prev
+        }
+        let shadow = d.at(n).shadow
+        if shadow.is_some() {
+            if sel != "" {
+                let list = css.parse_selector(sel) ?? fail bad_selector()
+                for x in css.query(d,shadow,list,false) { let _ = matches.insert(x.ix) }
+            }
+            stack.push(shadow)
+        }
+        if !element || sel != "" && !matches.contains(n.ix) { continue }
+        let r = ax_role(h,labels,n)
+        let tag = tag_of(d,n)
+        if r == "none" || role != "" && role != r { continue }
+        if kind == "forms" && !(tag is "form" | "input" | "select" | "option" | "textarea" | "button" | "label") { continue }
+        if kind == "elements" && !tool_interactive(d,n,r) { continue }
+        if kind == "tree" && r == "generic" && !tool_interactive(d,n,r) && !d.at(n).first.is_none() && !(d.at(d.at(n).first).kind is .Text) { continue }
+        if label != "" || text != "" {
+            let name = ax_text(h,labels,n)
+            if label != "" && name != label { continue }
+            if text != "" && !lower_ascii(name).contains(text) && tool_own_text(d,n,text) == "" { continue }
+        }
+        out.push(n)
+    }
+    out
+}
+
+/// The first text directly in `n` that contains `text`, "" for none.
+priv fn tool_own_text(d:dom.Document,n:base.NodeId,text:str) -> str {
+    let k = d.at(n).first
+    while k.is_some() {
+        if d.at(k).kind is .Text && lower_ascii(d.at(k).text).contains(text) { return base.own(d.at(k).text) }
+        k = d.at(k).next
+    }
+    ""
+}
+
+/// Controls that the words inside of them belong to: a click on the words is a click on the control.
+priv fn tool_press(role:str) -> bool {
+    role is "button" | "link" | "checkbox" | "radio" | "switch" | "tab" | "option" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "DisclosureTriangle" | "DisclosureTriangleGrouped"
+}
+/// Controls that hold a value of their own.
+priv fn tool_field(role:str) -> bool {
+    role is "textbox" | "searchbox" | "combobox" | "listbox" | "spinbutton" | "slider" | "ColorWell" | "Date" | "DateTime" | "InputTime"
+}
+
+/// Words on the page can match more than once: by the span they are in, by the button around it that
+/// they name, by a label and by its field. Keep one element for the same words: the control, or else the
+/// innermost element. What matches by other words, or is a control of its own, stays.
+priv fn tool_merge(h:web.Host,mut found:Vec<base.NodeId>,text:str) {
+    // Each match looks at what it's in. More matches than this are not one control.
+    if found.len() < 2 || found.len() > 32 { return }
+    let d: view dom.Document = h.doc
+    let labels = ax_labels(h)
+    let roles: Vec<str> = []
+    let said: Vec<str> = []
+    for i in 0..found.len() {
+        roles.push(ax_role(h,labels,found[i]))
+        let words = lower_ascii(web.collapse(ax_text(h,labels,found[i])))
+        if !words.contains(text) { words = lower_ascii(web.collapse(tool_own_text(d,found[i],text))) }
+        said.push(words)
+    }
+    let gone: Set<u32> = Set.new()
+    for i in 0..found.len() {
+        let x = found[i]
+        // Until a control or a label is met, `x` is only words.
+        let loose = true
+        let at = x
+        for _i in 0..512 {
+            if at.is_none() || !(d.at(at).kind is .Element) { break }
+            for k in 0..found.len() {
+                if k == i || found[k] != at { continue }
+                // Something around `x` that matches by nothing but the words of `x`.
+                let same = if tool_press(roles[k]) { tool_press(roles[i]) && said[k] == said[i] } else {
+                    // A generic ancestor can still be a keyboard target. Leave that lookup ambiguous.
+                    !tool_field(roles[k]) && !tool_interactive(d,at,roles[k]) &&
+                        said[i] != "" && said[k].contains(said[i]) && tool_own_text(d,at,text) == ""
+                }
+                if same { let _ = gone.insert(at.ix) }
+            }
+            if loose {
+                let role = ax_role(h,labels,at)
+                if tool_press(role) || tool_field(role) || tool_interactive(d,at,role) {
+                    loose = false
+                    if at != x && tool_press(role) && found.contains(at) { let _ = gone.insert(x.ix) }
+                } else if labels.control.lookup(at.ix) is .Some(field) {
+                    loose = false
+                    for k in 0..found.len() {
+                        if found[k].ix == field && (tool_press(roles[k]) || tool_field(roles[k])) { let _ = gone.insert(x.ix) }
+                    }
+                }
+            }
+            at = ax_up(h,at)
+        }
+    }
+    found.retain { n => !gone.contains(n.ix) }
+}
+
+priv fn tool_ref(c:Cdp,mut p:web.Page,args:std.json.Value) -> NodeAt fails { DriverError } {
+    let key = j_str(args,"ref")
+    if !key.starts_with("e") { fail invalid_arg("Use an e-number from tree.") }
+    let n = std.num.parse_u64(key[1..]) ?? 0
+    if n == 0 || n > c.tools.refs.len() { fail stale() }
+    let r: view (u32,str) = c.tools.refs[n-1]
+    if r.0 >= c.frames.len() || !c.frames[r.0].live || c.frames[r.0].worker != 0 { fail stale() }
+    let doc = c.frames[r.0].doc
+    p.host.enter(doc)
+    let a = known_node(c,p.host.doc,r.0,r.1,false)?
+    if !web.connected(p.host.doc,a) { fail stale() }
+    NodeAt { doc,node:a }
+}
+
+priv fn tool_nodes(c:Cdp,mut p:web.Page,args:std.json.Value,unique:bool) -> Vec<NodeAt> fails { DriverError } {
+    if j_has(args,"ref") { return [tool_ref(c,mut p,args)?] }
+    let out: Vec<NodeAt> = []
+    for i in 0..c.frames.len() {
+        if !c.frames[i].live || c.frames[i].worker != 0 { continue }
+        if j_has(args,"frame") && i != j_num(args,"frame",0.0).to_u64() { continue }
+        let doc = c.frames[i].doc
+        p.host.enter(doc)
+        // Names are made of the words that have a box; a selector alone needs no layout.
+        if j_str(args,"role") != "" || j_str(args,"name") != "" || j_str(args,"text") != "" { p.host.ensure_layout() } else { p.host.ensure_style() }
+        let found = tool_scan(p.host,args,"find")?
+        let text = lower_ascii(j_str(args,"text"))
+        if unique && text != "" { tool_merge(p.host,mut found,text) }
+        for node in found {
+            out.push(NodeAt { doc,node })
+            if !unique || out.len() >= 2 { p.host.enter(p.top); return out }
+        }
+    }
+    p.host.enter(p.top)
+    out
+}
+
+priv fn tool_tree(mut c:Cdp,mut p:web.Page,name:str,args:std.json.Value) -> str fails { DriverError } {
+    let text = ""
+    if name == "find" && !tool_has_locator(args) { fail invalid_arg("Provide selector, name, role or text.") }
+    let only: Option<NodeAt> = .None
+    if j_has(args,"ref") { only = .Some(tool_ref(c,mut p,args)?) }
+    let budget = std.num.min(j_num(args,"offset",0.0).to_u64(),4000000)+64001
+    for i in 0..c.frames.len() {
+        if !c.frames[i].live || c.frames[i].worker != 0 { continue }
+        if j_has(args,"frame") && i != j_num(args,"frame",0.0).to_u64() { continue }
+        let doc = c.frames[i].doc
+        p.host.enter(doc)
+        // Every row tells a name, and names are made of the words that have a box.
+        p.host.ensure_layout()
+        let nodes = tool_scan(p.host,args,name)?
+        if nodes.is_empty() { continue }
+        let h = p.open_heap(doc) ?? fail no_window()
+        let rows = try tool_rows(mut c,mut p.runtimes[h.ix],i.to_u32(),nodes,only,budget)
+        p.close_heap(h)
+        if rows is .Ok(lines) && lines != "" { text.push("Frame $i\n$lines") }
+        if text.len() >= budget { break }
+    }
+    p.host.enter(p.top)
+    if text == "" { "No matches. Check tree or try a different locator." } else { text }
+}
+
+priv fn tool_rows(mut c:Cdp,mut rt:js.Runtime,frame:u32,nodes:Vec<base.NodeId>,only:Option<NodeAt>,budget:u64) -> str fails { DriverError } {
+    let text = ""
+    let labels = ax_labels(rt.host)
+    for n in nodes {
+        if only is .Some(a) && (a.doc != rt.host.at || a.node != n) { continue }
+        let id = hold_node(mut c,mut rt,frame,n)?
+        let num = c.tools.numbers.lookup(id) ?? 0
+        if num == 0 {
+            if c.tools.refs.len() >= 100000 { fail invalid_arg("Reference limit. Open a new tab.") }
+            c.tools.refs.push((frame,id.clone()))
+            num = c.tools.refs.len()
+            c.tools.numbers.insert(id,num)
+        }
+        let role = ax_role(rt.host,labels,n)
+        let name = ax_text(rt.host,labels,n)
+        let tag = tag_of(rt.host.doc,n)
+        if name == "" && !(tag is "input" | "select" | "textarea" | "form" | "iframe") {
+            let k = rt.host.doc.at(n).first
+            while k.is_some() && name.len() < 160 {
+                if rt.host.doc.at(k).kind is .Text { name.push(tool_short(rt.host.doc.at(k).text,160)) }
+                k = rt.host.doc.at(k).next
+            }
+        }
+        let level: u32 = 0
+        let at = rt.host.doc.at(n).parent
+        while at.is_some() && level < 10 { at = rt.host.doc.at(at).parent; level += 1 }
+        for _x in 0u32..level { text.push(" ") }
+        text.push("e$num $role ${q(tool_short(web.collapse(name),160))}")
+        for key in ["id","type","name","href","action","method"] {
+            let val = attr_text(rt.host.doc,n,key)
+            if val != "" { text.push(" $key=${q(tool_short(val,180))}") }
+        }
+        if tag == "option" { text.push(" value=${q(tool_short(web.HTMLOptionElement_value(rt.host.doc,n),100))}") }
+        if tag == "input" && role is "checkbox" | "radio" { text.push(" checked=${web.HTMLInputElement_checked(rt.host.doc,n)}") }
+        if attr_of(rt.host.doc,n,"disabled").is_some() || (tag == "option" && web.option_disabled(rt.host.doc,n)) { text.push(" disabled") }
+        text.push("\n")
+        if text.len() >= budget { break }
+    }
+    text
+}
+
+/// How the value of a control is written, for a model that wrote it another way.
+priv fn tool_format(kind:str) -> str {
+    match kind {
+        "date" => "YYYY-MM-DD", "time" => "HH:MM", "datetime-local" => "YYYY-MM-DDTHH:MM", "month" => "YYYY-MM", "week" => "YYYY-Www"
+        "color" => "#rrggbb", "range" => "a number within its min, max and step", _ => "a number such as 12.5"
+    }
+}
+
+priv fn tool_action(mut c:Cdp,mut p:web.Page,name:str,args:std.json.Value,a:NodeAt) fails { DriverError } {
+    p.host.enter(a.doc)
+    let n = a.node
+    let tag = tag_of(p.host.doc,n)
+    let ty = lower_ascii(attr_text(p.host.doc,n,"type"))
+    let value = j_str(args,"value")
+    if attr_of(p.host.doc,n,"disabled").is_some() { fail inactive() }
+    if name == "select" {
+        if tag != "select" { fail invalid_arg("Choose a select control from forms.") }
+        let query = css.parse_selector("option") ?? fail bad_selector()
+        for option in css.query(p.host.doc,n,query,false) {
+            if !web.option_disabled(p.host.doc,option) && web.HTMLOptionElement_value(p.host.doc,option) == value {
+                if !web.HTMLOptionElement_selected(p.host.doc,option) { option_click(mut p,NodeAt { doc:a.doc,node:option })? }
+                return
+            }
+        }
+        fail invalid_arg("No enabled option with that value. Inspect forms.")
+    }
+    if name == "upload" {
+        if tag != "input" || ty != "file" { fail invalid_arg("Choose a file input.") }
+        let file = j_str(args,"filename")
+        if file == "" || file != safe_name(file) || file.contains(":") { fail invalid_arg("Use a plain filename, not a path.") }
+        let bytes = std.enc.base64_decode_vec(j_str(args,"data"),.Standard) ?? fail invalid_arg("Provide base64-encoded content.")
+        let h = p.open_heap(a.doc) ?? fail no_window()
+        let ok = web.user_files(mut p.runtimes[h.ix],n,[web.Upload { name:file.clone(),mime:mime_of(file),data:move bytes }])
+        p.close_heap(h)
+        if !ok { fail inactive() }
+        return
+    }
+    if name == "check" {
+        if tag != "input" || !(ty is "checkbox" | "radio") { fail invalid_arg("Choose a checkbox or radio control.") }
+        let checked = j_bool(args,"checked",true)
+        if web.HTMLInputElement_checked(p.host.doc,n) == checked { return }
+        if ty == "radio" && !checked { fail invalid_arg("Check another radio in the same group.") }
+    }
+    if name == "fill" {
+        let secret = j_str(c.tools.message,"credential")
+        if secret != "" {
+            if a.doc != p.top || origin_of(p.host.doc.url) != j_str(c.tools.message,"origin") || tag != "input" || ty == "file" { fail invalid_arg("Use an input in the granted top-level origin.") }
+        } else {
+            if ty == "password" { fail invalid_arg("Use secret with an allowed environment name. Never enter a literal password.") }
+            if !j_has(args,"value") { fail invalid_arg("Provide value or secret.") }
+        }
+        if ty == "file" { fail invalid_arg("Use upload with supplied bytes.") }
+        let given = if secret != "" { secret.clone() } else { value.clone() }
+        // Say so before anything is cleared, never after.
+        if !web.user_takes(p.host.doc,n,given) { fail invalid_arg("This control can't hold that value. Use ${tool_format(ty)}.") }
+        if web.user_picks(p.host.doc,n) {
+            if web.control_disabled(p.host.doc,n) || attr_of(p.host.doc,n,"readonly").is_some() { fail inactive() }
+            control_scroll(mut p,a)
+            p.host.enter(p.top)
+            let _ = element_center(mut p,a)?
+            let h = p.open_heap(a.doc) ?? fail no_window()
+            let ok = web.user_pick(mut p.runtimes[h.ix],n,given)
+            p.close_heap(h)
+            if !ok { fail inactive() }
+            return
+        }
+        let _ = element_input(mut c,mut p,a,"clear",.Null)?
+        let h = p.open_heap(a.doc) ?? fail no_window()
+        web.user_focus(mut p.runtimes[h.ix],n)
+        web.user_text(mut p.runtimes[h.ix],given)
+        p.close_heap(h)
+        return
+    }
+    if name == "press" {
+        let h = p.open_heap(a.doc) ?? fail no_window()
+        web.user_focus(mut p.runtimes[h.ix],n)
+        p.close_heap(h)
+        p.host.enter(a.doc)
+        p.press(j_str(args,"key")) catch { web.LoadError { .. } => fail invalid_arg("Unknown key. Try Enter or Tab.") }
+        return
+    }
+    if name == "hover" {
+        control_scroll(mut p,a)
+        let at = element_center(mut p,a)?
+        let h = p.open_heap(a.doc) ?? fail no_window()
+        web.user_move(mut p.runtimes[h.ix],n,web.Pointer { at })
+        p.close_heap(h)
+        return
+    }
+    let _ = element_input(mut c,mut p,a,"click",.Null)?
+    // The page can refuse the change, or take the control away.
+    if name == "check" && a.doc < p.host.documents() {
+        p.host.enter(a.doc)
+        let there = !p.host.view.gone && !p.host.view.retired && p.host.doc.is_element(n,base.atom.INPUT) && p.host.doc.is_connected(n)
+        if there && web.HTMLInputElement_checked(p.host.doc,n) != j_bool(args,"checked",true) {
+            fail invalid_arg("The control was clicked, but its state did not change. The page may refuse it.")
+        }
+    }
+}

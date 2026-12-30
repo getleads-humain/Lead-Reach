@@ -1,0 +1,131 @@
+/// ECMAScript regular expressions (ES2026 with Annex B), for `RegExp`, the String methods and the
+/// HTML `pattern` attribute. Nothing here knows about JavaScript objects.
+///
+/// ```
+/// let r = js.regexp.compile(units, "gi")?
+/// let caps: Vec<i64> = []
+/// let scratch = js.regexp.Scratch.new()
+/// r.exec(input, 0, mut caps, mut scratch, js.regexp.STEPS)
+/// ```
+///
+/// How it works, by file:
+/// - `regexp_parse`: text to a tree, with every flag already applied.
+/// - `regexp_compile`: tree to `Inst`s, and what a search may skip.
+/// - `regexp_exec`: the backtracking matcher.
+/// - `regexp_scan`: SIMD loops over text.
+/// - `regexp_unicode`, `regexp_data`: sets, properties, case.
+namespace js.regexp
+
+@derive(Copy, Eq, Show)
+pub struct Flags {
+    pub indices: bool = false
+    pub global: bool = false
+    pub ignore_case: bool = false
+    pub multiline: bool = false
+    pub dot_all: bool = false
+    pub unicode: bool = false
+    pub unicode_sets: bool = false
+    pub sticky: bool = false
+}
+
+/// What a search came to. `Budget` means it was given up: too many steps or too much memory.
+@derive(Copy, Eq, Show)
+pub enum Outcome { Match, NoMatch, Budget }
+
+/// A sensible budget: well under a second of work.
+pub const STEPS: u64 = 100_000_000
+
+/// A compiled pattern. Immutable, so one can serve any number of searches.
+pub struct Regex {
+    pub flags: Flags
+    /// Capture groups, not counting the whole match.
+    pub group_count: u32
+    /// In the order the names appear. A name can come more than once.
+    pub group_names: Vec<GroupName>
+
+    code: Vec<Inst>
+    /// Captures (two each, the whole match first), then loop counters and positions.
+    regs: u32
+    loops: Vec<Loop>
+    /// Literal text, as code units.
+    text: Vec<u16>
+    /// Groups of the back references that name several.
+    refs: Vec<u32>
+    tries: Vec<Trie>
+    /// Classes: 256 bits each, the same as tables for SIMD, and the rest of the characters.
+    bits: Vec<u64>
+    shuffle: Vec<u8>
+    wide: Vec<Wide>
+    ranges: Vec<u32>
+    /// 258 bytes for each `Split` that can look ahead: which way a character, any other character
+    /// (256) or the end (257) allows. 1 the first, 2 the second.
+    tables: Vec<u8>
+    /// Canonical characters, when something must fold while matching.
+    canon_from: Vec<u32>
+    canon_to: Vec<u32>
+
+    seek: Seek
+    /// For `Seek.Text`: the text every match starts with, in `text`. For `Seek.Unit`: the one unit.
+    seek_from: u32
+    seek_len: u32
+    /// For `Seek.Class`: the characters no match starts with.
+    seek_class: u32
+    /// Whether a match can be empty at the end of the input.
+    seek_end: bool
+    /// A character every match has, or `EOF`.
+    need: u32
+    /// 1 + the loop a match starts with, if it has no upper bound. Where a match failed, it also
+    /// fails for every start inside the run that loop took.
+    lead: u32
+
+    /// By instruction: 1 + an index into `spots`, or 0.
+    memo: Vec<u32>
+    spots: Vec<Spot>
+    live: Vec<Live>
+    /// Bits per input position to remember every state, or 0 when states can't be remembered.
+    slots: u64
+    pub linear: bool = false
+}
+
+/// Compiles a pattern given as UTF-16 with its flags.
+pub fn compile(pattern: [u16], flags: str) -> Regex fails { Error } {
+    let f: Flags = parse_flags(flags)?
+    let tree: Tree = parse(pattern, f.unicode || f.unicode_sets, f.unicode_sets, f.ignore_case, f.multiline, f.dot_all)?
+    generate(move tree, f)?
+}
+
+/// The syntax errors of `compile`, without making a program.
+pub fn check(pattern: [u16], flags: str) fails { Error } {
+    let f: Flags = parse_flags(flags)?
+    let _ = parse(pattern, f.unicode || f.unicode_sets, f.unicode_sets, f.ignore_case, f.multiline, f.dot_all)?
+}
+
+/// Bytes a program holds, roughly.
+pub fn Regex.weight(r: Regex) -> u64 {
+    let n = 512 + r.code.len() * 16 + r.loops.len() * 48 + r.text.len() * 2 + r.refs.len() * 4 + r.bits.len() * 8
+        + r.shuffle.len() + r.wide.len() * 12 + r.ranges.len() * 4 + r.tables.len() + (r.canon_from.len() + r.canon_to.len()) * 4
+    for t in r.tries { n += 96 + t.nodes.len() * 12 + (t.chars.len() + t.to.len()) * 4 }
+    n
+}
+
+/// Reads `dgimsuvy` in any order. Repeated and unknown letters, and `u` with `v`, are refused.
+pub fn parse_flags(flags: str) -> Flags fails { Error } {
+    let f: Flags = Flags {}
+    let b: [u8] = flags
+    for i in 0..b.len() {
+        let again: bool = match b[i] {
+            'd' => std.mem.replace(mut f.indices, true),
+            'g' => std.mem.replace(mut f.global, true),
+            'i' => std.mem.replace(mut f.ignore_case, true),
+            'm' => std.mem.replace(mut f.multiline, true),
+            's' => std.mem.replace(mut f.dot_all, true),
+            'u' => std.mem.replace(mut f.unicode, true),
+            'v' => std.mem.replace(mut f.unicode_sets, true),
+            'y' => std.mem.replace(mut f.sticky, true),
+            _ => true,
+        }
+        if again { refuse("Invalid flags", i)? }
+    }
+    if f.unicode && f.unicode_sets { refuse("Invalid flags", 0)? }
+    f
+}

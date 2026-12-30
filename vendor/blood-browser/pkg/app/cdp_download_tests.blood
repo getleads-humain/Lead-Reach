@@ -1,0 +1,21 @@
+namespace app
+
+test "download name handles quoted semicolons and prefers UTF-8 over fallback" {
+    assert disposition_name("attachment; filename=\"a;b.txt\"") == "a;b.txt"
+    assert disposition_name("attachment; FILENAME=abc; filename*=UTF-8'en'%C3%A9.txt") == "é.txt"
+    assert disposition_name("attachment; filename*=utf-8''%ff; filename=abc") == "abc"
+    assert safe_name("../hi\\there") == ".._hi_there"
+    assert safe_name("..") == "download"
+}
+
+test "download save never overwrites a file of the same name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("download")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let first = save_download(tmp.path(), "a.txt", b"first")
+        let second = save_download(tmp.path(), "a.txt", b"next")
+        assert second.ends_with("/a (1).txt")
+        assert std.sys.Fs.read_text(first)? == "first"
+        assert std.sys.Fs.read_text(second)? == "next"
+    }
+}

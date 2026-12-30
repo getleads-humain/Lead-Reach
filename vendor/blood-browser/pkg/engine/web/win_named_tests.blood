@@ -1,0 +1,38 @@
+namespace web
+
+test "window names stay live across rename, reordering, shadowing and removal" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.set_content("<form name=whichOne></form><div id=whichOne></div><img id=last>", "https://example.test/")
+    install_bindings(mut rt, false)
+    assert win_eval(mut rt, """
+        let f=document.querySelector('form'), d=document.querySelector('div'), im=document.querySelector('img');
+        let ok=window.whichOne.length===2 && window.whichOne[0]===f && window.whichOne[1]===d && window.last===im && !('xyzMissing' in window);
+        f.setAttribute('name','xyzMissing');
+        ok=ok && window.whichOne===d && window.xyzMissing===f;
+        im.name='whichOne';document.body.prepend(im);
+        ok=ok && window.whichOne.length===2 && window.whichOne[0]===im;
+        im.remove();d.id='anotherName';f.remove();
+        ok && window.anotherName===d && !('whichOne' in window) && !('xyzMissing' in window)
+        """)? == js.TRUE
+}
+
+test "frame name lookup uses tree order and excludes detached owners" {
+    let h = Host.offline()?
+    defer h.close()
+    h.set_content("<div name=frameKey></div><p name=frameKey></p>", "https://example.test/")
+    let a = h.doc.find(h.doc.root, base.atom.DIV)
+    let b = h.doc.find(h.doc.root, base.atom.P)
+    for owner in [a, b] {
+        let ix = h.add_document(View.new(h.o, h.view.size))
+        h.parked[ix].view.context = ix
+        h.window_names.insert(ix, "frameKey")
+        h.view.frames.insert(owner.ix, ix)
+    }
+    assert frame_named(h, "frameKey") == 1
+    assert frame_named(h, "1") == 2
+    h.doc.remove(a)
+    assert frame_named(h, "frameKey") == 2
+    assert frame_named(h, "missing") == NO_SLOT
+    h.view.frames.clear()
+}

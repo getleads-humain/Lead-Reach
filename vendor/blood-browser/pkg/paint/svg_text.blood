@@ -1,0 +1,313 @@
+/// SVG text: characters placed one by one or in runs, with the positions, fonts and paints of `tspan`s.
+/// Letters turned one by one with `rotate` aren't done.
+namespace paint
+
+const SVG_LETTERS: u64 = 20_000
+
+/// One styled stretch of an SVG `text` element: the element it's directly in, and that element's paints.
+priv struct TextPart { node: base.NodeId, pen: Pen, hidden: bool, path: base.NodeId = base.NO_NODE }
+
+/// A letter after white space is collapsed. `x` and `y` are NaN unless the page places it.
+priv struct TextCell { at: u32, raw: u32, part: u32, x: f32, y: f32, dx: f32, dy: f32 }
+
+priv struct TextWalk {
+    text: str = ""
+    cells: Vec<TextCell> = []
+    parts: Vec<TextPart> = []
+    raw: u32 = 0
+    space: bool = true
+}
+
+/// A shaped piece on its line. `x` counts from its chunk's start until the chunk is anchored.
+priv struct TextRun { run: fonts.Run, part: u32, from: u32, to: u32, x: f32, y: f32, first: u32, scale:f32 = 1.0, spacing:f32 = 0.0 }
+
+priv struct TextChunk { first: u64, last: u64, part: u32, width: f32 }
+
+priv fn text_lengths(g: Svg, n: base.NodeId, name: str, whole: f32, a: Pen) -> Vec<f32> {
+    let s = attr(g.d,n,name)
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at < s.len() && out.len() < SVG_LETTERS {
+        let from = at
+        let .Some(v) = read_length(s,mut at,Units { em: a.em, whole, vw: a.size.w, vh: a.size.h }) else { break }
+        if at <= from { break }
+        out.push(sane(v))
+        skip_sep(s,mut at)
+    }
+    out
+}
+
+priv fn walk_text(mut w: TextWalk, g: Svg, n: base.NodeId, a: Pen, hidden: bool, depth: u32, path: base.NodeId = base.NO_NODE) {
+    let d = g.d
+    let from = w.cells.len()
+    let part = w.parts.len().to_u32()
+    w.parts.push(TextPart { node: n, pen: a, hidden, path })
+    let keep = attr(d,n,"xml:space") == "preserve"
+    if svg_text_field(g,n,css.prop.WHITE_SPACE_COLLAPSE) is .Some(ts) { keep = keep || ts.white_space is .Pre | .PreWrap | .BreakSpaces }
+    let child = d.at(n).first
+    while child.is_some() && w.cells.len() < SVG_LETTERS {
+        if d.at(child).kind is .Text | .CData {
+            let base_raw = w.raw
+            let i: u32 = 0
+            for c in d.at(child).text.chars() {
+                let blank = c is ' ' | '\n' | '\t' | '\r'
+                if w.cells.len() < SVG_LETTERS && !(blank && !keep && w.space) {
+                    w.cells.push(TextCell { at: w.text.len().to_u32(), raw: base_raw + i, part, x: std.f32.NAN, y: std.f32.NAN, dx: 0.0, dy: 0.0 })
+                    if blank { w.text.push(" ") } else { w.text.push_char(c) }
+                }
+                w.space = blank
+                let v = 0u32 + c
+                i += if v < 128 { 1 } else if v < 2048 { 2 } else if v < 65536 { 3 } else { 4 }
+            }
+            w.raw = base_raw + d.at(child).text.len().to_u32()
+        } else if d.at(child).kind is .Element {
+            let tag = d.atoms.text(d.at(child).name)
+            if depth < 32 && (tag == "tspan" || tag == "a" || tag == "textPath") && svg_property(g,child,css.prop.DISPLAY,"display") != "none" {
+                let child_pen = inherit(g,child,a)
+                walk_text(mut w,g,child,child_pen,child_pen.hidden,depth + 1,if tag == "textPath" { child } else { path })
+            } else { skip_text(mut w,d,child) }
+        }
+        child = d.at(child).next
+    }
+    // An inner element's own positions win over the outer lists.
+    if depth > 0 && d.atoms.text(d.at(n).name) != "tspan" { return }
+    let xs = text_lengths(g,n,"x",a.size.w,a)
+    let ys = text_lengths(g,n,"y",a.size.h,a)
+    let dxs = text_lengths(g,n,"dx",a.size.w,a)
+    let dys = text_lengths(g,n,"dy",a.size.h,a)
+    for i in from..w.cells.len() {
+        let k = i - from
+        if k >= xs.len() && k >= ys.len() && k >= dxs.len() && k >= dys.len() { break }
+        if k < xs.len() && std.f32.is_nan(w.cells[i].x) { w.cells[i].x = xs[k] }
+        if k < ys.len() && std.f32.is_nan(w.cells[i].y) { w.cells[i].y = ys[k] }
+        if k < dxs.len() && w.cells[i].dx == 0.0 { w.cells[i].dx = dxs[k] }
+        if k < dys.len() && w.cells[i].dy == 0.0 { w.cells[i].dy = dys[k] }
+    }
+}
+
+/// Selections count the bytes of all the text nodes, seen or not.
+priv fn skip_text(mut w: TextWalk, d: dom.Document, n: base.NodeId) {
+    let at = d.next_in(n,n)
+    while at.is_some() {
+        if d.at(at).kind is .Text | .CData { w.raw += d.at(at).text.len().to_u32() }
+        at = d.next_in(at,n)
+    }
+}
+
+priv fn text_of(g: Svg, n: base.NodeId) -> Option<view css.TextStyle> {
+    if g.css is .Some(st) && node_style(g,n) is .Some(s) && s.text < st.texts.len() { return .Some(st.texts[s.text]) }
+    .None
+}
+
+/// How far below the given line the alphabetic baseline goes.
+priv fn baseline_drop(g: Svg, n: base.NodeId, m: fonts.Metrics) -> f32 {
+    let v = svg_property(g,n,css.prop.ALIGNMENT_BASELINE,"alignment-baseline")
+    if v.is_empty() || v == "auto" || v == "baseline" || v == "inherit" { v = svg_inherited(g,n,css.prop.DOMINANT_BASELINE,"dominant-baseline") }
+    match v {
+        "middle" => m.x_height/2.0
+        "central" => (m.ascent-m.descent)/2.0
+        "hanging" => m.ascent*0.8
+        "mathematical" => m.ascent*0.5
+        "before-edge" | "text-before-edge" | "text-top" | "top" => m.ascent
+        "after-edge" | "text-after-edge" | "text-bottom" | "bottom" | "ideographic" => -m.descent
+        _ => 0.0
+    }
+}
+
+priv fn svg_text(mut p: Painter,mut db: fonts.FontDb,g: Svg,n: base.NodeId,a: Pen,depth: u32,mut budget: u32) {
+    if !(a.em > 0.0 && a.em < 20000.0) { return }
+    let w = TextWalk {}
+    walk_text(mut w,g,n,a,a.hidden,0)
+    if w.cells.len() > 0 && w.space && w.text.ends_with(" ") {
+        w.cells.truncate(w.cells.len()-1)
+        w.text = base.own(w.text[..w.text.len()-1])
+    }
+    if w.cells.is_empty() { return }
+    let runs: Vec<TextRun> = []
+    let chunks: Vec<TextChunk> = []
+    let drops: Vec<f32> = []
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let start: f32 = 0.0
+    let i: u64 = 0
+    while i < w.cells.len() {
+        let c = w.cells[i]
+        let part = w.parts[c.part]
+        let enters = part.path.is_some() && (i == 0 || w.parts[w.cells[i-1].part].path != part.path)
+        if i == 0 || enters || !std.f32.is_nan(c.x) || !std.f32.is_nan(c.y) {
+            if chunks.len() > 0 { chunks[chunks.len()-1].width = x-start }
+            // On a curve x runs along it, y is the distance from it, and the text's own position doesn't count.
+            if enters { x = 0.0; y = 0.0 } else {
+                if !std.f32.is_nan(c.x) { x = c.x }
+                if !std.f32.is_nan(c.y) && part.path.is_none() { y = c.y }
+            }
+            start = x
+            chunks.push(TextChunk { first: runs.len(), last: runs.len(), part: c.part, width: 0.0 })
+        }
+        x += c.dx
+        y += c.dy
+        let j = i+1
+        while j < w.cells.len() {
+            let e = w.cells[j]
+            if e.part != c.part || !std.f32.is_nan(e.x) || !std.f32.is_nan(e.y) || e.dx != 0.0 || e.dy != 0.0 { break }
+            j += 1
+        }
+        let from = c.at.to_u64()
+        let to = if j < w.cells.len() { w.cells[j].at.to_u64() } else { w.text.len() }
+        let family = prop(g.d,part.node,"font-family")
+        let query = fonts.Query { families: [if family.is_empty() { "serif" } else { base.own(family) }] }
+        let opts = fonts.ShapeOptions { size: part.pen.em }
+        let owner = part.node
+        if svg_text_field(g,owner,css.prop.FONT_FAMILY) is .Some(ts) { query.families = ts.families.clone() }
+        if svg_text_field(g,owner,css.prop.FONT_WEIGHT) is .Some(ts) { query.weight = ts.weight }
+        if svg_text_field(g,owner,css.prop.FONT_STYLE) is .Some(ts) { query.slant = ts.slant }
+        if svg_text_field(g,owner,css.prop.FONT_STRETCH) is .Some(ts) { query.stretch = ts.stretch }
+        if svg_text_field(g,owner,css.prop.DIRECTION) is .Some(ts) { opts.rtl = ts.direction is .Rtl }
+        if svg_text_field(g,owner,css.prop.LETTER_SPACING) is .Some(ts) { opts.letter_spacing = ts.letter_spacing }
+        if svg_text_field(g,owner,css.prop.WORD_SPACING) is .Some(ts) { opts.word_spacing = ts.word_spacing }
+        if text_of(g,owner) is .Some(ts) { opts.lang = ts.lang.clone() }
+        let face = db.select_language(query,32,opts.lang)
+        let drop = baseline_drop(g,part.node,db.metrics(face,part.pen.em))
+        let piece = base.own(w.text[from..to])
+        for span in db.label_spans(query,opts.lang,piece,opts.rtl) {
+            opts.rtl = span.rtl
+            let run = db.shape(piece[span.start..span.end],span.face,opts)
+            let width = run.width
+            runs.push(TextRun { run: move run, part: c.part, from: (from+span.start).to_u32(), to: (from+span.end).to_u32(), x, y: y+drop, first: i.to_u32() })
+            x += width
+        }
+        chunks[chunks.len()-1].last = runs.len()
+        i = j
+    }
+    chunks[chunks.len()-1].width = x-start
+    // Resolve a path's own textLength before anchoring, across tspan and font boundaries.
+    if chunks.len() == 1 && w.parts[chunks[0].part].path.is_none() { stretch_text(g,n,a,mut runs,mut chunks) }
+    for chunk in mut chunks {
+        let path = w.parts[chunk.part].path
+        if path.is_none() {
+            continue
+        }
+        let owner = if attr(g.d,path,"textLength").is_empty() { n } else { path }
+        let want = length(attr(g.d,owner,"textLength"),a.size.w,0.0)
+        if !(want > 0.0 && want.is_finite() && chunk.width > 0.0) { continue }
+        let count:u64 = 0
+        for k in chunk.first..chunk.last { count += runs[k].run.glyphs.len() }
+        let scale = if attr(g.d,owner,"lengthAdjust") == "spacingAndGlyphs" { want/chunk.width } else { 1.0 }
+        let spacing = if count > 1 { (want-chunk.width*scale)/(count-1).to_f32() } else { 0.0 }
+        let shift:f32 = 0.0
+        for k in chunk.first..chunk.last {
+            runs[k].x += shift
+            runs[k].scale = scale
+            runs[k].spacing = spacing
+            shift += runs[k].run.width*(scale-1.0) + spacing*runs[k].run.glyphs.len().to_f32()
+        }
+        chunk.width = want
+    }
+    // Anchors move whole chunks. In right-to-left text the start is on the right.
+    for c in chunks {
+        let node = w.parts[c.part].node
+        let rtl = if svg_text_field(g,node,css.prop.DIRECTION) is .Some(ts) { ts.direction is .Rtl } else { false }
+        let shift = match svg_inherited(g,node,css.prop.TEXT_ANCHOR,"text-anchor") {
+            "middle" => c.width/2.0
+            "end" => if rtl { 0.0 } else { c.width }
+            _ => if rtl { c.width } else { 0.0 }
+        }
+        for k in c.first..c.last { runs[k].x -= shift }
+    }
+    let chosen: Option<(u64,u64)> = if g.external { .None } else { svg_selected(g.d,n,p.cache.selection) }
+    // Gradients span the whole text's box.
+    let bounds = rect(0.0,0.0,0.0,0.0)
+    for r in runs {
+        let m = db.metrics(r.run.face,r.run.size)
+        let part = rect(r.x,r.y-m.ascent,r.run.width,m.ascent+m.descent)
+        bounds = if bounds.is_empty() { part } else { bounds.union(part) }
+    }
+    let guides: Map<u32,Guide> = Map.new()
+    for part in w.parts {
+        if part.path.is_some() && !guides.contains(part.path.ix) { guides.insert(part.path.ix,guide_of(g,part.path,a)) }
+    }
+    for r in runs {
+        let part = w.parts[r.part]
+        if part.hidden || part.path.is_none() { continue }
+        if guides.get_view(part.path.ix) is .Some(line) { paint_on_curve(mut p,mut db,g,part,r,line,depth,mut budget) }
+    }
+    for r in runs { if !w.parts[r.part].hidden && w.parts[r.part].path.is_none() { paint_text_run(mut p,mut db,g,n,w,r,bounds,chosen,depth,mut budget) } }
+}
+
+/// `textLength`: spread the difference between letters, or stretch the letters too.
+priv fn stretch_text(g: Svg, n: base.NodeId, a: Pen, mut runs: Vec<TextRun>, mut chunks: Vec<TextChunk>) {
+    let want = length(attr(g.d,n,"textLength"),a.size.w,0.0)
+    if want <= 0.0 || chunks.len() != 1 || runs.is_empty() || chunks[0].width <= 0.0 { return }
+    let glyphs: u32 = 0
+    for r in runs { glyphs += r.run.glyphs.len().to_u32() }
+    if glyphs < 2 || attr(g.d,n,"lengthAdjust") == "spacingAndGlyphs" { return }
+    let more = (want-chunks[0].width)/(glyphs-1).to_f32()
+    let shift: f32 = 0.0
+    for r in mut runs {
+        r.x += shift
+        for glyph in mut r.run.glyphs { glyph.advance += more }
+        r.run.width += more*r.run.glyphs.len().to_f32()
+        shift += more*r.run.glyphs.len().to_f32()
+    }
+    chunks[0].width = want
+}
+
+priv fn paint_text_run(mut p: Painter, mut db: fonts.FontDb, g: Svg, top: base.NodeId, w: TextWalk, r: TextRun, bounds: base.Rect, chosen: Option<(u64,u64)>, depth: u32, mut budget: u32) {
+    let part = w.parts[r.part]
+    let a = part.pen
+    let shadowed = false
+    if g.css is .Some(st) && node_style(g,part.node) is .Some(s) && s.text < st.texts.len() {
+        // Highlight shadows are behind the originating text shadows.
+        let id = css.style_id(st,part.node,.Selection)
+        if id < st.pool.len() && st.pool[id].text < st.texts.len() && resolved(st,id,css.prop.TEXT_SHADOW).is_some() && chosen is .Some(bytes) {
+            let selected = r.run.clone()
+            let left = r.x
+            selected.glyphs.clear()
+            for glyph in r.run.glyphs {
+                let raw = raw_byte(w,r,glyph.cluster.to_u64())
+                if raw >= bytes.0 && raw < bytes.1 { selected.glyphs.push(glyph) }
+                else if selected.glyphs.is_empty() { left += glyph.advance }
+            }
+            svg_shadows(mut p,mut db,selected,left,r.y,st.texts[st.pool[id].text].shadows)
+        }
+        shadowed = !st.texts[s.text].shadows.is_empty()
+        if shadowed { svg_shadows(mut p,mut db,r.run,r.x,r.y,st.texts[s.text].shadows) }
+    }
+    text_lines(mut p,g,top,part,r,false)
+    // Use the same outlines for shadow and ink. Keep labels in recorded
+    // output so the text is still searchable.
+    let stroked = (a.stroke.a > 0 || a.paint_stroke.is_some()) && a.width > 0.0
+    if a.paint_fill.is_none() && !stroked && (!shadowed || p.c.record) {
+        draw_label(mut p,mut db,r.run,w.text[r.from..r.to],r.x,r.y,with_alpha(a.fill,a.fill_alpha))
+    } else {
+        let q = raster.Path.new()
+        run_path(mut db,r.run,r.x,r.y,mut q)
+        svg_text_ink(mut p,mut db,g,part.node,a,q,bounds,depth,mut budget)
+    }
+    text_lines(mut p,g,top,part,r,true)
+}
+
+priv fn raw_byte(w: TextWalk, r: TextRun, cluster: u64) -> u64 {
+    let at = r.from.to_u64()+cluster
+    let i = r.first.to_u64()
+    let out: u64 = 0
+    while i < w.cells.len() && w.cells[i].at.to_u64() <= at { out = w.cells[i].raw.to_u64(); i += 1 }
+    out
+}
+
+/// `text-decoration` of the element and of those around it, up to the `text`.
+priv fn text_lines(mut p: Painter, g: Svg, top: base.NodeId, part: TextPart, r: TextRun, over: bool) {
+    let at = part.node
+    let steps: u32 = 0
+    while at.is_some() && steps < 64 {
+        if node_style(g,at) is .Some(s) && s.decoration.lines != 0 {
+            let t = max2(r.run.size/10.0,1.0)
+            let ink = with_alpha(part.pen.fill,part.pen.fill_alpha)
+            if over { if (s.decoration.lines & 4) != 0 { p.c.fill_rect(rect(r.x,r.y-r.run.size*0.3,r.run.width,t),ink) } }
+            else if (s.decoration.lines & 1) != 0 { p.c.fill_rect(rect(r.x,r.y+max2(t,1.0),r.run.width,t),ink) }
+        }
+        if at == top { break }
+        at = g.d.at(at).parent
+        steps += 1
+    }
+}

@@ -1,0 +1,391 @@
+namespace css
+
+@derive(Copy, Show)
+pub struct BadSelector {}
+pub struct SelectorList { priv items: Vec<Selector> = [] }
+/// A list that matches nothing.
+pub fn SelectorList.empty() -> SelectorList { SelectorList {} }
+
+/// Whether a DOM query at a fixed root depends only on the tree and
+/// attributes. Other tests can read state outside the mutation journal
+/// (for example, :target reads the current URL).
+pub fn SelectorList.tree_and_attributes(list: SelectorList) -> bool {
+    for s in list.items {
+        if !(s.pseudo is .None) { return false }
+        for c in s.parts {
+            for t in c.tests { if t.k != kw.SCOPE { return false } }
+        }
+    }
+    true
+}
+
+priv struct Selector {
+    parts: Vec<Compound> = []
+    pseudo: Pseudo = .None
+    spec: u32 = 0
+    contextual: bool = false
+    // Explicit :scope or a positive/negative list that exposes it.
+    anchored: bool = false
+    // Bit 0: reads the style attribute. Bit 1: a change could affect
+    // other nodes besides descendants. Accumulate while parsing, including
+    // decoded attribute names and surviving nested selector branches.
+    inline_deps: u8 = 0
+    /// Of an argument of `:has()`: a hash of its text, to remember answers by. 0 when they hang on more than
+    /// the tree and the one who asks. Of any other selector with `~` an even hash, to remember siblings by.
+    uid: u64 = 0
+}
+priv struct Compound {
+    comb: u8 = ' '
+    tag: str = ""
+    foreign_tag: str = ""
+    ns: str = "*"
+    universal: bool = false
+    id: str = ""
+    classes: Vec<str> = []
+    attrs: Vec<Attribute> = []
+    tests: Vec<TestSel> = []
+}
+priv struct Attribute { name: str, op: u8 = 0, val: str = "", fold: bool = false, explicit:bool = false }
+priv struct TestSel {
+    k: u16
+    arg: str = ""
+    ranges: Vec<str> = []
+    sub: SelectorList
+    a: i64 = 0
+    b: i64 = 1
+    /// Of `of S`: a hash of S, to remember counts by. 0 when its prefixes are declared elsewhere.
+    uid: u64 = 0
+}
+
+priv fn end_of(s: Src) -> u32 { (s.toks.len() - 1).to_u32() }
+
+pub fn parse_selector(text: str) -> SelectorList fails { BadSelector } {
+    selector_with_prefixes(text,Map.new())?
+}
+priv fn selector_with_prefixes(text: str, prefixes: Map<str,str>) -> SelectorList fails { BadSelector } {
+    let s = tokenize(text)
+    s.prefixes = prefixes.clone()
+    let list = selectors(s, 0, end_of(s), 0, false, false) ?? SelectorList {}
+    if list.items.is_empty() { fail BadSelector {} }
+    list
+}
+
+priv fn selectors(s: Src, start: u32, end: u32, depth: u32, forgiving: bool, relative: bool) -> Option<SelectorList> {
+    if depth > 16 { return .None }
+    let list = SelectorList {}
+    let a = start
+    loop {
+        let i = a
+        while i < end && !(s.toks[i].kind is .Comma) { i = skip_one(s, i, end) }
+        let one = complex_sel(s, a, i, depth, relative)
+        if move one is .Some(sel) {
+            // A plain push on an empty vector makes room for four. Most
+            // rules have one selector and one compound, both large records.
+            if i == end && list.items.is_empty() { list.items.reserve(1) }
+            list.items.push(move sel)
+        }
+        else if !forgiving { return .None }
+        if i >= end { break }
+        a = i + 1
+    }
+    .Some(move list)
+}
+
+priv fn attr_sel(s: Src, start: u32, end: u32) -> Option<Attribute> {
+    let i = start
+    skip_ws(s, mut i, end)
+    if i + 1 < end && is_delim(s, i + 1, '|') && !is_delim(s, i + 2, '=') {
+        if s.toks[i].kind is .Ident { let _ = namespace_name(s,tok_text(s,i))? }
+        else if !is_delim(s,i,'*') { return .None }
+        i += 2
+    } else if i < end && is_delim(s,i,'|') { i += 1 }
+    if i >= end || !(s.toks[i].kind is .Ident) { return .None }
+    let a = Attribute { name: to_lower(tok_text(s, i)) }
+    i += 1
+    skip_ws(s, mut i, end)
+    if i == end { return .Some(move a) }
+    a.op = s.toks[i].ch
+    if a.op is '~' | '|' | '^' | '$' | '*' { i += 1 }
+    if i >= end || !is_delim(s, i, '=') { return .None }
+    i += 1
+    skip_ws(s, mut i, end)
+    if i >= end || !(s.toks[i].kind is .Ident | .Str) { return .None }
+    a.val = tok_text(s, i)
+    a.fold = word_in("accept accept-charset align alink axis bgcolor charset checked clear codetype color compact declare defer dir direction disabled enctype face frame hreflang http-equiv lang language link media method multiple nohref noresize noshade nowrap readonly rel rev rules scope scrolling selected shape target text type valign valuetype vlink",a.name)
+    i += 1
+    skip_ws(s, mut i, end)
+    if i < end && s.toks[i].kind is .Ident && tok_kw(s, i) is kw.I | kw.S {
+        a.explicit = true
+        a.fold = tok_kw(s, i) == kw.I
+        i += 1
+        skip_ws(s, mut i, end)
+    }
+    if i != end { return .None }
+    .Some(move a)
+}
+
+priv fn coefficient(x: str) -> Option<i64> {
+    let v = std.num.parse_i64(x) ?? std.i64.MAX
+    if v < -2147483648 || v > 2147483647 { return .None }
+    .Some(v)
+}
+priv fn nth(s: Src, start: u32, end: u32, mut t: TestSel, d: u32) -> Option<bool> {
+    let i = start
+    let x = ""
+    while i < end {
+        if s.toks[i].kind is .Ident && tok_kw(s, i) == kw.OF { break }
+        if !(s.toks[i].kind is .Ws) { x.push(to_lower(span_text(s, i, i + 1))) }
+        i += 1
+    }
+    if i < end {
+        t.sub = selectors(s, i + 1, end, d + 1, false, false)?
+        if s.prefixes.is_empty() { t.uid = text_id(span_text(s, i + 1, end)) }
+    }
+    if x == "odd" || x == "even" {
+        t.a = 2
+        t.b = if x == "even" { 0 } else { 1 }
+    } else if (try x.find("n")).ok() is .Some(j) {
+        t.a = if j == 0 || x[0..j] == "+" { 1 } else if x[0..j] == "-" { -1 } else { coefficient(x[0..j])? }
+        t.b = if j + 1 == x.len() { 0 } else if x.byte(j + 1) == '+' { coefficient(x[j + 2..])? } else if x.byte(j + 1) == '-' { coefficient(x[j + 1..])? } else { return .None }
+    } else { t.b = coefficient(x)? }
+    .Some(true)
+}
+
+priv fn pseudo_sel(s: Src, mut i: u32, end: u32, d: u32, mut c: Compound, mut sel: Selector) -> Option<bool> {
+    i += 1
+    let double = i < end && s.toks[i].kind is .Colon
+    if double { i += 1 }
+    if i >= end || !(s.toks[i].kind is .Ident | .Func) { return .None }
+    let k = tok_kw(s, i)
+    let func = s.toks[i].kind is .Func
+    if k is kw.SLOTTED | kw.PART && !double { return .None }
+    let start = i + 1
+    i = skip_one(s, i, end)
+    let stop = if func { inner_end(s, i) } else { i }
+    if (double || k is kw.BEFORE | kw.AFTER | kw.FIRST_LINE | kw.FIRST_LETTER) && !(k is kw.SLOTTED | kw.PART) {
+        if func || !(sel.pseudo is .None) { return .None }
+        sel.pseudo = match k {
+            _ if k == 0 && to_lower(tok_text(s, start - 1)) == "-webkit-scrollbar" => .Scrollbar
+            kw.BEFORE => .Before
+            kw.AFTER => .After
+            kw.FIRST_LINE => .FirstLine
+            kw.FIRST_LETTER => .FirstLetter
+            kw.PLACEHOLDER | kw.WEBKIT_INPUT_PLACEHOLDER => .Placeholder
+            kw.MARKER => .Marker
+            kw.DETAILS_CONTENT => .DetailsContent
+            kw.SELECTION => .Selection
+            kw.BACKDROP => .Backdrop
+            kw.FILE_SELECTOR_BUTTON | kw.WEBKIT_FILE_UPLOAD_BUTTON => .FileSelectorButton
+            // Any other name with this prefix is valid, so that the rest of a list counts, and matches nothing.
+            _ if to_lower(tok_text(s, start - 1)).starts_with("-webkit-") && k != kw.WEBKIT_AUTOFILL => .Vendor
+            _ => return .None
+        }
+        sel.spec += 1
+        return .Some(true)
+    }
+    if sel.pseudo is .Vendor | .Scrollbar {
+        // States of a part that isn't drawn on its own here, such as a scroll bar's.
+        if double || func || !word_in("horizontal vertical start end increment decrement single-button double-button no-button corner-present window-inactive hover active focus enabled disabled", to_lower(tok_text(s, start - 1))) { return .None }
+        sel.pseudo = .Vendor
+        return .Some(true)
+    }
+    if !func {
+        let name = to_lower(tok_text(s, start - 1))
+        if name == "-webkit-any-link" { k = kw.ANY_LINK } else if name == "-webkit-full-screen" { k = kw.FULLSCREEN }
+    }
+    let t = TestSel { k, sub: SelectorList {} }
+    let score: u32 = 256
+    if func {
+        if stop <= start { return .None }
+        match k {
+            kw.IS | kw.WHERE | kw.NOT | kw.HAS | kw.MATCHES | kw.WEBKIT_ANY | kw.HOST | kw.HOST_CONTEXT | kw.SLOTTED => {
+                t.sub = selectors(s, start, stop, d + 1, k is kw.IS | kw.WHERE, k == kw.HAS)?
+                if k is kw.WHERE | kw.IS {
+                    t.sub.items.retain { sub => sub.pseudo is .None }
+                }
+                if k == kw.HAS {
+                    for sub in t.sub.items {
+                        if !(sub.pseudo is .None) { return .None }
+                        for part in sub.parts { if has_relative_test(part) { return .None } }
+                    }
+                }
+                if k is kw.HOST | kw.HOST_CONTEXT | kw.SLOTTED {
+                    if t.sub.items.len() != 1 || t.sub.items[0].parts.len() != 1 || !(t.sub.items[0].pseudo is .None) { return .None }
+                }
+                if !(k is kw.HOST | kw.HOST_CONTEXT) { score = if k == kw.SLOTTED { 1 } else { 0 } }
+            }
+            kw.NTH_CHILD | kw.NTH_LAST_CHILD | kw.NTH_OF_TYPE | kw.NTH_LAST_OF_TYPE => { nth(s, start, stop, mut t, d)? }
+            kw.LANG => {
+                let j = start
+                loop {
+                    skip_ws(s,mut j,stop)
+                    if j >= stop || !(s.toks[j].kind is .Ident | .Str) { return .None }
+                    t.ranges.push(to_lower(tok_text(s,j)))
+                    j += 1
+                    skip_ws(s,mut j,stop)
+                    if j == stop { break }
+                    if !eat_comma(s,mut j,stop) { return .None }
+                }
+            }
+            kw.DIR => {
+                let j = start
+                skip_ws(s,mut j,stop)
+                if j >= stop || !(s.toks[j].kind is .Ident) || j + 1 != end_trim(s,j,stop) { return .None }
+                t.arg = to_lower(tok_text(s,j))
+            }
+            kw.PART => {
+                if crosses(c,kw.PART) || crosses(c,kw.SLOTTED) { return .None }
+                let names:Vec<str> = []
+                for j in start..stop {
+                    if s.toks[j].kind is .Ws { continue }
+                    if !(s.toks[j].kind is .Ident) { return .None }
+                    names.push(tok_text(s,j))
+                }
+                if names.is_empty() { return .None }
+                t.arg = std.text.join(names," ")
+                score = 1
+            }
+            _ => return .None
+        }
+        let mx: u32 = 0
+        for sub in t.sub.items {
+            mx = std.num.max(mx, sub.spec)
+            sel.inline_deps |= sub.inline_deps
+            if k is kw.IS | kw.WHERE | kw.NOT && sub.anchored { sel.anchored = true }
+        }
+        if k != kw.WHERE { score += mx }
+    } else {
+        match k {
+            kw.ROOT | kw.SCOPE | kw.HAS_SLOTTED | kw.EMPTY | kw.TARGET | kw.DEFINED | kw.HOST | kw.LINK | kw.VISITED | kw.ANY_LINK |
+            kw.HOVER | kw.FOCUS | kw.ACTIVE | kw.FOCUS_WITHIN | kw.FOCUS_VISIBLE | kw.ENABLED | kw.DISABLED | kw.CHECKED |
+            kw.DEFAULT | kw.INDETERMINATE | kw.REQUIRED | kw.OPTIONAL | kw.VALID | kw.INVALID | kw.USER_VALID | kw.USER_INVALID |
+            kw.IN_RANGE | kw.OUT_OF_RANGE | kw.READ_ONLY | kw.READ_WRITE | kw.PLACEHOLDER_SHOWN | kw.AUTOFILL | kw.WEBKIT_AUTOFILL |
+            kw.OPEN | kw.MODAL | kw.POPOVER_OPEN | kw.FULLSCREEN | kw.WEBKIT_FULL_SCREEN | kw.FIRST_CHILD | kw.LAST_CHILD | kw.ONLY_CHILD |
+            kw.FIRST_OF_TYPE | kw.LAST_OF_TYPE | kw.ONLY_OF_TYPE => {}
+            _ => return .None
+        }
+    }
+    if !(k is kw.LINK | kw.ANY_LINK | kw.VISITED | kw.ROOT | kw.HOVER | kw.ACTIVE | kw.FOCUS | kw.DEFINED) { sel.contextual = true }
+    if k is kw.HAS | kw.NTH_CHILD | kw.NTH_LAST_CHILD | kw.SLOTTED | kw.PART { sel.inline_deps |= 2 }
+    if k == kw.SCOPE { sel.anchored = true }
+    sel.spec += score
+    if c.tests.is_empty() && i == end { c.tests.reserve(1) }
+    c.tests.push(move t)
+    .Some(true)
+}
+
+priv fn complex_sel(s: Src, start: u32, end: u32, d: u32, relative: bool) -> Option<Selector> {
+    let i = start
+    let sel = Selector { anchored:relative }
+    skip_ws(s, mut i, end)
+    if i >= end || end - i > 4096 { return .None }
+    let later = false
+    if relative { sel.parts.push(Compound { tests: [TestSel { k: kw.SCOPE, sub: SelectorList {} }] }) }
+    while i < end {
+        if sel.parts.len() >= 64 || !(sel.pseudo is .None) { return .None }
+        let c = Compound {}
+        if s.toks[i].ch is '>' | '+' | '~' {
+            if sel.parts.is_empty() { return .None }
+            c.comb = s.toks[i].ch
+            if c.comb != '>' { sel.contextual = true; sel.inline_deps |= 2 }
+            if c.comb == '~' { later = true }
+            i += 1
+            skip_ws(s, mut i, end)
+        }
+        let a = i
+        let qualified = false
+        if i + 1 < end && is_delim(s, i + 1, '|') {
+            if s.toks[i].kind is .Ident { c.ns = namespace_name(s,tok_text(s,i))? }
+            else if !is_delim(s,i,'*') { return .None }
+            i += 2
+            qualified = true
+        } else if i < end && is_delim(s, i, '|') {
+            c.ns = ""
+            i += 1
+            qualified = true
+        } else if !s.prefixes.is_empty() { c.ns = namespace_name(s,"")? }
+        if qualified && (i >= end || (!(s.toks[i].kind is .Ident) && !is_delim(s,i,'*'))) { return .None }
+        if i < end && s.toks[i].kind is .Ident {
+            let original = tok_text(s,i)
+            c.tag = to_lower(original)
+            if original != c.tag { c.foreign_tag = move original }
+            sel.spec += 1
+            i += 1
+        } else if i < end && is_delim(s, i, '*') { c.universal = true; i += 1 }
+        while i < end && !(s.toks[i].kind is .Ws) && !(s.toks[i].ch is '>' | '+' | '~') {
+            if !(sel.pseudo is .None) && !(sel.pseudo is .Vendor | .Scrollbar && s.toks[i].kind is .Colon) { return .None }
+            match s.toks[i].kind {
+                .Delim if is_delim(s,i,'&') => {
+                    sel.anchored = true
+                    c.tests.push(TestSel { k:kw.SCOPE,sub:SelectorList {} })
+                    i += 1
+                }
+                .HashId => {
+                    let id = tok_text(s, i)
+                    if c.id != "" && c.id != id { c.attrs.push(Attribute { name: "id", op: '=', val: c.id.clone() }) }
+                    c.id = move id
+                    sel.spec += 65536
+                    i += 1
+                }
+                .Delim if is_delim(s, i, '.') => {
+                    i += 1
+                    if i >= end || !(s.toks[i].kind is .Ident) { return .None }
+                    if i+1 == end && c.classes.is_empty() { c.classes.reserve(1) }
+                    c.classes.push(tok_text(s, i))
+                    sel.spec += 256
+                    i += 1
+                }
+                .LBrk => {
+                    let z = skip_one(s, i, end)
+                    // The end of the text closes what is still open.
+                    let shut = s.toks[z - 1].kind is .RBrk
+                    if !shut && z != end_of(s) { return .None }
+                    let attr = attr_sel(s, i + 1, if shut { z - 1 } else { z })?
+                    if attr.name == "style" { sel.inline_deps |= 1 }
+                    c.attrs.push(move attr)
+                    i = z
+                    sel.spec += 256
+                }
+                .Colon => { pseudo_sel(s, mut i, end, d, mut c, mut sel)? }
+                _ => return .None
+            }
+        }
+        if i == a { return .None }
+        skip_ws(s, mut i, end)
+        if i == end && sel.parts.is_empty() { sel.parts.reserve(1) }
+        sel.parts.push(move c)
+    }
+    if relative && s.prefixes.is_empty() && !scoped_inside(sel) { sel.uid = text_id(span_text(s,start,end)) }
+    if !relative && later && s.prefixes.is_empty() { sel.uid = text_id(span_text(s,start,end)) ^ 1 }
+    .Some(move sel)
+}
+
+/// Whether something in an argument looks at who asks, beside the way up to there.
+priv fn scoped_inside(s:Selector) -> bool {
+    for i in 1..s.parts.len() { if scoped_part(s.parts[i]) { return true } }
+    false
+}
+priv fn scoped_part(c:Compound) -> bool {
+    for t in c.tests {
+        if t.k is kw.SCOPE | kw.HOST | kw.HOST_CONTEXT { return true }
+        for sub in t.sub.items { for part in sub.parts { if t.k != kw.HAS && scoped_part(part) { return true } } }
+        if t.k == kw.HAS { for sub in t.sub.items { if scoped_inside(sub) { return true } } }
+    }
+    false
+}
+@overflow(wrap)
+priv fn text_id(text:str) -> u64 {
+    let h:u64 = 14695981039346656037
+    let b:[u8] = text
+    for x in b { h = (h ^ x.to_u64()) * 1099511628211 }
+    h | 1
+}
+priv fn has_relative_test(c:Compound) -> bool {
+    for t in c.tests {
+        if t.k == kw.HAS { return true }
+        for sub in t.sub.items {
+            for part in sub.parts { if has_relative_test(part) { return true } }
+        }
+    }
+    false
+}

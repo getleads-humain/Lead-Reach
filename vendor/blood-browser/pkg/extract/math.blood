@@ -1,0 +1,165 @@
+namespace extract
+
+priv fn script_math(mut k: Walk, doc: dom.Document, n: base.NodeId) {
+    let kind: view str = attr_or(doc, n, base.atom.TYPE)
+    if kind.starts_with("math/tex") && !k.mute {
+        put_tex(mut k.w, doc.text_content(n), has_decl(kind, "mode=display"))
+    }
+}
+
+priv fn find_math(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() {
+        if d.nodes[at.ix].ns is .MathMl || d.atoms.text(d.nodes[at.ix].name) == "math" { return at }
+        at = d.next_in(at, n)
+    }
+    base.NO_NODE
+}
+
+priv fn hidden_math(doc: dom.Document, n: base.NodeId) -> base.NodeId {
+    if attr_or(doc, n, base.atom.CLASS).contains("mwe-math-mathml") { return find_math(doc, n) }
+    base.NO_NODE
+}
+
+priv fn math_block(k: Walk, doc: dom.Document, n: base.NodeId) -> bool {
+    let at = n
+    for _ in 0..5 {
+        if at.is_none() { break }
+        if attribute(doc, at, "display") == "block" || attribute(doc, at, "display") == "true" || flags_of(doc, at, k.known) & CF_MATH_DISPLAY != 0 { return true }
+        at = doc.nodes[at.ix].parent
+    }
+    false
+}
+
+priv fn put_math(mut w: Out, doc: dom.Document, n: base.NodeId, block: bool) {
+    let at = doc.next_in(n, n)
+    while at.is_some() {
+        if doc.atoms.text(doc.nodes[at.ix].name) == "annotation" && has_decl(attribute(doc, at, "encoding"), "tex") {
+            put_tex(mut w, doc.text_content(at), block)
+            return
+        }
+        at = doc.next_in(at, n)
+    }
+    let alt: view str = attribute(doc, n, "alttext")
+    if !alt.is_empty() { put_tex(mut w, alt, block); return }
+    put_tex(mut w, mathml(doc, n), block)
+}
+
+priv fn put_tex(mut w: Out, tex: str, block: bool) {
+    let v = tex.trim()
+    if v.is_empty() { return }
+    if block && w.flat is .No {
+        brk(mut w, BR_BLANK)
+        raw(mut w, r"$$")
+        for line in v.lines() {
+            if line.trim_view().is_empty() { continue }
+            brk(mut w, BR_LINE)
+            raw(mut w, line)
+        }
+        brk(mut w, BR_LINE)
+        raw(mut w, r"$$")
+        brk(mut w, BR_BLANK)
+    } else {
+        let single = collapse(v)
+        if w.flat is .Cell { single = single.replace("|", r"\|") }
+        raw(mut w, r"$")
+        raw(mut w, single)
+        raw(mut w, r"$")
+    }
+}
+
+priv fn enter_mjx(mut k: Walk, doc: dom.Document, n: base.NodeId) -> bool {
+    if k.mute { return false }
+    let m = find_math(doc, n)
+    let display = math_block(k, doc, n)
+    if m.is_some() {
+        put_math(mut k.w, doc, m, display)
+    } else {
+        put_tex(mut k.w, attribute(doc, n, "data-tex"), display)
+    }
+    false
+}
+
+/// Emit the presentation tree without recursing, using siblings as argument boundaries.
+@derive(Copy)
+priv struct MathFrame { n: base.NodeId, index: u64 = 0 }
+
+priv fn mathml(d: dom.Document, root: base.NodeId) -> str {
+    let stack: Vec<MathFrame> = []
+    let out = std.bytes.Bytes.new()
+    let at = root
+    loop {
+        if at.is_none() {
+            if stack.len() == 0 { break }
+            let n = stack[stack.len()-1].n
+            stack.truncate(stack.len()-1)
+            let tag: view str = d.atoms.text(d.nodes[n.ix].name)
+            if tag == "msqrt" || tag == "mfrac" || tag == "mtext" || tag == "msup" || tag == "msub" || tag == "msubsup" || tag == "mover" || tag == "munder" || tag == "munderover" {
+                out.push_str("}")
+            } else if tag == "mfenced" { out.push_str(")") }
+            else if tag == "mtable" { out.push_str(r"\end{matrix}") }
+            if stack.len() == 0 { break }
+            at = d.nodes[n.ix].next
+            continue
+        }
+        let x: view dom.Node = d.nodes[at.ix]
+        if x.kind is .Text | .CData {
+            let v: view str = x.text.trim_view()
+            if v == "×" { out.push_str(r"\times ") }
+            else if v == "−" { out.push_str("-") }
+            else if v == "∞" { out.push_str(r"\infty ") }
+            else if v == "∑" { out.push_str(r"\sum ") }
+            else if v == "≤" { out.push_str(r"\le ") }
+            else if v == "≥" { out.push_str(r"\ge ") }
+            else {
+                // On their own these group, comment or align in TeX.
+                let text_mode = stack.len() > 0 && d.atoms.text(d.nodes[stack[stack.len()-1].n.ix].name) == "mtext"
+                for c in std.bytes.of_str(v).view_of() {
+                    if text_mode {
+                        if c == '\\' { out.push_str(r"\textbackslash ") }
+                        else if c is '^' | '~' { out.push_byte('\\'); out.push_byte(c); out.push_str("{}") }
+                        else {
+                            if c is '{' | '}' | '%' | '#' | '&' | '_' | '$' { out.push_byte('\\') }
+                            out.push_byte(c)
+                        }
+                    } else if c == '\\' { out.push_str(r"\backslash{}") }
+                    else if c == '^' { out.push_str(r"\hat{\phantom{0}}") }
+                    else if c == '~' { out.push_str(r"\tilde{\phantom{0}}") }
+                    else {
+                        if c is '{' | '}' | '%' | '#' | '&' | '_' | '$' { out.push_byte('\\') }
+                        out.push_byte(c)
+                    }
+                }
+            }
+        } else if x.kind is .Element {
+            let tag: view str = d.atoms.text(x.name)
+            if tag == "annotation" || tag == "annotation-xml" { at = x.next; continue }
+            if stack.len() > 0 {
+                let j = stack.len()-1
+                let parent: view str = d.atoms.text(d.nodes[stack[j].n.ix].name)
+                let i = stack[j].index
+                stack[j].index += 1
+                if i > 0 {
+                    if parent == "mfrac" { out.push_str("}{") }
+                    else if parent == "msup" || parent == "mover" { out.push_str("^{") }
+                    else if parent == "msub" || parent == "munder" { out.push_str("_{") }
+                    else if parent == "msubsup" || parent == "munderover" { out.push_str(if i == 1 { "_{" } else { "}^{" }) }
+                    else if parent == "mtable" { out.push_str(r" \\ ") }
+                    else if parent == "mtr" { out.push_str(" & ") }
+                    else if parent == "mfenced" { out.push_str(",") }
+                }
+            }
+            if tag == "msqrt" { out.push_str(r"\sqrt{") }
+            else if tag == "mfrac" { out.push_str(r"\frac{") }
+            else if tag == "mtext" { out.push_str(r"\text{") }
+            else if tag == "mtable" { out.push_str(r"\begin{matrix}") }
+            else if tag == "mfenced" { out.push_str("(") }
+            stack.push(MathFrame { n: at })
+            at = x.first
+            continue
+        }
+        if stack.len() == 0 { break }
+        at = x.next
+    }
+    out.into_str_lossy()
+}

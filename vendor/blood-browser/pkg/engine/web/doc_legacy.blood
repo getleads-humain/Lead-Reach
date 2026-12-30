@@ -1,0 +1,350 @@
+/// What old scripts still ask of a document, its elements and its events, answered from what the page has.
+namespace web
+
+// -- The document ---------------------------------------------------------------------------------
+/// From the response, else now. In local time, as the standard wants it.
+pub fn Document_last_modified(rt: js.Runtime, this: base.NodeId) -> str {
+    let at = if this == rt.host.doc.root { rt.host.doc.modified } else { 0.0 }
+    let t = js.date.local_time(if at != 0.0 { at } else { rt.host.io.now_ms() }, rt.date_zone)
+    if !t.is_finite() { return "01/01/1970 00:00:00" }
+    let p = js.date.parts(t.to_i64())
+    "${two(p.month + 1)}/${two(p.day)}/${p.year} ${two(p.hour)}:${two(p.minute)}:${two(p.second)}"
+}
+priv fn two(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn Document_prerendering() -> bool { false }
+pub fn Document_was_discarded() -> bool { false }
+pub fn Document_webkit_hidden(rt: js.Runtime, this: base.NodeId) -> bool { Document_hidden(rt, this) }
+pub fn Document_webkit_visibility_state(rt: js.Runtime, this: base.NodeId) -> DocumentVisibilityState { Document_visibility_state(rt, this) }
+pub fn Document_xml_encoding() -> Option<str> { .None }
+pub fn Document_xml_version(d: dom.Document, this: base.NodeId) -> Option<str> { if d.is_html(this) { .None } else { .Some("1.0") } }
+pub fn Document_xml_standalone() -> bool { false }
+pub fn Document_root_element(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let n = Document_document_element(d, this)
+    if n.is_some() && d.at(n).ns is .Svg && d.at(n).name == base.atom.SVG { n } else { base.NO_NODE }
+}
+pub fn Document_applets(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_html_collection(mut rt, HTMLCollection {}) }
+pub fn Document_clear() {}
+pub fn Document_capture_events() {}
+pub fn Document_release_events() {}
+pub fn Window_capture_events() {}
+pub fn Window_release_events() {}
+/// `document.designMode`: the whole document is one editing host.
+pub fn Document_design_mode(d: dom.Document, this: base.NodeId) -> str { if d.at(this).flags & dom.F_DESIGN_MODE != 0 { "on" } else { "off" } }
+pub fn Document_set_design_mode(mut rt: js.Runtime, this: base.NodeId, v: str) {
+    let v = lower(v)
+    if v is "on" | "off" { html_flag(mut rt.host.doc, this, dom.F_DESIGN_MODE, v == "on") }
+}
+
+// -- Storage access: a page's cookies and storage are its own site's here, so it always has them --
+pub fn Document_has_storage_access() -> js.Value { js.TRUE }
+pub fn Document_request_storage_access(types: js.Value) -> js.Value { js.UNDEFINED }
+pub fn Document_has_unpartitioned_cookie_access() -> js.Value { js.TRUE }
+pub fn Document_request_storage_access_for(mut rt: js.Runtime, requested_origin: str) -> js.Value fails { js.Throw } {
+    fail win_error(mut rt, "NotAllowedError", "requestStorageAccessFor not allowed")
+}
+
+// -- document.all: a list, a function, and to a script that asks what it is, nothing -------------
+pub struct HTMLAllCollection { f: Found = Found {} }
+pub fn Document_all(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_html_all_collection(mut rt, HTMLAllCollection { f: Found { kind: .Tag, root: this, any_name: true } }) }
+pub fn HTMLAllCollection_length(mut rt: js.Runtime, this: Handle) -> u32 { length_of(rt.host.doc, mut rt.host.view.labels, mut rt.host.slots.html_all_collection.at[this.ix].f) }
+pub fn HTMLAllCollection_indexed_get(mut rt: js.Runtime, this: Handle, i: u32) -> base.NodeId { item_of(rt.host.doc, mut rt.host.view.labels, mut rt.host.slots.html_all_collection.at[this.ix].f, i) }
+priv fn all_named(mut rt: js.Runtime, this: Handle, name: str) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    if name.is_empty() { return out }
+    refind(rt.host.doc, mut rt.host.view.labels, mut rt.host.slots.html_all_collection.at[this.ix].f)
+    for n in rt.host.slots.html_all_collection.at[this.ix].f.items {
+        let e: view dom.Node = rt.host.doc.nodes[n.ix]
+        if e.id != base.NO_ATOM && rt.host.doc.atoms.text(e.id) == name { out.push(n); continue }
+        if html_tag(rt.host.doc, n) is "a" | "button" | "embed" | "form" | "frame" | "frameset" | "iframe" | "img" | "input" | "map" | "meta" | "object" | "select" | "textarea"
+            && ha(rt.host.doc, n, "name") == name { out.push(n) }
+    }
+    out
+}
+pub fn HTMLAllCollection_named_item(mut rt: js.Runtime, this: Handle, name: str) -> Option<js.Value> {
+    let found = all_named(mut rt, this, name)
+    if found.is_empty() { return .None }
+    if found.len() == 1 { return .Some(wrap_node(mut rt, found[0])) }
+    let h = add_html_collection(mut rt, HTMLCollection { f: Found { items: move found } })
+    .Some(wrap_html_collection(mut rt, h))
+}
+pub fn HTMLAllCollection_named_keys(rt: js.Runtime, this: Handle) -> Vec<str> { [] }
+pub fn HTMLAllCollection_item(mut rt: js.Runtime, this: Handle, name: Option<str>) -> js.Value {
+    let .Some(name) = name else { return js.NULL }
+    let i = std.num.parse_u32(name) ?? NO_SLOT
+    if i != NO_SLOT && "$i" == name { let n = HTMLAllCollection_indexed_get(mut rt, this, i); return wrap_node(mut rt, n) }
+    HTMLAllCollection_named_item(mut rt, this, name) ?? js.NULL
+}
+/// `document.all('name')`. Not for a test's bare object of the class.
+pub fn all_call(mut rt: js.Runtime, f: js.Value, args: [js.Value]) -> js.Value fails { js.Throw } {
+    let r = unwrap(rt, f)
+    if args.is_empty() || (r.cls == 0 && args[0].is_string() && rt.str_len(args[0]) == 0) { return js.NULL }
+    if r.cls == 0 { return js.UNDEFINED }
+    let name = rt.to_text(args[0])?
+    HTMLAllCollection_item(mut rt, Handle { ix: r.ix }, .Some(name))
+}
+
+// -- queryCommand*: what the selection looks like, for editors that light up their buttons --------
+/// The element whose style tells the state: the one the selection starts in.
+priv fn command_place(rt: js.Runtime) -> base.NodeId {
+    let h = selected(rt)
+    if h.is_none() { return base.NO_NODE }
+    let r = range_at(rt, h)
+    let n = r.start.node
+    if text_node(rt.host.doc, n) { n = rt.host.doc.at(n).parent }
+    n
+}
+priv fn command_known(name: str) -> bool {
+    match name {
+        "backcolor" | "bold" | "copy" | "createlink" | "cut" | "defaultparagraphseparator" | "delete" | "fontname" | "fontsize" | "forecolor" | "formatblock" |
+        "forwarddelete" | "hilitecolor" | "indent" | "inserthorizontalrule" | "inserthtml" | "insertimage" | "insertlinebreak" | "insertorderedlist" |
+        "insertparagraph" | "inserttext" | "insertunorderedlist" | "italic" | "justifycenter" | "justifyfull" | "justifyleft" | "justifyright" | "outdent" | "paste" |
+        "redo" | "removeformat" | "selectall" | "strikethrough" | "stylewithcss" | "subscript" | "superscript" | "underline" | "undo" | "unlink" => true
+        _ => false
+    }
+}
+pub fn Document_query_command_enabled(mut rt: js.Runtime, this: base.NodeId, command: str) -> bool {
+    let name = lower(command)
+    if this != rt.host.doc.root || !command_known(name) { return false }
+    if name == "selectall" { return true }
+    let picked = Selection_range_count(rt, NO_HANDLE) != 0 && !Selection_is_collapsed(rt, NO_HANDLE)
+    if name == "copy" { return picked }
+    if edit_place(rt).is_none() { return false }
+    name != "cut" || picked
+}
+pub fn Document_query_command_indeterm(rt: js.Runtime, this: base.NodeId, command: str) -> bool { false }
+pub fn Document_query_command_state(mut rt: js.Runtime, this: base.NodeId, command: str) -> bool {
+    let name = lower(command)
+    if this != rt.host.doc.root || edit_place(rt).is_none() { return false }
+    let n = command_place(rt)
+    if n.is_none() { return false }
+    rt.host.ensure_style()
+    match name {
+        "bold" => (std.num.parse_u32(command_css(rt.host, n, "font-weight")) ?? 400) >= 600
+        "italic" => command_css(rt.host, n, "font-style") is "italic" | "oblique"
+        "underline" | "strikethrough" => {
+            let want = if name == "underline" { "underline" } else { "line-through" }
+            let at = n
+            while at.is_some() && rt.host.doc.at(at).kind is .Element {
+                if command_css(rt.host, at, "text-decoration-line").contains(want) { return true }
+                at = rt.host.doc.at(at).parent
+            }
+            false
+        }
+        "subscript" => command_css(rt.host, n, "vertical-align") == "sub"
+        "superscript" => command_css(rt.host, n, "vertical-align") == "super"
+        "justifyleft" => command_css(rt.host, n, "text-align") is "left" | "start"
+        "justifyright" => command_css(rt.host, n, "text-align") is "right" | "end"
+        "justifycenter" => command_css(rt.host, n, "text-align") == "center"
+        "justifyfull" => command_css(rt.host, n, "text-align") == "justify"
+        "insertorderedlist" => within_tag(rt.host.doc, n, "ol")
+        "insertunorderedlist" => within_tag(rt.host.doc, n, "ul")
+        _ => false
+    }
+}
+priv fn command_css(h: Host, n: base.NodeId, name: str) -> str { css.computed_text(h.view.styles, n, .None, name) }
+priv fn within_tag(d: dom.Document, n: base.NodeId, tag: str) -> bool {
+    let at = n
+    while at.is_some() {
+        if html_tag(d, at) == tag { return true }
+        if ElementContentEditable_content_editable(d, at) == "true" { return false }
+        at = d.at(at).parent
+    }
+    false
+}
+pub fn Document_query_command_value(mut rt: js.Runtime, this: base.NodeId, command: str) -> str {
+    let name = lower(command)
+    if !command_known(name) { return "" }
+    match name {
+        "bold" | "italic" | "underline" | "strikethrough" | "subscript" | "superscript" | "justifyleft" | "justifyright" | "justifycenter" | "justifyfull" | "insertorderedlist" | "insertunorderedlist" =>
+            return if Document_query_command_state(mut rt, this, command) { "true" } else { "false" }
+        "fontname" | "fontsize" | "forecolor" | "backcolor" | "hilitecolor" | "formatblock" => {}
+        _ => return ""
+    }
+    let n = command_place(rt)
+    if this != rt.host.doc.root || edit_place(rt).is_none() || n.is_none() { return "" }
+    rt.host.ensure_style()
+    match name {
+        "fontname" => command_css(rt.host, n, "font-family")
+        "forecolor" => command_css(rt.host, n, "color")
+        "backcolor" | "hilitecolor" => command_css(rt.host, n, "background-color")
+        "fontsize" => {
+            let px = css_px(rt.host, n, css.prop.FONT_SIZE)
+            let size: u32 = 1
+            let steps: [f32; 6] = [13.0, 16.0, 18.0, 24.0, 32.0, 48.0]
+            for step in steps { if px >= step - 0.5 { size += 1 } }
+            "$size"
+        }
+        _ => {
+            let at = n
+            while at.is_some() && rt.host.doc.at(at).kind is .Element {
+                if ElementContentEditable_content_editable(rt.host.doc, at) == "true" { return "" }
+                let tag: view str = html_tag(rt.host.doc, at)
+                if tag is "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre" | "address" | "blockquote" | "div" { return base.own(tag) }
+                at = rt.host.doc.at(at).parent
+            }
+            ""
+        }
+    }
+}
+
+// -- Elements -------------------------------------------------------------------------------------
+pub fn Element_scroll_into_view_if_needed(mut rt: js.Runtime, this: base.NodeId, center: bool) {
+    rt.host.ensure_layout()
+    if rt.host.box_of(this) is .Some(b) {
+        let s = rt.host.view.scroll
+        let v = rt.host.view.size
+        if b.x >= s.x && b.y >= s.y && b.x + b.w <= s.x + v.w && b.y + b.h <= s.y + v.h && !within_scroller(rt.host, this) { return }
+    }
+    let to: ScrollLogicalPosition = if center { .Center } else { .Nearest }
+    scroll_into_view(mut rt.host, this, to, to, false)
+    let _ = scroll_done(mut rt)
+}
+priv fn within_scroller(h: Host, n: base.NodeId) -> bool {
+    let at = h.doc.at(n).parent
+    while at.is_some() && h.doc.at(at).kind is .Element {
+        if at != h.doc.find(h.doc.root, base.atom.BODY) && command_css(h, at, "overflow-y") is "auto" | "scroll" | "hidden" { return true }
+        at = h.doc.at(at).parent
+    }
+    false
+}
+pub fn HTMLInputElement_webkit_entries(mut rt: js.Runtime) -> js.Value { rt.new_array([]) }
+pub fn HTMLMarqueeElement_start() {}
+pub fn HTMLMarqueeElement_stop() {}
+pub fn HTMLObjectElement_content_document(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } { if rt.host.view.frames.contains(this.ix) { frame_doc(mut rt, this)? } else { js.NULL } }
+pub fn HTMLObjectElement_content_window(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } { if rt.host.view.frames.contains(this.ix) { frame_window(mut rt, this)? } else { js.NULL } }
+priv fn svg_document(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } {
+    let .Some(id) = rt.host.view.frames.lookup(this.ix) else { return js.NULL }
+    if frame_tree(rt.host, id).content_type != "image/svg+xml" { return js.NULL }
+    frame_doc(mut rt, this)?
+}
+pub fn HTMLObjectElement_get_svg_document(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } { svg_document(mut rt, this)? }
+pub fn HTMLEmbedElement_get_svg_document(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } { svg_document(mut rt, this)? }
+
+pub fn HTMLVideoElement_request_video_frame_callback(mut rt: js.Runtime, callback: js.Value) -> u32 {
+    rt.host.html_api.frame_calls += 1
+    rt.host.html_api.frame_calls
+}
+pub fn HTMLVideoElement_cancel_video_frame_callback(handle: u32) {}
+pub fn HTMLVideoElement_webkit_decoded_frame_count() -> u32 { 0 }
+pub fn HTMLVideoElement_webkit_dropped_frame_count() -> u32 { 0 }
+pub fn HTMLMediaElement_webkit_audio_decoded_byte_count() -> u32 { 0 }
+pub fn HTMLMediaElement_webkit_video_decoded_byte_count() -> u32 { 0 }
+pub fn HTMLMediaElement_sink_id() -> str { "" }
+pub fn HTMLMediaElement_set_sink_id(mut rt: js.Runtime, sink_id: str) -> js.Value fails { js.Throw } {
+    if sink_id == "" { return js.UNDEFINED }
+    fail win_error(mut rt, "NotFoundError", "Requested device not found")
+}
+pub fn HTMLMediaElement_media_keys() -> js.Value { js.NULL }
+pub fn HTMLMediaElement_set_media_keys(mut rt: js.Runtime, media_keys: js.Value) -> js.Value fails { js.Throw } {
+    if media_keys.is_nullish() { return js.UNDEFINED }
+    fail rt.type_error("parameter 1 is not of type 'MediaKeys'.")
+}
+pub fn File_last_modified_date(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let t = js.Value.num(File_last_modified(rt, this).to_f64())
+    let g = rt.global()
+    let date = rt.get_str(g, "Date")?
+    rt.construct(date, [t])?
+}
+
+// -- Events, ranges, the selection ----------------------------------------------------------------
+pub fn MouseEvent_from_element(mut rt: js.Runtime, this: Handle) -> js.Value {
+    if rt.host.slots.event.at[this.ix].name is "mouseout" | "mouseleave" { Event_target(rt, this) } else { MouseEvent_related_target(mut rt, this) }
+}
+pub fn MouseEvent_to_element(mut rt: js.Runtime, this: Handle) -> js.Value {
+    if rt.host.slots.event.at[this.ix].name is "mouseout" | "mouseleave" { MouseEvent_related_target(mut rt, this) } else { Event_target(rt, this) }
+}
+pub fn UIEvent_source_capabilities() -> js.Value { js.NULL }
+/// The real wheel gives 120 for a notch of 100 CSS pixels down, with the sign turned around; a script that
+/// makes the event itself gets its deltas back, as in Chrome.
+priv fn wheel_delta(mut rt: js.Runtime, h: Handle, v: js.Value) -> i32 {
+    if Event_is_trusted(rt, h) { (v.as_num() * -1.2).to_i32() } else { v.as_num().to_i32() }
+}
+pub fn WheelEvent_wheel_delta_x(mut rt: js.Runtime, this: Handle) -> i32 { let v = WheelEvent_delta_x(mut rt, this); wheel_delta(mut rt, this, v) }
+pub fn WheelEvent_wheel_delta_y(mut rt: js.Runtime, this: Handle) -> i32 { let v = WheelEvent_delta_y(mut rt, this); wheel_delta(mut rt, this, v) }
+pub fn WheelEvent_wheel_delta(mut rt: js.Runtime, this: Handle) -> i32 {
+    let y = WheelEvent_wheel_delta_y(mut rt, this)
+    if y != 0 { y } else { WheelEvent_wheel_delta_x(mut rt, this) }
+}
+pub fn Selection_base_node(rt: js.Runtime, this: Handle) -> base.NodeId { Selection_anchor_node(rt, this) }
+pub fn Selection_base_offset(rt: js.Runtime, this: Handle) -> u32 { Selection_anchor_offset(rt, this) }
+pub fn Selection_extent_node(rt: js.Runtime, this: Handle) -> base.NodeId { Selection_focus_node(rt, this) }
+pub fn Selection_extent_offset(rt: js.Runtime, this: Handle) -> u32 { Selection_focus_offset(rt, this) }
+/// `range.expand('word')`: to the ends of the word, or of the text or block around it.
+pub fn Range_expand(mut rt: js.Runtime, this: Handle, unit: str) fails { js.Throw } {
+    let r = range_at(rt, this)
+    if unit == "document" { let root = rt.host.doc.root; Range_select_node_contents(mut rt, this, root)?; return }
+    if unit == "block" {
+        let n = r.start.node
+        while rt.host.doc.at(n).parent.is_some() && !(rt.host.doc.at(n).kind is .Element && edit_block(rt.host.doc, n)) { n = rt.host.doc.at(n).parent }
+        Range_select_node_contents(mut rt, this, n)?
+        return
+    }
+    if unit != "word" || !text_node(rt.host.doc, r.start.node) { return }
+    let units = std.utf16.utf8_to_utf16(rt.host.doc.at(r.start.node).text)
+    let a = r.start.at.to_u64()
+    while a > 0 && a <= units.len() && word_unit(units[a - 1]) { a -= 1 }
+    let same = r.end.node == r.start.node
+    let b = if same { r.end.at.to_u64() } else { units.len() }
+    while b < units.len() && word_unit(units[b]) { b += 1 }
+    Range_set_start(mut rt, this, r.start.node, a.to_u32())?
+    if same { Range_set_end(mut rt, this, r.end.node, b.to_u32())? }
+}
+priv fn word_unit(c: u16) -> bool { c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0xc0 && !(c >= 0x2000 && c < 0x2070) && !(c >= 0x3000 && c < 0x3040) }
+
+// -- The window -----------------------------------------------------------------------------------
+pub fn Window_external(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_EXTERNAL) }
+pub fn External_add_search_provider() {}
+pub fn External_is_search_provider_installed() {}
+pub fn Window_style_media(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_STYLE_MEDIA) }
+pub fn StyleMedia_type(rt: js.Runtime) -> str { if rt.host.o.print { "print" } else { "screen" } }
+pub fn StyleMedia_match_medium(mut rt: js.Runtime, query: str) -> bool { let text = css.media_text(query); query_matches(rt.host, text) }
+pub fn Window_offscreen_buffering() -> js.Value { js.TRUE }
+pub fn Screen_avail_left() -> i32 { 0 }
+pub fn Screen_avail_top() -> i32 { 0 }
+pub fn Screen_is_extended() -> bool { false }
+pub fn Performance_memory(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_MEMORY_INFO) }
+/// Rounded, so that it can't tell what another page did.
+pub fn MemoryInfo_used_js_heap_size(rt: js.Runtime) -> u64 { (rt.live_bytes / 100_000 + 1) * 100_000 }
+pub fn MemoryInfo_total_js_heap_size(rt: js.Runtime) -> u64 { MemoryInfo_used_js_heap_size(rt) }
+pub fn MemoryInfo_js_heap_size_limit(rt: js.Runtime) -> u64 { rt.heap_limit }
+
+/// `window.find`: selects the next place where the page has `s`. Text of one node only.
+pub fn Window_find(mut rt: js.Runtime, s: str, exact: bool, backwards: bool, wrap: bool, whole: bool, frames: bool, dialog: bool) -> bool {
+    let body = rt.host.doc.find(rt.host.doc.root, base.atom.BODY)
+    if s.is_empty() || body.is_none() { return false }
+    let want = if exact { base.own(s) } else { lower(s) }
+    let from = if backwards { ends_first(rt) } else { ends_last(rt) }
+    // Of the matches on the near side of the selection the closest, else of the others the farthest.
+    let near = Bound {}
+    let far = Bound {}
+    let passed = from.node.is_none()
+    let at = rt.host.doc.next_in(body, body)
+    while at.is_some() {
+        if text_node(rt.host.doc, at) && !(html_tag(rt.host.doc, rt.host.doc.at(at).parent) is "script" | "style" | "noscript" | "template") {
+            let text = if exact { base.own(rt.host.doc.at(at).text) } else { lower(rt.host.doc.at(at).text) }
+            let i: u64 = 0
+            while true {
+                let k = text[i..].find(want) ?? break
+                let place = i + k
+                let end = place + want.len()
+                i = place + 1
+                while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+                if whole && ((place > 0 && word_unit(text.byte(place - 1).to_u16())) || (end < text.len() && word_unit(text.byte(end).to_u16()))) { continue }
+                let b = Bound { node: at, at: units(text[..place]) }
+                let after = if at == from.node { b.at >= from.at } else { passed }
+                if after != backwards { if backwards || near.node.is_none() { near = b } }
+                else if backwards || far.node.is_none() { far = b }
+            }
+        }
+        if at == from.node { passed = true }
+        at = rt.host.doc.next_in(at, body)
+    }
+    let a = if near.node.is_some() || !wrap { near } else { far }
+    if a.node.is_none() { return false }
+    let range = new_range(mut rt, a, Bound { node: a.node, at: a.at + units(want) })
+    set_selection(mut rt, range, false)
+    true
+}
+priv fn ends_first(rt: js.Runtime) -> Bound { let h = selected(rt); if h.is_none() { Bound {} } else { range_at(rt, h).start } }
+priv fn ends_last(rt: js.Runtime) -> Bound { let h = selected(rt); if h.is_none() { Bound {} } else { range_at(rt, h).end } }

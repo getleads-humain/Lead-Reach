@@ -1,0 +1,229 @@
+/// Natives that are given a node of another frame. Each document has its own heap, so what a script holds
+/// of another one is a proxy (`html_proxy.blood`), and a native here can't take that for a node. When one
+/// refuses it, the call is made again in the heap the node lives in, on the object there that does the same.
+namespace web
+
+/// What a call is made on, in the other document.
+priv enum FarThis {
+    /// The receiver is an object of that document already.
+    Itself(PeerValue)
+    Window
+    Document
+    Serializer
+    Evaluator
+    /// An observer there that reports to the callback of the one here.
+    Observer
+}
+
+/// The document of the object of another frame that `v` stands for, and what it is there.
+priv fn far_ref(rt: js.Runtime, v: js.Value) -> Option<(u32, Ref)> {
+    if rt.class_of(v) != js.CLASS_PROXY { return .None }
+    let .Some(i) = rt.host.html_api.bridge.wrappers.lookup(peer_key(rt.host.at, v.ix())) else { return .None }
+    let r = rt.host.html_api.bridge.refs[i]
+    if r.ix == 0 || r.ix == FAR_LOCATION || r.doc >= rt.host.documents() || r.doc == rt.host.at { return .None }
+    let realm = frame_view(rt.host, r.doc).scripts.realm
+    let pos = if realm < rt.host.html_api.bridge.positions.len() { rt.host.html_api.bridge.positions[realm] } else { NO_SLOT }
+    if pos >= rt.peer_heaps.len_linear() { return .None }
+    let o = js.Value.object(r.ix)
+    let k = rt.peer_heaps[pos].class_of(o)
+    if k != js.CLASS_HOST && k != js.CLASS_HOST_EXOTIC { return .None }
+    let bits = rt.peer_heaps[pos].hidden(o, 0).bits
+    .Some((r.doc, Ref { cls: (bits >> 32).to_u16() & CLASS_MASK, ix: bits.to_u32() }))
+}
+
+/// Whether `v` is the window of another frame.
+pub fn is_far_window(rt: js.Runtime, v: js.Value) -> bool {
+    if rt.class_of(v) != js.CLASS_PROXY { return false }
+    let .Some(i) = rt.host.html_api.bridge.wrappers.lookup(peer_key(rt.host.at, v.ix())) else { return false }
+    rt.host.html_api.bridge.refs[i].ix == 0
+}
+
+/// Remember that a conversion refused an object of another frame, for `far_call`.
+@inline(never)
+pub fn far_missed(mut rt: js.Runtime, v: js.Value, e: js.Throw) -> js.Throw {
+    if rt.class_of(v) == js.CLASS_PROXY && !rt.host.html_api.bridge.refs.is_empty() && far_ref(rt, v).is_some() { rt.host.html_api.bridge.missed = e.v }
+    e
+}
+
+/// What a generated dispatcher does with a thrown value.
+@inline(never)
+pub fn far_call(mut rt: js.Runtime, a: js.Args, v: js.Value) -> bool {
+    if v == rt.made { name_error(mut rt, a, v) }
+    if v != rt.host.html_api.bridge.missed || !v.is_object() { return elsewhere(mut rt, a, v) }
+    rt.host.html_api.bridge.missed = js.UNDEFINED
+    let r = far_retry(mut rt, a) catch { js.Throw { v: e } => return rt.threw(e) }
+    // Not a node: the receiver may still be another frame's window.
+    let .Some(x) = r else { return elsewhere(mut rt, a, v) }
+    rt.ret = x
+    true
+}
+
+/// The result of the call made where it can be. None when there's no such place.
+priv fn far_retry(mut rt: js.Runtime, a: js.Args) -> Option<js.Value> fails { js.Throw } {
+    let this = rt.this(a)
+    let far = far_ref(rt, this)
+    let itself = far.is_some()
+    for i in 0..a.argc { if far.is_none() { far = far_ref(rt, rt.arg(a, i)) } }
+    let .Some(to) = far else { return .None }
+    let doc = to.0
+    if !frame_access(rt.host, rt.host.at, doc) { return .None }
+    let callee = rt.callee(a)
+    let raw = rt.hidden(callee, 0).bits
+    let id = ((raw >> 12) & 65535).to_u32()
+    let k = rt.host.bindings.modules.find_index({ m => m.to_u64() == raw & 4095 }) ?? return .None
+    let name = rt.to_utf8(rt.hidden(callee, 1))
+    let ref = unwrap(rt, this)
+    let on: FarThis = if itself { .Itself(peer_export(mut rt, this)) }
+        else if this.is_nullish() || ref.cls == CLS_WINDOW { .Window }
+        else if ref.cls >= CLS_DOCUMENT && ref.cls <= CLS_DOCUMENT_END && name is "createTreeWalker" | "createNodeIterator" | "evaluate" { .Document }
+        else if ref.cls is CLS_MUTATION_OBSERVER | CLS_RESIZE_OBSERVER | CLS_INTERSECTION_OBSERVER { .Observer }
+        else if ref.cls == CLS_XML_SERIALIZER { .Serializer }
+        else if ref.cls == CLS_X_PATH_EVALUATOR { .Evaluator }
+        else if name == "dispatchEvent" && to.1.cls >= CLS_EVENT && to.1.cls <= CLS_EVENT_END { return .Some(far_event(mut rt, a, to.1.cls)?) }
+        else if ref.cls >= CLS_NODE && ref.cls <= CLS_NODE_END && name is "contains" | "isSameNode" { return .Some(js.FALSE) }
+        // Disconnected, and in some order that stays the same.
+        else if ref.cls >= CLS_NODE && ref.cls <= CLS_NODE_END && name == "compareDocumentPosition" { return .Some(js.Value.int(if doc > rt.host.at { 37 } else { 35 })) }
+        else { return .None }
+    let args: Vec<PeerValue> = []
+    for i in 0..a.argc { let x = rt.arg(a, i); args.push(peer_export(mut rt, x)) }
+    let twin = if on is .Observer { far_twin(mut rt, this, ref, doc)? } else { js.Root { ix: NO_SLOT } }
+    let back = peer_enter(mut rt, doc)?
+    let result = try far_run(mut rt, on, twin, k, id, args)
+    let value = match result { .Ok(x) => x, .Err(e) => e.v }
+    let exported = peer_export(mut rt, value)
+    peer_leave(mut rt, back)
+    let out = peer_import(mut rt, exported)?
+    if result.is_err() { fail js.Throw { v: out } }
+    .Some(out)
+}
+
+priv fn far_run(mut rt: js.Runtime, on: FarThis, twin: js.Root, module: u64, id: u32, inputs: [PeerValue]) -> js.Value fails { js.Throw } {
+    let this = match on {
+        .Itself(x) => peer_import(mut rt, x)?
+        .Window => rt.global()
+        .Document => { let n = rt.host.doc.root; wrap_node(mut rt, n) }
+        .Serializer => { let h = XMLSerializer_new(mut rt); wrap_xml_serializer(mut rt, h) }
+        .Evaluator => { let h = add_x_path_evaluator(mut rt, XPathEvaluator {}); wrap_x_path_evaluator(mut rt, h) }
+        .Observer => rt.rooted(twin)
+    }
+    let args: Vec<js.Value> = []
+    for x in inputs { args.push(peer_import(mut rt, x)?) }
+    let m = rt.host.bindings.modules[module]
+    let f = rt.new_native(m, id, "", 0)
+    rt.call(f, this, args)?
+}
+
+/// The observer in document `doc` that watches for the one here. Its callback gets the one here as the observer.
+priv fn far_twin(mut rt: js.Runtime, own: js.Value, ref: Ref, doc: u32) -> js.Root fails { js.Throw } {
+    let at = rt.host.at
+    for t in rt.host.html_api.bridge.twins { if t.doc == at && t.ix == own.ix() && t.there == doc { return t.root } }
+    let mine = peer_export(mut rt, own)
+    let callback = js.UNDEFINED
+    let model = IntersectionObserver {}
+    if ref.cls == CLS_MUTATION_OBSERVER { callback = rt.host.slots.mutation_observer.at[ref.ix].callback }
+    else if ref.cls == CLS_RESIZE_OBSERVER { callback = rt.host.slots.resize_observer.at[ref.ix].callback }
+    else {
+        let o: view IntersectionObserver = rt.host.slots.intersection_observer.at[ref.ix]
+        callback = o.callback
+        model = IntersectionObserver { margin: o.margin, scroll_margin: o.scroll_margin, thresholds: o.thresholds.clone(), delay: o.delay, track: o.track }
+    }
+    let told = peer_export(mut rt, callback)
+    if mine.invalid || told.invalid { fail rt.range_error("Frame handle limit") }
+    let back = peer_enter(mut rt, doc)?
+    let made = try far_observer(mut rt, ref.cls, told, move model)
+    if made is .Ok(r) {
+        let i = rt.host.html_api.bridge.refs.len().to_u32()
+        rt.host.html_api.bridge.refs.push(mine.object)
+        rt.host.html_api.bridge.wrappers.insert(peer_key(doc, rt.rooted(r).ix()), i)
+    }
+    peer_leave(mut rt, back)
+    let .Ok(root) = made else { fail rt.type_error("The other frame can't be observed") }
+    rt.host.html_api.bridge.twins.push(FarTwin { doc: at, ix: own.ix(), there: doc, root })
+    root
+}
+
+priv fn far_observer(mut rt: js.Runtime, cls: u16, told: PeerValue, move model: IntersectionObserver) -> js.Root fails { js.Throw } {
+    let callback = peer_import(mut rt, told)?
+    let o = if cls == CLS_MUTATION_OBSERVER { let h = MutationObserver_new(mut rt, callback); wrap_mutation_observer(mut rt, h) }
+        else if cls == CLS_RESIZE_OBSERVER { let h = ResizeObserver_new(mut rt, callback); wrap_resize_observer(mut rt, h) }
+        else {
+            model.callback = callback
+            let h = add_intersection_observer(mut rt, move model)
+            wrap_intersection_observer(mut rt, h)
+        }
+    rt.root(o)
+}
+
+/// End what an observer watches in other documents too.
+priv fn far_disconnect(mut rt: js.Runtime, own: js.Value, cls: u16) {
+    let at = rt.host.at
+    for i in 0..rt.host.html_api.bridge.twins.len() {
+        let t = rt.host.html_api.bridge.twins[i]
+        if t.doc != at || t.ix != own.ix() { continue }
+        let back = peer_enter(mut rt, t.there) catch { js.Throw { .. } => continue }
+        let h = Handle { ix: unwrap(rt, rt.rooted(t.root)).ix }
+        if cls == CLS_MUTATION_OBSERVER { MutationObserver_disconnect(mut rt, h) }
+        else if cls == CLS_RESIZE_OBSERVER { ResizeObserver_disconnect(mut rt, h) }
+        else { IntersectionObserver_disconnect(mut rt, h) }
+        peer_leave(mut rt, back)
+    }
+}
+
+/// Dispatch an event that a script of another frame made: one like it, which has the same answers.
+priv fn far_event(mut rt: js.Runtime, a: js.Args, cls: u16) -> js.Value fails { js.Throw } {
+    let given = rt.arg(a, 0)
+    let _ = prototype(mut rt, cls)
+    let kind = rt.get_str(given, "type")?
+    let ctor = rt.host.bindings.ctor[cls]
+    let made = rt.construct(ctor, [kind, given])?
+    let root = rt.root(made)
+    let this = unwrap(rt, rt.this(a))
+    let e = Handle { ix: unwrap(rt, made).ix }
+    let went = try EventTarget_dispatch_event(mut rt, this, e)
+    rt.unroot(root)
+    let ok = went?
+    if !ok {
+        let prevent = rt.get_str(given, "preventDefault")?
+        let _ = rt.call(prevent, given, [])?
+    }
+    js.Value.bool(ok)
+}
+
+/// Whether a signal of another frame has aborted; `None` for anything else.
+priv fn far_aborted(rt: js.Runtime, v: js.Value) -> Option<bool> {
+    let to = far_ref(rt, v)?
+    if to.1.cls < CLS_ABORT_SIGNAL || to.1.cls > CLS_ABORT_SIGNAL_END || !frame_access(rt.host, rt.host.at, to.0) { return .None }
+    let pos = rt.host.html_api.bridge.positions[frame_view(rt.host, to.0).scripts.realm]
+    .Some(AbortSignal_aborted(rt.peer_heaps[pos], Handle { ix: to.1.ix }))
+}
+
+/// Take away what listens in other frames with `signal`, which aborts here. They know it by a stand-in.
+priv fn far_unlisten(mut rt: js.Runtime, signal: js.Value) {
+    if rt.peer_heaps.is_empty_linear() { return }
+    // Their lists can't be edited in place. No script runs until they are back.
+    let peers = Vec.new_linear<js.Runtime>()
+    frame_exchange(mut peers, mut rt.peer_heaps)
+    for d in 0u32..rt.host.documents() {
+        if d == rt.host.at { continue }
+        let realm = frame_view(rt.host, d).scripts.realm
+        let pos = if realm < rt.host.html_api.bridge.positions.len() { rt.host.html_api.bridge.positions[realm] } else { NO_SLOT }
+        if pos < peers.len_linear() { unlisten(mut peers[pos].host.events, rt.host, d, signal) }
+    }
+    frame_exchange(mut rt.peer_heaps, mut peers)
+    peers.drain_with { move peer => peer.close() }
+}
+
+/// Take away what listens in `s`, the events of document `d`, with `signal` of the document of `h`.
+priv fn unlisten(mut s: Events, h: Host, d: u32, signal: js.Value) {
+    for i in 0..s.lists.len() {
+        let any = false
+        for k in 0..s.lists[i].len() {
+            let v = s.lists[i][k].signal
+            if !v.is_object() { continue }
+            let .Some(at) = h.html_api.bridge.wrappers.lookup(peer_key(d, v.ix())) else { continue }
+            let r = h.html_api.bridge.refs[at]
+            if r.doc == h.at && r.ix == signal.ix() { s.lists[i][k].removed = true; any = true }
+        }
+        if any && s.depth == 0 { s.lists[i].retain { l => !l.removed } }
+    }
+}

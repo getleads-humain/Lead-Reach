@@ -1,0 +1,43 @@
+namespace layout
+
+test "outside marker leaves a nested block end margin open" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let li = add(mut p,root,style(.ListItem))
+    let _a = words(mut p,li,"item")
+    let child = style(.Block)
+    child.margin[2] = .Len(.Px(4.0))
+    let sub = add(mut p,li,move child)
+    let _b = words(mut p,sub,"child")
+    let next = add(mut p,root,sized(20.0,20.0))
+    let t = solve(p)
+    assert rect(t,li).h == 40.0
+    assert rect(t,next).y == 44.0
+}
+
+test "tall outside markers raise the first baseline without adding descent to a text line" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    d.append(d.root,h)
+    let item = d.create_element("li")
+    d.append(h,item)
+    let a = d.create_text("first")
+    d.append(item,a)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("li{font:16px/20px Arial} li::marker{font:16px/30px Arial;content:'m'}","")])
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.0,h:200.0 } }
+    let st = e.style_all(mut d)
+    let t = run(d,st,mut db,Map.new(),o)
+    assert rect(t,item.ix).h == 25.0
+    let br = d.create_element("br")
+    d.append(item,br)
+    let b = d.create_text("next")
+    d.append(item,b)
+    let st2 = e.style_all(mut d)
+    let t2 = run(d,st2,mut db,Map.new(),o)
+    let box = t2.boxes[t2.of_node[item.ix]]
+    assert box.h == 45.0
+    assert t2.lines[box.lines_from].y == 5.0
+    assert t2.lines[box.lines_from+1].y == 25.0
+}

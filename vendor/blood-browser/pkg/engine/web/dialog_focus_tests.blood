@@ -1,0 +1,25 @@
+namespace web
+
+/// What has the focus after `showModal`, and how far the region `.b` is scrolled. As in Chrome.
+priv fn dialog_focus(mut rt: js.Runtime, inside: str) -> str {
+    run(mut rt, "{const w=document.createElement('div');w.innerHTML=`<dialog>$inside</dialog>`;document.body.append(w);const d=w.firstChild;d.showModal();const a=document.activeElement,b=d.querySelector('.b');globalThis.r=a.tagName+' '+(b?b.scrollTop:0);d.close();w.remove()};r")
+}
+
+test "a dialog focuses the first thing in it that takes the focus, a scrolling region too" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>.b{height:100px;overflow:auto}i{display:block;height:500px}</style>")
+    assert dialog_focus(mut rt, "<div class=b><i></i><a href=#x>x</a></div>") == "DIV 0"
+    assert dialog_focus(mut rt, "<div class=b><a href=#x>x</a></div>") == "A 0"
+    assert dialog_focus(mut rt, "<p tabindex=-1>x</p><button>x</button>") == "P 0"
+    assert dialog_focus(mut rt, "<button style='visibility:hidden'>x</button><button disabled>x</button><input>") == "INPUT 0"
+    assert dialog_focus(mut rt, "<p>x</p>") == "DIALOG 0"
+}
+
+test "regions in shadow trees scroll, and innerText there is the text as shown" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=h></div>")
+    assert run(mut rt, "globalThis.s=h.attachShadow({mode:'open'});s.innerHTML=`<div id=b style='height:100px;overflow:auto'><p style='margin:0;height:300px'>one <b>two</b><br>three</p></div>`;globalThis.b=s.getElementById('b');b.scrollTop=30;b.scrollTop+' '+b.firstChild.getBoundingClientRect().y") == "30 -22"
+    assert run(mut rt, "b.innerText") == "one two\nthree"
+}

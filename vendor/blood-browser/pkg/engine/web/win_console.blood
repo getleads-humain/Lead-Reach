@@ -1,0 +1,156 @@
+namespace web
+
+priv fn console_line(mut rt: js.Runtime, level: str, text: str) {
+    if rt.host.platform.output.len() >= 4096 || rt.host.platform.console_bytes >= 4194304 { return }
+    let s = ""
+    for i in 0u32..rt.host.platform.indent { s.push("  ") }
+    s.push(text[..text.floor_char_boundary(std.num.min(text.len(), 65536))])
+    rt.host.platform.console_bytes += s.len()
+    rt.host.platform.output.push(ConsoleLine { level: base.own(level), text: move s })
+}
+
+/// Inspect ordinary objects without invoking user-defined getters or toString.
+priv fn preview(mut rt: js.Runtime, v: js.Value, depth: u32) -> str {
+    if v.is_symbol() { return "Symbol()" }
+    if v.is_bigint() { return "${rt.to_text(v) ?? "?"}n" }
+    if !v.is_object() {
+        let s = rt.to_text(v) ?? "?"
+        if depth != 0 && v.is_string() { return "'$s'" }
+        return s
+    }
+    let kind = rt.class_of(v)
+    if kind == js.CLASS_ERROR || unwrap(rt, v).cls == CLS_DOM_EXCEPTION { return rt.error_summary(v) }
+    let array = kind == js.CLASS_ARRAY
+    if rt.is_callable(v) { return "ƒ" }
+    if !array && kind != js.CLASS_OBJECT { return "[object Object]" }
+    if depth > 1 { return if array { "[…]" } else { "{…}" } }
+    let s = if array { "[" } else { "{" }
+    let keys = rt.own_keys(v.ix()) ?? []
+    let count: u32 = 0
+    for k in keys {
+        if count >= 12 || s.len() > 4096 { s.push(", …"); break }
+        let .Some(d) = (rt.get_own(v.ix(), k) ?? .None) else { continue }
+        if d.flags & js.ENUMERABLE == 0 { continue }
+        if count != 0 { s.push(", ") }
+        if !array { s.push(rt.key_text(k)); s.push(": ") }
+        if d.is_accessor() { s.push("(...)") } else { s.push(preview(mut rt, d.value, depth + 1)) }
+        count += 1
+    }
+    s.push(if array { "]" } else { "}" })
+    s
+}
+
+priv fn console_format(mut rt: js.Runtime, a: js.Args, from: u32) -> str {
+    let i = from
+    let s = ""
+    let first = rt.arg(a, i)
+    if first.is_string() {
+        i += 1
+        let fmt = rt.to_utf8(first)
+        let at: u64 = 0
+        while i < a.argc && at < fmt.len() && s.len() < 65536 {
+            let percent = fmt.find_from("%", at) catch { NotFound {} => break }
+            if percent + 1 == fmt.len() { break }
+            s.push(fmt[at..percent])
+            at = percent + 1
+            let code = fmt.byte(at)
+            if code == '%' { s.push("%"); at += 1; continue }
+            let v = rt.arg(a, i)
+            match code {
+                's' => s.push(rt.to_text(v) ?? "Symbol()")
+                'i' | 'd' | 'f' => {
+                    let text = rt.to_text(v) ?? ""
+                    let n = if code == 'f' { js.num.parse_float(text) } else { js.num.parse_int(text, 10) }
+                    s.push(rt.to_text(js.Value.num(n)) ?? "NaN")
+                }
+                'c' => ()
+                'o' | 'O' => s.push(preview(mut rt, v, 0))
+                _ => { s.push("%"); continue }
+            }
+            at += 1
+            i += 1
+        }
+        s.push(fmt[at..])
+    }
+    while i < a.argc && s.len() < 65536 {
+        if !s.is_empty() { s.push(" ") }
+        s.push(preview(mut rt, rt.arg(a, i), 0))
+        i += 1
+    }
+    s
+}
+
+priv fn print_args(mut rt: js.Runtime, level: str, a: js.Args) {
+    if a.argc == 0 { return }
+    let line = console_format(mut rt, a, 0)
+    console_line(mut rt, level, line)
+}
+
+pub fn console_assert(mut rt: js.Runtime, a: js.Args) {
+    if rt.truthy(rt.arg(a, 0)) { return }
+    let text = console_format(mut rt, a, 1)
+    console_line(mut rt, "error", if text.is_empty() { "Assertion failed" } else { "Assertion failed: $text" })
+}
+pub fn console_clear(mut rt: js.Runtime) {
+    rt.host.platform.output.clear()
+    rt.host.platform.indent = 0
+    rt.host.platform.console_bytes = 0
+}
+pub fn console_count(mut rt: js.Runtime, label: str) {
+    let n = (rt.host.platform.counts.lookup(label) ?? 0u64).wrapping_add(1)
+    if rt.host.platform.counts.len() < 10000 || n > 1 { rt.host.platform.counts.insert(base.own(label), n) }
+    console_line(mut rt, "count", "$label: $n")
+}
+pub fn console_count_reset(mut rt: js.Runtime, label: str) {
+    if rt.host.platform.counts.remove(label).is_none() { console_line(mut rt, "warn", "Count for '$label' does not exist") }
+}
+pub fn console_group(mut rt: js.Runtime, a: js.Args) {
+    print_args(mut rt, "group", a)
+    if rt.host.platform.indent < 64 { rt.host.platform.indent += 1 }
+}
+pub fn console_group_collapsed(mut rt: js.Runtime, a: js.Args) { console_group(mut rt, a) }
+pub fn console_group_end(mut rt: js.Runtime) {
+    if rt.host.platform.indent > 0 { rt.host.platform.indent -= 1 }
+}
+pub fn console_time(mut rt: js.Runtime, label: str) {
+    if rt.host.platform.timers.contains(label) { console_line(mut rt, "warn", "Timer '$label' already exists") }
+    else if rt.host.platform.timers.len() < 10000 { rt.host.platform.timers.insert(base.own(label), now()) }
+}
+priv fn timer_line(mut rt: js.Runtime, label: str, suffix: str, end: bool) {
+    let .Some(t) = rt.host.platform.timers.lookup(label) else {
+        console_line(mut rt, "warn", "Timer '$label' does not exist")
+        return
+    }
+    if end { let _ = rt.host.platform.timers.remove(label) }
+    let ms = (now() - t).to_f64() / 1000000.0
+    let text = "$label: ${ms} ms"
+    if !suffix.is_empty() { text.push(" "); text.push(suffix) }
+    console_line(mut rt, "time", text)
+}
+pub fn console_time_log(mut rt: js.Runtime, label: str, a: js.Args) {
+    let text = console_format(mut rt, a, 0)
+    timer_line(mut rt, label, text, false)
+}
+pub fn console_time_end(mut rt: js.Runtime, label: str) { timer_line(mut rt, label, "", true) }
+pub fn WindowOrWorkerGlobalScope_report_error(mut rt: js.Runtime, e: js.Value) { Window_report_error(mut rt, e) }
+pub fn console_debug(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "debug", a) }
+pub fn console_error(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "error", a) }
+pub fn console_info(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "info", a) }
+pub fn console_log(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "log", a) }
+pub fn console_table(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "table", a) }
+pub fn console_trace(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "trace", a) }
+pub fn console_warn(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "warn", a) }
+pub fn console_dir(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "dir", a) }
+pub fn console_dirxml(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "dirxml", a) }
+pub fn console_time_stamp(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "time_stamp", a) }
+pub fn console_profile(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "profile", a) }
+pub fn console_profile_end(mut rt: js.Runtime, a: js.Args) { print_args(mut rt, "profile_end", a) }
+
+/// Console is a data property even before the first read. The empty
+/// intermediate prototype is observable through Object.getPrototypeOf.
+pub fn install_console(mut rt: js.Runtime) {
+    let console = prototype(mut rt, CLS_CONSOLE)
+    let parent = rt.new_object()
+    rt.change_proto(console.ix(), parent.ix())
+    rt.define_global("console", console)
+}

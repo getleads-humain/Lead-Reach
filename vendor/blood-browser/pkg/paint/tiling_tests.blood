@@ -1,0 +1,60 @@
+namespace paint
+
+test "round keeps the pre-stretch phase and no-repeat snaps size independently" {
+    let pg = page(113.0,80.0)
+    let r = rect(0.0,0.0,113.0,80.0)
+    let l = css.BgLayer { image:.None,x:.Pct(50.0),y:.Pct(50.0),size:.Auto,
+        repeat_x:.Round,repeat_y:.Round,origin:.PaddingBox,clip:.BorderBox }
+    let a = place_tiles(pg.s,l,r,base.Size { w:28.0,h:18.0 },1.0)
+    assert a.tile == rect(42.5,31.0,28.25,20.0)
+    l.repeat_x = .NoRepeat
+    l.repeat_y = .NoRepeat
+    let b = place_tiles(pg.s,l,r,base.Size { w:28.6,h:16.6 },1.0)
+    assert b.tile == rect(42.0,32.0,29.0,17.0)
+}
+
+test "repeated gradient follows the fractional canvas center" {
+    let pg = page(100.0,100.0)
+    pg.t.boxes[1].h = 100.5
+    let stops: Vec<css.GradientStop> = [
+        css.GradientStop { color:base.BLACK,at:.Some(.Pct(50.0)) },
+        css.GradientStop { color:base.WHITE,at:.Some(.Pct(50.0)) }
+    ]
+    pg.s.pool[1].bg_layers = [css.BgLayer {
+        image:.Linear { angle:180.0,corner:.None,stops:move stops,repeating:false }
+        x:.Pct(0.0),y:.Pct(50.0),size:.Dims { w:.Len(.Px(20.0)),h:.Len(.Px(20.0)) }
+        repeat_x:.Repeat,repeat_y:.Repeat,origin:.PaddingBox,clip:.BorderBox
+    }]
+    let bm = shot(mut pg)
+    assert pixel(bm,30,49) == base.BLACK && pixel(bm,30,51) == base.WHITE
+    let grey = pixel(bm,30,50).r
+    assert grey >= 180 && grey <= 200
+}
+
+test "repeat uses snapped fitted image pitch while space keeps the whole-cell period" {
+    let pg = page(100.0,60.0)
+    let r = rect(0.0,0.0,100.0,60.0)
+    let l = css.BgLayer { image:.Url("tile"),x:.Pct(50.0),y:.Pct(0.0),size:.Contain,
+        repeat_x:.Repeat,repeat_y:.NoRepeat,origin:.PaddingBox,clip:.BorderBox }
+    let size = base.Size { w:29.75,h:60.0 }
+    let a = place_tiles(pg.s,l,r,size,1.0)
+    assert a.tile.x == 35.0 && a.step_x == 30.0
+    l.repeat_x = .Space
+    let b = place_tiles(pg.s,l,r,size,1.0)
+    assert b.tile.x == 0.0 && b.step_x == 35.125
+    assert b.tile.right()+2.0*b.step_x == r.right()
+}
+
+test "spaced raster backgrounds include the transparent gutter at device resolution" {
+    let pg = page(60.0,20.0)
+    let box = add_box(mut pg,1,"div",rect(0.0,0.0,60.0,20.0),base.WHITE)
+    let _ = pg.im.add("tile",.Pixels(raster.Bitmap { w:1,h:1,px:[255,0,0,255] }))
+    pg.s.pool[box].bg_layers = [css.BgLayer {
+        image:.Url("tile"),x:.Pct(50.0),y:.Pct(0.0),
+        size:.Dims { w:.Len(.Px(16.0)),h:.Len(.Px(10.0)) }
+        repeat_x:.Space,repeat_y:.NoRepeat,origin:.PaddingBox,clip:.BorderBox
+    }]
+    let bm = shot(mut pg)
+    assert pixel(bm,1,1) == rgb(255,0,0) && pixel(bm,59,1) == rgb(255,0,0)
+    assert pixel(bm,19,1) == base.WHITE && pixel(bm,25,11) == base.WHITE
+}

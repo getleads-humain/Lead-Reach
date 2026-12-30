@@ -1,0 +1,25 @@
+namespace js
+
+test "URI functions preserve reserved escapes, encode pairs and reject malformed sequences" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let x = rt.eval_script("decodeURI('%2f%23%F0%9F%99%82')", "uri.js")?
+    assert rt.to_utf8(x) == "%2f%23🙂"
+    let y = rt.eval_script("encodeURIComponent('/🙂')", "uri.js")?
+    assert rt.to_utf8(y) == "%2F%F0%9F%99%82"
+    assert (try rt.eval_script("decodeURIComponent('%ed%a0%80')", "uri.js")).is_err()
+    assert (try rt.eval_script("decodeURIComponent('%f0%80%80%80')", "uri.js")).is_err()
+    assert (try rt.eval_script("encodeURI('\\uD800')", "uri.js")).is_err()
+}
+
+test "legacy escapes use UTF-16, retain malformed sequences and coerce once" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let x = rt.eval_script("escape('Az09@*_+-./ ~é🙂')", "uri.js")?
+    assert rt.to_utf8(x) == "Az09@*_+-./%20%7E%E9%uD83D%uDE42"
+    let y = rt.eval_script("unescape('%%u0061%E9%uD83d%ude42%U1234%u00%21%z0%')", "uri.js")?
+    assert rt.to_utf8(y) == "%aé🙂%U1234%u00!%z0%"
+    let z = rt.eval_script("let i=0; escape(unescape({toString(){i++;return '%ud800'}}))+i", "uri.js")?
+    assert rt.to_utf8(z) == "%uD8001"
+    assert (try rt.eval_script("unescape(Symbol())", "uri.js")).is_err()
+}

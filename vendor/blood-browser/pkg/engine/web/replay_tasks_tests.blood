@@ -1,0 +1,37 @@
+namespace web
+
+test "replay ties are FIFO by requested delay but cannot wake a timer early" {
+    // The later registration crossed a timer boundary during a long
+    // synchronous script. Only once both are ready can its rank win.
+    let first = Alarm { doc:0, kind:.Timer, handle:1, at:120, rank:120, interval:0 }
+    let second = Alarm { doc:0, kind:.Timer, handle:2, at:150, rank:100, interval:0 }
+    assert !ready_before(second, first, 140)
+    assert ready_before(first, second, 140)
+    assert ready_before(second, first, 151)
+    let same = Alarm { doc:0, kind:.Timer, handle:3, at:160, rank:120, interval:0 }
+    assert !ready_before(same, first, 200)
+    let ordinary = Alarm { doc:0, kind:.Timer, handle:4, at:150, interval:0 }
+    assert !ready_before(ordinary, first, 200)
+}
+
+test "replay frames requested in one turn share one snapshot" {
+    let h = Host.offline()?
+    defer h.close()
+    h.scheduler.turn = h.scheduler.epoch
+    h.schedule(.Animation, 10, 0, false)
+    h.schedule(.Animation, 11, 0, false)
+    h.schedule(.Timer, 12, 4, false)
+    let stamp = h.scheduler.epoch + FRAME_NS
+    assert h.scheduler.alarms[0].at == stamp && h.scheduler.alarms[1].at == stamp
+    assert h.scheduler.alarms[2].rank == h.scheduler.epoch + 4_000_000
+    h.cancel_callback(.Animation, 10)
+    let callbacks = frame_handles(mut h, h.at, stamp, FRAME_ONLY)
+    assert callbacks.len() == 1 && callbacks[0] == 11
+    h.scheduler.turn = stamp
+    h.schedule(.Animation, 13, 0, false)
+    assert h.scheduler.alarms[1].at == stamp + FRAME_NS
+    let before = h.scheduler.alarms[0].rank
+    jump(mut h, 1_000_000)
+    assert h.scheduler.alarms[0].rank == before - 1_000_000
+    assert h.scheduler.alarms[1].rank == 0
+}

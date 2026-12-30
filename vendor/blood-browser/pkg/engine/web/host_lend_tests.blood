@@ -1,0 +1,51 @@
+namespace web
+
+test "lending the page's state to a heap leaves nothing behind but what is the heap's" {
+    provide { std.sys.SystemFs } {
+        let source = std.sys.Fs.read_text("pkg/engine/web/host.blood")?
+        let lend = std.sys.Fs.read_text("pkg/engine/web/host_lend.blood")?
+        let from = source.find("pub linear struct Host {")?
+        let fields: u64 = 0
+        let missing: str = ""
+        for line in source[from..source.find_from("\n}\n", from)?].lines() {
+            let x = line.trim().replace("pub ", "").replace("priv ", "")
+            if x.starts_with("//") || !line.starts_with("    ") || !x.contains(": ") { continue }
+            let name = x[..x.find(":")?].clone()
+            fields += 1
+            if !lend.contains("std.mem.swap(mut a.$name, mut b.$name)") { missing.push(" $name") }
+        }
+        assert missing == " bindings slots dom events"
+        assert fields > 50
+    }
+}
+
+test "inspector heap entries borrow the page memory budget in every realm" {
+    let p = input_page("<iframe srcdoc='<p>child</p>'></iframe>")?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate("frames[0].document.body.textContent")?
+    // Install the override after realm creation to distinguish page state
+    // from the default options of a parked heap.
+    p.host.o.memory_limit = js.MAX_PAGE_LIMIT
+    for doc in [1u32, 0, 1] {
+        let .Some(h) = p.open_heap(doc) else { assert false; return }
+        assert p.runtimes[h.ix].host.o.memory_limit == js.MAX_PAGE_LIMIT
+        p.close_heap(h)
+        assert p.host.o.memory_limit == js.MAX_PAGE_LIMIT
+    }
+}
+
+test "document swaps keep the native mailbox and counters on the live page" {
+    let a = Host.offline()?
+    defer a.close()
+    let b = Host.offline()?
+    defer b.close()
+    let (jobs, back, port) = jsjit.open()
+    defer jobs.release()
+    defer back.release()
+    a.attach_jit(.Some(move port))
+    jsjit.stat_add(mut a.jit_stats, jsjit.STAT_ITERATIONS, 29)
+    switch_host(mut a, mut b)
+    assert a.jit.is_some() && b.jit.is_none()
+    assert jsjit.stat_iterations(a.jit_stats) == 29 && jsjit.stat_iterations(b.jit_stats) == 0
+}

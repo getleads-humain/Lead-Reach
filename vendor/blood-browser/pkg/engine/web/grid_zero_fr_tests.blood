@@ -1,0 +1,20 @@
+namespace web
+
+/// Closed accordions and menus. The expected heights are Chrome's.
+test "a row of 0fr closes over clipped content" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <style>.g{display:grid;grid-template-rows:0fr;width:200px}.b{overflow:hidden}p{margin:0;height:50px}.w{position:relative;height:60px}</style>
+        <div class=w><div class=g><div class=b><p>a</p></div></div></div>
+        <div class=w><div class=g style="position:absolute;top:0"><div class=b><p>a</p></div></div></div>
+        <div class=w><div class=g style="grid-template-rows:1fr"><div class=b><p>a</p></div></div></div>
+        <div class=w><div class=g style="grid-template-rows:minmax(0,0fr)"><div><p>a</p></div></div></div>
+        <div class=w><div class=g><div><p>a</p></div></div></div>
+        <div class=w><div class=g><div class=b style="padding:3px 0"><p>a</p></div></div></div>
+        <div class=w><div class=g style="min-height:30px"><div class=b><p>a</p></div></div></div>
+        <div class=w><div class=g style="grid-template-rows:auto"><div class=b><p>a</p></div></div></div>
+        """)
+    assert run(mut rt, "Array.from(document.querySelectorAll('.g'),e=>e.getBoundingClientRect().height+'/'+e.firstElementChild.getBoundingClientRect().height).join(' ')") ==
+        "0/0 0/0 50/50 0/0 50/50 6/6 30/0 50/50"
+}

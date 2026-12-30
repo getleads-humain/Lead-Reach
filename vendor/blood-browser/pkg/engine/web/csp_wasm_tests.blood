@@ -1,0 +1,49 @@
+/// WebAssembly compilation and instantiation under Content Security Policy.
+namespace web
+
+priv fn wasm_page(policy: str) -> Page fails { std.sys.IoError } {
+    let p = input_page("<div id=d></div>")?
+    let _ = p.set_content("<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"$policy\"></head><body></body>", "https://events.test/")
+    let _ = try p.wait(.Load, 1000)
+    let _ = try p.evaluate("var log=[], put=x=>log.push(String(x)), bytes=new Uint8Array([0,97,115,109,1,0,0,0]); addEventListener('securitypolicyviolation',e=>put([e.effectiveDirective,e.blockedURI,e.disposition].join(':'))); 1")
+    p
+}
+
+test "wasm: compilation and instantiation are blocked without unsafe-eval" {
+    let p = wasm_page("script-src 'unsafe-inline'")?
+    defer p.close()
+    assert goes(mut p, "try { new WebAssembly.Module(bytes); put('ok') } catch (e) { put(e.name) }", "CompileError|script-src:wasm-eval:enforce")?
+    assert goes(mut p, "try { new WebAssembly.Instance(new WebAssembly.Module(bytes)); put('ok') } catch (e) { put(e.name) }", "CompileError|script-src:wasm-eval:enforce")?
+    assert goes(mut p, "WebAssembly.instantiate(bytes).then(()=>put('ok'),e=>put(e.name))", "CompileError|script-src:wasm-eval:enforce")?
+    assert goes(mut p, "WebAssembly.validate(bytes)", "")?
+    assert goes(mut p, "put(WebAssembly.validate(bytes))", "true")?
+    // Bytes that are no module break the policy all the same, and validating them doesn't.
+    assert goes(mut p, "try { new WebAssembly.Module(new Uint8Array([1,2,3])); put('ok') } catch (e) { put(e.name) }", "CompileError|script-src:wasm-eval:enforce")?
+    assert goes(mut p, "put(WebAssembly.validate(new Uint8Array([1,2,3])))", "false")?
+}
+
+test "wasm: wasm-unsafe-eval allows compilation without allowing eval" {
+    let p = wasm_page("script-src 'unsafe-inline' 'wasm-unsafe-eval'")?
+    defer p.close()
+    assert goes(mut p, "new WebAssembly.Module(bytes) instanceof WebAssembly.Module", "")?
+    assert goes(mut p, "put(new WebAssembly.Module(bytes) instanceof WebAssembly.Module)", "true")?
+    assert goes(mut p, "try { eval('1+1'); put('ok') } catch (e) { put(e.name) }", "EvalError|script-src:eval:enforce")?
+}
+
+test "wasm: unsafe-eval allows compilation, and default-src applies when script-src is absent" {
+    let p = wasm_page("script-src 'unsafe-inline' 'unsafe-eval'")?
+    defer p.close()
+    assert goes(mut p, "new WebAssembly.Module(bytes) instanceof WebAssembly.Module", "")?
+    assert goes(mut p, "put(new WebAssembly.Module(bytes) instanceof WebAssembly.Module)", "true")?
+    let q = wasm_page("default-src 'unsafe-inline'")?
+    defer q.close()
+    assert goes(mut q, "try { new WebAssembly.Module(bytes); put('ok') } catch (e) { put(e.name) }", "CompileError|script-src:wasm-eval:enforce")?
+}
+
+test "wasm: report-only policies listen but do not block" {
+    let p = wasm_page("script-src 'unsafe-inline'")?
+    defer p.close()
+    p.host.view.csp[0].report = true
+    assert goes(mut p, "try { put(new WebAssembly.Module(bytes) instanceof WebAssembly.Module) } catch (e) { put(e.name) }", "true|script-src:wasm-eval:report")?
+    assert goes(mut p, "try { new WebAssembly.Module(new Uint8Array([1,2,3])); put('ok') } catch (e) { put(e.name) }", "CompileError|script-src:wasm-eval:report")?
+}

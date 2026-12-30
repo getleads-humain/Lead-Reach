@@ -1,0 +1,72 @@
+/// Controller-supplied values live only for this one operation. Never
+/// look up stored identities, click buttons or submit a form.
+namespace web
+
+priv fn fill_key(d:dom.Document,n:base.NodeId,card:bool) -> str {
+    if !d.is_connected(n) || control_disabled(d,n) || has_html(d,n,"readonly") { return "" }
+    if html_tag(d,n)=="input" {
+        if !(input_type(d,n) is "text" | "number" | "tel" | "email" | "month") { return "" }
+    } else if html_tag(d,n)!="textarea" { return "" }
+    let kind = lower(ha(d,n,"autocomplete").trim_view())
+    if kind == "off" { return "" }
+    if kind == "" || kind == "on" {
+        let name = ha(d,n,"name")
+        kind = lower(if name=="" { ha(d,n,"id") } else { name })
+    } else if (try kind.rfind(" ")) is .Ok(i) { kind=base.own(kind[i+1..]) }
+    let key = kind.replace("_","").replace("-","")
+    if card {
+        return match key {
+            "ccnumber" | "cardnumber" | "creditcardnumber" => "number"
+            "ccname" | "cardholder" | "cardholdername" | "name" => "name"
+            "ccmonth" | "ccexpmonth" | "expirymonth" | "expirationmonth" => "expiryMonth"
+            "ccyear" | "ccexpyear" | "expiryyear" | "expirationyear" => "expiryYear"
+            "cccsc" | "cvc" | "cvv" => "cvc"
+            _ => ""
+        }
+    }
+    match key {
+        "name" | "fullname" => "NAME_FULL"
+        "givenname" | "firstname" => "NAME_FIRST"
+        "additionalname" | "middlename" => "NAME_MIDDLE"
+        "familyname" | "lastname" => "NAME_LAST"
+        "email" => "EMAIL_ADDRESS"
+        "organization" | "company" => "COMPANY_NAME"
+        "streetaddress" | "street" => "ADDRESS_HOME_STREET_ADDRESS"
+        "addressline1" => "ADDRESS_HOME_LINE1"
+        "addressline2" => "ADDRESS_HOME_LINE2"
+        "addresslevel1" | "state" => "ADDRESS_HOME_STATE"
+        "addresslevel2" | "city" => "ADDRESS_HOME_CITY"
+        "postalcode" | "zip" | "zipcode" => "ADDRESS_HOME_ZIP"
+        "country" | "countryname" => "ADDRESS_HOME_COUNTRY"
+        "tel" | "phone" => "PHONE_HOME_WHOLE_NUMBER"
+        _ => ""
+    }
+}
+
+pub fn user_autofill(mut rt:js.Runtime, field:base.NodeId, card:bool, values:Map<str,str>) -> bool {
+    if field.ix >= rt.host.doc.nodes.len() || rt.host.view.retired { return false }
+    if card && !WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) { return false }
+    if fill_key(rt.host.doc,field,card)=="" { return false }
+    let form = form_owner(rt.host.doc,field)
+    let edits:Vec<base.NodeId> = []
+    for i in 0..rt.host.doc.nodes.len() {
+        let node = base.NodeId { ix:i.to_u32() }
+        if form.is_none() && node!=field { continue }
+        if !(html_tag(rt.host.doc,node) is "input" | "textarea") || form_owner(rt.host.doc,node)!=form { continue }
+        let key = fill_key(rt.host.doc,node,card)
+        if key=="" { continue }
+        let .Some(value) = values.get_view(key) else { continue }
+        if html_tag(rt.host.doc,node)=="textarea" { HTMLTextAreaElement_set_value(mut rt,node,value) }
+        else { HTMLInputElement_set_value(mut rt,node,value) catch { _ => continue } }
+        edits.push(node)
+        if edits.len() >= 256 { break }
+    }
+    // Finish selecting recipients before arbitrary change handlers run.
+    for node in edits {
+        if node.ix >= rt.host.doc.nodes.len() || !rt.host.doc.is_connected(node) { continue }
+        let target = node_target(rt.host.doc,node)
+        let _ = fire_event(mut rt,target,"input",true,false,true)
+        let _ = fire_event(mut rt,target,"change",true,false,false)
+    }
+    !edits.is_empty()
+}

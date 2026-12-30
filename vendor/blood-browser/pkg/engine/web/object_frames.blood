@@ -1,0 +1,71 @@
+/// `<object>` and `<embed>` show a document as a frame does: a page, an SVG file or a picture. What needs a
+/// plugin isn't asked for.
+namespace web
+
+priv fn holds_document(d: dom.Document, n: base.NodeId) -> bool { d.is_element(n, base.atom.OBJECT) || d.is_element(n, base.atom.EMBED) }
+
+priv fn object_address(d: dom.Document, n: base.NodeId) -> str {
+    base.own(attr_or_empty(d, n, if d.is_element(n, base.atom.OBJECT) { base.atom.DATA } else { base.atom.SRC }).trim())
+}
+
+priv fn add_object(mut h: Host, n: base.NodeId) {
+    if !h.o.scripts || h.view.frames.contains(n.ix) { return }
+    let raw = object_address(h.doc, n)
+    if raw.is_empty() { return }
+    let kind = essence(attr_or_empty(h.doc, n, base.atom.TYPE))
+    if !(kind is "" | "text/html" | "application/xhtml+xml" | "image/svg+xml" | "text/xml" | "application/xml") {
+        if !kind.starts_with("image/") { object_failed(mut h, n) }
+        return
+    }
+    let .Some(url) = h.resolve(raw) else { object_failed(mut h, n); return }
+    // Browsers don't run these here.
+    if is_script_url(url) { return }
+    if !csp_url(mut h, "object-src", url, n, true, false) { object_failed(mut h, n); return }
+    add_frame(mut h, n)
+}
+
+priv fn object_failed(mut h: Host, n: base.NodeId) {
+    if h.doc.is_element(n, base.atom.OBJECT) { h.view.scripts.resources.push((n, false)) }
+}
+
+/// The frame owner, only for documents embedded through object or embed.
+priv fn object_owner(h: Host) -> base.NodeId {
+    // The tree of a parent that was swept is empty, and the owner went with it.
+    if h.view.parent == NO_SLOT || h.view.owner.is_none() || frame_view(h, h.view.parent).gone { return base.NO_NODE }
+    if !holds_document(frame_tree(h, h.view.parent), h.view.owner) { return base.NO_NODE }
+    h.view.owner
+}
+
+/// The final response may differ from the requested address after redirects, so re-check the embedding
+/// document's object-src policy here. The current document is the child; CSP belongs to its parent.
+priv fn object_refused(mut h: Host, head: net.Head, kind: str) -> bool {
+    let child = h.at
+    let parent = h.view.parent
+    let owner = object_owner(h)
+    if owner.is_none() { return false }
+    h.enter(parent)
+    let allowed = csp_url(mut h, "object-src", head.url, owner, true, false, head.redirected)
+    h.enter(child)
+    // Without a declared type, let the document loader inspect the first bytes.
+    !allowed || head.status >= 400 || (!kind.is_empty() && shape_of(kind) is .None)
+}
+
+/// Snapshot the embedding document’s enforced policies before switching threads.
+priv fn object_redirect_policy(h: Host) -> Option<net.CspRedirectPolicy> {
+    if h.view.csp.is_empty() { return .None }
+    let origin = if h.view.opaque_origin { fetch_origin(h.doc.url) } else { frame_origin(h, h.at) }
+    let policy = net.CspRedirectPolicy { own: net.csp_origin(origin) ?? net.CspOrigin {} }
+    for p in h.view.csp {
+        if p.report { continue }
+        let k = csp_rule(p, "object-src") ?? continue
+        let rule: view CspRule = p.rules[k]
+        let sources: Vec<str> = []
+        for s in rule.sources {
+            let from = if (try s.find("://")) is .Ok(i) { i + 3 } else { 0 }
+            let end = s.find_from("/", from) ?? s.len()
+            sources.push(base.own(s[..end]))
+        }
+        policy.sources.push(move sources)
+    }
+    if policy.sources.is_empty() { .None } else { .Some(move policy) }
+}

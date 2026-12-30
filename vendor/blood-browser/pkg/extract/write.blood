@@ -1,0 +1,1023 @@
+/// The Markdown writer: one buffer, written front to back. Blocks ask for a break and content
+/// makes it happen, so empty elements leave no trace. Emphasis, links and code are what the
+/// content *wants*; markers are written only when content comes, tight against it.
+namespace extract
+
+/// What a delimiter needs to know about its neighbours (CommonMark's flanking rules). `Odd` is a
+/// character whose class we don't trust, handled as the worse case.
+@derive(Copy, Eq, Show)
+priv enum Cls { Space, Punct, Word, Odd }
+
+@derive(Copy, Eq, Show)
+priv enum Mark { Link, Strong, Em, Del, Sub, Sup, Kbd, Code }
+
+/// An inline format in force. `id` tells links, code spans and HTML tags apart.
+@derive(Copy)
+priv struct Want { mark: Mark, id: u32 }
+
+/// A marker written and not yet closed, `at` this offset. `html` when a tag stands in for it.
+@derive(Copy)
+priv struct Open { mark: Mark, id: u32, at: u64, html: bool }
+
+priv struct LinkInfo {
+    url: str
+    title: str
+    kind: Href
+    /// Closed by a block break already: only a heading opens it again.
+    done: bool = false
+    headed: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum BoxKind { Quote, Item, Indent, Note }
+
+/// Something that puts a prefix before its lines.
+@derive(Copy)
+priv struct Pre {
+    kind: BoxKind
+    /// Columns its later lines are indented by.
+    width: u32
+    /// The bullet, or the character after the number.
+    mark: u8
+    ordered: bool
+    /// The number, or the footnote.
+    num: u64
+    started: bool = false
+    loose: bool = false
+}
+
+/// What a break may be. Bigger wins.
+priv const BR_NONE: u8 = 0
+priv const BR_LINE: u8 = 1
+/// A blank line, unless a list follows inside the same item.
+priv const BR_SOFT: u8 = 2
+priv const BR_BLANK: u8 = 3
+
+@derive(Copy, Eq, Show)
+priv enum Flat { No, Heading, Cell }
+
+/// Prefixes deeper than this are left out: their size would grow with the square of the input.
+priv const MAX_BOXES: u64 = 32
+
+priv struct Out {
+    out: std.bytes.Bytes
+    base: Base
+    want: Vec<Want> = []
+    open: Vec<Open> = []
+    goal: Vec<Want> = []
+    links: Vec<LinkInfo> = []
+    boxes: Vec<Pre> = []
+    notes: Vec<Note> = []
+    /// The break due before the next content, and whether the line has content yet.
+    pending: u8 = BR_BLANK
+    mid: bool = false
+    any: bool = false
+    min_depth: u64 = 0
+    space: bool = false
+    br: bool = false
+    dirty: bool = false
+    line_start: bool = true
+    /// Where the current line's content starts, and where the last marker or raw text ended.
+    line_at: u64 = 0
+    seg: u64 = 0
+    /// The line so far is a number: a dot after it would make a list.
+    digits: bool = false
+    /// Content right here stays on this line, whatever block it's in.
+    glue: u64 = std.u64.MAX
+    flat: Flat = .No
+    head: u32 = 0
+    /// A list item's marker inside a table cell: 0 for a dash, a number plus one, or -1 for none.
+    bullet: i64 = -1
+    list_end: u64 = std.u64.MAX
+    list_mark: u8 = 0
+    next_id: u32 = 1
+    /// Boxes left out because the nesting is too deep.
+    over: u32 = 0
+    tmp: std.bytes.Bytes
+}
+
+priv const K_PLAIN: u8 = 0
+priv const K_SPACE: u8 = 1
+priv const K_SPECIAL: u8 = 2
+
+/// Bytes the copying loop can't just pass over.
+priv const TEXT_CLASS: [u8; 256] = text_class()
+
+priv fn text_class() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..33 { t[i] = K_SPACE }
+    for c in b"\\`*_[]<&~|(:" { t[c] = K_SPECIAL }
+    t[0x7F] = K_SPACE
+    // First bytes of the no-break space, soft hyphen, zero-width space and byte order mark.
+    t[0xC2] = K_SPECIAL
+    t[0xE2] = K_SPECIAL
+    t[0xEF] = K_SPECIAL
+    t
+}
+
+// ---- Character classes ----
+
+priv fn cls_cp(c: u32) -> Cls {
+    if c < 128 {
+        if c <= 32 { return .Space }
+        let b = c.to_u8()
+        return if (b >= '0' && b <= '9') || (lower(b) >= 'a' && lower(b) <= 'z') { .Word } else { .Punct }
+    }
+    if c < 0xC0 {
+        if c == 0xA0 { return .Space }
+        return if c == 0xAA || c == 0xB5 || c == 0xBA || c == 0xB2 || c == 0xB3 || c == 0xB9 || c >= 0xBC && c <= 0xBE { .Word } else { .Punct }
+    }
+    if c == 0xD7 || c == 0xF7 { return .Punct }
+    if c < 0x2C2 { return .Word }
+    if c < 0x1E00 {
+        if c >= 0x400 && c < 0x482 || c >= 0x48A && c < 0x530 || c >= 0x5D0 && c < 0x5EB || c >= 0x620 && c < 0x660 { return .Word }
+        if c >= 0x388 && c < 0x3F6 || c >= 0x1100 && c < 0x1200 { return .Word }
+        return .Odd
+    }
+    if c < 0x1FBD { return .Word }
+    if c >= 0x2000 && c <= 0x200A || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0x1680 { return .Space }
+    if c >= 0x2010 && c <= 0x2027 || c >= 0x2030 && c <= 0x205E { return .Punct }
+    if c >= 0x2190 && c <= 0x23FF || c >= 0x2500 && c <= 0x2767 || c >= 0x27C0 && c <= 0x2BFF { return .Punct }
+    if c >= 0x3001 && c <= 0x3003 || c >= 0x3008 && c <= 0x3011 || c >= 0x3014 && c <= 0x301F || c == 0x30FB { return .Punct }
+    if c >= 0x3041 && c < 0x3097 || c >= 0x30A1 && c <= 0x30FA || c == 0x30FC || c >= 0x3400 && c < 0x4DC0 { return .Word }
+    if c >= 0x4E00 && c < 0xA000 || c >= 0xAC00 && c < 0xD7A4 { return .Word }
+    if c >= 0xFF01 && c <= 0xFF0F || c == 0xFF1A || c == 0xFF1B || c == 0xFF1F { return .Punct }
+    if c >= 0x1F300 && c < 0x1FB00 { return .Punct }
+    if c >= 0x20000 && c < 0x32000 { return .Word }
+    .Odd
+}
+
+/// The class of the character that starts at `i`.
+priv fn cls_at(b: [u8], i: u64) -> Cls {
+    if i >= b.len() { return .Odd }
+    if b[i] < 128 { return cls_cp(b[i].to_u32()) }
+    let n = b.len() - i
+    if b[i] < 0xE0 { return if n < 2 { .Odd } else { cls_cp((b[i].to_u32() & 31) << 6 | b[i + 1].to_u32() & 63) } }
+    if n < 3 { return .Odd }
+    let mid = (b[i + 1].to_u32() & 63) << 6 | b[i + 2].to_u32() & 63
+    if b[i] < 0xF0 { return cls_cp((b[i].to_u32() & 15) << 12 | mid) }
+    if n < 4 { return .Odd }
+    cls_cp((b[i].to_u32() & 7) << 18 | mid << 6 | b[i + 3].to_u32() & 63)
+}
+
+/// Where the character that ends at `end` starts.
+@inline
+priv fn char_start(b: [u8], end: u64) -> u64 {
+    let i = end - 1
+    while i > 0 && b[i] & 0xC0 == 0x80 { i -= 1 }
+    i
+}
+
+/// The class of the last character written on this line; a line's start counts as a space.
+priv fn last_cls(w: Out, end: u64) -> Cls {
+    if end <= w.line_at { return .Space }
+    let b: [u8] = w.out.view_of()
+    cls_at(b[0..end], char_start(b, end))
+}
+
+@inline
+priv fn is_word(c: Cls) -> bool { c is .Word | .Odd }
+
+@inline
+priv fn is_punct(c: Cls) -> bool { c is .Punct | .Odd }
+
+// ---- Editing the tail ----
+
+/// Put `s` in at `at`. Only used near the end of the buffer.
+priv fn insert_at(mut out: std.bytes.Bytes, at: u64, s: [u8]) {
+    let n = out.len()
+    out.resize(n + s.len(), 0)
+    out.copy_within(at + s.len(), at, n - at)
+    out.copy_from_slice(at, s, 0, s.len())
+}
+
+priv fn cut_at(mut out: std.bytes.Bytes, at: u64, len: u64) {
+    let n = out.len()
+    out.copy_within(at, at + len, n - at - len)
+    out.truncate(n - len)
+}
+
+// ---- Lines ----
+
+/// Ask for a break before whatever comes next.
+priv fn brk(mut w: Out, level: u8) {
+    if w.flat is .Heading {
+        w.space = w.mid
+        return
+    }
+    if w.flat is .Cell {
+        if w.mid {
+            close_all(mut w)
+            w.br = true
+        }
+        w.space = false
+        return
+    }
+    if w.mid {
+        close_all(mut w)
+        w.mid = false
+        w.space = false
+        w.br = false
+        w.pending = level
+        return
+    }
+    // The first thing in a list item or a quote goes on its marker's line.
+    if w.boxes.len() > 0 && !w.boxes[w.boxes.len() - 1].started { return }
+    if level > w.pending { w.pending = level }
+}
+
+/// A paragraph-like break, which content glued to this place doesn't make.
+priv fn brk_para(mut w: Out, level: u8) {
+    if w.mid && w.glue == w.out.len() { return }
+    brk(mut w, level)
+}
+
+priv fn close_all(mut w: Out) {
+    if w.open.len() == 0 { return }
+    for i in 0..w.open.len() {
+        if w.open[i].mark is .Link { w.links[w.open[i].id].done = true }
+    }
+    close_to(mut w, 0, .Space)
+    w.dirty = true
+}
+
+priv fn push_spaces(mut out: std.bytes.Bytes, n: u32) { for _ in 0..n { out.push_byte(' ') } }
+
+/// What a box puts before each line after its first.
+priv fn push_rest_prefix(mut out: std.bytes.Bytes, b: Pre) {
+    if b.kind is .Quote { out.push_str("> ") } else { push_spaces(mut out, b.width) }
+}
+
+/// Make the pending break and write the new line's prefixes.
+priv fn begin_line(mut w: Out) {
+    if w.any {
+        w.out.push_byte('\n')
+        if w.pending >= BR_SOFT {
+            let at = w.out.len()
+            for i in 0..w.min_depth { push_rest_prefix(mut w.out, w.boxes[i]) }
+            let n = w.out.len()
+            while n > at && w.out.byte(n - 1) == ' ' { n -= 1 }
+            w.out.truncate(n)
+            w.out.push_byte('\n')
+            if w.min_depth > 0 { w.boxes[w.min_depth - 1].loose = true }
+        }
+    }
+    for i in 0..w.boxes.len() {
+        let b = w.boxes[i]
+        if b.started {
+            push_rest_prefix(mut w.out, b)
+            continue
+        }
+        w.boxes[i].started = true
+        match b.kind {
+            .Quote => w.out.push_str("> ")
+            .Indent => push_spaces(mut w.out, b.width)
+            .Note => {
+                w.out.push_str("[^")
+                w.out.push_str(w.notes[b.num].label)
+                w.out.push_str("]: ")
+            }
+            .Item => {
+                if b.ordered { w.out.push_u64(b.num) }
+                w.out.push_byte(b.mark)
+                w.out.push_byte(' ')
+            }
+        }
+    }
+    if w.head > 0 {
+        for _ in 0..w.head { w.out.push_byte('#') }
+        w.out.push_byte(' ')
+        w.head = 0
+    }
+    w.any = true
+    w.pending = BR_NONE
+    w.min_depth = w.boxes.len()
+    w.space = false
+    w.br = false
+    start_content(mut w)
+}
+
+priv fn start_content(mut w: Out) {
+    w.line_start = true
+    w.digits = false
+    w.line_at = w.out.len()
+    w.seg = w.out.len()
+}
+
+/// Write the space or line break that was held back.
+priv fn flush_gap(mut w: Out) {
+    if w.br {
+        w.br = false
+        w.space = false
+        match w.flat {
+            .Cell => {
+                w.out.push_str("<br>")
+                w.seg = w.out.len()
+                w.line_at = w.out.len()
+            }
+            .Heading => w.out.push_byte(' ')
+            .No => {
+                w.out.push_str("  \n")
+                for i in 0..w.boxes.len() { push_rest_prefix(mut w.out, w.boxes[i]) }
+                start_content(mut w)
+            }
+        }
+    } else if w.space {
+        w.space = false
+        w.out.push_byte(' ')
+    }
+}
+
+priv fn put_bullet(mut w: Out) {
+    if w.br || w.space { flush_gap(mut w) }
+    if w.bullet > 0 {
+        w.out.push_i64(w.bullet - 1)
+        w.out.push_str(". ")
+    } else {
+        w.out.push_str("- ")
+    }
+    w.bullet = -1
+    w.line_at = w.out.len()
+    w.seg = w.out.len()
+}
+
+// ---- Inline formats ----
+
+@inline
+priv fn is_star(m: Mark) -> bool { m is .Strong | .Em | .Del }
+
+priv fn mark_text(m: Mark) -> view str {
+    match m {
+        .Link => "["
+        .Strong => "**"
+        .Em => "*"
+        .Del => "~~"
+        .Sub => "<sub>"
+        .Sup => "<sup>"
+        .Kbd => "<kbd>"
+        .Code => "`"
+    }
+}
+
+priv fn html_open(m: Mark) -> view str {
+    match m {
+        .Strong => "<strong>"
+        .Em => "<em>"
+        .Del => "<del>"
+        _ => mark_text(m)
+    }
+}
+
+priv fn html_close(m: Mark) -> view str {
+    match m {
+        .Strong => "</strong>"
+        .Em => "</em>"
+        .Del => "</del>"
+        .Sub => "</sub>"
+        .Sup => "</sup>"
+        .Kbd => "</kbd>"
+        _ => ""
+    }
+}
+
+priv fn push_want(mut w: Out, mark: Mark) -> u32 {
+    let id = w.next_id
+    w.next_id += 1
+    w.want.push(Want { mark, id })
+    w.dirty = true
+    id
+}
+
+priv fn pop_want(mut w: Out, len: u64) {
+    if w.want.len() > len {
+        w.want.truncate(len)
+        w.dirty = true
+    }
+}
+
+/// The formats content written now should have, outermost first: each kind of emphasis once,
+/// code last, and nothing but links around it.
+priv fn set_goal(mut w: Out) {
+    w.goal.clear()
+    let code: Option<Want> = .None
+    let seen: u32 = 0
+    for i in 0..w.want.len() {
+        let g = w.want[i]
+        match g.mark {
+            .Code => {
+                if code.is_none() { code = .Some(g) }
+                continue
+            }
+            .Link => {
+                let l: view LinkInfo = w.links[g.id]
+                if l.done && !(w.flat is .Heading && !l.headed) { continue }
+                if seen & 1 != 0 { continue }
+                seen |= 1
+            }
+            .Strong => {
+                if seen & 2 != 0 || w.flat is .Heading { continue }
+                seen |= 2
+            }
+            .Em => {
+                if seen & 4 != 0 { continue }
+                seen |= 4
+            }
+            .Del => {
+                if seen & 8 != 0 { continue }
+                seen |= 8
+            }
+            _ => {}
+        }
+        if code.is_some() && !(g.mark is .Link) { continue }
+        if w.goal.len() >= 16 { continue }
+        w.goal.push(g)
+    }
+    if code is .Some(c) { w.goal.push(c) }
+}
+
+@inline
+priv fn same(a: Open, b: Want, gap: bool) -> bool {
+    a.mark == b.mark && (a.id == b.id || is_star(b.mark) || (b.mark is .Code && !gap))
+}
+
+/// Bring the open markers in line with what's wanted, before content whose first character is of
+/// class `next`. Answers false when that character must go in first, outside the new markers:
+/// a marker between a letter and punctuation wouldn't open.
+priv fn sync(mut w: Out, next: Cls, is_text: bool) -> bool {
+    if w.pending != BR_NONE { begin_line(mut w) }
+    if w.bullet >= 0 { put_bullet(mut w) }
+    if !w.dirty {
+        if w.space || w.br { flush_gap(mut w) }
+        return true
+    }
+    let gap = w.space || w.br
+    set_goal(mut w)
+    let keep: u64 = 0
+    while keep < w.open.len() {
+        let o = w.open[keep]
+        let found = false
+        for g in w.goal { if same(o, g, gap) { found = true } }
+        if !found { break }
+        keep += 1
+    }
+    // What to open: wanted and not open. A code span can only be innermost.
+    let fresh: Vec<Want> = []
+    if missing(w, keep, gap, mut fresh) && keep > 0 && w.open[keep - 1].mark is .Code {
+        keep -= 1
+        fresh.clear()
+        let _ = missing(w, keep, gap, mut fresh)
+    }
+    let closing = w.open.len() > keep
+    let emph = false
+    for f in fresh { if is_star(f.mark) { emph = true } }
+    let delay = false
+    if emph && is_text && !gap && is_punct(next) {
+        let before = if closing && !is_star(w.open[w.open.len() - 1].mark) { Cls.Punct } else { last_cls(w, w.out.len()) }
+        delay = is_word(before)
+    }
+    if closing {
+        let after = next
+        if gap {
+            after = .Space
+        } else if !delay && fresh.len() > 0 {
+            let m = w.open[keep].mark
+            for f in fresh { if !same_char(f.mark, m) { after = .Punct } }
+        }
+        close_to(mut w, keep, after)
+    }
+    if w.space || w.br { flush_gap(mut w) }
+    if delay { return false }
+    open_all(mut w, mut fresh, next)
+    w.dirty = false
+    true
+}
+
+@inline
+priv fn same_char(a: Mark, b: Mark) -> bool { (a is .Em | .Strong && b is .Em | .Strong) || (a is .Del && b is .Del) }
+
+priv fn missing(w: Out, keep: u64, gap: bool, mut fresh: Vec<Want>) -> bool {
+    for g in w.goal {
+        let found = false
+        for i in 0..keep { if same(w.open[i], g, gap) { found = true } }
+        if !found { fresh.push(g) }
+    }
+    fresh.len() > 0
+}
+
+priv fn open_all(mut w: Out, mut fresh: Vec<Want>, next: Cls) {
+    if fresh.len() == 0 { return }
+    // `foo**[bar](u)**` wouldn't open, `foo[**bar**](u)` does.
+    if is_star(fresh[0].mark) && is_word(last_cls(w, w.out.len())) {
+        for i in 1..fresh.len() {
+            if fresh[i].mark is .Link {
+                let l = fresh[i]
+                let j = i
+                while j > 0 {
+                    fresh[j] = fresh[j - 1]
+                    j -= 1
+                }
+                fresh[0] = l
+                break
+            }
+        }
+    }
+    for i in 0..fresh.len() {
+        let g = fresh[i]
+        let html = false
+        if is_star(g.mark) {
+            // Stars in a row are one run: what counts is what stands before and after them all.
+            let ch: u8 = if g.mark is .Del { '~' } else { '*' }
+            let end = w.out.len()
+            while end > w.line_at && w.seg == w.out.len() && w.out.byte(end - 1) == ch && !(end > 1 && w.out.byte(end - 2) == '\\') { end -= 1 }
+            let after = next
+            for j in i + 1..fresh.len() {
+                if !same_char(fresh[j].mark, g.mark) {
+                    after = .Punct
+                    break
+                }
+            }
+            html = is_word(last_cls(w, end)) && is_punct(after)
+        }
+        if g.mark is .Link {
+            // `!` before a link would make it an image.
+            let n = w.out.len()
+            if n > w.seg && w.out.byte(n - 1) == '!' {
+                w.out.truncate(n - 1)
+                w.out.push_str("\\!")
+            }
+            if w.flat is .Heading { w.links[g.id].headed = true }
+        }
+        let at = w.out.len()
+        w.out.push_str(if html { html_open(g.mark) } else { mark_text(g.mark) })
+        w.open.push(Open { mark: g.mark, id: g.id, at, html })
+        w.seg = w.out.len()
+        w.line_start = false
+        w.digits = false
+    }
+}
+
+/// Close open markers down to `keep` of them. `after` is what comes next.
+priv fn close_to(mut w: Out, keep: u64, after: Cls) {
+    while w.open.len() > keep {
+        let top = w.open.len() - 1
+        let o = w.open[top]
+        if !is_star(o.mark) || o.html {
+            match o.mark {
+                .Link => close_link(mut w, o)
+                .Code => close_code(mut w, o)
+                _ => w.out.push_str(html_close(o.mark))
+            }
+            w.open.truncate(top)
+            w.seg = w.out.len()
+            continue
+        }
+        // Emphasis that ends in the same place closes with one run of stars.
+        let low = top
+        while low > keep && same_char(w.open[low - 1].mark, o.mark) && !w.open[low - 1].html { low -= 1 }
+        let then = if low > keep { Cls.Punct } else { after }
+        close_stars(mut w, low, then)
+    }
+}
+
+priv fn close_stars(mut w: Out, low: u64, after: Cls) {
+    let n = w.out.len()
+    let at = n
+    if is_word(after) && is_punct(last_cls(w, n)) {
+        // `**Note:**text` doesn't close; `**Note**:text` does.
+        let o = w.open[w.open.len() - 1]
+        let from = o.at + mark_text(o.mark).len()
+        let lo = if w.seg > from { w.seg } else { from }
+        at = trailing(w.out.view_of(), lo, n)
+        if at == from {
+            // Nothing but punctuation: it isn't worth a marker.
+            let len = mark_text(o.mark).len()
+            cut_at(mut w.out, o.at, len)
+            w.seg -= len
+            w.open.truncate(w.open.len() - 1)
+            return
+        }
+        if at == n {
+            while w.open.len() > low {
+                let p = w.open[w.open.len() - 1]
+                let len = mark_text(p.mark).len()
+                cut_at(mut w.out, p.at, len)
+                insert_at(mut w.out, p.at, html_open(p.mark))
+                w.out.push_str(html_close(p.mark))
+                w.open.truncate(w.open.len() - 1)
+            }
+            w.seg = w.out.len()
+            return
+        }
+    }
+    let p = at
+    while w.open.len() > low {
+        let m: view str = mark_text(w.open[w.open.len() - 1].mark)
+        if p == w.out.len() { w.out.push_str(m) } else { insert_at(mut w.out, p, m) }
+        p += m.len()
+        w.open.truncate(w.open.len() - 1)
+    }
+    w.seg = p
+}
+
+/// Where the punctuation and spaces at the end of `b[lo..n]` start.
+priv fn trailing(b: [u8], lo: u64, n: u64) -> u64 {
+    let p = n
+    while p > lo {
+        let s = char_start(b, p)
+        if s < lo || is_word_strict(cls_at(b[0..p], s)) { break }
+        p = s
+    }
+    p
+}
+
+@inline
+priv fn is_word_strict(c: Cls) -> bool { c is .Word }
+
+/// Turn the text since the backquote into a code span its content can't end.
+priv fn close_code(mut w: Out, o: Open) {
+    let from = o.at + 1
+    let b: [u8] = w.out.view_of()
+    let longest: u64 = 0
+    let run: u64 = 0
+    for i in from..b.len() {
+        run = if b[i] == '`' { run + 1 } else { 0 }
+        if run > longest { longest = run }
+    }
+    if longest == 0 {
+        w.out.push_byte('`')
+        return
+    }
+    let pad = b[from] == '`' || b[b.len() - 1] == '`'
+    let fence: str = ""
+    for _ in 0..longest { fence.push("`") }
+    if pad {
+        insert_at(mut w.out, from, " ")
+        w.out.push_byte(' ')
+    }
+    insert_at(mut w.out, from, fence)
+    w.out.push_str(fence)
+    w.out.push_byte('`')
+}
+
+priv fn close_link(mut w: Out, o: Open) {
+    let from = o.at + 1
+    let n = w.out.len()
+    let l: view LinkInfo = w.links[o.id]
+    let u: [u8] = l.url
+    {
+        let b: [u8] = w.out.view_of()
+        let t = b[from..n]
+        // A permalink after a heading's text says nothing.
+        if w.flat is .Heading && l.kind is .Fragment && is_anchor_sign(t) {
+            w.out.truncate(o.at)
+            let k = o.at
+            while k > w.line_at && w.out.byte(k - 1) == ' ' {
+                k -= 1
+                w.out.truncate(k)
+                w.space = true
+            }
+            return
+        }
+        // An address that shows itself.
+        let mail = u.starts_with(b"mailto:") && u.len() > 7 && u[7..] == t && find_any(t, 0, "@") < t.len()
+        let web = u == t || (u.len() == t.len() + 1 && u[u.len() - 1] == '/' && u[0..t.len()] == t)
+        if l.title.is_empty() && (mail || (web && l.kind is .Web && scheme_len(t) > 0)) && !(w.flat is .Cell && find_any(t, 0, "|") < t.len()) {
+            w.out.truncate(o.at)
+            w.out.push_byte('<')
+            w.out.push_bytes(if mail { u[7..] } else { u })
+            w.out.push_byte('>')
+            return
+        }
+    }
+    w.out.push_str("](")
+    push_url(mut w.out, u, w.flat is .Cell)
+    push_title(mut w.out, l.title, w.flat is .Cell)
+    w.out.push_byte(')')
+}
+
+priv fn is_anchor_sign(t: [u8]) -> bool {
+    // A single private-use glyph in a heading permalink is an icon font.
+    if t.len() == 3 && (t[0] == 0xEE || (t[0] == 0xEF && t[1] < 0xA4)) { return true }
+    t == b"#" || t == b"\\#" || t == b"\xc2\xb6" || t == b"\xc2\xa7" || t == b"\xf0\x9f\x94\x97" || t == b"[#]" || t == b"\\[#\\]"
+}
+
+/// An address inside `(...)`.
+priv fn push_url(mut out: std.bytes.Bytes, u: [u8], cell: bool) {
+    let depth: u64 = 0
+    let even = true
+    let plain = true
+    for c in u {
+        if c == '(' {
+            depth += 1
+            if depth > 20 { even = false }
+        } else if c == ')' {
+            if depth == 0 { even = false } else { depth -= 1 }
+        } else if c == '|' || c <= ' ' || c == '\\' || c == '<' {
+            plain = false
+        }
+    }
+    if depth > 0 { even = false }
+    if plain && even {
+        out.push_bytes(u)
+        return
+    }
+    for c in u {
+        if (c == '(' || c == ')') && !even {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '|' && cell {
+            out.push_str("%7C")
+        } else if c <= ' ' || c == '\\' || c == '<' {
+            out.push_byte('%')
+            out.push_byte(HEX[c >> 4])
+            out.push_byte(HEX[c & 15])
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+/// ` "title"`, on one line, or nothing.
+priv fn push_title(mut out: std.bytes.Bytes, title: str, cell: bool) {
+    let t: [u8] = title
+    if t.len() == 0 { return }
+    out.push_str(" \"")
+    let gap = false
+    let some = false
+    for c in t {
+        if is_ws(c) {
+            gap = some
+            continue
+        }
+        if gap { out.push_byte(' ') }
+        gap = false
+        some = true
+        if c == '"' || c == '\\' || (c == '|' && cell) { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.push_byte('"')
+}
+
+// ---- Text ----
+
+/// Text as the page has it: white space collapses and Markdown's own characters are escaped where
+/// they'd mean something. `lines` keeps line feeds as line breaks.
+priv fn write_text(mut w: Out, s: [u8], lines: bool) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        let k = TEXT_CLASS[c]
+        if k == K_SPACE {
+            if c == '\n' && lines { hard_break(mut w) } else if w.mid { w.space = true }
+            i += 1
+            continue
+        }
+        if k == K_SPECIAL {
+            let z = blank_len(s, i)
+            if z > 0 {
+                // A no-break space is a space here; a soft hyphen or zero-width space is nothing.
+                if c == 0xC2 && s[i + 1] == 0xA0 && w.mid { w.space = true }
+                i += z
+                continue
+            }
+        }
+        if w.pending != BR_NONE || w.dirty || w.space || w.br || w.bullet >= 0 {
+            if !sync(mut w, cls_at(s, i), true) {
+                // This character stays outside the marker that comes after it.
+                let e = i + 1
+                while e < n && s[e] & 0xC0 == 0x80 { e += 1 }
+                w.mid = true
+                put_run(mut w, s, i, e)
+                i = e
+                continue
+            }
+        }
+        w.mid = true
+        // One run: words with single spaces between them.
+        let j = i
+        while j < n {
+            let d = TEXT_CLASS[s[j]]
+            if d == K_PLAIN {
+                j += 1
+            } else if d == K_SPACE {
+                if s[j] != ' ' || j + 1 >= n || TEXT_CLASS[s[j + 1]] == K_SPACE || blank_len(s, j + 1) > 0 { break }
+                j += 1
+            } else {
+                if blank_len(s, j) > 0 { break }
+                j += 1
+            }
+        }
+        put_run(mut w, s, i, j)
+        i = j
+    }
+}
+
+/// The length of the invisible character at `i`, or 0.
+@inline
+priv fn blank_len(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c == 0xC2 {
+        if i + 1 < s.len() && (s[i + 1] == 0xA0 || s[i + 1] == 0xAD) { return 2 }
+    } else if c == 0xE2 {
+        if i + 2 < s.len() && s[i + 1] == 0x80 && (s[i + 2] == 0x8B || s[i + 2] == 0x8E || s[i + 2] == 0x8F) { return 3 }
+    } else if c == 0xEF {
+        if i + 2 < s.len() && s[i + 1] == 0xBB && s[i + 2] == 0xBF { return 3 }
+    }
+    0
+}
+
+priv fn in_code(w: Out) -> bool { w.open.len() > 0 && w.open[w.open.len() - 1].mark is .Code }
+
+/// Copy `s[from..to]`, escaping what needs it. Spaces in it are single and inside words.
+priv fn put_run(mut w: Out, s: [u8], from: u64, to: u64) {
+    if in_code(w) {
+        if w.flat is .Cell {
+            for k in from..to {
+                if s[k] == '|' { w.out.push_byte('\\') }
+                w.out.push_byte(s[k])
+            }
+        } else {
+            w.out.push_bytes(s[from..to])
+        }
+        w.line_start = false
+        return
+    }
+    let i = from
+    if w.line_start {
+        w.line_start = false
+        i = put_line_start(mut w, s, from, to)
+    } else if w.digits {
+        w.digits = false
+        // "1" then ". text" from two nodes.
+        if (s[from] == '.' || s[from] == ')') && (from + 1 >= to || s[from + 1] == ' ') { w.out.push_byte('\\') }
+    }
+    let mark = i
+    let link = false
+    for o in w.open { if o.mark is .Link { link = true } }
+    let even = !link || balanced(s, from, to)
+    while i < to {
+        if TEXT_CLASS[s[i]] != K_SPECIAL {
+            i += 1
+            continue
+        }
+        let c = s[i]
+        if c == ':' {
+            // An address in the text: escapes would break it.
+            if i + 3 < to && s[i + 1] == '/' && s[i + 2] == '/' && is_http(s, from, i) {
+                let e = i + 3
+                while e < to && s[e] > ' ' && s[e] != '<' && s[e] != '|' && s[e] != '`' && s[e] != '\\' && s[e] != ']' && s[e] != '*' { e += 1 }
+                i = e
+                continue
+            }
+            // `[a]: b` would define a link.
+            let close = if i > from { s[i - 1] == ']' } else { w.out.len() > w.seg && w.out.byte(w.out.len() - 1) == ']' }
+            if !close || (w.line_at >= w.out.len() || w.out.byte(w.line_at) != '[') && !(mark == from && s[from] == '[') {
+                i += 1
+                continue
+            }
+        } else if !needs_escape(w, s, from, i, to, c, even) {
+            i += 1
+            continue
+        }
+        w.out.push_bytes(s[mark..i])
+        w.out.push_byte('\\')
+        mark = i
+        i += 1
+    }
+    w.out.push_bytes(s[mark..to])
+}
+
+/// Whether `s[..colon]` ends in `http` or `https` as a word of its own.
+priv fn is_http(s: [u8], from: u64, colon: u64) -> bool {
+    let k = colon
+    if k > from && s[k - 1] == 's' { k -= 1 }
+    if k < from + 4 || s[k - 4..k] != b"http" { return false }
+    k == from + 4 || !(cls_at(s, k - 5) is .Word)
+}
+
+/// Every `[` in the run has its `]`, so neither can end a link around them.
+priv fn balanced(s: [u8], from: u64, to: u64) -> bool {
+    let d: u64 = 0
+    for i in from..to {
+        if s[i] == '[' { d += 1 }
+        if s[i] == ']' {
+            if d == 0 { return false }
+            d -= 1
+        }
+    }
+    d == 0
+}
+
+priv fn needs_escape(w: Out, s: [u8], from: u64, i: u64, to: u64, c: u8, even: bool) -> bool {
+    // Neighbours in the text. The end of the run isn't the end of the line, so assume the worst.
+    let end = i + 1 >= s.len()
+    let nx: u8 = if end { 0 } else { s[i + 1] }
+    let first = i == from && w.out.len() <= w.line_at
+    let pv: u8 = if i > from { s[i - 1] } else if first { ' ' } else { w.out.byte(w.out.len() - 1) }
+    match c {
+        '\\' => end || i + 1 >= to || cls_at(s, i + 1) is .Punct && nx < 128
+        '`' => true
+        '*' => first || !(pv == ' ' && !end && is_ws(nx))
+        '_' => {
+            if pv == ' ' && !first && !end && is_ws(nx) { return false }
+            !(is_wordish(pv) && !end && is_wordish(nx))
+        }
+        '~' => pv != ' ' || end || nx == '~'
+        '[' => !even || nx == '^'
+        ']' => !even
+        // `](` makes a link of brackets that aren't one.
+        '(' => pv == ']' && (i > from || w.out.len() > w.seg)
+        '<' => end || nx == '/' || nx == '!' || nx == '?' || lower(nx) >= 'a' && lower(nx) <= 'z'
+        '&' => {
+            if end { return true }
+            let k = i + 1
+            if s[k] == '#' { k += 1 }
+            let a = k
+            while k < s.len() && k - a < 32 && (is_wordish(s[k]) && s[k] < 128 && s[k] != '_') { k += 1 }
+            k > a && k < s.len() && s[k] == ';'
+        }
+        '|' => w.flat is .Cell
+        _ => false
+    }
+}
+
+/// A byte of a letter or digit. Bytes past ASCII count: most are letters, and an underscore
+/// between them that isn't escaped can at worst be literal.
+@inline
+priv fn is_wordish(c: u8) -> bool { c >= 128 || (c >= '0' && c <= '9') || (lower(c) >= 'a' && lower(c) <= 'z') }
+
+/// Escape what would start a list, heading, quote, rule or underline at the start of a line.
+/// Returns where the rest of the run starts.
+priv fn put_line_start(mut w: Out, s: [u8], from: u64, to: u64) -> u64 {
+    if !(w.flat is .No) { return from }
+    let c = s[from]
+    let nx: u8 = if from + 1 < to { s[from + 1] } else { ' ' }
+    match c {
+        '-' | '+' => {
+            let k = from + 1
+            while c == '-' && k < to && s[k] == '-' { k += 1 }
+            if nx == ' ' || (k > from + 1 && k == to) {
+                w.out.push_byte('\\')
+                w.out.push_byte(c)
+                return from + 1
+            }
+        }
+        '>' => {
+            w.out.push_str("\\>")
+            return from + 1
+        }
+        '=' => {
+            let k = from
+            while k < to && s[k] == '=' { k += 1 }
+            if k == to { w.out.push_byte('\\') }
+        }
+        '#' => {
+            let k = from
+            while k < to && s[k] == '#' { k += 1 }
+            if k - from <= 6 && (k == to || s[k] == ' ') { w.out.push_byte('\\') }
+        }
+        '|' | ':' => if nx == '-' || nx == ' ' { w.out.push_byte('\\') }
+        _ => if c >= '0' && c <= '9' {
+            let k = from
+            while k < to && s[k] >= '0' && s[k] <= '9' { k += 1 }
+            w.out.push_bytes(s[from..k])
+            if k == to {
+                w.digits = k - from <= 9
+                return k
+            }
+            if k - from <= 9 && (s[k] == '.' || s[k] == ')') && (k + 1 >= to || s[k + 1] == ' ') {
+                w.out.push_byte('\\')
+                w.out.push_byte(s[k])
+                return k + 1
+            }
+            return k
+        }
+    }
+    from
+}
+
+/// A `<br>`. Two in a row end the paragraph.
+priv fn hard_break(mut w: Out) {
+    if !w.mid || w.glue == w.out.len() { return }
+    if w.flat is .Heading {
+        w.space = true
+        return
+    }
+    if w.br && w.flat is .No {
+        brk(mut w, BR_SOFT)
+        return
+    }
+    w.br = true
+    w.space = false
+}
+
+/// Markdown that needs no escaping: images, tags, maths.
+priv fn raw(mut w: Out, s: [u8]) {
+    let _ = sync(mut w, .Punct, false)
+    w.out.push_bytes(s)
+    w.mid = true
+    w.line_start = false
+    w.digits = false
+    w.seg = w.out.len()
+}

@@ -1,0 +1,159 @@
+/// Two-prime RSA key generation for exponent 65537. Only the browser's
+/// entropy source may supply the seed; never reuse it. As with the rest of
+/// this package, unaudited. Prime search is variable time.
+namespace webcrypto
+
+priv const F4: u64 = 65537
+
+priv fn small_primes() -> Vec<u32> {
+    let composite: Vec<u8> = Vec.filled(4096,0)
+    let out: Vec<u32> = []
+    for p in 2u32..4096 {
+        if composite[p] != 0 { continue }
+        if p > 2 { out.push(p) }
+        let j = p*p
+        while j < 4096 { composite[j] = 1; j += p }
+    }
+    out
+}
+
+/// Cheap composite rejection before the full TLS private-key checks.
+priv fn candidate_ok(bytes: [u8], primes: Vec<u32>) -> bool {
+    for p in primes {
+        let r: u32 = 0
+        for b in bytes { r = ((r << 8) | b.to_u32()) % p }
+        if r == 0 { return false }
+    }
+    let rem: u64 = 0
+    for b in bytes { rem = ((rem << 8) | b.to_u64()) % F4 }
+    rem != 1
+}
+
+priv fn pick_candidate(mut x: [u64;66], k: u64, seed: [u8], side: u8, primes: Vec<u32>, deadline: u64) -> bool
+    requires k == 16 || k == 24 || k == 32 {
+    let label = std.bytes.Bytes.new()
+    let bytes = std.bytes.Bytes.new()
+    defer bytes.zeroize()
+    let rr: [u64;66] = [0;66]
+    let exp: [u64;66] = [0;66]
+    let base: [u64;66] = [0;66]
+    let power: [u64;66] = [0;66]
+    defer rsa_ct_wipe(mut rr)
+    defer rsa_ct_wipe(mut exp)
+    defer rsa_ct_wipe(mut power)
+    base[0] = 2
+    for trial in 0u32..16384 {
+        if std.perf.now_ns() >= deadline { return false }
+        bytes.clear()
+        for block in 0..k/8 {
+            label.clear()
+            label.push_str("blood-browser/RSA/v1")
+            label.push_byte(side)
+            label.push_byte(k.to_u8())
+            label.push_u32_be(trial)
+            label.push_byte(block.to_u8())
+            let digest = std.crypto.hmac_sha512(seed,label)
+            bytes.push_bytes(digest)
+            zeroize_bytes(mut digest)
+        }
+        // Both high bits set gives a full-width modulus.
+        bytes.set(0,bytes.view_of()[0] | 0xc0)
+        bytes.set(k*8-1,bytes.view_of()[k*8-1] | 1)
+        if !candidate_ok(bytes,primes) { continue }
+        mont_load_be(mut x,bytes)
+        let inv = mont_n0inv(x[0])
+        rsa_ct_rr(mut rr,x,k)
+        exp = x
+        let _ = rsa_ct_minus_one(mut exp,k)
+        rsa_ct_exp_mod(mut power,base,exp,x,k,rr,inv)
+        if !rsa_ct_is_one(power) { continue }
+        // This is a candidate, not an accepted prime. The mandatory
+        // validation below runs all rounds for both components once.
+        return true
+    }
+    false
+}
+
+priv fn magnitude(x: [u64;66], limbs: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    defer bytes.zeroize()
+    mont_store_be(x,limbs*8,mut bytes)
+    let off: u64 = 0
+    while off < bytes.len() && bytes.view_of()[off] == 0 { off += 1 }
+    std.slice.to_vec(bytes.view_of()[off..])
+}
+
+/// d = (1 + t*phi)/65537. Find t in the small prime field; divide
+/// exactly in base 2^32, retaining the leading carry word.
+priv fn private_exponent(mut d: [u64;66], phi: [u64;66], limbs: u64) -> bool {
+    let r: u64 = 0
+    for i in 0..limbs {
+        let word = phi[limbs-1-i]
+        r = ((r << 32) | (word >> 32)) % F4
+        r = ((r << 32) | (word & 0xffffffff)) % F4
+    }
+    if r == 0 { return false }
+    let inv: u64 = 1
+    for _i in 0u64..16 { inv = (((inv*inv)%F4)*r)%F4 }
+    let tmp: [u64;66] = [0;66]
+    defer rsa_ct_wipe(mut tmp)
+    rsa_ct_mul_small(mut tmp,phi,limbs,F4-inv)
+    // phi is even.
+    tmp[0] |= 1
+    let carry = tmp[limbs]
+    for i in 0..limbs {
+        let j = limbs-1-i
+        let hi = (carry << 32) | (tmp[j] >> 32)
+        let lo = ((hi%F4) << 32) | (tmp[j] & 0xffffffff)
+        d[j] = ((hi/F4) << 32) | (lo/F4)
+        carry = lo%F4
+    }
+    carry == 0
+}
+
+pub fn generate_rsa(bits: u32, seed: [u8], deadline: u64) -> Key fails { OperationError } {
+    if seed.len() != 32 || !(bits is 2048 | 3072 | 4096) { fail OperationError {} }
+    let k = bits.to_u64()/128
+    let primes = small_primes()
+    let p: [u64;66] = [0;66]
+    let q: [u64;66] = [0;66]
+    let n: [u64;66] = [0;66]
+    let phi: [u64;66] = [0;66]
+    let d: [u64;66] = [0;66]
+    let dp: [u64;66] = [0;66]
+    let dq: [u64;66] = [0;66]
+    let qi: [u64;66] = [0;66]
+    let rr: [u64;66] = [0;66]
+    let reduced: [u64;66] = [0;66]
+    defer rsa_ct_wipe(mut p)
+    defer rsa_ct_wipe(mut q)
+    defer rsa_ct_wipe(mut phi)
+    defer rsa_ct_wipe(mut d)
+    defer rsa_ct_wipe(mut dp)
+    defer rsa_ct_wipe(mut dq)
+    defer rsa_ct_wipe(mut qi)
+    defer rsa_ct_wipe(mut rr)
+    defer rsa_ct_wipe(mut reduced)
+    if !pick_candidate(mut p,k,seed,0,primes,deadline) || !pick_candidate(mut q,k,seed,1,primes,deadline) { fail OperationError {} }
+    rsa_ct_mul_big(mut n,p,q,k,k)
+    let pm = p
+    let qm = q
+    defer rsa_ct_wipe(mut pm)
+    defer rsa_ct_wipe(mut qm)
+    let _ = rsa_ct_minus_one(mut pm,k)
+    let _ = rsa_ct_minus_one(mut qm,k)
+    rsa_ct_mul_big(mut phi,pm,qm,k,k)
+    if !private_exponent(mut d,phi,k*2) { fail OperationError {} }
+    rsa_ct_mod_bits(mut dp,d,k*128,pm,k)
+    rsa_ct_mod_bits(mut dq,d,k*128,qm,k)
+    rsa_ct_mod_bits(mut reduced,q,k*64,p,k)
+    let _ = rsa_ct_minus_one(mut pm,k)
+    rsa_ct_rr(mut rr,p,k)
+    rsa_ct_exp_mod(mut qi,reduced,pm,p,k,rr,mont_n0inv(p[0]))
+    let parts: Vec<Vec<u8>> = [magnitude(n,k*2),[1,0,1],magnitude(d,k*2),magnitude(p,k),magnitude(q,k),magnitude(dp,k),magnitude(dq,k),magnitude(qi,k)]
+    let key = Key { curve:"RSA", rsa:move parts }
+    // Exactly the same validation as importing an untrusted key, with
+    // no cache lookup. Never publish a key on failure or cancellation.
+    if !validate_before(mut key,deadline,{ _ => .None }) { fail OperationError {} }
+    key
+}

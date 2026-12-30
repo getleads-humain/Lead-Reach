@@ -1,0 +1,73 @@
+namespace layout
+
+test "pretty avoids a short lone final word without moving an ordinary two-word ending" {
+    let p = page()
+    p.s.texts[0].pretty = true
+    let s = style(.Block)
+    s.width = px(125.0)
+    let root = add(mut p,0,s.clone())
+    let _ = words(mut p,root,"word word word word")
+    let t = solve(p)
+    assert t.lines.len() == 2
+    assert (t.lines[0].w - t.lines[1].w).abs() < EPS
+    let other = add(mut p,0,move s)
+    let _ = words(mut p,other,"word word word www i")
+    let again = solve(p)
+    assert again.lines.len() == 4
+    assert again.lines[2].w > 100.0
+}
+
+test "pretty neither adds a line nor moves a long final word" {
+    let p = page()
+    p.s.texts[0].pretty = true
+    let s = style(.Block)
+    s.width = px(125.0)
+    let root = add(mut p,0,move s)
+    let _ = words(mut p,root,"word word word lengthy")
+    let t = solve(p)
+    assert t.lines.len() == 2 && t.lines[0].w > 100.0
+}
+
+
+test "pretty avoids a final single word without rewrapping earlier lines" {
+    let p = page()
+    p.s.texts[0].pretty = true
+    let s = style(.Block)
+    s.width = px(125.0)
+    let root = add(mut p,0,move s)
+    let _ = words(mut p,root,"word word word word word word word")
+    let t = solve(p)
+    assert t.lines.len() == 3
+    assert t.lines[0].w > t.lines[1].w && (t.lines[1].w-t.lines[2].w).abs() < EPS
+}
+
+test "pretty keeps a two-word tail and respects nowrap" {
+    for nowrap in [false,true] {
+        let p = page()
+        p.s.texts[0].pretty = true
+        if nowrap { p.s.texts[0].white_space = .NoWrap }
+        let s = style(.Block)
+        s.width = px(125.0)
+        let root = add(mut p,0,move s)
+        let _ = words(mut p,root,"word word word word word")
+        let t = solve(p)
+        if nowrap { assert t.lines.len() == 1 }
+        else { assert t.lines.len() == 2 && t.lines[0].w > t.lines[1].w }
+    }
+}
+
+test "pretty moves one word before a final inline and preserves centering" {
+    let p = page()
+    p.s.texts[0].pretty = true
+    p.s.texts[0].align = .Center
+    let s = style(.Block)
+    s.width = px(125.0)
+    let root = add(mut p,0,move s)
+    let _ = words(mut p,root,"word word word ")
+    let e = element(mut p,root,"em",style(.Inline))
+    let _ = words(mut p,e,"word")
+    let t = solve(p)
+    assert t.lines.len() == 2
+    assert (t.lines[0].w-t.lines[1].w).abs() < EPS
+    assert (t.lines[0].x*2.0+t.lines[0].w-125.0).abs() < EPS
+}

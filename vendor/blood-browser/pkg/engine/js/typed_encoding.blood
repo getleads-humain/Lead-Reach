@@ -1,0 +1,150 @@
+namespace js
+
+priv fn install_byte_encoding(mut rt: Runtime, ctor: Value, proto: Value, m: u32) {
+    rt.install(ctor, m, [Def { name: "fromHex", id: 120, len: 1 }, Def { name: "fromBase64", id: 121, len: 1 }])
+    rt.install(proto, m, [
+        Def { name: "setFromHex", id: 122, len: 1 }, Def { name: "setFromBase64", id: 123, len: 1 }
+        Def { name: "toHex", id: 124 }, Def { name: "toBase64", id: 125 }
+    ])
+}
+
+priv fn byte_encoding(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let v = rt.this(a)
+    if id >= 122 && (rt.class_of(v) != CLASS_TYPED_ARRAY || rt.hidden(v, 3).ix() != 1) { fail rt.type_error("Expected a Uint8Array") }
+    if (id == 122 || id == 123) && immutable_view(rt, v) { fail rt.type_error("Immutable buffer") }
+    let input = rt.arg(a, 0)
+    if id < 124 && !input.is_string() { fail rt.type_error("Expected a string") }
+    let url = false
+    let omit = false
+    let last = "loose"
+    if id % 2 == 1 {
+        let options = rt.arg(a, if id == 125 { 0 } else { 1 })
+        if !options.is_undefined() {
+            if !options.is_object() { fail rt.type_error("Invalid Base64 options") }
+            let alphabet = rt.get_str(options, "alphabet")?
+            if !alphabet.is_undefined() {
+                if !alphabet.is_string() { fail rt.type_error("Invalid alphabet") }
+                let name = rt.to_utf8(alphabet)
+                if name == "base64url" { url = true } else if name != "base64" { fail rt.type_error("Invalid alphabet") }
+            }
+            if id == 125 {
+                let op = rt.get_str(options, "omitPadding")?
+                omit = rt.truthy(op)
+            } else {
+                let op = rt.get_str(options, "lastChunkHandling")?
+                if !op.is_undefined() {
+                    if !op.is_string() { fail rt.type_error("Expected lastChunkHandling string") }
+                    last = rt.to_utf8(op)
+                    if last != "loose" && last != "strict" && last != "stop-before-partial" { fail rt.type_error("Invalid lastChunkHandling") }
+                }
+            }
+        }
+    }
+    let span = ByteSpan { index: 0, off: 0, bytes: rt.heap_limit }
+    if id >= 122 {
+        let .Some(s) = view_span(rt, v) else { fail rt.type_error("Invalid view") }
+        span = s
+    }
+    if id >= 124 {
+        let b: [u8] = rt.buffers[span.index][span.off..span.off + span.bytes]
+        let mode: std.enc.Base64 = if url { if omit { .UrlNoPad } else { .Url } } else if omit { .StandardNoPad } else { .Standard }
+        let text = if id == 124 { std.enc.hex_str(b) } else { std.enc.base64_str(b, mode) }
+        return rt.str(text)
+    }
+    let chars = rt.chars(input)
+    let bytes: Vec<u8> = []
+    let read = if id % 2 == 0 { decode_hex(rt, chars, span.bytes, mut bytes) }
+        else { decode_base64(rt, chars, span.bytes, url, last, mut bytes) }
+    if id >= 122 {
+        // setFrom* commits every complete chunk preceding an error.
+        for j in 0..bytes.len() { rt.buffers[span.index][span.off + j] = bytes[j] }
+    }
+    let .Some(n) = read else { fail rt.syntax_error("Invalid byte encoding") }
+    if id >= 122 {
+        let result = rt.new_object()
+        let key = rt.key("read")
+        rt.define(result, key, Value.uint(n.to_u64()))
+        let written = rt.key("written")
+        rt.define(result, written, Value.uint(bytes.len()))
+        return result
+    }
+    let result = typed_alloc(mut rt, rt.proto(P_INT8_ARRAY + 1), 1, bytes.len())?
+    let index = rt.hidden(rt.hidden(result, 0), 0).ix()
+    rt.buffers[index] = bytes
+    result
+}
+
+priv fn hex_nibble(c: u32) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u8()) }
+    let ch = c | 32
+    if ch >= 'a' && ch <= 'f' { return .Some((ch - 'a' + 10).to_u8()) }
+    .None
+}
+
+priv fn decode_hex(rt: Runtime, c: Chars, cap: u64, mut out: Vec<u8>) -> Option<u32> {
+    if c.len % 2 != 0 { return .None }
+    let i: u32 = 0
+    while i < c.len && out.len() < cap {
+        let hi = hex_nibble(rt.unit(c, i))?
+        let lo = hex_nibble(rt.unit(c, i + 1))?
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    .Some(i)
+}
+
+priv fn sextet(c: u32, url: bool) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { return .Some(c - 'A') }
+    if c >= 'a' && c <= 'z' { return .Some(c - 'a' + 26) }
+    if c >= '0' && c <= '9' { return .Some(c - '0' + 52) }
+    if c == (if url { 45 } else { 43 }) { return .Some(62) }
+    if c == (if url { 95 } else { 47 }) { return .Some(63) }
+    .None
+}
+
+priv fn skip_b64_space(rt: Runtime, c: Chars, mut i: u32) {
+    while i < c.len && rt.unit(c, i) is 9 | 10 | 12 | 13 | 32 { i += 1 }
+}
+
+priv fn decode_base64(rt: Runtime, c: Chars, cap: u64, url: bool, last: str, mut out: Vec<u8>) -> Option<u32> {
+    let i: u32 = 0
+    let committed: u32 = 0
+    while out.len() < cap {
+        let n: u32 = 0
+        let bits: u32 = 0
+        while n < 4 {
+            skip_b64_space(rt, c, mut i)
+            if i == c.len {
+                if n == 0 { return .Some(i) }
+                if last == "stop-before-partial" { return .Some(committed) }
+                if last == "strict" || n == 1 { return .None }
+                break
+            }
+            let ch = rt.unit(c, i)
+            if ch == '=' {
+                if n < 2 { return .None }
+                i += 1
+                skip_b64_space(rt, c, mut i)
+                if n == 2 {
+                    if i == c.len && last == "stop-before-partial" { return .Some(committed) }
+                    if i == c.len || rt.unit(c, i) != '=' { return .None }
+                    i += 1
+                    skip_b64_space(rt, c, mut i)
+                }
+                if i < c.len { return .None }
+                if last == "strict" && (bits & (if n == 2 { 15 } else { 3 })) != 0 { return .None }
+                break
+            }
+            if n.to_u64() > cap - out.len() { return .Some(committed) }
+            bits = (bits << 6) | sextet(ch, url)?
+            n += 1
+            i += 1
+        }
+        bits <<= (4 - n) * 6
+        out.push((bits >> 16).to_u8())
+        if n > 2 { out.push((bits >> 8).to_u8()) }
+        if n > 3 { out.push(bits.to_u8()) }
+        committed = i
+    }
+    .Some(committed)
+}

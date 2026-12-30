@@ -1,0 +1,494 @@
+namespace web
+
+priv const API_XHR: u32 = 0x584852
+pub struct XMLHttpRequestUpload {}
+pub struct XMLHttpRequest {
+    pub snapshot: js.Value = js.NULL
+    pub upload: js.Value = js.UNDEFINED
+    pub state: u16 = 0
+    pub sent: bool = false
+    pub sync: bool = false
+    pub id: u64 = 0
+    pub generation: u64 = 0
+    pub url: str = ""
+    pub method: str = "GET"
+    /// Author ByteStrings, combined by name with the first spelling retained.
+    pub headers: Vec<net.Header> = []
+    pub timeout: u32 = 0
+    pub credentials: bool = false
+    pub kind: XMLHttpRequestResponseType = .Empty
+    pub mime: str = ""
+    pub response_url: str = ""
+    pub status: u16 = 0
+    pub text: str = ""
+    pub fields: Vec<net.Header> = []
+    pub data: Vec<u8> = []
+    pub result: js.Value = js.EMPTY
+    pub total: Option<u64> = .None
+    pub uploading: bool = false
+    pub length: u64 = 0
+}
+
+pub fn XMLHttpRequest.trace(x: XMLHttpRequest, mut m: Trace) { m.value(x.snapshot); m.value(x.upload); m.value(x.result) }
+
+priv fn progress(mut rt: js.Runtime, target: Ref, name: str, n: u64, size: Option<u64>) {
+    let h = ProgressEvent_new(mut rt,name,ProgressEventInit { loaded:n.to_f64(), total:(size ?? 0).to_f64(), length_computable:size.is_some() })
+    let _ = dispatch_event(mut rt,target,h,true)
+}
+priv fn xhr_target(h: Handle) -> Ref { Ref { cls:CLS_XML_HTTP_REQUEST,ix:h.ix } }
+priv fn xhr_state(mut rt: js.Runtime, h: Handle, state: u16) {
+    rt.host.slots.xml_http_request.at[h.ix].state = state
+    let _ = fire_event(mut rt,xhr_target(h),"readystatechange",false,false,false)
+}
+priv fn xhr_invalid(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt,"InvalidStateError","The object's state must be OPENED.") }
+priv fn xhr_access(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt,"InvalidAccessError","Not allowed for synchronous requests") }
+
+pub fn XMLHttpRequest_new(mut rt: js.Runtime) -> Handle {
+    let h = add_xml_http_request_upload(mut rt,XMLHttpRequestUpload {})
+    let upload = wrap_xml_http_request_upload(mut rt,h)
+    add_xml_http_request(mut rt,XMLHttpRequest { upload })
+}
+pub fn XMLHttpRequest_ready_state(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.xml_http_request.at[this.ix].state }
+pub fn XMLHttpRequest_upload(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.xml_http_request.at[this.ix].upload }
+pub fn XMLHttpRequest_status(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.xml_http_request.at[this.ix].status }
+pub fn XMLHttpRequest_status_text(rt: js.Runtime, this: Handle) -> str { rt.host.slots.xml_http_request.at[this.ix].text.clone() }
+pub fn XMLHttpRequest_response_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.xml_http_request.at[this.ix].response_url.clone() }
+pub fn XMLHttpRequest_timeout(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.xml_http_request.at[this.ix].timeout }
+pub fn XMLHttpRequest_set_timeout(mut rt: js.Runtime, this: Handle, ms: u32) fails { js.Throw } {
+    if rt.host.slots.xml_http_request.at[this.ix].sync && !rt.host.in_worker() { fail xhr_access(mut rt) }
+    rt.host.slots.xml_http_request.at[this.ix].timeout = ms
+}
+pub fn XMLHttpRequest_with_credentials(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.xml_http_request.at[this.ix].credentials }
+pub fn XMLHttpRequest_set_with_credentials(mut rt: js.Runtime, this: Handle, b: bool) fails { js.Throw } {
+    if XMLHttpRequest_ready_state(rt,this) > 1 || rt.host.slots.xml_http_request.at[this.ix].sent { fail xhr_invalid(mut rt) }
+    rt.host.slots.xml_http_request.at[this.ix].credentials = b
+}
+pub fn XMLHttpRequest_response_type(rt: js.Runtime, this: Handle) -> XMLHttpRequestResponseType { rt.host.slots.xml_http_request.at[this.ix].kind }
+pub fn XMLHttpRequest_set_response_type(mut rt: js.Runtime, this: Handle, kind: XMLHttpRequestResponseType) fails { js.Throw } {
+    // Ignored in workers even when setting other types would throw.
+    if kind is .Document && rt.host.in_worker() { return }
+    if XMLHttpRequest_ready_state(rt,this) >= 3 { fail xhr_invalid(mut rt) }
+    if rt.host.slots.xml_http_request.at[this.ix].sync && !rt.host.in_worker() { fail xhr_access(mut rt) }
+    rt.host.slots.xml_http_request.at[this.ix].kind = kind
+}
+pub fn XMLHttpRequest_override_mime_type(mut rt: js.Runtime, this: Handle, mime: str) fails { js.Throw } {
+    if XMLHttpRequest_ready_state(rt,this) >= 3 { fail xhr_invalid(mut rt) }
+    rt.host.slots.xml_http_request.at[this.ix].mime = net.normalized_mime(mime) ?? "application/octet-stream"
+}
+pub fn XMLHttpRequest_open(mut rt: js.Runtime, this: Handle, method: str, url: str) fails { js.Throw } {
+    XMLHttpRequest_open_2(mut rt,this,method,url,true,.None,.None)?
+}
+pub fn XMLHttpRequest_open_2(mut rt: js.Runtime, this: Handle, method: str, url: str, asynchronous: bool, user: Option<str>, pass: Option<str>) fails { js.Throw } {
+    if !http_token(method) { fail dom_error(mut rt,"SyntaxError","Invalid method") }
+    let verb = request_method(mut rt,method) catch { js.Throw { .. } => fail dom_error(mut rt,"SecurityError","Forbidden method") }
+    let .Some(s) = rt.host.resolve(url) else { fail dom_error(mut rt,"SyntaxError","Invalid URL") }
+    let target = s.clone()
+    if user.is_some() || pass.is_some() {
+        let u = std.url.parse(s) catch { std.Malformed { .. } => fail dom_error(mut rt,"SyntaxError","Invalid URL") }
+        if user is .Some(name) && url_edit(u,"username",name) is .Some(v) { u = v.clone() }
+        if pass is .Some(password) && url_edit(u,"password",password) is .Some(v) { u = v.clone() }
+        target = u.href()
+    }
+    let timeout = XMLHttpRequest_timeout(rt,this)
+    let kind = XMLHttpRequest_response_type(rt,this)
+    if !asynchronous && !rt.host.in_worker() && (timeout != 0 || !(kind is .Empty)) { fail xhr_access(mut rt) }
+    let old = rt.host.slots.xml_http_request.at[this.ix].id
+    if old != 0 { cancel_binding(mut rt.host,net.ReqId { raw:old }) }
+    let changed = XMLHttpRequest_ready_state(rt,this) != 1
+    let upload = XMLHttpRequest_upload(rt,this)
+    let credentials = XMLHttpRequest_with_credentials(rt,this)
+    let generation = rt.host.slots.xml_http_request.at[this.ix].generation.wrapping_add(1)
+    let snapshot = blob_snapshot(mut rt,target)
+    let mime = rt.host.slots.xml_http_request.at[this.ix].mime.clone()
+    rt.host.slots.xml_http_request.at[this.ix] = XMLHttpRequest { mime:move mime,snapshot,upload,generation,credentials,kind,timeout,state:1,sync:!asynchronous,url:move target,method:move verb }
+    if changed { xhr_state(mut rt,this,1) }
+}
+priv fn xhr_can_send(rt: js.Runtime, h: Handle) -> bool {
+    XMLHttpRequest_ready_state(rt,h) == 1 && !rt.host.slots.xml_http_request.at[h.ix].sent
+}
+pub fn XMLHttpRequest_set_request_header(mut rt: js.Runtime, this: Handle, name: str, value: str) fails { js.Throw } {
+    if !xhr_can_send(rt,this) { fail xhr_invalid(mut rt) }
+    let pair = header_validate(mut rt,name,value) catch { js.Throw { .. } => fail dom_error(mut rt,"SyntaxError","Invalid header") }
+    if forbidden_header(pair.0,pair.1) { return }
+    for i in 0..rt.host.slots.xml_http_request.at[this.ix].headers.len() {
+        if std.text.eq_ignore_ascii_case(rt.host.slots.xml_http_request.at[this.ix].headers[i].name,pair.0) {
+            rt.host.slots.xml_http_request.at[this.ix].headers[i].value.push(", ")
+            rt.host.slots.xml_http_request.at[this.ix].headers[i].value.push(pair.1)
+            return
+        }
+    }
+    rt.host.slots.xml_http_request.at[this.ix].headers.push(net.Header { name:base.own(name), value:pair.1.clone() })
+}
+pub fn XMLHttpRequest_get_response_header(rt: js.Runtime, this: Handle, name: str) -> Option<str> {
+    fetch_header(rt.host.slots.xml_http_request.at[this.ix].fields,std.text.ascii_lower_str(name))
+}
+pub fn XMLHttpRequest_get_all_response_headers(rt: js.Runtime, this: Handle) -> str {
+    let s: str = ""
+    for h in rt.host.slots.xml_http_request.at[this.ix].fields { s.push("${h.name}: ${h.value}\r\n") }
+    s
+}
+priv fn xhr_mime(x: XMLHttpRequest) -> str {
+    if !x.mime.is_empty() { return x.mime.clone() }
+    fetch_mime(x.fields) ?? "text/xml"
+}
+priv fn xhr_xml_space(bytes: [u8], at: u64) -> u64 {
+    let i = at
+    while i < bytes.len() && bytes[i] is 9 | 10 | 13 | 32 { i += 1 }
+    i
+}
+
+/// An encoding hint must be part of the opening XML declaration, not a
+/// later processing instruction. Leave BOM handling to html.decode.
+priv fn xhr_xml_encoding(bytes: [u8]) -> str {
+    if !std.bytes.starts_with(bytes,"<?xml") { return "utf-8" }
+    let i: u64 = 5
+    let label = "utf-8"
+    for name in ["version","encoding","standalone"] {
+        let start = i
+        i = xhr_xml_space(bytes,i)
+        if name == "standalone" && std.bytes.starts_with(bytes[i..],"?>") { return label }
+        if i == start || !std.bytes.starts_with(bytes[i..],name) { return "utf-8" }
+        i += name.len()
+        i = xhr_xml_space(bytes,i)
+        if i >= bytes.len() || bytes[i] != '=' { return "utf-8" }
+        i += 1
+        i = xhr_xml_space(bytes,i)
+        if i >= bytes.len() || !(bytes[i] is 34 | 39) { return "utf-8" }
+        let quote = bytes[i]
+        i += 1
+        let from = i
+        while i < bytes.len() && bytes[i] != quote {
+            let b = bytes[i]
+            if !alpha(b) && !(b >= '0' && b <= '9' || b is '.' | '-' | '_') { return "utf-8" }
+            i += 1
+        }
+        if i == from || i == bytes.len() || i - from > 32 { return "utf-8" }
+        let value = std.text.from_utf8_lossy(bytes[from..i])
+        i += 1
+        if name == "version" {
+            if !(value is "1.0" | "1.1") { return "utf-8" }
+        } else if name == "encoding" {
+            if !alpha(bytes[from]) { return "utf-8" }
+            label = move value
+        } else if !(value is "yes" | "no") { return "utf-8" }
+    }
+    i = xhr_xml_space(bytes,i)
+    if std.bytes.starts_with(bytes[i..],"?>") { label } else { "utf-8" }
+}
+
+priv fn xhr_text(x: XMLHttpRequest) -> str {
+    if x.state < 3 { return "" }
+    // An override without a charset changes the MIME type but not the
+    // response encoding. An explicit unknown label blocks that fallback.
+    let response = fetch_mime(x.fields) ?? "text/xml"
+    let label = mime_param(x.mime,"charset") ?? mime_param(response,"charset") ?? ""
+    if html.encoding_name(label) is .Some(name) { return html.decode(x.data,name) }
+    let mime = if x.mime.is_empty() { response.clone() } else { x.mime.clone() }
+    if x.kind is .Empty | .Document && is_xml_type(mime_essence(mime)) {
+        return html.decode(x.data,xhr_xml_encoding(x.data))
+    }
+    html.decode(x.data,"utf-8")
+}
+pub fn XMLHttpRequest_response_text(mut rt: js.Runtime, this: Handle) -> str fails { js.Throw } {
+    if !(XMLHttpRequest_response_type(rt,this) is .Empty | .Text) { let why = "The value is only accessible if the object's 'responseType' is '' or 'text' (was '${XMLHttpRequest_response_type(rt,this).text()}')."; fail dom_error(mut rt, "InvalidStateError", why) }
+    xhr_text(rt.host.slots.xml_http_request.at[this.ix])
+}
+pub fn XMLHttpRequest_response_xml(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    if !(XMLHttpRequest_response_type(rt,this) is .Empty | .Document) { let why = "The value is only accessible if the object's 'responseType' is '' or 'document' (was '${XMLHttpRequest_response_type(rt,this).text()}')."; fail dom_error(mut rt, "InvalidStateError", why) }
+    if XMLHttpRequest_ready_state(rt,this) != 4 || XMLHttpRequest_status(rt,this) == 0 { return js.NULL }
+    let mime = mime_essence(xhr_mime(rt.host.slots.xml_http_request.at[this.ix]))
+    if !is_xml_type(mime) && !(mime == "text/html" && XMLHttpRequest_response_type(rt,this) is .Document) { return js.NULL }
+    let cached = rt.host.slots.xml_http_request.at[this.ix].result
+    if !cached.is_empty() { return cached }
+    let s = xhr_text(rt.host.slots.xml_http_request.at[this.ix])
+    let result = js.NULL
+    // XML that is not well-formed gives no document, unlike with DOMParser.
+    if mime == "text/html" || (try html.parse_xml_checked(s)).is_ok() {
+        let kind = DOMParserSupportedType.parse(mime) ?? .ApplicationXml
+        let doc = DOMParser_parse_from_string(mut rt,NO_HANDLE,s,kind)
+        // Its links are relative to where it came from.
+        if rt.host.doc.more.get_cloned(doc.ix) is .Some(i) {
+            let info = i.clone()
+            info.url = rt.host.slots.xml_http_request.at[this.ix].response_url.clone()
+            rt.host.doc.more.insert(doc.ix, move info)
+        }
+        result = wrap_node(mut rt,doc)
+    }
+    rt.host.slots.xml_http_request.at[this.ix].result = result
+    result
+}
+pub fn XMLHttpRequest_response(mut rt: js.Runtime, this: Handle) -> js.Value fails { js.Throw } {
+    let kind = XMLHttpRequest_response_type(rt,this)
+    if kind is .Empty | .Text { let text = XMLHttpRequest_response_text(mut rt,this)?; return rt.str(text) }
+    if XMLHttpRequest_ready_state(rt,this) != 4 || XMLHttpRequest_status(rt,this) == 0 { return js.NULL }
+    let cached = rt.host.slots.xml_http_request.at[this.ix].result
+    if !cached.is_empty() { return cached }
+    if kind is .Document { return XMLHttpRequest_response_xml(mut rt,this)? }
+    let b = rt.host.slots.xml_http_request.at[this.ix].data.clone()
+    let v = if kind is .Json { rt.read_json(fetch_utf8(b)) ?? js.NULL }
+        else if kind is .Blob {
+            let mime = xhr_mime(rt.host.slots.xml_http_request.at[this.ix])
+            let blob = add_blob(mut rt,Blob { data:move b,mime })
+            wrap_blob(mut rt,blob)
+        } else { rt.bytes_object(move b,false)? }
+    rt.host.slots.xml_http_request.at[this.ix].result = v
+    v
+}
+
+priv fn xhr_upload(mut rt: js.Runtime, h: Handle, event: str) {
+    if !rt.host.slots.xml_http_request.at[h.ix].uploading { return }
+    rt.host.slots.xml_http_request.at[h.ix].uploading = false
+    let up = unwrap(rt,XMLHttpRequest_upload(rt,h))
+    let n: u64 = if event == "load" { rt.host.slots.xml_http_request.at[h.ix].length } else { 0 }
+    let total: Option<u64> = if n > 0 { .Some(n) } else { .None }
+    if n > 0 { progress(mut rt,up,"progress",n,total) }
+    progress(mut rt,up,event,n,total)
+    progress(mut rt,up,"loadend",n,total)
+}
+
+priv fn xhr_error(mut rt: js.Runtime, h: Handle, name: str) {
+    let i = h.ix
+    rt.host.slots.xml_http_request.at[i].id = 0
+    rt.host.slots.xml_http_request.at[i].sent = false
+    rt.host.slots.xml_http_request.at[i].status = 0
+    rt.host.slots.xml_http_request.at[i].fields.clear()
+    rt.host.slots.xml_http_request.at[i].response_url = ""
+    rt.host.slots.xml_http_request.at[i].text = ""
+    rt.host.slots.xml_http_request.at[i].data.clear()
+    rt.host.slots.xml_http_request.at[i].result = js.NULL
+    if rt.host.slots.xml_http_request.at[i].sync { rt.host.slots.xml_http_request.at[i].state = 4; return }
+    xhr_state(mut rt,h,4)
+    xhr_upload(mut rt,h,name)
+    progress(mut rt,xhr_target(h),name,0,.None)
+    progress(mut rt,xhr_target(h),"loadend",0,.None)
+}
+pub fn XMLHttpRequest_abort(mut rt: js.Runtime, this: Handle) {
+    let n = rt.host.slots.xml_http_request.at[this.ix].id
+    if n != 0 { cancel_binding(mut rt.host,net.ReqId { raw:n }) }
+    if rt.host.slots.xml_http_request.at[this.ix].sent { xhr_error(mut rt,this,"abort") }
+    if XMLHttpRequest_ready_state(rt,this) == 4 {
+        rt.host.slots.xml_http_request.at[this.ix].state = 0
+        rt.host.slots.xml_http_request.at[this.ix].status = 0
+        rt.host.slots.xml_http_request.at[this.ix].fields.clear()
+        rt.host.slots.xml_http_request.at[this.ix].response_url = ""
+        rt.host.slots.xml_http_request.at[this.ix].text = ""
+    }
+}
+
+priv fn xhr_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) {
+    let i = h.ix
+    let id = event_id(ev)
+    if rt.host.slots.xml_http_request.at[i].id != id || !rt.host.slots.xml_http_request.at[i].sent { return }
+    let sync = rt.host.slots.xml_http_request.at[i].sync
+    let last = ev is .Done
+    match move ev {
+        .Head { head,.. } => {
+            xhr_upload(mut rt,h,"load")
+            if rt.host.slots.xml_http_request.at[i].id != id { return }
+            if head.opaque { xhr_error(mut rt,h,"error"); return }
+            let len = header(head,"content-length")
+            let size = (try std.num.parse_u64(len)).ok()
+            rt.host.slots.xml_http_request.at[i].total = size
+            rt.host.slots.xml_http_request.at[i].status = head.status
+            rt.host.slots.xml_http_request.at[i].text = head.status_text.clone()
+            rt.host.slots.xml_http_request.at[i].response_url = strip_fragment(head.url)
+            rt.host.slots.xml_http_request.at[i].fields = response_headers(head.headers)
+            if !sync { xhr_state(mut rt,h,2) }
+        }
+        .Data { bytes,.. } | .Done { bytes,.. } => {
+            let nonempty = !bytes.is_empty()
+            rt.host.slots.xml_http_request.at[i].data.append_move(move bytes)
+            let n = rt.host.slots.xml_http_request.at[i].data.len()
+            let total = rt.host.slots.xml_http_request.at[i].total
+            if !sync && (nonempty || last && n == 0) {
+                if nonempty { xhr_state(mut rt,h,3) }
+                if rt.host.slots.xml_http_request.at[i].id != id { return }
+                progress(mut rt,xhr_target(h),"progress",n,total)
+            }
+            if last && rt.host.slots.xml_http_request.at[i].id == id {
+                rt.host.slots.xml_http_request.at[i].sent = false
+                rt.host.slots.xml_http_request.at[i].id = 0
+                xhr_state(mut rt,h,4)
+                progress(mut rt,xhr_target(h),"load",n,total)
+                progress(mut rt,xhr_target(h),"loadend",n,total)
+            }
+        }
+        .Failed { kind,message,.. } => {
+            rt.host.note("XMLHttpRequest failed: $message")
+            xhr_error(mut rt,h,if kind is .Timeout { "timeout" } else { "error" })
+        }
+        _ => {}
+    }
+}
+
+/// A synchronous request must not run unrelated scripts. Save every other
+/// event in FIFO order for the next turn, including prequeued blob events.
+priv fn xhr_next(mut host: Host, id: u64, until: u64) -> Option<net.Event> {
+    for i in 0..host.backlog.len() {
+        if event_id(host.backlog[i]) == id { return (try host.backlog.remove(i)).ok() }
+    }
+    loop {
+        match move host.io.next_until(until) {
+            .None => return .None
+            .Some(e) => {
+                if e is .CookieBatch(batch) { host.drain_cookie_batches(); host.publish_cookie_batch(batch); continue }
+                if event_id(e) == id { return .Some(move e) }
+                host.backlog.push(move e)
+            }
+        }
+    }
+}
+priv fn xhr_sync(mut rt: js.Runtime, h: Handle, id: u64, deadline: u64) fails { js.Throw } {
+    let until = std.num.min(deadline,std.num.min(rt.host.deadline,deadline_in(30000)))
+    inspect_sync(mut rt.host, rt.sync_hook, id, until)
+    loop {
+        let event = xhr_next(mut rt.host,id,until)
+        // xhr_next can return a queued blob response without waiting, or
+        // the deadline can pass while the transport returns a packet.
+        let expired = std.perf.now_ns() >= deadline
+        if expired { event = .None }
+        match move event {
+            .None => {
+                cancel_binding(mut rt.host,net.ReqId { raw:id })
+                rt.host.backlog.retain { e => event_id(e) != id }
+                let _ = finish_load(mut rt.host,id)
+                xhr_error(mut rt,h,if expired { "timeout" } else { "error" })
+                if expired { fail dom_error(mut rt,"TimeoutError","Request timed out") }
+                fail dom_error(mut rt,"NetworkError","Failed to load")
+            }
+            .Some(e) => {
+                let failed = e is .Failed
+                let last = failed || e is .Done
+                if last { let _ = finish_load(mut rt.host,id) }
+                // Synchronous callbacks run under this response, as network_event does for async ones.
+                let previous = rt.host.cause
+                if rt.host.observe && rt.host.cause.epoch == rt.host.observation && e is .Head | .Data | .Done {
+                    rt.host.cause.response = id
+                }
+                report_blocked_redirect(mut rt.host, API_XHR, e)
+                xhr_event(mut rt,h,move e)
+                rt.host.cause = previous
+                if failed { fail dom_error(mut rt,"NetworkError","Failed to load") }
+                if last { return }
+            }
+        }
+    }
+}
+
+pub fn XMLHttpRequest_send(mut rt: js.Runtime, this: Handle, data: js.Value) fails { js.Throw } {
+    let i = this.ix
+    let doc = unwrap(rt,data)
+    let utf8 = false
+    let (b,mime) = if data.is_nullish() { (Vec.new<u8>(),"") }
+        else if doc.cls >= CLS_DOCUMENT && doc.cls <= CLS_DOCUMENT_END {
+            utf8 = true
+            let node = doc.as_node()
+            if rt.host.doc.is_html(node) {
+                (std.bytes.of_str(html.serialize(rt.host.doc,node,false)),"text/html;charset=UTF-8")
+            } else {
+                (std.bytes.of_str(xml_markup(rt.host.doc,node,false)),"application/xml;charset=UTF-8")
+            }
+        } else {
+            // XMLHttpRequestBodyInit does not include streams. As with other
+            // unrecognized objects, send their USVString representation.
+            let body = if doc.cls == CLS_READABLE_STREAM { BodyInit.Usv(rt.to_text(data)?) } else { BodyInit.from_js(mut rt,data)? }
+            utf8 = body is .Usv(_) | .URLSearchParams(_)
+            extract_bytes(mut rt,body)?
+        }
+    if !xhr_can_send(rt,this) { fail xhr_invalid(mut rt) }
+    let method = rt.host.slots.xml_http_request.at[i].method.clone()
+    if method is "GET" | "HEAD" { b.clear(); mime = "" }
+    let with_body = !data.is_nullish() && !(method is "GET" | "HEAD")
+    let byte_fields = rt.host.slots.xml_http_request.at[i].headers.clone()
+    let headers = xhr_request_headers(mut byte_fields,mime,utf8)
+    let sync = rt.host.slots.xml_http_request.at[i].sync
+    let length = b.len()
+    let credentials: net.Credentials = if XMLHttpRequest_with_credentials(rt,this) { .Include } else { .SameOrigin }
+    let upload = unwrap(rt,XMLHttpRequest_upload(rt,this))
+    let force_preflight = false
+    // Only asynchronous requests with a non-null body can dispatch upload
+    // events. An empty string counts; a body ignored by GET/HEAD does not.
+    if !sync && with_body && rt.host.events.index.lookup(event_key(upload)) is .Some(list) {
+        for listener in rt.host.events.lists[list] {
+            if !listener.removed { force_preflight = true; break }
+        }
+    }
+    let parts = std.mem.take(mut rt.host.network.body_files)
+    let blob_upload = parts.is_some()
+    let req = net.Request { blob_upload,disk_parts:move parts ?? [],force_preflight,url:strip_fragment(rt.host.slots.xml_http_request.at[i].url),method:move method,
+        headers:move headers,byte_fields:move byte_fields,body:move b,dest:.Xhr,mode:.Cors,credentials,stream:!sync,
+        timeout_ms:XMLHttpRequest_timeout(rt,this).to_u64(),referrer:requesting_page(rt.host.doc) }
+    rt.host.slots.xml_http_request.at[i].sent = true
+    let generation = rt.host.slots.xml_http_request.at[i].generation
+    if !sync {
+        rt.host.slots.xml_http_request.at[i].length = length
+        rt.host.slots.xml_http_request.at[i].uploading = with_body && force_preflight
+        progress(mut rt,xhr_target(this),"loadstart",0,.None)
+        if rt.host.slots.xml_http_request.at[i].generation != generation || !rt.host.slots.xml_http_request.at[i].sent { return }
+        if with_body && force_preflight {
+            let up = unwrap(rt,XMLHttpRequest_upload(rt,this))
+            progress(mut rt,up,"loadstart",0,.Some(length))
+        }
+        if rt.host.slots.xml_http_request.at[i].generation != generation || !rt.host.slots.xml_http_request.at[i].sent { return }
+    }
+    let obj = wrap_xml_http_request(mut rt,this)
+    let token = if sync { 0 } else { rt.root(obj).ix }
+    let snapshot = rt.host.slots.xml_http_request.at[i].snapshot
+    // The synchronous pump owns the XHR timer. Transport timeouts (e.g.
+    // connecting or idle) remain network errors, not XHR deadline expiry.
+    let deadline = if sync && req.timeout_ms != 0 { deadline_in(req.timeout_ms) } else { std.u64.MAX }
+    if sync { req.timeout_ms = 0 }
+    let id = submit_request(mut rt,move req,API_XHR,token,snapshot)
+    rt.host.slots.xml_http_request.at[i].id = id.raw
+    if sync { xhr_sync(mut rt,this,id.raw,deadline)? }
+}
+
+/// Keep the normalized policy view separate from HTTP/1 spelling and
+/// ByteString encoding. Only author headers belong in byte_fields.
+priv fn xhr_request_headers(mut fields: Vec<net.Header>, mime: str, utf8: bool) -> Vec<net.Header> {
+    let headers: Vec<net.Header> = []
+    let has_type = false
+    for i in 0..fields.len() {
+        let name = std.text.ascii_lower_str(fields[i].name)
+        if name == "content-type" {
+            has_type = true
+            if utf8 && !mime.is_empty() {
+                let revised = xhr_utf8_type(fields[i].value)
+                fields[i].value = move revised
+            }
+        }
+        headers.push(net.Header { name:move name, value:fields[i].value.clone() })
+    }
+    if !has_type && !mime.is_empty() { headers.push(net.Header { name:"content-type", value:base.own(mime) }) }
+    headers
+}
+
+/// Re-serialize only when the parsed charset actually needs replacing.
+/// Otherwise even whitespace, casing and duplicate parameters are observable.
+priv fn xhr_utf8_type(original: str) -> str {
+    let .Some(mime) = net.normalized_mime(original) else { return base.own(original) }
+    let .Some(label) = mime_param(mime,"charset") else { return base.own(original) }
+    if std.text.eq_ignore_ascii_case(label,"utf-8") { return base.own(original) }
+    // Normalization has lowercased names and kept only their first
+    // occurrence. A semicolon inside a quoted value is not a separator.
+    let start = mime.find(";") ?? mime.len()
+    while start < mime.len() {
+        let end = start + 1
+        let quoted = false
+        while end < mime.len() {
+            let b = mime.byte(end)
+            if b == ';' && !quoted { break }
+            if b == 34 { quoted = !quoted }
+            else if b == 92 && quoted && end + 1 < mime.len() { end += 1 }
+            end += 1
+        }
+        if mime[start..end].starts_with(";charset=") {
+            let out = base.own(mime[..start])
+            out.push(";charset=UTF-8")
+            out.push(mime[end..])
+            return out
+        }
+        start = end
+    }
+    base.own(original)
+}

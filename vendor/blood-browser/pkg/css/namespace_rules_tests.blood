@@ -1,0 +1,50 @@
+namespace css
+
+test "late namespace does not turn an invalid negation into a universal reset" {
+    let source = """
+    img { display:block; max-width:100%; vertical-align:middle }
+    @namespace svg "http://www.w3.org/2000/svg";
+    main :not(svg|*) { display:inline; max-width:none }
+    article, bad|span { margin:42px }
+    :is(unbound|*,img) { padding:2px }
+    """
+    let flat = parse_sheet(source,"")
+    assert flat.at_rules.is_empty() && flat.rules.len() == 2
+    let cssom = parse_rules(source)
+    assert cssom.len() == 2
+    let d = dom.Document.new()
+    let main = d.create_element("main")
+    let img = d.create_element("img")
+    d.append(d.root,main)
+    d.append(main,img)
+    let e = Engine.new(Media {})
+    e.set_sheets([move flat])
+    let st = e.style_all(mut d)
+    assert computed_text(st,img,.None,"display") == "block"
+    assert computed_text(st,img,.None,"max-width") == "100%"
+    assert computed_text(st,img,.None,"padding") == "2px"
+}
+
+test "namespace prefixes resolve in functional selectors and only in their defining sheet" {
+    let s = """
+    @layer base;
+    @namespace x "http://www.w3.org/2000/svg";
+    @namespace x url("http://www.w3.org/1999/xhtml");
+    :not(x|*) { width:20px }
+    x|span { height:30px }
+    :where(unbound|span, *|span) { padding:1px }
+    """
+    let flat = parse_sheet(s,"")
+    assert flat.rules.len() == 3 && parse_rules(s).len() == 6
+    let d = dom.Document.new()
+    let n = d.create_element("span")
+    d.append(d.root,n)
+    let e = Engine.new(Media {})
+    e.set_sheets([move flat,parse_sheet("x|span { height:10px }","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,n,.None,"width") == "auto"
+    assert computed_text(st,n,.None,"height") == "30px"
+    assert computed_text(st,n,.None,"padding") == "1px"
+    assert (try parse_selector(":not(svg|*)")).is_err()
+    assert parse_rules("@media all {@namespace p 'a';} p|*{color:red}").len() == 1
+}

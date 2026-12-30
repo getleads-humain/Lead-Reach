@@ -1,0 +1,519 @@
+/// Images: which URL an element shows, their natural sizes, and pixels when an output needs them.
+namespace web
+
+/// One entry of a `srcset`. `w` and `x` are 0 when not given.
+pub struct Candidate { pub url: str, pub w: f32, pub x: f32 }
+
+/// Parse `srcset` as the HTML standard does: entries with a bad descriptor are dropped.
+pub fn parse_srcset(text: str) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let i: u64 = 0
+    while dom.next_srcset(text,mut i) is .Some(item) {
+        out.push(Candidate { url:base.own(text[item.from..item.end]),w:item.w,x:item.x })
+    }
+    out
+}
+
+priv fn candidate_density(c: Candidate, size: f32) -> f32 {
+    if c.w > 0.0 { return if size > 0.0 { c.w / size } else { 1000000.0 } }
+    if c.x > 0.0 { c.x } else { 1.0 }
+}
+
+/// The entry Chrome picks for a device scale factor: candidates by density, then the lower of the
+/// two neighbours unless the wanted density is past their geometric mean. `size` is the slot's width
+/// for `w` descriptors.
+pub fn pick_candidate(list: Vec<Candidate>, size: f32, dppx: f32) -> Option<(u64, f32)> {
+    // Only the two neighbours matter. No sort or quadratic duplicate scan.
+    let below: Option<(u64, f32)> = .None
+    let above: Option<(u64, f32)> = .None
+    for i in 0..list.len() {
+        let d = candidate_density(list[i], size)
+        if d == dppx { return .Some((i, d)) }
+        if d < dppx {
+            if below is .Some(b) && b.1 >= d { continue }
+            below = .Some((i, d))
+        } else {
+            if above is .Some(a) && a.1 <= d { continue }
+            above = .Some((i, d))
+        }
+    }
+    let .Some(lo) = below else { return above }
+    let .Some(hi) = above else { return below }
+    if dppx <= 1.0 || dppx >= std.f32.sqrt(lo.1 * hi.1) { above } else { below }
+}
+
+pub fn image_type_ok(t: str) -> bool { css.image_type_ok(t) }
+
+/// The width of the slot in CSS px from a `sizes` attribute.
+pub fn sizes_width(h: Host, sizes: str) -> f32 {
+    let b: [u8] = sizes
+    let from: u64 = 0
+    while from < b.len() {
+        let end = from
+        let depth: u32 = 0
+        while end < b.len() && (depth > 0 || b[end] != ',') {
+            if b[end] == '(' { depth += 1 }
+            if b[end] == ')' && depth > 0 { depth -= 1 }
+            end += 1
+        }
+        let e = end
+        while e > from && is_space(b[e - 1]) { e -= 1 }
+        // `auto` is for lazy images, whose width `slot_width` knows by now. Elsewhere it ends the list, as in Chrome.
+        if std.text.eq_ignore_ascii_case(sizes[from..e].trim_view(),"auto") { return h.view.size.w }
+        // The length is the last word outside parentheses, or a function.
+        let s = e
+        depth = 0
+        while s > from && (depth > 0 || !is_space(b[s - 1])) {
+            if b[s - 1] == ')' { depth += 1 }
+            if b[s - 1] == '(' && depth > 0 { depth -= 1 }
+            s -= 1
+        }
+        let cond: view str = sizes[from..s]
+        let len = length_px(h, sizes[s..e])
+        if len is .Some(px) {
+            if media_ok(h, cond.trim_view()) { return px }
+        }
+        from = end + 1
+    }
+    h.view.size.w
+}
+
+priv fn length_px(h: Host, text: str) -> Option<f32> {
+    // Source sizes are lengths, not percentages of the containing block.
+    // Normalize CSS math with the viewport and the initial font metrics.
+    let v = css.parse_value(css.prop.WIDTH,text)?
+    let norm = css.canvas_value(v,media_of(h.o,h.view.size),16.0,16.0,false)
+    let n = if norm is .Dim { v:x,u:.Px } { x } else { css.calc_px(norm,.None)? }
+    if n >= 0.0 && n.is_finite() { return .Some(n.to_f32()) }
+    .None
+}
+
+priv fn automatic_slot(sizes:str) -> bool {
+    let end = sizes.find(",") ?? sizes.len()
+    std.text.eq_ignore_ascii_case(sizes[..end].trim_view(),"auto")
+}
+
+/// Lazy selection runs after layout. An absent source sizes attribute
+/// borrows the image's auto mode, but not its ordinary sizes list.
+priv fn slot_width(h:Host,source:base.NodeId,img:base.NodeId) -> f32 {
+    let sizes = attr_or_empty(h.doc,source,base.atom.SIZES)
+    if std.text.eq_ignore_ascii_case(attr_or_empty(h.doc,img,base.atom.LOADING),"lazy") {
+        let inherit = source != img && !h.doc.has_attr(source,base.atom.SIZES) &&
+            automatic_slot(attr_or_empty(h.doc,img,base.atom.SIZES))
+        if inherit || automatic_slot(sizes) {
+            if h.content_box(img) is .Some(box) && box.w > 0.0 { return box.w }
+        }
+    }
+    sizes_width(h,sizes)
+}
+
+/// What an `<img>` shows now: its URL as written and the density it was chosen for.
+priv fn source_of(h: Host, n: base.NodeId) -> Option<(str, f32)> {
+    if css.picture_source(h.doc,n,media_of(h.o,h.view.size)) is .Some(source) {
+        return from_srcset(h,source,n,"")
+    }
+    from_srcset(h, n, n, attr_or_empty(h.doc, n, base.atom.SRC))
+}
+
+/// Add src as the implicit 1x candidate only for density descriptors.
+priv fn candidates(set:str,plain:str) -> (Vec<Candidate>,bool) {
+    let list = parse_srcset(set)
+    let widths = false
+    let one = false
+    for i in 0..list.len() {
+        if list[i].w > 0.0 { widths = true }
+        if list[i].w == 0.0 && (list[i].x == 1.0 || list[i].x == 0.0) { one = true }
+    }
+    if !plain.is_empty() && !widths && !one { list.push(Candidate { url: base.own(plain), w: 0.0, x: 1.0 }) }
+    (move list,widths)
+}
+
+/// A completed preload is usable even before the parser discovers
+/// the first element, and while its bytes await dispatch after claim.
+priv fn image_available(h:Host,url:str) -> bool {
+    if url.starts_with("data:") { return true }
+    if h.view.ready_images.is_empty() && h.view.spec.entries.is_empty() { return false }
+    let .Some(u) = h.resolve(url) else { return false }
+    if h.image_ix.get_view(u) is .Some(ix) && h.view.ready_images.contains(ix) { return true }
+    for e in h.view.spec.entries {
+        if e.available && e.url == u { return true }
+    }
+    false
+}
+
+priv fn from_srcset(h: Host, n: base.NodeId, img: base.NodeId, src: str) -> Option<(str, f32)> {
+    let set: view str = attr_or_empty(h.doc, n, base.atom.SRCSET)
+    let plain = src.trim()
+    if set.is_empty() {
+        if plain.is_empty() { return .None }
+        return .Some((base.own(plain), 1.0))
+    }
+    let (list,widths) = candidates(set,plain)
+    let size = if widths { slot_width(h,n,img) } else { 0.0 }
+    let .Some(p) = pick_candidate(list, size, h.o.scale) else { return .None }
+    // If a denser source costs no fetch, Blink uses it in preference
+    // to the nominal candidate. Keep the *descriptor* as well as the URL:
+    // two descriptors can name the same bytes but imply different widths.
+    let chosen = p
+    if list.len() > 1 {
+        // Chrome's look-ahead has asked for the picture before the parser makes its element, as a rule: the same file
+        // under a denser descriptor is there by then.
+        let foreseen = h.doc.at(img).flags & dom.F_SCRIPT_MADE == 0 && h.doc.url.starts_with("http")
+        let seen: Set<u32> = Set.new()
+        for i in 0..list.len() {
+            let d = candidate_density(list[i],size)
+            if d <= chosen.1 || !seen.insert(std.f32.to_bits(d)) { continue }
+            // Bound additional URL resolutions for a pathological srcset.
+            if seen.len() > 64 { break }
+            if foreseen && !widths && list[i].url == list[p.0].url || image_available(h,list[i].url) { chosen = (i,d) }
+        }
+    }
+    .Some((list[chosen.0].url.clone(),chosen.1))
+}
+
+priv fn image_element(mut h: Host, n: base.NodeId, again: bool = false) {
+    let tag = h.doc.nodes[n.ix].name
+    let url: str = ""
+    let density: f32 = 1.0
+    if tag == base.atom.VIDEO {
+        url = base.own(attr_or_empty(h.doc, n, base.atom.POSTER))
+    } else if tag == base.atom.INPUT {
+        if !std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.TYPE), "image") { return }
+        url = base.own(attr_or_empty(h.doc, n, base.atom.SRC))
+    } else if source_of(h, n) is .Some(s) {
+        url = s.0.clone()
+        density = s.1
+    }
+    show_image(mut h, n, url, density, again)
+}
+
+/// Only same-origin external SVG documents can supply use instances.
+priv fn svg_instance(mut h: Host,n:base.NodeId) {
+    let _ = h.view.sprites.remove(n.ix)
+    if !h.o.visuals { return }
+    let link: str = base.own(attr_or_empty(h.doc,n,base.atom.HREF))
+    if link.is_empty() {
+        for a in h.doc.at(n).attrs {
+            if a.ns is .XLink && a.name == base.atom.HREF { link = a.value.clone() }
+        }
+    }
+    let href = link.trim_view()
+    let mark = href.find("#") ?? return
+    if mark == 0 || mark+1 >= href.len() { return }
+    let .Some(url) = h.resolve(href[..mark]) else { return }
+    let origin = frame_origin(h,h.at)
+    if origin == "null" || origin != fetch_origin(url) || url == strip_fragment(h.doc.url) { return }
+    let ix = want_picture(mut h,url,.Auto,.SameOrigin)
+    h.view.sprites.insert(n.ix,ix)
+}
+
+priv fn svg_image(mut h: Host, n: base.NodeId) {
+    let url = base.own(attr_or_empty(h.doc, n, base.atom.HREF))
+    if url.is_empty() {
+        let attrs: [dom.Attr] = h.doc.nodes[n.ix].attrs
+        for i in 0..attrs.len() {
+            if attrs[i].ns is .XLink { url = attrs[i].value.clone() }
+        }
+    }
+    show_image(mut h, n, url, 1.0)
+}
+
+/// What `image_ix` calls the picture at `url` when `n` asks for it, and how that is asked.
+priv fn picture_key(h: Host, n: base.NodeId, url: str) -> str {
+    if !h.doc.has_attr(n, base.atom.CROSSORIGIN) || url.starts_with("data:") || url.starts_with("blob:") { return base.own(url) }
+    let who = if std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.CROSSORIGIN), "use-credentials") { "with" } else { "without" }
+    let reader = frame_origin(h, h.at)
+    "$url $who $reader"
+}
+
+/// `referrerpolicy`, "" when it says nothing that counts.
+priv fn referrer_rule(d: dom.Document, n: base.NodeId) -> str {
+    let rule = lower(attr_or_empty(d, n, base.atom.REFERRERPOLICY))
+    if net.valid_referrer_policy(rule) { rule } else { "" }
+}
+
+/// A number for each rule. Two have the same length.
+priv fn rule_code(rule: str) -> u32 { if rule.is_empty() { 0 } else { rule.len().to_u32() * 256 + rule.byte(0).to_u32() } }
+
+/// How often `load` follows when a script gives an image the picture it has. `onload="this.src=this.src"` goes on for ever in Chrome.
+priv const MOST_REPEATS: u32 = 100
+
+/// `again`: a script asked for it just now, so `load` or `error` follows even if it's the picture it had.
+priv fn show_image(mut h: Host, n: base.NodeId, url: str, density: f32, again: bool = false) {
+    let abs = if url.is_empty() { Option<str>.None } else { h.resolve(url) }
+    if abs is .Some(u) {
+        let priority = fetch_priority(h.doc, n, .Auto)
+        let shared = !h.doc.has_attr(n, base.atom.CROSSORIGIN) || u.starts_with("data:") || u.starts_with("blob:")
+        let rule = referrer_rule(h.doc, n)
+        let ix = if shared { want_picture(mut h, u, priority, .NoCors, .Include, "", "", rule) } else {
+            let cookies = std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.CROSSORIGIN), "use-credentials")
+            readable_picture(mut h, u, priority, if cookies { .Include } else { .SameOrigin }, rule)
+        }
+        let old = h.view.images.lookup(n.ix)
+        let same = old is .Some(o) && o.ix == ix
+        let again = again || same && (old ?? ImageUse { ix, density }).rule != rule_code(rule)
+        let repeats: u32 = if same && again { (old ?? ImageUse { ix, density }).repeats + 1 } else { 0 }
+        let moved = !same || !(old is .Some(o) && o.density == density) || !h.images[ix].element_use
+        h.images[ix].element_use = true
+        h.view.images.insert(n.ix, ImageUse { ix, density, repeats, rule: rule_code(rule) })
+        // One that is still loading has its event before it.
+        if h.o.scripts && (!same || again && repeats <= MOST_REPEATS && !(h.images[ix].state is .Loading)) {
+            if h.images[ix].state is .Loading { h.view.scripts.images.push_entry(ix, n) }
+            else { h.view.scripts.resources.push((n, h.images[ix].state is .Done)) }
+        }
+        if moved { h.view.layout_dirty = true }
+    } else if h.view.images.remove(n.ix) is .Some(_) {
+        h.view.layout_dirty = true
+    }
+}
+
+/// Load an image by absolute URL for the current document, once. Returns its index in `h.images`.
+pub fn Host.want_image(mut h: Host, url: str) -> u32 {
+    let ix = want_picture(mut h, url, .Auto)
+    h.images[ix].style_use = true
+    ix
+}
+
+/// An image with `crossorigin`: refused unless its server lets this page's origin read it.
+priv fn readable_picture(mut h: Host, url: str, priority: net.Priority, credentials: net.Credentials, rule: str = "") -> u32 {
+    let reader = frame_origin(h, h.at)
+    let who = if credentials is .Include { "with" } else { "without" }
+    want_picture(mut h, url, priority, .Cors, credentials, reader, "$url $who $reader", rule)
+}
+
+priv fn want_picture(mut h: Host, url: str, priority: net.Priority, mode: net.Mode = .NoCors, credentials: net.Credentials = .Include, reader: str = "", key: str = "", rule: str = "") -> u32 {
+    let name = if key.is_empty() { url } else { key }
+    if h.image_ix.get_view(name) is .Some(known) {
+        let ix = known.to_owned()
+        if h.images[ix].state is .Done { h.view.ready_images.insert(ix) }
+        // An eager consumer of a preload takes over the load obligation.
+        if h.view.passive_images.remove(ix) { h.view.pending += 1 }
+        if h.images[ix].state is .Loading && !h.images[ix].users.contains(h.at) {
+            h.images[ix].users.push(h.at)
+            h.view.pending += 1
+        }
+        return ix
+    }
+    let ix = h.images.len().to_u32()
+    h.images.push(ImageSlot { url: base.own(url), key: base.own(key), reader: base.own(reader), state: .Loading, w: 0.0, h: 0.0, ratio: 0.0, svg: false, users: [h.at] })
+    h.image_ix.insert(base.own(name), ix)
+    h.view.pending += 1
+    let referrer = h.doc.url.clone()
+    let _ = h.request(net.Request { url: base.own(url), dest: .Image, priority, mode, credentials, referrer: move referrer, referer_policy: base.own(rule) }, .Image(ix))
+    ix
+}
+
+/// An image's bytes are here (or never will be: `None`). Reads its size; decoding waits for paint.
+priv fn image_arrived(mut h: Host, ix: u32, move bytes: Option<Vec<u8>>, content_type: str) {
+    let picture: paint.Picture = .Broken
+    if move bytes is .Some(b) {
+        let type_hint = sniff(b)
+        if essence(content_type) == "image/svg+xml" || type_hint == "image/svg+xml" || type_hint == "text/xml" {
+            let d = html.parse(b, html.Options { charset: "utf-8" })
+            if svg_document_root(d).is_some() {
+                h.images[ix].svg = true
+                embedded_pictures(mut h, d)
+                picture = .Vector(move d)
+            }
+        } else {
+            picture = paint.probe(move b)
+        }
+    }
+    let size = picture.natural()
+    if picture is .Vector(d) { complete_svg_size(d,mut size) }
+    h.images[ix].state = if picture is .Broken { .Failed } else { .Done }
+    h.images[ix].w = size.w
+    h.images[ix].h = size.h
+    h.images[ix].ratio = size.ratio
+    put_picture(mut h, ix, move picture)
+    let users = std.mem.take(mut h.images[ix].users)
+    let back = h.at
+    for i in 0..users.len() {
+        h.enter(users[i])
+        if h.images[ix].state is .Done { h.view.ready_images.insert(ix) }
+        if h.view.scripts.images.remove(ix) is .Some(nodes) {
+            for n in nodes {
+                if h.view.images.lookup(n.ix) is .Some(current) && current.ix == ix {
+                    h.view.scripts.resources.push((n, h.images[ix].state is .Done))
+                }
+            }
+        }
+        // Layout consumes natural sizes of replaced elements and
+        // generated content only. A background completion still paints
+        // and settles normally; it doesn't invalidate the box tree.
+        // Creating a detached node grows the arena without advancing
+        // doc.version. A cold solve would publish a longer index, and
+        // might even cross the document-size-dependent box limit.
+        if !(h.o.layout_mode is .Demand | .Batch) || h.images[ix].element_use ||
+            !h.view.tree.generated.is_empty() || h.view.tree.cut ||
+            h.view.tree.of_node.len() != h.doc.nodes.len() || h.view.layout_fonts != h.db.version {
+            h.view.layout_dirty = true
+        } else if h.o.check_layout && !h.view.layout_dirty && h.view.tree.version == h.doc.version &&
+            h.view.styles.version == h.doc.version && !h.view.sheets_dirty {
+            check_pass(h,true)
+        }
+        if !h.view.passive_images.remove(ix) { load_ended(mut h) }
+    }
+    h.enter(back)
+}
+
+/// A picture file may load nothing, but design tools put photos into their SVGs as data URLs.
+priv fn embedded_pictures(mut h: Host, d: dom.Document) {
+    let left: u64 = 256
+    let n = d.next_in(d.root, d.root)
+    while n.is_some() && left > 0 {
+        if d.nodes[n.ix].kind is .Element && d.atoms.text(d.nodes[n.ix].name) == "image" {
+            for a in d.nodes[n.ix].attrs {
+                if d.atoms.text(a.name) != "href" { continue }
+                let url: view str = std.text.trim_view(a.value)
+                if h.pictures.by_url.contains(url) { continue }
+                let .Some(bytes) = embedded_bytes(url) else { continue }
+                let k = h.pictures.items.len().to_u32()
+                h.pictures.items.push(paint.probe(move bytes))
+                h.pictures.by_url.insert(base.own(url), k)
+                left -= 1
+            }
+        }
+        n = d.next_in(n, d.root)
+    }
+}
+
+/// The bytes of a base64 `data:` URL. Editors break its lines.
+priv fn embedded_bytes(url: str) -> Option<Vec<u8>> {
+    let comma = url.find(",") ?? return .None
+    let head = url[..comma].lower()
+    if !head.starts_with("data:") || !head.trim().ends_with(";base64") { return .None }
+    let clean: Vec<u8> = Vec.with_capacity_u8(url.len() - comma)
+    for c in std.bytes.of_str(url[comma + 1..]) {
+        if c > ' ' && c != '=' { clean.push_byte(c) }
+    }
+    (try std.enc.base64_decode_vec_with(clean, .StandardNoPad, .Lenient)).ok()
+}
+
+priv fn put_picture(mut h: Host, ix: u32, move p: paint.Picture) {
+    let url = base.own(h.images[ix].name())
+    if h.pictures.by_url.get_view(url) is .Some(at) {
+        h.pictures.items[at.to_owned()] = move p
+        return
+    }
+    let k = h.pictures.items.len().to_u32()
+    h.pictures.items.push(move p)
+    h.pictures.by_url.insert(move url, k)
+}
+
+/// Document.find is HTML-only. SVG roots use the SVG namespace.
+priv fn svg_document_root(d:dom.Document) -> base.NodeId {
+    let at = d.next_in(d.root, d.root)
+    while at.is_some() {
+        if d.nodes[at.ix].kind is .Element && d.nodes[at.ix].name == base.atom.SVG { return at }
+        at = d.next_in(at, d.root)
+    }
+    base.NO_NODE
+}
+
+/// Natural size of an SVG document: its `width` and `height` in px, and its `viewBox` ratio.
+pub fn svg_size(d: dom.Document) -> layout.Replaced {
+    let at = svg_document_root(d)
+    if at.is_some() { return svg_box(d,at) }
+    layout.Replaced { w: 0.0, h: 0.0, ratio: 0.0 }
+}
+
+pub fn svg_box(d: dom.Document, n: base.NodeId) -> layout.Replaced {
+    let w = svg_length(attr_or_empty(d, n, base.atom.WIDTH))
+    let h = svg_length(attr_or_empty(d, n, base.atom.HEIGHT))
+    let ratio: f32 = if w > 0.0 && h > 0.0 { w / h } else { 0.0 }
+    let vb = numbers(attr_or_empty(d, n, base.atom.VIEW_BOX))
+    if ratio == 0.0 && vb.len() == 4 && vb[2] > 0.0 && vb[3] > 0.0 { ratio = vb[2] / vb[3] }
+    layout.Replaced { w, h, ratio }
+}
+
+/// Numbers separated by spaces or commas.
+pub fn numbers(text: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && (is_space(b[i]) || b[i] == ',') { i += 1 }
+        let from = i
+        while i < b.len() && !is_space(b[i]) && b[i] != ',' { i += 1 }
+        if i > from { out.push(std.num.parse_f32_bytes(b[from..i]) catch { std.Malformed { .. } => return [] }) }
+    }
+    out
+}
+
+/// An absolute SVG length in px, 0 for none, a percentage or something else.
+priv fn svg_length(text: str) -> f32 {
+    let b: [u8] = text
+    let end = b.len()
+    while end > 0 && !((b[end - 1] >= '0' && b[end - 1] <= '9') || b[end - 1] == '.') { end -= 1 }
+    let from = skip_space(b, 0)
+    if end <= from { return 0.0 }
+    let v = std.num.parse_f32_bytes(b[from..end]) catch { std.Malformed { .. } => return 0.0 }
+    let unit = lower(std.text.trim_view(text[end..]))
+    let k: f32 = match unit {
+        "" | "px" => 1.0, "pt" => 1.3333334, "pc" => 16.0, "in" => 96.0, "cm" => 37.795277, "mm" => 3.7795277, "em" | "rem" => 16.0
+        _ => 0.0
+    }
+    if std.f32.is_finite(v) && v > 0.0 { v * k } else { 0.0 }
+}
+
+/// Straight to premultiplied RGBA, in place.
+pub fn premultiply(mut px: Vec<u8>) {
+    let i: u64 = 0
+    let n = px.len()
+    while i + 3 < n {
+        let a = px[i + 3].to_u32()
+        if a != 255 {
+            for k in 0u64..3 {
+                let v = px[i + k].to_u32() * a + 128
+                px[i + k] = ((v + (v >> 8)) >> 8).to_u8()
+            }
+        }
+        i += 4
+    }
+}
+
+/// Premultiplied to straight RGBA, in place, for encoders.
+pub fn unpremultiply(mut px: Vec<u8>) {
+    let i: u64 = 0
+    let n = px.len()
+    while i + 3 < n {
+        let a = px[i + 3].to_u32()
+        if a != 255 && a != 0 {
+            for k in 0u64..3 {
+                let v = (px[i + k].to_u32() * 255 + a / 2) / a
+                px[i + k] = if v > 255 { 255 } else { v.to_u8() }
+            }
+        }
+        i += 4
+    }
+}
+
+/// Fill missing axes of a standalone SVG with the default object size only
+/// if no intrinsic ratio can resolve them. A viewBox alone must stay a ratio
+/// in layout; it can stretch to the containing block. Zero is not "auto".
+priv fn complete_svg_size(d:dom.Document,mut size:layout.Replaced) {
+    if size.w > 0.0 && size.h > 0.0 { return }
+    let n = svg_document_root(d)
+    if n.is_none() { return }
+    let zero_w = size.w == 0.0 && zero_dimension(attr_or_empty(d,n,base.atom.WIDTH))
+    let zero_h = size.h == 0.0 && zero_dimension(attr_or_empty(d,n,base.atom.HEIGHT))
+    if size.ratio > 0.0 {
+        if zero_w || zero_h { size.ratio = 0.0 }
+        return
+    }
+    if size.w == 0.0 && !zero_w { size.w = 300.0 }
+    if size.h == 0.0 && !zero_h { size.h = 150.0 }
+}
+
+priv fn zero_dimension(s:str) -> bool {
+    if s.is_empty() { return false }
+    if css.parse_value(css.prop.WIDTH,s) is .Some(v) {
+        return match v {
+            .Dim { v:x,u } => !(u is .Pct) && x == 0.0
+            .Num(x) => x == 0.0
+            _ => false
+        }
+    }
+    false
+}

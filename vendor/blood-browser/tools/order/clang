@@ -1,0 +1,37 @@
+#!/bin/sh
+# Clang for release builds: BLOOD_DIRECT_LD=0 BLOOD_CC=tools/order/clang. It links the functions of functions.txt
+# first, in that order, so that a process maps few pages of the program (README.md). Everything else is passed on.
+real=${ORDER_CLANG:-clang}
+for arg; do case $arg in -c|-S|-E|-fsyntax-only|-v|-###|--version|-print*|--print*|-dump*) exec "$real" "$@";; esac; done
+list=${ORDER_LIST:-$(dirname "$(realpath "$0")")/functions.txt}
+[ "$(uname -s)" = Linux ] && [ -s "$list" ] || exec "$real" "$@"
+# Only lld takes a list of names. With another linker the program is the same, its pages just don't lie together.
+case " $* " in
+  *" -fuse-ld=lld "*|*" --ld-path="*lld*) ;;
+  *) if "$real" -fuse-ld=lld -Wl,--version >/dev/null 2>&1; then set -- "$@" -fuse-ld=lld; else exec "$real" "$@"; fi;;
+esac
+# The hash in a name changes with the function's types, and link-time optimization adds a suffix nobody can know
+# before. So link once to read the names, and once more in the right order (from the cache of the first time).
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+case "$* ${BLOOD_LTO:+-flto}" in *-flto*) cache=-Wl,--thinlto-cache-dir=$tmp/cache;; *) cache=;; esac
+"$real" "$@" $cache "-Wl,-Map=$tmp/map" || exit
+awk '
+  function bare(s) {
+    sub(/\$[0-9a-f]+$/, "", s)
+    if (match(s, /[_.][0-9a-f]+$/) && RLENGTH > 20) s = substr(s, 1, RSTART - 1)
+    return s
+  }
+  NR == FNR { place[$1] = ++n; plain[n] = bare($1); next }
+  match($0, /\(\.text\.[^)]*\)$/) {
+    name = substr($0, RSTART + 7, RLENGTH - 8); sub(/^(hot|unlikely|startup|split)\./, "", name)
+    known = name; sub(/\.llvm\.[0-9]+$/, "", known)
+    if (known in place) found[place[known]] = name; else { b = bare(known); other[b] = other[b] name "\n"; count[b]++ }
+  }
+  # A listed function that is gone gives its place to new ones of the same name, unless that is a crowd of
+  # instances of one generic function.
+  END { for (i = 1; i <= n; i++) {
+    if (i in found) print found[i]
+    else if (plain[i] in other && count[plain[i]] <= 8) { printf "%s", other[plain[i]]; delete other[plain[i]] }
+  } }' "$list" "$tmp/map" >"$tmp/list"
+"$real" "$@" $cache "-Wl,--symbol-ordering-file=$tmp/list" -Wl,--no-warn-symbol-ordering

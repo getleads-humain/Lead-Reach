@@ -1,0 +1,338 @@
+namespace app
+
+priv fn net_body(v: std.json.Value) -> str fails { DriverError } {
+    if !j_has(v, "body") { return "" }
+    let b = j_at(v, "body")
+    if j_str(b, "type") == "base64" {
+        let s = wd_string(b, "value")?
+        let _ = from_base64(s) ?? fail invalid_arg("Invalid base64")
+        return s
+    }
+    std.enc.base64_str(bytes_value(b)?, .Standard)
+}
+
+/// The fields of a request with these cookies and no others. Without new headers it keeps the ones it had.
+priv fn request_cookie_header(r: Traffic, v: std.json.Value, list: str, cookies: std.json.Value) -> str fails { DriverError } {
+    let pairs: Vec<str> = []
+    for i in 0..cookies.len() {
+        let .Some(cookie) = cookies.at_view(i) else { fail invalid_arg("Expected cookie") }
+        let name = wd_string(cookie,"name")?
+        let value = bytes_value(j_at(cookie,"value"))?
+        if !is_token(name) || value.contains(";") || value.contains("\r") || value.contains("\n") { fail invalid_arg("Invalid cookie") }
+        pairs.push("$name=$value")
+    }
+    let fields = std.json.Value.parse(list) ?? .Null
+    if v.get_view("headers").is_none() {
+        let old = std.json.Value.parse(r.request) ?? .Null
+        fields = std.json.Value.parse(read_headers(j_at(old,"headers"),false)?) ?? .Null
+    }
+    let out: Vec<str> = []
+    for i in 0..fields.len() {
+        let field = j_item(fields,i)
+        if lower_ascii(j_str(field,"name")) != "cookie" { out.push(field.encode()) }
+    }
+    out.push("{\"name\":\"Cookie\",\"value\":${q(std.text.join(pairs,"; "))}}")
+    "[${std.text.join(out,",")}]"
+}
+
+priv fn net_params(r: Traffic, op: str, v: std.json.Value) -> str fails { DriverError } {
+    let extra: str = ""
+    if v.get_view("headers").is_some() || v.get_view("cookies").is_some() {
+        let response = op is "network.provideResponse" | "network.continueResponse"
+        let list = if v.get_view("headers").is_some() {
+            if response { read_headers(j_at(v,"headers"),false)? } else {
+                // One line for each name: a request has no use for more.
+                let fields = std.json.Value.parse(read_headers(j_at(v,"headers"),true)?) ?? .Null
+                let list: Vec<str> = []
+                for name in j_keys(fields) { list.push("{\"name\":${q(name)},\"value\":${q(j_str(fields,name))}}") }
+                "[${std.text.join(list,",")}]"
+            }
+        } else if response {
+            let prior = std.json.Value.parse(r.response) ?? .Null
+            let original = std.json.Value.parse(wire_headers(j_at(prior,"headers"))) ?? .Null
+            read_headers(original,false)?
+        } else { "[]" }
+        if v.get_view("cookies").is_some() {
+            let cookies = j_at(v,"cookies")
+            if !cookies.is_array() { fail invalid_arg("Expected cookies array") }
+            if !response { list = request_cookie_header(r,v,list,cookies)? }
+            let added: Vec<str> = []
+            for i in 0..cookies.len() {
+                if !response { break }
+                let .Some(cookie) = cookies.at_view(i) else { fail invalid_arg("Expected cookie") }
+                let line = wire_cookie(cookie)?
+                added.push("{\"name\":\"Set-Cookie\",\"value\":${q(line)}}")
+            }
+            if !added.is_empty() {
+                let prefix = base.own(list[..list.len()-1])
+                list = "$prefix${if prefix == "[" { "" } else { "," }}${std.text.join(added,",")}]"
+            }
+        }
+        extra.push(",\"${if response { "responseHeaders" } else { "headers" }}\":$list")
+    }
+    match op {
+        "network.continueRequest" => {
+            if v.get_view("url").is_some() {
+                let url = wd_string(v, "url")?
+                let _ = std.url.parse(url) ?? fail invalid_arg("Invalid URL")
+                extra.push(",\"url\":${q(url)}")
+            }
+            if v.get_view("method").is_some() {
+                let m = wd_string(v, "method")?
+                if !is_token(m) { fail invalid_arg("Invalid method") }
+                extra.push(",\"method\":${q(m)}")
+            }
+            if j_has(v, "body") { extra.push(",\"postData\":${q(net_body(v)?)}") }
+        }
+        "network.provideResponse" | "network.continueResponse" => {
+            if v.get_view("statusCode").is_some() && !wd_integer(j_at(v,"statusCode"),100.0,599.0) { fail invalid_arg("Invalid status") }
+            if j_has(v, "statusCode") || op == "network.provideResponse" {
+                let prior = std.json.Value.parse(r.response) ?? .Null
+                let status = j_num(v, "statusCode", j_num(prior, "status", 200.0))
+                extra.push(",\"responseCode\":${num(status)}")
+            }
+            if op == "network.provideResponse" && (j_has(v, "body") || !r.response_hold) {
+                extra.push(",\"body\":${q(net_body(v)?)}")
+            }
+            if j_has(v, "reasonPhrase") { extra.push(",\"responsePhrase\":${q(wd_string(v,"reasonPhrase")?)}") }
+        }
+        "network.continueWithAuth" => {
+            let action = wd_string(v, "action")?
+            let auth = match action {
+                "default" => "{\"response\":\"Default\"}"
+                "cancel" => "{\"response\":\"CancelAuth\"}"
+                "provideCredentials" => {
+                    let cred = j_at(v, "credentials")
+                    if j_str(cred, "type") != "password" { fail invalid_arg("Invalid credentials type") }
+                    "{\"response\":\"ProvideCredentials\",\"username\":${q(wd_string(cred,"username")?)},\"password\":${q(wd_string(cred,"password")?)}}"
+                }
+                _ => fail invalid_arg("Unknown auth action")
+            }
+            extra.push(",\"authChallengeResponse\":$auth")
+        }
+        "network.failRequest" => extra.push(",\"errorReason\":\"Failed\"")
+        _ => fail wd_error("unknown command", op)
+    }
+    "{\"requestId\":${q(r.job)}$extra}"
+}
+
+/// Keep the request snapshot attached to subsequent response events in
+/// sync with the override passed to Fetch.continueRequest. The already
+/// published beforeRequestSent event still represents the original.
+priv fn continued_request(request: str, v: std.json.Value) -> str fails { DriverError } {
+    let old = std.json.Value.parse(request) ?? fail wd_error("unknown error","Invalid request record")
+    let next = std.json.object()
+    for k in j_keys(old) {
+        if (k is "url" | "method" | "headers") && j_has(v,k) {
+            next.push(k,j_at(v,k))
+        } else if k == "bodySize" && j_has(v,"body") {
+            let raw = from_base64(net_body(v)?) ?? fail invalid_arg("Invalid request body")
+            next.push(k,std.json.Value.parse("${raw.len()}") ?? .Null)
+        } else if k == "headersSize" && j_has(v,"headers") {
+            let headers = std.json.Value.parse(read_headers(j_at(v,"headers"),true)?) ?? .Null
+            next.push(k,std.json.Value.parse("${wire_header_size(headers)}") ?? .Null)
+        } else { next.push(k,j_at(old,k)) }
+    }
+    std.json.ObjectBuilder.finish(move next).encode()
+}
+
+priv fn bidi_network(mut f: Front, i: u64, d: u64, id: i64, op: str, v: std.json.Value) -> Option<str> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { DriverError } {
+    match op {
+        "network.addIntercept" => {
+            let contexts = net_contexts(f, d, v)?
+            let phases = bidi_list(v, "phases")?
+            for phase in phases {
+                if !(phase is "authRequired" | "beforeRequestSent" | "responseStarted") { fail invalid_arg("Unknown intercept phase") }
+            }
+            let urls: Vec<InterceptUrl> = []
+            let patterns = j_at(v, "urlPatterns")
+            if v.get_view("urlPatterns").is_some() && !patterns.is_array() { fail invalid_arg("Invalid patterns") }
+            for n in 0..patterns.len() {
+                let .Some(x) = patterns.at_view(n) else { fail invalid_arg("Invalid URL pattern") }
+                urls.push(intercept_pattern(x)?)
+            }
+            if f.drivers[d].rules.len() >= 128 { fail wd_error("unknown error", "Intercept limit") }
+            let key = uuid()
+            f.drivers[d].rules.push(NetRule { by: f.peers[i].tag, id: key.clone(), contexts, phases, urls })
+            net_listen(mut f, d)
+            return .Some("{\"intercept\":\"$key\"}")
+        }
+        "network.removeIntercept" => {
+            let key = wd_string(v, "intercept")?
+            let at = f.drivers[d].rules.find_index({ r => r.id == key }) ?? fail wd_error("no such intercept", key)
+            let _ = try f.drivers[d].rules.remove(at)
+            net_listen(mut f, d)
+            return .Some("{}")
+        }
+        "network.setExtraHeaders" => {
+            let contexts = net_contexts(f, d, v)?
+            let headers = read_headers(j_at(v, "headers"), true, true)?
+            let users = if v.get_view("userContexts").is_some() { bidi_list(v,"userContexts")? } else { [] }
+            let empty = headers == "{}"
+            f.drivers[d].headers.retain { h =>
+                if !contexts.is_empty() { !contexts.contains(h.tab) } else if !users.is_empty() { h.tab != "" || !users.contains(h.user) } else { h.tab != "" || h.user != "" }
+            }
+            if !empty {
+                if f.drivers[d].headers.len() + contexts.len() + users.len() >= 4096 { fail wd_error("unknown error","Header layer limit") }
+                for tab in contexts { f.drivers[d].headers.push(ExtraHeaders { tab: tab.clone(), headers: headers.clone() }) }
+                for user in users { f.drivers[d].headers.push(ExtraHeaders { user: user.clone(), headers: headers.clone() }) }
+                if contexts.is_empty() && users.is_empty() { f.drivers[d].headers.push(ExtraHeaders { headers: headers.clone() }) }
+            }
+            let targets = net_targets(f, d, contexts)
+            for t in targets {
+                if users.is_empty() || users.contains(user_context(f.drivers[d],f.targets[t].ctx)) { send_extra_headers(mut f,d,t) }
+            }
+            return .Some("{}")
+        }
+        "network.addDataCollector" => {
+            let contexts = net_contexts(f, d, v)?
+            let types = bidi_list(v, "dataTypes")?
+            for kind in types { if !(kind is "request" | "response") { fail invalid_arg("Invalid data type") } }
+            let limit = j_at(v, "maxEncodedDataSize").as_u64() ?? fail invalid_arg("maxEncodedDataSize")
+            let users = if v.get_view("userContexts").is_some() { bidi_list(v,"userContexts")? } else { [] }
+            if v.get_view("collectorType").is_some() && j_str(v,"collectorType") != "blob" { fail invalid_arg("Unsupported collector type") }
+            if limit == 0 || limit > KEEP_BODIES { fail invalid_arg("maxEncodedDataSize") }
+            if f.drivers[d].collectors.len() >= 128 { fail wd_error("unknown error", "Collector limit") }
+            let key = uuid()
+            f.drivers[d].collectors.push(Collector { by: f.peers[i].tag, id: key.clone(), contexts, types, limit, users })
+            net_listen(mut f, d)
+            // What is collected outlives the document that asked for it.
+            for t in net_targets(f,d,[]) { net_raw(mut f,t,"Network.enable","{\"enableDurableMessages\":true}") }
+            return .Some("{\"collector\":\"$key\"}")
+        }
+        "network.removeDataCollector" => {
+            let key = wd_string(v, "collector")?
+            let at = f.drivers[d].collectors.find_index({ r => r.id == key }) ?? fail wd_error("no such network collector", key)
+            let _ = try f.drivers[d].collectors.remove(at)
+            return .Some("{}")
+        }
+        "network.continueResponse" | "network.getData" | "network.disownData" | "network.continueRequest" | "network.failRequest" | "network.continueWithAuth" | "network.provideResponse" => {}
+        _ => fail wd_error("unknown command", op)
+    }
+    let rid = wd_string(v, "request")?
+    let collecting = op is "network.getData" | "network.disownData"
+    if collecting && v.get_view("collector").is_some() {
+        let collector = wd_string(v, "collector")?
+        if !f.drivers[d].collectors.any({ col => col.id == collector }) { fail wd_error("no such network collector",collector) }
+    }
+    let missing = if collecting { "no such network data" } else { "no such request" }
+    let at = f.drivers[d].traffic.find_index({ r => r.id == rid }) ?? fail wd_error(missing, rid)
+    let t = f.drivers[d].traffic[at].t.to_u32()
+    if !f.targets[t].live { fail wd_error("no such request", rid) }
+    if op is "network.getData" | "network.disownData" {
+        let data = wd_string(v, "dataType")?
+        if !(data is "request" | "response") { fail invalid_arg("Invalid dataType") }
+        let key = j_str(v, "collector")
+        let matched = f.drivers[d].traffic[at].collectors.clone()
+        let limit: u64 = 0
+        for col in f.drivers[d].collectors {
+            if (key == "" || col.id == key) && matched.contains("${col.id}:$data") {
+                limit = std.num.max(limit,col.limit)
+            }
+        }
+        if limit == 0 { fail wd_error("no such network data",rid) }
+        if op == "network.disownData" || j_bool(v, "disown", false) {
+            if key == "" { fail invalid_arg("Missing collector") }
+            f.drivers[d].traffic[at].collectors.retain { k => k != "$key:$data" }
+        }
+        let msg = std.json.Value.parse("{\"request\":${q(rid)},\"dataType\":${q(data)},\"limit\":$limit}") ?? .Null
+        driver_send(mut f, d, i, id, t, op, msg)?
+        return .None
+    }
+    let r: view Traffic = f.drivers[d].traffic[at]
+    if r.job == "" { fail wd_error("no such request",rid) }
+    if op == "network.continueResponse" && v.get_view("credentials").is_some() {
+        let cred = j_at(v,"credentials")
+        if j_str(cred,"type") != "password" { fail invalid_arg("Expected password credentials") }
+        let _ = wd_string(cred,"username")?
+        let _ = wd_string(cred,"password")?
+        if !r.auth { fail invalid_arg("No authentication challenge") }
+    }
+    if op is "network.continueResponse" | "network.provideResponse" && r.auth {
+        for k in ["body","cookies","headers","statusCode","reasonPhrase"] {
+            if v.get_view(k).is_some() { fail wd_error("unsupported operation","Cannot rewrite an auth challenge") }
+        }
+        // Without credentials it's the same as empty ones, as in Chrome: the server asks again.
+        let nobody = "{\"type\":\"password\",\"username\":\"\",\"password\":\"\"}"
+        let auth = "{\"action\":\"provideCredentials\",\"credentials\":${if j_has(v,"credentials") { j_at(v,"credentials").encode() } else { nobody }}}"
+        let params = net_params(r,"network.continueWithAuth",std.json.Value.parse(auth) ?? .Null)?
+        net_raw(mut f,t,"Fetch.continueWithAuth",params)
+        f.drivers[d].traffic[at].job = ""
+        return .Some("{}")
+    }
+    if r.auth != (op == "network.continueWithAuth") || (op == "network.continueRequest" && r.response_hold) || (op == "network.continueResponse" && !r.response_hold) {
+        fail invalid_arg("Wrong intercept phase")
+    }
+    let params = net_params(r, op, v)?
+    let name: str = match op {
+        "network.continueRequest" => "Fetch.continueRequest"
+        "network.continueResponse" => "Fetch.continueResponse"
+        "network.continueWithAuth" => "Fetch.continueWithAuth"
+        "network.provideResponse" => "Fetch.fulfillRequest"
+        _ => "Fetch.failRequest"
+    }
+    if op == "network.continueRequest" {
+        let revised = continued_request(r.request,v)?
+        // The snapshot belongs to the original URL, not a rewritten destination.
+        let same_url = !j_has(v,"url") || j_str(v,"url") == r.url
+        f.drivers[d].traffic[at].cookie_override = same_url && j_has(v,"cookies")
+        f.drivers[d].traffic[at].request = revised
+        if j_has(v,"url") { f.drivers[d].traffic[at].url = j_str(v,"url") }
+    }
+    // The default for a challenge is to ask the user, who may never answer: the request stays open.
+    let ask = op == "network.continueWithAuth" && j_str(v,"action") == "default"
+    if !ask { net_raw(mut f, t, name, params) }
+    f.drivers[d].traffic[at].job = ""
+    .Some("{}")
+}
+
+priv fn bidi_data(c: Cdp, v: std.json.Value) -> str fails { DriverError } {
+    let id = wd_string(v, "request")?
+    let n = find_request(c, id) ?? fail wd_error("no such network data", id)
+    let .Some(r) = c.net.reqs.get_view(n) else { fail wd_error("no such network data", id) }
+    // The page never sees what answers a question the browser asked on its own.
+    if r.req.probe.is_some() { fail wd_error("no such network data", "No resource with given identifier found") }
+    let max = j_at(v, "limit").as_u64() ?? 0
+    if j_str(v, "dataType") == "request" {
+        if r.req.body.len() > max || r.req.body.is_empty() { fail wd_error("no such network data", id) }
+        return bytes_remote(r.req.body)
+    }
+    // What answers a preflight is its headers.
+    if r.req.probe.is_some() { fail wd_error("no such network data", id) }
+    if !r.done || r.size > r.body.len() || r.body.len() > max { fail wd_error("no such network data", id) }
+    bytes_remote(r.body.view_of())
+}
+
+priv fn bytes_remote(data: [u8]) -> str {
+    if (try std.text.from_utf8_slice(data)) is .Ok(s) { return "{\"type\":\"string\",\"value\":${q(s)}}" }
+    "{\"type\":\"base64\",\"value\":${q(std.enc.base64_str(data,.Standard))}}"
+}
+
+/// Serialize one SetCookieHeader without allowing data to introduce
+/// attributes or a second HTTP header. Domain checks belong to the jar.
+priv fn wire_cookie(v: std.json.Value) -> str fails { DriverError } {
+    let name = wd_string(v,"name")?
+    if !is_token(name) { fail invalid_arg("Invalid cookie name") }
+    let value = bytes_value(j_at(v,"value"))?
+    let line = "$name=$value"
+    if value.contains(";") { fail invalid_arg("Invalid cookie value") }
+    for k in ["domain","path","expires","expiry","sameSite"] {
+        if v.get_view(k).is_none() { continue }
+        let text = wd_string(v,k)?
+        if text.contains(";") { fail invalid_arg("Invalid cookie attribute") }
+        if k == "sameSite" && !(text is "none" | "strict" | "lax") { fail invalid_arg("Invalid sameSite") }
+        line.push("; ${if k == "expiry" { "expires" } else { k }}=$text")
+    }
+    if v.get_view("maxAge") is .Some(age) {
+        let n = age.as_i64() ?? fail invalid_arg("Invalid maxAge")
+        line.push("; Max-Age=$n")
+    }
+    for k in ["httpOnly","secure"] {
+        if v.get_view(k) is .Some(flag) {
+            let on = flag.as_bool() ?? fail invalid_arg("Expected boolean")
+            if on { line.push("; $k") }
+        }
+    }
+    for x in octets(line) { if x < 32 || x == 127 { fail invalid_arg("Invalid cookie") } }
+    line
+}

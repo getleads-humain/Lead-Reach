@@ -1,0 +1,163 @@
+/// What a table's cell says that holds a picture and not a word: the check marks and crosses of a comparison of plans.
+namespace extract
+
+/// The mark for cell `cell`, or nothing when it shows nothing. A label says it best, then what the picture is called, then its
+/// strokes; a picture that stays unknown is a dot, so that the cell doesn't look empty.
+priv fn cell_mark(doc: dom.Document, styles: Option<view css.Styles>, tags: [Tag], cell: base.NodeId) -> str {
+    let drawn = false
+    let named: Option<str> = .None
+    let strokes: Vec<Vec<(f64, f64)>> = []
+    let plain = true
+    let hops: u64 = 0
+    let at = doc.next_in(cell, cell)
+    while at.is_some() && hops < 200 {
+        hops += 1
+        let n: view dom.Node = doc.nodes[at.ix]
+        if !(n.kind is .Element) { at = doc.next_in(at, cell); continue }
+        if styles is .Some(st) && at.ix.to_u64() < st.of_node.len() && st.of_node[at.ix] != css.NO_STYLE {
+            let c: view css.ComputedStyle = st.pool[st.of_node[at.ix]]
+            if c.display is .None { at = doc.next_skipping(at, cell); continue }
+            if has_glyph(st, at) { drawn = true }
+        }
+        for a in [base.atom.ARIA_LABEL, base.atom.TITLE] {
+            let said = attr_or(doc, at, a).trim()
+            if !said.is_empty() && mark_of(said).is_none() && !said.contains("-") && !said.contains("_") { return base.own(said) }
+        }
+        let calls = "${attr_or(doc, at, base.atom.CLASS)} ${attr_or(doc, at, base.atom.ID)} ${attr_or(doc, at, base.atom.ARIA_LABEL)} ${attr_or(doc, at, base.atom.TITLE)}"
+        for x in n.attrs { if x.name == base.atom.HREF { calls.push(" "); calls.push(x.value) } }
+        if doc.atoms.find("data-icon") is .Some(i) { calls.push(" "); calls.push(attr_or(doc, at, i)) }
+        if named.is_none() { named = mark_of(calls) }
+        if n.ns is .Svg {
+            let tag = doc.atoms.text(n.name)
+            if tag == "svg" { drawn = true }
+            if tag == "path" { if !path_strokes(attr_text(doc, at, "d"), mut strokes) { plain = false } }
+            if tag == "polyline" || tag == "polygon" { if !path_strokes("M${attr_text(doc, at, "points")}", mut strokes) { plain = false } }
+            if tag == "line" { if !path_strokes("M${attr_text(doc, at, "x1")} ${attr_text(doc, at, "y1")}L${attr_text(doc, at, "x2")} ${attr_text(doc, at, "y2")}", mut strokes) { plain = false } }
+            if tag == "title" { let t = base.own(doc.text_content(at).trim()); if named.is_none() { named = mark_of(t) } }
+        }
+        at = doc.next_in(at, cell)
+    }
+    if named is .Some(m) { return m.clone() }
+    if !drawn { return "" }
+    if plain && shape_of(strokes) is .Some(m) { return m.clone() }
+    "•"
+}
+
+priv fn attr_text(doc: dom.Document, n: base.NodeId, name: str) -> str {
+    if doc.atoms.find(name) is .Some(a) { return base.own(attr_or(doc, n, a)) }
+    // Attributes of svg keep their case, and not every name is known.
+    for x in doc.nodes[n.ix].attrs { if doc.atoms.text(x.name) == name { return x.value.clone() } }
+    ""
+}
+
+/// What names like `icon-check`, `#cross` or `fa fa-times` mean. Whole words only: `checkout` isn't a check mark.
+priv fn mark_of(names: str) -> Option<str> {
+    let word = ""
+    let found: Option<str> = .None
+    let low = std.text.lower(names)
+    for i in 0..low.len() + 1 {
+        let b: u8 = if i < low.len() { low.byte(i) } else { ' ' }
+        if b >= 'a' && b <= 'z' { word.push_byte(b); continue }
+        let m = match word {
+            "check" | "checkmark" | "checked" | "tick" | "yes" | "included" | "available" => "✓"
+            "cross" | "xmark" | "times" | "close" | "no" | "x" | "excluded" | "unavailable" | "unchecked" => "✗"
+            "dash" | "minus" | "hyphen" => "–"
+            _ => ""
+        }
+        if !m.is_empty() { found = .Some(base.own(m)) }
+        word = ""
+    }
+    found
+}
+
+/// The points of a path that has only straight lines, one list per stroke. False for curves.
+priv fn path_strokes(d: str, mut out: Vec<Vec<(f64, f64)>>) -> bool {
+    let b: [u8] = d
+    let i: u64 = 0
+    let cmd: u8 = 0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let start = (0.0f64, 0.0f64)
+    let n: u64 = 0
+    while i < b.len() && n < 400 {
+        n += 1
+        let c = b[i]
+        if c == ' ' || c == ',' || c == '\n' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == 'z' || c == 'Z' { if out.len() > 0 { let k = out.len() - 1; out[k].push(start) }; x = start.0; y = start.1; i += 1; cmd = c; continue }
+        if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' {
+            if !(c is 'M' | 'm' | 'L' | 'l' | 'H' | 'h' | 'V' | 'v') { return false }
+            cmd = c
+            i += 1
+            continue
+        }
+        let near = cmd >= 'a'
+        if cmd == 'H' || cmd == 'h' {
+            let v = path_number(b, mut i) ?? return false
+            x = if near { x + v } else { v }
+        } else if cmd == 'V' || cmd == 'v' {
+            let v = path_number(b, mut i) ?? return false
+            y = if near { y + v } else { v }
+        } else {
+            let u = path_number(b, mut i) ?? return false
+            while i < b.len() && (b[i] == ' ' || b[i] == ',' || b[i] == '\n') { i += 1 }
+            let v = path_number(b, mut i) ?? return false
+            x = if near { x + u } else { u }
+            y = if near { y + v } else { v }
+            if cmd == 'M' || cmd == 'm' {
+                out.push([(x, y)])
+                start = (x, y)
+                cmd = if near { 'l' } else { 'L' }
+                continue
+            }
+        }
+        if out.is_empty() { return false }
+        let k = out.len() - 1
+        out[k].push((x, y))
+    }
+    true
+}
+
+priv fn path_number(b: [u8], mut i: u64) -> Option<f64> {
+    let from = i
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let dot = false
+    while i < b.len() && (b[i] >= '0' && b[i] <= '9' || b[i] == '.' && !dot) {
+        if b[i] == '.' { dot = true }
+        i += 1
+    }
+    if i == from { return .None }
+    (try std.num.parse_f64(std.text.from_utf8_lossy(b[from..i]))).ok()
+}
+
+/// A hook, two strokes that cross or a level line, drawn as lines or as the outline of thick ones.
+priv fn shape_of(strokes: Vec<Vec<(f64, f64)>>) -> Option<str> {
+    if strokes.len() == 1 {
+        let s = strokes[0]
+        let closed = s.len() > 3 && s[0] == s[s.len() - 1]
+        let count = if closed { s.len() - 1 } else { s.len() }
+        if count == 2 && !closed && (s[0].1 - s[1].1).abs() < 0.1 { return .Some("–") }
+        if count == 3 && !closed && s[1].1 > s[0].1 && s[1].1 > s[2].1 { return .Some("✓") }
+        if closed && count >= 6 && count <= 8 {
+            // Outline of a hook: the lowest point lies left of the middle or near it, the highest one at the right.
+            let low = s[0]
+            let high = s[0]
+            let left = s[0].0
+            let right = s[0].0
+            for p in s { if p.1 > low.1 { low = p }; if p.1 < high.1 { high = p }; left = std.num.min(left, p.0); right = std.num.max(right, p.0) }
+            let wide = right - left
+            if wide > 0.0 && (low.0 - left) / wide < 0.65 && (high.0 - left) / wide > 0.75 { return .Some("✓") }
+        }
+        if closed && count == 12 {
+            let slanted: u64 = 0
+            for i in 1..s.len() { if (s[i].0 - s[i - 1].0).abs() > 0.1 && (s[i].1 - s[i - 1].1).abs() > 0.1 { slanted += 1 } }
+            if slanted >= 8 { return .Some("✗") }
+        }
+        return .None
+    }
+    if strokes.len() == 2 && strokes[0].len() == 2 && strokes[1].len() == 2 {
+        let a = (strokes[0][1].0 - strokes[0][0].0) * (strokes[0][1].1 - strokes[0][0].1)
+        let b = (strokes[1][1].0 - strokes[1][0].0) * (strokes[1][1].1 - strokes[1][0].1)
+        if a * b < 0.0 { return .Some("✗") }
+    }
+    .None
+}

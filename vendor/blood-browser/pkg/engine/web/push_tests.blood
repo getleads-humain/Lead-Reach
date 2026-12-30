@@ -1,0 +1,18 @@
+namespace web
+
+test "push messages can be asked about, and nobody is subscribed, as in Chrome before a visitor agrees" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        var log=[], say=(n,q)=>q.then(v=>log.push(n+' '+v),e=>log.push(n+' '+e.name));
+        navigator.serviceWorker.register('/sw.js').then(async r=>{const m=r.pushManager; log.push(String(m),m===r.pushManager,m instanceof PushManager);
+          await say('has',m.getSubscription()); await say('may',m.permissionState({userVisibleOnly:true})); await say('silent',m.permissionState());
+          await say('bare',m.subscribe()); await say('key',m.subscribe({userVisibleOnly:true,applicationServerKey:'BEl62iUYgUivxIkv69yViEuiBIa'})); log.push('end')});
+        void 0
+        """)?
+    serve_script(mut p, "self.x=1")
+    assert worker_wait(mut p, "log.join()==='[object PushManager],true,true,has null,may prompt,silent NotSupportedError,bare AbortError,key NotAllowedError,end'")
+    assert p.evaluate("['getKey','toJSON','unsubscribe','endpoint','expirationTime','options'].every(k=>k in PushSubscription.prototype)&&PushSubscriptionOptions.prototype.hasOwnProperty('applicationServerKey')")? == "true"
+    assert p.evaluate("[PushManager.supportedContentEncodings.join(),typeof PushSubscription,(()=>{try{new PushManager}catch(e){return e.name}})()].join('|')")? == "\"aes128gcm,aesgcm|function|TypeError\""
+}

@@ -1,0 +1,50 @@
+namespace app
+
+test "an endless animation is at rest in the picture also where a script kept the page running" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Only the animation gives the box its transform, so its layers change when it rests.
+        for js in ["", "setTimeout(()=>1,300)", "setTimeout(()=>{let x=document.createElement('style');x.textContent='p{color:red}';document.head.append(x)},300)"] {
+            let o = render(Job { what:.Screenshot, until:.Load, advance_ms:1000, width:300, height:20, format:.Png, html:.Some("""
+                <!doctype html><style>
+                @keyframes f{from{transform:none}to{transform:translate(200px,0)}}
+                body{margin:0}i{position:absolute;width:20px;height:20px;background:red;animation:f 2s linear infinite}
+                </style><i></i><script>$js</script>
+                """) })
+            let still = render(Job { what:.Screenshot, until:.Load, width:300, height:20, format:.Png, html:.Some("""
+                <!doctype html><style>
+                body{margin:0}i{position:absolute;width:20px;height:20px;background:red}</style><i></i>
+                """) })
+            assert o.ok() && still.ok()
+            assert o.body == still.body
+        }
+    }
+}
+
+test "after a picture at rest the page goes on where its animations were" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = web.Page.open(net.Handle.offline()?, web.PageOptions { scripts:true })
+        defer p.close()
+        let _ = p.set_content("""
+            <!doctype html><style>@keyframes f{from{transform:none}to{transform:translate(200px,0)}}
+            i{position:absolute;left:0;animation:f 4s -2s linear infinite paused}</style><i>a</i>
+            """, "https://example.test/")
+        p.wait(.Load, 2000)?
+        let x = "document.querySelector('i').getBoundingClientRect().x"
+        assert p.evaluate(x)? == "100"
+        let _ = p.screenshot(web.ShotOptions { motion:.Finish })?
+        assert p.evaluate(x)? == "100"
+    }
+}
+
+test "a picture that a script moves as a whole keeps its image" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Themes hide a picture that isn't complete until its load event.
+        let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        let o = render(Job { what:.Evaluate, until:.Load, advance_ms:500, source:"o.join()", html:.Some("""
+            <!doctype html><div id=d></div><picture id=p><source media="(min-width:9px)" srcset="$gif"><img id=i src="$gif"></picture>
+            <script>var o=[];addEventListener('load',()=>{o.push(i.complete);d.append(p);o.push(i.complete);Promise.resolve().then(()=>o.push(i.complete))})</script>
+            """) })
+        assert o.ok()
+        assert std.text.from_utf8(o.body)? == "\"true,true,true\""
+    }
+}

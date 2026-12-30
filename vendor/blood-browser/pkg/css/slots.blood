@@ -1,0 +1,84 @@
+/// Every edit and every frame of an animation adds styles to the pool, and those they replace stay behind.
+/// When there are too many, look which are still in use and give the slots of the others to new styles.
+/// Styles in use keep their numbers: others refer to them, and so do the prints that say what a style was made from.
+namespace css
+
+/// Too many styles, with no slots to give away.
+priv fn crowded(e:Engine, st:Styles) -> bool {
+    if e.always_sweep { return true }
+    st.free.is_empty() && st.pool.len() > st.enough
+}
+/// Look again when a quarter more has been made than is in use: the look costs little beside making those.
+priv fn set_enough(mut st:Styles, used:u64) { st.enough = used + used / 4 + 256 }
+
+/// Expressions and names have no owner to ask, so only a whole pass gets rid of them.
+priv fn overgrown(doc:dom.Document, st:Styles) -> bool { st.exprs.len() + st.strings.len() > doc.nodes.len() * 16 + 262_144 }
+
+priv fn reach(st:Styles, mut live:Vec<bool>, mut todo:Vec<u32>, id:u32) {
+    if id >= live.len() || live[id] { return }
+    live[id] = true
+    todo.push(id)
+    while todo.try_pop() is .Some(at) {
+        let r = st.resolved[at]
+        for next in [r.parent,r.var_source,r.var_parent,st.family.lookup(at) ?? NO_STYLE,st.starts.lookup(at) ?? NO_STYLE] {
+            if next < live.len() && !live[next] { live[next] = true; todo.push(next) }
+        }
+    }
+}
+
+/// Free the slots of styles that nothing uses. To the caches of layout this is another pool.
+priv fn reuse_slots(mut e:Engine, mut st:Styles) {
+    let live:Vec<bool> = Vec.filled(st.pool.len(),false)
+    let todo:Vec<u32> = []
+    // The anonymous viewport.
+    reach(st,mut live,mut todo,0)
+    for id in st.of_node { reach(st,mut live,mut todo,id) }
+    for key in st.pseudos.keys_view() { if st.pseudos.lookup(key) is .Some(id) { reach(st,mut live,mut todo,id) } }
+    for key in st.bases.keys_view() { if st.bases.lookup(key) is .Some(id) { reach(st,mut live,mut todo,id) } }
+    let bases:view Map<(u32,Pseudo),u32> = st.bases
+    st.base_prints.retain { n, _kept => bases.contains((n,Pseudo.None)) }
+    for n in st.base_prints.keys_view() {
+        let ids = if st.base_prints.get_view(n) is .Some(kept) { [kept.raw.parent,kept.raw.var_source,kept.raw.var_parent] } else { [NO_STYLE; 3] }
+        for id in ids { reach(st,mut live,mut todo,id) }
+    }
+    let texts:Vec<bool> = Vec.filled(st.texts.len(),false)
+    texts[0] = true
+    if st.root_face < texts.len() { texts[st.root_face] = true }
+    st.free.clear()
+    st.free_texts.clear()
+    for i in 0..live.len() { if live[i] { texts[st.pool[i].text] = true } else { st.free.push(i.to_u32()) } }
+    for i in 0..texts.len() { if !texts[i] { st.free_texts.push(i.to_u32()) } }
+    st.family.retain { id, _first => live[id] }
+    st.starts.retain { id, _start => live[id] }
+    st.shapes.retain { id, _shape => live[id] }
+    st.asked.retain { id => live[id] }
+    st.metric_sizes.retain { x => live[x.style] }
+    st.ch_sizes.retain { x => live[x.0] }
+    st.font_lengths.retain { x => live[x.id] }
+    st.size_parents.retain { t => texts[t] }
+    st.asked_for.clear()
+    // Its keys may tell of parents whose numbers now go to others.
+    st.made.clear()
+    let unused = st.free.len()
+    set_enough(mut st,live.len() - unused)
+    e.epoch += 1
+    st.epoch = e.epoch
+}
+
+/// The number that the next style gets.
+priv fn next_slot(st:Styles) -> u32 { if st.free.is_empty() { st.pool.len().to_u32() } else { st.free[st.free.len() - 1] } }
+priv fn keep_style(mut st:Styles, move b:ComputedStyle, move data:Resolved) -> u32 {
+    if st.free.try_pop() is .Some(id) {
+        st.pool[id] = move b
+        st.resolved[id] = move data
+        return id
+    }
+    st.pool.push(move b)
+    st.resolved.push(move data)
+    st.pool.len().to_u32() - 1
+}
+priv fn keep_text(mut st:Styles, move t:TextStyle) -> u32 {
+    if st.free_texts.try_pop() is .Some(id) { st.texts[id] = move t; return id }
+    st.texts.push(move t)
+    st.texts.len().to_u32() - 1
+}

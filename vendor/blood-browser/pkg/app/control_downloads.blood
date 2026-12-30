@@ -1,0 +1,71 @@
+namespace app
+
+priv struct DriverDownload { guid: str, t: u64, url: str, navigation: str }
+
+priv fn download_rules(dir: str) -> str {
+    if dir == "" { return "{\"behavior\":\"deny\"}" }
+    "{\"behavior\":\"allow\",\"downloadPath\":${q(dir)}}"
+}
+
+priv struct UserDownloads { user: str, rules: str }
+
+priv fn user_downloads(d: Driver, user: str) -> str {
+    for own in d.user_downloads { if own.user == user { return own.rules.clone() } }
+    d.downloads.clone()
+}
+
+priv fn driver_download_policy(mut f: Front, d: u64, v: std.json.Value) -> str fails { DriverError } {
+    let .Some(behavior) = v.get_view("downloadBehavior") else { fail invalid_arg("Expected downloadBehavior") }
+    let rules = if behavior.is_null() { "{}" } else {
+        match wd_string(behavior,"type")? {
+            "allowed" => {
+                let folder = wd_string(behavior,"destinationFolder")?
+                if !folder.starts_with("/") || folder.contains("\0") { fail invalid_arg("Expected an absolute download directory") }
+                if !f.drivers[d].config.files { fail wd_error("unsupported operation","Local files are disabled") }
+                download_rules(folder)
+            }
+            "denied" => download_rules("")
+            _ => fail invalid_arg("Invalid download behavior")
+        }
+    }
+    let users: Vec<str> = []
+    if v.get_view("userContexts").is_some() {
+        users = bidi_list(v,"userContexts")?
+        for id in users {
+            if id != "default" && !f.drivers[d].contexts.contains(id) { fail wd_error("no such user context",id) }
+        }
+        f.drivers[d].user_downloads.retain { own => !users.contains(own.user) }
+        if !behavior.is_null() { for id in users { f.drivers[d].user_downloads.push(UserDownloads { user: id.clone(), rules: rules.clone() }) } }
+    } else { f.drivers[d].downloads = rules.clone() }
+    for ctx in mut f.contexts {
+        if !f.drivers[d].contexts.contains(ctx.id) { continue }
+        ctx.downloads = user_downloads(f.drivers[d],user_context(f.drivers[d],ctx.id))
+    }
+    "{}"
+}
+
+/// Run at the same front-process decision points as Browser.download*.
+/// The writer, file policy and exclusive filename reservation stay shared.
+priv fn driver_download_start(mut f: Front, ctx: u64, v: std.json.Value) needs { std.sys.Host, Sys } {
+    let d = f.drivers.find_index({ driver => driver.contexts.contains(f.contexts[ctx].id) }) ?? return
+    let frame = j_str(v,"frameId")
+    let t = driver_target(f,d,frame) ?? return
+    let guid = j_str(v,"guid")
+    let url = j_str(v,"url")
+    let navigation = if f.targets[t].navigation == "" { guid.clone() } else { f.targets[t].navigation.clone() }
+    let now = std.sys.Clock.wall().ns / 1000000
+    let data = "{\"context\":${q(frame)},\"timestamp\":$now,\"navigation\":${q(navigation)},\"url\":${q(url)},\"download\":${q(guid)},\"suggestedFilename\":${q(j_str(v,"name"))}}"
+    if f.drivers[d].transfers.len() >= 512 { return }
+    f.drivers[d].transfers.push(DriverDownload { t: t.to_u64(), guid, url, navigation })
+    bidi_emit(mut f,t.to_u64(),"browsingContext.downloadWillBegin",data)
+}
+
+priv fn driver_download_end(mut f: Front, ctx: u64, guid: str, path: str) needs { std.sys.Host, Sys } {
+    let d = f.drivers.find_index({ driver => driver.contexts.contains(f.contexts[ctx].id) }) ?? return
+    let at = f.drivers[d].transfers.find_index({ download => download.guid == guid }) ?? return
+    let item = f.drivers[d].transfers.swap_remove(at) ?? return
+    let now = std.sys.Clock.wall().ns / 1000000
+    let status = if path == "" { "\"status\":\"canceled\"" } else { "\"status\":\"complete\",\"filepath\":${q(path)}" }
+    let data = "{\"context\":${q(f.targets[item.t].id)},\"timestamp\":$now,\"navigation\":${q(item.navigation)},\"url\":${q(item.url)},\"download\":${q(guid)},$status}"
+    bidi_emit(mut f,item.t,"browsingContext.downloadEnd",data)
+}

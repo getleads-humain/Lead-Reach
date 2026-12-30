@@ -1,0 +1,323 @@
+namespace web
+
+/// The path is fixed before listeners run, including shadow boundaries and
+/// retargeting. The tree may look entirely different by the bubbling phase.
+@derive(Copy)
+priv struct EventStep {
+    invocation: Ref
+    target: Ref
+    related: Ref
+    shadow: bool
+    closed: bool
+    closed_slot: bool
+}
+
+pub fn node_target(d: dom.Document, n: base.NodeId) -> Ref {
+    if n.ix >= d.nodes.len() { return NO_REF }
+    Ref { cls: node_class(d, n), ix: n.ix }
+}
+
+priv fn event_root(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() && d.at(at).parent.is_some() { at = d.at(at).parent }
+    at
+}
+
+priv fn shadow_host(d: dom.Document, root: base.NodeId) -> base.NodeId {
+    if root.is_some() && d.at(root).flags & dom.F_SHADOW_ROOT != 0 { return d.at(root).host }
+    base.NO_NODE
+}
+
+priv fn event_retarget(d: dom.Document, a: Ref, b: Ref) -> Ref {
+    let target = a
+    for _i in 0..d.nodes.len() {
+        let root = event_root(d, target.as_node())
+        let host = shadow_host(d, root)
+        if host.is_none() { break }
+        let other = event_root(d, b.as_node())
+        while other.is_some() {
+            if other == root { return target }
+            other = event_root(d, shadow_host(d, other))
+        }
+        target = node_target(d, host)
+    }
+    target
+}
+
+priv fn event_path(host: Host, start: Ref, related: Ref, composed: bool, load: bool) -> Vec<EventStep> {
+    let d: view dom.Document = host.doc
+    let out: Vec<EventStep> = []
+    let root = event_root(d, start.as_node())
+    let tree = root
+    let at = start
+    let slot = false
+    let target = start
+    let other = event_retarget(d, related, start)
+    if other == start && start != related { return out }
+    while !at.is_none() && out.len() <= d.nodes.len() + 1 {
+        let n = at.as_node()
+        let shadow = shadow_host(d, tree).is_some()
+        let closed = n.is_some() && d.at(n).flags & dom.F_SHADOW_CLOSED != 0
+        out.push(EventStep { invocation: at, target, related: other, shadow, closed, closed_slot: slot })
+        if n.is_none() { break }
+        slot = false
+        let parent = d.at(n).parent
+        if parent.is_some() {
+            let sr = d.at(parent).shadow
+            if sr.is_some() {
+                let found = slot_of(host, n)
+                if found.is_some() {
+                    parent = found
+                    tree = sr
+                    slot = d.at(sr).flags & dom.F_SHADOW_CLOSED != 0
+                    other = event_retarget(d, related, node_target(d, found))
+                }
+            }
+            at = node_target(d, parent)
+        } else if shadow && (composed || tree != root) {
+            at = node_target(d, shadow_host(d, tree))
+            target = event_retarget(d, start, at)
+            other = event_retarget(d, related, at)
+            tree = event_root(d, at.as_node())
+            // The path ends before a host that now stands for both the target and the related target. What is in a slot
+            // is still a target of its own there, so its path goes on.
+            if at == target && at == other { break }
+        } else if n == d.root && !load {
+            at = WINDOW
+            tree = base.NO_NODE
+        } else { break }
+    }
+    out
+}
+
+pub fn Event_composed_path(rt: js.Runtime, this: Handle) -> Vec<Ref> {
+    let e: view Event = rt.host.slots.event.at[this.ix]
+    let out: Vec<Ref> = []
+    if e.path.is_empty() { return out }
+    // Count hidden subtrees relative to currentTarget in either direction.
+    let level: i64 = 0
+    let limit: i64 = 0
+    let i = e.pos
+    while i > 0 {
+        i -= 1
+        let step = e.path[i]
+        if step.closed { level += 1 }
+        if level <= limit { out.push(step.invocation) }
+        if step.closed_slot { level -= 1; limit = std.num.min(limit, level) }
+    }
+    out.reverse()
+    out.push(e.path[e.pos].invocation)
+    level = 0
+    limit = 0
+    for j in e.pos + 1..e.path.len() {
+        let step = e.path[j]
+        if step.closed_slot { level += 1 }
+        if level <= limit { out.push(step.invocation) }
+        if step.closed { level -= 1; limit = std.num.min(limit, level) }
+    }
+    out
+}
+
+pub fn EventTarget_dispatch_event(mut rt: js.Runtime, this: Ref, event: Handle) -> bool fails { js.Throw } {
+    if rt.host.slots.event.at[event.ix].dispatching || !rt.host.slots.event.at[event.ix].initialized {
+        fail dom_error(mut rt, "InvalidStateError", "Event is dispatching or not initialized")
+    }
+    dispatch_event(mut rt, this, event, false)
+}
+
+pub fn fire_event(mut rt: js.Runtime, target: Ref, name: str, bubbles: bool, cancelable: bool, composed: bool) -> bool {
+    let h = Event_new(mut rt, name, EventInit { bubbles, cancelable, composed })
+    dispatch_event(mut rt, target, h, true)
+}
+
+pub fn dispatch_event(mut rt: js.Runtime, target: Ref, h: Handle, trusted: bool) -> bool {
+    if target.is_none() || rt.host.events.depth >= 64 { return false }
+    rt.no_gc += 1
+    rt.host.events.depth += 1
+    defer {
+        rt.host.events.depth -= 1
+        rt.no_gc -= 1
+    }
+    let i = h.ix
+    let event = wrap_event(mut rt, h)
+    let name = Event_type(rt, h)
+    let related = unwrap(rt, rt.host.slots.event.at[i].related)
+    let path = event_path(rt.host, target, related, Event_composed(rt, h), name == "load")
+    if trusted && (target.cls == CLS_IDB_REQUEST || target.cls == CLS_IDB_TRANSACTION) {
+        let r = idb_parent(rt,target)
+        while r.cls != 0 {
+            path.push(EventStep { invocation: r, target, related: NO_REF, shadow: false, closed: false, closed_slot: false })
+            r = idb_parent(rt,r)
+        }
+    }
+    // Trusted lifecycle events fire on Window with a legacy document target.
+    // Author dispatch of the same event type does not get this override.
+    if trusted && target == WINDOW && name is "load" | "pageshow" | "pagehide" | "unload" && !path.is_empty() {
+        path[0].target = node_target(rt.host.doc, rt.host.doc.root)
+    }
+    let len = path.len()
+    let clear = len == 0 || (shadow_host(rt.host.doc, event_root(rt.host.doc, path[len-1].target.as_node())).is_some()
+        || shadow_host(rt.host.doc, event_root(rt.host.doc, path[len-1].related.as_node())).is_some())
+    rt.host.slots.event.at[i].path = move path
+    rt.host.slots.event.at[i].dispatching = true
+    rt.host.slots.event.at[i].trusted = trusted
+    if trusted && rt.host.slots.event.cls[i] >= CLS_UI_EVENT && rt.host.slots.event.cls[i] <= CLS_UI_EVENT_END { count_event(mut rt, name) }
+    let input = trusted && rt.host.slots.event.cls[i] >= CLS_UI_EVENT && rt.host.slots.event.cls[i] <= CLS_UI_EVENT_END
+    let began = if input { Performance_now(rt) } else { 0.0 }
+    let activation = pre_activate(mut rt, h, name)
+    for j in 0..len { invoke_step(mut rt, h, event, name, len - j - 1, true) }
+    for j in 0..len { invoke_step(mut rt, h, event, name, j, false) }
+    rt.host.slots.event.at[i].phase = 0
+    rt.host.slots.event.at[i].current = js.NULL
+    rt.host.slots.event.at[i].path = []
+    rt.host.slots.event.at[i].dispatching = false
+    rt.host.slots.event.at[i].stopped = false
+    rt.host.slots.event.at[i].immediate = false
+    if clear {
+        rt.host.slots.event.at[i].target = js.NULL
+        rt.host.slots.event.at[i].related = js.NULL
+    }
+    let allowed = Event_return_value(rt, h)
+    if input { event_entry(mut rt, h, name, target, began) }
+    post_activate(mut rt, activation, allowed, trusted)
+    allowed
+}
+
+priv fn matching_listener(l: EventListenerRecord, capture: bool, name: str, timed: bool) -> Option<(js.Value, bool, bool, bool)> {
+    if l.removed || l.capture != capture { return .None }
+    if l.handler {
+        // An animation's `onend` is for `endEvent`, that of speech for `end`.
+        let own = if timed && l.name is "begin" | "end" | "repeat" { l.name == handler_property(name) && l.name != name } else { handler_event(l.name) == name }
+        if !own { return .None }
+    } else if l.name != name { return .None }
+    .Some((l.callback, l.handler, l.once, l.passive))
+}
+
+priv fn invoke_step(mut rt: js.Runtime, h: Handle, event: js.Value, name: str, pos: u64, capture: bool) {
+    let i = h.ix
+    let step = rt.host.slots.event.at[i].path[pos]
+    let at_target = pos == 0 || step.invocation == step.target
+    if !capture && !at_target && !Event_bubbles(rt, h) { return }
+    let target = wrap(mut rt, step.target)
+    let related = wrap(mut rt, step.related)
+    rt.host.slots.event.at[i].target = target
+    rt.host.slots.event.at[i].related = related
+    if rt.host.slots.event.at[i].stopped { return }
+    sync_handler(mut rt, step.invocation, handler_property(name))
+    if Event_is_trusted(rt, h) && (name is "animationstart" | "animationiteration" | "animationend" | "transitionend") {
+        let old = legacy_type([], name, true)
+        sync_handler(mut rt, step.invocation, handler_property(old))
+    }
+    let .Some(k) = rt.host.events.index.lookup(event_key(step.invocation)) else { return }
+    let current = wrap(mut rt, step.invocation)
+    rt.host.slots.event.at[i].current = current
+    rt.host.slots.event.at[i].pos = pos
+    rt.host.slots.event.at[i].phase = if at_target { 2 } else if capture { 1 } else { 3 }
+    // Snapshot the length, not the callbacks: removals during iteration count.
+    let end = rt.host.events.lists[k].len()
+    let alias = legacy_type(rt.host.events.lists[k], name, Event_is_trusted(rt, h))
+    let delivered: view str = if alias.is_empty() { name } else { alias }
+    if !alias.is_empty() { rt.host.slots.event.at[i].name = base.own(alias) }
+    let key = event_key(step.invocation)
+    let timed = step.invocation.cls >= CLS_SVG_ANIMATION_ELEMENT && step.invocation.cls <= CLS_SVG_ANIMATION_ELEMENT_END
+    for j in 0..end {
+        // `document.open()` in a listener takes all listeners away.
+        if j >= rt.host.events.lists[k].len() || rt.host.events.index.lookup(key) != .Some(k) { break }
+        let .Some((cb, handler, once, passive)) = matching_listener(rt.host.events.lists[k][j], capture, delivered, timed) else { continue }
+        rt.host.slots.event.at[i].passive = passive
+        if !hears(rt, rt.host.slots.event.at[i].only, cb) { continue }
+        if once { forget_listener(mut rt.host.events, k, j) }
+        let old = rt.host.events.current
+        let listener = if cb.is_empty() {
+            let back = page_world(mut rt)
+            let compiled = event_handler_get(mut rt, step.invocation, handler_property(delivered))
+            rt.realm = back
+            compiled
+        } else { cb }
+        if !listener.is_nullish() {
+            // `window.event` is that of the window the listener comes from.
+            // Follow local binds, but a script proxy belongs to its own window.
+            let source = listener
+            while rt.class_of(source) == js.CLASS_BOUND { source = rt.hidden(source, 0) }
+            let far = rt.class_of(source) == js.CLASS_PROXY && is_far(rt, source)
+            let outer: Option<(u32, js.Value)> = .None
+            if !step.shadow { if far { outer = peer_event(mut rt, source, event) } else { rt.host.events.current = event } }
+            listener_call(mut rt, listener, current, h, event, handler) catch {
+                js.Throw { v } => {
+                    if rt.host.slots.event.at[i].trusted { idb_listener_exception(mut rt, step.target) }
+                    report_event_error(mut rt, v)
+                }
+            }
+            if outer is .Some((doc, was)) {
+                if (try peer_enter(mut rt, doc)).ok() is .Some(back) {
+                    rt.host.events.current = was
+                    peer_leave(mut rt, back)
+                }
+            }
+            // The browser called, not a script: promises go on before the next listener hears of it.
+            if rt.host.events.quiet == 0 && rt.frames.is_empty() && rt.next_job == 0 && !rt.jobs.is_empty() {
+                timed_jobs(mut rt) catch { js.Throw { v } => { if !rt.terminated { report_event_error(mut rt, v) } } }
+            }
+        }
+        rt.host.events.current = old
+        rt.host.slots.event.at[i].passive = false
+        if rt.host.slots.event.at[i].immediate { break }
+    }
+    if !alias.is_empty() { rt.host.slots.event.at[i].name = base.own(name) }
+    if rt.host.events.depth == 1 { rt.host.events.lists[k].retain { l => !l.removed } }
+}
+
+// HTML event handler names are lowercase even for the mixed-case aliases.
+// Ordinary addEventListener type strings are always case sensitive.
+priv fn handler_property(name: str) -> view str {
+    match name {
+        "webkitAnimationStart" => "webkitanimationstart"
+        "webkitAnimationEnd" => "webkitanimationend"
+        "webkitAnimationIteration" => "webkitanimationiteration"
+        "webkitTransitionEnd" => "webkittransitionend"
+        "beginEvent" => "begin"
+        "endEvent" => "end"
+        "repeatEvent" => "repeat"
+        _ => name
+    }
+}
+
+priv fn handler_event(name: str) -> view str {
+    match name {
+        "webkitanimationstart" => "webkitAnimationStart"
+        "webkitanimationend" => "webkitAnimationEnd"
+        "webkitanimationiteration" => "webkitAnimationIteration"
+        "webkittransitionend" => "webkitTransitionEnd"
+        _ => name
+    }
+}
+
+priv fn legacy_type(list: Vec<EventListenerRecord>, name: str, trusted: bool) -> str {
+    if !trusted { return "" }
+    let old = match name {
+        "animationstart" => "webkitAnimationStart"
+        "animationend" => "webkitAnimationEnd"
+        "animationiteration" => "webkitAnimationIteration"
+        "transitionend" => "webkitTransitionEnd"
+        _ => return ""
+    }
+    for l in list { if !l.removed && l.name == name { return "" } }
+    old
+}
+
+pub fn lifecycle_event(mut rt: js.Runtime, name: str, target: base.NodeId) {
+    let r = if target.is_none() { WINDOW } else { node_target(rt.host.doc, target) }
+    if target.is_none() && name is "pageshow" | "pagehide" {
+        transition_event(mut rt, name, false)
+        return
+    }
+    let _ = fire_event(mut rt, r, name, name == "DOMContentLoaded", false, false)
+    // Parsing sets readyState synchronously; queued notifications run
+    // before the following DOMContentLoaded and load tasks.
+    if name == "readystatechange" && rt.host.view.phase is .Interactive { notify_rejections(mut rt) }
+}
+
+pub fn transition_event(mut rt: js.Runtime, name: str, persisted: bool) {
+    let h = PageTransitionEvent_new(mut rt, name, PageTransitionEventInit { base: EventInit { bubbles: true, cancelable: true }, persisted })
+    let _ = dispatch_event(mut rt, WINDOW, h, true)
+}

@@ -1,0 +1,28 @@
+/// A browser-created diagnostic document. Nothing in a web navigation
+/// (not even the URL) grants a binding or a connection to another page.
+namespace web
+
+pub const INSPECTOR_URL:str = "devtools://devtools/bundled/devtools_app.html?frontend=blood"
+
+pub fn Page.inspector(mut p:Page,id:str) {
+    let _ = p.set_content("<!doctype html><meta charset=utf-8><meta http-equiv=Content-Security-Policy content=\"default-src 'none';style-src 'unsafe-inline'\"><title>Blood DevTools</title><style>body{background:#17191e;color:#eee;font:16px sans-serif;margin:32px}h1{font-size:20px}dt{margin:20px 0 6px;color:#88ceff}dd{margin:0;font:14px monospace;overflow-wrap:anywhere}</style><h1>Blood DevTools</h1><p>Live page information</p><dl><dt>Title</dt><dd id=page-title></dd><dt>Location</dt><dd id=page-url></dd><dt>Target</dt><dd id=page-id></dd></dl>",INSPECTOR_URL)
+    let h = p.open_heap(p.top) ?? return
+    defer p.close_heap(h)
+    let api = p.runtimes[h.ix].new_object()
+    win_text(mut p.runtimes[h.ix],api,"targetId",id)
+    p.runtimes[h.ix].define_global("DevToolsAPI",api)
+    inspector_text(mut p.runtimes[h.ix],"page-id",id)
+}
+
+priv fn inspector_text(mut rt:js.Runtime,id:str,text:str) {
+    let node = NonElementParentNode_get_element_by_id(rt.host.doc,rt.host.doc.root,id)
+    if node != base.NO_NODE { Node_set_text_content(mut rt,node,.Some(base.own(text))) }
+}
+
+pub fn Page.inspector_info(mut p:Page,url:str,title:str) {
+    if p.host.doc.url != INSPECTOR_URL { return }
+    let h = p.open_heap(p.top) ?? return
+    defer p.close_heap(h)
+    inspector_text(mut p.runtimes[h.ix],"page-title",title)
+    inspector_text(mut p.runtimes[h.ix],"page-url",url)
+}

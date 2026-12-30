@@ -1,0 +1,96 @@
+namespace layout
+
+test "replaced flex items transfer final width with the preferred ratio" {
+    for column in [false,true] {
+        for auto in [false,true] {
+            let p = page()
+            let container = style(.Flex)
+            container.width = px(240.0)
+            if column { container.flex_direction = .Column }
+            let root = add(mut p,0,move container)
+            let img = style(.Block)
+            if !column { img.flex_grow = 1.0 }
+            img.aspect_ratio = 1.5
+            img.aspect_auto = auto
+            let n = element(mut p,root,"img",move img)
+            p.images.insert(n,Replaced { w:90.0,h:30.0,ratio:3.0 })
+            let t = solve(p)
+            assert rect(t,n).w == 240.0
+            assert rect(t,n).h == (if auto { 80.0 } else { 160.0 })
+            assert rect(t,root).h == rect(t,n).h
+        }
+    }
+}
+
+// Widths as Chrome gives them, in a 1200px container.
+test "min-height and max-height limit an automatic width through aspect-ratio" {
+    // min-height, max-height, min-width, max-width, padding; 0 for none.
+    for t in [(0.0f32,100.0f32,0.0f32,0.0f32,0.0f32,150.0f32),(300.0,0.0,0.0,0.0,0.0,450.0),(300.0,0.0,0.0,200.0,0.0,200.0),(200.0,100.0,0.0,0.0,0.0,300.0),(0.0,100.0,300.0,0.0,0.0,300.0),(0.0,100.0,0.0,0.0,10.0,170.0)] {
+        for mode in 0..4 {
+            let p = page()
+            let c = style(if mode == 0 { .Flex } else { .Block })
+            c.width = px(1200.0)
+            c.align_items = .Start
+            let root = add(mut p,0,move c)
+            let b = style(.Block)
+            b.aspect_ratio = 1.5
+            if t.0 > 0.0 { b.min_height = px(t.0) }
+            if t.1 > 0.0 { b.max_height = px(t.1) }
+            if t.2 > 0.0 { b.min_width = px(t.2) }
+            if t.3 > 0.0 { b.max_width = px(t.3) }
+            if t.4 > 0.0 { b.padding = [css.Len.Px(t.4);4] }
+            if mode == 1 { b.float = .Left }
+            // A block without a least height only: it would fill the container.
+            if mode == 2 && t.1 == 0.0 { continue }
+            if mode == 3 { b.width = .FitContent }
+            let n = add(mut p,root,move b)
+            let w = style(.Block)
+            w.width = px(700.0)
+            if t.1 > 0.0 { let _ = add(mut p,n,move w) }
+            assert rect(solve(p),n).w == t.5
+        }
+    }
+}
+
+test "a keyword width follows max-height through the ratio, one that fills does not" {
+    for t in [(css.Dim.FitContent,150.0f32),(css.Dim.MinContent,150.0),(css.Dim.MaxContent,150.0),(css.Dim.Stretch,1200.0)] {
+        let p = page()
+        let c = style(.Block)
+        c.width = px(1200.0)
+        let root = add(mut p,0,move c)
+        let b = style(.Block)
+        b.aspect_ratio = 1.5
+        b.max_height = px(100.0)
+        b.width = t.0
+        let n = add(mut p,root,move b)
+        let w = style(.Block)
+        w.width = px(700.0)
+        let _ = add(mut p,n,move w)
+        assert rect(solve(p),n).w == t.1
+    }
+}
+
+test "percentage height in an auto-height column follows a definite item, not a maximum" {
+    for mode in 0..4 {
+        let p = page()
+        let column = style(.Flex)
+        column.flex_direction = .Column
+        column.width = px(240.0)
+        let root = add(mut p,0,move column)
+        let container = style(.Block)
+        container.overflow_y = .Hidden
+        if mode == 0 { container.height = px(120.0) }
+        if mode == 1 { container.flex_basis = px(120.0) }
+        if mode == 2 { container.aspect_ratio = 2.0 }
+        if mode == 3 { container.max_height = px(120.0) }
+        let inner = add(mut p,root,move container)
+        let img = style(.Block)
+        img.width = .Len(.Pct(100.0))
+        img.height = .Len(.Pct(100.0))
+        let n = element(mut p,inner,"img",move img)
+        p.images.insert(n,Replaced { w:60.0,h:60.0,ratio:1.0 })
+        let t = solve(p)
+        assert rect(t,inner).h == 120.0
+        assert rect(t,n).h == (if mode == 3 { 240.0 } else { 120.0 })
+    }
+}

@@ -1,0 +1,79 @@
+namespace web
+
+test "CacheStorage stores independent responses and matches ignoring search" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/p"
+    let _ = win_eval(mut rt, "var hit,cache; caches.open('test').then(function(c){cache=c;return c.put('/p?q',new Response('saved'))}).then(function(){return caches.match('/p',{ignoreSearch:true})}).then(function(r){return r.text()}).then(function(t){hit=t})")?
+    rt.collect()
+    rt.run_jobs()?
+    assert win_eval(mut rt, "hit==='saved'")? == js.TRUE
+}
+
+test "only same-origin peers receive storage events, not the sender" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<p>hi", "https://a.test/p")
+    let _ = p.evaluate("var changes=0;onstorage=function(){changes++}")?
+    let frame = p.host.add_document(View.new(p.host.o, p.host.view.size))
+    p.host.enter(frame)
+    p.host.doc.url = "https://a.test/b"
+    let _ = p.evaluate("var changes=0;onstorage=function(e){if(e.oldValue===null && e.key==='x' && e.newValue==='1' && e.storageArea===localStorage)changes++}")?
+    p.host.enter(0)
+    let _ = p.evaluate("localStorage.setItem('x',1);localStorage.x=1")?
+    assert p.evaluate("changes")? == "0"
+    p.host.enter(frame)
+    p.wait(.Function("changes===1 && localStorage.x==='1'"), 500)?
+}
+
+test "profile names partition origins and storage snapshots retain order" {
+    assert storage_file("", "https://a.test") == ""
+    assert storage_file("x", "https://a.test") != storage_file("y", "https://a.test")
+    assert storage_file("x", "https://a.test") != storage_file("x", "https://b.test")
+    let data = StorageData {}
+    data.items.insert("b","one")
+    data.items.insert("a","two")
+    let copy = storage_decode(storage_encode(data))
+    assert copy.bytes == 16 && copy.items.keys_view()[0] == "b" && copy.items.get("a")? == "two"
+}
+
+test "Storage preserves lone surrogates, builtins, and hidden named setters" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/p"
+    assert win_eval(mut rt, r"var s=localStorage;s['\ud800']='\udfff';s['\ufffd']='y';s.getItem('\ud800')==='\udfff' && s.key(0)==='\ud800' && s['\ufffd']==='y'")? == js.TRUE
+    assert win_eval(mut rt, "s.key='value';s.getItem('key')==='value' && typeof s.key==='function'")? == js.TRUE
+    assert win_eval(mut rt, "var e=new QuotaExceededError('full',{quota:7}); e instanceof DOMException && e.name==='QuotaExceededError' && e.quota===7 && e.requested===null")? == js.TRUE
+}
+
+test "debugger storage changes share script state and report opt-in events" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url="https://a.test/p"
+    rt.host.tools.on=true
+    rt.host.platform.observe_storage=true
+    assert rt.host.storage_edit("https://a.test",false,.Some("key"),.Some("v"))
+    assert win_eval(mut rt,"localStorage.key !== 'v' && localStorage.getItem('key')==='v' && sessionStorage.length===0")? == js.TRUE
+    let _ = win_eval(mut rt,"sessionStorage.setItem('test','a'); localStorage.setItem('key','v2')")?
+    let changes=rt.host.take_storage_notices()
+    assert changes.len()==3 && changes[1].session && changes[2].old==.Some("v")
+    assert rt.host.storage_usage("https://a.test",false)==10
+    assert rt.host.storage_edit("https://a.test",false,.None,.None)
+    assert win_eval(mut rt,"localStorage.length===0 && sessionStorage.test==='a'")? == js.TRUE
+}
+
+test "storage registry filters by origin and clears the selected live databases only" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>hi","https://a.test/p")
+    let _ = p.evaluate("var ready=false; caches.open('cache'); indexedDB.open('db').onsuccess=()=>ready=true")?
+    assert worker_wait(mut p,"ready")
+    assert p.storage_registry("https://b.test",false,.None,true).is_empty()
+    let found = p.storage_registry("https://a.test",false,.Some("db"),false)
+    assert found.len()==1 && found[0]=="db"
+    assert p.storage_registry("https://a.test",false,.None,false).is_empty()
+    assert p.storage_registry("https://a.test",true,.None,false).len()==1
+}

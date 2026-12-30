@@ -1,0 +1,290 @@
+namespace app
+
+/// With `until`, a call into a frame whose document has gone and whose next one isn't there yet: tried again.
+priv struct HeldCall { frame: u32, s: u32, request: std.json.Value, until: u64 = 0 }
+/// The code of such a failure, which no client gets to see.
+priv const BETWEEN: str = "between documents"
+priv struct FindWait { s: u32, id: i64, deadline: u64, op: str, v: std.json.Value, file: bool }
+
+priv struct Control {
+    background: bool = false
+    minimized: bool = false
+    strict_files: bool = false
+    retry_file: bool = false
+    identity_delay: bool = true
+    related: Vec<RelatedWindow> = []
+    installed: Vec<InstalledPreload> = []
+    channels: Vec<ChannelBinding> = []
+    session: u32 = 0
+    runs: Vec<ActionRun> = []
+    input: ActionState = ActionState {}
+    scripts: Vec<ScriptPending> = []
+    /// Calls into workers whose script hasn't come yet.
+    held: Vec<HeldCall> = []
+    /// `HeldCall.until` of the call that is tried again now.
+    waited: u64 = 0
+    finds: Vec<FindWait> = []
+    pending: Vec<ControlWait> = []
+    frame: str = ""
+    failed: str = ""
+}
+priv struct ControlWait { there: bool = false, s: u32, id: i64, deadline: u64, strategy: str, result: str, context: str, loader: str }
+
+priv fn nav_error(reason: str) -> DriverError {
+    let code: str = if reason.contains("CERT") { "insecure certificate" } else if reason.contains("TIMED_OUT") { "timeout" } else { "unknown error" }
+    wd_error(code,reason)
+}
+
+priv fn pending_document(c: Cdp, f: u32) -> str {
+    if f == 0 && c.nav is .Some(n) { return n.loader.clone() }
+    if c.frames[f].pending_request != 0 { return c.frames[f].pending_loader.clone() }
+    c.frames[f].loader.clone()
+}
+
+priv fn control_check(mut c: Cdp, mut p: web.Page) {
+    let n = c.driver.pending.len()
+    while n > 0 {
+        n -= 1
+        let place = c.frame_of(c.driver.pending[n].context)
+        let f = place ?? 0
+        let failed = f == 0 && c.driver.failed != ""
+        // The previous document can still be complete while an iframe
+        // request is in flight. Its lifecycle cannot satisfy this wait.
+        let expected = c.driver.pending[n].loader.clone()
+        if expected != "" && expected == c.frames[f].loader && c.frames[f].seen.commit { c.driver.pending[n].there = true }
+        let superseded = expected != "" && expected != pending_document(c,f)
+        // The page came and went elsewhere on its own: this navigation did what it was asked to.
+        if superseded && c.driver.pending[n].there {
+            let w = c.driver.pending.swap_remove(n) ?? continue
+            control_ok(mut c, w.s, w.id, w.result)
+            continue
+        }
+        if f != 0 && c.frames[f].refused != "" {
+            let w = c.driver.pending.swap_remove(n) ?? continue
+            control_fail(mut c, w.s, w.id, nav_error("net::ERR_BLOCKED_BY_RESPONSE"))
+            continue
+        }
+        let ready = c.frames[f].pending_request == 0 && (f != 0 || c.nav.is_none()) && (c.frames[f].seen.load || c.driver.pending[n].strategy == "eager" && c.frames[f].seen.dom)
+        if place.is_some() && !failed && !superseded && !ready && std.perf.now_ns() < c.driver.pending[n].deadline { continue }
+        let w = c.driver.pending.swap_remove(n) ?? continue
+        if place.is_none() { control_fail(mut c, w.s, w.id, if w.context == "" { no_frame() } else { nav_error("net::ERR_ABORTED: the frame was detached, navigation canceled") }) }
+        else if failed { control_fail(mut c, w.s, w.id, nav_error(c.driver.failed)) }
+        else if superseded { control_fail(mut c,w.s,w.id,nav_error("Navigation was superseded")) }
+        else if ready { control_ok(mut c, w.s, w.id, w.result) }
+        else {
+            if f == 0 && c.nav is .Some(nav) {
+                let req = nav.req
+                p.host.io.send(.Cancel(net.ReqId { raw: req }))
+                request_failed(mut c, req, "net::ERR_ABORTED", true)
+                nav_failed(mut c,mut p,"net::ERR_ABORTED")
+            }
+            control_fail(mut c, w.s, w.id, wd_error("timeout", "Navigation timed out"))
+        }
+    }
+    script_check(mut c, mut p)
+    action_check(mut c, mut p)
+    let i = c.driver.finds.len()
+    while i > 0 {
+        i -= 1
+        let w = c.driver.finds.swap_remove(i) ?? continue
+        // Unlike a find, a successful file selection has side effects. An
+        // overdue poll must not dispatch focus or install files.
+        if w.file && std.perf.now_ns() >= w.deadline {
+            control_fail(mut c, w.s, w.id, inactive())
+            continue
+        }
+        c.driver.retry_file = w.file
+        let r = try element_command(mut c, mut p, w.op, w.v)
+        c.driver.retry_file = false
+        p.host.enter(p.top)
+        let retry = if w.file { waiting_for_file(r) } else { empty_find(r) }
+        if retry && std.perf.now_ns() < w.deadline { c.driver.finds.push(move w); continue }
+        match r {
+            .Ok(result) => control_ok(mut c, w.s, w.id, result)
+            .Err(e) => control_fail(mut c, w.s, w.id, e)
+        }
+    }
+}
+
+priv fn waiting_for_file(r: Result<str, DriverError>) -> bool {
+    match r { .Err(e) => e.retry_file, .Ok(_) => false }
+}
+
+priv fn empty_find(r: Result<str, DriverError>) -> bool {
+    match r { .Ok(value) => value == "[]", .Err(e) => e.code == "no such element" }
+}
+
+priv fn control_ok(mut c: Cdp, s: u32, id: i64, value: str) {
+    c.answer(s, id, .Ok("{\"value\":$value}"))
+}
+
+priv fn control_fail(mut c: Cdp, s: u32, id: i64, e: DriverError) {
+    c.damaged = true
+    c.answer(s, id, .Ok("{\"failure\":${q(e.code)},\"message\":${q(e.message)}}"))
+}
+
+/// The frame record of the worker with this realm, if its script isn't here yet. It may never come, and
+/// then neither does the realm.
+priv fn early_worker(c: Cdp, realm: str) -> Option<u32> {
+    let dot = realm.rfind(".") ?? return .None
+    let frame = find_world(c, (std.num.parse_u64(realm[dot + 1..]) ?? return .None).to_u32())?
+    if c.frames[frame].worker != 0 && !c.frames[frame].seen.commit { .Some(frame) } else { .None }
+}
+
+/// Go on with calls whose worker has started or gone.
+priv fn held_calls(mut c: Cdp, mut p: web.Page) needs { std.tasks.Tasks } {
+    let n: u64 = 0
+    // What has to wait again comes after these.
+    let end = c.driver.held.len()
+    while n < end && n < c.driver.held.len() {
+        let f = c.driver.held[n].frame
+        if c.driver.held[n].until == 0 && c.frames[f].live && !c.frames[f].seen.commit { n += 1; continue }
+        end -= 1
+        let one = c.driver.held.remove(n) ?? return
+        c.driver.waited = one.until
+        defer { c.driver.waited = 0 }
+        if c.frames[f].live { control_call(mut c, mut p, one.s, one.request) }
+        else { control_fail(mut c, one.s, j_at(one.request,"id").as_i64() ?? continue, wd_error("no such frame", "The worker is gone")) }
+    }
+}
+
+priv fn control_call(mut c: Cdp, mut p: web.Page, s: u32, request: std.json.Value) needs { std.tasks.Tasks } {
+    let first = c.driver.session == 0
+    c.driver.session = s
+    if first { send_headers(c,p) }
+    p.host.tools.local_identity = c.config.private_networks
+    let id = j_at(request, "id").as_i64() ?? return
+    let op = j_str(request, "op")
+    let v = j_at(request, "params")
+    p.host.enter(p.top)
+    let deadline = j_at(request, "deadline").as_u64() ?? 0
+    c.driver.strict_files = j_bool(request, "strictFiles", false)
+    if op is "POST actions" | "input.performActions" {
+        start_actions(mut c, s, id, op == "input.performActions", v, deadline) catch { e => control_fail(mut c, s, id, e) }
+        return
+    }
+    if op is "script.evaluate" | "script.callFunction" && early_worker(c, j_str(j_at(v,"target"),"realm")) is .Some(frame) {
+        c.driver.held.push(HeldCall { frame, s, request: request.clone() })
+        return
+    }
+    if op is "POST execute/sync" | "POST execute/async" | "script.evaluate" | "script.callFunction" {
+        let reply = try script_start(mut c, mut p, s, id, deadline, op, v)
+        // A promise that settled at once answers after what the script said, and before what it set off, a navigation for one.
+        if reply is .Ok(.None) {
+            channel_events(mut c, mut p)
+            runtime_events(mut c, mut p)
+            script_check(mut c, mut p)
+        }
+        settle(mut c, mut p)
+        if reply is .Err(e) && e.code == BETWEEN {
+            let until = if c.driver.waited != 0 { c.driver.waited } else { std.num.min(deadline, std.perf.now_ns() + 5_000_000_000) }
+            let frame = c.frame_of(j_str(j_at(v,"target"),"context"))
+            if frame is .Some(f) && std.perf.now_ns() < until { c.driver.held.push(HeldCall { frame: f, s, request: request.clone(), until }) }
+            else { control_fail(mut c, s, id, wd_error("no such frame", "Browsing context is closed")) }
+            return
+        }
+        match reply {
+            .Ok(.Some(value)) => control_ok(mut c, s, id, value)
+            .Ok(.None) => {}
+            .Err(e) => control_fail(mut c, s, id, e)
+        }
+        return
+    }
+    c.driver.failed = ""
+    let result = try control_command(mut c, mut p, op, v, deadline)
+    p.host.enter(p.top)
+    settle(mut c, mut p)
+    let implicit = j_at(request, "implicit").as_u64() ?? 0
+    let file = waiting_for_file(result)
+    let find = op is "POST element" | "POST elements" || op.ends_with("/element") || op.ends_with("/elements")
+    if implicit > 0 && (file || find && empty_find(result)) {
+        let until = std.num.min(deadline, std.perf.now_ns() + std.num.min(implicit, 3600000) * 1000000)
+        c.driver.finds.push(FindWait { s, id, deadline: until, op, v, file })
+        return
+    }
+    match result {
+        .Err(e) => control_fail(mut c, s, id, e)
+        .Ok(value) => {
+            let strategy = j_str(request, "strategy")
+            if op is "browsingContext.navigate" | "browsingContext.reload" {
+                strategy = match j_str(v, "wait") { "complete" => "normal", "interactive" => "eager", _ => "none" }
+            }
+            let context = if op.starts_with("browsingContext.") { j_str(v,"context") } else { "" }
+            let f = c.frame_of(context) ?? 0
+            let navigation = op is "browsingContext.navigate" | "browsingContext.reload" | "POST url" | "POST refresh" | "POST forward" | "POST back" || op.ends_with("/click")
+            if strategy != "none" && navigation && c.driver.failed != "" {
+                control_fail(mut c,s,id,nav_error(c.driver.failed))
+            } else if strategy != "none" && navigation && (c.nav.is_some() || c.frames[f].pending_request != 0 || !c.frames[f].seen.load) {
+                let loader = if op == "browsingContext.navigate" || op == "browsingContext.reload" {
+                    j_str(std.json.Value.parse(value) ?? .Null,"navigation")
+                } else { "" }
+                c.driver.pending.push(ControlWait { s, id, deadline, strategy, result: value.clone(), context, loader })
+            } else { control_ok(mut c, s, id, value) }
+        }
+    }
+}
+
+priv fn control_command(mut c: Cdp, mut p: web.Page, op: str, v: std.json.Value, deadline: u64) -> str needs { std.tasks.Tasks } fails { DriverError } {
+    match op {
+        "DELETE actions" | "input.releaseActions" => { release_actions(mut c, mut p)?; return if op == "DELETE actions" { "null" } else { "{}" } }
+        _ if op.starts_with("GET fedcm/") || op.starts_with("POST fedcm/") => return identity_command(mut c,mut p,op,v)?
+        _ if op.contains(" webauthn/") => return device_command(mut c,mut p,op,v)?
+        "POST window" => { c.driver.frame = ""; return "null" }
+        "GET url" => return q(c.frames[0].url)
+        "GET title" => return q(p.title())
+        "GET chromium/network_conditions" | "POST chromium/network_conditions" | "DELETE chromium/network_conditions" => return driver_shaping(mut c,mut p,op,v)?
+        "GET source" => {
+            let frame = c.frame_of(c.driver.frame) ?? fail no_window()
+            p.host.enter(c.frames[frame].doc)
+            return q(p.html())
+        }
+        "POST url" => {
+            let url = wd_string(v, "url")?
+            c.driver.frame = ""
+            let _ = navigate(mut c, mut p, 0, url, "", 0, 0) catch { e => fail invalid_arg(e.message) }
+            return "null"
+        }
+        "POST refresh" => {
+            c.driver.frame = ""
+            let _ = page_domain(mut c, mut p, 0, 0, "Page.reload", v) catch { e => fail invalid_arg(e.message) }
+            return "null"
+        }
+        "POST back" | "POST forward" => {
+            c.driver.frame = ""
+            let (urls, now) = p.host.page_history(c.window)
+            let at = now.to_i64() + (if op == "POST back" { -1 } else { 1 })
+            if at >= 0 && at.to_u64() < urls.len() { history_to(mut c, mut p, at.to_u64()) catch { e => fail invalid_arg(e.message) } }
+            return "null"
+        }
+        "GET screenshot" => return control_image(mut c, mut p, false, .Null)?
+        "POST print" => return control_image(mut c, mut p, true, wd_print(v)?)?
+        _ if op.starts_with("GET element/") && op.ends_with("/screenshot") => {
+            let opts = shot_element(c, mut p, op)?
+            return control_image(mut c, mut p, false, opts)?
+        }
+        "driver.ready" => return v.encode()
+        "driver.beforeClose" => return if c.leaving(mut p, p.top) { "true" } else { "false" }
+        "driver.visibility" => {
+            c.driver.background = j_bool(v,"background",false)
+            driver_visibility(c,mut p)
+            return "null"
+        }
+        "driver.closeChooser" => {
+            let frame = c.frame_of(j_str(v,"context")) ?? return "null"
+            let h = p.open_heap(c.frames[frame].doc) ?? return "null"
+            let n = known_node(c,p.runtimes[h.ix].host.doc,frame,j_str(j_at(v,"element"),"sharedId"),false) ?? base.NO_NODE
+            if n.is_some() { web.user_cancel(mut p.runtimes[h.ix],n) }
+            p.close_heap(h)
+            return "null"
+        }
+        "driver.resize" => { driver_resize(mut c,mut p,v); return "{}" }
+        _ if op.contains(".") && !op.contains(" ") => return bidi_page(mut c, mut p, op, v)?
+        _ => return element_command(mut c, mut p, op, v, deadline)?
+    }
+}
+
+priv fn control_image(mut c: Cdp, mut p: web.Page, pdf: bool, v: std.json.Value) -> str needs { std.tasks.Tasks } fails { DriverError } {
+    let result = try { if pdf { print_pdf(mut c, mut p, v)? } else { capture(mut c, mut p, v)? } } catch { e => fail wd_error("unable to capture screen", e.message) }
+    let r = std.json.Value.parse(result) ?? .Null
+    q(j_str(r, "data"))
+}

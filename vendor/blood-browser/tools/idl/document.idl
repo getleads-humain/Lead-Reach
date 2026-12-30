@@ -1,0 +1,203 @@
+// Members of documents, elements and their events that Chrome has and no standard file here lists: the aliases with
+// a `webkit` prefix, what old scripts still call, and small standards that hang off `document`.
+// Left out on purpose: `browsingTopics`, `featurePolicy`, `documentPictureInPicture`, and
+// `fragmentDirective`.
+
+// ---- fullscreen, prefixed ----
+partial interface Document {
+  readonly attribute boolean webkitIsFullScreen;
+  readonly attribute Element? webkitCurrentFullScreenElement;
+  readonly attribute boolean webkitFullscreenEnabled;
+  readonly attribute Element? webkitFullscreenElement;
+  undefined webkitExitFullscreen();
+  undefined webkitCancelFullScreen();
+  attribute EventHandler onwebkitfullscreenchange;
+  attribute EventHandler onwebkitfullscreenerror;
+};
+partial interface Element {
+  undefined webkitRequestFullscreen(optional FullscreenOptions options = {});
+  undefined webkitRequestFullScreen(optional FullscreenOptions options = {});
+  attribute EventHandler onwebkitfullscreenchange;
+  attribute EventHandler onwebkitfullscreenerror;
+};
+
+// ---- the state of the document ----
+partial interface Document {
+  readonly attribute boolean prerendering;
+  attribute EventHandler onprerenderingchange;
+  readonly attribute boolean wasDiscarded;
+  readonly attribute boolean webkitHidden;
+  readonly attribute DocumentVisibilityState webkitVisibilityState;
+  attribute EventHandler onfreeze;
+  attribute EventHandler onresume;
+  readonly attribute DOMString? xmlEncoding;
+  attribute DOMString? xmlVersion;
+  attribute boolean xmlStandalone;
+};
+
+// ---- storage-access ----
+partial interface Document {
+  Promise<boolean> hasStorageAccess();
+  Promise<undefined> requestStorageAccess(optional any types);
+  Promise<boolean> hasUnpartitionedCookieAccess();
+  Promise<undefined> requestStorageAccessFor(USVString requestedOrigin);
+};
+
+// ---- picture-in-picture ----
+partial interface Document {
+  readonly attribute boolean pictureInPictureEnabled;
+  Promise<undefined> exitPictureInPicture();
+};
+partial interface mixin DocumentOrShadowRoot {
+  readonly attribute Element? pictureInPictureElement;
+};
+partial interface HTMLVideoElement {
+  Promise<object> requestPictureInPicture();
+  [CEReactions, Reflect] attribute boolean disablePictureInPicture;
+  attribute EventHandler onenterpictureinpicture;
+  attribute EventHandler onleavepictureinpicture;
+
+  // ---- video-rvfc: we decode no video, so there is never a frame to report ----
+  unsigned long requestVideoFrameCallback(Function callback);
+  undefined cancelVideoFrameCallback(unsigned long handle);
+  readonly attribute unsigned long webkitDecodedFrameCount;
+  readonly attribute unsigned long webkitDroppedFrameCount;
+};
+partial interface HTMLMediaElement {
+  [CEReactions, Reflect] attribute boolean disableRemotePlayback;
+  [SameObject, PutForwards=value, Reflect] readonly attribute DOMTokenList controlsList;
+  readonly attribute unsigned long webkitAudioDecodedByteCount;
+  readonly attribute unsigned long webkitVideoDecodedByteCount;
+  readonly attribute DOMString sinkId;
+  Promise<undefined> setSinkId(DOMString sinkId);
+  readonly attribute any mediaKeys;
+  Promise<undefined> setMediaKeys(any mediaKeys);
+  attribute EventHandler onencrypted;
+  attribute EventHandler onwaitingforkey;
+};
+
+// ---- elements ----
+partial interface Element {
+  [SameObject, PutForwards=value, Reflect] readonly attribute DOMTokenList part;
+  [CEReactions, Reflect] attribute DOMString elementTiming;
+  undefined scrollIntoViewIfNeeded(optional boolean centerIfNeeded = true);
+  attribute EventHandler onbeforecopy;
+  attribute EventHandler onbeforecut;
+  attribute EventHandler onbeforepaste;
+  attribute EventHandler onsearch;
+};
+partial interface Document {
+  attribute EventHandler onbeforecopy;
+  attribute EventHandler onbeforecut;
+  attribute EventHandler onbeforepaste;
+  attribute EventHandler onsearch;
+};
+partial interface mixin GlobalEventHandlers {
+  attribute EventHandler onmousewheel;
+};
+partial interface HTMLElement {
+  [CEReactions, Reflect] attribute DOMString virtualKeyboardPolicy;
+};
+partial interface HTMLInputElement {
+  [CEReactions, Reflect] attribute boolean incremental;
+  [CEReactions, Reflect] attribute boolean webkitdirectory;
+  readonly attribute any webkitEntries;
+};
+partial interface HTMLIFrameElement {
+  [CEReactions, Reflect] attribute DOMString csp;
+  [CEReactions, Reflect] attribute boolean credentialless;
+  [CEReactions, Reflect] attribute boolean allowPaymentRequest;
+};
+partial interface File {
+  readonly attribute any lastModifiedDate;
+  readonly attribute USVString webkitRelativePath;
+};
+
+// ---- events, ranges and the selection ----
+partial interface MouseEvent {
+  readonly attribute EventTarget? fromElement;
+  readonly attribute EventTarget? toElement;
+};
+partial interface UIEvent {
+  readonly attribute any sourceCapabilities;
+};
+partial interface WheelEvent {
+  readonly attribute long wheelDelta;
+  readonly attribute long wheelDeltaX;
+  readonly attribute long wheelDeltaY;
+};
+partial interface Selection {
+  readonly attribute Node? baseNode;
+  readonly attribute unsigned long baseOffset;
+  readonly attribute Node? extentNode;
+  readonly attribute unsigned long extentOffset;
+};
+partial interface Range {
+  undefined expand(optional DOMString unit = "");
+};
+
+// ---- window ----
+partial interface Window {
+  readonly attribute External external;
+  readonly attribute StyleMedia styleMedia;
+  readonly attribute any offscreenBuffering;
+  boolean find(optional DOMString string = "", optional boolean caseSensitive = false, optional boolean backwards = false, optional boolean wrap = false, optional boolean wholeWord = false, optional boolean searchInFrames = false, optional boolean showDialog = false);
+  attribute EventHandler onsearch;
+  attribute EventHandler ondeviceorientation;
+  attribute EventHandler ondevicemotion;
+  attribute EventHandler ondeviceorientationabsolute;
+};
+[Exposed=Window]
+interface External {
+  undefined AddSearchProvider();
+  undefined IsSearchProviderInstalled();
+};
+[Exposed=Window]
+interface StyleMedia {
+  readonly attribute DOMString type;
+  boolean matchMedium(optional DOMString mediaquery = "");
+};
+partial interface Screen {
+  readonly attribute long availLeft;
+  readonly attribute long availTop;
+  [SecureContext] readonly attribute boolean isExtended;
+  [SecureContext] attribute EventHandler onchange;
+};
+partial interface Performance {
+  readonly attribute any memory;
+};
+[Exposed=Window, LegacyNoInterfaceObject]
+interface MemoryInfo {
+  readonly attribute unsigned long long totalJSHeapSize;
+  readonly attribute unsigned long long usedJSHeapSize;
+  readonly attribute unsigned long long jsHeapSizeLimit;
+};
+
+// ---- sanitizer-api.idl: what a page lists is read by dom_sanitize.blood, names as strings or as {name, namespace} ----
+dictionary SetHTMLOptions { any sanitizer; };
+partial interface Element { [CEReactions] undefined setHTML(DOMString html, optional SetHTMLOptions options = {}); };
+partial interface ShadowRoot { [CEReactions] undefined setHTML(DOMString html, optional SetHTMLOptions options = {}); };
+partial interface Document { static Document parseHTML(DOMString html, optional SetHTMLOptions options = {}); };
+[Exposed=Window]
+interface Sanitizer {
+  constructor(optional any configuration);
+  object get();
+  boolean allowElement(any element);
+  boolean removeElement(any element);
+  boolean replaceElementWithChildren(any element);
+  boolean allowAttribute(any attribute);
+  boolean removeAttribute(any attribute);
+  boolean setComments(boolean allow);
+  boolean setDataAttributes(boolean allow);
+  boolean removeUnsafe();
+};
+// ---- interface objects of what only an event or a device would give ----
+[Exposed=Window, InterfaceObjectOnly] interface Gamepad {};
+[Exposed=Window, InterfaceObjectOnly] interface GamepadButton {};
+[Exposed=Window, InterfaceObjectOnly] interface SpeechSynthesisVoice {};
+[Exposed=Window, InterfaceObjectOnly] interface BeforeInstallPromptEvent : Event {};
+[Exposed=Window] interface GamepadEvent : Event {
+  constructor(DOMString type, optional GamepadEventInit eventInitDict = {});
+  readonly attribute any gamepad;
+};
+dictionary GamepadEventInit : EventInit { any gamepad = null; };

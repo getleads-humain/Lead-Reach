@@ -1,0 +1,15 @@
+namespace web
+
+test "a picture inside an SVG file is decoded, line breaks in its data and all, and nothing is fetched for it" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.visuals = true
+    h.set_content("<img src=card.svg>", "https://a.test/")
+    let ix = h.want_image("https://a.test/card.svg")
+    let dot = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8Dw\nHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+    let open = h.active
+    image_arrived(mut h, ix, .Some(std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><image href='$dot'/><image href='https://b.test/x.png'/></svg>")), "image/svg+xml")
+    let k = h.pictures.by_url.get(dot) ?? 0
+    assert h.pictures.by_url.contains(dot) && h.pictures.items[k].natural().w == 1.0
+    assert !h.pictures.by_url.contains("https://b.test/x.png") && h.active <= open
+}

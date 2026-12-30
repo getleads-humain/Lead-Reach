@@ -1,0 +1,280 @@
+/// The worker owns *all* native addresses. A client gets a single
+/// synchronous, bounded mailbox, never an FFI service or a writable
+/// view of a live kernel. At most one worker per page assignment.
+namespace jsjit
+
+pub shareable extern service Native {
+    fn build(ops: [u32], mode: u32) -> Option<std.ffi.Ptr<u8>> = "bb_kernel_build"
+    fn run(code: std.ffi.Ptr<u8>, mut data: [u64], n: u32, start: u32) -> i32 = "bb_kernel_run"
+    fn release(code: std.ffi.Ptr<u8>) = "bb_kernel_free"
+    fn supported() -> i32 = "bb_kernel_supported"
+    fn permitted() -> i32 = "bb_kernel_permitted"
+}
+
+pub const MAX_PAGES: u32 = 64
+pub const LANES: u32 = 32
+pub const BATCH: u32 = 4096
+pub const WORDS: u32 = LANES + BATCH
+
+pub const STAT_PAGES: u64 = 0
+pub const STAT_PUBLISHED: u64 = 1
+pub const STAT_BATCHES: u64 = 2
+pub const STAT_FUSED: u64 = 3
+pub const STAT_FOLDED: u64 = 4
+pub const STAT_ITERATIONS: u64 = 5
+pub const STAT_EXITS: u64 = 6
+pub const STAT_REFUSED: u64 = 7
+pub const STAT_BUILD_NS: u64 = 8
+priv const STAT_LEN: u64 = 9
+
+@inline pub fn stat_get(s: [u64], ix: u64) -> u64 { if ix < s.len() { s[ix] } else { 0 } }
+@inline pub fn stat_pages(s: [u64]) -> u32 { stat_get(s, STAT_PAGES).to_u32() }
+@inline pub fn stat_published(s: [u64]) -> u64 { stat_get(s, STAT_PUBLISHED) }
+@inline pub fn stat_batches(s: [u64]) -> u64 { stat_get(s, STAT_BATCHES) }
+@inline pub fn stat_fused(s: [u64]) -> u64 { stat_get(s, STAT_FUSED) }
+@inline pub fn stat_folded(s: [u64]) -> u64 { stat_get(s, STAT_FOLDED) }
+@inline pub fn stat_iterations(s: [u64]) -> u64 { stat_get(s, STAT_ITERATIONS) }
+@inline pub fn stat_exits(s: [u64]) -> u64 { stat_get(s, STAT_EXITS) }
+@inline pub fn stat_refused(s: [u64]) -> u64 { stat_get(s, STAT_REFUSED) }
+@inline pub fn stat_build_ns(s: [u64]) -> u64 { stat_get(s, STAT_BUILD_NS) }
+
+@inline pub fn stat_set_pages(mut s: Vec<u64>, n: u32) {
+    if s.len() < STAT_LEN {
+        if n == 0 { return }
+        while s.len() < STAT_LEN { s.push(0) }
+    }
+    s[STAT_PAGES] = n.to_u64()
+}
+
+@inline pub fn stat_add(mut s: Vec<u64>, ix: u64, n: u64) {
+    if n == 0 { return }
+    while s.len() < STAT_LEN { s.push(0) }
+    s[ix] += n
+}
+
+/// Worker-side summary returned when `serve` exits.
+@derive(Copy)
+pub struct Stats {
+    pub pages: u32 = 0
+    pub published: u64 = 0
+    pub batches: u64 = 0
+    pub fused: u64 = 0
+    pub folded: u64 = 0
+    pub iterations: u64 = 0
+    pub exits: u64 = 0
+    pub refused: u64 = 0
+    pub build_ns: u64 = 0
+}
+
+priv const HDR_OWNER: u64 = WORDS.to_u64() + 0
+priv const HDR_MODE_SLOT: u64 = WORDS.to_u64() + 1
+priv const HDR_N_OPS: u64 = WORDS.to_u64() + 2
+priv const HDR_DEADLINE: u64 = WORDS.to_u64() + 3
+priv const HDR_OK: u64 = WORDS.to_u64() + 4
+priv const HDR_END: u64 = WORDS.to_u64() + 5
+
+pub linear struct Port {
+    priv send: std.sync.Sink<Vec<u64>>
+    priv replies: std.sync.Channel<Vec<u64>>
+    priv id: u64
+}
+
+/// Only the live client has this linear endpoint. Rotation is between
+/// synchronous requests. Even a parked heap's old slot number cannot
+/// identify code on the next document, or after a history restoration.
+pub fn Port.renew(move p: Port) -> Port {
+    let next = move p
+    next.id = std.sync.next_unique_id()
+    move next
+}
+
+pub fn Port.close(move p: Port) {
+    let Port { send, replies, .. } = move p
+    send.release()
+    replies.release()
+}
+
+/// Only host entry points interpret the local process setting. 1 is
+/// the old spelling for automatic, not a way to override a safety gate.
+pub fn selected(mode: str, width: u64, required: u64) -> bool {
+    (mode == "" || mode == "1" || mode == "trace") && width >= required && width >= 2
+}
+
+pub fn enabled(mode: str = "", required: u64 = 2) -> bool needs { Native, std.tasks.Tasks } {
+    mode != "0" && Native.supported() == 1 &&
+        selected(mode, std.tasks.Tasks.width(), required) && Native.permitted() == 1
+}
+
+/// Keep the two worker endpoints separate for Blood's fork captures.
+pub fn open() -> (std.sync.Channel<Vec<u64>>, std.sync.Sink<Vec<u64>>, Port) {
+    let jobs: std.sync.Channel<Vec<u64>> = std.sync.Channel.new(1)
+    let replies: std.sync.Channel<Vec<u64>> = std.sync.Channel.new(1)
+    let send = jobs.sink()
+    let back = replies.sink()
+    (move jobs, move back, Port { send: move send, replies: move replies, id: std.sync.next_unique_id() })
+}
+
+pub fn with_worker<R>(body: (move Port) -> R) -> (R, Stats) needs { Native, std.tasks.Tasks } {
+    let (jobs, back, p) = open()
+    defer jobs.release()
+    defer back.release()
+    scope {
+        let task = fork { serve(jobs, back) }
+        let r = body(move p)
+        jobs.close()
+        (move r, std.tasks.Task.join_ok(move task))
+    }
+}
+
+// Short bursts between adjacent loop chunks. Park rather than burning
+// a CPU when the client goes back to interpreting or waiting for I/O.
+priv fn receive(ch: std.sync.Channel<Vec<u64>>) -> Vec<u64> fails { std.sync.ChannelClosed } {
+    for _ in 0..64 {
+        match move ch.try_recv() {
+            .Ok(job) => return move job
+            .Err(e) => if e is .Closed { fail std.sync.ChannelClosed {} }
+        }
+    }
+    ch.recv()?
+}
+
+pub fn serve(jobs: std.sync.Channel<Vec<u64>>, back: std.sync.Sink<Vec<u64>>) -> Stats needs { Native } {
+    let stats = Stats {}
+    let pages: Vec<std.ffi.Ptr<u8>> = []
+    defer { for p in pages { Native.release(p) } }
+    let stopped = false
+    let owner = 0u64
+    let ops_buf: Vec<u32> = []
+    loop {
+        // Do not spin at startup, or after a compilation refusal.
+        let msg = if pages.is_empty() || stopped {
+            jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        } else { receive(jobs) catch { std.sync.ChannelClosed {} => break } }
+        if msg.len() < HDR_END {
+            if move back.send(move msg) is .Err(_) { break }
+            continue
+        }
+        let req_owner = msg[HDR_OWNER]
+        let mode_slot = msg[HDR_MODE_SLOT]
+        let mode = mode_slot.to_u32()
+        let slot = (mode_slot >> 32).to_u32()
+        let n_ops = msg[HDR_N_OPS]
+        let req_n = n_ops.to_u32()
+        let ops_len = n_ops >> 32
+        let deadline = msg[HDR_DEADLINE]
+        // Retire lazily on the first request from a new document.
+        // No simultaneous callers, code references or heap data, and
+        // old pages are unmapped *before* allocating any replacements.
+        if req_owner != owner {
+            for p in pages { Native.release(p) }
+            pages.clear()
+            stats.pages = 0
+            owner = req_owner
+            slot = 0
+        }
+        if slot == 0 && !stopped && pages.len() < MAX_PAGES.to_u64() && ops_len > 0 && msg.len() >= HDR_END + ops_len {
+            ops_buf.clear()
+            for i in 0u64..ops_len { ops_buf.push(msg[HDR_END + i].to_u32()) }
+            let start = std.perf.now_ns()
+            let p = Native.build(ops_buf, mode)
+            stats.build_ns += std.perf.now_ns() - start
+            if p is .Some(code) {
+                pages.push(code)
+                slot = pages.len().to_u32()
+                stats.pages += 1
+                stats.published += 1
+            } else { stopped = true }
+        }
+        let ok = false
+        if slot != 0 && slot.to_u64() <= pages.len() {
+            stats.batches += 1
+            // Speculate in bounded tiles, checking the same absolute deadline.
+            // Only private integers are written. No partial result is sent to JS.
+            let at: u32 = 0
+            let start = msg[1].to_u32()
+            if mode == 6 {
+                let inner_len = msg[2].to_u32()
+                let step = if inner_len == 0 || inner_len > BATCH { 0u32 } else { std.num.max(1u32, std.num.min(256u32, 65536u32 / inner_len)) }
+                if step != 0 {
+                    while at < req_n {
+                        if deadline != 0 && std.perf.now_ns() >= deadline { break }
+                        let n = std.num.min(req_n - at, step)
+                        msg[1] = start.wrapping_add(at).to_u64()
+                        if Native.run(pages[slot.to_u64() - 1], mut msg[..WORDS.to_u64()], n, 0) != 1 { break }
+                        at += n
+                    }
+                }
+            } else {
+                while at < req_n {
+                    if deadline != 0 && std.perf.now_ns() >= deadline { break }
+                    let n = std.num.min(req_n - at, 256)
+                    msg[1] = (if mode == 1 { start.wrapping_sub(at) } else { start.wrapping_add(at) }).to_u64()
+                    if Native.run(pages[slot.to_u64() - 1], mut msg[..WORDS.to_u64()], n, at) != 1 { break }
+                    at += n
+                }
+            }
+            ok = at == req_n
+            if ok { stats.iterations += req_n.to_u64() } else { stats.exits += 1 }
+        } else { stats.refused += 1 }
+        msg[HDR_MODE_SLOT] = mode.to_u64() | (slot.to_u64() << 32)
+        msg[HDR_OK] = if ok { 1u64 } else { 0u64 }
+        msg.truncate(HDR_END)
+        if move back.send(move msg) is .Err(_) { break }
+    }
+    stats
+}
+
+/// The ticket stays with its immutable program. Rebinding a heap to
+/// a different page can never re-use a slot in another worker.
+@derive(Copy)
+pub struct Ticket { priv owner: u64 = 0, priv slot: u32 = 0 }
+
+pub fn Ticket.new() -> Ticket { Ticket {} }
+pub fn Ticket.current(t: Ticket, p: Port) -> bool { t.owner == p.id }
+pub fn Ticket.ready(t: Ticket, p: Port) -> bool { t.slot != 0 && t.current(p) }
+
+@inline pub fn slot_current(p: Port, owner: u64) -> bool { owner == p.id }
+@inline pub fn slot_ready(p: Port, owner: u64, slot: u32) -> bool { slot != 0 && owner == p.id }
+
+pub fn execute_slot(p: Port, mut owner: u64, mut slot: u32, ops: [u32], mode: u32, mut data: Vec<u64>, n: u32, deadline: u64 = 0) -> bool {
+    let max_n = if mode == 6 { 32768u32 } else { BATCH }
+    if n == 0 || n > max_n || data.len() != WORDS.to_u64() || ops.is_empty() || ops.len() > (if mode == 6 { 80 } else if mode == 4 || mode == 5 { 56 } else { 20 }) { return false }
+    let use_slot = if slot_ready(p, owner, slot) { slot } else { 0 }
+    let msg = std.mem.take(mut data)
+    msg.push(p.id)
+    msg.push(mode.to_u64() | (use_slot.to_u64() << 32))
+    let send_ops = if use_slot == 0 { ops.len() } else { 0 }
+    msg.push(n.to_u64() | (send_ops << 32))
+    msg.push(deadline)
+    msg.push(0)
+    if use_slot == 0 {
+        for w in ops { msg.push(w.to_u64()) }
+    }
+    if move p.send.try_send(move msg) is .Err(_) {
+        data = Vec.filled(WORDS.to_u64(), 0)
+        return false
+    }
+    let reply = receive(p.replies) catch { std.sync.ChannelClosed {} => { data = Vec.filled(WORDS.to_u64(), 0); return false } }
+    if reply.len() < HDR_END {
+        data = Vec.filled(WORDS.to_u64(), 0)
+        return false
+    }
+    owner = p.id
+    slot = (reply[HDR_MODE_SLOT] >> 32).to_u32()
+    let ok = reply[HDR_OK] != 0
+    reply.truncate(WORDS.to_u64())
+    data = move reply
+    ok
+}
+
+pub fn execute(p: Port, mut ticket: Ticket, ops: [u32], mode: u32, mut data: Vec<u64>, n: u32, deadline: u64 = 0) -> bool {
+    let owner = ticket.owner
+    let slot = ticket.slot
+    let ok = execute_slot(p, mut owner, mut slot, ops, mode, mut data, n, deadline)
+    ticket = Ticket { owner, slot }
+    ok
+}
+
+pub fn Stats.text(s: Stats) -> str {
+    "jsjit pages=${s.pages} batches=${s.batches} iterations=${s.iterations} exits=${s.exits} refused=${s.refused} published=${s.published} build_ns=${s.build_ns}"
+}

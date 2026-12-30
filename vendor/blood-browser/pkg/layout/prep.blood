@@ -1,0 +1,1084 @@
+/// Prepares inline formatting contexts before any geometry: collapses white space, applies
+/// `text-transform`, resolves bidi levels, picks fonts, shapes, and cuts the text at break
+/// opportunities. None of that depends on widths, so it happens once per box.
+namespace layout
+
+@derive(Copy, Eq, Show)
+pub enum IK {
+    Open, Close, Text
+    /// A tab under preserved white space: its width depends on where it is.
+    Tab
+    /// Forced break: `<br>` or a preserved newline.
+    Br
+    Wbr, Atom, Float, Oof
+    /// A block-level box inside an inline one: it interrupts the lines.
+    Block
+}
+
+@derive(Copy)
+pub struct Item {
+    pub k: IK
+    /// Break immediately before a closing edge or after an atomic inline.
+    /// Text break positions live in Seg, not in a second page-sized array.
+    pub boundary: bool = false
+    pub box: u32
+    /// Range in `Tree.text`.
+    pub from: u32
+    pub to: u32
+    /// Range in `Ctx.segs`, for text.
+    pub s0: u32 = 0
+    pub s1: u32 = 0
+    pub run: u32 = NONE
+    /// Index into `Ctx.ts`.
+    pub tx: u32
+    pub level: u8 = 0
+    /// Additional strut from this run's fallback face for line-height:normal.
+    pub fallback_up: f32 = 0.0
+    pub fallback_down: f32 = 0.0
+}
+
+/// Text up to the next place a line may break.
+@derive(Copy)
+pub struct Seg {
+    pub to: u32
+    /// Glyphs of the run before this in reading order.
+    pub g: u32
+    /// Advance with trailing spaces, and those spaces alone when they hang at a line end.
+    pub w: f32
+    pub sp: f32
+    /// 0 no break after, 1 break, 3 break that shows a hyphen.
+    pub brk: u8
+}
+
+@derive(Copy)
+pub struct Ifc {
+    pub b: u32
+    pub from: u32
+    pub to: u32
+    pub text_from: u32
+    pub text_to: u32
+    pub rtl: bool = false
+    /// Some level isn't the plain left-to-right one.
+    pub bidi: bool = false
+    /// Every paragraph finds its own direction: `unicode-bidi: plaintext`.
+    pub plain: bool = false
+    /// Has items other than text, breaks and inline boxes.
+    pub has_boxes: bool = false
+    /// The copy in the style of `::first-line`, and the styles it was made with.
+    pub head: u32 = NONE
+    pub leading: Leading = Leading {}
+}
+
+/// The glyphs of a fragment before they're copied into a `fonts.Run` of their own: a range of
+/// run `run` in reading order. `space` is added to every space, for justification.
+@derive(Copy)
+pub struct Cut { pub run: u32, pub g0: u32, pub g1: u32, pub space: f32 = 0.0, pub hyphen: bool = false }
+
+/// Shaping fills the segment range, run, bidi level and fallback
+/// metrics. None of those belong to the initial whitespace pass.
+@derive(Copy)
+priv struct RawItem { k: IK, box: u32, from: u32, to: u32, tx: u32, joins: bool = false }
+
+pub struct Prep {
+    /// Text of the context being collected.
+    priv text: str = ""
+    /// The last character was a collapsible space, so another one vanishes.
+    priv space: bool = true
+    priv raw: Vec<RawItem> = []
+    // A group represents the same font query and shape options, even
+    // when other inherited properties (typically color) are different.
+    priv group: Vec<u32> = []
+    priv fonts: Vec<u32> = []
+    priv shaped: Vec<Shaped> = []
+    priv faces: Vec<Vec<u32>> = []
+    priv rare: Map<(u32, u32), u32>
+    priv breaks: Vec<u8> = []
+    priv fallback: Map<(u32,u32),(f32,f32)> = Map.new()
+    /// How much closer two letters stand, by the group of their font, the face and the letters.
+    priv pairs: Map<(u32,u32,u64),f32> = Map.new()
+}
+
+pub fn Prep.new() -> Prep { Prep { rare: Map.new() } }
+
+priv fn Prep.at(p: Prep) -> u32 { p.text.len().to_u32() }
+
+pub fn Ctx.prepare(mut c: Ctx, doc: dom.Document, s: css.Styles, mut db: fonts.FontDb, texts: Vec<str>) {
+    let p = Prep.new()
+    let n = c.t.boxes.len().to_u32()
+    for b in c.start..n { prepare_box(mut c,mut p,doc,s,mut db,texts,b) }
+}
+
+priv fn prepare_box(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Styles, mut db: fonts.FontDb, texts: Vec<str>, b: u32) {
+    // Non-HTML documents can have a break element as their root. Never
+    // skip an inline context that flow_children will later consume.
+    if b == 0 && !c.has(b,W_INLINE) { return }
+    if c.t.boxes[b].parent == NONE && b != 0 { return }
+    c.ready_with(mut p, s, mut db, c.ls[c.w[b].ls].text)
+    if c.has(b,W_SCROLLER_TEXT) {
+        let n = c.t.boxes[b].node
+        let tx = c.st(b).text
+        if doc.is_element(n,base.atom.INPUT) {
+            let text = text_at(c,s,tx)
+            let field_value = doc.attr(n,base.atom.VALUE)
+            if field_value is .Some(value) && !value.is_empty() {
+                if !(doc.attr(n,base.atom.TYPE) is .Some("password")) {
+                    preflight_label(mut db,text,value)
+                }
+            } else if doc.attr(n,base.atom.PLACEHOLDER) is .Some(value) {
+                preflight_label(mut db,text,value)
+            }
+        } else if doc.is_element(n,base.atom.TEXTAREA) {
+            preflight_label(mut db,text_at(c,s,tx),doc.text_content(n))
+        }
+        measure_control(mut c, mut p, doc, s, mut db, b)
+    }
+    if c.has(b,W_ALT) && !missing_label(doc,c.t.boxes[b].node).is_empty() {
+        let alt = missing_label(doc,c.t.boxes[b].node)
+        let t = c.tx(b)
+        let end = alt.floor_char_boundary(std.num.min(alt.len(),4096))
+        let words = alt_words(mut db,alt[..end],t.face,fonts.ShapeOptions { size:t.size,rtl:t.rtl,letter_spacing:t.letter,word_spacing:t.word })
+        c.w[b].nat = Replaced { w:alt_widths(words).1,h:fmax(16.0,t.line_height),ratio:0.0 }
+        c.alts.insert(b,words)
+    }
+    if c.has(b, W_INLINE) {
+        let prior = if own_type(c,s,b).is_some() { NONE } else { reuse_leaf(mut c,doc,s,mut db,b) }
+        if prior == NONE { prepare_lines(mut c, mut p, doc, s, mut db, texts, b) }
+        if c.keep && c.sources.spans.len() < c.ifcs.len() { keep_simple(mut c) }
+        remember_leaf(mut c,doc,s,b,prior)
+    } else if c.t.boxes[b].kind is .Marker {
+        prepare_marker(mut c, mut p, s, mut db, texts, b)
+    }
+}
+
+priv fn std.f32.round_half(x: f32) -> f32 { (x + 0.5).floor() }
+
+priv fn same_font(a: css.TextStyle, b: css.TextStyle) -> bool {
+    a.zoom == b.zoom && a.size == b.size && a.weight == b.weight && a.slant == b.slant && a.stretch == b.stretch &&
+    a.letter_spacing == b.letter_spacing && a.word_spacing == b.word_spacing && a.lang == b.lang &&
+    a.adjust_ratio == b.adjust_ratio && a.adjust_metric == b.adjust_metric &&
+    a.writing_mode == b.writing_mode && a.orientation == b.orientation && a.space_all == b.space_all && a.optical_sizing == b.optical_sizing && a.variations == b.variations &&
+    a.kerning == b.kerning && a.ligatures == b.ligatures && a.features == b.features && a.variants == b.variants && a.families == b.families
+}
+
+priv fn Ctx.ready_with(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, i: u32) {
+    if i < p.group.len() && p.group[i] != NONE { return }
+    while p.group.len() <= i { p.group.push(NONE) }
+    let group = i
+    for j in p.fonts {
+        if same_font(text_at(c,s,i), text_at(c,s,j)) { group = j; break }
+    }
+    p.group[i] = group
+    if group == i && p.fonts.len() < 32 { p.fonts.push(i) }
+    c.ready(s, mut db, i)
+}
+
+/// A sweep at thousandths of a CSS pixel shows two truncations in
+/// Chrome: the font cache key uses hundredths, then the platform face
+/// uses 26.6. Don't quantize the CSS size used for unitless leading.
+priv fn face_size(px: f32) -> f32 {
+    let clamped = fmin(fmax(sane(px),0.0),10000.0)
+    ((clamped * 100.0).floor() * 64.0 / 100.0).floor() / 64.0
+}
+
+/// Fill in the text style `i` with its font's metrics.
+pub fn Ctx.ready(mut c: Ctx, s: css.Styles, mut db: fonts.FontDb, i: u32) {
+    if c.ts[i].ready { return }
+    if i < s.texts.len() {
+        if !ready_before(mut c, s, mut db, i) { c.ready_from(mut db,i,s.texts[i]) }
+    } else {
+        let made = c.line_texts[i.to_u64() - s.texts.len() - 1].clone()
+        c.ready_from(mut db,i,made)
+    }
+}
+
+pub fn Ctx.ready_from(mut c:Ctx,mut db:fonts.FontDb,i:u32,t:css.TextStyle) {
+    let css_size = fmin(fmax(sane(t.size * t.zoom), 0.0), 10000.0)
+    let query = fonts.Query { families:t.families.clone(), weight:t.weight, slant:t.slant, stretch:t.stretch }
+    let primary = db.primary_face(query,t.lang)
+    let strut = db.css_instance(primary,if t.optical_sizing { css_size } else { 0.0 },t.variations)
+    let face = if db.has_glyph(strut,32) { strut } else { pick_face(mut db,t,32) }
+    let size = adjusted_size(mut db,t,strut,strut)
+    let m = db.metrics(strut,size)
+    // The heights of the font go by the size before its last truncation: Lato is 14 above the line at 13.68px, not 13.
+    if t.adjust_ratio == -1.0 {
+        let tall = db.metrics(strut,(css_size * 100.0).floor() / 100.0)
+        m.ascent = tall.ascent
+        m.descent = tall.descent
+        m.line_gap = tall.line_gap
+    }
+    let ascent = sane(m.ascent).round_half()
+    let descent = sane(m.descent).round_half()
+    let gap = fmax(sane(m.line_gap), 0.0)
+    let normal = ascent + descent + gap.round_half()
+    if vertical_mode(t.writing_mode) && !(t.orientation is .Sideways) {
+        // Vertical text hangs from the middle of its line, not from a baseline.
+        let height = ascent + descent
+        descent = (height / 2.0).floor()
+        ascent = height - descent
+    }
+    c.ts[i] = TStyle {
+        ready: true, face, size, ascent, descent, x_height: m.x_height, cap_height: m.cap_height, zero: m.zero_advance
+        line_height: match t.line_height {
+            .Normal => normal
+            // Unitless leading truncates after multiplying by font size.
+            // Fixed lengths instead round to the nearest layout unit.
+            .Number(n) => (fmax(sane(n * css_size), 0.0) * 64.0).floor() / 64.0
+            .Px(p) => (fmax(sane(p * t.zoom), 0.0) * 64.0).round() / 64.0
+        }
+        normal_lh: t.line_height is .Normal, trims: !t.space_all
+        letter: sane(t.letter_spacing * t.zoom), word: sane(t.word_spacing * t.zoom), align: t.align, align_last: t.align_last, indent: t.indent
+        transform: t.transform, casing: if t.transform is .None { 0 } else { unorm.case_language(t.lang) }, ws: t.white_space, balance:t.balance, pretty:t.pretty, word_break: t.word_break, overflow_wrap: t.overflow_wrap
+        tab: fmax(sane(t.tab_size), 0.0), tab_px: t.tab_size_px, ruby_apart: t.ruby_apart, rtl: t.direction is .Rtl, mode: t.writing_mode
+        collapse_borders: t.border_collapse is .Collapse, spacing: t.border_spacing, caption_bottom: t.caption_bottom
+        hidden: !(t.visibility is .Visible), collapsed: t.visibility is .Collapse, list_inside: t.list_inside
+    }
+    if !t.emphasis.is_empty() {
+        let height = (size / 2.0).round()
+        if t.emphasis_under { c.ts[i].mark_under = height } else { c.ts[i].mark_over = height }
+    }
+    // Only preserved tabs and discretionary breaks need these measurements.
+    // Avoid creating a Latin shaping plan for every size and language.
+    c.ts[i].space = std.f32.NAN
+    c.ts[i].hyphen = std.f32.NAN
+}
+
+priv fn pick_face(mut db: fonts.FontDb, t: css.TextStyle, ch: u32) -> fonts.FaceId {
+    let query = fonts.Query { families:t.families.clone(), weight:t.weight, slant:t.slant, stretch:t.stretch }
+    let chosen = db.select_language(query,ch,t.lang)
+    db.css_instance(chosen, if t.optical_sizing { t.size * t.zoom } else { 0.0 }, t.variations)
+}
+
+priv fn options(t: css.TextStyle, size: f32, rtl: bool) -> fonts.ShapeOptions {
+    // What `font-feature-settings` says about a feature comes last, and counts.
+    let features: Vec<(str, u32)> = []
+    // Spaced letters don't join, whatever `font-variant-ligatures` says.
+    for x in t.variants { if x.2 == 0 || t.letter_spacing == 0.0 || !(x.1 == "liga" || x.1 == "clig" || x.1 == "calt") { features.push((x.1.clone(), x.2)) } }
+    for x in t.features { features.push(x.clone()) }
+    // Punctuation and small kana have forms of their own for vertical lines.
+    if vertical_mode(t.writing_mode) && !(t.orientation is .Sideways) { features.push(("vert",1)) }
+    fonts.ShapeOptions {
+        size, rtl, lang: t.lang.clone(), letter_spacing: sane(t.letter_spacing * t.zoom), word_spacing: sane(t.word_spacing * t.zoom)
+        spacing_trim: !t.space_all, ligatures: t.ligatures && t.letter_spacing == 0.0, kerning: t.kerning, features: move features
+    }
+}
+
+priv fn face_for(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, tx: u32, ch: u32) -> u32 {
+    if ch < 0x250 {
+        while p.faces.len() <= tx { p.faces.push([]) }
+        if p.faces[tx].is_empty() { p.faces[tx] = Vec.filled(0x250, NONE) }
+        let v = p.faces[tx][ch]
+        if v != NONE { return v }
+        let f = if ch <= 32 { c.ts[tx].face.ix } else { pick_face(mut db, text_at(c,s,tx), ch).ix }
+        p.faces[tx][ch] = f
+        return f
+    }
+    if p.rare.get_view((tx, ch)) is .Some(v) { return v.to_owned() }
+    let f = pick_face(mut db, text_at(c,s,tx), ch).ix
+    p.rare.insert((tx, ch), f)
+    f
+}
+
+// During preparation run glyphs haven't been consumed yet. Borrow them
+// by item index and verify against the exact bytes in the text arena.
+@derive(Copy)
+priv struct Shaped { group: u32 = NONE, item: u32 = NONE }
+
+@overflow(wrap)
+priv fn shape_slot(group: u32, face: u32, text: [u8]) -> u32 {
+    let h = group * 65537 + face
+    for b in text { h = (h ^ b.to_u32()) * 16777619 }
+    (h ^ (h >> 16)) & 2047
+}
+
+priv fn shape_part(c: Ctx, mut cache: Vec<Shaped>, s: css.Styles, mut db: fonts.FontDb, group: u32, text: str, face: fonts.FaceId, rtl: bool) -> fonts.Run {
+    if text.len() <= 64 && c.t.boxes.len() >= 256 {
+        let k = shape_slot(group,face.ix,text)
+        if cache.is_empty() { cache = Vec.filled(2048,Shaped {}) }
+        let entry = cache[k]
+        if entry.group == group {
+            let item = c.items[entry.item]
+            let run = c.runs[item.run]
+            if run.face == face && run.rtl == rtl && std.bytes.eq(c.t.text.view_of()[item.from..item.to],text) {
+                return run.clone()
+            }
+        }
+        // Both callers append this text item before shaping any more.
+        cache[k] = Shaped { group, item:c.items.len().to_u32() }
+        let size = run_size(c,s,mut db,group,face)
+        return db.shape_once(text,face,options(text_at(c,s,group),size,rtl))
+    }
+    let size = run_size(c,s,mut db,group,face)
+    db.shape(text,face,options(text_at(c,s,group),size,rtl))
+}
+
+/// Characters that take the font of what's before them.
+priv fn sticks(ch: u32) -> bool {
+    ch < 32 || ch == 0xAD || ch >= 0x300 && ch < 0x370 || ch >= 0x200B && ch <= 0x200F || ch >= 0x202A && ch <= 0x202E || ch >= 0x2060 && ch <= 0x2069
+        || ch >= 0xFE00 && ch <= 0xFE0F || ch >= 0x20D0 && ch < 0x2100 || ch >= 0x1F3FB && ch <= 0x1F3FF || ch == 0xFEFF
+}
+
+/// Bytes of text laid out in one page, about a long novel. Words, their glyphs and lines take up to
+/// eighty times as much.
+const MAX_TEXT: u64 = 4_000_000
+
+/// For a sole text child with simple ASCII words and a known common
+/// face, skip whitespace copying, bidi setup and the intermediate item.
+/// Keep the shaper and segment cutter: ligatures, kerning and rounding
+/// must behave exactly like the general path.
+priv fn prepare_words(mut c:Ctx,mut p:Prep,doc:dom.Document,s:css.Styles,mut db:fonts.FontDb,b:u32) -> bool {
+    let x = c.t.boxes[b].first
+    if x == NONE || x != c.t.boxes[b].last || !(c.t.boxes[x].kind is .Text) || c.t.boxes[x].node.is_none() { return false }
+    // A first-letter piece can name a DOM text node but use a shorter source.
+    if c.w[x].src != NONE { return false }
+    let tx = c.st(b).text
+    if tx != c.st(x).text || tx >= p.group.len() { return false }
+    let t = c.ts[tx]
+    if t.rtl || !(t.ws is .Normal) || text_at(c,s,tx).small_caps || !(t.transform is .None) || !(t.word_break is .Normal) { return false }
+    let group = p.group[tx]
+    if group >= p.faces.len() || p.faces[group].is_empty() { return false }
+    let text = doc.at(c.t.boxes[x].node).text
+    let bytes:[u8] = text
+    if bytes.is_empty() || bytes.len() > 256 || bytes[bytes.len()-1] == ' ' { return false }
+    let faces:[u32] = p.faces[group]
+    let space = true
+    let unbroken = true
+    for ch in bytes {
+        if ch == ' ' {
+            if space { return false }
+            unbroken = false
+            space = true
+        } else {
+            if !((ch >= '0' && ch <= '9') || ((ch | 32) >= 'a' && (ch | 32) <= 'z')) { return false }
+            space = false
+        }
+        if faces[ch] != t.face.ix { return false }
+    }
+    let from = c.t.text.len().to_u32()
+    c.t.text.push_str(text)
+    let to = c.t.text.len().to_u32()
+    let run = shape_part(c,mut p.shaped,s,mut db,group,text,t.face,false)
+    let ri = c.runs.len().to_u32()
+    c.runs.push(move run)
+    let s0 = c.segs.len().to_u32()
+    if unbroken {
+        // The shaper already summed these glyphs in logical order.
+        c.segs.push(Seg { to,g:c.runs[ri].glyphs.len().to_u32(),w:sane(c.runs[ri].width),sp:0.0,brk:0 })
+    } else { cut_segs(mut c,bytes,[],tx,ri,0,bytes.len().to_u32(),from) }
+    let first = c.items.len().to_u32()
+    c.items.push(Item { k:.Text,box:x,from,to,s0,s1:c.segs.len().to_u32(),run:ri,tx })
+    c.t.boxes[x].text_from = from
+    c.t.boxes[x].text_to = to
+    c.w[b].ifc = c.ifcs.len().to_u32()
+    c.ifcs.push(Ifc { b,from:first,to:first+1,text_from:from,text_to:to })
+    true
+}
+
+priv fn prepare_lines(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Styles, mut db: fonts.FontDb, texts: Vec<str>, b: u32) {
+    if own_type(c,s,b) is .Some(at) {
+        // Prepared twice, and never taken from the last layout or kept for the next one.
+        c.keep = false
+        c.leading = Leading { look:at.0,block:c.ls[c.w[at.1].ls].text }
+        collect(mut c,mut p,doc,s,mut db,texts,b,NONE)
+        let head = c.w[b].ifc
+        let leading = c.leading
+        c.leading = Leading {}
+        collect(mut c,mut p,doc,s,mut db,texts,b,NONE)
+        c.ifcs[c.w[b].ifc].head = head
+        c.ifcs[c.w[b].ifc].leading = leading
+        return
+    }
+    let prior = old_ifc(c,b)
+    if prior == NONE && prepare_words(mut c,mut p,doc,s,mut db,b) { return }
+    collect(mut c,mut p,doc,s,mut db,texts,b,prior)
+}
+
+/// The first line of `b` when it has type of its own, as `first_line_of` gives it.
+priv fn own_type(c:Ctx,s:css.Styles,b:u32) -> Option<(u32,u32)> {
+    let at = first_line_of(c.t,s,b) ?? return .None
+    if sets_type(s.texts[s.pool[at.0].text],s.texts[c.ls[c.w[at.1].ls].text]) { .Some(at) } else { .None }
+}
+
+priv fn collect(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Styles, mut db: fonts.FontDb, texts: Vec<str>, b: u32, prior: u32) {
+    let lead = c.leading.look != NONE
+    if lead {
+        c.make_line_style(s,c.ls[c.w[b].ls].text)
+        c.ready_with(mut p,s,mut db,c.tx_of(b))
+    }
+    p.text = ""
+    p.space = true
+    p.raw.clear()
+    let at = c.t.boxes[b].first
+    let isolates = false
+    loop {
+        if at == NONE { break }
+        let here = p.at()
+        if lead {
+            c.make_line_style(s,c.ls[c.w[at].ls].text)
+            c.ready_with(mut p,s,mut db,c.tx_of(at))
+        }
+        let tx = c.tx_of(at)
+        let deeper = false
+        let kind = c.t.boxes[at].kind
+        let flags = c.w[at].flags
+        if flags & W_OOF != 0 {
+            p.raw.push(RawItem { k: .Oof, box: at, from: here, to: here, tx })
+        } else if flags & W_FLOAT != 0 {
+            p.raw.push(RawItem { k: .Float, box: at, from: here, to: here, tx })
+        } else if flags & W_MARKER_OUT != 0 {} else if kind is .Text {
+            c.ready_with(mut p, s, mut db, tx)
+            let n = c.t.boxes[at].node
+            let t: view str = if n.is_some() && c.w[at].src == NONE { doc.at(n).text } else { texts[c.w[at].src] }
+            let room = MAX_TEXT.saturating_sub(c.t.text.len() + p.text.len())
+            if t.len() > room { c.t.cut = true }
+            push_text(mut c, mut p, s, mut db, at, tx, t[..if t.len() > room { t.floor_char_boundary(room) } else { t.len() }])
+        } else if kind is .Break {
+            // Each line of a `plaintext` block has a direction of its own.
+            let end = here
+            if c.st(b).bidi is .Plaintext { p.text.push("\n"); end = here + 1 }
+            p.raw.push(RawItem { k: .Br, box: at, from: here, to: end, tx })
+            p.space = true
+        } else if kind is .WordBreak {
+            p.text.push("\u{200B}")
+            p.raw.push(RawItem { k: .Wbr, box: at, from: here, to: p.at(), tx })
+        } else if !c.t.boxes[at].inline_level {
+            p.raw.push(RawItem { k: .Block, box: at, from: here, to: here, tx })
+            p.space = true
+        } else if kind is .Inline {
+            let bd = c.st(at).bidi
+            if !(bd is .Normal) {
+                c.ready_with(mut p, s, mut db, tx)
+                p.text.push(bidi_open(bd, c.ts[tx].rtl))
+                isolates = true
+            }
+            p.raw.push(RawItem { k: .Open, box: at, from: here, to: p.at(), tx, joins: joins(c, at, true) })
+            deeper = true
+        } else {
+            p.text.push("\u{FFFC}")
+            p.raw.push(RawItem { k: .Atom, box: at, from: here, to: p.at(), tx })
+            p.space = false
+        }
+        if deeper && c.t.boxes[at].first != NONE {
+            at = c.t.boxes[at].first
+            continue
+        }
+        // Close this box, and every parent this was the last child of.
+        if deeper { close(c, mut p, at) }
+        while at != NONE && c.t.boxes[at].next == NONE {
+            at = c.t.boxes[at].parent
+            if at == b { at = NONE } else if at != NONE { close(c, mut p, at) }
+        }
+        if at != NONE { at = c.t.boxes[at].next }
+    }
+    finish(mut c, mut p, s, mut db, b, isolates, prior)
+}
+
+priv fn bidi_open(u: css.UnicodeBidi, rtl: bool) -> str {
+    match u {
+        .Normal => ""
+        .Embed => if rtl { "\u{202B}" } else { "\u{202A}" }
+        .Isolate => if rtl { "\u{2067}" } else { "\u{2066}" }
+        .BidiOverride => if rtl { "\u{202E}" } else { "\u{202D}" }
+        .IsolateOverride => if rtl { "\u{2068}\u{202E}" } else { "\u{2068}\u{202D}" }
+        .Plaintext => "\u{2068}"
+    }
+}
+
+priv fn close(c: Ctx, mut p: Prep, b: u32) {
+    let here = p.at()
+    let bd = c.st(b).bidi
+    p.text.push(match bd {
+        .Normal => ""
+        .Embed | .BidiOverride => "\u{202C}"
+        .Isolate | .Plaintext => "\u{2069}"
+        .IsolateOverride => "\u{202C}\u{2069}"
+    })
+    p.raw.push(RawItem { k: .Close, box: b, from: here, to: p.at(), tx: c.ls[c.w[b].ls].text, joins: joins(c, b, false) })
+}
+
+/// Whether text that follows `before` starts in the middle of a word.
+pub fn inside_word(before: str) -> bool {
+    let b: [u8] = before
+    let end = b.len()
+    while end > 0 {
+        let at = end - 1
+        while at > 0 && b[at] & 0xC0 == 0x80 { at -= 1 }
+        let ch = std.text.decode_char(before, at).c
+        if !joins_words(0u32 + ch) { return std.text.is_alphanumeric(ch) || ch == '_' }
+        end = at
+    }
+    false
+}
+
+/// What stands in a word without ending it or starting a new one: marks, soft hyphens, zero-width characters.
+priv fn joins_words(ch: u32) -> bool { ch >= 0x80 && (sticks(ch) || ch == 0xAD || ch >= 0x200B && ch <= 0x200F || ch >= 0x202A && ch <= 0x202E || ch >= 0x2060 && ch <= 0x2069) }
+
+pub fn capitalize(t: str, language: u8, inside: bool = false) -> str {
+    let out: str = ""
+    let start = !inside
+    for ch in t.chars() {
+        if start && std.text.is_alphanumeric(ch) {
+            let first: str = ""
+            first.push_char(ch)
+            // One letter for one: `ﬁ` stays whole here, though not in upper case.
+            let title = unorm.title_in(first, language)
+            let letters: u32 = 0
+            for _ in title.chars() { letters += 1 }
+            if letters == 1 { out.push(title) } else { out.push_char(ch) }
+            start = false
+        } else {
+            out.push_char(ch)
+            if !std.text.is_alphanumeric(ch) && ch != '\'' && ch != 0x2019 && ch != '_' && !joins_words(0u32 + ch) { start = true }
+        }
+    }
+    out
+}
+
+priv fn full_width(t: str) -> str {
+    let out: str = ""
+    for ch in t.chars() { out.push_char(if ch > 32 && ch < 127 { std.text.Char(ch + 0xFEE0) } else { ch }) }
+    out
+}
+
+/// The label of a form control as `text-transform` has it.
+pub fn label_case(t: css.TextStyle, label: str) -> str {
+    if t.transform is .None { return base.own(label) }
+    let lang = unorm.case_language(t.lang)
+    match t.transform {
+        .None => base.own(label)
+        .Uppercase => unorm.upper_in(label, lang)
+        .Lowercase => unorm.lower_in(label, lang)
+        .Capitalize => capitalize(label, lang, false)
+        .FullWidth => full_width(label)
+        .FullSizeKana => kana(label)
+    }
+}
+
+priv fn push_text(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, box: u32, tx: u32, t: str) {
+    let lang = c.ts[tx].casing
+    let transformed = match c.ts[tx].transform {
+        .None => { push_spaced(mut c, mut p, s, mut db, box, tx, t); return }
+        .Uppercase => unorm.upper_in(t, lang)
+        .Lowercase => unorm.lower_in(t, lang)
+        .Capitalize => capitalize(t, lang, inside_word(p.text))
+        .FullWidth => full_width(t)
+        .FullSizeKana => kana(t)
+    }
+    push_spaced(mut c, mut p, s, mut db, box, tx, transformed)
+}
+
+/// CSS Text 3 §4: Cc except TAB, LF and CR must be visible. Use Control
+/// Pictures where available. C1 has no such block. The embedded subset
+/// lacks even the replacement glyph, so keep an ASCII fallback for it.
+priv fn control_symbol(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, tx: u32, ch: u32) -> u32 {
+    if ch <= 0x7F {
+        let picture = if ch == 0x7F { 0x2421u32 } else { 0x2400 + ch }
+        let face = face_for(mut c, mut p, s, mut db, tx, picture)
+        if db.has_glyph(fonts.FaceId { ix: face }, picture) { return picture }
+    }
+    let face = face_for(mut c, mut p, s, mut db, tx, 0xFFFD)
+    if db.has_glyph(fonts.FaceId { ix: face }, 0xFFFD) { 0xFFFD } else { '?' }
+}
+
+/// Add `t` with white space processed, as text, tab and break items.
+priv fn push_spaced(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, box: u32, tx: u32, t: str) {
+    let ws = c.ts[tx].ws
+    let collapse = collapses(ws)
+    let lines = !(ws is .Normal | .NoWrap)
+    // Control pictures and text transforms can expand the input.
+    let limit = MAX_TEXT.saturating_sub(c.t.text.len())
+    let b: [u8] = t
+    let from = p.at()
+    let i: u64 = 0
+    while i < b.len() {
+        let room = limit.saturating_sub(p.text.len())
+        if room == 0 { c.t.cut = true; break }
+        let j = i
+        // An ordinary single space within a sentence needs no rewriting.
+        // Keep it in the span rather than appending one word at a time.
+        while j < b.len() {
+            let v = b[j]
+            if v <= 32 {
+                if v == ' ' {
+                    if collapse && (if i == j { p.space } else { b[j-1] == ' ' }) { break }
+                } else { break }
+            } else if v == 0x7F || (v == 0xC2 && j + 1 < b.len() && b[j+1] <= 0x9F) { break }
+            j += 1
+        }
+        if j > i {
+            if j - i > room {
+                p.text.push(t[i..t.floor_char_boundary(i + room)])
+                c.t.cut = true
+                break
+            }
+            p.text.push(t[i..j])
+            p.space = collapse && b[j-1] == ' '
+            i = j
+            continue
+        }
+        let ch = b[i]
+        i += 1
+        // The HTML parser already folded newlines to LF. A CR that
+        // survives in the DOM (e.g. from a character reference) is a space.
+        if !(ch is ' ' | '\t' | '\r' | '\n') {
+            let code = if ch == 0xC2 { i += 1; b[i-1].to_u32() } else { ch.to_u32() }
+            let glyph = control_symbol(mut c, mut p, s, mut db, tx, code)
+            if glyph > 127 && room < 3 { c.t.cut = true; break }
+            let offset = c.t.text.len().to_u32() + p.at()
+            record_control(mut c.t, offset)
+            p.text.push_char(std.text.Char(glyph))
+            p.space = false
+        } else if lines && ch == '\n' {
+            if p.at() > from { p.raw.push(RawItem { k: .Text, box, from, to: p.at(), tx }) }
+            // The break is in the text, for extraction and for line breaking.
+            let here = p.at()
+            p.text.push("\n")
+            p.raw.push(RawItem { k: .Br, box, from: here, to: here + 1, tx })
+            from = p.at()
+            p.space = collapse
+        } else if collapse {
+            if !p.space { p.text.push(" ") }
+            p.space = true
+        } else if ch == '\t' {
+            if p.at() > from { p.raw.push(RawItem { k: .Text, box, from, to: p.at(), tx }) }
+            let here = p.at()
+            p.text.push("\t")
+            p.raw.push(RawItem { k: .Tab, box, from: here, to: here + 1, tx })
+            from = p.at()
+            p.space = false
+        } else {
+            p.text.push(" ")
+            p.space = false
+        }
+    }
+    if p.at() > from { p.raw.push(RawItem { k: .Text, box, from, to: p.at(), tx }) }
+}
+
+priv fn fallback_strut(m: fonts.Metrics) -> (f32,f32) {
+    let gap = fmax(sane(m.line_gap),0.0).round()
+    let half = (gap / 2.0).floor()
+    (sane(m.ascent).round() + half,sane(m.descent).round() + gap - half)
+}
+
+priv fn has_capital(ch:u32) -> bool {
+    if ch < 128 { return ch >= 'a' && ch <= 'z' }
+    let one: str = ""
+    one.push_char(std.text.Char(ch))
+    unorm.upper(one) != one
+}
+
+/// Capitals at 70%, in whole pixels, stand in for small ones, which few fonts have. The page's
+/// text stays as it is, so clusters go back to the letters they came from.
+priv fn small_capitals(mut db:fonts.FontDb,text:str,face:fonts.FaceId,move o:fonts.ShapeOptions) -> fonts.Run {
+    let upper: str = ""
+    let from: Vec<u32> = []
+    let at: u32 = 0
+    for ch in text.chars() {
+        let one: str = ""
+        one.push_char(ch)
+        let big = unorm.upper(one)
+        for _ in 0..big.len() { from.push(at) }
+        at += one.len().to_u32()
+        upper.push(big)
+    }
+    let run = db.shape(upper,face,o)
+    for g in mut run.glyphs { if g.cluster.to_u64() < from.len() { g.cluster = from[g.cluster] } }
+    run
+}
+
+/// With `text-orientation: upright` a letter goes down by its height, not its width.
+priv fn stand(mut run:fonts.Run,text:str,m:fonts.Metrics,letter:f32) {
+    let bytes:[u8] = text
+    run.width = 0.0
+    for g in mut run.glyphs {
+        let at = g.cluster.to_u64()
+        if g.advance > 0.0 && at < bytes.len() && !fonts.stands_upright(0u32 + std.text.decode_char(text,at).c) {
+            g.advance = sane(m.ascent) + sane(m.descent) + letter
+        }
+        run.width += g.advance
+    }
+}
+
+/// Boxes with a direction of their own put invisible marks into the text. A
+/// line can break where one ends and the next starts, but that place comes
+/// after the marks. Give it to the letter or box in front of them.
+priv fn breaks_before_marks(text:[u8],mut breaks:Vec<u8>) {
+    let i:u64 = 0
+    while i + 2 < text.len() {
+        let from = i
+        while i + 2 < text.len() && text[i] == 0xE2 && (text[i+1] == 0x80 && text[i+2] >= 0xAA && text[i+2] <= 0xAE || text[i+1] == 0x81 && text[i+2] >= 0xA6 && text[i+2] <= 0xA9) { i += 3 }
+        if i > from {
+            if from > 0 && i < text.len() && breaks[i-1] != 0 && breaks[from-1] == 0 { breaks[from-1] = breaks[i-1] }
+        } else { i += 1 }
+    }
+}
+
+/// Pictures and controls may be parted from a no-break space beside them, as in every browser.
+priv fn breaks_beside_spaces(text:[u8],mut breaks:Vec<u8>,from:u64,to:u64) {
+    if from >= 2 && text[from-2] == 0xC2 && text[from-1] == 0xA0 && breaks[from-1] == 0 { breaks[from-1] = 1 }
+    if to > 0 && to + 1 < text.len() && text[to] == 0xC2 && text[to+1] == 0xA0 && breaks[to-1] == 0 { breaks[to-1] = 1 }
+}
+
+/// Whether text on both sides of an edge of the inline box `b` is shaped as one: there is no room between.
+priv fn joins(c: Ctx, b: u32, start: bool) -> bool { edge_joins(c.st(b),start) }
+
+priv fn edge_joins(l: LStyle, start: bool) -> bool {
+    if l.pct_edges || !(l.valign is .Baseline) || !(l.bidi is .Normal) { return false }
+    if start { l.margins_px.l == 0.0 && l.padding_px.l == 0.0 && l.border[3] == 0.0 }
+    else { l.margins_px.r == 0.0 && l.padding_px.r == 0.0 && l.border[1] == 0.0 }
+}
+
+/// The end of the last text item, while what follows would be shaped along with it.
+@derive(Copy)
+priv struct Seam { seg: u32 = NONE, group: u32 = 0, face: u32 = 0, last: u32 = 0 }
+
+priv fn last_char(t: str) -> u32 {
+    let b: [u8] = t
+    let at = b.len() - 1
+    while at > 0 && b[at] & 0xC0 == 0x80 { at -= 1 }
+    0u32 + std.text.decode_char(t, at).c
+}
+
+/// Kern the last letter before the edge of an inline element with the first one after it.
+priv fn close_seam(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, seam: Seam, tx: u32, next: u32) {
+    if seam.last <= 32 && next <= 32 || seam.last >= 0x530 || next >= 0x530 || !text_at(c,s,tx).kerning { return }
+    let key = (seam.group, seam.face, (seam.last.to_u64() << 32) | next.to_u64())
+    let by = p.pairs.lookup(key) ?? std.f32.NAN
+    if by.is_nan() {
+        let a: str = ""
+        a.push_char(std.text.Char(seam.last))
+        let z: str = ""
+        z.push_char(std.text.Char(next))
+        let f = fonts.FaceId { ix: seam.face }
+        let o = options(text_at(c,s,tx),c.ts[tx].size,false)
+        by = db.shape("$a$z",f,o).width - db.shape(a,f,o).width - db.shape(z,f,o).width
+        p.pairs.insert(key,by)
+    }
+    // A ligature across the edge isn't made, and a rounding error isn't kerning.
+    if by.abs() < 0.001 || by.abs() > c.ts[tx].size * 0.5 { return }
+    c.segs[seam.seg].w = sane(c.segs[seam.seg].w + by)
+    if seam.last == 32 && c.segs[seam.seg].sp > 0.0 { c.segs[seam.seg].sp = sane(c.segs[seam.seg].sp + by) }
+}
+
+/// Turn the collected raw items into the context's items.
+priv fn finish(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, b: u32, isolates: bool, prior: u32) {
+    if reuse_ifc(mut c,p,s,mut db,b,prior,isolates) { return }
+    let old_at: u32 = if prior == NONE { 0 } else { c.previous[0].ifcs[prior].from }
+    let base_at = c.t.text.len().to_u32()
+    c.t.text.push_str(p.text)
+    let btx = c.ls[c.w[b].ls].text
+    let rtl = c.ts[btx].rtl
+    let bytes: [u8] = p.text
+    let needs_bidi = rtl || isolates || fonts.needs_bidi(p.text)
+    // Font breaks are BEFORE a byte, the segment iterator tests AFTER.
+    p.breaks = fonts.line_breaks(p.text)
+    for byte in bytes { if byte == 0xE0 { thai_breaks(p.text,mut p.breaks); break } }
+    for byte in bytes { if byte == 0xE1 { dictionary_breaks(p.text,mut p.breaks); break } }
+    for i in 1..p.breaks.len() { p.breaks[i - 1] = p.breaks[i] }
+    if !bytes.is_empty() { p.breaks[bytes.len() - 1] = if bytes[bytes.len() - 1] == ' ' { 1 } else { 0 } }
+    if isolates { breaks_before_marks(bytes,mut p.breaks) }
+    for x in p.raw { if x.k is .Atom { breaks_beside_spaces(bytes,mut p.breaks,x.from.to_u64(),x.to.to_u64()) } }
+    let levels: Vec<u8> = if needs_bidi { fonts.bidi_levels(p.text,if c.st(b).bidi is .Plaintext { .None } else { .Some(rtl) }) } else { [] }
+    let first = c.items.len().to_u32()
+    let has_boxes = false
+    let last_box = NONE
+    let seam = Seam {}
+    for r in 0..p.raw.len() {
+        let x = p.raw[r]
+        if !(x.k is .Text) && !x.joins { seam.seg = NONE }
+        let it = Item { k:x.k, box:x.box, from:x.from, to:x.to, tx:x.tx }
+        if it.k is .Atom | .Float | .Oof | .Block { has_boxes = true }
+        if !(it.k is .Text) {
+            if it.k is .Tab && c.ts[it.tx].space.is_nan() {
+                let t = c.ts[it.tx]
+                c.ts[it.tx].space = db.shape(" ",t.face,options(text_at(c,s,it.tx),t.size,false)).width
+            }
+            // An unisolated closing edge follows the last glyph inside
+            // the span, not the first character outside (often a space).
+            let edge = if it.k is .Close && it.from > 0 { it.from - 1 } else { it.from }
+            let lv: u8 = if it.k is .Br | .Oof { if rtl { 1 } else { 0 } } else if needs_bidi && edge.to_u64() < levels.len() { levels[edge] } else if rtl { 1 } else { 0 }
+            // Later text tuning only changes intra-item opportunities.
+            let end = if it.k is .Close { it.from } else if it.k is .Atom { it.to } else { 0 }
+            let boundary = end > 0 && p.breaks[end-1] != 0
+            c.items.push(Item { from: it.from + base_at, to: it.to + base_at, level: lv, boundary, ..it })
+            if c.keep { c.sources.of_item.push(c.sources.raw.len().to_u32() + r.to_u32()) }
+        } else {
+            tune_breaks(c, mut p, it)
+            let group = if it.tx < p.group.len() && p.group[it.tx] != NONE { p.group[it.tx] } else { it.tx }
+            let i = it.from
+            let caps = text_at(c,s,it.tx).small_caps
+            let every = text_at(c,s,it.tx).all_small
+            while i < it.to {
+                // One font and one bidi level at a time.
+                let lv: u8 = if needs_bidi { levels[i] } else { 0 }
+                let face = NONE
+                // 1 for full size, 2 for small capitals.
+                let cased: u8 = 0
+                let j = i.to_u64()
+                while j < it.to {
+                    if needs_bidi && levels[j] != lv { break }
+                    let ch = bytes[j].to_u32()
+                    let step: u64 = 1
+                    if ch >= 128 {
+                        let d = std.text.decode_char(p.text, j)
+                        ch = 0u32 + d.c
+                        step = d.len
+                    }
+                    if ch == 0xAD && c.ts[it.tx].hyphen.is_nan() {
+                        let t = c.ts[it.tx]
+                        c.ts[it.tx].hyphen = db.shape("-",t.face,options(text_at(c,s,it.tx),t.size,false)).width
+                    }
+                    if caps && !sticks(ch) {
+                        let now: u8 = if every || has_capital(ch) { 2 } else { 1 }
+                        if cased == 0 { cased = now } else if now != cased { break }
+                    }
+                    if !sticks(ch) {
+                        let g = if ch < 0x250 && group < p.faces.len() && !p.faces[group].is_empty() && p.faces[group][ch] != NONE { p.faces[group][ch] } else { face_for(mut c, mut p, s, mut db, group, ch) }
+                        // Keep selectors, keycaps and ZWJ sequences with their base.
+                        // A following non-ASCII byte can change text presentation.
+                        if ch >= 0x231A || (j + step < it.to && bytes[j + step] >= 128) {
+                            let len = fonts.emoji_len(p.text[j..it.to.to_u64()])
+                            if len != 0 {
+                                g = db.emoji_in(fonts.FaceId { ix:g },ch,text_at(c,s,group).families,len > step,text_at(c,s,group).slant).ix
+                                step = len
+                            }
+                        }
+                        if face == NONE { face = g } else if g != face { break }
+                    }
+                    j += step
+                }
+                let f = if face == NONE { c.ts[it.tx].face } else { fonts.FaceId { ix: face } }
+                let part: view str = p.text[i.to_u64()..j]
+                let standing = text_at(c,s,it.tx).orientation is .Upright && vertical_mode(text_at(c,s,it.tx).writing_mode)
+                let same = if prior == NONE || cased != 0 || standing { NONE }
+                    else { reuse_run(mut c,s,db,mut old_at,prior,it.tx,part,f,lv % 2 == 1) }
+                let run = if same != NONE { fonts.Run { face:f,size:0.0,rtl:false,glyphs:[] } }
+                    else if cased == 2 { small_capitals(mut db,part,f,options(text_at(c,s,it.tx),(c.ts[it.tx].size * 0.7).round(),lv % 2 == 1)) }
+                    else { shape_part(c, mut p.shaped, s, mut db, group, part, f, lv % 2 == 1) }
+                if standing { stand(mut run, part, db.metrics(f,run.size), c.ts[it.tx].letter) }
+                let extra: (f32,f32) = (0.0,0.0)
+                let size = if same != NONE { c.runs[same].size } else { run.size }
+                if c.ts[it.tx].normal_lh && f != c.ts[it.tx].face {
+                    let key = (f.ix,std.f32.to_bits(size))
+                    if p.fallback.get_view(key) is .Some(pair) { extra = pair.to_owned() }
+                    else {
+                        extra = fallback_strut(db.metrics(f,size))
+                        if vertical_mode(text_at(c,s,it.tx).writing_mode) {
+                            let half = (extra.0 + extra.1) / 2.0
+                            extra = (half,half)
+                        }
+                        p.fallback.insert(key,extra)
+                    }
+                }
+                let ri = if same != NONE { same } else { c.runs.len().to_u32() }
+                if same == NONE { c.runs.push(move run) }
+                let s0 = c.segs.len().to_u32()
+                let plain = lv % 2 == 0 && cased == 0 && !standing && !vertical_mode(text_at(c,s,it.tx).writing_mode)
+                // Only so many fonts have a group, first come first served: what is the same mustn't hang on that.
+                if seam.seg != NONE && plain && seam.face == f.ix &&
+                    (seam.group == group || same_font(text_at(c,s,seam.group),text_at(c,s,group))) {
+                    close_seam(mut c, mut p, s, mut db, seam, it.tx, 0u32 + std.text.decode_char(p.text, i.to_u64()).c)
+                }
+                cut_segs(mut c, bytes, p.breaks, it.tx, ri, i, j.to_u32(), base_at)
+                seam = if plain && c.segs.len().to_u32() > s0 { Seam { seg: c.segs.len().to_u32() - 1, group, face: f.ix, last: last_char(part) } } else { Seam {} }
+                c.items.push(Item { from: i + base_at, to: j.to_u32() + base_at, s0, s1: c.segs.len().to_u32(), run: ri, level: lv,
+                    fallback_up: extra.0, fallback_down: extra.1, ..it })
+                if c.keep { c.sources.of_item.push(c.sources.raw.len().to_u32() + r.to_u32()) }
+                i = j.to_u32()
+            }
+        }
+        if it.k is .Text | .Tab | .Br && c.t.boxes[it.box].kind is .Text {
+            if it.box != last_box { c.t.boxes[it.box].text_from = it.from + base_at }
+            c.t.boxes[it.box].text_to = it.to + base_at
+            last_box = it.box
+        }
+    }
+    c.w[b].ifc = c.ifcs.len().to_u32()
+    c.ifcs.push(Ifc {
+        b, from: first, to: c.items.len().to_u32(), text_from: base_at, text_to: c.t.text.len().to_u32(), rtl
+        bidi: needs_bidi, plain: c.st(b).bidi is .Plaintext, has_boxes
+    })
+    keep_raw(mut c,p.raw.view_of())
+}
+
+/// Apply `word-break` and `white-space` to the breaks inside text item `it`.
+priv fn tune_breaks(c: Ctx, mut p: Prep, it: Item) {
+    let t = c.ts[it.tx]
+    if t.ws is .BreakSpaces || t.word_break is .BreakAll | .KeepAll {
+        let mode: fonts.WordBreak = match t.word_break {
+            .BreakAll => .BreakAll
+            .KeepAll => .KeepAll
+            _ => .Normal
+        }
+        let part: view str = p.text[it.from.to_u64()..it.to.to_u64()]
+        let ops = fonts.line_breaks_with(part,fonts.LineBreakOptions { word_break:mode,every_space:t.ws is .BreakSpaces })
+        for i in 1..ops.len() { p.breaks[it.from.to_u64() + i - 1] = ops[i] }
+    }
+}
+
+/// Cut the shaped text `from..to` (in the context's own text) at its break opportunities.
+priv fn cut_segs(mut c: Ctx, text:[u8], breaks:[u8], tx: u32, run: u32, from: u32, to: u32, base_at: u32) {
+    let ws = c.ts[tx].ws
+    let wraps = !(ws is .NoWrap | .Pre)
+    let hangs = !(ws is .Pre | .BreakSpaces)
+    let g: [fonts.Glyph] = c.runs[run].glyphs
+    let n = g.len()
+    let rtl = c.runs[run].rtl
+    let gi: u64 = 0
+    let start = from
+    let e = from
+    while start < to {
+        // The end of this piece.
+        e = start + 1
+        if !wraps { e = to }
+        else if breaks.is_empty() {
+            // prepare_words already established the only opportunities
+            // are single internal ASCII spaces.
+            while e < to && text[e-1] != ' ' { e += 1 }
+        } else { while e < to && breaks[e-1] == 0 { e += 1 } }
+        let ts = e
+        if hangs { while ts > start && text[ts - 1] == ' ' { ts -= 1 } }
+        let w: f32 = 0.0
+        let sp: f32 = 0.0
+        while gi < n {
+            let x = if rtl { g[n - 1 - gi] } else { g[gi] }
+            let at = x.cluster + from
+            if at >= e { break }
+            w += x.advance
+            if at >= ts { sp += x.advance }
+            gi += 1
+        }
+        let brk: u8 = 0
+        if wraps && (if breaks.is_empty() { text[e-1] == ' ' } else { breaks[e-1] != 0 }) {
+            brk = 1
+            if e >= start + 2 && text[e - 1] == 0xAD && text[e - 2] == 0xC2 { brk = 3 }
+        }
+        c.segs.push(Seg { to: e + base_at, g: gi.to_u32(), w: sane(w), sp: sane(sp), brk })
+        start = e
+    }
+}
+
+priv fn prepare_marker(mut c: Ctx, mut p: Prep, s: css.Styles, mut db: fonts.FontDb, texts: Vec<str>, m: u32) {
+    let tx = c.ls[c.w[m].ls].text
+    p.text = ""
+    p.space = false
+    p.raw.clear()
+    let t: str = ""
+    t.push(texts[c.w[m].src])
+    // The space after the number counts.
+    p.text.push(t)
+    if p.at() > 0 { p.raw.push(RawItem { k: .Text, box: m, from: 0, to: p.at(), tx }) }
+    let prior = old_ifc(c,m)
+    finish(mut c, mut p, s, mut db, m, false, prior)
+    let q = c.ifcs[c.w[m].ifc]
+    c.t.boxes[m].text_from = q.text_from
+    c.t.boxes[m].text_to = q.text_to
+}
+
+/// CSS Text: raise small kana without changing the script or width.
+priv fn large_kana(ch:u32) -> u32 {
+    match ch {
+        0x3041 | 0x3043 | 0x3045 | 0x3047 | 0x3049 | 0x3063 | 0x3083 | 0x3085 | 0x3087 | 0x308E
+        | 0x30A1 | 0x30A3 | 0x30A5 | 0x30A7 | 0x30A9 | 0x30C3 | 0x30E3 | 0x30E5 | 0x30E7 | 0x30EE => ch + 1
+        0x3095 => 0x304B
+        0x3096 => 0x3051
+        0x30F5 => 0x30AB
+        0x30F6 => 0x30B1
+        0xFF67 | 0xFF68 | 0xFF69 | 0xFF6A | 0xFF6B => ch + 10
+        0xFF6C | 0xFF6D | 0xFF6E => ch + 40
+        0xFF6F => 0xFF82
+        0x1B150 => 0x3090
+        0x1B151 => 0x3091
+        0x1B152 => 0x3092
+        0x1B164 => 0x30F0
+        0x1B165 => 0x30F1
+        0x1B166 => 0x30F2
+        0x1B167 => 0x30F3
+        _ => {
+            if ch >= 0x31F0 && ch <= 0x31FF {
+                let phonetic:[u32;16] = [0x30AF,0x30B7,0x30B9,0x30C8,0x30CC,0x30CF,0x30D2,0x30D5,0x30D8,0x30DB,0x30E0,0x30E9,0x30EA,0x30EB,0x30EC,0x30ED]
+                return phonetic[ch - 0x31F0]
+            }
+            ch
+        }
+    }
+}
+
+priv fn kana(text:str) -> str {
+    let out = ""
+    for ch in text.chars() { out.push_char(std.text.Char(large_kana(ch))) }
+    move out
+}
+
+/// Shape each contiguous face run rather than using UTF-8 byte length for
+/// an option label. In particular a CJK fallback need not be the Latin face.
+priv fn label_width(mut c:Ctx,mut p:Prep,s:css.Styles,mut db:fonts.FontDb,tx:u32,label:str) -> f32 { label_size(mut c,mut p,s,mut db,tx,label).0 }
+
+/// The width of a label and the height of a `normal` line with it: as in other text, a font that stands in for
+/// letters that the first one hasn't got makes the line as high as it needs, so a button in Japanese is higher.
+priv fn label_size(mut c:Ctx,mut p:Prep,s:css.Styles,mut db:fonts.FontDb,tx:u32,label:str) -> (f32,f32) {
+    let width:f32 = 0.0
+    let strut = fallback_strut(db.metrics(c.ts[tx].face,c.ts[tx].size))
+    let at:u64 = 0
+    while at < label.len() {
+        let start = at
+        let face = c.ts[tx].face
+        while at < label.len() {
+            let d = std.text.decode_char(label,at)
+            if !sticks(d.c) {
+                let id = face_for(mut c,mut p,s,mut db,tx,d.c)
+                let len = if d.c >= 0x231A || at + d.len < label.len() && label.byte(at + d.len) >= 128 { fonts.emoji_len(label[at..]) } else { 0 }
+                if len != 0 { id = db.emoji_in(fonts.FaceId { ix:id },d.c,text_at(c,s,tx).families,len > d.len,text_at(c,s,tx).slant).ix }
+                if start != at && face.ix != id { break }
+                face = fonts.FaceId { ix:id }
+                if len != 0 { at += len; continue }
+            }
+            at += d.len
+        }
+        let part:view str = label[start..at]
+        let size = run_size(c,s,mut db,tx,face)
+        width += db.shape(part,face,options(text_at(c,s,tx),size,c.ts[tx].rtl)).width
+        if face != c.ts[tx].face {
+            let more = fallback_strut(db.metrics(face,size))
+            strut = (fmax(strut.0,more.0),fmax(strut.1,more.1))
+        }
+    }
+    (width,strut.0 + strut.1)
+}
+
+/// Width of a select is the widest shaped label plus the arrow,
+/// not a multiple of the number of UTF-8 bytes. And the highest line of any of them, 0 without one.
+priv fn option_width(mut c: Ctx, mut p: Prep, s: css.Styles, doc: dom.Document, select: base.NodeId, mut db: fonts.FontDb, tx: u32, indent: f32, list: bool) -> (f32, f32) {
+    let at = doc.next_in(select,select)
+    let w: f32 = 0.0
+    let row: f32 = 0.0
+    let budget: u64 = 65536
+    while at.is_some() && budget > 0 {
+        budget -= 1
+        if !doc.is_element(at,base.atom.OPTION) {
+            at = doc.next_in(at,select)
+            continue
+        }
+        if list && doc.has_attr(at,base.atom.HIDDEN) { at = doc.next_skipping(at,select); continue }
+        let label = if doc.attr(at,base.atom.LABEL) is .Some(value) { base.own(value) } else { doc.text_content(at) }
+        let end = label.floor_char_boundary(std.num.min(label.len(),budget))
+        let (width,high) = label_size(mut c,mut p,s,mut db,tx,label_case(text_at(c,s,tx),label[..end].trim_view()))
+        row = fmax(row,high)
+        let group = doc.at(at).parent
+        let inset = if group != select && doc.is_element(group,base.atom.OPTGROUP) { indent } else { 0.0 }
+        w = fmax(w,sane(width) + inset)
+        budget -= end
+        at = doc.next_skipping(at,select)
+    }
+    (w,row)
+}
+
+priv fn preflight_label(mut db: fonts.FontDb, t: css.TextStyle, value: str) {
+    // The primary face has already been requested for ASCII input.
+    for ch in value.chars() {
+        if ch >= 128 {
+            let _ = db.label_faces(fonts.Query { families:t.families.clone(),weight:t.weight,
+                stretch:t.stretch,slant:t.slant },t.lang,value)
+            break
+        }
+    }
+}

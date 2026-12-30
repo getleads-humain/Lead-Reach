@@ -1,0 +1,108 @@
+namespace avif
+
+priv struct Planar {
+    w:u64,h:u64,depth:u64,sx:u64,sy:u64,color:Colour
+    px:Vec<Vec<u16>> = []
+}
+priv fn expand_alpha(v:u16,depth:u64) -> u16 {
+    let scale = 1u64<<(depth-8)
+    let lo = 16*scale
+    let span = 219*scale
+    let x = std.num.clamp(v.to_u64(),lo,lo+span)-lo
+    ((x*((1u64<<depth)-1)+span/2)/span).to_u16()
+}
+
+priv fn layer(f:File,b:[u8],k:u64,w:u64,h:u64,mut budget:u64,alpha:bool) -> Planar fails { Bad } {
+    let g = grid(f,b,k,w,h)?
+    let out = Planar { w,h,depth:0,sx:0,sy:0,color:Colour {} }
+    for i in 0..g.items.len() {
+        let index = g.items[i]
+        if alpha && f.ids.lookup(f.primary) is .Some(root) && root==k {
+            index = f.items[index].alpha
+            if index>=f.items.len() { fail .Invalid }
+        }
+        let data = payload(b,f.items[index],mut budget)?
+        let pic = obu(move data)?
+        let s = pic.seq
+        if pic.frame.up!=g.width || pic.frame.h!=g.height { fail .Invalid }
+        if (s.sx==1 && g.cols>1 && g.width%2==1) || (s.sy==1 && g.rows>1 && g.height%2==1) { fail .Invalid }
+        let n = if alpha { 1u64 } else { s.planes }
+        if i==0 {
+            out.depth = s.depth
+            out.sx = s.sx
+            out.sy = s.sy
+            out.color = s.color
+            for p in 0..n {
+                let len = if p==0 { w*h } else { ((w+s.sx)>>s.sx)*((h+s.sy)>>s.sy) }
+                let a:Vec<u16> = Vec.filled(len,0u16)
+                out.px.push(move a)
+            }
+        }
+        if n!=out.px.len() || s.depth!=out.depth || s.sx!=out.sx || s.sy!=out.sy { fail .Invalid }
+        let planes = decode_tiles(pic)?
+        for p in 0..n {
+            let pl = planes[p]
+            let sx = pl.sx
+            let sy = pl.sy
+            let x = ((i%g.cols)*g.width)>>sx
+            let y = ((i/g.cols)*g.height)>>sy
+            let stride = (w+sx)>>sx
+            let rows = (h+sy)>>sy
+            let width = std.num.min(stride-x,(g.width+sx)>>sx)
+            let height = std.num.min(rows-y,(g.height+sy)>>sy)
+            for r in 0..height {
+                let offset = (r+y)*stride+x
+                for c in 0..width { out.px[p][offset+c] = pl.px[r*pl.stride+c].to_u16() }
+            }
+        }
+    }
+    out
+}
+priv fn unpack(b:[u8],web:bool) -> (Info,Planar) fails { Bad } {
+    let f = parse(b)?
+    let info = describe(f,b,web)?
+    let w = f.items[info.main].w
+    let h = f.items[info.main].h
+    let budget:u64 = 134217728
+    let img = layer(f,b,info.main,w,h,mut budget,false)?
+    if info.alpha {
+        let a = layer(f,b,info.a,w,h,mut budget,true)?
+        if a.depth!=img.depth { fail .Invalid }
+        if !a.color.full {
+            for i in 0..a.px[0].len() { a.px[0][i] = expand_alpha(a.px[0][i],a.depth) }
+        }
+        img.px.push(std.mem.take(mut a.px[0]))
+    }
+    (move info,move img)
+}
+
+/// Reference-test output: uncropped Y, U, V and optional alpha planes;
+/// high depth samples are little endian. 4:0:0 omits U and V entirely.
+pub fn planar(b:[u8]) -> Option<Vec<u8>> {
+    let result = unpack(b,false) catch { Bad.Invalid => return .None }
+    let img = result.1
+    let out = std.bytes.Bytes.new()
+    for p in 0..img.px.len() {
+        for value in img.px[p] {
+            if img.depth==8 { out.push_byte(value.to_u8()) } else { out.push_u16_le(value) }
+        }
+    }
+    .Some(out.into_vec())
+}
+
+/// Raw low-overhead AV1 input for conformance runs; first shown keyframe.
+pub fn keyframe(move bytes:Vec<u8>) -> Option<Vec<u8>> {
+    if bytes.len()>134217728 { return .None }
+    let pic = obu(move bytes) catch { Bad.Invalid => return .None }
+    let planes = decode_tiles(pic) catch { Bad.Invalid => return .None }
+    let out = std.bytes.Bytes.new()
+    for pl in planes {
+        for y in 0..pl.h {
+            for x in 0..pl.w {
+                let v = pl.px[y*pl.stride+x]
+                if pic.seq.depth==8 { out.push_byte(v.to_u8()) } else { out.push_u16_le(v.to_u16()) }
+            }
+        }
+    }
+    .Some(out.into_vec())
+}

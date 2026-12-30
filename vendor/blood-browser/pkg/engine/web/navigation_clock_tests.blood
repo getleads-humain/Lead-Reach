@@ -1,0 +1,30 @@
+namespace web
+
+test "navigation timing changes around DOMContentLoaded and load, including the checkpoint" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    // Emulate the navigation clock normally installed by the I/O loader.
+    let url = "https://clock.test/start"
+    p.host.platform.realm.timing.nav = ResourceClock { initiator:"navigation", url:url.clone() }
+    let _ = p.set_content("""
+        <body><script>
+          var nav=performance.getEntriesByType('navigation')[0], trace=[];
+          trace.push(nav.loadEventStart===0 && nav.domContentLoadedEventStart===0);
+          document.addEventListener('DOMContentLoaded',()=>{
+            trace.push(nav.domContentLoadedEventStart>0 && nav.domContentLoadedEventEnd===0);
+          });
+          onload=()=>{
+            trace.push(nav.loadEventStart>=nav.domContentLoadedEventEnd && nav.domContentLoadedEventEnd>0);
+            Promise.resolve().then(()=>trace.push(nav.loadEventEnd===0));
+          };
+          onpageshow=()=>trace.push(nav.loadEventEnd>=nav.loadEventStart && nav.duration===nav.loadEventEnd);
+        </script>
+        """, url)
+    p.wait(.Load, 1100)?
+    assert p.evaluate("trace.join()")? == "\"true,true,true,true,true\""
+    assert p.evaluate("""
+        nav.toJSON().loadEventEnd===nav.loadEventEnd &&
+        performance.measure('ready','navigationStart','loadEventEnd').duration===nav.loadEventEnd &&
+        performance.timing.loadEventEnd===Math.floor(performance.timeOrigin+nav.loadEventEnd)
+        """)? == "true"
+}

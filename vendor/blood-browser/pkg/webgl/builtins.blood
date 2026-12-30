@@ -1,0 +1,526 @@
+/// Constructors and built-in functions.
+namespace webgl
+
+fn C.cast(mut p: C, r: u32, from: u32, to: u32) -> u32 fails { Bad } {
+    if from == to || (whole(from) && whole(to)) { return r }
+    if to == BOOL { return p.tmp(if from == FLOAT { .Ne } else { .INe },r,0)? }
+    if from == BOOL {
+        if to == FLOAT { return r }
+        return p.tmp(.FtoI,r,0)?
+    }
+    p.tmp(if to == FLOAT { if from == INT { .ItoF } else { .UtoF } } else if to == INT { .FtoI } else { .FtoU },r,0)?
+}
+fn C.construct(mut p: C, ty: Val, args: [Val]) -> Val fails { Bad } {
+    let v = ty
+    v.prec = 0
+    if args.is_empty() { fail Bad { why:"constructor does not have any arguments",at:"constructor" } }
+    let regs: Vec<u32> = []
+    if v.array {
+        if v.count == 0 { v.count = args.len().to_u32() }
+        if v.count != args.len() { fail Bad { why:"array constructor needs one argument per array element",at:"constructor" } }
+        let element = v
+        element.array = false
+        element.count = 1
+        for a in args {
+            if !same_type(a,element) { fail Bad { why:"Array constructor argument has an incorrect type",at:"constructor" } }
+            for i in 0u32..a.n { regs.push(a.r(i)) }
+        }
+        return p.gather(v,regs)?
+    }
+    if v.record != 0 {
+        if args.len() != p.records[v.record-1].fields.len() { fail Bad { why:"Number of constructor parameters does not match the number of structure fields",at:"constructor" } }
+        for j in 0..args.len() {
+            if !same_type(p.records[v.record-1].fields[j].v,args[j]) { fail Bad { why:"Structure constructor arguments do not match structure fields",at:"constructor" } }
+            for i in 0u32..args[j].total() { regs.push(args[j].reg(i)) }
+        }
+        return p.gather(v,regs)?
+    }
+    for a in args { if !plain(a) { fail Bad { why:"cannot convert a ${if a.array { "array" } else if a.record != 0 { "structure" } else { "sampler" }}",at:"constructor" } } }
+    let a = args[0]
+    if args.len() == 1 && a.n == 1 && a.cols == 1 {
+        let r = p.cast(a.r(0),a.kind,v.kind)?
+        let rows = v.n/v.cols
+        for i in 0u32..v.n { regs.push(if v.cols == 1 || i%rows == i/rows { r } else { 0 }) }
+    } else if args.len() == 1 && v.cols > 1 && a.cols > 1 {
+        let rows = v.n/v.cols
+        let from = a.n/a.cols
+        for i in 0u32..v.n {
+            let c = i/rows
+            let r = i%rows
+            regs.push(if c < a.cols && r < from { a.r(c*from+r) } else if c == r { 1 } else { 0 })
+        }
+    } else {
+        for a in args {
+            if regs.len() >= v.n { fail Bad { why:"too many arguments",at:"constructor" } }
+            if v.cols > 1 && a.cols > 1 { fail Bad { why:"constructing matrix from matrix can only take one argument",at:"constructor" } }
+            for i in 0u32..a.n {
+                if regs.len() >= v.n { break }
+                regs.push(p.cast(a.r(i),a.kind,v.kind)?)
+            }
+        }
+        if regs.len() < v.n { fail Bad { why:"not enough data provided for construction",at:"constructor" } }
+    }
+    if v.n == 1 { return Val { at:regs[0],kind:v.kind } }
+    p.gather(v,regs)?
+}
+fn C.dot(mut p: C, a: Val, b: Val) -> Val fails { Bad } {
+    let sum = p.tmp(.Mul,a.r(0),b.r(0))?
+    for i in 1..a.n {
+        let term = p.tmp(.Mul,a.r(i),b.r(i))?
+        sum = p.tmp(.Add,sum,term)?
+    }
+    single(sum)
+}
+/// Products added up, or taken away: (one factor, the other, whether to subtract).
+fn C.sum(mut p: C, terms: [(u32,u32,bool)]) -> u32 fails { Bad } {
+    let out: u32 = 0
+    for i in 0..terms.len() {
+        let t = terms[i]
+        let x = p.tmp(.Mul,t.0,t.1)?
+        out = if i == 0 && !t.2 { x } else { p.tmp(if t.2 { .Sub } else { .Add },out,x)? }
+    }
+    out
+}
+fn C.vector(mut p: C, regs: [u32]) -> Val fails { Bad } {
+    p.gather(Val { at:0,n:regs.len().to_u32(),kind:FLOAT },regs)?
+}
+fn C.matrix(mut p: C, regs: [u32], size: u32, det: u32) -> Val fails { Bad } {
+    let over = p.tmp(.Div,1,det)?
+    let out: Vec<u32> = []
+    for r in regs { out.push(p.tmp(.Mul,r,over)?) }
+    p.gather(Val { at:0,n:size*size,cols:size,kind:FLOAT },out)?
+}
+/// The determinant, and the inverse if asked for.
+fn C.solve(mut p: C, m: Val, invert: bool) -> Val fails { Bad } {
+    if m.cols == 2 {
+        let det = p.sum([(m.r(0),m.r(3),false),(m.r(2),m.r(1),true)])?
+        if !invert { return single(det) }
+        let b = p.tmp(.Sub,0,m.r(1))?
+        let c = p.tmp(.Sub,0,m.r(2))?
+        return p.matrix([m.r(3),b,c,m.r(0)],2,det)?
+    }
+    if m.cols == 3 {
+        let a = p.sum([(m.r(8),m.r(4),false),(m.r(5),m.r(7),true)])?
+        let b = p.sum([(m.r(5),m.r(6),false),(m.r(8),m.r(3),true)])?
+        let c = p.sum([(m.r(7),m.r(3),false),(m.r(4),m.r(6),true)])?
+        let det = p.sum([(m.r(0),a,false),(m.r(1),b,false),(m.r(2),c,false)])?
+        if !invert { return single(det) }
+        return p.matrix([a
+            p.sum([(m.r(2),m.r(7),false),(m.r(8),m.r(1),true)])?
+            p.sum([(m.r(5),m.r(1),false),(m.r(2),m.r(4),true)])?
+            b
+            p.sum([(m.r(8),m.r(0),false),(m.r(2),m.r(6),true)])?
+            p.sum([(m.r(2),m.r(3),false),(m.r(5),m.r(0),true)])?
+            c
+            p.sum([(m.r(1),m.r(6),false),(m.r(7),m.r(0),true)])?
+            p.sum([(m.r(4),m.r(0),false),(m.r(1),m.r(3),true)])?
+        ],3,det)?
+    }
+    // Two-row minors of the first and the last two columns.
+    let pairs: [(u32,u32);6] = [(0,1),(0,2),(0,3),(1,2),(1,3),(2,3)]
+    let s = [0u32;12]
+    for i in 0..6 {
+        let (x,y) = pairs[i]
+        s[i] = p.sum([(m.r(x),m.r(4+y),false),(m.r(y),m.r(4+x),true)])?
+        s[i+6] = p.sum([(m.r(8+x),m.r(12+y),false),(m.r(8+y),m.r(12+x),true)])?
+    }
+    let det = p.sum([(s[0],s[11],false),(s[1],s[10],true),(s[2],s[9],false),(s[3],s[8],false),(s[4],s[7],true),(s[5],s[6],false)])?
+    if !invert { return single(det) }
+    let a = [0u32;16]
+    for i in 0u32..16 { a[i] = m.r(i) }
+    p.matrix([
+        p.sum([(a[5],s[11],false),(a[6],s[10],true),(a[7],s[9],false)])?
+        p.sum([(a[2],s[10],false),(a[1],s[11],true),(a[3],s[9],true)])?
+        p.sum([(a[13],s[5],false),(a[14],s[4],true),(a[15],s[3],false)])?
+        p.sum([(a[10],s[4],false),(a[9],s[5],true),(a[11],s[3],true)])?
+        p.sum([(a[6],s[8],false),(a[4],s[11],true),(a[7],s[7],true)])?
+        p.sum([(a[0],s[11],false),(a[2],s[8],true),(a[3],s[7],false)])?
+        p.sum([(a[14],s[2],false),(a[12],s[5],true),(a[15],s[1],true)])?
+        p.sum([(a[8],s[5],false),(a[10],s[2],true),(a[11],s[1],false)])?
+        p.sum([(a[4],s[10],false),(a[5],s[8],true),(a[7],s[6],false)])?
+        p.sum([(a[1],s[8],false),(a[0],s[10],true),(a[3],s[6],true)])?
+        p.sum([(a[12],s[4],false),(a[13],s[2],true),(a[15],s[0],false)])?
+        p.sum([(a[9],s[2],false),(a[8],s[4],true),(a[11],s[0],true)])?
+        p.sum([(a[5],s[7],false),(a[4],s[9],true),(a[6],s[6],true)])?
+        p.sum([(a[0],s[9],false),(a[1],s[7],true),(a[2],s[6],false)])?
+        p.sum([(a[13],s[1],false),(a[12],s[3],true),(a[14],s[0],true)])?
+        p.sum([(a[8],s[3],false),(a[9],s[1],true),(a[10],s[0],false)])?
+    ],4,det)?
+}
+/// Functions of floats, component by component.
+priv fn simple(name: str) -> Option<Op> {
+    .Some(match name {
+        "sqrt" => .Sqrt, "floor" => .Floor, "ceil" => .Ceil, "round" => .Round, "roundEven" => .RoundEven, "trunc" => .Trunc
+        "sin" => .Sin, "cos" => .Cos, "tan" => .Tan, "asin" => .Asin, "acos" => .Acos
+        "sinh" => .Sinh, "cosh" => .Cosh, "tanh" => .Tanh, "asinh" => .Asinh, "acosh" => .Acosh, "atanh" => .Atanh
+        "exp" => .Exp, "exp2" => .Exp2, "log" => .Log, "log2" => .Log2, "dFdx" => .Dx, "dFdy" => .Dy
+        _ => return .None
+    })
+}
+/// Nothing when there is no such function for these arguments.
+fn C.builtin(mut p: C, name: str, args: [Val]) -> Option<Val> fails { Bad } {
+    if args.is_empty() { return .None }
+    let a = args[0]
+    if is_sampler(a.kind) { return p.sampled(name,args)? }
+    for x in args { if !plain(x) { return .None } }
+    let b = if args.len() > 1 { args[1] } else { a }
+    let c = if args.len() > 2 { args[2] } else { a }
+    let n = args.len()
+    let same = true
+    for x in args { if x.kind != a.kind { same = false } }
+    let floats = same && a.kind == FLOAT
+    let z = single(0)
+    let one = single(1)
+    // Vectors of one size, where the later ones may be scalars.
+    let fits = (b.n == a.n || b.n == 1) && (c.n == a.n || c.n == 1)
+    let equal = b.n == a.n && c.n == a.n
+    if floats && n == 1 {
+        if simple(name) is .Some(op) { return .Some(p.op(op,a,z)?) }
+    }
+    match name {
+        "min" | "max" => {
+            if n != 2 || !same || a.kind == BOOL || !fits { return .None }
+            let low = name == "min"
+            return .Some(p.op(match a.kind {
+                FLOAT => if low { .Min } else { .Max }
+                INT => if low { .IMin } else { .IMax }
+                _ => if low { .UMin } else { .UMax }
+            },a,b)?)
+        }
+        "clamp" => {
+            if n != 3 || !same || a.kind == BOOL || !fits { return .None }
+            let lo = p.op(match a.kind { FLOAT => .Max, INT => .IMax, _ => .UMax },a,b)?
+            return .Some(p.op(match a.kind { FLOAT => .Min, INT => .IMin, _ => .UMin },lo,c)?)
+        }
+        "abs" => {
+            if n != 1 || (a.kind != FLOAT && a.kind != INT) { return .None }
+            return .Some(p.op(if a.kind == FLOAT { .Abs } else { .IAbs },a,z)?)
+        }
+        "sign" => {
+            if n != 1 { return .None }
+            if a.kind == INT { return .Some(p.op(.ISign,a,z)?) }
+            if a.kind != FLOAT { return .None }
+            let neg = p.op(.Lt,a,z)?
+            let pos = p.op(.Lt,z,a)?
+            let out = p.op(.Sub,pos,neg)?
+            out.kind = FLOAT
+            return .Some(out)
+        }
+        "lessThan" | "lessThanEqual" | "greaterThan" | "greaterThanEqual" => {
+            if n != 2 || !same || !equal || a.n == 1 || a.kind == BOOL { return .None }
+            let less = name == "lessThan" || name == "greaterThan"
+            let op: Op = match a.kind { FLOAT => if less { .Lt } else { .Le }, INT => if less { .ILt } else { .ILe }, _ => if less { .ULt } else { .ULe } }
+            return .Some(if name.starts_with("less") { p.op(op,a,b)? } else { p.op(op,b,a)? })
+        }
+        "equal" | "notEqual" => {
+            if n != 2 || !same || !equal || a.n == 1 { return .None }
+            let yes = name == "equal"
+            return .Some(p.op(if whole(a.kind) { if yes { .IEq } else { .INe } } else if yes { .Eq } else { .Ne },a,b)?)
+        }
+        "not" => { if n != 1 || a.kind != BOOL || a.n == 1 { return .None }; return .Some(p.op(.Eq,a,flag_at(0))?) }
+        "all" | "any" => {
+            if n != 1 || a.kind != BOOL || a.n == 1 { return .None }
+            let r = a.r(0)
+            for j in 1u32..a.n { r = p.tmp(if name == "all" { .Mul } else { .Max },r,a.r(j))? }
+            return .Some(flag_at(r))
+        }
+        "mix" => {
+            if n != 3 || a.n != b.n { return .None }
+            if c.kind == BOOL && a.kind == b.kind && c.n == a.n { return .Some(p.choose(c,b,a)?) }
+            if !floats || !fits { return .None }
+            let inv = p.op(.Sub,one,c)?
+            let l = p.op(.Mul,a,inv)?
+            let r = p.op(.Mul,b,c)?
+            return .Some(p.op(.Add,l,r)?)
+        }
+        "floatBitsToInt" | "floatBitsToUint" => {
+            if n != 1 || a.kind != FLOAT { return .None }
+            let v = a
+            v.lv = false
+            v.kind = if name == "floatBitsToInt" { INT } else { UINT }
+            return .Some(v)
+        }
+        "intBitsToFloat" | "uintBitsToFloat" => {
+            if n != 1 || a.kind != (if name == "intBitsToFloat" { INT } else { UINT }) { return .None }
+            let v = a
+            v.lv = false
+            v.kind = FLOAT
+            return .Some(v)
+        }
+        "unpackSnorm2x16" | "unpackUnorm2x16" | "unpackHalf2x16" => {
+            if n != 1 || a.kind != UINT || a.n != 1 { return .None }
+            let sixteen = p.integer(16,INT)?
+            let regs: Vec<u32> = []
+            for high in [false,true] {
+                let x = a.r(0)
+                if name == "unpackSnorm2x16" {
+                    if !high { x = p.tmp(.Shl,x,sixteen.at)? }
+                    x = p.tmp(.Shr,x,sixteen.at)?
+                    x = p.tmp(.ItoF,x,0)?
+                    let over = p.constant(32767.0)?
+                    x = p.tmp(.Div,x,over.at)?
+                    let low = p.constant(-1.0)?
+                    x = p.tmp(.Max,x,low.at)?
+                } else {
+                    if high { x = p.tmp(.UShr,x,sixteen.at)? }
+                    if name == "unpackHalf2x16" { x = p.tmp(.Unhalf,x,0)? }
+                    else {
+                        let low = p.integer(65535,UINT)?
+                        x = p.tmp(.And,x,low.at)?
+                        x = p.tmp(.UtoF,x,0)?
+                        let over = p.constant(65535.0)?
+                        x = p.tmp(.Div,x,over.at)?
+                    }
+                }
+                regs.push(x)
+            }
+            return .Some(p.vector(regs)?)
+        }
+        _ => {}
+    }
+    if !floats { return .None }
+    let out = match name {
+        "atan" => { if n > 2 || !equal { return .None }; p.op(if n == 1 { .Atan } else { .Atan2 },a,b)? }
+        "pow" => { if n != 2 || !equal { return .None }; p.op(.Pow,a,b)? }
+        "radians" | "degrees" => {
+            if n != 1 { return .None }
+            let f = p.constant(if name == "radians" { 0.01745329252 } else { 57.295779513 })?
+            p.op(.Mul,a,f)?
+        }
+        "fwidth" => {
+            if n != 1 { return .None }
+            let dx = p.op(.Dx,a,z)?
+            let dy = p.op(.Dy,a,z)?
+            let x = p.op(.Abs,dx,z)?
+            let y = p.op(.Abs,dy,z)?
+            p.op(.Add,x,y)?
+        }
+        "isnan" => { if n != 1 { return .None }; p.op(.Ne,a,a)? }
+        "isinf" => {
+            if n != 1 { return .None }
+            let inf = p.constant(std.f32.from_bits(0x7f800000))?
+            let x = p.op(.Abs,a,z)?
+            p.op(.Eq,x,inf)?
+        }
+        "modf" => {
+            if n != 2 || !equal { return .None }
+            p.writable(b)?
+            let t = p.op(.Trunc,a,z)?
+            let rest = p.op(.Sub,a,t)?
+            p.assign(b,t,p.mask)?
+            rest
+        }
+        "packSnorm2x16" | "packUnorm2x16" | "packHalf2x16" => {
+            if n != 1 || a.n != 2 { return .None }
+            if name == "packHalf2x16" { return .Some(Val { at:p.tmp(.Half,a.r(0),a.r(1))?,kind:UINT }) }
+            let signed = name == "packSnorm2x16"
+            let low = if signed { p.constant(-1.0)? } else { z }
+            let scale = p.constant(if signed { 32767.0 } else { 65535.0 })?
+            let lo = p.op(.Max,a,low)?
+            let cut = p.op(.Min,lo,one)?
+            let big = p.op(.Mul,cut,scale)?
+            let near = p.op(.RoundEven,big,z)?
+            let ints = p.op(.FtoI,near,z)?
+            let mask = p.integer(65535,UINT)?
+            let sixteen = p.integer(16,INT)?
+            let x = p.tmp(.And,ints.r(0),mask.at)?
+            let y = p.tmp(.Shl,ints.r(1),sixteen.at)?
+            Val { at:p.tmp(.Or,x,y)?,kind:UINT }
+        }
+        "matrixCompMult" => { if n != 2 || a.cols == 1 || a.n != b.n || a.cols != b.cols { return .None }; p.op(.Mul,a,b)? }
+        "transpose" => {
+            if n != 1 || a.cols == 1 { return .None }
+            let rows = a.n/a.cols
+            let regs: Vec<u32> = []
+            for j in 0u32..a.n { regs.push(a.r((j%a.cols)*rows+j/a.cols)) }
+            p.gather(Val { at:0,n:a.n,cols:rows,kind:FLOAT },regs)?
+        }
+        "inverse" | "determinant" => {
+            if n != 1 || a.cols < 2 || a.cols*a.cols != a.n { return .None }
+            p.solve(a,name == "inverse")?
+        }
+        "outerProduct" => {
+            if n != 2 || a.n > 4 || b.n > 4 || a.n == 1 || b.n == 1 || a.cols != 1 || b.cols != 1 { return .None }
+            let regs: Vec<u32> = []
+            for j in 0u32..a.n*b.n { regs.push(p.tmp(.Mul,a.r(j%a.n),b.r(j/a.n))?) }
+            p.gather(Val { at:0,n:a.n*b.n,cols:b.n,kind:FLOAT },regs)?
+        }
+        "faceforward" => {
+            if n != 3 || !equal { return .None }
+            let d = p.dot(c,b)?
+            let cond = p.op(.Lt,d,z)?
+            let negative = p.op(.Sub,z,a)?
+            p.choose(cond,a,negative)?
+        }
+        "reflect" => {
+            if n != 2 || !equal { return .None }
+            let d = p.dot(a,b)?
+            let twice = p.op(.Add,d,d)?
+            let amount = p.op(.Mul,twice,b)?
+            p.op(.Sub,a,amount)?
+        }
+        "refract" => {
+            if n != 3 || a.n != b.n || c.n != 1 { return .None }
+            let d = p.dot(a,b)?
+            let d2 = p.op(.Mul,d,d)?
+            let eta2 = p.op(.Mul,c,c)?
+            let sine = p.op(.Sub,one,d2)?
+            let factor = p.op(.Mul,eta2,sine)?
+            let k = p.op(.Sub,one,factor)?
+            let root = p.op(.Sqrt,k,z)?
+            let cond = p.op(.Lt,k,z)?
+            let proj = p.op(.Mul,c,d)?
+            let strength = p.op(.Add,proj,root)?
+            let incident = p.op(.Mul,c,a)?
+            let normal = p.op(.Mul,strength,b)?
+            let through = p.op(.Sub,incident,normal)?
+            let nothing = through
+            nothing.at = p.alloc(through.n)?.at
+            p.choose(cond,nothing,through)?
+        }
+        "dot" => { if n != 2 || !equal { return .None }; p.dot(a,b)? }
+        "length" | "distance" | "normalize" => {
+            if n != (if name == "distance" { 2u64 } else { 1u64 }) || !equal { return .None }
+            let d = if name == "distance" { p.op(.Sub,a,b)? } else { a }
+            let len = p.dot(d,d)?
+            let root = p.op(.Sqrt,len,z)?
+            if name == "normalize" { p.op(.Div,a,root)? } else { root }
+        }
+        "inversesqrt" => { if n != 1 { return .None }; let root = p.op(.Sqrt,a,z)?; p.op(.Div,one,root)? }
+        "fract" => { if n != 1 { return .None }; let fl = p.op(.Floor,a,z)?; p.op(.Sub,a,fl)? }
+        "mod" => {
+            if n != 2 || !fits { return .None }
+            let f = p.op(.Div,a,b)?
+            let fl = p.op(.Floor,f,z)?
+            let m = p.op(.Mul,b,fl)?
+            p.op(.Sub,a,m)?
+        }
+        "step" => {
+            if n != 2 || (a.n != b.n && a.n != 1) { return .None }
+            let out = p.op(.Le,a,b)?
+            out.kind = FLOAT
+            out
+        }
+        "smoothstep" => {
+            if n != 3 || a.n != b.n || (c.n != a.n && a.n != 1) { return .None }
+            let num = p.op(.Sub,c,a)?
+            let den = p.op(.Sub,b,a)?
+            let f = p.op(.Div,num,den)?
+            let lo = p.op(.Max,f,z)?
+            let t = p.op(.Min,lo,one)?
+            let t2 = p.op(.Mul,t,t)?
+            let three = p.constant(3.0)?
+            let twice = p.op(.Add,t,t)?
+            let rest = p.op(.Sub,three,twice)?
+            p.op(.Mul,t2,rest)?
+        }
+        "cross" => {
+            if n != 2 || a.n != 3 || b.n != 3 { return .None }
+            let regs: Vec<u32> = []
+            for i in 0u32..3 { regs.push(p.sum([(a.r((i+1)%3),b.r((i+2)%3),false),(a.r((i+2)%3),b.r((i+1)%3),true)])?) }
+            p.vector(regs)?
+        }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+/// `texture` and its relatives, by the parts of their names.
+fn C.sampled(mut p: C, name: str, args: [Val]) -> Option<Val> fails { Bad } {
+    let s = args[0]
+    if s.array { return .None }
+    let kind = sampler_kind(s.kind)
+    let dims: u32 = if kind.slot == 0 { 2 } else { 3 }
+    let unit = s.r(0)
+    if name == "textureSize" {
+        if args.len() != 2 || args[1].kind != INT || args[1].n != 1 { return .None }
+        let n: u32 = if kind.slot >= 2 { 3 } else { 2 }
+        let v = p.alloc(n)?
+        v.kind = INT
+        let k = p.s.lookups.len().to_u32()
+        p.s.lookups.push(Lookup { slot:kind.slot,unit,lod:args[1].r(0) })
+        p.emit(.Size,v.at,0,0,k)?
+        return .Some(v)
+    }
+    if args.len() < 2 { return .None }
+    let old = name.starts_with("texture2D") || name.starts_with("textureCube")
+    if old {
+        if p.es3 || kind.shadow || kind.kind != FLOAT || kind.slot != (if name.starts_with("texture2D") { 0u32 } else { 1u32 }) { return .None }
+    } else if !name.starts_with("texture") && !name.starts_with("texelFetch") { return .None }
+    let fetch = name.starts_with("texelFetch")
+    let rest = if fetch { name[10..] } else if name.starts_with("texture2D") { name[9..] } else if name.starts_with("textureCube") { name[11..] } else { name[7..] }
+    let proj = rest.starts_with("Proj")
+    if proj { rest = rest[4..] }
+    let lod = rest.starts_with("Lod")
+    if lod { rest = rest[3..] }
+    let grad = !lod && rest.starts_with("Grad")
+    if grad { rest = rest[4..] }
+    let offset = !old && rest.starts_with("Offset")
+    if offset { rest = rest[6..] }
+    if !(rest == "" || (old && rest == "EXT" && (lod || grad))) { return .None }
+    if fetch && (proj || lod || grad || kind.shadow || kind.slot == 1) { return .None }
+    if (proj && (kind.slot == 1 || kind.slot == 3)) || (offset && kind.slot == 1) { return .None }
+    let at = args[1]
+    if at.kind != (if fetch { INT } else { FLOAT }) || at.cols != 1 || at.array { return .None }
+    // What the reference is, and what divides.
+    let want: u32 = dims+(if kind.shadow { 1 } else { 0 })+(if proj { 1 } else { 0 })
+    if !(at.n == want || (proj && kind.slot == 0 && !kind.shadow && at.n == 4)) { return .None }
+    let look = Lookup { slot:kind.slot,shadow:kind.shadow,kind:kind.kind,unit }
+    let regs: Vec<u32> = []
+    for j in 0u32..3 { regs.push(if j < dims { at.r(j) } else { 0 }) }
+    let compare = if kind.shadow { at.r(dims) } else { 0 }
+    if proj {
+        let by = at.r(at.n-1)
+        for j in 0u32..dims { regs[j] = p.tmp(.Div,regs[j],by)? }
+        if kind.shadow { compare = p.tmp(.Div,compare,by)? }
+    }
+    look.compare = compare
+    // Three registers in a row.
+    look.at = p.alloc(3)?.at
+    for j in 0u32..3 { p.emit(.Mov,look.at+j,regs[j],0,0)? }
+    let next: u64 = 2
+    if lod || fetch {
+        if args.len() <= next || args[next].n != 1 || args[next].kind != (if fetch { INT } else { FLOAT }) { return .None }
+        look.how = if fetch { 3 } else { 1 }
+        look.lod = args[next].r(0)
+        next += 1
+    }
+    if grad {
+        if args.len() < next+2 { return .None }
+        let n: u32 = if kind.slot == 0 || kind.slot == 3 { 2 } else { 3 }
+        look.how = 2
+        for q in 0..2 {
+            let d = args[next+q]
+            if d.n != n || d.kind != FLOAT { return .None }
+            let r = p.alloc(3)?.at
+            for j in 0u32..n { p.emit(.Mov,r+j,d.r(j),0,0)? }
+            if q == 0 { look.dx = r } else { look.dy = r }
+        }
+        next += 2
+    }
+    if offset {
+        let n: u32 = if kind.slot == 2 { 3 } else { 2 }
+        if args.len() <= next || args[next].n != n || args[next].kind != INT { return .None }
+        if !p.fixed(args[next]) { fail Bad { why:"Texture offset must be a constant expression",at:base.own(name) } }
+        for j in 0u32..n {
+            let x = p.s.seed[args[next].r(j)].to_bits().to_i32()
+            if x < -8 || x > 7 { fail Bad { why:"Texture offset value out of valid range",at:base.own(name) } }
+            look.offset[j] = x
+        }
+        next += 1
+    }
+    if args.len() > next {
+        if look.how != 0 || args[next].kind != FLOAT || args[next].n != 1 || p.s.vertex { return .None }
+        look.lod = args[next].r(0)
+        next += 1
+    }
+    if args.len() != next { return .None }
+    let v = p.alloc(4)?
+    v.kind = kind.kind
+    v.prec = s.prec
+    let k = p.s.lookups.len().to_u32()
+    p.s.lookups.push(look)
+    p.emit(.Sample,v.at,0,0,k)?
+    if kind.shadow { v.n = 1 }
+    .Some(v)
+}

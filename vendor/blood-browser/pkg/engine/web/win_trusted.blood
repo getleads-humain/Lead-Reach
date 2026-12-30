@@ -1,0 +1,87 @@
+/// Trusted types: https://w3c.github.io/trusted-types/. Policies and their values; csp_trusted.blood demands them.
+namespace web
+
+pub struct TrustedHTML { priv text: str = "" }
+pub struct TrustedScript { priv text: str = "" }
+pub struct TrustedScriptURL { priv text: str = "" }
+pub struct TrustedTypePolicy {
+    priv name: str = ""
+    priv html: js.Value = js.UNDEFINED
+    priv script: js.Value = js.UNDEFINED
+    priv url: js.Value = js.UNDEFINED
+}
+pub fn TrustedTypePolicy.trace(p: TrustedTypePolicy, mut m: Trace) { for v in [p.html, p.script, p.url] { m.value(v) } }
+
+pub fn WindowOrWorkerGlobalScope_trusted_types(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_TRUSTED_TYPE_POLICY_FACTORY) }
+
+pub fn TrustedHTML_to_string(rt: js.Runtime, this: Handle) -> str { rt.host.slots.trusted_html.at[this.ix].text.clone() }
+pub fn TrustedHTML_to_json(rt: js.Runtime, this: Handle) -> str { TrustedHTML_to_string(rt, this) }
+pub fn TrustedScript_to_string(rt: js.Runtime, this: Handle) -> str { rt.host.slots.trusted_script.at[this.ix].text.clone() }
+pub fn TrustedScript_to_json(rt: js.Runtime, this: Handle) -> str { TrustedScript_to_string(rt, this) }
+pub fn TrustedScriptURL_to_string(rt: js.Runtime, this: Handle) -> str { rt.host.slots.trusted_script_url.at[this.ix].text.clone() }
+pub fn TrustedScriptURL_to_json(rt: js.Runtime, this: Handle) -> str { TrustedScriptURL_to_string(rt, this) }
+
+pub fn TrustedTypePolicyFactory_create_policy(mut rt: js.Runtime, name: str, options: TrustedTypePolicyOptions) -> Handle fails { js.Throw } {
+    check_policy_name(mut rt, name)?
+    let h = add_trusted_type_policy(mut rt, TrustedTypePolicy { name: base.own(name), html: options.create_html, script: options.create_script, url: options.create_script_url })
+    if name == "default" { let v = wrap_trusted_type_policy(mut rt, h); let root = rt.root(v); rt.host.platform.realm.default_policy = .Some(root) }
+    h
+}
+pub fn TrustedTypePolicyFactory_is_html(rt: js.Runtime, v: js.Value) -> bool { v.is_object() && unwrap(rt, v).cls == CLS_TRUSTED_HTML }
+pub fn TrustedTypePolicyFactory_is_script(rt: js.Runtime, v: js.Value) -> bool { v.is_object() && unwrap(rt, v).cls == CLS_TRUSTED_SCRIPT }
+pub fn TrustedTypePolicyFactory_is_script_url(rt: js.Runtime, v: js.Value) -> bool { v.is_object() && unwrap(rt, v).cls == CLS_TRUSTED_SCRIPT_URL }
+pub fn TrustedTypePolicyFactory_empty_html(mut rt: js.Runtime) -> Handle { add_trusted_html(mut rt, TrustedHTML {}) }
+pub fn TrustedTypePolicyFactory_empty_script(mut rt: js.Runtime) -> Handle { add_trusted_script(mut rt, TrustedScript {}) }
+pub fn TrustedTypePolicyFactory_default_policy(rt: js.Runtime) -> js.Value { if rt.host.platform.realm.default_policy is .Some(r) { rt.rooted(r) } else { js.NULL } }
+
+pub fn TrustedTypePolicyFactory_get_attribute_type(tag: str, attribute: str, element_ns: Option<str>, attr_ns: Option<str>) -> Option<str> {
+    let t = lower(tag)
+    let a = lower(attribute)
+    let ns = attr_ns ?? ""
+    if a.starts_with("on") {
+        let known = (element_ns ?? "") is "" | "http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg" | "http://www.w3.org/1998/Math/MathML"
+        return if ns == "" && known && handler_attribute(a[2..]) { .Some("TrustedScript") } else { .None }
+    }
+    if element_ns is .Some(x) { if x.ends_with("/svg") { return if t == "script" && a == "href" { .Some("TrustedScriptURL") } else { .None } } }
+    if ns != "" { return .None }
+    match "$t.$a" {
+        "iframe.srcdoc" => .Some("TrustedHTML")
+        "script.src" | "embed.src" | "object.data" | "object.codebase" => .Some("TrustedScriptURL")
+        _ => .None
+    }
+}
+pub fn TrustedTypePolicyFactory_get_property_type(tag: str, property: str, element_ns: Option<str>) -> Option<str> {
+    let _ = element_ns
+    if property is "innerHTML" | "outerHTML" { return .Some("TrustedHTML") }
+    let t = lower(tag)
+    match "$t.$property" {
+        "iframe.srcdoc" => .Some("TrustedHTML")
+        "script.text" | "script.innerText" | "script.textContent" => .Some("TrustedScript")
+        "script.src" | "embed.src" | "object.data" => .Some("TrustedScriptURL")
+        _ => .None
+    }
+}
+
+pub fn TrustedTypePolicy_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.trusted_type_policy.at[this.ix].name.clone() }
+priv fn policy_text(mut rt: js.Runtime, this: Handle, f: js.Value, method: str, input: str, more: Vec<js.Value>) -> str fails { js.Throw } {
+    if !f.is_object() { fail rt.type_error("Policy ${TrustedTypePolicy_name(rt, this)}'s TrustedTypePolicyOptions did not specify a '$method' member.") }
+    let args: Vec<js.Value> = [rt.str(input)]
+    for v in more { args.push(v) }
+    let v = rt.call(f, js.UNDEFINED, args)?
+    if v.is_nullish() { "" } else { rt.to_text(v)? }
+}
+pub fn TrustedTypePolicy_create_html(mut rt: js.Runtime, this: Handle, input: str, more: Vec<js.Value>) -> Handle fails { js.Throw } {
+    let f = rt.host.slots.trusted_type_policy.at[this.ix].html
+    let text = policy_text(mut rt, this, f, "createHTML", input, more)?
+    add_trusted_html(mut rt, TrustedHTML { text })
+}
+pub fn TrustedTypePolicy_create_script(mut rt: js.Runtime, this: Handle, input: str, more: Vec<js.Value>) -> Handle fails { js.Throw } {
+    let f = rt.host.slots.trusted_type_policy.at[this.ix].script
+    let text = policy_text(mut rt, this, f, "createScript", input, more)?
+    add_trusted_script(mut rt, TrustedScript { text })
+}
+pub fn TrustedTypePolicy_create_script_url(mut rt: js.Runtime, this: Handle, input: str, more: Vec<js.Value>) -> Handle fails { js.Throw } {
+    let f = rt.host.slots.trusted_type_policy.at[this.ix].url
+    let text = policy_text(mut rt, this, f, "createScriptURL", input, more)?
+    add_trusted_script_url(mut rt, TrustedScriptURL { text })
+}

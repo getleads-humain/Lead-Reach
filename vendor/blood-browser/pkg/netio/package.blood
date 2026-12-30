@@ -1,0 +1,15 @@
+/// The I/O thread: sockets, TLS, HTTP, proxies, cookies, cache, files. The only package that
+/// touches the network. It shares the namespace `net` with the protocol (`pkg/net`), and lives
+/// apart from it so that the engine, which uses the protocol, still holds no capability.
+Package {
+    name: "netio"
+    caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler]
+    deps: [
+        Dep { name: "net" }
+        Dep { name: "base" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls12", caps: [.Fs] }
+        Dep { name: "brotli", source: .Blood }
+    ]
+}

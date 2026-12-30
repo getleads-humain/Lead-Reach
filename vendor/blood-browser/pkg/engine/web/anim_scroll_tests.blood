@@ -1,0 +1,64 @@
+namespace web
+
+test "scroll timeline: progress tracks scroll range, not wall time" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='height:100px;overflow:auto'><div id=b style='height:500px'></div></div>")
+    assert run(mut rt, """
+        var t = new ScrollTimeline({source:a}), x = b.animate({opacity:[0,1]}, {timeline:t, fill:'both'});
+        [x.timeline===t, t.source===a, t.axis, t.currentTime.unit].join()
+        """) == "true,true,block,percent"
+    run_frame(mut rt, [], 16.0)
+    assert run(mut rt, "a.scrollTop=200; [t.currentTime.value,x.currentTime.value,getComputedStyle(b).opacity].join()") == "50,50,0.5"
+    run_frame(mut rt, [], 1000.0)
+    assert run(mut rt, "getComputedStyle(b).opacity") == "0.5"
+    assert motion_due(rt) is .None
+    assert run(mut rt, "a.scrollTop = 100; getComputedStyle(b).opacity") == "0.25"
+    assert run(mut rt, "new ScrollTimeline({source:null}).currentTime") == "null"
+}
+
+test "scroll timeline: CSS scroll() uses the nearest scroll container" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><style>
+        @keyframes fade { from {opacity:0} to {opacity:1} }
+        #a {height:100px;overflow:auto}
+        #b {height:500px;animation:fade auto linear both;animation-timeline:scroll()}
+        </style><div id=a><div id=b></div></div>
+        """)
+    assert run(mut rt, "a.scrollTop=300; b.getAnimations()[0].timeline.source===a") == "true"
+    run_frame(mut rt, [], 16.0)
+    assert run(mut rt, "getComputedStyle(b).opacity") == "0.75"
+}
+
+test "scroll timeline: ready does not need a preceding geometry read" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='height:100px;overflow:auto'><div id=b style='height:500px'></div></div>")
+    assert run(mut rt, """
+        var ready = false;
+        b.animate({opacity:[0,1]}, {timeline:new ScrollTimeline({source:a})}).ready.then(() => ready=true);
+        ready
+        """) == "false"
+    assert motion_due(rt) is .Some(_)
+    run_frame(mut rt, [], 16.0)
+    assert run(mut rt, "ready") == "true"
+    assert motion_due(rt) is .None
+}
+
+test "scroll timeline: a picture of the page shows where scrolling has it, not its end" {
+    let p = input_page("<style>@keyframes fade{to{opacity:0}}#a{height:100px;overflow:auto}#b{height:500px}#b,#c{animation:fade auto linear both;animation-timeline:scroll()}#c{position:fixed}</style><div id=a><div id=b></div></div><div id=c>x</div><div style='height:3000px'></div>")?
+    defer p.close()
+    p.host.cssom.motion = .Finish
+    let _ = p.evaluate("a.scrollTop=100")?
+    p.finish_for_export(deadline_in(1000))
+    assert std.f32.abs(drawn_opacity(mut p, "b") - 0.75) < 0.01
+    assert drawn_opacity(mut p, "c") == 1.0
+}
+priv fn drawn_opacity(mut p: Page, id: str) -> f32 {
+    p.host.ensure_layout()
+    let name = p.host.doc.atoms.intern(id)
+    let n = p.host.doc.by_id(p.host.doc.root, name)
+    p.host.view.styles.pool[style_of(p.host, n)].opacity
+}

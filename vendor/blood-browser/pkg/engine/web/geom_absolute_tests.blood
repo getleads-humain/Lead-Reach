@@ -1,0 +1,24 @@
+namespace web
+
+test "auto margins centre overflowing positioned content only across the block axis" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><style>
+          #clip{position:relative;width:200px;height:120px;overflow:hidden}
+          #photo{position:absolute;width:280px;height:160px;inset:0;margin:auto}
+        </style><div id=clip><img id=photo></div>
+        """)
+    assert run(mut rt, """
+        function centered(x,y){
+          const a=clip.getBoundingClientRect(), b=photo.getBoundingClientRect(), s=getComputedStyle(photo);
+          return b.left-a.left===x && b.top-a.top===y &&
+                 s.marginTop===y+'px' && s.marginLeft===x+'px' &&
+                 s.marginBottom===(-40-y)+'px' && s.marginRight===(-80-x)+'px'
+        }
+        centered(0,-20)
+        """) == "true"
+    assert run(mut rt,"clip.style.direction='rtl'; centered(-80,-20)") == "true"
+    assert run(mut rt,"clip.style.writingMode='vertical-rl'; centered(-40,-40)") == "true"
+    assert run(mut rt,"clip.style.direction='ltr'; centered(-40,0)") == "true"
+}

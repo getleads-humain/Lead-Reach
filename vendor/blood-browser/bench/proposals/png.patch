@@ -1,0 +1,18 @@
+diff --git a/pkg/app/render.blood b/pkg/app/render.blood
+index 06bf8b8..c5097c1 100644
+--- a/pkg/app/render.blood
++++ b/pkg/app/render.blood
+@@ -149,3 +149,3 @@ priv fn shoot(mut page: web.Page, job: Job) -> Output fails { web.LoadError } {
+     if o.transparent { web.unpremultiply(mut px) }
+-    if job.format is .Png && px.len() + h.to_u64() > 268_435_456 {
++    if job.format is .Png {
+         let body = tall_png(w, h, move px)
+@@ -156,6 +156,6 @@ priv fn shoot(mut page: web.Page, job: Job) -> Output fails { web.LoadError } {
+     let quality = if job.quality < 1 { 1 } else if job.quality > 100 { 100 } else { job.quality }
+-    let made = try { if job.format is .Png { image.png_encode(img)? } else { image.jpeg_encode(img, quality)? } }
++    let made = try image.jpeg_encode(img, quality)
+     page.host.clock.mark("encode")
+     match move made {
+-        .Ok(bytes) => Output { content_type: if job.format is .Png { "image/png" } else { "image/jpeg" }, body: move bytes, width: w, height: h }
++        .Ok(bytes) => Output { content_type: "image/jpeg", body: move bytes, width: w, height: h }
+         .Err(e) => fail web.LoadError { kind: .Unsupported, message: "the picture could not be encoded" }

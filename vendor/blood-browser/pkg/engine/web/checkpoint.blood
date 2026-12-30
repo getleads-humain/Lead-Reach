@@ -1,0 +1,162 @@
+namespace web
+
+/// Restrict snapshots to a single settled document with no outstanding
+/// external work. Never fork the multithreaded page process or copy an IO
+/// handle. The browser context and effects outside the page stay live.
+/// A document without scripts has no heap until something asks for one.
+/// Make it now, as a Runtime command would, so the page can be copied.
+pub fn Page.prepare_checkpoint(mut p: Page) {
+    if p.top == 0 && p.host.at == 0 && p.host.documents() == 1 && p.runtimes.is_empty_linear() {
+        if p.open_heap(0) is .Some(h) { p.close_heap(h) }
+    }
+}
+
+pub fn Page.checkpoint_ready(p: Page) -> bool { p.checkpoint_blocker() == "" }
+
+/// Why the page cannot be copied now, or "" when it can.
+pub fn Page.checkpoint_blocker(p: Page) -> str {
+    let h: view Host = p.host
+    if p.top != 0 || h.at != 0 || h.documents() != 1 || !h.tops.is_empty() { return "more than one document" }
+    if !p.active.is_empty_linear() { return "a script is running" }
+    if h.active != 0 || h.awaited.is_some() { return "requests in flight" }
+    if h.unsettled { return "page did not settle" }
+    if h.closing { return "document is closing" }
+    if h.view.pending != 0 { return "rendering pending" }
+    if !(h.view.phase is .Complete) { return "document not complete" }
+    if !h.loads.is_empty() { return "loads in flight" }
+    if !h.bound.is_empty() || !h.backlog.is_empty() { return "network events pending" }
+    if !h.scheduler.micro.is_empty() { return "pending microtasks" }
+    if !h.platform.workers.is_empty() || !h.services.registrations.is_empty() { return "workers" }
+    if !h.network.persistent.is_empty() { return "open connections" }
+    if h.doc.nodes.len() > 100_000 { return "document too large" }
+    if p.runtimes.len_linear() != 1 { return "no single heap" }
+    let rt: view js.Runtime = p.runtimes[0]
+    if !rt.peer_heaps.is_empty_linear() { return "shared heaps" }
+    if !rt.frames.is_empty() { return "a script is running" }
+    if rt.out_of_memory || rt.live_bytes + rt.metadata_bytes >= 64 * 1024 * 1024 { return "heap too large" }
+    ""
+}
+
+priv fn copy_document(move source: Host, move heap: js.Runtime, since: u64, move host: Host, move dummy: Host, mut p: Page, restore: bool) {
+    let original_heaps = Vec.new_linear<js.Runtime>()
+    let copies = Vec.new_linear<js.Runtime>()
+    js.copy_checkpoint(move heap, move dummy, mut original_heaps, mut copies)
+    host.tools.database_revision = source.tools.database_revision
+    host.o = source.o.clone()
+    host.doc = source.doc.clone()
+    host.network = source.network.clone()
+    host.services = source.services.clone()
+    host.work = source.work.clone()
+    host.canvases = source.canvases.clone()
+    host.platform = source.platform.clone()
+    host.html_api = source.html_api.clone()
+    host.view = source.view.clone()
+    host.parked = source.parked.clone()
+    host.journals = source.journals.clone()
+    host.came = source.came.clone()
+    host.carry = source.carry.clone()
+    host.window_names = source.window_names.clone()
+    host.clusters = source.clusters.clone()
+    host.images = source.images.clone()
+    host.image_ix = source.image_ix.clone()
+    host.pictures = source.pictures.clone()
+    source.paint_cache.forget_scene()
+    host.paint_cache = source.paint_cache.clone()
+    host.db = source.db.clone()
+    host.font = source.font.clone()
+    host.notes = source.notes.clone()
+    host.rejection_counts = source.rejection_counts.clone()
+    host.scheduler = source.scheduler.clone()
+    host.cssom = source.cssom.clone()
+    host.clock = source.clock.clone()
+    if restore {
+        p.saved.push_linear(Frozen { host: move source, heaps: move original_heaps, since, loader: "" })
+        switch_host(mut p.host, mut host)
+        p.host.observation = host.observation
+        frame_exchange(mut copies, mut p.runtimes)
+        // Profiler intervals stay live across restore. Keep pending hits for
+        // surviving functions, but never reuse hits from discarded slots.
+        frame_exchange(mut p.runtimes[0].coverage_hits, mut copies[0].coverage_hits)
+        let functions = p.runtimes[0].funcs.len()
+        if p.runtimes[0].coverage_hits.len() > functions { p.runtimes[0].coverage_hits.truncate(functions) }
+        let t = now()
+        let elapsed = t.saturating_sub(since)
+        for alarm in mut p.host.scheduler.alarms { alarm.at = alarm.at.saturating_add(elapsed) }
+        let callbacks = p.host.view.scripts.callbacks.len()
+        for i in 0..callbacks {
+            p.host.view.scripts.callbacks.with_value_mut(i, { mut timer =>
+                if timer.kind is .Idle && timer.timeout != std.u64.MAX {
+                    timer.timeout = timer.timeout.saturating_add(elapsed)
+                }
+            })
+        }
+        p.host.quiet_since = t
+        p.host.quiet_two_since = t
+        discard_frozen(Frozen { loader: "", since, host: move host, heaps: move copies })
+    } else {
+        frame_exchange(mut source, mut p.host)
+        source.close()
+        frame_exchange(mut p.runtimes, mut original_heaps)
+        original_heaps.drain_with { move item => item.close() }
+        p.saved.push_linear(Frozen { loader: "", since, host: move host, heaps: move copies })
+    }
+}
+
+pub fn Page.drop_checkpoint(mut p: Page) {
+    while move (try p.saved.pop_linear()) is .Ok(old) { discard_frozen(move old) }
+}
+
+pub fn Page.save_checkpoint(mut p: Page) -> bool {
+    if !p.checkpoint_ready() { return false }
+    p.drop_checkpoint()
+    let a = Host.offline() ?? return false
+    let b = Host.offline() catch { _ => { a.close(); return false } }
+    let dummy = Host.offline() catch { _ => { a.close(); b.close(); return false } }
+    let heaps = Vec.new_linear<js.Runtime>()
+    frame_exchange(mut heaps, mut p.runtimes)
+    let .Ok(rt) = move (try heaps.pop_linear()) else {
+        dummy.close(); a.close(); b.close()
+        heaps.drain_with { move item => item.close() }
+        return false
+    }
+    heaps.drain_with { move item => item.close() }
+    frame_exchange(mut dummy, mut p.host)
+    copy_document(move dummy, move rt, now(), move a, move b, mut p, false)
+    true
+}
+
+pub fn Page.checkpoint_database_changed(p: Page) -> bool {
+    !p.saved.is_empty_linear() && p.saved[0].host.tools.database_revision != p.host.tools.database_revision
+}
+
+/// The live page options stay outside a checkpoint, but its layout, styles
+/// and media query results were computed for the options it was saved with.
+pub fn Page.checkpoint_options_changed(p: Page) -> bool {
+    if p.saved.is_empty_linear() { return false }
+    let old: view PageOptions = p.saved[0].host.o
+    let o: view PageOptions = p.host.o
+    !(old.width == o.width && old.height == o.height && old.scale == o.scale && old.screen.w == o.screen.w &&
+        old.screen.h == o.screen.h && old.phone == o.phone && old.dark == o.dark && old.reduced_motion == o.reduced_motion &&
+        old.more_contrast == o.more_contrast && old.forced_colors == o.forced_colors && old.less_transparency == o.less_transparency &&
+        old.less_data == o.less_data && old.gamut == o.gamut && old.print == o.print && old.pointing == o.pointing &&
+        old.scripts == o.scripts && old.visuals == o.visuals && old.styles == o.styles)
+}
+
+pub fn Page.restore_checkpoint(mut p: Page) -> bool {
+    if p.saved.is_empty_linear() || p.checkpoint_database_changed() || p.checkpoint_options_changed() || !p.checkpoint_ready() { return false }
+    let a = Host.offline() ?? return false
+    let b = Host.offline() catch { _ => { a.close(); return false } }
+    let images = Vec.new_linear<Frozen>()
+    frame_exchange(mut images, mut p.saved)
+    let .Ok(saved) = move (try images.pop_linear()) else {
+        a.close(); b.close()
+        images.drain_with { move item => discard_frozen(move item) }
+        return false
+    }
+    images.drain_with { move item => discard_frozen(move item) }
+    let .Ok(rt) = move (try saved.heaps.pop_linear()) else { a.close(); b.close(); discard_frozen(move saved); return false }
+    let Frozen { host: source, heaps: original, since: started, .. } = move saved
+    original.drain_with { move item => item.close() }
+    copy_document(move source, move rt, started, move a, move b, mut p, true)
+    true
+}

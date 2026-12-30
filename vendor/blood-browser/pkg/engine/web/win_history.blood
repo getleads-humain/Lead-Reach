@@ -1,0 +1,265 @@
+namespace web
+
+priv struct WinNavigation {
+    /// `history.state`, once read.
+    state: Option<js.Root> = .None
+    /// Objects of the Navigation API by the id of their entry: nav_history.blood.
+    faces: Vec<(str, js.Root)> = []
+    burst_start: u64 = 0
+    burst: u32 = 0
+}
+
+pub struct Location { priv ancestors: js.Value = js.UNDEFINED }
+pub fn Location.trace(l: Location, mut m: Trace) { m.value(l.ancestors) }
+pub fn Window_origin(rt: js.Runtime) -> str { frame_origin(rt.host, rt.host.at) }
+
+/// Frame access already enters the target heap. Keep exactly one Location
+/// per heap; a retired browsing context retains its URL but cannot navigate.
+pub fn Window_location(mut rt: js.Runtime) -> js.Value {
+    sync_world(mut rt)
+    if rt.host.bindings.singletons.lookup(CLS_LOCATION) is .Some(v) { return v }
+    let h = add_location(mut rt, Location {})
+    let v = wrap_location(mut rt, h)
+    rt.pin_host_prototype(v)
+    rt.define_flags(v, js.sym.AT_TO_PRIMITIVE, js.UNDEFINED, 0)
+    rt.define_flags(v, js.sym.VALUE_OF, rt.proto(js.F_OBJECT_VALUE_OF), 0)
+    let _ = rt.root(v)
+    rt.host.bindings.singletons.insert(CLS_LOCATION,v)
+    v
+}
+pub fn Document_location(mut rt: js.Runtime, this: base.NodeId) -> js.Value {
+    if this == rt.host.doc.root && !rt.host.view.retired { Window_location(mut rt) } else { js.NULL }
+}
+pub fn Window_history(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_HISTORY) }
+
+pub struct DOMStringList { pub values: Vec<str> = [] }
+pub fn DOMStringList_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.dom_string_list.at[this.ix].values.len().to_u32() }
+pub fn DOMStringList_item(rt: js.Runtime, this: Handle, i: u32) -> Option<str> { rt.host.slots.dom_string_list.at[this.ix].values.get_cloned(i.to_u64()) }
+pub fn DOMStringList_contains(rt: js.Runtime, this: Handle, s: str) -> bool { rt.host.slots.dom_string_list.at[this.ix].values.contains(s) }
+
+pub fn Location_ancestor_origins(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let old = rt.host.slots.location.at[this.ix].ancestors
+    if old.is_object() {
+        if rt.host.view.retired {
+            let r = unwrap(rt,old)
+            if r.cls == CLS_DOM_STRING_LIST { rt.host.slots.dom_string_list.at[r.ix].values.clear() }
+        }
+        return old
+    }
+    let values: Vec<str> = []
+    if !rt.host.view.retired {
+        let ix = rt.host.view.parent
+        for depth in 0u32..MAX_FRAME_DEPTH {
+            if ix == NO_SLOT || ix == rt.host.at || ix >= rt.host.parked.len() { break }
+            values.push(frame_origin(rt.host,ix))
+            ix = rt.host.parked[ix].view.parent
+        }
+    }
+    let list = add_dom_string_list(mut rt, DOMStringList { values: move values })
+    let obj = wrap_dom_string_list(mut rt, list)
+    rt.host.slots.location.at[this.ix].ancestors = obj
+    obj
+}
+
+priv fn location_field(url: str, field: str) -> str {
+    if field == "href" { return base.own(url) }
+    let u = std.url.parse(url) catch { std.Malformed {} => return "" }
+    match field {
+        "origin" => u.origin()
+        "protocol" => "${u.scheme}:"
+        "host" => if u.port is .Some(p) { "${u.host}:$p" } else { u.host.clone() }
+        "hostname" => u.host.clone()
+        "port" => if u.port is .Some(p) { "$p" } else { "" }
+        "pathname" => u.path.clone()
+        "search" => if u.query is .Some(q) && !q.is_empty() { "?$q" } else { "" }
+        "hash" => if u.fragment is .Some(f) && !f.is_empty() { "#$f" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn doc_location_href(d: dom.Document) -> str { location_field(d.url, "href") }
+pub fn Location_href(rt: js.Runtime, this: Handle) -> str { location_field(rt.host.doc.url, "href") }
+priv fn doc_location_protocol(d: dom.Document) -> str { location_field(d.url, "protocol") }
+pub fn Location_protocol(rt: js.Runtime, this: Handle) -> str { location_field(rt.host.doc.url, "protocol") }
+priv fn doc_location_host(d: dom.Document) -> str { location_field(d.url, "host") }
+pub fn Location_host(rt: js.Runtime, this: Handle) -> str { location_field(rt.host.doc.url, "host") }
+priv fn doc_location_hostname(d: dom.Document) -> str { location_field(d.url, "hostname") }
+pub fn Location_hostname(rt: js.Runtime, this: Handle) -> str { location_field(rt.host.doc.url, "hostname") }
+priv fn doc_location_port(d: dom.Document) -> str { location_field(d.url, "port") }
+pub fn Location_port(rt: js.Runtime, this: Handle) -> str { location_field(rt.host.doc.url, "port") }
+priv fn doc_location_pathname(d: dom.Document) -> str { location_field(d.url, "pathname") }
+pub fn Location_pathname(rt: js.Runtime, this: Handle) -> str { location_field(rt.host.doc.url, "pathname") }
+priv fn doc_location_search(d: dom.Document) -> str { location_field(d.url, "search") }
+pub fn Location_search(rt: js.Runtime, this: Handle) -> str { location_field(rt.host.doc.url, "search") }
+priv fn doc_location_hash(d: dom.Document) -> str { location_field(d.url, "hash") }
+pub fn Location_hash(rt: js.Runtime, this: Handle) -> str { location_field(rt.host.doc.url, "hash") }
+priv fn doc_location_origin(d: dom.Document) -> str { location_field(d.url, "origin") }
+pub fn Location_origin(rt: js.Runtime, this: Handle) -> str { location_field(rt.host.doc.url, "origin") }
+
+priv fn history_write(mut rt: js.Runtime, move url: str, data: js.Value, replace: bool) fails { js.Throw } {
+    let graph = WireGraph {}
+    if !data.is_null() { let _ = wire_encode(mut rt, mut graph, data, 0)? }
+    journal_write(mut rt.host, url, if data.is_null() { .None } else { .Some(move graph) }, replace)
+    rt.host.view.restore = .None
+    drop_state(mut rt)
+    rt.host.platform.realm.nav.state = .Some(rt.root(data))
+    rt.host.doc.url = move url
+    rt.host.view.scripts.moves = rt.host.view.scripts.moves.wrapping_add(1)
+}
+
+priv fn hash_event(mut rt: js.Runtime, old: str) {
+    let url = rt.host.doc.url.clone()
+    let x = old.find("#") ?? old.len()
+    let y = url.find("#") ?? url.len()
+    if old[x..] == url[y..] { return }
+    let e = rt.new_object()
+    win_text(mut rt, e, "oldURL", old)
+    win_text(mut rt, e, "newURL", url)
+    win_event(mut rt, rt.global(), "hashchange", e)
+}
+
+priv fn navigate_location(mut rt: js.Runtime, s: str, replace: bool) fails { js.Throw } {
+    let .Some(url) = rt.host.resolve(s) else { fail win_error(mut rt, "SyntaxError", "'$s' is not a valid URL.") }
+    if is_script_url(url) {
+        let here = rt.host.at
+        send_script_url(mut rt.host, here, url)
+        return
+    }
+    let instead = replace || !rt.host.view.load_over
+    let kind: NavigationType = if instead || url == rt.host.doc.url { .Replace } else { .Push }
+    if fragment_only(rt.host.doc.url, url) {
+        let _ = navigate_turn(mut rt, NavAsk { kind, url, same: true, hash: true })?
+        return
+    }
+    if is_unloading(rt.host, rt.host.at) { return }
+    if navigate_turn(mut rt, NavAsk { kind, url: url.clone() })? { leave_for(mut rt, url, if instead { .Replace } else { .Auto }, navigation_source(rt.host)) }
+}
+
+/// Commit cross-document navigations only through the page loader.
+priv fn leave_for(mut rt: js.Runtime, move url: str, how: Arrival, source: NavigationSource) {
+    // A real navigation takes the place of `javascript:` ones that haven't run.
+    rt.host.view.script_urls.clear()
+    rt.host.view.refresh = .Some((0.0, move url, source.clone()))
+    rt.host.view.arrival = how
+    rt.host.view.initiator = source.doc
+}
+/// `location.reload()` and `history.go(0)`.
+priv fn reload_document(mut rt: js.Runtime) {
+    // A lazy frame that hasn't loaded yet has nothing to load again: it still comes when it's near.
+    if rt.host.view.retired || rt.host.view.asleep || is_unloading(rt.host, rt.host.at) { return }
+    let url = rt.host.doc.url.clone()
+    if !(navigate_turn(mut rt, NavAsk { kind: .Reload, url: url.clone() }) ?? false) { return }
+    rt.host.view.refresh = .Some((0.0, move url, navigation_source(rt.host)))
+    rt.host.view.arrival = .Reload
+}
+
+priv fn set_location(mut rt: js.Runtime, this: Handle, field: str, s: str, replace: bool) fails { js.Throw } {
+    if rt.host.view.retired { return }
+    if field == "href" { navigate_location(mut rt, s, replace)?; return }
+    let current = rt.host.doc.url.clone()
+    if field == "protocol" {
+        let raw = s.replace("\t","").replace("\n","").replace("\r","")
+        let end = raw.find(":") ?? raw.len()
+        if end == 0 { fail win_error(mut rt,"SyntaxError","Empty URL scheme") }
+        for i in 0..end {
+            let b = raw.byte(i)
+            if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') { continue }
+            if i > 0 && ((b >= '0' && b <= '9') || b is '+' | '.' | '-') { continue }
+            fail win_error(mut rt, "SyntaxError", "Invalid URL scheme")
+        }
+    }
+    let u = std.url.parse(current) catch { std.Malformed {} => return }
+    // Unlike URL.hash, the Location setter keeps an empty fragment.
+    if field == "hash" && s.is_empty() {
+        let n = current.find("#") ?? return
+        navigate_location(mut rt,"${current[..n]}#",replace)?
+        return
+    }
+    let .Some(dest) = url_edit(u, field, s) else { return }
+    if dest.text == current { return }
+    navigate_location(mut rt, dest.text, replace)?
+}
+pub fn Location_assign(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"href",s,false)? }
+pub fn Location_replace(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"href",s,true)? }
+pub fn Location_reload(mut rt: js.Runtime, this: Handle) {
+    reload_document(mut rt)
+}
+pub fn Location_set_href(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"href",s,false)? }
+pub fn Location_set_protocol(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"protocol",s,false)? }
+pub fn Location_set_host(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"host",s,false)? }
+pub fn Location_set_hostname(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"hostname",s,false)? }
+pub fn Location_set_port(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"port",s,false)? }
+pub fn Location_set_pathname(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"pathname",s,false)? }
+pub fn Location_set_search(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"search",s,false)? }
+pub fn Location_set_hash(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } { set_location(mut rt,this,"hash",s,false)? }
+
+pub fn History_length(rt: js.Runtime) -> u32 { journal_length(rt.host) }
+pub fn History_state(mut rt: js.Runtime) -> js.Value { current_state(mut rt) }
+pub fn History_scroll_restoration(rt: js.Runtime) -> ScrollRestoration {
+    if rt.host.view.manual_scroll { .Manual } else { .Auto }
+}
+pub fn History_set_scroll_restoration(mut rt: js.Runtime, mode: ScrollRestoration) {
+    rt.host.view.manual_scroll = mode is .Manual
+    if mode is .Manual { rt.host.view.scroll_pending = .None }
+}
+
+/// Ignore a burst once the document has requested 200 changes in ten
+/// seconds. Validate the arguments first: throttling must not suppress a
+/// cloning exception, a security check, or observable getter calls.
+priv fn history_allowed(mut nav: WinNavigation) -> bool {
+    let now = std.perf.now_ns()
+    if now < nav.burst_start || now-nav.burst_start >= 10_000_000_000 {
+        nav.burst_start = now
+        nav.burst = 0
+    }
+    if nav.burst >= 200 { return false }
+    nav.burst += 1
+    true
+}
+
+priv fn history_refused(mut rt: js.Runtime, url: str) -> js.Throw {
+    let origin = Window_origin(rt)
+    let here = rt.host.doc.url.clone()
+    win_error(mut rt, "SecurityError", "A history state object with URL '$url' cannot be created in a document with origin '$origin' and URL '$here'.")
+}
+priv fn update_state(mut rt: js.Runtime, data: js.Value, url: Option<str>, replace: bool) fails { js.Throw } {
+    if rt.host.view.retired { fail win_error(mut rt,"SecurityError","Inactive document") }
+    let state = clone_value(mut rt, data)?
+    let to = rt.host.doc.url.clone()
+    if url is .Some(s) && !s.is_empty() {
+        let .Some(dest) = rt.host.resolve(s) else { fail history_refused(mut rt, s) }
+        let a = std.url.parse(to) catch { std.Malformed {} => fail history_refused(mut rt, s) }
+        let b = std.url.parse(dest) catch { std.Malformed {} => fail history_refused(mut rt, s) }
+        if a.scheme != b.scheme || a.userinfo != b.userinfo || a.host != b.host || a.port != b.port ||
+            (a.scheme != "http" && a.scheme != "https" && (a.path != b.path || a.query != b.query)) {
+            fail history_refused(mut rt, dest)
+        }
+        to = dest.clone()
+    }
+    if history_allowed(mut rt.host.platform.realm.nav) {
+        let _ = navigate_turn(mut rt, NavAsk { kind: if replace { .Replace } else { .Push }, url: move to, same: true, classic: state })?
+        if rt.host.tools.on && rt.host.tools.events.len() < 10000 {
+            rt.host.tools.events.push(.History { doc: rt.host.at, url: rt.host.doc.url.clone() })
+        }
+    }
+}
+pub fn History_push_state(mut rt: js.Runtime, data: js.Value, unused: str, url: Option<str>) fails { js.Throw } {
+    update_state(mut rt, data, url, false)?
+}
+pub fn History_replace_state(mut rt: js.Runtime, data: js.Value, unused: str, url: Option<str>) fails { js.Throw } {
+    update_state(mut rt, data, url, true)?
+}
+pub fn History_back(mut rt: js.Runtime) fails { js.Throw } { History_go(mut rt, -1)? }
+pub fn History_forward(mut rt: js.Runtime) fails { js.Throw } { History_go(mut rt, 1)? }
+pub fn History_go(mut rt: js.Runtime, delta: i32) fails { js.Throw } {
+    if rt.host.view.retired { fail win_error(mut rt,"SecurityError","Inactive document") }
+    if !history_allowed(mut rt.host.platform.realm.nav) { return }
+    if delta == 0 { reload_document(mut rt); return }
+    win_job(mut rt, 3, [js.Value.int(delta)], 0)
+}
+
+priv fn traverse_history(mut rt: js.Runtime, delta: i32) {
+    let window = rt.host.window_of(rt.host.at)
+    let by = rt.host.at
+    rt.host.travel(window, delta.to_i64(), by)
+}

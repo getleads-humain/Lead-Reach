@@ -1,0 +1,392 @@
+namespace js
+
+test "native realm, interned keys and tracing" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.key("length").bits == js.sym.LENGTH.bits
+    assert rt.key("slice").bits == js.sym.SLICE.bits
+    let a = rt.new_array([TRUE, NULL])
+    let k = rt.key("test")
+    let o = rt.new_object()
+    rt.define(o, k, a)
+    let r = rt.root(o)
+    rt.collect()
+    assert rt.get(o, k)? == a
+    assert rt.get(a, Key.index(1))? == NULL
+    assert rt.get(a, js.sym.LENGTH)? == Value.int(2)
+    assert rt.delete(o, k)?
+    assert !rt.has(o, k)?
+    rt.unroot(r)
+    rt.collect()
+    let err = rt.get_str(rt.global(), "RangeError")?
+    let s = rt.str("big")
+    let v = rt.construct(err, [s])?
+    assert rt.format_uncaught(v) == "RangeError: big"
+}
+
+test "strings and dense growth" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let a = rt.new_array([])
+    let root = rt.root(a)
+    for i in 0u32..10000 { rt.array_push(a, Value.uint(i.to_u64())) }
+    rt.collect()
+    for i in 0u32..10000 { assert rt.get(a, Key.index(i))?.as_int() == i.to_i32() }
+    let text = rt.str("abc🌐")
+    let b = rt.str("🐕")
+    let c = rt.concat(text, b)?
+    assert rt.to_utf8(c) == "abc🌐🐕"
+    rt.unroot(root)
+}
+
+test "iterators use live lengths and string code points" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let a = rt.new_array([FALSE, NULL])
+    let it = rt.iterate(a)?
+    assert rt.step(it)? is .Some(x) && x == FALSE
+    rt.set(a, js.sym.LENGTH, Value.int(1))?
+    assert rt.step(it)?.is_none()
+    let text = rt.str("abcd🌏")
+    let items = rt.iterate_to_vec(text)?
+    assert items.len() == 5
+    assert rt.str_len(items[4]) == 2
+}
+
+priv fn echo_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    if id == 1 {
+        let yes = rt.arg(a, 0)
+        let no = rt.arg(a, 1)
+        let _ = rt.call(yes, UNDEFINED, [TRUE]) ?? UNDEFINED
+        let _ = rt.call(no, UNDEFINED, [FALSE]) ?? UNDEFINED
+    }
+    rt.ret = rt.arg(a, 0)
+    true
+}
+
+test "Promise jobs survive GC, assimilate thenables once, and handle rejection" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let m = rt.add_mod(NativeMod { f: echo_dispatch })
+    let yes = rt.new_native(m, 0, "echo", 1)
+    let thenable = rt.new_object()
+    let f = rt.new_native(m, 1, "then", 2)
+    rt.define(thenable, js.sym.THEN, f)
+    let p = rt.new_promise()
+    let q = rt.then(p, yes, UNDEFINED)
+    rt.resolve(p, thenable)
+    rt.reject(p, NULL)
+    rt.collect()
+    assert rt.hidden(q, 0).bits == 0
+    rt.run_jobs()?
+    assert rt.hidden(q, 1) == TRUE
+    let bad = rt.new_promise()
+    rt.resolve(bad, bad)
+    assert rt.unhandled.len() == 1
+    let _ = rt.then(bad, UNDEFINED, yes)
+    assert rt.unhandled.len() == 0
+}
+
+priv const POINT: [Def; 2] = [
+    Def { name: "x", id: 1, kind: .Getter }
+    Def { name: "visit", id: 2, len: 1 }
+]
+
+priv fn install_point(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: point_mod })
+    let proto = rt.new_object()
+    rt.install(proto, m, POINT)
+    rt.set_tag(proto, "Point")
+    let ctor = rt.new_ctor(m, 0, "Point", 1, proto)
+    rt.define_global("Point", ctor)
+}
+
+priv fn point_mod(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = point(mut rt, id, Args { base, argc }) catch {
+        Throw { v } => { return rt.threw(v) }
+    }
+    rt.ret = result
+    true
+}
+
+priv fn point(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let arg = rt.arg(a, 0)
+    let k = rt.key("_x")
+    if id == 0 {
+        if rt.new_target.is_undefined() { fail rt.type_error("Point needs new") }
+        let x = rt.to_number(arg)?
+        let proto = rt.proto_from_new_target(P_OBJECT)?
+        let o = rt.new_object_with(proto, CLASS_OBJECT, 0)
+        rt.define(o, k, Value.num(x))
+        let label = rt.str("temporary")
+        let sym = rt.new_symbol(label)
+        let key = rt.to_key(sym)?
+        rt.set(o, key, label)?
+        let _ = rt.delete(o, key)?
+        return o
+    }
+    let receiver = rt.this(a)
+    let obj = rt.to_object(receiver)?
+    let x = rt.get(obj, k)?
+    if id == 1 { return x }
+    let value = rt.call(arg, receiver, [x])?
+    let s = rt.to_string(value)?
+    let it = rt.iterate(s)?
+    let letters = rt.new_array([])
+    while rt.step(it)? is .Some(c) { rt.array_push(letters, c) }
+    let p = rt.new_promise()
+    rt.resolve(p, letters)
+    return p
+}
+
+test "documented Point module" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    install_point(mut rt)
+    let ctor = rt.get_str(rt.global(), "Point")?
+    let s = rt.str("42")
+    let o = rt.construct(ctor, [s])?
+    assert rt.get_str(o, "x")? == Value.int(42)
+    let m = rt.add_mod(NativeMod { f: echo_dispatch })
+    let echo = rt.new_native(m, 0, "echo", 1)
+    let visit = rt.key("visit")
+    let p = rt.invoke(o, visit, [echo])?
+    assert rt.length_of(rt.hidden(p, 1))? == 2
+}
+
+test "Promise combinators preserve input order, adoption and finally" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("let {promise,resolve}=Promise.withResolvers(); let x='';Promise.all([promise,2]).finally(()=>x+='!').then(v=>x+=v.join('')); resolve(1)", "all")?
+    rt.collect()
+    rt.run_jobs()?
+    let v = rt.eval_script("x", "result")?
+    assert rt.to_utf8(v) == "!12"
+    let _ = rt.eval_script("Promise.any([Promise.reject(3),Promise.reject(4)]).catch(e=>x=e.errors.join(''))", "any")?
+    rt.run_jobs()?
+    let y = rt.eval_script("x", "result")?
+    assert rt.to_utf8(y) == "34"
+}
+
+test "collections run inside a script, its callbacks and its jobs" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_heap_limit(33_554_432)
+    // Each of these makes several times the limit in garbage, in one call from outside.
+    let churn = "let keep=[]; function churn(){for(let i=0;i<400000;i++)({a:[i],b:i});keep.push({v:keep.length})}"
+    let _ = rt.eval_script("$churn churn(); (function(){churn()}).call(this); churn.apply(null,[]); churn(...[]); churn.bind(1)(); eval('churn()')", "a")?
+    let _ = rt.eval_script("Promise.resolve().then(churn).then(churn); (async()=>{await 1; churn(); await 2; churn()})()", "b")?
+    rt.run_jobs()?
+    let v = rt.eval_script("keep.map(x=>x.v).join()", "c")?
+    assert rt.to_utf8(v) == "0,1,2,3,4,5,6,7,8,9" && rt.gc_count > 5
+}
+
+test "a script can catch running out of stack and go on" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // Frames of an unoptimized build are several times larger.
+    rt.max_depth = 200
+    let v = rt.eval_script("let n=0; function f(){n++; f()} let e; try{f()}catch(x){e=x} (e instanceof RangeError)+','+(n>1000)", "a")?
+    assert rt.to_utf8(v) == "true,true" && !rt.terminated
+    let w = rt.eval_script("let m=0; function g(){m++; [1].forEach(g)} try{g()}catch(x){e=x} String(e)+','+(m>90)", "b")?
+    assert rt.to_utf8(w) == "RangeError: Maximum call stack size exceeded,true"
+}
+
+test "the error of a limit says which limit" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_heap_limit(16_777_216)
+    let text = try { let _ = rt.eval_script("let a=[]; for(;;) a.push([1])", "a")?; "" } catch { Throw { v } => rt.format_uncaught(v) }
+    assert text.starts_with("RangeError: JavaScript heap limit exceeded") && rt.terminated
+}
+
+test "strict tail chains shuffle changing arguments without clobbering caller" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.max_stack = 256
+    assert rt.eval_script("'use strict';function a(n,x){return n ? b(n-1,x,1) : x}function b(n,x,y){return a(n,x+y)} function f(x){return a(500,x)+x} f(4)", "tail")? == Value.int(508)
+}
+
+test "keyed promise results have null prototypes, preserve symbol keys and settle in enumeration order" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("let p=Promise.withResolvers(),k=Symbol(),o;Promise.allKeyed({x:p.promise,b:2,[k]:3}).then(r=>o=r); p.resolve(1)", "keyed")?
+    rt.collect()
+    rt.run_jobs()?
+    assert rt.eval_script("Object.keys(o).join('')==='xb' && o[k]===3 && Object.getPrototypeOf(o)===null", "result")? == TRUE
+    assert rt.eval_script("let q=Promise.resolve(); Promise.try(()=>q)===q", "identity")? == TRUE
+}
+
+test "garbage goes while natives wait for the scripts they called" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_heap_limit(33_554_432)
+    let churn = "function churn(){for(let i=0;i<400000;i++)({a:[i],b:'x'+i})}"
+    // The callbacks sit in natives that hold values of their own, one inside the other.
+    let v = rt.eval_script("$churn let s='ab'+1; let r=[1,2].map(x=>{churn();return {x}});
+        let t='a-b'.replace(/[ab]/g,m=>{churn();return m+s});
+        let o={get p(){churn();return [t]},toString(){churn();return 'o'}};
+        let u=[3,1,2].sort((a,b)=>{if(a==3)churn();return a-b});
+        let w=[1].reduce((a,x)=>[0].map(()=>{churn();return a+x})[0],t);
+        JSON.stringify([r,t,o.p,u,w,''+o])", "nested")?
+    assert rt.to_utf8(v) == "[[{\"x\":1},{\"x\":2}],\"aab1-bab1\",[\"aab1-bab1\"],[1,2,3],\"aab1-bab11\",\"o\"]"
+    // Forty turns that leave a megabyte each.
+    let sum = rt.eval_script("let k=0;function some(x){for(let i=0;i<9000;i++)({a:[i],b:'x'+i});k++;return {x}}
+        let q=Array(40).fill(0); q.forEach(some); q.map(some); q.filter(some); q.flatMap(some); q.some(x=>!some(x)); q.reduce(some,0);
+        Array.from({length:40},some); Array.from(q,some); q.values().forEach(some); let n=k; q.toSorted(some); [n,k>n].join()", "turns")?
+    assert rt.to_utf8(sum) == "360,true"
+    assert rt.gc_count > 8 && rt.young.is_empty() && rt.entry.level == 0
+    rt.collect()
+    assert rt.live_bytes < 4_000_000
+}
+
+test "reduce callbacks service pending collection after rooting their arguments" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_heap_limit(rt.live_bytes + 32_000_000)
+    let source = """
+        let first,last,escaped;
+        let a=Array(2000).fill(0);
+        let r=a.reduce((acc, _, i)=>{
+            let live={i};
+            if (!i) first=live;
+            last=live; escaped=live;
+            // Spread allocates while the reduce native retains its accumulator.
+            return [...acc, live];
+        }, []);
+        [r.length,first.i,last.i,escaped===last,r[0]===first,r[1999]===last].join(',')
+    """
+    let v = rt.eval_script(source, "reduce-rooted")?
+    assert rt.to_utf8(v) == "2000,0,1999,true,true,true"
+    // The mirrored direction, a nested callback and an exception must retain normal semantics.
+    let controls = rt.eval_script("""
+        let n=0;
+        let x=[1,2,3].reduceRight((a,v)=>[...a,v],[]);
+        let y=[1].reduce((a,v)=>[...a,...[v].map(x=>x+1)],[]);
+        try{[1].reduce(()=>{throw 7},0)}catch(e){n=e}
+        x.join('')+','+y.join('')+','+n
+    """, "reduce-controls")?
+    assert rt.to_utf8(controls) == "321,2,7"
+}
+
+test "a root of another heap reads as undefined and can't free anything here" {
+    let a = Runtime.new()?
+    defer a.close()
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 5000 {}
+    let b = Runtime.new()?
+    defer b.close()
+    let old = a.root(Value.int(1))
+    let new = b.root(Value.int(2))
+    assert old.ix == new.ix && a.rooted(old) == Value.int(1) && b.rooted(new) == Value.int(2)
+    assert !b.owns(old) && b.rooted(old) == UNDEFINED
+    b.unroot(old)
+    assert b.rooted(new) == Value.int(2) && b.rooted(Root { ix: new.ix }) == Value.int(2)
+}
+
+test "the shared ThrowTypeError intrinsic is frozen, not its callers" {
+    verify_script("""
+        const get = (o,k) => Object.getOwnPropertyDescriptor(o,k).get;
+        const f = get(Function.prototype,'caller');
+        const args = (function(){'use strict';return arguments})();
+        [f===get(args,'callee'),Object.isFrozen(f),Reflect.defineProperty(f,'name',{value:'x'}),
+         Reflect.deleteProperty(f,'length'),Reflect.deleteProperty(Function.prototype,'caller')].join()
+        """, "true,true,false,false,true")?
+}
+
+test "native allocation leaves GC fuel empty for the next loop edge" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_heap_limit(16_777_216)
+    let v = rt.eval_script("let n=0; for(let i=0;i<80;i++){new Uint8Array(1_000_000);n++} n", "native-loop-gc")?
+    assert v == Value.int(80) && rt.gc_count > 0 && !rt.terminated
+    let text = rt.eval_script("let s='x'.repeat(100_000);for(let i=0;i<500;i++)s.toUpperCase();'done'", "native-string-loop-gc")?
+    assert rt.to_utf8(text) == "done" && !rt.terminated
+}
+
+test "spreading into a fresh array preserves iterator and hole behavior" {
+    verify_script("""
+        const a=[0,1,2,3,4,5,6,7,8,9];
+        Object.defineProperty(a, 2, {get(){a.length=4;return 12}});
+        [...a,42].join()
+    """, "0,1,12,3,42")?
+    verify_script("""
+        const a=[0,,2,3,4,5,6,7,8,9];
+        const b=[...a,10];
+        a[Symbol.iterator]=function*(){yield 11};
+        [b.length,1 in b,b[1]===undefined,b[10],...[...a,12]].join()
+    """, "11,true,true,10,11,12")?
+}
+
+test "bound reduce callbacks service pending collection after unwrapping" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_heap_limit(rt.live_bytes + 16_777_216)
+    let v = rt.eval_script("""
+        function append(offset, acc, value, i) {
+            return [...acc, {n:this.bias+offset+i}];
+        }
+        const bound=append.bind({bias:4},2).bind(null);
+        const result=Array(3500).fill(0).reduce(bound,[]);
+        [result.length,result[0].n,result[3499].n].join(',')
+    """, "bound-reduce")?
+    assert rt.to_utf8(v) == "3500,6,3505"
+    assert rt.gc_count > 0 && !rt.terminated
+}
+
+test "unnamed immediate primitive scripts do not retain units" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let start = rt.units.len()
+    assert rt.eval_script("1", "")? == Value.int(1)
+    assert rt.eval_script("-0", "")? != Value.int(0)
+    assert rt.eval_script("'text'", "")?.is_string()
+    assert rt.eval_script("true", "")? == TRUE
+    assert rt.eval_script("null", "")? == NULL
+    assert rt.units.len() == start + 1
+    rt.host.view.debug_evals = true
+    assert rt.eval_script("2", "")? == Value.int(2)
+    rt.host.view.debug_evals = false
+    rt.host.tools.recording_coverage = true
+    assert rt.eval_script("3", "")? == Value.int(3)
+    rt.host.tools.recording_coverage = false
+    rt.origin_row = 4
+    assert rt.eval_script("4", "")? == Value.int(4)
+    assert rt.eval_script("5//# sourceURL=visible.js", "")? == Value.int(5)
+    assert rt.units.len() == start + 5
+    assert (try rt.eval_script("let =", "")).is_err()
+    assert rt.eval_script("globalThis.side=(globalThis.side||0)+1", "")? == Value.int(1)
+    assert rt.eval_script("side", "")? == Value.int(1)
+    assert rt.units.len() == start + 7
+}
+
+test "unnamed immediate strings check heap limits after materializing" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let padding = std.text.repeat("x", 65536)
+    let input = "'$padding'"
+    // Parsing the source is permitted; the materialized result is not.
+    rt.set_heap_limit(rt.live_bytes + rt.debt + 1024)
+    assert input.len() < rt.heap_limit
+    let result = try rt.eval_script(input, "")
+    assert result.is_err() && rt.terminated
+}
+
+test "unnamed immediate literals check the deadline without forcing a second RSS sample" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    // Start between ordinary clock and RSS samples. A tiny literal should
+    // leave the countdown running, not start a new sampling interval.
+    rt.set_deadline(std.perf.now_ns() + 10_000_000_000)
+    rt.unweighed = 8
+    rt.weighed = std.perf.heap_bytes()
+    assert rt.eval_script("1", "")? == Value.int(1)
+    assert rt.unweighed < 8
+    // The entry poll skips the clock at 8. The result check may not.
+    rt.set_deadline(std.perf.now_ns() - 1)
+    rt.unweighed = 8
+    rt.weighed = std.perf.heap_bytes()
+    let result = try rt.eval_script("1", "")
+    assert result.is_err() && rt.terminated
+}

@@ -1,0 +1,29 @@
+namespace css
+
+test "a computed gradient says the colour that currentcolor stands for" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    d.append(d.root, a)
+    d.append(a, b)
+    d.set_attr(a, base.atom.STYLE, "color:red; background:radial-gradient(circle,currentColor 1px,transparent 0); mask-image:url(m.svg), linear-gradient(currentcolor,blue)")
+    // What is inherited follows the colour of the child.
+    d.set_attr(b, base.atom.STYLE, "color:lime; background-image:inherit; border-image-source:linear-gradient(color-mix(in srgb,currentcolor 50%,blue),currentcolor)")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s,a,.None,"background-image") == "radial-gradient(circle, rgb(255, 0, 0) 1px, rgba(0, 0, 0, 0) 0px)"
+    assert computed_text(s,a,.None,"mask-image") == "url(\"m.svg\"), linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))"
+    assert computed_text(s,b,.None,"background-image") == "radial-gradient(circle, rgb(0, 255, 0) 1px, rgba(0, 0, 0, 0) 0px)"
+    assert computed_text(s,b,.None,"border-image-source") == "linear-gradient(color(srgb 0 0.5 0.5), rgb(0, 255, 0))"
+}
+
+test "a computed gradient keeps a current colour that sRGB cannot hold" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    d.set_attr(a, base.atom.STYLE, "color:color(display-p3 1 0 0); background-image:linear-gradient(currentcolor,white)")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s,a,.None,"color") == "color(display-p3 1 0 0)"
+    assert computed_text(s,a,.None,"background-image") == "linear-gradient(color(display-p3 1 0 0), rgb(255, 255, 255))"
+}

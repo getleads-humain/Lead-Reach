@@ -1,0 +1,162 @@
+namespace app
+
+priv const PROVIDERS:str = "anthropic openai gemini openrouter compatible ollama llama.cpp"
+
+priv struct Provider {
+    name:str
+    base:str
+    model:str
+    key:str
+    /// messages (Anthropic), responses (OpenAI) or chat (everyone else).
+    wire:str
+    /// Where the key is read from, and why this provider was chosen.
+    env:str
+    why:str
+}
+
+priv fn agent_env(k:str) -> str needs { std.sys.Env } { std.sys.Env.var(k) ?? "" }
+
+priv fn agent_provider_name(key:str) -> str {
+    match lower_ascii(key) {
+        "llama" | "llamacpp" => "llama.cpp"
+        "openai-compatible" | "custom" => "compatible"
+        "google" => "gemini"
+        _ => lower_ascii(key)
+    }
+}
+
+priv fn provider_of(opts:AgentOptions) -> Provider needs { std.sys.Env } fails { ApiError } {
+    if opts.no_llm { fail bad("Model disabled. Use explicit /commands.") }
+    let name = agent_provider_name(opts.provider)
+    let why = "selected"
+    if name == "" { name = agent_provider_name(agent_env("BLOOD_BROWSER_PROVIDER")); why = "from BLOOD_BROWSER_PROVIDER" }
+    if name == "" {
+        why = "found in the environment"
+        if opts.endpoint != "" || agent_env("OPENAI_BASE_URL") != "" { name = "compatible" }
+        else if agent_env("ANTHROPIC_API_KEY") != "" { name = "anthropic" }
+        else if agent_env("OPENAI_API_KEY") != "" { name = "openai" }
+        else if agent_env("GEMINI_API_KEY") != "" || agent_env("GOOGLE_API_KEY") != "" { name = "gemini" }
+        else if agent_env("OPENROUTER_API_KEY") != "" { name = "openrouter" }
+        else if agent_env("OLLAMA_HOST") != "" { name = "ollama" }
+        else if agent_env("LLAMA_CPP_BASE_URL") != "" { name = "llama.cpp" }
+        else { fail bad("No model is set up. Put a key such as ANTHROPIC_API_KEY or OPENAI_API_KEY in the environment, or start a local server and choose /provider ollama or /provider llama.cpp. Slash commands work without a model.") }
+    }
+    let api = match name {
+        "anthropic" => ("ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","https://api.anthropic.com/v1","claude-opus-5-6")
+        "openai" => ("OPENAI_API_KEY","OPENAI_BASE_URL","https://api.openai.com/v1","gpt-6.2-sol")
+        "gemini" => ("GEMINI_API_KEY","GEMINI_BASE_URL","https://generativelanguage.googleapis.com/v1beta/openai","gemini-helium")
+        "openrouter" => ("OPENROUTER_API_KEY","OPENROUTER_BASE_URL","https://openrouter.ai/api/v1","openrouter/auto")
+        "compatible" => ("OPENAI_API_KEY","OPENAI_BASE_URL","","")
+        "ollama" => ("OLLAMA_API_KEY","OLLAMA_HOST","http://127.0.0.1:11434/v1","llama3.2")
+        "llama.cpp" => ("LLAMA_CPP_API_KEY","LLAMA_CPP_BASE_URL","http://127.0.0.1:8080/v1","local")
+        _ => fail bad("Use --provider $PROVIDERS")
+    }
+    let key = agent_env(api.0)
+    if key == "" && name == "gemini" { key = agent_env("GOOGLE_API_KEY") }
+    if key.contains("\n") || key.contains("\r") { fail bad("Malformed provider key") }
+    let url = opts.endpoint.clone()
+    if url == "" { url = agent_env(api.1) }
+    if url == "" { url = api.2.clone() }
+    if url == "" { fail bad("Specify a --base-url for this provider.") }
+    while url.ends_with("/") { url = base.own(url[..url.len()-1]) }
+    let parsed = std.url.parse(url) ?? fail bad("Invalid --base-url")
+    if parsed.query.is_some() || !parsed.userinfo.is_empty() || url.contains("#") { fail bad("Provide the endpoint prefix without credentials, queries or fragments.") }
+    if parsed.path == "/" { url.push("/v1") }
+    let model = opts.model.clone()
+    if model == "" { model = agent_env("BLOOD_BROWSER_MODEL") }
+    if model == "" { model = api.3.clone() }
+    if key == "" && !is_loopback_name(parsed.host) && name != "compatible" { fail bad("Set ${api.0} in the environment. Never paste keys into the prompt.") }
+    Provider { name:name.clone(),base:url,model,key,why:why.clone(),
+        env:if name == "gemini" && agent_env(api.0) == "" { "GOOGLE_API_KEY" } else { api.0.clone() },
+        wire:if name == "anthropic" { "messages" } else if name == "openai" { "responses" } else { "chat" } }
+}
+
+priv fn model_request(p:Provider,payload:str,timeout:u64) -> net.Request {
+    let path = if payload == "" { "models" } else if p.wire == "chat" { "chat/completions" } else { p.wire.clone() }
+    let headers:Vec<net.Header> = [net.Header { name:"content-type",value:"application/json" }]
+    if p.wire == "messages" {
+        headers.push(net.Header { name:"anthropic-version",value:"2023-06-01" })
+        if p.key != "" { headers.push(net.Header { name:"x-api-key",value:p.key.clone() }) }
+    } else if p.key != "" { headers.push(net.Header { name:"authorization",value:"Bearer ${p.key}" }) }
+    net.Request { url:"${p.base}/$path",method:if payload == "" { "GET" } else { "POST" },body:std.bytes.of_str(payload),headers,
+        timeout_ms:timeout,cache:.NoStore,redirect:.Error,credentials:.Omit,stream:true }
+}
+
+priv fn agent_models(opts:AgentOptions,signals:std.sys.SignalWatcher) -> str needs { std.sys.Host,std.tasks.Tasks } fails { ApiError } {
+    if opts.no_llm { return "Available providers: $PROVIDERS" }
+    let provider = provider_of(opts)?
+    let req = model_request(provider,"",opts.timeout)
+    let reply = agent_http(req,signals,opts.timeout,false,true,"Asking ${provider.name}")
+    if reply.error != "" { fail bad(provider_fault(provider,reply)) }
+    let body = std.json.Value.parse(reply.body) ?? fail bad("Expected a JSON model list")
+    let models = j_at(body,"data")
+    let ids:Vec<str> = []
+    for i in 0..models.len() {
+        if models.at_view(i) is .Some(m) { ids.push(agent_safe(j_str(m,"id"))) }
+    }
+    if ids.is_empty() { fail bad("Provider returned no models; specify --model explicitly") }
+    std.text.join(ids,"\n")
+}
+
+/// Say what to do next. Never a key, and a reply body only if it helps.
+priv fn provider_fault(p:Provider,reply:ModelAnswer) -> str {
+    if reply.status < 300 { return if reply.status == 0 && reply.error.starts_with("Could not reach") { "Could not reach ${p.name} at ${p.base}. Is it running, and is the address right?" } else { reply.error.clone() } }
+    let said = if reply.body == "" { "" } else { " It said: ${tool_mask(reply.body,[p.key.clone()])}" }
+    let advice = match reply.status {
+        401 | 403 => if p.key == "" { "${p.name} wants a key. Set ${p.env} in the environment." } else { "${p.name} refused the key in ${p.env}, or it has no access to ${p.model}." }
+        404 => "${p.name} doesn't know the model ${p.model} at ${p.base}. Try --list-models, then /model NAME."
+        402 | 429 => "${p.name} says the limit or quota is used up. Wait, or choose another /model."
+        x if x >= 500 => "${p.name} is having trouble. Try again shortly."
+        _ => "${p.name} refused the request."
+    }
+    "Provider HTTP ${reply.status}: $advice$said"
+}
+
+priv fn agent_search(mut a:Agent,origins:Vec<str>,signals:std.sys.SignalWatcher,args:std.json.Value) -> ToolResult needs { std.sys.Host,std.tasks.Tasks } {
+    let engine = a.opts.search.clone()
+    let query = j_str(args,"query")
+    if query == "" { return tool_bad("A search query is required.") }
+    let spec = match engine {
+        "context" | "context.dev" => ("CONTEXT_DEV_API_KEY","https://api.context.dev/v1/search")
+        "tavily" => ("TAVILY_API_KEY","https://api.tavily.com/search")
+        "brave" => ("BRAVE_SEARCH_API_KEY","https://api.search.brave.com/res/v1/web/search")
+        _ => return tool_bad("Use /search-engine web, context.dev, tavily or brave.")
+    }
+    let key = agent_env(spec.0)
+    if key == "" && engine is "brave" | "tavily" { return tool_bad("Set ${spec.0} in the environment.") }
+    let url = if a.opts.search_url == "" { spec.1.clone() } else { a.opts.search_url.clone() }
+    if !origins.is_empty() && !origins.contains(origin_of(url)) { return tool_bad("Blocked by --allow-origin. Add ${origin_of(url)} to search with $engine.") }
+    let headers:Vec<net.Header> = []
+    let body = ""
+    if engine == "brave" {
+        url.push("?q=${tool_query(query)}&count=5")
+        headers.push(net.Header { name:"x-subscription-token",value:key.clone() })
+    } else {
+        headers.push(net.Header { name:"content-type",value:"application/json" })
+        if key != "" { headers.push(net.Header { name:"authorization",value:"Bearer $key" }) }
+        let count = if engine == "tavily" { "max_results" } else { "limit" }
+        body = "{\"query\":${q(query)},\"$count\":5}"
+    }
+    let req = net.Request { url,method:if engine == "brave" { "GET" } else { "POST" },headers,body:std.bytes.of_str(body),
+        credentials:.Omit,redirect:.Error,cache:.NoStore,stream:true,timeout_ms:a.opts.timeout }
+    let reply = agent_http(req,signals,a.opts.timeout,false,true,"Searching")
+    if reply.status is 401 | 403 { return tool_bad("$engine refused the key in ${spec.0}.") }
+    if reply.status == 429 { return tool_bad("$engine says its limit is used up. Try /search-engine web.") }
+    if reply.error != "" { return tool_bad(reply.error.replace("Provider HTTP","$engine answered HTTP").replace("provider",engine)) }
+    let v = std.json.Value.parse(reply.body) ?? return tool_bad("Invalid search result")
+    let hits = if engine == "brave" { j_at(j_at(v,"web"),"results") } else { j_at(v,"results") }
+    if !hits.is_array() { return tool_bad("Expected a search results array") }
+    let text = ""
+    for i in 0..std.num.min(hits.len(),10) {
+        if hits.at_view(i) is .Some(h) {
+            let url = j_str(h,"url")
+            if !(url.starts_with("https://") || url.starts_with("http://")) { continue }
+            text.push("${tool_short(j_str(h,"title"),256)}\n${tool_short(url,800)}\n")
+            for k in ["snippet","description","content","text"] {
+                if j_has(h,k) { text.push("${tool_short(j_str(h,k),600)}\n"); break }
+            }
+        }
+    }
+    if text == "" { text = "No results" }
+    ToolResult { text:tool_mask(tool_short(text,8000),[key.clone()]) }
+}

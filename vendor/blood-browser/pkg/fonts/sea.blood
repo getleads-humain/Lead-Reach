@@ -1,0 +1,141 @@
+namespace fonts
+
+priv fn split_khmer_vowel(ch:u32) -> bool {
+    ch is 0x17BE | 0x17BF | 0x17C0 | 0x17C4 | 0x17C5
+}
+
+/// Reorder within one bounded syllable, before the font chooses contextual
+/// forms. The E vowel comes before medial RA (Myanmar) or coeng RO
+/// (Khmer). A leading Myanmar kinzi is pronounced before the base but
+/// shaped as an above-base ligature after it.
+priv fn sea_reorder(mut b:Buf,start:u64,end:u64,script:Shaper,reph:u32) {
+    let kinzi = script == .Myanmar && end-start >= 3 &&
+        b.items[start].ch is 0x1004 | 0x101B | 0x105A &&
+        b.items[start+1].ch == 0x103A && b.items[start+2].ch == 0x1039
+    if kinzi {
+        for j in start..start+3 { b.items[j].mask |= reph }
+    }
+    if kinzi && end-start >= 4 && syllable_base(w_isc(b.items[start+3].word)) {
+        let base = b.items[start+3]
+        for j in 0..3 {
+            let at = start+3-j
+            b.items[at] = b.items[at-1]
+        }
+        b.items[start] = base
+    }
+    // Anusvara is placed above the base, before the below-base vowel.
+    if script == .Myanmar {
+        for j in start+1..end {
+            if b.items[j].ch == 0x1036 && b.items[j-1].ch is 0x102F | 0x1030 {
+                b.items.swap(j-1,j)
+            }
+        }
+    }
+    let front = start
+    for i in start..end {
+        let ch = b.items[i].ch
+        if script == .Khmer && ch == 0x17D2 && i+1 < end && b.items[i+1].ch == 0x179A {
+            // In noncanonical order a left vowel already encountered
+            // precedes the base, but a later coeng RO moves before both.
+            let late = false
+            for j in start..i { if b.items[j].place == 2 { late = true } }
+            let coeng = b.items[i]
+            let ro = b.items[i+1]
+            let j = i
+            while j > front { j -= 1; b.items[j+2] = b.items[j] }
+            b.items[front] = coeng
+            b.items[front+1] = ro
+            if late { front += 2 }
+            break
+        }
+        if script == .Myanmar && ch == 0x103C {
+            let ra = b.items[i]
+            let j = i
+            while j > front { j -= 1; b.items[j+1] = b.items[j] }
+            b.items[front] = ra
+            break
+        }
+    }
+    for i in start..end {
+        if b.items[i].place != 2 { continue }
+        let vowel = b.items[i]
+        vowel.place = 0
+        let j = i
+        while j > front { j -= 1; b.items[j+1] = b.items[j] }
+        b.items[front] = vowel
+        front += 1
+    }
+}
+
+/// Canonical attachment order for Khmer vowel signs. Two adjacent
+/// dependent signs in the same or reverse position start a broken cluster.
+priv fn khmer_slot(c:u32) -> u32 {
+    match c {
+        0x17C1 | 0x17C2 | 0x17C3 => 1
+        0x17BB | 0x17BC | 0x17BD => 2
+        0x17B7 | 0x17B8 | 0x17B9 | 0x17BA | 0x17BE => 3
+        0x17B6 | 0x17BF | 0x17C0 | 0x17C4 | 0x17C5 => 4
+        _ => 0
+    }
+}
+
+priv fn broken_pair(script:Shaper,prev:u32,ch:u32) -> bool {
+    if script == .Khmer {
+        if (ch < 0x17B6 || ch > 0x17D3) && ch != 0x17DD { return false }
+        if prev == 0x17D2 { return true }
+        if prev is 0x17C7 | 0x17C8 | 0x17D3 && (khmer_slot(ch) != 0 || ch == 0x17D2) { return true }
+        let at = khmer_slot(prev)
+        if at != 0 {
+            if ch == 0x17CC { return true }
+            let next = khmer_slot(ch)
+            if next != 0 && (next <= at || split_khmer_vowel(ch)) { return true }
+        }
+    } else {
+        if ch < 0x102B || ch > 0x103E { return false }
+        if ch == 0x103A && (prev >= 0x102D && prev <= 0x1036 || prev is 0x1038 | 0x1039 | 0x103C) { return true }
+        // E belongs before vowels and tones, not after them. Repeated
+        // pre-vowels and pre-vowels following medials are valid.
+        if ch == 0x1031 && prev >= 0x102B && prev <= 0x1039 && prev != 0x1031 { return true }
+        if ch == 0x1039 && prev >= 0x102B && prev <= 0x103E && prev != 0x103A { return true }
+    }
+    prev == 0 || prev == ' ' || prev == 0xA0 || prev == 0x200B
+}
+
+/// Supply a visible base only when this face includes it. Do this before
+/// decomposing a split matra. Keep the mark's source offset and never
+/// insert into the middle of the buffer (quadratic on malformed input).
+priv fn sea_orphans(d:[u8],f:Font,mut b:Buf,script:Shaper) {
+    let extra:Vec<Item> = []
+    let start:u64 = 0
+    let prev:u32 = 0
+    for i in 0..b.items.len() {
+        let g = b.items[i]
+        let broken = broken_pair(script,prev,g.ch)
+        // A subscript after the vowel closes a Khmer stack. A further
+        // vowel or above/below sign must find a different base.
+        if script == .Khmer && i >= 3 && b.items[i-2].ch == 0x17D2 &&
+            khmer_slot(b.items[i-3].ch) != 0 && syllable_base(w_isc(b.items[i-1].word)) &&
+            (g.ch >= 0x17B6 && g.ch <= 0x17C6 || g.ch >= 0x17C9 && g.ch <= 0x17D2) { broken = true }
+        if script == .Myanmar && g.ch == 0x1039 && prev == 0x103A {
+            let kinzi = i >= 2 && b.items[i-2].ch is 0x1004 | 0x101B | 0x105A &&
+                (i < 3 || b.items[i-3].ch != 0x1039)
+            broken = !kinzi
+        }
+        // A kinzi without its consonant gets the dotted base in front
+        // of the whole prefix, leaving the ligature itself intact.
+        if script == .Myanmar && g.ch is 0x1004 | 0x101B | 0x105A && prev != 0x1039 &&
+            i+2 < b.items.len() && b.items[i+1].ch == 0x103A && b.items[i+2].ch == 0x1039 &&
+            (i+3 == b.items.len() || !syllable_base(w_isc(b.items[i+3].word))) { broken = true }
+        if broken {
+            if extra.is_empty() && glyph_for(d,f,0x25CC) == 0 { return }
+            for j in start..i { extra.push(b.items[j]) }
+            extra.push(Item { ch:0x25CC,word:char_props(0x25CC),..g })
+            start = i
+        }
+        prev = g.ch
+    }
+    if !extra.is_empty() {
+        for j in start..b.items.len() { extra.push(b.items[j]) }
+        b.items = move extra
+    }
+}

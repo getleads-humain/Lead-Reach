@@ -1,0 +1,71 @@
+namespace css
+
+test "picture dimensions come from the selected valid source and still lose to author styles" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    d.append(d.root,h)
+    let e = Engine.new(Media { width:800.0 })
+    let images:Vec<base.NodeId> = []
+    let sources:Vec<base.NodeId> = []
+    for width in ["200","300"] {
+        let p = d.create_element("picture")
+        d.append(h,p)
+        let bad = d.create_element("source")
+        d.append(p,bad)
+        d.set_attr(bad,base.atom.SRCSET,"bad 1x 2x")
+        d.set_attr(bad,base.atom.WIDTH,"999")
+        let s = d.create_element("source")
+        d.append(p,s)
+        d.set_attr(s,base.atom.SRCSET,"hero 2x")
+        d.set_attr(s,base.atom.MEDIA,"(min-width:500px)")
+        d.set_attr(s,base.atom.WIDTH,width)
+        d.set_attr(s,base.atom.HEIGHT,"100")
+        let img = d.create_element("img")
+        d.append(p,img)
+        d.set_attr(img,base.atom.WIDTH,"90")
+        d.set_attr(img,base.atom.HEIGHT,"60")
+        images.push(img)
+        sources.push(s)
+    }
+    let st = e.style_all(mut d)
+    let first = images[0]
+    let second = images[1]
+    assert computed_text(st,first,.None,"width") == "200px"
+    assert computed_text(st,second,.None,"width") == "300px"
+    assert computed_text(st,first,.None,"height") == "100px"
+    assert computed_text(st,first,.None,"aspect-ratio") == "auto 200 / 100"
+    d.changes.clear()
+    d.set_attr(sources[0],base.atom.WIDTH,"240")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,first,.None,"width") == "240px"
+    d.set_attr(sources[0],base.atom.TYPE,"image/unsupported")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,first,.None,"width") == "90px"
+    assert computed_text(st,second,.None,"width") == "300px"
+    d.set_attr(second,base.atom.STYLE,"width:30px;height:auto")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,second,.None,"width") == "30px"
+    assert computed_text(st,second,.None,"height") == "auto"
+}
+
+test "one picture dimension resets the opposite fallback attribute to auto" {
+    let d = dom.Document.new()
+    let p = d.create_element("picture")
+    d.append(d.root,p)
+    let s = d.create_element("source")
+    d.append(p,s)
+    d.set_attr(s,base.atom.SRCSET,"invalid 2x 3x, valid 1x")
+    d.set_attr(s,base.atom.WIDTH,"240")
+    let img = d.create_element("img")
+    d.append(p,img)
+    d.set_attr(img,base.atom.WIDTH,"80")
+    d.set_attr(img,base.atom.HEIGHT,"60")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    assert computed_text(st,img,.None,"width") == "240px"
+    assert computed_text(st,img,.None,"height") == "auto"
+    assert computed_text(st,img,.None,"aspect-ratio") == "auto"
+    d.remove(s)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,img,.None,"width") == "80px"
+}

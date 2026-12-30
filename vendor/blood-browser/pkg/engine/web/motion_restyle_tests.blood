@@ -1,0 +1,36 @@
+/// Animated styles that are kept or made in part, against all styles made anew.
+namespace web
+
+test "style invalidation: frames, class changes and retargeted transitions agree with a new start" (seed: u64) {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, r"<!doctype html><style> @keyframes k { from { width:10px } to { width:90px } } @keyframes f { from { opacity:0 } } #a,#b,#c { transition:width 100ms linear, opacity 80ms linear, transform 50ms linear, font-size 90ms linear; width:20px } .w { width:60px !important } .o { opacity:0.4 } .t { transform:translateX(9px) } .k { animation:k 90ms linear } .s { font-size:40px } #c { height:2em; padding-left:1em } .f { animation:f 70ms linear infinite } .w #c { color:red } #b.o::before { content:'x'; transition:opacity 60ms } </style><div id=a><div id=b><p id=c>text</p></div></div>")
+    rt.host.doc.log_mutations = true
+    rt.host.o.layout_mode = .Demand
+    let x = seed.wrapping_mul(2654435761) % 1000003 + 1
+    let _ = run(mut rt, "getComputedStyle(a).width")
+    for step in 0..24 {
+        x = x * 48271 % 2147483647
+        let id = ["a", "b", "c"][x % 3]
+        let name = ["w", "o", "t", "k", "f", "s"][x / 7 % 6]
+        if x / 64 % 3 != 0 { let _ = run(mut rt, "$id.classList.toggle('$name')") }
+        if x / 512 % 5 == 0 { let _ = run(mut rt, "$id.style.width='${x % 50}px'") }
+        if x / 1024 % 2 == 0 { let _ = run(mut rt, "getComputedStyle(c).color") }
+        if x / 2048 % 4 != 0 { rt.host.cssom.clock += (x / 4096 % 40).to_f64() }
+        let _ = run(mut rt, "a.offsetWidth+getComputedStyle(b).opacity")
+        let fresh = rt.host.view.css.style_all(mut rt.host.doc)
+        for tag in ["a", "b", "c"] {
+            let n = base.NO_NODE
+            for i in 0..rt.host.doc.nodes.len() {
+                let at = base.NodeId { ix: i.to_u32() }
+                if rt.host.doc.attr(at, base.atom.ID) is .Some(v) && v == tag { n = at }
+            }
+            for p in ["width", "opacity", "transform", "color", "height", "padding-left", "font-size"] {
+                let mine = css.computed_text(rt.host.view.styles, n, .None, p)
+                let right = css.computed_text(fresh, n, .None, p)
+                let where = "step $step after $id.$name: $tag $p "
+                assert "$where$mine" == "$where$right"
+            }
+        }
+    }
+}

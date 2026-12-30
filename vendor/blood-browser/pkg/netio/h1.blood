@@ -1,0 +1,271 @@
+/// HTTP/1.1 responses, read the way browsers read them: bare line feeds, junk header lines and
+/// odd status lines are forgiven, but nothing that would make two readers disagree about where a
+/// message ends.
+namespace net
+
+priv const HEAD_MAX: u64 = 262_144
+
+@derive(Copy, Eq, Show)
+pub enum Framing { None, Length, Chunked, UntilClose }
+
+pub struct ResponseHead {
+    pub status: u16
+    pub reason: str
+    pub minor: u8
+    /// Names in lower case, in the order they came.
+    pub headers: Vec<net.Header>
+}
+
+pub struct BadHead { pub why: str }
+
+/// Where a header block ends (past its blank line), looking from `from`. `None` for not yet.
+priv fn head_end(b: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at < b.len() {
+        let nl = std.bytes.find_byte(b, at, b.len(), '\n')
+        if nl >= b.len() { return .None }
+        if nl + 1 < b.len() && b[nl + 1] == '\n' { return .Some(nl + 2) }
+        if nl + 2 < b.len() && b[nl + 1] == '\r' && b[nl + 2] == '\n' { return .Some(nl + 3) }
+        at = nl + 1
+    }
+    .None
+}
+
+/// Header text: UTF-8 when it is, otherwise one character per byte.
+pub fn header_text(b: [u8]) -> str {
+    if std.bytes.is_valid_utf8(b) { return std.bytes.to_str(b) ?? "" }
+    let s = ""
+    for c in b { s.push_scalar(c.to_u32()) }
+    s
+}
+
+/// The value of header `name`, without the space around it. A redirect's target keeps bytes that aren't UTF-8 as
+/// they are, which in a URL is percent-encoded.
+pub fn header_value(name: str, b: [u8]) -> str {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && b[from] is ' ' | '\t' { from += 1 }
+    while to > from && b[to - 1] is ' ' | '\t' { to -= 1 }
+    let v = b[from..to]
+    if name != "location" || std.bytes.is_valid_utf8(v) { return header_text(v) }
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for c in v {
+        if c < 128 { out.push_byte(c); continue }
+        out.push_byte('%')
+        out.push_byte(hex[(c >> 4).to_u64()])
+        out.push_byte(hex[(c & 15).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+/// Read a head from the start of `b`. `None` for not all here yet; otherwise it and its length.
+/// `scan` remembers how far earlier calls looked.
+pub fn read_head(b: [u8], mut scan: u64) -> Option<(ResponseHead, u64)> fails { BadHead } {
+    let from: u64 = 0
+    while from < b.len() && from < 8 && (b[from] == '\r' || b[from] == '\n') { from += 1 }
+    if b.len() - from >= 5 && !std.bytes.eq_ignore_ascii_case(b, from, from + 5, "HTTP/") {
+        fail BadHead { why: "the server did not answer with HTTP" }
+    }
+    let .Some(end) = head_end(b, std.num.max(from, scan)) else {
+        if b.len() > HEAD_MAX { fail BadHead { why: "the response headers are too large" } }
+        scan = if b.len() > 3 { b.len() - 3 } else { 0 }
+        return .None
+    }
+    if end > HEAD_MAX { fail BadHead { why: "the response headers are too large" } }
+    scan = 0
+    let line_end = std.bytes.find_byte(b, from, end, '\n')
+    let line = std.bytes.trim_ascii(b[from..line_end])
+    // HTTP/1.1 200 OK
+    let minor: u8 = if line.len() >= 8 && line[7] >= '1' && line[7] <= '9' { 1 } else { 0 }
+    let p = std.bytes.find_byte(line, 0, line.len(), ' ')
+    while p < line.len() && line[p] == ' ' { p += 1 }
+    let status: u64 = 0
+    let digits: u64 = 0
+    while p < line.len() && line[p] >= '0' && line[p] <= '9' && digits < 4 {
+        status = status * 10 + (line[p] - '0').to_u64()
+        p += 1
+        digits += 1
+    }
+    // As in Chrome: a status that is no number is 200, and any number will do.
+    if digits == 0 && line.len() >= 8 { status = 200; p = line.len() }
+    if status == 0 || (digits > 0 && p < line.len() && line[p] != ' ') { fail BadHead { why: "the server sent a malformed status line" } }
+    let headers: Vec<net.Header> = []
+    let at = line_end + 1
+    while at < end {
+        let nl = std.bytes.find_byte(b, at, end, '\n')
+        let l = b[at..nl]
+        at = nl + 1
+        if l.len() > 0 && (l[0] == ' ' || l[0] == '\t') {
+            // A folded line continues the one before.
+            let more = std.bytes.trim_ascii(l)
+            if headers.len() > 0 && more.len() > 0 {
+                let last = headers.len() - 1
+                headers[last].value.push(" ")
+                headers[last].value.push(header_text(more))
+            }
+            continue
+        }
+        let colon = std.bytes.find_byte(l, 0, l.len(), ':')
+        if colon == 0 || colon >= l.len() { continue }
+        let name = std.bytes.trim_ascii(l[0..colon])
+        if name.len() == 0 { continue }
+        if std.bytes.find_byte(l, 0, l.len(), 0) < l.len() { fail BadHead { why: "a response header holds a zero byte" } }
+        if headers.len() >= 1000 { fail BadHead { why: "the response has too many headers" } }
+        let lower = net.lower(header_text(name))
+        // A carriage return ends a line too.
+        let stop = std.bytes.find_byte(l, colon + 1, l.len(), '\r')
+        let value = header_value(lower, l[colon + 1..stop])
+        if lower == "location" && header_get(headers, "location") is .Some(old) && old != value { fail BadHead { why: "the response redirects to two places" } }
+        headers.push(net.Header { name: move lower, value: move value })
+    }
+    .Some((ResponseHead { status: status.to_u16(), reason: header_text(std.bytes.trim_ascii(line[p..])), minor, headers: move headers }, end))
+}
+
+/// The first value of `name` (in lower case).
+pub fn header_get(h: Vec<net.Header>, name: str) -> Option<view str> {
+    for i in 0..h.len() { if h[i].name == name { return .Some(h[i].value) } }
+    .None
+}
+
+/// Every value of `name`, joined with commas as HTTP allows.
+pub fn header_all(h: Vec<net.Header>, name: str) -> str {
+    let out = ""
+    let first = true
+    for i in 0..h.len() {
+        if h[i].name == name {
+            if !first { out.push(", ") }
+            out.push(h[i].value)
+            first = false
+        }
+    }
+    out
+}
+
+/// Whether a comma-separated header holds `token`, ignoring case.
+pub fn header_has(value: str, token: str) -> bool {
+    for part in value.split(",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), token) { return true }
+    }
+    false
+}
+
+/// How the body of `h` is delimited, and its length when that is known (RFC 9112 §6.3). A transfer coding that
+/// isn't chunked says nothing about the end; Chrome goes by the length then, and so do we.
+pub fn body_framing(h: ResponseHead, method: str) -> (Framing, u64) fails { BadHead } {
+    if method == "HEAD" || (h.status >= 100 && h.status < 200) || h.status == 204 || h.status == 304 { return (.None, 0) }
+    let te = header_all(h.headers, "transfer-encoding")
+    if !te.is_empty() && h.minor >= 1 {
+        let last = ""
+        for part in te.split(",") { last = net.lower(part.trim()) }
+        if last == "chunked" { return (.Chunked, 0) }
+    }
+    let found: Option<u64> = .None
+    for i in 0..h.headers.len() {
+        if h.headers[i].name != "content-length" { continue }
+        for part in h.headers[i].value.split(",") {
+            let digits = part.trim()
+            if digits.is_empty() || digits.byte(0) < '0' || digits.byte(0) > '9' { continue }
+            let n = (try std.num.parse_u64(digits)).ok()
+            if n is .Some(v) {
+                if found is .Some(old) { if old != v { fail BadHead { why: "the response has two different lengths" } } }
+                found = n
+            }
+        }
+    }
+    match found { .Some(n) => (if n == 0 { .None } else { .Length }, n), .None => (.UntilClose, 0) }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ChunkAt { Size, Ext, Data, DataEnd, Trailer, TrailerLine, Done }
+
+/// A chunked body, taken apart as it comes. Bare line feeds and spaces after a size are forgiven.
+@derive(Copy)
+pub struct Chunks {
+    priv at: ChunkAt = .Size
+    priv left: u64 = 0
+    priv digits: u32 = 0
+    priv trailer: u32 = 0
+}
+
+pub fn Chunks.done(c: Chunks) -> bool { c.at is .Done }
+
+/// Take what it can from `b`: body bytes go to `out`. Answers how many bytes were used, which is
+/// all of them unless the body ended.
+pub fn Chunks.feed(mut c: Chunks, b: [u8], mut out: Vec<u8>) -> u64 fails { BadHead } {
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        match c.at {
+            .Size => {
+                let v: u64 = if x >= '0' && x <= '9' { (x - '0').to_u64() }
+                    else if x >= 'a' && x <= 'f' { (x - 'a').to_u64() + 10 }
+                    else if x >= 'A' && x <= 'F' { (x - 'A').to_u64() + 10 }
+                    else { 16 }
+                if v < 16 {
+                    if c.left >= (1u64 << 59) { fail BadHead { why: "a chunk is impossibly large" } }
+                    c.left = c.left * 16 + v
+                    c.digits += 1
+                    if c.digits > 32 { fail BadHead { why: "a chunk size is malformed" } }
+                } else {
+                    if c.digits == 0 { fail BadHead { why: "a chunk has no size" } }
+                    if x == ';' || x == ' ' || x == '\t' || x == '\r' { c.at = .Ext }
+                    else if x == '\n' { c.at = if c.left == 0 { .Trailer } else { .Data } }
+                    else { fail BadHead { why: "a chunk size is malformed" } }
+                }
+                i += 1
+            }
+            .Ext => {
+                // The limit is for one chunk's line. A body may have any number of chunks.
+                if x == '\n' {
+                    c.at = if c.left == 0 { .Trailer } else { .Data }
+                    c.trailer = 0
+                } else {
+                    c.trailer += 1
+                    if c.trailer > 65_536 { fail BadHead { why: "chunk extensions are too long" } }
+                }
+                i += 1
+            }
+            .Data => {
+                let n = std.num.min(c.left, b.len() - i)
+                out.push_bytes(b[i..i + n])
+                c.left -= n
+                i += n
+                if c.left == 0 { c.at = .DataEnd }
+            }
+            .DataEnd => {
+                if x == '\n' {
+                    c.at = .Size
+                    c.digits = 0
+                } else if x != '\r' { fail BadHead { why: "a chunk is longer than it said" } }
+                i += 1
+            }
+            .Trailer => {
+                i += 1
+                if x == '\n' { c.at = .Done; return i }
+                if x != '\r' { c.at = .TrailerLine }
+            }
+            .TrailerLine => {
+                c.trailer += 1
+                if c.trailer > 65_536 { fail BadHead { why: "the trailers are too long" } }
+                if x == '\n' { c.at = .Trailer }
+                i += 1
+            }
+            .Done => return i
+        }
+    }
+    i
+}
+
+/// A clean connection close can end an otherwise complete, bodyless
+/// HTTP/1.x response. Never infer a truncated field, content or chunk.
+priv fn head_at_eof(mut bytes:std.bytes.Bytes,method:str) -> Option<ResponseHead> {
+    let n = bytes.len()
+    if n < 12 || n >= HEAD_MAX || bytes.view_range(n-1,n)[0] != '\n' { return .None }
+    bytes.push_byte('\n')
+    let scan:u64 = 0
+    let .Ok(.Some((h,end))) = try read_head(bytes,mut scan) else { return .None }
+    if end != bytes.len() || h.status < 200 { return .None }
+    let .Ok((framing,_)) = try body_framing(h,method) else { return .None }
+    if framing is .None | .UntilClose { .Some(move h) } else { .None }
+}

@@ -1,0 +1,682 @@
+/// The Unicode Bidirectional Algorithm (UAX 9), with isolates and paired brackets.
+///
+/// Text is given and answered in logical order, and levels are per byte: `levels[i]` belongs to the
+/// character byte `i` is part of. An even level reads left to right, an odd one right to left.
+/// The usual order of calls: `bidi_levels` once per paragraph, then for each line `bidi_line_runs`.
+namespace fonts
+
+/// Bytes `start..end` that share one level. A list of these is in visual order, left to right.
+@derive(Copy, Eq, Show)
+pub struct BidiRun {
+    pub start: u32
+    pub end: u32
+    pub level: u8
+}
+
+pub fn BidiRun.is_rtl(r: BidiRun) -> bool { r.level & 1 == 1 }
+
+priv const BIDI_CLASS: u8 = 0x1F
+priv const BIDI_BRACKETS: u8 = 0x60
+priv const MAX_DEPTH: u8 = 125
+priv const NO_INDEX: u32 = 0xFFFF_FFFF
+
+/// Whether `text` holds anything that can get an odd level in a left-to-right paragraph: right-to-left
+/// letters, Arabic numbers, or explicit direction characters. Without them every level is 0. Plain
+/// text is scanned 32 bytes at a time.
+@overflow(wrap)
+pub fn needs_bidi(text: str) -> bool {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let i: u64 = 0
+    // Nothing below U+0590 matters, and that is every character whose first byte is below 0xD6.
+    while i < n {
+        while i + 32 <= n {
+            let m: u32 = (std.simd.u8x32.load(b, i) >= 0xD6u8).bitmask()
+            if m != 0 {
+                i += m.trailing_zeros().to_u64()
+                break
+            }
+            i += 32
+        }
+        while i < n && b[i] < 0xD6 { i += 1 }
+        // A stretch of East Asian text stays here instead of going back to the scan.
+        while i < n && b[i] >= 0xD6 {
+            let b0 = b[i]
+            if b0 >= 0xE4 && b0 < 0xEE {
+                i += 3
+                continue
+            }
+            let d = decode_at(b, i)
+            let c = d & 0xFF_FFFF
+            if may_be_rtl(c) { return true }
+            i += (d >> 24).to_u64()
+        }
+    }
+    false
+}
+
+@inline
+priv fn may_be_rtl(c: u32) -> bool {
+    if c < 0x0590 { return false }
+    if c < 0x0900 { return true }
+    if c < 0x200F { return false }
+    if c <= 0x2069 { return c == 0x200F || (c >= 0x202A && c <= 0x202E) || c >= 0x2066 }
+    if c < 0xFB1D { return false }
+    if c < 0x10800 { return c <= 0xFDFF || (c >= 0xFE70 && c <= 0xFEFF) }
+    c < 0x11000 || (c >= 0x1E800 && c < 0x1F000)
+}
+
+/// The direction of the first paragraph by its first strong character (rules P2 and P3), as `dir=auto`
+/// and `unicode-bidi: plaintext` want it. `.None` when there is no strong character.
+pub fn bidi_first_strong(text: str) -> Option<bool> {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < n {
+        let d = decode_at(b, i)
+        let t = bidi_of(d & 0xFF_FFFF) & BIDI_CLASS
+        if t == BC_L || t == BC_R || t == BC_AL {
+            if depth == 0 { return .Some(t != BC_L) }
+        } else if t == BC_LRI || t == BC_RLI || t == BC_FSI {
+            depth += 1
+        } else if t == BC_PDI {
+            if depth > 0 { depth -= 1 }
+        } else if t == BC_B {
+            return .None
+        }
+        i += (d >> 24).to_u64()
+    }
+    .None
+}
+
+/// What the algorithm keeps per character of one paragraph, and its work lists. Everything is
+/// linear in the text, whatever the text is.
+priv struct Bidi {
+    /// Byte offset of each character, and one more at the end.
+    off: Vec<u32>
+    /// Class and bracket bits as the table has them.
+    orig: Vec<u8>
+    /// The class as the rules change it. `BC_BN` marks what rule X9 removes.
+    cur: Vec<u8>
+    level: Vec<u8>
+    /// Matching PDI of each isolate initiator and the other way round (BD9). Empty without isolates.
+    pair: Vec<u32>
+    /// Level runs of what is not removed: first and last character, level.
+    runs: Vec<(u32, u32, u8)>
+    /// Per run, 1 when it carries on the sequence of an earlier one. Empty without isolates.
+    carries: Vec<u8>
+    /// Which run starts at a character. Empty without isolates.
+    run_at: Vec<u32>
+    /// The characters of the isolating run sequence at hand.
+    seq: Vec<u32>
+    /// Bracket pairs of the sequence: positions in `seq` of both ends.
+    brackets: Vec<(u32, u32)>
+    base: u8
+}
+
+/// The embedding level of every byte. `base_rtl` is the direction CSS gives the paragraph; `.None`
+/// finds it for each paragraph from its first strong character, or left to right without one.
+/// Characters the algorithm removes (explicit codes, joiners, soft hyphens) get the level of what
+/// is before them, so they never split a run.
+///
+/// Rule L1 is applied as if each paragraph were one line; `bidi_line_runs` applies it to real lines.
+pub fn bidi_levels(text: str, base_rtl: Option<bool>) -> Vec<u8> {
+    let b: [u8] = text
+    let out = Vec.zeroed_u8(b.len())
+    let rtl_base = base_rtl is .Some(r) && r
+    if !rtl_base && !needs_bidi(text) { return out }
+    let s = Bidi {
+        off: Vec.with_capacity(b.len() + 1), orig: Vec.with_capacity(b.len()), cur: [], level: [], pair: []
+        runs: [], carries: [], run_at: [], seq: [], brackets: [], base: 0
+    }
+    let at: u64 = 0
+    while at < b.len() {
+        at = s.paragraph(b, at, base_rtl, mut out)
+    }
+    out
+}
+
+/// Resolves the paragraph that starts at byte `from` and answers where the next one starts.
+@overflow(wrap)
+priv fn Bidi.paragraph(mut s: Bidi, b: [u8], from: u64, base_rtl: Option<bool>, mut out: Vec<u8>) -> u64 {
+    let n: u64 = b.len()
+    s.off.clear()
+    s.orig.clear()
+    let seen: u32 = 0
+    let i: u64 = from
+    while i < n {
+        let d = decode_at(b, i)
+        let t = bidi_of(d & 0xFF_FFFF)
+        s.off.push(i.to_u32())
+        s.orig.push(t)
+        seen |= 1u32 << (t & BIDI_CLASS).to_u32()
+        i += (d >> 24).to_u64()
+        if t & BIDI_CLASS == BC_B {
+            // CR LF is one separator.
+            if d & 0xFF_FFFF == 13 && i < n && b[i] == 10 { continue }
+            break
+        }
+    }
+    s.off.push(i.to_u32())
+    let isolates: u32 = (1u32 << BC_LRI) | (1u32 << BC_RLI) | (1u32 << BC_FSI)
+    let explicit: u32 = isolates | (1u32 << BC_LRE) | (1u32 << BC_LRO) | (1u32 << BC_RLE) | (1u32 << BC_RLO)
+    let removed: u32 = explicit | (1u32 << BC_PDF) | (1u32 << BC_BN)
+    let count: u64 = s.orig.len()
+    s.pair.clear()
+    if seen & isolates != 0 { s.match_isolates() }
+    s.base = if base_rtl is .Some(r) { if r { 1 } else { 0 } } else { s.strong_level(0, count, 0) }
+    // Whole paragraph in the base direction: only the levels of numbers could differ, and those need
+    // a right-to-left character or base to do so.
+    let rtl: u32 = (1u32 << BC_R) | (1u32 << BC_AL) | (1u32 << BC_AN)
+    if s.base == 0 && seen & (rtl | explicit) == 0 { return i }
+
+    s.cur.clear()
+    for t in s.orig { s.cur.push(t & BIDI_CLASS) }
+    s.level.clear()
+    s.level.resize_u8(count, s.base)
+    if seen & removed != 0 { s.explicit() }
+    s.find_runs()
+    s.run_sequences(b)
+    s.finish(seen & removed != 0)
+    for k in 0..count {
+        let l = s.level[k]
+        if l != 0 {
+            for j in s.off[k].to_u64()..s.off[k + 1].to_u64() { out[j] = l }
+        }
+    }
+    i
+}
+
+/// Rule BD9: which PDI ends which isolate.
+priv fn Bidi.match_isolates(mut s: Bidi) {
+    refill(mut s.pair, s.orig.len(), NO_INDEX)
+    let open: Vec<u32> = []
+    for i in 0..s.orig.len() {
+        let t = s.orig[i] & BIDI_CLASS
+        if t >= BC_LRI && t <= BC_FSI {
+            open.push(i.to_u32())
+        } else if t == BC_PDI && open.len() > 0 {
+            let o = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            s.pair[i] = o
+            s.pair[o.to_u64()] = i.to_u32()
+        }
+    }
+}
+
+/// Rules P2 and P3 over characters `from..to`: the level of the first strong one outside isolates.
+priv fn Bidi.strong_level(s: Bidi, from: u64, to: u64, otherwise: u8) -> u8 {
+    let i: u64 = from
+    while i < to {
+        let t = s.orig[i] & BIDI_CLASS
+        if t == BC_L { return 0 }
+        if t == BC_R || t == BC_AL { return 1 }
+        if t >= BC_LRI && t <= BC_FSI {
+            let p = s.pair[i]
+            if p == NO_INDEX { break }
+            i = p.to_u64()
+        }
+        i += 1
+    }
+    otherwise
+}
+
+/// Rules X1 to X9. A stack entry is level, override class (`BC_ON` for none) and whether it is an isolate.
+priv fn Bidi.explicit(mut s: Bidi) {
+    let stack: Vec<(u8, u8, bool)> = Vec.with_capacity(128)
+    let base = s.base
+    stack.push((base, BC_ON, false))
+    let over_isolates: u64 = 0
+    let over_embeds: u64 = 0
+    let valid_isolates: u64 = 0
+    let count: u64 = s.orig.len()
+    for i in 0..count {
+        let t = s.orig[i] & BIDI_CLASS
+        let (level, forced, _) = stack[stack.len() - 1]
+        let next_rtl = (level + 1) | 1
+        let next_ltr = (level + 2) & 0xFE
+        if t == BC_RLE || t == BC_LRE || t == BC_RLO || t == BC_LRO {
+            s.level[i] = level
+            s.cur[i] = BC_BN
+            let to = if t == BC_RLE || t == BC_RLO { next_rtl } else { next_ltr }
+            if to <= MAX_DEPTH && over_isolates == 0 && over_embeds == 0 {
+                let f = if t == BC_RLO { BC_R } else if t == BC_LRO { BC_L } else { BC_ON }
+                stack.push((to, f, false))
+            } else if over_isolates == 0 {
+                over_embeds += 1
+            }
+        } else if t == BC_RLI || t == BC_LRI || t == BC_FSI {
+            s.level[i] = level
+            if forced != BC_ON { s.cur[i] = forced }
+            let rtl = if t == BC_FSI {
+                let end = s.pair[i]
+                s.strong_level(i + 1, if end == NO_INDEX { count } else { end.to_u64() }, 0) == 1
+            } else {
+                t == BC_RLI
+            }
+            let to = if rtl { next_rtl } else { next_ltr }
+            if to <= MAX_DEPTH && over_isolates == 0 && over_embeds == 0 {
+                valid_isolates += 1
+                stack.push((to, BC_ON, true))
+            } else {
+                over_isolates += 1
+            }
+        } else if t == BC_PDI {
+            if over_isolates > 0 {
+                over_isolates -= 1
+            } else if valid_isolates > 0 {
+                over_embeds = 0
+                while !stack[stack.len() - 1].2 { stack.truncate(stack.len() - 1) }
+                stack.truncate(stack.len() - 1)
+                valid_isolates -= 1
+            }
+            let (l, f, _) = stack[stack.len() - 1]
+            s.level[i] = l
+            if f != BC_ON { s.cur[i] = f }
+        } else if t == BC_PDF {
+            s.level[i] = level
+            s.cur[i] = BC_BN
+            if over_isolates > 0 {
+            } else if over_embeds > 0 {
+                over_embeds -= 1
+            } else if stack.len() >= 2 && !stack[stack.len() - 1].2 {
+                stack.truncate(stack.len() - 1)
+            }
+        } else if t == BC_B {
+            s.level[i] = base
+        } else {
+            s.level[i] = level
+            if t != BC_BN && forced != BC_ON { s.cur[i] = forced }
+        }
+    }
+}
+
+/// Rule BD7, over what is not removed.
+priv fn Bidi.find_runs(mut s: Bidi) {
+    s.runs.clear()
+    let count: u64 = s.cur.len()
+    let open = false
+    let first: u64 = 0
+    let last: u64 = 0
+    for i in 0..count {
+        if s.cur[i] == BC_BN { continue }
+        if open && s.level[i] != s.level[first] {
+            s.runs.push((first.to_u32(), last.to_u32(), s.level[first]))
+            open = false
+        }
+        if !open {
+            open = true
+            first = i
+        }
+        last = i
+    }
+    if open { s.runs.push((first.to_u32(), last.to_u32(), s.level[first])) }
+    if s.pair.len() > 0 {
+        refill(mut s.run_at, count, NO_INDEX)
+        for r in 0..s.runs.len() { s.run_at[s.runs[r].0.to_u64()] = r.to_u32() }
+        s.carries.clear()
+        s.carries.resize_u8(s.runs.len(), 0)
+        for r in 0..s.runs.len() {
+            let next = s.next_run(r)
+            if next != NO_INDEX { s.carries[next.to_u64()] = 1 }
+        }
+    }
+}
+
+/// The run that carries on after run `r` in its sequence (BD13): the one its isolate's PDI starts.
+priv fn Bidi.next_run(s: Bidi, r: u64) -> u32 {
+    if s.pair.len() == 0 { return NO_INDEX }
+    let last = s.runs[r].1.to_u64()
+    let t = s.orig[last] & BIDI_CLASS
+    if t < BC_LRI || t > BC_FSI || s.pair[last] == NO_INDEX { return NO_INDEX }
+    s.run_at[s.pair[last].to_u64()]
+}
+
+/// Rule X10: builds each isolating run sequence and resolves it.
+priv fn Bidi.run_sequences(mut s: Bidi, b: [u8]) {
+    let runs: u64 = s.runs.len()
+    for r0 in 0..runs {
+        if s.pair.len() > 0 && s.carries[r0] != 0 { continue }
+        s.seq.clear()
+        let r: u64 = r0
+        loop {
+            let (a, z, _) = s.runs[r]
+            for i in a.to_u64()..z.to_u64() + 1 {
+                if s.cur[i] != BC_BN { s.seq.push(i.to_u32()) }
+            }
+            let next = s.next_run(r)
+            if next == NO_INDEX { break }
+            r = next.to_u64()
+        }
+        let level = s.runs[r0].2
+        let before = if r0 == 0 { s.base } else { s.runs[r0 - 1].2 }
+        let t = s.orig[s.runs[r].1.to_u64()] & BIDI_CLASS
+        let after = if r + 1 == runs || (t >= BC_LRI && t <= BC_FSI) { s.base } else { s.runs[r + 1].2 }
+        let sos = strong_of(if before > level { before } else { level })
+        let eos = strong_of(if after > level { after } else { level })
+        s.resolve(b, level, sos, eos)
+    }
+}
+
+@inline
+priv fn strong_of(level: u8) -> u8 { if level & 1 == 1 { BC_R } else { BC_L } }
+
+/// Rules W1 to I2 for the sequence in `s.seq`.
+priv fn Bidi.resolve(mut s: Bidi, b: [u8], level: u8, sos: u8, eos: u8) {
+    let n: u64 = s.seq.len()
+    // W1 to W3.
+    let seen: u32 = 0
+    let brackets = false
+    let before = sos
+    let strong = sos
+    for k in 0..n {
+        let i = s.seq[k].to_u64()
+        let t = s.cur[i]
+        if t == BC_NSM {
+            t = if before >= BC_LRI { BC_ON } else { before }
+        }
+        before = t
+        if t == BC_L || t == BC_R || t == BC_AL {
+            strong = t
+        } else if t == BC_EN && strong == BC_AL {
+            t = BC_AN
+        } else if t == BC_ON && s.orig[i] & BIDI_BRACKETS != 0 {
+            brackets = true
+        }
+        if t == BC_AL { t = BC_R }
+        s.cur[i] = t
+        seen |= 1u32 << t.to_u32()
+    }
+    // W4 to W7.
+    let weak: u32 = (1u32 << BC_EN) | (1u32 << BC_ES) | (1u32 << BC_ET) | (1u32 << BC_CS)
+    if seen & weak != 0 { s.weak(sos) }
+    // N0.
+    let toward = strong_of(level)
+    if brackets { s.paired_brackets(b, toward, sos) }
+    // N1 and N2.
+    let k: u64 = 0
+    let left = sos
+    while k < n {
+        let i = s.seq[k].to_u64()
+        let t = s.cur[i]
+        if t == BC_L || t == BC_R {
+            left = t
+            k += 1
+        } else if t == BC_EN || t == BC_AN {
+            left = BC_R
+            k += 1
+        } else {
+            let e: u64 = k
+            let right = eos
+            while e < n {
+                let u = s.cur[s.seq[e].to_u64()]
+                if u == BC_L || u == BC_R {
+                    right = u
+                    break
+                }
+                if u == BC_EN || u == BC_AN {
+                    right = BC_R
+                    break
+                }
+                e += 1
+            }
+            let to = if left == right { left } else { toward }
+            for j in k..e {
+                let x = s.seq[j].to_u64()
+                s.cur[x] = to
+            }
+            k = e
+        }
+    }
+    // I1 and I2.
+    for j in 0..n {
+        let x = s.seq[j].to_u64()
+        let t = s.cur[x]
+        if level & 1 == 0 {
+            if t == BC_R {
+                s.level[x] = level + 1
+            } else if t != BC_L {
+                s.level[x] = level + 2
+            }
+        } else if t != BC_R {
+            s.level[x] = level + 1
+        }
+    }
+}
+
+/// Rules W4 to W7.
+priv fn Bidi.weak(mut s: Bidi, sos: u8) {
+    let n: u64 = s.seq.len()
+    let before = sos
+    let strong = sos
+    let k: u64 = 0
+    while k < n {
+        let i = s.seq[k].to_u64()
+        let t = s.cur[i]
+        if t == BC_ES || t == BC_CS {
+            let after = if k + 1 < n { s.cur[s.seq[k + 1].to_u64()] } else { BC_ON }
+            t = if after == before && (t == BC_ES && before == BC_EN || t == BC_CS && (before == BC_EN || before == BC_AN)) {
+                before
+            } else {
+                BC_ON
+            }
+        } else if t == BC_ET {
+            let e: u64 = k + 1
+            while e < n && s.cur[s.seq[e].to_u64()] == BC_ET { e += 1 }
+            let number = before == BC_EN || (e < n && s.cur[s.seq[e].to_u64()] == BC_EN)
+            let to = if !number { BC_ON } else if strong == BC_L { BC_L } else { BC_EN }
+            for j in k..e {
+                let x = s.seq[j].to_u64()
+                s.cur[x] = to
+            }
+            // W4 comes before W5, so a separator after this doesn't see the number it became.
+            before = BC_ET
+            k = e
+            continue
+        } else if t == BC_L || t == BC_R {
+            strong = t
+        }
+        before = t
+        s.cur[i] = if t == BC_EN && strong == BC_L { BC_L } else { t }
+        k += 1
+    }
+}
+
+/// The class a character counts as when brackets look for a direction: numbers are R, neutrals `BC_ON`.
+@inline
+priv fn bracket_strong(t: u8) -> u8 {
+    if t == BC_L { BC_L } else if t == BC_R || t == BC_EN || t == BC_AN { BC_R } else { BC_ON }
+}
+
+/// Rules BD16 and N0. A pair is at most 63 deep, so looking inside every pair stays linear.
+priv fn Bidi.paired_brackets(mut s: Bidi, b: [u8], toward: u8, sos: u8) {
+    let n: u64 = s.seq.len()
+    let open: Vec<(u32, u32)> = []
+    s.brackets.clear()
+    for k in 0..n {
+        let i = s.seq[k].to_u64()
+        let kind = s.orig[i] & BIDI_BRACKETS
+        if kind == 0 || s.cur[i] != BC_ON { continue }
+        let c = decode_at(b, s.off[i].to_u64()) & 0xFF_FFFF
+        if kind == 0x20 {
+            if open.len() == 63 { break }
+            open.push((bracket_key(bidi_mirror(c)), k.to_u32()))
+        } else {
+            let key = bracket_key(c)
+            let d: u64 = open.len()
+            while d > 0 && open[d - 1].0 != key { d -= 1 }
+            if d > 0 {
+                s.brackets.push((open[d - 1].1, k.to_u32()))
+                open.truncate(d - 1)
+            }
+        }
+    }
+    s.brackets.sort_by { (x: (u32, u32), y: (u32, u32)) -> Ordering => x.0.cmp(y.0) }
+    // The last strong direction before the pair at hand, carried along so no text is read twice.
+    let scanned: u64 = 0
+    let context = sos
+    for p in 0..s.brackets.len() {
+        let (o, c) = s.brackets[p]
+        let from = o.to_u64()
+        let to = c.to_u64()
+        while scanned < from {
+            let t = bracket_strong(s.cur[s.seq[scanned].to_u64()])
+            if t != BC_ON { context = t }
+            scanned += 1
+        }
+        let found = BC_ON
+        for k in from + 1..to {
+            let t = bracket_strong(s.cur[s.seq[k].to_u64()])
+            if t == BC_ON { continue }
+            found = t
+            if t == toward { break }
+        }
+        if found == BC_ON { continue }
+        let set = if found == toward { toward } else if context == found { found } else { toward }
+        s.set_bracket(from, set)
+        s.set_bracket(to, set)
+    }
+}
+
+/// Gives a bracket its direction, and the marks on it too.
+priv fn Bidi.set_bracket(mut s: Bidi, k: u64, t: u8) {
+    let i = s.seq[k].to_u64()
+    s.cur[i] = t
+    let j: u64 = k + 1
+    while j < s.seq.len() {
+        let x = s.seq[j].to_u64()
+        if s.orig[x] & BIDI_CLASS != BC_NSM { break }
+        s.cur[x] = t
+        j += 1
+    }
+}
+
+/// U+2329 and U+232A are canonically equivalent to U+3008 and U+3009, so they pair with them.
+@inline
+priv fn bracket_key(c: u32) -> u32 { if c == 0x232A { 0x3009 } else { c } }
+
+/// Rule L1 for the paragraph as one line, then levels for what X9 removed.
+priv fn Bidi.finish(mut s: Bidi, removed: bool) {
+    let count: u64 = s.level.len()
+    if removed {
+        let l = s.base
+        for i in 0..count {
+            if s.cur[i] == BC_BN && is_removed(s.orig[i] & BIDI_CLASS) { s.level[i] = l } else { l = s.level[i] }
+        }
+    }
+    let trailing = true
+    let i: u64 = count
+    while i > 0 {
+        i -= 1
+        let t = s.orig[i] & BIDI_CLASS
+        if t == BC_B || t == BC_S {
+            trailing = true
+        } else if t != BC_WS && !(t >= BC_LRI && t <= BC_PDI) && !is_removed(t) {
+            trailing = false
+        }
+        if trailing { s.level[i] = s.base }
+    }
+}
+
+@inline
+priv fn is_removed(t: u8) -> bool { t == BC_BN || (t >= BC_LRE && t <= BC_PDF) }
+
+/// The runs of the line `text[start..end]` in visual order, with `levels` from `bidi_levels` for the
+/// whole text and `base` the paragraph's level (0 or 1). Spaces at the end of the line and tabs go to
+/// the base level (rule L1) without changing `levels`. Offsets are those of `text`.
+pub fn bidi_line_runs(text: str, levels: [u8], start: u64, end: u64, base: u8) -> Vec<BidiRun> {
+    if start >= end || end > text.len() || end > levels.len() { return [] }
+    let b: [u8] = text
+    // Where trailing white space starts. It only ever moves back over whole characters.
+    let trim: u64 = end
+    if base != 0 || levels[start..end].any({ l => l != 0 }) {
+        while trim > start {
+            let i: u64 = trim - 1
+            while i > start && b[i] & 0xC0 == 0x80 { i -= 1 }
+            let t = bidi_of(decode_at(b, i) & 0xFF_FFFF) & BIDI_CLASS
+            if t != BC_WS && t != BC_B && t != BC_S && !(t >= BC_LRI && t <= BC_PDI) && !is_removed(t) { break }
+            trim = i
+        }
+    }
+    let runs: Vec<BidiRun> = []
+    push_runs(mut runs, levels[start..trim], start)
+    if trim < end {
+        let k: u64 = runs.len()
+        if k > 0 && runs[k - 1].level == base {
+            runs[k - 1].end = end.to_u32()
+        } else {
+            runs.push(BidiRun { start: trim.to_u32(), end: end.to_u32(), level: base })
+        }
+    }
+    reorder_runs(mut runs)
+    runs
+}
+
+/// Rule L2 for one line's levels: its runs in visual order. Offsets count from the start of `levels`.
+pub fn bidi_reorder(levels: [u8]) -> Vec<BidiRun> {
+    let runs: Vec<BidiRun> = []
+    push_runs(mut runs, levels, 0)
+    reorder_runs(mut runs)
+    runs
+}
+
+priv fn push_runs(mut runs: Vec<BidiRun>, levels: [u8], at: u64) {
+    let n: u64 = levels.len()
+    let i: u64 = 0
+    while i < n {
+        let l = levels[i]
+        let j: u64 = i + 1
+        while j < n && levels[j] == l { j += 1 }
+        runs.push(BidiRun { start: (at + i).to_u32(), end: (at + j).to_u32(), level: l })
+        i = j
+    }
+}
+
+/// From the highest level down to the lowest odd one, turns round every stretch at that level or above.
+priv fn reorder_runs(mut runs: Vec<BidiRun>) {
+    let hi: u8 = 0
+    let low: u8 = 255
+    for r in runs {
+        if r.level > hi { hi = r.level }
+        if r.level & 1 == 1 && r.level < low { low = r.level }
+    }
+    if low == 255 { return }
+    let n: u64 = runs.len()
+    let l = hi
+    while l >= low {
+        let i: u64 = 0
+        while i < n {
+            if runs[i].level < l {
+                i += 1
+                continue
+            }
+            let j: u64 = i
+            while j < n && runs[j].level >= l { j += 1 }
+            let a: u64 = i
+            let z: u64 = j - 1
+            while a < z {
+                let x = runs[a]
+                runs[a] = runs[z]
+                runs[z] = x
+                a += 1
+                z -= 1
+            }
+            i = j
+        }
+        l -= 1
+    }
+}
+
+/// The character to draw instead of `c` in a right-to-left run (rule L4): `)` for `(`. `c` itself
+/// when it has no mirror image. Fonts may have a better glyph through the `rtlm` feature.
+pub fn bidi_mirror(c: u32) -> u32 {
+    if c >= 0x10000 || bidi_of(c) & 0x80 == 0 { return c }
+    let lo: u64 = 0
+    let hi: u64 = MIRROR_FROM.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if MIRROR_FROM[mid].to_u32() < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < MIRROR_FROM.len() && MIRROR_FROM[lo].to_u32() == c { MIRROR_TO[lo].to_u32() } else { c }
+}

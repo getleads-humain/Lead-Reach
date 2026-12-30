@@ -1,0 +1,148 @@
+/// Unicode default and language-sensitive case mapping (SpecialCasing and CaseFolding).
+namespace unorm
+
+pub fn lower(s: str) -> str { lower_locale(s, "") }
+pub fn upper(s: str) -> str { upper_locale(s, "") }
+pub fn lower_locale(s: str, lang: str) -> str { map_case(s, 0, locale(lang)) }
+pub fn upper_locale(s: str, lang: str) -> str { upper_in(s, case_language(lang)) }
+/// Full title mapping of the supplied initial (not lowercasing the rest of a word).
+/// Call with the first typographic letter from each word for CSS capitalize.
+pub fn title(s: str, lang: str) -> str { map_case(s, 2, locale(lang)) }
+/// The languages with case rules of their own as a small number, 0 for all others.
+pub fn case_language(lang: str) -> u8 {
+    if lang.len() >= 2 && lang.byte(0) | 32 == 'e' && lang.byte(1) | 32 == 'l' && (lang.len() == 2 || lang.byte(2) == '-') { 3 } else { locale(lang) }
+}
+pub fn upper_in(s: str, language: u8) -> str { if language == 3 { greek_upper(s) } else { map_case(s, 1, language) } }
+pub fn lower_in(s: str, language: u8) -> str { map_case(s, 0, language) }
+pub fn title_in(s: str, language: u8) -> str { map_case(s, 2, language) }
+pub fn case_fold(s: str) -> str { map_case(s, 3, 0) }
+pub fn case_fold_turkic(s: str) -> str { map_case(s, 3, 1) }
+pub fn simple_fold(c: u32) -> u32 { c.wrapping_add(CASE_REC[case_of(c).to_u64() * 5 + 3]) }
+
+priv fn locale(lang: str) -> u8 {
+    if lang.len() < 2 || (lang.len() > 2 && lang.byte(2) != '-') { return 0 }
+    let a = lang.byte(0) | 32
+    let b = lang.byte(1) | 32
+    if (a == 't' && b == 'r') || (a == 'a' && b == 'z') { return 1 }
+    if a == 'l' && b == 't' { return 2 }
+    0
+}
+
+priv fn emit(mut out: Vec<u8>, c: u32, mode: u64) {
+    let ix = case_of(c).to_u64() * 5
+    if CASE_REC[ix + 4] == 0 {
+        let _ = out.push_scalar(c.wrapping_add(CASE_REC[ix + mode]))
+        return
+    }
+    let lo: u64 = 0
+    let hi = SPECIAL_KEY.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if SPECIAL_KEY[m].to_u32() < c { lo = m + 1 } else { hi = m }
+    }
+    let i = SPECIAL_AT[lo].to_u64()
+    for _ in 0..mode { i += SPECIAL[i].to_u64() + 1 }
+    for j in 0..SPECIAL[i].to_u64() { let _ = out.push_scalar(SPECIAL[i + 1 + j].to_u32()) }
+}
+
+priv fn followed_by_cased(s: str) -> bool {
+    for c in s.chars() {
+        let f = flags_of(c)
+        if f & 8 == 0 { return f & 4 != 0 }
+    }
+    false
+}
+
+priv fn above(s: str) -> u32 {
+    for c in s.chars() {
+        let cc = combining_class(c)
+        if cc == 230 { return c }
+        if cc == 0 { break }
+    }
+    0
+}
+
+priv fn map_case(s: str, mode: u64, lang: u8) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let cased = false
+    let base: u32 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        at += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        if mode == 0 && c == 0x3A3 && cased && !followed_by_cased(s[at..]) {
+            let _ = out.push_scalar(0x3C2)
+        } else if lang == 1 && (mode == 0 || mode == 3) && c == 0x130 {
+            out.push('i')
+        } else if lang == 1 && (mode == 0 || mode == 3) && c == 73 && (mode == 3 || above(s[at..]) != 0x307) {
+            let _ = out.push_scalar(0x131)
+        } else if lang == 1 && (mode == 1 || mode == 2) && c == 105 {
+            let _ = out.push_scalar(0x130)
+        } else if c == 0x307 && ((lang == 1 && mode == 0 && base == 73)
+            || (lang == 2 && (mode == 1 || mode == 2) && flags_of(base) & 16 != 0)) {
+            // Drop a dot rendered redundant by the mapping of its base.
+        } else if lang == 2 && mode == 0 && (c == 0xCC || c == 0xCD || c == 0x128) {
+            out.push('i')
+            let _ = out.push_scalar(0x307)
+            let _ = out.push_scalar(if c == 0xCC { 0x300 } else if c == 0xCD { 0x301 } else { 0x303 })
+        } else {
+            emit(mut out, c, mode)
+            if lang == 2 && mode == 0 && (c == 73 || c == 74 || c == 0x12E) && above(s[at..]) != 0 {
+                let _ = out.push_scalar(0x307)
+            }
+        }
+        // Context is always that of the original input, not the characters already emitted.
+        if mode == 0 {
+            let f = flags_of(c)
+            if f & 8 == 0 { cased = f & 4 != 0 }
+        }
+        if lang != 0 {
+            let cc = combining_class(c)
+            if cc == 0 || cc == 230 { base = c + 0 }
+        }
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Greek capitals carry no accents. A diaeresis stays, and one appears where the lost accent told two vowels apart
+/// (`μάιος`, `ΜΑΪΟΣ`). The word `ή` alone keeps its accent, to tell it from the article.
+priv fn greek_upper(s: str) -> str {
+    let flat = nfd(s)
+    let out: str = ""
+    let after_accent = false
+    let after_cased = false
+    let at: u64 = 0
+    let n = flat.len()
+    while at < n {
+        let d = std.text.decode_char(flat, at)
+        let next = at + d.len
+        let accent = false
+        let dots = false
+        let iota = false
+        // Only Greek letters lose their marks.
+        let greek = (d.c >= 0x370 && d.c < 0x400) || (d.c >= 0x1F00 && d.c < 0x2000)
+        while greek && next < n {
+            let m = std.text.decode_char(flat, next)
+            match m.c {
+                0x300 | 0x301 | 0x342 => accent = true
+                0x308 => dots = true
+                0x345 => iota = true
+                0x304 | 0x306 | 0x313 | 0x314 => {}
+                _ => break
+            }
+            next += m.len
+        }
+        let big = map_case(flat[at..at + d.len], 1, 0)
+        let vowel = big is "Α" | "Ε" | "Η" | "Ι" | "Ο" | "Υ" | "Ω"
+        let iy = big is "Ι" | "Υ"
+        if iy && after_accent && !accent { dots = true }
+        out.push(big)
+        if dots && iy { let _ = out.push_scalar(0x308) }
+        if big == "Η" && accent && !iota && !after_cased && !followed_by_cased(flat[next..]) { let _ = out.push_scalar(0x301) }
+        if iota { out.push("Ι") }
+        after_accent = vowel && accent && !dots
+        let f = flags_of(d.c)
+        if f & 8 == 0 { after_cased = f & 4 != 0 }
+        at = next
+    }
+    nfc(out)
+}

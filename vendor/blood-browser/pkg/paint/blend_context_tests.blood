@@ -1,0 +1,29 @@
+namespace paint
+
+test "a blending child sees the nearest stacking context, skipping positioned auto boxes" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    d.set_attr(root,base.atom.STYLE,"background:white")
+    for rule in ["transform:translate(0)", "z-index:0", "z-index:auto", "z-index:0;background:blue", "isolation:isolate"] {
+        let row = d.create_element("div")
+        let holder = d.create_element("div")
+        let child = d.create_element("div")
+        d.append(root,row)
+        d.append(row,holder)
+        d.append(holder,child)
+        d.set_attr(row,base.atom.STYLE,"height:20px;position:relative;$rule")
+        d.set_attr(holder,base.atom.STYLE,"position:relative")
+        d.set_attr(child,base.atom.STYLE,"position:absolute;left:2px;top:3px;width:10px;height:12px;background:red;mix-blend-mode:plus-lighter")
+    }
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:20.0,h:100.0 } })
+    let bm = render(tree,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,20.0,100.0) })
+    assert pixel(bm,4,5) == rgb(255,0,0)
+    assert pixel(bm,4,25) == rgb(255,0,0)
+    assert pixel(bm,4,45) == rgb(255,255,255)
+    assert pixel(bm,4,65) == rgb(255,0,255)
+    assert pixel(bm,4,85) == rgb(255,0,0)
+}

@@ -1,0 +1,21 @@
+namespace layout
+
+test "horizontal RTL scrolls toward negative offsets and includes the end padding" {
+    let p = page()
+    p.s.texts[0].direction = .Rtl
+    let box = sized(200.0,40.0)
+    box.padding = [css.Len.Px(10.0);4]
+    box.overflow_x = .Auto
+    box.overflow_y = .Auto
+    let root = add(mut p,0,style(.Block))
+    let outer = add(mut p,root,move box)
+    let inner = add(mut p,outer,sized(500.0,60.0))
+    let t = solve(p)
+    let b = t.of_node[outer]
+    assert t.boxes[b].scroll_w == 520.0 && t.boxes[b].scroll_h == 80.0
+    t.scroll_to(b,100.0,0.0)
+    assert t.boxes[b].scroll_x == 0.0
+    t.scroll_to(b,-400.0,60.0)
+    assert t.boxes[b].scroll_x == -300.0 && t.boxes[b].scroll_y == 20.0
+    assert rect(t,inner).x == rect(t,outer).x + 10.0
+}

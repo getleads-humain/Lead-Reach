@@ -1,0 +1,364 @@
+/// Names and descriptions by the steps of "Accessible Name and Description Computation", with what Chrome
+/// does where that leaves room: what stands apart, what controls add, which roles take their text.
+namespace app
+
+/// Where a name is from.
+@derive(Copy, Eq)
+priv enum AxFrom { None, Text, Attribute, Title, Value, Label, Placeholder, Empty, Style }
+
+priv struct AxName { text: str = "", from: AxFrom = .None }
+
+/// How a name is being asked for. `refer`: something names or describes itself by it, so text counts
+/// whatever the role. `inside`: it's inside of what is named. `all`: hidden things count too, since what is
+/// referred to is hidden. `skip` is the control whose label this is, `host` what the name is for.
+@derive(Copy)
+priv struct AxAsk { refer: bool = false, inside: bool = false, all: bool = false, skip: base.NodeId = base.NO_NODE, host: base.NodeId = base.NO_NODE, depth: u32 = 0 }
+
+/// One thing that adds to the text of what it's in: text, an element or generated content.
+priv struct AxBit { node: base.NodeId = base.NO_NODE, text: str = "", from: AxFrom = .None, inline: bool = true }
+
+/// White space as one space each, with those at the ends.
+priv fn ax_squeeze(text: str) -> str {
+    let out = web.collapse(text)
+    if out == "" { return if text == "" { "" } else { " " } }
+    let b: [u8] = text
+    "${if blank_byte(b[0]) { " " } else { "" }}$out${if blank_byte(b[b.len() - 1]) { " " } else { "" }}"
+}
+priv fn blank_byte(c: u8) -> bool { c is 32 | 9 | 10 | 12 | 13 }
+
+/// Whether the text inside gives a role its name.
+priv fn named_by_text(role: str) -> bool {
+    match role {
+        "button" | "link" | "heading" | "option" | "cell" | "gridcell" | "columnheader" | "rowheader" | "tab" | "menuitem" | "menuitemcheckbox" | "menuitemradio"
+        | "checkbox" | "radio" | "switch" | "treeitem" | "tooltip" | "DisclosureTriangle" | "DisclosureTriangleGrouped" | "term" | "math" | "graphics-object" | "LayoutTableCell"
+        | "doc-backlink" | "doc-biblioref" | "doc-glossref" | "doc-noteref" | "doc-subtitle" => true
+        _ => false
+    }
+}
+/// Whether the text inside of a role adds to the name of what it's in: containers of many things don't.
+priv fn adds_text(role: str, tag: str, given: bool) -> bool {
+    if named_by_text(role) { return true }
+    match role {
+        "alert" | "alertdialog" | "application" | "article" | "banner" | "blockquote" | "combobox" | "comment" | "complementary" | "dialog" | "document" | "feed" | "figure"
+        | "form" | "grid" | "image" | "listbox" | "log" | "main" | "marquee" | "menu" | "menubar" | "navigation" | "note" | "progressbar" | "radiogroup" | "row" | "rowgroup"
+        | "search" | "sectionheader" | "separator" | "status" | "table" | "tablist" | "tabpanel" | "timer" | "toolbar" | "tree" | "treegrid" | "suggestion" | "graphics-document"
+        | "graphics-symbol" | "MathMLMath" | "PluginObject" | "EmbeddedObject" | "RubyAnnotation" | "SvgRoot" | "Iframe" | "IframePresentational" | "Video" | "Audio" | "ColorWell" | "Date" | "DateTime" | "InputTime" => false
+        "group" => !given && tag is "address" | "details" | "div" | "span"
+        "contentinfo" | "sectionfooter" => !given
+        _ => !role.starts_with("doc-")
+    }
+}
+/// Roles that ARIA lets nothing name: a title only describes them.
+priv fn nameless(role: str) -> bool {
+    role is "generic" | "caption" | "code" | "definition" | "deletion" | "emphasis" | "insertion" | "mark" | "paragraph" | "strong" | "subscript" | "superscript"
+        | "suggestion" | "time" | "term" | "none"
+}
+
+/// Whether the box of `n` flows in the line with the text around it.
+priv fn ax_in_line(h: web.Host, n: base.NodeId, which: css.Pseudo) -> bool {
+    let s = css.style_id(h.view.styles, n, which)
+    if s == css.NO_STYLE || which is .None && tag_of(h.doc, n) is "svg" | "canvas" | "video" | "audio" | "iframe" | "object" | "embed" { return false }
+    let x: view css.ComputedStyle = h.view.styles.pool[s]
+    if !(x.display is .Inline | .Ruby | .RubyBase | .RubyText) || !(x.float is .None) || x.position is .Absolute | .Fixed { return false }
+    let up = if which is .None { ax_up(h, n) } else { n }
+    while up.is_some() && h.doc.at(up).kind is .Element && css.style_id(h.view.styles, up, .None) != css.NO_STYLE && h.view.styles.pool[css.style_id(h.view.styles, up, .None)].display is .Contents { up = ax_up(h, up) }
+    if up.is_none() || !(h.doc.at(up).kind is .Element) { return true }
+    let p = css.style_id(h.view.styles, up, .None)
+    p == css.NO_STYLE || !(h.view.styles.pool[p].display is .Flex | .InlineFlex | .Grid | .InlineGrid)
+}
+
+priv fn ax_in_canvas(d: dom.Document, n: base.NodeId) -> bool {
+    let at = d.at(n).parent
+    while at.is_some() { if tag_of(d, at) == "canvas" { return true }; at = d.at(at).parent }
+    false
+}
+
+priv fn ax_boxed(h: web.Host, n: base.NodeId) -> bool { n.ix < h.view.tree.of_node.len() && h.view.tree.of_node[n.ix] != layout.NONE }
+
+/// What a text node says: as it is on the screen, or as written when it's hidden and still counts.
+priv fn ax_words(h: web.Host, n: base.NodeId, all: bool) -> AxBit {
+    let shown = std.text.join(web.shown_lines(h, n), "")
+    if shown != "" { return AxBit { text: shown } }
+    // Drawings and what a canvas holds have no lines here.
+    let up = h.doc.at(n).parent
+    let drawn = up.is_some() && in_svg(h.doc, up)
+    AxBit { text: if all || drawn || ax_in_canvas(h.doc, n) { web.collapse(h.doc.at(n).text) } else { "" }, inline: drawn }
+}
+
+/// The block that the line `n` is in belongs to.
+priv fn ax_block(h: web.Host, n: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() && h.doc.at(at).kind is .Element && ax_in_line(h, at, .None) { at = ax_up(h, at) }
+    at
+}
+
+/// The text of `::before` or `::after`.
+priv fn ax_made(h: web.Host, n: base.NodeId, which: css.Pseudo, mut out: Vec<AxBit>) {
+    let g = web.generated_text(h, n, which)
+    if g.text != "" { out.push(AxBit { text: g.text.clone(), from: if g.alt { .Style } else { .Text }, inline: ax_in_line(h, n, which) }) }
+}
+
+/// What adds to the text of `n`, in order. What the tree has no node for is replaced by what's in it.
+priv fn ax_bits(h: web.Host, l: AxLabels, n: base.NodeId, ask: AxAsk, mut out: Vec<AxBit>, depth: u32) {
+    if depth > 64 { return }
+    let d: view dom.Document = h.doc
+    ax_made(h, n, .Before, mut out)
+    let seen = ask.all || ax_visible(h, n)
+    let details = tag_of(d, n) == "details"
+    let kids = web.flat_children(h, n)
+    if details {
+        let first = ax_part(d, n, "summary")
+        if first.is_none() { out.push(AxBit { text: "Details", inline: false }) }
+        kids.retain { k => k == first || attr_of(d, n, "open").is_some() }
+    }
+    for m in ax_owned(h, l, n) { kids.push(m) }
+    let actions = if ask.host.is_some() && aria_of(h, ask.host, "aria-actions").is_some() { ax_refs(h, ask.host, "aria-actions") } else { [] }
+    for k in kids {
+        if l.owner.lookup(k.ix) is .Some(o) && o != n.ix || k == ask.skip || actions.contains(k) { continue }
+        if d.at(k).kind is .Text { if seen { let t = ax_words(h, k, ask.all); if t.text != "" { t.node = k; out.push(move t) } }; continue }
+        if !(d.at(k).kind is .Element) { continue }
+        let tag = tag_of(d, k)
+        if tag is "script" | "style" | "template" | "noscript" | "datalist" | "map" | "wbr" | "head" { continue }
+        if !ask.all && ax_gone(h, k) { continue }
+        if tag == "br" { out.push(AxBit { text: "\n" }); continue }
+        let shown = ax_shown(h, k)
+        if shown && !ax_visible(h, k) && !ask.all { ax_bits(h, l, k, ask, mut out, depth + 1); continue }
+        if shown && ax_left_out(h, l, k, ax_role(h, l, k), false) == "drop" && ax_in_line(h, k, .None) { ax_bits(h, l, k, ask, mut out, depth + 1); continue }
+        out.push(AxBit { node: k, inline: ax_in_line(h, k, .None) && (!ask.all || ax_boxed(h, k)) && (l.owner.is_empty() || !l.owner.contains(k.ix) || ax_block(h, k) == ax_block(h, n)) })
+    }
+    ax_made(h, n, .After, mut out)
+}
+
+priv fn ax_control(d: dom.Document, n: base.NodeId) -> bool { n.is_some() && tag_of(d, n) is "button" | "input" | "select" | "textarea" | "output" | "object" }
+
+/// Text inside, with the names of what has its own.
+priv fn ax_content(h: web.Host, l: AxLabels, n: base.NodeId, ask: AxAsk, mut seen: Set<u32>) -> str {
+    if ask.depth > 64 { return "" }
+    let bits: Vec<AxBit> = []
+    ax_bits(h, l, n, ask, mut bits, 0)
+    let tree = ax_role(h, l, n) == "treeitem"
+    let out = ""
+    let last = AxBit {}
+    let inner = AxAsk { refer: ask.refer, inside: true, all: ask.all, skip: ask.skip, host: ask.host, depth: ask.depth + 1 }
+    for i in 0..bits.len() {
+        // Enough is enough: Chrome stops there too.
+        if seen.len() > 100 { break }
+        let text = bits[i].text.clone()
+        let from = bits[i].from
+        let node = bits[i].node
+        if node.is_some() && h.doc.at(node).kind is .Text { let _ = seen.insert(node.ix) }
+        else if node.is_some() {
+            // Nothing is said twice, but for what something is named by.
+            if seen.contains(node.ix) && !ask.refer { continue }
+            let role = ax_role(h, l, node)
+            // Items in items have names of their own.
+            if tree && role == "group" { continue }
+            if role == "none" && tag_of(h.doc, node) != "img" { text = ax_content(h, l, node, inner, mut seen); from = .Text }
+            else { let said = ax_say(h, l, node, inner, mut seen); text = said.text.clone(); from = said.from }
+        }
+        if out != "" && text != "" && !ends_blank(out) && !starts_blank(text) {
+            // Boxes apart, controls, and names that aren't text on the page don't run into what's beside them.
+            if !(last.inline && bits[i].inline) || ax_apart(last.from) || ax_apart(from) || ax_control(h.doc, last.node) || ax_control(h.doc, node) { out.push(" ") }
+        }
+        out.push(text)
+        last = AxBit { node, from, inline: bits[i].inline }
+    }
+    out
+}
+priv fn ax_apart(f: AxFrom) -> bool { !(f is .None | .Text | .Empty) }
+priv fn ends_blank(t: str) -> bool { t.ends_with(" ") || t.ends_with("\n") || t.ends_with("\t") }
+priv fn starts_blank(t: str) -> bool { t.starts_with(" ") || t.starts_with("\n") || t.starts_with("\t") }
+
+/// What a control inside of something named adds to that name: its value. "" for none.
+priv fn ax_held(h: web.Host, l: AxLabels, n: base.NodeId, role: str, ask: AxAsk, mut seen: Set<u32>) -> str {
+    let d: view dom.Document = h.doc
+    let tag = tag_of(d, n)
+    let now = if l.values.lookup(n.ix) is .Some(v) { v } else if tag == "textarea" { d.text_content(n) } else { attr_text(d, n, "value") }
+    match role {
+        "textbox" | "searchbox" => if tag is "input" | "textarea" { if lower_ascii(attr_text(d, n, "type")) == "password" { dots(now) } else { now } } else { ax_content(h, l, n, AxAsk { refer: true, all: ask.all, depth: ask.depth + 1 }, mut seen) }
+        "combobox" | "listbox" => {
+            if tag == "input" { return now }
+            let parts: Vec<str> = []
+            if tag == "select" {
+                for i in 0..web.HTMLSelectElement_length(d, n) {
+                    let o = web.HTMLSelectElement_item(d, n, i)
+                    if web.HTMLOptionElement_selected(d, o) { parts.push(web.HTMLOptionElement_text(d, o)) }
+                }
+            } else if role == "listbox" {
+                let k = d.at(n).first
+                while k.is_some() {
+                    if d.at(k).kind is .Element && aria_text(h, k, "aria-selected") == "true" { parts.push(web.collapse(ax_say(h, l, k, AxAsk { inside: true, all: ask.all, depth: ask.depth + 1 }, mut seen).text)) }
+                    k = d.next_in(k, n)
+                }
+            } else if ask.refer || web.takes_focus(d, n) { return ax_content(h, l, n, AxAsk { refer: true, all: ask.all, depth: ask.depth + 1 }, mut seen) }
+            std.text.join(parts, " ")
+        }
+        "slider" | "spinbutton" | "progressbar" | "meter" | "scrollbar" => {
+            let said = aria_text(h, n, "aria-valuetext")
+            if said != "" { return said }
+            let given = aria_text(h, n, "aria-valuenow")
+            if ax_number(now) is .Some(v) && tag != "input" { now = num(v) }
+            if tag is "input" | "progress" | "meter" {
+                if now != "" { return now }
+                return if tag == "meter" { "0" } else if role == "slider" { "50" } else { "" }
+            }
+            if given != "" { given } else if role is "slider" | "scrollbar" { "50" } else if role == "progressbar" { "" } else { "0" }
+        }
+        _ => ""
+    }
+}
+
+/// The names of what `list` holds, one after the other.
+priv fn ax_join(h: web.Host, l: AxLabels, list: [base.NodeId], ask: AxAsk, mut seen: Set<u32>) -> str {
+    let parts: Vec<str> = []
+    for m in list {
+        let part = web.collapse(ax_say(h, l, m, AxAsk { refer: true, all: ax_hidden_up(h, m), skip: ask.skip, depth: ask.depth + 1 }, mut seen).text)
+        if part != "" { parts.push(part) }
+    }
+    std.text.join(parts, " ")
+}
+
+/// The name of an element and where it's from, with the white space as it comes.
+priv fn ax_say(h: web.Host, l: AxLabels, n: base.NodeId, ask: AxAsk, mut seen: Set<u32>) -> AxName {
+    if ask.depth > 64 { return AxName {} }
+    let d: view dom.Document = h.doc
+    let _ = seen.insert(n.ix)
+    if d.at(n).kind is .Text { return AxName { text: ax_words(h, n, true).text, from: .Text } }
+    if tag_of(d, n) == "slot" && !ask.refer && !ask.inside { return AxName {} }
+    if layout.alt_text(d, h.view.styles, n, .None) is .Some(t) && h.view.styles.pool[css.style_id(h.view.styles, n, .None)].content[0] is .Url(_) { return AxName { text: t, from: .Style } }
+    let role = ax_role(h, l, n)
+    if tag_of(d, n) == "slot" { return AxName { text: ax_content(h, l, n, ask, mut seen), from: .Text } }
+    // Reading metadata does not provide a playback decoder.
+    if tag_of(d, n) is "video" | "audio" { return AxName { text: "Unable to play media.", from: .Attribute } }
+    if ask.inside || ask.refer {
+        let held = ax_held(h, l, n, role, ask, mut seen)
+        if held != "" || tag_of(d, n) == "select" { return AxName { text: held, from: .Value } }
+    }
+    if !ask.refer {
+        let by = ax_refs(h, n, "aria-labelledby")
+        if by.is_empty() { by = ax_refs(h, n, "aria-labeledby") }
+        if !by.is_empty() {
+            let all = ax_join(h, l, by, ask, mut seen)
+            if all != "" { return AxName { text: all, from: .Label } }
+        }
+    }
+    let own = aria_text(h, n, "aria-label")
+    if web.collapse(own) != "" { return AxName { text: own, from: .Attribute } }
+    if role != "none" { if ax_native_name(h, l, n, role, ask, mut seen) is .Some(x) { return x } }
+    let given = ax_given(h, l, n) != ""
+    let tag = tag_of(d, n)
+    // What can be edited is a value, not a name.
+    let edited = !ask.refer && !ask.inside && web.editable_region(d, n) == n
+    if ask.refer || !edited && (if ask.inside { adds_text(role, tag, given) } else { named_by_text(role) || role == "row" && ax_grid_around(h, l, n) }) {
+        let inner = AxAsk { refer: ask.refer, inside: ask.inside, all: ask.all, skip: ask.skip, host: if ask.inside || ask.refer { ask.host } else { n }, depth: ask.depth }
+        let t = ax_content(h, l, n, inner, mut seen)
+        if web.collapse(t) != "" { return AxName { text: t, from: .Text } }
+    }
+    let title = attr_text(d, n, "title")
+    if title == "" || nameless(role) && !(ask.refer && !ask.inside) && !(role == "generic" && !given && (tag.contains("-") || edited)) { return AxName {} }
+    AxName { text: title, from: .Title }
+}
+
+/// The name by the means that HTML and SVG have for it.
+priv fn ax_native_name(h: web.Host, l: AxLabels, n: base.NodeId, role: str, ask: AxAsk, mut seen: Set<u32>) -> Option<AxName> {
+    let d: view dom.Document = h.doc
+    let tag = tag_of(d, n)
+    if in_svg(d, n) {
+        let t = ax_part(d, n, "title")
+        if t.is_some() { let text = web.collapse(d.text_content(t)); if text != "" { return .Some(AxName { text, from: .Label }) } }
+        let link = if tag == "a" { web.collapse(xlink_text(d, n, "title")) } else { "" }
+        return if link != "" { .Some(AxName { text: link, from: .Attribute }) } else { .None }
+    }
+    if tag is "input" | "textarea" | "select" | "progress" | "meter" | "output" | "button" && l.of.get_view(n.ix) is .Some(list) {
+        // A control with labels is named by them, though they say nothing.
+        let parts: Vec<str> = []
+        for i in 0..list.len() {
+            if ax_hidden_up(h, list[i]) { continue }
+            let part = web.collapse(ax_say(h, l, list[i], AxAsk { refer: true, skip: n, depth: ask.depth + 1 }, mut seen).text)
+            if part != "" { parts.push(part) }
+        }
+        let text = std.text.join(parts, " ")
+        return .Some(AxName { from: if text == "" { .Empty } else { .Label }, text })
+    }
+    let kind = lower_ascii(attr_text(d, n, "type"))
+    let title = attr_text(d, n, "title")
+    match tag {
+        "input" => {
+            if kind is "submit" | "button" | "reset" {
+                let v = l.values.lookup(n.ix) ?? attr_text(d, n, "value")
+                if v == "" { v = attr_text(d, n, "value") }
+                if v != "" { return .Some(AxName { text: v, from: .Value }) }
+                if attr_of(d, n, "value").is_none() && kind != "button" { return .Some(AxName { text: if kind == "submit" { "Submit" } else { "Reset" }, from: .Value }) }
+            }
+            if kind == "file" { return .Some(AxName { text: if attr_of(d, n, "multiple").is_some() { "Choose Files" } else { "Choose File" }, from: .Value }) }
+            if kind == "image" {
+                if attr_of(d, n, "alt") is .Some(alt) { return .Some(AxName { from: if alt == "" { .Empty } else { .Attribute }, text: alt }) }
+                if title == "" { let v = attr_text(d, n, "value"); return .Some(AxName { text: if v != "" { v } else { "Submit" }, from: .Value }) }
+            }
+            if title.trim() != "" { return .Some(AxName { text: title, from: .Title }) }
+            if kind is "checkbox" | "radio" | "range" | "color" | "submit" | "button" | "reset" | "date" | "month" | "week" | "time" | "datetime-local" { return .None }
+            ax_placeholder(h, n)
+        }
+        "textarea" => if title.trim() != "" { .Some(AxName { text: title, from: .Title }) } else { ax_placeholder(h, n) }
+        // Said to be nothing by an empty text, which a title doesn't change.
+        "img" | "area" => { let alt = attr_of(d, n, "alt") ?? return .None; .Some(AxName { from: if alt == "" { .Empty } else { .Attribute }, text: alt }) }
+        "option" => {
+            let t = attr_text(d, n, "label")
+            if t != "" { return .Some(AxName { text: t, from: .Attribute }) }
+            let own = if ax_lined(h, n) { "" } else { web.HTMLOptionElement_text(d, n) }
+            if own != "" { .Some(AxName { text: own, from: .Text }) } else { .None }
+        }
+        "optgroup" | "fieldset" | "table" => {
+            let t = attr_text(d, n, "label")
+            if tag == "optgroup" && t != "" { return .Some(AxName { text: t, from: .Attribute }) }
+            let k = ax_part(d, n, if tag == "table" { "caption" } else { "legend" })
+            if k.is_some() && web.editable_region(d, n).is_none() && (tag == "optgroup" || !ax_hidden_up(h, k)) {
+                let text = web.collapse(ax_say(h, l, k, AxAsk { refer: true, all: tag == "optgroup", depth: ask.depth + 1 }, mut seen).text)
+                if text != "" { return .Some(AxName { text, from: .Label }) }
+            }
+            let about = if tag == "table" { attr_text(d, n, "summary") } else { "" }
+            if about != "" { .Some(AxName { text: about, from: .Attribute }) } else { .None }
+        }
+        _ => {
+            let _ = role
+            if web.editable_region(d, n) == n || role is "textbox" | "searchbox" { ax_placeholder(h, n) } else { .None }
+        }
+    }
+}
+
+priv fn ax_placeholder(h: web.Host, n: base.NodeId) -> Option<AxName> {
+    let t = if tag_of(h.doc, n) is "input" | "textarea" { attr_text(h.doc, n, "placeholder") } else { "" }
+    if web.collapse(t) == "" { t = aria_text(h, n, "aria-placeholder") }
+    if web.collapse(t) != "" { .Some(AxName { text: t, from: .Placeholder }) } else { .None }
+}
+
+/// The name of an element as it's told. When asking for many, make the labels once.
+priv fn ax_text(h: web.Host, l: AxLabels, n: base.NodeId) -> str { ax_told(ax_name(h, l, n)) }
+priv fn ax_name(h: web.Host, l: AxLabels, n: base.NodeId) -> AxName { let seen: Set<u32> = Set.new(); ax_say(h, l, n, AxAsk {}, mut seen) }
+priv fn ax_told(x: AxName) -> str { if x.from is .Attribute && web.collapse(x.text) == "" { x.text.clone() } else { ax_squeeze(x.text) } }
+
+priv fn ax_description(h: web.Host, l: AxLabels, n: base.NodeId, name: AxName) -> str {
+    let d: view dom.Document = h.doc
+    let seen: Set<u32> = Set.new()
+    let by = ax_refs(h, n, "aria-describedby")
+    if !by.is_empty() { return ax_join(h, l, by, AxAsk {}, mut seen) }
+    let given = web.collapse(aria_text(h, n, "aria-description"))
+    if given != "" { return given }
+    let tag = tag_of(d, n)
+    if in_svg(d, n) {
+        let k = ax_part(d, n, "desc")
+        if k.is_some() { let t = web.collapse(d.text_content(k)); if t != "" { return t } }
+    }
+    match tag {
+        "ruby" => if ax_role(h, l, n) == "Ruby" { let k = ax_part(d, n, "rt"); if k.is_some() { return web.collapse(d.text_content(k)) } }
+        "table" => {
+            let k = ax_part(d, n, "caption")
+            if k.is_some() && !(name.from is .Label | .None) { return web.collapse(ax_content(h, l, k, AxAsk { refer: true }, mut seen)) }
+        }
+        "summary" => if ax_role(h, l, n) == "generic" { let t = web.collapse(ax_content(h, l, n, AxAsk { refer: true }, mut seen)); if t != "" { return t } }
+        "input" => if lower_ascii(attr_text(d, n, "type")) is "submit" | "button" | "reset" && !(name.from is .Value) { let v = attr_text(d, n, "value"); if v != "" { return v } }
+        _ => {}
+    }
+    if name.from is .Title || name.from is .Empty && (tag is "textarea" | "select" | "meter" | "progress" | "output" | "button" || tag == "input" && ax_role(h, l, n) != "button") { return "" }
+    web.collapse(attr_text(d, n, "title"))
+}

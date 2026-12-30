@@ -1,0 +1,154 @@
+namespace paint
+
+/// Use the actual cascade with the small fixed boxes of render_tests.
+priv fn icon_page(style:str, shadow:bool) -> Page {
+    let pg = page(48.0,32.0)
+    let parent = add_box(mut pg,1,"span",rect(0.0,0.0,48.0,32.0),base.TRANSPARENT)
+    let wrapper = pg.t.boxes[parent].node
+    pg.d.set_attr(wrapper,base.atom.STYLE,style)
+    let b = add_box(mut pg,parent,"svg",rect(0.0,0.0,48.0,32.0),base.TRANSPARENT)
+    pg.t.boxes[b].kind = .Replaced
+    let n = pg.t.boxes[b].node
+    pg.d.nodes[n.ix].ns = .Svg
+    if shadow {
+        pg.d.remove(n)
+        let root = pg.d.create_shadow(wrapper,0)
+        pg.d.append(root,n)
+    }
+    pg.d.set_attr(n,base.atom.VIEW_BOX,"0 0 48 32")
+    pg
+}
+
+priv fn style_icon(mut pg:Page) {
+    let e = css.Engine.new(css.Media {})
+    pg.s = e.style_all(mut pg.d)
+    for i in 1..pg.t.boxes.len() {
+        pg.t.boxes[i].style = pg.s.of_node[pg.t.boxes[i].node.ix]
+    }
+}
+
+test "SVG inherits the HTML paint, including currentColor at each painted descendant" {
+    for shadow in [false,true] {
+        let pg = icon_page("color:#0a2;fill:currentColor;stroke:#00f;stroke-width:4px;stroke-linejoin:round",shadow)
+        let root = pg.t.boxes[3].node
+        let _ = element(mut pg.d,root,"rect",[("x","4"),("y","4"),("width","16"),("height","16")])
+        let _ = element(mut pg.d,root,"path",[("d","M26 4h16v16h-16Z"),("color","red")])
+        style_icon(mut pg)
+        let bm = shot(mut pg)
+        assert pixel(bm,10,10) == rgb(0,170,34)
+        assert pixel(bm,32,10) == rgb(255,0,0)
+        assert pixel(bm,3,10) == rgb(0,0,255)
+    }
+}
+
+test "use takes its paints from the instance rather than the definition's ancestors" {
+    for shadow in [false,true] {
+        let pg = icon_page("fill:#f00;stroke:blue;stroke-width:6px;paint-order:stroke fill",shadow)
+        let root = pg.t.boxes[3].node
+        let defs = element(mut pg.d,root,"defs",[("fill","lime"),("stroke","none")])
+        let sym = element(mut pg.d,defs,"symbol",[("id","tile")])
+        let _ = element(mut pg.d,sym,"rect",[("x","4"),("y","4"),("width","15"),("height","16")])
+        let _ = element(mut pg.d,root,"use",[("href","#tile")])
+        let _ = element(mut pg.d,root,"use",[("href","#tile"),("x","22"),("fill","lime"),("paint-order","normal")])
+        style_icon(mut pg)
+        let bm = shot(mut pg)
+        assert pixel(bm,10,10) == rgb(255,0,0)
+        assert pixel(bm,2,10) == rgb(0,0,255)
+        assert pixel(bm,5,10) == rgb(255,0,0)
+        assert pixel(bm,27,10) == rgb(0,0,255)
+        assert pixel(bm,32,10) == rgb(0,255,0)
+    }
+}
+
+test "SVG visibility can be restored inside hidden groups; opacity and evenodd descend from HTML" {
+    let pg = icon_page("fill:black;fill-rule:evenodd;fill-opacity:.5;visibility:hidden",false)
+    let root = pg.t.boxes[3].node
+    let group = element(mut pg.d,root,"g",[])
+    let _ = element(mut pg.d,group,"rect",[("width","48"),("height","32"),("fill","red")])
+    let _ = element(mut pg.d,group,"path",[("d","M2 2h30v26h-30Z M8 8h16v12h-16Z"),("visibility","visible")])
+    style_icon(mut pg)
+    let bm = shot(mut pg)
+    assert pixel(bm,5,5).r >= 126 && pixel(bm,5,5).r <= 129
+    assert pixel(bm,12,12) == base.WHITE
+    assert pixel(bm,40,5) == base.WHITE
+}
+
+test "use preserves inherited font, anchor, dash list and marker references" {
+    let pg = icon_page("font: bold 22px serif;letter-spacing:3px;text-anchor:end;stroke-dasharray:6px 2px;marker-end:url(#pin);clip-rule:evenodd",false)
+    let root = pg.t.boxes[3].node
+    let defs = element(mut pg.d,root,"defs",[("font-weight","normal"),("text-anchor","middle")])
+    let sym = element(mut pg.d,defs,"symbol",[("id","tile")])
+    let label = element(mut pg.d,sym,"text",[])
+    let use = element(mut pg.d,root,"use",[("href","#tile")])
+    style_icon(mut pg)
+    let parent = Svg { d:pg.d,root,css:.Some(pg.s),images:pg.im }
+    let g = Svg { d:pg.d,root,css:.Some(pg.s),images:pg.im,boundary:sym,use_site:use,caller:.Some(parent) }
+    assert svg_text_field(g,label,css.prop.FONT_WEIGHT) is .Some(t) && t.weight == 700
+    assert svg_text_field(g,label,css.prop.LETTER_SPACING) is .Some(t) && t.letter_spacing == 3.0
+    assert svg_inherited(g,label,css.prop.TEXT_ANCHOR,"text-anchor") == "end"
+    assert svg_property(g,label,css.prop.CLIP_RULE,"clip-rule") == "evenodd"
+    assert svg_property(g,label,css.prop.STROKE_DASHARRAY,"stroke-dasharray").contains("6")
+    assert url_fragment(svg_property(g,label,css.prop.MARKER_END,"marker-end")) == "pin"
+}
+
+test "inherited opacity, caps, dashes and clip rule affect ink, not just computed values" {
+    let pg = icon_page("fill:black;clip-rule:evenodd;stroke:blue;stroke-width:4px;stroke-linecap:round;stroke-opacity:.5;stroke-dasharray:6px 8px",false)
+    let root = pg.t.boxes[3].node
+    let clip = element(mut pg.d,root,"clipPath",[("id","ring")])
+    let _ = element(mut pg.d,clip,"path",[("d","M0 0h44v18H0Z M6 4h26v10H6Z")])
+    let _ = element(mut pg.d,root,"rect",[("width","44"),("height","18"),("clip-path","url(#ring)"),("stroke","none")])
+    let _ = element(mut pg.d,root,"line",[("x1","5"),("y1","25"),("x2","43"),("y2","25")])
+    style_icon(mut pg)
+    let bm = shot(mut pg)
+    assert pixel(bm,3,7) == base.BLACK
+    assert pixel(bm,15,7) == base.WHITE
+    assert pixel(bm,4,25).b == 255 && pixel(bm,4,25).r < 155
+    assert pixel(bm,8,25).r >= 126 && pixel(bm,8,25).r <= 129
+    assert pixel(bm,15,25) == base.WHITE
+}
+
+test "an HTML marker reference paints the tip of a shadow SVG path" {
+    let pg = icon_page("marker-end:url(#dot);stroke:black;stroke-width:1px",true)
+    let root = pg.t.boxes[3].node
+    let defs = element(mut pg.d,root,"defs",[])
+    let pin = element(mut pg.d,defs,"marker",[("id","dot"),("markerWidth","8"),("markerHeight","8"),("refX","4"),("refY","4")])
+    let _ = element(mut pg.d,pin,"rect",[("width","8"),("height","8"),("fill","lime"),("stroke","none")])
+    let _ = element(mut pg.d,root,"path",[("d","M4 16H36")])
+    style_icon(mut pg)
+    let bm = shot(mut pg)
+    assert pixel(bm,37,17) == rgb(0,255,0)
+    assert pixel(bm,5,17) == base.WHITE
+}
+
+test "a shadow clip use respects a local winding-rule override" {
+    for local in [false,true] {
+        let pg = icon_page("clip-rule:evenodd;fill:lime",true)
+        let root = pg.t.boxes[3].node
+        let defs = element(mut pg.d,root,"defs",[("clip-rule","nonzero")])
+        let shape = element(mut pg.d,defs,"path",[("id","shape"),("d","M2 2h36v24H2Z M8 8h20v12H8Z")])
+        if local { pg.d.set_attr(shape,base.atom.STYLE,"clip-rule:nonzero") }
+        let clip = element(mut pg.d,root,"clipPath",[("id","clip")])
+        let _ = element(mut pg.d,clip,"use",[("href","#shape")])
+        let _ = element(mut pg.d,root,"rect",[("width","48"),("height","32"),("clip-path","url(#clip)")])
+        style_icon(mut pg)
+        let bm = shot(mut pg)
+        assert pixel(bm,4,4) == rgb(0,255,0)
+        assert pixel(bm,12,12) == (if local { rgb(0,255,0) } else { base.WHITE })
+        assert pixel(bm,45,12) == base.WHITE
+    }
+}
+
+test "a non-scaling stroke keeps its width and dashes in the space around the picture" {
+    let pg = icon_page("fill:none;stroke:blue;stroke-width:4px",false)
+    let root = pg.t.boxes[3].node
+    pg.d.set_attr(root,base.atom.VIEW_BOX,"0 0 1 1")
+    let _ = pg.d.set_attr(root,pg.d.atoms.intern("preserveAspectRatio"),"none")
+    let _ = element(mut pg.d,root,"path",[("d","M-100 .25L1.5 .25"),("vector-effect","non-scaling-stroke")])
+    let _ = element(mut pg.d,root,"path",[("d","M0 .75L1 .75"),("style","vector-effect:non-scaling-stroke;stroke-dasharray:12px 12px")])
+    style_icon(mut pg)
+    let bm = shot(mut pg)
+    assert pixel(bm,20,7) == rgb(0,0,255) && pixel(bm,20,9) == rgb(0,0,255)
+    assert pixel(bm,20,4) == base.WHITE && pixel(bm,20,12) == base.WHITE
+    assert pixel(bm,6,24) == rgb(0,0,255) && pixel(bm,18,24) == base.WHITE && pixel(bm,30,24) == rgb(0,0,255)
+    assert pixel(bm,6,29) == base.WHITE
+}

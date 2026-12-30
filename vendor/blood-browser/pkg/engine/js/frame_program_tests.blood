@@ -1,0 +1,84 @@
+namespace js
+
+test "duplicate frame scripts share syntax but not bindings or lazy compilation" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let child = Runtime.new()?
+    defer child.close()
+    rt.host.o.scripts = true
+    child.host.o.scripts = true
+    let padding = std.text.repeat(" ", 33000)
+    let src = "let n=0;function next(){return ++n} function mapped(a){arguments[0]=42;return a} class A{} class B extends A{field=()=>1;constructor(){(()=>super())()}} next();$padding"
+    assert rt.eval_frame_script(src, "one")? == Value.int(1)
+    assert rt.host.html_api.bridge.programs.len() == 1
+    assert rt.units[0].tree.nodes.is_empty()
+    std.mem.swap(mut rt.host.html_api.bridge, mut child.host.html_api.bridge)
+    assert child.eval_frame_script(src, "two")? == Value.int(1)
+    assert child.host.html_api.bridge.programs.len() == 1
+    child.collect()
+    assert child.eval_script("next()===2 && mapped(1)===42 && new B().field.name==='field'", "child")? == TRUE
+    assert (try child.eval_frame_script(src, "again")).is_err()
+    std.mem.swap(mut rt.host.html_api.bridge, mut child.host.html_api.bridge)
+    rt.collect()
+    assert rt.eval_script("next()===2 && new B().field()===1 && mapped(2)===42 && next.toString().includes('++n')", "parent")? == TRUE
+    assert rt.eval_frame_script("var second=1;function unused(){}$padding", "one")? == UNDEFINED
+    assert rt.eval_frame_script("var second=2;function unused(){}$padding", "one")? == UNDEFINED
+    assert rt.eval_script("second", "after")? == Value.int(2)
+    assert rt.host.html_api.bridge.programs.len() == 3
+}
+
+test "a script that collects while it runs is still parsed only once for all frames" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let child = Runtime.new()?
+    defer child.close()
+    rt.host.o.scripts = true
+    child.host.o.scripts = true
+    let src = "let n=0;function next(){return ++n} function unused(a){return a+1} next();${std.text.repeat(" ", 33000)}"
+    // Every collection lets syntax go.
+    rt.gc_stress = true
+    assert rt.eval_frame_script(src, "one")? == Value.int(1)
+    assert rt.host.html_api.bridge.programs.len() == 1
+    let id = rt.units.len() - 1
+    assert rt.units[id].frame_program == 0
+    // Another script's syntax still goes, and a failing one leaves nothing behind.
+    assert (try rt.eval_frame_script("throw 1;function f(){}$src", "bad")).is_err()
+    assert rt.host.html_api.bridge.programs.len() == 1
+    std.mem.swap(mut rt.host.html_api.bridge, mut child.host.html_api.bridge)
+    child.gc_stress = true
+    assert child.eval_frame_script(src, "two")? == Value.int(1)
+    assert child.host.html_api.bridge.programs.len() == 1
+    assert child.eval_script("next() + unused(5)", "after")? == Value.int(8)
+}
+
+test "a script whose syntax went while it ran is not lent to the next frame" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let child = Runtime.new()?
+    defer child.close()
+    rt.host.o.scripts = true
+    child.host.o.scripts = true
+    let src = "let n=0;function next(){return ++n} function unused(a){return a} next();${std.text.repeat(" ", 33000)}"
+    rt.gc_stress = true
+    assert rt.eval_frame_script(src, "one")? == Value.int(1)
+    std.mem.swap(mut rt.host.html_api.bridge, mut child.host.html_api.bridge)
+    assert child.eval_frame_script(src, "two")? == Value.int(1)
+    assert child.eval_script("next() + unused(5)", "after")? == Value.int(7)
+    std.mem.swap(mut rt.host.html_api.bridge, mut child.host.html_api.bridge)
+    assert rt.eval_script("next() + unused(5)", "after")? == Value.int(7)
+}
+
+test "a page that runs the same large script again and again parses it twice" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.host.o.scripts = true
+    let src = "var runs=(globalThis.runs||0)+1;function each(){return runs*10} var f=(function(){let own=runs;return ()=>own})();(globalThis.all=globalThis.all||[]).push(f);${std.text.repeat(" ", 33000)}"
+    assert !rt.ran_before(src)
+    let _ = rt.eval_script(src, "a")?
+    assert rt.ran_before(src) && !rt.ran_before("$src ") && !rt.ran_before("var runs")
+    for _ in 0..4 { let _ = rt.eval_frame_script(src, "a")? }
+    assert rt.host.html_api.bridge.programs.len() == 1
+    rt.collect()
+    let got = rt.eval_script("all.map(g=>g()).join()+each()", "after")?
+    assert rt.to_text(got)? == "1,2,3,4,550"
+}

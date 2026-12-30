@@ -1,0 +1,200 @@
+/// Reading and writing TLS structures, and the tables of code points.
+namespace tls12
+
+priv const HS_HELLO_REQUEST: u8 = 0
+priv const HS_CLIENT_HELLO: u8 = 1
+priv const HS_SERVER_HELLO: u8 = 2
+priv const HS_TICKET: u8 = 4
+priv const HS_ENCRYPTED_EXTENSIONS: u8 = 8
+priv const HS_CERTIFICATE: u8 = 11
+priv const HS_KEY_EXCHANGE: u8 = 12
+priv const HS_CERTIFICATE_REQUEST: u8 = 13
+priv const HS_HELLO_DONE: u8 = 14
+priv const HS_CERTIFICATE_VERIFY: u8 = 15
+priv const HS_CLIENT_KEY: u8 = 16
+priv const HS_FINISHED: u8 = 20
+priv const HS_KEY_UPDATE: u8 = 24
+priv const HS_MESSAGE_HASH: u8 = 254
+
+priv const REC_CCS: u8 = 20
+priv const REC_ALERT: u8 = 21
+priv const REC_HANDSHAKE: u8 = 22
+priv const REC_DATA: u8 = 23
+
+priv const AL_CLOSE: u8 = 0
+priv const AL_UNEXPECTED: u8 = 10
+priv const AL_BAD_MAC: u8 = 20
+priv const AL_OVERFLOW: u8 = 22
+priv const AL_HANDSHAKE: u8 = 40
+priv const AL_BAD_CERT: u8 = 42
+priv const AL_UNSUPPORTED_CERT: u8 = 43
+priv const AL_CERT_EXPIRED: u8 = 45
+priv const AL_ILLEGAL: u8 = 47
+priv const AL_UNKNOWN_CA: u8 = 48
+priv const AL_DECODE: u8 = 50
+priv const AL_DECRYPT: u8 = 51
+priv const AL_VERSION: u8 = 70
+priv const AL_INTERNAL: u8 = 80
+priv const AL_NO_RENEGOTIATION: u8 = 100
+priv const AL_MISSING_EXT: u8 = 109
+priv const AL_UNSUPPORTED_EXT: u8 = 110
+
+priv const EXT_SERVER_NAME: u16 = 0
+priv const EXT_GROUPS: u16 = 10
+priv const EXT_POINT_FORMATS: u16 = 11
+priv const EXT_SIGNATURES: u16 = 13
+priv const EXT_ALPN: u16 = 16
+priv const EXT_MASTER_SECRET: u16 = 23
+priv const EXT_TICKET: u16 = 35
+priv const EXT_PRE_SHARED_KEY: u16 = 41
+priv const EXT_VERSIONS: u16 = 43
+priv const EXT_COOKIE: u16 = 44
+priv const EXT_PSK_MODES: u16 = 45
+priv const EXT_KEY_SHARE: u16 = 51
+priv const EXT_RENEGOTIATION: u16 = 0xff01
+
+/// The peer broke a rule: `answer` is the alert it gets.
+@cold
+priv fn broken(answer: u8, message: str) -> Error { Error { kind: .Protocol, message: own(message), answer } }
+
+@cold
+priv fn unsupported(answer: u8, message: str) -> Error { Error { kind: .Unsupported, message: own(message), answer } }
+
+/// A new `str` with the text of `s` (`clone` of a `str` parameter does not always own a copy).
+priv fn own(s: str) -> str {
+    let out: str = ""
+    out.push(s)
+    out
+}
+
+/// A range of a message, read from the front. Every read is checked.
+@derive(Copy)
+priv struct Reader { priv at: u64, priv end: u64 }
+
+priv fn Reader_over(src: [u8], from: u64) -> Reader { Reader { at: if from < src.len { from } else { src.len }, end: src.len } }
+
+priv fn left(r: Reader) -> u64 { r.end - r.at }
+
+priv fn take(mut r: Reader, n: u64) -> u64 fails { Error } {
+    if r.end - r.at < n { fail broken(AL_DECODE, "The server sent a TLS message that ends too early.") }
+    let at = r.at
+    r.at = at + n
+    at
+}
+
+priv fn get8(mut r: Reader, src: [u8]) -> u8 fails { Error } {
+    let at = take(mut r, 1)?
+    src[at]
+}
+
+priv fn get16(mut r: Reader, src: [u8]) -> u16 fails { Error } {
+    let at = take(mut r, 2)?
+    std.bytes.load_u16_be(src, at)
+}
+
+priv fn get32(mut r: Reader, src: [u8]) -> u32 fails { Error } {
+    let at = take(mut r, 4)?
+    std.bytes.load_u32_be(src, at)
+}
+
+/// A vector led by its length in `width` bytes (1 to 3).
+priv fn get_vec(mut r: Reader, src: [u8], width: u64) -> Reader fails { Error } {
+    let at = take(mut r, width)?
+    let n: u64 = 0
+    for i in 0..width { n = (n << 8) | src[at + i].to_u64() }
+    let start = take(mut r, n)?
+    Reader { at: start, end: start + n }
+}
+
+priv fn done(r: Reader) fails { Error } {
+    if r.at != r.end { fail broken(AL_DECODE, "The server sent a TLS message with bytes left over.") }
+}
+
+priv fn of(src: [u8], r: Reader) -> [u8] { src[r.at..r.end] }
+
+/// Reserve a length field; `shut` fills it in.
+priv fn open(mut out: std.bytes.Bytes, width: u64) -> u64 {
+    for _ in 0..width { out.push_byte(0) }
+    out.len()
+}
+
+priv fn shut(mut out: std.bytes.Bytes, body: u64, width: u64) {
+    let n = out.len() - body
+    for i in 0..width { out.set(body - 1 - i, ((n >> (8 * i)) & 0xff).to_u8()) }
+}
+
+/// Append unprotected records.
+priv fn push_plain(kind: u8, version: u16, body: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < body.len {
+        let n = std.num.min<u64>(body.len - at, MAX_PLAIN)
+        out.push_byte(kind)
+        out.push_u16_be(version)
+        out.push_u16_be(n.to_u16())
+        out.push_bytes(body[at..at + n])
+        at += n
+    }
+}
+
+@derive(Copy)
+priv struct Suite {
+    priv code: u16
+    priv v13: bool
+    priv aead: tls.AeadAlg
+    priv hash: tls.HashAlg
+    /// TLS 1.2: the certificate holds an elliptic-curve key rather than an RSA one.
+    priv ecdsa: bool
+    /// TLS 1.2: our secret goes to the server under its certificate's RSA key. Whoever gets that key later can
+    /// read everything, so these come last, for servers that have nothing better.
+    priv sealed: bool = false
+}
+
+/// In the order offered.
+priv const SUITES: [Suite; 11] = [
+    Suite { code: 0x1301, v13: true, aead: .Aes128Gcm, hash: .Sha256, ecdsa: false },
+    Suite { code: 0x1302, v13: true, aead: .Aes256Gcm, hash: .Sha384, ecdsa: false },
+    Suite { code: 0x1303, v13: true, aead: .ChaCha20Poly1305, hash: .Sha256, ecdsa: false },
+    Suite { code: 0xc02b, v13: false, aead: .Aes128Gcm, hash: .Sha256, ecdsa: true },
+    Suite { code: 0xc02f, v13: false, aead: .Aes128Gcm, hash: .Sha256, ecdsa: false },
+    Suite { code: 0xc02c, v13: false, aead: .Aes256Gcm, hash: .Sha384, ecdsa: true },
+    Suite { code: 0xc030, v13: false, aead: .Aes256Gcm, hash: .Sha384, ecdsa: false },
+    Suite { code: 0xcca9, v13: false, aead: .ChaCha20Poly1305, hash: .Sha256, ecdsa: true },
+    Suite { code: 0xcca8, v13: false, aead: .ChaCha20Poly1305, hash: .Sha256, ecdsa: false },
+    Suite { code: 0x009c, v13: false, aead: .Aes128Gcm, hash: .Sha256, ecdsa: false, sealed: true },
+    Suite { code: 0x009d, v13: false, aead: .Aes256Gcm, hash: .Sha384, ecdsa: false, sealed: true },
+]
+
+priv fn suite_at(code: u16, v13: bool) -> Option<u64> {
+    for i in 0u64..SUITES.len { if SUITES[i].code == code && SUITES[i].v13 == v13 { return .Some(i) } }
+    .None
+}
+
+priv fn suite_name(code: u16) -> str {
+    match code {
+        0x1301 => "TLS_AES_128_GCM_SHA256"
+        0x1302 => "TLS_AES_256_GCM_SHA384"
+        0x1303 => "TLS_CHACHA20_POLY1305_SHA256"
+        0xc02b => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"
+        0xc02f => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        0xc02c => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+        0xc030 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+        0xcca9 => "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
+        0x009c => "TLS_RSA_WITH_AES_128_GCM_SHA256"
+        0x009d => "TLS_RSA_WITH_AES_256_GCM_SHA384"
+        0xcca8 => "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+        _ => ""
+    }
+}
+
+priv const G_X25519: u16 = 0x001d
+priv const G_P256: u16 = 0x0017
+priv const G_P384: u16 = 0x0018
+priv const GROUPS: [u16; 3] = [0x001d, 0x0017, 0x0018]
+
+priv fn group_name(g: u16) -> str {
+    if g == G_X25519 { "x25519" } else if g == G_P256 { "secp256r1" } else if g == G_P384 { "secp384r1" } else { "" }
+}
+
+/// `signature_algorithms`, most wanted first. The PKCS#1 ones sign TLS 1.2 handshakes and
+/// certificates; TLS 1.3 handshakes refuse them. No SHA-1.
+priv const SIGNATURES: [u16; 9] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807]

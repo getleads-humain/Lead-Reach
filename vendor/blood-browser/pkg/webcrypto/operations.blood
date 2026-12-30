@@ -1,0 +1,214 @@
+/// Web Crypto's signature formats and RSA padding adapters. CRT, key checks,
+/// blinding and verification use the pure Blood TLS routines in this package.
+namespace webcrypto
+
+pub fn digest(hash: str, data: [u8]) -> Vec<u8> fails { OperationError } {
+    let b = std.bytes.Bytes.new()
+    match hash {
+        "SHA-1" => b.push_bytes(std.crypto.sha1(data))
+        "SHA-256" => b.push_bytes(std.crypto.sha256(data))
+        "SHA-384" => b.push_bytes(std.crypto.sha384(data))
+        "SHA-512" => b.push_bytes(std.crypto.sha512(data))
+        _ => fail OperationError {}
+    }
+    b.into_vec()
+}
+
+pub fn sign_curve(k: Key, hash: str, message: [u8]) -> Vec<u8> fails { OperationError } {
+    if k.secret.len() != curve_size(k.curve) { fail OperationError {} }
+    if k.curve == "Ed25519" {
+        return std.slice.to_vec(std.crypto.ed25519_sign_slice(k.secret, message))
+    }
+    let h = digest(hash, message)?
+    if k.curve == "P-521" { return p521_sign(k.secret,h)? }
+    let sig: Vec<u8> = []
+    let size = k.secret.len()
+    if k.curve == "P-256" && p256_scalar_valid(array32(k.secret)) {
+        sig = ecdsa_p256_sign(array32(k.secret), h)
+    } else if k.curve == "P-384" && p384_scalar_valid(array48(k.secret)) {
+        sig = ecdsa_p384_sign(array48(k.secret), h)
+    } else { fail OperationError {} }
+    let rs = ec_sig_read(sig) catch { _ => fail OperationError {} }
+    let out: Vec<u8> = Vec.filled(size*2, 0)
+    let off: u64 = size
+    for span in [rs.r, rs.s] {
+        let v = span_bytes(sig, span)
+        if v.len() > size { fail OperationError {} }
+        for i in 0..v.len() { out[off-v.len()+i] = v[i] }
+        off += size
+    }
+    out
+}
+
+pub fn verify_curve(k: Key, hash: str, message: [u8], sig: [u8]) -> bool {
+    if k.curve == "Ed25519" {
+        return k.point.len() == 32 && sig.len() == 64 && std.crypto.ed25519_verify_bytes(array32(k.point), message, sig) is .Valid
+    }
+    let size = curve_size(k.curve)
+    if !is_ec(k.curve) || sig.len() != size*2 { return false }
+    let h = digest(hash, message) catch { _ => return false }
+    if k.curve == "P-521" { return p521_verify(k.point,h,sig) }
+    let c: Curve = if k.curve == "P-256" { .P256 } else { .P384 }
+    ec_verify_raw(c, k.point, h, sig[..size], sig[size..])
+}
+
+priv fn rsa_private_op(k: Key, input: [u8], seed: [u8]) -> Vec<u8> fails { OperationError } {
+    let v: view Vec<Vec<u8>> = k.rsa
+    if v.len() != 8 || seed.len() != 32 || input.len() != v[0].len() || input.len() > 512 || !rsa_below(input, v[0]) { fail OperationError {} }
+    let .Some(ready) = k.prepared else { fail OperationError {} }
+    if !ready.matches(rsa_tag(v)) { fail OperationError {} }
+    let key = pack_verified_rsa(v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],ready.mont)
+    defer key.wipe()
+    let out = rsa_crt_sign(key.secret, input, array32(seed)) catch { _ => fail OperationError {} }
+    // Check the private operation before releasing its result, as in
+    // rsa_pss_sign_secret. Keep the public exponentiation constant-time.
+    let .Some(exp) = rsa_exponent(v[1]) else { fail OperationError {} }
+    let check: [u8; 512] = [0; 512]
+    defer zeroize_bytes(mut check)
+    rsa_ct_pub_modpow_into(out, exp, v[0], mut check[..input.len()])
+    if !std.crypto.ct_eq_fixed(input, check[..input.len()]) {
+        std.crypto.Wipe.wipe_in_place(mut out)
+        fail OperationError {}
+    }
+    out
+}
+
+priv fn mgf_xor(hash: str, seed: [u8], mut dst: [u8]) fails { OperationError } {
+    let buf = std.bytes.Bytes.new()
+    defer buf.zeroize()
+    let i: u64 = 0
+    let count: u32 = 0
+    while i < dst.len() {
+        buf.clear()
+        buf.push_bytes(seed)
+        buf.push_u32_be(count)
+        let h = digest(hash, buf)?
+        for j in 0..std.num.min(h.len(), dst.len()-i) { dst[i+j] ^= h[j] }
+        i += h.len()
+        count += 1
+        std.crypto.Wipe.wipe_in_place(mut h)
+    }
+}
+
+priv fn pkcs1_em(hash: str, h: [u8], size: u64) -> Vec<u8> fails { OperationError } {
+    let prefix = std.bytes.Bytes.new()
+    match hash {
+        "SHA-1" => prefix.push_bytes(b"\x30\x21\x30\x09\x06\x05\x2b\x0e\x03\x02\x1a\x05\x00\x04\x14")
+        "SHA-256" => prefix.push_bytes(RSA_DIGEST_INFO_SHA256)
+        "SHA-384" => prefix.push_bytes(RSA_DIGEST_INFO_SHA384)
+        "SHA-512" => prefix.push_bytes(RSA_DIGEST_INFO_SHA512)
+        _ => fail OperationError {}
+    }
+    if size < 11+prefix.len()+h.len() { fail OperationError {} }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x00\x01")
+    for i in 0..(size-3-prefix.len()-h.len()) { b.push_byte(0xff) }
+    b.push_byte(0)
+    b.push_bytes(prefix)
+    b.push_bytes(h)
+    b.into_vec()
+}
+
+priv fn pss_hash(hash: str, h: [u8], salt: [u8]) -> Vec<u8> fails { OperationError } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64_be(0)
+    buf.push_bytes(h)
+    buf.push_bytes(salt)
+    digest(hash, buf)?
+}
+pub fn sign_rsa(k: Key, hash: str, pss: bool, message: [u8], salt: [u8], seed: [u8]) -> Vec<u8> fails { OperationError } {
+    if k.rsa.len() != 8 || !rsa_key_ok(k.rsa[0],k.rsa[1]) { fail OperationError {} }
+    let size = k.rsa[0].len()
+    let h = digest(hash, message)?
+    if !pss { return rsa_private_op(k, pkcs1_em(hash, h, size)?, seed)? }
+    let bits = rsa_bits(k.rsa[0])-1
+    let em = (bits+7)/8
+    if h.len()+salt.len()+2 > em || em > size { fail OperationError {} }
+    let b = std.bytes.Bytes.new()
+    let tag = pss_hash(hash,h,salt)?
+    for i in 0..(size-h.len()-salt.len()-2) { b.push_byte(0) }
+    b.push_byte(1)
+    b.push_bytes(salt)
+    mgf_xor(hash, tag, mut b.slice_mut(size-em,b.len()))?
+    b.set(size-em, b.view_of()[size-em] & (0xff >> (8*em-bits).to_u8()))
+    b.push_bytes(tag)
+    b.push_byte(0xbc)
+    rsa_private_op(k, b, seed)?
+}
+
+pub fn verify_rsa(k: Key, hash: str, pss: bool, message: [u8], signature: [u8], salt_len: u32) -> bool {
+    if k.rsa.len() != 2 || !rsa_key_ok(k.rsa[0], k.rsa[1]) { return false }
+    let rep: [u8; 1024] = [0; 1024]
+    if (try rsa_vp1_into(k.rsa[0], k.rsa[1], RSA_MIN_E, signature, mut rep)).is_err() { return false }
+    let h = digest(hash, message) catch { _ => return false }
+    let size = k.rsa[0].len()
+    if !pss {
+        let want = pkcs1_em(hash,h,size) catch { _ => return false }
+        return std.crypto.ct_eq(want, rep[..size])
+    }
+    let bits = rsa_bits(k.rsa[0])-1
+    let em = (bits+7)/8
+    if h.len()+salt_len.to_u64()+2 > em || em > size || rep[size-1] != 0xbc { return false }
+    let start = size-em
+    let mask: u8 = 0xff >> (8*em-bits).to_u8()
+    if start > 0 && rep[0] != 0 || rep[start] & ~mask != 0 { return false }
+    let end = size-h.len()-1
+    let tag = std.slice.to_vec(rep[end..size-1])
+    if (try mgf_xor(hash, tag, mut rep[start..end])).is_err() { return false }
+    rep[start] &= mask
+    let sep = end-salt_len.to_u64()-1
+    for j in start..sep { if rep[j] != 0 { return false } }
+    if rep[sep] != 1 { return false }
+    let want = pss_hash(hash,h,rep[sep+1..end]) catch { _ => return false }
+    std.crypto.ct_eq(want, tag)
+}
+
+/// RSAES-OAEP (RFC 8017 section 7.1). Check the entire decoded block and
+/// report a single operation failure for malformed ciphertext.
+pub fn oaep(k: Key, hash: str, label: [u8], input: [u8], encrypt: bool, random: [u8]) -> Vec<u8> fails { OperationError } {
+    if k.rsa.len() < 2 || !rsa_key_ok(k.rsa[0], k.rsa[1]) { fail OperationError {} }
+    let size = k.rsa[0].len()
+    let lh = digest(hash,label)?
+    let n = lh.len()
+    if size > 512 || size < 2*n+2 { fail OperationError {} }
+    let db = std.bytes.Bytes.new()
+    let seed = std.bytes.Bytes.new()
+    defer db.zeroize()
+    defer seed.zeroize()
+    if encrypt {
+        if random.len() != n || input.len() > size-2*n-2 { fail OperationError {} }
+        db.push_bytes(lh)
+        for i in 0..(size-2*n-2-input.len()) { db.push_byte(0) }
+        db.push_byte(1)
+        db.push_bytes(input)
+        mgf_xor(hash,random,mut db.slice_mut(0,db.len()))?
+        seed.push_byte(0)
+        seed.push_bytes(random)
+        mgf_xor(hash,db,mut seed.slice_mut(1,n+1))?
+        seed.push_bytes(db)
+        let .Some(exp) = rsa_exponent(k.rsa[1]) else { fail OperationError {} }
+        let out: Vec<u8> = Vec.filled(size,0)
+        rsa_ct_pub_modpow_into(seed,exp,k.rsa[0],mut out.slice_mut(0,size))
+        return out
+    }
+    let encoded = rsa_private_op(k,input,random)?
+    defer std.crypto.Wipe.wipe_in_place(mut encoded)
+    seed.push_bytes(encoded[1..n+1])
+    db.push_bytes(encoded[n+1..])
+    mgf_xor(hash,db,mut seed.slice_mut(0,n))?
+    mgf_xor(hash,seed,mut db.slice_mut(0,db.len()))?
+    let bad = encoded[0].to_u64()
+    let bytes = db.view_of()
+    for i in 0..n { bad |= (bytes[i] ^ lh[i]).to_u64() }
+    let searching: u64 = 1
+    let start: u64 = 0
+    for i in n..bytes.len() {
+        let zero = std.crypto.ct_is_zero_u64(bytes[i].to_u64())
+        let one = std.crypto.ct_is_zero_u64(bytes[i].to_u64() ^ 1)
+        bad |= searching & (1 ^ (zero | one))
+        start = std.crypto.ct_select_u64(searching & one, i+1, start)
+        searching &= zero
+    }
+    if (bad | searching) != 0 { fail OperationError {} }
+    std.slice.to_vec(bytes[start..])
+}

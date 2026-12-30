@@ -1,0 +1,47 @@
+namespace js
+
+test "Annex B lookup stops at data properties and preserves accessor halves" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.eval_script("var o={},f=()=>42;o.__defineGetter__('x',f);o.__defineSetter__('x',()=>{});Object.create(o).__lookupGetter__('x')===f && o.x===42", "getter.js")? == TRUE
+    assert rt.eval_script("var q=Object.create(o,{x:{value:1}});q.__lookupGetter__('x')", "getter.js")? == UNDEFINED
+}
+
+test "brand through proxies, lexical this, strict caller hiding, class source and revoked newTarget" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert rt.eval_script("Object.prototype.toString.call(new Proxy([],{}))==='[object Array]'", "brand.js")? == TRUE
+    assert rt.eval_script("var got; new Set([0]).forEach(()=>got=this,{}); got===globalThis", "arrow.js")? == TRUE
+    assert rt.eval_script("function f(){return f.caller} function g(){'use strict';return f()} g()===null", "caller.js")? == TRUE
+    assert rt.eval_script("class X {constructor(){}} X.toString()==='class X {constructor(){}}'", "class.js")? == TRUE
+    let bad = try rt.eval_script("var h=Proxy.revocable(function(){},{get(){h.revoke()}});new h.proxy()", "construct.js")
+    assert bad.is_err()
+}
+
+test "views of resizable buffers cannot be made non-extensible even when empty" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let x = rt.eval_script("var a=new Uint8Array(new ArrayBuffer(0,{maxByteLength:4}),0,0); !Reflect.preventExtensions(a) && Object.isExtensible(a)", "freeze.js")?
+    assert x == TRUE
+}
+
+test "large character class literals share compiled programs across invocations" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ranges = ""
+    for _ in 0..400 { ranges.push("a-z") }
+    let code = "function f(){ return /[$ranges]/.test('a') && /[0-9$ranges]/.test('1') } f()"
+    assert rt.eval_script(code, "rx.js")? == TRUE
+    let ticket = rt.regexp_cache.ticket
+    assert rt.eval_script("f()", "rx.js")? == TRUE
+    assert rt.regexp_cache.ticket == ticket
+}
+
+test "asking for the keys of something huge fails before the list is made" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    for s in ["Object.keys('x'.repeat(3e7))", "Object.entries(new Uint8Array(3e7))", "({...'x'.repeat(3e7)})", "for(var k in new String('x'.repeat(3e7)));"] {
+        assert rt.eval_script("var r='';try{$s}catch(e){r=e.message};r==='Too many keys'", "keys.js")? == TRUE
+    }
+    assert rt.eval_script("Object.keys('abc')+'|'+Reflect.ownKeys(new Uint8Array(2))+'|'+Object.keys({...'xy'})==='0,1,2|0,1|0,1'", "keys.js")? == TRUE
+}

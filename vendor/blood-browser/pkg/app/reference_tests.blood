@@ -1,0 +1,20 @@
+namespace app
+
+test "reference reports actual CLI and HTTP outcomes" {
+    let r = std.json.decode<Reference>(reference_json())?
+    assert r.environment.any({ pair => pair.name == "BLOOD_BROWSER_TOKEN" })
+    assert r.errors.any({ row => row.code == "blocked" && row.cli_exit == 4 && row.http_status == 403 })
+    assert r.errors.any({ row => row.code == "timeout" && row.cli_exit == 5 && row.http_status == 504 })
+    assert DRIVER_HELP.contains("--max-clients")
+    assert DRIVER_HELP.contains("--max-sessions") && DRIVER_HELP.contains("--url-base")
+    assert DRIVER_HELP.contains("--webdriver") && DRIVER_HELP.contains("--cdp")
+    assert CDP_HELP.contains("--cdp") && CDP_HELP.contains("--shared") && CDP_HELP.contains("--no-first-page")
+    assert CDP_HELP.contains("--remote-debugging-pipe")
+    assert CDP_HELP.contains("--auto-open-devtools-for-tabs") && CDP_HELP.contains("WebMCP")
+    assert CDP_HELP.contains("--process-per-page") && DRIVER_HELP.contains("--process-per-page")
+    assert CDP_HELP.contains("--enable-automation") && CDP_HELP.contains("--disable-extensions")
+    assert CDP_HELP.contains("--enable-back-forward-cache") && CDP_HELP.contains("--disable-back-forward-cache")
+    assert CDP_HELP.contains("--user-data-dir") && CDP_HELP.contains("persistent cookies")
+    assert CDP_HELP.contains("--webdriver") && CDP_HELP.contains("BLOOD_BROWSER_TOKEN")
+    assert CDP_HELP.contains("--no-proxy-server") && CDP_HELP.contains("--disable-frame-rate-limit")
+}

@@ -1,0 +1,53 @@
+name: Portable
+on:
+  workflow_dispatch:
+  push:
+    tags: ['portable-*']
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [macos-15, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Pinned release build and native tests
+        shell: bash
+        timeout-minutes: 40
+        run: |
+          set -eo pipefail
+          {
+            echo "Commit: $GITHUB_SHA"
+            uname -sm
+            case "$(uname -m)" in arm64|aarch64) ;; *) exit 1 ;; esac
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              sudo apt-get update -qq
+              sudo apt-get install -y clang lld fonts-liberation
+            fi
+            export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+            time ./install.sh build
+            rc=0
+            blood-browser doctor || rc=1
+            blood-browser text -j 2 "data:text/html,first" "data:text/html,second" || rc=1
+            time blood check || rc=1
+            time blood test --all-reaching || rc=1
+            time node tests/smoke/smoke.mjs "$HOME/.local/bin/blood-browser" --js || rc=1
+            time python3 tests/webdriver/native.py "$HOME/.local/bin/blood-browser" || rc=1
+            time node packaging/font-smoke.mjs "$HOME/.local/bin/blood-browser" || rc=1
+            echo "Final status: $rc"
+            exit "$rc"
+          } 2>&1 | tee "$RUNNER_TEMP/${{ matrix.host }}.log"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: log-${{ matrix.host }}
+          path: ${{ runner.temp }}/${{ matrix.host }}.log
+          retention-days: 7

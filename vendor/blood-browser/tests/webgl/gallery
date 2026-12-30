@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Turn a scene run into one portable HTML file. The report never embeds fixtures or code."""
+import base64, html, json, pathlib, sys
+source, log, out = map(pathlib.Path,sys.argv[1:])
+rows = [json.loads(s) for s in log.read_text().splitlines() if s.startswith('{"id":')]
+def image(scene, browser):
+    b = (source/(scene+'.'+browser+'.png')).read_bytes()
+    return '<img alt="'+browser+'" width="160" height="160" src="data:image/png;base64,'+base64.b64encode(b).decode()+'">'
+def status(r, key):
+    result = r.get(key,{})
+    if result.get("error") or not result.get("done"): return "error"
+    if result.get("gl"): return "GL error "+str(result["gl"])
+    if not r[key+"Art"]: return "flat"
+    return "rendered"
+count = sum(r['total'] for r in rows)
+diff = sum(r['over2'] for r in rows)
+with out.open('w') as f:
+    def emit(s): print(s,file=f)
+    emit('''<!doctype html><meta charset="utf-8"><title>Blood WebGL · software comparison</title>
+<style>
+body{background:#121921;color:#e0e9f1;max-width:1480px;margin:40px auto;font:15px/1.5 system-ui,sans-serif;padding:0 12px}
+h1{font-size:30px;font-weight:580;margin:0}p{color:#bdcbdb}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(345px,1fr));gap:16px}
+article{background:#202d38;padding:12px;border-radius:6px}header{font-weight:bold;font-size:17px}
+section{display:flex;justify-content:center;gap:6px}figure{margin:6px 0;font-size:13px}figcaption{color:#a7bacd}
+small{font-variant-numeric:tabular-nums;color:#b1ccdf}
+</style><h1>Blood WebGL · software comparison</h1>''')
+    emit(f'<p>{len(rows)} scenes · Chrome SwiftShader (left) and Blood (right), 160 × 160. '
+         f'{diff:,} of {count:,} pixels differ by more than 2/255 in any RGB channel. '
+         'MAE is mean absolute error per channel on the 0–255 scale. Rendered means non-flat, '
+         'with no reported script error or GL error; it does not mean pixel equality.</p><main>')
+    for r in rows:
+        scene = r['id']
+        emit('<article><header>'+html.escape(scene)+'</header><section>')
+        for k in ('chrome','blood'):
+            emit(f'<figure>{image(scene,k)}<figcaption>{k.title()} · {status(r,k)}</figcaption></figure>')
+        emit(f"</section><small>MAE {r['mae']:.3f} · {r['over2']:,} pixels over threshold</small></article>")
+    emit('</main>')

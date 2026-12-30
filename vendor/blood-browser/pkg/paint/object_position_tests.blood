@@ -1,0 +1,65 @@
+namespace paint
+
+test "object position measures edge offsets from the free space after fitting" {
+    let d = dom.Document.new()
+    let img = d.create_element("img")
+    d.append(d.root,img)
+    let e = css.Engine.new(css.Media {})
+    let area = rect(10.0,20.0,100.0,100.0)
+    let nat = layout.Replaced { w:20.0,h:10.0,ratio:2.0 }
+    for (declarations,want) in [
+        ("object-fit:none;object-position:bottom 4px right 25%", rect(70.0,106.0,20.0,10.0)),
+        ("object-fit:contain;object-position:left 2px top 10%", rect(12.0,25.0,100.0,50.0)),
+        ("object-fit:cover;object-position:right 25% bottom 3px", rect(-65.0,17.0,200.0,100.0)),
+        ("object-fit:none;object-position:right calc(10% + 1px) top 2px", rect(81.0,22.0,20.0,10.0)),
+        ("object-fit:none;object-position:right min(10%, 3px) bottom 5px", rect(87.0,105.0,20.0,10.0)),
+        ("zoom:2;object-fit:none;object-position:right 10px top 25%", rect(70.0,42.5,20.0,10.0)),
+        ("zoom:2;object-fit:none;object-position:right min(10%, 3px) bottom calc(20% + 1px)", rect(84.0,90.0,20.0,10.0)),
+        ("object-fit:none;object-position:top right", rect(90.0,20.0,20.0,10.0))
+    ] {
+        d.set_attr(img,base.atom.STYLE,declarations)
+        let st = e.style_all(mut d)
+        assert fit_object(st,st.pool[st.of_node[img.ix]],area,nat) == want
+    }
+}
+
+test "object position scales container terms once, including zoom below the query box" {
+    let d = dom.Document.new()
+    let outer = d.create_element("div")
+    let inner = d.create_element("div")
+    let img = d.create_element("img")
+    d.append(d.root,outer)
+    d.append(outer,inner)
+    d.append(inner,img)
+    d.set_attr(outer,base.atom.STYLE,"container-type:size;width:120px;height:80px;zoom:2")
+    d.set_attr(inner,base.atom.STYLE,"container-type:inline-size;width:100px;zoom:1.5")
+    d.set_attr(img,base.atom.STYLE,"object-position:right calc(10cqw + 2px) top 25cqh;zoom:2")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let pos = st.pool[st.of_node[img.ix]].object_position
+    // Width from inner and height from outer, in the image's 6x zoom.
+    assert st.resolve(pos.0,100.0) == 28.0
+    assert st.resolve(pos.1,100.0) == 120.0
+}
+
+test "constant object position keyframes use the same zoomed query dimensions as static style" {
+    let d = dom.Document.new()
+    let outer = d.create_element("div")
+    let img = d.create_element("img")
+    d.append(d.root,outer)
+    d.append(outer,img)
+    d.set_attr(outer,base.atom.STYLE,"container-type:size;width:100px;height:80px;zoom:2")
+    let value = "object-position:10cqw calc(25cqh + 2px)"
+    d.set_attr(img,base.atom.STYLE,value)
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let pos = st.pool[st.of_node[img.ix]].object_position
+    assert st.resolve(pos.0,100.0) == 20.0 && st.resolve(pos.1,100.0) == 44.0
+    e.set_samples(img,.None,[css.AnimSample { progress:0.5,frames:[
+        css.AnimFrame { offset:0.0,decls:css.Decls.parse(value) }
+        css.AnimFrame { offset:1.0,decls:css.Decls.parse(value) }
+    ] }])
+    e.restyle_nodes(mut d,mut st,[img])
+    let sampled = st.pool[st.of_node[img.ix]].object_position
+    assert st.resolve(sampled.0,100.0) == 20.0 && st.resolve(sampled.1,100.0) == 44.0
+}

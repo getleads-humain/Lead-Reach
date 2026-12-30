@@ -1,0 +1,378 @@
+/// ClientHello, the server's answer to it, and key exchange.
+namespace tls12
+
+priv fn expand(seed: [u8; 32], label: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    tls.hkdf_expand(.Sha256, seed, label, mut out)
+    out
+}
+
+/// Our secret scalar for P-256: the seed expanded until it is in range, which is nearly always at once.
+priv fn scalar256(seed: [u8; 32]) -> [u8; 32] {
+    let k: [u8; 32] = [0; 32]
+    for i in 0..64 {
+        k = expand(seed, "p256 $i")
+        if tls.p256_scalar_valid(k) { break }
+    }
+    k
+}
+
+priv fn scalar384(seed: [u8; 32]) -> [u8; 48] {
+    let k: [u8; 48] = [0; 48]
+    for i in 0..64 {
+        tls.hkdf_expand(.Sha256, seed, "p384 $i", mut k)
+        if tls.p384_scalar_valid(k) { break }
+    }
+    k
+}
+
+/// Append our public key for `group`.
+priv fn push_share(seed: [u8; 32], group: u16, mut out: std.bytes.Bytes) {
+    if group == G_X25519 {
+        let k = expand(seed, "x25519")
+        out.push_bytes(std.crypto.x25519_public(k))
+        wipe(mut k)
+    } else if group == G_P256 {
+        let k = scalar256(seed)
+        tls.p256_public(k, mut out)
+        wipe(mut k)
+    } else {
+        let k = scalar384(seed)
+        tls.p384_public(k, mut out)
+        wipe(mut k)
+    }
+}
+
+/// The (EC)DHE secret with the server's public key. Answers its length.
+priv fn agree(seed: [u8; 32], group: u16, peer: [u8], mut out: [u8; 48]) -> u64 fails { Error } {
+    let want: u64 = if group == G_X25519 { 32 } else if group == G_P256 { 65 } else if group == G_P384 { 97 } else { 0 }
+    let ok = if want == 0 || peer.len != want {
+        false
+    } else if group == G_X25519 {
+        let k = expand(seed, "x25519")
+        let ok = try {
+            let s = std.crypto.x25519_shared(k, tls.array32(peer))?
+            for i in 0u64..32u64 { out[i] = s[i] }
+            wipe(mut s)
+            true
+        } catch { std.crypto.X25519Error.LowOrderPoint => false }
+        wipe(mut k)
+        ok
+    } else if group == G_P256 {
+        let k = scalar256(seed)
+        let ok = try {
+            let s = tls.p256_shared(k, peer)?
+            let b = s.expose()
+            s.wipe()
+            for i in 0u64..32u64 { out[i] = b[i] }
+            wipe(mut b)
+            true
+        } catch { tls.BadKeyShare { .. } => false }
+        wipe(mut k)
+        ok
+    } else {
+        let k = scalar384(seed)
+        let ok = try {
+            let s = tls.p384_shared(k, peer)?
+            out = s.expose()
+            s.wipe()
+            true
+        } catch { tls.BadKeyShare { .. } => false }
+        wipe(mut k)
+        ok
+    }
+    if !ok { fail broken(AL_ILLEGAL, "The server sent a key exchange value that isn't valid.") }
+    if group == G_P384 { 48 } else { 32 }
+}
+
+priv fn open_ext(mut out: std.bytes.Bytes, ty: u16) -> u64 {
+    out.push_u16_be(ty)
+    open(mut out, 2)
+}
+
+/// Write a ClientHello to `wire` and to the transcript. A second one, after HelloRetryRequest,
+/// carries `cookie` and a share for `c.group`.
+priv fn write_hello(mut c: Conn, cookie: [u8], mut wire: std.bytes.Bytes) {
+    let with12 = !(c.versions is .Only13)
+    let with13 = !(c.versions is .Only12)
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte(HS_CLIENT_HELLO)
+    let body = open(mut out, 3)
+    out.push_u16_be(0x0303)
+    out.push_bytes(c.client_random)
+    out.push_byte(32)
+    out.push_bytes(c.session_id)
+    let suites = open(mut out, 2)
+    for i in 0u64..SUITES.len {
+        let s = SUITES[i]
+        if if s.v13 { with13 } else { with12 } { out.push_u16_be(s.code) }
+    }
+    shut(mut out, suites, 2)
+    out.push_byte(1)
+    out.push_byte(0)
+    let exts = open(mut out, 2)
+    if c.name is .Dns { name } {
+        let e = open_ext(mut out, EXT_SERVER_NAME)
+        let list = open(mut out, 2)
+        out.push_byte(0)
+        let one = open(mut out, 2)
+        out.push_str(name)
+        shut(mut out, one, 2)
+        shut(mut out, list, 2)
+        shut(mut out, e, 2)
+    }
+    if with12 {
+        out.push_u32_be(0x00170000)
+        // An empty renegotiation_info: this is a first handshake (RFC 5746 3.4).
+        out.push_bytes([0xff, 0x01, 0, 1, 0])
+        out.push_bytes([0, 11, 0, 2, 1, 0])
+        let e = open_ext(mut out, EXT_TICKET)
+        if c.offer is .Some(t) && !t.v13 { out.push_bytes(t.ticket.view_of()) }
+        shut(mut out, e, 2)
+    }
+    let groups = open_ext(mut out, EXT_GROUPS)
+    out.push_u16_be((2 * GROUPS.len).to_u16())
+    for g in GROUPS { out.push_u16_be(g) }
+    shut(mut out, groups, 2)
+    let sigs = open_ext(mut out, EXT_SIGNATURES)
+    out.push_u16_be((2 * SIGNATURES.len).to_u16())
+    for s in SIGNATURES { out.push_u16_be(s) }
+    shut(mut out, sigs, 2)
+    if c.offered.len() > 0 {
+        let e = open_ext(mut out, EXT_ALPN)
+        let list = open(mut out, 2)
+        for p in c.offered {
+            out.push_byte(p.len().to_u8())
+            out.push_str(p)
+        }
+        shut(mut out, list, 2)
+        shut(mut out, e, 2)
+    }
+    let binder: u64 = 0
+    if with13 {
+        let e = open_ext(mut out, EXT_KEY_SHARE)
+        let list = open(mut out, 2)
+        out.push_u16_be(c.group)
+        let one = open(mut out, 2)
+        push_share(c.seed, c.group, mut out)
+        shut(mut out, one, 2)
+        shut(mut out, list, 2)
+        shut(mut out, e, 2)
+        // psk_dhe_ke alone: a resumed connection still gets fresh keys.
+        out.push_bytes([0, 45, 0, 2, 1, 1])
+        if with12 { out.push_bytes([0, 43, 0, 5, 4, 3, 4, 3, 3]) } else { out.push_bytes([0, 43, 0, 3, 2, 3, 4]) }
+        if cookie.len > 0 {
+            let e = open_ext(mut out, EXT_COOKIE)
+            let one = open(mut out, 2)
+            out.push_bytes(cookie)
+            shut(mut out, one, 2)
+            shut(mut out, e, 2)
+        }
+        // pre_shared_key comes last (RFC 8446 4.2.11).
+        if c.offer is .Some(t) && t.v13 {
+            let n = SUITES[t.suite].hash.len()
+            let e = open_ext(mut out, EXT_PRE_SHARED_KEY)
+            let list = open(mut out, 2)
+            let one = open(mut out, 2)
+            out.push_bytes(t.ticket.view_of())
+            shut(mut out, one, 2)
+            let age = ((c.now - t.issued).to_u64().wrapping_mul(1000)).to_u32()
+            out.push_u32_be(age.wrapping_add(t.age_add))
+            shut(mut out, list, 2)
+            out.push_u16_be((n + 1).to_u16())
+            out.push_byte(n.to_u8())
+            for _ in 0..n { out.push_byte(0) }
+            shut(mut out, e, 2)
+            binder = n
+        }
+    }
+    shut(mut out, exts, 2)
+    shut(mut out, body, 3)
+    if binder > 0 && c.offer is .Some(t) {
+        let mac: [u8; 48] = [0; 48]
+        make_binder(t, c.raw.view_of(), out.view_range(0, out.len() - binder - 3), mut mac)
+        let at = out.len() - binder
+        for i in 0..binder { out.set(at + i, mac[i]) }
+    }
+    push_plain(REC_HANDSHAKE, if c.retried { 0x0303 } else { 0x0301 }, out.view_of(), mut wire)
+    c.raw.push_bytes(out.view_of())
+}
+
+/// Proof that we hold the ticket's key, over the hello up to the binders (RFC 8446 4.2.11.2).
+priv fn make_binder(t: Ticket, before: [u8], hello: [u8], mut out: [u8; 48]) {
+    let alg = SUITES[t.suite].hash
+    let n = alg.len()
+    let zeros: [u8; 48] = [0; 48]
+    let early: [u8; 48] = [0; 48]
+    let key: [u8; 48] = [0; 48]
+    let sum: [u8; 48] = [0; 48]
+    tls.hkdf_extract(alg, zeros[0..n], t.secret[0..n], mut early[0..n])
+    tls.hash_into(alg, "", mut sum[0..n])
+    tls.derive_secret(alg, early[0..n], "res binder", sum[0..n], mut key[0..n])
+    let h = transcript_new(alg)
+    absorb(mut h, before)
+    absorb(mut h, hello)
+    let _ = digest(h, mut sum)
+    finished_mac(alg, key, sum, mut out)
+    wipe(mut early)
+    wipe(mut key)
+}
+
+/// HMAC under the "finished" key of `base` (RFC 8446 4.4.4).
+priv fn finished_mac(alg: tls.HashAlg, base: [u8; 48], sum: [u8; 48], mut out: [u8; 48]) {
+    let n = alg.len()
+    let key: [u8; 48] = [0; 48]
+    tls.hkdf_expand_label(alg, base[0..n], "finished", "", mut key[0..n])
+    tls.hmac_into(alg, key[0..n], sum[0..n], mut out[0..n])
+    wipe(mut key)
+}
+
+/// ServerHello.random when the message is really a HelloRetryRequest (RFC 8446 4.1.3).
+priv const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+]
+
+/// The extensions of a ServerHello. An extension that was never offered ends the handshake, so
+/// there are few of them and a repeat is easy to see.
+priv struct HelloExts {
+    priv version: Option<u16> = .None
+    priv share: Option<Reader> = .None
+    priv cookie: Option<Reader> = .None
+    priv psk: Option<u16> = .None
+    priv alpn: Option<Reader> = .None
+    priv extended: bool = false
+    priv ticket: bool = false
+    /// An extension only TLS 1.2 answers here was seen.
+    priv old: bool = false
+    priv sni: bool = false
+}
+
+priv fn read_hello_exts(msg: [u8], exts: Reader) -> HelloExts fails { Error } {
+    let r = exts
+    let out = HelloExts {}
+    let seen: Vec<u16> = []
+    while r.at < r.end {
+        let ty = get16(mut r, msg)?
+        let b = get_vec(mut r, msg, 2)?
+        for s in seen { if s == ty { fail broken(AL_ILLEGAL, "The server sent a TLS extension twice.") } }
+        seen.push(ty)
+        match ty {
+            43 => {
+                out.version = .Some(get16(mut b, msg)?)
+                done(b)?
+            }
+            51 => out.share = .Some(b)
+            44 => out.cookie = .Some(b)
+            41 => {
+                out.psk = .Some(get16(mut b, msg)?)
+                done(b)?
+            }
+            0 => {
+                out.sni = true
+                done(b)?
+                out.old = true
+            }
+            23 => {
+                done(b)?
+                out.extended = true
+                out.old = true
+            }
+            35 => {
+                done(b)?
+                out.ticket = true
+                out.old = true
+            }
+            16 => {
+                out.alpn = .Some(b)
+                out.old = true
+            }
+            0xff01 => {
+                // First handshake: both verify_data are empty (RFC 5746 3.4).
+                if left(b) != 1 || msg[b.at] != 0 { fail broken(AL_HANDSHAKE, "The server's renegotiation_info doesn't match a new connection.") }
+                out.old = true
+            }
+            11 => {
+                let formats = get_vec(mut b, msg, 1)?
+                done(b)?
+                let uncompressed = false
+                for f in of(msg, formats) { if f == 0 { uncompressed = true } }
+                if !uncompressed { fail broken(AL_ILLEGAL, "The server didn't offer uncompressed points.") }
+                out.old = true
+            }
+            10 => { check_pairs(msg, b)?; out.old = true }
+            _ => fail broken(AL_UNSUPPORTED_EXT, "The server answered a TLS extension nobody offered.")
+        }
+    }
+    out
+}
+
+/// Groups and signature algorithms are nonempty vectors of 16-bit identifiers.
+priv fn check_pairs(msg: [u8], body: Reader) fails { Error } {
+    let r = body
+    let pairs = get_vec(mut r, msg, 2)?
+    done(r)?
+    if left(pairs) == 0 || left(pairs) % 2 != 0 { fail broken(AL_DECODE, "The server sent an invalid list of TLS identifiers.") }
+}
+
+/// The one protocol the server picked must be one we offered (RFC 7301 3.2).
+priv fn read_alpn(mut c: Conn, msg: [u8], body: Reader) fails { Error } {
+    let b = body
+    let list = get_vec(mut b, msg, 2)?
+    done(b)?
+    let one = get_vec(mut list, msg, 1)?
+    done(list)?
+    for p in c.offered { if std.bytes.eq(p, of(msg, one)) { c.alpn = p.clone(); return } }
+    fail broken(AL_ILLEGAL, "The server chose an application protocol nobody offered.")
+}
+
+priv fn on_hello(mut c: Conn, msg: [u8], last: bool, mut wire: std.bytes.Bytes) fails { Error } {
+    let r = Reader_over(msg, 4)
+    let legacy = get16(mut r, msg)?
+    let random = take(mut r, 32)?
+    let echo = get_vec(mut r, msg, 1)?
+    let code = get16(mut r, msg)?
+    let compression = get8(mut r, msg)?
+    let exts = if r.at == r.end { r } else { get_vec(mut r, msg, 2)? }
+    done(r)?
+    if left(echo) > 32 { fail broken(AL_DECODE, "The server sent a session id that is too long.") }
+    if legacy < 0x0303 { fail unsupported(AL_VERSION, "The server supports only TLS 1.1 or older, which is no longer safe.") }
+    if legacy != 0x0303 { fail broken(AL_ILLEGAL, "The server chose a TLS version that doesn't exist.") }
+    if compression != 0 { fail broken(AL_ILLEGAL, "The server chose TLS compression, which nobody offered.") }
+    let x = read_hello_exts(msg, exts)?
+    if x.sni && !(c.name is .Dns { .. }) { fail broken(AL_UNSUPPORTED_EXT, "The server acknowledged an unoffered name.") }
+    let echoed = std.bytes.eq(of(msg, echo), c.session_id)
+    if x.version is .Some(v) {
+        if v != 0x0304 || c.versions is .Only12 { fail broken(AL_ILLEGAL, "The server chose a TLS version nobody offered.") }
+        if !echoed { fail broken(AL_ILLEGAL, "The server didn't echo the session id.") }
+        if x.old { fail broken(AL_UNSUPPORTED_EXT, "The server sent a TLS 1.2 extension in a TLS 1.3 hello.") }
+        let suite = suite_at(code, true) ?? fail broken(AL_ILLEGAL, "The server chose a cipher suite nobody offered.")
+        if std.bytes.eq(msg[random..random + 32], RETRY_RANDOM) { retry13(mut c, msg, suite, x, last, mut wire)? } else { accept13(mut c, msg, suite, x, last)? }
+        return
+    }
+    if c.versions is .Only13 { fail unsupported(AL_VERSION, "The server doesn't support TLS 1.3.") }
+    if c.retried || x.share is .Some(_) || x.cookie is .Some(_) || x.psk is .Some(_) {
+        fail broken(AL_ILLEGAL, "The server mixed TLS 1.2 and TLS 1.3 in one hello.")
+    }
+    // A server that knows TLS 1.3 marks its random when it picks less. Seeing the mark here means
+    // someone on the way removed our offer (RFC 8446 4.1.3).
+    let mark = msg[random + 24..random + 32]
+    if (std.bytes.eq(mark, b"DOWNGRD\x01") && c.versions is .Both) || std.bytes.eq(mark, b"DOWNGRD\x00") {
+        fail broken(AL_ILLEGAL, "Something between here and the server forced an older TLS version.")
+    }
+    let suite = suite_at(code, false) ?? fail broken(AL_ILLEGAL, "The server chose a cipher suite nobody offered.")
+    c.v13 = false
+    c.suite = suite
+    for i in 0u64..32u64 { c.server_random[i] = msg[random + i] }
+    c.extended = x.extended
+    c.wants_ticket = x.ticket
+    if x.alpn is .Some(b) { read_alpn(mut c, msg, b)? }
+    c.transcript = transcript_new(SUITES[suite].hash)
+    absorb(mut c.transcript, c.raw.view_of())
+    absorb(mut c.transcript, msg)
+    c.raw.clear()
+    if echoed { resume12(mut c, last)? } else {
+        c.offer = .None
+        c.step = .Cert12
+    }
+}

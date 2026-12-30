@@ -1,0 +1,335 @@
+/// Numeric callback batches, private results, and scoped updates.
+namespace js
+
+/// Only synchronous simple functions that already passed the scratch
+/// interpreter's validation. Restrict parameters to (element) for map
+/// and (acc, element) for reduce. All other args are inaccessible.
+priv fn plan_callback(mut b: Builder, prefix: u32) -> u16 {
+    if prefix == 0 || prefix > 2 || b.kernel_base + b.kernels.len().to_u32() > 1024 { return 0 }
+    let end = b.code.len()-1
+    if end <= prefix || b.code[end] != RET { return 0 }
+    let k = Kernel { callback: prefix, heat: 0 }
+    if !lower_loop(b.code[prefix.to_u64()..end], mut k, 0, b.site_base) {
+        if prefix != 1 { return 0 }
+        // Already checked by simple_callback. A conditional transform
+        // can use the side-effect-free scratch interpreter as a batch.
+        k = Kernel { callback: 1, heat: 0 }
+    } else { k.sum = additive(k) }
+    let index = b.kernel_base + b.kernels.len().to_u32()
+    b.kernels.push(k)
+    index.to_u16()
+}
+
+@overflow(wrap)
+priv fn shift_elements(xs: [u64], mut dst: [u64], by: i32) -> bool {
+    // Adding to a biased signed payload preserves the original
+    // high word iff the exact sum fits int32. Also require the input
+    // tag separately, even on a carry. dst is private scratch space.
+    let check = 0u64
+    let bias = 0x8000_0000u64
+    let delta = by.to_i64().to_u64()
+    for i in 0..xs.len() {
+        let x = xs[i]
+        let y = ((x ^ bias) + delta) ^ bias
+        check |= (x ^ INT_BITS) | (y ^ INT_BITS)
+        dst[i] = y
+    }
+    check >> 32 == 0
+}
+
+/// A successful batch must pay the same per-256 native polls and two
+/// ticks per invocation as call_rooted. If a poll requests collection,
+/// resume through ordinary callbacks, with their normal root windows.
+priv fn pay_callbacks(mut rt: Runtime, n: u32) -> bool fails { Throw } {
+    let left = n
+    while left != 0 {
+        rt.poll()?
+        let part = std.num.min(left, 256)
+        left -= part
+        let ticks = part * 2
+        while ticks != 0 {
+            if rt.full_due || rt.gc_due || rt.fuel <= 0 { return false }
+            let due = (rt.fuel.to_u32()+3)/4
+            if ticks < due { rt.fuel -= (ticks*4).to_i32(); break }
+            rt.fuel -= ((due-1)*4).to_i32()
+            rt.tick()?
+            ticks -= due
+        }
+    }
+    !rt.gc_due && !rt.full_due
+}
+
+@inline(never)
+priv fn batch_callback(mut rt: Runtime, f: Value, array: Value, result: Value, method: u32, receiver: Value, n: u32) -> Value fails { Throw } {
+    if rt.class_of(f) != CLASS_FUNCTION || rt.no_gc == 0 || rt.depth == 0 || rt.depth >= rt.max_depth ||
+        rt.frames.len() >= 16384 || (rt.recursion_guard && (rt.depth >= rt.native_limit || rt.frames.len() >= 16000)) ||
+        rt.fuel <= 0 || rt.gc_due || rt.full_due || rt.gc_stress || rt.terminated || rt.out_of_memory || rt.open ||
+        rt.live_bytes + rt.debt + jsjit.WORDS.to_u64()*8 + 4096 > rt.heap_limit { return EMPTY }
+    let number = rt.hidden(f, 0).ix()
+    let handle = rt.funcs[number].batch
+    let map = method == 20 || method == 21
+    let filter = method == 21
+    if handle == 0 || rt.units[rt.funcs[number].unit].realm != rt.realm ||
+        (map && !receiver.is_undefined()) || rt.top.to_u64()+rt.funcs[number].regs.to_u64()+6 > rt.max_stack { return EMPTY }
+    let id = handle.to_u32()-1
+    let k = kernel(rt, id)
+    if k.filter != filter || k.callback != (if map { 1 } else { 2 }) { return EMPTY }
+    let .Some(port) = rt.host.jit else { return EMPTY }
+    if k.heat == NIL {
+        if jsjit.slot_current(port, k.owner_id) { return EMPTY }
+        set_kernel_heat(mut rt, id, 0)
+    } else if k.heat != 0 {
+        set_kernel_heat(mut rt, id, k.heat.saturating_sub(n))
+        return EMPTY
+    }
+    let ready = jsjit.slot_ready(port, k.owner_id, k.slot)
+    let list = rt.elems(array.ix())
+    if n > rt.list_cap(list) { return EMPTY }
+    let start = list.to_u64()+1
+    let direct = n < 2048 || ready
+    let sum = !map && direct && k.sum
+    let sums:[i64;11] = [0;11]
+    if !sum {
+        if rt.packet.is_empty() {
+            rt.packet = Vec.filled(jsjit.WORDS.to_u64(), 0)
+            charge_metadata(mut rt, jsjit.WORDS.to_u64()*8)
+        }
+        rt.packet[0] = if map { 0 } else { receiver.ix().to_u64() }
+        rt.packet[1] = 0
+    }
+    for i in 0u32..k.count {
+        let s = k.inputs[i]
+        let x = if s >= CAPTURE {
+            let at = env_slot(rt, scope_out(rt, rt.hidden(f, 1), (s >> 16) & 255), s & 65535)
+            rt.val(at)
+        } else if s >= RHS_CONST { rt.consts[s ^ RHS_CONST] }
+        else { Value.int((s-128).to_i32()) }
+        if !x.is_int() { return EMPTY }
+        if sum { sums[3+i] = x.as_int().to_i64()*n.to_i64() }
+        else { rt.packet[3+i] = x.ix().to_u64() }
+    }
+    if sum {
+        sums[2] = sum_words(rt.heap[start..start+n.to_u64()])
+        if sums[2] == std.i64.MAX || !pay_callbacks(mut rt,n)? { return EMPTY }
+        record_hit(mut rt, number)
+        jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, n.to_u64())
+        return total_sum(k, sums, n.to_i64(), receiver.as_int().to_i64())
+    }
+    let local = false
+    let small = n < 128
+    if direct && map && k.length == 1 && (k.ops[0] & 255) == 0 {
+        let a = (k.ops[0] >> 8) & 255
+        let b = k.ops[0] >> 16
+        let other = if a == 2 { b } else { a }
+        if other != 2 {
+            let by = if other >= 128 { (other-128).to_i32() } else { rt.packet[other].to_i32() }
+            if !shift_elements(rt.heap[start..start+n.to_u64()], mut rt.packet[jsjit.LANES.to_u64()..], by) { return EMPTY }
+            local = true
+        }
+    }
+    if !local && map && !filter {
+        if k.length == 0 {
+            for i in 0u32..n {
+                if i % 256 == 0 && rt.deadline_ns != 0 && std.perf.now_ns() >= rt.deadline_ns { rt.poll(true)? }
+                let v = rt.list_get(list, i)
+                if !v.is_int() { return EMPTY }
+                let y = callback_value(rt, number, f, [v])
+                if !y.is_int() { return EMPTY }
+                rt.packet[jsjit.LANES+i] = y.bits
+            }
+            local = true
+        } else if small || ready {
+            if !map_integers(k, rt.heap[start..start+n.to_u64()], mut rt.packet[..]) { return EMPTY }
+            local = true
+        }
+    }
+    if filter && direct && k.length == 2 && k.ops[0] & 65535 == (2 << 8) &&
+        (k.ops[1] >> 8) & 255 == 11 {
+        let add = k.ops[0] >> 16
+        let rhs = k.ops[1] >> 16
+        if add != 2 && rhs != 2 && rhs != 11 {
+            let by = if add >= 128 { (add-128).to_i64() } else { rt.packet[add].to_i32().to_i64() }
+            let bound = if rhs >= 128 { (rhs-128).to_i64() } else { rt.packet[rhs].to_i32().to_i64() }
+            if !range_mask(rt.heap[start..start+n.to_u64()], mut rt.packet[jsjit.LANES.to_u64()..], by, bound, k.ops[1] & 255) { return EMPTY }
+            local = true
+        }
+    }
+    if !local {
+        if small { return EMPTY }
+        std.buf.copy_from_slice<u64>(mut rt.packet.items, jsjit.LANES.to_u64(), rt.heap, start, n.to_u64())
+        if !execute_kernel(mut rt, id, n, if map { 2 } else { 0 })? { return EMPTY }
+    }
+    if !pay_callbacks(mut rt, n)? { return EMPTY }
+    record_hit(mut rt, number)
+    if local { jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, n.to_u64()) }
+    if !map { return Value.int(rt.packet[0].to_i32()) }
+    let count = n
+    if filter {
+        // Compact over the mask in place. The write index never exceeds
+        // the read index; only tagged input integers enter the output.
+        count = 0
+        for i in 0u32..n {
+            let yes = rt.packet[jsjit.LANES+i].to_u32()
+            rt.packet[jsjit.LANES+count] = rt.list_get(list,i).bits
+            if yes != 0 { count += 1 }
+        }
+        if count == 0 { return result }
+    }
+    // A default-species map output cannot be observed until we return.
+    // The kernel checked the high tag of every element and wrote only
+    // the low int32 to the private copy.
+    let cap = count | 1
+    let out = rt.alloc(cap+1)
+    rt.heap[out] = cap.to_u64() | (KIND_LIST.to_u64() << 32)
+    std.buf.copy_from_slice<u64>(mut rt.heap.items, out.to_u64()+1, rt.packet, jsjit.LANES.to_u64(), count.to_u64())
+    if count < cap { rt.heap[out+1+count] = EMPTY.bits }
+    set_elems(mut rt, result.ix(), out)
+    rt.set_array_len(result.ix(), count)
+    result
+}
+
+/// Repeated map-to-mask over a dense array. The widened addition and
+/// comparison are exact for the checked int32 operands.
+priv fn range_mask(xs: [u64], mut dst: [u64], by: i64, bound: i64, op: u32) -> bool {
+    for i in 0..xs.len() {
+        let x = Value { bits: xs[i] }
+        if !x.is_int() { return false }
+        let y = x.as_int().to_i64()+by
+        let keep = match op {
+            12 | 14 => y == bound, 13 | 15 => y != bound
+            16 => y < bound, 17 => y <= bound, 18 => y > bound, _ => y >= bound
+        }
+        dst[i] = if keep { 1 } else { 0 }
+    }
+    true
+}
+
+/// Reuse the checked arithmetic tape for maps too short to amortize
+/// a handoff. No observable writes on overflow, holes or negative zero.
+@inline(never)
+priv fn map_integers(k: Kernel, items: [u64], mut packet: [u64]) -> bool {
+    let v: [i32;32] = [0;32]
+    for i in 0u32..k.count { v[i+3] = packet[i+3].to_i32() }
+    for i in 0..items.len() {
+        let x = Value { bits: items[i] }
+        if !x.is_int() { return false }
+        v[2] = x.as_int()
+        for j in 0u32..k.length {
+            let ins = k.ops[j]
+            let a = v[(ins>>8)&255]
+            let arg = ins >> 16
+            let b = if arg < 128 { v[arg] } else { (arg-128).to_i32() }
+            let op = ins & 255
+            v[11+j] = match op {
+                6 => (a.to_u32() << (b.to_u32()&31)).to_i32()
+                7 => a >> (b&31)
+                9 => a & b, 10 => a | b, 11 => a ^ b
+                _ => {
+                    let y = if op == 0 { a.to_i64()+b.to_i64() } else if op == 1 { a.to_i64()-b.to_i64() }
+                        else if op == 2 { a.to_i64()*b.to_i64() } else { return false }
+                    if y.to_i32().to_i64() != y || (op == 2 && y == 0 && (a < 0 || b < 0)) { return false }
+                    y.to_i32()
+                }
+            }
+        }
+        packet[jsjit.LANES.to_u64()+i] = Value.int(v[k.length+10]).bits
+    }
+    true
+}
+
+/// A single, final write to the same captured lexical cell that was
+/// read first. SET_SCOPED on an initialized cell is a direct write;
+/// the compiler emits separate throwing instructions for const, etc.
+/// No calls, getters, heap objects, receiver, other arguments or branches.
+priv fn plan_update(mut b: Builder) -> u16 {
+    if b.kernel_base+b.kernels.len().to_u32() > 1024 || b.code.len() < 5 || b.code.len() > 32 { return 0 }
+    let end = b.code.len()-1
+    if b.code[end] != RET { return 0 }
+    if b.code[end-1] & 65535 == LOAD { end -= 1 }
+    let first = b.code[1]
+    let r = (first>>8)&255
+    let level = (first>>16)&255
+    let write = b.code[end-1]
+    if first & 255 != SCOPED || r >= 128 || (r >= 1 && r <= 5) || level >= 128 ||
+        write != (SET_SCOPED | (r<<8) | (level<<17) | (first&0xFF00_0000)) { return 0 }
+    let k = Kernel { callback:3, heat:0, acc:r, update:CAPTURE | (level<<16) | (first>>24) }
+    if !lower_loop(b.code[2..end-1], mut k, 0, b.site_base) || !additive(k) { return 0 }
+    let id = b.kernel_base + b.kernels.len().to_u32()
+    b.kernels.push(k)
+    id.to_u16()
+}
+
+/// Account for both ticks. If apply could poll before a write, use an
+/// actual rooted callback. If execute polls, publish the write first.
+/// Thus interruption sees exactly the completed prefix, and a requested
+/// collection gets the normal argument roots. Misses resume at the next
+/// unprocessed element, never replay a captured write.
+@inline(never)
+priv fn update_prefix(mut rt: Runtime, f: Value, array: Value, n: u32, item: u32) -> u32 fails { Throw } {
+    let number = rt.hidden(f, 0).ix()
+    let info = rt.funcs[number]
+    let k = kernel(rt, info.batch.to_u32()-1)
+    if k.update == NIL || rt.units[info.unit].realm != rt.realm ||
+        rt.no_gc != rt.entry.level+1 || rt.depth == 0 || rt.depth >= rt.max_depth ||
+        rt.frames.len() >= 15999 || rt.recursion_guard && rt.depth >= rt.native_limit ||
+        rt.top.to_u64()+info.regs.to_u64()+5 > rt.max_stack || rt.open || rt.gc_stress ||
+        rt.gc_due || rt.full_due || rt.fuel <= 0 || rt.out_of_memory || rt.terminated ||
+        rt.live_bytes+rt.debt > rt.heap_limit || rt.host.tools.recording_coverage { return 0 }
+    let list = rt.elems(array.ix())
+    if n > rt.list_cap(list) { return 0 }
+    let env = rt.hidden(f,1)
+    let target = env_slot(rt, scope_out(rt, env, (k.update>>16)&255), k.update&65535)
+    let sums: [i64;11] = [0;11]
+    for i in 0u32..k.count {
+        let s = k.inputs[i]
+        let value = if s >= CAPTURE {
+            let at = env_slot(rt, scope_out(rt, env, (s>>16)&255), s&65535)
+            if at == target { return 0 }
+            rt.val(at)
+        } else if s >= RHS_CONST { rt.consts[s^RHS_CONST] } else { Value.int((s-128).to_i32()) }
+        if !value.is_int() { return 0 }
+        sums[3+i] = value.as_int().to_i64()
+    }
+    let delta = total_sum(k, sums, 1, 0)
+    if !delta.is_number() || !delta.as_num().is_finite() || delta.as_num().abs() > 4503599627370496.0 { return 0 }
+    let by = delta.as_num().to_i64()
+    let sign = 0i64
+    for i in 0u32..k.length {
+        let op = k.ops[i]
+        if (op>>8)&255 == 2 { sign += 1 }
+        if op>>16 == 2 { sign += if op&1 == 0 { 1 } else { -1 } }
+    }
+    let start = list.to_u64()+1
+    let done = 0u32
+    let gc = rt.gc_count
+    while done < n {
+        if rt.gc_due || rt.full_due || rt.gc_count != gc || rt.fuel <= 0 { break }
+        let acc = rt.val(target)
+        if !acc.is_int() { break }
+        let take = std.num.min((rt.fuel.to_u32()+3)/8, std.num.min(n-done, 256-(done&255)))
+        let at = start+done.to_u64()
+        let total = sum_words(rt.heap[at..at+std.num.max(take,1).to_u64()])
+        if total == std.i64.MAX { break }
+        if done&255 == 0 { rt.poll()? }
+        if take == 0 || rt.fuel <= 0 {
+            let v = rt.list_get(list,done)
+            rt.put(item,v)
+            let _ = rt.call_rooted(f, UNDEFINED, [v, Value.uint(done.to_u64()), array])?
+            done += 1
+        } else {
+            // At most 32 turns and 21 int32 terms: every partial sum
+            // is an exactly representable integer, including on overflow.
+            let value = acc.as_int().to_i64() + by*take.to_i64() + total*sign
+            // All ticks except the last fit strictly before a poll.
+            // Match call_rooted's open boundary at that last tick.
+            rt.fuel -= (take*8-4).to_i32()
+            rt.heap[target] = Value.num(value.to_f64()).bits
+            jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, take.to_u64())
+            done += take
+            rt.no_gc -= 1
+            defer { rt.no_gc += 1 }
+            rt.tick()?
+        }
+    }
+    done
+}

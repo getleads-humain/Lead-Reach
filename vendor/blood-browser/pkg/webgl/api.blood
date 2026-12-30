@@ -1,0 +1,321 @@
+namespace webgl
+
+/// Payloads are copied before dispatch: no typed array, object property or
+/// DOM borrow survives a callback into JavaScript.
+pub struct Args {
+    pub u: [u32;12] = [0;12]
+    pub f: [f32;12] = [0.0;12]
+    pub id: [u32;3] = [0;3]
+    pub text: str = ""
+    pub bytes: Vec<u8> = []
+    pub values: Vec<f64> = []
+    pub names: Vec<str> = []
+    pub count: u32 = 0
+    pub storage: bool = false
+    pub source: bool = false
+    pub bitmap: bool = false
+    pub attachment: u32 = 0
+    pub transpose: bool = false
+    pub parent: u32 = 0
+}
+pub enum Reply {
+    Void, Null, Formats, Copy(Vec<u8>,u64), Shaders(u32,u32), Bool(bool), Int(i32), UInt(u32), Float(f32), Text(str), New(u32,u32), Bound(u32,u32),
+    Info(str,u32,u32), Indices(Vec<u32>), List(Vec<i32>,bool), Bytes(Vec<u8>), Ints(Vec<i32>), Floats(Vec<f32>), Flags([bool;4]), Truths(Vec<bool>)
+}
+pub const BUFFER: u32 = 1
+pub const SHADER: u32 = 2
+pub const PROGRAM: u32 = 3
+pub const LOCATION: u32 = 4
+pub const VAO: u32 = 5
+pub const TEXTURE: u32 = 6
+pub const FRAMEBUFFER: u32 = 7
+pub const RENDERBUFFER: u32 = 8
+
+priv fn error(mut g: Context, code: u32) -> Reply {
+    if g.error == 0 { g.error = code }
+    .Void
+}
+priv fn info(table: [Entry], i: u32) -> Reply {
+    if i >= table.len() { return .Null }
+    let v: view Entry = table[i]
+    .Info(if v.array { "${v.name}[0]" } else { v.name.clone() },v.kind,v.count)
+}
+priv fn shader_call(mut g: Context, name: str, a: Args) -> Reply {
+    let i = a.id[0]
+    let k = a.u[1]
+    if name == "createShader" {
+        if a.u[0] != 35632 && a.u[0] != 35633 { let _ = error(mut g,1280); return .Null }
+        if g.shaders.len() > 1024 { let _ = error(mut g,1285); return .Null }
+        g.shaders.push(Shader { vertex:a.u[0] == 35633 })
+        return .New(SHADER,g.shaders.len().to_u32()-1)
+    }
+    if i == 0 || i >= g.shaders.len() { return error(mut g,1281) }
+    match name {
+        "shaderSource" => {
+            if a.text.len() > 1048576 || g.bytes+a.text.len() > 134217728 { return error(mut g,1285) }
+            g.bytes += a.text.len()
+            g.bytes -= g.shaders[i].source.len()
+            g.shaders[i].source = a.text.clone()
+        }
+        "compileShader" => {
+            if g.bytes > 134217728 { return error(mut g,1285) }
+            g.bytes -= cost(g.shaders[i].stage)
+            compile_shader(mut g.shaders[i])
+            g.bytes += cost(g.shaders[i].stage)
+        }
+        "getShaderSource" => return .Text(g.shaders[i].source.clone())
+        "getShaderInfoLog" => return .Text(g.shaders[i].log.clone())
+        "getShaderParameter" => {
+            if k == 35713 { return .Bool(g.shaders[i].compiled) }
+            if k == 35663 { return .Int(if g.shaders[i].vertex { 35633 } else { 35632 }) }
+            if k == 35712 { return .Bool(false) }
+            return error(mut g,1280)
+        }
+        _ => {}
+    }
+    .Void
+}
+priv fn cost(s: Stage) -> u64 { (s.seed.len()-2)*4+s.code.len()*24+s.vars.len()*320+(s.steps.len()+s.lookups.len())*48 }
+
+priv fn program_call(mut g: Context, name: str, a: Args) -> Reply {
+    let i = a.id[0]
+    let k = a.u[1]
+    if name == "createProgram" {
+        if g.programs.len() > 512 { let _ = error(mut g,1285); return .Null }
+        g.programs.push(Program {})
+        return .New(PROGRAM,g.programs.len().to_u32()-1)
+    }
+    if i >= g.programs.len() || (i == 0 && name != "useProgram") { return error(mut g,1281) }
+    match name {
+        "useProgram" => {
+            if i != 0 && !g.programs[i].linked { return error(mut g,1282) }
+            g.program = i
+        }
+        "attachShader" | "detachShader" => {
+            let j = a.id[1]
+            if j == 0 || j >= g.shaders.len() { return error(mut g,1281) }
+            let vertex = g.shaders[j].vertex
+            let old = if vertex { g.programs[i].vs } else { g.programs[i].fs }
+            let add = name == "attachShader"
+            if old != (if add { 0 } else { j }) { return error(mut g,1282) }
+            let v = if add { j } else { 0 }
+            if vertex { g.programs[i].vs = v } else { g.programs[i].fs = v }
+        }
+        "bindAttribLocation" => {
+            if k >= 16 || a.text.len() > 256 || g.programs[i].bindings.len() > 256 { return error(mut g,1281) }
+            g.programs[i].bindings.insert(a.text.clone(),k)
+        }
+        "linkProgram" => {
+            g.programs[i].valid = false
+            if g.bytes > 134217728 { return error(mut g,1285) }
+            g.bytes -= cost(g.programs[i].vertex)+cost(g.programs[i].fragment)
+            link(mut g.programs[i],g.shaders)
+            g.bytes += cost(g.programs[i].vertex)+cost(g.programs[i].fragment)
+        }
+        "getAttachedShaders" => return .Shaders(g.programs[i].vs,g.programs[i].fs)
+        "validateProgram" => g.programs[i].valid = g.programs[i].linked
+        "getFragDataLocation" => {
+            for out in g.programs[i].fragment.vars {
+                if out.kind/100000 == 4 && out.name == a.text { return .Int(std.num.max(0i32,out.loc)) }
+            }
+            return .Int(-1)
+        }
+        "getProgramInfoLog" => return .Text(g.programs[i].log.clone())
+        "getProgramParameter" => {
+            let p: view Program = g.programs[i]
+            return match k {
+                35714 => .Bool(p.linked)
+                35715 => .Bool(p.valid)
+                37297 => .Bool(true)
+                35712 => .Bool(false)
+                35718 => .Int(p.uniforms.len().to_i32())
+                35721 => .Int(p.attrs.len().to_i32())
+                35717 => .Int(flag(p.vs != 0)+flag(p.fs != 0))
+                35382 => .Int(p.blocks.len().to_i32())
+                35971 => .Int(p.outputs.len().to_i32())
+                35967 => .Int(if p.separate { 35981 } else { 35980 })
+                _ => error(mut g,1280)
+            }
+        }
+        "getActiveAttrib" => return info(g.programs[i].attrs,k)
+        "getActiveUniform" => return info(g.programs[i].uniforms,k)
+        "getAttribLocation" => {
+            if !g.programs[i].linked { let _ = error(mut g,1282); return .Int(-1) }
+            let at = find_entry(g.programs[i].attrs,a.text)
+            if at < 0 { return .Int(-1) }
+            return .Int(g.programs[i].attrs[at.to_u32()].loc.to_i32())
+        }
+        "getUniformLocation" => {
+            if !g.programs[i].linked { let _ = error(mut g,1282); return .Null }
+            let n = a.text.len()
+            let index: u32 = 0
+            let array = a.text.ends_with("]")
+            if array {
+                n = a.text.find("[") ?? return .Null
+                if n+2 >= a.text.len() { return .Null }
+                index = std.num.parse_u32(a.text[n+1..a.text.len()-1]) ?? return .Null
+            }
+            let at = find_entry(g.programs[i].uniforms,a.text[..n])
+            if at < 0 { return .Null }
+            let e: view Entry = g.programs[i].uniforms[at.to_u32()]
+            if e.block != -1 || index >= e.count || (array && !e.array) { return .Null }
+            return .New(LOCATION,(index<<10) | (at.to_u32()+1))
+        }
+        "getUniform" => {
+            let id = a.id[1] & 1023
+            if id == 0 || id > g.programs[i].uniforms.len() || a.parent != i { return error(mut g,1282) }
+            let e: view Entry = g.programs[i].uniforms[id-1]
+            let index = a.id[1]>>10
+            if e.block >= 0 || index >= e.count { return error(mut g,1282) }
+            let off = index*e.n
+            let v: Vec<f32> = []
+            for j in 0u32..e.n {
+                v.push(if e.vs != 0 { g.programs[i].vertex.seed[e.vs+off+j] } else { g.programs[i].fragment.seed[e.fs+off+j] })
+            }
+            let kind = family(e.kind)
+            if e.n == 1 {
+                if kind == BOOL { return .Bool(v[0] != 0.0) }
+                if kind == UINT { return .UInt(v[0].to_bits()) }
+                if kind != FLOAT { return .Int(v[0].to_bits().to_i32()) }
+                return .Float(v[0])
+            }
+            if kind == BOOL { let list: Vec<bool> = []; for x in v { list.push(x != 0.0) }; return .Truths(move list) }
+            if kind != FLOAT {
+                let ints: Vec<i32> = []
+                for x in v { ints.push(x.to_bits().to_i32()) }
+                return if kind == UINT { .Indices(ints.map({ x => x.to_u32() })) } else { .Ints(move ints) }
+            }
+            return .Floats(move v)
+        }
+        _ => {}
+    }
+    .Void
+}
+priv fn buffer_call(mut g: Context, name: str, a: Args) -> Reply {
+    if name == "createBuffer" {
+        if g.buffers.len() > 32768 { let _ = error(mut g,1285); return .Null }
+        g.buffers.push(Buffer {})
+        return .New(BUFFER,g.buffers.len().to_u32()-1)
+    }
+    if name == "deleteBuffer" {
+        let i = a.id[0]
+        if i > 0 && i < g.buffers.len() {
+            g.bytes -= g.buffers[i].data.len()
+            g.buffers[i] = Buffer {}
+            if g.array == i { g.array = 0 }
+            if g.ubo == i { g.ubo = 0 }
+            for j in 0..g.other.len() { if g.other[j] == i { g.other[j] = 0 } }
+            if g.vaos[g.vao].index == i { g.vaos[g.vao].index = 0 }
+        }
+        return .Void
+    }
+    let target = a.u[0]
+    let slot: u32 = match target { 36662 => 0, 36663 => 1, 35051 => 2, 35052 => 3, 35982 => 4, _ => 5 }
+    if target != 34962 && target != 34963 && !((target == 35345 || slot < 5) && g.settings.two) { return error(mut g,1280) }
+    if name == "bindBuffer" {
+        let i = a.id[1]
+        if i >= g.buffers.len() { return error(mut g,1282) }
+        if i != 0 {
+            let old = g.buffers[i].target
+            if old != 0 && slot >= 2 && ((old == 34963) != (target == 34963)) { return error(mut g,1282) }
+            if old == 0 { g.buffers[i].target = target }
+        }
+        if slot < 5 { g.other[slot] = i } else if target == 34962 { g.array = i } else if target == 35345 { g.ubo = i } else { g.vaos[g.vao].index = i }
+        return .Void
+    }
+    let i = if slot < 5 { g.other[slot] } else if target == 34962 { g.array } else if target == 35345 { g.ubo } else { g.vaos[g.vao].index }
+    if i == 0 { return error(mut g,1282) }
+    let old = g.buffers[i].data.len()
+    if name == "bufferData" {
+        if a.storage && a.u[1].to_i32() < 0 { return error(mut g,1281) }
+        let n = if a.storage { a.u[1].to_u64() } else { a.bytes.len() }
+        if n > 134217728 || g.bytes-old+n > 134217728 { return error(mut g,1285) }
+        let usage = a.u[2]
+        if usage != 35040 && usage != 35044 && usage != 35048 && !(g.settings.two && usage >= 35040 && usage <= 35050 && usage%4 != 3) { return error(mut g,1280) }
+        g.bytes = g.bytes-old+n
+        g.buffers[i].data = if a.storage { Vec.filled(n,0) } else { a.bytes.clone() }
+        g.buffers[i].usage = usage
+    } else if name == "bufferSubData" {
+        let off = a.u[1].to_u64()
+        if off+a.bytes.len() > old { return error(mut g,1281) }
+        let _ = std.slice.copy_bytes(mut g.buffers[i].data[off..],a.bytes)
+    } else if name == "getBufferParameter" {
+        if a.u[1] == 34660 { return .Int(old.to_i32()) }
+        if a.u[1] == 34661 { return .Int(g.buffers[i].usage.to_i32()) }
+        return error(mut g,1280)
+    }
+    .Void
+}
+priv fn attrib_call(mut g: Context, name: str, a: Args) -> Reply {
+    if name == "createVertexArray" {
+        if g.vaos.len() > 16384 { let _ = error(mut g,1285); return .Null }
+        g.vaos.push(Vao {})
+        return .New(VAO,g.vaos.len().to_u32()-1)
+    }
+    if name == "bindVertexArray" {
+        if a.id[0] >= g.vaos.len() { return error(mut g,1282) }
+        g.vao = a.id[0]
+        return .Void
+    }
+    let u = a.u
+    let i = u[0]
+    if i >= 16 { return error(mut g,1281) }
+    let v = g.vaos[g.vao].attrs[i]
+    match name {
+        "enableVertexAttribArray" => v.enabled = true
+        "disableVertexAttribArray" => v.enabled = false
+        "vertexAttribDivisor" => v.divisor = u[1]
+        "vertexAttribPointer" | "vertexAttribIPointer" => {
+            let off: u32 = if name == "vertexAttribPointer" { 4 } else { 3 }
+            let packs = name == "vertexAttribPointer" && (u[2] == 36255 || u[2] == 33640)
+            let n: u32 = if packs { 4 } else { component_size(u[2]) }
+            if n == 0 || (name == "vertexAttribIPointer" && (u[2] == 5126 || u[2] == 5131)) { return error(mut g,1280) }
+            if packs && u[1] != 4 { return error(mut g,1282) }
+            if u[1] == 0 || u[1] > 4 || u[off] > 255 || u[off+1].to_i32() < 0 { return error(mut g,1281) }
+            if u[off]%n != 0 || u[off+1]%n != 0 || (g.array == 0 && u[off+1] != 0) { return error(mut g,1282) }
+            v.buffer = g.array
+            v.size = u[1]
+            v.kind = u[2]
+            v.normalized = off == 4 && u[3] != 0
+            v.integer = off == 3
+            v.stride = u[off]
+            v.offset = u[off+1]
+        }
+        "getVertexAttribOffset" => return .Int(v.offset.to_i32())
+        "getVertexAttrib" => {
+            return match u[1] {
+                34338 => .Bool(v.enabled)
+                34339 => .Int(v.size.to_i32())
+                34340 => .Int(v.stride.to_i32())
+                34341 => .Int(v.kind.to_i32())
+                34922 => .Bool(v.normalized)
+                34975 => .Bound(BUFFER,v.buffer)
+                35070 => .Int(v.divisor.to_i32())
+                35069 => .Bool(v.integer)
+                34342 => {
+                    let x = g.generic[i]
+                    if g.whole[i] { .Ints([x[0].to_bits().to_i32(),x[1].to_bits().to_i32(),x[2].to_bits().to_i32(),x[3].to_bits().to_i32()]) }
+                    else { .Floats([x[0],x[1],x[2],x[3]]) }
+                }
+                _ => error(mut g,1280)
+            }
+        }
+        _ => {
+            let int = name.starts_with("vertexAttribI")
+            g.whole[i] = int
+            g.generic[i] = [0.0,0.0,0.0,if int { as_bits(1) } else { 1.0 }]
+            for j in 0..std.num.min(a.values.len(),4) { g.generic[i][j] = if int { as_bits(wrapped(a.values[j])) } else { a.values[j].to_f32() } }
+        }
+    }
+    g.vaos[g.vao].attrs[i] = v
+    .Void
+}
+
+
+pub fn referenced(g: Context, kind: u32, id: u32) -> bool {
+    if kind == PROGRAM { return g.program == id }
+    if kind == SHADER {
+        for p in g.programs { if p.vs == id || p.fs == id { return true } }
+    }
+    false
+}

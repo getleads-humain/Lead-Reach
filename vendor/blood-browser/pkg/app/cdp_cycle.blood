@@ -1,0 +1,373 @@
+/// Controller for one page *process*. Only its threads and the private
+/// transport survive a turn. In particular neither side of a net.Handle
+/// nor a poller is reused. Keep all authority outside the page loop.
+namespace app
+
+priv layer Replies.Wire: Replies needs { Sys, std.sys.Poll } {
+    fn send(bytes: [u8]) -> bool { write_full(bytes) }
+    fn poll(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) { line_read(mut line, rest, mut wire) }
+    fn wait(mut line: Line, rest: std.sync.Channel<Vec<u8>>, io: net.Handle, until: u64, mut wire: Vec<Vec<u8>>) {
+        line.events.clear()
+        line.bell.arm()
+        let now = std.perf.now_ns()
+        if io.rx.len() == 0 && until > now {
+            let time: Option<u64> = if until == std.u64.MAX { .None } else { .Some(until - now) }
+            if (try std.sys.Poll.wait(mut line.poller, mut line.events, time)).is_err() { wire.push([]) }
+        }
+        line.bell.disarm()
+        if line.events.any({ e => e.token.raw == LINE_WIRE }) { line_read(mut line, rest, mut wire) }
+    }
+}
+
+priv const LINE_WIRE: u64 = 1
+priv const LINE_BELL: u64 = 2
+
+/// The page thread's end of the wire to the front process, and where it waits between tasks. It
+/// belongs to the process and holds nothing of a page.
+priv linear struct Line {
+    poller: std.sys.Poller
+    bell: net.Bell
+    events: Vec<std.sys.PollEvent>
+    buf: std.bytes.Bytes
+}
+
+priv fn Line.open() -> Line needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    match move (try line_bell(mut poller)) {
+        .Ok(bell) => Line { poller: move poller, bell: move bell, events: [], buf: std.bytes.Bytes.zeroed(16384) }
+        .Err(e) => { let _ = try std.sys.Poll.close(mut poller); fail e }
+    }
+}
+
+priv fn line_bell(mut poller: std.sys.Poller) -> net.Bell needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: LINE_WIRE }, std.sys.Interest.of(.Readable))?
+    net.Bell.new(poller.waker(std.sys.Token { raw: LINE_BELL })?)
+}
+
+priv fn Line.close(move line: Line) needs { std.sys.Poll } {
+    let Line { poller, bell, .. } = move line
+    bell.release()
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn begun_command(rest: std.sync.Channel<Vec<u8>>) -> Vec<u8> { match move rest.try_recv() { .Ok(v) => move v, .Err(_) => [] } }
+
+/// Take the commands that have come, without waiting. `rest` holds the beginning of a command whose end
+/// is still on its way: nothing here may block for it, and when a script sends something in between, the
+/// reader thread goes on from there. An empty frame means the front process has gone.
+priv fn line_read(mut line: Line, rest: std.sync.Channel<Vec<u8>>, mut wire: Vec<Vec<u8>>) needs { Sys } {
+    let begun = std.bytes.Bytes.from_vec(begun_command(rest))
+    // One read takes what a client sends at once. Only a long command is worth asking again.
+    loop {
+        let got = Sys.recv(0, mut line.buf.slice_mut(0, 16384), MSG_DONTWAIT) catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { break } else { 0 }
+        }
+        if got <= 0 { wire.push([]); return }
+        let n = got.to_u64()
+        if begun.is_empty() {
+            let used = wire_commands(line.buf.view_range(0, n), mut wire) ?? { wire.push([]); return }
+            if used == n { return }
+            begun.push_bytes(line.buf.view_range(used, n))
+        } else {
+            begun.push_bytes(line.buf.view_range(0, n))
+            let used = wire_commands(begun, mut wire) ?? { wire.push([]); return }
+            if used == begun.len() { return }
+            begun.consume(used)
+        }
+    }
+    if !begun.is_empty() { let _ = rest.send(std.bytes.Bytes.into_vec(move begun)) }
+}
+
+/// The whole commands at the start of `data`, and where they end. `None` when it can't be right: a bad
+/// length, or something behind the ticket that ends an assignment.
+priv fn wire_commands(data: [u8], mut wire: Vec<Vec<u8>>) -> Option<u64> {
+    let at: u64 = 0
+    while data.len() - at >= 4 {
+        let n = std.bytes.load_u32_le(data, at).to_u64()
+        if n < 5 || n > MAX_FRAME { return .None }
+        if data.len() - at - 4 < n { break }
+        let end = at + 4 + n
+        if data[at + 4] == FRAME_RETIRE && (n != 13 || end != data.len()) { return .None }
+        wire.push(std.slice.to_vec(data[at + 4..end]))
+        at = end
+    }
+    .Some(at)
+}
+
+/// Wait for the end of a command that `line_read` had begun.
+priv fn finish_command(begun: [u8]) -> Option<Vec<u8>> needs { Sys } {
+    let head: [u8; 4] = [0; 4]
+    let have = std.num.min(begun.len(), 4)
+    for i in 0..have { head[i] = begun[i] }
+    if have < 4 && !read_full(mut head[have..]) { return .None }
+    let n = std.bytes.load_u32_le(head, 0).to_u64()
+    let got = begun.len() - have
+    if n < 5 || n > MAX_FRAME || got >= n { return .None }
+    let body = std.bytes.Bytes.zeroed(n)
+    body.copy_from_slice(0, begun, have, got)
+    if !read_full(mut body.slice_mut(got, n)) { return .None }
+    .Some(std.bytes.Bytes.into_vec(move body))
+}
+
+priv const FRAME_RETIRE: u8 = 0xF1
+priv const FRAME_READY: u8 = 0xF2
+priv const PAGE_TURNS: u64 = 64
+priv const MAX_IDLE_RSS: u64 = 48 * 1024 * 1024
+priv const MAX_PEAK_RSS: u64 = 96 * 1024 * 1024
+
+priv linear struct NetworkTurn {
+    config: net.Config
+    cmds: std.sync.Channel<net.Cmd>
+    events: std.sync.Sink<net.Event>
+    bell: Option<net.Bell>
+}
+
+priv fn release_turn(move t: NetworkTurn) {
+    let NetworkTurn { cmds, events, bell, .. } = move t
+    cmds.release()
+    events.release()
+    net.drop_bell(move bell)
+}
+
+priv fn network_thread(starts: std.sync.Channel<NetworkTurn>, boots: std.sync.Channel<net.Boot>, done: std.sync.Channel<bool>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process } {
+    while move (try starts.recv()) is .Ok(t) {
+        let ok = net.run_cycle(t.config, t.cmds, t.events, boots, std.mem.replace(mut t.bell, .None))
+        release_turn(move t)
+        let _ = done.send(ok)
+    }
+}
+
+/// For what is left of an assignment once a script has sent something (`web.Relay`).
+/// The front does not send the next open before READY. Read a burst
+/// (typically a header and its body, sometimes several commands) in a
+/// single syscall. Complete split frames exactly; reject extra bytes at
+/// the retirement barrier instead of saving them for the next client.
+priv fn read_commands(to: std.sync.Sink<net.Event>, begun: [u8]) -> u64 needs { Sys } {
+    if !begun.is_empty() {
+        // A ticket comes in one piece, so this is a command.
+        let first = finish_command(begun)
+        let gone = first.is_none()
+        let _ = to.send(.WsMessage { id: net.WIRE, text: false, bytes: first ?? [] })
+        if gone { return 0 }
+    }
+    let buf = std.bytes.Bytes.zeroed(16384)
+    let at: u64 = 0
+    let size: u64 = 0
+    loop {
+        if at == size {
+            let got = Sys.read(0, mut buf.slice_mut(0, 16384)) catch {
+                std.os.Errno { code } => if code == std.os.EINTR { -2 } else { -1 }
+            }
+            if got == -2 { continue }
+            if got <= 0 { break }
+            size = got.to_u64()
+            at = 0
+        }
+        if size - at < 4 {
+            buf.copy_within(0, at, size - at)
+            if !read_full(mut buf.slice_mut(size - at, 4)) { break }
+            at = 0
+            size = 4
+        }
+        let n = std.bytes.load_u32_le(buf, at).to_u64()
+        if n < 5 || n > MAX_FRAME { break }
+        at += 4
+        let have = std.num.min(size - at, n)
+        let bytes = if have == n { std.slice.to_vec(buf.view_range(at, at + n)) } else {
+            let body = std.bytes.Bytes.zeroed(n)
+            body.copy_from_slice(0, buf, at, have)
+            if !read_full(mut body.slice_mut(have, n)) { break }
+            std.bytes.Bytes.into_vec(move body)
+        }
+        at += have
+        let end = bytes[0] == FRAME_RETIRE
+        if end && (n != 13 || at != size) { break }
+        let ticket = if end { std.bytes.load_u64_le(bytes, 5) } else { 0 }
+        let _ = to.send(.WsMessage { id: net.WIRE, text: false, bytes: move bytes })
+        if end { return ticket }
+    }
+    let _ = to.send(.WsMessage { id: net.WIRE, text: false, bytes: [] })
+    0
+}
+
+priv fn command_thread(sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, done: std.sync.Channel<u64>) needs { Sys } {
+    while move (try sinks.recv()) is .Ok(to) {
+        let ticket = read_commands(to, begun_command(rest))
+        to.release()
+        let _ = done.send(ticket)
+        if ticket == 0 { return }
+    }
+}
+
+priv linear struct Crew {
+    starts: std.sync.Channel<NetworkTurn>
+    boots: std.sync.Channel<net.Boot>
+    stopped: std.sync.Channel<bool>
+    sinks: std.sync.Channel<std.sync.Sink<net.Event>>
+    read: std.sync.Channel<u64>
+    /// At most one entry: the beginning of a command (`line_read`).
+    rest: std.sync.Channel<Vec<u8>>
+    out: std.sync.Channel<Vec<u8>>
+}
+
+priv fn Crew.close(move q: Crew) {
+    let Crew { starts, boots, stopped, sinks, read, rest, out } = move q
+    std.sync.Channel.close_drain(move starts, { move t => release_turn(move t) })
+    std.sync.Channel.close_drain(move boots, { move b => b.release() })
+    std.sync.Channel.close_drain(move sinks, { move s => s.release() })
+    stopped.release()
+    read.release()
+    rest.release()
+    out.release()
+}
+
+/// The network settings Chrome's flags describe, for a DevTools page or a one-shot PDF.
+priv fn set_network(mut job: Job, config: CdpPageConfig) {
+    job.user_agent = config.user_agent.clone()
+    job.accept_language = config.language.clone()
+    job.proxy = config.proxy.clone()
+    job.browser_proxy = true
+    if config.no_proxy != "" { job.no_proxy = config.no_proxy.replace(",", ";").split(";") }
+    job.host_rules = config.host_rules.clone()
+    job.insecure = config.insecure || config.browser_insecure
+}
+
+/// Return the ticket only after the page, its popups, workers and heaps
+/// have been destroyed and both input threads have dropped their handles.
+priv fn serve_assignment(q: Crew, out: std.sync.Sink<Vec<u8>>, mut line: Line, mut seed: web.WindowSeed, mut direct: bool) -> u64
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Sys, jsjit.Native } {
+    let head: [u8; 4] = [0; 4]
+    if !read_full(mut head) { return 0 }
+    let n = std.bytes.load_u32_le(head, 0).to_u64()
+    if n < 5 || n > MAX_FRAME { return 0 }
+    let first = std.bytes.Bytes.zeroed(n)
+    if !read_full(mut first.slice_mut(0, n)) || first.view_of()[0] != FRAME_CTL { return 0 }
+    let v = std.json.decode_value_bytes(first.view_range(5, n), 64) ?? return 0
+    if !(j_str(v, "op") is "open" | "install") { return 0 }
+    let config = std.json.decode<CdpPageConfig>(j_at(v, "config").encode()) ?? return 0
+    let job = Job { native_depth: NATIVE_DEPTH, allow_private: config.private_networks, allow_file: config.files }
+    set_network(mut job, config)
+    let settings = net_config(job) ?? return 0
+    settings.block_requests = config.block_requests.clone()
+    settings.allow_origins = config.allow_origins.clone()
+
+    let cmds = std.sync.Channel.unbounded<net.Cmd>()
+    let events = std.sync.Channel.unbounded<net.Event>()
+    let tx = cmds.sink()
+    let turn = NetworkTurn { config: net.host_paths(settings), cmds: move cmds, events: events.sink(), bell: .Some(line.bell.share()) }
+    let sent = match move q.starts.send(move turn) {
+        .Ok(_) => true
+        .Err(e) => {
+            match move e { .Full { item } => release_turn(move item), .Closed { item } => release_turn(move item) }
+            false
+        }
+    }
+    if !sent { tx.release(); events.release(); return 0 }
+    let boot = match move (try q.boots.recv()) {
+        .Ok(b) => move b
+        .Err(_) => { tx.release(); events.release(); return 0 }
+    }
+    let live = boot.waker.is_some()
+    let io = net.Handle.make(move tx, move events, move boot)
+    let mode = std.sys.Env.var("BLOOD_JS_JIT") ?? ""
+    let (ticket, relayed) = provide { Replies.Wire } {
+        // The crew also services command, reply and network traffic.
+        // Never start a kernel worker in the launcher before fork.
+        if j_str(v,"op") == "open" && jsjit.enabled(mode, 4) {
+            let (jobs, back, port) = jsjit.open()
+            defer jobs.release()
+            defer back.release()
+            scope {
+                let task = fork { jsjit.serve(jobs, back) }
+                let answer = cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed, .Some(move port))
+                jobs.close()
+                let stats = std.tasks.Task.join_ok(move task)
+                if mode == "trace" { std.sys.Stdio.eprintln(stats.text()) }
+                answer
+            }
+        } else { cdp_page(move io, v, config, out, q.sinks, q.rest, mut line, mut seed, .None) }
+    }
+    direct = !relayed
+    if !live || ticket == 0 { return 0 }
+    if relayed && (q.read.recv() ?? 0) != ticket || !(q.stopped.recv() ?? false) { return 0 }
+    ticket
+}
+
+/// Baseline includes stdin and any inherited descriptors. Listing it opens
+/// the directory temporarily on each check, so compare like with like.
+priv fn open_descriptors() -> Vec<str> needs { std.sys.Fs } {
+    let dir = if std.os.target() is .Linux { "/proc/self/fd" } else { "/dev/fd" }
+    let list = std.sys.Fs.list(dir) ?? return []
+    let names: Vec<str> = []
+    for e in list { names.push(e.name.clone()) }
+    names.sort()
+    names
+}
+
+priv fn at_baseline(q: Crew, baseline: Vec<str>) -> bool needs { std.sys.Fs } {
+    if q.starts.len() != 0 || q.boots.len() != 0 || q.stopped.len() != 0 || q.sinks.len() != 0 || q.read.len() != 0 || q.rest.len() != 0 { return false }
+    if (std.perf.peak_rss_bytes() ?? std.u64.MAX) > MAX_PEAK_RSS { return false }
+    if (std.perf.rss_bytes() ?? std.u64.MAX) > MAX_IDLE_RSS { return false }
+    !baseline.is_empty() && open_descriptors() == baseline
+}
+
+priv fn page_with_seed(mut seed: web.WindowSeed) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
+    worker_limits(0)
+    let line = Line.open() ?? return 1
+    let baseline = open_descriptors()
+    let q = Crew {
+        starts: std.sync.Channel.unbounded(), boots: std.sync.Channel.unbounded(), stopped: std.sync.Channel.unbounded()
+        sinks: std.sync.Channel.unbounded(), read: std.sync.Channel.unbounded(), rest: std.sync.Channel.unbounded(), out: std.sync.Channel.unbounded()
+    }
+    run_threads(mut seed, mut line, baseline, q, q.sinks, q.rest, q.read, q.out, q.starts, q.boots, q.stopped)
+    q.close()
+    line.close()
+    0
+}
+
+priv fn run_threads(mut seed: web.WindowSeed, mut line: Line, baseline: Vec<str>, q: Crew,
+    sinks: std.sync.Channel<std.sync.Sink<net.Event>>, rest: std.sync.Channel<Vec<u8>>, read: std.sync.Channel<u64>,
+    writes: std.sync.Channel<Vec<u8>>, starts: std.sync.Channel<NetworkTurn>,
+    boots: std.sync.Channel<net.Boot>, stopped: std.sync.Channel<bool>)
+    needs { std.sys.Host, std.tasks.Tasks, Sys, jsjit.Native } {
+    let out = writes.sink()
+    // Each page holds a sender and drops it. Without one of ours the channel would close behind the first
+    // page, and the reader thread with it.
+    let hold = sinks.sink()
+    scope {
+        let r = fork { command_thread(sinks, rest, read) }
+        let w = fork { wire_writer(writes) }
+        let net_task = fork { network_thread(starts, boots, stopped) }
+        for i in 0..PAGE_TURNS {
+            let direct = false
+            let ticket = serve_assignment(q, out, mut line, mut seed, mut direct)
+            if ticket == 0 || i + 1 == PAGE_TURNS || !at_baseline(q, baseline) { break }
+            // Same FIFO as all replies, so READY cannot overtake the last
+            // write. No producer of an old-page frame is still running.
+            let marker = turn_marker(ticket, FRAME_READY)
+            // This thread wrote everything there was, or the writer has the rest.
+            if direct { if !write_full(marker) { break } } else { let _ = out.send(std.bytes.Bytes.into_vec(move marker)) }
+        }
+        q.out.close()
+        q.sinks.close()
+        q.starts.close()
+        // A window can close itself before a retirement request. Deliver
+        // its final close notice before shutting down the reader socket.
+        std.tasks.Task.join_ok(move w)
+        let _ = Sys.shutdown(0, 2)
+        std.tasks.Task.join_ok(move r)
+        std.tasks.Task.join_ok(move net_task)
+    }
+    hold.release()
+    out.release()
+}
+
+priv fn turn_marker(ticket: u64, kind: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(17)
+    b.push_u32_le(13)
+    b.push_byte(kind)
+    b.push_u32_le(0)
+    b.push_u64_le(ticket)
+    b
+}

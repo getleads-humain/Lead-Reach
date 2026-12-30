@@ -1,0 +1,248 @@
+/// Pictures of long pages. A bitmap of 100,000 rows takes half a gigabyte before anything is compressed, so past
+/// `TALL_PIXELS` the page is painted in strips, and each strip is compressed and forgotten before the next one.
+/// That needs an encoder which goes on where it stopped: LZ77 with one candidate for each hash, and for each strip a
+/// block with Huffman codes of its own (RFC 1951 §3.2.7).
+namespace app
+
+priv const TALL_PIXELS: u64 = 33_554_432
+priv const STRIP_PIXELS: u64 = 4_194_304
+/// JPEG and the like need the whole bitmap.
+priv const WHOLE_PIXELS: u64 = 100_663_296
+priv const TALL_HASH: u64 = 32_768
+priv const TALL_REACH: u64 = 32_768
+
+pub struct TallPng {
+    w: u32
+    h: u32
+    rgba: bool
+    bits: ShotBits
+    adler: u32 = 1
+    /// The strip's scanlines as PNG has them, and where each hash was last seen in it, plus one.
+    raw: Vec<u8> = []
+    heads: Vec<u32>
+    /// Literals, and matches as `MATCH | (length - 3) << 16 | (distance - 1)`.
+    tokens: Vec<u32> = []
+}
+
+priv const MATCH: u32 = 0x8000_0000
+
+/// A Huffman code: the bits of each symbol, ready for the wire, and how many.
+priv struct TallCode { bits: Vec<u32>, sizes: Vec<u64> }
+
+pub fn TallPng.new(w: u32, h: u32, rgba: bool) -> TallPng {
+    let t = TallPng { w, h, rgba, bits: ShotBits { bytes: std.bytes.Bytes.with_capacity(65536) }, heads: Vec.filled(TALL_HASH, 0u32) }
+    t.bits.bytes.push_u16_be(0x7801)
+    t
+}
+
+/// The low `n` bits of `v` the other way round, as Huffman codes go on the wire.
+@inline
+priv fn turned(v: u64, n: u64) -> u64 { v.reverse_bits() >> (64 - n) }
+
+/// The best code for these counts with no more than 15 bits a symbol. At least one symbol gets one.
+priv fn tall_code(counts: Vec<u64>) -> TallCode {
+    let n = counts.len()
+    let weights = counts.clone()
+    let sizes: Vec<u64> = []
+    loop {
+        let order: Vec<u64> = []
+        for i in 0..n { if weights[i] > 0 { order.push(i) } }
+        order.sort_by({ a, b => if weights[a] == weights[b] { a.cmp(b) } else { weights[a].cmp(weights[b]) } })
+        sizes = Vec.filled(n, 0u64)
+        if order.len() < 2 {
+            sizes[if order.is_empty() { 0 } else { order[0] }] = 1
+            break
+        }
+        // Two queues, both in order of weight: the symbols, and the nodes made from two of either.
+        let k = order.len()
+        let w: Vec<u64> = []
+        for i in order { w.push(weights[i]) }
+        let up: Vec<u64> = Vec.filled(2 * k, 0u64)
+        let leaf: u64 = 0
+        let node = k
+        for made in k..2 * k - 1 {
+            let sum: u64 = 0
+            for _side in 0..2 {
+                let take = if leaf < k && (node >= made || w[leaf] <= w[node]) { leaf += 1; leaf - 1 } else { node += 1; node - 1 }
+                sum += w[take]
+                up[take] = made
+            }
+            w.push(sum)
+        }
+        let depth: Vec<u64> = Vec.filled(2 * k, 0u64)
+        let i = 2 * k - 2
+        let deepest: u64 = 0
+        while i > 0 {
+            i -= 1
+            depth[i] = depth[up[i]] + 1
+            if i < k { sizes[order[i]] = depth[i]; deepest = std.num.max(deepest, depth[i]) }
+        }
+        if deepest <= 15 { break }
+        for i in 0..n { if weights[i] > 0 { weights[i] = weights[i] / 4 + 1 } }
+    }
+    let bits: Vec<u32> = Vec.filled(n, 0u32)
+    let code: u64 = 0
+    for size in 1u64..16 {
+        for i in 0..n { if sizes[i] == size { bits[i] = turned(code, size).to_u32(); code += 1 } }
+        code <<= 1
+    }
+    TallCode { bits: move bits, sizes: move sizes }
+}
+
+/// The symbol for a match length, and the value and number of its extra bits.
+@inline
+priv fn length_symbol(len: u64) -> (u64, u64, u64) {
+    let l = len - 3
+    if len == 258 { return (285, 0, 0) }
+    if l < 8 { return (257 + l, 0, 0) }
+    let extra = 61 - l.leading_zeros()
+    (261 + 4 * extra + ((l >> extra) & 3), l & ((1 << extra) - 1), extra)
+}
+
+/// The same for how far back it is.
+@inline
+priv fn distance_symbol(back: u64) -> (u64, u64, u64) {
+    let d = back - 1
+    if d < 4 { return (d, 0, 0) }
+    let extra = 62 - d.leading_zeros()
+    (2 * extra + 2 + ((d >> extra) & 1), d & ((1 << extra) - 1), extra)
+}
+
+/// One block, not the last: its codes and the strip's tokens.
+priv fn TallPng.block(mut t: TallPng) {
+    let lits: Vec<u64> = Vec.filled(286, 0u64)
+    let dists: Vec<u64> = Vec.filled(30, 0u64)
+    lits[256] = 1
+    for x in t.tokens {
+        if x & MATCH == 0 { lits[x.to_u64()] += 1; continue }
+        lits[length_symbol(((x >> 16) & 255).to_u64() + 3).0] += 1
+        dists[distance_symbol((x & 0xffff).to_u64() + 1).0] += 1
+    }
+    let lit = tall_code(lits)
+    let dist = tall_code(dists)
+    t.bits.put(4, 3)
+    t.bits.put(29, 5)
+    t.bits.put(29, 5)
+    t.bits.put(15, 4)
+    // The lengths themselves are written with four bits each: no repeats.
+    t.bits.put(0, 9)
+    for _i in 0..16 { t.bits.put(4, 3) }
+    for x in lit.sizes { t.bits.put(turned(x, 4), 4) }
+    for x in dist.sizes { t.bits.put(turned(x, 4), 4) }
+    for x in t.tokens {
+        if x & MATCH == 0 { t.bits.put(lit.bits[x.to_u64()].to_u64(), lit.sizes[x.to_u64()]); continue }
+        let (code, value, extra) = length_symbol(((x >> 16) & 255).to_u64() + 3)
+        t.bits.put(lit.bits[code].to_u64(), lit.sizes[code])
+        if extra > 0 { t.bits.put(value, extra) }
+        let (far, rest, more) = distance_symbol((x & 0xffff).to_u64() + 1)
+        t.bits.put(dist.bits[far].to_u64(), dist.sizes[far])
+        if more > 0 { t.bits.put(rest, more) }
+    }
+    t.bits.put(lit.bits[256].to_u64(), lit.sizes[256])
+}
+
+/// Whole rows of RGBA, top to bottom.
+pub fn TallPng.rows(mut t: TallPng, px: [u8]) {
+    let stride = t.w.to_u64() * 4
+    t.raw.clear()
+    let y: u64 = 0
+    while y + stride <= px.len() {
+        let row = px[y..y + stride]
+        t.raw.push(0)
+        if t.rgba { t.raw.push_bytes(row) } else {
+            let i: u64 = 0
+            while i < stride {
+                t.raw.push(row[i])
+                t.raw.push(row[i + 1])
+                t.raw.push(row[i + 2])
+                i += 4
+            }
+        }
+        y += stride
+    }
+    t.adler = std.compress.deflate.adler32_from(t.adler, t.raw)
+    for i in 0..TALL_HASH { t.heads[i] = 0 }
+    t.tokens.clear()
+    let b: [u8] = t.raw
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 4 > n { t.tokens.push(b[i].to_u32()); i += 1; continue }
+        let key = ((std.bytes.load_u32_le(b, i).to_u64() * 0x9e3779b1) >> 17) & (TALL_HASH - 1)
+        let seen = t.heads[key].to_u64()
+        t.heads[key] = i.to_u32() + 1
+        let len: u64 = 0
+        if seen > 0 && i + 1 - seen <= TALL_REACH {
+            let at = seen - 1
+            let most = std.num.min(258, n - i)
+            while len + 8 <= most && std.bytes.load_u64_le(b, at + len) == std.bytes.load_u64_le(b, i + len) { len += 8 }
+            while len < most && b[at + len] == b[i + len] { len += 1 }
+            if len >= 4 {
+                t.tokens.push(MATCH | ((len - 3) << 16 | (i - at - 1)).to_u32())
+                i += len
+                continue
+            }
+        }
+        t.tokens.push(b[i].to_u32())
+        i += 1
+    }
+    t.block()
+}
+
+pub fn TallPng.finish(move t: TallPng) -> Vec<u8> {
+    let TallPng { w, h, rgba, bits: s, adler, .. } = move t
+    // An empty last block, with the fixed codes.
+    s.put(3, 3)
+    s.put(0, 7)
+    while s.count > 0 {
+        s.bytes.push_byte((s.bits & 255).to_u8())
+        s.bits >>= 8
+        s.count = s.count.saturating_sub(8)
+    }
+    s.bytes.push_u32_be(adler)
+    let out = std.bytes.Bytes.with_capacity(57 + s.bytes.len())
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(w)
+    header.push_u32_be(h)
+    header.push_byte(8)
+    header.push_byte(if rgba { 6 } else { 2 })
+    header.push_bytes(b"\0\0\0")
+    png_chunk(mut out, "IHDR", header)
+    png_chunk(mut out, "IDAT", s.bytes)
+    png_chunk(mut out, "IEND", "")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct TallShot { w: u32, h: u32, png: Vec<u8> }
+
+/// The area as a PNG when it is a large one, `None` for the ordinary ways otherwise.
+priv fn tall_shot(mut page: web.Page, clip: base.Rect, transparent: bool) -> Option<TallShot> {
+    let scale = page.host.o.scale
+    let (w, h) = shot_size(clip, scale)
+    if w.to_u64() * h.to_u64() <= TALL_PIXELS { return .None }
+    let png = TallPng.new(w, h, transparent)
+    let step = std.num.max(STRIP_PIXELS / w.to_u64(), 1).to_u32()
+    let y: u32 = 0
+    while y < h {
+        let n = std.num.min(h - y, step)
+        let part = page.host.paint(base.Rect { x: clip.x, y: clip.y + y.to_f32() / scale, w: clip.w, h: n.to_f32() / scale }, if transparent { base.TRANSPARENT } else { base.WHITE })
+        if part.w != w || part.h != n { return .None }
+        if transparent { web.unpremultiply(mut part.px) }
+        png.rows(part.px)
+        y += n
+    }
+    .Some(TallShot { w, h, png: png.finish() })
+}
+
+/// The bitmap that painting this area gives, in pixels.
+priv fn shot_size(clip: base.Rect, scale: f32) -> (u32, u32) {
+    (std.num.max(std.f32.ceil(clip.w * scale - 0.01).to_u32(), 1), std.num.max(std.f32.ceil(clip.h * scale - 0.01).to_u32(), 1))
+}
+
+priv fn png_chunk(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_str(name)
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32_from(std.hash.crc32(name), data))
+}

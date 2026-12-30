@@ -1,0 +1,39 @@
+namespace js
+
+pub fn gl_array(mut rt: Runtime, ints: [i32], floats: [f32]) -> Value fails { Throw } {
+    let kind: u32 = if floats.is_empty() { 5 } else { 10 }
+    let out = typed_alloc(mut rt,rt.proto(P_INT8_ARRAY+kind),kind,ints.len()+floats.len())?
+    for j in 0..ints.len() { typed_write(mut rt,out,j,Value.int(ints[j]))? }
+    for j in 0..floats.len() { typed_write(mut rt,out,j,Value.num(floats[j].to_f64()))? }
+    out
+}
+/// Whether pixels of this GL type can be written to the view.
+pub fn gl_writable(rt: Runtime, v: Value, kind: u32) -> bool {
+    if rt.class_of(v) != CLASS_TYPED_ARRAY || immutable_view(rt,v) { return false }
+    let k = rt.hidden(v,3).ix()
+    match kind {
+        5121 => k == 1 || k == 2
+        5120 => k == 0
+        5122 => k == 3
+        5123 | 5131 | 36193 | 32819 | 32820 | 33635 => k == 4
+        5124 => k == 5
+        5125 | 33640 | 35899 | 35902 => k == 6
+        5126 => k == 10
+        _ => false
+    }
+}
+pub fn gl_width(rt: Runtime, v: Value) -> u64 {
+    if rt.class_of(v) == CLASS_TYPED_ARRAY { return WIDTHS[rt.hidden(v,3).ix()] }
+    1
+}
+
+pub fn gl_uints(mut rt: Runtime, data: [u32]) -> Value fails { Throw } {
+    let v = typed_alloc(mut rt,rt.proto(P_INT8_ARRAY+6),6,data.len())?
+    for j in 0..data.len() { typed_write(mut rt,v,j,Value.uint(data[j].to_u64()))? }
+    v
+}
+
+pub fn gl_write_view(rt: Runtime, v: Value) -> bool {
+    let c = rt.class_of(v)
+    (c == CLASS_TYPED_ARRAY || c == CLASS_DATA_VIEW) && !immutable_view(rt,v)
+}

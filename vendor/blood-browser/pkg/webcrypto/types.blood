@@ -1,0 +1,159 @@
+/// Adapted from Blood pkg/tls/types.blood (MIT, © 2026 Anomaly). See LICENSE.
+namespace webcrypto
+
+pub enum Group { Secp256r1, Secp384r1 }
+pub enum ServerConfigError { UnsupportedKey }
+
+/// The SHA-2 a suite runs its transcript and key schedule on (RFC 8446 §B.4), and a signature
+/// its digest.
+@derive(Eq, Show, Copy)
+pub enum HashAlg { Sha256, Sha384, Sha512 }
+
+/// Digest bytes (FIPS 180-4 §1).
+pub fn HashAlg.len(h: HashAlg) -> u64 {
+    match h {
+        HashAlg.Sha256 => 32
+        HashAlg.Sha384 => 48
+        HashAlg.Sha512 => 64
+    }
+}
+
+/// Message block bytes, which HMAC pads its key to (RFC 2104 §2).
+pub fn HashAlg.block_len(h: HashAlg) -> u64 {
+    match h {
+        HashAlg.Sha256 => 64
+        HashAlg.Sha384 => 128
+        HashAlg.Sha512 => 128
+    }
+}
+
+/// The longest digest: the size of a buffer that holds any suite's secret.
+pub const HASH_MAX_LEN: u64 = 64
+
+
+pub struct BadKeyShare { pub group: Group }
+
+pub struct BadSignature {}
+
+pub struct BadDer { pub at: u64 }
+
+@derive(Eq, Show, Copy)
+pub enum ServerKeyKind { Ed25519, P256, P384, Rsa }
+
+pub struct ServerKey { priv guard: WipeGuard, priv kind: ServerKeyKind, priv secret: std.bytes.Bytes }
+
+
+priv fn rsa_push_slot(mut out: std.bytes.Bytes, value: [u8], k: u64) {
+    for _ in value.len..k { out.push_byte(0) }
+    out.push_bytes(value)
+}
+
+/// Builds an RSA private key from its two-prime CRT components after validating every size and
+/// congruence. The components live concatenated in `secret`, which `wipe` zeroes in one pass.
+pub fn ServerKey.rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], q_inv: [u8]) -> ServerKey fails { ServerConfigError } {
+    let mont_cache = std.bytes.Bytes.new()
+    defer mont_cache.zeroize()
+    if !rsa_private_validate(n, e, d, p, q, dp, dq, q_inv, mut mont_cache) { fail ServerConfigError.UnsupportedKey }
+    pack_verified_rsa(n,e,d,p,q,dp,dq,q_inv,mont_cache)
+}
+
+priv fn pack_verified_rsa(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], q_inv: [u8], mont_cache: [u8]) -> ServerKey {
+    let k: u64 = n.len
+    let secret = std.bytes.Bytes.with_capacity(rsa_secret_len(k))
+    secret.push_byte(((k >> 8) & 0xff).to_u8())
+    secret.push_byte((k & 0xff).to_u8())
+    secret.push_bytes(n)
+    for _: u64 in e.len..8 { secret.push_byte(0) }
+    secret.push_bytes(e)
+    rsa_push_slot(mut secret, d, k)
+    rsa_push_slot(mut secret, p, k)
+    rsa_push_slot(mut secret, q, k)
+    rsa_push_slot(mut secret, dp, k)
+    rsa_push_slot(mut secret, dq, k)
+    rsa_push_slot(mut secret, q_inv, k)
+    secret.push_bytes(mont_cache)
+    ServerKey { guard: WipeGuard.new(), kind: ServerKeyKind.Rsa, secret }
+}
+
+pub fn ServerKey.kind(k: ServerKey) -> ServerKeyKind { k.kind }
+
+pub fn ServerKey.duplicate(k: ServerKey) -> ServerKey { ServerKey { guard: WipeGuard.new(), kind: k.kind, secret: k.secret.clone() } }
+
+/// Zeroes `k`'s private key buffer in place while keeping its linear `WipeGuard` armed.
+pub fn ServerKey.zeroize(mut k: ServerKey) { zeroize_buffer(mut k.secret) }
+
+/// Consumes `k`'s linear `WipeGuard` after in-place zeroization.
+priv fn ServerKey.disarm(move k: ServerKey) {
+    let ServerKey { guard, .. } = k
+    webcrypto.internal.disarm_wipe_guard(move guard)
+}
+
+/// Internal/harness-only: disarms `ServerKey`'s linear guard without zeroizing.
+/// External callers must call [[ServerKey.wipe]] instead.
+@inline(always)
+pub fn webcrypto.internal.disarm_server_key(move k: ServerKey) { k.disarm() }
+
+/// Zeroes `k`'s private key buffer in place before consuming its linear `WipeGuard`.
+pub fn ServerKey.wipe(move k: ServerKey) {
+    k.zeroize()
+    k.disarm()
+}
+
+/// 32 secret bytes: an (EC)DHE shared secret on its way into the key schedule. Linear, so it is
+/// wiped by the one thing that consumes it and cannot be copied, printed or packed on the way.
+pub linear struct Secret32 { priv bytes: [u8; 32] }
+
+impl std.Show for Secret32 {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+pub fn Secret32.from_array(bytes: [u8; 32]) -> Secret32 { Secret32 { bytes } }
+
+/// The bytes, for the primitive that must compute on them. The copy is the caller's to wipe.
+pub fn Secret32.expose(s: Secret32) -> [u8; 32] { s.bytes }
+
+/// Zeroes the 32-byte secret array in place.
+pub fn Secret32.zeroize(mut s: Secret32) {
+    zeroize_bytes(mut s.bytes)
+}
+
+/// Zeroes `s` in place before disarming the linear handle.
+///
+/// Compiler boundary: `CallStage.OwnedValue` (`compiler/llvm/llvm_calls.blood`) passes a
+/// movable `ParamConvention.Move` aggregate directly without copying when
+/// `can_move_owned_arg_direct` holds (`ParamAbi.AggregateByMovePtr` with unique operand
+/// identity, backed by its own `ScratchAlloca` or an unguarded, non-borrowed, non-`needs_zero`,
+/// interior-mut-free, disjoint `BorrowedPtr` slot), and still stages a copy of `owns_buf`
+/// arguments otherwise; cross-unit non-leaf borrows (`decoded_nocapture`) force a copy on a
+/// later move, and matching an enum by move copies the payload. When holding a local secret
+/// after a borrow (or inside an `owns_buf` / enum wrapper), zeroize in place before moving to
+/// consume the handle.
+pub fn Secret32.wipe(move s: Secret32) {
+    s.zeroize()
+    let Secret32 { bytes: _ } = s
+}
+
+/// 48 secret bytes: a P-384 ECDH shared secret. Linear, so it is wiped by the one thing that
+/// consumes it and cannot be copied, printed or packed on the way.
+pub linear struct Secret48 { priv bytes: [u8; 48] }
+
+impl std.Show for Secret48 {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+pub fn Secret48.from_array(bytes: [u8; 48]) -> Secret48 { Secret48 { bytes } }
+
+/// The bytes, for the primitive that must compute on them. The copy is the caller's to wipe.
+pub fn Secret48.expose(s: Secret48) -> [u8; 48] { s.bytes }
+
+/// Zeroes the 48-byte secret array in place.
+pub fn Secret48.zeroize(mut s: Secret48) {
+    zeroize_bytes(mut s.bytes)
+}
+
+/// Zeroes `s` in place before disarming the linear handle (see `Secret32.wipe` for the compiler
+/// boundary on zeroizing in place before moving after a borrow).
+pub fn Secret48.wipe(move s: Secret48) {
+    s.zeroize()
+    let Secret48 { bytes: _ } = s
+}

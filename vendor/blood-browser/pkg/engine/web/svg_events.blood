@@ -1,0 +1,225 @@
+/// Declared SVG animations don't move anything here, but a page hears when they begin, repeat and end. Times are
+/// those of the nearest `<svg>` around the animation, whose clock a script can stop and set.
+namespace web
+
+/// Where an animation is. Times in seconds; without a next interval `begin` is infinite.
+@derive(Copy)
+priv struct Timing {
+    on: bool = false
+    begin: f64 = std.f64.INFINITY
+    end: f64 = std.f64.INFINITY
+    /// The last interval that was over. The next begins later.
+    last: f64 = LONG_AGO
+    last_end: f64 = LONG_AGO
+    /// When it came here, or its clock was set. What was over by then is never told; what a script puts later, even
+    /// if it's over too, is.
+    since: f64 = 0.0
+    /// Which turn it's in, when someone listens for repeats.
+    turn: u32 = 0
+}
+
+priv const LONG_AGO: f64 = -1.0e300
+/// Half a millisecond: alarms are whole ones.
+priv const TIMED_SLACK: f64 = 0.0005
+
+priv fn is_timed(d: dom.Document, n: base.NodeId) -> bool { d.at(n).ns is .Svg && d.atoms.text(d.at(n).name) is "animate" | "set" | "animateTransform" | "animateMotion" }
+
+/// `<animate>` and its kind came into the document. Their time starts when the document has loaded.
+priv fn note_timed(mut h: Host, n: base.NodeId) {
+    if !h.o.scripts || !is_timed(h.doc, n) { return }
+    if h.view.scripts.loaded && h.view.scripts.timed.is_empty() { retime(mut h, n, true) } else if !h.view.scripts.timed.contains(n) { h.view.scripts.timed.push(n) }
+}
+
+priv fn start_timers(mut h: Host) {
+    for n in std.mem.take(mut h.view.scripts.timed) {
+        // What began before the document did is under way already, and nobody hears of its begin.
+        if next_interval(h.doc, n, 0.0, Timing {}) is .Some(x) && x.0 < 0.0 {
+            let turn = if positive(ha(h.doc, n, "dur")) is .Some(d) { std.num.max(1.0, std.f64.floor(-x.0 / d) + 1.0).to_u32() } else { 1 }
+            h.view.scripts.timing.insert(n.ix, Timing { on: true, begin: x.0, end: x.1, turn })
+        } else { h.view.scripts.timing.insert(n.ix, Timing {}) }
+        retime(mut h, n, false)
+    }
+}
+
+/// An attribute that says when `n` runs has changed.
+priv fn timing_attribute(mut h: Host, n: base.NodeId, name: base.Atom) {
+    if !h.o.scripts || !h.view.scripts.loaded || !is_timed(h.doc, n) { return }
+    if h.doc.atoms.text(name) is "begin" | "dur" | "end" | "repeatCount" | "repeatDur" | "restart" { retime(mut h, n, false) }
+}
+
+/// The clock of `svg` was stopped, started or set.
+priv fn clock_changed(mut h: Host, svg: base.NodeId, set: bool) {
+    for ix in h.view.scripts.timing.keys() {
+        let n = base.NodeId { ix }
+        if ix >= h.doc.nodes.len() || timed_viewport(h.doc, n) != svg { continue }
+        // Pause/resume merely changes wall-clock scheduling; keep the pending interval
+        // and any overdue boundary. A seek deliberately recomputes it.
+        if !set {
+            let t = h.view.scripts.timing.lookup(ix) ?? continue
+            plan_timed(mut h, ix, svg, t)
+        } else {
+            if h.view.scripts.timing.lookup(ix) is .Some(t) && !t.on { h.view.scripts.timing.insert(ix, Timing {}) }
+            retime(mut h, n, true)
+        }
+    }
+}
+
+priv fn timed_viewport(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let at = d.at(n).parent
+    while at.is_some() && !(d.at(at).kind is .Element && d.at(at).ns is .Svg && d.at(at).name == base.atom.SVG) { at = d.at(at).parent }
+    at
+}
+
+/// Work out again when `n` runs, and wake up for what comes next. `fresh` when it's new here or its clock was set.
+priv fn retime(mut h: Host, n: base.NodeId, fresh: bool) {
+    if n.ix >= h.doc.nodes.len() { return }
+    let svg = timed_viewport(h.doc, n)
+    if svg.is_none() || !connected(h.doc, n) { let _ = h.view.scripts.timing.remove(n.ix); h.cancel_callback(.Timed, n.ix); return }
+    // Without a script on the page only an attribute can listen.
+    if h.view.scripts.realm == NO_SLOT && !has_html(h.doc, n, "onbegin") && !has_html(h.doc, n, "onend") && !has_html(h.doc, n, "onrepeat") { return }
+    let t = h.view.scripts.timing.lookup(n.ix) ?? Timing {}
+    let now = svg_seconds(svg_clock(h, svg), svg_now(h))
+    if fresh || h.view.scripts.timing.lookup(n.ix) is .None { t.since = now }
+    if t.on {
+        if next_interval(h.doc, n, now, Timing {}) is .Some(x) && x.0 <= now {
+            t.begin = x.0
+            t.end = x.1
+        } else if !timed_begins(h.doc, n).is_empty() { t.end = std.num.min(t.end, now) }
+    } else {
+        let x = next_interval(h.doc, n, t.since, t) ?? (std.f64.INFINITY, std.f64.INFINITY)
+        t.begin = x.0
+        t.end = x.1
+    }
+    h.view.scripts.timing.insert(n.ix, t)
+    plan_timed(mut h, n.ix, svg, t)
+}
+
+/// An alarm for the next thing `t` does. While the clock stands only for what is due already.
+priv fn plan_timed(mut h: Host, ix: u32, svg: base.NodeId, t: Timing) {
+    h.cancel_callback(.Timed, ix)
+    let clock = svg_clock(h, svg)
+    let due = if t.on { std.num.min(t.end, next_turn(h.doc, base.NodeId { ix }, t)) } else { t.begin }
+    let now = svg_seconds(clock, svg_now(h))
+    if due.is_infinite() || clock.paused && due > now + TIMED_SLACK { return }
+    let wait = std.num.clamp(due - now, 0.0, 2_000_000.0)
+    h.schedule(.Timed, ix, std.f64.ceil(wait * 1000.0).to_u32(), false)
+}
+
+priv fn next_turn(d: dom.Document, n: base.NodeId, t: Timing) -> f64 {
+    if t.turn == 0 { return std.f64.INFINITY }
+    let at = t.begin + (positive(ha(d, n, "dur")) ?? std.f64.INFINITY) * t.turn.to_f64()
+    if at + TIMED_SLACK < t.end { at } else { std.f64.INFINITY }
+}
+
+priv fn timed_due(mut rt: js.Runtime, ix: u32) {
+    let t = rt.host.view.scripts.timing.lookup(ix) ?? return
+    if ix >= rt.host.doc.nodes.len() { return }
+    let n = base.NodeId { ix }
+    let svg = timed_viewport(rt.host.doc, n)
+    if svg.is_none() || !connected(rt.host.doc, n) { let _ = rt.host.view.scripts.timing.remove(ix); return }
+    let now = svg_seconds(svg_clock(rt.host, svg), svg_now(rt.host)) + TIMED_SLACK
+    let name = ""
+    if !t.on {
+        if t.begin <= now {
+            t.on = true
+            name = "beginEvent"
+            // Track every repeat boundary even if no listener existed at begin:
+            // one may be installed by onbegin or while a negative-start interval is active.
+            t.turn = 1
+        }
+    } else if next_turn(rt.host.doc, n, t) <= now {
+        // One overdue boundary per task preserves event order (all repeats before end).
+        name = "repeatEvent"
+        t.turn += 1
+    } else if t.end <= now {
+        name = "endEvent"
+        // Set back to before it began, it begins again.
+        t = if now < t.begin { Timing { since: t.since } } else { Timing { last: t.begin, last_end: t.end, since: t.since } }
+        if next_interval(rt.host.doc, n, t.since, t) is .Some(x) { t.begin = x.0; t.end = x.1 }
+    }
+    rt.host.view.scripts.timing.insert(ix, t)
+    plan_timed(mut rt.host, ix, svg, t)
+    if name.is_empty() { return }
+    let r = node_target(rt.host.doc, n)
+    let _ = fire_event(mut rt, r, name, false, false, false)
+}
+
+/// The first interval after `t.last` that wasn't over at `since`.
+priv fn next_interval(d: dom.Document, n: base.NodeId, since: f64, t: Timing) -> Option<(f64, f64)> {
+    let begins = timed_begins(d, n)
+    let restart = ha(d, n, "restart")
+    if restart == "never" && t.last > LONG_AGO { return .None }
+    for b in begins {
+        if b <= t.last || b < t.last_end { continue }
+        let end = timed_end(d, n, b) ?? continue
+        // Beginning again ends it, unless it may not.
+        if !(restart is "never" | "whenNotActive") { for x in begins { if x > b && x < end { end = x } } }
+        if end > since { return .Some((b, end)) }
+    }
+    .None
+}
+
+/// The offsets in `begin`, the earliest first: 0 without the attribute. What starts with an event or another
+/// animation, or never, has none.
+priv fn timed_begins(d: dom.Document, n: base.NodeId) -> Vec<f64> {
+    if !has_html(d, n, "begin") { return [0.0] }
+    let out: Vec<f64> = []
+    let text = base.own(ha(d, n, "begin"))
+    for item in text.split(";") { if clock_offset(item) is .Some(v) { out.push(v) } }
+    out.sort_by { x, y => if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal } }
+    out
+}
+
+/// When the interval that begins at `begin` ends, infinite for never. `None` when `end` leaves no interval.
+priv fn timed_end(d: dom.Document, n: base.NodeId, begin: f64) -> Option<f64> {
+    let turn = positive(ha(d, n, "dur")) ?? std.f64.INFINITY
+    let count = base.own(ha(d, n, "repeatCount").trim())
+    let limit = base.own(ha(d, n, "repeatDur").trim())
+    let times: Option<f64> = if count == "indefinite" { .Some(std.f64.INFINITY) } else { let x = std.num.parse_f64(count) ?? 0.0; if x > 0.0 { .Some(x) } else { .None } }
+    let most: Option<f64> = if limit == "indefinite" { .Some(std.f64.INFINITY) } else { positive(limit) }
+    let length = if times is .Some(x) { turn * x } else if most.is_some() { std.f64.INFINITY } else { turn }
+    let end = begin + std.num.min(length, most ?? std.f64.INFINITY)
+    let open = true
+    let earliest = std.f64.INFINITY
+    let text = base.own(ha(d, n, "end"))
+    for item in text.split(";") {
+        if clock_offset(item) is .Some(v) {
+            if v > begin { earliest = std.num.min(earliest, v) } else if earliest.is_infinite() { open = false }
+        }
+    }
+    if !open && earliest.is_infinite() && !text.contains("indefinite") { return .None }
+    .Some(std.num.min(end, earliest))
+}
+
+/// A clock value that says how long: zero counts as none, as in browsers.
+priv fn positive(text: str) -> Option<f64> {
+    let v = clock_value(text) ?? return .None
+    if v > 0.0 { .Some(v) } else { .None }
+}
+
+priv fn clock_offset(text: str) -> Option<f64> {
+    let s = text.trim()
+    if s.starts_with("+") { return clock_value(s[1..]) }
+    if s.starts_with("-") { return .Some(-(clock_value(s[1..]) ?? return .None)) }
+    clock_value(s)
+}
+
+/// SMIL's clock value: `01:30:00.5`, `90:10`, `2.5h`, `4min`, `3s`, `20ms` or `7`.
+priv fn clock_value(text: str) -> Option<f64> {
+    let s = text.trim()
+    if s.is_empty() || !(s.byte(0) >= '0' && s.byte(0) <= '9' || s.byte(0) == '.') { return .None }
+    if s.contains(":") {
+        let total: f64 = 0.0
+        let parts: u32 = 0
+        for p in s.split(":") {
+            total = total * 60.0 + (std.num.parse_f64(p) ?? return .None)
+            parts += 1
+        }
+        return if parts > 3 { .None } else { .Some(total) }
+    }
+    let units: [(str, f64); 4] = [("ms", 0.001), ("min", 60.0), ("h", 3600.0), ("s", 1.0)]
+    for u in units {
+        if s.ends_with(u.0) { return .Some((std.num.parse_f64(s[..s.len() - u.0.len()]) ?? return .None) * u.1) }
+    }
+    .Some(std.num.parse_f64(s) ?? return .None)
+}

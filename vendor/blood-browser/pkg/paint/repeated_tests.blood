@@ -1,0 +1,33 @@
+namespace paint
+
+test "record viewport fixed boxes and their text separately from the page flow" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let flow = d.create_element("div")
+    let pinned = d.create_element("div")
+    for n in [flow,pinned] { d.append(root,n) }
+    d.set_attr(pinned,base.atom.STYLE,"position:fixed;bottom:0;left:8px")
+    let text = d.create_text("fixed")
+    d.append(pinned,text)
+    let other = d.create_text("ordinary")
+    d.append(flow,other)
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media { print:true })
+    let st = e.style_all(mut d)
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:300.0,h:120.0 } })
+    let flags = repeated_boxes(t,d,st)
+    assert flags.len() == t.boxes.len()
+    assert flags[t.of_node[pinned.ix]] && flags[t.of_node[text.ix]] && !flags[t.of_node[flow.ix]]
+    for overlay in [true,false] {
+        let ops = print_part(t,d,st,mut db,Images.new(),rect(0.0,0.0,300.0,120.0),true,flags,overlay)
+        let count:u32 = 0
+        for op in ops {
+            if op is .Text(ix,_,_,_) {
+                count += 1
+                assert flags[t.frags[ix].box] == overlay
+            }
+        }
+        assert count == 1
+    }
+}

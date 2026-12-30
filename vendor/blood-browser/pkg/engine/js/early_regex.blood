@@ -1,0 +1,24 @@
+/// Use the engine's own RegExp grammar for literal early errors. The lexer
+/// already found the delimiters, and the pattern in the AST stays UTF-8.
+namespace js.parse
+
+priv fn check_regex(mut p: Parser, r: RegexToken) fails { Bad } {
+    let len = p.names.strs[r.pattern.to_u64()].len.to_u64()
+    let units: Vec<u16> = Vec.with_capacity(len)
+    let i = r.from.to_u64() + 1
+    let end = i + len
+    while i < end {
+        let d = decode(p.src, i)
+        if d.ch < 0x10000 {
+            units.push(d.ch.to_u16())
+        } else {
+            units.push((0xD800 + ((d.ch - 0x10000) >> 10)).to_u16())
+            units.push((0xDC00 + (d.ch & 1023)).to_u16())
+        }
+        i += d.len
+    }
+    let flags = std.text.from_utf8_lossy(name_bytes(p, r.flags))
+    js.regexp.check(units, flags) catch {
+        js.regexp.Error { message, .. } => { fail fault(mut p, r.from, "Invalid regular expression: $message") }
+    }
+}

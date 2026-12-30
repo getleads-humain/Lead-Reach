@@ -1,0 +1,41 @@
+namespace vp8
+
+/// Direct scalar copy of the pinned image decoder's partition reader.  It
+/// intentionally starts at range_m1=254, not writer width 255.
+@derive(Copy)
+priv struct Reader { data: [u8], at: u64, range_m1: u32, bits: u32, nbits: u32 }
+priv fn reader(data: [u8]) -> Reader { Reader { data, at: 0, range_m1: 254, bits: 0, nbits: 0 } }
+
+@overflow(wrap)
+priv fn read(mut r: Reader, probability: u32) -> u32 {
+    if r.nbits < 8 { r.bits |= r.data[r.at].to_u32() << (8-r.nbits); r.at += 1; r.nbits += 8 }
+    let split = ((r.range_m1 * probability) >> 8) + 1
+    let one = r.bits >= split << 8
+    let width = if one { r.range_m1 + 1 - split } else { split }
+    let shift = width.leading_zeros() - 24
+    r.range_m1 = (width << shift) - 1
+    r.bits = (r.bits - if one { split << 8 } else { 0 }) << shift
+    r.nbits -= shift
+    if one { 1 } else { 0 }
+}
+
+priv fn round_trip(probabilities: [u32], symbols: [u32]) {
+    assert probabilities.len() == symbols.len()
+    let a = bool_writer()
+    for i in 0..symbols.len() { bool_write(mut a, probabilities[i], symbols[i]) }
+    let first = bool_finish(move a)
+    let b = bool_writer()
+    for i in 0..symbols.len() { bool_write(mut b, probabilities[i], symbols[i]) }
+    let second = bool_finish(move b)
+    assert std.bytes.eq(first, second)
+    let r = reader(first)
+    for i in 0..symbols.len() { assert read(mut r, probabilities[i]) == symbols[i] }
+}
+
+test "VP8 boolean writer round trips fixed symbols" {
+    round_trip([128u32,128,128,128,128,128,128,128,128,128,128,128], [0u32,1,0,1,1,0,1,0,1,1,0,1])
+}
+
+test "VP8 boolean writer round trips mixed probabilities" {
+    round_trip([1u32,255,64,192,73,201,16,240,128,91,166,7,249,33,222,127,129,55,200,3], [1u32,0,1,1,0,1,0,1,1,0,1,0,1,0,1,0,1,1,0,1])
+}

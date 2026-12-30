@@ -1,0 +1,45 @@
+/// The corner that `resize` gives an element, by which the mouse changes its size.
+namespace web
+
+@derive(Copy)
+priv struct Sizing { node: base.NodeId, from: base.Point, w: f32, h: f32, across: bool, down: bool, left: bool }
+
+priv const CORNER: f32 = 15.0
+
+/// The element whose corner is at `p`, looking from `n` outwards.
+priv fn resize_corner(mut h: Host, n: base.NodeId, p: base.Point) -> Option<Sizing> {
+    h.ensure_layout()
+    let at = n
+    while at.is_some() && h.doc.at(at).kind is .Element {
+        let how = css.computed_text(h.view.styles, at, .None, "resize")
+        let b = if at.ix < h.view.tree.of_node.len() { h.view.tree.of_node[at.ix] } else { layout.NONE }
+        if how != "none" && how != "" && b != layout.NONE && css.computed_text(h.view.styles, at, .None, "overflow-x") != "visible" {
+            let r = bounding_rect(mut h, at)
+            let x: view layout.LBox = h.view.tree.boxes[b]
+            let left = css.computed_text(h.view.styles, at, .None, "direction") == "rtl"
+            let low = r.bottom() - x.border.b
+            let side = if left { r.x + x.border.l } else { r.right() - x.border.r }
+            let near = if left { p.x >= side && p.x < side + CORNER } else { p.x < side && p.x >= side - CORNER }
+            if near && p.y < low && p.y >= low - CORNER {
+                let whole = css.computed_text(h.view.styles, at, .None, "box-sizing") == "border-box"
+                let upright = css.computed_text(h.view.styles, at, .None, "writing-mode") == "horizontal-tb"
+                let w = if whole { x.w } else { x.w - x.border.l - x.border.r - x.padding.l - x.padding.r }
+                let t = if whole { x.h } else { x.h - x.border.t - x.border.b - x.padding.t - x.padding.b }
+                return .Some(Sizing { node: at, from: p, w, h: t, left
+                    across: how is "both" | "horizontal" || how == (if upright { "inline" } else { "block" })
+                    down: how is "both" | "vertical" || how == (if upright { "block" } else { "inline" }) })
+            }
+        }
+        at = h.doc.at(at).parent
+    }
+    .None
+}
+
+priv fn resize_to(mut rt: js.Runtime, s: Sizing, p: base.Point) {
+    if !connected(rt.host.doc, s.node) { return }
+    let decls = css.Decls.parse(attr_or_empty(rt.host.doc, s.node, base.atom.STYLE))
+    let dx = if s.left { s.from.x - p.x } else { p.x - s.from.x }
+    if s.across { let _ = decls.set("width", "${std.f32.max(0.0, s.w + dx)}px", false) }
+    if s.down { let _ = decls.set("height", "${std.f32.max(0.0, s.h + p.y - s.from.y)}px", false) }
+    hook_change_attribute(mut rt, s.node, base.atom.STYLE, .Some(decls.serialize()))
+}

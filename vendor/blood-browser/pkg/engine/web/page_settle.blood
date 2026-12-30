@@ -1,0 +1,476 @@
+/// Soft cutoff for page-controlled work. This is not a mandatory quiet
+/// period: a satisfied condition returns immediately. The hard job deadline
+/// remains in force for navigation and load-blocking resources.
+namespace web
+
+priv fn stop_scripts(mut h: Host) {
+    if h.unsettled { return }
+    mark_turn(mut h, "cutoff", 0)
+    if h.o.timings {
+        let age = now().saturating_sub(h.clock.birth) / 1000
+        if !h.clock.names.any({ k => k.starts_with("cutoff ") }) {
+            let why = next_producer(h, deadline_in(200), now())
+            h.clock.add("cutoff waiting $why", age)
+        }
+    }
+    h.unsettled = true
+    note_once(mut h, "page did not settle")
+    h.scheduler.alarms.clear()
+    h.scheduler.micro.clear()
+}
+
+/// Time is up while the document was still being read, usually because its first scripts took so long. Take in what the
+/// network has brought meanwhile, pass over the scripts that haven't run, and finish the document: most of a page is
+/// in its markup.
+pub fn Page.finish_document(mut p: Page) {
+    p.host.enter(p.top)
+    if p.host.view.parser.is_empty() && !(p.host.view.phase is .Requested) { return }
+    stop_scripts(mut p.host)
+    p.host.closing = true
+    for _ in 0..4096 { if move p.host.io.next(0) is .Some(ev) { p.host.backlog.push(move ev) } else { break } }
+    let events = std.mem.take(mut p.host.backlog)
+    for ev in move events { p.host.on_event(move ev) }
+    p.host.enter(p.top)
+    p.host.view.scripts.due = base.NO_NODE
+    for last in [false, true] {
+        if p.host.view.parser.is_empty() { break }
+        if p.host.view.scripts.suspended {
+            p.host.view.parser[0].resume_script()
+            p.host.view.scripts.suspended = false
+        }
+        p.host.view.scripts.blocking = NO_SLOT
+        // The server may owe the rest. What's here ends here.
+        if last { p.host.view.parser[0].finish() }
+        p.host.parse_more()
+    }
+}
+
+priv fn settle_wake(h: Host, until: u64) -> u64 {
+    if h.settle_until == 0 { until } else { std.num.min(h.settle_until, until) }
+}
+
+priv fn settle_limit(mut h: Host, background: bool) -> bool {
+    if h.unsettled { return true }
+    if !h.o.scripts || !h.view.scripts.dom_ready { return false }
+    if h.settle_until == 0 {
+        if h.view.pending > 0 { return false }
+        // A fetch promise resolves on Head. Its then() can issue the next
+        // request *before* Done for the previous one, keeping active > 0
+        // forever. Wait for the initial cohort, not its unbounded successors.
+        if h.settle_barrier.is_none() { h.settle_barrier = .Some(h.io.next_id) }
+        let barrier = h.settle_barrier ?? 0
+        if h.active > 0 {
+            for id in h.loads.keys_view() {
+                if id > barrier { continue }
+                if h.loads.get_view(id) is .Some(p) {
+                    if p.what is .FontIndex | .FontFile(_) { continue }
+                    if p.what is .Bound { api, .. } && api == API_WS { continue }
+                    return false
+                }
+            }
+        }
+        // An intentional sleep, idle interval, or static missing selector
+        // is not a busy page. A callback arms this clock on first delivery.
+        if background || h.view.scripts.realm == NO_SLOT { return false }
+        h.settle_until = deadline_in(h.o.settle_ms)
+    }
+    if now() < h.settle_until { return false }
+    stop_scripts(mut h)
+    true
+}
+
+/// Only one-shot jobs ask for Settled. Keep their clock independent of
+/// networkidle: fonts, beacons, lazy images and open sockets aren't app data.
+priv const DATA_QUIET: u64 = 200_000_000
+/// The same in page time where that passes by itself: nobody waits for it, so it can be longer.
+priv const PAGE_QUIET: u64 = 500_000_000
+/// How long a page that works on without a break, in tasks it posts to itself, may take until something shows.
+priv const WORK_PATIENCE: u64 = 1_000_000_000
+
+priv fn quiet_ns(h: Host) -> u64 { if h.scheduler.sprint { PAGE_QUIET } else { DATA_QUIET } }
+priv const DATA_PATIENCE: u64 = 2_000_000_000
+
+priv fn data_request(mut h: Host, id: net.ReqId) {
+    if !h.o.scripts || h.tools.on { return }
+    let at = now()
+    h.scheduler.data_activity = at
+    h.scheduler.stir_wall = at
+    if h.loads.index_of_opt(id.raw) is .Some(i) { h.loads.with_value_mut(i, { mut r => r.data_start = at }) }
+}
+
+/// Keep the clocks as they were `before` a request that tells nobody anything.
+priv fn mute_request(mut h: Host, id: net.ReqId, before: (u64, u64)) {
+    if h.loads.index_of_opt(id.raw) is .Some(i) { h.loads.with_value_mut(i, { mut r => r.mute = true; r.data_start = 0 }) }
+    h.scheduler.data_activity = before.0
+    h.scheduler.stir_wall = before.1
+}
+
+/// How long a page has to have shown the same to be done. Content that came late is likely to have more behind it.
+priv fn calm_ns(h: Host) -> u64 {
+    let late = h.scheduler.shown_wall.saturating_sub(h.scheduler.wait_wall) / 2
+    std.num.max(h.o.data_cap_ms * 1_000_000, std.num.min(late, 1_000_000_000))
+}
+
+/// How much of that is left, in time spent waiting.
+priv fn calm_left(h: Host) -> u64 {
+    let until = std.num.max(h.scheduler.shown_idle + calm_ns(h), h.scheduler.code_idle + h.o.data_cap_ms * 1_000_000)
+    until.saturating_sub(h.scheduler.idle)
+}
+
+/// Whether what is still out isn't worth waiting for. A page that shows something, and hardly more than a moment ago, may get
+/// a button, an advertisement or a consent dialog from it. One that gained since, or is bare, goes on.
+priv fn stands(mut h: Host, t: u64) -> bool {
+    if h.scheduler.standing { return true }
+    // A page that is still fetching its own code isn't finished, whatever it shows so far. Scripts often ask for the next
+    // one when they run. Those of others count visits.
+    if t < h.scheduler.wait_wall + DATA_PATIENCE && own_code_due(h) { h.scheduler.code_idle = h.scheduler.idle }
+    if !h.scheduler.sprint || calm_left(h) > 0 { return false }
+    let before = h.scheduler.shown
+    let now_shown = page_shows(mut h)
+    h.scheduler.shown_wall = now()
+    h.scheduler.shown_idle = h.scheduler.idle
+    h.scheduler.shown = now_shown
+    let gained = now_shown.gained(before)
+    if h.o.trace_turns { mark_turn(mut h, if now_shown.bare { "bare" } else if gained { "gained" } else { "stands" }, now_shown.letters) }
+    h.scheduler.standing = !now_shown.bare && !gained
+    h.scheduler.standing
+}
+
+/// Look for queued work once, just after load. A task may start a fetch
+/// or mutate the DOM, but rearming a timer is not an update by itself.
+priv fn hydration_task(h: Host, t: u64) -> bool {
+    // So is an element's load event that hasn't been given yet.
+    if !h.scheduler.micro.is_empty() || !h.view.scripts.resources.is_empty() || !h.view.scripts.media_events.is_empty() { return true }
+    for a in h.scheduler.alarms {
+        if a.kind is .Idle { return true }
+        if a.at > t + quiet_ns(h) { continue }
+        if a.kind is .Timer | .Animation | .FrameMessage | .Transfer | .WebData | .Details | .Timed { return true }
+        if a.kind is .Platform && a.handle != TIMING_TASK { return true }
+    }
+    false
+}
+
+/// `<link rel=preload onload="this.rel='stylesheet'">` is how pages load styles without blocking. The preload doesn't delay
+/// load, but what its handler does is part of the page, so it's waited for as application data is. Others aren't.
+priv fn heard_preloads(mut h: Host, heaps: Vec<js.Runtime>) {
+    let found: Vec<u64> = []
+    for id in h.loads.keys_view() {
+        let .Some(r) = h.loads.get_view(id) else { continue }
+        if r.data_start != 0 { continue }
+        let v: view View = frame_view(h, r.doc)
+        let heard = r.what is .Preload(i) && i < v.spec.entries.len() && link_hears(h, heaps, r.doc, v.spec.entries[i].owner)
+        for w in v.spec.waiting { if w.0 == id && link_hears(h, heaps, r.doc, w.1) { heard = true } }
+        if heard { found.push(id) }
+    }
+    for id in found { data_request(mut h, net.ReqId { raw: id }) }
+}
+
+priv fn link_hears(h: Host, heaps: Vec<js.Runtime>, doc: u32, n: base.NodeId) -> bool {
+    let d: view dom.Document = frame_tree(h, doc)
+    if n.is_none() || n.ix >= d.nodes.len() { return false }
+    if d.has_attr(n, base.atom.ONLOAD) { return true }
+    let realm = frame_view(h, doc).scripts.realm
+    if realm >= heaps.len_linear() { return false }
+    let e: view Events = heaps[realm].host.events
+    let .Some(i) = e.index.lookup(event_key(node_target(d, n))) else { return false }
+    for l in e.lists[i] { if l.name == "load" && !l.removed { return true } }
+    false
+}
+
+/// Time of the next possible quiet window. A silent long poll cannot be
+/// distinguished from a slow fetch before its headers. Give each a finite
+/// grace period; a new request never renews an old one's lease.
+priv fn data_wake(h: Host, since: u64, heaps: Vec<js.Runtime>, stands: bool = false) -> u64 {
+    let wake = std.num.max(since, std.num.max(h.scheduler.data_activity, h.scheduler.dom_activity)) + quiet_ns(h)
+    // Callbacks that cost much more than the time between them have had their chance too.
+    let t = now()
+    if h.scheduler.sprint && t >= h.scheduler.stir_wall + DATA_QUIET { wake = std.num.min(wake, t) }
+    if h.active > 0 && !stands {
+        for id in h.loads.keys_view() {
+            if h.loads.get_view(id) is .Some(r) && r.data_start != 0 && audible(h, id, r, heaps) { wake = std.num.max(wake, r.data_start + DATA_PATIENCE) }
+        }
+    }
+    wake
+}
+
+/// Large updates are worked off in slices, each a message to the page itself, and most of them leave no trace in the tree.
+/// The time they take isn't quiet.
+priv fn at_work(h: Host, t: u64) -> bool {
+    if !h.scheduler.sprint || t >= h.scheduler.stir_wall + WORK_PATIENCE { return false }
+    for a in h.scheduler.alarms { if a.at <= t && a.kind is .Platform && a.handle != TIMING_TASK { return true } }
+    false
+}
+
+/// Whether the end of a request can change what the page shows, or reach a script that could.
+/// A beacon, a fetch nobody follows or a hint nobody listens to can't.
+priv fn audible(h: Host, id: u64, r: Pending, heaps: Vec<js.Runtime>) -> bool {
+    if r.mute { return false }
+    if r.doc >= h.documents() { return true }
+    let v: view View = frame_view(h, r.doc)
+    let realm = v.scripts.realm
+    if !h.o.visuals && realm < heaps.len_linear() && traffic_observer(heaps[realm]) { return true }
+    match r.what {
+        .Bound { api, .. } if api == API_BEACON => false
+        .Bound { api, token } if api == API_FETCH => realm >= heaps.len_linear() || !unobserved_fetch(heaps[realm], token, id)
+        .Media { ix, generation } => ix < h.html_api.media.len() && h.html_api.media[ix].generation == generation
+        .Preload(i) => !(i < v.spec.entries.len() && v.spec.entries[i].owner.is_none())
+        .Image(i) if !h.o.visuals && !decode_expected(h) => v.scripts.images.contains(i)
+        .Image(i) => !unseen_picture(h, r.doc, i, heaps)
+        .Font(_) | .FontFile(_) | .FontIndex if !h.o.visuals && !decode_expected(h) => false
+        _ => true
+    }
+}
+
+priv fn awaits_answer(h: Host, heaps: Vec<js.Runtime>) -> bool {
+    if h.scheduler.standing { return false }
+    for id in h.loads.keys_view() { if h.loads.get_view(id) is .Some(r) && audible(h, id, r, heaps) { return true } }
+    false
+}
+/// Script-bound requests that are still open when a result is returned.
+/// This is observational: unlike `stop_scripts`, it does not alter page work.
+pub fn pending_script_requests(h: Host) -> u32 {
+    let pending: u32 = 0
+    for id in h.loads.keys_view() {
+        if h.loads.get_view(id) is .Some(r) {
+            if r.what is .Bound { api, .. } && api == API_WS { continue }
+            if r.what is .Bound { .. } | .Script(_) { pending += 1 }
+        }
+    }
+    pending
+}
+
+/// The quiet horizon is an upper bound on the next turn, not a sleep.
+/// This is called again after *every* pump: timers may enqueue imports,
+/// resolved promises may start another XHR, and a frame can queue a timer.
+/// Keep the ordinary event loop for all such work, even internal callbacks
+/// (observers, focus, resource timing, message ports and animation events).
+priv fn output_pending(h: Host, horizon: u64, heaps: Vec<js.Runtime>) -> bool {
+    if h.o.observe_wait || !h.scheduler.micro.is_empty() || !h.bound.is_empty() || !h.backlog.is_empty() { return true }
+    for a in h.scheduler.alarms {
+        if a.kind is .Idle || a.at < horizon { return true }
+    }
+    if awaits_answer(h, heaps) || decode_expected(h) { return true }
+    // load for an image and the dispatch of its event are different
+    // turns. A dynamically loaded module may likewise be ready to run.
+    for d in 0u32..h.documents() {
+        let v: view View = frame_view(h, d)
+        if v.retired || v.phase is .Empty | .Failed { continue }
+        if !v.scripts.resources.is_empty() || !v.scripts.media_events.is_empty() || v.scripts.blocking != NO_SLOT || v.scripts.due.is_some() { return true }
+        for item in v.scripts.items {
+            if h.scheduler.standing && item.state is .Loading { continue }
+            if item.importing || !item.ran && item.order is .Async | .Ordered { return true }
+        }
+    }
+    false
+}
+
+/// Overlapping diagnostic spans, not work to add to total. DOM writes
+/// can include detached nodes or unchanged output. Wall stamps do not
+/// advance with virtual time. They give a conservative estimate of the tail after the last mutation, not a content comparison.
+priv fn settle_times(mut h: Host, start: u64) {
+    if !h.o.timings { return }
+    let from = if start != 0 { start } else { h.scheduler.load_stamp }
+    if from == 0 { return }
+    let t = now()
+    let last = std.num.max(from, h.scheduler.dom_wall)
+    let paint = std.num.max(last, h.scheduler.paint_activity)
+    h.clock.add("settle span", (t - from) / 1000)
+    h.clock.add("settle DOM tail", (t - last) / 1000)
+    h.clock.add("settle render tail", (t - paint) / 1000)
+}
+
+priv fn next_producer(h: Host, horizon: u64, t: u64) -> str {
+    if !h.scheduler.micro.is_empty() || !h.bound.is_empty() || !h.backlog.is_empty() { return "settle queued" }
+    for id in h.loads.keys_view() {
+        if h.loads.get_view(id) is .Some(r) && r.data_start != 0 && r.data_start + DATA_PATIENCE > t { return "settle data" }
+    }
+    for a in h.scheduler.alarms {
+        if a.kind is .Idle || a.at < horizon {
+            if a.kind is .Animation { return "settle frames" }
+            if a.interval != 0 { return "settle intervals" }
+            return "settle tasks"
+        }
+    }
+    "settle other"
+}
+
+/// A detached scratch tree or writing the current attribute value again
+/// can trigger observers but doesn't change the document itself. Observers
+/// run at the ordinary checkpoint. If layout consumed the mutation log or
+/// a parser replaced it, err on the side of another turn.
+priv fn output_changed(d: dom.Document, before: u64, index: u64) -> bool {
+    if before == d.version { return false }
+    if before > d.version || index > d.changes.len() || d.changes.len() - index != d.version - before || d.version - before > 64 { return true }
+    for i in index..d.changes.len() {
+        let n = match d.changes[i] {
+            .Children { target, .. } => target
+            .Text { target, old } => {
+                if target.ix >= d.nodes.len() { return true }
+                if old == d.nodes[target.ix].text { continue }
+                target
+            }
+            .Attr { target, name, ns, old } => {
+                if target.ix >= d.nodes.len() { return true }
+                if ns is .None && old is .Some(value) && d.attr(target, name) is .Some(current) && current == value { continue }
+                target
+            }
+            .State { .. } => return true
+        }
+        if n.ix >= d.nodes.len() || connected(d, n) { return true }
+    }
+    false
+}
+
+/// Called only between tasks, with all heaps parked. A rejection handler,
+/// a reader or even a Resource Timing observer can turn traffic into text.
+/// Never call into page JS to find this out.
+priv fn traffic_observer(rt: js.Runtime) -> bool {
+    if rt.host.events.hears("resourcetimingbufferfull") { return true }
+    for observer in rt.host.slots.performance_observer.at {
+        if observer.kinds.contains("resource") { return true }
+    }
+    false
+}
+
+priv fn unobserved_fetch(rt: js.Runtime, token: u32, id: u64) -> bool {
+    if token >= rt.roots.len() || rt.host.events.hears("unhandledrejection") { return false }
+    let obj = unwrap(rt, rt.roots[token])
+    if obj.cls != CLS_REQUEST || obj.ix >= rt.host.slots.request.at.len() { return false }
+    let r: view Request = rt.host.slots.request.at[obj.ix]
+    if r.id != id || r.uploading || r.streaming || rt.promise_observed(r.promise) { return false }
+    if r.received.is_undefined() { return true }
+    let stream = unwrap(rt, r.received)
+    if stream.cls != CLS_READABLE_STREAM || stream.ix >= rt.host.slots.readable_stream.at.len() { return false }
+    let body: view ReadableStream = rt.host.slots.readable_stream.at[stream.ix]
+    !body.disturbed && body.reader.is_undefined() && body.consumer.is_undefined() && body.pending.is_empty()
+}
+
+/// Nothing outside the page can reach a script now, so nobody can tell time that was waited for from time that was
+/// skipped: move the page's clock to its next timer or frame. All of them still run, in the same order and at the same
+/// page time. Move the origins back together, so performance.timeOrigin doesn't change, and never cross an alarm or an
+/// answer that is still due.
+priv fn advance_gap(mut h: Host, t: u64, wake: u64, heaps: Vec<js.Runtime>) -> bool {
+    if wake <= t || !h.backlog.is_empty() || !h.bound.is_empty() || !h.scheduler.micro.is_empty() || awaits_answer(h, heaps) { return false }
+    let step = wake - t
+    if step < 100_000 || h.io.epoch_ns < step || h.scheduler.epoch < step { return false }
+    jump(mut h, step)
+    h.scheduler.dom_activity = h.scheduler.dom_activity.saturating_sub(step)
+    h.scheduler.data_activity = h.scheduler.data_activity.saturating_sub(step)
+    h.scheduler.skipped += step
+    h.settle_until = h.settle_until.saturating_sub(step)
+    if h.o.timings { h.clock.add("virtual advance", step / 1000) }
+    true
+}
+
+/// Only actual output changes buy another quiet window. The checkpoint,
+/// frame, observer and event delivery themselves are never suppressed.
+/// Keep the old horizon for captures that can sample moving geometry.
+priv fn renew_quiet(h: Host, version: u64, index: u64) -> bool {
+    if h.o.observe_wait || (h.o.visuals && !h.cssom.anims.is_empty()) { return true }
+    let end = h.view.inert_end
+    if version >= h.view.inert_start && version < end && end <= h.doc.version {
+        return output_changed(h.doc, end, 0)
+    }
+    output_changed(h.doc, version, index)
+}
+
+/// How long one place of a document has been changing, in page time, and the most children it had. `born`: how many nodes the
+/// document had when it began.
+@derive(Copy)
+priv struct Stir { since: u64, last: u64 = 0, turns: u32 = 0, kids: u32 = 0, grew: bool = false, born: u64 = 0 }
+
+/// A place that has changed for this long, in at least so many turns, is moving for ever: a spinner, a ticker, a
+/// typewriter, a drifting shape. Entrances and numbers that count up are over before.
+priv const MOTION_NS: u64 = 2_000_000_000
+priv const MOTION_TURNS: u32 = 8
+/// A turn that writes to more new places than this outside the tree is building something to put there.
+priv const BUILDING: u32 = 32
+
+/// The same attribute of all children of one element with the same name: a field of dots of which now one and now another
+/// changes. `low` and `high` are the first and last of them so far, `astray` how often one was out of turn.
+@derive(Copy, Eq, Hash)
+priv struct Kin { up: u32, name: u32, part: u32 }
+@derive(Copy)
+priv struct Swarm { since: u64, last: u64 = 0, turns: u32 = 0, low: u32, high: u32, astray: u32 = 0 }
+
+/// Letters or cards that come in one after the other take their turns in order, each once. Children that are written in
+/// no order, or again after they had come to rest, this many times, are a motion without end.
+priv const ASTRAY: u32 = 8
+
+priv fn kin_of(h: Host, p: dom.Place) -> Option<Kin> {
+    let n: view dom.Node = h.doc.nodes[p.node.ix]
+    if p.part >= dom.PLACE_STATE || n.parent.is_none() { return .None }
+    .Some(Kin { up: n.parent.ix, name: n.name.ix, part: p.part })
+}
+
+/// One write to a child in a turn at `at`. `before` is what was known of its place.
+priv fn swarm(mut h: Host, p: dom.Place, before: Option<Stir>, at: u64) {
+    let .Some(kin) = kin_of(h, p) else { return }
+    let ix = p.node.ix
+    let s = h.view.swarms.lookup(kin) ?? Swarm { since: at, low: ix, high: ix }
+    if at > s.since {
+        // What the first turn did to all of them was to get them ready.
+        let again = before is .Some(b) && b.last > s.since && at - b.last >= PAGE_QUIET
+        if again || before.is_none() && ix > s.low && ix < s.high { s.astray = s.astray.saturating_add(1) }
+    }
+    if s.last != at { s.turns = s.turns.saturating_add(1) }
+    s.last = at
+    s.low = std.num.min(s.low, ix)
+    s.high = std.num.max(s.high, ix)
+    h.view.swarms.insert(kin, s)
+}
+
+priv fn stir_key(n: base.NodeId, part: u32) -> u64 { (n.ix.to_u64() << 32) | part.to_u64() }
+
+/// More children than a node ever had aren't motion: a list that fills up isn't a ticker.
+priv fn moving(s: Stir, at: u64) -> bool {
+    s.turns >= MOTION_TURNS && at.saturating_sub(s.since) >= MOTION_NS && !(s.grew && s.last == at)
+}
+
+/// Did the turn that just ended change anything but places in endless motion? Any still of such a motion is as good as
+/// another, so it doesn't keep a page from being finished. A place seen for the first time does, unless its node was
+/// made by the motion itself: the next slide of a ticker, a snowflake. `at` is page time.
+priv fn stirred(mut h: Host, at: u64) -> bool {
+    let places = std.mem.take(mut h.doc.places)
+    if places.is_empty() || places.len() >= dom.MAX_PLACES { return true }
+    for p in places {
+        if p.node.ix >= h.doc.nodes.len() { return true }
+        let key = stir_key(p.node, p.part)
+        let before = h.view.stirs.lookup(key)
+        let s = before ?? Stir { since: at, born: h.doc.nodes.len() }
+        if s.last == at { continue }
+        swarm(mut h, p, before, at)
+        let kids = if p.part == dom.PLACE_CHILDREN { h.doc.nodes[p.node.ix].kids } else { 0 }
+        s.last = at
+        s.turns = s.turns.saturating_add(1)
+        s.grew = kids > s.kids
+        s.kids = std.num.max(s.kids, kids)
+        h.view.stirs.insert(key, s)
+    }
+    let apart: u32 = 0
+    for p in places {
+        if in_motion(h, p, at) { continue }
+        // What isn't in the tree isn't seen, and putting it there is a change of its parent.
+        if !connected(h.doc, p.node) {
+            apart += 1
+            if apart < BUILDING { continue }
+        }
+        if h.o.trace_turns { mark_turn(mut h, "stirred.${p.part}", p.node.ix.to_u64()) }
+        return true
+    }
+    false
+}
+
+priv fn names_code(a: base.Atom) -> bool { a == base.atom.SCRIPT || a == base.atom.STYLE || a == base.atom.LINK }
+
+priv fn in_motion(h: Host, p: dom.Place, at: u64) -> bool {
+    if h.view.stirs.lookup(stir_key(p.node, p.part)) is .Some(s) && moving(s, at) { return true }
+    if kin_of(h, p) is .Some(kin) && h.view.swarms.lookup(kin) is .Some(s) && s.turns >= MOTION_TURNS && s.astray >= ASTRAY && at.saturating_sub(s.since) >= MOTION_NS { return true }
+    let up = h.doc.nodes[p.node.ix].parent
+    for _ in 0..32 {
+        if up.is_none() { return false }
+        if h.view.stirs.lookup(stir_key(up, dom.PLACE_CHILDREN)) is .Some(s) && moving(s, at) && p.node.ix.to_u64() >= s.born { return true }
+        up = h.doc.nodes[up.ix].parent
+    }
+    false
+}

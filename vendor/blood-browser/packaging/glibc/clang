@@ -1,0 +1,20 @@
+#!/bin/sh
+# Clang that links against the glibc 2.28 sysroot of sysroot.sh, so the program runs on glibc 2.28 and later.
+# Compiling is unchanged: only the last step, the link, sees the sysroot. With install.sh:
+#
+#   BLOOD_SYSROOT=$(packaging/glibc/sysroot.sh x64 /tmp/sysroot) BLOOD_CC=$PWD/packaging/glibc/clang ./install.sh build
+#
+# install.sh puts tools/order/clang in front of it, as for any Clang. GLIBC_CLANG names the real Clang.
+real=${GLIBC_CLANG:-}
+if test -z "$real"; then
+    for cc in clang clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16; do
+        if command -v "$cc" >/dev/null; then real=$cc; break; fi
+    done
+fi
+for arg; do case $arg in -c|-S|-E|-fsyntax-only|-###|--version|-print*|--print*|-dump*) exec "$real" "$@";; esac; done
+test -n "${BLOOD_SYSROOT:-}" && test -e "$BLOOD_SYSROOT/usr/lib" || { echo "packaging/glibc/clang: set BLOOD_SYSROOT to a sysroot from sysroot.sh" >&2; exit 1; }
+# Before glibc 2.34 threads and dlopen lived in libraries of their own; on newer systems these are empty stubs.
+# Packed relative relocations (DT_RELR) need glibc 2.36: the loader of an older one would skip them. Plain RELA
+# entries instead cost 24 bytes for each of the program's 18,000 or so pointers, about 0.4 MB of the file.
+exec "$real" "$@" --sysroot="$BLOOD_SYSROOT" -Wl,--push-state,--as-needed -lpthread -ldl -Wl,--pop-state \
+    -Wl,-z,nopack-relative-relocs -Wl,--pack-dyn-relocs=none

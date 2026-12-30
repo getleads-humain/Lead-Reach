@@ -1,0 +1,12 @@
+namespace web
+
+test "reading all-zero scroll offsets skips layout but nonzero offsets still clamp" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='overflow:auto;width:50px;height:50px'><div id=b style='width:150px;height:250px'></div></div>")
+    let before = rt.host.view.style_pass
+    assert run(mut rt, "b.style.color='blue'; a.scrollLeft + a.scrollTop + document.documentElement.scrollTop") == "0"
+    assert rt.host.view.style_pass == before
+    assert run(mut rt, "a.scrollTop=70; a.scrollLeft=40; a.scrollTop + a.scrollLeft") == "110"
+    assert run(mut rt, "b.style.height='60px'; b.style.width='60px'; a.scrollTop + a.scrollLeft") == "20"
+}

@@ -1,0 +1,196 @@
+namespace html
+
+test "HTML markup handles templates, void and raw elements, entities and foreign names" {
+    let doc = parse_text("<!doctype html><title>&amp;</title><p a='<>\"'>&nbsp;<br><template><script>a<b</script></template><svg viewbox='1'><use xlink:href='#x'/></svg>", Options {})
+    let expected = "<!DOCTYPE html><html><head><title>&amp;</title></head><body><p a=\"&lt;&gt;&quot;\">&nbsp;<br><template><script>a<b</script></template><svg viewBox=\"1\"><use xlink:href=\"#x\"></use></svg></p></body></html>"
+    assert serialize(doc, doc.root, false) == expected
+    assert doc.quirks is .No
+}
+
+test "context parsing and table insertion" {
+    let doc = dom.Document.new()
+    let table = doc.create_element("table")
+    let f = parse_fragment(mut doc, table, "a<tr><td>b<td>c")
+    assert serialize(doc, f, false) == "a<tbody><tr><td>b</td><td>c</td></tr></tbody>"
+    let title = doc.create_element("title")
+    let t = parse_fragment(mut doc, title, "<b>&amp;</b>")
+    assert serialize(doc, t, false) == "&lt;b&gt;&amp;&lt;/b&gt;"
+}
+
+test "nested writes leave each insertion point before the remaining input" {
+    let doc = dom.Document.new()
+    let p = Parser.new(Options { scripting: true })
+    p.feed_text(mut doc, "1<script>a</script>5")
+    p.finish()
+    assert p.run(mut doc) is .Script(_)
+    assert p.write(mut doc, "2<script>b</script>4") is .Script(_)
+    assert p.write(mut doc, "3") is .NeedInput
+    assert p.run(mut doc) is .NeedInput
+    assert p.write(mut doc, "!") is .NeedInput
+    assert p.run(mut doc) is .Done
+    assert serialize(doc, doc.root, false).contains("1<script>a</script>2<script>b</script>34!5")
+}
+
+test "all chunk boundaries including split UTF-8, references, markup and CRLF" {
+    let text = "<meta charset=utf-8><!--he--><p tiTle='&notin;'>a\r\né🥝&amp;<svg><![CDATA[𐀀]]></svg><script><!--<script></script>--></script>"
+    let full = parse(text, Options {})
+    let b: [u8] = text
+    for size in 1..16 {
+        let doc = dom.Document.new()
+        let p = Parser.new(Options { charset: "utf-8" })
+        let i: u64 = 0
+        while i < b.len() {
+            p.feed(mut doc, b[i..std.num.min(i + size, b.len())])
+            assert p.run(mut doc) is .NeedInput
+            i += size
+        }
+        p.finish()
+        assert p.run(mut doc) is .Done
+        assert serialize(doc, doc.root, true) == serialize(full, full.root, true)
+    }
+}
+
+test "sniffing: BOM wins, UTF-8 validity alone does not; tentative pieces preserve the suffix" {
+    let doc = parse("é", Options {})
+    assert doc.encoding == "windows-1252"
+    assert serialize(doc, doc.root, false).contains("Ã©")
+    let bom = parse("\u{feff}é", Options { charset: "latin1" })
+    assert bom.encoding == "UTF-8"
+    let page: str = "<meta charset=utf-8>"
+    for _ in 0..40000 { page.push("a") }
+    page.push("é")
+    let large = parse(page, Options {})
+    assert serialize(large, large.root, false).ends_with("é</body></html>")
+}
+
+test "late declarations restart a whole document and written declarations request a replay" {
+    let source = "<p>é"
+    for _ in 0..1100 { source.push(" ") }
+    source.push("<meta charset=utf-8>")
+    let d = parse(source, Options {})
+    assert d.encoding == "UTF-8" && serialize(d, d.root, false).contains("<p>é")
+    let p = Parser.new(Options { scripting: true })
+    let doc = dom.Document.new()
+    p.feed(mut doc, "<script></script>")
+    p.finish()
+    assert p.run(mut doc) is .Script(_)
+    assert p.write(mut doc, "<meta charset=iso-8859-2>") is .NeedInput
+    assert p.late_encoding() == "ISO-8859-2"
+}
+
+test "selectedcontent gets a copy of the selected option, excluding active content" {
+    let doc = parse_text("<select><button><selectedcontent></button><option>X<option selected><b>Y</b><script>1</script></select>", Options {})
+    assert serialize(doc, doc.root, false).contains("<selectedcontent><b>Y</b></selectedcontent>")
+    let multi = parse_text("<select multiple><selectedcontent></selectedcontent><option>X<option>Y", Options {})
+    assert serialize(multi, multi.root, false).contains("<selectedcontent><option>X</option><option>Y</option></selectedcontent>")
+}
+
+test "scripts in template contents are inert; a declarative shadow tree is connected" {
+    let d = dom.Document.new()
+    let p = Parser.new(Options { scripting: true })
+    p.feed_text(mut d, "<template><script>a</script></template><div><template shadowrootmode=closed shadowrootdelegatesfocus><script>b</script></template>light</div>")
+    p.finish()
+    let step = p.run(mut d)
+    assert step is .Script(_)
+    if step is .Script(n) { assert d.text_content(n) == "b" }
+    assert p.run(mut d) is .Done
+    let div = d.find(d.root, base.atom.DIV)
+    let shadow = d.at(div).shadow
+    assert shadow.is_some() && d.at(shadow).flags & dom.F_SHADOW_CLOSED != 0
+    assert d.at(shadow).flags & dom.F_SHADOW_DELEGATES_FOCUS != 0
+    assert serialize(d, div, false) == "light"
+}
+
+test "processing instructions and EOF in target use current HTML rules" {
+    let d = parse_text("<?pi data?><?xml version='1.0'?><?unfinished", Options {})
+    assert serialize(d, d.root, false) == "<?pi data?><!--?xml version='1.0'?--><html><head></head><body></body></html>"
+}
+
+test "long bare attribute values include slash and vertical tab, stop on form feed" {
+    let input = "<img src=/00000000000000000000000000000000000000/x\u{b}&amp;y/\u{c}id=a>"
+    let doc = parse_text(input, Options {})
+    let img = doc.find(doc.root, base.atom.IMG)
+    assert (doc.attr(img, base.atom.SRC) ?? "") == "/00000000000000000000000000000000000000/x\u{b}&y/"
+    assert (doc.attr(img, base.atom.ID) ?? "") == "a"
+}
+
+test "getHTML opts into declarative shadow tree serialization" {
+    let doc = parse_text("<x-><template shadowrootmode=open shadowrootserializable shadowrootslotassignment=manual><slot></slot></template>light</x->", Options {})
+    let host = doc.at(doc.find(doc.root, base.atom.BODY)).first
+    let root = doc.at(host).shadow
+    assert root.is_some()
+    let content = "<template shadowrootmode=\"open\" shadowrootserializable=\"\" shadowrootslotassignment=\"manual\"><slot></slot></template>light"
+    assert serialize(doc, host, false) == "light"
+    assert serialize_with(doc, host, false, Serialization { serializable_shadow_roots: true }) == content
+    assert serialize_with(doc, host, true, Serialization { shadow_roots: [root] }) == "<x->$content</x->"
+}
+
+test "a document ends at the node limit, in the middle of a chunk and with a script waiting" {
+    let d = dom.Document.new()
+    let p = Parser.new(Options { scripting: true, max_nodes: 6 })
+    p.feed(mut d, "<br><br><br><br><br><br><br><script></script><p>")
+    p.finish()
+    assert p.run(mut d) is .Done && p.is_cut()
+    assert d.nodes.len() == 8
+    let e = dom.Document.new()
+    let q = Parser.new(Options { scripting: true, charset: "utf-8", max_nodes: 5 })
+    q.feed(mut e, "<script>1</script>")
+    assert q.run(mut e) is .Script(_)
+    assert q.write(mut e, "<br><br><br><br>") is .NeedInput
+    q.feed(mut e, "<p>")
+    assert q.run(mut e) is .Done
+    // A fragment's limit counts only its own nodes.
+    let f = parse_fragment_with(mut e, e.root, "<i></i>", Options { max_nodes: 5 })
+    assert serialize(e, f, false) == "<i></i>"
+}
+
+test "declarative shadow trees preserve the empty custom element registry" {
+    let doc = parse_text("<div><template shadowrootmode=open shadowrootcustomelementregistry shadowrootserializable><p><x-a></x-a></p></template></div>", Options {})
+    let host = doc.find(doc.root, base.atom.DIV)
+    let root = doc.at(host).shadow
+    assert root.is_some() && doc.at(root).flags & dom.F_NULL_REGISTRY != 0
+    assert doc.at(doc.at(doc.at(root).first).first).flags & dom.F_NULL_REGISTRY != 0
+    assert serialize_with(doc, host, false, Serialization { serializable_shadow_roots: true }).contains("shadowrootcustomelementregistry=\"\"")
+}
+
+test "registry boundaries round trip through markup without redundant attributes" {
+    let doc = parse_text("<div><span customelementregistry><x-a></x-a></span></div>", Options {})
+    let host = doc.find(doc.root, base.atom.DIV)
+    let span = doc.at(host).first
+    let x = doc.at(span).first
+    assert doc.registry(span) == std.u32.MAX && doc.registry(x) == std.u32.MAX
+    assert serialize(doc, host, false) == "<span customelementregistry=\"\"><x-a></x-a></span>"
+    doc.append(host, x)
+    assert serialize(doc, x, true) == "<x-a customelementregistry=\"\"></x-a>"
+    assert doc.at(x).attrs.is_empty()
+}
+
+test "long text spans and dense references use bounded scratch space" {
+    let doc = dom.Document.new()
+    let p = Parser.new(Options {})
+    // Leading whitespace is discarded, so any run-sized allocation here is scratch space.
+    let spaces = " ".repeat(1_048_576)
+    p.feed_text(mut doc, "$spaces&#32;$spaces")
+    p.feed_text(mut doc, "&#32;".repeat(131_072))
+    let before = std.perf.heap_bytes()
+    assert p.run(mut doc) is .NeedInput
+    let allocated = std.perf.heap_bytes() - before
+    assert allocated < 64 * 1024
+    assert doc.nodes.len() == 1
+}
+
+test "text batching preserves Unicode and a reference split between feeds" {
+    let doc = dom.Document.new()
+    let p = Parser.new(Options {})
+    let span = "é🥝".repeat(8192)
+    let refs = "&amp;&NotEqualTilde;&bogus;".repeat(1024)
+    let decoded_refs = "&\u{2242}\u{338}&bogus;".repeat(1024)
+    p.feed_text(mut doc, "<p>$span&amp;$span$refs$span&am")
+    assert p.run(mut doc) is .NeedInput
+    p.feed_text(mut doc, "p;&#x1f95d;$span</p>")
+    p.finish()
+    assert p.run(mut doc) is .Done
+    let para = doc.find(doc.root, base.atom.P)
+    assert doc.at(para).first == doc.at(para).last
+    assert doc.text_content(para) == "$span&$span$decoded_refs$span&🥝$span"
+}

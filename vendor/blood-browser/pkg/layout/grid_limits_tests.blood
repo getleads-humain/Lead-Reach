@@ -1,0 +1,47 @@
+namespace layout
+
+test "bounded grid track grows inside a flexible named area" {
+    let p = page()
+    let name = p.doc.atoms.intern("article")
+    let outer = grid_spec([.Size(px(90.0)),.MinMax { min:px(0.0),max:.Auto,max_fr:1.0 }])
+    outer.areas = [[base.NO_ATOM,name]]
+    let root = add(mut p,0,grid_box(move outer))
+    let inner = grid_box(grid_spec([.MinMax { min:px(0.0),max:px(500.0),max_fr:0.0 },.Size(.MinContent)]))
+    inner.grid_column = (.Named { name,nth:1 },.Named { name,nth:1 })
+    let article = add(mut p,root,move inner)
+    let title = add(mut p,article,style(.Block))
+    let _text = words(mut p,title,"Title")
+    let t = solve(p)
+    assert rect(t,article).w == 300.0
+    assert rect(t,title).w == 290.0
+}
+
+test "finite grid limits freeze and redistribute before flex" {
+    let p = page()
+    let g = grid_spec([.MinMax { min:px(0.0),max:px(30.0),max_fr:0.0 },
+        .MinMax { min:px(0.0),max:px(260.0),max_fr:0.0 },.Fr(1.0)])
+    let root = add(mut p,0,grid_box(move g))
+    let a = add(mut p,root,style(.Block))
+    let b = add(mut p,root,style(.Block))
+    let c = add(mut p,root,style(.Block))
+    let t = solve(p)
+    assert rect(t,a).w == 30.0 && rect(t,b).w == 260.0 && rect(t,c).w == 90.0
+}
+
+test "named grid lines imply areas even without grid-template-areas" {
+    let p = page()
+    let main = p.doc.atoms.intern("main")
+    let full = p.doc.atoms.intern("full")
+    let g = grid_spec([.Fr(1.0),.MinMax { min:px(0.0),max:px(200.0),max_fr:0.0 },.Fr(1.0)])
+    g.columns.names = [[p.doc.atoms.intern("full-start")],[p.doc.atoms.intern("main-start")],
+        [p.doc.atoms.intern("main-end")],[p.doc.atoms.intern("full-end")]]
+    let root = add(mut p,0,grid_box(move g))
+    let a = style(.Block)
+    a.grid_column = (.Named { name:main,nth:1 },.Named { name:main,nth:1 })
+    let article = add(mut p,root,a.clone())
+    a.grid_column = (.Named { name:full,nth:1 },.Named { name:full,nth:1 })
+    let footer = add(mut p,root,move a)
+    let t = solve(p)
+    assert rect(t,article) == base.Rect { x:100.0,y:0.0,w:200.0,h:40.0 }
+    assert rect(t,footer) == base.Rect { x:0.0,y:45.0,w:400.0,h:40.0 }
+}

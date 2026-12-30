@@ -1,0 +1,179 @@
+namespace web
+
+/// Peers are borrowed only for the duration of a task. A call to a child can
+/// itself call back into the parent before unwinding. Positions, not pointers,
+/// survive a resize when a getter creates another realm.
+pub struct FrameBridge {
+    pub programs: Vec<js.ast.Program> = []
+    /// The heap and unit of a script that is running in a frame and will be shared after: `js.Runtime.eval_frame_script`.
+    pub publishing_heap: u32 = NO_SLOT
+    pub publishing_unit: u32 = NO_SLOT
+    priv syntax: FrameSyntax = FrameSyntax {}
+    pub solo: bool = false
+    pub positions: Vec<u32> = []
+    pub depth: u32 = 0
+    pub exported: Map<u64, js.Root> = Map.new()
+    pub imports: Map<(u32, u64), js.Value> = Map.new()
+    pub wrappers: Map<u64, u32> = Map.new()
+    /// The target of each stand-in's proxy to its place in `refs`, and the handlers they share, by document and realm.
+    priv targets: Map<u64, u32> = Map.new()
+    priv handlers: Map<u64, js.Value> = Map.new()
+    /// Local symbol identity to the identity of its first export.
+    pub symbols: Map<u64, u64> = Map.new()
+    pub refs: Vec<PeerRef> = []
+    /// The error of the last conversion that refused an object of another frame.
+    pub missed: js.Value = js.UNDEFINED
+    twins: Vec<FarTwin> = []
+    pub modules: Map<u32, u32> = Map.new()
+    pub senders: Map<u64, js.Value> = Map.new()
+    pub mail: Map<u32, FrameMail> = Map.new()
+    pub next_mail: u32 = 0
+    pub bytes: u64 = 0
+}
+
+/// An observer of document `doc` and the one that works for it in document `there`.
+@derive(Copy)
+priv struct FarTwin { doc: u32, ix: u32, there: u32, root: js.Root }
+
+priv fn execute_with_frames(mut p: Page, ix: u32, fresh: bool) -> bool {
+    if !lend_peers(mut p, ix) { return false }
+    let ok = execute_task(mut p.runtimes[0], fresh)
+    return_peers(mut p, ix)
+    ok
+}
+
+/// Both ordinary tasks and inspector evaluations run in slot zero until
+/// return_peers. The common single-document case needs no spare VM.
+priv fn lend_peers(mut p: Page, ix: u32) -> bool {
+    let count = p.runtimes.len_linear().to_u32()
+    if count > 1 {
+        if p.active.is_empty_linear() {
+            let .Ok(spare) = try js.Runtime.new() else { return false }
+            p.active.push_linear(move spare)
+        }
+        frame_exchange(mut p.active[0], mut p.runtimes[ix])
+        frame_exchange(mut p.active[0].peer_heaps, mut p.runtimes)
+        frame_exchange(mut p.active, mut p.runtimes)
+    }
+    p.runtimes[0].host.html_api.bridge.solo = count == 1
+    p.runtimes[0].host.html_api.bridge.positions.clear()
+    for i in 0u32..count {
+        p.runtimes[0].host.html_api.bridge.positions.push(if i == ix { NO_SLOT } else { i })
+    }
+    true
+}
+
+priv fn return_peers(mut p: Page, ix: u32) {
+    if p.runtimes[0].host.html_api.bridge.solo {
+        // A task can insert a frame and force its heap before returning.
+        if !p.runtimes[0].peer_heaps.is_empty_linear() {
+            let peers = Vec.new_linear<js.Runtime>()
+            frame_exchange(mut peers, mut p.runtimes[0].peer_heaps)
+            for peer in move peers { p.runtimes.push_linear(move peer) }
+        }
+        return
+    }
+    frame_exchange(mut p.active, mut p.runtimes)
+    frame_exchange(mut p.active[0].peer_heaps, mut p.runtimes)
+    frame_exchange(mut p.active[0], mut p.runtimes[ix])
+}
+
+/// Like enter_heap, except that we retain the caller on the same page. This
+/// is an involution: on return the previous heap occupies the same slot.
+priv fn peer_switch(mut rt: js.Runtime, doc: u32, pos: u32) {
+    let peers = Vec.new_linear<js.Runtime>()
+    frame_exchange(mut peers, mut rt.peer_heaps)
+    let from = rt.host.view.scripts.realm
+    switch_syntax(mut rt,from)
+    rt.trade(mut peers[pos])
+    frame_exchange(mut rt.host.bindings, mut peers[pos].host.bindings)
+    rt.host.slots.trade(mut peers[pos].host.slots)
+    frame_exchange(mut rt.host.dom, mut peers[pos].host.dom)
+    frame_exchange(mut rt.host.events, mut peers[pos].host.events)
+    frame_exchange(mut rt.peer_heaps, mut peers)
+    peers.drain_with { move peer => peer.close() }
+    rt.host.enter(doc)
+    let to = rt.host.view.scripts.realm
+    switch_syntax(mut rt,to)
+    rt.host.html_api.bridge.positions[from] = pos
+    rt.host.html_api.bridge.positions[rt.host.view.scripts.realm] = NO_SLOT
+}
+
+@derive(Copy)
+/// `depth`: what the entered heap had counted. Meanwhile it goes on from the caller's count, as they share the stack.
+priv struct ReturnTo { doc: u32, pos: u32, depth: u32 }
+
+/// In calls through natives: see `js.Runtime.native_limit`. tests/smoke/depth.mjs measures whether it is enough.
+priv const CROSSING: u32 = 1
+
+priv fn peer_enter(mut rt: js.Runtime, target: u32) -> ReturnTo fails { js.Throw } {
+    if target >= rt.host.documents() || target == rt.host.at { fail rt.type_error("Inactive frame") }
+    // Heaps that call each other use one stack, so a crossing counts as the calls it takes the room of.
+    if rt.depth + CROSSING >= std.num.max(rt.native_limit, 92) { fail rt.range_error("Maximum call stack size exceeded") }
+    if rt.host.view.scripts.realm == NO_SLOT && rt.host.html_api.bridge.positions.is_empty() {
+        // A runtime created directly, outside Page (e.g. a binding unit test).
+        rt.host.view.scripts.realm = 0
+        rt.host.html_api.bridge.positions.push(NO_SLOT)
+    }
+    if rt.host.parked[target].view.gone { fail rt.type_error("The document is gone") }
+    let id = rt.host.parked[target].view.scripts.realm
+    let fresh = id == NO_SLOT
+    if fresh {
+        let .Ok(child) = try js.Runtime.new() else { fail rt.range_error("Cannot initialize frame") }
+        id = rt.host.html_api.bridge.positions.len().to_u32()
+        rt.host.html_api.bridge.positions.push(rt.peer_heaps.len_linear().to_u32())
+        rt.peer_heaps.push_linear(move child)
+        rt.host.parked[target].view.scripts.realm = id
+    }
+    let pos = rt.host.html_api.bridge.positions.get(id.to_u64()) ?? NO_SLOT
+    if pos >= rt.peer_heaps.len_linear() || rt.host.view.scripts.realm >= rt.host.html_api.bridge.positions.len() {
+        fail rt.type_error("Inactive frame")
+    }
+    let doc = rt.host.at
+    // A same-page crossing trades Runtime fields, including deadline_ns. Keep the
+    // active caller limit: host.deadline is the outer request limit and can be
+    // later (or zero/unlimited) while recovery is deliberately shorter.
+    let caller_deadline = rt.deadline_ns
+    rt.host.html_api.bridge.depth += 1
+    let depth = rt.depth
+    peer_switch(mut rt, target, pos)
+    let own = std.mem.replace(mut rt.depth, depth + CROSSING)
+    rt.no_gc += 1
+    if fresh { initialize_realm(mut rt) }
+    let host_deadline = rt.host.deadline
+    let deadline = if caller_deadline == 0 { host_deadline } else if host_deadline == 0 { caller_deadline } else { std.num.min(caller_deadline, host_deadline) }
+    rt.set_deadline(deadline)
+    ReturnTo { doc, pos, depth: own }
+}
+priv fn peer_leave(mut rt: js.Runtime, back: ReturnTo) {
+    ask_frame(mut rt)
+    rt.no_gc -= 1
+    // Promises settled there go on in a task of that document: this one that does nothing else.
+    if rt.next_job < rt.jobs.len() && rt.host.html_api.bridge.depth == 1 { rt.host.schedule(.Details, NO_SLOT, 0, false) }
+    rt.depth = back.depth
+    peer_switch(mut rt, back.doc, back.pos)
+    rt.host.html_api.bridge.depth -= 1
+}
+
+/// Make `event` the `window.event` of the page that `listener` comes from. Returns its document, and what it was there.
+priv fn peer_event(mut rt: js.Runtime, listener: js.Value, event: js.Value) -> Option<(u32, js.Value)> {
+    let .Some(ix) = rt.host.html_api.bridge.wrappers.lookup(peer_key(rt.host.at, listener.ix())) else { return .None }
+    let r = rt.host.html_api.bridge.refs[ix]
+    let doc = if r.ix == 0 { frame_current(rt.host, r.doc) } else { r.doc }
+    if !frame_access(rt.host, rt.host.at, doc) { return .None }
+    let x = peer_export(mut rt, event)
+    let back = peer_enter(mut rt, doc) catch { js.Throw { .. } => return .None }
+    // Its own dispatch keeps it, as it does here.
+    let was = rt.host.events.current
+    rt.host.events.current = peer_import(mut rt, x) catch { js.Throw { .. } => js.UNDEFINED }
+    peer_leave(mut rt, back)
+    .Some((doc, was))
+}
+
+/// Runtime contains native function pointers; Blood's std.mem.swap requires
+/// Storable and consequently cannot exchange two heaps. Neither escapes.
+priv fn frame_exchange<T: ?Discard>(mut a: T, mut b: T) {
+    let saved: T = move a
+    a = move b
+    b = move saved
+}

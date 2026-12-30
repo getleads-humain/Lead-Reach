@@ -1,0 +1,21 @@
+namespace web
+
+test "elements that can't have a display get the one Chrome gives them" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        var shown=t=>['table','table-cell','table-row','inline','list-item','contents','block'].map(d=>{
+          const e=document.createElement(t); e.style.display=d; document.body.append(e); const r=getComputedStyle(e).display; e.remove(); return r===d?'.':r}).join(' ');
+        var fields='input select textarea progress meter'.split(' ').map(shown), others='img canvas video iframe object embed br wbr'.split(' ').map(shown);
+        [new Set(fields).size,fields[0],new Set(others).size,others[0],shown('button'),shown('div')].join('|')
+        """)? == "\"1|block inline-block inline-block inline-block block none .|1|. . . . . none .|block inline-block inline-block inline-block block . .|. . . . . . .\""
+}
+
+test "a form field or a picture that is styled as a cell stands in one" {
+    let p = input_page("""
+        <style>*{font:14px/20px sans-serif;box-sizing:border-box;margin:0}.g{display:table;width:300px;border-spacing:0}.g>*{display:table-cell}.b{width:45px;height:34px;padding:0;vertical-align:middle}input{height:45px;padding:6px 12px;border:1px solid}</style>
+        <div class=g><input id=i style="width:100%"><span class=b id=s></span></div><div class=g><img id=m width=50 height=20 src="data:,"><span class=b id=t></span></div>
+        """)?
+    defer p.close()
+    assert p.evaluate("[i,s,m,t].map(e=>[e.offsetWidth,e.offsetHeight].join('x')).join()")? == "\"255x45,45x45,50x20,45x34\""
+}

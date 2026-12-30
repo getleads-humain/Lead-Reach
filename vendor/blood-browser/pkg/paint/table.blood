@@ -1,0 +1,175 @@
+/// Resolve collapsed borders on the actual grid lines, including where a spanning
+/// cell faces several neighbours. Split each line at all its candidate endpoints.
+namespace paint
+
+@derive(Copy)
+priv struct Segment {
+    line: i32
+    /// Device pixels on the leading side of the snapped grid line.
+    before: f32
+    start: i32
+    end: i32
+    side: css.BorderSide
+    source: u32
+    box: u32
+}
+
+@derive(Copy)
+priv struct Junction { across: Option<Segment> = .None, down: Option<Segment> = .None }
+
+priv fn rank_style(s: css.BorderStyle) -> u32 {
+    match s {
+        .Hidden => 9
+        .Double => 8
+        .Solid => 7
+        .Dashed => 6
+        .Dotted => 5
+        .Ridge => 4
+        .Outset => 3
+        .Groove => 2
+        .Inset => 1
+        .None => 0
+    }
+}
+
+priv fn stronger(a: Segment, b: Segment) -> bool {
+    if a.side.style is .Hidden { return true }
+    if b.side.style is .Hidden { return false }
+    if a.side.width != b.side.width { return a.side.width > b.side.width }
+    if a.side.style != b.side.style { return rank_style(a.side.style) > rank_style(b.side.style) }
+    if a.source != b.source { return a.source > b.source }
+    a.box < b.box
+}
+
+priv fn paint_collapsed(mut p: Painter, v: View, table: u32) {
+    if p.text_mask || !(text_style(v, table).border_collapse is .Collapse) { return }
+    let todo: Vec<u32> = [table]
+    let h: Vec<Segment> = []
+    let vert: Vec<Segment> = []
+    while (try todo.pop()).ok() is .Some(b) {
+        let rank: u32 = match v.tree.boxes[b].kind {
+            .TableCell => 5
+            .TableRow => 4
+            .TableGroup => 3
+            .TableColumn => 2
+            .Table if b == table => 1
+            _ => continue
+        }
+        if rank != 5 {
+            let at = v.tree.boxes[b].first
+            while at != NONE { todo.push(at); at = v.tree.boxes[at].next }
+        }
+        if !visible(text_style(v,b)) { continue }
+        let r = border_box(v,b)
+        if v.tree.boxes[b].kind is .Table {
+            // The border box is half a border outside the outermost grid
+            // lines, where the table's border competes with its cells'.
+            r = inset(grid_area(v,b,r),v.tree.boxes[b].border)
+        }
+        let x = std.f32.floor(sane(r.x)*v.scale + 0.5).to_i32()
+        let y = std.f32.floor(sane(r.y)*v.scale + 0.5).to_i32()
+        let rt = std.f32.floor(sane(r.right())*v.scale + 0.5).to_i32()
+        let bt = std.f32.floor(sane(r.bottom())*v.scale + 0.5).to_i32()
+        for i in 0u64..4 {
+            let s = style(v,b).border[i]
+            if s.style is .None || s.width <= 0.0 && !(s.style is .Hidden) { continue }
+            // Resolve conflicts on the grid, but snap the actual stroke
+            // edge. A 1px rule centered at 8.5 starts at 8, not at 9.
+            let width = snap_width(s.width,v.scale)
+            if i == 0 || i == 2 {
+                let line = if i == 0 { y } else { bt }
+                let center = if i == 0 { r.y } else { r.bottom() }
+                let before = line.to_f32() - rule_start(center,width,v.scale)*v.scale
+                h.push(Segment { line, before, start: x, end: rt, side: s, source: rank, box: b })
+            } else {
+                let line = if i == 3 { x } else { rt }
+                let center = if i == 3 { r.x } else { r.right() }
+                let before = line.to_f32() - rule_start(center,width,v.scale)*v.scale
+                vert.push(Segment { line, before, start: y, end: bt, side: s, source: rank, box: b })
+            }
+        }
+    }
+    let winners: Vec<(bool,Segment)> = []
+    collapse_lines(mut h,true,mut winners)
+    collapse_lines(mut vert,false,mut winners)
+    // Each outer corner needs the last half-width of the crossing edge.
+    // Only the stronger edge paints through the join; trim the other one.
+    let joints: Map<(i32,i32),Junction> = Map.new()
+    for entry in winners {
+        let a = entry.1
+        for pos in [a.start,a.end] {
+            let at = if entry.0 { (pos,a.line) } else { (a.line,pos) }
+            let joint = joints.lookup(at) ?? Junction {}
+            let prev = if entry.0 { joint.across } else { joint.down }
+            if prev is .Some(old) && !stronger(a,old) { continue }
+            if entry.0 { joint.across = .Some(a) } else { joint.down = .Some(a) }
+            joints.insert(at,joint)
+        }
+    }
+    for entry in winners { paint_segment(mut p,entry.1,entry.0,joints,v.scale) }
+}
+
+priv fn collapse_lines(mut list: Vec<Segment>, horizontal: bool, mut winners: Vec<(bool,Segment)>) {
+    list.sort_by { a,b => if a.line != b.line { a.line.cmp(b.line) } else { a.start.cmp(b.start) } }
+    let active: Vec<Segment> = []
+    let i: u64 = 0
+    while i < list.len() {
+        let line = list[i].line
+        let x = list[i].start
+        while !active.is_empty() || (i < list.len() && list[i].line == line) {
+            if active.is_empty() { x = list[i].start }
+            while i < list.len() && list[i].line == line && list[i].start <= x {
+                if list[i].end > x { active.push(list[i]) }
+                i += 1
+            }
+            if active.is_empty() { continue }
+            let end = if i < list.len() && list[i].line == line { list[i].start } else { active[0].end }
+            let best = active[0]
+            for a in active {
+                if a.end < end { end = a.end }
+                if stronger(a,best) { best = a }
+            }
+            if shows(best.side) {
+                best.start = x
+                best.end = end
+                winners.push((horizontal,best))
+            }
+            x = end
+            active.retain { a => a.end > x }
+        }
+    }
+}
+
+priv fn rule_start(center: f32, width: f32, scale: f32) -> f32 {
+    std.f32.floor(sane(center)*scale - std.f32.round(width*scale)*0.5 + 0.5)/scale
+}
+
+priv fn paint_segment(mut p: Painter,a: Segment,horizontal: bool,joints: Map<(i32,i32),Junction>,scale: f32) {
+    let s = a.side
+    if s.style is .Inset { s.style = .Ridge } else if s.style is .Outset { s.style = .Groove }
+    let w = snap_width(s.width,scale)
+    let pos = (a.line.to_f32()-a.before)/scale
+    let x = a.start.to_f32()/scale
+    let end = a.end.to_f32()/scale
+    for i in 0..2 {
+        let coord = if i == 0 { a.start } else { a.end }
+        let at = if horizontal { (coord,a.line) } else { (a.line,coord) }
+        if joints.lookup(at) is .Some(j) && j.across is .Some(h) && j.down is .Some(v) {
+            let width = snap_width(if horizontal { v.side.width } else { h.side.width },scale)
+            let first = (if horizontal { v.before } else { h.before }) / scale
+            let last = width-first
+            let best = if stronger(v,h) { v } else { h }
+            // Equal opaque double borders must both go through the joint:
+            // trimming one leaves holes between the two rails of the other.
+            let crossing = s.style is .Double && s.color.a == 255 && h.side == s && v.side == s
+            let win = crossing || ((horizontal != stronger(v,h)) && !stronger(best,a))
+            if i == 0 { x += if win { -first } else { last } }
+            else { end += if win { last } else { -first } }
+        }
+    }
+    if end <= x { return }
+    let r = if horizontal { rect(x,pos,end-x,w) } else { rect(pos,x,w,end-x) }
+    let e = even_edges(0.0)
+    if horizontal { e.t = w } else { e.l = w }
+    paint_side(mut p,scale,s,plain(r),e,if horizontal { 0 } else { 3 },false,false,false)
+}

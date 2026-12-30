@@ -1,0 +1,139 @@
+/// Character properties for shaping, on top of the generated tables in `chartab.blood`.
+namespace fonts
+
+/// Packed properties. Bits: 0-1 mark kind (1 nonspacing, 2 spacing), 2-9 combining class, 10-12
+/// Arabic joining type, 13-20 script, 21-26 Indic syllabic category, 27-30 Indic positional
+/// category, 31 default ignorable.
+priv const UNKNOWN_CHAR: u32 = 0x4000
+
+/// The searches below name their table once, as a view. With LLVM naming a `const` array costs
+/// nothing, but the native dev backends (`blood test` on macOS) copy the whole array to the stack
+/// each time it is named: in the loop that was 28 KB for every step of the search.
+priv fn char_props(c: u32) -> u32 {
+    let t: [u32] = CHAR_RUNS
+    let lo: u64 = 0
+    let hi: u64 = t.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < t[mid * 3] { hi = mid } else if c > t[mid * 3 + 1] { lo = mid + 1 } else {
+            return t[mid * 3 + 2]
+        }
+    }
+    UNKNOWN_CHAR
+}
+
+@inline
+priv fn w_mark(w: u32) -> u32 { w & 3 }
+@inline
+priv fn w_ccc(w: u32) -> u32 { (w >> 2) & 0xFF }
+@inline
+priv fn w_join(w: u32) -> u32 { (w >> 10) & 7 }
+@inline
+priv fn w_script(w: u32) -> u32 { (w >> 13) & 0xFF }
+@inline
+priv fn w_isc(w: u32) -> u32 { (w >> 21) & 0x3F }
+@inline
+priv fn w_ipc(w: u32) -> u32 { (w >> 27) & 0xF }
+@inline
+priv fn w_ignorable(w: u32) -> bool { (w >> 31) != 0 }
+
+/// Canonical decomposition, one step. `(0, 0)` when there is none; Hangul syllables included.
+priv fn decompose(c: u32) -> (u32, u32) {
+    if c >= 0xAC00 && c <= 0xD7A3 {
+        let s = c - 0xAC00
+        let t = s % 28
+        if t != 0 { return (c - t, 0x11A7 + t) }
+        return (0x1100 + s / 588, 0x1161 + (s % 588) / 28)
+    }
+    let t: [u32] = DECOMP
+    let lo: u64 = 0
+    let hi: u64 = t.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = t[mid * 3]
+        if c < x { hi = mid } else if c > x { lo = mid + 1 } else { return (t[mid * 3 + 1], t[mid * 3 + 2]) }
+    }
+    (0, 0)
+}
+
+/// Canonical composition, 0 when the pair has none.
+priv fn compose(a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 { return 0xAC00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28 }
+    if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 { return a + (b - 0x11A7) }
+    let t: [u32] = COMP
+    let lo: u64 = 0
+    let hi: u64 = t.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = t[mid * 3]
+        let y = t[mid * 3 + 1]
+        if a < x || (a == x && b < y) { hi = mid } else if a > x || b > y { lo = mid + 1 } else { return t[mid * 3 + 2] }
+    }
+    0
+}
+
+/// The character with the mirrored shape, or `c`.
+priv fn mirrored(c: u32) -> u32 {
+    let t: [u32] = MIRROR
+    let lo: u64 = 0
+    let hi: u64 = t.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let x = t[mid * 2]
+        if c < x { hi = mid } else if c > x { lo = mid + 1 } else { return t[mid * 2 + 1] }
+    }
+    c
+}
+
+priv fn in_pairs(t: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = t.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < t[mid * 2] { hi = mid } else if c > t[mid * 2 + 1] { lo = mid + 1 } else { return true }
+    }
+    false
+}
+
+/// Drawn as emoji unless U+FE0E follows.
+pub fn is_emoji_default(c: u32) -> bool { c >= 0x231A && in_pairs(EMOJI_PRESENTATION, c) }
+
+/// Can be drawn as emoji when U+FE0F follows.
+pub fn is_pictograph(c: u32) -> bool { c >= 0xA9 && in_pairs(EXT_PICT, c) }
+
+test "character properties" {
+    assert w_ccc(char_props(0x301)) == 230 && w_mark(char_props(0x301)) == 1
+    assert w_script(char_props('a')) == SC_LATN && w_script(char_props(0x628)) == SC_ARAB
+    assert w_join(char_props(0x628)) == 3 && w_join(char_props(0x627)) == 1
+    assert w_ignorable(char_props(0x200D)) && !w_ignorable(char_props('x'))
+    assert char_props(0x10FFFF) == UNKNOWN_CHAR
+    assert decompose(0xC1) == ('A', 0x301) && compose('A', 0x301) == 0xC1
+    assert decompose(0xAC01) == (0xAC00, 0x11A8) && compose(0x1100, 0x1161) == 0xAC00
+    assert mirrored('(') == ')' && mirrored('a') == 'a'
+    assert is_emoji_default(0x1F600) && !is_emoji_default(0x2764) && is_pictograph(0x2764)
+}
+
+test "table searches find every entry and nothing between them" {
+    let runs: [u32] = CHAR_RUNS
+    let n = runs.len() / 3
+    for i in 0..n {
+        let (a, z, w) = (runs[i * 3], runs[i * 3 + 1], runs[i * 3 + 2])
+        assert char_props(a) == w && char_props(a + (z - a) / 2) == w && char_props(z) == w
+        if i + 1 == n || runs[i * 3 + 3] > z + 1 { assert char_props(z + 1) == UNKNOWN_CHAR }
+    }
+    let d: [u32] = DECOMP
+    for i in 0..d.len() / 3 {
+        let c = d[i * 3]
+        assert decompose(c) == (d[i * 3 + 1], d[i * 3 + 2])
+        if (i + 1) * 3 == d.len() || d[i * 3 + 3] > c + 1 { assert decompose(c + 1) == (0, 0) || (c + 1 >= 0xAC00 && c + 1 <= 0xD7A3) }
+    }
+    let k: [u32] = COMP
+    for i in 0..k.len() / 3 { assert compose(k[i * 3], k[i * 3 + 1]) == k[i * 3 + 2] }
+    assert compose('A', 'B') == 0
+    let m: [u32] = MIRROR
+    for i in 0..m.len() / 2 {
+        let c = m[i * 2]
+        assert mirrored(c) == m[i * 2 + 1]
+        if (i + 1) * 2 == m.len() || m[i * 2 + 2] > c + 1 { assert mirrored(c + 1) == c + 1 }
+    }
+}

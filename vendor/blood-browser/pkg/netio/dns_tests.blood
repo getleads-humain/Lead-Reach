@@ -1,0 +1,302 @@
+namespace net
+
+priv fn test_dns(conf: str, hosts: str) -> Dns {
+    let d = Dns { hosts: Map.new(), cache: std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0u8; 16])) }
+    dns_read_conf(mut d, conf)
+    dns_read_hosts(mut d, hosts)
+    d
+}
+
+test "resolv.conf, hosts and names known without asking" {
+    let d = test_dns("# x\nnameserver 10.0.0.2\nnameserver fe80::1%eth0\nsearch corp.example lan\noptions ndots:2 edns0\n", "127.0.0.1 localhost\n10.1.1.1  Box.lan box # me\n::5 box\n")
+    assert d.servers.len() == 2
+    assert d.search == ["corp.example", "lan"]
+    assert d.ndots == 2
+    assert d.answer("box", 0) is .Known(v) && v.len() == 2
+    assert d.answer("box.lan", 0) is .Known(_)
+    assert d.answer("a.localhost", 0) is .Known(_)
+    assert d.answer("1.2.3.4", 0) is .Known(_)
+    assert d.answer("example.com", 0) is .Ask
+    let l = Lookup.new(d, "a.b", 0, [1, 2])
+    assert l.names == ["a.b", "a.b.lan", "a.b.corp.example"]
+}
+
+test "an answer with a compressed name and a CNAME" {
+    let d = test_dns("", "")
+    let l = Lookup.new(d, "example.com", 0, [0x1234, 0x1235])
+    let .Some((_, a, _b)) = l.ask(d, 0) else { fail std.NotFound {} }
+    let m = a.clone()
+    m[2] = 0x81
+    m[3] = 0x80
+    m[7] = 2
+    m[11] = 0
+    m.truncate(m.len() - 11)
+    m.push_bytes(b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x02\xc0\x0c")
+    m.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")
+    assert l.take(m, 0) is .Waiting
+    assert l.addrs().len() == 1
+    assert l.ttl() == 60
+    m[1] = 0x35
+    assert l.take(m, 0) is .Done
+    // Anything cut short is taken without a trap.
+    for n in 0..m.len() {
+        l.got = [false, false]
+        let _ = l.take(m.view_of()[0..n], 0)
+    }
+}
+
+test "FORMERR fallback stays on its server and resumes EDNS rotation" {
+    let d = test_dns("nameserver 10.0.0.2\nnameserver 10.0.0.3\n", "")
+    let l = Lookup.new(d, "example.com", 0, [0x1234, 0x1235])
+    let .Some((first, a, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+    let formerr = a.clone(); formerr[2] = 0x81; formerr[3] = 0x81
+    assert l.take(formerr, 0) is .NextTry
+    let .Some((same, plain, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert same == first && std.bytes.load_u16_be(plain, 10) == 0
+    let empty = plain.clone()
+    empty[2] = 0x81
+    empty[3] = 0x80
+    assert l.take(empty, 0) is .Waiting
+    // A plain timeout must continue at the next server with EDNS.
+    assert l.expired() is .NextTry
+    let .Some((next, edns, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert next != first && std.bytes.load_u16_be(edns, 10) == 1
+    let m = edns.clone()
+    m[2] = 0x81
+    m[3] = 0x80
+    m[7] = 1
+    m[11] = 0
+    m.truncate(m.len() - 11)
+    m.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")
+    assert l.take(m, 0) is .Waiting
+    assert l.addrs().len() == 1
+}
+
+test "FORMERR preserves a successful A on the last EDNS attempt" {
+    let d = test_dns("nameserver 10.0.0.2\n", "")
+    let l = Lookup.new(d, "example.com", 0, [0x1234, 0x1235])
+    let _ = l.ask(d, 0)
+    assert l.expired() is .NextTry
+    let .Some((_, a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+    let m = a.clone()
+    m[2] = 0x81
+    m[3] = 0x80
+    m[7] = 2
+    m[11] = 0
+    m.truncate(m.len() - 11)
+    m.push_bytes(b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x02\xc0\x0c")
+    m.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")
+    assert l.take(m, 0) is .Waiting
+    let err = aaaa.clone()
+    err[2] = 0x81
+    err[3] = 0x81
+    assert l.take(err, 0) is .Done
+    assert l.addrs().len() == 1
+}
+
+test "FORMERR fallback resolves an address without OPT" {
+    let d = test_dns("nameserver 10.0.0.2\n", "")
+    let l = Lookup.new(d, "example.com", 0, [0x1234, 0x1235])
+    let .Some((_, edns_a, edns_aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+    let err = edns_aaaa.clone()
+    err[2] = 0x81
+    err[3] = 0x81
+    assert l.take(err, 0) is .NextTry
+    let .Some((_, plain_a, plain_aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert std.bytes.load_u16_be(plain_a, 10) == 0 && std.bytes.load_u16_be(plain_aaaa, 10) == 0
+    assert plain_a.len() + 11 == edns_a.len() && plain_aaaa.len() + 11 == edns_aaaa.len()
+    let m = plain_a.clone()
+    m[2] = 0x81
+    m[3] = 0x80
+    m[7] = 1
+    m.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")
+    assert l.take(m, 0) is .Waiting
+    let empty = plain_aaaa.clone()
+    empty[2] = 0x81
+    empty[3] = 0x80
+    assert l.take(empty, 0) is .Done
+    assert l.addrs().len() == 1 && l.ttl() == 60
+}
+
+test "FORMERR gets one plain retry on each EDNS round" {
+    let d = test_dns("nameserver 10.0.0.2\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    for _ in 0..2 {
+        let .Some((_, edns, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+        let e = edns.clone(); e[2] = 0x81; e[3] = 0x81
+        assert l.take(e, 0) is .NextTry
+        let .Some((_, plain, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+        assert std.bytes.load_u16_be(plain, 10) == 0
+        let p = plain.clone(); p[2] = 0x81; p[3] = 0x81
+        assert l.take(p, 0) is .NextTry
+    }
+    assert l.ask(d, 0) is .None
+}
+
+test "literal addresses need no files, first DNS connection reads resolver state once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.write_text("/etc/hosts", "10.1.2.3 site.test\n")?
+        let d = blank_dns(std.crypto.SipKey.from_bytes([0; 16]))
+        assert d.servers.is_empty() && d.answer("127.0.0.1",0) is .Known(_)
+        d.prepare()
+        assert d.answer("site.test",0) is .Known(_)
+        std.sys.write_text("/etc/hosts", "")?
+        d.prepare()
+        assert d.answer("site.test",0) is .Known(_)
+    }
+}
+
+test "Windows system resolver returns a numeric IPv4 address through Winsock" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Dns.Live } {
+            let d = blank_dns(std.crypto.SipKey.from_bytes([0; 16]))
+            let a = d.system_lookup("127.0.0.1", 0)
+            assert !a.is_empty() && a[0].text() == "127.0.0.1"
+        }
+    }
+}
+
+test "system DNS keeps both address families for policy checks and expires cached misses" {
+    provide { std.sys.Dns.Memory } {
+        let d = blank_dns(std.crypto.SipKey.from_bytes([0; 16]))
+        std.sys.DnsTable.set("site.test", ["10.1.2.3", "2001:db8::a"])
+        let a = d.system_lookup("site.test", 0)
+        assert a.len() == 2 && a[0].text() == "10.1.2.3" && a[1].text() == "2001:db8::a"
+        assert d.answer("site.test", 1) is .Known(v) && v == a
+        assert d.system_lookup("missing.test", 0).is_empty()
+        assert d.answer("missing.test", 1) is .Missing
+        assert d.answer("missing.test", DNS_MIN_TTL * 1_000_000_000) is .Ask
+    }
+}
+
+test "host rules send names elsewhere, the first that fits, and leave out what they exclude" {
+    let rules = "MAP *.test 127.0.0.1, MAP a.example other.example:8080,MAP six.example [::1]:99, EXCLUDE no.test"
+    assert mapped_host(rules, "Deep.One.test") == .Some(("127.0.0.1", 0))
+    assert mapped_host(rules, "a.example") == .Some(("other.example", 8080))
+    assert mapped_host(rules, "six.example") == .Some(("[::1]", 99))
+    assert mapped_host(rules, "no.test") is .None && mapped_host(rules, "b.example") is .None
+}
+
+priv fn dns_error(q: Vec<u8>, code: u8) -> Vec<u8> {
+    let r = q.clone()
+    r[2] = 0x81
+    r[3] = 0x80 | code
+    r
+}
+
+priv fn dns_a_answer(q: Vec<u8>) -> Vec<u8> {
+    let r = q.clone()
+    r[2] = 0x81
+    r[3] = 0x80
+    r[7] = 1
+    r[11] = 0
+    r.truncate(r.len() - 11)
+    r.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04")
+    r
+}
+
+test "AAAA SERVFAIL first waits for and accepts A" {
+    let d = test_dns("nameserver 10.0.0.2\n", "")
+    let l = Lookup.new(d, "example.com", 0, [0x1234, 0x1235])
+    let .Some((_, a, aaaa)) = l.ask(d, 1_000) else { fail std.NotFound {} }
+    assert l.take(dns_error(aaaa, 2), 1_000) is .Waiting
+    assert l.take(dns_a_answer(a), 1_000) is .Done
+    assert l.addrs().len() == 1 && l.ttl() == 60
+}
+
+test "two transient family errors rotate once" {
+    let d = test_dns("nameserver 10.0.0.2\nnameserver 10.0.0.3\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    let .Some((first, a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert l.take(dns_error(a, 2), 0) is .Waiting
+    assert l.take(dns_error(aaaa, 5), 0) is .NextTry
+    let .Some((next, _, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert next != first
+}
+
+test "NODATA and a transient family error rotate in either order" {
+    let d = test_dns("nameserver 10.0.0.2\nnameserver 10.0.0.3\n", "")
+    for error_first in [true, false] {
+        let l = Lookup.new(d, "example.com", 0, [1, 2])
+        let .Some((first, a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+        let nodata = dns_error(if error_first { a } else { aaaa }, 0)
+        let transient = dns_error(if error_first { aaaa } else { a }, 2)
+        if error_first {
+            assert l.take(transient, 0) is .Waiting
+            assert l.take(nodata, 0) is .NextTry
+        } else {
+            assert l.take(nodata, 0) is .Waiting
+            assert l.take(transient, 0) is .NextTry
+        }
+        let .Some((next, _, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+        assert next != first
+    }
+}
+
+test "one transient family error times out into bounded rotation" {
+    let d = test_dns("nameserver 10.0.0.2\nnameserver 10.0.0.3\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    let .Some((first, _a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert l.take(dns_error(aaaa, 2), 0) is .Waiting
+    assert l.expired() is .NextTry
+    let .Some((next, _, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+    assert next != first
+}
+
+test "transient failure rotation exhausts normally" {
+    let d = test_dns("nameserver 10.0.0.2\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    for _ in 0..2 {
+        let .Some((_, a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+        assert l.take(dns_error(a, 2), 0) is .Waiting
+        assert l.take(dns_error(aaaa, 2), 0) is .NextTry
+    }
+    assert l.ask(d, 0) is .None
+}
+
+test "an answer too large for UDP is asked for again over TCP" {
+    let d = test_dns("nameserver 10.0.0.2\nnameserver 10.0.0.3\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    let .Some((first, a, aaaa)) = l.ask(d, 0) else { fail std.NotFound {} }
+    let cut = dns_error(a, 0)
+    cut[2] = cut[2] | 2
+    assert l.take(cut, 0) is .AskStream
+    let .Some((again, out)) = l.ask_stream(d, 0) else { fail std.NotFound {} }
+    assert again == first
+    assert out.len() == a.len() + aaaa.len() + 4
+    assert std.bytes.load_u16_be(out, 0).to_u64() == a.len() && out.view_range(2, 2 + a.len()) == a.view_of()
+    assert l.take(dns_a_answer(a), 0) is .Waiting
+    assert l.take(dns_error(aaaa, 0), 0) is .Done
+    assert l.addrs().len() == 1
+}
+
+test "a truncated answer that holds an address needs no TCP" {
+    let d = test_dns("nameserver 10.0.0.2\n", "")
+    let l = Lookup.new(d, "example.com", 0, [1, 2])
+    let .Some((_, a, _)) = l.ask(d, 0) else { fail std.NotFound {} }
+    let cut = dns_a_answer(a)
+    cut[2] = cut[2] | 2
+    assert l.take(cut, 0) is .Waiting
+    assert l.addrs().len() == 1
+}
+
+test "timeout retries are bounded, while definitive NXDOMAIN finishes" {
+    let one = test_dns("nameserver 10.0.0.2\n", "")
+    assert one.servers.len() == 1 && one.servers[0].text() == "10.0.0.2:53"
+    let l = Lookup.new(one, "slow.example", 0, [1, 2])
+    // Two EDNS rounds are sent to the configured resolver. A timeout advances
+    // rather than ending the lookup after the first 1.5-second window.
+    let .Some((first, _, _)) = l.ask(one, 0) else { fail std.NotFound {} }
+    assert first == one.servers[0] && l.expired() is .NextTry
+    let .Some((second, _, _)) = l.ask(one, DNS_TRY_NS) else { fail std.NotFound {} }
+    assert second == one.servers[0] && l.expired() is .NextTry
+    assert l.ask(one, DNS_TRY_NS * 2) is .None
+
+    let l = Lookup.new(one, "missing.example", 0, [3, 4])
+    let .Some((server, a, aaaa)) = l.ask(one, 0) else { fail std.NotFound {} }
+    assert server == one.servers[0]
+    assert l.take(dns_error(a, 3), 0) is .Waiting
+    assert l.take(dns_error(aaaa, 3), 0) is .Done
+    assert l.addrs().is_empty()
+}

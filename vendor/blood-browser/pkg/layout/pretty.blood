@@ -1,0 +1,75 @@
+namespace layout
+
+/// Balance up to six lines, or repair just the last four in pretty mode.
+priv struct Pretty { first:u32 = NONE, ends:[u32;5] = [NONE;5] }
+
+/// A short last word alone may justify reflow, not a short last line
+/// containing several words. Ordinary lines keep their greedy breaks.
+/// Stay on those breaks for mixed inlines, discretionary hyphens, floats,
+/// and paragraphs that need emergency breaks inside words.
+priv fn pretty_breaks(c:Ctx,k:Cont,q:Ifc,indent:f32,budget:u32,balance:bool) -> Pretty {
+    if q.to - q.from != 1 || q.bidi || k.w <= 0.0 || !k.w.is_finite() || indent != 0.0 { return Pretty {} }
+    let it = c.items[q.from]
+    if !(it.k is .Text) || !(c.ts[it.tx].ws is .Normal) || it.s1 - it.s0 < 2 || it.s1 - it.s0 > 4096 { return Pretty {} }
+    let used:f32 = 0.0
+    let lines:u32 = 1
+    let starts = [it.s0;4]
+    for i in it.s0..it.s1 {
+        let s = c.segs[i]
+        if s.w <= s.sp || s.w - s.sp > k.w || (i+1 < it.s1 && (s.brk != 1 || !balance && s.sp <= 0.0)) { return Pretty {} }
+        if used + s.w - s.sp > k.w + EPS {
+            starts[lines % 4] = i
+            lines += 1
+            if balance && lines > 6 { return Pretty {} }
+            used = 0.0
+        }
+        used += s.w
+    }
+    let orphan = it.s1 - 1
+    if lines < 2 || lines > budget { return Pretty {} }
+    if !balance && (it.s1-it.s0 < 4 || starts[(lines-1)%4] != orphan ||
+        (used - c.segs[orphan].sp) * 3.0 >= k.w) { return Pretty {} }
+    let count = if balance { lines } else { std.num.min(lines,4) }
+    let start = if balance { it.s0 } else { starts[(lines-count)%4] }
+    let words = it.s1 - start
+    if words > 128 { return Pretty {} }
+
+    // Retain the greedy line count. In balance mode minimize squared
+    // slack on *all* lines: minimizing just the longest leaves uneven
+    // tails. Pretty instead requires two final words but doesn't score
+    // the short line. Reconstruct the path via back pointers.
+    let stride = words+1
+    let cost = Vec.filled((stride * (count+1)).to_u64(),std.f32.INFINITY)
+    let prev = Vec.filled((stride * (count+1)).to_u64(),NONE)
+    cost[0] = 0.0
+    for line in 0..count {
+        for a in 0..words {
+            let sofar = cost[stride*line+a]
+            if !sofar.is_finite() { continue }
+            let width:f32 = 0.0
+            for b in a..words {
+                let s = c.segs[start+b]
+                width += s.w
+                let slack = k.w - (width - s.sp)
+                if slack < 0.0 - EPS { break }
+                let last = line+1 == count
+                if last && (b+1 != words || !balance && b == a) { continue }
+                if !last && (b+1 == words || !balance && b+2 >= words) { break }
+                let value = if last && !balance { sofar } else { sofar + slack * slack }
+                let key = stride*(line+1)+b+1
+                // Equal slack: leave the earlier line full and repair the tail.
+                if value <= cost[key] { cost[key] = value; prev[key] = a }
+            }
+        }
+    }
+    let out = Pretty { first:lines-count }
+    let at = words
+    let line = count
+    while line > 1 {
+        at = prev[stride*line+at]
+        if at == NONE || at == 0 { return Pretty {} }
+        out.ends[line-2] = start + at
+        line -= 1
+    }
+    out
+}

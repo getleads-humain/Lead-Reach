@@ -1,0 +1,129 @@
+/// Response pauses sit in front of Handle.next, not in the observer of a
+/// delivered Head. Thus a parser and a fetch promise cannot see an answer
+/// until the controller releases it. The wire and other requests keep moving.
+namespace net
+
+pub struct Paused {
+    pub head: Head
+    pub body: Vec<u8> = []
+    pub done: bool = false
+    pub stream: bool
+}
+
+pub struct Gate {
+    /// Whether this request expects Data (rather than a single Done).
+    pub armed: Map<u64, bool> = Map.new()
+    pub paused: Map<u64, Paused> = Map.new()
+    /// A canceled job still has events in the channel, up to and including
+    /// its terminal event. Cancel and Start are FIFO on the I/O thread.
+    priv discard: Set<u64> = Set.new()
+    priv ready: Vec<Event> = []
+    priv cursor: u64 = 0
+    priv buffered: u64 = 0
+}
+
+/// Let the original answer reach its consumer, optionally changing its head.
+pub fn Handle.resume_response(mut h: Handle, id: ReqId, change: Option<Head>) {
+    let .Some(r) = h.tap.gate.paused.remove(id.raw) else { return }
+    let Paused { head, body, stream, done } = move r
+    h.tap.gate.buffered -= body.len()
+    let answer = if change is .Some(c) { c.clone() } else { move head }
+    if !answer.hop.is_empty() { h.follow_hop(id, move answer); return }
+    h.tap.gate.ready.push(.Head { id, head: move answer })
+    if stream {
+        if !body.is_empty() { h.tap.gate.ready.push(.Data { id, bytes: move body }) }
+        if done { h.tap.gate.ready.push(.Done { id, bytes: [] }) }
+    } else if done { h.tap.gate.ready.push(.Done { id, bytes: move body }) }
+}
+
+/// Suppress the old answer before replacement, failure or a credential retry.
+pub fn Handle.drop_response(mut h: Handle, id: ReqId) {
+    let _ = h.tap.gate.armed.remove(id.raw)
+    let .Some(r) = h.tap.gate.paused.remove(id.raw) else { return }
+    h.tap.gate.buffered -= r.body.len()
+    if !r.done {
+        let _ = h.tap.gate.discard.insert(id.raw)
+        h.send(.Cancel(id))
+    }
+}
+
+priv fn gate_next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
+    if h.tap.gate.cursor < h.tap.gate.ready.len() {
+        let i = h.tap.gate.cursor
+        let e = std.mem.replace(mut h.tap.gate.ready[i], Event.UploadReady(WIRE))
+        h.tap.gate.cursor += 1
+        if h.tap.gate.cursor == h.tap.gate.ready.len() {
+            h.tap.gate.ready.clear()
+            h.tap.gate.cursor = 0
+        }
+        return .Some(move e)
+    }
+    let .Some(ev) = shaped_next(mut h, timeout_ns) else { return .None }
+    if ev is .Preflight(req) {
+        let _ = h.start(req.clone())
+        return .None
+    }
+    let id = match ev {
+        .Head { id, .. } | .Data { id, .. } | .Done { id, .. } | .Failed { id, .. } => id
+        _ => return .Some(move ev)
+    }
+    if h.tap.gate.discard.contains(id.raw) {
+        if ev is .Done | .Failed { let _ = h.tap.gate.discard.remove(id.raw) }
+        return .None
+    }
+    if ev is .Head { head, .. } {
+        if h.tap.gate.armed.remove(id.raw) is .Some(stream) {
+            h.tap.gate.paused.insert(id.raw, Paused { head: head.clone(), stream, done: !head.hop.is_empty() })
+            h.tap.notes.push(.Pause(id))
+            return .None
+        }
+        if !head.hop.is_empty() { h.follow_hop(id, head.clone()); return .None }
+    }
+    if ev is .Failed { kind: .ProxyAuth, message, .. } && h.tap.gate.armed.remove(id.raw).is_some() {
+        h.tap.notes.push(.ProxyPrompt { id, challenge: message.clone() })
+        return .None
+    }
+    if ev is .Failed {
+        let _ = h.tap.gate.armed.remove(id.raw)
+        if h.tap.gate.paused.remove(id.raw) is .Some(r) { h.tap.gate.buffered -= r.body.len() }
+        return .Some(move ev)
+    }
+    let .Some(i) = h.tap.gate.paused.index_of_opt(id.raw) else { return .Some(move ev) }
+    let done = ev is .Done
+    let bytes = match move ev {
+        .Data { bytes, .. } | .Done { bytes, .. } => move bytes
+        _ => return .None
+    }
+    if bytes.len() > 134_217_728 - h.tap.gate.buffered {
+        if done { h.tap.gate.paused.with_value_mut(i, { mut r => r.done = true }) }
+        h.drop_response(id)
+        return .Some(.Failed { id, kind: .TooLarge, message: "too many intercepted response bytes" })
+    }
+    h.tap.gate.buffered += bytes.len()
+    h.tap.gate.paused.with_value_mut(i, { mut r =>
+        r.body.push_bytes(bytes)
+        r.done = done
+    })
+    h.tap.notes.push(.Buffered(id))
+    .None
+}
+
+/// Reuse the consumer's ReqId. The client sees another request event and
+/// a fresh pause id; the loader still sees one head and one terminal event.
+pub fn Handle.follow_hop(mut h: Handle, id: ReqId, move head: Head) {
+    let next = head.hop.pop() catch { NotFound {} => return }
+    h.tap.notes.push(.Hop { id, head: move head })
+    tapped_start(mut h, id, move next)
+}
+
+/// A request paused before send has no job to cancel on the I/O thread.
+/// A paused response may already be complete there. In either case give
+/// bindings exactly one terminal event, and never send the held request.
+pub fn Handle.cancel(mut h: Handle, id: ReqId) {
+    if h.tap.mode != .Off && (h.withhold(id) || h.tap.gate.paused.contains(id.raw)) {
+        h.drop_response(id)
+        h.tap.gate.ready.push(.Failed { id, kind: .Aborted, message: "cancelled" })
+        return
+    }
+    h.send(.Cancel(id))
+}

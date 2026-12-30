@@ -1,0 +1,76 @@
+namespace net
+
+test "suffix exceptions, wildcards, tenants and two-level suffixes" {
+    assert site_of("x.y.co.uk") == "y.co.uk"
+    assert site_of("x.y.github.io") == "y.github.io"
+    assert site_of("a.b.c.ck") == "b.c.ck"
+    assert site_of("b.www.ck") == "www.ck"
+    assert site_of("a.b.co.jp") == "b.co.jp"
+    assert site_of("127.0.0.1") == "127.0.0.1"
+}
+
+test "cookie paths, suffixes, SameSite, HttpOnly, prefixes and Max-Age" {
+    let jar = Jar.new()
+    let u = std.url.parse("https://a.example.co.uk/foo/bar")?
+    for line in ["bad=1; Domain=co.uk", "a=1; Path=/; HttpOnly; SameSite=Strict", "b=2; Domain=example.co.uk; Secure; SameSite=None", "c=3; Max-Age=5", "__Host-x=a; Secure", "__Secure-y=b", "none=4; SameSite=None"] {
+        jar.set_line(u, line, .Http, .Same, true, 10)
+    }
+    jar.set_line(u, "a=changed; Path=/", .Script, .Same, false, 11)
+    assert jar.header(u, .Same, false, 11) == "b=2; c=3; a=1"
+    assert jar.header(u, .Same, false, 15, true) == "b=2"
+    assert jar.header(u, .Cross, false, 11) == "b=2"
+    assert jar.header(u, .Cross, true, 11) == "b=2; c=3"
+    assert jar.header(std.url.parse("https://b.example.co.uk/foo")?, .SameSite, false, 11) == "b=2"
+    assert jar.header(std.url.parse("https://b.example.co.uk/foobar")?, .SameSite, false, 11) == ""
+    jar.set_line(u, "b=x; Domain=example.co.uk; Expires=Thu, 01-Jan-1970 00:00:00 GMT", .Http, .Same, true, 20)
+    assert jar.all(30).len() == 1
+}
+
+test "cookies without a name, odd dates and ages, Partitioned" {
+    let u = std.url.parse("https://a.test/x")?
+    let past = ["Jan 1970 01 00:00:00", "Thursday, 1 January 1970 0:0:0 UTC", "Thu, 01-Jan-70 00:00:01 GMT", "Thu, 01 Jan 1600 00:00:00 GMT", "Thu Jan  1 00:00:00 1970"]
+    for d in past {
+        let jar = Jar.new()
+        jar.set_line(u, "a=1; Expires=$d", .Http, .Same, true, 1000)
+        assert jar.header(u, .Same, false, 1000) == ""
+    }
+    let jar = Jar.new()
+    for line in ["alone", "=other", "=", "=__Host-x=1", "a=1; Expires=01 Jan 1970", "b=1; Expires=Thu, 01 Jan 1970 25:00:00 GMT", "c=1; Max-Age=-99999999999999999999", "d=1; Max-Age=99999999999999999999", "e=1; Partitioned"] {
+        jar.set_line(u, line, .Http, .Same, true, 1000)
+    }
+    // There is one cookie without a name, and the later one is it.
+    assert jar.header(u, .Same, false, 1000) == "other; a=1; b=1; d=1"
+}
+
+test "partitioned cookies cannot replace or escape the top-level schemeful site" {
+    let jar = Jar.new()
+    let url = std.url.parse("https://cdn.example.net/")?
+    let a = "https://shop.example.co.uk:443"
+    let b = "https://other.example.org"
+    let attrs = "; Secure; SameSite=None; Partitioned"
+    jar.set_line(url,"id=shared; Secure; SameSite=None",.Http,.Cross,false,10,a)
+    jar.set_line(url,"id=one$attrs",.Http,.Cross,false,10,a)
+    jar.set_line(url,"id=two$attrs",.Script,.Same,false,10,b)
+    jar.set_line(url,"id=bad; Partitioned",.Http,.Same,false,10,a)
+    jar.set_line(url,"id=opaque$attrs",.Script,.Same,false,10,"about:blank")
+    assert jar.all(11).len() == 3
+    assert jar.header(url,.Cross,false,11,false,"https://news.example.co.uk") == "id=shared; id=one"
+    assert jar.header(url,.Same,false,11,true,b) == "id=shared; id=two"
+    assert jar.header(url,.Cross,false,11,false,"http://shop.example.co.uk") == "id=shared"
+    assert jar.header(url,.Cross,false,11) == "id=shared"
+    jar.set_line(url,"id=deleted$attrs; Max-Age=0",.Http,.Cross,false,12,b)
+    assert jar.header(url,.Cross,false,12,false,b) == "id=shared"
+    assert jar.header(url,.Cross,false,12,false,a) == "id=shared; id=one"
+}
+
+test "the ancestor bit separates frame and first party cookies with the same site key" {
+    let jar = Jar.new()
+    let url = std.url.parse("https://cdn.example.net/")?
+    let site = "https://shop.example.org"
+    let attrs = "; Secure; SameSite=None; Partitioned"
+    jar.set_line(url,"key=top$attrs",.Http,.Cross,false,10,site,false)
+    jar.set_line(url,"key=embedded$attrs",.Script,.Same,false,10,site,true)
+    assert jar.header(url,.Same,false,11,true,site,true) == "key=embedded"
+    assert jar.header(url,.Cross,false,11,false,site,false) == "key=top"
+    assert jar.all(11).len() == 2
+}

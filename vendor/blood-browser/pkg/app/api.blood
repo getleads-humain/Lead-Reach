@@ -1,0 +1,629 @@
+/// The service's request and response bodies: JSON or a query string into a `Job`, an `Output` into
+/// JSON. The command line shares the checks for URLs, headers, cookies and actions.
+namespace app
+
+/// What the caller got wrong or what failed, ready to send.
+pub struct ApiError { pub status: u16, pub code: str, pub message: str }
+
+pub struct ApiRequest {
+    pub job: Job
+    /// "" for none: nothing is kept after the request.
+    pub session: str = ""
+    /// Answer with a JSON object rather than the content itself.
+    pub json: bool = false
+}
+
+pub const MAX_SIDE: u64 = 16_384
+/// Device pixels in one viewport: 8192 × 8192.
+pub const MAX_PIXELS: f64 = 67_108_864.0
+
+priv fn bad(message: str) -> ApiError { ApiError { status: 400, code: "bad_request", message: base.own(message) } }
+
+/// The names a request body or query may use, for error messages.
+const FIELDS: [str; 61] = [
+    "url", "html", "json", "session", "timeout_ms", "settle_ms", "wait_until", "wait_for", "wait_function", "delay_ms", "advance_ms", "actions", "outputs"
+    "paper", "margin", "landscape", "print_background", "header_footer", "tagged_pdf", "page_ranges"
+    "width", "height", "scale", "viewport", "dark", "reduced_motion", "print_media", "javascript"
+    "format", "text_aa", "fixed_font", "quality", "full_page", "selector", "clip", "transparent", "animations", "main_only", "prefer_markdown", "links", "images"
+    "script", "spec", "user_agent", "language", "headers", "header", "cookies", "cookie", "proxy", "no_proxy", "insecure"
+    "http2", "block", "block_hosts", "timings", "wait_selector", "source", "clock_ms", "seed", "timezone"
+]
+
+/// Edits between two short names, or 9 when they are clearly different.
+priv fn distance(a: str, b: str) -> u64 {
+    if a.len() > 24 || b.len() > 24 { return 9 }
+    let row: Vec<u64> = []
+    for j in 0..b.len() + 1 { row.push(j) }
+    for i in 0..a.len() {
+        let diag = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let up = row[j + 1]
+            let cost: u64 = if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            row[j + 1] = std.num.min(std.num.min(row[j] + 1, up + 1), diag + cost)
+            diag = up
+        }
+    }
+    row[b.len()]
+}
+
+priv fn unknown_field(name: str) -> ApiError {
+    let shown: str = base.own(name[0..name.floor_char_boundary(std.num.min(name.len(), 40))])
+    let best: str = ""
+    let score: u64 = 3
+    for f in FIELDS {
+        let d = distance(name, f)
+        if d < score { score = d; best = f.clone() }
+    }
+    if best.len() > 0 { bad("unknown field \"$shown\"; did you mean \"$best\"?") } else { bad("unknown field \"$shown\"; see /openapi.json for the ones there are") }
+}
+
+// ── Reading values. A query string holds only text, so `loose` also reads numbers and booleans from it ──
+
+priv fn want_str(name: str, v: std.json.Value) -> str fails { ApiError } {
+    v.as_str() ?? fail bad("\"$name\" must be a string")
+}
+
+priv fn want_bool(name: str, v: std.json.Value, loose: bool) -> bool fails { ApiError } {
+    if v is .Bool { value } { return value }
+    if loose && v is .Str { value } {
+        if value == "" || value == "1" || value == "true" || value == "yes" { return true }
+        if value == "0" || value == "false" || value == "no" { return false }
+    }
+    fail bad("\"$name\" must be true or false")
+}
+
+priv fn want_f64(name: str, v: std.json.Value, loose: bool, lo: f64, hi: f64) -> f64 fails { ApiError } {
+    let n: Option<f64> = if loose { (try std.num.parse_f64(v.as_str() ?? "")).ok() } else { v.as_f64() }
+    if n is .Some(x) && x >= lo && x <= hi { return x }
+    fail bad("\"$name\" must be a number from $lo to $hi")
+}
+
+priv fn want_u64(name: str, v: std.json.Value, loose: bool, lo: u64, hi: u64) -> u64 fails { ApiError } {
+    let n: Option<u64> = if loose { (try std.num.parse_u64(v.as_str() ?? "")).ok() } else { v.as_u64() }
+    if n is .Some(x) && x >= lo && x <= hi { return x }
+    fail bad("\"$name\" must be a whole number from $lo to $hi")
+}
+
+/// A list of strings; a query string may separate them with commas.
+priv fn want_list(name: str, v: std.json.Value, loose: bool) -> Vec<str> fails { ApiError } {
+    let out: Vec<str> = []
+    match v {
+        .List { items } => { for i in 0..items.len() { out.push(want_str(name, items[i])?) } }
+        .Str { value } => {
+            if !loose { fail bad("\"$name\" must be a list of strings") }
+            for p in value.split(",") { if p.trim().len() > 0 { out.push(base.own(p.trim())) } }
+        }
+        _ => fail bad("\"$name\" must be a list of strings")
+    }
+    out
+}
+
+// ── Checks shared with the command line ─────────────────────────────────────────────────────
+
+/// `host` without its port, in lower case.
+pub fn host_only(host: str) -> str {
+    let end = if host.starts_with("[") { (host.find("]") ?? host.len() - 1) + 1 } else { host.find(":") ?? host.len() }
+    base.own(host[0..end]).ascii_lower_str()
+}
+
+pub fn is_loopback_name(host: str) -> bool {
+    let h = host_only(host)
+    h == "localhost" || h.ends_with(".localhost") || h == "[::1]" || (h.starts_with("127.") && (try std.sys.Ipv4Addr.parse(h)).is_ok())
+}
+
+/// An origin as `--allow-origin` takes it, in the form requests are compared with.
+pub fn exact_origin(text: str) -> str fails { ApiError } {
+    let site = std.url.parse(text) ?? fail bad("Expected an exact origin, such as https://shop.example")
+    if !(site.scheme is "http" | "https" | "ws" | "wss") || !site.userinfo.is_empty() || site.path != "/" || site.query.is_some() || site.fragment.is_some() {
+        fail bad("Use an exact origin without credentials, path, query or fragment.")
+    }
+    site.origin()
+}
+
+/// The scheme of `url` in lower case, "" when it has none. `example.com:8080` has none.
+pub fn scheme_of(url: str) -> str {
+    let at = url.find(":") ?? 0
+    if at == 0 { return "" }
+    let s = base.own(url[0..at]).ascii_lower_str()
+    if url[at..].starts_with("://") { return s }
+    if s == "data" || s == "about" || s == "file" || s == "javascript" || s == "mailto" || s == "blob" || s == "view-source" { return s }
+    ""
+}
+
+/// The URL to load for what a person typed: `https://` in front when there is no scheme, `http://`
+/// for this machine.
+pub fn tidy_url(text: str) -> str fails { ApiError } {
+    let t: str = base.own(text.trim())
+    if t.len() == 0 { fail ApiError { status: 400, code: "bad_url", message: "the URL is empty" } }
+    if t.len() > 2_097_152 { fail ApiError { status: 400, code: "bad_url", message: "the URL is longer than 2 MiB" } }
+    for c in octets(t) { if c < 32 || c == 127 { fail bad("control character in a URL") } }
+    let s = scheme_of(t)
+    if s == "http" || s == "https" || s == "file" || s == "data" { return t }
+    if s == "about" {
+        if t.ascii_lower_str() == "about:blank" { return t }
+        fail ApiError { status: 400, code: "bad_url", message: "about:blank is the only about: page" }
+    }
+    if s != "" { fail ApiError { status: 400, code: "bad_url", message: "can't open $s: URLs, only http, https, data and file" } }
+    if t.starts_with("//") { return "https:$t" }
+    let host_end = t.len()
+    for i in 0..t.len() { let c = t.byte(i); if c == '/' || c == '?' || c == '#' { host_end = i; break } }
+    let host: str = base.own(t[0..host_end])
+    if is_loopback_name(host) || host_only(host) == "0.0.0.0" { "http://$t" } else { "https://$t" }
+}
+
+/// `scheme://host` of a URL, for logs: no user, path or query, any of which can hold a secret.
+pub fn origin_for_log(url: str) -> str {
+    let s = scheme_of(url)
+    if s != "http" && s != "https" { return if s == "" { "" } else { "$s:" } }
+    let start = s.len() + 3
+    if start > url.len() { return "$s:" }
+    let end = url.len()
+    for i in start..url.len() { let c = url.byte(i); if c == '/' || c == '?' || c == '#' || c == '\\' { end = i; break } }
+    let at = start
+    for i in start..end { if url.byte(i) == '@' { at = i + 1 } }
+    if end - at > 255 { end = url.floor_char_boundary(at + 255) }
+    header_safe("$s://${url[at..end]}")
+}
+
+/// A header the caller may add. The ones that frame the request are ours.
+pub fn header_pair(name: str, value: str) -> Pair fails { ApiError } {
+    let n: str = base.own(name.trim())
+    if !is_token(n) { fail bad("\"${header_safe(n)}\" isn't a header name") }
+    for refused in ["host", "content-length", "transfer-encoding", "connection", "upgrade", "te", "trailer", "keep-alive", "proxy-connection"] {
+        if same_name(n, refused) { fail bad("the $n header can't be set") }
+    }
+    for c in octets(value) { if (c < ' ' && c != '\t') || c == 127 { fail bad("the $n header has a control character in it") } }
+    Pair { name: n, value: base.own(value.trim()) }
+}
+
+/// `Name: value`, as curl's `-H` takes it.
+pub fn header_line(line: str) -> Pair fails { ApiError } {
+    let at = line.find(":") ?? fail bad("a header is written \"Name: value\"")
+    header_pair(line[0..at], line[at + 1..])?
+}
+
+pub struct CookieSpec {
+    pub name: str, pub value: str
+    pub domain: str = "", pub path: str = "", pub url: str = ""
+    pub secure: bool = false, pub http_only: bool = false, pub same_site: str = ""
+    /// Unix seconds; 0 for a session cookie.
+    pub expires: i64 = 0
+}
+
+priv fn cookie_part_ok(s: str) -> bool {
+    for c in octets(s) { if c < ' ' || c == 127 || c == ';' { return false } }
+    true
+}
+
+/// The `Set-Cookie` line and URL a `Job` carries.
+pub fn cookie_pair(c: CookieSpec) -> Pair fails { ApiError } {
+    if c.name.len() == 0 || c.name.contains("=") || !cookie_part_ok(c.name) { fail bad("a cookie needs a name without \"=\", \";\" or control characters") }
+    for part in [c.value.clone(), c.domain.clone(), c.path.clone(), c.same_site.clone()] {
+        if !cookie_part_ok(part) { fail bad("the cookie \"${c.name}\" has \";\" or a control character in it") }
+    }
+    let line: str = "${c.name}=${c.value}"
+    let url: str = c.url.clone()
+    if c.domain.len() > 0 {
+        let host: str = if c.domain.starts_with(".") { base.own(c.domain[1..]) } else { c.domain.clone() }
+        if url == "" { url = if c.secure { "https://$host/" } else { "http://$host/" } }
+        // A leading dot asks for subdomains too, as in cookie files. Without it the cookie is the host's own.
+        if c.domain.starts_with(".") { line.push("; Domain=$host") }
+    }
+    line.push(if c.path.len() > 0 { "; Path=${c.path}" } else { "; Path=/" })
+    if c.secure { line.push("; Secure") }
+    if c.http_only { line.push("; HttpOnly") }
+    if c.same_site.len() > 0 { line.push("; SameSite=${c.same_site}") }
+    if c.expires > 0 { line.push("; Expires=${http_date(c.expires)}") }
+    Pair { name: move url, value: move line }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `Thu, 01 Jan 1970 00:00:00 GMT`.
+pub fn http_date(unix: i64) -> str {
+    let secs = std.num.clamp(unix, 0, 253_402_300_799)
+    let d = std.time.civil_from_days(secs / 86_400)
+    let left = (secs % 86_400).to_u64()
+    let day = std.time.weekday_short(std.time.weekday(d))
+    let month = std.time.month_short(d.month)
+    "$day, ${two(d.day.to_u64())} $month ${d.year} ${two(left / 3600)}:${two(left / 60 % 60)}:${two(left % 60)} GMT"
+}
+
+// ── The request ─────────────────────────────────────────────────────────────────────────────
+
+priv fn read_cookie(name: str, v: std.json.Value) -> Pair fails { ApiError } {
+    let .Object { keys, values } = v else { fail bad("each of \"$name\" must be an object with \"name\" and \"value\"") }
+    let c = CookieSpec { name: "", value: "" }
+    for i in 0..keys.len() {
+        let k: str = keys[i].clone()
+        let x: view std.json.Value = values[i]
+        match k {
+            "name" => c.name = want_str("cookies.name", x)?
+            "value" => c.value = want_str("cookies.value", x)?
+            "domain" => c.domain = want_str("cookies.domain", x)?
+            "path" => c.path = want_str("cookies.path", x)?
+            "url" => c.url = want_str("cookies.url", x)?
+            "secure" => c.secure = want_bool("cookies.secure", x, false)?
+            "http_only" | "httpOnly" => c.http_only = want_bool("cookies.http_only", x, false)?
+            "same_site" | "sameSite" => c.same_site = want_str("cookies.same_site", x)?
+            "expires" => { if x.as_f64() is .Some(t) && t > 0.0 && t < 1.0e15 { c.expires = t.to_i64() } }
+            _ => fail bad("unknown field \"${header_safe(k)}\" in a cookie")
+        }
+    }
+    cookie_pair(c)?
+}
+
+/// `{"click": "#go"}`, `{"type": "#q", "text": "hi"}`, `{"fill": "#q", "value": "hi"}`, `{"press": "Enter"}`,
+/// `{"check": "#agree", "checked": true}`, `{"wait_for": ".done"}`, `{"wait_function": "window.ready"}`,
+/// `{"delay_ms": 100}` or `{"evaluate": "..."}`.
+priv fn read_action(v: std.json.Value) -> Action fails { ApiError } {
+    if v is .Object { keys, .. } && keys.len() > 0 {
+        let k: str = keys[0].clone()
+        if v.get_view("fill") is .Some(sel) {
+            if keys.len() == 2 && v.get_view("value") is .Some(value) {
+                return .Fill { selector: want_str("fill", sel)?, value: want_str("value", value)? }
+            }
+            fail bad("fill requires a selector and value")
+        }
+        if v.get_view("check") is .Some(sel) {
+            if keys.len() == 1 { return .Check { selector: want_str("check", sel)?, checked: true } }
+            if keys.len() == 2 && v.get_view("checked") is .Some(on) {
+                return .Check { selector: want_str("check", sel)?, checked: want_bool("checked", on, false)? }
+            }
+            fail bad("check takes a selector and, to uncheck, \"checked\": false")
+        }
+        if k == "select" || k == "value" {
+            if keys.len() == 2 && v.get_view("select") is .Some(sel) && v.get_view("value") is .Some(value) {
+                return .Select { selector: want_str("select", sel)?, value: want_str("value", value)? }
+            }
+            fail bad("select requires a selector and value")
+        }
+        if k == "type" || k == "text" {
+            let (.Some(sel), .Some(text)) = (v.get_view("type"), v.get_view("text")) else { fail bad("a \"type\" action needs \"text\" too") }
+            if keys.len() == 2 { return .Type { selector: want_str("type", sel)?, text: want_str("text", text)? } }
+        } else if keys.len() == 1 && v.get_view(k) is .Some(x) {
+            match k {
+                "hover" => return .Hover(want_str(k, x)?)
+                "scroll" => return scroll_action(x)?
+                "click" => return .Click { selector: want_str(k, x)? }
+                "press" => return .Press { key: want_str(k, x)? }
+                "wait_for" | "wait-for" => return .WaitFor { selector: want_str(k, x)? }
+                "wait_function" | "wait-function" => return .WaitFunction { source: want_str(k, x)? }
+                "delay_ms" => return .Delay { ms: want_u64(k, x, false, 0, 600_000)? }
+                "evaluate" => return .Evaluate { source: want_str(k, x)? }
+                _ => ()
+            }
+        }
+    }
+    fail bad("each action is an object with one of select, hover, scroll, \"click\", \"type\" and \"text\", \"fill\" and \"value\", \"press\", \"check\", \"wait_for\", \"wait_function\", \"delay_ms\" or \"evaluate\"")
+}
+
+priv const BLOCKABLE: [str; 5] = ["image", "font", "style", "script", "media"]
+
+pub fn block_type(name: str) -> str fails { ApiError } {
+    let n = name.ascii_lower_str()
+    let one: str = if n.ends_with("s") && n.len() > 1 { base.own(n[0..n.len() - 1]) } else { n.clone() }
+    for b in BLOCKABLE { if one == b { return one } }
+    if n == "css" || n == "stylesheet" || n == "stylesheets" { return "style" }
+    if n == "js" || n == "javascript" { return "script" }
+    fail bad("can't block \"${header_safe(n)}\"; choose from image, font, style, script and media")
+}
+
+pub fn read_until(text: str) -> Until fails { ApiError } {
+    match text.ascii_lower_str() {
+        "settled" => .Settled
+        "settled-virtual" => .SettledVirtual
+        "load" => .Load
+        "domcontentloaded" | "dom" => .DomReady
+        "networkidle" | "network_idle" | "networkidle0" => .NetworkIdle
+        "networkidle2" => .NetworkIdle2
+        _ => fail bad("\"wait_until\" is one of settled, settled-virtual, load, domcontentloaded, networkidle0 and networkidle2")
+    }
+}
+
+pub fn read_format(text: str) -> ImageFormat fails { ApiError } {
+    match text.ascii_lower_str() {
+        "png" => .Png
+        "jpeg" | "jpg" => .Jpeg
+        _ => fail bad("\"format\" is png or jpeg")
+    }
+}
+
+pub fn session_ok(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 { return false }
+    for c in octets(name) { if !is_token_byte(c) { return false } }
+    true
+}
+
+priv fn read_clip(v: std.json.Value) -> ClipRect fails { ApiError } {
+    let r = ClipRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let .Object { keys, values } = v else { fail bad("\"clip\" is an object with x, y, width and height") }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "x" => r.x = want_f64("clip.x", values[i], false, 0.0, 1.0e7)?
+            "y" => r.y = want_f64("clip.y", values[i], false, 0.0, 1.0e7)?
+            "width" => r.w = want_f64("clip.width", values[i], false, 0.0, MAX_SIDE.to_f64())?
+            "height" => r.h = want_f64("clip.height", values[i], false, 0.0, MAX_SIDE.to_f64())?
+            _ => fail bad("\"clip\" is an object with x, y, width and height")
+        }
+    }
+    r
+}
+
+/// Sets one field of the request from JSON, or from a query string when `loose`.
+priv fn set_field(mut r: ApiRequest, name: str, v: std.json.Value, loose: bool) fails { ApiError } {
+    if v is .Null { return }
+    match name {
+        "url" => r.job.url = tidy_url(want_str(name, v)?)?
+        "html" => r.job.html = .Some(want_str(name, v)?)
+        "json" => r.json = want_bool(name, v, loose)?
+        "session" => {
+            r.session = want_str(name, v)?
+            if !session_ok(r.session) { fail bad("\"session\" is up to 128 letters, digits and -_.~") }
+        }
+        "settle_ms" => r.job.settle_ms = want_u64(name, v, loose, 1, 3_600_000)?
+        "timeout_ms" => r.job.timeout_ms = want_u64(name, v, loose, 1, 3_600_000)?
+        "wait_until" => r.job.until = read_until(want_str(name, v)?)?
+        "wait_for" | "wait_selector" => r.job.wait_selector = want_str(name, v)?
+        "wait_function" => r.job.wait_function = want_str(name, v)?
+        "advance_ms" => r.job.advance_ms = want_u64(name, v, loose, 0, 600_000)?
+        "delay_ms" => r.job.delay_ms = want_u64(name, v, loose, 0, 600_000)?
+        "clock_ms" => r.job.clock_ms = want_f64(name, v, loose, 0.0, 8.0e15)?
+        "seed" => r.job.seed = want_str(name, v)?
+        "timezone" => r.job.timezone = want_str(name, v)?
+        "outputs" => {
+            let .List { items } = v else { fail bad("outputs must be an array") }
+            if items.len() == 0 || items.len() > 5 { fail bad("choose one to five outputs") }
+            r.job.outputs = []
+            for i in 0..items.len() { add_output(mut r.job, want_str("outputs", items[i])?)? }
+        }
+        "actions" => {
+            let .List { items } = v else { fail bad("\"actions\" is a list, and only a JSON body can hold one") }
+            if items.len() > 1000 { fail bad("more than 1000 actions") }
+            r.job.actions = []
+            for i in 0..items.len() { r.job.actions.push(read_action(items[i])?) }
+        }
+        "width" => r.job.width = want_u64(name, v, loose, 1, MAX_SIDE)?.to_u32()
+        "height" => r.job.height = want_u64(name, v, loose, 1, MAX_SIDE)?.to_u32()
+        "scale" => r.job.scale = want_f64(name, v, loose, 0.1, 8.0)?
+        "viewport" => {
+            let .Object { keys, values } = v else { fail bad("\"viewport\" is an object with width, height and scale") }
+            for i in 0..keys.len() {
+                match keys[i] {
+                    "width" => r.job.width = want_u64("viewport.width", values[i], false, 1, MAX_SIDE)?.to_u32()
+                    "height" => r.job.height = want_u64("viewport.height", values[i], false, 1, MAX_SIDE)?.to_u32()
+                    "scale" => r.job.scale = want_f64("viewport.scale", values[i], false, 0.1, 8.0)?
+                    _ => fail bad("\"viewport\" is an object with width, height and scale")
+                }
+            }
+        }
+        "fixed_font" => {
+            let font = want_str(name, v)?
+            if font.len() > 256 { fail bad("fixed_font exceeds 256 bytes") }
+            r.job.fixed_font = font.trim()
+        }
+        "text_aa" => r.job.lcd_text = match want_str(name, v)? {
+            "grayscale" => false, "lcd" => true
+            _ => fail bad("text_aa is grayscale or lcd")
+        }
+        "dark" => r.job.dark = want_bool(name, v, loose)?
+        "reduced_motion" => r.job.reduced_motion = want_bool(name, v, loose)?
+        "paper" => r.job.paper = want_str(name,v)?
+        "margin" => r.job.margin = want_str(name,v)?
+        "page_ranges" => r.job.page_ranges = want_str(name,v)?
+        "landscape" => r.job.landscape = want_bool(name,v,loose)?
+        "print_background" => r.job.print_background = want_bool(name,v,loose)?
+        "header_footer" => r.job.header_footer = want_bool(name,v,loose)?
+        "tagged_pdf" => r.job.tagged_pdf = want_bool(name,v,loose)?
+        "print_media" => r.job.print_media = want_bool(name, v, loose)?
+        "javascript" => r.job.scripts = want_bool(name, v, loose)?
+        "format" if r.job.what is .Tables => r.job.csv = match want_str(name, v)? {
+            "csv" => true, "json" => false, _ => fail bad("table format is csv or json")
+        }
+        "format" => r.job.format = read_format(want_str(name, v)?)?
+        "quality" => r.job.quality = want_u64(name, v, loose, 1, 100)?.to_u32()
+        "full_page" => r.job.full_page = want_bool(name, v, loose)?
+        "selector" => r.job.selector = want_str(name, v)?
+        "clip" => r.job.clip = .Some(read_clip(v)?)
+        "transparent" => r.job.transparent = want_bool(name, v, loose)?
+        "animations" => {
+            let how = want_str(name, v)?
+            if !(how is "run" | "finish" | "freeze") { fail bad("\"animations\" is run, finish or freeze") }
+            r.job.animations = move how
+        }
+        "prefer_markdown" => r.job.prefer_markdown = want_bool(name, v, loose)?
+        "main_only" => r.job.main_only = want_bool(name, v, loose)?
+        "links" => r.job.links = want_bool(name, v, loose)?
+        "images" => r.job.images = want_bool(name, v, loose)?
+        "script" | "source" => r.job.source = want_str(name, v)?
+        "spec" => r.job.spec = if v is .Str { value } { value.clone() } else { v.encode() }
+        "user_agent" => r.job.user_agent = header_pair("user-agent", want_str(name, v)?)?.value
+        "language" => r.job.accept_language = header_pair("accept-language", want_str(name, v)?)?.value
+        "headers" => {
+            let .Object { keys, values } = v else { fail bad("\"headers\" is an object of names and values") }
+            for i in 0..keys.len() { r.job.headers.push(header_pair(keys[i], want_str("headers", values[i])?)?) }
+        }
+        "header" => {
+            if !loose { fail unknown_field(name) }
+            r.job.headers.push(header_line(want_str(name, v)?)?)
+        }
+        "cookies" => match v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() { r.job.cookies.push(cookie_pair(CookieSpec { name: keys[i].clone(), value: want_str("cookies", values[i])? })?) }
+            }
+            .List { items } => { for i in 0..items.len() { r.job.cookies.push(read_cookie(name, items[i])?) } }
+            _ => fail bad("\"cookies\" is an object of names and values, or a list of objects")
+        }
+        "cookie" => {
+            if !loose { fail unknown_field(name) }
+            r.job.cookies.push(cookie_text(want_str(name, v)?)?)
+        }
+        "proxy" => r.job.proxy = check_proxy(want_str(name, v)?)?
+        "no_proxy" => r.job.no_proxy = want_list(name, v, loose)?
+        "insecure" => r.job.insecure = want_bool(name, v, loose)?
+        "http2" => r.job.http2 = want_bool(name, v, loose)?
+        "block" => { r.job.block = []; for b in want_list(name, v, loose)? { r.job.block.push(block_type(b)?) } }
+        "block_hosts" => r.job.block_hosts = want_list(name, v, loose)?
+        "timings" => r.job.timings = want_bool(name, v, loose)?
+        _ => fail unknown_field(name)
+    }
+}
+
+/// `name=value`, as curl's `-b` takes it.
+pub fn cookie_text(text: str) -> Pair fails { ApiError } {
+    let at = text.find("=") ?? fail bad("a cookie is written name=value")
+    cookie_pair(CookieSpec { name: base.own(text[0..at].trim()), value: base.own(text[at + 1..].trim()) })?
+}
+
+/// A proxy URL with its default scheme filled in, or why it can't be used. Never repeats the
+/// password in a message.
+pub fn check_proxy(text: str) -> str fails { ApiError } {
+    let t: str = base.own(text.trim())
+    if t == "" { return "" }
+    let s = scheme_of(t)
+    if s == "" && !t.contains("://") { t = "http://$t" } else if s != "http" && s != "https" && s != "socks5" && s != "socks5h" {
+        fail bad("a proxy is an http://, https://, socks5:// or socks5h:// URL")
+    }
+    let o = origin_for_proxy(t)
+    if o.len() == 0 { fail bad("the proxy URL has no host") }
+    let _ = net.parse_proxy(t) ?? fail bad("invalid proxy URL")
+    t
+}
+
+/// The host and port of a proxy URL.
+pub fn origin_for_proxy(url: str) -> str {
+    let start = (url.find("://") ?? return "") + 3
+    let end = url.find_from("/", start) ?? url.len()
+    let at = start
+    for i in start..end { if url.byte(i) == '@' { at = i + 1 } }
+    base.own(url[at..end])
+}
+
+pub fn what_of(name: str) -> Option<What> {
+    match name {
+        "render" => .Some(.Render), "screenshot" => .Some(.Screenshot), "markdown" => .Some(.Markdown), "html" => .Some(.Html), "text" => .Some(.Text)
+        "links" => .Some(.Links), "metadata" => .Some(.Metadata), "extract" => .Some(.Extract), "tables" => .Some(.Tables)
+        "evaluate" | "eval" => .Some(.Evaluate), "pdf" => .Some(.Pdf)
+        _ => .None
+    }
+}
+
+/// Checks that hold however the job was written.
+pub fn check_job(j: Job) fails { ApiError } {
+    if j.url == "" && j.html.is_none() { fail bad("\"url\" or \"html\" is needed") }
+    if !j.outputs.is_empty() && !(j.what is .Render) { fail bad("outputs requires render") }
+    if (j.what is .Evaluate || j.outputs.contains(.Evaluate)) && j.source == "" { fail bad("\"script\" is needed: the JavaScript to evaluate") }
+    if j.prefer_markdown && !(j.what is .Markdown) { fail bad("prefer_markdown requires markdown") }
+    if j.what is .Extract && j.spec == "" { fail bad("\"spec\" is needed: what to extract") }
+    if j.width.to_f64() * j.height.to_f64() * j.scale * j.scale > MAX_PIXELS { fail bad("the viewport is larger than 67 megapixels") }
+}
+
+/// A request body or, when `body` is empty, a query string.
+pub fn read_request(what: What, body: [u8], query: str) -> ApiRequest fails { ApiError } {
+    let r = ApiRequest { job: Job { what, native_depth: NATIVE_DEPTH } }
+    let at: u64 = 0
+    while at < query.len() {
+        let p = std.url.next_param(query, mut at) catch {
+            std.NotFound { .. } => break
+            std.Malformed { .. } => fail bad("the query string isn't properly encoded")
+        }
+        if p.key == "" { continue }
+        set_field(mut r, p.key, .Str { value: p.value.clone() }, true)?
+    }
+    if body.len() > 0 {
+        let v = std.json.decode_value_bytes(body, 64) catch {
+            std.json.Bad { .. } => fail bad("the body isn't valid JSON")
+        }
+        let .Object { keys, values } = v else { fail bad("the body must be a JSON object") }
+        for i in 0..keys.len() { set_field(mut r, keys[i], values[i], false)? }
+    }
+    check_job(r.job)?
+    r
+}
+
+// ── The answer ──────────────────────────────────────────────────────────────────────────────
+
+/// A stable name for a failure, for programs to match on.
+pub fn fail_code(k: FailKind) -> str {
+    match k {
+        .None => "ok", .BadJob => "bad_request", .BadUrl => "bad_url", .Dns => "dns_failed", .Connect => "connect_failed"
+        .Tls => "tls_failed", .Proxy => "proxy_failed", .Protocol => "protocol_error", .Timeout => "timeout", .TooLarge => "too_large"
+        .TooManyRedirects => "too_many_redirects", .Blocked => "blocked", .NotFound => "not_found", .NoSuchElement => "no_such_element"
+        .Script => "script_error", .Unsupported => "unsupported", .Internal => "internal"
+    }
+}
+
+/// 4xx for what the caller can fix, 502 when the site or the way to it failed, 504 for time.
+pub fn fail_status(k: FailKind) -> u16 {
+    match k {
+        .None => 200, .BadJob | .BadUrl => 400, .Blocked => 403, .NotFound => 404, .NoSuchElement | .Script => 422
+        .Dns | .Connect | .Tls | .Proxy | .Protocol | .TooLarge | .TooManyRedirects => 502, .Timeout => 504
+        .Unsupported => 501, .Internal => 500
+    }
+}
+
+priv fn put_json_str(mut b: std.bytes.Bytes, s: str) { b.push_str(std.json.encode<str>(s)) }
+
+pub fn error_body(code: str, message: str, request_id: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":{\"code\":")
+    put_json_str(mut b, code)
+    b.push_str(",\"message\":")
+    put_json_str(mut b, message)
+    b.push_str("}")
+    if request_id.len() > 0 {
+        b.push_str(",\"request_id\":")
+        put_json_str(mut b, request_id)
+    }
+    b.push_str("}\n")
+    b
+}
+
+pub fn is_json_type(t: str) -> bool { t.starts_with("application/json") }
+pub fn is_text_type(t: str) -> bool { t.starts_with("text/") }
+
+/// An output as one JSON object on one line. The content is `data` when it's JSON itself, `content`
+/// when it's text and `base64` when it's neither.
+pub fn output_json(o: Output, request_id: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(o.body.len() + o.body.len() / 2 + 512)
+    b.push_str("{\"url\":")
+    put_json_str(mut b, o.url)
+    b.push_str(",\"status\":")
+    b.push_u64(o.status.to_u64())
+    b.push_str(",\"title\":")
+    put_json_str(mut b, o.title)
+    b.push_str(",\"content_type\":")
+    put_json_str(mut b, o.content_type)
+    if o.width > 0 {
+        b.push_str(",\"width\":${o.width},\"height\":${o.height}")
+    }
+    if is_json_type(o.content_type) && o.body.len() > 0 {
+        b.push_str(",\"data\":")
+        b.push_bytes(o.body)
+    } else if is_text_type(o.content_type) {
+        b.push_str(",\"content\":")
+        put_json_str(mut b, std.text.from_utf8_lossy(o.body))
+    } else {
+        b.push_str(",\"base64\":\"")
+        b.push_str(std.enc.base64_str(o.body, .Standard))
+        b.push_str("\"")
+    }
+    b.push_str(",\"notes\":")
+    b.push_str(std.json.encode<Vec<str>>(o.notes))
+    if o.timings.len() > 0 {
+        b.push_str(",\"timings\":{")
+        for i in 0..o.timings.len() {
+            if i > 0 { b.push_str(",") }
+            put_json_str(mut b, o.timings[i].stage)
+            b.push_str(":${o.timings[i].us}")
+        }
+        b.push_str("}")
+    }
+    if request_id.len() > 0 {
+        b.push_str(",\"request_id\":")
+        put_json_str(mut b, request_id)
+    }
+    b.push_str("}\n")
+    b
+}

@@ -1,0 +1,109 @@
+namespace web
+
+pub fn Page.select_option(mut p: Page, selector: str, value: str) fails { LoadError } {
+    let n = p.find(selector)?
+    if !p.host.doc.is_element(n, base.atom.SELECT) { fail LoadError { kind: .Unsupported, message: "Expected a select element" } }
+    send_input(mut p, InputAction { kind: .Select, node: n, text: base.own(value) })?
+}
+
+pub fn Page.select_at(mut p: Page, x: f32, y: f32, value: str) fails { LoadError } {
+    let node = input_coordinate(mut p, x, y)?
+    send_input(mut p, InputAction { kind: .Select, node, text: base.own(value) })?
+}
+
+priv fn input_select(mut rt: js.Runtime, node: base.NodeId, value: str) -> bool {
+    if !rt.host.doc.is_element(node, base.atom.SELECT) || rt.host.doc.has_attr(node, base.atom.DISABLED) { return false }
+    for option in select_items(rt.host.doc, node) {
+        if !option_disabled(rt.host.doc, option) && HTMLOptionElement_value(rt.host.doc, option) == value {
+            select_only(mut rt.host.doc, node, option)
+            input_changed(mut rt, node)
+            return true
+        }
+    }
+    false
+}
+
+/// Input is bytes from the caller, never a path for the engine to read.
+/// File inputs may be hidden behind custom picker buttons.
+pub fn Page.upload_files(mut p: Page, selector: str, move uploads: Vec<Upload>) fails { LoadError } {
+    let node = p.find(selector)?
+    send_input(mut p, InputAction { kind: .Upload, node, uploads: move uploads })?
+}
+pub fn Page.upload_at(mut p: Page, x: f32, y: f32, move uploads: Vec<Upload>) fails { LoadError } {
+    let node = input_coordinate(mut p, x, y)?
+    send_input(mut p, InputAction { kind: .Upload, node, uploads: move uploads })?
+}
+
+/// Whether input `n` holds just these files.
+priv fn same_uploads(rt: js.Runtime, n: base.NodeId, uploads: Vec<Upload>) -> bool {
+    let now: Vec<Handle> = []
+    let list = input_files(rt, n)
+    if list.is_some() { for v in rt.host.slots.file_list.at[list.ix].files { now.push(Handle { ix: unwrap(rt, v).ix }) } }
+    if now.len() != uploads.len() { return false }
+    for i in 0..now.len() {
+        let old: view Blob = rt.host.slots.blob.at[now[i].ix]
+        if old.name != uploads[i].name || old.path != uploads[i].path || old.data != uploads[i].data { return false }
+    }
+    true
+}
+
+priv fn input_upload(mut rt: js.Runtime, n: base.NodeId, move uploads: Vec<Upload>, append: bool = false) -> bool {
+    if !rt.host.doc.is_element(n, base.atom.INPUT) || input_type(rt.host.doc, n) != "file" { return false }
+    if uploads.len() > 1 && !rt.host.doc.has_attr(n, base.atom.MULTIPLE) && !has_html(rt.host.doc, n, "webkitdirectory") { return false }
+    let bytes: u64 = 0
+    for u in uploads {
+        if u.name.is_empty() || u.name.contains("/") || u.name.contains("\\") || u.name.contains("\0") { return false }
+        if u.data.len() > rt.heap_limit - bytes { return false }
+        bytes += u.data.len()
+    }
+    // Element Send Keys extends a multiple selection. Reuse the File
+    // objects, not their paths: a file may have changed on disk.
+    let files: Vec<js.Value> = []
+    if append && rt.host.doc.has_attr(n, base.atom.MULTIPLE) {
+        let old = input_files(rt, n)
+        if old.is_some() { files = rt.host.slots.file_list.at[old.ix].files.clone() }
+    } else if same_uploads(rt, n, uploads) { user_cancel(mut rt, n); return true }
+    for u in move uploads {
+        let Upload { name, mime, data, modified_ms, path, gone, place } = move u
+        let file = Blob { data: move data, name: move name, mime: blob_type(mime), modified: modified_ms, path: move path, gone, place: move place, disk: true }
+        let h = rt.host.slots.blob.add(move file, CLS_FILE)
+        files.push(wrap_blob(mut rt, h))
+    }
+    rt.charge(bytes)
+    let list = add_file_list(mut rt, FileList { files: move files })
+    HTMLInputElement_set_files(mut rt, n, list)
+    input_changed(mut rt, n)
+    true
+}
+
+/// Default action of an uncancelled navigation key in a single select.
+/// Move by option identity, not value (several options may share one).
+priv fn select_key(mut rt: js.Runtime, node: base.NodeId, k: KeyStroke) {
+    if k.alt || k.ctrl || k.meta || k.shift || has_html(rt.host.doc,node,"multiple") || control_disabled(rt.host.doc,node) { return }
+    let forward = match k.key {
+        "ArrowDown" | "ArrowRight" | "Home" => true
+        "ArrowUp" | "ArrowLeft" | "End" => false
+        _ => return
+    }
+    let items = select_items(rt.host.doc,node)
+    let current = HTMLSelectElement_selected_index(rt.host.doc,node).to_i64()
+    let count = items.len().to_i64()
+    let step:i64 = if forward { 1 } else { -1 }
+    let at = if current < 0 || k.key is "Home" | "End" {
+        if forward { 0 } else { count-1 }
+    } else { current+step }
+    rt.host.ensure_style()
+    while at >= 0 && at < count {
+        let opt = items[at.to_u64()]
+        let slot = rt.host.view.styles.of_node.get(opt.ix.to_u64()) ?? css.NO_STYLE
+        let hidden = slot < rt.host.view.styles.pool.len() && rt.host.view.styles.pool[slot].display is .None
+        if !hidden && !has_html(rt.host.doc,opt,"hidden") && !option_disabled(rt.host.doc,opt) {
+            if at != current {
+                select_only(mut rt.host.doc,node,opt)
+                input_changed(mut rt,node)
+            }
+            return
+        }
+        at += step
+    }
+}

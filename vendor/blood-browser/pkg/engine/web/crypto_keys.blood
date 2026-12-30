@@ -1,0 +1,284 @@
+namespace web
+
+priv fn asymmetric(name: str) -> bool {
+    name == "ECDSA" || name == "ECDH" || name == "Ed25519" || name == "X25519" ||
+        name == "RSA-PSS" || name == "RSA-OAEP" || name == "RSASSA-PKCS1-v1_5"
+}
+priv fn aes_algorithm(name: str) -> bool { name == "AES-GCM" || name == "AES-CBC" || name == "AES-CTR" || name == "AES-KW" }
+priv fn key_curve(mut rt: js.Runtime, name: str, alg: js.Value) -> str fails { js.Throw } {
+    if name.starts_with("RSA") { return "RSA" }
+    if name == "Ed25519" || name == "X25519" { return base.own(name) }
+    let field = rt.get_str(alg, "namedCurve")?
+    if field.is_undefined() { fail rt.type_error("Missing namedCurve") }
+    let curve = rt.to_text(field)?
+    if curve != "P-256" && curve != "P-384" && curve != "P-521" { fail win_error(mut rt, "NotSupportedError", "Unsupported curve") }
+    curve
+}
+priv fn allows_usage(name: str, usage: KeyUsage, private: bool) -> bool {
+    if name == "ECDH" || name == "X25519" { return private && (usage is .DeriveKey | .DeriveBits) }
+    if name == "RSA-OAEP" { return if private { usage is .UnwrapKey | .Decrypt } else { usage is .WrapKey | .Encrypt } }
+    if private { usage is .Sign } else { usage is .Verify }
+}
+
+priv fn check_key_usages(mut rt: js.Runtime, name: str, private: bool, usages: Vec<KeyUsage>) fails { js.Throw } {
+    if private && usages.is_empty() { fail win_error(mut rt, "SyntaxError", "Missing private key usages") }
+    for usage in usages {
+        if !allows_usage(name, usage, private) { fail win_error(mut rt, "SyntaxError", "Invalid key usage") }
+    }
+}
+
+priv fn make_asymmetric(mut rt: js.Runtime, name: str, hash: str, move material: webcrypto.Key, extractable: bool, usages: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    let labels: Vec<str> = []
+    let values: Vec<js.Value> = []
+    for u in usages {
+        let s: view str = u.text()
+        if !labels.contains(s) { labels.push(base.own(s)); values.push(rt.str(s)) }
+    }
+    let permissions = web.bind.array(mut rt, move values, true)
+    let meta = rt.new_object()
+    win_text(mut rt, meta, "name", name)
+    if material.curve == "RSA" {
+        let h = rt.new_object()
+        win_text(mut rt, h, "name", hash)
+        win_put(mut rt, meta, "hash", h)
+        let exp = rt.bytes_object(material.rsa[1].clone(), true)?
+        win_put(mut rt, meta, "publicExponent", exp)
+        win_put(mut rt, meta, "modulusLength", js.Value.uint(material.rsa[0].len()*8))
+    } else if name == "ECDSA" || name == "ECDH" {
+        win_text(mut rt, meta, "namedCurve", material.curve)
+    }
+    let k = CryptoKey { name: base.own(name), hash: base.own(hash), material: move material,
+        usages: move labels, extractable, metadata: meta, permissions }
+    let prepared = k.material.prepared.is_some()
+    let slot = add_crypto_key(mut rt, move k)
+    if prepared {
+        rt.host.platform.realm.rsa_slots.retain { i => i != slot.ix }
+        if rt.host.platform.realm.rsa_slots.len() >= 32 { let _ = try rt.host.platform.realm.rsa_slots.remove(0) }
+        rt.host.platform.realm.rsa_slots.push(slot.ix)
+    }
+    wrap_crypto_key(mut rt, slot)
+}
+
+/// Leave time to reject the promise and return to the event loop. This
+/// is a ceiling inside the embedder deadline, never a deadline extension.
+priv fn crypto_cutoff(rt:js.Runtime) -> u64 {
+    let end = deadline_in(30000)
+    if rt.deadline_ns == 0 { return end }
+    let left = rt.deadline_ns.saturating_sub(now())
+    std.num.min(end,rt.deadline_ns.saturating_sub(std.num.min(left/8,150000000)))
+}
+
+priv fn generate_pair(mut rt: js.Runtime, name: str, alg: js.Value, extractable: bool, usages: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    // Normalizing a nested hash algorithm precedes checking the key usages.
+    let hash = if name.starts_with("RSA") { key_hash(mut rt,alg)? } else { "" }
+    let pub_uses: Vec<KeyUsage> = []
+    let secret_uses: Vec<KeyUsage> = []
+    for usage in usages {
+        if allows_usage(name, usage, true) { secret_uses.push(usage) }
+        else if allows_usage(name, usage, false) { pub_uses.push(usage) }
+        else { fail win_error(mut rt, "SyntaxError", "Invalid key usage") }
+    }
+    let curve = key_curve(mut rt, name, alg)?
+    if curve == "RSA" {
+        let bits = rsa_parameters(mut rt,alg)?
+        check_key_usages(mut rt, name, true, secret_uses)?
+        let seed = random_bytes(mut rt,32)?
+        defer std.crypto.Wipe.wipe_in_place(mut seed)
+        let deadline = crypto_cutoff(rt)
+        let k = webcrypto.generate_rsa(bits,seed,deadline) catch {
+            _ => fail win_error(mut rt,"OperationError","RSA key generation failed")
+        }
+        return as_pair(mut rt,name,hash,move k,extractable,pub_uses,secret_uses)?
+    }
+    check_key_usages(mut rt, name, true, secret_uses)?
+    for attempt in 0u32..16 {
+        let bytes = random_bytes(mut rt, webcrypto.curve_size(curve))?
+        if curve == "P-521" { bytes[0] &= 1 }
+        let k = webcrypto.Key { curve: curve.clone(), secret: move bytes }
+        if webcrypto.validate(mut k) { return as_pair(mut rt,name,"",move k,extractable,pub_uses,secret_uses)? }
+    }
+    fail win_error(mut rt, "OperationError", "Key generation failed")
+}
+
+priv fn as_pair(mut rt: js.Runtime, name: str, hash: str, move k: webcrypto.Key, extractable: bool, pub_uses: Vec<KeyUsage>, secret_uses: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    let pubkey = make_asymmetric(mut rt, name, hash, k.public_part(), true, pub_uses)?
+    let secret = make_asymmetric(mut rt, name, hash, move k, extractable, secret_uses)?
+    let pair = rt.new_object()
+    win_put(mut rt, pair, "publicKey", pubkey)
+    win_put(mut rt, pair, "privateKey", secret)
+    pair
+}
+
+priv fn jwk_bytes(mut rt: js.Runtime, value: Option<str>) -> Vec<u8> fails { js.Throw } {
+    let .Some(s) = value else { fail win_error(mut rt, "DataError", "Missing JWK field") }
+    if s.is_empty() || s.len() > 2048 { fail win_error(mut rt, "DataError", "Invalid JWK field size") }
+    std.enc.base64_decode_vec(s, .UrlNoPad) catch { _ => fail win_error(mut rt, "DataError", "Invalid JWK base64url") }
+}
+
+priv fn asym_jwk_alg(name: str, curve: str, hash: str) -> str {
+    if name == "Ed25519" { return "Ed25519" }
+    if name == "ECDSA" { return if curve == "P-256" { "ES256" } else if curve == "P-384" { "ES384" } else { "ES512" } }
+    if name == "X25519" || name == "ECDH" { return "" }
+    let bits = crypto_hash_length(hash)*8
+    if name == "RSA-OAEP" { return if bits == 160 { "RSA-OAEP" } else { "RSA-OAEP-$bits" } }
+    let prefix = if name == "RSA-PSS" { "PS" } else { "RS" }
+    if bits == 160 { "${prefix}1" } else { "$prefix$bits" }
+}
+
+/// Look only at live keys in this realm. Retain neither their wrappers
+/// nor a separate private-key cache. The library rechecks the full key tag.
+priv fn recent_rsa(rt: js.Runtime, tag: [u8;32]) -> Option<webcrypto.PreparedRsa> {
+    // Slot numbers aren't chronological after collection. Look at
+    // recently prepared keys, not arbitrary AES or public key wrappers.
+    let count = rt.host.platform.realm.rsa_slots.len()
+    for i in 0..count {
+        let at = rt.host.platform.realm.rsa_slots[count-1-i]
+        if at >= rt.host.slots.crypto_key.at.len() || rt.host.slots.crypto_key.cls[at] != CLS_CRYPTO_KEY { continue }
+        if rt.host.slots.crypto_key.at[at].material.prepared is .Some(p) && p.matches(tag) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn decode_jwk(mut rt: js.Runtime, j: JsonWebKey, name: str, curve: str, hash: str, extractable: bool, usages: Vec<KeyUsage>) -> webcrypto.Key fails { js.Throw } {
+    let rsa = curve == "RSA"
+    let ec = curve.starts_with("P-")
+    let kty = if rsa { "RSA" } else if ec { "EC" } else { "OKP" }
+    if !(j.kty is .Some(t) && t == kty) || (!rsa && !(j.crv is .Some(c) && c == curve)) || (extractable && j.ext is .Some(false)) {
+        fail win_error(mut rt, "DataError", "JWK type, curve or extractability mismatch")
+    }
+    let use_name = if name == "ECDH" || name == "X25519" || name == "RSA-OAEP" { "enc" } else { "sig" }
+    if !usages.is_empty() && j.r#use is .Some(u) && u != use_name { fail win_error(mut rt, "DataError", "Invalid JWK use") }
+    if j.key_ops is .Some(ops) {
+        let seen: Set<str> = Set.new()
+        for op in ops {
+            if KeyUsage.parse(op).is_some() && !seen.insert(op.clone()) { fail win_error(mut rt, "DataError", "Duplicate JWK operation") }
+        }
+        for u in usages {
+            if !seen.contains(u.text()) { fail win_error(mut rt, "DataError", "JWK disallows usage") }
+        }
+    }
+    let expected = asym_jwk_alg(name, curve, hash)
+    if j.alg is .Some(id) && !expected.is_empty() && id != expected && !(name == "Ed25519" && id == "EdDSA") {
+        fail win_error(mut rt, "DataError", "JWK algorithm mismatch")
+    }
+    let key = webcrypto.Key { curve: base.own(curve) }
+    if rsa {
+        if j.oth.is_some() { fail win_error(mut rt, "DataError", "Unsupported multi-prime RSA key") }
+        key.rsa.push(jwk_bytes(mut rt, j.n)?)
+        key.rsa.push(jwk_bytes(mut rt, j.e)?)
+        if j.d.is_some() {
+            key.rsa.push(jwk_bytes(mut rt, j.d)?)
+            key.rsa.push(jwk_bytes(mut rt, j.p)?)
+            key.rsa.push(jwk_bytes(mut rt, j.q)?)
+            key.rsa.push(jwk_bytes(mut rt, j.dp)?)
+            key.rsa.push(jwk_bytes(mut rt, j.dq)?)
+            key.rsa.push(jwk_bytes(mut rt, j.qi)?)
+        }
+    } else {
+        let x = jwk_bytes(mut rt, j.x)?
+        if x.len() != webcrypto.curve_size(curve) { fail win_error(mut rt, "DataError", "Invalid X coordinate") }
+        if ec {
+            let y = jwk_bytes(mut rt, j.y)?
+            if y.len() != x.len() { fail win_error(mut rt, "DataError", "Invalid Y coordinate") }
+            key.point.push(4)
+            key.point.append_copy(x)
+            key.point.append_copy(y)
+        } else { key.point = move x }
+        if j.d.is_some() { key.secret = jwk_bytes(mut rt, j.d)? }
+    }
+    if !webcrypto.validate_before(mut key,crypto_cutoff(rt),{ tag => recent_rsa(rt, tag) }) { fail win_error(mut rt, "DataError", "Invalid key material") }
+    key
+}
+
+priv fn import_asymmetric(mut rt: js.Runtime, format: KeyFormat, data: js.Value, alg: js.Value, name: str, extractable: bool, usages: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    let curve = key_curve(mut rt, name, alg)?
+    let hash = if curve == "RSA" { key_hash(mut rt, alg)? } else { "" }
+    let material = webcrypto.Key {}
+    if format is .Jwk {
+        let j = JsonWebKey.from_js(mut rt, data)?
+        check_key_usages(mut rt, name, j.d.is_some(), usages)?
+        material = decode_jwk(mut rt, j, name, curve, hash, extractable, usages)?
+    } else {
+        if format is .RawSecret { fail win_error(mut rt,"NotSupportedError","Invalid asymmetric key format") }
+        if (format is .Raw | .RawPublic | .RawPrivate | .RawSeed) && curve == "RSA" { fail win_error(mut rt, "NotSupportedError", "RSA requires DER or JWK") }
+        check_key_usages(mut rt, name, format is .Pkcs8 | .RawPrivate | .RawSeed, usages)?
+        let bytes = crypto_bytes(mut rt, data)?
+        if format is .Raw | .RawPublic | .RawPrivate | .RawSeed {
+            if format is .RawPrivate | .RawSeed {
+                material = webcrypto.Key { curve: curve.clone(), secret: move bytes }
+            } else {
+                material = webcrypto.Key { curve: curve.clone(), point: move bytes }
+            }
+            if !webcrypto.validate(mut material) { fail win_error(mut rt, "DataError", "Invalid raw public key") }
+        } else {
+            material = webcrypto.parse_der_before(curve,bytes,format is .Pkcs8,crypto_cutoff(rt),{ tag => recent_rsa(rt, tag) }) catch { _ => fail win_error(mut rt, "DataError", "Invalid DER key") }
+        }
+    }
+    make_asymmetric(mut rt, name, hash, move material, extractable, usages)?
+}
+
+priv fn asym_json(k: CryptoKey) -> JsonWebKey {
+    let key: view webcrypto.Key = k.material
+    let j = JsonWebKey { ext: .Some(k.extractable), key_ops: .Some(k.usages.clone()) }
+    let alg = asym_jwk_alg(k.name, key.curve, k.hash)
+    if !alg.is_empty() { j.alg = .Some(move alg) }
+    if key.curve == "RSA" {
+        j.kty = .Some("RSA")
+        j.n = .Some(std.enc.base64_str(key.rsa[0], .UrlNoPad))
+        j.e = .Some(std.enc.base64_str(key.rsa[1], .UrlNoPad))
+        if key.is_private() {
+            j.d = .Some(std.enc.base64_str(key.rsa[2], .UrlNoPad))
+            j.p = .Some(std.enc.base64_str(key.rsa[3], .UrlNoPad))
+            j.q = .Some(std.enc.base64_str(key.rsa[4], .UrlNoPad))
+            j.dp = .Some(std.enc.base64_str(key.rsa[5], .UrlNoPad))
+            j.dq = .Some(std.enc.base64_str(key.rsa[6], .UrlNoPad))
+            j.qi = .Some(std.enc.base64_str(key.rsa[7], .UrlNoPad))
+        }
+    } else {
+        j.crv = .Some(key.curve.clone())
+        if key.curve.starts_with("P-") {
+            j.kty = .Some("EC")
+            let end = 1 + webcrypto.curve_size(key.curve)
+            j.x = .Some(std.enc.base64_str(key.point[1..end], .UrlNoPad))
+            j.y = .Some(std.enc.base64_str(key.point[end..], .UrlNoPad))
+        } else {
+            j.kty = .Some("OKP")
+            j.x = .Some(std.enc.base64_str(key.point, .UrlNoPad))
+        }
+        if key.is_private() { j.d = .Some(std.enc.base64_str(key.secret, .UrlNoPad)) }
+    }
+    j
+}
+
+priv fn export_asymmetric(mut rt: js.Runtime, format: KeyFormat, h: Handle) -> js.Value fails { js.Throw } {
+    if format is .Jwk {
+        let j = asym_json(rt.host.slots.crypto_key.at[h.ix])
+        return JsonWebKey.to_js(mut rt, j)
+    }
+    let k: view webcrypto.Key = rt.host.slots.crypto_key.at[h.ix].material
+    if format is .RawSecret || k.is_private() != (format is .Pkcs8 | .RawPrivate | .RawSeed) || (!(format is .Spki | .Pkcs8) && k.curve == "RSA") {
+        fail win_error(mut rt, "InvalidAccessError", "Wrong key format")
+    }
+    let bytes = if format is .Raw | .RawPublic { k.point.clone() } else if format is .RawPrivate | .RawSeed { k.secret.clone() } else { webcrypto.encode_der(k) }
+    rt.bytes_object(move bytes, false)?
+}
+
+priv fn rsa_parameters(mut rt: js.Runtime, alg: js.Value) -> u32 fails { js.Throw } {
+    let length = rt.get_str(alg,"modulusLength")?
+    let exp = rt.get_str(alg,"publicExponent")?
+    if length.is_undefined() || rt.class_of(exp) != js.CLASS_TYPED_ARRAY || rt.hidden(exp,3).ix() != 1 {
+        fail rt.type_error("Expected modulusLength and Uint8Array publicExponent")
+    }
+    let exponent = crypto_bytes(mut rt,exp)?
+    let n = rt.to_number(length)?
+    if !n.is_finite() || n < 0.0 || n >= 4294967296.0 { fail rt.type_error("Expected unsigned modulus length") }
+    let bits = n.to_u32()
+    let start: u64 = 0
+    while start < exponent.len() && exponent[start] == 0 { start += 1 }
+    if !std.bytes.eq(exponent[start..],b"\x01\x00\x01") || !(bits is 2048 | 3072 | 4096) {
+        fail win_error(mut rt,"OperationError","Unsupported RSA parameters")
+    }
+    bits
+}

@@ -1,0 +1,217 @@
+/// Lossless PNG for sparse graphics. Encode whole runs of identical RGBA
+/// pixels in one pass, without allocating filtered rows or an LZ dictionary.
+/// Fall back to the image package on dense pages and photographs.
+namespace app
+
+/// Sample adjacent colours across the whole surface. Avoid even attempting
+/// span encoding for text-heavy pages. Leave photos and gradients to the
+/// adaptive filters in image.png_encode, including localized dense patches.
+@derive(Copy)
+priv enum ShotCodec { Spans, Fast, Filter }
+
+priv fn shot_codec(pixels: [u8]) -> ShotCodec {
+    let count = pixels.len() / 4
+    if count < 4096 { return .Filter }
+    let changes: u64 = 0
+    let dense: u64 = 0
+    for sample in 0u64..512 {
+        let start = ((count - 9) * sample / 511) * 4
+        let last = std.bytes.load_u32_le(pixels, start)
+        let changed: u64 = 0
+        for i in 1u64..9 {
+            let value = std.bytes.load_u32_le(pixels, start + 4*i)
+            if value != last { changed += 1 }
+            last = value
+        }
+        if changed == 8 { dense += 1 }
+        changes += changed
+    }
+    if changes < 80 { return .Spans }
+    if changes <= 560 && dense <= 32 { return .Fast }
+    .Filter
+}
+
+pub struct ShotBits { bytes: std.bytes.Bytes, bits: u64 = 0, count: u64 = 0 }
+
+/// n <= 32. The low n bits go on the wire, low bit first.
+@inline
+pub fn ShotBits.put(mut s: ShotBits, v: u64, n: u64) {
+    s.bits |= v << s.count
+    s.count += n
+    if s.count >= 32 {
+        s.bytes.push_u32_le(s.bits.to_u32())
+        s.bits >>= 32
+        s.count -= 32
+    }
+}
+
+priv fn ShotBits.header(mut s: ShotBits, rgb: bool) {
+    s.bytes.push_u16_be(0x7801)
+    // RFC 1951 §3.2.7: final dynamic block, 286 lengths and one distance per pixel byte.
+    s.put(5, 3)
+    s.put(29, 5)
+    s.put(if rgb { 2 } else { 3 }, 5)
+    s.put(14, 4)
+    // Code length alphabet: 0 has length 2; 1,4,6,8,9,10 length 3.
+    let sizes: [u8; 18] = [0,0,0,2,3,0,3,3,3,0,0,3,0,0,0,0,0,3]
+    for n in sizes { s.put(n.to_u64(), 3) }
+    // Literal lengths: 4,9,9, then 252 x 10 and 4. End-of-block and
+    // lengths 257..283 use 8 bits, 284 uses 6, 285 (258 bytes) just 1.
+    s.put(6, 3)
+    s.put(3, 3)
+    s.put(3, 3)
+    for _i in 0..252 { s.put(7, 3) }
+    s.put(6, 3)
+    for _i in 0..28 { s.put(5, 3) }
+    s.put(1, 3)
+    s.put(2, 3)
+    // Only distance three (RGB) or four (RGBA) has a code.
+    s.put(0, if rgb { 4 } else { 6 })
+    s.put(2, 3)
+}
+
+@inline
+priv fn ShotBits.literal(mut s: ShotBits, x: u64) {
+    if x == 0 { s.put(1, 4) }
+    else if x == 255 { s.put(9, 4) }
+    else if x <= 2 { s.put((383 + x).reverse_bits() >> 55, 9) }
+    else { s.put((769 + x).reverse_bits() >> 54, 10) }
+}
+
+priv fn ShotBits.repeat_pixel(mut s: ShotBits, n: u64, pixel: u64) {
+    // Each full match is two zero bits: length 258, distance one pixel.
+    let left = n
+    while left >= 4128 {
+        s.put(0, 32)
+        left -= 4128
+    }
+    let full = left / 258
+    s.put(0, full * 2)
+    left %= 258
+    if left < 3 {
+        // The last one or two bytes of a whole number of pixels.
+        if left == 2 { s.literal((pixel >> 16) & 255) }
+        if left > 0 { s.literal(pixel >> 24) }
+        return
+    }
+    let code: u64 = 0
+    let extra: u64 = 0
+    let value: u64 = 0
+    if left <= 10 {
+        code = 257 + left - 3
+    } else {
+        extra = if left < 19 { 1 } else if left < 35 { 2 } else if left < 67 { 3 } else if left < 131 { 4 } else { 5 }
+        let offset = left - ((4 << extra) + 3)
+        code = 261 + extra * 4 + (offset >> extra)
+        value = offset & ((1 << extra) - 1)
+    }
+    if code == 284 { s.put(5, 6) }
+    else { s.put((164 + code - 256).reverse_bits() >> 56, 8) }
+    s.put(value, extra + 1)
+}
+
+/// 'at' follows the first pixel. Rows are always a whole number of pixels.
+priv fn end_of_color(row: [u8], at: u64, color: u64) -> u64 {
+    let i = at
+    let pair = color | (color << 32)
+    while row.len() - i >= 32 {
+        let a = std.bytes.load_u64_le(row, i) ^ pair
+        let b = std.bytes.load_u64_le(row, i + 8) ^ pair
+        let c = std.bytes.load_u64_le(row, i + 16) ^ pair
+        let d = std.bytes.load_u64_le(row, i + 24) ^ pair
+        if (a | b | c | d) != 0 { break }
+        i += 32
+    }
+    while i < row.len() && std.bytes.load_u32_le(row, i).to_u64() == color { i += 4 }
+    i
+}
+
+priv fn sparse_png(w: u32, h: u32, pixels: [u8]) -> Option<Vec<u8>> {
+    sparse_limited(w,h,pixels,w.to_u64()*h.to_u64()/16)
+}
+
+/// Very flat screens benefit from the run encoder. Cap its speculative
+/// work on normal screens, where dynamic DEFLATE is more compact.
+priv fn delivery_png(move map:raster.Bitmap,transparent:bool) -> Vec<u8> fails { image.Error } {
+    if !transparent && map.w >= 512 {
+        let small = sparse_limited(map.w,map.h,map.px,map.px.len()/2048)
+        if move small is .Some(bytes) { return move bytes }
+    }
+    paint.png_balanced(move map)?
+}
+
+priv fn sparse_limited(w:u32,h:u32,pixels:[u8],limit:u64) -> Option<Vec<u8>> {
+    // Check alpha while consuming runs, not in another pass over the
+    // framebuffer. Retry RGBA only if the opaque attempt encountered alpha.
+    let transparent = false
+    let png = span_stream(w,h,pixels,limit,true,mut transparent)
+    if transparent { return span_stream(w,h,pixels,limit,false,mut transparent) }
+    move png
+}
+
+priv fn span_stream(w:u32,h:u32,pixels:[u8],limit:u64,rgb:bool,mut transparent:bool) -> Option<Vec<u8>> {
+    let width = w.to_u64()
+    let height = h.to_u64()
+    let size = width * height
+    if width < 32 || width > 131072 || size < 4096 || size > 67_108_864 || pixels.len() != size * 4 { return .None }
+    let s = ShotBits { bytes: std.bytes.Bytes.with_capacity(8192) }
+    s.header(rgb)
+    let stride = width * 4
+    let channels:u64 = if rgb { 3 } else { 4 }
+    let a: u64 = 1
+    let b: u64 = 0
+    let runs: u64 = 0
+    for y in 0..height {
+        let row = pixels[y * stride..(y + 1) * stride]
+        s.literal(0)
+        b += a
+        let i: u64 = 0
+        while i < stride {
+            let px = std.bytes.load_u32_le(row, i).to_u64()
+            let next = end_of_color(row, i + 4, px)
+            let n = (next - i) >> 2
+            let r = px & 255
+            let g = (px >> 8) & 255
+            let blue = (px >> 16) & 255
+            let alpha = px >> 24
+            s.literal(r)
+            s.literal(g)
+            s.literal(blue)
+            if !rgb { s.literal(alpha) }
+            else if alpha != 255 { transparent = true; return .None }
+            if n > 1 { s.repeat_pixel((n - 1) * channels, px) }
+            // Adler-32 over n repeats. Sum of an arithmetic progression;
+            // bounded by one 131072-pixel row between reductions.
+            let sum = r + g + blue
+            let weighted = 3*r + 2*g + blue
+            if !rgb { sum += alpha; weighted += sum }
+            b += n * (channels * a + weighted) + n * (n - 1) / 2 * channels * sum
+            a += n * sum
+            i = next
+            runs += 1
+        }
+        if runs > limit || (y >= 7 && runs > (y + 1) * width / 4) { return .None }
+        a %= 65521
+        b %= 65521
+    }
+    s.put(37, 8)
+    while s.count > 0 {
+        s.bytes.push_byte(s.bits.to_u8())
+        s.bits >>= 8
+        if s.count <= 8 { break }
+        s.count -= 8
+    }
+    s.bytes.push_u32_be(((b << 16) | a).to_u32())
+    let out = std.bytes.Bytes.with_capacity(57 + s.bytes.len())
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(w)
+    header.push_u32_be(h)
+    header.push_byte(8)
+    header.push_byte(if rgb { 2 } else { 6 })
+    header.push_bytes(b"\0\0\0")
+    png_chunk(mut out, "IHDR", header)
+    png_chunk(mut out, "IDAT", s.bytes)
+    png_chunk(mut out, "IEND", "")
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

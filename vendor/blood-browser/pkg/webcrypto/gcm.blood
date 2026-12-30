@@ -1,0 +1,114 @@
+/// SP 800-38D, for the key sizes, nonces and truncated tags not exposed
+/// by std.crypto's TLS-oriented API. The common path stays in std.crypto.
+namespace webcrypto
+
+@derive(Copy)
+priv struct Field { hi: u64, lo: u64 }
+
+priv fn read_block(buf: [u8]) -> Field requires buf.len() == 16 {
+    Field { hi: std.bytes.load_u64_be(buf,0), lo: std.bytes.load_u64_be(buf,8) }
+}
+
+priv fn multiply(x: Field, y: Field) -> Field {
+    let v = y
+    let z = Field { hi: 0, lo: 0 }
+    for word in [x.hi, x.lo] {
+        for j in 0u64..64 {
+            let mask = std.crypto.ct_mask_u64((word >> (63-j)) & 1)
+            z.hi ^= v.hi & mask
+            z.lo ^= v.lo & mask
+            let red = 0xe100000000000000u64 & std.crypto.ct_mask_u64(v.lo & 1)
+            v.lo = (v.lo >> 1) | (v.hi << 63)
+            v.hi = (v.hi >> 1) ^ red
+        }
+    }
+    z
+}
+
+priv fn absorb(mut z: Field, h: Field, bytes: [u8]) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let v = Field { hi: 0, lo: 0 }
+        if bytes.len()-at >= 16 { v = read_block(bytes[at..at+16]) }
+        else {
+            let last: [u8; 16] = [0;16]
+            for i in 0..(bytes.len()-at) { last[i] = bytes[at+i] }
+            v = read_block(last)
+        }
+        z = multiply(Field { hi: z.hi ^ v.hi, lo: z.lo ^ v.lo }, h)
+        at += 16
+    }
+}
+priv fn auth(h: Field, aad: [u8], data: [u8]) -> [u8; 16] {
+    let z = Field { hi: 0, lo: 0 }
+    absorb(mut z, h, aad)
+    absorb(mut z, h, data)
+    z = multiply(Field { hi: z.hi ^ (aad.len()*8), lo: z.lo ^ (data.len()*8) },h)
+    let out: [u8; 16] = [0;16]
+    std.bytes.store_u64_be_slice(mut out, 0, z.hi)
+    std.bytes.store_u64_be_slice(mut out, 8, z.lo)
+    out
+}
+
+pub fn gcm(key: [u8], iv: [u8], aad: [u8], data: [u8], tag_bytes: u64, encrypt: bool) -> Vec<u8> fails { OperationError } {
+    if !key_size(key.len()) || iv.len() == 0 || !(tag_bytes is 4 | 8 | 12 | 13 | 14 | 15 | 16) ||
+        data.len() > 67108864 || iv.len() > 67108864 || aad.len() > 67108864 || (!encrypt && data.len() < tag_bytes) { fail OperationError {} }
+    let keys: [u8; 240] = [0;240]
+    defer std.mem.volatile_zero(mut keys)
+    let rounds = aes_expand_rk(key, mut keys)
+    let hash: [u8; 16] = [0;16]
+    block(mut hash, keys, rounds, false)
+    let h = read_block(hash)
+    std.mem.volatile_zero(mut hash)
+    let mask: [u8; 16] = [0;16]
+    defer std.mem.volatile_zero(mut mask)
+    if iv.len() == 12 {
+        for i in 0u64..12 { mask[i] = iv[i] }
+        mask[15] = 1
+    } else { mask = auth(h,"",iv) }
+    let counter = mask
+    let count = std.bytes.load_u32_be(counter,12)
+    std.bytes.store_u32_be_slice(mut counter,12,count.wrapping_add(1))
+    block(mut mask,keys,rounds,false)
+    if encrypt {
+        let sealed = ctr(key,counter,32,data)?
+        let tag = auth(h,aad,sealed)
+        for i in 0..tag_bytes { sealed.push(tag[i] ^ mask[i]) }
+        return sealed
+    }
+    let end = data.len()-tag_bytes
+    let expected = auth(h,aad,data[..end])
+    for i in 0..tag_bytes { expected[i] ^= mask[i] }
+    if !std.crypto.ct_eq_fixed(expected[..tag_bytes],data[end..]) { fail OperationError {} }
+    ctr(key,counter,32,data[..end])?
+}
+
+/// RFC 3394 AES key wrap, including the default IV integrity check.
+pub fn kw(key: [u8], input: [u8], wrapping: bool) -> Vec<u8> fails { OperationError } {
+    if !key_size(key.len()) || input.len() % 8 != 0 || input.len() > 1048576 ||
+        input.len() < (if wrapping { 16u64 } else { 24u64 }) { fail OperationError {} }
+    let keys: [u8; 240] = [0;240]
+    defer std.mem.volatile_zero(mut keys)
+    let rounds = aes_expand_rk(key, mut keys)
+    let b: [u8; 16] = [0;16]
+    defer std.mem.volatile_zero(mut b)
+    let initial: u64 = 0xa6a6a6a6a6a6a6a6
+    let a = if wrapping { initial } else { std.bytes.load_u64_be(input,0) }
+    let out = if wrapping { Vec.filled<u8>(8,0) } else { [] }
+    out.push_bytes(input)
+    let n = out.len()/8 - 1
+    for i in 0..(6*n) {
+        let t = if wrapping { i+1 } else { 6*n-i }
+        let offset = 8 * (1 + (t-1)%n)
+        std.bytes.store_u64_be_slice(mut b,0,if wrapping { a } else { a ^ t })
+        for j in 0u64..8 { b[j+8] = out[offset+j] }
+        block(mut b,keys,rounds,!wrapping)
+        a = std.bytes.load_u64_be(b,0)
+        if wrapping { a ^= t }
+        for j in 0u64..8 { out[offset+j] = b[j+8] }
+    }
+    if wrapping { std.bytes.store_u64_be_slice(mut out.slice_mut(0,8),0,a); return out }
+    defer std.crypto.Wipe.wipe_in_place(mut out)
+    if a != initial { fail OperationError {} }
+    out.slice(8,out.len())
+}

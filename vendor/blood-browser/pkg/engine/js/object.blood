@@ -1,0 +1,851 @@
+/// Objects: the internal methods of the standard ([[Get]], [[Set]], [[DefineOwnProperty]] and so on)
+/// for every kind of object, on cells. Natives normally use the friendlier `Runtime.get`,
+/// `Runtime.set` and `Runtime.define` of `runtime.blood`.
+///
+/// An object cell is a header, a word with the element list (low half) and the overflow slot list
+/// (high half), then hidden slots and inline property slots. Elements with an index key and plain
+/// attributes are in the list; those that are far apart or have other attributes are ordinary
+/// properties of a dictionary shape.
+namespace js
+
+pub const CLASS_OBJECT: u8 = 16
+/// Hidden 0: length.
+pub const CLASS_ARRAY: u8 = 17
+/// A compiled function. Hidden 0: raw function number, 1: scope cell. With more: 2: home object,
+/// 3: fields of a class (function or undefined).
+pub const CLASS_FUNCTION: u8 = 18
+/// Hidden 0: raw module | id << 12 | length << 28 | flags << 36, 1: name, then what `new_native_with` was given.
+pub const CLASS_NATIVE: u8 = 19
+/// Hidden 0: target, 1: this, 2: list of arguments.
+pub const CLASS_BOUND: u8 = 20
+pub const CLASS_ERROR: u8 = 21
+/// Wrappers. Hidden 0: the primitive.
+pub const CLASS_BOOLEAN: u8 = 22
+pub const CLASS_NUMBER: u8 = 23
+pub const CLASS_STRING: u8 = 24
+pub const CLASS_SYMBOL: u8 = 25
+pub const CLASS_BIGINT: u8 = 26
+/// `arguments` tied to parameters. Hidden 0: environment, 1: parameter names by index.
+pub const CLASS_ARGUMENTS: u8 = 27
+/// `arguments` that is not tied to anything.
+pub const CLASS_PLAIN_ARGUMENTS: u8 = 28
+pub const CLASS_DATE: u8 = 29
+pub const CLASS_REGEXP: u8 = 30
+pub const CLASS_MAP: u8 = 31
+pub const CLASS_SET: u8 = 32
+/// Hidden 0: a list of key, value pairs: a hash table that belongs to `weak.blood`.
+pub const CLASS_WEAK_MAP: u8 = 33
+/// Hidden 0: the target, cleared when it dies.
+pub const CLASS_WEAK_REF: u8 = 34
+/// Hidden 0: index into `rt.buffers`, or -1 once detached.
+pub const CLASS_ARRAY_BUFFER: u8 = 35
+/// See `typed.blood`.
+pub const CLASS_TYPED_ARRAY: u8 = 36
+pub const CLASS_DATA_VIEW: u8 = 37
+pub const CLASS_PROMISE: u8 = 38
+/// Hidden 0: target or null, 1: handler, 2: raw 1 if callable, 2 if also a constructor.
+pub const CLASS_PROXY: u8 = 39
+pub const CLASS_GENERATOR: u8 = 40
+/// Any built-in with hidden state that needs no special treatment: iterators, Intl objects, ...
+/// Hidden 0 should be a raw number that says which (see `Runtime.new_state_object`).
+pub const CLASS_STATE: u8 = 41
+pub const CLASS_MODULE: u8 = 42
+/// A DOM wrapper or other platform object. Hidden 0: raw kind, 1: raw payload.
+pub const CLASS_HOST: u8 = 43
+/// A platform object with named or indexed properties of its own: goes through `rt.host_exotic`.
+pub const CLASS_HOST_EXOTIC: u8 = 44
+pub const CLASS_GLOBAL: u8 = 45
+/// `document.all`: an object that is undefined to `typeof` and `==`.
+pub const CLASS_HOST_ALL: u8 = 46
+
+/// `Desc.flags` besides the attributes: which fields a partial descriptor has.
+pub const HAS_VALUE: u32 = 16
+pub const HAS_WRITABLE: u32 = 32
+pub const HAS_GET: u32 = 64
+pub const HAS_SET: u32 = 128
+pub const HAS_ENUMERABLE: u32 = 256
+pub const HAS_CONFIGURABLE: u32 = 512
+pub const HAS_ALL: u32 = 1008
+
+/// A property descriptor. One read from an object has all its fields.
+@derive(Copy)
+pub struct Desc { pub value: Value, pub get: Value, pub set: Value, pub flags: u32 }
+
+/// Data descriptor with every field, `flags` being attributes.
+@inline
+pub fn Desc.data(value: Value, flags: u32) -> Desc {
+    Desc { value, get: UNDEFINED, set: UNDEFINED, flags: flags | HAS_VALUE | HAS_WRITABLE | HAS_ENUMERABLE | HAS_CONFIGURABLE }
+}
+
+pub fn Desc.accessor(get: Value, set: Value, flags: u32) -> Desc {
+    Desc { value: UNDEFINED, get, set, flags: flags | ACCESSOR | HAS_GET | HAS_SET | HAS_ENUMERABLE | HAS_CONFIGURABLE }
+}
+
+pub fn Desc.is_accessor(d: Desc) -> bool { d.flags & (HAS_GET | HAS_SET) != 0 }
+pub fn Desc.is_data(d: Desc) -> bool { d.flags & (HAS_VALUE | HAS_WRITABLE) != 0 }
+
+@inline(always)
+pub fn Runtime.is_array_cell(rt: Runtime, o: u32) -> bool { rt.kind_of(o) == CLASS_ARRAY }
+
+@inline(always)
+pub fn Runtime.elems(rt: Runtime, o: u32) -> u32 { rt.heap[o + 1].to_u32() }
+
+@inline(always)
+priv fn set_elems(mut rt: Runtime, o: u32, list: u32) {
+    rt.heap[o + 1] = (rt.heap[o + 1] & 0xFFFF_FFFF_0000_0000) | list.to_u64()
+}
+
+/// An object of `shape` with empty slots.
+@inline
+@overflow(wrap)
+pub fn Runtime.new_cell(mut rt: Runtime, shape: u32) -> u32 {
+    let words = rt.shapes[shape].words.to_u32()
+    let class = rt.shapes[shape].class
+    let o = rt.alloc(words)
+    rt.heap[o] = head(class, shape, words)
+    rt.heap[o + 1] = 0
+    if words == 6 {
+        // Four inline slots on the ordinary empty object shape.
+        rt.heap[o+2] = UNDEFINED.bits
+        rt.heap[o+3] = UNDEFINED.bits
+        rt.heap[o+4] = UNDEFINED.bits
+        rt.heap[o+5] = UNDEFINED.bits
+    } else {
+        for i in o + 2..o + words { rt.heap[i] = UNDEFINED.bits }
+    }
+    o
+}
+
+/// Array length as a number below 2^32.
+@inline
+pub fn Runtime.array_len(rt: Runtime, o: u32) -> u32 {
+    let v = rt.val(o + 2)
+    if v.is_int() { v.bits.to_u32() } else { v.as_num().to_u32() }
+}
+
+@inline
+pub fn Runtime.set_array_len(mut rt: Runtime, o: u32, n: u32) { rt.set_val(o + 2, Value.uint(n.to_u64())) }
+
+/// Whether elements of `o` below its list's capacity are the whole story for in-range reads.
+@inline
+priv fn is_exotic(class: u8) -> bool {
+    match class {
+        CLASS_ARRAY => true
+        CLASS_STRING => true
+        CLASS_ARGUMENTS => true
+        CLASS_TYPED_ARRAY => true
+        CLASS_PROXY => true
+        CLASS_MODULE => true
+        CLASS_HOST_EXOTIC | CLASS_HOST_ALL => true
+        _ => false
+    }
+}
+
+// -- [[GetOwnProperty]] ---------------------------------------------------------------------------
+
+priv fn elem_flags(rt: Runtime, o: u32) -> u32 {
+    let h = rt.heap[o]
+    if h & (HF_FROZEN_ELEMS | HF_SEALED_ELEMS) == 0 { return PLAIN }
+    if h & HF_FROZEN_ELEMS != 0 { ENUMERABLE } else { ENUMERABLE | WRITABLE }
+}
+
+/// An own property of an object that isn't exotic, looked up in its elements and its shape.
+priv fn ordinary_get_own(mut rt: Runtime, o: u32, key: Key) -> Option<Desc> {
+    if key.is_index() {
+        let list = rt.elems(o)
+        if key.ix() < rt.list_cap(list) {
+            let v = rt.list_get(list, key.ix())
+            if !v.is_empty() { return .Some(Desc.data(v, elem_flags(rt, o))) }
+        }
+        if rt.shapes[rt.shape_of(o)].flags & SF_INDEXES == 0 { return .None }
+    }
+    if rt.heap[o] & HF_LAZY != 0 { rt.unlazy(o) }
+    let shape = rt.shape_of(o)
+    let pos = rt.find_prop(shape, key)
+    if pos == NIL { return .None }
+    let p = rt.prop_at(shape, pos)
+    let v = rt.val(rt.slot_at(o, shape, p.slot))
+    if p.flags & ACCESSOR != 0 {
+        return .Some(Desc.accessor(rt.val(v.ix() + 1), rt.val(v.ix() + 2), p.flags & 6))
+    }
+    .Some(Desc.data(v, p.flags & 7))
+}
+
+pub fn Runtime.get_own(mut rt: Runtime, o: u32, key: Key) -> Option<Desc> fails { Throw } {
+    if rt.kind_of(o) == CLASS_PROXY && proxy_visible(rt, key) { return proxy_own(mut rt, o, key)? }
+    match rt.kind_of(o) {
+        CLASS_MODULE => { return module_get(mut rt, o, key)? }
+        CLASS_TYPED_ARRAY => {
+            if typed_index(mut rt, key) is .Some(i) {
+                let v = typed_read(mut rt, Value.object(o), i)
+                if !v.is_undefined() && immutable_view(rt, Value.object(o)) { return .Some(Desc.data(v, ENUMERABLE)) }
+                return if v.is_undefined() { .None } else { .Some(Desc.data(v, PLAIN)) }
+            }
+        }
+        CLASS_ARRAY => {
+            if key.bits == js.sym.LENGTH.bits {
+                return .Some(Desc.data(rt.val(o + 2), if rt.heap[o] & HF_FIXED_LENGTH != 0 { 0 } else { WRITABLE }))
+            }
+        }
+        CLASS_STRING => {
+            let s = rt.val(o + 2)
+            if key.bits == js.sym.LENGTH.bits { return .Some(Desc.data(Value.uint(rt.str_len(s).to_u64()), 0)) }
+            if key.is_index() && key.ix() < rt.str_len(s) {
+                let c = rt.chars(s)
+                return .Some(Desc.data(rt.str_unit(rt.unit(c, key.ix())), ENUMERABLE))
+            }
+        }
+        CLASS_ARGUMENTS => {
+            let slot = arg_slot(rt, o, key)
+            if slot != 0 {
+                let v = rt.val(slot)
+                return match ordinary_get_own(mut rt, o, key) {
+                    .Some(d) => .Some(Desc { value: v, ..d })
+                    .None => .None
+                }
+            }
+        }
+        CLASS_HOST_EXOTIC | CLASS_HOST_ALL => {
+            // Ordinary properties first (expandos and what the page defined); the hook decides
+            // which names it wants to win.
+            if rt.exotic(EXOTIC_GET, o, key, EMPTY)? { return .Some(rt.desc) }
+        }
+        _ => {}
+    }
+    ordinary_get_own(mut rt, o, key)
+}
+
+/// Recompute the address: adding a binding can reallocate the environment's overflow list.
+priv fn arg_slot(rt: Runtime, o: u32, key: Key) -> u32 {
+    if !key.is_index() { return 0 }
+    let map = rt.val(o + 3).ix()
+    if key.ix() >= rt.list_cap(map) { return 0 }
+    let v = rt.list_get(map, key.ix())
+    if !v.is_string() { return 0 }
+    let scope = rt.val(o + 2).ix()
+    let shape = rt.shape_of(scope)
+    let pos = rt.find_prop(shape, Key { bits: v.bits })
+    if pos == NIL { return 0 }
+    rt.slot_at(scope, shape, rt.prop_at(shape, pos).slot)
+}
+
+
+// -- [[Get]] --------------------------------------------------------------------------------------
+
+/// The value of property `key` of object `o`, running a getter with `this` = `receiver`.
+@inline(never)
+pub fn Runtime.get_prop(mut rt: Runtime, o: u32, key: Key, receiver: Value) -> Value fails { Throw } {
+    let at = o
+    loop {
+        let class = rt.kind_of(at)
+        if class == CLASS_PROXY && proxy_visible(rt, key) { return proxy_access(mut rt, at, key, receiver, EMPTY)? }
+        if class == CLASS_TYPED_ARRAY && typed_index(mut rt, key) is .Some(i) {
+            return typed_read(mut rt, Value.object(at), i)
+        }
+        if is_exotic(class) {
+            if rt.get_own(at, key)? is .Some(d) {
+                if d.flags & ACCESSOR == 0 { return d.value }
+                if d.get.is_undefined() { return UNDEFINED }
+                return rt.call(d.get, receiver, [])?
+            }
+        } else {
+            if key.is_index() {
+                let list = rt.elems(at)
+                if key.ix() < rt.list_cap(list) {
+                    let v = rt.list_get(list, key.ix())
+                    if !v.is_empty() { return v }
+                }
+            }
+            if rt.heap[at] & HF_LAZY != 0 && (class == CLASS_STATE || is_lazy_key(key)) { rt.unlazy(at) }
+            let shape = rt.shape_of(at)
+            let pos = rt.find_prop(shape, key)
+            if pos != NIL {
+                let p = rt.prop_at(shape, pos)
+                let v = rt.val(rt.slot_at(at, shape, p.slot))
+                if p.flags & ACCESSOR == 0 { return v }
+                let g = rt.val(v.ix() + 1)
+                if (key == js.sym.CALLER || key == js.sym.ARGUMENTS) && g == rt.proto(F_THROW_TYPE_ERROR) && at == rt.proto(P_FUNCTION).ix() {
+                    if key == js.sym.CALLER {
+                        if sloppy_caller(rt, receiver) is .Some(caller) { return caller }
+                    } else if sloppy_arguments(mut rt, receiver) is .Some(args) { return args }
+                }
+                if g.is_undefined() { return UNDEFINED }
+                return rt.call(g, receiver, [])?
+            }
+        }
+        at = rt.shapes[rt.shape_of(at)].proto
+        if at == 0 { return UNDEFINED }
+    }
+    UNDEFINED
+}
+
+@inline
+priv fn is_lazy_key(key: Key) -> bool {
+    key.bits == js.sym.LENGTH.bits || key.bits == js.sym.NAME.bits || key.bits == js.sym.PROTOTYPE.bits
+}
+
+pub fn Runtime.has_prop(mut rt: Runtime, o: u32, key: Key) -> bool fails { Throw } {
+    let at = o
+    loop {
+        let class = rt.kind_of(at)
+        if class == CLASS_MODULE { return module_has(mut rt, at, key)? }
+        if class == CLASS_PROXY && proxy_visible(rt, key) { return proxy_has_delete(mut rt, at, key, false)? }
+        if class == CLASS_TYPED_ARRAY && typed_index(mut rt, key) is .Some(i) {
+            return i < typed_length(rt, Value.object(at))
+        }
+        // Ordinary named presence needs neither a slot read nor a
+        // descriptor. Keep lazy materialization and all exotic hooks.
+        if !key.is_index() && !is_exotic(class) && rt.heap[at] & HF_LAZY == 0 {
+            let shape = rt.shape_of(at)
+            if rt.find_prop(shape, key) != NIL { return true }
+            at = rt.shapes[shape].proto
+        } else {
+            if rt.get_own(at, key)?.is_some() { return true }
+            at = rt.shapes[rt.shape_of(at)].proto
+        }
+        if at == 0 { return false }
+    }
+    false
+}
+
+// -- [[Set]] --------------------------------------------------------------------------------------
+
+/// `receiver[key] = v`, looking for setters from `o` up. False when the standard says so: read-only,
+/// no setter, not extensible.
+@inline(never)
+pub fn Runtime.set_prop(mut rt: Runtime, o: u32, key: Key, v: Value, receiver: Value) -> bool fails { Throw } {
+    if receiver == Value.object(o) && rt.kind_of(o) == CLASS_HOST_EXOTIC && rt.exotic(EXOTIC_SET, o, key, v)? {
+        return rt.ret != FALSE
+    }
+    let at = o
+    loop {
+        let class = rt.kind_of(at)
+        if class == CLASS_MODULE { return false }
+        if class == CLASS_PROXY && proxy_visible(rt, key) { return proxy_access(mut rt, at, key, receiver, v)? == TRUE }
+        if class == CLASS_TYPED_ARRAY && typed_index(mut rt, key) is .Some(i) {
+            if immutable_view(rt, Value.object(at)) { return false }
+            if receiver == Value.object(at) {
+                typed_write(mut rt, receiver, i, v)?
+                return true
+            }
+            if i >= typed_length(rt, Value.object(at)) { return true }
+        }
+        if is_exotic(class) || rt.heap[at] & HF_LAZY != 0 || (key.is_index() && at != receiver.ix()) {
+            if rt.get_own(at, key)? is .Some(d) { return set_found(mut rt, d, key, v, receiver, at)? }
+        } else {
+            if key.is_index() {
+                let list = rt.elems(at)
+                if key.ix() < rt.list_cap(list) && !rt.list_get(list, key.ix()).is_empty() {
+                    if rt.heap[at] & HF_FROZEN_ELEMS != 0 { return false }
+                    rt.list_set(list, key.ix(), v)
+                    return true
+                }
+            }
+            let shape = rt.shape_of(at)
+            let pos = rt.find_prop(shape, key)
+            if pos != NIL {
+                let p = rt.prop_at(shape, pos)
+                let slot = rt.slot_at(at, shape, p.slot)
+                if p.flags & ACCESSOR != 0 {
+                    let s = rt.val(rt.val(slot).ix() + 2)
+                    if s.is_undefined() { return false }
+                    let _ = rt.call(s, receiver, [v])?
+                    return true
+                }
+                if p.flags & WRITABLE == 0 { return false }
+                if receiver.is_object() && receiver.ix() == at {
+                    rt.set_val(slot, v)
+                    return true
+                }
+                return put_on_receiver(mut rt, key, v, receiver)?
+            }
+        }
+        at = rt.shapes[rt.shape_of(at)].proto
+        if at == 0 { return put_on_receiver(mut rt, key, v, receiver)? }
+    }
+    false
+}
+
+priv fn set_found(mut rt: Runtime, d: Desc, key: Key, v: Value, receiver: Value, at: u32) -> bool fails { Throw } {
+    if d.flags & ACCESSOR != 0 {
+        if d.set.is_undefined() { return false }
+        let _ = rt.call(d.set, receiver, [v])?
+        return true
+    }
+    if d.flags & WRITABLE == 0 { return false }
+    if receiver.is_object() && receiver.ix() == at && rt.kind_of(at) != CLASS_HOST_EXOTIC {
+        return rt.define_own(at, key, Desc { value: v, get: UNDEFINED, set: UNDEFINED, flags: HAS_VALUE })?
+    }
+    put_on_receiver(mut rt, key, v, receiver)?
+}
+
+/// The last step of an ordinary [[Set]]: change or make a data property of the receiver itself.
+priv fn put_on_receiver(mut rt: Runtime, key: Key, v: Value, receiver: Value) -> bool fails { Throw } {
+    if !receiver.is_object() { return false }
+    let r = receiver.ix()
+    let class = rt.kind_of(r)
+    if !is_exotic(class) && rt.heap[r] & HF_LAZY == 0 && !key.is_index() {
+        let shape = rt.shape_of(r)
+        if rt.find_prop(shape, key) == NIL {
+            if rt.shapes[shape].flags & SF_NO_EXTEND != 0 { return false }
+            rt.add_prop(r, key, PLAIN, v)
+            return true
+        }
+    }
+    if class == CLASS_ARRAY && key.is_index() && rt.heap[r] & HF_NO_EXTEND == 0 {
+        if ordinary_get_own(mut rt, r, key).is_none() { return array_add(mut rt, r, key.ix(), v) }
+    }
+    if rt.get_own(r, key)? is .Some(d) {
+        if d.flags & ACCESSOR != 0 || d.flags & WRITABLE == 0 { return false }
+        return rt.define_own(r, key, Desc { value: v, get: UNDEFINED, set: UNDEFINED, flags: HAS_VALUE })?
+    }
+    rt.define_own(r, key, Desc.data(v, PLAIN))?
+}
+
+/// A new element of an extensible array.
+priv fn array_add(mut rt: Runtime, o: u32, i: u32, v: Value) -> bool {
+    let len = rt.array_len(o)
+    if i >= len {
+        if rt.heap[o] & HF_FIXED_LENGTH != 0 { return false }
+        rt.set_array_len(o, i + 1)
+    }
+    add_elem(mut rt, o, i, v, PLAIN)
+    true
+}
+
+/// Add an element with an index key that `o` doesn't have.
+pub fn Runtime.push_elem(mut rt: Runtime, o: u32, i: u32, v: Value) { add_elem(mut rt, o, i, v, PLAIN) }
+
+@inline
+priv fn add_elem(mut rt: Runtime, o: u32, i: u32, v: Value, flags: u32) {
+    let list = rt.elems(o)
+    let cap = rt.list_cap(list)
+    if flags == PLAIN && i < cap && rt.heap[o] & (HF_FROZEN_ELEMS | HF_SEALED_ELEMS) == 0 {
+        rt.list_set(list, i, v)
+        if rt.heap[o] & HF_PROTO != 0 { rt.index_protos = true }
+        return
+    }
+    add_elem_slow(mut rt, o, i, v, flags)
+}
+
+priv fn add_elem_slow(mut rt: Runtime, o: u32, i: u32, v: Value, flags: u32) {
+    let list = rt.elems(o)
+    let cap = rt.list_cap(list)
+    if rt.heap[o] & HF_PROTO != 0 { rt.index_protos = true }
+    let dense = flags == PLAIN && rt.heap[o] & (HF_FROZEN_ELEMS | HF_SEALED_ELEMS) == 0 && rt.shapes[rt.shape_of(o)].flags & SF_INDEXES == 0
+    // Grow the list when at least about an eighth of it would be used, or it's small anyway.
+    // An object with a number for a key, `{[id]: x}`, is no array: a list up to that number would be 7 kB for one entry, and pages
+    // make many thousands of them in one go. Doubling is only for small lists: the keys of `enum Flags { A = 1, B = 2, C = 4 ... }` are
+    // always within twice the last one, and would end at a list of 512 MB for 28 entries.
+    let near = if rt.kind_of(o) == CLASS_ARRAY { cap + 1024 } else { std.num.min(cap * 2 + 32, 1024) }
+    if dense && i < 0x0800_0000 && (i <= near || (i / 8 < cap && filled(rt, list) > i / 8)) {
+        let to = rt.grow_list(list, std.num.max(i + 1, if i < 4 { 4 } else { cap + cap / 2 + 1 }))
+        set_elems(mut rt, o, to)
+        rt.list_set(to, i, v)
+        return
+    }
+    rt.add_prop(o, Key.index(i), flags, v)
+}
+
+priv fn filled(rt: Runtime, list: u32) -> u32 {
+    let n: u32 = 0
+    for i in 0u32..rt.list_cap(list) { if !rt.list_get(list, i).is_empty() { n += 1 } }
+    n
+}
+
+/// Turn dense elements into ordinary properties, for attributes the list can't express.
+priv fn undense(mut rt: Runtime, o: u32) {
+    let list = rt.elems(o)
+    let flags = elem_flags(rt, o)
+    set_elems(mut rt, o, 0)
+    rt.heap[o] &= ~(HF_FROZEN_ELEMS | HF_SEALED_ELEMS)
+    for i in 0u32..rt.list_cap(list) {
+        let v = rt.list_get(list, i)
+        if !v.is_empty() { rt.add_prop(o, Key.index(i), flags, v) }
+    }
+    rt.make_dict(o)
+    rt.shapes[rt.shape_of(o)].flags |= SF_INDEXES
+}
+
+// -- [[DefineOwnProperty]] ------------------------------------------------------------------------
+
+pub fn Runtime.define_own(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool fails { Throw } {
+    if rt.kind_of(o) == CLASS_PROXY && proxy_visible(rt, key) { return proxy_define(mut rt, o, key, d)? }
+    match rt.kind_of(o) {
+        CLASS_MODULE => {
+            let .Some(cur) = rt.get_own(o, key)? else { return false }
+            if d.flags & HAS_WRITABLE != 0 && (d.flags ^ cur.flags) & WRITABLE != 0 { return false }
+            if d.flags & HAS_VALUE != 0 && !rt.same_value(d.value, cur.value) { return false }
+            return compatible(mut rt, cur, d)
+        }
+        CLASS_TYPED_ARRAY => {
+            if typed_index(mut rt, key) is .Some(i) { return typed_define(mut rt, Value.object(o), i, d)? }
+        }
+        CLASS_ARRAY => {
+            if key.bits == js.sym.LENGTH.bits { return define_length(mut rt, o, d)? }
+            if key.is_index() {
+                let len = rt.array_len(o)
+                if key.ix() >= len {
+                    if rt.heap[o] & HF_FIXED_LENGTH != 0 { return false }
+                    if !ordinary_define(mut rt, o, key, d) { return false }
+                    rt.set_array_len(o, key.ix() + 1)
+                    return true
+                }
+            }
+        }
+        CLASS_STRING => {
+            if rt.get_own(o, key)? is .Some(cur) {
+                if cur.flags & CONFIGURABLE == 0 && ordinary_get_own(mut rt, o, key).is_none() {
+                    return compatible(mut rt, cur, d)
+                }
+            }
+        }
+        CLASS_ARGUMENTS => { return define_argument(mut rt, o, key, d)? }
+        CLASS_HOST_EXOTIC | CLASS_HOST_ALL => {
+            rt.desc = d
+            if rt.exotic(EXOTIC_DEFINE, o, key, d.value)? { return rt.ret.bits != FALSE.bits }
+        }
+        _ => {}
+    }
+    ordinary_define(mut rt, o, key, d)
+}
+
+/// ValidateAndApplyPropertyDescriptor's checks: may `d` be applied to an existing `cur`?
+priv fn compatible(mut rt: Runtime, cur: Desc, d: Desc) -> bool {
+    if cur.flags & CONFIGURABLE != 0 { return true }
+    if d.flags & HAS_CONFIGURABLE != 0 && d.flags & CONFIGURABLE != 0 { return false }
+    if d.flags & HAS_ENUMERABLE != 0 && (d.flags ^ cur.flags) & ENUMERABLE != 0 { return false }
+    if !d.is_accessor() && !d.is_data() { return true }
+    if d.is_accessor() != (cur.flags & ACCESSOR != 0) { return false }
+    if cur.flags & ACCESSOR != 0 {
+        if d.flags & HAS_GET != 0 && d.get != cur.get { return false }
+        if d.flags & HAS_SET != 0 && d.set != cur.set { return false }
+        return true
+    }
+    if cur.flags & WRITABLE != 0 { return true }
+    if d.flags & HAS_WRITABLE != 0 && d.flags & WRITABLE != 0 { return false }
+    if d.flags & HAS_VALUE != 0 && !rt.same_value(d.value, cur.value) { return false }
+    true
+}
+
+pub fn Runtime.ordinary_define(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool { ordinary_define(mut rt, o, key, d) }
+
+priv fn ordinary_define(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool {
+    let .Some(cur) = ordinary_get_own(mut rt, o, key) else {
+        if rt.heap[o] & HF_NO_EXTEND != 0 { return false }
+        let flags = d.flags & 7
+        if d.is_accessor() {
+            let pair = rt.new_accessor(d.get, d.set)
+            rt.add_prop(o, key, (flags & 6) | ACCESSOR, Value.cell(pair))
+            return true
+        }
+        if key.is_index() { add_elem(mut rt, o, key.ix(), d.value, flags) } else { rt.add_prop(o, key, flags, d.value) }
+        return true
+    }
+    if !compatible(mut rt, cur, d) { return false }
+    let mask: u32 = 0
+    if d.flags & HAS_ENUMERABLE != 0 { mask |= ENUMERABLE }
+    if d.flags & HAS_CONFIGURABLE != 0 { mask |= CONFIGURABLE }
+    let flags = (cur.flags & 6 & ~mask) | (d.flags & mask)
+    let value = cur.value
+    if d.is_accessor() {
+        let get = if d.flags & HAS_GET != 0 { d.get } else { cur.get }
+        let set = if d.flags & HAS_SET != 0 { d.set } else { cur.set }
+        value = Value.cell(rt.new_accessor(get, set))
+        flags |= ACCESSOR
+    } else if cur.flags & ACCESSOR != 0 && !d.is_data() {
+        value = Value.cell(rt.new_accessor(cur.get, cur.set))
+        flags |= ACCESSOR
+    } else {
+        if d.flags & HAS_VALUE != 0 { value = d.value } else if cur.flags & ACCESSOR != 0 { value = UNDEFINED }
+        flags |= if d.flags & HAS_WRITABLE != 0 { d.flags & WRITABLE } else { cur.flags & WRITABLE }
+    }
+    if key.is_index() {
+        let list = rt.elems(o)
+        if key.ix() < rt.list_cap(list) && !rt.list_get(list, key.ix()).is_empty() {
+            if flags == elem_flags(rt, o) {
+                rt.list_set(list, key.ix(), value)
+                return true
+            }
+            undense(mut rt, o)
+        }
+    }
+    let pos = rt.find_prop(rt.shape_of(o), key)
+    rt.set_prop_flags(o, pos, flags)
+    let shape = rt.shape_of(o)
+    let at = rt.slot_at(o, shape, rt.prop_at(shape, pos).slot)
+    rt.set_val(at, value)
+    true
+}
+
+priv fn define_argument(mut rt: Runtime, o: u32, key: Key, d: Desc) -> bool fails { Throw } {
+    let slot = arg_slot(rt, o, key)
+    if slot == 0 { return ordinary_define(mut rt, o, key, d) }
+    let e = d
+    if d.is_data() && d.flags & HAS_VALUE == 0 && d.flags & HAS_WRITABLE != 0 && d.flags & WRITABLE == 0 {
+        e.value = rt.val(slot)
+        e.flags |= HAS_VALUE
+    }
+    if !ordinary_define(mut rt, o, key, e) { return false }
+    let map = rt.val(o + 3).ix()
+    if d.is_accessor() { rt.list_set(map, key.ix(), EMPTY) } else {
+        if d.flags & HAS_VALUE != 0 { rt.set_val(slot, d.value) }
+        if d.flags & HAS_WRITABLE != 0 && d.flags & WRITABLE == 0 { rt.list_set(map, key.ix(), EMPTY) }
+    }
+    true
+}
+
+/// ArraySetLength.
+priv fn define_length(mut rt: Runtime, o: u32, d: Desc) -> bool fails { Throw } {
+    let old = rt.array_len(o)
+    let n = old
+    if d.flags & HAS_VALUE != 0 {
+        let x = rt.to_uint32(d.value)?
+        let y = rt.to_number(d.value)?
+        if x.to_f64() != y { fail rt.range_error("Invalid array length") }
+        n = x
+    }
+    let fixed = rt.heap[o] & HF_FIXED_LENGTH != 0
+    let cur = Desc.data(Value.uint(rt.array_len(o).to_u64()), if fixed { 0 } else { WRITABLE })
+    let e = d
+    if d.flags & HAS_VALUE != 0 { e.value = Value.uint(n.to_u64()) }
+    if !compatible(mut rt, cur, e) { return false }
+    let ok = true
+    if n != rt.array_len(o) { ok = truncate_array(mut rt, o, n) }
+    if d.flags & HAS_WRITABLE != 0 && d.flags & WRITABLE == 0 { rt.heap[o] |= HF_FIXED_LENGTH }
+    ok
+}
+
+/// Set an array's length, deleting what is past it. Stops at an element that can't be deleted and
+/// answers false.
+pub fn Runtime.set_length(mut rt: Runtime, o: u32, n: u32) -> bool {
+    if rt.heap[o] & HF_FIXED_LENGTH != 0 { return n == rt.array_len(o) }
+    truncate_array(mut rt, o, n)
+}
+
+priv fn truncate_array(mut rt: Runtime, o: u32, n: u32) -> bool {
+    let old = rt.array_len(o)
+    if n < old {
+        let list = rt.elems(o)
+        let cap = rt.list_cap(list)
+        if rt.heap[o] & (HF_FROZEN_ELEMS | HF_SEALED_ELEMS) != 0 {
+            let i = std.num.min(cap, old)
+            while i > n {
+                if !rt.list_get(list, i - 1).is_empty() {
+                    rt.set_array_len(o, i)
+                    return false
+                }
+                i -= 1
+            }
+        } else if n < cap {
+            if cap > 64 && n < cap / 4 {
+                // Give the tail back.
+                let keep = (n + 1) | 1
+                rt.heap[list] = (rt.heap[list] & 0xFFFF_FFFF_0000_0000) | keep.to_u64()
+                rt.retire(list + keep + 1, list + 1 + cap)
+                for i in n..keep { rt.list_set(list, i, EMPTY) }
+            } else { for i in n..std.num.min(cap, old) { rt.list_set(list, i, EMPTY) } }
+        }
+        if rt.shapes[rt.shape_of(o)].flags & SF_INDEXES != 0 {
+            let doomed: Vec<u32> = []
+            let shape = rt.shape_of(o)
+            for i in 0u32..rt.shapes[shape].count {
+                let k = Key { bits: rt.prop_at(shape, i).key }
+                if k.bits != 0 && k.is_index() && k.ix() >= n { doomed.push(k.ix()) }
+            }
+            doomed.sort()
+            let i = doomed.len()
+            while i > 0 {
+                i -= 1
+                let pos = rt.find_prop(rt.shape_of(o), Key.index(doomed[i]))
+                if rt.prop_at(rt.shape_of(o), pos).flags & CONFIGURABLE == 0 {
+                    rt.set_array_len(o, doomed[i] + 1)
+                    return false
+                }
+                rt.remove_prop(o, pos)
+            }
+        }
+    }
+    rt.set_array_len(o, n)
+    true
+}
+
+// -- [[Delete]] -----------------------------------------------------------------------------------
+
+pub fn Runtime.delete_own(mut rt: Runtime, o: u32, key: Key) -> bool fails { Throw } {
+    if rt.kind_of(o) == CLASS_PROXY && proxy_visible(rt, key) { return proxy_has_delete(mut rt, o, key, true)? }
+    match rt.kind_of(o) {
+        CLASS_MODULE => { return !module_has(mut rt, o, key)? }
+        CLASS_TYPED_ARRAY => {
+            if typed_index(mut rt, key) is .Some(i) { return i >= typed_length(rt, Value.object(o)) }
+        }
+        CLASS_ARRAY => { if key.bits == js.sym.LENGTH.bits { return false } }
+        // Error.stack reads what is kept here. Deleting it is how scripts get rid of it.
+        CLASS_ERROR => { if key == js.sym.STACK && rt.get_own(o, key)?.is_none() { rt.set_hidden(Value.object(o), 0, UNDEFINED) } }
+        CLASS_STRING => {
+            if rt.get_own(o, key)? is .Some(d) { if d.flags & CONFIGURABLE == 0 { return false } }
+        }
+        CLASS_ARGUMENTS => {
+            if !ordinary_delete(mut rt, o, key) { return false }
+            if arg_slot(rt, o, key) != 0 {
+                let map = rt.val(o + 3).ix()
+                rt.list_set(map, key.ix(), EMPTY)
+            }
+            return true
+        }
+        CLASS_HOST_EXOTIC | CLASS_HOST_ALL => { if rt.exotic(EXOTIC_DELETE, o, key, EMPTY)? { return rt.ret.bits != FALSE.bits } }
+        _ => {}
+    }
+    ordinary_delete(mut rt, o, key)
+}
+
+priv fn ordinary_delete(mut rt: Runtime, o: u32, key: Key) -> bool {
+    if key.is_index() {
+        let list = rt.elems(o)
+        if key.ix() < rt.list_cap(list) && !rt.list_get(list, key.ix()).is_empty() {
+            if rt.heap[o] & (HF_FROZEN_ELEMS | HF_SEALED_ELEMS) != 0 { return false }
+            rt.list_set(list, key.ix(), EMPTY)
+            return true
+        }
+    }
+    if rt.heap[o] & HF_LAZY != 0 { rt.unlazy(o) }
+    let shape = rt.shape_of(o)
+    let pos = rt.find_prop(shape, key)
+    if pos == NIL { return true }
+    if rt.prop_at(shape, pos).flags & CONFIGURABLE == 0 { return false }
+    rt.remove_prop(o, pos)
+    true
+}
+
+// -- [[OwnPropertyKeys]] --------------------------------------------------------------------------
+
+/// The keys "0" to `n - 1`. Whoever asks makes a string of each, so a number that can't fit on the heap is refused
+/// before the list takes a gigabyte.
+priv fn index_keys(mut rt: Runtime, n: u64) -> Vec<Key> fails { Throw } {
+    if n > rt.heap_limit / 32 { fail rt.range_error("Too many keys") }
+    let out: Vec<Key> = Vec.with_capacity(n + 1)
+    for i in 0..n { out.push(Key.index(i.to_u32())) }
+    out
+}
+
+/// The own keys in the standard's order: indexes ascending, strings, then symbols, both as added.
+/// Private names are left out.
+pub fn Runtime.own_keys(mut rt: Runtime, o: u32) -> Vec<Key> fails { Throw } {
+    if rt.kind_of(o) == CLASS_PROXY { return proxy_keys(mut rt, o)? }
+    let out: Vec<Key> = []
+    match rt.kind_of(o) {
+        CLASS_MODULE => {
+            demand_namespace(mut rt, o)?
+            let id = rt.hidden(Value.object(o), 0).ix()
+            out.append_copy(rt.modules.entries[id].names)
+            out.push(js.sym.AT_TO_STRING_TAG)
+            return move out
+        }
+        CLASS_TYPED_ARRAY => {
+            out = index_keys(mut rt, typed_length(rt, Value.object(o)))?
+        }
+        CLASS_STRING => out = index_keys(mut rt, rt.str_len(rt.val(o + 2)).to_u64())?
+        CLASS_HOST_EXOTIC | CLASS_HOST_ALL => {
+            rt.keys.clear()
+            let _ = rt.exotic(EXOTIC_KEYS, o, Key.index(0), EMPTY)?
+            out = std.mem.take(mut rt.keys)
+        }
+        _ => {}
+    }
+    if rt.heap[o] & HF_LAZY != 0 { rt.unlazy(o) }
+    let list = rt.elems(o)
+    for i in 0u32..rt.list_cap(list) { if !rt.list_get(list, i).is_empty() { out.push(Key.index(i)) } }
+    let shape = rt.shape_of(o)
+    let count = rt.shapes[shape].count
+    if rt.shapes[shape].flags & SF_INDEXES != 0 {
+        let start = out.len()
+        for i in 0u32..count {
+            let k = Key { bits: rt.prop_at(shape, i).key }
+            if k.bits != 0 && k.is_index() { out.push(k) }
+        }
+        if start > 0 || out.len() > 1 { out.sort_by { a, b => a.bits.cmp(b.bits) } }
+    }
+    match rt.kind_of(o) {
+        CLASS_ARRAY => out.push(js.sym.LENGTH)
+        CLASS_STRING => out.push(js.sym.LENGTH)
+        _ => {}
+    }
+    let symbols = false
+    for i in 0u32..count {
+        let k = Key { bits: rt.prop_at(shape, i).key }
+        if k.is_string() { out.push(k) } else if k.is_symbol() { symbols = true }
+    }
+    if symbols {
+        for i in 0u32..count {
+            let k = Key { bits: rt.prop_at(shape, i).key }
+            if k.is_symbol() && rt.heap[k.ix()] & HF_PRIVATE == 0 { out.push(k) }
+        }
+    }
+    out
+}
+
+// -- Prototype and extensibility ------------------------------------------------------------------
+
+/// [[GetPrototypeOf]]: an object or null.
+/// What `o` inherits from by its shape: asks no proxy.
+pub fn Runtime.plain_proto(rt: Runtime, o: Value) -> Value {
+    let p = rt.shapes[rt.shape_of(o.ix())].proto
+    if p == 0 { NULL } else { Value.object(p) }
+}
+
+pub fn Runtime.proto_of(mut rt: Runtime, o: u32) -> Value fails { Throw } {
+    if rt.kind_of(o) == CLASS_PROXY { return proxy_proto(mut rt, o, EMPTY)? }
+    let p = rt.shapes[rt.shape_of(o)].proto
+    if p == 0 { NULL } else { Value.object(p) }
+}
+
+/// On a host cell the array-only length flag is free. Location must
+/// remain extensible but cannot change its prototype.
+priv const HF_HOST_FIXED_PROTO: u64 = HF_FIXED_LENGTH
+
+pub fn Runtime.pin_host_prototype(mut rt: Runtime, v: Value) {
+    if rt.class_of(v) == CLASS_HOST { rt.heap[v.ix()] |= HF_HOST_FIXED_PROTO }
+}
+
+priv fn pinned_host(rt: Runtime, o: u32) -> bool {
+    rt.kind_of(o) == CLASS_HOST && rt.heap[o] & HF_HOST_FIXED_PROTO != 0
+}
+
+/// [[SetPrototypeOf]]: `proto` is an object or null.
+pub fn Runtime.set_proto_of(mut rt: Runtime, o: u32, proto: Value) -> bool fails { Throw } {
+    if rt.kind_of(o) == CLASS_PROXY { return proxy_proto(mut rt, o, proto)? == TRUE }
+    let p = if proto.is_object() { proto.ix() } else { 0 }
+    if rt.shapes[rt.shape_of(o)].proto == p { return true }
+    if pinned_host(rt,o) || rt.heap[o] & HF_NO_EXTEND != 0 || rt.kind_of(o) == CLASS_MODULE || o == rt.proto(P_OBJECT).ix() { return false }
+    let q = p
+    while q != 0 {
+        if q == o { return false }
+        if rt.kind_of(q) == CLASS_PROXY { break }
+        q = rt.shapes[rt.shape_of(q)].proto
+    }
+    rt.change_proto(o, p)
+    true
+}
+
+pub fn Runtime.is_extensible(mut rt: Runtime, o: u32) -> bool fails { Throw } {
+    if rt.kind_of(o) == CLASS_PROXY { return proxy_extensible(mut rt, o, false)? }
+    rt.heap[o] & HF_NO_EXTEND == 0
+}
+
+pub fn Runtime.prevent_extensions(mut rt: Runtime, o: u32) -> bool fails { Throw } {
+    if pinned_host(rt,o) { return false }
+    if rt.kind_of(o) == CLASS_PROXY { return proxy_extensible(mut rt, o, true)? }
+    if rt.kind_of(o) == CLASS_TYPED_ARRAY {
+        let buffer = rt.val(o + 2)
+        if !rt.hidden(buffer, 1).is_undefined() && (rt.hidden(buffer, 2) != TRUE || rt.val(o + 4).is_undefined()) { return false }
+    }
+    if rt.heap[o] & HF_LAZY != 0 { rt.unlazy(o) }
+    rt.stop_extending(o)
+    true
+}
+
+/// `Object.freeze` (or with `freeze` false, `Object.seal`) of an object that is no proxy, when all
+/// its own properties are plain: marks the elements in one go. The caller has prevented extensions.
+pub fn Runtime.lock_elems(mut rt: Runtime, o: u32, freeze: bool) {
+    rt.heap[o] |= if freeze { HF_FROZEN_ELEMS | HF_SEALED_ELEMS } else { HF_SEALED_ELEMS }
+}

@@ -1,0 +1,651 @@
+/// Custom elements: the registry, construction and upgrades, and reactions in the HTML Standard's
+/// order. Definitions and reactions are shared, but names are local to a registry.
+namespace web
+
+/// Callbacks in the order `define` reads them.
+const CB_CONNECTED: u32 = 0
+const CB_DISCONNECTED: u32 = 1
+const CB_MOVED: u32 = 2
+const CB_ADOPTED: u32 = 3
+const CB_ATTRIBUTE: u32 = 4
+const CB_FORM_ASSOCIATED: u32 = 5
+const CB_FORM_RESET: u32 = 6
+const CB_FORM_DISABLED: u32 = 7
+const CB_FORM_RESTORE: u32 = 8
+priv const CALLBACK_NAMES: [str; 9] = [
+    "connectedCallback", "disconnectedCallback", "connectedMoveCallback", "adoptedCallback", "attributeChangedCallback"
+    "formAssociatedCallback", "formResetCallback", "formDisabledCallback", "formStateRestoreCallback"
+]
+
+/// One `define`. Its values are rooted: definitions live as long as the page.
+pub struct Definition {
+    registry: u32 = 0
+    name: base.Atom
+    /// The tag; not `name` for a customized built-in element.
+    local: base.Atom
+    ctor: js.Value
+    callbacks: Vec<js.Value>
+    observed: Vec<str>
+    form: bool
+    no_internals: bool
+    no_shadow: bool
+    /// Elements being upgraded; `NO_NODE` once the constructor has taken its element.
+    building: Vec<base.NodeId> = []
+}
+
+pub enum Reaction {
+    Upgrade(u32)
+    Call { which: u32 }
+    Adopted { old: base.NodeId, now: base.NodeId }
+    Attribute { name: str, old: Option<str>, now: Option<str>, ns: Option<str> }
+}
+
+pub struct CustomState {
+    priv defs: Vec<Definition> = []
+    priv by_name: Map<u64, u32> = Map.new()
+    /// Definition of each element that has one, being upgraded included.
+    priv of_node: Map<u32, u32> = Map.new()
+    priv reactions: Map<u32, Vec<Reaction>> = Map.new()
+    /// Elements with reactions to run, for all levels of `[CEReactions]` calls in one list: each
+    /// level runs what was added since it began.
+    pub queue: Vec<base.NodeId> = []
+    /// Those outside any such call: they wait for a microtask.
+    priv backup: Vec<base.NodeId> = []
+    priv waiting: Map<u64, js.Value> = Map.new()
+    /// Nodes below this index have been looked at after parsing.
+    priv seen: u32 = 0
+    priv defining: Set<u32> = Set.new()
+    priv registries: Vec<js.Value> = []
+    priv constructing: Vec<u32> = []
+}
+
+/// Nodes with reactions to come.
+pub fn CustomState.pending_nodes(s: CustomState) -> Vec<base.NodeId> {
+    let out = s.backup.clone()
+    for k in s.reactions.keys_view() { out.push(base.NodeId { ix: k }) }
+    for d in s.defs { for n in d.building { if n.is_some() { out.push(n) } } }
+    out
+}
+
+pub fn CustomState.active(s: CustomState) -> bool { !s.defs.is_empty() }
+
+/// Custom elements are the page's own: other worlds have no registry, as in Chrome.
+pub fn Window_custom_elements(mut rt: js.Runtime) -> js.Value {
+    if world_number(rt) != 0 { return js.NULL }
+    win_object(mut rt, CLS_CUSTOM_ELEMENT_REGISTRY)
+}
+
+pub fn valid_custom_name(s: str) -> bool {
+    if !valid_element_name(s) || has_upper(s) || !s.contains("-") || s.byte(0) < 'a' || s.byte(0) > 'z' { return false }
+    !(s == "annotation-xml" || s == "color-profile" || s == "font-face" || s == "font-face-src" || s == "font-face-uri"
+        || s == "font-face-format" || s == "font-face-name" || s == "missing-glyph")
+}
+
+priv fn texts_of(mut rt: js.Runtime, o: js.Value, name: str) -> Vec<str> fails { js.Throw } {
+    let v = rt.get_str(o, name)?
+    let out: Vec<str> = []
+    if v.is_undefined() { return out }
+    for x in rt.iterate_to_vec(v)? { out.push(rt.to_text(x)?) }
+    out
+}
+
+pub fn CustomElementRegistry_define(mut rt: js.Runtime, this: Ref, name: str, ctor: js.Value, options: ElementDefinitionOptions) fails { js.Throw } {
+    if !rt.is_constructor(ctor) { fail rt.type_error("The constructor of '$name' is not a constructor") }
+    if !valid_custom_name(name) { fail dom_error(mut rt, "SyntaxError", "\"$name\" is not a valid custom element name") }
+    let a = rt.host.doc.atoms.intern(name)
+    if rt.host.dom.custom.by_name.contains(registry_key(this.ix, a)) { fail dom_error(mut rt, "NotSupportedError", "the name \"$name\" has already been used with this registry") }
+    for i in 0..rt.host.dom.custom.defs.len() {
+        if rt.host.dom.custom.defs[i].registry == this.ix && rt.host.dom.custom.defs[i].ctor == ctor { fail dom_error(mut rt, "NotSupportedError", "This constructor is already in use") }
+    }
+    let local = a
+    if options.extends is .Some(tag) {
+        if valid_custom_name(tag) || html_class(tag) == CLS_HTML_UNKNOWN_ELEMENT { fail dom_error(mut rt, "NotSupportedError", "'$tag' can't be extended") }
+        local = rt.host.doc.atoms.intern(tag)
+    }
+    if rt.host.dom.custom.defining.contains(this.ix) { fail dom_error(mut rt, "NotSupportedError", "An element is being defined already") }
+    let _ = rt.host.dom.custom.defining.insert(this.ix)
+    let made = try read_definition(mut rt, a, local, ctor)
+    let _ = rt.host.dom.custom.defining.remove(this.ix)
+    let d = made?
+    d.registry = this.ix
+    let _ = rt.root(d.ctor)
+    for i in 0..d.callbacks.len() { let _ = rt.root(d.callbacks[i]) }
+    let ix = rt.host.dom.custom.defs.len().to_u32()
+    rt.host.dom.custom.defs.push(move d)
+    rt.host.dom.custom.by_name.insert(registry_key(this.ix, a), ix)
+    upgrade_tree(mut rt, dom.PAGE, this.ix)
+    rt.host.dom.custom.seen = rt.host.doc.nodes.len().to_u32()
+    if rt.host.dom.custom.waiting.remove(registry_key(this.ix, a)) is .Some(p) { rt.resolve(p, ctor) }
+}
+
+priv fn read_definition(mut rt: js.Runtime, name: base.Atom, local: base.Atom, ctor: js.Value) -> Definition fails { js.Throw } {
+    let proto = rt.get(ctor, js.sym.PROTOTYPE)?
+    if !proto.is_object() { fail rt.type_error("The constructor's prototype is not an object") }
+    let callbacks: Vec<js.Value> = Vec.filled(9, js.NULL)
+    for i in 0..5u64 { callbacks[i] = lifecycle(mut rt, proto, i)? }
+    let observed: Vec<str> = if callbacks[CB_ATTRIBUTE].is_null() { [] } else { texts_of(mut rt, ctor, "observedAttributes")? }
+    let off = texts_of(mut rt, ctor, "disabledFeatures")?
+    let associated = rt.get_str(ctor, "formAssociated")?
+    let form = rt.truthy(associated)
+    if form { for i in 5..9u64 { callbacks[i] = lifecycle(mut rt, proto, i)? } }
+    Definition { name, local, ctor, callbacks: move callbacks, observed: move observed, form, no_internals: off.contains("internals"), no_shadow: off.contains("shadow") }
+}
+
+priv fn lifecycle(mut rt: js.Runtime, proto: js.Value, i: u64) -> js.Value fails { js.Throw } {
+    let f = rt.get_str(proto, CALLBACK_NAMES[i])?
+    if f.is_undefined() { return js.NULL }
+    if !rt.is_callable(f) { fail rt.type_error("${CALLBACK_NAMES[i]} is not a function") }
+    f
+}
+
+pub fn CustomElementRegistry_get(rt: js.Runtime, this: Ref, name: str) -> js.Value {
+    let .Some(a) = rt.host.doc.atoms.find(name) else { return js.UNDEFINED }
+    if rt.host.dom.custom.by_name.get_view(registry_key(this.ix, a)) is .Some(i) { rt.host.dom.custom.defs[i.to_owned()].ctor } else { js.UNDEFINED }
+}
+pub fn CustomElementRegistry_get_name(rt: js.Runtime, this: Ref, ctor: js.Value) -> Option<str> {
+    for i in 0..rt.host.dom.custom.defs.len() {
+        if rt.host.dom.custom.defs[i].registry == this.ix && rt.host.dom.custom.defs[i].ctor == ctor { return .Some(base.own(rt.host.doc.atoms.text(rt.host.dom.custom.defs[i].name))) }
+    }
+    .None
+}
+pub fn CustomElementRegistry_when_defined(mut rt: js.Runtime, this: Ref, name: str) -> js.Value fails { js.Throw } {
+    if !valid_custom_name(name) { fail dom_error(mut rt, "SyntaxError", "\"$name\" is not a valid custom element name") }
+    let a = rt.host.doc.atoms.intern(name)
+    let c = CustomElementRegistry_get(rt, this, name)
+    if !c.is_undefined() {
+        let p = rt.new_promise()
+        rt.resolve(p, c)
+        return p
+    }
+    if rt.host.dom.custom.waiting.lookup(registry_key(this.ix, a)) is .Some(p) { return p }
+    let p = rt.new_promise()
+    let _ = rt.root(p)
+    rt.host.dom.custom.waiting.insert(registry_key(this.ix, a), p)
+    p
+}
+pub fn CustomElementRegistry_upgrade(mut rt: js.Runtime, this: Ref, root: base.NodeId) { if rt.host.dom.custom.active() { upgrade_tree(mut rt, root, this.ix) } }
+
+// Finding definitions
+
+priv fn definition_named(s: CustomState, registry: u32, a: base.Atom) -> Option<u32> { if s.by_name.get_view(registry_key(registry, a)) is .Some(i) { .Some(i.to_owned()) } else { .None } }
+
+/// "Look up a custom element definition" for a tag and an `is` value.
+priv fn look_up(s: CustomState, registry: u32, local: base.Atom, is: base.Atom) -> Option<u32> {
+    if definition_named(s, registry, local) is .Some(i) { if s.defs[i].local == local { return .Some(i) } }
+    if is != base.NO_ATOM && definition_named(s, registry, is) is .Some(i) { if s.defs[i].local == local { return .Some(i) } }
+    .None
+}
+
+priv fn is_name(h: Host, n: base.NodeId) -> base.Atom {
+    if h.doc.is_names.get_view(n.ix) is .Some(a) { return a.to_owned() }
+    if h.doc.nodes[n.ix].flags & dom.F_SCRIPT_MADE != 0 { return base.NO_ATOM }
+    if h.doc.attr(n, base.atom.IS) is .Some(v) { h.doc.atoms.find(v) ?? base.NO_ATOM } else { base.NO_ATOM }
+}
+
+/// Feature opt-outs follow the current registry. Only when adoption has
+/// left the element without a registry (e.g. template contents) do we
+/// consult the definition retained from its upgrade.
+priv fn feature_definition(h: Host, n: base.NodeId) -> Option<u32> {
+    let registry = registry_of(h, n)
+    if registry == NO_SLOT { return h.dom.custom.of_node.lookup(n.ix) }
+    look_up(h.dom.custom, registry, h.doc.at(n).name, is_name(h, n))
+}
+
+/// The definition an element that isn't custom yet would be upgraded with.
+priv fn candidate(h: Host, n: base.NodeId) -> Option<u32> {
+    let e: view dom.Node = h.doc.nodes[n.ix]
+    if !(e.kind is .Element) || !(e.ns is .Html) || e.flags & (dom.F_CUSTOM_DEFINED | dom.F_CUSTOM_FAILED) != 0 { return .None }
+    look_up(h.dom.custom, registry_of(h, n), e.name, if e.attrs.is_empty() && h.doc.is_names.len() == 0 { base.NO_ATOM } else { is_name(h, n) })
+}
+
+/// The next node in shadow-including tree order: a host's shadow tree comes before its children.
+pub fn next_composed(d: dom.Document, n: base.NodeId, top: base.NodeId) -> base.NodeId {
+    if d.nodes[n.ix].shadow.is_some() { return d.nodes[n.ix].shadow }
+    if d.nodes[n.ix].first.is_some() { return d.nodes[n.ix].first }
+    after_composed(d, n, top)
+}
+priv fn after_composed(d: dom.Document, n: base.NodeId, top: base.NodeId) -> base.NodeId {
+    let at = n
+    while at != top {
+        if d.nodes[at.ix].next.is_some() { return d.nodes[at.ix].next }
+        if d.nodes[at.ix].flags & dom.F_SHADOW_ROOT != 0 {
+            at = d.nodes[at.ix].host
+            if d.nodes[at.ix].first.is_some() { return d.nodes[at.ix].first }
+            continue
+        }
+        at = d.nodes[at.ix].parent
+        if at.is_none() { return at }
+    }
+    base.NO_NODE
+}
+
+priv fn upgrade_tree(mut rt: js.Runtime, top: base.NodeId, registry: u32) {
+    let at = top
+    while at.is_some() {
+        if candidate(rt.host, at) is .Some(d) && rt.host.dom.custom.defs[d].registry == registry { enqueue(mut rt, at, .Upgrade(d)) }
+        at = next_composed(rt.host.doc, at, top)
+    }
+}
+
+/// The parser has added nodes behind our back: upgrade those before more scripts run.
+pub fn custom_parsed(mut rt: js.Runtime) {
+    if !rt.host.dom.custom.active() { return }
+    let i = rt.host.dom.custom.seen
+    let end = rt.host.doc.nodes.len().to_u32()
+    if i >= end { return }
+    rt.host.dom.custom.seen = end
+    let mark = web.bind.ce_enter(mut rt)
+    while i < end {
+        let n = base.NodeId { ix: i }
+        if candidate(rt.host, n) is .Some(d) { if rt.host.doc.is_connected(n) { enqueue(mut rt, n, .Upgrade(d)) } }
+        i += 1
+    }
+    web.bind.ce_leave(mut rt, mark)
+}
+
+// Reactions
+
+priv fn enqueue(mut rt: js.Runtime, n: base.NodeId, move r: Reaction) {
+    let list = rt.host.dom.custom.reactions.remove(n.ix) ?? []
+    list.push(move r)
+    rt.host.dom.custom.reactions.insert(n.ix, move list)
+    if rt.host.bindings.ce_depth > 0 {
+        rt.host.dom.custom.queue.push(n)
+        return
+    }
+    rt.host.dom.custom.backup.push(n)
+    if rt.host.dom.custom.backup.len() == 1 {
+        let m = dom_module(mut rt)
+        let f = rt.new_native(m, JOB_BACKUP, "", 0)
+        rt.enqueue(f)
+    }
+}
+
+/// Queue a lifecycle callback, if the element is custom and has it.
+priv fn enqueue_call(mut rt: js.Runtime, n: base.NodeId, which: u32) {
+    let .Some(d) = rt.host.dom.custom.of_node.lookup(n.ix) else { return }
+    if !rt.host.dom.custom.defs[d].callbacks[which].is_null() { enqueue(mut rt, n, .Call { which }) }
+}
+
+/// Run the reactions queued since `mark`.
+pub fn custom_run(mut rt: js.Runtime, mark: u32) {
+    let back = page_world(mut rt)
+    defer { rt.realm = back }
+    let i = mark.to_u64()
+    while i < rt.host.dom.custom.queue.len() {
+        let n = rt.host.dom.custom.queue[i]
+        i += 1
+        react(mut rt, n)
+    }
+    rt.host.dom.custom.queue.truncate(mark.to_u64())
+}
+
+priv fn custom_native(mut rt: js.Runtime, id: u32, a: js.Args) {
+    if id != JOB_BACKUP { return }
+    let back = page_world(mut rt)
+    defer { rt.realm = back }
+    let i: u64 = 0
+    while i < rt.host.dom.custom.backup.len() {
+        react(mut rt, rt.host.dom.custom.backup[i])
+        i += 1
+    }
+    rt.host.dom.custom.backup.clear()
+}
+
+priv fn react(mut rt: js.Runtime, n: base.NodeId) {
+    loop {
+        let list = rt.host.dom.custom.reactions.remove(n.ix) ?? []
+        if list.is_empty() { return }
+        let r = list.remove(0) catch { NotFound {} => return }
+        if !list.is_empty() { rt.host.dom.custom.reactions.insert(n.ix, move list) }
+        run_reaction(mut rt, n, r)
+    }
+}
+
+priv fn run_reaction(mut rt: js.Runtime, n: base.NodeId, r: Reaction) {
+    if r is .Upgrade(d) { return upgrade(mut rt, n, d) }
+    let .Some(d) = rt.host.dom.custom.of_node.lookup(n.ix) else { return }
+    let args: Vec<js.Value> = []
+    let which = CB_ATTRIBUTE
+    match r {
+        .Call { which: w } => which = w
+        .Adopted { old, now } => {
+            which = CB_ADOPTED
+            args.push(wrap_node(mut rt, old))
+            args.push(wrap_node(mut rt, now))
+        }
+        .Attribute { name, old, now, ns } => {
+            args.push(rt.str(name))
+            args.push(text_or_null(mut rt, old))
+            args.push(text_or_null(mut rt, now))
+            args.push(text_or_null(mut rt, ns))
+        }
+        _ => return
+    }
+    if which == CB_FORM_ASSOCIATED { args.push(wrap_or_null(mut rt, form_owner(rt.host.doc, n))) }
+    if which == CB_FORM_DISABLED { args.push(js.Value.bool(is_disabled(rt.host.doc, n))) }
+    let this = wrap_node(mut rt, n)
+    let f = rt.host.dom.custom.defs[d].callbacks[which]
+    let _ = call_reporting(mut rt, f, this, args)
+}
+
+priv fn text_or_null(mut rt: js.Runtime, s: Option<str>) -> js.Value { if s is .Some(t) { rt.str(t) } else { js.NULL } }
+priv fn wrap_or_null(mut rt: js.Runtime, n: base.NodeId) -> js.Value { if n.is_none() { js.NULL } else { wrap_node(mut rt, n) } }
+
+priv fn watch_attr(mut rt: js.Runtime, n: base.NodeId, d: u32, name: base.Atom, ns: dom.Namespace, old: Option<str>, now: Option<str>) {
+    let def: view Definition = rt.host.dom.custom.defs[d]
+    if def.callbacks[CB_ATTRIBUTE].is_null() || !def.observed.contains(rt.host.doc.atoms.text(name)) { return }
+    let uri = base.own(rt.host.doc.ns_uri(ns.ns, ns.uri))
+    let r: Reaction = .Attribute {
+        name: base.own(rt.host.doc.atoms.text(name))
+        old: if old is .Some(x) { .Some(base.own(x)) } else { .None }
+        now: if now is .Some(x) { .Some(base.own(x)) } else { .None }
+        ns: if uri.is_empty() { .None } else { .Some(move uri) }
+    }
+    enqueue(mut rt, n, move r)
+}
+
+// Construction
+
+/// "Upgrade an element".
+priv fn upgrade(mut rt: js.Runtime, n: base.NodeId, d: u32) {
+    if candidate(rt.host, n).is_none() { return }
+    // Marks it as failed until the constructor is through, so nothing upgrades it twice.
+    rt.host.doc.nodes[n.ix].flags |= dom.F_CUSTOM_FAILED
+    rt.host.dom.custom.of_node.insert(n.ix, d)
+    for i in 0..rt.host.doc.nodes[n.ix].attrs.len() {
+        let a: view dom.Attr = rt.host.doc.nodes[n.ix].attrs[i]
+        let name = a.name
+        let ns = dom.Namespace { ns: a.ns, uri: a.uri }
+        let v = a.value.clone()
+        watch_attr(mut rt, n, d, name, ns, .None, .Some(move v))
+    }
+    if rt.host.doc.is_connected(n) { enqueue_call(mut rt, n, CB_CONNECTED) }
+    let done = try build(mut rt, n, d)
+    if done is .Err(e) {
+        rt.host.dom.custom.of_node.remove(n.ix)
+        rt.host.dom.custom.reactions.remove(n.ix)
+        dom_report(mut rt, e.v)
+        return
+    }
+    became_custom(mut rt, n)
+    if rt.host.dom.custom.defs[d].form {
+        rt.host.doc.nodes[n.ix].flags |= dom.F_FORM_ASSOCIATED
+        rt.host.dom.form_customs.push(FormCustom { node: n })
+        check_forms(mut rt)
+    }
+}
+
+priv fn became_custom(mut rt: js.Runtime, n: base.NodeId) {
+    rt.host.doc.nodes[n.ix].flags &= ~dom.F_CUSTOM_FAILED
+    rt.host.doc.nodes[n.ix].flags |= dom.F_CUSTOM_DEFINED
+    // `:defined` applies now.
+    rt.host.doc.note_state(n)
+}
+
+priv fn build(mut rt: js.Runtime, n: base.NodeId, d: u32) fails { js.Throw } {
+    if rt.host.dom.custom.defs[d].no_shadow && rt.host.doc.nodes[n.ix].shadow.is_some() { fail dom_error(mut rt, "NotSupportedError", "The element can't have a shadow root") }
+    let element = wrap_node(mut rt, n)
+    rt.host.dom.custom.defs[d].building.push(n)
+    let c = rt.host.dom.custom.defs[d].ctor
+    rt.host.dom.custom.constructing.push(d)
+    let r = try rt.construct(c, [])
+    let _ = try rt.host.dom.custom.constructing.pop()
+    let _ = try rt.host.dom.custom.defs[d].building.pop()
+    if r? != element { fail rt.type_error("The custom element constructor returned another object") }
+}
+
+/// `super()` in a custom element's constructor, or `new` of one.
+pub fn html_construct(mut rt: js.Runtime, new_target: js.Value, cls: u16) -> js.Value fails { js.Throw } {
+    let found: Option<u64> = .None
+    // A class may have several definitions. A direct new uses its global one;
+    // a nested upgrade or createElement uses the innermost matching construction.
+    let at = rt.host.dom.custom.constructing.len()
+    while at > 0 {
+        at -= 1
+        let i = rt.host.dom.custom.constructing[at]
+        if rt.host.dom.custom.defs[i].ctor == new_target { found = .Some(i.to_u64()); break }
+    }
+    if found.is_none() {
+        for i in 0..rt.host.dom.custom.defs.len() {
+            if rt.host.dom.custom.defs[i].registry == 0 && rt.host.dom.custom.defs[i].ctor == new_target { found = .Some(i); break }
+        }
+    }
+    let .Some(d) = found else { fail web.bind.illegal_constructor(mut rt, cls) }
+    let name = rt.host.dom.custom.defs[d].name
+    let local = rt.host.dom.custom.defs[d].local
+    let fits = if name == local { cls == CLS_HTML_ELEMENT } else { html_class(rt.host.doc.atoms.text(local)) == cls }
+    if !fits { fail rt.type_error("Illegal constructor: the element is not a ${IFACES[cls].name}") }
+    let depth = rt.host.dom.custom.defs[d].building.len()
+    if depth == 0 {
+        let n = make_element(mut rt, dom.PAGE, local, dom.Namespace { ns: .Html }, base.NO_ATOM)
+        let registry = rt.host.dom.custom.defs[d].registry
+        associate(mut rt.host, n, registry)
+        if name != local { rt.host.doc.is_names.insert(n.ix, name) }
+        rt.host.dom.custom.of_node.insert(n.ix, d.to_u32())
+        rt.host.doc.nodes[n.ix].flags |= dom.F_CUSTOM_DEFINED
+        if rt.host.dom.custom.defs[d].form {
+            rt.host.doc.nodes[n.ix].flags |= dom.F_FORM_ASSOCIATED
+            rt.host.dom.form_customs.push(FormCustom { node: n })
+        }
+        return wrap_node(mut rt, n)
+    }
+    let n = rt.host.dom.custom.defs[d].building[depth - 1]
+    if n.is_none() { fail rt.type_error("The element has already been constructed") }
+    rt.host.dom.custom.defs[d].building[depth - 1] = base.NO_NODE
+    wrap_node(mut rt, n)
+}
+
+/// `createElement` of an HTML element while there are definitions: custom ones are constructed now.
+priv fn custom_create(mut rt: js.Runtime, owner: base.NodeId, name: base.Atom, prefix: base.Atom, is: Option<str>, registry: u32) -> base.NodeId {
+    let is_atom = if is is .Some(s) { rt.host.doc.atoms.intern(s) } else { base.NO_ATOM }
+    let found = look_up(rt.host.dom.custom, registry, name, is_atom)
+    let back = page_world(mut rt)
+    defer { rt.realm = back }
+    if found is .Some(d) {
+        if rt.host.dom.custom.defs[d].name == name {
+            let made = try construct_now(mut rt, owner, name, d)
+            if made is .Ok(n) {
+                rt.host.doc.nodes[n.ix].prefix = prefix
+                return n
+            }
+            if made is .Err(e) { dom_report(mut rt, e.v) }
+            let n = make_element(mut rt, owner, name, dom.Namespace { ns: .Html }, prefix)
+            associate(mut rt.host, n, registry)
+            rt.host.doc.nodes[n.ix].flags |= dom.F_CUSTOM_FAILED | dom.F_CUSTOM_UNKNOWN
+            return n
+        }
+    }
+    let n = make_element(mut rt, owner, name, dom.Namespace { ns: .Html }, prefix)
+    associate(mut rt.host, n, registry)
+    if is_atom != base.NO_ATOM { rt.host.doc.is_names.insert(n.ix, is_atom) }
+    if found is .Some(d) { upgrade(mut rt, n, d) }
+    n
+}
+
+priv fn construct_now(mut rt: js.Runtime, owner: base.NodeId, name: base.Atom, d: u32) -> base.NodeId fails { js.Throw } {
+    rt.host.dom.custom.constructing.push(d)
+    let result = try rt.construct(rt.host.dom.custom.defs[d].ctor, [])
+    let _ = try rt.host.dom.custom.constructing.pop()
+    let v = result?
+    let r = unwrap(rt, v)
+    if r.cls < CLS_HTML_ELEMENT || r.cls > CLS_HTML_ELEMENT_END { fail rt.type_error("The custom element constructor didn't return an HTMLElement") }
+    let n = r.as_node()
+    let e: view dom.Node = rt.host.doc.nodes[n.ix]
+    let why = if !e.attrs.is_empty() { "has attributes" } else if e.first.is_some() { "has children" } else if e.parent.is_some() { "has a parent" }
+        else if e.owner != owner && owner == dom.PAGE { "is in another document" } else if e.name != name { "has another name" } else { "" }
+    if !why.is_empty() { fail dom_error(mut rt, "NotSupportedError", "The constructed custom element $why") }
+    if e.owner != owner { rt.host.doc.adopt(n, owner) }
+    n
+}
+
+// What the tree tells us
+
+priv fn custom_inserted(mut rt: js.Runtime, n: base.NodeId, connected: bool) {
+    if !connected { return }
+    let at = n
+    while at.is_some() {
+        if rt.host.doc.nodes[at.ix].flags & dom.F_CUSTOM_DEFINED != 0 {
+            enqueue_call(mut rt, at, CB_CONNECTED)
+        } else if candidate(rt.host, at) is .Some(d) { enqueue(mut rt, at, .Upgrade(d)) }
+        at = next_composed(rt.host.doc, at, n)
+    }
+}
+
+priv fn custom_moved(mut rt: js.Runtime, n: base.NodeId) {
+    let at = n
+    while at.is_some() {
+        if rt.host.dom.custom.of_node.lookup(at.ix) is .Some(d) {
+            if rt.host.dom.custom.defs[d].callbacks[CB_MOVED].is_null() {
+                enqueue_call(mut rt, at, CB_DISCONNECTED)
+                enqueue_call(mut rt, at, CB_CONNECTED)
+            } else { enqueue_call(mut rt, at, CB_MOVED) }
+        }
+        at = next_composed(rt.host.doc, at, n)
+    }
+}
+
+priv fn custom_removed(mut rt: js.Runtime, n: base.NodeId) {
+    let at = n
+    while at.is_some() {
+        if rt.host.doc.nodes[at.ix].flags & dom.F_CUSTOM_DEFINED != 0 {
+            enqueue_call(mut rt, at, CB_DISCONNECTED)
+        }
+        at = next_composed(rt.host.doc, at, n)
+    }
+}
+
+priv fn custom_adopted(mut rt: js.Runtime, n: base.NodeId, old: base.NodeId, now: base.NodeId) {
+    let at = n
+    while at.is_some() {
+        if rt.host.dom.custom.of_node.lookup(at.ix) is .Some(d) {
+            if !rt.host.dom.custom.defs[d].callbacks[CB_ADOPTED].is_null() { enqueue(mut rt, at, .Adopted { old, now }) }
+        }
+        at = next_composed(rt.host.doc, at, n)
+    }
+}
+
+priv fn custom_attr(mut rt: js.Runtime, n: base.NodeId, name: base.Atom, ns: dom.Namespace, old: Option<str>, now: Option<str>) {
+    let .Some(d) = rt.host.dom.custom.of_node.lookup(n.ix) else { return }
+    watch_attr(mut rt, n, d, name, ns, old, now)
+}
+
+/// After cloning: `is` values and clonable shadow roots go along, and custom elements upgrade.
+priv fn cloned_steps(mut rt: js.Runtime, from: base.NodeId, to: base.NodeId, subtree: bool, fallback: Option<u32>) {
+    let a = from
+    let b = to
+    while a.is_some() && b.is_some() {
+        if rt.host.doc.is_names.lookup(a.ix) is .Some(is) { rt.host.doc.is_names.insert(b.ix, is) }
+        if rt.host.doc.nodes[a.ix].kind is .Element {
+            let registry = registry_of(rt.host, a)
+            if registry == NO_SLOT && fallback is .Some(ix) { registry = ix }
+            if registry_of(rt.host, b) != registry { associate(mut rt.host, b, registry) }
+        }
+        clone_shadow(mut rt, a, b)
+        if rt.host.dom.custom.active() {
+            if candidate(rt.host, b) is .Some(d) { enqueue(mut rt, b, .Upgrade(d)) }
+        }
+        if !subtree { return }
+        a = rt.host.doc.next_in(a, from)
+        b = rt.host.doc.next_in(b, to)
+    }
+}
+
+// Form-associated elements
+
+priv fn is_disabled(d: dom.Document, n: base.NodeId) -> bool {
+    if d.has_attr(n, base.atom.DISABLED) { return true }
+    let inside = n
+    let at = d.nodes[n.ix].parent
+    while at.is_some() {
+        if d.is_element(at, base.atom.FIELDSET) && d.has_attr(at, base.atom.DISABLED) {
+            // Not in its first legend.
+            let c = d.nodes[at.ix].first
+            while c.is_some() && !d.is_element(c, base.atom.LEGEND) { c = d.nodes[c.ix].next }
+            if c != inside { return true }
+        }
+        inside = at
+        at = d.nodes[at.ix].parent
+    }
+    false
+}
+
+/// A form-associated custom element, with its form and state when last looked.
+@derive(Copy)
+pub struct FormCustom { node: base.NodeId, form: base.NodeId = base.NO_NODE, disabled: bool = false }
+
+/// After a change that can give elements another form or disable them: tell those it did that to.
+priv fn check_forms(mut rt: js.Runtime) {
+    for i in 0..rt.host.dom.form_customs.len() {
+        let c = rt.host.dom.form_customs[i]
+        let form = form_owner(rt.host.doc, c.node)
+        let disabled = is_disabled(rt.host.doc, c.node)
+        if form == c.form && disabled == c.disabled { continue }
+        rt.host.dom.form_customs[i] = FormCustom { node: c.node, form, disabled }
+        if form != c.form { enqueue_call(mut rt, c.node, CB_FORM_ASSOCIATED) }
+        if disabled != c.disabled { enqueue_call(mut rt, c.node, CB_FORM_DISABLED) }
+    }
+}
+
+pub struct ElementInternals { on: base.NodeId = base.NO_NODE, value: js.Value = js.NULL, state: js.Value = js.NULL, flags: u32 = 0, message: str = "" }
+pub fn ElementInternals.trace(e: ElementInternals, mut m: Trace) { m.value(e.value); m.value(e.state) }
+
+pub fn HTMLElement_attach_internals(mut rt: js.Runtime, this: base.NodeId) -> Handle fails { js.Throw } {
+    let bad: Option<str> = .None
+    if is_name(rt.host, this) != base.NO_ATOM { bad = .Some("a customized built-in element has no internals") }
+    let d = feature_definition(rt.host, this)
+    if d is .Some(i) { if rt.host.dom.custom.defs[i].no_internals { bad = .Some("internals are disabled for this element") } } else { bad = .Some("the element is not custom") }
+    if rt.host.dom.has_internals.contains(this.ix) { bad = .Some("internals were attached already") }
+    if rt.host.dom.custom.of_node.lookup(this.ix).is_none() { bad = .Some("the element is not custom") }
+    if bad is .Some(why) { fail dom_error(mut rt, "NotSupportedError", "attachInternals: $why") }
+    rt.host.dom.has_internals.insert(this.ix)
+    add_element_internals(mut rt, ElementInternals { on: this })
+}
+
+priv fn need_form(mut rt: js.Runtime, h: Handle) -> base.NodeId fails { js.Throw } {
+    let n = rt.host.slots.element_internals.at[h.ix].on
+    let ok = if rt.host.dom.custom.of_node.lookup(n.ix) is .Some(d) { rt.host.dom.custom.defs[d].form } else { false }
+    if !ok { fail dom_error(mut rt, "NotSupportedError", "The element is not form-associated") }
+    n
+}
+pub fn ElementInternals_shadow_root(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.doc.nodes[rt.host.slots.element_internals.at[this.ix].on.ix].shadow }
+pub fn ElementInternals_form(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } { let n = need_form(mut rt, this)?; form_owner(rt.host.doc, n) }
+pub fn ElementInternals_will_validate(mut rt: js.Runtime, this: Handle) -> bool fails { js.Throw } {
+    let n = need_form(mut rt, this)?
+    !is_disabled(rt.host.doc, n) && !rt.host.doc.has_attr(n, base.atom.READONLY)
+}
+pub fn ElementInternals_set_validity(mut rt: js.Runtime, this: Handle, f: ValidityStateFlags, message: Option<str>, anchor: base.NodeId) fails { js.Throw } {
+    let n = need_form(mut rt, this)?
+    let bits: u32 = 0
+    let i: u32 = 0
+    for b in [f.value_missing, f.type_mismatch, f.pattern_mismatch, f.too_long, f.too_short, f.range_underflow, f.range_overflow, f.step_mismatch, f.bad_input, f.custom_error] {
+        if b { bits |= 1 << i }
+        i += 1
+    }
+    let text = if message is .Some(m) { base.own(m) } else { "" }
+    if bits != 0 && text.is_empty() { fail rt.type_error("A message is needed when a flag is set") }
+    if anchor.is_some() && (anchor == n || !shadow_includes(rt.host.doc, n, anchor)) { fail dom_error(mut rt, "NotFoundError", "The anchor is not inside the element") }
+    let i = field_ix(mut rt.host, n)
+    rt.host.html_api.data[i].attached = true
+    rt.host.html_api.data[i].validity_bits = bits
+    rt.host.html_api.data[i].error = if bits == 0 { "" } else { text.clone() }
+    rt.host.slots.element_internals.at[this.ix].flags = bits
+    rt.host.slots.element_internals.at[this.ix].message = if bits == 0 { "" } else { text }
+}
+priv fn shadow_includes(d: dom.Document, top: base.NodeId, n: base.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if at == top { return true }
+        at = if d.nodes[at.ix].flags & dom.F_SHADOW_ROOT != 0 { d.nodes[at.ix].host } else { d.nodes[at.ix].parent }
+    }
+    false
+}
+pub fn ElementInternals_validation_message(mut rt: js.Runtime, this: Handle) -> str fails { js.Throw } { let _ = need_form(mut rt, this)?; rt.host.slots.element_internals.at[this.ix].message.clone() }
+pub fn ElementInternals_check_validity(mut rt: js.Runtime, this: Handle) -> bool fails { js.Throw } {
+    let n = need_form(mut rt, this)?
+    if rt.host.slots.element_internals.at[this.ix].flags == 0 || !ElementInternals_will_validate(mut rt, this)? { return true }
+    let _ = fire_event(mut rt, node_target(rt.host.doc, n), "invalid", false, true, false)
+    false
+}
+pub fn ElementInternals_report_validity(mut rt: js.Runtime, this: Handle) -> bool fails { js.Throw } { ElementInternals_check_validity(mut rt, this)? }
+pub fn ElementInternals_labels(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } { let n = need_form(mut rt, this)?; html_nodes(mut rt, n, .Labels, "") }

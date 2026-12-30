@@ -1,0 +1,20 @@
+namespace web
+
+test "a frame whose page doesn't come is a grey sheet with a face, as in Chrome" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true, width: 400.0, height: 300.0 })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><body style='margin:0;background:#fff'><iframe src='http://127.0.0.1:9/' style='border:0;width:300px;height:150px;background:red'></iframe><iframe srcdoc='' style='border:0;position:absolute;left:0;top:160px;width:50px;height:50px'></iframe>", "https://a.test/")
+    let _ = try p.wait(.Load, 200)
+    // Offline nothing ever answers. This is what a refused connection does.
+    let child: u32 = 0
+    p.host.view.frames.for_each { _node, d => child = if child == 0 { d } else { std.num.min(child, d) } }
+    p.host.enter(child)
+    fail_document(mut p.host, .Net(.Connect), "refused")
+    p.host.enter(0)
+    let b = p.host.paint(base.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }, base.WHITE)
+    assert b.px[(5 * 400 + 5) * 4] == 221 && b.px[(149 * 400 + 299) * 4 + 2] == 221
+    // The face's upper left corner is where Chrome has it, 114 and 16.
+    assert b.px[(17 * 400 + 115) * 4] == 83 && b.px[(17 * 400 + 113) * 4] == 221 && b.px[(14 * 400 + 115) * 4] == 221
+    // An empty frame that didn't fail lets the page show through.
+    assert b.px[(180 * 400 + 20) * 4] == 255
+}

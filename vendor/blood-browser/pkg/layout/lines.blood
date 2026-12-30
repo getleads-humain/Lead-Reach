@@ -1,0 +1,1626 @@
+/// Inline layout: fills lines from the prepared items and places what's on them.
+namespace layout
+
+/// A place between two pieces of content: an item, a piece of its text and glyphs into the run.
+@derive(Copy, Eq)
+pub struct Pos { pub i: u32, pub s: u32, pub g: u32, pub t: u32 }
+
+/// An inline box open on the line being placed. The first is the block's own root inline box.
+@derive(Copy)
+pub struct InlineBox {
+    pub box: u32
+    pub tx: u32
+    pub up: u32
+    pub frag: u32
+    /// Baseline below the baseline of `sub`, the box whose subtree is aligned as a whole.
+    pub shift: f32
+    pub sub: u32
+    /// 0 on the baseline, 1 `top`, 2 `bottom`: only for a `sub`.
+    pub edge: u8
+    /// Ascent and descent of everything aligned with this `sub`.
+    pub up_ext: f32
+    pub down_ext: f32
+    pub counted: bool
+    /// Offset of relative positioning, with the parents' added.
+    pub rx: f32
+    pub ry: f32
+}
+
+/// Something placed on the line, beside its fragment.
+@derive(Copy)
+pub struct Piece {
+    pub frag: u32
+    pub ib: u32
+    pub item: u32
+    pub kind: IK
+    /// Atoms: margin box above and below the baseline, and its place against `ib`.
+    pub asc: f32
+    pub desc: f32
+    pub shift: f32
+    pub edge: u8
+    pub level: u8
+    /// Space taken before and after the fragment: margins, an inline box's own edges, and after text
+    /// what rounds it up to a 64th.
+    pub before: f32
+    pub after: f32
+    pub spaces: u32
+}
+
+priv struct Fill { end: Pos, forced: bool, last: bool, hyphen: bool, narrow: bool, clear: css.Clear }
+
+const NOWHERE: f32 = -1.0e30
+
+@inline
+pub fn Ctx.start_of(c: Ctx, i: u32, q: Ifc) -> Pos {
+    if i >= q.to { return Pos { i, s: 0, g: 0, t: q.text_to } }
+    let it = c.items[i]
+    Pos { i, s: it.s0, g: 0, t: it.from }
+}
+
+priv fn Ctx.edge_l(c: Ctx, b: u32) -> f32 {
+    let x = sides(c,b,c.tx(b).mode)
+    x.margin.l + x.border.l + x.padding.l
+}
+
+priv fn Ctx.edge_r(c: Ctx, b: u32) -> f32 {
+    let x = sides(c,b,c.tx(b).mode)
+    x.margin.r + x.border.r + x.padding.r
+}
+
+/// Is there anything between `p` and the next block, the next forced break or the end that makes a
+/// line box?
+priv fn Ctx.has_content(c: Ctx, p: Pos, q: Ifc) -> bool {
+    let i = p.i
+    while i < q.to {
+        let it = c.items[i]
+        match it.k {
+            .Text => {
+                for s in (if i == p.i { p.s } else { it.s0 })..it.s1 {
+                    if c.segs[s].w - c.segs[s].sp > 0.0 || c.segs[s].w > 0.0 && !collapses(c.ts[it.tx].ws) { return true }
+                    if c.segs[s].w == 0.0 && c.segs[s].brk != 0 && !collapses(c.ts[it.tx].ws) { return true }
+                    // No advance does not mean no line. A zero-width
+                    // space, soft hyphen, or letters with negative spacing
+                    // still establish a strut, unlike collapsible spaces.
+                    if c.segs[s].w <= 0.0 {
+                        let from = if s > it.s0 { c.segs[s-1].to } else { it.from }
+                        let end = c.segs[s].to
+                        if from < end && end <= c.t.text.len() {
+                            for byte in c.t.text.view_of()[from..end] { if byte != ' ' { return true } }
+                        }
+                    }
+                }
+                // Zero advance does not mean collapsed white space. An
+                // authored zero-width space, joiner or soft hyphen still
+                // generates a line box even if shaping removed every glyph.
+                let start = if i == p.i { p.t } else { it.from }
+                for j in start..it.to { if c.t.text.view_of()[j] != ' ' { return true } }
+            }
+            .Tab | .Br | .Wbr | .Atom => return true
+            .Open | .Close => {
+                // A block can split the inline between these markers. Only
+                // the edge on this side of the block can create a line here.
+                let t = c.tx(it.box)
+                let x = sides(c,it.box,t.mode)
+                if (it.k is .Open) != t.rtl {
+                    if x.margin.l != 0.0 || x.padding.l != 0.0 || x.border.l != 0.0 { return true }
+                } else if x.margin.r != 0.0 || x.padding.r != 0.0 || x.border.r != 0.0 { return true }
+            }
+            .Block => return false
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// Margin box advance of the atomic inline `b`, which this lays out.
+priv fn Ctx.atom(mut c: Ctx, b: u32, k: Cont) -> f32 {
+    let vertical = c.turned(k.b)
+    let cw = if vertical { k.ph } else { k.w }
+    let ch = if vertical { k.w } else { k.ph }
+    c.edges(b, k.w)
+    c.set_relative(b,cw,ch)
+    let m = c.t.boxes[b].margin
+    let w = if c.t.boxes[b].kind is .Marker { marker_width(c,b) } else { c.auto_width(b,cw,ch,cw - m.l - m.r,true) }
+    c.layout_box(b,w,std.f32.NAN,false,cw,ch)
+    if vertical { c.t.boxes[b].h + m.t + m.b } else { w + m.l + m.r }
+}
+
+/// A single, left-aligned text item which fits has no open inlines,
+/// justification or break decisions. Keep the segment accumulation order
+/// from place_line (the whole run can round differently).
+priv fn plain_line(mut c:Ctx,mut f:Bfc,mut k:Cont,q:Ifc) -> bool {
+    if f.standard || f.remaining != NONE || q.head != NONE || q.to - q.from != 1 || q.bidi || !f.floats.is_empty() || !f.pend.is_empty() { return false }
+    let it = c.items[q.from]
+    // Equal styles count as one, whatever numbers the cascade gave them.
+    let own = c.st(k.b).text
+    if !(it.k is .Text) || it.tx != own && !same_metrics(c.ts[it.tx],c.ts[own]) || it.s0 == it.s1 || it.fallback_up > 0.0 || it.fallback_down > 0.0 { return false }
+    let t = c.ts[it.tx]
+    if t.rtl || t.mark_over + t.mark_under > 0.0 || !(t.mode is .HorizontalTb) || !(t.ws is .Normal | .NoWrap) ||
+        !(t.align is .Start | .Left | .WebkitLeft) || !(t.align_last is .Start) ||
+        c.st(k.b).line_clamp != 0 || t.indent != css.Len.Px(0.0) { return false }
+    let last = c.segs[it.s1 - 1]
+    if last.sp != 0.0 { return false }
+    let width:f32 = 0.0
+    let ink = false
+    let available = (k.x+k.w)-k.x
+    for i in it.s0..it.s1 {
+        let seg = c.segs[i]
+        if seg.w < 0.0 || seg.sp < 0.0 || seg.sp > seg.w { return false }
+        if seg.w > seg.sp { ink = true }
+        width += seg.w
+    }
+    if !ink || !(width > 0.0 && width <= available + EPS) { return false }
+    let leading = leaded(t)
+    let height = leading.0 + leading.1
+    if !(height > 0.0) { return false }
+    c.resolve(mut f,mut k)
+    if c.resuming { c.laid.push(k.b) }
+    let first = c.t.frags.len().to_u32()
+    let x = k.x
+    let y = f.y
+    c.t.frags.push(Frag { box:it.box,x,y:y+leading.0-t.ascent,w:width,h:t.ascent+t.descent,run:NONE,
+        ascent:t.ascent,text_from:it.from,text_to:last.to,starts:true,ends:true })
+    c.cuts.push(Cut { run:it.run,g0:0,g1:last.g })
+    c.t.boxes[k.b].lines_from = c.t.lines.len().to_u32()
+    c.t.lines.push(Line { x,y,w:width,h:height,baseline:leading.0,from:first,to:first+1 })
+    c.t.boxes[k.b].lines_to = c.t.lines.len().to_u32()
+    f.y = y + height
+    true
+}
+
+/// Only vary the available line interval. Atomic inlines still resolve
+/// their auto and percentage sizes against the real containing block.
+priv fn trial_lines(mut c:Ctx,k:Cont,q:Ifc,indent:f32,limit:u32,width:f32) -> u32 {
+    let f = Bfc { y:0.0 }
+    let p = c.start_of(q.from,q)
+    let placed = q.from
+    let later:Vec<u32> = []
+    let n:u32 = 0
+    while p.i < q.to && c.has_content(p,q) {
+        if n == limit { return n + 1 }
+        let left = k.x
+        let right = k.x + width
+        let fill = c.fill_line(mut f,k,q,p,0.0,mut left,mut right,if n == 0 { indent } else { 0.0 },mut placed,mut later,c.open.len())
+        if fill.end == p { return limit + 1 }
+        p = fill.end
+        n += 1
+    }
+    n
+}
+
+/// Short paragraphs balance at the narrowest possible width that retains
+/// their original line count. Keep the actual containing block for alignment,
+/// centring, relative offsets, percentage lengths and inline fragments.
+priv fn balance_width(mut c:Ctx,k:Cont,q:Ifc,indent:f32,budget:u32) -> f32 {
+    if k.w <= 0.0 || !k.w.is_finite() || !wraps_in(c,k.b) { return k.w }
+    if q.has_boxes {
+        // Block and float placement changes the intervals being measured.
+        if q.to - q.from > 256 { return k.w }
+        for i in q.from..q.to { if c.items[i].k is .Block | .Float { return k.w } }
+    }
+    let count = trial_lines(mut c,k,q,indent,6,k.w)
+    if count < 2 || count > 6 || count > budget { return k.w }
+    let lo:f32 = 0.0
+    let hi = k.w
+    for pass in 0..22 {
+        if hi - lo <= EPS { break }
+        let width = (hi + lo) * 0.5
+        if trial_lines(mut c,k,q,indent,count,width) > count { lo = width } else { hi = width }
+    }
+    hi
+}
+
+/// Is there just one unbreakable piece before the next hard break?
+/// Don't count a font change or an inline boundary as a word break.
+priv fn Ctx.single_tail(c:Ctx,q:Ifc,p:Pos) -> bool {
+    let ink = false
+    let opportunity = false
+    let budget:u32 = 512
+    for i in p.i..q.to {
+        if budget == 0 { return false }
+        budget -= 1
+        let it = c.items[i]
+        if it.k is .Br { break }
+        if it.k is .Open | .Close { continue }
+        if !(it.k is .Text) { return false }
+        for j in (if i == p.i { p.s } else { it.s0 })..it.s1 {
+            if budget == 0 { return false }
+            budget -= 1
+            let seg = c.segs[j]
+            if seg.w > seg.sp {
+                if opportunity { return false }
+                ink = true
+            }
+            if ink && seg.brk != 0 { opportunity = true }
+        }
+    }
+    ink
+}
+
+/// Keep the ordinary greedy result except for a dangling final word.
+/// Try the preceding legal break and verify that the whole suffix still
+/// fits on one line, using the same advances, hanging spaces and edges as
+/// fill_line. This also handles the last pair of lines at a balanced width.
+priv fn Ctx.pretty_break(mut c:Ctx,k:Cont,q:Ifc,p:Pos,end:Pos) -> Pos {
+    if end.i >= q.to || !c.single_tail(q,end) { return end }
+    let cut = p
+    let pieces:u32 = 0
+    let ink = false
+    for i in p.i..=end.i {
+        let it = c.items[i]
+        if it.k is .Open | .Close {
+            if it.k is .Close && cut.i == i { cut = c.start_of(i+1,q) }
+            continue
+        }
+        if !(it.k is .Text) { return end }
+        for j in (if i == p.i { p.s } else { it.s0 })..it.s1 {
+            let seg = c.segs[j]
+            if seg.to >= end.t { break }
+            if seg.w > seg.sp { ink = true }
+            if seg.brk != 1 || !ink { continue }
+            ink = false
+            pieces += 1
+            cut = if j+1 < it.s1 { Pos { i, s:j+1, g:seg.g, t:seg.to } } else { c.start_of(i+1,q) }
+        }
+    }
+    // Moving the orphan to the preceding line isn't an improvement.
+    if pieces < 2 || cut.t <= p.t || cut.t >= end.t { return end }
+    let f = Bfc { y:0.0 }
+    let left = k.x
+    let right = k.x + k.w
+    let placed = cut.i
+    let later:Vec<u32> = []
+    let trial = c.fill_line(mut f,k,q,cut,0.0,mut left,mut right,0.0,mut placed,mut later,c.open.len())
+    if trial.last { cut } else { end }
+}
+
+/// Lay out the inline contents of `k.b`. It may stand in the first line of a block around it, whose
+/// `::first-line` isn't for its text.
+pub fn Ctx.layout_lines(mut c: Ctx, mut f: Bfc, mut k: Cont) {
+    let outer = c.leading
+    c.leading = Leading {}
+    lay_lines(mut c,mut f,mut k)
+    c.leading = outer
+}
+
+priv fn lay_lines(mut c: Ctx, mut f: Bfc, mut k: Cont) {
+    let q = c.ifcs[c.w[k.b].ifc]
+    c.w[k.b].clamp_at = 0
+    if c.st(k.b).trim == 0 && plain_line(mut c,mut f,mut k,q) { return }
+    glyphs_back(mut c,k.b)
+    if c.resuming { c.laid.push(k.b) }
+    // Edges of inline boxes don't depend on anything but the containing width.
+    for i in q.from..q.to {
+        if c.items[i].k is .Open {
+            c.edges(c.items[i].box, k.w)
+            c.set_relative(c.items[i].box, k.w, k.ph)
+        }
+    }
+    let mine = c.line_stack.len()
+    let p = c.start_of(q.from, q)
+    let first = true
+    let count: u32 = 0
+    let clamp = f.remaining
+    let rtx = c.ls[c.w[k.b].ls].text
+    let strut = c.ts[rtx].line_height
+    let indent = sane(c.len(c.ts[rtx].indent, k.w))
+    let measure = k
+    let balance = q.head == NONE && c.ts[rtx].balance
+    // A BFC retains earlier floats even below their bottoms (negative
+    // margins can bring later text back up). Only a float that may reach
+    // this paragraph prevents trials at the full containing width.
+    let clear = f.pend.is_empty() && (f.floats.is_empty() || f.clear_to(.Both) <= f.y + f.sum())
+    let pretty = if (q.head == NONE && c.ts[rtx].pretty || balance) && clear {
+        pretty_breaks(c,k,q,indent,clamp,balance)
+    } else { Pretty {} }
+    if balance && pretty.first == NONE && clear {
+        measure.w = balance_width(mut c,k,q,indent,clamp)
+    }
+    // Floats and blocks before this item have their place.
+    let placed = q.from
+    // Inline boxes open at the start of the line are `open[opened..]`.
+    let opened = c.open.len()
+    let later: Vec<u32> = []
+    let clamped = std.f32.NAN
+    let usual = q
+    while p.i < usual.to {
+        q = usual
+        if !c.has_content(p, q) {
+            // Only floats, out-of-flow boxes and empty inline boxes up to the next block.
+            let any = c.no_line(mut f, mut k, q, mut p, placed, opened)
+            placed = p.i
+            if any { first = false }
+            continue
+        }
+        c.resolve(mut f, mut k)
+        let xl = k.x
+        let xr = k.x + k.w
+        let y = f.y
+        let dent = if first { indent } else { 0.0 }
+        // The first line can come from a copy of the text in its own style.
+        let lead = first && usual.head != NONE
+        if lead {
+            q = c.ifcs[usual.head]
+            c.leading = usual.leading
+            strut = c.ts[c.tx_of(k.b)].line_height
+            placed = carry(c,c.start_of(placed,usual),usual,q).i
+            p = carry(c,p,usual,q)
+        }
+        let e = f.line_interval(y, y + strut, xl, xr)
+        let l = e.0
+        let r = e.1
+        let fill = Fill { end: p, forced: false, last: false, hyphen: false, narrow: false, clear: .None }
+        loop {
+            if measure.w < k.w {
+                let edge = l + measure.w
+                fill = c.fill_line(mut f,k,q,p,y,mut l,mut edge,dent,mut placed,mut later,opened)
+            } else {
+                fill = c.fill_line(mut f,k,q,p,y,mut l,mut r,dent,mut placed,mut later,opened)
+            }
+            if !fill.narrow { break }
+            // Nothing fits beside these floats: go below the nearest.
+            let n = f.next_line(y)
+            if n >= FAR { break }
+            y = n
+            let g = f.line_interval(y, y + strut, xl, xr)
+            l = g.0
+            r = g.1
+        }
+        if count >= pretty.first && count - pretty.first < 5 {
+            let at = pretty.ends[count - pretty.first]
+            if at != NONE && at > p.s && (fill.end.i > p.i || at < fill.end.s) {
+                let seg = c.segs[at - 1]
+                fill.end = Pos { i:p.i, s:at, g:seg.g, t:seg.to }
+                fill.last = false
+            }
+        } else if !lead && ((c.ts[rtx].pretty && q.to - q.from > 1) || measure.w < k.w) && !fill.last && !fill.hyphen &&
+            !q.has_boxes && clear && clamp == NONE && wraps_in(c,k.b) {
+            fill.end = c.pretty_break(measure,q,p,fill.end)
+        }
+        let line = c.place_line(k, q, p, fill, l, r, y, dent, opened, first, fill.end.i >= q.to || count + 1 == clamp)
+        if lead {
+            c.return_text(line,q,usual)
+            c.leading = Leading {}
+            strut = c.ts[rtx].line_height
+            placed = carry(c,c.start_of(placed,q),q,usual).i
+            p = carry(c,p,q,usual)
+            fill.end = carry(c,fill.end,q,usual)
+        }
+        // Tall content may reach floats that the first guess of the height missed.
+        if f.standard && clamp > count && f.max_end + EPS < y + line.h {
+            // A partial first line is not a visible line, either.
+            clamp = count
+            clamped = y
+        }
+        f.y = y + line.h
+        c.line_stack.push(line)
+        count += 1
+        if clamp > 0 && count == clamp && clamped.is_nan() { clamped = f.y }
+        first = false
+        if !(fill.clear is .None) { f.y = fmax(f.y, f.clear_to(fill.clear)) }
+        for b in later {
+            c.float_box(b, k)
+            c.put_float(mut f, b, xl, xr, f.y)
+        }
+        later.clear()
+        if fill.end == p { break }
+        p = fill.end
+        if placed < p.i { placed = p.i }
+    }
+    c.open.truncate(opened)
+    if clamp != NONE && (clamp > 0 || !clamped.is_nan()) {
+        f.remaining = if count >= clamp { 0 } else { clamp - count }
+        if !clamped.is_nan() {
+            c.w[k.b].clamp_at = clamp
+            f.cutoff = clamped
+            f.y = fmin(f.y,clamped)
+        }
+    }
+    let from = c.t.lines.len().to_u32()
+    let end = if f.standard && clamp < count { mine + clamp.to_u64() } else { c.line_stack.len() }
+    if f.standard && clamp < count && clamp > 0 { c.w[k.b].flags |= W_ELIDED }
+    else { c.w[k.b].flags &= ~W_ELIDED }
+    for i in mine..end { c.t.lines.push(c.line_stack[i]) }
+    c.line_stack.truncate(mine)
+    c.t.boxes[k.b].lines_from = from
+    c.t.boxes[k.b].lines_to = c.t.lines.len().to_u32()
+}
+
+/// Go over items that make no line box, up to the end or past the next block.
+priv fn Ctx.no_line(mut c: Ctx, mut f: Bfc, mut k: Cont, q: Ifc, mut p: Pos, placed: u32, opened: u64) -> bool {
+    let i = p.i
+    while i < q.to {
+        let it = c.items[i]
+        match it.k {
+            .Open => {
+                c.open.push(it.box)
+                c.empty_frag(k, it.box, f.y + f.sum())
+            }
+            .Close => { if c.open.len() > opened { c.open.truncate(c.open.len() - 1) } }
+            .Float => { if i >= placed { c.flow_child(mut f, mut k, it.box) } }
+            .Oof => c.flow_child(mut f, mut k, it.box)
+            .Block => {
+                c.flow_child(mut f, mut k, it.box)
+                // Inline boxes around the block get a fragment as wide as the block's line.
+                if c.open.len() > opened {
+                    let from = c.t.frags.len().to_u32()
+                    let y0 = c.t.boxes[it.box].y - c.w[it.box].ry
+                    for j in opened..c.open.len() {
+                        c.t.frags.push(Frag {
+                            box: c.open[j], x: k.x, y: y0, w: k.w, h: c.t.boxes[it.box].h, run: NONE, ascent: 0.0
+                            text_from: it.from, text_to: it.from, starts: false, ends: false
+                        })
+                        c.cuts.push(Cut { run: NONE, g0: 0, g1: 0 })
+                    }
+                    c.line_stack.push(Line { x: k.x, y: y0, w: 0.0, h: 0.0, baseline: std.f32.NAN, from, to: c.t.frags.len().to_u32() })
+                }
+                p = c.start_of(i + 1, q)
+                return true
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    p = c.start_of(i, q)
+    false
+}
+
+/// An empty inline box on no line still has a position.
+priv fn Ctx.empty_frag(mut c: Ctx, k: Cont, b: u32, y: f32) {
+    let from = c.t.frags.len().to_u32()
+    c.t.frags.push(Frag {
+        box: b, x: if c.tx(k.b).rtl { k.x + k.w } else { k.x }, y, w: 0.0, h: 0.0, run: NONE, ascent: 0.0
+        text_from: 0, text_to: 0, starts: true, ends: true
+    })
+    c.cuts.push(Cut { run: NONE, g0: 0, g1: 0 })
+    c.line_stack.push(Line { x: k.x, y, w: 0.0, h: 0.0, baseline: std.f32.NAN, from, to: from + 1 })
+}
+
+/// Advance of glyphs `a..b` of a run in reading order.
+priv fn Ctx.advance(c: Ctx, run: u32, a: u32, b: u32) -> f32 {
+    let g: [fonts.Glyph] = c.runs[run].glyphs
+    let n = g.len().to_u32()
+    let w: f32 = 0.0
+    let rtl = c.runs[run].rtl
+    for i in a..(if b < n { b } else { n }) { w += if rtl { g[n - 1 - i].advance } else { g[i].advance } }
+    w
+}
+
+/// The same, or as soon as it's more than `limit` something above that. A word that breaks anywhere is asked for its
+/// rest on every line, which for a word of 100,000 letters in a narrow column took seconds.
+priv fn Ctx.advance_past(c: Ctx, run: u32, a: u32, b: u32, limit: f32) -> f32 {
+    let g: [fonts.Glyph] = c.runs[run].glyphs
+    let n = g.len().to_u32()
+    let w: f32 = 0.0
+    let rtl = c.runs[run].rtl
+    for i in a..(if b < n { b } else { n }) {
+        w += if rtl { g[n - 1 - i].advance } else { g[i].advance }
+        // Spacing can be negative; then only the whole tells.
+        if (if rtl { g[n - 1 - i].advance } else { g[i].advance }) < 0.0 { return c.advance(run, a, b) }
+        if w > limit { return w }
+    }
+    w
+}
+
+/// Width of a tab that starts `at` px into the line.
+priv fn Ctx.tab_width(c: Ctx, tx: u32, at: f32) -> f32 {
+    let t = c.ts[tx]
+    let stop = if t.tab_px { t.tab } else { t.tab * t.space }
+    if stop <= 0.0 { return 0.0 }
+    let w = stop - (at - (at / stop).floor() * stop)
+    // Less than half a `ch` to the next stop goes on to the one after.
+    if w < t.zero * 0.5 { w + stop } else { w }
+}
+
+/// Every text fragment takes whole 64ths of a pixel, rounded up, also the last of its line. Only a
+/// change of font inside one run of text isn't the end of a fragment.
+priv fn inline_advance(items: [Item], i: u32, stop: u32, w: f32) -> f32 {
+    if i + 1 < stop && items[i + 1].k is .Text && items[i + 1].box == items[i].box && items[i + 1].level == items[i].level { w }
+    else { up64(w) }
+}
+
+/// Sums of advances carry float noise: 200.00002 is 200.
+priv fn up64(w: f32) -> f32 { (w * 64.0 - 0.01).ceil() / 64.0 }
+
+/// Does the box around `b` let lines break?
+priv fn wraps_in(c: Ctx, b: u32) -> bool { !(c.tx(b).ws is .NoWrap | .Pre) }
+
+/// What a full-width closing bracket or quote at the end of segment `s` may stand over the end of its line: the
+/// empty half of it, where a line can end after it. Full stops and commas are not among them in Chrome.
+priv fn Ctx.closing_room(c: Ctx, i: u32, s: u32, q: Ifc) -> f32 {
+    let it = c.items[i]
+    let sg = c.segs[s]
+    if !c.ts[it.tx].trims { return 0.0 }
+    if sg.brk != 1 {
+        // The end of the text is the end of a line too.
+        if s + 1 != it.s1 { return 0.0 }
+        for j in i + 1..q.to { if !(c.items[j].k is .Close) { if c.items[j].k is .Br { break }; return 0.0 } }
+    }
+    let text = c.t.text.view_of()
+    let at = sg.to.to_u64()
+    while at > it.from.to_u64() && text[at - 1] == ' ' { at -= 1 }
+    if at < it.from.to_u64() + 3 || text[at - 3] < 0xE2 || text[at - 3] > 0xEF { return 0.0 }
+    if !(((text[at - 3] & 15).to_u32() << 12 | (text[at - 2] & 63).to_u32() << 6 | (text[at - 1] & 63).to_u32()) is
+        0x3009 | 0x300B | 0x300D | 0x300F | 0x3011 | 0x3015 | 0x3017 | 0x3019 | 0x301B | 0xFF09 | 0xFF3D | 0xFF5D | 0xFF60 | 0x2019 | 0x201D) { return 0.0 }
+    // Only one that is still full: next to another mark it has lost that half already.
+    let g: [fonts.Glyph] = c.runs[it.run].glyphs
+    let n = std.num.min(sg.g.to_u64(),g.len())
+    let room = c.ts[it.tx].size * 0.5
+    let last: f32 = 0.0
+    while n > 0 && last == 0.0 {
+        n -= 1
+        let x = if c.runs[it.run].rtl { g[g.len() - 1 - n] } else { g[n] }
+        if text[(x.cluster + it.from).to_u64()] != ' ' { last = x.advance }
+    }
+    if last >= room * 1.9 { room } else { 0.0 }
+}
+
+/// Decide where the line that starts at `p` ends. Floats on the way take their place when they fit,
+/// which narrows `l` and `r`, or wait in `later`.
+priv fn Ctx.fill_line(
+    mut c: Ctx, mut f: Bfc, k: Cont, q: Ifc, p0: Pos, y: f32, mut l: f32, mut r: f32, dent: f32, mut placed: u32, mut later: Vec<u32>, opened: u64
+) -> Fill {
+    let xl = k.x
+    let xr = k.x + k.w
+    // A cloned decoration takes room at both ends of every line it is on.
+    let kept: f32 = 0.0
+    // A block that doesn't wrap keeps its lines beside the floats, too long or not.
+    let moves = wraps_in(c, k.b)
+    for j in opened..c.open.len() {
+        if c.st(c.open[j]).clone { kept += c.edge_l(c.open[j]) + c.edge_r(c.open[j]) }
+    }
+    let avail = r - l - dent - kept
+    let used: f32 = 0.0
+    // Hanging spaces at the end of `used`.
+    let trail: f32 = 0.0
+    let any = false
+    let p = p0
+    let op = p0
+    let op_hyphen = false
+    let has_op = false
+    let out = Fill { end: p0, forced: false, last: true, hyphen: false, narrow: false, clear: .None }
+    while p.i < q.to {
+        let it = c.items[p.i]
+        match it.k {
+            .Open => {
+                used += c.edge_l(it.box)
+                if c.st(it.box).clone {
+                    kept += c.edge_r(it.box)
+                    avail -= c.edge_r(it.box)
+                }
+                trail = if c.edge_l(it.box) != 0.0 { 0.0 } else { trail }
+                p = c.start_of(p.i + 1, q)
+            }
+            .Close => {
+                used += c.edge_r(it.box)
+                if c.st(it.box).clone {
+                    kept -= c.edge_r(it.box)
+                    avail += c.edge_r(it.box)
+                }
+                // A trailing edge can be the only advance on the line
+                // after a block. It still has to clear obstructing floats.
+                if !any && used - trail > avail + EPS && (l > xl || r < xr) && moves {
+                    out.narrow = true
+                    return out
+                }
+                if used - trail > avail + EPS && has_op && op != p && op != p0 && wraps_in(c,it.box) {
+                    out.end = op
+                    out.last = false
+                    out.hyphen = op_hyphen
+                    return out
+                }
+                let at_op = has_op && op == p
+                p = c.start_of(p.i + 1, q)
+                if at_op { op = p } else if any && !wraps_in(c, it.box) && it.from > q.text_from && it.boundary {
+                    let up = c.t.boxes[it.box].parent
+                    if up != NONE && wraps_in(c, up) {
+                        has_op = true
+                        op_hyphen = false
+                        op = p
+                    }
+                }
+            }
+            .Text => {
+                let t = c.ts[it.tx]
+                let wraps = !(t.ws is .NoWrap | .Pre)
+                let s = p.s
+                let g = p.g
+                let run_start = used
+                while s < it.s1 {
+                    let sg = c.segs[s]
+                    let w = sg.w
+                    let g0 = if s > it.s0 { c.segs[s - 1].g } else { 0 }
+                    let splits = wraps && !has_op && (!(t.overflow_wrap is .Normal) || t.word_break is .BreakWord)
+                    if g > g0 {
+                        w = if splits { c.advance_past(it.run, g, sg.g, avail - used + sg.sp + fmax(c.closing_room(p.i,s,q),0.0) + 2.0 * EPS + 1.0) }
+                            else { c.advance(it.run, g, sg.g) }
+                    } else { g = g0 }
+                    if used + w - sg.sp > avail + EPS && w > sg.sp && used + w - sg.sp - c.closing_room(p.i,s,q) > avail + EPS {
+                        if has_op {
+                            out.end = op
+                            out.last = false
+                            out.hyphen = op_hyphen
+                            return out
+                        }
+                        if !any && (l > xl || r < xr) && moves {
+                            out.narrow = true
+                            return out
+                        }
+                        if wraps && (!(t.overflow_wrap is .Normal) || t.word_break is .BreakWord) {
+                            // Break between any two clusters.
+                            let sp = c.split_seg(it, g, sg, avail - used, any)
+                            if sp.0 < sg.g && (sp.0 > g || any) {
+                                out.end = Pos { i: p.i, s, g: sp.0, t: sp.1 }
+                                out.last = false
+                                return out
+                            }
+                            // It stays whole, so its whole width counts.
+                            if splits && g > g0 { w = c.advance(it.run, g, sg.g) }
+                        }
+                    }
+                    // The word fits, but not with the right edges of the boxes that end with it, like the padding of inline
+                    // code. Where a word may break anywhere, it does then.
+                    if splits && s + 1 == it.s1 && sg.sp == 0.0 && used + w <= avail + EPS {
+                        let edges: f32 = 0.0
+                        for j in p.i + 1..q.to {
+                            if !(c.items[j].k is .Close) { break }
+                            edges += c.edge_r(c.items[j].box)
+                        }
+                        if edges > 0.0 && used + w + edges > avail + EPS {
+                            if !any && (l > xl || r < xr) && moves {
+                                out.narrow = true
+                                return out
+                            }
+                            let sp = c.split_seg(it, g, sg, std.num.min(avail - used - edges, w - 1.0), any)
+                            if sp.0 < sg.g && (sp.0 > g || any) {
+                                out.end = Pos { i: p.i, s, g: sp.0, t: sp.1 }
+                                out.last = false
+                                return out
+                            }
+                        }
+                    }
+                    used += w
+                    trail = sg.sp
+                    if w > 0.0 { any = true }
+                    s += 1
+                    g = sg.g
+                    // A discretionary break consumes the visible hyphen too.
+                    // Keep the previous opportunity if this one would overflow.
+                    if sg.brk != 0 && !(sg.brk == 3 && has_op && used + t.hyphen > avail + EPS) {
+                        has_op = true
+                        op_hyphen = sg.brk == 3
+                        op = if s < it.s1 { Pos { i: p.i, s, g, t: sg.to } } else { c.start_of(p.i + 1, q) }
+                    }
+                }
+                used = run_start + inline_advance(c.items,p.i,q.to,used - run_start)
+                p = c.start_of(p.i + 1, q)
+            }
+            .Tab => {
+                let w = c.tab_width(it.tx, used + dent)
+                if used + w > avail + EPS && has_op && wraps_in(c, it.box) {
+                    out.end = op
+                    out.last = false
+                    return out
+                }
+                used += w
+                trail = 0.0
+                any = true
+                p = c.start_of(p.i + 1, q)
+                if wraps_in(c, it.box) {
+                    has_op = true
+                    op_hyphen = false
+                    op = p
+                }
+            }
+            .Wbr => {
+                p = c.start_of(p.i + 1, q)
+                // It says where a line may end even in text that doesn't wrap.
+                if any {
+                    has_op = true
+                    op_hyphen = false
+                    op = p
+                }
+            }
+            .Atom => {
+                let w = c.atom(it.box, k)
+                // The initial interval covers only the strut. A tall atomic
+                // inline may also intersect floats that start lower down.
+                if !f.floats.is_empty() {
+                    let child = c.t.boxes[it.box]
+                    let tall = child.h + child.margin.t + child.margin.b
+                    if tall > c.tx(k.b).line_height + EPS {
+                        let span = f.line_interval(y,y+tall,xl,xr)
+                        let a = fmax(l,span.0)
+                        let z = fmin(r,span.1)
+                        if !any || used + w <= z - a - dent + EPS {
+                            l = a
+                            r = z
+                            avail = r - l - dent
+                        } else if has_op && op != p0 {
+                            out.end = op
+                            out.last = false
+                            out.hyphen = op_hyphen
+                            return out
+                        }
+                    }
+                }
+                if used + w > avail + EPS {
+                    if has_op && op != p0 {
+                        out.end = op
+                        out.last = false
+                        out.hyphen = op_hyphen
+                        return out
+                    }
+                    if !any && (l > xl || r < xr) && moves {
+                        out.narrow = true
+                        return out
+                    }
+                }
+                used += w
+                trail = 0.0
+                any = true
+                p = c.start_of(p.i + 1, q)
+                if it.boundary && wraps_in(c, c.t.boxes[it.box].parent) {
+                    has_op = true
+                    op_hyphen = false
+                    op = p
+                }
+            }
+            .Br => {
+                out.end = c.start_of(p.i + 1, q)
+                // Inline elements that end right after the break end on its line.
+                while out.end.i < q.to && c.items[out.end.i].k is .Close {
+                    out.end = c.start_of(out.end.i + 1,q)
+                }
+                out.forced = true
+                out.last = true
+                if c.t.boxes[it.box].kind is .Break { out.clear = c.st(it.box).clear }
+                return out
+            }
+            .Float => {
+                if p.i >= placed {
+                    placed = p.i + 1
+                    c.float_box(it.box, k)
+                    let m = c.t.boxes[it.box].margin
+                    let w = c.t.boxes[it.box].w + m.l + m.r
+                    if later.is_empty() && used - trail + w <= avail + EPS && f.float_top <= y && f.clear_to(c.st(it.box).clear) <= y {
+                        c.put_float(mut f, it.box, xl, xr, y)
+                        let e = f.line_interval(y, y + c.tx(k.b).line_height, xl, xr)
+                        l = e.0
+                        r = e.1
+                        avail = r - l - dent - kept
+                    } else if !any && later.is_empty() {
+                        c.put_float(mut f, it.box, xl, xr, y)
+                        let e = f.line_interval(y, y + c.tx(k.b).line_height, xl, xr)
+                        l = e.0
+                        r = e.1
+                        avail = r - l - dent - kept
+                    } else {
+                        later.push(it.box)
+                    }
+                }
+                p = c.start_of(p.i + 1, q)
+            }
+            .Oof => {
+                // Right after a place to break it stays on this line, whatever comes next.
+                let here = has_op && op == p
+                p = c.start_of(p.i + 1, q)
+                if here { op = p }
+            }
+            .Block => {
+                out.end = p
+                return out
+            }
+        }
+    }
+    out.end = p
+    out
+}
+
+/// How many glyphs of a piece from glyph `g` fit in `room`, at least one cluster unless `any`
+/// content is before it, and where they end in the text.
+priv fn Ctx.split_seg(c: Ctx, it: Item, g: u32, sg: Seg, room: f32, any: bool) -> (u32, u32) {
+    let gl: [fonts.Glyph] = c.runs[it.run].glyphs
+    let n = gl.len().to_u32()
+    let rtl = c.runs[it.run].rtl
+    let w: f32 = 0.0
+    let i = g
+    let end = g
+    let end_t = sg.to
+    while i < sg.g {
+        // One cluster.
+        let cl = if rtl { gl[n - 1 - i].cluster } else { gl[i].cluster }
+        let j = i
+        let cw: f32 = 0.0
+        while j < sg.g {
+            let x = if rtl { gl[n - 1 - j] } else { gl[j] }
+            if x.cluster != cl { break }
+            cw += x.advance
+            j += 1
+        }
+        if w + cw > room + EPS && (end > g || any) { return (end, it.from + cl) }
+        w += cw
+        i = j
+        end = j
+        end_t = if j < n && j < sg.g { it.from + (if rtl { gl[n - 1 - j].cluster } else { gl[j].cluster }) } else { sg.to }
+        if w > room + EPS { return (end, end_t) }
+    }
+    (end, end_t)
+}
+
+/// Shift of a box with `vertical-align` `v` in an inline box with text style `p`. `asc` and `desc`
+/// are the box's own extents and `lh` its line height.
+priv fn align_shift(c: Ctx, v: css.VerticalAlign, p: TStyle, asc: f32, desc: f32, lh: f32) -> f32 {
+    match v {
+        .Baseline | .Top | .Bottom => 0.0
+        .Sub => ((p.size / 5.0 + 1.0)*64.0).floor()/64.0
+        .Super => 0.0 - ((p.size / 3.0 + 1.0)*64.0).floor()/64.0
+        .Middle => (asc - desc) / 2.0 - p.x_height / 2.0
+        .TextTop => asc - p.ascent
+        .TextBottom => p.descent - desc
+        .Len(l) => 0.0 - sane(c.len(l, lh))
+    }
+}
+
+/// Ascent and descent of text style `t` with its half-leading, as Chrome rounds them.
+priv fn leaded(t: TStyle) -> (f32, f32) {
+    let half = ((t.line_height - t.ascent - t.descent) / 2.0).floor()
+    (t.ascent + half, t.line_height - t.ascent - half)
+}
+
+priv fn Ctx.grow_sub(mut c: Ctx, sub: u32, asc: f32, desc: f32) {
+    if asc > c.ibs[sub].up_ext { c.ibs[sub].up_ext = asc }
+    if desc > c.ibs[sub].down_ext { c.ibs[sub].down_ext = desc }
+}
+
+/// Count the inline box's own strut in its line, once.
+priv fn Ctx.count_strut(mut c: Ctx, i: u32) {
+    if c.ibs[i].counted { return }
+    c.ibs[i].counted = true
+    let e = leaded(c.ts[c.ibs[i].tx])
+    c.grow_sub(c.ibs[i].sub, e.0 - c.ibs[i].shift, e.1 + c.ibs[i].shift)
+}
+
+/// Open inline box `b` in the inline box `up`.
+priv fn Ctx.open_ib(mut c: Ctx, b: u32, up: u32, starts: bool) -> u32 {
+    let at = c.ibs.len().to_u32()
+    let tx = c.tx_of(b)
+    let t = c.ts[tx]
+    let e = leaded(t)
+    let v = c.st(b).valign
+    let edge: u8 = if v is .Top { 1 } else if v is .Bottom { 2 } else { 0 }
+    let u = c.ibs[up]
+    let shift = if edge != 0 { 0.0 } else { u.shift + align_shift(c, v, c.ts[u.tx], e.0, e.1, t.line_height) }
+    let frag = c.t.frags.len().to_u32()
+    c.t.frags.push(Frag { box: b, x: 0.0, y: 0.0, w: 0.0, h: 0.0, run: NONE, ascent: t.ascent, text_from: 0, text_to: 0, starts, ends: false })
+    c.cuts.push(Cut { run: NONE, g0: 0, g1: 0 })
+    c.ibs.push(InlineBox {
+        box: b, tx, up, frag, shift, sub: if edge != 0 { at } else { u.sub }, edge, up_ext: NOWHERE, down_ext: NOWHERE, counted: false
+        rx: u.rx + c.w[b].rx, ry: u.ry + c.w[b].ry
+    })
+    if !c.quirky_lines || (if t.mode is .HorizontalTb { c.bp_x(b) } else { c.bp_y(b) }) != 0.0 { c.count_strut(at) }
+    at
+}
+
+/// Place the content from `p0` to the end of `fill` on a line at `y` between `l` and `r`.
+priv fn Ctx.place_line(mut c: Ctx, k: Cont, q: Ifc, p0: Pos, fill: Fill, l: f32, r: f32, y: f32, dent: f32, opened: u64, first:bool, last:bool) -> Line {
+    c.ibs.clear()
+    c.pieces.clear()
+    let rtx = c.tx_of(k.b)
+    let root = c.ts[rtx]
+    if c.st(k.b).bidi is .Plaintext && p0.i < q.to {
+        let from = c.items[p0.i].from
+        while from > q.text_from && c.t.text.byte(from.to_u64() - 1) != '\n' { from -= 1 }
+        root.rtl = fonts.bidi_first_strong(std.text.from_utf8_slice(c.t.text.view_of()[from..q.text_to]) ?? "") ?? root.rtl
+    }
+    let first_frag = c.t.frags.len().to_u32()
+    c.ibs.push(InlineBox { box: k.b, tx: rtx, up: 0, frag: NONE, shift: 0.0, sub: 0, edge: 0, up_ext: NOWHERE, down_ext: NOWHERE, counted: false, rx: 0.0, ry: 0.0 })
+    // The lines of a list item have the height of its own font in quirks mode too, with a marker or without.
+    if !c.quirky_lines || c.st(k.b).display is .ListItem { c.count_strut(0) }
+    let cur: u32 = 0
+    let x: f32 = 0.0
+    for j in opened..c.open.len() {
+        let b = c.open[j]
+        let clone = c.st(b).clone
+        cur = c.open_ib(b, cur, clone)
+        if clone { x += sides(c,b,c.tx(b).mode).margin.l }
+        c.t.frags[c.ibs[cur].frag].x = x
+        if clone {
+            let bx = sides(c,b,c.tx(b).mode)
+            let inner = bx.border.l + bx.padding.l
+            c.pieces.push(Piece { frag: c.ibs[cur].frag, ib: cur, item: p0.i, kind: .Open, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: c.items[p0.i].level, before: bx.margin.l, after: inner, spaces: 0 })
+            x += inner
+        }
+    }
+    // The last content on the line, where hanging spaces end it.
+    let end = fill.end
+    let i = p0.i
+    let trail: f32 = 0.0
+    let trail_piece = NONE
+    while i < q.to && (i < end.i || i == end.i && end.g > 0 || i == end.i && end.s > c.items[i].s0) {
+        let it = c.items[i]
+        match it.k {
+            .Open => {
+                c.open.push(it.box)
+                cur = c.open_ib(it.box, cur, true)
+                let bx: view LBox = c.t.boxes[it.box]
+                let margin = along(root.mode,bx.margin)
+                let border = along(root.mode,bx.border)
+                let padding = along(root.mode,bx.padding)
+                let fr = c.ibs[cur].frag
+                x += margin.l
+                c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Open, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: margin.l, after: border.l + padding.l, spaces: 0 })
+                c.t.frags[fr].x = x
+                x += border.l + padding.l
+            }
+            .Close => {
+                let bx: view LBox = c.t.boxes[it.box]
+                let margin = along(root.mode,bx.margin)
+                let border = along(root.mode,bx.border)
+                let padding = along(root.mode,bx.padding)
+                if cur != 0 {
+                    x += border.r + padding.r
+                    let fr = c.ibs[cur].frag
+                    c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Close, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: border.r + padding.r, after: margin.r, spaces: 0 })
+                    c.t.frags[fr].w = x - c.t.frags[fr].x
+                    c.t.frags[fr].ends = true
+                    x += margin.r
+                    cur = c.ibs[cur].up
+                    if c.open.len() > opened { c.open.truncate(c.open.len() - 1) }
+                }
+            }
+            .Text => {
+                let s = if i == p0.i { p0.s } else { it.s0 }
+                let g0 = if i == p0.i { p0.g } else { 0 }
+                let t0 = if i == p0.i { p0.t } else { it.from }
+                let g1 = g0
+                let t1 = t0
+                let w: f32 = 0.0
+                let sp: f32 = 0.0
+                let last = if i == end.i { end.s } else { it.s1 }
+                while s < last {
+                    let sg = c.segs[s]
+                    let sg0 = if s > it.s0 { c.segs[s - 1].g } else { 0 }
+                    w += if g1 > sg0 { c.advance(it.run, g1, sg.g) } else { sg.w }
+                    sp = sg.sp
+                    g1 = sg.g
+                    t1 = sg.to
+                    s += 1
+                }
+                if i == end.i && end.g > g1 {
+                    w += c.advance(it.run, g1, end.g)
+                    sp = 0.0
+                    g1 = end.g
+                    t1 = end.t
+                }
+                let ts = c.ts[it.tx]
+                if c.quirky_lines && w == 0.0 && t1 > t0 && c.t.text.view_of()[t0] != ' ' { c.count_strut(cur) }
+                // A taller fallback enlarges this line only. Fragment metrics
+                // still describe the primary font's inline box.
+                if g1 > g0 && (it.fallback_up > 0.0 || it.fallback_down > 0.0) {
+                    let ib = c.ibs[cur]
+                    c.grow_sub(ib.sub,it.fallback_up - ib.shift,it.fallback_down + ib.shift)
+                }
+                if g1 > g0 && (ts.mark_over > 0.0 || ts.mark_under > 0.0) {
+                    let ib = c.ibs[cur]
+                    c.grow_sub(ib.sub,ts.ascent + ts.mark_over - ib.shift,ts.descent + ts.mark_under + ib.shift)
+                }
+                // Text straight from an element without a box, in a style of its own.
+                if g1 > g0 && it.tx != c.ibs[cur].tx && !same_metrics(ts,c.ts[c.ibs[cur].tx]) {
+                    let ib = c.ibs[cur]
+                    let e = leaded(ts)
+                    c.grow_sub(ib.sub,e.0 - ib.shift,e.1 + ib.shift)
+                }
+                let fr = c.t.frags.len().to_u32()
+                c.t.frags.push(Frag { box: it.box, x, y: 0.0, w, h: ts.ascent + ts.descent, run: NONE, ascent: ts.ascent, text_from: t0, text_to: t1, starts: i != p0.i || p0.g == 0, ends: i != end.i })
+                c.cuts.push(Cut { run: it.run, g0, g1 })
+                c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Text, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: 0.0, after: inline_advance(c.items,i,end.i,w) - w, spaces: 0 })
+                if w > 0.0 {
+                    trail = sp
+                    trail_piece = c.pieces.len().to_u32() - 1
+                }
+                // Keep the text fragment's measured width. Only the
+                // positions around it are quantized.
+                x += inline_advance(c.items,i,end.i,w)
+            }
+            .Tab => {
+                let w = c.tab_width(it.tx, x + dent)
+                let ts = c.ts[it.tx]
+                if c.quirky_lines { c.count_strut(cur) }
+                let fr = c.t.frags.len().to_u32()
+                c.t.frags.push(Frag { box: it.box, x, y: 0.0, w, h: ts.ascent + ts.descent, run: NONE, ascent: ts.ascent, text_from: it.from, text_to: it.to, starts: true, ends: true })
+                c.cuts.push(Cut { run: NONE, g0: 0, g1: 0 })
+                c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Text, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: 0.0, after: 0.0, spaces: 0 })
+                x += w
+                trail = 0.0
+            }
+            .Atom => {
+                let b = it.box
+                let bx: view LBox = c.t.boxes[b]
+                let vertical = c.turned(k.b)
+                let m = along(root.mode,bx.margin)
+                let h = if vertical { bx.w } else { bx.h }
+                let w = if vertical { bx.h } else { bx.w }
+                // A box turned against the line has no baseline in it: it stands on its margin's edge.
+                let across = !(c.t.boxes[b].kind is .Replaced) && !(c.tx(b).mode is .HorizontalTb)
+                let base = if vertical || across { std.f32.NAN } else { c.atom_baseline(b) }
+                // Central baseline of a vertical atomic inline, expressed
+                // relative to the alphabetic strut used by the line solver.
+                let asc = if root.mode is .VerticalLr | .VerticalRl {
+                    (h + m.t + m.b - root.line_height) * 0.5 + leaded(root).0
+                } else if base.is_nan() || vertical { h + m.t + m.b } else { base + m.t }
+                let desc = h + m.t + m.b - asc
+                let v = c.st(b).valign
+                let edge: u8 = if v is .Top { 1 } else if v is .Bottom { 2 } else { 0 }
+                let shift = if edge != 0 { 0.0 } else { c.ibs[cur].shift + align_shift(c, v, c.ts[c.ibs[cur].tx], asc, desc, c.tx(b).line_height) }
+                if edge == 0 { c.grow_sub(c.ibs[cur].sub, asc - shift, desc + shift) }
+                let fr = c.t.frags.len().to_u32()
+                c.t.frags.push(Frag { box: b, x: x + m.l, y: 0.0, w, h, run: NONE, ascent: asc - m.t, text_from: it.from, text_to: it.to, starts: true, ends: true })
+                c.cuts.push(Cut { run: NONE, g0: 0, g1: 0 })
+                c.pieces.push(Piece { frag: fr, ib: cur, item: i, kind: .Atom, asc, desc, shift, edge, level: it.level, before: m.l, after: m.r, spaces: 0 })
+                x += w + m.l + m.r
+                trail = 0.0
+            }
+            .Wbr => if c.quirky_lines { c.count_strut(cur) }
+            .Br => {
+                if c.quirky_lines && x == 0.0 { c.count_strut(cur) }
+                if c.t.boxes[it.box].kind is .Break {
+                    let ts = c.ts[it.tx]
+                    let fr = c.t.frags.len().to_u32()
+                    c.t.frags.push(Frag { box:it.box,x,y:0.0,w:0.0,h:ts.ascent + ts.descent,run:NONE,ascent:ts.ascent,
+                        text_from:it.from,text_to:it.to,starts:true,ends:true })
+                    c.cuts.push(Cut { run:NONE,g0:0,g1:0 })
+                    c.pieces.push(Piece { frag:fr,ib:cur,item:i,kind:.Text,asc:0.0,desc:0.0,shift:0.0,edge:0,level:it.level,before:0.0,after:0.0,spaces:0 })
+                }
+            }
+            .Oof => {
+                c.pieces.push(Piece { frag: NONE, ib: cur, item: i, kind: .Oof, asc: x, desc: 0.0, shift: 0.0, edge: 0, level: it.level, before: 0.0, after: 0.0, spaces: 0 })
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    // Hanging spaces take no room.
+    if trail > 0.0 && trail_piece != NONE {
+        let pc = c.pieces[trail_piece]
+        let it = c.items[pc.item]
+        if collapses(c.ts[it.tx].ws) {
+            // What is left is rounded up on its own.
+            let kept = c.t.frags[pc.frag].w - trail
+            let after = up64(kept) - kept
+            let gone = trail + pc.after - after
+            c.t.frags[pc.frag].w = kept
+            c.pieces[trail_piece].after = after
+            let j = trail_piece.to_u64() + 1
+            while j < c.pieces.len() {
+                let o = c.pieces[j]
+                if o.frag != NONE && !(o.kind is .Close) { c.t.frags[o.frag].x -= gone }
+                if o.kind is .Oof { c.pieces[j].asc = fmax(o.asc - gone,0.0) }
+                if o.kind is .Close {
+                    // Boxes that opened later moved whole; the others lose the spaces.
+                    if c.t.frags[o.frag].x <= c.t.frags[pc.frag].x + c.t.frags[pc.frag].w && o.frag < pc.frag { c.t.frags[o.frag].w -= gone }
+                }
+                j += 1
+            }
+            x -= gone
+            let n = c.trailing_spaces(it, c.t.frags[pc.frag])
+            c.t.frags[pc.frag].text_to -= n
+            c.cuts[pc.frag].g1 -= if n <= c.cuts[pc.frag].g1 - c.cuts[pc.frag].g0 { n } else { 0 }
+        }
+    }
+    // In quirks mode a collapsed trailing space is not text that can
+    // give a line its parent's strut. Count only the fragments left.
+    if c.quirky_lines {
+        for j in 0..c.pieces.len() {
+            let pc = c.pieces[j]
+            if pc.kind is .Text && pc.frag != NONE && c.t.frags[pc.frag].w > 0.0 {
+                c.count_strut(pc.ib)
+            }
+        }
+    }
+    // Boxes still open go on to the next line.
+    let o = cur
+    while o != 0 {
+        let fr = c.ibs[o].frag
+        let clone = c.st(c.ibs[o].box).clone
+        let bx = sides(c,c.ibs[o].box,c.tx(c.ibs[o].box).mode)
+        if clone { x += bx.border.r + bx.padding.r }
+        c.t.frags[fr].w = x - c.t.frags[fr].x
+        if clone {
+            c.t.frags[fr].ends = true
+            x += bx.margin.r
+            let level = if c.pieces.is_empty() { 0 } else { c.pieces[c.pieces.len() - 1].level }
+            c.pieces.push(Piece { frag: fr, ib: o, item: p0.i, kind: .Close, asc: 0.0, desc: 0.0, shift: 0.0, edge: 0, level, before: bx.border.r + bx.padding.r, after: bx.margin.r, spaces: 0 })
+        }
+        o = c.ibs[o].up
+    }
+    if fill.hyphen { x += c.add_hyphen(cur, x) }
+    // Horizontal alignment.
+    let free = r - l - dent - x
+    let align = root.align
+    if fill.last && !(root.align_last is .Start) { align = root.align_last } else if fill.last && align is .Justify { align = .Start }
+    let spaces = if align is .Justify && free > 0.0 { justify_count(mut c) } else { 0 }
+    if align is .Justify && (spaces == 0 || free <= 0.0) { align = .Start }
+    if align is .Justify {
+        c.stretch_spaces(free / spaces.to_f32())
+        x += free
+        free = 0.0
+    }
+    if q.bidi { c.reorder(q, x) }
+    let dx = l + (if root.rtl { 0.0 } else { dent })
+    let shift = match align {
+        .Center | .WebkitCenter => if free > 0.0 { free / 2.0 } else if root.rtl { free } else { 0.0 }
+        .Right | .WebkitRight => if free > 0.0 || root.rtl { free } else { 0.0 }
+        .End => if root.rtl { if free > 0.0 { 0.0 } else { free } } else { fmax(free, 0.0) }
+        .Left | .WebkitLeft => if root.rtl && free < 0.0 { free } else { 0.0 }
+        _ => if root.rtl { free } else { 0.0 }
+    }
+    dx += shift
+    // Vertical alignment: the root's extents first, then what sticks to the line's edges.
+    let up = c.ibs[0].up_ext
+    let down = c.ibs[0].down_ext
+    if up == NOWHERE {
+        up = 0.0
+        down = 0.0
+    }
+    if up + down < 0.0 { down = 0.0 - up }
+    for j in 1..c.ibs.len() {
+        let b = c.ibs[j]
+        if b.edge == 0 || b.up_ext == NOWHERE { continue }
+        let h = b.up_ext + b.down_ext
+        if h > up + down { if b.edge == 1 { down = h - up } else { up = h - down } }
+    }
+    for pc in c.pieces {
+        if pc.edge == 0 { continue }
+        let h = pc.asc + pc.desc
+        if h > up + down { if pc.edge == 1 { down = h - up } else { up = h - down } }
+    }
+    // Trim only the outer edges of this formatting context. Full
+    // line-height still separates adjacent baselines; an oversized inline
+    // can paint outside the trimmed line rather than enlarging it.
+    let trim = c.st(k.b).trim
+    if trim != 0 && root.mode is .HorizontalTb {
+        if first && trim & TRIM_START != 0 {
+            up = if trim & TRIM_CAP != 0 { (root.cap_height*64.0).round()/64.0 }
+                else if trim & TRIM_EX != 0 { (root.x_height*64.0).round()/64.0 }
+                else { root.ascent }
+        }
+        if last && trim & TRIM_END != 0 {
+            down = if trim & TRIM_BASELINE != 0 { 0.0 } else { root.descent }
+        }
+        if up + down < 0.0 { down = -up }
+    }
+    let base = y + up
+    let bottom = y + up + down
+    for j in 1..c.ibs.len() {
+        let b = c.ibs[j]
+        let s = c.ibs[b.sub]
+        let sb = if s.edge == 1 { y + s.up_ext } else if s.edge == 2 { bottom - s.down_ext } else { base }
+        let bx: view LBox = c.t.boxes[b.box]
+        let t = c.ts[b.tx]
+        let border = along(root.mode,bx.border)
+        let padding = along(root.mode,bx.padding)
+        let top = sb + b.shift - t.ascent - border.t - padding.t
+        let h = t.ascent + t.descent + border.t + padding.t + border.b + padding.b
+        c.t.frags[b.frag].x += dx + b.rx
+        // A margin alone takes inline space, but contributes no font
+        // box to an otherwise empty quirks line.
+        if c.quirky_lines && !b.counted && up + down == 0.0 && c.t.frags[b.frag].w == 0.0 {
+            top = y
+            h = 0.0
+        }
+        c.t.frags[b.frag].y = top + b.ry
+        c.t.frags[b.frag].h = h
+    }
+    for j in 0..c.pieces.len() {
+        let pc = c.pieces[j]
+        let b = c.ibs[pc.ib]
+        match pc.kind {
+            .Text => {
+                let s = c.ibs[b.sub]
+                let sb = if s.edge == 1 { y + s.up_ext } else if s.edge == 2 { bottom - s.down_ext } else { base }
+                c.t.frags[pc.frag].x += dx + b.rx
+                // A break ending a line whose text lives entirely inside
+                // children has no font box of its own in (limited) quirks.
+                if c.quirky_lines && !b.counted && c.t.boxes[c.t.frags[pc.frag].box].kind is .Break {
+                    c.t.frags[pc.frag].ascent = 0.0
+                    c.t.frags[pc.frag].h = 0.0
+                }
+                c.t.frags[pc.frag].y = sb + b.shift - c.t.frags[pc.frag].ascent + b.ry
+            }
+            .Atom => {
+                let s = c.ibs[b.sub]
+                let sb = if s.edge == 1 { y + s.up_ext } else if s.edge == 2 { bottom - s.down_ext } else { base }
+                let top = if pc.edge == 1 { y } else if pc.edge == 2 { bottom - pc.asc - pc.desc } else { sb + pc.shift - pc.asc }
+                let bi = c.items[pc.item].box
+                let bx = c.t.frags[pc.frag].x + dx + b.rx + c.w[bi].rx
+                let by = top + along(root.mode,c.t.boxes[bi].margin).t + b.ry + c.w[bi].ry
+                c.t.frags[pc.frag].x = bx
+                c.t.frags[pc.frag].y = by
+                c.t.boxes[bi].x = bx
+                c.t.boxes[bi].y = by
+            }
+            .Oof => {
+                let bi = c.items[pc.item].box
+                if c.st(bi).was_inline {
+                    c.w[bi].sx = dx + pc.asc
+                    c.w[bi].sy = y
+                    c.w[bi].ex = if root.rtl { 2 } else { 0 }
+                } else {
+                    c.w[bi].sx = if root.rtl { k.x + k.w } else { k.x }
+                    c.w[bi].sy = if pc.asc > 0.0 { bottom } else { y }
+                    c.w[bi].ex = if root.rtl { 2 } else { 0 }
+                }
+                let across = c.st(bi).justify_self
+                if !(across is .Auto | .Normal | .Stretch) { c.w[bi].ex = c.self_edge(k.b, bi, across) }
+                c.w[bi].ey = 0
+            }
+            _ => {}
+        }
+    }
+    Line { x: dx, y, w: x, h: up + down, baseline: up, from: first_frag, to: c.t.frags.len().to_u32() }
+}
+
+/// Spaces at the end of a fragment.
+priv fn Ctx.trailing_spaces(c: Ctx, it: Item, fr: Frag) -> u32 {
+    let n: u32 = 0
+    let t: [u8] = c.t.text.view_of()
+    while fr.text_to - n > fr.text_from && t[fr.text_to - n - 1] == ' ' { n += 1 }
+    n
+}
+
+/// Show the hyphen of a soft hyphen the line broke at. Answers its width.
+priv fn Ctx.add_hyphen(mut c: Ctx, ib: u32, x: f32) -> f32 {
+    let i = c.pieces.len()
+    while i > 0 {
+        i -= 1
+        if c.pieces[i].kind is .Text {
+            let fr = c.pieces[i].frag
+            let ts = c.ts[c.items[c.pieces[i].item].tx]
+            c.cuts[fr].hyphen = true
+            c.t.frags[fr].w += ts.hyphen
+            let o = c.pieces[i].ib
+            while o != 0 {
+                c.t.frags[c.ibs[o].frag].w += ts.hyphen
+                o = c.ibs[o].up
+            }
+            return ts.hyphen
+        }
+    }
+    0.0
+}
+
+/// Justify: widen every space by `by`.
+priv fn Ctx.stretch_spaces(mut c: Ctx, by: f32) {
+    let d: f32 = 0.0
+    // Boxes open since an earlier line have no `Open` piece here.
+    for i in 0..c.pieces.len() {
+        let pc = c.pieces[i]
+        if pc.frag == NONE { continue }
+        match pc.kind {
+            .Close => {}
+            .Text => {
+                c.t.frags[pc.frag].x += d
+                let add = by * pc.spaces.to_f32()
+                c.t.frags[pc.frag].w += add
+                c.cuts[pc.frag].space = by
+                d += add
+                let o = pc.ib
+                while o != 0 {
+                    c.t.frags[c.ibs[o].frag].w += add
+                    o = c.ibs[o].up
+                }
+            }
+            _ => { c.t.frags[pc.frag].x += d }
+        }
+    }
+}
+
+/// Put the pieces of the line in visual order (UAX 9, rule L2) and give them their places again.
+/// An inline box whose content is split visually gets one fragment that spans all of it.
+priv fn Ctx.reorder(mut c: Ctx, q: Ifc, width: f32) {
+    let n = c.pieces.len()
+    if n == 0 { return }
+    let ord: Vec<u32> = Vec.with_capacity(n)
+    let hi: u8 = 0
+    let lo: u8 = 255
+    for i in 0..n {
+        ord.push(i.to_u32())
+        let v = c.pieces[i].level
+        if v > hi { hi = v }
+        if v < lo { lo = v }
+    }
+    if hi == 0 { return }
+    let lv = hi
+    while lv > 0 && (lv >= lo || lv >= 1) {
+        let i: u64 = 0
+        while i < n {
+            if c.pieces[ord[i]].level >= lv {
+                let j = i
+                while j < n && c.pieces[ord[j]].level >= lv { j += 1 }
+                let a = i
+                let z = j - 1
+                while a < z {
+                    let t = ord[a]
+                    ord[a] = ord[z]
+                    ord[z] = t
+                    a += 1
+                    z -= 1
+                }
+                i = j
+            } else {
+                i += 1
+            }
+        }
+        lv -= 1
+    }
+    for j in 1..c.ibs.len() {
+        c.t.frags[c.ibs[j].frag].x = FAR
+        c.t.frags[c.ibs[j].frag].w = 0.0 - FAR
+    }
+    let x: f32 = 0.0
+    for o in ord {
+        let pc = c.pieces[o]
+        let odd = pc.level % 2 == 1
+        let from = x
+        let to = x
+        match pc.kind {
+            .Text => {
+                c.t.frags[pc.frag].x = x
+                x += c.t.frags[pc.frag].w + pc.after
+                to = x
+            }
+            .Atom => {
+                c.t.frags[pc.frag].x = x + pc.before
+                x += pc.before + pc.after + c.t.frags[pc.frag].w
+                to = x
+            }
+            .Open => {
+                // The start edge is on the right in right-to-left text.
+                if odd {
+                    x += pc.after
+                    to = x
+                    x += pc.before
+                } else {
+                    x += pc.before
+                    from = x
+                    x += pc.after
+                    to = x
+                }
+            }
+            .Close => {
+                if odd {
+                    x += pc.after
+                    from = x
+                    x += pc.before
+                    to = x
+                } else {
+                    x += pc.before
+                    to = x
+                    x += pc.after
+                }
+            }
+            .Oof => { c.pieces[o].asc = x }
+            _ => {}
+        }
+        let ib = pc.ib
+        while ib != 0 {
+            let fr = c.ibs[ib].frag
+            if from < c.t.frags[fr].x { c.t.frags[fr].x = from }
+            // `w` holds the right edge until the end.
+            if to > c.t.frags[fr].w { c.t.frags[fr].w = to }
+            ib = c.ibs[ib].up
+        }
+    }
+    for j in 1..c.ibs.len() {
+        let fr = c.ibs[j].frag
+        if c.t.frags[fr].x >= FAR {
+            c.t.frags[fr].x = 0.0
+            c.t.frags[fr].w = 0.0
+        } else {
+            c.t.frags[fr].w -= c.t.frags[fr].x
+        }
+    }
+}
+
+/// Baseline of an atomic inline below its border box top, or NaN for its bottom margin edge.
+pub fn Ctx.atom_baseline(c: Ctx, b: u32) -> f32 {
+    let x: view LBox = c.t.boxes[b]
+    match x.kind {
+        .Replaced => c.control_baseline(b)
+        .Block => {
+            let l = c.st(b)
+            // A scroll container's baseline is its bottom, unless it's a button.
+            if c.has(b, W_BUTTON) {
+                if x.last_baseline.is_nan() { x.h - x.border.b - x.padding.b } else { x.last_baseline }
+            } else if !(l.overflow_x is .Visible | .Clip) || !(l.overflow_y is .Visible | .Clip) { std.f32.NAN } else { x.last_baseline }
+        }
+        // A button with nothing in it stands on the lower edge of its content, however it lays that out.
+        _ => or_else(x.baseline,if c.has(b,W_BUTTON) { x.h - x.border.b - x.padding.b } else { std.f32.NAN })
+    }
+}
+
+/// At an intrinsic break opportunity, skip inline wrappers but not
+/// intervening whitespace or forced breaks.
+priv fn next_image(c:Ctx,at:u32,end:u32) -> bool {
+    for j in at..end {
+        let it = c.items[j]
+        if it.k is .Open | .Close | .Oof { continue }
+        return it.k is .Atom && c.has(it.box,W_IMAGE)
+    }
+    false
+}
+
+/// The max-content width of the lines of `b`, the first of them after floats that are `beside` wide.
+pub fn Ctx.lines_beside(mut c: Ctx, b: u32, beside: f32) -> f32 {
+    glyphs_back(mut c,b)
+    c.measure_lines(b,c.ifcs[c.w[b].ifc],beside).1
+}
+
+/// Min-content and max-content widths of an inline formatting context.
+pub fn Ctx.lines_intrinsic(mut c: Ctx, b: u32) -> (f32, f32) {
+    glyphs_back(mut c,b)
+    let q = c.ifcs[c.w[b].ifc]
+    let own = c.measure_lines(b,q,0.0)
+    if q.head == NONE { return own }
+    let lead = c.measure_lines(b,c.ifcs[q.head],0.0)
+    (fmax(own.0,lead.0),fmax(own.1,lead.1))
+}
+
+/// `beside`: the width of the floats that stand before the first line.
+pub fn Ctx.measure_lines(mut c: Ctx, b: u32, q: Ifc, beside: f32) -> (f32, f32) {
+    // Quirks §3.8 affects only intrinsic sizing, never the line breaker.
+    let join_images = c.quirks && c.t.boxes[b].kind is .TableCell && c.st(b).width is .Auto
+    let rtx = c.ls[c.w[b].ls].text
+    let indent = sane(c.len(c.ts[rtx].indent, 0.0))
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    // The unbreakable piece being gathered, and the unbroken line.
+    let piece = indent
+    let line = indent
+    // The spaces at its end, which a line that ends there doesn't count: as they are, and with what whole 64ths add.
+    let hang: f32 = 0.0
+    let tail: f32 = 0.0
+    let floats = beside
+    // A run starting at a free break contributes its widest segment
+    // together with following inline end edges. An initial segment
+    // already joined to a start edge is measured separately.
+    let closing:f32 = 0.0
+    // Start edges since the last thing that stands in the line.
+    let edges:f32 = 0.0
+    for i in q.from..q.to {
+        let it = c.items[i]
+        if !(it.k is .Open | .Text) { edges = 0.0 }
+        if !(it.k is .Close) { closing = 0.0 }
+        match it.k {
+            .Open => {
+                probe_edges(mut c,it.box, 0.0)
+                piece += c.edge_l(it.box)
+                edges += c.edge_l(it.box)
+                line += c.edge_l(it.box)
+                if c.edge_l(it.box) != 0.0 { hang = 0.0; tail = 0.0 }
+            }
+            .Close => {
+                // Its edge stays with what's before it, even after a break opportunity.
+                let e = c.edge_r(it.box)
+                if closing > 0.0 {
+                    closing += e
+                    lo = fmax(lo,closing)
+                } else { piece += e }
+                line += e
+                if !wraps_in(c, it.box) && it.from > q.text_from && it.boundary {
+                    let up = c.t.boxes[it.box].parent
+                    if up != NONE && wraps_in(c, up) {
+                        lo = fmax(lo, piece - hang)
+                        piece = 0.0
+                    }
+                }
+            }
+            .Text => {
+                let t = c.ts[it.tx]
+                let run_start = line
+                let spaced = false
+                let anywhere = (t.overflow_wrap is .Anywhere || t.word_break is .BreakWord) && !(t.ws is .NoWrap | .Pre)
+                // Text that may break anywhere leaves what stands before it, such as a picture, on its own. The edges
+                // of the elements it begins stay with its first letter.
+                if anywhere { lo = fmax(lo, piece - edges); piece = edges }
+                for s in it.s0..it.s1 {
+                    let sg = c.segs[s]
+                    if piece == 0.0 && !anywhere && sg.brk != 0 {
+                        closing = fmax(closing,sg.w - sg.sp)
+                    }
+                    piece += sg.w
+                    line += sg.w
+                    if sg.w > 0.0 { hang = sg.sp; spaced = true }
+                    if anywhere {
+                        let g0 = if s > it.s0 { c.segs[s - 1].g } else { 0 }
+                        let gl: [fonts.Glyph] = c.runs[it.run].glyphs
+                        for g in g0..sg.g {
+                            lo = fmax(lo, edges + gl[g].advance)
+                            closing = edges + gl[g].advance
+                            edges = 0.0
+                        }
+                        piece = 0.0
+                        lo = fmax(lo, 0.0)
+                    } else if sg.brk != 0 {
+                        if join_images && s + 1 == it.s1 && sg.sp == 0.0 && next_image(c,i+1,q.to) { continue }
+                        lo = fmax(lo, piece - sg.sp + (if sg.brk == 3 { t.hyphen } else { 0.0 }))
+                        if s + 1 == it.s1 && closing == 0.0 { closing = piece - sg.sp }
+                        piece = 0.0
+                    }
+                }
+                let words = run_start + inline_advance(c.items,i,q.to,fmax(line - run_start - hang,0.0))
+                line = run_start + inline_advance(c.items,i,q.to,line - run_start)
+                if spaced { tail = if hang > 0.0 { line - words } else { 0.0 } }
+            }
+            .Tab => {
+                let w = c.tab_width(it.tx, line)
+                piece += w
+                line += w
+                hang = 0.0
+                tail = 0.0
+                if wraps_in(c, it.box) {
+                    lo = fmax(lo, piece)
+                    piece = 0.0
+                }
+            }
+            .Wbr => {
+                lo = fmax(lo, piece - hang)
+                piece = 0.0
+            }
+            .Atom => {
+                let r = if c.turned(b) { c.down(it.box) } else { c.contribution(it.box) }
+                let up = c.t.boxes[it.box].parent
+                piece += r.0
+                line += r.1
+                hang = 0.0
+                tail = 0.0
+                if it.boundary && wraps_in(c, up) && !(join_images && (c.has(it.box,W_IMAGE) || next_image(c,i+1,q.to))) {
+                    lo = fmax(lo, piece)
+                    piece = 0.0
+                }
+            }
+            .Br => {
+                lo = fmax(lo, piece - hang)
+                hi = fmax(hi, line - tail + floats)
+                piece = 0.0
+                line = 0.0
+                hang = 0.0
+                tail = 0.0
+                // The next line isn't measured beside the floats, wherever they end.
+                floats = 0.0
+            }
+            .Float => {
+                let r = c.contribution(it.box)
+                lo = fmax(lo, r.0)
+                if !(c.st(it.box).clear is .None) {
+                    hi = fmax(hi, floats)
+                    floats = 0.0
+                }
+                floats += r.1
+            }
+            .Block => {
+                let r = c.contribution(it.box)
+                lo = fmax(fmax(lo, r.0), piece - hang)
+                hi = fmax(fmax(hi, r.1), line - tail + floats)
+                piece = 0.0
+                line = 0.0
+                hang = 0.0
+                tail = 0.0
+                floats = 0.0
+            }
+            .Oof => {}
+        }
+    }
+    lo = fmax(lo,piece - hang)
+    hi = fmax(hi,line - tail + floats)
+    // Quantize the text contribution before any container sums it. An
+    // atomic inline already contributes its used box width; rounding its
+    // wrapper again here or in the flex basis can spuriously wrap the row.
+    if !q.has_boxes {
+        lo = up64(lo)
+        hi = up64(hi)
+    }
+    (lo,hi)
+}

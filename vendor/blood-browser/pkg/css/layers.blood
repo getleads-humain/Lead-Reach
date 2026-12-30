@@ -1,0 +1,54 @@
+namespace css
+
+/// A layer's own declarations come after all its children, including children
+/// first mentioned in later sheets. Assign ranks by postorder, not discovery.
+priv struct LayerNode {
+    path: str
+    children: Vec<u32> = []
+}
+priv fn layer_key(sh: Sheet, i: u64, author_start: u32, name: str) -> str {
+    if name == "" { return "" }
+    let origin: u8 = if i == 0 { 0 } else if i < author_start { 1 } else { 2 }
+    let path = if name.contains("#") { name.replace("#","#$i-") } else { base.own(name) }
+    "$origin:${sh.tree.ix}.$path"
+}
+priv fn layer_ranks(sheets: Vec<Sheet>, author_start: u32) -> Map<str,u32> {
+    let ids: Map<str,u32> = Map.new()
+    let nodes: Vec<LayerNode> = []
+    for i in 0..sheets.len() {
+        let sh = sheets[i]
+        for name in sheets[holder(sheets,i.to_u32(),author_start)].layers {
+            if nodes.is_empty() { nodes.push(LayerNode { path: "" }) }
+            let key = layer_key(sh,i,author_start,name)
+            let path = ""
+            let parent: u32 = 0
+            let depth: u32 = 0
+            for part in key.split(".") {
+                if depth > 64 { break }
+                depth += 1
+                if path != "" { path.push(".") }
+                path.push(part)
+                if ids.lookup(path) is .Some(id) { parent = id; continue }
+                let id = nodes.len().to_u32()
+                nodes[parent].children.push(id)
+                nodes.push(LayerNode { path: path.clone() })
+                ids.insert(path.clone(),id)
+                parent = id
+            }
+        }
+    }
+    if nodes.is_empty() { return ids }
+    for node in mut nodes { node.children.reverse() }
+    let stack: Vec<u32> = [0]
+    let rank: u32 = 3
+    while !stack.is_empty() {
+        let id = stack[stack.len()-1]
+        if (try nodes[id].children.pop()).ok() is .Some(child) { stack.push(child) }
+        else {
+            let n = stack.len()
+            stack.truncate(n-1)
+            if id != 0 { ids.insert(nodes[id].path.clone(),rank); rank += 1 }
+        }
+    }
+    ids
+}

@@ -1,0 +1,215 @@
+namespace layout
+
+/// Consumers call only when the previous layout was clean (same viewport,
+/// fonts and replaced sizes). A paint-only change can keep every fragment.
+/// Restrict to leaves: descendants may have inherited different styles.
+priv fn eligible(t:Tree, d:dom.Document, s:css.Styles, reflow:bool) -> bool {
+    if s.version.wrapping_sub(t.version) != s.local_delta { return false }
+    paint_leaf(t,d,s,s.local_edit,reflow)
+}
+
+priv fn paint_leaf(t:Tree,d:dom.Document,s:css.Styles,n:base.NodeId,reflow:bool) -> bool {
+    if t.cut || !s.font_lengths.is_empty() || !s.ch_sizes.is_empty() || t.of_node.len() != d.nodes.len() || s.pseudos.contains((n.ix,css.Pseudo.FirstLetter)) { return false }
+    if n.ix >= t.of_node.len() || n.ix >= s.of_node.len() || n.ix >= d.nodes.len() { return false }
+    if d.version != s.version || !s.containers.is_empty() { return false }
+    let b = t.of_node[n.ix]
+    if b >= t.boxes.len() || t.boxes[b].node != n || !(t.boxes[b].pseudo is .None) { return false }
+    if !(t.boxes[b].kind is .Block | .Inline | .TableCell) { return false }
+    let old = t.boxes[b].style
+    let id = s.of_node[n.ix]
+    if id >= s.pool.len() || s.pool[id].display is .ListItem || !s.same_layout(old,id,reflow) { return false }
+    let child = d.at(n).first
+    while child.is_some() {
+        if d.at(child).kind is .Element { return false }
+        // Collapsed whitespace may still have a detached arena slot.
+        // It cannot be rebound through the surviving child links.
+        if d.at(child).kind is .Text | .CData && t.of_node[child.ix] == NONE { return false }
+        child = d.at(child).next
+    }
+    let at = t.boxes[b].first
+    while at != NONE {
+        if !(t.boxes[at].kind is .Text) || t.boxes[at].style != old { return false }
+        at = t.boxes[at].next
+    }
+    true
+}
+
+/// Animation-only style passes have no document version step. The
+/// caller proves the old pool survived the pass and there were no old
+/// pseudos. Validate the complete batch before changing any style ID.
+pub fn Tree.try_sample(mut t:Tree,d:dom.Document,s:css.Styles,touched:[base.NodeId]) -> bool {
+    if t.version != d.version || d.shadows != 0 || !s.pseudos.is_empty() || touched.len() > 128 { return false }
+    for n in touched {
+        if !paint_leaf(t,d,s,n,false) { return false }
+    }
+    for n in touched {
+        let b = t.of_node[n.ix]
+        rebind_leaf(mut t,s,b,s.of_node[n.ix])
+    }
+    true
+}
+
+/// Original paint-only patch for consumers not opting into local reflow.
+pub fn Tree.try_paint(mut t:Tree,d:dom.Document,s:css.Styles) -> bool {
+    if !eligible(t,d,s,false) { return false }
+    let b = t.of_node[s.local_edit.ix]
+    rebind_leaf(mut t,s,b,s.of_node[s.local_edit.ix])
+    true
+}
+
+pub fn Tree.try_update(mut t:Tree, d:dom.Document, s:css.Styles) -> bool {
+    t.try_update_at(d,s,base.Point { x:0.0,y:0.0 })
+}
+
+pub fn Tree.try_update_at(mut t:Tree, d:dom.Document, s:css.Styles, scroll:base.Point) -> bool {
+    let n = s.local_edit
+    if n.is_some() && n.ix < t.of_node.len() && n.ix < s.of_node.len() && t.of_node[n.ix] != NONE && s.of_node[n.ix] < s.pool.len() &&
+        t.boxes[t.of_node[n.ix]].kind is .Replaced && reframed(s,t.boxes[t.of_node[n.ix]].style,s.of_node[n.ix]) { return false }
+    let change = damage(t,d,s)
+    if change is .Rebuild { return rebind_branch(mut t,d,s) }
+
+    let b = t.of_node[s.local_edit.ix]
+    let id = s.of_node[s.local_edit.ix]
+    if change is .Geometry && !horizontal_edges(mut t,d,s,b,id) { return false }
+    if change is .Place && !place_only(mut t,s,b,id,scroll) { return false }
+    if !(change is .Paint) && !t.retained.is_empty() {
+        t.retained[0].moved = true
+        if change is .Geometry { t.retained[0].stale = true }
+    }
+    rebind_leaf(mut t,s,b,id)
+    true
+}
+
+priv fn rebind_leaf(mut t:Tree,s:css.Styles,b:u32,id:u32) {
+    // A changed text-style index can be shared by text elsewhere. A later
+    // geometry edit will prime the measurement cache again if needed.
+    if !t.retained.is_empty() && s.pool[t.boxes[b].style].text != s.pool[id].text { t.retained[0].rebound = true }
+    if !t.retained.is_empty() { t.retained[0].prefix.clear() }
+    t.boxes[b].style = id
+    let at = t.boxes[b].first
+    while at != NONE {
+        t.boxes[at].style = id
+        at = t.boxes[at].next
+    }
+    t.version = s.version
+}
+
+/// Width-independent input. Full runs lend their glyph vectors to the
+/// output tree until the next solve. Partial runs keep the uncut original.
+pub struct Retained {
+    priv prefix:Vec<Prefix> = []
+    priv version:u64
+    priv leaves:Leaves
+    priv source:std.bytes.Bytes = std.bytes.Bytes.new()
+    priv ifcs:Vec<Ifc>
+    priv items:Vec<Item>
+    priv segs:Vec<Seg>
+    priv ts:Vec<TStyle>
+    priv runs:Vec<fonts.Run>
+    priv loans:Vec<(u32,u32)>
+    priv natural:Vec<(u32,Replaced,u32)>
+    priv sources:Sources = Sources {}
+    priv shared:Shared = Shared {}
+    /// Boxes were moved in place since: the geometry isn't that of these inputs.
+    priv moved:bool = false
+    /// Lines were moved in place: laying boxes out again must start over.
+    priv stale:bool = false
+    priv solved:Solved = Solved {}
+    /// Boxes have other style indexes than the retained items.
+    priv rebound:bool = false
+}
+
+// Measuring a widget can both set and clear baseline flags. In
+// particular, textareas no longer carry W_SCROLLER_TEXT after prep.
+priv const W_WIDGET:u32 = W_SCROLLER_TEXT | W_LISTBOX | W_TICK | W_SWATCH
+
+priv fn save_inputs(mut c:Ctx, move loans:Vec<(u32,u32)>,version:u64,move shared:Shared) {
+    // First lines have styles that the next set of page styles would renumber.
+    if !c.line_texts.is_empty() { return }
+    let natural:Vec<(u32,Replaced,u32)> = []
+    for i in 0..c.w.len().to_u32() {
+        if c.t.boxes[i].kind is .Replaced { natural.push((i,c.w[i].nat,c.w[i].flags & W_WIDGET)) }
+    }
+    if !c.prefix.is_empty() {
+        let n = (c.w.len()-c.prefix[0].parent.to_u64()-1)/2
+        if c.prefix[0].ready && n == c.leaves.entries.len() && n == c.ifcs.len() && !c.t.cut {
+            c.prefix[0].cuts = std.mem.take(mut c.cuts)
+        } else { c.prefix.clear() }
+    }
+    let solved = keep_solved(mut c)
+    // The solver changed neither styles nor grids.
+    let kept = keep_shared(mut c,move shared)
+    c.t.retained.push(Retained { sources:std.mem.replace(mut c.sources,Sources {}),shared:move kept,version,prefix:std.mem.take(mut c.prefix),leaves:std.mem.replace(mut c.leaves,Leaves {}),natural:move natural,
+        ifcs:std.mem.take(mut c.ifcs),items:std.mem.take(mut c.items),segs:std.mem.take(mut c.segs)
+        ts:std.mem.take(mut c.ts),runs:std.mem.take(mut c.runs),loans:move loans,solved:move solved
+    })
+}
+
+priv fn restore_inputs(mut c:Ctx, mut old:Tree, s:css.Styles) -> bool {
+    if old.retained.is_empty() || old.retained[0].rebound || old.boxes.len() != c.t.boxes.len() { return false }
+    let b = old.of_node[s.local_edit.ix]
+    let tx = s.pool[old.boxes[b].style].text
+    let next = s.pool[s.of_node[s.local_edit.ix]].text
+    if tx >= old.retained[0].ts.len() || !old.retained[0].ts[tx].ready { return false }
+    for i in 0..old.boxes.len() {
+        let a = old.boxes[i]
+        let z = c.t.boxes[i]
+        if a.kind != z.kind || a.node != z.node || a.pseudo != z.pseudo || a.parent != z.parent ||
+            a.first != z.first || a.next != z.next || a.inline_level != z.inline_level { return false }
+    }
+    let held = old.retained.pop() ?? return false
+    for pair in held.natural {
+        c.w[pair.0].nat = pair.1
+        c.w[pair.0].flags = (c.w[pair.0].flags & ~W_WIDGET) | pair.2
+    }
+    for loan in held.loans {
+        held.runs[loan.0].glyphs = std.mem.take(mut old.runs[loan.1].glyphs)
+    }
+    while held.ts.len() < c.ts.len() { held.ts.push(TStyle {}) }
+    // A style index can converge with one already in use elsewhere.
+    // Its lazy tab and soft-hyphen advances belong to *all* its users.
+    if tx != next {
+        // The line breaker compares text-style IDs, not just metrics.
+        // Rebind only this leaf's items: the old ID can have other users.
+        for item in mut held.items {
+            if item.tx == tx && (item.box == b || c.t.boxes[item.box].parent == b) {
+                item.tx = next
+            }
+        }
+        for item in mut held.sources.raw {
+            if item.tx == tx && (item.box == b || c.t.boxes[item.box].parent == b) { item.tx = next }
+        }
+    }
+    if !held.ts[next].ready { held.ts[next] = held.ts[tx] }
+    if held.ts[next].space.is_nan() { held.ts[next].space = held.ts[tx].space }
+    if held.ts[next].hyphen.is_nan() { held.ts[next].hyphen = held.ts[tx].hyphen }
+    for i in 0..old.boxes.len() {
+        c.t.boxes[i].text_from = old.boxes[i].text_from
+        c.t.boxes[i].text_to = old.boxes[i].text_to
+    }
+    for i in 0..held.ifcs.len() { c.w[held.ifcs[i].b].ifc = i.to_u32() }
+    c.t.text = std.mem.replace(mut old.text,std.bytes.Bytes.new())
+    c.t.controls = std.mem.take(mut old.controls)
+    if tx == next {
+        c.leaves = move held.leaves
+        c.leaves.in_place = true
+    }
+    c.sources = std.mem.replace(mut held.sources,Sources {})
+    c.ts = move held.ts
+    c.ifcs = move held.ifcs
+    c.items = move held.items
+    c.segs = move held.segs
+    c.runs = move held.runs
+    true
+}
+
+/// For a geometry-only leaf edit with unchanged font and resource inputs.
+/// Rerun *all* constraints: a changed cell can resize even distant columns.
+/// Only the measurement phase survives. No extra storage for one-shot pages.
+pub fn Tree.try_reflow(mut t:Tree,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,replaced:Map<u32,Replaced>,o:Options) -> bool {
+    if t.cut || t.viewport != o.viewport || !eligible(t,d,s,true) { return false }
+    let empty = Tree { boxes:[],lines:[],frags:[],runs:[],text:std.bytes.Bytes.new(),of_node:[],viewport:t.viewport,page:t.page,version:0 }
+    let prev = std.mem.replace(mut t,move empty)
+    t = solve_tree(d,d.root,s,mut db,replaced,o,[move prev],true)
+    true
+}

@@ -1,0 +1,76 @@
+namespace css
+
+const READER_SHEET: str = """
+    :root{--w:1px;--show:none;--c:red} body{font:20px/1.5 Georgia,serif;color:var(--c);background:url(x.png)}
+    .flex{display:flex;gap:4px} .flex>span{color:blue} .sr{position:absolute;width:var(--w);height:1px;overflow:hidden;clip:rect(0,0,0,0)}
+    .em{position:absolute;font-size:10px;inline-size:.1em;overflow:clip visible} .gone{display:var(--show)} .inv{visibility:hidden!important}
+    .up{text-transform:uppercase;letter-spacing:1px} pre,.pre{white-space:pre-wrap} td.r{text-align:right;padding:2px} .fl{float:left;margin:3px}
+    @media (min-width:300px){.wide{display:none}} @media print{.screen{display:none}} @supports (display:grid){.grid{display:grid}}
+    @layer a,b; @layer b{.lay{display:none}} @layer a{.lay{display:block!important}} .cv{display:block;content-visibility:hidden}
+    .all{all:unset;color:red} .v{writing-mode:vertical-rl;block-size:1px;overflow:hidden;position:absolute} .paint{border:1px solid;margin:1px;outline:2px dotted} .deco{outline:2px dotted;z-index:3}
+    .nest{color:green;& b{display:block;color:red}} .zoom{zoom:.5;position:absolute;overflow:auto;height:2px}
+    """
+
+/// What pkg/extract reads of an element's style.
+priv fn read_by_extractors(s: Styles, n: base.NodeId) -> str {
+    let ix = s.of_node[n.ix]
+    if ix == NO_STYLE { return "none" }
+    let c = s.pool[ix]
+    let t = s.texts[c.text]
+    let size = [dim_px(c.width), dim_px(c.height), dim_px(c.max_width), dim_px(c.max_height)]
+    "${std.text.show(c.display)} ${std.text.show(c.display_original)} ${c.content_visibility_hidden} ${std.text.show(c.position)} ${std.text.show(c.overflow_x)} ${size[0]} ${size[1]} ${size[2]} ${size[3]} ${std.text.show(t.visibility)} ${std.text.show(t.white_space)} ${std.text.show(t.transform)} ${std.text.show(t.align)}"
+}
+priv fn dim_px(d: Dim) -> f32 { if d is .Len(l) { if l is .Px(p) { return p } }; -1.0 }
+
+priv fn reader_page(more: str) -> dom.Document {
+    let d = dom.Document.new()
+    let body = d.create_element("body")
+    d.append(d.root, body)
+    let plain = d.create_element("p")
+    d.append(body, plain)
+    for name in ["flex","sr","em","gone","inv","up","pre","r","fl","wide","screen","grid","lay","cv","all","v","paint","nest","zoom"] {
+        let e = d.create_element(if name == "r" { "td" } else { "div" })
+        d.set_attr(e, base.atom.CLASS, name)
+        let s = d.create_element("span")
+        let b = d.create_element("b")
+        d.append(body, e); d.append(e, s); d.append(e, b)
+        if name == "paint" && more != "" { d.set_attr(e, base.atom.STYLE, more) }
+    }
+    d
+}
+
+test "styles for extractors keep everything they read, and drop the rest" {
+    for more in ["", "display:var(--show)", "color:red;margin:4px;text-align:center"] {
+        let d = reader_page(more)
+        let full = Engine.new(Media {})
+        full.set_sheets([parse_sheet(READER_SHEET, "")])
+        let a = full.style_all(mut d)
+        let lean = Engine.new(Media {})
+        lean.reader = true
+        lean.inline_vars = inline_vars(d)
+        assert lean.inline_vars == more.contains("var(")
+        let sheet = parse_reader_sheet(READER_SHEET, "", .No)
+        assert sheet.rules.len() < parse_sheet(READER_SHEET, "").rules.len()
+        lean.set_sheets([move sheet])
+        let b = lean.style_all(mut d)
+        for i in 0..d.nodes.len() {
+            let n = base.NodeId { ix: i.to_u32() }
+            assert read_by_extractors(a, n) == read_by_extractors(b, n)
+        }
+        // Whole sheets, as a page with scripts has them when they're done, give the same.
+        lean.set_sheets([parse_sheet(READER_SHEET, "")])
+        let c = lean.style_all(mut d)
+        for i in 0..d.nodes.len() { let n = base.NodeId { ix: i.to_u32() }; assert read_by_extractors(a, n) == read_by_extractors(c, n) }
+    }
+}
+
+test "custom properties go when nothing that counts reads one" {
+    let sheet = parse_reader_sheet(":root{--a:1;--b:2} p{outline:var(--a)} b{fill:red}", "", .No)
+    assert sheet.rules.len() == 1
+    let e = Engine.new(Media {})
+    e.reader = true
+    e.set_sheets([move sheet])
+    assert !reader_vars(e)
+    e.set_sheets([parse_reader_sheet(":root{--a:1} p{width:var(--a)}", "", .No)])
+    assert reader_vars(e)
+}

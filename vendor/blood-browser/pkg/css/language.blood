@@ -1,0 +1,100 @@
+namespace css
+
+/// Extended language filtering: a range may skip script or region subtags,
+/// but never jump over a private-use or extension singleton.
+priv fn language_matches(tag:str, pattern:str) -> bool {
+    if tag == "" || pattern == "" { return tag == pattern }
+    // Most ranges in a multilingual selector list differ in the
+    // primary subtag. Reject those before building either subtag list.
+    let primary = pattern[..pattern.find("-") ?? pattern.len()]
+    if primary != "*" && !eq_lower(tag[..tag.find("-") ?? tag.len()],primary) { return false }
+    let parts = to_lower(tag).split("-")
+    let wanted = pattern.split("-")
+    for item in parts {
+        if item.is_empty() || item.len() > 8 { return false }
+        for i in 0..item.len() {
+            let b = item.byte(i)
+            if !is_digit(b) && (b < 'a' || b > 'z') { return false }
+        }
+    }
+    if parts.is_empty() || wanted.is_empty() || (wanted[0] != "*" && wanted[0] != parts[0]) { return false }
+    let j:u64 = 1
+    for i in 1..wanted.len() {
+        if wanted[i] == "*" { continue }
+        while j < parts.len() && parts[j] != wanted[i] {
+            if parts[j].len() == 1 { return false }
+            j += 1
+        }
+        if j == parts.len() { return false }
+        j += 1
+    }
+    true
+}
+
+priv fn lang_test(d:dom.Document,n:base.NodeId,t:TestSel) -> bool {
+    let j = n
+    while j.is_some() {
+        if d.attr(j,base.atom.LANG) is .Some(v) {
+            for arg in t.ranges { if language_matches(v,arg) { return true } }
+            return false
+        }
+        let el = d.at(j)
+        j = if el.host.is_some() { el.host } else { el.parent }
+    }
+    t.ranges.contains("")
+}
+
+// Approximate strong RTL scripts without depending on the font/layout
+// packages. Digits and punctuation don't determine auto direction.
+priv fn strong_dir(text:str) -> Option<bool> {
+    for ch in text.chars() {
+        if ch == 0x200f || ch == 0x061c { return .Some(true) }
+        if ch == 0x200e { return .Some(false) }
+        if std.text.is_alphabetic(std.text.Char(ch)) {
+            return .Some((ch >= 0x590 && ch <= 0x8ff) || (ch >= 0xfb1d && ch <= 0xfdff) ||
+                (ch >= 0xfe70 && ch <= 0xfefc) || (ch >= 0x10800 && ch <= 0x10fff) ||
+                (ch >= 0x1e800 && ch <= 0x1efff))
+        }
+    }
+    .None
+}
+
+priv fn dir_attr(d:dom.Document,n:base.NodeId) -> u16 {
+    if d.attr(n,base.atom.DIR) is .Some(v) {
+        let k = kw_find(v)
+        if k is kw.LTR | kw.RTL | kw.AUTO { return k }
+    }
+    if d.is_element(n,base.atom.BDI) { return kw.AUTO }
+    0
+}
+
+priv fn auto_dir(d:dom.Document,n:base.NodeId) -> Option<bool> {
+    if d.is_element(n,base.atom.INPUT) {
+        if d.attr(n,base.atom.VALUE) is .Some(v) { return strong_dir(v) }
+        return .None
+    }
+    let j = d.at(n).first
+    while j.is_some() {
+        let el = d.at(j)
+        if el.kind is .Text | .CData {
+            if strong_dir(el.text) is .Some(dir) { return .Some(dir) }
+        } else if el.kind is .Element && (dir_attr(d,j) != 0 || el.name == base.atom.STYLE || el.name == base.atom.SCRIPT || el.name == base.atom.TEXTAREA) {
+            j = d.next_skipping(j,n)
+            continue
+        }
+        j = d.next_in(j,n)
+    }
+    .None
+}
+priv fn rtl_node(d:dom.Document,n:base.NodeId) -> bool {
+    let j = n
+    while j.is_some() {
+        let k = dir_attr(d,j)
+        if k == kw.LTR || k == kw.RTL { return k == kw.RTL }
+        if k == kw.AUTO && auto_dir(d,j) is .Some(dir) { return dir }
+        if d.is_element(j,base.atom.INPUT) && d.attr(j,base.atom.TYPE) is .Some(t) && eq_lower(t,"tel") { return false }
+        let el = d.at(j)
+        j = if el.host.is_some() { el.host } else { el.parent }
+    }
+    false
+}

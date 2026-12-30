@@ -1,0 +1,12 @@
+namespace web
+
+test "XPath: reject oversized paths, malformed literals and expired scans" {
+    let s = ""
+    for i in 0..64 { s.push("/a") }
+    assert (try parse_path(s)).is_err()
+    assert (try parse_path("//a[@x='é]")).is_err()
+    let b = PathBudget { deadline: 1 }
+    assert (try path_spend(mut b, 65536)).is_err()
+    let small = PathBudget { deadline: 0, left: 1 }
+    assert (try path_spend(mut small, 2)).is_err()
+}

@@ -1,0 +1,69 @@
+/// Arrays whose elements all lie in their list, handled as a block of memory: what `shift`, `splice`,
+/// `indexOf`, `join` and the like do on nearly every array. A hole is EMPTY in the list, and moving it
+/// is what the standard's delete at the new place comes to, as long as no prototype has indexes.
+namespace js
+
+/// The list of `o` when its elements `0..n` may be read, moved, removed and added freely, or 0. Nothing
+/// that runs a script may come between this and the use of the list.
+priv fn free_list(rt: Runtime, o: Value, n: u64) -> u32 {
+    if rt.class_of(o) != CLASS_ARRAY || rt.inherits_elements(o.ix()) || n == 0 || n > 0x3FFF_FFFF { return 0 }
+    let at = o.ix()
+    if rt.heap[at] & (HF_FROZEN_ELEMS | HF_SEALED_ELEMS | HF_NO_EXTEND | HF_FIXED_LENGTH | HF_PROTO) != 0 { return 0 }
+    if rt.shapes[rt.shape_of(at)].flags & (SF_INDEXES | SF_NO_EXTEND) != 0 { return 0 }
+    let list = rt.elems(at)
+    if rt.array_len(at).to_u64() != n || n > rt.list_cap(list).to_u64() { return 0 }
+    list
+}
+
+/// Put `add` places instead of the `remove` elements from `lo` on. The caller fills them. False when the
+/// general rules are needed; nothing has changed then.
+priv fn open_gap(mut rt: Runtime, o: Value, n: u64, lo: u64, remove: u64, add: u64) -> bool {
+    let list = free_list(rt, o, n)
+    let len = n - remove + add
+    if list == 0 || len > 0x3FFF_FFFF { return false }
+    let cap = rt.list_cap(list).to_u64()
+    if len > cap {
+        list = rt.grow_list(list, std.num.max(len, cap * 2).to_u32())
+        set_elems(mut rt, o.ix(), list)
+    }
+    let first = list.to_u64() + 1
+    if remove != add { rt.heap.copy_within(first + lo + add, first + lo + remove, n - lo - remove) }
+    for i in len..n { rt.heap[first + i] = EMPTY.bits }
+    rt.set_array_len(o.ix(), len.to_u32())
+    true
+}
+
+/// Element `i` of `o`, straight from the list if it's there.
+@inline
+priv fn element(mut rt: Runtime, o: Value, i: u64) -> Value fails { Throw } {
+    if rt.class_of(o) == CLASS_ARRAY {
+        let list = rt.elems(o.ix())
+        if i < rt.list_cap(list) {
+            let v = rt.list_get(list, i.to_u32())
+            if !v.is_empty() { return v }
+        }
+    }
+    let k = rt.key_at(i)
+    rt.get(o, k)?
+}
+
+/// `indexOf` (11), `includes` (12) and `lastIndexOf` (13) within `lo..hi`, or EMPTY.
+priv fn find_dense(mut rt: Runtime, o: Value, n: u64, id: u32, x: Value, lo: u64, hi: u64) -> Value {
+    let list = free_list(rt, o, n)
+    if list == 0 || hi > n { return EMPTY }
+    let text = x.is_string()
+    let number = x.is_number()
+    for j in lo..hi {
+        let i = if id == 13 { lo + (hi - 1 - j) } else { j }
+        let v = rt.list_get(list, i.to_u32())
+        // The same bits are the same value, except that NaN isn't equal to itself for the two older ones.
+        let hit = if v.bits == x.bits { !number || id == 12 || x.as_num() == x.as_num() }
+            else if number { v.is_number() && v.as_num() == x.as_num() }
+            else if text { v.is_string() && rt.str_eq(v, x) }
+            else if x.is_undefined() { id == 12 && v.is_empty() }
+            else if x.is_bigint() { rt.strict_eq(v, x) }
+            else { false }
+        if hit { return if id == 12 { TRUE } else { Value.uint(i) } }
+    }
+    if id == 12 { FALSE } else { Value.int(-1) }
+}

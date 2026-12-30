@@ -1,0 +1,111 @@
+namespace web
+
+/// Per-page state. Singletons are rooted for the lifetime of the realm.
+pub struct Platform {
+    pub model_context:bool = false
+    pub model_revision:u64 = 0
+    pub idle_state:u32 = 0
+    pub confirm_answer: bool = false
+    pub prompt_answer: Option<str> = .None
+    pub output: Vec<ConsoleLine> = []
+    /// Optional, supplied by the embedding application before opening a page.
+    pub session_name: str = ""
+    priv random_counter: u64 = 0
+    pub pause_workers: bool = false
+    priv next_worker: u64 = 0
+    priv workers: Vec<WorkerInfo> = []
+    /// Where the last worker script came from, redirects followed.
+    priv script_url: str = ""
+    priv origins: u64 = 0
+    priv routes: Vec<PortRoute> = []
+    priv mail: Map<u32, WorkerMail> = Map.new()
+    priv mail_id: u32 = 0
+    priv mail_bytes: u64 = 0
+    priv counts: Map<str, u64> = Map.new()
+    priv timers: Map<str, u64> = Map.new()
+    priv console_bytes: u64 = 0
+    priv indent: u32 = 0
+    priv areas: Vec<StorageArea> = []
+    pub observe_storage: bool = false
+    priv notices: Vec<StorageNotice> = []
+    priv notice_bytes: u64 = 0
+    priv realm: WindowState = WindowState {}
+    priv parked: Vec<WindowState> = []
+}
+
+priv struct WindowState {
+    priv model_tools:Vec<ModelRegistration> = []
+    priv model_module:u32 = NO_SLOT
+    priv positions: Map<u32, PositionWatch> = Map.new()
+    priv next_position: u32 = 0
+    priv detectors:Vec<js.Root> = []
+    /// Utterances that wait to fail: win_speech.blood.
+    priv speech: Vec<js.Root> = []
+    priv speech_paused: bool = false
+    /// nav_locks.blood, nav_devices.blood, nav_media.blood.
+    priv locks: LockQueue = LockQueue {}
+    /// win_priority.blood, win_close.blood.
+    priv tasks: Vec<PriorityTask> = []
+    priv next_task: u32 = 0
+    priv watchers: Vec<js.Root> = []
+    /// How often each of COUNTED_EVENTS happened: win_performance.blood.
+    priv event_counts: Vec<u32> = []
+    /// csp_trusted.blood.
+    priv default_policy: Option<js.Root> = .None
+    priv policy_names: Vec<str> = []
+    /// What cookieStore last wrote about each cookie besides its value.
+    priv cookie_notes: Map<str, str> = Map.new()
+    priv battery: Option<js.Root> = .None
+    priv now_playing: Option<js.Root> = .None
+    priv playback: MediaSessionPlaybackState = .None
+    priv identity: Option<TestIdentity> = .None
+    priv identity_cooldown: f64 = 0.0
+    priv addon_clicks: Vec<js.Root> = []
+    priv rsa_slots: Vec<u32> = []
+    priv pbkdf: Map<u32,PbkdfJob> = Map.new()
+    priv pbkdf_bytes: u64 = 0
+    priv pbkdf_id: u32 = 0
+    priv task_mod: u32 = NO_SLOT
+    priv anim_mod: u32 = NO_SLOT
+    priv adopted_mod: u32 = NO_SLOT
+    priv tool_mod: u32 = NO_SLOT
+    priv auth_mod: u32 = NO_SLOT
+    priv identity_mod: u32 = NO_SLOT
+    priv timing: ResourceBuffer = ResourceBuffer {}
+    priv epoch: u64 = 0
+    priv worker_cls: u16 = 0
+    priv worker_ix: u32 = NO_SLOT
+    priv broadcasts: Map<str, u64> = Map.new()
+    priv broadcast_id: u64 = 0
+    priv connections: Map<u64, js.Root> = Map.new()
+    priv clipboard: str = ""
+    priv service_ready: js.Value = js.UNDEFINED
+    priv nav: WinNavigation = WinNavigation {}
+    priv timeline: Vec<(Handle, js.Root)> = []
+    priv supported_types: js.Value = js.UNDEFINED
+    priv idb_turn: u64 = 0
+    priv databases: Map<str, js.Root> = Map.new()
+    priv stores: Map<u32, Handle> = Map.new()
+    priv quota_fields: Map<u32, (Option<f64>, Option<f64>)> = Map.new()
+    priv changes: Vec<StorageChange> = []
+    priv change_bytes: u64 = 0
+    priv status: str = ""
+}
+
+pub struct ConsoleLine { pub level: str, pub text: str }
+
+/// Heaps cannot share JS values or arena handles, even for same-origin frames.
+priv fn platform_enter(mut p: Platform, old: u32, next: u32) {
+    while p.parked.len() <= std.num.max(old, next).to_u64() { p.parked.push(WindowState {}) }
+    std.mem.swap(mut p.parked[old], mut p.realm)
+    std.mem.swap(mut p.parked[next], mut p.realm)
+}
+
+priv fn platform_reset(mut p: Platform) {
+    p.realm = WindowState {}
+    p.parked.clear()
+    p.workers.clear()
+    p.routes.clear()
+    p.mail = Map.new()
+    p.mail_bytes = 0
+}

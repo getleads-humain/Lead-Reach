@@ -1,0 +1,159 @@
+/// Types of GLSL ES values. A value names registers; its type is a family (`FLOAT`, `INT`, `UINT`, `BOOL`, or
+/// the GL enum of a sampler), rows and columns, a struct and an array length.
+namespace webgl
+
+priv const FLOAT: u32 = 5126
+priv const INT: u32 = 5124
+priv const UINT: u32 = 5125
+priv const BOOL: u32 = 35670
+
+@derive(Copy)
+struct Val {
+    at: u32
+    /// Components of one array element.
+    n: u32 = 1
+    cols: u32 = 1
+    /// 256 plus two bits for each component when they are picked by a selector.
+    sw: u32 = 0
+    link: u32 = 0
+    array: bool = false
+    kind: u32 = 0
+    record: u32 = 0
+    count: u32 = 1
+    /// Can be written. Otherwise `why` says what it is: 0 a constant or an expression, 1 a uniform, 2 an input.
+    lv: bool = false
+    why: u8 = 0
+    /// 1 lowp, 2 mediump, 3 highp, 0 none.
+    prec: u8 = 0
+}
+fn Val.r(v: Val, i: u32) -> u32 {
+    if v.sw != 0 { return v.at + ((v.sw >> (2 * (i % v.n))) & 3) }
+    v.at + i % v.n
+}
+/// Registers of all array elements.
+fn Val.total(v: Val) -> u32 { v.n*v.count }
+/// Register `i` of all array elements.
+fn Val.reg(v: Val, i: u32) -> u32 { if v.array { v.at+i } else { v.r(i) } }
+priv fn single(at: u32) -> Val { Val { at,kind:FLOAT } }
+priv fn flag_at(at: u32) -> Val { Val { at,kind:BOOL } }
+priv fn same_type(a: Val, b: Val) -> bool {
+    a.kind == b.kind && a.n == b.n && a.cols == b.cols && a.record == b.record && a.array == b.array && a.count == b.count
+}
+priv fn plain(v: Val) -> bool { !v.array && v.record == 0 && v.kind != 0 && !is_sampler(v.kind) }
+priv fn whole(kind: u32) -> bool { kind == INT || kind == UINT }
+
+/// What a sampler reads: the texture slot of its unit, whether it compares, and the family of its texels.
+@derive(Copy)
+priv struct SamplerKind { slot: u32, shadow: bool = false, kind: u32 = FLOAT }
+priv fn is_sampler(k: u32) -> bool { sampler_kind(k).slot < 4 }
+priv fn sampler_kind(k: u32) -> SamplerKind {
+    match k {
+        35678 => SamplerKind { slot:0 }
+        35680 => SamplerKind { slot:1 }
+        35679 => SamplerKind { slot:2 }
+        36289 => SamplerKind { slot:3 }
+        35682 => SamplerKind { slot:0,shadow:true }
+        36293 => SamplerKind { slot:1,shadow:true }
+        36292 => SamplerKind { slot:3,shadow:true }
+        36298 => SamplerKind { slot:0,kind:INT }
+        36300 => SamplerKind { slot:1,kind:INT }
+        36299 => SamplerKind { slot:2,kind:INT }
+        36303 => SamplerKind { slot:3,kind:INT }
+        36306 => SamplerKind { slot:0,kind:UINT }
+        36308 => SamplerKind { slot:1,kind:UINT }
+        36307 => SamplerKind { slot:2,kind:UINT }
+        36311 => SamplerKind { slot:3,kind:UINT }
+        _ => SamplerKind { slot:4 }
+    }
+}
+
+/// The GL enum of a type name, 0 for others.
+priv fn gl_type(name: str) -> u32 {
+    match name {
+        "float" => FLOAT
+        "int" => INT
+        "uint" => UINT
+        "vec2" => 35664
+        "vec3" => 35665
+        "vec4" => 35666
+        "ivec2" => 35667
+        "ivec3" => 35668
+        "ivec4" => 35669
+        "bool" => BOOL
+        "bvec2" => 35671
+        "bvec3" => 35672
+        "bvec4" => 35673
+        "mat2" | "mat2x2" => 35674
+        "mat3" | "mat3x3" => 35675
+        "mat4" | "mat4x4" => 35676
+        "mat2x3" => 35685
+        "mat2x4" => 35686
+        "mat3x2" => 35687
+        "mat3x4" => 35688
+        "mat4x2" => 35689
+        "mat4x3" => 35690
+        "sampler2D" => 35678
+        "sampler3D" => 35679
+        "samplerCube" => 35680
+        "sampler2DShadow" => 35682
+        "sampler2DArray" => 36289
+        "sampler2DArrayShadow" => 36292
+        "samplerCubeShadow" => 36293
+        "isampler2D" => 36298
+        "isampler3D" => 36299
+        "isamplerCube" => 36300
+        "isampler2DArray" => 36303
+        "usampler2D" => 36306
+        "usampler3D" => 36307
+        "usamplerCube" => 36308
+        "usampler2DArray" => 36311
+        "uvec2" => 36294
+        "uvec3" => 36295
+        "uvec4" => 36296
+        _ => 0
+    }
+}
+priv fn width(k: u32) -> u32 {
+    match k {
+        35664 | 35667 | 35671 | 36294 => 2
+        35665 | 35668 | 35672 | 36295 => 3
+        35666 | 35669 | 35673 | 36296 | 35674 => 4
+        35675 => 9
+        35676 => 16
+        35685 | 35687 => 6
+        35686 | 35689 => 8
+        35688 | 35690 => 12
+        _ => 1
+    }
+}
+priv fn cols(k: u32) -> u32 {
+    if k >= 35685 && k <= 35690 { return (k-35685)/2+2 }
+    if k >= 35674 && k <= 35676 { k - 35672 } else { 1 }
+}
+priv fn family(k: u32) -> u32 {
+    match k {
+        5126 | 35664 | 35665 | 35666 | 35674 | 35675 | 35676 | 35685 | 35686 | 35687 | 35688 | 35689 | 35690 => FLOAT
+        5124 | 35667 | 35668 | 35669 => INT
+        5125 | 36294 | 36295 | 36296 => UINT
+        35670 | 35671 | 35672 | 35673 => BOOL
+        _ => k
+    }
+}
+/// The type an enum names, without a place.
+priv fn type_of(k: u32) -> Val { Val { at:0,n:width(k),cols:cols(k),kind:family(k) } }
+/// The enum of a value that isn't a struct.
+priv fn enum_of(v: Val) -> u32 {
+    if v.cols > 1 {
+        let rows = v.n/v.cols
+        if rows == v.cols { return 35672+rows }
+        return match v.cols*10+rows { 23 => 35685, 24 => 35686, 32 => 35687, 34 => 35688, 42 => 35689, _ => 35690 }
+    }
+    if v.n == 1 { return v.kind }
+    match v.kind {
+        FLOAT => 35662+v.n
+        INT => 35665+v.n
+        UINT => 36292+v.n
+        BOOL => 35669+v.n
+        _ => v.kind
+    }
+}

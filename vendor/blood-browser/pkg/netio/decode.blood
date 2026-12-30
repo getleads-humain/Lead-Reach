@@ -1,0 +1,151 @@
+/// `Content-Encoding`: gzip as the bytes arrive, everything else when the body is complete
+/// (Blood's zlib, Brotli and Zstandard decoders take whole streams).
+namespace net
+
+@derive(Copy, Eq, Show)
+pub enum Coding { Gzip, Deflate, Brotli, Zstd }
+
+/// Why a body could not be decoded.
+@derive(Copy, Eq, Show)
+pub enum DecodeError { Corrupt, TooLarge }
+
+/// The codings of a body, in the order they were applied, with a gzip stream's running state.
+pub struct Decoding {
+    pub codings: Vec<Coding>
+    priv gzip: Vec<std.compress.gzip.Decoder>
+    /// How many bytes `flush` gave out that `gzip` has yet to give.
+    priv ahead: u64
+    /// Undecoded bytes waiting for the end.
+    priv held: Vec<u8>
+    priv limit: u64
+}
+
+/// `None` for a body that needs no decoding. An unknown coding is ignored, as browsers do, and
+/// the body is passed on as it came.
+pub fn Decoding.from_header(value: str, limit: u64) -> Option<Decoding> {
+    let codings: Vec<Coding> = []
+    for part in value.split(",") {
+        let p = net.lower(part.trim())
+        if p == "gzip" || p == "x-gzip" { codings.push(.Gzip) }
+        else if p == "deflate" { codings.push(.Deflate) }
+        else if p == "br" { codings.push(.Brotli) }
+        else if p == "zstd" { codings.push(.Zstd) }
+        else if p != "identity" && !p.is_empty() { return .None }
+    }
+    if codings.is_empty() || codings.len() > 4 { return .None }
+    let gzip: Vec<std.compress.gzip.Decoder> = []
+    if codings.len() == 1 && codings[0] == .Gzip {
+        gzip.push(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: limit }))
+    }
+    .Some(Decoding { codings: move codings, gzip: move gzip, ahead: 0, held: [], limit })
+}
+
+/// Whether decoded bytes come out before the end.
+pub fn Decoding.streams(d: Decoding) -> bool { !d.gzip.is_empty() }
+
+pub fn Decoding.feed(mut d: Decoding, bytes: [u8], mut out: Vec<u8>) fails { DecodeError } {
+    if d.gzip.is_empty() {
+        if d.held.len() + bytes.len() > d.limit { fail DecodeError.TooLarge }
+        d.held.push_bytes(bytes)
+        return
+    }
+    // A server may append junk to a finished gzip stream. Browsers ignore it.
+    if d.gzip[0].is_finished() { return }
+    let from = out.len()
+    let r = try d.gzip[0].push_bounded(bytes, 0, mut out)
+    d.skip_flushed(from, mut out)
+    if r is .Err(e) {
+        match e {
+            .OutputTooLarge => fail DecodeError.TooLarge
+            // Everything is there; Chrome doesn't look at the checksum either.
+            .ChecksumMismatch => {}
+            _ => { if !d.gzip[0].is_finished() && d.gzip[0].members() == 0 { fail DecodeError.Corrupt } }
+        }
+    }
+}
+
+/// Everything the bytes so far decode to, for a reader who can't wait for more. The gzip decoder
+/// doesn't start on a block before it has 512 bytes or the end, which keeps back the last words
+/// of a slow stream. A copy that is told this is the end gives them.
+pub fn Decoding.flush(mut d: Decoding, mut out: Vec<u8>) {
+    if d.gzip.is_empty() || d.gzip[0].is_finished() { return }
+    let copy = d.gzip[0].clone()
+    let rest: Vec<u8> = []
+    // An error is for `feed` or `finish` to report, when no more bytes can mend it.
+    while (try copy.finish_bounded(0, mut rest)) is .Ok(n) && n > 0 {}
+    if rest.len() <= d.ahead { return }
+    out.push_bytes(rest[d.ahead..])
+    d.ahead = rest.len()
+}
+
+/// Take out of `out`, from `from` on, what `flush` gave before.
+priv fn Decoding.skip_flushed(mut d: Decoding, from: u64, mut out: Vec<u8>) {
+    let n = std.num.min(d.ahead, out.len() - from)
+    if n == 0 { return }
+    out.copy_within(from, from + n, out.len() - from - n)
+    out.truncate(out.len() - n)
+    d.ahead -= n
+}
+
+/// The body is complete (or `cut`, when what can be decoded is wanted anyway).
+pub fn Decoding.finish(mut d: Decoding, mut out: Vec<u8>) fails { DecodeError } {
+    if !d.gzip.is_empty() {
+        // A stream cut short, or one without its trailer, still showed what it had.
+        if d.gzip[0].is_finished() { return }
+        // push_bounded may have emitted a prefix and deferred the error until finish.
+        let from = out.len()
+        let r = try d.gzip[0].finish(mut out)
+        d.skip_flushed(from, mut out)
+        if r is .Err(e) {
+            match e {
+                .OutputTooLarge => fail DecodeError.TooLarge
+                .Truncated | .ChecksumMismatch => return
+                _ => { if d.gzip[0].members() == 0 { fail DecodeError.Corrupt } }
+            }
+        }
+        return
+    }
+    if d.held.is_empty() { return }
+    let cur = std.mem.take(mut d.held)
+    let i = d.codings.len()
+    while i > 0 {
+        i -= 1
+        cur = decode_whole(d.codings[i], cur, d.limit)?
+    }
+    if out.is_empty() { out = move cur } else { out.push_bytes(cur) }
+}
+
+pub fn decode_whole(c: Coding, bytes: [u8], limit: u64) -> Vec<u8> fails { DecodeError } {
+    let out: Vec<u8> = []
+    match c {
+        .Gzip => try { let _ = std.compress.gzip.decompress_into(bytes, limit, mut out)? } catch {
+            std.compress.gzip.Error.OutputTooLarge => fail DecodeError.TooLarge
+            _ => fail DecodeError.Corrupt
+        }
+        .Deflate => {
+            let o = std.compress.deflate.Options { max_out: limit }
+            // Some servers send a bare DEFLATE stream under this name.
+            match try std.compress.deflate.inflate_zlib_into(bytes, o, mut out) {
+                .Ok(_) => {}
+                .Err(.OutputTooLarge) => fail DecodeError.TooLarge
+                .Err(.Malformed) | .Err(.Truncated) => {
+                    out.clear()
+                    try { let _ = std.compress.deflate.inflate_into(bytes, o, mut out)? } catch {
+                        std.compress.deflate.Error.OutputTooLarge => fail DecodeError.TooLarge
+                        _ => fail DecodeError.Corrupt
+                    }
+                }
+                .Err(_) => fail DecodeError.Corrupt
+            }
+        }
+        .Brotli => try { let _ = brotli.decompress_into(bytes, limit, mut out)? } catch {
+            brotli.Error.OutputTooLarge => fail DecodeError.TooLarge
+            _ => fail DecodeError.Corrupt
+        }
+        .Zstd => try { let _ = std.compress.zstd.decompress_into(bytes, limit, mut out)? } catch {
+            std.compress.zstd.Error.OutputTooLarge => fail DecodeError.TooLarge
+            _ => fail DecodeError.Corrupt
+        }
+    }
+    out
+}

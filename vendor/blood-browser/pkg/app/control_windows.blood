@@ -1,0 +1,44 @@
+namespace app
+
+priv struct RelatedWindow { context: u32, id: str }
+
+/// A script can return window.open() before the pump announces the
+/// target. Reserve its actual handle here; never turn a popup into a
+/// child frame, or serialize its global object as a bag of properties.
+priv fn control_window_id(mut c: Cdp, h: web.Host, doc: u32) -> (str,bool) fails { DriverError } {
+    if c.frames.find_index({ frame => frame.live && frame.worker == 0 && frame.doc == doc }) is .Some(i) {
+        return (c.frames[i].id.clone(), i == 0)
+    }
+    if doc >= h.documents() { fail no_window() }
+    let win = h.window_of(doc)
+    if h.window_doc(win) != doc { fail no_window() }
+    for link in c.driver.related {
+        if link.context == win { return (link.id.clone(),true) }
+    }
+    // The front process may have heard of it already, from inside the script.
+    if h.tools.names.lookup(win) is .Some(known) { return (known,true) }
+    if c.driver.related.len() >= 256 { fail wd_error("unknown error","Related window limit") }
+    let id = c.fresh_id()
+    c.driver.related.push(RelatedWindow { context: win, id: id.clone() })
+    (id,true)
+}
+
+priv fn reserved_window(mut c: Cdp, context: u32) -> str {
+    for link in c.driver.related { if link.context == context { return link.id.clone() } }
+    c.fresh_id()
+}
+
+priv fn join_window(mut tabs: Vec<Cdp>, mut child: Cdp) {
+    for i in 0..tabs.len() {
+        if tabs[i].driver.session == 0 { continue }
+        if !tabs[i].driver.related.any({ link => link.context == child.window }) {
+            tabs[i].driver.related.push(RelatedWindow { context: child.window, id: child.id.clone() })
+        }
+        child.driver.related.push(RelatedWindow { context: tabs[i].window, id: tabs[i].id.clone() })
+    }
+}
+
+priv fn forget_window(mut tabs: Vec<Cdp>, at: u64) {
+    let win = tabs[at].window
+    for i in 0..tabs.len() { tabs[i].driver.related.retain { link => link.context != win } }
+}

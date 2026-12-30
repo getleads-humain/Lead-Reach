@@ -1,0 +1,248 @@
+/// One scalar component per register. Lanes run the 2x2 quad in GL coordinates:
+/// bottom left, bottom right, top left, top right. Helper invocations run too.
+/// Floats are floats, integers their 32 bits, and truth 0.0 or 1.0.
+namespace webgl
+
+@derive(Copy)
+priv enum Op {
+    Mov, Add, Sub, Mul, Div, Min, Max, Abs, Sqrt, Sel, Lt, Le, Eq, Ne,
+    Floor, Ceil, Round, RoundEven, Trunc, Sin, Cos, Tan, Asin, Acos, Atan, Atan2,
+    Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Pow, Exp, Exp2, Log, Log2,
+    IAdd, ISub, IMul, IDiv, UDiv, IMod, UMod, IMin, IMax, UMin, UMax, IAbs, ISign,
+    ILt, ILe, ULt, ULe, IEq, INe, And, Or, Xor, Shl, Shr, UShr,
+    FtoI, FtoU, ItoF, UtoF, Half, Unhalf,
+    // Below: what isn't a function of two registers.
+    Mad, Dx, Dy, Repeat, Skip, Stop, Fill, Load, Store, Sample, Size
+}
+@derive(Copy)
+priv struct Ins { op: Op, dst: u32, a: u32, b: u32 = 0, c: u32 = 0 }
+/// How `Load` and `Store` step through an array.
+@derive(Copy)
+priv struct Steps { count: u32, stride: u32, mask: u32 = 1 }
+
+priv struct Var { name: str, kind: u32, v: Val, used: bool = false, loc: i32 = -1, flat: bool = false }
+priv struct Stage {
+    vertex: bool
+    code: Vec<Ins> = []
+    per_draw: u64 = 0
+    seed: Vec<f32> = [0.0,1.0]
+    steps: Vec<Steps> = []
+    lookups: Vec<Lookup> = []
+    blocks: Vec<Block> = []
+    vars: Vec<Var> = []
+    output: u32 = 2
+    /// Family of what is written to `output`.
+    output_kind: u32 = FLOAT
+    /// The shader sets `gl_FragDepth`, so the depth is known only after it ran.
+    sets_depth: bool = false
+    coord: u32 = 6
+    killed: u32 = 10
+    point: u32 = 11
+    vertex_id: u32 = 12
+    instance: u32 = 13
+    front: u32 = 14
+}
+
+priv fn splat(x: f32) -> simd<f32,4> { std.simd.f32x4.splat(x) }
+priv fn as_bits(x: u32) -> f32 { std.f32.from_bits(x) }
+
+/// GLSL leaves conversions out of range and division by zero open. These are what x86 GPUs' drivers and
+/// SwiftShader give.
+priv fn to_int(x: f32) -> u32 { if x >= -2147483648.0 && x < 2147483648.0 { x.to_i32().to_u32() } else { 0x80000000 } }
+priv fn to_uint(x: f32) -> u32 {
+    if x >= 0.0 && x < 4294967296.0 { x.to_u32() } else if x < 0.0 && x >= -2147483648.0 { x.to_i32().to_u32() } else { 0x80000000 }
+}
+priv fn truth(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+/// Any operation of two values, also for folding constants.
+@overflow(wrap)
+priv fn scalar(op: Op, x: f32, y: f32) -> f32 {
+    let p = x.to_bits()
+    let q = y.to_bits()
+    let i = p.to_i32()
+    let j = q.to_i32()
+    match op {
+        .Mov => x
+        .Add => x+y
+        .Sub => x-y
+        .Mul => x*y
+        .Div => x/y
+        .Min => if y < x { y } else { x }
+        .Max => if x < y { y } else { x }
+        .Abs => x.abs()
+        .Sqrt => x.sqrt()
+        .Lt => truth(x < y)
+        .Le => truth(x <= y)
+        .Eq => truth(x == y)
+        .Ne => truth(x != y)
+        .Floor => x.floor()
+        .Ceil => x.ceil()
+        .Round => x.round()
+        .RoundEven => x.round_ties_even()
+        .Trunc => x.trunc()
+        .Sin => x.sin()
+        .Cos => x.cos()
+        .Tan => x.tan()
+        .Asin => x.asin()
+        .Acos => x.acos()
+        .Atan => x.atan()
+        .Atan2 => x.atan2(y)
+        .Sinh => x.sinh()
+        .Cosh => x.cosh()
+        .Tanh => x.tanh()
+        .Asinh => if x < 0.0 { -((x*x+1.0).sqrt()-x).ln() } else { (x+(x*x+1.0).sqrt()).ln() }
+        .Acosh => (x+(x*x-1.0).sqrt()).ln()
+        .Atanh => 0.5*((1.0+x)/(1.0-x)).ln()
+        .Pow => x.pow(y)
+        .Exp => x.exp()
+        .Exp2 => x.exp2()
+        .Log => x.ln()
+        .Log2 => x.log2()
+        .IAdd => as_bits(p+q)
+        .ISub => as_bits(p-q)
+        .IMul => as_bits(p*q)
+        .IDiv => as_bits(if j == 0 { 0xffffffff } else if j == -1 { 0-p } else { (i/j).to_u32() })
+        .UDiv => as_bits(if q == 0 { 0xffffffff } else { p/q })
+        .IMod => as_bits(if j == 0 || j == -1 { 0 } else { (i%j).to_u32() })
+        .UMod => as_bits(if q == 0 { 0 } else { p%q })
+        .IMin => as_bits(std.num.min(i,j).to_u32())
+        .IMax => as_bits(std.num.max(i,j).to_u32())
+        .UMin => as_bits(std.num.min(p,q))
+        .UMax => as_bits(std.num.max(p,q))
+        .IAbs => as_bits(if i < 0 { 0-p } else { p })
+        .ISign => as_bits(if i < 0 { 0xffffffff } else if i > 0 { 1 } else { 0 })
+        .ILt => truth(i < j)
+        .ILe => truth(i <= j)
+        .ULt => truth(p < q)
+        .ULe => truth(p <= q)
+        .IEq => truth(p == q)
+        .INe => truth(p != q)
+        .And => as_bits(p&q)
+        .Or => as_bits(p|q)
+        .Xor => as_bits(p^q)
+        .Shl => as_bits(p << (q&31))
+        .Shr => as_bits((i >> (q&31).to_i32()).to_u32())
+        .UShr => as_bits(p >> (q&31))
+        .FtoI => as_bits(to_int(x))
+        .FtoU => as_bits(to_uint(x))
+        .ItoF => i.to_f32()
+        .UtoF => p.to_f32()
+        .Half => as_bits(x.to_f16().to_bits().to_u32() | y.to_f16().to_bits().to_u32() << 16)
+        .Unhalf => std.f16.from_bits((p&65535).to_u16()).to_f32()
+        _ => 0.0
+    }
+}
+priv fn slow(op: Op, x: simd<f32,4>, y: simd<f32,4>) -> simd<f32,4> {
+    let a = x.to_array()
+    let b = y.to_array()
+    for i in 0..4 { a[i] = scalar(op,a[i],b[i]) }
+    std.simd.f32x4.from_array(a)
+}
+priv struct Machine { r: Vec<simd<f32,4>>, start: u64 = 0 }
+priv fn machine(s: Stage) -> Machine {
+    let m = Machine { r:[] }
+    for v in s.seed { m.r.push(splat(v)) }
+    move m
+}
+priv fn none(x: simd<f32,4>) -> bool { std.simd.f32x4.reduce_add(x) == 0.0 }
+@overflow(wrap)
+priv fn run(mut m: Machine, s: Stage, tex: Textures, mut fuel: i64) -> bool {
+    let pc = m.start
+    let loops: u32 = 0
+    fuel -= s.code.len().to_i64() + 8
+    if fuel < 0 { return false }
+    // A fresh machine is seeded for each draw. Keep charging the full stage.
+    m.start = s.per_draw
+    while pc < s.code.len() {
+        let ins = s.code[pc]
+        pc += 1
+        let a = m.r[ins.a]
+        let b = m.r[ins.b]
+        let v = match ins.op {
+            .Mov => a
+            .Add => a + b
+            .Sub => a - b
+            .Mul => a * b
+            .Div => a / b
+            .Mad => a * b + m.r[ins.c]
+            .Min => std.simd.f32x4.select(b < a,b,a)
+            .Max => std.simd.f32x4.select(a < b,b,a)
+            .Abs => std.simd.f32x4.abs(a)
+            .Sqrt => std.simd.f32x4.sqrt(a)
+            .Sel => std.simd.f32x4.select(a != splat(0.0),b,m.r[ins.c])
+            .Lt => std.simd.f32x4.select(a < b,splat(1.0),splat(0.0))
+            .Le => std.simd.f32x4.select(a <= b,splat(1.0),splat(0.0))
+            .Eq => std.simd.f32x4.select(a == b,splat(1.0),splat(0.0))
+            .Ne => std.simd.f32x4.select(a != b,splat(1.0),splat(0.0))
+            .Dx => {
+                let x = a.to_array()
+                let low = x[1]-x[0]
+                let high = x[3]-x[2]
+                std.simd.f32x4.from_array([low,low,high,high])
+            }
+            .Dy => {
+                let x = a.to_array()
+                let left = x[2]-x[0]
+                let right = x[3]-x[1]
+                std.simd.f32x4.from_array([left,right,left,right])
+            }
+            .IAdd => {
+                let x = a.to_array()
+                let y = b.to_array()
+                for i in 0..4 { x[i] = as_bits(x[i].to_bits()+y[i].to_bits()) }
+                std.simd.f32x4.from_array(x)
+            }
+            .Repeat => {
+                if !none(a) {
+                    loops += 1
+                    if loops > 65536 { return false }
+                    fuel -= pc.to_i64() - ins.dst.to_i64()
+                    if fuel < 0 { return false }
+                    pc = ins.dst.to_u64()
+                }
+                continue
+            }
+            .Skip => {
+                if none(a) { pc = ins.dst.to_u64() }
+                continue
+            }
+            .Stop => {
+                if std.simd.f32x4.reduce_min(a) != 0.0 { return true }
+                continue
+            }
+            .Fill => {
+                for i in 0u32..ins.b { m.r[ins.dst+i] = a }
+                continue
+            }
+            .Load => {
+                let step = s.steps[ins.c]
+                let index = b.to_array()
+                let out = [0.0f32;4]
+                for i in 0u32..4 {
+                    let k = std.num.min(index[i].to_bits(),step.count-1)
+                    out[i] = m.r[ins.a+k*step.stride].lane(i.to_u64())
+                }
+                std.simd.f32x4.from_array(out)
+            }
+            .Store => {
+                let step = s.steps[ins.c]
+                let mask = m.r[step.mask].to_array()
+                let index = a.to_array()
+                let from = b.to_array()
+                for i in 0u32..4 {
+                    let k = index[i].to_bits()
+                    if mask[i] == 0.0 || k >= step.count { continue }
+                    let to = m.r[ins.dst+k*step.stride].to_array()
+                    to[i] = from[i]
+                    m.r[ins.dst+k*step.stride] = std.simd.f32x4.from_array(to)
+                }
+                continue
+            }
+            .Sample => { lookup(mut m,tex,s.lookups[ins.c],ins.dst); continue }
+            .Size => { size_of_texture(mut m,tex,s.lookups[ins.c],ins.dst); continue }
+            _ => slow(ins.op,a,b)
+        }
+        m.r[ins.dst] = v
+    }
+    true
+}

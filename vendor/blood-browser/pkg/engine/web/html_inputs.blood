@@ -1,0 +1,399 @@
+namespace web
+
+priv fn html_tree_root(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let n = this
+    while d.at(n).parent.is_some() { n = d.at(n).parent }
+    n
+}
+
+priv fn html_ancestor(d: dom.Document, this: base.NodeId, tag: str) -> base.NodeId {
+    let n = d.at(this).parent
+    while n.is_some() {
+        if html_tag(d, n) == tag { return n }
+        n = d.at(n).parent
+    }
+    base.NO_NODE
+}
+
+priv fn html_by_id(d: dom.Document, this: base.NodeId, id: str) -> base.NodeId {
+    if id.is_empty() { return base.NO_NODE }
+    let .Some(a) = d.atoms.find(id) else { return base.NO_NODE }
+    d.by_id(html_tree_root(d, this), a)
+}
+
+priv fn form_owner(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    if has_html(d, n, "form") && html_tag(d, n) != "img" && d.is_connected(n) {
+        let f = html_by_id(d, n, ha(d, n, "form"))
+        if html_tag(d, f) == "form" { return f }
+        return base.NO_NODE
+    }
+    if d.parser_forms.lookup(n.ix) is .Some(form) { return form }
+    html_ancestor(d, n, "form")
+}
+
+pub fn HTMLInputElement_form(d: dom.Document, this: base.NodeId) -> base.NodeId { form_owner(d, this) }
+pub fn HTMLTextAreaElement_form(d: dom.Document, this: base.NodeId) -> base.NodeId { form_owner(d, this) }
+pub fn HTMLSelectElement_form(d: dom.Document, this: base.NodeId) -> base.NodeId { form_owner(d, this) }
+pub fn HTMLButtonElement_form(d: dom.Document, this: base.NodeId) -> base.NodeId { form_owner(d, this) }
+pub fn HTMLFieldSetElement_form(d: dom.Document, this: base.NodeId) -> base.NodeId { form_owner(d, this) }
+pub fn HTMLOutputElement_form(d: dom.Document, this: base.NodeId) -> base.NodeId { form_owner(d, this) }
+pub fn HTMLObjectElement_form(d: dom.Document, this: base.NodeId) -> base.NodeId { form_owner(d, this) }
+
+pub fn HTMLInputElement_list(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let l = html_by_id(d, this, ha(d, this, "list"))
+    if html_tag(d, l) == "datalist" { l } else { base.NO_NODE }
+}
+
+priv fn input_type(d: dom.Document, n: base.NodeId) -> str {
+    let t = lower(ha(d, n, "type"))
+    match t {
+        "search" | "tel" | "url" | "email" | "password" | "hidden" | "date" | "month" | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image" | "reset" | "button" => t
+        _ => "text"
+    }
+}
+
+pub fn HTMLButtonElement_type(d: dom.Document, this: base.NodeId) -> str {
+    let t = lower(ha(d, this, "type"))
+    if t is "reset" | "button" | "submit" { return t }
+    if html_tag(d, d.at(this).parent) == "select" || has_html(d, this, "command") || has_html(d, this, "commandfor") { "button" } else { "submit" }
+}
+
+priv fn input_trim(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && s.byte(a) is 9 | 10 | 12 | 13 | 32 { a += 1 }
+    while b > a && s.byte(b - 1) is 9 | 10 | 12 | 13 | 32 { b -= 1 }
+    base.own(s[a..b])
+}
+
+priv fn input_num(s: str) -> f64 {
+    let bytes: [u8] = s
+    let i: u64 = 0
+    if i < bytes.len() && bytes[i] == '-' { i += 1 }
+    let first = i
+    while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+    if i < bytes.len() && bytes[i] == '.' {
+        i += 1
+        let dot = i
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+        if i == dot { return std.f64.NAN }
+    }
+    if i == first { return std.f64.NAN }
+    if i < bytes.len() && bytes[i] is 'e' | 'E' {
+        i += 1
+        if i < bytes.len() && bytes[i] is '-' | '+' { i += 1 }
+        let exp = i
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+        if i == exp { return std.f64.NAN }
+    }
+    if i != bytes.len() { return std.f64.NAN }
+    let x = std.num.parse_f64(s) ?? std.f64.NAN
+    if x.is_finite() { x } else { std.f64.NAN }
+}
+
+priv fn range_value(d: dom.Document, n: base.NodeId, s: str) -> str {
+    let lo = input_num(ha(d, n, "min"))
+    let hi = input_num(ha(d, n, "max"))
+    if !lo.is_finite() { lo = 0.0 }
+    if !hi.is_finite() { hi = 100.0 }
+    if hi <= lo { return js.num.to_text(lo) }
+    let x = input_num(s)
+    if !x.is_finite() { x = lo / 2.0 + hi / 2.0 }
+    x = std.num.clamp(x, lo, hi)
+    let attr: view str = ha(d, n, "step")
+    if !std.text.eq_ignore_ascii_case(attr, "any") {
+        let step = input_num(attr)
+        if !(step > 0.0) { step = 1.0 }
+        let origin = input_num(ha(d, n, "min"))
+        if !origin.is_finite() { origin = input_num(ha(d, n, "value")) }
+        if !origin.is_finite() { origin = 0.0 }
+        let y = origin + ((x - origin) / step + 0.5).floor() * step
+        if y > hi { y -= step }
+        if y < lo { y += step }
+        if y >= lo && y <= hi { x = decimal_step(y, origin, step) }
+    }
+    js.num.to_text(x)
+}
+
+priv fn input_clean(d: dom.Document, n: base.NodeId, t: str, s: str) -> str {
+    match t {
+        "text" | "search" | "password" | "tel" => s.replace("\r", "").replace("\n", "")
+        "url" | "email" => {
+            let v = s.replace("\r", "").replace("\n", "")
+            if t == "email" && has_html(d, n, "multiple") {
+                let items = v.split(",")
+                for item in mut items { item = input_mail(input_trim(item)) }
+                return std.text.join(items, ",")
+            }
+            if t == "email" { input_mail(input_trim(v)) } else { input_trim(v) }
+        }
+        "number" => if input_num(s).is_finite() { base.own(s) } else { "" }
+        "range" => range_value(d, n, s)
+        "color" => {
+            let color = cv_color(s) ?? base.BLACK
+            if has_html(d, n, "alpha") {
+                let out = ""
+                css.push_color(mut out, color)
+                return out
+            }
+            color.a = 255
+            cv_color_text(color)
+        }
+        "date" | "month" | "week" | "time" | "datetime-local" => {
+            let x = input_parse(t, s)
+            if !x.is_finite() { return "" }
+            if t == "datetime-local" { input_datetime_text(t, x) } else { base.own(s) }
+        }
+        "file" => ""
+        _ => base.own(s)
+    }
+}
+
+priv fn input_default_mode(t: str) -> bool { t is "hidden" | "submit" | "button" | "reset" | "image" | "checkbox" | "radio" }
+
+pub fn HTMLInputElement_value(rt: js.Runtime, this: base.NodeId) -> str {
+    let t = input_type(rt.host.doc, this)
+    if (t == "radio" || t == "checkbox") && !has_html(rt.host.doc, this, "value") { return "on" }
+    if t == "file" {
+        let files = input_files(rt, this)
+        if files.is_some() {
+            let file = FileList_item(rt, files, 0)
+            if file.is_some() { return "C:\\fakepath\\${File_name(rt, file)}" }
+        }
+        return ""
+    }
+    if !input_default_mode(t) && rt.host.html_api.fields.get_view(html_key(rt.host, this)) is .Some(i) {
+        let f = rt.host.html_api.data[i.to_owned()]
+        if f.dirty { return input_clean(rt.host.doc, this, t, f.value) }
+    }
+    input_clean(rt.host.doc, this, t, base.own(ha(rt.host.doc, this, "value")))
+}
+
+priv fn html_units(s: str) -> u32 {
+    let len: u64 = 0
+    for c in s.chars() { len += if c > 65535 { 2 } else { 1 } }
+    std.num.min(len, 0xffffffff).to_u32()
+}
+
+priv fn field_set(mut h: Host, n: base.NodeId, move v: str, changed: bool) {
+    let i = field_ix(mut h, n)
+    if changed {
+        let end = html_units(v)
+        h.html_api.data[i].start = end
+        h.html_api.data[i].end = end
+        h.html_api.data[i].direction = "none"
+        h.doc.note_state(n)
+    }
+    h.html_api.data[i].dirty = true
+    h.html_api.data[i].user_edited = false
+    h.html_api.data[i].bad_input = false
+    h.html_api.data[i].value = move v
+}
+
+pub fn HTMLInputElement_set_value(mut rt: js.Runtime, this: base.NodeId, value: str) fails { js.Throw } {
+    let t = input_type(rt.host.doc, this)
+    if input_default_mode(t) {
+        html_attr(mut rt, this, "value", .Some(base.own(value)))
+        return
+    }
+    if t == "file" && value != "" { fail dom_error(mut rt, "InvalidStateError", "This input element accepts a filename, which may only be programmatically set to the empty string.") }
+    if t == "file" { clear_files(mut rt, this) }
+    let v = input_clean(rt.host.doc, this, t, value)
+    let changed = v != HTMLInputElement_value(rt, this)
+    field_set(mut rt.host, this, move v, changed)
+}
+
+pub fn HTMLInputElement_set_type(mut rt: js.Runtime, this: base.NodeId, value: str) {
+    let before = input_type(rt.host.doc, this)
+    let old = HTMLInputElement_value(rt, this)
+    html_attr(mut rt, this, "type", .Some(base.own(value)))
+    let t = input_type(rt.host.doc, this)
+    if t == before { return }
+    if before == "file" { clear_files(mut rt, this) }
+    let i = field_ix(mut rt.host, this)
+    if input_default_mode(t) || input_default_mode(before) || t == "file" {
+        rt.host.html_api.data[i].dirty = false
+        if input_default_mode(t) && !input_default_mode(before) && old != "" {
+            html_attr(mut rt, this, "value", .Some(old))
+        }
+    } else if rt.host.html_api.data[i].dirty {
+        let v = input_clean(rt.host.doc, this, t, old)
+        rt.host.html_api.data[i].value = move v
+    }
+}
+
+pub fn HTMLTextAreaElement_type() -> str { "textarea" }
+pub fn HTMLTextAreaElement_default_value(d: dom.Document, this: base.NodeId) -> str { child_text(d, this) }
+pub fn HTMLTextAreaElement_set_default_value(mut rt: js.Runtime, this: base.NodeId, value: str) { set_text_content(mut rt, this, value) }
+priv fn html_lf(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n") }
+pub fn HTMLTextAreaElement_value(rt: js.Runtime, this: base.NodeId) -> str {
+    if rt.host.html_api.fields.get_view(html_key(rt.host, this)) is .Some(i) {
+        let f = rt.host.html_api.data[i.to_owned()]
+        if f.dirty { return f.value.clone() }
+    }
+    html_lf(child_text(rt.host.doc, this))
+}
+pub fn HTMLTextAreaElement_set_value(mut rt: js.Runtime, this: base.NodeId, value: str) {
+    let v = html_lf(value)
+    let changed = v != HTMLTextAreaElement_value(rt, this)
+    field_set(mut rt.host, this, move v, changed)
+}
+pub fn HTMLTextAreaElement_text_length(rt: js.Runtime, this: base.NodeId) -> u32 { html_units(HTMLTextAreaElement_value(rt, this)) }
+
+priv fn radio_group(d: dom.Document, n: base.NodeId) -> Vec<base.NodeId> {
+    let name: view str = ha(d, n, "name")
+    if name == "" { return [n] }
+    let top = html_tree_root(d, n)
+    let owner = form_owner(d, n)
+    let nodes: Vec<base.NodeId> = []
+    let at = top
+    while at.is_some() {
+        if d.is_element(at, base.atom.INPUT) && ha(d, at, "name") == name && input_type(d, at) == "radio" && form_owner(d, at) == owner {
+            nodes.push(at)
+        }
+        at = d.next_in(at, top)
+    }
+    nodes
+}
+priv fn input_marked(d: dom.Document, n: base.NodeId) -> bool {
+    let f = d.at(n).flags
+    if f & dom.F_CHECKED_DIRTY != 0 { f & dom.F_CHECKED != 0 } else { has_html(d, n, "checked") }
+}
+pub fn HTMLInputElement_checked(d: dom.Document, this: base.NodeId) -> bool {
+    if !input_marked(d, this) { return false }
+    if input_type(d, this) != "radio" { return true }
+    let last = base.NO_NODE
+    for n in radio_group(d, this) { if input_marked(d, n) { last = n } }
+    last == this
+}
+pub fn HTMLInputElement_set_checked(mut d: dom.Document, this: base.NodeId, value: bool) {
+    if value && input_type(d, this) == "radio" {
+        let group = radio_group(d, this)
+        for n in group {
+            if n != this && input_marked(d, n) {
+                html_flag(mut d, n, dom.F_CHECKED_DIRTY, true)
+                html_flag(mut d, n, dom.F_CHECKED, false)
+            }
+        }
+    }
+    html_flag(mut d, this, dom.F_CHECKED_DIRTY, true)
+    html_flag(mut d, this, dom.F_CHECKED, value)
+}
+pub fn HTMLInputElement_indeterminate(rt: js.Runtime, this: base.NodeId) -> bool {
+    if rt.host.html_api.fields.get_view(html_key(rt.host, this)) is .Some(i) { return rt.host.html_api.data[i.to_owned()].indeterminate }
+    false
+}
+pub fn HTMLInputElement_set_indeterminate(mut rt: js.Runtime, this: base.NodeId, value: bool) {
+    let i = field_ix(mut rt.host, this)
+    rt.host.html_api.data[i].indeterminate = value
+}
+
+priv fn input_files(rt: js.Runtime, n: base.NodeId) -> Handle {
+    let .Some(ix) = rt.host.html_api.fields.get_view(html_key(rt.host, n)) else { return NO_HANDLE }
+    let .Some(root) = rt.host.html_api.data[ix.to_owned()].files else { return NO_HANDLE }
+    Handle { ix: unwrap(rt, rt.rooted(root)).ix }
+}
+priv fn clear_files(mut rt: js.Runtime, n: base.NodeId) {
+    let .Some(ix) = rt.host.html_api.fields.get_view(html_key(rt.host, n)) else { return }
+    let i = ix.to_owned()
+    if rt.host.html_api.data[i].files is .Some(r) {
+        rt.unroot(r)
+        rt.host.html_api.data[i].files = .None
+    }
+}
+pub fn HTMLInputElement_files(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    if input_type(rt.host.doc, this) != "file" { return NO_HANDLE }
+    let h = input_files(rt, this)
+    if h.is_some() { return h }
+    let list = add_file_list(mut rt, FileList {})
+    HTMLInputElement_set_files(mut rt, this, list)
+    list
+}
+pub fn HTMLInputElement_set_files(mut rt: js.Runtime, this: base.NodeId, value: Handle) {
+    if value.is_none() || input_type(rt.host.doc, this) != "file" { return }
+    let i = field_ix(mut rt.host, this)
+    clear_files(mut rt, this)
+    let v = wrap_file_list(mut rt, value)
+    let r = rt.root(v)
+    rt.host.html_api.data[i].files = .Some(r)
+}
+
+priv fn input_mail(v: str) -> str {
+    let at = v.find("@") ?? v.len()
+    if at < v.len() {
+        for i in at + 1..v.len() {
+            if v.byte(i) >= 128 {
+                if (try std.url.domain_to_ascii(base.own(v[at + 1..]))) is .Ok(ascii) { return "${v[..at]}@$ascii" }
+                break
+            }
+        }
+    }
+    base.own(v)
+}
+
+priv fn autocomplete_value(d: dom.Document, this: base.NodeId) -> str {
+    let v = lower(ha(d, this, "autocomplete"))
+    if v.len() > 4096 { return "" }
+    let fields = v.replace("\t", " ").replace("\r", " ").replace("\n", " ").replace("\x0c", " ").split(" ")
+    fields.retain { s => s != "" }
+    if fields.is_empty() || fields.len() > 5 { return "" }
+    let i: u64 = 0
+    if fields.len() == 1 && fields[0] == "webauthn" { return "webauthn" }
+    if fields.len() == 1 && (fields[0] is "on" | "off") {
+        if html_tag(d, this) == "input" && input_type(d, this) == "hidden" { return "" }
+        return fields[0].clone()
+    }
+    if fields[i].starts_with("section-") { i += 1 }
+    if i < fields.len() && fields[i] is "shipping" | "billing" { i += 1 }
+    let contact = i < fields.len() && fields[i] is "home" | "work" | "mobile" | "fax" | "pager"
+    if contact { i += 1 }
+    if i >= fields.len() { return "" }
+    let kind = fields[i]
+    if !(kind is "tel" | "tel-country-code" | "tel-national" | "tel-area-code" | "tel-local" | "tel-local-prefix" | "tel-local-suffix" | "tel-extension" | "email" | "impp") {
+        if contact { return "" }
+        if !(kind is "name" | "honorific-prefix" | "given-name" | "additional-name" | "family-name" | "honorific-suffix" | "nickname" | "username" | "new-password" | "current-password" | "one-time-code" | "organization-title" | "organization" | "street-address" | "address-line1" | "address-line2" | "address-line3" | "address-level4" | "address-level3" | "address-level2" | "address-level1" | "country" | "country-name" | "postal-code" | "cc-name" | "cc-given-name" | "cc-additional-name" | "cc-family-name" | "cc-number" | "cc-exp" | "cc-exp-month" | "cc-exp-year" | "cc-csc" | "cc-type" | "transaction-currency" | "transaction-amount" | "language" | "bday" | "bday-day" | "bday-month" | "bday-year" | "sex" | "url" | "photo") { return "" }
+    }
+    i += 1
+    if i < fields.len() && fields[i] == "webauthn" { i += 1 }
+    if i == fields.len() { std.text.join(fields, " ") } else { "" }
+}
+pub fn HTMLInputElement_autocomplete(d: dom.Document, this: base.NodeId) -> str { autocomplete_value(d, this) }
+pub fn HTMLSelectElement_autocomplete(d: dom.Document, this: base.NodeId) -> str { autocomplete_value(d, this) }
+pub fn HTMLTextAreaElement_autocomplete(d: dom.Document, this: base.NodeId) -> str { autocomplete_value(d, this) }
+priv fn picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
+    if control_disabled(rt.host.doc, this) || has_html(rt.host.doc, this, "readonly") { fail html_error(mut rt, "InvalidStateError") }
+    if !take_activation(mut rt.host) { fail html_error(mut rt, "NotAllowedError") }
+    // Only a file chooser is something we have.
+    if input_type(rt.host.doc, this) == "file" && rt.host.tools.on {
+        let many = rt.host.doc.has_attr(this, base.atom.MULTIPLE)
+        let doc = rt.host.at
+        rt.host.tools.events.push(.Chooser { doc, node: this, many })
+    }
+}
+pub fn HTMLInputElement_show_picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } { picker(mut rt, this)? }
+pub fn HTMLSelectElement_show_picker(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } { picker(mut rt, this)? }
+
+/// Checked and selected bits are copied by Document.clone_one. Only copy the
+/// HTML dirty value, never event state, pending callbacks or selection ranges.
+priv fn html_clone_values(mut h: Host, from: base.NodeId, to: base.NodeId, deep: bool) {
+    if h.html_api.fields.is_empty() { return }
+    let a = from
+    let b = to
+    while a.is_some() && b.is_some() {
+        let t: view str = html_tag(h.doc, a)
+        if (t is "input" | "textarea") && h.html_api.fields.get_view(html_key(h, a)) is .Some(ix) {
+            let old = ix.to_owned()
+            if h.html_api.data[old].indeterminate {
+                let i = field_ix(mut h, b)
+                h.html_api.data[i].indeterminate = true
+            }
+            if h.html_api.data[old].dirty {
+                let v = h.html_api.data[old].value.clone()
+                field_set(mut h, b, move v, false)
+            }
+        }
+        if !deep { break }
+        a = h.doc.next_in(a, from)
+        b = h.doc.next_in(b, to)
+    }
+}

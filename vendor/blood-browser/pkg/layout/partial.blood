@@ -1,0 +1,156 @@
+namespace layout
+
+/// Is the declared physical length also the used one, if there is a
+/// box? Restrict to definite in-flow blocks with no edge arithmetic on
+/// the requested axis. Even adding then subtracting padding can round
+/// differently. Never infer offsetWidth without first
+/// proving that a principal box exists.
+pub fn definite_extent(d:dom.Document,s:css.Styles,n:base.NodeId,id:u32,width:bool) -> Option<f32> {
+    if (!width && !(d.quirks is .No)) || d.shadows != 0 || !s.containers.is_empty() || !s.size_parents.is_empty() ||
+        !s.metric_sizes.is_empty() || !s.font_lengths.is_empty() || !s.ch_sizes.is_empty() || n.ix >= d.nodes.len() ||
+        id >= s.pool.len() || !(d.at(n).ns is .Html) { return .None }
+    let a = d.at(n).name
+    let replaced = is_replaced_tag(d,n)
+    if replaced {
+        if !(width && a == base.atom.INPUT && !d.has_attr(n, base.atom.TYPE)) { return .None }
+    } else if a == base.atom.BR || a == base.atom.WBR || a == base.atom.BUTTON ||
+        a == base.atom.FIELDSET || a == base.atom.LEGEND { return .None }
+    let z = s.pool[id]
+    if s.texts[z.text].zoom != 1.0 || (replaced && z.aspect_ratio > 0.0) { return .None }
+    let side:u64 = if width { 1 } else { 0 }
+    let dim = if width { z.width } else { z.height }
+    let lo = if width { z.min_width } else { z.min_height }
+    let hi = if width { z.max_width } else { z.max_height }
+    let .Len(css.Len.Px(x)) = dim else { return .None }
+    if x < 0.0 || x != sane(x) || !(lo is .Auto | .None) || !(hi is .None | .Auto) { return .None }
+    let zero_edges = z.padding[side] == css.Len.Px(0.0) && z.padding[side+2] == css.Len.Px(0.0) &&
+        z.border[side].width == 0.0 && z.border[side+2].width == 0.0
+    if !zero_edges {
+        if !(z.box_sizing is .BorderBox) { return .None }
+        let .Px(p1) = z.padding[side] else { return .None }
+        let .Px(p2) = z.padding[side+2] else { return .None }
+        if p1 < 0.0 || p2 < 0.0 || p1 != sane(p1) || p2 != sane(p2) { return .None }
+        let b1 = sane(z.border[side].width)
+        let b2 = sane(z.border[side+2].width)
+        if b1 < 0.0 || b2 < 0.0 { return .None }
+        // Border-box width/height clamps at border+padding; require strict headroom
+        // over the unquantized edge sum so quantization cannot alter the used extent.
+        let q = (x * 64.0).floor() / 64.0
+        if q < p1 + p2 + b1 + b2 + 1.0 { return .None }
+        x = q
+    }
+
+    // Reject flex/grid stretching, table fixups, fragmented or vertical
+    // flow, anonymous item wrappers and paths through display:contents.
+    let at = n
+    while at != d.root {
+        if at.ix >= s.of_node.len() || s.of_node[at.ix] >= s.pool.len() { return .None }
+        let p = s.pool[s.of_node[at.ix]]
+        if !(p.display is .Block | .FlowRoot) || !(p.position is .Static) || !(p.float is .None) ||
+            !(p.column_width is .Auto) || p.column_count != 0 || p.line_clamp != 0 ||
+            !(s.texts[p.text].writing_mode is .HorizontalTb) || d.is_element(at,base.atom.FIELDSET) ||
+            d.is_element(at,base.atom.BUTTON) { return .None }
+        at = d.at(at).parent
+    }
+    .Some(x)
+}
+
+/// Sufficient conditions for building an element's principal box.
+/// This is intentionally narrower than enter(): no slot distribution,
+/// replaced ancestors, generated replacements, detail slots or feedback.
+/// Leave ample headroom below max_boxes for anonymous table wrappers,
+/// first-letter splits, markers and the pieces of generated content.
+pub fn has_principal(d:dom.Document,s:css.Styles,n:base.NodeId,limit:u64) -> bool {
+    if n.ix >= d.nodes.len() || d.shadows != 0 || !s.containers.is_empty() || !s.size_parents.is_empty() || s.pseudos.len() > 256 { return false }
+    let budget = limit / 64
+    let size = d.nodes.len()
+    if size >= budget { return false }
+    for i in s.pseudos.values_view() {
+        size += 1 + s.pool[i].content.len()
+        if size >= budget { return false }
+    }
+    let at = n
+    while at != d.root {
+        if at.ix >= d.nodes.len() || !(d.at(at).kind is .Element) || !(d.at(at).ns is .Html) ||
+            at.ix >= s.of_node.len() || s.of_node[at.ix] >= s.pool.len() { return false }
+        let p = s.pool[s.of_node[at.ix]]
+        if p.display is .None | .Contents || d.is_element(at,base.atom.RP) { return false }
+        if at != n && (p.content_visibility_hidden || !p.content.is_empty() ||
+            is_replaced_tag(d,at) || d.is_element(at,base.atom.DETAILS) ||
+            d.is_element(at,base.atom.BR) || d.is_element(at,base.atom.WBR)) { return false }
+        at = d.at(at).parent
+    }
+    true
+}
+
+/// Measure a single unwrapped line of independent inline blocks. Each
+/// child's width and vertical edges are definite, so neither siblings of
+/// the row nor the available inline space affect any requested height.
+/// Use the ordinary solver, including its font and baseline calculations.
+/// Never publish this temporary tree or clear the page's dirty state.
+pub fn row_height(d:dom.Document,s:css.Styles,mut db:fonts.FontDb,n:base.NodeId,id:u32,viewport:base.Size,scale:f32,limit:u64,mut sizes:Vec<(base.NodeId,f32)>) -> Option<f32> {
+    if !(d.quirks is .No) || d.shadows != 0 || !s.containers.is_empty() ||
+        !s.size_parents.is_empty() || !s.metric_sizes.is_empty() || !s.font_lengths.is_empty() || !s.ch_sizes.is_empty() ||
+        s.pseudos.len() > 256 || d.nodes.len() > limit / 10 ||
+        !d.is_element(n,base.atom.DIV) || id >= s.pool.len() { return .None }
+    let row = if s.pool[id].display is .InlineBlock { d.at(n).parent } else { n }
+    if row.is_none() || !d.is_element(row,base.atom.DIV) || row.ix >= s.of_node.len() ||
+        s.of_node[row.ix] >= s.pool.len() { return .None }
+    let style: view css.ComputedStyle = s.pool[s.of_node[row.ix]]
+    if !(style.display is .Block) || !(style.height is .Auto) || !simple_row_style(style,s) { return .None }
+    let count:u32 = 0
+    let ch = d.at(row).first
+    while ch.is_some() {
+        if count >= 24 || !(d.is_element(ch,base.atom.DIV) || d.is_element(ch,base.atom.SPAN)) || ch.ix >= s.of_node.len() || s.of_node[ch.ix] >= s.pool.len() { return .None }
+        let z: view css.ComputedStyle = s.pool[s.of_node[ch.ix]]
+        if !(z.display is .InlineBlock) || !(z.width is .Len(css.Len.Px(_))) ||
+            !(z.height is .Auto | .Len(css.Len.Px(_))) || !simple_row_style(z,s) { return .None }
+        let text = d.at(ch).first
+        if text.is_some() && (d.at(ch).last != text || !(d.at(text).kind is .Text) || d.at(text).text.len() > 512) { return .None }
+        count += 1
+        ch = d.at(ch).next
+    }
+    if count == 0 { return .None }
+    for key in s.pseudos.keys_view() {
+        if key.1 is .FirstLine | .FirstLetter || key.0 == row.ix ||
+            key.0 < d.nodes.len() && d.nodes[key.0].parent == row { return .None }
+    }
+    let at = d.at(row).parent
+    let depth:u32 = 0
+    while at != d.root {
+        depth += 1
+        if depth > 64 { return .None }
+        if at.is_none() || at.ix >= s.of_node.len() || s.of_node[at.ix] >= s.pool.len() { return .None }
+        let p: view css.ComputedStyle = s.pool[s.of_node[at.ix]]
+        if !(p.display is .Block | .InlineBlock | .FlowRoot) || !(p.position is .Static | .Relative) ||
+            !(p.float is .None) || !(p.column_width is .Auto) || p.column_count != 0 || p.line_clamp != 0 ||
+            p.contain != 0 || p.content_visibility_hidden || p.content_visibility_auto || !p.content.is_empty() ||
+            !(s.texts[p.text].writing_mode is .HorizontalTb) ||
+            !(d.is_element(at,base.atom.DIV) || d.is_element(at,base.atom.BODY) || d.is_element(at,base.atom.HTML)) { return .None }
+        at = d.at(at).parent
+    }
+    let o = Options { viewport, scale, max_boxes:128, cache_lines:false }
+    let t = solve_tree(d,d.at(row).parent,s,mut db,Map.new(),o,[],false,row)
+    if t.cut || t.of_node[n.ix] == NONE { return .None }
+    let item = row
+    while item.is_some() {
+        let b = t.of_node[item.ix]
+        if b != NONE { sizes.push((item,t.boxes[b].h)) }
+        item = if item == row { d.at(row).first } else { d.at(item).next }
+    }
+    .Some(t.boxes[t.of_node[n.ix]].h)
+}
+
+priv fn simple_row_style(z:css.ComputedStyle,s:css.Styles) -> bool {
+    let text: view css.TextStyle = s.texts[z.text]
+    if !basic_font_key(text) || !(text.white_space is .NoWrap) || z.contain != 0 ||
+        z.content_visibility_hidden || z.content_visibility_auto || !z.content.is_empty() ||
+        !(z.position is .Static | .Relative) || !(z.float is .None) || !(z.column_width is .Auto) ||
+        z.column_count != 0 || z.line_clamp != 0 || z.aspect_ratio != 0.0 ||
+        !(z.min_height is .Auto | .Len(css.Len.Px(_))) || !(z.max_height is .None) ||
+        !(z.min_width is .Auto | .Len(css.Len.Px(_))) || !(z.max_width is .None) { return false }
+    for i in 0..4 {
+        if !(z.padding[i] is .Px(_)) || !(z.margin[i] is .Len(css.Len.Px(_))) { return false }
+    }
+    true
+}

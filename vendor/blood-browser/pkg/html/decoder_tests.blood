@@ -1,0 +1,12 @@
+namespace html
+
+test "streaming errors are distinct from literal replacement characters" {
+    let d = Decoder.for_label("utf-8")
+    let out: str = ""
+    d.push([0xef,0xbf], false, mut out)
+    assert out == ""
+    d.push([0xbd], false, mut out)
+    assert out == "\u{fffd}" && !d.malformed
+    d.push([0xf4,0x90], false, mut out)
+    assert d.malformed
+}

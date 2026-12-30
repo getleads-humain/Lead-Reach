@@ -1,0 +1,67 @@
+namespace web
+
+test "onfocusin and onfocusout attributes run, bubble and follow edits" {
+    let p = input_page("<script>var log=[]</script><div onfocusin='log.push(event.type,event.target.id,this.tagName)' onfocusout='log.push(event.type)'><input id=x></div>")?
+    defer p.close()
+    let _ = p.evaluate("var e=document.querySelector('#x');e.focus();e.blur()")?
+    assert p.evaluate("log.join()")? == "\"focusin,x,DIV,focusout\""
+    let _ = p.evaluate("""
+    e.parentNode.removeAttribute('onfocusin');e.parentNode.removeAttribute('onfocusout');log=[];
+    e.addEventListener('focusin',()=>log.push('a'));e.setAttribute('onfocusin','log.push(1)');e.addEventListener('focusin',()=>log.push('b'));
+    e.focus();e.blur();e.setAttribute('onfocusin','log.push(2)');e.focus();e.blur();e.removeAttribute('onfocusin');e.focus()
+    """)?
+    assert p.evaluate("log.join()")? == "\"a,1,b,a,2,b,a,b\""
+}
+
+test "onfocusin runs on svg elements and on the body with the body as its receiver" {
+    let p = input_page("<script>var log=[]</script><svg><g id=g tabindex=0 onfocusin='log.push(this.id)'><rect width=9 height=9 /></g></svg>")?
+    defer p.close()
+    let _ = p.evaluate("document.body.setAttribute('onfocusin','log.push(this===document.body)');document.querySelector('#g').focus()")?
+    assert p.evaluate("log.join()")? == "\"g,true\""
+}
+
+test "onfocusin and onfocusout are attributes only, and hold scripts" {
+    let p = input_page("<input id=x onfocusin='1'>")?
+    defer p.close()
+    assert p.evaluate("['onfocusin','onfocusout'].every(k=>!(k in document.querySelector('#x'))&&!(k in window)&&!(k in document))")? == "true"
+    assert p.evaluate("['onfocusin','onfocusout','onclick','onnothing'].map(a=>trustedTypes.getAttributeType('input',a)).join()")? == "\"TrustedScript,TrustedScript,TrustedScript,\""
+}
+
+test "getAttributeType answers for handlers by the element's namespace, as Chrome 159 does" {
+    let p = input_page("")?
+    defer p.close()
+    let actual = p.evaluate("""
+    ['http://www.w3.org/2000/svg','http://www.w3.org/1998/Math/MathML','http://www.w3.org/1999/xhtml','','urn:x'].map(ns=>
+      ['onfocusin','onfocusout','onclick','onnothing'].map(a=>trustedTypes.getAttributeType('g',a,ns)?'T':'-').join('')).join()+
+      [trustedTypes.getAttributeType('g','onfocusin','http://www.w3.org/2000/svg','urn:x'),trustedTypes.getAttributeType('script','href','http://www.w3.org/2000/svg')].join()
+    """)?
+    assert actual == "\"TTT-,TTT-,TTT-,TTT-,----,TrustedScriptURL\""
+}
+
+test "a page that demands trusted types refuses strings for onfocusin and runs trusted scripts" {
+    let p = types_page("require-trusted-types-for 'script'")?
+    defer p.close()
+    let refused = p.evaluate("""
+    var ran=[],put=(e,a,v)=>{try{e.setAttribute(a,v);return 'set'}catch(x){return x.name}};
+    var field=document.createElement('input'),shape=document.createElementNS('http://www.w3.org/2000/svg','g');document.body.append(field);
+    [put(field,'onfocusin','ran.push(1)'),put(field,'onfocusout','ran.push(2)'),put(shape,'onfocusin','1')].join()
+    """)?
+    assert refused == "\"TypeError,TypeError,TypeError\""
+    let accepted = p.evaluate("""
+    field.focus();field.blur();var before=ran.length;
+    var policy=trustedTypes.createPolicy('p',{createScript:s=>s});put(field,'onfocusin',policy.createScript('ran.push(3)'));
+    field.focus();[before,ran].join()
+    """)?
+    assert accepted == "\"0,3\""
+}
+
+test "script-src-attr 'none' keeps onfocusin and onfocusout from running" {
+    let p = types_page("script-src-attr 'none'")?
+    defer p.close()
+    let actual = p.evaluate("""
+    var ran=0,heard=0,field=document.createElement('input');document.body.append(field);
+    field.setAttribute('onfocusin','ran++');field.setAttribute('onfocusout','ran++');field.addEventListener('focusin',()=>heard++);
+    field.focus();field.blur();[ran,heard].join()
+    """)?
+    assert actual == "\"0,1\""
+}

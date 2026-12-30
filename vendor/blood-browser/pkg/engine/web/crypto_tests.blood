@@ -1,0 +1,199 @@
+namespace web
+
+test "WebCrypto uses integer view boundaries and a page seed, and hashes abc" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    rt.host.io.seed = [37; 32]
+    assert win_eval(mut rt, "var b=new Uint8Array(20), v=new Uint8Array(b.buffer,2,16), u=crypto.randomUUID(); crypto.getRandomValues(v)===v && b[0]===0 && b[19]===0 && u.length===36 && u[14]==='4' && u!==crypto.randomUUID()")? == js.TRUE
+    let _ = win_eval(mut rt, "var result;crypto.subtle.digest('SHA-256',new Uint8Array([97,98,99])).then(function(a){result=new Uint8Array(a)})")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "result.length===32 && result[0]===186 && result[31]===173")? == js.TRUE
+}
+test "WebCrypto HMAC, AES-GCM authentication and derivation" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    let _ = win_eval(mut rt, "var s=crypto.subtle, z=new Uint8Array(16), mac, aes, kdf; s.importKey('raw',z,{name:'HMAC',hash:'SHA-256'},false,['sign','verify']).then(function(k){return s.sign('HMAC',k,z).then(function(sig){return s.verify('HMAC',k,sig,z)})}).then(function(ok){mac=ok})")?
+    let _ = win_eval(mut rt, "var alg={name:'AES-GCM',iv:new Uint8Array(12)};s.importKey('raw',z,'AES-GCM',false,['encrypt','decrypt']).then(function(k){return s.encrypt(alg,k,z).then(function(c){return s.decrypt(alg,k,c)})}).then(function(p){aes=p.byteLength})")?
+    let _ = win_eval(mut rt, "s.importKey('raw',z,'PBKDF2',false,['deriveBits']).then(function(k){return s.deriveBits({name:'PBKDF2',salt:z,hash:'SHA-256',iterations:2},k,128)}).then(function(v){kdf=v.byteLength})")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "mac && aes===16 && kdf===16")? == js.TRUE
+}
+
+test "JWK export respects extractability and GCM wraps raw keys" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    let _ = win_eval(mut rt, "var s=crypto.subtle, result, failure;var alg={name:'AES-GCM',iv:new Uint8Array(12)};var jwk={kty:'oct',alg:'A128GCM',k:'AAAAAAAAAAAAAAAAAAAAAA',ext:true,key_ops:['encrypt']};s.importKey('jwk',jwk,alg,true,['encrypt']).then(function(k){return s.importKey('raw',new Uint8Array(16),alg,false,['wrapKey','unwrapKey']).then(function(w){return s.wrapKey('raw',k,w,alg).then(function(c){return s.unwrapKey('raw',c,w,alg,alg,true,['encrypt'])})})}).then(function(k){return s.exportKey('jwk',k)}).then(function(j){result=j.k});jwk.ext=false;s.importKey('jwk',jwk,alg,true,['encrypt']).catch(function(e){failure=e.name})")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "result===jwk.k && failure==='DataError'")? == js.TRUE
+}
+
+test "SubtleCrypto CBC and CTR round trip including a non-byte-aligned counter" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    let _ = win_eval(mut rt, "var s=crypto.subtle, hits=0, z=new Uint8Array(16);function round(mode){s.importKey('raw',new Uint8Array(24),mode,true,['encrypt','decrypt']).then(k=>s.encrypt(mode,k,z).then(c=>s.decrypt(mode,k,c))).then(p=>{if(p.byteLength===16 && new Uint8Array(p)[0]===0)hits++})};round({name:'AES-CBC',iv:z});round({name:'AES-CTR',counter:z,length:5})")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "hits")? == js.Value.int(2)
+}
+
+test "SubtleCrypto signs and verifies Ed25519 and ECDSA after PKCS8 and SPKI round trips" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    rt.host.io.seed = [29; 32]
+    let _ = win_eval(mut rt, "var s=crypto.subtle, hits=0, msg=new Uint8Array([0,5]);function verify(alg){s.generateKey(alg,true,['sign','verify']).then(pair=>s.exportKey('pkcs8',pair.privateKey).then(d=>s.importKey('pkcs8',d,alg,false,['sign'])).then(k=>s.sign(alg,k,msg)).then(sig=>s.exportKey('spki',pair.publicKey).then(d=>s.importKey('spki',d,alg,false,['verify'])).then(k=>s.verify(alg,k,sig,msg)))).then(ok=>{if(ok)hits++})};verify({name:'ECDSA',namedCurve:'P-256',hash:'SHA-256'});verify('ed25519')")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "hits")? == js.Value.int(2)
+}
+
+test "SubtleCrypto agrees on X25519 and ECDH shared bits through exported JWK" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    rt.host.io.seed = [24; 32]
+    let _ = win_eval(mut rt, "var s=crypto.subtle, hits=0;function agree(name){var alg={name:name,namedCurve:'P-384'};s.generateKey(alg,true,['deriveBits']).then(a=>s.generateKey(alg,true,['deriveBits']).then(b=>s.exportKey('jwk',b.publicKey).then(j=>s.importKey('jwk',j,alg,false,[])).then(k=>s.deriveBits({name:name,public:k},a.privateKey,128)).then(x=>s.deriveBits({name:name,public:a.publicKey},b.privateKey,128).then(y=>{if(new Uint8Array(x).join()===new Uint8Array(y).join())hits++}))))};agree('ECDH');agree('X25519')")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "hits")? == js.Value.int(2)
+}
+
+test "SubtleCrypto supports variable-length GCM IV and tag but not GCM tampering" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    let _ = win_eval(mut rt, "var s=crypto.subtle, result, failure;var alg={name:'AES-GCM',iv:new Uint8Array(32),tagLength:104};s.importKey('raw',new Uint8Array(24),alg,true,['encrypt','decrypt']).then(k=>s.encrypt(alg,k,new Uint8Array(5)).then(c=>{s.decrypt(alg,k,c).then(p=>result=p.byteLength);new Uint8Array(c)[0]^=1;s.decrypt(alg,k,c).catch(e=>failure=e.name)}))")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "result===5 && failure==='OperationError'")? == js.TRUE
+}
+
+test "algorithm getters run before the BufferSource snapshot" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    let _ = win_eval(mut rt, "var s=crypto.subtle,n=-1,d=new Uint8Array([5,6]);s.importKey('raw',new Uint8Array(16),'AES-CTR',false,['encrypt']).then(k=>s.encrypt({get name(){d.buffer.transfer();return 'AES-CTR'},counter:new Uint8Array(16),length:8},k,d)).then(c=>n=c.byteLength)")?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "n===0")? == js.TRUE
+}
+
+test "SubtleCrypto wraps and unwraps generated EC keys as pkcs8 spki and jwk" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    rt.host.io.seed = [39;32]
+    let _ = win_eval(mut rt, """
+        var s=crypto.subtle, hits=0, ec={name:'ECDSA',namedCurve:'P-521',hash:'SHA-512'};
+        async function round() {
+            const p=await s.generateKey(ec,true,['sign','verify']);
+            const w=await s.generateKey({name:'AES-GCM',length:256},false,['wrapKey','unwrapKey']);
+            for(const f of ['pkcs8','spki','jwk']){
+                const alg={name:'AES-GCM',iv:crypto.getRandomValues(new Uint8Array(12))};
+                const x=await s.wrapKey(f,f==='spki'?p.publicKey:p.privateKey,w,alg);
+                const k=await s.unwrapKey(f,x,w,alg,ec,false,[f==='spki'?'verify':'sign']);
+                const sig=await s.sign(ec,f==='spki'?p.privateKey:k,x);
+                if(await s.verify(ec,f==='spki'?k:p.publicKey,sig,x))hits++;
+            }
+        }
+        round()
+        """)?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "hits")? == js.Value.int(3)
+}
+
+test "SubtleCrypto generates fresh RSA pairs and rejects unsupported exponents" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/"
+    rt.host.io.seed = [55;32]
+    let _ = win_eval(mut rt, """
+        var s=crypto.subtle, verified=false, refused=false;
+        var params={name:'RSA-PSS',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'};
+        var alg={name:'RSA-PSS',saltLength:32}, msg=new Uint8Array([1,2,3]);
+        s.generateKey(params,false,['sign','verify']).then(async pair=>{
+          const sig=await s.sign(alg,pair.privateKey,msg);
+          verified=pair.publicKey.extractable && !pair.privateKey.extractable && await s.verify(alg,pair.publicKey,sig,msg);
+        });
+        params.publicExponent=new Uint8Array([2]);
+        s.generateKey(params,true,['sign']).catch(e=>refused=e.name==='OperationError')
+        """)?
+    rt.run_jobs()?
+    assert win_eval(mut rt, "verified && refused")? == js.TRUE
+    assert rt.host.platform.realm.rsa_slots.len()==1
+    let private_slot = rt.host.platform.realm.rsa_slots[0]
+    assert rt.host.slots.crypto_key.at[private_slot].material.prepared.is_some()
+    let _ = win_eval(mut rt,"var aes=[]; for(let n=0;n<40;n++)s.generateKey({name:'AES-GCM',length:128},false,['encrypt']).then(k=>aes.push(k))")?
+    rt.run_jobs()?
+    assert rt.host.platform.realm.rsa_slots.len()==1 && rt.host.platform.realm.rsa_slots[0]==private_slot
+}
+
+test "WebCrypto parameter normalization, export and empty derivation order" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/"
+    install_bindings(mut rt,false)
+    let _ = win_eval(mut rt,"var s=crypto.subtle, z=new Uint8Array(0), bad=[], size=-1; function save(e){bad.push(e.name)}; s.generateKey({name:'ECDSA',namedCurve:'bad'},true,[]).catch(save); s.generateKey({name:'HMAC',hash:'SHA-256',length:4294967424},true,['sign']).catch(save); s.importKey('raw',z,'PBKDF2',false,['deriveBits']).then(k=>{s.exportKey('raw',k).catch(save);s.deriveBits({name:'PBKDF2',salt:z,hash:'SHA-256',iterations:1},k,0).then(r=>size=r.byteLength)})")?
+    rt.run_jobs()?
+    assert win_eval(mut rt,"size===0 && bad.join()==='NotSupportedError,TypeError,NotSupportedError'")? == js.TRUE
+}
+
+test "SubtleCrypto support probes validate parameters; public derivation works with nonextractable private keys" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/"
+    rt.host.io.seed = [91;32]
+    install_bindings(mut rt,false)
+    assert win_eval(mut rt,"SubtleCrypto.supports('generateKey',{name:'ECDSA',namedCurve:'P-521'}) && !SubtleCrypto.supports('encrypt',{name:'AES-CBC',iv:new Uint8Array(8)}) && !SubtleCrypto.supports('wrapKey','AES-KW','PBKDF2')")? == js.TRUE
+    let _ = win_eval(mut rt,"var s=crypto.subtle,ok=false; s.generateKey('Ed25519',false,['sign']).then(async k=>{let pub=await s.getPublicKey(k.privateKey,['verify']),data=new Uint8Array(5);ok=pub.extractable && await s.verify('Ed25519',pub,await s.sign('Ed25519',k.privateKey,data),data)})")?
+    rt.run_jobs()?
+    assert win_eval(mut rt,"ok")? == js.TRUE
+}
+
+test "normalization of RSA hash precedes incompatible usages" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/"
+    install_bindings(mut rt,false)
+    let _ = win_eval(mut rt,"var err; crypto.subtle.generateKey({name:'RSA-PSS',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'bad'},false,['decrypt']).catch(e=>err=e.name)")?
+    rt.run_jobs()?
+    assert win_eval(mut rt,"err==='NotSupportedError'")? == js.TRUE
+}
+
+// Reference bytes: hashlib.pbkdf2_hmac(hash,b'password',b'salt',2051,67).
+// All four cross a digest block boundary, with a partial final block.
+test "PBKDF2 snapshots script inputs and resumes across bounded turns" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://example.test/"
+    install_bindings(mut rt,false)
+    let _ = win_eval(mut rt,"""
+        var s=crypto.subtle,results={},keyHex;
+        function hex(b){return Array.from(new Uint8Array(b),n=>n.toString(16).padStart(2,'0')).join('')}
+        s.importKey('raw',new Uint8Array([112,97,115,115,119,111,114,100]),'PBKDF2',false,['deriveBits','deriveKey']).then(key=>{
+          for(const hash of ['SHA-1','SHA-256','SHA-384','SHA-512']){
+            const salt=new Uint8Array([115,97,108,116]),alg={name:'PBKDF2',iterations:2051,hash,salt};
+            s.deriveBits(alg,key,536).then(b=>results[hash]=hex(b));
+            if(hash==='SHA-384')s.deriveKey(alg,key,{name:'AES-GCM',length:128},true,['encrypt']).then(k=>s.exportKey('raw',k)).then(b=>keyHex=hex(b));
+            salt[0]=0;alg.iterations=1;
+          }
+        })
+        """)?
+    rt.collect()
+    rt.run_jobs()?
+    assert win_eval(mut rt,"results['SHA-1']==='6ef3248fcbddadf4ba3b85e33a039e4ce96aa21f51596e5df677d622b2bc3b4f30ece4fa41e58b288ed9cdf6de801a02ad9149fb7480fcc1f54508074bf08995126d58'")? == js.TRUE
+    assert win_eval(mut rt,"results['SHA-256']==='c7359bfdae644b4a2bde312cd4fef748b78992aef218893dcad350a97a5a5180641a39abf82eae92384ab6495ce1e540f61705ca0b4d162f26901315dbd4546130256e'")? == js.TRUE
+    assert win_eval(mut rt,"results['SHA-384']==='931e36c62515b73624881c1202cf6ac71f01631cc5d651f4d8337b09a91560cc469184055c3833b40d3f125ce4dcd4d6a51c351eef8e3ba3a7c99498765db1493e9788'")? == js.TRUE
+    assert win_eval(mut rt,"results['SHA-512']==='41dce9facf616f3ffd6a7a0fcd1bba0bd7c6875c9b07cc19bc84ff9bf9d9d005f20f41e685323fc53d7b75752c73868e022bb5a07b4e9d553e09acc69dfc9cb1df9e7a'")? == js.TRUE
+    assert win_eval(mut rt,"keyHex===results['SHA-384'].slice(0,32)")? == js.TRUE
+    assert rt.host.platform.realm.pbkdf_bytes==0 && rt.host.platform.realm.pbkdf.is_empty()
+}

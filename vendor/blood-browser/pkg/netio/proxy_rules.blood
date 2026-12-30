@@ -1,0 +1,45 @@
+/// Browser bypass patterns are separate from host blocking. In particular
+/// a rule with a port only excludes that port, and SOCKS5 resolves remotely.
+namespace net
+
+priv fn proxy_local(host: str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") { return true }
+    let ip = host_ip(host) ?? return false
+    match ip {
+        .V4(a) => (a.addr >> 24) == 127 || (a.addr >> 16) == 0xa9fe
+        .V6(a) => a.hi == 0 && a.lo == 1 || (a.hi >> 54) == 0x3fa
+    }
+}
+
+priv fn browser_bypass(host: str, port: u16, secure: bool, rules: Vec<str>) -> bool {
+    let candidate = net.lower(bare_host(host))
+    let implicit = proxy_local(candidate)
+    for raw in rules {
+        let rule = net.lower(raw.trim())
+        if rule == "<-loopback>" { implicit = false; continue }
+        if rule == "<loopback>" && proxy_local(candidate) { return true }
+        if rule == "<local>" && !candidate.contains(".") && !candidate.contains(":") { return true }
+        if (try rule.find("://")) is .Ok(i) {
+            if rule[..i] != (if secure { "https" } else { "http" }) { continue }
+            rule = net.own(rule[i+3..])
+        }
+        if rule.is_empty() { continue }
+        if (try rule.rfind(":")) is .Ok(at) && (rule[..at].ends_with("]") || !rule[..at].contains(":")) {
+            if (std.num.parse_u64(rule[at+1..]) ?? 65536) != port { continue }
+            rule = net.own(rule[..at])
+        }
+        if rule.starts_with(".") { rule = "*$rule" }
+        if route_match(bare_host(rule), candidate) { return true }
+    }
+    implicit
+}
+
+test "browser proxy rules are host, scheme and port scoped" {
+    assert browser_bypass("localhost", 8888, false, [])
+    assert !browser_bypass("localhost", 8888, false, ["<-loopback>", "localhost:8080"])
+    assert browser_bypass("localhost", 8080, false, ["<-loopback>", "localhost:8080"])
+    assert browser_bypass("[::1]", 8080, false, ["<-loopback>", "[::1]:8080"])
+    assert browser_bypass("x.site.test", 443, true, [".site.test"])
+    assert !browser_bypass("x.site.test", 80, false, ["https://*.site.test"])
+    assert !browser_bypass("x.site.test", 443, true, ["site.test"])
+}

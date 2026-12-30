@@ -1,0 +1,62 @@
+namespace app
+
+priv fn as_output(end: End) -> Output {
+    match end {
+        .Answer(o) => o.clone()
+        .TimedOut => Output.failed(.Timeout, "page deadline exceeded")
+        .Memory(_) => Output.failed(.Internal, "worker exceeded memory limit")
+        .TooLarge => Output.failed(.TooLarge, "response exceeds limit")
+        .Crashed(why) => Output.failed(.Internal, "worker failed: $why")
+    }
+}
+
+priv enum BatchStep { Print(Finished), GiveUp, Wait }
+
+/// What to do after page `done`. Results that are in come before giving up: once every slot is empty,
+/// each page that was started has one.
+priv fn batch_step(mut p: Pool, done: u64) -> BatchStep {
+    if p.finished.find_index({ f => f.ticket == done + 1 }) is .Some(i) {
+        if move (try p.finished.swap_remove(i)) is .Ok(f) { return .Print(move f) }
+    }
+    if p.stats.spawn_failed >= 3 && count(p, .Empty) == p.config.size { .GiveUp } else { .Wait }
+}
+
+/// A sliding window bounds both process count and out-of-order results behind a slow URL.
+priv fn many(b: Batch) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let width = std.num.min(b.width, b.urls.len())
+    let p = Pool.new(PoolConfig { size: width })
+    defer { p.stop(mut poller) }
+    let next: u64 = 0
+    let done: u64 = 0
+    let code: u8 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    while done < b.urls.len() {
+        p.tick(mut poller)
+        p.fill(mut poller)
+        while next < b.urls.len() && next < done + width {
+            let .Some(slot) = p.idle() else { break }
+            let job = b.job.clone()
+            job.url = b.urls[next].clone()
+            next += 1
+            p.give(mut poller, slot, next, job.encode(), std.perf.now_ns() + job.timeout_ms * 1_000_000)
+        }
+        match move batch_step(mut p, done) {
+            .Print(f) => {
+                done += 1
+                code = std.num.max(code, emit(b, done, as_output(f.end))?)
+                continue
+            }
+            .GiveUp => {
+                std.sys.Stdio.eprintln("blood-browser: couldn't start page workers")
+                return 6
+            }
+            .Wait => {}
+        }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, p.pause())?
+        for e in events { p.on_event(mut poller, e) }
+    }
+    code
+}

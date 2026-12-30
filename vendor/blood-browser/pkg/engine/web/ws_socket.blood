@@ -1,0 +1,157 @@
+namespace web
+
+priv const API_WS: u32 = 0x57534f43
+
+pub struct WebSocket {
+    pub id: u64 = 0
+    pub url: str = ""
+    pub origin: str = ""
+    pub protocol: str = ""
+    pub binary: BinaryType = .Blob
+    pub state: u16 = 0
+    pub queued: u64 = 0
+}
+
+pub fn WebSocket_new(mut rt: js.Runtime, raw: str, protocols: js.Value) -> js.Value fails { js.Throw } {
+    let .Some(s) = rt.host.resolve(raw) else { fail dom_error(mut rt,"SyntaxError","Invalid WebSocket URL") }
+    let url = if s.starts_with("https:") { "wss:${s[6..]}" } else if s.starts_with("http:") { "ws:${s[5..]}" } else { s.clone() }
+    if (!url.starts_with("ws:") && !url.starts_with("wss:")) || url.contains("#") {
+        fail dom_error(mut rt,"SyntaxError","Invalid WebSocket scheme or fragment")
+    }
+    let names: Vec<str> = []
+    let values = protocols
+    let allowed = true
+    if protocols.is_object() && !web.bind.is_iterable(mut rt,protocols)? {
+        values = rt.get_str(protocols,"protocols")?
+        let target = rt.get_str(protocols,"targetAddressSpace")?
+        if !target.is_undefined() {
+            let space = rt.to_text(target)?
+            if !(space is "public" | "local" | "loopback") { fail rt.type_error("Invalid targetAddressSpace") }
+            // Never guess a DNS result. Until netio reports the peer's
+            // address space, only known loopback hosts can be confirmed.
+            let .Ok(u) = try std.url.parse(url) else { fail dom_error(mut rt,"SyntaxError","Invalid URL") }
+            allowed = space == "loopback" && (u.host == "localhost" || u.host == "[::1]" || u.host.starts_with("127.") && !u.host.ends_with(".") && socket_numeric(u.host))
+        }
+    }
+    if !values.is_undefined() {
+        if web.bind.is_iterable(mut rt,values)? {
+            let items = rt.iterate_to_vec(values)?
+            for item in items { names.push(rt.to_text(item)?) }
+        } else { names.push(rt.to_text(values)?) }
+    }
+    let seen: Set<str> = Set.new()
+    for name in names {
+        if !http_token(name) || !seen.insert(std.text.ascii_lower_str(name)) { fail dom_error(mut rt,"SyntaxError","The subprotocol '$name' is invalid.") }
+    }
+    let id = rt.host.io.fresh_id()
+    let h = add_web_socket(mut rt,WebSocket { id:id.raw,origin:fetch_origin(url),url:url.clone() })
+    let v = wrap_web_socket(mut rt,h)
+    let token = rt.root(v).ix
+    rt.host.loads.insert(id.raw,Pending { doc:rt.host.at,what:.Bound { api:API_WS,token } })
+    // A long-lived websocket is not an HTTP fetch for network-idle waits.
+    if rt.host.doc.url.starts_with("https:") && url.starts_with("ws:") {
+        rt.host.backlog.push(.Failed { id,kind:.Blocked,message:"Insecure WebSocket in a secure context" })
+        return v
+    }
+    if !allowed {
+        rt.host.backlog.push(.Failed { id,kind:.Blocked,message:"Cannot confirm target address space" })
+        return v
+    }
+    if !csp_url(mut rt.host,"connect-src",url,base.NO_NODE,false,false) {
+        rt.host.backlog.push(.Failed { id,kind:.Blocked,message:"Refused by the Content Security Policy" })
+        return v
+    }
+    let origin = fetch_origin(rt.host.doc.url)
+    rt.host.io.send_socket(.WsOpen { inspect:rt.host.io.tap.bodies,id,url:move url,protocols:move names,origin:move origin })
+    v
+}
+pub fn WebSocket_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.web_socket.at[this.ix].url.clone() }
+pub fn WebSocket_ready_state(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.web_socket.at[this.ix].state }
+pub fn WebSocket_buffered_amount(rt: js.Runtime, this: Handle) -> u64 { rt.host.slots.web_socket.at[this.ix].queued }
+pub fn WebSocket_protocol(rt: js.Runtime, this: Handle) -> str { rt.host.slots.web_socket.at[this.ix].protocol.clone() }
+pub fn WebSocket_extensions() -> str { "" }
+pub fn WebSocket_binary_type(rt: js.Runtime, this: Handle) -> BinaryType { rt.host.slots.web_socket.at[this.ix].binary }
+pub fn WebSocket_set_binary_type(mut rt: js.Runtime, this: Handle, kind: BinaryType) { rt.host.slots.web_socket.at[this.ix].binary = kind }
+
+pub fn WebSocket_close(mut rt: js.Runtime, this: Handle, code: Option<u16>, reason: Option<str>) fails { js.Throw } {
+    let n: u16 = code ?? (if reason.is_some() { 1000 } else { 0 })
+    if code.is_some() && n != 1000 && (n < 3000 || n > 4999) { fail dom_error(mut rt,"InvalidAccessError","Invalid WebSocket close code") }
+    let text = base.own(reason ?? "")
+    if text.len() > 123 { fail dom_error(mut rt,"SyntaxError","Close reason too long") }
+    let state = WebSocket_ready_state(rt,this)
+    if state >= 2 { return }
+    rt.host.slots.web_socket.at[this.ix].state = 2
+    let id = net.ReqId { raw:rt.host.slots.web_socket.at[this.ix].id }
+    if state == 1 { rt.host.io.send(.WsClose { id,code:n,reason:move text }) }
+    else {
+        let v = wrap_web_socket(mut rt,this)
+        data_task(mut rt,17,[v],0)
+    }
+}
+pub fn WebSocket_send(mut rt: js.Runtime, this: Handle, data: js.Value) fails { js.Throw } {
+    let r = unwrap(rt,data)
+    let text = false
+    let bytes = if r.cls == CLS_BLOB || r.cls == CLS_FILE { rt.host.slots.blob.at[r.ix].data.clone() }
+        else if web.bind.is_buffer(rt,data,"BufferSource") { source_bytes(mut rt,data)? }
+        else { text = true; std.bytes.of_str(rt.to_text(data)?) }
+    let state = WebSocket_ready_state(rt,this)
+    if state == 0 { fail dom_error(mut rt,"InvalidStateError","WebSocket is connecting") }
+    let queued = WebSocket_buffered_amount(rt,this)
+    rt.host.slots.web_socket.at[this.ix].queued = queued.saturating_add(bytes.len())
+    if state != 1 { return }
+    let id = net.ReqId { raw:rt.host.slots.web_socket.at[this.ix].id }
+    rt.host.io.send_socket(.WsSend { id,text,bytes:move bytes })
+    if queued == 0 {
+        let v = wrap_web_socket(mut rt,this)
+        data_task(mut rt,15,[v],0)
+    }
+}
+
+priv fn socket_message(mut rt: js.Runtime, target: Ref, name: str, data: js.Value, move origin: str, move last: str) {
+    let e = MessageEvent_new(mut rt,name,MessageEventInit { data,origin:move origin,last_event_id:move last })
+    let _ = dispatch_event(mut rt,target,e,true)
+}
+priv fn socket_closed(mut rt: js.Runtime, h: Handle, code: u16, move reason: str, clean: bool) {
+    if WebSocket_ready_state(rt,h) == 3 { return }
+    let target = Ref { cls:CLS_WEB_SOCKET,ix:h.ix }
+    rt.host.slots.web_socket.at[h.ix].state = 3
+    if !clean { let _ = fire_event(mut rt,target,"error",false,false,false) }
+    let e = CloseEvent_new(mut rt,"close",CloseEventInit { was_clean:clean,code,reason:move reason })
+    let _ = dispatch_event(mut rt,target,e,true)
+}
+priv fn socket_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) fails { js.Throw } {
+    let target = Ref { cls:CLS_WEB_SOCKET,ix:h.ix }
+    match move ev {
+        .WsOpened { id,protocol } => {
+            if WebSocket_ready_state(rt,h) >= 2 { rt.host.io.send(.WsClose { id,code:0,reason:"" }); return }
+            rt.host.slots.web_socket.at[h.ix].state = 1
+            rt.host.slots.web_socket.at[h.ix].protocol = move protocol
+            let _ = fire_event(mut rt,target,"open",false,false,false)
+        }
+        .WsMessage { bytes,text,.. } => {
+            if WebSocket_ready_state(rt,h) != 1 { return }
+            let data = if text { rt.str(std.text.from_utf8_lossy(bytes)) }
+                else if WebSocket_binary_type(rt,h) is .Blob {
+                    let blob = add_blob(mut rt,Blob { data:move bytes })
+                    wrap_blob(mut rt,blob)
+                } else { rt.bytes_object(move bytes,false)? }
+            let origin = rt.host.slots.web_socket.at[h.ix].origin.clone()
+            socket_message(mut rt,target,"message",data,move origin,"")
+        }
+        .WsClosed { code,reason,clean,.. } => socket_closed(mut rt,h,code,move reason,clean)
+        .Failed { message,.. } => {
+            rt.host.note("WebSocket connection failed: $message")
+            socket_closed(mut rt,h,1006,"",false)
+        }
+        _ => {}
+    }
+}
+
+
+priv fn socket_numeric(host: str) -> bool {
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c != 46 && (c < 48 || c > 57) { return false }
+    }
+    true
+}

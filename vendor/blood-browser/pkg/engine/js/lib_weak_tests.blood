@@ -1,0 +1,60 @@
+namespace js
+
+test "weak collections trace transitive values only with live keys" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ctor = rt.get_str(rt.global(), "WeakMap")?
+    let map = rt.construct(ctor, [])?
+    let root = rt.root(map)
+    let key = rt.new_object()
+    let r = rt.root(key)
+    let child = rt.new_object()
+    let v = rt.str("alive")
+    let _ = rt.invoke(map, js.sym.SET, [key, child])?
+    let _ = rt.invoke(map, js.sym.SET, [child, v])?
+    rt.collect()
+    assert rt.invoke(map, js.sym.GET, [key])? == child
+    assert rt.invoke(map, js.sym.GET, [child])? == v
+    rt.ret = UNDEFINED
+    rt.unroot(r)
+    rt.collect()
+    let list = rt.hidden(map, 0).ix()
+    for i in 0u32..rt.list_cap(list) { assert !rt.list_get(list, i).is_object() }
+    rt.unroot(root)
+}
+
+priv fn record_final(mut rt: Runtime, _id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    rt.set_hidden(rt.callee(a), 2, rt.arg(a, 0))
+    rt.ret = UNDEFINED
+    true
+}
+
+test "weakref kept until checkpoint and registry cleanup deferred to jobs" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ctor = rt.get_str(rt.global(), "WeakRef")?
+    let obj = rt.new_object()
+    let weak = rt.construct(ctor, [obj])?
+    let r = rt.root(weak)
+    let reg = rt.get_str(rt.global(), "FinalizationRegistry")?
+    let m = rt.add_mod(NativeMod { f: record_final })
+    let cb = rt.new_native_with(m, 0, "cleanup", 1, [UNDEFINED])
+    let registry = rt.construct(reg, [cb])?
+    let rr = rt.root(registry)
+    let k = rt.key("register")
+    let _ = rt.invoke(registry, k, [obj, TRUE])?
+    rt.collect()
+    assert rt.hidden(weak, 0) == obj
+    let deref = rt.key("deref")
+    for _ in 0..100 { assert rt.invoke(weak, deref, [])? == obj }
+    assert rt.kept.len() == 1
+    rt.ret = UNDEFINED
+    rt.run_jobs()?
+    rt.collect()
+    assert rt.hidden(weak, 0) == UNDEFINED && rt.hidden(cb, 2) == UNDEFINED
+    rt.run_jobs()?
+    assert rt.hidden(cb, 2) == TRUE
+    rt.unroot(rr)
+    rt.unroot(r)
+}

@@ -1,0 +1,24 @@
+namespace raster
+
+test "cropping sparse blurs matches the full convolution at integral, fractional and clipped edges" {
+    let w:u64 = 283
+    let h:u64 = 177
+    for channels in [1u64,4] {
+        let source = Vec.zeroed_u8(w*h*channels)
+        let empty = source.clone()
+        blur_bytes(mut empty,w,h,channels,23.0,12.5)
+        assert empty == source
+        for y in 7u64..26 {
+            for x in 118u64..141 {
+                source[(y*w+x)*channels+channels-1] = (x+y).to_u8()
+            }
+        }
+        for pair in [(0.0f32,5.25f32),(1.4,0.0),(2.0,3.8),(10.2,6.6),(43.0,20.0)] {
+            let all = source.clone()
+            let crop = source.clone()
+            blur_region(mut all,w,h,channels,pair.0,pair.1,(0,0,w,h))
+            blur_bytes(mut crop,w,h,channels,pair.0,pair.1)
+            assert all == crop
+        }
+    }
+}

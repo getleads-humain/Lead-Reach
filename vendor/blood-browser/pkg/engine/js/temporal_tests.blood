@@ -1,0 +1,134 @@
+namespace js
+
+test "Temporal namespace is lazy; ISO calendar and epoch comparisons survive collection" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ns = rt.get_str(rt.global(), "Temporal")?
+    assert rt.heap[ns.ix()] & HF_LAZY != 0
+    rt.collect()
+    let instant = rt.get_str(ns, "Instant")?
+    assert rt.is_constructor(instant)
+    assert rt.heap[ns.ix()] & HF_LAZY == 0
+    let n = rt.new_bigint(true, [1])
+    let v = rt.construct(instant, [n])?
+    let s = rt.to_text(v)?
+    assert s == "1969-12-31T23:59:59.999999999Z"
+    assert rt.get_str(v, "epochMilliseconds")? == Value.int(-1)
+    let back = rt.get_str(v, "epochNanoseconds")?
+    assert rt.strict_eq(back, n)
+}
+
+test "Temporal Instant splits nanoseconds without double rounding" {
+    verify_script("Temporal.Instant.from('2025-01-01T01:00:00.123456789+01:00').epochNanoseconds", "1735689600123456789")?
+    verify_script("new Date(5).toTemporalInstant().epochNanoseconds", "5000000")?
+    verify_script("Temporal.Instant.fromEpochNanoseconds(8640000000000000000000n).toString()", "+275760-09-13T00:00:00Z")?
+    verify_script("try{new Temporal.Instant(8640000000000000000001n)}catch(e){e.name}", "RangeError")?
+    verify_script("new Temporal.Instant(-1n).add({nanoseconds:2}).toString()", "1970-01-01T00:00:00.000000001Z")?
+}
+
+test "Temporal calendar arithmetic and ISO weeks" {
+    verify_script("new Temporal.PlainDate(2024,1,31).add({months:1}).toString()", "2024-02-29")?
+    verify_script("let d=Temporal.PlainDate.from('2021-01-01');d.dayOfWeek+':'+d.yearOfWeek+':'+d.weekOfYear", "5:2020:53")?
+    verify_script("Temporal.PlainYearMonth.from('2024-02').daysInMonth", "29")?
+    verify_script("Temporal.PlainMonthDay.from('--02-29').toPlainDate({year:2023}).toJSON()", "2023-02-28")?
+    verify_script("Temporal.PlainTime.from('23:59:59.9').round('second').toString()", "00:00:00")?
+    verify_script("Temporal.PlainDateTime.from('2020-12-31T23:00').add('PT1H').toJSON()", "2021-01-01T00:00:00")?
+}
+
+test "Temporal durations and time zones" {
+    verify_script("Temporal.Duration.from('PT1.5H').total('minute')", "90")?
+    verify_script("Temporal.Duration.from({days:1,hours:2}).negated().toString()", "-P1DT2H")?
+    verify_script("Temporal.PlainDate.from('2020-01-01').until('2020-02-01').toString()", "P31D")?
+    verify_script("Temporal.ZonedDateTime.from('2024-03-10T02:30[America/New_York]').toString()", "2024-03-10T03:30:00-04:00[America/New_York]")?
+    verify_script("new Temporal.ZonedDateTime(0n,'+05:30').hour", "5")?
+    verify_script("Temporal.Now.timeZoneId()", "UTC")?
+}
+
+test "ISO annotation grammar, calendar conversion and time disambiguation" {
+    verify_script("Temporal.PlainDate.from('2000-02-29[u-ca=iso8601][u-ca=unknown]').day", "29")?
+    verify_script("try{Temporal.PlainDate.from('2000-02-29[!u-ca=iso8601][u-ca=iso8601]')}catch(e){e.name}", "RangeError")?
+    verify_script("try{Temporal.PlainDate.from('2000-02-29[U-CA=iso8601]')}catch(e){e.name}", "RangeError")?
+    verify_script("Temporal.PlainDate.from({year:2001,month:12,day:1,calendar:'2016-12-31T23:59:60'}).year", "2001")?
+    verify_script("try{Temporal.PlainTime.from('2021-12')}catch(e){e.name}", "RangeError")?
+    verify_script("Temporal.PlainTime.from('T2021-12').minute", "21")?
+    verify_script("Temporal.Now.zonedDateTimeISO('2021-08-19T17:30-07:00').timeZoneId", "-07:00")?
+}
+
+test "round calendar spans against actual adjacent dates" {
+    verify_script("Temporal.PlainDate.from('2019-01-08').until('2021-09-07',{smallestUnit:'year',roundingMode:'halfExpand'}).years", "3")?
+    verify_script("Temporal.Duration.from('P1M').total({relativeTo:'2024-02-01',unit:'days'})", "29")?
+    verify_script("Temporal.Duration.from('P1Y6M').round({relativeTo:'2024-01-01',smallestUnit:'year'}).years", "1")?
+    verify_script("Temporal.Duration.compare('P1M','P30D',{relativeTo:'2024-02-01'})", "-1")?
+}
+
+test "DST disambiguation, explicit offsets and ambiguous time strings" {
+    verify_script("Temporal.PlainDateTime.from('2024-11-03T01:30').toZonedDateTime('America/New_York',{disambiguation:'later'}).offset", "-05:00")?
+    verify_script("try{Temporal.ZonedDateTime.from('2024-03-10T02:30[America/New_York]',{disambiguation:'reject'})}catch(e){e.name}", "RangeError")?
+    verify_script("try{Temporal.ZonedDateTime.from({year:2020,month:1,day:1,timeZone:'UTC',offset:'-01:00'})}catch(e){e.name}", "RangeError")?
+    verify_script("Temporal.PlainTime.from('2021-13[-13:00]').hour", "20")?
+    verify_script("try{Temporal.Instant.from(19700101)}catch(e){e.name}", "TypeError")?
+    verify_script("Temporal.Instant.fromEpochNanoseconds(-1n).toString({smallestUnit:'second'})", "1969-12-31T23:59:59Z")?
+}
+
+test "negative totals and option getters in difference operations" {
+    verify_script("Temporal.Duration.from('-PT0.000000001S').total('nanoseconds')", "-1")?
+    verify_script("let order='';let opts={get roundingMode(){order+='m'},get smallestUnit(){order+='s'},get roundingIncrement(){order+='i'}};new Temporal.PlainDate(2000,1,1).until('2000-02-01',opts);order", "ims")?
+}
+
+test "Temporal calendar slots survive transformations without changing ISO dates" {
+    verify_script("let p=Temporal.PlainDate.from('2019-04-30[u-ca=japanese]');[p.era,p.add({days:1}).era,p.withCalendar('roc').year,p.withCalendar('iso8601').toJSON()]", "heisei,reiwa,108,2019-04-30")?
+    verify_script("let z=Temporal.ZonedDateTime.from('2024-02-10T02:00Z[UTC][u-ca=chinese]');[z.day,z.withTimeZone('-05:00').day,z.toPlainDateTime().calendarId]", "1,30,chinese")?
+    verify_script("Temporal.PlainDate.from({calendar:'gregory',era:'bc',eraYear:1,month:12,day:31}).toString({calendarName:'critical'})", "0000-12-31[!u-ca=gregory]")?
+    verify_script("try{Temporal.PlainDate.from({calendar:'roc',year:1912,era:'roc',eraYear:1,month:1,day:1})}catch(e){e.name}", "RangeError")?
+    verify_script("try{Temporal.PlainDate.from('2000-01-01').until('2000-01-02[u-ca=hebrew]')}catch(e){e.name}", "RangeError")?
+}
+
+test "Temporal leap months, reference dates and arithmetic" {
+    verify_script("let h=Temporal.PlainDate.from({calendar:'hebrew',year:5784,monthCode:'M05L',day:1});[h.month,h.toJSON(),h.add({months:1}).monthCode,h.add({years:1}).monthCode]", "6,2024-02-10[u-ca=hebrew],M06,M06")?
+    verify_script("try{Temporal.PlainDate.from({calendar:'hebrew',year:5785,monthCode:'M05L',day:1},{overflow:'reject'})}catch(e){e.name}", "RangeError")?
+    verify_script("let m=Temporal.PlainMonthDay.from({calendar:'hebrew',monthCode:'M04',day:26});m.toJSON()", "1972-12-31[u-ca=hebrew]")?
+    verify_script("let d=Temporal.PlainDate.from({calendar:'coptic',year:1739,month:13,day:6});[d.toJSON(),d.add({days:1}).dayOfYear,d.until(d.add({years:2}),{largestUnit:'months'}).months]", "2023-09-11[u-ca=coptic],1,25")?
+    verify_script("Temporal.Duration.from('P1Y').total({unit:'months',relativeTo:'2023-09-16[u-ca=hebrew]'})", "13")?
+}
+
+test "Temporal calendar month boundaries are contiguous and reversible" {
+    for c in 0u32..16 {
+        for y in [-100i64,0,1,1299,1300,1600,1601,1799,1800,1900,2023,2024,2133,2134,5784] {
+            let a = tp_year(c, y)
+            let next = tp_year(c, y + 1)
+            assert a.first + a.days == next.first
+            assert a.serial + a.count == next.serial
+            let day = a.first
+            for m in 1i64..=a.count {
+                assert tp_year_ordinal(a, tp_year_code(a, m), false) == m
+                let d = tp_date(c, day)
+                assert d.year.y == y && d.m == m && d.d == 1
+                day += tp_year_length(a, m)
+            }
+            assert day == next.first
+        }
+    }
+}
+
+test "Temporal zoned month differences follow wall dates in both directions" {
+    verify_script("let a=Temporal.ZonedDateTime.from('2023-02-01T00:00[+14:00]');let b=a.add({months:1});[a.until(b,{largestUnit:'month'}),a.since(b,{largestUnit:'month'}),b.until(a,{largestUnit:'month'})].join()", "P1M,-P1M,-P1M")?
+    verify_script("let a=Temporal.ZonedDateTime.from('2023-02-01T00:00[+14:00]');Temporal.Duration.from('P1M').total({relativeTo:a,unit:'month'})", "1")?
+    verify_script("let a=Temporal.ZonedDateTime.from('2023-03-01T00:00[America/New_York]');let b=a.add({months:1});[a.until(b,{largestUnit:'month'}).months,a.until(b).hours]", "1,743")?
+    verify_script("let a=Temporal.ZonedDateTime.from('2023-02-01T00:00[+14:00]');try{a.until(a.withTimeZone('UTC'),{largestUnit:'day'})}catch(e){e.name}", "RangeError")?
+}
+
+test "Temporal whole months compare resolved instants in DST gaps and folds" {
+    verify_script("let a=Temporal.ZonedDateTime.from('2024-02-10T02:30[America/New_York]');let b=Temporal.ZonedDateTime.from('2024-03-10T03:00[America/New_York]');a.until(b,{largestUnit:'month'}).toJSON()", "P28DT23H30M")?
+    verify_script("let a=Temporal.ZonedDateTime.from('2024-10-03T01:45[America/New_York]');let b=Temporal.ZonedDateTime.from('2024-11-03T01:30-05:00[America/New_York]');a.until(b,{largestUnit:'month'}).toJSON()", "P30DT24H45M")?
+}
+
+test "Temporal calendar differences keep the shorter span at the end of a skipped hour" {
+    verify_script("let a=Temporal.ZonedDateTime.from('2000-05-02T02:00[America/Vancouver]');let b=Temporal.ZonedDateTime.from('2000-04-02T03:00[America/Vancouver]');let o={largestUnit:'month'};[a.since(b,o),a.until(b,o)].join()", "P29DT23H,-P29DT23H")?
+    verify_script("let a=Temporal.ZonedDateTime.from('2024-10-03T01:15[America/New_York]');let b=Temporal.ZonedDateTime.from('2024-11-03T01:30-05:00[America/New_York]');a.until(b,{largestUnit:'month'}).toJSON()", "P1MT1H15M")?
+}
+
+test "Temporal calendar rounding brackets the destination instant in a fold" {
+    verify_script("let a=Temporal.ZonedDateTime.from('2024-10-03T01:45[America/New_York]');let b=Temporal.ZonedDateTime.from('2024-11-03T01:30-05:00[America/New_York]');a.until(b,{largestUnit:'month',smallestUnit:'month'}).toJSON()", "P1M")?
+    verify_script("let a=Temporal.ZonedDateTime.from('2024-10-03T01:45[America/New_York]');Temporal.Duration.from('P1MT45M').total({relativeTo:a,unit:'month'})===1+45/(30*24*60+60)", "true")?
+    verify_script("let a=Temporal.ZonedDateTime.from('2024-02-10T02:30[America/New_York]');let b=Temporal.ZonedDateTime.from('2024-03-10T03:00[America/New_York]');a.until(b,{largestUnit:'month',smallestUnit:'month'}).toJSON()", "PT0S")?
+}

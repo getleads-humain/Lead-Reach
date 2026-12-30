@@ -1,0 +1,36 @@
+namespace extract
+
+test "only the first summary contributes text while details is closed" {
+    let d = page("<details>excluded<summary>Directions</summary><summary>secondary</summary><p>secret</p></details><div>Next</div>")
+    let engine = css.Engine.new(css.Media {})
+    let s = engine.style_all(mut d)
+    assert markdown(d,.None,Options {}).contains("secret")
+    let visible = text(d,.Some(s),Options {})
+    assert visible.contains("Directions") && visible.contains("Next")
+    assert !visible.contains("secret") && !visible.contains("excluded") && !visible.contains("secondary")
+    assert !markdown(d,.Some(s),Options {}).contains("secret")
+    let detail = d.find(d.root,base.atom.DETAILS)
+    d.set_attr(detail,base.atom.OPEN,"")
+    s = engine.style_all(mut d)
+    assert text(d,.Some(s),Options {}).contains("secret")
+}
+
+test "an icon-only permalink beside a heading's text is left out" {
+    let d = page("<h2><div><a href='#set-up' aria-label='Go to section: Set up'><div><svg><path/></svg></div></a></div><span>Set up</span></h2>")
+    assert markdown(d, .None, Options {}) == "## Set up\n"
+    let alone = page("<h2><a href='#set-up' aria-label='Set up'><svg><path/></svg></a></h2><p>x <a href='#up' aria-label='Top'><svg></svg></a></p>")
+    let md = markdown(alone, .None, Options {})
+    assert md.contains("## [Set up](") && md.contains("x [Top](")
+}
+
+test "a definition whose term isn't shown is plain text, and a menu clipped to nothing is left out" {
+    let d = page("<style>.v{position:absolute;overflow:hidden;width:1px;height:1px}.m{position:absolute;max-height:0;overflow:hidden}</style><ul><li><h3>Trolley</h3><dl><div><dt class=v>Regular price</dt><dd>R 3,850</dd></div></dl><button>Add</button></li></ul><dl><dt>Size</dt><dd>L</dd><dt>Colours</dt><dd>red</dd><dd>blue</dd></dl><nav class=m><ul><li>Home</li></ul></nav>")
+    let engine = css.Engine.new(css.Media {})
+    let sheets: Vec<css.Sheet> = []
+    sheets.push(css.parse_sheet(d.text_content(d.find(d.root, base.atom.STYLE)), ""))
+    engine.set_sheets(move sheets)
+    let s = engine.style_all(mut d)
+    let md = markdown(d, .Some(s), Options {})
+    assert md.contains("R 3,850") && !md.contains("- R 3,850") && !md.contains("Regular") && !md.contains("Home")
+    assert md.contains("**Size**: L\n\n**Colours**\n\nred\n\nblue\n")
+}

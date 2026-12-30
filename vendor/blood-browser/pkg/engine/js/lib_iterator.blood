@@ -1,0 +1,259 @@
+namespace js
+
+priv const F_ITERATOR_LIB: u32 = 119
+
+priv fn install_helpers(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: helper_dispatch })
+    let p = rt.proto(P_ITERATOR)
+    let ctor = rt.new_ctor(m, 0, "Iterator", 0, p)
+    rt.set_intrinsic(F_ITERATOR_LIB, ctor)
+    rt.define_global("Iterator", ctor)
+    rt.install(ctor, m, [Def { name: "from", id: 1, len: 1 }, Def { name: "concat", id: 7 }])
+    rt.install(p, m, [
+        Def { name: "map", id: 2, len: 1 }
+        Def { name: "filter", id: 3, len: 1 }
+        Def { name: "take", id: 4, len: 1 }
+        Def { name: "drop", id: 5, len: 1 }
+        Def { name: "flatMap", id: 6, len: 1 }
+        Def { name: "reduce", id: 8, len: 1 }
+        Def { name: "toArray", id: 9 }
+        Def { name: "forEach", id: 10, len: 1 }
+        Def { name: "some", id: 11, len: 1 }
+        Def { name: "every", id: 12, len: 1 }
+        Def { name: "find", id: 13, len: 1 }
+        Def { name: "constructor", id: 14, kind: .Getter }
+        Def { name: "constructor", id: 15, kind: .Setter }
+        Def { name: "@@toStringTag", id: 16, kind: .Getter }
+        Def { name: "@@toStringTag", id: 17, kind: .Setter }
+        Def { name: "@@dispose", id: 18 }
+    ])
+    install_more_helpers(mut rt, m, p, ctor)
+    let helper = rt.proto(P_ITERATOR_HELPER)
+    rt.change_proto(helper.ix(), p.ix())
+    rt.set_tag(helper, "Iterator Helper")
+    rt.install(helper, m, [Def { name: "next", id: 19 }, Def { name: "return", id: 20 }])
+    let wrap = rt.proto(P_WRAP_ITERATOR)
+    rt.change_proto(wrap.ix(), p.ix())
+    rt.install(wrap, m, [Def { name: "next", id: 21 }, Def { name: "return", id: 22 }])
+}
+
+priv fn helper_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let value = iterator_helper(mut rt, id, Args { base, argc }) catch {
+        Throw { v } => { return rt.threw(v) }
+    }
+    rt.ret = value
+    true
+}
+
+priv fn flattenable(mut rt: Runtime, x: Value, strings: bool) -> Iter fails { Throw } {
+    if !x.is_object() && !(strings && x.is_string()) { fail rt.type_error("Not an iterable object") }
+    let method = rt.get_method(x, js.sym.AT_ITERATOR)?
+    let obj = if method.is_undefined() { x } else { rt.call(method, x, [])? }
+    direct_iterator(mut rt, obj)?
+}
+
+priv fn helper_arg(mut rt: Runtime, id: u32, x: Value) -> Value fails { Throw } {
+    if id == 4 || id == 5 {
+        let n = rt.to_number(x)?
+        let count = js.num.to_integer(n)
+        if n != n || count < 0.0 || (n != js.num.INF && count > 9007199254740991.0) { fail rt.range_error("Invalid iterator limit") }
+        return Value.num(count)
+    }
+    if id != 9 && !rt.is_callable(x) { fail rt.type_error("Callback is not callable") }
+    x
+}
+
+priv fn iterator_helper(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let this = rt.this(a)
+    let x = rt.arg(a, 0)
+    if id == 0 {
+        if rt.new_target.is_undefined() || rt.new_target == rt.callee(a) { fail rt.type_error("Iterator is abstract") }
+        let p = rt.proto_from_new_target(P_ITERATOR)?
+        return rt.new_object_with(p, CLASS_OBJECT, 0)
+    }
+    if id == 1 {
+        let it = flattenable(mut rt, x, true)?
+        if ordinary_instance(mut rt, rt.proto(F_ITERATOR_LIB), it.object)? == TRUE { return it.object }
+        return rt.new_state_object(rt.proto(P_WRAP_ITERATOR), STATE_WRAP_ITERATOR, [it.object, it.next])
+    }
+    if id == 7 {
+        let list = rt.new_list(2 * a.argc + 1)
+        rt.list_set(list, 0, Value.raw(a.argc.to_u64()))
+        for i in 0u32..a.argc {
+            let item = rt.arg(a, i)
+            if !item.is_object() { fail rt.type_error("Expected iterable object") }
+            let method = rt.get_method(item, js.sym.AT_ITERATOR)?
+            if method.is_undefined() { fail rt.type_error("Expected iterable") }
+            rt.list_set(list, 1 + 2 * i, item)
+            rt.list_set(list, 2 + 2 * i, method)
+        }
+        return make_helper(mut rt, id, Iter { object: UNDEFINED, next: UNDEFINED }, Value.cell(list))
+    }
+    if id == 14 { return rt.proto(F_ITERATOR_LIB) }
+    if id == 16 { return rt.str("Iterator") }
+    if id == 15 || id == 17 {
+        if !this.is_object() || this == rt.proto(P_ITERATOR) { fail rt.type_error("Read-only property") }
+        let k = if id == 15 { js.sym.CONSTRUCTOR } else { js.sym.AT_TO_STRING_TAG }
+        if rt.get_own(this.ix(), k)?.is_some() { rt.set(this, k, x)? } else { rt.create(this, k, x)? }
+        return UNDEFINED
+    }
+    if id == 18 {
+        let f = rt.get_method(this, js.sym.RETURN)?
+        if !f.is_undefined() { let _ = rt.call(f, this, [])? }
+        return UNDEFINED
+    }
+    if id >= HELP_INCLUDES { return more_helpers(mut rt, id, this, x, rt.arg(a, 1))? }
+    if id >= 21 {
+        if !rt.is_state(this, STATE_WRAP_ITERATOR) { fail rt.type_error("Invalid wrapper receiver") }
+        let obj = rt.hidden(this, 1)
+        if id == 21 { return rt.call(rt.hidden(this, 2), obj, [])? }
+        let f = rt.get_method(obj, js.sym.RETURN)?
+        if f.is_undefined() { return rt.iter_result(UNDEFINED, true) }
+        return rt.call(f, obj, [])?
+    }
+    if id >= 19 { return helper_resume(mut rt, this, id == 20)? }
+    if !this.is_object() { fail rt.type_error("Expected an iterator object") }
+    let arg = helper_arg(mut rt, id, x) catch {
+        e => {
+            close_after_throw(mut rt, Iter { object: this, next: UNDEFINED })
+            fail e
+        }
+    }
+    let it = direct_iterator(mut rt, this)?
+    if id <= 6 { return make_helper(mut rt, id, it, arg) }
+    consume_iterator(mut rt, it, id, arg, if a.argc > 1 { rt.arg(a, 1) } else { EMPTY })?
+}
+
+priv fn consume_iterator(mut rt: Runtime, it: Iter, id: u32, cb: Value, initial: Value) -> Value fails { Throw } {
+    let acc = if id == 9 { rt.new_array([]) } else { initial }
+    let i: u64 = 0
+    for held in [it.object, it.next] { let _ = rt.push(held) }
+    let item = rt.push(UNDEFINED)
+    while rt.step(it)? is .Some(x) {
+        let idx = Value.uint(i)
+        i += 1
+        if id == 9 { rt.array_push(acc, x); continue }
+        if id == 8 && acc.is_empty() { acc = x; continue }
+        let v = try {
+            rt.put(item, x)
+            if id == 8 { rt.call_rooted(cb, UNDEFINED, [acc, x, idx])? } else { rt.call_rooted(cb, UNDEFINED, [x, idx])? }
+        } catch { e => { close_after_throw(mut rt, it); fail e } }
+        if id == 8 { acc = v }
+        if id >= 11 && rt.truthy(v) == (id != 12) {
+            rt.close_iter(it)?
+            return if id == 13 { x } else { Value.bool(id == 11) }
+        }
+    }
+    if id == 8 && acc.is_empty() { fail rt.type_error("Reduce of empty iterator with no initial value") }
+    if id <= 9 { return acc }
+    if id == 11 || id == 12 { return Value.bool(id == 12) }
+    UNDEFINED
+}
+
+/// Slots: kind, operation, outer record (2), callback/remaining/list,
+/// index, active flatMap or concat inner record (2), execution state.
+priv fn make_helper(mut rt: Runtime, id: u32, it: Iter, arg: Value) -> Value {
+    rt.new_state_object(rt.proto(P_ITERATOR_HELPER), STATE_ITERATOR_HELPER,
+        [Value.raw(id.to_u64()), it.object, it.next, arg, Value.uint(0), UNDEFINED, UNDEFINED, Value.raw(0)])
+}
+
+priv fn helper_resume(mut rt: Runtime, o: Value, closing: bool) -> Value fails { Throw } {
+    if !rt.is_state(o, STATE_ITERATOR_HELPER) { fail rt.type_error("Invalid iterator helper receiver") }
+    let state = rt.hidden(o, 8).bits
+    if state == 3 { return rt.iter_result(UNDEFINED, true) }
+    if state == 1 { fail rt.type_error("Iterator helper already running") }
+    rt.set_hidden(o, 8, Value.raw(if closing && state == 0 { 3 } else { 1 }))
+    let done = true
+    defer {
+        rt.set_hidden(o, 8, Value.raw(if done { 3 } else { 2 }))
+        if done { for i in 2u32..8 { rt.set_hidden(o, i, UNDEFINED) } }
+    }
+    let outer = Iter { object: rt.hidden(o, 2), next: rt.hidden(o, 3) }
+    if closing {
+        if rt.hidden(o, 1).ix() >= HELP_ZIP { zip_close(mut rt, rt.hidden(o, 4).ix())? }
+        let inner = Iter { object: rt.hidden(o, 6), next: rt.hidden(o, 7) }
+        if inner.object.is_object() {
+            rt.close_iter(inner) catch {
+                e => {
+                    if outer.object.is_object() { close_after_throw(mut rt, outer) }
+                    fail e
+                }
+            }
+        }
+        if outer.object.is_object() { rt.close_iter(outer)? }
+    } else if helper_advance(mut rt, o, outer)? is .Some(x) {
+        done = false
+        return rt.iter_result(x, false)
+    }
+    rt.iter_result(UNDEFINED, true)
+}
+
+priv fn helper_advance(mut rt: Runtime, o: Value, it: Iter) -> Option<Value> fails { Throw } {
+    let id = rt.hidden(o, 1).ix()
+    let arg = rt.hidden(o, 4)
+    if id >= HELP_ZIP {
+        return zip_next(mut rt, arg.ix(), id == HELP_KEYED) catch {
+            e => { zip_after_throw(mut rt, arg.ix()); fail e }
+        }
+    }
+    if id >= HELP_CHUNKS { return group_next(mut rt, o, it, id, arg.ix())? }
+    if id == 4 {
+        if arg.as_num() == 0.0 { rt.close_iter(it)?; return .None }
+        rt.set_hidden(o, 4, Value.num(arg.as_num() - 1.0))
+    } else if id == 5 {
+        let n = arg.as_num()
+        while n > 0.0 {
+            let step = rt.call(it.next, it.object, [])?
+            if !step.is_object() { fail rt.type_error("Iterator result must be an object") }
+            let finished = rt.get(step, js.sym.DONE)?
+            if rt.truthy(finished) { return .None }
+            n -= 1.0
+        }
+        rt.set_hidden(o, 4, Value.int(0))
+    }
+    loop {
+        let inner = Iter { object: rt.hidden(o, 6), next: rt.hidden(o, 7) }
+        if inner.object.is_object() {
+            let next = rt.step(inner) catch {
+                e => {
+                    if id == 6 { close_after_throw(mut rt, it) }
+                    fail e
+                }
+            }
+            if next.is_some() { return next }
+            rt.set_hidden(o, 6, UNDEFINED)
+            rt.set_hidden(o, 7, UNDEFINED)
+        }
+        let idx = rt.hidden(o, 5)
+        if id == 7 {
+            let list = arg.ix()
+            let i = idx.as_num().to_u32()
+            if i >= rt.list_get(list, 0).ix() { return .None }
+            let obj = rt.call(rt.list_get(list, 2 + 2 * i), rt.list_get(list, 1 + 2 * i), [])?
+            let record = direct_iterator(mut rt, obj)?
+            rt.set_hidden(o, 6, record.object)
+            rt.set_hidden(o, 7, record.next)
+            rt.set_hidden(o, 5, Value.uint(i.to_u64() + 1))
+            continue
+        }
+        let .Some(x) = rt.step(it)? else { return .None }
+        if id == 4 || id == 5 { return .Some(x) }
+        rt.set_hidden(o, 5, Value.num(idx.as_num() + 1.0))
+        try {
+            let v = rt.call(arg, UNDEFINED, [x, idx])?
+            if id == 2 { return .Some(v) }
+            if id == 3 && rt.truthy(v) { return .Some(x) }
+            if id == 6 {
+                let record = flattenable(mut rt, v, false)?
+                rt.set_hidden(o, 6, record.object)
+                rt.set_hidden(o, 7, record.next)
+            }
+        } catch { e => { close_after_throw(mut rt, it); fail e } }
+    }
+}
+
+/// IteratorClose with a throw completion: still look up and call return,
+/// but the initial throw wins over any error from closing.
+priv fn close_after_throw(mut rt: Runtime, it: Iter) {
+    rt.close_iter(it) catch { Throw { .. } => { return } }
+}

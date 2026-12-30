@@ -1,0 +1,132 @@
+namespace web
+
+/// Never use a document index alone as a control target: page navigation
+/// recycles those. The serial survives platform_reset and is scoped to Page.
+pub struct WorkerTarget {
+    pub serial: u64
+    pub doc: u32
+    pub owner: u32
+    pub url: str
+    pub name: str
+    pub shared: bool
+    pub paused: bool
+}
+
+pub fn Host.worker_targets(h: Host) -> Vec<WorkerTarget> {
+    let list: Vec<WorkerTarget> = []
+    for w in h.platform.workers {
+        if w.stopped { continue }
+        list.push(WorkerTarget { serial:w.serial, doc:w.doc, owner:w.owner, url:w.url.clone(), name:w.name.clone(), shared:w.shared, paused:w.paused })
+    }
+    list
+}
+
+pub fn Host.worker_document(h: Host, serial: u64) -> Option<u32> {
+    for w in h.platform.workers { if !w.stopped && w.serial == serial { return .Some(w.doc) } }
+    .None
+}
+
+pub fn Host.resume_worker(mut h: Host, serial: u64) -> bool {
+    for i in 0..h.platform.workers.len() {
+        if h.platform.workers[i].stopped || h.platform.workers[i].serial != serial { continue }
+        if !h.platform.workers[i].paused { return true }
+        h.platform.workers[i].paused = false
+        let doc = h.platform.workers[i].doc
+        let reg = h.platform.workers[i].service
+        if reg != NO_SLOT && !h.platform.workers[i].fetched {
+            h.platform.workers[i].fetched = true
+            service_ask(mut h,reg)
+        } else if reg != NO_SLOT { service_post(mut h,doc,ServiceJob { reg,op:0 }) }
+        else { post_worker(mut h,doc,WorkerMail { kind:.Start, worker:i.to_u32() }) }
+        return true
+    }
+    false
+}
+
+pub fn Host.stop_worker(mut h: Host, serial: u64) -> bool {
+    for i in 0..h.platform.workers.len() {
+        if !h.platform.workers[i].stopped && h.platform.workers[i].serial == serial {
+            retire_worker(mut h,i.to_u32())
+            return true
+        }
+    }
+    false
+}
+
+priv fn retire_worker(mut h: Host, ix: u32) {
+    if ix >= h.platform.workers.len() || h.platform.workers[ix].stopped { return }
+    h.platform.workers[ix].stopped = true
+    // Reclaim this realm at the next task boundary. A stopped worker is not
+    // history, and its heap may otherwise survive until the ordinary frame
+    // sweep threshold while serial replacements accumulate.
+    h.sweep_at = 0
+    let reg = h.platform.workers[ix].service
+    if reg < h.services.registrations.len() && h.services.registrations[reg].worker == ix {
+        // A debugger can stop a running worker without deleting the
+        // registration. The next controlled request may start a new one.
+        h.services.registrations[reg].worker = NO_SLOT
+        h.services.registrations[reg].doc = NO_SLOT
+    }
+    let doc = h.platform.workers[ix].doc
+    // Both held and scheduled mail own entries in the page-wide queue.
+    // Only discard mail addressed to this worker. A post to its owner may
+    // still be waiting for delivery when the worker calls close().
+    let ids = std.mem.take(mut h.platform.workers[ix].inbox)
+    for a in h.scheduler.alarms {
+        if a.doc == doc && a.kind is .Platform && a.handle >= 0x80000000 { ids.push(a.handle) }
+    }
+    h.scheduler.alarms.retain { a => a.doc != doc }
+    for id in ids {
+        if h.platform.mail.remove(id) is .Some(mail) { h.platform.mail_bytes -= mail_size(mail) }
+    }
+    if h.platform.workers[ix].fetch is .Some(id) { h.io.send(.Cancel(id)) }
+    h.platform.workers[ix].source = .None
+    for i in 0..h.platform.workers.len() {
+        if h.platform.workers[i].owner == doc { retire_worker(mut h,i.to_u32()) }
+    }
+}
+
+/// Initial loads go through the ordinary asynchronous loader and tap, not
+/// a synchronous io.next loop. A paused Fetch request must leave the page
+/// thread free to process the corresponding continueRequest command.
+priv const API_WORKER: u32 = 0x574F524B
+
+priv fn fetch_worker(mut h: Host, ix: u32) {
+    let w: view WorkerInfo = h.platform.workers[ix]
+    let credentials: net.Credentials = if w.module { match w.credentials { .Omit => .Omit, .Include => .Include, _ => .SameOrigin } } else { .SameOrigin }
+    let req = net.Request { url:w.url.clone(), dest:.Worker, mode:.SameOrigin, credentials,
+        referrer:"${w.origin}/", timeout_ms:5000 }
+    let id = h.fetch(move req,API_WORKER,ix)
+    h.platform.workers[ix].fetch = .Some(id)
+}
+
+priv fn worker_loaded(mut h: Host, ix: u32, move ev: net.Event) {
+    if ix >= h.platform.workers.len() || h.platform.workers[ix].stopped || h.platform.workers[ix].doc != h.at { return }
+    if h.platform.workers[ix].fetch is .Some(req) && event_id(ev) != req.raw { return }
+    match move ev {
+        .Head { head, .. } => {
+            let mime = essence(header(head,"content-type"))
+            let valid = head.status >= 200 && head.status < 300 && !head.opaque &&
+                fetch_origin(head.url) == h.platform.workers[ix].origin &&
+                worker_javascript(mime)
+            h.platform.workers[ix].valid = valid
+            if valid {
+                csp_document(mut h, head)
+                h.doc.url = head.url.clone()
+                h.platform.workers[ix].url = head.url.clone()
+            }
+            return
+        }
+        .Done { bytes, .. } => {
+            if h.platform.workers[ix].valid && bytes.len() <= 8388608 {
+                h.platform.workers[ix].source = .Some(std.text.from_utf8_lossy(bytes))
+            }
+        }
+        .Failed { .. } => ()
+        _ => return
+    }
+    h.platform.workers[ix].fetch = .None
+    h.platform.workers[ix].fetched = true
+    let doc = h.at
+    post_worker(mut h,doc,WorkerMail { kind:.Start, worker:ix })
+}

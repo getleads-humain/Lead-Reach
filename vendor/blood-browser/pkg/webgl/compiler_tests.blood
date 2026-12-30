@@ -1,0 +1,261 @@
+namespace webgl
+
+test "fragment quad: preprocessing, calls, swizzles, control flow and derivatives" {
+    let s = compile("""
+        #version 300 es
+        precision highp float;
+        #define TWICE(x) (2.*(x))
+        #if defined(GL_ES) && __VERSION__ >= 300
+        out vec4 result;
+        #endif
+        vec2 uv(vec2 x) {
+            for(int i=0; i<2; ++i) x += vec2(.5, .25);
+            return x;
+        }
+        void main() {
+            vec2 p = uv(gl_FragCoord.xy);
+            if(p.x < 2.) p.y = TWICE(p.y);
+            result = vec4(p, dFdx(p.x), 1.);
+        }
+        """,false)?
+    let m = machine(s)
+    let fuel: i64 = 50000
+    m.r[6] = std.simd.f32x4.from_array([0.5,1.5,0.5,1.5])
+    m.r[7] = std.simd.f32x4.from_array([0.5,0.5,1.5,1.5])
+    assert run(mut m,s,Textures {},mut fuel)
+    assert m.r[s.output].lane(0) == 1.5
+    assert m.r[s.output+1].lane(0) == 2.0
+    assert m.r[s.output+1].lane(1) == 1.0
+    assert m.r[s.output+2].lane(0) == 1.0
+}
+
+test "matrix vector product and bounded loop" {
+    let s = compile("attribute vec3 p; void main(){ gl_Position = mat4(2.0)*vec4(p,1.); }",true)?
+    let m = machine(s)
+    m.r[s.vars[0].v.at+1] = splat(3.0)
+    let fuel: i64 = 10000
+    assert run(mut m,s,Textures {},mut fuel)
+    assert m.r[3].lane(0) == 6.0
+    let bad = compile("void main(){while(true){} }",true)?
+    let stuck = machine(bad)
+    assert !run(mut stuck,bad,Textures {},mut fuel)
+}
+
+test "std140 matrices, packed scalars and named block instances" {
+    let v = compile("""
+        #version 300 es
+        layout(std140,column_major) uniform;
+        uniform Scene { vec3 x; float y; mat3 m; } scene;
+        void main(){gl_Position=vec4(scene.m*scene.x,scene.y);}
+        """,true)?
+    assert v.blocks.len() == 1
+    assert v.blocks[0].words == 16
+    let bytes: Vec<u8> = Vec.filled(64,0)
+    for i in [0u32,1,2,3,4,9,14] { bytes[i*4+2] = 128; bytes[i*4+3] = 63 }
+    load(mut v,1,bytes)
+    let m = machine(v)
+    let fuel: i64 = 10000
+    assert run(mut m,v,Textures {},mut fuel)
+    for i in 2..6 { assert m.r[i].lane(0) == 1.0 }
+}
+
+test "shader compiler: deterministic token mutations and bounded execution" {
+    let seed: u32 = 0x856afe
+    let source = "precision highp float;uniform vec3 tint;void main(){vec3 v=vec3(1.,.5,.1);for(int i=0;i<3;i++){v.xy+=sin(v.zx);}gl_FragColor=vec4(tint*v,1.);}"
+    let alphabet = " \t\n!#%&()*+,-./0123456789:;<=>?ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_abcdefghijklmnopqrstuvwxyz{|}~"
+    for j in 0..2000 {
+        let b = std.text.Builder.new()
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        let at = seed.to_u64()%source.len()
+        for i in 0..source.len() {
+            if i == at {
+                for n in 0..(seed.to_u64()%5+1) {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+                    b.push_byte(alphabet.byte(seed.to_u64()%alphabet.len())&127)
+                }
+            } else { b.push_byte(source.byte(i)&127) }
+        }
+        let text = b.finish()
+        if (try compile(text,false)) is .Ok(s) {
+            let m = machine(s)
+            let fuel: i64 = 5000
+            let _ = run(mut m,s,Textures {},mut fuel)
+        }
+    }
+}
+
+test "no implicit numeric conversion; break, continue, switch and scalar swizzle" {
+    assert (try compile("void main(){float v=1+1.0;}",true)).is_err()
+    assert (try compile("void main(){vec3 v=ivec3(1);}",true)).is_err()
+    let s = compile("""
+        struct Color { vec3 rgb; } tint = Color(vec3(0.,0.5,1.));
+        float selectChannel(int i){
+            switch(i){
+              case 0: return tint.rgb.x;
+              case 1: return tint.rgb.y;
+              default: return tint.rgb.z;
+            }
+        }
+        void main(){
+            float v=0.;
+            for (int i=0;i<5;i++){
+                if(i==0)continue;
+                if(i==3)break;
+                v+=selectChannel(i);
+            }
+            gl_FragColor=vec4(vec3(tint.rgb.y),v);
+        }
+        """,false)?
+    let m = machine(s)
+    let fuel: i64 = 5000
+    assert run(mut m,s,Textures {},mut fuel)
+    assert m.r[2].lane(0) == 0.5
+    assert m.r[5].lane(0) == 1.5
+}
+
+test "uniform locations address elements, not the next declaration" {
+    let v = Shader { vertex:true,source:"void main(){gl_Position=vec4(0.);}" }
+    let f = Shader { source:"uniform vec4 x[3], y[1];void main(){gl_FragColor=x[2]+y[0];}" }
+    compile_shader(mut v)
+    compile_shader(mut f)
+    let g = Context.new(Attributes { two:true },1,1)
+    g.shaders.push(move v)
+    g.shaders.push(move f)
+    g.programs.push(Program { vs:1,fs:2 })
+    link(mut g.programs[1],g.shaders)
+    g.program = 1
+    let a = Args { id:[1,0,0],text:"x[2]" }
+    let .New(_,id) = execute(mut g,"getUniformLocation",a) else { assert false; return }
+    a.text = "x[3]"
+    assert execute(mut g,"getUniformLocation",a) is .Null
+    let _ = execute(mut g,"uniform4fv",Args { id:[id,0,0],parent:1,values:[0.5,0.2,0.1,1.0,1.0,1.0,1.0,1.0] })
+    let s: view Stage = g.programs[1].fragment
+    let m = machine(s)
+    let fuel: i64 = 5000
+    assert run(mut m,s,Textures {},mut fuel)
+    assert m.r[2].lane(0) == 0.5
+    assert m.r[5].lane(0) == 1.0
+}
+
+test "matrix uniform transpose covers arrays, rectangular matrices, false, and WebGL1" {
+    let v = Shader { vertex:true,source:"void main(){gl_Position=vec4(0.);}" }
+    let f = Shader { source:"#version 300 es\nprecision highp float;uniform mat2 a[2];uniform mat2x3 b[2];uniform mat3x2 c;out vec4 o;void main(){o=vec4(a[1][0][1]+b[1][0][1]+c[0][1]);}" }
+    compile_shader(mut v)
+    compile_shader(mut f)
+    let g = Context.new(Attributes { two:true },1,1)
+    g.shaders.push(move v)
+    g.shaders.push(move f)
+    g.programs.push(Program { vs:1,fs:2 })
+    link(mut g.programs[1],g.shaders)
+    g.program = 1
+    let names = ["a","b","c"]
+    let sizes = [4u32,6,6]
+    for i in 0u32..names.len().to_u32() {
+        let .New(_,id) = execute(mut g,"getUniformLocation",Args { id:[1,0,0],text:names[i].clone() }) else { assert false; return }
+        let values: Vec<f64> = []
+        let count = if i < 2 { 2 } else { 1 }
+        for n in 0u32..sizes[i]*count { values.push((n+1).to_f64()) }
+        let e = uniform(mut g.programs[1],id,values,FLOAT,sizes[i],true)
+        assert e == 0
+        let e: view Entry = g.programs[1].uniforms[i]
+        let rows = e.n/cols(e.kind)
+        let seed: view Stage = g.programs[1].fragment
+        for n in 0u32..e.n*count {
+            let local = n%e.n
+            assert seed.seed[e.fs+n] == ((n-local+local/rows+(local%rows)*cols(e.kind)+1).to_f32())
+        }
+    }
+    let .New(_,id) = execute(mut g,"getUniformLocation",Args { id:[1,0,0],text:"c" }) else { assert false; return }
+    let e = uniform(mut g.programs[1],id,[1.0,2.0,3.0,4.0,5.0,6.0],FLOAT,6,false)
+    assert e == 0
+    let seed: view Stage = g.programs[1].fragment
+    for n in 0u32..6 { assert seed.seed[g.programs[1].uniforms[2].fs+n] == (n+1).to_f32() }
+
+    let one = Context.new(Attributes {},1,1)
+    one.shaders.push(Shader { vertex:true,source:"void main(){gl_Position=vec4(0.);}" })
+    one.shaders.push(Shader { source:"uniform mat2 m;void main(){gl_FragColor=vec4(m[0],0.,1.);}" })
+    compile_shader(mut one.shaders[1])
+    compile_shader(mut one.shaders[2])
+    one.programs.push(Program { vs:1,fs:2 })
+    link(mut one.programs[1],one.shaders)
+    one.program = 1
+    let .New(_,old) = execute(mut one,"getUniformLocation",Args { id:[1,0,0],text:"m" }) else { assert false; return }
+    let _ = execute(mut one,"uniformMatrix2fv",Args { id:[old,0,0],parent:1,values:[1.0,2.0,3.0,4.0],transpose:true })
+    assert one.error == 1281
+}
+
+test "array and matrix writes use the active invocation's index" {
+    let v = compile("""
+        #version 300 es
+        out vec4 color;
+        void main(){
+            vec3 colors[3];
+            for(int i=0;i<3;i++){colors[i]=vec3(float(i));}
+            int j=int(gl_FragCoord.x);
+            colors[j].y=5.;
+            mat2x3 m=mat2x3(1.);
+            m[1][1]=3.;
+            color=vec4(colors[0].y,colors[1].y,colors[2].z,m[1][1]);
+        }
+        """,false)?
+    let m = machine(v)
+    m.r[6] = std.simd.f32x4.from_array([0.5,1.5,0.5,1.5])
+    let fuel: i64 = 10000
+    assert run(mut m,v,Textures {},mut fuel)
+    assert m.r[v.output].lane(0) == 5.0
+    assert m.r[v.output].lane(1) == 0.0
+    assert m.r[v.output+1].lane(0) == 1.0
+    assert m.r[v.output+1].lane(1) == 5.0
+    assert m.r[v.output+2].lane(0) == 2.0
+    assert m.r[v.output+3].lane(1) == 3.0
+}
+
+test "block reflection preserves offsets, indices and unsigned invalid index" {
+    let v = Shader { vertex:true,source:"uniform Values { vec3 x; float y; mat3 m; } b;void main(){gl_Position=vec4(b.m*b.x,b.y);}" }
+    let f = Shader { source:"void main(){gl_FragColor=vec4(1.0);}" }
+    compile_shader(mut v)
+    compile_shader(mut f)
+    let g = Context.new(Attributes { two:true },1,1)
+    g.shaders.push(move v)
+    g.shaders.push(move f)
+    g.programs.push(Program { vs:1,fs:2 })
+    link(mut g.programs[1],g.shaders)
+    let a = Args { id:[1,0,0],text:"Absent" }
+    let .UInt(bad) = execute(mut g,"getUniformBlockIndex",a) else { assert false; return }
+    assert bad == 0xffffffff
+    a.u[2] = 0x8a40
+    let .Int(n) = execute(mut g,"getActiveUniformBlockParameter",a) else { assert false; return }
+    assert n == 64
+    a.u[2] = 0x8a43
+    let .Indices(items) = execute(mut g,"getActiveUniformBlockParameter",a) else { assert false; return }
+    assert items.len() == 3
+    a.values = [0.0,1.0,2.0]
+    a.u[2] = 0x8a3b
+    let .List(offsets,_) = execute(mut g,"getActiveUniforms",a) else { assert false; return }
+    assert offsets[1] == 12 && offsets[2] == 16
+}
+
+test "fragment uniform expressions run once per draw and varying branches still run per quad" {
+    let s = compile("""
+        precision highp float;
+        uniform float scale;
+        void main() {
+            float x = gl_FragCoord.x;
+            if (x > 1.) x += sqrt(scale * scale + 9.);
+            gl_FragColor = vec4(x);
+        }
+        """,false)?
+    assert s.per_draw > 0
+    let fuel: i64 = 50000
+    for scale in [4.0f32, 0.0f32] {
+        let m = machine(s)
+        m.r[s.vars[0].v.at] = splat(scale)
+        m.r[6] = splat(0.5)
+        assert run(mut m,s,Textures {},mut fuel)
+        assert m.r[s.output].lane(0) == 0.5
+        assert m.start == s.per_draw
+        m.r[6] = splat(2.0)
+        assert run(mut m,s,Textures {},mut fuel)
+        assert m.r[s.output].lane(0) == (if scale == 4.0 { 7.0 } else { 5.0 })
+    }
+}

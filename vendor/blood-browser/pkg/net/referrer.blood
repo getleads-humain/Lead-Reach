@@ -1,0 +1,53 @@
+/// Referrer calculation shared by the wire and synthetic document loads.
+namespace net
+
+pub fn valid_referrer_policy(rule: str) -> bool {
+    rule is "no-referrer" | "no-referrer-when-downgrade" | "same-origin" | "origin" | "strict-origin" | "origin-when-cross-origin" | "strict-origin-when-cross-origin" | "unsafe-url"
+}
+
+/// A policy list falls back to its last understood directive.
+pub fn response_referrer_policy(headers: Vec<Header>) -> str {
+    let policy = ""
+    for field in headers {
+        if field.name != "referrer-policy" { continue }
+        for item in field.value.split(",") {
+            let rule = lower(item.trim())
+            if valid_referrer_policy(rule) { policy = move rule }
+        }
+    }
+    policy
+}
+
+priv fn same_referrer_origin(a: std.url.Url, b: std.url.Url) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+/// `Referer` under `strict-origin-when-cross-origin`, the default policy. "" for none.
+pub fn referer_for(page: std.url.Url, url: std.url.Url) -> str {
+    if page.scheme != "http" && page.scheme != "https" { return "" }
+    if page.scheme == "https" && url.scheme != "https" && url.scheme != "wss" { return "" }
+    if same_referrer_origin(page, url) || (page.host == url.host && page.port == url.port && (url.scheme == "wss" || url.scheme == "ws")) {
+        let s = "${page.scheme}://${page.host}"
+        if page.port is .Some(p) { s.push(":$p") }
+        s.push(page.path)
+        if page.query is .Some(q) { s.push("?"); s.push(q) }
+        // Past this length only the origin is sent.
+        if s.len() <= 4096 { return s }
+    }
+    "${page.origin()}/"
+}
+
+pub fn policy_referer(policy: str, page: std.url.Url, target: std.url.Url) -> str {
+    if page.scheme != "http" && page.scheme != "https" { return "" }
+    let downgrade = page.scheme == "https" && target.scheme != "https"
+    match policy {
+        "no-referrer" => ""
+        "origin" => "${page.origin()}/"
+        "strict-origin" => if downgrade { "" } else { "${page.origin()}/" }
+        "same-origin" => if same_referrer_origin(page, target) { referer_for(page,page) } else { "" }
+        "origin-when-cross-origin" => if same_referrer_origin(page, target) { referer_for(page,page) } else { "${page.origin()}/" }
+        "no-referrer-when-downgrade" => if downgrade { "" } else { referer_for(page,page) }
+        "unsafe-url" => referer_for(page,page)
+        _ => referer_for(page,target)
+    }
+}

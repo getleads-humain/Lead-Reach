@@ -1,0 +1,19 @@
+namespace paint
+
+test "interpolate gradient endpoints in the declared space before rasterizing" {
+    let d = dom.Document.new()
+    let n = d.create_element("html")
+    d.append(d.root,n)
+    d.set_attr(n,base.atom.STYLE,"background:linear-gradient(in oklch, red, blue),linear-gradient(in srgb-linear, black, white)")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let s = st.pool[st.of_node[n.ix]]
+    assert s.bg_layers.len() == 2
+    for i in 0..2 {
+        let .Linear { stops, .. } = s.bg_layers[i].image else { assert false; return }
+        let samples = place_stops(st,stops,100.0)
+        let mid = samples[samples.len()/2].color
+        if i == 0 { assert mid.r > 170 && mid.b > 170 && mid.g < 5 }
+        else { assert mid.r == 188 && mid.g == 188 && mid.b == 188 }
+    }
+}

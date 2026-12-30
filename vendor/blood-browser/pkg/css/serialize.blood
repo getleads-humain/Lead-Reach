@@ -1,0 +1,375 @@
+namespace css
+
+priv fn color_text(c: base.Color) -> str {
+    let out = ""
+    push_color(mut out, c)
+    out
+}
+priv fn px_text(x: f32) -> str {
+    let out = num_text(x.to_f64())
+    out.push("px")
+    out
+}
+priv fn display_text(d: Display) -> str {
+    match d {
+        .Block => "block"
+        .Inline => "inline"
+        .InlineBlock => "inline-block"
+        .None => "none"
+        .Contents => "contents"
+        .FlowRoot => "flow-root"
+        .Flex => "flex"
+        .InlineFlex => "inline-flex"
+        .Grid => "grid"
+        .InlineGrid => "inline-grid"
+        .ListItem => "list-item"
+        .Table => "table"
+        .InlineTable => "inline-table"
+        .TableRowGroup => "table-row-group"
+        .TableHeaderGroup => "table-header-group"
+        .TableFooterGroup => "table-footer-group"
+        .TableRow => "table-row"
+        .TableCell => "table-cell"
+        .TableColumnGroup => "table-column-group"
+        .TableColumn => "table-column"
+        .TableCaption => "table-caption"
+        .Ruby => "ruby"
+        .RubyBase => "ruby-base"
+        .RubyText => "ruby-text"
+    }
+}
+priv fn overflow_text(o: Overflow) -> str {
+    match o { .Visible => "visible", .Hidden => "hidden", .Clip => "clip", .Scroll => "scroll", .Auto => "auto" }
+}
+priv fn long_text(s: Styles, id: u32, prop_id: u16) -> str {
+    let b = s.pool[id]
+    let t = s.texts[b.text]
+    let p = physical(prop_id, t.direction is .Rtl, t.writing_mode)
+    if p == 0 || p >= N_LONG { return "" }
+    if p >= prop.BORDER_TOP_WIDTH && p <= prop.BORDER_LEFT_WIDTH { return px_text(b.border[p - prop.BORDER_TOP_WIDTH].width / t.zoom) }
+    if p >= prop.BORDER_TOP_COLOR && p <= prop.BORDER_LEFT_COLOR { return resolved_color_text(s, id, p, b.border[p - prop.BORDER_TOP_COLOR].color) }
+    match p {
+        prop.Z_INDEX => return if b.z_index is .Some(level) { "$level" } else { "auto" }
+        prop.ORDER => return "${b.order}"
+        prop.COLOR => {
+            if id < s.resolved.len() && inherited(s, id, prop.COLOR) is .Some(Val.Wide(c)) { return val_text(Val.Wide(c)) }
+            return color_text(t.color)
+        }
+        prop.FONT_FAMILY => {
+            // A page may write the inner name too, but as a word.
+            if id < s.resolved.len() && inherited(s, id, p) is .Some(Val.Commas(xs)) && xs.len() == 1 && xs[0] is .Str(name) && name == STANDARD_FAMILY { return PROP_INITIAL[p].clone() }
+        }
+        prop.WEBKIT_WRITING_MODE => return long_text(s, id, prop.WRITING_MODE)
+        prop.WEBKIT_TEXT_DECORATIONS_IN_EFFECT => {
+            let lines = b.decoration.lines
+            let i = id
+            while i < s.resolved.len() {
+                let box = s.pool[i]
+                if box.display is .InlineBlock | .InlineTable || box.position is .Absolute | .Fixed { break }
+                i = s.resolved[i].parent
+                if i < s.pool.len() { lines |= s.pool[i].decoration.lines }
+            }
+            if lines == 0 { return "none" }
+            let parts: Vec<str> = []
+            if lines & 1 != 0 { parts.push("underline") }
+            if lines & 2 != 0 { parts.push("overline") }
+            if lines & 4 != 0 { parts.push("line-through") }
+            return std.text.join(parts, " ")
+        }
+        prop.BACKGROUND_COLOR => return resolved_color_text(s, id, p, b.background)
+        prop.TEXT_DECORATION_COLOR => return resolved_color_text(s, id, p, b.decoration.color)
+        prop.OUTLINE_COLOR => return resolved_color_text(s, id, p, b.outline.color)
+        prop.COLUMN_RULE_COLOR => return resolved_color_text(s, id, p, b.column_rule.color)
+        prop.WEBKIT_TEXT_FILL_COLOR => return resolved_color_text(s, id, p, t.fill ?? t.color)
+        prop.FONT_SIZE => return px_text(t.size)
+        prop.FONT_WEIGHT => return num_text(t.weight.to_f64())
+        prop.FONT_STRETCH => return "${num_text(t.stretch.to_f64())}%"
+        prop.LINE_HEIGHT => return if t.line_height is .Normal { "normal" } else { px_text(line_px(t)) }
+        prop.LETTER_SPACING => {
+            if t.relative_spacing.is_some() && transition_field(s, id, p) is .Some(v) { return val_text(v) }
+            return if t.letter_spacing == 0.0 { "normal" } else { px_text(t.letter_spacing) }
+        }
+        prop.WORD_SPACING => return px_text(t.word_spacing)
+        prop.DISPLAY => {
+            // The old flexible box is laid out as a flex container, but keeps its name. Clamped to a number of lines it's a block.
+            if b.display is .Flex | .InlineFlex && id < s.resolved.len() && read_field(s.resolved[id].props,p) is .Some(.Kw(k)) && k is kw.WEBKIT_BOX | kw.WEBKIT_INLINE_BOX {
+                if b.line_clamp > 0 && read_field(s.resolved[id].props,prop.WEBKIT_BOX_ORIENT) is .Some(.Kw(o)) && o is kw.VERTICAL | kw.BLOCK_AXIS { return if b.display is .Flex { "flow-root" } else { "inline-block" } }
+                return if b.display is .Flex { "-webkit-box" } else { "-webkit-inline-box" }
+            }
+            return display_text(b.display)
+        }
+        prop.CONTENT_VISIBILITY => {
+            // Used flags decide whether layout may skip the contents. CSSOM
+            // reports the resolved longhand even where that cannot happen.
+            if id < s.resolved.len() {
+                if read_field(s.resolved[id].props,p) is .Some(Val.Kw(k)) {
+                    if k == kw.AUTO { return "auto" }
+                    if k == kw.HIDDEN { return "hidden" }
+                }
+            }
+            if b.content_visibility_auto { return "auto" }
+            if b.content_visibility_hidden { return "hidden" }
+            return "visible"
+        }
+        prop.FILTER | prop.BACKDROP_FILTER => if id < s.resolved.len() && inherited(s, id, p) is .Some(v) {
+            // Bytes hold only sRGB: a wider colour is in the resolved value.
+            let cur = Paint { c: t.color }
+            if inherited(s, id, prop.COLOR) is .Some(Val.Wide(w)) { cur.wide = .Some(w) }
+            return val_text(settled_filter(v, ColorCtx { dark: t.dark, cur }))
+        }
+        prop.OVERFLOW_X => return overflow_text(b.overflow_x)
+        prop.OVERFLOW_Y => return overflow_text(b.overflow_y)
+        prop.BOX_SHADOW => return shadow_text(b.box_shadows, true)
+        prop.TEXT_SHADOW => return shadow_text(t.shadows, false)
+        prop.TRANSFORM => if matrix_text(s, id) is .Some(m) { return base.own(m) }
+        prop.OPACITY => return num_text(b.opacity.to_f64())
+        prop.TRANSLATE | prop.ROTATE | prop.SCALE => if id < s.resolved.len() && inherited(s, id, p) is .Some(v) && key(v) != kw.NONE {
+            return val_text(shortest(p, v))
+        }
+        _ => {}
+    }
+    if p is prop.MIN_WIDTH | prop.MIN_HEIGHT && id < s.resolved.len() {
+        let parent = s.resolved[id].parent
+        let auto = (p == prop.MIN_WIDTH && b.min_width is .Auto) || (p == prop.MIN_HEIGHT && b.min_height is .Auto)
+        // An absolutely positioned child of a flex box isn't one of its items.
+        if auto && (parent == NO_STYLE || b.position is .Absolute | .Fixed || !(s.pool[parent].display is .Flex | .InlineFlex | .Grid | .InlineGrid)) { return "0px" }
+    }
+    if id < s.resolved.len() && inherited(s, id, p) is .Some(v) {
+        // `proximity` is the initial strictness for scroll-snap-type. Computed
+        // values omit it, while `mandatory` remains explicit.
+        if p == prop.SCROLL_SNAP_TYPE && v is .Seq(parts) && parts.len() == 2 && parts[1] is .Kw(kw.PROXIMITY) {
+            return val_text(parts[0])
+        }
+        if p is prop.BACKGROUND_POSITION_X | prop.BACKGROUND_POSITION_Y { return axis_text(v) }
+        if p is prop.OUTLINE_WIDTH | prop.COLUMN_RULE_WIDTH { return px_text(scalar(v)) }
+        if key(v) == kw.CURRENTCOLOR { return resolved_color_text(s, id, p, t.color) }
+        // `currentcolor` in a gradient is inherited as such, but says its colour here.
+        if p is prop.BACKGROUND_IMAGE | prop.MASK_IMAGE | prop.BORDER_IMAGE_SOURCE | prop.LIST_STYLE_IMAGE {
+            // Bytes hold only sRGB: a wider colour is in the resolved value.
+            let cur = Paint { c: t.color }
+            if inherited(s, id, prop.COLOR) is .Some(Val.Wide(w)) { cur.wide = .Some(w) }
+            return val_text(painted(v, ColorCtx { dark: t.dark, cur }))
+        }
+        return val_text(v)
+    }
+    if PROP_INITIAL[p] == "rgb(0, 0, 0)" && PROP_NAMES[p].ends_with("-color") && !(p is prop.STOP_COLOR | prop.FLOOD_COLOR) { return resolved_color_text(s, id, p, t.color) }
+    PROP_INITIAL[p].clone()
+}
+priv fn short_text(s: Styles, id: u32, p: u16) -> str {
+    let t = s.texts[s.pool[id].text]
+    if p == prop.WHITE_SPACE {
+        return match t.white_space {
+            .Normal => "normal"
+            .Pre => "pre"
+            .PreWrap => "pre-wrap"
+            .PreLine => "pre-line"
+            .NoWrap => "nowrap"
+            .BreakSpaces => "break-spaces"
+        }
+    }
+    let sh = SHORTS[p - N_LOGICAL_END]
+    let parts: Vec<str> = []
+    for j in 0..sh.n { parts.push(long_text(s, id, SHORT_LONGS[sh.from + j])) }
+    if p == prop.TEXT_WRAP { return computed_short(p,parts) }
+    if sh.kind is .FontVariant {
+        parts.retain { x => x != "normal" }
+        if parts.is_empty() { return "normal" }
+    }
+    if sh.kind is .BorderImage && parts[0] == "none" {
+        let defaults = true
+        for j in 1..sh.n {
+            let item = SHORT_LONGS[sh.from + j]
+            if parts[j] != PROP_INITIAL[item] { defaults = false }
+        }
+        if defaults { return "none" }
+    }
+    if p == prop.TEXT_DECORATION {
+        let out: Vec<str> = [parts[0].clone()]
+        if parts[1] != "auto" { out.push(parts[1].clone()) }
+        if parts[2] != "solid" { out.push(parts[2].clone()) }
+        if s.pool[id].decoration.color != t.color { out.push(parts[3].clone()) }
+        return std.text.join(out, " ")
+    }
+    if sh.kind is .Box4 | .Radius {
+        if parts[3] == parts[1] {
+            parts.truncate(3)
+            if parts[0] == parts[2] {
+                parts.truncate(2)
+                if parts[0] == parts[1] { parts.truncate(1) }
+            }
+        }
+    }
+    if sh.kind is .Pair && parts[0] == parts[1] && p != prop.BORDER_SPACING { parts.truncate(1) }
+    if sh.kind is .Border {
+        for j in 3..12 { if parts[j] != parts[j % 3] { return "" } }
+        parts.truncate(3)
+    }
+    if sh.kind is .Both { parts.truncate(1) }
+    if sh.kind is .GridLines | .SlashPair { return std.text.join(parts, " / ") }
+    std.text.join(parts, " ")
+}
+
+/// Computed (not used) values: without a layout tree percentages and auto sizes stay unresolved.
+pub fn computed_text(styles: Styles, n: base.NodeId, pseudo: Pseudo, property: str) -> str {
+    if n.ix.to_u64() >= styles.of_node.len() { return "" }
+    let id = if pseudo is .None { styles.of_node[n.ix] } else { style_id(styles, n, pseudo) }
+    if id == NO_STYLE || id >= styles.pool.len() { return "" }
+    if property.starts_with("--") && id < styles.resolved.len() {
+        let owner = styles.resolved[id].var_source
+        let src = if owner == NO_STYLE { id } else { owner }
+        return if inherited_var(styles,src,property) is .Some(v) { base.own(v) } else { "" }
+    }
+    let p = prop_find(property)
+    if p >= N_LOGICAL_END { return short_text(styles, id, p) }
+    long_text(styles, id, p)
+}
+
+/// Filter functions with their defaults filled in, percentages as numbers, and a shadow's colour settled.
+priv fn settled_filter(v: Val, cc: ColorCtx) -> Val {
+    if v is .Seq(xs) { return .Seq([settled_filter(x, cc) for x in xs]) }
+    let .Fn { name, args } = v else { return v.clone() }
+    if name == kw.DROP_SHADOW {
+        let s = one_shadow(args, cc)
+        let color = settle_paint(.Kw(kw.CURRENTCOLOR), cc)
+        for x in args { if color_value(x) { color = settle_paint(x, cc) } }
+        let parts: Vec<Val> = [move color]
+        for x in [s.dx, s.dy, s.blur] { parts.push(.Dim { v: x.to_f64(), u: .Px }) }
+        return .Fn { name, args: move parts }
+    }
+    let full = filter_full(v)
+    if name is kw.GRAYSCALE | kw.INVERT | kw.SEPIA | kw.OPACITY && full is .Fn { args: ys, .. } && ys.len() == 1 && ys[0] is .Num(x) && x > 1.0 {
+        return .Fn { name, args: [Val.Num(1.0)] }
+    }
+    full
+}
+priv fn shadow_text(items: [Shadow], box: bool) -> str {
+    if items.is_empty() { return "none" }
+    let parts: Vec<str> = []
+    for item in items {
+        let row = color_text(item.color)
+        for v in [item.dx, item.dy, item.blur] { row.push(" "); row.push(px_text(v)) }
+        if box { row.push(" "); row.push(px_text(item.spread)) }
+        if item.inset { row.push(" inset") }
+        parts.push(move row)
+    }
+    std.text.join(parts, ", ")
+}
+priv fn radians(v: f32) -> f64 { v.to_f64() * std.f64.PI / 180.0 }
+
+/// `translate`, `rotate` or `scale` without the parts that say nothing, and percentages of `scale` as numbers.
+priv fn shortest(p: u16, v: Val) -> Val {
+    if p == prop.SCALE { return shortened(p, parts_of(p, v)) }
+    let .Seq(xs) = v else { return v.clone() }
+    if p == prop.TRANSLATE { return shortened(p, xs.clone()) }
+    if xs.len() == 2 && xs[0] is .Kw(kw.Z) { return xs[1].clone() }
+    // Three numbers for one of the axes, either way round.
+    if xs.len() != 4 { return v.clone() }
+    let .Dim { v: angle, u } = xs[3] else { return v.clone() }
+    let at: u64 = 3
+    for i in 0..3 {
+        if scalar(xs[i]) == 0.0 { continue }
+        if at != 3 { return v.clone() }
+        at = i
+    }
+    if at == 3 { return v.clone() }
+    let turn = Val.Dim { v: if scalar(xs[at]) < 0.0 { -angle } else { angle }, u }
+    if at == 2 { turn } else { .Seq([Val.Kw(if at == 0 { kw.X } else { kw.Y }), move turn]) }
+}
+
+/// Combine transform functions in list order before the transform-origin
+/// translation. Percentages use the border box, not the overflow rectangle.
+pub fn transform_matrix(s: Styles, ops: [TransformOp], width: f32, height: f32) -> base.Affine {
+    if spatial(ops) { return flat_matrix(spatial_matrix(s,ops,width,height)) }
+    let m = base.IDENTITY
+    for op in ops { m = m.mul(affine_step(s,op,width,height)) }
+    m
+}
+
+priv fn affine_step(s: Styles, op: TransformOp, width: f32, height: f32) -> base.Affine {
+    let step = base.IDENTITY
+    match op {
+        .Translate(x, y) => {
+            step.e = s.resolve(x, width)
+            step.f = s.resolve(y, height)
+        }
+        .Rotate(deg) => {
+            step.a = snap(std.f64.cos(radians(deg))).to_f32()
+            step.b = snap(std.f64.sin(radians(deg))).to_f32()
+            step.c = -step.b
+            step.d = step.a
+        }
+        .Scale(x, y) => { step.a = x; step.d = y }
+        .Skew(x, y) => { step.c = std.f64.tan(radians(x)).to_f32(); step.b = std.f64.tan(radians(y)).to_f32() }
+        .Matrix(x) => step = x
+        .Matrix3d(x) => step = flat_matrix(x)
+    }
+    step
+}
+
+/// How many functions at the start of a style's list come from `translate`, `rotate` and `scale`,
+/// which precede those of `transform` in the layout representation.
+pub fn separate_transforms(s: Styles, id: u32) -> u64 {
+    if id >= s.resolved.len() { return 0 }
+    let n: u64 = 0
+    for p in [prop.TRANSLATE, prop.ROTATE, prop.SCALE] {
+        if read_field(s.resolved[id].props, p) is .Some(v) && key(v) != kw.NONE { n += 1 }
+    }
+    std.num.min(n,s.pool[id].transform.len())
+}
+
+pub fn matrix3d_text(m: [f32;16]) -> str {
+    let fields: Vec<str> = []
+    for x in m { fields.push(num_text(x.to_f64())) }
+    let text = std.text.join(fields,", ")
+    "matrix3d(${text})"
+}
+
+/// Resolve the transform list only if all translations are absolute.
+priv fn matrix_text(s: Styles, id: u32) -> Option<str> {
+    if id >= s.resolved.len() { return .None }
+    let ops = s.pool[id].transform
+    let skip = separate_transforms(s,id)
+    if skip == ops.len() { return .None }
+    for i in skip..ops.len() {
+        if ops[i] is .Translate(x,y) && (!(x is .Px(_)) || !(y is .Px(_))) { return .None }
+    }
+    let list = ops.view_of()[skip..ops.len()]
+    if spatial(list) {
+        let v = spatial_matrix(s,list,0.0,0.0)
+        if !in_plane(v) { return .Some(matrix3d_text(v)) }
+    }
+    let m = transform_matrix(s,list,0.0,0.0)
+    let parts: Vec<str> = []
+    for x in [m.a, m.b, m.c, m.d, m.e, m.f] { parts.push(num_text(x.to_f64())) }
+    let out = "matrix("
+    out.push(std.text.join(parts, ", "))
+    out.push(")")
+    .Some(move out)
+}
+/// An image with the colours that depend on the element settled.
+priv fn painted(v: Val, cc: ColorCtx) -> Val {
+    if color_value(v) || v is .Kw(kw.CURRENTCOLOR) { return if has_context(v) { settle_paint(v, cc) } else { v.clone() } }
+    match v {
+        .Fn { name, args } => .Fn { name, args: [painted(x, cc) for x in args] }
+        .Seq(xs) => .Seq([painted(x, cc) for x in xs])
+        .Commas(xs) => .Commas([painted(x, cc) for x in xs])
+        _ => v.clone()
+    }
+}
+priv fn resolved_color_text(s: Styles, id: u32, p: u16, fallback: base.Color) -> str {
+    if id < s.resolved.len() {
+        if inherited(s, id, p) is .Some(v) {
+            if v is .Wide(_) { return val_text(v) }
+            if v is .Fn { name,.. } && name != kw.LIGHT_DARK && color_value(v) {
+                let t = s.texts[s.pool[id].text]
+                let paint = resolve_color(v,ColorCtx { dark:t.dark, cur:Paint { c:t.color } })
+                if paint.wide is .Some(w) { return val_text(Val.Wide(w)) }
+            }
+            if key(v) != kw.CURRENTCOLOR { return color_text(fallback) }
+        }
+        if p != prop.BACKGROUND_COLOR && inherited(s, id, prop.COLOR) is .Some(Val.Wide(w)) {
+            return val_text(Val.Wide(w))
+        }
+    }
+    color_text(fallback)
+}

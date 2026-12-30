@@ -1,0 +1,106 @@
+namespace css
+
+/// The size keyword is legal only inside the calculation (not the basis).
+/// Keep the basis and the expression separate: percentages in the latter
+/// use the containing block, not the intrinsic size.
+priv fn parse_size(s: Src, p: u16, mut i: u32, stop: u32, depth: u32) -> Option<Val> {
+    if depth > 16 || i >= stop { return .None }
+    let close = skip_one(s,i,stop)
+    let end = inner_end(s,close)
+    i += 1
+    skip_ws(s,mut i,end)
+    if i >= end { return .None }
+    let any = false
+    let basis = Val.Kw(0)
+    if s.toks[i].kind is .Ident {
+        let k = tok_kw(s,i)
+        if tok_is(s,i,"any") {
+            any = true
+            basis = .Ident("any")
+        } else if k is kw.STRETCH | kw.MIN_CONTENT | kw.MAX_CONTENT | kw.FIT_CONTENT ||
+            (k == kw.AUTO && !(p is prop.MAX_WIDTH | prop.MAX_HEIGHT)) || (k == kw.CONTENT && p == prop.FLEX_BASIS) {
+            basis = .Kw(k)
+        } else { return .None }
+        i += 1
+    } else if s.toks[i].kind is .Func && tok_kw(s,i) == kw.CALC_SIZE {
+        basis = parse_size(s,p,mut i,end,depth+1)?
+    } else {
+        let v = math_sum(s,mut i,end,depth+1,false)?
+        if !type_fits(v,M_LEN | M_PCT) { return .None }
+        basis = .Calc(simplify(move v))
+    }
+    if !eat_comma(s,mut i,end) { return .None }
+    let formula = tokenize(span_text(s,i,end))
+    formula.size_math = !any
+    let j: u32 = 0
+    let z = end_of(formula)
+    let result = math_sum(formula,mut j,z,depth+1,false)?
+    skip_ws(formula,mut j,z)
+    if j != z || !type_fits(result,M_LEN | M_PCT) { return .None }
+    i = close
+    .Some(Val.Fn { name:kw.CALC_SIZE, args:[move basis,.Comma,.Calc(simplify(move result))] })
+}
+
+priv fn size_dimension(mut st: Styles, args: [Val]) -> Dim {
+    if args.len() != 3 { return Dim.Auto }
+    let basis = if args[0] is .Ident(_) { Dim.Len(.Px(0.0)) } else { dimension(mut st,args[0]) }
+    let formula: Calc = match args[2] {
+        .Calc(c) => c.clone()
+        .Dim { v,u } => .Dim { v,u }
+        _ => return Dim.Auto
+    }
+    .Len(.Expr(expr(mut st,LenExpr.Sized { basis,formula:move formula })))
+}
+
+priv fn size_math(c: Calc, basis: f64, whole: f64) -> f64 {
+    match c {
+        .Kw(kw.SIZE) => basis
+        .Kw(_) => 0.0
+        .Dim { v,u:.Pct } => v * whole / 100.0
+        .Dim { v,.. } | .Num(v) => v
+        .Inv(x) => 1.0 / size_math(x,basis,whole)
+        .Sum(xs) => {
+            let v: f64 = 0.0
+            for x in xs { v += size_math(x,basis,whole) }
+            v
+        }
+        .Prod(xs) => {
+            let v: f64 = 1.0
+            for x in xs { v *= size_math(x,basis,whole) }
+            v
+        }
+        .Fn { name,args } => {
+            let method = kw.NEAREST
+            let values: Vec<f64> = []
+            for x in args {
+                if name == kw.ROUND && x is .Kw(k) && k != kw.SIZE { method = k }
+                else { values.push(size_math(x,basis,whole)) }
+            }
+            apply_fn(name,method,values,false) ?? 0.0
+        }
+    }
+}
+
+/// Layout obtains an intrinsic basis without constructing another expression.
+pub fn Styles.size_basis(st: Styles, d: Dim) -> Option<Dim> {
+    let at = d
+    let found = false
+    while at is .Len(Len.Expr(i)) {
+        let .Sized { basis,.. } = st.exprs[i] else { break }
+        found = true
+        at = basis
+    }
+    if found { .Some(at) } else { .None }
+}
+pub fn Styles.used_size(st: Styles, d: Dim, whole: f32, intrinsic: f32) -> f32 {
+    if d is .Len(l) {
+        if l is .Expr(i) && st.exprs[i] is .Sized { basis,formula } {
+            let n = st.used_size(basis,whole,intrinsic)
+            let v = size_math(formula,n.to_f64(),if whole.is_nan() { 0.0 } else { whole.to_f64() })
+            return if v.is_nan() { std.f32.NAN } else { std.num.max(bounded(v),0.0) }
+        }
+        let v = st.resolve(l,whole)
+        return if v.is_nan() { intrinsic } else { v }
+    }
+    intrinsic
+}

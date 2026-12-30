@@ -1,0 +1,44 @@
+namespace web
+
+test "forms: a javascript: action runs as a task, unless the submission is refused" {
+    let p = input_page("<script>var L=[]</script><form id=f method=post action='javascript:L.push(1);void 0'><button id=c formaction='javascript:L.push(2);void 0'>x</button></form>")?
+    defer p.close()
+    let _ = p.evaluate("f.submit();c.click();L.push(0)")?
+    p.wait_for_function("L.length===3", 1500)?
+    assert p.evaluate("L.join()")? == "\"0,1,2\""
+    let _ = p.evaluate("f.onsubmit=()=>false;c.click()")?
+    let _ = p.evaluate("new Promise(r=>setTimeout(r,30))")?
+    assert p.evaluate("L.length")? == "3"
+}
+
+test "links: xlink:href from markup is an address, a plain attribute of that name isn't" {
+    let p = input_page("<script>var L=[]</script><svg><a xlink:href='javascript:L.push(1);void 0'><text id=c>x</text></a><a id=b><text id=t>y</text></a></svg>")?
+    defer p.close()
+    let _ = p.evaluate("b.setAttribute('xlink:href','javascript:L.push(2);void 0');for(const e of [t,c])e.dispatchEvent(new MouseEvent('click',{bubbles:true}))")?
+    p.wait_for_function("L.length>0", 1500)?
+    assert p.evaluate("L.join()")? == "\"1\""
+}
+
+/// What the page wrote to `L` after its form was submitted, and a little later.
+priv fn after_submit(body: str) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("<script>var L=[]</script>$body")?
+    defer p.close()
+    let _ = p.evaluate("(document.forms[0]||frames[0].document.forms[0]).submit();new Promise(r=>setTimeout(r,60))")?
+    p.evaluate("L.join()")?
+}
+
+test "forms: form-action and the target's script policy refuse a javascript: action" {
+    let form = "<form action='javascript:top.L.push(1);void 0'></form>"
+    assert after_submit(form)? == "\"1\""
+    assert after_submit("<meta http-equiv=content-security-policy content=\"form-action 'none'\">$form")? == "\"\""
+    let named = "<form target=f action='javascript:top.L.push(self.name);void 0'></form>"
+    assert after_submit("$named<iframe name=f srcdoc='<p>'></iframe>")? == "\"f\""
+    assert after_submit("$named<iframe name=f srcdoc=\"<meta http-equiv=content-security-policy content='script-src https:'>\"></iframe>")? == "\"\""
+    assert after_submit("$named<iframe name=f sandbox=allow-same-origin srcdoc='<p>'></iframe>")? == "\"\""
+}
+
+test "forms: a frame without scripts can't run them in its parent" {
+    let inner = "<form target=_parent action='javascript:L.push(1);void 0'></form>"
+    assert after_submit("<iframe sandbox='allow-same-origin allow-forms allow-scripts allow-top-navigation' srcdoc=\"$inner\"></iframe>")? == "\"1\""
+    assert after_submit("<iframe sandbox='allow-same-origin allow-forms allow-top-navigation' srcdoc=\"$inner\"></iframe>")? == "\"\""
+}

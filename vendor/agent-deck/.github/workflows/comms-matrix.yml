@@ -1,0 +1,64 @@
+name: Comms matrix
+
+on:
+  workflow_call:
+    inputs:
+      # When true a failing rig leg is reported as a warning instead of
+      # failing the caller (go-test.yml runs this leg as advisory).
+      advisory:
+        type: boolean
+        default: false
+        required: false
+  workflow_dispatch:
+    inputs:
+      advisory:
+        type: boolean
+        default: false
+        required: false
+  # Nightly run (post-tag CI queue): PRs run the rig only when it changes,
+  # so this catches product changes that break it. A schedule run has no
+  # inputs, so inputs.advisory is null there: compare it with == true
+  # below (a bare null in continue-on-error is a template error), and a
+  # failing leg turns this run red.
+  schedule: [{ cron: '0 2 * * *' }]
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: Comms (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [claude, codex, others, failures]
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Run isolated local and SSH rig
+        id: rig
+        continue-on-error: ${{ inputs.advisory == true }}
+        run: bash tests/comms_matrix/run.sh "${{ matrix.group }}" "$RUNNER_TEMP/comms-${{ matrix.group }}"
+      - name: Report advisory failure
+        if: always() && inputs.advisory == true && steps.rig.outcome == 'failure'
+        run: |
+          echo "::warning::Comms matrix leg failed (advisory)"
+          echo "Comms matrix leg (${{ matrix.group }}) failed; advisory, so the caller stays green." >> "$GITHUB_STEP_SUMMARY"
+      - name: Summarize target gaps
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/comms-${{ matrix.group }}/summary.md" ]; then
+            cat "$RUNNER_TEMP/comms-${{ matrix.group }}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain matrix observations and cleanup receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: comms-${{ matrix.group }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/comms-${{ matrix.group }}
+          if-no-files-found: error
+          retention-days: 7

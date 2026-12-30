@@ -1,0 +1,35 @@
+/// A Mac data-fork suitcase is a resource file. Look up only the 'sfnt'
+/// resources: unlike a TTC their table offsets are relative to each face.
+/// Keep offsets in the original file so lazy reloads need no conversion.
+namespace fonts
+
+priv fn dfont_offsets(d: [u8]) -> Vec<u64> {
+    let offsets: Vec<u64> = []
+    let data = off32(d, 0)
+    let map = off32(d, 4)
+    let end = data + off32(d, 8)
+    let limit = map + off32(d, 12)
+    if data < 16 || end > d.len() || map < 16 || map + 28 > limit || limit > d.len() { return [] }
+    let types = map + off16(d, map + 24)
+    let count = off16(d, types) + 1
+    if types < map + 28 || count > 4096 || types + 2 + count * 8 > limit { return [] }
+    for i in 0..count {
+        let row = types + 2 + i * 8
+        if rd32(d, row) != tag4("sfnt") { continue }
+        let refs = types + off16(d, row + 6)
+        let n = off16(d, row + 4) + 1
+        if n > 256 || refs + 12 * n > limit { return [] }
+        for j in 0..n {
+            // Attribute byte, then a 24-bit offset to a length-prefixed resource.
+            let p = data + rd24(d, refs + j * 12 + 5).to_u64()
+            let at = p + 4
+            let size = off32(d, p)
+            if size < 12 || at + size > end || !sfnt_flavor(rd32(d, at)) { continue }
+            let tables = off16(d, at + 4)
+            if tables > 4096 || 12 + tables * 16 > size { continue }
+            if !offsets.contains(at) { offsets.push(at) }
+        }
+        break
+    }
+    offsets
+}

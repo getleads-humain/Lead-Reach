@@ -1,0 +1,103 @@
+namespace css
+
+/// HTML's signed font sizes are relative to 3, not to the inherited CSS
+/// font size. Clamp while reading so even arbitrarily long sizes are safe.
+priv fn legacy_font_size(raw: str) -> u32 {
+    let v = raw.trim_view()
+    let minus = v.starts_with("-")
+    let signed = minus || v.starts_with("+")
+    let i: u64 = if signed { 1 } else { 0 }
+    let start = i
+    let size: i32 = 0
+    while i < v.len() && v.byte(i) >= '0' && v.byte(i) <= '9' {
+        size = std.num.min(10, size * 10 + v.byte(i).to_i32() - 48)
+        i += 1
+    }
+    if i == start { return 0 }
+    if signed { size = if minus { 3 - size } else { 3 + size } }
+    let pixels: [u32;7] = [10,13,16,18,24,32,48]
+    pixels[std.num.clamp(size,1,7).to_u32() - 1]
+}
+
+priv fn legacy_spacing(d: dom.Document, n: base.NodeId, name: base.Atom, mut src: str, horizontal: bool) {
+    let .Some(raw) = d.attr(n, name) else { return }
+    let px = std.num.parse_u64(raw.trim_view()) ?? std.u64.MAX
+    if px > 2147483647 { return }
+    if horizontal { src.push("margin-left:${px}px;margin-right:${px}px;") }
+    else { src.push("margin-top:${px}px;margin-bottom:${px}px;") }
+}
+
+priv fn in_list(d: dom.Document, n: base.NodeId) -> bool {
+    let at = d.at(n).parent
+    while at.is_some() {
+        let tag = d.at(at).name
+        if tag == base.atom.UL || tag == base.atom.OL || tag == base.atom.MENU || tag == base.atom.DIR { return true }
+        at = d.at(at).parent
+    }
+    false
+}
+
+priv fn legacy_hints(d: dom.Document, n: base.NodeId, mut src: str) {
+    let tag = d.at(n).name
+    if d.quirks is .Yes {
+        if tag == base.atom.TABLE { src.push("font-size:medium;font-weight:normal;font-style:normal;font-variant:normal;line-height:normal;white-space:normal;text-align:start;") }
+        if tag == base.atom.FORM { src.push("margin-block-end:1em;") }
+        // An item without a list has its mark inside.
+        if tag == base.atom.LI && !in_list(d, n) { src.push("list-style-position:inside;") }
+        if tag == base.atom.INPUT || tag == base.atom.TEXTAREA { src.push("box-sizing:border-box;") }
+    }
+    if (tag == base.atom.BODY || tag == base.atom.TABLE || table_part(d.atoms.text(tag))) &&
+        d.attr(n, base.atom.BACKGROUND) is .Some(url) && url.trim_view() != "" {
+        src.push("background-image:url(")
+        push_quoted(mut src, url.trim_view())
+        src.push(");")
+    }
+    if tag == base.atom.HR {
+        if d.attr(n, base.atom.ALIGN) is .Some(align) {
+            if eq_lower(align, "left") { src.push("margin-left:0;margin-right:auto;") }
+            if eq_lower(align, "right") { src.push("margin-left:auto;margin-right:0;") }
+        }
+        if d.attr(n, base.atom.COLOR) is .Some(v) {
+            src.push("border-style:solid;")
+            push_legacy_color(mut src, "border-color", v)
+            push_legacy_color(mut src, "background-color", v)
+        } else if d.has_attr(n, base.atom.NOSHADE) { src.push("border-style:solid;background-color:currentcolor;") }
+        if d.attr(n, base.atom.SIZE) is .Some(raw) {
+            let size = std.num.parse_u64(raw.trim_view()) ?? std.u64.MAX
+            if size < 2 { src.push("border-bottom-width:0;") }
+            else if size <= 2147483647 { src.push("height:${size - 2}px;") }
+        }
+    } else if tag == base.atom.FONT {
+        if d.attr(n, base.atom.SIZE) is .Some(raw) {
+            let px = legacy_font_size(raw)
+            if px > 0 { src.push("font-size:${px}px;") }
+        }
+    } else if tag == base.atom.BODY {
+        legacy_spacing(d, n, if d.has_attr(n, base.atom.MARGINWIDTH) { base.atom.MARGINWIDTH } else { base.atom.LEFTMARGIN }, mut src, true)
+        legacy_spacing(d, n, if d.has_attr(n, base.atom.MARGINHEIGHT) { base.atom.MARGINHEIGHT } else { base.atom.TOPMARGIN }, mut src, false)
+        if d.attr(n, base.atom.TEXT) is .Some(v) { push_legacy_color(mut src, "color", v) }
+    } else if tag == base.atom.IMG || tag == base.atom.INPUT || tag == base.atom.OBJECT || tag == base.atom.EMBED || d.atoms.text(tag) == "marquee" {
+        legacy_spacing(d, n, base.atom.HSPACE, mut src, true)
+        legacy_spacing(d, n, base.atom.VSPACE, mut src, false)
+    } else if tag == base.atom.BR {
+        if d.attr(n, base.atom.CLEAR) is .Some(v) {
+            let k = to_lower(v)
+            if k == "all" { src.push("clear:both;") }
+            if k == "left" || k == "right" || k == "both" { src.push("clear:$k;") }
+        }
+    } else if tag == base.atom.OL || tag == base.atom.UL || tag == base.atom.LI {
+        if d.attr(n, base.atom.TYPE) is .Some(v) {
+            if tag != base.atom.UL {
+                if v == "A" { src.push("list-style-type:upper-alpha;") }
+                if v == "a" { src.push("list-style-type:lower-alpha;") }
+                if v == "I" { src.push("list-style-type:upper-roman;") }
+                if v == "i" { src.push("list-style-type:lower-roman;") }
+                if v == "1" { src.push("list-style-type:decimal;") }
+            }
+            if tag != base.atom.OL {
+                let k = to_lower(v)
+                if k == "circle" || k == "disc" || k == "square" { src.push("list-style-type:$k;") }
+            }
+        }
+    }
+}

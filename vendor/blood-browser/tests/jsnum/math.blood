@@ -1,0 +1,46 @@
+namespace jsnum
+
+fn math_case(c: Case, op: str, mut out: std.bytes.Bytes) -> bool {
+    if op == "sum" || op == "hypot" {
+        let xs: Vec<f64> = []
+        for i in 1..c.words.len() { xs.push(c.num(i)) }
+        if op == "hypot" {
+            put_num(mut out, js.num.hypot(xs))
+            return true
+        }
+        let s = js.num.ExactSum.new()
+        for x in xs { s.add(x) }
+        put_num(mut out, s.value())
+        return true
+    }
+    let x = c.num(1)
+    let r = match op {
+        "exp" => js.num.exp(x)
+        "expm1" => js.num.expm1(x)
+        "log" => js.num.log(x)
+        "log1p" => js.num.log1p(x)
+        "log2" => js.num.log2(x)
+        "log10" => js.num.log10(x)
+        "cbrt" => js.num.cbrt(x)
+        "sinh" => js.num.sinh(x)
+        "cosh" => js.num.cosh(x)
+        "tanh" => js.num.tanh(x)
+        "asinh" => js.num.asinh(x)
+        "acosh" => js.num.acosh(x)
+        "atanh" => js.num.atanh(x)
+        "asin" => js.num.asin(x)
+        "acos" => js.num.acos(x)
+        "atan" => js.num.atan(x)
+        "sin" => js.num.sin(x)
+        "cos" => js.num.cos(x)
+        "tan" => js.num.tan(x)
+        "round" => js.num.round(x)
+        "fround" => js.num.fround(x)
+        "f16round" => js.num.f16round(x)
+        "atan2" => js.num.atan2(x, c.num(2))
+        "pow" => js.num.pow(x, c.num(2))
+        _ => return false
+    }
+    put_num(mut out, r)
+    true
+}

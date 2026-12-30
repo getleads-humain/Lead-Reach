@@ -1,0 +1,56 @@
+/// Structured clone is two-phase: getters can throw, resize the source canvas,
+/// acquire a context or close the source bitmap. Nothing is detached until
+/// the entire message has been read and every transfer has been revalidated.
+namespace web
+
+priv fn cv_clone(mut rt: js.Runtime, r: Ref, mut seen: Map<u32,js.Value>, depth: u32) -> js.Value fails { js.Throw } {
+    if r.cls == CLS_IMAGE_DATA {
+        let d = rt.host.slots.image_data.at[r.ix]
+        d.bytes = clone_part(mut rt,d.bytes,mut seen,depth+1)?
+        let id = add_image_data(mut rt,move d)
+        return wrap_image_data(mut rt,id)
+    }
+    if r.cls == CLS_IMAGE_BITMAP {
+        cv_transferable(rt,r) catch { NotFound {} => fail clone_error(mut rt) }
+        let src = rt.host.slots.image_bitmap.at[r.ix].clone()
+        rt.charge(src.bm.px.len())
+        let id = add_image_bitmap(mut rt,move src)
+        return wrap_image_bitmap(mut rt,id)
+    }
+    fail clone_error(mut rt)
+}
+
+priv fn cv_transferable(rt: js.Runtime, r: Ref) fails { NotFound } {
+    if r.cls == CLS_IMAGE_BITMAP {
+        let b: view ImageBitmap = rt.host.slots.image_bitmap.at[r.ix]
+        if b.tainted || b.bm.w == 0 { fail NotFound {} }
+    } else {
+        let c: view OffscreenCanvas = rt.host.slots.offscreen_canvas.at[r.ix]
+        if c.detached || c.context.is_object() { fail NotFound {} }
+    }
+}
+
+priv fn cv_transfer_target(mut rt: js.Runtime, r: Ref) -> js.Value fails { js.Throw } {
+    cv_transferable(rt,r) catch { NotFound {} => fail clone_error(mut rt) }
+    if r.cls == CLS_IMAGE_BITMAP {
+        let slot = add_image_bitmap(mut rt,ImageBitmap {})
+        return wrap_image_bitmap(mut rt,slot)
+    }
+    let slot = add_offscreen_canvas(mut rt,OffscreenCanvas {})
+    wrap_offscreen_canvas(mut rt,slot)
+}
+
+priv fn cv_detach(mut rt: js.Runtime, r: Ref, value: js.Value) {
+    let dst = unwrap(rt,value)
+    if r.cls == CLS_IMAGE_BITMAP {
+        let b = std.mem.replace(mut rt.host.slots.image_bitmap.at[r.ix], ImageBitmap {})
+        rt.host.slots.image_bitmap.at[dst.ix] = move b
+    } else {
+        let c = std.mem.replace(mut rt.host.slots.offscreen_canvas.at[r.ix], OffscreenCanvas { detached:true })
+        if c.placeholder is .Some(k) {
+            rt.host.canvases.placeholders.insert(k,Handle { ix:dst.ix })
+            let _ = rt.root(value)
+        }
+        rt.host.slots.offscreen_canvas.at[dst.ix] = move c
+    }
+}

@@ -1,0 +1,257 @@
+namespace js
+
+priv fn ic_local_digits(s: str, nu: str) -> str {
+    if nu == "latn" || nu == "" { return base.own(s) }
+    let zero = std.num.parse_u64(IC_ZERO.split(" ").get(ic_index(IC_NUMBERINGSYSTEM,nu)) ?? "48") ?? 48
+    let han: [u32;10] = [0x3007,0x4e00,0x4e8c,0x4e09,0x56db,0x4e94,0x516d,0x4e03,0x516b,0x4e5d]
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        if c >= '0' && c <= '9' {
+            let d = c-'0'
+            let _ = out.push_scalar(if nu == "hanidec" { han[d] } else { zero.to_u32()+d })
+        } else { let _ = out.push_scalar(c) }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn ic_magnitude(c: IC, power: i64) -> (i64,str) {
+    let n = ic(c,"notation")
+    if n == "scientific" { return (power,"") }
+    if n == "engineering" { return (power-(power%3+3)%3,"") }
+    if n == "compact" && power >= 3 {
+        let index = std.num.min(power-3,12).to_u64()
+        if ic(c,"compactDisplay") == "long" { index += 13 }
+        let spec = ic_compact(c.id).split("|")[index].clone()
+        if spec != "" {
+            let i: u64 = 0
+            while i < spec.len() && spec.byte(i) >= '0' && spec.byte(i) <= '9' { i += 1 }
+            return (std.num.parse_i64(spec[..i]) ?? 0,base.own(spec[i..]))
+        }
+    }
+    (0,"")
+}
+
+priv fn ic_mantissa(mut out: Vec<ICPart>, c: IC, p: Vec<str>, r: ICRounded) {
+    let g = ic(c,"useGrouping")
+    let nu = ic(c,"numberingSystem")
+    let arab = nu == "arab" || nu == "arabext"
+    let latin = nu == "latn" && (p[0] == "arab" || p[0] == "arabext")
+    let min: u64 = if g == "min2" || g == "auto" && p[5] == "2" { 5 } else { 4 }
+    let group: u64 = if p[4] == "2" { 2 } else { 3 }
+    let start: u64 = 0
+    let n = r.whole.len()
+    let separator = if arab { "٬" } else if latin { "," } else { p[2].clone() }
+    if g != "false" && n >= min {
+        for i in 1..=n-3 {
+            if (n-3-i)%group == 0 {
+                ic_add(mut out,"integer",ic_local_digits(r.whole[start..i],nu))
+                ic_add(mut out,"group",separator)
+                start = i
+            }
+        }
+    }
+    ic_add(mut out,"integer",ic_local_digits(r.whole[start..],nu))
+    if r.fraction != "" {
+        ic_add(mut out,"decimal",if arab { "٫" } else if latin { "." } else { p[1].clone() })
+        ic_add(mut out,"fraction",ic_local_digits(r.fraction,nu))
+    }
+}
+
+priv fn ic_label(mut out: Vec<ICPart>, kind: str, s: str) {
+    let leading: u64 = 0
+    let trailing = s.len()
+    while leading < trailing && js.num.is_space(std.text.decode_char(s,leading).c) {
+        leading += 1
+        while leading < trailing && !s.is_char_boundary(leading) { leading += 1 }
+    }
+    while trailing > leading {
+        let prev = s.floor_char_boundary(trailing-1)
+        if !js.num.is_space(std.text.decode_char(s,prev).c) { break }
+        trailing = prev
+    }
+    ic_add(mut out,"literal",s[..leading])
+    ic_add(mut out,kind,s[leading..trailing])
+    ic_add(mut out,"literal",s[trailing..])
+}
+
+priv fn ic_wrap(move inner: Vec<ICPart>, spec: str, kind: str) -> Vec<ICPart> {
+    if spec == "" { return inner }
+    let out: Vec<ICPart> = []
+    let i = spec.find("#") ?? spec.len()
+    ic_label(mut out,kind,spec[..i])
+    if i < spec.len() {
+        out.append_move(move inner)
+        ic_label(mut out,kind,spec[i+1..])
+    }
+    out
+}
+
+priv fn ic_unit_pattern(c: IC, unit: str, width: str, cat: str) -> str {
+    let ix = ic_index(IC_UNITS,unit)
+    if ix == 9999 {
+        let pair = unit.split("-per-")
+        if pair.len() != 2 { return "# $unit" }
+        let a = ic_unit_pattern(c,pair[0],width,cat)
+        let b = ic_unit_pattern(c,pair[1],width,"one").replace("#","").trim()
+        return if width == "long" { "$a per $b" } else { "$a/$b" }
+    }
+    let items = ic_unitdata(c.id).split("|")
+    let col = ic_index("short long narrow",width)
+    let pattern = items.get(ix*3+col) ?? ""
+    if pattern == "" { pattern = items[ix*3].clone() }
+    ic_variant(pattern,cat)
+}
+
+priv fn ic_affix(move inner: Vec<ICPart>, spec: str, symbol: str, plus: bool, p: Vec<str>) -> Vec<ICPart> {
+    let out: Vec<ICPart> = []
+    let start: u64 = 0
+    for i in 0..spec.len() {
+        let ch = spec.byte(i)
+        if ch != '#' && ch != '@' && ch != '%' && ch != '-' { continue }
+        ic_add(mut out,"literal",spec[start..i])
+        start = i+1
+        if ch == '#' { out.append_move(std.mem.take(mut inner)) }
+        else if ch == '@' { ic_add(mut out,"currency",symbol) }
+        else if ch == '%' { ic_add(mut out,"percentSign",p[14]) }
+        else if plus { ic_add(mut out,"plusSign","+") }
+        else { ic_add(mut out,"minusSign",p[3]) }
+    }
+    ic_add(mut out,"literal",spec[start..])
+    out
+}
+
+priv fn ic_render_number(c: IC, move d: ICDecimal) -> Vec<ICPart> {
+    let p = ic_numbers(c.id).split("|")
+    let style = ic(c,"style")
+    let nu = ic(c,"numberingSystem")
+    if style == "percent" && d.digits != "0" { d.point += 2 }
+    let mag = ic_magnitude(c,d.point-1)
+    let r = ic_round(c,d,mag.0)
+    if r.whole.len().to_i64() > d.point-mag.0 && ic_num(c,"minimumIntegerDigits") <= 1 && !r.zero {
+        mag = ic_magnitude(c,d.point)
+        r = ic_round(c,d,mag.0)
+    }
+    let out: Vec<ICPart> = []
+    if d.special != "" {
+        ic_add(mut out,d.special,if d.special == "nan" { p[6].clone() } else { "∞" })
+    } else {
+        ic_mantissa(mut out,c,p,r)
+        let notation = ic(c,"notation")
+        if notation == "scientific" || notation == "engineering" {
+            ic_add(mut out,"exponentSeparator",p[7])
+            let exp = mag.0
+            if exp < 0 {
+                ic_add(mut out,"exponentMinusSign",p[3])
+                exp = -exp
+            }
+            ic_add(mut out,"exponentInteger",ic_local_digits("$exp",nu))
+        } else if mag.1 != "" { out = ic_wrap(move out,mag.1,"compact") }
+    }
+    let sign = ic(c,"signDisplay")
+    let zero = r.zero && d.special != "infinity"
+    let minus = d.neg && sign != "never" && (!zero || (sign != "exceptZero" && sign != "negative"))
+    let plus = !d.neg && (sign == "always" || sign == "exceptZero" && !zero)
+    let idx: u64 = if style == "percent" { 1 } else { 0 }
+    let symbol = ic(c,"currency")
+    let accounting = false
+    let unit_spec = ""
+    if style == "currency" {
+        let ix = ic_index(IC_MONEY,symbol)
+        let display = ic(c,"currencyDisplay")
+        if display == "name" {
+            let names = ic_names(c.id).split("|")
+            if ix < names.len() { symbol = ic_variant(names[ix],ic_category(c,r)) }
+            ic_add(mut out,"literal"," ")
+            ic_add(mut out,"currency",symbol)
+        } else {
+            if ix < 36 && display != "code" {
+                symbol = if display == "narrowSymbol" { ic_currencydata(c.id).split("|")[ix].clone() } else { p[ix+17].clone() }
+            }
+            let edge = if p[10].ends_with("@") { 0u64 } else { symbol.floor_char_boundary(symbol.len()-1) }
+            let letter = unorm.is_letter_or_number(std.text.decode_char(symbol,edge).c)
+            idx = if letter { 3 } else { 2 }
+            accounting = minus && ic(c,"currencySign") == "accounting"
+        }
+    } else if style == "unit" {
+        unit_spec = ic_unit_pattern(c,ic(c,"unit"),ic(c,"unitDisplay"),ic_category(c,r))
+
+    }
+    let offset: u64 = if accounting { 10 } else if minus || plus { 8 } else { p.len()-4 }
+    let spec = p[offset+idx].clone()
+    if style == "percent" && ic(c,"notation") == "compact" {
+        spec = spec.replace(" "," ").replace("%؜","%").replace("‎%‎","%")
+    }
+    let signed = ic_affix(move out,spec,symbol,plus,p)
+    ic_wrap(move signed,unit_spec,"unit")
+}
+
+priv fn ic_same(a: Vec<ICPart>, b: Vec<ICPart>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].kind != b[i].kind || a[i].text != b[i].text { return false } }
+    true
+}
+
+priv fn ic_source(mut out: Vec<ICPart>, a: Vec<ICPart>, start: u64, end: u64, source: str) {
+    for i in start..end {
+        out.push(ICPart { kind:a[i].kind.clone(),text:a[i].text.clone(),source:base.own(source) })
+    }
+}
+
+priv fn ic_number_range(c: IC, a: Vec<ICPart>, b: Vec<ICPart>) -> Vec<ICPart> {
+    let p = ic_numbers(c.id).split("|")
+    let out: Vec<ICPart> = []
+    if ic_same(a,b) {
+        out.push(ICPart { kind:"approximatelySign",text:p[16].clone(),source:"shared" })
+        ic_source(mut out,a,0,a.len(),"shared")
+        return out
+    }
+    let style = ic(c,"style")
+    let notation = ic(c,"notation")
+    let affix = style == "currency" || style == "percent"
+    let left_sign = a.len() > 0 && ic_in("plusSign minusSign",a[0].kind)
+    let right_sign = b.len() > 0 && ic_in("plusSign minusSign",b[0].kind)
+    let same_sign = left_sign && right_sign && a[0].kind == b[0].kind
+    let share = !affix || same_sign || !left_sign && !right_sign
+    let prefix: u64 = 0
+    if affix && share {
+        while prefix < a.len() && prefix < b.len() {
+            let p = a[prefix]
+            if p.kind != b[prefix].kind || p.text != b[prefix].text ||
+                !ic_in("literal plusSign minusSign currency percentSign",p.kind) { break }
+            prefix += 1
+        }
+        if prefix == 1 && !same_sign && a[0].kind == "currency" && a[0].text.len() <= 3 &&
+            ic(c,"currencyDisplay") != "code" { prefix = 0 }
+    }
+    let shared: u64 = 0
+    while share && shared+prefix < a.len() && shared+prefix < b.len() {
+        let x = a[a.len()-1-shared]
+        let y = b[b.len()-1-shared]
+        if x.kind != y.kind || x.text != y.text || !ic_in("literal currency unit percentSign",x.kind) { break }
+        if x.kind == "percentSign" && !same_sign && (a.len() < 2 || a[a.len()-2].kind != "literal") { break }
+        shared += 1
+    }
+    let sep = p[15].clone()
+    let spaced = notation == "scientific" || notation == "engineering" ||
+        a.len() > 0 && a[a.len()-1].kind == "compact" ||
+        prefix == 0 && (left_sign || a.len() > 0 && a[0].kind == "currency") ||
+        affix && shared == 0 && prefix == 0
+    if spaced && !sep.starts_with(" ") { sep = " $sep " }
+    ic_source(mut out,a,0,prefix,"shared")
+    ic_source(mut out,a,prefix,a.len()-shared,"startRange")
+    out.push(ICPart { kind:"literal",text:sep,source:"shared" })
+    ic_source(mut out,b,prefix,b.len()-shared,"endRange")
+    ic_source(mut out,b,b.len()-shared,b.len(),"shared")
+    out
+}
+
+priv fn ic_format_number(mut rt: Runtime, c: IC, x: Value, y: Value, op: u32) -> Value fails { Throw } {
+    let range = op == 5 || op == 6
+    if range && (x.is_undefined() || y.is_undefined()) { fail rt.type_error("Missing range endpoint") }
+    let d = ic_input(mut rt,x)?
+    if !range { return ic_finish(mut rt,ic_render_number(c,move d),op == 4) }
+    let e = ic_input(mut rt,y)?
+    if d.special == "nan" || e.special == "nan" { fail rt.range_error("Invalid range") }
+    let parts = ic_number_range(c,ic_render_number(c,move d),ic_render_number(c,move e))
+    ic_finish(mut rt,parts,op == 6)
+}

@@ -1,0 +1,36 @@
+namespace css
+
+test "basic shapes validate radii and positions before replacing a declaration" {
+    let d = Decls.parse("shape-outside:circle(closest-side at top left)")
+    for bad in ["circle(-1px)", "ellipse(2em)", "ellipse(2px -1%)", "circle(at top left 1px)",
+                "circle(at)", "circle(at 2px left)", "circle(10px at right 2px top 3px junk)"] {
+        assert !d.set("shape-outside", bad, false)
+    }
+    assert d.get("shape-outside") == "circle(at left top)"
+    assert d.set("shape-outside", "ellipse(0 farthest-side at top 1px left 2px)", false)
+    assert d.get("shape-outside") == "ellipse(0px farthest-side at left 2px top 1px)"
+    assert d.set("shape-outside", "circle(at -5%)", false)
+    assert d.get("shape-outside") == "circle(at -5% center)"
+}
+
+test "polygon coordinates are pairs, not arbitrary token lists" {
+    let d = Decls.parse("clip-path:polygon(nonzero round 0, 0 1%, 20px -5px)")
+    assert d.get("clip-path") == "polygon(0px 1%, 20px -5px)"
+    assert d.set("clip-path", "polygon(evenodd round 2px, 1em 2em, 0 0)", false)
+    assert d.get("clip-path") == "polygon(evenodd round 2px, 1em 2em, 0px 0px)"
+    for bad in ["polygon()", "polygon(0)", "polygon(0 1px,)", "polygon(1px, 2px)",
+                "polygon(0 1px 2px 3px)", "polygon(round 2%, 0 0)", "polygon(nonzero 1px 2px)"] {
+        assert !d.set("clip-path", bad, false)
+    }
+}
+
+test "inset and xywh distinguish signed offsets from sizes and corner radii" {
+    let d = Decls.parse("shape-outside:inset(-1px 0 -1px 0 round 2em 3% / 2em 3% 2em)")
+    assert d.get("shape-outside") == "inset(-1px 0px round 2em 3%)"
+    assert d.set("shape-outside", "xywh(-10% 0 1em 2px round 5px / 10px)", false)
+    assert d.get("shape-outside") == "xywh(-10% 0px 1em 2px round 5px / 10px)"
+    for bad in ["inset()", "inset(5px, 1px)", "inset(1px round / 1px)", "inset(1px round 1px /)",
+                "inset(0 round -1px)", "xywh(1px 2px)", "xywh(0 0 1px -1px)"] {
+        assert !d.set("shape-outside", bad, false)
+    }
+}

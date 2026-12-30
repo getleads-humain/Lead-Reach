@@ -1,0 +1,81 @@
+---
+title: Forms and sign-in
+description: Type into a field, submit it and check the page for a result.
+---
+
+Supply `--actions` as a JSON array. The browser runs each step in order
+after the initial wait. The first failed action stops the list.
+
+## Read the result of a click
+
+This local form echoes a name without authenticating an account.
+
+```sh
+blood-browser text --selector '#welcome' --timeout 3000 --html '
+  <form><input name="user"><button>Sign in</button></form>
+  <script>
+    document.querySelector("form").onsubmit = event => {
+      event.preventDefault();
+      const name = new FormData(event.target).get("user");
+      setTimeout(() => {
+        const p = document.createElement("p");
+        p.id = "welcome";
+        p.textContent = "Welcome, " + name;
+        document.body.appendChild(p);
+      }, 20);
+    };
+  </script>' --actions '[
+    {"type":"input","text":"Ada"},
+    {"click":"button"},
+    {"wait_for":"#welcome"}
+  ]'
+```
+
+Look for `Welcome, Ada`. Put `wait_for` after the click. A top-level
+`--wait-for` would wait before typing and never see the paragraph.
+
+## Choose a value
+
+```sh
+blood-browser eval --html '<select>
+  <option value="s">Small</option><option value="m">Medium</option>
+  </select>' --actions '[{"select":"select","value":"m"}]' \
+  --script 'document.querySelector("select").value'
+```
+
+The result is `"m"`. Use the option value, not its label or position.
+
+## Replace a value and tick a box
+
+```sh
+blood-browser eval --html '<input id="city" value="Osaka">
+  <input id="agree" type="checkbox">' --actions '[
+    {"fill":"#city","value":"Kyoto"},
+    {"check":"#agree"}
+  ]' --script '[document.querySelector("#city").value,
+    document.querySelector("#agree").checked]'
+```
+
+The result is `["Kyoto",true]`. Checking a box that is already checked
+does nothing. Use `{"check":"#agree","checked":false}` to uncheck it.
+
+## Adapt the steps
+
+- `type` focuses a field and types through keyboard events. It doesn't first
+  clear the field. Use `press` to send a key such as Enter.
+- `fill` replaces the text of a field. It doesn't set dates, sliders or
+  colors. To choose another radio button, use `check` on that one.
+- `hover` moves the pointer over an element. `scroll` takes an object with
+  nonzero movement in `x` or `y` (CSS pixels) and an optional `selector`.
+- `evaluate` runs page JavaScript. The browser discards its return value.
+  Read the final value with `eval` and `--script`.
+- `wait_function` waits until a JavaScript expression is truthy, like
+  [`--wait-function`](/docs/guides/waiting).
+- `delay_ms` runs the event loop for a fixed time. Prefer a condition if
+  you can identify a result.
+
+Use a test account. Check for a signed-in marker after the click.
+Keep passwords out of arguments, history and logs. Try the
+[shop sign-in and CSV export](/docs/guides/shop#sign-in-and-export-orders).
+For the next request,
+reuse [cookies](/docs/guides/sessions) or [storage state](/docs/guides/contexts).

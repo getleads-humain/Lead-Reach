@@ -1,0 +1,323 @@
+namespace layout
+
+/// What has to be made again: `homes` are elements whose children get new
+/// boxes, `broken` nodes whose own box can't be taken over.
+priv struct Plan { homes:Vec<base.NodeId> = [], broken:Set<u32> = Set.new() }
+
+/// A box whose surroundings can't tell what is inside from its place in
+/// the box tree: whether it is a block, a line's atom or an item depends on
+/// its own style alone, and wrappers for its children stay within it.
+priv fn closed(t:Tree,k:Retained,n:base.NodeId) -> bool {
+    let b = if n.ix < t.of_node.len() { t.of_node[n.ix] } else { NONE }
+    if b == NONE || b >= k.solved.w.len() || t.boxes[b].node != n || !(t.boxes[b].pseudo is .None) { return false }
+    if k.solved.w[b].flags & (W_RUBY | W_ANNOTATION | W_GONE | W_COLLAPSED) != 0 { return false }
+    let kind = t.boxes[b].kind
+    if kind is .Block | .Flex | .Grid | .TableCell | .TableCaption { return true }
+    if kind is .Table | .TableGroup | .TableRow {
+        let tbl = b
+        if t.boxes[tbl].kind is .TableRow && t.boxes[tbl].parent != NONE { tbl = t.boxes[tbl].parent }
+        if t.boxes[tbl].kind is .TableGroup && t.boxes[tbl].parent != NONE { tbl = t.boxes[tbl].parent }
+        if tbl >= k.solved.w.len() || !(t.boxes[tbl].kind is .Table) { return false }
+        if k.solved.w[tbl].flags & (W_COLLAPSED | W_GONE) != 0 { return false }
+        let ls = k.solved.w[tbl].ls
+        if ls >= k.shared.ls.len() { return false }
+        let tx = k.shared.ls[ls].text
+        if tx >= k.ts.len() || k.ts[tx].collapse_borders || !(k.ts[tx].mode is .HorizontalTb) { return false }
+        return true
+    }
+    false
+}
+
+/// The element around `n` in what is shown. A light child of a host without
+/// a slot of its own shows nowhere.
+priv fn shown_in(d:dom.Document,n:base.NodeId) -> base.NodeId {
+    let up = d.at(n).parent
+    if up.is_none() { return d.at(n).host }
+    if d.at(up).shadow.is_some() { return css.assigned_slot(d,n) }
+    if d.at(up).kind is .Fragment { d.at(up).host } else { up }
+}
+
+/// Plan for the boxes of `n`, a child of `at` before, now or both.
+priv fn remake(mut p:Plan,t:Tree,k:Retained,d:dom.Document,n:base.NodeId,at:base.NodeId) -> bool {
+    p.broken.insert(n.ix)
+    if at.is_some() && !d.is_connected(at) { return true }
+    // Which slot shows what depends on all children of the host.
+    let host = if d.is_element(n,base.atom.SLOT) { shadow_host(d,n) } else { at }
+    if host.is_some() && d.at(host).shadow.is_some() {
+        let root = d.at(host).shadow
+        let j = d.at(root).first
+        while j.is_some() {
+            if d.is_element(j,base.atom.SLOT) && !homeward(mut p,t,k,d,j) { return false }
+            j = d.next_in(j,root)
+        }
+        // Of a slot's own children, only when nothing is assigned.
+        if host == at { return true }
+    }
+    homeward(mut p,t,k,d,if at.is_some() && d.at(at).kind is .Fragment { d.at(at).host } else { at })
+}
+
+/// Everything from `from` up to the next container gets new boxes in there.
+priv fn homeward(mut p:Plan,t:Tree,k:Retained,d:dom.Document,from:base.NodeId) -> bool {
+    let up = from
+    if up.is_none() { return true }
+    for _ in 0..4096 {
+        if up.is_none() { return d.at(from).parent.is_some() && d.shadows != 0 }
+        if !(d.at(up).kind is .Element) || d.is_element(up,base.atom.RUBY) { return false }
+        // What a <details> shows is up to it.
+        if !d.is_element(up,base.atom.DETAILS) && closed(t,k,up) {
+            if !p.homes.contains(up) { p.homes.push(up) }
+            return p.homes.len() <= 64
+        }
+        // An inline box or a table part: it can't keep its children either.
+        p.broken.insert(up.ix)
+        up = shown_in(d,up)
+    }
+    false
+}
+
+/// Why parts of the box tree can't be made apart from the rest, "" if they can.
+priv fn joined(t:Tree,k:Retained,d:dom.Document,o:Options) -> str {
+    if !d.top_layer.is_empty() { return "top layer" }
+    if k.solved.dead > t.boxes.len() / 4 + 128 || t.text.len() > k.solved.live_text * 2 + 8192 { return "worn out" }
+    if t.boxes.len() * 2 > o.max_boxes { return "size" }
+    ""
+}
+
+/// The children's boxes of box `b`, without the anonymous ones around them.
+priv fn units(c:Ctx,b:u32,mut out:Vec<u32>,mut shells:Vec<u32>) {
+    let at = c.t.boxes[b].first
+    while at != NONE {
+        if c.t.boxes[at].node.is_none() && c.has(at,W_ANON) {
+            shells.push(at)
+            units(c,at,mut out,mut shells)
+        } else { out.push(at) }
+        at = c.t.boxes[at].next
+    }
+}
+
+/// Does a buried box of this style leave the numbers after it wrong?
+priv fn numbered(d:dom.Document,s:css.Styles,x:LBox) -> bool {
+    if x.kind is .Text | .Marker || x.style >= s.pool.len() || x.node.is_none() { return false }
+    let quotes = false
+    for k in s.pool[x.style].content { if !(k is .Str(_) | .Normal | .None | .Url(_) | .Alt) { quotes = true } }
+    quotes || counts(d,s.pool[x.style],if x.pseudo is .None { x.node } else { base.NO_NODE })
+}
+
+/// Leave an empty place in the arena.
+priv fn bury(mut c:Ctx,b:u32) {
+    let n = c.t.boxes[b].node
+    if n.is_some() && n.ix < c.t.of_node.len() && c.t.of_node[n.ix] == b { c.t.of_node[n.ix] = NONE }
+    c.t.boxes[b] = LBox { kind:.Text,inline_level:true,style:NONE }
+    let _ = c.clipped_spans.remove(b)
+    let _ = c.wide_tables.remove(b)
+    let _ = c.placed_heights.remove(b)
+    let _ = c.subgrid.remove(b)
+    c.w[b] = Work { ls:c.w[b].ls }
+    if b < c.leaves.index.len() { c.leaves.index[b] = NONE }
+    c.dead += 1
+}
+
+priv fn bury_all(mut c:Ctx,d:dom.Document,s:css.Styles,b:u32) {
+    let list:Vec<u32> = [b]
+    let i:u64 = 0
+    while i < list.len() {
+        let at = c.t.boxes[list[i]].first
+        while at != NONE { list.push(at); at = c.t.boxes[at].next }
+        // The contents of a closed <details> only have a link to it.
+        for g in c.gones { if c.t.boxes[g].parent == list[i] { list.push(g) } }
+        i += 1
+    }
+    for x in list {
+        if numbered(d,s,c.t.boxes[x]) { c.renumber = true }
+        bury(mut c,x)
+    }
+}
+
+/// Containing blocks of absolute and fixed boxes inside `b`, as enter()
+/// passes them down.
+priv fn holders(c:Ctx,b:u32) -> (u32,u32) {
+    let abs = NONE
+    let at = b
+    while at != NONE && at != 0 {
+        let l = c.st(at)
+        if c.has(at,W_GONE) { return (if abs == NONE { at } else { abs },at) }
+        if c.t.boxes[at].node.is_some() || !(c.t.boxes[at].pseudo is .None) {
+            if l.transformed && !(l.only_filtered && c.t.boxes[at].parent == 0) || l.contain & 6 != 0 { return (if abs == NONE { at } else { abs },at) }
+            if abs == NONE && !(l.position is .Static) { abs = at }
+        }
+        at = c.t.boxes[at].parent
+    }
+    (if abs == NONE { 0 } else { abs },0)
+}
+
+/// Inline boxes and text get their place from fragments. In new company
+/// a space may have none any more, and shows nothing.
+priv fn unplace(mut c:Ctx,b:u32) {
+    if !(c.t.boxes[b].kind is .Text | .Inline | .Break | .WordBreak) || c.w[b].measure != NONE { return }
+    c.t.boxes[b].origin = c.t.boxes[b].parent
+    c.t.boxes[b].text_from = 0
+    c.t.boxes[b].text_to = 0
+    c.t.boxes[b].x = 0.0
+    c.t.boxes[b].y = 0.0
+    c.t.boxes[b].w = 0.0
+    c.t.boxes[b].h = 0.0
+    let at = c.t.boxes[b].first
+    while at != NONE {
+        unplace(mut c,at)
+        at = c.t.boxes[at].next
+    }
+}
+
+/// Hang the box that `n` already has back into its container, if it was
+/// there before. Called where the builder would make a new one.
+priv fn keep_child(mut c:Ctx,box:u32,n:base.NodeId) -> bool {
+    if n.ix >= c.t.of_node.len() || c.broken.contains(n.ix) { return false }
+    let m = c.t.of_node[n.ix]
+    if m == NONE || m >= c.start { return false }
+    let p = c.t.boxes[m].parent
+    while p != NONE && p != box && c.t.boxes[p].node.is_none() && c.has(p,W_ANON) { p = c.t.boxes[p].parent }
+    if p != box { return false }
+    c.t.boxes[m].next = NONE
+    c.attach(box,m)
+    c.kept.insert(m)
+    unplace(mut c,m)
+    true
+}
+
+/// Make the planned parts of the box tree again. New boxes go to the end
+/// of the arena, unchanged children keep theirs with everything in them.
+/// False when only a new solve will do.
+priv fn splice(mut c:Ctx,mut p:Plan,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,replaced:Map<u32,Replaced>,o:Options,mut dirty:Vec<(u32,LStyle)>) -> bool {
+    let old = c.w.len().to_u32()
+    while c.t.of_node.len() < d.nodes.len() { c.t.of_node.push(NONE) }
+    while c.ts.len() <= s.texts.len() { c.ts.push(TStyle {}) }
+    c.max_boxes = o.max_boxes
+    c.start = old
+    c.keep = true
+    c.splicing = true
+    c.broken = std.mem.replace(mut p.broken,Set.new())
+    // Outside in: an inner one may be gone or new by its turn.
+    let order:Vec<(u32,u32)> = []
+    for n in p.homes { order.push((c.w[c.t.of_node[n.ix]].depth,c.t.of_node[n.ix])) }
+    order.sort_by_key { x => x.0 }
+    let b = Builder { scope:base.NO_NODE,texts:std.mem.take(mut c.gen_texts),list_item:d.atoms.find("list-item") ?? base.NO_ATOM }
+    b.body = find_body(d)
+    for i in 0..old { if c.has(i,W_GONE) { c.gones.push(i) } }
+    let homes:Vec<u32> = []
+    for x in order {
+        let at = x.1
+        let n = c.t.boxes[at].node
+        if n.is_none() || c.t.of_node[n.ix] != at || n.ix >= s.of_node.len() || s.of_node[n.ix] >= s.pool.len() { continue }
+        let pool = s.of_node[n.ix]
+        let list:Vec<u32> = []
+        let shells:Vec<u32> = []
+        units(c,at,mut list,mut shells)
+        // How far a ruby element reaches over what is beside it depends on that.
+        for u in list { if c.has(u,W_RUBY) { c.splicing = false; return false } }
+        c.t.boxes[at].first = NONE
+        c.t.boxes[at].last = NONE
+        c.t.boxes[at].lines_from = 0
+        c.t.boxes[at].lines_to = 0
+        c.w[at].flags &= ~(W_INLINE | W_HAS_BLOCK)
+        c.w[at].ifc = NONE
+        if at < c.leaves.index.len() { c.leaves.index[at] = NONE }
+        let hold = holders(c,at)
+        let stack:Vec<Frame> = []
+        // As enter() does once it has made the box. Its number stands.
+        for u in list {
+            if c.t.boxes[u].pseudo is .Marker && c.t.boxes[u].node == n {
+                c.t.boxes[u].next = NONE
+                c.attach(at,u)
+                c.kept.insert(u)
+            }
+        }
+        let around = c.t.boxes[at].parent
+        while c.t.boxes[around].node.is_none() && c.has(around,W_ANON) && !c.has(around,W_GONE) && c.t.boxes[around].parent != NONE { around = c.t.boxes[around].parent }
+        let skipped = s.pool[pool].content_visibility_hidden && !c.has(around,W_GONE)
+        if !skipped { pseudo(mut c,mut b,d,s,at,n,.Before,hold.0,hold.1) }
+        let inner = inside(d,n)
+        stack.push(Frame { next:if skipped { base.NO_NODE } else { inner.next },box:at,made:at,el:n,style:pool,cb_abs:hold.0,cb_fix:hold.1,
+            host:inner.host,slot:std.mem.take(mut inner.slot) })
+        walk_nodes(mut c,mut b,d,s,replaced,mut stack)
+        for u in list { if !c.kept.contains(u) { bury_all(mut c,d,s,u) } }
+        for u in shells { bury(mut c,u) }
+        homes.push(at)
+    }
+    c.splicing = false
+    if c.t.cut || b.observed || c.counted && (b.moved || c.renumber) { return false }
+    for i in old..c.w.len().to_u32() {
+        c.shared.box_style.push(c.t.boxes[i].style)
+        c.shared.style_of.push(c.w[i].ls)
+        if c.t.boxes[i].parent == NONE { continue }
+        if c.has(i,W_GONE) && c.t.boxes[i].kind is .TableCell || entangled(c,i) { return false }
+    }
+    for g in 0..c.grids.len() {
+        if g < c.old_grids { continue }
+        if c.grids[g].columns.subgrid || c.grids[g].rows.subgrid { return false }
+        let grid = c.grids[g].clone()
+        area_aliases(mut c.grid_alias,d.atoms,grid.columns)
+        area_aliases(mut c.grid_alias,d.atoms,grid.rows)
+    }
+    while c.leaves.index.len() < c.w.len() { c.leaves.index.push(NONE) }
+    let prep = Prep.new()
+    for i in old..c.w.len().to_u32() { prepare_box(mut c,mut prep,d,s,mut db,b.texts,i) }
+    for i in homes {
+        if c.has(i,W_INLINE) { prepare_box(mut c,mut prep,d,s,mut db,b.texts,i) }
+        dirty.push((i,c.st(i).to_owned()))
+    }
+    // Collapsed-border tables are only ever made as a whole.
+    for i in old..c.w.len().to_u32() {
+        if c.t.boxes[i].kind is .Table && c.t.boxes[i].parent != NONE && c.tx(i).collapse_borders { collapse_edges(mut c,s,i) }
+    }
+    c.gen_texts = std.mem.take(mut b.texts)
+    c.start = 0
+    c.keep = false
+    while c.loan_of.len() < c.runs.len() { c.loan_of.push(NONE) }
+    if c.t.cut { return false }
+    tidy(mut c)
+    c.t.spliced = true
+    true
+}
+
+/// Number the boxes as they come in the document. What a closed <details>
+/// hides comes after its summary.
+priv fn in_order(t:Tree,inside:Map<u32,u32>,b:u32,mut count:u32,mut place:Vec<u32>) {
+    place[b] = count
+    count += 1
+    let at = t.boxes[b].first
+    while at != NONE {
+        in_order(t,inside,at,mut count,mut place)
+        at = t.boxes[at].next
+    }
+    if inside.is_empty() { return }
+    if inside.lookup(b) is .Some(x) { in_order(t,inside,x,mut count,mut place) }
+}
+
+/// Drop what belonged to buried boxes, and put the lists that are in tree
+/// order back into it.
+priv fn tidy(mut c:Ctx) {
+    if c.oof.is_empty() && c.sticky.is_empty() && c.widened.is_empty() && c.t.pins.is_empty() && c.t.grids.is_empty() { return }
+    let place:Vec<u32> = Vec.filled(c.t.boxes.len(),NONE)
+    let inside:Map<u32,u32> = Map.new()
+    for i in 0..c.w.len().to_u32() { if c.has(i,W_GONE) && c.t.boxes[i].parent != NONE { inside.insert(c.t.boxes[i].parent,i) } }
+    let count:u32 = 0
+    in_order(c.t,inside,0,mut count,mut place)
+    let oof:Vec<(u32,u32,u32)> = []
+    for i in 0..c.oof.len() {
+        let b = c.oof[i]
+        if place[b] != NONE { oof.push((place[b],b,if i < c.origins.len() { c.origins[i] } else { NONE })) }
+    }
+    oof.sort_by_key { x => x.0 }
+    c.oof.clear()
+    c.origins.clear()
+    for x in oof {
+        c.oof.push(x.1)
+        // Its place in the flow may have been relative to a buried wrapper.
+        c.origins.push(if x.2 != NONE && place[x.2] == NONE { c.t.boxes[x.1].parent } else { x.2 })
+    }
+    c.sticky.retain { x => place[x] != NONE }
+    c.sticky.sort_by_key { x => place[x] }
+    c.widened.retain { x => place[x.br] != NONE }
+    c.t.pins.retain { x => place[x.box] != NONE }
+    c.t.grids.retain { x => place[x.box] != NONE }
+}

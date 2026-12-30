@@ -1,0 +1,28 @@
+namespace layout
+
+test "CSS zoom scales lines, em and fixed offsets once but not the percentage base twice" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("p")
+    let child = d.create_element("span")
+    let text = d.create_text("Ab")
+    d.append(d.root,a)
+    d.append(a,b)
+    d.append(b,child)
+    d.append(child,text)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("""
+    div{zoom:2;width:200px;font:20px/1.5 sans-serif}
+    p{margin:0;width:calc(50% - 1em);padding:4px}
+    span{display:inline-block;zoom:50%;width:3em}
+    ""","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:800.0,h:400.0 } })
+    assert rect(t,a.ix).w == 400.0
+    assert rect(t,b.ix).w == 176.0
+    assert rect(t,child.ix).w == 60.0
+    assert t.runs[0].size == 20.0
+    assert rect(t,child.ix).h == 30.0
+    assert rect(t,b.ix).h == 76.0
+}

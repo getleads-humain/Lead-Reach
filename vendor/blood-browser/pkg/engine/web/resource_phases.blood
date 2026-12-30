@@ -1,0 +1,17 @@
+/// Timing fields besides the phases of `win_timing.blood`. One that didn't take place, or that the
+/// loader can't tell, is zero and not undefined: scripts subtract them without looking.
+namespace web
+
+pub fn PerformanceResourceTiming_first_interim_response_start() -> f64 { 0.0 }
+pub fn PerformanceResourceTiming_final_response_headers_start(rt: js.Runtime, this: Handle) -> f64 {
+    PerformanceResourceTiming_response_start(rt,this)
+}
+pub fn PerformanceNavigationTiming_unload_event_start() -> f64 { 0.0 }
+pub fn PerformanceNavigationTiming_unload_event_end() -> f64 { 0.0 }
+
+pub fn PerformanceResourceTiming_to_json(mut rt: js.Runtime, this: Handle) -> js.Value {
+    PerformanceEntry_to_json(mut rt,this)
+}
+pub fn PerformanceNavigationTiming_to_json(mut rt: js.Runtime, this: Handle) -> js.Value {
+    PerformanceEntry_to_json(mut rt,this)
+}

@@ -1,0 +1,180 @@
+[Exposed=(Window,Worker)]
+namespace console {
+  undefined assert(optional boolean condition = false, any... data);
+  undefined clear();
+  undefined debug(any... data);
+  undefined error(any... data);
+  undefined info(any... data);
+  undefined log(any... data);
+  undefined table(optional any tabularData, optional sequence<DOMString> properties);
+  undefined trace(any... data);
+  undefined warn(any... data);
+  undefined dir(optional any item, optional object? options);
+  undefined dirxml(any... data);
+  undefined count(optional DOMString label = "default");
+  undefined countReset(optional DOMString label = "default");
+  undefined group(any... data);
+  undefined groupCollapsed(any... data);
+  undefined groupEnd();
+  undefined time(optional DOMString label = "default");
+  undefined timeLog(optional DOMString label = "default", any... data);
+  undefined timeEnd(optional DOMString label = "default");
+  undefined timeStamp(optional DOMString label = "");
+  undefined profile(optional DOMString label = "");
+  undefined profileEnd(optional DOMString label = "");
+};
+
+partial interface mixin WindowOrWorkerGlobalScope {
+  [Replaceable, SameObject] readonly attribute Scheduler scheduler;
+};
+
+[Exposed=(Window,Worker)]
+interface Scheduler {
+  Promise<any> postTask(SchedulerPostTaskCallback callback, optional SchedulerPostTaskOptions options = {});
+  Promise<undefined> yield();
+};
+callback SchedulerPostTaskCallback = any ();
+dictionary SchedulerPostTaskOptions {
+  AbortSignal signal;
+  TaskPriority priority;
+  [EnforceRange] unsigned long long delay = 0;
+};
+
+partial interface Navigator {
+  [SameObject] readonly attribute WindowControlsOverlay windowControlsOverlay;
+  [SecureContext,SameObject] readonly attribute NavigatorUAData userAgentData;
+  [SameObject] readonly attribute NetworkInformation connection;
+  [SecureContext, SameObject] readonly attribute ServiceWorkerContainer serviceWorker;
+};
+[Exposed=Window] interface WindowControlsOverlay : EventTarget {
+  readonly attribute boolean visible;
+  DOMRect getTitlebarAreaRect();
+  attribute EventHandler ongeometrychange;
+};
+partial interface WorkerNavigator {
+  [SecureContext,SameObject] readonly attribute NavigatorUAData userAgentData;
+  [SameObject] readonly attribute NetworkInformation connection;
+};
+[Exposed=(Window,Worker)] interface NavigatorUAData {
+  readonly attribute FrozenArray<object> brands;
+  readonly attribute boolean mobile;
+  readonly attribute DOMString platform;
+  Promise<object> getHighEntropyValues(sequence<DOMString> hints);
+  object toJSON();
+};
+[Exposed=(Window,Worker)] interface NetworkInformation : EventTarget {
+  attribute EventHandler onchange;
+  readonly attribute DOMString effectiveType;
+  readonly attribute double rtt;
+  readonly attribute double downlink;
+  readonly attribute boolean saveData;
+  readonly attribute DOMString type;
+  readonly attribute unrestricted double downlinkMax;
+  attribute EventHandler ontypechange;
+};
+[Exposed=Window, SecureContext] interface ServiceWorkerContainer : EventTarget {
+  readonly attribute object? controller;
+  readonly attribute Promise<any> ready;
+  Promise<any> register([Trusted="Url:ServiceWorkerContainer register"] USVString scriptURL, optional object options);
+  Promise<any> getRegistration(optional USVString clientURL = "");
+  Promise<any> getRegistrations();
+  undefined startMessages();
+  attribute EventHandler oncontrollerchange;
+  attribute EventHandler onmessage;
+  attribute EventHandler onmessageerror;
+};
+
+// https://html.spec.whatwg.org/multipage/browsers.html#the-origin-interface
+[Exposed=*] interface Origin {
+  constructor();
+  static Origin from(any value);
+  readonly attribute boolean opaque;
+  boolean isSameOrigin(Origin other);
+  boolean isSameSite(Origin other);
+};
+
+[SecureContext, Exposed=(Window,DedicatedWorker)]
+interface IdleDetector : EventTarget {
+  constructor();
+  readonly attribute DOMString? userState;
+  readonly attribute DOMString? screenState;
+  attribute EventHandler onchange;
+  [Exposed=Window] static Promise<DOMString> requestPermission();
+  Promise<undefined> start(optional IdleOptions options = {});
+};
+dictionary IdleOptions {
+  unsigned long threshold = 60000;
+  AbortSignal signal;
+};
+
+// Experimental, enabled only by the embedding application.
+partial interface Document {
+  [SecureContext] readonly attribute any modelContext;
+};
+[SecureContext, Exposed=Window]
+interface ModelContext {
+  undefined registerTool(object tool, optional ModelToolOptions options = {});
+  Promise<any> getTools();
+  Promise<any> executeTool(object tool, any input);
+};
+dictionary ModelToolOptions {
+  AbortSignal signal;
+};
+
+// Web Speech API, the synthesis half. A headless host has no voices.
+[Exposed=Window]
+interface SpeechSynthesis : EventTarget {
+  readonly attribute boolean pending;
+  readonly attribute boolean speaking;
+  readonly attribute boolean paused;
+  attribute EventHandler onvoiceschanged;
+  undefined speak(SpeechSynthesisUtterance utterance);
+  undefined cancel();
+  undefined pause();
+  undefined resume();
+  sequence<any> getVoices();
+};
+partial interface Window {
+  [SameObject] readonly attribute SpeechSynthesis speechSynthesis;
+};
+[Exposed=Window]
+interface SpeechSynthesisUtterance : EventTarget {
+  constructor(optional DOMString? text);
+  attribute DOMString? text;
+  attribute DOMString? lang;
+  attribute any voice;
+  attribute float volume;
+  attribute float rate;
+  attribute float pitch;
+  attribute EventHandler onstart;
+  attribute EventHandler onend;
+  attribute EventHandler onerror;
+  attribute EventHandler onpause;
+  attribute EventHandler onresume;
+  attribute EventHandler onmark;
+  attribute EventHandler onboundary;
+};
+[Exposed=Window]
+interface SpeechSynthesisEvent : Event {
+  constructor(DOMString type, SpeechSynthesisEventInit eventInitDict);
+  readonly attribute any utterance;
+  readonly attribute unsigned long charIndex;
+  readonly attribute unsigned long charLength;
+  readonly attribute float elapsedTime;
+  readonly attribute DOMString name;
+};
+dictionary SpeechSynthesisEventInit : EventInit {
+  required any utterance;
+  unsigned long charIndex = 0;
+  unsigned long charLength = 0;
+  float elapsedTime = 0;
+  DOMString name = "";
+};
+[Exposed=Window]
+interface SpeechSynthesisErrorEvent : SpeechSynthesisEvent {
+  constructor(DOMString type, SpeechSynthesisErrorEventInit eventInitDict);
+  readonly attribute DOMString error;
+};
+dictionary SpeechSynthesisErrorEventInit : SpeechSynthesisEventInit {
+  required DOMString error;
+};

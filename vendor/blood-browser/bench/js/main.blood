@@ -1,0 +1,54 @@
+namespace jsbench
+
+/// Setup (e.g. fake DOM) executes outside the clock. Each sample has an independent heap.
+priv fn sample(setup: str, src: str, name: str, mut rt: js.Runtime, realm: u64) -> str fails { std.sys.IoError } {
+    try {
+        if !setup.is_empty() { let _ = rt.eval_script(setup, "setup")? }
+        let gc = rt.gc_ns
+        let t = std.perf.now_ns()
+        let v = rt.eval_script(src, name)?
+        let ns = std.perf.now_ns() - t
+        let pause = rt.gc_ns - gc
+        "$realm\t$ns\t$pause\t${std.json.encode(rt.to_text(v)?)}\n"
+    } catch {
+        js.Throw { v } => "$realm\t0\t0\t${std.json.encode(rt.format_uncaught(v))}\n"
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { jsjit.Native, std.tasks.PoolTasks, std.sys.Host } { bench()? }
+}
+
+priv fn bench() -> u8 needs { jsjit.Native, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() < 2 { return 2 }
+    let count = std.num.parse_u64(args[0]) ?? 1
+    let src = std.sys.Fs.read_text(args[1])?
+    let setup = if args.len() > 2 { std.sys.Fs.read_text(args[2])? } else { "" }
+    let request = std.sys.Env.var("BLOOD_JS_JIT") ?? ""
+    let mode = if jsjit.enabled(request) { request.clone() } else { "0" }
+    for _ in 0..count {
+        let host = web.Host.offline()?
+        let start = std.perf.now_ns()
+        let rt = js.Runtime.with_host(move host)
+        let realm = std.perf.now_ns() - start
+        defer rt.close()
+        rt.set_deadline(start + 5000000000)
+        let line = run_one(mut rt,setup,src,args[1],realm,mode)?
+        std.sys.Stdio.write_out(line)?
+    }
+    0
+}
+
+priv fn run_one(mut rt: js.Runtime, setup:str, src:str, name:str, realm:u64, mode:str) -> str
+    needs { jsjit.Native, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    if mode != "0" {
+        let (result, stats) = jsjit.with_worker({ move port =>
+            let prior = std.mem.replace(mut rt.host.jit, .Some(move port))
+            if move prior is .Some(old) { old.close() }
+            try sample(setup, src, name, mut rt, realm)
+        })
+        if mode == "trace" { std.sys.Stdio.eprintln(stats.text()) }
+        result?
+    } else { sample(setup, src, name, mut rt, realm)? }
+}

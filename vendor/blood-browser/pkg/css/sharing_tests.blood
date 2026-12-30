@@ -1,0 +1,373 @@
+namespace css
+
+test "reuse matched styles and pseudos without ignoring hints, selectors or attr dependencies" {
+    let d = dom.Document.new()
+    let parent = d.create_element("div")
+    d.append(d.root, parent)
+    let a = d.create_element("a")
+    let b = d.create_element("a")
+    let c = d.create_element("a")
+    let x = d.create_element("a")
+    for n in [a,b,c,x] { d.append(parent,n) }
+    d.set_attr(a, base.atom.HREF, "one")
+    d.set_attr(b, base.atom.HREF, "two")
+    d.set_attr(c, base.atom.HREF, "three")
+    d.set_attr(c, base.atom.ALIGN, "right")
+    d.set_attr(x, base.atom.HREF, "four")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("a::before{content:'x'} a:last-child{display:flex}", "")])
+    let st = e.style_all(mut d)
+    assert st.of_node[a.ix] == st.of_node[b.ix]
+    assert style_id(st,a,.Before) == style_id(st,b,.Before)
+    assert computed_text(st,b,.Before,"content") == "\"x\""
+    assert computed_text(st,c,.None,"text-align") == "right"
+    assert computed_text(st,x,.None,"display") == "flex"
+    e.set_sheets([parse_sheet("a::before{content:var(--missing,attr(href))}", "")])
+    st = e.style_all(mut d)
+    assert computed_text(st,a,.Before,"content") == "\"one\""
+    assert computed_text(st,b,.Before,"content") == "\"two\""
+    e.set_sheets([parse_sheet("a{--v:attr(href)} a::after{content:var(--v)}", "")])
+    st = e.style_all(mut d)
+    assert computed_text(st,b,.After,"content") == "\"two\""
+}
+
+test "registration resets once; a pseudo's variables stay local" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("span")
+    let c = d.create_element("i")
+    d.append(d.root,a)
+    d.append(a,b)
+    d.append(b,c)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @property --x { syntax:"*"; inherits:false; initial-value:2px }
+    div { --x:5px; --z:7px }
+    i::before { --z:9px; content:'x' }
+    """, "")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,b,.None,"--x") == "2px"
+    assert computed_text(st,c,.None,"--z") == "7px"
+    assert computed_text(st,c,.Before,"--z") == "9px"
+    assert st.resolved[st.of_node[c.ix]].var_source == st.of_node[b.ix]
+}
+
+test "walk ordinal counts elements, not text, descendants or filtered siblings" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    :nth-child(2n) { width:1px }
+    :nth-child(2n of span) { height:2px }
+    div > :nth-child(odd) > b { margin-top:3px }
+    """, "")])
+    for i in 0..9 {
+        let t = d.create_text(" ")
+        d.append(a,t)
+        let x = d.create_element(if i % 3 == 0 { "i" } else { "span" })
+        d.append(a,x)
+        let y = d.create_element("b")
+        d.append(x,y)
+    }
+    let st = e.style_all(mut d)
+    for pair in [(":nth-child(2n)","width"), (":nth-child(2n of span)","height"), ("div > :nth-child(odd) > b","margin-top")] {
+        let list = parse_selector(pair.0)?
+        let expected = query(d,d.root,list,false)
+        for i in 0..d.nodes.len().to_u32() {
+            if st.of_node[i] == NO_STYLE { continue }
+            let n = base.NodeId { ix:i }
+            let value = computed_text(st,n,.None,pair.1)
+            assert expected.contains(n) == (value == "1px" || value == "2px" || value == "3px")
+        }
+    }
+}
+
+test "sibling rules style a long list to its end" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    let head = d.create_element("h2")
+    d.append(a, head)
+    let last = head
+    for _i in 0..20000 {
+        last = d.create_element("p")
+        d.append(a, last)
+    }
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("h2 ~ p { width:1px } p:nth-child(n of p) { height:2px }", "")])
+    let st = e.style_all(mut d)
+    let before = d.at(last).prev
+    for n in [before, last] {
+        assert computed_text(st, n, .None, "width") == "1px"
+        assert computed_text(st, n, .None, "height") == "2px"
+    }
+    d.remove(head)
+    st = e.style_all(mut d)
+    assert computed_text(st, last, .None, "width") != "1px"
+    assert computed_text(st, last, .None, "height") == "2px"
+}
+
+test "ancestor rejection respects sibling steps and unconstrained alternatives" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("i")
+    let c = d.create_element("p")
+    let x = d.create_element("b")
+    d.append(d.root,a)
+    d.append(a,b)
+    d.append(a,c)
+    d.append(c,x)
+    d.set_attr(c,base.atom.CLASS,"current")
+    d.set_attr(b,base.atom.ID,"prev")
+    d.set_attr(x,base.atom.TITLE,"yes")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    :is(div > #prev + .current) :where(.none, [title]) { width:5px }
+    :where(.absent, :not(.never)) > :is(i + p, .absent) b { height:6px }
+    div > :is(a, #prev) + p > b { margin-top:7px }
+    """, "")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,x,.None,"width") == "5px"
+    assert computed_text(st,x,.None,"height") == "6px"
+    assert computed_text(st,x,.None,"margin-top") == "7px"
+}
+
+test "variable substitution keeps escapes, case, literal functions and order through invalidation" {
+    let d = dom.Document.new()
+    let x = d.create_element("p")
+    d.append(d.root,x)
+    d.set_attr(x,base.atom.ID,"one")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    p { --n:3px; --a:var(--a); --b:var(--a); --c:calc(2px + VAR(--n)); --d:rgb(1 2 3); --e:AtTr(id) }
+    """, "")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,x,.None,"--c") == "calc(2px + 3px)"
+    assert computed_text(st,x,.None,"--d") == "rgb(1 2 3)"
+    assert computed_text(st,x,.None,"--e") == "\"one\""
+    assert computed_text(st,x,.None,"--b") == ""
+    assert may_expand(r"v\61 r(--n)")
+}
+
+test "variable cache distinguishes specificity, inline declarations and attr substitution" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root,a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    i, i.x.x { --n:1px }
+    .match { --n:2px }
+    i { width:var(--n) }
+    b { --v:attr(id) }
+    """, "")])
+    let nodes: Vec<base.NodeId> = []
+    for i in 0..5 {
+        let n = d.create_element(if i < 3 { "i" } else { "b" })
+        d.append(a,n)
+        d.set_attr(n,base.atom.ID,"item$i")
+        d.set_attr(n,base.atom.CLASS,if i == 1 { "x match" } else { "match" })
+        if i == 2 { d.set_attr(n,base.atom.STYLE,"--n:3px") }
+        nodes.push(n)
+    }
+    let st = e.style_all(mut d)
+    assert computed_text(st,nodes[0],.None,"width") == "2px"
+    assert computed_text(st,nodes[1],.None,"width") == "1px"
+    assert computed_text(st,nodes[2],.None,"width") == "3px"
+    assert computed_text(st,nodes[3],.None,"--v") == "\"item3\""
+    assert computed_text(st,nodes[4],.None,"--v") == "\"item4\""
+}
+
+test "cached substitutions keep separate inherited maps and uncached element attributes" {
+    let d = dom.Document.new()
+    let root = d.create_element("main")
+    d.append(d.root,root)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    section { --size:10px }
+    aside { --size:11px }
+    a,i { width:var(--size); height:attr(data-h px, 5px) }
+    """, "")])
+    let nodes: Vec<base.NodeId> = []
+    let h = d.atoms.intern("data-h")
+    for tag in ["section","aside"] {
+        let p = d.create_element(tag)
+        d.append(root,p)
+        for t in ["a","i"] {
+            let n = d.create_element(t)
+            d.append(p,n)
+            if t == "i" { d.set_attr(n,h,"12") }
+            nodes.push(n)
+        }
+    }
+    let st = e.style_all(mut d)
+    for i in 0..nodes.len() {
+        assert computed_text(st,nodes[i],.None,"width") == (if i < 2 { "10px" } else { "11px" })
+        assert computed_text(st,nodes[i],.None,"height") == (if i % 2 == 0 { "5px" } else { "12px" })
+    }
+}
+
+test "equivalent rule bodies share styles without dropping source order" {
+    let d = dom.Document.new()
+    let h = d.create_element("section")
+    d.append(d.root,h)
+    let children: Vec<base.NodeId> = []
+    for name in ["a","b","a c","b c"] {
+        let n = d.create_element("p")
+        d.append(h,n)
+        d.set_attr(n,base.atom.CLASS,name)
+        children.push(n)
+    }
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet(".a {color:red} .c {color:green} .b {color:red}", "")])
+    let st = e.style_all(mut d)
+    assert st.of_node[children[0].ix] == st.of_node[children[1].ix]
+    assert computed_text(st,children[2],.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(st,children[3],.None,"color") == "rgb(255, 0, 0)"
+}
+
+test "registration cache separates substitution input and converted units at different element sizes" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @property --width { syntax:"<length>"; inherits:false; initial-value:2px }
+    i,b,em { --width:2em; width:var(--width) }
+    i,em { font-size:12px }
+    b { font-size:22px }
+    i::before,b::before,em::before { content:'x'; width:var(--width) }
+    ""","")])
+    let nodes: Vec<base.NodeId> = []
+    for tag in ["i","b","em"] {
+        let n = d.create_element(tag)
+        d.append(root,n)
+        nodes.push(n)
+    }
+    let st = e.style_all(mut d)
+    for i in 0..nodes.len() {
+        let expected = if i == 1 { "44px" } else { "24px" }
+        assert computed_text(st,nodes[i],.None,"width") == expected
+        assert computed_text(st,nodes[i],.None,"--width") == expected
+        assert computed_text(st,nodes[i],.Before,"width") == "2px"
+    }
+}
+
+test "single inline edits without a mutation log preserve unrelated styles and respect nonlocal selectors" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    let a = d.create_element("i")
+    let b = d.create_element("b")
+    d.append(d.root,root)
+    d.append(root,a)
+    d.append(root,b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("div:has(em) { color:red } i[style] { height:4px }","")])
+    let st = e.style_all(mut d)
+    let old = st.of_node[b.ix]
+    d.set_attr(a,base.atom.STYLE,"width:9px")
+    e.restyle(mut d,mut st)
+    assert st.local_edit == a && st.of_node[b.ix] == old
+    assert computed_text(st,a,.None,"height") == "4px"
+    d.remove_attr(a,base.atom.STYLE,.None)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,a,.None,"height") == "auto"
+    e.set_sheets([parse_sheet(r"div:has(:is([st\79 le])) {color: red} [style] + b {width:5px}","")])
+    st = e.style_all(mut d)
+    d.set_attr(a,base.atom.STYLE,"width:8px")
+    e.restyle(mut d,mut st)
+    assert st.local_edit.is_none()
+    assert computed_text(st,b,.None,"width") == "5px"
+    assert computed_text(st,root,.None,"color") == "rgb(255, 0, 0)"
+}
+
+test "grouped pseudo reset shares only an identical cascade" {
+    let d = dom.Document.new()
+    let node = d.create_element("p")
+    d.append(d.root,node)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("p{display:list-item}p::before,p::after,p::marker{color:blue;content:'x'}p::marker{color:red}","")])
+    let st = e.style_all(mut d)
+    assert style_id(st,node,.Before) == style_id(st,node,.After)
+    assert computed_text(st,node,.After,"color") == "rgb(0, 0, 255)"
+    assert computed_text(st,node,.Marker,"color") == "rgb(255, 0, 0)"
+}
+
+test "sampled pseudo cannot reuse a reset from its unanimated counterpart" {
+    let d = dom.Document.new()
+    let node = d.create_element("p")
+    d.append(d.root,node)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("p::before,p::after { opacity:1; content:'x' }","")])
+    let st = e.style_all(mut d)
+    assert style_id(st,node,.Before) == style_id(st,node,.After)
+    let sample = AnimSample { progress:0.5,frames:[
+        AnimFrame { offset:0.0,decls:Decls.parse("opacity:0") }
+        AnimFrame { offset:1.0,decls:Decls.parse("opacity:1") }
+    ] }
+    e.set_samples(node,.After,[move sample])
+    e.restyle_nodes(mut d,mut st,[node])
+    assert st.pool[style_id(st,node,.Before)].opacity == 1.0
+    assert st.pool[style_id(st,node,.After)].opacity == 0.5
+    assert st.local_edit.is_none()
+}
+
+test "a pending pseudo query cannot reuse an unconditional sibling block" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    let a = d.create_element("p")
+    let b = d.create_element("p")
+    d.append(d.root,root)
+    d.append(root,a)
+    d.append(root,b)
+    d.set_attr(a,base.atom.CLASS,"plain")
+    d.set_attr(b,base.atom.CLASS,"conditional")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    .plain::before { content:"x" }
+    @container style(--on) { .conditional::before { content:"x" } }
+    ""","")])
+    let s = e.style_all(mut d)
+    assert style_id(s,a,.Before) != NO_STYLE
+    assert style_id(s,b,.Before) == NO_STYLE
+}
+
+test "logged style batches and detached edits preserve unrelated IDs even with relational rules" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    let a = d.create_element("i")
+    let b = d.create_element("span")
+    let c = d.create_element("strong")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(a,b)
+    d.append(h,c)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("div:has(em) {color:green} [style] { height:4px }","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let size = st.pool.len()
+    let detached = d.create_element("em")
+    d.set_attr(detached,base.atom.STYLE,"display:block")
+    e.restyle(mut d,mut st)
+    assert st.pool.len() == size && st.of_node[detached.ix] == NO_STYLE
+    let other = st.of_node[c.ix]
+    d.set_attr(b,base.atom.STYLE,"margin:10px")
+    d.set_attr(a,base.atom.STYLE,"color:red")
+    d.set_attr(a,base.atom.STYLE,"color:blue")
+    e.restyle(mut d,mut st)
+    assert st.pool.len() == size+2 && st.of_node[c.ix] == other
+    assert computed_text(st,b,.None,"color") == "rgb(0, 0, 255)"
+    assert computed_text(st,b,.None,"margin") == "10px"
+    assert computed_text(st,b,.None,"height") == "4px"
+    d.append(h,detached)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,c,.None,"color") == "rgb(0, 128, 0)"
+    e.set_sheets([parse_sheet("div:has([style]) {padding:2px}","")])
+    st = e.style_all(mut d)
+    d.remove_attr(b,base.atom.STYLE,.None)
+    d.remove_attr(a,base.atom.STYLE,.None)
+    d.remove_attr(detached,base.atom.STYLE,.None)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,h,.None,"padding") == "0px"
+}

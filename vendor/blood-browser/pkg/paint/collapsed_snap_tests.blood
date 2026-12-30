@@ -1,0 +1,19 @@
+namespace paint
+
+test "collapsed grid rounds stroke edges, including corners at fractional coordinates" {
+    let pg = page(64.0,40.0)
+    pg.s.texts[0].border_collapse = .Collapse
+    let table = add_box(mut pg,1,"table",rect(8.0,8.0,40.0,20.0),base.WHITE)
+    pg.t.boxes[table].kind = .Table
+    let a = add_box(mut pg,table,"td",rect(0.5,0.5,19.5,19.0),base.WHITE)
+    let b = add_box(mut pg,table,"td",rect(20.0,0.5,19.5,19.0),base.WHITE)
+    for k in a..=b {
+        pg.t.boxes[k].kind = .TableCell
+        pg.s.pool[k].border = [css.BorderSide { width:1.0,style:.Solid,color:base.BLACK };4]
+    }
+    let bm = shot(mut pg)
+    assert pixel(bm,8,8) == base.BLACK && pixel(bm,9,9) == base.WHITE
+    assert pixel(bm,8,15) == base.BLACK && pixel(bm,9,15) == base.WHITE
+    assert pixel(bm,27,15) == base.WHITE && pixel(bm,28,15) == base.BLACK
+    assert pixel(bm,47,27) == base.BLACK && pixel(bm,48,28) == base.WHITE
+}

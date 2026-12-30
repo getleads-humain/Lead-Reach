@@ -1,0 +1,85 @@
+namespace raster
+
+/// Reflect pixel centres across the two edges. In particular a kernel
+/// wider than the whole box can cross each edge more than once.
+@inline
+priv fn mirror_pixel(v:i32, lo:i32, hi:i32) -> i32 {
+    if v >= lo && v < hi { return v }
+    let width = hi.to_i64() - lo.to_i64()
+    let period = 2 * width
+    let d = (v.to_i64() - lo.to_i64()) % period
+    if d < 0 { d += period }
+    (lo.to_i64() + (if d < width { d } else { period - d - 1 })).to_i32()
+}
+
+priv fn mirror_coord(v:f32, lo:f32, width:f32) -> f32 {
+    let n = (v - lo) / width
+    let phase = n - 2.0 * (n * 0.5).floor()
+    lo + width * (if phase > 1.0 { 2.0 - phase } else { phase })
+}
+
+/// Populate a just-pushed filter layer from its parent. The layer includes
+/// the filter halo. Only the resulting composite sees the rounded clip;
+/// the blur's input domain is the unrounded border box, not the clip or
+/// the entire surface. Both layer origins are in device coordinates.
+pub fn Canvas.copy_backdrop(mut c:Canvas, r:base.Rect) {
+    if c.layers.is_empty() || r.is_empty() || !c.bm.is_sane() { return }
+    let parent: view Layer = c.layers[c.layers.len()-1]
+    if !parent.bm.is_sane() { return }
+    let src: [u8] = parent.bm.px
+    let sw = parent.bm.w.to_i32()
+    let sh = parent.bm.h.to_i32()
+    let width = c.bm.w.to_u64()
+    c.touch(c.ox,c.oy,c.ox+c.bm.w.to_i32(),c.oy+c.bm.h.to_i32())
+    if upright(c.m,r) is .Some(b) {
+        let l = to_px((b.x0+0.5).floor())
+        let t = to_px((b.y0+0.5).floor())
+        let right = imax(l+1,to_px((b.x1+0.5).floor()))
+        let bottom = imax(t+1,to_px((b.y1+0.5).floor()))
+        let mid0 = imin(width.to_i32(), imax(0, imax(l, parent.ox) - c.ox)).to_u64()
+        let mid1 = imax(mid0.to_i32(), imin(width.to_i32(), imin(right, parent.ox + sw) - c.ox)).to_u64()
+        let xs: Vec<i32> = if mid0 > 0 || mid1 < width { Vec.with_capacity(width) } else { [] }
+        if mid0 > 0 || mid1 < width {
+            for i in 0..width { xs.push(mirror_pixel(c.ox+i.to_i32(),l,right) - parent.ox) }
+        }
+        for y in 0..c.bm.h.to_u64() {
+            let sy = mirror_pixel(c.oy+y.to_i32(),t,bottom) - parent.oy
+            if sy < 0 || sy >= sh { continue }
+            let row = sy.to_u64()*parent.bm.w.to_u64()
+            let dst_row = y*width*4
+            for x in 0..mid0 {
+                let sx = xs[x]
+                if sx < 0 || sx >= sw { continue }
+                let pixel = std.bytes.load_u32_le(src,(row+sx.to_u64())*4)
+                std.bytes.store_u32_le_slice(mut c.bm.px,dst_row+x*4,pixel)
+            }
+            if mid1 > mid0 {
+                let src_at = (row + (c.ox + mid0.to_i32() - parent.ox).to_u64()) * 4
+                let dst_at = dst_row + mid0 * 4
+                let nbytes = (mid1 - mid0) * 4
+                let _ = std.slice.copy_from(mut c.bm.px[dst_at..dst_at+nbytes], src[src_at..src_at+nbytes])
+            }
+            for x in mid1..width {
+                let sx = xs[x]
+                if sx < 0 || sx >= sw { continue }
+                let pixel = std.bytes.load_u32_le(src,(row+sx.to_u64())*4)
+                std.bytes.store_u32_le_slice(mut c.bm.px,dst_row+x*4,pixel)
+            }
+        }
+        return
+    }
+    // For a rotated or sheared box reflect in local axes, not in the
+    // rectangle enclosing the transformed corners.
+    let .Some(inv) = invert(c.m) else { return }
+    for y in 0..c.bm.h.to_u64() {
+        for x in 0..width {
+            let p = inv.apply(c.ox.to_f32()+x.to_f32()+0.5,c.oy.to_f32()+y.to_f32()+0.5)
+            let q = c.m.apply(mirror_coord(p.x,r.x,r.w),mirror_coord(p.y,r.y,r.h))
+            let sx = to_px(q.x.floor()) - parent.ox
+            let sy = to_px(q.y.floor()) - parent.oy
+            if sx < 0 || sx >= sw || sy < 0 || sy >= sh { continue }
+            let pixel = std.bytes.load_u32_le(src,(sy.to_u64()*parent.bm.w.to_u64()+sx.to_u64())*4)
+            std.bytes.store_u32_le_slice(mut c.bm.px,(y*width+x)*4,pixel)
+        }
+    }
+}

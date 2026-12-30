@@ -1,0 +1,105 @@
+namespace web
+
+/// RFC 5892 Appendix A. A virama immediately before either joiner is
+/// sufficient. Otherwise ZWNJ needs joining letters on both sides, with
+/// only transparent characters intervening.
+priv fn valid_joiners(label: str) -> bool {
+    let virama = false
+    let left = false
+    let need_right = false
+    for c in label.chars() {
+        let join = fonts.joining_type(c)
+        if need_right && join != .Transparent {
+            if !(join is .Right | .Dual) { return false }
+            need_right = false
+        }
+        if !virama {
+            if c == 0x200d { return false }
+            if c == 0x200c {
+                if !left { return false }
+                need_right = true
+            }
+        }
+        if join != .Transparent { left = join is .Left | .Dual }
+        virama = fonts.combining_class(c) == 9
+    }
+    !need_right
+}
+
+/// RFC 5893 §2, applied to every nonempty label of a bidi domain.
+priv fn valid_bidi_label(label: str) -> bool {
+    let first = true
+    let rtl = false
+    let european = false
+    let arabic = false
+    let valid_end = false
+    for c in label.chars() {
+        let dir = fonts.label_direction(c)
+        if first {
+            if !(dir is .L | .R) { return false }
+            rtl = dir == .R
+            first = false
+        }
+        match dir {
+            .L => { if rtl { return false } }
+            .R => { if !rtl { return false } }
+            .EN => { european = true }
+            .AN => { if !rtl { return false }; arabic = true }
+            .NSM => continue
+            .Neutral => {}
+            .Invalid => return false
+        }
+        valid_end = dir != .Neutral
+    }
+    (first || valid_end) && !(arabic && european)
+}
+
+/// std.url performed mapping, normalization and ASCII serialization.
+/// Check the resulting Unicode labels, including any ACE labels that
+/// were already present in the input.
+priv fn valid_domain_context(host: str) -> bool {
+    let .Ok(domain) = try std.url.domain_to_unicode_with(host,std.url.IdnaOptions {
+        verify_dns_length:false, check_hyphens:false
+    }) else { return false }
+    let bidi = false
+    for c in domain.chars() {
+        if fonts.label_direction(c) is .R | .AN { bidi = true; break }
+    }
+    for label in domain.split(".") {
+        if (label.contains("\u{200c}") || label.contains("\u{200d}")) && !valid_joiners(label) { return false }
+        if bidi && !valid_bidi_label(label) { return false }
+    }
+    true
+}
+
+// The URL Standard bypasses ToASCII errors for an all-ASCII domain,
+// including literal xn-- labels. Inspect just the source host, not the
+// credentials or path. Percent decoding happens before this ASCII test.
+priv fn unicode_host(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { return true }
+        if s.byte(i) == '%' && i+2 < s.len() && url_hex(s.byte(i+1)) >= 8 && url_hex(s.byte(i+1)) < 16 && url_hex(s.byte(i+2)) < 16 { return true }
+    }
+    false
+}
+
+priv fn valid_url_context(input: str, u: std.url.Url, parent_scheme: str) -> bool {
+    if !url_special(u.scheme) || !u.host.contains("xn--") { return true }
+    let s = input.replace("\t","").replace("\n","").replace("\r","")
+    let at: u64 = 0
+    while at < s.len() && s.byte(at) <= 32 { at += 1 }
+    let explicit = s.len() > at + u.scheme.len() && s.byte(at+u.scheme.len()) == ':' &&
+        std.text.eq_ignore_ascii_case(s[at..at+u.scheme.len()],u.scheme)
+    if explicit { at += u.scheme.len()+1 }
+    let start = at
+    while at < s.len() && s.byte(at) is '/' | 92 { at += 1 }
+    if u.scheme == "file" {
+        if at-start != 2 { return true }
+    } else if at-start < 2 && (!explicit || u.scheme == parent_scheme) { return true }
+    let from = at
+    while at < s.len() && !(s.byte(at) is '/' | 92 | '?' | '#') {
+        if s.byte(at) == '@' { from = at+1 }
+        at += 1
+    }
+    !unicode_host(s[from..at]) || valid_domain_context(u.host)
+}

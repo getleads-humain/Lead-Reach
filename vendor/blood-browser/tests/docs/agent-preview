@@ -1,0 +1,28 @@
+#!/bin/bash
+# Test a not-yet-merged agent build without exposing its pages to Fumadocs.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+bin=$(realpath "${1:?pass the blood-browser executable}")
+case "${2:-}" in --write|'') ;; *) exit 2;; esac
+preview=tools/docs/outlines/agent-next
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+docs="$stage/apps/web/content/docs"
+mkdir -p "$stage"/{tools/docs,tests/lab,tests/docs,tests/mcp} "$docs"
+cp tools/docs/{agent,scripts,mcp}.mjs "$stage/tools/docs"
+cp tests/lab/{util,png,sh}.mjs "$stage/tests/lab"
+cp tests/docs/{agent-live,agent-access,shop,provider,public-examples,scripts-live}.mjs tests/docs/mcp-live.py "$stage/tests/docs"
+cp apps/web/content/docs/{agent,agent-tasks,saved-scripts,mcp,mcp-server}.mdx "$preview/agent-access.mdx" "$docs"
+ln -s "$PWD/tests/mcp/node_modules" "$stage/tests/mcp/node_modules"
+for part in agent scripts mcp; do
+  timeout 35 node "$stage/tools/docs/$part.mjs" --bin "$bin" --write
+done
+grep -q -e '--allow-origin' "$docs/agent-commands.mdx"
+timeout 70 node "$stage/tests/docs/agent-live.mjs" --bin "$bin"
+timeout 70 node "$stage/tests/docs/scripts-live.mjs" --bin "$bin"
+timeout 60 node "$stage/tests/docs/agent-access.mjs" --bin "$bin"
+timeout 150 python3 "$stage/tests/docs/mcp-live.py" --bin "$bin"
+for page in agent-commands script-api mcp-tools; do
+  if [[ ${2:-} == --write ]]; then cp "$docs/$page.mdx" "$preview/"; fi
+  diff -u "$preview/$page.mdx" "$docs/$page.mdx"
+done

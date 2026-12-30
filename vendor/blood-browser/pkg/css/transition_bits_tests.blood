@@ -1,0 +1,34 @@
+namespace css
+
+test "transition mask includes inherited names and implicit currentcolor in property order" {
+    let d = dom.Document.new()
+    let x = d.create_element("section")
+    let y = d.create_element("div")
+    let z = d.create_element("p")
+    d.append(d.root,x)
+    d.append(x,y)
+    d.append(y,z)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    section { color:blue; font-size:12px; padding:2px }
+    section.x { color:red; font-size:19px; padding:4px }
+    p { border:4px solid; opacity:.5; left:1px }
+    .x p { line-height:22px; left:2px; opacity:.75 }
+    ""","")])
+    let old = e.style_all(mut d)
+    d.set_attr(x,base.atom.CLASS,"x")
+    let now = e.style_all(mut d)
+    let a = old.of_node[z.ix]
+    let b = now.of_node[z.ix]
+    let changed = changed_props(old,a,now,b)
+    assert changed.contains(prop.COLOR)
+    assert changed.contains(prop.BORDER_LEFT_COLOR)
+    assert changed.contains(prop.FONT_SIZE)
+    assert changed.contains(prop.LEFT)
+    assert changed.contains(prop.LINE_HEIGHT)
+    assert changed.contains(prop.OPACITY)
+    assert !changed.contains(prop.PADDING_LEFT)
+    for i in 1..changed.len() { assert changed[i-1] < changed[i] }
+    assert changed_props(now,b,old,a) == changed
+    assert changed_props(now,b,now,b).is_empty()
+}

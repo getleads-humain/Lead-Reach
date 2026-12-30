@@ -1,0 +1,22 @@
+namespace layout
+
+test "ch widths and height constraints follow real metrics rather than half an em" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let a = d.create_element("div")
+    let sample = d.create_element("div")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(h,sample)
+    let zeros = d.create_text("0000000000")
+    d.append(sample,zeros)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div{font:20px/25px Arial}div:first-child{width:300px;max-width:10ch;height:2lh}div:last-child{width:max-content}","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:500.0,h:200.0 } })
+    let width = t.page_rect(t.of_node[a.ix]).w
+    assert (width-t.page_rect(t.of_node[sample.ix]).w).abs() < 0.1
+    assert width > 105.0
+    assert t.page_rect(t.of_node[a.ix]).h == 50.0
+}

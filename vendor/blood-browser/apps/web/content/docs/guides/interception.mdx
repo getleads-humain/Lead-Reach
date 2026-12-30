@@ -1,0 +1,105 @@
+---
+title: Intercepting requests
+description: Answer a request locally or change a response before the page sees it.
+---
+
+For a fixed set of recorded replies, use a [HAR](/docs/guides/har).
+To skip an entire resource type, use `--block`.
+
+To skip hosts, use `--block-hosts ads.example,stats.example`, or `block_hosts`
+over HTTP. Each name also covers its subdomains; `*.ads.example` means the same.
+A single `*` blocks every host. Letter case doesn't matter. Write international
+names in their `xn--` form. Leave out ports and `https://`: such an entry
+matches nothing. An IP address matches only URLs that contain that address,
+not names that resolve to it. Redirects and WebSockets are checked too. If the
+page's own host is on the list, the command fails with `blocked` (exit code 4).
+
+## Answer a request locally
+
+Start the [Puppeteer listener](/docs/puppeteer). Run this Node module.
+No server is needed on port 8080: the client supplies the document.
+
+```js
+import puppeteer from 'puppeteer-core';
+
+const port = process.env.CDP_PORT || 9222;
+const browser = await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}` });
+try {
+  const page = await browser.newPage();
+  const address = 'http://127.0.0.1:8080/guide';
+  await page.setRequestInterception(true);
+  page.on('request', request => {
+    if (request.url() !== address) return request.abort();
+    return request.respond({
+      status: 200,
+      contentType: 'text/html',
+      body: '<title>Local guide</title><p>No network needed</p>'
+    });
+  });
+  const result = await page.goto(address);
+  console.log(result.status(), await page.title());
+  await page.close();
+} finally {
+  await browser.disconnect();
+}
+```
+
+Expect `200 Local guide`. Install the handler before navigation. Continue,
+answer or abort each paused request once.
+
+## Change a real response
+
+Use [Playwright](/docs/playwright) with the same listener. This Node
+module starts a local site and changes one word before parsing. The
+request has already reached the server: editing a reply can't undo a write.
+
+```js
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { chromium } from 'playwright-core';
+
+const port = process.env.CDP_PORT || 9222;
+const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+const site = createServer((request, response) => {
+  response.writeHead(200, { 'Content-Type': 'text/html' });
+  response.end('<title>Draft</title>');
+});
+try {
+  site.listen(0, '127.0.0.1');
+  await once(site, 'listening');
+  const url = `http://127.0.0.1:${site.address().port}/notes`;
+  const page = await browser.newPage();
+  const client = await page.context().newCDPSession(page);
+  await client.send('Fetch.enable', {
+    patterns: [{ urlPattern: url, requestStage: 'Response' }]
+  });
+  const paused = once(client, 'Fetch.requestPaused');
+  const navigation = page.goto(url);
+  const [{ requestId }] = await paused;
+  const reply = await client.send('Fetch.getResponseBody', { requestId });
+  const html = Buffer.from(reply.body, reply.base64Encoded ? 'base64' : 'utf8');
+  const edited = html.toString().replace('Draft', 'Final');
+  await client.send('Fetch.fulfillRequest', {
+    requestId, responseCode: 200,
+    responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+    body: Buffer.from(edited).toString('base64')
+  });
+  await navigation;
+  console.log(await page.title());
+  await page.close();
+} finally {
+  site.close();
+  await browser.close();
+}
+```
+
+Expect `Final`. Don't await navigation before handling the pause. The
+page can't finish loading until the handler replies.
+
+Use `Fetch.continueResponse` to keep the body. If you take the body as
+a stream, read it sequentially with `IO.read`, then fulfill or fail the
+request.
+
+Filter narrowly. Redirects and preflights can pause too. CORS still
+applies. A synchronous page operation can force release of a slow
+interception, so don't use a pause as a security boundary.

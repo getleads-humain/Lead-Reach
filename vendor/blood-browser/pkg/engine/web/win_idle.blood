@@ -1,0 +1,66 @@
+namespace web
+
+pub struct IdleDeadline {
+    priv stop: u64 = 0
+    priv timed_out: bool = false
+}
+pub fn IdleDeadline_did_timeout(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.idle_deadline.at[this.ix].timed_out }
+pub fn IdleDeadline_time_remaining(rt: js.Runtime, this: Handle) -> f64 {
+    let stop = rt.host.slots.idle_deadline.at[this.ix].stop
+    // Idle slices are wall-clock allowances even while CDP freezes page time.
+    let t = if rt.host.scheduler.virtual_ns != 0 { now() } else { rt.host.page_now() }
+    if stop <= t { 0.0 } else { (stop - t).to_f64() / 1000000.0 }
+}
+
+/// An idle period lasts at most 50 ms, or until a pending alarm. Expired
+/// callbacks receive no speculative time budget.
+priv fn win_idle_deadline(mut rt: js.Runtime, timeout: u64) -> js.Value {
+    let t = rt.host.page_now()
+    // Store an idle allowance on the wall clock while virtual page time is frozen.
+    let idle_now = if rt.host.scheduler.virtual_ns != 0 { now() } else { t }
+    let stop = idle_now + std.num.min(rt.host.deadline.saturating_sub(now()), 50_000_000)
+    for alarm in rt.host.scheduler.alarms {
+        if !(alarm.kind is .Idle) {
+            // Alarm deadlines are page time; turn them into a remaining duration
+            // before limiting a wall-clock idle allowance under virtual time.
+            let wait = alarm.at.saturating_sub(t)
+            stop = std.num.min(stop, idle_now + wait)
+        }
+    }
+    if timeout <= t { stop = idle_now }
+    let h = add_idle_deadline(mut rt, IdleDeadline { stop, timed_out: timeout <= t })
+    wrap_idle_deadline(mut rt, h)
+}
+
+priv fn schedule_frame(mut rt: js.Runtime, kind: Callback, f: js.Value, delay: u32) -> u32 fails { js.Throw } {
+    if !rt.is_callable(f) { fail rt.type_error("Expected a callback") }
+    let fn_root = rt.root(f)
+    rt.host.scheduler.next = rt.host.scheduler.next.wrapping_add(1)
+    let handle = rt.host.scheduler.next
+    let timeout = if delay == 0 { std.u64.MAX } else { deadline_in(delay.to_u64()) }
+    rt.host.view.scripts.callbacks.insert(handle, Timer { cause: rt.host.cause, fn_root, kind, timeout, args: [], repeat: false })
+    rt.host.schedule(kind, handle, delay, false)
+    handle
+}
+priv fn cancel_frame(mut rt: js.Runtime, kind: Callback, handle: u32) {
+    if rt.host.view.scripts.callbacks.get_view(handle) is .Some(t) && t.kind == kind {
+        rt.host.cancel_callback(kind, handle)
+        release_timer(mut rt, handle)
+    }
+}
+pub fn Window_request_idle_callback(mut rt: js.Runtime, f: js.Value, opts: IdleRequestOptions) -> u32 fails { js.Throw } {
+    schedule_frame(mut rt, .Idle, f, opts.timeout)?
+}
+pub fn Window_cancel_idle_callback(mut rt: js.Runtime, handle: u32) { cancel_frame(mut rt, .Idle, handle) }
+pub fn AnimationFrameProvider_request_animation_frame(mut rt: js.Runtime, f: js.Value) -> u32 fails { js.Throw } {
+    schedule_frame(mut rt, .Animation, f, 0)?
+}
+pub fn AnimationFrameProvider_cancel_animation_frame(mut rt: js.Runtime, handle: u32) { cancel_frame(mut rt, .Animation, handle) }
+
+/// Virtual time shifts alarm deadlines. Pass the shifted timeout to the
+/// callback rather than comparing wall time to the original registration.
+priv fn update_idle_timeout(mut h: Host, handle: u32, at: u64) {
+    if h.view.scripts.callbacks.index_of_opt(handle) is .Some(i) {
+        h.view.scripts.callbacks.with_value_mut(i, { mut timer => timer.timeout = at })
+    }
+}

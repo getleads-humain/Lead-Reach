@@ -1,0 +1,519 @@
+/// Where boxes are, as scripts ask: client rectangles through transforms and scrolling, `offset*`,
+/// `client*` and `scroll*`. Everything reads the last layout; `ensure_layout` costs nothing when
+/// nothing changed.
+namespace web
+
+/// The box of a node, laid out now if needed. `layout.NONE` when it has none.
+pub fn fresh_box(mut h: Host, n: base.NodeId) -> u32 {
+    geometry_box(mut h,n,"geometry")
+}
+
+priv fn geometry_box(mut h:Host,n:base.NodeId,reason:str) -> u32 {
+    if !request_layout(mut h,reason,n) { return layout.NONE }
+    if n.ix >= h.view.tree.of_node.len() { return layout.NONE }
+    let b = h.view.tree.of_node[n.ix]
+    if h.o.layout_mode is .Demand | .Batch && b != layout.NONE && h.view.tree.boxes[b].kind is .Inline | .Text | .Break {
+        let owner = line_owner(h,b)
+        if owner != layout.NONE { index_lines(mut h.view.inline_reads,h.view.tree,owner) }
+    }
+    b
+}
+priv fn moved(x: f32, y: f32) -> base.Affine { base.Affine { e: x, f: y, ..base.IDENTITY } }
+
+/// A box's own transform about its origin, in coordinates that start at its border box.
+priv fn own_transform(h: Host, b: u32) -> Option<base.Affine> {
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    if x.style >= h.view.styles.pool.len() { return .None }
+    let s: view css.ComputedStyle = h.view.styles.pool[x.style]
+    if s.transform.is_empty() || x.kind is .Inline || x.kind is .Text || x.node.is_none() { return .None }
+    let ox = h.view.styles.resolve(s.transform_origin.0, x.w)
+    let oy = h.view.styles.resolve(s.transform_origin.1, x.h)
+    .Some(moved(ox, oy).mul(ops_matrix(h.view.styles, s.transform, x.w, x.h)).mul(moved(0.0 - ox, 0.0 - oy)))
+}
+priv fn is_fixed(h: Host, b: u32) -> bool {
+    let s = h.view.tree.boxes[b].style
+    s < h.view.styles.pool.len() && h.view.styles.pool[s].position is .Fixed
+}
+
+/// From coordinates that start at the border box of `b` to those of the box `top` (which must be an
+/// origin of it), or with `NONE` to the viewport.
+pub fn box_matrix(h: Host, b: u32, top: u32) -> base.Affine {
+    let m = base.IDENTITY
+    let at = b
+    while at != top {
+        if own_transform(h, at) is .Some(t) { m = t.mul(m) }
+        m = moved(h.view.tree.boxes[at].x, h.view.tree.boxes[at].y).mul(m)
+        let o = h.view.tree.boxes[at].origin
+        if o == layout.NONE { break }
+        if o == 0 {
+            // Fixed boxes already track the viewport in page coordinates.
+            if top == layout.NONE { m = moved(0.0 - h.view.scroll.x, 0.0 - h.view.scroll.y).mul(m) }
+        } else { m = moved(0.0 - h.view.tree.boxes[o].scroll_x, 0.0 - h.view.tree.boxes[o].scroll_y).mul(m) }
+        at = o
+    }
+    m
+}
+/// The rectangle around `r` after `m`.
+pub fn map_bounds(m: base.Affine, r: base.Rect) -> base.Rect {
+    if m.b == 0.0 && m.c == 0.0 && m.a == 1.0 && m.d == 1.0 { return r.offset(m.e, m.f) }
+    let p: [base.Point; 4] = [m.apply(r.x, r.y), m.apply(r.right(), r.y), m.apply(r.right(), r.bottom()), m.apply(r.x, r.bottom())]
+    let x0 = p[0].x
+    let x1 = p[0].x
+    let y0 = p[0].y
+    let y1 = p[0].y
+    for i in 1..4 {
+        x0 = std.f32.min(x0, p[i].x)
+        x1 = std.f32.max(x1, p[i].x)
+        y0 = std.f32.min(y0, p[i].y)
+        y1 = std.f32.max(y1, p[i].y)
+    }
+    base.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// The block whose lines hold inline box `b`: the nearest ancestor that isn't inline.
+priv fn line_owner(h: Host, b: u32) -> u32 {
+    let at = h.view.tree.boxes[b].parent
+    while at != layout.NONE && h.view.tree.boxes[at].kind is .Inline { at = h.view.tree.boxes[at].parent }
+    at
+}
+/// Line fragments are content coordinates. box_matrix accounts for
+/// ancestors' scroll offsets, but not the line owner's own scroll.
+priv fn fragment_matrix(h:Host,owner:u32) -> base.Affine {
+    let b = h.view.tree.boxes[owner]
+    box_matrix(h,owner,layout.NONE).mul(moved(-b.scroll_x,-b.scroll_y))
+}
+
+/// The fragments of an inline or text box, relative to the block they're in.
+priv fn frag_rects(h: Host, b: u32, owner: u32) -> Vec<base.Rect> {
+    let out: Vec<base.Rect> = []
+    if owner == layout.NONE { return out }
+    let cursor = fragments(h,b,owner)
+    while next_fragment(mut cursor,h) is .Some(k) {
+        let f = h.view.tree.frags[k]
+        out.push(base.Rect { x: f.x, y: f.y, w: f.w, h: f.h })
+    }
+    out
+}
+
+/// `getClientRects` of a node: the border box of a block, one rectangle for each line of an inline.
+pub fn client_rects(mut h: Host, n: base.NodeId) -> Vec<base.Rect> {
+    let b = geometry_box(mut h,n,"rects")
+    if b == layout.NONE {
+        // `display: contents` has none, and neither does what isn't shown.
+        return match inside_rect(mut h, n) { .Some(r) => [r], .None => [] }
+    }
+    box_rects(h, b)
+}
+pub fn box_rects(h: Host, b: u32) -> Vec<base.Rect> {
+    if h.view.tree.boxes[b].kind is .Inline | .Text | .Break {
+        let owner = line_owner(h, b)
+        let rects = frag_rects(h, b, owner)
+        if rects.is_empty() { return rects }
+        let m = fragment_matrix(h,owner)
+        for r in mut rects { r = map_bounds(m, r) }
+        return rects
+    }
+    [map_bounds(box_matrix(h, b, layout.NONE), own_rect(h, b))]
+}
+
+/// A box in its own coordinates. A ruby element is an inline: only as high as the font of its base.
+priv fn own_rect(h: Host, b: u32) -> base.Rect {
+    let x = h.view.tree.boxes[b]
+    let r = base.Rect { x: 0.0, y: 0.0, w: x.w, h: x.h }
+    if !(h.view.styles.pool[x.style].display is .Ruby) || x.first == layout.NONE { return r }
+    let text = h.view.tree.boxes[x.first]
+    if text.lines_from >= text.lines_to { return r }
+    let line = h.view.tree.lines[text.lines_from]
+    for i in line.from..line.to {
+        let f = h.view.tree.frags[i]
+        if h.view.tree.boxes[f.box].kind is .Text { r.y = text.y + f.y; r.h = f.h; break }
+    }
+    r
+}
+/// The union as `getBoundingClientRect` makes it: empty rectangles count only if all are.
+pub fn bounds_of(rects: [base.Rect]) -> base.Rect {
+    let out = base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    // A forced break may have a zero-width fragment on a later
+    // line. Preserve it in getClientRects, but not in an inked union.
+    for r in rects { out = out.union(r) }
+    out
+}
+pub fn bounding_rect(mut h: Host, n: base.NodeId) -> base.Rect {
+    let b = geometry_box(mut h,n,"rect")
+    if b == layout.NONE { return inside_rect(mut h, n) ?? base.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    rect_of_box(h, b)
+}
+/// The same for a box of the tree as it is: nothing is laid out, so other box numbers stay good.
+priv fn rect_of_box(h: Host, b: u32) -> base.Rect {
+    if h.view.tree.boxes[b].kind is .Inline | .Text | .Break { return bounds_of(box_rects(h, b)) }
+    map_bounds(box_matrix(h, b, layout.NONE), own_rect(h, b))
+}
+
+/// Layout works in 64ths of a pixel, and scripts see that.
+priv fn snapped(x: f32) -> f64 { std.f64.round(x.to_f64() * 64.0) / 64.0 }
+pub fn new_rect(mut rt: js.Runtime, r: base.Rect, cls: u16) -> Handle {
+    let h = add_dom_rect_read_only(mut rt, DOMRectReadOnly { x: snapped(r.x), y: snapped(r.y), width: snapped(r.w), height: snapped(r.h) })
+    rt.host.slots.dom_rect_read_only.cls[h.ix] = cls
+    h
+}
+
+pub fn Element_get_bounding_client_rect(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    let r = bounding_rect(mut rt.host, this)
+    new_rect(mut rt, r, CLS_DOM_RECT)
+}
+pub fn Element_get_client_rects(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    let rects = client_rects(mut rt.host, this)
+    new_rect_list(mut rt, rects)
+}
+pub fn new_rect_list(mut rt: js.Runtime, rects: Vec<base.Rect>) -> Handle {
+    let list: Vec<js.Value> = []
+    for r in rects {
+        let one = new_rect(mut rt, r, CLS_DOM_RECT)
+        list.push(wrap_dom_rect_read_only(mut rt, one))
+    }
+    add_dom_rect_list(mut rt, DOMRectList { rects: move list })
+}
+
+// -- `offset*`, `client*` ----------------------------------------------------------------------------
+
+priv fn whole(x: f32) -> i32 { std.f32.floor(x + 0.5).to_i32() }
+
+/// The top left corner of a node's box from that of box `top` (or the page), ignoring transforms and
+/// scrolling.
+priv fn flow_offset(h: Host, b: u32, top: u32) -> base.Point {
+    let p = base.Point { x: 0.0, y: 0.0 }
+    let at = b
+    if h.view.tree.boxes[b].kind is .Inline | .Text | .Break {
+        let owner = line_owner(h, b)
+        if owner == layout.NONE { return p }
+        let cursor = fragments(h,b,owner)
+        let .Some(k) = next_fragment(mut cursor,h) else { return p }
+        p = base.Point { x:h.view.tree.frags[k].x,y:h.view.tree.frags[k].y }
+        at = owner
+    }
+    while at != top && at != layout.NONE {
+        p.x += h.view.tree.boxes[at].x
+        p.y += h.view.tree.boxes[at].y
+        at = h.view.tree.boxes[at].origin
+    }
+    p
+}
+priv fn style_of(h: Host, n: base.NodeId) -> u32 { css.style_id(h.view.styles, n, .None) }
+
+/// DOM offset and client sizes are local CSS pixels, whereas client
+/// rects and the box tree include accumulated CSS zoom.
+priv fn local_zoom(h:Host,n:base.NodeId) -> f32 {
+    let i = style_of(h,n)
+    if i >= h.view.styles.pool.len() { return 1.0 }
+    h.view.styles.texts[h.view.styles.pool[i].text].zoom
+}
+
+pub fn offset_parent(mut h: Host, n: base.NodeId) -> base.NodeId {
+    let b = geometry_box(mut h,n,"offset parent")
+    if b == layout.NONE || h.doc.is_element(n, base.atom.BODY) || h.doc.at(n).parent == h.doc.root { return base.NO_NODE }
+    let s = style_of(h, n)
+    if s != css.NO_STYLE && h.view.styles.pool[s].position is .Fixed {
+        // Only a transformed ancestor holds a fixed box.
+        let o = h.view.tree.boxes[b].origin
+        return if o == layout.NONE || o == 0 { base.NO_NODE } else { h.view.tree.boxes[o].node }
+    }
+    style_parent(h,n,s)
+}
+
+priv fn style_parent(h:Host,n:base.NodeId,s:u32) -> base.NodeId {
+    let z = local_zoom(h,n)
+    let own_static = s == css.NO_STYLE || h.view.styles.pool[s].position is .Static
+    let at = flat_parent(h.doc, n)
+    while at.is_some() {
+        if h.doc.at(at).kind is .Element {
+            if h.doc.is_element(at, base.atom.BODY) { return at }
+            let id = style_of(h, at)
+            if id != css.NO_STYLE {
+                let p: view css.ComputedStyle = h.view.styles.pool[id]
+                if h.view.styles.texts[p.text].zoom != z || !(p.position is .Static) || !p.transform.is_empty() || p.will_change_stacking || !p.filters.is_empty() || p.contain & 6 != 0 { return at }
+            }
+            if own_static && (h.doc.is_element(at, base.atom.TD) || h.doc.is_element(at, base.atom.TH) || h.doc.is_element(at, base.atom.TABLE)) { return at }
+        }
+        at = flat_parent(h.doc, at)
+    }
+    base.NO_NODE
+}
+/// The parent, or a shadow root's host.
+pub fn flat_parent(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let p = d.at(n).parent
+    if p.is_some() { return p }
+    if d.at(n).flags & dom.F_SHADOW_ROOT != 0 { d.at(n).host } else { base.NO_NODE }
+}
+pub fn HTMLElement_offset_parent(mut rt: js.Runtime, this: base.NodeId) -> base.NodeId {
+    read_offset_parent(mut rt.host,this)
+}
+
+priv fn pending_geometry(h:Host) -> bool {
+    h.o.layout_mode is .Batch &&
+        (h.view.layout_dirty || h.view.sheets_dirty || h.view.styles.version != h.doc.version)
+}
+
+priv fn finish_offset_layout(mut h:Host,reason:str,target:base.NodeId,clean:bool) -> bool {
+    let dirty = h.view.layout_dirty
+    let t = now()
+    if !solve_requested(mut h,reason,target,clean) { return false }
+    if dirty && !h.view.layout_dirty {
+        h.work.layouts += 1
+        h.work.layout_ns += now() - t
+        phone_zoom(mut h)
+    }
+    true
+}
+
+priv fn read_offset_parent(mut h:Host,n:base.NodeId) -> base.NodeId {
+    if !pending_geometry(h) { return offset_parent(mut h,n) }
+    if h.view.parent != NO_SLOT { sync_frame_viewport(mut h) }
+    phone_fit(mut h)
+    let clean = !h.view.layout_dirty && h.view.styled && !h.view.sheets_dirty && h.cssom.anims.is_empty()
+    let passes = h.view.style_pass
+    let t0 = now()
+    h.ensure_style()
+    if h.view.style_pass != passes { h.work.styles += 1; h.work.style_ns += now() - t0 }
+    let id = style_of(h,n)
+    if h.view.layout_dirty && id < h.view.styles.pool.len() &&
+        !(h.view.styles.pool[id].position is .Fixed) && layout.has_principal(h.doc,h.view.styles,n,box_limit(h)) {
+        let answer = if h.doc.is_element(n,base.atom.BODY) || h.doc.at(n).parent == h.doc.root {
+            base.NO_NODE
+        } else { style_parent(h,n,id) }
+        if h.o.check_layout { assert offset_parent(mut h,n) == answer }
+        return answer
+    }
+    if !finish_offset_layout(mut h,"offset parent",n,clean) { return base.NO_NODE }
+    offset_parent(mut h,n)
+}
+
+priv fn offset_point(mut h: Host, n: base.NodeId) -> base.Point {
+    let zero = base.Point { x: 0.0, y: 0.0 }
+    let b = geometry_box(mut h,n,"offset point")
+    if b == layout.NONE || h.doc.is_element(n, base.atom.BODY) { return zero }
+    let parent = offset_parent(mut h, n)
+    let p = flow_offset(h, b, layout.NONE)
+    if parent.is_none() { return p }
+    let c = h.view.tree.of_node[parent.ix]
+    if c == layout.NONE { return p }
+    // The body stands for the page unless it's positioned itself.
+    if h.doc.is_element(parent, base.atom.BODY) {
+        let id = style_of(h, parent)
+        if id != css.NO_STYLE && h.view.styles.pool[id].position is .Static { return p }
+    }
+    let q = flow_offset(h, c, layout.NONE)
+    let edge: view layout.LBox = h.view.tree.boxes[c]
+    if edge.kind is .Inline { return base.Point { x: p.x - q.x, y: p.y - q.y } }
+    base.Point { x: p.x - q.x - edge.border.l, y: p.y - q.y - edge.border.t }
+}
+pub fn HTMLElement_offset_left(mut rt: js.Runtime, this: base.NodeId) -> i32 { whole(offset_point(mut rt.host, this).x / local_zoom(rt.host,this)) }
+pub fn HTMLElement_offset_top(mut rt: js.Runtime, this: base.NodeId) -> i32 { whole(offset_point(mut rt.host, this).y / local_zoom(rt.host,this)) }
+
+/// Border box size without transforms, rounded as `offsetWidth` is.
+priv fn offset_size(mut h: Host, n: base.NodeId) -> (i32, i32) {
+    let b = geometry_box(mut h,n,"offset size")
+    if b == layout.NONE { return (0, 0) }
+    let z = local_zoom(h,n)
+    if h.view.tree.boxes[b].kind is .Inline | .Text | .Break {
+        let r = bounds_of(frag_rects(h, b, line_owner(h, b)))
+        return (whole(r.w/z), whole(r.h/z))
+    }
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    // CSSOM rounds the extent, not the two translated pixel edges.
+    // Moving a box by a fraction of a pixel must not resize it.
+    (whole(x.w/z), whole(x.h/z))
+}
+// Only the last independent row. A read of a position still needs the
+// published page, even if this answers every height read in a loop.
+priv struct RowReads {
+    version:u64 = 0
+    pass:u64 = 0
+    fonts:u64 = 0
+    scale:f32 = 0.0
+    viewport:base.Size = base.Size { w:0.0, h:0.0 }
+    sizes:Vec<(base.NodeId,f32)> = []
+}
+
+priv fn local_height(mut h:Host,n:base.NodeId,id:u32) -> Option<f32> {
+    // On the first read a nonvisual job may not have started indexing.
+    // Use the full layout's fonts_ready and retry loop in that case.
+    if h.font.phase is .Listing | .Indexing ||
+        h.font.phase is .Off && h.io.waker is .Some(_) || h.db.has_pending_fonts() { return .None }
+    let cache: view RowReads = h.view.row_reads
+    if cache.version == h.doc.version && cache.pass == h.view.style_pass &&
+        cache.fonts == h.db.version && cache.scale == h.o.scale && cache.viewport == h.view.size {
+        for item in cache.sizes { if item.0 == n { return .Some(item.1) } }
+    }
+    let sizes:Vec<(base.NodeId,f32)> = []
+    let limit = box_limit(h)
+    let .Some(answer) = layout.row_height(h.doc,h.view.styles,mut h.db,n,id,h.view.size,h.o.scale,limit,mut sizes) else { return .None }
+    // Shaping can request a new system fallback even with a stable
+    // index. Never expose or cache heights from that provisional solve.
+    if h.db.has_pending_fonts() || h.view.layout_fonts != h.db.version { return .None }
+    h.view.row_reads = RowReads { version:h.doc.version, pass:h.view.style_pass, fonts:h.db.version,
+        scale:h.o.scale, viewport:h.view.size, sizes:move sizes }
+    .Some(answer)
+}
+
+priv fn read_offset_extent(mut h:Host,n:base.NodeId,width:bool) -> i32 {
+    if pending_geometry(h) {
+        if h.view.parent != NO_SLOT { sync_frame_viewport(mut h) }
+        phone_fit(mut h)
+        let clean = !h.view.layout_dirty && h.view.styled && !h.view.sheets_dirty && h.cssom.anims.is_empty()
+        let passes = h.view.style_pass
+        let t0 = now()
+        h.ensure_style()
+        if h.view.style_pass != passes { h.work.styles += 1; h.work.style_ns += now() - t0 }
+        let id = style_of(h,n)
+        if !width && h.view.layout_dirty && h.cssom.anims.is_empty() && !h.view.tree.cut &&
+            h.view.layout_fonts == h.db.version && !has_face_rules(h.view) &&
+            local_height(mut h,n,id) is .Some(height) {
+            let answer = whole(height)
+            if h.o.check_layout { assert answer == offset_size(mut h,n).1 }
+            return answer
+        }
+        if (h.doc.quirks is .No || h.work.layouts != 0) && h.view.layout_dirty && !h.view.images.contains(n.ix) &&
+            !h.view.frames.contains(n.ix) && id < h.view.styles.pool.len() && h.view.styles.pool[id].content.is_empty() &&
+            layout.definite_extent(h.doc,h.view.styles,n,id,width) is .Some(size) &&
+            layout.has_principal(h.doc,h.view.styles,n,box_limit(h)) {
+            let answer = whole(size)
+            if h.o.check_layout {
+                let both = offset_size(mut h,n)
+                assert answer == (if width { both.0 } else { both.1 })
+            }
+            return answer
+        }
+        if !finish_offset_layout(mut h,"offset size",n,clean) { return 0 }
+    }
+    let both = offset_size(mut h,n)
+    if width { both.0 } else { both.1 }
+}
+
+pub fn HTMLElement_offset_width(mut rt: js.Runtime, this: base.NodeId) -> i32 { read_offset_extent(mut rt.host,this,true) }
+pub fn HTMLElement_offset_height(mut rt: js.Runtime, this: base.NodeId) -> i32 { read_offset_extent(mut rt.host,this,false) }
+
+/// The element that stands for the viewport: the root in standards mode, the body in quirks mode.
+pub fn scrolling_element(h: Host) -> base.NodeId {
+    let root = root_element(h.doc)
+    if !(h.doc.quirks is .Yes) { return root }
+    let body = if root.is_some() { h.doc.find(root, base.atom.BODY) } else { root }
+    body
+}
+pub fn root_element(d: dom.Document) -> base.NodeId {
+    let c = d.at(d.root).first
+    while c.is_some() && !(d.at(c).kind is .Element) { c = d.at(c).next }
+    c
+}
+pub fn Document_scrolling_element(mut rt: js.Runtime, this: base.NodeId) -> base.NodeId { scrolling_element(rt.host) }
+
+priv fn has_padding_box(h: Host, b: u32) -> bool { b != layout.NONE && !(h.view.tree.boxes[b].kind is .Inline | .Text | .Break) }
+pub fn Element_client_width(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+    let viewport = this == scrolling_element(rt.host)
+    if viewport && rt.host.o.layout_mode is .Demand | .Batch { sync_frame_viewport(mut rt.host); return whole(rt.host.view.size.w) }
+    let b = geometry_box(mut rt.host,this,if viewport { "viewport" } else { "client size" })
+    if viewport { return whole(rt.host.view.size.w) }
+    if !has_padding_box(rt.host, b) { return 0 }
+    let x: view layout.LBox = rt.host.view.tree.boxes[b]
+    whole((x.client_width())/local_zoom(rt.host,this))
+}
+pub fn Element_client_height(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+    let viewport = this == scrolling_element(rt.host)
+    if viewport && rt.host.o.layout_mode is .Demand | .Batch { sync_frame_viewport(mut rt.host); return whole(rt.host.view.size.h) }
+    let b = geometry_box(mut rt.host,this,if viewport { "viewport" } else { "client size" })
+    if viewport { return whole(rt.host.view.size.h) }
+    if !has_padding_box(rt.host, b) { return 0 }
+    let x: view layout.LBox = rt.host.view.tree.boxes[b]
+    whole((x.h - x.border.t - x.border.b)/local_zoom(rt.host,this))
+}
+pub fn Element_client_left(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+    let b = fresh_box(mut rt.host, this)
+    if !has_padding_box(rt.host, b) { 0 } else { whole(rt.host.view.tree.boxes[b].scroll_edges().l/local_zoom(rt.host,this)) }
+}
+pub fn Element_client_top(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+    let b = fresh_box(mut rt.host, this)
+    if !has_padding_box(rt.host, b) { 0 } else { whole(rt.host.view.tree.boxes[b].border.t/local_zoom(rt.host,this)) }
+}
+pub fn Element_current_css_zoom(mut rt:js.Runtime, this: base.NodeId) -> f64 {
+    rt.host.ensure_style()
+    local_zoom(rt.host,this).to_f64()
+}
+
+pub fn HTMLImageElement_x(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+    let r = bounding_rect(mut rt.host, this)
+    whole(r.x + rt.host.view.scroll.x)
+}
+pub fn HTMLImageElement_y(mut rt: js.Runtime, this: base.NodeId) -> i32 {
+    let r = bounding_rect(mut rt.host, this)
+    whole(r.y + rt.host.view.scroll.y)
+}
+
+/// Auto display locking is about the contents, not the principal box.
+/// Chrome keeps a margin of 150% of the viewport in each direction.
+/// Use the transformed, scrolled border box; the layout tree itself stays
+/// available for geometry queries and for unlocking on scroll or focus.
+priv fn auto_skipped(h: Host, n: base.NodeId) -> bool {
+    if n.ix >= h.view.tree.of_node.len() || h.o.print { return false }
+    let b = h.view.tree.of_node[n.ix]
+    if b >= h.view.tree.boxes.len() { return false }
+    let box: view layout.LBox = h.view.tree.boxes[b]
+    if !(box.kind is .Block | .Flex | .Grid | .Table | .TableCell | .TableCaption) { return false }
+    let size = h.view.size
+    let r = map_bounds(box_matrix(h,b,layout.NONE), base.Rect { x:0.0, y:0.0, w:box.w, h:box.h })
+    if r.x < size.w * 2.5 && r.right() >= -size.w * 1.5 &&
+        r.y < size.h * 2.5 && r.bottom() >= -size.h * 1.5 { return false }
+    let focus = input_focused(h)
+    focus.is_none() || !h.doc.is_inclusive_ancestor(n,focus)
+}
+
+/// Text and pictures of the whole page are of everything.
+priv fn awake_all(h: Host) -> bool { h.view.sections_all || h.o.print || !h.o.visuals }
+/// Find the sections with `content-visibility: auto` that are near what shows. Their contents then take room, which
+/// moves the others, so look again until nothing changes.
+pub fn wake_sections(mut h: Host) {
+    if awake_all(h) || !h.view.styles.pool.any({ s => s.content_visibility_auto }) { return }
+    for _ in 0..6 {
+        h.layout_for("visibility")
+        let near: Set<u32> = Set.new()
+        let same = true
+        for i in 0u32..h.view.styles.of_node.len().to_u32() {
+            let id = h.view.styles.of_node[i]
+            if id >= h.view.styles.pool.len() || !h.view.styles.pool[id].content_visibility_auto { continue }
+            if auto_skipped(h, base.NodeId { ix: i }) { continue }
+            near.insert(i)
+            if !h.view.sections.contains(i) { same = false }
+        }
+        if same && near.len() == h.view.sections.len() { return }
+        h.view.sections = move near
+        h.view.tree = empty_tree(h.view.size)
+        h.view.layout_dirty = true
+    }
+    h.layout_for("visibility")
+}
+pub fn Element_check_visibility(mut rt: js.Runtime, this: base.NodeId, options: CheckVisibilityOptions) -> bool {
+    if fresh_box(mut rt.host, this) == layout.NONE && inside_rect(mut rt.host, this).is_none() { return false }
+    // What a closed `<details>` holds is skipped, as if by `content-visibility`.
+    let inner = this
+    let up = rt.host.doc.at(this).parent
+    while up.is_some() {
+        if html_tag(rt.host.doc, up) == "details" && !rt.host.doc.has_attr(up, base.atom.OPEN) && !(html_tag(rt.host.doc, inner) == "summary" && rt.host.doc.find(up, base.atom.SUMMARY) == inner) { return false }
+        inner = up
+        up = rt.host.doc.at(up).parent
+    }
+    let n = this
+    let first = true
+    while n.is_some() {
+        let id = style_of(rt.host, n)
+        if id != css.NO_STYLE {
+            let s: view css.ComputedStyle = rt.host.view.styles.pool[id]
+            if !first && s.content_visibility_hidden { return false }
+            if !first && options.content_visibility_auto && s.content_visibility_auto && auto_skipped(rt.host,n) { return false }
+            if (options.check_opacity || options.opacity_property) && s.opacity == 0.0 { return false }
+            if first && (options.check_visibility_css || options.visibility_property) {
+                if !(rt.host.view.styles.texts[s.text].visibility is .Visible) { return false }
+            }
+        }
+        first = false
+        n = flat_parent(rt.host.doc, n)
+    }
+    true
+}

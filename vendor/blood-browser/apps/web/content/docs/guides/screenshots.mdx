@@ -1,0 +1,56 @@
+---
+title: Screenshots and PDF
+description: Choose a viewport, capture an element or print to paper.
+---
+
+Use `-o` in a scratch directory. These examples replace existing files.
+
+## Capture below the fold
+
+```sh
+blood-browser screenshot --viewport 320x180 --full-page -o page.png \
+  --html '<body style="margin:0"><main style="height:600px;background:black"> </main>'
+```
+
+The viewport is 320 by 180 CSS pixels. The picture is 600 pixels tall.
+Omit `--full-page` for the viewport alone. Full-page mode requests lazy
+images throughout the page but doesn't scroll an infinite feed.
+
+## Capture one element
+
+```sh
+blood-browser screenshot --selector '#card' --scale 2 --transparent \
+  --html '<div id=card style="width:48px;height:24px;background:#DC1F3A"></div>' \
+  -o card.png
+```
+
+Expect a 96 by 48 PNG. Scale changes pixels per CSS pixel, not the box's
+CSS width. Transparency preserves uncovered pixels, not painted backgrounds.
+Use a `.jpg` filename or `--format jpeg` for JPEG, which has no alpha channel.
+
+## Compare pictures
+
+- Match installed fonts, viewport and scale. The default `--text-aa` is
+  `grayscale`; `lcd` can give text colored edges.
+- `--dark` requests the site's dark theme. It doesn't recolor the page.
+- CSS animations default to `--animations finish`. Choose `run` for a live
+  frame or `freeze` to hold motion. Scripts can still change the page.
+- [Wait for your result](/docs/guides/waiting) before capture.
+
+Use `--fixed-font "Liberation Mono"` (`fixed_font` in the API) to choose
+an installed font for generic monospace text. This doesn't override
+explicit family names. Leave it out to keep the platform default.
+
+## Print a document
+
+```sh
+blood-browser pdf --paper A4 --margin 15mm --header-footer \
+  --html '<title>River walk</title><h1>Field notes</h1><p>Meet at noon.</p>' \
+  -o walk.pdf
+```
+
+Search `walk.pdf` for `Field notes`. Print styles and paper size determine
+line breaks. Allow margins for the title and page numbers.
+
+Add `--print-background` for backgrounds or `--landscape` to turn the sheet.
+Use `--page-ranges` with comma-separated, one-based page numbers and ranges.

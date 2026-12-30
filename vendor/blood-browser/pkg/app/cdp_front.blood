@@ -1,0 +1,976 @@
+/// The DevTools front process: the listener, its clients, browser contexts, targets and sessions.
+/// Each page is a process of its own, reached over a socket pair. `Browser`, `Target` and the
+/// browser-wide half of `Storage` are answered here (`cdp_target.blood`); every other message goes
+/// to the page process of its session as it came, and what comes back goes to the session's client.
+namespace app
+
+priv struct Peer {
+    events: bool = false
+    continued: bool = false
+    subscriptions: Vec<Subscription> = []
+    bidi: bool = false
+    driver: str = ""
+    pending: bool = false
+    fd: i32 = -1
+    /// Where to write, when it isn't `fd`: the pipe pair of `--remote-debugging-pipe`.
+    out: i32 = -1
+    tag: u64 = 0
+    ws: bool = false
+    pipe: bool = false
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    writable: bool = false
+    parts: WsParts
+    /// A request over the limit on MCP's standard input.
+    long: LongLine
+    /// The session of messages without a `sessionId`.
+    root: u32 = 0
+    /// Close once everything is written.
+    closing: bool = false
+    /// The context this client gets when it names none.
+    home: str = ""
+    /// When a connection that hasn't become a WebSocket is dropped.
+    until: u64 = 0
+}
+
+priv struct Context {
+    screens:Vec<Display> = []
+    browser_insecure: bool = false
+    id: str
+    /// Goes away with this client: `disposeOnDetach`.
+    owner: Option<u64> = .None
+    /// The JSON array of cookies every page of the context shares.
+    cookies: str = "[]"
+    proxy: str = ""
+    no_proxy: str = ""
+    downloads: str = "{}"
+    /// Sessions that hear of downloads, and names of those that aren't finished, by guid.
+    watchers: Vec<u32> = []
+    names: Map<str, str> = Map.new()
+    grants: str = "[]"
+    databases: Vec<web.DatabaseImage> = []
+    /// Authoritative `localStorage` contents by origin, updated by page mutations.
+    storage: Map<str, Map<str,str>>
+}
+
+priv struct Target {
+    /// Events of the blank document it began with that BiDi clients aren't told: 2 before its content is loaded, 1 after.
+    begins: u8 = 0
+    discard: bool = false
+    waiting: bool = false
+    dormant: bool = false
+    desktop_window: ClientWindow = ClientWindow { t:0,width:800,height:600 }
+    active_tab: bool = true
+    tab_order:u32 = 0
+    display_owner:str = ""
+    install:Option<InstallJob> = .None
+    inspected: str = ""
+    addon: str = ""
+    background: bool = false
+    prompt: Option<PromptState> = .None
+    navigation: str = ""
+    /// The identity a client was given for a move within the document, until its event.
+    inner: str = ""
+    /// Arguments of the console call that comes next, for BiDi.
+    log_args: std.json.Value = .Null
+    live: bool = true
+    /// Its process ended by itself. It stays until somebody closes it, as in Chrome.
+    crashed: bool = false
+    id: str
+    tab: str
+    ctx: str
+    url: str = "about:blank"
+    title: str = ""
+    opener: str = ""
+    pid: i32 = 0
+    fd: i32 = -1
+    tag: u64 = 0
+    /// A popup lives in its opener's process: the target that started it, and its number there.
+    host: Option<u64> = .None
+    win: u32 = 0
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    writable: bool = false
+    /// Nobody has let it run yet, so new sessions may still hold it.
+    fresh: bool = true
+}
+
+priv struct CdpConfig {
+    auto_inspect: bool = false
+    process_per_page: bool = false
+
+    addons: bool = false
+    tool_policy: ToolPolicy = ToolPolicy {}
+    webdriver: bool = false
+    /// WebDriver BiDi for the one browser that Chrome's flags start: bidi_shared.blood.
+    bidi: bool = false
+    driver_base: str = ""
+    max_sessions: u64 = 16
+    standalone: bool = false
+    devtools: bool = true
+    port: u16 = 0
+    /// Asked for by name: with a pipe there's no port otherwise.
+    port_given: bool = false
+    pipe: bool = false
+    /// Open a blank page at the start, as Chrome does.
+    first_page: bool = true
+    first_url: str = "about:blank"
+    user_data_dir: str = ""
+    /// The address to listen on. Any but loopback needs `token`.
+    host: str = "127.0.0.1"
+    /// Clients prove themselves with it, as `Authorization: Bearer` or `?token=`. "" lets any local
+    /// program in.
+    token: str = ""
+    /// Give each client a browser of its own: a default context nobody else sees, gone when it leaves.
+    /// Chrome shares one, and so do we when started with Chrome's flags.
+    private_clients: bool = false
+    max_clients: u64 = 256
+    page: CdpPageConfig
+}
+
+/// What every page process is started with.
+@derive(std.Json)
+priv struct CdpPageConfig {
+    model_context:bool = false
+    standalone:bool = false
+    history_cache: bool = false
+    host_rules: str = ""
+    block_requests: Vec<net.RequestBlock> = []
+    /// Frames of another site than the one around them are targets of their own.
+    frame_targets: bool = false
+    /// Sandboxed frames too: `IsolateSandboxedIframes`.
+    sandbox_targets: bool = false
+    /// Frames don't wait for the ticks of a screen: `--disable-frame-rate-limit`.
+    fast_frames: bool = false
+    width: u32 = 800
+    height: u32 = 600
+    user_agent: str = ""
+    language: str = ""
+    proxy: str = ""
+    no_proxy: str = ""
+    insecure: bool = false
+    browser_insecure: bool = false
+    /// May clients read files of this machine, for uploads and `file:` pages, and write downloads?
+    files: bool = true
+    private_networks: bool = true
+    allow_origins: Vec<str> = []
+    /// Trusted local operator setting, parsed only by `serve --cdp`; never from DevTools.
+    memory_limit: u64 = js.PAGE_LIMIT
+}
+
+priv struct Front {
+    // Worker startup and reuse
+    starting: bool = false
+    spares: Vec<Spare> = []
+    queue: Vec<AwaitPage> = []
+    launcher: PageLauncher = PageLauncher {}
+
+    // Installed apps, tabs and extensions
+    installed:Vec<WebApp> = []
+    tab_serial:u32 = 0
+    addons: Vec<Addon> = []
+
+    // Profile persistence
+    /// The profile has changes that aren't in its file, which was written then.
+    unsaved: bool = false
+    saved_at: u64 = 0
+
+    // Interactive agent
+    local_input: bool = false
+    local_call: u64 = 0
+    local_target: str = ""
+    local_result: Option<ToolResult> = .None
+
+    // MCP clients
+    browsers: Vec<McpSession> = []
+    pipe_browser: str = ""
+
+    // WebDriver and BiDi
+    drivers: Vec<Driver> = []
+    calls: Vec<DriverCall> = []
+    sequence: i64 = 0
+
+    // Browser transport and target registry
+    cfg: CdpConfig
+    poller: std.sys.Poller
+    port: u16
+    browser_id: str
+    peers: Vec<Peer> = []
+    sessions: Vec<Sess> = []
+    by_sid: Map<str, u32>
+    contexts: Vec<Context> = []
+    workers: Vec<WorkerRec> = []
+    targets: Vec<Target> = []
+    /// Places of ended sessions and targets, reused oldest first and only once there are many: a page's
+    /// last words to an old session must not reach a new one.
+    free_sessions: Vec<u32> = []
+    free_targets: Vec<u32> = []
+    dead: Vec<i32> = []
+    env: Vec<str>
+    serial: u64 = 0
+    scratch: std.bytes.Bytes
+    /// Whose buffers have something to write (`flush_owed`).
+    peers_owed: Vec<u64> = []
+    pages_owed: Vec<u64> = []
+    quit: bool = false
+}
+
+priv const TAG_LISTEN: u64 = 1
+
+priv const TAG_SIGNAL: u64 = 2
+
+priv const TAG_TARGET: u64 = 0x4000_0000_0000_0000
+
+/// What one client may leave unread before it's dropped.
+priv const PEER_BUFFER: u64 = 1_073_741_824
+
+priv fn hex_id() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16) ?? []
+    let b = std.bytes.Bytes.new()
+    for x in raw { b.push_hex(x.to_u64(), 2, .Upper) }
+    b.to_str() ?? ""
+}
+
+priv fn uuid() -> str needs { std.sys.Random } {
+    let h = hex_id().ascii_lower_str()
+    if h.len() < 32 { return h }
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+priv fn new_peer(fd: i32, tag: u64) -> Peer {
+    Peer { fd, out: fd, tag, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), parts: WsParts { body: std.bytes.Bytes.new() }, long: long_line() }
+}
+
+priv fn add_peer(mut f: Front, move p: Peer) -> u64 {
+    for i in 0..f.peers.len() {
+        if f.peers[i].fd < 0 { f.peers[i] = move p; return i }
+    }
+    f.peers.push(move p)
+    f.peers.len() - 1
+}
+
+/// Send `text` to a client as one message.
+priv fn say(mut f: Front, peer: u64, text: [u8]) needs { std.sys.Poll, Sys } {
+    if peer >= f.peers.len() || f.peers[peer].fd < 0 { return }
+    queue_message(mut f.peers[peer], text)
+    owe_peer(mut f, peer)
+}
+
+/// What goes out while a batch of events is handled goes in one write to each client and each page,
+/// just before the front process sleeps. Every write wakes somebody. Order within one stream is that
+/// of its buffer; large output doesn't wait.
+priv fn owe_peer(mut f: Front, i: u64) needs { std.sys.Poll, Sys } {
+    if f.peers[i].tx.len() - f.peers[i].sent >= OWED { flush_peer(mut f, i) }
+    else if !f.peers_owed.contains(i) { f.peers_owed.push(i) }
+}
+
+priv fn owe_page(mut f: Front, t: u64) needs { std.sys.Poll, Sys } {
+    if f.targets[t].tx.len() - f.targets[t].sent >= OWED { flush_page(mut f, t) }
+    else if !f.pages_owed.contains(t) { f.pages_owed.push(t) }
+}
+
+priv const OWED: u64 = 65_536
+
+priv fn flush_owed(mut f: Front) needs { std.sys.Poll, Sys } {
+    for t in std.mem.take(mut f.pages_owed) { if f.targets[t].fd >= 0 && !f.targets[t].waiting { flush_page(mut f, t) } }
+    for i in std.mem.take(mut f.peers_owed) { if f.peers[i].fd >= 0 { flush_peer(mut f, i) } }
+}
+
+priv fn queue_message(mut p: Peer, text: [u8]) {
+    if p.pipe {
+        p.tx.push_bytes(text)
+        p.tx.push_byte(0)
+    } else { ws_push(mut p.tx, WS_TEXT, text) }
+}
+
+/// `write` on descriptors of any kind. -1 when it would block, -2 when it's broken.
+priv fn put(fd: i32, bytes: [u8], pipe: bool) -> i64 needs { Sys } {
+    try { if pipe { Sys.write(fd, bytes)? } else { Sys.send(fd, bytes, MSG_NOSIGNAL | MSG_DONTWAIT)? } } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { 0 } else if code == std.os.EAGAIN { -1 } else { -2 }
+    }
+}
+
+priv fn flush_peer(mut f: Front, i: u64) needs { std.sys.Poll, Sys } {
+    let fd = f.peers[i].out
+    let all = f.peers[i].tx.len()
+    while f.peers[i].sent < all {
+        let n = put(fd, f.peers[i].tx.view_range(f.peers[i].sent, all), f.peers[i].pipe)
+        if n == -2 { f.peers[i].closing = true; f.peers[i].sent = all; break }
+        if n < 0 {
+            if all - f.peers[i].sent > PEER_BUFFER { f.peers[i].closing = true; f.peers[i].sent = all; break }
+            watch_peer(mut f, i, true)
+            return
+        }
+        f.peers[i].sent += n.to_u64()
+    }
+    if all > 0 {
+        if all > 1_048_576 { f.peers[i].tx = std.bytes.Bytes.new() } else { f.peers[i].tx.clear() }
+        f.peers[i].sent = 0
+        watch_peer(mut f, i, false)
+    }
+}
+
+priv fn watch_peer(mut f: Front, i: u64, writable: bool) needs { std.sys.Poll } {
+    // A pipe pair is blocking, so there is never anything to wait for on its writing end.
+    if f.peers[i].pipe || f.peers[i].writable == writable { return }
+    let interest = std.sys.Interest.of(.Readable)
+    if writable { interest = interest.with(.Writable) }
+    std.sys.Poll.modify(mut f.poller, f.peers[i].fd, std.sys.Token { raw: f.peers[i].tag }, interest) ?? return
+    f.peers[i].writable = writable
+}
+
+priv fn drop_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let fd = f.peers[i].fd
+    if fd < 0 { return }
+    let pipe = f.peers[i].pipe
+    driver_disconnect(mut f, i)
+    std.sys.Poll.deregister(mut f.poller, fd) ?? ()
+    let _ = Sys.close(fd)
+    f.peers[i] = new_peer(-1, 0)
+    for s in 1..f.sessions.len() {
+        if f.sessions[s].live && f.sessions[s].peer == i { end_session(mut f, s.to_u32(), false) }
+    }
+    let c = f.contexts.len()
+    while c > 1 {
+        c -= 1
+        if f.contexts[c].owner is .Some(o) && o == i { dispose_context(mut f, f.contexts[c].id.clone()) }
+    }
+    // The program that started us through a pipe has gone: so should we.
+    if pipe { f.quit = true }
+}
+
+priv fn http_answer(mut f: Front, i: u64, status: u16, mime: str, body: str) needs { std.sys.Poll, Sys } {
+    push_head(mut f.peers[i].tx, status, mime, body.len(), "", true)
+    f.peers[i].tx.push_str(body)
+    f.peers[i].closing = true
+    flush_peer(mut f, i)
+}
+
+priv fn header_of(head: str, name: str) -> str {
+    for line in head.split("\r\n") {
+        let at = line.find(":") ?? 0
+        if at > 0 && std.text.eq_ignore_ascii_case(line[..at], name) { return base.own(line[at + 1..].trim()) }
+    }
+    ""
+}
+
+priv fn percent_decoded(s: str) -> str {
+    let out: str = ""
+    std.url.decode_segment(s, mut out) catch { std.Malformed { .. } => return base.own(s) }
+    out
+}
+
+/// The `token` of a query string.
+priv fn query_token(query: str) -> str {
+    for part in query.split("&") { if part.starts_with("token=") { return percent_decoded(part[6..]) } }
+    ""
+}
+
+/// Where a client reached us, for the addresses we give it: what it asked for, if that looks like one.
+priv fn seen_as(f: Front, host: str) -> str {
+    let fine = host.len() > 0 && host.len() < 256
+    for c in octets(host) { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c is '.' | ':' | '-' | '[' | ']') { fine = false } }
+    if fine { host.clone() } else { "127.0.0.1:${f.port}" }
+}
+
+/// A context of its own for client `i`, with the blank page a browser starts with.
+priv fn move_in(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let id = hex_id()
+    f.contexts.push(Context { id: id.clone(), owner: .Some(i), storage: Map.new(), names: Map.new() })
+    f.peers[i].home = id.clone()
+    if f.cfg.first_page { let _ = open_target(mut f, id, "about:blank", "") }
+}
+
+/// Whether client `peer` may know of context `id`.
+priv fn sees(f: Front, peer: u64, id: str) -> bool {
+    if !f.cfg.private_clients || peer >= f.peers.len() || f.peers[peer].home == id { return true }
+    f.contexts.any { c => c.id == id && c.owner == .Some(peer) }
+}
+
+priv fn target_json(t: Target, place: str) -> str {
+    let ws = "$place/devtools/page/${t.id}"
+    let title = if t.title == "" { t.url.clone() } else { t.title.clone() }
+    "{\"description\":\"\",\"devtoolsFrontendUrl\":\"/devtools/inspector.html?ws=$ws\",\"id\":\"${t.id}\",\"title\":${q(title)},\"type\":\"page\",\"url\":${q(t.url)},\"webSocketDebuggerUrl\":\"ws://$ws\"}"
+}
+
+/// One HTTP request: discovery, or the upgrade to a WebSocket. The connection closes after an answer.
+priv fn http_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let end: u64 = 0
+    let h: ReqHead = match move read_head(f.peers[i].rx, 0) {
+        .More => return
+        .Bad { status, why } => { http_answer(mut f, i, status, "text/plain", why); return }
+        .Ready { head, end: e } => { end = e; move head }
+    }
+    let raw = std.text.from_utf8_slice(f.peers[i].rx.view_range(0, end)) ?? ""
+    if f.cfg.tool_policy.enabled && h.origin != "" {
+        http_answer(mut f,i,403,"text/plain","Origin not allowed")
+        return
+    }
+    if f.cfg.tool_policy.enabled && f.cfg.token != "" && !authorized(h,f.cfg.token) {
+        http_answer(mut f,i,401,"text/plain","Send Authorization: Bearer TOKEN")
+        return
+    }
+    if f.cfg.token != "" {
+        if !authorized(h, f.cfg.token) && !std.crypto.ct_eq(query_token(h.query), f.cfg.token) {
+            http_answer(mut f, i, 401, "text/plain", "a token is needed: Authorization: Bearer TOKEN, or ?token=TOKEN")
+            return
+        }
+    } else if !is_loopback_name(h.host) || h.origin != "" {
+        // A web page must not drive the browser: browsers send `Origin`, automation libraries don't,
+        // and a rebound name shows in `Host`.
+        http_answer(mut f, i, 403, "text/plain", "local automation clients only")
+        return
+    }
+    if f.cfg.tool_policy.enabled { mcp_http(mut f,i,h,end,raw); return }
+    let place = seen_as(f, h.host)
+    let key = header_of(raw, "sec-websocket-key")
+    let path = h.path.clone()
+    while path.len() > 1 && path.ends_with("/") { path = base.own(path[..path.len() - 1]) }
+    if f.cfg.webdriver {
+        let route = driver_path(f.cfg.driver_base,path)
+        if route == "/session" || route.starts_with("/session/") || route == "/status" || route == "/shutdown" || !f.cfg.devtools {
+            driver_http(mut f, i, h, end, route, key)
+            return
+        }
+    }
+    f.peers[i].rx.consume(end)
+    if key != "" && f.cfg.bidi && path == "/session" {
+        let clients: u64 = 0
+        for p in f.peers { if p.fd >= 0 && p.ws { clients += 1 } }
+        if clients >= f.cfg.max_clients { http_answer(mut f, i, 503, "text/plain", "too many clients"); return }
+        bidi_open(mut f, i, path, key)
+        return
+    }
+    if key != "" {
+        let kind = SessKind.Browser
+        let target: u32 = 0
+        if path.starts_with("/devtools/page/") {
+            let .Some(t) = find_target(f, path[15..]) else { http_answer(mut f, i, 404, "text/plain", "No such target id"); return }
+            kind = .Page
+            target = t
+        } else if path != "/devtools/browser/${f.browser_id}" && path != "/devtools/browser" && path != "/" {
+            http_answer(mut f, i, 404, "text/plain", "no such endpoint")
+            return
+        }
+        let clients: u64 = 0
+        for p in f.peers { if p.fd >= 0 && p.ws { clients += 1 } }
+        if clients >= f.cfg.max_clients { http_answer(mut f, i, 503, "text/plain", "too many clients"); return }
+        f.peers[i].ws = true
+        f.peers[i].home = f.contexts[0].id.clone()
+        f.peers[i].tx.push_str("HTTP/1.1 101 WebSocket Protocol Handshake\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_accept(key)}\r\n\r\n")
+        flush_peer(mut f, i)
+        if f.cfg.private_clients && kind is .Browser { move_in(mut f, i) }
+        if kind is .Page { f.peers[i].home = f.targets[target].ctx.clone() }
+        f.peers[i].root = new_session(mut f, "", kind, i, target, 0)
+        return
+    }
+    match path {
+        "/json/version" => {
+            let ua = agent_of(f)
+            http_answer(mut f, i, 200, "application/json; charset=UTF-8", "{\"Browser\":\"$CDP_PRODUCT\",\"Protocol-Version\":\"1.3\",\"User-Agent\":${q(ua)},\"V8-Version\":\"0\",\"WebKit-Version\":\"0\",\"webSocketDebuggerUrl\":\"ws://$place/devtools/browser/${f.browser_id}\"}")
+        }
+        "/json" | "/json/list" => {
+            let all: Vec<str> = []
+            for t in f.targets { if t.live && t.ctx == f.contexts[0].id { all.push(target_json(t, place)) } }
+            http_answer(mut f, i, 200, "application/json; charset=UTF-8", "[${std.text.join(all, ",")}]")
+        }
+        "/json/new" => {
+            if h.method != "PUT" { http_answer(mut f, i, 405, "text/plain", "Using unsafe HTTP verb ${h.method} to invoke /json/new. This action supports only PUT verb."); return }
+            let url: str = if h.query == "" { "about:blank" } else { percent_decoded(h.query) }
+            let ctx = f.contexts[0].id.clone()
+            let t = open_target(mut f, ctx, url, "") ?? { http_answer(mut f, i, 500, "text/plain", "could not start a page"); return }
+            let text = target_json(f.targets[t], place)
+            http_answer(mut f, i, 200, "application/json; charset=UTF-8", text)
+        }
+        "/json/protocol" => http_answer(mut f, i, 200, "application/json; charset=UTF-8", "{\"version\":{\"major\":\"1\",\"minor\":\"3\"},\"domains\":[]}")
+        _ => {
+            if path.starts_with("/json/close/") {
+                let .Some(t) = find_target(f, path[12..]) else { http_answer(mut f, i, 404, "text/plain", "No such target id"); return }
+                http_answer(mut f, i, 200, "text/plain", "Target is closing")
+                close_target(mut f, t)
+            } else if path.starts_with("/json/activate/") {
+                let ok = find_target(f, path[15..]).is_some()
+                http_answer(mut f, i, if ok { 200 } else { 404 }, "text/plain", if ok { "Target activated" } else { "No such target id" })
+            } else { http_answer(mut f, i, 404, "text/plain", "unknown path; see /json/version and /json/list") }
+        }
+    }
+}
+
+priv fn peer_event(mut f: Front, i: u64, ev: std.sys.PollEvent) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if ev.writable { flush_peer(mut f, i) }
+    if ev.readable || ev.hangup || ev.error {
+        for _k in 0..16 {
+            let fd = f.peers[i].fd
+            let pipe = f.peers[i].pipe
+            let n: i64 = try { if pipe { Sys.read(fd, mut f.scratch.slice_mut(0, 262_144))? } else { Sys.recv(fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT)? } } catch {
+                std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+            }
+            if n < 0 { break }
+            if n == 0 { drop_peer(mut f, i); return }
+            if f.peers[i].pending { drop_peer(mut f, i); return }
+            f.peers[i].rx.push_bytes(f.scratch.view_range(0, n.to_u64()))
+            if f.cfg.tool_policy.enabled && f.peers[i].rx.len() > MCP_SIZE + 262144 { drop_peer(mut f,i); return }
+            if pipe || n < 262_144 { break }
+        }
+    }
+    read_peer(mut f, i)
+    if f.peers[i].fd >= 0 && f.peers[i].closing && f.peers[i].sent >= f.peers[i].tx.len() { drop_peer(mut f, i) }
+}
+
+priv fn read_peer(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if f.peers[i].fd < 0 || f.peers[i].closing { return }
+    if f.peers[i].pending { return }
+    if f.cfg.tool_policy.enabled && f.peers[i].pipe { mcp_pipe(mut f,i); return }
+    if f.peers[i].pipe { read_pipe(mut f, i); return }
+    if !f.peers[i].ws { http_peer(mut f, i) }
+    while f.peers[i].fd >= 0 && f.peers[i].ws && !f.peers[i].closing {
+        match move ws_read(mut f.peers[i].rx, mut f.peers[i].parts) {
+            .More => return
+            .Message(body) => if f.peers[i].bidi { bidi_message(mut f, i, body) } else { client_message(mut f, i, move body) }
+            .Ping(body) => { ws_push(mut f.peers[i].tx, WS_PONG, body); flush_peer(mut f, i) }
+            .Close => {
+                ws_push(mut f.peers[i].tx, WS_CLOSE, [3, 232])
+                f.peers[i].closing = true
+                flush_peer(mut f, i)
+            }
+            .Bad => f.peers[i].closing = true
+        }
+    }
+}
+
+/// Messages on `--remote-debugging-pipe` end with a zero byte.
+priv fn read_pipe(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    while f.peers[i].fd >= 0 {
+        let n = f.peers[i].rx.len()
+        let end = std.bytes.find_byte(f.peers[i].rx.view_range(0, n), 0, n, 0)
+        if end == n { return }
+        let body = std.slice.to_vec(f.peers[i].rx.view_range(0, end))
+        f.peers[i].rx.consume(end + 1)
+        client_message(mut f, i, move body)
+    }
+}
+
+/// The first argument of a DevTools page process. Not in `--help`.
+pub const CDP_PAGE_ARG: str = "__cdp-page"
+
+priv fn start_page(mut f: Front, t: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.os.Errno } {
+    f.serial += 1
+    let tag = TAG_TARGET | ((f.serial & 0xFFFF_FFFF) << 24) | t
+    f.targets[t].tag = tag
+    // An implicit, untouched startup blank has no page code or network
+    // load. The front already owns its target, sessions and initial URL.
+    // Buffer the same open/run/attach sequence as for a pending checkout.
+    if f.starting && f.targets[t].install.is_none() && f.cfg.first_url == "about:blank" && !f.cfg.process_per_page
+        && !f.cfg.tool_policy.enabled && !f.cfg.webdriver && !f.cfg.addons
+        && f.addons.is_empty() && f.launcher.fd < 0 {
+        f.targets[t].waiting = true
+        f.targets[t].dormant = true
+        return
+    }
+    assign_page(mut f, t, f.targets[t].install.is_none())?
+}
+
+priv fn assign_page(mut f: Front, t: u64, may_wait: bool) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.os.Errno } {
+    let tag = f.targets[t].tag
+    if take_spare(mut f, tag) is .Some(pair) {
+        f.targets[t].pid = pair.0
+        f.targets[t].fd = pair.1
+        return
+    }
+    if may_wait && f.queue.len() < f.spares.len() {
+        f.targets[t].waiting = true
+        f.queue.push(AwaitPage { t, until: std.perf.now_ns() + 8_000_000 })
+        return
+    }
+    let prepared: Option<(i32, i32)> = if std.os.target() is .Linux { prepared_page(mut f, tag) } else { .None }
+    let mode = if f.cfg.process_per_page || f.cfg.tool_policy.enabled || f.starting { CDP_PAGE_ARG } else { POOL_PAGE_ARG }
+    let (pid, fd) = prepared ?? spawn_page("", ["blood-browser", mode], f.env)?
+    f.targets[t].pid = pid
+    f.targets[t].fd = fd
+    std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) ?? ()
+}
+
+/// The target whose process shows `t`.
+priv fn host_of(f: Front, t: u64) -> u64 { f.targets[t].host ?? t }
+
+priv fn to_page(mut f: Front, at: u64, kind: u8, session: u32, body: [u8]) needs { std.sys.Poll, Sys } {
+    let t = host_of(f, at)
+    if f.targets[t].fd < 0 && !f.targets[t].waiting { return }
+    push_frame(mut f.targets[t].tx, kind, session, body)
+    if !f.targets[t].waiting { owe_page(mut f, t) }
+    else if f.targets[t].dormant && (kind != FRAME_CTL || f.targets[t].tx.len() > 65536) {
+        // Commands need a real page. Also cap deferred state even if a
+        // client repeatedly attaches or changes context storage.
+        f.targets[t].dormant = false
+        f.queue.push(AwaitPage { t, until: 0 })
+    }
+}
+
+priv fn control(mut f: Front, t: u64, body: str) needs { std.sys.Poll, Sys } { to_page(mut f, t, FRAME_CTL, f.targets[t].win, body) }
+
+priv fn flush_page(mut f: Front, t: u64) needs { std.sys.Poll, Sys } {
+    let fd = f.targets[t].fd
+    let all = f.targets[t].tx.len()
+    while f.targets[t].sent < all {
+        let n = put(fd, f.targets[t].tx.view_range(f.targets[t].sent, all), false)
+        // A broken socket shows up on the reading side, which reports it.
+        if n == -2 { f.targets[t].sent = all; break }
+        if n < 0 {
+            watch_page(mut f, t, true)
+            return
+        }
+        f.targets[t].sent += n.to_u64()
+    }
+    if all > 0 {
+        f.targets[t].tx.clear()
+        f.targets[t].sent = 0
+        watch_page(mut f, t, false)
+    }
+}
+
+/// Interest is level-triggered: only change it when a queue stalls or drains.
+priv fn watch_page(mut f: Front, t: u64, writable: bool) needs { std.sys.Poll } {
+    if f.targets[t].writable == writable { return }
+    let interest = std.sys.Interest.of(.Readable)
+    if writable { interest = interest.with(.Writable) }
+    std.sys.Poll.modify(mut f.poller, f.targets[t].fd, std.sys.Token { raw: f.targets[t].tag }, interest) ?? return
+    f.targets[t].writable = writable
+}
+
+/// Take the command this message answers off the list. Our own answers start with their number.
+priv fn answered(mut s: Sess, body: [u8]) {
+    if s.asked.is_empty() || !std.bytes.starts_with(body, "{\"id\":") { return }
+    let id: i64 = 0
+    let i: u64 = 6
+    let minus = i < body.len() && body[i] == '-'
+    if minus { i += 1 }
+    while i < body.len() && body[i] >= '0' && body[i] <= '9' { id = id.wrapping_mul(10).wrapping_add((body[i] - '0').to_i64()); i += 1 }
+    if minus { id = 0 - id }
+    // Only successful starts and failed ends keep the reservation. Both
+    // envelope layouts here are ours (page_result_frame and cdp_error).
+    if s.trace_start == .Some(id) {
+        s.trace_start = .None
+        if std.bytes.starts_with(body[i..], ",\"error\":") { s.tracing = false }
+    }
+    if s.trace_end == .Some(id) {
+        s.trace_end = .None
+        if std.bytes.starts_with(body[i..], ",\"result\":") { s.tracing = false }
+    }
+    if s.asked.find_index({ x => x == id }) is .Some(at) { let _ = try s.asked.remove(at) }
+}
+
+priv fn page_event(mut f: Front, t: u64, ev: std.sys.PollEvent) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if ev.writable { flush_page(mut f, t) }
+    if !(ev.readable || ev.hangup || ev.error) { return }
+    let gone = false
+    for _k in 0..16 {
+        let n: i64 = try { Sys.recv(f.targets[t].fd, mut f.scratch.slice_mut(0, 262_144), MSG_DONTWAIT)? } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+        }
+        if n < 0 { break }
+        if n == 0 { gone = true; break }
+        f.targets[t].rx.push_bytes(f.scratch.view_range(0, n.to_u64()))
+        if n < 262_144 { break }
+    }
+    // A search result can reveal many parents together. Borrow each
+    // body in place and compact the unread suffix just once per burst.
+    // Control and driver handlers can replace targets, so consume through
+    // their frame and own its payload before invoking either handler.
+    let at: u64 = 0
+    while f.targets[t].fd >= 0 && at + FRAME_HEAD <= f.targets[t].rx.len() {
+        let n = std.bytes.load_u32_le(f.targets[t].rx, at).to_u64()
+        let end = at + 4 + n
+        if n < 5 || end > f.targets[t].rx.len() { break }
+        let kind = f.targets[t].rx.view_of()[at + 4]
+        let session = std.bytes.load_u32_le(f.targets[t].rx, at + 5)
+        let from = at + FRAME_HEAD
+        at = end
+        if f.targets[t].install.is_some() {
+            let body = std.slice.to_vec(f.targets[t].rx.view_range(from, end))
+            f.targets[t].rx.consume(end)
+            install_finish(mut f, t, body)
+            return
+        }
+        if kind == FRAME_CTL {
+            let body = std.slice.to_vec(f.targets[t].rx.view_range(from, end))
+            f.targets[t].rx.consume(end)
+            at = 0
+            if f.targets.find_index({ x => x.live && (x.host ?? std.u64.MAX) == t && x.win == session }) is .Some(w) { page_control(mut f, w, body) }
+            else if session != 0 { window_came(mut f, t, session, body) }
+            else if f.targets[t].live { page_control(mut f, t, body) }
+            continue
+        }
+        let s = session.to_u64()
+        if s < f.sessions.len() && f.sessions[s].live && host_of(f, f.sessions[s].target.to_u64()) == t {
+            let peer = f.sessions[s].peer
+            answered(mut f.sessions[s], f.targets[t].rx.view_range(from, end))
+            if peer == std.u64.MAX {
+                let body = std.slice.to_vec(f.targets[t].rx.view_range(from, end))
+                f.targets[t].rx.consume(end)
+                at = 0
+                driver_frame(mut f, f.sessions[s].target.to_u64(), body)
+            } else if peer < f.peers.len() && f.peers[peer].fd >= 0 {
+                queue_message(mut f.peers[peer], f.targets[t].rx.view_range(from, end))
+                owe_peer(mut f, peer)
+            }
+        }
+    }
+    // Closing a peer may have replaced the buffer.
+    if at != 0 && at <= f.targets[t].rx.len() { f.targets[t].rx.consume(at) }
+    if gone {
+        f.targets[t].discard = true
+        if f.targets[t].install.is_some() { install_finish(mut f,t,[]); return }
+        for i in 0..f.targets.len() { if i != t && f.targets[i].live && host_of(f, i) == t { page_crashed(mut f, i) } }
+        if f.targets[t].live { page_crashed(mut f, t) }
+        if f.targets[t].fd >= 0 { stop_page(mut f, t) }
+    }
+}
+
+/// Stop a page process. The dead are collected in the main loop.
+priv fn stop_page(mut f: Front, t: u64) needs { std.sys.Poll, std.sys.ProcSys, Sys } {
+    if f.targets[t].waiting {
+        f.queue.retain { w => w.t != t }
+        f.targets[t].waiting = false
+    }
+    let fd = f.targets[t].fd
+    if fd >= 0 {
+        if !f.targets[t].tx.is_empty() { flush_page(mut f, t) }
+        std.sys.Poll.deregister(mut f.poller, fd) ?? ()
+        let _ = Sys.close(fd)
+        f.targets[t].fd = -1
+        if f.targets[t].pid == 0 && f.launcher.fd >= 0 {
+            f.launcher.tx.push_u64_le(f.targets[t].tag & ~TAG_TARGET)
+            flush_launcher(mut f)
+        }
+    }
+    if f.targets[t].pid > 0 {
+        let _ = std.sys.ProcSys.kill(f.targets[t].pid, 9)
+        f.dead.push(f.targets[t].pid)
+        f.targets[t].pid = 0
+    }
+    f.targets[t].rx = std.bytes.Bytes.new()
+    f.targets[t].tx = std.bytes.Bytes.new()
+    f.targets[t].sent = 0
+}
+
+/// How long a connection may take to say what it wants.
+priv const HELLO_NS: u64 = 10_000_000_000
+
+priv fn accept_peers(mut f: Front, listener: std.os.Fd) needs { std.sys.Host, Sys } {
+    for _k in 0..64 {
+        let conn = std.sys.Net.accept_nonblocking(listener) ?? return
+        let fd = std.os.into_raw(move conn)
+        // Leave headroom for short HTTP requests alongside upgraded sockets.
+        if f.cfg.webdriver {
+            let open: u64 = 0
+            for peer in f.peers { if peer.fd >= 0 { open += 1 } }
+            if open >= f.cfg.max_clients + 32 { let _ = Sys.close(fd); continue }
+        }
+        f.serial += 1
+        let p = new_peer(fd, 0)
+        p.until = std.perf.now_ns() + HELLO_NS
+        let i = add_peer(mut f, move p)
+        let tag = ((f.serial & 0xFFFF_FFFF) << 24) | (i + 16)
+        f.peers[i].tag = tag
+        std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: tag }, std.sys.Interest.of(.Readable)) catch {
+            std.sys.IoError { .. } => { let _ = Sys.close(fd); f.peers[i] = new_peer(-1, 0) }
+        }
+    }
+}
+
+priv fn reap(mut f: Front) needs { std.sys.ProcSys } {
+    let i: u64 = 0
+    while i < f.dead.len() {
+        let st = std.sys.SpawnStatus { value: 0 }
+        let r = std.sys.ProcSys.wait(f.dead[i], mut st, 1) ?? -1
+        if r == 0 { i += 1 } else { let _ = try f.dead.swap_remove(i) }
+    }
+}
+
+/// Let socket readiness wake us for a reply. Only an actual deadline,
+/// not a periodic tick, wakes an idle connection or WebDriver call.
+/// A killed child may still need collecting when the last client leaves:
+/// Signals has no SIGCHLD, so keep a fallback only for those children.
+priv fn front_wait(f: Front) -> Option<u64> {
+    let end = std.u64.MAX
+    for p in f.peers {
+        if p.fd < 0 { continue }
+        if p.closing && p.sent >= p.tx.len() { return .Some(0) }
+        if !p.ws && !p.pipe { end = std.num.min(end, p.until) }
+    }
+    for call in f.calls { end = std.num.min(end, call.deadline) }
+    for s in f.spares { end = std.num.min(end, s.until) }
+    for w in f.queue { end = std.num.min(end, w.until) }
+    let wait = std.u64.MAX
+    if end != std.u64.MAX {
+        let now = std.perf.now_ns()
+        wait = end - std.num.min(now, end)
+    }
+    if !f.dead.is_empty() { wait = std.num.min(wait, 5_000_000) }
+    if wait == std.u64.MAX { .None } else { .Some(wait) }
+}
+
+/// `listeners` is empty when the client is at the other end of a pipe.
+priv fn front_loop(mut f: Front, profile:str, listeners: Vec<std.os.Fd>, signals: std.sys.SignalWatcher)
+    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    while !f.quit {
+        if !f.calls.is_empty() { driver_expire(mut f) }
+        expire_spares(mut f)
+        assign_waiters(mut f)
+        reap(mut f)
+        if f.cfg.tool_policy.enabled && !f.browsers.is_empty() { mcp_tick(mut f) }
+        flush_owed(mut f)
+        let wait = front_wait(f)
+        if f.unsaved && profile != "" {
+            if std.perf.now_ns() >= f.saved_at + 1_000_000_000 {
+                f.unsaved = false
+                f.saved_at = std.perf.now_ns()
+                profile_save(f, profile)
+            } else if (wait ?? 1_000_000_000) > 100_000_000 { wait = .Some(100_000_000) }
+        }
+        if f.cfg.tool_policy.enabled && !f.browsers.is_empty() {
+            let interval: u64 = if f.browsers.any({ b => b.seq != 0 }) { 30_000_000 } else { 5_000_000_000 }
+            if (wait ?? std.u64.MAX) > interval { wait = .Some(interval) }
+        }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut f.poller, mut events, wait)?
+        for e in events {
+            let tag = e.token.raw
+            if tag == TAG_LISTEN { accept_peers(mut f, listeners[0]); continue }
+            if tag & TAG_SPARE != 0 { spare_event(mut f, e); continue }
+            if tag == TAG_LAUNCHER {
+                if e.readable || e.error || e.hangup { stop_launcher(mut f) }
+                else if e.writable { flush_launcher(mut f) }
+                continue
+            }
+            if tag == TAG_SIGNAL {
+                if std.sys.Signals.try_recv(signals)?.is_some() { flush_owed(mut f); return }
+                continue
+            }
+            let low = tag & 0xFF_FFFF
+            if tag & TAG_TARGET != 0 {
+                if low < f.targets.len() && f.targets[low].tag == tag && f.targets[low].fd >= 0 { page_event(mut f, low, e) }
+            } else if low >= 16 && low - 16 < f.peers.len() && f.peers[low - 16].tag == tag && f.peers[low - 16].fd >= 0 {
+                peer_event(mut f, low - 16, e)
+            }
+        }
+        // A client that was found broken while someone else was being served.
+        for i in 0..f.peers.len() {
+            if f.peers[i].fd >= 0 && f.peers[i].closing && f.peers[i].sent >= f.peers[i].tx.len() { drop_peer(mut f, i) }
+            if f.peers[i].fd >= 0 && !f.peers[i].ws && !f.peers[i].pipe && std.perf.now_ns() > f.peers[i].until { drop_peer(mut f, i) }
+        }
+    }
+    flush_owed(mut f)
+}
+
+/// Serve DevTools until told to stop.
+priv fn serve_profile(move cfg: CdpConfig, profile:str) -> u8 needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    // Launchers may close the stderr pipe as soon as they read the DevTools
+    // URL. The next write (often the BiDi URL) must not kill the browser.
+    let sigpipe = std.sys.ignore_sigpipe_scoped() catch {
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("blood-browser: cannot protect DevTools transport from SIGPIPE")
+            return 1
+        }
+    }
+    defer sigpipe.restore()
+    let listeners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with(move listeners, { move l => std.sys.Net.close_quiet(move l) })
+    let port: u16 = 0
+    // Chrome serves both ways when it's told a port as well as a pipe.
+    let listens = !cfg.pipe || cfg.port_given
+    if listens {
+        let addr = std.sys.SocketAddr.parse_ip(cfg.host, cfg.port) ?? fail std.sys.IoError { kind: .Invalid, path: cfg.host.clone() }
+        listeners.push_linear(std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })?)
+        std.sys.Net.set_nonblocking(listeners[0], true)?
+        port = std.sys.Net.local_port(listeners[0])?
+    }
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let env: Vec<str> = if cfg.tool_policy.enabled { tool_worker_env() } else { [] }
+    for e in std.sys.inherited_env() {
+        let hide = false
+        for h in HIDDEN_ENV { if e.starts_with(h) { hide = true } }
+        if !hide && !cfg.tool_policy.enabled { env.push(e.clone()) }
+    }
+    let f = Front {
+        cfg: move cfg, poller: std.sys.Poll.open()?, port, browser_id: uuid(), by_sid: Map.new(), env
+        scratch: std.bytes.Bytes.zeroed(262_144)
+    }
+    defer {
+        for t in 0..f.targets.len() { stop_page(mut f, t) }
+        while !f.spares.is_empty() { discard_spare(mut f,0) }
+        stop_launcher(mut f)
+        for k in 0..f.dead.len() {
+            let pid = f.dead[k]
+            let st = std.sys.SpawnStatus { value: 0 }
+            let _ = std.sys.ProcSys.wait(pid, mut st, 0) ?? 0
+        }
+        std.sys.Poll.close(mut f.poller) ?? ()
+    }
+    // Session 0 is nobody, so 0 can mean "none".
+    f.sessions.push(Sess { live: false, sid: "", kind: .Browser, peer: std.u64.MAX })
+    f.contexts.push(Context { id: hex_id(), storage: Map.new(), names: Map.new() })
+    profile_load(mut f.contexts[0],profile)
+    if listens {
+        let listen_fd = listeners[0].borrow().raw_fd()
+        std.sys.Poll.register(mut f.poller, listen_fd, std.sys.Token { raw: TAG_LISTEN }, std.sys.Interest.of(.Readable))?
+    }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut f.poller, fd, std.sys.Token { raw: TAG_SIGNAL }, std.sys.Interest.of(.Readable))?
+    }
+    // A private-client server must have no children after disconnect.
+    // A multi-session driver must expose each worker as a direct child
+    // for independent supervision. Keep both, and authenticated listeners,
+    // on fresh exec.
+    if !f.cfg.process_per_page && !f.cfg.tool_policy.enabled && !f.cfg.private_clients && f.cfg.token == "" && (!f.cfg.webdriver || f.cfg.standalone && f.cfg.max_sessions == 1)
+        && std.sys.Env.var("BLOOD_BROWSER_PAGE_FORK") == .Some("1") { start_launcher(mut f) }
+    // The usual startup blank is not the spare for the first client.
+    f.starting = true
+    if f.cfg.first_page && !f.cfg.private_clients {
+        let ctx = f.contexts[0].id.clone()
+        let url = f.cfg.first_url.clone()
+        let _ = open_target(mut f, ctx, url, "")
+    }
+    f.starting = false
+    prime_pool(mut f)
+    if f.cfg.pipe {
+        let fd: i32 = if f.cfg.tool_policy.enabled { 0 } else { 3 }
+        let p = new_peer(fd, 16)
+        p.out = if f.cfg.tool_policy.enabled { 1 } else { 4 }
+        p.pipe = true
+        let i = add_peer(mut f, move p)
+        std.sys.Poll.register(mut f.poller, fd, std.sys.Token { raw: 16 + i }, std.sys.Interest.of(.Readable))?
+        f.peers[i].tag = 16 + i
+        f.peers[i].home = f.contexts[0].id.clone()
+        f.peers[i].root = new_session(mut f, "", .Browser, i, 0, 0)
+    }
+    if listens {
+        let at = "ws://${if f.cfg.host.contains(":") { "[${f.cfg.host}]" } else { f.cfg.host.clone() }}:$port/devtools/browser/${f.browser_id}"
+        // Written before the line below, so whoever waits for either finds a server that answers.
+        if f.cfg.user_data_dir != "" {
+            std.sys.Fs.make_dir_all(f.cfg.user_data_dir) ?? ()
+            std.os.save_atomic("${f.cfg.user_data_dir}/DevToolsActivePort", "$port\n/devtools/browser/${f.browser_id}") ?? ()
+        }
+        if f.cfg.tool_policy.enabled { std.sys.Stdio.eprintln("MCP listening on http://${f.cfg.host}:$port/mcp") }
+        if f.cfg.devtools { std.sys.Stdio.eprintln("\nDevTools listening on $at") }
+        // In Firefox's words, which clients look for.
+        if f.cfg.bidi { std.sys.Stdio.eprintln("WebDriver BiDi listening on ${at[..at.len() - "/devtools/browser/${f.browser_id}".len()]}") }
+        if f.cfg.webdriver {
+            let host = if f.cfg.host.contains(":") { "[${f.cfg.host}]" } else { f.cfg.host.clone() }
+            if f.cfg.standalone { driver_start_log(std.os.args(),port)? }
+            std.sys.Stdio.eprintln("WebDriver listening on http://$host:$port")
+        }
+    }
+    let end = try front_loop(mut f, profile, listeners, signals)
+    profile_save(f,profile)
+    if end is .Err(e) { fail e }
+    0
+}
+
+/// No inherited host strings for MCP, run or agent pages. The explicit
+/// local opt-out prevents an empty environment from selecting native code.
+priv fn tool_worker_env() -> Vec<str> { ["BLOOD_JS_JIT=0"] }

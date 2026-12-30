@@ -1,0 +1,201 @@
+namespace extract
+
+@derive(std.Json)
+priv struct MetaLink { url: str, rel: str, mime: str, lang: str, title: str, sizes: str }
+
+@derive(std.Json)
+priv struct Meta {
+    title: str = ""
+    description: str = ""
+    canonical: str = ""
+    language: str = ""
+    author: str = ""
+    published: str = ""
+    modified: str = ""
+    robots: str = ""
+    open_graph: Map<str, Vec<str>>
+    twitter: Map<str, Vec<str>>
+    icons: Vec<MetaLink> = []
+    feeds: Vec<MetaLink> = []
+    alternates: Vec<MetaLink> = []
+    json_ld: Vec<std.json.Value> = []
+    microdata: Vec<std.json.Value> = []
+}
+
+priv fn meta_field(mut m: Meta, d: dom.Document, n: base.NodeId) {
+    let v = base.own(attr_or(d, n, base.atom.CONTENT).trim_view())
+    if v.is_empty() { return }
+    let raw: view str = attr_or(d, n, base.atom.PROPERTY)
+    if raw.is_empty() { raw = attr_or(d, n, base.atom.NAME) }
+    if raw.is_empty() { raw = attr_or(d, n, base.atom.ITEMPROP) }
+    let key = std.text.ascii_lower_str(raw.trim())
+    if key == "og:updated_time" { m.modified = v.clone() }
+    if key.starts_with("og:") { m.open_graph.push_entry(base.own(key[3..]), move v); return }
+    if key.starts_with("twitter:") { m.twitter.push_entry(base.own(key[8..]), move v); return }
+    if key == "description" && m.description.is_empty() { m.description = move v }
+    else if key == "robots" {
+        if !m.robots.is_empty() { m.robots.push(", ") }
+        m.robots.push(v)
+    } else if key == "author" || key == "article:author" { m.author = move v }
+    else if key == "language" && m.language.is_empty() { m.language = move v }
+    else if key == "article:published_time" || key == "datepublished" || key == "date" || key == "pubdate" || key == "dc.date" { m.published = move v }
+    else if key == "article:modified_time" || key == "datemodified" || key == "last-modified" { m.modified = move v }
+}
+
+priv fn meta_link(mut m: Meta, d: dom.Document, n: base.NodeId, b: Base) {
+    let url = url_value(b, attr_or(d, n, base.atom.HREF))
+    if url.is_empty() { return }
+    let rel = std.text.ascii_lower_str(base.own(attr_or(d, n, base.atom.REL)))
+    let info = MetaLink {
+        url, rel: rel.clone(), mime: base.own(attr_or(d, n, base.atom.TYPE)), lang: base.own(attribute(d, n, "hreflang"))
+        title: base.own(attr_or(d, n, base.atom.TITLE)), sizes: base.own(attr_or(d, n, base.atom.SIZES))
+    }
+    for k in words(rel) {
+        if k == "canonical" && m.canonical.is_empty() { m.canonical = info.url.clone() }
+        if k == "icon" || k == "apple-touch-icon" || k == "mask-icon" || k == "apple-touch-icon-precomposed" { m.icons.push(info.clone()) }
+        if k == "alternate" {
+            if mime_is(info.mime, "application/rss+xml") || mime_is(info.mime, "application/atom+xml") || mime_is(info.mime, "application/feed+json") {
+                m.feeds.push(info.clone())
+            } else { m.alternates.push(info.clone()) }
+        }
+    }
+}
+
+// In microdata, a present empty reference names the base document. A missing attribute does not.
+priv fn micro_url(d: dom.Document, n: base.NodeId, b: Base, name: base.Atom) -> str {
+    let value = d.attr(n, name) ?? return ""
+    let out = std.bytes.Bytes.new()
+    if resolve(mut out, b, value) is .Inert { return "" }
+    out.into_str_lossy()
+}
+
+priv fn micro_value(d: dom.Document, n: base.NodeId, b: Base) -> str {
+    let a = d.nodes[n.ix].name
+    if a == base.atom.META { return base.own(attr_or(d, n, base.atom.CONTENT)) }
+    if a == base.atom.A || a == base.atom.LINK || a == base.atom.AREA { return micro_url(d, n, b, base.atom.HREF) }
+    if a == base.atom.IMG || a == base.atom.VIDEO || a == base.atom.SOURCE || a == base.atom.AUDIO || a == base.atom.EMBED || a == base.atom.IFRAME || a == base.atom.TRACK { return micro_url(d, n, b, base.atom.SRC) }
+    if a == base.atom.OBJECT { return micro_url(d, n, b, base.atom.DATA) }
+    if a == base.atom.DATA || a == base.atom.METER { return base.own(attr_or(d, n, base.atom.VALUE)) }
+    if a == base.atom.TIME && d.has_attr(n, base.atom.DATETIME) { return base.own(attr_or(d, n, base.atom.DATETIME)) }
+    collapse(d.text_content(n))
+}
+
+@derive(std.Json)
+priv struct Micro { types: Vec<str>, id: str, properties: Map<str, Vec<std.json.Value>> }
+
+priv struct MicroIndex {
+    ids: Map<u32, base.NodeId> = Map.new()
+    order: Vec<u32> = []
+}
+
+/// An itemref graph need not be a tree. Limit both nesting and total visits, and
+/// avoid adding an item twice when a reference names a descendant.
+priv fn micro(d: dom.Document, root: base.NodeId, b: Base, index: MicroIndex, depth: u64, mut budget: u64) -> std.json.Value {
+    if depth >= 16 || budget == 0 { return .Null }
+    let item = Micro {
+        types: words(attr_or(d, root, base.atom.ITEMTYPE)), id: micro_url(d, root, b, base.atom.ITEMID), properties: Map.new()
+    }
+    let seen: Set<u32> = Set.new()
+    let _ = seen.insert(root.ix)
+    let roots: Vec<base.NodeId> = [root]
+    for id in words(attr_or(d, root, base.atom.ITEMREF)) {
+        if d.atoms.find(id) is .Some(a) && index.ids.get_cloned(a.ix) is .Some(hit) { roots.push(hit) }
+    }
+    let props: Vec<base.NodeId> = []
+    for top in roots {
+        let n = if top == root { d.next_in(top, top) } else { top }
+        while n.is_some() && budget > 0 {
+            budget -= 1
+            if !seen.insert(n.ix) { n = d.next_skipping(n, top); continue }
+            let nested = d.has_attr(n, base.atom.ITEMSCOPE)
+            if !attr_or(d, n, base.atom.ITEMPROP).is_empty() { props.push(n) }
+            n = if nested { d.next_skipping(n, top) } else { d.next_in(n, top) }
+        }
+    }
+    // itemref adds properties to the set, not to the end of the value list.
+    if roots.len() > 1 { props.sort_by_key { n => index.order[n.ix] } }
+    for n in props {
+        let v: std.json.Value = if d.has_attr(n, base.atom.ITEMSCOPE) {
+            micro(d, n, b, index, depth + 1, mut budget)
+        } else { .Str(micro_value(d, n, b)) }
+        for k in move words(attr_or(d, n, base.atom.ITEMPROP)) { item.properties.push_entry(move k, v.clone()) }
+    }
+    std.json.Value.parse(std.json.encode(item)) ?? .Null
+}
+
+priv fn fallback_meta(m: Meta, key: str) -> str {
+    if m.open_graph.get_view(key) is .Some(v) && v.len() > 0 { return base.own(v[0]) }
+    if m.twitter.get_view(key) is .Some(v) && v.len() > 0 { return base.own(v[0]) }
+    ""
+}
+
+// Compare the MIME essence with a lowercase literal without changing the reported type.
+priv fn mime_is(s: [u8], mime: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() && is_ws(s[i]) { i += 1 }
+    if s.len() - i < mime.len() { return false }
+    for c in mime {
+        if lower(s[i]) != c { return false }
+        i += 1
+    }
+    while i < s.len() && is_ws(s[i]) { i += 1 }
+    i == s.len() || s[i] == ';'
+}
+
+/// Document metadata includes non-rendered nodes but not disconnected nodes or template contents.
+pub fn metadata(d: dom.Document) -> str {
+    metadata_at(d, d.root)
+}
+
+pub fn metadata_at(d: dom.Document, root: base.NodeId) -> str {
+    if root.ix >= d.nodes.len() { return "null" }
+    let b = base_of(d, "")
+    let m = Meta { open_graph: Map.new(), twitter: Map.new() }
+    let items: Vec<base.NodeId> = []
+    let index = MicroIndex {}
+    let has_refs = false
+    // The first time on the page, for want of one that says it is the date of publishing.
+    let first: str = ""
+    let at = root
+    while at.is_some() {
+        let n = at
+        at = d.next_in(n, root)
+        let x: view dom.Node = d.nodes[n.ix]
+        if !(x.kind is .Element) { continue }
+        // Nested items in foreign content also use the order index.
+        if d.has_attr(n, base.atom.ITEMREF) { has_refs = true }
+        if x.ns != .Html { continue }
+        if x.id != base.NO_ATOM && !index.ids.contains(x.id.ix) { index.ids.insert(x.id.ix, n) }
+        if d.has_attr(n, base.atom.ITEMSCOPE) && !d.has_attr(n, base.atom.ITEMPROP) { items.push(n) }
+        let a = x.name
+        if a == base.atom.HTML { m.language = base.own(attr_or(d, n, base.atom.LANG)) }
+        else if a == base.atom.TITLE && m.title.is_empty() { m.title = collapse(d.text_content(n)) }
+        else if a == base.atom.META { meta_field(mut m, d, n) }
+        else if a == base.atom.LINK { meta_link(mut m, d, n, b) }
+        else if a == base.atom.SCRIPT && mime_is(attr_or(d, n, base.atom.TYPE), "application/ld+json") {
+            if (try std.json.Value.parse(d.text_content(n))).ok() is .Some(v) { m.json_ld.push(v.clone()) }
+        } else if a == base.atom.TIME {
+            let props = words(attr_or(d, n, base.atom.ITEMPROP))
+            if props.contains("dateModified") { m.modified = micro_value(d, n, b) }
+            if props.contains("datePublished") { if m.published.is_empty() { m.published = micro_value(d, n, b) } }
+            else if !props.contains("dateModified") && first.is_empty() { first = micro_value(d, n, b) }
+        }
+    }
+    if has_refs && !items.is_empty() {
+        index.order = Vec.filled(d.nodes.len(), 0)
+        let rank: u32 = 0
+        at = root
+        while at.is_some() {
+            index.order[at.ix] = rank
+            rank += 1
+            at = d.next_in(at, root)
+        }
+    }
+    let budget = 10 * d.nodes.len() + 1024
+    for item in items { m.microdata.push(micro(d, item, b, index, 0, mut budget)) }
+    if m.published.is_empty() { m.published = move first }
+    if m.title.is_empty() { m.title = fallback_meta(m, "title") }
+    if m.description.is_empty() { m.description = fallback_meta(m, "description") }
+    if m.canonical.is_empty() { m.canonical = url_value(b, fallback_meta(m, "url")) }
+    std.json.encode(m)
+}

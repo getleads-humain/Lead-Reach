@@ -1,0 +1,404 @@
+/// The values behind SVG's presentation in the DOM: lengths, angles, numbers, keywords and `preserveAspectRatio`.
+/// An object either stands for an attribute, which it reads and writes each time, or keeps its value itself.
+/// `baseVal` and `animVal` are one object: declared animation isn't run.
+namespace web
+
+/// Every SVGAnimated* but the string and the rectangle.
+pub struct SVGAnimatedLength { priv n: base.NodeId = base.NO_NODE, priv key: str = "", priv base: js.Value = js.UNDEFINED }
+pub fn SVGAnimatedLength.trace(a: SVGAnimatedLength, mut m: Trace) { m.value(a.base) }
+pub struct SVGLength {
+    priv n: base.NodeId = base.NO_NODE
+    priv key: str = ""
+    priv list: js.Value = js.UNDEFINED
+    priv unit: u16 = 1
+    priv spec: f32 = 0.0
+}
+pub fn SVGLength.trace(l: SVGLength, mut m: Trace) { m.value(l.list) }
+pub struct SVGNumber { priv v: f32 = 0.0, priv list: js.Value = js.UNDEFINED }
+pub fn SVGNumber.trace(l: SVGNumber, mut m: Trace) { m.value(l.list) }
+pub struct SVGAngle { priv n: base.NodeId = base.NO_NODE, priv unit: u16 = 1, priv spec: f32 = 0.0 }
+pub struct SVGPreserveAspectRatio { priv n: base.NodeId = base.NO_NODE }
+
+priv fn animated_base(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let old = rt.host.slots.svg_animated_length.at[this.ix].base
+    if old.is_object() { return old }
+    let n = rt.host.slots.svg_animated_length.at[this.ix].n
+    let key = rt.host.slots.svg_animated_length.at[this.ix].key.clone()
+    let cls = rt.host.slots.svg_animated_length.cls[this.ix]
+    let v = if cls == CLS_SVG_ANIMATED_LENGTH { let h = add_svg_length(mut rt, SVGLength { n, key }); wrap_svg_length(mut rt, h) }
+        else if cls == CLS_SVG_ANIMATED_ANGLE { let h = add_svg_angle(mut rt, SVGAngle { n }); wrap_svg_angle(mut rt, h) }
+        else if cls == CLS_SVG_ANIMATED_PRESERVE_ASPECT_RATIO { let h = add_svg_preserve_aspect_ratio(mut rt, SVGPreserveAspectRatio { n }); wrap_svg_preserve_aspect_ratio(mut rt, h) }
+        else { svg_list(mut rt, n, key, if cls == CLS_SVG_ANIMATED_TRANSFORM_LIST { CLS_SVG_TRANSFORM_LIST } else if cls == CLS_SVG_ANIMATED_NUMBER_LIST { CLS_SVG_NUMBER_LIST } else { CLS_SVG_LENGTH_LIST }) }
+    rt.host.slots.svg_animated_length.at[this.ix].base = v
+    v
+}
+pub fn SVGAnimatedLength_base_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedLength_anim_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedAngle_base_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedAngle_anim_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedPreserveAspectRatio_base_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedPreserveAspectRatio_anim_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedLengthList_base_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedLengthList_anim_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedNumberList_base_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedNumberList_anim_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedTransformList_base_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+pub fn SVGAnimatedTransformList_anim_val(mut rt: js.Runtime, this: Handle) -> js.Value { animated_base(mut rt, this) }
+
+// -- Lengths. A unit is its SVG_LENGTHTYPE number --
+/// Those after the tenth have no number: the interface is older than they are, and says "unknown".
+priv const SVG_UNITS: [str; 21] = ["", "", "%", "em", "ex", "px", "cm", "mm", "in", "pt", "pc", "rem", "ch", "ic", "cap", "lh", "rlh", "vw", "vh", "vmin", "vmax"]
+/// Pixels, for those that don't depend on the element or the window.
+priv const SVG_UNIT_PX: [f32; 21] = [0.0, 1.0, 0.0, 16.0, 8.0, 1.0, 37.795277, 3.7795277, 96.0, 1.3333334, 16.0, 16.0, 8.0, 16.0, 11.0, 19.0, 19.0, 0.0, 0.0, 0.0, 0.0]
+priv fn parse_svg_length(text: str) -> Option<(u16, f32)> {
+    let s = std.text.trim_view(text)
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '%' || s.byte(end - 1) >= 'a' && s.byte(end - 1) <= 'z' || s.byte(end - 1) >= 'A' && s.byte(end - 1) <= 'Z') { end -= 1 }
+    if end == 0 { return .None }
+    let v = std.num.parse_f32_bytes(s[..end]) catch { std.Malformed { .. } => return .None }
+    if !v.is_finite() { return .None }
+    let unit = lower(s[end..])
+    if unit.is_empty() { return .Some((1, v)) }
+    for i in 2..SVG_UNITS.len() { if SVG_UNITS[i] == unit { return .Some((i.to_u16(), v)) } }
+    .None
+}
+priv fn svg_length_text(unit: u16, v: f32) -> str { "${css.num_text(v.to_f64())}${SVG_UNITS[unit]}" }
+
+/// The value of an attribute that isn't there.
+priv fn svg_default(d: dom.Document, n: base.NodeId, key: str) -> str {
+    let tag = d.atoms.text(d.at(n).name)
+    match key {
+        "width" | "height" => if tag == "svg" { "100%" } else if tag is "mask" | "filter" { "120%" } else if tag.starts_with("fe") { "100%" } else { "0" }
+        "x" | "y" => if tag is "mask" | "filter" { "-10%" } else if tag.starts_with("fe") { "0%" } else { "0" }
+        "x1" | "y1" | "y2" => if tag == "linearGradient" { "0%" } else { "0" }
+        "x2" => if tag == "linearGradient" { "100%" } else { "0" }
+        "cx" | "cy" | "r" | "fx" | "fy" => if tag == "radialGradient" { "50%" } else { "0" }
+        "fr" => "0%"
+        "markerWidth" | "markerHeight" => "3"
+        _ => "0"
+    }
+}
+/// What 100% of a length stands for, from the attributes of the viewport around it.
+priv fn svg_whole(d: dom.Document, n: base.NodeId, key: str) -> f32 {
+    let top = SVGElement_owner_svg_element(d, n)
+    if top.is_none() { return 0.0 }
+    let vals = numbers(ha(d, top, "viewBox"))
+    let size: [f32; 2] = [0.0, 0.0]
+    for i in 0..2 {
+        size[i] = if vals.len() == 4 { vals[2 + i] } else { svg_number(d, top, if i == 0 { "width" } else { "height" }) }
+    }
+    match key {
+        "x" | "width" | "cx" | "rx" | "x1" | "x2" | "dx" | "fx" | "refX" | "markerWidth" => size[0]
+        "y" | "height" | "cy" | "ry" | "y1" | "y2" | "dy" | "fy" | "refY" | "markerHeight" => size[1]
+        _ => std.f32.sqrt((size[0] * size[0] + size[1] * size[1]) / 2.0)
+    }
+}
+/// Pixels in one unit of the length `key` of `n`.
+priv fn svg_unit(mut rt: js.Runtime, n: base.NodeId, key: str, unit: u16) -> f32 {
+    if unit >= 17 {
+        let v = rt.host.view.size
+        let side = match unit { 17 => v.w, 18 => v.h, 19 => std.num.min(v.w, v.h), _ => std.num.max(v.w, v.h) }
+        return side / 100.0
+    }
+    if n.is_none() || unit < 2 || unit > 4 && unit < 11 { return SVG_UNIT_PX[unit] }
+    if unit == 2 {
+        let whole = svg_whole(rt.host.doc, n, key)
+        if whole > 0.0 { return whole / 100.0 }
+        let top = SVGElement_owner_svg_element(rt.host.doc, n)
+        let b = fresh_box(mut rt.host, if top.is_some() { top } else { n })
+        if b == layout.NONE { return 0.0 }
+        let x: view layout.LBox = rt.host.view.tree.boxes[b]
+        let w = x.w - x.border.l - x.border.r - x.padding.l - x.padding.r
+        let h = x.h - x.border.t - x.border.b - x.padding.t - x.padding.b
+        return (if key is "y" | "height" | "cy" | "ry" | "y1" | "y2" | "dy" | "fy" { h } else { w }) / 100.0
+    }
+    let of = if unit is 11 | 16 { root_element(rt.host.doc) } else { n }
+    let (size, query) = svg_font(mut rt, of)
+    if unit is 3 | 11 | 13 { return size }
+    let face = rt.host.db.select(query, 32)
+    let m = rt.host.db.metrics(face, size)
+    match unit { 4 => m.x_height, 12 => m.zero_advance, 14 => m.cap_height, _ => m.ascent + m.descent + m.line_gap }
+}
+/// The size and the face of an element's text.
+priv fn svg_font(mut rt: js.Runtime, n: base.NodeId) -> (f32, fonts.Query) {
+    rt.host.ensure_layout()
+    let id = style_of(rt.host, n)
+    if id == css.NO_STYLE { return (16.0, fonts.Query { families: ["serif"] }) }
+    let ts: view css.TextStyle = rt.host.view.styles.texts[rt.host.view.styles.pool[id].text]
+    (ts.size, fonts.Query { families: ts.families.clone(), weight: ts.weight, slant: ts.slant })
+}
+
+priv fn svg_length_of(rt: js.Runtime, this: Handle) -> (u16, f32) {
+    let l: view SVGLength = rt.host.slots.svg_length.at[this.ix]
+    if l.n.is_none() || l.list.is_object() { return (l.unit, l.spec) }
+    parse_svg_length(ha(rt.host.doc, l.n, l.key)) ?? parse_svg_length(svg_default(rt.host.doc, l.n, l.key)) ?? (1, 0.0)
+}
+priv fn svg_length_px(mut rt: js.Runtime, this: Handle, unit: u16) -> f32 {
+    let n = rt.host.slots.svg_length.at[this.ix].n
+    let key = rt.host.slots.svg_length.at[this.ix].key.clone()
+    svg_unit(mut rt, n, key, unit)
+}
+priv fn write_svg_length(mut rt: js.Runtime, this: Handle, unit: u16, spec: f32) {
+    let list = rt.host.slots.svg_length.at[this.ix].list
+    let n = rt.host.slots.svg_length.at[this.ix].n
+    if n.is_some() && !list.is_object() {
+        let key = rt.host.slots.svg_length.at[this.ix].key.clone()
+        html_attr(mut rt, n, key, .Some(svg_length_text(unit, spec)))
+        return
+    }
+    rt.host.slots.svg_length.at[this.ix].unit = unit
+    rt.host.slots.svg_length.at[this.ix].spec = spec
+    svg_list_changed(mut rt, list)
+}
+pub fn SVGLength_unit_type(rt: js.Runtime, this: Handle) -> u16 { let u = svg_length_of(rt, this).0; if u > 10 { 0 } else { u } }
+pub fn SVGLength_value(mut rt: js.Runtime, this: Handle) -> f32 {
+    let (unit, v) = svg_length_of(rt, this)
+    if unit == 1 && v == 0.0 && rt.host.slots.svg_length.at[this.ix].key == "textLength" { let n = rt.host.slots.svg_length.at[this.ix].n; return svg_text_length(mut rt, n) }
+    v * svg_length_px(mut rt, this, unit)
+}
+pub fn SVGLength_set_value(mut rt: js.Runtime, this: Handle, v: f32) {
+    // It keeps its unit.
+    let unit = svg_length_of(rt, this).0
+    let px = svg_length_px(mut rt, this, unit)
+    if px > 0.0 { write_svg_length(mut rt, this, unit, v / px) } else { write_svg_length(mut rt, this, 1, v) }
+}
+pub fn SVGLength_value_in_specified_units(rt: js.Runtime, this: Handle) -> f32 { svg_length_of(rt, this).1 }
+pub fn SVGLength_set_value_in_specified_units(mut rt: js.Runtime, this: Handle, v: f32) { let unit = svg_length_of(rt, this).0; write_svg_length(mut rt, this, unit, v) }
+pub fn SVGLength_value_as_string(rt: js.Runtime, this: Handle) -> str { let (unit, v) = svg_length_of(rt, this); svg_length_text(unit, v) }
+pub fn SVGLength_set_value_as_string(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } {
+    let .Some(l) = parse_svg_length(s) else { fail win_error(mut rt, "SyntaxError", "The value provided ('$s') is invalid.") }
+    write_svg_length(mut rt, this, l.0, l.1)
+}
+priv fn check_svg_unit(mut rt: js.Runtime, unit: u16, top: u16, method: str, name: str) fails { js.Throw } {
+    if unit == 0 || unit > top { fail win_error(mut rt, "NotSupportedError", "Failed to execute '$method' on '$name': Cannot set value with unknown or invalid units ($unit).") }
+}
+pub fn SVGLength_new_value_specified_units(mut rt: js.Runtime, this: Handle, unit: u16, v: f32) fails { js.Throw } {
+    check_svg_unit(mut rt, unit, 10, "newValueSpecifiedUnits", "SVGLength")?
+    write_svg_length(mut rt, this, unit, v)
+}
+pub fn SVGLength_convert_to_specified_units(mut rt: js.Runtime, this: Handle, unit: u16) fails { js.Throw } {
+    check_svg_unit(mut rt, unit, 10, "convertToSpecifiedUnits", "SVGLength")?
+    let v = SVGLength_value(mut rt, this)
+    let px = svg_length_px(mut rt, this, unit)
+    write_svg_length(mut rt, this, unit, if px > 0.0 { v / px } else { 0.0 })
+}
+
+pub fn SVGNumber_value(rt: js.Runtime, this: Handle) -> f32 { rt.host.slots.svg_number.at[this.ix].v }
+pub fn SVGNumber_set_value(mut rt: js.Runtime, this: Handle, v: f32) {
+    rt.host.slots.svg_number.at[this.ix].v = v
+    let list = rt.host.slots.svg_number.at[this.ix].list
+    svg_list_changed(mut rt, list)
+}
+
+// -- Angles --
+priv const SVG_ANGLES: [str; 5] = ["", "", "deg", "rad", "grad"]
+priv const SVG_DEGREES: [f32; 5] = [0.0, 1.0, 1.0, 57.29578, 0.9]
+priv fn parse_svg_angle(text: str) -> Option<(u16, f32)> {
+    let s = std.text.trim_view(text)
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) >= 'a' && s.byte(end - 1) <= 'z' { end -= 1 }
+    if end == 0 { return .None }
+    let v = std.num.parse_f32_bytes(s[..end]) catch { std.Malformed { .. } => return .None }
+    if end == s.len() { return .Some((1, v)) }
+    for i in 2..SVG_ANGLES.len() { if SVG_ANGLES[i] == s[end..] { return .Some((i.to_u16(), v)) } }
+    .None
+}
+priv fn svg_angle(rt: js.Runtime, this: Handle) -> (u16, f32) {
+    let a: view SVGAngle = rt.host.slots.svg_angle.at[this.ix]
+    if a.n.is_none() { (a.unit, a.spec) } else { parse_svg_angle(ha(rt.host.doc, a.n, "orient")) ?? (1, 0.0) }
+}
+priv fn write_svg_angle(mut rt: js.Runtime, this: Handle, unit: u16, spec: f32) {
+    let n = rt.host.slots.svg_angle.at[this.ix].n
+    if n.is_some() { html_attr(mut rt, n, "orient", .Some("${css.num_text(spec.to_f64())}${SVG_ANGLES[unit]}")); return }
+    rt.host.slots.svg_angle.at[this.ix].unit = unit
+    rt.host.slots.svg_angle.at[this.ix].spec = spec
+}
+pub fn SVGAngle_unit_type(rt: js.Runtime, this: Handle) -> u16 { svg_angle(rt, this).0 }
+pub fn SVGAngle_value(rt: js.Runtime, this: Handle) -> f32 { let (unit, v) = svg_angle(rt, this); v * SVG_DEGREES[unit] }
+pub fn SVGAngle_set_value(mut rt: js.Runtime, this: Handle, v: f32) { let unit = svg_angle(rt, this).0; write_svg_angle(mut rt, this, unit, v / SVG_DEGREES[unit]) }
+pub fn SVGAngle_value_in_specified_units(rt: js.Runtime, this: Handle) -> f32 { svg_angle(rt, this).1 }
+pub fn SVGAngle_set_value_in_specified_units(mut rt: js.Runtime, this: Handle, v: f32) { let unit = svg_angle(rt, this).0; write_svg_angle(mut rt, this, unit, v) }
+pub fn SVGAngle_value_as_string(rt: js.Runtime, this: Handle) -> str { let (unit, v) = svg_angle(rt, this); "${css.num_text(v.to_f64())}${SVG_ANGLES[unit]}" }
+pub fn SVGAngle_set_value_as_string(mut rt: js.Runtime, this: Handle, s: str) fails { js.Throw } {
+    let .Some(a) = parse_svg_angle(s) else { fail win_error(mut rt, "SyntaxError", "The value provided ('$s') is invalid.") }
+    write_svg_angle(mut rt, this, a.0, a.1)
+}
+pub fn SVGAngle_new_value_specified_units(mut rt: js.Runtime, this: Handle, unit: u16, v: f32) fails { js.Throw } {
+    check_svg_unit(mut rt, unit, 4, "newValueSpecifiedUnits", "SVGAngle")?
+    write_svg_angle(mut rt, this, unit, v)
+}
+pub fn SVGAngle_convert_to_specified_units(mut rt: js.Runtime, this: Handle, unit: u16) fails { js.Throw } {
+    check_svg_unit(mut rt, unit, 4, "convertToSpecifiedUnits", "SVGAngle")?
+    let v = SVGAngle_value(rt, this)
+    write_svg_angle(mut rt, this, unit, v / SVG_DEGREES[unit])
+}
+
+// -- Keywords and numbers --
+/// The words of an attribute in the order of their numbers, which start at 1, and the number without the attribute.
+priv fn svg_words(tag: str, key: str) -> (view str, u16) {
+    match key {
+        "spreadMethod" => ("pad reflect repeat", 1)
+        "markerUnits" => ("userSpaceOnUse strokeWidth", 2)
+        "orient" => ("auto - auto-start-reverse", 2)
+        "lengthAdjust" => ("spacing spacingAndGlyphs", 1)
+        "method" => ("align stretch", 1)
+        "spacing" => ("auto exact", 2)
+        "side" => ("left right", 1)
+        "patternContentUnits" | "maskContentUnits" | "primitiveUnits" | "clipPathUnits" => ("userSpaceOnUse objectBoundingBox", 1)
+        "mode" => ("normal multiply screen darken lighten overlay color-dodge color-burn hard-light soft-light difference exclusion hue saturation color luminosity", 1)
+        "operator" => (if tag == "feMorphology" { "erode dilate" } else { "over in out atop xor arithmetic" }, 1)
+        "edgeMode" => ("duplicate wrap none", 1)
+        "stitchTiles" => ("stitch noStitch", 2)
+        "xChannelSelector" | "yChannelSelector" => ("R G B A", 4)
+        "type" => if tag == "feTurbulence" { ("fractalNoise turbulence", 2) } else if tag == "feColorMatrix" { ("matrix saturate hueRotate luminanceToAlpha", 1) } else { ("identity table discrete linear gamma", 1) }
+        _ => ("userSpaceOnUse objectBoundingBox", 2)
+    }
+}
+priv fn svg_attribute(rt: js.Runtime, this: Handle) -> (base.NodeId, str, str) {
+    let a: view SVGAnimatedLength = rt.host.slots.svg_animated_length.at[this.ix]
+    (a.n, a.key.clone(), base.own(rt.host.doc.atoms.text(rt.host.doc.at(a.n).name)))
+}
+pub fn SVGAnimatedEnumeration_base_val(rt: js.Runtime, this: Handle) -> u16 {
+    let (n, key, tag) = svg_attribute(rt, this)
+    let (words, other) = svg_words(tag, key)
+    let v = ha(rt.host.doc, n, key)
+    let i: u16 = 0
+    for w in words.split(" ") { i += 1; if w == v && w != "-" { return i } }
+    other
+}
+pub fn SVGAnimatedEnumeration_anim_val(rt: js.Runtime, this: Handle) -> u16 { SVGAnimatedEnumeration_base_val(rt, this) }
+pub fn SVGAnimatedEnumeration_set_base_val(mut rt: js.Runtime, this: Handle, v: u16) fails { js.Throw } {
+    let (n, key, tag) = svg_attribute(rt, this)
+    let (words, _) = svg_words(tag, key)
+    if key == "orient" && v == 2 { html_attr(mut rt, n, key, .Some("0")); return }
+    if v == 0 { fail rt.type_error("The enumeration value provided is 0, which is not settable.") }
+    let i: u16 = 0
+    for w in words.split(" ") { i += 1; if i == v { html_attr(mut rt, n, key, .Some(base.own(w))); return } }
+    fail rt.type_error("The enumeration value provided ($v) is larger than the largest allowed value ($i).")
+}
+/// Numbers without their attribute. A key that ends in `.1` or `.2` is one of the two numbers in an attribute, of
+/// which the second may be left out.
+priv fn svg_number_default(tag: str, key: str) -> f32 {
+    match key {
+        "surfaceScale" | "diffuseConstant" | "specularConstant" | "specularExponent" | "slope" | "amplitude" | "exponent" | "divisor" | "numOctaves" => 1.0
+        "order.1" | "order.2" => 3.0
+        "targetX" | "targetY" => 1.0
+        "dx" | "dy" | "stdDeviation.1" | "stdDeviation.2" => if tag == "feDropShadow" { 2.0 } else { 0.0 }
+        _ => 0.0
+    }
+}
+priv fn svg_animated_number(rt: js.Runtime, this: Handle) -> f32 {
+    let (n, key, tag) = svg_attribute(rt, this)
+    let pair = key.ends_with(".1") || key.ends_with(".2")
+    if pair {
+        let v = numbers(ha(rt.host.doc, n, key[..key.len() - 2]))
+        if v.is_empty() || v.len() > 2 { return svg_number_default(tag, key) }
+        return if key.ends_with(".1") { v[0] } else { v[v.len() - 1] }
+    }
+    let (unit, v) = parse_svg_length(ha(rt.host.doc, n, key)) ?? return svg_number_default(tag, key)
+    if unit == 2 { v / 100.0 } else { v }
+}
+priv fn set_svg_animated_number(mut rt: js.Runtime, this: Handle, v: f32) {
+    let (n, key, tag) = svg_attribute(rt, this)
+    let text = css.num_text(v.to_f64())
+    if !(key.ends_with(".1") || key.ends_with(".2")) { html_attr(mut rt, n, key, .Some(move text)); return }
+    let name = base.own(key[..key.len() - 2])
+    let old = numbers(ha(rt.host.doc, n, name))
+    let first = key.ends_with(".1")
+    let other = if old.is_empty() || old.len() > 2 { svg_number_default(tag, key) } else if first { old[old.len() - 1] } else { old[0] }
+    let rest = css.num_text(other.to_f64())
+    html_attr(mut rt, n, name, .Some(if first { "$text, $rest" } else { "$rest, $text" }))
+}
+pub fn SVGAnimatedNumber_base_val(rt: js.Runtime, this: Handle) -> f32 { svg_animated_number(rt, this) }
+pub fn SVGAnimatedNumber_anim_val(rt: js.Runtime, this: Handle) -> f32 { svg_animated_number(rt, this) }
+pub fn SVGAnimatedNumber_set_base_val(mut rt: js.Runtime, this: Handle, v: f32) { set_svg_animated_number(mut rt, this, v) }
+pub fn SVGAnimatedInteger_base_val(rt: js.Runtime, this: Handle) -> i32 { svg_animated_number(rt, this).to_i32() }
+pub fn SVGAnimatedInteger_anim_val(rt: js.Runtime, this: Handle) -> i32 { SVGAnimatedInteger_base_val(rt, this) }
+pub fn SVGAnimatedInteger_set_base_val(mut rt: js.Runtime, this: Handle, v: i32) { set_svg_animated_number(mut rt, this, v.to_f32()) }
+pub fn SVGAnimatedBoolean_base_val(rt: js.Runtime, this: Handle) -> bool { let (n, key, _) = svg_attribute(rt, this); ha(rt.host.doc, n, key) == "true" }
+pub fn SVGAnimatedBoolean_anim_val(rt: js.Runtime, this: Handle) -> bool { SVGAnimatedBoolean_base_val(rt, this) }
+pub fn SVGAnimatedBoolean_set_base_val(mut rt: js.Runtime, this: Handle, v: bool) { let (n, key, _) = svg_attribute(rt, this); html_attr(mut rt, n, key, .Some(if v { "true" } else { "false" })) }
+
+// -- preserveAspectRatio --
+priv const SVG_ALIGNS: [str; 11] = ["", "none", "xMinYMin", "xMidYMin", "xMaxYMin", "xMinYMid", "xMidYMid", "xMaxYMid", "xMinYMax", "xMidYMax", "xMaxYMax"]
+priv fn svg_aspect(rt: js.Runtime, this: Handle) -> (u16, u16) {
+    let s: view str = ha(rt.host.doc, rt.host.slots.svg_preserve_aspect_ratio.at[this.ix].n, "preserveAspectRatio")
+    let align: u16 = 6
+    for i in 1..SVG_ALIGNS.len() { if has_word(s, SVG_ALIGNS[i]) { align = i.to_u16() } }
+    (align, if has_word(s, "slice") { 2 } else { 1 })
+}
+priv fn write_svg_aspect(mut rt: js.Runtime, this: Handle, align: u16, slice: u16) {
+    let n = rt.host.slots.svg_preserve_aspect_ratio.at[this.ix].n
+    html_attr(mut rt, n, "preserveAspectRatio", .Some("${SVG_ALIGNS[align]}${if align == 1 { "" } else if slice == 2 { " slice" } else { " meet" }}"))
+}
+pub fn SVGPreserveAspectRatio_align(rt: js.Runtime, this: Handle) -> u16 { svg_aspect(rt, this).0 }
+pub fn SVGPreserveAspectRatio_meet_or_slice(rt: js.Runtime, this: Handle) -> u16 { svg_aspect(rt, this).1 }
+pub fn SVGPreserveAspectRatio_set_align(mut rt: js.Runtime, this: Handle, v: u16) fails { js.Throw } {
+    if v == 0 || v > 10 { fail win_error(mut rt, "NotSupportedError", "The alignment provided is invalid.") }
+    let slice = svg_aspect(rt, this).1
+    write_svg_aspect(mut rt, this, v, slice)
+}
+pub fn SVGPreserveAspectRatio_set_meet_or_slice(mut rt: js.Runtime, this: Handle, v: u16) fails { js.Throw } {
+    if v == 0 || v > 2 { fail win_error(mut rt, "NotSupportedError", "The meetOrSlice provided is invalid.") }
+    let align = svg_aspect(rt, this).0
+    write_svg_aspect(mut rt, this, align, v)
+}
+
+// -- Elements with something of their own --
+pub fn SVGMarkerElement_orient(rt: js.Runtime, this: base.NodeId) -> str { base.own(ha(rt.host.doc, this, "orient")) }
+pub fn SVGMarkerElement_set_orient(mut rt: js.Runtime, this: base.NodeId, v: str) { html_attr(mut rt, this, "orient", .Some(base.own(v))) }
+pub fn SVGMarkerElement_set_orient_to_auto(mut rt: js.Runtime, this: base.NodeId) { html_attr(mut rt, this, "orient", .Some("auto")) }
+pub fn SVGMarkerElement_set_orient_to_angle(mut rt: js.Runtime, this: base.NodeId, angle: Handle) { let s = SVGAngle_value_as_string(rt, angle); html_attr(mut rt, this, "orient", .Some(move s)) }
+
+pub fn SVGSVGElement_create_svg_number(mut rt: js.Runtime) -> Handle { add_svg_number(mut rt, SVGNumber {}) }
+pub fn SVGSVGElement_create_svg_length(mut rt: js.Runtime) -> Handle { add_svg_length(mut rt, SVGLength {}) }
+pub fn SVGSVGElement_create_svg_angle(mut rt: js.Runtime) -> Handle { add_svg_angle(mut rt, SVGAngle {}) }
+pub fn SVGSVGElement_create_svg_point(mut rt: js.Runtime) -> Handle { DOMPoint_new(mut rt, 0.0, 0.0, 0.0, 1.0) }
+pub fn SVGSVGElement_create_svg_matrix(mut rt: js.Runtime) -> Handle { new_mat(mut rt, DOMMatrixReadOnly {}) }
+pub fn SVGSVGElement_get_element_by_id(d: dom.Document, this: base.NodeId, id: str) -> base.NodeId { html_by_id(d, this, id) }
+/// Drawing never waits for a script, so there is nothing to hold back.
+pub fn SVGSVGElement_suspend_redraw(max: u32) -> u32 { let _ = max; 1 }
+pub fn SVGSVGElement_unsuspend_redraw(id: u32) { let _ = id }
+pub fn SVGSVGElement_unsuspend_redraw_all() {}
+pub fn SVGSVGElement_force_redraw() {}
+pub fn SVGSVGElement_deselect_all(mut rt: js.Runtime) {
+    let v = Window_get_selection(mut rt)
+    let s = unwrap(rt, v)
+    if s.cls != 0 { Selection_remove_all_ranges(mut rt, Handle { ix: s.ix }) }
+}
+/// Zooming is the viewer's: it stays at 1 whatever a page sets, as outside a stand-alone picture.
+pub fn SVGSVGElement_current_scale() -> f32 { 1.0 }
+pub fn SVGSVGElement_set_current_scale(v: f32) { let _ = v }
+pub fn SVGSVGElement_current_translate(mut rt: js.Runtime) -> Handle { DOMPoint_new(mut rt, 0.0, 0.0, 0.0, 1.0) }
+pub fn SVGZoomAndPan_zoom_and_pan(rt: js.Runtime, this: base.NodeId) -> u16 { if ha(rt.host.doc, this, "zoomAndPan") == "disable" { 1 } else { 2 } }
+pub fn SVGZoomAndPan_set_zoom_and_pan(mut rt: js.Runtime, this: base.NodeId, v: u16) { if v is 1 | 2 { html_attr(mut rt, this, "zoomAndPan", .Some(if v == 1 { "disable" } else { "magnify" })) } }
+
+// -- Coordinates --
+/// Without a box there are no coordinates to tell about: Chrome answers with the identity, not with null.
+priv fn svg_view(mut rt: js.Runtime, n: base.NodeId, screen: bool) -> Handle {
+    let m = svg_to(mut rt.host, n, screen)
+    new_mat(mut rt, mat_flat(m.a.to_f64(), m.b.to_f64(), m.c.to_f64(), m.d.to_f64(), m.e.to_f64(), m.f.to_f64()))
+}
+/// From the units of `n` to the window, or to its nearest viewport. The place and `viewBox` of that `<svg>` count.
+priv fn svg_to(mut h: Host, n: base.NodeId, screen: bool) -> base.Affine {
+    let top = svg_top(h.doc, n)
+    if top.is_none() && h.doc.atoms.text(h.doc.at(n).name) == "svg" { top = n }
+    if top.is_none() || !connected(h.doc, n) { return base.IDENTITY }
+    let b = fresh_box(mut h, top)
+    if b == layout.NONE { return base.IDENTITY }
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    let area = base.Rect {
+        x: if screen { x.border.l + x.padding.l } else { 0.0 }, y: if screen { x.border.t + x.padding.t } else { 0.0 }
+        w: x.w - x.border.l - x.border.r - x.padding.l - x.padding.r, h: x.h - x.border.t - x.border.b - x.padding.t - x.padding.b
+    }
+    let all = paint.svg_matrix(h.doc, h.view.styles, top, n, area)
+    if screen { return box_matrix(h, b, layout.NONE).mul(all) }
+    let near = if n == top { top } else { SVGElement_owner_svg_element(h.doc, n) }
+    if near == top || near.is_none() { return all }
+    let around = paint.svg_matrix(h.doc, h.view.styles, top, h.doc.at(near).parent, area)
+    if raster.invert(around) is .Some(back) { back.mul(all) } else { all }
+}
+pub fn SVGGraphicsElement_get_ctm(mut rt: js.Runtime, this: base.NodeId) -> Handle { svg_view(mut rt, this, false) }
+pub fn SVGGraphicsElement_get_screen_ctm(mut rt: js.Runtime, this: base.NodeId) -> Handle { svg_view(mut rt, this, true) }
+pub fn SVGGraphicsElement_nearest_viewport_element(d: dom.Document, this: base.NodeId) -> base.NodeId { SVGElement_owner_svg_element(d, this) }
+pub fn SVGGraphicsElement_farthest_viewport_element(d: dom.Document, this: base.NodeId) -> base.NodeId { svg_top(d, this) }

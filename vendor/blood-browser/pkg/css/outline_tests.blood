@@ -1,0 +1,12 @@
+namespace css
+
+test "outline auto is a style, not an automatic color" {
+    let d = dom.Document.new()
+    let n = d.create_element("div")
+    d.append(d.root,n)
+    d.set_attr(n,base.atom.STYLE,"outline: auto red")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    assert computed_text(st,n,.None,"outline-style") == "auto"
+    assert computed_text(st,n,.None,"outline-color") == "rgb(255, 0, 0)"
+}

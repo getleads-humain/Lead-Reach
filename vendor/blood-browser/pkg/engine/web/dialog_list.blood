@@ -1,0 +1,90 @@
+namespace web
+
+@derive(Copy)
+pub struct DialogEntry { node: base.NodeId, order: u64, group: u64 }
+
+/// Connected open dialogs in opening order, scoped to this document.
+pub struct DialogList {
+    entries: Vec<DialogEntry> = []
+    serial: u64 = 0
+    allowed: u64 = 1
+    can_grow: bool = true
+}
+
+/// A gesture permits one more independent group. Repeated gestures before
+/// opening another dialog do not accumulate unused groups.
+priv fn dialog_gesture(mut h: Host) {
+    if h.view.dialogs.can_grow {
+        h.view.dialogs.allowed += 1
+        h.view.dialogs.can_grow = false
+    }
+}
+
+priv fn dialog_groups(list: DialogList) -> (u64,u64) {
+    let groups: u64 = 0
+    let last: u64 = 0
+    for entry in list.entries {
+        if entry.group != last { groups += 1; last = entry.group }
+    }
+    (groups, last)
+}
+
+priv fn dialog_connected(mut h: Host, n: base.NodeId) {
+    if !connected(h.doc, n) { return }
+    let i = field_ix(mut h, n)
+    if h.html_api.data[i].dialog_order != 0 { return }
+    // Some DOM operations unlink children without a host removal callback.
+    dialogs_removed(mut h)
+    let (groups, last) = dialog_groups(h.view.dialogs)
+    h.view.dialogs.serial += 1
+    let order = h.view.dialogs.serial
+    let group = if groups < h.view.dialogs.allowed { order } else { last }
+    h.view.dialogs.entries.push(DialogEntry { node: n, order, group })
+    h.view.dialogs.can_grow = true
+    h.html_api.data[i].dialog_order = order
+}
+
+priv fn dialog_unlist(mut h: Host, n: base.NodeId) {
+    let i = field_ix(mut h, n)
+    h.view.dialogs.entries.retain { item => item.node != n }
+    h.html_api.data[i].dialog_order = 0
+    h.html_api.data[i].modal = false
+    html_flag(mut h.doc, n, dom.F_MODAL, false)
+}
+
+priv fn dialogs_removed(mut h: Host) {
+    let i = h.view.dialogs.entries.len()
+    while i != 0 {
+        i -= 1
+        let n = h.view.dialogs.entries[i].node
+        if !connected(h.doc, n) { dialog_unlist(mut h, n) }
+    }
+}
+
+/// A disabled watcher still belongs to its group. Never fall through to
+/// an older group. Cancel handlers can synchronously close or reopen nodes.
+priv fn dialog_escape(mut rt: js.Runtime) {
+    let doc = rt.host.at
+    dialogs_removed(mut rt.host)
+    if rt.host.view.dialogs.entries.is_empty() { return }
+    let list = rt.host.view.dialogs.entries.clone()
+    let i = list.len()
+    let group = list[i - 1].group
+    while i != 0 {
+        i -= 1
+        let e = list[i]
+        if rt.host.at != doc { break }
+        if group != e.group { break }
+        let ix = field_ix(mut rt.host, e.node)
+        if rt.host.html_api.data[ix].dialog_order != e.order || !connected(rt.host.doc, e.node) { continue }
+        if HTMLDialogElement_closed_by(rt, e.node) == "none" { continue }
+        // Restoring focus can open another group between two cancel events.
+        dialogs_removed(mut rt.host)
+        let (groups, _) = dialog_groups(rt.host.view.dialogs)
+        let cancelable = groups < rt.host.view.dialogs.allowed
+        if !html_event(mut rt, e.node, "cancel", false, cancelable) { break }
+        if rt.host.at != doc { break }
+        if rt.host.html_api.data[ix].dialog_order == e.order { HTMLDialogElement_close(mut rt, e.node, .None) }
+    }
+    if rt.host.at == doc && rt.host.view.dialogs.allowed > 1 { rt.host.view.dialogs.allowed -= 1 }
+}

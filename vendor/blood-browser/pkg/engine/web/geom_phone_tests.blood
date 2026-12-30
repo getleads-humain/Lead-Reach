@@ -1,0 +1,78 @@
+namespace web
+
+priv fn phone_page(head: str, body: str) -> Page fails { std.sys.IoError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true, width: 320.0, height: 480.0 })
+    p.host.tools.mobile = true
+    let _ = p.set_content("<!doctype html><head>$head</head><body style='margin:0'>$body<div style='height:3000px'></div>", "https://phone.test/")
+    move p
+}
+
+/// innerWidth, innerHeight, clientWidth, clientHeight, the visual viewport's scale and width.
+priv const PHONE_FACTS: str = "[innerWidth,innerHeight,document.documentElement.clientWidth,document.documentElement.clientHeight,+visualViewport.scale.toFixed(4),Math.round(visualViewport.width)].join()"
+
+priv fn phone_facts(head: str, body: str) -> str fails { std.sys.IoError, ScriptError } {
+    let p = phone_page(head, body)?
+    defer p.close()
+    p.evaluate(PHONE_FACTS)?
+}
+
+// Chrome 151 with 320x480 and mobile emulation gives these.
+test "phone: the meta viewport sets the width of the layout, and the page is shown whole" {
+    let wide = "<div style='width:500px;height:9px'></div>"
+    let cases: [(str, str); 10] = [
+        ("", "980,1470,980,1470,0.3265,980")
+        ("<meta name=viewport content='width=device-width, initial-scale=1'>", "500,750,320,480,1,320")
+        ("<meta name=viewport content='width=500'>", "500,750,500,750,0.64,500")
+        ("<meta name=viewport content='initial-scale=0.5'>", "640,960,640,960,0.5,640")
+        ("<meta name=viewport content='width=device-width,initial-scale=2'>", "500,750,320,480,2,160")
+        ("<meta name=viewport content='width=600,height=device-height'>", "600,900,600,480,0.5333,600")
+        ("<meta name=viewport content='width=800,minimum-scale=1'>", "320,480,800,1200,1,320")
+        ("<meta name=viewport content='width=device-width'>", "500,750,320,480,0.64,500")
+        ("<meta name=viewport content='width=abc, user-scalable=no'>", "980,1470,980,1470,0.3265,980")
+        ("<meta name=viewport content='width=400'><meta name=viewport content='WIDTH = 500 ; foo'>", "500,750,500,750,0.64,500")
+    ]
+    for c in cases {
+        let seen = phone_facts(c.0, wide)?
+        assert seen == "\"${c.1}\""
+    }
+}
+
+test "phone: a viewport that a script adds counts, media queries see the layout, and frames keep their boxes" {
+    let p = phone_page("", "<iframe srcdoc='<meta name=viewport content=width=100>x' style='width:200px;border:0'></iframe>")?
+    defer p.close()
+    assert p.evaluate("[innerWidth, matchMedia('(width: 980px)').matches, matchMedia('(device-width: 320px)').matches, screen.width].join()")? == "\"980,true,true,320\""
+    let _ = p.evaluate("var m = document.createElement('meta'); m.name = 'viewport'; m.content = 'width=400'; document.head.append(m); 1")?
+    assert p.evaluate("[innerWidth, document.documentElement.clientWidth, matchMedia('(width: 400px)').matches].join()")? == "\"400,400,true\""
+    let _ = p.evaluate("m.content = 'width=600'; 1")?
+    assert p.evaluate("[innerWidth, document.querySelector('iframe').contentWindow.innerWidth].join()")? == "\"600,200\""
+    // Without emulation it means nothing.
+    p.host.tools.mobile = false
+    p.host.view.phone_dirty = true
+    let q = Page.open(net.Handle.offline()?, PageOptions { visuals: true, scripts: true, width: 320.0, height: 480.0 })
+    defer q.close()
+    let _ = q.set_content("<meta name=viewport content='width=500'>x", "https://desk.test/")
+    assert q.evaluate("innerWidth + ',' + visualViewport.scale")? == "\"320,1\""
+}
+
+test "first offsetWidth read on an emulated phone resolves the phone viewport before media queries" {
+    let p = phone_page(
+        "<style>#box{width:100px}@media (min-width:600px){#box{width:200px}}</style>",
+        "<div id=box>x</div><script>window.firstFacts = document.getElementById('box').offsetWidth + ',' + innerWidth</script>",
+    )?
+    defer p.close()
+    assert p.evaluate("window.firstFacts")? == "\"200,980\""
+
+    let miss = phone_page(
+        "",
+        "<div id=auto>x</div><script>window.missFacts = document.getElementById('auto').offsetWidth + ',' + innerWidth</script>",
+    )?
+    defer miss.close()
+    assert miss.evaluate("window.missFacts")? == "\"980,980\""
+
+    let pmiss = phone_page(
+        "<style>#fix{position:fixed;width:40px}</style>",
+        "<div id=fix>x</div><script>window.parentMiss = (document.getElementById('fix').offsetParent === null) + ',' + innerWidth</script>",
+    )?
+    defer pmiss.close()
+    assert pmiss.evaluate("window.parentMiss")? == "\"true,980\""
+}

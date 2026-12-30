@@ -1,0 +1,433 @@
+/// Shape plans: which lookups run for a script, a language and a set of features, in what order.
+/// A plan is made once per face and kept.
+namespace fonts
+
+@derive(Copy, Eq, Show)
+priv enum Shaper { Default, Arabic, Hebrew, Hangul, Thai, Indic, Khmer, Myanmar, Use }
+
+/// What happens after a stage of substitutions.
+@derive(Copy, Eq, Show)
+priv enum Pause { None, Syllables, Rphf, Pref, Reorder, FinalReorder, ClearSyllables }
+
+/// A feature a plan asks for.
+@derive(Copy)
+priv struct Feat {
+    tag: u32
+    stage: u32
+    /// Applies everywhere; else only to glyphs whose mask has the feature's bit.
+    global: bool
+    value: u32 = 1
+    zwnj: bool = true
+    zwj: bool = true
+    per_syll: bool = false
+}
+
+@derive(Copy)
+priv struct PlanLookup {
+    index: u32, stage: u32, mask: u32, value: u32
+    zwnj: bool, zwj: bool, per_syll: bool
+    look: Lookup
+    dig: Digest
+}
+
+priv struct Plan {
+    script: u32
+    lang: u32
+    rtl: bool
+    opts: u64
+    shaper: Shaper
+    /// The script tag found in GSUB, 0 for none: tells new Indic behaviour from old.
+    tag: u32
+    subs: Vec<PlanLookup>
+    pos: Vec<PlanLookup>
+    pauses: Vec<Pause>
+    /// (feature, its bit).
+    bits: Vec<(u32, u32)>
+    halt_bit: u32 = 0
+    frac_bit: u32 = 0
+    numr_bit: u32 = 0
+    dnom_bit: u32 = 0
+    rtlm_bit: u32 = 0
+    has_gpos: bool
+    kern_table: bool
+    /// Marks are placed by GPOS.
+    has_marks: bool
+    /// ASCII text may use `AsciiTable`.
+    ascii: AsciiState
+    table: AsciiTable
+}
+
+priv const GLOBAL: u32 = 1
+
+/// The bit a feature has in a plan, 0 when the font lacks it.
+priv fn plan_bit(p: Plan, tag: u32) -> u32 {
+    for b in p.bits { if b.0 == tag { return b.1 } }
+    0
+}
+
+priv struct Wish { feats: Vec<Feat>, pauses: Vec<Pause> }
+
+/// The first mention of a feature decides its stage and flags.
+priv fn wished(w: Wish, tag: str) -> bool {
+    for f in w.feats { if f.tag == tag4(tag) { return true } }
+    false
+}
+
+priv fn wish_on(mut w: Wish, tag: str) {
+    if wished(w, tag) { return }
+    w.feats.push(Feat { tag: tag4(tag), stage: w.pauses.len().to_u32(), global: true })
+}
+
+/// A feature glyphs opt into, with joiners left to the shaper.
+priv fn wish_own(mut w: Wish, tag: str, zwj: bool, per_syll: bool) {
+    if wished(w, tag) { return }
+    w.feats.push(Feat { tag: tag4(tag), stage: w.pauses.len().to_u32(), global: false, zwnj: zwj, zwj, per_syll })
+}
+
+priv fn wish_on_manual(mut w: Wish, tag: str, zwnj: bool, zwj: bool, per_syll: bool) {
+    if wished(w, tag) { return }
+    w.feats.push(Feat { tag: tag4(tag), stage: w.pauses.len().to_u32(), global: true, zwnj, zwj, per_syll })
+}
+
+priv fn wish_pause(mut w: Wish, p: Pause) { w.pauses.push(p) }
+
+/// Offset of the script table for the best of the script's tags, and the tag. 0 when there is none.
+priv fn find_script(d: [u8], t: Tab, script: u32) -> (u64, u32) {
+    if t.len < 10 { return (0, 0) }
+    let list = t.at + off16(d, t.at + 4)
+    let n = off16(d, list)
+    let r = script.to_u64() * 3
+    let wants: [u32; 6] = [
+        if r + 2 < SCRIPT_TAGS.len() { SCRIPT_TAGS[r] } else { 0 }
+        if r + 2 < SCRIPT_TAGS.len() { SCRIPT_TAGS[r + 1] } else { 0 }
+        if r + 2 < SCRIPT_TAGS.len() { SCRIPT_TAGS[r + 2] } else { 0 }
+        0x44464C54, 0x64666C74, 0x6C61746E
+    ]
+    for w in wants {
+        if w == 0 { continue }
+        for i in 0..n {
+            if rd32(d, list + 2 + i * 6) == w { return (list + off16(d, list + 6 + i * 6), w) }
+        }
+    }
+    (0, 0)
+}
+
+/// The language system: features as indexes into the feature list.
+priv fn lang_sys(d: [u8], script_at: u64, lang: u32) -> u64 {
+    if script_at == 0 { return 0 }
+    if lang != 0 {
+        for i in 0..off16(d, script_at + 2) {
+            if rd32(d, script_at + 4 + i * 6) == lang { return script_at + off16(d, script_at + 8 + i * 6) }
+        }
+    }
+    let def = off16(d, script_at)
+    if def == 0 { 0 } else { script_at + def }
+}
+
+/// Lookups of the features in `wish`, by stage and then lookup index.
+priv fn collect(d: [u8], f: Font, t: Tab, pos: bool, sys: u64, wish: Wish, mut bits: Vec<(u32, u32)>, mut out: Vec<PlanLookup>) {
+    if sys == 0 { return }
+    let list = t.at + off16(d, t.at + 6)
+    let n_list = off16(d, list)
+    let alt = feature_variation(d, f, t)
+    let budget: u64 = 262144
+    let required = rd16(d, sys + 2)
+    if required != 0xFFFF && required < n_list {
+        let tag = rd32(d, list + 2 + required.to_u64() * 6)
+        let stage: u32 = 0
+        for w in wish.feats { if w.tag == tag { stage = w.stage } }
+        add_feature(d, f, t, pos, list, alt, required, Feat { tag, stage, global: true }, GLOBAL, mut budget, mut out)
+    }
+    for w in wish.feats {
+        if w.value == 0 { continue }
+        for i in 0..off16(d, sys + 4) {
+            let ix = rd16(d, sys + 6 + i * 2)
+            if ix >= n_list || rd32(d, list + 2 + ix.to_u64() * 6) != w.tag { continue }
+            let mask = GLOBAL
+            if !w.global {
+                mask = 0
+                for b in bits { if b.0 == w.tag { mask = b.1 } }
+                if mask == 0 {
+                    if bits.len() >= 30 { continue }
+                    let one: u32 = 1
+                    mask = one << (bits.len() + 1).to_u32()
+                    bits.push((w.tag, mask))
+                }
+            }
+            add_feature(d, f, t, pos, list, alt, ix, w, mask, mut budget, mut out)
+            break
+        }
+    }
+    // A lookup two features share runs once, for both.
+    out.sort_by { a, b => if a.stage != b.stage { a.stage.cmp(b.stage) } else { a.index.cmp(b.index) } }
+    let w: u64 = 0
+    for i in 0..out.len() {
+        let x = out[i]
+        if w > 0 && out[w - 1].stage == x.stage && out[w - 1].index == x.index {
+            out[w - 1].mask |= x.mask
+            out[w - 1].zwnj = out[w - 1].zwnj && x.zwnj
+            out[w - 1].zwj = out[w - 1].zwj && x.zwj
+            if x.value > out[w - 1].value { out[w - 1].value = x.value }
+        } else {
+            out[w] = x
+            w += 1
+        }
+    }
+    out.truncate(w)
+}
+
+priv fn add_feature(d: [u8], f: Font, t: Tab, pos: bool, list: u64, alt: u64, ix: u32, w: Feat, mask: u32, mut budget: u64, mut out: Vec<PlanLookup>) {
+    let at = list + off16(d, list + 6 + ix.to_u64() * 6)
+    if alt != 0 {
+        for i in 0..off16(d, alt + 4) {
+            let r = alt + 6 + i * 6
+            if rd16(d, r) == ix { at = alt + off32(d, r + 2) }
+        }
+    }
+    for i in 0..off16(d, at + 2) {
+        let index = rd16(d, at + 4 + i * 2)
+        let .Some(look) = lookup_at(d, f, t, index) else { continue }
+        if out.len() >= 4096 || look.subs + 1 > budget { return }
+        budget -= look.subs + 1
+        out.push(PlanLookup {
+            index, stage: w.stage, mask, value: w.value, zwnj: w.zwnj, zwj: w.zwj, per_syll: w.per_syll
+            look, dig: lookup_digest(d, look, pos, mut budget)
+        })
+    }
+}
+
+/// `x + y` hash step (FNV).
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 { (h ^ x) * 0x100000001B3 }
+
+priv fn opts_hash(o: ShapeOptions) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    h = mix(h, (if o.ligatures && o.letter_spacing == 0.0 { 1 } else { 0 }) | (if o.kerning { 2 } else { 0 }) | (if o.spacing_trim { 4 } else { 0 }))
+    for f in o.features {
+        h = mix(h, tag4(f.0).to_u64())
+        h = mix(h, f.1.to_u64())
+    }
+    h
+}
+
+/// OpenType language system tag for a BCP 47 tag, 0 when unknown.
+priv const LANGS: [(str, str); 74] = [
+    ("af", "AFK"), ("am", "AMH"), ("ar", "ARA"), ("as", "ASM"), ("az", "AZE"), ("be", "BEL"), ("bg", "BGR"), ("bn", "BEN")
+    ("bo", "TIB"), ("bs", "BOS"), ("ca", "CAT"), ("crh", "CRT"), ("cs", "CSY"), ("cy", "WEL"), ("da", "DAN"), ("de", "DEU")
+    ("dv", "DIV"), ("el", "ELL"), ("en", "ENG"), ("es", "ESP"), ("et", "ETI"), ("eu", "EUQ"), ("fa", "FAR"), ("fi", "FIN")
+    ("fr", "FRA"), ("ga", "IRI"), ("gl", "GAL"), ("gu", "GUJ"), ("he", "IWR"), ("hi", "HIN"), ("hr", "HRV"), ("hu", "HUN")
+    ("hy", "HYE"), ("id", "IND"), ("is", "ISL"), ("it", "ITA"), ("ja", "JAN"), ("ka", "KAT"), ("kk", "KAZ"), ("km", "KHM")
+    ("kn", "KAN"), ("ko", "KOR"), ("ks", "KSH"), ("ku", "KUR"), ("lo", "LAO"), ("lt", "LTH"), ("lv", "LVI"), ("mk", "MKD")
+    ("ml", "MLR"), ("mn", "MNG"), ("mo", "MOL"), ("mr", "MAR"), ("ms", "MLY"), ("my", "BRM"), ("ne", "NEP"), ("nl", "NLD")
+    ("no", "NOR"), ("or", "ORI"), ("pa", "PAN"), ("pl", "PLK"), ("ps", "PAS"), ("pt", "PTG"), ("ro", "ROM"), ("ru", "RUS")
+    ("sa", "SAN"), ("sd", "SND"), ("sr", "SRB"), ("ta", "TAM"), ("te", "TEL"), ("th", "THA"), ("tr", "TRK"), ("uk", "UKR")
+    ("ur", "URD"), ("vi", "VIT")
+]
+
+@inline
+priv fn ascii_low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn contains_ci(b: [u8], needle: [u8]) -> bool {
+    let m = needle.len()
+    if b.len() < m { return false }
+    for i in 0..b.len() - m + 1 {
+        let ok = true
+        for j in 0..m {
+            if ascii_low(b[i + j]) != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn lang_tag(lang: str) -> u32 {
+    let b: [u8] = lang
+    let n = b.len()
+    if n < 2 { return 0 }
+    let cut: u64 = 0
+    while cut < n && b[cut] != '-' { cut += 1 }
+    if cut < 2 || cut > 3 { return 0 }
+    let c0 = ascii_low(b[0])
+    let c1 = ascii_low(b[1])
+    if cut == 2 {
+        if c0 == 'e' && c1 == 'n' { return 0x454E4720 }
+        if c0 == 'z' && c1 == 'h' {
+            if contains_ci(b, b"hk") || contains_ci(b, b"mo") { return 0x5A484820 }
+            return if contains_ci(b, b"hant") || contains_ci(b, b"tw") { 0x5A485420 } else { 0x5A485320 }
+        }
+    }
+    let c2: u8 = if cut == 3 { ascii_low(b[2]) } else { 0 }
+    let lo: u64 = 0
+    let hi: u64 = LANGS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k: [u8] = LANGS[mid].0
+        let k0 = k[0]
+        let k1 = k[1]
+        let k2: u8 = if k.len() == 3 { k[2] } else { 0 }
+        if c0 < k0 || (c0 == k0 && (c1 < k1 || (c1 == k1 && c2 < k2))) { hi = mid }
+        else if c0 > k0 || c1 > k1 || c2 > k2 { lo = mid + 1 }
+        else { return tag4(LANGS[mid].1) }
+    }
+    0
+}
+
+priv fn pick_shaper(script: u32, tag: u32) -> Shaper {
+    let plain = tag == 0 || tag == 0x44464C54 || tag == 0x64666C74 || tag == 0x6C61746E
+    if script == SC_ARAB { return .Arabic }
+    if script == SC_SYRC || script == SC_MONG || script == SC_NKOO || script == SC_PHAG || script == SC_MAND
+        || script == SC_MANI || script == SC_PHLP || script == SC_ADLM || script == SC_ROHG || script == SC_SOGD
+        || script == SC_CHRS || script == SC_OUGR { return if plain { .Default } else { .Arabic } }
+    if script == SC_HEBR { return .Hebrew }
+    if script == SC_HANG { return .Hangul }
+    if script == SC_THAI || script == SC_LAOO { return .Thai }
+    if plain { return .Default }
+    if script == SC_DEVA || script == SC_BENG || script == SC_GURU || script == SC_GUJR || script == SC_ORYA
+        || script == SC_TAML || script == SC_TELU || script == SC_KNDA || script == SC_MLYM {
+        return if (tag & 0xFF) == 0x33 { .Use } else { .Indic }
+    }
+    if script == SC_KHMR { return .Khmer }
+    if script == SC_MYMR { return if tag == 0x6D796D72 { .Default } else { .Myanmar } }
+    if uses_use(script) { .Use } else { .Default }
+}
+
+priv fn make_plan(d: [u8], f: Font, script: u32, rtl: bool, lang: u32, o: ShapeOptions) -> Plan {
+    let (sub_script, tag) = find_script(d, f.tabs.gsub, script)
+    let (pos_script, _) = find_script(d, f.tabs.gpos, script)
+    let shaper = pick_shaper(script, tag)
+    let w = Wish { feats: [], pauses: [] }
+    wish_on(mut w, "rvrn")
+    wish_pause(mut w, .None)
+    if rtl {
+        wish_on(mut w, "rtla")
+        wish_own(mut w, "rtlm", true, false)
+    } else {
+        wish_on(mut w, "ltra")
+        wish_on(mut w, "ltrm")
+    }
+    wish_own(mut w, "frac", true, false)
+    wish_own(mut w, "numr", true, false)
+    wish_own(mut w, "dnom", true, false)
+    wish_on(mut w, "rand")
+    match shaper {
+        .Arabic => arabic_features(script, mut w)
+        .Hangul => hangul_features(mut w)
+        .Indic | .Khmer | .Myanmar | .Use => indic_features(mut w)
+        _ => {}
+    }
+    for t in ["abvm", "blwm", "ccmp", "locl", "mark", "mkmk", "rlig"] { wish_on(mut w, t) }
+    let liga = o.ligatures && o.letter_spacing == 0.0 && shaper != .Khmer
+    wish_on(mut w, "calt")
+    // Khmer contextual ligatures finish combinations of coeng forms and matras.
+    if liga || shaper == .Khmer { wish_on(mut w, "clig") }
+    wish_on(mut w, "curs")
+    wish_on(mut w, "dist")
+    if o.kerning { wish_on(mut w, "kern") }
+    if liga { wish_on(mut w, "liga") }
+    wish_on(mut w, "rclt")
+    // Letters set apart don't join, nor do they change with their neighbours: liga, clig and calt.
+    if !(o.ligatures && o.letter_spacing == 0.0) {
+        for feat in mut w.feats { if feat.tag == 0x6C696761 || feat.tag == 0x636C6967 || feat.tag == 0x63616C74 { feat.value = 0 } }
+    }
+    // Prefer the font's own contextual positioning. Older CJK fonts
+    // have only the per-glyph alternate half-width positioning feature.
+    let sys = lang_sys(d, pos_script, lang)
+    let trim = o.spacing_trim
+    for setting in o.features {
+        if setting.1 != 0 && (setting.0 == "palt" || setting.0 == "halt" || setting.0 == "hwid") { trim = false }
+    }
+    if trim {
+        if has_feature(d, f.tabs.gpos, sys, tag4("chws")) { wish_on(mut w, "chws") }
+        else { wish_own(mut w, "halt", true, false) }
+    }
+    // What the page asked for wins over the defaults.
+    for u in o.features {
+        let t = tag4(u.0)
+        if trim && t == tag4("halt") && u.1 == 0 { continue }
+        let seen = false
+        for i in 0..w.feats.len() {
+            if w.feats[i].tag == t {
+                w.feats[i].value = u.1
+                if u.1 != 0 && !is_positional(t) { w.feats[i].global = true }
+                seen = true
+            }
+        }
+        if !seen { w.feats.push(Feat { tag: t, stage: w.pauses.len().to_u32(), global: true, value: u.1 }) }
+    }
+    let p = Plan {
+        script, lang, rtl, opts: opts_hash(o), shaper, tag, subs: [], pos: [], pauses: [], bits: []
+        has_gpos: false, kern_table: false, has_marks: false, ascii: .Unknown, table: AsciiTable { adv: [], pair: [], glyph: [] }
+    }
+    collect(d, f, f.tabs.gsub, false, lang_sys(d, sub_script, lang), w, mut p.bits, mut p.subs)
+    collect(d, f, f.tabs.gpos, true, sys, w, mut p.bits, mut p.pos)
+    p.has_gpos = !p.pos.is_empty()
+    p.has_marks = has_feature(d, f.tabs.gpos, sys, 0x6D61726B)
+    p.kern_table = o.kerning && has(f.tabs.kern) && !has_feature(d, f.tabs.gpos, sys, 0x6B65726E)
+    for u in o.features { if tag4(u.0) == 0x6B65726E && u.1 == 0 { p.kern_table = false } }
+    let Wish { feats: _, pauses } = move w
+    p.pauses = move pauses
+    p.halt_bit = plan_bit(p, 0x68616C74)
+    p.frac_bit = plan_bit(p, 0x66726163)
+    p.numr_bit = plan_bit(p, 0x6E756D72)
+    p.dnom_bit = plan_bit(p, 0x646E6F6D)
+    p.rtlm_bit = plan_bit(p, 0x72746C6D)
+    p
+}
+
+/// Features whose place in a word decides who gets them; asking for them on a page changes nothing.
+priv fn is_positional(t: u32) -> bool {
+    for x in ["isol", "init", "medi", "fina", "fin2", "fin3", "med2", "numr", "dnom"] { if tag4(x) == t { return true } }
+    false
+}
+
+priv fn has_feature(d: [u8], t: Tab, sys: u64, tag: u32) -> bool {
+    if sys == 0 { return false }
+    let list = t.at + off16(d, t.at + 6)
+    for i in 0..off16(d, sys + 4) {
+        let ix = rd16(d, sys + 6 + i * 2)
+        if ix < rd16(d, list) && rd32(d, list + 2 + ix.to_u64() * 6) == tag { return true }
+    }
+    false
+}
+
+/// Apply a plan's substitutions.
+priv fn substitute(d: [u8], f: Font, p: Plan, mut b: Buf) {
+    if p.subs.is_empty() && p.pauses.is_empty() { return }
+    let at: u64 = 0
+    for stage in 0..p.pauses.len() + 1 {
+        if at < p.subs.len() && p.subs[at].stage <= stage.to_u32() {
+            let all = Digest {}
+            for g in b.items { digest_add(mut all, g.id) }
+            while at < p.subs.len() && p.subs[at].stage <= stage.to_u32() {
+                let l = p.subs[at]
+                at += 1
+                if !may_meet(l.dig, all) { continue }
+                let cx = Cx {
+                    flag: l.look.flag, set_at: l.look.set_at, mask: l.mask, value: l.value, zwnj: l.zwnj, zwj: l.zwj
+                    per_syll: l.per_syll, pos: false, depth: 0
+                }
+                if run_gsub(d, f, mut b, l.look, cx, l.dig) {
+                    all = Digest {}
+                    for g in b.items { digest_add(mut all, g.id) }
+                }
+            }
+        }
+        if stage < p.pauses.len() { run_pause(d, f, p, mut b, p.pauses[stage]) }
+    }
+}
+
+priv fn position(d: [u8], f: Font, p: Plan, mut b: Buf) {
+    if !p.pos.is_empty() {
+        let all = Digest {}
+        for g in b.items { digest_add(mut all, g.id) }
+        for l in p.pos {
+            if !may_meet(l.dig, all) { continue }
+            let cx = Cx {
+                flag: l.look.flag, set_at: l.look.set_at, mask: l.mask, value: l.value, zwnj: l.zwnj, zwj: l.zwj
+                per_syll: l.per_syll, pos: true, depth: 0
+            }
+            run_gpos(d, f, mut b, l.look, cx, l.dig)
+        }
+    }
+    if p.kern_table { run_kern(d, f, mut b, GLOBAL) }
+}

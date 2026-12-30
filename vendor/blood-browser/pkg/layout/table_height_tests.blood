@@ -1,0 +1,65 @@
+namespace layout
+
+/// A table 400 high (at least, with `least`) whose rows stand in the groups that `parts` names, `h`, `b` and `f`
+/// for head, body and foot. Every row has a cell with its height, its contents 20 high or, for a 0, none.
+priv fn row_heights(parts:str,cells:[(css.Dim,f32)],gap:f32,least:bool) -> Vec<f32> {
+    let p = page()
+    p.s.texts[0].border_spacing = base.Size { w:0.0,h:gap }
+    let s = style(.Table)
+    if least { s.min_height = px(400.0) } else { s.height = px(400.0) }
+    let root = add(mut p,0,move s)
+    let rows:Vec<u32> = []
+    let group:u32 = 0
+    let last:u8 = 0
+    let kinds = std.bytes.of_str(parts)
+    for i in 0..cells.len() {
+        let kind = kinds[i]
+        // A capital starts another group of its kind.
+        if kind != last {
+            last = if kind == 66 { 98 } else { kind }
+            group = add(mut p,root,style(if kind == 104 { .TableHeaderGroup } else if kind == 102 { .TableFooterGroup } else { .TableRowGroup }))
+        }
+        let r = add(mut p,group,style(.TableRow))
+        let one = style(.TableCell)
+        one.height = cells[i].0
+        // Padding comes on top of a height in pixels, but a share of the table has it inside.
+        if cells[i].0 is .Len(.Pct(_)) { one.padding = [.Px(5.0),.Px(0.0),.Px(5.0),.Px(0.0)] }
+        let x = add(mut p,r,move one)
+        if cells[i].1 > 0.0 { let _ = add(mut p,x,sized(10.0,cells[i].1)) }
+        rows.push(r)
+    }
+    let t = solve(p)
+    let out:Vec<f32> = [rect(t,root).h]
+    for r in rows { out.push(rect(t,r).h) }
+    move out
+}
+
+test "rows get their share of the table's height, padding included, and the others what is left" {
+    let all:css.Dim = .Len(.Pct(100.0))
+    let half:css.Dim = .Len(.Pct(50.0))
+    let some:css.Dim = .Len(.Pct(30.0))
+    // Chrome's numbers, the same for a height and for a least height.
+    for least in [false,true] {
+        assert near(row_heights("bb",[(all,20.0),(.Auto,20.0)],0.0,least),[400.0,380.0,20.0])
+        assert near(row_heights("bb",[(half,20.0),(.Auto,20.0)],0.0,least),[400.0,200.0,200.0])
+        assert near(row_heights("bbb",[(some,20.0),(.Auto,20.0),(.Auto,20.0)],0.0,least),[400.0,120.0,140.0,140.0])
+        assert near(row_heights("bb",[(half,20.0),(.Auto,20.0)],10.0,least),[400.0,190.0,180.0])
+        // Shares end at all of the table: the second one gets no more than its contents.
+        assert near(row_heights("bb",[(all,10.0),(all,10.0)],0.0,least),[400.0,380.0,20.0])
+    }
+    // A sum with a share in it is no height at all.
+    assert near(row_heights("bb",[(.Len(.Calc { px:-20.0,pct:50.0 }),20.0),(.Auto,20.0)],10.0,false),[400.0,185.0,185.0])
+}
+
+test "a table's extra height goes to its bodies and to empty rows, not to its head, foot and rows of a set height" {
+    let auto = (css.Dim.Auto,20.0f32)
+    let none = (css.Dim.Auto,0.0f32)
+    let set = (px(50.0),20.0f32)
+    assert near(row_heights("hbbf",[auto,auto,auto,auto],0.0,false),[400.0,20.0,180.0,180.0,20.0])
+    assert near(row_heights("hbBf",[auto,(.Auto,40.0),auto,auto],0.0,false),[400.0,20.0,240.0,120.0,20.0])
+    assert near(row_heights("hf",[auto,auto],0.0,false),[400.0,200.0,200.0])
+    assert near(row_heights("hb",[auto,none],0.0,false),[400.0,20.0,380.0])
+    assert near(row_heights("bb",[set,none],0.0,false),[400.0,50.0,350.0])
+    assert near(row_heights("bb",[auto,none],0.0,false),[400.0,400.0,0.0])
+    assert near(row_heights("bbb",[(.Len(.Pct(20.0)),0.0),none,none],0.0,false),[400.0,80.0,160.0,160.0])
+}

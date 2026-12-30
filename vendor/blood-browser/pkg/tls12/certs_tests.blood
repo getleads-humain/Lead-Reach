@@ -1,0 +1,17 @@
+namespace tls12
+
+/// A self-signed version 1 certificate, as old devices and test proxies have them.
+priv const VERSION_1: str = "MIICozCCAYsCFFoJk7Ga/sdUB+JMi5BNyDPKpu3PMA0GCSqGSIb3DQEBCwUAMA4xDDAKBgNVBAMMA29sZDAeFw0yNjEyMjQwNjIwNDlaFw0zNjEyMjEwNjIwNDlaMA4xDDAKBgNVBAMMA29sZDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANtM3gmge3As0jHxk7GpKMjyYp7wGNVgen3ZfyvugH9gMrd7TTkkQOS+8GD/BPV0kN/pyCR3iGWOJxBQ1ASC27N1jbzL1yuReR/ITa+kneYK+sUWRjqeK9brzcSM+AoAJUfabbcUi1UepRBqA5WhIaVGa3vCc5FhyCimzoy2EbVBTNMNjBFHSoW7LqvB6T3fiYRQwOpqQPhssMEGSh0Ljar9cGHh8b5LT+dGmbca8jA+7KYDBlT+3CImno+FbySoXd1AYprROzXBKEwJCSLIMPStvJPIg/pC9BDCuE/JFODZ/mMwqVll5fU+ydd+uLIINErT2SdyyE3kTBsRUpw8A7cCAwEAATANBgkqhkiG9w0BAQsFAAOCAQEAJX3EElIKvck8HacjIU9EipcCTUvbLP8bngEzINx5J/7YejAGG+pVx91v4A1Kh17MmVWXHLHeEOsM4Z+sT2N7oPBFqzwVBpMD9ZyPieMBYuuLolEhNpp+FjygyiQQqk0aOuUyueyLOImOfkbLGEctwXrdmXvTRPTF22kqGHxK3aDMZrOwa2GvfOQ3sPq34ONhcd08S7qikhV8z1DSuD67QBqFg6SNDbSwYJuz5uUdBncM/Li81Gn+0WiNWFvFF2D8NwMpaHVXDG2V7/GQ8u6JexQimUZrw9FnAKIP554knuxVl736qvVPsdOCiPzet4zxWOsnrAUxf9vlcoC78sHfCQ=="
+
+test "the key of a version 1 certificate can be used where nothing is checked" {
+    let der = std.enc.base64_decode_vec(VERSION_1, .Standard)?
+    let strict = try tls.Cert.parse_anchor(der)
+    assert strict.is_err()
+    let made = rewrapped(der)
+    assert made.is_some()
+    let plain = made ?? []
+    let cert = tls.Cert.parse_anchor(plain)?
+    assert cert.not_after > 0
+    // Cut anywhere, it's refused rather than read past its end.
+    for n in 0..der.len() { let _ = rewrapped(der.slice(0, n)) }
+}

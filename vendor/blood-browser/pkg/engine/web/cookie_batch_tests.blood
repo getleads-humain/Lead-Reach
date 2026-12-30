@@ -1,0 +1,46 @@
+namespace web
+
+test "only a registered WebSocket opening schedules pending cookie changes" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals:false,scripts:true })
+    defer p.close()
+    let _ = p.set_content("<p>fixture","https://site.test/")
+    let _ = p.evaluate("var ws=new WebSocket('/echo');")?
+    let id = net.ReqId { raw:p.host.io.next_id }
+    assert p.host.loads.get_view(id.raw) is .Some(load) && load.what is .Bound { api, .. } && api == API_WS
+    p.host.tools.cookies_dirty = false
+    let unknown = p.host.io.fresh_id()
+    p.host.on_event(.WsOpened { id:unknown,protocol:"" })
+    assert !p.host.tools.cookies_dirty
+    assert p.host.bound.is_empty()
+    p.host.on_event(.WsOpened { id,protocol:"" })
+    assert p.host.tools.cookies_dirty
+    assert p.host.bound.len() == 1
+    assert p.host.bound[0].event is .WsOpened { id:opened, .. } && opened.raw == id.raw
+}
+
+test "deferred changes, a partial cookie batch and the next batch share one writer in order" {
+    let out = std.sync.Channel.unbounded<Vec<u8>>()
+    defer out.release()
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals:false,scripts:false })
+    defer p.close()
+    p.host.tools.connect(out.sink(),.None)
+    let first = net.Cookie { name:"k",value:"",domain:"site.test",expires:.Some(0) }
+    let second = net.Cookie { name:"k",value:"new",domain:"site.test" }
+    let last = net.Cookie { name:"other",value:"last",domain:"site.test" }
+    p.host.backlog.push(.CookieBatch([first.clone()]))
+    p.host.backlog.push(.Failed { id:net.ReqId {raw:7},kind:.Connect,message:"unrelated" })
+    p.host.drain_cookie_batches()
+    p.host.tools.send_cookie_changes(0,[second.clone()])
+    p.host.publish_cookie_batch([last.clone()])
+    for cookie in [first,second,last] {
+        let frame = match move out.try_recv() { .Ok(bytes) => move bytes, .Err(_) => [] }
+        assert frame.len() > 9 && frame[4] == FRAME_FRONT
+        let message = std.json.decode_value_bytes(frame[9..],32)?
+        assert json_text(message,"op") == "cookie_changes"
+        let list: std.json.Value = if message.get_view("list") is .Some(v) { v.to_owned() } else { .Null }
+        let changes = std.json.decode<Vec<net.Cookie>>(list.encode())?
+        assert changes == [cookie.clone()]
+    }
+    assert p.host.backlog.len() == 1 && p.host.backlog[0] is .Failed { id, .. } && id.raw == 7
+    assert out.try_recv().is_err()
+}

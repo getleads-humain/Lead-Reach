@@ -1,0 +1,26 @@
+namespace layout
+
+priv const TRIM_START:u8 = 1
+priv const TRIM_END:u8 = 2
+priv const TRIM_CAP:u8 = 4
+priv const TRIM_EX:u8 = 8
+priv const TRIM_BASELINE:u8 = 16
+
+/// Trim is local to the block; the choice of text edges inherits.
+priv fn text_trim(s:css.Styles,id:u32) -> u8 {
+    if id >= s.resolved.len() { return 0 }
+    let .Some(css.Val.Kw(k)) = s.resolved[id].props.get_view(css.prop.TEXT_BOX_TRIM) else { return 0 }
+    let trim = match k {
+        css.kw.TRIM_START => TRIM_START
+        css.kw.TRIM_END => TRIM_END
+        css.kw.TRIM_BOTH => TRIM_START | TRIM_END
+        _ => return 0
+    }
+    let edge = css.computed_value(s,id,css.prop.TEXT_BOX_EDGE)
+    if edge is .Seq(pair) && pair.len() == 2 {
+        if pair[0] is .Kw(css.kw.CAP) { trim |= TRIM_CAP }
+        if pair[0] is .Kw(css.kw.EX) { trim |= TRIM_EX }
+        if pair[1] is .Kw(css.kw.ALPHABETIC) { trim |= TRIM_BASELINE }
+    }
+    trim
+}

@@ -1,0 +1,15 @@
+namespace app
+
+test "paint uses current values including empty edits, not just form markup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let j = Job { what:.Screenshot,width:360,height:150,
+            html:.Some(r#"<input value="new"><textarea>edited</textarea><select><option>one<option selected>two</select><input placeholder="empty"><input type=password value="abc">"#) }
+        let expected = render(j)
+        assert expected.ok()
+        j.html = .Some(r#"<input value="old"><textarea>stale</textarea><select><option selected>one<option>two</select><input value="before" placeholder="empty"><input type=password value="before">
+            <script>const f=document.querySelectorAll("input"); f[0].value="new";f[1].value="";f[2].value="abc";
+            document.querySelector("textarea").value="edited"; document.querySelector("select").selectedIndex=1;</script>"#)
+        let actual = render(j)
+        assert actual.ok() && expected.body == actual.body
+    }
+}

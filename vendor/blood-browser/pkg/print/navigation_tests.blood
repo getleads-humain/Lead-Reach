@@ -1,0 +1,12 @@
+namespace print
+
+test "PDF outline levels skip gaps and maintain parent, sibling and descendant counts" {
+    let list: Vec<Mark> = [Mark {}]
+    for level in [1u8,3,4,2,1] { append_mark(mut list, Mark { level }) }
+    assert list[0].count == 5 && list[0].first == 1 && list[0].last == 5
+    assert list[1].count == 3 && list[1].first == 2 && list[1].last == 4
+    assert list[2].parent == 1 && list[2].next == 4
+    assert list[3].parent == 2 && list[3].prev == 0 && list[3].next == 0
+    assert list[4].parent == 1 && list[4].prev == 2
+    assert list[5].parent == 0 && list[5].prev == 1
+}

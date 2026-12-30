@@ -1,0 +1,71 @@
+---
+title: Record and replay a HAR
+description: Replay HTTP responses in Playwright after the original server stops.
+---
+
+Use a HAR (HTTP Archive) to repeat a navigation without depending on the
+site. Playwright writes and reads the file on the client. Blood Browser
+supplies network events and responds to interception commands.
+
+## Prove that replay works
+
+Start the [Playwright listener](/docs/playwright). Run this Node module in
+a new private directory. It records a document and a fetch, stops the
+local site, then repeats both requests in a fresh context.
+
+```js
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { chromium } from 'playwright-core';
+
+const port = process.env.CDP_PORT || 9222;
+const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+const site = createServer((req, res) => {
+  if (req.url === '/stock') return res.end('7');
+  res.setHeader('Content-Type', 'text/html');
+  res.end('<title>Tea</title>');
+});
+
+async function lookup(context, url) {
+  const page = await context.newPage();
+  await page.goto(url);
+  const count = await page.evaluate(() => fetch('/stock').then(r => r.text()));
+  console.log(await page.title(), count);
+}
+
+try {
+  site.listen(0, '127.0.0.1');
+  await once(site, 'listening');
+  const url = `http://127.0.0.1:${site.address().port}/`;
+  const recording = await browser.newContext({
+    recordHar: { path: 'shop.har', content: 'embed' }
+  });
+  await lookup(recording, url);
+  await recording.close();
+  site.close();
+  site.closeAllConnections();
+  await once(site, 'close');
+
+  const replay = await browser.newContext();
+  await replay.routeFromHAR('shop.har', { notFound: 'abort' });
+  await lookup(replay, url);
+  await replay.close();
+} finally {
+  if (site.listening) site.close();
+  await browser.close();
+}
+```
+
+Expect `Tea 7` twice. Close the recording context to finish the archive.
+Install the replay route before navigation. With `notFound: 'abort'`,
+unmatched requests fail rather than going to the network.
+
+## If replay misses
+
+Compare the URL (including the port and query), method and request body
+with the recorded request. A HAR isn't a browser snapshot: it doesn't
+recreate the DOM, timers or [stored state](/docs/guides/contexts).
+Don't rely on it for WebSocket or service worker behavior.
+
+Archives can include private headers, cookies and response bodies.
+Use test data and don't commit the file.

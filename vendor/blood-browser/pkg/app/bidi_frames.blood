@@ -1,0 +1,111 @@
+namespace app
+
+priv struct DriverNavigation { context: str, url: str, loader: str }
+priv struct DriverFrame {
+    id: str
+    parent: str
+    t: u64
+    url: str = "about:blank"
+    /// Only a reported commit associates a child document with a navigation.
+    committed_loader: str = ""
+}
+priv struct DriverWorld { id: str, frame: str, t: u64, json: str, kind: str = "window", held: bool = false }
+
+priv fn bidi_target(f: Front, d: u64, ctx: str) -> u32 fails { DriverError } {
+    for frame in f.drivers[d].frames {
+        if frame.id == ctx && f.targets[frame.t].live { return frame.t.to_u32() }
+    }
+    driver_target(f, d, ctx) ?? fail no_frame()
+}
+
+priv fn bidi_tree(f: Front, d: u64, root: str, depth: u64) -> str fails { DriverError } {
+    let out: Vec<str> = []
+    if root != "" {
+        let t = bidi_target(f, d, root)?
+        out.push(tree_item(f, d, t.to_u64(), root, depth, true)?)
+    } else {
+        for t in 0..f.targets.len() {
+            if f.targets[t].live && f.targets[t].addon == "" && f.drivers[d].contexts.contains(f.targets[t].ctx) {
+                out.push(tree_item(f, d, t, f.targets[t].id, depth, true)?)
+            }
+        }
+    }
+    "{\"contexts\":[${std.text.join(out,",")}]}"
+}
+
+priv fn tree_item(f: Front, d: u64, t: u64, id: str, depth: u64, top: bool) -> str fails { DriverError } {
+    let children: str = "null"
+    if depth > 0 {
+        let items: Vec<str> = []
+        for child in f.drivers[d].frames {
+            if child.t == t && child.parent == id { items.push(tree_item(f, d, t, child.id, depth - 1, false)?) }
+        }
+        children = "[${std.text.join(items,",")}]"
+    }
+    if id == f.targets[t].id { return context_info(f.targets[t], f.drivers[d], children) }
+    for child in f.drivers[d].frames {
+        if child.id != id { continue }
+        let parent = if top { ",\"parent\":${q(child.parent)}" } else { "" }
+        let user = user_context(f.drivers[d], f.targets[t].ctx)
+        return "{\"context\":${q(id)},\"url\":${q(child.url)},\"clientWindow\":${q(f.targets[t].tab)},\"userContext\":${q(user)},\"originalOpener\":null,\"children\":$children$parent}"
+    }
+    fail no_frame()
+}
+
+priv fn frame_event(mut f: Front, d: u64, t: u64, method: str, v: std.json.Value) needs { std.sys.Clock, std.sys.Poll, Sys } {
+    let id = j_str(v, "frameId")
+    if method == "Page.frameAttached" {
+        if f.drivers[d].frames.len() >= 4096 { return }
+        let parent = j_str(v,"parentFrameId")
+        f.drivers[d].frames.push(DriverFrame { t, id: id.clone(), parent })
+        let info = tree_item(f,d,t,id,0,true) ?? return
+        bidi_emit(mut f,t,"browsingContext.contextCreated",info)
+    } else {
+        // Only the outermost is told, with those inside it.
+        if j_bool(v,"inner",false) { end_navigation(mut f,d,t,id); return }
+        let info = tree_item(f,d,t,id,32,true) ?? return
+        let gone: Vec<str> = [id.clone()]
+        let at: u64 = 0
+        while at < gone.len() {
+            for frame in f.drivers[d].frames { if frame.t == t && frame.parent == gone[at] && !gone.contains(frame.id) { gone.push(frame.id.clone()) } }
+            at += 1
+        }
+        f.drivers[d].frames.retain { frame => !gone.contains(frame.id) }
+        bidi_emit(mut f,t,"browsingContext.contextDestroyed",info)
+        // Clients take a failure that comes first for one of a frame that is still there.
+        end_navigation(mut f,d,t,id)
+    }
+}
+
+priv fn driver_realms(f: Front, d: u64, v: std.json.Value) -> str fails { DriverError } {
+    let id = j_str(v, "context")
+    if id != "" { let _ = bidi_target(f,d,id)? }
+    let kind = if v.get_view("type").is_some() { wd_string(v,"type")? } else { "" }
+    if !(kind is "" | "window" | "dedicated-worker" | "shared-worker" | "service-worker" | "worker" | "paint-worklet" | "audio-worklet" | "worklet") { fail invalid_arg("Unknown realm type") }
+    let worlds: Vec<str> = []
+    for w in f.drivers[d].worlds {
+        if !f.targets[w.t].live || id != "" && w.frame != id || kind != "" && w.kind != kind { continue }
+        worlds.push(w.json.clone())
+    }
+    "{\"realms\":[${std.text.join(worlds,",")}]}"
+}
+
+/// The page's opaque world number, not the worker's heap index, survives
+/// unrelated worker creation and is never reused within this page.
+priv fn driver_worker_created(mut c: Cdp, frame: u32, world: u32, shared: bool) {
+    let owner = main_world(c,c.frames[frame].by)
+    let top = frame_for_clients(c,frame)
+    let kind = if shared { "shared-worker" } else { "dedicated-worker" }
+    let parents = if shared { "" } else { ",\"owners\":[\"${c.id}.$owner\"]" }
+    let realm = "{\"type\":\"$kind\",\"realm\":\"${c.id}.$world\",\"origin\":${q(c.frames[frame].url)}$parents}"
+    let packet = "{\"frame\":${q(c.frames[top].id)},\"info\":$realm}"
+    c.emit_to(c.driver.session,"Driver.workerCreated",packet)
+}
+
+/// The context goes, and with it what it was on its way to.
+priv fn end_navigation(mut f: Front, d: u64, t: u64, id: str) needs { std.sys.Clock, std.sys.Poll, Sys } {
+    let at = f.drivers[d].navigating.find_index({ n => n.context == id }) ?? return
+    let pending = f.drivers[d].navigating.remove(at) catch { NotFound {} => return }
+    let now = std.sys.Clock.wall().ns / 1000000
+    bidi_emit(mut f,t,"browsingContext.navigationFailed","{\"context\":${q(id)},\"navigation\":${q(pending.loader)},\"timestamp\":$now,\"url\":${q(pending.url)}}")
+}

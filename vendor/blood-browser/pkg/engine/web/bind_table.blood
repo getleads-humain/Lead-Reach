@@ -1,0 +1,145 @@
+/// The wire format shared with tools/idl/gen.py. Class ids are preorder numbers:
+/// a brand check against a whole inheritance tree takes two comparisons.
+namespace web
+
+pub struct Iface {
+    pub name: str
+    pub parent: u16
+    pub area: u8
+    pub from: u32
+    pub to: u32
+    pub ctor: u32
+    pub ctor_len: u32
+    pub flags: u16
+    pub store: u8
+}
+pub const VISIBLE: u16 = 1
+pub const NODE: u16 = 2
+pub const GLOBAL: u16 = 4
+pub const NAMESPACE: u16 = 8
+pub const UNFORGEABLE: u16 = 16
+pub const INDEXED: u16 = 32
+pub const NAMED: u16 = 64
+pub const HTML_CTOR: u16 = 128
+pub const ERROR_PROTO: u16 = 256
+pub const OVERRIDE: u16 = 512
+pub const UNENUM: u16 = 1024
+pub const IN_WORKER: u16 = 2048
+pub const IN_WINDOW: u16 = 4096
+pub const UNSCOPABLE: u16 = 8192
+/// Only for pages from `https:` and this machine.
+pub const SECURE: u16 = 32768
+
+/// A native reference holds the module in the high 16 bits and its local id in the low 16.
+pub struct Member { pub name: str, pub kind: u8, pub len: u32, pub flags: u8, pub get: u32, pub set: u32 }
+pub struct Factory { pub name: str, pub cls: u16, pub native: u32, pub len: u32 }
+pub struct Reflected { pub attr: str, pub kind: u8, pub a: i32, pub b: i32, pub text: str, pub lo: u16, pub hi: u16, pub ce: bool }
+pub struct Handler { pub event: str, pub lo: u16, pub hi: u16, pub flags: u8 }
+@derive(Copy)
+pub struct PairIterable { pub cls: u16, pub native: u32 }
+
+@derive(Copy, Eq)
+pub struct Handle { pub ix: u32 }
+pub const NO_HANDLE: Handle = Handle { ix: 0xffffffff }
+pub fn Handle.is_none(h: Handle) -> bool { h.ix == NO_HANDLE.ix }
+pub fn Handle.is_some(h: Handle) -> bool { !h.is_none() }
+@derive(Copy, Eq)
+pub struct Ref { pub cls: u16, pub ix: u32 }
+pub const NO_REF: Ref = Ref { cls: 0, ix: 0xffffffff }
+pub const WINDOW: Ref = Ref { cls: CLS_WINDOW, ix: 0 }
+pub fn Ref.is_none(r: Ref) -> bool { r.cls == 0 }
+pub fn Ref.as_node(r: Ref) -> base.NodeId {
+    if r.cls < IFACES.len() && IFACES[r.cls].flags & NODE != 0 { base.NodeId { ix: r.ix } } else { base.NO_NODE }
+}
+pub const NO_OBJ: u32 = 0xffffffff
+
+/// Free slots contain a default T, no references to the retired state. Indexes of live objects
+/// never change. The wrapper identity cache is weak except for nodes.
+pub struct Arena<T> {
+    pub at: Vec<T>
+    pub cls: Vec<u16>
+    pub obj: Vec<u32>
+    priv free: Vec<u32>
+    /// When each was added, by `std.perf.heap_bytes`: for collections while a native waits.
+    pub born: Vec<u64>
+}
+pub fn Arena.new<T>() -> Arena<T> { Arena { at: [], cls: [], obj: [], free: [], born: [] } }
+pub fn Arena.add<T>(mut a: Arena<T>, move x: T, cls: u16) -> Handle {
+    if (try a.free.pop()).ok() is .Some(i) {
+        a.at[i] = move x
+        a.cls[i] = cls
+        a.born[i] = std.perf.heap_bytes()
+        return Handle { ix: i }
+    }
+    let ix = a.at.len().to_u32()
+    a.at.push(move x)
+    a.cls.push(cls)
+    a.obj.push(NO_OBJ)
+    a.born.push(std.perf.heap_bytes())
+    Handle { ix }
+}
+pub fn Arena.drop_at<T>(mut a: Arena<T>, i: u32, move empty: T) {
+    if i >= a.at.len() || a.cls[i] == 0 { return }
+    a.at[i] = move empty
+    a.obj[i] = NO_OBJ
+    a.cls[i] = 0
+    a.free.push(i)
+}
+
+/// Live for one realm. A prototype and constructor pair is built only on first access.
+pub struct Bindings {
+    pub nodes: Vec<u32> = []
+    /// Class of HTML elements by the atom of their tag, 0 until looked up.
+    pub tags: Vec<u16> = []
+    /// Empty-object shape by interface, only for classes with no
+    /// per-instance WebIDL members anywhere on their parent chain.
+    pub wrapper_shapes: Vec<u32> = []
+    pub proto: Vec<js.Value> = []
+    pub ctor: Vec<js.Value> = []
+    pub modules: Vec<u32> = []
+    pub ce_depth: u32 = 0
+    /// Script property names of style objects by `js.Key.bits`: the CSS property, or 0. Of this heap only.
+    pub style_names: Map<u64, u16> = Map.new()
+    pub same: Vec<Memo> = []
+    pub unforgeable: Map<u32, js.Value> = Map.new()
+    pub iterators: Vec<js.Value> = []
+    /// Objects without state, one of each per world: `navigator`, `location`.
+    pub singletons: Map<u16, js.Value> = Map.new()
+    /// What the last conversion refused, for `name_error`. Compared only, so never traced.
+    pub refused: js.Value = js.UNDEFINED
+    /// The world these belong to and its realm. Everything above but `tags`, `ce_depth` and
+    /// `style_names` is the world's own; `sync_world` puts the right ones here.
+    pub world: u32 = 0
+    pub realm: u32 = 0
+    /// Of the whole heap: the worlds, and the bindings of those not in use, by number.
+    pub worlds: Vec<World> = []
+    pub parked: Vec<Bindings> = []
+}
+@derive(Copy)
+pub struct Memo { pub receiver: js.Value, pub member: u32, pub value: js.Value }
+
+/// Temporary work list for the JS collector. No reentrant access to the runtime during trace.
+pub struct Trace { pub work: Vec<js.Value> = [] }
+pub fn Trace.value(mut m: Trace, v: js.Value) { m.work.push(v) }
+
+pub fn node_class(d: dom.Document, id: base.NodeId) -> u16 {
+    let n = d.at(id)
+    match n.kind {
+        .Document => if n.flags & dom.F_XML_DOCUMENT != 0 || (id == dom.PAGE && d.content_type != "text/html") { CLS_XML_DOCUMENT }
+            else if d.is_html(id) && !d.is_template_owner(id) { CLS_HTML_DOCUMENT } else { CLS_DOCUMENT }
+        .Attribute => CLS_ATTR
+        .Doctype => CLS_DOCUMENT_TYPE
+        .Fragment => if n.flags & dom.F_SHADOW_ROOT != 0 { CLS_SHADOW_ROOT } else { CLS_DOCUMENT_FRAGMENT }
+        .Text => CLS_TEXT
+        .CData => CLS_CDATA_SECTION
+        .Comment => CLS_COMMENT
+        .ProcessingInstruction => CLS_PROCESSING_INSTRUCTION
+        .Element => match n.ns {
+            .Html if n.flags & dom.F_CUSTOM_UNKNOWN != 0 => CLS_HTML_UNKNOWN_ELEMENT
+            .Html => html_class(d.atoms.text(n.name))
+            .Svg => svg_class(d.atoms.text(n.name))
+            .MathMl => CLS_MATH_ML_ELEMENT
+            _ => CLS_ELEMENT
+        }
+    }
+}

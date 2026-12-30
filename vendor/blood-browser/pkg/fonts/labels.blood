@@ -1,0 +1,80 @@
+namespace fonts
+
+/// Face ranges for short labels in logical order which are painted
+/// directly, without a line layout (e.g. form values). Each entry ends
+/// at a UTF-8 byte boundary. Preflight during layout so missing() can
+/// request the same fallback files that painting will need.
+pub fn FontDb.label_faces(mut db: FontDb, q: Query, lang: str, text: str) -> Vec<(FaceId,u64)> {
+    let out: Vec<(FaceId,u64)> = []
+    let i: u64 = 0
+    let end = text.floor_char_boundary(std.num.min(text.len(),65536))
+    let bytes: [u8] = text
+    while i < end && out.len() < 2048 {
+        let ch = decode_at(bytes,i) & 0xFF_FFFF
+        let face = db.select_language(q,ch,lang)
+        let len = if ch >= 0x231A || i + 1 < end && bytes[i + 1] >= 128 { emoji_len(text[i..end]) } else { 0 }
+        if len != 0 { face = db.emoji_in(face,ch,q.families,len > (std.text.decode_char(text,i)).len,q.slant) }
+        i = if len != 0 { i + len } else { next_cluster(bytes[..end],i) }
+        if !out.is_empty() && out[out.len()-1].0 == face {
+            out[out.len()-1].1 = i
+        } else {
+            let _ = db_ready(mut db,face)
+            out.push((face,i))
+        }
+    }
+    out
+}
+
+/// Logical byte slices in left-to-right display order. Shape each slice
+/// in its own direction: digits in an RTL control must not run backwards.
+@derive(Copy)
+pub struct LabelSpan {
+    pub face: FaceId
+    pub start: u64
+    pub end: u64
+    pub rtl: bool
+}
+
+pub fn FontDb.label_spans(mut db: FontDb, q: Query, lang: str, text: str, rtl: bool) -> Vec<LabelSpan> {
+    let faces = db.label_faces(q,lang,text)
+    let out: Vec<LabelSpan> = []
+    if faces.is_empty() { return out }
+    let limit = faces[faces.len()-1].1
+    let part: view str = text[..limit]
+    if !rtl && !needs_bidi(part) {
+        let start:u64 = 0
+        for (face,end) in faces {
+            out.push(LabelSpan { face,start,end,rtl:false })
+            start = end
+        }
+        return out
+    }
+    let levels = bidi_levels(part,.Some(rtl))
+    let runs = bidi_line_runs(part,levels,0,limit,if rtl { 1 } else { 0 })
+    for r in runs {
+        let start = r.start.to_u64()
+        let lo:u64 = 0
+        let hi = faces.len()
+        while lo < hi {
+            let mid = (lo+hi)/2
+            if faces[mid].1 <= start { lo = mid+1 } else { hi = mid }
+        }
+        let first = out.len()
+        while lo < faces.len() && start < r.end && out.len() < 4096 {
+            let end = std.num.min(faces[lo].1,r.end.to_u64())
+            out.push(LabelSpan { face:faces[lo].0,start,end,rtl:r.is_rtl() })
+            start = end
+            lo += 1
+        }
+        if r.is_rtl() {
+            for i in 0..(out.len()-first)/2 {
+                let j = out.len()-1-i
+                let t = out[first+i]
+                out[first+i] = out[j]
+                out[j] = t
+            }
+        }
+        if out.len() >= 4096 { break }
+    }
+    out
+}

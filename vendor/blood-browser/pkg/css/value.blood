@@ -1,0 +1,740 @@
+/// Values as written: a small tree every property grammar produces, `calc()` trees, and their text.
+namespace css
+
+/// A colour outside the legacy sRGB syntax, kept so that `getComputedStyle` can print it. `none` has
+/// a bit per missing component, alpha being bit 3.
+@derive(Copy, Eq, Show)
+pub struct WideColor { pub space: Space, pub none: u8 = 0, pub c: [f32; 3], pub a: f32 = 1.0 }
+
+@derive(Copy, Eq, Show)
+pub enum Space { Srgb, SrgbLinear, P3, P3Linear, A98, ProPhoto, Rec2020, XyzD50, XyzD65, Hsl, Hwb, Lab, Lch, Oklab, Oklch }
+
+@derive(Eq)
+pub enum Val {
+    /// A keyword of `KW_NAMES`.
+    Kw(u16)
+    Num(f64)
+    Dim { v: f64, u: Unit }
+    Calc(Calc)
+    Color(base.Color)
+    Wide(WideColor)
+    Str(str)
+    /// A custom identifier, with its case kept.
+    Ident(str)
+    Url(str)
+    Fn { name: u16, args: Vec<Val> }
+    Seq(Vec<Val>)
+    Commas(Vec<Val>)
+    Comma, Slash
+    /// `[a b]` in a grid track list.
+    Names(Vec<str>)
+    /// Source text: a custom property's value.
+    Raw(str)
+    /// `inherit`, `initial`, `unset`, `revert`, `revert-layer`.
+    Global(u16)
+    /// Has `var()`, `env()` or `attr()`: an index into `Block.texts`, parsed again once they're replaced.
+    Var(u32)
+    /// The same for a longhand set through a shorthand.
+    Pending { short: u16, text: u32 }
+}
+
+/// A `calc()` tree. Parentheses, `-` and `/` become sums and products.
+@derive(Eq)
+pub enum Calc {
+    Num(f64)
+    Dim { v: f64, u: Unit }
+    /// A colour channel, in relative colours.
+    Kw(u16)
+    Sum(Vec<Calc>)
+    Prod(Vec<Calc>)
+    Inv(Calc)
+    Fn { name: u16, args: Vec<Calc> }
+}
+
+/// Exponents of what a calculation measures: length, angle, time, frequency, resolution, flex, percent.
+@derive(Copy, Eq, Show)
+pub struct CType { pub e: [i8; 7] }
+
+const NUMBER: CType = CType { e: [0, 0, 0, 0, 0, 0, 0] }
+
+priv fn unit_type(u: Unit) -> Option<CType> {
+    let t = NUMBER
+    match dimn(u) {
+        .Number => {}
+        .Length => t.e[0] = 1
+        .Angle => t.e[1] = 1
+        .Time => t.e[2] = 1
+        .Freq => t.e[3] = 1
+        .Res => t.e[4] = 1
+        .Flex => t.e[5] = 1
+        .Percent => t.e[6] = 1
+        .Bad => return .None
+    }
+    .Some(t)
+}
+
+/// Two types that may be added. A percentage takes on the other side's type.
+priv fn same_type(a: CType, b: CType) -> Option<CType> {
+    if a == b { return .Some(a) }
+    let x = a
+    let y = b
+    if a.e[6] != 0 && b.e[6] == 0 { x = as_len(a, b) } else if b.e[6] != 0 && a.e[6] == 0 { y = as_len(b, a) }
+    if x == y { .Some(if a.e[6] != 0 { a } else { b }) } else { .None }
+}
+
+priv fn as_len(a: CType, like: CType) -> CType {
+    let r = a
+    let p = r.e[6]
+    r.e[6] = 0
+    let i: u64 = 0
+    for k in 0..6 { if like.e[k] != 0 { i = k } }
+    r.e[i] = r.e[i].wrapping_add(p)
+    r
+}
+
+/// What `c` measures, or `.None` when its parts don't fit together.
+priv fn calc_type(c: Calc) -> Option<CType> {
+    match c {
+        .Kw(kw.SIZE) => unit_type(.Px)
+        .Num(_) | .Kw(_) => .Some(NUMBER)
+        .Dim { u, .. } => unit_type(u)
+        .Sum(xs) => {
+            let t = calc_type(xs[0])?
+            for i in 1..xs.len() { t = same_type(t, calc_type(xs[i])?)? }
+            .Some(t)
+        }
+        .Prod(xs) => {
+            let t = NUMBER
+            for x in xs {
+                let u = calc_type(x)?
+                for k in 0..7 {
+                    t.e[k] = t.e[k].wrapping_add(u.e[k])
+                    if t.e[k] > 20 || t.e[k] < -20 { return .None }
+                }
+            }
+            .Some(t)
+        }
+        .Inv(x) => {
+            let t = calc_type(x)?
+            for k in 0..7 { t.e[k] = - t.e[k] }
+            .Some(t)
+        }
+        .Fn { name, args } => {
+            if args.is_empty() { return .Some(NUMBER) }
+            let start: u64 = if name == kw.ROUND && args[0] is .Kw(_) { 1 } else if name == kw.CLAMP { 1 } else { 0 }
+            if start >= args.len() { return .None }
+            let t = calc_type(args[start])?
+            for i in 0..args.len() {
+                if i == start || (i < start && name == kw.ROUND) || (name == kw.CLAMP && args[i] is .Kw(kw.NONE)) { continue }
+                t = same_type(t, calc_type(args[i])?)?
+            }
+            match name {
+                kw.SIN | kw.COS | kw.TAN => {
+                    if t == NUMBER || t.e[1] == 1 { .Some(NUMBER) } else { .None }
+                }
+                kw.ASIN | kw.ACOS | kw.ATAN => if t == NUMBER { unit_type(.Deg) } else { .None }
+                kw.ATAN2 => unit_type(.Deg)
+                kw.POW | kw.SQRT | kw.LOG | kw.EXP => if t == NUMBER { .Some(t) } else { .None }
+                kw.SIGN | kw.PROGRESS => .Some(NUMBER)
+                _ => .Some(t)
+            }
+        }
+    }
+}
+
+/// `c` as one constant when it has nothing relative in it.
+priv fn calc_const(c: Calc) -> Option<(f64, Unit)> {
+    match c {
+        .Num(v) => .Some((v, Unit.None))
+        .Dim { v, u } => canonical(v, u)
+        _ => .None
+    }
+}
+
+/// `v u` in the canonical unit of its kind, when that needs no context.
+priv fn canonical(v: f64, u: Unit) -> Option<(f64, Unit)> {
+    match u {
+        .None | .Px | .Deg | .S | .Hz | .Dppx | .Fr | .Pct => .Some((v, u))
+        .Cm => .Some((v * 96.0 / 2.54, Unit.Px))
+        .Mm => .Some((v * 96.0 / 25.4, Unit.Px))
+        .Q => .Some((v * 96.0 / 101.6, Unit.Px))
+        .In => .Some((v * 96.0, Unit.Px))
+        .Pc => .Some((v * 16.0, Unit.Px))
+        .Pt => .Some((v * 96.0 / 72.0, Unit.Px))
+        .Grad => .Some((v * 0.9, Unit.Deg))
+        .Rad => .Some((v * 57.29577951308232, Unit.Deg))
+        .Turn => .Some((v * 360.0, Unit.Deg))
+        .Ms => .Some((v / 1000.0, Unit.S))
+        .Khz => .Some((v * 1000.0, Unit.Hz))
+        .Dpi => .Some((v / 96.0, Unit.Dppx))
+        .Dpcm => .Some((v * 2.54 / 96.0, Unit.Dppx))
+        .X => .Some((v, Unit.Dppx))
+        _ => .None
+    }
+}
+
+/// Folds what can be folded. `Sum` and `Prod` come out flat, with like terms added.
+priv fn simplify(move c: Calc) -> Calc {
+    match move c {
+        .Num(v) => .Num(v)
+        .Kw(k) => .Kw(k)
+        .Dim { v, u } => {
+            if canonical(v, u) is .Some(p) { Calc.Dim { v: p.0, u: p.1 } } else { Calc.Dim { v, u } }
+        }
+        .Sum(xs) => {
+            let out: Vec<Calc> = []
+            for x in move xs { add_term(mut out, simplify(move x)) }
+            one_or(move out, true)
+        }
+        .Prod(xs) => {
+            let k: f64 = 1.0
+            let rest: Vec<Calc> = []
+            for x in move xs {
+                match move simplify(move x) {
+                    .Num(v) => k *= v
+                    .Prod(ys) => { for y in move ys { if y is .Num(v) { k *= v } else { rest.push(move y) } } }
+                    y => rest.push(move y)
+                }
+            }
+            if rest.is_empty() { return .Num(k) }
+            if rest.len() == 1 {
+                let only = rest.pop() ?? Calc.Num(0.0)
+                match move only {
+                    .Dim { v, u } => return Calc.Dim { v: v * k, u }
+                    .Sum(ys) => {
+                        let out: Vec<Calc> = []
+                        for y in move ys { out.push(simplify(Calc.Prod([Calc.Num(k), move y]))) }
+                        return .Sum(move out)
+                    }
+                    y => {
+                        if k == 1.0 { return move y }
+                        return .Prod([Calc.Num(k), move y])
+                    }
+                }
+            }
+            // `10px / 2px` and `2px * 3 / 1px`: with only canonical units left the product is a number.
+            let v = k
+            let t = NUMBER
+            let ok = true
+            for x in rest {
+                match x {
+                    .Dim { v: d, u } if canonical(d, u).is_some() && !(u is .Pct) => {
+                        v *= d
+                        if unit_type(u) is .Some(ut) { for i in 0..7 { t.e[i] = t.e[i].wrapping_add(ut.e[i]) } }
+                    }
+                    .Inv(.Dim { v: d, u }) if canonical(d, u).is_some() && !(u is .Pct) => {
+                        v /= d
+                        if unit_type(u) is .Some(ut) { for i in 0..7 { t.e[i] = t.e[i].wrapping_add(- ut.e[i]) } }
+                    }
+                    _ => ok = false
+                }
+            }
+            if ok {
+                if t == NUMBER { return .Num(v) }
+                for u in [Unit.Px, Unit.Deg, Unit.S, Unit.Hz, Unit.Dppx, Unit.Fr] {
+                    if unit_type(u) == .Some(t) { return Calc.Dim { v, u } }
+                }
+            }
+            let out: Vec<Calc> = []
+            if k != 1.0 { out.push(.Num(k)) }
+            out.append_move(move rest)
+            .Prod(move out)
+        }
+        .Inv(x) => match move simplify(move x) {
+            .Num(v) => .Num(1.0 / v)
+            y => .Inv(move y)
+        }
+        .Fn { name, args } => {
+            let out: Vec<Calc> = []
+            for a in move args { out.push(simplify(move a)) }
+            fold_fn(name, move out)
+        }
+    }
+}
+
+priv fn add_term(mut out: Vec<Calc>, move x: Calc) {
+    match move x {
+        .Sum(ys) => { for y in move ys { add_term(mut out, move y) } }
+        .Num(v) => {
+            for t in mut out { if t is .Num(w) {
+                t = Calc.Num(v + w)
+                return
+            } }
+            out.push(.Num(v))
+        }
+        .Dim { v, u } => {
+            for t in mut out { if t is .Dim { v: w, u: unit } && unit == u {
+                t = Calc.Dim { v: v + w, u }
+                return
+            } }
+            out.push(.Dim { v, u })
+        }
+        y => out.push(move y)
+    }
+}
+
+priv fn one_or(move xs: Vec<Calc>, sum: bool) -> Calc {
+    if xs.len() == 1 { return xs.pop() ?? Calc.Num(0.0) }
+    if sum { .Sum(move xs) } else { .Prod(move xs) }
+}
+
+/// A maths function of constants. `u` is the unit all arguments share.
+priv fn fold_fn(name: u16, move args: Vec<Calc>) -> Calc {
+    let vs: Vec<f64> = []
+    let unit: Option<Unit> = .None
+    let from: u64 = if name == kw.ROUND && args.len() > 0 && args[0] is .Kw(_) { 1 } else { 0 }
+    for i in from..args.len() {
+        if name == kw.CLAMP && args[i] is .Kw(kw.NONE) {
+            vs.push(if i == 0 { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+            continue
+        }
+        let ok = false
+        if calc_const(args[i]) is .Some(p) {
+            // A percentage has no value yet, so `max(10%, 0%)` has to wait.
+            if !(p.1 is .Pct) && (unit.is_none() || unit == .Some(p.1)) {
+                unit = .Some(p.1)
+                vs.push(p.0)
+                ok = true
+            }
+        }
+        if !ok { return .Fn { name, args: move args } }
+    }
+    let how = if from == 1 && args[0] is .Kw(k) { k } else { kw.NEAREST }
+    let u = unit ?? Unit.None
+    if apply_fn(name, how, vs, u is .Deg) is .Some(v) {
+        let out: Unit = match name {
+            kw.SIN | kw.COS | kw.TAN | kw.SIGN | kw.PROGRESS | kw.POW | kw.SQRT | kw.LOG | kw.EXP => .None
+            kw.ASIN | kw.ACOS | kw.ATAN | kw.ATAN2 => .Deg
+            _ => u
+        }
+        if out is .None { return .Num(v) }
+        return .Dim { v, u: out }
+    }
+    .Fn { name, args: move args }
+}
+
+/// The value of maths function `name`. Trigonometry takes degrees when `deg`, else radians.
+priv fn apply_fn(name: u16, how: u16, v: [f64], deg: bool) -> Option<f64> {
+    let n = v.len()
+    if n == 0 { return .None }
+    for x in v { if x.is_nan() { return .Some(std.f64.NAN) } }
+    let rad = if deg { v[0] * 0.017453292519943295 } else { v[0] }
+    match name {
+        kw.MIN => {
+            let m = v[0]
+            for i in 1..n { if v[i] < m || v[i].is_nan() { m = v[i] } }
+            .Some(m)
+        }
+        kw.MAX => {
+            let m = v[0]
+            for i in 1..n { if v[i] > m || v[i].is_nan() { m = v[i] } }
+            .Some(m)
+        }
+        kw.CLAMP => {
+            if n != 3 { return .None }
+            let m = if v[1] < v[2] { v[1] } else { v[2] }
+            .Some(if v[0] > m { v[0] } else { m })
+        }
+        kw.ROUND => .Some(round_to(how, v[0], if n > 1 { v[1] } else { 1.0 }))
+        kw.MOD => {
+            if n != 2 { return .None }
+            if v[1].is_infinite() {
+                if v[0].is_finite() && (v[0] >= 0.0) == (v[1] > 0.0) { return .Some(v[0]) }
+                return .Some(std.f64.NAN)
+            }
+            .Some(v[0] - v[1] * std.f64.floor(v[0] / v[1]))
+        }
+        kw.REM => {
+            if n != 2 { return .None }
+            if v[1].is_infinite() { return .Some(v[0]) }
+            .Some(v[0] - v[1] * std.f64.trunc(v[0] / v[1]))
+        }
+        kw.ABS => .Some(v[0].abs())
+        kw.SIGN => .Some(if v[0] > 0.0 { 1.0 } else if v[0] < 0.0 { -1.0 } else { v[0] })
+        kw.SIN => .Some(snap(std.f64.sin(rad)))
+        kw.COS => .Some(snap(std.f64.cos(rad)))
+        kw.TAN => .Some(snap(std.f64.tan(rad)))
+        kw.ASIN => .Some(std.f64.asin(v[0]) * 57.29577951308232)
+        kw.ACOS => .Some(std.f64.acos(v[0]) * 57.29577951308232)
+        kw.ATAN => .Some(std.f64.atan(v[0]) * 57.29577951308232)
+        kw.ATAN2 => if n == 2 { .Some(std.f64.atan2(v[0], v[1]) * 57.29577951308232) } else { .None }
+        kw.POW => if n == 2 { .Some(std.f64.pow(v[0], v[1])) } else { .None }
+        kw.SQRT => .Some(std.f64.sqrt(v[0]))
+        kw.HYPOT => {
+            let s: f64 = 0.0
+            for i in 0..n { s += v[i] * v[i] }
+            .Some(std.f64.sqrt(s))
+        }
+        kw.LOG => .Some(if n > 1 { std.f64.ln(v[0]) / std.f64.ln(v[1]) } else { std.f64.ln(v[0]) })
+        kw.EXP => .Some(std.f64.exp(v[0]))
+        kw.PROGRESS => {
+            if n != 3 { return .None }
+            if v[1] == v[2] { return .Some(0.0) }
+            let r = (v[0] - v[1]) / (v[2] - v[1])
+            .Some(if r < 0.0 { 0.0 } else if r > 1.0 { 1.0 } else { r })
+        }
+        _ => .None
+    }
+}
+
+priv fn snap(x: f64) -> f64 { if x.abs() < 1.0e-15 { 0.0 } else { x } }
+
+priv fn round_to(how: u16, a: f64, b: f64) -> f64 {
+    if b == 0.0 || (a.is_infinite() && b.is_infinite()) { return std.f64.NAN }
+    if a.is_infinite() { return a }
+    if b.is_infinite() {
+        if how == kw.UP && a > 0.0 { return std.f64.INFINITY }
+        if how == kw.DOWN && a < 0.0 { return std.f64.NEG_INFINITY }
+        return 0.0
+    }
+    let step = b.abs()
+    let q = a / step
+    let r = match how {
+        kw.UP => std.f64.ceil(q)
+        kw.DOWN => std.f64.floor(q)
+        kw.TO_ZERO => std.f64.trunc(q)
+        _ => std.f64.floor(q + 0.5)
+    }
+    r * step
+}
+
+/// A number as Chrome prints it: six significant digits, C's `%g`.
+pub fn push_num(mut out: str, v: f64) {
+    if v.is_nan() {
+        out.push("NaN")
+        return
+    }
+    if v == 0.0 {
+        out.push("0")
+        return
+    }
+    let a = v.abs()
+    if v < 0.0 { out.push("-") }
+    if a.is_infinite() {
+        out.push("infinity")
+        return
+    }
+    if a < 1.0e6 && a == std.f64.floor(a) {
+        out.push_u64(a.to_u64())
+        return
+    }
+    let exp = std.f64.floor(std.f64.log10(a)).to_i64()
+    let digits = std.f64.round_ties_even(scale10(a, 5 - exp)).to_u64()
+    if digits >= 1000000 {
+        digits = digits / 10
+        exp += 1
+    } else if digits < 100000 {
+        exp -= 1
+        digits = std.f64.round_ties_even(scale10(a, 5 - exp)).to_u64()
+    }
+    // `digits` has six digits; the point goes after the first when written as an exponent.
+    let d: [u8; 6] = [0; 6]
+    let rest = digits
+    for i in 0..6 {
+        d[5 - i] = (rest % 10).to_u8()
+        rest = rest / 10
+    }
+    let n: u64 = 6
+    while n > 1 && d[n - 1] == 0 { n -= 1 }
+    if exp < -4 || exp >= 6 {
+        out.push_u64(d[0].to_u64())
+        if n > 1 { out.push(".") }
+        for i in 1..n { out.push_u64(d[i].to_u64()) }
+        out.push(if exp < 0 { "e-" } else { "e+" })
+        let e = if exp < 0 { (- exp).to_u64() } else { exp.to_u64() }
+        if e < 10 { out.push("0") }
+        out.push_u64(e)
+        return
+    }
+    if exp < 0 {
+        out.push("0.")
+        for _ in 1..(- exp) { out.push("0") }
+        for i in 0..n { out.push_u64(d[i].to_u64()) }
+        return
+    }
+    let whole = exp.to_u64() + 1
+    for i in 0..6 {
+        if i >= whole && i >= n { break }
+        if i == whole { out.push(".") }
+        out.push_u64(d[i].to_u64())
+    }
+}
+
+priv fn scale10(a: f64, by: i64) -> f64 {
+    if by >= 0 { a * std.f64.pow(10.0, by.to_f64()) } else { a / std.f64.pow(10.0, (- by).to_f64()) }
+}
+
+pub fn num_text(v: f64) -> str {
+    let out: str = ""
+    push_num(mut out, v)
+    out
+}
+
+priv fn push_dim(mut out: str, v: f64, u: Unit) {
+    if v.is_nan() || v.is_infinite() {
+        out.push("calc(")
+        push_special(mut out, v)
+        if !(u is .None) { out.push(" * 1${unit_name(u)}") }
+        out.push(")")
+        return
+    }
+    push_num(mut out, v)
+    out.push(unit_name(u))
+}
+
+priv fn push_special(mut out: str, v: f64) {
+    if v.is_nan() { out.push("NaN") }
+    else if v.is_infinite() { out.push(if v > 0.0 { "infinity" } else { "-infinity" }) }
+    else { push_num(mut out, v) }
+}
+
+/// A quoted string.
+priv fn push_quoted(mut out: str, s: str) {
+    out.push("\"")
+    let b: [u8] = s
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '"' || c == '\\' {
+            out.push(s[from..i])
+            out.push("\\")
+            from = i
+        } else if c < 32 || c == 127 {
+            out.push(s[from..i])
+            push_escape(mut out, c)
+            from = i + 1
+        }
+    }
+    out.push(s[from..])
+    out.push("\"")
+}
+
+priv fn push_escape(mut out: str, c: u8) {
+    let hex = "0123456789abcdef"
+    out.push("\\")
+    if c >= 16 { out.push(hex[(c >> 4)..(c >> 4) + 1]) }
+    out.push(hex[(c & 15)..(c & 15) + 1])
+    out.push(" ")
+}
+
+/// An identifier with whatever escapes it needs.
+pub fn push_ident(mut out: str, s: str) {
+    let b: [u8] = s
+    if b.len() == 1 && b[0] == '-' {
+        out.push("\\-")
+        return
+    }
+    let from: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        let first = i == 0 || (i == 1 && b[0] == '-')
+        if c < 32 || c == 127 || (is_digit(c) && first) {
+            out.push(s[from..i])
+            push_escape(mut out, c)
+            from = i + 1
+        } else if !is_name(c) {
+            out.push(s[from..i])
+            out.push("\\")
+            from = i
+        }
+    }
+    out.push(s[from..])
+}
+
+priv fn push_url(mut out: str, u: str) {
+    out.push("url(")
+    push_quoted(mut out, u)
+    out.push(")")
+}
+
+/// A colour in the legacy syntax `getComputedStyle` uses.
+pub fn push_color(mut out: str, c: base.Color) {
+    out.push(if c.a == 255 { "rgb(" } else { "rgba(" })
+    out.push_u64(c.r.to_u64())
+    out.push(", ")
+    out.push_u64(c.g.to_u64())
+    out.push(", ")
+    out.push_u64(c.b.to_u64())
+    if c.a != 255 {
+        out.push(", ")
+        push_num(mut out, alpha_of(c.a))
+    }
+    out.push(")")
+}
+
+/// The shortest decimal that rounds to this alpha byte, with two or three places.
+priv fn alpha_of(a: u8) -> f64 {
+    let x = a.to_f64() / 255.0
+    let two = std.f64.round(x * 100.0) / 100.0
+    if std.f64.round(two * 255.0).to_u64() == a.to_u64() { return two }
+    std.f64.round(x * 1000.0) / 1000.0
+}
+
+/// `v` as CSS text.
+pub fn val_text(v: Val) -> str {
+    let out: str = ""
+    push_val(mut out, v)
+    out
+}
+
+/// Transform functions are the only names CSS writes with capitals.
+priv fn fn_label(name: u16) -> str {
+    match name {
+        kw.TRANSLATEX => "translateX", kw.TRANSLATEY => "translateY", kw.TRANSLATEZ => "translateZ"
+        kw.SCALEX => "scaleX", kw.SCALEY => "scaleY", kw.SCALEZ => "scaleZ"
+        kw.ROTATEX => "rotateX", kw.ROTATEY => "rotateY", kw.ROTATEZ => "rotateZ"
+        kw.SKEWX => "skewX", kw.SKEWY => "skewY"
+        _ => KW_NAMES[name].clone()
+    }
+}
+
+pub fn push_val(mut out: str, v: Val) {
+    match v {
+        .Kw(k) | .Global(k) => out.push(KW_NAMES[k])
+        .Num(n) => push_dim(mut out, n, .None)
+        .Dim { v: n, u } => push_dim(mut out, n, u)
+        .Calc(c) => push_calc_top(mut out, c)
+        .Color(c) => push_color(mut out, c)
+        .Wide(c) => push_wide(mut out, c)
+        .Str(s) => push_quoted(mut out, s)
+        .Ident(s) => push_ident(mut out, s)
+        .Url(s) => push_url(mut out, s)
+        .Fn { name:kw.CALC_SIZE, args } if args.len() == 3 => {
+            out.push("calc-size(")
+            for i in [0u64,2u64] {
+                if i != 0 { out.push(", ") }
+                if args[i] is .Calc(c) { push_calc(mut out,c,false) } else { push_val(mut out,args[i]) }
+            }
+            out.push(")")
+        }
+        .Fn { name, args } => {
+            out.push(fn_label(name))
+            out.push("(")
+            push_joined(mut out, args, " ")
+            out.push(")")
+        }
+        .Seq(xs) => push_joined(mut out, xs, " ")
+        .Commas(xs) => push_joined(mut out, xs, ", ")
+        .Comma => out.push(",")
+        .Slash => out.push("/")
+        .Names(ns) => {
+            out.push("[")
+            for i in 0..ns.len() {
+                if i > 0 { out.push(" ") }
+                push_ident(mut out, ns[i])
+            }
+            out.push("]")
+        }
+        .Raw(s) => out.push(s)
+        .Var(_) | .Pending { .. } => {}
+    }
+}
+
+priv fn push_joined(mut out: str, xs: [Val], sep: str) {
+    for i in 0..xs.len() {
+        if i > 0 && !(xs[i] is .Comma) { out.push(sep) }
+        push_val(mut out, xs[i])
+    }
+}
+
+priv fn push_calc_top(mut out: str, c: Calc) {
+    if c is .Fn { name, .. } && name != kw.CALC {
+        push_calc(mut out, c, false)
+        return
+    }
+    out.push("calc(")
+    push_calc(mut out, c, false)
+    out.push(")")
+}
+
+priv fn push_calc(mut out: str, c: Calc, paren: bool) {
+    match c {
+        .Num(v) => push_special(mut out, v)
+        .Dim { v, u } => {
+            if v.is_finite() { push_dim(mut out, v, u) }
+            else {
+                push_special(mut out, v)
+                out.push(" * 1${unit_name(u)}")
+            }
+        }
+        .Kw(k) => out.push(KW_NAMES[k])
+        .Sum(xs) => {
+            if paren { out.push("(") }
+            // CSS Values: numbers, percentages, dimensions by unit, then other expressions.
+            let order: Vec<u64> = []
+            let keys: Vec<str> = []
+            for i in 0..xs.len() {
+                keys.push(match xs[i] {
+                    .Num(_) => ""
+                    .Dim { u: .Pct, .. } => "%"
+                    .Dim { u, .. } => unit_name(u)
+                    _ => "~"
+                })
+                order.push(i)
+            }
+            order.sort_by { a, b => if keys[a] == keys[b] { a.cmp(b) } else { keys[a].cmp(keys[b]) } }
+            for i in 0..order.len() {
+                if i == 0 { push_calc(mut out, xs[order[i]], true) } else { push_term(mut out, xs[order[i]]) }
+            }
+            if paren { out.push(")") }
+        }
+        .Prod(xs) => {
+            if paren { out.push("(") }
+            for i in 0..xs.len() {
+                if xs[i] is .Inv(d) {
+                    out.push(if i == 0 { "1 / " } else { " / " })
+                    push_calc(mut out, d, true)
+                } else {
+                    if i > 0 { out.push(" * ") }
+                    push_calc(mut out, xs[i], true)
+                }
+            }
+            if paren { out.push(")") }
+        }
+        .Inv(x) => {
+            out.push("1 / ")
+            push_calc(mut out, x, true)
+        }
+        .Fn { name, args } => {
+            out.push(KW_NAMES[name])
+            out.push("(")
+            let skip: u64 = if name == kw.ROUND && args.len() > 0 && args[0] is .Kw(kw.NEAREST) { 1 } else { 0 }
+            for i in skip..args.len() {
+                if i > skip { out.push(", ") }
+                push_calc(mut out, args[i], false)
+            }
+            out.push(")")
+        }
+    }
+}
+
+/// A later term of a sum, with its sign turned into the operator.
+priv fn push_term(mut out: str, x: Calc) {
+    match x {
+        .Dim { v, u } if v < 0.0 => {
+            out.push(" - ")
+            push_dim(mut out, - v, u)
+        }
+        .Num(v) if v < 0.0 => {
+            out.push(" - ")
+            push_num(mut out, - v)
+        }
+        _ => {
+            out.push(" + ")
+            push_calc(mut out, x, true)
+        }
+    }
+}
+
+/// Percentage-only comparisons are definite for opacity, unlike lengths.
+priv fn percentage_math(c:Calc) -> Calc {
+    if c is .Fn { name,args } && name is kw.MIN | kw.MAX | kw.CLAMP && !args.is_empty() {
+        let nums:Vec<f64> = []
+        for arg in args {
+            let item = percentage_math(arg)
+            if item is .Dim { v,u:.Pct } { nums.push(v) } else { return c.clone() }
+        }
+        if apply_fn(name,kw.NEAREST,nums,false) is .Some(v) { return Calc.Dim { v,u:.Pct } }
+    }
+    c.clone()
+}

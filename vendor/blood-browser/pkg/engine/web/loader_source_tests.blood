@@ -1,0 +1,17 @@
+namespace web
+
+test "XML that has no looks is shown as its source, a line for each element" {
+    let x = html.parse_xml("<!-- c --><a x='1'><b>t</b><n:c xmlns:n='u'/><d><![CDATA[<p>]]></d></a>")
+    assert unstyled_xml(x)
+    let p = Page.open(net.Handle.offline()?, PageOptions {})
+    defer p.close()
+    xml_source(mut p.host, x)
+    let body = p.host.doc.find(p.host.doc.root, base.atom.PRE)
+    assert p.host.doc.text_content(body) == "<!--  c  -->\n<a x=\"1\">\n\t<b>t</b>\n\t<n:c xmlns:n=\"u\"/>\n\t<d>\n\t\t<![CDATA[ <p> ]]>\n\t</d>\n</a>"
+    // The file's own nodes are there too, unseen.
+    let own = p.host.doc.nodes[p.host.doc.nodes[body.ix].parent.ix].first
+    assert (p.host.doc.attr(own, base.atom.ID) ?? "") == "webkit-xml-viewer-source-xml"
+    assert p.host.doc.text_content(own) == "t<p>"
+    assert !unstyled_xml(html.parse_xml("<?xml-stylesheet href='a.css'?><a/>"))
+    assert !unstyled_xml(html.parse_xml("<a><p xmlns='http://www.w3.org/1999/xhtml'/></a>"))
+}

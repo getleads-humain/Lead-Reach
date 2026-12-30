@@ -1,0 +1,304 @@
+namespace paint
+
+test "resolved paint values" {
+    let d = dom.Document.new()
+    let root = d.root
+    let html = d.create_element("html")
+    d.append(root, html)
+    d.set_attr(html,base.atom.STYLE,"background:linear-gradient(125deg,#133545,#1bd1ab);box-shadow:4px 7px 12px #11224466;transform:rotate(22deg);filter:blur(2px);fill:red;stroke:blue")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let ix = st.of_node[html.ix]
+    let .Some(s) = lower_paint(st,ix) else { assert false; return }
+    assert s.bg_layers.len() == 1
+    assert s.bg_layers[0].image is .Linear { angle,stops,.. } && angle == 125.0 && stops.len() == 2
+    assert s.transform.len() == 1 && s.transform[0] is .Rotate(a) && a == 22.0
+    assert s.box_shadows.len() == 1 && s.box_shadows[0].blur == 12.0
+    assert s.filters.len() == 1 && s.filters[0] is .Blur(r) && r == 2.0
+}
+
+test "native controls suppress UA inset frame" {
+    let d = dom.Document.new()
+    let root = d.root
+    let html = d.create_element("html")
+    d.append(root, html)
+    let input = d.create_element("input")
+    d.set_attr(input,base.atom.TYPE,"radio")
+    d.append(html,input)
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let ix = st.of_node[input.ix]
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport: base.Size { w: 80.0,h: 30.0 } })
+    let images = Images.new()
+    let scene = build(tree,d,st)
+    let v = View { tree,doc: d,css: st,images,scene,scale: 1.0 }
+    assert ix < st.pool.len() && native_frame(v,tree.of_node[input.ix])
+}
+
+test "background blend sees its own color but not the ancestor background" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root, root)
+    d.set_attr(root, base.atom.STYLE, "background:blue")
+    for color in ["cyan", "transparent"] {
+        let n = d.create_element("div")
+        d.append(root, n)
+        d.set_attr(n, base.atom.STYLE, "height:10px;background:linear-gradient(red,red) $color;background-blend-mode:multiply")
+    }
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d, st, mut db, Map.new(), layout.Options { viewport: base.Size { w: 20.0, h: 20.0 } })
+    let bm = render(tree, d, st, mut db, Images.new(), Options { clip: rect(0.0, 0.0, 20.0, 20.0) })
+    assert pixel(bm, 5, 5) == base.BLACK
+    assert pixel(bm, 5, 15) == rgb(255, 0, 0)
+}
+
+test "root color scheme supplies the canvas under a translucent body" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root, root)
+    d.set_attr(root, base.atom.STYLE, "color-scheme: dark")
+    let body = d.create_element("body")
+    d.append(root, body)
+    d.set_attr(body, base.atom.STYLE, "color-scheme: light; background:#ff000080")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d, st, mut db, Map.new(), layout.Options { viewport: base.Size { w: 40.0, h: 40.0 } })
+    let bm = render(tree, d, st, mut db, Images.new(), Options { clip: rect(0.0, 0.0, 40.0, 40.0) })
+    assert pixel(bm, 0, 0) == rgb(137,9,9)
+}
+
+test "color input paints the selected swatch inside its button face" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let n = d.create_element("input")
+    d.append(root,n)
+    d.set_attr(n,base.atom.TYPE,"color")
+    d.set_attr(n,base.atom.VALUE,"#4477aa")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d, st, mut db, Map.new(), layout.Options { viewport: base.Size { w: 80.0, h: 60.0 } })
+    let bm = render(tree, d, st, mut db, Images.new(), Options { clip: rect(0.0, 0.0, 80.0, 60.0) })
+    assert pixel(bm,20,15) == rgb(68,119,170)
+}
+
+test "auto outline straddles the specified edge without affecting CSSOM" {
+    let d = dom.Document.new()
+    let n = d.create_element("div")
+    d.append(d.root,n)
+    d.set_attr(n,base.atom.STYLE,"outline:auto;outline-offset:3px;color:blue")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let .Some(s) = lower_paint(st,st.of_node[n.ix]) else { assert false; return }
+    assert s.outline.style is .Solid && s.outline.width == 2.0 && s.outline_offset == 2.0
+    assert s.outline.color == rgb(0,0,255)
+    assert css.computed_text(st,n,.None,"outline-style") == "auto"
+}
+
+test "legend interrupts the fieldset stroke, not its background" {
+    let pg = page(100.0,80.0)
+    let fs = add_box(mut pg,1,"fieldset",rect(10.0,10.0,80.0,60.0),rgb(0,255,0))
+    pg.s.pool[fs].border = [css.BorderSide { width:2.0,style:.Solid,color:base.BLACK };4]
+    pg.t.boxes[fs].border = even_edges(2.0)
+    let _ = add_box(mut pg,fs,"legend",rect(12.0,0.0,30.0,20.0),base.TRANSPARENT)
+    let bm = shot(mut pg)
+    assert pixel(bm,60,10) == base.WHITE && pixel(bm,60,19) == base.BLACK
+    assert pixel(bm,30,19) == rgb(0,255,0)
+}
+
+test "borderless native inputs keep author frames and opt-outs" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    let nodes:Vec<base.NodeId> = []
+    for kind in ["radio","checkbox","range","text"] {
+        for rule in ["","border:1px solid red","appearance:none","background:lime;border:0"] {
+            let node = d.create_element("input")
+            d.set_attr(node,base.atom.TYPE,kind)
+            d.set_attr(node,base.atom.STYLE,rule)
+            d.append(html,node)
+            nodes.push(node)
+        }
+    }
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:800.0,h:600.0 } })
+    let v = View { scene:build(tree,d,st),tree,doc:d,css:st,images:Images.new(),scale:1.0 }
+    for i in 0..nodes.len() {
+        let box = v.tree.of_node[nodes[i].ix]
+        // Text fields give way to the page's border or background; the others only to `appearance: none`.
+        assert native_frame(v,box) == (i % 4 == 0 || i < 12 && i % 4 != 2)
+        if i == 0 || i == 4 { assert v.tree.boxes[box].w == 13.0 && v.tree.boxes[box].border.l == 0.0 }
+    }
+}
+
+test "disabled control background shows the surrounding surface" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    d.set_attr(root,base.atom.STYLE,"background:blue")
+    let input = d.create_element("input")
+    d.append(root,input)
+    d.set_attr(input,base.atom.DISABLED,"")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:240.0,h:60.0 } })
+    let bm = render(t,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,240.0,60.0) })
+    let c = pixel(bm,20,10)
+    // Chrome 151 on blue.
+    assert c.b > 240 && c.r > 160 && c.r < 175
+}
+
+test "input with an author border color retains the CSS frame" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let n = d.create_element("input")
+    d.append(root,n)
+    d.set_attr(n,base.atom.STYLE,"border-color:red")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:240.0,h:60.0 } })
+    let v = View { scene:build(t,d,st),tree:t,doc:d,css:st,images:Images.new(),scale:1.0 }
+    assert !native_frame(v,t.of_node[n.ix])
+}
+
+test "transform resets do not trap a fixed descendant below a later sticky sibling" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let p = d.create_element("main")
+    let front = d.create_element("div")
+    let sibling = d.create_element("div")
+    d.append(d.root,h)
+    d.append(h,p)
+    d.append(p,front)
+    d.append(h,sibling)
+    d.set_attr(front,base.atom.STYLE,"position:fixed;inset:0;z-index:3;background:lime")
+    d.set_attr(sibling,base.atom.STYLE,"position:sticky;top:0;height:40px;background:red")
+    let e = css.Engine.new(css.Media {width:90.0,height:70.0})
+    let db = fonts.FontDb.new()
+    for pair in [("all:initial",true),("translate:none",true),("rotate:none",true),("translate:0px",false),("rotate:0deg",false)] {
+        d.set_attr(p,base.atom.STYLE,"${pair.0};display:block;height:10px")
+        let st = e.style_all(mut d)
+        let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:90.0,h:70.0 } })
+        let bm = render(tree,d,st,mut db,Images.new(),Options {clip:rect(0.0,0.0,90.0,70.0)})
+        assert pixel(bm,20,20) == (if pair.1 { rgb(0,255,0) } else { rgb(255,0,0) })
+    }
+}
+
+test "clip rect trims a positioned box, its border and elevated descendants" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let a = d.create_element("div")
+    let b = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(a,b)
+    d.set_attr(h,base.atom.STYLE,"background:blue")
+    d.set_attr(b,base.atom.STYLE,"position:absolute;inset:0;z-index:2;background:lime")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    for transform in ["none","translateX(1px)"] {
+        d.set_attr(a,base.atom.STYLE,"position:absolute;inset:0;border:4px solid red;clip:rect(2px 32px auto 4px);transform:$transform")
+        let s = e.style_all(mut d)
+        let tree = layout.run(d,s,mut db,Map.new(),layout.Options { viewport:base.Size { w:80.0,h:50.0 } })
+        let bmp = render(tree,d,s,mut db,Images.new(),Options {clip:rect(0.0,0.0,80.0,50.0)})
+        assert pixel(bmp,1,1) == rgb(0,0,255)
+        assert pixel(bmp,20,3) == rgb(255,0,0)
+        assert pixel(bmp,20,10) == rgb(0,255,0)
+        assert pixel(bmp,60,10) == rgb(0,0,255)
+    }
+}
+
+test "appearance-none checkbox paints generated after but native checkbox does not" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    let custom = d.create_element("input")
+    d.set_attr(custom,base.atom.TYPE,"checkbox")
+    d.set_attr(custom,base.atom.STYLE,"appearance:none;display:block;width:40px;height:40px;background:blue")
+    d.append(html,custom)
+    let native = d.create_element("input")
+    d.set_attr(native,base.atom.TYPE,"checkbox")
+    d.set_attr(native,base.atom.STYLE,"display:block;width:40px;height:40px;background:blue")
+    d.append(html,native)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("input::after{content:'';display:block;width:20px;height:20px;background:#ff0000}","")])
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:80.0,h:100.0 } })
+    let bm = render(tree,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,80.0,100.0) })
+    assert pixel(bm,5,5) == rgb(255,0,0)
+    assert pixel(bm,5,45) != rgb(255,0,0)
+}
+
+test "default inline appearance-none checkbox paints generated after" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    let input = d.create_element("input")
+    d.set_attr(input,base.atom.TYPE,"checkbox")
+    d.set_attr(input,base.atom.STYLE,"appearance:none;width:40px;height:40px;background:blue")
+    d.append(html,input)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("input::after{content:'';display:block;width:20px;height:20px;background:white}","")])
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:80.0,h:80.0 } })
+    let bm = render(tree,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,80.0,80.0) })
+    // The UA's default input margin puts the control at (8,8), while
+    // its generated 20x20 square begins at its content origin.
+    assert pixel(bm,10,10) == base.WHITE
+    assert pixel(bm,35,10) == rgb(0,0,255)
+}
+
+test "custom checkboxes without generated content stay adjacent inline" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    for _ in 0..2 {
+        let input = d.create_element("input")
+        d.set_attr(input,base.atom.TYPE,"checkbox")
+        d.set_attr(input,base.atom.STYLE,"appearance:none;width:20px;height:20px;background:blue")
+        d.append(html,input)
+    }
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:80.0,h:80.0 } })
+    let bm = render(tree,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,80.0,80.0) })
+    // Default UA margins put the controls side by side, not in separate
+    // block rows; no pseudo rule must alter that atomic-inline layout.
+    assert pixel(bm,10,10) == rgb(0,0,255)
+    assert pixel(bm,35,10) == rgb(0,0,255)
+    assert pixel(bm,10,35) == base.WHITE
+}
+
+test "generated custom checkboxes stay adjacent inline" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    for _ in 0..2 {
+        let input = d.create_element("input")
+        d.set_attr(input,base.atom.TYPE,"checkbox")
+        d.set_attr(input,base.atom.STYLE,"appearance:none;width:40px;height:40px;background:blue")
+        d.append(html,input)
+    }
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("input::after{content:'';display:block;width:20px;height:20px;background:red}","")])
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:180.0,h:130.0 } })
+    let bm = render(tree,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,180.0,130.0) })
+    assert pixel(bm,12,11) == rgb(255,0,0)
+    assert pixel(bm,59,11) == rgb(255,0,0)
+    assert pixel(bm,12,51) != rgb(255,0,0)
+}

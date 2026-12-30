@@ -1,0 +1,68 @@
+/// What the CSSOM, geometry, observers and animations keep for the page: `Host.cssom`.
+namespace web
+
+pub struct Cssom {
+    /// Scroll offsets by document and node. Layout starts every box at 0, so they're put back after it.
+    pub scrolls: Map<(u32, u32), base.Point>
+    /// Sheets and rules as scripts see them (css_sheets.blood), made when a script first looks.
+    pub sheets: Vec<SheetNode> = []
+    /// The last `css.Sheet.edition` given out.
+    pub editions: u64 = 0
+    pub rules: Vec<RuleNode> = []
+    /// Document and `View.sheets` index to `sheets`.
+    pub by_slot: Map<u64, u32>
+    /// `adoptedStyleSheets` of a document or shadow root.
+    pub adopted: Map<(u32, u32), Adopted>
+    /// Observers with targets, and media query lists, by document (observe_frame.blood, css_media.blood).
+    pub watchers: Vec<Watcher> = []
+    pub queries: Vec<(u32, Handle, js.Root)> = []
+    pub frames: Map<u32, FrameWork>
+    /// Font faces that aren't settled, the sets of documents, and the faces of `@font-face` rules by
+    /// their index in `Host.font.wants` (css_fonts.blood).
+    pub fonts: Vec<(u32, Handle, js.Root)> = []
+    pub font_sets: Map<u32, Handle>
+    pub rule_fonts: Map<u32, Handle>
+    /// Animations of every document (anim_model.blood). Entries stay: scripts name them by index.
+    pub anims: Vec<Anim> = []
+    /// Those that come from CSS, by document and element: thousands of elements can each have one.
+    pub anims_of: Map<(u32, u32), Vec<u32>> = Map.new()
+    pub effects: Vec<Effect> = []
+    pub anim_seq: u32 = 0
+    pub notes: Vec<AnimNote> = []
+    /// Time of the last frame, in ms since the page began, and what styles were last sampled for.
+    pub clock: f64 = 0.0
+    /// Of each document apart: a frame that asks for its size has its parent sampled between two of its own reads.
+    pub sampled: Map<u32, Sampled> = Map.new()
+    /// Something about animations changed. The next sample, of whichever document, starts a new `motion_edition` for all.
+    pub motion_dirty: bool = false
+    /// The last samples were made for a picture. They hold until the next task runs.
+    pub at_rest: bool = false
+    pub motion_edition: u64 = 0
+    /// `commitStyles` of this animation: it counts as filling both ways, and those above it not at all.
+    pub committing: u32 = NO_SLOT
+    /// Elements that have samples in the style engine now.
+    pub moving: Vec<(u32, u32, css.Pseudo)> = []
+    /// How a picture shows animations: `Page.screenshot` sets it while it works.
+    pub motion: Motion = .Run
+    pub playback: Vec<PlaybackNote> = []
+    pub timelines: Map<u32, Handle>
+    /// Events of CSS animations and transitions waiting for the frame.
+    pub motion_events: Vec<MotionEvent> = []
+    /// What scrolled since the last frame: document and node (the document node for the viewport).
+    pub smooth: Vec<SmoothScroll> = []
+    pub scrolled: Vec<(u32, base.NodeId)> = []
+    /// What each scroll container that snaps shows, by document and node.
+    pub holds: Map<(u32, u32), SnapHold> = Map.new()
+    /// Goes up when any document was laid out again or scrolled.
+    pub moves: u64 = 1
+}
+
+/// What the styles of a document were last sampled for.
+pub struct Sampled {
+    pub clock: f64
+    pub edition: u64
+    /// By element: its running effects and where each was.
+    pub points: Map<(u32, css.Pseudo), Vec<(u32, f64, f64, bool)>> = Map.new()
+}
+
+pub fn Cssom.new() -> Cssom { Cssom { scrolls: Map.new(), by_slot: Map.new(), adopted: Map.new(), frames: Map.new(), font_sets: Map.new(), rule_fonts: Map.new(), timelines: Map.new() } }

@@ -1,0 +1,96 @@
+namespace css
+
+test "native tick and slider edges do not reserve text field padding" {
+    let d = dom.Document.new()
+    let n = d.create_element("input")
+    d.append(d.root,n)
+    let e = Engine.new(Media {})
+    for kind in ["checkbox","radio","range"] {
+        d.set_attr(n,base.atom.TYPE,kind)
+        let st = e.style_all(mut d)
+        let s = st.pool[st.of_node[n.ix]]
+        assert s.border[0].width == 0.0 && s.padding[0] == Len.Px(0.0)
+        assert s.margin[0] == LenAuto.Len(Len.Px(if kind == "range" { 2.0 } else { 3.0 }))
+    }
+}
+
+test "meter baseline and legend inset are UA styles" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let legend = d.create_element("legend")
+    d.append(root,legend)
+    let meter = d.create_element("meter")
+    d.append(root,meter)
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    assert st.pool[st.of_node[legend.ix]].padding[1] == Len.Px(2.0)
+    assert st.pool[st.of_node[meter.ix]].vertical_align == VerticalAlign.Len(Len.Px(-3.2))
+}
+
+test "disabled fieldset dims descendant controls except inside its first legend" {
+    let d = dom.Document.new()
+    let fs = d.create_element("fieldset")
+    d.append(d.root,fs)
+    d.set_attr(fs,base.atom.DISABLED,"")
+    let legend = d.create_element("legend")
+    d.append(fs,legend)
+    let ok = d.create_element("input")
+    d.append(legend,ok)
+    let dim = d.create_element("input")
+    d.append(fs,dim)
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    assert !disabled(d,ok) && disabled(d,dim)
+    assert st.pool[st.of_node[ok.ix]].background == base.WHITE
+    assert st.pool[st.of_node[dim.ix]].background.a < 100
+}
+
+test "selects with visible rows have a field background instead of the button face" {
+    let d = dom.Document.new()
+    let node = d.create_element("select")
+    d.append(d.root,node)
+    let e = Engine.new(Media {})
+    for rows in ["1","2"] {
+        d.set_attr(node,base.atom.SIZE,rows)
+        let st = e.style_all(mut d)
+        assert (st.pool[st.of_node[node.ix]].background == base.WHITE) == (rows == "2")
+    }
+}
+
+test "calendar editors use the generic fixed pitch face" {
+    let d = dom.Document.new()
+    let n = d.create_element("input")
+    d.append(d.root,n)
+    d.set_attr(n,base.atom.TYPE,"date")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    let t = st.texts[st.pool[st.of_node[n.ix]].text]
+    assert t.families.len() == 1 && t.families[0] == "monospace"
+}
+
+test "a frameset's rows and columns become grid tracks" {
+    let one: f64 = 1.0
+    let wide: f64 = 100.0
+    let half: f64 = 50.0
+    assert frame_tracks("100,*") == ("${wide}px minmax(0,${one}fr) ",2)
+    // Without a star the numbers are only shares.
+    assert frame_tracks("50%,50%") == ("minmax(0,${half}fr) minmax(0,${half}fr) ",2)
+}
+
+test "quirks mode keeps a form's end margin, and frame attributes choose a table's sides" {
+    let d = dom.Document.new()
+    let form = d.create_element("form")
+    let table = d.create_element("table")
+    d.append(d.root,form)
+    d.append(d.root,table)
+    d.set_attr(table,base.atom.BORDER,"3")
+    d.set_attr(table,d.atoms.intern("frame"),"lhs")
+    for quirks in [false,true] {
+        d.quirks = if quirks { .Yes } else { .No }
+        let e = Engine.new(Media {})
+        let s = e.style_all(mut d)
+        assert computed_text(s,form,.None,"margin-bottom") == (if quirks { "16px" } else { "0px" })
+        assert computed_text(s,table,.None,"border-width") == "0px 0px 0px 1px"
+    }
+}

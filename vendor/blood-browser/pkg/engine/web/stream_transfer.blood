@@ -1,0 +1,185 @@
+/// Stream transfers use the same serialized message channel for same-page
+/// structuredClone and worker postMessage. Only the owner accesses the
+/// reader/writer; one operation gets one reply, which supplies backpressure.
+namespace web
+
+@derive(Copy)
+priv struct StreamTicket { read: u32 = NO_SLOT, write: u32 = NO_SLOT }
+@derive(Copy)
+priv struct StreamLink { doc: u32, root: js.Root, readable: bool }
+@derive(Copy)
+priv struct StreamFlight { id: u32, op: u32, sender: u32, reply: u32 }
+
+priv fn stream_transfer_type(r: Ref) -> bool {
+    r.cls == CLS_READABLE_STREAM || r.cls == CLS_WRITABLE_STREAM || r.cls == CLS_TRANSFORM_STREAM
+}
+priv fn transfer_error(mut rt: js.Runtime) -> js.Throw {
+    dom_error(mut rt,"DataCloneError","Cannot transfer a locked or duplicate stream")
+}
+
+priv fn stream_members(mut rt: js.Runtime, item: js.Value, mut used: Set<u32>) -> (js.Value,js.Value) fails { js.Throw } {
+    let r = unwrap(rt,item)
+    let pair = if r.cls == CLS_TRANSFORM_STREAM {
+        (rt.host.slots.transform_stream.at[r.ix].readable,rt.host.slots.transform_stream.at[r.ix].writable)
+    } else if r.cls == CLS_READABLE_STREAM { (item,js.UNDEFINED) }
+    else { (js.UNDEFINED,item) }
+    if pair.0.is_object() && (!used.insert(pair.0.ix()) || ReadableStream_locked(rt,value_handle(rt,pair.0))) { fail transfer_error(mut rt) }
+    if pair.1.is_object() && (!used.insert(pair.1.ix()) || WritableStream_locked(rt,value_handle(rt,pair.1))) { fail transfer_error(mut rt) }
+    pair
+}
+
+priv fn reserve_stream(mut rt: js.Runtime) -> u32 fails { js.Throw } {
+    let next = rt.host.network.next_link
+    if next == NO_SLOT { fail transfer_error(mut rt) }
+    rt.host.network.next_link += 1
+    next
+}
+priv fn stream_tickets(mut rt: js.Runtime, items: [js.Value]) -> Map<u32,StreamTicket> fails { js.Throw } {
+    let tickets: Map<u32,StreamTicket> = Map.new()
+    let used: Set<u32> = Set.new()
+    for item in items {
+        if !stream_transfer_type(unwrap(rt,item)) { continue }
+        let pair = stream_members(mut rt,item,mut used)?
+        let t = StreamTicket {}
+        if pair.0.is_object() { t.read = reserve_stream(mut rt)? }
+        if pair.1.is_object() { t.write = reserve_stream(mut rt)? }
+        tickets.insert(item.ix(),t)
+    }
+    tickets
+}
+priv fn commit_streams(mut rt: js.Runtime, items: [js.Value], tickets: Map<u32,StreamTicket>) fails { js.Throw } {
+    // Serialization may have executed getters. Check every source again
+    // before acquiring a single lock.
+    let used: Set<u32> = Set.new()
+    let moves: Vec<(StreamTicket,js.Value,js.Value)> = []
+    for item in items {
+        if !item.is_object() { continue }
+        if tickets.lookup(item.ix()) is .Some(t) {
+            let pair = stream_members(mut rt,item,mut used)?
+            moves.push((t,pair.0,pair.1))
+        }
+    }
+    for entry in moves {
+        let doc = rt.host.at
+        if entry.1.is_object() {
+            let h = value_handle(rt,entry.1)
+            let reader = acquire_reader(mut rt,h,false)?
+            rt.host.slots.readable_stream.at[h.ix].disturbed = true
+            let root = rt.root(reader)
+            rt.host.network.links.insert(entry.0.read,StreamLink { doc,root,readable:true })
+        }
+        if entry.2.is_object() {
+            let h = value_handle(rt,entry.2)
+            let w = WritableStream_get_writer(mut rt,h)?
+            let root = rt.root(w)
+            rt.host.network.links.insert(entry.0.write,StreamLink { doc,root,readable:false })
+        }
+    }
+}
+
+priv fn receive_stream(mut rt: js.Runtime, t: StreamTicket) -> js.Value fails { js.Throw } {
+    let readable = js.UNDEFINED
+    let writable = js.UNDEFINED
+    if t.read != NO_SLOT {
+        let key = js.Value.uint(t.read.to_u64())
+        let h = add_readable_stream(mut rt,ReadableStream { high:0.0 })
+        readable = wrap_readable_stream(mut rt,h)
+        let pull = stream_native(mut rt,80,[key,readable])
+        let cancel = stream_native(mut rt,81,[key,readable])
+        rt.host.slots.readable_stream.at[h.ix].pull = pull
+        rt.host.slots.readable_stream.at[h.ix].cancel = cancel
+    }
+    if t.write != NO_SLOT {
+        let key = js.Value.uint(t.write.to_u64())
+        let write = stream_native(mut rt,82,[key,js.UNDEFINED])
+        let close = stream_native(mut rt,83,[key,js.UNDEFINED])
+        let abort = stream_native(mut rt,84,[key,js.UNDEFINED])
+        writable = write_new(mut rt,WritableStream { write,close,abort },js.UNDEFINED,QueuingStrategy {})?
+    }
+    if readable.is_undefined() { return writable }
+    if writable.is_undefined() { return readable }
+    let h = add_transform_stream(mut rt,TransformStream { readable,writable })
+    wrap_transform_stream(mut rt,h)
+}
+
+priv fn stream_request(mut rt: js.Runtime, op: u32, key: js.Value, target: js.Value, arg: js.Value) -> js.Value fails { js.Throw } {
+    let id = key.as_num().to_u32()
+    let .Some(link) = rt.host.network.links.lookup(id) else { return stream_reject(mut rt,"Peer closed") }
+    if rt.host.platform.mail.len() >= 4096 { fail transfer_error(mut rt) }
+    let graph = WireGraph {}
+    if op != 80 && op != 83 { let _ = wire_encode(mut rt,mut graph,arg,0)? }
+    let p = rt.new_promise()
+    let pair = rt.new_state_object(js.NULL,0x535452,[p,target])
+    let reply = rt.root(pair).ix
+    let sender = rt.host.at
+    let flight = StreamFlight { id,op,sender,reply }
+    post_worker(mut rt.host,link.doc,WorkerMail { kind:.Stream(flight),worker:NO_SLOT,graph:move graph })
+    p
+}
+
+priv fn stream_reply(mut rt: js.Runtime, f: StreamFlight, v: js.Value, failed: bool) {
+    let graph = WireGraph {}
+    let op:u32 = if failed { 87 } else { 86 }
+    if (try wire_encode(mut rt,mut graph,v,0)).is_err() { graph = WireGraph {}; op = 88 }
+    let closed = if f.op == 80 && !failed && op == 86 { (rt.get(v,js.sym.DONE) ?? js.FALSE) == js.TRUE } else { true }
+    if closed && (op != 86 || f.op != 82) {
+        if rt.host.network.links.remove(f.id) is .Some(link) && link.doc == rt.host.at { rt.unroot(link.root) }
+    }
+    let flight = StreamFlight { id:f.id,op,sender:f.op,reply:f.reply }
+    post_worker(mut rt.host,f.sender,WorkerMail { kind:.Stream(flight),worker:NO_SLOT,graph:move graph })
+}
+
+priv fn stream_reply_job(mut rt: js.Runtime, cb: js.Value, arg: js.Value, failed: bool) {
+    let f = StreamFlight { id:rt.hidden(cb,2).ix(),op:rt.hidden(cb,3).ix(),sender:rt.hidden(cb,4).ix(),reply:rt.hidden(cb,5).ix() }
+    stream_reply(mut rt,f,arg,failed)
+}
+
+priv fn stream_perform(mut rt: js.Runtime, f: StreamFlight, arg: js.Value) -> js.Value fails { js.Throw } {
+    let .Some(link) = rt.host.network.links.lookup(f.id) else {
+        if f.op == 81 || f.op == 84 { return fetch_ok(mut rt,js.UNDEFINED) }
+        fail rt.type_error("Peer closed")
+    }
+    if link.doc != rt.host.at || link.readable != (f.op <= 81) { fail transfer_error(mut rt) }
+    let h = value_handle(rt,rt.rooted(link.root))
+    match f.op {
+        80 => ReadableStreamDefaultReader_read(mut rt,h)?
+        81 => ReadableStreamDefaultReader_cancel(mut rt,h,arg)
+        82 => WritableStreamDefaultWriter_write(mut rt,h,arg)?
+        83 => WritableStreamDefaultWriter_close(mut rt,h)?
+        _ => WritableStreamDefaultWriter_abort(mut rt,h,arg)?
+    }
+}
+
+priv fn stream_deliver(mut rt: js.Runtime, f: StreamFlight, mut graph: WireGraph) fails { js.Throw } {
+    if f.op <= 84 {
+        let p = try {
+            let arg = wire_decode(mut rt,mut graph)?
+            stream_perform(mut rt,f,arg)?
+        } catch { js.Throw { v } => { stream_reply(mut rt,f,v,true); return } }
+        let state = [js.Value.raw(f.id.to_u64()),js.Value.raw(f.op.to_u64()),js.Value.raw(f.sender.to_u64()),js.Value.raw(f.reply.to_u64())]
+        let ok = stream_native(mut rt,85,state)
+        let no = stream_native(mut rt,86,state)
+        let _ = rt.then(p,ok,no)
+        return
+    }
+    if f.reply >= rt.roots.len() { return }
+    let root = js.Root { ix:f.reply }
+    let pair = rt.rooted(root)
+    if !rt.is_state(pair,0x535452) { return }
+    rt.unroot(root)
+    let p = rt.hidden(pair,1)
+    let target = rt.hidden(pair,2)
+    try {
+        if f.op == 88 { fail transfer_error(mut rt) }
+        let result = wire_decode(mut rt,mut graph)?
+        if f.op == 87 { rt.reject(p,result); return }
+        if f.sender == 80 {
+            let h = value_handle(rt,target)
+            if !rt.host.slots.readable_stream.at[h.ix].ended {
+                if rt.get(result,js.sym.DONE)? == js.TRUE { read_close(mut rt,h)? }
+                else { let chunk = rt.get(result,js.sym.VALUE)?; read_enqueue(mut rt,h,chunk)? }
+            }
+        }
+        rt.resolve(p,js.UNDEFINED)
+    } catch { js.Throw { v } => rt.reject(p,v) }
+}

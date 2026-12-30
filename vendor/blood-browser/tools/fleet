@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Run the same --shard-aware command on ready machines; don't mutate their checkouts."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+repo = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--hosts', default='local', help='comma-separated local or SSH host aliases')
+parser.add_argument('--dir', default='blood-browser', help='remote checkout relative to home or absolute')
+parser.add_argument('--timeout', type=int, default=1800, help='seconds per shard')
+parser.add_argument('--out', type=Path)
+parser.add_argument('--no-update', action='store_true', help='do not append to CONFORMANCE.md')
+parser.add_argument('command', nargs=argparse.REMAINDER, help='-- tests/run compare ...')
+args = parser.parse_args()
+hosts = args.hosts.split(',')
+cmd = args.command
+if cmd[:1] == ['--']:
+    cmd = cmd[1:]
+if not cmd or any(arg.split('=')[0] == '--shard' for arg in cmd) or args.timeout < 1:
+    parser.error('specify a command without --shard')
+if any(not re.fullmatch(r'[\w][\w.@-]*', h) for h in hosts):
+    parser.error('invalid host')
+start = time.monotonic()
+now = datetime.now(timezone.utc)
+commit = subprocess.check_output(['git','rev-parse','HEAD'], cwd=repo, text=True).strip()
+dest = args.out or Path(os.getenv('BB_LAB', Path.home()/'.cache/bb-lab'))/'fleet'/now.strftime('%Y%m%dT%H%M%S.%fZ')
+dest.mkdir(parents=True, exist_ok=True)
+
+
+def worker(item):
+    i, host = item
+    spec = f'{i}/{len(hosts)}'
+    directory = str(repo) if host == 'local' else args.dir
+    script = f'''set -eu
+export PATH="$HOME/.blood/bin:$PATH"
+cd "$HOME"
+cd {shlex.quote(directory)}
+test "$(git rev-parse HEAD)" = {commit} || {{ echo 'wrong commit' >&2; exit 2; }}
+git diff --quiet HEAD -- . ':(exclude)docs/CONFORMANCE.md' || {{ echo 'dirty tracked files' >&2; exit 2; }}
+exec timeout -k 5 {args.timeout} {shlex.join(cmd+['--shard',spec])}'''
+    argv = ['bash','-lc',script]
+    if host != 'local':
+        argv = ['ssh','-oBatchMode=yes',host,shlex.join(argv)]
+    r = subprocess.run(argv, capture_output=True, timeout=args.timeout+45)
+    (dest/f'{i}.log').write_bytes(r.stderr)
+    (dest/f'{i}.json').write_bytes(r.stdout)
+    if r.returncode:
+        raise ValueError(f'{host} shard {spec} exited {r.returncode}; see {dest}/{i}.log')
+    data = json.loads(r.stdout)
+    if data.get('shard',spec) != spec or not commit.startswith(data.get('commit',commit)):
+        raise ValueError(f'stale result on {host} shard {spec}')
+    p,n = data['passed'],data['total']
+    if type(p) != int or type(n) != int or not 0 <= p <= n:
+        raise ValueError('invalid counts')
+    print(f'{spec} {host}: {p}/{n}',file=sys.stderr)
+    return data
+
+
+with ThreadPoolExecutor(max_workers=len(hosts)) as pool:
+    chunks = list(pool.map(worker, enumerate(hosts,1)))
+if any(len({s.get(k) for s in chunks}) != 1 for k in ('suite','wpt','chrome','fonts','manifest')):
+    raise ValueError('incompatible machines / corpora')
+rows = [r for s in chunks for r in s.get('results',[])]
+passed = sum(s['passed'] for s in chunks)
+total = sum(s['total'] for s in chunks)
+if not total or (rows and (len(rows)!=total or len({r['id'] for r in rows})!=total)):
+    raise ValueError('empty, duplicate or incomplete results')
+if 'selected' in chunks[0] and total != chunks[0]['selected']:
+    raise ValueError('missing rows')
+elapsed = round(time.monotonic()-start,2)
+summary = dict(commit=commit,date=now.isoformat(),command=cmd,hosts=hosts,passed=passed,total=total,seconds=elapsed)
+(dest/'results.json').write_text(json.dumps({**summary,'shards':chunks})+'\n')
+print(json.dumps({**summary,'path':str(dest)}))
+if not args.no_update:
+    command = shlex.join(['tools/fleet','--hosts',args.hosts,'--dir',args.dir,'--timeout',str(args.timeout),'--',*cmd]).replace('|','&#124;').replace('\\','&#92;').replace('`','&#96;').replace('\n',' ')
+    # Other suites' sections follow: put the row at the end of the Fleet log's own table.
+    doc = repo/'docs/CONFORMANCE.md'
+    lines = doc.read_text().split('\n')
+    at = lines.index('## Fleet log')+1
+    while at < len(lines) and not lines[at].startswith('|'):
+        at += 1
+    while at < len(lines) and lines[at].startswith('|'):
+        at += 1
+    lines.insert(at, f'| {now:%Y-%m-%d} | `{commit[:12]}` | `{command}` | {passed}/{total} ({100*passed/total:.2f}%) | {elapsed}s |')
+    doc.write_text('\n'.join(lines))

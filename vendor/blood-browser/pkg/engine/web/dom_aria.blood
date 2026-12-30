@@ -1,0 +1,127 @@
+/// ARIA defaults that custom elements give through `ElementInternals`. They're kept by element, under the
+/// names of the attributes, and hold where the element has no such attribute.
+namespace web
+
+pub struct InnerAria { aria: Map<str, str> = Map.new(), refs: Map<str, Vec<base.NodeId>> = Map.new() }
+
+/// "aria_value_now" is the attribute `aria-valuenow`.
+priv fn aria_name(k: str) -> str { if k.starts_with("aria_") { k.replace("_", "").replace("aria", "aria-") } else { base.own(k) } }
+priv fn internals_on(rt: js.Runtime, h: Handle) -> u32 { rt.host.slots.element_internals.at[h.ix].on.ix }
+priv fn aria_get(rt: js.Runtime, h: Handle, k: str) -> Option<str> { inner_aria(rt.host, base.NodeId { ix: internals_on(rt, h) }, aria_name(k)) }
+priv fn aria_set(mut rt: js.Runtime, h: Handle, k: str, v: Option<str>) {
+    let on = internals_on(rt, h)
+    let all = rt.host.html_api.inner_aria.remove(on) ?? InnerAria {}
+    if v is .Some(s) { all.aria.insert(aria_name(k), base.own(s)) } else { let _ = all.aria.remove(aria_name(k)) }
+    rt.host.html_api.inner_aria.insert(on, move all)
+}
+/// What the internals of `n` give for the attribute `name`.
+pub fn inner_aria(h: Host, n: base.NodeId, name: str) -> Option<str> {
+    if h.html_api.inner_aria.get_view(n.ix) is .Some(all) { all.aria.lookup(name) } else { .None }
+}
+/// The elements that a script gave `n` for the attribute `name`, on the element or on its internals.
+/// None when only the IDs in the attribute say it.
+pub fn aria_elements(h: Host, n: base.NodeId, name: str) -> Option<Vec<base.NodeId>> {
+    if h.html_api.refs.is_empty() && h.html_api.inner_aria.is_empty() { return .None }
+    let out: Vec<base.NodeId> = []
+    if h.doc.atoms.find(name) is .Some(a) {
+        if h.html_api.refs.get_cloned(ref_key(n, a)) is .Some(list) {
+            for x in list { if ref_seen(h.doc, x, n) { out.push(x) } }
+            return .Some(move out)
+        }
+        if h.doc.has_attr(n, a) { return .None }
+    }
+    if h.html_api.inner_aria.get_view(n.ix) is .Some(all) && all.refs.get_cloned(name) is .Some(list) {
+        for x in list { if ref_seen(h.doc, x, n) { out.push(x) } }
+        return .Some(move out)
+    }
+    .None
+}
+
+pub fn ElementInternals_role(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "role") }
+pub fn ElementInternals_set_role(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "role", v) }
+pub fn ElementInternals_aria_atomic(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_atomic") }
+pub fn ElementInternals_set_aria_atomic(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_atomic", v) }
+pub fn ElementInternals_aria_auto_complete(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_auto_complete") }
+pub fn ElementInternals_set_aria_auto_complete(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_auto_complete", v) }
+pub fn ElementInternals_aria_braille_label(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_braille_label") }
+pub fn ElementInternals_set_aria_braille_label(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_braille_label", v) }
+pub fn ElementInternals_aria_braille_role_description(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_braille_role_description") }
+pub fn ElementInternals_set_aria_braille_role_description(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_braille_role_description", v) }
+pub fn ElementInternals_aria_busy(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_busy") }
+pub fn ElementInternals_set_aria_busy(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_busy", v) }
+pub fn ElementInternals_aria_checked(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_checked") }
+pub fn ElementInternals_set_aria_checked(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_checked", v) }
+pub fn ElementInternals_aria_col_count(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_col_count") }
+pub fn ElementInternals_set_aria_col_count(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_col_count", v) }
+pub fn ElementInternals_aria_col_index(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_col_index") }
+pub fn ElementInternals_set_aria_col_index(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_col_index", v) }
+pub fn ElementInternals_aria_col_index_text(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_col_index_text") }
+pub fn ElementInternals_set_aria_col_index_text(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_col_index_text", v) }
+pub fn ElementInternals_aria_col_span(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_col_span") }
+pub fn ElementInternals_set_aria_col_span(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_col_span", v) }
+pub fn ElementInternals_aria_current(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_current") }
+pub fn ElementInternals_set_aria_current(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_current", v) }
+pub fn ElementInternals_aria_description(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_description") }
+pub fn ElementInternals_set_aria_description(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_description", v) }
+pub fn ElementInternals_aria_disabled(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_disabled") }
+pub fn ElementInternals_set_aria_disabled(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_disabled", v) }
+pub fn ElementInternals_aria_expanded(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_expanded") }
+pub fn ElementInternals_set_aria_expanded(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_expanded", v) }
+pub fn ElementInternals_aria_has_popup(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_has_popup") }
+pub fn ElementInternals_set_aria_has_popup(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_has_popup", v) }
+pub fn ElementInternals_aria_hidden(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_hidden") }
+pub fn ElementInternals_set_aria_hidden(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_hidden", v) }
+pub fn ElementInternals_aria_invalid(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_invalid") }
+pub fn ElementInternals_set_aria_invalid(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_invalid", v) }
+pub fn ElementInternals_aria_key_shortcuts(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_key_shortcuts") }
+pub fn ElementInternals_set_aria_key_shortcuts(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_key_shortcuts", v) }
+pub fn ElementInternals_aria_label(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_label") }
+pub fn ElementInternals_set_aria_label(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_label", v) }
+pub fn ElementInternals_aria_level(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_level") }
+pub fn ElementInternals_set_aria_level(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_level", v) }
+pub fn ElementInternals_aria_live(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_live") }
+pub fn ElementInternals_set_aria_live(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_live", v) }
+pub fn ElementInternals_aria_modal(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_modal") }
+pub fn ElementInternals_set_aria_modal(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_modal", v) }
+pub fn ElementInternals_aria_multi_line(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_multi_line") }
+pub fn ElementInternals_set_aria_multi_line(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_multi_line", v) }
+pub fn ElementInternals_aria_multi_selectable(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_multi_selectable") }
+pub fn ElementInternals_set_aria_multi_selectable(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_multi_selectable", v) }
+pub fn ElementInternals_aria_orientation(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_orientation") }
+pub fn ElementInternals_set_aria_orientation(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_orientation", v) }
+pub fn ElementInternals_aria_placeholder(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_placeholder") }
+pub fn ElementInternals_set_aria_placeholder(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_placeholder", v) }
+pub fn ElementInternals_aria_pos_in_set(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_pos_in_set") }
+pub fn ElementInternals_set_aria_pos_in_set(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_pos_in_set", v) }
+pub fn ElementInternals_aria_pressed(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_pressed") }
+pub fn ElementInternals_set_aria_pressed(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_pressed", v) }
+pub fn ElementInternals_aria_read_only(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_read_only") }
+pub fn ElementInternals_set_aria_read_only(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_read_only", v) }
+pub fn ElementInternals_aria_relevant(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_relevant") }
+pub fn ElementInternals_set_aria_relevant(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_relevant", v) }
+pub fn ElementInternals_aria_required(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_required") }
+pub fn ElementInternals_set_aria_required(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_required", v) }
+pub fn ElementInternals_aria_role_description(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_role_description") }
+pub fn ElementInternals_set_aria_role_description(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_role_description", v) }
+pub fn ElementInternals_aria_row_count(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_row_count") }
+pub fn ElementInternals_set_aria_row_count(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_row_count", v) }
+pub fn ElementInternals_aria_row_index(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_row_index") }
+pub fn ElementInternals_set_aria_row_index(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_row_index", v) }
+pub fn ElementInternals_aria_row_index_text(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_row_index_text") }
+pub fn ElementInternals_set_aria_row_index_text(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_row_index_text", v) }
+pub fn ElementInternals_aria_row_span(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_row_span") }
+pub fn ElementInternals_set_aria_row_span(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_row_span", v) }
+pub fn ElementInternals_aria_selected(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_selected") }
+pub fn ElementInternals_set_aria_selected(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_selected", v) }
+pub fn ElementInternals_aria_set_size(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_set_size") }
+pub fn ElementInternals_set_aria_set_size(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_set_size", v) }
+pub fn ElementInternals_aria_sort(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_sort") }
+pub fn ElementInternals_set_aria_sort(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_sort", v) }
+pub fn ElementInternals_aria_value_max(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_value_max") }
+pub fn ElementInternals_set_aria_value_max(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_value_max", v) }
+pub fn ElementInternals_aria_value_min(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_value_min") }
+pub fn ElementInternals_set_aria_value_min(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_value_min", v) }
+pub fn ElementInternals_aria_value_now(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_value_now") }
+pub fn ElementInternals_set_aria_value_now(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_value_now", v) }
+pub fn ElementInternals_aria_value_text(rt: js.Runtime, this: Handle) -> Option<str> { aria_get(rt, this, "aria_value_text") }
+pub fn ElementInternals_set_aria_value_text(mut rt: js.Runtime, this: Handle, v: Option<str>) { aria_set(mut rt, this, "aria_value_text", v) }

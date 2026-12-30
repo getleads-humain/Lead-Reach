@@ -1,0 +1,47 @@
+namespace fonts
+
+test "data-fork sfnt offsets survive indexing, reload and sbix lookup" {
+    let v = std.bytes.Bytes.zeroed(256)
+    v.push_u32_be(FIX_SBIX.len().to_u32())
+    v.push_bytes(FIX_SBIX)
+    let map = v.len()
+    let empty: [u8; 50] = [0; 50]
+    v.push_bytes(empty)
+    let bytes = v.into_vec()
+    put32(mut bytes, 0, 256)
+    put32(mut bytes, 4, map.to_u32())
+    put32(mut bytes, 8, (map - 256).to_u32())
+    put32(mut bytes, 12, 50)
+    put16(mut bytes, map + 24, 28)
+    put32(mut bytes, map + 30, tag4("sfnt"))
+    put16(mut bytes, map + 36, 10)
+    assert dfont_offsets(bytes) == [260]
+    let db = FontDb.new()
+    let path: str = "Suitcase.DFONT"
+    db.index_file(path, bytes.len(), 7, bytes)
+    let now: Map<str, (u64, i64)> = Map.new()
+    now.insert(path.clone(), (bytes.len(), 7))
+    let copy = FontDb.new()
+    assert copy.load_index(db.save_index(), now) == 1
+    let id = copy.select(Query { families: ["Fix Bitmap"] }, 'A')
+    assert copy.info(id).color
+    copy.add_file(path, bytes.clone())
+    assert copy.bitmap(id, 2, 12.0) is .Some(b) && b.ppem == 16
+    assert dfont_offsets(bytes.view_of()[0..map + 49]).is_empty()
+    put32(mut bytes, map + 42, 0x00FFFFFF)
+    assert dfont_offsets(bytes).is_empty()
+    put16(mut bytes, map + 34, 65535)
+    assert dfont_offsets(bytes).is_empty()
+}
+
+test "platform generic family preferences" {
+    if std.os.target() is .MacOs {
+        assert generic_names("sans-serif")[0] == "helvetica"
+        assert generic_names("serif")[0] == "times"
+        assert generic_names("monospace")[0] == "courier"
+        assert generic_names("system-ui") == generic_names("-apple-system")
+        assert generic_names("emoji")[0] == "apple color emoji"
+    } else {
+        assert generic_names("sans-serif")[0] == "arial"
+    }
+}

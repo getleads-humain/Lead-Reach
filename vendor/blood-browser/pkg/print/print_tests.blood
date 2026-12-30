@@ -1,0 +1,73 @@
+namespace print
+
+test "PDF numbers and UTF-16BE are safe for text strings and CMaps" {
+    assert num(0.00001) == "0" && num(-0.175) == "-0.175" && num(600.25) == "600.25"
+    assert unicode_hex("A🙂") == "0041D83DDE42"
+    let w = writer()
+    let root = obj(mut w,"<< /Type /Catalog >>")
+    let bytes = finish(move w,root,"title")
+    assert bytes.len() > 100 && bytes[0] == '%'
+}
+
+test "dense quadratic subset checksum and cubic CID header" {
+    let path = raster.Path.new()
+    path.move_to(0.0,0.0)
+    path.quad_to(0.2,0.2,0.4,0.0)
+    path.close()
+    let gs = [Glyph { path:move path,unicode:"0041",width:500 }]
+    let t = truetype(gs,"AAAAAB+Sample")
+    assert checksum(t) == 0xB1B0AFBA
+    let c = cff([], "AAAAAC+Sample")
+    assert c[0] == 1 && c[c.len()-1] == 14
+}
+
+test "paper, orientation, page cascade and sparse ranges" {
+    let sh = css.parse_sheet("@page { size: 6in 9in; margin:1in 36pt 0; margin-left:12px }","")
+    let p = paper("letter","0",false,2.0,[move sh]) ?? Paper {}
+    assert p.w == 576.0 && p.h == 864.0
+    assert p.viewport().w == 258.0 && p.viewport().h == 384.0
+    let a = paper("A4","1cm",true,1.0,[]) ?? Paper {}
+    assert a.w > a.h && a.margin.b > 37.0 && a.margin.b < 38.0
+    assert ranges("2-1",5).is_none() && ranges("0",5).is_none()
+    // An open range beyond the last page contributes nothing, like a single out-of-range page.
+    assert (ranges("1,3-5,8-",2) ?? []) == [true,false]
+    assert (ranges("8-,2-",3) ?? []) == [false,true,true]
+    assert ranges("8-",2).is_none() && ranges("1,8-3",2).is_none()
+    let set = ranges("1,3-4,9",5) ?? []
+    assert set == [true,false,true,true,false]
+}
+
+test "conditional page rules, CSS comments, priority and percentage margins" {
+    let sheet = css.parse_sheet("@media print { @page { margin:10% !important; size: 400px /* */ 500px; @top-left {content:'a;'} } } @media screen { @page {size:letter} } @page {margin:0}","")
+    let p = paper("letter","0",false,1.0,[move sheet]) ?? Paper {}
+    assert p.w == 400.0 && p.h == 500.0
+    assert p.margin.t == 50.0 && p.margin.l == 40.0
+}
+
+test "conic and variable alpha gradients use the sampled primitive path" {
+    let gradient = raster.Source.Conic { center:base.Point { x:2.0,y:2.0 },angle:0.0,stops:[],spread:.Pad }
+    assert needs_pixels(gradient)
+    assert varying_alpha([raster.Stop { at:0.0,color:base.TRANSPARENT },raster.Stop { at:1.0,color:base.BLACK }])
+}
+
+test "PDF Catalog emits HTML language only when present" {
+    for language in [" en-CA ", "", "   ", "en--US", "en) /Names"] {
+        let d = dom.Document.new()
+        let html = d.create_element("html")
+        if !language.is_empty() { d.set_attr(html,base.atom.LANG,language) }
+        d.append(d.root,html)
+        let paper = Paper {}
+        let size = paper.viewport()
+        let t = layout.Tree {
+            boxes:[layout.LBox { kind:.Viewport,style:0,w:size.w,h:size.h }],lines:[],frags:[],runs:[]
+            text:std.bytes.Bytes.new(),of_node:[layout.NONE,layout.NONE],viewport:size,page:size,version:0
+        }
+        let st = css.Styles { of_node:[layout.NONE,layout.NONE],pool:[],texts:[],pseudos:Map.new(),exprs:[],strings:[],version:0 }
+        let db = fonts.FontDb.new()
+        let bytes = pdf(mut t,d,mut st,mut db,paint.Images.new(),Options { paper,title:"" })?
+        let text = std.text.from_utf8_lossy(bytes)
+        assert text.contains("/Type /Catalog")
+        if language == " en-CA " { assert text.contains("/Lang <FEFF0065006E002D00430041>") }
+        else { assert !text.contains("/Lang") }
+    }
+}

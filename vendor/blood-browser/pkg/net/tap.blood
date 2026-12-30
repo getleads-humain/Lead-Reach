@@ -1,0 +1,146 @@
+/// A view of a page's traffic for automation: every request as it starts and every event that answers
+/// it, in order, and the chance to stop a request before it leaves. The page itself notices nothing.
+namespace net
+
+@derive(Copy, Eq, Show)
+pub enum TapMode { Off, Watch, Hold }
+
+pub enum TapNote {
+    Hop { id: ReqId, head: Head }
+    ProxyPrompt { id: ReqId, challenge: str }
+    Pause(ReqId)
+    Buffered(ReqId)
+    /// A request the page made. `held` ones wait in `Tap.held` until someone sends or answers them.
+    Start { id: ReqId, req: Request, held: bool, at: f64 }
+    Head { id: ReqId, head: Head, at: f64 }
+    Data { id: ReqId, bytes: Vec<u8>, at: f64 }
+    Done { id: ReqId, bytes: Vec<u8>, at: f64 }
+    Failed { id: ReqId, kind: ErrorKind, message: str, sent: Vec<Header> = [], cookies: bool = false, at: f64 }
+    WsOpen { id: ReqId, url: str }
+    EncodedSize { id: ReqId, bytes: u64 }
+    WsHandshake { id: ReqId, status: u16, reason: str, raw: str }
+    WsFrame { id: ReqId, sent: bool, text: bool, bytes: Vec<u8> }
+    WsClosed(ReqId)
+}
+
+pub struct Tap {
+    pub conditions: Conditions = Conditions {}
+    pub gate: Gate = Gate {}
+    pub disable_cache: bool = false
+    pub mode: TapMode = .Off
+    pub notes: Vec<TapNote> = []
+    pub held: Vec<(ReqId, Request)> = []
+    /// Set while the event loop itself waits. Any other wait is a script or a layout that can't go on
+    /// without an answer, so nothing may be held then.
+    pub patient: bool = false
+    /// Keep the bytes of answers in the notes, not only that they came.
+    pub bodies: bool = false
+}
+
+/// The id of messages that come through the event channel without being network traffic: what a
+/// DevTools front process sends to its page.
+pub const WIRE: ReqId = ReqId { raw: 0xFFFF_FFFF_FFFF_FFFF }
+
+priv fn clock(h: Handle) -> f64 { h.epoch_ms + (std.perf.now_ns() - h.epoch_ns).to_f64() / 1000000.0 }
+
+priv fn tapped_start(mut h: Handle, id: ReqId, move req: Request) {
+    let at = clock(h)
+    req.inspect = h.tap.bodies
+    let held = h.tap.mode is .Hold && !req.url.starts_with("data:")
+    h.tap.notes.push(.Start { id, req: req.clone(), held, at })
+    if held { h.tap.held.push((id, move req)) } else { shaped_send(mut h, id, move req) }
+}
+
+/// How long a wait inside a script or a layout may last before held requests are let go for it.
+priv const TAP_PATIENCE: u64 = 500_000_000
+
+priv fn tapped_next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
+    if h.tap.patient || h.tap.held.is_empty() || timeout_ns <= TAP_PATIENCE { return plain_next(h, timeout_ns) }
+    if plain_next(h, TAP_PATIENCE) is .Some(ev) { return .Some(ev.clone()) }
+    let_go(mut h)
+    plain_next(h, timeout_ns - TAP_PATIENCE)
+}
+
+priv fn plain_next(h: Handle, timeout_ns: u64) -> Option<Event> {
+    // A look without waiting needs neither the clock nor the channel's lock.
+    if timeout_ns == 0 { match move h.rx.try_recv() { .Ok(ev) => return .Some(move ev), .Err(_) => return .None } }
+    match move h.rx.recv_timeout(timeout_ns) { .Ok(ev) => .Some(move ev), .Err(_) => .None }
+}
+
+priv fn let_go(mut h: Handle) {
+    let all = std.mem.take(mut h.tap.held)
+    for i in 0..all.len() {
+        // A synchronous wait cannot return to the controller to handle
+        // another hop or a preflight. Keep this chain on the I/O thread.
+        let req = all[i].1.clone()
+        req.inspect = false
+        shaped_send(mut h, all[i].0, move req)
+    }
+}
+
+/// Send a held request, changed or not. False when it isn't held any more.
+pub fn Handle.release(mut h: Handle, id: ReqId, change: Option<Request>) -> bool {
+    let i = h.tap.held.find_index({ r => r.0 == id }) ?? return false
+    let r = h.tap.held.remove(i) catch { NotFound {} => return false }
+    shaped_send(mut h, id, if change is .Some(c) { c.clone() } else { r.1.clone() })
+    true
+}
+
+/// Forget a held request: the caller answers it.
+pub fn Handle.withhold(mut h: Handle, id: ReqId) -> bool {
+    let n = h.tap.held.len()
+    h.tap.held.retain { r => r.0 != id }
+    h.tap.held.len() < n
+}
+
+priv fn tapped_event(mut h: Handle, ev: Event) {
+    let at = clock(h)
+    match ev {
+        .Done { id, .. } | .Failed { id, .. } if id.raw >= LOCAL_ID => {}
+        .Head { id, head } => h.tap.notes.push(.Head { id, head: head.clone(), at })
+        .Data { id, bytes } => h.tap.notes.push(.Data { id, bytes: if h.tap.bodies { bytes.clone() } else { [] }, at })
+        .Done { id, bytes } => h.tap.notes.push(.Done { id, bytes: if h.tap.bodies { bytes.clone() } else { [] }, at })
+        .Failed { id, kind, message, sent, cookies } => h.tap.notes.push(.Failed { id, kind, message: message.clone(), sent: sent.clone(), cookies, at })
+        .EncodedSize { id, bytes } => h.tap.notes.push(.EncodedSize { id, bytes })
+        .WsHandshake { id, status, reason, raw } => h.tap.notes.push(.WsHandshake { id, status, reason: reason.clone(), raw: raw.clone() })
+        .WsMessage { id, text, bytes } if id != WIRE => h.tap.notes.push(.WsFrame { id, sent: false, text, bytes: bytes.clone() })
+        .WsClosed { id, .. } => h.tap.notes.push(.WsClosed(id))
+        _ => {}
+    }
+}
+
+/// `Handle.send` for the commands of a WebSocket, which automation wants to see too.
+pub fn Handle.send_socket(mut h: Handle, move c: Cmd) {
+    if !(h.tap.mode is .Off) {
+        match c {
+            .WsOpen { id, url, .. } => {
+                h.tap.notes.push(.WsOpen { id, url: url.clone() })
+                // The upgrade bypasses shaped_send. Apply the same first-
+                // matching emulation rule before DNS or a socket is opened.
+                // A failed handshake is asynchronous, like a network error.
+                for rule in h.tap.conditions.rules {
+                    if rule.pattern != "" && !route_match(rule.pattern,url) { continue }
+                    if rule.offline {
+                        h.tap.gate.ready.push(.WsClosed { id,code:1006,reason:"",clean:false })
+                        return
+                    }
+                    break
+                }
+            }
+            .WsSend { id, text, bytes } => h.tap.notes.push(.WsFrame { id, sent: true, text, bytes: bytes.clone() })
+            _ => {}
+        }
+    }
+    h.send(move c)
+}
+
+/// Continue a load the page offered to a service worker which declined it.
+/// Keep its original request id and the normal automation policy.
+pub fn Handle.resume_request(mut h:Handle,id:ReqId,move req:Request) {
+    if h.tap.disable_cache { req.cache = .NoStore }
+    if h.tap.mode is .Off { h.send(.Start {id,req:move req}) }
+    else { tapped_start(mut h,id,move req) }
+}
+pub fn Handle.observe_local(mut h:Handle, ev:Event) {
+    if !(h.tap.mode is .Off) { tapped_event(mut h,ev) }
+}

@@ -1,0 +1,50 @@
+namespace paint
+
+test "image slices replace a transparent border and omit or fill the center" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    d.append(d.root,h)
+    let n = d.create_element("div")
+    d.append(h,n)
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media {})
+    for fill in ["","fill"] {
+        d.set_attr(n,base.atom.STYLE,"width:40px;height:20px;border:6px solid transparent;border-image:linear-gradient(red,blue) 2 ${fill}")
+        let st = e.style_all(mut d)
+        let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:60.0,h:40.0 } })
+        let bm = render(t,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,60.0,40.0) })
+        assert pixel(bm,20,2).b < 32 && pixel(bm,20,30).r < 32
+        assert pixel(bm,3,14).g == 0
+        assert (pixel(bm,20,15) == base.WHITE) == (fill == "")
+    }
+}
+
+test "border repeat centers its first tile, round fits and space separates" {
+    let a = strip(51.0,20.0,css.kw.REPEAT)
+    assert a.start == -4.5 && a.count == 3 && a.size == 20.0
+    let b = strip(51.0,20.0,css.kw.ROUND)
+    assert b.start == 0.0 && b.count == 3 && b.size == 17.0
+    let c = strip(52.0,20.0,css.kw.SPACE)
+    assert c.start == 4.0 && c.count == 2 && c.step == 24.0
+}
+
+test "inline border pieces resolve the fragment style, not an anonymous box sentinel" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    d.append(d.root,h)
+    let n = d.create_element("span")
+    d.append(h,n)
+    let text = d.create_text("one two")
+    d.append(n,text)
+    d.set_attr(n,base.atom.STYLE,"border:4px solid red;border-image:linear-gradient(blue,blue) 1")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:90.0,h:50.0 } })
+    let bm = render(t,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,90.0,50.0) })
+    let blue = false
+    for i in 0..bm.px.len()/4 {
+        if bm.px[i*4] == 0 && bm.px[i*4+2] == 255 { blue = true }
+    }
+    assert blue
+}

@@ -1,0 +1,120 @@
+namespace css
+
+/// The basic-shape functions share a grammar across shape-outside, clip-path
+/// and offset-path. Keep the flat argument list used by the shape consumers.
+priv fn basic_shape_args(s: Src, name: u16, start: u32, stop: u32, d: u32) -> Option<Vec<Val>> {
+    let i = start
+    skip_ws(s, mut i, stop)
+    let args = match name {
+        kw.CIRCLE | kw.ELLIPSE => round_shape(s, name, mut i, stop, d)?
+        kw.POLYGON => polygon_points(s, mut i, stop, d)?
+        _ => shape_rectangle(s, name, mut i, stop, d)?
+    }
+    skip_ws(s, mut i, stop)
+    if i != stop { return .None }
+    .Some(move args)
+}
+
+priv fn shape_word(s: Src, i: u32, stop: u32) -> u16 {
+    if i < stop && s.toks[i].kind is .Ident { tok_kw(s, i) } else { 0 }
+}
+
+priv fn round_shape(s: Src, name: u16, mut i: u32, stop: u32, d: u32) -> Option<Vec<Val>> {
+    let args: Vec<Val> = []
+    if i < stop && shape_word(s, i, stop) != kw.AT {
+        // An ellipse takes both radii or neither.
+        let count: u32 = if name == kw.CIRCLE { 1 } else { 2 }
+        let defaults = true
+        for j in 0..count {
+            if i == stop { return .None }
+            let k = shape_word(s, i, stop)
+            if k != kw.CLOSEST_SIDE { defaults = false }
+            if k is kw.CLOSEST_SIDE | kw.FARTHEST_SIDE | kw.CLOSEST_CORNER | kw.FARTHEST_CORNER {
+                args.push(.Kw(k))
+                i += 1
+            } else { args.push(parse_type(s, ty.LP0, mut i, stop, d)?) }
+            skip_ws(s, mut i, stop)
+        }
+        if defaults { args.clear() }
+    }
+    if shape_word(s, i, stop) == kw.AT {
+        i += 1
+        args.push(.Kw(kw.AT))
+        let .Seq(axes) = parse_pos(s, mut i, stop, 4, false, d)? else { return .None }
+        for axis in move axes {
+            match move axis { .Seq(pair) => args.append_move(move pair), item => args.push(move item) }
+        }
+    }
+    .Some(move args)
+}
+
+priv fn polygon_points(s: Src, mut i: u32, stop: u32, d: u32) -> Option<Vec<Val>> {
+    let args: Vec<Val> = []
+    let first = i
+    let fill = shape_word(s, i, stop)
+    if fill is kw.NONZERO | kw.EVENODD {
+        if fill == kw.EVENODD { args.push(.Kw(fill)) }
+        i += 1
+        skip_ws(s, mut i, stop)
+    }
+    if shape_word(s, i, stop) == kw.ROUND {
+        i += 1
+        skip_ws(s, mut i, stop)
+        if i == stop { return .None }
+        let r = parse_type(s, ty.LEN0, mut i, stop, d)?
+        if !(r is .Dim { v, .. } && v == 0.0) {
+            args.push(.Kw(kw.ROUND))
+            args.push(move r)
+        }
+    }
+    if i != first && !eat_comma(s, mut i, stop) { return .None }
+    loop {
+        if !args.is_empty() { args.push(.Comma) }
+        for j in 0..2 {
+            skip_ws(s, mut i, stop)
+            if i == stop { return .None }
+            args.push(parse_type(s, ty.LP, mut i, stop, d)?)
+        }
+        if !eat_comma(s, mut i, stop) { break }
+    }
+    .Some(move args)
+}
+
+/// Elide redundant left, bottom and right entries, in that order.
+priv fn compact_sides(mut xs: Vec<Val>) {
+    if xs.len() == 4 && xs[3] == xs[1] { xs.truncate(3) }
+    if xs.len() == 3 && xs[2] == xs[0] { xs.truncate(2) }
+    if xs.len() == 2 && xs[1] == xs[0] { xs.truncate(1) }
+}
+
+priv fn shape_rectangle(s: Src, name: u16, mut i: u32, stop: u32, d: u32) -> Option<Vec<Val>> {
+    let args: Vec<Val> = []
+    while i < stop && args.len() < 4 && shape_word(s, i, stop) != kw.ROUND {
+        let kind = if name == kw.XYWH && args.len() >= 2 { ty.LP0 } else { ty.LP }
+        args.push(parse_type(s, kind, mut i, stop, d)?)
+        skip_ws(s, mut i, stop)
+    }
+    if args.is_empty() || name == kw.XYWH && args.len() != 4 { return .None }
+    if name == kw.INSET { compact_sides(mut args) }
+    if shape_word(s, i, stop) == kw.ROUND {
+        i += 1
+        skip_ws(s, mut i, stop)
+        let x = quad(s, 0, mut i, stop, true)?
+        compact_sides(mut x)
+        let y: Vec<Val> = []
+        if i < stop && is_delim(s, i, '/') {
+            i += 1
+            skip_ws(s, mut i, stop)
+            y = quad(s, 0, mut i, stop, true)?
+            compact_sides(mut y)
+            if y == x { y.clear() }
+        }
+        args.push(.Kw(kw.ROUND))
+        args.append_move(move x)
+        if !y.is_empty() {
+            args.push(.Slash)
+            args.append_move(move y)
+        }
+    }
+    .Some(move args)
+}

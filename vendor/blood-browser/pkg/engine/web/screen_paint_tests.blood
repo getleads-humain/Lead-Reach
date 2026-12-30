@@ -1,0 +1,20 @@
+namespace web
+
+test "page painting uses RGB subpixels only for explicitly selected opaque screen output" {
+    let area = base.Rect { x:20.0,y:30.0,w:40.0,h:50.0 }
+    let opts = screen_paint(area,1.0,base.WHITE,false)
+    assert !opts.lcd
+    assert opts.clip == area
+    assert screen_paint(area,1.0,base.WHITE,false,true).lcd
+    assert !screen_paint(area,1.0,base.TRANSPARENT,false,true).lcd
+    assert !screen_paint(area,1.0,base.WHITE,true,true).lcd
+}
+
+test "selector screenshots follow transforms on the target and its ancestors" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { width:160.0,height:64.0,scripts:true,visuals:false })
+    defer p.close()
+    p.host.set_content("<!doctype html><body style='margin:0;background:red'><div style='transform:translateX(20px)'><div id=card style='width:48px;height:24px;background:blue;transform:translateX(60px)'></div></div>","https://example.test/")
+    let shot = p.screenshot(ShotOptions { selector:"#card" })?
+    assert shot.w == 48 && shot.h == 24
+    assert shot.px[0] == 0 && shot.px[1] == 0 && shot.px[2] == 255
+}

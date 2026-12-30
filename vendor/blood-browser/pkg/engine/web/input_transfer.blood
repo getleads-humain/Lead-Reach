@@ -1,0 +1,227 @@
+namespace web
+
+/// A drag carries the same list from dragstart to drop. Only the source
+/// can write it, and intermediate dragover handlers can see types, not data.
+pub struct DataTransfer {
+    pub effect: str = "none"
+    pub allowed: str = "none"
+    pub items: js.Value = js.NULL
+    pub image: base.NodeId = base.NO_NODE
+    pub offset_x: i32 = 0
+    pub offset_y: i32 = 0
+}
+pub struct DataTransferItemList {
+    pub entries: Vec<js.Value> = []
+    pub types: js.Value = js.UNDEFINED
+    pub files: js.Value = js.NULL
+    pub writable: bool = true
+    pub protected: bool = false
+}
+pub struct DataTransferItem {
+    pub mime: str = ""
+    pub text: str = ""
+    pub file: js.Value = js.NULL
+    pub owner: js.Value = js.NULL
+}
+
+pub fn DataTransfer.trace(t: DataTransfer, mut m: Trace) { m.value(t.items) }
+pub fn DataTransferItemList.trace(l: DataTransferItemList, mut m: Trace) {
+    m.value(l.files)
+    m.value(l.types)
+    for v in l.entries { m.value(v) }
+}
+pub fn DataTransferItem.trace(i: DataTransferItem, mut m: Trace) { m.value(i.file); m.value(i.owner) }
+
+pub fn DataTransfer_new(mut rt: js.Runtime) -> Handle {
+    let list = add_file_list(mut rt, FileList {})
+    let files = wrap_file_list(mut rt, list)
+    let l = add_data_transfer_item_list(mut rt, DataTransferItemList { files })
+    let items = wrap_data_transfer_item_list(mut rt, l)
+    add_data_transfer(mut rt, DataTransfer { items })
+}
+pub fn DataTransfer_drop_effect(rt: js.Runtime, this: Handle) -> str {
+    let v = rt.host.slots.data_transfer.at[this.ix].effect.clone()
+    if v == "" { "none" } else { v }
+}
+pub fn DataTransfer_set_drop_effect(mut rt: js.Runtime, this: Handle, v: str) {
+    if v is "none" | "copy" | "link" | "move" { rt.host.slots.data_transfer.at[this.ix].effect = base.own(v) }
+}
+pub fn DataTransfer_effect_allowed(rt: js.Runtime, this: Handle) -> str { rt.host.slots.data_transfer.at[this.ix].allowed.clone() }
+pub fn DataTransfer_set_effect_allowed(mut rt: js.Runtime, this: Handle, v: str) {
+    if v is "none" | "copy" | "link" | "move" | "copyLink" | "copyMove" | "linkMove" | "all" | "uninitialized" {
+        rt.host.slots.data_transfer.at[this.ix].allowed = base.own(v)
+    }
+}
+pub fn DataTransfer_items(rt: js.Runtime, this: Handle) -> Handle {
+    Handle { ix: unwrap(rt, rt.host.slots.data_transfer.at[this.ix].items).ix }
+}
+pub fn DataTransfer_files(rt: js.Runtime, this: Handle) -> js.Value {
+    let list = DataTransfer_items(rt, this)
+    rt.host.slots.data_transfer_item_list.at[list.ix].files
+}
+pub fn DataTransferItemList_length(rt: js.Runtime, this: Handle) -> u32 {
+    rt.host.slots.data_transfer_item_list.at[this.ix].entries.len().to_u32()
+}
+pub fn DataTransferItemList_indexed_get(rt: js.Runtime, this: Handle, i: u32) -> js.Value {
+    rt.host.slots.data_transfer_item_list.at[this.ix].entries.get(i.to_u64()) ?? js.EMPTY
+}
+pub fn DataTransferItem_kind(rt: js.Runtime, this: Handle) -> str {
+    if rt.host.slots.data_transfer_item.at[this.ix].owner.is_null() { return "" }
+    if rt.host.slots.data_transfer_item.at[this.ix].file.is_null() { "string" } else { "file" }
+}
+pub fn DataTransferItem_type(rt: js.Runtime, this: Handle) -> str { rt.host.slots.data_transfer_item.at[this.ix].mime.clone() }
+pub fn DataTransferItem_get_as_file(rt: js.Runtime, this: Handle) -> js.Value {
+    let item: view DataTransferItem = rt.host.slots.data_transfer_item.at[this.ix]
+    let owner = unwrap(rt, item.owner)
+    if owner.is_none() || rt.host.slots.data_transfer_item_list.at[owner.ix].protected { return js.NULL }
+    item.file
+}
+
+priv fn transfer_mime(s: str) -> str {
+    let t = lower(s.trim_view())
+    if t.starts_with("text/uri-list;") { return "text/uri-list" }
+    if t == "text" { return "text/plain" }
+    if t == "url" { return "text/uri-list" }
+    t
+}
+
+priv fn transfer_find(rt: js.Runtime, list: Handle, mime: str) -> Option<(u32, u32)> {
+    let entries: [js.Value] = rt.host.slots.data_transfer_item_list.at[list.ix].entries
+    for i in 0..entries.len() {
+        let ix = unwrap(rt, entries[i]).ix
+        let item: view DataTransferItem = rt.host.slots.data_transfer_item.at[ix]
+        if item.file.is_null() && item.mime == mime { return .Some((i.to_u32(), ix)) }
+    }
+    .None
+}
+
+priv fn transfer_types(rt: js.Runtime, this: Handle) -> Vec<str> {
+    let list = DataTransfer_items(rt, this)
+    let types: Vec<str> = []
+    let files = false
+    for v in rt.host.slots.data_transfer_item_list.at[list.ix].entries {
+        let item: view DataTransferItem = rt.host.slots.data_transfer_item.at[unwrap(rt, v).ix]
+        if item.file.is_object() { files = true } else { types.push(item.mime.clone()) }
+    }
+    if files { types.push("Files") }
+    types
+}
+pub fn DataTransfer_types(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let list = DataTransfer_items(rt, this)
+    let cached = rt.host.slots.data_transfer_item_list.at[list.ix].types
+    if cached.is_object() { return cached }
+    let names = transfer_types(rt, this)
+    let out: Vec<js.Value> = []
+    for name in names { out.push(rt.str(name)) }
+    let array = web.bind.array(mut rt, move out, true)
+    rt.host.slots.data_transfer_item_list.at[list.ix].types = array
+    array
+}
+pub fn DataTransfer_get_data(rt: js.Runtime, this: Handle, format: str) -> str {
+    let list = DataTransfer_items(rt, this)
+    if rt.host.slots.data_transfer_item_list.at[list.ix].protected { return "" }
+    let .Some((_, i)) = transfer_find(rt, list, transfer_mime(format)) else { return "" }
+    let text: view str = rt.host.slots.data_transfer_item.at[i].text
+    if lower(format.trim_view()) != "url" { return base.own(text) }
+    for line in text.lines() {
+        if !line.is_empty() && !line.starts_with("#") { return line.trim() }
+    }
+    ""
+}
+pub fn DataTransfer_set_data(mut rt: js.Runtime, this: Handle, format: str, data: str) fails { js.Throw } {
+    let list = DataTransfer_items(rt, this)
+    if !rt.host.slots.data_transfer_item_list.at[list.ix].writable { return }
+    let mime = transfer_mime(format)
+    if transfer_find(rt, list, mime) is .Some((pos, _)) { DataTransferItemList_remove(mut rt, list, pos)? }
+    let _ = DataTransferItemList_add(mut rt, list, data, mime)?
+}
+pub fn DataTransfer_clear_data(mut rt: js.Runtime, this: Handle, format: Option<str>) fails { js.Throw } {
+    let list = DataTransfer_items(rt, this)
+    if !rt.host.slots.data_transfer_item_list.at[list.ix].writable { return }
+    if format is .Some(s) {
+        if transfer_find(rt, list, transfer_mime(s)) is .Some((i, _)) { DataTransferItemList_remove(mut rt, list, i)? }
+        return
+    }
+    let i = DataTransferItemList_length(rt, list)
+    while i != 0 {
+        i -= 1
+        let item = DataTransferItemList_indexed_get(rt, list, i)
+        if rt.host.slots.data_transfer_item.at[unwrap(rt, item).ix].file.is_null() { DataTransferItemList_remove(mut rt, list, i)? }
+    }
+}
+pub fn DataTransferItemList_add(mut rt: js.Runtime, this: Handle, text: str, format: str) -> Handle fails { js.Throw } {
+    if !rt.host.slots.data_transfer_item_list.at[this.ix].writable { return NO_HANDLE }
+    let mime = lower(format)
+    if transfer_find(rt, this, mime).is_some() { fail dom_error(mut rt, "NotSupportedError", "Duplicate data type") }
+    let owner = wrap_data_transfer_item_list(mut rt, this)
+    let item = add_data_transfer_item(mut rt, DataTransferItem { mime, text: base.own(text), owner })
+    let v = wrap_data_transfer_item(mut rt, item)
+    rt.host.slots.data_transfer_item_list.at[this.ix].types = js.UNDEFINED
+    rt.host.slots.data_transfer_item_list.at[this.ix].entries.push(v)
+    item
+}
+pub fn DataTransferItemList_add_2(mut rt: js.Runtime, this: Handle, file: Handle) -> Handle {
+    if !rt.host.slots.data_transfer_item_list.at[this.ix].writable { return NO_HANDLE }
+    let mime = Blob_type(rt, file)
+    let f = wrap_blob(mut rt, file)
+    let owner = wrap_data_transfer_item_list(mut rt, this)
+    let item = add_data_transfer_item(mut rt, DataTransferItem { mime, file: f, owner })
+    let v = wrap_data_transfer_item(mut rt, item)
+    rt.host.slots.data_transfer_item_list.at[this.ix].types = js.UNDEFINED
+    rt.host.slots.data_transfer_item_list.at[this.ix].entries.push(v)
+    let files = unwrap(rt, rt.host.slots.data_transfer_item_list.at[this.ix].files)
+    rt.host.slots.file_list.at[files.ix].files.push(f)
+    item
+}
+pub fn DataTransferItemList_remove(mut rt: js.Runtime, this: Handle, i: u32) fails { js.Throw } {
+    if !rt.host.slots.data_transfer_item_list.at[this.ix].writable { fail dom_error(mut rt, "InvalidStateError", "Read-only drag store") }
+    let v = rt.host.slots.data_transfer_item_list.at[this.ix].entries.remove(i.to_u64()) catch { NotFound {} => return }
+    let ix = unwrap(rt, v).ix
+    rt.host.slots.data_transfer_item_list.at[this.ix].types = js.UNDEFINED
+    let f = rt.host.slots.data_transfer_item.at[ix].file
+    rt.host.slots.data_transfer_item.at[ix] = DataTransferItem {}
+    if f.is_object() {
+        let files = unwrap(rt, rt.host.slots.data_transfer_item_list.at[this.ix].files)
+        for j in 0..rt.host.slots.file_list.at[files.ix].files.len() {
+            if rt.host.slots.file_list.at[files.ix].files[j] == f {
+                let _ = try rt.host.slots.file_list.at[files.ix].files.remove(j)
+                break
+            }
+        }
+    }
+}
+pub fn DataTransferItemList_clear(mut rt: js.Runtime, this: Handle) {
+    if !rt.host.slots.data_transfer_item_list.at[this.ix].writable { return }
+    if DataTransferItemList_length(rt, this) == 0 { return }
+    rt.host.slots.data_transfer_item_list.at[this.ix].types = js.UNDEFINED
+    let entries = std.mem.take(mut rt.host.slots.data_transfer_item_list.at[this.ix].entries)
+    for v in entries {
+        let ix = unwrap(rt, v).ix
+        rt.host.slots.data_transfer_item.at[ix] = DataTransferItem {}
+    }
+    let files = unwrap(rt, rt.host.slots.data_transfer_item_list.at[this.ix].files)
+    rt.host.slots.file_list.at[files.ix].files.clear()
+}
+
+pub fn DataTransfer_set_drag_image(mut rt: js.Runtime, this: Handle, image: base.NodeId, x: i32, y: i32) {
+    let list = DataTransfer_items(rt, this)
+    if !rt.host.slots.data_transfer_item_list.at[list.ix].writable { return }
+    rt.host.slots.data_transfer.at[this.ix].image = image
+    rt.host.slots.data_transfer.at[this.ix].offset_x = x
+    rt.host.slots.data_transfer.at[this.ix].offset_y = y
+}
+
+pub fn DataTransferItem_get_as_string(mut rt: js.Runtime, this: Handle, callback: js.Value) {
+    if !rt.is_callable(callback) { return }
+    let item: view DataTransferItem = rt.host.slots.data_transfer_item.at[this.ix]
+    let owner = unwrap(rt, item.owner)
+    if item.file.is_object() || owner.is_none() || rt.host.slots.data_transfer_item_list.at[owner.ix].protected { return }
+    let content = item.text.clone()
+    let text = rt.str(content)
+    let fn_root = rt.root(callback)
+    let data = rt.root(text)
+    rt.host.scheduler.next = rt.host.scheduler.next.wrapping_add(1)
+    let handle = rt.host.scheduler.next
+    rt.host.view.scripts.callbacks.insert(handle, Timer { cause: rt.host.cause, fn_root, args: [data], repeat: false, kind: .Transfer })
+    rt.host.schedule(.Transfer, handle, 0, false)
+}

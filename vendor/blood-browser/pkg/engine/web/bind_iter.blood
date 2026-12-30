@@ -1,0 +1,100 @@
+namespace web.bind
+
+/// State slots: target, position, table row with low bits selecting entries/keys/values.
+priv const PAIR: u32 = 0x574542
+pub fn iter_ref(rt: js.Runtime, a: js.Args) -> web.Ref { web.unwrap(rt, rt.this(a)) }
+pub fn iter_node(rt: js.Runtime, a: js.Args) -> base.NodeId { iter_ref(rt, a).as_node() }
+pub fn iter_slot(rt: js.Runtime, a: js.Args) -> web.Handle { web.Handle { ix: iter_ref(rt, a).ix } }
+pub fn iter_index(rt: js.Runtime, a: js.Args) -> u32 { rt.arg(a, 0).ix() }
+pub fn iter_pair(mut rt: js.Runtime, k: js.Value, v: js.Value) {
+    rt.ret = k
+    rt.desc = js.Desc.data(v, 0)
+}
+pub fn iter_done(mut rt: js.Runtime) { rt.ret = js.EMPTY }
+
+priv fn pair(mut rt: js.Runtime, row: u32, owner: js.Value, pos: u32) -> bool fails { js.Throw } {
+    let id = web.PAIR_ITERS[row].native
+    let top = rt.top
+    defer { rt.top = top }
+    let _ = rt.push(js.UNDEFINED)
+    let _ = rt.push(owner)
+    let at = rt.push(js.Value.raw(pos.to_u64()))
+    let call = web.module_fn(id >> 16).f
+    if !call(mut rt, id & 65535, at, 1) { fail js.Throw { v: rt.exc } }
+    rt.ret != js.EMPTY
+}
+
+pub fn call_iter(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base, argc }
+    rt.ret = iterate(mut rt, a, id) catch { js.Throw { v } => { return rt.threw(v) } }
+    true
+}
+
+priv fn iterate(mut rt: js.Runtime, a: js.Args, id: u32) -> js.Value fails { js.Throw } {
+    let owner = rt.this(a)
+    if id == 65535 {
+        if !rt.is_state(owner, PAIR) { fail rt.type_error("Illegal iterator receiver") }
+        let target = rt.hidden(owner, 1)
+        let i = rt.hidden(owner, 2).ix()
+        let k = rt.hidden(owner, 3).ix()
+        let done = !target.is_object() || !pair(mut rt, k >> 3, target, i)?
+        let value = js.UNDEFINED
+        if done {
+            rt.set_hidden(owner, 1, js.UNDEFINED)
+        } else {
+            let key = rt.ret
+            let item = rt.desc.value
+            value = match k & 7 { 1 => key, 2 => item, _ => rt.new_array([key, item]) }
+            if i == 0xffffffff { rt.set_hidden(owner, 1, js.UNDEFINED) }
+            else { rt.set_hidden(owner, 2, js.Value.raw(i.to_u64() + 1)) }
+        }
+        return rt.iter_result(value, done)
+    }
+    if id == 65533 {
+        // Generic Array.prototype.forEach until installed by the JS builtins.
+        let o = rt.to_object(owner)?
+        let len = rt.length_of(o)?
+        let f = rt.arg(a, 0)
+        let cb = to_callback(mut rt, f)?
+        let receiver = rt.arg(a, 1)
+        for i in 0..len {
+            if i & 1023 == 0 { rt.poll()? }
+            let key = rt.key_at(i)
+            if !rt.has(o, key)? { continue }
+            let v = rt.get(o, key)?
+            let _ = rt.call(cb, receiver, [v, js.Value.uint(i), o])?
+        }
+        return js.UNDEFINED
+    }
+    let cls = web.PAIR_ITERS[id >> 3].cls
+    let r = web.unwrap(rt, owner)
+    let current = r.cls
+    while current != 0 && current != cls { current = web.IFACES[current].parent }
+    if current == 0 { fail rt.type_error("Illegal invocation") }
+    if id & 7 == 3 {
+        let f = rt.arg(a, 0)
+        let cb = to_callback(mut rt, f)?
+        let receiver = rt.arg(a, 1)
+        let i: u32 = 0
+        while pair(mut rt, id >> 3, owner, i)? {
+            let key = rt.ret
+            let v = rt.desc.value
+            let _ = rt.call(cb, receiver, [v, key, owner])?
+            if i == 0xffffffff { break }
+            i += 1
+        }
+        return js.UNDEFINED
+    }
+    web.sync_world(mut rt)
+    let proto = rt.host.bindings.iterators[id >> 3]
+    if !proto.is_object() {
+        proto = rt.new_object_with(rt.proto(js.P_ITERATOR), js.CLASS_OBJECT, 0)
+        let m = rt.host.bindings.modules[3]
+        let next = rt.new_native(m, 65535, "next", 0)
+        rt.define(proto, js.sym.NEXT, next)
+        rt.set_tag(proto, "${web.IFACES[cls].name} Iterator")
+        rt.host.bindings.iterators[id >> 3] = proto
+        let _ = rt.root(proto)
+    }
+    rt.new_state_object(proto, PAIR, [owner, js.Value.raw(0), js.Value.raw(id.to_u64())])
+}

@@ -1,0 +1,51 @@
+namespace extract
+
+/// One page with everything the extractors ask a style for, each in a way that changes what they write.
+const READER_PAGE: str = """
+    <body><h1>Title</h1><p>Plain <span class=up>upper</span> <span class=gone>gone</span><span class=inv>unseen</span> <span class=sr>for readers</span> end</p>
+    <div class=row><span>one</span><span>two</span></div><div class=fl><b>left</b></div><b class=blk>block</b><b class=blk>block too</b>
+    <pre>a
+      b</pre><div class=pre>line one
+    line two</div>
+    <table class=line><tr><td>One<td>Two<td>Three</table><table><tr><td>Left<td>Right</table>
+    <table class=log><tr><td>Up<td>Down</table><table><tr><th>Name<th class=r>Price<tr><td>Lamp<td class=r>9<tr><td>Chair<td class=r>7</table>
+    <p><i class=icon aria-hidden=true>arrow_forward</i>Next <span aria-hidden=true>$19.99</span></p>
+    <div class=cv><p>skipped</p></div><div class=var>by variable</div><div class=wide>narrow only</div><details><summary>More</summary><p>inside</p></details>
+    <dl><dt>Size<dd>L</dl><a href=/x class=blk>card <span class=low>LINK</span></a><p class=end>bottom</p><div class=vert>upright</div></body>
+    """
+const READER_CSS: str = """
+    :root{--off:none;--line:1px solid} body{color:#222;margin:0;font:16px/1.4 serif} h1{margin:1em;color:red} .up{text-transform:uppercase} .low{text-transform:lowercase}
+    .gone{display:none} .inv{visibility:hidden} .sr{position:absolute;overflow:hidden;width:1px;height:1px} .row{display:flex;gap:9px} .fl{float:left;padding:3px}
+    .blk{display:block;background:blue} .pre{white-space:pre-wrap} .line td{border-bottom:var(--line)} .log td{border-block-end:2px dotted} .r{text-align:right}
+    .icon{font-family:'Theme Icons'} .cv{content-visibility:hidden} .var{display:var(--off)} @media (min-width:300px){.wide{display:none}} .end{outline:1px solid;z-index:3}
+    .vert{writing-mode:vertical-rl;position:absolute;overflow:hidden;block-size:1px}
+    """
+
+/// The document's styles under `sheet`, after checking that the extractors write the same from styles made for them alone
+/// (css/reader.blood). Use it in every test of this package that needs styles: a property nobody told `css.reader_long` about
+/// fails here instead of on the pages of whoever turns scripts off.
+priv fn styled(mut d: dom.Document, sheet: str) -> css.Styles {
+    let full = css.Engine.new(css.Media {})
+    full.set_sheets([css.parse_sheet(sheet, "")])
+    let a = full.style_all(mut d)
+    let lean = css.Engine.new(css.Media {})
+    lean.reader = true
+    lean.inline_vars = css.inline_vars(d)
+    lean.set_sheets([css.parse_reader_sheet(sheet, "", .No)])
+    let b = lean.style_all(mut d)
+    let o = Options {}
+    assert markdown(d, .Some(a), o) == markdown(d, .Some(b), o)
+    assert text(d, .Some(a), o) == text(d, .Some(b), o)
+    assert std.json.encode<Vec<Link>>(links(d, .Some(a), o)) == std.json.encode<Vec<Link>>(links(d, .Some(b), o))
+    assert tables(d, .Some(a), .Json) == tables(d, .Some(b), .Json)
+    a
+}
+
+test "the extractors write the same from styles made for them alone as from whole ones" {
+    let d = page(READER_PAGE)
+    let a = styled(mut d, READER_CSS)
+    let whole = markdown(d, .Some(a), Options {})
+    // The page does show what it's for: without the rules for one thing it would read otherwise.
+    assert whole.contains("| One | Two | Three |") && whole.contains("| Up | Down |") && !whole.contains("| Left")
+    assert text(d, .Some(a), Options {}).contains("UPPER") && !whole.contains("gone") && !whole.contains("arrow_forward") && !whole.contains("by variable")
+}

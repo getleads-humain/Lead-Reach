@@ -1,0 +1,607 @@
+namespace css
+
+priv fn inherited(st: Styles, parent: u32, p: u16) -> Option<Val> {
+    let i = parent
+    while i != NO_STYLE {
+        let r = st.resolved[i]
+        if read_field(r.props, p) is .Some(v) { return .Some(v.to_owned()) }
+        if PROP_FLAGS[p] & 1 == 0 { break }
+        i = r.parent
+    }
+    .None
+}
+priv fn initial_value(id: u16) -> Val {
+    let p = physical_like(id)
+    if p == prop.BORDER_IMAGE_OUTSET { return Val.Num(0.0) }
+    if p is prop.BORDER_TOP_WIDTH | prop.BORDER_RIGHT_WIDTH | prop.BORDER_BOTTOM_WIDTH | prop.BORDER_LEFT_WIDTH { return Val.Kw(kw.MEDIUM) }
+    if p != prop.BACKGROUND_COLOR && p != prop.COLOR && PROP_NAMES[p].ends_with("-color") { return Val.Kw(kw.CURRENTCOLOR) }
+    let s = tokenize(PROP_INITIAL[p])
+    parse_longhand(s, p, 0, end_of(s)) ?? Val.Raw(PROP_INITIAL[p].clone())
+}
+/// The initial value as text is laid out with it.
+priv fn starting_value(p: u16) -> Val {
+    if p == prop.FONT_FAMILY { Val.Commas([Val.Str(base.own(STANDARD_FAMILY))]) } else { initial_value(p) }
+}
+priv fn line_px(t: TextStyle) -> f32 {
+    match t.line_height { .Normal => t.size * 1.2, .Number(v) => v * t.size, .Px(v) => v }
+}
+priv fn font_px(v: Val, size: f32) -> f32 {
+    match key(v) {
+        kw.XX_SMALL => 9.0
+        kw.X_SMALL => 10.0
+        kw.SMALL => 13.0
+        kw.MEDIUM => 16.0
+        kw.LARGE => 18.0
+        kw.X_LARGE => 24.0
+        kw.XX_LARGE => 32.0
+        kw.XXX_LARGE | kw.WEBKIT_XXX_LARGE => 48.0
+        kw.LARGER => size * 1.2
+        kw.SMALLER => size / 1.2
+        _ => std.num.clamp(scalar(v), 0.0, 100000.0)
+    }
+}
+priv fn fixed_default(t: TextStyle) -> bool {
+    t.families.len() == 1 && t.families[0] == "monospace"
+}
+
+/// Until font metrics are available at computed-value time, use the
+/// first generic family for the ch estimate. A named face followed by a
+/// monospace fallback does not change the default font-size table.
+priv fn mono_units(t: TextStyle) -> bool {
+    for name in t.families {
+        if name == "monospace" || name == "ui-monospace" { return true }
+        if name == "sans-serif" || name == "serif" || name == "system-ui" ||
+            name == "ui-sans-serif" || name == "ui-serif" { return false }
+    }
+    false
+}
+
+/// Absolute size keywords use a different table for the fixed-width default.
+priv fn fixed_keyword(k: u16) -> f32 {
+    match k {
+        kw.XX_SMALL | kw.X_SMALL => 9.0
+        kw.SMALL => 10.0
+        kw.MEDIUM => 13.0
+        kw.LARGE => 16.0
+        kw.X_LARGE => 20.0
+        kw.XX_LARGE => 26.0
+        kw.XXX_LARGE | kw.WEBKIT_XXX_LARGE => 40.0
+        _ => 0.0
+    }
+}
+
+/// Dots, circles and the like above or beside letters (css-text-decor 3.1).
+priv fn emphasis_mark(v: Val, vertical: bool) -> str {
+    if v is .Str(mark) { return mark.clone() }
+    let open = false
+    let shape = kw.NONE
+    let words: Vec<Val> = if v is .Seq(xs) { xs.clone() } else { [v.clone()] }
+    for word in words {
+        if word is .Kw(k) {
+            match k {
+                kw.NONE => return ""
+                kw.OPEN => open = true
+                kw.FILLED => {}
+                _ => shape = k
+            }
+        }
+    }
+    if shape == kw.NONE { shape = if vertical { kw.SESAME } else { kw.DOT } }
+    base.own(match shape {
+        kw.DOT => if open { "\u{25E6}" } else { "\u{2022}" }
+        kw.DOUBLE_CIRCLE => if open { "\u{25CE}" } else { "\u{25C9}" }
+        kw.TRIANGLE => if open { "\u{25B3}" } else { "\u{25B2}" }
+        kw.SESAME => if open { "\u{FE46}" } else { "\u{FE45}" }
+        _ => if open { "\u{25CB}" } else { "\u{25CF}" }
+    })
+}
+
+priv fn apply_text(mut st: Styles, mut t: TextStyle, p: u16, v: Val, dark: bool) {
+    let k = key(v)
+    let x = scalar(v)
+    match p {
+        prop.PRINT_COLOR_ADJUST => t.print_exact = k == kw.EXACT
+        prop.TEXT_DECORATION_SKIP_INK => t.skip_ink = k != kw.NONE
+        prop.TEXT_SHADOW => t.shadows = shadows(v, ColorCtx { dark, cur: Paint { c: t.color } })
+        prop.LIST_STYLE_IMAGE => t.list_image = image_value(mut st, v, ColorCtx { dark, cur: Paint { c: t.color } })
+        prop.COLOR => t.color = resolve_color(v, ColorCtx { dark, cur: Paint { c: t.color } }).c
+        prop.FONT_SIZE => t.size = font_px(v, t.size)
+        prop.FONT_SIZE_ADJUST => {
+            t.adjust_metric = if k is kw.CAP_HEIGHT | kw.CH_WIDTH | kw.IC_WIDTH | kw.IC_HEIGHT { k } else { kw.EX_HEIGHT }
+            let value = if v is .Seq(xs) && xs.len() >= 2 { pick(v,1) } else { pick(v,0) }
+            t.adjust_ratio = if key(value) == kw.NONE { -1.0 } else if key(value) == kw.FROM_FONT { -2.0 } else { scalar(value) }
+        }
+        prop.FONT_WEIGHT => t.weight = match k {
+            kw.BOLD => 700
+            kw.NORMAL => 400
+            kw.BOLDER => if t.weight < 350 { 400 } else if t.weight < 550 { 700 } else { 900 }
+            kw.LIGHTER => if t.weight < 550 { 100 } else if t.weight < 750 { 400 } else { 700 }
+            _ => std.num.clamp(x, 1.0, 1000.0).to_u16()
+        }
+        prop.FONT_STYLE => t.slant = if k == kw.ITALIC { .Italic } else if k == kw.OBLIQUE { .Oblique } else { .Normal }
+        prop.FONT_STRETCH => t.stretch = stretch_value(v)
+        prop.FONT_FAMILY => {
+            if v is .Commas(xs) {
+                t.families.clear()
+                for f in xs {
+                    if f is .Str(name) { t.families.push(name.clone()) } else if f is .Ident(name) { t.families.push(name.clone()) }
+                    else { t.families.push(val_text(f)) }
+                }
+            }
+        }
+        prop.LINE_HEIGHT => t.line_height = if k == kw.NORMAL { .Normal } else if v is .Num(_) { .Number(x) } else { .Px(x) }
+        prop.DIRECTION => t.direction = as_direction(k)
+        prop.TEXT_ORIENTATION => t.orientation = match k { kw.UPRIGHT => .Upright, kw.SIDEWAYS | kw.SIDEWAYS_RIGHT => .Sideways, _ => .Mixed }
+        prop.WRITING_MODE => t.writing_mode = as_writingmode(k)
+        prop.TEXT_ALIGN => t.align = as_textalign(k)
+        prop.TEXT_ALIGN_LAST => t.align_last = as_textalign(k)
+        prop.TEXT_INDENT => t.indent = length(mut st, pick(v, 0))
+        prop.TEXT_TRANSFORM => t.transform = as_texttransform(k)
+        prop.WORD_BREAK => t.word_break = as_wordbreak(k)
+        prop.OVERFLOW_WRAP => t.overflow_wrap = as_overflowwrap(k)
+        prop.HYPHENS => t.hyphens_auto = k == kw.AUTO
+        prop.RUBY_OVERHANG => t.ruby_apart = k != kw.AUTO
+        prop.TAB_SIZE => { t.tab_size = x; t.tab_size_px = !(v is .Num(_)) }
+        prop.LETTER_SPACING => {
+            t.relative_spacing = if v is .Dim { u: .Pct, .. } | .Calc(_) { .Some(length(mut st, v)) } else { .None }
+            t.letter_spacing = x
+        }
+        prop.WORD_SPACING => t.word_spacing = x
+        prop.VISIBILITY => t.visibility = as_visibility(k)
+        prop.LIST_STYLE_TYPE => t.list_type = list_type(mut st, v)
+        prop.LIST_STYLE_POSITION => t.list_inside = k == kw.INSIDE
+        prop.BORDER_COLLAPSE => t.border_collapse = as_bordercollapse(k)
+        prop.WEBKIT_BORDER_HORIZONTAL_SPACING => t.border_spacing.w = x
+        prop.WEBKIT_BORDER_VERTICAL_SPACING => t.border_spacing.h = x
+        prop.CAPTION_SIDE => t.caption_bottom = k == kw.BOTTOM
+        prop.EMPTY_CELLS => t.empty_cells_hide = k == kw.HIDE
+        prop.FONT_VARIANT_CAPS => {
+            t.all_small = k is kw.ALL_SMALL_CAPS | kw.ALL_PETITE_CAPS
+            t.small_caps = t.all_small || k is kw.SMALL_CAPS | kw.PETITE_CAPS
+        }
+        prop.TEXT_EMPHASIS_STYLE => t.emphasis = emphasis_mark(v,!(t.writing_mode is .HorizontalTb))
+        prop.TEXT_EMPHASIS_COLOR => t.emphasis_color = if v is .Kw(w) && w == kw.CURRENTCOLOR { .None } else { .Some(resolve_color(v, ColorCtx { dark, cur: Paint { c: t.color } }).c) }
+        prop.TEXT_EMPHASIS_POSITION => {
+            t.emphasis_under = k == kw.UNDER
+            if v is .Seq(xs) { for x in xs { if x is .Kw(kw.UNDER) { t.emphasis_under = true } } }
+        }
+        prop.FONT_OPTICAL_SIZING => t.optical_sizing = k != kw.NONE
+        prop.FONT_VARIATION_SETTINGS => t.variations = font_variations(v)
+        prop.FONT_FEATURE_SETTINGS => t.features = font_features(v)
+        prop.WEBKIT_LOCALE => if v is .Str(s) { t.lang = s.clone() }
+        prop.FONT_KERNING => t.kerning = k != kw.NONE
+        prop.FONT_VARIANT_LIGATURES => {
+            t.ligatures = k != kw.NONE
+            font_variant(mut t.variants, p, v)
+        }
+        prop.FONT_VARIANT_NUMERIC | prop.FONT_VARIANT_EAST_ASIAN | prop.FONT_VARIANT_POSITION | prop.FONT_VARIANT_ALTERNATES => font_variant(mut t.variants, p, v)
+        prop.POINTER_EVENTS => t.pointer_events = k != kw.NONE
+        prop.CURSOR => t.cursor = val_text(v)
+        // `currentcolor`, the initial value, stays open: whoever inherits it uses their own colour.
+        prop.WEBKIT_TEXT_FILL_COLOR => t.fill = if v is .Kw(w) && w == kw.CURRENTCOLOR { .None } else { .Some(resolve_color(v, ColorCtx { dark, cur: Paint { c: t.color } }).c) }
+        prop.WEBKIT_TEXT_STROKE_WIDTH => t.stroke_width = match k { kw.THIN => 1.0, kw.MEDIUM => 3.0, kw.THICK => 5.0, _ => x }
+        prop.PAINT_ORDER => {
+            t.stroke_order = 1
+            if k == kw.STROKE { t.stroke_order = 0 }
+            else if v is .Seq(xs) {
+                for part in xs {
+                    if key(part) == kw.STROKE { t.stroke_order = 0; break }
+                    if key(part) == kw.FILL { break }
+                }
+            }
+        }
+        prop.WEBKIT_TEXT_STROKE_COLOR => t.stroke = if v is .Kw(w) && w == kw.CURRENTCOLOR { .None } else { .Some(resolve_color(v, ColorCtx { dark, cur: Paint { c: t.color } }).c) }
+        prop.QUOTES => {
+            t.quotes = []
+            if v is .Seq(xs) { for q in xs { if q is .Str(mark) { t.quotes.push(mark.clone()) } } }
+            if k == kw.NONE { t.quotes = ["",""] }
+        }
+        prop.WHITE_SPACE_COLLAPSE => {
+            let nowrap = t.white_space is .Pre | .NoWrap
+            t.white_space = match k {
+                kw.PRESERVE => if nowrap { .Pre } else { .PreWrap }
+                kw.PRESERVE_BREAKS => .PreLine
+                kw.BREAK_SPACES => .BreakSpaces
+                _ => if nowrap { .NoWrap } else { .Normal }
+            }
+        }
+        prop.TEXT_SPACING_TRIM => t.space_all = k == kw.SPACE_ALL
+        prop.TEXT_WRAP_STYLE => {
+            t.balance = k == kw.BALANCE
+            t.pretty = k is kw.PRETTY | kw.AVOID_ORPHANS
+        }
+        prop.TEXT_WRAP_MODE => {
+            if t.white_space is .Pre | .PreWrap { t.white_space = if k == kw.NOWRAP { .Pre } else { .PreWrap } }
+            else if t.white_space is .Normal | .NoWrap { t.white_space = if k == kw.NOWRAP { .NoWrap } else { .Normal } }
+        }
+        _ => {}
+    }
+}
+
+priv fn apply_box_value(mut st: Styles, mut b: ComputedStyle, p: u16, v: Val, cc: ColorCtx) {
+    let k = key(v)
+    // Only the layout value is physical. Preserve the authored logical
+    // keyword in the resolved declaration for CSSOM.
+    if (p == prop.FLOAT || p == prop.CLEAR) && (k == kw.INLINE_START || k == kw.INLINE_END) {
+        let rtl = st.texts[b.text].direction is .Rtl
+        k = if (k == kw.INLINE_START) == rtl { kw.RIGHT } else { kw.LEFT }
+    }
+    if k == kw.SAFE && p >= prop.JUSTIFY_CONTENT && p <= prop.JUSTIFY_SELF { b.safe |= 1u8 << (p - prop.JUSTIFY_CONTENT).to_u8() }
+    let x = scalar(v)
+    if p >= prop.MARGIN_TOP && p <= prop.MARGIN_LEFT { b.margin[p - prop.MARGIN_TOP] = auto_len(mut st, v); return }
+    if p >= prop.PADDING_TOP && p <= prop.PADDING_LEFT { b.padding[p - prop.PADDING_TOP] = length(mut st, v); return }
+    if p >= prop.TOP && p <= prop.LEFT { b.inset[p - prop.TOP] = auto_len(mut st, v); return }
+    if p >= prop.BORDER_TOP_STYLE && p <= prop.BORDER_LEFT_STYLE { b.border[p - prop.BORDER_TOP_STYLE].style = as_borderstyle(k); return }
+    if p >= prop.BORDER_TOP_WIDTH && p <= prop.BORDER_LEFT_WIDTH { b.border[p - prop.BORDER_TOP_WIDTH].width = x; return }
+    if p >= prop.BORDER_TOP_COLOR && p <= prop.BORDER_LEFT_COLOR { b.border[p - prop.BORDER_TOP_COLOR].color = resolve_color(v, cc).c; return }
+    if p >= prop.BORDER_TOP_LEFT_RADIUS && p <= prop.BORDER_BOTTOM_LEFT_RADIUS {
+        b.radius[p - prop.BORDER_TOP_LEFT_RADIUS] = Radius { x: length(mut st, pick(v, 0)), y: length(mut st, pick(v, 1)) }
+        return
+    }
+    match p {
+        prop.DISPLAY => b.display = as_display(k)
+        prop.POSITION => b.position = as_position(k)
+        prop.FLOAT => b.float = if k is kw.INLINE_START | kw.INLINE_END {
+            if (k == kw.INLINE_END) != (st.texts[b.text].direction is .Rtl) { .Right } else { .Left }
+        } else { as_float(k) }
+        prop.CLEAR => b.clear = if k is kw.INLINE_START | kw.INLINE_END {
+            if (k == kw.INLINE_END) != (st.texts[b.text].direction is .Rtl) { .Right } else { .Left }
+        } else { as_clear(k) }
+        prop.BOX_SIZING => b.box_sizing = as_boxsizing(k)
+        prop.OVERFLOW_X => b.overflow_x = as_overflow(k)
+        prop.OVERFLOW_Y => b.overflow_y = as_overflow(k)
+        prop.WIDTH => b.width = dimension(mut st, v)
+        prop.HEIGHT => b.height = dimension(mut st, v)
+        prop.MIN_WIDTH => b.min_width = dimension(mut st, v)
+        prop.MIN_HEIGHT => b.min_height = dimension(mut st, v)
+        prop.MAX_WIDTH => b.max_width = dimension(mut st, v)
+        prop.MAX_HEIGHT => b.max_height = dimension(mut st, v)
+        prop.ASPECT_RATIO => {
+            b.aspect_auto = k == kw.AUTO
+            let ratio = if b.aspect_auto { pick(v, 1).to_owned() } else { v.clone() }
+            let den = scalar(pick(ratio, 2))
+            if den > 0.0 { b.aspect_ratio = scalar(pick(ratio, 0)) / den }
+        }
+        prop.OUTLINE_STYLE => b.outline.style = as_borderstyle(k)
+        prop.OUTLINE_WIDTH => b.outline.width = x
+        prop.OUTLINE_COLOR => b.outline.color = resolve_color(v, cc).c
+        prop.OUTLINE_OFFSET => b.outline_offset = x
+        prop.BACKGROUND_COLOR => b.background = resolve_color(v, cc).c
+        prop.BOX_SHADOW => b.box_shadows = shadows(v, cc)
+        prop.MIX_BLEND_MODE => b.blend = blend_id(k)
+        prop.CONTAIN => b.contain = containment(v)
+        prop.FILTER => style_filters(mut st,mut b.filters, v, cc)
+        prop.BACKDROP_FILTER => style_filters(mut st,mut b.backdrop_filters, v, cc)
+        prop.OPACITY => b.opacity = std.num.clamp(x, 0.0, 1.0)
+        prop.Z_INDEX => if v is .Num(level) { b.z_index = .Some(signed_order(level)) }
+        prop.VERTICAL_ALIGN => b.vertical_align = if k == 0 { .Len(length(mut st, v)) } else { as_verticalalign(k) }
+        prop.TEXT_DECORATION_LINE => {
+            let lines = val_text(v)
+            if lines.contains("underline") { b.decoration.lines |= 1 }
+            if lines.contains("overline") { b.decoration.lines |= 2 }
+            if lines.contains("line-through") { b.decoration.lines |= 4 }
+        }
+        prop.TEXT_DECORATION_COLOR => b.decoration.color = resolve_color(v, cc).c
+        prop.TEXT_DECORATION_STYLE => b.decoration.style = as_linestyle(k)
+        prop.TEXT_DECORATION_THICKNESS => b.decoration.thickness = dimension(mut st, v)
+        prop.TEXT_OVERFLOW => b.text_overflow_ellipsis = k == kw.ELLIPSIS
+        prop.WEBKIT_LINE_CLAMP => b.line_clamp = std.num.max(x, 0.0).to_u32()
+        prop.UNICODE_BIDI => b.unicode_bidi = as_unicodebidi(k)
+        prop.ISOLATION => b.isolate = k == kw.ISOLATE
+        // A perspective establishes the same containing block and paint
+        // context even if no descendant currently has a 3D transform.
+        prop.PERSPECTIVE => b.perspective = k != kw.NONE
+        prop.WILL_CHANGE => if k != kw.AUTO {
+            // Only what the announced property would do itself: `opacity` stacks but holds no fixed boxes, and
+            // `scroll-position` or `width` do neither.
+            for name in val_text(v).split(",") {
+                let word = std.text.ascii_lower_str(name.trim())
+                let plain: view str = if word.starts_with("-webkit-") { word[8..] } else { word[..] }
+                if plain is "transform" | "translate" | "rotate" | "scale" | "perspective" | "transform-style" | "offset-path" | "offset-position" | "filter" | "backdrop-filter" | "contain" {
+                    b.will_change_contains = true
+                    b.will_change_stacking = true
+                }
+                if plain is "opacity" | "position" | "mask" | "mask-image" | "clip-path" | "box-reflect" | "mix-blend-mode" | "isolation" | "view-transition-name" { b.will_change_stacking = true }
+            }
+        }
+        prop.CLIP_PATH => if k != kw.NONE { b.clip_path = val_text(v) }
+        prop.OBJECT_FIT => b.object_fit = as_objectfit(k)
+        prop.OBJECT_POSITION => b.object_position = (position_len(mut st, pick(v, 0)), position_len(mut st, pick(v, 1)))
+        prop.TRANSFORM_ORIGIN => b.transform_origin = origin_of(mut st, v)
+        prop.TABLE_LAYOUT => b.table_layout_fixed = k == kw.FIXED
+        prop.FLEX_DIRECTION => b.flex_direction = as_flexdirection(k)
+        prop.FLEX_WRAP => b.flex_wrap = as_flexwrap(k)
+        prop.FLEX_GROW => b.flex_grow = x
+        prop.FLEX_SHRINK => b.flex_shrink = x
+        prop.FLEX_BASIS => b.flex_basis = dimension(mut st, v)
+        prop.ORDER => if v is .Num(order) { b.order = signed_order(order) }
+        prop.JUSTIFY_CONTENT => b.justify_content = alignment(v)
+        prop.ALIGN_CONTENT => b.align_content = alignment(v)
+        prop.ALIGN_ITEMS => b.align_items = alignment(v)
+        prop.ALIGN_SELF => b.align_self = alignment(v)
+        prop.JUSTIFY_ITEMS => b.justify_items = alignment(v)
+        prop.JUSTIFY_SELF => b.justify_self = alignment(v)
+        prop.ROW_GAP => b.row_gap = dimension(mut st, v)
+        prop.COLUMN_GAP => b.column_gap = dimension(mut st, v)
+        prop.COLUMN_COUNT => b.column_count = std.num.max(x, 0.0).to_u32()
+        prop.COLUMN_WIDTH => b.column_width = dimension(mut st, v)
+        prop.COLUMN_RULE_STYLE => b.column_rule.style = as_borderstyle(k)
+        prop.COLUMN_RULE_COLOR => b.column_rule.color = resolve_color(v, cc).c
+        prop.COLUMN_RULE_WIDTH => b.column_rule.width = x
+        prop.BOX_DECORATION_BREAK | prop.WEBKIT_BOX_DECORATION_BREAK => b.decoration_clone = k == kw.CLONE
+        prop.COLUMN_SPAN => b.column_span_all = k == kw.ALL
+        prop.APPEARANCE => b.appearance_none = k == kw.NONE
+        prop.CONTENT_VISIBILITY => {
+            b.content_visibility_hidden = k == kw.HIDDEN
+            b.content_visibility_auto = k == kw.AUTO
+        }
+        prop.CONTAINER_TYPE => b.container_type = if k == kw.SIZE { 2 } else if k == kw.INLINE_SIZE { 1 } else { 0 }
+        _ => {}
+    }
+}
+priv fn finish_box(mut b: ComputedStyle, parent: Display, root: bool, resolution:f32 = 1.0) {
+    // Border widths participate in intrinsic layout at the same device
+    // pixel precision at which they paint, including transparent sides.
+    let scale = if resolution >= 0.01 && resolution < 100.0 { resolution } else { 1.0 }
+    for j in 0..4 {
+        if b.border[j].style is .None | .Hidden { b.border[j].width = 0.0 }
+        else if b.border[j].width > 0.0 {
+            b.border[j].width = std.num.max(1.0f32,(b.border[j].width*scale).floor())/scale
+        }
+    }
+    if b.outline.style is .None | .Hidden { b.outline.width = 0.0 }
+    if b.column_rule.style is .None | .Hidden { b.column_rule.width = 0.0 }
+    if !(b.overflow_x is .Visible | .Clip) || !(b.overflow_y is .Visible | .Clip) {
+        if b.overflow_x is .Visible { b.overflow_x = .Auto } else if b.overflow_x is .Clip { b.overflow_x = .Hidden }
+        if b.overflow_y is .Visible { b.overflow_y = .Auto } else if b.overflow_y is .Clip { b.overflow_y = .Hidden }
+    }
+    b.display_original = b.display
+    if b.position is .Absolute | .Fixed { b.float = .None }
+    if root || !(b.float is .None) || b.position is .Absolute | .Fixed || parent is .Flex | .InlineFlex | .Grid | .InlineGrid {
+        b.display = match b.display {
+            .Inline | .InlineBlock => .Block
+            .InlineFlex => .Flex
+            .InlineGrid => .Grid
+            .InlineTable => .Table
+            _ => b.display
+        }
+    }
+    // An inline box can't be transformed, and has no perspective either.
+    if b.perspective && !(b.display is .Inline) { b.will_change_stacking = true; b.will_change_contains = true }
+    // The resolved longhand remains visible to getComputedStyle, but
+    // a non-atomic inline or display:contents cannot skip its contents.
+    // Test the used display after flex/grid item blockification.
+    if b.display is .Inline | .Contents | .Table | .InlineTable | .TableCaption {
+        b.content_visibility_hidden = false
+        b.content_visibility_auto = false
+    }
+    // Such a section keeps to itself whether its contents are skipped or not: layout, paint and style.
+    if b.content_visibility_auto { b.contain |= 14 }
+}
+/// Keep flex-* in specified values, but compute it to the equivalent flow-*
+/// position, preserving any overflow alignment prefix.
+priv fn flow_position(v: Val) -> Option<Val> {
+    let k = key(pick(v, 1))
+    let pos = match k {
+        kw.FLEX_START => kw.FLOW_START
+        kw.FLEX_END => kw.FLOW_END
+        _ => return .None
+    }
+    if v is .Seq(xs) { return .Some(Val.Seq([xs[0].clone(), Val.Kw(pos)])) }
+    .Some(Val.Kw(pos))
+}
+
+priv fn compute(mut st: Styles, mut atoms: base.Atoms, move data: Resolved, engine: Engine, rem: f64, root: bool) -> u32 {
+    let media = engine.media
+    let parent = data.parent
+    let tx: u32 = if root { 0 } else { st.pool[parent].text }
+    let keys = ordered_keys(data.props)
+    let fresh = false
+    for p in keys {
+        if PROP_FLAGS[p] & 1 != 0 { fresh = true }
+        if p >= prop.JUSTIFY_CONTENT && p <= prop.JUSTIFY_SELF &&
+            read_field(data.props, p) is .Some(value) && flow_position(value) is .Some(position) {
+            write_field(mut data.props, p, move position)
+        }
+        if read_field(data.props, p) is .Some(Val.Global(k)) {
+            let inherit = k == kw.INHERIT || (k != kw.INITIAL && PROP_FLAGS[p] & 1 != 0)
+            if inherit && own_business(p) { data.asks_parent = true; if !root { st.asked.insert(parent) } }
+            let v = if inherit { inherited(st, parent, p) ?? starting_value(p) } else { starting_value(p) }
+            write_field(mut data.props, p, move v)
+        }
+    }
+    let context = media
+    if !root {
+        context.container_width = st.resolved[parent].cw
+        context.container_height = st.resolved[parent].ch
+    }
+    if !root { data.alternate_size = st.resolved[parent].alternate_size }
+    let units = Units { media: context, rem, em: st.texts[tx].size.to_f64(), lh: line_px(st.texts[tx]).to_f64() }
+    units.mono = mono_units(st.texts[tx])
+    let zoom = st.texts[tx].zoom
+    if read_field(data.props,prop.ZOOM) is .Some(v) {
+        let level = zoom_factor(normalized(v,units))
+        zoom = std.num.clamp(zoom * level,0.01,1000.0)
+        write_field(mut data.props,prop.ZOOM,.Num(level.to_f64()))
+        fresh = true
+    }
+    if fresh {
+        let t = st.texts[tx].clone()
+        t.zoom = zoom
+        if read_field(data.props, prop.COLOR_SCHEME) is .Some(v) {
+            t.dark = used_dark(v, media.dark, st.texts[0].dark)
+        }
+        if root { t.color = if t.dark { base.WHITE } else { base.BLACK } }
+        let dark = t.dark
+        for p in keys {
+            if PROP_FLAGS[p] & 1 == 0 { continue }
+            units.percent = if p is prop.FONT_SIZE | prop.LINE_HEIGHT { units.em } else { -1.0 }
+            let .Some(raw) = read_field(data.props, p) else { continue }
+            let basis = units
+            if p == prop.FONT_SIZE && uses_font_length(raw) {
+                st.size_parents.insert(tx)
+                if font_sample(engine,st.texts[tx]) is .Some(sample) {
+                    basis.zero = sample.0
+                    basis.ex = sample.1
+                    basis.cap = sample.2
+                }
+            }
+            if p == prop.FONT_SIZE && !root && st.root_face < st.texts.len() && uses_font_length(raw,true) {
+                let face = st.root_face
+                st.size_parents.insert(face)
+                if font_sample(engine,st.texts[face]) is .Some(sample) {
+                    basis.root_zero = sample.0
+                    basis.root_ex = sample.1
+                    basis.root_cap = sample.2
+                }
+            }
+            // A line height, a spacing or an indent goes by the element's own face.
+            if p != prop.FONT_SIZE && uses_font_length(raw) {
+                let own = keep_text(mut st, t.clone())
+                basis = measured_units(mut st, engine, basis, own, false)
+            }
+            let v = computed_range(p, normalized(raw, basis))
+            if p == prop.COLOR && v is .Fn { .. } {
+                v = settle_paint(v,ColorCtx { dark:dark,cur:Paint { c:t.color } })
+            }
+            apply_text(mut st, mut t, p, v, dark)
+            if p == prop.FONT_FAMILY { units.mono = mono_units(t) }
+            if p == prop.FONT_FAMILY && fixed_default(t) != fixed_default(st.texts[tx]) {
+                // A fixed px size has the same value in both columns.
+                std.mem.swap(mut t.size,mut data.alternate_size)
+            }
+            if p == prop.FONT_SIZE {
+                let keyword = fixed_keyword(key(v))
+                if keyword > 0.0 {
+                    data.alternate_size = keyword
+                    if fixed_default(t) { std.mem.swap(mut t.size,mut data.alternate_size) }
+                } else if units.em > 0.0 && (raw is .Dim { u: .Pct, .. } | .Dim { u: .Em, .. } || key(v) == kw.SMALLER || key(v) == kw.LARGER) {
+                    data.alternate_size = std.num.clamp(data.alternate_size * (t.size / units.em.to_f32()),0.0,100000.0)
+                } else { data.alternate_size = t.size }
+            }
+            units.em = t.size.to_f64()
+            if root { units.rem = units.em }
+            units.vertical = !(t.writing_mode is .HorizontalTb)
+            if p == prop.FONT_SIZE { v = Val.Dim { v: units.em, u: .Px } }
+            if p == prop.FONT_WEIGHT { v = Val.Num(t.weight.to_f64()) }
+            if p == prop.COLOR && !(v is .Wide(_)) { v = Val.Color(t.color) }
+            write_field(mut data.props, p, move v)
+        }
+        if t.relative_spacing is .Some(l) { t.letter_spacing = st.resolve(l, t.size) }
+        tx = keep_text(mut st,move t)
+    }
+    units.percent = -1.0
+    units.lh = line_px(st.texts[tx]).to_f64()
+    units.vertical = !(st.texts[tx].writing_mode is .HorizontalTb)
+    units.rlh = if root { units.lh } else if st.root_face < st.texts.len() { line_px(st.texts[st.root_face]).to_f64() } else { units.rlh }
+    let color = st.texts[tx].color
+    let cc = ColorCtx { dark: st.texts[tx].dark, cur: Paint { c: color } }
+    let b = initial_box(tx, color)
+    // Unlike the decoration itself the underline offset inherits.
+    if read_field(data.props,prop.TEXT_UNDERLINE_OFFSET) is .Some(offset) {
+        b.decoration.offset = dimension(mut st,offset)
+    } else if !root { b.decoration.offset = st.pool[parent].decoration.offset }
+    let grid = false
+    let id = next_slot(st)
+    for p in keys {
+        if PROP_FLAGS[p] & 1 != 0 { continue }
+        let .Some(raw) = read_field(data.props, p) else { continue }
+        if raw is .Kw(_) | .Num(_) | .Color(_) | .Dim { u: .Px, .. } | .Dim { u: .Pct, .. } {
+            if p >= prop.GRID_TEMPLATE_COLUMNS && p <= prop.GRID_COLUMN_END { grid = true }
+            if !(p is prop.CONTENT | prop.COUNTER_INCREMENT | prop.COUNTER_RESET | prop.COUNTER_SET) {
+                apply_box(mut st, mut b, p, raw, cc)
+                continue
+            }
+        }
+        if p is prop.WIDTH | prop.HEIGHT | prop.MIN_WIDTH | prop.MIN_HEIGHT | prop.MAX_WIDTH | prop.MAX_HEIGHT | prop.FLEX_BASIS {
+            if raw is .Dim { v:amount, u:unit } && (unit is .Ex | .Cap | .Lh || (unit is .Ch && p == prop.FLEX_BASIS)) {
+                st.metric_sizes.push(MetricSize { style:id, property:p, amount:bounded(amount), unit })
+            }
+        }
+        if p is prop.WIDTH | prop.MIN_WIDTH | prop.MAX_WIDTH | prop.HEIGHT | prop.MIN_HEIGHT | prop.MAX_HEIGHT &&
+            raw is .Dim { u:.Ch,v:amount } {
+            st.ch_sizes.push((id,p,bounded(amount)))
+        }
+        let basis = units
+        if mentions_font(raw,true) { basis = measured_units(mut st,engine,basis,if root { tx } else { st.root_face },true) }
+        // A box length waits for layout; what else is measured in `ch` can't be changed afterwards.
+        if !box_length(p) && mentions_font(raw,false) { basis = measured_units(mut st,engine,basis,tx,false) }
+        if p == prop.OBJECT_POSITION { position_units(st, parent, mut basis) }
+        let v = computed_range(p, normalized(raw, basis))
+        if box_length(p) && uses_font_length(raw) {
+            st.font_lengths.push(FontLength { id, prop_id:p, raw:raw.to_owned(), units:basis })
+        }
+        // currentColor inside a paint expression must survive inheritance.
+        // Resolve its pixels in apply_box, not in the inherited value.
+        if v is .Fn { .. } && color_value(v) && !has_context(v) { v = settle_paint(v,cc) }
+        if p >= prop.GRID_TEMPLATE_COLUMNS && p <= prop.GRID_COLUMN_END { grid = true }
+        match p {
+            prop.CONTENT => generated_content(mut st, mut atoms, mut b.content, v)
+            prop.COUNTER_INCREMENT => b.counter_increment = counter_pairs(mut atoms, v, 1)
+            prop.COUNTER_RESET => b.counter_reset = counter_pairs(mut atoms, v, 0)
+            prop.COUNTER_SET => b.counter_set = counter_pairs(mut atoms, v, 0)
+            _ => apply_box(mut st, mut b, p, v, cc)
+        }
+        write_field(mut data.props, p, move v)
+    }
+    if grid { apply_grid(mut st, mut atoms, mut b, data.props) }
+    if has_field(data.props, prop.BACKGROUND_IMAGE) || has_field(data.props, prop.BACKGROUND_CLIP) { b.bg_layers = build_layers(mut st, data.props, false, cc) }
+    if has_field(data.props, prop.MASK_IMAGE) { b.mask_layers = build_layers(mut st, data.props, true, cc) }
+    for pair in [(prop.TRANSLATE, kw.TRANSLATE), (prop.ROTATE, kw.ROTATE), (prop.SCALE, kw.SCALE), (prop.TRANSFORM, kw.TRANSFORM)] {
+        if read_field(data.props, pair.0) is .Some(v) { add_transform(mut st, mut b.transform, v, pair.1) }
+    }
+    if zoom != 1.0 {
+        for j in 0..4 { b.border[j].width *= zoom }
+        b.outline.width *= zoom
+        b.column_rule.width *= zoom
+    }
+    // The old way to cut text after some lines works in the old box alone, and only when it stacks.
+    if b.line_clamp > 0 && !b.standard_clamp {
+        let boxed = read_field(data.props,prop.DISPLAY) is .Some(.Kw(k)) && k is kw.WEBKIT_BOX | kw.WEBKIT_INLINE_BOX
+        let stacked = read_field(data.props,prop.WEBKIT_BOX_ORIENT) is .Some(.Kw(o)) && o is kw.VERTICAL | kw.BLOCK_AXIS
+        if !boxed || !stacked { b.line_clamp = 0 }
+    }
+    finish_box(mut b, if root { Display.Block } else { st.pool[parent].display }, root,context.resolution)
+    data.no_box_tree = b.display is .None || (!root && st.resolved[parent].no_box_tree)
+    data.cw = context.container_width
+    data.ch = context.container_height
+    if b.container_type != 0 {
+        if (!units.vertical || b.container_type == 2) && b.width is .Len(Len.Px(w)) { data.cw = w }
+        if (units.vertical || b.container_type == 2) && b.height is .Len(Len.Px(h)) { data.ch = h }
+    }
+    if has_field(data.props, prop.TRANSITION_DURATION) || has_field(data.props, prop.TRANSITION_DELAY) { st.motion |= 1 }
+    if has_field(data.props, prop.ANIMATION_NAME) { st.motion |= 2 }
+    if !(b.float is .None) && read_field(data.props,prop.SHAPE_OUTSIDE) is .Some(v) &&
+        float_shape(mut st,v,data.props,b.radius) is .Some(shape) { st.shapes.insert(id,shape) }
+    keep_style(mut st,move b,move data)
+}
+
+/// Intrinsic dimensions under full size containment. Inline-size alone
+/// doesn't suppress both dimensions of a replaced image.
+pub fn contained_image_size(s:Styles,id:u32) -> Option<base.Size> {
+    if id >= s.resolved.len() { return .None }
+    let .Some(v) = inherited(s,id,prop.CONTAIN) else { return .None }
+    if key(v) == kw.INLINE_SIZE { return .None }
+    if v is .Seq(xs) { for x in xs { if key(x) == kw.INLINE_SIZE { return .None } } }
+    let zoom = s.texts[s.pool[id].text].zoom
+    .Some(base.Size {
+        w:intrinsic_fallback(s,id,prop.CONTAIN_INTRINSIC_WIDTH)*zoom,
+        h:intrinsic_fallback(s,id,prop.CONTAIN_INTRINSIC_HEIGHT)*zoom
+    })
+}
+
+/// The size `contain-intrinsic-size` gives a box whose contents don't count.
+pub fn contained_size(s:Styles,id:u32) -> base.Size {
+    if id >= s.resolved.len() { return base.Size { w:0.0,h:0.0 } }
+    let zoom = s.texts[s.pool[id].text].zoom
+    base.Size {
+        w:intrinsic_fallback(s,id,prop.CONTAIN_INTRINSIC_WIDTH)*zoom,
+        h:intrinsic_fallback(s,id,prop.CONTAIN_INTRINSIC_HEIGHT)*zoom
+    }
+}
+
+priv fn intrinsic_fallback(s:Styles,id:u32,p:u16) -> f32 {
+    let .Some(v) = inherited(s,id,p) else { return 0.0 }
+    if v is .Seq(xs) && !xs.is_empty() { return scalar(xs[xs.len()-1]) }
+    scalar(v)
+}

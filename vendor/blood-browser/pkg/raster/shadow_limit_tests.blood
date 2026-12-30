@@ -1,0 +1,51 @@
+namespace raster
+
+test "wide shadow masks clamp after the transform rather than fading away" {
+    let path = boxed(0.0,0.0,160.0,160.0)
+    let ref = Canvas.new(200,200)
+    ref.shadow(path,128.0,base.BLACK)
+    let edge = at(ref.pixels(),160,80)
+    assert edge.3 > 40
+    let huge = Canvas.new(200,200)
+    huge.shadow(path,2048.0,base.BLACK)
+    assert at(huge.pixels(),160,80) == edge
+    let half = Canvas.new(200,200)
+    half.concat(base.Affine { a:0.5,d:0.5,..base.IDENTITY })
+    half.shadow(boxed(0.0,0.0,320.0,320.0),256.0,base.BLACK)
+    assert at(half.pixels(),160,80) == edge
+}
+
+test "a wide rounded corner taken every few columns is the one taken at each" {
+    for sigma in [16.0f32, 20.5, 32.0, 64.0, 128.0] {
+        let k = kernel(sigma)
+        let stride = corner_stride(k)
+        assert stride > 1
+        for rad in [3.0f32, 40.0, 300.0] {
+            for y in [-90i32, -7, 0, 25, 160] {
+                for from in [-200i32, 13] {
+                    let every: Vec<f32> = Vec.filled(701, 0.0)
+                    let some = every.clone()
+                    wedge(k, mut every, from, y, 20.25, 4.5, 1.0, 1.0, base.Size { w: rad, h: rad }, 1)
+                    wedge(k, mut some, from, y, 20.25, 4.5, 1.0, 1.0, base.Size { w: rad, h: rad }, stride)
+                    for i in 0..every.len() { assert (every[i] - some[i]).abs() < 0.25 }
+                }
+            }
+        }
+    }
+}
+
+test "rounded shadows count their corners as work, and stop at the limit" {
+    let p = Path.new()
+    let q = base.Size { w: 100.0, h: 100.0 }
+    p.round_rect(base.Rect { x: 50.0, y: 50.0, w: 200.0, h: 200.0 }, Radii { tl: q, tr: q, br: q, bl: q })
+    let square = Canvas.new(300, 300)
+    square.shadow(boxed(50.0, 50.0, 200.0, 200.0), 8.0, base.BLACK)
+    let round = Canvas.new(300, 300)
+    round.shadow(p, 8.0, base.BLACK)
+    assert round.work > square.work * 10
+    // What is over the limit leaves the picture as it was.
+    let full = Canvas.new(300, 300)
+    full.most = square.work
+    full.shadow(p, 8.0, base.BLACK)
+    assert at(full.pixels(), 150, 150).3 == 0
+}

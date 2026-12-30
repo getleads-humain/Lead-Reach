@@ -1,0 +1,121 @@
+namespace app
+
+priv fn refusal(what: What, body: str, query: str) -> str {
+    try { let _ = read_request(what, body, query)?; "accepted" } catch { ApiError { message, .. } => message.clone() }
+}
+
+test "URLs get a scheme when they have none" {
+    assert tidy_url("example.com")? == "https://example.com" && tidy_url(" example.com:8080/a?b ")? == "https://example.com:8080/a?b"
+    assert tidy_url("localhost:3000/x")? == "http://localhost:3000/x" && tidy_url("127.0.0.1")? == "http://127.0.0.1"
+    assert tidy_url("[::1]:80/")? == "http://[::1]:80/" && tidy_url("app.localhost")? == "http://app.localhost"
+    assert tidy_url("127.evil.com")? == "https://127.evil.com" && tidy_url("//a.b/c")? == "https://a.b/c"
+    assert tidy_url("HTTP://A/")? == "HTTP://A/" && tidy_url("data:text/html,hi")? == "data:text/html,hi"
+    for bad in ["", "javascript:alert(1)", "ftp://a/", "about:config", "mailto:a@b"] {
+        assert try { let _ = tidy_url(bad)?; false } catch { ApiError { code, .. } => code == "bad_url" }
+    }
+}
+
+test "a JSON body becomes a job" {
+    let r = read_request(.Screenshot, r##"{"url":"example.com","viewport":{"width":800,"height":600,"scale":2},"full_page":true,"format":"jpeg","quality":70,
+        "wait_until":"networkidle","headers":{"X-A":"b"},"cookies":[{"name":"s","value":"1","domain":".example.com","secure":true}],
+        "block":["images","css"],"javascript":false,"json":true,"session":"abc","dark":null,"clip":{"x":1,"y":2,"width":3,"height":4},
+        "actions":[{"click":"#a"},{"type":"#q","text":"hi"},{"delay_ms":5}]}"##, "")?
+    assert r.job.url == "https://example.com" && r.job.width == 800 && r.job.scale == 2.0 && r.job.full_page && r.job.format is .Jpeg
+    assert r.job.until is .NetworkIdle && r.job.headers[0].value == "b" && !r.job.scripts && r.json && r.session == "abc" && !r.job.dark
+    assert r.job.cookies[0].name == "https://example.com/" && r.job.cookies[0].value == "s=1; Domain=example.com; Path=/; Secure"
+    assert r.job.block == ["image", "style"] && r.job.actions.len() == 3 && r.job.actions[1] is .Type { .. }
+    assert r.job.clip is .Some(c) && c.w == 3.0
+}
+
+test "form steps are read in any key order" {
+    let r = read_request(.Html, r##"{"html":"","actions":[{"fill":"#q","value":"tea"},{"value":"","fill":"#q"},{"check":"#a"},{"check":"#a","checked":false},{"checked":true,"check":"#a"},{"wait_function":"window.ready"}]}"##, "")?
+    assert r.job.actions[0] is .Fill { selector, value } && selector == "#q" && value == "tea"
+    assert r.job.actions[1] is .Fill { value, .. } && value == ""
+    assert r.job.actions[2] is .Check { selector, checked } && selector == "#a" && checked
+    assert r.job.actions[3] is .Check { checked, .. } && !checked
+    assert r.job.actions[4] is .Check { checked, .. } && checked
+    assert r.job.actions[5] is .WaitFunction { source } && source == "window.ready"
+    for (step, why) in [(r##"{"fill":"#q"}"##, "fill requires a selector and value"), (r##"{"fill":"#q","text":"a"}"##, "fill requires a selector and value"), (r##"{"fill":"#q","value":1}"##, "\"value\" must be a string"), (r##"{"check":"#a","checked":"no"}"##, "\"checked\" must be true or false"), (r##"{"check":"#a","value":"b"}"##, "check takes a selector"), (r##"{"wait_function":true}"##, "\"wait_function\" must be a string"), (r##"{"uncheck":"#a"}"##, "\"wait_function\"")] {
+        assert refusal(.Html, "{\"html\":\"\",\"actions\":[$step]}", "").contains(why)
+    }
+}
+
+test "a query string becomes the same job" {
+    let r = read_request(.Markdown, "", "url=http%3A%2F%2Fa%2F%3Fx%3D1%26y&width=500&main_only&dark=0&block=image,font&header=X-A:%20b&cookie=n%3Dv&scale=1.5")?
+    assert r.job.url == "http://a/?x=1&y" && r.job.width == 500 && r.job.main_only && !r.job.dark && r.job.scale == 1.5
+    assert r.job.block.len() == 2 && r.job.headers[0].name == "X-A" && r.job.cookies[0].value == "n=v; Path=/"
+}
+
+test "pdf text tagging accepts a boolean or a query flag" {
+    let plain = read_request(.Pdf, r#"{"html":"<p>Text"}"#, "")?
+    let enabled = read_request(.Pdf, r#"{"html":"<p>Text","tagged_pdf":true}"#, "")?
+    let off = read_request(.Pdf, "", "url=example.com&tagged_pdf=false")?
+    let on = read_request(.Pdf, "", "url=example.com&tagged_pdf")?
+    assert !plain.job.tagged_pdf && enabled.job.tagged_pdf
+    assert !off.job.tagged_pdf && on.job.tagged_pdf
+    assert refusal(.Pdf, r#"{"html":"<p>Text","tagged_pdf":"yes"}"#, "") == r#""tagged_pdf" must be true or false"#
+}
+
+test "mistakes are named" {
+    assert refusal(.Html, "{}", "") == "\"url\" or \"html\" is needed"
+    assert refusal(.Html, "{\"url\":1}", "") == "\"url\" must be a string"
+    assert refusal(.Html, "{\"ulr\":\"a\"}", "").contains("did you mean \"url\"")
+    assert refusal(.Html, "[1]", "") == "the body must be a JSON object" && refusal(.Html, "{", "") == "the body isn't valid JSON"
+    assert refusal(.Html, "", "url=a&width=0").contains("from 1 to 16384") && refusal(.Html, "", "url=a&width=x").contains("whole number")
+    assert refusal(.Evaluate, "{\"url\":\"a\"}", "").contains("\"script\"") && refusal(.Extract, "{\"url\":\"a\"}", "").contains("\"spec\"")
+    assert refusal(.Html, "{\"url\":\"a\",\"width\":16000,\"height\":16000}", "").contains("megapixels")
+    assert refusal(.Html, "{\"url\":\"a\",\"headers\":{\"Host\":\"b\"}}", "").contains("can't be set")
+    assert refusal(.Html, "{\"url\":\"a\",\"headers\":{\"X\":\"b\\r\\nY: c\"}}", "").contains("control character")
+    assert refusal(.Html, "{\"url\":\"a\",\"cookies\":{\"x\":\"b;c\"}}", "").contains("cookie")
+    assert refusal(.Html, "{\"url\":\"a\",\"header\":\"X: y\"}", "").contains("unknown field")
+    assert refusal(.Html, "{\"url\":\"a\",\"session\":\"a b\"}", "").contains("session") && refusal(.Html, "", "url=%zz").contains("encoded")
+    assert refusal(.Html, "{\"url\":\"a\",\"actions\":[{\"type\":\"#q\"}]}", "").contains("text")
+}
+
+test "logs keep the origin and nothing else" {
+    assert origin_for_log("https://user:pw@example.com:8443/reset/SECRET?token=x#y") == "https://example.com:8443"
+    assert origin_for_log("http://a?b@c") == "http://a" && origin_for_log("data:text/html,SECRET") == "data:" && origin_for_log("x") == ""
+}
+
+test "a proxy is checked and never echoed" {
+    assert check_proxy("127.0.0.1:8080")? == "http://127.0.0.1:8080" && check_proxy("socks5h://u:p@h:1")? == "socks5h://u:p@h:1"
+    assert origin_for_proxy("http://u:p@h:1/") == "h:1"
+    assert try { let _ = check_proxy("ftp://u:SECRET@h")?; false } catch { ApiError { message, .. } => !message.contains("SECRET") }
+}
+
+test "dates are written the HTTP way" {
+    assert http_date(0) == "Thu, 01 Jan 1970 00:00:00 GMT" && http_date(1_766_534_405) == "Wed, 24 Dec 2025 00:00:05 GMT"
+}
+
+test "an output becomes one JSON object" {
+    let o = Output { url: "http://a/", status: 200, title: "a\"b", content_type: "text/markdown; charset=utf-8", body: b"# h\n" }
+    let v = std.json.decode_value_bytes(output_json(o, "r1"), 8)?
+    assert v.get("content")?.as_str() == .Some("# h\n") && v.get("title")?.as_str() == .Some("a\"b") && v.get("request_id")?.as_str() == .Some("r1")
+    let png = Output { content_type: "image/png", body: b"\x01\x02\x03", width: 1, height: 1, timings: [Timing { stage: "load", us: 5 }] }
+    let w = std.json.decode_value_bytes(output_json(png, ""), 8)?
+    assert w.get("base64")?.as_str() == .Some("AQID") && w.get("timings")?.get("load")?.as_u64() == .Some(5)
+    let j = Output { content_type: "application/json", body: b"{\"n\":[1]}" }
+    assert std.json.decode_value_bytes(output_json(j, ""), 8)?.get("data")?.get("n")?.len() == 1
+}
+
+test "network idle thresholds are distinct" {
+    assert read_until("networkidle")? == .NetworkIdle
+    assert read_until("networkidle0")? == .NetworkIdle
+    assert read_until("networkidle2")? == .NetworkIdle2
+}
+
+test "one-shot jobs default to settled; explicit lifecycle waits remain opt-in" {
+    let defaults = Job {}
+    assert defaults.until == .Settled
+    assert read_request(.Text, r#"{"html":"plain"}"#, "")?.job.until == .Settled
+    assert read_request(.Text, r#"{"html":"plain","wait_until":"load"}"#, "")?.job.until == .Load
+    assert read_until("settled")? == .Settled
+    assert read_until("settled-virtual")? == .SettledVirtual
+    assert read_until("domcontentloaded")? == .DomReady
+}
+
+
+test "timezone is accepted as a job field" {
+    let r = read_request(.Evaluate, r#"{"html":"<p>x","script":"1","timezone":"Asia/Tokyo"}"#, "")?
+    assert r.job.timezone == "Asia/Tokyo"
+}

@@ -1,0 +1,47 @@
+namespace net
+
+pub fn cookies_to_json(list: Vec<Cookie>) -> str { std.json.encode(list) }
+pub fn cookies_from_json(text: str) -> Vec<Cookie> fails { std.json.Bad } { std.json.decode<Vec<Cookie>>(text)? }
+
+pub fn cookies_to_netscape(list: Vec<Cookie>) -> str {
+    let out = "# Netscape HTTP Cookie File\n"
+    for c in list {
+        // This legacy format cannot express a site key. Never broaden scope on export.
+        if c.partition != "" { continue }
+        let domain = if c.host_only { c.domain.clone() } else { ".${c.domain}" }
+        let sub = if c.host_only { "FALSE" } else { "TRUE" }
+        let secure = if c.secure { "TRUE" } else { "FALSE" }
+        let row = "$domain\t$sub\t${c.path}\t$secure\t${c.expires ?? 0}\t${c.name}\t${c.value}"
+        if row.contains("\n") || row.contains("\r") || std.bytes.count_byte(row, '\t') != 6 { continue }
+        if c.http_only { out.push("#HttpOnly_") }
+        out.push(row)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn cookies_from_netscape(text: str) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    for line in text.lines() {
+        let http_only = line.starts_with("#HttpOnly_")
+        if line.starts_with("#") && !http_only { continue }
+        let fields = line.split("\t")
+        if fields.len() != 7 { continue }
+        let domain = if http_only { net.own(fields[0][10..]) } else { fields[0].clone() }
+        if domain.starts_with(".") { domain = net.own(domain[1..]) }
+        if domain.is_empty() { continue }
+        let .Some(n) = (try std.num.parse_i64(fields[4])).ok() else { continue }
+        out.push(Cookie {
+            domain: net.lower(domain), path: fields[2].clone(), name: fields[5].clone(), value: fields[6].clone()
+            host_only: fields[1] != "TRUE", secure: fields[3] == "TRUE", http_only
+            expires: if n == 0 { .None } else { .Some(n) }
+        })
+    }
+    out
+}
+
+test "cookie interchange preserves session and HttpOnly" {
+    let list: Vec<Cookie> = [Cookie { name: "a", value: "b", domain: "example.com", http_only: true, secure: true }]
+    assert cookies_from_json(cookies_to_json(list))? == list
+    assert cookies_from_netscape(cookies_to_netscape(list)) == list
+}

@@ -1,0 +1,13 @@
+namespace web
+
+test "ranges over a complete SVG text run share its transformed client bounds" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><svg width=200 height=100><text id=label x=9 y=24 transform='scale(1.5)'>Map</text></svg>")
+    assert run(mut rt, """
+        const el = document.getElementById('label'), r = document.createRange();
+        r.selectNodeContents(el.firstChild);
+        const a = el.getBoundingClientRect(), b = r.getBoundingClientRect();
+        a.width > 0 && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+        """) == "true"
+}

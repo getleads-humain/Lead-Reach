@@ -1,0 +1,26 @@
+namespace web
+
+/// A response here is an execution dependency, not proof of which value was read.
+@derive(Copy)
+pub struct Cause {
+    pub epoch: u32 = 0
+    pub action: u32 = 0
+    pub response: u64 = 0
+}
+
+pub fn Host.begin_observation(mut h: Host) {
+    h.observation = h.observation.wrapping_add(1)
+    h.changes = ChangeLog {}
+    h.observe = true
+    h.cause = Cause { epoch: h.observation }
+}
+
+pub fn Host.end_observation(mut h: Host) {
+    h.observe = false
+    h.cause = Cause {}
+}
+
+/// A timer, job or request can outlive the observation that registered it.
+pub fn Host.live_cause(h: Host, cause: Cause) -> Cause {
+    if h.observe && cause.epoch == h.observation { cause } else { Cause {} }
+}

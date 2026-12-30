@@ -1,0 +1,98 @@
+/// `navigator.bluetooth.requestDevice` over simulated devices only: there is no radio. A client that simulates the
+/// adapter is told what may be chosen and chooses, or doesn't.
+namespace web
+
+pub struct NearbyDevice { pub address: str, pub name: str, pub services: Vec<str> }
+pub struct DevicePrompt { pub id: str, pub window: u32, pub doc: u32, pub devices: Vec<(str, str)>, pub told: bool = false, priv promise: js.Root }
+
+/// A 16 or 32 bit number, or a name in full, as pages may give a service.
+priv fn service_uuid(mut rt: js.Runtime, v: js.Value) -> str fails { js.Throw } {
+    if v.is_number() {
+        let hex = ""
+        let n = v.as_num().to_u32()
+        for i in 0u32..8 {
+            let at = (n >> (28 - i * 4) & 15).to_u64()
+            hex.push("0123456789abcdef"[at..at + 1])
+        }
+        return "$hex-0000-1000-8000-00805f9b34fb"
+    }
+    let s = rt.to_text(v)?
+    if s.len() != 36 || s.ascii_lower_str() != s { fail rt.type_error("Invalid Service name: '$s'. It must be a valid UUID alias (e.g. 0x1234), UUID (lowercase hex characters e.g. '00001234-0000-1000-8000-00805f9b34fb'), or recognized standard name") }
+    s
+}
+
+priv fn each_of(mut rt: js.Runtime, list: js.Value) -> Vec<js.Value> fails { js.Throw } {
+    let out: Vec<js.Value> = []
+    let it = rt.iterate(list)?
+    while out.len() < 256 { if rt.step(it)? is .Some(v) { out.push(v) } else { break } }
+    out
+}
+
+priv fn device_fits(mut rt: js.Runtime, d: NearbyDevice, filter: js.Value) -> bool fails { js.Throw } {
+    let name = rt.get_str(filter, "name")?
+    if !name.is_undefined() && rt.to_text(name)? != d.name { return false }
+    let prefix = rt.get_str(filter, "namePrefix")?
+    if !prefix.is_undefined() && !d.name.starts_with(rt.to_text(prefix)?) { return false }
+    let services = rt.get_str(filter, "services")?
+    if services.is_undefined() { return true }
+    for v in each_of(mut rt, services)? { if !d.services.contains(service_uuid(mut rt, v)?) { return false } }
+    true
+}
+
+priv fn request_device(mut rt: js.Runtime, options: js.Value) -> js.Value fails { js.Throw } {
+    if !options.is_object() { fail rt.type_error("Failed to execute 'requestDevice' on 'Bluetooth': Either 'filters' should be present or 'acceptAllDevices' should be true, but not both.") }
+    let every = rt.get_str(options, "acceptAllDevices")?
+    let all = rt.truthy(every)
+    let filters = rt.get_str(options, "filters")?
+    if all != filters.is_undefined() { fail rt.type_error("Failed to execute 'requestDevice' on 'Bluetooth': Either 'filters' should be present or 'acceptAllDevices' should be true, but not both.") }
+    let wanted: Vec<js.Value> = if all { [] } else { each_of(mut rt, filters)? }
+    if !all && wanted.is_empty() { fail rt.type_error("Failed to execute 'requestDevice' on 'Bluetooth': 'filters' member must be non-empty to find any devices.") }
+    if !user_active(rt.host) { fail dom_error(mut rt, "SecurityError", "Failed to execute 'requestDevice' on 'Bluetooth': Must be handling a user gesture to show a permission request.") }
+    let window = rt.host.window_of(rt.host.at)
+    if rt.host.tools.radios.get_view(window) is .Some(state) && state != "powered-on" { fail dom_error(mut rt, "NotFoundError", "Bluetooth adapter not available.") }
+    let near = rt.host.tools.nearby.get_cloned(window) ?? []
+    let devices: Vec<(str, str)> = []
+    for d in near {
+        let fits = all
+        for f in wanted { if !fits && device_fits(mut rt, d, f)? { fits = true } }
+        if fits { devices.push((d.address.clone(), d.name.clone())) }
+    }
+    if rt.host.tools.prompts.len() >= 16 { fail dom_error(mut rt, "InvalidStateError", "Too many device prompts") }
+    let promise = rt.new_promise()
+    let root = rt.root(promise)
+    rt.host.tools.prompt_serial += 1
+    let doc = rt.host.at
+    rt.host.tools.prompts.push(DevicePrompt { id: "device-${rt.host.tools.prompt_serial}", window, doc, devices, promise: root })
+    promise
+}
+
+/// The client's answer to prompt `id`: an address, or nothing. False when there is no such prompt or device.
+pub fn Page.answer_device_prompt(mut p: Page, window: u32, id: str, address: Option<str>) -> bool {
+    let i = p.host.tools.prompts.find_index({ x => x.id == id && x.window == window }) ?? return false
+    let name = ""
+    if address is .Some(a) {
+        let at = p.host.tools.prompts[i].devices.find_index({ d => d.0 == a }) ?? return false
+        name = p.host.tools.prompts[i].devices[at].1.clone()
+    }
+    let ask = p.host.tools.prompts.remove(i) ?? return false
+    let h = p.open_heap(ask.doc) ?? return true
+    let promise = p.runtimes[h.ix].rooted(ask.promise)
+    p.runtimes[h.ix].unroot(ask.promise)
+    if !promise.is_undefined() {
+        if address is .Some(a) {
+            let device = p.runtimes[h.ix].new_object()
+            p.runtimes[h.ix].set_tag(device, "BluetoothDevice")
+            for pair in [("id", a.clone()), ("name", name.clone())] {
+                let k = p.runtimes[h.ix].key(pair.0)
+                let v = p.runtimes[h.ix].str(pair.1)
+                p.runtimes[h.ix].define(device, k, v)
+            }
+            p.runtimes[h.ix].resolve(promise, device)
+        } else {
+            let e = dom_error(mut p.runtimes[h.ix], "NotFoundError", "Failed to execute 'requestDevice' on 'Bluetooth': User cancelled the requestDevice() chooser.")
+            p.runtimes[h.ix].reject(promise, e.v)
+        }
+    }
+    p.close_heap(h)
+    true
+}

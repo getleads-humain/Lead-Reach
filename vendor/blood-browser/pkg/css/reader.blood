@@ -1,0 +1,64 @@
+/// Styles for the extractors alone. Markdown, text, links and tables ask whether something shows, how it flows, how its text is
+/// written and what sets it apart. When nobody else can look, the rest of a page's CSS needn't be parsed into values, indexed
+/// or matched: on recorded pages without scripts that is a third of all work. Pages with scripts don't use this: it gained
+/// nothing there.
+/// The list names what is kept: an extractor that starts to read another property must add it here. `styled` in
+/// extract/reader_tests.blood makes each test there compare what they write from these styles and from whole ones.
+namespace css
+
+/// Whether the extractors read physical longhand `p`, or something they read is computed from it: font sizes and families for
+/// lengths, `position` and `float` for `display`, one overflow axis for the other.
+priv fn reader_long(p: u16) -> bool {
+    // Up to `color`, which `currentcolor` can bring into a background.
+    if p <= prop.COLOR { return true }
+    // Room and lines around a box: whether it can be folded away, stands apart from its neighbours, or is a table's cell.
+    if p >= prop.MARGIN_TOP && p <= prop.PADDING_LEFT || p >= prop.BORDER_TOP_STYLE && p <= prop.BORDER_LEFT_WIDTH { return true }
+    if p >= prop.ANIMATION_COMPOSITION && p <= prop.ANIMATION_TRIGGER || p >= prop.TRANSITION_BEHAVIOR && p <= prop.TRANSITION_TIMING_FUNCTION { return true }
+    match p {
+        prop.DISPLAY | prop.POSITION | prop.FLOAT | prop.OVERFLOW_X | prop.OVERFLOW_Y | prop.BOX_SIZING => true
+        prop.BACKGROUND_COLOR | prop.BORDER_COLLAPSE | prop.WEBKIT_BORDER_HORIZONTAL_SPACING | prop.WEBKIT_BORDER_VERTICAL_SPACING => true
+        prop.WIDTH | prop.HEIGHT | prop.MIN_WIDTH | prop.MIN_HEIGHT | prop.MAX_WIDTH | prop.MAX_HEIGHT => true
+        prop.CONTENT_VISIBILITY | prop.VISIBILITY | prop.CONTAIN | prop.CONTAINER_TYPE | prop.CONTAINER_NAME => true
+        // Whether the items of a flex or grid container stand below each other: lines of code can be made so.
+        prop.FLEX_DIRECTION | prop.GRID_TEMPLATE_COLUMNS | prop.GRID_TEMPLATE_AREAS | prop.GRID_AUTO_FLOW => true
+        prop.TEXT_ALIGN | prop.TEXT_TRANSFORM | prop.WEBKIT_LOCALE | prop.WHITE_SPACE_COLLAPSE | prop.TEXT_WRAP_MODE => true
+        _ => false
+    }
+}
+
+/// The same for any property a declaration can name. A logical one counts by where it lands in horizontal text and in vertical.
+priv fn reader_prop(id: u16) -> bool {
+    if id < N_LONG { return reader_long(id) }
+    if id < N_LOGICAL_END { return reader_long(physical(id, false, .HorizontalTb)) || reader_long(physical(id, false, .VerticalRl)) }
+    if id == prop.ALL { return true }
+    let sh = SHORTS[id - N_LOGICAL_END]
+    for i in 0..sh.n { if reader_prop(SHORT_LONGS[sh.from + i]) { return true } }
+    false
+}
+
+/// Whether some rule or `style` attribute that counts asks for a custom property. When none does, setting them is for nothing.
+priv fn reader_vars(e: Engine) -> bool {
+    if e.inline_vars { return true }
+    for sheet in e.sheets { for rule in sheet.rules {
+        for c in rule.conditions { if c.0 == "container" && c.1.contains("style") { return true } }
+        for d in rule.block.declarations { if d.dynamic && d.id != 0 && reader_prop(d.id) { return true } }
+    } }
+    false
+}
+
+/// Whether `b` can matter to an extractor. The built-in sheet comes with all its declarations.
+priv fn reader_rule(b: Block, vars: bool) -> bool {
+    for d in b.declarations { if d.id == 0 && vars || d.id != 0 && reader_prop(d.id) { return true } }
+    false
+}
+
+/// Whether a `style` attribute of the document reads a custom property: `Engine.inline_vars`.
+pub fn inline_vars(d: dom.Document) -> bool {
+    for i in 0..d.nodes.len() {
+        for a in d.nodes[i].attrs { if a.name == base.atom.STYLE && a.value.contains("(") && to_lower(a.value).contains("var(") { return true } }
+    }
+    false
+}
+
+/// `parse_document_sheet` for an engine whose `reader` is on.
+pub fn parse_reader_sheet(text: str, base_url: str, mode: dom.Quirks) -> Sheet { sheet_of(text, base_url, mode, true) }

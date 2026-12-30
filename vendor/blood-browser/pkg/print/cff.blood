@@ -1,0 +1,95 @@
+/// CID-keyed CFF1, one FD, no subroutines. Charstrings use the same dense
+/// glyph numbering as Identity-H, the charset and the Unicode map.
+namespace print
+
+priv fn cff_index(move items: Vec<Vec<u8>>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u16_be(items.len().to_u16())
+    if !items.is_empty() {
+        b.push(4)
+        let at: u32 = 1
+        b.push_u32_be(at)
+        for item in items { at += item.len().to_u32(); b.push_u32_be(at) }
+        for item in move items { b.append_move(move item) }
+    }
+    b
+}
+priv fn cff_num(mut b: Vec<u8>, x: i32) {
+    if x >= -107 && x <= 107 { b.push((x+139).to_u8()) }
+    else if x >= 108 && x <= 1131 {
+        b.push((247 + (x-108)/256).to_u8())
+        b.push((x-108).to_u8())
+    } else if x <= -108 && x >= -1131 {
+        b.push((251 + (-108-x)/256).to_u8())
+        b.push((-108-x).to_u8())
+    } else { b.push(28); b.push_u16_be(x.to_u16()) }
+}
+priv fn charstring(g: Glyph) -> Vec<u8> {
+    let b: Vec<u8> = []
+    if g.path.pts.len() > 8000 { return [14] }
+    cff_num(mut b,g.width)
+    let x: i32 = 0
+    let y: i32 = 0
+    let at: u64 = 0
+    for v in g.path.verbs {
+        if v is .Close { continue }
+        let count: u64 = if v is .Cubic { 3 } else { 1 }
+        if at+count > g.path.pts.len() || v is .Quad { return [14] }
+        for i in at..at+count {
+            let nx = coord(g.path.pts[i].x)
+            let ny = coord(g.path.pts[i].y)
+            cff_num(mut b,nx-x)
+            cff_num(mut b,ny-y)
+            x = nx
+            y = ny
+        }
+        at += count
+        b.push(match v { .Move => 21, .Cubic => 8, _ => 5 })
+    }
+    b.push(14)
+    b
+}
+priv fn dict_offset(mut b: Vec<u8>, x: u64) {
+    b.push(29)
+    b.push_u32_be(x.to_u32())
+}
+priv fn top_dict(n: u64, charset: u64, sel: u64, fd: u64, strings: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for v in [391i32,392,0] { cff_num(mut b,v) }
+    b.push(12); b.push(30)
+    dict_offset(mut b,n); b.push(12); b.push(34)
+    for v in [-2000i32,-2000,3000,3000] { cff_num(mut b,v) }
+    b.push(5)
+    dict_offset(mut b,charset); b.push(15)
+    dict_offset(mut b,sel); b.push(12); b.push(37)
+    dict_offset(mut b,fd); b.push(12); b.push(36)
+    dict_offset(mut b,strings); b.push(17)
+    cff_index([move b])
+}
+priv fn font_dict(at: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    cff_num(mut b,393); b.push(12); b.push(38)
+    cff_num(mut b,0); dict_offset(mut b,at); b.push(18)
+    cff_index([move b])
+}
+priv fn cff(glyphs: [Glyph], name: str) -> Vec<u8> {
+    let b: Vec<u8> = [1,0,4,4]
+    b.append_move(cff_index([std.bytes.of_str(name)]))
+    let custom = cff_index([b"Adobe",b"Identity",std.bytes.of_str(name)])
+    let n = glyphs.len()+1
+    let charset = b.len()+top_dict(n,0,0,0,0).len()+custom.len()+2
+    let sel = charset+1+glyphs.len()*2
+    let fd = sel+1+n
+    let strings = fd+font_dict(0).len()
+    b.append_move(top_dict(n,charset,sel,fd,strings))
+    b.append_move(move custom)
+    b.push_u16_be(0)
+    b.push(0)
+    for i in 1..n { b.push_u16_be(i.to_u16()) }
+    for _ in 0..n+1 { b.push(0) }
+    b.append_move(font_dict(strings))
+    let chars: Vec<Vec<u8>> = [[14]]
+    for g in glyphs { chars.push(charstring(g)) }
+    b.append_move(cff_index(move chars))
+    b
+}

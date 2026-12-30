@@ -1,0 +1,160 @@
+namespace css
+
+test "unchanged document animation samples bound style storage without losing the cascade" {
+    let d = dom.Document.new()
+    let node = d.create_element("section")
+    d.append(d.root,node)
+    let text = d.create_element("p")
+    d.append(node,text)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("section{color:blue}p::before{content:'test'}","")])
+    let st = e.style_all(mut d)
+    let version = d.version
+    let sample = AnimSample { progress:0.25,frames:[
+        AnimFrame { offset:0.0,decls:Decls.parse("opacity:0") }
+        AnimFrame { offset:1.0,decls:Decls.parse("opacity:1") }
+    ] }
+    for i in 0..400 {
+        sample.progress = if i % 2 == 0 { 0.25 } else { 0.75 }
+        e.set_samples(node,.None,[sample.clone()])
+        e.restyle_nodes(mut d,mut st,[node,text])
+        assert st.pool[st.of_node[node.ix]].opacity == sample.progress.to_f32()
+        assert st.version == version && style_id(st,text,.Before) != NO_STYLE
+    }
+    assert st.pool.len() < 300
+    assert st.pool.len() == st.resolved.len()
+    assert computed_text(st,text,.None,"color") == "rgb(0, 0, 255)"
+    e.clear_samples()
+    e.restyle_nodes(mut d,mut st,[node])
+    assert st.pool[st.of_node[node.ix]].opacity == 1.0
+}
+
+test "frames of an animation don't store the same length expressions again" {
+    let d = dom.Document.new()
+    let node = d.create_element("i")
+    d.append(d.root,node)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("i{width:min(50%,40px);height:calc(max(10%,3px) + 1px);margin-left:clamp(1px,5%,9px);max-width:calc-size(auto,size + 2px);min-width:calc-size(auto,size + 1.000001px);min-height:calc-size(auto,size + 1.000002px)}","")])
+    let st = e.style_all(mut d)
+    let sample = AnimSample { progress:0.25,frames:[
+        AnimFrame { offset:0.0,decls:Decls.parse("opacity:0") }
+        AnimFrame { offset:1.0,decls:Decls.parse("opacity:1") }
+    ] }
+    let stored = st.exprs.len()
+    assert stored > 0
+    for i in 0..400 {
+        sample.progress = if i % 2 == 0 { 0.25 } else { 0.75 }
+        e.set_samples(node,.None,[sample.clone()])
+        e.restyle_nodes(mut d,mut st,[node])
+        assert st.pool[st.of_node[node.ix]].opacity == sample.progress.to_f32()
+    }
+    assert st.exprs.len() == stored
+    assert st.used_size(st.pool[st.of_node[node.ix]].width,60.0,0.0) == 30.0
+    assert st.used_size(st.pool[st.of_node[node.ix]].width,200.0,0.0) == 40.0
+}
+
+test "only equal length expressions share a number" {
+    let d = dom.Document.new()
+    let e = Engine.new(Media {})
+    let rules = ["min(50%,40px)","max(50%,40px)","min(40px,50%)","min(50%,41px)","min(40%,50px)","clamp(1px,50%,40px)","calc(min(50%,40px) * 2)","calc(min(50%,40px) + 2px)","calc(min(50%,40px) + 2%)","round(up,50%,40px)","round(down,50%,40px)","min(50%,40px)"]
+    let want:[f32;12] = [40.0,100.0,40.0,41.0,50.0,40.0,80.0,42.0,44.0,120.0,80.0,40.0]
+    let sheet = ""
+    for i in 0..rules.len() { sheet.push("#r$i{width:${rules[i]}}") }
+    e.set_sheets([parse_sheet(sheet,"")])
+    let nodes:Vec<base.NodeId> = []
+    for i in 0..rules.len() {
+        let n = d.create_element("i")
+        d.set_attr(n,base.atom.ID,"r$i")
+        d.append(d.root,n)
+        nodes.push(n)
+    }
+    let st = e.style_all(mut d)
+    for i in 0..nodes.len() { assert st.used_size(st.pool[st.of_node[nodes[i].ix]].width,200.0,0.0) == want[i] }
+    assert st.pool[st.of_node[nodes[0].ix]].width == st.pool[st.of_node[nodes[11].ix]].width
+    assert st.pool[st.of_node[nodes[0].ix]].width != st.pool[st.of_node[nodes[2].ix]].width
+}
+
+test "slots of styles that nothing uses go to new ones, and the others keep their numbers" {
+    let d = dom.Document.new()
+    let main = d.create_element("main")
+    d.append(d.root,main)
+    let nodes:Vec<base.NodeId> = []
+    for i in 0..300 {
+        let n = d.create_element("i")
+        d.set_attr(n,base.atom.STYLE,"--v:$i;margin-left:${i}px")
+        d.append(main,n)
+        nodes.push(n)
+    }
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("@property --v { syntax:'<number>'; inherits:true; initial-value:0 } i{transition:opacity 1s;width:calc(var(--v) * 1px)}","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    d.changes.clear()
+    let still = st.of_node[nodes[299].ix]
+    let whole = st.epoch
+    let most:u64 = 0
+    for i in 0..5000 {
+        let n = nodes[i % 200]
+        d.set_attr(n,base.atom.STYLE,"--v:$i;margin-left:${i}px;font-size:${i % 7 + 9}px")
+        e.restyle(mut d,mut st)
+        d.changes.clear()
+        most = std.num.max(most,st.pool.len())
+        assert computed_text(st,n,.None,"width") == "${i}px" && computed_text(st,n,.None,"margin-left") == "${i}px"
+    }
+    assert st.epoch != whole && most < 1400 && st.texts.len() < 1400
+    assert st.of_node[nodes[299].ix] == still && computed_text(st,nodes[299],.None,"width") == "299px"
+}
+
+test "resets make no styles for pseudo-elements that can't show" {
+    let d = dom.Document.new()
+    let main = d.create_element("main")
+    d.append(d.root,main)
+    for i in 0..100 {
+        let n = d.create_element("i")
+        d.set_attr(n,base.atom.STYLE,"margin-left:${i}px")
+        d.append(main,n)
+    }
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("*,::before,::after,::backdrop,::selection{box-sizing:border-box;margin:0}i:last-child::after{content:'!';color:red}","")])
+    let st = e.style_all(mut d)
+    assert st.pseudos.len() == 1 && st.pool.len() == 103
+    let n = d.at(main).first
+    assert computed_text(st,n,.Before,"box-sizing") == ""
+    let id = e.ask_pseudo(mut d,mut st,n,.Before)
+    assert id != NO_STYLE && computed_text(st,n,.Before,"box-sizing") == "border-box"
+    assert st.pseudos.len() == 1 && computed_text(st,n,.None,"margin-left") == "0px"
+    assert e.ask_pseudo(mut d,mut st,n,.FirstLine) == NO_STYLE
+}
+
+test "an element hidden while its entry animation is taken back shows again" {
+    let d = dom.Document.new()
+    let node = d.create_element("section")
+    d.append(d.root,node)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("section[x]{display:none}section:not([x]){animation:in 1s}","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    d.changes.clear()
+    let sample = AnimSample { progress:0.5,frames:[
+        AnimFrame { offset:0.0,decls:Decls.parse("opacity:0") }
+        AnimFrame { offset:1.0,decls:Decls.parse("opacity:1") }
+    ] }
+    for _i in 0..4 {
+        e.set_samples(node,.None,[sample.clone()])
+        e.restyle_nodes(mut d,mut st,[node])
+        e.set_samples(node,.None,[])
+        e.restyle_nodes(mut d,mut st,[node])
+        assert computed_text(st,node,.None,"display") == "block"
+        d.set_attr(node,d.atoms.intern("x"),"")
+        e.restyle(mut d,mut st)
+        d.changes.clear()
+        assert computed_text(st,node,.None,"display") == "none"
+        e.set_samples(node,.None,[])
+        e.restyle_nodes(mut d,mut st,[node])
+        assert computed_text(st,node,.None,"display") == "none"
+        d.remove_attr(node,d.atoms.intern("x"),.None)
+        e.restyle(mut d,mut st)
+        d.changes.clear()
+        assert computed_text(st,node,.None,"display") == "block"
+    }
+}

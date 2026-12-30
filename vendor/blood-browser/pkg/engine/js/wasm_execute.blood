@@ -1,0 +1,311 @@
+namespace js.wasm
+
+priv fn span(base: u64, offset: u64, n: u64, len: u64) -> u64 fails { Trap } {
+    if base > len || offset > len-base || n > len-base-offset { fail Trap { msg: "memory access out of bounds" } }
+    base+offset
+}
+
+priv fn read(data: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v |= data[at+i].to_u64() << (i*8) }
+    v
+}
+
+priv fn write(mut data: Vec<u8>, at: u64, n: u64, v: u64) {
+    for i in 0..n { data[at+i] = (v >> (i*8)).to_u8() }
+}
+
+priv fn access(mut bytes: Vec<u8>, op: u32, address: u64, offset: u64, value: u64) -> u64 fails { Trap } {
+    let n: u64 = 1u64 << WIDTHS[op-40].to_u64()
+    let at = span(address,offset,n,bytes.len())?
+    if op >= 54 { write(mut bytes,at,n,value); return 0 }
+    let raw = read(bytes,at,n)
+    match op {
+        44 => raw.to_i8().to_u32().to_u64()
+        46 => raw.to_i16().to_u32().to_u64()
+        48 => raw.to_i8().to_u64()
+        50 => raw.to_i16().to_u64()
+        52 => raw.to_i32().to_u64()
+        _ => raw
+    }
+}
+
+priv fn mem_index(rt: js.Runtime, id: u32, i: u32) -> u32 {
+    rt.wasm.mem[rt.wasm.instances[id].memory[i]].index
+}
+
+priv fn bulk_op(mut rt: js.Runtime, id: u32, ins: Ins, mut r: Vec<Slot>, a: u32) fails { Trap } {
+    let op = ins.op
+    let m = rt.wasm.instances[id].module
+    let b = ins.b
+    let c = ins.c
+    if op == 265 { rt.wasm.instances[id].data[b] = false; return }
+    if op == 269 { rt.wasm.instances[id].elements[b] = []; return }
+    if op == 271 || op == 272 {
+        let table = rt.wasm.instances[id].tables[b]
+        let n = if op == 272 { rt.wasm.tables[table].items.len() } else { grow_table(mut rt,table,r[a+1].lo,r[a]) }
+        r[a].lo = if rt.wasm.tables[table].limits.addr == I32 { n.to_u32().to_u64() } else { n }
+        return
+    }
+    let dst = r[a].lo
+    let src = r[a+1].lo
+    let n = r[a+2].lo
+    if op <= 267 {
+        let d = mem_index(rt,id,if op == 264 { c } else { b })
+        check_span(dst,n,rt.buffers[d].len())?
+        if op == 264 {
+            let len = if rt.wasm.instances[id].data[b] { rt.wasm.modules[m].data[b].bytes.len() } else { 0 }
+            check_span(src,n,len)?
+            for i in 0..n { rt.buffers[d][dst+i] = rt.wasm.modules[m].data[b].bytes[src+i] }
+        } else if op == 267 {
+            for i in 0..n { rt.buffers[d][dst+i] = src.to_u8() }
+        } else {
+            let s = mem_index(rt,id,c)
+            check_span(src,n,rt.buffers[s].len())?
+            for i in 0..n {
+                let j = if d == s && dst > src { n-1-i } else { i }
+                rt.buffers[d][dst+j] = rt.buffers[s][src+j]
+            }
+        }
+        return
+    }
+    let d = rt.wasm.instances[id].tables[if op == 268 { c } else { b }]
+    check_span(dst,n,rt.wasm.tables[d].items.len())?
+    if op == 268 {
+        check_span(src,n,rt.wasm.instances[id].elements[b].len())?
+        for i in 0..n { rt.wasm.tables[d].items[dst+i] = rt.wasm.instances[id].elements[b][src+i] }
+    } else if op == 273 {
+        for i in 0..n { rt.wasm.tables[d].items[dst+i] = r[a+1] }
+    } else {
+        let s = rt.wasm.instances[id].tables[c]
+        check_span(src,n,rt.wasm.tables[s].items.len())?
+        for i in 0..n {
+            let j = if d == s && dst > src { n-1-i } else { i }
+            rt.wasm.tables[d].items[dst+j] = rt.wasm.tables[s].items[src+j]
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Frame { id: u32, m: u32, f: u32, base: u32, pc: u32 = 0 }
+
+priv fn ensure(mut rt: js.Runtime, mut regs: Vec<Slot>, n: u32) fails { js.Throw } {
+    if n > 1048576 { fail trap(mut rt,"Wasm register stack exhausted") }
+    while regs.len() < n { regs.push(Slot {}) }
+}
+
+priv fn host_call(mut rt: js.Runtime, frame: Frame, mut regs: Vec<Slot>) fails { js.Throw } {
+    let m = frame.m
+    let f = frame.f
+    let sig = rt.wasm.modules[m].funcs[f].sig
+    let base = frame.base
+    let args: Vec<js.Value> = []
+    for i in 0..rt.wasm.modules[m].sigs[sig].args.len() {
+        let t = rt.wasm.modules[m].sigs[sig].args[i]
+        args.push(to_js(mut rt,t,regs[base.to_u64()+i])?)
+    }
+    let callable = rt.wasm.instances[frame.id].hosts[f]
+    let value = rt.call(callable,js.UNDEFINED,args)?
+    let n = rt.wasm.modules[m].sigs[sig].results.len().to_u32()
+    ensure(mut rt,mut regs,base+n)?
+    let items: Vec<js.Value> = []
+    if n > 1 {
+        items = rt.iterate_to_vec(value)?
+        if items.len() != n {
+            fail rt.type_error("Wrong number of WebAssembly import results")
+        }
+    }
+    for i in 0..n {
+        let t = rt.wasm.modules[m].sigs[sig].results[i]
+        let v = if n == 1 { value } else { items[i] }
+        regs[base+i] = from_js(mut rt,t,v)?
+    }
+}
+
+priv fn enter(mut rt: js.Runtime, frame: Frame, mut regs: Vec<Slot>) fails { js.Throw } {
+    let m = frame.m
+    let f = frame.f
+    if rt.wasm.modules[m].funcs[f].body.code.is_empty() {
+        let body = translate(rt.wasm.modules[m],f,true) catch { Bad => fail trap(mut rt,"Cannot lower function") }
+        account(mut rt,body.code.len()*24+body.locals.len())?
+        rt.wasm.modules[m].funcs[f].body = move body
+    }
+    let sig = rt.wasm.modules[m].funcs[f].sig
+    let n = rt.wasm.modules[m].funcs[f].body.regs
+    // Two scratch words permit the same dispatch for unary/binary forms.
+    ensure(mut rt,mut regs,frame.base+n+2)?
+    let first = rt.wasm.modules[m].sigs[sig].args.len()
+    for i in first..rt.wasm.modules[m].funcs[f].body.locals.len() {
+        regs[frame.base.to_u64()+i] = zero(rt.wasm.modules[m].funcs[f].body.locals[i])
+    }
+}
+
+priv fn indirect(rt: js.Runtime, frame: Frame, ins: Ins, regs: [Slot]) -> Target fails { Trap } {
+    let table = rt.wasm.instances[frame.id].tables[ins.c]
+    let argc = rt.wasm.modules[frame.m].sigs[ins.b].args.len()
+    let ix = regs[(frame.base+ins.a).to_u64()+argc].lo
+    if ix >= rt.wasm.tables[table].items.len() { fail Trap { msg: "undefined element" } }
+    let ref = rt.wasm.tables[table].items[ix].lo
+    let .Some(target) = rt.wasm.functions.lookup(ref) else { fail Trap { msg: "uninitialized element" } }
+    let m = rt.wasm.instances[target.instance].module
+    let sig = rt.wasm.modules[m].funcs[target.func].sig
+    if rt.wasm.modules[m].sigs[sig] != rt.wasm.modules[frame.m].sigs[ins.b] { fail Trap { msg: "indirect call type mismatch" } }
+    target
+}
+
+/// Run register-only instructions with one borrowed code slice. Return
+/// before any host call, frame change or access to the runtime arenas.
+priv fn run_registers(code: [Ins], base: u32, mut pc: u32, mut r: Vec<Slot>, mut fuel: u32) fails { Trap } {
+    while fuel != 0 {
+        let ins = code[pc]
+        let op = ins.op & 32767
+        let a = base+ins.a
+        let b = ins.b
+        fuel -= 1
+        pc += 1
+        if op >= 69 && op <= 196 || op >= 256 && op < 264 {
+            let x = r[base+b].lo
+            let y = if ins.c == NONE { ins.imm } else { r[base+ins.c].lo }
+            let z = number(op,x,y)?
+            r[a].lo = z
+            continue
+        }
+        match op {
+            4 | 12 | 13 => {
+                if op != 12 {
+                    let cmp = ins.op >> 16
+                    let cond = if cmp == 0 { r[a].lo } else { compare(cmp,r[a].lo,r[a+1].lo) }
+                    if (cond == 0) != (op == 4) { continue }
+                }
+                for j in 0..ins.c { r[base+b+j] = r[a-ins.c+j] }
+                pc = ins.imm.to_u32()
+            }
+            14 => { pc += std.num.min(r[a].lo.to_u32(),b) }
+            27 => { if r[a+2].lo == 0 { r[a] = r[a+1] } }
+            32 => { r[a] = r[base+b] }
+            33 | 34 => { r[base+b] = r[a] }
+            65 => { r[a].lo = ins.imm }
+            208 => { r[a].lo = js.NULL.bits }
+            209 => { r[a].lo = bit(r[a].lo == js.NULL.bits) }
+            _ => { pc -= 1; fuel += 1; return }
+        }
+    }
+}
+
+priv fn execute(mut rt: js.Runtime, id: u32, func: u32, mut r: Vec<Slot>) fails { js.Throw } {
+    let frame = Frame { id, m: rt.wasm.instances[id].module, f: func, base: 0 }
+    let stack: Vec<Frame> = []
+    if func < rt.wasm.modules[frame.m].imported { host_call(mut rt,frame,mut r)?; return }
+    enter(mut rt,frame,mut r)?
+    let fuel: u32 = 0
+    loop {
+        if fuel == 0 { rt.poll()?; fuel = 4096 }
+        run_registers(rt.wasm.modules[frame.m].funcs[frame.f].body.code,frame.base,mut frame.pc,mut r,mut fuel) catch { Trap { msg } => fail trap(mut rt,msg) }
+        if fuel == 0 { continue }
+        fuel -= 1
+        let ins = rt.wasm.modules[frame.m].funcs[frame.f].body.code[frame.pc]
+        frame.pc += 1
+        let op = ins.op & 32767
+        let base = frame.base
+        let a = base+ins.a
+        let b = ins.b
+        let inst = frame.id
+        if op >= 512 {
+            simd_execute(mut rt,frame,ins,mut r,a) catch { Trap { msg } => fail trap(mut rt,msg) }
+            continue
+        }
+        if op >= 40 && op <= 62 {
+            let addr = if op < 54 { r[base+ins.c].lo } else { r[a].lo }
+            let value = if ins.op & 32768 != 0 { r[base+ins.c].lo } else { r[a+1].lo }
+            let i = mem_index(rt,inst,b)
+            let result = access(mut rt.buffers[i],op,addr,ins.imm,value) catch { Trap { msg } => fail trap(mut rt,msg) }
+            if op < 54 { r[a].lo = result }
+            continue
+        }
+        match op {
+            0 => fail trap(mut rt,"unreachable")
+            15 => {
+                for j in 0..ins.c { r[base+j] = r[a+j] }
+                if stack.is_empty() { return }
+                frame = stack[stack.len()-1]
+                stack.truncate(stack.len()-1)
+            }
+            16 | 17 | 18 | 19 => {
+                let dest = if op & 1 == 0 { Target { instance: inst, func: b } } else {
+                    indirect(rt,frame,ins,r) catch { Trap { msg } => fail trap(mut rt,msg) }
+                }
+                // Imported Wasm functions retain their exact signature and
+                // bits (NaN payloads, vectors) without crossing through JS.
+                if op & 1 == 0 && b < rt.wasm.modules[frame.m].imported {
+                    let callable = rt.wasm.instances[inst].funcs[b]
+                    if rt.wasm.functions.lookup(callable.bits) is .Some(target) { dest = target }
+                }
+                let m = rt.wasm.instances[dest.instance].module
+                let f = dest.func
+                let tail = op >= 18
+                if tail {
+                    let sig = rt.wasm.modules[m].funcs[f].sig
+                    for j in 0..rt.wasm.modules[m].sigs[sig].args.len().to_u32() { r[base+j] = r[a+j] }
+                }
+                let next = Frame { id: dest.instance, m, f, base: if tail { base } else { a } }
+                if f < rt.wasm.modules[m].imported {
+                    host_call(mut rt,next,mut r)?
+                    if tail {
+                        if stack.is_empty() { return }
+                        frame = stack[stack.len()-1]
+                        stack.truncate(stack.len()-1)
+                    }
+                } else {
+                    if !tail {
+                        if stack.len() >= 16384 { fail trap(mut rt,"Wasm call stack exhausted") }
+                        stack.push(frame)
+                    }
+                    frame = next
+                    enter(mut rt,frame,mut r)?
+                }
+            }
+            35 => { r[a] = rt.wasm.globals[rt.wasm.instances[inst].globals[b]].value }
+            36 => {
+                let g = rt.wasm.instances[inst].globals[b]
+                rt.wasm.globals[g].value = r[a]
+            }
+            37 | 38 => {
+                let t = rt.wasm.instances[inst].tables[b]
+                let i = r[a].lo
+                if i >= rt.wasm.tables[t].items.len() { fail trap(mut rt,"table access out of bounds") }
+                if op == 37 { r[a] = rt.wasm.tables[t].items[i] } else { rt.wasm.tables[t].items[i] = r[a+1] }
+            }
+            63 | 64 => {
+                let i = rt.wasm.instances[inst].memory[b]
+                let n = if op == 63 { pages(rt,i) } else { grow(mut rt,i,r[a].lo) }
+                r[a].lo = if rt.wasm.mem[i].limits.addr == I32 { n.to_u32().to_u64() } else { n }
+            }
+            210 => { r[a].lo = rt.wasm.instances[inst].funcs[b].bits }
+            _ => { bulk_op(mut rt,inst,ins,mut r,a) catch { Trap { msg } => fail trap(mut rt,msg) } }
+        }
+    }
+}
+
+priv fn invoke(mut rt: js.Runtime, a: js.Args) -> js.Value fails { js.Throw } {
+    let .Some(dest) = rt.wasm.functions.lookup(rt.callee(a).bits) else { fail rt.type_error("Invalid WebAssembly function") }
+    let m = rt.wasm.instances[dest.instance].module
+    let sig = rt.wasm.modules[m].funcs[dest.func].sig
+    let r: Vec<Slot> = []
+    for i in 0..rt.wasm.modules[m].sigs[sig].args.len() {
+        let t = rt.wasm.modules[m].sigs[sig].args[i]
+        let v = rt.arg(a,i.to_u32())
+        r.push(from_js(mut rt,t,v)?)
+    }
+    let n = rt.wasm.modules[m].sigs[sig].results.len()
+    if rt.wasm.modules[m].sigs[sig].results.contains(V128) { fail rt.type_error("Cannot return v128 to JavaScript") }
+    execute(mut rt,dest.instance,dest.func,mut r)?
+    if n == 0 { return js.UNDEFINED }
+    let values: Vec<js.Value> = []
+    for i in 0..n {
+        let t = rt.wasm.modules[m].sigs[sig].results[i]
+        let v = to_js(mut rt,t,r[i])?
+        if n == 1 { return v }
+        values.push(v)
+    }
+    rt.new_array(values)
+}

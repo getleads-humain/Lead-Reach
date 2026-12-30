@@ -1,0 +1,664 @@
+/// What to do when the I/O thread answers.
+namespace web
+
+priv fn event_id(ev: net.Event) -> u64 {
+    match ev {
+        .UploadReady(id) => id.raw
+        .Uploads { id, .. } => id.raw
+        .Preflight(_) => 0
+        .Head { id, .. } => id.raw
+        .Data { id, .. } => id.raw
+        .Done { id, .. } => id.raw
+        .Failed { id, .. } => id.raw
+        .Cookies { id, .. } => id.raw
+        .CookieList { id, .. } => id.raw
+        .CookieBatch(_) => 0
+        .Fonts { id, .. } => id.raw
+        .EncodedSize { id, .. } | .WsHandshake { id, .. } => id.raw
+        .WsOpened { id, .. } => id.raw
+        .WsMessage { id, .. } => id.raw
+        .WsClosed { id, .. } => id.raw
+    }
+}
+
+/// Handle one event. Events of loads that were given up are dropped.
+pub fn Host.on_event(mut h: Host, move ev: net.Event) {
+    if ev is .CookieBatch(cookies) { h.publish_cookie_batch(cookies); return }
+    if ev is .EncodedSize { .. } | .WsHandshake { .. } { return }
+    let id = event_id(ev)
+    if id == net.WIRE.raw {
+        if move ev is .WsMessage { bytes, .. } { h.tools.wire.push(move bytes) }
+        return
+    }
+    if h.o.trace_turns {
+        mark_input(mut h, id, ev)
+        if ev is .Head { head, .. } && !head.timing.is_empty() { transport_turn(mut h, id, head) }
+    }
+    let last = ev is .Done | .Failed | .WsClosed | .Fonts | .Cookies | .CookieList
+    let cause = Cause {}
+    let bound: Option<(u32, u32, u32)> = .None
+    let doc: u32 = 0
+    if h.loads.get_view(id) is .Some(p) {
+        doc = p.doc
+        if last && h.o.timings && h.settling && p.what is .Image(_) | .Font(_) | .Sheet(_) | .FontFile(_) {
+            h.scheduler.paint_activity = now()
+        }
+        if last && p.data_start != 0 {
+            h.scheduler.data_activity = now()
+            h.scheduler.stir_wall = h.scheduler.data_activity
+        }
+        if p.what is .Bound { api, token } { cause = p.cause; bound = .Some((p.doc, api, token)) }
+    } else {
+        return
+    }
+    timing_event(mut h, id, doc, ev)
+    if bound is .Some(b) {
+        if b.1 == API_WS && ev is .WsOpened { .. } { h.tools.cookies_dirty = true }
+        if ev is .Head { head, .. } && essence(header(head, "content-type")) == "text/event-stream" {
+            if h.loads.index_of_opt(id) is .Some(i) { h.loads.with_value_mut(i, { mut r => r.data_start = 0 }) }
+        }
+        if last { finish_load(mut h, id) }
+        h.bound.push(BoundEvent { cause, doc: b.0, api: b.1, token: b.2, event: move ev })
+        return
+    }
+    let back = h.at
+    h.enter(doc)
+    match move ev {
+        .Head { head, .. } => on_head(mut h, id, move head)
+        .Data { bytes, .. } => on_data(mut h, bytes)
+        .Done { bytes, .. } => {
+            if finish_load(mut h, id) is .Some(p) {
+                let ok = !(p.head is .Some(hd) && hd.status >= 400)
+                on_done(mut h, move p, move bytes)
+                preload_heard(mut h, id, ok)
+            }
+        }
+        .Failed { kind, message, blocked_url, .. } => {
+            if finish_load(mut h, id) is .Some(p) {
+                on_failed(mut h, move p, kind, message, blocked_url)
+                preload_heard(mut h, id, false)
+            }
+        }
+        .Fonts { files, watch, hit, index, .. } => {
+            let _ = finish_load(mut h, id)
+            h.fonts_listed(move files, move watch, hit, move index)
+        }
+        _ => {}
+    }
+    h.enter(back)
+}
+
+priv fn finish_load(mut h: Host, id: u64) -> Option<Pending> {
+    let p = h.loads.remove(id)
+    // Files of the system aren't network traffic.
+    if p is .Some(q) && !(q.what is .FontFile(_) | .FontIndex) {
+        if q.what is .Bound { api, .. } && api == API_WS { return move p }
+        if h.active > 0 {
+            h.active -= 1
+            if h.active == 0 { h.quiet_since = now() }
+            if h.active == 2 { h.quiet_two_since = now() }
+        }
+    }
+    move p
+}
+
+/// A response can have several Content-Type fields or one combined
+/// field. Use the last valid MIME type; a quoted parameter can contain a
+/// comma. Consecutive declarations of the same type share their charset.
+priv fn document_mime(head: net.Head) -> (str, str) {
+    let kind = ""
+    let charset = ""
+    for h in head.headers {
+        if h.name != "content-type" { continue }
+        let raw: view str = h.value
+        let start: u64 = 0
+        let quoted = false
+        let escape = false
+        for i in 0..raw.len()+1 {
+            if i < raw.len() {
+                let b = raw.byte(i)
+                if escape { escape = false; continue }
+                if quoted && b == 92 { escape = true; continue }
+                if b == '"' { quoted = !quoted }
+                if b != ',' || quoted { continue }
+            }
+            let at = start
+            start = i+1
+            let .Some(mime) = net.normalized_mime(raw[at..i]) else { continue }
+            let next = essence(mime)
+            if next == "*/*" { continue }
+            if next != kind { charset = "" }
+            if mime_param(mime, "charset") is .Some(label) { charset = label.clone() }
+            kind = move next
+        }
+    }
+    // Preserve the loader's handling of unsupported or absent types;
+    // a binary response isn't an invitation to parse its bytes as HTML.
+    if kind.is_empty() {
+        let raw: view str = header(head, "content-type")
+        return (essence(raw), charset_of(raw))
+    }
+    (move kind, move charset)
+}
+
+priv fn on_head(mut h: Host, id: u64, move head: net.Head) {
+    let is_doc = false
+    if h.loads.get_view(id) is .Some(p) { is_doc = p.what is .Document }
+    if !is_doc {
+        let at = h.loads.index_of_opt(id)
+        if at is .Some(i) { h.loads.with_value_mut(i, { mut p => p.head = .Some(head.clone()) }) }
+        return
+    }
+    if framing_refused(h, head) is .Some(why) {
+        refuse_frame(mut h, id, head.url, why)
+        return
+    }
+    let (kind, charset) = document_mime(head)
+    if object_refused(mut h, head, kind) {
+        refuse_frame(mut h, id, head.url, "Failed to load '${head.url}' as a plugin: the server answered ${head.status.to_u32()}.")
+        return
+    }
+    csp_document(mut h, head)
+    key_cluster(mut h, head)
+    if h.at == 0 { h.clock.mark("first byte") }
+    let changed: view str = header(head, "last-modified")
+    let stamp = if changed == "" { 0.0 } else { js.date.parse(changed) }
+    h.doc.modified = if stamp.is_finite() { stamp } else { 0.0 }
+    h.doc.url = with_fragment(head.url, h.doc.url)
+    let doc = h.at
+    let url = h.doc.url.clone()
+    journal_address(mut h, doc, url)
+    let attached = std.text.eq_ignore_ascii_case(header(head, "content-disposition").trim(), "attachment")
+        || lower(header(head, "content-disposition")).starts_with("attachment;")
+    if head.navigation_referrer is .Some(value) { h.view.referrer = value.clone() }
+    // Local documents keep their creator's policy. A new HTTP response
+    // replaces it (even with the default) before declaring a refresh.
+    if !url.starts_with("blob:") && !url.starts_with("data:") {
+        h.view.referer_policy = net.response_referrer_policy(head.headers)
+    }
+    // The header asks for the same as `<meta http-equiv=refresh>`, and comes before one.
+    if !attached && parse_refresh(header(head, "refresh")) is .Some(r) {
+        declare_refresh(mut h, r)
+    }
+    h.view.head = .Some(move head)
+    if attached {
+        fail_document(mut h, .Unsupported, "a download, not a page")
+        return
+    }
+    if kind.is_empty() {
+        // Decided by the first bytes: see `on_data`.
+        h.view.shape = .Text
+        h.view.phase = .Loading
+        h.view.sniffing = true
+        return
+    }
+    take_type(mut h, kind, charset)
+}
+
+/// The address keeps the fragment it was asked with: responses never carry one.
+priv fn with_fragment(url: str, asked: str) -> str {
+    let out = base.own(url)
+    if !url.contains("#") {
+        let at = asked.find("#") ?? asked.len()
+        out.push(asked[at..])
+    }
+    out
+}
+
+priv fn take_type(mut h: Host, kind: str, charset: str) {
+    h.view.sniffing = false
+    let .Some(shape) = shape_of(kind) else {
+        fail_document(mut h, .Unsupported, "$kind can't be shown as a page")
+        return
+    }
+    h.view.shape = if is_feed(kind) { .Text } else { shape }
+    h.view.phase = .Loading
+    h.doc.content_type = if is_feed(kind) { "text/plain" } else { base.own(kind) }
+    if shape is .Html { begin_parse(mut h, charset) }
+    h.view.charset = base.own(charset)
+}
+
+priv fn on_data(mut h: Host, bytes: [u8]) {
+    if h.view.phase is .Failed || h.view.barred { return }
+    if h.view.sniffing {
+        h.view.body.push_bytes(bytes)
+        if h.view.body.len() < 1445 { return }
+        sniffed(mut h)
+        return
+    }
+    if h.view.shape is .Html { feed_doc(mut h, bytes) } else if h.view.body.len() + bytes.len() <= MAX_TEXT_DOCUMENT { h.view.body.push_bytes(bytes) }
+}
+
+priv fn sniffed(mut h: Host) {
+    let kind = sniff(h.view.body)
+    take_type(mut h, kind, "")
+    if h.view.shape is .Html {
+        let b = std.mem.replace(mut h.view.body, std.bytes.Bytes.new())
+        feed_doc(mut h, b)
+    }
+}
+
+/// The slots that one request was for.
+priv fn sheet_and_twins(h: Host, ix: u32) -> Vec<u32> {
+    let all = [ix]
+    for i in 0..h.view.sheets.len() { if h.view.sheets[i].twin == ix { all.push(i.to_u32()) } }
+    all
+}
+
+priv fn sheet_came(mut h: Host, ix: u32, head: Option<net.Head>, kind: str, status: u16, bytes: [u8]) {
+    let e = essence(kind)
+    let strict = head is .Some(hd) && (lower(header(hd, "x-content-type-options")) == "nosniff" || opaque_text(hd, e, bytes))
+    let kept = h.view.sheets[ix].depth > 0 || as_promised(mut h, h.view.sheets[ix].owner, head, bytes)
+    let good = kept && status < 400 && (e == "text/css" || (!strict && (e.is_empty() || !e.contains("/") || h.doc.quirks is .Yes)))
+    if good {
+        let label = charset_of(kind)
+        if label.is_empty() { label = css_charset(bytes) }
+        if label.is_empty() { label = h.doc.encoding.clone() }
+        let text = html.decode(bytes, label)
+        let from: str = if head is .Some(hd) { hd.url.clone() } else { h.view.sheets[ix].url.clone() }
+        sheet_text(mut h, ix, text, from)
+    } else {
+        h.view.sheets[ix].state = .Failed
+        let url = h.view.sheets[ix].url.clone()
+        h.note("stylesheet $url not used: status ${status.to_u32()}, type ${e}")
+    }
+    if h.o.scripts && h.view.sheets[ix].depth == 0 && !h.view.sheets[ix].dead {
+        h.view.scripts.resources.push((h.view.sheets[ix].owner, h.view.sheets[ix].state is .Done))
+    }
+    import_ended(mut h, ix)
+    load_ended(mut h)
+}
+
+priv fn sheet_lost(mut h: Host, ix: u32, message: str) {
+    h.view.sheets[ix].state = .Failed
+    let url = h.view.sheets[ix].url.clone()
+    h.note("stylesheet $url: $message")
+    if h.o.scripts && h.view.sheets[ix].depth == 0 && !h.view.sheets[ix].dead {
+        h.view.scripts.resources.push((h.view.sheets[ix].owner, h.view.sheets[ix].state is .Done))
+    }
+    import_ended(mut h, ix)
+    load_ended(mut h)
+}
+
+priv fn on_done(mut h: Host, move p: Pending, move bytes: Vec<u8>) {
+    let kind: str = if p.head is .Some(hd) { base.own(header(hd, "content-type")) } else { "" }
+    let status: u16 = if p.head is .Some(hd) { hd.status } else { 200 }
+    match p.what {
+        .Document => {
+            if h.view.phase is .Failed { return }
+            if bytes.len() > 0 { on_data(mut h, bytes) }
+            if h.view.sniffing { sniffed(mut h) }
+            if h.view.phase is .Failed || h.view.barred { return }
+            match h.view.shape {
+                .Html => end_input(mut h)
+                _ => build_document(mut h)
+            }
+        }
+        .Sheet(ix) => {
+            let head = p.head.clone()
+            for k in sheet_and_twins(h, ix) { sheet_came(mut h, k, head, kind, status, bytes) }
+        }
+        .Image(ix) => {
+            if p.head is .Some(hd) {
+                h.images[ix].opaque = hd.opaque
+                if !hd.opaque && status < 400 && essence(kind) == "image/svg+xml" {
+                    h.images[ix].sprite_ok = fetch_origin(hd.url) == fetch_origin(h.images[ix].url)
+                }
+            }
+            // Whatever the status: many servers send a placeholder with their 404, and browsers show it.
+            image_arrived(mut h, ix, .Some(move bytes), kind)
+        }
+        .Font(ix) => h.font_arrived(ix, if status >= 400 { .None } else { .Some(move bytes) })
+        .FontFile(read) => h.font_file_arrived(read, .Some(move bytes))
+        .FontIndex => {}
+        .Preload(i) => {
+            let owner = h.view.spec.entries[i].owner
+            if owner.is_some() && h.o.scripts { h.view.scripts.resources.push((owner, status < 400)) }
+            if h.view.spec.buffered + bytes.len() <= 16_777_216 {
+                h.view.spec.buffered += bytes.len()
+                let entry = h.view.spec.entries[i]
+                h.view.spec.entries[i].available = status < 400 && !bytes.is_empty() && entry.dest is .Image && entry.mode is .NoCors
+                h.view.spec.entries[i].body = .Some(move bytes)
+                h.view.spec.entries[i].head = p.head.clone()
+            }
+        }
+        .Script(ix) => script_response(mut h, ix, status, kind, bytes, p.head)
+        .Media { ix, generation } => {
+            let wav = status >= 200 && status < 300 && (essence(kind) is "audio/wav" | "audio/x-wav" | "audio/wave")
+            media_arrived(mut h, ix, generation, if wav { .Some(move bytes) } else { .None })
+        }
+        .Bound { .. } => {}
+    }
+}
+
+/// Another origin's answer, sent without CORS, that plainly is a document or data: Chrome keeps such from the
+/// page ("opaque response blocking") where the type alone would let it pass.
+priv fn opaque_text(hd: net.Head, mime: str, bytes: [u8]) -> bool {
+    if !hd.opaque { return false }
+    let i: u64 = 0
+    while i < bytes.len() && bytes[i] <= ' ' { i += 1 }
+    if i == bytes.len() { return false }
+    let b = bytes[i..]
+    if mime == "text/html" { return b[0] == '<' }
+    if mime is "application/xml" | "text/xml" || mime.ends_with("+xml") { return starts(b, b"<?xml") }
+    if mime is "application/json" | "text/json" || mime.ends_with("+json") {
+        i = 1
+        while i < b.len() && b[i] <= ' ' { i += 1 }
+        return b[0] == '{' && i < b.len() && b[i] == '"'
+    }
+    false
+}
+
+/// `@charset "x";` at the very start of a sheet.
+priv fn css_charset(b: [u8]) -> str {
+    if !starts(b, b"@charset \"") { return "" }
+    let i: u64 = 10
+    while i < b.len() && i < 100 && b[i] != '"' { i += 1 }
+    std.text.from_utf8_lossy(b[10..i])
+}
+
+priv fn csp_redirect_note(mut h: Host, name: str, node: base.NodeId, blocked_url: str) {
+    if blocked_url.is_empty() { return }
+    let _ = csp_url(mut h, name, blocked_url, node, false, false, true)
+}
+
+priv fn on_failed(mut h: Host, move p: Pending, kind: net.ErrorKind, message: str, blocked_url: str) {
+    match p.what {
+        .Document => {
+            if !blocked_url.is_empty() && h.view.parent != NO_SLOT {
+                let child = h.at
+                let parent = h.view.parent
+                let owner = h.view.owner
+                h.enter(parent)
+                let object = holds_document(h.doc, owner)
+                csp_redirect_note(mut h, if object { "object-src" } else { "frame-src" }, owner, blocked_url.clone())
+                h.enter(child)
+            }
+            if h.view.parent != NO_SLOT && !(kind is .Aborted) && !h.view.retired { h.note("frame: $message") }
+            fail_document(mut h, .Net(kind), message)
+        }
+        .Sheet(ix) => {
+            let node = if ix.to_u64() < h.view.sheets.len() { h.view.sheets[ix].owner } else { base.NO_NODE }
+            csp_redirect_note(mut h, "style-src-elem", node, blocked_url.clone())
+            for k in sheet_and_twins(h, ix) { sheet_lost(mut h, k, message) }
+        }
+        .Image(ix) => {
+            csp_redirect_note(mut h, "img-src", base.NO_NODE, blocked_url.clone())
+            let url: view str = h.images[ix].url
+            let short: str = url[..url.floor_char_boundary(200)]
+            h.note("image $short: $message")
+            image_arrived(mut h, ix, .None, "")
+        }
+        .Font(ix) => {
+            csp_redirect_note(mut h, "font-src", base.NO_NODE, blocked_url.clone())
+            h.font_arrived(ix, .None)
+        }
+        .FontFile(read) => h.font_file_arrived(read, .None)
+        .FontIndex => {}
+        .Preload(i) => {
+            if i.to_u64() < h.view.spec.entries.len() {
+                let dest = h.view.spec.entries[i].dest
+                let name = csp_directive_for(dest)
+                if !name.is_empty() { csp_redirect_note(mut h, name, base.NO_NODE, blocked_url.clone()) }
+            }
+            let owner = h.view.spec.entries[i].owner
+            if owner.is_some() && h.o.scripts { h.view.scripts.resources.push((owner, false)) }
+            h.view.spec.entries[i].used = true
+            h.view.spec.entries[i].failed = true
+        }
+        .Script(ix) => {
+            let node = if ix.to_u64() < h.view.scripts.items.len() { h.view.scripts.items[ix].node } else { base.NO_NODE }
+            csp_redirect_note(mut h, "script-src-elem", node, blocked_url.clone())
+            h.view.scripts.items[ix].state = .Failed
+        }
+        .Media { ix, generation } => {
+            csp_redirect_note(mut h, "media-src", base.NO_NODE, blocked_url.clone())
+            media_arrived(mut h, ix, generation, .None)
+        }
+        .Bound { .. } => {}
+    }
+}
+
+/// The current document can't be shown. The page itself fails. A frame gets a document that says so, of an
+/// origin of its own: its element hears `load` as for any other, and learns no more.
+priv fn fail_document(mut h: Host, kind: LoadFail, message: str) {
+    h.view.parser.clear()
+    if h.view.parent != NO_SLOT && !h.view.retired {
+        // Objects and embeds report failed loads, including an unsupported sniffed type.
+        if object_owner(h).is_some() { h.view.barred = true }
+        h.view.opaque_origin = true
+        h.doc.base_url = ""
+        h.set_content("", "chrome-error://chromewebdata/")
+        h.view.error = .Some(LoadError { kind, message: base.own(message) })
+        return
+    }
+    h.view.phase = .Failed
+    h.view.error = .Some(LoadError { kind, message: base.own(message) })
+    if h.view.parent != NO_SLOT { left_frame(mut h) }
+}
+
+/// One of the loads that hold back the current document's `load` event ended.
+priv fn load_ended(mut h: Host) {
+    if h.view.pending > 0 { h.view.pending -= 1 }
+    maybe_complete(mut h)
+}
+
+/// The tree is whole: `DOMContentLoaded` time.
+priv fn document_parsed(mut h: Host) {
+    restore_history_form_state(mut h)
+    h.view.phase = .Interactive
+    h.platform.realm.timing.interactive = elapsed_ms(h)
+    h.view.scripts.dom_ready = !h.o.scripts
+    maybe_complete(mut h)
+}
+
+/// The delay counts from the end of the load, as in Chrome: nothing of the page is cut off.
+priv fn declare_refresh(mut h: Host, r: Refresh) {
+    let .Some(u) = h.resolve(r.url) else { return }
+    let queued = (r.seconds, u.clone(), navigation_source(h))
+    if h.view.phase is .Complete { h.view.refresh = .Some(move queued) } else { h.view.declared = .Some(move queued) }
+    h.view.arrival = .Replace
+}
+
+priv fn maybe_complete(mut h: Host) {
+    if !(h.view.phase is .Interactive) || !h.view.scripts.dom_ready || h.view.pending > 0 { return }
+    h.view.phase = .Complete
+    let declared = std.mem.take(mut h.view.declared)
+    if h.view.refresh.is_none() { h.view.refresh = move declared }
+    h.platform.realm.timing.complete = elapsed_ms(h)
+    if !h.o.scripts { reload_scroll(mut h) }
+    // With scripts the child window and frame element receive load before
+    // the parent may transition to complete.
+    if h.view.parent != NO_SLOT && !h.o.scripts { left_frame(mut h) }
+}
+
+/// Tell the parent document that this frame is as loaded as it will be.
+priv fn left_frame(mut h: Host) {
+    let me = h.at
+    h.enter(h.view.parent)
+    h.view.layout_dirty = true
+    load_ended(mut h)
+    h.enter(me)
+}
+
+/// Make a tree for a document that isn't markup, the way Chrome does.
+priv fn build_document(mut h: Host) {
+    let body = std.mem.replace(mut h.view.body, std.bytes.Bytes.new())
+    match h.view.shape {
+        .Svg | .Xml => {
+            if !xml_document(mut h, body) {
+                // Not well-formed: show what the HTML parser makes of it.
+                h.note("The document is not well-formed XML")
+                h.view.malformed = true
+                // Keep XML's decoding decision. In particular, do not
+                // inherit a same-origin parent's HTML encoding here.
+                begin_parse(mut h, h.doc.encoding.clone())
+                feed_doc(mut h, body)
+                end_input(mut h)
+                return
+            }
+        }
+        .Image => image_document(mut h, std.bytes.Bytes.into_vec(move body))
+        _ => {
+            let mime = h.doc.content_type.clone()
+            let json = mime is "application/json" | "text/json" || mime.ends_with("+json")
+            let label = if !h.view.charset.is_empty() { h.view.charset.clone() } else { encoding_around(h) }
+            if json {
+                // A JSON MIME type always uses UTF-8, even with a
+                // conflicting charset parameter or a legacy parent.
+                h.doc.encoding = "UTF-8"
+                h.doc.encoding_named = true
+                text_document(mut h, fetch_utf8(body))
+            } else if label.is_empty() {
+                let made = html.decode_guessed(body, guess_for(h.doc.url))
+                h.doc.encoding = made.1.clone()
+                text_document(mut h, made.0)
+            } else {
+                let text = html.decode(body, label)
+                h.doc.encoding = html.encoding_name(label) ?? "UTF-8"
+                h.doc.encoding_named = !h.view.charset.is_empty()
+                text_document(mut h, text)
+            }
+        }
+    }
+    scan(mut h, true)
+    document_parsed(mut h)
+}
+
+/// The encoding an XML declaration names, or UTF-8.
+priv fn xml_encoding(bytes: [u8]) -> str {
+    if bytes.len() <= 5 || !starts(bytes,b"<?xml") || !is_space(bytes[5]) { return "utf-8" }
+    let head = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), 200)])
+    let end = head.find("?>") ?? 0
+    let at = head.find("encoding") ?? end
+    if at >= end || !is_space(head.byte(at-1)) { return "utf-8" }
+    let eq = skip_space(head, at+8)
+    if eq >= end || head.byte(eq) != '=' { return "utf-8" }
+    let open = skip_space(head, eq+1)
+    if open >= end || !(head.byte(open) is 34 | 39) { return "utf-8" }
+    // A standalone declaration can follow the encoding pseudo-attribute.
+    for i in open+1..end {
+        if head.byte(i) == head.byte(open) { return base.own(head[open+1..i]) }
+    }
+    "utf-8"
+}
+
+/// Build the current document from XML; false when it isn't well-formed. Its scripts run in order
+/// once it's all there.
+priv fn xml_document(mut h: Host, bytes: [u8]) -> bool {
+    let label = if starts(bytes,b"\xFE\xFF") { "utf-16be" }
+        else if starts(bytes,b"\xFF\xFE") { "utf-16le" }
+        else if starts(bytes,b"\xEF\xBB\xBF") { "utf-8" }
+        else if h.view.charset.is_empty() { xml_encoding(bytes) }
+        else { h.view.charset.clone() }
+    h.doc.encoding = html.encoding_name(label) ?? "UTF-8"
+    let parsed = html.parse_xml_checked(html.decode(bytes, h.doc.encoding)) catch { html.XmlError { .. } => return false }
+    h.doc.quirks = .No
+    if h.view.parent == NO_SLOT && unstyled_xml(parsed) { xml_source(mut h, parsed); return true }
+    let root = h.doc.root
+    let c = parsed.nodes[parsed.root.ix].first
+    while c.is_some() {
+        let n = h.doc.graft(parsed, c)
+        h.doc.append(root, n)
+        c = parsed.nodes[c.ix].next
+    }
+    let at = h.doc.next_in(root, root)
+    while at.is_some() {
+        if is_script(h.doc, at) { queue_script(mut h, at, true) }
+        at = h.doc.next_in(at, root)
+    }
+    true
+}
+
+/// `<html><head></head><body></body></html>` with a style on the body. Returns head and body.
+priv fn bare_document(mut d: dom.Document, body_style: str) -> (base.NodeId, base.NodeId) {
+    let root = d.create_element("html")
+    let head = d.create_element("head")
+    let body = d.create_element("body")
+    d.append(d.root, root)
+    d.append(root, head)
+    d.append(root, body)
+    if !body_style.is_empty() { d.set_attr(body, base.atom.STYLE, body_style) }
+    (head, body)
+}
+
+priv fn text_document(mut h: Host, text: str) {
+    h.view.self_made = true
+    h.doc.quirks = .No
+    let made = bare_document(mut h.doc, "")
+    let meta = h.doc.create_element("meta")
+    h.doc.set_attr(meta, base.atom.NAME, "color-scheme")
+    h.doc.set_attr(meta, base.atom.CONTENT, "light dark")
+    h.doc.append(made.0, meta)
+    let pre = h.doc.create_element("pre")
+    h.doc.set_attr(pre, base.atom.STYLE, "word-wrap: break-word; white-space: pre-wrap;")
+    h.doc.append(made.1, pre)
+    let t = h.doc.create_text(text)
+    h.doc.append(pre, t)
+}
+
+priv fn image_document(mut h: Host, move body: Vec<u8>) {
+    h.view.self_made = true
+    let url = h.doc.url.clone()
+    let size = if image.probe(body, image.Caps.default()) is .Some(i) { (i.w, i.h) } else { (0u32, 0u32) }
+    let made = bare_document(mut h.doc, "margin: 0px; height: 100%; background-color: rgb(14, 14, 14);")
+    let root = h.doc.nodes[made.0.ix].parent
+    h.doc.set_attr(root, base.atom.STYLE, "height: 100%;")
+    let title = h.doc.create_element("title")
+    let path: view str = url[..url.find("?") ?? url.len()]
+    let from = path.rfind("/") ?? 0
+    let name: view str = path[from..]
+    let clean = std.text.strip_prefix(name, "/") ?? base.own(name)
+    let label = h.doc.create_text("$clean (${size.0}×${size.1})")
+    h.doc.append(title, label)
+    h.doc.append(made.0, title)
+    let img = h.doc.create_element("img")
+    h.doc.set_attr(img, base.atom.STYLE, "display: block; margin: auto; background-color: hsl(0, 0%, 90%);")
+    h.doc.set_attr(img, base.atom.SRC, url)
+    h.doc.append(made.1, img)
+    // Its bytes are already here: no second request.
+    let ix = h.images.len().to_u32()
+    h.images.push(ImageSlot { url: url.clone(), state: .Loading, w: 0.0, h: 0.0, ratio: 0.0, svg: false, users: [] })
+    h.image_ix.insert(move url, ix)
+    image_arrived(mut h, ix, .Some(move body), h.doc.content_type.clone())
+}
+
+/// Stop this document's load blockers, not API requests or other windows.
+/// A stopped subframe releases the parent without firing the child's load.
+/// `stop()`: nothing more is loaded for this document and its frames.
+pub fn Window_stop(mut rt: js.Runtime) {
+    stop_navigation(mut rt)
+    let at = rt.host.at
+    let docs: Vec<u32> = []
+    for d in 0..rt.host.documents() {
+        let up = d
+        for _i in 0..=MAX_FRAME_DEPTH { if up == at { break }; up = frame_parent(rt.host, up) }
+        if up == at { docs.push(d) }
+    }
+    for d in docs {
+        rt.host.enter(d)
+        if !rt.host.view.gone && !rt.host.view.retired { stop_document(mut rt.host) }
+    }
+    rt.host.enter(at)
+}
+
+priv fn stop_document(mut h: Host) {
+    h.view.refresh = .None
+    h.view.declared = .None
+    if h.view.phase is .Complete | .Failed | .Empty { return }
+    let doc = h.at
+    let ids: Vec<u64> = []
+    h.loads.for_each { id, q =>
+        if q.doc == doc && !(q.what is .Bound { .. } | .FontFile(_) | .FontIndex) { ids.push(id) }
+    }
+    h.view.pending = 0
+    for i in 0..h.view.sheets.len() { if h.view.sheets[i].state is .Loading { h.view.sheets[i].state = .Failed } }
+    for i in 0..h.view.scripts.items.len() { if h.view.scripts.items[i].state is .Loading { h.view.scripts.items[i].state = .Failed } }
+    h.view.stopped = true
+    h.view.phase = .Failed
+    for id in ids {
+        h.io.cancel(net.ReqId { raw: id })
+        let _ = finish_load(mut h, id)
+    }
+    if h.view.parent != NO_SLOT { left_frame(mut h) }
+}

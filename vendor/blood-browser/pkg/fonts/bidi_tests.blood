@@ -1,0 +1,90 @@
+namespace fonts
+
+priv fn digits(levels: Vec<u8>) -> str {
+    let s = ""
+    for l in levels { s.push_u64(l.to_u64()) }
+    s
+}
+
+priv fn visual(text: str, base: Option<bool>) -> str {
+    let levels = bidi_levels(text, base)
+    let s = ""
+    for r in bidi_reorder(levels) { s.push("[${r.start}-${r.end}:${r.level}]") }
+    s
+}
+
+test "bidi: plain left-to-right text is level 0" {
+    assert !needs_bidi("hello, world 123 — ünïcödé 漢字かな 😀 and a good deal more than 32 bytes of it")
+    assert digits(bidi_levels("a 1 漢", .None)) == "0000000"
+    assert bidi_levels("", .None).len() == 0
+}
+
+test "bidi: what needs the algorithm" {
+    assert needs_bidi("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa א")
+    assert needs_bidi("漢漢ا")
+    assert needs_bidi("x\u{202E}y")
+    assert needs_bidi("x\u{2067}y")
+    assert needs_bidi("\u{10900}")
+    assert needs_bidi("\u{1E900}")
+    assert !needs_bidi("x\u{2060}\u{2028}\u{200D}y")
+}
+
+test "bidi: mixed text" {
+    assert digits(bidi_levels("ab אב 12", .Some(false))) == "0001111122"
+    assert digits(bidi_levels("ab", .Some(true))) == "22"
+}
+
+test "bidi: each paragraph finds its own direction" {
+    assert digits(bidi_levels("a.\nא.\nb.", .None)) == "000111100"
+    assert digits(bidi_levels("a.\nא.", .Some(true))) == "211111"
+}
+
+test "bidi: visual runs" {
+    assert visual("ab אב 12 cd", .Some(false)) == "[0-3:0][8-10:2][3-8:1][10-13:0]"
+    assert visual("abc", .Some(true)) == "[0-3:2]"
+}
+
+test "bidi: trailing spaces of a line go to the base side" {
+    let t = "אב גד הו"
+    let levels = bidi_levels(t, .Some(false))
+    let r = bidi_line_runs(t, levels, 0, 5, 0)
+    assert r.len() == 2
+    assert r[0] == BidiRun { start: 0, end: 4, level: 1 }
+    assert r[1] == BidiRun { start: 4, end: 5, level: 0 }
+    let q = bidi_line_runs(t, levels, 0, 5, 1)
+    assert q.len() == 1 && q[0].end == 5
+    assert bidi_line_runs("abc ", bidi_levels("abc ", .None), 0, 4, 0).len() == 1
+    assert bidi_line_runs("", [], 0, 0, 0).len() == 0
+}
+
+test "bidi: first strong" {
+    assert bidi_first_strong("123 abc") is .Some(false)
+    assert bidi_first_strong("123 ש") is .Some(true)
+    assert bidi_first_strong("123 \u{2067}ש\u{2069} a") is .Some(false)
+    assert bidi_first_strong("123\nש") is .None
+}
+
+test "bidi: mirroring" {
+    assert bidi_mirror('(') == ')'
+    assert bidi_mirror(')') == '('
+    assert bidi_mirror('a') == 'a'
+    assert bidi_mirror(0x2208) == 0x220B
+    assert bidi_mirror(0xFF63) == 0xFF62
+    assert bidi_mirror(0x1F600) == 0x1F600
+}
+
+test "bidi: hostile nesting stays quick and in bounds" {
+    let s = ""
+    for i in 0..20_000 {
+        s.push(if i % 3 == 0 { "\u{2068}" } else if i % 3 == 1 { "(" } else { "\u{202B}" })
+    }
+    s.push("א1")
+    for i in 0..20_000 { s.push(if i % 2 == 0 { "\u{2069}" } else { ")" }) }
+    assert bidi_levels(s, .None).len() == s.len()
+}
+
+test "bidi: stale line range or truncated levels cannot read past the paragraph" {
+    assert bidi_line_runs("abc", [0,0], 0, 3, 0).is_empty()
+    assert bidi_line_runs("abc", [0,0,0], 3, 1, 1).is_empty()
+    assert bidi_line_runs("x", [1,1], 0, 2, 1).is_empty()
+}

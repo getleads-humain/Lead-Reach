@@ -1,0 +1,445 @@
+/// Where lines may break: UAX 14 with the changes CSS Text and Chrome make.
+///
+/// Chrome treats pairs of printable ASCII characters by a small table of its own (URLs break after `?`,
+/// `a-1` may break and `$-1` may not) and everything else by ICU's rules, which are UAX 14 with small
+/// kana as ideographs. `line_breaks` does the same. The ASCII table was measured by laying out
+/// every pair in Chrome 151 (docs/unicode.md).
+namespace fonts
+
+/// CSS `line-break`. `Auto` is what Chrome does without the property, which is `Normal`.
+@derive(Copy, Eq, Show)
+pub enum LineStrictness {
+    Auto
+    Loose
+    Normal
+    Strict
+    /// Around every grapheme cluster, punctuation and spaces included.
+    Anywhere
+}
+
+/// CSS `word-break`, without `break-word`: that is `Normal` with `overflow-wrap: anywhere`.
+@derive(Copy, Eq, Show)
+pub enum WordBreak {
+    Normal
+    BreakAll
+    KeepAll
+}
+
+@derive(Copy)
+pub struct LineBreakOptions {
+    pub strictness: LineStrictness = .Auto
+    pub word_break: WordBreak = .Normal
+    /// The content language is Chinese or Japanese, where `loose` and `normal` allow more.
+    pub cjk: bool = false
+    /// `white-space: break-spaces`: a line may break after every space, not only after the last.
+    pub every_space: bool = false
+    /// UAX 14 as published, without Chrome's changes. For the conformance test.
+    pub plain: bool = false
+}
+
+/// `line_breaks(text)[i]` values: what may happen before byte `i`.
+pub const BREAK_NO: u8 = 0
+pub const BREAK_MAY: u8 = 1
+pub const BREAK_MUST: u8 = 2
+
+/// Line break opportunities as Chrome has them by default. The answer has one entry per byte: whether
+/// a line may (1) or must (2) start at that byte. Entry 0 is always 0, and the break after a final
+/// newline has no entry. Spaces stay at the end of a line: only what follows them gets a 1.
+pub fn line_breaks(text: str) -> Vec<u8> {
+    line_breaks_with(text, LineBreakOptions {})
+}
+
+pub fn line_breaks_with(text: str, o: LineBreakOptions) -> Vec<u8> {
+    let b: [u8] = text
+    let out = Vec.zeroed_u8(b.len())
+    if o.strictness == .Anywhere {
+        anywhere(text, mut out)
+        return out
+    }
+
+    if !o.plain && ascii_until(b, 0) == b.len() {
+        ascii_breaks(b, 0, b.len(), o.every_space, o.word_break == .BreakAll, mut out)
+        return out
+    }
+    let s = LineBreaker { cls: Vec.with_capacity(b.len()), off: Vec.with_capacity(b.len()) }
+    let has_sa = s.classify(b, o)
+    s.run(mut out)
+    if !o.plain {
+        tailor(b, o, mut out)
+        if has_sa || o.word_break != .Normal || o.cjk || o.strictness == .Loose {
+            css_breaks(b, o, mut out)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- ASCII
+
+/// Whether Chrome allows a break between two printable ASCII characters. `before` is the byte before
+/// `a`, or 0: a hyphen is a minus sign unless it follows a letter or digit.
+@inline
+priv fn ascii_pair(before: u8, a: u8, z: u8) -> bool {
+    let k = ASCII_AFTER[a.to_u64() & 127]
+    if k == 0 || ASCII_BEFORE[z.to_u64() & 127] & k == 0 { return false }
+    if a == '-' && is_digit(z) { return is_alnum(before) }
+    true
+}
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_alnum(c: u8) -> bool { (c >= '0' && c <= '9') || (c | 32 >= 'a' && c | 32 <= 'z') }
+
+/// Chrome's extra printable ASCII opportunities with word-break: break-all.
+/// The ordinary hyphen and question mark rows already encode most of the right side.
+@inline
+priv fn ascii_all(a: u8, z: u8) -> bool {
+    let row = ASCII_BEFORE[z.to_u64() & 127]
+    if a == '-' { return is_digit(z) }
+    if a == '(' || a == '[' || a == '{' || a == 39 || a == 34 { return false }
+    if a == 36 || a == 92 { return z == '%' }
+    if a == '!' || a == '%' || a == '?' { return row & 4 != 0 }
+    if a == ',' || a == '.' || a == ':' || a == ';' {
+        return row & 4 != 0 && z != 36 && z != '%' && z != 92
+    }
+    row & 4 != 0 && z != '%'
+}
+
+/// White space a line can end with, as opposed to the newlines it must.
+@inline
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// Breaks in `b[from..to]`, all ASCII. Also right when text around it isn't: position `from` is left alone.
+@overflow(wrap)
+priv fn ascii_breaks(b: [u8], from: u64, to: u64, every_space: bool, all: bool, mut out: Vec<u8>) {
+    let i: u64 = from + 1
+    while i < to {
+        let a = b[i - 1]
+        let z = b[i]
+        // Letters and digits never have a break between them, and are most of any text.
+        if !all && ASCII_AFTER[a.to_u64() & 127] == 0 {
+            i += 1
+            continue
+        }
+        if a > ' ' {
+            if z > ' ' {
+                let before = if i >= 2 { b[i - 2] } else { 0 }
+                if (all && ascii_all(a, z)) || ascii_pair(before, a, z) { out[i] = BREAK_MAY }
+            }
+        } else if a == '\n' || a == 0x0B || a == 0x0C || a == '\r' {
+            if a != '\r' || z != '\n' { out[i] = BREAK_MUST }
+        } else if is_space(a) {
+            if (z > ' ' && z != 0x7F) || (every_space && is_space(z)) { out[i] = BREAK_MAY }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- UAX 14
+
+priv const LB_MASK: u8 = 0x3F
+priv const LB_WIDE: u8 = 0x40
+/// The unit ends with a zero width joiner (LB8a).
+priv const LB_JOINS: u8 = 0x80
+/// No such unit: before the start or after the end.
+priv const LB_NONE: u8 = 0x3F
+
+/// The text as units: a character with the marks LB9 joins to it.
+priv struct LineBreaker {
+    /// Class, `LB_WIDE` and `LB_JOINS`.
+    cls: Vec<u8>
+    off: Vec<u32>
+}
+
+@overflow(wrap)
+priv fn LineBreaker.classify(mut s: LineBreaker, b: [u8], o: LineBreakOptions) -> bool {
+    let sa = false
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i < n {
+        let d = decode_at(b, i)
+        let t = lb_of(d & 0xFF_FFFF)
+        let c = t & LB_MASK
+        if c == LB_CM || c == LB_ZWJ || c == LB_SA_CM {
+            let k: u64 = s.cls.len()
+            let before = if k == 0 { LB_NONE } else { s.cls[k - 1] & LB_MASK }
+            if k > 0 && !(before >= LB_SP && before <= LB_NL) && before != LB_ZW {
+                s.cls[k - 1] = (s.cls[k - 1] & 0x7F) | (if c == LB_ZWJ { LB_JOINS } else { 0 })
+                i += (d >> 24).to_u64()
+                continue
+            }
+            t = if c == LB_ZWJ { LB_AL | LB_JOINS } else { LB_AL }
+        } else if c == LB_CJ {
+            t = if o.plain || o.strictness == .Strict { LB_NS } else { LB_ID }
+            t |= LB_WIDE
+        } else if c == LB_SA {
+            sa = true
+            t = LB_AL
+        }
+        s.cls.push(t)
+        s.off.push(i.to_u32())
+        i += (d >> 24).to_u64()
+    }
+    sa
+}
+
+@inline
+priv fn LineBreaker.class(s: LineBreaker, i: u64) -> u8 {
+    if i < s.cls.len() { s.cls[i] & LB_MASK } else { LB_NONE }
+}
+
+/// Whether unit `i` is there and has East Asian width F, W or H.
+@inline
+priv fn LineBreaker.wide(s: LineBreaker, i: u64) -> bool { i < s.cls.len() && s.cls[i] & LB_WIDE != 0 }
+
+@inline
+priv fn lb_set(cs: [u8]) -> u64 {
+    let m: u64 = 0
+    for c in cs { m |= 1u64 << c }
+    m
+}
+
+@inline
+priv fn in_set(set: u64, c: u8) -> bool { (set >> (c & 63)) & 1 == 1 }
+
+priv const NEWLINES: u64 = lb_set([LB_BK, LB_CR, LB_LF, LB_NL])
+priv const QUOTES: u64 = lb_set([LB_QU, LB_QU_PI, LB_QU_PF])
+priv const LETTERS: u64 = lb_set([LB_AL, LB_HL, LB_DC, LB_AL_CN])
+priv const IDEOGRAPHS: u64 = lb_set([LB_ID, LB_ID_CN, LB_EB, LB_EM])
+priv const HANGUL: u64 = lb_set([LB_JL, LB_JV, LB_JT, LB_H2, LB_H3])
+priv const HYPHENS: u64 = lb_set([LB_HY, LB_HH])
+priv const AKSARAS: u64 = lb_set([LB_AK, LB_DC, LB_AS])
+priv const CLOSERS: u64 = lb_set([LB_CL, LB_CP, LB_EX, LB_SY])
+/// What an opening quotation mark may follow to be one (LB15a), with the start of the text.
+priv const OPENS_AFTER: u64 = NEWLINES | QUOTES | lb_set([LB_OP, LB_GL, LB_SP, LB_ZW, LB_NONE])
+/// What may follow a closing quotation mark (LB15b).
+priv const CLOSES_BEFORE: u64 = NEWLINES | QUOTES | CLOSERS | lb_set([LB_SP, LB_GL, LB_WJ, LB_IS, LB_ZW, LB_NONE])
+/// What a hyphen follows when it starts a word (LB20a).
+priv const WORD_START: u64 = NEWLINES | lb_set([LB_SP, LB_ZW, LB_CB, LB_GL, LB_NONE])
+
+@overflow(wrap)
+priv fn LineBreaker.run(s: LineBreaker, mut out: Vec<u8>) {
+    let n: u64 = s.cls.len()
+    if n == 0 { return }
+    // The last unit that isn't a space, for the rules that look past spaces.
+    let solid: u64 = 0
+    // LB25: 1 inside `NU (SY | IS)*`, 2 after a closing bracket behind it.
+    let number: u8 = if s.class(0) == LB_NU { 1 } else { 0 }
+    // LB30a: regional indicators in a row before the position, modulo 2.
+    let flags: u64 = if s.class(0) == LB_RI { 1 } else { 0 }
+    for i in 1..n {
+        let a = s.cls[i - 1] & LB_MASK
+        let b = s.cls[i] & LB_MASK
+        let r: u8 = if in_set(LETTERS, a) && in_set(LETTERS, b) && s.cls[i - 1] & LB_JOINS == 0 {
+            // LB28, and nothing before it says otherwise.
+            BREAK_NO
+        } else {
+            s.rules(i, a, b, solid, number, flags & 1 == 1)
+        }
+        if r != BREAK_NO { out[s.off[i].to_u64()] = r }
+        if b != LB_SP { solid = i }
+        if b == LB_NU {
+            number = 1
+        } else if number == 1 && (b == LB_SY || b == LB_IS) {
+        } else if number == 1 && (b == LB_CL || b == LB_CP) {
+            number = 2
+        } else {
+            number = 0
+        }
+        flags = if b == LB_RI { flags + 1 } else { 0 }
+    }
+}
+
+/// The rules in their order: the first that applies decides between units `i - 1` (`a`) and `i` (`b`).
+priv fn LineBreaker.rules(s: LineBreaker, i: u64, a: u8, b: u8, solid: u64, number: u8, odd_flags: bool) -> u8 {
+    // LB4 to LB6
+    if in_set(NEWLINES, a) { return if a == LB_CR && b == LB_LF { BREAK_NO } else { BREAK_MUST } }
+    if in_set(NEWLINES, b) { return BREAK_NO }
+    // LB7
+    if b == LB_SP || b == LB_ZW { return BREAK_NO }
+    // LB8
+    let c = s.class(solid)
+    if c == LB_ZW { return BREAK_MAY }
+    // LB8a
+    if s.cls[i - 1] & LB_JOINS != 0 { return BREAK_NO }
+    // LB11 to LB12a
+    if a == LB_WJ || b == LB_WJ || a == LB_GL { return BREAK_NO }
+    if b == LB_GL && a != LB_SP && a != LB_BA && !in_set(HYPHENS, a) { return BREAK_NO }
+    // LB13
+    if in_set(CLOSERS, b) { return BREAK_NO }
+    // LB14
+    if c == LB_OP { return BREAK_NO }
+    // LB15a
+    if c == LB_QU_PI && (solid == 0 || in_set(OPENS_AFTER, s.class(solid - 1))) { return BREAK_NO }
+    let after = s.class(i + 1)
+    // LB15b
+    if b == LB_QU_PF && in_set(CLOSES_BEFORE, after) { return BREAK_NO }
+    // LB15c, LB15d
+    if b == LB_IS { return if a == LB_SP && after == LB_NU { BREAK_MAY } else { BREAK_NO } }
+    // LB16, LB17
+    if b == LB_NS && (c == LB_CL || c == LB_CP) { return BREAK_NO }
+    if b == LB_B2 && c == LB_B2 { return BREAK_NO }
+    // LB18
+    if a == LB_SP { return BREAK_MAY }
+    let before = if i >= 2 { s.class(i - 2) } else { LB_NONE }
+    // LB19, LB19a
+    if in_set(QUOTES, b) && (b != LB_QU_PI || !s.wide(i - 1) || !s.wide(i + 1)) { return BREAK_NO }
+    if in_set(QUOTES, a) && (a != LB_QU_PF || !s.wide(i) || i < 2 || !s.wide(i - 2)) { return BREAK_NO }
+    // LB20
+    if a == LB_CB || b == LB_CB { return BREAK_MAY }
+    // LB20a
+    if in_set(HYPHENS, a) && in_set(LETTERS, b) && in_set(WORD_START, before) { return BREAK_NO }
+    // LB21 to LB21b
+    if b == LB_BA || in_set(HYPHENS, b) || b == LB_NS || a == LB_BB { return BREAK_NO }
+    if in_set(HYPHENS, a) && before == LB_HL && b != LB_HL { return BREAK_NO }
+    if a == LB_SY && b == LB_HL { return BREAK_NO }
+    // LB22
+    if b == LB_IN { return BREAK_NO }
+    let word_a = in_set(LETTERS, a)
+    let word_b = in_set(LETTERS, b)
+    // LB23
+    if (word_a && b == LB_NU) || (a == LB_NU && word_b) { return BREAK_NO }
+    // LB23a
+    if a == LB_PR && in_set(IDEOGRAPHS, b) { return BREAK_NO }
+    if in_set(IDEOGRAPHS, a) && b == LB_PO { return BREAK_NO }
+    // LB24
+    let sign_a = a == LB_PR || a == LB_PO
+    let sign_b = b == LB_PR || b == LB_PO
+    if (sign_a && word_b) || (word_a && sign_b) { return BREAK_NO }
+    // LB25
+    if sign_b && number != 0 { return BREAK_NO }
+    if b == LB_NU && (number == 1 || sign_a || a == LB_HY || a == LB_IS) { return BREAK_NO }
+    if sign_a && b == LB_OP && (after == LB_NU || (after == LB_IS && s.class(i + 2) == LB_NU)) { return BREAK_NO }
+    // LB26
+    if a == LB_JL && (b == LB_JL || b == LB_JV || b == LB_H2 || b == LB_H3) { return BREAK_NO }
+    if (a == LB_JV || a == LB_H2) && (b == LB_JV || b == LB_JT) { return BREAK_NO }
+    if (a == LB_JT || a == LB_H3) && b == LB_JT { return BREAK_NO }
+    // LB27
+    if (in_set(HANGUL, a) && b == LB_PO) || (a == LB_PR && in_set(HANGUL, b)) { return BREAK_NO }
+    // LB28
+    if word_a && word_b { return BREAK_NO }
+    // LB28a
+    let base_a = in_set(AKSARAS, a)
+    let base_b = in_set(AKSARAS, b)
+    if a == LB_AP && base_b { return BREAK_NO }
+    if base_a && (b == LB_VF || b == LB_VI) { return BREAK_NO }
+    if a == LB_VI && in_set(AKSARAS, before) && (b == LB_AK || b == LB_DC) { return BREAK_NO }
+    if base_a && base_b && after == LB_VF { return BREAK_NO }
+    // LB29
+    if a == LB_IS && word_b { return BREAK_NO }
+    // LB30
+    if (word_a || a == LB_NU) && b == LB_OP && !s.wide(i) { return BREAK_NO }
+    if a == LB_CP && !s.wide(i - 1) && (word_b || b == LB_NU) { return BREAK_NO }
+    // LB30a
+    if a == LB_RI && b == LB_RI && odd_flags { return BREAK_NO }
+    // LB30b
+    if b == LB_EM && (a == LB_EB || a == LB_ID_CN || a == LB_AL_CN) { return BREAK_NO }
+    BREAK_MAY
+}
+
+/// `line-break: anywhere`: before every grapheme cluster.
+priv fn anywhere(text: str, mut out: Vec<u8>) {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let j = next_cluster(text, i)
+        if j >= b.len() { break }
+        out[j] = if in_set(NEWLINES, lb_of(decode_at(b, i) & 0xFF_FFFF) & LB_MASK) { BREAK_MUST } else { BREAK_MAY }
+        i = j
+    }
+}
+
+// ---------------------------------------------------------------- Chrome's changes
+
+/// Puts Chrome's own answers over those of UAX 14, where both sides are ASCII.
+@overflow(wrap)
+priv fn tailor(b: [u8], o: LineBreakOptions, mut out: Vec<u8>) {
+    let n: u64 = b.len()
+    let i: u64 = 0
+    while i < n {
+        if b[i] >= 128 {
+            i += 1
+            continue
+        }
+        let e: u64 = ascii_until(b, i)
+        for j in i + 1..e { out[j] = BREAK_NO }
+        ascii_breaks(b, i, e, o.every_space, o.word_break == .BreakAll, mut out)
+        // After spaces there is always a break, whatever brackets or quotation marks are around them.
+        if e < n && is_space(b[e - 1]) {
+            let c = lb_of(decode_at(b, e) & 0xFF_FFFF) & LB_MASK
+            if c != LB_ZW && !in_set(NEWLINES, c) { out[e] = BREAK_MAY }
+        }
+        i = e
+    }
+}
+
+priv fn complex_script(c: u32) -> bool {
+    (c >= 0xE00 && c <= 0xEFF) || (c >= 0x1780 && c <= 0x17FF)
+}
+
+priv fn loose_cjk(c: u32) -> bool {
+    c == 0x30FB || c == 0xFF1A || c == 0xFF1B || c == 0xFF65 || c == 0x203C
+        || (c >= 0x2047 && c <= 0x2049) || c == 0xFF01 || c == 0xFF1F
+}
+
+priv fn iteration(c: u32) -> bool {
+    c == 0x3005 || c == 0x303B || c == 0x309D || c == 0x309E || c == 0x30FD || c == 0x30FE
+}
+
+priv fn breakable_word(k: u8) -> bool {
+    in_set(LETTERS, k) || k == LB_NU || k == LB_SA
+}
+
+priv fn extra_all(a: u8, k: u8, c: u32) -> bool {
+    let word = breakable_word(a)
+    if c == 124 || k == LB_HY {
+        return word || a == LB_IS || a == LB_BA || a == LB_PO || in_set(CLOSERS, a)
+    }
+    if word { return breakable_word(k) || k == LB_OP || k == LB_PR }
+    if a == LB_CP { return breakable_word(k) }
+    if a == LB_IS || a == LB_PO { return in_set(LETTERS, k) || k == LB_NU }
+    if a == LB_SY { return k == LB_OP || k == LB_HL || k == LB_NU }
+    a == LB_HY && k == LB_NU
+}
+
+/// CSS changes operate on typographic units, not on the individual codes of an emoji or
+/// Indic conjunct. For dictionary scripts use cluster opportunities but keep a preposed
+/// vowel with its consonant and don't split before a dependent vowel.
+priv fn css_breaks(b: [u8], o: LineBreakOptions, mut out: Vec<u8>) {
+    let i: u64 = 0
+    let prev: u32 = 0
+    let tail: u32 = 0
+    let a = LB_NONE
+    let loose = o.strictness == .Loose
+    while i < b.len() {
+        let c = decode_at(b, i) & 0xFF_FFFF
+        let k = lb_of(c) & LB_MASK
+        let end = next_cluster(b, i)
+        if i != 0 && tail != 0x200D && out[i] != BREAK_MUST && !in_set(NEWLINES, k) && a != LB_WJ && a != LB_GL && a != LB_OP {
+            if o.word_break == .KeepAll && prev < 65536 && c < 65536 && emoji_of(prev) & 32 != 0 && emoji_of(c) & 32 != 0
+                && a != LB_SA && k != LB_SA {
+                out[i] = BREAK_NO
+            } else if a == LB_SA && k == LB_SA && complex_script(prev) && complex_script(c) {
+                let leading = (prev >= 0xE40 && prev <= 0xE44) || (prev >= 0xEC0 && prev <= 0xEC4)
+                if !leading && emoji_of(c) & 64 == 0 { out[i] = BREAK_MAY }
+            } else if o.word_break == .BreakAll && (tail >= 128 || c >= 128) && extra_all(a, k, c) {
+                out[i] = BREAK_MAY
+            } else if o.cjk && o.strictness != .Strict && (c == 0x301C || c == 0x30A0) {
+                out[i] = BREAK_MAY
+            } else if loose && (iteration(c) || (a == LB_IN && k == LB_IN)
+                || ((c == 0x2010 || c == 0x2013) && (a == LB_ID || (o.word_break == .BreakAll && breakable_word(a))))
+                || (o.cjk && (loose_cjk(c) || (k == LB_PO && emoji_of(c) & 128 != 0)
+                    || (a == LB_PR && emoji_of(prev) & 128 != 0 && (breakable_word(k) || k == LB_ID))))) {
+                out[i] = BREAK_MAY
+            }
+        }
+        let j = end - 1
+        while j > i && b[j] & 0xC0 == 0x80 { j -= 1 }
+        tail = decode_at(b, j) & 0xFF_FFFF
+        let tail_lb = lb_of(tail) & LB_MASK
+        prev = if tail_lb == LB_CM || tail_lb == LB_SA_CM { c } else { tail }
+        a = if prev == c { k } else { tail_lb }
+        i = end
+    }
+}

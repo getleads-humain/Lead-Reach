@@ -1,0 +1,129 @@
+/// Planes that share a 3D rendering context inherit their ancestors'
+/// matrices, not a resampled copy of each intermediate z=0 plane.
+namespace paint
+
+@derive(Copy)
+priv struct Spatial {
+    matrix: [f32;16]
+    center: f32
+    preserve: bool
+    before: u64 = 0
+}
+
+priv fn preserve_depth(st:css.Styles,id:u32,s:css.ComputedStyle) -> bool {
+    if resolved(st,id,css.prop.TRANSFORM_STYLE) is .Some(.Kw(css.kw.PRESERVE_3D)) {
+        // Grouping properties require flattening.
+        return s.opacity >= 1.0 && s.filters.is_empty() && s.backdrop_filters.is_empty() &&
+            !s.isolate && !has_mask(s) && s.clip_path.is_empty() && s.blend == 0 &&
+            s.overflow_x is .Visible | .Clip && s.overflow_y is .Visible | .Clip && s.contain & 4 == 0
+    }
+    false
+}
+
+priv fn pivot(m:[f32;16],x:f32,y:f32) -> [f32;16] {
+    let a = css.UNIT_3D
+    a[12] = x
+    a[13] = y
+    let b = css.UNIT_3D
+    b[12] = -x
+    b[13] = -y
+    css.mul_3d(css.mul_3d(a,m),b)
+}
+
+priv fn camera(st:css.Styles,id:u32,distance:f32,r:base.Rect) -> [f32;16] {
+    let ox = r.w*0.5
+    let oy = r.h*0.5
+    if resolved(st,id,css.prop.PERSPECTIVE_ORIGIN) is .Some(.Seq(pos)) && pos.len() >= 2 {
+        ox = st.resolve(val_len(pos[0]),r.w)
+        oy = st.resolve(val_len(pos[1]),r.h)
+    }
+    let m = css.UNIT_3D
+    m[11] = -1.0f32/max2(distance,1.0)
+    pivot(m,r.x+ox,r.y+oy)
+}
+
+priv fn depth_rect(sc:Scene,t:layout.Tree,b:u32) -> base.Rect {
+    rect(sc.at[b].x,sc.at[b].y,t.boxes[b].w,t.boxes[b].h)
+}
+
+priv fn plan_depth(mut sc:Scene,t:layout.Tree,st:css.Styles) {
+    for ix in 1u32..sc.items.len().to_u32() {
+        let b = sc.items[ix].box
+        let up = t.boxes[b].parent
+        if up == NONE || t.boxes[b].kind is .Inline { continue }
+        let id = t.boxes[b].style
+        let s = used_style(sc,st,id)
+        let keep = preserve_depth(st,id,s)
+        // Only the children of a preserve-3d element share its space. One plain element between
+        // them, such as a table, flattens what is inside it.
+        let real = up
+        while t.boxes[real].node.is_none() && t.boxes[real].parent != NONE { real = t.boxes[real].parent }
+        let parent: Option<Spatial> = if sc.items[sc.layer[up]].box == real { sc.spatial.lookup(sc.layer[up]) } else { .None }
+        let nested = parent is .Some(p) && p.preserve
+        if !nested && !keep && !css.spatial(s.transform) { continue }
+        let sid = t.boxes[up].style
+        let distance:f32 = -1.0
+        if resolved(st,sid,css.prop.PERSPECTIVE) is .Some(v) && !(v is .Kw(_)) {
+            distance = st.resolve(val_len(v),0.0)
+        }
+        if !keep && !nested && distance < 0.0 { continue }
+        let r = depth_rect(sc,t,b)
+        let x = r.x+st.resolve(s.transform_origin.0,r.w)
+        let y = r.y+st.resolve(s.transform_origin.1,r.h)
+        let m = pivot(css.spatial_matrix(st,s.transform,r.w,r.h),x,y)
+        if distance >= 0.0 { m = css.mul_3d(camera(st,sid,distance,depth_rect(sc,t,up)),m) }
+        if parent is .Some(p) && p.preserve { m = css.mul_3d(p.matrix,m) }
+        let cx = r.x+r.w*0.5
+        let cy = r.y+r.h*0.5
+        let z = m[2]*cx+m[6]*cy+m[14]
+        let w = m[3]*cx+m[7]*cy+m[15]
+        let center = if w > 0.0 { sane(z/w) } else { -FAR }
+        sc.items[ix].changes_canvas = true
+        sc.spatial.insert(ix,Spatial { matrix:m,center,preserve:keep })
+    }
+    if sc.spatial.is_empty() { return }
+    // A stable painter's order for non-intersecting siblings. Intersecting
+    // polygons still need splitting or a per-pixel depth buffer.
+    for ix in 1u32..sc.items.len().to_u32() {
+        let .Some(group) = sc.spatial.lookup(ix) else { continue }
+        if !group.preserve { continue }
+        let keys:Vec<(f32,u64,u32)> = []
+        let split:u64 = 0
+        for child in sc.items[ix].kids {
+            let z = if sc.spatial.lookup(child) is .Some(c) { c.center } else { group.center }
+            if z < group.center { split += 1 }
+            keys.push((z,keys.len(),child))
+        }
+        keys.sort_by { a,b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+        sc.items[ix].kids = [e.2 for e in keys]
+        sc.spatial.insert(ix,Spatial { before:split,..group })
+    }
+}
+
+priv fn hides_back(st:css.Styles,id:u32) -> bool { resolved(st,id,css.prop.BACKFACE_VISIBILITY) is .Some(.Kw(css.kw.HIDDEN)) }
+
+/// Whether a plane with a hidden back faces away. That's the sign of z in the inverse matrix, so a mirror
+/// image in the plane itself, such as `scaleX(-1)`, still shows its front.
+priv fn turned_away(v:View,ix:u32,r:base.Rect) -> bool {
+    let b = v.scene.items[ix].box
+    let id = v.tree.boxes[b].style
+    if !hides_back(v.css,id) { return false }
+    let s = style(v,b)
+    let m = if v.scene.spatial.lookup(ix) is .Some(x) { x.matrix } else if s.transform.is_empty() { return false }
+        else { css.spatial_matrix(v.css,s.transform,r.w,r.h) }
+    let sub = det_3([m[0],m[4],m[12],m[1],m[5],m[13],m[3],m[7],m[15]])
+    // The whole determinant, expanded along the z row.
+    let whole = m[2]*det_3([m[4],m[8],m[12],m[5],m[9],m[13],m[7],m[11],m[15]])
+        - m[6]*det_3([m[0],m[8],m[12],m[1],m[9],m[13],m[3],m[11],m[15]])
+        + m[10]*sub
+        - m[14]*det_3([m[0],m[4],m[8],m[1],m[5],m[9],m[3],m[7],m[11]])
+    sub*whole < 0.0
+}
+
+priv fn det_3(m:[f32;9]) -> f32 {
+    m[0]*(m[4]*m[8]-m[5]*m[7]) - m[1]*(m[3]*m[8]-m[5]*m[6]) + m[2]*(m[3]*m[7]-m[4]*m[6])
+}
+
+priv fn z_plane(m:[f32;16],src:base.Rect) -> Projection {
+    Projection { src,m:[m[0],m[4],m[12],m[1],m[5],m[13],m[3],m[7],m[15]] }
+}

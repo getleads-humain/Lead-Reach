@@ -1,0 +1,106 @@
+/// A fresh page borrows the worker's poller, never a previous JS heap.
+/// The version is the supervisor's last committed request ticket for this
+/// session, not a user-provided name. A miss restores the portable snapshot.
+namespace net
+
+priv fn reusable_policy(a:Config,b:Config) -> bool {
+    !a.insecure && !b.insecure && a.proxy.is_none() && b.proxy.is_none() && !a.split_proxy && !b.split_proxy &&
+    a.ca_files.is_empty() && b.ca_files.is_empty() && a.headers.is_empty() && b.headers.is_empty() &&
+    a.allow_private == b.allow_private && a.allow_file == b.allow_file && a.http2 == b.http2 &&
+    a.user_agent == b.user_agent && a.accept_language == b.accept_language &&
+    a.host_rules == b.host_rules && a.block_hosts == b.block_hosts && a.block == b.block &&
+    a.block_requests == b.block_requests && a.cache_bytes == b.cache_bytes &&
+    a.cache_dir.is_empty() && b.cache_dir.is_empty()
+}
+
+/// The loop serializes this command after every old request. Nothing that
+/// could generate a page event may survive. In particular do not carry a
+/// connecting socket, WebSocket, proxy tunnel or partially read HTTP body.
+priv fn park_page(mut io:Io, ticket:u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let save = ticket != 0 && reusable_policy(io.config,io.config) && io.groups.len() < 512
+    for i in 0..io.conns.len_linear() {
+        if !io.conns[i].live { continue }
+        if save && io.conns[i].stage == .Ready && io.conns[i].ws == NONE &&
+            io.conns[i].job == NONE && io.conns[i].streams.is_empty() && !io.conns[i].drain &&
+            io.conns[i].rx.is_empty() && io.conns[i].tx.is_empty() && io.conns[i].mid.is_empty() &&
+            io.conns[i].deadline_ns > io.now { continue }
+        io.conn_shut(i.to_u32(),false)
+    }
+    for i in 0..io.lookups.len_linear() {
+        io.dns_drop_socket(i)
+        io.lookups[i].live = false
+    }
+    io.jobs = []
+    io.free_jobs = []
+    io.ids = Map.new()
+    io.sockets = []
+    io.permissions = []
+    io.jar = Jar.new()
+    io.dirty = []
+    for g in mut io.groups { g.waiting = []; g.dirty = false }
+    if !save {
+        let key = [0u8;16]
+        io.rng.take(mut key)
+        let sip = std.crypto.SipKey.from_bytes(key)
+        io.dns = blank_dns(sip)
+        if !io.roots.is_empty() { io.roots[0].reset_sessions() }
+        io.groups = []
+        io.group_of = std.SecureMap.with_key(sip)
+        io.cache = Cache.new(io.config.cache_bytes,"")
+    }
+    io.parked = if save { ticket } else { 0 }
+}
+
+priv fn begin_page(mut io:Io,id:ReqId,previous:u64,move config:Config)
+    needs { std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Fs } {
+    // A long-lived worker must see system trust changes. Expire the transport too:
+    // a resumed session or an idle connection could otherwise skip verification.
+    let expired = !io.roots.is_empty() && !io.roots_insecure &&
+        (io.unix < io.roots_loaded || io.unix.saturating_sub(io.roots_loaded) >= 600)
+    let hit = !expired && previous != 0 && previous == io.parked && reusable_policy(io.config,config)
+    if !hit && io.parked != 0 { park_page(mut io,0) }
+    io.parked = 0
+    if !hit {
+        io.cache = Cache.new(config.cache_bytes,config.cache_dir)
+        if !io.roots.is_empty() && (expired || io.roots_insecure != config.insecure || io.roots_custom_ca || !config.ca_files.is_empty()) {
+            io.roots.clear()
+        }
+    }
+    // Worker paths are captured from its environment once, before fork.
+    config.home = io.config.home.clone()
+    config.data_home = io.config.data_home.clone()
+    config.font_config = io.config.font_config.clone()
+    config.profile_dir = io.config.profile_dir.clone()
+    config.font_dirs = io.config.font_dirs.clone()
+    io.config = move config
+    let seed = io.random32()
+    let bytes:Vec<u8> = [if hit {1u8} else {0u8}]
+    bytes.push_bytes(seed)
+    bytes.push(if startup_offline() {1u8} else {0u8})
+    io.emit(.Done { id,bytes:move bytes })
+}
+
+/// The marker follows *all* old events, including replies to canceled jobs.
+/// Request IDs remain monotonic across this worker's lifetime.
+pub fn next_page(mut h:Handle, config:Config, previous:u64) -> Option<bool>
+    needs { std.sys.Clock } {
+    let id = h.fresh_id()
+    let settings = config.clone()
+    h.send(.BeginPage {id,previous,config:move settings})
+    let until = std.perf.now_ns()+2_000_000_000
+    loop {
+        let now = std.perf.now_ns()
+        if now >= until { return .None }
+        let .Some(e) = h.next(until-now) else { return .None }
+        if e is .Done {id:got,bytes} && got == id {
+            if bytes.len()!=34 { return .None }
+            h.offline = bytes[33] != 0
+            let seed = [0u8;32]
+            for i in 0..32 { seed[i] = bytes[i+1] }
+            h.seed = seed
+            h.epoch_ms = page_ms(config)
+            h.epoch_ns = std.perf.now_ns()
+            return .Some(bytes[0] == 1)
+        }
+    }
+}

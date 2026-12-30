@@ -1,0 +1,31 @@
+namespace css
+
+test "nested shadows inherit em from the host but rem from the document element" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    let owner = d.create_element("aside")
+    d.append(d.root,h)
+    d.append(h,owner)
+    d.set_attr(h,base.atom.STYLE,"font-size:20px")
+    d.set_attr(owner,base.atom.STYLE,"font-size:10px")
+    let root = d.create_shadow(owner,0)
+    let inner = d.create_element("div")
+    d.append(root,inner)
+    let nested = d.create_shadow(inner,0)
+    let label = d.create_element("span")
+    d.append(nested,label)
+    let first = parse_sheet("div{font-size:.75rem;width:calc(1em + 1rem)}","")
+    first.in_tree(root)
+    let second = parse_sheet("span{font-size:2em;padding:1rem}","")
+    second.in_tree(nested)
+    let e = Engine.new(Media {})
+    e.set_sheets([move first,move second])
+    let s = e.style_all(mut d)
+    assert computed_text(s,inner,.None,"width") == "35px"
+    assert computed_text(s,label,.None,"font-size") == "30px"
+    assert computed_text(s,label,.None,"padding") == "20px"
+    d.set_attr(h,base.atom.STYLE,"font-size:24px")
+    e.restyle(mut d,mut s)
+    assert computed_text(s,label,.None,"font-size") == "36px"
+    assert computed_text(s,label,.None,"padding") == "24px"
+}

@@ -1,0 +1,41 @@
+namespace css
+
+test "alignment shorthands omit first and use start opposite a content baseline" {
+    let d = Decls.parse("place-content:first baseline; place-items:last baseline; place-self:first baseline end")
+    assert d.get("align-content") == "baseline"
+    assert d.get("justify-content") == "start"
+    assert d.get("place-content") == "baseline start"
+    assert d.get("justify-items") == "last baseline"
+    assert d.get("place-self") == "baseline end"
+    assert d.set("place-content", "last baseline", false)
+    assert d.get("place-content") == "last baseline start"
+    assert d.set("place-content", "first baseline right", false)
+    assert d.get("place-content") == "baseline right"
+    assert !d.set("justify-content", "baseline", false)
+}
+
+test "alignment grammar distinguishes items, self and content positions" {
+    let d = Decls.parse("place-items:safe normal unsafe normal; justify-self:anchor-center")
+    assert d.get("align-items") == "safe normal"
+    assert d.get("justify-items") == "unsafe normal"
+    assert d.get("justify-self") == "anchor-center"
+    assert !d.set("justify-items", "anchor-center", false)
+    assert !d.set("align-content", "safe normal", false)
+    assert !d.set("align-self", "flow-end unsafe", false)
+}
+
+test "legacy flex positions keep their spelling until computed" {
+    let text = "place-content:safe flex-start safe flow-start; align-items:flow-end; justify-self:flex-end"
+    assert Decls.parse(text).get("place-content") == "safe flex-start safe flow-start"
+    let d = dom.Document.new()
+    let x = d.create_element("div")
+    d.append(d.root, x)
+    d.set_attr(x, base.atom.STYLE, text)
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s,x,.None,"place-content") == "safe flow-start"
+    assert computed_text(s,x,.None,"justify-self") == "flow-end"
+    let b = s.pool[s.of_node[x.ix]]
+    assert b.align_content is .FlexStart && b.justify_content is .FlexStart
+    assert b.align_items is .FlexEnd && b.justify_self is .FlexEnd
+}

@@ -1,0 +1,70 @@
+namespace web
+
+/// Legacy analytics scripts use the DNS labels here to choose cookie
+/// domains. No port or credentials. Never relax origins between frames.
+pub fn Document_domain(rt: js.Runtime, this: base.NodeId) -> str {
+    if this != rt.host.doc.root { return "" }
+    if !rt.host.view.domain.is_empty() { return rt.host.view.domain.clone() }
+    domain_of_url(frame_tree(rt.host, frame_principal(rt.host, rt.host.at)), frame_view(rt.host, frame_principal(rt.host, rt.host.at)).opaque_origin)
+}
+
+priv fn domain_of_url(d: dom.Document, opaque: bool) -> str {
+    if opaque { return "" }
+    let this = d.root
+    let url = Document_url(d, this)
+    let u = std.url.parse(url) ?? return ""
+    if u.origin() == "null" { return "" }
+    u.host.clone()
+}
+
+/// Two pages of one site may agree to share their windows. The value must be the host or a
+/// suffix of it that still contains its registrable domain, so a public suffix cannot be shared.
+pub fn Document_set_domain(mut rt: js.Runtime, this: base.NodeId, value: str) fails { js.Throw } {
+    let own = Document_domain(rt, this)
+    let to = base.own(value).ascii_lower_str()
+    // The root dot is not a label in the public suffix list. Preserve it
+    // when comparing the registrable domain with the requested suffix.
+    let rooted = own.ends_with(".")
+    let host = if rooted { own[..own.len() - 1] } else { own }
+    let site = if host.is_empty() { "" } else { net.site_of(host) }
+    let registrable = if rooted { "$site." } else { site }
+    let keeps_registrable = to == registrable ||
+        (to.len() > registrable.len() && to.ends_with(registrable) && to.byte(to.len() - registrable.len() - 1) == '.')
+    let fits = (to == own || (own.ends_with(".$to") && to.contains(".") && !numeric_end(own))) && keeps_registrable
+    if own.is_empty() || to.is_empty() || rt.host.view.opaque_origin || !fits {
+        fail dom_error(mut rt, "SecurityError", "Failed to set the 'domain' property on 'Document': '$value' is not a suffix of '$own'.")
+    }
+    if rt.host.view.origin_keyed { return }
+    rt.host.view.domain = to
+}
+
+pub fn Window_origin_agent_cluster(rt: js.Runtime) -> bool { rt.host.view.origin_keyed || frame_origin(rt.host, rt.host.at) == "null" }
+
+/// Decide how the document's agent cluster is keyed, from its `Origin-Agent-Cluster` header.
+priv fn key_cluster(mut h: Host, head: net.Head) {
+    let origin = fetch_origin(head.url)
+    if origin == "null" || h.view.opaque_origin { return }
+    let trusted = head.url.starts_with("https:")
+    let asked = trusted && header(head, "origin-agent-cluster").trim_view().starts_with("?1")
+    h.view.origin_keyed = h.clusters.lookup(origin) ?? asked
+    if !h.clusters.contains(origin) { h.clusters.insert(origin, asked) }
+}
+
+/// IP addresses have no parent domains.
+priv fn numeric_end(host: str) -> bool {
+    let last = host.rfind(".") ?? return false
+    let n: Option<u64> = try std.num.parse_u64(host[last + 1..])
+    host.starts_with("[") || n.is_some()
+}
+
+/// Whether two documents may share memory and the like: one origin when both are keyed by it, else one
+/// site.
+priv fn same_cluster(h: Host, a: u32, b: u32) -> bool {
+    let x = frame_origin(h, a)
+    let y = frame_origin(h, b)
+    if x == "null" || y == "null" { return a == b || frame_principal(h, a) == frame_principal(h, b) }
+    if frame_view(h, frame_principal(h, a)).origin_keyed || frame_view(h, frame_principal(h, b)).origin_keyed { return x == y }
+    let u = std.url.parse(x) catch { std.Malformed { .. } => return false }
+    let v = std.url.parse(y) catch { std.Malformed { .. } => return false }
+    u.scheme == v.scheme && site_labels(u.host) == site_labels(v.host)
+}

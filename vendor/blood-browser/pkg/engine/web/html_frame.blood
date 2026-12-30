@@ -1,0 +1,229 @@
+namespace web
+
+priv fn frame_view(h: Host, doc: u32) -> view View {
+    if doc == h.at { h.view } else { h.parked[doc].view }
+}
+priv fn frame_tree(h: Host, doc: u32) -> view dom.Document {
+    if doc == h.at { h.doc } else { h.parked[doc].doc }
+}
+
+priv fn frame_parent(h: Host, doc: u32) -> u32 {
+    let parent = frame_view(h, doc).parent
+    if parent == NO_SLOT { doc } else { parent }
+}
+
+priv fn frame_top(h: Host, doc: u32) -> u32 {
+    let d = doc
+    for _i in 0..MAX_FRAME_DEPTH {
+        let p = frame_parent(h, d)
+        if p == d { break }
+        d = p
+    }
+    d
+}
+
+/// A WindowProxy names a browsing context, not a document. On a frame
+/// navigation its owner's entry is updated to point at the replacement.
+priv fn frame_current(h: Host, doc: u32) -> u32 {
+    let v = frame_view(h, doc)
+    if v.parent == NO_SLOT {
+        for t in h.tops { if t.context == v.context { return if t.doc == NO_SLOT { t.context } else { t.doc } } }
+        return doc
+    }
+    let id = frame_view(h, v.parent).frames.lookup(v.owner.ix) ?? doc
+    if frame_view(h, id).context == v.context { id } else { doc }
+}
+
+// Opaque origins compare by identity, not by their serialization ("null").
+// Blank and srcdoc documents inherit the creator's origin, not the base URL.
+priv fn frame_principal(h: Host, doc: u32) -> u32 {
+    creator_document(h, doc, true)
+}
+
+/// An opaque origin stops CORS inheritance, but an inline document still
+/// inherits the mixed-content restrictions of its creator.
+priv fn creator_document(h: Host, doc: u32, stop_at_opaque: bool) -> u32 {
+    let at = doc
+    for _i in 0..MAX_FRAME_DEPTH + 20 {
+        let v = frame_view(h, at)
+        let up = if v.creator != NO_SLOT { v.creator } else { v.parent }
+        if up == NO_SLOT || (stop_at_opaque && v.opaque_origin) { break }
+        let url: view str = frame_tree(h, at).url
+        if !(url is "about:blank" | "about:srcdoc" | "") && !url.starts_with("about:blank#") && !url.starts_with("about:srcdoc#") { break }
+        at = up
+    }
+    at
+}
+
+priv fn frame_origin(h: Host, doc: u32) -> str {
+    let id = frame_principal(h, doc)
+    if frame_view(h, id).opaque_origin { return "null" }
+    if (try std.url.parse(frame_tree(h, id).url)) is .Ok(u) { return u.origin() }
+    "null"
+}
+/// Whether document `doc` has an origin of its own because of a sandbox.
+pub fn Host.is_boxed(h: Host, doc: u32) -> bool { doc < h.documents() && frame_view(h, doc).opaque_origin }
+
+priv fn frame_access(h: Host, a: u32, b: u32) -> bool {
+    if a == b || frame_principal(h, a) == frame_principal(h, b) { return true }
+    let origin = frame_origin(h, a)
+    let other = frame_origin(h, b)
+    if origin == "null" || other == "null" { return false }
+    let x: view str = frame_view(h, frame_principal(h, a)).domain
+    let y: view str = frame_view(h, frame_principal(h, b)).domain
+    // Both have to have relaxed their origin, or neither.
+    if x.is_empty() && y.is_empty() { return origin == other }
+    x == y && origin[..origin.find(":") ?? 0] == other[..other.find(":") ?? 0]
+}
+
+priv fn frame_for(mut rt: js.Runtime, n: base.NodeId) -> u32 {
+    if !connected(rt.host.doc, n) { return NO_SLOT }
+    if rt.host.view.frames.get_view(n.ix) is .Some(i) { return i.to_owned() }
+    // A script can observe a parser-created iframe before the next scan.
+    if rt.host.o.scripts || rt.host.o.visuals { add_frame(mut rt.host, n) }
+    else if has_html(rt.host.doc, n, "srcdoc") || ha(rt.host.doc, n, "src") == "" {
+        // A runtime created directly has no network, but can host inline frames.
+        rt.host.o.scripts = true
+        add_frame(mut rt.host, n)
+        rt.host.o.scripts = false
+    }
+    rt.host.view.frames.lookup(n.ix) ?? NO_SLOT
+}
+
+priv fn frame_doc(mut rt: js.Runtime, n: base.NodeId) -> js.Value fails { js.Throw } {
+    let id = frame_for(mut rt, n)
+    if id == NO_SLOT || !frame_access(rt.host, rt.host.at, id) { return js.NULL }
+    let back = peer_enter(mut rt, id)?
+    let root = rt.host.doc.root
+    let doc = wrap_node(mut rt, root)
+    let ref = peer_export(mut rt, doc)
+    peer_leave(mut rt, back)
+    peer_import(mut rt, ref)?
+}
+
+priv fn frame_window(mut rt: js.Runtime, n: base.NodeId) -> js.Value fails { js.Throw } {
+    let id = frame_for(mut rt, n)
+    if id == NO_SLOT { return js.NULL }
+    peer_window(mut rt, id)?
+}
+
+pub fn HTMLIFrameElement_content_document(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } { frame_doc(mut rt, this)? }
+pub fn HTMLIFrameElement_content_window(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } { frame_window(mut rt, this)? }
+pub fn HTMLIFrameElement_get_svg_document(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } {
+    let id = frame_for(mut rt, this)
+    if id == NO_SLOT || frame_tree(rt.host, id).content_type != "image/svg+xml" { return js.NULL }
+    frame_doc(mut rt, this)?
+}
+pub fn HTMLFrameElement_content_document(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } { frame_doc(mut rt, this)? }
+pub fn HTMLFrameElement_content_window(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } { frame_window(mut rt, this)? }
+
+pub fn Window_parent(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    if rt.host.view.retired { return js.NULL }
+    let id = frame_parent(rt.host, rt.host.at)
+    peer_window(mut rt, id)?
+}
+pub fn Window_top(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    if rt.host.view.retired { return js.NULL }
+    let id = frame_top(rt.host, rt.host.at)
+    peer_window(mut rt, id)?
+}
+pub fn Window_frame_element(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    let owner = rt.host.view.owner
+    let id = rt.host.view.parent
+    if id == NO_SLOT || owner.is_none() || !frame_access(rt.host, rt.host.at, id) { return js.NULL }
+    let back = peer_enter(mut rt, id)?
+    let node = wrap_node(mut rt, owner)
+    let ref = peer_export(mut rt, node)
+    peer_leave(mut rt, back)
+    peer_import(mut rt, ref)?
+}
+
+priv fn retire_frame(mut h: Host, n: base.NodeId) {
+    let .Some(child) = h.view.frames.remove(n.ix) else { return }
+    will_tell(mut h, child, connected(h.doc, n))
+    let held = !h.parked[child].view.scripts.loaded && !(h.parked[child].view.phase is .Failed)
+    if held && h.view.pending > 0 { h.view.pending -= 1 }
+    h.parked[child].view.retired = true
+    stop_workers_of(mut h, child)
+    h.scheduler.alarms.retain { a => a.doc != child }
+    let _ = h.scheduler.ticks.remove(child)
+    let _ = h.view.frame_pictures.remove(n.ix)
+}
+
+priv fn replace_child_frame(mut h: Host, n: base.NodeId) {
+    let .Some(old) = h.view.frames.lookup(n.ix) else { return }
+    if h.crowded() { return }
+    let context = h.parked[old].view.context
+    // Do not discard the current document on an invalid navigation.
+    if !h.doc.has_attr(n, base.atom.SRCDOC) {
+        let v: view str = attr_or_empty(h.doc, n, base.atom.SRC)
+        if !v.trim_view().is_empty() {
+            let .Some(url) = h.resolve(v) else { return }
+            if is_script_url(url) { send_script_url(mut h, old, url); return }
+            if frame_loop(h, url) { return }
+        }
+    }
+    let from = h.parked[old].doc.url.clone()
+    let blank = h.parked[old].view.blank
+    let how: Arrival = if h.parked[old].view.load_over { .Auto } else { .Replace }
+    retire_frame(mut h, n)
+    add_frame(mut h, n)
+    if h.view.frames.lookup(n.ix) is .Some(child) {
+        // Not a new frame after all: its history goes on.
+        let j = take_journal(mut h, child)
+        j.first.retain { x => x.context != child }
+        put_journal(mut h, child, move j)
+        h.parked[child].view.context = context
+        let url = h.parked[child].doc.url.clone()
+        let text: Option<str> = if url == "about:srcdoc" { .Some(base.own(attr_or_empty(h.doc, n, base.atom.SRCDOC))) } else { .None }
+        journal_arrive(mut h, child, how, from, blank, url, text)
+    }
+}
+
+priv fn discard_removed_frames(mut h: Host) {
+    let removed: Vec<base.NodeId> = []
+    for key in h.view.frames.keys_view() {
+        let n = base.NodeId { ix: key }
+        if !connected(h.doc, n) { removed.push(n) }
+    }
+    for n in removed {
+        // It must not have the focus when it's put back.
+        if h.html_api.focused.lookup(h.at) == .Some(n) { let _ = h.html_api.focused.remove(h.at) }
+        html_flag(mut h.doc, n, dom.F_FOCUS | dom.F_NO_RING, false)
+        retire_frame(mut h, n)
+    }
+    if !removed.is_empty() { maybe_complete(mut h) }
+}
+
+priv fn frame_named(h: Host, name: str) -> u32 {
+    if h.view.frames.is_empty() || name.is_empty() { return NO_SLOT }
+    let index = std.num.parse_u64(name) ?? std.u64.MAX
+    let numeric = index < 0xffffffff && "$index" == name
+    if !numeric {
+        // A missing global is much more common than a frame name. Look
+        // only at frame owners, not every element in the document. Map
+        // order is irrelevant; select the first connected match in light DOM.
+        let first = base.NO_NODE
+        for key in h.view.frames.keys_view() {
+            let n = base.NodeId { ix: key }
+            // The window's own name counts: it can differ from the attribute it began with.
+            let child = h.view.frames.lookup(key) ?? continue
+            if h.window_names.get_view(context_of(h, child)) is .Some(s) && s == name &&
+                h.doc.root_of(n) == h.doc.root && (first.is_none() || h.doc.precedes(n, first)) {
+                first = n
+            }
+        }
+        if first.is_none() { return NO_SLOT }
+        return h.view.frames.lookup(first.ix) ?? NO_SLOT
+    }
+    let count: u64 = 0
+    let at = h.doc.at(h.doc.root).first
+    while at.is_some() {
+        if h.view.frames.lookup(at.ix) is .Some(id) {
+            if index == count { return id }
+            count += 1
+        }
+        at = h.doc.next_in(at, h.doc.root)
+    }
+    NO_SLOT
+}

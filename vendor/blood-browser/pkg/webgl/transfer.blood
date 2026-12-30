@@ -1,0 +1,58 @@
+namespace webgl
+
+/// copyTexImage reads the framebuffer directly. Pixel-store state applies
+/// to client uploads, not to this copy.
+priv fn copy_image(mut g: Context, a: Args, sub: bool, three: bool) -> Reply {
+    let pos: u32 = if three { 5 } else if sub { 4 } else { 3 }
+    let w = a.u[pos+2]
+    let h = a.u[pos+3]
+    if w > 4096 || h > 4096 { return error(mut g,1281) }
+    let slot = tex_slot(a.u[0])
+    if slot == 4 { return error(mut g,1280) }
+    let tex = g.tex.units[g.tex.active][slot]
+    if tex == 0 { return error(mut g,1282) }
+    let attached = g.frames.fb[g.frames.read].color
+    if attached.kind == TEXTURE && attached.id == tex { return error(mut g,1282) }
+    let read = Args { count:w*h*4 }
+    read.u = [a.u[pos],a.u[pos+1],w,h,6408,5121,0,0,0,0,0,0]
+    let .Bytes(data) = read_pixels(mut g,read) else { return .Void }
+    let upload = Args { bytes:move data,source:true,bitmap:true }
+    if three {
+        upload.u = [a.u[0],a.u[1],a.u[2],a.u[3],a.u[4],w,h,1,6408,5121,0,0]
+    } else if sub {
+        upload.u = [a.u[0],a.u[1],a.u[2],a.u[3],w,h,6408,5121,0,0,0,0]
+    } else {
+        let fmt: u32 = if a.u[2] == 32856 { 6408 } else if a.u[2] == 32849 { 6407 } else { a.u[2] }
+        upload.u = [a.u[0],a.u[1],a.u[2],w,h,a.u[7],fmt,5121,0,0,0,0]
+    }
+    tex_call(mut g,if three { "texSubImage3D" } else if sub { "texSubImage2D" } else { "texImage2D" },upload)
+}
+priv fn bound_buffer(g: Context, target: u32) -> u32 {
+    match target {
+        34962 => g.array
+        34963 => g.vaos[g.vao].index
+        35345 => g.ubo
+        36662 => g.other[0]
+        36663 => g.other[1]
+        35051 => g.other[2]
+        35052 => g.other[3]
+        35982 => g.other[4]
+        _ => 0xffffffff
+    }
+}
+priv fn copy_buffer(mut g: Context, a: Args, get: bool) -> Reply {
+    let read = bound_buffer(g,a.u[0])
+    let write = if get { read } else { bound_buffer(g,a.u[1]) }
+    if read == 0xffffffff || write == 0xffffffff { return error(mut g,1280) }
+    if read == 0 || write == 0 { return error(mut g,1282) }
+    let src = if get { a.u[1].to_u64() } else { a.u[2].to_u64() }
+    let dst = a.u[3].to_u64()
+    let n = a.u[4].to_u64()
+    if src+n > g.buffers[read].data.len() { return error(mut g,1281) }
+    if get { return .Copy(g.buffers[read].data.slice(src,src+n),dst) }
+    if dst+n > g.buffers[write].data.len() { return error(mut g,1281) }
+    if read == write && src+n > dst && dst+n > src { return error(mut g,1281) }
+    let bytes = g.buffers[read].data.slice(src,src+n)
+    let _ = std.slice.copy_bytes(mut g.buffers[write].data[dst..dst+n],bytes)
+    .Void
+}

@@ -1,0 +1,322 @@
+/// URL patterns are matched one component at a time. Compile against
+/// js.regexp, not the user-overridable global RegExp and its prototype.
+namespace web
+
+priv const PATTERN_PARTS: [str;8] = ["protocol","username","password","hostname","port","pathname","search","hash"]
+pub struct URLPattern {
+    pub parts: Vec<PatternPart> = []
+    pub custom: bool = false
+}
+pub struct PatternPart {
+    pub source: str
+    pub names: Vec<str>
+    pub regex: js.regexp.Regex
+}
+priv fn pattern_units(s: str) -> Vec<u16> {
+    let v: Vec<u16> = []
+    for c in s.chars() {
+        if c < 65536 { v.push(c.to_u16()) }
+        else {
+            v.push((0xd800 + ((c - 65536) >> 10)).to_u16())
+            v.push((0xdc00 + (c & 1023)).to_u16())
+        }
+    }
+    v
+}
+
+priv fn pattern_fields(u: std.url.Url) -> Vec<str> {
+    let port = if u.port is .Some(p) { "$p" } else { "" }
+    [u.scheme.clone(),base.own(u.username()),base.own(u.password()),u.host.clone(),move port,u.path.clone(),base.own(u.query ?? ""),base.own(u.fragment ?? "")]
+}
+priv fn pattern_suffix(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) { return base.own(s[prefix.len()..]) }
+    base.own(s)
+}
+priv fn pattern_path(path: str, relative: str) -> str {
+    if relative.starts_with("/") { return base.own(relative) }
+    let i = path.len()
+    while i != 0 && path.byte(i-1) != 47 { i -= 1 }
+    "${path[..i]}$relative"
+}
+
+priv fn pattern_dict(mut rt: js.Runtime, obj: js.Value, pattern: bool) -> Option<Vec<str>> fails { js.Throw } {
+    let base_url = if obj.is_nullish() { js.UNDEFINED } else { rt.get_str(obj,"baseURL")? }
+    let fields = Vec.filled<str>(8,"")
+    let inherit = !base_url.is_undefined()
+    if inherit {
+        let s = rt.to_text(base_url)?
+        let .Ok(u) = try std.url.parse(s) else { return .None }
+        fields = pattern_fields(u)
+    }
+    for i in 0..PATTERN_PARTS.len() {
+        let v = if obj.is_nullish() { js.UNDEFINED } else { rt.get_str(obj,PATTERN_PARTS[i])? }
+        if v.is_undefined() {
+            if !inherit || pattern && (i == 1 || i == 2) { fields[i] = if pattern { "*" } else { "" } }
+            continue
+        }
+        let text = rt.to_text(v)?
+        fields[i] = match i {
+            0 => if text.ends_with(":") { base.own(text[..text.len()-1]) } else { text.clone() }
+            5 if inherit => pattern_path(fields[5],text)
+            6 => pattern_suffix(text,"?")
+            7 => pattern_suffix(text,"#")
+            _ => text.clone()
+        }
+        if i != 1 && i != 2 { inherit = false }
+    }
+    .Some(move fields)
+}
+
+priv fn pattern_split(s: str, key: u8) -> u64 {
+    let escaped = false
+    let level: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if escaped { escaped = false; continue }
+        if b == 92 { escaped = true; continue }
+        if b is '(' | '{' | '[' { level += 1 }
+        else if b is ')' | '}' | ']' { level = level.saturating_sub(1) }
+        else if level == 0 && b == key {
+            if key == '?' && i != 0 && (s.byte(i-1) is ')' | '*' | '}' || i+1 == s.len() || s.byte(i+1) == 47) { continue }
+            if key == ':' && (i == 0 || s.byte(i-1) == '.') && i+1 < s.len() && pattern_id(s.byte(i+1),true) { continue }
+            return i
+        }
+    }
+    s.len()
+}
+
+priv fn pattern_string(raw: str, parent: Option<str>) -> Option<Vec<str>> {
+    let parts = Vec.filled<str>(8,"*")
+    let end = pattern_split(raw,'#')
+    if end < raw.len() { parts[7] = base.own(raw[end+1..]) }
+    let q = pattern_split(raw[..end],'?')
+    if q < end { parts[6] = base.own(raw[q+1..end]) }
+    let s: view str = raw[..q]
+    if (try s.find("://")) is .Ok(colon) {
+        parts[0] = base.own(s[..colon])
+        let start = colon+3
+        let slash = s.find_from("/",start) ?? s.len()
+        let authority: view str = s[start..slash]
+        let at = pattern_split(authority,'@')
+        let from: u64 = 0
+        if at != authority.len() {
+            let sep = pattern_split(authority[..at],':')
+            parts[1] = base.own(authority[..sep])
+            if sep < at { parts[2] = base.own(authority[sep+1..at]) }
+            from = at+1
+        }
+        let host: view str = authority[from..]
+        let port = pattern_split(host,':')
+        parts[3] = base.own(host[..port])
+        parts[4] = if port == host.len() { "" } else { base.own(host[port+1..]) }
+        if slash < s.len() { parts[5] = base.own(s[slash..]) }
+        else if q < raw.len() { parts[5] = "/" }
+    } else {
+        let .Some(base_url) = parent else { return .None }
+        let .Ok(u) = try std.url.parse(base_url) else { return .None }
+        let b = pattern_fields(u)
+        parts[0] = b[0].clone()
+        parts[3] = b[3].clone()
+        parts[4] = b[4].clone()
+        parts[5] = if s.is_empty() { b[5].clone() } else { pattern_path(b[5],s) }
+        if s.is_empty() && q == end { parts[6] = b[6].clone() }
+    }
+    .Some(move parts)
+}
+
+priv fn pattern_id(b: u8, first: bool) -> bool {
+    let a = std.text.ascii_lower(b)
+    a == '_' || a == '$' || a >= 'a' && a <= 'z' || !first && a >= '0' && a <= '9'
+}
+priv fn pattern_literal(mut r: str, b: u8) {
+    if std.bytes.count_byte("^$.*+?()[]{}|\\",b) > 0 { r.push("\\") }
+    r.push_scalar(b.to_u32())
+}
+priv fn pattern_group_end(s: str, at: u64) -> Option<u64> {
+    let depth: u32 = 0
+    let escaped = false
+    let class = false
+    for i in at..s.len() {
+        let c = s.byte(i)
+        if escaped { escaped = false; continue }
+        if c == 92 { escaped = true; continue }
+        if c == '[' { class = true }
+        if c == ']' { class = false }
+        if class { continue }
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            if depth <= 1 { return .Some(i) }
+            depth -= 1
+        }
+    }
+    .None
+}
+
+priv fn pattern_compile(mut rt: js.Runtime, s: str, part: u64, insensitive: bool, mut custom: bool) -> PatternPart fails { js.Throw } {
+    if s.len() > 65536 { fail rt.type_error("URL pattern too long") }
+    let names: Vec<str> = []
+    let count: u32 = 0
+    let expr: str = "^(?:"
+    let pos: u64 = 0
+    let depth: u32 = 0
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == '{' { expr.push("(?:"); depth += 1; pos += 1; continue }
+        if b == '}' {
+            if depth == 0 { fail rt.type_error("Unexpected } in URL pattern") }
+            depth -= 1
+            expr.push(")")
+            pos += 1
+            if pos < s.len() && s.byte(pos) is '?' | '+' | '*' { expr.push_scalar(s.byte(pos).to_u32()); pos += 1 }
+            continue
+        }
+        let slash = part == 5 && b == '/' && pos+1 < s.len() && s.byte(pos+1) is ':' | '('
+        if slash { pos += 1 }
+        let token = s.byte(pos)
+        if token is ':' | '(' | '*' {
+            let name: str = ""
+            if token == ':' {
+                pos += 1
+                let from = pos
+                while pos < s.len() && pattern_id(s.byte(pos),pos==from) { pos += 1 }
+                if from == pos { fail rt.type_error("Missing group name") }
+                name = base.own(s[from..pos])
+            } else { name = "$count"; count += 1 }
+            if names.contains(name) || names.len() >= 512 { fail rt.type_error("Invalid URL group") }
+            names.push(move name)
+            let group: str = if part == 3 { "[^.]+?" } else if part == 5 { "[^/]+?" } else { ".+?" }
+            if pos < s.len() && s.byte(pos) == '(' {
+                let .Some(end) = pattern_group_end(s,pos) else { fail rt.type_error("Unclosed group") }
+                if end == pos+1 { fail rt.type_error("Empty group") }
+                group = base.own(s[pos+1..end])
+                custom = true
+                pos = end+1
+            } else if token == '*' { group = ".*"; pos += 1 }
+            let modifier: u8 = if pos < s.len() && s.byte(pos) is '?' | '*' | '+' { s.byte(pos) } else { 0 }
+            if modifier != 0 { pos += 1 }
+            let optional = modifier is '?' | '*'
+            if optional { expr.push("(?:") }
+            if slash { expr.push("/") }
+            expr.push("(")
+            if modifier is '*' | '+' {
+                let sep = if part == 5 { "/" } else if part == 3 { "\\." } else { "" }
+                expr.push("(?:$group)(?:$sep(?:$group))*")
+            } else { expr.push(group) }
+            expr.push(")")
+            if optional { expr.push(")?") }
+            continue
+        }
+        if token == 92 {
+            pos += 1
+            if pos == s.len() { fail rt.type_error("Dangling escape") }
+        } else if token is '?' | '+' | ')' { fail rt.type_error("Invalid URL pattern modifier") }
+        let c = s.byte(pos)
+        if c < 128 { pattern_literal(mut expr,c); pos += 1 }
+        else {
+            let start = pos
+            pos += 1
+            while !s.is_char_boundary(pos) { pos += 1 }
+            expr.push(s[start..pos])
+        }
+    }
+    if depth != 0 { fail rt.type_error("Unclosed URL pattern") }
+    expr.push(")$")
+    let units = pattern_units(expr)
+    let regex = js.regexp.compile(units,if insensitive { "iu" } else { "u" }) catch { _ => fail rt.type_error("Invalid URL regular expression") }
+    if regex.group_count != names.len() { fail rt.type_error("Nested capture in URL pattern") }
+    PatternPart { source:base.own(s), names:move names,regex:move regex }
+}
+
+pub fn URLPattern_new(mut rt: js.Runtime, a: js.Args) -> Handle fails { js.Throw } {
+    let v = rt.arg(a,0)
+    let second = rt.arg(a,1)
+    let has_base = a.argc >= 3 || a.argc == 2 && !second.is_object() && !second.is_nullish()
+    let init = if v.is_object() || v.is_undefined() {
+        if has_base { fail rt.type_error("Use baseURL in the pattern dictionary") }
+        pattern_dict(mut rt,v,true)?
+    } else {
+        let pattern = rt.to_text(v)?
+        let parent: Option<str> = if has_base { .Some(rt.to_text(second)?) } else { .None }
+        pattern_string(pattern,parent)
+    }
+    let .Some(fields) = init else { fail rt.type_error("Invalid URL pattern or base") }
+    let options = rt.arg(a,if has_base { 2 } else { 1 })
+    let ignore = if options.is_nullish() { false } else {
+        let val = rt.get_str(options,"ignoreCase")?
+        rt.truthy(val)
+    }
+    let u = URLPattern {}
+    for i in 0..8 {
+        let source = fields[i].clone()
+        if (i == 0 || i == 3) && !source.contains(":") && !source.contains("(") { source = std.text.ascii_lower_str(source) }
+        if i == 4 && (source == "443" && fields[0] is "https" | "wss" || source == "80" && fields[0] is "http" | "ws") { source = "" }
+        let compiled = pattern_compile(mut rt,source,i,ignore || i == 0 || i == 3,mut u.custom)?
+        u.parts.push(move compiled)
+    }
+    add_url_pattern(mut rt,move u)
+}
+
+priv fn pattern_match(mut rt: js.Runtime, h: Handle, v: js.Value, parent: Option<str>, details: bool) -> js.Value fails { js.Throw } {
+    let input = v
+    let args: Vec<js.Value> = []
+    let init = if v.is_undefined() || v.is_object() {
+        if parent.is_some() { fail rt.type_error("Unexpected base URL") }
+        if input.is_undefined() { input = rt.new_object() }
+        args.push(input)
+        pattern_dict(mut rt,input,false)?
+    } else {
+        let s = rt.to_text(v)?
+        args.push(rt.str(s))
+        if parent is .Some(b) { args.push(rt.str(b)) }
+        let .Some(url) = url_read(s,parent) else { return js.NULL }
+        Option.Some(pattern_fields(url))
+    }
+    let .Some(fields) = init else { return js.NULL }
+    let result = if details { rt.new_object() } else { js.TRUE }
+    let scratch = js.regexp.Scratch.new()
+    let caps: Vec<i64> = []
+    for i in 0..8 {
+        let units = pattern_units(fields[i])
+        let matched = rt.host.slots.url_pattern.at[h.ix].parts[i].regex.exec(units,0,mut caps,mut scratch,1000000)
+        if !(matched is .Match) { return js.NULL }
+        if !details { continue }
+        // Web IDL records inherit Object.prototype; define each capture as
+        // an own property even when its name shadows an inherited setter.
+        let groups = rt.new_object()
+        let names = rt.host.slots.url_pattern.at[h.ix].parts[i].names.clone()
+        for j in 0..names.len() {
+            let at = j*2+2
+            let capture = if at+1 < caps.len() && caps[at] >= 0 && caps[at+1] >= caps[at] && caps[at+1].to_u64() <= units.len() {
+                rt.str_utf16(units.view_of()[caps[at].to_u64()..caps[at+1].to_u64()])
+            } else { js.UNDEFINED }
+            web.bind.set_text_key(mut rt,groups,names[j],capture)
+        }
+        let component = rt.new_object()
+        let text = rt.str(fields[i])
+        web.bind.set_text_key(mut rt,component,"input",text)
+        web.bind.set_text_key(mut rt,component,"groups",groups)
+        web.bind.set_text_key(mut rt,result,PATTERN_PARTS[i],component)
+    }
+    if details {
+        let inputs = rt.new_array(args)
+        web.bind.set_text_key(mut rt,result,"inputs",inputs)
+    }
+    result
+}
+pub fn URLPattern_test(mut rt: js.Runtime, this: Handle, input: js.Value, parent: Option<str>) -> bool fails { js.Throw } {
+    pattern_match(mut rt,this,input,parent,false)? == js.TRUE
+}
+pub fn URLPattern_exec(mut rt: js.Runtime, this: Handle, input: js.Value, parent: Option<str>) -> js.Value fails { js.Throw } {
+    pattern_match(mut rt,this,input,parent,true)?
+}
+pub fn URLPattern_has_reg_exp_groups(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.url_pattern.at[this.ix].custom }
+pub fn URLPattern_protocol(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url_pattern.at[this.ix].parts[0].source.clone() }
+pub fn URLPattern_username(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url_pattern.at[this.ix].parts[1].source.clone() }
+pub fn URLPattern_password(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url_pattern.at[this.ix].parts[2].source.clone() }
+pub fn URLPattern_hostname(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url_pattern.at[this.ix].parts[3].source.clone() }
+pub fn URLPattern_port(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url_pattern.at[this.ix].parts[4].source.clone() }
+pub fn URLPattern_pathname(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url_pattern.at[this.ix].parts[5].source.clone() }
+pub fn URLPattern_search(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url_pattern.at[this.ix].parts[6].source.clone() }
+pub fn URLPattern_hash(rt: js.Runtime, this: Handle) -> str { rt.host.slots.url_pattern.at[this.ix].parts[7].source.clone() }
+
+pub fn URLPattern_new_2(mut rt: js.Runtime, a: js.Args) -> Handle fails { js.Throw } { URLPattern_new(mut rt,a)? }

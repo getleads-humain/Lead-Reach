@@ -1,0 +1,190 @@
+namespace js
+
+/// An eval has its own declarative environment. In sloppy code only var and
+/// function declarations cross it, into the nearest activation (or the global).
+/// A parameter list is a separate lexical layer before the function body.
+priv fn direct_eval(mut rt: Runtime, arg: Value, frame: Frame) -> Value fails { Throw } {
+    let arg = web.eval_code(mut rt, arg)?
+    if !arg.is_string() { return arg }
+    may_eval(mut rt)?
+    let source = rt.to_wtf8(arg)
+    let env = rt.stack[frame.base + 1]
+    let info = rt.funcs[frame.func]
+    let index = info.index
+    while index != 0 && rt.units[info.unit].tree.funcs[index].kind is .Arrow {
+        let parent = rt.units[info.unit].tree.funcs[index].parent
+        if parent == NIL { index = 0; break }
+        index = parent
+    }
+    // An `eval` in the code of another one asks about the function around both.
+    let kind = if index == 0 { rt.units[info.unit].tree.outer_kind } else { rt.units[info.unit].tree.funcs[index].kind }
+    let in_function = index != 0 || rt.units[info.unit].tree.in_function
+    let private_names: Vec<str> = []
+    let scope = env
+    while rt.class_of(scope) == CLASS_ENV {
+        let shape = rt.shape_of(scope.ix())
+        for i in 0u32..rt.shapes[shape].count {
+            let prop = rt.prop_at(shape, i)
+            if prop.key == 0 { continue }
+            let v = rt.val(rt.slot_at(scope.ix(), shape, prop.slot))
+            if v.is_symbol() && rt.heap[v.ix()] & HF_PRIVATE != 0 {
+                private_names.push(rt.key_text(Key { bits: prop.key }))
+            }
+        }
+        scope = rt.hidden(scope, 0)
+    }
+    let options = js.parse.Options {
+        direct: true, strict: info.strict, new_target: in_function
+        super_property: kind != js.ast.FuncKind.Normal, super_call: kind is .DerivedConstructor
+        no_arguments: kind is .FieldInit | .StaticBlock, private_names: move private_names
+    }
+    let receiver = rt.stack[frame.base + 2]
+    evaluate_string(mut rt, source, env, receiver, move options, if in_function { .Some(kind) } else { .None })?
+}
+
+/// A page's policy may keep strings from becoming code.
+priv fn may_eval(mut rt: Runtime) fails { Throw } {
+    if web.csp_eval(mut rt) is .Some(why) { fail Throw { v: rt.new_error(P_EVAL_ERROR, why) } }
+}
+
+priv fn evaluate_string(mut rt: Runtime, source: [u8], env: Value, receiver: Value, move options: js.parse.Options, within: Option<js.ast.FuncKind> = .None) -> Value fails { Throw } {
+    options.web_compat = rt.host.o.scripts
+    let direct = options.direct
+    let tree = js.parse.parse(source, js.ast.Goal.Eval, move options) catch {
+        js.ast.SyntaxError { message, .. } => { fail rt.syntax_error(message) }
+    }
+    if direct {
+        let v = immediate_primitive(mut rt, tree, true)?
+        if !v.is_empty() { return v }
+    }
+    if within is .Some(kind) {
+        tree.in_function = true
+        tree.outer_kind = kind
+    }
+    evaluate_tree(mut rt, move tree, env, receiver)?
+}
+
+/// ShadowRealm parses in the caller but evaluates in the target realm.
+priv fn evaluate_tree(mut rt: Runtime, move tree: js.ast.Program, env: Value, receiver: Value) -> Value fails { Throw } {
+    // A named script remains observable through Debugger.scriptParsed and
+    // getScriptSource even when it contains no statements. Otherwise keep
+    // the empty-eval fast path: no closure, binding or import can escape.
+    if tree.list(tree.body).is_empty() {
+        if rt.host.view.debug_evals && !source_url(tree.text()).is_empty() {
+            let _ = link_unit(mut rt, move tree, "<eval>")
+        }
+        return UNDEFINED
+    }
+    // A standalone RegExp literal cannot close over the eval scope. Materialize
+    // it directly after normal parsing, without permanently retaining code.
+    if tree.list(tree.body).len() == 1 {
+        let stmt = tree.nodes[tree.list(tree.body)[0]]
+        if stmt.op is .ExprStmt {
+            let item = tree.nodes[stmt.a]
+            match item.op {
+                .Regex => {
+                    let pattern = rt.str_wtf8(tree.str(item.a))
+                    let flags = rt.str_wtf8(tree.str(item.b))
+                    return regexp_literal(mut rt, pattern, flags)
+                }
+                _ => {}
+            }
+        }
+    }
+    let first = link_unit(mut rt, move tree, "<eval>")
+    let unit = rt.funcs[first].unit
+    let strict = rt.units[unit].tree.strict
+    if !strict { eval_bindings(mut rt, env, unit)? }
+    let scope = rt.new_object_with(NULL, CLASS_ENV, 3)
+    rt.set_hidden(scope, 0, env)
+    if strict { rt.set_hidden(scope, 2, Value.raw(2)) }
+    let f = closure(mut rt, first, scope)
+    rt.call_open(f, receiver, [])?
+}
+
+priv fn eval_bindings(mut rt: Runtime, env: Value, unit: u32) fails { Throw } {
+    let global = rt.global()
+    let vars = env
+    while rt.class_of(vars) == CLASS_ENV {
+        let mode = rt.hidden(vars, 2).bits
+        if mode == 1 || mode == 2 { break }
+        vars = rt.hidden(vars, 0)
+    }
+    let on_global = !vars.is_object()
+    let target = if on_global { global } else { vars }
+    let declarations: Vec<(Key, bool)> = []
+    let bindings = rt.units[unit].tree.scopes[0].bindings
+    for i in 0..rt.units[unit].tree.list(bindings).len() {
+        let index = rt.units[unit].tree.list(bindings)[i]
+        let bind = rt.units[unit].tree.bindings[index]
+        if !(bind.kind is .Var | .Function) { continue }
+        let key = rt.unit_key(unit, bind.name)
+        let func = bind.kind is .Function
+        let outer = env
+        while rt.class_of(outer) == CLASS_ENV {
+            if rt.hidden(outer, 2).bits != 3 && rt.get_own(outer.ix(), key)? is .Some(d) {
+                if outer != vars || rt.hidden(outer, 2).bits == 1 || d.flags & ENUMERABLE == 0 {
+                    fail redeclared(mut rt,key)
+                }
+            }
+            if outer == vars { break }
+            outer = rt.hidden(outer, 0)
+        }
+        if rt.get_own(target.ix(), key)? is .Some(d) {
+            if !func || !on_global { continue }
+            if d.flags & CONFIGURABLE == 0 {
+                if d.flags & (WRITABLE | ENUMERABLE) != WRITABLE | ENUMERABLE { fail rt.type_error("Cannot declare function") }
+                continue
+            }
+        } else if !rt.is_extensible(target.ix())? { fail rt.type_error("Cannot declare variable") }
+        declarations.push((key, func))
+    }
+    for pair in declarations {
+        rt.define_flags(target, pair.0, UNDEFINED, PLAIN)
+    }
+}
+
+/// The error for a name that a script declares although it is taken.
+priv fn redeclared(mut rt: Runtime, key: Key) -> Throw {
+    let name = rt.key_text(key)
+    rt.syntax_error("Identifier '$name' has already been declared")
+}
+
+/// Check every declaration before creating even the first global. In particular a
+/// late conflict must not leave new variables or TDZ bindings in the next script.
+priv fn check_global_declarations(mut rt: Runtime, unit: u32) fails { Throw } {
+    let scope = program_for(rt, unit).scopes[0]
+    if !(scope.kind is .Script) { return }
+    let global = rt.global()
+    let lexical = rt.realms[rt.realm].lexical
+    let functions: Set<u64> = []
+    for i in 0..program_for(rt, unit).list(scope.hoisted).len() {
+        let node = program_for(rt, unit).list(scope.hoisted)[i]
+        let ref = program_for(rt, unit).nodes[node].b
+        let name = program_for(rt, unit).refs[ref].name
+        let _ = functions.insert(rt.unit_key(unit, name).bits)
+    }
+    for i in 0..program_for(rt, unit).list(scope.bindings).len() {
+        let id = program_for(rt, unit).list(scope.bindings)[i]
+        let bind = program_for(rt, unit).bindings[id]
+        let key = rt.unit_key(unit, bind.name)
+        if rt.find_prop(rt.shape_of(lexical.ix()), key) != NIL { fail redeclared(mut rt,key) }
+        let variable = bind.kind is .Var | .Function
+        if rt.get_own(global.ix(), key)? is .Some(d) {
+            if d.flags & CONFIGURABLE == 0 {
+                if !variable { fail redeclared(mut rt,key) }
+                if functions.contains(key.bits) && (d.flags & (WRITABLE | ENUMERABLE)) != (WRITABLE | ENUMERABLE) {
+                    fail rt.type_error("Cannot declare global function")
+                }
+            }
+        } else if variable && !rt.is_extensible(global.ix())? {
+            fail rt.type_error("Global object is not extensible")
+        }
+    }
+    for bits in functions.items_view() {
+        let k = Key { bits }
+        if rt.get_own(global.ix(), k)? is .Some(d) && d.flags & CONFIGURABLE != 0 {
+            rt.define_flags(global, k, UNDEFINED, WRITABLE | ENUMERABLE)
+        }
+    }
+}

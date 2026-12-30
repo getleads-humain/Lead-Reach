@@ -1,0 +1,9 @@
+namespace css
+
+test "starting style: blocks take no prelude in either parser" {
+    let source = "@starting-style div { p { color:red } } @starting-style () { p { color:blue } } @starting-style { p { color:green } }"
+    let rules = parse_rules(source)
+    assert rules.len() == 1
+    assert rules[0].name == "starting-style"
+    assert parse_sheet(source, "").rules.len() == 1
+}

@@ -1,0 +1,70 @@
+namespace layout
+
+/// Resolve ch, ex and cap before intrinsic sizing. This runs again as
+/// missing fonts arrive; the first pass may only have index metrics.
+pub fn resolve_font_lengths(mut s: css.Styles, mut db: fonts.FontDb) {
+    let ids = s.font_texts()
+    if ids.is_empty() { return }
+    let seen: Map<u32,fonts.Metrics> = Map.new()
+    for i in 0..ids.len() {
+        let tx = ids[i]
+        if tx >= s.texts.len() { continue }
+        if !seen.contains(tx) {
+            let face = pick_face(mut db, s.texts[tx], 32)
+            let size = adjusted_size(mut db,s.texts[tx],face,face)
+            seen.insert(tx, db.metrics(face,size))
+        }
+        if seen.get_view(tx) is .Some(m) {
+            let z = s.texts[tx].zoom
+            s.set_font_units(i,m.zero_advance/z,m.x_height/z,m.cap_height/z)
+        }
+    }
+}
+
+/// Resolve the aspect on the selected instance, not on the family name:
+/// web fonts can arrive late and each fallback has its own metrics.
+priv fn aspect(mut db:fonts.FontDb, face:fonts.FaceId, metric:u16, px:f32) -> f32 {
+    if metric == css.kw.IC_HEIGHT { return px }
+    if metric == css.kw.IC_WIDTH {
+        if face != fonts.NO_FACE && db.has_glyph(face,0x6C34) {
+            return db.shape("水",face,fonts.ShapeOptions { size:px }).width
+        }
+        return px
+    }
+    let m = db.metrics(face,px)
+    if metric == css.kw.CH_WIDTH { return m.zero_advance }
+    if metric == css.kw.CAP_HEIGHT { return m.cap_height }
+    m.x_height
+}
+
+/// Only the used face size changes; em and unitless leading still come
+/// from the computed CSS size. Zero is a valid adjustment.
+priv fn adjusted_size(mut db:fonts.FontDb,t:css.TextStyle,primary:fonts.FaceId,face:fonts.FaceId) -> f32 {
+    let px = face_size(t.size * t.zoom)
+    if t.adjust_ratio == -1.0 || px == 0.0 || (t.adjust_ratio == -2.0 && face == primary) { return px }
+    let actual = aspect(mut db,face,t.adjust_metric,px)
+    if !(actual > 0.0) { return px }
+    let wanted = if t.adjust_ratio == -2.0 { aspect(mut db,primary,t.adjust_metric,px) } else { t.adjust_ratio * t.size * t.zoom }
+    face_size(px * (wanted / actual))
+}
+
+priv fn run_size(c:Ctx,s:css.Styles,mut db:fonts.FontDb,tx:u32,face:fonts.FaceId) -> f32 {
+    if face == c.ts[tx].face || text_at(c,s,tx).adjust_ratio == -1.0 { return c.ts[tx].size }
+    adjusted_size(mut db,text_at(c,s,tx),c.ts[tx].face,face)
+}
+
+/// Only font sizes using ex, cap or ch ask for this feedback. Resolve the
+/// same face, instance and effective zoom as for the box lengths above.
+pub fn measure_size_parents(s:css.Styles,mut db:fonts.FontDb) -> Map<u32,(f32,f32,f32)> {
+    let out:Map<u32,(f32,f32,f32)> = Map.new()
+    for tx in s.size_parents.items_view() {
+        if tx >= s.texts.len() { continue }
+        let t = s.texts[tx]
+        let face = pick_face(mut db,t,32)
+        let size = adjusted_size(mut db,t,face,face)
+        let m = db.metrics(face,size)
+        let z = t.zoom
+        out.insert(tx,(m.zero_advance/z,m.x_height/z,m.cap_height/z))
+    }
+    out
+}

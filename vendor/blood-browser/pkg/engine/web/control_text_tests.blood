@@ -1,0 +1,9 @@
+namespace web
+
+test "innerText coalesces block breaks across controls but preserves inline spaces" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    html_fixture(mut rt, r#"<div id="wrap"><div>A</div><input><div>B</div><input></div>
+        <div id="inlineCase">A <input> B</div><div id="checkCase"><p>One</p><input type=checkbox> Two</div>"#)
+    check_html(mut rt,r#"wrap.innerText==="A\nB" && inlineCase.innerText==="A  B" && checkCase.innerText==="One\n\n Two""#)?
+}

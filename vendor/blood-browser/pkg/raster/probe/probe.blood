@@ -1,0 +1,311 @@
+namespace raster.probe
+
+/// Reads whitespace-separated words.
+priv struct Words { d: std.bytes.Bytes, at: u64 }
+
+priv fn Words.next(mut w: Words) -> str {
+    let d = w.d.view_of()
+    while w.at < d.len() && d[w.at] <= 32 { w.at += 1 }
+    let from = w.at
+    while w.at < d.len() && d[w.at] > 32 { w.at += 1 }
+    std.text.from_utf8_lossy(d[from..w.at])
+}
+
+priv fn Words.num(mut w: Words) -> f32 {
+    let t = w.next()
+    if t == "nan" { return std.f32.from_bits(0x7FC0_0000) }
+    if t == "inf" { return std.f32.from_bits(0x7F80_0000) }
+    (std.num.parse_f64(t) ?? 0.0).to_f32()
+}
+
+priv fn Words.int(mut w: Words) -> u32 { w.num().to_u32() }
+
+priv fn Words.color(mut w: Words) -> base.Color {
+    let r = w.int().to_u8()
+    let g = w.int().to_u8()
+    let b = w.int().to_u8()
+    let a = w.int().to_u8()
+    base.Color { r, g, b, a }
+}
+
+priv fn Words.rect(mut w: Words) -> base.Rect {
+    let x = w.num()
+    let y = w.num()
+    let ww = w.num()
+    let h = w.num()
+    base.Rect { x, y, w: ww, h }
+}
+
+priv fn Words.affine(mut w: Words) -> base.Affine {
+    let a = w.num()
+    let b = w.num()
+    let c = w.num()
+    let d = w.num()
+    let e = w.num()
+    let f = w.num()
+    base.Affine { a, b, c, d, e, f }
+}
+
+priv fn Words.rule(mut w: Words) -> raster.FillRule { if w.next() == "evenodd" { .EvenOdd } else { .NonZero } }
+
+priv fn Words.stops(mut w: Words) -> Vec<raster.Stop> {
+    let n = w.int()
+    let out: Vec<raster.Stop> = []
+    for _ in 0..n {
+        let t = w.num()
+        out.push(raster.Stop { at: t, color: w.color() })
+    }
+    out
+}
+
+priv fn Words.source(mut w: Words) -> raster.Source {
+    let k = w.next()
+    let straight = k.starts_with("c-")
+    if k == "linear" || k == "c-linear" {
+        let x0 = w.num()
+        let y0 = w.num()
+        let x1 = w.num()
+        let y1 = w.num()
+        return .Linear { from: base.Point { x: x0, y: y0 }, to: base.Point { x: x1, y: y1 }, stops: w.stops(), spread: .Pad, straight }
+    }
+    if k == "radial" || k == "c-radial" {
+        let x0 = w.num()
+        let y0 = w.num()
+        let r0 = w.num()
+        let x1 = w.num()
+        let y1 = w.num()
+        let r1 = w.num()
+        return .Radial {
+            c0: base.Point { x: x0, y: y0 }, r0, c1: base.Point { x: x1, y: y1 }, r1
+            stops: w.stops(), spread: .Pad, map: base.IDENTITY, straight
+        }
+    }
+    if k == "conic" || k == "c-conic" {
+        let a = w.num()
+        let x = w.num()
+        let y = w.num()
+        // Canvas counts from +x, CSS from the top.
+        return .Conic { center: base.Point { x, y }, angle: a + 1.570_796_3, stops: w.stops(), spread: .Pad, straight }
+    }
+    .Solid(w.color())
+}
+
+priv fn blend_of(s: str) -> raster.Blend {
+    if s == "source-in" { return .SrcIn }
+    if s == "source-out" { return .SrcOut }
+    if s == "source-atop" { return .SrcAtop }
+    if s == "destination-over" { return .DstOver }
+    if s == "destination-in" { return .DstIn }
+    if s == "destination-out" { return .DstOut }
+    if s == "destination-atop" { return .DstAtop }
+    if s == "xor" { return .Xor }
+    if s == "copy" { return .Copy }
+    if s == "lighter" { return .Lighter }
+    if s == "multiply" { return .Multiply }
+    if s == "screen" { return .Screen }
+    if s == "overlay" { return .Overlay }
+    if s == "darken" { return .Darken }
+    if s == "lighten" { return .Lighten }
+    if s == "color-dodge" { return .ColorDodge }
+    if s == "color-burn" { return .ColorBurn }
+    if s == "hard-light" { return .HardLight }
+    if s == "soft-light" { return .SoftLight }
+    if s == "difference" { return .Difference }
+    if s == "exclusion" { return .Exclusion }
+    if s == "hue" { return .Hue }
+    if s == "saturation" { return .Saturation }
+    if s == "color" { return .Color }
+    if s == "luminosity" { return .Luminosity }
+    .SrcOver
+}
+
+priv fn Words.sampling(mut w: Words) -> raster.Sampling {
+    let s = w.next()
+    if s == "nearest" { .Nearest } else if s == "low" { .Linear } else if s == "high" { .Cubic } else { .Smooth }
+}
+
+/// The test images; `tests/raster/compare.mjs` makes the same ones.
+priv fn picture(kind: u32, w: u32, h: u32) -> raster.Bitmap {
+    let b = raster.Bitmap.new(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x).to_u64() * 4
+            let on = (x / 4 + y / 4) % 2 == 0
+            let r = (x * 7 + y * 3) % 256
+            let g = (x * y) % 256
+            let bl = if on { 220 } else { 30 }
+            if kind == 1 {
+                r = if on { 255 } else { 0 }
+                g = r
+                bl = r
+            }
+            b.px[i] = r.to_u8()
+            b.px[i + 1] = g.to_u8()
+            b.px[i + 2] = bl.to_u8()
+            b.px[i + 3] = 255
+            if kind == 2 && !on { for k in 0..4 { b.px[i + k] = 0 } }
+        }
+    }
+    b
+}
+
+priv fn Words.path(mut w: Words) -> raster.Path {
+    let p = raster.Path.new()
+    let n = w.int()
+    for _ in 0..n {
+        let k = w.next()
+        if k == "M" {
+            let x = w.num()
+            p.move_to(x, w.num())
+        } else if k == "L" {
+            let x = w.num()
+            p.line_to(x, w.num())
+        } else if k == "Q" {
+            let a = w.num()
+            let b = w.num()
+            let x = w.num()
+            p.quad_to(a, b, x, w.num())
+        } else if k == "C" {
+            let a = w.num()
+            let b = w.num()
+            let c = w.num()
+            let d = w.num()
+            let x = w.num()
+            p.cubic_to(a, b, c, d, x, w.num())
+        } else {
+            p.close()
+        }
+    }
+    p
+}
+
+priv fn Words.stroke(mut w: Words) -> raster.Stroke {
+    let width = w.num()
+    let c = w.next()
+    let j = w.next()
+    let miter = w.num()
+    let n = w.int()
+    let dash: Vec<f32> = []
+    for _ in 0..n { dash.push(w.num()) }
+    let off = w.num()
+    raster.Stroke {
+        width, miter, dash: move dash, dash_offset: off
+        cap: if c == "round" { .Round } else if c == "square" { .Square } else { .Butt }
+        join: if j == "round" { .Round } else if j == "bevel" { .Bevel } else { .Miter }
+    }
+}
+
+/// Runs a scene file: for each `size W H`, its pixels in order.
+priv fn draw(move text: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let w = Words { d: move text, at: 0 }
+    let c = raster.Canvas.new(0, 0)
+    let path = raster.Path.new()
+    let img = raster.Bitmap.new(1, 1)
+    while true {
+        let k = w.next()
+        if k == "" || k == "size" {
+            let done = raster.Canvas.finish(move c)
+            out.push_bytes(done.px)
+            if k == "" { return }
+            let ww = w.int()
+            c = raster.Canvas.new(ww, w.int())
+        } else if k == "save" {
+            c.save()
+        } else if k == "restore" {
+            c.restore()
+        } else if k == "concat" {
+            c.concat(w.affine())
+        } else if k == "path" {
+            path = w.path()
+        } else if k == "rect" {
+            let r = w.rect()
+            c.fill_rect(r, w.color())
+        } else if k == "cliprect" {
+            c.clip_rect(w.rect())
+        } else if k == "clip" {
+            c.clip_path(path, w.rule())
+        } else if k == "fill" {
+            let r = w.rule()
+            let b = blend_of(w.next())
+            c.fill(path, r, w.source(), b)
+        } else if k == "stroke" {
+            let s = w.stroke()
+            let b = blend_of(w.next())
+            c.stroke(path, s, w.source(), b)
+        } else if k == "shadow" {
+            let s = w.num()
+            c.shadow(path, s, w.color())
+        } else if k == "picture" {
+            let kind = w.int()
+            let ww = w.int()
+            img = picture(kind, ww, w.int())
+        } else if k == "image" {
+            let s = w.rect()
+            let d = w.rect()
+            let q = w.sampling()
+            let a = w.num()
+            c.image(img, s, d, q, a, blend_of(w.next()))
+        } else if k == "pattern" {
+            let r = w.rule()
+            let m = w.affine()
+            let rx = w.int() == 1
+            let ry = w.int() == 1
+            let q = w.sampling()
+            let a = w.num()
+            c.fill_pattern(path, r, img, m, rx, ry, q, a, .SrcOver)
+        } else if k == "tile" {
+            let area = w.rect()
+            let t = w.rect()
+            let gx = w.num()
+            let gy = w.num()
+            c.tile(img, area, t, base.Size { w: gx, h: gy }, w.sampling(), 1.0, .SrcOver)
+        } else if k == "push" {
+            let a = w.num()
+            let b = blend_of(w.next())
+            let n = w.int()
+            let fs: Vec<raster.Filter> = []
+            for _ in 0..n {
+                let f = w.next()
+                if f == "blur" {
+                    let s = w.num()
+                    fs.push(.Blur { x: s, y: s })
+                } else if f == "drop" {
+                    let dx = w.num()
+                    let dy = w.num()
+                    let s = w.num()
+                    fs.push(.DropShadow { dx, dy, sigma: s, color: w.color() })
+                } else if f == "matrix" {
+                    let m: [f32; 20] = [0.0; 20]
+                    for i in 0..20 { m[i] = w.num() }
+                    fs.push(.Matrix(m))
+                }
+            }
+            c.push_layer(a, b, move fs)
+        } else if k == "pop" {
+            c.pop_layer()
+        } else if k == "glyph" {
+            let x = w.num().to_i32()
+            let y = w.num().to_i32()
+            let col = w.color()
+            c.draw_mask(raster.mask(path, base.IDENTITY), x, y, col)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() == 1 && a[0] == "--bench" { bench(); return 0 }
+    if a.len() < 2 {
+        std.sys.Stdio.eprintln("usage: probe SCENES OUT.rgba")
+        return 2
+    }
+    try {
+        let text = std.bytes.Bytes.from_vec(std.sys.Fs.read(a[0])?)
+        let out = std.bytes.Bytes.new()
+        draw(move text, mut out)
+        std.sys.Fs.write(a[1], std.bytes.Bytes.into_vec(move out))?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}

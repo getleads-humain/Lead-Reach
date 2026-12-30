@@ -1,0 +1,121 @@
+namespace layout
+
+test "inline SVG uses viewBox for auto dimensions, not a 300 by 150 surface" {
+    let p = page()
+    let x = element(mut p,0,"svg",style(.Block))
+    let small = style(.Block)
+    small.width = px(40.0)
+    let y = element(mut p,0,"svg",move small)
+    for n in [x,y] {
+        p.doc.nodes[n].ns = .Svg
+        p.doc.set_attr(base.NodeId { ix:n },base.atom.VIEW_BOX,"-10, 0 40 20")
+    }
+    let t = solve(p)
+    assert rect(t,x) == base.Rect { x:0.0,y:0.0,w:400.0,h:200.0 }
+    assert rect(t,y) == base.Rect { x:0.0,y:200.0,w:40.0,h:20.0 }
+    for bad in ["","0 0 1","0 0 10 0","0 0 2 -2","0 0 1 1 1","0 0 inf 1"] {
+        assert svg_ratio(bad) == 0.0
+    }
+}
+
+test "viewBox only icon derives a flex base from a definite cross size" {
+    let p = page()
+    let s = style(.Flex)
+    s.height = px(32.0)
+    let header = add(mut p,0,move s)
+    let a = element(mut p,header,"svg",style(.Inline))
+    let icon = style(.Inline)
+    icon.height = .Len(.Pct(50.0))
+    let b = element(mut p,header,"svg",move icon)
+    for n in [a,b] {
+        p.doc.nodes[n].ns = .Svg
+        p.doc.set_attr(base.NodeId { ix:n },base.atom.VIEW_BOX,"0 0 24 12")
+    }
+    let t = solve(p)
+    assert rect(t,a).w == 64.0 && rect(t,a).h == 32.0
+    assert rect(t,b).w == 32.0 && rect(t,b).h == 16.0
+}
+
+test "ratio alone does not impose a default width on an inline flex wrapper" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let s = style(.InlineFlex)
+    s.align_items = .Center
+    let wrapper = add(mut p,root,move s)
+    let svg = element(mut p,wrapper,"svg",style(.Inline))
+    p.doc.nodes[svg].ns = .Svg
+    p.doc.set_attr(base.NodeId { ix:svg },base.atom.VIEW_BOX,"0 0 24 24")
+    let sibling = add(mut p,wrapper,sized(50.0,20.0))
+    let t = solve(p)
+    assert rect(t,wrapper).w == 50.0 && rect(t,svg).w == 25.0
+    assert rect(t,sibling).w == 25.0
+    p.s.pool[p.s.of_node[sibling]].flex_shrink = 0.0
+    let fixed = solve(p)
+    assert rect(fixed,wrapper).w == 50.0 && rect(fixed,svg).w == 0.0
+}
+
+test "SVG icons with em dimensions use their font size both in normal flow and flex" {
+    let d = dom.Document.new()
+    let root = d.create_element("main")
+    d.append(d.root,root)
+    for display in ["block","flex"] {
+        let row = d.create_element("div")
+        d.set_attr(row,base.atom.STYLE,"display:$display")
+        d.append(root,row)
+        let icon = d.create_element_ns(base.atom.SVG,.Svg)
+        d.set_attr(icon,base.atom.WIDTH,"1em")
+        d.set_attr(icon,base.atom.HEIGHT,"1em")
+        d.set_attr(icon,base.atom.VIEW_BOX,"0 0 20 20")
+        d.append(row,icon)
+    }
+    let e = css.Engine.new(css.Media {})
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,s,mut db,Map.new(),Options { viewport:base.Size { w:1280.0,h:720.0 } })
+    for row in [d.at(root).first,d.at(root).last] {
+        let r = rect(t,d.at(row).first.ix)
+        assert r.w == 16.0 && r.h == 16.0
+    }
+}
+
+test "stretch transfers a definite row height to a ratio-only SVG during intrinsic sizing" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let s = style(.InlineFlex)
+    s.height = px(30.0)
+    let row = add(mut p,root,move s)
+    let label = add(mut p,row,sized(50.0,20.0))
+    let icon = style(.Inline)
+    icon.max_height = px(26.0)
+    let svg = element(mut p,row,"svg",move icon)
+    p.doc.nodes[svg].ns = .Svg
+    p.doc.set_attr(base.NodeId { ix:svg },base.atom.VIEW_BOX,"0 0 2 1")
+    let t = solve(p)
+    assert rect(t,row).w == 102.0 && rect(t,label).w == 50.0
+    assert rect(t,svg).w == 52.0 && rect(t,svg).h == 26.0
+}
+
+test "a centered SVG in a column gets its width from the final flex height" {
+    let p = page()
+    let s = style(.Flex)
+    s.flex_direction = .Column
+    s.width = px(60.0)
+    s.height = px(30.0)
+    let col = add(mut p,0,move s)
+    let label = sized(40.0,20.0)
+    label.flex_shrink = 0.0
+    let _ = add(mut p,col,move label)
+    let icon = style(.Inline)
+    icon.align_self = .Center
+    let svg = element(mut p,col,"svg",move icon)
+    p.doc.nodes[svg].ns = .Svg
+    p.doc.set_attr(base.NodeId { ix:svg },base.atom.VIEW_BOX,"0 0 2 1")
+    // Visible overflow protects the automatic minimum. The UA sheet
+    // instead applies overflow:hidden to a non-root svg.
+    let visible = solve(p)
+    assert rect(visible,svg) == base.Rect { x:0.0,y:20.0,w:60.0,h:30.0 }
+    p.s.pool[p.s.of_node[svg]].overflow_x = .Hidden
+    p.s.pool[p.s.of_node[svg]].overflow_y = .Hidden
+    let t = solve(p)
+    assert rect(t,svg) == base.Rect { x:20.0,y:20.0,w:20.0,h:10.0 }
+}

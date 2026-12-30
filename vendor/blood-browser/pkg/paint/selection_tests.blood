@@ -1,0 +1,37 @@
+namespace paint
+
+test "non-applicable selection declarations do not suppress paired defaults or parent highlight colors" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    let b = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,b)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("span::selection{padding:1px;--x:red;background:revert}","")])
+    let st = e.style_all(mut d)
+    // As a page does for what is selected.
+    for n in [h,b] { let _ = e.ask_pseudo(mut d,mut st,n,.Selection) }
+    let pair = selection_colors(d,st,b,base.BLACK)
+    assert pair.0 == base.WHITE && pair.1.a == 255
+    e.set_sheets([css.parse_sheet("div::selection{background:lime}span::selection{color:red}","")])
+    st = e.style_all(mut d)
+    for n in [h,b] { let _ = e.ask_pseudo(mut d,mut st,n,.Selection) }
+    pair = selection_colors(d,st,b,base.BLACK)
+    assert pair.0 == rgb(255,0,0) && pair.1 == rgb(0,255,0)
+}
+
+test "SVG text selection spans multiple UTF-8 text nodes" {
+    let d = dom.Document.new()
+    let h = d.create_element("text")
+    let b = d.create_element("tspan")
+    let a = d.create_text("ça")
+    let z = d.create_text("été")
+    d.append(d.root,h)
+    d.append(h,a)
+    d.append(h,b)
+    d.append(b,z)
+    let selection:Map<u32,(u32,u32)> = Map.new()
+    selection.insert(a.ix,(2,3))
+    selection.insert(z.ix,(0,2))
+    assert svg_selected(d,h,selection) == .Some((2u64,5u64))
+}

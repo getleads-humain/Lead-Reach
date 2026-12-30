@@ -1,0 +1,50 @@
+namespace css
+
+test "a late namespace cannot enable a negated reset on controls" {
+    let d = dom.Document.new()
+    let h = d.create_element("section")
+    let n = d.create_element("button")
+    d.append(d.root,h)
+    d.append(h,n)
+    let src = """
+        button { padding:5px }
+        @namespace drawing url("http://www.w3.org/2000/svg");
+        section :not(drawing|circle) { all:unset }
+        button, missing|* { padding:4px }
+        :is(button,missing|b#strong) { margin:2px }
+        button { margin:3px }
+    """
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet(src,"")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,n,.None,"box-sizing") == "border-box"
+    assert computed_text(st,n,.None,"padding") == "5px"
+    assert computed_text(st,n,.None,"margin") == "3px"
+    assert parse_rules(src).len() == 3
+    assert (try parse_selector(":not(svg|*)")).is_err()
+    assert !supports("selector([undeclared|data-test])")
+}
+
+test "declared namespace aliases apply in nested selectors and scope roots" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    let n = d.create_element_ns(base.atom.SVG,.Svg)
+    d.append(d.root,h)
+    d.append(h,n)
+    let src = """
+        @namespace v url("http://www.w3.org/2000/svg");
+        @namespace "http://www.w3.org/1999/xhtml";
+        * { padding:1px }
+        *|* { margin:2px }
+        div { &:has(> v|svg) { padding:5px } }
+        @scope (v|svg) { *|*:scope { margin:6px } }
+        v|*:not(v|svg) { margin:9px }
+    """
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet(src,"")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"padding") == "5px"
+    assert computed_text(st,h,.None,"margin") == "2px"
+    assert computed_text(st,n,.None,"padding") == "0px"
+    assert computed_text(st,n,.None,"margin") == "6px"
+}

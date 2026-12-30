@@ -1,0 +1,140 @@
+namespace web
+
+test "compare every layout after random edits, including scroll, floats and collapsed margins" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.check_layout = true
+    rt.host.o.trace_layout = true
+    rt.host.o.layout_mode = .Broad
+    lab(mut rt,"""
+        <!doctype html><style>
+          #outer{width:250px;overflow:auto;height:90px}
+          p{margin:10px 0 -4px} aside{float:left;width:60px;height:60px}
+          header{position:sticky;top:3px} table{border-collapse:collapse}
+          td{border:2px solid} .box{contain:layout;overflow:hidden;height:60px}
+        </style>
+        <div id=outer><header>sticky</header><aside></aside>
+        <p>one two three four five</p><p>another line</p><div class=box><p>text</p></div>
+        <table><tbody><tr><td>cell</td><td>two</td></tr></tbody></table>
+        <p style='position:absolute'>abs</p><p>last</p></div>
+        """)
+    assert run(mut rt,"""
+        (() => {
+          let seed = 8723;
+          function rand(n){ seed=(seed*16807)%2147483647; return seed%n }
+          const targets = outer.querySelectorAll('p,td,header,aside');
+          for (let i=0;i<180;i++) {
+            const x=targets[rand(targets.length)], size=rand(110)+'px';
+            switch(rand(11)){
+            case 0:x.style.width=size;break;
+            case 1:x.style.marginTop='-'+size;break;
+            case 2:x.style.paddingRight=size;break;
+            case 3:x.style.color=rand(2)?'red':'blue';break;
+            case 4:x.style.fontSize=rand(20)+'px';break;
+            case 5:x.textContent='item '+i;break;
+            case 6:x.style.clear=rand(2)?'both':'none';break;
+            case 7:x.style.display=rand(2)?'none':'';break;
+            case 8:outer.scrollTop=rand(120);x.style.backgroundColor='green';break;
+            case 9:outer.appendChild(document.createElement('p')).textContent='new '+i;break;
+            default:x.setAttribute('data-num',i);
+            }
+            x.getBoundingClientRect();
+          }
+          return 'ok'
+        })()
+        """) == "ok"
+    assert rt.host.clock.layouts.len() > 5
+}
+
+test "resource discovery with no geometry consumers defers layout until a read" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.trace_layout = true
+    rt.host.o.layout_mode = .Broad
+    rt.host.o.visuals = true
+    lab(mut rt,"<!doctype html><div id=a>hello</div>")
+    rt.host.view.scripts.loaded = false
+    let _ = rt.host.start_late_loads()
+    assert rt.host.clock.layouts.is_empty()
+    assert run(mut rt,"a.style.width='54px'; a.offsetWidth") == "54"
+    rt.host.view.scripts.loaded = true
+    let _ = run(mut rt,"a.style.width='67px'")
+    let _ = rt.host.start_late_loads()
+    assert rt.host.clock.layouts.len() == 1
+    assert run(mut rt,"a.offsetWidth") == "67"
+    assert rt.host.clock.layouts.len() == 2
+}
+
+test "incremental geometry reads use structural reuse on growth, not general loader churn" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.check_layout = true
+    rt.host.o.layout_mode = .Incremental
+    lab(mut rt,"<!doctype html><main id=a><p>one two</p></main>")
+    assert run(mut rt,"a.offsetHeight > 0") == "true"
+    for _ in 0..4 {
+        assert run(mut rt,"a.insertAdjacentHTML('beforeend','<p>more words</p>'); a.offsetHeight > 0") == "true"
+    }
+    assert rt.host.view.tree.reused_lines >= 2
+    assert run(mut rt,"a.setAttribute('data-extra','abc'); a.offsetHeight > 0") == "true"
+    assert rt.host.view.tree.retained.is_empty()
+}
+
+test "Current mode keeps the original load schedule and only the paint and measurement paths" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.layout_mode = .Current
+    rt.host.o.check_layout = true
+    rt.host.o.trace_layout = true
+    lab(mut rt,"<!doctype html><main id=a><p id=b style='width:90px'>word</p></main>")
+    assert run(mut rt,"a.offsetHeight > 0") == "true"
+    assert run(mut rt,"b.style.color='blue'; b.offsetWidth") == "90"
+    assert rt.host.clock.layouts.len() == 1
+    assert run(mut rt,"b.style.paddingLeft='8px'; b.offsetWidth") == "98"
+    assert run(mut rt,"b.style.paddingLeft='9px'; b.offsetWidth") == "99"
+    assert rt.host.clock.layouts.len() == 3
+    assert run(mut rt,"a.insertAdjacentHTML('beforeend','<p>more</p>'); a.offsetHeight > 0") == "true"
+    assert rt.host.view.tree.retained.is_empty()
+}
+
+test "style and text changes resume the last solve" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.check_layout = true
+    lab(mut rt,"""
+        <!doctype html><style>.w{width:120px}.h{display:none}</style><body style="margin:0">
+        <div id=a style="overflow:hidden;width:200px;height:60px"><p id=b>some words that take up two lines here</p></div>
+        <div id=c>below</div><div id=e class=h>hidden</div></body>
+        """)
+    rt.host.doc.log_mutations = true
+    assert run(mut rt,"a.offsetTop + ',' + c.offsetTop") == "0,60"
+    assert run(mut rt,"b.style.paddingLeft='90px'; b.scrollHeight > 18") == "true"
+    assert rt.host.view.tree.resumed_boxes == 1
+    assert run(mut rt,"b.className='w'; b.style.visibility='hidden'; b.offsetWidth") == "210"
+    assert rt.host.view.tree.resumed_boxes == 2
+    assert run(mut rt,"e.style.width='7px'; e.style.color='red'; c.offsetTop") == "60"
+    assert run(mut rt,"a.style.height='90px'; c.offsetTop") == "90"
+    assert rt.host.view.tree.resumed_boxes >= 3
+    assert run(mut rt,"b.firstChild.data='x'; b.style.paddingTop='4px'; b.offsetHeight") == "22"
+    assert rt.host.view.tree.resumed_boxes == 5 && rt.host.view.tree.spliced
+    assert run(mut rt,"e.className=''; e.offsetTop > c.offsetTop") == "true"
+}
+
+test "a changed list only makes its own boxes again, and paints like a new page" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.o.check_layout = true
+    lab(mut rt,"""
+        <!doctype html><style>body{margin:0}.x{display:none}</style>
+        <p>before</p><div id=a><p>one</p><p id=b>two</p><p>three <span id=s>inline</span></p></div><p id=z>after</p>
+        """)
+    rt.host.doc.log_mutations = true
+    assert run(mut rt,"var y=z.offsetTop; var n=document.createElement('p'); n.textContent='new'; a.insertBefore(n,b); z.offsetTop>y && n.offsetTop<b.offsetTop") == "true"
+    assert rt.host.view.tree.spliced && rt.host.view.tree.resumed_boxes == 1
+    assert run(mut rt,"b.className='x'; z.offsetTop===y") == "true"
+    assert run(mut rt,"s.firstChild.data='other words'; s.appendChild(document.createElement('b')).textContent='bold'; s.offsetWidth>60") == "true"
+    assert run(mut rt,"n.remove(); b.className=''; z.offsetTop===y") == "true"
+    assert rt.host.view.tree.spliced && rt.host.view.tree.resumed_boxes == 4
+    let picture = rt.host.paint(base.Rect { x:0.0,y:0.0,w:200.0,h:200.0 },base.WHITE)
+    assert picture.w == 200 && !rt.host.view.tree.spliced
+}

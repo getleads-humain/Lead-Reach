@@ -1,0 +1,39 @@
+namespace html
+
+test "XML namespaces, qualified attributes, CDATA and PI" {
+    let source = "<?xml version='1.0'?><!DOCTYPE svg SYSTEM 'x'><?pi data?><svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'><use xlink:href='#x'/><![CDATA[<&]]><foreignObject><p xmlns='http://www.w3.org/1999/xhtml' a='&quot;&#9;'>A&amp;B</p></foreignObject></svg>"
+    let doc = parse_xml(source)
+    let e = doc.at(doc.root).last
+    assert doc.at(e).ns is .Svg
+    assert doc.at(doc.at(e).first).attrs[0].ns is .XLink
+    let out = serialize_xml(doc, doc.root, false)
+    assert out.starts_with("<!DOCTYPE svg SYSTEM \"x\"><?pi data?>")
+    assert out.contains("<![CDATA[<&]]>") && out.contains("a=\"&quot;&#9;\">A&amp;B")
+    assert (try parse_xml_checked(out)).is_ok()
+}
+
+test "XML error and no entity loading" {
+    let bad = ["<p/>text", "<p/><p/>", "<p>", "<P></p>", "<x:p/>", "<p a='1' a='2'/>",
+        "<p xmlns:x='a' xmlns:y='a' x:t='' y:t=''/>", "<p>&no;</p>", "<!DOCTYPE a [<!ENTITY x SYSTEM 'file:///foo'>]><a>&x;</a>"]
+    for s in bad {
+        assert (try parse_xml_checked(s)).is_err()
+        let doc = parse_xml(s)
+        assert doc.atoms.text(doc.at(doc.at(doc.root).first).name) == "parsererror"
+    }
+}
+
+test "XML subtree keeps inherited namespace bindings and redeclarations" {
+    let d = parse_xml("<r xmlns='urn:a' xmlns:p='urn:b'><p:x xmlns:q='urn:c'><q:y p:z='1'/></p:x></r>")
+    let n = d.at(d.at(d.root).first).first
+    let s = serialize_xml(d, n, true)
+    assert s.contains("xmlns:p=\"urn:b\"") && s.contains("xmlns=\"urn:a\"")
+    assert (try parse_xml_checked(s)).is_ok()
+    assert (try parse_xml_checked(serialize_xml(d, n, false))).is_ok()
+}
+
+test "XML declaration syntax and position" {
+    assert (try parse_xml_checked("<?xml version = \"1.0\" encoding='UTF-8' standalone='yes'?><a/>")).is_ok()
+    assert (try parse_xml_checked(" <?xml version='1.0'?><a/>")).is_err()
+    assert (try parse_xml_checked("<?xml version?><a/>")).is_err()
+    assert (try parse_xml_checked("<?xml version='1.0' encoding='x' encoding='y'?><a/>")).is_err()
+}

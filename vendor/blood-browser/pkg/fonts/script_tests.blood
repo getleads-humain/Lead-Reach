@@ -1,0 +1,25 @@
+namespace fonts
+
+test "script extensions narrow the run; paired punctuation returns to the opener" {
+    let r = script_runs("a(α)ーあ")
+    assert r.len() == 4
+    assert r[0].script == SCRIPT_CODE_LATN && r[0].end == 2
+    assert r[1].script == SCRIPT_CODE_GREK && r[2].script == SCRIPT_CODE_LATN
+    assert r[3].script == SCRIPT_CODE_HIRA && r[3].start == 5
+    assert SCRIPT_CODE_DEVA.new_tag() == tag4("dev2") && SCRIPT_CODE_HIRA.tag() == tag4("kana")
+    assert script_extensions(0x30FC).contains(SCRIPT_CODE_KANA)
+}
+
+test "emoji preference including explicit selectors" {
+    assert !wants_emoji("©") && wants_emoji("©️")
+    assert !wants_emoji("⌚︎") && wants_emoji("👩‍🚀") && wants_emoji("🇳🇿")
+    assert wants_emoji("1⃣") && wants_emoji("☝🏽") && !wants_emoji("1")
+}
+
+test "word punctuation, grapheme linkers and emoji" {
+    assert word_breaks("can't 3.10").len() == 4
+    assert is_word_like("漢") && is_word_like("3.10") && !is_word_like("…")
+    assert grapheme_breaks("a् त").len() == 4
+    assert grapheme_breaks("a्त").len() == 3
+    assert grapheme_breaks("क्त👩‍🚀").len() == 3
+}

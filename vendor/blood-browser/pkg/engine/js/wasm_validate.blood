@@ -1,0 +1,424 @@
+/// The validation stack also allocates registers. Locals occupy a prefix;
+/// operand N lives at locals+N at every incoming edge. Branches carry a
+/// parallel move of the label arguments. The first call repeats the type
+/// walk with emission enabled; untouched functions retain just their bytes.
+namespace js.wasm
+
+@derive(Copy)
+priv struct Ins { op: u32, a: u32 = 0, b: u32 = 0, c: u32 = 0, imm: u64 = 0 }
+priv struct Body { vectors: Vec<Slot> = [], code: Vec<Ins> = [], locals: Vec<u8> = [], regs: u32 = 0 }
+priv struct Block {
+    op: u8, sig: Sig, height: u32, start: u32
+    dead: bool = false, skip: u32 = NONE, jumps: Vec<u32> = []
+}
+priv struct Check {
+    emit: bool
+    out: Body = Body {}
+    stack: Vec<u8> = []
+    blocks: Vec<Block> = []
+    floor: u32 = 0
+    work: u64 = 0
+}
+
+priv fn top(s: Check) -> u32 { s.blocks.len().to_u32()-1 }
+priv fn reg(s: Check) -> u32 { s.stack.len().to_u32() }
+priv fn pc(s: Check) -> u32 { s.out.code.len().to_u32() }
+priv fn emit(mut s: Check, ins: Ins) { if s.emit { s.out.code.push(ins) } }
+
+priv fn pop(mut s: Check, t: u8) -> u8 fails { Bad } {
+    let k = top(s)
+    if reg(s) == s.blocks[k].height {
+        if !s.blocks[k].dead { fail Bad {} }
+        return t
+    }
+    let ty = s.stack.pop() ?? 0
+    if ty != 0 && t != 0 && ty != t { fail Bad {} }
+    ty
+}
+
+priv fn consume(mut s: Check, args: [u8]) fails { Bad } {
+    for i in 0..args.len() { let _ = pop(mut s,args[args.len()-1-i])? }
+    s.work += args.len()
+}
+
+priv fn dead(mut s: Check) {
+    let k = top(s)
+    s.blocks[k].dead = true
+    s.stack.truncate(s.blocks[k].height.to_u64())
+}
+
+priv fn block_sig(mut r: Reader, m: Module) -> Sig fails { Bad } {
+    let x = byte(mut r)?
+    if x == 64 { return Sig {} }
+    if x >= 64 && x < 128 { return Sig { results: [val(x)?] } }
+    r.at -= 1
+    let i = leb(mut r,33,true)?
+    if i >= m.sigs.len() { fail Bad {} }
+    m.sigs[i].clone()
+}
+
+// An immediately preceding comparison can be consumed here, but never
+// across a join (another path can enter without executing that comparison).
+priv fn conditional(mut s: Check, op: u32) -> Ins {
+    let cond = reg(s)
+    let ins = Ins { op, a: cond }
+    if pc(s) > s.floor {
+        let prev = s.out.code[pc(s)-1]
+        if prev.op >= 69 && prev.op <= 102 && prev.a == cond {
+            ins.op |= prev.op << 16
+            s.out.code.truncate(s.out.code.len()-1)
+        }
+    }
+    ins
+}
+
+priv fn begin(mut r: Reader, mut s: Check, m: Module, op: u8) fails { Bad } {
+    let sig = block_sig(mut r,m)?
+    let skip = NONE
+    if op == 4 {
+        let _ = pop(mut s,I32)?
+        let jump = conditional(mut s,4)
+        skip = pc(s)
+        emit(mut s,jump)
+    }
+    consume(mut s,sig.args)?
+    let height = reg(s)
+    s.stack.append_copy(sig.args)
+    s.floor = pc(s)
+    s.blocks.push(Block { op, sig: move sig, height, start: s.floor, skip })
+}
+
+priv fn finish(mut s: Check, otherwise: bool) fails { Bad } {
+    let k = top(s)
+    let results = s.blocks[k].sig.results.clone()
+    consume(mut s,results)?
+    if reg(s) != s.blocks[k].height { fail Bad {} }
+    let b = s.blocks.pop() catch { std.NotFound => fail Bad {} }
+    if otherwise {
+        if b.op != 4 { fail Bad {} }
+        if s.emit {
+            b.jumps.push(pc(s))
+            emit(mut s,Ins { op: 12 })
+            s.out.code[b.skip].imm = pc(s).to_u64()
+        }
+        b.skip = NONE
+        b.op = 5
+        b.dead = false
+        s.stack.append_copy(b.sig.args)
+        s.blocks.push(move b)
+    } else {
+        if b.op == 4 && b.sig.args != b.sig.results { fail Bad {} }
+        if s.emit {
+            let at = pc(s).to_u64()
+            if b.skip != NONE { s.out.code[b.skip].imm = at }
+            for j in b.jumps { s.out.code[j].imm = at }
+        }
+        s.stack.append_copy(results)
+        if s.blocks.is_empty() { emit(mut s,Ins { op: 15, a: b.height, c: results.len().to_u32() }) }
+    }
+    s.floor = pc(s)
+}
+
+priv fn label(b: Block) -> [u8] {
+    if b.op == 3 { return b.sig.args.view_of() }
+    b.sig.results.view_of()
+}
+
+priv fn branch(mut s: Check, depth: u32, ins: Ins) fails { Bad } {
+    if depth >= s.blocks.len() { fail Bad {} }
+    let k = top(s)-depth
+    let n = label(s.blocks[k]).len().to_u32()
+    s.work += n.to_u64()
+    let h = s.blocks[top(s)].height
+    for i in 0..n {
+        if i >= reg(s)-h {
+            if !s.blocks[top(s)].dead { fail Bad {} }
+            break
+        }
+        let t = s.stack[reg(s)-1-i]
+        if t != 0 && t != label(s.blocks[k])[n-1-i] { fail Bad {} }
+    }
+    if !s.emit { return }
+    let target: u64 = 0
+    if s.blocks[k].op == 3 { target = s.blocks[k].start.to_u64() }
+    else { s.blocks[k].jumps.push(pc(s)) }
+    emit(mut s,Ins { a: reg(s), b: s.blocks[k].height, c: n, imm: target, ..ins })
+}
+
+priv fn branches(mut r: Reader, mut s: Check, op: u8) fails { Bad } {
+    if op == 14 {
+        let n = count(mut r)?
+        let _ = pop(mut s,I32)?
+        emit(mut s,Ins { op: 14, a: reg(s), b: n })
+        let arity = NONE
+        for _ in 0..=n {
+            let i = index(mut r,s.blocks.len())?
+            let len = label(s.blocks[top(s)-i]).len().to_u32()
+            if arity != NONE && len != arity { fail Bad {} }
+            arity = len
+            branch(mut s,i,Ins { op: 12 })?
+            if s.work > 8000000 { fail Bad {} }
+        }
+    } else if op == 13 {
+        let _ = pop(mut s,I32)?
+        let jump = conditional(mut s,13)
+        branch(mut s,nat(mut r)?,jump)?
+        return
+    } else {
+        let depth = if op == 15 { top(s) } else { nat(mut r)? }
+        branch(mut s,depth,Ins { op: 12 })?
+    }
+    dead(mut s)
+}
+
+priv fn call_op(mut r: Reader, mut s: Check, m: Module, op: u8) fails { Bad } {
+    let indirect = op & 1 != 0
+    let ix = index(mut r,if indirect { m.sigs.len() } else { m.funcs.len() })?
+    let sig = if indirect { ix } else { m.funcs[ix].sig }
+    let table: u32 = 0
+    if indirect {
+        table = index(mut r,m.tables.len())?
+        if m.tables[table].elem != FUNC { fail Bad {} }
+        let _ = pop(mut s,m.tables[table].addr)?
+    }
+    consume(mut s,m.sigs[sig].args)?
+    emit(mut s,Ins { op: op.to_u32(), a: reg(s), b: ix, c: table })
+    if op >= 18 {
+        if s.blocks[0].sig.results != m.sigs[sig].results { fail Bad {} }
+        dead(mut s)
+    } else { s.stack.append_copy(m.sigs[sig].results) }
+}
+
+priv fn variable(mut r: Reader, mut s: Check, m: Module, op: u8) fails { Bad } {
+    let ix = nat(mut r)?
+    let t: u8 = 0
+    if op < 35 {
+        if ix >= s.out.locals.len() { fail Bad {} }
+        t = s.out.locals[ix]
+    } else if op < 37 {
+        if ix >= m.globals.len() || op == 36 && !m.globals[ix].writable { fail Bad {} }
+        t = m.globals[ix].t
+    } else {
+        if ix >= m.tables.len() { fail Bad {} }
+        t = m.tables[ix].elem
+    }
+    if op == 33 || op == 34 || op == 36 || op == 38 { let _ = pop(mut s,t)? }
+    if op >= 37 { let _ = pop(mut s,m.tables[ix].addr)? }
+    emit(mut s,Ins { op: op.to_u32(), a: reg(s), b: ix })
+    if op == 32 || op == 34 || op == 35 || op == 37 { s.stack.push(t) }
+}
+
+priv const MEM_TYPES: [u8;23] = [I32,I64,F32,F64,I32,I32,I32,I32,I64,I64,I64,I64,I64,I64,I32,I64,F32,F64,I32,I32,I64,I64,I64]
+priv const WIDTHS: [u8;23] = [2,3,2,3,0,0,1,1,0,0,1,1,2,2,2,3,2,3,0,1,0,1,2]
+
+priv fn memarg(mut r: Reader, m: Module, width: u8) -> Ins fails { Bad } {
+    let flags = nat(mut r)?
+    let ix: u32 = if flags & 64 != 0 { nat(mut r)? } else { 0 }
+    if ix >= m.mem.len() || flags & ~64 > width { fail Bad {} }
+    let off = leb(mut r,if m.mem[ix].addr == I32 { 32 } else { 64 },false)?
+    Ins { op: 0, b: ix, imm: off }
+}
+
+priv fn memory_op(mut r: Reader, mut s: Check, m: Module, op: u8) fails { Bad } {
+    if op >= 63 {
+        let i = index(mut r,m.mem.len())?
+        let t = m.mem[i].addr
+        if op == 64 { let _ = pop(mut s,t)? }
+        emit(mut s,Ins { op: op.to_u32(), a: reg(s), b: i })
+        s.stack.push(t)
+        return
+    }
+    let t = MEM_TYPES[op-40]
+    let ins = memarg(mut r,m,WIDTHS[op-40])?
+    if op >= 54 { let _ = pop(mut s,t)? }
+    let _ = pop(mut s,m.mem[ins.b].addr)?
+    ins.op = op.to_u32()
+    ins.a = reg(s)
+    ins.c = ins.a
+    // Fold local.get into the load address or store value.
+    if pc(s) > s.floor {
+        let prev = s.out.code[pc(s)-1]
+        if prev.op == 32 && prev.a == ins.a + (if op >= 54 { 1 } else { 0 }) {
+            s.out.code.truncate(s.out.code.len()-1)
+            ins.c = prev.b
+            ins.op |= 32768
+        }
+    }
+    emit(mut s,ins)
+    if op < 54 { s.stack.push(t) }
+}
+
+priv const CONV: [u8;30] = [I64,F32,F32,F64,F64,I32,I32,F32,F32,F64,F64,I32,I32,I64,I64,F64,I32,I32,I64,I64,F32,F32,F64,I32,I64,I32,I32,I64,I64,I64]
+
+priv fn scalar(mut s: Check, op: u32) fails { Bad } {
+    let t: u8 = I32
+    let result: u8 = I32
+    let binary = false
+    if op < 103 {
+        t = if op < 80 { I32 } else if op < 91 { I64 } else if op < 97 { F32 } else { F64 }
+        binary = op != 69 && op != 80
+    } else if op < 167 {
+        t = if op < 121 { I32 } else if op < 139 { I64 } else if op < 153 { F32 } else { F64 }
+        result = t
+        binary = (op >= 106 && op <= 120) || (op >= 124 && op <= 138) || (op >= 146 && op <= 152) || op >= 160
+    } else if op < 197 {
+        t = CONV[op-167]
+        result = if op < 172 || op == 188 || op == 192 || op == 193 { I32 }
+            else if op < 178 || op == 189 || op >= 194 { I64 }
+            else if op < 183 || op == 190 { F32 } else { F64 }
+    } else {
+        t = if op & 2 == 0 { F32 } else { F64 }
+        result = if op < 260 { I32 } else { I64 }
+    }
+    let _ = pop(mut s,t)?
+    if binary { let _ = pop(mut s,t)? }
+    // Scalar inputs normally occupy a and a+1. Read nearby locals directly
+    // and carry a right-hand constant in imm. Only consume a contiguous
+    // suffix above the last control-flow join. Comparisons already fold
+    // into branches, which still take their inputs from the stack.
+    let a = reg(s)
+    let ins = Ins { op, a, b: a, c: a+1 }
+    if op >= 103 && pc(s) > s.floor {
+        if binary {
+            let rhs = s.out.code[pc(s)-1]
+            if rhs.a == a+1 && (rhs.op == 32 || rhs.op == 65) {
+                ins.c = if rhs.op == 32 { rhs.b } else { NONE }
+                ins.imm = rhs.imm
+                s.out.code.truncate(s.out.code.len()-1)
+            }
+        }
+        if (!binary || ins.c != a+1) && pc(s) > s.floor {
+            let lhs = s.out.code[pc(s)-1]
+            if lhs.a == a && lhs.op == 32 {
+                ins.b = lhs.b
+                s.out.code.truncate(s.out.code.len()-1)
+            }
+        }
+    }
+    emit(mut s,ins)
+    s.stack.push(result)
+}
+
+priv fn bulk(mut r: Reader, mut s: Check, m: Module) fails { Bad } {
+    let sub = nat(mut r)?
+    if sub < 8 { scalar(mut s,256+sub)?; return }
+    if sub > 17 { fail Bad {} }
+    let b = nat(mut r)?
+    let c: u32 = if sub == 8 || sub == 10 || sub == 12 || sub == 14 { nat(mut r)? } else { 0 }
+    let dst: u8 = I32
+    let src: u8 = I32
+    let n: u8 = I32
+    if sub <= 11 {
+        if sub <= 9 && (m.data_count == NONE || b >= m.data_count) { fail Bad {} }
+        if sub == 8 || sub == 10 {
+            if c >= m.mem.len() { fail Bad {} }
+            if sub == 8 { dst = m.mem[c].addr } else { src = m.mem[c].addr }
+        }
+        if sub >= 10 {
+            if b >= m.mem.len() { fail Bad {} }
+            dst = m.mem[b].addr
+            if sub == 11 || dst == src { n = dst }
+        }
+    } else {
+        if sub <= 13 && b >= m.elements.len() { fail Bad {} }
+        if sub == 12 || sub == 14 {
+            if c >= m.tables.len() { fail Bad {} }
+            if sub == 12 {
+                if m.elements[b].elem != m.tables[c].elem { fail Bad {} }
+                dst = m.tables[c].addr
+            } else { src = m.tables[c].addr }
+        }
+        if sub >= 14 {
+            if b >= m.tables.len() { fail Bad {} }
+            dst = m.tables[b].addr
+            if sub == 14 && m.tables[b].elem != m.tables[c].elem { fail Bad {} }
+            if sub != 14 || dst == src { n = dst }
+            if sub >= 15 { src = m.tables[b].elem }
+        }
+    }
+    if sub != 9 && sub != 13 && sub != 16 {
+        let _ = pop(mut s,n)?
+        let _ = pop(mut s,src)?
+        if sub != 15 { let _ = pop(mut s,dst)? }
+    }
+    emit(mut s,Ins { op: sub+256, a: reg(s), b, c })
+    if sub == 15 || sub == 16 { s.stack.push(dst) }
+}
+
+priv fn translate(m: Module, i: u32, emit_code: bool) -> Body fails { Bad } {
+    let bytes = m.funcs[i].raw.clone()
+    let end = bytes.len()
+    let r = Reader { bytes: move bytes, end }
+    let sig = m.funcs[i].sig
+    let s = Check { emit: emit_code }
+    s.out.locals = m.sigs[sig].args.clone()
+    for _ in 0..count(mut r)? {
+        let n = nat(mut r)?
+        let t = val(byte(mut r)?)?
+        if n.to_u64()+s.out.locals.len() > 50000 { fail Bad {} }
+        for _ in 0..n { s.out.locals.push(t) }
+    }
+    s.stack.append_copy(s.out.locals)
+    s.out.regs = reg(s)
+    s.blocks.push(Block { op: 0, sig: Sig { results: m.sigs[sig].results.clone() }, height: reg(s), start: 0 })
+    while !s.blocks.is_empty() {
+        let op = byte(mut r)?
+        match op {
+            0 => { emit(mut s,Ins { op: 0 }); dead(mut s) }
+            1 => {}
+            2 | 3 | 4 => begin(mut r,mut s,m,op)?
+            5 | 11 => finish(mut s,op == 5)?
+            12 | 13 | 14 | 15 => branches(mut r,mut s,op)?
+            16 | 17 | 18 | 19 => call_op(mut r,mut s,m,op)?
+            26 => { let _ = pop(mut s,0)? }
+            27 | 28 => {
+                let t: u8 = 0
+                if op == 28 {
+                    if nat(mut r)? != 1 { fail Bad {} }
+                    t = val(byte(mut r)?)?
+                }
+                let _ = pop(mut s,I32)?
+                let y = pop(mut s,t)?
+                let x = pop(mut s,if t == 0 { y } else { t })?
+                if op == 27 && (reference(x) || reference(y)) { fail Bad {} }
+                emit(mut s,Ins { op: 27, a: reg(s) })
+                s.stack.push(if t != 0 { t } else if x != 0 { x } else { y })
+            }
+            32 | 33 | 34 | 35 | 36 | 37 | 38 => variable(mut r,mut s,m,op)?
+            65 | 66 | 67 | 68 => {
+                let x = literal(mut r,op)?
+                emit(mut s,Ins { op: 65, a: reg(s), imm: x.bits })
+                s.stack.push(192-op)
+            }
+            208 => {
+                let t = byte(mut r)?
+                if !reference(t) { fail Bad {} }
+                emit(mut s,Ins { op: 208, a: reg(s) })
+                s.stack.push(t)
+            }
+            209 => {
+                let t = pop(mut s,0)?
+                if t != 0 && !reference(t) { fail Bad {} }
+                emit(mut s,Ins { op: 209, a: reg(s) })
+                s.stack.push(I32)
+            }
+            210 => {
+                let ix = index(mut r,m.funcs.len())?
+                if !m.declared.contains(ix) { fail Bad {} }
+                emit(mut s,Ins { op: 210, a: reg(s), b: ix })
+                s.stack.push(FUNC)
+            }
+            252 => bulk(mut r,mut s,m)?
+            253 => simd_op(mut r,mut s,m)?
+            _ => {
+                if op >= 40 && op <= 64 { memory_op(mut r,mut s,m,op)? }
+                else if op >= 69 && op <= 196 { scalar(mut s,op.to_u32())? }
+                else { fail Bad {} }
+            }
+        }
+        s.out.regs = std.num.max(s.out.regs,reg(s))
+        if s.blocks.len() > 8192 || s.out.regs > 250000 || s.work > 8000000 { fail Bad {} }
+    }
+    if r.at != end { fail Bad {} }
+    move s.out
+}

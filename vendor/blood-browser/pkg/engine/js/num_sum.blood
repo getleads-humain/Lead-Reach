@@ -1,0 +1,204 @@
+/// `Math.sumPrecise`, `Math.f16round`, `Math.fround` and other small functions of `Math`.
+namespace js.num
+
+/// An exact sum of doubles: a fixed-point number wide enough for all of them, in digits of 32
+/// bits kept in 64-bit words so that carries can wait.
+pub struct ExactSum {
+    /// Digit `i` stands for 2^(32 i - 1088).
+    priv digits: Vec<i64>
+    /// Additions since the last carry.
+    priv pending: u32
+    /// Whether anything but -0 was added.
+    priv any: bool
+    priv plus_inf: bool
+    priv minus_inf: bool
+    priv nan: bool
+}
+
+priv const SUM_DIGITS: u64 = 70
+
+pub fn ExactSum.new() -> ExactSum {
+    ExactSum { digits: Vec.filled(SUM_DIGITS, 0), pending: 0, any: false, plus_inf: false, minus_inf: false, nan: false }
+}
+
+pub fn ExactSum.add(mut s: ExactSum, x: f64) {
+    let bits = x.to_bits()
+    let be = (bits >> 52) & 0x7FF
+    if be == 0x7FF {
+        if x.is_nan() { s.nan = true } else if x > 0.0 { s.plus_inf = true } else { s.minus_inf = true }
+        return
+    }
+    if bits != 0x8000_0000_0000_0000 { s.any = true }
+    let m: u64 = (bits & 0x000F_FFFF_FFFF_FFFF) | (if be == 0 { 0 } else { 0x0010_0000_0000_0000 })
+    // The lowest bit of `m` stands for 2^(be - 1075), and digit 0 starts at 2^-1088.
+    let at = (if be == 0 { 1 } else { be }) + 13
+    let i = at >> 5
+    let sh = at & 31
+    let lo = m << sh
+    let d0 = (lo & 0xFFFF_FFFF).to_i64()
+    let d1 = (lo >> 32).to_i64()
+    let d2: i64 = if sh == 0 { 0 } else { (m >> (64 - sh)).to_i64() }
+    if (bits >> 63) != 0 {
+        s.digits[i] -= d0
+        s.digits[i + 1] -= d1
+        s.digits[i + 2] -= d2
+    } else {
+        s.digits[i] += d0
+        s.digits[i + 1] += d1
+        s.digits[i + 2] += d2
+    }
+    s.pending += 1
+    if s.pending == 1_000_000_000 { s.carry() }
+}
+
+/// Leaves every digit but the last in 0..2^32; the last keeps the sign.
+fn ExactSum.carry(mut s: ExactSum) {
+    let c: i64 = 0
+    for i in 0..SUM_DIGITS - 1 {
+        let v = s.digits[i] + c
+        c = v >> 32
+        s.digits[i] = v & 0xFFFF_FFFF
+    }
+    s.digits[SUM_DIGITS - 1] += c
+    s.pending = 0
+}
+
+pub fn ExactSum.value(mut s: ExactSum) -> f64 {
+    if s.nan || (s.plus_inf && s.minus_inf) { return NAN }
+    if s.plus_inf { return INF }
+    if s.minus_inf { return std.f64.NEG_INFINITY }
+    if !s.any { return -0.0 }
+    s.carry()
+    let neg = s.digits[SUM_DIGITS - 1] < 0
+    if neg {
+        for i in 0..SUM_DIGITS { s.digits[i] = 0 - s.digits[i] }
+        s.carry()
+    }
+    let top = SUM_DIGITS
+    while top > 0 && s.digits[top - 1] == 0 { top -= 1 }
+    if top == 0 { return 0.0 }
+    // The leading 64 bits, with a sticky bit for the rest.
+    let hi = s.digits[top - 1].to_u64()
+    let d1: u64 = if top > 1 { s.digits[top - 2].to_u64() } else { 0 }
+    let d2: u64 = if top > 2 { s.digits[top - 3].to_u64() } else { 0 }
+    let z = hi.leading_zeros()
+    // hi has at most 32 bits, so z is at least 32.
+    let m = (hi << z) | ((d1 << 32) >> (64 - z)) | (if z > 32 { d2 >> (64 - z) } else { 0 })
+    let lost = if z > 32 { d2 << (z - 32) & 0xFFFF_FFFF } else { d2 }
+    let sticky = lost != 0
+    let i: u64 = 0
+    while !sticky && i + 3 < top {
+        sticky = s.digits[i] != 0
+        i += 1
+    }
+    // m * 2^e
+    let e = (top.to_i64() - 1) * 32 - 1088 - z.to_i64()
+    let r = round_scaled(m, e, sticky)
+    // Reading the result must not turn a negative accumulator positive.
+    if neg {
+        for j in 0..SUM_DIGITS { s.digits[j] = 0 - s.digits[j] }
+        s.carry()
+        return -r
+    }
+    r
+}
+
+/// m * 2^e with the top bit of `m` set, rounded once to nearest even; `sticky` says more
+/// follows below.
+pub fn round_scaled(m: u64, e: i64, sticky: bool) -> f64 {
+    let be = e + 63 + 1023
+    if be >= 2047 { return INF }
+    // Bits to drop: 11, or more for a subnormal result.
+    let drop: i64 = if be > 0 { 11 } else { 12 - be }
+    if drop > 64 { return 0.0 }
+    let d = drop.to_u64()
+    let q: u64 = if d == 64 { 0 } else { m >> d }
+    let half: u64 = 1 << (d - 1)
+    let rest = m & (half | (half - 1))
+    let up = rest > half || (rest == half && (sticky || (q & 1) == 1))
+    if up { q += 1 }
+    // For a normal number the hidden bit adds one to the exponent, and so does a carry.
+    if be > 0 { std.f64.from_bits(((be - 1).to_u64() << 52) + q) } else { std.f64.from_bits(q) }
+}
+
+/// The bits of the nearest half-precision number, ties to even.
+pub fn to_f16_bits(x: f64) -> u16 {
+    let bits = x.to_bits()
+    let sign = ((bits >> 48) & 0x8000).to_u16()
+    let a = x.abs()
+    if a.is_nan() { return 0x7E00 }
+    if a >= 65520.0 { return sign | 0x7C00 }
+    if a < 6.103515625e-05 {
+        // Subnormal: units of 2^-24.
+        let v = a * 16777216.0
+        return sign | round_even(v).to_u16()
+    }
+    let m = bits & 0x7FFF_FFFF_FFFF_FFFF
+    let q = m >> 42
+    let rest = m & 0x3FF_FFFF_FFFF
+    if rest > 0x200_0000_0000 || (rest == 0x200_0000_0000 && (q & 1) == 1) { q += 1 }
+    sign | (q - (1008 << 10)).to_u16()
+}
+
+priv fn round_even(v: f64) -> u32 {
+    let f = v.floor()
+    let i = f.to_u32()
+    let d = v - f
+    if d > 0.5 || (d == 0.5 && (i & 1) == 1) { i + 1 } else { i }
+}
+
+pub fn from_f16_bits(h: u16) -> f64 {
+    let e = (h >> 10) & 31
+    let m = (h & 1023).to_u64()
+    let a: f64 = 0.0
+    if e == 0 {
+        a = m.to_f64() * 5.9604644775390625e-08
+    } else if e == 31 {
+        if m != 0 { return NAN }
+        a = INF
+    } else {
+        a = std.f64.from_bits(((e.to_u64() + 1008) << 52) | (m << 42))
+    }
+    if (h & 0x8000) != 0 { -a } else { a }
+}
+
+pub fn f16round(x: f64) -> f64 { from_f16_bits(to_f16_bits(x)) }
+
+pub fn fround(x: f64) -> f64 {
+    let r = x.to_f32().to_f64()
+    if r.is_nan() { NAN } else { r }
+}
+
+/// `Math.round`: ties go up, and -0 stays.
+@inline
+pub fn round(x: f64) -> f64 {
+    let f = x.floor()
+    let r = if x - f >= 0.5 { f + 1.0 } else { f }
+    if r == 0.0 { 0.0f64.copysign(x) } else { r }
+}
+
+pub fn sign(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x } }
+
+/// `Math.hypot`, scaled by the largest and summed with compensation as V8 does.
+pub fn hypot(xs: [f64]) -> f64 {
+    let max: f64 = 0.0
+    let nan = false
+    for x in xs {
+        let a = x.abs()
+        if a == INF { return INF }
+        if a.is_nan() { nan = true }
+        if a > max { max = a }
+    }
+    if nan { return NAN }
+    if max == 0.0 { return 0.0 }
+    let sum: f64 = 0.0
+    let comp: f64 = 0.0
+    for x in xs {
+        let n = x.abs() / max
+        let summand = n * n - comp
+        let prelim = sum + summand
+        comp = (prelim - sum) - summand
+        sum = prelim
+    }
+    sum.sqrt() * max
+}

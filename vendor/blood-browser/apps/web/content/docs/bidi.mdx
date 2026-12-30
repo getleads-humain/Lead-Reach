@@ -1,0 +1,95 @@
+---
+title: WebDriver BiDi
+description: Navigate a tab and receive events over a WebSocket.
+---
+
+Start the [WebDriver listener](/docs/webdriver) on port 4444. Use the same
+`WD_PORT` in the client terminal if you changed it. Classic sends commands
+over HTTP. BiDi keeps a WebSocket open for replies and events.
+
+## Navigate with Selenium
+
+[Selenium](/docs/selenium) requests a WebSocket when it creates the
+session. Use BiDi to navigate and Classic to read the title.
+
+```python
+import os
+from selenium import webdriver
+
+port = os.environ.get("WD_PORT", "4444")
+options = webdriver.ChromeOptions()
+options.enable_bidi = True
+url = f"http://127.0.0.1:{port}"
+with webdriver.Remote(command_executor=url, options=options) as driver:
+    driver.browsing_context.navigate(
+        context=driver.current_window_handle,
+        url="data:text/html,<title>Route</title><p>North</p>",
+        wait="complete",
+    )
+    print(driver.title)
+```
+
+Expect `Route`. With several tabs, navigate the context you intend to
+read. The current window for a Classic command need not be the context
+you just addressed over BiDi.
+
+## Listen for a console message
+
+Register the listener before triggering the action.
+
+```python
+import os
+from queue import Queue
+from selenium import webdriver
+
+port = os.environ.get("WD_PORT", "4444")
+options = webdriver.ChromeOptions()
+options.enable_bidi = True
+url = f"http://127.0.0.1:{port}"
+with webdriver.Remote(command_executor=url, options=options) as driver:
+    driver.get("data:text/html,<title>Receipt</title>")
+    messages = Queue()
+    handler = driver.script.add_console_message_handler(
+        lambda event: messages.put(event.text)
+    )
+    try:
+        driver.execute_script("console.log('saved')")
+        print(messages.get(timeout=5))
+    finally:
+        driver.script.remove_console_message_handler(handler)
+```
+
+Expect `saved`. Use a timeout so a missing event fails the test.
+
+## Check the connection without Selenium
+
+Run this Node 24 module to check whether the socket can start a session.
+It doesn't create one.
+
+```js
+const port = process.env.WD_PORT || 4444;
+const socket = new WebSocket(`ws://127.0.0.1:${port}/session`);
+socket.onopen = () => {
+  socket.send(JSON.stringify({ id: 1, method: 'session.status', params: {} }));
+};
+socket.onmessage = event => {
+  const reply = JSON.parse(event.data);
+  console.log(reply.id, reply.result.ready);
+  socket.close();
+};
+```
+
+Expect `1 true`. Match replies to commands by ID. For an existing Classic
+session, request the `webSocketUrl` capability at creation and use the URL
+the server returns instead of opening a second session.
+
+## Downloads
+
+The default is to deny downloads. Before clicking a link, configure
+`browser.setDownloadBehavior` with an allowed destination on the browser
+host. Subscribe to `browsingContext.downloadWillBegin` and
+`browsingContext.downloadEnd`. Check the final status, not just the
+suggested filename. A token disables local files by default.
+
+See the [BiDi command table](/docs/webdriver-support). Not every
+subscription filter, frame or serialization option works as in Chrome.

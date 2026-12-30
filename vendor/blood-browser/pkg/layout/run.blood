@@ -1,0 +1,617 @@
+namespace layout
+
+/// Build the box tree, shape once, then solve the in-flow and positioned constraints in that order.
+pub fn run(doc: dom.Document, styles: css.Styles, mut db: fonts.FontDb, replaced: Map<u32, Replaced>, o: Options) -> Tree {
+    run_inside(doc,doc.root,styles,mut db,replaced,o)
+}
+
+/// Lay out the children of an embedded viewport (e.g. SVG foreignObject)
+/// with document style and node indexes intact, but no outside siblings.
+pub fn run_inside(doc: dom.Document, parent: base.NodeId, styles: css.Styles, mut db: fonts.FontDb, replaced: Map<u32, Replaced>, o: Options) -> Tree {
+    solve_tree(doc,parent,styles,mut db,replaced,o,[],false)
+}
+
+priv fn solve_tree(doc: dom.Document, parent: base.NodeId, styles: css.Styles, mut db: fonts.FontDb, replaced: Map<u32, Replaced>, o: Options, move previous: Vec<Tree>,local:bool,only:base.NodeId = base.NO_NODE) -> Tree {
+    let v = base.Size { w: fmax(sane(o.viewport.w),0.0), h: fmax(sane(o.viewport.h),0.0) }
+    let n = doc.nodes.len()
+    // Allow room for anonymous wrappers and markers without doubling
+    // both of the largest arenas just before the end of the document.
+    let estimate = if parent == doc.root { n + std.num.min(n / 16, 4096) + 1 } else { std.num.min(n,256)+1 }
+    let boxes = std.num.min(estimate,o.max_boxes)
+    let hint = std.num.min(boxes, 16384)
+    let t = Tree {
+        boxes: Vec.with_capacity(boxes), lines: Vec.with_capacity(hint / 4)
+        frags: Vec.with_capacity(hint), runs: [], text: std.bytes.Bytes.with_capacity(hint * 8)
+        of_node: Vec.filled(n,NONE), viewport:v, page:v, version:doc.version, awake:o.awake.clone(), all_awake:o.all_awake
+    }
+    let c = Ctx {
+        max_boxes: o.max_boxes
+        scale:if o.scale.is_finite() && o.scale >= 0.001 && o.scale <= 1024.0 { o.scale } else { 1.0 }
+        t: move t, w: Vec.with_capacity(boxes), ls: [LStyle { style:NONE,text:0 }], ls_of:Vec.filled(styles.pool.len(),NONE)
+        anon:Map.new(), ts:Vec.filled(styles.texts.len() + 1,TStyle {})
+        exprs:css.Styles { shapes:styles.shapes.clone(),of_node:[],pool:[],texts:[],pseudos:Map.new(),exprs:styles.exprs.clone(),strings:[],version:styles.version }
+        quirks:doc.quirks is .Yes, quirky_lines:!(doc.quirks is .No), ifcs:Vec.with_capacity(hint / 4), items:Vec.with_capacity(hint)
+        segs:Vec.with_capacity(hint), runs:Vec.with_capacity(hint / 2), cuts:Vec.with_capacity(hint), oof:[], sticky:[]
+        flex:[], grids:[], grid_of:Map.new(), pieces:[], ibs:[], line_stack:[], open:[], order:[]
+    }
+    c.ls.reserve(std.num.min(styles.pool.len() + styles.texts.len(), hint))
+    let root = c.add_box(LBox { kind:.Viewport, style:NONE, w:v.w,h:v.h },0,W_ROOT)
+    let builder = Builder { scope:parent, only, texts:[], list_item:doc.atoms.find("list-item") ?? base.NO_ATOM }
+    if parent == doc.root {
+        // The reserved strip belongs to the initial containing block,
+        // not to html padding. Fixed boxes use these same inner edges.
+        let n = doc.at(parent).first
+        while n.is_some() && !(doc.at(n).kind is .Element) { n = doc.at(n).next }
+        if n.is_some() {
+            let (left,right) = styles.viewport_gutter(n,v.w)
+            c.ls[0].border[1] = right
+            c.ls[0].border[3] = left
+        }
+    }
+    c.build(mut builder,doc,styles,replaced)
+    c.t.generated.for_each { b, item =>
+        if o.generated.lookup((c.t.boxes[b].style,item)) is .Some(size) { c.w[b].nat = size }
+    }
+    for grid in c.grids {
+        area_aliases(mut c.grid_alias,doc.atoms,grid.columns)
+        area_aliases(mut c.grid_alias,doc.atoms,grid.rows)
+        area_edges(mut c.grid_alias,doc.atoms,grid.areas)
+    }
+    let keep = (o.retain || !previous.is_empty()) && c.t.boxes.len() <= 100000
+    let some = keep && !previous.is_empty() && !previous[0].retained.is_empty()
+    let valid = some && previous[0].retained[0].version == db.version
+    c.keep = keep
+    if !valid || !local || !restore_inputs(mut c,mut previous[0],styles) {
+        if keep && o.cache_lines {
+            if o.cache_prefix && !local { plan_prefix(mut c,doc,styles) }
+            let resumed = valid && prefix_matches(mut c,doc,styles,mut db,previous[0])
+            if resumed { resume_prefix(mut c,mut previous[0]) }
+            else {
+                c.leaves.index = Vec.filled(c.w.len(),NONE)
+                c.leaves.quirky = c.quirky_lines
+            }
+            if some && !resumed {
+                c.previous = std.mem.take(mut previous[0].retained)
+                c.previous[0].source = std.mem.replace(mut previous[0].text,std.bytes.Bytes.new())
+                for loan in c.previous[0].loans {
+                    c.previous[0].runs[loan.0].glyphs = std.mem.take(mut previous[0].runs[loan.1].glyphs)
+                }
+                c.old = std.mem.take(mut previous)
+                index_previous(mut c)
+            }
+        }
+        previous.clear()
+        c.prepare(doc,styles,mut db,builder.texts)
+    }
+    c.gen_texts = std.mem.take(mut builder.texts)
+    previous.clear()
+    metric_sizes(mut c,styles)
+    ch_sizes(mut c,styles)
+    // A normal-flow block, inline box or text node never needs to
+    // remember the constraints of an independent formatting context.
+    let roots:u64 = 1
+    for i in 1..c.t.boxes.len().to_u32() {
+        if c.has(i,W_ROOT) { roots += 1 }
+        if c.t.boxes[i].kind is .Table && c.tx(i).collapse_borders { collapse_edges(mut c,styles,i) }
+    }
+    let shared = if c.keep { capture(c,styles,replaced) } else { Shared {} }
+    if c.keep {
+        keep_texts(mut c,styles)
+        if same_inputs(mut c,styles,db,shared) { return republish(mut c,db.version,move shared) }
+        c.old.clear()
+    }
+    c.measures.reserve(roots)
+    c.layout_box(root,v.w,v.h,true,v.w,v.h)
+    for i in 0..c.oof.len() {
+        c.origins.push(c.t.boxes[c.oof[i]].origin)
+        position(mut c,c.oof[i])
+    }
+    overflow(mut c,styles)
+    for i in 0..c.sticky.len() { stick(mut c,c.sticky[i]) }
+    if !c.t.pins.is_empty() { c.t.scroll_to(0,0.0,0.0) }
+    let loans = std.mem.take(mut c.loans)
+    let retain = keep && c.t.text.len() <= 1048576 && c.items.len() <= 150000
+    emit_runs(mut c,mut db,retain,mut loans)
+    if retain { save_inputs(mut c,move loans,db.version,move shared) }
+    move c.t
+}
+
+/// If every run survived line breaking intact in the same order, transfer
+/// the entire arena. The normal emitter overwrites the same fragment indices
+/// and widths if we discover a split, reorder, elision or discarded run.
+priv fn whole_runs(mut c:Ctx) -> bool {
+    if c.runs.len() != c.t.frags.len() || c.runs.len() < 64 { return false }
+    let next:u32 = 0
+    for b in 0..c.t.boxes.len() {
+        let box = c.t.boxes[b]
+        if box.lines_from == box.lines_to { continue }
+        if c.st(b.to_u32()).ellipsis || c.w[b].clamp_at > 0 { return false }
+        for j in box.lines_from..box.lines_to {
+            for i in c.t.lines[j].from..c.t.lines[j].to {
+                let k = c.cuts[i]
+                if k.run != next || k.run == NONE || k.g0 != 0 || k.space != 0.0 || k.hyphen ||
+                    k.g1 != c.runs[next].glyphs.len() { return false }
+                c.runs[next].width = c.t.frags[i].w
+                c.t.frags[i].run = next
+                next += 1
+            }
+        }
+    }
+    if next != c.runs.len() { return false }
+    c.t.runs = std.mem.take(mut c.runs)
+    true
+}
+
+/// Retain only the portions used by the final line boxes. Glyph ranges in Cut are in
+/// logical order, but the font and paint interfaces both use visual order.
+priv fn emit_runs(mut c: Ctx, mut db: fonts.FontDb, retain:bool, mut loans:Vec<(u32,u32)>) {
+    if c.start == 0 && !retain && whole_runs(mut c) { return }
+    // Only the final cuts are needed now. Text split across many lines
+    // otherwise keeps two sets of shaped glyphs alive through the last
+    // fragment. Retained inputs still belong to the next geometry edit.
+    let uses: Vec<u32> = []
+    if !retain && (c.items.len() >= 2048 || c.t.text.len() >= 65536) {
+        c.segs = []
+        c.items = []
+        c.ifcs = []
+        c.history = []
+        c.flex = []
+        c.pieces = []
+        c.ibs = []
+        uses = Vec.filled(c.runs.len(), 0)
+        let count: u64 = 0
+        // Match the emitter traversal, not old lines left behind by a
+        // repeated constraint solve. Cuts need not follow logical order.
+        for index in c.start.to_u64()..c.t.boxes.len() {
+            let box: view LBox = c.t.boxes[index]
+            for j in box.lines_from..box.lines_to {
+                for i in c.t.lines[j].from..c.t.lines[j].to {
+                    let run = c.cuts[i].run
+                    if run != NONE { uses[run] += 1; count += 1 }
+                }
+            }
+        }
+        c.t.runs.reserve(count)
+    } else { c.t.runs.reserve(std.num.min(c.t.frags.len(),c.runs.len()).saturating_sub(c.t.runs.len())) }
+    for b in c.start..c.t.boxes.len().to_u32() { emit_box(mut c,mut db,b,retain,mut uses,mut loans) }
+}
+
+priv fn emit_box(mut c:Ctx,mut db:fonts.FontDb,b:u32,retain:bool,mut uses:Vec<u32>,mut loans:Vec<(u32,u32)>) {
+    for j in c.t.boxes[b].lines_from..c.t.boxes[b].lines_to {
+        for i in c.t.lines[j].from..c.t.lines[j].to {
+            let k = c.cuts[i]
+            if k.run == NONE { continue }
+            let f = c.t.frags[i]
+            let r = c.runs[k.run]
+            let n = r.glyphs.len().to_u32()
+            let start = if r.rtl { n - k.g1 } else { k.g0 }
+            let end = if r.rtl { n - k.g0 } else { k.g1 }
+            let out = fonts.Run { face:r.face, size:r.size, rtl:r.rtl, synth_bold:r.synth_bold, synth_italic:r.synth_italic, glyphs:[] }
+            if start == 0 && end == n && k.space == 0.0 && !k.hyphen {
+                if retain && (c.st(b).ellipsis || c.w[b].clamp_at > 0) {
+                    // Elision modifies output glyphs, not the next pass's input.
+                    out.glyphs = r.glyphs.clone()
+                } else {
+                    if retain { loans.push((k.run,c.t.runs.len().to_u32())) }
+                    out.glyphs = std.mem.take(mut c.runs[k.run].glyphs)
+                }
+            } else {
+                let offset = if start < end { r.glyphs[if r.rtl { end - 1 } else { start }].cluster } else { 0 }
+                if start < end {
+                    out.glyphs = r.glyphs.view_of()[start..end].to_vec()
+                    if offset != 0 || k.space != 0.0 {
+                        let part:[fonts.Glyph] = r.glyphs.view_of()[start..end]
+                        let origin = f.text_from.to_u64() - std.num.min(f.text_from,offset).to_u64()
+                        for j in 0..out.glyphs.len() {
+                            out.glyphs[j].cluster = out.glyphs[j].cluster.wrapping_sub(offset)
+                            if k.space != 0.0 && justify_gap(c.t.text.view_of(),part,j,origin,r.rtl) { out.glyphs[j].advance += k.space }
+                        }
+                    }
+                }
+                if k.hyphen {
+                    let h = db.shape("-",r.face,fonts.ShapeOptions { size:r.size })
+                    out.glyphs.append_move(move h.glyphs)
+                }
+            }
+            if !uses.is_empty() {
+                uses[k.run] -= 1
+                if uses[k.run] == 0 { c.runs[k.run].glyphs = [] }
+            }
+            out.width = f.w
+            c.t.frags[i].run = c.t.runs.len().to_u32()
+            c.t.runs.push(move out)
+        }
+        if c.st(b).ellipsis || c.w[b].clamp_at > 0 {
+            elide(mut c,mut db,b,j)
+        }
+    }
+}
+
+/// Construct the union used for inline getBoundingClientRect. Inline descendants' fragments
+/// and static positions already have the block as their coordinate system.
+pub fn Ctx.inline_bounds(mut c: Ctx, b: u32) {
+    c.fragment_bounds(b,false)
+}
+
+pub fn Ctx.fragment_bounds(mut c: Ctx, b: u32, columns: bool) {
+    let q = c.ifcs[c.w[b].ifc]
+    for i in q.from..q.to {
+        let x = c.items[i].box
+        c.t.boxes[x].origin = b
+        c.w[x].flags &= ~W_SPLIT
+    }
+    for j in c.t.boxes[b].lines_from..c.t.boxes[b].lines_to {
+        for i in c.t.lines[j].from..c.t.lines[j].to {
+            let f = c.t.frags[i]
+            let x = f.box
+            if !(c.t.boxes[x].kind is .Inline | .Text | .Break | .WordBreak) { continue }
+            let r = base.Rect { x:f.x,y:f.y,w:f.w,h:f.h }
+            if c.has(x,W_SPLIT) {
+                let old = c.t.boxes[x]
+                let prev = base.Rect { x:old.x,y:old.y,w:old.w,h:old.h }
+                // The inline continuation after a block supplies the
+                // fallback rect when every fragment has zero area.
+                r = if old.kind is .Inline && f.ends && !f.starts { prev.union(r) } else { r.union(prev) }
+            }
+            c.set(x,W_SPLIT)
+            // BR has no ink. Its zero-width client rect keeps the inline
+            // coordinate from the unfragmented flow, even for nested columns.
+            // Keep the physical fragment intact for caret and paint.
+            if !columns || !(c.t.boxes[x].kind is .Break) { c.t.boxes[x].x = r.x }
+            c.t.boxes[x].y = r.y
+            c.t.boxes[x].w = r.w
+            c.t.boxes[x].h = r.h
+        }
+    }
+}
+
+priv fn inset(c: Ctx, b: u32, side: u64, whole: f32) -> f32 {
+    if c.st(b).inset[side] is .Len(l) { return in_units(sane(c.len(l,whole))) }
+    std.f32.NAN
+}
+
+/// Offset from the start edge and the two used auto margins. With both
+/// insets specified, negative space splits on the block axis (centred
+/// cropped pictures) but overflows towards the end of the inline axis.
+priv fn offset(a: f32, z: f32, free: f32, stat: f32, edge: u8, ma: bool, mz: bool, reverse: bool, block: bool, place: u8) -> (f32,f32,f32) {
+    if a.is_nan() {
+        if z.is_nan() {
+            let at = stat + edge.to_f32() * free * 0.5
+            return (if edge == 1 { (at * 64.0).floor() / 64.0 } else { at },0.0,0.0)
+        }
+        return (free - z,0.0,0.0)
+    }
+    if z.is_nan() { return (a,0.0,0.0) }
+    let rem = free - a - z
+    // Aligned as asked, unless it doesn't fit.
+    if !ma && !mz { return (if rem > 0.0 && place < 3 { if place == 1 { a + half(rem) } else { a + rem * place.to_f32() * 0.5 } } else if reverse { a + rem } else { a },0.0,0.0) }
+    let first = if ma && mz && (block || rem > 0.0) { half(rem) }
+        else if ma && (!mz || reverse) { rem } else { 0.0 }
+    (a + first,first,rem - first)
+}
+
+priv fn position(mut c: Ctx, b: u32) {
+    if c.has(b,W_GONE) {
+        let p = c.t.boxes[b].origin
+        let width = fmax(0.0,c.t.boxes[p].w - c.bp_x(p))
+        c.layout_box(b,width,std.f32.NAN,false,width,std.f32.NAN)
+        c.t.boxes[b].x = c.left_edge(p)
+        c.t.boxes[b].y = c.t.boxes[p].h - c.t.boxes[p].border.b - c.t.boxes[p].padding.b
+        return
+    }
+    let cb = c.w[b].cb
+    let r = c.t.page_rect(cb)
+    let from = c.t.page_rect(c.t.boxes[b].origin)
+    let bd = c.t.boxes[cb].scroll_edges()
+    let cw = fmax(0.0,r.w - bd.l - bd.r)
+    let ch = fmax(0.0,r.h - bd.t - bd.b)
+    if c.grid_area.get_view(b) is .Some(area) {
+        bd.l = area.x
+        bd.t = area.y
+        cw = area.w
+        ch = area.h
+    }
+    let l = inset(c,b,3,cw)
+    let right = inset(c,b,1,cw)
+    let t = inset(c,b,0,ch)
+    let bottom = inset(c,b,2,ch)
+    c.edges(b,cw)
+    let m = c.t.boxes[b].margin
+    let x = c.w[b]
+    let sx = from.x - r.x - bd.l + x.sx
+    let sy = from.y - r.y - bd.t + x.sy
+    // Without insets the room is what there is from its static position, on both sides of a centre.
+    let room = if !l.is_nan() || !right.is_nan() { cw - or_else(l,0.0) - or_else(right,0.0) }
+        else if x.ex == 0 { cw - sx } else if x.ex == 2 { sx } else { 2.0 * fmin(sx,cw - sx) }
+    let avail = fmax(room,0.0) - m.l - m.r
+    let s = c.w[b].ls
+    let replaced = c.t.boxes[b].kind is .Replaced
+    // Controls and pictures shown as text fill the room between two insets, tables and other replaced boxes don't.
+    let table = c.t.boxes[b].kind is .Table
+    let fills = !table && (!replaced || c.has(b,W_FIELD | W_TICK | W_ALT | W_FALLBACK))
+    let ax = c.st(b).justify_self
+    let ay = c.st(b).align_self
+    let loose_x = ax is .Auto | .Normal | .Stretch
+    let loose_y = ay is .Auto | .Normal | .Stretch
+    let stretch = fills && loose_x && !l.is_nan() && !right.is_nan() && c.ls[s].width is .Auto
+    let tall = fills && loose_y && !t.is_nan() && !bottom.is_nan() && c.ls[s].height is .Auto
+    let shaped = !replaced && c.ls[s].aspect > 0.0
+    // Its height is known before its width: a picture inside that takes a share of it gets its width from that.
+    if !replaced && !stretch {
+        let own = if tall { ch - t - bottom - m.t - m.b } else { c.height_of(b,c.ls[s].height,ch) }
+        c.place_height(b,if own.is_nan() { own } else { fmax(0.0,within(own,c.height_limits(b,ch)) - c.bp_y(b)) })
+    }
+    let w = if stretch && (replaced || c.has(b,W_BUTTON) || c.has(b,W_INLINE) && !(c.tx(b).mode is .HorizontalTb)) {
+        c.clamp_w(b,fmax(c.bp_x(b),avail),cw,avail)
+    } else { c.auto_width(b,cw,ch,avail,!stretch) }
+    let h = std.f32.NAN
+    if tall && !(shaped && stretch) {
+        h = within(ch - t - bottom - m.t - m.b,c.height_limits(b,ch))
+        // The height is known first here.
+        if shaped && c.ls[s].width is .Auto { w = c.clamp_w(b,c.ratio_width(b,h),cw,avail) }
+    } else if c.ls[s].height is .Stretch {
+        h = within(ch - or_else(t,0.0) - or_else(bottom,0.0) - m.t - m.b,c.height_limits(b,ch))
+    }
+    c.layout_box(b,w,h,true,cw,ch)
+    sx -= cw * x.ex.to_f32() * 0.5
+    sy -= ch * x.ey.to_f32() * 0.5
+    c.t.boxes[b].origin = cb
+    let horizontal = c.tx(cb).mode is .HorizontalTb
+    let dx = offset(l,right,cw - m.l - m.r - w,sx,x.ex,c.margin_auto(b,3),c.margin_auto(b,1),axis_reverse(c,cb,true),!horizontal,if loose_x { 3 } else { c.self_edge(cb,b,ax) })
+    let dy = offset(t,bottom,ch - m.t - m.b - c.t.boxes[b].h,sy,x.ey,c.margin_auto(b,0),c.margin_auto(b,2),axis_reverse(c,cb,false),horizontal,if loose_y { 3 } else { down_edge(ay) })
+    c.t.boxes[b].x = bd.l + m.l + dx.0
+    c.t.boxes[b].y = bd.t + m.t + dy.0
+    c.t.boxes[b].margin = base.Edges { l:m.l+dx.1, r:m.r+dx.2, t:m.t+dy.1, b:m.b+dy.2 }
+    if cb == 0 && c.st(b).position is .Fixed {
+        c.t.pins.push(Pin { box:b,port:0,x:c.t.boxes[b].x,y:c.t.boxes[b].y,fixed:true,
+            inset:base.Edges { t:0.0,b:0.0,l:0.0,r:0.0 } })
+    }
+}
+
+priv fn stick(mut c:Ctx,b:u32) {
+    let a = c.t.boxes[b].origin
+    while a != NONE && a != 0 {
+        if !c.has(a,W_VIEWPORT_OVERFLOW) && !(c.st(a).overflow_y is .Visible | .Clip && c.st(a).overflow_x is .Visible | .Clip) { break }
+        a = c.t.boxes[a].origin
+    }
+    if a == NONE { return }
+    let port = c.t.boxes[a]
+    let w = port.client_width()
+    let h = port.h - port.border.t - port.border.b
+    let sides = base.Edges { t:inset(c,b,0,h),r:inset(c,b,1,w),b:inset(c,b,2,h),l:inset(c,b,3,w) }
+    // Kept away from the padding of the region it scrolls in, too.
+    if a != 0 && !c.has(a,W_VIEWPORT_OVERFLOW) { sides = base.Edges { t:sides.t + port.padding.t,r:sides.r + port.padding.r,b:sides.b + port.padding.b,l:sides.l + port.padding.l } }
+    c.t.pins.push(Pin { box:b,port:a,x:c.t.boxes[b].x,y:c.t.boxes[b].y,fixed:false,inset:sides })
+}
+
+/// Which ways the content of `b` runs over: 1 to the left, 2 to the top.
+priv fn runs_back(c: Ctx, b: u32) -> u8 {
+    let id = if b == 0 { c.t.boxes[0].first } else { b }
+    if id == NONE || c.t.boxes[id].node.is_none() { return 0 }
+    let t = c.tx(id)
+    let upright = t.mode is .HorizontalTb
+    let left = if upright { t.rtl } else { t.mode is .VerticalRl | .SidewaysRl }
+    let top = !upright && (t.rtl != (t.mode is .SidewaysLr))
+    if c.t.boxes[id].kind is .Flex && b != 0 {
+        let d = c.st(id).flex_direction
+        let main_vertical = (d is .Row | .RowReverse) != upright
+        if d is .RowReverse | .ColumnReverse { if main_vertical { top = !top } else { left = !left } }
+        if c.st(id).flex_wrap is .WrapReverse { if main_vertical { left = !left } else { top = !top } }
+    }
+    (if left { 1u8 } else { 0 }) | (if top { 2u8 } else { 0 })
+}
+
+/// Scrolling reveals the end padding beyond the in-flow content. Measure
+/// the normal positions, not relative offsets, absolutely positioned boxes
+/// or overflow propagated through an intermediate child. The postorder
+/// pass unions that visual overflow separately, without padding it twice.
+/// Answers how far it begins before the padding edge, for content that runs over to the left or top.
+priv fn padded_extent(mut c:Ctx,b:u32) -> base.Point {
+    let bd = c.t.boxes[b].scroll_edges()
+    let pad = c.t.boxes[b].padding
+    let end_x:f32 = 0.0
+    let end_y:f32 = 0.0
+    let low_x = c.t.boxes[b].w - bd.r
+    let low_y = c.t.boxes[b].h - bd.b
+    for i in c.t.boxes[b].lines_from..c.t.boxes[b].lines_to {
+        let line = c.t.lines[i]
+        end_x = fmax(end_x,line.x + line.w)
+        end_y = fmax(end_y,line.y + line.h)
+        low_x = fmin(low_x,line.x)
+        low_y = fmin(low_y,line.y)
+    }
+    let at = c.t.boxes[b].first
+    while at != NONE {
+        let child = c.t.boxes[at]
+        if child.origin == b && !child.inline_level && !c.has(at,W_OOF | W_FLOAT | W_GONE | W_MARKER_OUT) {
+            end_x = fmax(end_x,child.x - c.w[at].rx + child.w + child.margin.r)
+            end_y = fmax(end_y,child.y - c.w[at].ry + child.h + child.margin.b)
+            low_x = fmin(low_x,child.x - c.w[at].rx - child.margin.l)
+            low_y = fmin(low_y,child.y - c.w[at].ry - child.margin.t)
+        }
+        at = child.next
+    }
+    let back = c.t.boxes[b].scroll_back
+    if back & 1 == 0 { c.t.boxes[b].scroll_w = fmax(c.t.boxes[b].scroll_w,end_x + pad.r - bd.l) }
+    if back & 2 == 0 { c.t.boxes[b].scroll_h = fmax(c.t.boxes[b].scroll_h,end_y + pad.b - bd.t) }
+    base.Point { x:fmax(0.0,bd.l + pad.l - low_x),y:fmax(0.0,bd.t + pad.t - low_y) }
+}
+
+/// Postorder by coordinate origin, not insertion order (anonymous wrappers come last).
+priv fn overflow(mut c: Ctx, styles: css.Styles) {
+    let n = c.t.boxes.len().to_u32()
+    let count: Vec<u32> = Vec.filled(n.to_u64(),0)
+    // How far content reaches beyond the padding box at its start.
+    let left: Vec<f32> = Vec.filled(n.to_u64(),0.0)
+    let top: Vec<f32> = Vec.filled(n.to_u64(),0.0)
+    for b in 0..n {
+        let p = c.t.boxes[b].origin
+        if p != NONE { count[p] += 1 }
+        let bd = c.t.boxes[b].scroll_edges()
+        c.t.boxes[b].scrolls_left = c.tx(b).rtl && c.tx(b).mode is .HorizontalTb
+        c.t.boxes[b].scroll_w = fmax(0.0,c.t.boxes[b].w - bd.l - bd.r)
+        c.t.boxes[b].scroll_h = fmax(0.0,c.t.boxes[b].h - bd.t - bd.b)
+        if !(c.t.boxes[b].kind is .Text | .Inline) { c.t.boxes[b].scroll_back = runs_back(c,b) }
+        if b != 0 && !c.has(b,W_VIEWPORT_OVERFLOW) &&
+            (!(c.st(b).overflow_x is .Visible | .Clip) || !(c.st(b).overflow_y is .Visible | .Clip)) {
+            let begins = padded_extent(mut c,b)
+            left[b] = begins.x
+            top[b] = begins.y
+        }
+    }
+    let root = c.t.boxes[0].first
+    if root != NONE { c.t.boxes[0].scrolls_left = c.t.boxes[root].scrolls_left }
+    for i in 1..n {
+        if count[i] != 0 { continue }
+        let b = i
+        while b != 0 && b != NONE {
+            let p = c.t.boxes[b].origin
+            if p == NONE { break }
+            settle_overflow(mut c,b,left[b],top[b])
+            let x = c.t.boxes[b]
+            let w = x.w
+            let h = x.h
+            let l: f32 = 0.0
+            let t: f32 = 0.0
+            if c.st(b).overflow_x is .Visible || c.has(b,W_VIEWPORT_OVERFLOW) {
+                if x.scroll_back & 1 == 0 { w = fmax(w,x.scroll_w + x.border.l) }
+                l = fmax(0.0,left[b] - x.border.l)
+            }
+            if c.st(b).overflow_y is .Visible || c.has(b,W_VIEWPORT_OVERFLOW) {
+                if x.scroll_back & 2 == 0 { h = fmax(h,x.scroll_h + x.border.t) }
+                t = fmax(0.0,top[b] - x.border.t)
+            }
+            // Spaces that collapse away at the end of a line have no box to scroll to.
+            let nothing = x.kind is .Text && x.w <= 0.0
+            if !nothing && !c.has(b,W_GONE) && !(p == 0 && c.st(b).position is .Fixed) {
+                let bd = c.t.boxes[p].scroll_edges()
+                let back = c.t.boxes[p].scroll_back
+                let right = x.x + w
+                let bottom = x.y + h
+                // Where it begins: before the padding edge it is overflow to the left or top.
+                let low_x = x.x - l
+                let low_y = x.y - t
+                if c.st(b).transformed && x.style < styles.pool.len() &&
+                    !(x.kind is .Text | .Inline | .Break | .WordBreak | .Marker) &&
+                    !styles.pool[x.style].transform.is_empty() {
+                    let s: view css.ComputedStyle = styles.pool[x.style]
+                    let m = css.transform_matrix(styles,s.transform,x.w,x.h)
+                    let ox = styles.resolve(s.transform_origin.0,x.w)
+                    let oy = styles.resolve(s.transform_origin.1,x.h)
+                    // The largest projection on each axis comes from one
+                    // corner of the local overflow box. Transform the subtree
+                    // once as it crosses into the parent's coordinate space.
+                    let origin = m.apply(-ox,-oy)
+                    right = sane(x.x + ox + origin.x + fmax(m.a*w,0.0) + fmax(m.c*h,0.0))
+                    bottom = sane(x.y + oy + origin.y + fmax(m.b*w,0.0) + fmax(m.d*h,0.0))
+                    low_x = sane(x.x + ox + origin.x + fmin(m.a*w,0.0) + fmin(m.c*h,0.0))
+                    low_y = sane(x.y + oy + origin.y + fmin(m.b*w,0.0) + fmin(m.d*h,0.0))
+                    // An in-flow child also occupies its original slot.
+                    // Neither absolute positioning nor the untranslated
+                    // intermediate position of a relative box creates one.
+                    if !c.has(b,W_OOF) {
+                        right = fmax(right,x.x - c.w[b].rx + x.w)
+                        bottom = fmax(bottom,x.y - c.w[b].ry + x.h)
+                        low_x = fmin(low_x,x.x - c.w[b].rx)
+                        low_y = fmin(low_y,x.y - c.w[b].ry)
+                    }
+                }
+                if back & 1 == 0 { c.t.boxes[p].scroll_w = fmax(c.t.boxes[p].scroll_w,right - bd.l) }
+                if back & 2 == 0 { c.t.boxes[p].scroll_h = fmax(c.t.boxes[p].scroll_h,bottom - bd.t) }
+                left[p] = fmax(left[p],bd.l - low_x)
+                top[p] = fmax(top[p],bd.t - low_y)
+            }
+            count[p] -= 1
+            if count[p] != 0 { break }
+            b = p
+            count[p] = NONE
+        }
+    }
+    settle_overflow(mut c,0,left[0],top[0])
+    // The document scroll extent is in whole CSS pixels. Keep fractional
+    // box geometry, but don't let paint ceil a second time at device scale.
+    c.t.page = base.Size {
+        w:fmax(c.t.viewport.w,c.t.boxes[0].scroll_w.round())
+        h:fmax(c.t.viewport.h,c.t.boxes[0].scroll_h.round())
+    }
+}
+/// All of a box's content has been seen: add what lies before its start, if that's the way it scrolls.
+priv fn settle_overflow(mut c: Ctx, b: u32, left: f32, top: f32) {
+    let x = c.t.boxes[b]
+    if x.scroll_back & 1 != 0 { c.t.boxes[b].scroll_w = x.client_width() + fmax(0.0,left) }
+    if x.scroll_back & 2 != 0 { c.t.boxes[b].scroll_h = fmax(0.0,x.h - x.border.t - x.border.b) + fmax(0.0,top) }
+}
+
+/// Elision is paint-only. Keep the text, original fragment rectangles and scrollable
+/// widths for DOM APIs, trimming only the visible glyphs at a cluster boundary.
+priv const W_ELIDED:u32 = 67108864
+
+priv fn elide(mut c:Ctx,mut db:fonts.FontDb,b:u32,j:u32) {
+    let line = c.t.lines[j]
+    let clip = c.w[b].clamp_at
+    let x = c.t.boxes[b]
+    let clamped = clip > 0 && j - x.lines_from + 1 == clip && (j + 1 < x.lines_to || c.has(b,W_ELIDED))
+    let left = c.left_edge(b)
+    let right = left + x.w - c.bp_x(b)
+    if !clamped && (!c.st(b).ellipsis || c.st(b).overflow_x is .Visible || line.x + line.w <= right + EPS && line.x >= left - EPS) { return }
+    let rtl = c.tx(b).rtl
+    let ts = c.ts[c.st(b).text]
+    let dots = db.shape("…",ts.face,fonts.ShapeOptions { size:ts.size,rtl })
+    let edge = if rtl { left + dots.width } else { right - dots.width }
+    let selected = NONE
+    for i in line.from..line.to {
+        let f = c.t.frags[i]
+        if f.run == NONE { continue }
+        if (if rtl { f.x + f.w <= edge } else { f.x >= edge }) {
+            c.t.runs[f.run].glyphs.clear()
+            c.t.runs[f.run].width = 0.0
+        } else if selected == NONE || (if rtl { f.x < c.t.frags[selected].x } else { f.x > c.t.frags[selected].x }) {
+            selected = i
+        }
+    }
+    if selected == NONE { return }
+    let f = c.t.frags[selected]
+    let run = f.run
+    if c.t.runs[run].face != ts.face || c.t.runs[run].size != ts.size {
+        dots = db.shape("…",c.t.runs[run].face,fonts.ShapeOptions { size:c.t.runs[run].size,rtl })
+    }
+    if clamped && line.to > line.from {
+        // With a hard line break, the ellipsis occupies the break's caret
+        // rectangle even though it is painted in the preceding text run.
+        let br = c.t.frags[line.to - 1].box
+        if c.t.boxes[br].kind is .Break {
+            c.widened.push(Widened { br,owner:b,was:c.t.boxes[br].w,now:dots.width })
+            c.t.boxes[br].w = dots.width
+        }
+    }
+    let space = (if rtl { f.x + f.w - left } else { right - f.x }) - dots.width
+    let glyphs = std.mem.take(mut c.t.runs[run].glyphs)
+    if rtl { glyphs.reverse() }
+    let width:f32 = 0.0
+    let end:u64 = 0
+    while end < glyphs.len() {
+        let i = end
+        let advance:f32 = 0.0
+        while i < glyphs.len() && glyphs[i].cluster == glyphs[end].cluster {
+            advance += glyphs[i].advance
+            i += 1
+        }
+        if width + advance > space + EPS { break }
+        width += advance
+        end = i
+    }
+    let source_len = f.text_to.wrapping_sub(f.text_from)
+    let cut = if end < glyphs.len() { glyphs[end].cluster } else { source_len }
+    c.t.elisions.insert(selected,std.num.min(cut,source_len))
+    glyphs.truncate(end)
+    for g in mut dots.glyphs { g.cluster = source_len }
+    width += dots.width
+    glyphs.append_move(move dots.glyphs)
+    if rtl {
+        glyphs.reverse()
+        c.t.frags[selected].x += f.w - width
+    }
+    c.t.runs[run].glyphs = move glyphs
+    c.t.runs[run].width = width
+    c.t.frags[selected].w = width
+}

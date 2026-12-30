@@ -1,0 +1,727 @@
+/// Table formatting contexts. Cells are assigned slots before either intrinsic measurement
+/// or layout; rowspan=0 ends at the end of the current row group.
+namespace layout
+
+priv struct Table {
+    rows:Vec<u32> = []
+    captions:Vec<u32> = []
+    columns:Vec<u32> = []
+    cells:Vec<Cell> = []
+    cols:Vec<Col> = []
+    /// The columns' final sizes and places.
+    max:Vec<Track> = []
+    gap:f32
+    vertical:f32
+    independent:bool = true
+}
+
+priv fn table_parts(mut c:Ctx,b:u32) -> Table {
+    let tx = c.tx(b)
+    let t = Table { gap:if tx.collapse_borders { 0.0 } else { tx.spacing.w }, vertical:if tx.collapse_borders { 0.0 } else { tx.spacing.h } }
+    for phase in 0..3 {
+        let at = c.t.boxes[b].first
+        while at != NONE {
+            let display = c.st(at).display
+            let order = if display is .TableHeaderGroup { 0 } else if display is .TableFooterGroup { 2 } else { 1 }
+            if phase == order {
+                match c.t.boxes[at].kind {
+                    .TableRow => t.rows.push(at)
+                    .TableGroup => {
+                        let start = t.rows.len()
+                        let j = c.t.boxes[at].first
+                        while j != NONE {
+                            if c.t.boxes[j].kind is .TableRow { t.rows.push(j) }
+                            j = c.t.boxes[j].next
+                        }
+                        // A retained group with no rows will not be positioned by
+                        // the row loop. Drop its old rectangle and relative offset.
+                        if t.rows.len() == start {
+                            c.t.boxes[at].x = 0.0
+                            c.t.boxes[at].y = 0.0
+                            c.t.boxes[at].w = 0.0
+                            c.t.boxes[at].h = 0.0
+                            c.w[at].rx = 0.0
+                            c.w[at].ry = 0.0
+                        }
+                    }
+                    .TableCaption => t.captions.push(at)
+                    .TableColumn => {
+                        let j = c.t.boxes[at].first
+                        if j == NONE { j = at }
+                        while j != NONE && t.columns.len() < TRACK_LIMIT {
+                            if c.t.boxes[j].kind is .TableColumn {
+                                for k in 0..c.t.boxes[j].col_span {
+                                    if t.columns.len() >= TRACK_LIMIT { break }
+                                    t.columns.push(j)
+                                }
+                            }
+                            if j == at { break }
+                            j = c.t.boxes[j].next
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            at = c.t.boxes[at].next
+        }
+    }
+    let busy:Vec<u32> = []
+    let end:u32 = 0
+    for i in 0..t.rows.len().to_u32() {
+        let r = t.rows[i]
+        if i >= end {
+            end = i + 1
+            while end < t.rows.len() && c.t.boxes[t.rows[end]].parent == c.t.boxes[r].parent { end += 1 }
+        }
+        let x = c.t.boxes[r].first
+        let col:u32 = 0
+        while x != NONE {
+            if c.t.boxes[x].kind is .TableCell {
+                while col < busy.len() && busy[col] > i { col += 1 }
+                col = std.num.min(col,TRACK_LIMIT - 1)
+                let span = (c.t.boxes[x].row_span,c.t.boxes[x].col_span)
+                if !c.clipped_spans.is_empty() { span = c.clipped_spans.lookup(x) ?? span }
+                let cols = std.num.min(span.1,TRACK_LIMIT - col)
+                let rows = std.num.min(span.0,end - i)
+                if (c.keep || c.resuming) && (rows != span.0 || cols != span.1) { c.clipped_spans.insert(x,span) }
+                t.cells.push(Cell { b:x,col,row:i,cols,rows })
+                while busy.len() < col + cols { busy.push(0) }
+                for j in col..col + cols { busy[j] = i + rows }
+                col += cols
+            }
+            x = c.t.boxes[x].next
+        }
+    }
+    // Trailing columns without cells participate only if they have a
+    // definite width or a positive percentage width.
+    let n = busy.len()
+    for i in busy.len()..t.columns.len() {
+        let d = c.st(t.columns[i]).width
+        if c.dim(d,std.f32.NAN) > 0.0 || d is .Len(.Pct(_)) && c.dim(d,100.0) > 0.0 { n = i + 1 }
+    }
+    // A parser-recovered table can have rows but no grid columns.
+    // Preserve explicit row heights without adding phantom gutters.
+    if n == 0 { t.gap = 0.0; t.vertical = 0.0 }
+    t.max = Vec.filled(n,Track {})
+    move t
+}
+
+/// Bring the rows of a spanning cell up to its height, gaps included. The excess goes to the rows in it where
+/// another such cell starts, if any, else to rows with contents, and only without any to the last row.
+priv fn span_rows(mut rows:Vec<Track>,i:u64,end:u64,gap:f32,want:f32,starts:Vec<bool>) {
+    let more = want - (end - i - 1).to_f32() * gap
+    let starting:f32 = 0.0
+    let any = false
+    for j in i..end {
+        more -= rows[j].size
+        if rows[j].size > 0.0 { any = true }
+        if j > i && starts[j] { starting += 1.0 }
+    }
+    if more <= 0.0 { return }
+    if starting > 0.0 {
+        for j in i + 1..end { if starts[j] { rows[j].size += more / starting } }
+    } else if any { stretch_rows(mut rows,i,end,more) } else { rows[end - 1].size += more }
+}
+
+priv fn table_sum(v:Vec<Track>,gap:f32) -> f32 {
+    let sum = if v.is_empty() { 0.0 } else { gap }
+    for x in v { sum += x.size + gap }
+    sum
+}
+
+pub fn Ctx.table_intrinsic(mut c:Ctx,b:u32) -> (f32,f32) {
+    let t = table_parts(mut c,b)
+    if !(c.tx(b).mode is .HorizontalTb) {
+        let v = vertical_rows(mut c,t)
+        let size = table_sum(v,t.gap)
+        return (size,size)
+    }
+    let fixed = c.st(b).table_fixed && !(c.st(b).width is .Auto | .MaxContent | .FitContent)
+    collect_columns(mut c,mut t,fixed)
+    let limits = column_limits(t)
+    let lo = if fixed { fixed_minimum(t) } else { limits.0 }
+    let hi = limits.1
+    if t.cols.any({ v => v.percent > 0.0 }) && table_enclosed(c,b) {
+        c.wide_tables.insert(b,hi)
+        hi = outer_gaps(t)
+        for v in t.cols { hi += v.max }
+    } else if !c.wide_tables.is_empty() { let _ = c.wide_tables.remove(b) }
+    for x in t.captions {
+        let r = c.contribution(x)
+        // The caption lies over the table's own border.
+        r.0 = fmax(r.0 - c.bp_x(b),0.0)
+        lo = fmax(lo,r.0)
+        // Text under a picture wraps to the picture: only its widest word counts.
+        hi = fmax(hi,r.0)
+    }
+    // Intrinsic measurement often immediately precedes layout. For
+    // definite or auto cell tracks neither slot assignment nor column
+    // contributions change with the containing width.
+    if t.independent && t.columns.is_empty() && t.cells.len() >= 16 {
+        c.measured_tables.insert(b,move t)
+    }
+    (lo,fmax(hi,lo))
+}
+
+priv fn captions(mut c:Ctx,t:Table,b:u32,w:f32,top:f32,bottom:bool) -> f32 {
+    let y = top
+    for x in t.captions {
+        if c.tx(x).caption_bottom != bottom { continue }
+        let full = w + c.bp_x(b)
+        c.edges(x,full)
+        let m = c.t.boxes[x].margin
+        let width = c.auto_width(x,full,std.f32.NAN,full - m.l - m.r,false)
+        c.layout_box(x,width,std.f32.NAN,false,full,std.f32.NAN)
+        c.set_relative(x,full,std.f32.NAN)
+        y += m.t
+        c.t.boxes[x].x = m.l + c.w[x].rx
+        let offset = if bottom { c.bp_y(b) - c.top_edge(b) } else { -c.top_edge(b) }
+        c.t.boxes[x].y = y + offset + c.w[x].ry
+        y += c.t.boxes[x].h + m.b
+    }
+    y
+}
+
+/// Auto table layout has already installed the non-percentage edges
+/// during column sizing. For the first measurement of an auto-height
+/// horizontal text cell, the general height constraints reduce to bp..∞.
+/// Reuse plain_line for a single fitting run and cache as for layout_box.
+priv fn natural_cell(mut c:Ctx,b:u32,w:f32,cw:f32,ch:f32) -> bool {
+    if c.w[b].measure != NONE || !c.has(b,W_INLINE) || c.has(b,W_BUTTON) { return false }
+    let l = c.st(b)
+    if l.trim != 0 || l.pct_edges || !(l.height is .Auto) || !(l.min_height is .Auto) || !(l.max_height is .None) ||
+        l.aspect > 0.0 || l.contain & 17 != 0 || !(c.tx(b).mode is .HorizontalTb) { return false }
+    let q = c.ifcs[c.w[b].ifc]
+    if q.to - q.from != 1 || c.items[q.from].box != c.t.boxes[b].first { return false }
+    let top = c.top_edge(b)
+    let f = Bfc { y:top }
+    let k = Cont { b,bx:0.0,x:c.left_edge(b),w:fmax(w - c.bp_x(b),0.0),ph:std.f32.NAN,resolved:true,top:0.0 }
+    if !plain_line(mut c,mut f,mut k,q) { return false }
+    c.t.boxes[b].w = w
+    c.settle(b,0.0,0.0)
+    let bp = c.bp_y(b)
+    let content = (fmax(f.y,top) - top) + bp
+    let out = within(content,(bp,std.f32.INFINITY))
+    c.t.boxes[b].h = out
+    remember(mut c,b,Cached { w,h:std.f32.NAN,cw,ch,def:false,out,content })
+    true
+}
+
+/// Whether a cell holds something whose height is a share of the cell's own.
+priv fn wants_height(c:Ctx,b:u32) -> bool {
+    let at = c.t.boxes[b].first
+    while at != NONE {
+        if !c.has(at,W_OOF) {
+            if c.st(at).pct_height { return true }
+            if (c.has(at,W_ANON) || c.t.boxes[at].kind is .Inline) && wants_height(c,at) { return true }
+        }
+        at = c.t.boxes[at].next
+    }
+    false
+}
+
+/// Give `extra` to the rows from `i` to `end`: to those without a height of their own as far as there
+/// are any, each in proportion to what it has.
+priv fn stretch_rows(mut rows:Vec<Track>,i:u64,end:u64,extra:f32) {
+    if extra <= 0.0 || i >= end { return }
+    let open = false
+    for j in i..end { if !rows[j].fixed && rows[j].size > 0.0 { open = true } }
+    let sum:f32 = 0.0
+    for j in i..end { if !open || !rows[j].fixed { sum += rows[j].size } }
+    for j in i..end {
+        if open && rows[j].fixed { continue }
+        rows[j].size += extra * (if sum > 0.0 { rows[j].size / sum } else { 1.0 / (end - i).to_f32() })
+    }
+}
+
+/// The share of its table that a height asks for, 1 being all of it; 0 for any other height.
+priv fn height_share(d:css.Dim) -> f32 { if d is .Len(.Pct(p)) { fmax(p / 100.0,0.0) } else { 0.0 } }
+
+/// Whether a height is one in itself: not a share, and no sum with a share in it either, which counts as `auto`.
+priv fn set_height(c:Ctx,d:css.Dim) -> bool { !(d is .Auto) && (!(d is .Len(_)) || !c.dim(d,std.f32.NAN).is_nan()) }
+
+/// Bring the rows of a group to `want` in all, gaps not counted. First the rows that ask for a share of `whole`
+/// get up to that, all of them together to no more than all of it; then rows with contents and no height of
+/// their own, then empty rows, and only then the rest, in proportion to what they have.
+priv fn grow_rows(mut rows:Vec<Track>,shares:Vec<f32>,i:u64,end:u64,want:f32,whole:f32) {
+    let free = want
+    let asked:f32 = 0.0
+    let left:f32 = 1.0
+    let short:Vec<f32> = Vec.filled(end - i,0.0)
+    for j in i..end {
+        free -= rows[j].size
+        let share = fmin(shares[j],left)
+        left -= share
+        short[j - i] = fmax(share * whole - rows[j].size,0.0)
+        asked += short[j - i]
+    }
+    if free <= 0.0 { return }
+    if asked > 0.0 {
+        let given = fmin(free,asked)
+        for j in i..end { rows[j].size += given * short[j - i] / asked }
+        free -= given
+    }
+    if free <= 0.0 { return }
+    let open:f32 = 0.0
+    let empty:f32 = 0.0
+    let loose:f32 = 0.0
+    for j in i..end {
+        let bound = rows[j].fixed || shares[j] > 0.0
+        if rows[j].size > 0.0 { if !bound { open += rows[j].size } } else { empty += 1.0; if !bound { loose += 1.0 } }
+    }
+    if open == 0.0 && empty > 0.0 {
+        for j in i..end {
+            if rows[j].size > 0.0 || loose > 0.0 && (rows[j].fixed || shares[j] > 0.0) { continue }
+            rows[j].size = free / (if loose > 0.0 { loose } else { empty })
+        }
+        return
+    }
+    let sum:f32 = open
+    if open == 0.0 { for j in i..end { sum += rows[j].size } }
+    for j in i..end {
+        if open > 0.0 && (rows[j].fixed || shares[j] > 0.0) { continue }
+        rows[j].size += free * rows[j].size / sum
+    }
+}
+
+/// Rows of one parent, `i` to `end`.
+@derive(Copy)
+priv struct RowGroup { i:u64, end:u64, size:f32, share:f32, body:bool, fixed:bool }
+
+/// Give `free` more to the groups of rows of a table with `whole` for all of them: first to those that ask for
+/// a share of it, then to its bodies rather than its head and foot, and to those without a height of their own.
+priv fn grow_groups(mut groups:Vec<RowGroup>,free:f32,whole:f32) {
+    let free = free
+    let asked:f32 = 0.0
+    for g in groups { asked += fmax(g.share * whole - g.size,0.0) }
+    if asked > 0.0 {
+        let given = fmin(free,asked)
+        for g in mut groups { g.size += given * fmax(g.share * whole - g.size,0.0) / asked }
+        free -= given
+    }
+    if free <= 0.0 { return }
+    let best:u32 = 4
+    for g in groups { best = std.num.min(best,group_rank(g)) }
+    let sum:f32 = 0.0
+    let count:f32 = 0.0
+    for g in groups { if group_rank(g) == best { sum += g.size; count += 1.0 } }
+    for g in mut groups {
+        if group_rank(g) == best { g.size += if sum > 0.0 { free * g.size / sum } else { free / count } }
+    }
+}
+
+priv fn group_rank(g:RowGroup) -> u32 { (if g.body { 0 } else { 2 }) + (if g.fixed || g.share > 0.0 { 1 } else { 0 }) }
+
+/// `floor` is the least height, from `min-height`.
+pub fn Ctx.layout_table(mut c:Ctx,b:u32,w:f32,h:f32,ph:f32,floor:f32) -> f32 {
+    let prior = c.measured_tables.remove(b)
+    let measured = prior.is_some()
+    let t = if move prior is .Some(grid) { move grid } else { table_parts(mut c,b) }
+    if !(c.tx(b).mode is .HorizontalTb) { return vertical_table(mut c,b,t,w,h) }
+    let fixed = c.st(b).table_fixed && !(c.st(b).width is .Auto | .MaxContent | .FitContent)
+    // Percentage tracks refer to the assignable width, excluding all gutters.
+    if !measured { collect_columns(mut c,mut t,fixed) }
+    place_columns(mut t,w,fixed)
+    let rows:Vec<Track> = Vec.filled(t.rows.len(),Track {})
+    // Zero is a real baseline: an inner table may start with a
+    // zero-height row. Only a row without a baseline-aligned cell
+    // should fall back to the bottom of its tallest content box.
+    let baseline:Vec<f32> = Vec.filled(t.rows.len(),std.f32.NAN)
+    let fallback:Vec<f32> = Vec.filled(t.rows.len(),0.0)
+    let descent:Vec<f32> = Vec.filled(t.rows.len(),-std.f32.INFINITY)
+    // Rows and cells that ask for a share of the table get it once its height is known.
+    let shares:Vec<f32> = Vec.filled(t.rows.len(),0.0)
+    for i in 0..t.rows.len() {
+        let d = c.st(t.rows[i]).height
+        shares[i] = height_share(d)
+        rows[i].size = or_else(c.dim(d,std.f32.NAN),0.0)
+        rows[i].fixed = set_height(c,d)
+    }
+    for a in mut t.cells {
+        let x = a.b
+        a.width = span_size(t.max,a.col,a.cols)
+        if fixed || !natural_cell(mut c,x,a.width,w,std.f32.NAN) {
+            c.layout_box(x,a.width,std.f32.NAN,false,w,std.f32.NAN)
+        }
+        a.height = c.t.boxes[x].h
+        // The cell's own height is room to align in, not content.
+        a.content = if c.st(x).height is .Auto || c.w[x].measure == NONE { a.height } else { c.measures[c.w[x].measure].content }
+        if a.rows == 1 {
+            let i = a.row
+            shares[i] = fmax(shares[i],height_share(c.st(x).height))
+            if set_height(c,c.st(x).height) { rows[i].fixed = true }
+            let edge = c.t.boxes[x].padding.b + c.t.boxes[x].border.b
+            fallback[i] = fmax(fallback[i],a.height - edge)
+            if c.st(x).valign is .Baseline {
+                // Without a line the cell stands on its lower edge, its own height included.
+                let base = or_else(c.t.boxes[x].baseline,a.height)
+                baseline[i] = fmax(or_else(baseline[i],0.0),base)
+                descent[i] = fmax(descent[i],a.content - base)
+            }
+            rows[i].size = fmax(rows[i].size,fmax(a.height,or_else(baseline[i],0.0) + descent[i]))
+        }
+    }
+    let starts:Vec<bool> = Vec.filled(t.rows.len(),false)
+    let spans:Vec<(u64,u64)> = []
+    for i in 0..t.cells.len() {
+        let a = t.cells[i]
+        if a.rows == 1 { continue }
+        starts[a.row] = true
+        spans.push(((a.rows.to_u64() << 32) | a.row.to_u64(),i))
+    }
+    // Short spans before long ones, so that a long one finds what its rows already have.
+    spans.sort_by_key { x => x.0 }
+    for x in spans {
+        let a = t.cells[x.1]
+        span_rows(mut rows,a.row.to_u64(),(a.row + a.rows).to_u64(),t.vertical,a.height,starts)
+    }
+    // A height that a flex or grid container gives covers the captions too;
+    // one from the page's own style is the grid's alone.
+    let h = h
+    if h > 0.0 && c.st(b).height is .Auto && !t.captions.is_empty() {
+        let start = c.top_edge(b)
+        let above = captions(mut c,t,b,w,start,false) - start
+        h = fmax(0.0,h - above - (captions(mut c,t,b,w,start,true) - start))
+    }
+    let top = captions(mut c,t,b,w,c.top_edge(b),false)
+    let y = top
+    if !rows.is_empty() { y += t.vertical }
+    let groups:Vec<RowGroup> = []
+    let i:u64 = 0
+    let has:f32 = 0.0
+    while i < rows.len() {
+        let p = c.t.boxes[t.rows[i]].parent
+        let from = i
+        while i < rows.len() && c.t.boxes[t.rows[i]].parent == p { i += 1 }
+        let gaps = (i - from - 1).to_f32() * t.vertical
+        let g = RowGroup { i:from,end:i,size:gaps,share:0.0,body:true,fixed:false }
+        if p != b {
+            g.share = height_share(c.st(p).height)
+            let own = c.dim(c.st(p).height,std.f32.NAN)
+            g.fixed = !own.is_nan() && g.share == 0.0
+            if g.fixed { grow_rows(mut rows,shares,from,i,own - gaps,own) }
+            g.body = !(c.st(p).display is .TableHeaderGroup | .TableFooterGroup)
+        }
+        for j in from..i { g.size += rows[j].size }
+        has += g.size
+        groups.push(g)
+    }
+    let whole = fmax(or_else(h,0.0),floor) - (groups.len() + 1).to_f32() * t.vertical
+    if whole > has && !groups.is_empty() {
+        grow_groups(mut groups,whole - has,whole)
+        for g in groups { grow_rows(mut rows,shares,g.i,g.end,g.size - (g.end - g.i - 1).to_f32() * t.vertical,g.size) }
+    }
+    let group = NONE
+    let base = std.f32.NAN
+    for i in 0..rows.len() {
+        let r = t.rows[i]
+        let p = c.t.boxes[r].parent
+        let dy = y
+        let dx = c.left_edge(b) + t.gap
+        if c.tx(r).collapsed { rows[i].size = 0.0 }
+        rows[i].pos = y
+        if p != b {
+            if p != group {
+                group = p
+                c.t.boxes[p].x = dx
+                c.t.boxes[p].y = y
+                c.t.boxes[p].w = fmax(w - 2.0 * t.gap,0.0)
+            }
+            dy -= c.t.boxes[p].y
+            dx = 0.0
+            c.t.boxes[p].h = dy + rows[i].size
+        }
+        baseline[i] = or_else(baseline[i],fallback[i])
+        c.set_relative(r,w,ph)
+        c.t.boxes[r].x = dx + c.w[r].rx
+        c.t.boxes[r].y = dy + c.w[r].ry
+        c.t.boxes[r].w = fmax(w - 2.0 * t.gap,0.0)
+        c.t.boxes[r].h = rows[i].size
+        c.t.boxes[r].baseline = baseline[i]
+        if i == 0 { base = y + baseline[i] }
+        y += rows[i].size + t.vertical
+    }
+    for a in t.cells {
+        let x = a.b
+        let height = span_size(rows,a.row,a.rows)
+        // Shares of the cell's height are known only now, and count only where the page gave one.
+        if (!(c.st(b).height is .Auto) || c.st(x).height is .Len(.Px(_))) && (height != a.height || !(c.st(x).height is .Auto)) && wants_height(c,x) {
+            c.layout_box(x,a.width,height,true,w,std.f32.NAN)
+        }
+        // The row already accounts for the specified cell height.
+        // Align the natural contents within it, including percentage
+        // children that were resolved against the cell's content box.
+        let slot = c.w[x].measure
+        let content = if slot == NONE { a.height } else { c.measures[slot].content }
+        let free = fmax(height - content,0.0)
+        let offset = match c.st(x).valign {
+            .Middle => free / 2.0
+            .Bottom => free
+            .Baseline => fmax(baseline[a.row] - or_else(c.t.boxes[x].baseline,fmax(a.height,content)),0.0)
+            _ => 0.0
+        }
+        c.shift_contents(x,0.0,offset)
+        if offset != 0.0 && c.has(x,W_INLINE) { c.inline_bounds(x) }
+        // A later solve must not shift these same fragments twice.
+        if slot != NONE && (offset != 0.0 || height != a.height) { c.measures[slot].out = std.f32.NAN }
+        c.t.boxes[x].h = height
+        c.t.boxes[x].x = if c.tx(b).rtl { w - t.max[a.col].pos - a.width - t.gap } else { t.max[a.col].pos - t.gap }
+        c.set_relative(x,w,ph)
+        c.t.boxes[x].x += c.w[x].rx
+        c.t.boxes[x].y = c.w[x].ry
+        c.t.boxes[x].row = a.row
+        c.t.boxes[x].col = a.col
+        c.t.boxes[x].row_span = a.rows
+        c.t.boxes[x].col_span = a.cols
+    }
+    for r in t.rows {
+        let p = c.t.boxes[r].parent
+        if p != b && c.t.boxes[p].first == r {
+            c.set_relative(p,w,ph)
+            c.t.boxes[p].x += c.w[p].rx
+            c.t.boxes[p].y += c.w[p].ry
+        }
+    }
+    let left = c.left_edge(b) + t.gap
+    let start = top + t.vertical
+    let depth = fmax(0.0,y - start - t.vertical)
+    i = 0
+    while i < t.columns.len() {
+        let x = t.columns[i]
+        let p = c.t.boxes[x].parent
+        let from = i
+        while i < t.columns.len() && t.columns[i] == x { i += 1 }
+        let width:f32 = 0.0
+        let pos = left
+        if from < t.max.len() {
+            let last = t.max[std.num.min(i,t.max.len()) - 1]
+            width = last.pos + last.size - t.max[from].pos
+            pos = c.left_edge(b) + (if c.tx(b).rtl { w - t.max[from].pos - width } else { t.max[from].pos })
+        }
+        if p != b {
+            if from == 0 || c.t.boxes[t.columns[from - 1]].parent != p {
+                let end = i
+                while end < t.columns.len() && c.t.boxes[t.columns[end]].parent == p { end += 1 }
+                let group_left = pos
+                if c.tx(b).rtl && from < t.max.len() {
+                    let last = t.max[std.num.min(end,t.max.len()) - 1]
+                    group_left = c.left_edge(b) + w - last.pos - last.size
+                }
+                c.t.boxes[p].x = group_left
+                c.t.boxes[p].y = start
+                c.t.boxes[p].h = depth
+                c.t.boxes[p].w = 0.0
+            }
+            pos -= c.t.boxes[p].x
+            c.t.boxes[p].w = fmax(c.t.boxes[p].w,pos + width)
+        }
+        c.t.boxes[x].x = pos
+        c.t.boxes[x].y = if p == b { start } else { 0.0 }
+        c.t.boxes[x].w = width
+        c.t.boxes[x].h = if width > 0.0 { depth } else { 0.0 }
+    }
+    c.t.boxes[b].baseline = base
+    c.t.boxes[b].last_baseline = base
+    captions(mut c,t,b,w,y,true) - c.top_edge(b)
+}
+
+/// CSS collapsed borders are centred on the grid line. A hidden candidate wins
+/// even against a wider visible one. Paint handles colour, style and split edges.
+priv fn winner(a:f32,b:f32) -> f32 { if a < 0.0 || b < 0.0 { -1.0 } else { fmax(a,b) } }
+priv fn candidate(c:Ctx,s:css.Styles,b:u32,side:u64) -> f32 {
+    if c.has(b,W_ANON) { return 0.0 }
+    if s.pool[c.t.boxes[b].style].border[side].style is .Hidden { return -1.0 }
+    c.st(b).border[side] * 0.5
+}
+
+priv fn collapse_edges(mut c:Ctx,s:css.Styles,b:u32) {
+    let t = table_parts(mut c,b)
+    let cols = t.max.len().to_u32()
+    let rows = t.rows.len().to_u32()
+    let above:Vec<u32> = Vec.filled(t.max.len(),NONE)
+    let before:Vec<u32> = Vec.filled(t.rows.len(),NONE)
+    let outer:base.Edges = base.Edges { t:0.0,r:0.0,b:0.0,l:0.0 }
+    let edges:Vec<base.Edges> = []
+    for i in 0..t.cells.len().to_u32() {
+        let a = t.cells[i]
+        let x = a.b
+        let end = a.row + a.rows
+        let right = a.col + a.cols
+        let row = t.rows[a.row]
+        let bottom = t.rows[end - 1]
+        let top = winner(candidate(c,s,x,0),candidate(c,s,row,0))
+        let low = winner(candidate(c,s,x,2),candidate(c,s,bottom,2))
+        let l = candidate(c,s,x,3)
+        let r = candidate(c,s,x,1)
+        let group = c.t.boxes[row].parent
+        if group != b {
+            if c.t.boxes[group].first == row { top = winner(top,candidate(c,s,group,0)) }
+            if c.t.boxes[group].last == bottom { low = winner(low,candidate(c,s,group,2)) }
+            if a.col == 0 { l = winner(l,candidate(c,s,group,3)) }
+            if right == cols { r = winner(r,candidate(c,s,group,1)) }
+        }
+        // Row-group separators also cover slots with no cell on the
+        // other side. Carry them through pairwise cell conflict resolution.
+        if a.row > 0 {
+            let prev = c.t.boxes[t.rows[a.row - 1]].parent
+            if prev != b && prev != group { top = winner(top,candidate(c,s,prev,2)) }
+        }
+        if end < rows {
+            let next = c.t.boxes[t.rows[end]].parent
+            if next != b && next != group { low = winner(low,candidate(c,s,next,0)) }
+        }
+        for j in a.col..std.num.min(right,t.columns.len().to_u32()) {
+            let col = t.columns[j]
+            let parent = c.t.boxes[col].parent
+            if a.row == 0 { top = winner(top,candidate(c,s,col,0)) }
+            if end == rows { low = winner(low,candidate(c,s,col,2)) }
+            if parent != b {
+                if a.row == 0 { top = winner(top,candidate(c,s,parent,0)) }
+                if end == rows { low = winner(low,candidate(c,s,parent,2)) }
+                if j == a.col && (j == 0 || c.t.boxes[t.columns[j - 1]].parent != parent) { l = winner(l,candidate(c,s,parent,3)) }
+                if j + 1 == right && (right == t.columns.len() || c.t.boxes[t.columns[right]].parent != parent) { r = winner(r,candidate(c,s,parent,1)) }
+            }
+        }
+        if a.row == 0 { top = winner(top,candidate(c,s,b,0)) }
+        if end == rows { low = winner(low,candidate(c,s,b,2)) }
+        if a.col == 0 { l = winner(l,winner(candidate(c,s,row,3),candidate(c,s,b,3))) }
+        if right == cols { r = winner(r,winner(candidate(c,s,row,1),candidate(c,s,b,1))) }
+        if a.col < t.columns.len() { l = winner(l,candidate(c,s,t.columns[a.col],3)) }
+        if right <= t.columns.len() { r = winner(r,candidate(c,s,t.columns[right - 1],1)) }
+        let e = base.Edges { t:0.0,r:fmax(0.0,r),b:fmax(0.0,low),l:0.0 }
+        for j in a.col..right {
+            let k = above[j]
+            let w = top
+            if k != NONE && t.cells[k].row + t.cells[k].rows == a.row {
+                let other = candidate(c,s,t.cells[k].b,2)
+                w = winner(top,winner(other,candidate(c,s,t.rows[a.row - 1],2)))
+                if t.cells[k].cols == 1 { edges[k].b = fmax(0.0,w) } else { edges[k].b = fmax(edges[k].b,w) }
+            }
+            e.t = fmax(e.t,w)
+            above[j] = i
+        }
+        for j in a.row..end {
+            let k = before[j]
+            let w = l
+            if k != NONE && t.cells[k].col + t.cells[k].cols == a.col {
+                w = winner(l,candidate(c,s,t.cells[k].b,1))
+                if a.col <= t.columns.len() { w = winner(w,candidate(c,s,t.columns[a.col - 1],1)) }
+                if t.cells[k].rows == 1 { edges[k].r = fmax(0.0,w) } else { edges[k].r = fmax(edges[k].r,w) }
+            }
+            e.l = fmax(e.l,w)
+            before[j] = i
+        }
+        if a.row == 0 { outer.t = fmax(outer.t,e.t) }
+        if end == rows { outer.b = fmax(outer.b,e.b) }
+        if a.col == 0 { outer.l = fmax(outer.l,e.l) }
+        if right == cols { outer.r = fmax(outer.r,e.r) }
+        edges.push(e)
+    }
+    for i in 0..t.cells.len() {
+        let x = t.cells[i].b
+        c.t.boxes[x].border = edges[i]
+        c.set(x,W_COLLAPSED)
+    }
+    if !t.cells.is_empty() {
+        c.t.boxes[b].border = outer
+        c.set(b,W_COLLAPSED)
+    }
+}
+
+/// Cell slots remain logical in a vertical table. A row is a physical column
+/// whose width comes from cells' widths, not from their heights.
+priv fn vertical_rows(mut c:Ctx,t:Table) -> Vec<Track> {
+    let tracks:Vec<Track> = Vec.filled(t.rows.len(),Track {})
+    for pass in 0..2 {
+        for a in t.cells {
+            if (a.rows == 1) != (pass == 0) { continue }
+            let size = c.contribution(a.b)
+            contribute(mut tracks,a.row,a.rows,t.gap,size.1)
+        }
+    }
+    move tracks
+}
+
+
+priv fn vertical_table(mut c:Ctx,b:u32,t:Table,w:f32,h:f32) -> f32 {
+    let mode = c.tx(b).mode
+    let rl = mode is .VerticalRl | .SidewaysRl
+    let reverse = (c.tx(b).rtl && !c.has(b,W_UPRIGHT)) != (mode is .SidewaysLr)
+    let rows = vertical_rows(mut c,t)
+    let cols:Vec<Track> = Vec.filled(t.max.len(),Track {})
+    let _ = resolve_tracks(mut rows,t.gap,w - 2.0 * t.gap,.Stretch)
+    for pass in 0..2 {
+        for a in t.cells {
+            if (a.cols == 1) != (pass == 0) { continue }
+            let width = span_size(rows,a.row,a.rows)
+            let height = c.height_at(a.b,width,w,h)
+            contribute(mut cols,a.col,a.cols,t.vertical,height)
+        }
+    }
+    let height = fmax(h,table_sum(cols,t.vertical))
+    let _ = resolve_tracks(mut cols,t.vertical,height - 2.0 * t.vertical,.Stretch)
+    let left = c.left_edge(b) + t.gap
+    let top = c.top_edge(b) + t.vertical
+    let iw = fmax(w - 2.0 * t.gap,0.0)
+    let ih = fmax(height - 2.0 * t.vertical,0.0)
+    let i:u64 = 0
+    while i < rows.len() {
+        let p = c.t.boxes[t.rows[i]].parent
+        let first = i
+        while i < rows.len() && c.t.boxes[t.rows[i]].parent == p { i += 1 }
+        let size = span_size(rows,first.to_u32(),(i - first).to_u32())
+        let origin = if rl { iw - rows[first].pos - size } else { rows[first].pos }
+        if p != b {
+            c.t.boxes[p].x = left + origin
+            c.t.boxes[p].y = top
+            c.t.boxes[p].w = size
+            c.t.boxes[p].h = ih
+        }
+        for j in first..i {
+            let r = t.rows[j]
+            let pos = if rl { iw - rows[j].pos - rows[j].size } else { rows[j].pos }
+            c.t.boxes[r].x = if p == b { left + pos } else { pos - origin }
+            c.t.boxes[r].y = if p == b { top } else { 0.0 }
+            c.t.boxes[r].w = rows[j].size
+            c.t.boxes[r].h = ih
+        }
+    }
+    for a in t.cells {
+        let x = a.b
+        let cw = span_size(rows,a.row,a.rows)
+        let ch = span_size(cols,a.col,a.cols)
+        c.layout_box(x,cw,ch,true,w,h)
+        c.t.boxes[x].x = if rl { rows[a.row].size - cw } else { 0.0 }
+        c.t.boxes[x].y = if reverse { ih - cols[a.col].pos - ch } else { cols[a.col].pos }
+        c.t.boxes[x].row = a.row
+        c.t.boxes[x].col = a.col
+        c.t.boxes[x].row_span = a.rows
+        c.t.boxes[x].col_span = a.cols
+    }
+    i = 0
+    let n = std.num.min(cols.len(),t.columns.len())
+    while i < n {
+        let x = t.columns[i]
+        let p = c.t.boxes[x].parent
+        let first = i
+        while i < n && t.columns[i] == x { i += 1 }
+        let size = span_size(cols,first.to_u32(),(i - first).to_u32())
+        let pos = if reverse { ih - cols[first].pos - size } else { cols[first].pos }
+        if p != b && (first == 0 || c.t.boxes[t.columns[first - 1]].parent != p) {
+            let end = i
+            while end < n && c.t.boxes[t.columns[end]].parent == p { end += 1 }
+            let size_group = span_size(cols,first.to_u32(),(end - first).to_u32())
+            c.t.boxes[p].x = left
+            c.t.boxes[p].y = top + (if reverse { ih - cols[first].pos - size_group } else { cols[first].pos })
+            c.t.boxes[p].w = iw
+            c.t.boxes[p].h = size_group
+        }
+        c.t.boxes[x].x = if p == b { left } else { 0.0 }
+        c.t.boxes[x].y = if p == b { top + pos } else { top + pos - c.t.boxes[p].y }
+        c.t.boxes[x].w = iw
+        c.t.boxes[x].h = size
+    }
+    c.t.boxes[b].baseline = std.f32.NAN
+    c.t.boxes[b].last_baseline = std.f32.NAN
+    height
+}

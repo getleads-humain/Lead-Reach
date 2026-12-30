@@ -1,0 +1,23 @@
+namespace raster
+
+test "wide blurs retain the position and coverage of an off-center shape on an odd surface" {
+    let c = Canvas.new(513,349)
+    c.fill_rect(rect(127.0,97.0,260.0,153.0),RED)
+    let b = c.finish()
+    let exact = b.clone()
+    blur_bytes(mut exact.px,513,349,4,50.0,50.0)
+    assert wide_blur(mut b,50.0,50.0)
+    assert b.w == 513 && b.h == 349
+    for i in 0..b.px.len() {
+        let d = b.px[i].to_i32()-exact.px[i].to_i32()
+        assert d >= -4 && d <= 4
+    }
+    assert at(b,260,175).3 > 190 && at(b,50,175).3 < 26
+}
+
+test "partial edge tiles keep their share of transparent samples" {
+    let b = Bitmap { w:17,h:16,px:Vec.filled(17*16*4,255) }
+    let sm = reduced_plane(b,16)
+    assert at(sm,0,0) == (255,255,255,255)
+    assert at(sm,1,0) == (16,16,16,16)
+}

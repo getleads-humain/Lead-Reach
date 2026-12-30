@@ -1,0 +1,23 @@
+namespace app
+
+test "cookie replication retains independent writes and carries scoped removals" {
+    let a = net.Cookie { name:"a",value:"one",domain:"site.test" }
+    let b = net.Cookie { name:"b",value:"two",domain:"site.test" }
+    let all = net.merge_cookie_changes([a.clone()],[b.clone()],100)
+    assert all == [a.clone(),b.clone()]
+    a.expires = .Some(0)
+    let removed = cookies_of(std.json.Value.parse(cookies_json([a]))?)
+    assert net.merge_cookie_changes(move all,removed,100) == [b]
+}
+
+test "cookie replication applies the domain limit to the combined writes from two tabs" {
+    let first: Vec<net.Cookie> = []
+    let second: Vec<net.Cookie> = []
+    for i in 0..100 {
+        first.push(net.Cookie { name:"a$i",value:"one",domain:"site.test" })
+        second.push(net.Cookie { name:"b$i",value:"two",domain:"site.test" })
+    }
+    let all = net.merge_cookie_changes(move first,second,100)
+    assert all.len() == 180
+    assert all[0].name == "a20" && all[179].name == "b99"
+}

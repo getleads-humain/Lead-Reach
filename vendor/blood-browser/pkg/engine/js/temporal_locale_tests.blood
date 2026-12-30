@@ -1,0 +1,16 @@
+namespace js
+
+test "Temporal locale formatting distinguishes instants from wall clocks" {
+    verify_script("let p=Temporal.PlainDate.from('2011-12-30');p.toLocaleString('en-US',{timeZone:'Pacific/Apia'})", "12/30/2011")?
+    verify_script("let t=Temporal.PlainTime.from('23:10:01');t.toLocaleString('en-US',{timeZone:'+03:00',hourCycle:'h23'})", "23:10:01")?
+    verify_script("let t=Temporal.Instant.from('2025-01-01T23:10Z');t.toLocaleString('en-US',{timeZone:'+03:00',hourCycle:'h23'})", "1/2/2025, 02:10:00")?
+    verify_script("try{new Temporal.PlainDate(2000,1,1).toLocaleString('en',{timeStyle:'short'})}catch(e){e.name}", "TypeError")?
+    verify_script("try{new Temporal.PlainDateTime(2000,1,1).toLocaleString('en',{timeZone:'not-a-zone'})}catch(e){e.name}", "RangeError")?
+}
+
+test "Temporal Plain locale strings filter opposite components and synthetic zone names" {
+    verify_script("let p=new Temporal.PlainTime(13,5);p.toLocaleString('en-US',{hour:'numeric',year:'numeric',timeZone:'+03:00',timeZoneName:'shortOffset'})===p.toLocaleString('en-US',{hour:'numeric'})", "true")?
+    verify_script("let p=new Temporal.PlainDate(2025,3,4);p.toLocaleString('en-US',{year:'numeric',hour:'numeric'})", "2025")?
+    verify_script("try{new Temporal.PlainTime().toLocaleString('en-US',{year:'numeric'})}catch(e){e.name}", "TypeError")?
+    verify_script("try{new Temporal.PlainTime().toLocaleString('en-US',{dateStyle:'long',timeStyle:'short'})}catch(e){e.name}", "TypeError")?
+}

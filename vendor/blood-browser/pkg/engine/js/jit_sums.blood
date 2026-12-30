@@ -1,0 +1,169 @@
+/// Exact arithmetic and validated input views shared by the execution tiers.
+namespace js
+
+/// A tree of signed additions with each temporary consumed exactly
+/// once. The total and intermediate sums may never be negated. Only
+/// the fixed-point-exact path can distribute the induction variable.
+priv fn additive(k: Kernel) -> bool {
+    let uses = 0u32
+    let used = 0u32
+    for i in 0u32..k.length {
+        let w = k.ops[i]
+        if w & 255 > 1 { return false }
+        let x = (w >> 8) & 255
+        let y = w >> 16
+        if w & 1 != 0 && (y == 0 || (y >= 11 && y < 128)) { return false }
+        for r in [x, y] {
+            if r == 0 { uses += 1 }
+            if r >= 11 && r < 128 {
+                if r >= 11+i { return false }
+                let bit = 1u32 << (r-11)
+                if used & bit != 0 { return false }
+                used |= bit
+            }
+        }
+    }
+    uses == 1 && k.length != 0 && used == (1u32 << (k.length-1))-1
+}
+
+/// Guard and reduce together. An accessor, deleted element, prototype
+/// lookup or non-integer produces a miss, never a partial sum.
+@overflow(wrap)
+priv fn sum_words(words: [u64], mask: u32 = 0) -> i64 {
+    let check = 0u64
+    // Bias signed payloads to unsigned by toggling their sign bit.
+    // The tags and bias cancel modulo 2^64. Only accept that sum if
+    // every high word was the integer tag and the exact sum fits i64
+    // (at most BATCH signed int32 values).
+    let total = 0u64
+    let flip = (mask ^ 0x8000_0000).to_u64()
+    for bits in words {
+        check |= bits ^ INT_BITS
+        total += bits ^ flip
+    }
+    if check >> 32 != 0 { return std.i64.MAX }
+    (total - words.len()*(INT_BITS | 0x8000_0000)).to_i64()
+}
+
+/// Accept only integer views of fixed, unshared buffers. No address
+/// is kept across a call, detach, or safepoint. The byte span and
+/// actual length are rechecked every time, independently of the bound.
+priv fn fixed_integer_view(rt: Runtime, array: Value) -> bool {
+    let buffer = rt.hidden(array, 0)
+    rt.hidden(array, 3).ix() <= 6 && rt.hidden(buffer, 2) == FALSE &&
+        rt.hidden(buffer, 1).is_undefined() && rt.hidden(array, 2).is_int()
+}
+
+priv fn typed_sum(rt: Runtime, array: Value, first: u32, n: u32, mask: u32) -> i64 {
+    if !fixed_integer_view(rt, array) { return std.i64.MAX }
+    let .Some(span) = view_span(rt, array) else { return std.i64.MAX }
+    let kind = rt.hidden(array, 3).ix()
+    let width = WIDTHS[kind]
+    if first.to_u64()+n.to_u64() > span.bytes/width { return std.i64.MAX }
+    let at = span.off + first.to_u64()*width
+    let xs = rt.buffers[span.index][at..at+n.to_u64()*width]
+    let total = 0i64
+    let high = 0u32
+    for i in 0..n.to_u64() {
+        let v = match kind {
+            0 => xs[i].to_i8().to_i32().to_u32()
+            1 | 2 => xs[i].to_u32()
+            3 => std.bytes.load_u16_le(xs, 2*i).to_i16().to_i32().to_u32()
+            4 => std.bytes.load_u16_le(xs, 2*i).to_u32()
+            _ => std.bytes.load_u32_le(xs, 4*i)
+        }
+        high |= v
+        total += (v^mask).to_i32().to_i64()
+    }
+    if kind == 6 && high >= 0x8000_0000 { return std.i64.MAX }
+    total
+}
+
+priv fn sum_items(rt: Runtime, k: Kernel, array: Value, first: u32, n: u32, mask: u32) -> i64 {
+    if k.descending && first < n-1 { return std.i64.MAX }
+    let at = if k.descending { first-(n-1) } else { first }
+    if k.guard == 0 && k.field == NIL && rt.class_of(array) == CLASS_TYPED_ARRAY {
+        return typed_sum(rt, array, at, n, mask)
+    }
+    if rt.class_of(array) != CLASS_ARRAY { return std.i64.MAX }
+    let list = rt.elems(array.ix())
+    if at >= rt.list_cap(list) || n > rt.list_cap(list)-at { return std.i64.MAX }
+    let begin = list.to_u64()+1+at.to_u64()
+    let items = rt.heap[begin..begin+n.to_u64()]
+    if k.guard != 0 {
+        let limit = (k.guard>>8).to_f64()
+        let total = 0i64
+        for word in items {
+            let v = Value { bits:word }
+            if !v.is_int() || numeric(k.guard&255,v.as_num(),limit) != FALSE { return std.i64.MAX }
+            total += v.as_int().to_i64()
+        }
+        return total
+    }
+    if k.field == NIL { return sum_words(items, mask) }
+    let total = 0i64
+    for bits in items {
+        let slot = projected_slot(rt, Value { bits }, k)
+        if slot == 0 { return std.i64.MAX }
+        let value = rt.val(slot)
+        if !value.is_int() { return std.i64.MAX }
+        total += value.as_int().to_i64()
+    }
+    total
+}
+
+priv fn fold_add(rt: Runtime, frame: Frame, k: Kernel, first: i32, step: i32, n: u32, acc: Value) -> Value {
+    // At most 21 signed-32 terms per turn and 4096 turns. Even
+    // including the initial value, every partial sum must be exact.
+    if !acc.is_number() { return EMPTY }
+    let scale: i64 = if k.constant { 16 } else { 1 }
+    let number = acc.as_num()*scale.to_f64()
+    if number.to_bits() == 0x8000_0000_0000_0000 || !number.is_finite() || number < -4503599627370496.0 || number > 4503599627370496.0 { return EMPTY }
+    let total = number.to_i64()
+    if total.to_f64() != number { return EMPTY }
+    let count = n.to_i64()
+    let sums: [i64; 11] = [0; 11]
+    let mask = 0u32
+    if k.xor_input != NIL {
+        if k.xor_input >= 128 { mask = k.xor_input-128 }
+        else {
+            let v = kernel_input(rt, frame, k.inputs[k.xor_input-3])
+            if !v.is_int() { return EMPTY }
+            mask = v.ix()
+        }
+    }
+    sums[1] = (count*first.to_i64() + step.to_i64()*(count*(count-1)/2))*scale
+    for i in 0u32..k.count {
+        let v = kernel_input(rt, frame, k.inputs[i])
+        if i+3 == k.callee || i+3 == k.dynamic { continue }
+        if i+3 == k.array {
+            sums[2] = sum_items(rt, k, v, first.to_u32(), n, mask)
+            if sums[2] == std.i64.MAX { return EMPTY }
+            sums[2] *= scale
+        } else if v.is_int() {
+            sums[i+3] = v.as_int().to_i64()*count*scale
+        } else {
+            if !v.is_number() { return EMPTY }
+            let x = v.as_num()
+            if !x.is_finite() || x.abs() > 2147483648.0 || x.to_bits() == 0x8000_0000_0000_0000 { return EMPTY }
+            let scaled = x * scale.to_f64()
+            if scaled.to_i64().to_f64() != scaled { return EMPTY }
+            sums[i+3] = scaled.to_i64()*count
+        }
+    }
+    if k.xor_input != NIL { return Value.num((total+sums[2]).to_f64()) }
+    total_sum(k, sums, count, total, scale)
+}
+
+priv fn total_sum(k: Kernel, sums: [i64; 11], count: i64, initial: i64, scale: i64 = 1) -> Value {
+    let total = initial
+    for i in 0u32..k.length {
+        let op = k.ops[i]
+        let x = (op >> 8) & 255
+        let y = op >> 16
+        if x < 11 { total += sums[x] } else if x >= 128 { total += (x-128).to_i64()*count*scale }
+        let add = if y < 11 { sums[y] } else if y >= 128 { (y-128).to_i64()*count*scale } else { 0i64 }
+        total += if op & 1 == 0 { add } else { -add }
+    }
+    Value.num(total.to_f64()/scale.to_f64())
+}

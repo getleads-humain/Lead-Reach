@@ -1,0 +1,174 @@
+namespace web
+
+priv const STORAGE_BYTES: u64 = 5 * 1024 * 1024
+
+/// One area per origin and kind. Never persist data in a process-wide cache.
+pub struct Storage { pub area: u32 = 0 }
+priv struct StorageData {
+    /// Upper bound on the prefix containing front-confirmed insertions.
+    priv confirmed: u64 = 0
+    priv items: Map<str, str> = Map.new()
+    priv bytes: u64 = 0
+}
+priv struct StorageArea { origin: str, session: bool, data: StorageData, file: str = "", dirty: bool = false }
+
+priv fn storage_area(mut rt: js.Runtime, session: bool) -> Handle fails { js.Throw } {
+    let origin = WindowOrWorkerGlobalScope_origin(rt)
+    if origin == "null" { fail win_error(mut rt, "SecurityError", "Storage unavailable on opaque origin") }
+    let index = rt.host.platform.areas.len().to_u32()
+    for i in 0u32..index {
+        let area: view StorageArea = rt.host.platform.areas[i]
+        if area.session == session && area.origin == origin { index = i; break }
+    }
+    if rt.host.platform.realm.stores.lookup(index) is .Some(h) { return h }
+    if index == rt.host.platform.areas.len() {
+        let file = if session { "" } else { storage_file(rt.host.platform.session_name, origin) }
+        let data = storage_load(mut rt.host, file)
+        rt.host.platform.areas.push(StorageArea { origin: move origin, session, file: move file, data: move data })
+    }
+    let slot = add_storage(mut rt, Storage { area: index })
+    let v = wrap_storage(mut rt, slot)
+    let _ = rt.root(v)
+    rt.host.platform.realm.stores.insert(index, slot)
+    slot
+}
+pub fn Window_local_storage(mut rt: js.Runtime) -> Handle fails { js.Throw } { storage_area(mut rt, false)? }
+pub fn Window_session_storage(mut rt: js.Runtime) -> Handle fails { js.Throw } { storage_area(mut rt, true)? }
+pub fn Storage_length(rt: js.Runtime, this: Handle) -> u32 { rt.host.platform.areas[rt.host.slots.storage.at[this.ix].area].data.items.len().to_u32() }
+pub fn Storage_key(mut rt: js.Runtime, this: Handle, i: u32) -> js.Value {
+    let keys = rt.host.platform.areas[rt.host.slots.storage.at[this.ix].area].data.items.keys_view()
+    if i >= keys.len() { return js.NULL }
+    let text = keys[i].clone()
+    storage_js(mut rt, text)
+}
+pub fn Storage_named_get(mut rt: js.Runtime, this: Handle, key: str) -> js.Value {
+    let .Some(s) = rt.host.platform.areas[rt.host.slots.storage.at[this.ix].area].data.items.lookup(key) else { return js.EMPTY }
+    storage_js(mut rt, s)
+}
+pub fn Storage_get_item(mut rt: js.Runtime, this: Handle, k: js.Value) -> js.Value fails { js.Throw } {
+    let key = storage_text(mut rt, k)?
+    let result = Storage_named_get(mut rt, this, key)
+    if result == js.EMPTY { js.NULL } else { result }
+}
+pub fn Storage_set_item(mut rt: js.Runtime, this: Handle, k: js.Value, v: js.Value) fails { js.Throw } {
+    let key = storage_text(mut rt, k)?
+    Storage_named_set(mut rt, this, key, v)?
+}
+pub fn Storage_remove_item(mut rt: js.Runtime, this: Handle, k: js.Value) fails { js.Throw } {
+    let key = storage_text(mut rt, k)?
+    Storage_named_delete(mut rt, this, key)
+}
+pub fn Storage_named_keys(rt: js.Runtime, this: Handle) -> Vec<str> { rt.host.platform.areas[rt.host.slots.storage.at[this.ix].area].data.items.keys() }
+
+priv fn storage_size(s: str) -> u64 {
+    if s.starts_with(STORAGE_TAG) && storage_wide(s) is .Some(bytes) { return bytes.len() }
+    let size: u64 = 0
+    for ch in s.chars() { size += if ch >= 65536 { 4 } else { 2 } }
+    size
+}
+
+pub fn Storage_named_set(mut rt: js.Runtime, this: Handle, key: str, v: js.Value) fails { js.Throw } {
+    let value = storage_text(mut rt, v)?
+    let used = rt.host.platform.areas[rt.host.slots.storage.at[this.ix].area].data.bytes
+    if rt.host.platform.areas[rt.host.slots.storage.at[this.ix].area].data.items.get_view(key) is .Some(old) {
+        if old == value { return }
+        used -= storage_size(old)
+    } else { used += storage_size(key) }
+    used += storage_size(value)
+    if used > STORAGE_BYTES { fail win_error(mut rt, "QuotaExceededError", "Storage quota exceeded") }
+    let index = rt.host.slots.storage.at[this.ix].area
+    if rt.host.documents() > 1 || rt.host.platform.observe_storage || rt.host.tools.on {
+        let old = rt.host.platform.areas[index].data.items.lookup(key)
+        storage_changed(mut rt.host, index, .Some(base.own(key)), old, .Some(value.clone()))
+    } else { storage_dirty(mut rt.host, index) }
+    rt.host.platform.areas[index].data.items.insert(base.own(key), move value)
+    rt.host.platform.areas[rt.host.slots.storage.at[this.ix].area].data.bytes = used
+}
+pub fn Storage_named_delete(mut rt: js.Runtime, this: Handle, key: str) {
+    if rt.host.platform.areas[rt.host.slots.storage.at[this.ix].area].data.items.shift_remove(key) is .Some(old) {
+        rt.host.platform.areas[rt.host.slots.storage.at[this.ix].area].data.bytes -= storage_size(key) + storage_size(old)
+        let index = rt.host.slots.storage.at[this.ix].area
+        storage_changed(mut rt.host, index, .Some(base.own(key)), .Some(old.clone()), .None)
+    }
+}
+pub fn Storage_clear(mut rt: js.Runtime, this: Handle) {
+    let index = rt.host.slots.storage.at[this.ix].area
+    if rt.host.platform.areas[index].data.items.is_empty() { return }
+    rt.host.platform.areas[index].data = StorageData {}
+    storage_changed(mut rt.host, index, .None, .None, .None)
+}
+
+/// Mark the area for optional profile persistence.
+priv fn storage_dirty(mut h: Host, area: u32) {
+    h.platform.areas[area].dirty = true
+}
+
+/// The `localStorage` of an origin, and its replacement by what another page made of it.
+pub fn Host.local_storage(h: Host, origin: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for a in h.platform.areas {
+        if !a.session && a.origin == origin { a.data.items.for_each { k, v => out.push((k.clone(), v.clone())) } }
+    }
+    out
+}
+
+pub fn Host.set_local_storage(mut h: Host, origin: str, items: Vec<(str, str)>) {
+    let data = StorageData {}
+    for i in 0..items.len() {
+        data.bytes += storage_size(items[i].0) + storage_size(items[i].1)
+        data.items.insert(items[i].0.clone(), items[i].1.clone())
+    }
+    for i in 0..h.platform.areas.len() {
+        if !h.platform.areas[i].session && h.platform.areas[i].origin == origin { h.platform.areas[i].data = move data; return }
+    }
+    h.platform.areas.push(StorageArea { origin: base.own(origin), session: false, data: move data })
+}
+
+/// Preserve all unrelated responses in FIFO order, including events for
+/// pending page resources. An offline test realm has no cookie authority.
+priv fn cookies(mut h: Host, line: str) -> str {
+    if h.io.waker.is_none() { return "" }
+    let id = h.io.fresh_id()
+    let top = request_client(h,frame_top(h,h.at))
+    let above = frames_between(h, h.at)
+    h.io.send(.Cookie { id, url: h.doc.url.clone(), set: base.own(line), top, above })
+    let stop = std.num.min(h.deadline, now() + 2_000_000_000)
+    loop {
+        let .Some(e) = h.io.next_until(stop) else { return "" }
+        if e is .CookieBatch(batch) { h.drain_cookie_batches(); h.publish_cookie_batch(batch); continue }
+        if e is .Cookies { id: req, text } && req.raw == id.raw { return text.clone() }
+        h.backlog.push(move e)
+    }
+}
+/// Why script cannot access `document.cookie` in this document, `None` when it can.
+priv fn cookie_access_error(rt: js.Runtime, verb: str, preposition: str) -> Option<str> {
+    if rt.host.view.opaque_origin {
+        return .Some("Failed to $verb the 'cookie' property $preposition 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.")
+    }
+    if WindowOrWorkerGlobalScope_origin(rt) == "null" {
+        if rt.host.doc.url.starts_with("data:") {
+            return .Some("Failed to $verb the 'cookie' property $preposition 'Document': Cookies are disabled inside 'data:' URLs.")
+        }
+        if !rt.host.doc.url.starts_with("file:") {
+            return .Some("Failed to $verb the 'cookie' property $preposition 'Document': Access is denied for this document.")
+        }
+    }
+    .None
+}
+pub fn Document_cookie(mut rt: js.Runtime) -> str fails { js.Throw } {
+    if cookie_access_error(rt, "read", "from") is .Some(why) { fail win_error(mut rt, "SecurityError", why) }
+    if rt.host.tools.no_cookies { "" } else { cookies(mut rt.host, "") }
+}
+pub fn Document_set_cookie(mut rt: js.Runtime, value: str) fails { js.Throw } {
+    if cookie_access_error(rt, "set", "on") is .Some(why) { fail win_error(mut rt, "SecurityError", why) }
+    if rt.host.tools.no_cookies { return }
+    let heard = cookies_heard(rt)
+    let before = if heard { cookies(mut rt.host, "") } else { "" }
+    let _ = cookies(mut rt.host, value)
+    rt.host.tools.cookies_dirty = true
+    if heard {
+        let after = cookies(mut rt.host, "")
+        let store = win_object(mut rt, CLS_COOKIE_STORE)
+        cookies_changed(mut rt, store, before, after)
+    }
+}

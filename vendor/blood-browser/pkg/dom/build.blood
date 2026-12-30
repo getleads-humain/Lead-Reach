@@ -1,0 +1,153 @@
+namespace dom
+
+// Building blocks for the parsers, which hold their attributes and text already.
+
+/// The HTML parser has this element on its stack of open elements. Cleared when it is closed.
+pub const F_PARSER_OPEN: u32 = 0x8000_0000
+
+/// Shadow roots only: what `attachShadow` or a `<template shadowrootmode>` asked for.
+pub const F_SHADOW_DELEGATES_FOCUS: u32 = 2048
+pub const F_SHADOW_SERIALIZABLE: u32 = 4096
+pub const F_SHADOW_CLONABLE: u32 = 8192
+pub const F_SHADOW_MANUAL_SLOTS: u32 = 16384
+pub const F_SHADOW_DECLARATIVE: u32 = 32768
+/// A parser-created node awaiting registry initialization. The serializer
+/// marker on shadow roots survives initialization with a scoped registry.
+pub const F_NULL_REGISTRY: u32 = 0x1000_0000
+pub const F_REGISTRY_MARK: u32 = 0x400_0000
+
+/// An element with its attributes, which are taken over as they are: the caller has made sure that
+/// no name comes twice. It has no parent yet and nothing is logged.
+pub fn Document.create_element_with(mut d: Document, name: base.Atom, ns: Ns, prefix: base.Atom, move attrs: Vec<Attr>) -> base.NodeId {
+    let classes: Vec<base.Atom> = []
+    let has_id_or_name = false
+    for i in 0..attrs.len() {
+        if attrs[i].ns is .None {
+            let k = attrs[i].name
+            if k == base.atom.CLASS {
+                classes = cached_tokens(mut d, attrs[i].value)
+            } else if k == base.atom.ID || k == base.atom.NAME {
+                has_id_or_name = true
+            }
+        }
+    }
+    let id = add(mut d, Node { kind: .Element, ns, name, prefix, attrs: move attrs, classes: move classes })
+    if ns is .Html {
+        if name == base.atom.SELECTEDCONTENT { d.has_selected_content = true }
+        else if name == base.atom.TEMPLATE {
+            let c = add(mut d, Node { kind: .Fragment, host: id })
+            d.nodes[id.ix].content = c
+        }
+    }
+    if has_id_or_name {
+        let n_attrs = d.nodes[id.ix].attrs.len()
+        for i in 0..n_attrs {
+            if d.nodes[id.ix].attrs[i].ns is .None {
+                let k = d.nodes[id.ix].attrs[i].name
+                if k == base.atom.ID {
+                    let v = d.nodes[id.ix].attrs[i].value.clone()
+                    let a = d.atoms.intern(v)
+                    reindex_id(mut d, id, a)
+                    if !v.is_empty() { let _ = d.names.insert(a.ix) }
+                } else if k == base.atom.NAME {
+                    let v = d.nodes[id.ix].attrs[i].value.clone()
+                    if !v.is_empty() {
+                        let a = d.atoms.intern(v)
+                        let _ = d.names.insert(a.ix)
+                    }
+                }
+            }
+        }
+    }
+    id
+}
+
+priv const KEPT_TEXT: u64 = 65536
+
+/// Add to the end of a text node.
+pub fn Document.append_text(mut d: Document, n: base.NodeId, text: str) {
+    if d.log_mutations {
+        // A parser adds a long script in a thousand pieces. A copy of all that came before with each of them took
+        // gigabytes, so an observer that asks for the old value of such a text gets an empty one.
+        let old = if d.nodes[n.ix].text.len() > KEPT_TEXT { "" } else { base.own(d.nodes[n.ix].text) }
+        d.changes.push(.Text { target: n, old: move old })
+        changed_at(mut d, n, PLACE_TEXT)
+    }
+    d.nodes[n.ix].text.push(text)
+    d.version += 1
+}
+
+pub fn Document.create_pi(mut d: Document, target: str, data: str) -> base.NodeId {
+    let a = d.atoms.intern(target)
+    add(mut d, Node { kind: .ProcessingInstruction, name: a, text: base.own(data) })
+}
+
+pub fn Document.create_cdata(mut d: Document, text: str) -> base.NodeId {
+    add(mut d, Node { kind: .CData, text: base.own(text) })
+}
+
+/// Give `host` a shadow root with these `F_SHADOW_*` flags. The caller has checked that it may
+/// have one and has none.
+pub fn Document.create_shadow(mut d: Document, host: base.NodeId, flags: u32) -> base.NodeId {
+    let s = add(mut d, Node { kind: .Fragment, host, flags: flags | F_SHADOW_ROOT })
+    d.nodes[host.ix].shadow = s
+    d.shadows += 1
+    d.note_state(host)
+    s
+}
+
+test "elements built with attributes have their id and classes" {
+    let d = Document.new()
+    let k = d.atoms.intern("k")
+    let n = d.create_element_with(base.atom.DIV, .Html, base.NO_ATOM, [
+        Attr { name: base.atom.ID, value: "a" }, Attr { name: k, value: "v" }, Attr { name: base.atom.CLASS, value: "x y x" }
+    ])
+    let a = d.atoms.intern("a")
+    assert d.at(n).id == a && d.at(n).classes.len() == 2
+    assert (d.attr(n, k) ?? "") == "v"
+}
+
+/// Insert a freshly created, unparented non-fragment node `n` into `parent` before `before` (or last).
+@inline
+pub fn Document.insert_new(mut d: Document, parent: base.NodeId, n: base.NodeId, before: base.NodeId) {
+    if before.is_none() {
+        let prev = d.nodes[parent.ix].last
+        if d.nodes[parent.ix].name == base.atom.STYLE { d.style_edits += 1 }
+        d.nodes[n.ix].parent = parent
+        d.nodes[n.ix].prev = prev
+        if prev.is_some() { d.nodes[prev.ix].next = n } else { d.nodes[parent.ix].first = n }
+        d.nodes[parent.ix].last = n
+        d.nodes[parent.ix].kids += 1
+        d.version += 1
+        d.shape += 1
+        if d.nodes[n.ix].kind is .Element { d.elements += 1 }
+        if d.log_mutations { d.changes.push(.Children { target: parent, added: [n], removed: [], prev, next: base.NO_NODE }); changed_at(mut d, parent, PLACE_CHILDREN) }
+        return
+    }
+    let prev = d.nodes[before.ix].prev
+    if d.nodes[parent.ix].name == base.atom.STYLE { d.style_edits += 1 }
+    d.nodes[n.ix].parent = parent
+    d.nodes[n.ix].prev = prev
+    d.nodes[n.ix].next = before
+    if prev.is_some() { d.nodes[prev.ix].next = n } else { d.nodes[parent.ix].first = n }
+    d.nodes[before.ix].prev = n
+    d.nodes[parent.ix].kids += 1
+    d.version += 1
+    d.shape += 1
+    if d.nodes[n.ix].kind is .Element { d.elements += 1 }
+    if d.log_mutations { d.changes.push(.Children { target: parent, added: [n], removed: [], prev, next: before }); changed_at(mut d, parent, PLACE_CHILDREN) }
+}
+
+/// Registry of an element, document or shadow root. Template contents
+/// are inert. The global registry is 0 and an explicit null is MAX.
+pub fn Document.registry(d: Document, n: base.NodeId) -> u32 {
+    if !d.registries.is_empty() {
+        if d.registries.lookup(n.ix) is .Some(id) { return id }
+    }
+    let node: view Node = d.nodes[n.ix]
+    if node.flags & F_NULL_REGISTRY != 0 { return std.u32.MAX }
+    if node.kind is .Fragment && node.host.is_some() && node.flags & F_SHADOW_ROOT == 0 { return std.u32.MAX }
+    let owner = if node.kind is .Document { n } else { node.owner }
+    if owner == PAGE { return 0 }
+    if !d.registries.is_empty() { d.registries.lookup(owner.ix) ?? std.u32.MAX } else { std.u32.MAX }
+}

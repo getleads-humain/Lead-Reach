@@ -1,0 +1,309 @@
+namespace web
+
+/// Captured by the loader, which cannot allocate JS objects or call observers.
+/// A realm drains its queue at task boundaries and on timeline reads.
+priv struct ResourceClock {
+    url: str = ""
+    initiator: str = ""
+    start: f64 = 0.0
+    response: f64 = 0.0
+    finish: f64 = 0.0
+    protocol: str = ""
+    server: str = ""
+    status: u16 = 0
+    redirected: bool = false
+    opaque: bool = true
+    bytes: u64 = 0
+    encoded: Option<u64> = .None
+}
+priv struct ResourceBuffer {
+    loading: Map<u64, ResourceClock> = Map.new()
+    pending: Vec<ResourceClock> = []
+    limit: u32 = 250
+    count: u32 = 0
+    full: bool = false
+    /// The visibility entry is on the timeline.
+    shown: bool = false
+    /// `paint` entries: when there first was something to draw, and whether the entries are made.
+    paint_at: f64 = 0.0
+    painted: bool = false
+    /// win_vitals.blood: tasks that took long and weren't told yet; whether somebody asks for the largest thing on
+    /// the page, how large it was, and whether a person has done something since.
+    long_tasks: Vec<(f64, f64)> = []
+    largest_wanted: bool = false
+    largest: f64 = 0.0
+    largest_version: u64 = 0
+    touched: bool = false
+    interaction: u64 = 0
+    nav: ResourceClock = ResourceClock {}
+    nav_handle: Handle = NO_HANDLE
+    interactive: f64 = 0.0
+    complete: f64 = 0.0
+    content_start: f64 = 0.0
+    content_end: f64 = 0.0
+    load_start: f64 = 0.0
+    load_end: f64 = 0.0
+}
+
+priv fn elapsed_ms(h: Host) -> f64 { (h.page_now().saturating_sub(performance_epoch(h))).to_f64() / 1000000.0 }
+priv fn timing_request(h: Host, req: net.Request) -> ResourceClock {
+    if !h.o.scripts { return ResourceClock {} }
+    let kind = match req.dest {
+        .Document | .Frame => "navigation"
+        .Script => "script"
+        .Image => if req.from_css { "css" } else { "img" }
+        .Style => "link"
+        .Font => "css"
+        .Fetch => "fetch"
+        .Xhr => "xmlhttprequest"
+        _ => "other"
+    }
+    ResourceClock { initiator: kind, url: strip_fragment(req.url), start: elapsed_ms(h) }
+}
+/// Install a control-navigation clock after its replacement document exists.
+/// `start_ns` was sampled when the request was created, before the old realm left.
+pub fn Host.timing_control_navigation(mut h: Host, id: u64, req: net.Request, start_ns: u64) {
+    let clock = timing_request(h, req)
+    if !clock.initiator.is_empty() {
+        h.platform.realm.epoch = start_ns
+        clock.start = 0.0
+    }
+    timing_start(mut h, id, move clock)
+}
+
+priv fn timing_start(mut h: Host, id: u64, move clock: ResourceClock) {
+    if clock.initiator.is_empty() { return }
+    if clock.initiator == "navigation" { h.platform.realm.timing.nav = clock.clone() }
+    h.platform.realm.timing.loading.insert(id, move clock)
+}
+priv fn timing_event(mut h: Host, id: u64, doc: u32, event: net.Event) {
+    if !h.o.scripts { return }
+    let old = h.at
+    h.enter(doc)
+    defer { h.enter(old) }
+    let .Some(rec) = h.platform.realm.timing.loading.remove(id) else { return }
+    let clock = rec.clone()
+    let last = event is .Done | .Failed
+    if event is .Head { head, .. } {
+        clock.response = elapsed_ms(h)
+        clock.opaque = head.opaque || (clock.initiator != "navigation" && (head.cors || fetch_origin(head.url) != doc_location_origin(h.doc) || fetch_origin(clock.url) != doc_location_origin(h.doc)))
+        if !head.opaque && !h.view.opaque_origin && clock.opaque && timing_allowed(head, doc_location_origin(h.doc)) { clock.opaque = false }
+        if !clock.opaque {
+            // Data/Done carry decoded bytes. Only trust a length for a
+            // coded response that can actually carry a body.
+            if head.status != 204 && head.status != 304 && !header(head,"content-encoding").is_empty() {
+                clock.encoded = (try std.num.parse_u64(header(head,"content-length"))).ok()
+            }
+            clock.protocol = head.protocol.clone()
+            clock.status = head.status
+            clock.redirected = head.redirected
+            // A cross-origin resource needs an explicit Timing-Allow-Origin.
+            // Never expose headers to an opaque document or from an opaque response.
+            if !h.view.opaque_origin {
+                let value = joined_header(head,"server-timing")
+                if value.len() <= 16384 { clock.server = move value }
+            }
+        }
+        if clock.initiator == "navigation" { clock.url = head.url.clone() }
+    }
+    if !clock.opaque {
+        if event is .Data { bytes, .. } { clock.bytes += bytes.len() }
+        if event is .Done { bytes, .. } { clock.bytes += bytes.len() }
+    }
+    if last { clock.finish = elapsed_ms(h) }
+    if clock.initiator == "navigation" { h.platform.realm.timing.nav = clock.clone() }
+    if !last { h.platform.realm.timing.loading.insert(id, move clock); return }
+    if clock.initiator != "navigation" && h.platform.realm.timing.pending.len() < 4096 {
+        h.platform.realm.timing.pending.push(move clock)
+    }
+    if h.view.scripts.realm != NO_SLOT { h.schedule(.Platform, TIMING_TASK, 0, false) }
+}
+
+priv const TIMING_TASK: u32 = 0x7fffffff
+
+priv fn sync_timing(mut rt: js.Runtime) {
+    if !rt.host.o.scripts { return }
+    if !rt.host.platform.realm.timing.shown && rt.host.platform.realm.worker_cls == 0 {
+        // The page was there from the start.
+        rt.host.platform.realm.timing.shown = true
+        let state = Document_visibility_state(rt, rt.host.doc.root)
+        let h = rt.host.slots.performance_entry.add(PerformanceEntry { name: base.own(state.text()), kind: "visibility-state" }, CLS_VISIBILITY_STATE_ENTRY)
+        publish_entry(mut rt, h)
+    }
+    paint_entries(mut rt)
+    long_entries(mut rt)
+    let nav = rt.host.platform.realm.timing.nav_handle
+    if !rt.host.platform.realm.timing.nav.url.is_empty() {
+        let clock = rt.host.platform.realm.timing.nav.clone()
+        if nav.is_none() {
+            let item = PerformanceEntry { name: clock.url.clone(), kind: "navigation", duration: clock.finish, clock: move clock }
+            let h = rt.host.slots.performance_entry.add(move item, CLS_PERFORMANCE_NAVIGATION_TIMING)
+            rt.host.platform.realm.timing.nav_handle = h
+            publish_entry(mut rt, h)
+        } else {
+            rt.host.slots.performance_entry.at[nav.ix].duration = std.num.max(rt.host.platform.realm.timing.complete, clock.finish)
+            rt.host.slots.performance_entry.at[nav.ix].clock = move clock
+        }
+    }
+    let entries = std.mem.take(mut rt.host.platform.realm.timing.pending)
+    for clock in move entries {
+        if rt.host.platform.realm.timing.count >= rt.host.platform.realm.timing.limit {
+            if !rt.host.platform.realm.timing.full {
+                rt.host.platform.realm.timing.full = true
+                let perf = WindowOrWorkerGlobalScope_performance(mut rt)
+                let e = rt.new_object()
+                win_event(mut rt, perf, "resourcetimingbufferfull", e)
+            }
+            continue
+        }
+        rt.host.platform.realm.timing.count += 1
+        let item = PerformanceEntry { name: clock.url.clone(), kind: "resource", start: clock.start, duration: clock.finish - clock.start, clock: move clock }
+        let h = rt.host.slots.performance_entry.add(move item, CLS_PERFORMANCE_RESOURCE_TIMING)
+        publish_entry(mut rt, h)
+    }
+}
+pub fn Performance_set_resource_timing_buffer_size(mut rt: js.Runtime, size: u32) {
+    rt.host.platform.realm.timing.limit = std.num.min(size, 65536)
+    rt.host.platform.realm.timing.full = false
+}
+pub fn PerformanceResourceTiming_initiator_type(rt: js.Runtime, this: Handle) -> str { rt.host.slots.performance_entry.at[this.ix].clock.initiator.clone() }
+pub fn PerformanceResourceTiming_next_hop_protocol(rt: js.Runtime, this: Handle) -> str { rt.host.slots.performance_entry.at[this.ix].clock.protocol.clone() }
+// The loader reports one start for a fetch, not individual DNS and
+// connection milestones. Collapse these phases to fetchStart for visible
+// responses; don't disclose a connection timeline for opaque entries.
+priv fn resource_start(rt: js.Runtime, this: Handle) -> f64 {
+    let c: view ResourceClock = rt.host.slots.performance_entry.at[this.ix].clock
+    if c.opaque { 0.0 } else { c.start }
+}
+pub fn PerformanceResourceTiming_domain_lookup_start(rt: js.Runtime, this: Handle) -> f64 { resource_start(rt,this) }
+pub fn PerformanceResourceTiming_domain_lookup_end(rt: js.Runtime, this: Handle) -> f64 { resource_start(rt,this) }
+pub fn PerformanceResourceTiming_connect_start(rt: js.Runtime, this: Handle) -> f64 { resource_start(rt,this) }
+pub fn PerformanceResourceTiming_connect_end(rt: js.Runtime, this: Handle) -> f64 { resource_start(rt,this) }
+pub fn PerformanceResourceTiming_request_start(rt: js.Runtime, this: Handle) -> f64 { resource_start(rt,this) }
+// No service worker, redirect-hop timestamps or TLS handshake timing
+// are available to the page loader. Unavailable timestamps are zero.
+pub fn PerformanceResourceTiming_worker_start() -> f64 { 0.0 }
+pub fn PerformanceResourceTiming_redirect_start() -> f64 { 0.0 }
+pub fn PerformanceResourceTiming_redirect_end() -> f64 { 0.0 }
+pub fn PerformanceResourceTiming_encoded_body_size(rt: js.Runtime, this: Handle) -> u64 {
+    let c: view ResourceClock = rt.host.slots.performance_entry.at[this.ix].clock
+    if c.opaque || c.bytes == 0 { return 0 }
+    c.encoded ?? c.bytes
+}
+pub fn PerformanceResourceTiming_transfer_size(rt: js.Runtime, this: Handle) -> u64 {
+    let c: view ResourceClock = rt.host.slots.performance_entry.at[this.ix].clock
+    if c.opaque || c.protocol is "cache" | "file" | "data" | "" { return 0 }
+    // Resource Timing uses a fixed header allowance, not wire headers.
+    if c.status == 304 { return 300 }
+    PerformanceResourceTiming_encoded_body_size(rt,this).saturating_add(300)
+}
+pub fn PerformanceResourceTiming_fetch_start(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.performance_entry.at[this.ix].clock.start }
+pub fn PerformanceResourceTiming_response_start(rt: js.Runtime, this: Handle) -> f64 {
+    let c: view ResourceClock = rt.host.slots.performance_entry.at[this.ix].clock
+    if c.opaque { 0.0 } else { c.response }
+}
+pub fn PerformanceResourceTiming_response_end(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.performance_entry.at[this.ix].clock.finish }
+pub fn PerformanceResourceTiming_response_status(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.performance_entry.at[this.ix].clock.status }
+pub fn PerformanceResourceTiming_decoded_body_size(rt: js.Runtime, this: Handle) -> u64 { rt.host.slots.performance_entry.at[this.ix].clock.bytes }
+pub fn PerformanceNavigationTiming_type() -> NavigationTimingType { .Navigate }
+pub fn PerformanceNavigationTiming_dom_interactive(rt: js.Runtime) -> f64 { rt.host.platform.realm.timing.interactive }
+pub fn PerformanceNavigationTiming_dom_complete(rt: js.Runtime) -> f64 { rt.host.platform.realm.timing.complete }
+pub fn PerformanceNavigationTiming_dom_content_loaded_event_start(rt: js.Runtime) -> f64 { rt.host.platform.realm.timing.content_start }
+pub fn PerformanceNavigationTiming_dom_content_loaded_event_end(rt: js.Runtime) -> f64 { rt.host.platform.realm.timing.content_end }
+pub fn PerformanceNavigationTiming_load_event_start(rt: js.Runtime) -> f64 { rt.host.platform.realm.timing.load_start }
+pub fn PerformanceNavigationTiming_load_event_end(rt: js.Runtime) -> f64 { rt.host.platform.realm.timing.load_end }
+pub fn Performance_navigation(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_PERFORMANCE_NAVIGATION) }
+pub fn PerformanceNavigation_type() -> u16 { 0 }
+pub fn Performance_timing(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_PERFORMANCE_TIMING) }
+pub fn PerformanceTiming_navigation_start(rt: js.Runtime) -> u64 { Performance_time_origin(rt).to_u64() }
+priv fn epoch_time(rt: js.Runtime, t: f64) -> u64 {
+    if t == 0.0 { 0 } else { (Performance_time_origin(rt) + t).to_u64() }
+}
+pub fn PerformanceTiming_dom_interactive(rt: js.Runtime) -> u64 { epoch_time(rt, rt.host.platform.realm.timing.interactive) }
+pub fn PerformanceTiming_dom_complete(rt: js.Runtime) -> u64 { epoch_time(rt, rt.host.platform.realm.timing.complete) }
+pub fn PerformanceTiming_response_start(rt: js.Runtime) -> u64 { epoch_time(rt, rt.host.platform.realm.timing.nav.response) }
+pub fn PerformanceTiming_response_end(rt: js.Runtime) -> u64 { epoch_time(rt, rt.host.platform.realm.timing.nav.finish) }
+
+/// The I/O protocol only reports whether a redirect occurred, not the
+/// complete chain. Suppress unreported network sub-phases rather than
+/// manufacturing precise DNS or TLS timestamps.
+pub fn PerformanceNavigation_redirect_count(rt: js.Runtime) -> u16 {
+    if rt.host.platform.realm.timing.nav.redirected { 1 } else { 0 }
+}
+pub fn PerformanceNavigationTiming_redirect_count(rt: js.Runtime) -> u16 { PerformanceNavigation_redirect_count(rt) }
+pub fn PerformanceNavigation_to_json(mut rt: js.Runtime) -> js.Value {
+    let o = rt.new_object()
+    win_put(mut rt, o, "type", js.Value.int(0))
+    win_put(mut rt, o, "redirectCount", js.Value.uint(PerformanceNavigation_redirect_count(rt).to_u64()))
+    o
+}
+pub fn PerformanceTiming_fetch_start(rt: js.Runtime) -> u64 { epoch_time(rt, rt.host.platform.realm.timing.nav.start) }
+pub fn PerformanceTiming_dom_loading(rt: js.Runtime) -> u64 { PerformanceTiming_response_start(rt) }
+pub fn PerformanceTiming_load_event_start(rt: js.Runtime) -> u64 { epoch_time(rt,rt.host.platform.realm.timing.load_start) }
+pub fn PerformanceTiming_unload_event_start(rt: js.Runtime) -> u64 { 0 }
+pub fn PerformanceTiming_unload_event_end(rt: js.Runtime) -> u64 { 0 }
+pub fn PerformanceTiming_redirect_start(rt: js.Runtime) -> u64 { 0 }
+pub fn PerformanceTiming_redirect_end(rt: js.Runtime) -> u64 { 0 }
+pub fn PerformanceTiming_domain_lookup_start(rt: js.Runtime) -> u64 { 0 }
+pub fn PerformanceTiming_domain_lookup_end(rt: js.Runtime) -> u64 { 0 }
+pub fn PerformanceTiming_connect_start(rt: js.Runtime) -> u64 { 0 }
+pub fn PerformanceTiming_connect_end(rt: js.Runtime) -> u64 { 0 }
+pub fn PerformanceTiming_secure_connection_start(rt: js.Runtime) -> u64 { 0 }
+pub fn PerformanceTiming_request_start(rt: js.Runtime) -> u64 { 0 }
+pub fn PerformanceTiming_dom_content_loaded_event_start(rt: js.Runtime) -> u64 { epoch_time(rt,rt.host.platform.realm.timing.content_start) }
+pub fn PerformanceTiming_dom_content_loaded_event_end(rt: js.Runtime) -> u64 { epoch_time(rt,rt.host.platform.realm.timing.content_end) }
+pub fn PerformanceTiming_load_event_end(rt: js.Runtime) -> u64 { epoch_time(rt,rt.host.platform.realm.timing.load_end) }
+pub fn PerformanceTiming_to_json(mut rt: js.Runtime) -> js.Value {
+    let o = rt.new_object()
+    win_put(mut rt, o, "navigationStart", js.Value.uint(PerformanceTiming_navigation_start(rt)))
+    win_put(mut rt, o, "unloadEventStart", js.Value.uint(PerformanceTiming_unload_event_start(rt)))
+    win_put(mut rt, o, "unloadEventEnd", js.Value.uint(PerformanceTiming_unload_event_end(rt)))
+    win_put(mut rt, o, "redirectStart", js.Value.uint(PerformanceTiming_redirect_start(rt)))
+    win_put(mut rt, o, "redirectEnd", js.Value.uint(PerformanceTiming_redirect_end(rt)))
+    win_put(mut rt, o, "fetchStart", js.Value.uint(PerformanceTiming_fetch_start(rt)))
+    win_put(mut rt, o, "domainLookupStart", js.Value.uint(PerformanceTiming_domain_lookup_start(rt)))
+    win_put(mut rt, o, "domainLookupEnd", js.Value.uint(PerformanceTiming_domain_lookup_end(rt)))
+    win_put(mut rt, o, "connectStart", js.Value.uint(PerformanceTiming_connect_start(rt)))
+    win_put(mut rt, o, "connectEnd", js.Value.uint(PerformanceTiming_connect_end(rt)))
+    win_put(mut rt, o, "secureConnectionStart", js.Value.uint(PerformanceTiming_secure_connection_start(rt)))
+    win_put(mut rt, o, "requestStart", js.Value.uint(PerformanceTiming_request_start(rt)))
+    win_put(mut rt, o, "responseStart", js.Value.uint(PerformanceTiming_response_start(rt)))
+    win_put(mut rt, o, "responseEnd", js.Value.uint(PerformanceTiming_response_end(rt)))
+    win_put(mut rt, o, "domLoading", js.Value.uint(PerformanceTiming_dom_loading(rt)))
+    win_put(mut rt, o, "domInteractive", js.Value.uint(PerformanceTiming_dom_interactive(rt)))
+    win_put(mut rt, o, "domContentLoadedEventStart", js.Value.uint(PerformanceTiming_dom_content_loaded_event_start(rt)))
+    win_put(mut rt, o, "domContentLoadedEventEnd", js.Value.uint(PerformanceTiming_dom_content_loaded_event_end(rt)))
+    win_put(mut rt, o, "domComplete", js.Value.uint(PerformanceTiming_dom_complete(rt)))
+    win_put(mut rt, o, "loadEventStart", js.Value.uint(PerformanceTiming_load_event_start(rt)))
+    win_put(mut rt, o, "loadEventEnd", js.Value.uint(PerformanceTiming_load_event_end(rt)))
+    o
+}
+
+/// `first-paint` and `first-contentful-paint`. The engine draws when somebody asks for a picture; the time that counts
+/// here is when a page first could be drawn: the first frame its scripts saw, or else the end of its parsing.
+priv fn paint_entries(mut rt: js.Runtime) {
+    if rt.host.platform.realm.timing.painted || rt.host.platform.realm.worker_cls != 0 || !(rt.host.view.phase is .Interactive | .Complete) { return }
+    let at = rt.host.platform.realm.timing.paint_at
+    if at == 0.0 && !rt.host.view.load_over { return }
+    let body = rt.host.doc.find(rt.host.doc.root, base.atom.BODY)
+    if body.is_none() || !has_content(rt.host.doc, body) { return }
+    if at == 0.0 { at = std.num.max(rt.host.platform.realm.timing.nav.finish, rt.host.platform.realm.timing.interactive) }
+    rt.host.platform.realm.timing.painted = true
+    for name in ["first-paint", "first-contentful-paint"] {
+        let h = rt.host.slots.performance_entry.add(PerformanceEntry { name: base.own(name), kind: "paint", start: at }, CLS_PERFORMANCE_PAINT_TIMING)
+        publish_entry(mut rt, h)
+    }
+}
+/// Whether a page has a word or a picture to show.
+priv fn has_content(d: dom.Document, top: base.NodeId) -> bool {
+    let at = top
+    while at.is_some() {
+        let e: view dom.Node = d.at(at)
+        if e.kind is .Element {
+            if e.name == base.atom.IMG || e.name == base.atom.SVG || e.name == base.atom.CANVAS || e.name == base.atom.VIDEO { return true }
+            if e.name == base.atom.HEAD || e.name == base.atom.SCRIPT || e.name == base.atom.STYLE || e.name == base.atom.TEMPLATE || e.name == base.atom.NOSCRIPT { at = d.next_skipping(at, top); continue }
+        } else if e.kind is .Text && !d.text_content(at).trim().is_empty() { return true }
+        at = d.next_in(at, top)
+    }
+    false
+}

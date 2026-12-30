@@ -1,0 +1,595 @@
+/// Declaration blocks as scripts see them (CSSOM): one entry per longhand, however it was written.
+/// `Decls` is what `element.style` and `rule.style` edit; its text goes back into the `style`
+/// attribute or the rule.
+namespace css
+
+pub struct Decl {
+    /// A longhand, logical ones included, or 0 for a custom property.
+    pub id: u16
+    /// Name of a custom property, else "".
+    pub name: str = ""
+    pub v: Val
+    pub important: bool = false
+    /// It was set through this shorthand with a `var()` in it: `v` is the shorthand's text.
+    pub short: u16 = 0
+}
+@derive(Default)
+pub struct Decls { pub items: Vec<Decl> = [] }
+
+pub fn is_short(p: u16) -> bool { p >= N_LOGICAL_END && p < N_PROPS }
+pub fn prop_name(p: u16) -> str { PROP_NAMES[p].clone() }
+/// The longhands of a shorthand, by index.
+pub fn short_long(p: u16, i: u16) -> u16 {
+    let sh = SHORTS[p - N_LOGICAL_END]
+    if i < sh.n { SHORT_LONGS[sh.from + i] } else { 0 }
+}
+pub fn is_inherited(p: u16) -> bool { p < N_LONG && PROP_FLAGS[p] & 1 != 0 }
+
+pub fn Decls.parse(text: str) -> Decls {
+    let d = Decls {}
+    if text.is_empty() { return d }
+    let b = parse_declarations(text)
+    d.add_block(b)
+    d
+}
+pub fn Decls.from_block(b: Block) -> Decls {
+    let d = Decls {}
+    d.add_block(b)
+    d
+}
+priv fn Decls.add_block(mut d: Decls, b: Block) { for x in b.declarations { d.add(x, true) } }
+
+/// Longhands of one declaration. An omitted part of a shorthand has its initial value, not `initial`.
+priv fn longhands(x: Declaration) -> Vec<Decl> {
+    if x.id == 0 { return [Decl { id: 0, name: x.name.clone(), v: .Raw(x.value.clone()), important: x.important }] }
+    let out: Vec<Decl> = []
+    if x.dynamic {
+        if !is_short(x.id) { return [Decl { id: x.id, v: .Raw(x.value.clone()), important: x.important }] }
+        if x.id == prop.ALL {
+            for j in 1..N_LONG {
+                if j != prop.DIRECTION && j != prop.UNICODE_BIDI { out.push(Decl { id: j, v: .Raw(x.value.clone()), important: x.important, short: x.id }) }
+            }
+            return out
+        }
+        let sh = SHORTS[x.id - N_LOGICAL_END]
+        for j in 0..sh.n { out.push(Decl { id: SHORT_LONGS[sh.from + j], v: .Raw(x.value.clone()), important: x.important, short: x.id }) }
+        return out
+    }
+    let wide = is_short(x.id) && is_wide(kw_find(x.value))
+    for f in x.fields {
+        let v = if !wide && is_short(x.id) { settled(f.id, f.v) } else { f.v.clone() }
+        out.push(Decl { id: f.id, v: move v, important: x.important })
+    }
+    out
+}
+priv fn settled(p: u16, v: Val) -> Val {
+    if v is .Global(kw.INITIAL) { return initial_value(p) }
+    if v is .Commas(xs) { return .Commas([settled(p, x) for x in xs]) }
+    v.clone()
+}
+priv fn find(d: Decls, id: u16, name: str) -> Option<u64> {
+    for i in 0..d.items.len() {
+        if d.items[i].id == id && (id != 0 || d.items[i].name == name) { return .Some(i) }
+    }
+    .None
+}
+/// These longhands take integers, not general CSS numbers. Serializing
+/// a large integer with a rounded exponent loses precision and the result
+/// is rejected as a non-integer when style.cssText is parsed again.
+priv fn declaration_value(p: u16,v: Val) -> str {
+    if p is prop.Z_INDEX | prop.ORDER | prop.COLUMN_COUNT | prop.ORPHANS | prop.WIDOWS | prop.WEBKIT_LINE_CLAMP {
+        if v is .Num(x) { return std.text.show(signed_order(x)) }
+    }
+    val_text(v)
+}
+priv fn same_decl_value(p: u16, a: Val, b: Val) -> bool {
+    if a is .Color(x) && b is .Color(y) { return x.r == y.r && x.g == y.g && x.b == y.b && x.a == y.a }
+    declaration_value(p, a) == declaration_value(p, b)
+}
+
+/// Add a declaration. While parsing a block a later one takes the place at the end, unless an
+/// earlier one is important; `setProperty` changes the value where it is.
+pub fn Decls.add(mut d: Decls, x: Declaration, parsing: bool) -> bool {
+    let changed = false
+    let fresh = d.items.is_empty()
+    for one in move longhands(x) {
+        if fresh && x.id != 0 { d.items.push(move one); changed = true; continue }
+        if find(d, one.id, one.name) is .Some(i) {
+            if parsing {
+                if d.items[i].important && !one.important { continue }
+                let _ = try d.items.remove(i)
+                d.items.push(move one)
+                changed = true
+            } else {
+                let old = d.items[i]
+                if old.important == one.important && old.short == one.short && same_decl_value(old.id, old.v, one.v) { continue }
+                d.items[i] = move one
+                changed = true
+            }
+        } else {
+            d.items.push(move one)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// `setProperty`: false when nothing changed, because the value is wrong or the same.
+pub fn Decls.set(mut d: Decls, name: str, value: str, important: bool) -> bool {
+    let one = parse_property(name, value)
+    if move one is .Some(x) {
+        x.important = important
+        return d.add(x, false)
+    }
+    false
+}
+pub fn Decls.remove(mut d: Decls, name: str) -> bool {
+    let before = d.items.len()
+    if name.starts_with("--") { d.items.retain { x => x.id != 0 || x.name != name } }
+    else {
+        let p = prop_find(name)
+        if p == 0 { return false }
+        if p == prop.ALL { d.items.retain { x => x.id == 0 || x.id == prop.DIRECTION || x.id == prop.UNICODE_BIDI } }
+        else if is_short(p) { d.items.retain { x => !short_has(p, x.id) } }
+        else { d.items.retain { x => x.id != p } }
+    }
+    d.items.len() != before
+}
+priv fn short_has(p: u16, id: u16) -> bool {
+    if id == 0 { return false }
+    let sh = SHORTS[p - N_LOGICAL_END]
+    for j in 0..sh.n { if SHORT_LONGS[sh.from + j] == id { return true } }
+    false
+}
+
+/// `getPropertyValue`.
+pub fn Decls.get(d: Decls, name: str) -> str {
+    if name.starts_with("--") {
+        return if find(d, 0, name) is .Some(i) { val_text(d.items[i].v) } else { "" }
+    }
+    // Descriptors of `@font-face` are kept by name.
+    if !d.items.is_empty() && d.items[0].id == 0 { if find(d, 0, name) is .Some(i) { return val_text(d.items[i].v) } }
+    d.get_id(prop_find(name))
+}
+pub fn Decls.get_id(d: Decls, p: u16) -> str {
+    if p == 0 { return "" }
+    if is_short(p) { return short_value(d, p) }
+    if find(d, p, "") is .Some(i) {
+        if d.items[i].short != 0 { return "" }
+        return declaration_value(p,d.items[i].v)
+    }
+    ""
+}
+/// Whether a longhand's value is still inside a shorthand with a `var()`.
+pub fn Decls.waits(d: Decls, p: u16) -> bool { if find(d, p, "") is .Some(i) { d.items[i].short != 0 } else { false } }
+pub fn Decls.important(d: Decls, name: str) -> bool {
+    if name.starts_with("--") { return if find(d, 0, name) is .Some(i) { d.items[i].important } else { false } }
+    let p = prop_find(name)
+    if p == 0 { return false }
+    if !is_short(p) { return if find(d, p, "") is .Some(i) { d.items[i].important } else { false } }
+    let sh = SHORTS[p - N_LOGICAL_END]
+    for j in 0..sh.n {
+        let .Some(i) = find(d, SHORT_LONGS[sh.from + j], "") else { return false }
+        if !d.items[i].important { return false }
+    }
+    sh.n > 0
+}
+pub fn Decls.item(d: Decls, i: u32) -> str {
+    if i >= d.items.len() { return "" }
+    if d.items[i].id == 0 { d.items[i].name.clone() } else { PROP_NAMES[d.items[i].id].clone() }
+}
+
+/// The value of shorthand `p`, or "" when its longhands are missing or can't be said in one.
+priv fn short_value(d: Decls, p: u16) -> str {
+    let sh = SHORTS[p - N_LOGICAL_END]
+    if sh.kind is .All {
+        if d.items.is_empty() { return "" }
+        let one = ""
+        let n: u64 = 0
+        for x in d.items {
+            if x.id == 0 || x.id == prop.DIRECTION || x.id == prop.UNICODE_BIDI { continue }
+            let t = val_text(x.v)
+            if !(x.v is .Global(_)) && x.short != p || (n > 0 && t != one) { return "" }
+            one = move t
+            n += 1
+        }
+        return if n + 3 == N_LONG.to_u64() { one } else { "" }
+    }
+    let at: Vec<u64> = []
+    for j in 0..sh.n {
+        let .Some(i) = find(d, SHORT_LONGS[sh.from + j], "") else { return "" }
+        if j > 0 && d.items[i].important != d.items[at[0]].important { return "" }
+        at.push(i)
+    }
+    if at.is_empty() { return "" }
+    let first = d.items[at[0]]
+    if first.short != 0 {
+        for i in at { if d.items[i].short != first.short { return "" } }
+        return if first.short == p { val_text(first.v) } else { "" }
+    }
+    let globals: u64 = 0
+    for i in at {
+        if d.items[i].short != 0 { return "" }
+        if d.items[i].v is .Raw(_) { return "" }
+        if d.items[i].v is .Global(_) { globals += 1 }
+    }
+    if globals != 0 {
+        let t = val_text(first.v)
+        for i in at { if val_text(d.items[i].v) != t { return "" } }
+        return t
+    }
+    let vs: Vec<Val> = []
+    for i in at { vs.push(d.items[i].v.clone()) }
+    short_of(p, vs)
+}
+priv fn is_initial(p: u16, v: Val) -> bool {
+    // The computed defaults table reflects a border with no style. CSSOM
+    // must compare the specified values: dropping 0px from a solid border
+    // restores medium, and dropping black can restore a nonblack currentColor.
+    let id = physical_like(p)
+    if id >= prop.BORDER_TOP_WIDTH && id <= prop.BORDER_LEFT_WIDTH { return key(v) == kw.MEDIUM }
+    if id >= prop.BORDER_TOP_COLOR && id <= prop.BORDER_LEFT_COLOR { return key(v) == kw.CURRENTCOLOR }
+    let t = val_text(v)
+    t == PROP_INITIAL[physical_like(p)] || t == val_text(initial_value(p))
+}
+priv fn squeeze(mut parts: Vec<str>) {
+    if parts.len() != 4 || parts[3] != parts[1] { return }
+    parts.truncate(3)
+    if parts[0] != parts[2] { return }
+    parts.truncate(2)
+    if parts[0] == parts[1] { parts.truncate(1) }
+}
+priv fn texts(vs: [Val]) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in vs { out.push(val_text(v)) }
+    out
+}
+priv fn id_at(p: u16, j: u64) -> u16 { SHORT_LONGS[SHORTS[p - N_LOGICAL_END].from.to_u64() + j] }
+/// The parts that aren't initial, in the order of the table.
+priv fn some_parts(p: u16, vs: [Val], from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in from..to { if !is_initial(id_at(p, j), vs[j]) { out.push(val_text(vs[j])) } }
+    out
+}
+
+/// Text of a shorthand whose longhands are `vs`, in the order of `SHORT_LONGS`; "" if there is none.
+pub fn short_of(p: u16, vs: [Val]) -> str {
+    let sh = SHORTS[p - N_LOGICAL_END]
+    match sh.kind {
+        .Box4 => {
+            let parts = texts(vs)
+            squeeze(mut parts)
+            std.text.join(parts, " ")
+        }
+        .Radius => {
+            let a: Vec<str> = []
+            let b: Vec<str> = []
+            for v in vs {
+                if v is .Seq(xy) && xy.len() == 2 { a.push(val_text(xy[0])); b.push(val_text(xy[1])) }
+                else { a.push(val_text(v)); b.push(val_text(v)) }
+            }
+            squeeze(mut a)
+            squeeze(mut b)
+            let x = std.text.join(a, " ")
+            let y = std.text.join(b, " ")
+            if x == y { x } else { "$x / $y" }
+        }
+        .Pair | .Range => {
+            let parts = texts(vs)
+            if parts[0] == parts[1] { parts.truncate(1) }
+            std.text.join(parts, " ")
+        }
+        .Both => {
+            let parts = texts(vs)
+            for t in parts { if t != parts[0] { return "" } }
+            parts[0].clone()
+        }
+        .Border | .BorderPair => {
+            let n: u64 = if sh.kind is .Border { 12 } else { 6 }
+            for j in 3..n { if val_text(vs[j]) != val_text(vs[j % 3]) { return "" } }
+            for j in n..vs.len() { if !is_initial(id_at(p, j), vs[j]) { return "" } }
+            any_text(p, vs, 3)
+        }
+        .Any | .ListStyle | .Columns | .FontSynthesis => {
+            if p == prop.TEXT_DECORATION && is_initial(id_at(p, 0), vs[0]) {
+                let rest = some_parts(p, vs, 1, vs.len())
+                return if rest.is_empty() { "none" } else { std.text.join(rest, " ") }
+            }
+            any_text(p, vs, vs.len())
+        }
+        .WhiteSpace => {
+            match (key(vs[0]), key(vs[1])) {
+                (kw.COLLAPSE, kw.WRAP) => "normal"
+                (kw.COLLAPSE, kw.NOWRAP) => "nowrap"
+                (kw.PRESERVE, kw.NOWRAP) => "pre"
+                (kw.PRESERVE, kw.WRAP) => "pre-wrap"
+                (kw.PRESERVE_BREAKS, kw.WRAP) => "pre-line"
+                (kw.BREAK_SPACES, kw.WRAP) => "break-spaces"
+                _ => std.text.join(texts(vs), " ")
+            }
+        }
+        .TextBox => {
+            let trim = val_text(vs[0])
+            let edge = val_text(vs[1])
+            if edge == "auto" { if trim == "none" { "normal" } else { trim } } else if trim == "trim-both" { edge } else { "$trim $edge" }
+        }
+        .Flex => std.text.join(texts(vs), " ")
+        .GridLines => {
+            let parts = texts(vs)
+            // A part is left out when it's what leaving it out would mean.
+            while parts.len() > 1 {
+                let j = parts.len() - 1
+                let from: u64 = if j == 3 { 1 } else { 0 }
+                let same = if vs[from] is .Ident(_) { parts[j] == parts[from] } else { parts[j] == "auto" }
+                if !same { break }
+                parts.truncate(j)
+            }
+            std.text.join(parts, " / ")
+        }
+        .SlashPair => {
+            let parts = texts(vs)
+            if is_initial(id_at(p, 1), vs[1]) { parts.truncate(1) }
+            std.text.join(parts, " / ")
+        }
+        .GridTemplate => grid_text(vs)
+        .Grid => {
+            if !is_initial(id_at(p, 3), vs[3]) || !is_initial(id_at(p, 4), vs[4]) || !is_initial(id_at(p, 5), vs[5]) { return "" }
+            grid_text(vs)
+        }
+        .Font => font_text(p, vs)
+        .FontVariant => {
+            let parts = some_parts(p, vs, 0, vs.len())
+            if parts.is_empty() { "normal" } else { std.text.join(parts, " ") }
+        }
+        .Position => {
+            layers_text(vs, { row => "${row[0]} ${row[1]}" })
+        }
+        .Background | .Mask | .Animation | .Transition | .Layers => layered_text(p, vs)
+        .BorderImage => {
+            let parts = texts(vs)
+            if is_initial(id_at(p, 0), vs[0]) && some_parts(p, vs, 1, vs.len()).is_empty() { return "none" }
+            let out = "${parts[0]} ${parts[1]}"
+            let w = !is_initial(id_at(p, 2), vs[2])
+            let o = !is_initial(id_at(p, 3), vs[3])
+            if w || o { out.push(" / "); out.push(parts[2]) }
+            if o { out.push(" / "); out.push(parts[3]) }
+            out.push(" ")
+            out.push(parts[4])
+            out
+        }
+        _ => {
+            let parts = some_parts(p, vs, 0, vs.len())
+            if parts.is_empty() { val_text(vs[0]) } else { std.text.join(parts, " ") }
+        }
+    }
+}
+priv fn any_text(p: u16, vs: [Val], n: u64) -> str {
+    let parts = some_parts(p, vs, 0, n)
+    if !parts.is_empty() { return std.text.join(parts, " ") }
+    if p == prop.TEXT_WRAP { return "wrap" }
+    // Nothing differs from the start values: one word says so.
+    for j in 0..n { if PROP_NAMES[id_at(p, j)].ends_with("-style") { return val_text(vs[j]) } }
+    val_text(vs[0])
+}
+priv fn grid_text(vs: [Val]) -> str {
+    let parts = texts(vs)
+    if parts[2] != "none" {
+        if !(vs[0] is .Kw(kw.NONE)) || parts[1] != "none" { return "" }
+        return parts[2].clone()
+    }
+    if parts[0] == "none" && parts[1] == "none" { return "none" }
+    "${parts[0]} / ${parts[1]}"
+}
+priv fn font_text(p: u16, vs: [Val]) -> str {
+    for j in 7..vs.len() { if !is_initial(id_at(p, j), vs[j]) { return "" } }
+    if !(vs[1] is .Kw(kw.NORMAL | kw.SMALL_CAPS)) { return "" }
+    let out = ""
+    for j in 0..4 {
+        if is_initial(id_at(p, j), vs[j]) { continue }
+        let t = val_text(vs[j])
+        if j == 3 {
+            // Only the keywords fit in `font`.
+            if !(vs[j] is .Kw(_)) { return "" }
+        }
+        out.push(t)
+        out.push(" ")
+    }
+    out.push(val_text(vs[4]))
+    if !is_initial(id_at(p, 5), vs[5]) { out.push(" / "); out.push(val_text(vs[5])) }
+    out.push(" ")
+    out.push(val_text(vs[6]))
+    out
+}
+/// How many comma-separated layers `v` has, and layer `i` of it.
+priv fn layer_count(v: Val) -> u64 { if v is .Commas(xs) { xs.len() } else { 1 } }
+priv fn layer(v: Val, i: u64) -> str { if v is .Commas(xs) { val_text(xs[i % xs.len()]) } else { val_text(v) } }
+priv fn layers_text(vs: [Val], f: (Vec<str>) -> str) -> str {
+    let n = layer_count(vs[0])
+    for v in vs { if layer_count(v) != n { return "" } }
+    let rows: Vec<str> = []
+    for i in 0..n {
+        let row: Vec<str> = []
+        for v in vs { row.push(layer(v, i)) }
+        rows.push(f(row))
+    }
+    std.text.join(rows, ", ")
+}
+priv fn layered_text(p: u16, vs: [Val]) -> str {
+    let kind = SHORTS[p - N_LOGICAL_END].kind
+    let n = layer_count(vs[if kind is .Animation { 7u64 } else { 0 }])
+    for j in 0..vs.len() {
+        if kind is .Background && id_at(p, j) == prop.BACKGROUND_COLOR { continue }
+        if layer_count(vs[j]) != n { return "" }
+    }
+    let start: Vec<str> = []
+    for j in 0..vs.len() { start.push(val_text(initial_value(id_at(p, j)))) }
+    let rows: Vec<str> = []
+    for i in 0..n {
+        let row: Vec<str> = []
+        let bg = kind is .Background | .Mask
+        // The longest time and the delay read by position: a delay needs its duration.
+        let delay = false
+        if kind is .Animation | .Transition { let d: u64 = if kind is .Animation { 2 } else { 3 }; delay = layer(vs[d], i) != start[d] }
+        for j in 0..vs.len() {
+            let color = kind is .Background && id_at(p, j) == prop.BACKGROUND_COLOR
+            if color && i + 1 != n { continue }
+            let t = if color { val_text(vs[j]) } else { layer(vs[j], i) }
+            if bg && j == 1 {
+                let y = layer(vs[2], i)
+                let size = layer(vs[3], i)
+                if t != start[1] || y != start[2] || size != start[3] {
+                    row.push("$t $y")
+                    if size != start[3] { row.push("/ $size") }
+                }
+                continue
+            }
+            if bg && (j == 2 || j == 3) { continue }
+            if bg && j == 6 {
+                let clip = layer(vs[if kind is .Background { 7u64 } else { 6 }], i)
+                let origin = layer(vs[if kind is .Background { 6u64 } else { 5 }], i)
+                if kind is .Background {
+                    if origin != start[6] || clip != start[7] {
+                        row.push(origin.clone())
+                        if clip != origin { row.push(clip) }
+                    }
+                    continue
+                }
+            }
+            if bg && kind is .Background && j == 7 { continue }
+            let duration = delay && j == (if kind is .Animation { 0u64 } else { 1 })
+            if t != start[j] || duration { row.push(t) }
+        }
+        if row.is_empty() {
+            row.push(if kind is .Animation | .Background | .Mask { "none" } else { start[0].clone() })
+        }
+        rows.push(std.text.join(row, " "))
+    }
+    std.text.join(rows, ", ")
+}
+
+/// `cssText`: shorthands are used where all their longhands are there and agree.
+pub fn Decls.serialize(d: Decls) -> str {
+    let out = ""
+    let n = d.items.len()
+    let have: [u64; 8] = [0; 8]
+    for x in d.items { if x.id != 0 { have[x.id / 64] |= 1u64 << (x.id % 64) } }
+    let whole: Vec<u16> = []
+    if n > 1 {
+        for s in 0..SHORTS.len() {
+            let sh = SHORTS[s]
+            if sh.n == 0 || sh.n > n || sh.kind is .SlashPairs { continue }
+            let all = true
+            for j in 0..sh.n {
+                let id = SHORT_LONGS[sh.from + j]
+                if have[id / 64] >> (id % 64) & 1 == 0 { all = false; break }
+            }
+            if all { whole.push(N_LOGICAL_END + s.to_u16()) }
+        }
+        // The widest first; among equals the table's order.
+        whole.sort_by { a, b => SHORTS[b - N_LOGICAL_END].n.cmp(SHORTS[a - N_LOGICAL_END].n) }
+    }
+    let done: [u64; 8] = [0; 8]
+    if n + 1 >= N_LONG.to_u64() - 2 {
+        let t = short_value(d, prop.ALL)
+        if t != "" {
+            put(mut out, "all", t, d.items[0].important)
+            for x in d.items { if x.id != 0 && x.id != prop.DIRECTION && x.id != prop.UNICODE_BIDI { done[x.id / 64] |= 1u64 << (x.id % 64) } }
+        }
+    }
+    for x in d.items {
+        if x.id == 0 { put(mut out, x.name, val_text(x.v), x.important); continue }
+        if done[x.id / 64] >> (x.id % 64) & 1 != 0 { continue }
+        let used = false
+        for s in whole {
+            if !short_has(s, x.id) || s is prop.WEBKIT_BORDER_IMAGE { continue }
+            let sh = SHORTS[s - N_LOGICAL_END]
+            let free = true
+            for j in 0..sh.n {
+                let id = SHORT_LONGS[sh.from + j]
+                if done[id / 64] >> (id % 64) & 1 != 0 { free = false }
+            }
+            if !free { continue }
+            let t = short_value(d, s)
+            if t == "" { continue }
+            put(mut out, PROP_NAMES[s], t, x.important)
+            for j in 0..sh.n {
+                let id = SHORT_LONGS[sh.from + j]
+                done[id / 64] |= 1u64 << (id % 64)
+            }
+            used = true
+            break
+        }
+        if used { continue }
+        done[x.id / 64] |= 1u64 << (x.id % 64)
+        put(mut out, PROP_NAMES[x.id], if x.short != 0 { "" } else { declaration_value(x.id,x.v) }, x.important)
+    }
+    out
+}
+priv fn put(mut out: str, name: str, value: str, important: bool) {
+    if !out.is_empty() { out.push(" ") }
+    if name.starts_with("--") { push_ident(mut out, name) } else { out.push(name) }
+    out.push(":")
+    if !value.is_empty() { out.push(" "); out.push(value) }
+    if important { out.push(" !important") }
+    out.push(";")
+}
+pub fn Decls.to_block(d: Decls) -> Block { parse_declarations(d.serialize()) }
+
+/// `inherit`, `initial` and the rest that every property takes.
+pub fn is_global(text: str) -> bool { is_wide(kw_find(text.trim())) }
+
+/// `CSS.supports(property, value)`.
+pub fn supports_value(name: str, value: str) -> bool {
+    if name.starts_with("--") { return name.len() > 2 }
+    parse_property(name, value).is_some()
+}
+/// `CSS.escape`.
+pub fn escape(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) != 0 { continue }
+        push_ident(mut out, s[from..i])
+        out.push("\u{FFFD}")
+        from = i + 1
+    }
+    push_ident(mut out, s[from..])
+    out
+}
+/// A longhand's value from its text.
+pub fn parse_value(p: u16, text: str) -> Option<Val> {
+    let s = tokenize(text)
+    let a: u32 = 0
+    let z = end_of(s)
+    skip_ws(s, mut a, z)
+    parse_longhand(s, p, a, z)
+}
+/// `v u` in px, degrees, seconds or dppx when that needs no element.
+pub fn absolute(v: f64, u: Unit) -> Option<f64> { .Some(canonical(v, u)?.0) }
+/// A `calc()` in px (or degrees), with percentages of `whole`; `None` when it has relative units.
+pub fn calc_px(v: Val, whole: Option<f32>) -> Option<f64> {
+    let .Calc(c) = v else { return .None }
+    let done = simplify(put_pct(c, whole)?)
+    if done is .Num(x) { return .Some(x) }
+    if done is .Dim { v: x, u } { return absolute(x, u) }
+    .None
+}
+priv fn put_pct(c: Calc, whole: Option<f32>) -> Option<Calc> {
+    match c {
+        .Dim { v, u: .Pct } => .Some(Calc.Dim { v: whole?.to_f64() * v / 100.0, u: .Px })
+        .Dim { v, u } => {
+            let _ = canonical(v, u)?
+            .Some(Calc.Dim { v, u })
+        }
+        .Sum(xs) => .Some(Calc.Sum(put_pcts(xs, whole)?))
+        .Prod(xs) => .Some(Calc.Prod(put_pcts(xs, whole)?))
+        .Inv(x) => .Some(Calc.Inv(put_pct(x, whole)?))
+        .Fn { name, args } => .Some(Calc.Fn { name, args: put_pcts(args, whole)? })
+        _ => .Some(c.clone())
+    }
+}
+priv fn put_pcts(xs: [Calc], whole: Option<f32>) -> Option<Vec<Calc>> {
+    let out: Vec<Calc> = []
+    for x in xs { out.push(put_pct(x, whole)?) }
+    .Some(move out)
+}

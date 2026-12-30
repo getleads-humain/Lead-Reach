@@ -1,0 +1,320 @@
+/// `setHTML` and Sanitizer: https://wicg.github.io/sanitizer-api/. Markup is parsed as `innerHTML` parses it, then what
+/// the configuration doesn't allow is taken out, and always what could run a script.
+namespace web
+
+/// A tag or attribute; `ns` is "" for HTML, "s" for SVG, "m" for MathML, else the namespace itself.
+@derive(Eq)
+priv struct SafeName { priv ns: str = "", priv name: str = "" }
+priv struct SafeElement { priv name: SafeName, priv allow: Option<Vec<str>> = .None, priv refuse: Vec<str> = [] }
+pub struct Sanitizer {
+    /// Either those that stay or those that go.
+    priv elements: Option<Vec<SafeElement>> = .None
+    priv gone: Vec<SafeName> = []
+    priv unwrapped: Vec<SafeName> = []
+    priv attributes: Option<Vec<str>> = .None
+    priv no_attributes: Vec<str> = []
+    priv comments: bool = false
+    priv data: bool = false
+}
+
+/// The standard's safe defaults: elements with the attributes they alone may have, and attributes for all.
+priv const SAFE_ELEMENTS: str = "m:math m:merror m:mfrac m:mi m:mmultiscripts m:mn m:mo[fence,form,largeop,lspace,maxsize,minsize,movablelimits,rspace,separator,stretchy,symmetric] m:mover[accent] m:mpadded[depth,height,lspace,voffset,width] m:mphantom m:mprescripts m:mroot m:mrow m:ms m:mspace[depth,height,width] m:msqrt m:mstyle m:msub m:msubsup m:msup m:mtable m:mtd[columnspan,rowspan] m:mtext m:mtr m:munder[accentunder] m:munderover[accent,accentunder] m:semantics a[href,hreflang,type] abbr address article aside b bdi bdo blockquote[cite] body br caption cite code col[span] colgroup[span] data[value] dd del[cite,datetime] dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 head header hgroup hr html i ins[cite,datetime] kbd li[value] main mark menu nav ol[reversed,start,type] p pre q rp rt ruby s samp search section small span strong sub sup table tbody td[colspan,headers,rowspan] tfoot th[abbr,colspan,headers,rowspan,scope] thead time[datetime] title tr u ul var wbr s:a[href,hreflang,type] s:circle[cx,cy,pathLength,r] s:defs s:desc s:ellipse[cx,cy,pathLength,rx,ry] s:foreignObject[height,width,x,y] s:g s:line[pathLength,x1,x2,y1,y2] s:marker[markerHeight,markerUnits,markerWidth,orient,preserveAspectRatio,refX,refY,viewBox] s:metadata s:path[d,pathLength] s:polygon[pathLength,points] s:polyline[pathLength,points] s:rect[height,pathLength,rx,ry,width,x,y] s:svg[height,preserveAspectRatio,viewBox,width,x,y] s:text[dx,dy,lengthAdjust,rotate,textLength,x,y] s:textPath[lengthAdjust,method,path,side,spacing,startOffset,textLength] s:title s:tspan[dx,dy,lengthAdjust,rotate,textLength,x,y]"
+priv const SAFE_ATTRIBUTES: str = "alignment-baseline baseline-shift clip-path clip-rule color color-interpolation cursor dir direction display displaystyle dominant-baseline fill fill-opacity fill-rule font-family font-size font-size-adjust font-stretch font-style font-variant font-weight lang letter-spacing marker-end marker-mid marker-start mathbackground mathcolor mathsize opacity paint-order pointer-events scriptlevel shape-rendering stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity stroke-width text-anchor text-decoration text-overflow text-rendering title transform transform-origin unicode-bidi vector-effect visibility white-space word-spacing writing-mode"
+
+priv fn safe_name(s: str) -> SafeName {
+    let at = s.find(":") ?? return SafeName { name: base.own(s) }
+    SafeName { ns: base.own(s[..at]), name: base.own(s[at + 1..]) }
+}
+priv fn default_sanitizer() -> Sanitizer {
+    let list: Vec<SafeElement> = []
+    for part in SAFE_ELEMENTS.split(" ") {
+        let at = part.find("[") ?? part.len()
+        let own: Vec<str> = []
+        if at < part.len() { let names = base.own(part[at + 1..part.len() - 1]); for a in names.split(",") { own.push(base.own(a)) } }
+        list.push(SafeElement { name: safe_name(part[..at]), allow: .Some(move own) })
+    }
+    let all: Vec<str> = []
+    for a in SAFE_ATTRIBUTES.split(" ") { all.push(base.own(a)) }
+    Sanitizer { elements: .Some(move list), attributes: .Some(move all) }
+}
+priv fn space_of(s: str) -> str {
+    if s == "" || s.ends_with("/xhtml") { "" } else if s.ends_with("/svg") { "s" } else if s.ends_with("/MathML") { "m" } else { base.own(s) }
+}
+priv fn read_element(mut rt: js.Runtime, v: js.Value) -> SafeElement fails { js.Throw } {
+    if !v.is_object() { return SafeElement { name: SafeName { name: rt.to_text(v)? } } }
+    let given = rt.get_str(v, "name")?
+    let name = rt.to_text(given)?
+    let space = rt.get_str(v, "namespace")?
+    let ns = if space.is_nullish() { "" } else { space_of(rt.to_text(space)?) }
+    let out = SafeElement { name: SafeName { ns, name } }
+    let own = rt.get_str(v, "attributes")?
+    if !own.is_nullish() { out.allow = .Some(read_attributes(mut rt, own)?) }
+    let not = rt.get_str(v, "removeAttributes")?
+    if !not.is_nullish() { out.refuse = read_attributes(mut rt, not)? }
+    out
+}
+priv fn read_attribute(mut rt: js.Runtime, v: js.Value) -> str fails { js.Throw } {
+    let name = if v.is_object() { rt.get_str(v, "name")? } else { v }
+    rt.to_text(name)?
+}
+priv fn read_attributes(mut rt: js.Runtime, list: js.Value) -> Vec<str> fails { js.Throw } {
+    let out: Vec<str> = []
+    for v in rt.iterate_to_vec(list)? { out.push(read_attribute(mut rt, v)?) }
+    out
+}
+priv fn read_names(mut rt: js.Runtime, list: js.Value) -> Vec<SafeName> fails { js.Throw } {
+    let out: Vec<SafeName> = []
+    if list.is_nullish() { return out }
+    for v in rt.iterate_to_vec(list)? { out.push(read_element(mut rt, v)?.name.clone()) }
+    out
+}
+/// `open`: comments and `data-` stay unless the page says otherwise.
+priv fn read_sanitizer(mut rt: js.Runtime, v: js.Value, open: bool) -> Sanitizer fails { js.Throw } {
+    let s = Sanitizer { comments: open }
+    let elements = rt.get_str(v, "elements")?
+    let gone = rt.get_str(v, "removeElements")?
+    let attributes = rt.get_str(v, "attributes")?
+    let refused = rt.get_str(v, "removeAttributes")?
+    let data = rt.get_str(v, "dataAttributes")?
+    if !elements.is_undefined() && !gone.is_undefined() || !attributes.is_undefined() && !refused.is_undefined() || attributes.is_undefined() && !data.is_undefined() { fail rt.type_error("Invalid Sanitizer configuration.") }
+    if !elements.is_undefined() {
+        let list: Vec<SafeElement> = []
+        for x in rt.iterate_to_vec(elements)? { list.push(read_element(mut rt, x)?) }
+        s.elements = .Some(move list)
+    }
+    s.gone = read_names(mut rt, gone)?
+    let flat = rt.get_str(v, "replaceWithChildrenElements")?
+    s.unwrapped = read_names(mut rt, flat)?
+    if !attributes.is_undefined() { s.attributes = .Some(read_attributes(mut rt, attributes)?) }
+    if !refused.is_undefined() { s.no_attributes = read_attributes(mut rt, refused)? }
+    let comments = rt.get_str(v, "comments")?
+    if !comments.is_undefined() { s.comments = rt.truthy(comments) }
+    s.data = if data.is_undefined() { open && s.attributes.is_some() } else { rt.truthy(data) }
+    s
+}
+pub fn Sanitizer_new(mut rt: js.Runtime, v: js.Value) -> Handle fails { js.Throw } {
+    let s = if v.is_undefined() || v.is_string() && rt.to_utf8(v) == "default" { default_sanitizer() } else {
+        if !v.is_object() { let said = rt.to_text(v)?; fail web.bind.bad_enum(mut rt, said, "SanitizerPresets") }
+        read_sanitizer(mut rt, v, true)?
+    }
+    add_sanitizer(mut rt, move s)
+}
+priv fn chosen_sanitizer(mut rt: js.Runtime, v: js.Value) -> Sanitizer fails { js.Throw } {
+    if v.is_undefined() || v.is_string() && rt.to_utf8(v) == "default" { return default_sanitizer() }
+    if !v.is_object() {
+        let said = rt.to_text(v)?
+        let e = web.bind.bad_enum(mut rt, said, "SanitizerPresets")
+        fail web.bind.in_member(mut rt, e.v, "SetHTMLOptions", "sanitizer")
+    }
+    let r = unwrap(rt, v)
+    if r.cls == CLS_SANITIZER { rt.host.slots.sanitizer.at[r.ix].clone() } else { read_sanitizer(mut rt, v, false)? }
+}
+
+priv fn name_of(d: dom.Document, n: base.NodeId) -> SafeName {
+    let e: view dom.Node = d.nodes[n.ix]
+    SafeName { ns: match e.ns { .Html => "", .Svg => "s", .MathMl => "m", _ => "?" }, name: base.own(d.atoms.text(e.name)) }
+}
+/// Elements that run or load what could run.
+priv fn never_safe(n: SafeName) -> bool { n.ns == "" && n.name is "script" | "frame" | "iframe" | "object" | "embed" || n.ns == "s" && n.name is "script" | "use" }
+priv fn script_link(tag: SafeName, attr: str, value: str) -> bool {
+    let link = attr is "href" | "xlink:href" && tag.name is "a" | "area" | "base" || attr is "action" | "formaction"
+    if !link { return false }
+    let plain = ""
+    for c in value.chars() { let code = 0u32 + c; if code > 32 { plain.push_scalar(code) } }
+    lower(plain).starts_with("javascript:")
+}
+priv fn sanitize(mut rt: js.Runtime, parent: base.NodeId, s: Sanitizer, depth: u32) {
+    if depth > 512 { return }
+    let c = rt.host.doc.nodes[parent.ix].first
+    while c.is_some() {
+        let next = rt.host.doc.nodes[c.ix].next
+        match rt.host.doc.nodes[c.ix].kind {
+            .Comment if !s.comments => remove_node(mut rt, c)
+            .ProcessingInstruction => remove_node(mut rt, c)
+            .Element => {
+                let name = name_of(rt.host.doc, c)
+                let place: Option<u64> = if s.elements is .Some(list) { list.find_index { e => e.name == name } } else { .None }
+                if s.unwrapped.contains(name) {
+                    sanitize(mut rt, c, s, depth + 1)
+                    let child = rt.host.doc.nodes[c.ix].first
+                    while child.is_some() {
+                        let after = rt.host.doc.nodes[child.ix].next
+                        remove_node(mut rt, child)
+                        rt.host.doc.insert(parent, child, c)
+                        child = after
+                    }
+                    remove_node(mut rt, c)
+                } else if never_safe(name) || s.gone.contains(name) || s.elements.is_some() && place.is_none() { remove_node(mut rt, c) }
+                else {
+                    clean_attributes(mut rt, c, name, s, place)
+                    let inner = rt.host.doc.nodes[c.ix].content
+                    if inner.is_some() { sanitize(mut rt, inner, s, depth + 1) }
+                    sanitize(mut rt, c, s, depth + 1)
+                }
+            }
+            _ => {}
+        }
+        c = next
+    }
+}
+priv fn clean_attributes(mut rt: js.Runtime, n: base.NodeId, tag: SafeName, s: Sanitizer, place: Option<u64>) {
+    let gone: Vec<str> = []
+    for key in Element_get_attribute_names(rt.host.doc, n) {
+        let ok = !key.starts_with("on") && !script_link(tag, key, ha(rt.host.doc, n, key)) && !s.no_attributes.contains(key)
+        let listed = s.attributes.is_none()
+        if s.attributes is .Some(all) { listed = all.contains(key) || s.data && key.starts_with("data-") }
+        if place is .Some(i) {
+            if s.elements is .Some(list) {
+                if list[i].refuse.contains(key) { ok = false }
+                if list[i].allow is .Some(own) { listed = if s.attributes.is_some() { listed || own.contains(key) } else { own.contains(key) } }
+            }
+        }
+        if !ok || !listed { gone.push(key.clone()) }
+    }
+    for key in gone { Element_remove_attribute(mut rt, n, key) }
+}
+
+priv fn set_safe_html(mut rt: js.Runtime, n: base.NodeId, text: str, options: SetHTMLOptions) fails { js.Throw } {
+    let s = chosen_sanitizer(mut rt, options.sanitizer)?
+    if name_of(rt.host.doc, n).name == "script" { return }
+    let f = parse_markup(mut rt, n, text, true, false, true)?
+    sanitize(mut rt, f, s, 0)
+    sanitized_made(mut rt.host, f)
+    let target = content_target(rt.host.doc, n)
+    replace_all(mut rt, target, f)
+}
+pub fn Element_set_html(mut rt: js.Runtime, this: base.NodeId, text: str, options: SetHTMLOptions) fails { js.Throw } { set_safe_html(mut rt, this, text, options)? }
+pub fn ShadowRoot_set_html(mut rt: js.Runtime, this: base.NodeId, text: str, options: SetHTMLOptions) fails { js.Throw } { set_safe_html(mut rt, this, text, options)? }
+pub fn Document_parse_html(mut rt: js.Runtime, text: str, options: SetHTMLOptions) -> base.NodeId fails { js.Throw } {
+    let s = chosen_sanitizer(mut rt, options.sanitizer)?
+    let doc = parse_html_document(mut rt, text, html.Options {})
+    sanitize(mut rt, doc, s, 0)
+    doc
+}
+
+// -- Changing a Sanitizer. Each says whether that changed anything --
+priv fn with_sanitizer(mut rt: js.Runtime, this: Handle, move s: Sanitizer) -> bool { rt.host.slots.sanitizer.at[this.ix] = move s; true }
+pub fn Sanitizer_allow_element(mut rt: js.Runtime, this: Handle, v: js.Value) -> bool fails { js.Throw } {
+    let e = read_element(mut rt, v)?
+    let s = rt.host.slots.sanitizer.at[this.ix].clone()
+    s.unwrapped.retain { x => x != e.name }
+    if s.elements is .Some(old) {
+        let list: Vec<SafeElement> = []
+        for x in old { if x.name != e.name { list.push(x.clone()) } }
+        list.push(move e)
+        s.elements = .Some(move list)
+    } else { s.gone.retain { x => x != e.name } }
+    with_sanitizer(mut rt, this, move s)
+}
+pub fn Sanitizer_remove_element(mut rt: js.Runtime, this: Handle, v: js.Value) -> bool fails { js.Throw } {
+    let e = read_element(mut rt, v)?.name.clone()
+    let s = rt.host.slots.sanitizer.at[this.ix].clone()
+    s.unwrapped.retain { x => x != e }
+    if s.elements is .Some(old) {
+        let list: Vec<SafeElement> = []
+        for x in old { if x.name != e { list.push(x.clone()) } }
+        if list.len() == old.len() { return false }
+        s.elements = .Some(move list)
+    } else { if s.gone.contains(e) { return false }; s.gone.push(move e) }
+    with_sanitizer(mut rt, this, move s)
+}
+pub fn Sanitizer_replace_element_with_children(mut rt: js.Runtime, this: Handle, v: js.Value) -> bool fails { js.Throw } {
+    let e = read_element(mut rt, v)?.name.clone()
+    if e.ns == "" && e.name == "html" || rt.host.slots.sanitizer.at[this.ix].unwrapped.contains(e) { return false }
+    let _ = Sanitizer_remove_element(mut rt, this, v)?
+    rt.host.slots.sanitizer.at[this.ix].gone.retain { x => x != e }
+    rt.host.slots.sanitizer.at[this.ix].unwrapped.push(e.clone())
+    true
+}
+pub fn Sanitizer_allow_attribute(mut rt: js.Runtime, this: Handle, v: js.Value) -> bool fails { js.Throw } {
+    let a = read_attribute(mut rt, v)?
+    let s = rt.host.slots.sanitizer.at[this.ix].clone()
+    if s.attributes is .Some(old) {
+        if old.contains(a) { return false }
+        let list = old.clone()
+        list.push(move a)
+        s.attributes = .Some(move list)
+    } else { if !s.no_attributes.contains(a) { return false }; s.no_attributes.retain { x => x != a } }
+    with_sanitizer(mut rt, this, move s)
+}
+pub fn Sanitizer_remove_attribute(mut rt: js.Runtime, this: Handle, v: js.Value) -> bool fails { js.Throw } {
+    let a = read_attribute(mut rt, v)?
+    let s = rt.host.slots.sanitizer.at[this.ix].clone()
+    if s.attributes is .Some(old) {
+        if !old.contains(a) { return false }
+        let list = old.clone()
+        list.retain { x => x != a }
+        s.attributes = .Some(move list)
+    } else { if s.no_attributes.contains(a) { return false }; s.no_attributes.push(move a) }
+    with_sanitizer(mut rt, this, move s)
+}
+pub fn Sanitizer_set_comments(mut rt: js.Runtime, this: Handle, allow: bool) -> bool {
+    if rt.host.slots.sanitizer.at[this.ix].comments == allow { return false }
+    rt.host.slots.sanitizer.at[this.ix].comments = allow
+    true
+}
+pub fn Sanitizer_set_data_attributes(mut rt: js.Runtime, this: Handle, allow: bool) -> bool {
+    if rt.host.slots.sanitizer.at[this.ix].attributes.is_none() || rt.host.slots.sanitizer.at[this.ix].data == allow { return false }
+    rt.host.slots.sanitizer.at[this.ix].data = allow
+    true
+}
+pub fn Sanitizer_remove_unsafe(mut rt: js.Runtime, this: Handle) -> bool fails { js.Throw } {
+    let changed = false
+    for name in ["script", "frame", "iframe", "object", "embed"] { let v = rt.str(name); if Sanitizer_remove_element(mut rt, this, v)? { changed = true } }
+    changed
+}
+priv fn put_name(mut rt: js.Runtime, name: SafeName) -> js.Value {
+    let o = rt.new_object()
+    win_text(mut rt, o, "name", name.name)
+    win_text(mut rt, o, "namespace", match name.ns { "" => "http://www.w3.org/1999/xhtml", "s" => "http://www.w3.org/2000/svg", "m" => "http://www.w3.org/1998/Math/MathML", _ => name.ns })
+    o
+}
+priv fn put_attributes(mut rt: js.Runtime, list: Vec<str>) -> js.Value {
+    let out: Vec<js.Value> = []
+    for a in list {
+        let o = rt.new_object()
+        win_text(mut rt, o, "name", a)
+        win_put(mut rt, o, "namespace", js.NULL)
+        out.push(o)
+    }
+    rt.new_array(out)
+}
+pub fn Sanitizer_get(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let s = rt.host.slots.sanitizer.at[this.ix].clone()
+    let o = rt.new_object()
+    if s.attributes is .Some(all) { let v = put_attributes(mut rt, all); win_put(mut rt, o, "attributes", v) }
+    else { let v = put_attributes(mut rt, s.no_attributes); win_put(mut rt, o, "removeAttributes", v) }
+    win_put(mut rt, o, "comments", js.Value.bool(s.comments))
+    if s.attributes.is_some() { win_put(mut rt, o, "dataAttributes", js.Value.bool(s.data)) }
+    if s.elements is .Some(list) {
+        let out: Vec<js.Value> = []
+        for e in list {
+            let x = put_name(mut rt, e.name)
+            if e.allow is .Some(own) { let v = put_attributes(mut rt, own); win_put(mut rt, x, "attributes", v) }
+            if !e.refuse.is_empty() { let v = put_attributes(mut rt, e.refuse); win_put(mut rt, x, "removeAttributes", v) }
+            out.push(x)
+        }
+        let v = rt.new_array(out)
+        win_put(mut rt, o, "elements", v)
+    } else {
+        let out: Vec<js.Value> = []
+        for e in s.gone { out.push(put_name(mut rt, e)) }
+        let v = rt.new_array(out)
+        win_put(mut rt, o, "removeElements", v)
+    }
+    if !s.unwrapped.is_empty() {
+        let out: Vec<js.Value> = []
+        for e in s.unwrapped { out.push(put_name(mut rt, e)) }
+        let v = rt.new_array(out)
+        win_put(mut rt, o, "replaceWithChildrenElements", v)
+    }
+    o
+}
+
+pub fn GamepadEvent_new(mut rt: js.Runtime, name: str, init: GamepadEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_GAMEPAD_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn GamepadEvent_gamepad(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "gamepad", js.NULL) }

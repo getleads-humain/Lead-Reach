@@ -1,0 +1,104 @@
+/// Seeded parser tests. Run a longer campaign with
+/// blood test pkg/tls12/fuzz_tests.blood --release --seeds 0:2048
+namespace tls12
+
+priv fn noise(mut rng: std.rand.Rng, max: u64) -> Vec<u8> {
+    let n = rng.below(max + 1)
+    let bytes: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { bytes.push(rng.next().to_u8()) }
+    bytes
+}
+
+@derive(Eq)
+priv struct Outcome {
+    priv state: State
+    priv kind: ErrorKind
+    priv truncated: bool
+    priv plain: Vec<u8>
+    priv wire: Vec<u8>
+}
+
+/// Feed arbitrary cuts (including one-byte fragments), and check that EOF and terminal
+/// states are stable. The same bytes must mean the same thing in a single call.
+priv fn exercise(bytes: [u8], width: u64) -> Outcome {
+    let cl = test_client(Options {})
+    let plain = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    let c = test_conn(mut cl, 1, mut wire)
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(bytes.len, at + width)
+        let _ = c.receive(mut cl, bytes[at..end], mut plain, mut wire)
+        at = end
+    }
+    let state = c.eof()
+    assert state is .Failed | .Closed
+    assert c.receive(mut cl, bytes, mut plain, mut wire) == state && !c.send("late", mut wire)
+    Outcome { state, kind: c.error().kind, truncated: c.truncated(), plain: plain.into_vec(), wire: wire.into_vec() }
+}
+
+test "fuzz arbitrary stream and record framing" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..rng.below(8) {
+        let kind = (20 + rng.below(4)).to_u8()
+        let b = noise(mut rng, 512)
+        push_plain(kind, 0x0303, b, mut buf)
+    }
+    buf.push_bytes(noise(mut rng, 128))
+    assert exercise(buf, 1 + rng.below(64)) == exercise(buf, buf.len() + 1)
+}
+
+test "fuzz recorded handshake lengths contents and truncations" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let cases = recordings()
+    let bytes = unhex(cases[rng.below(cases.len())].first)
+    for _ in 0..1 + rng.below(6) {
+        let at = rng.below(bytes.len())
+        bytes[at] = rng.next().to_u8()
+    }
+    if rng.below(3) == 0 { bytes.truncate(rng.below(bytes.len())) }
+    assert exercise(bytes, 1 + rng.below(257)) == exercise(bytes, bytes.len() + 1)
+}
+
+test "fuzz framed handshakes and DER diagnostics" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let b = noise(mut rng, 512)
+    let buf = std.bytes.Bytes.new()
+    if seed % 2 == 0 {
+        buf.push_bytes(hello(0x0303, [0u8; 8], 0xc02f, ""))
+        let cert = std.bytes.Bytes.new()
+        cert.push_byte(HS_CERTIFICATE)
+        let body = open(mut cert, 3)
+        let list = open(mut cert, 3)
+        let one = open(mut cert, 3)
+        cert.push_bytes(b)
+        shut(mut cert, one, 3)
+        shut(mut cert, list, 3)
+        shut(mut cert, body, 3)
+        push_plain(REC_HANDSHAKE, 0x0303, cert, mut buf)
+    } else {
+        buf.push_bytes(hello(0x0303, [0u8; 8], 0xc02f, b))
+    }
+    let cl = test_client(Options {})
+    let _ = cl.add_intermediate(b)
+    let result = exercise(buf, 1 + rng.below(17))
+    assert result.state is .Failed && result.plain.is_empty()
+}
+
+test "fuzz authenticated post-handshake control records" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let r = rig(seed % 2 == 0)
+    let buf = std.bytes.Bytes.new()
+    let tags: [u8; 5] = [HS_TICKET, HS_KEY_UPDATE, HS_HELLO_REQUEST, HS_CERTIFICATE, HS_FINISHED]
+    buf.push_byte(tags[rng.below(tags.len)])
+    let body = open(mut buf, 3)
+    buf.push_bytes(noise(mut rng, 255))
+    shut(mut buf, body, 3)
+    let cut = rng.below(buf.len())
+    if cut > 0 { let _ = serve(mut r, REC_HANDSHAKE, buf.view_range(0, cut)) }
+    let _ = serve(mut r, REC_HANDSHAKE, buf.view_range(cut, buf.len()))
+    assert r.plain.is_empty()
+    let _ = serve(mut r, REC_ALERT, noise(mut rng, 8))
+    assert r.plain.is_empty()
+}

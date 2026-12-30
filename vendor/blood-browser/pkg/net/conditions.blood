@@ -1,0 +1,119 @@
+/// Emulated connection. Schedule *delivery*, never sleep the page thread:
+/// a slow transfer must not stall timers, the wire, or a cache hit.
+namespace net
+
+pub struct Rule {
+    pub pattern: str = ""
+    pub offline: bool = false
+    pub latency_ms: f64 = 0.0
+    pub download: f64 = -1.0
+    pub upload: f64 = -1.0
+}
+
+pub struct Conditions {
+    pub rules: Vec<Rule> = []
+    priv deadlines: Map<u64, (u64, f64)> = Map.new()
+    priv queue: Vec<Delivery> = []
+    priv queued: u64 = 0
+    priv free: u64 = 0
+}
+
+priv struct Delivery { at: u64, size: u64, event: Event }
+
+priv fn transfer_ns(n: u64, rate: f64) -> u64 {
+    if rate <= 0.0 { return 0 }
+    std.num.min(3_600_000_000_000, (n.to_f64() * 1.0e9 / rate).to_u64())
+}
+
+priv fn shaped_send(mut h: Handle, id: ReqId, move req: Request) {
+    if req.url.starts_with("https:") || req.url.starts_with("http:") {
+        let ix = h.tap.conditions.rules.find_index({ r => r.pattern.is_empty() || route_match(r.pattern, req.url) })
+        let .Some(i) = ix else { h.send(.Start { id, req: move req }); return }
+        let c: view Rule = h.tap.conditions.rules[i]
+        if c.offline {
+            h.tap.gate.ready.push(.Failed { id, kind: .Aborted, message: "net::ERR_INTERNET_DISCONNECTED" })
+            return
+        }
+        let delay = std.num.min(3_600_000_000_000, (c.latency_ms * 1.0e6).to_u64()) + transfer_ns(req.body.len(), c.upload)
+        if delay != 0 || c.download > 0.0 {
+            let rate = c.download
+            h.tap.conditions.deadlines.insert(id.raw, (std.perf.now_ns() + delay, rate))
+        }
+    }
+    h.send(.Start { id, req: move req })
+}
+
+priv fn delivery(mut c: Conditions, move ev: Event, now: u64) -> Option<Event> {
+    let (id, size, last) = match ev {
+        .Head { id, head } => {
+            if head.protocol == "cache" { let _ = c.deadlines.remove(id.raw); return .Some(move ev) }
+            (id, 0u64, !head.hop.is_empty())
+        }
+        .Data { id, bytes } => (id, bytes.len(), false)
+        .Done { id, bytes } => (id, bytes.len(), true)
+        .Failed { id, .. } => (id, 0u64, true)
+        _ => return .Some(move ev)
+    }
+    let .Some((due, rate)) = c.deadlines.remove(id.raw) else { return .Some(move ev) }
+    let at = std.num.max(now, due)
+    if size > 0 && rate > 0.0 {
+        let start = std.num.max(c.free, at)
+        at = std.num.min(now + 7_200_000_000_000, start + transfer_ns(size, rate))
+        c.free = at
+    }
+    if !last { c.deadlines.insert(id.raw, (at, rate)) }
+    if at <= now { return .Some(move ev) }
+    c.queued += size
+    c.queue.push(Delivery { at, size, event: move ev })
+    .None
+}
+
+priv fn shaped_next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
+    if h.tap.conditions.deadlines.is_empty() && h.tap.conditions.queue.is_empty() { return tapped_next(mut h, timeout_ns) }
+    let now = std.perf.now_ns()
+    let wait = timeout_ns
+    for i in 0..h.tap.conditions.queue.len() {
+        let at = h.tap.conditions.queue[i].at
+        if at <= now || h.tap.conditions.queue.len() >= 2048 || h.tap.conditions.queued >= 67_108_864 {
+            let item = h.tap.conditions.queue.remove(i) catch { NotFound {} => return .None }
+            h.tap.conditions.queued -= item.size
+            let Delivery { event, .. } = move item
+            return .Some(move event)
+        }
+        wait = std.num.min(wait, at - now)
+    }
+    let .Some(ev) = tapped_next(mut h, wait) else { return .None }
+    delivery(mut h.tap.conditions, move ev, std.perf.now_ns())
+}
+
+test "throttling keeps FIFO across a response, and never holds the wire" {
+    let c = Conditions {}
+    let id = ReqId { raw: 3 }
+    c.deadlines.insert(3, (500, 100.0))
+    assert delivery(mut c, .Data { id, bytes: [1,2] }, 1).is_none()
+    assert delivery(mut c, .Done { id, bytes: [] }, 10).is_none()
+    assert c.queue[0].at == 20_000_500 && c.queue[1].at == c.queue[0].at
+    assert delivery(mut c, .WsMessage { id: WIRE, text: false, bytes: [] }, 200).is_some()
+    assert transfer_ns(4_000_000, 0.000001) == 3_600_000_000_000
+}
+
+/// `*` and `?` wildcards, `\` escapes.
+pub fn route_match(pattern: str, text: str) -> bool {
+    let a: [u8] = pattern
+    let b: [u8] = text
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = std.u64.MAX
+    let mark: u64 = 0
+    while j < b.len() {
+        if i < a.len() && a[i] == '*' { star = i; mark = j; i += 1; continue }
+        let step: u64 = if i + 1 < a.len() && a[i] == '\\' { 2 } else { 1 }
+        if i < a.len() && (a[i] == '?' || a[i + step - 1] == b[j]) { i += step; j += 1; continue }
+        if star == std.u64.MAX { return false }
+        i = star + 1
+        mark += 1
+        j = mark
+    }
+    while i < a.len() && a[i] == '*' { i += 1 }
+    i == a.len()
+}

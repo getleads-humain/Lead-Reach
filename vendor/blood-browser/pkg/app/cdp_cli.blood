@@ -1,0 +1,166 @@
+/// The command line that starts a DevTools server: `serve --cdp`, or Chrome's own flags, which is how
+/// Puppeteer and Playwright start a browser.
+namespace app
+
+priv fn wants_cdp(args: [str]) -> bool {
+    let serve = args.len() > 0 && args[0] == "serve"
+    for a in args { if a.starts_with("--remote-debugging-") || (serve && a == "--cdp") { return true } }
+    false
+}
+
+priv fn number_in(name: str, text: str, max: u64) -> u64 fails { ApiError } {
+    let n = std.num.parse_u64(text) catch { _ => fail bad("$name needs a whole number, not $text") }
+    if n > max { fail bad("$name can be at most $max") }
+    n
+}
+
+
+/// Chrome accepts `direct://` as its no-proxy sentinel. Launchers sometimes
+/// include shell quotes in the argument, so strip one matching quote pair.
+priv fn normalize_proxy_server(value: str) -> str {
+    let text = value.trim()
+    if text.len() >= 2 && ((text.starts_with("\"") && text.ends_with("\"")) || (text.starts_with("'") && text.ends_with("'"))) { text = text[1..text.len() - 1].trim() }
+    if text == "direct://" { return "" }
+    text
+}
+
+priv fn request_block(value: str) -> net.RequestBlock fails { ApiError } {
+    let parts = value.split(",")
+    if parts.len() != 3 { fail bad("use --block-request=HOST,METHOD,TYPE") }
+    let host = std.text.lower(parts[0].trim())
+    if host != "*" {
+        let url = std.url.parse("https://$host/") ?? fail bad("--block-request needs a host or *")
+        if host.is_empty() || host != url.host || host.starts_with(".") || host.contains("*") {
+            fail bad("--block-request needs a host without a scheme, port or path")
+        }
+    }
+    if host.ends_with(".") { host = base.own(host[0..host.len() - 1]) }
+    let method = std.text.upper(parts[1].trim())
+    if !(method is "*" | "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") {
+        fail bad("--block-request needs GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS or *")
+    }
+    let dest: Option<net.Dest> = match std.text.lower(parts[2].trim()) {
+        "*" => .None, "document" => .Some(.Document), "frame" => .Some(.Frame)
+        "script" => .Some(.Script), "style" => .Some(.Style), "image" => .Some(.Image)
+        "font" => .Some(.Font), "media" => .Some(.Media), "fetch" => .Some(.Fetch)
+        "xhr" => .Some(.Xhr), "worker" => .Some(.Worker), "websocket" => .Some(.WebSocket)
+        "other" => .Some(.Other)
+        _ => fail bad("unknown resource type in --block-request")
+    }
+    net.RequestBlock { host, method, dest }
+}
+
+/// Only these launch switches also consume a value in the next argument.
+priv fn launch_takes_value(name: str) -> bool {
+    name is "--port" | "--remote-debugging-port" | "--host" | "--token" | "--max-clients" | "--window-size" | "--user-agent" | "--proxy-server" | "--page-memory-mb" | "--allow-origin"
+}
+
+/// Chrome's flags that mean something here. The many others it takes are accepted and ignored: launchers
+/// pass dozens.
+priv fn cdp_config(args: [str], secret: str) -> CdpConfig fails { ApiError } {
+    let c = CdpConfig { port: 9222, page: CdpPageConfig {} }
+    // `serve` is a service for many clients; Chrome's flags mean one browser for whoever started it.
+    let serve = args.len() > 0 && args[0] == "serve"
+    let cdp_mode = false
+    let webdriver_mode = false
+    for arg in args {
+        if arg == "--cdp" { cdp_mode = true }
+        if arg == "--webdriver" { webdriver_mode = true }
+    }
+    c.private_clients = serve
+    c.token = base.own(secret)
+    let private_networks: Option<bool> = .None
+    let extensions_disabled = false
+    let automation = false
+    let files = false
+    let no_proxy_server = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") {
+            // Chrome opens addresses given to it.
+            if a != "serve" { c.first_url = if a == "about:blank" { a } else { tidy_url(a)? } }
+            continue
+        }
+        let at = a.find("=") ?? a.len()
+        let name = base.own(a[..at])
+        let value = if at < a.len() { base.own(a[at + 1..]) } else { "" }
+        if at == a.len() && launch_takes_value(name) && i < args.len() { value = args[i].clone(); i += 1 }
+        match name {
+            "--port" | "--remote-debugging-port" => { c.port = number_in(name, value, 65_535)?.to_u16(); c.port_given = true }
+            "--remote-debugging-pipe" => c.pipe = true
+            "--enable-automation" | "--enable-unsafe-extension-debugging" => if !serve { automation = true }
+            "--auto-open-devtools-for-tabs" => c.auto_inspect = true
+            "--disable-extensions" => extensions_disabled = true
+            "--remote-debugging-address" | "--host" => c.host = if value == "localhost" { "127.0.0.1" } else { value.replace("[", "").replace("]", "") }
+            "--token" => c.token = value
+            "--max-clients" => c.max_clients = number_in(name, value, 65_536)?
+            "--block-request" => {
+                if c.page.block_requests.len() >= 128 { fail bad("At most 128 request rules") }
+                c.page.block_requests.push(request_block(value)?)
+            }
+            "--page-memory-mb" => {
+                if !serve || !cdp_mode || webdriver_mode { fail bad("--page-memory-mb is only available with serve --cdp") }
+                let bytes = number_in(name, value, js.MAX_PAGE_LIMIT / 1_048_576)? * 1_048_576
+                if bytes < js.PAGE_LIMIT { fail bad("--page-memory-mb must be at least 768") }
+                c.page.memory_limit = bytes
+            }
+            "--allow-origin" => {
+                let site = exact_origin(value)?
+                if c.page.allow_origins.len() >= 128 { fail bad("At most 128 allowed origins") }
+                c.page.allow_origins.push(site)
+            }
+            "--allow-local-files" => files = true
+            "--shared" => c.private_clients = false
+            "--allow-private-networks" => private_networks = .Some(true)
+            "--process-per-page" => c.process_per_page = true
+            "--disable-back-forward-cache" => c.page.history_cache = false
+            "--enable-back-forward-cache" => c.page.history_cache = true
+            "--disable-frame-rate-limit" => c.page.fast_frames = true
+            "--site-per-process" => c.page.frame_targets = true
+            "--enable-features" | "--disable-features" => {
+                for part in value.split(",") {
+                    if part == "IsolateSandboxedIframes" { c.page.sandbox_targets = name == "--enable-features" }
+                    if part == "BackForwardCache" { c.page.history_cache = name == "--enable-features" }
+                    if part == "WebMCP" { c.page.model_context = name == "--enable-features" }
+                }
+            }
+            "--no-first-page" => c.first_page = false
+            "--no-startup-window" => c.first_page = false
+            "--user-data-dir" => c.user_data_dir = value
+            "--window-size" => {
+                let d = value.split(if value.contains("x") { "x" } else { "," })
+                if d.len() != 2 { fail bad("write --window-size as WIDTH,HEIGHT") }
+                c.page.width = number_in(name, d[0], 65_535)?.to_u32()
+                c.page.height = number_in(name, d[1], 65_535)?.to_u32()
+            }
+            "--user-agent" => c.page.user_agent = value
+            "--lang" => c.page.language = value
+            "--proxy-server" => if !no_proxy_server { c.page.proxy = normalize_proxy_server(value) }
+            "--no-proxy-server" => no_proxy_server = true
+            "--proxy-bypass-list" => c.page.no_proxy = value
+            "--host-resolver-rules" => c.page.host_rules = value
+            "--ignore-certificate-errors" => c.page.insecure = true
+            "--cdp" | "--webdriver" => {}
+            // Of ours a wrong name is a mistake; Chrome's are too many to know.
+            _ => if serve { fail bad("unknown option for serve --cdp: $name") }
+        }
+    }
+    // Validate only the final setting: --no-proxy-server wins regardless of
+    // ordering and may deliberately suppress an otherwise invalid proxy flag.
+    if no_proxy_server { c.page.proxy = "" }
+    if !c.page.proxy.is_empty() {
+        let trial = net.Config {}
+        set_proxies(mut trial, c.page.proxy) catch { e => fail bad("--proxy-server: ${e.message}") }
+    }
+    c.bidi = !serve && (c.port_given || !c.pipe)
+    let local = c.host.starts_with("127.") || c.host == "::1"
+    if c.token == "" && !local { fail bad("--host ${c.host} is reachable from other machines: set --token or BLOOD_BROWSER_TOKEN") }
+    for b in octets(c.token) { if b < 33 || b > 126 { fail bad("the token must be printable ASCII without spaces") } }
+    // Whoever needs a token may be on another machine, and has no business in the files of this one.
+    c.addons = !serve && automation && !extensions_disabled && local && c.token == "" && (c.pipe || c.port == 0)
+    c.page.files = c.token == "" || files
+    c.page.private_networks = c.token == "" || private_networks == .Some(true)
+    c
+}

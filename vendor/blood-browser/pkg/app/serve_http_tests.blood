@@ -1,0 +1,83 @@
+namespace app
+
+priv fn head_of(text: str) -> ReqHead fails { std.Malformed } {
+    match read_head(text, 0) { .Ready { head, .. } => head.clone(), _ => fail std.Malformed { at: 0 } }
+}
+
+priv fn refused(text: str) -> u16 {
+    match read_head(text, 0) { .Bad { status, .. } => status, .More => 1, .Ready { .. } => 0 }
+}
+
+test "a request head is read" {
+    let h = head_of("POST /v1/html?a=1&b=%20 HTTP/1.1\r\nHost: x:1\r\nContent-Length: 12\r\nauthorization:  Bearer t \r\nAccept: */*\r\nX-Other: 1\r\n\r\nrest")?
+    assert h.method == "POST" && h.path == "/v1/html" && h.query == "a=1&b=%20" && h.host == "x:1"
+    assert h.length == .Some(12) && h.authorization == "Bearer t" && h.keep_alive && !h.chunked
+}
+
+test "a head that comes in pieces is waited for" {
+    let whole = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    for n in 0..whole.len() { assert read_head(whole[0..n], 0) is .More }
+    assert read_head(whole, whole.len() - 1) is .Ready { .. }
+}
+
+test "connection handling follows the version" {
+    assert !head_of("GET / HTTP/1.0\r\n\r\n")?.keep_alive
+    assert head_of("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n")?.keep_alive
+    assert !head_of("GET / HTTP/1.1\r\nHost: a\r\nConnection: x, Close\r\n\r\n")?.keep_alive
+}
+
+test "ambiguous and malformed requests are refused" {
+    assert refused("GET / HTTP/1.1\r\n\r\n") == 400
+    assert refused("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n") == 400
+    assert refused("GET /  HTTP/1.1\r\nHost: a\r\n\r\n") == 400
+    assert refused("GET / HTTP/2.0\r\nHost: a\r\n\r\n") == 505
+    assert refused("GET x HTTP/1.1\r\nHost: a\r\n\r\n") == 400
+    assert refused("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n") == 400
+    assert refused("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\n") == 400
+    assert refused("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+    assert refused("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n") == 501
+    assert refused("GET / HTTP/1.1\r\nHost : a\r\n\r\n") == 400
+    assert refused("GET / HTTP/1.1\r\nHost: a\r\nX: a\nb\r\n\r\n") == 400
+    assert refused("G\x01T / HTTP/1.1\r\nHost: a\r\n\r\n") == 400
+}
+
+test "an endless head is cut off" {
+    let s: str = "GET / HTTP/1.1\r\nHost: a\r\nX: "
+    for _i in 0..MAX_HEAD { s.push("a") }
+    assert refused(s) == 431
+    let many: str = "GET / HTTP/1.1\r\nHost: a\r\n"
+    for _i in 0..MAX_HEADERS { many.push("X: a\r\n") }
+    many.push("\r\n")
+    assert refused(many) == 431
+}
+
+test "chunks decode the same however they are cut" {
+    let wire = "4\r\nWiki\r\n5;x=y\r\npedia\r\n0\r\nT: 1\r\n\r\nNEXT"
+    for cut in 0..wire.len() - 4 {
+        let out = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let st: ChunkState = .Size
+        let first = read_chunks(wire[0..cut], mut at, mut st, mut out, 100)
+        assert first is .More
+        assert read_chunks(wire, mut at, mut st, mut out, 100) is .Done
+        assert (out.to_str()?) == "Wikipedia" && at == wire.len() - 4
+    }
+}
+
+test "chunks past the limit or malformed are refused" {
+    for bad in ["zz\r\n", "\r\n", "1\r\nab\r\n", "1 \r\na\r\n"] {
+        let out = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let st: ChunkState = .Size
+        assert read_chunks(bad, mut at, mut st, mut out, 100) is .Bad
+    }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let st: ChunkState = .Size
+    assert read_chunks("ffffffffffffffff\r\n", mut at, mut st, mut out, 100) is .TooLarge
+    assert read_chunks("65\r\n", mut at, mut st, mut out, 100) is .TooLarge
+}
+
+test "a header value can't end its line" {
+    assert header_safe("http://a/\r\nX: y é") == "http://a/%0D%0AX:%20y%20%C3%A9"
+}

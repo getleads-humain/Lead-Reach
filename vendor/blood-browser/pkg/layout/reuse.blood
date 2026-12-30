@@ -1,0 +1,442 @@
+namespace layout
+
+/// What inline contexts were made from, beside what shaping made of it.
+/// Together with the text arena this is the complete input of finish():
+/// compare it, not hashes or dirty marks, before taking anything over.
+priv struct Sources {
+    raw:Vec<RawItem> = []
+    /// By Ctx.ifcs index: the context's part of `raw`.
+    spans:Vec<(u32,u32)> = []
+    /// By Ctx.items index: the entry of `raw` it was cut from.
+    of_item:Vec<u32> = []
+    /// Text styles by index, for comparing across a rebuilt style pool.
+    texts:Map<u32,css.TextStyle> = Map.new()
+}
+
+/// Every box's input to the constraint solver, taken after preparation.
+@derive(Copy, Eq)
+priv struct Made {
+    kind:Kind
+    pseudo:css.Pseudo
+    inline_level:bool
+    sign:u8
+    node:u32
+    parent:u32
+    first:u32
+    next:u32
+    origin:u32
+    cb:u32
+    flags:u32
+    row_span:u32
+    col_span:u32
+    gutter_l:f32
+    gutter_r:f32
+    border:base.Edges
+    nat:Replaced
+}
+
+/// Solver inputs which don't belong to one box.
+priv struct Shared {
+    made:Vec<Made> = []
+    /// Index into `ls` of each box.
+    style_of:Vec<u32> = []
+    ls:Vec<LStyle> = []
+    grids:Vec<css.GridStyle> = []
+    grid_of:Map<u32,u32> = Map.new()
+    /// Transforms project overflow into the ancestors. By `ls` index.
+    transforms:Map<u32,(Vec<css.TransformOp>,(css.Len,css.Len))> = Map.new()
+    exprs:Vec<css.LenExpr> = []
+    shapes:bool = false
+    quirks:bool = false
+    quirky_lines:bool = false
+    scale:f32 = 1.0
+    viewport:base.Size = base.Size { w:0.0,h:0.0 }
+    /// Style pool generation, and the style of each node, pseudo-element and box in it.
+    epoch:u64 = 0
+    style_ids:Vec<u32> = []
+    pseudos:Map<(u32,css.Pseudo),u32> = Map.new()
+    box_style:Vec<u32> = []
+    replaced:Map<u32,Replaced> = Map.new()
+}
+
+priv fn capture(c:Ctx,s:css.Styles,replaced:Map<u32,Replaced>) -> Shared {
+    let made:Vec<Made> = Vec.with_capacity(c.w.len())
+    let style_of:Vec<u32> = Vec.with_capacity(c.w.len())
+    let box_style:Vec<u32> = Vec.with_capacity(c.w.len())
+    for i in 0..c.w.len() {
+        let b = c.t.boxes[i]
+        let w = c.w[i]
+        made.push(Made { kind:b.kind,pseudo:b.pseudo,inline_level:b.inline_level,sign:w.sign,
+            node:b.node.ix,parent:b.parent,first:b.first,next:b.next,origin:b.origin,cb:w.cb,flags:w.flags,
+            row_span:b.row_span,col_span:b.col_span,gutter_l:b.gutter_l,gutter_r:b.gutter_r,border:b.border,nat:w.nat })
+        style_of.push(w.ls)
+        box_style.push(b.style)
+    }
+    Shared { made:move made,style_of:move style_of,box_style:move box_style,transforms:transforms_of(c,s),
+        epoch:s.epoch,style_ids:s.of_node.clone(),pseudos:s.pseudos.clone(),replaced:replaced.clone(),shapes:!c.exprs.shapes.is_empty(),
+        quirks:c.quirks,quirky_lines:c.quirky_lines,scale:c.scale,viewport:c.t.viewport }
+}
+
+priv fn transforms_of(c:Ctx,s:css.Styles) -> Map<u32,(Vec<css.TransformOp>,(css.Len,css.Len))> {
+    let out:Map<u32,(Vec<css.TransformOp>,(css.Len,css.Len))> = Map.new()
+    add_transforms(c,s,0,mut out)
+    out
+}
+
+/// Those of the layout styles from `from` on.
+priv fn add_transforms(c:Ctx,s:css.Styles,from:u64,mut out:Map<u32,(Vec<css.TransformOp>,(css.Len,css.Len))>) {
+    for i in from..c.ls.len() {
+        let l = c.ls[i]
+        if l.transformed && l.style < s.pool.len() && !s.pool[l.style].transform.is_empty() {
+            out.insert(i.to_u32(),(s.pool[l.style].transform.clone(),s.pool[l.style].transform_origin))
+        }
+    }
+}
+
+/// Do two text styles shape and break the same text the same way?
+/// Families may resolve differently only if the font database changed.
+priv fn same_source(a:css.TextStyle,b:css.TextStyle) -> bool {
+    same_font(a,b) && a.small_caps == b.small_caps && a.all_small == b.all_small && a.white_space == b.white_space &&
+        a.word_break == b.word_break && a.direction == b.direction && (a.line_height is .Normal) == (b.line_height is .Normal)
+}
+
+/// Do this style's families still give the faces of the last solve?
+priv fn settled(mut c:Ctx,s:css.Styles,mut db:fonts.FontDb,tx:u32) -> bool {
+    let version = c.previous[0].version
+    if version == db.version { return true }
+    while c.settled.len() <= tx { c.settled.push(0) }
+    if c.settled[tx] == 0 {
+        let t = s.texts[tx]
+        let q = fonts.Query { families:t.families.clone(),weight:t.weight,slant:t.slant,stretch:t.stretch }
+        c.settled[tx] = if db.settled(q,version) { 1 } else { 2 }
+    }
+    c.settled[tx] == 1
+}
+
+priv fn same_text(mut c:Ctx,s:css.Styles,old:u32,now:u32) -> bool {
+    while c.text_pairs.len() <= now { c.text_pairs.push(NONE) }
+    if c.text_pairs[now] == old { return true }
+    let .Some(t) = c.previous[0].sources.texts.get_view(old) else { return false }
+    if now >= s.texts.len() || !same_source(t,s.texts[now]) { return false }
+    c.text_pairs[now] = old
+    true
+}
+
+/// A box of the previous tree that is probably the same one. Only a
+/// place to look: callers compare everything they take from it.
+priv fn old_box(c:Ctx,b:u32) -> u32 {
+    let at = b
+    let up:u32 = 0
+    while c.t.boxes[at].node.is_none() {
+        if up == 4 || c.t.boxes[at].first == NONE { return NONE }
+        at = c.t.boxes[at].first
+        up += 1
+    }
+    let t:view Tree = c.old[0]
+    let x = c.t.boxes[at]
+    if x.node.ix >= t.of_node.len() { return NONE }
+    let m = t.of_node[x.node.ix]
+    if m == NONE { return NONE }
+    if x.pseudo is .None {
+        if c.t.of_node[x.node.ix] != at { return NONE }
+    } else {
+        // Generated boxes are among the first or the last children.
+        let k = t.boxes[m].first
+        let found = NONE
+        for _ in 0..4 {
+            if k == NONE { break }
+            if t.boxes[k].node == x.node && t.boxes[k].pseudo == x.pseudo { found = k; break }
+            k = t.boxes[k].next
+        }
+        if found == NONE {
+            k = t.boxes[m].last
+            if k == NONE || t.boxes[k].node != x.node || t.boxes[k].pseudo != x.pseudo { return NONE }
+            found = k
+        }
+        m = found
+    }
+    for _ in 0..up {
+        m = t.boxes[m].parent
+        if m == NONE || t.boxes[m].node.is_some() { return NONE }
+    }
+    m
+}
+
+priv fn old_ifc(c:Ctx,b:u32) -> u32 {
+    if c.previous.is_empty() || c.old.is_empty() { return NONE }
+    let m = old_box(c,b)
+    if m >= c.old_ifcs.len() { return NONE }
+    c.old_ifcs[m]
+}
+
+priv fn index_previous(mut c:Ctx) {
+    c.old_ifcs = Vec.filled(c.old[0].boxes.len(),NONE)
+    for i in 0..c.previous[0].ifcs.len() {
+        let b = c.previous[0].ifcs[i].b
+        if b < c.old_ifcs.len() { c.old_ifcs[b] = i.to_u32() }
+    }
+}
+
+/// Take over a whole inline context: same text, same items, same styles
+/// and the same fonts. Box numbers, text offsets and style indexes are
+/// the only things that may have moved.
+priv fn reuse_ifc(mut c:Ctx,p:Prep,s:css.Styles,mut db:fonts.FontDb,b:u32,i:u32,isolates:bool) -> bool {
+    if i == NONE { return false }
+    let q = c.previous[0].ifcs[i]
+    let span = c.previous[0].sources.spans[i]
+    let rtl = c.ts[c.ls[c.w[b].ls].text].rtl
+    if (span.1 - span.0).to_u64() != p.raw.len() || q.rtl != rtl || q.plain != (c.st(b).bidi is .Plaintext) ||
+        !c.previous[0].source.view_of()[q.text_from..q.text_to].eq(p.text) { return false }
+    if q.bidi != (rtl || isolates || fonts.needs_bidi(p.text)) { return false }
+    for j in 0..p.raw.len() {
+        let a = c.previous[0].sources.raw[span.0.to_u64() + j]
+        let z = p.raw[j]
+        if a.k != z.k || a.joins != z.joins || a.from != z.from || a.to != z.to || !same_text(mut c,s,a.tx,z.tx) || !settled(mut c,s,mut db,z.tx) { return false }
+    }
+    // Taken by another context already: the hint was ambiguous.
+    for j in q.from..q.to {
+        let it = c.previous[0].items[j]
+        if it.k is .Text && (it.run == NONE || !db.kept_since(c.previous[0].runs[it.run].face,c.previous[0].version)) { return false }
+    }
+    let base_at = c.t.text.len().to_u32()
+    c.t.text.push_str(p.text)
+    let first = c.items.len().to_u32()
+    let last_box = NONE
+    for j in q.from..q.to {
+        let it = c.previous[0].items[j]
+        let r = c.previous[0].sources.of_item[j] - span.0
+        let x = p.raw[r]
+        let old_tx = it.tx
+        it.box = x.box
+        it.tx = x.tx
+        it.from = it.from - q.text_from + base_at
+        it.to = it.to - q.text_from + base_at
+        let s0 = c.segs.len().to_u32()
+        for k in it.s0..it.s1 {
+            let g = c.previous[0].segs[k]
+            g.to = g.to - q.text_from + base_at
+            c.segs.push(g)
+        }
+        if it.s1 > it.s0 { it.s0 = s0; it.s1 = c.segs.len().to_u32() } else { it.s0 = 0; it.s1 = 0 }
+        if it.run != NONE {
+            it.run = take_run(mut c,j)
+        }
+        // Measured on first use for tabs and discretionary breaks.
+        if c.ts[x.tx].space.is_nan() { c.ts[x.tx].space = c.previous[0].ts[old_tx].space }
+        if c.ts[x.tx].hyphen.is_nan() { c.ts[x.tx].hyphen = c.previous[0].ts[old_tx].hyphen }
+        if it.k is .Text | .Tab | .Br && c.t.boxes[it.box].kind is .Text {
+            if it.box != last_box { c.t.boxes[it.box].text_from = it.from }
+            c.t.boxes[it.box].text_to = it.to
+            last_box = it.box
+        }
+        c.items.push(it)
+        if c.keep { c.sources.of_item.push(c.sources.raw.len().to_u32() + r) }
+    }
+    c.w[b].ifc = c.ifcs.len().to_u32()
+    c.ifcs.push(Ifc { b,from:first,to:c.items.len().to_u32(),text_from:base_at,text_to:c.t.text.len().to_u32(),..q })
+    keep_raw(mut c,p.raw.view_of())
+    c.taken += if i + 1 == c.ifcs.len() { 1 } else { 0 }
+    c.t.reused_text += 1
+    true
+}
+
+priv fn keep_raw(mut c:Ctx,raw:[RawItem]) {
+    if !c.keep { return }
+    let from = c.sources.raw.len().to_u32()
+    for x in raw { c.sources.raw.push(x) }
+    c.sources.spans.push((from,c.sources.raw.len().to_u32()))
+}
+
+/// Move the glyphs of old item `j` to the current run arena.
+priv fn take_run(mut c:Ctx,j:u32) -> u32 {
+    let at = c.previous[0].items[j].run
+    c.previous[0].items[j].run = NONE
+    let r = c.previous[0].runs[at]
+    let out = fonts.Run { face:r.face,size:r.size,rtl:r.rtl,synth_bold:r.synth_bold,synth_italic:r.synth_italic,width:r.width,glyphs:[] }
+    out.glyphs = std.mem.take(mut c.previous[0].runs[at].glyphs)
+    c.runs.push(move out)
+    c.runs.len().to_u32() - 1
+}
+
+/// One shaped run of a context that isn't the same as a whole: other text
+/// in it changed, or fonts have loaded since. The caller has chosen the
+/// face again. `at` follows the old items, which keep their order.
+priv fn reuse_run(mut c:Ctx,s:css.Styles,db:fonts.FontDb,mut at:u32,i:u32,tx:u32,text:[u8],face:fonts.FaceId,rtl:bool) -> u32 {
+    if i == NONE { return NONE }
+    let end = c.previous[0].ifcs[i].to
+    let seen:u32 = 0
+    let j = at
+    while j < end && seen < 6 {
+        let it = c.previous[0].items[j]
+        if it.k is .Text && it.run != NONE {
+            seen += 1
+            let r = c.previous[0].runs[it.run]
+            if r.face == face && r.rtl == rtl && c.previous[0].source.view_of()[it.from..it.to].eq(text) &&
+                db.kept_since(face,c.previous[0].version) && same_text(mut c,s,it.tx,tx) &&
+                c.ts[tx].face == c.previous[0].ts[it.tx].face {
+                at = j + 1
+                return take_run(mut c,j)
+            }
+        }
+        j += 1
+    }
+    NONE
+}
+
+/// The solver reads nothing but what is compared here, so equal inputs
+/// have the published result of the last solve. Scroll offsets are the
+/// caller's to restore, as after any other solve.
+priv fn same_inputs(mut c:Ctx,s:css.Styles,db:fonts.FontDb,now:Shared) -> bool {
+    if c.previous.is_empty() || c.old.is_empty() || c.t.cut || c.old[0].cut || c.previous[0].moved { return false }
+    let held:view Shared = c.previous[0].shared
+    let n = c.t.boxes.len()
+    if held.made.len() != n || c.old[0].boxes.len() != n || c.ifcs.len() != c.previous[0].ifcs.len() || c.taken != c.ifcs.len() ||
+        c.runs.len() != c.previous[0].runs.len() ||
+        held.quirks != now.quirks || held.quirky_lines != now.quirky_lines || held.scale != now.scale || held.viewport != now.viewport ||
+        held.shapes || now.shapes || c.t.generated.len() != c.old[0].generated.len() ||
+        c.exprs.exprs.len() < held.exprs.len() { return false }
+    for i in 0..held.exprs.len() { if held.exprs[i] != c.exprs.exprs[i] { return false } }
+    for k in c.t.generated.keys_view() { if c.t.generated.lookup(k) != c.old[0].generated.lookup(k) { return false } }
+    let pairs:Vec<u32> = Vec.filled(c.ls.len(),NONE)
+    for i in 0..n {
+        if now.made[i] != held.made[i] { return false }
+        let a = held.style_of[i]
+        let z = now.style_of[i]
+        if pairs[z] == a { continue }
+        // An ellipsis or a hyphen is shaped at the very end.
+        if !same_style(c,held,now,a,z) || !db.kept_since(c.ts[c.ls[z].text].face,c.previous[0].version) { return false }
+        pairs[z] = a
+    }
+    true
+}
+
+/// One pair of layout styles, with the text metrics and grid behind them.
+priv fn same_style(c:Ctx,held:Shared,now:Shared,a:u32,z:u32) -> bool {
+    let old = held.ls[a]
+    let new = c.ls[z]
+    let m = c.previous[0].ts[old.text]
+    let k = c.ts[new.text]
+    // The viewport names the first text style of the pool, whose it may
+    // be, and only its direction matters unless lines go right into it.
+    if z == 0 && !c.has(0,W_INLINE) {
+        if m.rtl != k.rtl || m.align != k.align || m.mode != k.mode || m.collapse_borders != k.collapse_borders { return false }
+    } else if !same_metrics(m,k) { return false }
+    old.style = 0
+    old.text = 0
+    new.style = 0
+    new.text = 0
+    if old != new { return false }
+    let g = held.grid_of.lookup(a)
+    let h = c.grid_of.lookup(z)
+    if g is .Some(i) && h is .Some(j) { if held.grids[i] != c.grids[j] { return false } }
+    else if g.is_some() || h.is_some() { return false }
+    let t = held.transforms.get_view(a)
+    let u = now.transforms.get_view(z)
+    if t is .Some(x) && u is .Some(y) { return x.0 == y.0 && x.1 == y.1 }
+    t.is_none() && u.is_none()
+}
+
+/// Publish the previous geometry with the new paint styles.
+priv fn republish(mut c:Ctx,version:u64,move now:Shared) -> Tree {
+    let t = c.old.pop() ?? Tree { boxes:[],lines:[],frags:[],runs:[],text:std.bytes.Bytes.new(),of_node:[],viewport:c.t.viewport,page:c.t.page,version:0 }
+    let held = c.previous.pop() ?? return move t
+    for i in 0..t.boxes.len() {
+        t.boxes[i].style = c.t.boxes[i].style
+        t.boxes[i].scroll_x = 0.0
+        t.boxes[i].scroll_y = 0.0
+        // The web layer measures how far the text of a field scrolls.
+        if t.boxes[i].kind is .Replaced {
+            let w = t.boxes[i].client_width()
+            // One that clips counts its padding, however little room there is: `padded_extent`.
+            let clips = !(c.st(i.to_u32()).overflow_x is .Visible | .Clip) || !(c.st(i.to_u32()).overflow_y is .Visible | .Clip)
+            if clips && t.boxes[i].scroll_back & 1 == 0 { w = fmax(w,t.boxes[i].padding.r - t.boxes[i].scroll_edges().l) }
+            t.boxes[i].scroll_w = w
+        }
+        if i < held.solved.w.len() { held.solved.w[i].ls = c.w[i].ls }
+    }
+    held.solved.ls_of = std.mem.take(mut c.ls_of)
+    held.solved.anon = std.mem.replace(mut c.anon,Map.new())
+    held.solved.grid_alias = std.mem.replace(mut c.grid_alias,Map.new())
+    if !held.prefix.is_empty() && held.solved.cuts.is_empty() { held.solved.cuts = std.mem.take(mut held.prefix[0].cuts) }
+    if !t.pins.is_empty() { t.scroll_to(0,0.0,0.0) }
+    // Runs kept their order, so the loans still name the right ones.
+    for loan in held.loans { t.runs[loan.1].glyphs = std.mem.take(mut c.runs[loan.0].glyphs) }
+    t.of_node = std.mem.take(mut c.t.of_node)
+    t.text = std.mem.replace(mut c.t.text,std.bytes.Bytes.new())
+    t.controls = std.mem.take(mut c.t.controls)
+    t.version = c.t.version
+    t.reused_text = c.t.reused_text
+    t.reused_lines = c.t.reused_text
+    t.resumed = 0
+    t.republished += 1
+    if !held.leaves.index.is_empty() && held.leaves.entries.len() == c.leaves.entries.len() {
+        for i in 0..held.leaves.entries.len() {
+            let was = held.leaves.entries[i]
+            c.leaves.entries[i] = Leaf { ifc:c.leaves.entries[i].ifc,tx:c.leaves.entries[i].tx,..was }
+        }
+        c.leaves.rows = std.mem.take(mut held.leaves.rows)
+        held.leaves = std.mem.replace(mut c.leaves,Leaves {})
+    } else { held.leaves = Leaves {} }
+    held.prefix.clear()
+    held.rebound = false
+    held.version = version
+    held.ifcs = std.mem.take(mut c.ifcs)
+    held.items = std.mem.take(mut c.items)
+    held.segs = std.mem.take(mut c.segs)
+    held.runs = std.mem.take(mut c.runs)
+    held.ts = std.mem.take(mut c.ts)
+    held.sources = std.mem.replace(mut c.sources,Sources {})
+    held.shared = keep_shared(mut c,move now)
+    t.retained.push(move held)
+    move t
+}
+
+priv fn keep_shared(mut c:Ctx,move now:Shared) -> Shared {
+    now.ls = std.mem.take(mut c.ls)
+    now.grids = std.mem.take(mut c.grids)
+    now.grid_of = std.mem.replace(mut c.grid_of,Map.new())
+    now.exprs = std.mem.take(mut c.exprs.exprs)
+    move now
+}
+
+priv fn keep_texts(mut c:Ctx,s:css.Styles) {
+    for i in 0..c.ts.len().to_u32() {
+        if !c.ts[i].ready || i >= s.texts.len() || c.sources.texts.contains(i) { continue }
+        let old:Option<css.TextStyle> = .None
+        if i < c.text_whole.len() && c.text_whole[i] && !c.previous.is_empty() { old = c.previous[0].sources.texts.remove(i) }
+        if move old is .Some(t) { c.sources.texts.insert(i,move t) } else { c.sources.texts.insert(i,s.texts[i].clone()) }
+    }
+}
+
+/// Everything `TStyle` is made from.
+priv fn same_text_style(a:css.TextStyle,b:css.TextStyle) -> bool {
+    same_source(a,b) && a.line_height == b.line_height && a.align == b.align && a.align_last == b.align_last && a.indent == b.indent &&
+        a.transform == b.transform && a.balance == b.balance && a.pretty == b.pretty && a.overflow_wrap == b.overflow_wrap &&
+        a.tab_size == b.tab_size && a.tab_size_px == b.tab_size_px && a.ruby_apart == b.ruby_apart && a.border_collapse == b.border_collapse &&
+        a.border_spacing == b.border_spacing && a.caption_bottom == b.caption_bottom && a.visibility == b.visibility &&
+        a.list_inside == b.list_inside && a.emphasis == b.emphasis && a.emphasis_under == b.emphasis_under
+}
+
+/// The style of the same number in the last solve is nearly always the
+/// same style, even in a pool made from scratch. Take its metrics then.
+priv fn ready_before(mut c:Ctx,s:css.Styles,mut db:fonts.FontDb,i:u32) -> bool {
+    if c.previous.is_empty() || i >= c.previous[0].ts.len() || !c.previous[0].ts[i].ready { return false }
+    let .Some(old) = c.previous[0].sources.texts.get_view(i) else { return false }
+    if !same_text_style(old,s.texts[i]) || !settled(mut c,s,mut db,i) ||
+        !db.kept_since(c.previous[0].ts[i].face,c.previous[0].version) { return false }
+    c.ts[i] = c.previous[0].ts[i]
+    while c.text_whole.len() <= i { c.text_whole.push(false) }
+    c.text_whole[i] = true
+    true
+}
+
+/// The two shortcuts for a sole word-separated text child don't collect
+/// raw items. Theirs is always the one item, over the whole context.
+priv fn keep_simple(mut c:Ctx) {
+    let q = c.ifcs[c.ifcs.len()-1]
+    let it = c.items[q.from]
+    let at = c.sources.raw.len().to_u32()
+    c.sources.of_item.push(at)
+    c.sources.raw.push(RawItem { k:it.k,box:it.box,from:0,to:q.text_to-q.text_from,tx:it.tx })
+    c.sources.spans.push((at,at+1))
+}

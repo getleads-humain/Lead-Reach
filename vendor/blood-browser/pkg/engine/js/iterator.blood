@@ -1,0 +1,213 @@
+namespace js
+
+/// Cache next once, as required even if someone changes it during iteration.
+@derive(Copy)
+pub struct Iter { pub object: Value, pub next: Value }
+
+pub fn Runtime.iterate(mut rt: Runtime, v: Value) -> Iter fails { Throw } {
+    let f = rt.get_method(v, js.sym.AT_ITERATOR)?
+    if f.is_undefined() { fail rt.type_error("Value is not iterable") }
+    let object = if v.is_object() && f == rt.proto(F_ARRAY_VALUES) { array_iterator(mut rt, v, 3) } else { rt.call(f, v, [])? }
+    if !object.is_object() { fail rt.type_error("Iterator is not an object") }
+    Iter { object, next: rt.get(object, js.sym.NEXT)? }
+}
+
+priv fn array_iterator(mut rt: Runtime, o: Value, mode: u64) -> Value {
+    rt.new_state_object(rt.proto(P_ARRAY_ITERATOR), STATE_ARRAY_ITERATOR, [o, Value.int(0), Value.raw(mode)])
+}
+
+/// The kind of a built-in iterator with its original `next`, or 0. Scripts can't tell whether
+/// `next` is called on such a one.
+priv fn plain_iterator(rt: Runtime, it: Iter) -> u32 {
+    if rt.class_of(it.object) != CLASS_STATE { return 0 }
+    let kind = rt.hidden(it.object, 0).bits.to_u32()
+    let next = match kind {
+        STATE_ARRAY_ITERATOR => F_ARRAY_ITERATOR_NEXT
+        STATE_STRING_ITERATOR => F_STRING_ITERATOR_NEXT
+        STATE_MAP_ITERATOR => F_MAP_ITERATOR_NEXT
+        STATE_SET_ITERATOR => F_SET_ITERATOR_NEXT
+        _ => { return 0 }
+    }
+    if it.next == rt.proto(next) { kind } else { 0 }
+}
+
+pub fn Runtime.step(mut rt: Runtime, it: Iter) -> Option<Value> fails { Throw } {
+    let kind = plain_iterator(rt, it)
+    if kind != 0 {
+        rt.tick()?
+        // A getter of an element may run a script, and the caller holds bare values.
+        rt.no_gc += 1
+        defer { rt.no_gc -= 1 }
+        return if kind <= STATE_STRING_ITERATOR { iterator_next(mut rt, it.object, kind)? } else { collection_next(mut rt, it.object, kind)? }
+    }
+    let o = rt.call(it.next, it.object, [])?
+    if !o.is_object() { fail rt.type_error("Iterator result is not an object") }
+    let done = rt.get(o, js.sym.DONE)?
+    if rt.truthy(done) { return .None }
+    .Some(rt.get(o, js.sym.VALUE)?)
+}
+
+pub fn Runtime.close_iter(mut rt: Runtime, it: Iter) fails { Throw } {
+    let f = rt.get_method(it.object, js.sym.RETURN)?
+    if f.is_undefined() { return }
+    let result = rt.call(f, it.object, [])?
+    if !result.is_object() { fail rt.type_error("Iterator return must produce an object") }
+}
+
+/// Add everything `it` still has to the new array `out`. Elements of an array up to a hole are copied.
+priv fn append_rest(mut rt: Runtime, out: Value, it: Iter) fails { Throw } {
+    if plain_iterator(rt, it) == STATE_ARRAY_ITERATOR && rt.hidden(it.object, 3).bits == 3 {
+        let o = rt.hidden(it.object, 1)
+        let index = rt.hidden(it.object, 2)
+        if rt.class_of(o) == CLASS_ARRAY && index.is_int() {
+            let list = rt.elems(o.ix())
+            let i = index.ix()
+            let n = std.num.min(rt.array_len(o.ix()), rt.list_cap(list))
+            // A spread at the start of an array often has one trailing item:
+            // [...previous, item]. Avoid leaving a succession of outgrown lists
+            // in the heap. Bound the reservation to 128 KiB; larger spreads
+            // keep their incremental heap and deadline checks.
+            let count = n.saturating_sub(i)
+            let reserve = count >= 8 && count < 16_384 && rt.elems(out.ix()) == 0 && rt.array_len(out.ix()) == 0
+            while i < n {
+                // This bypasses step(), so retain its scheduler/GC safepoint for dense prefixes.
+                rt.tick()?
+                let v = rt.list_get(list, i)
+                if v.is_empty() { break }
+                if reserve && i == index.ix() {
+                    let fresh = rt.new_list(count + 1)
+                    set_elems(mut rt, out.ix(), fresh)
+                }
+                rt.array_push(out, v)
+                i += 1
+            }
+            rt.set_hidden(it.object, 2, Value.uint(i.to_u64()))
+            // Also poll when the prefix is empty or ends at the array boundary.
+            rt.tick()?
+        }
+    }
+    while rt.step(it)? is .Some(v) { rt.array_push(out, v) }
+}
+
+pub fn Runtime.iterate_to_vec(mut rt: Runtime, v: Value) -> Vec<Value> fails { Throw } {
+    let it = rt.iterate(v)?
+    let items: Vec<Value> = []
+    rt.no_gc += 1
+    defer { rt.no_gc -= 1 }
+    while rt.step(it)? is .Some(x) {
+        if items.len() >= rt.max_stack {
+            let _ = try rt.close_iter(it)
+            fail rt.range_error("Too many iterator results")
+        }
+        items.push(x)
+    }
+    move items
+}
+
+pub fn Runtime.iter_result(mut rt: Runtime, v: Value, done: bool) -> Value {
+    let o = rt.new_object()
+    rt.define(o, js.sym.VALUE, v)
+    rt.define(o, js.sym.DONE, Value.bool(done))
+    o
+}
+
+priv fn install_iterators(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: iterator_dispatch })
+    let iterator = rt.proto(P_ITERATOR)
+    rt.install(iterator, m, [Def { name: "@@iterator", id: 0 }])
+    let array = rt.proto(P_ARRAY)
+    rt.install(array, m, [Def { name: "keys", id: 1 }, Def { name: "entries", id: 2 }])
+    let values = rt.new_native(m, 3, "values", 0)
+    rt.set_intrinsic(F_ARRAY_VALUES, values)
+    let key = rt.key("values")
+    rt.define_flags(array, key, values, HIDDEN)
+    rt.define_flags(array, js.sym.AT_ITERATOR, values, HIDDEN)
+    let ap = rt.proto(P_ARRAY_ITERATOR)
+    rt.set_tag(ap, "Array Iterator")
+    let next = rt.new_native(m, 4, "next", 0)
+    rt.define_flags(ap, js.sym.NEXT, next, HIDDEN)
+    rt.set_intrinsic(F_ARRAY_ITERATOR_NEXT, next)
+    let sp = rt.proto(P_STRING_ITERATOR)
+    rt.set_tag(sp, "String Iterator")
+    let step = rt.new_native(m, 6, "next", 0)
+    rt.define_flags(sp, js.sym.NEXT, step, HIDDEN)
+    rt.set_intrinsic(F_STRING_ITERATOR_NEXT, step)
+    let walk = rt.new_native(m, 5, "[Symbol.iterator]", 0)
+    rt.define_flags(rt.proto(P_STRING), js.sym.AT_ITERATOR, walk, HIDDEN)
+    rt.set_intrinsic(F_STRING_VALUES, walk)
+}
+
+/// Where the code point that starts at unit `i` ends.
+priv fn char_end(rt: Runtime, c: Chars, i: u32) -> u32 {
+    let j = i + 1
+    let first = rt.unit(c, i)
+    if first >= 0xD800 && first < 0xDC00 && j < c.len {
+        let second = rt.unit(c, j)
+        if second >= 0xDC00 && second < 0xE000 { j += 1 }
+    }
+    j
+}
+
+/// Would `method`, as found on a string, walk its code points and nothing else? Then no script can tell
+/// whether the iterator and its result objects were ever made.
+priv fn walks_string(mut rt: Runtime, x: Value, method: Value) -> bool fails { Throw } {
+    if !x.is_string() || method != rt.proto(F_STRING_VALUES) { return false }
+    let .Some(d) = rt.get_own(rt.proto(P_STRING_ITERATOR).ix(), js.sym.NEXT)? else { return false }
+    !d.is_accessor() && d.value == rt.proto(F_STRING_ITERATOR_NEXT)
+}
+
+priv fn iterator_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let this = rt.this(Args { base, argc })
+    let result = iterator_call(mut rt, id, this) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = result
+    true
+}
+
+priv fn iterator_call(mut rt: Runtime, id: u32, this: Value) -> Value fails { Throw } {
+    if id == 0 { return this }
+    if id <= 3 {
+        let o = rt.to_object(this)?
+        return array_iterator(mut rt, o, id.to_u64())
+    }
+    if id == 5 {
+        if this.is_nullish() { fail rt.type_error("String iterator needs a receiver") }
+        let s = rt.to_string(this)?
+        return rt.new_state_object(rt.proto(P_STRING_ITERATOR), STATE_STRING_ITERATOR, [s, Value.int(0)])
+    }
+    match iterator_next(mut rt, this, if id == 4 { STATE_ARRAY_ITERATOR } else { STATE_STRING_ITERATOR })? {
+        .Some(v) => rt.iter_result(v, false)
+        .None => rt.iter_result(UNDEFINED, true)
+    }
+}
+
+/// The next value of an array or string iterator.
+priv fn iterator_next(mut rt: Runtime, this: Value, kind: u32) -> Option<Value> fails { Throw } {
+    if !rt.is_state(this, kind) { fail rt.type_error("Invalid iterator receiver") }
+    let o = rt.hidden(this, 1)
+    if o.is_undefined() { return .None }
+    let index = rt.hidden(this, 2)
+    let i = index.as_num().to_u64()
+    let len = if kind == STATE_STRING_ITERATOR { rt.str_len(o).to_u64() } else if rt.class_of(o) == CLASS_TYPED_ARRAY {
+        let .Some(span) = view_span(rt, o) else { fail rt.type_error("Invalid typed array iterator") }
+        span.bytes / WIDTHS[rt.hidden(o, 3).ix()]
+    } else { rt.length_of(o)? }
+    if i >= len {
+        rt.set_hidden(this, 1, UNDEFINED)
+        return .None
+    }
+    if kind == STATE_STRING_ITERATOR {
+        let c = rt.chars(o)
+        let j = char_end(rt, c, i.to_u32())
+        rt.set_hidden(this, 2, Value.uint(j.to_u64()))
+        return .Some(rt.substring(o, i.to_u32(), j))
+    }
+    rt.set_hidden(this, 2, Value.uint(i + 1))
+    let mode = rt.hidden(this, 3).bits
+    if mode == 1 { return .Some(index) }
+    let v = index_fast(mut rt, o, index)
+    if v.is_empty() {
+        let k = rt.key_at(i)
+        v = rt.get(o, k)?
+    }
+    .Some(if mode == 2 { rt.new_array([index, v]) } else { v })
+}

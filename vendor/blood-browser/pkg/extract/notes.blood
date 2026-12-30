@@ -1,0 +1,118 @@
+/// Footnotes: a reference and a note that link to each other.
+namespace extract
+
+priv struct Note { node: base.NodeId, label: str, done: bool = false }
+
+/// Built when the first link that looks like a reference is met.
+priv struct NoteIndex {
+    /// Link to note, note node to note, and the links back.
+    refs: Map<u32, u32>
+    defs: Map<u32, u32>
+    backs: Set<u32>
+    built: bool = false
+}
+
+/// The nearest ancestor-or-self of `n` that is the target of some link.
+priv fn near_target(doc: dom.Document, n: base.NodeId, targets: Map<u32, u32>, hops: u64) -> base.NodeId {
+    let at = n
+    for _ in 0..hops {
+        if at.is_none() { break }
+        let id = doc.nodes[at.ix].id
+        if id != base.NO_ATOM {
+            if targets.get_view(id.ix) is .Some(t) { if t.to_owned() == at.ix { return at } }
+        }
+        at = doc.nodes[at.ix].parent
+    }
+    base.NO_NODE
+}
+
+/// Whether a link is set as a reference mark: raised, or said to be one.
+priv fn is_ref_mark(doc: dom.Document, a: base.NodeId) -> bool {
+    if attr_or(doc, a, base.atom.ROLE) == "doc-noteref" { return true }
+    let up = doc.nodes[a.ix].parent
+    for _ in 0..3 {
+        if up.is_none() { break }
+        if doc.is_element(up, base.atom.SUP) { return true }
+        up = doc.nodes[up.ix].parent
+    }
+    let c = doc.nodes[a.ix].first
+    c.is_some() && doc.is_element(c, base.atom.SUP) && doc.nodes[c.ix].next.is_none()
+}
+
+priv fn build_notes(mut ix: NoteIndex, mut notes: Vec<Note>, doc: dom.Document) {
+    ix.built = true
+    // Every link to a place in this page, and the places.
+    let links: Vec<(u32, u32)> = []
+    let targets: Map<u32, u32> = Map.new()
+    let n = doc.nodes.len()
+    for i in 0..n {
+        if doc.nodes[i].name != base.atom.A || !(doc.nodes[i].kind is .Element) { continue }
+        let h: view str = attr_or(doc, base.NodeId { ix: i.to_u32() }, base.atom.HREF)
+        if h.len() < 2 || h.byte(0) != '#' { continue }
+        if doc.atoms.find(h[1..]) is .Some(a) {
+            links.push((i.to_u32(), a.ix))
+            targets.insert(a.ix, std.u32.MAX)
+        }
+    }
+    if links.len() == 0 { return }
+    for i in 0..n {
+        let id = doc.nodes[i].id
+        if id == base.NO_ATOM { continue }
+        if targets.get_view(id.ix) is .Some(t) { if t.to_owned() == std.u32.MAX { targets.insert(id.ix, i.to_u32()) } }
+    }
+    // From the target around each link to the target it names.
+    let pairs: Set<(u32, u32)> = Set.new()
+    let ends: Vec<(u32, u32)> = []
+    for l in links {
+        let from = near_target(doc, base.NodeId { ix: l.0 }, targets, 8)
+        let to = targets.get_view(l.1) ?? std.u32.MAX
+        ends.push((from.ix, to.to_owned()))
+        if from.is_some() { let _ = pairs.insert((from.ix, to.to_owned())) }
+    }
+    let labels: Set<str> = Set.new()
+    for i in 0..links.len() {
+        let a = base.NodeId { ix: links[i].0 }
+        let e = ends[i]
+        if e.0 == std.u32.MAX || e.1 == std.u32.MAX || !pairs.contains((e.1, e.0)) { continue }
+        if !is_note_body(doc, e.1) || !is_ref_mark(doc, a) || e.1 < a.ix { continue }
+        let no = notes.len().to_u32()
+        if ix.defs.get_view(e.1) is .Some(d) {
+            no = d.to_owned()
+        } else {
+            let label = note_label(doc, a, labels, notes.len() + 1)
+            let _ = labels.insert(label.clone())
+            notes.push(Note { node: base.NodeId { ix: e.1 }, label: move label })
+            ix.defs.insert(e.1, no)
+        }
+        ix.refs.insert(a.ix, no)
+    }
+    for i in 0..links.len() {
+        let e = ends[i]
+        if e.0 == std.u32.MAX || !ix.defs.contains(e.0) || !pairs.contains((e.1, e.0)) { continue }
+        let _ = ix.backs.insert(links[i].0)
+    }
+}
+
+priv fn is_note_body(doc: dom.Document, n: u32) -> bool {
+    let a = doc.nodes[n].name
+    a == base.atom.LI || a == base.atom.P || a == base.atom.DIV || a == base.atom.DD || a == base.atom.ASIDE
+}
+
+/// The mark as the page shows it when it can be a label, or a number.
+priv fn note_label(doc: dom.Document, a: base.NodeId, used: Set<str>, no: u64) -> str {
+    let t = doc.text_content(a)
+    let b: [u8] = t
+    let out: str = ""
+    let ok = true
+    for c in b {
+        if c == '[' || c == ']' || c == '(' || c == ')' || is_ws(c) { continue }
+        if c < 128 && (is_wordish(c) || c == '-') { out.push_byte(c) } else { ok = false }
+    }
+    if ok && !out.is_empty() && out.len() <= 20 && !used.contains(out) { return out }
+    let k = no
+    loop {
+        let s = "$k"
+        if !used.contains(s) { return s }
+        k += 1
+    }
+}

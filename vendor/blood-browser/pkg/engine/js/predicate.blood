@@ -1,0 +1,120 @@
+namespace js
+
+/// A short string-only expression used as a callback. Keep site and
+/// constant numbers, never values, native functions or slot addresses.
+@derive(Copy)
+priv struct Predicate {
+    parts: [u32; 6] = [0; 6]
+    count: u32 = 0
+    fold: u32 = NIL
+    method: u32 = NIL
+    needle: u32 = 0
+    number: u32 = 0
+}
+
+/// ARG, projection, zero or more concatenations with literals or
+/// projections, optional zero-argument method, one-argument method, RET.
+/// Every read and method identity is checked again at use.
+priv fn string_predicate(rt: Runtime, f: Value) -> Predicate {
+    if rt.class_of(f) != CLASS_FUNCTION { return Predicate {} }
+    let n = rt.hidden(f, 0).ix()
+    let info = rt.funcs[n]
+    if info.prefix != 1 || rt.units[info.unit].realm != rt.realm || info.end-info.start > 32 { return Predicate {} }
+    let pc = info.start+1
+    let end = info.end
+    if end-pc < 5 { return Predicate {} }
+    let first = rt.code[pc]
+    if ((first >> 16) & 255) != 5 || !(first & 255 is MOV | GET) { return Predicate {} }
+    let text = (first >> 8) & 255
+    if text < 6 { return Predicate {} }
+    let plan = Predicate { count: 1, number:n }
+    plan.parts[0] = if first & 255 == MOV { NIL } else { info.first_site+(first >> 24) }
+    pc += 1
+    while pc+4 < end && plan.count < 6 {
+        let w = rt.code[pc]
+        if w == (BIN | 128) && rt.code[pc+1] == text && rt.code[pc+2] == text && rt.code[pc+3] >> 30 == 1 {
+            plan.parts[plan.count] = rt.code[pc+3]
+            pc += 4
+        } else if (w & 0xFF00FF) == (GET | 5 << 16) {
+            let tmp = (w >> 8) & 255
+            if tmp < 6 || tmp == text || tmp >= 128 ||
+                rt.code[pc+1] != (BIN | (text << 8) | (text << 16) | (tmp << 24)) { return Predicate {} }
+            plan.parts[plan.count] = info.first_site + (w >> 24)
+            pc += 2
+        } else { break }
+        plan.count += 1
+    }
+    if pc+4 < end && rt.code[pc] & 255 == INVOKE {
+        let w = rt.code[pc]
+        plan.fold = info.first_site + (w >> 24)
+        if ((w >> 16) & 255) != text || rt.sites[plan.fold].parameter != 0 { return Predicate {} }
+        text = (w >> 8) & 255
+        pc += 1
+    }
+    if pc+4 != end || text < 7 || text >= 255 { return Predicate {} }
+    let get = rt.code[pc]
+    let arg = rt.code[pc+1]
+    if get & 0xFFFFFF != (GET | ((text-1)<<8) | (text<<16)) ||
+        ((arg >> 8) & 255) != text+1 || !(arg & 255 is SCOPED | LOAD) ||
+        rt.code[pc+2] != (CALL | ((text-1)<<16) | (1<<24)) || rt.code[pc+3] != RET { return Predicate {} }
+    plan.needle = arg
+    plan.method = info.first_site + (get >> 24)
+    plan
+}
+
+priv fn string_intrinsic(rt: Runtime, site: u32) -> u8 {
+    if rt.sites[site].inherited != OF_STRING || rt.sites[site].epoch != rt.epoch ||
+        rt.sites[site].slot != DATA_SLOT || rt.sites[site].holder == 0 { return 0 }
+    let f = rt.val(rt.sites[site].holder)
+    if rt.class_of(f) != CLASS_NATIVE || rt.heap[f.ix()+2] >> 40 != rt.realm.to_u64() { return 0 }
+    quick_number(rt, f)
+}
+
+priv fn predicate_value(mut rt: Runtime, plan: Predicate, f: Value, value: Value) -> Value {
+    // Two ticks for the callback, a call step and native tick per method.
+    let fuel: i32 = if plan.fold == NIL { 13 } else { 18 }
+    if rt.fuel <= fuel || rt.terminated || rt.out_of_memory || rt.live_bytes+rt.debt > rt.heap_limit ||
+        rt.depth+1 >= rt.max_depth || rt.frames.len() >= 16384 ||
+        rt.recursion_guard && (rt.depth+1 >= rt.native_limit || rt.frames.len() >= 16000) ||
+        rt.top.to_u64()+5+rt.funcs[plan.number].regs.to_u64() > rt.max_stack ||
+        rt.gc_due || rt.full_due || rt.gc_stress || rt.open || rt.no_gc == 0 { return EMPTY }
+    let method = string_intrinsic(rt, plan.method)
+    if !(method is Q_INCLUDES | Q_STARTS) { return EMPTY }
+    let fold = if plan.fold == NIL { 0u8 } else { string_intrinsic(rt, plan.fold) }
+    if plan.fold != NIL && !(fold is Q_LOWER | Q_UPPER) { return EMPTY }
+    let w = plan.needle
+    let x = if w & 255 == LOAD { rt.consts[w >> 16] } else {
+        let env = scope_out(rt, rt.hidden(f, 1), (w >> 16) & 255)
+        rt.val(env_slot(rt, env, w >> 24))
+    }
+    if !x.is_string() || rt.heap[x.ix()] & (HF_WIDE | HF_ROPE) != 0 { return EMPTY }
+    let bytes: [u8; 128] = [0; 128]
+    let len = 0u64
+    let first: u8 = if fold == Q_LOWER { 'A' } else { 'a' }
+    for i in 0u32..plan.count {
+        let part = plan.parts[i]
+        let s = if part == NIL { value } else if part >= RHS_CONST { rt.consts[part ^ RHS_CONST] } else {
+            let at = field_slot(rt, value, part)
+            if at == 0 { return EMPTY }
+            rt.val(at)
+        }
+        if !s.is_string() || rt.heap[s.ix()] & (HF_WIDE | HF_ROPE) != 0 { return EMPTY }
+        let c = rt.chars(s)
+        if len+c.len.to_u64() > bytes.len() { return EMPTY }
+        for b in rt.narrow(c) {
+            if fold != 0 && b >= 128 { return EMPTY }
+            bytes[len] = if fold != 0 && b >= first && b <= first+25 { b ^ 32 } else { b }
+            len += 1
+        }
+    }
+    let needle = rt.chars(x)
+    let hit = if method == Q_STARTS {
+        needle.len <= len && bytes[..needle.len.to_u64()].eq(rt.narrow(needle))
+    } else { match find_bytes(bytes[..len], rt.narrow(needle), 0) {
+        .At(_) => true, .Nowhere => false, .Slow(_) => return EMPTY
+    } }
+    rt.fuel -= fuel
+    record_hit(mut rt, plan.number)
+    jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FUSED, 1)
+    Value.bool(hit)
+}

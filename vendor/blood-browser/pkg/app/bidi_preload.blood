@@ -1,0 +1,63 @@
+namespace app
+
+priv struct DriverPreload { by: u64, id: str, users: Vec<str>, tabs: Vec<str>, params: str }
+priv struct InstalledPreload { id: str, local: u64 }
+
+priv fn preload_applies(rule: DriverPreload, tab: str, user: str) -> bool {
+    (rule.tabs.is_empty() || rule.tabs.contains(tab)) && (rule.users.is_empty() || rule.users.contains(user))
+}
+
+priv fn install_preloads(mut f: Front, d: u64, t: u32) needs { std.sys.Poll, Sys } {
+    if f.drivers[d].preloads.is_empty() { return }
+    let user = user_context(f.drivers[d],f.targets[t].ctx)
+    let session = control_session(mut f,t)
+    for i in 0..f.drivers[d].preloads.len() {
+        let rule: view DriverPreload = f.drivers[d].preloads[i]
+        if !preload_applies(rule,f.targets[t].id,user) { continue }
+        let msg = "{\"id\":0,\"op\":\"script.addPreloadScript\",\"params\":{\"fresh\":true,${rule.params[1..]}}"
+        to_page(mut f,t.to_u64(),FRAME_DRIVER,session,msg)
+    }
+}
+
+/// A session-wide ID maps to an independent installation in every page.
+/// Validate even if no live tab matches (e.g. a fresh user context).
+priv fn bidi_preload(mut f: Front, i: u64, d: u64, client: i64, op: str, v: std.json.Value) -> Option<str> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { DriverError } {
+    let add = op == "script.addPreloadScript"
+    let id = if add { uuid() } else { wd_string(v,"script")? }
+    let rule = if add {
+        let _ = wd_string(v,"functionDeclaration")?
+        if v.get_view("sandbox").is_some() { let _ = wd_string(v,"sandbox")? }
+        let args = j_at(v,"arguments")
+        if v.get_view("arguments").is_some() && !args.is_array() { fail invalid_arg("Expected arguments array") }
+        for n in 0..args.len() {
+            let .Some(x) = args.at_view(n) else { fail invalid_arg("Missing argument") }
+            if j_str(x,"type") != "channel" { fail invalid_arg("Expected channel") }
+            let _ = channel_code("",j_at(x,"value"))?
+        }
+        let tabs = net_contexts(f,d,v)?
+        let users = if j_has(v,"userContexts") { bidi_list(v,"userContexts")? } else { [] }
+        let params = "{\"script\":${q(id)},\"definition\":${v.encode()}}"
+        let bytes = params.len()
+        for r in f.drivers[d].preloads { bytes += r.params.len() }
+        if f.drivers[d].preloads.len() >= 4096 || bytes > 8388608 { fail wd_error("unknown error","Preload script limit") }
+        DriverPreload { by: f.peers[i].tag, id: id.clone(), tabs, users, params }
+    } else {
+        let index = f.drivers[d].preloads.find_index({ r => r.id == id }) ?? fail wd_error("no such script",id)
+        f.drivers[d].preloads[index].clone()
+    }
+    let targets = net_targets(f,d,rule.tabs)
+    targets.retain { t => preload_applies(rule,f.targets[t].id,user_context(f.drivers[d],f.targets[t].ctx)) }
+    if targets.len() + f.calls.len() > MAX_CALLS { fail wd_error("unknown error","Command limit") }
+    let ref = "{\"script\":${q(id)}}"
+    let msg = std.json.Value.parse(if add { rule.params.clone() } else { ref.clone() }) ?? fail invalid_arg("Invalid preload")
+    if add { f.drivers[d].preloads.push(move rule) }
+    else { f.drivers[d].preloads.retain { r => r.id != id } }
+    if targets.is_empty() { return .Some(if add { ref.clone() } else { "{}" }) }
+    let batch = f.sequence + 1
+    for t in targets {
+        driver_send(mut f,d,i,client,t,op,msg)?
+        let n = f.calls.len()-1
+        f.calls[n].batch = batch
+    }
+    .None
+}

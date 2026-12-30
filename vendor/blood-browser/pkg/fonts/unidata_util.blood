@@ -1,0 +1,44 @@
+/// Small helpers the Unicode algorithms share.
+namespace fonts
+
+/// The code point that starts at byte `i`, with its length in the top byte: `c | len << 24`.
+/// Total: bytes that aren't UTF-8 read as U+FFFD of one byte.
+@inline
+@overflow(wrap)
+priv fn decode_at(b: [u8], i: u64) -> u32 {
+    let b0: u32 = b[i].to_u32()
+    if b0 < 0x80 { return b0 | 0x100_0000 }
+    let n: u64 = b.len()
+    if b0 >= 0xC2 && b0 < 0xE0 && i + 1 < n {
+        return ((b0 & 31) << 6) | (b[i + 1] & 63).to_u32() | 0x200_0000
+    }
+    if b0 >= 0xE0 && b0 < 0xF0 && i + 2 < n {
+        return ((b0 & 15) << 12) | ((b[i + 1] & 63).to_u32() << 6) | (b[i + 2] & 63).to_u32() | 0x300_0000
+    }
+    if b0 >= 0xF0 && b0 < 0xF5 && i + 3 < n {
+        return ((b0 & 7) << 18) | ((b[i + 1] & 63).to_u32() << 12) | ((b[i + 2] & 63).to_u32() << 6)
+            | (b[i + 3] & 63).to_u32() | 0x400_0000
+    }
+    0x100_FFFD
+}
+
+/// The first byte at or after `from` that isn't ASCII, or the length.
+@overflow(wrap)
+priv fn ascii_until(b: [u8], from: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = from
+    while i + 32 <= n {
+        let m: u32 = (std.simd.u8x32.load(b, i) >= 128u8).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < n && b[i] < 128 { i += 1 }
+    i
+}
+
+/// Empties `v` and fills it with `n` times `x`, keeping its buffer.
+priv fn refill(mut v: Vec<u32>, n: u64, x: u32) {
+    v.clear()
+    v.reserve(n)
+    for _ in 0..n { v.push(x) }
+}

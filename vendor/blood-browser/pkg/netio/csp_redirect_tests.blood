@@ -1,0 +1,15 @@
+namespace net
+
+test "CSP redirect policies require every enforced policy and schemeful origins" {
+    let own = csp_origin("https://site.test") ?? CspOrigin {}
+    let policy = CspRedirectPolicy { own: own.clone(), sources: [["https://cdn.test", "'self'"], ["'self'", "https://cdn.test"]] }
+    let good = std.url.parse("https://cdn.test/lib/other.js")?
+    let other = std.url.parse("https://site.test/x")?
+    let evil = std.url.parse("https://evil.test/x")?
+    let insecure = std.url.parse("http://cdn.test/x")?
+    assert policy.allows(good)
+    assert policy.allows(other)
+    assert !policy.allows(evil) && !policy.allows(insecure)
+    let empty = CspRedirectPolicy { own: own.clone(), sources: [[]] }
+    assert !empty.allows(good)
+}

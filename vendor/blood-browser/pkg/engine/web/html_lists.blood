@@ -1,0 +1,22 @@
+/// Form, table and label lists: what `NodeList` and `HTMLCollection` of dom_lists.blood hold with
+/// `ListKind.Html`.
+namespace web
+
+@derive(Copy, Eq)
+pub enum HtmlList { Controls, FieldSet, Options, Selected, DataList, Labels, Radio, NamedImages, Rows, Bodies, SectionRows, Cells, Areas }
+
+priv fn html_collection(mut rt: js.Runtime, n: base.NodeId, kind: HtmlList) -> Handle {
+    let cls = match kind {
+        .Options => CLS_HTML_OPTIONS_COLLECTION
+        .Controls => CLS_HTML_FORM_CONTROLS_COLLECTION
+        _ => CLS_HTML_COLLECTION
+    }
+    rt.host.slots.html_collection.add(HTMLCollection { f: Found { kind: .Html, root: n, html: kind } }, cls)
+}
+
+priv fn html_nodes(mut rt: js.Runtime, n: base.NodeId, kind: HtmlList, name: str) -> Handle {
+    let cls = if kind is .Radio | .NamedImages { CLS_RADIO_NODE_LIST } else { CLS_NODE_LIST }
+    rt.host.slots.node_list.add(NodeList { f: Found { kind: .Html, root: n, html: kind, text: base.own(name) } }, cls)
+}
+
+priv fn collection_owner(rt: js.Runtime, h: Handle) -> base.NodeId { rt.host.slots.html_collection.at[h.ix].f.root }

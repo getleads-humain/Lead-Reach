@@ -1,0 +1,193 @@
+/// TextEncoder and TextDecoder. State slots are traced like other JS
+/// values; partial UTF-8/16 sequences survive a streaming decode call.
+namespace js
+
+priv const TEXT_ENCODER: u32 = 91
+priv const TEXT_DECODER: u32 = 92
+
+priv fn install_text_codecs(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: codec_dispatch })
+    for i in 0u32..2 {
+        let p = rt.new_object()
+        let name = if i == 0 { "TextEncoder" } else { "TextDecoder" }
+        let ctor = rt.new_ctor(m, i, name, 0, p)
+        rt.define_global(name, ctor)
+        rt.set_tag(p, name)
+        rt.install(p, m, [Def { name: "encoding", id: 2 + i, kind: .Getter, flags: ENUMERABLE }])
+        if i == 0 {
+            rt.install(p, m, [
+                Def { name: "encode", id: 4, flags: PLAIN }
+                Def { name: "encodeInto", id: 5, len: 2, flags: PLAIN }
+            ])
+        } else {
+            rt.install(p, m, [
+                Def { name: "decode", id: 6, flags: PLAIN }
+                Def { name: "fatal", id: 7, kind: .Getter, flags: ENUMERABLE }
+                Def { name: "ignoreBOM", id: 8, kind: .Getter, flags: ENUMERABLE }
+            ])
+        }
+    }
+}
+
+priv fn codec_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let v = codec_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn codec_option(mut rt: Runtime, opts: Value, name: str) -> bool fails { Throw } {
+    if opts.is_nullish() { return false }
+    if !opts.is_object() { fail rt.type_error("Expected options object") }
+    let v = rt.get_str(opts, name)?
+    rt.truthy(v)
+}
+
+priv fn codec_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let arg = rt.arg(a, 0)
+    let opts = rt.arg(a, 1)
+    if id < 2 {
+        if rt.new_target.is_undefined() { fail rt.type_error("Codec requires new") }
+        let proto = rt.proto_from_new_target(P_OBJECT)?
+        if id == 0 { return rt.new_state_object(proto, TEXT_ENCODER, []) }
+        let label = if arg.is_undefined() { "utf-8" } else { rt.to_text(arg)? }
+        let .Some(canonical) = html.encoding_name(label) else { fail rt.range_error("Unknown encoding") }
+        if canonical == "replacement" { fail rt.range_error("Unknown encoding") }
+        let name = rt.str(std.text.ascii_lower_str(canonical))
+        let fatal = codec_option(mut rt, opts, "fatal")?
+        let ignore = codec_option(mut rt, opts, "ignoreBOM")?
+        return rt.new_state_object(proto, TEXT_DECODER, [name, Value.bool(fatal), Value.bool(ignore), EMPTY_STRING, FALSE])
+    }
+    let o = rt.this(a)
+    if id == 2 || id == 4 || id == 5 {
+        if !rt.is_state(o, TEXT_ENCODER) { fail rt.type_error("Not a TextEncoder") }
+        if id == 2 { return rt.str("utf-8") }
+        let s = if arg.is_undefined() && id == 4 { EMPTY_STRING } else { rt.to_string(arg)? }
+        if id == 4 {
+            let text = rt.to_utf8(s)
+            let v = typed_alloc(mut rt, rt.proto(P_INT8_ARRAY + 1), 1, text.len())?
+            let index = rt.hidden(rt.hidden(v, 0), 0).ix()
+            for i in 0..text.len() { rt.buffers[index][i] = text.byte(i) }
+            return v
+        }
+        if rt.class_of(opts) != CLASS_TYPED_ARRAY || rt.hidden(opts, 3).ix() != 1 { fail rt.type_error("Expected a Uint8Array") }
+        if immutable_view(rt, opts) { fail rt.type_error("Immutable buffer") }
+        let .Some(span) = view_span(rt, opts) else { fail rt.type_error("Invalid view") }
+        let c = rt.chars(s)
+        let i: u32 = 0
+        let written: u64 = 0
+        while i < c.len && written < span.bytes {
+            let cp = string_point(rt, c, i)
+            if cp >= 0xd800 && cp <= 0xdfff { cp = 0xfffd }
+            let buf: [u8; 4] = [0; 4]
+            let n = std.bytes.encode_utf8_at(mut buf, 0, cp) ?? 0
+            if written + n > span.bytes { break }
+            for j in 0..n { rt.buffers[span.index][span.off + written + j] = buf[j] }
+            written += n
+            i += if cp >= 65536 { 2 } else { 1 }
+        }
+        let result = rt.new_object()
+        let read = rt.key("read")
+        let key = rt.key("written")
+        rt.define(result, read, Value.uint(i.to_u64()))
+        rt.define(result, key, Value.uint(written))
+        return result
+    }
+    if !rt.is_state(o, TEXT_DECODER) { fail rt.type_error("Not a TextDecoder") }
+    if id == 3 { return rt.hidden(o, 1) }
+    if id == 7 || id == 8 { return rt.hidden(o, id - 5) }
+    let stream = codec_option(mut rt, opts, "stream")?
+    decode_chunk(mut rt, o, arg, stream)?
+}
+
+priv fn decode_chunk(mut rt: Runtime, o: Value, input: Value, stream: bool) -> Value fails { Throw } {
+    let label = rt.to_utf8(rt.hidden(o, 1))
+    let fatal = rt.hidden(o, 2) == TRUE
+    let bom = rt.hidden(o, 3) == FALSE && rt.hidden(o, 5) == FALSE
+    let pending = rt.chars(rt.hidden(o, 4))
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(rt.narrow(pending))
+    if !input.is_undefined() {
+        let span = match rt.class_of(input) {
+            CLASS_ARRAY_BUFFER => {
+                if detached(rt, input) { fail rt.type_error("Detached buffer") }
+                ByteSpan { index: rt.hidden(input, 0).ix(), off: 0, bytes: buffer_size(rt, input) }
+            }
+            CLASS_TYPED_ARRAY | CLASS_DATA_VIEW => {
+                let .Some(s) = view_span(rt, input) else { fail rt.type_error("Invalid view") }
+                s
+            }
+            _ => fail rt.type_error("Expected a BufferSource")
+        }
+        bytes.push_bytes(rt.buffers[span.index][span.off..span.off + span.bytes])
+    }
+    rt.set_hidden(o, 4, EMPTY_STRING)
+    rt.set_hidden(o, 5, FALSE)
+    let out = StrBuf.new()
+    let i: u64 = 0
+    let seen = !bom
+    if label != "utf-8" && label != "utf-16le" && label != "utf-16be" {
+        // Prefix an ASCII space to prevent HTML's BOM sniff from
+        // overriding the explicitly selected legacy encoding.
+        let prefixed: Vec<u8> = [32]
+        prefixed.push_bytes(bytes)
+        let text = html.decode(prefixed, label)
+        if fatal && text.contains("�") { fail rt.type_error("Malformed input") }
+        return rt.str(text[1..])
+    }
+    while i < bytes.len() {
+        let cp: u32 = 0
+        if label == "utf-8" {
+            let d = std.bytes.decode_utf8_at(bytes, i) catch {
+                std.Malformed { at } => {
+                    if stream && at == bytes.len() { break }
+                    if fatal { fail rt.type_error("Malformed UTF-8") }
+                    let n = std.num.max(1, at - i)
+                    std.text.Decoded { c: std.text.Char(0xfffd), len: n }
+                }
+            }
+            cp = d.c.to_u64().to_u32()
+            i += d.len
+        } else {
+            let le = label == "utf-16le"
+            let consumed: u64 = 2
+            let bad = false
+            if i + 1 >= bytes.len() {
+                if stream { break }
+                consumed = 1
+                bad = true
+            } else {
+                cp = codec_unit(bytes, i, le)
+                if cp >= 0xd800 && cp <= 0xdbff {
+                    if i + 3 >= bytes.len() {
+                        if stream { break }
+                        consumed = bytes.len() - i
+                        bad = true
+                    } else {
+                        let lo = codec_unit(bytes, i + 2, le)
+                        if lo >= 0xdc00 && lo <= 0xdfff {
+                            cp = 65536 + ((cp - 0xd800) << 10) + lo - 0xdc00
+                            consumed = 4
+                        } else { bad = true }
+                    }
+                } else if cp >= 0xdc00 && cp <= 0xdfff { bad = true }
+            }
+            if bad {
+                if fatal { fail rt.type_error("Malformed UTF-16") }
+                cp = 0xfffd
+            }
+            i += consumed
+        }
+        if seen || cp != 0xfeff { out.push_code_point(cp) }
+        seen = true
+    }
+    if stream {
+        let rest = rt.str_latin1(bytes[i..])
+        rt.set_hidden(o, 4, rest)
+        rt.set_hidden(o, 5, Value.bool(seen))
+    }
+    rt.build(move out)
+}
+
+priv fn codec_unit(b: [u8], i: u64, le: bool) -> u32 {
+    if le { b[i].to_u32() | (b[i + 1].to_u32() << 8) } else { (b[i].to_u32() << 8) | b[i + 1].to_u32() }
+}

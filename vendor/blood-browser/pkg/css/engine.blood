@@ -1,0 +1,828 @@
+namespace css
+
+pub struct Resolved {
+    /// A non-UA declaration set the control's frame or background. The
+    /// distinction matters even when it specifies the same computed color.
+    pub styled_frame: bool = false
+    /// The page set a border or a background, whatever its value: the control loses its native look.
+    pub author_frame: bool = false
+    /// The same inherited size with the other generic default (fixed or proportional).
+    priv alternate_size: f32 = 13.0
+    priv parent: u32
+    priv no_box_tree: bool = false
+    /// It inherits something by name that isn't inherited by itself.
+    priv asks_parent: bool = false
+    priv query_box: bool = false
+    /// Only UA block margins are discardable at quirks container boundaries.
+    pub ua_margin_top: bool = false
+    pub ua_margin_bottom: bool = false
+    priv cw: f32 = 0.0
+    priv ch: f32 = 0.0
+    priv props: Fields
+    /// Index of the owner when no local custom property changed.
+    priv var_source: u32 = NO_STYLE
+    /// Only changes made here. A missing value masks an inherited name
+    /// (initial or invalid); a missing key consults the previous owner.
+    priv var_parent:u32 = NO_STYLE
+    priv vars: Map<str,Option<str>>
+    priv tainted:Set<str> = Set.new()
+}
+pub struct Engine {
+    /// Only the extractors will read these styles: no script, layout or paint may, now or later. See reader.blood.
+    pub reader: bool = false
+    /// With `reader`: a `style` attribute uses `var()`.
+    pub inline_vars: bool = false
+    pub media: Media
+    priv sizes: Map<u32, base.Size>
+    priv font_samples:Vec<FontSample> = []
+    priv sheets: Vec<Sheet>
+    priv pending: UaCache = UaCache {}
+    priv author_start: u32 = 1
+    priv registrations: Vec<Registration> = []
+    priv cyclic: Map<str,Vec<str>> = Map.new()
+    priv script_regs: Vec<Registration> = []
+    priv index: Index
+    /// Disable when the loader already owns inline styles (including disabled sheets).
+    pub discover_shadow_styles: bool = true
+    priv synthetic: u64 = 0
+    priv shadows: bool = false
+    priv dirty: bool = true
+    /// Containers with another size than before the last `feedback`, and `dirty` before it.
+    priv resized: Vec<base.NodeId> = []
+    priv was_dirty: bool = false
+    priv quirks: bool = false
+    priv last_media: Media
+    priv watches:Vec<Watch> = []
+    /// By a name that selectors look at on one element for the sake of another: which others.
+    priv reads:Map<u32,Subjects> = Map.new()
+    /// Elements whose match depends on places: siblings, order, emptiness.
+    priv places:Subjects = Subjects {}
+    /// Some look at the places in their own list.
+    priv by_list:bool = false
+    /// Somebody will ask for `explain`.
+    pub explaining:bool = false
+    priv last_why:u32 = 0
+    /// Some rules ask containers, which ancestors are.
+    priv asks_containers:bool = false
+    /// By the name of an element whose place matters to others: which ones, inside of it. And by the name of
+    /// one around it, where it has none itself.
+    priv place_reads:Map<u32,Subjects> = Map.new()
+    priv place_under:Map<u32,Subjects> = Map.new()
+    /// Cascade layers in force, by rank, and whether the last change of sheets left their order as it was.
+    priv layers:Map<str,u32> = Map.new()
+    priv layers_kept:bool = false
+    /// Parsed `@keyframes` by name, until the sheets change.
+    priv frames:Map<str,Option<RawRule>> = Map.new()
+    /// The author sheets of the last index, and what has come and gone since the last style pass.
+    priv outlines:Vec<Outline> = []
+    priv sheet_names:Set<u32> = Set.new()
+    priv sheet_insides:Set<u32> = Set.new()
+    priv sheet_trees:Vec<base.NodeId> = []
+    /// Every element can match what came or went.
+    priv sheets_whole:bool = false
+    /// The rest isn't what it was: another order, layer or registration.
+    priv sheets_new:bool = true
+    priv nameless:u64 = 0
+    /// What the matches of a sheet are called in fingerprints, by sheet. The same names mean the same rules,
+    /// in the same order, for as long as `generation` stands.
+    priv print_names:Vec<u64> = []
+    priv generation:u64 = 0
+    /// `dirty` for no other reason than sheets.
+    priv sheets_only:bool = false
+    priv escapes: Escapes = Escapes {}
+    priv selective:bool = true
+    /// How far the animations of an element or pseudo-element are, lowest first: animate.blood.
+    priv anims: Map<(u32, Pseudo), Vec<AnimSample>> = Map.new()
+    /// By element: another number for every sample that it or a pseudo-element of it got.
+    priv sample_marks: Map<u32, u64> = Map.new()
+    priv last_mark: u64 = 0
+    pub keep_old: bool = false
+    priv epoch: u64 = 0
+    /// For tests: give unused slots away at every restyle.
+    pub always_sweep: bool = false
+    /// Make the styles of pseudo-elements that can't show, too (lazy_pseudo.blood).
+    priv every_pseudo: bool = false
+    /// Those that some rule is about.
+    priv pseudo_rules: Set<Pseudo> = Set.new()
+    priv old_styles: Option<Styles> = .None
+    /// Opaque stamp stored by the host after `set_sheets` to detect out-of-band sheet changes.
+    pub host_stamp: u64 = 0
+}
+priv const NAMED:u64 = 1 << 40
+priv const NAMELESS:u64 = 1 << 41
+priv struct Index {
+    ids: Map<str, Vec<Ref>>
+    classes: Map<str, Vec<Ref>>
+    tags: Map<str, Vec<Ref>>
+    other: Vec<Ref> = []
+}
+// Keep filters out of the hit list: it is sorted and copied for sharing.
+@derive(Copy, Eq)
+priv struct RuleKey { sheet: u32, rule: u32, block_id: u32, sel: u32, layer_id: u32, origin: u8, phases: u8, fields: u16 }
+@derive(Copy, Eq)
+priv struct Hit { encapsulation: u8 = LOCAL_TREE, r: RuleKey, spec: u32, pseudo: Pseudo, distance: u32 = std.u32.MAX }
+@derive(Copy)
+priv struct Ref { projected: bool = false, subject: u64, bloom: Needs, hit: Hit, direct: bool, root_only: bool, host: bool, state: u32 }
+
+/// The sheet that holds the rules of sheet `i`: itself, unless another tree adopted the same one before.
+priv fn holder(sheets: Vec<Sheet>, i: u32, author_start: u32) -> u32 {
+    let same = sheets[i].same
+    if same == OWN_RULES { i } else { author_start + same }
+}
+priv fn rule_at(e: Engine, r: RuleKey) -> view Rule from { e } { e.sheets[holder(e.sheets,r.sheet,e.author_start)].rules[r.rule] }
+
+/// For simple selectors the bucket lookup already did the entire match.
+priv fn bucket_match(sel: Selector, c: Compound) -> bool {
+    if sel.parts.len() != 1 || c.foreign_tag != "" || c.ns != "*" || !c.attrs.is_empty() || !c.tests.is_empty() { return false }
+    if c.id != "" { return c.classes.is_empty() && c.tag == "" }
+    if !c.classes.is_empty() { return c.classes.len() == 1 && c.tag == "" }
+    true
+}
+priv fn empty_index() -> Index { Index { ids: Map.new(), classes: Map.new(), tags: Map.new() } }
+/// Only the immutable built-in sheet can enter this cache. Never retain
+/// author rules, shadow sheets, script registrations or a document index.
+pub struct UaCache { priv sheet: Vec<Sheet> = [] }
+
+pub fn UaCache.empty() -> UaCache { UaCache {} }
+pub fn UaCache.ready(c: UaCache) -> bool { !c.sheet.is_empty() }
+/// For tests: whether it is still what `parse` gives.
+pub fn UaCache.is_builtin(c: UaCache) -> bool {
+    let fresh = builtin_sheet()
+    c.sheet.len() == 1 && c.sheet[0].rules.len() == fresh.rules.len() && c.sheet[0].at_rules.len() == fresh.at_rules.len()
+        && c.sheet[0].layers == fresh.layers && [r.block.serialize() for r in c.sheet[0].rules] == [r.block.serialize() for r in fresh.rules]
+}
+pub fn UaCache.parse() -> UaCache { UaCache { sheet:[builtin_sheet()] } }
+
+/// Page realms get a placeholder host during construction. No selector
+/// index is needed there, or on a document which never asks for style.
+pub fn Engine.deferred(media: Media) -> Engine {
+    Engine { media, sizes: Map.new(), last_media:media, sheets:[], index:empty_index() }
+}
+
+pub fn Engine.borrow_ua(mut e: Engine, mut cache: UaCache) {
+    if e.sheets.is_empty() && !e.pending.ready() { std.mem.swap(mut e.pending, mut cache) }
+}
+
+pub fn Engine.release_ua(move e: Engine) -> UaCache {
+    if e.sheets.is_empty() { return move e.pending }
+    let builtin = e.sheets.swap_remove(0) ?? return UaCache.empty()
+    UaCache { sheet: [move builtin] }
+}
+
+/// Prepare without indexing: the loader immediately installs author sheets,
+/// which builds one combined index instead of throwing away the first.
+pub fn Engine.prepare_ua(mut e: Engine) {
+    if !e.sheets.is_empty() { return }
+    if e.pending.sheet.is_empty() { e.sheets.push(builtin_sheet()) }
+    else { e.sheets = std.mem.take(mut e.pending.sheet) }
+}
+
+pub fn Engine.new(media: Media) -> Engine {
+    let e = Engine { media, sizes: Map.new(), last_media: media, sheets: [builtin_sheet()], index: empty_index() }
+    reindex(mut e)
+    e
+}
+/// Select the conservative or the dependency-aware path when comparing updates.
+/// Rebuild all dependency filters on a switch, even with no DOM changes.
+pub fn Engine.set_selective_updates(mut e:Engine,enabled:bool) {
+    if e.selective == enabled { return }
+    e.selective = enabled
+    reindex(mut e)
+}
+
+pub fn Engine.selective_updates(e:Engine) -> bool { e.selective }
+
+pub fn Engine.set_sheets(mut e: Engine, move sheets: Vec<Sheet>) {
+    e.prepare_ua()
+    // Something else asks for a new start already.
+    if e.synthetic != 0 || (e.dirty && !e.sheets_only) || e.media != e.last_media { e.sheets_new = true }
+    e.synthetic = 0
+    e.sheets.truncate(e.author_start.to_u64())
+    for s in move sheets { e.sheets.push(move s) }
+    let generation = e.generation
+    let layers = std.mem.take(mut e.layers)
+    reindex(mut e)
+    e.layers_kept = same_layers(layers,e.layers)
+    note_sheets(mut e)
+    if e.sheets_new { e.sizes.clear(); return }
+    e.sheets_only = true
+    // Rules that are still there keep their names.
+    e.generation = generation
+    for i in 0..e.outlines.len() {
+        let edition = e.outlines[i].edition
+        if edition == 0 { e.nameless += 1 }
+        e.print_names[e.author_start.to_u64()+i] = if edition == 0 { NAMELESS + e.nameless } else { NAMED + edition }
+    }
+}
+/// A loader slot can lend its parsed data until the next sheet rebuild.
+/// The offset is relative to the author group, even after a user-sheet
+/// change. Reclaim immediately before set_sheets, never during matching.
+pub fn Engine.reclaim_rules(mut e: Engine, index: u32, mut to: Sheet) {
+    let i = e.author_start.to_u64() + index.to_u64()
+    if i >= e.sheets.len() { return }
+    to.rules = std.mem.take(mut e.sheets[i].rules)
+    to.at_rules = std.mem.take(mut e.sheets[i].at_rules)
+    to.layers = std.mem.take(mut e.sheets[i].layers)
+}
+
+/// Copy the same parsed data for an independent consumer such as print.
+pub fn Engine.copy_rules(e: Engine, index: u32, mut to: Sheet) {
+    let i = e.author_start.to_u64() + index.to_u64()
+    if i >= e.sheets.len() { return }
+    to.rules = e.sheets[i].rules.clone()
+    to.at_rules = e.sheets[i].at_rules.clone()
+    to.layers = e.sheets[i].layers.clone()
+}
+
+/// Give back what an engine that is never used again holds.
+pub fn Engine.release(mut e: Engine) {
+    e.sheets.clear()
+    e.sizes.clear()
+    e.anims = Map.new()
+    e.registrations.clear()
+    e.script_regs.clear()
+    e.index = empty_index()
+    e.host_stamp = 0
+}
+
+/// Whether the engine is in a state where newly appended rules can be indexed
+/// and invalidated incrementally without a full sheet rebuild.
+pub fn Engine.can_append_rules(e: Engine, mode: dom.Quirks) -> bool {
+    !e.reader && e.selective && e.synthetic == 0 && !e.sheets_new &&
+    !(e.dirty && !e.sheets_only) && e.media == e.last_media &&
+    e.quirks == (mode is .Yes) && !e.sheets.is_empty()
+}
+
+/// Whether author sheet `cascade_index` can receive incrementally appended rules.
+pub fn Engine.can_append_sheet(e: Engine, cascade_index: u32) -> bool {
+    let sheet_idx = e.author_start.to_u64() + cascade_index.to_u64()
+    if sheet_idx >= e.sheets.len() || cascade_index.to_u64() >= e.outlines.len() { return false }
+    e.sheets[sheet_idx].same == OWN_RULES && !e.outlines[cascade_index].has_namespace
+}
+
+/// Append parsed simple rules directly to an already-installed author sheet,
+/// indexing and invalidating ONLY those new rules while preserving `generation`
+/// and `print_names` so untouched elements keep their style fingerprints.
+pub fn Engine.append_rules(mut e: Engine, cascade_index: u32, move new_rules: Vec<Rule>, move new_at_rules: Vec<AtRule>) {
+    let sheet_idx = e.author_start + cascade_index
+    let queries: Map<str, bool> = Map.new()
+    let features: Map<str, bool> = Map.new()
+    let base_rule_idx = e.sheets[sheet_idx].rules.len().to_u32()
+    let k: u32 = 0
+    for rule in move new_rules {
+        let active = true
+        for cond in rule.conditions {
+            if cond.0 == "media" && !query_active(mut queries, e.media, cond.1, false) { active = false; break }
+            if cond.0 == "supports" && !query_active(mut features, e.media, cond.1, true) { active = false; break }
+        }
+        let rule_idx = base_rule_idx + k
+        if active {
+            index_rule(mut e, rule, 2, sheet_idx, rule_idx, rule_idx, std.u32.MAX)
+        }
+        note_appended_rule(mut e, cascade_index, rule, active)
+        e.sheets[sheet_idx].rules.push(move rule)
+        k += 1
+    }
+    for at in move new_at_rules {
+        e.sheets[sheet_idx].at_rules.push(move at)
+    }
+    e.dirty = true
+    e.sheets_only = true
+}
+
+/// User preference sheets sit between UA and author for normal declarations.
+/// Importance reverses those origins. Replacing one group preserves the others.
+pub fn Engine.set_user_sheets(mut e: Engine, move sheets: Vec<Sheet>) {
+    e.prepare_ua()
+    let next = sheets.len().to_u32() + 1
+    let old = std.mem.take(mut e.sheets)
+    let authors: Vec<Sheet> = []
+    let i: u32 = 0
+    for s in move old {
+        if i == 0 { e.sheets.push(move s) }
+        else if i >= e.author_start { authors.push(move s) }
+        i += 1
+    }
+    for s in move sheets { e.sheets.push(move s) }
+    for s in move authors { e.sheets.push(move s) }
+    e.author_start = next
+    reindex(mut e)
+}
+// Do not format and retain a second copy of every declaration just to
+// identify repeated blocks. Hashes choose a candidate, never equality.
+@overflow(wrap)
+priv fn block_fingerprint(b:Block) -> u64 {
+    let h:u64 = 14695981039346656037
+    for decl in b.declarations {
+        h = (h ^ decl.id.to_u64()) * 1099511628211
+        if decl.important { h ^= 1 }
+        h = (h ^ hash_lower(decl.name).to_u64()) * 1099511628211
+        h = (h ^ hash_lower(decl.value).to_u64()) * 1099511628211
+    }
+    h
+}
+priv fn same_block(a:Block,b:Block) -> bool {
+    if a.declarations.len() != b.declarations.len() { return false }
+    for i in 0..a.declarations.len() {
+        let x = a.declarations[i]
+        let y = b.declarations[i]
+        if x.id != y.id || x.important != y.important || x.name != y.name || x.value != y.value { return false }
+    }
+    true
+}
+
+// Conditions repeated by @media or @supports blocks are identical for
+// every rule in this reindex. Never retain answers across media changes.
+priv fn query_active(mut answers:Map<str,bool>, media:Media, expr:str, feature:bool) -> bool {
+    if answers.get_view(expr) is .Some(v) { return v.to_owned() }
+    let yes = if feature { supports(expr) } else { media_matches(media,expr) }
+    if answers.len() < 128 && expr.len() <= 512 { answers.insert(base.own(expr),yes) }
+    yes
+}
+
+// Utility classes and IDs often occur once. Start with one Ref,
+// retaining normal geometric growth on the next insertion.
+priv fn index_named(mut m:Map<str,Vec<Ref>>, move name:str, r:Ref) {
+    let i = m.ensure_default(move name)
+    let slots = m.values_view_mut()
+    if slots[i].is_empty() { slots[i].reserve(1) }
+    slots[i].push(r)
+}
+
+/// How far a change of what `sel` looks at can be seen.
+priv fn reach_of(mut e:Engine, sel:Selector) {
+    if !sel.contextual && sel.inline_deps & 2 == 0 { return }
+    dependencies(mut e.escapes,sel,false)
+    watch_structure(mut e.watches,sel,0,subjects_of(sel),true)
+}
+
+/// The same for a selector that decides for all of a rule's.
+priv fn scope_reach(mut e:Engine, sel:Selector, rules:SelectorList) {
+    if !sel.contextual && sel.inline_deps & 2 == 0 { return }
+    dependencies(mut e.escapes,sel,false)
+    for s in rules.items { watch_structure(mut e.watches,sel,0,subjects_of(s),false) }
+}
+
+/// Index one active rule into `e.index` and record all of its invalidation dependencies.
+/// Shared by `reindex` and `Engine.append_rules` so both paths stay identical.
+priv fn index_rule(mut e: Engine, rule: Rule, origin: u8, sheet_idx: u32, rule_idx: u32, block_id: u32, layer_id: u32) {
+    // The root of a scope is an ancestor or the element itself, like any other prefix.
+    for scope in rule.scopes {
+        for sel in scope.start.items { scope_reach(mut e, sel, rule.selectors) }
+        for sel in scope.limit.items { scope_reach(mut e, sel, rule.selectors) }
+    }
+    let phases = phases_of(rule.block)
+    let fields: u64 = 0
+    for decl in rule.block.declarations { fields += decl.fields.len() }
+    let conditional = false
+    let container = false
+    for cond in rule.conditions {
+        if cond.0 == "scope" || cond.0 == "container" { conditional = true }
+        if cond.0 == "container" { container = true; e.asks_containers = true }
+        if cond.0 == "starting-style" { phases |= START_RULE }
+    }
+    for k in 0..rule.selectors.items.len() {
+        let sel = rule.selectors.items[k]
+        reach_of(mut e, sel)
+        note_reads(mut e.reads, mut e.places, mut e.place_reads, mut e.place_under, mut e.by_list, sel, rule.scopes)
+        let c = sel.parts[sel.parts.len() - 1]
+        if !(sel.pseudo is .None) { e.pseudo_rules.insert(sel.pseudo) }
+        let key = RuleKey { origin, block_id, sheet: sheet_idx, rule: rule_idx, sel: k.to_u32(), layer_id,
+            // A pseudo query is resolved after its origin has a style.
+            // Exclude the pending match from the cross-node cache.
+            phases: if container && !(sel.pseudo is .None) { phases | 16 } else { phases },
+            fields: std.num.min(fields, N_LONG.to_u64()).to_u16() }
+        let root_only = false
+        let host = false
+        let state: u32 = 0
+        for t in c.tests {
+            match t.k {
+                kw.ROOT => root_only = true
+                kw.HOST | kw.HOST_CONTEXT => host = true
+                kw.HOVER => state |= dom.F_HOVER
+                kw.FOCUS | kw.FOCUS_VISIBLE => state |= dom.F_FOCUS
+                kw.ACTIVE => state |= dom.F_ACTIVE
+                _ => {}
+            }
+        }
+        let r = Ref { hit: Hit { r: key, spec: sel.spec, pseudo: sel.pseudo }, root_only, host, state,
+            direct: !conditional && bucket_match(sel, c), bloom: required(sel, false), subject: subject_mask(c) }
+        if crosses(c, kw.SLOTTED) || crosses(c, kw.PART) {
+            r.projected = true
+            r.bloom = Needs {}; r.subject = 0
+            e.index.other.push(r)
+        } else if c.id != "" { index_named(mut e.index.ids, if e.quirks { to_lower(c.id) } else { c.id.clone() }, r) }
+        else if !c.classes.is_empty() { index_named(mut e.index.classes, if e.quirks { to_lower(c.classes[0]) } else { c.classes[0].clone() }, r) }
+        else if c.tag != "" {
+            e.index.tags.push_entry(c.tag.clone(), r)
+            if c.foreign_tag != "" { e.index.tags.push_entry(c.foreign_tag.clone(), r) }
+        }
+        else { e.index.other.push(r) }
+    }
+}
+
+priv fn reindex(mut e: Engine) {
+    let queries:Map<str,bool> = Map.new()
+    let features:Map<str,bool> = Map.new()
+    e.prepare_ua()
+    e.index = empty_index()
+    e.host_stamp = 0
+    e.watches.clear()
+    e.reads.clear()
+    e.places = Subjects {}
+    e.by_list = false
+    e.place_reads.clear()
+    e.place_under.clear()
+    e.asks_containers = false
+    e.pseudo_rules.clear()
+    e.frames.clear()
+    e.registrations.clear()
+    e.cyclic.clear()
+    e.escapes = Escapes {}
+    let layers = layer_ranks(e.sheets,e.author_start)
+    let reg_ranks: Map<str,u32> = Map.new()
+    let vars = !e.reader || reader_vars(e)
+    for i in 0..e.sheets.len() {
+        let origin: u8 = if i == 0 { 0 } else if i < e.author_start { 1 } else { 2 }
+
+        let sh = e.sheets[i]
+        let held = e.sheets[holder(e.sheets,i.to_u32(),e.author_start)]
+        for at in held.at_rules {
+            if at.name != "property" && at.name != "counter-style" { continue }
+            let active = true
+            for cond in at.conditions {
+                if cond.0 == "media" && !query_active(mut queries,e.media,cond.1,false) { active = false }
+                if cond.0 == "supports" && !query_active(mut features,e.media,cond.1,true) { active = false }
+            }
+            if !active { continue }
+            let rank = layers.get(layer_key(sh,i,e.author_start,at.layer_name)) ?? std.u32.MAX
+            if (reg_ranks.get(at.prelude) ?? 0) > rank { continue }
+            if at.name == "counter-style" {
+                if at.descriptor("system") == "cyclic" {
+                    let s = tokenize(at.descriptor("symbols"))
+                    let names: Vec<str> = []
+                    for j in 0..end_of(s) {
+                        if s.toks[j].kind is .Str | .Ident { names.push(tok_text(s,j)) }
+                    }
+                    if !names.is_empty() { e.cyclic.insert(at.prelude.clone(),move names) }
+                }
+                continue
+            }
+            let item = registration(at)
+            if move item is .Some(reg) {
+                reg_ranks.insert(at.prelude.clone(),rank)
+                install_registration(mut e.registrations, move reg)
+            }
+        }
+        // Distinct selectors can introduce identical declaration blocks
+        // (common in generated utility CSS). Share their identity within
+        // one sheet only, so URL bases and tree scopes cannot differ.
+        let blocks: Map<u64,u32> = Map.new()
+        blocks.reserve(std.num.min(held.rules.len(),4096))
+        let previous = held.rules.len()
+        let layer_id = std.u32.MAX
+        for j in 0..held.rules.len() {
+            let rule = held.rules[j]
+            if e.reader && !reader_rule(rule.block, vars) { continue }
+            // Media and feature queries cannot vary across elements. In
+            // particular, avoid parsing them for every universal selector.
+            let active = true
+            for cond in rule.conditions {
+                if cond.0 == "media" && !query_active(mut queries,e.media,cond.1,false) { active = false; break }
+                if cond.0 == "supports" && !query_active(mut features,e.media,cond.1,true) { active = false; break }
+            }
+            if !active { continue }
+            let signature = block_fingerprint(rule.block)
+            let block_id = j.to_u32()
+            if blocks.get_view(signature) is .Some(i0) {
+                if same_block(rule.block,held.rules[i0].block) { block_id = i0.to_owned() }
+            } else { blocks.insert(signature,block_id) }
+            if previous == held.rules.len() || held.rules[previous].layer_name != rule.layer_name {
+                layer_id = if rule.layer_name.is_empty() { std.u32.MAX }
+                    else { layers.get(layer_key(sh,i,e.author_start,rule.layer_name)) ?? std.u32.MAX }
+                previous = j
+            }
+            index_rule(mut e, rule, origin, i.to_u32(), j.to_u32(), block_id, layer_id)
+        }
+    }
+    for reg in e.script_regs { install_registration(mut e.registrations, reg.clone()) }
+    e.last_media = e.media
+    e.layers = move layers
+    e.dirty = true
+    e.sheets_only = false
+    e.generation += 1
+    e.print_names.clear()
+    for i in 0..e.sheets.len() { e.print_names.push(i) }
+}
+priv fn collect(e: Engine, d: dom.Document, n: base.NodeId, refs: [Ref], tree: base.NodeId, bloom: PathFilter, subject: u64, ordinal: u32, st: Styles, mut hits: Vec<Hit>, mut left: u64, mut budget: Work) {
+    let root = d.at(n).parent == d.root
+    let host = d.at(n).shadow.is_some()
+    let flags = d.at(n).flags
+    for i in 0..refs.len() {
+        // Direct and projected entries have neither requirement. Reject
+        // misses before copying the hit and checking element state.
+        let mask = refs[i].subject
+        if mask != 0 && mask & subject == 0 { continue }
+        let ix = refs[i].bloom.slots[0]
+        if ix != 0 && bloom.bits[ix >> 6] & (1u64 << (ix & 63)) == 0 { continue }
+        let candidate = refs[i]
+        if candidate.direct {
+            let sh = e.sheets[candidate.hit.r.sheet]
+            if candidate.hit.r.origin == 0 || sh.tree == tree || (sh.tree.is_none() && tree == d.root) { hits.push(candidate.hit) }
+            continue
+        }
+        if !candidate.projected && ((candidate.root_only && !root) || (candidate.host && !host) || candidate.state & flags != candidate.state) { continue }
+        if ix != 0 && missing_tail(bloom, candidate.bloom) { continue }
+        let r = candidate.hit.r
+        let rule = rule_at(e,r)
+        let sel = rule.selectors.items[r.sel]
+        let given = share(left)
+        budget.left = given
+        let sheet = e.sheets[r.sheet]
+        let origin = if sheet.tree.is_some() { sheet.tree } else { d.root }
+        let encapsulation:u8 = LOCAL_TREE
+        if !candidate.projected && r.origin != 0 {
+            if origin != tree {
+                if d.at(n).shadow != origin { continue }
+                if !host_test(sel.parts[sel.parts.len()-1]) && (rule.scopes.is_empty() || !sel.anchored) { continue }
+                encapsulation = LOCAL_TREE + 1
+            } else if candidate.host { continue }
+        }
+        let anchor = origin
+        let distance = std.u32.MAX
+        if !rule.scopes.is_empty() {
+            let anchored = sel.anchored
+            for i in 0..rule.scopes.len() {
+                let last = i+1 == rule.scopes.len()
+                distance = scope_distance(d,n,rule.scopes[i],sheet.owner,mut anchor,sel,last,anchored,mut budget) ?? std.u32.MAX
+                if distance == std.u32.MAX { break }
+            }
+            if distance == std.u32.MAX { continue }
+        } else if anchor == d.root && sel.anchored {
+            // Ordinary document selectors use the document element. The
+            // implicit root of an ownerless @scope is the document itself.
+            let element = d.at(d.root).first
+            while element.is_some() && !(d.at(element).kind is .Element) { element = d.at(element).next }
+            if element.is_some() { anchor = element }
+        }
+        let hit = if candidate.projected { projected(d, n, tree, sheet, sel, anchor, mut budget, mut encapsulation) }
+            else { right_at(d, n, sel, sel.parts.len() - 1, anchor, 0, mut budget, ordinal,true) }
+        left = left.saturating_sub((given - budget.left).to_u64())
+        if !hit { continue }
+        let ok = true
+        for cond in rule.conditions {
+
+            if cond.0 == "container" && sel.pseudo is .None && !container_list(e,st,d,query_parent(d,n),cond.1) { ok = false }
+        }
+        if ok { hits.push(Hit { r, encapsulation, distance, spec: sel.spec, pseudo: sel.pseudo }) }
+    }
+}
+priv fn rank(a: Hit, b: Hit, important: bool) -> Ordering {
+    if a.r.origin != b.r.origin { return if important { b.r.origin.cmp(a.r.origin) } else { a.r.origin.cmp(b.r.origin) } }
+    if a.encapsulation != b.encapsulation { return if important { a.encapsulation.cmp(b.encapsulation) } else { b.encapsulation.cmp(a.encapsulation) } }
+    if a.r.layer_id != b.r.layer_id { return if important { b.r.layer_id.cmp(a.r.layer_id) } else { a.r.layer_id.cmp(b.r.layer_id) } }
+    if a.spec != b.spec { return a.spec.cmp(b.spec) }
+    if a.distance != b.distance { return b.distance.cmp(a.distance) }
+    if a.r.sheet != b.r.sheet { return a.r.sheet.cmp(b.r.sheet) }
+    a.r.rule.cmp(b.r.rule)
+}
+priv fn physical(id: u16, rtl: bool, wm: WritingMode) -> u16 {
+    if id < N_LONG || id >= N_LOGICAL_END { return id }
+    let spec = LOGICAL[id - N_LONG]
+    let slot = spec.1
+    let vert = !(wm is .HorizontalTb)
+    if spec.0 >= 10 { return FAMILIES[spec.0][if vert { 1 - slot } else { slot }] }
+    let sides: [u8; 4] = if !vert { [0,1,2,3] } else if wm is .VerticalRl | .SidewaysRl { [1,2,3,0] } else { [3,2,1,0] }
+    if rtl != (wm is .SidewaysLr) { let t = sides[1]; sides[1] = sides[3]; sides[3] = t }
+    let ix = sides[slot]
+    if spec.0 >= 8 {
+        let prev = sides[(slot + 3) % 4]
+        if (ix + 1) % 4 == prev { ix = prev }
+    }
+    FAMILIES[spec.0][ix]
+}
+/// HTML dimension attributes use a non-negative numeric prefix, not
+/// the CSS length grammar. A following percent sign is meaningful; a
+/// unit suffix, exponent or other trailing text is ignored.
+priv fn media_dimension(value:str) -> Option<(f64,bool)> {
+    let v = value.trim_view()
+    let i:u64 = 0
+    while i < v.len() && is_digit(v.byte(i)) { i += 1 }
+    if i == 0 { return .None }
+    if i + 1 < v.len() && v.byte(i) == '.' && is_digit(v.byte(i+1)) {
+        i += 1
+        while i < v.len() && is_digit(v.byte(i)) { i += 1 }
+    }
+    let num = std.num.parse_f64(v[..i]) ?? -1.0
+    if num < 0.0 || !num.is_finite() { return .None }
+    .Some((num,i < v.len() && v.byte(i) == '%'))
+}
+
+priv fn table_part(tag: str) -> bool {
+    match tag { "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "col" | "colgroup" => true, _ => false }
+}
+
+priv fn image_input(d: dom.Document, n: base.NodeId) -> bool { d.attr(n, base.atom.TYPE) is .Some(t) && eq_lower(t, "image") }
+
+/// The elements whose `width` or `height` attribute is a size. On any other, a component's own `width` for
+/// instance, it means nothing to CSS.
+priv fn takes_size(d: dom.Document, n: base.NodeId, tag: str, width: bool) -> bool {
+    match tag {
+        "table" | "td" | "th" | "col" | "colgroup" | "iframe" | "object" | "embed" | "marquee" => true
+        "hr" => width
+        "tr" | "tbody" | "thead" | "tfoot" => !width
+        "input" => image_input(d, n)
+        _ => false
+    }
+}
+
+/// `align` floats or lines up what is replaced, aligns the boxes in a `div`, `p` or table part, and only the text elsewhere.
+priv fn align_hint(tag: str, value: str, mut src: str) {
+    match tag {
+        "img" | "iframe" | "object" | "embed" => {
+            match value {
+                "left" | "right" => src.push("float:$value;vertical-align:top;")
+                "middle" | "center" => src.push("vertical-align:-webkit-baseline-middle;")
+                "absmiddle" => src.push("vertical-align:middle;")
+                "absbottom" => src.push("vertical-align:bottom;")
+                "bottom" => src.push("vertical-align:baseline;")
+                "top" => src.push("vertical-align:top;")
+                "texttop" => src.push("vertical-align:text-top;")
+                _ => {}
+            }
+        }
+        "table" => {
+            if value == "center" { src.push("margin-left:auto;margin-right:auto;") }
+            else if value == "left" || value == "right" { src.push("float:$value;") }
+        }
+        // The rule's own margins, and what takes no alignment.
+        "hr" | "caption" | "input" | "marquee" | "button" | "select" | "textarea" => {}
+        _ => {
+            let inner = tag == "div" || tag == "p" || table_part(tag)
+            let v = if value == "middle" { "center" } else { base.own(value) }
+            if v == "absmiddle" && table_part(tag) { src.push("text-align:center;") }
+            else if v == "left" || v == "right" || v == "center" { src.push(if inner { "text-align:-webkit-$v;" } else { "text-align:$v;" }) }
+            else if v == "justify" { src.push("text-align:justify;") }
+        }
+    }
+}
+
+/// `name:` with a colour by HTML's rules for old attributes: names, `#369`, and otherwise whatever hexadecimal
+/// digits there are, so that `336699` works without its sign.
+priv fn push_legacy_color(mut src: str, name: str, value: str) {
+    let v = std.text.lower(value.trim())
+    if v == "" || v == "transparent" { return }
+    let word = true
+    for i in 0..v.len() { if v.byte(i) < 'a' || v.byte(i) > 'z' { word = false } }
+    if word && parse_property("color", v).is_some() { src.push("$name:$v;"); return }
+    if v.len() == 4 && v.byte(0) == '#' && hexadecimal(v[1..]) { src.push("$name:$v;"); return }
+    let digits: Vec<u8> = []
+    let i: u64 = if v.starts_with("#") { 1 } else { 0 }
+    while i < v.len() && digits.len() < 128 {
+        let c = v.byte(i)
+        // A character counts once, however many bytes it takes.
+        if c & 192 != 128 { digits.push(if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' { c } else { '0' }) }
+        i += 1
+    }
+    while digits.is_empty() || digits.len() % 3 != 0 { digits.push('0') }
+    let part = digits.len() / 3
+    let skip: u64 = if part > 8 { part - 8 } else { 0 }
+    while part - skip > 2 && digits[skip] == '0' && digits[part + skip] == '0' && digits[2 * part + skip] == '0' { skip += 1 }
+    let shown = if part - skip > 2 { 2u64 } else { part - skip }
+    src.push("$name:#")
+    for k in 0u64..3 {
+        if shown == 1 { src.push("0") }
+        for j in 0..shown { src.push(std.text.from_utf8([digits[k * part + skip + j]]) ?? "0") }
+    }
+    src.push(";")
+}
+
+priv fn hexadecimal(t: str) -> bool {
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+/// Which sides a table's `frame` attribute names, "" when it has no valid one.
+priv fn table_frame(d: dom.Document, n: base.NodeId) -> str {
+    for a in d.at(n).attrs {
+        if d.atoms.text(a.name) != "frame" { continue }
+        let v = to_lower(a.value)
+        return if " void above below hsides vsides lhs rhs box border ".contains(" $v ") { v } else { "" }
+    }
+    ""
+}
+
+/// A frameset is a grid: `rows` and `cols` are its tracks, six pixels apart. Pixels and percentages only
+/// count as they are when a `*` takes what is left, else all of them share the space.
+priv fn frame_tracks(list: str) -> (str, u64) {
+    let star = list.contains("*")
+    let out = ""
+    let count: u64 = 0
+    for part in list.split(",") {
+        let v = part.trim()
+        let end: u64 = 0
+        while end < v.len() && (is_digit(v.byte(end)) || v.byte(end) == '.') { end += 1 }
+        let x = std.num.parse_f64(v[..end]) ?? 0.0
+        let rest = v[end..].trim()
+        if rest.starts_with("*") { out.push("minmax(0,${if end == 0 { 1.0 } else { x }}fr) ") }
+        else if !star { out.push("minmax(0,${std.f64.max(x,0.001)}fr) ") }
+        else if rest.starts_with("%") { out.push("$x% ") }
+        else { out.push("${x}px ") }
+        count += 1
+    }
+    (out, count)
+}
+
+priv fn hints(d: dom.Document, n: base.NodeId, viewport: Media) -> Block {
+    if d.at(n).ns is .Svg { return svg_hints(d,n) }
+    let src = ""
+    let media = d.is_element(n,base.atom.IMG) || d.is_element(n,base.atom.VIDEO)
+    let w:f64 = 0.0
+    let h:f64 = 0.0
+    // cellpadding is a presentational hint on each cell, not a style
+    // inherited through a nested table. Author padding still takes priority.
+    if d.is_element(n,base.atom.TD) || d.is_element(n,base.atom.TH) {
+        let table = d.at(n).parent
+        while table.is_some() && !d.is_element(table,base.atom.TABLE) {
+            table = d.at(table).parent
+        }
+        if table.is_some() && d.attr(table,base.atom.CELLPADDING) is .Some(value) {
+            let px = std.num.parse_u64(value.trim_view()) ?? std.u64.MAX
+            if px <= 2147483647 { src.push("padding:${px}px;") }
+        }
+    }
+    if d.is_element(n, base.atom.FRAMESET) {
+        let px = std.num.parse_u64(d.attr(n, base.atom.BORDER) ?? "6") ?? 6
+        for name in [base.atom.ROWS, base.atom.COLS] {
+            let tracks = frame_tracks(d.attr(n, name) ?? "*")
+            let row = name == base.atom.ROWS
+            src.push(if row { "grid-template-rows:${tracks.0};" } else { "grid-template-columns:${tracks.0};" })
+            if tracks.1 > 1 { src.push(if row { "row-gap:${px}px;" } else { "column-gap:${px}px;" }) }
+        }
+        return parse_declarations(src)
+    }
+    for a in d.at(n).attrs {
+        if !cascade_attr(a.name) || a.name == base.atom.LANG || a.name == base.atom.STYLE { continue }
+        let k = d.atoms.text(a.name)
+        let v = a.value
+        if media && (k == "width" || k == "height") {
+            if media_dimension(v) is .Some(size) {
+                let x = size.0
+                if size.1 { src.push("$k:$x%;") }
+                else {
+                    src.push("$k:${x}px;")
+                    if k == "width" { w = x } else { h = x }
+                }
+            }
+            continue
+        }
+        // A canvas's attributes size its bitmap, not its box: layout takes them as its natural size.
+        if (k == "width" || k == "height") && d.is_element(n,base.atom.CANVAS) { continue }
+        let tag: view str = d.atoms.text(d.at(n).name)
+        if k == "width" || k == "height" {
+            if !takes_size(d, n, tag, k == "width") { continue }
+            let .Some(size) = media_dimension(v) else { continue }
+            // Nothing is as narrow as 0 by an attribute in a table.
+            if size.0 == 0.0 && (tag == "table" || table_part(tag)) { continue }
+            src.push(if size.1 { "$k:${size.0}%;" } else { "$k:${size.0}px;" })
+        } else if k == "bgcolor" {
+            if tag == "body" || tag == "table" || tag == "marquee" || table_part(tag) { push_legacy_color(mut src, "background-color", v) }
+        } else if k == "color" {
+            if tag == "font" { push_legacy_color(mut src, "color", v) }
+        } else if k == "align" { align_hint(tag, std.text.lower(v.trim()), mut src) }
+        else if k == "valign" {
+            if tag == "table" || tag == "img" || table_part(tag) {
+                let value = std.text.lower(v.trim())
+                if value == "top" || value == "middle" || value == "bottom" || value == "baseline" { src.push("vertical-align:$value;") }
+            }
+        }
+        else if k == "nowrap" { if tag == "td" || tag == "th" { src.push("white-space:nowrap;") } }
+        else if k == "face" { if tag == "font" && !v.contains(";") && !v.contains("!") { src.push("font-family:$v;") } }
+        else if k == "border" {
+            // A table's `frame` attribute chooses the sides itself; without one all four stand out.
+            if tag == "table" {
+                let frame = table_frame(d, n)
+                if frame == "" { src.push("border-style:outset;") }
+                if frame == "" || frame == "box" || frame == "border" {
+                    if v.trim_view() == "" { src.push("border-width:1px;") }
+                    else if media_dimension(v) is .Some(size) { src.push("border-width:${size.0}px;") }
+                }
+            } else if tag == "img" || tag == "object" || tag == "input" && image_input(d, n) {
+                if media_dimension(v) is .Some(size) { src.push("border:${size.0}px solid;") }
+            }
+        }
+        else if k == "bordercolor" { if tag == "table" { push_legacy_color(mut src, "border-color", v) } }
+        else if k == "cellspacing" {
+            if tag == "table" && media_dimension(v) is .Some(size) { src.push("border-spacing:${size.0}px;") }
+        }
+    }
+    legacy_hints(d, n, mut src)
+    // Reserve the aspect ratio before image bytes arrive. "auto" lets
+    // intrinsic dimensions win later and author CSS can override this hint.
+    if w > 0.0 && h > 0.0 { src.push("aspect-ratio:auto $w / $h;") }
+    if d.is_element(n,base.atom.IMG) { source_hints(d,n,viewport,mut src) }
+    if src == "" { Block {} } else { parse_declarations(src) }
+}

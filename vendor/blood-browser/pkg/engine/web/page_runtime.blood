@@ -1,0 +1,300 @@
+/// One JS heap per document, initialized only on the first script or eval.
+namespace web
+
+priv fn limit_depth(mut rt: js.Runtime, depth: u32) {
+    rt.native_limit = depth
+    rt.max_depth = std.num.max(rt.max_depth, depth + 8)
+}
+
+priv fn install_window_core(mut rt: js.Runtime) {
+    rt.recursion_guard = true
+    limit_depth(mut rt, rt.host.o.native_depth)
+    rt.module_loader = .Some(page_module_loader())
+    install_bindings(mut rt, false)
+    let root = rt.host.doc.root
+    let doc = wrap_node(mut rt, root)
+    install_loop(mut rt, doc)
+}
+
+priv fn initialize_realm(mut rt: js.Runtime) {
+    if rt.host.tools.zone is .Some(zone) { rt.date_zone = zone.clone() }
+    let creating = now()
+    if rt.host.bindings.proto.is_empty() { install_window_core(mut rt) }
+    // Controlled pages have a larger limit.
+    // The limit on the whole process (js.PAGE_LIMIT) is what keeps a page in bounds. This one only stops a script
+    // that hoards: the syntax of a large site's own scripts can take 200 MB.
+    let limit: u64 = if rt.host.tools.on { 2147483648 } else { 536870912 }
+    rt.set_heap_limit(limit)
+    tools_fresh(mut rt)
+    rt.host.clock.add("bindings", (now() - creating) / 1000)
+}
+
+/// What one task of a frame from elsewhere may take. In other browsers such a frame has a process of its own and the
+/// page doesn't notice when it is busy; here its work comes off the page's time.
+priv const GUEST_TASK_NS: u64 = 1_500_000_000
+
+/// Whether the current document is a frame of another origin than the page, one that a client isn't watching.
+priv fn guest(h: Host) -> bool {
+    if h.view.parent == NO_SLOT || h.tools.on { return false }
+    if h.view.opaque_origin { return true }
+    let top = h.view.parent
+    while top < h.documents() && top != h.at && h.parked[top].view.parent != NO_SLOT { top = h.parked[top].view.parent }
+    if top >= h.documents() || top == h.at { return false }
+    frame_origin(h, h.at) != frame_origin(h, top)
+}
+
+/// The scripts of this frame are over; the page and its other frames go on.
+priv fn stop_guest(mut h: Host) {
+    let doc = h.at
+    h.work.frames_cut += 1
+    h.view.sandbox_scripts = true
+    h.note("a frame took too long, its scripts were stopped")
+    h.scheduler.alarms.retain { a => a.doc != doc }
+    h.scheduler.micro.retain { m => m.0 != doc }
+}
+
+/// Drain a promise checkpoint and, only for opt-in timings, attribute its inclusive
+/// duration and job kinds. Callers keep their own error policy by catching this.
+pub fn timed_jobs(mut rt: js.Runtime) fails { js.Throw } {
+    if !(rt.host.o.timings && !rt.count_jobs && rt.next_job < rt.jobs.len()) {
+        rt.run_jobs()?
+        return
+    }
+    rt.count_jobs = true
+    defer { rt.count_jobs = false }
+    let before_then = rt.job_then
+    let before_assimilate = rt.job_assimilate
+    let before_call = rt.job_call
+    let began = now()
+    rt.run_jobs()?
+    let spent = now().saturating_sub(began)
+    if spent != 0 { rt.host.clock.add("promise jobs", spent / 1000) }
+    let then_count = rt.job_then - before_then
+    let assimilate_count = rt.job_assimilate - before_assimilate
+    let call_count = rt.job_call - before_call
+    if then_count != 0 { rt.host.clock.add("promise then jobs #n", then_count) }
+    if assimilate_count != 0 { rt.host.clock.add("promise assimilate jobs #n", assimilate_count) }
+    if call_count != 0 { rt.host.clock.add("promise call jobs #n", call_count) }
+}
+
+priv fn execute_task(mut rt: js.Runtime, fresh: bool) -> bool {
+    if fresh && rt.host.o.random_seed.is_empty() {
+        // Distinct realms must not all generate the same Math.random()
+        // request tokens. Derive a separate seed, never expose io.seed.
+        let entropy = std.bytes.Bytes.new()
+        entropy.push_str("page-random")
+        entropy.push_bytes(rt.host.io.seed)
+        entropy.push_u32_le(rt.host.at)
+        entropy.push_u64_le(std.perf.now_ns())
+        rt.random = std.bytes.load_u64_le(std.hash.blake3(entropy),0)
+    }
+    if rt.host.platform.realm.worker_ix < rt.host.platform.workers.len() && rt.host.platform.workers[rt.host.platform.realm.worker_ix].stopped { return false }
+    if fresh && rt.host.platform.realm.worker_cls != 0 {
+        install_worker(mut rt)
+    } else if fresh {
+        initialize_realm(mut rt)
+    }
+    // A blocking script can enqueue microtasks forever, before EOF or the
+    // next network event can be processed. Limit this turn as well.
+    let cap = deadline_in(rt.host.o.settle_ms)
+    let cutoff = if rt.host.unsettled || rt.host.settle_until == 0 { cap } else { std.num.min(cap, rt.host.settle_until) }
+    let budget = std.num.min(cutoff, rt.host.deadline)
+    // A script that was stopped doesn't take the page's later ones with it. What the caller asks for gets time of its
+    // own, or nothing could be read from a page that used up its time.
+    let read = rt.host.task is .Evaluate(_) | .Awaited | .Predicate(_)
+    // Otherwise the job's limit holds for it as well.
+    if read {
+        rt.begin_read()
+        let t = now()
+        let job = rt.host.deadline
+        let own = if job == 0 || job > t + 250_000_000 { job } else { t + 1_000_000_000 }
+        budget = std.num.max(budget, if own == 0 { t + 5_000_000_000 } else { std.num.min(own, t + 5_000_000_000) })
+    }
+    defer { if read { rt.end_read() } }
+    // Each one that is stopped halves it for the next: runaway frames together take less than twice the first share.
+    let share = if !read && guest(rt.host) { deadline_in((GUEST_TASK_NS >> std.num.min(rt.host.work.frames_cut.to_u64(), 5)) / 1_000_000) } else { 0 }
+    let capped = share != 0 && (budget == 0 || share < budget)
+    if capped { budget = share }
+    rt.set_deadline(budget)
+    tick(mut rt.host, false)
+    // Styles follow single changes only while they are recorded.
+    if !rt.host.doc.log_mutations { rt.host.doc.log_mutations = true; rt.host.doc.changes.clear() }
+    rt.no_gc += 1
+    let evaluation = rt.host.task is .Evaluate(_)
+    let predicate = rt.host.task is .Predicate(_)
+    let previous = rt.host.view.scripts.current
+    let source_ix = if rt.host.task is .Script(index) { index } else { NO_SLOT }
+    publish_parser_edits(mut rt)
+    custom_parsed(mut rt)
+    rt.no_gc -= 1
+    let activity = if rt.host.o.timings { task_source(rt.host.task) } else { "" }
+    let script = rt.host.task is .Script(_) | .ScriptUrl(_) | .Callback { .. }
+    let began = now()
+    defer {
+        let spent = now().saturating_sub(began)
+        rt.host.work.task_ns += spent
+        if script { rt.host.work.script_ns += spent }
+    }
+    // What a script that took too long failed with.
+    let late: Option<js.Value> = .None
+    let ok = run_task(mut rt) catch {
+        js.Throw { v } => {
+            if rt.terminated { late = .Some(v) }
+            let why = rt.format_uncaught(v)
+            if !rt.terminated || (now() < cutoff && !capped) {
+                if script { report_script_error(mut rt, v, source_ix) } else { rt.host.note(why) }
+            }
+            rt.host.result = move why
+            false
+        }
+    }
+    let micro = !rt.terminated && rt.next_job < rt.jobs.len()
+    if !rt.terminated {
+        timed_jobs(mut rt) catch { js.Throw { v } => { if rt.terminated { late = .Some(v) } else { report_event_error(mut rt, v) } } }
+    }
+    // Cleaning up after a classic script includes a microtask checkpoint.
+    // Keep currentScript until those reactions have finished, not until
+    // just the synchronous return. Modules never install a currentScript.
+    if source_ix != NO_SLOT { rt.host.view.scripts.current = previous }
+    if capped && rt.terminated && !rt.out_of_memory && now() >= budget {
+        rt.jobs.clear()
+        rt.next_job = 0
+        rt.set_deadline(rt.host.deadline)
+        stop_guest(mut rt.host)
+        return true
+    }
+    let over = rt.terminated && !rt.out_of_memory && budget != 0 && now() >= budget && (budget == cutoff || !evaluation)
+    if over && rt.host.tools.on && now() < rt.host.deadline {
+        // Nobody waits for this page to be finished: a client is connected and goes on using it. Only the work that took
+        // too long is over, like after any other error.
+        if micro { rt.jobs.clear(); rt.next_job = 0 }
+        rt.set_deadline(std.num.min(rt.host.deadline, deadline_in(1000)))
+        if !evaluation && late is .Some(v) { report_script_error(mut rt, v, source_ix) }
+        timed_jobs(mut rt) catch { js.Throw { v } => { if !rt.terminated { report_event_error(mut rt, v) } } }
+        if rt.terminated { rt.jobs.clear(); rt.next_job = 0 }
+        rt.set_deadline(rt.host.deadline)
+    } else if over {
+        // Do not resume a runaway checkpoint when eval reads the snapshot.
+        rt.jobs.clear()
+        rt.next_job = 0
+        rt.set_deadline(rt.host.deadline)
+        if rt.host.o.timings {
+            let why = if budget == rt.host.deadline { "job" } else if rt.host.settle_until != 0 && budget == rt.host.settle_until { "settle" } else { "script" }
+            let step = if micro { "jobs" } else { activity }
+            rt.host.clock.add("cutoff $why $step", now().saturating_sub(rt.host.clock.birth) / 1000)
+        }
+        stop_scripts(mut rt.host)
+        // A cutoff can yield a snapshot, but only a truthy return satisfies a wait.
+        if predicate { return ok }
+        if evaluation && !ok { rt.host.result = "null" }
+        return true
+    }
+    event_rejections(mut rt)
+    after_task(mut rt)
+    // Nothing of this task is left in variables. A page that only has timers and events needs this one.
+    rt.safepoint()
+    ok
+}
+
+/// Scripts, modules and timers may be whole programs, and are called so that collections can run
+/// meanwhile. The other tasks hold event objects and nodes in variables between their calls.
+priv fn run_task(mut rt: js.Runtime) -> bool fails { js.Throw } {
+    let task = std.mem.replace(mut rt.host.task, Task.None)
+    let open = task is .Script(_) | .Callback { kind: .Timer | .Animation | .Idle | .Microtask | .Transfer, .. } | .Evaluate(_) | .Predicate(_)
+    if !open { rt.no_gc += 1 }
+    defer { if !open { rt.no_gc -= 1 } }
+    match move task {
+        .Network(e) => network_event(mut rt, move e)
+        .HtmlResources => resource_events(mut rt)
+        .Drawings(list) => drawings_loaded(mut rt, list)
+        .Slots => slots_parsed(mut rt)
+        .Print => print_events(mut rt)
+        .ScriptUrl(url) => script_url(mut rt, url)?
+        .Unload { ask } => unload_here(mut rt, ask)
+        .Traverse { url, state } => traverse_here(mut rt, url, state)
+        .AskTravel { url, slot, same } => ask_travel(mut rt, url, slot, same)
+        .Script(ix) => {
+            let name = rt.host.view.scripts.items[ix].url.clone()
+            let source = std.mem.take(mut rt.host.view.scripts.items[ix].src)
+            let module = rt.host.view.scripts.items[ix].module
+            if rt.host.view.scripts.items[ix].made && !rt.host.view.csp.is_empty() {
+                let node = rt.host.view.scripts.items[ix].node
+                let .Some(text) = move script_text(mut rt, node, source) else { return true }
+                source = move text
+            }
+            if module {
+                eval_module(mut rt, ix)?
+            } else {
+                rt.host.view.scripts.current = rt.host.view.scripts.items[ix].node
+                eval_classic_script(mut rt, source, name, ix)?
+            }
+        }
+        .Event { name, target } => lifecycle_event(mut rt, name, target)
+        .Callback { kind, handle, stamp_ms } => run_callback(mut rt, kind, handle, stamp_ms)?
+        .Input(action) => return perform_input(mut rt, move action)
+        .Frame { handles, stamp_ms } => run_frame(mut rt, handles, stamp_ms)
+        .Execute(source) => { let _ = rt.eval_script(source, "action")? }
+        .Evaluate(source) => {
+            let v = rt.eval_script(source, "eval")?
+            if rt.class_of(v) == js.CLASS_PROMISE {
+                let q = rt.new_promise()
+                rt.resolve(q, v)
+                // Whoever asked hears of a rejection; it isn't uncaught.
+                rt.set_hidden(q, 4, js.TRUE)
+                rt.host.awaited = .Some((rt.host.view.scripts.realm, rt.root(q)))
+            } else { result_json(mut rt, v)? }
+        }
+        .Awaited => {
+            let .Some(wait) = rt.host.awaited else { return true }
+            let q = rt.rooted(wait.1)
+            let state = rt.hidden(q, 0).bits
+            if state == 0 { return false }
+            let v = rt.hidden(q, 1)
+            rt.unroot(wait.1)
+            rt.host.awaited = .None
+            if state != 1 { fail js.Throw { v } }
+            result_json(mut rt, v)?
+        }
+        .Predicate(source) => {
+            let v = rt.eval_script("($source)", "wait")?
+            let result = if rt.is_callable(v) { rt.call(v, rt.global(), [])? } else { v }
+            return rt.truthy(result)
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn result_json(mut rt: js.Runtime, v: js.Value) fails { js.Throw } {
+    let obj = rt.get_str(rt.global(), "JSON")?
+    let f = rt.get_str(obj, "stringify")?
+    let s = rt.call(f, obj, [v])?
+    rt.host.result = if s.is_string() { rt.to_utf8(s) } else { "null" }
+}
+
+priv fn run_callback(mut rt: js.Runtime, kind: Callback, handle: u32, stamp_ms: f64) fails { js.Throw } {
+    match kind {
+        .Microtask | .Timer | .Animation | .Idle | .Transfer => timer_call(mut rt, kind, handle, stamp_ms)?
+
+        .Abort => timeout_signal(mut rt, handle)
+        .Rejection => notify_rejections(mut rt)
+        .Handled => notify_handled(mut rt, handle)
+        .Details => notify_details(mut rt, handle)
+        .Timed => timed_due(mut rt, handle)
+        .ScriptFailure => script_failure(mut rt, handle)
+
+        .Service => service_run(mut rt,handle)?
+        .WebData => {
+            let root = js.Root { ix: handle }
+            let cb = rt.rooted(root)
+            rt.unroot(root)
+            let _ = rt.call(cb, js.UNDEFINED, [])?
+        }
+
+        .Platform | .DatabaseCommit => platform_task(mut rt, handle)?
+        .FrameMessage => receive_frame_message(mut rt, handle)?
+        .HtmlToggle => deliver_toggle(mut rt, handle)
+        .FullscreenLeft => { let root = rt.host.doc.root; screen_event(mut rt, root, false, "fullscreenchange") }
+        .Breach => csp_event(mut rt, handle)
+    }
+}

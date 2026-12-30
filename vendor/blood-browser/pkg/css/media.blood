@@ -1,0 +1,296 @@
+namespace css
+
+@derive(Copy, Eq)
+pub struct Media {
+    pub query_em: f32 = 16.0
+    pub width: f32 = 1280.0
+    pub height: f32 = 720.0
+    /// The screen; 0 is the same as the viewport.
+    pub device_width: f32 = 0.0
+    pub device_height: f32 = 0.0
+    /// Device pixels per CSS pixel.
+    pub resolution: f32 = 1.0
+    pub standalone: bool = false
+    pub dark: bool = false
+    pub scripting: bool = true
+    pub reduced_motion: bool = false
+    pub hover: bool = true
+    /// Without a pointing device neither a fine nor a coarse pointer exists.
+    pub pointer_none: bool = false
+    pub print: bool = false
+    pub contrast: bool = false
+    pub forced_colors: bool = false
+    pub reduced_transparency: bool = false
+    pub reduced_data: bool = false
+    pub gamut: u8 = 0
+    pub container_width: f32 = 0.0
+    pub container_height: f32 = 0.0
+}
+
+pub fn media_matches(m: Media, text: str) -> bool {
+    if text.trim() == "" { return true }
+    let s = tokenize(text)
+    media_result(s, 0, end_of(s), m, true, 0) ?? false
+}
+pub fn supports(text: str) -> bool {
+    let s = tokenize(text)
+    supports_condition(s, 0, end_of(s), 0)
+}
+priv fn supports_condition(s: Src, start: u32, stop: u32, depth: u32) -> bool {
+    if depth > 32 { return false }
+    let a = start
+    skip_ws(s, mut a, stop)
+    let z = end_trim(s, a, stop)
+    if a >= z { return false }
+    let op: u32 = z
+    let i = a
+    while i < z {
+        if s.toks[i].kind is .Comma {
+            return supports_condition(s, a, i, depth + 1) || supports_condition(s, i + 1, z, depth + 1)
+        }
+        if s.toks[i].kind is .Ident && tok_kw(s, i) is kw.AND | kw.OR {
+            if op == z || tok_kw(s, i) == kw.OR { op = i }
+        }
+        i = skip_one(s, i, z)
+    }
+    if s.toks[a].kind is .Ident && tok_kw(s, a) == kw.NOT && (op == z || (a + 2 < z && s.toks[a + 2].kind is .Ident)) {
+        return !supports_condition(s, a + 1, z, depth + 1)
+    }
+    if op != z {
+        let v = supports_condition(s, a, op, depth + 1)
+        if tok_kw(s, op) == kw.OR { return v || supports_condition(s, op + 1, z, depth + 1) }
+        return v && supports_condition(s, op + 1, z, depth + 1)
+    }
+    if s.toks[a].kind is .Ident && tok_kw(s, a) == kw.NOT { return !supports_condition(s, a + 1, z, depth + 1) }
+    if s.toks[a].kind is .LPar && skip_one(s, a, z) == z { return supports_condition(s, a + 1, inner_end(s, z), depth + 1) }
+    if s.toks[a].kind is .Func && tok_kw(s,a) == kw.SELECTOR {
+        let text = span_text(s,a+1,inner_end(s,z))
+        return (try parse_selector(text)).is_ok() && only_known_parts(to_lower(text))
+    }
+    parse_decl(s,a,z).is_some()
+}
+
+/// Unknown features are not false: neither they nor their negation match.
+/// In a media list, however, every comma starts an independent query.
+priv fn media_or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == .Some(true) || b == .Some(true) { return .Some(true) }
+    if a.is_none() || b.is_none() { return .None }
+    .Some(false)
+}
+priv fn media_and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == .Some(false) || b == .Some(false) { return .Some(false) }
+    if a.is_none() || b.is_none() { return .None }
+    .Some(true)
+}
+
+priv fn media_result(s: Src, start: u32, stop: u32, m: Media, top: bool, depth: u32) -> Option<bool> {
+    if depth > 40 { return .None }
+    let a = start
+    skip_ws(s,mut a,stop)
+    let z = end_trim(s,a,stop)
+    if a >= z { return .None }
+    let op = z
+    let i = a
+    let mixed = false
+    while i < z {
+        if s.toks[i].kind is .Comma {
+            if !top { return .None }
+            return media_or(media_result(s,a,i,m,true,depth+1),media_result(s,i+1,z,m,true,depth+1))
+        }
+        if s.toks[i].kind is .Ident && tok_kw(s,i) is kw.AND | kw.OR {
+            if op == z { op = i } else if tok_kw(s,op) != tok_kw(s,i) { mixed = true }
+        }
+        i = skip_one(s,i,z)
+    }
+    if mixed { return .None }
+    let negate = s.toks[a].kind is .Ident && tok_kw(s,a) == kw.NOT
+    let only = top && s.toks[a].kind is .Ident && tok_kw(s,a) == kw.ONLY
+    if negate || only {
+        a += 1
+        skip_ws(s,mut a,z)
+        if a >= z || (!top && op != z) || (s.toks[a].kind is .LPar && (only || op != z)) { return .None }
+    }
+    if top && s.toks[a].kind is .Ident {
+        if tok_kw(s,a) is kw.NOT | kw.ONLY | kw.LAYER | kw.AND | kw.OR { return .None }
+        i = a+1
+        skip_ws(s,mut i,z)
+        if i != op || (op < z && tok_kw(s,op) != kw.AND) { return .None }
+        let kind = tok_kw(s,a)
+        let active = kind == kw.ALL || (kind == kw.PRINT && m.print) || (kind == kw.SCREEN && !m.print)
+        let rest: Option<bool> = .Some(true)
+        if op != z { rest = media_result(s,op+1,z,m,false,depth+1) }
+        return .Some(media_and(.Some(active),rest)? != negate)
+    }
+    if op != z {
+        if !(s.toks[a].kind is .LPar | .Func) { return .None }
+        let b = op + 1
+        skip_ws(s,mut b,z)
+        if b >= z || !(s.toks[b].kind is .LPar | .Func) { return .None }
+        let left = media_result(s,a,op,m,false,depth+1)
+        let right = media_result(s,b,z,m,false,depth+1)
+        return if tok_kw(s,op) == kw.OR { media_or(left,right) } else { media_and(left,right) }
+    }
+    if s.toks[a].kind is .LPar && skip_one(s,a,z) == z {
+        return .Some(media_result(s,a+1,inner_end(s,z),m,false,depth+1)? != negate)
+    }
+    if top || negate { return .None }
+    media_feature(s,a,z,m,Units { media:m, em:m.query_em.to_f64() })
+}
+
+priv fn discrete(name:str, m:Media) -> Option<(str,str)> {
+    match name {
+        "orientation" => .Some(("landscape portrait",if m.width > m.height { "landscape" } else { "portrait" }))
+        "hover" | "any-hover" => .Some(("hover none",if m.hover && !m.pointer_none { "hover" } else { "none" }))
+        "pointer" | "any-pointer" => .Some(("none fine coarse",if m.pointer_none { "none" } else if m.hover { "fine" } else { "coarse" }))
+        "prefers-color-scheme" => .Some(("dark light", if m.dark { "dark" } else { "light" }))
+        "prefers-contrast" => .Some(("no-preference more less custom",if m.contrast { "more" } else { "no-preference" }))
+        "prefers-reduced-data" | "prefers-reduced-motion" | "prefers-reduced-transparency" => {
+            let on = if name == "prefers-reduced-data" { m.reduced_data } else if name == "prefers-reduced-motion" { m.reduced_motion } else { m.reduced_transparency }
+            .Some(("no-preference reduce",if on { "reduce" } else { "no-preference" }))
+        }
+        "prefers-bold-text" => .Some(("no-preference bold","no-preference"))
+        "color-gamut" | "video-color-gamut" => .Some(("srgb p3 rec2020",if m.gamut == 2 { "rec2020" } else if m.gamut == 1 { "p3" } else { "srgb" }))
+        "forced-colors" => .Some(("active none",if m.forced_colors { "active" } else { "none" }))
+        "inverted-colors" => .Some(("none inverted","none"))
+        "display-mode" => .Some(("fullscreen standalone minimal-ui browser picture-in-picture application window-controls-overlay",if m.standalone { "standalone" } else { "browser" }))
+        "scripting" => .Some(("enabled initial-only none",if m.scripting { "enabled" } else { "none" }))
+        "dynamic-range" | "video-dynamic-range" => .Some(("standard high","standard"))
+        "update" => .Some(("none slow fast",if m.print { "none" } else { "fast" }))
+        "overflow-block" => .Some(("none scroll paged",if m.print { "paged" } else { "scroll" }))
+        "overflow-inline" => .Some(("none scroll",if m.print { "none" } else { "scroll" }))
+        _ => .None
+    }
+}
+
+priv fn media_feature(s:Src,a:u32,z:u32,m:Media,units:Units) -> Option<bool> {
+    if s.toks[a].kind is .Ident {
+        let name = to_lower(tok_text(s,a))
+        let i = a + 1
+        skip_ws(s,mut i,z)
+        if discrete(name,m) is .Some(pair) {
+            if i == z { return .Some(pair.1 != "none" && pair.1 != "no-preference") }
+            if !(s.toks[i].kind is .Colon) { return .None }
+            i += 1
+            skip_ws(s,mut i,z)
+            if i+1 != z || !(s.toks[i].kind is .Ident) { return .None }
+            let v = to_lower(tok_text(s,i))
+            if !word_in(pair.0,v) { return .None }
+            // A wide gamut has the narrower ones in it.
+            if name.ends_with("color-gamut") && (v == "srgb" || pair.1 == "rec2020") { return .Some(true) }
+            return .Some(pair.1 == v)
+        }
+        if i == z { return .Some(feature_num(name,m)? != 0.0) }
+        if s.toks[i].kind is .Colon {
+            let old = name.starts_with("-webkit-min-") || name.starts_with("-webkit-max-")
+            let plain = if old { base.own(name[8..]) } else { name.clone() }
+            let min = plain.starts_with("min-")
+            let max = plain.starts_with("max-")
+            let base_name = if old { "-webkit-${plain[4..]}" } else if min || max { base.own(plain[4..]) } else { plain.clone() }
+            let actual = feature_num(base_name,m)?
+            let v = metric(s,i+1,z,m,units,scale_of_feature(base_name))?
+            return .Some(if min { actual >= v } else if max { actual <= v } else { actual == v })
+        }
+    }
+    let left = a
+    let seen = false
+    let matched = true
+    let scale = Scale.Length
+    for j in a..z {
+        if s.toks[j].kind is .Ident && feature_num(to_lower(tok_text(s,j)),m).is_some() { scale = scale_of_feature(to_lower(tok_text(s,j))); break }
+    }
+    for j in a..z {
+        if j < left || !(s.toks[j].ch is '<' | '>' | '=') { continue }
+        let eq = j + 1 < z && is_delim(s, j + 1, '=')
+        let b = j + (if eq { 2u32 } else { 1 })
+        let e = b
+        while e < z && !(s.toks[e].ch is '<' | '>' | '=') { e += 1 }
+        let x = metric(s, left, j, m,units,scale)?
+        let y = metric(s, b, e, m,units,scale)?
+        if !((x == y && (eq || is_delim(s, j, '='))) || (x < y && is_delim(s, j, '<')) || (x > y && is_delim(s, j, '>'))) { matched = false }
+        left = b
+        seen = true
+    }
+    if seen { .Some(matched) } else { .None }
+}
+priv fn feature_num(name: str, m: Media) -> Option<f64> {
+    if name == "device-width" && m.device_width > 0.0 { return .Some(m.device_width.to_f64()) }
+    if name == "device-height" && m.device_height > 0.0 { return .Some(m.device_height.to_f64()) }
+    if name == "device-aspect-ratio" && m.device_width > 0.0 && m.device_height > 0.0 { return .Some(m.device_width.to_f64() / m.device_height.to_f64()) }
+    if name == "width" || name == "inline-size" || name == "device-width" { return .Some(m.width.to_f64()) }
+    if name == "height" || name == "block-size" || name == "device-height" { return .Some(m.height.to_f64()) }
+    if name == "aspect-ratio" { return .Some(m.width.to_f64() / m.height.to_f64()) }
+    if name == "resolution" || name == "-webkit-device-pixel-ratio" { return .Some(m.resolution.to_f64()) }
+    if name == "grid" || name == "monochrome" || name == "color-index" { return .Some(0.0) }
+    if name == "device-aspect-ratio" { return .Some(m.width.to_f64() / m.height.to_f64()) }
+    if name == "color" { return .Some(8.0) }
+    // The one of the old prefixed yes-or-no features that is still there: feature tests ask for it.
+    if name == "-webkit-transform-3d" { return .Some(1.0) }
+    .None
+}
+/// What the value of a feature measures. A value of another kind makes the query invalid, above all a length
+/// without a unit: style sheets write `min-width: -1` for a breakpoint they don't have.
+@derive(Copy, Eq)
+priv enum Scale { Length, Ratio, Resolution, Number, Whole }
+priv fn scale_of_feature(name: str) -> Scale {
+    if name.ends_with("aspect-ratio") { return .Ratio }
+    if name == "resolution" { return .Resolution }
+    if name == "-webkit-device-pixel-ratio" { return .Number }
+    if name is "color" | "color-index" | "monochrome" | "grid" | "-webkit-transform-3d" { return .Whole }
+    .Length
+}
+priv fn metric_atom(s: Src, mut i: u32, z: u32, m: Media, units: Units, scale: Scale) -> Option<f64> {
+    skip_ws(s, mut i, z)
+    if i >= z { return .None }
+    let t = s.toks[i]
+    let pair = (t.num,t.unit)
+    if t.kind is .Func {
+        let c = parse_math(s, mut i, z, 0, false)?
+        pair = calc_const(simplify(convert_calc(c, units)))?
+        if scale is .Ratio { pair.0 = std.f64.max(0.0,pair.0) }
+    } else {
+        i += 1
+        if t.kind is .Ident { return feature_num(to_lower(tok_text(s,i-1)),m) }
+        if !(t.kind is .Dim | .Num) || t.unit is .Bad { return .None }
+        if t.kind is .Num {
+            // Zero is a length without a unit, too.
+            if scale is .Length { return if t.num == 0.0 { .Some(0.0) } else { .None } }
+            if scale is .Whole && t.num != t.num.round() { return .None }
+        }
+        if scale is .Ratio && t.num < 0.0 { return .None }
+        pair = convert_unit(t.num,t.unit,units)
+    }
+    let fits = match scale { .Length => pair.1 is .Px, .Resolution => pair.1 is .Dppx, _ => pair.1 is .None }
+    if fits { .Some(pair.0) } else { .None }
+}
+priv fn metric(s: Src, start: u32, stop: u32, m: Media, units: Units, scale: Scale) -> Option<f64> {
+    let i = start
+    let x = metric_atom(s, mut i, stop, m, units, scale)?
+    skip_ws(s, mut i, stop)
+    if i == stop { return .Some(x) }
+    if !is_delim(s,i,'/') || !(scale is .Ratio) { return .None }
+    i += 1
+    let y = metric_atom(s,mut i,stop,m,units,scale)?
+    skip_ws(s,mut i,stop)
+    if i != stop { return .None }
+    .Some(x / y)
+}
+/// Whether a feature and its value are ones we know: others are kept as they were written.
+priv fn known_feature(s: Src, a: u32, z: u32) -> bool {
+    let m = Media {}
+    media_feature(s,a,z,m,Units { media:m, em:16.0 }).is_some()
+}
+
+/// Prefixed pseudo-elements are all valid in a rule, but only these are known: `selector()` tells them apart.
+priv fn only_known_parts(text: str) -> bool {
+    let at: u64 = 0
+    while (try text[at..].find("::-webkit-")).ok() is .Some(i) {
+        at += i + 10
+        let rest: view str = text[at..]
+        let known = false
+        for x in ["scrollbar","resizer","search-cancel-button","search-results","inner-spin-button","outer-spin-button","clear-button","calendar-picker-indicator","slider-","meter-","progress-","media-","datetime-edit","date-and-time-value","file-upload-button","input-placeholder","color-swatch","textfield-decoration-container"] {
+            if rest.starts_with(x) { known = true; break }
+        }
+        if !known { return false }
+    }
+    true
+}

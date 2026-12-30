@@ -1,0 +1,385 @@
+namespace layout
+
+priv const MIXED:str = """
+    .a{color:red}.b{font-weight:bold}.c::before{content:'» ';color:green}.d::after{content:counter(n) '.';counter-increment:n}
+    .e{display:inline-block;width:40%;padding:2px}.f{position:absolute;left:10%;top:4px}.g{float:right}.h{white-space:pre-wrap}
+    .i{display:grid;grid-template-columns:repeat(auto-fit,minmax(40px,1fr))}.j{width:min(50%,120px)}.k{transform:translate(10px,20%)}
+    .l{display:list-item;list-style:decimal inside}.m{text-transform:uppercase;letter-spacing:.5px}.o{overflow:auto;height:40px}
+    .p::first-letter{font-size:2em}.q{position:sticky;top:0}.r{column-count:2}.s{text-align:justify}.t{display:none}.u{display:contents}
+    .v{direction:rtl}.w{writing-mode:vertical-rl}.x{font-size-adjust:.6}.y{-webkit-line-clamp:2;display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden}
+    .z{color:blue;background:#eee;border-collapse:collapse}.z td,.z tr{border:3px solid}td,.n{vertical-align:middle;padding:1px}
+    """
+
+/// A first line with type of its own keeps the whole page from being continued.
+priv const LINES:str = ".p::first-line{font-size:1.4em}.n::first-line{color:red;text-transform:uppercase}.b::first-line{color:lime}"
+
+/// Mixed inline content, generated text, structure moves and a style
+/// pool that is sometimes rebuilt: every solve against a cold one.
+test "any sequence of edits gives the boxes of a cold layout" (seed:u64) {
+    let rng = seed
+    let d = dom.Document.new()
+    // Quirky heights and margins look at the root, the body and the viewport.
+    let old = seed % 4 == 3
+    if old { d.quirks = .Yes }
+    let page = d.create_element("html")
+    let root = d.create_element(if old { "body" } else { "div" })
+    if old { d.append(d.root,page); d.append(page,root) } else { d.append(d.root,root) }
+    let e = css.Engine.new(css.Media {})
+    // Slots of styles that are gone go to new ones, here at every chance.
+    e.always_sweep = seed % 5 == 2
+    e.set_sheets([css.parse_sheet(if seed % 8 == 5 { "$MIXED$LINES" } else { base.own(MIXED) },"")])
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:311.25,h:200.0 },retain:true,cache_prefix:seed % 2 == 0 }
+    let tags = ["div","span","span","p","b","table","tr","td","ul","li","img","input","br","button","i","ruby","rt","progress","meter"]
+    let words = ["one two three four","soft\u{AD}hyphen and more"," ","tab\there","שלום abc","漢字かな","x","a longer sentence that wraps over some lines","AV","To","Ta,"]
+    let nodes:Vec<base.NodeId> = [root]
+    let texts:Vec<base.NodeId> = []
+    for i in 0..24 {
+        let p = nodes[draw(mut rng,nodes.len())]
+        if i % 3 == 2 { p = root }
+        let n = d.create_element(tags[draw(mut rng,tags.len())])
+        d.append(p,n)
+        nodes.push(n)
+        let t = d.create_text(words[draw(mut rng,words.len())])
+        d.append(if i % 4 == 1 { p } else { n },t)
+        texts.push(t)
+    }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    for _ in 0..30 {
+        let n = nodes[1 + draw(mut rng,nodes.len()-1)]
+        match draw(mut rng,12) {
+            0 | 1 | 2 => {
+                let one = 97u32 + draw(mut rng,26).to_u32()
+                let name:str = ""
+                name.push_char(std.text.Char(one))
+                if draw(mut rng,3) == 0 { name.push(" "); name.push_char(std.text.Char(97u32 + draw(mut rng,26).to_u32())) }
+                d.set_attr(n,base.atom.CLASS,name)
+            }
+            3 => d.remove_attr(n,base.atom.CLASS,.None)
+            4 => d.set_text(texts[draw(mut rng,texts.len())],words[draw(mut rng,words.len())])
+            5 => {
+                let x = d.create_element(tags[draw(mut rng,tags.len())])
+                d.append(x,d.create_text(words[draw(mut rng,words.len())]))
+                d.append(n,x)
+            }
+            6 => d.remove(n)
+            7 => if !d.is_inclusive_ancestor(n,root) { d.append(root,n) }
+            8 => d.set_attr(n,base.atom.STYLE,["color:red","opacity:.5","width:37px","margin-left:3px","position:absolute;left:4px;top:3px;width:40px","left:9px"][draw(mut rng,6)])
+            9 => { db.version += 1 }
+            10 => { o.viewport.w = if draw(mut rng,2) == 0 { 311.25 } else { 280.0 } }
+            _ => {}
+        }
+        let whole = draw(mut rng,3) == 0
+        if whole { s = e.style_all(mut d) } else { e.restyle(mut d,mut s) }
+        d.changes.clear()
+        t.relayout(d,s,mut db,Map.new(),o)
+        assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+    }
+}
+
+test "a solve with equal inputs returns the last tree, whatever pool the styles are in" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet(MIXED,"")])
+    for c in ["a","c d","e","i","j","k","l","p","s","v"] {
+        let n = add_label(mut d,root,"div","some words of text")
+        let _ = add_label(mut d,n,"span","and inline ones")
+        d.set_attr(n,base.atom.CLASS,c)
+    }
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.0,h:200.0 },retain:true }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    for value in ["color:red","background:blue","outline:1px solid red","color:blue"] {
+        d.set_attr(root,base.atom.STYLE,value)
+        s = e.style_all(mut d)
+        t.relayout(d,s,mut db,Map.new(),o)
+        assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+    }
+    assert t.republished == 4
+    d.set_attr(root,base.atom.STYLE,"width:200px")
+    s = e.style_all(mut d)
+    t.relayout(d,s,mut db,Map.new(),o)
+    assert t.republished == 0
+    assert t.reused_text.to_u64() == t.retained[0].ifcs.len()
+    assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+}
+
+test "a box moved in place doesn't come back with the inputs from before the move" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    d.set_attr(root,base.atom.STYLE,"position:relative;height:100px")
+    let n = add_label(mut d,root,"p","words")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.0,h:200.0 },retain:true }
+    d.set_attr(n,base.atom.STYLE,"position:absolute;left:3px;top:2px;width:50px;height:20px;margin:0;overflow:hidden")
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    d.set_attr(n,base.atom.STYLE,"position:absolute;left:30px;top:2px;width:50px;height:20px;margin:0;overflow:hidden")
+    e.restyle(mut d,mut s)
+    assert t.try_update(d,s)
+    d.set_attr(n,base.atom.STYLE,"position:absolute;left:3px;top:2px;width:50px;height:20px;margin:0;overflow:hidden")
+    s = e.style_all(mut d)
+    t.relayout(d,s,mut db,Map.new(),o)
+    assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+}
+
+/// Styles only, many times over the same boxes. Nothing may drift, and
+/// what isn't laid out again has to be right for the new surroundings.
+test "resumed solves give the boxes of a cold layout" (seed:u64) {
+    let rng = seed
+    let d = dom.Document.new()
+    // Quirky heights and margins look at the root, the body and the viewport.
+    let old = seed % 4 == 3
+    if old { d.quirks = .Yes }
+    let page = d.create_element("html")
+    let root = d.create_element(if old { "body" } else { "div" })
+    if old { d.append(d.root,page); d.append(page,root) } else { d.append(d.root,root) }
+    let e = css.Engine.new(css.Media {})
+    // Slots of styles that are gone go to new ones, here at every chance.
+    e.always_sweep = seed % 5 == 2
+    e.set_sheets([css.parse_sheet(if seed % 8 == 5 { "$MIXED$LINES" } else { base.own(MIXED) },"")])
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:311.25,h:200.0 },retain:true,cache_prefix:true }
+    let tags = ["div","span","span","p","b","table","tr","td","ul","li","img","input","br","button","i","section","main","caption","col","textarea","details","summary","ol","ruby","rt","optgroup","progress","meter"]
+    let words = ["one two three four","soft\u{AD}hyphen and more"," ","tab\there","שלום abc","漢字かな","x","a longer sentence that wraps over some lines","AV","To","Ta,"]
+    let calm = "abcdefghijklmnopqrstuvwxyz"
+    let nodes:Vec<base.NodeId> = [root]
+    for i in 0..26 {
+        let p = nodes[draw(mut rng,nodes.len())]
+        if i % 3 == 2 { p = root }
+        let n = d.create_element(tags[draw(mut rng,tags.len())])
+        d.append(p,n)
+        nodes.push(n)
+        if draw(mut rng,2) == 0 {
+            let name:str = ""
+            let at = draw(mut rng,calm.len())
+            name.push(calm[at..at+1])
+            d.set_attr(n,base.atom.CLASS,name)
+        }
+        if d.is_element(n,base.atom.IMG) {
+            d.set_attr(n,base.atom.SRC,"none.png")
+            if i % 2 == 0 { d.set_attr(n,base.atom.ALT,if i % 4 == 0 { "" } else { "a label" }) }
+        }
+        if d.is_element(n,base.atom.TD) && i % 2 == 0 { d.set_attr(n,if i % 4 == 0 { base.atom.ROWSPAN } else { base.atom.COLSPAN },"2") }
+        if d.is_element(n,base.atom.INPUT) {
+            d.set_attr(n,base.atom.TYPE,["number","text","checkbox","radio","button"][i % 5])
+            if i % 2 == 0 { d.set_attr(n,base.atom.MIN,"1"); d.set_attr(n,base.atom.MAX,"250") }
+        }
+        // Shadow trees with a named and a default slot, the latter with something to fall back to.
+        if seed % 3 == 1 && i % 7 == 3 && d.at(n).kind is .Element && !d.is_element(n,base.atom.INPUT) {
+            let shade = d.create_shadow(n,0)
+            let box = d.create_element("section")
+            d.append(shade,box)
+            let first = d.create_element("slot")
+            d.set_attr(first,base.atom.NAME,"x")
+            d.append(box,first)
+            d.append(shade,d.create_text("between"))
+            let rest = d.create_element("slot")
+            d.append(rest,d.create_text("nothing here"))
+            d.append(shade,rest)
+            nodes.push(box)
+        }
+        d.append(if i % 4 == 1 { p } else { n },d.create_text(words[draw(mut rng,words.len())]))
+    }
+    let props = ["width","height","min-width","max-width","min-height","max-height","padding","margin","margin-top","left","top","right","bottom",
+        "border-width","flex-grow","order","color","opacity","transform","align-self","justify-content","gap","font-size","line-height","visibility","flex-direction","aspect-ratio","flex","align-items","display","position","float","box-sizing","text-align","vertical-align","overflow","text-box","unicode-bidi","direction","appearance","text-transform","font-kerning","font-variant-numeric","background","border-style","flex-shrink","min-inline-size"]
+    let values = ["37px","50%","0","auto","3px","120px","1","2","red","translate(3px,4px)","none","center","space-between","border-box","18px","-4px","hidden","min(40%,70px)","fit-content","3ch","calc(2ex + 1px)","1cap","2lh","trim-both cap alphabetic","block","inline","inline-block","flex","absolute","relative","left","column","row","flex-start","1 1 0","plaintext","rtl","capitalize","solid","stretch","proportional-nums"]
+    d.log_mutations = true
+    d.changes.clear()
+    let extra:Vec<base.NodeId> = []
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    for _ in 0..40 {
+        for _ in 0..1+draw(mut rng,3) {
+            let n = nodes[draw(mut rng,nodes.len())]
+            let old = d.attr(n,base.atom.STYLE) ?? ""
+            let one = "${props[draw(mut rng,props.len())]}:${values[draw(mut rng,values.len())]}"
+            d.set_attr(n,base.atom.STYLE,if draw(mut rng,5) == 0 { one } else { "$old;$one" })
+        }
+        // Things without boxes come and go, now and then others too.
+        if draw(mut rng,3) == 0 {
+            let p = nodes[draw(mut rng,nodes.len())]
+            let x = match draw(mut rng,5) {
+                0 => d.create_element("script")
+                1 => d.create_comment("note")
+                2 => d.create_element("template")
+                3 => d.create_text(words[draw(mut rng,words.len())])
+                _ => d.create_element("b")
+            }
+            if draw(mut rng,2) == 0 { d.set_attr(x,base.atom.STYLE,"display:none"); d.append(x,d.create_text("hidden words")) }
+            if extra.len() > 0 && draw(mut rng,3) == 0 { d.remove(extra[draw(mut rng,extra.len())]) }
+            else { d.append(p,x); extra.push(x) }
+        }
+        if draw(mut rng,5) == 0 {
+            let n = nodes[1 + draw(mut rng,nodes.len()-1)]
+            if draw(mut rng,2) == 0 {
+                if d.has_attr(n,base.atom.OPEN) { d.remove_attr(n,base.atom.OPEN,.None) } else { d.set_attr(n,base.atom.OPEN,"") }
+            } else if d.has_attr(n,base.atom.SLOT) { d.remove_attr(n,base.atom.SLOT,.None) } else { d.set_attr(n,base.atom.SLOT,"x") }
+        }
+        if draw(mut rng,6) == 0 {
+            let n = nodes[1 + draw(mut rng,nodes.len()-1)]
+            let name = [base.atom.MIN,base.atom.MAX,base.atom.STEP,base.atom.TYPE,base.atom.VALUE,base.atom.COLS][draw(mut rng,6)]
+            if draw(mut rng,4) == 0 { d.remove_attr(n,name,.None) }
+            else { d.set_attr(n,name,if name == base.atom.TYPE { ["number","text","checkbox"][draw(mut rng,3)] } else { ["1","0.25","1000","7"][draw(mut rng,4)] }) }
+        }
+        if seed % 3 == 1 && draw(mut rng,8) == 0 {
+            let n = nodes[1 + draw(mut rng,nodes.len()-1)]
+            if d.at(n).shadow.is_none() && d.at(n).kind is .Element && d.is_connected(n) && (d.is_element(n,base.atom.DIV) || d.is_element(n,base.atom.P)) {
+                let shade = d.create_shadow(n,0)
+                d.append(shade,d.create_text("a new shade"))
+                if draw(mut rng,2) == 0 { d.append(shade,d.create_element("slot")) }
+            }
+        }
+        if draw(mut rng,12) == 0 { s = e.style_all(mut d) } else { e.restyle(mut d,mut s) }
+        resolve_font_lengths(mut s,mut db)
+        let touched:Vec<Touched> = []
+        for change in d.changes {
+            if change is .Children { target,added,removed,.. } {
+                if !d.is_connected(target) { continue }
+                for n in added { touched.push(Touched { node:n,at:target }) }
+                for n in removed { touched.push(Touched { node:n,at:target }) }
+            } else if change is .Attr { target,name,.. } {
+                if d.is_connected(target) && name != base.atom.STYLE && name != base.atom.CLASS { touched.push(Touched { node:target,at:target }) }
+            } else if change is .State { target,.. } { if d.is_connected(target) { touched.push(Touched { node:target,at:target }) }
+            } else if change is .Text { target,.. } { if d.is_connected(target) { touched.push(Touched { node:target,at:target }) } }
+        }
+        d.changes.clear()
+        if !t.try_restyle(d,s,mut db,Map.new(),o,touched) { t.relayout(d,s,mut db,Map.new(),o) }
+        assert t.same_result(run(d,s,mut db,Map.new(),o))
+    }
+}
+
+test "a change inside a fixed-size box doesn't reach what is around it" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    for i in 0..40 {
+        let n = add_label(mut d,root,"p","a paragraph of text that is long enough for some lines")
+        if i == 20 { d.set_attr(n,base.atom.STYLE,"overflow:hidden;height:50px") }
+    }
+    let p = d.at(root).first
+    for _ in 0..20 { p = d.at(p).next }
+    let inner = add_label(mut d,p,"span","more")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:200.0,h:200.0 },retain:true }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    let lines = t.lines.len()
+    for w in ["10px","30px","50px"] {
+        d.set_attr(inner,base.atom.STYLE,"padding-left:$w")
+        e.restyle(mut d,mut s)
+        assert t.try_restyle(d,s,mut db,Map.new(),o,[])
+        assert t.same_result(run(d,s,mut db,Map.new(),o))
+    }
+    assert t.resumed_boxes == 3
+    assert t.lines.len() < lines + 20
+}
+
+test "a button that gets a frame of its own is measured again" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let n = d.create_element("input")
+    d.set_attr(n,base.atom.TYPE,"button")
+    d.set_attr(n,base.atom.VALUE,"press")
+    d.append(root,n)
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:200.0,h:200.0 },retain:true }
+    d.set_attr(n,base.atom.STYLE,"line-height:40px")
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    let high = t.boxes[t.of_node[n.ix]].h
+    let round: u64 = 0
+    for extra in [";background:red","",";background:blue","",";border-style:solid","",";background:red",""] {
+        round += 1
+        let was = s.of_node.clone()
+        let pseudos = s.pseudos.clone()
+        d.set_attr(n,base.atom.STYLE,"line-height:40px$extra")
+        e.restyle(mut d,mut s)
+        // Every shorter way has to notice.
+        if round % 4 == 0 && t.try_update(d,s) || round % 4 == 1 && t.try_attributes(d,s,was,pseudos) || round % 4 == 2 && t.try_styles(d,s,was,pseudos) {}
+        else if !t.try_restyle(d,s,mut db,Map.new(),o,[]) { t.relayout(d,s,mut db,Map.new(),o) }
+        assert t.same_result(run(d,s,mut db,Map.new(),o))
+        assert (t.boxes[t.of_node[n.ix]].h == high) == (extra == "")
+    }
+}
+
+test "letters on both sides of an inline edge stand together only while there is no room between" {
+    let d = dom.Document.new()
+    let root = d.create_element("p")
+    d.append(d.root,root)
+    d.append(root,d.create_text("AVA"))
+    let n = add_label(mut d,root,"span","VAV")
+    d.append(root,d.create_text("AVA"))
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:400.0,h:200.0 },retain:true }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    let plain = t.boxes[t.of_node[n.ix]].x
+    for style in ["padding-left:9px","","margin-right:2px","color:red","padding-left:1px;padding-right:1px","color:blue","vertical-align:super",""] {
+        d.set_attr(n,base.atom.STYLE,style)
+        e.restyle(mut d,mut s)
+        if !t.try_restyle(d,s,mut db,Map.new(),o,[]) { t.relayout(d,s,mut db,Map.new(),o) }
+        assert t.same_result(run(d,s,mut db,Map.new(),o))
+    }
+    assert t.boxes[t.of_node[n.ix]].x == plain
+}
+
+test "letters are kerned across an inline edge however many fonts the page has" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    for i in 0..40 {
+        let p = add_label(mut d,root,"p","AVA")
+        d.set_attr(p,base.atom.STYLE,"font-size:${i + 10}px")
+        let n = add_label(mut d,p,"span","VAV")
+        d.set_attr(n,base.atom.STYLE,"color:red")
+    }
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:900.0,h:200.0 },retain:true }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    let last = d.at(root).last
+    // The same paragraph alone on its page.
+    for _ in 0..39 {
+        let first = d.at(root).first
+        d.remove(first)
+    }
+    let one = e.style_all(mut d)
+    let alone = run(d,one,mut db,Map.new(),o)
+    let n = d.at(last).last
+    assert t.boxes[t.of_node[n.ix]].x == alone.boxes[alone.of_node[n.ix]].x
+}
+
+test "what moves inside a drawing doesn't make the page be laid out again" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let _ = add_label(mut d,root,"p","before")
+    let svg = d.create_element_ns(base.atom.SVG,.Svg)
+    d.append(root,svg)
+    let label = d.create_element_ns(base.atom.G,.Svg)
+    d.append(svg,label)
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:200.0,h:200.0 },retain:true }
+    let s = e.style_all(mut d)
+    let sizes:Map<u32,Replaced> = Map.new()
+    let t = run(d,s,mut db,sizes,o)
+    for style in ["transform:translate(9px,1px)","","display:none","overflow:hidden;opacity:.5"] {
+        d.set_attr(label,base.atom.STYLE,style)
+        e.restyle(mut d,mut s)
+        assert t.try_restyle(d,s,mut db,Map.new(),o,[])
+        assert t.same_result(run(d,s,mut db,Map.new(),o))
+    }
+}

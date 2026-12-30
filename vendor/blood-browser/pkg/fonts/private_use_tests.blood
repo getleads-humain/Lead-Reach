@@ -1,0 +1,25 @@
+namespace fonts
+
+test "private-use characters require named coverage, not system fallback" {
+    let db = FontDb.new()
+    db.files.push(FontFile { path:"synthetic" })
+    db_add_entry(mut db,FaceInfo { families:["Primary"],coverage:[32,126] },0,0)
+    db_add_entry(mut db,FaceInfo { families:["Symbols"],coverage:[
+        0x2600,0x2600,0xE000,0xF8FF,0xF0000,0xFFFFD,0x100000,0x10FFFD
+    ] },0,0)
+    let plain = Query { families:["Primary"] }
+    let named = Query { families:["Primary","Symbols"] }
+    let primary = db.select(plain,32)
+    let symbols = db.select(named,0x2600)
+    assert db.select(plain,0x2600) == symbols
+    assert primary != symbols
+    for ch in [0xE000u32,0xF8FF,0xF0000,0xFFFFD,0x100000,0x10FFFD] {
+        assert db.select(plain,ch) == primary
+        assert db.fallback_order(plain,ch) == [primary]
+        assert db.select(named,ch) == symbols
+        assert db.fallback_order(named,ch) == [symbols]
+    }
+    let wanted = db.declare_web(WebFace { family:"Web Symbols",ranges:[0xE000,0xF8FF] })
+    let _ = db.select(Query { families:["Web Symbols","Primary"] },0xE010)
+    assert db.wanted_web() == [wanted]
+}

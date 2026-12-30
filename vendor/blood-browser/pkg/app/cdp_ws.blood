@@ -1,0 +1,89 @@
+/// The server's half of WebSocket (RFC 6455): the handshake answer, frames in, frames out. Bytes in,
+/// bytes out, so the tests feed it directly.
+namespace app
+
+/// The longest message a client may send. Large ones are uploads through `Runtime` or `Fetch.fulfillRequest`.
+priv const WS_MAX: u64 = 268_435_456
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub enum WsStep {
+    /// The next frame isn't whole yet.
+    More
+    Message(Vec<u8>)
+    Ping(Vec<u8>)
+    Close
+    /// Not WebSocket as a client speaks it: drop the connection.
+    Bad
+}
+
+/// Fragments of a message whose last frame hasn't come.
+pub struct WsParts { pub body: std.bytes.Bytes, pub open: bool = false }
+
+pub fn ws_accept(key: str) -> str {
+    let h = std.crypto.sha1("$key$WS_GUID")
+    std.enc.base64_str(h, .Standard)
+}
+
+/// Take the next message off the front of `rx`.
+pub fn ws_read(mut rx: std.bytes.Bytes, mut parts: WsParts) -> WsStep {
+    loop {
+        if rx.len() < 2 { return .More }
+        let head = rx.view_range(0, std.num.min(rx.len(), 14))
+        let fin = head[0] & 0x80 != 0
+        let op = head[0] & 15
+        let n = (head[1] & 0x7F).to_u64()
+        // Clients must mask, and no extension that uses the reserved bits was agreed.
+        if head[1] & 0x80 == 0 || head[0] & 0x70 != 0 { return .Bad }
+        let at: u64 = 2
+        if n >= 126 {
+            let wide: u64 = if n == 126 { 2 } else { 8 }
+            if head.len() < 2 + wide { return .More }
+            n = 0
+            for i in 0..wide {
+                if n > WS_MAX { return .Bad }
+                n = (n << 8) | head[2 + i].to_u64()
+            }
+            at += wide
+        }
+        if op >= 8 && (n > 125 || !fin) { return .Bad }
+        if n > WS_MAX || parts.body.len() + n > WS_MAX { return .Bad }
+        if rx.len() < at + 4 + n { return .More }
+        let mask: [u8; 4] = [head[at], head[at + 1], head[at + 2], head[at + 3]]
+        at += 4
+        let out: Vec<u8> = Vec.with_capacity(n)
+        let src = rx.view_range(at, at + n)
+        for i in 0..n { out.push(src[i] ^ mask[i & 3]) }
+        rx.consume(at + n)
+        match op {
+            0 | 1 | 2 => {
+                // A continuation needs a start, and a start must not interrupt a message.
+                if (op == 0) != parts.open { return .Bad }
+                if fin && op != 0 { return .Message(move out) }
+                parts.body.push_bytes(out)
+                parts.open = !fin
+                if fin { return .Message(std.bytes.Bytes.into_vec(std.mem.replace(mut parts.body, std.bytes.Bytes.new()))) }
+            }
+            8 => return .Close
+            9 => return .Ping(move out)
+            10 => {}
+            _ => return .Bad
+        }
+    }
+}
+
+pub const WS_TEXT: u8 = 1
+pub const WS_CLOSE: u8 = 8
+pub const WS_PONG: u8 = 10
+
+pub fn ws_push(mut tx: std.bytes.Bytes, op: u8, body: [u8]) {
+    let n = body.len()
+    tx.push_byte(0x80 | op)
+    if n < 126 { tx.push_byte(n.to_u8()) } else if n < 65_536 {
+        tx.push_byte(126)
+        tx.push_u16_be(n.to_u16())
+    } else {
+        tx.push_byte(127)
+        tx.push_u64_be(n)
+    }
+    tx.push_bytes(body)
+}

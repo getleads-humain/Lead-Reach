@@ -1,0 +1,109 @@
+namespace layout
+
+test "named counters use digit systems and additive groups without the marker suffix" {
+    let p = page()
+    p.s.strings = ["cjk-decimal","armenian","lower-armenian","hebrew"]
+    let out = ""
+    push_counter(p.s,.Custom(0),1002,mut out)
+    assert out == "一〇〇二"
+    out = ""
+    push_counter(p.s,.Custom(1),9999,mut out)
+    push_counter(p.s,.Custom(2),10012,mut out)
+    assert out == "ՔՋՂԹա\u{302}ժբ"
+    out = ""
+    push_counter(p.s,.Custom(3),2015,mut out)
+    push_counter(p.s,.Custom(3),916,mut out)
+    assert out == "ב׳טותתקטז"
+    out = ""
+    push_counter(p.s,.Custom(3),0,mut out)
+    push_counter(p.s,.Custom(0),-1,mut out)
+    push_counter(p.s,.Custom(2),100000000,mut out)
+    assert out == "אפס-1100000000"
+}
+
+test "RTL decimal marker has its dot and separator left of the digits" {
+    let p = page()
+    p.s.texts[0].list_type = .Decimal
+    p.s.texts[0].direction = .Rtl
+    let list = element(mut p,0,"ol",style(.Block))
+    let item = element(mut p,list,"li",style(.ListItem))
+    let _ = words(mut p,item,"text")
+    let t = solve(p)
+    let marker = t.boxes[t.boxes[t.of_node[item]].first]
+    let line = t.lines[marker.lines_from]
+    assert line.to - line.from == 2
+    assert t.frags[line.from].x > t.frags[line.from + 1].x
+}
+
+test "positional counter sets keep signs, zero, supplementary digits and multi-letter symbols" {
+    let p = page()
+    p.s.strings = ["THAI","upper-hexadecimal","adlam","lower-oromo-qubee","hiragana"]
+    let text = ""
+    push_counter(p.s,.Custom(0),-105,mut text)
+    push_counter(p.s,.Custom(1),std.i32.MIN,mut text)
+    push_counter(p.s,.Custom(2),0,mut text)
+    assert text == "-๑๐๕-80000000𞥐"
+    text = ""
+    push_counter(p.s,.Custom(3),2,mut text)
+    push_counter(p.s,.Custom(4),49,mut text)
+    push_counter(p.s,.Custom(4),0,mut text)
+    assert text == "aaああ0"
+}
+
+test "fixed counters respect first index and fallback; affixes belong only to markers" {
+    let p = page()
+    p.s.strings = ["circled-decimal","cjk-heavenly-stem","shan","unknown"]
+    let text = ""
+    push_counter(p.s,.Custom(0),0,mut text)
+    push_counter(p.s,.Custom(0),51,mut text)
+    push_counter(p.s,.Custom(0),std.i32.MIN,mut text)
+    assert text == "⓪51-2147483648"
+    text = ""
+    custom_counter(p.s,1,1,true,mut text)
+    custom_counter(p.s,1,12,true,mut text)
+    custom_counter(p.s,1,-1,true,mut text)
+    assert text == "甲、一二、-1、"
+    text = ""
+    push_counter(p.s,.Custom(2),12,mut text)
+    custom_counter(p.s,2,12,true,mut text)
+    custom_counter(p.s,3,7,true,mut text)
+    assert text == "႑႒(႑႒) 7. "
+    p.s.cyclic_symbols.insert("shan",["A","B"])
+    text = ""
+    custom_counter(p.s,2,0,true,mut text)
+    assert text == "B. "
+}
+
+test "longhand counter groups distinguish zero, dropped ones, signs and spacing" {
+    let p = page()
+    p.s.strings = ["cjk-ideographic","simp-chinese-formal","japanese-informal","japanese-formal","korean-hanja","korean-hangul-formal"]
+    let text = ""
+    push_counter(p.s,.Custom(0),100000010,mut text)
+    push_counter(p.s,.Custom(1),-1010,mut text)
+    assert text == "一億零十负壹仟零壹拾"
+    text = ""
+    push_counter(p.s,.Custom(2),1100,mut text)
+    custom_counter(p.s,3,1010,true,mut text)
+    assert text == "千百壱阡壱拾、"
+    text = ""
+    custom_counter(p.s,4,-10012,true,mut text)
+    push_counter(p.s,.Custom(5),10012,mut text)
+    assert text == "마이너스 萬 十二, 일만 일십이"
+    text = ""
+    push_counter(p.s,.Custom(2),0,mut text)
+    push_counter(p.s,.Custom(0),std.i32.MIN,mut text)
+    assert text == "〇負二十一億四千七百四十八萬三千六百四十八"
+}
+
+test "Kayah Li and N’Ko numbers use the actual value of each digit" {
+    let p = page()
+    p.s.strings = ["kayah-li","nko-cardinal","nko-ordinal"]
+    let text = ""
+    push_counter(p.s,.Custom(0),109,mut text)
+    custom_counter(p.s,1,901,true,mut text)
+    assert text == "꤁꤀꤉߉߀߁ - "
+    text = ""
+    push_counter(p.s,.Custom(2),-21,mut text)
+    custom_counter(p.s,2,0,true,mut text)
+    assert text == "-߂߁\u{307}߀\u{323} - "
+}

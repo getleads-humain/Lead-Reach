@@ -1,0 +1,138 @@
+/// Map and Set share a GC list. The first n words are linear-probed bucket
+/// offsets into an insertion log of n/2 triples (key, value, serial).
+/// Deleted entries keep their serial but release both values immediately.
+/// Object slots: list, bucket count, log length, live count, next serial.
+/// The list is private and is never held across a callback.
+namespace js
+
+@inline
+priv fn collection_key(x: Value) -> Value {
+    if !x.is_double() { return x }
+    if x.as_num() == 0.0 { return Value.int(0) }
+    Value.num(x.as_num())
+}
+
+@inline
+@overflow(wrap)
+priv fn lib_mix(x: u32) -> u32 {
+    let v = (x ^ (x >> 16)) * 0x7feb352d
+    v = (v ^ (v >> 15)) * 0x846ca68b
+    v ^ (v >> 16)
+}
+
+@inline
+priv fn collection_hash(mut rt: Runtime, k: Value) -> u32 {
+    if k.is_int() { return lib_mix(k.ix()) }
+    if k.is_string() { return lib_mix(rt.str_hash(k)) }
+    if k.is_bigint() {
+        let h: u32 = 1
+        for d in rt.bigint_digits(k) { h = lib_mix(h ^ d.to_u32() ^ (d >> 32).to_u32()) }
+        return h
+    }
+    lib_mix(k.ix() ^ (k.bits >> 32).to_u32())
+}
+
+priv fn ordered_new(mut rt: Runtime, proto: Value, class: u8) -> Value {
+    let o = rt.new_object_with(proto, class, 5)
+    for i in 0u32..5 { rt.set_hidden(o, i, Value.raw(0)) }
+    o
+}
+
+@inline
+priv fn ordered_size(rt: Runtime, o: Value) -> u32 { rt.hidden(o, 3).ix() }
+
+/// Keys are normalized on entry to the native. Zero means absent.
+@inline
+priv fn ordered_find(mut rt: Runtime, o: Value, k: Value) -> u32 {
+    let n = rt.hidden(o, 1).ix()
+    if n == 0 { return 0 }
+    let list = rt.hidden(o, 0).ix()
+    let h = collection_hash(mut rt, k) & (n - 1)
+    loop {
+        let p = rt.list_get(list, h).ix()
+        if p == 0 { return 0 }
+        let x = rt.val(list + p)
+        if x.bits == k.bits || (k.is_string() && x.is_string() && rt.str_eq(x, k)) ||
+            (k.is_bigint() && x.is_bigint() && bigint_eq(rt, x, k)) { return list + p }
+        h = (h + 1) & (n - 1)
+    }
+}
+
+@inline
+priv fn ordered_append(mut rt: Runtime, list: u32, n: u32, len: u32, k: Value, v: Value, serial: Value) {
+    let h = collection_hash(mut rt, k) & (n - 1)
+    while rt.list_get(list, h).ix() != 0 { h = (h + 1) & (n - 1) }
+    let p = n + 1 + 3 * len
+    rt.list_set(list, h, Value.raw(p.to_u64()))
+    rt.set_val(list + p, k)
+    rt.set_val(list + p + 1, v)
+    rt.set_val(list + p + 2, serial)
+}
+
+priv fn ordered_grow(mut rt: Runtime, o: Value) fails { Throw } {
+    let old = rt.hidden(o, 0).ix()
+    let cap = rt.hidden(o, 1).ix()
+    let live = ordered_size(rt, o)
+    let n = std.num.max(8u32, if live > cap / 4 { cap * 2 } else { cap })
+    if n > 16777216 || n.to_u64() * 20 > rt.heap_limit { fail rt.range_error("Collection too large") }
+    let list = rt.new_list(n + n / 2 * 3)
+    for i in 0u32..n { rt.list_set(list, i, Value.raw(0)) }
+    let len: u32 = 0
+    for i in 0u32..rt.hidden(o, 2).ix() {
+        let p = old + cap + 1 + i * 3
+        let key = rt.val(p)
+        if !key.is_empty() {
+            ordered_append(mut rt, list, n, len, key, rt.val(p + 1), rt.val(p + 2))
+            len += 1
+        }
+    }
+    if old != 0 { rt.retire(old, old + 1 + rt.list_cap(old)) }
+    rt.set_hidden(o, 0, Value.cell(list))
+    rt.set_hidden(o, 1, Value.raw(n.to_u64()))
+    rt.set_hidden(o, 2, Value.raw(len.to_u64()))
+}
+
+/// The caller knows the key is absent.
+priv fn ordered_insert(mut rt: Runtime, o: Value, k: Value, v: Value) fails { Throw } {
+    if rt.hidden(o, 2).ix() == rt.hidden(o, 1).ix() / 2 { ordered_grow(mut rt, o)? }
+    let len = rt.hidden(o, 2).ix()
+    let serial = rt.hidden(o, 4)
+    if serial.bits == 0xffff_ffff_ffff { fail rt.range_error("Too many collection mutations") }
+    ordered_append(mut rt, rt.hidden(o, 0).ix(), rt.hidden(o, 1).ix(), len, k, v, serial)
+    rt.set_hidden(o, 2, Value.raw(len.to_u64() + 1))
+    rt.set_hidden(o, 3, Value.raw(rt.hidden(o, 3).bits + 1))
+    rt.set_hidden(o, 4, Value.raw(serial.bits + 1))
+}
+
+priv fn ordered_remove(mut rt: Runtime, o: Value, p: u32) {
+    rt.set_val(p, EMPTY)
+    rt.set_val(p + 1, EMPTY)
+    rt.set_hidden(o, 3, Value.raw(rt.hidden(o, 3).bits - 1))
+}
+
+/// Iterators carry a log offset hint and a lower bound on the serial.
+/// After compaction (including clear) recover the offset by binary search.
+@derive(Copy)
+priv struct OrderedCursor { index: u32 = 0, serial: u64 = 0 }
+
+priv fn ordered_next(rt: Runtime, o: Value, mut c: OrderedCursor) -> u32 {
+    let data = rt.hidden(o, 0).ix() + rt.hidden(o, 1).ix() + 1
+    let size = rt.hidden(o, 2).ix()
+    if c.index > size || (c.index > 0 && rt.heap[data + c.index * 3 - 1] >= c.serial) {
+        let hi = size
+        c.index = 0
+        while hi > c.index {
+            let mid = (hi + c.index) / 2
+            if rt.heap[data + mid * 3 + 2] < c.serial { c.index = mid + 1 } else { hi = mid }
+        }
+    }
+    while c.index < size {
+        let p = data + c.index * 3
+        c.index += 1
+        if !rt.val(p).is_empty() {
+            c.serial = rt.heap[p + 2] + 1
+            return p
+        }
+    }
+    0
+}

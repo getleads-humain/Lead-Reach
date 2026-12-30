@@ -1,0 +1,187 @@
+name: PR tests
+
+# Run every test gate for every pull-request revision, without path filters.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+
+# Only cancel duplicate runs of the same tested ref and merge SHA. An old
+# revision rerun must not cancel the required check for the current revision.
+concurrency:
+  group: pr-tests-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: true
+
+# Fork PRs run with GitHub's read-only token.  Do not add secrets, caches, or
+# pull_request_target here: this workflow builds and executes PR-controlled code.
+permissions:
+  contents: read
+
+jobs:
+  jog-access:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.pull_request.base.repo.id
+    permissions:
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/jog-access.yml
+
+  integration:
+    needs: jog-access
+    if: ${{ !cancelled() }}
+    # Once the unit suite is sharded, the optimized portable build is the
+    # critical path. Use more cores on the existing trusted Jog route only.
+    runs-on: ${{ (github.event_name == 'merge_group' || needs.jog-access.outputs.eligible == 'true') && 'jog-max-16vcpu' || 'ubuntu-24.04' }}
+    name: Build and integration tests
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # install.sh expects 20 GiB of memory and swap together. Runners that
+      # already have it skip this; others get swap, and the job fails here
+      # rather than forcing an under-provisioned build. Hosted runners have
+      # ample disk, so unlike programs.yml this deletes no runner software.
+      - name: Provision compiler memory
+        shell: bash
+        run: packaging/ci/provision-compiler-memory.sh
+
+      - name: Install build and runtime dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          packaging/ci/install-runner-deps.sh clang lld fonts-liberation binutils
+          docker buildx version
+          node --version
+          python3 --version
+
+      - name: Prepare the portable sysroot, compiler, and Docker builder
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./packaging/glibc/sysroot.sh x64 "$RUNNER_TEMP/sysroot" &
+          sysroot=$!
+          ./install.sh toolchain &
+          compiler=$!
+          docker buildx inspect --bootstrap &
+          builder=$!
+          status=0
+          for task in "$sysroot" "$compiler" "$builder"; do
+            wait "$task" || status=1
+          done
+          exit "$status"
+
+      - name: Build browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
+          # Use the repository's glibc sysroot and linker wrapper, matching the
+          # portable Linux release build (glibc 2.28 rather than runner glibc).
+          BLOOD_SYSROOT="$RUNNER_TEMP/sysroot"
+          export BLOOD_SYSROOT
+          BLOOD_CC="$GITHUB_WORKSPACE/packaging/glibc/clang"
+          export BLOOD_CC
+          ./install.sh build
+          test -x "$HOME/.local/bin/blood-browser"
+          "$HOME/.local/bin/blood-browser" version
+
+      - name: Browser smoke, native WebDriver, and Docker integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          browser="$HOME/.local/bin/blood-browser"
+          (
+            node tests/smoke/smoke.mjs "$browser" --js
+            tests/jsjit/check.sh
+            node tests/jsjit/execution.mjs "$browser" --require-native
+            node tests/jsjit/affine.mjs "$browser" --require-native
+            node tests/jsjit/arrays.mjs "$browser" --require-native
+            node tests/jsjit/flow.mjs "$browser" --require-native
+            python3 -B tests/jsjit/assignments.py "$browser" --require-native
+            node packaging/font-smoke.mjs "$browser"
+            python3 tests/webdriver/native.py "$browser"
+          ) &
+          native=$!
+          (
+            ./packaging/docker/build.sh --x64 "$browser"
+            ./packaging/docker/test.sh blood-browser:test
+          ) &
+          container=$!
+          status=0
+          wait "$native" || status=1
+          wait "$container" || status=1
+          exit "$status"
+
+  validate:
+    needs: jog-access
+    if: ${{ !cancelled() }}
+    # Reserve the wider existing runner for browser-heavy units, not setup
+    # or the lighter package tests. Forks keep the GitHub-hosted runner.
+    runs-on: >-
+      ${{ (github.event_name == 'merge_group' || needs.jog-access.outputs.eligible == 'true')
+          && (startsWith(matrix.lane, 'heavy-') && 'jog-max-16vcpu' || 'jog-max-8vcpu')
+          || 'ubuntu-24.04' }}
+    name: ${{ matrix.lane == 'check' && 'Workspace check' || matrix.lane == 'inventory' && 'Unit test inventory' || format('Unit tests ({0})', matrix.lane) }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep each pool numbered consecutively from 1.
+        lane: [check, inventory, heavy-1, heavy-2, heavy-3, heavy-4, heavy-5, light-1, light-2]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Provision compiler memory
+        shell: bash
+        run: packaging/ci/provision-compiler-memory.sh
+      - name: Install compiler dependencies and Blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          packaging/ci/install-runner-deps.sh clang lld fonts-liberation
+          ./install.sh toolchain
+      - name: Run validation
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+          MATRIX_JOBS: ${{ strategy.job-total }}
+          HEAVY_SHARDS: 5
+          BLOOD_TEST_COHORT: 1
+          BLOOD_TEST_VM: 1
+          BLOOD_NO_VERDICT_CACHE: 1
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          light_shards=$((MATRIX_JOBS - HEAVY_SHARDS - 2)) # exclude check and inventory
+          # Disposable stores avoid widening native batches to compile
+          # unselected siblings on runners that only execute one shard.
+          unit() {
+            BLOOD_QUERY_V2_COLD=1 python3 packaging/ci/blood_test_shard.py \
+              --heavy-count "$HEAVY_SHARDS" --light-count "$light_shards" "$@"
+          }
+          case "$LANE" in
+            check) blood check ;;
+            inventory)
+              python3 -B packaging/ci/test/blood_test_shard_test.py
+              unit --inventory
+              ;;
+            heavy-*|light-*) unit --shard "$LANE" ;;
+            *) echo "Unknown validation lane: $LANE" >&2; exit 1 ;;
+          esac
+
+  required:
+    name: PR tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [integration, validate]
+    if: always()
+    steps:
+      - name: Require every test gate
+        env:
+          INTEGRATION: ${{ needs.integration.result }}
+          VALIDATE: ${{ needs.validate.result }}
+        run: |
+          test "$INTEGRATION" = success
+          test "$VALIDATE" = success

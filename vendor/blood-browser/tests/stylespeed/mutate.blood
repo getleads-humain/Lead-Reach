@@ -1,0 +1,53 @@
+namespace stylespeed
+
+/// Select a rendered block or cell with one text child, not a fixture ID.
+priv fn target(d:dom.Document,t:layout.Tree) -> base.NodeId {
+    let fallback = base.NO_NODE
+    for b in t.boxes {
+        if !(b.kind is .Block | .TableCell | .Inline) || b.node.is_none() || !(b.pseudo is .None) || b.w <= 0.0 || b.h <= 0.0 { continue }
+        let child = d.at(b.node).first
+        if child.is_some() && d.at(child).kind is .Text && d.at(child).next.is_none() {
+            if !(b.kind is .Inline) { return b.node }
+            if fallback.is_none() { fallback = b.node }
+        }
+    }
+    fallback
+}
+
+priv fn mutate(mut d: dom.Document, mut e:css.Engine, mut db:fonts.FontDb, count:u64, mode:str) -> u8 needs { std.sys.Clock,std.sys.Stdio } {
+    let st = e.style_all(mut d)
+    let o = layout.Options { viewport:base.Size { w:1280.0,h:720.0 } }
+    let sizes:Map<u32,layout.Replaced> = Map.new()
+    let tree = layout.run(d,st,mut db,sizes,o)
+    let n = target(d,tree)
+    if n.is_none() { return 7 }
+    let start = ""
+    if d.attr(n,base.atom.STYLE) is .Some(v) { start.push(v) }
+    let prop = if mode == "--paint" { "background-color" } else { "padding-left" }
+    let vals = if mode == "--paint" { ["#143267","#753218"] } else { ["3px","11px"] }
+    let changes = ["$start;$prop:${vals[0]}!important","$start;$prop:${vals[1]}!important"]
+    let loops = if count == 0 { 3u64 } else { count + 1 }
+    for i in 0..loops {
+        let a = std.sys.Clock.now()
+        d.set_attr(n,base.atom.STYLE,changes[i%2])
+        e.restyle(mut d,mut st)
+        let b = std.sys.Clock.now()
+        if !tree.try_update(d,st) && !tree.try_reflow(d,st,mut db,sizes,o) { tree = layout.run(d,st,mut db,sizes,o) }
+        let box = tree.of_node[n.ix]
+        if box == layout.NONE { return 8 }
+        let rect = tree.page_rect(box)
+        let child = tree.of_node[d.at(n).first.ix]
+        let x = if child == layout.NONE { rect.x } else { tree.page_rect(child).x }
+        let c = std.sys.Clock.now()
+        std.sys.Stdio.write_out("edit ${b-a} ${c-b} ${n.ix} $x ${rect.w} ${tree.boxes[box].padding.l}\n") ?? return 6
+        if count == 0 {
+            let got = snapshot(st,tree,true)
+            let full = e.style_all(mut d)
+            let fresh = layout.run(d,full,mut db,sizes,o)
+            let expected = snapshot(full,fresh,true)
+            std.sys.Stdio.write_out("verify $got $expected\n") ?? return 6
+            if got != expected { return 9 }
+        }
+    }
+    0
+}

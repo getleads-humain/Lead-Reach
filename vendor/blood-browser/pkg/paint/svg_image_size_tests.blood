@@ -1,0 +1,32 @@
+namespace paint
+
+test "an SVG image with one size takes the other from its ratio" {
+    // A picture of 2 by 1 that is red, and the last pixels that it covers.
+    for (width,height,right,bottom) in [("40","",40u32,20u32),("","30",60,30),("auto","10",20,10),("","",2,1),("30","15",30,15)] {
+        let pg = page(80.0,40.0)
+        let b = add_box(mut pg,1,"svg",rect(0.0,0.0,80.0,40.0),base.TRANSPARENT)
+        pg.t.boxes[b].kind = .Replaced
+        let n = pg.t.boxes[b].node
+        pg.d.nodes[n.ix].ns = .Svg
+        pg.d.set_attr(n,base.atom.VIEW_BOX,"0 0 80 40")
+        let _ = pg.im.add("photo",.Pixels(raster.Bitmap { w:2,h:1,px:[255,0,0,255,255,0,0,255] }))
+        let _ = element(mut pg.d,n,"image",[("href","photo"),("width",base.own(width)),("height",base.own(height))])
+        let bm = shot(mut pg)
+        assert pixel(bm,right-1,bottom-1) == rgb(255,0,0)
+        assert pixel(bm,right,bottom-1) == base.WHITE && pixel(bm,right-1,bottom) == base.WHITE
+    }
+}
+
+test "an SVG image whose size is calculated to be below zero is not drawn" {
+    for (style,drawn) in [("width:calc(50% - 50px);height:10px",false),("width:10px;height:calc(50% - 50px)",false),("height:calc(10px - 20px)",false),("width:calc(50% - 30px)",true),("width:calc(1px + 1px)",true)] {
+        let pg = page(80.0,40.0)
+        let b = add_box(mut pg,1,"svg",rect(0.0,0.0,80.0,40.0),base.TRANSPARENT)
+        pg.t.boxes[b].kind = .Replaced
+        let n = pg.t.boxes[b].node
+        pg.d.nodes[n.ix].ns = .Svg
+        let _ = pg.im.add("photo",.Pixels(raster.Bitmap { w:2,h:1,px:[255,0,0,255,255,0,0,255] }))
+        let _ = element(mut pg.d,n,"image",[("href","photo"),("style",base.own(style))])
+        let bm = shot(mut pg)
+        assert (pixel(bm,0,0) == rgb(255,0,0)) == drawn
+    }
+}

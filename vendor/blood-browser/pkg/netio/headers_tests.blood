@@ -1,0 +1,181 @@
+namespace net
+
+test "navigation order, fetch metadata, referrer policy and header boundaries" {
+    let page = std.url.parse("https://user:pass@news.example.com/a?q#private")?
+    let dest = std.url.parse("https://other.example.com/b")?
+    assert referer_for(page, page) == "https://news.example.com/a?q"
+    assert referer_for(page, dest) == "https://news.example.com/"
+    assert referer_for(page, std.url.parse("http://news.example.com/")?) == ""
+    let cfg = Config { user_agent: "Chosen" }
+    let req = Request { url: dest.text.clone(), mode: .Navigate, dest: .Document, headers: [
+        Header { name: "host", value: "not-the-host" }
+        Header { name: "X-test", value: "a\r\nOther: b" }
+    ] }
+    let ref = Option.Some(page.clone())
+    let extra: Vec<Header> = []
+    let headers = request_headers(HeaderInput {
+        url: dest, req, method: "GET", config: cfg, page: ref, rel: site_rel(page, dest)
+        origin: "", cookie: "", h2: true, extra
+    })
+    assert headers[0].name == "upgrade-insecure-requests" && headers[1].value == "Chosen"
+    assert headers[2].name == "accept" && headers[2].value.starts_with("text/html")
+    assert header_all(headers, "sec-fetch-site") == "same-site"
+    assert header_all(headers, "sec-fetch-dest") == "document"
+    assert !has_header(headers, "host") && !has_header(headers, "x-test")
+}
+
+test "a client may set Origin and Connection, a page may not" {
+    let url = std.url.parse("https://a.test/p")?
+    let names: Vec<Header> = [Header { name: "Origin", value: "mine" }, Header { name: "Connection", value: "x" }, Header { name: "Host", value: "no" }]
+    let page = Option.Some(url.clone())
+    let extra: Vec<Header> = []
+    let plain = Request { url: url.text.clone(), dest: .Fetch }
+    let cfg = Config { headers: names.clone() }
+    let sent = request_headers(HeaderInput { url, req: plain, method: "GET", config: cfg, page, rel: .Same, origin: "https://a.test", cookie: "", h2: false, extra })
+    assert header_all(sent, "origin") == "mine" && header_all(sent, "connection") == "x" && !has_header(sent, "host")
+    let h2 = request_headers(HeaderInput { url, req: plain, method: "GET", config: cfg, page, rel: .Same, origin: "", cookie: "", h2: true, extra })
+    assert header_all(h2, "origin") == "mine" && !has_header(h2, "connection")
+    let asked = Request { url: url.text.clone(), dest: .Fetch, headers: names }
+    let none = Config {}
+    let own = request_headers(HeaderInput { url, req: asked, method: "GET", config: none, page, rel: .Same, origin: "https://a.test", cookie: "", h2: false, extra })
+    assert header_all(own, "origin") == "https://a.test" && !has_header(own, "connection")
+}
+
+test "Fetch referrer overrides cannot change the requesting origin" {
+    let source = std.url.parse("https://a.test/p?q#hash")?
+    let target = std.url.parse("https://b.test/")?
+    let req = Request { url:target.text.clone(),referer_policy:"same-origin" }
+    assert request_referer(req,source,target) == ""
+    req.referer_policy = "unsafe-url"
+    assert request_referer(req,source,target) == "https://a.test/p?q"
+    req.referer_source = "https://b.test/leak"
+    assert request_referer(req,source,target) == ""
+    req.referer_source = "https://a.test/other"
+    assert request_referer(req,source,target) == "https://a.test/other"
+}
+
+test "streaming fetch does not claim zero Content-Length" {
+    let url = std.url.parse("https://a.test/p")?
+    let req = Request { url:url.text.clone(),method:"POST",non_replayable:true }
+    let cfg = Config {}
+    let page = Option.Some(url.clone())
+    let extra: Vec<Header> = []
+    let headers = request_headers(HeaderInput { url,req,method:"POST",config:cfg,page,rel:.Same,origin:"",cookie:"",h2:true,extra })
+    assert !has_header(headers,"content-length")
+}
+
+test "Fetch data URL padding and MIME parameter serialization" {
+    assert data_body("text/plain;base64,ab=c").is_none()
+    assert data_body(";base64,AAAA===").is_none()
+    assert data_body(";base64,YQ==") is .Some((_,b)) && b.len() == 1 && b[0] == 97
+    assert net.normalized_mime("IMAGE/GIF; CHARSET=\"A\";charset=b;bad;v= x") == .Some("image/gif;charset=A;v=\" x\"")
+    assert net.normalized_mime("//bad/").is_none()
+}
+
+test "preflight grants isolate credentials, case-sensitive methods and authorization" {
+    let p = PreflightPermission { top:"",origin:"https://a.test",url:"https://b.test/",credentials:false,methods:["PUT"],names:["*"],until:9 }
+    assert permission_covers(p,"PUT",["x-test"],.Omit,false)
+    assert !permission_covers(p,"put",["x-test"],.Omit,false)
+    assert !permission_covers(p,"PUT",["authorization"],.Omit,false)
+    assert !permission_covers(p,"PUT",["x-test"],.Include,false)
+    assert !permission_covers(p,"POST",[],.Omit,true)
+}
+
+test "Fetch conditional headers bypass default cache, not explicit modes" {
+    let r = Request { url:"https://example.test/",headers:[Header { name:"If-Range",value:"v1" }] }
+    assert fetch_cache_mode(r) == .NoStore
+    r.cache = .NoCache
+    assert fetch_cache_mode(r) == .NoCache
+}
+
+test "HTTP/1 serialization preserves the first caller spelling and byte values" {
+    let h = Header {name:"x-test",value:"cafÃ©"}
+    let req = Request {url:"https://a.test/",headers:[h.clone()],byte_fields:[Header {name:"x-TEST",value:h.value.clone()}]}
+    let b = std.bytes.Bytes.new()
+    push_http_field(mut b,h,req)
+    assert b.to_str()? == "x-TEST: café\r\n"
+}
+
+test "resource policy is evaluated on each no-cors hop, not on CORS responses" {
+    let a = std.url.parse("http://a.example.test/path")?
+    let b = std.url.parse("http://b.example.test/path")?
+    let https = std.url.parse("https://a.example.test/path")?
+    let page = Option.Some(a.clone())
+    let fields:Vec<Header> = [Header {name:"cross-origin-resource-policy",value:"same-origin"}]
+    assert !corp_refused(.NoCors,page,a,fields)
+    assert corp_refused(.NoCors,page,b,fields)
+    assert !corp_refused(.Cors,page,b,fields)
+    fields[0].value = "same-site"
+    assert !corp_refused(.NoCors,page,b,fields)
+    assert corp_refused(.NoCors,page,https,fields)
+    assert !corp_refused(.NoCors,.Some(https.clone()),b,fields)
+    let unrelated = std.url.parse("http://unrelated.test/")?
+    assert corp_refused(.NoCors,.Some(https.clone()),unrelated,fields)
+    fields.push(Header {name:"cross-origin-resource-policy",value:"same-origin"})
+    assert !corp_refused(.NoCors,page,b,fields)
+}
+
+test "opaque blocking respects nosniff, protected types and SVG images" {
+    let fields:Vec<Header> = [Header {name:"content-type",value:"application/problem+json"}]
+    assert opaque_refused(206,fields)
+    fields.push(Header {name:"x-content-type-options",value:"nosniff"})
+    assert opaque_refused(200,fields)
+    fields[0].value = "text/plain"
+    assert opaque_refused(200,fields)
+    for kind in ["image/svg+xml", "", "application/octet-stream"] {
+        fields[0].value = kind.clone()
+        assert !opaque_refused(200,fields)
+    }
+}
+
+test "network failures invalidate only the matching preflight grant" {
+    let p = PreflightPermission {top:"a",origin:"a",url:"x",credentials:false,methods:["POST"],names:[],until:100}
+    let q = p.clone()
+    q.top = "b"
+    let entries:Vec<PreflightPermission> = [p,q]
+    forget_permission(mut entries,"a","a","x")
+    assert entries.len() == 1 && entries[0].top == "b"
+}
+
+test "CORS counts values before combination and distrusts stale author fields" {
+    let fields:Vec<Header> = []
+    let text = ""
+    let val = ""
+    for i in 0..128 { val.push("x") }
+    for i in 0..8 {
+        if i != 0 { text.push(", ") }
+        text.push(val)
+        fields.push(Header {name:"Accept",value:val.clone()})
+    }
+    let req = Request {url:"https://a.test/",headers:[Header {name:"accept",value:text}],byte_fields:move fields}
+    assert unsafe_names(req).is_empty()
+    req.headers.push(Header {name:"content-language",value:"x"})
+    assert unsafe_names(req).len() == 2
+    req.headers[0].value.push("!")
+    assert unsafe_names(req).len() == 1
+}
+
+test "the debugger sees the Referer policy, not the CORS client" {
+    let r = Request { url: "https://other.test/x", referrer: "https://example.test/a" }
+    assert inspector_referer(r) == "https://example.test/"
+    r.referer_policy = "no-referrer"
+    assert inspector_referer(r) == "" && inspector_origin(r) == "https://example.test"
+}
+
+test "Markdown preference only affects the main request and explicit Accept wins" {
+    let url = std.url.parse("https://example.test/")?
+    let cfg = Config { prefer_markdown:true }
+    let page: Option<std.url.Url> = .None
+    let extra: Vec<Header> = []
+    for dest in [Dest.Document, Dest.Frame, Dest.Script, Dest.Style, Dest.Fetch] {
+        let req = Request { url:url.text.clone(), dest }
+        let headers = request_headers(HeaderInput { url, req, method:"GET", config:cfg, page, rel:.Same, origin:"", cookie:"", h2:false, extra })
+        let accept = header_all(headers, "accept")
+        if dest is .Document { assert accept.starts_with("text/markdown") && accept.contains("text/html") }
+        else { assert accept == accept_for(dest) }
+    }
+    cfg.headers.push(Header { name:"Accept", value:"text/plain" })
+    let req = Request { url:url.text.clone(), dest:.Document }
+    let headers = request_headers(HeaderInput { url, req, method:"GET", config:cfg, page, rel:.Same, origin:"", cookie:"", h2:true, extra })
+    assert header_all(headers, "accept") == "text/plain"
+}

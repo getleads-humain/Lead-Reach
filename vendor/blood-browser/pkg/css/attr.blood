@@ -1,0 +1,74 @@
+namespace css
+
+/// Raw attributes are strings, never CSS. Typed values are parsed in the
+/// originating element's variable scope, before deciding whether to fall back.
+priv fn attr_value(d:dom.Document, n:base.NodeId, name:str, arg:Src, vars:Bindings, tainted:Set<str>,
+                   mut ex:Expansion, depth:u32, no_fallback:bool) -> Option<str> {
+    let end = end_of(arg)
+    let i:u32 = 1
+    skip_ws(arg,mut i,end)
+    let raw = attribute(d,n,name)
+    if i == end || (i+1 == end && arg.toks[i].kind is .Ident && tok_is(arg,i,"raw-string")) {
+        let quoted = ""
+        if raw is .Some(v) {
+            if v.len() >= ex.left { return .None }
+            push_quoted(mut quoted,v)
+        }
+        else if no_fallback && i == end { push_quoted(mut quoted,"") }
+        else { return .None }
+        return .Some(move quoted)
+    }
+    let .Some(v) = raw else { return .None }
+    if v.len() >= ex.left { return .None }
+    if arg.toks[i].kind is .Func && tok_kw(arg,i) == kw.TYPE && skip_one(arg,i,end) == end {
+        let syntax = span_text(arg,i+1,inner_end(arg,end))
+        if syntax.is_empty() || syntax.contains("<url>") { return .None }
+        let value = replace_vars(d,n,v,vars,tainted,mut ex,depth)?
+        if syntax == "*" {
+            let tokens = tokenize(value)
+            if !declaration_tokens(tokens,0,end_of(tokens),0,true) { return .None }
+            return .Some(move value)
+        }
+        let typed = typed_custom(syntax,value.trim())?
+        return .Some(val_text(typed))
+    }
+    if i+1 != end { return .None }
+    let unit = if is_delim(arg,i,'%') { "%" } else if arg.toks[i].kind is .Ident { to_lower(tok_text(arg,i)) } else { return .None }
+    let num = tokenize(v.trim())
+    if end_of(num) != 1 || !(num.toks[0].kind is .Num) { return .None }
+    let amount = num_text(num.toks[0].num)
+    if unit == "number" { return .Some(move amount) }
+    if unit != "%" && dimn(unit_of(unit)) is .Bad | .Flex | .Number { return .None }
+    .Some("$amount$unit")
+}
+
+/// A substituted attribute must not become a URL, even through var().
+/// Spans and tokens are ordered: a literal image in the same declaration
+/// as an attr()-derived colour or position is not itself tainted.
+priv fn tainted_url(s:Src, spans:[(u64,u64)]) -> bool {
+    let j:u64 = 0
+    let end = end_of(s)
+    for i in 0..end {
+        let t = s.toks[i]
+        if !(t.kind is .Url) && !(t.kind is .Func && tok_kw(s,i) is kw.URL | kw.SRC | kw.IMAGE_SET | kw.WEBKIT_IMAGE_SET | kw.IMAGE) { continue }
+        let from = t.ufrom_start()
+        while j < spans.len() && spans[j].1 <= from { j += 1 }
+        if j == spans.len() { return false }
+        let to = tok_end(s,skip_one(s,i,end)-1)
+        if spans[j].0 >= to { continue }
+        if !(t.kind is .Func && tok_kw(s,i) is kw.IMAGE_SET | kw.WEBKIT_IMAGE_SET) { return true }
+        // Literal gradients have no URL. Attribute-derived colour stops
+        // inside them cannot change the image chosen by resolution/type.
+        let k = j
+        let child = i+1
+        let stop = inner_end(s,skip_one(s,i,end))
+        while k < spans.len() && spans[k].0 < to {
+            while child < stop && tok_end(s,skip_one(s,child,stop)-1) <= spans[k].0 { child = skip_one(s,child,stop) }
+            if child >= stop || !(s.toks[child].kind is .Func) || !is_gradient(tok_kw(s,child)) { return true }
+            let z = skip_one(s,child,stop)
+            if spans[k].0 < s.toks[child].to+1 || spans[k].1 > s.toks[z-1].ufrom_start() { return true }
+            k += 1
+        }
+    }
+    false
+}

@@ -1,0 +1,77 @@
+/// For a DevTools response only. Never used for trust, verification or
+/// matching an origin. Parse display fields using the first-party reader.
+namespace net
+
+priv fn display_name(bytes: [u8]) -> str fails { tls.BadDer } {
+    if bytes.len() > 0xffffffff { return "" }
+    let input = tls.DerReader.new(bytes)
+    let name = input.expect(bytes, 0x30)?
+    let parts = input.enter(name)?
+    while !parts.done() {
+        let set = parts.expect(bytes, 0x31)?
+        let field = parts.enter(set)?
+        while !field.done() {
+            let pair = field.expect(bytes, 0x30)?
+            let item = field.enter(pair)?
+            let oid = item.expect(bytes, 0x06)?
+            let i = oid.body.off.to_u64()
+            if oid.body.len != 3 || bytes[i] != 0x55 || bytes[i+1] != 4 || bytes[i+2] != 3 { continue }
+            let value = item.next(bytes)?
+            if !(value.tag is 12 | 19 | 22) { continue }
+            let at = value.body.off.to_u64()
+            return std.text.from_utf8_lossy(bytes[at..at + value.body.len.to_u64()])
+        }
+    }
+    ""
+}
+
+priv fn cert_name(leaf: [u8], name: std.bytes.Span) -> str {
+    let at = name.off.to_u64()
+    let end = at + name.len.to_u64()
+    if end > leaf.len() { return "" }
+    display_name(leaf[at..end]) ?? ""
+}
+
+/// The displayable DNS and IP entries in a validated GeneralNames sequence.
+priv fn cert_sans(leaf: [u8], san: Option<std.bytes.Span>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let .Some(span) = san else { return .Some(out) }
+    let reader = tls.DerReader.new(leaf)
+    let names = reader.over(span) ?? return .None
+    while !names.done() {
+        let item = names.next(leaf) ?? return .None
+        let at = item.body.off.to_u64()
+        let end = at + item.body.len.to_u64()
+        if end > leaf.len() { return .None }
+        if item.tag == 0x82 { out.push(std.text.from_utf8_lossy(leaf[at..end])) }
+        else if item.tag == 0x87 && item.body.len == 4 {
+            let octets: [u8; 4] = [leaf[at], leaf[at + 1], leaf[at + 2], leaf[at + 3]]
+            out.push(std.sys.Ipv4Addr.from_octets(octets).text())
+        } else if item.tag == 0x87 && item.body.len == 16 {
+            let octets: [u8; 16] = [0; 16]
+            for i in 0..16 { octets[i] = leaf[at + i] }
+            out.push(std.sys.Ipv6Addr.from_octets(octets).text())
+        }
+    }
+    .Some(out)
+}
+
+priv fn inspector_peer(t: Tls) -> Option<PeerInfo> {
+    let leaf = t.session.certificate()
+    // A resumed connection does not necessarily have a leaf to report.
+    if leaf.is_empty() { return .None }
+    let cert = tls.Cert.parse(leaf) ?? tls.Cert.parse_anchor(leaf) ?? return .None
+    let info = t.session.info()
+    .Some(PeerInfo {
+        protocol: if info.version is .Tls13 { "TLS 1.3" } else { "TLS 1.2" }
+        cipher: info.suite.clone(), group: info.group.clone()
+        issuer: cert_name(leaf, cert.issuer), subject: cert_name(leaf, cert.subject), san: cert_sans(leaf, cert.san) ?? []
+        start: cert.not_before, end: cert.not_after
+    })
+}
+
+test "certificate display uses the common name, ignores different attributes and rejects truncation" {
+    let name: Vec<u8> = [48, 24, 49, 10, 48, 8, 6, 3, 85, 4, 10, 12, 1, 65, 49, 10, 48, 8, 6, 3, 85, 4, 3, 19, 1, 66]
+    assert display_name(name)? == "B"
+    for i in 0..name.len() { assert (try display_name(name[..i])).is_err() }
+}

@@ -1,0 +1,174 @@
+/// Letting page time pass without waiting for it. Many pages finish what they show a second or two after
+/// loading: a timer takes a cover away, a script fades the content in. Nothing happens in between, so the page's
+/// clock jumps to whatever is due next. Only the network takes real time.
+namespace web
+
+/// Keep wall time for the transport, controller and script watchdogs.
+pub fn Host.page_now(h: Host) -> u64 {
+    if h.scheduler.virtual_ns == 0 { now() } else { h.scheduler.virtual_ns }
+}
+
+pub fn Host.page_time_ms(h: Host) -> f64 {
+    h.io.epoch_ms + (h.page_now() - h.io.epoch_ns).to_f64() / 1_000_000.0
+}
+
+/// Freeze in place, including any alarms registered before the command.
+pub fn Page.pause_time(mut p: Page) -> f64 {
+    // Scheduler state is shared by popup windows; virtual time is document-scoped.
+    if p.host.window_of(p.top) != p.host.window_of(p.host.at) { return -1.0 }
+    // Closed entries stay in `tops` until teardown; only a live other window
+    // shares runnable alarms with this target.
+    let window = p.host.window_of(p.top)
+    for top in p.host.tops {
+        if !top.closed && top.doc != NO_SLOT && top.context != window { return -1.0 }
+    }
+    if p.host.scheduler.virtual_ns == 0 {
+        p.host.scheduler.virtual_ns = now()
+        p.host.scheduler.virtual_base = p.host.scheduler.virtual_ns
+    }
+    p.host.scheduler.virtual_base.to_f64() / 1_000_000.0
+}
+
+/// Run callbacks and their microtasks up to and including the boundary.
+/// Do not wait on network responses or dispatch another controller command.
+pub fn Page.step_time(mut p: Page, budget_ns: u64) -> bool {
+    let limit = deadline_in(2000)
+    let previous = p.host.deadline
+    p.host.deadline = limit
+    p.host.scheduler.stepping = true
+    defer {
+        p.host.scheduler.stepping = false
+        p.host.deadline = previous
+    }
+    let end = p.host.scheduler.virtual_ns + budget_ns
+    loop {
+        if now() >= limit || p.host.unsettled { return false }
+        if next_task(mut p, limit) == 0 { continue }
+        if p.host.scheduler.virtual_ns == end { return true }
+        // A disabled page cannot consume its alarms.
+        let at = if p.host.o.scripts { next_due(p.host, end) } else { end }
+        p.host.scheduler.virtual_ns = std.num.max(at, p.host.scheduler.virtual_ns)
+    }
+}
+
+/// Frames of a page whose time is being advanced come this far apart: every one costs a layout, and
+/// animation libraries go by the clock, not by how often they are called.
+priv const ADVANCE_FRAME_NS: u64 = 50_000_000
+/// How long to look for work that is ready before jumping.
+priv const ADVANCE_LOOK_NS: u64 = 50_000
+/// How many new documents get their full time: a page that loads itself over and over doesn't.
+priv const ADVANCE_AGAIN: u32 = 2
+
+/// Move the page's clock forward: dates, `performance.now`, timers, frames and animations agree on it.
+priv fn jump(mut h: Host, d: u64) {
+    h.scheduler.epoch -= std.num.min(d, h.scheduler.epoch)
+    h.io.epoch_ns -= std.num.min(d, h.io.epoch_ns)
+    h.platform.realm.epoch = h.platform.realm.epoch.saturating_sub(d)
+    for w in mut h.platform.workers { w.frame_after = w.frame_after.saturating_sub(d) }
+    for realm in mut h.platform.parked { realm.epoch = realm.epoch.saturating_sub(d) }
+    for doc in h.scheduler.ticks.keys() {
+        if h.scheduler.ticks.lookup(doc) is .Some(tick) { h.scheduler.ticks.insert(doc, tick.saturating_sub(d)) }
+    }
+    for a in mut h.scheduler.alarms {
+        if a.at != std.u64.MAX { a.at -= std.num.min(d, a.at) }
+        if a.rank != 0 { a.rank -= std.num.min(d, a.rank) }
+    }
+}
+
+/// When the next timer or frame is due, `end` if none is before.
+priv fn next_due(h: Host, end: u64) -> u64 {
+    let at = end
+    for a in h.scheduler.alarms { if a.at < at { at = a.at } }
+    at
+}
+
+/// Requests whose answer the page may be waiting for. Open sockets and font lists aren't.
+priv fn answers_due(h: Host) -> bool {
+    if h.active == 0 { return false }
+    for id in h.loads.keys_view() {
+        if h.loads.get_view(id) is .Some(r) {
+            if r.what is .FontIndex | .FontFile(_) { continue }
+            if r.what is .Bound { api, .. } && api == API_WS { continue }
+            return true
+        }
+    }
+    false
+}
+
+/// Let `ms` of page time pass after loading. Real time that goes by counts too, and no more than `settle_ms` of it
+/// is spent: a page that works without end is left where it is. A page that goes elsewhere or loads itself again
+/// on the way has its time from there on: what counts is how long the document that is shown has been there.
+priv fn advance(mut p: Page, ms: u64, until: u64) fails { LoadError } {
+    loaded_by(mut p, until)?
+    if !p.host.o.scripts || p.host.unsettled { return }
+    let limit = std.num.min(until, deadline_in(p.host.o.settle_ms))
+    let whole = std.num.min(ms, 600_000) * 1_000_000
+    let left = whole
+    let last = now()
+    let fresh: u32 = 0
+    p.host.hurry = true
+    defer { p.host.hurry = false }
+    loop {
+        if p.host.unsettled { return }
+        let ready = p.pump(std.num.min(limit, now() + ADVANCE_LOOK_NS))
+        if !(p.host.view.phase is .Complete) {
+            loaded_by(mut p, limit) catch { LoadError { .. } => return }
+            if fresh < ADVANCE_AGAIN {
+                fresh += 1
+                left = whole
+                last = now()
+            }
+        }
+        let t = now()
+        if t - last >= left || t >= limit { break }
+        left -= t - last
+        last = t
+        if ready { continue }
+        // Styles, pictures and fonts that scripts brought in are asked for as after any load.
+        if p.host.o.visuals && !blocked(p.host) && p.host.start_late_loads() { continue }
+        let end = t + left
+        if answers_due(p.host) {
+            let _ = p.pump(std.num.min(limit, end))
+            continue
+        }
+        let at = next_due(p.host, end)
+        if at > t {
+            jump(mut p.host, at - t)
+            left -= at - t
+            if left == 0 { break }
+        }
+    }
+    deliver_arrivals(mut p, limit)
+}
+
+/// The last callback can occupy the remainder of the requested interval.
+/// Don't strand a script, fetch or image that arrived during that turn.
+/// A posted message or a task that was already due at the boundary can
+/// continue startup as well. Never wait for future work, advance the clock
+/// again or let a rearming task extend the cutoff.
+priv fn deliver_arrivals(mut p: Page, limit: u64) {
+    let stop = std.num.min(limit, deadline_in(200))
+    let cutoff = now()
+    let turns: u32 = 0
+    let previous = p.host.deadline
+    p.host.deadline = limit
+    defer { p.host.deadline = previous }
+    for _turn in 0..512 {
+        if p.host.unsettled || now() >= stop { return }
+        if p.host.backlog.is_empty() && p.host.bound.is_empty() {
+            if p.host.active != 0 {
+                if move p.host.io.next(0) is .Some(event) { p.host.backlog.push(move event) }
+            }
+            if p.host.backlog.is_empty() {
+                if turns >= 32 || !p.host.scheduler.alarms.any({ a => a.at <= cutoff }) { return }
+                turns += 1
+            }
+        }
+        // Keep task ordering, microtask checkpoints and navigation in
+        // the normal pump. One of its queues is already runnable.
+        if !p.pump(stop) { return }
+        if !(p.host.view.phase is .Complete) {
+            loaded_by(mut p, limit) catch { LoadError { .. } => return }
+        }
+    }
+}

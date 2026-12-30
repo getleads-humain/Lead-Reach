@@ -1,0 +1,126 @@
+namespace js
+
+/// Install after the intrinsic prototypes exist, before modules which add
+/// methods on String.prototype or wrap primitive values.
+pub fn install_jsnum(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: numeric_dispatch })
+    let p = rt.new_object_with(rt.proto(P_OBJECT), CLASS_NUMBER, 1)
+    rt.set_hidden(p, 0, Value.int(0))
+    rt.set_intrinsic(P_NUMBER, p)
+    let ctor = rt.new_ctor(m, 0, "Number", 1, p)
+    rt.define_global("Number", ctor)
+    rt.install(p, m, [
+        Def { name: "valueOf", id: 1 }, Def { name: "toString", id: 2, len: 1 }
+        Def { name: "toFixed", id: 3, len: 1 }, Def { name: "toPrecision", id: 4, len: 1 }
+        Def { name: "toExponential", id: 5, len: 1 }, Def { name: "toLocaleString", id: 6 }
+    ])
+    rt.install(ctor, m, [
+        Def { name: "isNaN", id: 7, len: 1 }, Def { name: "isFinite", id: 8, len: 1 }
+        Def { name: "isInteger", id: 9, len: 1 }, Def { name: "isSafeInteger", id: 10, len: 1 }
+    ])
+    rt.install(rt.global(), m, [Def { name: "isNaN", id: 11, len: 1 }, Def { name: "isFinite", id: 12, len: 1 }])
+    for i in 0u32..2 {
+        let name = if i == 0 { "parseInt" } else { "parseFloat" }
+        let f = rt.new_native(m, 13 + i, name, 2 - i)
+        let k = rt.key(name)
+        rt.define_flags(ctor, k, f, HIDDEN)
+        rt.define_global(name, f)
+    }
+    let names: [str; 8] = ["EPSILON", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "MAX_VALUE", "MIN_VALUE", "NaN", "POSITIVE_INFINITY", "NEGATIVE_INFINITY"]
+    let vals: [f64; 8] = [2.220446049250313e-16, 9007199254740991.0, -9007199254740991.0, 1.7976931348623157e308, 5e-324, js.num.NAN, js.num.INF, -js.num.INF]
+    for i in 0..names.len() {
+        let k = rt.key(names[i])
+        rt.define_flags(ctor, k, Value.num(vals[i]), 0)
+    }
+    install_big_symbol(mut rt, m)
+    install_math(mut rt)
+    install_date(mut rt)
+    install_json(mut rt)
+    install_strings(mut rt)
+    install_escape(mut rt)
+    install_typed(mut rt)
+    install_atomics(mut rt)
+    install_clone(mut rt)
+    install_text_codecs(mut rt)
+    install_temporal(mut rt)
+    install_shadow(mut rt)
+}
+
+priv fn numeric_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let v = numeric_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn radix_arg(mut rt: Runtime, v: Value) -> u32 fails { Throw } {
+    if v.is_undefined() { return 10 }
+    let n = rt.to_integer(v)?
+    if n < 2.0 || n > 36.0 { fail rt.range_error("Radix must be between 2 and 36") }
+    n.to_u32()
+}
+
+/// Preserve single-byte text. A non-Latin-1 unit either counts as space
+/// or ends a numeric prefix and invalidates a whole-string conversion.
+priv fn numeric_bytes(mut rt: Runtime, s: Value) -> Vec<u8> {
+    let c = rt.chars(s)
+    let b = Vec.with_capacity<u8>(c.len.to_u64())
+    for i in 0u32..c.len {
+        let u = rt.unit(c, i)
+        b.push(if u <= 255 { u.to_u8() } else if js.num.is_space(u) { 32 } else { 255 })
+    }
+    b
+}
+
+priv fn numeric_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    if id >= 20 { return big_symbol_call(mut rt, id, a)? }
+    let arg = rt.arg(a, 0)
+    if id == 0 {
+        let v = if a.argc == 0 { Value.int(0) } else { rt.to_numeric(arg)? }
+        let n = if v.is_bigint() { Value.num(runtime_big(rt, v).to_f64()) } else { v }
+        if rt.new_target.is_undefined() { return n }
+        let proto = rt.proto_from_new_target(P_NUMBER)?
+        let o = rt.new_object_with(proto, CLASS_NUMBER, 1)
+        rt.set_hidden(o, 0, n)
+        return o
+    }
+    if id >= 13 {
+        let s = rt.to_string(arg)?
+        let radix = if id == 13 { rt.to_int32(rt.arg(a, 1))? } else { 0 }
+        let c = rt.chars(s)
+        if c.wide {
+            let b = numeric_bytes(mut rt, s)
+            return Value.num(if id == 13 { js.num.parse_int(b, radix) } else { js.num.parse_float(b) })
+        }
+        let b = rt.narrow(c)
+        return Value.num(if id == 13 { js.num.parse_int(b, radix) } else { js.num.parse_float(b) })
+    }
+    if id >= 7 {
+        if id <= 10 && !arg.is_number() { return FALSE }
+        let x = rt.to_number(arg)?
+        return Value.bool(match id {
+            7 | 11 => x.is_nan(), 8 | 12 => x.is_finite()
+            9 => x.is_finite() && x.trunc() == x
+            _ => x.abs() <= 9007199254740991.0 && x.trunc() == x
+        })
+    }
+    let receiver = rt.this(a)
+    let v = if rt.class_of(receiver) == CLASS_NUMBER { rt.hidden(receiver, 0) } else { receiver }
+    if !v.is_number() { fail rt.type_error("Number method requires a number") }
+    if id == 1 { return v }
+    let x = v.as_num()
+    if id == 2 {
+        let r = radix_arg(mut rt, arg)?
+        if r == 10 { return rt.number_to_string(v) }
+        return rt.str(js.num.to_radix(x, r))
+    }
+    if id == 6 || (id == 4 && arg.is_undefined()) { return rt.number_to_string(v) }
+    let n = rt.to_integer(arg)?
+    if id != 3 && !x.is_finite() { return rt.number_to_string(v) }
+    if n < 0.0 || n > 100.0 || (id == 4 && n == 0.0) { fail rt.range_error("Invalid digit count") }
+    let text = match id {
+        3 => js.num.to_fixed(x, n.to_u64())
+        4 => js.num.to_precision(x, n.to_u64())
+        _ => js.num.to_exponential(x, if arg.is_undefined() { .None } else { .Some(n.to_u64()) })
+    }
+    rt.str(text)
+}

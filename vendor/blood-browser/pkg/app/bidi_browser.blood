@@ -1,0 +1,231 @@
+namespace app
+
+priv struct Subscription { id: str, events: Vec<str>, contexts: Vec<str>, users: Vec<str> }
+
+priv fn bidi_listens(peer: Peer, ctx: str, user: str, event: str) -> bool {
+    peer.subscriptions.any({ sub => (sub.contexts.is_empty() || sub.contexts.contains(ctx))
+        && (sub.users.is_empty() || sub.users.contains(user))
+        && sub.events.contains(event) })
+}
+
+/// A module name stands for all its events, so one of them can be unsubscribed later.
+priv fn bidi_events(names: [str]) -> Vec<str> fails { DriverError } {
+    let out: Vec<str> = []
+    for name in names {
+        let module = name.split(".")[0].clone()
+        let known: str = match module {
+            "browsingContext" => "contextCreated contextDestroyed domContentLoaded downloadEnd downloadWillBegin fragmentNavigated historyUpdated load navigationAborted navigationCommitted navigationFailed navigationStarted userPromptClosed userPromptOpened"
+            "network" => "authRequired beforeRequestSent fetchError responseCompleted responseStarted"
+            "script" => "message realmCreated realmDestroyed"
+            "log" => "entryAdded"
+            "input" => "fileDialogOpened"
+            "speculation" => "prefetchStatusUpdated"
+            "bluetooth" => "characteristicEventGenerated descriptorEventGenerated gattConnectionAttempted requestDevicePromptUpdated"
+            _ => fail invalid_arg("Unknown event $name")
+        }
+        let found = false
+        for event in known.split(" ") {
+            let full = "$module.$event"
+            if name != module && name != full { continue }
+            found = true
+            if !out.contains(full) { out.push(full) }
+        }
+        if !found { fail invalid_arg("Unknown event $name") }
+    }
+    out
+}
+
+priv fn bidi_list(v: std.json.Value, k: str) -> Vec<str> fails { DriverError } {
+    let a = j_at(v, k)
+    if !a.is_array() || a.len() == 0 { fail invalid_arg("$k must be a non-empty array") }
+    let out: Vec<str> = []
+    for i in 0..a.len() {
+        let .Some(x) = a.at_view(i) else { fail invalid_arg(k) }
+        out.push(x.as_str() ?? fail invalid_arg(k))
+    }
+    out
+}
+
+/// `seen` are the clients that have it already, by tag. Kept only where others may come: bidi_shared.blood.
+priv struct DriverLog { context: str, user: str, message: str, seen: Vec<u64> = [] }
+
+/// Log replay is scoped to an owner session. Buffer serialized entries,
+/// not JS roots or target indices. A refresh does not erase the old log.
+priv fn deliver_logs(mut f: Front, d: u64, i: u64, contexts: Vec<str>, users: Vec<str>) needs { std.sys.Poll, Sys } {
+    let queue = std.mem.take(mut f.drivers[d].log_buffer)
+    for entry in move queue {
+        if (contexts.len() == 0 || contexts.contains(entry.context)) && (users.len() == 0 || users.contains(entry.user)) {
+            if !entry.seen.contains(f.peers[i].tag) {
+                say(mut f,i,entry.message)
+                entry.seen.push(f.peers[i].tag)
+            }
+            if f.drivers[d].shared { f.drivers[d].log_buffer.push(move entry) }
+        } else { f.drivers[d].log_buffer.push(move entry) }
+    }
+}
+
+priv fn bidi_emit(mut f: Front, t: u64, event: str, params: str) needs { std.sys.Poll, Sys } {
+    let delivered = false
+    let seen: Vec<u64> = []
+    let ctx = f.targets[t].ctx.clone()
+    let id = f.targets[t].id.clone()
+    let message = "{\"type\":\"event\",\"method\":${q(event)},\"params\":$params}"
+    for i in 0..f.peers.len() {
+        if !f.peers[i].bidi || f.peers[i].driver == "" { continue }
+        let d = driver_index(f, f.peers[i].driver) ?? continue
+        if !f.drivers[d].contexts.contains(ctx) { continue }
+        let ok = bidi_listens(f.peers[i],id,user_context(f.drivers[d],ctx),event)
+        if ok { say(mut f, i, message); delivered = true; seen.push(f.peers[i].tag) }
+    }
+    if (!delivered || shared_driver(f).is_some()) && event == "log.entryAdded" && message.len() <= 524288 {
+        let d = f.drivers.find_index({ owner => owner.contexts.contains(ctx) }) ?? return
+        let user = user_context(f.drivers[d],ctx)
+        let bytes = message.len()
+        for e in f.drivers[d].log_buffer { bytes += e.message.len() }
+        while f.drivers[d].log_buffer.len() >= 100 || bytes > 524288 {
+            let removed = f.drivers[d].log_buffer.remove(0) ?? break
+            bytes -= removed.message.len()
+        }
+        f.drivers[d].log_buffer.push(DriverLog { context: id, user, message, seen })
+    }
+}
+
+priv fn user_context(d: Driver, id: str) -> str {
+    if d.contexts[0] == id { "default" } else { base.own(id) }
+}
+
+priv fn context_info(t: Target, d: Driver, children: str) -> str {
+    let url = if d.navigating.find_index({ n => n.context == t.id }) is .Some(i) {
+        d.navigating[i].url.clone()
+    } else if t.url == "" { "about:blank" } else { t.url.clone() }
+    let opener = if t.opener == "" { "null" } else { q(t.opener) }
+    "{\"context\":${q(t.id)},\"parent\":null,\"url\":${q(url)},\"clientWindow\":${q(t.tab)},\"userContext\":${q(user_context(d,t.ctx))},\"originalOpener\":$opener,\"children\":$children}"
+}
+
+priv fn bidi_browser(mut f: Front, i: u64, d: u64, op: str, v: std.json.Value) -> str needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { DriverError } {
+    match op {
+        "session.subscribe" => {
+            let events = bidi_events(bidi_list(v, "events")?)?
+            let users = if j_has(v,"userContexts") { bidi_list(v,"userContexts")? } else { [] }
+            let contexts: Vec<str> = []
+            if j_has(v, "contexts") { contexts = bidi_list(v, "contexts")? }
+            for n in 0..contexts.len() {
+                let t = bidi_target(f,d,contexts[n])?
+                contexts[n] = f.targets[t].id.clone()
+            }
+            if f.peers[i].subscriptions.len() >= 512 { fail wd_error("unknown error", "Subscription limit") }
+            let id = uuid()
+            if events.any({ e => e.starts_with("network.") }) { net_listen(mut f, d) }
+            let replay = events.contains("browsingContext.contextCreated")
+            if replay {
+                for t in 0..f.targets.len() {
+                    if !f.targets[t].live || !f.drivers[d].contexts.contains(f.targets[t].ctx) { continue }
+                    if !contexts.is_empty() && !contexts.contains(f.targets[t].id) { continue }
+                    let user = user_context(f.drivers[d],f.targets[t].ctx)
+                    if !users.is_empty() && !users.contains(user) { continue }
+                    if bidi_listens(f.peers[i],f.targets[t].id,user,"browsingContext.contextCreated") { continue }
+                    let data = context_info(f.targets[t], f.drivers[d], "null")
+                    say(mut f, i, "{\"type\":\"event\",\"method\":\"browsingContext.contextCreated\",\"params\":$data}")
+                    // Frames were added after what they are in.
+                    for n in 0..f.drivers[d].frames.len() {
+                        if f.drivers[d].frames[n].t != t { continue }
+                        let info = tree_item(f, d, t, f.drivers[d].frames[n].id, 0, true)?
+                        say(mut f, i, "{\"type\":\"event\",\"method\":\"browsingContext.contextCreated\",\"params\":$info}")
+                    }
+                }
+            }
+            if events.contains("script.realmCreated") {
+                for n in 0..f.drivers[d].worlds.len() {
+                    let realm: view DriverWorld = f.drivers[d].worlds[n]
+                    if !contexts.is_empty() && !contexts.contains(f.targets[realm.t].id) { continue }
+                    let user = user_context(f.drivers[d],f.targets[realm.t].ctx)
+                    if !users.is_empty() && !users.contains(user) { continue }
+                    if bidi_listens(f.peers[i],f.targets[realm.t].id,user,"script.realmCreated") { continue }
+                    let data = "{\"type\":\"event\",\"method\":\"script.realmCreated\",\"params\":${realm.json}}"
+                    say(mut f,i,data)
+                }
+            }
+            if events.contains("log.entryAdded") {
+                deliver_logs(mut f,d,i,contexts,users)
+            }
+            f.peers[i].subscriptions.push(Subscription { id: id.clone(), events, contexts, users })
+            "{\"subscription\":\"$id\"}"
+        }
+        "session.unsubscribe" => {
+            if j_has(v, "subscriptions") {
+                let ids = bidi_list(v, "subscriptions")?
+                for k in ids { if !f.peers[i].subscriptions.any({ sub => sub.id == k }) { fail invalid_arg("Unknown subscription") } }
+                f.peers[i].subscriptions.retain { sub => !ids.contains(sub.id) }
+            } else {
+                // By name only global subscriptions end, and every name must have one.
+                let events = bidi_events(bidi_list(v, "events")?)?
+                for e in events {
+                    if !f.peers[i].subscriptions.any({ sub => sub.contexts.is_empty() && sub.users.is_empty() && sub.events.contains(e) }) {
+                        fail invalid_arg("No global subscription to $e")
+                    }
+                }
+                for sub in mut f.peers[i].subscriptions {
+                    if sub.contexts.is_empty() && sub.users.is_empty() { sub.events.retain { e => !events.contains(e) } }
+                }
+            }
+            "{}"
+        }
+        "browser.setDownloadBehavior" => driver_download_policy(mut f,d,v)?
+        "browser.getClientWindows" => {
+            let out: Vec<str> = []
+            for t in net_targets(f,d,[]) { out.push(window_info(f,d,client_window(f,d,t))) }
+            "{\"clientWindows\":[${std.text.join(out,",")}]}"
+        }
+        "browser.setClientWindowState" => {
+            let id = wd_string(v,"clientWindow")?
+            let target = f.targets.find_index({ t => t.live && t.tab == id && f.drivers[d].contexts.contains(t.ctx) }) ?? fail wd_error("no such client window",id)
+            driver_rect(mut f,d,target.to_u32(),op,v)?
+        }
+        "browser.getUserContexts" => {
+            let out: Vec<str> = []
+            for ctx in f.drivers[d].contexts { out.push("{\"userContext\":${q(user_context(f.drivers[d],ctx))}}") }
+            "{\"userContexts\":[${std.text.join(out, ",")}]}"
+        }
+        "browser.createUserContext" => create_driver_user(mut f,d,v)?
+        "browser.removeUserContext" => {
+            let id = wd_string(v, "userContext")?
+            if id == "default" { fail invalid_arg("Cannot remove default user context") }
+            if !f.drivers[d].contexts.contains(id) || id == f.drivers[d].contexts[0] { fail wd_error("no such user context", id) }
+            dispose_context(mut f, id)
+            f.drivers[d].users.retain { u => u.id != id }
+            f.drivers[d].user_downloads.retain { own => own.user != id }
+            f.drivers[d].overrides.retain { o => o.user != id }
+            f.drivers[d].headers.retain { h => h.user != id }
+            f.drivers[d].contexts.retain { x => x != id }
+            "{}"
+        }
+        "browsingContext.getTree" => bidi_tree(f,d,j_str(v,"root"),std.num.min(j_at(v,"maxDepth").as_u64() ?? 32,32))?
+        "browsingContext.create" => {
+            if !(wd_string(v, "type")? is "tab" | "window") { fail invalid_arg("Invalid type") }
+            let ctx = j_str(v, "userContext")
+            if !j_has(v,"userContext") && j_has(v,"referenceContext") {
+                let near = bidi_target(f,d,j_str(v,"referenceContext"))?
+                ctx = f.targets[near].ctx.clone()
+            } else if !j_has(v,"userContext") || ctx == "default" { ctx = f.drivers[d].contexts[0].clone() }
+            if !f.drivers[d].contexts.contains(ctx) { fail wd_error("no such user context", ctx) }
+            let target = driver_window(mut f, d, ctx)?
+            let t = driver_target(f,d,target)?
+            if j_bool(v,"background",false) { tab_visibility(mut f,t,true) }
+            else if j_str(v,"type") == "window" {
+                f.drivers[d].foreground = target.clone()
+                tab_visibility(mut f,t,false)
+            } else { activate_driver_tab(mut f,d,t) }
+            "{\"context\":\"$target\"}"
+        }
+        "browsingContext.close" | "browsingContext.activate" => {
+            let ctx = wd_string(v, "context")?
+            let t = bidi_target(f,d,ctx)?
+            if ctx != f.targets[t].id { fail invalid_arg("Expected top-level context") }
+            if op == "browsingContext.close" {
+                close_target(mut f, t)
+            } else { activate_driver_tab(mut f,d,t) }
+            "{}"
+        }
+        _ => fail wd_error("unknown command", op)
+    }
+}

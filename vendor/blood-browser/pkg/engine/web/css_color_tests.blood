@@ -1,0 +1,17 @@
+namespace web
+
+test "typed colour channels retain math objects and validate replacements before writing" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    assert run(mut rt, """
+        var c = new CSSRGB(1,0,0), green = CSS.percent(50); c.g=green;
+        [c.r.value,c.r.unit,c.g===green,c.alpha.value].join()
+        """) == "100,percent,true,100"
+    assert run(mut rt, "try { c.g=CSS.px(3) } catch(e) { e.name + (c.g===green) }") == "SyntaxErrortrue"
+    assert run(mut rt, "c.g=0; a.attributeStyleMap.set('color',c); getComputedStyle(a).color") == "rgb(255, 0, 0)"
+    assert run(mut rt, "CSSColorValue.parse('#008040').g.value") == "128"
+    assert run(mut rt, "new CSSHSL(30,.4,.5).h.unit") == "deg"
+    assert run(mut rt, "new CSSOKLab(.4,1,2).a.unit") == "number"
+    assert run(mut rt, "var m=new CSSMathSum(CSS.percent(10), CSS.percent(20)); new CSSLCH(m,.4,10).l===m") == "true"
+}

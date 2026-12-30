@@ -1,0 +1,43 @@
+/// Portable VP8 boolean arithmetic writer primitives.
+namespace vp8
+
+pub struct BoolWriter { low: u32, range: u32, count: i32, out: Vec<u8> }
+
+/// The paired decoder starts at `range_m1 = 254`; this writer stores width.
+pub fn bool_writer() -> BoolWriter { BoolWriter { low: 0, range: 255, count: -24, out: [] } }
+
+@inline @overflow(wrap)
+fn norm_shift(range: u32) -> u32 { range.leading_zeros() - 24 }
+
+/// Emits one VP8 probability-coded boolean.  This is the scalar carry-safe
+/// encoder counterpart of the pinned decoder's `vp8_read_bit`.
+@overflow(wrap)
+pub fn bool_write(mut w: BoolWriter, probability: u32, bit: u32) {
+    let split = 1 + (((w.range - 1) * probability) >> 8)
+    if bit != 0 { w.low += split; w.range -= split } else { w.range = split }
+    let shift = norm_shift(w.range)
+    w.range <<= shift
+    w.count += shift.to_i32()
+    let remaining = shift
+    if w.count >= 0 {
+        let offset = shift - w.count.to_u32()
+        if (w.low << (offset - 1)) & 0x80000000u32 != 0 {
+            let i = w.out.len()
+            while i > 0 && w.out[i-1] == 255 { w.out[i-1] = 0; i -= 1 }
+            if i > 0 { w.out[i-1] += 1 }
+        }
+        w.out.push(((w.low >> (24 - offset)) & 255).to_u8())
+        w.low = (w.low << offset) & 0x00ffffff
+        remaining = w.count.to_u32()
+        w.count -= 8
+    }
+    w.low <<= remaining
+}
+
+/// Select a deterministic point in the final interval by coding the VP8 zero
+/// padding tail.  This leaves enough bytes for the decoder's refill rule.
+@overflow(wrap)
+pub fn bool_finish(move w: BoolWriter) -> Vec<u8> {
+    for _ in 0..32u32 { bool_write(mut w, 128, 0) }
+    w.out
+}

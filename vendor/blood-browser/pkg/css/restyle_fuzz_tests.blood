@@ -1,0 +1,680 @@
+/// The partial restyle against a whole pass over the same document: random sheets, trees and edits.
+namespace css
+
+priv struct Dice { x: u64 }
+priv fn Dice.roll(mut r: Dice, n: u64) -> u64 { rand_css(mut r.x) % n }
+priv fn Dice.pick(mut r: Dice, xs: [str]) -> str { xs[r.roll(xs.len())].clone() }
+
+priv fn rand_compound(mut r: Dice, depth: u32) -> str {
+    // One condition at a time, from few names: most selectors have to match something somewhere.
+    let out = r.pick(["", "", "", "i", "b", "input", "*"])
+    if out != "" && r.roll(2) == 0 { return out }
+    for _k in 0..1 + r.roll(8) / 7 {
+        match r.roll(if depth == 0 { 26 } else { 16 }) {
+            0 | 1 | 2 | 3 | 4 | 5 => out.push(r.pick([".a", ".b", ".c"]))
+            6 => out.push(r.pick(["[x]", "[y=\"1\"]", "[x~=\"q\"]", "[class]", "[style]"]))
+            7 => out.push(r.pick(["#p", "#q", "[id]"]))
+            8 => out.push(r.pick([":empty", ":not(:empty)", ":root"]))
+            9 => out.push(r.pick([":first-child", ":last-child", ":only-child", ":first-of-type", ":last-of-type"]))
+            10 => out.push(r.pick([":nth-child(2n)", ":nth-child(2)", ":nth-last-child(2)", ":nth-child(2 of .a)", ":nth-last-child(1 of .b)"]))
+            11 => out.push(r.pick([":checked", ":disabled", ":enabled", ":required", ":read-only", ":placeholder-shown", ":invalid"]))
+            12 => out.push(r.pick([":focus", ":focus-within", ":hover", ":focus-within"]))
+            13 => out.push(r.pick([":dir(rtl)", ":dir(ltr)", ":lang(fr)"]))
+            14 => out.push(r.pick([":defined", ":not(:defined)", ":link", ":open"]))
+            15 => out.push(".a.b")
+            16 | 17 | 18 | 19 | 20 | 21 => out.push(":has(${r.pick(["", "> ", "+ ", "~ "])}${rand_selector(mut r, depth + 1)})")
+            22 | 23 => out.push(":not(${rand_selector(mut r, depth + 1)})")
+            _ => out.push(":is(${rand_selector(mut r, depth + 1)},${rand_selector(mut r, depth + 1)})")
+        }
+    }
+    out
+}
+priv fn rand_selector(mut r: Dice, depth: u32) -> str {
+    let out = rand_compound(mut r, depth)
+    for _k in 0..r.roll(if depth == 0 { 3 } else { 2 }) {
+        out.push(r.pick([" ", " ", " > ", " + ", " ~ "]))
+        out.push(rand_compound(mut r, depth))
+    }
+    out
+}
+/// Rules that hang on one relation each, so that an edit missed by it shows.
+priv fn close_sheet(mut r: Dice) -> str {
+    let out = ""
+    let names = ["i", "b", ".a", ".b", ".c", ".d"]
+    for k in 0..2 + r.roll(3) {
+        let one = r.pick(names)
+        if r.roll(3) == 0 {
+            // What an element is to those below it.
+            out.push("${r.pick(["i:not(.a)", ":is(.a .b)", ":not(.a i)", "i:is(.c, #p)", "[x]:not([y])", "b:not(:is(.a, .d))"])}${r.pick([" ", " > ", " b "])}${r.pick(["i", "b", "*", "i:dir(rtl)", "b:lang(fr)", "input:disabled"])} { ${["width", "height", "order"][k % 3]}:${k + 30}${if k % 3 == 2 { "" } else { "px" }} }\n")
+            continue
+        }
+        let rel = match r.roll(9) {
+            0 => r.pick([":dir(rtl)", ":focus-within", ":empty"])
+            1 => ":has(${r.pick(["", "> ", "+ ", "~ "])}${r.pick([":focus", ":checked", ":empty", ":first-child", ":not(.a)", "* + .b"])})"
+            _ => ":has(${r.pick(["", "", "> ", "+ ", "~ "])}${r.pick(names)}${r.pick(["", "", ".a", " .b", " + i", " ~ .c"])})"
+        }
+        out.push("$one$rel${r.pick(["", "", " i", " + b", " ~ .a"])} { ${["width", "height", "order", "font-size"][k % 4]}:${k + 10}${if k % 4 == 2 { "" } else { "px" }} }\n")
+    }
+    out
+}
+priv fn rand_block(mut r: Dice) -> str {
+    let n = 1 + r.roll(9)
+    r.pick(["width:${n}px", "color:rgb($n,0,0)", "--v:$n", "height:var(--v)", "margin-left:${n}em", "font-size:${10 + n}px", "padding-left:${n}cqw", "opacity:calc(sibling-index() / 9)", "order:$n !important", "--v:attr(y)", "content:attr(x)", "width:1.5rem", "width:inherit", "opacity:inherit", "display:flex", "display:inherit", "text-decoration:underline"])
+}
+priv fn rand_sheet(mut r: Dice, shadow: bool) -> str {
+    let out = if r.roll(2) == 0 { ".c { container-type:inline-size }" } else { "" }
+    if !shadow && r.roll(3) == 0 {
+        out.push(r.pick(["@property --v { syntax:'<number>'; inherits:true; initial-value:0 }", "@property --v { syntax:'<number>'; inherits:false; initial-value:7 }", "@property --w { syntax:'<length>'; inherits:true; initial-value:2px }"]))
+        out.push("i { --w:1em } .a { width:var(--w) }")
+    }
+    for _k in 0..4 + r.roll(8) {
+        let sel = rand_selector(mut r, 0)
+        if shadow && r.roll(3) == 0 {
+            sel = r.pick([":host(.a)", ":host", ":host(.b) i", ":host-context(.d) b", "::slotted(.a)", "::slotted(i)", "slot:has-slotted", ".a::slotted(*)", ":host(:focus-within) i", ":host(:has(.b)) i"])
+        }
+        if r.roll(6) == 0 { sel.push(r.pick(["::before", "::after", "::part(z)"])) }
+        let block = rand_block(mut r)
+        if sel.contains("::before") && !block.contains("content") { block.push(";content:'x'") }
+        let rule = "$sel { $block }\n"
+        out.push(match r.roll(9) {
+            0 => "@container (min-width:30px) { $rule }"
+            1 => "@container style(--v:3) { $rule }"
+            2 => "@scope (${rand_selector(mut r, 1)}) to (${rand_selector(mut r, 1)}) { $rule }"
+            _ => move rule
+        })
+    }
+    out
+}
+
+priv fn rand_node(mut r: Dice, mut d: dom.Document, mut made: Vec<base.NodeId>) -> base.NodeId {
+    if r.roll(5) == 0 { return d.create_text(r.pick(["", "x", "\u{5d0}\u{5d1}"])) }
+    let n = d.create_element(r.pick(["i", "b", "i", "b", "input", "slot", "x-y", "details", "table", "td"]))
+    for _k in 0..r.roll(3) { rand_attr(mut r, mut d, n) }
+    made.push(n)
+    n
+}
+priv fn rand_attr(mut r: Dice, mut d: dom.Document, n: base.NodeId) {
+    let k = r.pick(["class", "class", "class", "class", "class", "class", "class", "class", "dir", "id", "style", "x", "y", "disabled", "checked", "type", "dir", "lang", "slot", "part", "required", "placeholder", "value", "href", "open", "open", "name", "cellpadding"])
+    let a = d.atoms.intern(k)
+    let v = match k {
+        "class" => r.pick(["", "a", "b", "c", "a b", "b c", "a d", "a c"])
+        "id" => r.pick(["p", "q", "r"])
+        "style" => r.pick(["", "--v:3", "--v:4;color:red", "width:9px", "container-type:inline-size", "font-size:20px", "opacity:0.5", "opacity:0.25;transform:scale(2)", "transform:none", "display:flex", "display:none", "--w:1;opacity:0.5", "--w:1", "margin-left:calc(sibling-count() * 1px)"])
+        "type" => r.pick(["checkbox", "number", "text"])
+        "dir" => r.pick(["auto", "auto", "rtl", "ltr", ""])
+        "lang" => r.pick(["fr", "de"])
+        "slot" | "name" => r.pick(["", "s"])
+        "part" => "z"
+        _ => r.pick(["1", "q r", ""])
+    }
+    if r.roll(4) == 0 { d.remove_attr(n, a, .None) } else { d.set_attr(n, a, v) }
+}
+/// Whether `n` has `to` in it, shadow trees included: a move there would make a circle.
+priv fn holds(d: dom.Document, n: base.NodeId, to: base.NodeId) -> bool {
+    let at = to
+    loop {
+        if d.is_inclusive_ancestor(n, at) { return true }
+        at = d.at(d.root_of(at)).host
+        if at.is_none() { return false }
+    }
+}
+priv fn rand_edit(mut r: Dice, mut d: dom.Document, mut made: Vec<base.NodeId>) {
+    let n = made[r.roll(made.len())]
+    match r.roll(14) {
+        0 | 1 | 2 | 3 | 4 => rand_attr(mut r, mut d, n)
+        5 | 6 => {
+            let c = rand_node(mut r, mut d, mut made)
+            let first = d.at(n).first
+            d.insert(n, c, first)
+        }
+        7 | 8 => {
+            // Move a node with everything in it.
+            let to = made[r.roll(made.len())]
+            if n == made[0] || holds(d, n, to) { return }
+            if d.at(to).shadow.is_some() && r.roll(2) == 0 { to = d.at(to).shadow }
+            if d.at(n).parent.is_some() { d.remove(n) }
+            let before = d.at(to).first
+            if before.is_some() && r.roll(2) == 0 { before = d.at(before).next }
+            d.insert(to, n, before)
+        }
+        9 => if n != made[0] && d.at(n).parent.is_some() { d.remove(n) }
+        10 => {
+            let bit = [dom.F_FOCUS, dom.F_HOVER, dom.F_CHECKED | dom.F_CHECKED_DIRTY, dom.F_CUSTOM_DEFINED][r.roll(4)]
+            d.nodes[n.ix].flags ^= bit
+            d.note_state(n)
+        }
+        12 | 13 => {
+            // Text, then another child of the same list: of a host if there is one, whose slots look at that.
+            for x in made { if d.at(x).shadow.is_some() && d.is_connected(x) && r.roll(4) != 0 { n = x } }
+            let text = d.at(n).first
+            while text.is_some() && !(d.at(text).kind is .Text) { text = d.at(text).next }
+            if text.is_some() { d.set_text(text, r.pick(["", "y", "z"])) }
+            let c = d.at(n).first
+            while c.is_some() && !(d.at(c).kind is .Element) { c = d.at(c).next }
+            if c.is_some() && r.roll(2) == 0 { d.remove(c); return }
+            let more = rand_node(mut r, mut d, mut made)
+            if d.at(more).kind is .Element && r.roll(2) == 0 { d.set_attr(more, base.atom.SLOT, "s") }
+            d.append(n, more)
+        }
+        _ => {
+            let c = d.at(n).first
+            if c.is_some() && d.at(c).kind is .Text { d.set_text(c, r.pick(["", "y", "\u{5d0}"])) }
+        }
+    }
+}
+
+priv fn first_difference(d: dom.Document, a: Styles, b: Styles) -> str {
+    let own = ["width", "color", "--v", "height", "margin-left", "font-size", "padding-left", "opacity", "order", "direction", "container-type", "content", "display", "transform", "--w", "text-decoration", "content-visibility"]
+    for i in 0..d.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        for p in [Pseudo.None, Pseudo.Before, Pseudo.After] {
+            // Those that someone asked for don't count.
+            let x = if p is .None { style_id(a, n, p) } else { a.pseudos.lookup((n.ix, p)) ?? NO_STYLE }
+            let y = if p is .None { style_id(b, n, p) } else { b.pseudos.lookup((n.ix, p)) ?? NO_STYLE }
+            if x == NO_STYLE && y == NO_STYLE { continue }
+            if x == NO_STYLE || y == NO_STYLE { return "node $i: styled only ${if x == NO_STYLE { "from scratch" } else { "in part" }}" }
+            for name in own {
+                let v = computed_text(a, n, p, name)
+                let w = computed_text(b, n, p, name)
+                if v != w { return "node $i $name: '$v' in part, '$w' from scratch" }
+            }
+        }
+    }
+    let boxes: Set<u32> = Set.new()
+    for c in a.containers { if boxes.contains(c.ix) { return "container listed twice" }; boxes.insert(c.ix) }
+    if a.containers.len() != b.containers.len() { return "containers" }
+    for c in b.containers { if !boxes.contains(c.ix) { return "container ${c.ix}" } }
+    ""
+}
+priv fn dump(d: dom.Document, n: base.NodeId, depth: u32, mut out: str) {
+    if n.is_none() || depth > 30 { return }
+    out.push("\n")
+    for _k in 0..depth { out.push(" ") }
+    let el = d.at(n)
+    out.push("${n.ix} ${d.atoms.text(el.name)} f${el.flags}")
+    for a in el.attrs { out.push(" ${d.atoms.text(a.name)}='${a.value}'") }
+    if el.kind is .Text { out.push(" '${el.text}'") }
+    if el.shadow.is_some() { out.push(" #shadow"); dump(d, el.shadow, depth + 1, mut out); out.push(" /shadow") }
+    let c = el.first
+    while c.is_some() { dump(d, c, depth + 1, mut out); c = d.at(c).next }
+}
+
+test "a partial restyle gives what a whole pass gives" (seed: u64) {
+    let report = restyle_case(seed)
+    assert report == ""
+}
+
+/// What went wrong with this seed, with the sheet, the tree and the edits, or nothing.
+priv fn restyle_case(seed: u64) -> str {
+    let r = Dice { x: seed }
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root, html)
+    let made: Vec<base.NodeId> = [html]
+    for _k in 0..4 + r.roll(14) {
+        let c = rand_node(mut r, mut d, mut made)
+        let to = made[r.roll(made.len())]
+        if !holds(d, c, to) { d.append(to, c) }
+    }
+    let source = if seed % 2 == 0 { rand_sheet(mut r, false) } else { close_sheet(mut r) }
+    let sheets: Vec<Sheet> = [parse_sheet(source, "")]
+    let inner = ""
+    if r.roll(3) == 0 {
+        for _k in 0..1 + r.roll(2) {
+            let host = made[r.roll(made.len())]
+            if d.at(host).shadow.is_some() || host == html { continue }
+            let root = d.create_shadow(host, 0)
+            for _j in 0..1 + r.roll(4) {
+                let c = rand_node(mut r, mut d, mut made)
+                d.append(root, c)
+            }
+            let slotted = r.roll(2) == 0
+            if slotted {
+                // A slot that children of the host can come to, and a text beside those.
+                let slot = d.create_element("slot")
+                d.set_attr(slot, base.atom.NAME, "s")
+                made.push(slot)
+                d.append(root, slot)
+                let text = d.create_text("x")
+                d.append(host, text)
+            }
+            inner = rand_sheet(mut r, true)
+            if slotted { inner.push("slot:has-slotted { ${r.pick(["width:41px", "height:42px", "order:43"])} }\n") }
+            let sh = parse_sheet(inner, "")
+            sh.in_tree(root)
+            sheets.push(move sh)
+        }
+    }
+    // More of them, that come and go.
+    for _k in 0..r.roll(3) {
+        let text = match r.roll(5) { 0 => close_sheet(mut r), 1 => r.pick(["@layer l { .a { width:3px } } .b { height:3px }", "@layer m { .a { width:4px } i { order:5 } }", "@layer m, l;", "@layer { .a { width:5px } }", "@layer l.k { i { width:6px } }"]), _ => "${rand_compound(mut r, 1)} { ${rand_block(mut r)} }" }
+        source.push("\nEXTRA $text")
+        sheets.push(parse_sheet(text, ""))
+    }
+    for i in 0..sheets.len() { sheets[i].edition = i + 1 }
+    let e = Engine.new(Media {})
+    e.discover_shadow_styles = false
+    e.always_sweep = seed / 2 % 2 == 0
+    e.set_sheets(sheets.clone())
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    for _round in 0..16 {
+        let before = d.version
+        let old = ""
+        let steps = ""
+        dump(d, d.root, 0, mut old)
+        for _k in 0..1 + r.roll(5) * r.roll(2) { rand_edit(mut r, mut d, mut made) }
+        if !st.containers.is_empty() && r.roll(2) == 0 {
+            let sizes: Map<u32, base.Size> = Map.new()
+            for c in st.containers { sizes.insert(c.ix, base.Size { w: (r.roll(3) * 20).to_f32(), h: 10.0 }) }
+            // Layout measures styles that are up to date.
+            e.restyle(mut d, mut st)
+            steps.push(" sizes")
+            if e.feedback(move sizes) { e.restyle_sized(mut d, mut st) }
+        } else if !e.unchanged(d, mut st) { steps.push(" restyle"); e.restyle(mut d, mut st) } else { steps.push(" unchanged") }
+        if r.roll(3) == 0 {
+            let some: Vec<Sheet> = []
+            for sh in sheets { if r.roll(4) != 0 { some.push(sh.clone()) } }
+            if some.len() > 1 && r.roll(6) == 0 { let x = some[0].clone(); some[0] = some[1].clone(); some[1] = move x }
+            steps.push(" sheets")
+            e.set_sheets(move some)
+            if r.roll(2) == 0 { d.changes.clear(); rand_edit(mut r, mut d, mut made) }
+            e.restyle(mut d, mut st)
+        }
+        if r.roll(4) == 0 {
+            // A frame of an animation on one element, or its end.
+            let n = made[r.roll(made.len())]
+            let list: Vec<AnimSample> = []
+            if r.roll(4) != 0 {
+                let decls = Decls.parse(r.pick(["opacity:0.3", "transform:scale(3)", "color:blue", "width:31px", "font-size:31px", "font-size:5px", "--v:3"]))
+                let last = decls.clone()
+                list.push(AnimSample { frames: [AnimFrame { offset: 0.0, decls: move decls }, AnimFrame { offset: 1.0, decls: move last }], progress: 0.5 })
+            }
+            steps.push(" frame ${n.ix}:${list.len()}")
+            let whose = [Pseudo.None, Pseudo.None, Pseudo.Before, Pseudo.After][r.roll(4)]
+            e.set_samples(n, whose, move list)
+            e.restyle_nodes(mut d, mut st, [n])
+            if r.roll(2) == 0 {
+                // The next frame.
+                let decls = Decls.parse(r.pick(["opacity:0.6", "font-size:33px", "color:green"]))
+                e.set_samples(n, whose, [AnimSample { frames: [AnimFrame { offset: 0.0, decls: decls.clone() }, AnimFrame { offset: 1.0, decls: move decls }], progress: 0.5 }])
+                e.restyle_nodes(mut d, mut st, [n])
+            }
+        }
+        let fresh = e.style_all(mut d)
+        let why = first_difference(d, st, fresh)
+        if why != "" {
+            let now = ""
+            dump(d, d.root, 0, mut now)
+            let log = ""
+            for c in d.changes { log.push(match c {
+                .Attr { target, name, .. } => " attr ${target.ix}.${d.atoms.text(name)}"
+                .Children { target, added, removed, .. } => " kids ${target.ix}+${added.len()}-${removed.len()}"
+                .Text { target, .. } => " text ${target.ix}"
+                .State { target,.. } => " state ${target.ix}"
+            }) }
+            return "$why\nversion $before\n$source\nSHADOW $inner\nBEFORE$old\nLOG$log\nSTEPS$steps\nAFTER$now"
+        }
+        // What was left out can be had, and asking changes nothing else.
+        e.every_pseudo = true
+        let full = e.style_all(mut d)
+        e.every_pseudo = false
+        for n in made {
+            if st.of_node[n.ix] == NO_STYLE { continue }
+            for p in [Pseudo.Before, Pseudo.After] {
+                let x = e.ask_pseudo(mut d, mut st, n, p)
+                let y = style_id(full, n, p)
+                if (x == NO_STYLE) != (y == NO_STYLE) { return "asked for a pseudo-element of ${n.ix}: ${x == NO_STYLE}\n$source\nSHADOW $inner" }
+                if x == NO_STYLE { continue }
+                for name in ["width", "color", "--v", "height", "content", "display", "font-size"] {
+                    if computed_text(st, n, p, name) != computed_text(full, n, p, name) { return "asked for $name of a pseudo-element of ${n.ix}\n$source\nSHADOW $inner" }
+                }
+            }
+        }
+        why = first_difference(d, st, fresh)
+        if why != "" { return "$why after asking\n$source\nSHADOW $inner" }
+        d.changes.clear()
+    }
+    ""
+}
+
+test "a change deep in a later sibling reaches the element that looks at it" {
+    let d = dom.Document.new()
+    let top = d.create_element("main")
+    let a = d.create_element("i")
+    let b = d.create_element("b")
+    let deep = d.create_element("p")
+    d.append(d.root, top)
+    d.append(top, a)
+    d.append(top, b)
+    d.append(b, deep)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("i:has(~ b .x) { width:7px } i:has(+ b [y]) { height:8px }", "")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let x = d.create_element("u")
+    d.set_attr(x, base.atom.CLASS, "x")
+    d.append(deep, x)
+    e.restyle(mut d, mut st)
+    assert computed_text(st, a, .None, "width") == "7px"
+    let y = d.atoms.intern("y")
+    d.set_attr(x, y, "")
+    e.restyle(mut d, mut st)
+    assert computed_text(st, a, .None, "height") == "8px"
+    d.remove(deep)
+    e.restyle(mut d, mut st)
+    assert computed_text(st, a, .None, "width") == "auto" && computed_text(st, a, .None, "height") == "auto"
+}
+
+test "a sheet that comes and goes restyles what it can match, and a new layer restyles all" {
+    let d = dom.Document.new()
+    let top = d.create_element("main")
+    let a = d.create_element("i")
+    let b = d.create_element("b")
+    d.append(d.root, top)
+    d.append(top, a)
+    d.append(top, b)
+    let one = parse_sheet("@layer q { i { width:1px } }", "")
+    let two = parse_sheet("@layer p { i { width:2px } }", "")
+    let early = parse_sheet("@layer p;", "")
+    let late = parse_sheet("b { color:red }", "")
+    one.edition = 1
+    two.edition = 2
+    early.edition = 3
+    late.edition = 4
+    let e = Engine.new(Media {})
+    e.set_sheets([one.clone(), two.clone()])
+    let st = e.style_all(mut d)
+    assert computed_text(st, a, .None, "width") == "2px"
+    let same = st.of_node[a.ix]
+    e.set_sheets([one.clone(), two.clone(), late.clone()])
+    e.restyle(mut d, mut st)
+    assert computed_text(st, b, .None, "color") == "rgb(255, 0, 0)" && st.of_node[a.ix] == same
+    e.set_sheets([early.clone(), one.clone(), two.clone()])
+    e.restyle(mut d, mut st)
+    assert computed_text(st, a, .None, "width") == "1px"
+    assert computed_text(st, b, .None, "color") == "rgb(0, 0, 0)"
+}
+
+test "rem in a shadow tree is the document's root" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    let host = d.create_element("div")
+    let p = d.create_element("p")
+    d.append(d.root, html)
+    d.append(html, host)
+    let root = d.create_shadow(host, 0)
+    d.append(root, p)
+    d.set_attr(html, base.atom.STYLE, "font-size:10px")
+    d.set_attr(host, base.atom.STYLE, "font-size:30px")
+    d.set_attr(p, base.atom.STYLE, "width:2rem")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    assert computed_text(st, p, .None, "width") == "20px"
+}
+
+test "a walk over everything keeps the styles that come from the same" {
+    let d = dom.Document.new()
+    let top = d.create_element("main")
+    let a = d.create_element("i")
+    let b = d.create_element("b")
+    d.append(d.root, top)
+    d.append(top, a)
+    d.append(top, b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet(":has(.x) b { width:7px } b { content:attr(x) }", "")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let (m, i, o, size) = (st.of_node[top.ix], st.of_node[a.ix], st.of_node[b.ix], st.pool.len())
+    d.set_attr(a, base.atom.CLASS, "x")
+    e.restyle(mut d, mut st)
+    assert st.of_node[top.ix] == m && st.of_node[a.ix] == i && st.of_node[b.ix] != o
+    assert st.pool.len() == size + 1
+    let x = d.atoms.intern("x")
+    d.set_attr(b, x, "new")
+    e.restyle(mut d, mut st)
+    assert computed_text(st, b, .None, "content") == "\"new\""
+}
+
+test "an attribute that means something to elements below restyles them" {
+    let d = dom.Document.new()
+    let top = d.create_element("fieldset")
+    let mid = d.create_element("div")
+    let leaf = d.create_element("input")
+    d.append(d.root, top)
+    d.append(top, mid)
+    d.append(mid, leaf)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    fieldset:not(.off) input { width:1px }
+    :is(.on div) > input { height:2px }
+    input:disabled { order:3 }
+    input:dir(rtl) { margin-left:4px }
+    input:lang(fr) { padding-left:5px }
+    ""","")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let steps: [(str, str, str, str, str)] = [
+        ("class", "off", "width", "1px", "auto"), ("class", "on", "height", "auto", "2px"), ("disabled", "", "order", "0", "3")
+        ("dir", "rtl", "margin-left", "0px", "4px"), ("lang", "fr", "padding-left", "2px", "5px")
+    ]
+    for s in steps {
+        let a = d.atoms.intern(s.0)
+        d.remove_attr(top, a, .None)
+        e.restyle(mut d, mut st)
+        assert computed_text(st, leaf, .None, s.2) == s.3
+        d.set_attr(top, a, s.1)
+        e.restyle(mut d, mut st)
+        assert computed_text(st, leaf, .None, s.2) == s.4
+    }
+}
+
+test "a frame of an animation and an inline write style one element, unless something inherits it" {
+    let d = dom.Document.new()
+    let top = d.create_element("div")
+    let a = d.create_element("i")
+    let b = d.create_element("b")
+    d.append(d.root, top)
+    d.append(top, a)
+    d.append(top, b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("b { opacity:inherit }", "")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    let kept = st.of_node[a.ix]
+    d.set_attr(top, base.atom.STYLE, "opacity:0.5")
+    e.restyle(mut d, mut st)
+    assert st.of_node[a.ix] == kept && computed_text(st, b, .None, "opacity") == "0.5"
+    d.set_attr(top, base.atom.STYLE, "color:red")
+    e.restyle(mut d, mut st)
+    assert computed_text(st, a, .None, "color") == "rgb(255, 0, 0)" && computed_text(st, b, .None, "opacity") == "1"
+}
+
+test "opening details and changing a table's cellpadding reach what is inside" {
+    let d = dom.Document.new()
+    let box = d.create_element("details")
+    let p = d.create_element("p")
+    let table = d.create_element("table")
+    let body = d.create_element("tbody")
+    let row = d.create_element("tr")
+    let cell = d.create_element("td")
+    d.append(d.root, box)
+    d.append(box, p)
+    d.append(d.root, table)
+    d.append(table, body)
+    d.append(body, row)
+    d.append(row, cell)
+    let e = Engine.new(Media {})
+    e.set_sheets([])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    assert computed_text(st, p, .None, "content-visibility") == "hidden"
+    let open = d.atoms.intern("open")
+    d.set_attr(box, open, "")
+    let pad = d.atoms.intern("cellpadding")
+    d.set_attr(table, pad, "7")
+    e.restyle(mut d, mut st)
+    assert computed_text(st, p, .None, "content-visibility") == "visible"
+    assert computed_text(st, cell, .None, "padding-left") == "7px"
+    d.remove_attr(box, open, .None)
+    d.set_attr(table, pad, "9")
+    e.restyle(mut d, mut st)
+    assert computed_text(st, p, .None, "content-visibility") == "hidden"
+    assert computed_text(st, cell, .None, "padding-left") == "9px"
+}
+
+test "a moved subtree is matched in its new place, all the way down" {
+    let d = dom.Document.new()
+    let top = d.create_element("main")
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    let x = d.create_element("p")
+    let leaf = d.create_element("i")
+    d.append(d.root, top)
+    d.append(top, a)
+    d.append(top, b)
+    d.append(a, x)
+    d.append(x, leaf)
+    d.set_attr(b, base.atom.CLASS, "b")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet(".b i { width:4px }", "")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    d.append(b, x)
+    e.restyle(mut d, mut st)
+    assert computed_text(st, leaf, .None, "width") == "4px"
+    d.append(a, x)
+    e.restyle(mut d, mut st)
+    assert computed_text(st, leaf, .None, "width") == "auto"
+}
+
+test "another font size of the root reaches every rem, past elements that inherit nothing of it" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    let a = d.create_element("div")
+    let b = d.create_element("p")
+    d.append(d.root, html)
+    d.append(html, a)
+    d.append(a, b)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("div { font-size:20px } p { width:2rem }", "")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    for px in [10u32, 30] {
+        d.set_attr(html, base.atom.STYLE, "font-size:${px}px")
+        e.restyle(mut d, mut st)
+        assert computed_text(st, b, .None, "width") == "${px * 2}px"
+    }
+    d.set_attr(a, base.atom.STYLE, "color:red")
+    e.restyle(mut d, mut st)
+    assert computed_text(st, b, .None, "width") == "60px"
+}
+
+test "a root variable written in place is not taken for the style from before" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    let a = d.create_element("p")
+    d.append(d.root, html)
+    d.append(html, a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("p { color:red }", "")])
+    let st = e.style_all(mut d)
+    d.log_mutations = true
+    for text in ["--w:1px", "--w:2px"] {
+        d.set_attr(html, base.atom.STYLE, text)
+        if !e.unchanged(d, mut st) { e.restyle(mut d, mut st) }
+        d.changes.clear()
+    }
+    d.remove_attr(html, base.atom.STYLE, .None)
+    if !e.unchanged(d, mut st) { e.restyle(mut d, mut st) }
+    assert computed_text(st, html, .None, "--w") == "" && computed_text(st, a, .None, "--w") == ""
+}
+
+test "answers of :has() kept for a whole tree are those of looking below each element" (seed: u64) {
+    let r = Dice { x: seed }
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root, html)
+    let made: Vec<base.NodeId> = [html]
+    for _k in 0..6 + r.roll(30) {
+        let c = rand_node(mut r, mut d, mut made)
+        let to = made[r.roll(made.len())]
+        if !holds(d, c, to) { d.append(to, c) }
+    }
+    let names = ["i", "b", ".a", ".b", ".c", "*", "[x]", ":empty", ":first-child", ":not(.a)"]
+    let arg = r.pick(names)
+    for _k in 0..r.roll(3) { arg.push(r.pick([" ", " > ", " + ", " ~ "])); arg.push(r.pick(names)) }
+    let one = "${r.pick(["", "", "i", ".a", "b:not(.b)"])}:has(${r.pick(["", "", "> ", "+ ", "~ "])}$arg)"
+    let text = "$one${r.pick(["", " i", " > *", " + b"])}"
+    // Never matches and costs what makes the answers worth keeping, then the one in question.
+    let list = parse_selector("$one:has(.nobody), $text")?
+    let kept = query(d, d.root, list, false)
+    let i = d.at(d.root).first
+    while i.is_some() {
+        let is = matches(d, i, list)
+        let where = "$text at ${i.ix}: "
+        assert "$where$is" == "$where${kept.contains(i)}"
+        i = d.next_in(i, d.root)
+    }
+}
+
+test "an element that changes its place takes along those inside of it, whatever has a name" {
+    // Who has a place: one with a name, one inside of something with a name, and one with nothing at all.
+    for rule in [".row:first-child .leaf", ".row:first-child *", ".list > :first-child .leaf", ".list > :first-child > *", "* > :first-child > .leaf", "* > :first-child > *"] {
+        let d = dom.Document.new()
+        let top = d.create_element("main")
+        let list = d.create_element("div")
+        let row = d.create_element("section")
+        let leaf = d.create_element("b")
+        d.append(d.root, top)
+        d.append(top, d.create_element("header"))
+        d.append(top, list)
+        d.append(list, row)
+        d.append(row, d.create_element("hr"))
+        d.append(row, leaf)
+        d.set_attr(list, base.atom.CLASS, "list")
+        d.set_attr(row, base.atom.CLASS, "row")
+        d.set_attr(leaf, base.atom.CLASS, "leaf")
+        let e = Engine.new(Media {})
+        e.set_sheets([parse_sheet("$rule { width:4px }", "")])
+        let st = e.style_all(mut d)
+        d.log_mutations = true
+        assert "$rule ${computed_text(st, leaf, .None, "width")}" == "$rule 4px"
+        let first = d.create_element("i")
+        d.insert(list, first, row)
+        e.restyle(mut d, mut st)
+        assert "$rule ${computed_text(st, leaf, .None, "width")}" == "$rule auto"
+        d.remove(first)
+        e.restyle(mut d, mut st)
+        assert "$rule ${computed_text(st, leaf, .None, "width")}" == "$rule 4px"
+    }
+}
+
+test "a query finds what matching every element finds" (seed: u64) {
+    let r = Dice { x: seed }
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root, html)
+    if r.roll(5) == 0 { d.quirks = .Yes }
+    let made: Vec<base.NodeId> = [html]
+    for _k in 0..6 + r.roll(20) {
+        let c = rand_node(mut r, mut d, mut made)
+        let to = made[r.roll(made.len())]
+        if !holds(d, c, to) { d.append(to, c) }
+    }
+    let text = "${rand_selector(mut r, 0)}, ${r.pick(["I", ".A", ".nobody", "[X]", "#p", "[class~=b]", "b::before", "*"])}"
+    let list = parse_selector(text)?
+    let kept = query(d, d.root, list, false)
+    let one = query(d, d.root, list, true)
+    let i = d.at(d.root).first
+    let n: u64 = 0
+    while i.is_some() {
+        let is = matches(d, i, list)
+        let where = "$text at ${i.ix}: "
+        assert "$where$is" == "$where${kept.contains(i)}"
+        if is && n == 0 { assert one.len() == 1 && one[0] == i }
+        if is { n += 1 }
+        i = d.next_in(i, d.root)
+    }
+    assert kept.len() == n && (n != 0 || one.is_empty())
+}

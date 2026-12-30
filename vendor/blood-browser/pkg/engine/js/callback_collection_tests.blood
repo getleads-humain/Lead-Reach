@@ -1,0 +1,83 @@
+namespace js
+
+// Leave a 16 MiB hole before a live list so the next callback can reuse
+// a large run even if the collector trims the end of the heap.
+priv fn free_callback_run(mut rt: Runtime) {
+    let _ = rt.new_list(2_097_151)
+    let tail = rt.new_list(32_767)
+    let _ = rt.root(Value.cell(tail))
+    rt.collect()
+}
+
+test "a short callback borrowing a large run does not collect on return" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    free_callback_run(mut rt)
+    let before = rt.gc_count
+    rt.no_gc += 1
+    let previous = enter(mut rt)
+    let _ = rt.new_list(1_023)
+    last_chance(mut rt, UNDEFINED)
+    leave(mut rt, previous)
+    rt.no_gc -= 1
+    rt.tidy()
+    assert rt.gc_count == before
+}
+
+test "eight MiB allocated in one callback still collects on return" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    free_callback_run(mut rt)
+    let before = rt.gc_count
+    rt.no_gc += 1
+    let previous = enter(mut rt)
+    let _ = rt.new_list(1_048_575)
+    last_chance(mut rt, UNDEFINED)
+    assert rt.gc_count == before + 1
+    leave(mut rt, previous)
+    rt.no_gc -= 1
+    rt.tidy()
+    assert rt.gc_count == before + 1
+}
+
+test "small allocations add up across callbacks at the next safe collection" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    free_callback_run(mut rt)
+    let before = rt.gc_count
+    for i in 0..8 {
+        rt.no_gc += 1
+        let previous = enter(mut rt)
+        // One MiB per callback, mostly from the current bump range.
+        for _ in 0..1024 { let _ = rt.new_list(127) }
+        last_chance(mut rt, UNDEFINED)
+        leave(mut rt, previous)
+        rt.safepoint()
+        assert rt.gc_count == before
+        rt.no_gc -= 1
+        rt.safepoint()
+        if i < 7 { assert rt.gc_count == before }
+    }
+    assert rt.gc_count == before + 1
+}
+
+test "a young collection in a later callback keeps earlier work in the count" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    free_callback_run(mut rt)
+    let before = rt.gc_count
+    for i in 0..3 {
+        rt.no_gc += 1
+        let previous = enter(mut rt)
+        // Four MiB each. Only the middle callback's cells can be swept
+        // while its native caller waits.
+        let _ = rt.new_list(524_287)
+        if i == 1 { rt.want_gc(); rt.safepoint() }
+        last_chance(mut rt, UNDEFINED)
+        leave(mut rt, previous)
+        rt.no_gc -= 1
+        rt.tidy()
+        if i == 1 { assert rt.gc_count == before + 1 }
+    }
+    assert rt.gc_count == before + 2
+}

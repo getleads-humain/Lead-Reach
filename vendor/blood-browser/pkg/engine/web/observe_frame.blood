@@ -1,0 +1,248 @@
+/// One frame of a document, in the order of the HTML standard: scroll events, media queries,
+/// animations, `requestAnimationFrame` callbacks, then styles, layout and the observers.
+///
+/// Frames cost nothing on a page that doesn't need them: one is asked for only when something here
+/// has work, by `after_task` at the end of each task.
+namespace web
+
+/// The number of the frame itself among animation callbacks, whose handles start at 1.
+const FRAME_ONLY: u32 = 0
+
+/// What the last frame of a document saw.
+pub struct FrameWork {
+    pub size: base.Size
+    pub media: css.Media
+    /// `Document.version` and `Cssom.moves` the observers last measured.
+    pub version: u64 = 0
+    pub moves: u64 = 0
+    /// Something was observed since.
+    pub fresh: bool = false
+}
+@derive(Copy, Eq)
+pub enum WatchKind { Resize, Intersection }
+/// An observer with targets. It stays alive though no script holds it.
+@derive(Copy)
+pub struct Watcher { pub doc: u32, pub kind: WatchKind, pub handle: Handle, pub keep: js.Root }
+
+/// Ask for a frame of the current document `ms` from now, unless one is due by then.
+pub fn Host.request_frame(mut h: Host, ms: f64) {
+    let t = h.page_now()
+    let wait = (std.num.clamp(ms, 0.0, 1.0e9) * 1000000.0).to_u64()
+    let to = t + wait
+    let at = if ms <= 0.0 { frame_slot(h, t) } else { to + h.o.frame_ns - (to - std.num.min(to, h.scheduler.epoch)) % h.o.frame_ns }
+    let doc = h.at
+    // Nobody watches a screen here. While scripts keep changing a large page,
+    // a frame that only checks styles and observers could take longer than the
+    // scripts between two of them, so a costly one is followed by a pause of
+    // four times its length. Callbacks the page asked for have their own alarm.
+    if h.scheduler.virtual_ns == 0 && ms <= 0.0 && h.scheduler.frames.lookup(doc) is .Some(last) && last.1 > FRAME_NS / 2 {
+        at = std.num.max(at,last.0 + std.num.min(last.1 * 4,250_000_000))
+    }
+    for a in h.scheduler.alarms { if a.doc == doc && a.kind is .Animation && a.at <= at { return } }
+    h.scheduler.alarms.retain { a => !(a.doc == doc && a.kind is .Animation && a.handle == FRAME_ONLY) }
+    h.scheduler.alarms.push(Alarm { doc, kind: .Animation, handle: FRAME_ONLY, at, rank: if at < t { t } else { 0 }, interval: 0 })
+}
+
+priv fn watched(h: Host) -> bool {
+    for w in h.cssom.watchers { if w.doc == h.at { return true } }
+    false
+}
+priv fn frame_state(mut h: Host) {
+    let doc = h.at
+    if h.cssom.frames.contains(doc) { return }
+    h.cssom.frames.insert(doc, FrameWork { size: h.view.size, media: h.view.css.media })
+}
+/// Whether something waits for the next frame. This and what it asks take the runtime, not the host: the
+/// answer is in the slots and listeners of the document's realm, which `Page.host` doesn't have between
+/// tasks. What has to be done by then is in `Host.scheduler`: `after_task` asked for it.
+priv fn frame_due(rt: js.Runtime) -> bool {
+    let h: view Host = rt.host
+    for s in h.cssom.scrolled { if s.0 == h.at { return true } }
+    if smooth_due(h) || fonts_due(rt) || motion_waits(rt) || frames_wait(h) { return true }
+    let .Some(f) = h.cssom.frames.get_view(h.at) else { return false }
+    if f.size != h.view.size || f.media != h.view.css.media { return true }
+    if !watched(h) { return false }
+    f.fresh || f.version != h.doc.version || f.moves != h.cssom.moves || h.view.layout_dirty || h.view.sheets_dirty
+}
+/// A change of style could start or end a transition or animation, and no script has read styles since.
+priv fn motion_waits(rt: js.Runtime) -> bool {
+    let h: view Host = rt.host
+    if h.view.styled { return (h.view.styles.motion != 0 || !h.cssom.anims.is_empty()) && (h.view.styles.version != h.doc.version || h.view.sheets_dirty) }
+    // Nobody asked for styles yet, but somebody waits for what they start.
+    !(h.view.phase is .Loading) && (hears_motion(h.doc) || h.events.hears("animationstart") || h.events.hears("animationend") || h.events.hears("transitionend"))
+}
+/// Frames inside this document may have to be another size.
+priv fn frames_wait(h: Host) -> bool {
+    if h.view.frames.is_empty() { return false }
+    let .Some(f) = h.cssom.frames.get_view(h.at) else { return true }
+    f.version != h.doc.version
+}
+/// Give inner documents their size, and a frame of their own when it's a new one.
+priv fn resize_frames(mut h: Host) {
+    if h.view.frames.is_empty() { return }
+    h.ensure_layout()
+    let list: Vec<u32> = []
+    h.view.frames.for_each { _, d => list.push(d) }
+    let before: Vec<base.Size> = []
+    for d in list { h.view_at(d) { mut v => before.push(v.size) } }
+    h.size_frames()
+    let me = h.at
+    for i in 0..list.len() {
+        h.enter(list[i])
+        if h.view.size != before[i] && h.view.scripts.realm != NO_SLOT {
+            if !h.cssom.frames.contains(list[i]) { h.cssom.frames.insert(list[i], FrameWork { size: before[i], media: h.view.css.media }) }
+            h.request_frame(0.0)
+        }
+        h.enter(me)
+    }
+}
+/// At the end of every task of a document with scripts.
+pub fn after_task(mut rt: js.Runtime) {
+    // Deactivate IndexedDB transactions after the microtask checkpoint.
+    rt.host.platform.realm.idb_turn = rt.host.platform.realm.idb_turn.wrapping_add(1)
+    // Nobody read styles for a long time: a whole pass will be cheaper than this list.
+    if rt.host.doc.changes.len() > 4096 { rt.host.doc.log_restyle() }
+    // A native that noted an image without a microtask to follow.
+    if !rt.host.view.undecided.is_empty() { rt.host.decide_images() }
+    ask_frame(mut rt)
+}
+/// Ask for a frame of the current document if something there waits for one. Also when a script of another
+/// document has been in this one: no task of its own ends then.
+pub fn ask_frame(mut rt: js.Runtime) {
+    if focus_dirty(rt.host) || frame_due(rt) { rt.host.request_frame(0.0); return }
+    if rt.host.cssom.anims.is_empty() { return }
+    if motion_due(rt) is .Some(ms) { rt.host.request_frame(ms) }
+}
+
+/// Animation callbacks that are due with this one, in the order they were asked for.
+priv fn frame_handles(mut h: Host, doc: u32, at: u64, first: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if first != FRAME_ONLY { out.push(first) }
+    for a in h.scheduler.alarms {
+        if a.doc == doc && a.kind is .Animation && a.at <= at && a.handle != FRAME_ONLY { out.push(a.handle) }
+    }
+    h.scheduler.alarms.retain { a => !(a.doc == doc && a.kind is .Animation && a.at <= at) }
+    out
+}
+
+priv fn settle(mut rt: js.Runtime) {
+    timed_jobs(mut rt) catch { js.Throw { v } => report_event_error(mut rt, v) }
+    event_rejections(mut rt)
+}
+
+pub fn run_frame(mut rt: js.Runtime, handles: [u32], stamp: f64) {
+    let began = now()
+    frame_state(mut rt.host)
+    if !rt.host.platform.realm.timing.painted {
+        if rt.host.platform.realm.timing.paint_at == 0.0 && has_content(rt.host.doc, rt.host.doc.root) { rt.host.platform.realm.timing.paint_at = elapsed_ms(rt.host) }
+        if !rt.host.slots.performance_observer.at.is_empty() { paint_entries(mut rt) }
+    }
+    if rt.host.platform.realm.timing.largest_wanted { largest_entry(mut rt) }
+    flush_autofocus(mut rt)
+    resize_events(mut rt)
+    smooth_step(mut rt, stamp)
+    scroll_events(mut rt)
+    media_events(mut rt)
+    motion_step(mut rt, stamp)
+    let called = now()
+    // Frame mechanics use the scheduler timestamp; callbacks receive the
+    // document performance timestamp exactly once at the JS boundary.
+    let callback_stamp = document_clock(rt.host, stamp)
+    for handle in handles {
+        timer_call(mut rt, .Animation, handle, callback_stamp) catch { js.Throw { v } => report_event_error(mut rt, v) }
+        settle(mut rt)
+    }
+    let calls = now() - called
+    if motion_waits(rt) {
+        rt.host.ensure_style()
+        flush_notes(mut rt)
+        settle(mut rt)
+    }
+    resize_frames(mut rt.host)
+    fonts_step(mut rt, false)
+    wake_sections(mut rt.host)
+    // A layout restores scroll offsets and bumps moves, even when the only
+    // change was sampling an animation. Record the layout we actually measure,
+    // or a watcher requests another frame just for that bump, forever.
+    if watched(rt.host) { rt.host.layout_for("observers") }
+    // Consume this frame's dirtiness before any observer callbacks. A
+    // callback may mutate the tree or observe a new target, even without
+    // changing layout. after_task must then schedule another frame.
+    let doc = rt.host.at
+    let version = rt.host.doc.version
+    let moves = rt.host.cssom.moves
+    if rt.host.cssom.frames.remove(doc) is .Some(f) {
+        rt.host.cssom.frames.insert(doc, FrameWork { version, moves, fresh: false, size: f.size, media: f.media })
+    }
+    if watched(rt.host) {
+        resize_step(mut rt)
+    }
+    // What this frame plays or pauses counts from it. Were it to begin with the next one, it would be seen twice where
+    // it starts, like something that stands still.
+    begin_pending(mut rt.host, false)
+    flush_notes(mut rt)
+    if watched(rt.host) { intersection_step(mut rt, stamp) }
+    settle(mut rt)
+    focus_fixup(mut rt)
+    let end = now()
+    rt.host.scheduler.frames.insert(rt.host.at,(end,(end - began).saturating_sub(calls)))
+}
+
+priv fn resize_events(mut rt: js.Runtime) {
+    let doc = rt.host.at
+    let size = rt.host.view.size
+    let old = rt.host.cssom.frames.get_view(doc)
+    let changed = if old is .Some(f) { f.size != size } else { false }
+    if !changed { return }
+    let media = if old is .Some(f) { f.media } else { rt.host.view.css.media }
+    rt.host.cssom.frames.insert(doc, FrameWork { size, media, fresh: true })
+    let _ = fire_event(mut rt, WINDOW, "resize", false, false, false)
+    settle(mut rt)
+}
+/// The document gets a bubbling event for the viewport, an element one that doesn't bubble.
+priv fn scroll_events(mut rt: js.Runtime) {
+    let doc = rt.host.at
+    let mine: Vec<base.NodeId> = []
+    for s in rt.host.cssom.scrolled { if s.0 == doc { mine.push(s.1) } }
+    if mine.is_empty() { return }
+    rt.host.cssom.scrolled.retain { s => s.0 != doc }
+    for name in ["scroll", "scrollend"] {
+        for n in mine {
+            if name == "scrollend" && still_moving(rt.host, n) { continue }
+            let to = node_target(rt.host.doc, n)
+            let _ = fire_event(mut rt, to, name, n == rt.host.doc.root, false, false)
+            settle(mut rt)
+        }
+    }
+}
+
+/// Keep an observer with targets alive and in the list, or let it go.
+pub fn watch(mut rt: js.Runtime, kind: WatchKind, handle: Handle, on: bool) {
+    let doc = rt.host.at
+    let at: Option<u64> = .None
+    for i in 0..rt.host.cssom.watchers.len() {
+        let w = rt.host.cssom.watchers[i]
+        if w.doc == doc && w.kind == kind && w.handle == handle { at = .Some(i) }
+    }
+    if at is .Some(i) {
+        if on { return }
+        let keep = rt.host.cssom.watchers[i].keep
+        rt.unroot(keep)
+        let _ = try rt.host.cssom.watchers.remove(i)
+        return
+    }
+    if !on { return }
+    let v = if kind is .Resize { wrap_resize_observer(mut rt, handle) } else { wrap_intersection_observer(mut rt, handle) }
+    let keep = rt.root(v)
+    rt.host.cssom.watchers.push(Watcher { doc, kind, handle, keep })
+}
+priv fn observed(mut rt: js.Runtime) {
+    frame_state(mut rt.host)
+    let doc = rt.host.at
+    if rt.host.cssom.frames.remove(doc) is .Some(f) { rt.host.cssom.frames.insert(doc, FrameWork { version: f.version, moves: f.moves, size: f.size, media: f.media, fresh: true }) }
+}
+priv fn watchers_of(h: Host, kind: WatchKind) -> Vec<Handle> {
+    let out: Vec<Handle> = []
+    for w in h.cssom.watchers { if w.doc == h.at && w.kind == kind { out.push(w.handle) } }
+    out
+}

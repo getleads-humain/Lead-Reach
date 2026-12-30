@@ -1,0 +1,239 @@
+namespace css
+
+priv fn grid_template(s: Src, mut out: Vec<Field>, mut i: u32, z: u32) -> Option<bool> {
+    if i + 1 == z && tok_is(s, i, "none") { i = z; return .Some(true) }
+    let slash = i
+    let strings = false
+    while slash < z && !is_delim(s, slash, '/') {
+        if s.toks[slash].kind is .Str { strings = true }
+        slash = skip_one(s, slash, z)
+    }
+    if strings {
+        let areas: Vec<Val> = []
+        let tracks: Vec<Val> = []
+        while i < slash {
+            if s.toks[i].kind is .LBrk {
+                tracks.push(.Names(line_names(s, mut i, slash)?))
+            } else if s.toks[i].kind is .Str {
+                areas.push(.Str(tok_text(s, i)))
+                i += 1
+                skip_ws(s, mut i, slash)
+                if i < slash && !(s.toks[i].kind is .LBrk | .Str) {
+                    tracks.push(track_size(s, mut i, slash, 0)?)
+                } else { tracks.push(.Kw(kw.AUTO)) }
+            } else { return .None }
+            skip_ws(s, mut i, slash)
+        }
+        out[0].v = .Seq(move tracks)
+        out[2].v = .Seq(move areas)
+        if slash == z { return .Some(true) }
+    }
+    if slash >= z { return .None }
+    for j in 0..2 {
+        if j == 0 && strings { continue }
+        if j == 1 { i = slash + 1 }
+        let end = if j == 0 { slash } else { z }
+        skip_ws(s, mut i, end)
+        if i >= end { return .None }
+        if out.len() == 6 && (tok_is(s, i, "auto-flow") || tok_is(s, i, "dense")) {
+            let flow = false
+            let dense = false
+            while i < end && s.toks[i].kind is .Ident {
+                if tok_is(s, i, "auto-flow") { flow = true }
+                else if tok_is(s, i, "dense") { dense = true }
+                else { break }
+                i += 1
+                skip_ws(s, mut i, end)
+            }
+            if !flow || !(out[3].v is .Global(_)) { return .None }
+            let axis = if j == 0 { kw.ROW } else { kw.COLUMN }
+            out[3].v = if dense { .Seq([.Kw(axis), .Kw(kw.DENSE)]) } else { .Kw(axis) }
+            if i < end { out[j + 4].v = parse_longhand(s, out[j + 4].id, i, end)? }
+        } else { out[j].v = parse_longhand(s, out[j].id, i, end)? }
+        i = end
+    }
+    .Some(true)
+}
+
+priv fn synthesize(s: Src, mut out: Vec<Field>, mut i: u32, z: u32) -> Option<bool> {
+    for f in mut out { f.v = .Kw(kw.NONE) }
+    if i + 1 == z && tok_is(s, i, "none") { i = z; return .Some(true) }
+    while i < z {
+        let j: u64 = if tok_is(s, i, "weight") { 0 } else if tok_is(s, i, "style") { 1 } else if tok_is(s, i, "small-caps") { 2 } else { return .None }
+        if out[j].v is .Kw(kw.AUTO) { return .None }
+        out[j].v = .Kw(kw.AUTO)
+        i += 1
+        skip_ws(s, mut i, z)
+    }
+    .Some(true)
+}
+priv fn border_image(s: Src, mut out: Vec<Field>, mut i: u32, z: u32) -> Option<bool> {
+    while i < z {
+        let old = i
+        for j in [0u64, 1u64, 4u64] {
+            if !(out[j].v is .Global(_)) { continue }
+            if parse_part(s, out[j].id, mut i, z) is .Some(v) {
+                out[j].v = v.clone()
+                skip_ws(s, mut i, z)
+                if j == 1 {
+                    for k in 2..4 {
+                        if i >= z || !is_delim(s, i, '/') { break }
+                        i += 1
+                        skip_ws(s, mut i, z)
+                        if k == 2 && i < z && is_delim(s, i, '/') { continue }
+                        out[k].v = parse_part(s, out[k].id, mut i, z)?
+                        skip_ws(s, mut i, z)
+                    }
+                }
+                break
+            }
+        }
+        if i == old { return .None }
+    }
+    .Some(true)
+}
+priv fn slash_pairs(s: Src, mut out: Vec<Field>, mut i: u32, z: u32) -> Option<bool> {
+    for j in [0u64, 2u64] {
+        if j == 2 {
+            if i == z {
+                out[2].v = out[0].v.clone()
+                out[3].v = out[1].v.clone()
+                break
+            }
+            if !is_delim(s, i, '/') { return .None }
+            i += 1
+        }
+        out[j].v = parse_part(s, out[j].id, mut i, z)?
+        skip_ws(s, mut i, z)
+        if i < z && !is_delim(s, i, '/') { out[j + 1].v = parse_part(s, out[j + 1].id, mut i, z)? }
+        else { out[j + 1].v = out[j].v.clone() }
+        skip_ws(s, mut i, z)
+    }
+    .Some(true)
+}
+
+priv fn display_pair(s: Src, start: u32, stop: u32) -> Option<Val> {
+    let outer: u16 = 0
+    let inner: u16 = 0
+    let list = false
+    for i in start..stop {
+        if s.toks[i].kind is .Ws { continue }
+        if !(s.toks[i].kind is .Ident) { return .None }
+        let k = tok_kw(s, i)
+        match k {
+            kw.INLINE | kw.BLOCK if outer == 0 => outer = k
+            kw.FLOW | kw.FLOW_ROOT | kw.GRID | kw.FLEX | kw.TABLE | kw.RUBY if inner == 0 => inner = k
+            kw.LIST_ITEM if !list => list = true
+            _ => return .None
+        }
+    }
+    if list {
+        if inner != 0 && !(inner is kw.FLOW | kw.FLOW_ROOT) { return .None }
+        // A list item in the line keeps its place there; only its marker is missing.
+        if outer != kw.INLINE { return .Some(Val.Kw(kw.LIST_ITEM)) }
+    }
+    if outer == kw.BLOCK && inner == kw.RUBY { return .None }
+    if outer == kw.INLINE {
+        return .Some(Val.Kw(match inner {
+            kw.FLOW_ROOT => kw.INLINE_BLOCK
+            kw.TABLE => kw.INLINE_TABLE
+            kw.GRID => kw.INLINE_GRID
+            kw.FLEX => kw.INLINE_FLEX
+            kw.RUBY => kw.RUBY
+            _ => kw.INLINE
+        }))
+    }
+    .Some(Val.Kw(if inner == 0 || inner == kw.FLOW { kw.BLOCK } else { inner }))
+}
+
+priv fn font_variations(v: Val) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    if v is .Commas(xs) {
+        for x in xs {
+            if x is .Seq(pair) && pair.len() == 2 && pair[0] is .Str(tag) && tag.len() == 4 {
+                out.push((tag.clone(), scalar(pair[1])))
+            }
+        }
+    }
+    out
+}
+
+priv fn font_features(v: Val) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    if v is .Commas(xs) {
+        for x in xs {
+            if x is .Str(tag) && tag.len() == 4 { out.push((tag.clone(), 1)) }
+            if x is .Seq(pair) && pair.len() == 2 && pair[0] is .Str(tag) && tag.len() == 4 {
+                let setting: u32 = if key(pair[1]) == kw.ON { 1 } else { std.num.max(scalar(pair[1]), 0.0).to_u32() }
+                out.push((tag.clone(), setting))
+            }
+        }
+    }
+    out
+}
+/// The font features behind the keywords of a `font-variant-*` property take the place of those it had asked for.
+priv fn font_variant(mut out: Vec<(u16, str, u32)>, p: u16, v: Val) {
+    if !out.is_empty() { out.retain { x => x.0 != p } }
+    match v {
+        .Kw(k) => variant_tags(mut out, p, k)
+        .Seq(xs) => for x in xs { if x is .Kw(k) { variant_tags(mut out, p, k) } }
+        _ => {}
+    }
+}
+priv fn variant_tags(mut out: Vec<(u16, str, u32)>, p: u16, k: u16) {
+    let on: str = match k {
+        kw.LINING_NUMS => "lnum"
+        kw.OLDSTYLE_NUMS => "onum"
+        kw.PROPORTIONAL_NUMS => "pnum"
+        kw.TABULAR_NUMS => "tnum"
+        kw.DIAGONAL_FRACTIONS => "frac"
+        kw.STACKED_FRACTIONS => "afrc"
+        kw.ORDINAL => "ordn"
+        kw.SLASHED_ZERO => "zero"
+        kw.JIS78 => "jp78"
+        kw.JIS83 => "jp83"
+        kw.JIS90 => "jp90"
+        kw.JIS04 => "jp04"
+        kw.SIMPLIFIED => "smpl"
+        kw.TRADITIONAL => "trad"
+        kw.FULL_WIDTH => "fwid"
+        kw.PROPORTIONAL_WIDTH => "pwid"
+        kw.RUBY => "ruby"
+        kw.SUB => "subs"
+        kw.SUPER => "sups"
+        kw.HISTORICAL_FORMS => "hist"
+        kw.DISCRETIONARY_LIGATURES => "dlig"
+        kw.HISTORICAL_LIGATURES => "hlig"
+        _ => ""
+    }
+    if on != "" { out.push((p, on, 1)) }
+    if k == kw.NO_COMMON_LIGATURES { out.push((p, "liga", 0)); out.push((p, "clig", 0)) }
+    if k == kw.NO_CONTEXTUAL { out.push((p, "calt", 0)) }
+}
+priv fn stretch_value(v: Val) -> f32 {
+    match key(v) {
+        kw.ULTRA_CONDENSED => 50.0
+        kw.EXTRA_CONDENSED => 62.5
+        kw.CONDENSED => 75.0
+        kw.SEMI_CONDENSED => 87.5
+        kw.SEMI_EXPANDED => 112.5
+        kw.EXPANDED => 125.0
+        kw.EXTRA_EXPANDED => 150.0
+        kw.ULTRA_EXPANDED => 200.0
+        kw.NORMAL => 100.0
+        _ => scalar(v) * 100.0
+    }
+}
+priv fn list_type(mut st: Styles, v: Val) -> ListStyleType {
+    let id = st.strings.len().to_u32()
+    if v is .Str(s) { st.strings.push(s.clone()); return ListStyleType.Str(id) }
+    if v is .Ident(s) { st.strings.push(s.clone()); return ListStyleType.Custom(id) }
+    as_liststyletype(key(v))
+}
+priv fn alignment(v: Val) -> Align {
+    if v is .Seq(xs) && xs.len() >= 2 {
+        if key(xs[0]) == kw.LAST { return Align.LastBaseline }
+        return as_align(key(xs[xs.len() - 1]))
+    }
+    as_align(key(v))
+}

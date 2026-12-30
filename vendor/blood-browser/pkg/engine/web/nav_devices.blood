@@ -1,0 +1,150 @@
+/// What `navigator` says about devices and permissions. There are no devices, and nobody to ask, so each
+/// answers as Chrome does on a machine without them: scripts meet the case they were written for.
+namespace web
+
+// -- Cameras and microphones: getting one always fails, asking wrongly fails differently ----------
+pub fn Navigator_media_devices(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_MEDIA_DEVICES) }
+pub fn MediaDevices_enumerate_devices(mut rt: js.Runtime) -> js.Value { rt.new_array([]) }
+pub fn MediaDevices_get_supported_constraints(mut rt: js.Runtime) -> js.Value {
+    let o = rt.new_object()
+    for name in ["aspectRatio", "autoGainControl", "brightness", "channelCount", "colorTemperature", "contrast", "deviceId",
+        "displaySurface", "echoCancellation", "exposureCompensation", "exposureMode", "exposureTime", "facingMode", "focusDistance",
+        "focusMode", "frameRate", "groupId", "height", "iso", "latency", "noiseSuppression", "pan", "pointsOfInterest", "resizeMode",
+        "restrictOwnAudio", "sampleRate", "sampleSize", "saturation", "sharpness", "suppressLocalAudioPlayback", "tilt", "torch",
+        "voiceIsolation", "whiteBalanceMode", "width", "zoom"] { win_put(mut rt, o, name, js.TRUE) }
+    o
+}
+priv fn no_device(mut rt: js.Runtime) -> js.Throw { win_error(mut rt, "NotFoundError", "Requested device not found") }
+pub fn MediaDevices_get_user_media(mut rt: js.Runtime, constraints: MediaStreamConstraints) -> js.Value fails { js.Throw } {
+    if !rt.truthy(constraints.audio) && !rt.truthy(constraints.video) { fail rt.type_error("At least one of audio and video must be requested") }
+    fail no_device(mut rt)
+}
+/// Chrome asks the person, who isn't there: that would never settle.
+pub fn MediaDevices_get_display_media(mut rt: js.Runtime, options: DisplayMediaStreamOptions) -> js.Value fails { js.Throw } {
+    if !rt.truthy(options.audio) && !rt.truthy(options.video) { fail rt.type_error("either audio or video must be requested") }
+    fail win_error(mut rt, "NotAllowedError", "Permission denied")
+}
+pub fn Navigator_get_user_media(mut rt: js.Runtime, constraints: js.Value, done: js.Value, failed: js.Value) {
+    let e = no_device(mut rt)
+    win_job(mut rt, 5, [failed, e.v], 0)
+}
+pub fn Navigator_webkit_get_user_media(mut rt: js.Runtime, constraints: js.Value, done: js.Value, failed: js.Value) { Navigator_get_user_media(mut rt, constraints, done, failed) }
+
+// -- Credentials: there's no store, no authenticator and no identity provider ---------------------
+pub fn Navigator_credentials(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_CREDENTIALS_CONTAINER) }
+pub fn CredentialsContainer_get(mut rt: js.Runtime, options: js.Value) -> js.Value fails { js.Throw } {
+    if options.is_object() {
+        if !rt.get_str(options, "publicKey")?.is_undefined() { fail unattended(mut rt) }
+        let password = rt.get_str(options, "password")?
+        if rt.truthy(password) || !rt.get_str(options, "federated")?.is_undefined() { return js.NULL }
+    }
+    fail win_error(mut rt, "NotSupportedError", "No credential type was specified in the request.")
+}
+priv fn unattended(mut rt: js.Runtime) -> js.Throw {
+    win_error(mut rt, "NotAllowedError", "The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client.")
+}
+pub fn CredentialsContainer_create(mut rt: js.Runtime, options: js.Value) -> js.Value fails { js.Throw } {
+    if options.is_object() && !rt.get_str(options, "publicKey")?.is_undefined() { fail unattended(mut rt) }
+    fail win_error(mut rt, "NotSupportedError", "Only exactly one of 'password', 'federated', and 'publicKey' credential types are currently supported.")
+}
+pub fn CredentialsContainer_store(mut rt: js.Runtime, credential: js.Value) -> js.Value fails { js.Throw } {
+    fail win_error(mut rt, "NotSupportedError", "Store operation not supported for this credential type.")
+}
+pub fn CredentialsContainer_prevent_silent_access() -> js.Value { js.UNDEFINED }
+
+// -- Wake lock: the screen never sleeps -----------------------------------------------------------
+pub struct WakeLockSentinel { priv released: bool = false }
+pub fn Navigator_wake_lock(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_WAKE_LOCK) }
+pub fn WakeLock_request(mut rt: js.Runtime, kind: WakeLockType) -> js.Value {
+    let h = add_wake_lock_sentinel(mut rt, WakeLockSentinel {})
+    wrap_wake_lock_sentinel(mut rt, h)
+}
+pub fn WakeLockSentinel_released(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.wake_lock_sentinel.at[this.ix].released }
+pub fn WakeLockSentinel_type() -> WakeLockType { .Screen }
+pub fn WakeLockSentinel_release(mut rt: js.Runtime, this: Handle) -> js.Value {
+    if rt.host.slots.wake_lock_sentinel.at[this.ix].released { return js.UNDEFINED }
+    rt.host.slots.wake_lock_sentinel.at[this.ix].released = true
+    let _ = fire_event(mut rt, Ref { cls: CLS_WAKE_LOCK_SENTINEL, ix: this.ix }, "release", false, false, false)
+    js.UNDEFINED
+}
+
+// -- Sharing, badges, vibration, installed apps ---------------------------------------------------
+priv fn shareable(rt: js.Runtime, data: ShareData) -> bool {
+    if data.files is .Some(files) && !files.is_empty() {
+        for f in files {
+            let name = std.text.ascii_lower_str(File_name(rt, f))
+            for end in [".exe", ".dll", ".msi", ".bat", ".cmd", ".com", ".scr", ".sh", ".jar", ".js", ".apk", ".zip", ".dmg", ".lnk"] {
+                if name.ends_with(end) { return false }
+            }
+        }
+    } else if data.title is .None && data.text is .None && data.url is .None { return false }
+    if data.url is .Some(url) {
+        let .Some(full) = rt.host.resolve(url) else { return false }
+        return full.starts_with("https:") || full.starts_with("http:")
+    }
+    true
+}
+pub fn Navigator_can_share(mut rt: js.Runtime, data: ShareData) -> bool { shareable(rt, data) }
+pub fn Navigator_share(mut rt: js.Runtime, data: ShareData) -> js.Value fails { js.Throw } {
+    if !take_activation(mut rt.host) { fail win_error(mut rt, "NotAllowedError", "Failed to execute 'share' on 'Navigator': Must be handling a user gesture to perform a share request.") }
+    if !shareable(rt, data) { fail rt.type_error("No known share data fields supplied. If using only new fields (other than title, text and url), you must feature-detect them first.") }
+    // As if the person closed the dialog.
+    fail win_error(mut rt, "AbortError", "Share canceled")
+}
+pub fn Navigator_vibrate(pattern: VibratePattern) -> bool { false }
+pub fn Navigator_set_app_badge(contents: Option<u64>) -> js.Value { js.UNDEFINED }
+pub fn Navigator_clear_app_badge() -> js.Value { js.UNDEFINED }
+pub fn Navigator_get_installed_related_apps(mut rt: js.Runtime) -> js.Value { rt.new_array([]) }
+
+// -- Power, gamepads, the machine -----------------------------------------------------------------
+pub fn Navigator_get_battery(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    // The same promise every time.
+    if rt.host.platform.realm.battery is .Some(r) { return rt.rooted(r) }
+    let battery = win_object(mut rt, CLS_BATTERY_MANAGER)
+    let p = rt.promise_of(battery)?
+    rt.host.platform.realm.battery = .Some(rt.root(p))
+    p
+}
+pub fn BatteryManager_charging() -> bool { true }
+pub fn BatteryManager_charging_time() -> f64 { 0.0 }
+pub fn BatteryManager_discharging_time() -> f64 { std.f64.INFINITY }
+pub fn BatteryManager_level() -> f64 { 1.0 }
+pub fn Navigator_get_gamepads() -> Vec<js.Value> { [js.NULL, js.NULL, js.NULL, js.NULL] }
+pub fn Navigator_do_not_track() -> Option<str> { .None }
+/// Of a usual machine, not of this one: the standard wants it coarse so that it tells nothing.
+pub fn Navigator_device_memory() -> f64 { 8.0 }
+pub fn WorkerNavigator_device_memory() -> f64 { Navigator_device_memory() }
+pub fn Navigator_scheduling(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_SCHEDULING) }
+pub fn Scheduling_is_input_pending(options: IsInputPendingOptions) -> bool { false }
+
+pub fn NetworkInformation_downlink_max() -> f64 { std.f64.INFINITY }
+
+// -- What `webkitTemporaryStorage` told before `navigator.storage` ----------------------------------
+pub fn Navigator_webkit_temporary_storage(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_DEPRECATED_STORAGE_QUOTA) }
+pub fn Navigator_webkit_persistent_storage(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_DEPRECATED_STORAGE_QUOTA) }
+pub fn DeprecatedStorageQuota_query_usage_and_quota(mut rt: js.Runtime, done: js.Value, failed: js.Value) fails { js.Throw } {
+    let estimate = StorageManager_estimate(mut rt)
+    let usage = rt.get_str(estimate, "usage")?
+    let quota = rt.get_str(estimate, "quota")?
+    win_job(mut rt, 24, [done, usage, quota], 0)
+}
+pub fn DeprecatedStorageQuota_request_quota(mut rt: js.Runtime, bytes: u64, done: js.Value, failed: js.Value) {
+    if rt.is_callable(done) { win_job(mut rt, 5, [done, js.Value.uint(std.num.min(bytes, STORAGE_BYTES))], 0) }
+}
+
+// -- No plugins and no PDF viewer: the lists are there and empty ------------------------------------
+// `pdfViewerEnabled` false and empty lists go together (the HTML standard, "PDF viewing support"). Chrome has five
+// names for its viewer there: we show no PDF, and pages offer a link instead when told so.
+pub struct Plugin {}
+pub struct MimeType {}
+pub fn NavigatorPlugins_plugins(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_PLUGIN_ARRAY) }
+pub fn NavigatorPlugins_mime_types(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_MIME_TYPE_ARRAY) }
+pub fn PluginArray_refresh() {}
+pub fn PluginArray_length() -> u32 { 0 }
+pub fn PluginArray_item(index: u32) -> Handle { NO_HANDLE }
+pub fn PluginArray_named_item(name: str) -> Handle { NO_HANDLE }
+pub fn PluginArray_named_keys() -> Vec<str> { [] }
+pub fn MimeTypeArray_length() -> u32 { 0 }
+pub fn MimeTypeArray_item(index: u32) -> Handle { NO_HANDLE }
+pub fn MimeTypeArray_named_item(name: str) -> Handle { NO_HANDLE }
+pub fn MimeTypeArray_named_keys() -> Vec<str> { [] }

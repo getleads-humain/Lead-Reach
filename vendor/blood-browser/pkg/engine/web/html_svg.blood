@@ -1,0 +1,183 @@
+namespace web
+
+pub struct SVGAnimatedString { pub n: base.NodeId = base.NO_NODE, pub key: str = "class" }
+/// `rect` follows `viewBox`, and `viewBox` follows it: geom_types.blood.
+pub struct SVGAnimatedRect { pub n: base.NodeId = base.NO_NODE, priv rect: js.Value = js.UNDEFINED }
+pub fn SVGAnimatedRect.trace(r: SVGAnimatedRect, mut m: Trace) { m.value(r.rect) }
+pub fn SVGElement_class_name(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_svg_animated_string(mut rt, SVGAnimatedString { n: this }) }
+pub fn SVGURIReference_href(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_svg_animated_string(mut rt, SVGAnimatedString { n: this, key: "href" }) }
+pub fn SVGAnimatedString_base_val(rt: js.Runtime, this: Handle) -> str {
+    let a = rt.host.slots.svg_animated_string.at[this.ix]
+    base.own(ha(rt.host.doc, a.n, a.key))
+}
+pub fn SVGAnimatedString_anim_val(rt: js.Runtime, this: Handle) -> str { SVGAnimatedString_base_val(rt, this) }
+pub fn SVGAnimatedString_set_base_val(mut rt: js.Runtime, this: Handle, value: str) {
+    let n = rt.host.slots.svg_animated_string.at[this.ix].n
+    let key = rt.host.slots.svg_animated_string.at[this.ix].key.clone()
+    html_attr(mut rt, n, key, .Some(base.own(value)))
+}
+pub fn SVGFitToViewBox_view_box(mut rt: js.Runtime, this: base.NodeId) -> Handle { add_svg_animated_rect(mut rt, SVGAnimatedRect { n: this }) }
+pub fn SVGAnimatedRect_base_val(mut rt: js.Runtime, this: Handle) -> Handle {
+    let n = rt.host.slots.svg_animated_rect.at[this.ix].n
+    let v = numbers(ha(rt.host.doc, n, "viewBox"))
+    let r = if v.len() != 4 || v[2] < 0.0 || v[3] < 0.0 { DOMRectReadOnly { owner: n } } else { DOMRectReadOnly { x: v[0].to_f64(), y: v[1].to_f64(), width: v[2].to_f64(), height: v[3].to_f64(), owner: n } }
+    let old = rt.host.slots.svg_animated_rect.at[this.ix].rect
+    if old.is_object() {
+        let h = Handle { ix: unwrap(rt, old).ix }
+        rt.host.slots.dom_rect_read_only.at[h.ix] = move r
+        return h
+    }
+    let h = rect_as(mut rt, r, CLS_DOM_RECT)
+    rt.host.slots.dom_rect_read_only.at[h.ix].owner = n
+    let v = wrap_dom_rect_read_only(mut rt, h)
+    rt.host.slots.svg_animated_rect.at[this.ix].rect = v
+    h
+}
+pub fn SVGAnimatedRect_anim_val(mut rt: js.Runtime, this: Handle) -> Handle { SVGAnimatedRect_base_val(mut rt, this) }
+pub fn SVGSVGElement_create_svg_rect(mut rt: js.Runtime) -> Handle { DOMRect_new(mut rt, 0.0, 0.0, 0.0, 0.0) }
+priv fn set_deviation(mut rt: js.Runtime, n: base.NodeId, x: f32, y: f32) { html_attr(mut rt, n, "stdDeviation", .Some("${css.num_text(x.to_f64())}, ${css.num_text(y.to_f64())}")) }
+pub fn SVGFEGaussianBlurElement_set_std_deviation(mut rt: js.Runtime, this: base.NodeId, x: f32, y: f32) { set_deviation(mut rt, this, x, y) }
+pub fn SVGFEDropShadowElement_set_std_deviation(mut rt: js.Runtime, this: base.NodeId, x: f32, y: f32) { set_deviation(mut rt, this, x, y) }
+pub fn svg_animated(mut rt: js.Runtime, n: base.NodeId, key: str, cls: u16) -> Handle {
+    if cls == CLS_SVG_ANIMATED_STRING { return add_svg_animated_string(mut rt, SVGAnimatedString { n, key: base.own(key) }) }
+    rt.host.slots.svg_animated_length.add(SVGAnimatedLength { n, key: base.own(key) }, cls)
+}
+pub fn SVGElement_owner_svg_element(d: dom.Document, this: base.NodeId) -> base.NodeId {
+    let p = d.at(this).parent
+    while p.is_some() {
+        if d.at(p).ns is .Svg && d.atoms.text(d.at(p).name) == "svg" { return p }
+        p = d.at(p).parent
+    }
+    base.NO_NODE
+}
+pub fn SVGElement_viewport_element(d: dom.Document, this: base.NodeId) -> base.NodeId { SVGElement_owner_svg_element(d, this) }
+
+/// A length in the units of the viewport, percentages of it included. 0 for what isn't one.
+priv fn svg_number(d: dom.Document, n: base.NodeId, key: str) -> f32 {
+    let (unit, v) = parse_svg_length(ha(d, n, key)) ?? parse_svg_length(svg_default(d, n, key)) ?? return 0.0
+    let px = if unit == 2 { svg_whole(d, n, key) / 100.0 } else { SVG_UNIT_PX[unit] }
+    if (v * px).abs() < 1.0e12 { v * px } else { 0.0 }
+}
+
+priv fn geometry_path(d: dom.Document, n: base.NodeId) -> raster.Path {
+    let path = raster.Path.new()
+    let tag: view str = d.atoms.text(d.at(n).name)
+    match tag {
+        "path" => return raster.parse_svg_path(ha(d, n, "d"))
+        "rect" | "image" | "foreignObject" => {
+            let r = base.Rect { x: svg_number(d, n, "x"), y: svg_number(d, n, "y"), w: svg_number(d, n, "width"), h: svg_number(d, n, "height") }
+            if r.w > 0.0 && r.h > 0.0 { path.rect(r) }
+        }
+        "circle" | "ellipse" => {
+            let x = svg_number(d, n, "cx")
+            let y = svg_number(d, n, "cy")
+            let rx = svg_number(d, n, if tag == "circle" { "r" } else { "rx" })
+            let ry = if tag == "circle" { rx } else { svg_number(d, n, "ry") }
+            if rx > 0.0 && ry > 0.0 { path.ellipse(x, y, rx, ry) }
+        }
+        "line" => {
+            path.move_to(svg_number(d, n, "x1"), svg_number(d, n, "y1"))
+            path.line_to(svg_number(d, n, "x2"), svg_number(d, n, "y2"))
+        }
+        "polygon" | "polyline" => {
+            let p = numbers(ha(d, n, "points"))
+            for i in 0..(p.len() / 2) {
+                if i == 0 { path.move_to(p[0], p[1]) } else { path.line_to(p[2*i], p[2*i+1]) }
+            }
+            if tag == "polygon" && p.len() >= 2 { path.close() }
+        }
+        _ => {}
+    }
+    path
+}
+
+/// The box around what an element and those inside it draw, in the element's own coordinates.
+priv fn svg_drawn(mut rt: js.Runtime, n: base.NodeId, m: base.Affine, depth: u32, mut out: Vec<base.Rect>) {
+    if depth > 64 || out.len() > 20_000 || !(rt.host.doc.at(n).ns is .Svg) { return }
+    let tag = base.own(rt.host.doc.atoms.text(rt.host.doc.at(n).name))
+    if tag is "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern" | "linearGradient" | "radialGradient" | "title" | "desc" | "style" | "script" { if depth != 0 { return } }
+    if tag is "text" | "tspan" | "textPath" {
+        for c in svg_chars(mut rt, n) { if c.w > 0.0 { out.push(map_bounds(m, base.Rect { x: c.x, y: c.y - c.ascent, w: c.w, h: c.ascent + c.descent })) } }
+        return
+    }
+    let path = geometry_path(rt.host.doc, n)
+    if !path.pts.is_empty() { out.push(path.transformed(m).bounds()) }
+    if tag == "use" {
+        let link = SVGURIReference_link(rt.host.doc, n)
+        if link.starts_with("#") {
+            let to = html_by_id(rt.host.doc, rt.host.doc.root, link[1..])
+            if to.is_some() && !rt.host.doc.is_inclusive_ancestor(to, n) {
+                let at = m.mul(moved(svg_number(rt.host.doc, n, "x"), svg_number(rt.host.doc, n, "y"))).mul(svg_local(rt.host.doc, to))
+                svg_drawn(mut rt, to, at, depth + 1, mut out)
+            }
+        }
+        return
+    }
+    let c = rt.host.doc.at(n).first
+    while c.is_some() {
+        if rt.host.doc.at(c).kind is .Element { let at = m.mul(svg_local(rt.host.doc, c)); svg_drawn(mut rt, c, at, depth + 1, mut out) }
+        c = rt.host.doc.at(c).next
+    }
+}
+priv fn SVGURIReference_link(d: dom.Document, n: base.NodeId) -> str { base.own(d.attr(n, base.atom.HREF) ?? d.attr_in(n, base.atom.HREF, .XLink) ?? "") }
+/// What the `transform` attribute says.
+priv fn svg_local(d: dom.Document, n: base.NodeId) -> base.Affine {
+    let m = DOMMatrixReadOnly {}
+    for t in parse_svg_transforms(ha(d, n, "transform")) { m = m.times(t.m) }
+    base.Affine { a: m.m[0].to_f32(), b: m.m[1].to_f32(), c: m.m[4].to_f32(), d: m.m[5].to_f32(), e: m.m[12].to_f32(), f: m.m[13].to_f32() }
+}
+pub fn SVGGraphicsElement_get_b_box(mut rt: js.Runtime, this: base.NodeId, options: SVGBoundingBoxOptions) -> Handle {
+    let _ = options
+    let rects: Vec<base.Rect> = []
+    svg_drawn(mut rt, this, base.IDENTITY, 0, mut rects)
+    let r = bounds_of(rects)
+    new_rect(mut rt, r, CLS_DOM_RECT)
+}
+
+priv fn path_measure(path: raster.Path, at: f64) -> (f64, base.Point) {
+    let flat = path.flattened(0.01)
+    let pos = base.Point { x: 0.0, y: 0.0 }
+    let first = pos
+    let i: u64 = 0
+    let len: f64 = 0.0
+    for v in flat.verbs {
+        let q = first
+        if !(v is .Close) {
+            if i >= flat.pts.len() { break }
+            q = flat.pts[i]
+            i += 1
+        }
+        if v is .Move { pos = q; first = q; continue }
+        let dx = (q.x - pos.x).to_f64()
+        let dy = (q.y - pos.y).to_f64()
+        let step = (dx * dx + dy * dy).sqrt()
+        if at >= 0.0 && len + step >= at && step > 0.0 {
+            let f = (at - len) / step
+            return (at, base.Point { x: pos.x + (dx*f).to_f32(), y: pos.y + (dy*f).to_f32() })
+        }
+        len += step
+        pos = q
+    }
+    (len, pos)
+}
+
+pub fn SVGGeometryElement_get_total_length(d: dom.Document, this: base.NodeId) -> f64 {
+    if d.atoms.text(d.at(this).name) == "circle" {
+        return 6.283185307179586 * std.num.max(0.0, svg_number(d, this, "r").to_f64())
+    }
+    path_measure(geometry_path(d, this), -1.0).0
+}
+pub fn SVGGeometryElement_get_point_at_length(mut rt: js.Runtime, this: base.NodeId, distance: f32) -> Handle fails { js.Throw } {
+    let path = geometry_path(rt.host.doc, this)
+    if path.pts.is_empty() { fail html_error(mut rt, "InvalidStateError") }
+    let p = path_measure(path, std.num.max(distance.to_f64(), 0.0)).1
+    DOMPoint_new(mut rt, p.x.to_f64(), p.y.to_f64(), 0.0, 1.0)
+}
+pub fn SVGGeometryElement_is_point_in_fill(d: dom.Document, this: base.NodeId, point: DOMPointInit) -> bool {
+    let path = geometry_path(d, this)
+    path.contains(point.x.to_f32(), point.y.to_f32(), if ha(d, this, "fill-rule") == "evenodd" { .EvenOdd } else { .NonZero })
+}
+pub fn SVGGeometryElement_is_point_in_stroke(d: dom.Document, this: base.NodeId, point: DOMPointInit) -> bool {
+    let w = if has_html(d, this, "stroke-width") { svg_number(d, this, "stroke-width") } else { 1.0f32 }
+    on_outline(geometry_path(d, this), point.x.to_f32(), point.y.to_f32(), w / 2.0)
+}

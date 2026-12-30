@@ -1,0 +1,1004 @@
+/// `Animation`, `KeyframeEffect`, `element.animate` and `getAnimations`: script objects over the
+/// entries of anim_model.blood.
+namespace web
+
+pub struct AnimationTimeline { pub origin: f64 = 0.0, pub scroll: Option<ScrollSource> = .None }
+pub struct AnimationEffect { pub id: u32 = NO_SLOT }
+pub struct Animation {
+    pub id: u32 = NO_SLOT
+    pub ready: js.Value = js.UNDEFINED
+    pub finished: js.Value = js.UNDEFINED
+    /// Whether those two are settled: only then may another take their place.
+    pub ready_done: bool = false
+    pub finished_done: bool = false
+    /// The timeline given, to answer with the same object; null when there is none.
+    pub timeline: js.Value = js.UNDEFINED
+}
+pub fn Animation.trace(a: Animation, mut m: Trace) {
+    m.value(a.ready)
+    m.value(a.finished)
+    m.value(a.timeline)
+}
+priv fn state_error(mut rt: js.Runtime, e: AnimError) -> js.Throw { dom_error(mut rt, e.name, e.message) }
+// -- Timelines --------------------------------------------------------------------------------------------
+
+pub fn DocumentTimeline_new(mut rt: js.Runtime, options: DocumentTimelineOptions) -> Handle {
+    let h = add_animation_timeline(mut rt, AnimationTimeline { origin: options.origin_time })
+    rt.host.slots.animation_timeline.cls[h.ix] = CLS_DOCUMENT_TIMELINE
+    h
+}
+pub fn AnimationTimeline_current_time(mut rt: js.Runtime, this: Handle) -> js.Value {
+    if rt.host.slots.animation_timeline.at[this.ix].scroll is .Some(spec) {
+        rt.host.ensure_layout()
+        let .Some(t) = scroll_progress(rt.host, spec) else { return js.NULL }
+        return scroll_percent(mut rt, t)
+    }
+    js.Value.num(document_clock(rt.host, rt.host.cssom.clock) - rt.host.slots.animation_timeline.at[this.ix].origin)
+}
+pub fn Document_timeline(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    let _ = this
+    default_timeline(mut rt)
+}
+priv fn default_timeline(mut rt: js.Runtime) -> Handle {
+    let doc = rt.host.at
+    if rt.host.cssom.timelines.lookup(doc) is .Some(h) { return h }
+    let h = DocumentTimeline_new(mut rt, DocumentTimelineOptions {})
+    let v = wrap_animation_timeline(mut rt, h)
+    let _ = rt.root(v)
+    rt.host.cssom.timelines.insert(doc, h)
+    h
+}
+
+// -- Objects of entries --------------------------------------------------------------------------------------
+
+pub fn anim_handle(mut rt: js.Runtime, id: u32) -> Handle {
+    if id == NO_SLOT { return NO_HANDLE }
+    let old = rt.host.cssom.anims[id].obj
+    if old.is_some() && old.ix < rt.host.slots.animation.at.len() && rt.host.slots.animation.cls[old.ix] != 0 && rt.host.slots.animation.at[old.ix].id == id { return old }
+    let h = add_animation(mut rt, Animation { id })
+    let cls = match rt.host.cssom.anims[id].kind { .Script => CLS_ANIMATION, .Css { .. } => CLS_CSS_ANIMATION, .Transition { .. } => CLS_CSS_TRANSITION }
+    rt.host.slots.animation.cls[h.ix] = cls
+    rt.host.cssom.anims[id].obj = h
+    if rt.host.cssom.anims[id].keep is .None {
+        let v = wrap_animation(mut rt, h)
+        rt.host.cssom.anims[id].keep = .Some(rt.root(v))
+    }
+    h
+}
+pub fn effect_handle(mut rt: js.Runtime, id: u32) -> Handle {
+    if id == NO_SLOT { return NO_HANDLE }
+    let old = rt.host.cssom.effects[id].obj
+    if old.is_some() && old.ix < rt.host.slots.animation_effect.at.len() && rt.host.slots.animation_effect.cls[old.ix] != 0 && rt.host.slots.animation_effect.at[old.ix].id == id { return old }
+    let h = add_animation_effect(mut rt, AnimationEffect { id })
+    rt.host.slots.animation_effect.cls[h.ix] = CLS_KEYFRAME_EFFECT
+    rt.host.cssom.effects[id].obj = h
+    // Identity matters more than the few bytes: scripts compare `animation.effect`.
+    let v = wrap_animation_effect(mut rt, h)
+    let _ = rt.root(v)
+    h
+}
+priv fn aid(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.animation.at[this.ix].id }
+priv fn eid(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.animation_effect.at[this.ix].id }
+/// Reading an animation of CSS first brings styles up to date: they may change it.
+priv fn styled(mut rt: js.Runtime, a: u32) { if !(rt.host.cssom.anims[a].kind is .Script) && !rt.host.cssom.anims[a].loose { rt.host.ensure_style() } }
+
+priv fn note_anim(n: AnimNote) -> u32 {
+    match n { .Ready(a) => a, .ReadyLost(a) => a, .Finished(a) => a, .FinishedNow(a) => a, .FinishedLost(a) => a, .Reopened(a) => a, .Cancelled(a) => a }
+}
+/// Settle promises and queue events for what happened to animations.
+pub fn flush_notes(mut rt: js.Runtime, before_frame: bool = false) {
+    let doc = rt.host.at
+    let list = std.mem.take(mut rt.host.cssom.notes)
+    for n in list {
+        let id = note_anim(n)
+        if rt.host.cssom.anims[id].doc != doc { rt.host.cssom.notes.push(n); continue }
+        let old = rt.host.cssom.anims[id].obj
+        // No script has seen it, so there's nobody to tell.
+        if old.is_none() || old.ix >= rt.host.slots.animation.at.len() || rt.host.slots.animation.at[old.ix].id != id { continue }
+        let me = wrap_animation(mut rt, old)
+        match n {
+            .Ready(_) => {
+                let p = rt.host.slots.animation.at[old.ix].ready
+                if p.is_object() { rt.resolve(p, me); rt.host.slots.animation.at[old.ix].ready_done = true }
+            }
+            .ReadyLost(_) => {
+                let p = rt.host.slots.animation.at[old.ix].ready
+                if p.is_object() { lose(mut rt, p) }
+                rt.host.slots.animation.at[old.ix].ready = settled_with(mut rt, me)
+                rt.host.slots.animation.at[old.ix].ready_done = true
+            }
+            .Finished(_) => {
+                // Only this job may precede CSS events. A ready callback can cancel and finish the same animation again.
+                let early = before_frame && play_state(rt.host, id) is .Finished
+                finish_later(mut rt, id, early)
+            }
+            .FinishedNow(_) => finish_now(mut rt, id)
+            .FinishedLost(_) => {
+                let p = rt.host.slots.animation.at[old.ix].finished
+                if p.is_object() { lose(mut rt, p) }
+                rt.host.slots.animation.at[old.ix].finished = js.UNDEFINED
+                rt.host.slots.animation.at[old.ix].finished_done = false
+            }
+            .Reopened(_) => {
+                // Made again when somebody asks. One still open goes on: a script may be waiting for it.
+                if !(rt.host.cssom.anims[id].pending is .None) && rt.host.slots.animation.at[old.ix].ready_done {
+                    rt.host.slots.animation.at[old.ix].ready = js.UNDEFINED
+                    rt.host.slots.animation.at[old.ix].ready_done = false
+                }
+                if !rt.host.cssom.anims[id].ended && rt.host.slots.animation.at[old.ix].finished_done {
+                    rt.host.slots.animation.at[old.ix].finished = js.UNDEFINED
+                    rt.host.slots.animation.at[old.ix].finished_done = false
+                }
+            }
+            .Cancelled(_) => playback_event(mut rt, id, "cancel", .None)
+        }
+    }
+}
+priv fn settled_with(mut rt: js.Runtime, v: js.Value) -> js.Value {
+    let p = rt.new_promise()
+    rt.resolve(p, v)
+    p
+}
+priv fn lose(mut rt: js.Runtime, p: js.Value) {
+    let e = dom_error(mut rt, "AbortError", "The user aborted a request.")
+    rt.reject(p, e.v)
+    mark_handled(mut rt, p)
+}
+/// After the microtasks before it, if it is still finished then.
+priv fn finish_later(mut rt: js.Runtime, id: u32, early: bool) {
+    if rt.host.platform.realm.anim_mod == NO_SLOT {
+        rt.host.platform.realm.anim_mod = rt.add_mod(js.NativeMod { f: finish_job })
+    }
+    let job = rt.new_native_with(rt.host.platform.realm.anim_mod, 1, "", 0, [js.Value.raw(id.to_u64()), js.Value.bool(early)])
+    rt.enqueue(job)
+}
+priv fn finish_job(mut rt: js.Runtime, _id: u32, base: u32, argc: u32) -> bool {
+    let job = rt.callee(js.Args { base, argc })
+    let id = rt.hidden(job, 2).bits.to_u32()
+    let early = rt.hidden(job, 3) == js.TRUE
+    if id < rt.host.cssom.anims.len() && play_state(rt.host, id) is .Finished { finish_now(mut rt, id, early) }
+    rt.ret = js.UNDEFINED
+    true
+}
+priv fn finish_now(mut rt: js.Runtime, id: u32, early: bool = false) {
+    let h = rt.host.cssom.anims[id].obj
+    let me = wrap_animation(mut rt, h)
+    let p = rt.host.slots.animation.at[h.ix].finished
+    if !p.is_object() {
+        p = rt.new_promise()
+        rt.host.slots.animation.at[h.ix].finished = p
+    }
+    rt.resolve(p, me)
+    rt.host.slots.animation.at[h.ix].finished_done = true
+    let t = current_time(rt.host, id)
+    playback_event(mut rt, id, "finish", t, early)
+}
+/// `finish`, `cancel` and `remove` go out with the next frame.
+priv fn playback_event(mut rt: js.Runtime, id: u32, name: str, at: Option<f64>, early: bool = false) {
+    let doc = rt.host.at
+    let clock = rt.host.cssom.clock
+    rt.host.cssom.playback.push(PlaybackNote { doc, anim: id, name: base.own(name), at, clock, early })
+}
+pub struct PlaybackNote { pub doc: u32, pub anim: u32, pub name: str, pub at: Option<f64>, pub clock: f64, pub early: bool }
+/// Sends what waits; what its listeners cause waits for the next frame. The first `asked` were there before this frame
+/// looked at its animations, and finishes already pending then go with them. What else it found comes after the
+/// first `css` events of CSS: a short one starts before it finishes. Those after them came from promises.
+priv fn send_events(mut rt: js.Runtime, asked: u64, css: u64) {
+    let doc = rt.host.at
+    let motion: Vec<MotionEvent> = []
+    let late: Vec<MotionEvent> = []
+    let k: u64 = 0
+    let events = std.mem.take(mut rt.host.cssom.motion_events)
+    for e in move events {
+        if e.doc != doc { rt.host.cssom.motion_events.push(move e) } else if k < css { motion.push(move e) } else { late.push(move e) }
+        k += 1
+    }
+    let first: Vec<PlaybackNote> = []
+    let last: Vec<PlaybackNote> = []
+    let i: u64 = 0
+    let notes = std.mem.take(mut rt.host.cssom.playback)
+    for n in move notes {
+        if n.doc != doc { rt.host.cssom.playback.push(move n) } else if i < asked || n.early { first.push(move n) } else { last.push(move n) }
+        i += 1
+    }
+    send_playback_events(mut rt, move first)
+    send_motion_events(mut rt, move motion)
+    send_playback_events(mut rt, move last)
+    send_motion_events(mut rt, move late)
+}
+priv fn send_playback_events(mut rt: js.Runtime, move list: Vec<PlaybackNote>) {
+    for n in move list {
+        let h = anim_handle(mut rt, n.anim)
+        let init = AnimationPlaybackEventInit { current_time: n.at, timeline_time: .Some(n.clock), ..AnimationPlaybackEventInit {} }
+        let e = AnimationPlaybackEvent_new(mut rt, n.name, init)
+        let cls = rt.host.slots.animation.cls[h.ix]
+        let _ = dispatch_event(mut rt, Ref { cls, ix: h.ix }, e, true)
+        settle(mut rt)
+    }
+}
+pub fn AnimationPlaybackEvent_new(mut rt: js.Runtime, name: str, init: AnimationPlaybackEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_ANIMATION_PLAYBACK_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn AnimationPlaybackEvent_current_time(mut rt: js.Runtime, this: Handle) -> Option<f64> {
+    let v = field_or(mut rt, this, "currentTime", js.NULL)
+    if v.is_number() { .Some(v.as_num()) } else { .None }
+}
+pub fn AnimationPlaybackEvent_timeline_time(mut rt: js.Runtime, this: Handle) -> Option<f64> {
+    let v = field_or(mut rt, this, "timelineTime", js.NULL)
+    if v.is_number() { .Some(v.as_num()) } else { .None }
+}
+
+/// The part of the frame that is about animations: pending ones begin, finished ones are noticed,
+/// events go out.
+pub fn motion_step(mut rt: js.Runtime, stamp: f64) {
+    if stamp > rt.host.cssom.clock { rt.host.cssom.clock = stamp }
+    if rt.host.cssom.anims.is_empty() && rt.host.cssom.playback.is_empty() { return }
+    flush_notes(mut rt, true)
+    let asked = rt.host.cssom.playback.len()
+    // A script may await ready before reading any geometry. Discover the
+    // scroll range on this frame, then let an inactive timeline sleep.
+    if pending_range(rt.host) { rt.host.layout_for("scroll timeline") }
+    begin_pending(mut rt.host)
+    let doc = rt.host.at
+    for a in 0..rt.host.cssom.anims.len().to_u32() {
+        if rt.host.cssom.anims[a].doc == doc && (!rt.host.cssom.anims[a].ended || rt.host.cssom.anims[a].scroll.is_some()) && rt.host.cssom.anims[a].start is .Some(_) { update_finished(mut rt.host, a, false, false) }
+    }
+    replace_covered(mut rt)
+    notice_phases(mut rt.host)
+    flush_notes(mut rt)
+    let css = rt.host.cssom.motion_events.len()
+    settle(mut rt)
+    send_events(mut rt, asked, css)
+    release_ended(mut rt)
+}
+pub fn begin_pending(mut h: Host, scrolled: bool = true) {
+    let doc = h.at
+    let clock = h.cssom.clock
+    for a in 0..h.cssom.anims.len().to_u32() {
+        if h.cssom.anims[a].doc == doc && !(h.cssom.anims[a].pending is .None) && h.cssom.anims[a].timeline {
+            let time = clock
+            if h.cssom.anims[a].scroll.is_some() {
+                if !scrolled { continue }
+                let .Some(progress) = timeline_time(h, a) else { continue }
+                // Initial playback is anchored at the start of the scroll range.
+                time = if h.cssom.anims[a].pending is .Play { 0.0 } else { progress }
+            }
+            anim_commit(mut h, a, time)
+        }
+    }
+}
+/// An animation nothing will happen to any more is kept only by whoever holds it.
+priv fn release_ended(mut rt: js.Runtime) {
+    let doc = rt.host.at
+    for a in 0..rt.host.cssom.anims.len().to_u32() {
+        if rt.host.cssom.anims[a].doc != doc || !(play_state(rt.host, a) is .Idle) && rt.host.cssom.anims[a].replaced != 1 { continue }
+        if rt.host.cssom.anims[a].keep is .Some(k) {
+            rt.unroot(k)
+            rt.host.cssom.anims[a].keep = .None
+        }
+    }
+}
+/// A finished script animation whose every property a later finished one also sets is removed.
+priv fn replace_covered(mut rt: js.Runtime) {
+    let doc = rt.host.at
+    let done: Vec<u32> = []
+    for a in 0..rt.host.cssom.anims.len().to_u32() {
+        let x: view Anim = rt.host.cssom.anims[a]
+        if x.doc == doc && x.replaced == 0 && x.effect != NO_SLOT && x.ended && !(x.kind is .Css { .. } | .Transition { .. } && !x.loose) && rt.host.cssom.effects[x.effect].target.is_some() { done.push(a) }
+    }
+    if done.len() < 2 { return }
+    let place = places(rt.host, done.len())
+    done.sort_by { a, b => anim_before(rt.host, a, b, place) }
+    for i in 0..done.len() {
+        let e = rt.host.cssom.anims[done[i]].effect
+        let props = effect_props(rt.host.cssom.effects[e])
+        for j in i + 1..done.len() {
+            let f = rt.host.cssom.anims[done[j]].effect
+            if rt.host.cssom.effects[f].target != rt.host.cssom.effects[e].target || rt.host.cssom.effects[f].pseudo != rt.host.cssom.effects[e].pseudo { continue }
+            let more = effect_props(rt.host.cssom.effects[f])
+            props.retain { p => !more.contains(p) }
+        }
+        if props.is_empty() {
+            rt.host.cssom.anims[done[i]].replaced = 1
+            rt.host.cssom.motion_dirty = true
+            playback_event(mut rt, done[i], "remove", current_time(rt.host, done[i]))
+        }
+    }
+}
+priv fn effect_props(e: Effect) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in e.keys { for d in k.decls.items {
+        let name = if d.id == 0 { d.name.clone() } else { css.prop_name(d.id) }
+        if !out.contains(name) { out.push(name) }
+    } }
+    out
+}
+
+/// Size and intersection observers cannot see a fade or a colour change.
+/// Visibility tracking can, and unknown properties (including variables)
+/// may change geometry, so keep sampling those conservatively.
+priv fn observable_motion(rt: js.Runtime, e: Effect) -> bool {
+    if e.target.is_none() { return false }
+    for w in rt.host.cssom.watchers {
+        if w.doc == rt.host.at && w.kind is .Intersection && rt.host.slots.intersection_observer.at[w.handle.ix].track { return true }
+    }
+    for k in e.keys {
+        for d in k.decls.items {
+            if !(d.id is css.prop.OPACITY | css.prop.COLOR | css.prop.BACKGROUND_COLOR |
+                css.prop.BORDER_TOP_COLOR | css.prop.BORDER_RIGHT_COLOR | css.prop.BORDER_BOTTOM_COLOR | css.prop.BORDER_LEFT_COLOR) { return true }
+        }
+    }
+    false
+}
+
+/// Milliseconds until something will happen to an animation of this document; `None` for never.
+pub fn motion_due(rt: js.Runtime) -> Option<f64> {
+    let h: view Host = rt.host
+    // Those of other documents wait for frames of their own.
+    for n in h.cssom.playback { if n.doc == h.at { return .Some(0.0) } }
+    for e in h.cssom.motion_events { if e.doc == h.at { return .Some(0.0) } }
+    for n in h.cssom.notes { if h.cssom.anims[note_anim(n)].doc == h.at { return .Some(0.0) } }
+    if pending_range(h) { return .Some(0.0) }
+    let best: Option<f64> = .None
+    let seen = watched(h)
+    let turns = h.events.hears("animationiteration") || h.events.hears("webkitAnimationIteration")
+    for a in 0..h.cssom.anims.len().to_u32() {
+        let x: view Anim = h.cssom.anims[a]
+        if x.doc != h.at || x.effect == NO_SLOT || x.ended && x.phase is .After | .Idle && x.kind is .Script { continue }
+        // begin_pending cannot commit a play or pause without a timeline.
+        if !x.timeline { continue }
+        if x.scroll.is_some() {
+            if !(x.pending is .None) && timeline_time(h, a).is_some() { return .Some(0.0) }
+            continue
+        }
+        if !(x.pending is .None) { return .Some(0.0) }
+        let .Some(t) = current_time(h, a) else { continue }
+        let e: view Effect = h.cssom.effects[x.effect]
+        let c = compute_timing(e, .Some(t), x.rate < 0.0)
+        // One that is paused still has to say that it started.
+        if !(x.kind is .Script) && !x.loose && c.phase != x.phase { return .Some(0.0) }
+        if x.start is .None || x.rate == 0.0 { continue }
+        if x.ended { continue }
+        let end = effect_end_time(e)
+        // The next edge in the direction it plays.
+        let next: f64 = std.f64.INFINITY
+        if x.rate > 0.0 {
+            for edge in [e.delay, e.delay + active_duration(e), end] { if edge > t { next = std.num.min(next, edge - t) } }
+            if turns && c.phase is .Active && (e.duration ?? 0.0) > 0.0 {
+                let d = e.duration ?? 1.0
+                next = std.num.min(next, d - ((t - e.delay) - std.f64.floor((t - e.delay) / d) * d))
+            }
+        } else { for edge in [0.0f64, e.delay, e.delay + active_duration(e)] { if edge < t { next = std.num.min(next, t - edge) } } }
+        // Observers may see what moves, now and then for what never ends.
+        if seen && c.phase is .Active && observable_motion(rt, e) { next = std.num.min(next, if end.is_infinite() { 100.0 } else { 0.0 }) }
+        if next.is_infinite() { continue }
+        let wait = next / x.rate.abs()
+        if best is .Some(b) { if wait < b { best = .Some(wait) } } else { best = .Some(wait) }
+    }
+    best
+}
+
+// -- Animation -------------------------------------------------------------------------------------------------
+
+pub fn Animation_new(mut rt: js.Runtime, effect: Handle, timeline: js.Value) -> Handle {
+    let e = if effect.is_none() { NO_SLOT } else { eid(rt, effect) }
+    if e != NO_SLOT { detach(mut rt.host, e) }
+    let a = new_anim(mut rt.host, e, .Script)
+    rt.host.cssom.anims[a].timeline = timeline != js.NULL
+    attach_timeline(mut rt, a, timeline)
+    let h = anim_handle(mut rt, a)
+    rt.host.slots.animation.at[h.ix].timeline = timeline
+    h
+}
+/// Take an effect from the animation that has it.
+priv fn detach(mut h: Host, e: u32) {
+    let old = h.cssom.effects[e].anim
+    if old == NO_SLOT { return }
+    h.cssom.anims[old].effect = NO_SLOT
+    h.cssom.effects[e].anim = NO_SLOT
+    update_finished(mut h, old, false, false)
+}
+pub fn Animation_id(rt: js.Runtime, this: Handle) -> str { rt.host.cssom.anims[aid(rt, this)].name.clone() }
+pub fn Animation_set_id(mut rt: js.Runtime, this: Handle, move v: str) { rt.host.cssom.anims[aid(rt, this)].name = move v }
+pub fn CSSAnimation_animation_name(rt: js.Runtime, this: Handle) -> str { if rt.host.cssom.anims[aid(rt, this)].kind is .Css { name, .. } { name.clone() } else { "" } }
+pub fn CSSTransition_transition_property(rt: js.Runtime, this: Handle) -> str { if rt.host.cssom.anims[aid(rt, this)].kind is .Transition { prop, .. } { css.prop_name(prop) } else { "" } }
+pub fn Animation_effect(mut rt: js.Runtime, this: Handle) -> Handle {
+    let e = rt.host.cssom.anims[aid(rt, this)].effect
+    effect_handle(mut rt, e)
+}
+pub fn Animation_set_effect(mut rt: js.Runtime, this: Handle, v: Handle) {
+    let a = aid(rt, this)
+    let e = if v.is_none() { NO_SLOT } else { eid(rt, v) }
+    let old = rt.host.cssom.anims[a].effect
+    if e == old { return }
+    if old != NO_SLOT { rt.host.cssom.effects[old].anim = NO_SLOT }
+    if e != NO_SLOT { detach(mut rt.host, e); rt.host.cssom.effects[e].anim = a }
+    rt.host.cssom.anims[a].effect = e
+    update_finished(mut rt.host, a, false, false)
+    flush_notes(mut rt)
+}
+pub fn Animation_timeline(mut rt: js.Runtime, this: Handle) -> js.Value {
+    if !rt.host.cssom.anims[aid(rt, this)].timeline { return js.NULL }
+    let v = rt.host.slots.animation.at[this.ix].timeline
+    if v.is_object() { return v }
+    if rt.host.cssom.anims[aid(rt, this)].scroll is .Some(spec) {
+        let t = make_scroll_timeline(mut rt, spec)
+        let value = wrap_animation_timeline(mut rt, t)
+        rt.host.slots.animation.at[this.ix].timeline = value
+        return value
+    }
+    let t = default_timeline(mut rt)
+    wrap_animation_timeline(mut rt, t)
+}
+pub fn Animation_set_timeline(mut rt: js.Runtime, this: Handle, v: js.Value) {
+    let a = aid(rt, this)
+    rt.host.slots.animation.at[this.ix].timeline = v
+    rt.host.cssom.anims[a].timeline = v.is_object()
+    attach_timeline(mut rt, a, v)
+    if rt.host.cssom.anims[a].start is .Some(_) { rt.host.cssom.anims[a].hold = .None }
+    update_finished(mut rt.host, a, false, false)
+    flush_notes(mut rt)
+}
+pub fn Animation_start_time(mut rt: js.Runtime, this: Handle) -> Option<f64> {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    rt.host.cssom.anims[a].start.map({ move t => if rt.host.cssom.anims[a].scroll.is_some() { t } else { document_clock(rt.host, t) } })
+}
+pub fn Animation_set_start_time(mut rt: js.Runtime, this: Handle, v: Option<f64>) {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    rt.host.cssom.anims[a].ruled = true
+    // When the value came from this document timeline, preserve its scheduler
+    // coordinate instead of converting through two independently rounded
+    // epoch offsets.  Other (including intentionally past/future) values use
+    // the ordinary affine conversion unchanged.
+    let start = v.map({ move t => if rt.host.cssom.anims[a].scroll.is_some() { t } else {
+        let now = document_clock(rt.host, rt.host.cssom.clock)
+        if t == now { rt.host.cssom.clock } else { scheduler_clock(rt.host, t) }
+    } })
+    anim_set_start(mut rt.host, a, start)
+    flush_notes(mut rt)
+}
+pub fn Animation_current_time(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    if rt.host.cssom.anims[a].scroll.is_some() {
+        rt.host.ensure_layout()
+        let .Some(t) = current_time(rt.host, a) else { return js.NULL }
+        let end = anim_end(rt.host, a)
+        return scroll_percent(mut rt, if end > 0.0 { t / end } else { 0.0 })
+    }
+    if current_time(rt.host, a) is .Some(t) { js.Value.num(t) } else { js.NULL }
+}
+pub fn Animation_set_current_time(mut rt: js.Runtime, this: Handle, v: Option<f64>) fails { js.Throw } {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    let .Some(t) = v else {
+        if current_time(rt.host, a) is .None { return }
+        fail rt.type_error("currentTime may not be changed from resolved to unresolved")
+    }
+    anim_seek(mut rt.host, a, t)
+    flush_notes(mut rt)
+}
+pub fn Animation_playback_rate(rt: js.Runtime, this: Handle) -> f64 { rt.host.cssom.anims[aid(rt, this)].rate }
+pub fn Animation_set_playback_rate(mut rt: js.Runtime, this: Handle, v: f64) {
+    anim_set_rate(mut rt.host, aid(rt, this), v)
+    flush_notes(mut rt)
+}
+pub fn Animation_play_state(mut rt: js.Runtime, this: Handle) -> AnimationPlayState {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    play_state(rt.host, a)
+}
+pub fn Animation_replace_state(rt: js.Runtime, this: Handle) -> AnimationReplaceState {
+    match rt.host.cssom.anims[aid(rt, this)].replaced { 1 => .Removed, 2 => .Persisted, _ => .Active }
+}
+pub fn Animation_pending(mut rt: js.Runtime, this: Handle) -> bool {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    !(rt.host.cssom.anims[a].pending is .None)
+}
+pub fn Animation_ready(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    let p = rt.host.slots.animation.at[this.ix].ready
+    if p.is_object() { return p }
+    let me = wrap_animation(mut rt, this)
+    let still = rt.host.cssom.anims[a].pending is .None
+    p = if still { settled_with(mut rt, me) } else { rt.new_promise() }
+    rt.host.slots.animation.at[this.ix].ready_done = still
+    rt.host.slots.animation.at[this.ix].ready = p
+    p
+}
+pub fn Animation_finished(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    let p = rt.host.slots.animation.at[this.ix].finished
+    if p.is_object() { return p }
+    let me = wrap_animation(mut rt, this)
+    let ended = rt.host.cssom.anims[a].ended
+    p = if ended { settled_with(mut rt, me) } else { rt.new_promise() }
+    rt.host.slots.animation.at[this.ix].finished_done = ended
+    rt.host.slots.animation.at[this.ix].finished = p
+    p
+}
+pub fn Animation_cancel(mut rt: js.Runtime, this: Handle) {
+    let a = aid(rt, this)
+    end_event(mut rt.host, a)
+    rt.host.cssom.anims[a].phase = .Idle
+    anim_cancel(mut rt.host, a)
+    flush_notes(mut rt)
+}
+pub fn Animation_finish(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    let r = try anim_finish(mut rt.host, a)
+    flush_notes(mut rt)
+    if r is .Err(e) { fail state_error(mut rt, e) }
+}
+pub fn Animation_play(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    rt.host.cssom.anims[a].ruled = true
+    let r = try anim_play(mut rt.host, a, true)
+    flush_notes(mut rt)
+    if r is .Err(e) { fail state_error(mut rt, e) }
+}
+pub fn Animation_pause(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    rt.host.cssom.anims[a].ruled = true
+    let r = try anim_pause(mut rt.host, a)
+    flush_notes(mut rt)
+    if r is .Err(e) { fail state_error(mut rt, e) }
+}
+pub fn Animation_update_playback_rate(mut rt: js.Runtime, this: Handle, playback_rate: f64) fails { js.Throw } {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    let r = try anim_update_rate(mut rt.host, a, playback_rate)
+    flush_notes(mut rt)
+    if r is .Err(e) { fail state_error(mut rt, e) }
+}
+pub fn Animation_reverse(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    let a = aid(rt, this)
+    styled(mut rt, a)
+    rt.host.cssom.anims[a].ruled = true
+    let r = try anim_reverse(mut rt.host, a)
+    flush_notes(mut rt)
+    if r is .Err(e) { fail state_error(mut rt, e) }
+}
+pub fn Animation_persist(mut rt: js.Runtime, this: Handle) {
+    rt.host.cssom.anims[aid(rt, this)].replaced = 2
+    rt.host.cssom.motion_dirty = true
+}
+pub fn Animation_commit_styles(mut rt: js.Runtime, this: Handle) fails { js.Throw } {
+    let a = aid(rt, this)
+    let e = rt.host.cssom.anims[a].effect
+    if e == NO_SLOT { return }
+    let n = rt.host.cssom.effects[e].target
+    if n.is_none() { return }
+    if !(rt.host.cssom.effects[e].pseudo is .None) || !(rt.host.doc.at(n).ns is .Html | .Svg | .MathMl) { fail dom_error(mut rt, "NoModificationAllowedError", "Styles can only be committed to an element with a style attribute") }
+    rt.host.ensure_style()
+    if !connected(rt.host.doc, n) || hidden(rt.host, n) { fail dom_error(mut rt, "InvalidStateError", "Target element is not rendered.") }
+    if current_time(rt.host, a) is .None { return }
+    // A removed animation still counts for this.
+    let was = rt.host.cssom.anims[a].replaced
+    if was == 1 { rt.host.cssom.anims[a].replaced = 2 }
+    rt.host.cssom.committing = a
+    rt.host.cssom.motion_dirty = true
+    rt.host.ensure_style()
+    let id = css.style_id(rt.host.view.styles, n, .None)
+    let values: Vec<(str, str)> = []
+    for k in rt.host.cssom.effects[e].keys { for d in k.decls.items {
+        let p = if d.id == 0 { 0 } else { css.physical_in(rt.host.view.styles, id, d.id) }
+        let name = if d.id == 0 { d.name.clone() } else { css.prop_name(p) }
+        let seen = false
+        for v in values { if v.0 == name { seen = true } }
+        if seen { continue }
+        // Computed, not resolved: a transform stays a list.
+        let text = if d.id == 0 { css.computed_text(rt.host.view.styles, n, .None, name) } else { css.val_text(css.computed_value(rt.host.view.styles, id, p)) }
+        values.push((name, text))
+    } }
+    rt.host.cssom.committing = NO_SLOT
+    rt.host.cssom.anims[a].replaced = was
+    rt.host.cssom.motion_dirty = true
+    let decls = css.Decls.parse(match rt.host.doc.attr(n, base.atom.STYLE) { .Some(t) => base.own(t), .None => "" })
+    let any = false
+    for v in values { if decls.set(v.0, v.1, false) { any = true } }
+    if any { hook_change_attribute(mut rt, n, base.atom.STYLE, .Some(decls.serialize())) }
+}
+
+// -- Timing -----------------------------------------------------------------------------------------------------
+
+priv fn check_timing(mut rt: js.Runtime, start: f64, iterations: f64, duration: Option<UnrestrictedDoubleOrText>) fails { js.Throw } {
+    if start < 0.0 { fail rt.type_error("iterationStart must be non-negative.") }
+    if iterations.is_nan() || iterations < 0.0 { fail rt.type_error("iterationCount must be non-negative.") }
+    if duration is .Some(.UnrestrictedDouble(x)) { if x.is_nan() || x < 0.0 { fail rt.type_error("duration must be non-negative or auto") } }
+    if duration is .Some(.Text(s)) { if s != "auto" { fail rt.type_error("duration must be non-negative or auto") } }
+}
+priv fn need_easing(mut rt: js.Runtime, text: str) -> css.Easing fails { js.Throw } {
+    let .Some(e) = css.Easing.parse(text) else { fail rt.type_error("'$text' is not a valid value for easing") }
+    e.clone()
+}
+priv fn duration_of(d: UnrestrictedDoubleOrText) -> Option<f64> { match d { .UnrestrictedDouble(x) => .Some(x), .Text(_) => .None } }
+priv fn put_timing(mut rt: js.Runtime, id: u32, t: EffectTiming) fails { js.Throw } {
+    check_timing(mut rt, t.iteration_start, t.iterations, .Some(t.duration.clone()))?
+    let easing = need_easing(mut rt, t.easing)?
+    rt.host.cssom.effects[id].delay = t.delay
+    rt.host.cssom.effects[id].end_delay = t.end_delay
+    rt.host.cssom.effects[id].fill = t.fill
+    rt.host.cssom.effects[id].iteration_start = t.iteration_start
+    rt.host.cssom.effects[id].iterations = t.iterations
+    rt.host.cssom.effects[id].duration = duration_of(t.duration)
+    rt.host.cssom.effects[id].direction = t.direction
+    rt.host.cssom.effects[id].easing = move easing
+}
+priv fn timing_of(e: Effect) -> EffectTiming {
+    EffectTiming {
+        delay: e.delay, end_delay: e.end_delay, fill: e.fill, iteration_start: e.iteration_start, iterations: e.iterations, direction: e.direction, easing: e.easing.text()
+        duration: if e.duration is .Some(d) { UnrestrictedDoubleOrText.UnrestrictedDouble(d) } else { UnrestrictedDoubleOrText.Text("auto") }
+    }
+}
+priv fn effect_styled(mut rt: js.Runtime, this: Handle) -> u32 {
+    let id = eid(rt, this)
+    let a = rt.host.cssom.effects[id].anim
+    if a != NO_SLOT { styled(mut rt, a) }
+    id
+}
+pub fn AnimationEffect_get_timing(mut rt: js.Runtime, this: Handle) -> EffectTiming {
+    let id = effect_styled(mut rt, this)
+    timing_of(rt.host.cssom.effects[id])
+}
+pub fn AnimationEffect_get_computed_timing(mut rt: js.Runtime, this: Handle) -> ComputedEffectTiming {
+    let id = effect_styled(mut rt, this)
+    let e: view Effect = rt.host.cssom.effects[id]
+    let local: Option<f64> = if e.anim == NO_SLOT { .None } else { current_time(rt.host, e.anim) }
+    let back = e.anim != NO_SLOT && rt.host.cssom.anims[e.anim].rate < 0.0
+    let c = compute_timing(e, local, back)
+    let t = timing_of(e)
+    if t.fill is .Auto { t.fill = .None }
+    t.duration = UnrestrictedDoubleOrText.UnrestrictedDouble(e.duration ?? 0.0)
+    ComputedEffectTiming { base: move t, end_time: .Some(effect_end_time(e)), active_duration: .Some(active_duration(e)), local_time: local, progress: c.progress, current_iteration: c.iteration }
+}
+pub fn AnimationEffect_update_timing(mut rt: js.Runtime, this: Handle, timing: OptionalEffectTiming) fails { js.Throw } {
+    let id = effect_styled(mut rt, this)
+    check_timing(mut rt, timing.iteration_start ?? 0.0, timing.iterations ?? 1.0, timing.duration.clone())?
+    let easing: Option<css.Easing> = if timing.easing is .Some(t) { .Some(need_easing(mut rt, t)?) } else { .None }
+    if timing.delay is .Some(x) { rt.host.cssom.effects[id].delay = x }
+    if timing.end_delay is .Some(x) { rt.host.cssom.effects[id].end_delay = x }
+    if timing.fill is .Some(x) { rt.host.cssom.effects[id].fill = x }
+    if timing.iteration_start is .Some(x) { rt.host.cssom.effects[id].iteration_start = x }
+    if timing.iterations is .Some(x) { rt.host.cssom.effects[id].iterations = x }
+    if timing.duration is .Some(d) { rt.host.cssom.effects[id].duration = duration_of(d) }
+    if timing.direction is .Some(x) { rt.host.cssom.effects[id].direction = x }
+    if easing is .Some(x) { rt.host.cssom.effects[id].easing = x.clone() }
+    rt.host.cssom.effects[id].taken |= 2
+    let a = rt.host.cssom.effects[id].anim
+    if a != NO_SLOT { update_finished(mut rt.host, a, false, false) }
+    rt.host.cssom.motion_dirty = true
+    flush_notes(mut rt)
+}
+
+// -- KeyframeEffect ------------------------------------------------------------------------------------------------
+
+priv fn need_pseudo(mut rt: js.Runtime, text: Option<str>) -> css.Pseudo fails { js.Throw } {
+    let .Some(t) = text else { return .None }
+    if t.is_empty() { return .None }
+    let .Some(p) = pseudo_named(t) else { fail dom_error(mut rt, "SyntaxError", "'$t' is not a valid pseudo-element") }
+    p
+}
+priv fn make_effect(mut rt: js.Runtime, target: base.NodeId, keyframes: js.Value, o: KeyframeEffectOptions) -> u32 fails { js.Throw } {
+    let pseudo = need_pseudo(mut rt, o.pseudo_element.clone())?
+    let id = new_effect(mut rt.host, Effect { target, pseudo, pseudo_text: pseudo_text(pseudo), composite: o.composite.code(), accumulate: o.iteration_composite is .Accumulate })
+    put_timing(mut rt, id, o.base)?
+    let keys = read_keyframes(mut rt, keyframes)?
+    rt.host.cssom.effects[id].keys = move keys
+    id
+}
+pub fn CompositeOperation.code(c: CompositeOperation) -> u8 { match c { .Replace => 0, .Add => 1, .Accumulate => 2 } }
+priv fn options_from(o: UnrestrictedDoubleOrKeyframeEffectOptions) -> KeyframeEffectOptions {
+    match o {
+        .UnrestrictedDouble(d) => KeyframeEffectOptions { base: EffectTiming { duration: UnrestrictedDoubleOrText.UnrestrictedDouble(d), ..EffectTiming {} }, ..KeyframeEffectOptions {} }
+        .KeyframeEffectOptions(x) => x.clone()
+    }
+}
+pub fn KeyframeEffect_new(mut rt: js.Runtime, target: base.NodeId, keyframes: js.Value, options: UnrestrictedDoubleOrKeyframeEffectOptions) -> Handle fails { js.Throw } {
+    let id = make_effect(mut rt, target, keyframes, options_from(options))?
+    effect_handle(mut rt, id)
+}
+pub fn KeyframeEffect_new_2(mut rt: js.Runtime, source: Handle) -> Handle {
+    let e = rt.host.cssom.effects[eid(rt, source)].clone()
+    e.anim = NO_SLOT
+    e.obj = NO_HANDLE
+    let id = new_effect(mut rt.host, move e)
+    effect_handle(mut rt, id)
+}
+priv fn effect_changed(mut rt: js.Runtime) { rt.host.cssom.motion_dirty = true }
+pub fn KeyframeEffect_target(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.cssom.effects[eid(rt, this)].target }
+pub fn KeyframeEffect_set_target(mut rt: js.Runtime, this: Handle, v: base.NodeId) {
+    rt.host.cssom.effects[eid(rt, this)].target = v
+    effect_changed(mut rt)
+}
+pub fn KeyframeEffect_pseudo_element(rt: js.Runtime, this: Handle) -> Option<str> { rt.host.cssom.effects[eid(rt, this)].pseudo_text.clone() }
+pub fn KeyframeEffect_set_pseudo_element(mut rt: js.Runtime, this: Handle, v: Option<str>) fails { js.Throw } {
+    let p = need_pseudo(mut rt, v)?
+    let id = eid(rt, this)
+    rt.host.cssom.effects[id].pseudo = p
+    rt.host.cssom.effects[id].pseudo_text = pseudo_text(p)
+    effect_changed(mut rt)
+}
+pub fn KeyframeEffect_composite(rt: js.Runtime, this: Handle) -> CompositeOperation { match rt.host.cssom.effects[eid(rt, this)].composite { 1 => .Add, 2 => .Accumulate, _ => .Replace } }
+pub fn KeyframeEffect_set_composite(mut rt: js.Runtime, this: Handle, v: CompositeOperation) {
+    rt.host.cssom.effects[eid(rt, this)].composite = v.code()
+    effect_changed(mut rt)
+}
+pub fn KeyframeEffect_iteration_composite(rt: js.Runtime, this: Handle) -> IterationCompositeOperation { if rt.host.cssom.effects[eid(rt, this)].accumulate { .Accumulate } else { .Replace } }
+pub fn KeyframeEffect_set_iteration_composite(mut rt: js.Runtime, this: Handle, v: IterationCompositeOperation) {
+    rt.host.cssom.effects[eid(rt, this)].accumulate = v is .Accumulate
+    effect_changed(mut rt)
+}
+pub fn KeyframeEffect_set_keyframes(mut rt: js.Runtime, this: Handle, keyframes: js.Value) fails { js.Throw } {
+    let keys = read_keyframes(mut rt, keyframes)?
+    let id = effect_styled(mut rt, this)
+    rt.host.cssom.effects[id].keys = move keys
+    rt.host.cssom.effects[id].taken |= 1
+    effect_changed(mut rt)
+}
+/// The script name of an animated property.
+priv fn key_name(d: css.Decl) -> str {
+    if d.id == 0 { return d.name.clone() }
+    if d.id == css.prop.FLOAT { return "cssFloat" }
+    if d.id == css.prop.OFFSET_DISTANCE { return "offsetDistance" }
+    script_name(css.prop_name(d.id))
+}
+pub fn KeyframeEffect_get_keyframes(mut rt: js.Runtime, this: Handle) -> js.Value {
+    let id = effect_styled(mut rt, this)
+    let a = rt.host.cssom.effects[id].anim
+    let of_css = a != NO_SLOT && !(rt.host.cssom.anims[a].kind is .Script) && rt.host.cssom.effects[id].taken & 1 == 0
+    let keys = rt.host.cssom.effects[id].keys.clone()
+    if of_css { keys = filled(mut rt.host, id, keys) }
+    let out: Vec<js.Value> = []
+    for k in keys {
+        let o = rt.new_object()
+        let offset = if k.offset is .Some(x) { js.Value.num(x) } else { js.NULL }
+        let s1 = rt.key("offset")
+        rt.define(o, s1, offset)
+        let s2 = rt.key("computedOffset")
+        rt.define(o, s2, js.Value.num(k.at))
+        let easing = rt.str(k.easing.text())
+        let s3 = rt.key("easing")
+        rt.define(o, s3, easing)
+        let composite = rt.str(match k.composite { .None => "auto", .Some(1) => "add", .Some(2) => "accumulate", .Some(_) => if of_css { "replace" } else { "replace" } })
+        let s4 = rt.key("composite")
+        rt.define(o, s4, composite)
+        if !k.spec.is_empty() {
+            for p in k.spec {
+                let key = rt.key(p.0)
+                let v = rt.str(p.1)
+                rt.define(o, key, v)
+            }
+        } else {
+            for d in k.decls.items {
+                let key = rt.key(key_name(d))
+                let v = rt.str(css.val_text(d.v))
+                rt.define(o, key, v)
+            }
+        }
+        out.push(o)
+    }
+    rt.new_array(out)
+}
+/// Frames of a CSS animation with the values the element computes, and the ends that aren't written.
+priv fn filled(mut h: Host, id: u32, move keys: Vec<KeyFrame>) -> Vec<KeyFrame> {
+    let n = h.cssom.effects[id].target
+    let p = h.cssom.effects[id].pseudo
+    let style = plain_id(h.view.styles, n.ix, p)
+    if style == css.NO_STYLE { return keys }
+    let props: Vec<css.Decl> = []
+    for i in 0..keys.len() {
+        let own = css.settled_decls(h.view.css, h.doc, n, h.view.styles, style, keys[i].decls)
+        keys[i].decls = move own
+    }
+    for k in keys {
+        for d in k.decls.items {
+            let seen = false
+            for x in props { if x.id == d.id && x.name == d.name { seen = true } }
+            if !seen { props.push(d.clone()) }
+        }
+    }
+    let a = h.cssom.effects[id].anim
+    if a != NO_SLOT && h.cssom.anims[a].kind is .Transition { .. } { return keys }
+    let ease = if keys.is_empty() { css.ease_named("ease") } else { keys[0].easing.clone() }
+    for edge in [0.0f64, 1.0f64] {
+        let lacking: Vec<css.Decl> = []
+        for d in props {
+            let has = false
+            for k in keys { if k.at == edge { for x in k.decls.items { if x.id == d.id && x.name == d.name { has = true } } } }
+            if !has && d.id != 0 { lacking.push(css.Decl { id: d.id, v: css.computed_value(h.view.styles, style, d.id) }) }
+        }
+        if lacking.is_empty() { continue }
+        let put = false
+        for k in mut keys { if k.at == edge && !put { for d in lacking { k.decls.items.push(d.clone()) }; put = true } }
+        if put { continue }
+        let f = KeyFrame { offset: .Some(edge), at: edge, easing: ease.clone(), decls: css.Decls { items: move lacking } }
+        if edge == 0.0 { let _ = try keys.insert(0, move f) } else { keys.push(move f) }
+    }
+    keys
+}
+
+/// "Process a keyframes argument".
+priv fn read_keyframes(mut rt: js.Runtime, v: js.Value) -> Vec<KeyFrame> fails { js.Throw } {
+    if v.is_nullish() { return [] }
+    if !v.is_object() { fail rt.type_error("Keyframes must be an object, or null or undefined") }
+    let out: Vec<KeyFrame> = []
+    let eases: Vec<str> = []
+    let method = rt.get_method(v, js.sym.AT_ITERATOR)?
+    if method.is_object() {
+        for item in rt.iterate_to_vec(v)? {
+            if !item.is_object() && !item.is_nullish() { fail rt.type_error("Keyframes must be objects, or null or undefined") }
+            let b = BaseKeyframe.from_js(mut rt, item)?
+            let k = KeyFrame { offset: b.offset, composite: auto_code(b.composite) }
+            if item.is_object() {
+                for p in key_props(mut rt, item)? {
+                    let text = rt.to_text(rt.get(item, p.1)?)?
+                    put_key(mut k, p.0, text)
+                }
+            }
+            eases.push(b.easing.clone())
+            out.push(move k)
+        }
+    } else {
+        let b = BasePropertyIndexedKeyframe.from_js(mut rt, v)?
+        // Frames per property, spread evenly, then joined where offsets are the same.
+        for p in key_props(mut rt, v)? {
+            let x = rt.get(v, p.1)?
+            let values: Vec<str> = []
+            if x.is_object() && rt.get_method(x, js.sym.AT_ITERATOR)?.is_object() { for y in rt.iterate_to_vec(x)? { values.push(rt.to_text(y)?) } } else { values.push(rt.to_text(x)?) }
+            let n = values.len()
+            for i in 0..n {
+                let at = if n == 1 { 1.0 } else { i.to_f64() / (n - 1).to_f64() }
+                let done = false
+                for k in mut out { if k.at == at && !done { put_key(mut k, p.0, values[i]); done = true } }
+                if !done {
+                    let k = KeyFrame { at }
+                    put_key(mut k, p.0, values[i])
+                    out.push(move k)
+                }
+            }
+        }
+        out.sort_by { a, c => if a.at < c.at { Ordering.Less } else if a.at > c.at { Ordering.Greater } else { Ordering.Equal } }
+        let offsets: Vec<Option<f64>> = match b.offset { .None => [], .Some(.Double(d)) => [.Some(d)], .Some(.DoubleOrNullList(l)) => l.clone() }
+        for i in 0..std.num.min(out.len(), offsets.len()) { out[i].offset = offsets[i] }
+        let given: Vec<str> = match b.easing { .Text(s) => [s.clone()], .TextList(l) => l.clone() }
+        if given.is_empty() { given.push("linear") }
+        for i in 0..out.len() { eases.push(given[i % given.len()].clone()) }
+        // Those left over still have to be right.
+        for i in out.len()..given.len() { let _ = need_easing(mut rt, given[i])? }
+        let comps: Vec<CompositeOperationOrAuto> = match b.composite { .CompositeOperationOrAuto(c) => [c], .CompositeOperationOrAutoList(l) => l.clone() }
+        if !comps.is_empty() { for i in 0..out.len() { out[i].composite = auto_code(comps[i % comps.len()]) } }
+    }
+    let last = 0.0
+    for k in out {
+        if k.offset is .Some(x) {
+            if x < last { fail rt.type_error("Offsets must be monotonically non-decreasing.") }
+            if !(x >= 0.0 && x <= 1.0) { fail rt.type_error("Offsets must be null or in the range [0,1].") }
+            last = x
+        }
+    }
+    for i in 0..out.len() { out[i].easing = need_easing(mut rt, eases[i])? }
+    spread(mut out)
+    out
+}
+priv fn auto_code(c: CompositeOperationOrAuto) -> Option<u8> { match c { .Auto => .None, .Replace => .Some(0), .Add => .Some(1), .Accumulate => .Some(2) } }
+/// "Compute missing keyframe offsets".
+priv fn spread(mut keys: Vec<KeyFrame>) {
+    let n = keys.len()
+    if n == 0 { return }
+    let at: Vec<Option<f64>> = []
+    for k in keys { at.push(k.offset) }
+    if at[n - 1] is .None { at[n - 1] = .Some(1.0) }
+    if n > 1 && at[0] is .None { at[0] = .Some(0.0) }
+    let i: u64 = 0
+    while i < n {
+        if at[i] is .Some(x) { keys[i].at = x; i += 1; continue }
+        let j = i
+        while at[j] is .None { j += 1 }
+        let a = keys[i - 1].at
+        let b = at[j] ?? 1.0
+        for k in i..j { keys[k].at = a + (b - a) * (k - i + 1).to_f64() / (j - i + 1).to_f64() }
+        i = j
+    }
+}
+/// The animatable properties an object has, by name, with the CSS name each means.
+priv fn key_props(mut rt: js.Runtime, o: js.Value) -> Vec<(str, js.Key)> fails { js.Throw } {
+    let out: Vec<(str, str, js.Key)> = []
+    for k in rt.own_keys(o.ix())? {
+        if !k.is_string() { continue }
+        let name = rt.key_text(k)
+        if name == "offset" || name == "float" || name == "composite" || name == "easing" { continue }
+        let css_name = ""
+        if name.starts_with("--") { css_name = name.clone() }
+        else if name == "cssFloat" { css_name = "float" }
+        else if name == "cssOffset" { css_name = "offset" }
+        else if !name.contains("-") {
+            let p = style_name(name)
+            if p == 0 || !css.is_short(p) && !css.can_animate(p) || p == css.prop.ALL || p == css.prop.ANIMATION || p == css.prop.TRANSITION { continue }
+            css_name = css.prop_name(p)
+        }
+        if css_name.is_empty() { continue }
+        let d = rt.get_own(o.ix(), k)?
+        if d is .Some(x) { if x.flags & js.ENUMERABLE != 0 { out.push((name, css_name, k)) } }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    // Longhands after the shorthands that also set them: the narrower one wins.
+    let list: Vec<(str, js.Key)> = []
+    for pass in 0..2 { for x in out { if css.is_short(css.prop_find(x.1)) == (pass == 0) { list.push((x.1.clone(), x.2)) } } }
+    list
+}
+priv fn put_key(mut k: KeyFrame, name: str, text: str) {
+    let d = css.Decls {}
+    if !d.set(name, text, false) { return }
+    let shown = if name.starts_with("--") { base.own(name) } else if name == "float" { "cssFloat" } else if name == "offset" { "cssOffset" } else { script_name(name) }
+    k.spec.push((move shown, d.get(name)))
+    for x in d.items {
+        k.decls.items.retain { y => y.id != x.id || y.name != x.name }
+        k.decls.items.push(x.clone())
+    }
+}
+
+// -- Animatable -------------------------------------------------------------------------------------------------------
+
+pub fn Animatable_animate(mut rt: js.Runtime, this: base.NodeId, keyframes: js.Value, options: UnrestrictedDoubleOrKeyframeAnimationOptions) -> Handle fails { js.Throw } {
+    let o = KeyframeAnimationOptions {}
+    match options {
+        .UnrestrictedDouble(d) => o.base.base.duration = UnrestrictedDoubleOrText.UnrestrictedDouble(d)
+        .KeyframeAnimationOptions(x) => o = x.clone()
+    }
+    let e = make_effect(mut rt, this, keyframes, o.base)?
+    let a = new_anim(mut rt.host, e, .Script)
+    rt.host.cssom.anims[a].name = o.id.clone()
+    let h = anim_handle(mut rt, a)
+    if !o.timeline.is_undefined() {
+        rt.host.cssom.anims[a].timeline = o.timeline.is_object()
+        attach_timeline(mut rt, a, o.timeline)
+        rt.host.slots.animation.at[h.ix].timeline = o.timeline
+    }
+    let r = try anim_play(mut rt.host, a, true)
+    flush_notes(mut rt)
+    if r is .Err(x) { fail state_error(mut rt, x) }
+    h
+}
+priv fn anims_in(mut rt: js.Runtime, keep: (Effect) -> bool) -> Vec<Handle> {
+    rt.host.ensure_style()
+    let doc = rt.host.at
+    let ids: Vec<u32> = []
+    for a in 0..rt.host.cssom.anims.len().to_u32() {
+        let x: view Anim = rt.host.cssom.anims[a]
+        if x.doc != doc || x.effect == NO_SLOT || !anim_relevant(rt.host, a) { continue }
+        if keep(rt.host.cssom.effects[x.effect]) { ids.push(a) }
+    }
+    let place = places(rt.host, ids.len())
+    ids.sort_by { a, b => anim_before(rt.host, a, b, place) }
+    let out: Vec<Handle> = []
+    for a in ids { out.push(anim_handle(mut rt, a)) }
+    out
+}
+pub fn Animatable_get_animations(mut rt: js.Runtime, this: base.NodeId, options: GetAnimationsOptions) -> Vec<Handle> fails { js.Throw } {
+    let p = need_pseudo(mut rt, options.pseudo_element.clone())?
+    let d: Vec<base.NodeId> = []
+    if options.subtree {
+        let n = this
+        while n.is_some() { d.push(n); n = rt.host.doc.next_in(n, this) }
+    }
+    let deep = options.subtree
+    anims_in(mut rt) { e => if deep { d.contains(e.target) && (e.target != this || p is .None || e.pseudo == p) } else { e.target == this && e.pseudo == p } }
+}
+pub fn DocumentOrShadowRoot_get_animations(mut rt: js.Runtime, this: base.NodeId) -> Vec<Handle> {
+    let inside: Set<u32> = Set.new()
+    let n = this
+    while n.is_some() { inside.insert(n.ix); n = rt.host.doc.next_in(n, this) }
+    anims_in(mut rt) { e => e.target.is_some() && inside.contains(e.target.ix) }
+}

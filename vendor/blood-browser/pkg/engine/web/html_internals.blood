@@ -1,0 +1,49 @@
+namespace web
+
+pub struct CustomStateSet { pub values: Vec<str> = [] }
+
+pub fn ElementInternals_validity(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
+    let owner = need_form(mut rt, this)?
+    add_validity_state(mut rt, ValidityState { owner })
+}
+pub fn ElementInternals_set_form_value(mut rt: js.Runtime, this: Handle, value: js.Value, state: js.Value) fails { js.Throw } {
+    let n = need_form(mut rt, this)?
+    let v = value
+    let cls = unwrap(rt, value).cls
+    if !v.is_nullish() && cls != CLS_FILE && cls != CLS_FORM_DATA { v = rt.to_string(value)? }
+    if cls == CLS_FORM_DATA {
+        let data = rt.host.slots.form_data.at[unwrap(rt, value).ix].clone()
+        let copy = add_form_data(mut rt, move data)
+        v = wrap_form_data(mut rt, copy)
+    }
+    let i = field_ix(mut rt.host, n)
+    if rt.host.html_api.data[i].form_value is .Some(old) { rt.unroot(old) }
+    let root = rt.root(v)
+    rt.host.html_api.data[i].form_value = .Some(root)
+    rt.host.slots.element_internals.at[this.ix].value = v
+    rt.host.slots.element_internals.at[this.ix].state = if state.is_undefined() { v } else { state }
+}
+pub fn ElementInternals_states(mut rt: js.Runtime) -> Handle { add_custom_state_set(mut rt, CustomStateSet {}) }
+pub fn CustomStateSet_size(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.custom_state_set.at[this.ix].values.len().to_u32() }
+pub fn CustomStateSet_pair_at(rt: js.Runtime, this: Handle, i: u32) -> Option<(str, str)> {
+    let .Some(s) = rt.host.slots.custom_state_set.at[this.ix].values.get_view(i.to_u64()) else { return .None }
+    .Some((base.own(s), base.own(s)))
+}
+pub fn CustomStateSet_has(rt: js.Runtime, this: Handle, key: str) -> bool { rt.host.slots.custom_state_set.at[this.ix].values.contains(key) }
+pub fn CustomStateSet_add(mut rt: js.Runtime, this: Handle, key: str) -> js.Value {
+    if !CustomStateSet_has(rt, this, key) {
+        rt.host.slots.custom_state_set.at[this.ix].values.push(base.own(key))
+        rt.host.doc.version += 1
+    }
+    wrap_custom_state_set(mut rt, this)
+}
+pub fn CustomStateSet_delete(mut rt: js.Runtime, this: Handle, key: str) -> bool {
+    if !CustomStateSet_has(rt, this, key) { return false }
+    rt.host.slots.custom_state_set.at[this.ix].values.retain { v => v != key }
+    rt.host.doc.version += 1
+    true
+}
+pub fn CustomStateSet_clear(mut rt: js.Runtime, this: Handle) {
+    rt.host.slots.custom_state_set.at[this.ix].values.clear()
+    rt.host.doc.version += 1
+}

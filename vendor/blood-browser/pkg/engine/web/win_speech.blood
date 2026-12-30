@@ -1,0 +1,91 @@
+/// Speech synthesis on a host without voices: the objects are there, as pages expect, and every utterance fails.
+namespace web
+
+pub struct SpeechSynthesis {}
+
+pub struct SpeechSynthesisUtterance {
+    priv text: Option<str> = .Some("")
+    priv lang: Option<str> = .Some("")
+    priv voice: js.Value = js.NULL
+    priv volume: f32 = 1.0
+    priv rate: f32 = 1.0
+    priv pitch: f32 = 1.0
+}
+pub fn SpeechSynthesisUtterance.trace(u: SpeechSynthesisUtterance, mut m: Trace) { m.value(u.voice) }
+
+pub fn Window_speech_synthesis(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_SPEECH_SYNTHESIS) }
+
+pub fn SpeechSynthesis_pending() -> bool { false }
+pub fn SpeechSynthesis_speaking(rt: js.Runtime) -> bool { !rt.host.platform.realm.speech.is_empty() }
+pub fn SpeechSynthesis_paused(rt: js.Runtime) -> bool { rt.host.platform.realm.speech_paused }
+pub fn SpeechSynthesis_pause(mut rt: js.Runtime) { rt.host.platform.realm.speech_paused = true }
+pub fn SpeechSynthesis_resume(mut rt: js.Runtime) { rt.host.platform.realm.speech_paused = false }
+pub fn SpeechSynthesis_get_voices() -> Vec<js.Value> { [] }
+
+pub fn SpeechSynthesis_speak(mut rt: js.Runtime, utterance: Handle) {
+    let v = wrap_speech_synthesis_utterance(mut rt, utterance)
+    let root = rt.root(v)
+    rt.host.platform.realm.speech.push(root)
+    win_job(mut rt, 12, [v], 0)
+}
+
+pub fn SpeechSynthesis_cancel(mut rt: js.Runtime) {
+    while !rt.host.platform.realm.speech.is_empty() {
+        let r = rt.host.platform.realm.speech[0]
+        let _ = try rt.host.platform.realm.speech.remove(0)
+        let v = rt.rooted(r)
+        rt.unroot(r)
+        win_job(mut rt, 13, [v], 0)
+    }
+}
+
+/// The turn of an utterance came: there's nothing to say it with. After a cancel it was interrupted instead.
+priv fn speech_failed(mut rt: js.Runtime, utterance: js.Value, cancelled: bool) fails { js.Throw } {
+    if !cancelled {
+        let at: Option<u64> = .None
+        for i in 0..rt.host.platform.realm.speech.len() { if rt.rooted(rt.host.platform.realm.speech[i]) == utterance { at = .Some(i); break } }
+        let .Some(i) = at else { return }
+        let r = rt.host.platform.realm.speech[i]
+        let _ = try rt.host.platform.realm.speech.remove(i)
+        rt.unroot(r)
+    }
+    let init = SpeechSynthesisErrorEventInit { base: SpeechSynthesisEventInit { utterance }, error: if cancelled { "canceled" } else { "synthesis-failed" } }
+    let h = SpeechSynthesisErrorEvent_new(mut rt, "error", init)
+    let _ = dispatch_event(mut rt, unwrap(rt, utterance), h, true)
+}
+
+pub fn SpeechSynthesisUtterance_new(mut rt: js.Runtime, text: Option<str>) -> Handle {
+    add_speech_synthesis_utterance(mut rt, SpeechSynthesisUtterance { text: if text is .None { .Some("") } else { text.clone() } })
+}
+pub fn SpeechSynthesisUtterance_text(rt: js.Runtime, this: Handle) -> Option<str> { rt.host.slots.speech_synthesis_utterance.at[this.ix].text.clone() }
+pub fn SpeechSynthesisUtterance_set_text(mut rt: js.Runtime, this: Handle, v: Option<str>) { rt.host.slots.speech_synthesis_utterance.at[this.ix].text = v.clone() }
+pub fn SpeechSynthesisUtterance_lang(rt: js.Runtime, this: Handle) -> Option<str> { rt.host.slots.speech_synthesis_utterance.at[this.ix].lang.clone() }
+pub fn SpeechSynthesisUtterance_set_lang(mut rt: js.Runtime, this: Handle, v: Option<str>) { rt.host.slots.speech_synthesis_utterance.at[this.ix].lang = v.clone() }
+pub fn SpeechSynthesisUtterance_voice(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.speech_synthesis_utterance.at[this.ix].voice }
+pub fn SpeechSynthesisUtterance_set_voice(mut rt: js.Runtime, this: Handle, v: js.Value) { rt.host.slots.speech_synthesis_utterance.at[this.ix].voice = if v.is_nullish() { js.NULL } else { v } }
+pub fn SpeechSynthesisUtterance_volume(rt: js.Runtime, this: Handle) -> f32 { rt.host.slots.speech_synthesis_utterance.at[this.ix].volume }
+pub fn SpeechSynthesisUtterance_set_volume(mut rt: js.Runtime, this: Handle, v: f32) { rt.host.slots.speech_synthesis_utterance.at[this.ix].volume = v.clamp(0.0, 1.0) }
+pub fn SpeechSynthesisUtterance_rate(rt: js.Runtime, this: Handle) -> f32 { rt.host.slots.speech_synthesis_utterance.at[this.ix].rate }
+pub fn SpeechSynthesisUtterance_set_rate(mut rt: js.Runtime, this: Handle, v: f32) { rt.host.slots.speech_synthesis_utterance.at[this.ix].rate = v.clamp(0.1, 10.0) }
+pub fn SpeechSynthesisUtterance_pitch(rt: js.Runtime, this: Handle) -> f32 { rt.host.slots.speech_synthesis_utterance.at[this.ix].pitch }
+pub fn SpeechSynthesisUtterance_set_pitch(mut rt: js.Runtime, this: Handle, v: f32) { rt.host.slots.speech_synthesis_utterance.at[this.ix].pitch = v.clamp(0.0, 2.0) }
+
+pub fn SpeechSynthesisEvent_new(mut rt: js.Runtime, name: str, init: SpeechSynthesisEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_SPEECH_SYNTHESIS_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn SpeechSynthesisEvent_utterance(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "utterance", js.NULL) }
+pub fn SpeechSynthesisEvent_char_index(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "charIndex", js.Value.int(0)) }
+pub fn SpeechSynthesisEvent_char_length(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "charLength", js.Value.int(0)) }
+pub fn SpeechSynthesisEvent_elapsed_time(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "elapsedTime", js.Value.int(0)) }
+pub fn SpeechSynthesisEvent_name(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "name", js.EMPTY_STRING) }
+
+pub fn SpeechSynthesisErrorEvent_new(mut rt: js.Runtime, name: str, init: SpeechSynthesisErrorEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_SPEECH_SYNTHESIS_ERROR_EVENT, name, init.base.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn SpeechSynthesisErrorEvent_error(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "error", js.EMPTY_STRING) }

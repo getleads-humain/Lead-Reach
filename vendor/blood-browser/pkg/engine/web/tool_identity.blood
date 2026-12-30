@@ -1,0 +1,166 @@
+/// Driver-controlled, same-origin loopback identity providers. This is
+/// not a cross-site login broker. No cookies, redirects or OS accounts.
+/// The pending Promise lives in the requesting WindowState and is never
+/// exposed to another document, even in the same page process.
+namespace web
+
+pub struct TestIdentity {
+    pub config: str, pub origin: str, pub client: str, pub host: str
+    pub accounts: Vec<TestAccount> = []
+    pub selected: Option<u64> = .None
+    pub ready: f64 = 0.0
+    priv pending: js.Root
+    priv endpoint: str = ""
+    priv sent: bool = false
+}
+
+pub struct TestAccount {
+    pub id: str, pub name: str, pub email: str, pub given: str, pub picture: str
+    pub returning: bool
+}
+
+priv fn identity_text(mut rt: js.Runtime, data: js.Value, key: str) -> str fails { js.Throw } {
+    let v = rt.get_str(data,key)?
+    if v.is_undefined() || v.is_null() { return "" }
+    if !v.is_string() || rt.str_len(v) > 4096 { fail rt.type_error("Invalid provider field") }
+    rt.to_utf8(v)
+}
+
+priv fn identity_url(mut rt: js.Runtime, origin: str, base_url: str, path: str) -> str fails { js.Throw } {
+    if path == "" || path.contains("@") { fail auth_error(mut rt,"SecurityError") }
+    let url = std.url.resolve(base_url,path) ?? fail auth_error(mut rt,"SecurityError")
+    if url.origin() != origin { fail auth_error(mut rt,"SecurityError") }
+    url.text.clone()
+}
+
+priv fn finish_identity(mut rt: js.Runtime, value: js.Value, ok: bool) {
+    let .Some(request) = std.mem.take(mut rt.host.platform.realm.identity) else { return }
+    let p = rt.rooted(request.pending)
+    rt.unroot(request.pending)
+    if ok { rt.resolve(p,value) }
+    else { let e = auth_error(mut rt,"NotAllowedError"); rt.reject(p,e.v) }
+}
+
+priv fn identity_fetch(mut rt: js.Runtime, url: str, phase: u32, body: str) fails { js.Throw } {
+    let init = RequestInit { redirect: .Some(.Error), mode: .Some(.SameOrigin), credentials: .Some(.Omit) }
+    if body != "" {
+        init.method = .Some("POST")
+        init.headers = .Some(.BytesRecord([("content-type","application/x-www-form-urlencoded")]))
+        init.body = .Some(.Usv(base.own(body)))
+    }
+    let p = WindowOrWorkerGlobalScope_fetch(mut rt,.Usv(base.own(url)),init)?
+    if rt.host.platform.realm.identity_mod == NO_SLOT {
+        rt.host.platform.realm.identity_mod = rt.add_mod(js.NativeMod { f: identity_callback })
+    }
+    let m = rt.host.platform.realm.identity_mod
+    let decode = rt.new_native(m,1,"",1)
+    let reply = rt.new_native(m,phase,"",1)
+    let failed = rt.new_native(m,0,"",1)
+    let parsed = rt.then(p,decode,js.UNDEFINED)
+    let done = rt.then(parsed,reply,js.UNDEFINED)
+    let _ = rt.then(done,js.UNDEFINED,failed)
+}
+
+priv fn identity_request(mut rt: js.Runtime, data: js.Value, origin: str) -> js.Value fails { js.Throw } {
+    let list = rt.get_str(data,"providers")?
+    if rt.class_of(list) != js.CLASS_ARRAY || rt.array_len(list.ix()) != 1 { fail auth_error(mut rt,"NotSupportedError") }
+    let provider = rt.get(list,js.Key.index(0))?
+    let path = identity_text(mut rt,provider,"configURL")?
+    let client = identity_text(mut rt,provider,"clientId")?
+    if client == "" { fail rt.type_error("Expected provider clientId") }
+    let config = identity_url(mut rt,origin,origin,path)?
+    let loc = std.url.parse(config) ?? fail auth_error(mut rt,"SecurityError")
+    if rt.host.platform.realm.identity.is_some() || rt.host.platform.realm.identity_cooldown > rt.host.io.now_ms() {
+        fail auth_error(mut rt,"NotAllowedError")
+    }
+    let promise = rt.new_promise()
+    let root = rt.root(promise)
+    rt.host.platform.realm.identity = .Some(TestIdentity { config: config.clone(), origin: base.own(origin), client, host: loc.host.clone(), pending: root })
+    identity_fetch(mut rt,config,2,"") catch { js.Throw { .. } => finish_identity(mut rt,js.UNDEFINED,false) }
+    promise
+}
+
+priv fn identity_callback(mut rt: js.Runtime, phase: u32, base: u32, argc: u32) -> bool {
+    let v = rt.arg(js.Args { base,argc },0)
+    rt.ret = identity_step(mut rt,phase,v) catch { js.Throw { v } => return rt.threw(v) }
+    true
+}
+
+priv fn identity_step(mut rt: js.Runtime, phase: u32, data: js.Value) -> js.Value fails { js.Throw } {
+    if phase == 0 { finish_identity(mut rt,js.UNDEFINED,false); return js.UNDEFINED }
+    if phase == 1 {
+        let response = unwrap(rt,data)
+        if response.cls != CLS_RESPONSE || !Response_ok(rt,Handle { ix: response.ix }) { fail auth_error(mut rt,"NetworkError") }
+        return Body_json(mut rt,response)?
+    }
+    let request = rt.host.platform.realm.identity.clone() ?? return js.UNDEFINED
+    if phase == 2 {
+        let path = identity_text(mut rt,data,"accounts_endpoint")?
+        let accounts = identity_url(mut rt,request.origin,request.config,path)?
+        let grant = identity_text(mut rt,data,"id_assertion_endpoint")?
+        request.endpoint = identity_url(mut rt,request.origin,request.config,grant)?
+        rt.host.platform.realm.identity = .Some(move request)
+        identity_fetch(mut rt,accounts,3,"")?
+    } else if phase == 3 {
+        let list = rt.get_str(data,"accounts")?
+        if rt.class_of(list) != js.CLASS_ARRAY || rt.array_len(list.ix()) > 128 { fail rt.type_error("Invalid account list") }
+        for i in 0..rt.array_len(list.ix()) {
+            let item = rt.get(list,js.Key.index(i))?
+            let id = identity_text(mut rt,item,"id")?
+            let name = identity_text(mut rt,item,"name")?
+            let email = identity_text(mut rt,item,"email")?
+            if id == "" || name == "" || email == "" { continue }
+            let clients = rt.get_str(item,"approved_clients")?
+            let returning = false
+            if rt.class_of(clients) == js.CLASS_ARRAY {
+                for j in 0..std.num.min(256u32,rt.array_len(clients.ix())) {
+                    let x = rt.get(clients,js.Key.index(j))?
+                    if x.is_string() && rt.to_utf8(x) == request.client { returning = true }
+                }
+            }
+            request.accounts.push(TestAccount { id,name,email,returning,
+                given: identity_text(mut rt,item,"given_name")?, picture: identity_text(mut rt,item,"picture")? })
+        }
+        if request.accounts.is_empty() { fail auth_error(mut rt,"NotAllowedError") }
+        request.ready = rt.host.io.now_ms() + 200.0
+        rt.host.platform.realm.identity = .Some(move request)
+    } else if phase == 4 {
+        let token = identity_text(mut rt,data,"token")?
+        if token == "" { fail auth_error(mut rt,"NetworkError") }
+        let result = rt.new_object()
+        rt.set_tag(result,"IdentityCredential")
+        win_text(mut rt,result,"type","identity")
+        win_text(mut rt,result,"token",token)
+        finish_identity(mut rt,result,true)
+    }
+    js.UNDEFINED
+}
+
+pub fn Host.identity_dialog(h: Host, delay: bool) -> Option<TestIdentity> {
+    let .Some(request) = h.platform.realm.identity else { return .None }
+    if request.sent || request.accounts.is_empty() || delay && request.ready > h.io.now_ms() { return .None }
+    .Some(request.clone())
+}
+
+pub fn Host.identity_reset(mut h: Host) { h.platform.realm.identity_cooldown = 0.0 }
+
+pub fn identity_cancel(mut rt: js.Runtime) {
+    rt.host.platform.realm.identity_cooldown = rt.host.io.now_ms() + 1000.0
+    finish_identity(mut rt,js.UNDEFINED,false)
+}
+
+pub fn identity_choose(mut rt: js.Runtime, index: u64, confirm: bool) fails { js.Throw } {
+    let request = rt.host.platform.realm.identity.clone() ?? fail auth_error(mut rt,"NotAllowedError")
+    if index >= request.accounts.len() || request.sent { fail auth_error(mut rt,"InvalidStateError") }
+    request.selected = .Some(index)
+    if !confirm { rt.host.platform.realm.identity = .Some(move request); return }
+    let body = "client_id="
+    std.url.encode_form(mut body,request.client)
+    body.push("&account_id=")
+    std.url.encode_form(mut body,request.accounts[index].id)
+    body.push("&disclosure_text_shown=true")
+    let url = request.endpoint.clone()
+    request.sent = true
+    rt.host.platform.realm.identity = .Some(move request)
+    identity_fetch(mut rt,url,4,body) catch { js.Throw { .. } => finish_identity(mut rt,js.UNDEFINED,false) }
+}

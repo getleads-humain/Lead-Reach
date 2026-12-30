@@ -1,0 +1,103 @@
+namespace web
+
+test "WebGL: JS pipeline, context exclusivity, GC, presentation and resize" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let node = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        if (WebGLRenderingContext.RGBA!==6408 || WebGL2RenderingContext.RGBA!==6408) throw Error("enum");
+        canvas.width=8; canvas.height=8;
+        var gl=canvas.getContext('webgl',{preserveDrawingBuffer:true});
+        gl instanceof WebGLRenderingContext && gl.canvas===canvas &&
+          canvas.getContext("experimental-webgl")===gl && !canvas.getContext("2d") &&
+          !canvas.getContext("webgl2") && gl.drawingBufferWidth===8
+        ""","gl")? == js.TRUE
+    rt.collect()
+    assert rt.eval_script("""
+        var p=gl.createProgram();
+        function attach(type,src){
+            let s=gl.createShader(type);
+            gl.shaderSource(s,src); gl.compileShader(s);
+            if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));
+            gl.attachShader(p,s);
+        }
+        attach(gl.VERTEX_SHADER,"attribute vec2 a; void main(){ gl_Position=vec4(a,0.,1.); }");
+        attach(gl.FRAGMENT_SHADER,"precision mediump float; uniform vec2 size; void main(){ gl_FragColor=vec4(gl_FragCoord.xy/size,0.,1.); }");
+        gl.linkProgram(p); gl.useProgram(p);
+        gl.uniform2f(gl.getUniformLocation(p,'size'),8,8);
+        var b=gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER,b);
+        gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+        var a=gl.getAttribLocation(p,'a');
+        gl.enableVertexAttribArray(a);
+        gl.vertexAttribPointer(a,2,gl.FLOAT,false,0,0);
+        gl.getProgramParameter(p,gl.LINK_STATUS) && gl.getError()===gl.NO_ERROR
+        ""","gl")? == js.TRUE
+    rt.collect()
+    assert rt.eval_script("""
+        gl.drawArrays(gl.TRIANGLES,0,3);
+        var bytes=new Uint8Array(4);
+        gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,bytes);
+        bytes.join()==='16,16,0,255' && gl.getError()===gl.NO_ERROR &&
+          gl.getParameter(gl.CURRENT_PROGRAM)===p
+        ""","gl")? == js.TRUE
+    let r = rt.host.canvases.nodes.get(cv_key(rt.host,node))?
+    assert cv(rt,r).surface.pixels().px[1] == 239
+    assert rt.eval_script("canvas.width=5;gl.drawingBufferWidth===5 && gl.getParameter(gl.VIEWPORT)[2]===8","gl")? == js.TRUE
+}
+
+test "WebGL: offscreen, errors and loss" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    assert rt.eval_script("""
+        var c=new OffscreenCanvas(2,2),g=c.getContext("webgl2",{alpha:false});
+        g.clearColor(1,0,0,0); g.clear(g.COLOR_BUFFER_BIT);
+        var px = new Uint8Array(4);
+        g.readPixels(0,1,1,1,g.RGBA,g.UNSIGNED_BYTE,px);
+        g.enable(-1);
+        g.canvas===c && px.join()==='255,0,0,255' &&
+         g.getError()===g.INVALID_ENUM && g.getError()===0
+        ""","gl")? == js.TRUE
+    rt.collect()
+    assert rt.eval_script("""
+        var ext=g.getExtension('WEBGL_lose_context');
+        ext.loseContext();g.isContextLost() && g.getError()===g.CONTEXT_LOST_WEBGL
+        ""","gl")? == js.TRUE
+}
+
+test "WebGL: loss event is queued; restoration invalidates old GL objects" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var g=canvas.getContext("webgl"),old=g.createBuffer(),events=[];
+        g.bindBuffer(g.ARRAY_BUFFER,old);
+        var ext=g.getExtension('WEBGL_lose_context');
+        canvas.addEventListener('webglcontextlost',event=>{
+            event.preventDefault();
+            events.push('lost');
+            ext.restoreContext();
+        });
+        canvas.addEventListener('webglcontextrestored',()=>{
+            events.push('restored');
+        });
+        ext.loseContext();
+        g.isContextLost()&&!events.length
+        ""","loss")? == js.TRUE
+    rt.collect()
+    rt.run_jobs()?
+    assert rt.eval_script("""
+        events.join()==='lost,restored' && !g.isContextLost() && !g.isBuffer(old)
+        ""","restore")? == js.TRUE
+}
+
+test "WebGL: ordinary draw does not warn" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        var g=canvas.getContext('webgl');g.clearColor(0,1,0,1);g.clear(g.COLOR_BUFFER_BIT);g.getError()===g.NO_ERROR
+        ""","ordinary")? == js.TRUE
+    assert rt.host.platform.output.is_empty()
+}

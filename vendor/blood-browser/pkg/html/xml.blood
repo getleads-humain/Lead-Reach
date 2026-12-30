@@ -1,0 +1,278 @@
+/// Non-validating XML for DOMParser and images. No external resources or DTD expansion.
+namespace html
+
+@derive(Copy, Show)
+pub struct XmlError { pub at: u64 }
+
+/// The DOMParser form: a document rooted at parsererror on malformed input.
+pub fn parse_xml(text: str) -> dom.Document {
+    parse_xml_checked(text) catch {
+        XmlError { at } => {
+            let d = dom.Document.new()
+            d.content_type = "application/xml"
+            let xmlns = d.atoms.intern("xmlns")
+            let name = d.atoms.intern("parsererror")
+            let n = d.create_element_with(name, .Other, base.NO_ATOM, [
+                dom.Attr { name: xmlns, ns: .XmlNs, value: "http://www.mozilla.org/newlayout/xml/parsererror.xml" }
+            ])
+            let root = d.root
+            d.append(root, n)
+            let message = d.create_text("XML parse error at byte $at")
+            d.append(n, message)
+            d
+        }
+    }
+}
+
+priv fn xml_ns(uri: str) -> dom.Ns {
+    match uri {
+        "" => .None
+        "http://www.w3.org/1999/xhtml" => .Html
+        "http://www.w3.org/2000/svg" => .Svg
+        "http://www.w3.org/1998/Math/MathML" => .MathMl
+        "http://www.w3.org/XML/1998/namespace" => .Xml
+        "http://www.w3.org/2000/xmlns/" => .XmlNs
+        "http://www.w3.org/1999/xlink" => .XLink
+        _ => .Other
+    }
+}
+
+priv fn xml_value(s: str, at: u64, attr: bool) -> str fails { XmlError } {
+    let b: [u8] = s
+    let i: u64 = 0
+    // The scanner's decoder leaves malformed or unknown references verbatim.
+    while i < b.len() {
+        let start = scan1(b, i, '&')
+        if start == b.len() { break }
+        let end = scan2(b, start + 1, ';', '&')
+        if end == b.len() || b[end] != ';' || xml.decode(b[start..end + 1]).len() >= end + 1 - start {
+            fail XmlError { at: at + start }
+        }
+        i = end + 1
+    }
+    if attr { return xml.decode(s.replace("\n", " ").replace("\t", " ")) }
+    xml.decode(b)
+}
+
+@derive(Copy)
+priv struct Binding { key: base.Atom, old: base.Atom }
+
+priv struct XmlScope {
+    uris: Map<base.Atom, base.Atom> = Map.new()
+    changes: Vec<Binding> = []
+}
+
+priv fn restore_scope(mut scope: XmlScope, size: u64) {
+    while scope.changes.len() > size {
+        let last = scope.changes.len() - 1
+        let b = scope.changes[last]
+        scope.changes.truncate(last)
+        scope.uris.insert(b.key, b.old)
+    }
+}
+
+priv fn xml_name(mut d: dom.Document, q: str, at: u64) -> (base.Atom, base.Atom) fails { XmlError } {
+    let i = scan1(q, 0, ':')
+    if i == q.len() { return (base.NO_ATOM, d.atoms.intern(q)) }
+    if i == 0 || i + 1 == q.len() || scan1(q, i + 1, ':') < q.len() { fail XmlError { at } }
+    let c = q.byte(i + 1)
+    if c < 128 && !is_alpha(c) && c != '_' { fail XmlError { at } }
+    let prefix = d.atoms.intern(q[..i])
+    (prefix, d.atoms.intern(q[i + 1..]))
+}
+
+priv fn resolve(scope: XmlScope, prefix: base.Atom, at: u64) -> base.Atom fails { XmlError } {
+    let uri = scope.uris.get(prefix) ?? base.NO_ATOM
+    if uri == base.NO_ATOM && prefix != base.NO_ATOM { fail XmlError { at } }
+    uri
+}
+
+priv fn xml_element(mut d: dom.Document, mut scope: XmlScope, s: str, t: xml.Token) -> base.NodeId fails { XmlError } {
+    let attrs: Vec<dom.Attr> = []
+    let xmlns = d.atoms.intern("xmlns")
+    let builtin = d.atoms.intern("xml")
+    let it = t.attrs(s)
+    while it.next(s) is .Some(a) {
+        let at = a.name_start
+        let (prefix, name) = xml_name(mut d, s[at..a.name_end], at)?
+        let value = xml_value(s[a.value_start..a.value_end], a.value_start, true)?
+        let ns: dom.Ns = .None
+        if prefix == xmlns || (prefix == base.NO_ATOM && name == xmlns) {
+            let key = if prefix == xmlns { name } else { base.NO_ATOM }
+            if key == xmlns || (key != base.NO_ATOM && value == "") || (key == builtin) != (value == xml_uri(.Xml)) ||
+                value == xml_uri(.XmlNs) { fail XmlError { at } }
+            ns = .XmlNs
+            let old = scope.uris.get(key) ?? base.NO_ATOM
+            scope.changes.push(Binding { key, old })
+            scope.uris.insert(key, d.atoms.intern(value))
+        }
+        attrs.push(dom.Attr { name, prefix, ns, value: move value })
+    }
+    // A declaration can follow its uses. Compare expanded attribute names, not prefixes.
+    let seen: Set<u64> = Set.new()
+    for a in mut attrs {
+        if a.prefix == base.NO_ATOM || a.ns is .XmlNs { continue }
+        let uri = resolve(scope, a.prefix, t.start)?
+        a.ns = xml_ns(d.atoms.text(uri))
+        if a.ns is .Other { a.uri = uri }
+        if !seen.insert(uri.ix.to_u64() << 32 | a.name.ix.to_u64()) { fail XmlError { at: t.start } }
+    }
+    let (prefix, name) = xml_name(mut d, s[t.name_start..t.name_end], t.start)?
+    let uri = resolve(scope, prefix, t.start)?
+    let ns = xml_ns(d.atoms.text(uri))
+    let n = d.create_element_with(name, ns, prefix, move attrs)
+    if ns is .Other { d.nodes[n.ix].uri = uri }
+    n
+}
+
+@derive(Copy)
+priv struct XmlParent { parent: base.NodeId, mark: u64, name: base.Atom }
+
+/// Error offsets are in the normalized UTF-8 input after BOM and newline processing.
+pub fn parse_xml_checked(text: str) -> dom.Document fails { XmlError } {
+    let s: str = ""
+    let cr = false
+    let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    push_newlines(mut s, text[from..], mut cr)
+    let d = dom.Document.new()
+    d.content_type = "application/xml"
+    let scope = XmlScope {}
+    let builtin = d.atoms.intern("xml")
+    scope.uris.insert(builtin, d.atoms.intern(xml_uri(.Xml)))
+    let stack: Vec<XmlParent> = []
+    let clone_budget = CLONE_LIMIT
+    let parent = d.root
+    let root = false
+    let doctype = false
+    let scan = xml.Scanner.new()
+    scan.push(s)
+    scan.finish()
+    let pos: u64 = 0
+    loop {
+        let .Some(step) = (try scan.next()).ok() else { fail XmlError { at: pos } }
+        let .Token { token: t } = step else { break }
+        // As many nodes as an HTML document may have (`Options.max_nodes`).
+        if d.nodes.len() > 1_000_000 { fail XmlError { at: t.start } }
+        let at = t.start
+        pos = t.end
+        let body: view str = s[t.body_start..t.body_end]
+        let q: view str = s[t.name_start..t.name_end]
+        let node = base.NO_NODE
+        match t.kind {
+            .Text => {
+                if stack.len() == 0 {
+                    if has_nonspace(body) { fail XmlError { at } }
+                    continue
+                }
+                node = d.create_text(xml_value(body, at, false)?)
+            }
+            .Cdata => {
+                if stack.len() == 0 { fail XmlError { at } }
+                node = d.create_cdata(body)
+            }
+            .Comment => { node = d.create_comment(body) }
+            .Pi => {
+                let data: view str = body[skip_space(body, 0)..]
+                if lowered(q) == "xml" {
+                    if at != 0 || q != "xml" || !xml_declaration(data) { fail XmlError { at } }
+                    continue
+                }
+                node = d.create_pi(q, data)
+            }
+            .Declaration => {
+                if root || doctype || q != "DOCTYPE" { fail XmlError { at } }
+                doctype = true
+                node = xml_doctype(mut d, s[t.name_end..t.end - 1], at)?
+            }
+            .StartTag | .EmptyTag => {
+                if stack.len() == 0 && root { fail XmlError { at } }
+                root = true
+                let mark = scope.changes.len()
+                node = xml_element(mut d, mut scope, s, t)?
+                d.append(parent, node)
+                if t.kind is .StartTag {
+                    stack.push(XmlParent { parent, mark, name: d.atoms.intern(q) })
+                    parent = if d.at(node).content.is_some() { d.at(node).content } else { node }
+                } else { restore_scope(mut scope, mark) }
+                continue
+            }
+            .EndTag => {
+                let .Some(frame) = (try stack.pop()).ok() else { fail XmlError { at } }
+                if d.atoms.text(frame.name) != q { fail XmlError { at } }
+                if d.is_element(parent, base.atom.SELECT) { finish_select(mut d, parent, mut clone_budget) }
+                parent = frame.parent
+                restore_scope(mut scope, frame.mark)
+                continue
+            }
+        }
+        d.append(parent, node)
+    }
+    if !root || stack.len() != 0 { fail XmlError { at: pos } }
+    d
+}
+
+priv fn xml_doctype(mut d: dom.Document, s: str, at: u64) -> base.NodeId fails { XmlError } {
+    let b: [u8] = s
+    let start = skip_space(b, 0)
+    let i = start
+    while i < b.len() && !is_space(b[i]) && b[i] != '[' { i += 1 }
+    if i == start || start == 0 { fail XmlError { at } }
+    let name: view str = s[start..i]
+    i = skip_space(b, i)
+    let ids: [str; 2] = ["", ""]
+    if i < b.len() && b[i] != '[' {
+        let public = s[i..].starts_with("PUBLIC")
+        if !public && !s[i..].starts_with("SYSTEM") { fail XmlError { at } }
+        i += 6
+        let first: u64 = if public { 0 } else { 1 }
+        for j in first..2 {
+            i = skip_space(b, i)
+            if i == b.len() || (b[i] != '"' && b[i] != '\'') { fail XmlError { at } }
+            let end = scan1(b, i + 1, b[i])
+            if end == b.len() { fail XmlError { at } }
+            ids[j] = base.own(s[i + 1..end])
+            i = end + 1
+        }
+        i = skip_space(b, i)
+        if i < b.len() && b[i] != '[' { fail XmlError { at } }
+    }
+    d.create_doctype(name, ids[0], ids[1])
+}
+
+/// XML declarations are not general processing instructions. Attributes are
+/// ordered, and entity references aren't allowed in their values.
+priv fn xml_declaration(data: str) -> bool {
+    let b: [u8] = data
+    let i: u64 = 0
+    let phase: u64 = 0
+    while i < b.len() {
+        let start = i
+        while i < b.len() && is_alpha(b[i]) { i += 1 }
+        let name: view str = data[start..i]
+        i = skip_space(b, i)
+        if i >= b.len() || b[i] != '=' { return false }
+        i = skip_space(b, i + 1)
+        if i >= b.len() || (b[i] != '"' && b[i] != '\'') { return false }
+        let end = scan1(b, i + 1, b[i])
+        if end == b.len() || end == i + 1 { return false }
+        let value: view str = data[i + 1..end]
+        if phase == 0 && name == "version" {
+            if value != "1.0" { return false }
+            phase = 1
+        } else if phase == 1 && name == "encoding" {
+            if !is_alpha(b[i + 1]) { return false }
+            for k in i + 2..end {
+                let c = b[k]
+                if !is_alnum(c) && c != '.' && c != '-' && c != '_' { return false }
+            }
+            phase = 2
+        } else if (phase == 1 || phase == 2) && name == "standalone" {
+            if value != "yes" && value != "no" { return false }
+            phase = 3
+        } else { return false }
+        i = end + 1
+        if i < b.len() && !is_space(b[i]) { return false }
+        i = skip_space(b, i)
+    }
+    phase > 0
+}

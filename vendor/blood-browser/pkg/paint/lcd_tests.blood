@@ -1,0 +1,64 @@
+namespace paint
+
+test "RGB glyph masks blend per channel inside the device clip" {
+    let c = raster.Canvas.new(3,1)
+    c.fill_rect(rect(0.0,0.0,3.0,1.0),base.WHITE)
+    c.clip_rect(rect(1.0,0.0,1.0,1.0))
+    let clip = c.direct_clip() ?? EMPTY
+    let m = raster.Mask { x:-1,y:0,w:9,h:1,a:[255,255,255,255,0,128,255,255,255] }
+    draw_lcd(mut c,clip,m,1,0,base.BLACK)
+    let out = c.finish()
+    assert pixel(out,0,0) == base.WHITE && pixel(out,2,0) == base.WHITE
+    assert pixel(out,1,0) == base.Color { r:0,g:255,b:127,a:255 }
+}
+
+test "LCD filter preserves both fringes on negative bearings" {
+    let q = raster.Path.new()
+    q.rect(rect(-1.0,-1.0,1.0,1.0))
+    let m = lcd_mask(q,base.IDENTITY)
+    assert m.x == -2 && m.w == 9
+    assert m.a[2] > 0 && m.a[6] > 0
+    assert m.a[0] == 0 && m.a[8] == 0
+}
+
+test "large text preserves solid glyph edges without subpixel fringes" {
+    let q = raster.Path.new()
+    q.rect(rect(0.0,0.0,1.0,1.0))
+    let scale: f32 = 96.0
+    let m = if lcd_size(scale) { lcd_mask(q,scaling(scale,scale)) } else { raster.mask(q,scaling(scale,scale)) }
+    assert m.x == 0 && m.w == 96 && m.h == 96
+    assert m.a[0] == 255 && m.a[95] == 255
+    assert lcd_size(16.0)
+}
+
+test "offscreen surfaces do not assume an RGB stripe display" {
+    let opts = Options { clip: rect(0.0,0.0,10.0,10.0) }
+    assert opts.backdrop.a == 255 && !opts.lcd
+}
+
+test "cached grayscale text is contrast adjusted exactly once" {
+    let c = raster.Canvas.new(1,1)
+    c.fill_rect(rect(0.0,0.0,1.0,1.0),base.BLACK)
+    let light = contrast_curve(7)
+    let m = raster.Mask { x:0,y:0,w:1,h:1,a:[light[121]] }
+    c.draw_coverage(m,0,0,base.WHITE)
+    let out = c.finish()
+    assert pixel(out,0,0).r == light[121]
+}
+
+test "LCD transfer on a dark vertical bar has balanced filtered fringes" {
+    let q = raster.Path.new()
+    q.rect(rect(0.0,0.0,4.0,1.0))
+    let m = lcd_mask(q,base.IDENTITY)
+    let curve = contrast_curve(0)
+    // Scan across the left edge from one pixel outside the glyph.
+    let samples: [i32;6] = [0,24,88,176,240,255]
+    assert m.x == -1 && m.w == 18
+    for i in 0u64..6 {
+        let v = lcd_coverage(curve[m.a[i]])
+        assert v == lcd_coverage(curve[m.a[17-i]])
+        assert (v.to_i32()-samples[i]).abs() <= 8
+    }
+    assert lcd_coverage(0) == 0 && lcd_coverage(255) == 255
+    assert lcd_coverage(127) == 120 && lcd_coverage(128) == 136
+}

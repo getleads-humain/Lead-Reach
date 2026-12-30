@@ -1,0 +1,92 @@
+namespace dom
+
+test "insert, move and remove keep the links right" {
+    let d = Document.new()
+    let ul = d.create_element("ul")
+    let a = d.create_element("li")
+    let b = d.create_element("li")
+    d.append(d.root, ul)
+    d.append(ul, a)
+    d.insert(ul, b, a)
+    assert d.at(ul).first == b && d.at(ul).last == a && d.at(b).next == a && d.at(a).prev == b
+    d.append(ul, b)
+    assert d.at(ul).first == a && d.at(ul).last == b && d.at(a).prev.is_none()
+    d.remove(a)
+    assert d.at(ul).first == b && d.at(a).parent.is_none() && d.at(b).prev.is_none()
+}
+
+test "a fragment gives its children" {
+    let d = Document.new()
+    let f = d.create_fragment()
+    d.append(f, d.create_text("one "))
+    d.append(f, d.create_text("two"))
+    d.append(d.root, f)
+    assert d.text_content(d.root) == "one two" && d.at(f).first.is_none()
+}
+
+test "ids and classes follow their attributes" {
+    let d = Document.new()
+    let p = d.create_element("p")
+    d.set_attr(p, base.atom.CLASS, " a b\n a ")
+    d.set_attr(p, base.atom.ID, "x")
+    assert d.at(p).classes.len() == 2 && d.atoms.text(d.at(p).id) == "x"
+    d.remove_attr(p, base.atom.CLASS, .None)
+    assert d.at(p).classes.is_empty() && !d.has_attr(p, base.atom.CLASS)
+}
+
+test "a text that grows in many pieces doesn't keep a copy of itself for each" {
+    let d = Document.new()
+    d.log_mutations = true
+    let t = d.create_text("")
+    let piece = "x".repeat(16384)
+    for _ in 0..100 { d.append_text(t, piece) }
+    assert d.at(t).text.len() == 1638400
+    let kept: u64 = 0
+    for c in d.changes { if c is .Text { old, .. } { kept += old.len() } }
+    assert kept < 300000 && d.changes.len() >= 100
+}
+
+test "no two node flags share a bit" {
+    let seen: u32 = 0
+    for f in [F_SHADOW_ROOT, F_SHADOW_CLOSED, F_SCRIPT_STARTED, F_PARSER_INSERTED, F_HOVER, F_FOCUS, F_ACTIVE, F_CHECKED, F_CHECKED_DIRTY,
+        F_CUSTOM_DEFINED, F_FORCE_ASYNC, F_SHADOW_DELEGATES_FOCUS, F_SHADOW_SERIALIZABLE, F_SHADOW_CLONABLE, F_SHADOW_MANUAL_SLOTS,
+        F_SHADOW_DECLARATIVE, F_XML, F_XML_DOCUMENT, F_WATCHED, F_SCRIPT_MADE, F_CUSTOM_FAILED, F_CUSTOM_UNKNOWN, F_FORM_ASSOCIATED,
+        F_POPOVER_OPEN, F_MODAL, F_FULLSCREEN, F_REGISTRY_MARK, F_DESIGN_MODE, F_NULL_REGISTRY, F_NO_RING, F_CONTENT_READY, F_PARSER_OPEN] {
+        assert seen & f == 0
+        seen |= f
+    }
+    assert F_TOP == F_POPOVER_OPEN | F_MODAL | F_FULLSCREEN
+}
+
+test "one-off class lists do not evict repeated ones or alias their tokens" {
+    let d = Document.new()
+    let a = d.create_element("li")
+    let b = d.create_element("li")
+    let key = "card row card"
+    let slot = (hash_class_key(key) ^ key.len()) & (CLASS_CACHE_SLOTS - 1)
+    d.set_attr(a, base.atom.CLASS, key)
+    assert d.class_cache[slot].key.is_empty()
+    assert d.set_attr_plain_owned(b, base.atom.CLASS, key.clone())
+    assert d.class_cache[slot].key == key
+    for i in 0..256 {
+        d.set_attr(b, base.atom.CLASS, "row item$i")
+        assert d.at(b).classes.len() == 2 && d.atoms.text(d.at(b).classes[1]) == "item$i"
+    }
+    assert d.class_cache[slot].key == key
+    assert d.set_attr_plain_owned(b, base.atom.CLASS, key.clone())
+    assert d.at(a).classes == d.at(b).classes && d.at(a).classes.len() == 2
+}
+
+test "owned writes reindex the id and log the old value" {
+    let d = Document.new()
+    let n = d.create_element("p")
+    d.append(d.root, n)
+    d.set_attr(n, base.atom.ID, "before")
+    let before = d.at(n).id
+    d.log_mutations = true
+    assert d.set_attr_plain_owned(n, base.atom.ID, "after")
+    assert d.by_id(d.root, before).is_none() && d.by_id(d.root, d.at(n).id) == n
+    assert d.atoms.text(d.at(n).id) == "after"
+    assert d.changes.len() == 1
+    if d.changes[0] is .Attr { old, .. } { assert old == .Some("before") } else { assert false }
+}

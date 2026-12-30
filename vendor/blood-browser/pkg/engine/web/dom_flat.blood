@@ -1,0 +1,134 @@
+/// The tree as it is shown, for clients that describe it: shadow trees in place of their hosts' children
+/// and slotted nodes in place of slots' own. And what form controls say of themselves.
+namespace web
+
+pub fn flat_children(h: Host, n: base.NodeId) -> Vec<base.NodeId> {
+    let out: Vec<base.NodeId> = []
+    let shadow = h.doc.at(n).shadow
+    if shadow.is_none() && is_slot(h.doc, n) {
+        out = slot_nodes(h, n)
+        if !out.is_empty() { return out }
+    }
+    let k = h.doc.at(if shadow.is_some() { shadow } else { n }).first
+    while k.is_some() {
+        out.push(k)
+        k = h.doc.at(k).next
+    }
+    out
+}
+
+/// Whether a person can put the focus there.
+pub fn takes_focus(d: dom.Document, n: base.NodeId) -> bool { can_focus(d, n) }
+pub fn is_off(d: dom.Document, n: base.NodeId) -> bool { is_disabled(d, n) }
+/// The editable region `n` is in.
+pub fn editable_region(d: dom.Document, n: base.NodeId) -> base.NodeId { editing_host(d, n) }
+/// What a form control holds passes its constraints. Fires nothing.
+pub fn control_passes(rt: js.Runtime, n: base.NodeId) -> bool { !can_validate(rt.host.doc, n) || validation_flags(rt, n) == 0 }
+
+/// The text node `n` as shown, after `white-space` and `text-transform`: its lines, with the breaks
+/// that were written as lines of their own.
+pub fn shown_lines(h: Host, n: base.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    let last = std.u32.MAX
+    if n.ix >= h.view.tree.of_node.len() { return out }
+    let b = h.view.tree.of_node[n.ix]
+    if b == layout.NONE || !(h.view.tree.boxes[b].kind is .Text) { return out }
+    let owner = line_owner(h, b)
+    if owner == layout.NONE { return out }
+    let cursor = fragments(h, b, owner)
+    while next_fragment(mut cursor, h) is .Some(k) {
+        let f = h.view.tree.frags[k]
+        if last != std.u32.MAX && f.text_from > last {
+            let gap = h.view.tree.text.view_range(last.to_u64(), f.text_from.to_u64())
+            if std.bytes.count_byte(gap, 10) > 0 { out.push("\n") }
+            // The space that a line was broken at belongs to it.
+            else if std.bytes.count_byte(gap, 32) > 0 { out.push(" ") }
+        }
+        last = f.text_to
+        if f.text_to > f.text_from { out.push(std.text.from_utf8_lossy(h.view.tree.text.view_range(f.text_from.to_u64(), f.text_to.to_u64()))) }
+    }
+    // A space at the end that a line was broken at, when something follows in the same block.
+    let x: view layout.LBox = h.view.tree.boxes[b]
+    let from = if last == std.u32.MAX { x.text_from } else { last }
+    if x.text_to > from && std.bytes.count_byte(h.view.tree.text.view_range(from.to_u64(), x.text_to.to_u64()), 32) == (x.text_to - from).to_u64() {
+        let o: view layout.LBox = h.view.tree.boxes[owner]
+        if o.lines_to > o.lines_from {
+            let line = h.view.tree.lines[o.lines_to - 1]
+            for k in line.from..line.to { if h.view.tree.frags[k].text_from >= x.text_to && h.view.tree.frags[k].text_to > h.view.tree.frags[k].text_from { out.push(" "); break } }
+        }
+    }
+    out
+}
+
+/// What `::before` or `::after` of `n` says: its alternative text, or the text it shows.
+pub struct Generated { pub text: str, pub alt: bool = false }
+pub fn generated_text(h: Host, n: base.NodeId, which: css.Pseudo) -> Generated {
+    let none = Generated { text: "" }
+    let s = css.style_id(h.view.styles, n, which)
+    if s == css.NO_STYLE || h.view.styles.pool[s].display is .None { return none }
+    let c: [css.Content] = h.view.styles.pool[s].content
+    if c.is_empty() || c[0] is .Normal | .None { return none }
+    if layout.alt_text(h.doc, h.view.styles, n, which) is .Some(t) { return Generated { text: t, alt: true } }
+    let plain = ""
+    let worked = false
+    for k in c { if k is .Str(t) { plain.push(t) } else if !(k is .Url(_)) { worked = true } }
+    if !worked || n.ix >= h.view.tree.of_node.len() || h.view.tree.of_node[n.ix] == layout.NONE { return Generated { text: plain } }
+    // Counters and quotes were worked out for its boxes.
+    let out = ""
+    let top = h.view.tree.of_node[n.ix]
+    let k = h.view.tree.boxes[top].first
+    let todo: Vec<u32> = []
+    while k != layout.NONE { todo.push(k); k = h.view.tree.boxes[k].next }
+    todo.reverse()
+    while !todo.is_empty() {
+        let x = todo.pop() ?? break
+        let b: view layout.LBox = h.view.tree.boxes[x]
+        if b.kind is .Text { if b.node.is_none() && within_pseudo(h, x, n, which) && b.text_to > b.text_from { out.push(std.text.from_utf8_lossy(h.view.tree.text.view_range(b.text_from.to_u64(), b.text_to.to_u64()))) }; continue }
+        if b.node.is_some() && !(b.node == n && b.pseudo == which) { continue }
+        let kids: Vec<u32> = []
+        let j = b.first
+        while j != layout.NONE { kids.push(j); j = h.view.tree.boxes[j].next }
+        kids.reverse()
+        for j in kids { todo.push(j) }
+    }
+    Generated { text: if out == "" { plain } else { out } }
+}
+priv fn within_pseudo(h: Host, x: u32, n: base.NodeId, which: css.Pseudo) -> bool {
+    let at = h.view.tree.boxes[x].parent
+    while at != layout.NONE {
+        let b: view layout.LBox = h.view.tree.boxes[at]
+        if b.node.is_some() { return b.node == n && b.pseudo == which }
+        at = b.parent
+    }
+    false
+}
+
+/// What `n` is in as rendered: its slot, or the element around it, out of shadow trees.
+pub fn shown_parent(h: Host, n: base.NodeId) -> base.NodeId {
+    let up = h.doc.at(n).parent
+    if up.is_none() { return up }
+    if h.doc.at(up).flags & dom.F_SHADOW_ROOT != 0 { return h.doc.at(up).host }
+    if h.doc.at(up).shadow.is_some() { let s = slot_of(h, n); if s.is_some() { return s } }
+    up
+}
+
+/// The marker of a list item as text, "" when it has none.
+pub fn marker_text(h: Host, n: base.NodeId) -> str {
+    if n.ix >= h.view.tree.of_node.len() { return "" }
+    let b = h.view.tree.of_node[n.ix]
+    if b == layout.NONE { return "" }
+    let k = h.view.tree.boxes[b].first
+    while k != layout.NONE {
+        let x: view layout.LBox = h.view.tree.boxes[k]
+        if x.kind is .Marker { return if x.text_to > x.text_from { std.text.from_utf8_lossy(h.view.tree.text.view_range(x.text_from.to_u64(), x.text_to.to_u64())) } else { "• " } }
+        k = x.next
+    }
+    ""
+}
+
+/// Whether a script or an attribute waits for clicks on `n` itself.
+pub fn hears_clicks(h: Host, n: base.NodeId) -> bool {
+    let .Some(i) = h.events.index.lookup(event_key(node_target(h.doc, n))) else { return false }
+    for l in h.events.lists[i] { if !l.removed && l.name is "click" | "mousedown" | "mouseup" | "DOMActivate" { return true } }
+    false
+}

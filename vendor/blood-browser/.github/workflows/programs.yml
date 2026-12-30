@@ -1,0 +1,258 @@
+name: Programs
+# Native release builds for linux-x64, linux-arm64, macos-arm64 and windows-x64, uploaded as artifacts. Publishes nothing.
+# Start it by hand (Actions > Programs > Run workflow), with a tag programs-* (git tag programs-$(git rev-parse --short HEAD)
+# && git push origin --tags), or from the Release archive workflow.
+# Linux links against glibc 2.28 (packaging/glibc), so the programs run on Ubuntu 20.04, Debian 10, RHEL 8 and newer.
+on:
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: Also run the unit tests (blood test --all-reaching), about 5 to 10 more minutes
+        type: boolean
+        default: false
+      windows_only:
+        description: Build and test only the Windows x64 release artifact; publishes nothing
+        type: boolean
+        default: false
+  push:
+    tags: ['programs-*']
+  workflow_call:
+    inputs:
+      skip_windows:
+        description: Skip Windows for consumers of Unix programs only
+        type: boolean
+        default: false
+      version:
+        type: string
+        default: ''
+      tests:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.windows_only }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux-x64
+            runner: jog-max-8vcpu
+          - system: linux-arm64
+            runner: ubuntu-24.04-arm
+          - system: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    # A macos-15 run with tests measured 46 minutes (build 18, unit tests 28); leave room for slower runners.
+    timeout-minutes: ${{ matrix.system == 'macos-arm64' && 90 || 75 }}
+    env:
+      SYSTEM: ${{ matrix.system }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Stamp release version
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node packaging/version.mjs stamp "$VERSION"
+      - name: Memory for the compiler
+        # A build peaks at about 17 GB. Smaller Linux runners must provide enough swap; fail before compiling rather than risking an OOM.
+        # macOS grows its own swap; the macos-15 runner has 7 GB of memory and still builds.
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" != Linux ]]; then sysctl hw.memsize vm.swapusage; exit 0; fi
+          # The helper exits without cleanup when memory plus swap is already sufficient.
+          if (( $(awk '/^(MemTotal|SwapTotal):/ { n += $2 } END { print n + 0 }' /proc/meminfo) < 20*1024*1024 )); then
+            df -h / /mnt 2>/dev/null || true
+            # Best-effort cleanup only; provisioning itself remains strict.
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+              /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /opt/google \
+              /usr/lib/jvm /usr/local/julia* /opt/az /usr/local/aws-cli 2>/dev/null || true
+            sudo docker image prune -af >/dev/null 2>&1 || true
+          fi
+          packaging/ci/provision-compiler-memory.sh
+      - name: Tools
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang lld fonts-liberation binutils >/dev/null
+            echo "BLOOD_SYSROOT=$(packaging/glibc/sysroot.sh "${SYSTEM#linux-}" "$RUNNER_TEMP/sysroot")" >>"$GITHUB_ENV"
+            echo "BLOOD_CC=$PWD/packaging/glibc/clang" >>"$GITHUB_ENV"
+          fi
+          clang --version | head -1
+      - name: Build
+        shell: bash
+        timeout-minutes: 50
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          time ./install.sh build --prefix "$RUNNER_TEMP/stage"
+          echo "PROGRAM=$RUNNER_TEMP/stage/bin/blood-browser" >>"$GITHUB_ENV"
+      - name: Ad-hoc signature (macOS)
+        # Apple silicon runs only signed code; the linker's own signature is replaced by one with a stable identifier.
+        # A Developer ID signature and notarization would let a browser download pass Gatekeeper: see packaging/MAC.md.
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - --identifier dev.context.blood-browser "$PROGRAM"
+          codesign --verify --strict --verbose=2 "$PROGRAM"
+          codesign --display --verbose=2 "$PROGRAM" 2>&1 | grep -E 'Identifier|Signature|CodeDirectory'
+      - name: Check the program
+        env:
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -o pipefail
+          uname -sm
+          "$PROGRAM" version
+          if [[ -n "$VERSION" ]]; then
+            test "$("$PROGRAM" version)" = "blood-browser $VERSION"
+          fi
+          "$PROGRAM" doctor || true   # informational: says what this runner lacks (fonts, Clang)
+          "$PROGRAM" text -j 2 "data:text/html,first" "data:text/html,second"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Nothing newer than glibc 2.28 and no packed relocations, which need 2.36.
+            newest=$(objdump -T "$PROGRAM" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+            echo "Newest glibc symbol: $newest"
+            test "$(printf '%s\nGLIBC_2.28\n' "$newest" | sort -V | tail -1)" = GLIBC_2.28
+            ! readelf -V "$PROGRAM" | grep -q GLIBC_ABI_DT_RELR
+          else
+            otool -L "$PROGRAM"
+            vtool -show-build "$PROGRAM" | grep -E 'minos|platform'
+          fi
+          node tests/smoke/smoke.mjs "$PROGRAM" --js
+          node packaging/font-smoke.mjs "$PROGRAM"
+      - name: Unit tests
+        if: inputs.tests
+        env:
+          # On Apple silicon `blood test` defaults to an in-process dev_arm64 image, which cannot reuse the
+          # toolchain's std proofs and swaps on the 7 GB macos-15 runner: the suite took 99 minutes, 24 with LLVM.
+          # LLVM still runs every test as a native arm64 binary, as on Linux. Empty elsewhere keeps the default.
+          BLOOD_DEV_BACKEND: ${{ runner.os == 'macOS' && 'llvm' || '' }}
+        shell: bash
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check
+          # --slowest only reports run times, so the long macOS suite shows where its time goes.
+          blood test --all-reaching --slowest 30
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$PROGRAM" "$RUNNER_TEMP/out/blood-browser-$SYSTEM"
+          gzip -9nc "$PROGRAM" >"$RUNNER_TEMP/out/blood-browser-$SYSTEM.gz"
+          cd "$RUNNER_TEMP/out"
+          if command -v sha256sum >/dev/null; then sum=sha256sum; else sum='shasum -a 256'; fi
+          $sum "blood-browser-$SYSTEM" "blood-browser-$SYSTEM.gz" | tee "SHA256SUMS-$SYSTEM"
+          ls -l
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blood-browser-${{ matrix.system }}
+          path: ${{ runner.temp }}/out/
+          overwrite: true
+          retention-days: 30
+
+  windows-build:
+    if: ${{ !inputs.skip_windows }}
+    # This is the production cross-link route.  The native job below tests exactly this PE.
+    runs-on: jog-max-8vcpu
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Stamp release version
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node packaging/version.mjs stamp "$VERSION"
+      - name: Build Windows PE
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld gcc-mingw-w64-x86-64
+          # Blood peaks above the memory available on some runners.
+          packaging/ci/provision-compiler-memory.sh
+          # Use the same pinned Blood installer as install.sh without building a Linux browser.
+          version=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+          installer="$RUNNER_TEMP/blood-install.sh"
+          curl -fsSL --retry 3 -o "$installer" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          echo "56f2d69efbca86a911f67daf073b426152a68a7cae29757f5aa83f20b8008a10  $installer" | sha256sum -c -
+          sh "$installer" --version "$version"
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version | grep -F "blood $version "
+          blood pkg fetch
+          mkdir -p "$RUNNER_TEMP/win-ir"
+          export BLOOD_QUERY_V2_COLD=1
+          time blood build app.main --emit-ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/win-ir"
+          JOBS=8 packaging/windows/build-x64.sh "$RUNNER_TEMP/win-ir" "$RUNNER_TEMP/blood-browser-windows-x64.exe"
+          file "$RUNNER_TEMP/blood-browser-windows-x64.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-pe-untested
+          path: ${{ runner.temp }}/blood-browser-windows-x64.exe
+          overwrite: true
+          retention-days: 1
+
+  windows-test:
+    needs: windows-build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-pe-untested
+          path: in
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.19.0
+      - name: Exercise the native executable and local npm installation
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = (Resolve-Path in/blood-browser-windows-x64.exe).Path
+          & $exe doctor
+          # Properties > Details must show this program's version, not the compiler's.
+          $details = (Get-Item $exe).VersionInfo
+          if ("blood-browser $($details.ProductVersion)" -ne (& $exe version)) {
+            throw "Wrong version details: $($details.ProductName) $($details.ProductVersion)"
+          }
+          ./packaging/windows/test/install.ps1 -Exe $exe
+          ./packaging/windows/test/completion.ps1 -Exe $exe
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/test/completion.ps1 -Exe $exe
+          node tests/smoke/smoke.mjs $exe --js
+          node packaging/npm/test/windows.mjs
+          node packaging/npm/pack.mjs --out packages --allow-missing --no-dry-run --win32-x64 $exe
+          $tarballs = (Get-ChildItem packages/*.tgz).FullName
+          New-Item -ItemType Directory "windows & npm" | Out-Null
+          Push-Location "windows & npm"
+          npm.cmd install --offline --no-audit --no-fund --ignore-scripts @tarballs
+          Pop-Location
+          node packaging/windows/test/installed.mjs $exe "windows & npm"
+      - name: Check system DNS and HTTPS on demand
+        if: github.event_name == 'workflow_dispatch' && inputs.windows_only
+        shell: pwsh
+        run: |
+          $html = & node "windows & npm/node_modules/@context-dot-dev/blood-browser/launcher.cjs" html example.com
+          if ($LASTEXITCODE -ne 0 -or ($html -join '') -notmatch '<title>Example Domain</title>') {
+            throw 'Windows launcher failed to load example.com'
+          }
+      - name: Package verified artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item in/blood-browser-windows-x64.exe out/blood-browser-windows-x64.exe
+          $hash = (Get-FileHash out/blood-browser-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD/out/SHA256SUMS-windows-x64", "$hash  blood-browser-windows-x64.exe`n")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blood-browser-windows-x64
+          path: out/
+          overwrite: true
+          retention-days: 30

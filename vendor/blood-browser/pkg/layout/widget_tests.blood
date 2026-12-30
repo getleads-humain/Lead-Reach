@@ -1,0 +1,131 @@
+namespace layout
+
+test "field and textarea heights use author leading, checkbox has its own baseline" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let field = d.create_element("input")
+    let area = d.create_element("textarea")
+    for n in [field, area] {
+        d.append(root,n)
+        d.set_attr(n,base.atom.STYLE,"display:block;font:16px/28px Arial;padding:4px;border:1px solid")
+    }
+    d.set_attr(area,base.atom.ROWS,"3")
+    let check = d.create_element("input")
+    d.append(root,check)
+    d.set_attr(check,base.atom.TYPE,"checkbox")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,st,mut db,Map.new(),Options { viewport:base.Size { w:600.0,h:400.0 } })
+    assert t.boxes[t.of_node[field.ix]].h == 38.0
+    assert t.boxes[t.of_node[area.ix]].h == 94.0
+    assert t.boxes[t.of_node[check.ix]].w == 13.0
+}
+
+test "textarea columns reserve monospace cells before the requested font loads" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let area = d.create_element("textarea")
+    d.append(root,area)
+    d.set_attr(area,base.atom.COLS,"10")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d,st,mut db,Map.new(),Options { viewport:base.Size { w:600.0,h:400.0 } })
+    assert t.boxes[t.of_node[area.ix]].w == 101.0
+}
+
+test "embedded viewport keeps document style IDs and excludes siblings" {
+    let d = dom.Document.new()
+    let doc = d.root
+    let root = d.create_element("html")
+    d.append(doc,root)
+    let outer = d.create_element("div")
+    d.append(root,outer)
+    let child = d.create_element("div")
+    d.append(outer,child)
+    d.set_attr(child,base.atom.STYLE,"width:50%;height:10px")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run_inside(d,outer,st,mut db,Map.new(),Options { viewport:base.Size { w:50.0,h:30.0 } })
+    assert t.of_node[root.ix] == NONE && t.of_node[outer.ix] == NONE
+    assert t.boxes[t.of_node[child.ix]].w == 25.0
+}
+
+test "the color well has an intrinsic baseline independent of font size" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let input = d.create_element("input")
+    d.set_attr(input,base.atom.TYPE,"color")
+    d.append(root,input)
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    for size in ["12px","20px"] {
+        d.set_attr(input,base.atom.STYLE,"font-size:$size")
+        let st = e.style_all(mut d)
+        let t = run(d,st,mut db,Map.new(),Options { viewport:base.Size { w:300.0,h:120.0 } })
+        let field = t.boxes[t.of_node[input.ix]]
+        assert field.h == 27.0 && t.lines[0].baseline - field.y == 21.0
+    }
+}
+
+test "multiple select leaves no room for a drop-down arrow" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let select = d.create_element("select")
+    d.append(root,select)
+    let option = d.create_element("option")
+    d.append(select,option)
+    d.set_attr(option,base.atom.LABEL,"Blue")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let options = Options { viewport:base.Size { w:240.0,h:120.0 } }
+    let st = e.style_all(mut d)
+    let t = run(d,st,mut db,Map.new(),options)
+    let w = t.boxes[t.of_node[select.ix]].w
+    d.set_attr(select,base.atom.MULTIPLE,"")
+    let st2 = e.style_all(mut d)
+    let other = run(d,st2,mut db,Map.new(),options)
+    let list = other.boxes[other.of_node[select.ix]]
+    assert list.w + 16.0 <= w && list.h > t.boxes[t.of_node[select.ix]].h
+}
+
+test "inline textarea aligns at bottom margin, not baseline of field text" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let field = d.create_element("textarea")
+    d.set_attr(field,base.atom.STYLE,"margin-bottom:7px")
+    d.append(root,field)
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let t = run(d,e.style_all(mut d),mut db,Map.new(),Options { viewport:base.Size { w:300.0,h:120.0 } })
+    let box = t.boxes[t.of_node[field.ix]]
+    assert t.lines[0].baseline == box.y+box.h+7.0
+}
+
+test "the date picker permits each pair of time digits and reserves a distinct indicator" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let date = d.create_element("input")
+    let both = d.create_element("input")
+    d.append(root,date)
+    d.append(root,both)
+    d.set_attr(date,base.atom.TYPE,"date")
+    d.set_attr(both,base.atom.TYPE,"datetime-local")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let st = e.style_all(mut d)
+    let t = run(d,st,mut db,Map.new(),Options { viewport:base.Size { w:600.0,h:120.0 } })
+    let a = t.boxes[t.of_node[date.ix]]
+    let b = t.boxes[t.of_node[both.ix]]
+    assert a.w > 100.0 && b.w > a.w+60.0 && b.h == a.h
+    // Default indicator is 13 21/64 CSS px; the editing area is integral.
+    assert a.w-a.w.floor() == 0.328125 && b.w-b.w.floor() == 0.328125
+}

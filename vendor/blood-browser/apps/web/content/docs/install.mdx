@@ -1,0 +1,111 @@
+---
+title: Install
+description: Install on Windows, Linux or macOS, use npm or Docker, or build from source.
+---
+
+## Linux and macOS
+
+One line fetches the finished program, checks its SHA-256 and puts it in
+`~/.local/bin`. No compiler, no administrator. There are programs for:
+
+- Linux on x86-64 with AVX2, and on Arm64 (Armv8.2 with dot product, such as
+  Graviton 2 or newer), with glibc 2.28 or later: Ubuntu 20.04, Debian 10,
+  RHEL, Rocky or Alma 8, Amazon Linux 2023 and newer.
+- macOS 15 or later on Apple silicon.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/context-dot-dev/blood-browser/main/install.sh | sh
+```
+
+A new terminal finds `blood-browser`. For the current one, run the line
+the installer prints. As root it installs in `/usr/local/bin`. To choose
+the place, end the line with `sh -s -- --prefix /some/directory`.
+
+On a server without fonts, add some:
+`apt-get install fonts-liberation fonts-noto-color-emoji`.
+
+## Windows x64
+
+Download [install.ps1](https://github.com/context-dot-dev/blood-browser/releases/latest/download/install.ps1) from the latest release and review it. In x64 PowerShell, run the following commands from its download directory.
+
+```powershell
+.\install.ps1 -AddToPath
+blood-browser doctor
+blood-browser html example.com
+```
+
+The installer checks the executable and notices against the release SHA-256 manifest, runs a version check, and installs under `%LOCALAPPDATA%\Programs\Blood Browser`. It needs no administrator rights. Omit `-AddToPath` to leave PATH unchanged. Rerun the installer to update. If your execution policy blocks scripts, download the standalone executable and verify the checksum manually.
+
+The experimental CLI requires an x86-64-v3 CPU with AVX2. It supports HTML, text, Markdown, JavaScript, screenshots and PDFs. Use WSL or Docker for servers, CDP, WebDriver, MCP, agents and saved scripts.
+
+## npm
+
+With Node 20 or later, run it without installing anything, or install the
+command for good. npm fetches only the program for your system, as an
+optional package; nothing is downloaded when it runs.
+
+```sh
+npx -y @context-dot-dev/blood-browser html example.com
+npm install -g @context-dot-dev/blood-browser
+```
+
+pnpm (`pnpm dlx`) and Bun (`bunx`) work the same way. For an MCP client,
+the command is `npx -y @context-dot-dev/blood-browser mcp` ([MCP](/docs/mcp)).
+
+## Docker
+
+The image `ghcr.io/context-dot-dev/blood-browser` is for x86-64 and Arm64,
+runs as an ordinary user and has fonts. Any command works:
+
+```sh
+docker run --rm ghcr.io/context-dot-dev/blood-browser html example.com
+```
+
+Without a command it serves CDP and WebDriver, and asks for a token. See
+[Docker](/docs/server#linux-with-docker).
+
+## Intel Macs and Alpine
+
+Use the Docker image on these systems.
+
+## Build from source
+
+To build it yourself, on macOS 15 or later with Apple silicon or on Linux,
+start at the root of your clone of `context-dot-dev/blood-browser` with an
+ordinary account.
+
+```sh
+./install.sh doctor
+```
+
+Install what it names and repeat the check. The installer fetches
+the Blood version pinned in `workspace.blood` if needed.
+
+On a bare Ubuntu 24.04 image, refresh the apt index and install
+`clang-18`, `lld-18`, `curl`, `git`, `ca-certificates` and
+`fonts-liberation` as administrator. Minimal containers may lack sudo.
+Switch back to your own account before building.
+
+Building takes about 17 GB of memory at its peak, so have 20 GB or more of
+memory and swap together. On Linux the installer checks this first and
+prints the commands that add swap. The finished browser needs far less.
+
+Without `lld` the browser works the same, but each page process takes
+more memory, because the linker can't place often used functions together.
+
+```sh
+./install.sh build
+export PATH="${PREFIX:-$HOME/.local}/bin:$PATH"
+blood-browser version
+blood-browser doctor
+```
+
+Keep the PATH change in your shell profile. Check for nonzero font,
+trusted root and resident memory counts, then [render a page](/docs/cli).
+
+## Update or remove
+
+Run the install line again to update, or `./install.sh update` in a clone.
+`./install.sh build update` pulls the current branch (fast-forward only)
+and builds again. `./install.sh uninstall`, with the same prefix, removes
+just the program.

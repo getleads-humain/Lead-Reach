@@ -1,0 +1,91 @@
+namespace paint
+
+/// Immutable slice of work: bytes stay with the page; a scheduler only
+/// borrows Images until all jobs have joined.
+@derive(Copy)
+pub struct DecodeJob { pub index:u32, pub size:base.Size }
+pub struct Decoded { pub job:DecodeJob, pub bitmap:raster.Bitmap }
+
+pub fn decode_job(images:Images,job:DecodeJob) -> Decoded {
+    let empty = raster.Bitmap { w:0,h:0,px:[] }
+    if job.index < images.items.len() && images.items[job.index] is .Encoded(e) {
+        return Decoded { job,bitmap:e.decode(job.size.w,job.size.h) ?? move empty }
+    }
+    Decoded { job,bitmap:move empty }
+}
+
+/// Restrict speculative work to a hard viewport/overflow intersection.
+/// Complex effects, masks and clipping paths stay on the exact draw path.
+priv fn decode_clip(v:View,b:u32,page:base.Rect) -> base.Rect {
+    let clip = page
+    let at = b
+    for _ in 0..MAX_DEPTH {
+        if at == NONE || at == 0 { return clip }
+        let s = style(v,at)
+        if s.opacity <= 0.0 || !s.transform.is_empty() || !s.filters.is_empty() || !s.clip_path.is_empty() || has_mask(s) { return EMPTY }
+        if at != b && clips(v,at) { clip = clip.intersect(padding_box(v,at)) }
+        if clip.is_empty() { return EMPTY }
+        at = v.tree.boxes[at].parent
+    }
+    EMPTY
+}
+
+priv struct Batch {
+    jobs: Vec<DecodeJob> = []
+    scheduled: Set<u32> = Set.new()
+    remaining: u64 = 16777216
+}
+
+priv fn request_decode(mut batch:Batch,cache:Cache,v:View,ix:u32,dst:base.Rect) {
+    if ix >= v.images.items.len() || dst.is_empty() || cache.decoded.contains(ix) || batch.scheduled.contains(ix) { return }
+    let .Encoded(e) = v.images.items[ix] else { return }
+    let pixels = e.w.to_u64()*e.h.to_u64()
+    if pixels < 16384 || pixels > batch.remaining || pixels > 8388608 { return }
+    batch.remaining -= pixels
+    batch.scheduled.insert(ix)
+    batch.jobs.push(DecodeJob { index:ix,size:base.Size { w:dst.w*v.scale,h:dst.h*v.scale } })
+}
+
+priv fn plan_decodes(cache:Cache,v:View,page:base.Rect) -> Vec<DecodeJob> {
+    let batch = Batch {}
+    for b in v.scene.order {
+        if batch.jobs.len() >= 32 { break }
+        let box = v.tree.boxes[b]
+        if b == 0 || box.kind is .Text | .Break | .WordBreak || box.style >= v.css.pool.len() { continue }
+        let s = style(v,b)
+        if !(box.kind is .Replaced) && s.bg_layers.is_empty() { continue }
+        let r = border_box(v,b)
+        if r.intersect(page).is_empty() || !visible(text_style(v,b)) { continue }
+        let clip = decode_clip(v,b,page)
+        if r.intersect(clip).is_empty() { continue }
+        if box.kind is .Replaced && box.node.ix < v.doc.nodes.len() && v.doc.at(box.node).ns is .Html {
+            if v.images.by_node.get_view(box.node.ix) is .Some(i) && i < v.images.items.len() {
+                let area = content_box(v,b)
+                let dst = snap(fit_object(v.css,s,area,object_natural(v,b,i.to_owned(),s)),v.scale)
+                if !dst.intersect(snap(area,v.scale)).intersect(clip).is_empty() {
+                    request_decode(mut batch,cache,v,i.to_owned(),dst)
+                }
+            }
+        }
+        if b == v.scene.canvas_bg || box.kind is .Inline { continue }
+        for layer in s.bg_layers {
+            if batch.jobs.len() >= 32 { break }
+            let .Url(url) = layer.image else { continue }
+            let .Some(ix) = v.images.find(url) else { continue }
+            if ix >= v.images.items.len() || layer.clip is .Text { continue }
+            let snapped = snap(r,v.scale)
+            let bg = BgBox { r:snapped,border:snapped_border(v,b),padding:box.padding,shape:plain(snapped) }
+            let area = if layer.fixed { rect(0.0,0.0,v.tree.viewport.w,v.tree.viewport.h) } else { bg_area(bg,layer.origin).r }
+            let show = bg_area(bg,layer.clip).r.intersect(clip)
+            if show.is_empty() || area.is_empty() { continue }
+            let size = layer_size(v.css,layer,area,v.images.items[ix].natural())
+            if !(size.w > 0.0 && size.h > 0.0) { continue }
+            let t = place_tiles(v.css,layer,area,size,v.scale)
+            if !t.repeat_x && (t.tile.x >= show.right() || t.tile.right() <= show.x) { continue }
+            if !t.repeat_y && (t.tile.y >= show.bottom() || t.tile.bottom() <= show.y) { continue }
+            if layer.repeat_x is .Space || layer.repeat_y is .Space { continue }
+            request_decode(mut batch,cache,v,ix,t.tile)
+        }
+    }
+    move batch.jobs
+}

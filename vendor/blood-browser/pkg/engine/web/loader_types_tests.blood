@@ -1,0 +1,28 @@
+namespace web
+
+priv fn told(kind: str, opaque: bool) -> net.Head {
+    net.Head { status: 200, status_text: "OK", url: "https://b.test/x", redirected: false, headers: [net.Header { name: "content-type", value: base.own(kind) }], protocol: "h2", opaque }
+}
+
+test "documents and data from another origin are neither scripts nor sheets" {
+    for x in [("text/html", " <!doctype html>"), ("application/xml", "<?xml version='1.0'?><a/>"), ("application/problem+json", "{ \"a\": 1 }")] {
+        assert opaque_text(told(x.0, true), x.0, x.1)
+        // With CORS, or at home, the page may read them anyway.
+        assert !opaque_text(told(x.0, false), x.0, x.1)
+    }
+    // Scripts sent with the wrong type are common and work everywhere.
+    assert !opaque_text(told("text/html", true), "text/html", "var a = 1")
+    assert !opaque_text(told("application/json", true), "application/json", "{ a() }")
+    assert !opaque_text(told("text/html", true), "text/html", "")
+}
+
+test "a picture that isn't one is broken, whatever it calls itself" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    for x in [("", "image/svg+xml", false), ("<?xml version='1.0'?><a/>", "application/xml", false), ("<svg width=3 height=4/>", "image/svg+xml", true)] {
+        rt.host.images.clear()
+        rt.host.images.push(ImageSlot { url: "https://a.test/${x.1.len()}${x.0.len()}", state: .Loading, w: 0.0, h: 0.0, ratio: 0.0, svg: false, users: [] })
+        image_arrived(mut rt.host, 0, .Some(std.bytes.of_str(x.0)), x.1)
+        assert (rt.host.images[0].state is .Done) == x.2
+    }
+}

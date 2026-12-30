@@ -1,0 +1,285 @@
+namespace web
+
+/// Body handler content attributes for window events have a Window receiver.
+priv fn window_handler(name: str) -> bool {
+    match name {
+        "afterprint" | "beforeprint" | "beforeunload" | "blur" | "error" | "focus" | "hashchange" | "languagechange" |
+        "load" | "message" | "messageerror" | "offline" | "online" | "pagehide" | "pagereveal" | "pageshow" | "pageswap" | "popstate" |
+        "rejectionhandled" | "resize" | "scroll" | "storage" | "unhandledrejection" | "unload" => true
+        _ => false
+    }
+}
+
+priv fn handler_target(d: dom.Document, r: Ref, name: str) -> Ref {
+    if (r.cls == CLS_HTML_BODY_ELEMENT || r.cls == CLS_HTML_FRAME_SET_ELEMENT) && window_handler(name) {
+        if d.at(r.as_node()).owner != d.root { return NO_REF }
+        return WINDOW
+    }
+    // The event goes to the document.
+    if r.cls == CLS_HTML_BODY_ELEMENT && name == "selectionchange" && d.at(r.as_node()).owner == d.root { return node_target(d, d.root) }
+    r
+}
+
+/// Handlers that only an attribute sets. As in Chrome, no object has a property for them.
+priv fn attribute_only(event: str) -> bool { event is "focusin" | "focusout" }
+
+/// Whether the attribute `on` + `event` holds a script on some element.
+priv fn handler_attribute(event: str) -> bool {
+    if attribute_only(event) { return true }
+    for h in HANDLERS { if h.event == event { return true } }
+    false
+}
+
+/// Called from both attribute write paths, before any subsequent script
+/// can observe or overwrite the listener.
+pub fn event_attribute_changed(mut rt: js.Runtime, n: base.NodeId, a: base.Atom) {
+    if !rt.host.doc.atoms.text(a).starts_with("on") || rt.host.doc.at(n).owner != rt.host.doc.root { return }
+    let name = base.own(rt.host.doc.atoms.text(a)[2..])
+    let r = handler_target(rt.host.doc, node_target(rt.host.doc, n), name)
+    if r.is_none() { return }
+    if r == WINDOW { rt.host.events.forwarded.insert(a.ix, n) }
+    if rt.host.doc.has_attr(n, a) {
+        let _ = rt.host.events.attrs.remove((n.ix.to_u64() << 32) | a.ix.to_u64())
+    }
+    sync_handler(mut rt, r, name)
+}
+
+priv fn handler_source(h: Host, r: Ref, name: str, a: base.Atom) -> base.NodeId {
+    if name == "selectionchange" && r == node_target(h.doc, h.doc.root) { return h.doc.find(h.doc.root, base.atom.BODY) }
+    if r != WINDOW || !window_handler(name) { return r.as_node() }
+    if h.events.forwarded.lookup(a.ix) is .Some(n) { return n }
+    let body = h.doc.find(h.doc.root, base.atom.BODY)
+    if body.is_some() { return body }
+    h.doc.find(h.doc.root, base.atom.FRAMESET)
+}
+
+/// Catch parser-created handlers and later attribute edits. Preserve the
+/// original listener position across edits and .onclick assignments.
+priv fn sync_handler(mut rt: js.Runtime, r: Ref, name: str) {
+    if rt.host.events.input.silent { return }
+    if name.is_empty() || name.len() > 64 || handler_target(rt.host.doc, r, name) != r { return }
+    let key = "on$name"
+    let .Some(a) = rt.host.doc.atoms.find(key) else { return }
+    let n = handler_source(rt.host, r, name, a)
+    if n.is_none() || rt.host.doc.at(n).owner != rt.host.doc.root { return }
+    let present = rt.host.doc.has_attr(n, a)
+    let id = (n.ix.to_u64() << 32) | a.ix.to_u64()
+    if !present && !rt.host.events.attrs.contains(id) { return }
+    if present {
+        let source: view str = attr_or_empty(rt.host.doc, n, a)
+        if rt.host.events.attrs.get_view(id) is .Some(old) && old == source { return }
+        let known = attribute_only(name) && rt.host.doc.at(n).ns is .Html | .Svg | .MathMl
+        for d in HANDLERS {
+            if d.event == name && d.lo <= r.cls && r.cls <= d.hi { known = true; break }
+        }
+        if !known { return }
+        let value = base.own(source)
+        rt.host.events.attrs.insert(id, move value)
+        let i = listener_list(mut rt.host.events, r)
+        for j in 0..rt.host.events.lists[i].len() {
+            let l: view EventListenerRecord = rt.host.events.lists[i][j]
+            if !l.removed && l.handler && l.world == 0 && l.name == name {
+                rt.host.events.lists[i][j].callback = js.EMPTY
+                return
+            }
+        }
+        listen(mut rt.host.events, i, EventListenerRecord { name: base.own(name), callback: js.EMPTY, handler: true })
+    } else {
+        let _ = rt.host.events.attrs.remove(id)
+        let back = page_world(mut rt)
+        set_handler(mut rt, r, name, js.NULL)
+        rt.realm = back
+    }
+}
+
+priv fn compile_handler(mut rt: js.Runtime, r: Ref, name: str) -> js.Value fails { js.Throw } {
+    if rt.host.tools.scripts_off || rt.host.view.sandbox_scripts { return js.NULL }
+    let .Some(a) = rt.host.doc.atoms.find("on$name") else { return js.NULL }
+    let n = handler_source(rt.host, r, name, a)
+    if n.is_none() || rt.host.doc.at(n).owner != rt.host.doc.root { return js.NULL }
+    let code = base.own(attr_or_empty(rt.host.doc, n, a))
+    if !csp_inline(mut rt.host, "script-src-attr", n, code) { return js.NULL }
+    let params = if r == WINDOW && name == "error" { "event, source, lineno, colno, error" } else { "event" }
+    let mut_form = match html_tag(rt.host.doc, n) {
+        "input" | "select" | "textarea" | "button" | "fieldset" | "object" | "output" | "img" => form_owner(rt.host.doc, n)
+        _ => {
+            if rt.host.dom.custom.of_node.lookup(n.ix) is .Some(i) && rt.host.dom.custom.defs[i].form {
+                form_owner(rt.host.doc, n)
+            } else { base.NO_NODE }
+        }
+    }
+    let prefix = if r == WINDOW { "" } else if mut_form.is_some() { "with(this[0]) with(this[1]) with(this[2]) " } else { "with(this[0]) with(this[2]) " }
+    // No names of its own, which would hide the page's globals from the handler, and none that the page could hide.
+    let header = "(function(){$prefix{ return "
+    let body = "function on$name($params) {\n$code\n}"
+    let source = "$header$body }})"
+    let tree = js.parse.parse(source, .Script, js.parse.Options {}) catch {
+        js.ast.SyntaxError { message, .. } => fail rt.syntax_error(message)
+    }
+    // Never let an unmatched brace in attribute text escape the function.
+    let valid = false
+    for f in tree.funcs {
+        if f.from == header.len() && f.to == header.len() + body.len() { valid = true }
+    }
+    if !valid { fail rt.syntax_error("Invalid event handler") }
+    let factory = rt.eval_program(move tree, rt.host.doc.url.clone())?
+    let receiver = wrap(mut rt, r)
+    let root = rt.host.doc.root
+    let doc = wrap_node(mut rt, root)
+    let form = wrap_node(mut rt, mut_form)
+    let scopes = rt.new_array([doc, form, receiver])
+    rt.call(factory, scopes, [])?
+}
+
+pub fn event_handler_get(mut rt: js.Runtime, target: Ref, event: str) -> js.Value {
+    let r = handler_target(rt.host.doc, target, event)
+    if r.is_none() { return js.NULL }
+    sync_handler(mut rt, r, event)
+    let cb = get_handler(rt, r, event)
+    if cb.is_undefined() { return js.NULL }
+    if !cb.is_empty() { return cb }
+    let f = compile_handler(mut rt, r, event) catch {
+        js.Throw { v } => { set_handler(mut rt, r, event, js.UNDEFINED); report_event_error(mut rt, v); return js.NULL }
+    }
+    set_handler(mut rt, r, event, f)
+    f
+}
+
+pub fn event_handler_set(mut rt: js.Runtime, target: Ref, event: str, v: js.Value) {
+    let r = handler_target(rt.host.doc, target, event)
+    if r.is_none() { return }
+    sync_handler(mut rt, r, event)
+    set_handler(mut rt, r, event, v)
+}
+
+pub fn Window_report_error(mut rt: js.Runtime, v: js.Value) {
+    let loc = rt.caller_location()
+    report_at(mut rt, v, NO_SLOT, move loc)
+}
+
+pub fn report_event_error(mut rt: js.Runtime, v: js.Value) {
+    report_script_error(mut rt, v, NO_SLOT)
+}
+
+priv fn report_script_error(mut rt: js.Runtime, v: js.Value, source: u32) {
+    report_at(mut rt, v, source, .None)
+}
+
+priv fn report_at(mut rt: js.Runtime, seen: js.Value, source: u32, move loc: Option<(str, u32, u32)>) {
+    if rt.host.events.reporting { rt.host.note("Exception while reporting an error"); return }
+    rt.host.events.reporting = true
+    defer { rt.host.events.reporting = false }
+    let (back, v) = thrown_world(mut rt, seen)
+    defer { rt.realm = back }
+    let global = unwrap(rt, rt.global())
+    if mute_errors(rt.host, source) {
+        let init = ErrorEventInit { base: EventInit { cancelable: true }, message: "Script error.", error: js.NULL }
+        let h = ErrorEvent_new(mut rt, "error", init)
+        rt.host.slots.event.at[h.ix].only = world_number(rt)
+        if dispatch_event(mut rt, global, h, true) { rt.host.note("Script error."); tools_exception(mut rt, v, false) }
+        return
+    }
+    let text = if v.is_object() && !rt.terminated { preview(mut rt, v, 0) } else { rt.describe(v) }
+    let filename = if source < rt.host.view.scripts.items.len() && rt.host.view.scripts.items[source].external {
+        rt.host.view.scripts.items[source].url.clone()
+    } else { rt.host.doc.url.clone() }
+    let line: u32 = 0
+    let col: u32 = 0
+    if loc.is_none() { loc = rt.error_place(v) }
+    if loc is .Some(place) {
+        filename = place.0.clone()
+        line = place.1
+        col = place.2
+    }
+    let init = ErrorEventInit { base: EventInit { cancelable: true }, message: "Uncaught $text", filename: filename.clone(), lineno: line, colno: col, error: v }
+    let h = ErrorEvent_new(mut rt, "error", init)
+    rt.host.slots.event.at[h.ix].only = world_number(rt)
+    if dispatch_event(mut rt, global, h, true) {
+        // Where a script doesn't parse isn't in the error itself.
+        rt.host.note(if rt.thrown == v && text.starts_with("SyntaxError") { "$text at $filename:$line:$col" } else { text })
+        tools_exception(mut rt, v, false)
+        raise_worker_error(mut rt.host, init.message, filename, line, col)
+    }
+}
+
+/// A checkpoint only queues notification. A handler attached before that
+/// task runs can still prevent the rejection from being reported.
+pub fn event_rejections(mut rt: js.Runtime) {
+    if rt.unhandled.is_empty() { return }
+    if rt.host.events.rejections.is_empty() {
+        rt.host.schedule(.Rejection, 0, 0, false)
+    }
+    let pending = std.mem.take(mut rt.unhandled)
+    for p in pending {
+        let root = rt.root(p)
+        rt.host.events.rejections.push(root)
+    }
+}
+
+priv fn notify_rejections(mut rt: js.Runtime) {
+    let pending = std.mem.take(mut rt.host.events.rejections)
+    for root in pending {
+        let p = rt.rooted(root)
+        rt.unroot(root)
+        if rt.hidden(p, 4) == js.TRUE { continue }
+        let init = PromiseRejectionEventInit { base: EventInit { cancelable: true }, promise: p, reason: rt.hidden(p, 1) }
+        let back = rt.realm
+        if rt.worlds { rt.realm = home_or(rt, p, back) }
+        defer { rt.realm = back }
+        let h = PromiseRejectionEvent_new(mut rt, "unhandledrejection", init)
+        rt.host.slots.event.at[h.ix].only = world_number(rt)
+        let target = unwrap(rt, rt.global())
+        if dispatch_event(mut rt, target, h, true) {
+            note_rejection(mut rt, init.reason)
+            tools_exception(mut rt, init.reason, true)
+        }
+        // Keep no strong references to outstanding promises. The promise's
+        // handled flag distinguishes notified (false) from new (undefined).
+        if rt.hidden(p, 4) != js.TRUE { rt.set_hidden(p, 4, js.FALSE) }
+    }
+}
+
+pub fn handled_rejection(mut rt: js.Runtime, p: js.Value) {
+    let root = rt.root(p)
+    rt.host.schedule(.Handled, root.ix, 0, false)
+}
+
+priv fn notify_handled(mut rt: js.Runtime, id: u32) {
+    let root = js.Root { ix: id }
+    let p = rt.rooted(root)
+    rt.unroot(root)
+    let init = PromiseRejectionEventInit { promise: p, reason: rt.hidden(p, 1) }
+    let back = rt.realm
+    if rt.worlds { rt.realm = home_or(rt, p, back) }
+    defer { rt.realm = back }
+    let h = PromiseRejectionEvent_new(mut rt, "rejectionhandled", init)
+    rt.host.slots.event.at[h.ix].only = world_number(rt)
+    let target = unwrap(rt, rt.global())
+    let _ = dispatch_event(mut rt, target, h, true)
+}
+
+priv fn listener_call(mut rt: js.Runtime, cb: js.Value, current: js.Value, h: Handle, event: js.Value, handler: bool) fails { js.Throw } {
+    if !rt.is_callable(cb) {
+        if handler { return }
+        let f = rt.get_str(cb, "handleEvent")?
+        let _ = rt.call(f, cb, [event])?
+        return
+    }
+    let special = handler && current == rt.global() && rt.host.slots.event.cls[h.ix] == CLS_ERROR_EVENT && rt.host.slots.event.at[h.ix].name == "error"
+    let result = if special {
+        let msg = ErrorEvent_message(mut rt, h)
+        let url = ErrorEvent_filename(mut rt, h)
+        let line = ErrorEvent_lineno(mut rt, h)
+        let col = ErrorEvent_colno(mut rt, h)
+        let err = ErrorEvent_error(mut rt, h)
+        rt.call(cb, current, [msg, url, line, col, err])?
+    } else { rt.call(cb, current, [event])? }
+    if !handler { return }
+    if rt.host.slots.event.cls[h.ix] == CLS_BEFORE_UNLOAD_EVENT {
+        if !result.is_nullish() {
+            let s = rt.to_text(result)?
+            if BeforeUnloadEvent_return_value(mut rt, h) == js.EMPTY_STRING { BeforeUnloadEvent_set_return_value(mut rt, h, s) }
+            Event_prevent_default(mut rt, h)
+        }
+    } else if result == js.Value.bool(special) { Event_prevent_default(mut rt, h) }
+}

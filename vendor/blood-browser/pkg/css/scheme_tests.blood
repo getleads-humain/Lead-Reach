@@ -1,0 +1,31 @@
+namespace css
+
+test "document scheme, local overrides and dynamic metadata" {
+    let d = dom.Document.new()
+    d.log_mutations = true
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    let head = d.create_element("head")
+    d.append(root,head)
+    let n = d.create_element("meta")
+    d.append(head,n)
+    d.set_attr(n,base.atom.NAME,"Color-Scheme")
+    let body = d.create_element("body")
+    d.append(root,body)
+    d.set_attr(body,base.atom.STYLE,"background:light-dark(red, blue)")
+    let e = Engine.new(Media { dark:true })
+    let st = e.style_all(mut d)
+    assert computed_text(st,body,.None,"background-color") == "rgb(255, 0, 0)"
+    d.set_attr(n,base.atom.CONTENT,"light dark")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,body,.None,"color") == "rgb(255, 255, 255)"
+    assert computed_text(st,body,.None,"background-color") == "rgb(0, 0, 255)"
+    d.set_attr(root,base.atom.STYLE,"color-scheme:only light")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,body,.None,"color") == "rgb(0, 0, 0)"
+    d.set_attr(body,base.atom.STYLE,"color-scheme:dark; background:Canvas; color:FieldText")
+    e.media.dark = false
+    e.restyle(mut d,mut st)
+    assert computed_text(st,body,.None,"background-color") == "rgb(18, 18, 18)"
+    assert computed_text(st,body,.None,"color") == "rgb(255, 255, 255)"
+}

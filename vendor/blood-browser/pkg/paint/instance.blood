@@ -1,0 +1,51 @@
+/// Paint a use instance inside the caller's coordinate system. Never
+/// interpret a node index or a paint server from one document in another.
+namespace paint
+
+priv fn svg_use(mut p:Painter,mut db:fonts.FontDb,g:Svg,n:base.NodeId,pen:Pen,depth:u32,mut budget:u32) {
+    let link = attr(g.d,n,"href")
+    let mark = link.find("#") ?? return
+    let id = link[mark+1..]
+    if id.is_empty() { return }
+    let x = length(svg_property(g,n,css.prop.X,"x"),pen.size.w,0.0)
+    let y = length(svg_property(g,n,css.prop.Y,"y"),pen.size.h,0.0)
+    let r = rect(0.0,0.0,length(svg_property(g,n,css.prop.WIDTH,"width"),pen.size.w,pen.size.w),
+        length(svg_property(g,n,css.prop.HEIGHT,"height"),pen.size.h,pen.size.h))
+    concat(mut p,translate(x,y))
+    if mark == 0 || link[..mark] == g.d.url[..g.d.url.find("#") ?? g.d.url.len()] {
+        instance(mut p,mut db,g,g,n,id,r,pen,depth,mut budget)
+        return
+    }
+    if g.external { return }
+    let .Some(ix) = g.images.by_node.lookup(n.ix) else { return }
+    if ix >= g.images.items.len() { return }
+    let .Vector(d) = g.images.items[ix] else { return }
+    let root = svg_root(d)
+    if root.is_none() { return }
+    let cached = p.cache.vectors.remove(ix)
+    let styled = match move cached {
+        .Some(item) if item.w == r.w && item.h == r.h => move item
+        _ => vector_styles(d,root,r.w,r.h)
+    }
+    let child = Svg { d,root,css:.Some(styled.styles),images:g.images,external:true }
+    let a = pen
+    a.paint_fill = base.NO_NODE
+    a.paint_stroke = base.NO_NODE
+    instance(mut p,mut db,child,g,n,id,r,a,depth,mut budget)
+    p.cache.vectors.insert(ix,move styled)
+}
+
+priv fn instance(mut p:Painter,mut db:fonts.FontDb,g:Svg,caller:Svg,site:base.NodeId,id:str,r:base.Rect,pen:Pen,depth:u32,mut budget:u32) {
+    let ref = by_id(g.d,id,g.root)
+    if ref.is_none() { return }
+    let a = pen
+    if view_box(g.d,ref) is .Some(src) && !src.is_empty() {
+        if r.is_empty() { return }
+        clip_rect(mut p,r)
+        concat(mut p,aspect(src,r,attr(g.d,ref,"preserveAspectRatio")))
+        a.size = base.Size { w:src.w,h:src.h }
+    }
+    let sub = Svg { d:g.d,css:g.css,images:g.images,root:g.root,external:g.external,
+        boundary:ref,use_site:site,caller:.Some(caller) }
+    svg_node(mut p,mut db,sub,ref,a,depth+1,mut budget)
+}

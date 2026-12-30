@@ -1,0 +1,41 @@
+namespace web
+
+test "navigation server timing is readable before load, including quoted separators and repeated fields" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/p"
+    rt.host.o.scripts = true
+    let url = rt.host.doc.url.clone()
+    let id = rt.host.fetch(net.Request { url: url.clone(), dest: .Document }, 0, 0)
+    let head = net.Head { status: 200, status_text: "OK", protocol: "h2", redirected: false, url, headers: [
+        net.Header { name:"server-timing", value:"build;dur=2.5;DESC=\"a,b;c\", step;desc=part;dur=7" },
+        net.Header { name:"server-timing", value:"cache;dur=-3;dur=1;desc=\"hit\", db;dur=\"4.25\", read;dur=bad" }
+    ] }
+    rt.host.on_event(.Head { id, head: move head })
+    assert win_eval(mut rt, """
+        var n=performance.getEntriesByType('navigation')[0], a=n.serverTiming;
+        a.length===5 && Object.isFrozen(a) && a!==n.serverTiming && a[0]===n.serverTiming[0] &&
+          a[0] instanceof PerformanceServerTiming && a[0].duration===2.5 &&
+          a.find(m=>m.name==='build').description==='a,b;c' && a[1].description==='part' &&
+          a[2].duration===-3 && a[3].duration===4.25 && a[4].duration===0
+        """)? == js.TRUE
+    rt.host.on_event(.Done { id, bytes: [] })
+    assert win_eval(mut rt, "n.toJSON().serverTiming[2].toJSON().description==='hit'")? == js.TRUE
+}
+
+test "opaque and cross-origin resources do not expose server timing metrics" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    rt.host.doc.url = "https://a.test/p"
+    rt.host.o.scripts = true
+    for url in ["https://a.test/x","https://b.test/y","https://a.test/z"] {
+        let id = rt.host.fetch(net.Request { url: url.clone(), dest: .Fetch }, 0, 0)
+        let head = net.Head { status: 200, status_text: "OK", protocol: "h2", redirected: false, url:url.clone(),
+            opaque:url.ends_with("/z"), headers: [net.Header { name:"server-timing",value:"cost;dur=8" }] }
+        rt.host.on_event(.Head { id, head: move head })
+        rt.host.on_event(.Done { id, bytes: [] })
+    }
+    assert win_eval(mut rt, "performance.getEntriesByType('resource').map(e=>e.serverTiming.length).join(',')==='1,0,0'")? == js.TRUE
+}

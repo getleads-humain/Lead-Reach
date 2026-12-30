@@ -1,0 +1,51 @@
+namespace webgl
+
+/// One synchronous draw at a time. The page owns the context between
+/// calls and the worker owns it while shading. No JavaScript state crosses.
+priv struct Job { context: Context, args: DrawArgs }
+pub linear struct Pool {
+    send: std.sync.Sink<Job>
+    replies: std.sync.Channel<Context>
+}
+
+pub fn Pool.close(move pool: Pool) {
+    let Pool { send,replies } = move pool
+    send.release()
+    replies.release()
+}
+
+pub fn with_pool<R>(body: (move Pool) -> R) -> R needs { std.tasks.Tasks } {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(1)
+    let replies: std.sync.Channel<Context> = std.sync.Channel.new(1)
+    let back = replies.sink()
+    let result = scope {
+        let worker = fork { serve(jobs,back) }
+        let r = body(Pool { send:jobs.sink(),replies:move replies })
+        jobs.close()
+        std.tasks.Task.join_ok(move worker)
+        r
+    }
+    back.release()
+    jobs.release()
+    result
+}
+
+priv fn serve(jobs: std.sync.Channel<Job>, back: std.sync.Sink<Context>) needs { std.tasks.Tasks } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        let _ = draw_with_tasks(mut job.context,job.args)
+        let Job { context,.. } = move job
+        if move back.send(move context) is .Err(_) { break }
+    }
+}
+
+priv fn submit(mut g: Context, pool: Pool, move args: DrawArgs) -> Reply {
+    let empty = Context { settings:g.settings }
+    let context = std.mem.replace(mut g,move empty)
+    if move pool.send.try_send(Job { context:move context,args:move args }) is .Err(_) {
+        g.lost = true
+        return error(mut g,1285)
+    }
+    g = pool.replies.recv() catch { std.sync.ChannelClosed {} => { g.lost = true; return error(mut g,1285) } }
+    .Void
+}

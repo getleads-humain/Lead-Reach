@@ -1,0 +1,29 @@
+/// The `integrity` of scripts and sheets: what the file has to hash to.
+namespace web
+
+/// Its hashes, as a content security policy writes them.
+priv fn integrity_sums(h: Host, n: base.NodeId) -> Vec<str> {
+    if n.is_none() { return [] }
+    let a = h.doc.atoms.find("integrity") ?? return []
+    let out: Vec<str> = []
+    for part in attr_or_empty(h.doc, n, a).split_whitespace() {
+        let sum = part[..part.find("?") ?? part.len()]
+        if sum.starts_with("sha256-") || sum.starts_with("sha384-") || sum.starts_with("sha512-") { out.push("'$sum'") }
+    }
+    out
+}
+
+/// Whether the file that came for `n` is the one its `integrity` names. Another origin's file that
+/// wasn't asked for with CORS can't be vouched for.
+priv fn as_promised(mut h: Host, n: base.NodeId, head: Option<net.Head>, bytes: [u8]) -> bool {
+    if integrity_sums(h, n).is_empty() { return true }
+    let a = h.doc.atoms.find("integrity") ?? return true
+    let url = if head is .Some(hd) { hd.url.clone() } else { "" }
+    if head is .Some(hd) && hd.opaque {
+        h.note("Subresource Integrity: The resource '$url' has an integrity attribute, but the resource requires the request to be CORS enabled to check the integrity, and it is not. The resource has been blocked because the integrity cannot be enforced.")
+        return false
+    }
+    if integrity_matches(attr_or_empty(h.doc, n, a), bytes) { return true }
+    h.note("Failed to find a valid digest in the 'integrity' attribute for resource '$url'. The resource has been blocked.")
+    false
+}

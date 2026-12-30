@@ -1,0 +1,31 @@
+namespace css
+
+test "compiled UA sheet owns independent selectors and declarations" {
+    let builtin = builtin_sheet()
+    let fresh = parse_sheet(UA_SHEET,"")
+    assert builtin.rules.len() == fresh.rules.len()
+    for i in 0..fresh.rules.len() {
+        assert builtin.rules[i].serialize() == fresh.rules[i].serialize()
+        assert builtin.rules[i].selectors.items.len() == fresh.rules[i].selectors.items.len()
+    }
+    builtin.rules.clear()
+    assert builtin_sheet().rules.len() == fresh.rules.len()
+}
+
+test "auto source sizes use size containment and an overridable fallback" {
+    let d = dom.Document.new()
+    let img = d.create_element("img")
+    d.append(d.root,img)
+    d.set_attr(img,base.atom.SIZES,"AUTO, 50vw")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    let id = s.of_node[img.ix]
+    assert s.pool[id].contain & 1 != 0
+    assert contained_image_size(s,id) == .Some(base.Size { w:300.0,h:150.0 })
+    d.set_attr(img,base.atom.STYLE,"contain-intrinsic-size:420px 210px")
+    let t = e.style_all(mut d)
+    assert contained_image_size(t,t.of_node[img.ix]) == .Some(base.Size { w:420.0,h:210.0 })
+    d.set_attr(img,base.atom.SIZES,"100vw")
+    let u = e.style_all(mut d)
+    assert u.pool[u.of_node[img.ix]].contain & 1 == 0
+}

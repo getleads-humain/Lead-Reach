@@ -1,0 +1,988 @@
+/// The lexer. It's driven by the parser one token at a time, because `/` and `}` mean different
+/// things in different places: `next_token` reads the token after the current one, and the parser
+/// calls `regex_token` or `template_part` when it knows better.
+///
+/// The source has `js.ast.PADDING` zero bytes after its end, so loads of up to 32 bytes from any
+/// position inside it need no special end.
+namespace js.parse
+
+/// A parse that has gone wrong. What and where is in `Parser.err_msg` and `Parser.err_pos`.
+@derive(Copy)
+priv struct Bad {}
+
+/// The lexer's position and current token. Copy it to look ahead, and put it back.
+@derive(Copy)
+priv struct Token {
+    kind: u8
+    /// A line end came before it.
+    nl: bool
+    /// Written with an escape.
+    esc: bool
+    from: u32
+    to: u32
+    /// S of a name, string, BigInt or private name.
+    val: u32
+    /// End of the token before.
+    prev_to: u32
+    num: f64
+}
+
+@cold
+priv fn fault(mut p: Parser, pos: u32, move msg: str) -> Bad {
+    p.err_msg = move msg
+    p.err_pos = pos
+    Bad {}
+}
+
+@cold
+priv fn unexpected(mut p: Parser) -> Bad {
+    let t = p.tok
+    let at = t.from.to_u64()
+    let to = t.to.to_u64()
+    if t.kind == T_EOF { return fault(mut p, t.from, "Unexpected end of input") }
+    if t.kind == T_NUM || t.kind == T_BIGINT { return fault(mut p, t.from, "Unexpected number") }
+    if t.kind == T_STR { return fault(mut p, t.from, "Unexpected string") }
+    if t.kind == T_BACKTICK { return fault(mut p, t.from, "Unexpected template string") }
+    let text = std.text.from_utf8_lossy(p.src[at..to])
+    if t.kind == T_NAME { return fault(mut p, t.from, "Unexpected identifier '$text'") }
+    if t.kind == T_ESCKW { return fault(mut p, t.from, "Keyword must not contain escaped characters") }
+    fault(mut p, t.from, "Unexpected token '$text'")
+}
+
+@inline
+priv fn starts_ident(c: u32) -> bool {
+    if c < 128 { return CLASS[c.to_u64()] == 1 }
+    unorm.id_start(c)
+}
+
+@inline
+priv fn continues_ident(c: u32) -> bool {
+    if c < 128 {
+        let k = CLASS[c.to_u64()]
+        return k == 1 || k == 2
+    }
+    c == 0x200C || c == 0x200D || unorm.id_continue(c)
+}
+
+/// White space beyond ASCII, without the line ends.
+priv fn is_wide_space(c: u32) -> bool {
+    c == 0xA0 || c == 0xFEFF || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+@derive(Copy)
+priv struct Decoded { ch: u32, len: u64 }
+
+/// The character at `at`. Broken UTF-8 gives U+FFFD, one byte at a time; a surrogate in three
+/// bytes is let through.
+priv fn decode(s: [u8], at: u64) -> Decoded {
+    let a = s[at].to_u32()
+    if a < 0x80 { return Decoded { ch: a, len: 1 } }
+    if at + 4 > s.len() { return Decoded { ch: 0xFFFD, len: 1 } }
+    let b = s[at + 1].to_u32() ^ 0x80
+    if a < 0xC2 || b >= 64 { return Decoded { ch: 0xFFFD, len: 1 } }
+    if a < 0xE0 { return Decoded { ch: ((a & 31) << 6) | b, len: 2 } }
+    let c = s[at + 2].to_u32() ^ 0x80
+    if c >= 64 { return Decoded { ch: 0xFFFD, len: 1 } }
+    if a < 0xF0 { return Decoded { ch: ((a & 15) << 12) | (b << 6) | c, len: 3 } }
+    let d = s[at + 3].to_u32() ^ 0x80
+    let ch = ((a & 7) << 18) | (b << 12) | (c << 6) | d
+    if d >= 64 || a > 0xF4 || ch < 0x1_0000 || ch > 0x10_FFFF { return Decoded { ch: 0xFFFD, len: 1 } }
+    Decoded { ch, len: 4 }
+}
+
+/// Appends `c` in WTF-8. A trail surrogate after a lead one joins it, as in UTF-16.
+priv fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+        return
+    }
+    if c < 0x800 {
+        out.push((0xC0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+        return
+    }
+    if c >= 0xDC00 && c <= 0xDFFF {
+        let n = out.len()
+        if n >= 3 && out[n - 3] == 0xED && out[n - 2] >= 0xA0 && out[n - 2] < 0xB0 {
+            let lead = ((out[n - 2].to_u32() & 15) << 6) | (out[n - 1].to_u32() & 63)
+            out.truncate(n - 3)
+            push_char(mut out, 0x1_0000 + (lead << 10) + (c - 0xDC00))
+            return
+        }
+    }
+    if c < 0x1_0000 {
+        out.push((0xE0 | (c >> 12)).to_u8())
+    } else {
+        out.push((0xF0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+    }
+    out.push((0x80 | ((c >> 6) & 63)).to_u8())
+    out.push((0x80 | (c & 63)).to_u8())
+}
+
+/// Interns text that isn't in the source as it is.
+priv fn intern_text(mut p: Parser, text: [u8]) -> u32 {
+    let at = p.extra.len()
+    for c in text { p.extra.push(c) }
+    for i in 0..8 { p.extra.push(0) }
+    let before = p.names.strs.len()
+    let id = names_put(mut p.names, p.src, p.extra, IN_EXTRA, at, text.len())
+    p.extra.truncate(if id.to_u64() == before { at + text.len() } else { at })
+    id
+}
+
+/// Interns `p.buf` and empties it.
+priv fn intern_buf(mut p: Parser) -> u32 {
+    let b = std.mem.take(mut p.buf)
+    let id = intern_text(mut p, b)
+    b.clear()
+    p.buf = move b
+    id
+}
+
+@inline
+priv fn intern_source(mut p: Parser, at: u64, len: u64) -> u32 {
+    names_put(mut p.names, p.src, p.extra, 0, at, len)
+}
+
+priv const IDENT_LO: [u8; 16] = [0x1A, 0x1E, 0x1E, 0x1E, 0x1F, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1C, 0x04, 0x04, 0x04, 0x04, 0x0C]
+priv const IDENT_HI: [u8; 16] = [0, 0, 0x01, 0x02, 0x04, 0x08, 0x04, 0x10, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Where the run of ASCII identifier characters from `at` ends.
+@inline
+priv fn ident_end(s: [u8], at: u64) -> u64 {
+    let lo = std.simd.u8x16.from_array(IDENT_LO)
+    let hi = std.simd.u8x16.from_array(IDENT_HI)
+    let i = at
+    loop {
+        let v = std.simd.u8x16.load(s, i)
+        let ok = std.simd.u8x16.swizzle(lo, v & 15) & std.simd.u8x16.swizzle(hi, v >> 4)
+        let stop = std.simd.boolx16.bitmask(ok == 0)
+        if stop != 0 { return i + stop.trailing_zeros().to_u64() }
+        i += 16
+    }
+}
+
+@inline(never)
+priv fn ident_one_miss(mut p: Parser, at: u64, c: u8) fails { Bad } {
+    let id = intern_source(mut p, at, 1)
+    p.one[c.to_u64()] = id
+    p.tok.from = at.to_u32()
+    p.tok.to = at.to_u32() + 1
+    p.tok.val = id
+    p.tok.kind = T_NAME
+    p.at = at + 1
+}
+
+@inline(never)
+priv fn ident_miss(mut p: Parser, at: u64, to: u64) fails { Bad } {
+    let id = intern_source(mut p, at, to - at)
+    p.tok.from = at.to_u32()
+    p.tok.to = to.to_u32()
+    p.tok.val = id
+    p.tok.kind = if id < N_RESERVED { T_KEYWORD + id.to_u8() } else { T_NAME }
+    p.at = to
+}
+
+/// Reads the token after the current one into `p.tok`.
+priv fn next_token(mut p: Parser) fails { Bad } {
+    p.tok.prev_to = p.tok.to
+    p.tok.nl = false
+    p.tok.esc = false
+    scan(mut p)?
+}
+
+/// Hot-path lexer: skips ASCII spaces and finishes single-character punctuators and common
+/// identifiers without calls so the common path needs no callee-saved spills.
+priv fn scan(mut p: Parser) fails { Bad } {
+    let at = p.at
+    loop {
+        let c = p.src[at]
+        let class = CLASS[c.to_u64()]
+        if class >= 16 {
+            p.tok.from = at.to_u32()
+            p.tok.to = at.to_u32() + 1
+            p.tok.kind = class - 16
+            p.at = at + 1
+            return
+        }
+        if class == 1 {
+            let to = at + 1
+            let after = p.src[to]
+            let k = CLASS[after.to_u64()]
+            if k == 1 || k == 2 {
+                to = ident_end(p.src, to)
+                after = p.src[to]
+            }
+            if after >= 0x80 || after == '\\' { return wide_ident(mut p, at)? }
+            let len = to - at
+            if len == 1 {
+                let id = p.one[c.to_u64()]
+                if id == 0 { return ident_one_miss(mut p, at, c)? }
+                p.tok.from = at.to_u32()
+                p.tok.to = to.to_u32()
+                p.tok.val = id
+                p.tok.kind = T_NAME
+                p.at = to
+                return
+            }
+            if len <= 8 {
+                let w = std.bytes.load_u64_le(p.src, at) & LOW_BYTES[len]
+                let h = mix(len, w)
+                let slot = p.names.slots[h & p.names.mask]
+                if slot != 0 && slot >> 32 == (((h >> 36) << 4) | len) {
+                    let id = (slot & 0xFFFF_FFFF) - 1
+                    if p.names.info[id].word == w {
+                        p.tok.from = at.to_u32()
+                        p.tok.to = to.to_u32()
+                        p.tok.val = id.to_u32()
+                        p.tok.kind = if id < N_RESERVED.to_u64() { T_KEYWORD + id.to_u8() } else { T_NAME }
+                        p.at = to
+                        return
+                    }
+                }
+            }
+            return ident_miss(mut p, at, to)?
+        }
+        if class == 3 {
+            at += 1
+            continue
+        }
+        return scan_other(mut p, at, c, class)?
+    }
+}
+
+@inline(never)
+priv fn scan_other(mut p: Parser, start: u64, first_c: u8, first_class: u8) fails { Bad } {
+    let at = start
+    let c = first_c
+    let class = first_class
+    loop {
+        if class == 4 {
+            p.tok.nl = true
+            at += 1
+            // Indentation comes in runs.
+            while p.src[at] == ' ' {
+                let v = std.simd.u8x16.load(p.src, at)
+                let stop = std.simd.boolx16.bitmask(v != ' ')
+                if stop != 0 {
+                    at += stop.trailing_zeros().to_u64()
+                    break
+                }
+                at += 16
+            }
+        } else if class == 2 {
+            return number(mut p, at)?
+        } else if class == 5 {
+            return string(mut p, at)?
+        } else if class == 6 {
+            let d = decode(p.src, at)
+            if d.ch == 0x2028 || d.ch == 0x2029 {
+                p.tok.nl = true
+                at += 3
+            } else if is_wide_space(d.ch) {
+                at += d.len
+            } else {
+                return wide_ident(mut p, at)?
+            }
+        } else if class == 3 {
+            at += 1
+        } else {
+            if c == '/' {
+                let d = p.src[at + 1]
+                if d == '/' {
+                    at = line_end(p.src, at + 2, p.end)
+                } else if d == '*' {
+                    at = skip_block_comment(mut p, at)?
+                } else {
+                    return punctuator(mut p, at, c)?
+                }
+            } else if c == '<' && !p.is_module && p.src[at + 1] == '!' && p.src[at + 2] == '-' && p.src[at + 3] == '-' {
+                at = line_end(p.src, at + 4, p.end)
+            } else if c == '-' && !p.is_module && p.src[at + 1] == '-' && p.src[at + 2] == '>' && p.tok.nl {
+                at = line_end(p.src, at + 3, p.end)
+            } else {
+                return punctuator(mut p, at, c)?
+            }
+        }
+        c = p.src[at]
+        class = CLASS[c.to_u64()]
+        if class >= 16 || class == 1 {
+            p.at = at
+            return scan(mut p)?
+        }
+    }
+}
+
+/// The first line end at or after `at`, or `end`.
+@inline(never)
+priv fn line_end(s: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end {
+        let v = std.simd.u8x32.load(s, i)
+        let m = std.simd.boolx32.bitmask((v == '\n') | (v == '\r') | (v == 0xE2))
+        if m == 0 {
+            i += 32
+            continue
+        }
+        i += m.trailing_zeros().to_u64()
+        if i >= end { return end }
+        if s[i] != 0xE2 { return i }
+        if s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9) { return i }
+        i += 1
+    }
+    end
+}
+
+@inline(never)
+priv fn skip_block_comment(mut p: Parser, at: u64) -> u64 fails { Bad } {
+    let i = at + 2
+    while i < p.end {
+        let v = std.simd.u8x32.load(p.src, i)
+        let m = std.simd.boolx32.bitmask((v == '*') | (v == '\n') | (v == '\r') | (v == 0xE2))
+        if m == 0 {
+            i += 32
+            continue
+        }
+        i += m.trailing_zeros().to_u64()
+        if i >= p.end { break }
+        let c = p.src[i]
+        if c == '*' {
+            if p.src[i + 1] == '/' { return i + 2 }
+        } else if c != 0xE2 {
+            p.tok.nl = true
+        } else if p.src[i + 1] == 0x80 && (p.src[i + 2] == 0xA8 || p.src[i + 2] == 0xA9) {
+            p.tok.nl = true
+        }
+        i += 1
+    }
+    fail fault(mut p, at.to_u32(), "Unterminated comment")
+}
+
+@inline
+priv fn done(mut p: Parser, at: u64, len: u64, kind: u8) {
+    p.tok.from = at.to_u32()
+    p.tok.to = (at + len).to_u32()
+    p.tok.kind = kind
+    p.at = at + len
+}
+
+priv fn punctuator(mut p: Parser, at: u64, c: u8) fails { Bad } {
+    let d = p.src[at + 1]
+    let e = p.src[at + 2]
+    match c {
+        '.' => {
+            if d >= '0' && d <= '9' { return number(mut p, at)? }
+            if d == '.' && e == '.' { return done(mut p, at, 3, T_ELLIPSIS) }
+            done(mut p, at, 1, T_DOT)
+        }
+        '=' => {
+            if d == '=' {
+                if e == '=' { return done(mut p, at, 3, T_SEQ) }
+                return done(mut p, at, 2, T_EQ)
+            }
+            if d == '>' { return done(mut p, at, 2, T_ARROW) }
+            done(mut p, at, 1, T_ASSIGN)
+        }
+        '!' => {
+            if d == '=' {
+                if e == '=' { return done(mut p, at, 3, T_SNE) }
+                return done(mut p, at, 2, T_NE)
+            }
+            done(mut p, at, 1, T_NOT)
+        }
+        '&' => {
+            if d == '&' {
+                if e == '=' { return done(mut p, at, 3, T_LAND_A) }
+                return done(mut p, at, 2, T_LAND)
+            }
+            if d == '=' { return done(mut p, at, 2, T_AND_A) }
+            done(mut p, at, 1, T_BAND)
+        }
+        '|' => {
+            if d == '|' {
+                if e == '=' { return done(mut p, at, 3, T_LOR_A) }
+                return done(mut p, at, 2, T_LOR)
+            }
+            if d == '=' { return done(mut p, at, 2, T_OR_A) }
+            done(mut p, at, 1, T_BOR)
+        }
+        '?' => {
+            if d == '?' {
+                if e == '=' { return done(mut p, at, 3, T_NULLISH_A) }
+                return done(mut p, at, 2, T_NULLISH)
+            }
+            if d == '.' && !(e >= '0' && e <= '9') { return done(mut p, at, 2, T_OPTDOT) }
+            done(mut p, at, 1, T_QUESTION)
+        }
+        '+' => {
+            if d == '+' { return done(mut p, at, 2, T_INC) }
+            if d == '=' { return done(mut p, at, 2, T_ADD_A) }
+            done(mut p, at, 1, T_ADD)
+        }
+        '-' => {
+            if d == '-' { return done(mut p, at, 2, T_DEC) }
+            if d == '=' { return done(mut p, at, 2, T_SUB_A) }
+            done(mut p, at, 1, T_SUB)
+        }
+        '*' => {
+            if d == '*' {
+                if e == '=' { return done(mut p, at, 3, T_EXP_A) }
+                return done(mut p, at, 2, T_EXP)
+            }
+            if d == '=' { return done(mut p, at, 2, T_MUL_A) }
+            done(mut p, at, 1, T_MUL)
+        }
+        '/' => {
+            if d == '=' { return done(mut p, at, 2, T_DIV_A) }
+            done(mut p, at, 1, T_DIV)
+        }
+        '%' => {
+            if d == '=' { return done(mut p, at, 2, T_MOD_A) }
+            done(mut p, at, 1, T_MOD)
+        }
+        '^' => {
+            if d == '=' { return done(mut p, at, 2, T_XOR_A) }
+            done(mut p, at, 1, T_BXOR)
+        }
+        '<' => {
+            if d == '<' {
+                if e == '=' { return done(mut p, at, 3, T_SHL_A) }
+                return done(mut p, at, 2, T_SHL)
+            }
+            if d == '=' { return done(mut p, at, 2, T_LE) }
+            done(mut p, at, 1, T_LT)
+        }
+        '>' => {
+            if d == '>' {
+                if e == '>' {
+                    if p.src[at + 3] == '=' { return done(mut p, at, 4, T_USHR_A) }
+                    return done(mut p, at, 3, T_USHR)
+                }
+                if e == '=' { return done(mut p, at, 3, T_SHR_A) }
+                return done(mut p, at, 2, T_SHR)
+            }
+            if d == '=' { return done(mut p, at, 2, T_GE) }
+            done(mut p, at, 1, T_GT)
+        }
+        '#' => private_name(mut p, at)?
+        '\\' => wide_ident(mut p, at)?
+        _ => {
+            if at >= p.end {
+                p.tok.from = p.end.to_u32()
+                p.tok.to = p.end.to_u32()
+                p.tok.kind = T_EOF
+                p.at = p.end
+                return
+            }
+            fail fault(mut p, at.to_u32(), "Invalid or unexpected token")
+        }
+    }
+}
+
+/// An identifier with an escape or a character beyond ASCII.
+@cold
+priv fn wide_ident(mut p: Parser, at: u64) fails { Bad } {
+    p.buf.clear()
+    let to = ident_text(mut p, at)?
+    let id = intern_buf(mut p)
+    p.tok.from = at.to_u32()
+    p.tok.to = to.to_u32()
+    p.tok.val = id
+    p.tok.kind = if id < N_RESERVED { if p.tok.esc { T_ESCKW } else { T_KEYWORD + id.to_u8() } } else { T_NAME }
+    p.at = to
+}
+
+/// Appends the identifier at `at` to `p.buf`, sets `p.tok.esc`, and answers where it ends.
+priv fn ident_text(mut p: Parser, at: u64) -> u64 fails { Bad } {
+    let i = at
+    loop {
+        let c = p.src[i]
+        let ch = c.to_u32()
+        let len: u64 = 1
+        if c == '\\' {
+            if p.src[i + 1] != 'u' { fail fault(mut p, i.to_u32(), "Invalid Unicode escape sequence") }
+            let e = unicode_escape(p.src, i + 2)
+            if e.len == 0 { fail fault(mut p, i.to_u32(), "Invalid Unicode escape sequence") }
+            p.tok.esc = true
+            ch = e.ch
+            len = e.len + 2
+            if !(if i == at { starts_ident(ch) } else { continues_ident(ch) }) {
+                fail fault(mut p, i.to_u32(), "Invalid Unicode escape sequence")
+            }
+        } else {
+            if c >= 0x80 {
+                let d = decode(p.src, i)
+                ch = d.ch
+                len = d.len
+            }
+            if !(if i == at { starts_ident(ch) } else { continues_ident(ch) }) {
+                if i == at { fail fault(mut p, i.to_u32(), "Invalid or unexpected token") }
+                return i
+            }
+        }
+        push_char(mut p.buf, ch)
+        i += len
+    }
+}
+
+priv fn private_name(mut p: Parser, at: u64) fails { Bad } {
+    let to = ident_end(p.src, at + 1)
+    let c = p.src[at + 1]
+    let simple = to > at + 1 && !(c >= '0' && c <= '9') && p.src[to] < 0x80 && p.src[to] != '\\'
+    let id: u32 = 0
+    if simple {
+        id = intern_source(mut p, at, to - at)
+    } else {
+        p.buf.clear()
+        p.buf.push('#')
+        to = ident_text(mut p, at + 1)?
+        id = intern_buf(mut p)
+    }
+    p.tok.val = id
+    done(mut p, at, to - at, T_PRIVATE)
+}
+
+priv fn hex_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { return (l - 'a').to_u32() + 10 }
+    16
+}
+
+/// The rest of `\u` from `at`: `XXXX` or `{X...}`. `len` 0 says it's malformed.
+priv fn unicode_escape(s: [u8], at: u64) -> Decoded {
+    let ch: u32 = 0
+    if s[at] == '{' {
+        let i = at + 1
+        loop {
+            let h = hex_value(s[i])
+            if h == 16 { break }
+            ch = ch * 16 + h
+            if ch > 0x10_FFFF { return Decoded { ch: 0, len: 0 } }
+            i += 1
+        }
+        if i == at + 1 || s[i] != '}' { return Decoded { ch: 0, len: 0 } }
+        return Decoded { ch, len: i + 1 - at }
+    }
+    for i in 0..4 {
+        let h = hex_value(s[at + i])
+        if h == 16 { return Decoded { ch: 0, len: 0 } }
+        ch = ch * 16 + h
+    }
+    Decoded { ch, len: 4 }
+}
+
+priv const NOTHING: u32 = 0xFFFF_FFFF
+
+/// What a backslash in a string or template stands for. `len` counts from the backslash and is 0
+/// for a bad escape. `ch` is NOTHING for a line continuation.
+priv fn escape(s: [u8], at: u64) -> Decoded {
+    let c = s[at + 1]
+    match c {
+        'n' => Decoded { ch: 10, len: 2 }
+        't' => Decoded { ch: 9, len: 2 }
+        'r' => Decoded { ch: 13, len: 2 }
+        'b' => Decoded { ch: 8, len: 2 }
+        'f' => Decoded { ch: 12, len: 2 }
+        'v' => Decoded { ch: 11, len: 2 }
+        '\r' => Decoded { ch: NOTHING, len: if s[at + 2] == '\n' { 3 } else { 2 } }
+        '\n' => Decoded { ch: NOTHING, len: 2 }
+        'x' => {
+            let a = hex_value(s[at + 2])
+            let b = hex_value(s[at + 3])
+            if a == 16 || b == 16 { return Decoded { ch: 0, len: 0 } }
+            Decoded { ch: a * 16 + b, len: 4 }
+        }
+        'u' => {
+            let e = unicode_escape(s, at + 2)
+            if e.len == 0 { return e }
+            Decoded { ch: e.ch, len: e.len + 2 }
+        }
+        _ => {
+            if c < 0x80 { return Decoded { ch: c.to_u32(), len: 2 } }
+            let d = decode(s, at + 1)
+            if d.ch == 0x2028 || d.ch == 0x2029 { return Decoded { ch: NOTHING, len: 4 } }
+            if d.ch == 0xFFFD && d.len == 1 { return Decoded { ch: 0xFFFD, len: 2 } }
+            Decoded { ch: d.ch, len: d.len + 1 }
+        }
+    }
+}
+
+priv fn string(mut p: Parser, at: u64) fails { Bad } {
+    let quote = p.src[at]
+    let i = at + 1
+    let plain = true
+    // Where the text not yet copied to `buf` starts.
+    let from = i
+    loop {
+        if i >= p.end { fail fault(mut p, at.to_u32(), "Unterminated string literal") }
+        let v = std.simd.u8x32.load(p.src, i)
+        let m = std.simd.boolx32.bitmask((v == quote) | (v == '\\') | (v == '\n') | (v == '\r'))
+        if m == 0 {
+            i += 32
+            continue
+        }
+        i += m.trailing_zeros().to_u64()
+        if i >= p.end { fail fault(mut p, at.to_u32(), "Unterminated string literal") }
+        let c = p.src[i]
+        if c == quote { break }
+        if c != '\\' { fail fault(mut p, at.to_u32(), "Unterminated string literal") }
+        if plain {
+            plain = false
+            p.buf.clear()
+        }
+        p.buf.push_bytes(p.src[from..i])
+        i = string_escape(mut p, i)?
+        from = i
+    }
+    let id: u32 = 0
+    if plain {
+        id = intern_source(mut p, at + 1, i - at - 1)
+    } else {
+        p.buf.push_bytes(p.src[from..i])
+        id = intern_buf(mut p)
+        p.tok.esc = true
+    }
+    p.tok.val = id
+    done(mut p, at, i + 1 - at, T_STR)
+}
+
+/// Appends what the escape at `at` stands for to `p.buf` and answers where it ends.
+priv fn string_escape(mut p: Parser, at: u64) -> u64 fails { Bad } {
+    let c = p.src[at + 1]
+    if c >= '0' && c <= '9' {
+        let d = p.src[at + 2]
+        if c == '0' && !(d >= '0' && d <= '9') {
+            p.buf.push(0)
+            return at + 2
+        }
+        // Octal, or `\8` and `\9`: only in sloppy code.
+        if p.octal_at == NIL { p.octal_at = at.to_u32() }
+        if p.cx.strict { fail fault(mut p, at.to_u32(), OCTAL_ESCAPE.clone()) }
+        if c >= '8' {
+            p.buf.push(c)
+            return at + 2
+        }
+        let n = (c - '0').to_u32()
+        let i = at + 2
+        let most: u64 = if c <= '3' { at + 4 } else { at + 3 }
+        while i < most && p.src[i] >= '0' && p.src[i] <= '7' {
+            n = n * 8 + (p.src[i] - '0').to_u32()
+            i += 1
+        }
+        push_char(mut p.buf, n)
+        return i
+    }
+    let e = escape(p.src, at)
+    if e.len == 0 {
+        if c == 'x' { fail fault(mut p, at.to_u32(), "Invalid hexadecimal escape sequence") }
+        fail fault(mut p, at.to_u32(), "Invalid Unicode escape sequence")
+    }
+    if at + e.len > p.end { fail fault(mut p, at.to_u32(), "Unterminated string literal") }
+    if e.ch != NOTHING { push_char(mut p.buf, e.ch) }
+    at + e.len
+}
+
+priv const OCTAL_ESCAPE: str = "Octal escape sequences are not allowed in strict mode"
+priv const OCTAL_NUMBER: str = "Octal literals are not allowed in strict mode"
+
+@derive(Copy)
+priv struct TemplatePart {
+    /// S, or NIL when an escape in it is invalid.
+    cooked: u32
+    raw: u32
+    /// It ended with a backtick, not with `${`.
+    last: bool
+    bad_at: u32
+}
+
+/// Reads literal text of a template from `at`, just after the backtick or `}`. Leaves the lexer
+/// after the closing backtick or `${`.
+priv fn template_part(mut p: Parser, at: u64) -> TemplatePart fails { Bad } {
+    let i = at
+    let bad_at = NIL
+    // Copied only from the first escape or CR on.
+    let plain = true
+    let from = i
+    p.buf.clear()
+    p.raw.clear()
+    loop {
+        if i >= p.end { fail fault(mut p, at.to_u32(), "Unterminated template literal") }
+        let v = std.simd.u8x32.load(p.src, i)
+        let m = std.simd.boolx32.bitmask((v == '`') | (v == '\\') | (v == '$') | (v == '\r'))
+        if m == 0 {
+            i += 32
+            continue
+        }
+        i += m.trailing_zeros().to_u64()
+        if i >= p.end { fail fault(mut p, at.to_u32(), "Unterminated template literal") }
+        let c = p.src[i]
+        if c == '`' { break }
+        if c == '$' {
+            if p.src[i + 1] == '{' { break }
+            i += 1
+            continue
+        }
+        plain = false
+        p.buf.push_bytes(p.src[from..i])
+        p.raw.push_bytes(p.src[from..i])
+        if c == '\r' {
+            p.buf.push('\n')
+            p.raw.push('\n')
+            i += if p.src[i + 1] == '\n' { 2 } else { 1 }
+            from = i
+            continue
+        }
+        let d = p.src[i + 1]
+        let e = escape(p.src, i)
+        if d >= '0' && d <= '9' {
+            let f = p.src[i + 2]
+            e = if d == '0' && !(f >= '0' && f <= '9') { Decoded { ch: 0, len: 2 } } else { Decoded { ch: 0, len: 0 } }
+        }
+        if e.len == 0 {
+            if bad_at == NIL { bad_at = i.to_u32() }
+            // Goes on after the character behind the backslash; the rest reads as text.
+            e = Decoded { ch: NOTHING, len: 2 }
+        }
+        if i + e.len > p.end { fail fault(mut p, at.to_u32(), "Unterminated template literal") }
+        if e.ch != NOTHING { push_char(mut p.buf, e.ch) }
+        if d == '\r' {
+            p.raw.push('\\')
+            p.raw.push('\n')
+        } else {
+            p.raw.push_bytes(p.src[i..i + e.len])
+        }
+        i += e.len
+        from = i
+    }
+    let last = p.src[i] == '`'
+    let raw: u32 = 0
+    let cooked: u32 = 0
+    if plain {
+        raw = intern_source(mut p, at, i - at)
+        cooked = raw
+    } else {
+        p.buf.push_bytes(p.src[from..i])
+        p.raw.push_bytes(p.src[from..i])
+        cooked = intern_buf(mut p)
+        let r = std.mem.take(mut p.raw)
+        raw = intern_text(mut p, r)
+        r.clear()
+        p.raw = move r
+    }
+    p.at = i + if last { 1 } else { 2 }
+    p.tok.to = p.at.to_u32()
+    TemplatePart { cooked: if bad_at == NIL { cooked } else { NIL }, raw, last, bad_at }
+}
+
+@derive(Copy)
+priv struct RegexToken { pattern: u32, flags: u32, from: u32 }
+
+/// Reads the regular expression whose `/` is the current token, and moves past it.
+priv fn regex_token(mut p: Parser) -> RegexToken fails { Bad } {
+    let start = p.tok.from.to_u64()
+    let i = start + 1
+    let in_class = false
+    loop {
+        if i >= p.end { fail fault(mut p, start.to_u32(), "Invalid regular expression: missing /") }
+        let c = p.src[i]
+        if c == '\\' {
+            i += 1
+            c = p.src[i]
+        } else if c == '[' {
+            in_class = true
+        } else if c == ']' {
+            in_class = false
+        } else if c == '/' && !in_class {
+            break
+        }
+        if c == '\n' || c == '\r' || (c == 0xE2 && p.src[i + 1] == 0x80 && (p.src[i + 2] | 1) == 0xA9) {
+            fail fault(mut p, start.to_u32(), "Invalid regular expression: missing /")
+        }
+        i += 1
+    }
+    let pattern = intern_source(mut p, start + 1, i - start - 1)
+    let to = ident_end(p.src, i + 1)
+    let after = p.src[to]
+    if after == '\\' || (after >= 0x80 && continues_ident(decode(p.src, to).ch)) {
+        fail fault(mut p, to.to_u32(), "Invalid regular expression flags")
+    }
+    let flags = intern_source(mut p, i + 1, to - i - 1)
+    p.at = to
+    p.tok.to = to.to_u32()
+    RegexToken { pattern, flags, from: start.to_u32() }
+}
+
+priv const POWERS: [f64; 23] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20
+    1e21, 1e22
+]
+
+priv fn number(mut p: Parser, at: u64) fails { Bad } {
+    let i = at
+    let n: u64 = 0
+    let c = p.src[i]
+    // Up to 15 digits and a short fraction are exact as an integer over a power of ten.
+    while c >= '0' && c <= '9' && i < at + 16 {
+        n = n * 10 + (c - '0').to_u64()
+        i += 1
+        c = p.src[i]
+    }
+    let digits = i - at
+    if digits <= 15 && (p.src[at] != '0' || digits == 1) {
+        if c == '.' {
+            let dot = i
+            i += 1
+            c = p.src[i]
+            while c >= '0' && c <= '9' && i < at + 17 {
+                n = n * 10 + (c - '0').to_u64()
+                i += 1
+                c = p.src[i]
+            }
+            if i - at <= 16 && i - at > 1 && CLASS[c.to_u64()] != 1 && c < 0x80 && c != '\\' && !(c >= '0' && c <= '9') {
+                p.tok.num = n.to_f64() / POWERS[i - dot - 1]
+                return done(mut p, at, i - at, T_NUM)
+            }
+        } else if CLASS[c.to_u64()] != 1 && c < 0x80 && c != '\\' {
+            p.tok.num = n.to_f64()
+            return done(mut p, at, i - at, T_NUM)
+        }
+    }
+    slow_number(mut p, at)?
+}
+
+/// Digits of `base` with separators from `at`, appended to `p.buf`.
+priv fn digits(mut p: Parser, at: u64, base: u32) -> u64 fails { Bad } {
+    let i = at
+    let last_sep = true
+    loop {
+        let c = p.src[i]
+        if c == '_' {
+            if last_sep { fail fault(mut p, i.to_u32(), "Numeric separators are not allowed here") }
+            last_sep = true
+            i += 1
+            continue
+        }
+        if hex_value(c) >= base { break }
+        p.buf.push(c)
+        last_sep = false
+        i += 1
+    }
+    if last_sep && i > at { fail fault(mut p, i.to_u32() - 1, "Numeric separators are not allowed at the end of numeric literals") }
+    i
+}
+
+@cold
+priv fn slow_number(mut p: Parser, at: u64) fails { Bad } {
+    p.buf.clear()
+    let a = p.src[at]
+    let b = p.src[at + 1] | 32
+    let base: u32 = if a != '0' { 10 } else if b == 'x' { 16 } else if b == 'o' { 8 } else if b == 'b' { 2 } else { 10 }
+    let i = at
+    let big = false
+    let value: f64 = 0.0
+    if base != 10 {
+        p.buf.push('0')
+        p.buf.push(b)
+        i = digits(mut p, at + 2, base)?
+        if i == at + 2 { fail fault(mut p, at.to_u32(), "Invalid or unexpected token") }
+        big = p.src[i] == 'n'
+        if !big { value = binary_value(p.buf.view_of()[2..], base) }
+    } else if a == '0' && ((p.src[at + 1] >= '0' && p.src[at + 1] <= '9') || p.src[at + 1] == '_') {
+        // `017` is octal and `089` decimal, only in sloppy code and without separators.
+        if p.octal_at == NIL { p.octal_at = at.to_u32() }
+        if p.src[at + 1] == '_' { fail fault(mut p, at.to_u32() + 1, "Numeric separator can not be used after leading 0") }
+        if p.cx.strict { fail fault(mut p, at.to_u32(), OCTAL_NUMBER.clone()) }
+        let octal = true
+        while p.src[i] >= '0' && p.src[i] <= '9' {
+            if p.src[i] >= '8' { octal = false }
+            p.buf.push(p.src[i])
+            i += 1
+        }
+        if octal {
+            value = binary_value(p.buf, 8)
+        } else {
+            i = fraction(mut p, i)?
+            value = decimal_value(p.buf)
+        }
+    } else {
+        if a != '.' { i = digits(mut p, at, 10)? }
+        if p.src[i] == 'n' && a != '.' {
+            big = true
+        } else {
+            i = fraction(mut p, i)?
+            value = decimal_value(p.buf)
+        }
+    }
+    if big { i += 1 }
+    let c = p.src[i]
+    if c == '\\' || continues_ident(decode(p.src, i).ch) {
+        fail fault(mut p, i.to_u32(), "Identifier starts immediately after numeric literal")
+    }
+    if big { p.tok.val = intern_buf(mut p) }
+    p.tok.num = value
+    done(mut p, at, i - at, if big { T_BIGINT } else { T_NUM })
+}
+
+/// `.digits` and `e+digits` from `at`, appended to `p.buf`.
+priv fn fraction(mut p: Parser, at: u64) -> u64 fails { Bad } {
+    let i = at
+    if p.src[i] == '.' {
+        if p.src[i + 1] == '_' { fail fault(mut p, i.to_u32() + 1, "Numeric separators are not allowed here") }
+        p.buf.push('.')
+        i = digits(mut p, i + 1, 10)?
+        // The standard's grammar allows `1.` but the converter wants a digit.
+        p.buf.push('0')
+    }
+    if (p.src[i] | 32) == 'e' {
+        p.buf.push('e')
+        i += 1
+        if p.src[i] == '+' || p.src[i] == '-' {
+            p.buf.push(p.src[i])
+            i += 1
+        }
+        let from = i
+        i = digits(mut p, i, 10)?
+        if i == from { fail fault(mut p, at.to_u32(), "Invalid or unexpected token") }
+    }
+    i
+}
+
+priv fn decimal_value(text: [u8]) -> f64 {
+    if text.len() > 0 && text[0] == '.' {
+        let t: Vec<u8> = ['0']
+        for c in text { t.push(c) }
+        return std.num.parse_f64_bytes(t) ?? 0.0
+    }
+    std.num.parse_f64_bytes(text) ?? 0.0
+}
+
+/// Digits in a base that is a power of two, rounded to nearest even as the standard asks.
+priv fn binary_value(text: [u8], base: u32) -> f64 {
+    let bits: u32 = if base == 16 { 4 } else if base == 8 { 3 } else { 1 }
+    let n: u64 = 0
+    let exp: u64 = 0
+    let sticky = false
+    for c in text {
+        let d = hex_value(c)
+        for k in 0..bits {
+            let bit = (d >> (bits - 1 - k)) & 1
+            if n >> 62 == 0 {
+                n = n * 2 + bit.to_u64()
+            } else {
+                // 63 bits are more than a double holds; what follows only decides ties.
+                exp += 1
+                if bit == 1 { sticky = true }
+            }
+        }
+    }
+    if sticky { n |= 1 }
+    if exp > 1100 { return 1.0 / 0.0 }
+    let v = n.to_f64()
+    while exp > 0 {
+        v *= 2.0
+        exp -= 1
+    }
+    v
+}

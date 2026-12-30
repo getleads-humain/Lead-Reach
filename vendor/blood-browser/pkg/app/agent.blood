@@ -1,0 +1,224 @@
+/// Local control client. No listener or protocol translation. Tool methods
+/// still run in the target process; their answers rejoin the ordinary poller.
+namespace app
+
+priv struct Agent {
+    browser: ToolBrowser
+    hidden: Vec<str> = []
+    trace: bool = false
+    calls: u64 = 0
+    opts: AgentOptions = AgentOptions {}
+    steps: Vec<RecordedCall> = []
+    recording: bool = false
+    estimated: bool = false
+    usage_in: u64 = 0
+    usage_out: u64 = 0
+    history: Vec<str> = []
+    prefs: str = ""
+    messages: Vec<AgentEntry> = []
+    /// Model, system prompt and tools the conversation so far was made with.
+    prefix: str = ""
+    guard: AgentGuard = AgentGuard {}
+    cancelled: bool = false
+    /// Printed on stderr after the next output, where it can still be seen.
+    later: str = ""
+    /// The tab whose last call was cancelled. A second Ctrl+C closes it.
+    stuck: str = ""
+}
+
+priv const SCRIPT_HELP:str = """
+blood-browser run FILE.js [--allow-origin URL] [--allow-private-networks] [--download-dir DIR]
+  An async JavaScript body with page methods, not Node or a shell.
+  Example: await page.goto("https://example.org"); return await page.markdown();
+  Use await page.click("button") or pass a locator object. Use
+  await page.extract({title:"h1"}) or page.evaluate(() => document.title).
+  --tools LIST limits calls. --secret NAME=https://site grants a named
+  credential to page.fill({selector:"#password",secret:"NAME"}).
+  --attach PATH binds a named upload for replay. Tabs accept @1, @2 in list order.
+  --trace writes step metadata (not arguments) as JSON lines on stderr.
+"""
+
+/// Trace mode always writes JSON Lines, including failures. Do not copy
+/// exceptions from page code, private filenames or input values to traces.
+priv fn agent_command(args:Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+    if !args.contains("--trace") { return agent_start(args)? }
+    agent_start(args) catch {
+        ApiError { message,.. } => {
+            let category = if message.starts_with("Provider HTTP") { "provider rejected request" }
+                else if message == "Cancelled" { "cancelled" }
+                else if message == "Incomplete model stream. No partial tool calls executed." { "incomplete stream" }
+                else if message.starts_with("Token limit") { "token limit" }
+                else if message.starts_with("Model step") || message.starts_with("Tool step") { "step limit" }
+                else { "command failed; rerun without tracing for details" }
+            std.sys.Stdio.eprintln("{\"event\":\"error\",\"message\":${q(category)}}")
+            2
+        }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("{\"event\":\"error\",\"message\":\"I/O error\"}"); 3 }
+    }
+}
+
+priv fn agent_start(args:Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+    let run = args[0] == "run"
+    if args.contains("--help") || args.contains("-h") { std.sys.Stdio.write_out(if run { "$SCRIPT_HELP\n" } else { "$AGENT_HELP\n" })?; return 0 }
+    if run && args.len() < 2 { fail bad("run needs a script path") }
+    let opts = agent_options(args,if run { 2 } else { 1 })?
+    let cfg = tool_config(opts.flags)?
+    let signals = std.sys.Signals.open([.Term,.Int])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let f = Front { cfg:move cfg,poller:std.sys.Poll.open()?,port:0,browser_id:uuid(),by_sid:Map.new(),env:tool_worker_env(),scratch:std.bytes.Bytes.zeroed(262144) }
+    defer {
+        for t in 0..f.targets.len() { stop_page(mut f,t) }
+        for k in 0..f.dead.len() { let pid = f.dead[k]; let st = std.sys.SpawnStatus { value:0 }; let _ = std.sys.ProcSys.wait(pid,mut st,0) ?? 0 }
+        std.sys.Poll.close(mut f.poller) ?? ()
+    }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut f.poller,fd,std.sys.Token { raw:TAG_SIGNAL },std.sys.Interest.of(.Readable))?
+    }
+    f.sessions.push(Sess { live:false,sid:"",kind:.Browser,peer:std.u64.MAX })
+    let browser = tool_browser(mut f) ?? fail bad("Could not start browser")
+    let a = Agent { browser,trace:opts.trace,opts }
+    for grant in f.cfg.tool_policy.grants {
+        let v = std.sys.Env.var(grant.0) ?? ""
+        // One to three characters turn up everywhere. They can't be hidden.
+        if v != "" && v.len() < 4 { fail bad("${grant.0} is too short to protect. Use at least four characters.") }
+        if v != "" && v.len() <= 4096 { a.hidden.push(v) }
+    }
+    if run {
+        let source = script_source(args[1])?
+        let answer = script_run_local(mut f,mut a,signals,source,false)?
+        if answer != "" { std.sys.Stdio.write_out("$answer\n")? }
+        agent_later(mut a)
+        return 0
+    }
+    agent_session(mut f,mut a,signals)?
+
+}
+
+priv fn agent_reply(mut f:Front,t:u64,v:std.json.Value) {
+    if f.local_target != f.targets[t].id || j_at(v,"seq").as_u64() != .Some(f.local_call) { return }
+    f.local_result = .Some(ToolResult { text:j_str(v,"text"),failed:j_bool(v,"failed",false),png:j_str(v,"png"),replay:j_str(v,"replay"),next_offset:j_at(v,"nextOffset").as_u64() ?? 0 })
+}
+
+priv fn agent_poll(mut f:Front,signals:std.sys.SignalWatcher,wait:u64) -> bool needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    reap(mut f)
+    // Frames to pages wait in their buffers until the loop sleeps, here as in `front_loop`.
+    flush_owed(mut f)
+    let events:Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut f.poller,mut events,.Some(wait))?
+    for e in events {
+        let tag = e.token.raw
+        if tag == TAG_INPUT { f.local_input = true; continue }
+        if tag == TAG_SIGNAL {
+            if std.sys.Signals.try_recv(signals)? is .Some(signal) {
+                // Pages share the terminal's Ctrl+C. Only we act on it.
+                if signal is .Term { f.quit = true }
+                return false
+            }
+        }
+        let t = tag & 0xFF_FFFF
+        if tag & TAG_TARGET != 0 && t < f.targets.len() && f.targets[t].tag == tag && f.targets[t].fd >= 0 { page_event(mut f,t,e) }
+    }
+    true
+}
+
+priv fn agent_call(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,name:str,args:std.json.Value,original:std.json.Value = .Null) -> ToolResult needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    a.calls += 1
+    let seq = a.calls
+    let until = web.deadline_in(std.num.min(j_num(args,"timeoutMs",30000.0).to_u64(),60000)+1000)
+    f.local_call = seq
+    if name == "search" && a.opts.search != "" && a.opts.search != "web" {
+        let t = tool_named("search") ?? return tool_bad("No search tool")
+        let why = tool_validate(t,args)
+        if why != "" || !agent_allowed(f.cfg.tool_policy,name) || !a.browser.masks.is_empty() { return tool_bad("Search disabled or invalid arguments.") }
+        let origins = f.cfg.page.allow_origins.clone(); f.local_result = .Some(agent_search(mut a,origins,signals,args))
+    } else { f.local_result = tools_call(mut f,mut a.browser,seq,name,args) }
+    f.local_target = a.browser.active.clone()
+    let note = agent_note(name,!a.trace && a.opts.verbosity != "quiet")
+    while f.local_result.is_none() {
+        agent_note_tick(mut note)
+        let t = find_target(f,f.local_target) ?? std.u32.MAX
+        if t >= f.targets.len() { f.local_result = .Some(tool_bad("The tab closed. Use tabs or goto.")); break }
+        if std.perf.now_ns() >= until {
+            close_target(mut f,t)
+            f.local_result = .Some(tool_bad("The page stopped responding and its tab was closed."))
+        } else if !agent_poll(mut f,signals,50_000_000)? {
+            a.cancelled = true
+            if a.stuck == f.local_target || f.quit { close_target(mut f,t); f.local_result = .Some(tool_bad("Cancelled. The tab was closed.")) }
+            else {
+                a.stuck = f.local_target.clone()
+                to_page(mut f,t.to_u64(),FRAME_TOOL,f.targets[t].win,"{\"seq\":$seq,\"cancel\":true}")
+                f.local_result = .Some(tool_bad("Cancelled"))
+            }
+        }
+    }
+    agent_note_clear(mut note)
+    if !a.cancelled { a.stuck = "" }
+    f.local_call = 0
+    let raw = std.mem.take(mut f.local_result) ?? return tool_bad("Missing result")
+    let r = tool_output(a.browser,raw)
+    if !a.hidden.is_empty() { r.text = tool_mask(r.text,a.hidden) }
+    if !r.failed && a.recording {
+        // Record the caller's arguments once, before any tab or selector normalization.
+        if original.is_object() { agent_record(mut a,name,original,r.replay) }
+        else { agent_record(mut a,name,args,r.replay) }
+    }
+    if a.trace {
+        let label = if tool_named(name).is_some() { base.own(name) } else { "unknown" }
+        std.sys.Stdio.eprintln("{\"step\":$seq,\"tool\":${q(label)},\"ok\":${!r.failed},\"ms\":${(std.perf.now_ns()-start)/1000000}}")
+    }
+    r
+}
+
+/// Read all of a long result for a person or a script. A model gets pages of
+/// 8,000 bytes and asks for more itself.
+priv fn agent_whole(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,name:str,args:std.json.Value,most:u64) -> ToolResult needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { std.sys.IoError } {
+    let t = tool_named(name) ?? return agent_call(mut f,mut a,signals,name,args)?
+    if !t.fields.contains("limit") || !args.is_object() || j_has(args,"limit") { return agent_call(mut f,mut a,signals,name,args)? }
+    // evaluate runs again on every read, so it gets one large window.
+    let first = agent_call(mut f,mut a,signals,name,args_with(args,j_num(args,"offset",0.0).to_u64()),args)?
+    let (record,trace) = (a.recording,a.trace)
+    // One call for the user is one step in the recording and in the trace.
+    let text = ""
+    let page = first.text.clone()
+    let next = first.next_offset
+    let failed = first.failed
+    a.recording = false
+    a.trace = false
+    loop {
+        if failed || next == 0 { text.push(page); break }
+        text.push(agent_page_body(page,next))
+        if name == "evaluate" { text = "The value is over 64,000 bytes. Return less, or read it in parts with offset and limit."; failed = true; break }
+        if text.len() >= most {
+            a.later = "Cut after ${text.len()} bytes. Add offset=$next for the rest."
+            break
+        }
+        let more = agent_call(mut f,mut a,signals,name,args_with(args,next))?
+        failed = more.failed
+        page = more.text.clone()
+        next = more.next_offset
+        if failed { text = "" }
+    }
+    a.recording = record
+    a.trace = trace
+    ToolResult { text,failed,png:first.png.clone(),replay:first.replay.clone() }
+}
+
+priv fn agent_later(mut a:Agent) needs { std.sys.Stdio } {
+    if a.later != "" && !a.trace { std.sys.Stdio.eprintln(a.later) }
+    a.later = ""
+}
+
+priv fn agent_page_body(page:str,next:u64) -> str {
+    if next == 0 || !page.starts_with("nextOffset=") { return base.own(page) }
+    let end = page.find("\n") ?? page.len()
+    base.own(page[std.num.min(end+1,page.len())..])
+}
+
+priv fn args_with(args:std.json.Value,offset:u64) -> std.json.Value {
+    let out = std.json.object()
+    for k in j_keys(args) { if k != "offset" { out.push(k,j_at(args,k)) } }
+    out.push("limit",std.json.Value.parse("64000") ?? .Null)
+    if offset > 0 { out.push("offset",std.json.Value.parse("$offset") ?? .Null) }
+    std.json.ObjectBuilder.finish(move out)
+}

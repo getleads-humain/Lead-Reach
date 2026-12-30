@@ -1,0 +1,19 @@
+namespace layout
+
+test "a button without contents stands on the lower edge of its content, whatever its display" {
+    for display in [css.Display.InlineBlock,.InlineFlex,.InlineGrid] {
+        let p = page()
+        let root = add(mut p,0,style(.Block))
+        let s = style(display)
+        s.width = px(34.0)
+        s.height = px(34.0)
+        s.padding = [.Px(3.0),.Px(0.0),.Px(5.0),.Px(0.0)]
+        let b = element(mut p,root,"button",move s)
+        let same = style(.InlineBlock)
+        same.width = px(34.0)
+        same.height = px(34.0)
+        let plain = add(mut p,root,move same)
+        let t = solve(p)
+        assert rect(t,b).y + rect(t,b).h - rect(t,plain).y - rect(t,plain).h == 5.0
+    }
+}

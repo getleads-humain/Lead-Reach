@@ -1,0 +1,217 @@
+namespace jsprobe
+
+priv fn detach_mod(mut rt: js.Runtime, _id: u32, base: u32, argc: u32) -> bool {
+    let buffer = rt.arg(js.Args { base, argc }, 0)
+    rt.detach_array_buffer(buffer) catch { js.Throw { v } => { return rt.threw(v) } }
+    rt.ret = js.NULL
+    true
+}
+
+priv fn print_mod(mut rt: js.Runtime, _id: u32, base: u32, argc: u32) -> bool {
+    let a = js.Args { base, argc }
+    let text = rt.arg(a, 0)
+    // A chain can call $DONE(error) and then $DONE(). Never erase a failure.
+    let previous = rt.hidden(rt.callee(a), 2)
+    if !previous.is_string() || !rt.to_utf8(previous).starts_with("Test262:AsyncTestFailure:") {
+        rt.set_hidden(rt.callee(a), 2, text)
+    }
+    rt.ret = js.UNDEFINED
+    true
+}
+
+priv fn run_case(parts: Vec<str>, mut port: Option<jsjit.Port>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let file = parts[0]
+    let mode = parts[1]
+    let phase = parts[2]
+    let expected = parts[3]
+    let src = if mode == "strict" { "\"use strict\";\n" } else { "" }
+    src.push(std.sys.Fs.read_text(file)?)
+    if mode == "web" {
+        let page = web.Page.open(net.Handle.offline()?, web.PageOptions { visuals: false, scripts: true })
+        defer page.close()
+        page.host.attach_jit(std.mem.replace(mut port, .None))
+        let _ = page.set_content("<!doctype html><html><head></head><body><div id=root></div></body></html>", "https://example.test/")
+        let result = page.evaluate(src) catch { web.ScriptError { message } => { return "throw: $message" } }
+        return "result: $result"
+    }
+    let goal = if mode == "module" { js.ast.Goal.Module } else { js.ast.Goal.Script }
+    let tree = js.parse.parse(src, goal, js.parse.Options {}) catch {
+        js.ast.SyntaxError { message, .. } => {
+            if (phase == "parse" || phase == "early") && expected == "SyntaxError" { return "pass" }
+            return "parse: $message"
+        }
+    }
+    if phase == "parse" || phase == "early" { return "expected early error" }
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.attach_jit(std.mem.replace(mut port, .None))
+    let m = rt.add_mod(js.NativeMod { f: print_mod })
+    let printer = rt.new_native_with(m, 0, "print", 1, [js.UNDEFINED])
+    rt.define_global("print", printer)
+    let _ = harness(mut rt)
+    rt.set_deadline(std.perf.now_ns() + 1000000000)
+    rt.set_heap_limit(67108864)
+    for i in 5..parts.len() {
+        let source = std.sys.Fs.read_text(parts[i])?
+        let _ = rt.eval_script(source, parts[i]) catch {
+            js.Throw { v } => { return "harness: ${rt.format_uncaught(v)}" }
+        }
+    }
+    // Prefetch only adjacent suite fixtures. No script-derived path ever
+    // reaches Fs, including imports from eval or computed specifiers.
+    let url = "https://suite.test$file"
+    if mode == "module" || src.contains("import") {
+        let dir = std.path.parent(file) ?? "."
+        let siblings = std.sys.Fs.list(dir)?
+        let references = ""
+        rt.add_module_source(url, std.sys.Fs.read_text(file)?)
+        for item in siblings {
+            if item.name.contains("_FIXTURE") {
+                let path = std.path.join(dir, item.name)
+                let bytes = std.sys.Fs.read(path)?
+                if item.name.ends_with("_FIXTURE") || item.name.ends_with(".txt") {
+                    rt.add_module_source("https://suite.test$path", std.text.from_utf8_lossy(bytes))
+                }
+                rt.add_module_bytes("https://suite.test$path", move bytes)
+            }
+            if item.name.ends_with("_FIXTURE.js") || item.name.ends_with("_FIXTURE.json") {
+                let path = std.path.join(dir, item.name)
+                let source = std.sys.Fs.read_text(path)?
+                references.push(source)
+                rt.add_module_source("https://suite.test$path", move source)
+            }
+        }
+        // Some cyclic fixtures refer back to a second test module.
+        for item in siblings {
+            if item.name.ends_with(".js") && !item.name.ends_with("_FIXTURE.js") && references.contains("./${item.name}") {
+                let path = std.path.join(dir, item.name)
+                if path != file { rt.add_module_source("https://suite.test$path", std.sys.Fs.read_text(path)?) }
+            }
+        }
+    }
+    let at_resolution = mode == "module"
+    let ctor = rt.get_str(rt.global(), expected) ?? js.UNDEFINED
+    let value = try {
+        let v = rt.eval_program(move tree, url)?
+        let _ = rt.root(v)
+        at_resolution = false
+        rt.run_jobs()?
+        if mode == "module" {
+            if rt.class_of(v) != js.CLASS_PROMISE { return "missing evaluation promise" }
+            let state = rt.hidden(v, 0).bits
+            if state == 0 { return "module pending" }
+            if state == 2 { fail js.Throw { v: rt.hidden(v, 1) } }
+        }
+        v
+    } catch {
+        js.Throw { v } => {
+            if rt.terminated { return "limit" }
+            let stage = if at_resolution { "resolution" } else { "runtime" }
+            if phase == stage && v.is_object() && ctor.is_object() {
+                let actual = rt.get(v, js.sym.CONSTRUCTOR) ?? js.UNDEFINED
+                if actual == ctor { return "pass" }
+            }
+            return "throw: ${rt.format_uncaught(v)}"
+        }
+    }
+    if mode == "eval" { return "result: ${rt.to_text(value) ?? "<unprintable>"}" }
+    if phase != "" { return "expected $phase $expected" }
+    if parts[4] == "async" {
+        let done = rt.hidden(printer, 2)
+        if !done.is_string() { return "async incomplete" }
+        let status = rt.to_utf8(done)
+        if status != "Test262:AsyncTestComplete" { return "async: $status" }
+    }
+    "pass"
+}
+
+// Use exactly the normal manifest, harness, timeout and memory limits.
+priv fn trial(parts: Vec<str>, mode: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, jsjit.Native } fails { std.sys.IoError, std.Malformed } {
+    if mode != "0" {
+        let (jobs, back, p) = jsjit.open()
+        defer jobs.release()
+        defer back.release()
+        return scope {
+            let task = fork { jsjit.serve(jobs, back) }
+            defer {
+                jobs.close()
+                let stats = std.tasks.Task.join_ok(move task)
+                if mode == "trace" { std.sys.Stdio.eprintln(stats.text()) }
+            }
+            let port = Option.Some(move p)
+            defer { if move port is .Some(old) { old.close() } }
+            run_case(parts, mut port)?
+        }
+    }
+    let port: Option<jsjit.Port> = .None
+    defer { if move port is .Some(old) { old.close() } }
+    run_case(parts, mut port)?
+}
+
+/// One line per completed variant. The supervisor restarts at the first unread variant after a trap.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { jsjit.Native, std.tasks.PoolTasks, std.sys.Host } { run_tests()? }
+}
+
+priv fn run_tests() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, jsjit.Native } fails { std.sys.IoError, std.Malformed } {
+    let request = std.sys.Env.var("BLOOD_JS_JIT") ?? ""
+    let mode = if jsjit.enabled(request) { request.clone() } else { "0" }
+    let args = std.os.args()
+    if args.len() == 0 { return 2 }
+    for line in std.sys.Fs.read_text(args[0])?.lines() {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        if parts.len() < 5 { return 2 }
+        let start = std.perf.now_ns()
+        let status = trial(parts, mode)?
+        let ns = std.perf.now_ns() - start
+        std.sys.Stdio.write_out("$ns\t${std.json.encode(status)}\n")?
+    }
+    0
+}
+
+priv fn harness(mut rt: js.Runtime) -> js.Value {
+    let host = rt.new_object()
+    let detach = rt.add_mod(js.NativeMod { f: detach_mod })
+    let api = rt.add_mod(js.NativeMod { f: harness_mod })
+    rt.install(host, detach, [js.Def { name: "detachArrayBuffer", id: 0, len: 1 }])
+    rt.install(host, api, [
+        js.Def { name: "createRealm", id: 0 }
+        js.Def { name: "evalScript", id: 1, len: 1 }
+        js.Def { name: "gc", id: 2, safe: true }
+    ])
+    rt.define(host, js.sym.GLOBAL, rt.global())
+    let proto = rt.new_object()
+    let source = rt.new_ctor(api, 3, "AbstractModuleSource", 0, proto)
+    rt.define(host, rt.key("AbstractModuleSource"), source)
+    rt.add_module_object("<module source>", rt.new_object_with(proto, js.CLASS_OBJECT, 0))
+    let dda = rt.new_object_with(rt.proto(js.P_OBJECT), js.CLASS_HOST_ALL, 2)
+    rt.set_hidden(dda, 0, js.Value.raw(0))
+    let key = rt.key("IsHTMLDDA")
+    rt.define(host, key, dda)
+    rt.define_global("$262", host)
+    host
+}
+
+priv fn harness_mod(mut rt: js.Runtime, id: u32, base: u32, argc: u32) -> bool {
+    if id == 3 { let e = rt.type_error("Abstract module source"); return rt.threw(e.v) }
+    if id == 2 {
+        if rt.no_gc == 0 { rt.collect() }
+        rt.ret = js.UNDEFINED
+        return true
+    }
+    if id == 0 {
+        let realm = rt.realms.len().to_u32()
+        let _ = rt.create_realm() catch { js.Throw { v } => { return rt.threw(v) } }
+        let previous = rt.realm
+        rt.realm = realm
+        rt.ret = harness(mut rt)
+        rt.realm = previous
+        return true
+    }
+    let src = rt.arg(js.Args { base, argc }, 0)
+    let text = rt.to_text(src) catch { js.Throw { v } => { return rt.threw(v) } }
+    let value = rt.eval_script(text, "<evalScript>") catch { js.Throw { v } => { return rt.threw(v) } }
+    rt.ret = value
+    true
+}

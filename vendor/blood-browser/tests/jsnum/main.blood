@@ -1,0 +1,117 @@
+/// Reads cases, one per line, and prints one result per line for run.sh to compare with Node's.
+/// Doubles travel as 16 hex digits, text as hex bytes, integers in decimal.
+namespace jsnum
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    try {
+        if args[0] == "bench" {
+            bench()?
+            return 0
+        }
+        let zone = if args.len() < 3 || args[2] == "UTC" { js.date.Zone.utc() } else {
+            let raw = std.sys.Fs.read("/usr/share/zoneinfo/${args[2]}")?
+            let .Some(z) = js.date.Zone.parse(args[2], raw) else { return 2 }
+            z
+        }
+        let bytes = std.sys.Fs.read(args[0])?
+        let out = std.bytes.Bytes.with_capacity(bytes.len())
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = at
+            while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+            let words: Vec<Word> = []
+            let i = at
+            while i < end {
+                let j = i
+                while j < end && bytes[j] != ' ' { j += 1 }
+                words.push(Word { a: i, b: j })
+                i = j + 1
+            }
+            if words.len() > 0 { run_case(Case { bytes: bytes.view_of(), words: words.view_of() }, zone, mut out) }
+            out.push_byte('\n')
+            at = end + 1
+        }
+        std.sys.Fs.write(args[1], std.bytes.Bytes.into_vec(move out))?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("can't read or write $path")
+            1
+        }
+    }
+}
+
+@derive(Copy)
+struct Word { a: u64, b: u64 }
+
+struct Case { bytes: [u8], words: [Word] }
+
+fn Case.word(c: Case, i: u64) -> [u8] from { c } { c.bytes[c.words[i].a..c.words[i].b] }
+
+fn hex_digit(c: u8) -> u64 { if c <= '9' { (c - '0').to_u64() } else { (c - 'a').to_u64() + 10 } }
+
+fn Case.bits(c: Case, i: u64) -> u64 {
+    let v: u64 = 0
+    for d in c.word(i) { v = (v << 4) | hex_digit(d) }
+    v
+}
+
+fn Case.num(c: Case, i: u64) -> f64 { std.f64.from_bits(c.bits(i)) }
+
+fn Case.int(c: Case, i: u64) -> i64 {
+    let w = c.word(i)
+    let neg = w[0] == '-'
+    let v: i64 = 0
+    for d in w { if d != '-' { v = v * 10 + (d - '0').to_i64() } }
+    if neg { 0 - v } else { v }
+}
+
+fn Case.text(c: Case, i: u64) -> Vec<u8> {
+    let r: Vec<u8> = []
+    if i >= c.words.len() { return r }
+    let w = c.word(i)
+    let k: u64 = 0
+    while k + 1 < w.len() {
+        r.push((hex_digit(w[k]) * 16 + hex_digit(w[k + 1])).to_u8())
+        k += 2
+    }
+    r
+}
+
+fn put_num(mut out: std.bytes.Bytes, x: f64) {
+    let v = if x.is_nan() { 0x7ff8_0000_0000_0000 } else { x.to_bits() }
+    let h: [u8; 16] = b"0123456789abcdef"
+    let sh: u64 = 64
+    while sh > 0 {
+        sh -= 4
+        out.push_byte(h[(v >> sh) & 15])
+    }
+}
+
+fn run_case(c: Case, zone: js.date.Zone, mut out: std.bytes.Bytes) {
+    let op = std.text.from_utf8_slice(c.word(0)) catch { std.Malformed { .. } => "" }
+    if json_case(c, op, mut out) { return }
+    if date_case(c, op, zone, mut out) { return }
+    if num_case(c, op, mut out) || big_case(c, op, mut out) || math_case(c, op, mut out) { return }
+    out.push_str("unknown op")
+}
+
+fn num_case(c: Case, op: str, mut out: std.bytes.Bytes) -> bool {
+    match op {
+        "text" => out.push_str(js.num.to_text(c.num(1)))
+        "fixed" => out.push_str(js.num.to_fixed(c.num(1), c.int(2).to_u64()))
+        "expo" => out.push_str(js.num.to_exponential(c.num(1), if c.int(2) < 0 { .None } else { .Some(c.int(2).to_u64()) }))
+        "prec" => out.push_str(js.num.to_precision(c.num(1), c.int(2).to_u64()))
+        "radix" => out.push_str(js.num.to_radix(c.num(1), c.int(2).to_u32()))
+        "number" => put_num(mut out, js.num.from_text(c.text(1)))
+        "pfloat" => put_num(mut out, js.num.parse_float(c.text(1)))
+        "pint" => put_num(mut out, js.num.parse_int(c.text(2), c.int(1).to_i32()))
+        "int32" => out.push_i64(js.num.to_int32(c.num(1)).to_i64())
+        "uint32" => out.push_i64(js.num.to_uint32(c.num(1)).to_i64())
+        "clamp" => out.push_i64(js.num.to_uint8_clamp(c.num(1)).to_i64())
+        "mod" => put_num(mut out, js.num.fmod(c.num(1), c.num(2)))
+        _ => return false
+    }
+    true
+}

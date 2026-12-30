@@ -1,0 +1,66 @@
+namespace js.num
+
+test "Math gives V8's bits" {
+    assert sin(1e+22).to_bits() == 0xbfeb453ab76bf397
+    assert sin(0.5).to_bits() == 0x3fdeaee8744b05f0
+    assert cos(-3.7).to_bits() == 0xbfeb23a2ad7dd937
+    assert cos(6381956970095103.0).to_bits() == 0x3fea06caf98845ee
+    assert tan(4.0684).to_bits() == 0x3ff54fc93a5d6618
+    assert tan(0.7).to_bits() == 0x3feaf406c2fc78ae
+    assert exp(1.5).to_bits() == 0x4011ed3fe64fc541
+    assert exp(-740.0).to_bits() == 0x55
+    assert expm1(0.00001).to_bits() == 0x3ee4f8bc681cdfb6
+    assert log(2.8437).to_bits() == 0x3ff0b8c1175ab9a6
+    assert log1p(-0.3).to_bits() == 0xbfd6d3c324e13f4e
+    assert log2(10.0).to_bits() == 0x400a934f0979a371
+    assert log10(1234.5).to_bits() == 0x4008bb5faece0c80
+    assert cbrt(-27.5).to_bits() == 0xc00825b1b6bac03b
+    assert sinh(3.0).to_bits() == 0x40240926e70949ae
+    assert cosh(710.0).to_bits() == 0x7fe3e21a464507fa
+    assert tanh(0.3).to_bits() == 0x3fd2a4dda7d914fa
+    assert asinh(5.0).to_bits() == 0x40027fdfac4e4380
+    assert acosh(1.5).to_bits() == 0x3feecc2caec5160a
+    assert atanh(0.7).to_bits() == 0x3febc0ed0947fbe8
+    assert asin(0.98).to_bits() == 0x3ff5ed690583be07
+    assert acos(-0.6).to_bits() == 0x4001b6e192ebbe44
+    assert atan(2.0).to_bits() == 0x3ff1b6e192ebbe44
+    assert atan2(-1.0, -3.0).to_bits() == 0xc0068f095fdf593c
+    assert pow(1.1, -300.5).to_bits() == 0x3d59a33bdada45b6
+    assert pow(10.0, -310.0).to_bits() == 0x12688b70e62b
+    assert pow(-3.0, 33.0).to_bits() == 0xc333bfefa65abb83
+}
+
+test "pow differs from C at infinities" {
+    assert pow(1.0, INF).is_nan() && pow(-1.0, std.f64.NEG_INFINITY).is_nan() && pow(NAN, 0.0) == 1.0
+    assert pow(-0.0, -3.0) == std.f64.NEG_INFINITY && pow(-8.0, 0.333).is_nan() && pow(-2.0, 1023.0) == -8.98846567431158e307
+}
+
+test "sumPrecise is exact" {
+    let s = ExactSum.new()
+    for x in [1e308f64, 1e308, 0.1, -1e308, -1e308, 5e-324] { s.add(x) }
+    assert s.value() == 0.1
+    let none = ExactSum.new()
+    none.add(-0.0)
+    assert none.value().to_bits() == 0x8000_0000_0000_0000
+    let inf = ExactSum.new()
+    inf.add(INF)
+    inf.add(std.f64.NEG_INFINITY)
+    assert inf.value().is_nan()
+}
+
+test "half precision rounds once" {
+    // The nearest single is a tie between two halves; the double isn't.
+    assert f16round(1.0004882812500002) == 1.0009765625 && f16round(65519.99) == 65504.0 && f16round(65520.0) == INF
+    assert f16round(2.98023223876953125e-08) == 0.0 && f16round(2.980232238769532e-08) == 5.960464477539063e-08
+    assert round(-0.5).to_bits() == 0x8000_0000_0000_0000 && round(2.5) == 3.0 && round(0.49999999999999994) == 0.0
+}
+
+test "reading an exact sum preserves its sign and low bits" {
+    let a = ExactSum.new()
+    a.add(-1e100)
+    a.add(1.0)
+    assert a.value() == -1e100
+    assert a.value() == -1e100
+    a.add(1e100)
+    assert a.value() == 1.0
+}

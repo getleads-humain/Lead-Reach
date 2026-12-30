@@ -1,0 +1,14 @@
+namespace js
+
+test "Temporal Duration compares exact elapsed time to its exclusive limit" {
+    verify_script("Temporal.Duration.from({seconds:Number.MAX_SAFE_INTEGER,nanoseconds:999999999}).toJSON()", "PT9007199254740991.999999999S")?
+    verify_script("try{Temporal.Duration.from({seconds:-Number.MAX_SAFE_INTEGER,microseconds:-1000000})}catch(e){e.name}", "RangeError")?
+    verify_script("try{Temporal.Duration.from({nanoseconds:1e100})}catch(e){e.name}", "RangeError")?
+    verify_script("try{Temporal.Duration.from({seconds:Number.MAX_SAFE_INTEGER,nanoseconds:1}).toString({smallestUnit:'second',roundingMode:'ceil'})}catch(e){e.name}", "RangeError")?
+}
+
+test "Temporal Duration rounds once, carrying across unit boundaries" {
+    verify_script("Temporal.Duration.from('-PT1H59M59.999S').toString({smallestUnit:'second',roundingMode:'floor'})", "-PT2H0S")?
+    verify_script("Temporal.Duration.from('PT59.9S').toString({fractionalSecondDigits:0,roundingMode:'halfExpand'})", "PT60S")?
+    verify_script("Temporal.Duration.from({seconds:2251799813685248,milliseconds:200}).total('seconds')", "2251799813685248")?
+}

@@ -1,0 +1,40 @@
+[Unit]
+Description=Blood browser HTTP service (loopback)
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+CacheDirectory=blood-browser
+Environment=HOME=/var/cache/blood-browser
+ExecStart=/usr/local/bin/blood-browser serve --workers 4
+Restart=on-failure
+KillMode=mixed
+TimeoutStopSec=15
+LimitCORE=0
+MemoryMax=5G
+TasksMax=256
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,54 @@
+namespace js
+
+test "retire parser storage after, not before, compiling the final body" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("function twice(x){return x*2} function label(){return 'still here'}", "lib")?
+    assert rt.eval_script("twice(21)", "call")? == Value.int(42)
+    assert !rt.units[0].tree.nodes.is_empty()
+    rt.collect()
+    let label = rt.eval_script("label()", "name")?
+    assert rt.to_utf8(label) == "still here"
+    assert rt.units[0].tree.nodes.is_empty() && rt.units[0].tree.refs.is_empty() && rt.units[0].tree.scopes.is_empty()
+    rt.collect()
+    assert rt.eval_script("twice(21)===42 && label()==='still here' && label.toString().includes('return')", "again")? == TRUE
+}
+
+test "class field names, lexical super, aliasing and big integer spellings survive final compilation" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("class A{}; class B extends A{ field = () => 1; constructor(){ (()=>super())() } }; new B().field()", "fields")?
+    let _ = rt.eval_script("function mapped(a){arguments[0]=42;return a} mapped(1)", "alias")?
+    let _ = rt.eval_script("function large(){return 123456789012345678901234567890n} large()", "integer")?
+    rt.collect()
+    assert rt.eval_script("new B().field.name==='field' && mapped(1)===42 && large()===123456789012345678901234567890n", "use")? == TRUE
+}
+
+test "name roots survive GC before lazy regexp and string literal evaluation" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.gc_stress = true
+    let _ = rt.eval_script("function late(){return /a+b/.test('aaab') && ({'7':'seven'})[7]==='seven'}", "script")?
+    rt.collect()
+    assert rt.eval_script("late() && late()", "call")? == TRUE
+}
+
+test "never entered classic script sheds even uncompiled class bodies" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("let busy=1", "first")?
+    assert (try rt.eval_script("let busy=2;class C{m(){return 42}}", "second")).is_err()
+    assert rt.units[1].tree.nodes.is_empty() && rt.units[1].tree.refs.is_empty()
+    assert !rt.units[1].tree.text().is_empty()
+    rt.collect()
+    assert rt.eval_script("busy", "after")? == Value.int(1)
+}
+
+test "throw after script entry keeps an escaped lazy closure" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    assert (try rt.eval_script("globalThis.escaped=()=>42;throw 5", "partial")).is_err()
+    rt.collect()
+    assert !rt.units[0].tree.nodes.is_empty()
+    assert rt.eval_script("escaped()", "later")? == Value.int(42)
+}

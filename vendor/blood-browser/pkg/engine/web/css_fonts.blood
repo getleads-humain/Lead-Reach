@@ -1,0 +1,552 @@
+/// `FontFace` and `document.fonts`. The loading itself is `loader_fonts.blood`'s; the frame step looks
+/// how far it is and settles promises.
+namespace web
+
+pub struct FontFace {
+    /// Descriptors by CSS name, as scripts read them.
+    pub descs: Vec<(str, str)> = []
+    pub source: str = ""
+    pub status: FontFaceLoadStatus = .Unloaded
+    /// Index in `Host.font.wants` once the font database knows the face.
+    pub want: u32 = NO_SLOT
+    /// Its rule in the font database, which text uses while the face is in a set.
+    pub rule: Option<fonts.WebId> = .None
+    pub loaded: js.Value = js.UNDEFINED
+    /// It stands for an `@font-face` rule, so scripts can't take it out of the set.
+    pub connected: bool = false
+}
+pub fn FontFace.trace(f: FontFace, mut m: Trace) { m.value(f.loaded) }
+pub struct FontFaceSet {
+    pub faces: Vec<js.Value> = []
+    pub ready: js.Value = js.UNDEFINED
+    pub settled: bool = false
+    pub loading: bool = false
+    /// Faces that ended loading since the last `loadingdone`.
+    pub done: Vec<js.Value> = []
+    pub failed: Vec<js.Value> = []
+    /// `load()` calls that wait: the promise, and an array of faces.
+    pub waits: Vec<(js.Value, js.Value)> = []
+}
+pub fn FontFaceSet.trace(s: FontFaceSet, mut m: Trace) {
+    for v in s.faces { m.value(v) }
+    m.value(s.ready)
+    for v in s.done { m.value(v) }
+    for v in s.failed { m.value(v) }
+    for w in s.waits { m.value(w.0); m.value(w.1) }
+}
+
+const FONT_DESCS: [(str, str); 12] = [
+    ("font-style", "normal"), ("font-weight", "normal"), ("font-stretch", "normal"), ("unicode-range", "U+0-10FFFF")
+    ("font-variant", "normal"), ("font-feature-settings", "normal"), ("font-variation-settings", "normal"), ("font-display", "auto")
+    ("ascent-override", "normal"), ("descent-override", "normal"), ("line-gap-override", "normal"), ("size-adjust", "100%")
+]
+/// Unicode ranges as scripts read them: `U+0-FF, U+131`, without leading zeros and wildcards.
+priv fn point_ranges(ranges: Vec<u32>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i + 1 < ranges.len() {
+        if i > 0 { out.push(", ") }
+        out.push("U+")
+        push_point(mut out, ranges[i])
+        if ranges[i] != ranges[i + 1] {
+            out.push("-")
+            push_point(mut out, ranges[i + 1])
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn push_point(mut out: str, v: u32) {
+    let shift: u32 = 20
+    while shift > 0 && v >> shift == 0 { shift -= 4 }
+    loop {
+        let d = ((v >> shift) & 15).to_u64()
+        out.push("0123456789ABCDEF"[d..d + 1])
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+/// A descriptor's value in the form scripts read, `None` when it's wrong.
+priv fn desc_value(name: str, value: str) -> Option<str> {
+    let t = value.trim()
+    if t.is_empty() { return .None }
+    if name == "unicode-range" {
+        let r = unicode_ranges(t)
+        return if r.is_empty() { .None } else { .Some(point_ranges(r)) }
+    }
+    if name == "font-family" { return .Some(t) }
+    if name == "font-display" { return if lower(t) is "auto" | "block" | "swap" | "fallback" | "optional" { .Some(lower(t)) } else { .None } }
+    if name.ends_with("-override") || name == "size-adjust" {
+        if t == "normal" && name != "size-adjust" { return .Some(t) }
+        let ok = t.ends_with("%") && (std.num.parse_f64(t[0..t.len() - 1]) ?? -1.0) >= 0.0
+        return if ok { .Some(t) } else { .None }
+    }
+    if name == "font-weight" || name == "font-stretch" || name == "font-style" {
+        // Ranges are allowed here: check each part.
+        if name == "font-style" && t.starts_with("oblique") { return .Some(t) }
+        let parts = t.split(" ")
+        parts.retain { p => !p.is_empty() }
+        if parts.len() > 2 { return .None }
+        for p in parts { if css.parse_value(css.prop_find(name), p) is .None | .Some(css.Val.Global(_)) { return .None } }
+        return .Some(std.text.join(parts, " "))
+    }
+    if css.supports_value(name, t) { .Some(t) } else { .None }
+}
+priv fn face(rt: js.Runtime, this: Handle) -> view FontFace { rt.host.slots.font_face.at[this.ix] }
+priv fn desc_get(rt: js.Runtime, this: Handle, name: str) -> str {
+    for d in face(rt, this).descs { if d.0 == name { return d.1.clone() } }
+    ""
+}
+priv fn desc_put(mut rt: js.Runtime, this: Handle, name: str, value: str) fails { js.Throw } {
+    let .Some(v) = desc_value(name, value) else { fail dom_error(mut rt, "SyntaxError", "Failed to set '$name' on 'FontFace': '$value' is invalid.") }
+    for d in mut rt.host.slots.font_face.at[this.ix].descs { if d.0 == name { d.1 = v.clone() } }
+}
+
+pub fn FontFace_new(mut rt: js.Runtime, family: str, source: TextOrBufferSource, descriptors: FontFaceDescriptors) -> Handle fails { js.Throw } {
+    let descs: Vec<(str, str)> = [("font-family", base.own(family))]
+    for d in FONT_DESCS { descs.push((d.0.clone(), d.1.clone())) }
+    let promise = rt.new_promise()
+    let h = add_font_face(mut rt, FontFace { descs: move descs, loaded: promise })
+    let me = wrap_font_face(mut rt, h)
+    let bad: Option<js.Throw> = .None
+    try {
+        desc_put(mut rt, h, "font-style", descriptors.style)?
+        desc_put(mut rt, h, "font-weight", descriptors.weight)?
+        desc_put(mut rt, h, "font-stretch", descriptors.width ?? descriptors.stretch.clone())?
+        desc_put(mut rt, h, "unicode-range", descriptors.unicode_range)?
+        desc_put(mut rt, h, "font-feature-settings", descriptors.feature_settings)?
+        desc_put(mut rt, h, "font-variation-settings", descriptors.variation_settings)?
+        desc_put(mut rt, h, "font-display", descriptors.display)?
+        desc_put(mut rt, h, "ascent-override", descriptors.ascent_override)?
+        desc_put(mut rt, h, "descent-override", descriptors.descent_override)?
+        desc_put(mut rt, h, "line-gap-override", descriptors.line_gap_override)?
+    } catch { js.Throw { v } => bad = .Some(js.Throw { v }) }
+    match source {
+        .Text(s) => {
+            rt.host.slots.font_face.at[h.ix].source = s.clone()
+            let from = if rt.host.doc.base_url.is_empty() { rt.host.doc.url.clone() } else { rt.host.doc.base_url.clone() }
+            if bad is .None && face_rule(rt.host.slots.font_face.at[h.ix].descs, s, from).sources.is_empty() {
+                bad = .Some(dom_error(mut rt, "SyntaxError", "The source provided ('$s') could not be parsed as a value list."))
+            }
+        }
+        .BufferSource(v) => {
+            if bad is .None {
+                let bytes: Vec<u8> = []
+                if js.platform_span(rt, v) is .Some(p) { bytes = rt.buffers[p.0].view_of()[p.1..p.1 + p.2].to_vec() }
+                let rule = face_rule(rt.host.slots.font_face.at[h.ix].descs, "", "")
+                let id = rt.host.db.declare_web(move rule.face)
+                rt.host.db.list_web(id, false)
+                rt.host.slots.font_face.at[h.ix].rule = .Some(id)
+                let ok = rt.host.db.load_web(id, move bytes)
+                if ok {
+                    rt.host.slots.font_face.at[h.ix].status = .Loaded
+                    rt.resolve(promise, me)
+                    rt.host.view.layout_dirty = true
+                } else {
+                    rt.host.db.fail_web(id)
+                    bad = .Some(dom_error(mut rt, "SyntaxError", "Invalid font data in ArrayBuffer."))
+                }
+            }
+        }
+    }
+    if bad is .Some(e) {
+        rt.host.slots.font_face.at[h.ix].status = .Error
+        rt.reject(promise, e.v)
+        mark_handled(mut rt, promise)
+    }
+    h
+}
+/// A rejected `loaded` nobody looks at isn't an error of the page.
+priv fn mark_handled(mut rt: js.Runtime, p: js.Value) {
+    let k = rt.key("then")
+    let quiet = rt.get_str(rt.global(), "Boolean") ?? js.UNDEFINED
+    let _ = rt.invoke(p, k, [js.UNDEFINED, quiet]) ?? js.UNDEFINED
+}
+/// The rule a face amounts to, read by the parser of `@font-face`.
+priv fn face_rule(descs: [(str, str)], source: str, from: str) -> FaceRule {
+    let text = ""
+    for d in descs {
+        if d.0 == "font-family" { text.push("font-family:${css.string_text(d.1)};") }
+        else if d.0 != "font-variant" && !(d.1 is "normal" | "auto") { text.push("${d.0}:${d.1};") }
+    }
+    if !source.is_empty() { text.push("src:$source;") }
+    let s = css.tokenize(text)
+    descriptors(s, 0, s.toks.len().to_u32() - 1, from)
+}
+
+pub fn FontFace_family(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "font-family") }
+pub fn FontFace_set_family(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "font-family", v)? }
+pub fn FontFace_style(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "font-style") }
+pub fn FontFace_set_style(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "font-style", v)? }
+pub fn FontFace_weight(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "font-weight") }
+pub fn FontFace_set_weight(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "font-weight", v)? }
+pub fn FontFace_width(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "font-stretch") }
+pub fn FontFace_set_width(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "font-stretch", v)? }
+pub fn FontFace_stretch(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "font-stretch") }
+pub fn FontFace_set_stretch(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "font-stretch", v)? }
+pub fn FontFace_unicode_range(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "unicode-range") }
+pub fn FontFace_set_unicode_range(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "unicode-range", v)? }
+pub fn FontFace_variant(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "font-variant") }
+pub fn FontFace_set_variant(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "font-variant", v)? }
+pub fn FontFace_feature_settings(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "font-feature-settings") }
+pub fn FontFace_set_feature_settings(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "font-feature-settings", v)? }
+pub fn FontFace_variation_settings(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "font-variation-settings") }
+pub fn FontFace_set_variation_settings(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "font-variation-settings", v)? }
+pub fn FontFace_display(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "font-display") }
+pub fn FontFace_set_display(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "font-display", v)? }
+pub fn FontFace_ascent_override(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "ascent-override") }
+pub fn FontFace_set_ascent_override(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "ascent-override", v)? }
+pub fn FontFace_descent_override(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "descent-override") }
+pub fn FontFace_set_descent_override(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "descent-override", v)? }
+pub fn FontFace_line_gap_override(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "line-gap-override") }
+pub fn FontFace_set_line_gap_override(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "line-gap-override", v)? }
+pub fn FontFace_size_adjust(rt: js.Runtime, this: Handle) -> str { desc_get(rt, this, "size-adjust") }
+pub fn FontFace_set_size_adjust(mut rt: js.Runtime, this: Handle, v: str) fails { js.Throw } { desc_put(mut rt, this, "size-adjust", v)? }
+pub fn FontFace_status(rt: js.Runtime, this: Handle) -> FontFaceLoadStatus { face(rt, this).status }
+pub fn FontFace_loaded(rt: js.Runtime, this: Handle) -> js.Value { face(rt, this).loaded }
+
+/// Make the font database know a face, so that it can load. Text uses it once it is in `document.fonts`.
+priv fn declare_face(mut rt: js.Runtime, this: Handle) {
+    if face(rt, this).want != NO_SLOT || face(rt, this).source.is_empty() { return }
+    rt.host.fonts_ready()
+    let from = if rt.host.doc.base_url.is_empty() { rt.host.doc.url.clone() } else { rt.host.doc.base_url.clone() }
+    let rule = face_rule(face(rt, this).descs, face(rt, this).source, from)
+    let sources = std.mem.take(mut rule.sources)
+    let display = rule.display
+    let id = rt.host.db.declare_web(move rule.face)
+    rt.host.db.list_web(id, false)
+    rt.host.slots.font_face.at[this.ix].rule = .Some(id)
+    let doc = rt.host.at
+    rt.host.slots.font_face.at[this.ix].want = rt.host.font.wants.len().to_u32()
+    rt.host.font.wants.push(FontWant { id, sources, at: 0, doc, display })
+}
+pub fn FontFace_load(mut rt: js.Runtime, this: Handle) -> js.Value {
+    if face(rt, this).status is .Unloaded {
+        declare_face(mut rt, this)
+        rt.host.slots.font_face.at[this.ix].status = .Loading
+        let k = face(rt, this).want
+        if k != NO_SLOT && rt.host.font.wants[k].at == 0 { next_source(mut rt.host, k) }
+        font_watch(mut rt, this)
+    }
+    face(rt, this).loaded
+}
+/// Look at this face in every frame until it is settled.
+priv fn font_watch(mut rt: js.Runtime, this: Handle) {
+    let v = wrap_font_face(mut rt, this)
+    let doc = rt.host.at
+    // A member may start loading, or an already loading face may join the
+    // set. In either case scripts can read ready before the next frame.
+    if face(rt,this).status is .Loading && rt.host.cssom.font_sets.lookup(doc) is .Some(set) &&
+        (face(rt,this).connected || rt.host.slots.font_face_set.at[set.ix].faces.contains(v)) {
+        pending_fonts(mut rt, set)
+    }
+    // Both load and add can watch the same face; it should settle once.
+    for w in rt.host.cssom.fonts { if w.0 == doc && w.1 == this { return } }
+    let keep = rt.root(v)
+    rt.host.cssom.fonts.push((doc, this, keep))
+}
+
+priv fn pending_fonts(mut rt: js.Runtime, set: Handle) {
+    if !rt.host.slots.font_face_set.at[set.ix].settled { return }
+    let p = rt.new_promise()
+    rt.host.slots.font_face_set.at[set.ix].ready = p
+    rt.host.slots.font_face_set.at[set.ix].settled = false
+}
+
+// -- FontFaceSet ------------------------------------------------------------------------------------------
+
+pub fn Document_fonts(mut rt: js.Runtime, this: base.NodeId) -> Handle {
+    let _ = this
+    font_set(mut rt)
+}
+/// Workers have a document slot for scheduling, but no stylesheets or layout.
+/// Keep their script-created faces and ready promise on that slot, not the owner.
+pub fn WorkerGlobalScope_fonts(mut rt: js.Runtime) -> Handle { font_set(mut rt) }
+
+/// The set of the current global, made on first use and kept.
+priv fn font_set(mut rt: js.Runtime) -> Handle {
+    let doc = rt.host.at
+    if rt.host.cssom.font_sets.lookup(doc) is .Some(h) { return h }
+    let ready = rt.new_promise()
+    let h = add_font_face_set(mut rt, FontFaceSet { ready })
+    let v = wrap_font_face_set(mut rt, h)
+    let _ = rt.root(v)
+    rt.host.cssom.font_sets.insert(doc, h)
+    h
+}
+/// The faces of `@font-face` rules first, then those scripts added.
+priv fn all_faces(mut rt: js.Runtime, set: Handle) -> Vec<Handle> {
+    if rt.host.platform.realm.worker_cls == 0 {
+        rt.host.ensure_style()
+        rt.host.fonts_ready()
+        register_faces(mut rt.host)
+    }
+    let out: Vec<Handle> = []
+    for k in 0..rt.host.view.sheets.len() {
+        if rt.host.view.sheets[k].dead || rt.host.view.sheets[k].disabled { continue }
+        for i in 0..rt.host.view.sheets[k].faces.len() {
+            let want = rt.host.view.sheets[k].faces[i].want
+            if want == NO_SLOT { continue }
+            out.push(rule_face(mut rt, want, k, i))
+        }
+    }
+    for v in rt.host.slots.font_face_set.at[set.ix].faces { out.push(Handle { ix: unwrap(rt, v).ix }) }
+    out
+}
+priv fn rule_face(mut rt: js.Runtime, want: u32, sheet: u64, i: u64) -> Handle {
+    if rt.host.cssom.rule_fonts.lookup(want) is .Some(h) { return h }
+    let r: view FaceRule = rt.host.view.sheets[sheet].faces[i]
+    let descs: Vec<(str, str)> = [("font-family", r.face.family.clone())]
+    for d in FONT_DESCS { descs.push((d.0.clone(), d.1.clone())) }
+    for d in r.written {
+        for x in mut descs { if x.0 == d.0 && d.0 != "font-family" { x.1 = d.1.clone() } }
+    }
+    let loaded = rt.new_promise()
+    let h = add_font_face(mut rt, FontFace { descs: move descs, want, loaded, connected: true })
+    let v = wrap_font_face(mut rt, h)
+    let _ = rt.root(v)
+    rt.host.cssom.rule_fonts.insert(want, h)
+    // Layout may have finished the download before the first read of
+    // document.fonts. Do not invent a new loading cycle for its wrapper.
+    if want < rt.host.font.wants.len() {
+        let id = rt.host.font.wants[want].id
+        if rt.host.db.web_ready(id) {
+            rt.host.slots.font_face.at[h.ix].status = .Loaded
+            rt.resolve(loaded,v)
+            return h
+        }
+        if rt.host.db.web_failed(id) {
+            rt.host.slots.font_face.at[h.ix].status = .Error
+            let e = dom_error(mut rt,"NetworkError","A network error occurred.")
+            rt.reject(loaded,e.v)
+            mark_handled(mut rt,loaded)
+            return h
+        }
+        if rt.host.font.wants[want].request != 0 { rt.host.slots.font_face.at[h.ix].status = .Loading }
+    }
+    font_watch(mut rt, h)
+    h
+}
+pub fn FontFaceSet_size(mut rt: js.Runtime, this: Handle) -> u32 { all_faces(mut rt, this).len().to_u32() }
+pub fn FontFaceSet_pair_at(mut rt: js.Runtime, this: Handle, i: u32) -> Option<(Handle, Handle)> {
+    let f = all_faces(mut rt, this)
+    if i >= f.len() { .None } else { .Some((f[i], f[i])) }
+}
+pub fn FontFaceSet_has(mut rt: js.Runtime, this: Handle, font: Handle) -> bool { all_faces(mut rt, this).contains(font) }
+pub fn FontFaceSet_add(mut rt: js.Runtime, this: Handle, font: Handle) -> Handle fails { js.Throw } {
+    if face(rt, font).connected { fail dom_error(mut rt, "InvalidModificationError", "Cannot add a CSS-connected FontFace.") }
+    let v = wrap_font_face(mut rt, font)
+    if !rt.host.slots.font_face_set.at[this.ix].faces.contains(v) {
+        rt.host.slots.font_face_set.at[this.ix].faces.push(v)
+        declare_face(mut rt, font)
+        list_face(mut rt, font, true)
+        if !(face(rt, font).status is .Loaded | .Error) { font_watch(mut rt, font) }
+    }
+    this
+}
+pub fn FontFaceSet_delete(mut rt: js.Runtime, this: Handle, font: Handle) -> bool {
+    let v = wrap_font_face(mut rt, font)
+    let n = rt.host.slots.font_face_set.at[this.ix].faces.len()
+    rt.host.slots.font_face_set.at[this.ix].faces.retain { x => x != v }
+    if rt.host.slots.font_face_set.at[this.ix].faces.len() == n { return false }
+    list_face(mut rt, font, false)
+    true
+}
+priv fn list_face(mut rt: js.Runtime, this: Handle, on: bool) {
+    if face(rt, this).rule is .Some(id) {
+        rt.host.db.list_web(id, on)
+        rt.host.view.layout_dirty = true
+    }
+}
+pub fn FontFaceSet_clear(mut rt: js.Runtime, this: Handle) {
+    let faces = std.mem.take(mut rt.host.slots.font_face_set.at[this.ix].faces)
+    for v in faces { list_face(mut rt, Handle { ix: unwrap(rt, v).ix }, false) }
+}
+pub fn FontFaceSet_status(rt: js.Runtime, this: Handle) -> FontFaceSetLoadStatus { if rt.host.slots.font_face_set.at[this.ix].loading { .Loading } else { .Loaded } }
+pub fn FontFaceSet_ready(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.font_face_set.at[this.ix].ready }
+
+/// Families of a `font` shorthand with the weight and style it asks for.
+priv fn font_query(font: str) -> Option<(Vec<str>, f64, bool)> {
+    let d = css.Decls {}
+    if !d.set("font", font, false) || font.contains("var(") { return .None }
+    let family = d.get("font-family")
+    if css.is_global(font) || family.is_empty() { return .None }
+    let names: Vec<str> = []
+    for part in css.split_commas(family) { names.push(lower(unquoted(part.trim()))) }
+    let w = d.get("font-weight")
+    let weight = if w == "normal" { 400.0 } else if w == "bold" { 700.0 } else { std.num.parse_f64(w) ?? 400.0 }
+    .Some((names, weight, d.get("font-style") != "normal"))
+}
+/// The faces that `font` would use for `text`: of each family the nearest in style and weight.
+priv fn matching(mut rt: js.Runtime, set: Handle, font: str, text: str) -> Option<Vec<Handle>> {
+    let q = font_query(font)?
+    let all = all_faces(mut rt, set)
+    let out: Vec<Handle> = []
+    for name in q.0 {
+        let best: f64 = std.f64.INFINITY
+        let picked: Vec<Handle> = []
+        for f in all {
+            if lower(desc_get(rt, f, "font-family")) != name { continue }
+            let ranges = unicode_ranges(desc_get(rt, f, "unicode-range"))
+            let used = text.is_empty()
+            for c in text.chars() { if in_font_ranges(ranges, c) { used = true } }
+            if !used { continue }
+            let w = desc_get(rt, f, "font-weight")
+            let weight = if w == "normal" { 400.0 } else if w == "bold" { 700.0 } else { std.num.parse_f64(w) ?? q.1 }
+            let slant = desc_get(rt, f, "font-style") != "normal"
+            let far = (weight - q.1).abs() + (if slant != q.2 { 10000.0 } else { 0.0 })
+            if far < best { best = far; picked.clear() }
+            if far == best { picked.push(f) }
+        }
+        out.append_move(move picked)
+    }
+    .Some(move out)
+}
+priv fn in_font_ranges(r: [u32], c: u32) -> bool {
+    if r.is_empty() { return true }
+    let i: u64 = 0
+    while i + 1 < r.len() {
+        if c >= r[i] && c <= r[i + 1] { return true }
+        i += 2
+    }
+    false
+}
+pub fn FontFaceSet_check(mut rt: js.Runtime, this: Handle, font: str, text: str) -> bool fails { js.Throw } {
+    let .Some(list) = matching(mut rt, this, font, text) else { fail dom_error(mut rt, "SyntaxError", "Could not resolve '$font' as a font.") }
+    look_at_fonts(mut rt)
+    for f in list { if !(face(rt, f).status is .Loaded) { return false } }
+    true
+}
+pub fn FontFaceSet_load(mut rt: js.Runtime, this: Handle, font: str, text: str) -> js.Value fails { js.Throw } {
+    let .Some(list) = matching(mut rt, this, font, text) else { fail dom_error(mut rt, "SyntaxError", "Could not resolve '$font' as a font.") }
+    let items: Vec<js.Value> = []
+    for f in list {
+        let _ = FontFace_load(mut rt, f)
+        items.push(wrap_font_face(mut rt, f))
+    }
+    let p = rt.new_promise()
+    let faces = rt.new_array(items)
+    rt.host.slots.font_face_set.at[this.ix].waits.push((p, faces))
+    fonts_step(mut rt, true)
+    p
+}
+
+/// Learn from the loader what became of the watched faces.
+priv fn look_at_fonts(mut rt: js.Runtime) {
+    let doc = rt.host.at
+    let list = std.mem.take(mut rt.host.cssom.fonts)
+    let left: Vec<(u32, Handle, js.Root)> = []
+    for w in list {
+        if w.0 != doc { left.push(w); continue }
+        let k = face(rt, w.1).want
+        if k == NO_SLOT || k >= rt.host.font.wants.len() { left.push(w); continue }
+        let id = rt.host.font.wants[k].id
+        let ok = rt.host.db.web_ready(id)
+        if !ok && !rt.host.db.web_failed(id) {
+            if rt.host.font.wants[k].at > 0 && face(rt, w.1).status is .Unloaded { rt.host.slots.font_face.at[w.1.ix].status = .Loading }
+            left.push(w)
+            continue
+        }
+        let p = face(rt, w.1).loaded
+        let v = wrap_font_face(mut rt, w.1)
+        if ok {
+            rt.host.slots.font_face.at[w.1.ix].status = .Loaded
+            rt.resolve(p, v)
+        } else {
+            rt.host.slots.font_face.at[w.1.ix].status = .Error
+            let e = dom_error(mut rt, "NetworkError", "A network error occurred.")
+            rt.reject(p, e.v)
+            mark_handled(mut rt, p)
+        }
+        rt.unroot(w.2)
+        if rt.host.cssom.font_sets.lookup(doc) is .Some(s) {
+            if ok { rt.host.slots.font_face_set.at[s.ix].done.push(v) } else { rt.host.slots.font_face_set.at[s.ix].failed.push(v) }
+        }
+    }
+    rt.host.cssom.fonts.append_move(move left)
+}
+/// Whether the document's fonts give a frame something to do.
+priv fn fonts_due(rt: js.Runtime) -> bool {
+    let doc = rt.host.at
+    for w in rt.host.cssom.fonts { if w.0 == doc && !(face(rt, w.1).status is .Unloaded) { return true } }
+    let .Some(s) = rt.host.cssom.font_sets.lookup(doc) else { return false }
+    !rt.host.slots.font_face_set.at[s.ix].settled && !(rt.host.view.phase is .Loading)
+}
+priv fn fonts_step(mut rt: js.Runtime, quick: bool) {
+    let doc = rt.host.at
+    let .Some(s) = rt.host.cssom.font_sets.lookup(doc) else { look_at_fonts(mut rt); return }
+    let worker = rt.host.platform.realm.worker_cls != 0
+    if !worker && !quick && !rt.host.slots.font_face_set.at[s.ix].settled {
+        // What text needs is known only from layout.
+        let _ = all_faces(mut rt, s)
+        rt.host.ensure_layout()
+        let _ = rt.host.load_wanted_fonts()
+    }
+    look_at_fonts(mut rt)
+    let loading = false
+    for w in rt.host.cssom.fonts { if w.0 == doc && face(rt, w.1).status is .Loading { loading = true } }
+    // `load()` calls whose faces are all settled.
+    let waits = std.mem.take(mut rt.host.slots.font_face_set.at[s.ix].waits)
+    let left: Vec<(js.Value, js.Value)> = []
+    for w in waits {
+        let done = true
+        let bad = js.UNDEFINED
+        for i in 0u32..rt.array_len(w.1.ix()) {
+            let v = rt.get(w.1, js.Key.index(i)) ?? js.UNDEFINED
+            let f = Handle { ix: unwrap(rt, v).ix }
+            if face(rt, f).status is .Error { bad = v } else if !(face(rt, f).status is .Loaded) { done = false }
+        }
+        if bad.is_object() {
+            let e = dom_error(mut rt, "NetworkError", "A network error occurred.")
+            rt.reject(w.0, e.v)
+        } else if done { rt.resolve(w.0, w.1) } else { left.push(w) }
+    }
+    rt.host.slots.font_face_set.at[s.ix].waits = move left
+    if quick { return }
+    let was = rt.host.slots.font_face_set.at[s.ix].loading
+    rt.host.slots.font_face_set.at[s.ix].loading = loading
+    if loading {
+        if !was {
+            pending_fonts(mut rt, s)
+            font_event(mut rt, s, "loading", [])
+        }
+        return
+    }
+    let done = std.mem.take(mut rt.host.slots.font_face_set.at[s.ix].done)
+    let failed = std.mem.take(mut rt.host.slots.font_face_set.at[s.ix].failed)
+    let any = !done.is_empty() || !failed.is_empty()
+    // A worker stays in the empty document phase even after all fonts have loaded.
+    let ready = worker || (rt.host.view.phase is .Interactive | .Complete | .Failed && rt.host.view.sheets_loading() == 0)
+    if !rt.host.slots.font_face_set.at[s.ix].settled && ready {
+        rt.host.slots.font_face_set.at[s.ix].settled = true
+        let v = wrap_font_face_set(mut rt, s)
+        rt.resolve(rt.host.slots.font_face_set.at[s.ix].ready, v)
+    }
+    if any && was {
+        font_event(mut rt, s, "loadingdone", done)
+        if !failed.is_empty() { font_event(mut rt, s, "loadingerror", failed) }
+    }
+    settle(mut rt)
+}
+pub fn View.sheets_loading(v: View) -> u32 {
+    let n: u32 = 0
+    for s in v.sheets { if s.state is .Loading && !s.dead { n += 1 } }
+    n
+}
+priv fn font_event(mut rt: js.Runtime, s: Handle, name: str, faces: [js.Value]) {
+    let h = new_event(mut rt, CLS_FONT_FACE_SET_LOAD_EVENT, name, EventInit {})
+    let list = web.bind.array(mut rt, faces.to_vec(), true)
+    event_field(mut rt, h, "fontfaces", list)
+    let _ = dispatch_event(mut rt, Ref { cls: CLS_FONT_FACE_SET, ix: s.ix }, h, true)
+}
+pub fn FontFaceSetLoadEvent_new(mut rt: js.Runtime, name: str, init: FontFaceSetLoadEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_FONT_FACE_SET_LOAD_EVENT, name, init.base)
+    let items: Vec<js.Value> = []
+    for f in init.fontfaces { items.push(wrap_font_face(mut rt, f)) }
+    let list = web.bind.array(mut rt, move items, true)
+    event_field(mut rt, h, "fontfaces", list)
+    h
+}
+pub fn FontFaceSetLoadEvent_fontfaces(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "fontfaces", js.UNDEFINED) }

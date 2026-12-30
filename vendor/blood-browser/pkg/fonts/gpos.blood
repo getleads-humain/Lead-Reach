@@ -1,0 +1,409 @@
+/// Glyph positioning: every GPOS lookup type, the old `kern` table, and mark placement.
+namespace fonts
+
+priv fn run_gpos(d: [u8], f: Font, mut b: Buf, l: Lookup, cx: Cx, dig: Digest) {
+    let i: u64 = 0
+    while i < b.items.len() {
+        let g = b.items[i]
+        let next = NONE
+        if (g.mask & cx.mask) != 0 && may_have(dig, g.id) && sees(d, cx, g) { next = gpos_at(d, f, mut b, l, cx, i) }
+        i = if next == NONE || next <= i { i + 1 } else { next }
+    }
+}
+
+priv fn gpos_at(d: [u8], f: Font, mut b: Buf, l: Lookup, cx: Cx, i: u64) -> u64 {
+    for s in 0..l.subs {
+        if b.fuel == 0 { return NONE }
+        b.fuel -= 1
+        let (kind, at) = subtable(d, l, s, true)
+        let r = gpos_one(d, f, mut b, cx, kind, at, i)
+        if r != NONE { return r }
+    }
+    NONE
+}
+
+@inline
+priv fn value_size(fmt: u32) -> u64 {
+    let n: u64 = 0
+    for k in 0u32..8 { n += ((fmt >> k) & 1).to_u64() }
+    n * 2
+}
+
+/// Add the value record at `at` to glyph `i`. `base` is the table its device offsets start from.
+priv fn add_value(d: [u8], f: Font, mut b: Buf, i: u64, fmt: u32, at: u64, base: u64) {
+    if fmt == 0 { return }
+    let p = at
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4 {
+        if ((fmt >> k.to_u32()) & 1) != 0 {
+            v[k] = rdi16(d, p).to_f32()
+            p += 2
+        }
+    }
+    if (fmt & 0xF0) != 0 {
+        for k in 0..4 {
+            if ((fmt >> (k + 4).to_u32()) & 1) != 0 {
+                let o = off16(d, p)
+                p += 2
+                if o != 0 { v[k] += device_delta(d, f, base + o) }
+            }
+        }
+    }
+    b.places[i].dx += v[0]
+    b.places[i].dy += v[1]
+    b.places[i].adv += v[2]
+}
+
+/// The variation delta a device table stands for. Pixel-size devices are ignored, as Chrome does
+/// for scalable text.
+priv fn device_delta(d: [u8], f: Font, at: u64) -> f32 {
+    if rd16(d, at + 4) != 0x8000 { return 0.0 }
+    layout_delta(d, f, rd16(d, at), rd16(d, at + 2))
+}
+
+/// Anchor point in font units.
+priv fn anchor(d: [u8], f: Font, at: u64) -> (f32, f32) {
+    let x = rdi16(d, at + 2).to_f32()
+    let y = rdi16(d, at + 4).to_f32()
+    if rd16(d, at) == 3 {
+        let a = off16(d, at + 6)
+        let c = off16(d, at + 8)
+        if a != 0 { x += device_delta(d, f, at + a) }
+        if c != 0 { y += device_delta(d, f, at + c) }
+    }
+    (x, y)
+}
+
+priv fn gpos_one(d: [u8], f: Font, mut b: Buf, cx: Cx, kind: u32, at: u64, i: u64) -> u64 {
+    let g = b.items[i].id
+    let fmt = rd16(d, at)
+    match kind {
+        1 => {
+            let c = cover(d, at + off16(d, at + 2), g)
+            if c < 0 { return NONE }
+            let vf = rd16(d, at + 4)
+            if fmt == 1 { add_value(d, f, mut b, i, vf, at + 6, at) } else if fmt == 2 && c.to_u32() < rd16(d, at + 6) {
+                add_value(d, f, mut b, i, vf, at + 8 + c.to_u32().to_u64() * value_size(vf), at)
+            } else { return NONE }
+            i + 1
+        }
+        2 => pair_pos(d, f, mut b, cx, at, fmt, i)
+        3 => cursive_pos(d, f, mut b, cx, at, i)
+        4 => mark_to_base(d, f, mut b, cx, at, i)
+        5 => mark_to_ligature(d, f, mut b, cx, at, i)
+        6 => mark_to_mark(d, f, mut b, cx, at, i)
+        7 => context_pos(d, f, mut b, cx, at, false, i)
+        8 => context_pos(d, f, mut b, cx, at, true, i)
+        _ => NONE
+    }
+}
+
+priv fn pair_pos(d: [u8], f: Font, mut b: Buf, cx: Cx, at: u64, fmt: u32, i: u64) -> u64 {
+    let g = b.items[i].id
+    let c = cover(d, at + off16(d, at + 2), g)
+    if c < 0 { return NONE }
+    let j = step(d, b, cx, i, false, false, .Any, 0)
+    if j == NONE { return NONE }
+    let h = b.items[j].id
+    let f1 = rd16(d, at + 4)
+    let f2 = rd16(d, at + 6)
+    let s1 = value_size(f1)
+    let s2 = value_size(f2)
+    if fmt == 1 {
+        if c.to_u32() >= rd16(d, at + 8) { return NONE }
+        let set = at + off16(d, at + 10 + c.to_u32().to_u64() * 2)
+        let size = 2 + s1 + s2
+        let lo: u64 = 0
+        let hi = off16(d, set)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let r = set + 2 + mid * size
+            let x = rd16(d, r)
+            if h < x { hi = mid } else if h > x { lo = mid + 1 } else {
+                add_value(d, f, mut b, i, f1, r + 2, set)
+                add_value(d, f, mut b, j, f2, r + 2 + s1, set)
+                return if f2 != 0 { j + 1 } else { j }
+            }
+        }
+        return NONE
+    }
+    if fmt != 2 { return NONE }
+    let k1 = class_of(d, at + off16(d, at + 8), g)
+    let k2 = class_of(d, at + off16(d, at + 10), h)
+    let n1 = rd16(d, at + 12)
+    let n2 = rd16(d, at + 14)
+    if k1 >= n1 || k2 >= n2 { return NONE }
+    let r = at + 16 + (k1.to_u64() * n2.to_u64() + k2.to_u64()) * (s1 + s2)
+    add_value(d, f, mut b, i, f1, r, at)
+    add_value(d, f, mut b, j, f2, r + s1, at)
+    if f2 != 0 { j + 1 } else { j }
+}
+
+priv fn cursive_pos(d: [u8], f: Font, mut b: Buf, cx: Cx, at: u64, i: u64) -> u64 {
+    let c = cover(d, at + off16(d, at + 2), b.items[i].id)
+    if c < 0 { return NONE }
+    let this = off16(d, at + 6 + c.to_u32().to_u64() * 4)
+    if this == 0 { return NONE }
+    let j = step(d, b, cx, i, true, false, .Any, 0)
+    if j == NONE { return NONE }
+    let p = cover(d, at + off16(d, at + 2), b.items[j].id)
+    if p < 0 { return NONE }
+    let prev = off16(d, at + 8 + p.to_u32().to_u64() * 4)
+    if prev == 0 { return NONE }
+    let (ex, ey) = anchor(d, f, at + prev)
+    let (nx, ny) = anchor(d, f, at + this)
+    // `j` leaves at (ex, ey) and `i` enters at (nx, ny).
+    if b.rtl {
+        let w = ex + b.places[j].dx
+        b.places[j].adv -= w
+        b.places[j].dx -= w
+        b.places[i].adv = nx + b.places[i].dx
+    } else {
+        b.places[j].adv = ex + b.places[j].dx
+        let w = nx + b.places[i].dx
+        b.places[i].adv -= w
+        b.places[i].dx -= w
+    }
+    // The flag says which end of the chain stays on the baseline.
+    let child = i
+    let parent = j
+    let dy = ey - ny
+    if (cx.flag & 1) != 0 {
+        child = j
+        parent = i
+        dy = 0.0 - dy
+    }
+    turn_chain(mut b, child, parent)
+    b.has_chain = true
+    b.places[child].cursive = true
+    b.places[child].chain = parent.to_i32() - child.to_i32()
+    b.places[child].dy = dy
+    if b.places[parent].chain == 0 - b.places[child].chain {
+        b.places[parent].chain = 0
+        b.places[parent].dy = 0.0
+    }
+    i + 1
+}
+
+/// `child` gets a new parent: turn round the chain it hung from, so nothing is lost.
+priv fn turn_chain(mut b: Buf, child: u64, new_parent: u64) {
+    let i = child
+    let chain = b.places[i].chain
+    let dy = b.places[i].dy
+    b.places[i].chain = 0
+    let left = b.places.len()
+    while chain != 0 && b.places[i].cursive && left > 0 {
+        left -= 1
+        let j = (i.to_i64() + chain.to_i64()).to_u64()
+        if j >= b.places.len() || j == new_parent { return }
+        let next = b.places[j].chain
+        let next_dy = b.places[j].dy
+        let was = b.places[j].cursive
+        b.places[j].chain = 0 - chain
+        b.places[j].dy = 0.0 - dy
+        b.places[j].cursive = true
+        if !was { return }
+        i = j
+        chain = next
+        dy = next_dy
+    }
+}
+
+/// Put mark `i` with record `mark` of the array at `marks` on the anchor matrix at `anchors`.
+priv fn place_mark(d: [u8], f: Font, mut b: Buf, i: u64, base: u64, marks: u64, mark: u64, matrix: u64, row: u64, classes: u64) -> bool {
+    if mark >= off16(d, marks) || row >= off16(d, matrix) { return false }
+    let class = off16(d, marks + 2 + mark * 4)
+    if class >= classes { return false }
+    let to = off16(d, matrix + 2 + (row * classes + class) * 2)
+    if to == 0 { return false }
+    let (mx, my) = anchor(d, f, marks + off16(d, marks + 4 + mark * 4))
+    let (bx, by) = anchor(d, f, matrix + to)
+    anchor_mark(mut b,i,base,bx-mx,by-my)
+    true
+}
+
+/// In a horizontal run resolve the cross-stream coordinate now. A later
+/// lookup attaching the parent elsewhere must not move this mark twice.
+/// The horizontal pen, in contrast, depends on final advances.
+priv fn anchor_mark(mut b:Buf,i:u64,base:u64,dx:f32,dy:f32) {
+    b.has_chain = true
+    b.places[i].dx = dx
+    b.places[i].dy = dy + b.places[base].dy
+    b.places[i].cursive = false
+    b.places[i].chain = base.to_i32() - i.to_i32()
+}
+
+priv fn mark_to_base(d: [u8], f: Font, mut b: Buf, cx: Cx, at: u64, i: u64) -> u64 {
+    let m = cover(d, at + off16(d, at + 2), b.items[i].id)
+    if m < 0 { return NONE }
+    let look = Cx { flag: 8, set_at: 0, ..cx }
+    let j = i
+    loop {
+        j = step(d, b, look, j, true, true, .Any, 0)
+        if j == NONE { return NONE }
+        // A split can insert a width-only spacer before the actual
+        // base. Prefer a part explicitly covered by this anchor table.
+        let g = b.items[j]
+        if (g.props & G_MULTI) == 0 || lig_comp(g) == 0 || j == 0 { break }
+        if cover(d,at + off16(d,at+4),g.id) >= 0 { break }
+        let p = b.items[j - 1]
+        if (p.props & G_MARK) != 0 || p.lig != g.lig || lig_comp(p) + 1 != lig_comp(g) { break }
+    }
+    let c = cover(d, at + off16(d, at + 4), b.items[j].id)
+    if c < 0 { return NONE }
+    let ok = place_mark(d, f, mut b, i, j, at + off16(d, at + 8), m.to_u32().to_u64(), at + off16(d, at + 10), c.to_u32().to_u64(), off16(d, at + 6))
+    if ok { i + 1 } else { NONE }
+}
+
+priv fn mark_to_ligature(d: [u8], f: Font, mut b: Buf, cx: Cx, at: u64, i: u64) -> u64 {
+    let m = cover(d, at + off16(d, at + 2), b.items[i].id)
+    if m < 0 { return NONE }
+    let look = Cx { flag: 8, set_at: 0, ..cx }
+    let j = step(d, b, look, i, true, true, .Any, 0)
+    if j == NONE { return NONE }
+    let c = cover(d, at + off16(d, at + 4), b.items[j].id)
+    let ligs = at + off16(d, at + 10)
+    if c < 0 || c.to_u32() >= rd16(d, ligs) { return NONE }
+    let attach = ligs + off16(d, ligs + 2 + c.to_u32().to_u64() * 2)
+    let comps = rd16(d, attach)
+    if comps == 0 { return NONE }
+    // The mark knows its component if it was part of the ligature; else it takes the last one.
+    let g = b.items[i]
+    let k = if b.items[j].lig != 0 && b.items[j].lig == g.lig && lig_comp(g) > 0 && lig_comp(g) < comps { lig_comp(g) } else { comps }
+    let ok = place_mark(d, f, mut b, i, j, at + off16(d, at + 8), m.to_u32().to_u64(), attach, (k - 1).to_u64(), off16(d, at + 6))
+    if ok { i + 1 } else { NONE }
+}
+
+priv fn mark_to_mark(d: [u8], f: Font, mut b: Buf, cx: Cx, at: u64, i: u64) -> u64 {
+    let m = cover(d, at + off16(d, at + 2), b.items[i].id)
+    if m < 0 { return NONE }
+    let look = Cx { flag: cx.flag & 0xFFFF_FFF1, ..cx }
+    let j = step(d, b, look, i, true, true, .Any, 0)
+    if j == NONE || (b.items[j].props & G_MARK) == 0 { return NONE }
+    let x = b.items[i]
+    let y = b.items[j]
+    let cx1 = lig_comp(x)
+    let cy1 = lig_comp(y)
+    // Both on the same base, or one of them a ligature of its own.
+    let fits = if x.lig == y.lig { x.lig == 0 || cx1 == cy1 } else { (x.lig > 0 && cx1 == 0) || (y.lig > 0 && cy1 == 0) }
+    if !fits { return NONE }
+    let c = cover(d, at + off16(d, at + 4), y.id)
+    if c < 0 { return NONE }
+    let ok = place_mark(d, f, mut b, i, j, at + off16(d, at + 8), m.to_u32().to_u64(), at + off16(d, at + 10), c.to_u32().to_u64(), off16(d, at + 6))
+    if ok { i + 1 } else { NONE }
+}
+
+priv fn context_pos(d: [u8], f: Font, mut b: Buf, cx: Cx, at: u64, chained: bool, i: u64) -> u64 {
+    if cx.depth >= MAX_NEST { return NONE }
+    let h = Hit { at: [0; 64], n: 0, end: 0, comps: 0 }
+    let .Some(r) = match_context(d, b, cx, at, chained, i, mut h) else { return NONE }
+    for k in 0..r.1 {
+        if b.fuel == 0 { break }
+        b.fuel -= 1
+        let seq = off16(d, r.0 + k * 4)
+        if seq >= h.n { continue }
+        let .Some(l) = lookup_at(d, f, f.tabs.gpos, rd16(d, r.0 + k * 4 + 2)) else { continue }
+        let inner = Cx { flag: l.flag, set_at: l.set_at, depth: cx.depth + 1, ..cx }
+        if !sees(d, inner, b.items[h.at[seq]]) { continue }
+        let _ = gpos_at(d, f, mut b, l, inner, h.at[seq])
+    }
+    h.end
+}
+
+/// Marks and cursive glyphs hold offsets from the glyph they hang on: make them absolute.
+priv fn settle(mut b: Buf) {
+    if !b.has_chain { return }
+    for i in 0..b.places.len() { if b.places[i].chain != 0 { settle_one(mut b, i, 0) } }
+}
+
+priv fn settle_one(mut b: Buf, i: u64, depth: u32) {
+    let chain = b.places[i].chain
+    if chain == 0 { return }
+    b.places[i].chain = 0
+    let t = i.to_i64() + chain.to_i64()
+    if t < 0 || t.to_u64() >= b.places.len() { return }
+    let j = t.to_u64()
+    if depth < 200 { settle_one(mut b, j, depth + 1) }
+    if b.places[i].cursive {
+        b.places[i].dy += b.places[j].dy
+        return
+    }
+    b.places[i].dx += b.places[j].dx
+    if j > i { return }
+    if b.rtl { for k in j + 1..i + 1 { b.places[i].dx += b.places[k].adv } } else { for k in j..i { b.places[i].dx -= b.places[k].adv } }
+}
+
+/// Kerning of a pair in the old `kern` table, in font units.
+priv fn kern_pair(d: [u8], t: Tab, a: u32, b: u32) -> i32 {
+    let mac = rd32(d, t.at) == 0x00010000
+    let n = if mac { off32(d, t.at + 4) } else { off16(d, t.at + 2) }
+    let at = if mac { t.at + 8 } else { t.at + 4 }
+    let sum: i32 = 0
+    for k in 0..(if n > 32 { 32 } else { n }) {
+        let len = if mac { off32(d, at) } else { off16(d, at + 2) }
+        let cov = rd16(d, at + 4)
+        let fmt = if mac { cov & 0xFF } else { cov >> 8 }
+        let use_it = if mac { (cov & 0xE000) == 0 } else { (cov & 7) == 1 }
+        let head: u64 = if mac { 8 } else { 6 }
+        let override_it = !mac && (cov & 8) != 0
+        if use_it {
+            let v = kern_sub(d, at + head, fmt, a, b, at)
+            if override_it { sum = v } else { sum += v }
+        }
+        // A single large subtable overflows its 16-bit length; it is then the last one anyway.
+        if len < head || k + 1 >= n { break }
+        at += len
+    }
+    sum
+}
+
+priv fn kern_sub(d: [u8], at: u64, fmt: u32, a: u32, b: u32, start: u64) -> i32 {
+    if fmt == 0 {
+        let key = (a.to_u64() << 16) | b.to_u64()
+        let lo: u64 = 0
+        let hi = off16(d, at)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let r = at + 8 + mid * 6
+            let x = off32(d, r)
+            if key < x { hi = mid } else if key > x { lo = mid + 1 } else { return rdi16(d, r + 4) }
+        }
+        return 0
+    }
+    if fmt == 2 {
+        let l = kern_class(d, start + off16(d, at + 2), a)
+        let r = kern_class(d, start + off16(d, at + 4), b)
+        let array = off16(d, at + 6)
+        if l < array { return 0 }
+        return rdi16(d, start + l + r)
+    }
+    0
+}
+
+priv fn kern_class(d: [u8], at: u64, g: u32) -> u64 {
+    let first = rd16(d, at)
+    if g < first || g - first >= rd16(d, at + 2) { return 0 }
+    off16(d, at + 4 + (g - first).to_u64() * 2)
+}
+
+priv fn run_kern(d: [u8], f: Font, mut b: Buf, mask: u32) {
+    let cx = Cx { flag: 8, set_at: 0, mask, value: 0, zwnj: true, zwj: true, per_syll: false, pos: true, depth: 0 }
+    let i: u64 = 0
+    while i < b.items.len() {
+        if (b.items[i].mask & mask) == 0 {
+            i += 1
+            continue
+        }
+        let j = step(d, b, cx, i, false, false, .Any, 0)
+        if j == NONE {
+            i += 1
+            continue
+        }
+        let k = kern_pair(d, f.tabs.kern, b.items[i].id, b.items[j].id)
+        if k != 0 {
+            // HarfBuzz splits it over both glyphs; they are drawn in the same places.
+            b.places[i].adv += k.to_f32()
+        }
+        i = j
+    }
+}

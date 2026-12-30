@@ -1,0 +1,68 @@
+namespace html
+
+priv fn assert_stream(b: [u8], width: u64, charset: str) {
+    let opts = Options { charset: base.own(charset), scripting: true }
+    let full = parse(b, opts)
+    let p = Parser.new(opts)
+    let d = dom.Document.new()
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.num.min(b.len(), at + width)
+        p.feed(mut d, b[at..end])
+        while p.run(mut d) is .Script(_) {}
+        at = end
+    }
+    p.finish()
+    while p.run(mut d) is .Script(_) {}
+    assert p.run(mut d) is .Done
+    assert serialize(d, d.root, false) == serialize(full, full.root, false)
+}
+
+test "fuzz arbitrary byte input, decoders and chunk boundaries" {
+    let rng = std.rand.seeded(4821)
+    for i in 0..400 {
+        let b: Vec<u8> = []
+        for _ in 0..rng.below(512) { b.push(rng.below(256).to_u8()) }
+        assert_stream(b, 1 + rng.below(32), if i % 2 == 0 { "utf-8" } else { "" })
+        let e = i % ENCODINGS.len()
+        let decoder = Decoder.new(e)
+        let s: str = ""
+        for j in 0..b.len() { decoder.push(b.view_of()[j..j + 1], false, mut s) }
+        decoder.push([], true, mut s)
+        assert s == decode_plain(b, e)
+    }
+}
+
+test "fuzz misnested tags, fragments and incomplete tokenizer states" {
+    let tags = ["a", "b", "div", "template", "table", "tr", "td", "tbody", "p", "svg", "math", "foreignObject",
+        "select", "option", "button", "caption", "form", "frameset", "html", "head", "body", "li", "dt", "nobr",
+        "i", "th", "object", "colgroup", "span", "script", "textarea", "mi", "style", "noscript", "title"]
+    let pieces = ["\0", "\r\n", "&notit;", "é", "&#127;", "<!--", "-->", "<?pi >", "<![CDATA[", "]]>", "&x", "<!", "<a b='", "'>"]
+    let rng = std.rand.seeded(819)
+    for i in 0..400 {
+        let s = ""
+        for _ in 0..80 {
+            let k = rng.below(10)
+            if k < 2 { s.push(pieces[rng.below(pieces.len())]) }
+            else {
+                s.push(if k < 5 { "</" } else { "<" })
+                s.push(tags[rng.below(tags.len())])
+                s.push(">")
+            }
+        }
+        assert_stream(s, 1 + i % 17, "utf-8")
+        let d = dom.Document.new()
+        let context = d.create_element(tags[i % tags.len()])
+        let frag = parse_fragment(mut d, context, s)
+        assert d.at(frag).kind is .Fragment
+    }
+}
+
+test "100000 nested start and end tags use a flat stack" {
+    let s = ""
+    for _ in 0..100000 { s.push("<div>") }
+    for _ in 0..100000 { s.push("</div>") }
+    let d = parse(s, Options {})
+    assert d.nodes.len() == 100004
+    assert serialize(d, d.root, false).len() == s.len() + 39
+}

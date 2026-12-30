@@ -1,0 +1,511 @@
+/// Script callbacks are owned and rooted by the binding, not by the loader.
+/// The runner reads Host.task, using the current document's realm. It can queue
+/// work, mutate the tree or synchronously write more parser input.
+namespace web
+
+pub enum Task {
+    None
+    Script(u32)
+    Input(InputAction)
+    Event { name: str, target: base.NodeId }
+    Callback { kind: Callback, handle: u32, stamp_ms: f64 }
+    /// A frame and the animation callbacks due in it: observe_frame.blood.
+    Frame { handles: Vec<u32>, stamp_ms: f64 }
+    Evaluate(str)
+    /// The promise that an `Evaluate` gave: false while it hasn't settled.
+    Awaited
+    Execute(str)
+    Predicate(str)
+    Network(BoundEvent)
+    HtmlResources
+    /// Outermost `<svg>` elements of a document that has loaded: parser_events.blood.
+    Drawings(Vec<base.NodeId>)
+    /// The parser made slots: their first nodes are a change.
+    Slots
+    Print
+    /// Another entry of the same document's history.
+    Traverse { url: str, state: Option<WireGraph> }
+    /// Before that: whether the page wants to stay. `slot` is the place of the entry in its journal.
+    AskTravel { url: str, slot: u64, same: bool }
+    /// The document goes, or is asked whether it may: win_unload.blood.
+    Unload { ask: bool }
+    ScriptUrl((str, NavigationSource))
+}
+
+@derive(Copy, Eq, Show)
+pub enum Callback {
+    Microtask, Timer, Animation, Idle
+    Abort, Rejection, Handled, Transfer, Details, ScriptFailure
+    Timed
+    WebData, Service
+    Platform, DatabaseCommit
+    FrameMessage
+    HtmlToggle, FullscreenLeft
+    Breach
+}
+
+priv struct Alarm {
+    doc: u32
+    kind: Callback
+    handle: u32
+    at: u64
+    // Order among ready tasks only. Zero uses the ordinary deadline.
+    rank: u64 = 0
+    interval: u64
+}
+
+pub struct Scheduler {
+    priv alarms: Vec<Alarm> = []
+    priv micro: Vec<(u32, u32)> = []
+    priv next: u32 = 0
+    priv epoch: u64 = 0
+    /// CDP's page clock, in the same units as alarm deadlines. Zero follows real time.
+    priv virtual_ns: u64 = 0
+    priv virtual_base: u64 = 0
+    priv stepping: bool = false
+    /// When the last frame of a document ended and what the engine's own part of it took, in ns.
+    priv frames: Map<u32,(u64,u64)> = Map.new()
+    /// The tick that the last frame of a document was for: `frame_slot`.
+    priv ticks: Map<u32,u64> = Map.new()
+    priv checking: bool = false
+    priv turn: u64 = 0
+    /// Next refresh deadline for the document currently dispatching a frame.
+    priv frame_doc: u32 = 0
+    priv frame_due: u64 = 0
+    priv network_burst: bool = false
+    priv data_activity: u64 = 0
+    priv dom_activity: u64 = 0
+    priv dom_wall: u64 = 0
+    priv paint_activity: u64 = 0
+    priv load_stamp: u64 = 0
+    /// After load, in `Wait.Settled`: page time passes without waiting for it. `skipped` is what was jumped over so far.
+    priv sprint: bool = false
+    priv skipped: u64 = 0
+    /// Real time of the last change or application data, while `dom_activity` and `data_activity` are page time.
+    priv stir_wall: u64 = 0
+    /// Answers don't count any more: `stands`.
+    priv standing: bool = false
+    /// When what the page shows was last measured, and what that was.
+    priv shown_wall: u64 = 0
+    priv shown: Sight = Sight {}
+    /// Real time at which waiting began: load.
+    priv wait_wall: u64 = 0
+    /// Time in which the page had nothing to do but wait: as a whole, when it was measured, and when a script of its own was
+    /// last seen to be on its way. A page at work isn't standing still.
+    priv idle: u64 = 0
+    priv shown_idle: u64 = 0
+    priv code_idle: u64 = 0
+}
+
+priv const FRAME_NS: u64 = 16_666_667
+
+/// When a frame that the current document asks for at `t` is due. Ticks come at the rate of a screen, and each has room
+/// for one frame. As in Chrome, a page that had none since the last tick gets that one at once, with the tick's time
+/// stamp: only a page that already draws has to wait for the next, and one that is still being parsed.
+priv fn frame_slot(h: Host, t: u64) -> u64 {
+    let epoch = h.scheduler.epoch
+    let tick = t - t.saturating_sub(epoch) % h.o.frame_ns
+    if h.view.phase is .Loading || h.scheduler.ticks.lookup(h.at) is .Some(last) && last >= tick { return tick + h.o.frame_ns }
+    // A newly navigated child can start partway through a page tick. Its first
+    // callbacks still share a deadline, just after its own performance origin.
+    std.num.max(tick, std.num.max(epoch, performance_epoch(h)) + 1)
+}
+
+/// Queue a callback; the binding allocates the handle and keeps the value alive.
+/// A zero interval means a one-shot. Animation requests in the same frame
+/// share a timestamp; new requests inside their callbacks target the next frame.
+pub fn Host.schedule(mut h: Host, kind: Callback, handle: u32, delay_ms: u32, repeat: bool) {
+    if kind is .Microtask {
+        h.scheduler.micro.push((h.at, handle))
+        return
+    }
+    let t = h.page_now()
+    let epoch = h.scheduler.epoch
+    let turn = h.scheduler.turn
+    let at = match kind {
+        // Requests in one task cannot be separated by a rendering
+        // opportunity, even if a slow script spans a vsync boundary.
+        .Animation if turn != 0 && !h.hurry => turn + h.o.frame_ns
+        // A callback may request the next frame after doing more than a frame of work.
+        // Keep the deadline of the next tick. The pump coalesces missed ticks.
+        .Animation if !h.hurry && h.scheduler.frame_due != 0 && h.scheduler.frame_doc == h.at => h.scheduler.frame_due
+        .Animation => {
+            // Advancing changes the cadence, not the shared frame clock.
+            // Independent deadlines split callbacks from a single turn.
+            if h.hurry { t + ADVANCE_FRAME_NS - (t - epoch) % ADVANCE_FRAME_NS } else { frame_slot(h, t) }
+        }
+        .Idle => if delay_ms == 0 { std.u64.MAX } else { t + delay_ms.to_u64() * 1000000 }
+        _ => t + delay_ms.to_u64() * 1_000_000
+    }
+    if kind is .Animation { at = worker_frame_after(h, at) }
+    let interval: u64 = if repeat && kind is .Timer { std.num.max(delay_ms, 1).to_u64() * 1_000_000 } else { 0 }
+    let rank = if turn != 0 && kind is .Timer {
+        turn + delay_ms.to_u64() * 1_000_000
+    } else if turn == 0 && kind is .Animation && at < t {
+        // A missed tick makes this request ready immediately, but work
+        // already due when it was registered must keep its place.
+        t
+    } else { 0 }
+    h.scheduler.alarms.push(Alarm { doc: h.at, kind, handle, at, rank, interval })
+}
+
+pub fn Host.cancel_callback(mut h: Host, kind: Callback, handle: u32) {
+    let doc = h.at
+    h.scheduler.alarms.retain { a => a.doc != doc || a.kind != kind || a.handle != handle }
+}
+
+/// Forget the page's documents and their heaps: a navigation has its response.
+pub fn reset_page(mut p: Page) {
+    while move (try p.runtimes.pop_linear()) is .Ok(rt) { rt.close() }
+    p.host.bindings = Bindings {}
+    p.host.dom = DomState {}
+    p.host.reset()
+    renew_jit(mut p.host)
+}
+
+/// Lend the page's state to heap `ix`, which keeps what belongs to itself.
+priv fn enter_heap(mut p: Page, ix: u32) {
+    p.runtimes[ix].sync_hook = p.sync_hook
+    lend_host(mut p.runtimes[ix].host, mut p.host)
+    switch_syntax(mut p.runtimes[ix],ix)
+}
+
+priv fn leave_heap(mut p: Page, ix: u32) {
+    switch_syntax(mut p.runtimes[ix],ix)
+    if p.runtimes.len_linear() > 1 {
+        let heap = p.runtimes[ix].serial
+        park_new_syntax(mut p.runtimes[ix].host.html_api.bridge.syntax,ix,heap,mut p.runtimes[ix].units)
+    }
+    lend_host(mut p.runtimes[ix].host, mut p.host)
+}
+
+// The script stage includes synchronous style and geometry queries. Show
+// their share separately, without changing the existing inclusive clocks.
+priv fn render_times(s: Stages) -> (u64, u64) {
+    let style: u64 = 0
+    let layout: u64 = 0
+    for i in 0..s.names.len() {
+        if s.names[i] == "style" { style = s.us[i] }
+        if s.names[i] == "layout" { layout = s.us[i] }
+    }
+    (style, layout)
+}
+
+/// A frame gets its own JS heap on first use. While a task runs, natives see
+/// the page's actual Host via rt.host. Each heap retains its own wrapper table.
+priv fn dispatch(mut p: Page, move task: Task) -> bool {
+    if p.host.view.gone { return false }
+    if p.host.cssom.at_rest {
+        p.host.cssom.at_rest = false
+        p.host.cssom.motion_dirty = true
+    }
+    if p.host.unsettled && !(task is .Evaluate(_) | .Awaited | .Predicate(_)) { return false }
+    // With scripts off, page code never runs, but the caller's own may: input handling, evaluate and wait conditions.
+    let asked = task is .Input(_) | .Evaluate(_) | .Awaited | .Predicate(_)
+    if (p.host.view.sandbox_scripts || !p.host.o.scripts) && !asked && !(p.host.tools.on && task is .None) { return false }
+    // Take the idle boundary *before* handing the last response back to
+    // JavaScript: a polling promise can start its next fetch in the same turn.
+    if p.host.settling && task is .Network(_) | .Callback { .. } | .Frame { .. } {
+        if settle_limit(mut p.host, false) { return false }
+    }
+    let fresh = p.host.view.scripts.realm == NO_SLOT
+    if fresh && !p.host.free_heaps.is_empty() {
+        p.host.view.scripts.realm = p.host.free_heaps.pop() catch { NotFound {} => return false }
+    } else if fresh {
+        let creating = now()
+        let index = p.runtimes.len_linear().to_u32()
+        if !use_window_seed(mut p) {
+            let realm = js.Runtime.new() catch { std.sys.IoError { .. } => return false }
+            p.runtimes.push_linear(move realm)
+        }
+        p.host.view.scripts.realm = index
+        p.host.clock.add("realm", (now() - creating) / 1000)
+    }
+    let ix = p.host.view.scripts.realm
+    let doc = p.host.at
+    let before: (u64, u64) = if p.host.o.timings { render_times(p.host.clock) } else { (0, 0) }
+    let start = now()
+    let version = p.host.doc.version
+    let prior = p.host.scheduler.turn
+    if p.host.o.replay_tasks && prior == 0 { p.host.scheduler.turn = if p.host.scheduler.virtual_ns == 0 { start } else { p.host.scheduler.virtual_ns } }
+    let index = p.host.doc.changes.len()
+    if p.host.scheduler.sprint && !p.host.doc.watch_places {
+        p.host.doc.watch_places = true
+        p.host.doc.places.clear()
+    }
+    let source = if p.host.o.timings { task_source(task) } else { "" }
+    if p.host.o.trace_turns { mark_task(mut p.host, task) }
+    p.host.task = move task
+    enter_heap(mut p, ix)
+    if p.runtimes[ix].host.tools.zone is .Some(zone) { p.runtimes[ix].date_zone = zone.clone() }
+    let success = execute_with_frames(mut p, ix, fresh)
+    leave_heap(mut p, ix)
+    p.host.scheduler.turn = prior
+    p.host.enter(doc)
+    p.host.task = .None
+    if p.host.settling && p.host.doc.version != version {
+        if renew_quiet(p.host, version, index) {
+            let t = now()
+            p.host.scheduler.dom_wall = t
+            let fresh = !p.host.scheduler.sprint || stirred(mut p.host, t + p.host.scheduler.skipped)
+            if fresh {
+                p.host.scheduler.dom_activity = t
+                p.host.scheduler.stir_wall = t
+            }
+            if p.host.o.trace_turns { mark_turn(mut p.host, if fresh { "mutation" } else { "motion" }, p.host.doc.version) }
+        } else { p.host.doc.places.clear() }
+    }
+    let cost = (now() - start) / 1000
+    p.host.clock.add("script", cost)
+    if cost >= 50_000 && p.host.platform.realm.timing.long_tasks.len() < 200 {
+        let end = elapsed_ms(p.host)
+        p.host.platform.realm.timing.long_tasks.push((end - cost.to_f64() / 1000.0, cost.to_f64() / 1000.0))
+        if p.host.view.scripts.realm != NO_SLOT { p.host.schedule(.Platform, TIMING_TASK, 0, false) }
+    }
+    if p.host.tools.slowdown > 1.0 {
+        // The page thread has nothing else to do on a slow machine either.
+        let delayed = now() + ((now() - start).to_f64() * (p.host.tools.slowdown - 1.0)).to_u64()
+        let until = std.num.min(delayed, p.host.deadline)
+        while now() < until {}
+    }
+    if p.host.o.timings {
+        p.host.clock.add("task $source", cost)
+        let after = render_times(p.host.clock)
+        if after.0 > before.0 { p.host.clock.add("script style", after.0 - before.0) }
+        if after.1 > before.1 { p.host.clock.add("script layout", after.1 - before.1) }
+    }
+    tell_leaving(mut p)
+    checkpoint(mut p)
+    success
+}
+
+priv fn checkpoint(mut p: Page) {
+    if p.host.scheduler.checking || p.host.scheduler.micro.is_empty() { return }
+    p.host.scheduler.checking = true
+    let back = p.host.at
+    let i: u64 = 0
+    while i < p.host.scheduler.micro.len() {
+        if i >= 100_000 || now() >= p.host.deadline {
+            p.host.note("microtask limit")
+            break
+        }
+        let m = p.host.scheduler.micro[i]
+        p.host.enter(m.0)
+        let job = Task.Callback { kind: .Microtask, handle: m.1, stamp_ms: 0.0 }
+        let _ = dispatch(mut p, move job)
+        i += 1
+    }
+    p.host.enter(back)
+    p.host.scheduler.micro.clear()
+    p.host.scheduler.checking = false
+}
+
+priv fn fire(mut p: Page, name: str, target: base.NodeId) {
+    if !p.host.o.scripts || (target.is_some() && target.ix >= p.host.doc.nodes.len()) { return }
+    // An onload or onerror attribute may itself be the first code on a page.
+    if p.host.view.scripts.realm == NO_SLOT {
+        let attr = p.host.doc.atoms.find("on$name") ?? base.NO_ATOM
+        let n = target
+        if n.is_none() { n = p.host.doc.find(p.host.doc.root, base.atom.BODY) }
+        if n.is_none() { n = p.host.doc.find(p.host.doc.root, base.atom.FRAMESET) }
+        let moves = target.is_none() && name == "load" && hears_motion(p.host.doc)
+        if !moves && (n.is_none() || !p.host.doc.has_attr(n, attr)) { return }
+    }
+    let _ = dispatch(mut p, .Event { name: base.own(name), target })
+}
+
+// Deadlines decide when to wake. Only compare ranks once both tasks
+// are ready. Replay timers rank by requested delay within a turn, late
+// animation requests by registration time. Keep queue order on ties.
+priv fn ready_before(a: Alarm, previous: Alarm, t: u64) -> bool {
+    if a.at > t || previous.at > t { return a.at < previous.at }
+    let left = if a.rank == 0 { a.at } else { a.rank }
+    let right = if previous.rank == 0 { previous.at } else { previous.rank }
+    left < right
+}
+
+/// Run one due task before sleeping. Idle work gives ready I/O a chance first.
+priv fn next_task(mut p: Page, until: u64) -> u64 {
+    if !p.host.o.scripts || p.host.unsettled { return until }
+    checkpoint(mut p)
+    let t = p.host.page_now()
+    let frozen = p.host.scheduler.virtual_ns != 0
+    let n = p.host.scheduler.alarms.len()
+    let pick = n
+    let idle = n
+    // In advance mode the short poll only looks for ready work. A scan
+    // of script queues can use up that poll before we reach the timers.
+    // Still give already due tasks (or an idle callback) a turn instead
+    // of skipping straight to the next virtual deadline.
+    let limit = if frozen || p.host.hurry && until <= t && t < p.host.deadline { t + 1 } else { until }
+    let wake = limit
+    for i in 0..n {
+        let a: view Alarm = p.host.scheduler.alarms[i]
+        if frozen && !p.host.scheduler.stepping && a.kind is .Timer | .Idle | .Animation { continue }
+        if a.kind is .Idle && a.at > t {
+            if idle == n { idle = i }
+        } else if a.at < limit && (pick == n || ready_before(a, p.host.scheduler.alarms[pick], t)) {
+            pick = i
+            wake = a.at
+        }
+    }
+    if wake > t {
+        // The caller sleeps against a real deadline. Frozen time cannot wake it.
+        if idle == n { return if frozen { until } else { wake } }
+        if p.host.io.next(0) is .Some(ev) {
+            p.host.on_event(move ev)
+            return 0
+        }
+        pick = idle
+    }
+    if pick >= n { return wake }
+    let a = p.host.scheduler.alarms.remove(pick) catch { NotFound {} => return wake }
+    let back = p.host.at
+    p.host.enter(a.doc)
+    // If a script straddled several refresh boundaries, only one
+    // rendering opportunity is available now. Callbacks queued before
+    // it must share a timestamp; don't synthesize missed frames.
+    let stamp = t
+    let next_refresh: u64 = 0
+    if a.kind is .Animation {
+        let edge = std.num.min(t, limit.saturating_sub(1))
+        let epoch = p.host.scheduler.epoch
+        let tick = edge - edge.saturating_sub(epoch) % p.host.o.frame_ns
+        // A throttled observer frame can fall between ticks. Keep the
+        // next callback on the document's existing refresh grid.
+        next_refresh = tick + p.host.o.frame_ns
+        // A frame consumes its document's tick in both wall-clock and virtual-time
+        // modes. Otherwise observer work rescheduled while advancing can reuse an
+        // already elapsed tick forever.
+        p.host.scheduler.ticks.insert(a.doc, tick)
+        // The first tick is the moment the document began, and many scripts take a time stamp of 0 for none.
+        stamp = if p.host.hurry { a.at } else { std.num.max(a.at, if tick <= epoch { edge } else { tick }) }
+    }
+    if a.kind is .Details && p.host.view.scripts.realm == NO_SLOT && p.host.doc.atoms.find("ontoggle").is_none() {
+        // Nothing on this page could listen: don't start its scripts for that.
+        let done = a.handle
+        p.host.view.scripts.unfolded.retain { x => x != done }
+        p.host.enter(back)
+        return 0
+    }
+    let kind = a.kind
+    let a_doc = a.doc
+    let handle = a.handle
+    if kind is .Idle && (p.host.hurry || frozen) { update_idle_timeout(mut p.host,handle,a.at) }
+    if p.host.tools.scripts_off && kind is .Timer && page_timer(p.host, handle) {
+        // The page's intervals wait until its scripts run again. A timeout that comes up finds nobody.
+        if a.interval > 0 {
+            a.at = t + 50_000_000
+            p.host.scheduler.alarms.push(move a)
+        }
+        p.host.enter(back)
+        return 0
+    }
+    if a.interval > 0 {
+        a.at = t + a.interval
+        a.rank = 0
+        p.host.scheduler.alarms.push(move a)
+    }
+    // Internal frame work remains on the scheduler clock. JavaScript-facing
+    // conversions use `document_clock` at their individual API boundaries.
+    let stamp_ms = stamp.saturating_sub(p.host.scheduler.epoch).to_f64() / 1_000_000.0
+    if kind is .Animation {
+        let handles = frame_handles(mut p.host, a_doc, stamp, handle)
+        let saved_doc = p.host.scheduler.frame_doc
+        let saved_due = p.host.scheduler.frame_due
+        p.host.scheduler.frame_doc = a_doc
+        p.host.scheduler.frame_due = next_refresh
+        let began = now()
+        let _ = dispatch(mut p, .Frame { handles, stamp_ms })
+        let ended = now()
+        rest_worker(mut p.host, a_doc, ended, ended.saturating_sub(began))
+        p.host.scheduler.frame_doc = saved_doc
+        p.host.scheduler.frame_due = saved_due
+        p.host.enter(back)
+        return 0
+    }
+    let _ = dispatch(mut p, .Callback { kind, handle, stamp_ms })
+    p.host.enter(back)
+    0
+}
+
+/// Requests from a message or timer must not pass callbacks already waiting for this worker.
+priv fn worker_frame_after(h: Host, at: u64) -> u64 {
+    if !h.tools.on { return at }
+    for w in h.platform.workers {
+        if w.doc == h.at && !w.stopped { return std.num.max(at, w.frame_after) }
+    }
+    at
+}
+
+/// A worker draws on the page's thread here, not beside it as in other browsers. When a frame of its own took `spent`, the
+/// next one waits three times as long, up to two seconds, so that most of the time is for the page and the client that is
+/// connected to it.
+priv fn rest_worker(mut h: Host, doc: u32, ended: u64, spent: u64) {
+    if !h.tools.on || spent <= FRAME_NS { return }
+    let next = ended + std.num.min(spent * 3, 2_000_000_000)
+    for w in mut h.platform.workers {
+        if w.doc != doc || w.stopped { continue }
+        w.frame_after = std.num.max(w.frame_after, next)
+        for a in mut h.scheduler.alarms {
+            if a.doc == doc && a.kind is .Animation && a.at < w.frame_after {
+                a.at = w.frame_after
+                a.rank = 0
+            }
+        }
+        return
+    }
+}
+
+pub struct ScriptError { pub message: str }
+
+/// The runner returns JSON via Host.result, or an error message on failure.
+/// The value of a script as JSON. A promise is waited for, while the page goes on: timers, requests and all.
+pub fn Page.evaluate(mut p: Page, source: str) -> str fails { ScriptError } {
+    p.host.result = ""
+    p.host.awaited = .None
+    if !dispatch(mut p, .Evaluate(base.own(source))) {
+        fail ScriptError { message: std.mem.take(mut p.host.result) }
+    }
+    let until = if p.host.deadline != 0 { p.host.deadline } else { deadline_in(30_000) }
+    while p.host.awaited is .Some(wait) {
+        if p.host.view.scripts.realm != wait.0 {
+            p.host.awaited = .None
+            fail ScriptError { message: "the page went elsewhere before the promise settled" }
+        }
+        if dispatch(mut p, .Awaited) { break }
+        if p.host.awaited.is_none() { fail ScriptError { message: std.mem.take(mut p.host.result) } }
+        if now() >= until || p.host.unsettled {
+            p.host.awaited = .None
+            fail ScriptError { message: "the promise didn't settle in time" }
+        }
+        let _ = p.pump(std.num.min(until, now() + FRAME_NS))
+    }
+    std.mem.take(mut p.host.result)
+}
+
+priv fn wait_function(mut p: Page, source: str, until: u64) fails { LoadError } {
+    loop {
+        // The caller can still inspect the final document after callbacks stop.
+        if dispatch(mut p, .Predicate(base.own(source))) { return }
+        if settle_limit(mut p.host, false) { fail late("the function to return a truthy value") }
+        let t = now()
+        if t >= until { fail late("the function to return a truthy value") }
+        let _ = p.pump(settle_wake(p.host, std.num.min(until, t + FRAME_NS)))
+    }
+}
+
+/// An action can return a DOM node, a cycle, or no value at all. Only the
+/// final eval output needs JSON serialization.
+pub fn Page.execute(mut p: Page, source: str) fails { LoadError } {
+    if !p.host.o.scripts { fail LoadError { kind: .Unsupported, message: "JavaScript is disabled" } }
+    p.host.result = ""
+    if !dispatch(mut p, .Execute(base.own(source))) {
+        fail LoadError { kind: .Script, message: std.mem.take(mut p.host.result) }
+    }
+    if pending_navigation(mut p) {
+        let t = now()
+        if t >= p.action_deadline { fail late("navigation") }
+        p.wait(.Load, std.num.min((p.action_deadline - t) / 1_000_000, 30_000))?
+    }
+}

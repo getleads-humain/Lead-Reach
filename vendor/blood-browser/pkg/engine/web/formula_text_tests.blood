@@ -1,0 +1,8 @@
+namespace web
+
+test "innerText puts the parts of a formula on lines of their own and leaves its source out, as Chrome does" {
+    let p = input_page("<p id=a>x <math><semantics><mrow><mi>10</mi><mo>=</mo><mn>42</mn></mrow><annotation encoding='application/x-tex'>10=42</annotation></semantics></math> y</p>")?
+    defer p.close()
+    assert p.evaluate("a.innerText.trim().split(/\\s*\\n\\s*/).join('|')")? == "\"x|10|=|42|y\""
+    assert p.evaluate("getComputedStyle(document.querySelector('annotation')).display")? == "\"none\""
+}

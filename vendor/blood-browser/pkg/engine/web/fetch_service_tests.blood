@@ -1,0 +1,288 @@
+namespace web
+
+test "CacheStorage awaits and consumes the body; matches are independent snapshots" {
+    check_jobs("""
+        const res = new Response('body',{headers:{'vary':'x-kind','x-test':'saved'}});
+        const req = new Request('/a',{headers:{'x-kind':'one'}});
+        caches.open('values').then(c=>{
+          let p=c.put(req,res);
+          result+=res.bodyUsed;
+          res.headers.set('x-test','changed');
+          return p;
+        }).then(()=>caches.match('/a')).then(r=>{
+          result+=':'+r;
+          return caches.match(req);
+        }).then(r=>{
+          result+=':'+r.headers.get('x-test');
+          return r.text();
+        }).then(s=>result+=':'+s);
+        ""","true:undefined:saved:body")?
+}
+
+test "CacheStorage persists across same-page navigations and isolates origins" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>first","https://a.test/p")
+    let _ = p.evaluate("caches.open('x').then(c=>c.put('/data',new Response('ok')));void 0")?
+    let _ = p.set_content("<p>other","https://b.test/p")
+    let _ = p.evaluate("var v; caches.has('x').then(x=>v=x);void 0")?
+    assert p.evaluate("v")? == "false"
+    let _ = p.set_content("<p>again","https://a.test/q")
+    let _ = p.evaluate("var v; caches.match('/data').then(x=>x.text()).then(s=>v=s);void 0")?
+    assert p.evaluate("v")? == "\"ok\""
+}
+
+/// Eval now waits for its result. Queue registrations with a void completion
+/// so the offline fixture can provide the response before the promise resolves.
+priv fn serve_script(mut p: Page, source:str) {
+    let id = net.ReqId {raw:p.host.io.next_id}
+    p.host.on_event(.Head {id,head:net.Head {url:"https://a.test/sw.js",status:200,status_text:"OK",protocol:"h2",redirected:false,
+        headers:[net.Header {name:"content-type",value:"application/javascript"}]}})
+    p.host.on_event(.Done {id,bytes:std.bytes.of_str(source)})
+}
+
+test "install waits for shared cache commit and claim controls fetch" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        var log='', sw=navigator.serviceWorker;
+        sw.oncontrollerchange=()=>log+='control';
+        sw.register('/sw.js').then(r=>log+=r.scope).catch(e=>log+=e.name);
+        sw.ready.then(r=>log+=r.active.state);
+        void 0;
+        """)?
+    serve_script(mut p,"""
+        self.addEventListener('install', e=>e.waitUntil(caches.open('v1').then(c=>c.put('/ok',new Response('from cache')))));
+        self.addEventListener('activate', e=>e.waitUntil(self.clients.claim()));
+        self.addEventListener('fetch', e=>e.respondWith(caches.match(e.request)));
+        """)
+    assert worker_wait(mut p,"log.includes('activated') && log.includes('control')")
+    let _ = p.evaluate("var text; fetch('/ok').then(r=>r.text()).then(s=>text=s);void 0")?
+    assert worker_wait(mut p,"text==='from cache'")
+    assert p.evaluate("sw.controller.scriptURL")? == "\"https://a.test/sw.js\""
+}
+
+test "service worker responds on a later navigation and survives reinstalling the realm" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("var ready=false; navigator.serviceWorker.register('/sw.js');navigator.serviceWorker.ready.then(()=>ready=true);void 0")?
+    serve_script(mut p,"self.onfetch=e=>e.respondWith(new Response('<p>served</p>',{headers:{'Content-Type':'text/html'}}))")
+    assert worker_wait(mut p,"ready")
+    let _ = p.goto_timed("https://a.test/again",1500)?
+    p.wait(.Load,1000)?
+    assert p.html().contains("served")
+}
+
+test "service worker message reply and fallback to ordinary networking" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        var log='', sw=navigator.serviceWorker;
+        sw.onmessage=e=>log=e.data;
+        sw.register('/sw.js');
+        sw.ready.then(r=>r.active.postMessage('hello'));
+        void 0;
+        """)?
+    serve_script(mut p,"self.onmessage=e=>e.source.postMessage(e.data+'!');self.onactivate=e=>e.waitUntil(clients.claim())")
+    assert worker_wait(mut p,"log==='hello!'")
+    let _ = p.evaluate("fetch('/normal'); void 0")?
+    let _ = p.pump(deadline_in(100))
+    assert p.host.services.fetches.is_empty()
+    assert p.host.active == 1
+}
+
+test "service worker rejects insecure cross origin and out of scope registrations" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        let log='';
+        navigator.serviceWorker.register('https://b.test/sw.js').catch(e=>log=e.name);
+        """)?
+    assert p.evaluate("log")? == "\"SecurityError\""
+    assert p.host.active == 0
+    assert !service_allowed("http://insecure.test/sw.js")
+    assert !service_allowed("https://a.test/x%2fsw.js")
+}
+
+test "control loop defers document replacement until a service navigation is answered" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>old","https://a.test/p")
+    let _ = p.evaluate("var ready=false; navigator.serviceWorker.register('/sw.js');navigator.serviceWorker.ready.then(()=>ready=true);void 0")?
+    serve_script(mut p,"self.onfetch=e=>e.respondWith(new Response('new'))")
+    assert worker_wait(mut p,"ready")
+    p.host.io.tap.mode = .Hold
+    p.host.io.tap.bodies = true
+    let expected = p.host.start_control_navigation(net.Request {url:"https://a.test/new",dest:.Document,mode:.Navigate,stream:true})
+    for i in 0..15 {
+        if p.host.io.tap.notes.len() >= 4 { break }
+        let _ = p.pump(deadline_in(20))
+    }
+    assert p.host.io.tap.notes.len() == 4 && p.host.io.tap.held.is_empty()
+    assert p.host.io.tap.notes[0] is .Start {id,held,..} && !held && id == expected
+    assert p.host.io.tap.notes[1] is .Head {head,..} && head.protocol == "serviceworker"
+    assert p.host.io.tap.notes[2] is .Data {bytes,..} && std.text.from_utf8_lossy(bytes) == "new"
+    assert p.html().contains("old")
+    reset_page(mut p)
+    p.host.doc.url = "https://a.test/new"
+    p.host.commit_control_navigation(expected.raw)
+    assert p.host.services.control.contains(0)
+}
+
+test "postMessage transfers a reply port into the service worker realm" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        var answer='', sw=navigator.serviceWorker, channel=new MessageChannel();
+        channel.port1.onmessage=e=>answer=e.data;
+        sw.register('/sw.js');
+        sw.ready.then(r=>r.active.postMessage('question',[channel.port2]));
+        void 0;
+        """)?
+    serve_script(mut p,"self.onmessage=e=>e.ports[0].postMessage(e.data+'!')")
+    assert worker_wait(mut p,"answer==='question!'")
+}
+
+test "CacheStorage retains DOMString keys, not wrappers, and compares URLs without fragments" {
+    check_jobs("""
+        const n = 'a' + String.fromCharCode(0xd800);
+        Promise.all([caches.open(n),caches.open(n)]).then(async ([a,b])=>{
+          result+=a!==b;
+          result+=(await caches.keys())[0]===n;
+          await a.put('/path#1',new Response('one'));
+          await b.put('/path#2',new Response('two'));
+          const keys=await a.keys();
+          result+=keys.length;
+          result+=keys[0].url.endsWith('#2');
+          result+=await (await caches.match('/path#3',{cacheName:n})).text();
+        });
+        ""","truetrue1truetwo")?
+}
+
+test "a registration owner outside its scope observes state but is not claimed" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        var log=[],sw=navigator.serviceWorker;
+        sw.ready.then(()=>log.push('ready'));
+        sw.register('/sw.js',{scope:'/else/'}).then(reg=>{
+            const w=reg.installing;
+            w.addEventListener('statechange',()=>log.push(w.state));
+        });
+        void 0;
+        """)?
+    serve_script(mut p,"self.onactivate=e=>e.waitUntil(clients.claim())")
+    assert worker_wait(mut p,"log.includes('activated')")
+    assert p.evaluate("log.join(',')")? == "\"installed,activating,activated\""
+    assert p.evaluate("sw.controller")? == "null"
+}
+
+test "a client can transfer a service reply channel through a child window" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<body><iframe srcdoc=\"<script>onmessage=e=>e.ports[0].postMessage(e.data+1)</script>\"></iframe>","https://a.test/p")
+    p.wait(.Load,1000)?
+    let _ = p.evaluate("""
+        var answer,channel=new MessageChannel();
+        channel.port1.onmessage=e=>answer=e.data;
+        document.querySelector('iframe').contentWindow.postMessage(40,'*',[channel.port2]);
+        """)?
+    assert worker_wait(mut p,"answer===41")
+}
+
+test "respondWith exposes a byte chunk before EOF, reports handled, and forwards reader cancellation" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        var log='',sw=navigator.serviceWorker;
+        sw.onmessage=e=>log+=e.data;
+        sw.register('/sw.js');sw.ready.then(()=>log+='ready');
+        void 0;
+        """)?
+    serve_script(mut p,"""
+        self.onactivate=e=>e.waitUntil(clients.claim());
+        self.onfetch=e=>{
+            const notify=v=>clients.get(e.clientId).then(c=>c.postMessage(v));
+            e.handled.then(()=>notify('handled'));
+            e.respondWith(new Response(new ReadableStream({
+              start(c){c.enqueue(new Uint8Array([42]))},
+              cancel(){return notify('canceled')}
+            })));
+        }
+        """)
+    assert worker_wait(mut p,"log==='ready'")
+    let _ = p.evaluate("""
+        fetch('/stream').then(async r=>{
+            let reader=r.body.getReader();
+            log+=(await reader.read()).value[0];
+            await reader.cancel();
+        });void 0
+        """)?
+    assert worker_wait(mut p,"log.includes('handled') && log.includes('42') && log.includes('canceled')")
+    assert p.host.services.fetches.is_empty()
+}
+
+test "worker scheme and path syntax errors are distinct from origin and response security errors" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        var log='',sw=navigator.serviceWorker;
+        sw.register('/worker%2Fname.js').catch(e=>log+=e.name);
+        sw.register('/sub/sw.js',{scope:'/'}).catch(e=>log+=e.name);
+        void 0;
+        """)?
+    serve_script(mut p,"")
+    assert worker_wait(mut p,"log==='TypeErrorSecurityError'")
+    assert worker_javascript("application/x-javascript") && worker_javascript("text/javascript1.4")
+    assert !worker_javascript("application/json") && !worker_javascript("")
+}
+
+test "unregister removes future scope lookup without dropping a live controller" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("""
+        var log='',sw=navigator.serviceWorker;
+        sw.register('/sw.js');
+        sw.ready.then(async r=>{
+            log+=await r.unregister();
+            log+=await r.unregister();
+            log+=await sw.getRegistration();
+            log+=sw.controller.state;
+            log+=await (await fetch('/kept')).text();
+        });
+        void 0;
+        """)?
+    serve_script(mut p,"self.onactivate=e=>e.waitUntil(clients.claim());self.onfetch=e=>e.respondWith(new Response('yes'))")
+    assert worker_wait(mut p,"log==='truefalseundefinedactivatedyes'")
+    assert scope_match(p.host,"https://a.test/p",true) == NO_SLOT
+}
+
+test "control clears the shared origin cache registry even after a navigation" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("caches.open('cache');void 0")?
+    let _ = p.set_content("<p>y","https://b.test/p")
+    assert p.storage_registry("https://b.test",true,.None,true).is_empty()
+    assert p.storage_registry("https://a.test",true,.None,true).len() == 1
+    assert p.storage_registry("https://a.test",true,.None,false).is_empty()
+}
+
+test "a service worker whose script throws is not registered" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    let _ = p.set_content("<p>x","https://a.test/p")
+    let _ = p.evaluate("var log='';navigator.serviceWorker.register('/sw.js').then(()=>log='registered',e=>log=e.name);void 0")?
+    serve_script(mut p,"self.onfetch=()=>{};throw new Error('broken')")
+    assert worker_wait(mut p,"log!==''")
+    assert p.evaluate("log")? == "\"TypeError\""
+}

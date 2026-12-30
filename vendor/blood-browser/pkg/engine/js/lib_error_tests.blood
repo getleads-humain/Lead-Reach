@@ -1,0 +1,22 @@
+namespace js
+
+test "V8 stack text with constructor cutoff and script coordinates" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let v = rt.eval_script("function hide(){var o={};Error.captureStackTrace(o,hide);return o.stack}\nfunction run(){return hide()}\nrun()", "site.js")?
+    let s = rt.to_utf8(v)
+    assert s.starts_with("Error\n    at run (site.js:2:")
+    assert !s.contains("hide")
+    assert s.contains("\n    at site.js:3:")
+    assert rt.eval_script("Error.isError(new TypeError())", "brand.js")? == TRUE
+    assert rt.eval_script("new Error('x',{cause:5}).cause", "cause.js")? == Value.int(5)
+}
+
+test "Error stack getter brands, assignment shadows, deletion reveals saved trace" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let x = rt.eval_script("var e = new Error('test'); var old = e.stack; e.stack = 'custom'; e.stack === 'custom' && delete e.stack && e.stack === old && !Object.hasOwn(e,'stack')", "access.js")?
+    assert x == TRUE
+    assert rt.eval_script("new Proxy(e,{}).stack", "proxy.js")? == UNDEFINED
+    assert (try rt.eval_script("e.stack = 42", "bad.js")).is_err()
+}

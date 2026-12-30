@@ -1,0 +1,344 @@
+namespace web
+
+priv const GL_EXTS: [str;17] = [
+    "WEBGL_debug_renderer_info","WEBGL_lose_context","OES_element_index_uint","OES_standard_derivatives",
+    "OES_vertex_array_object","ANGLE_instanced_arrays","OES_texture_float",
+    "OES_texture_half_float","OES_texture_half_float_linear","WEBGL_color_buffer_float","WEBGL_depth_texture","EXT_blend_minmax","EXT_frag_depth"
+    "OES_texture_float_linear","EXT_color_buffer_half_float","EXT_float_blend","EXT_color_buffer_float"
+]
+/// Whether a context of this version has the extension.
+priv fn gl_has(j: u64, two: bool) -> bool { j < 2 || (j >= 13 && j < 16) || (if two { j == 16 } else { j < 13 }) }
+priv fn gl_extension(mut rt: js.Runtime, r: Ref, ctx: js.Value, name: str) -> js.Value {
+    for j in 0..GL_EXTS.len() {
+        if !std.text.eq_ignore_ascii_case(GL_EXTS[j],name) { continue }
+        if !gl_has(j,gl_of(rt,r).state.settings.two) { return js.NULL }
+        let key = gl_key(255,j.to_u32())
+        if gl_of(rt,r).objects.lookup(key) is .Some(v) { return v }
+        if j == 2 { let _ = gl_run(mut rt,r,"indices32",webgl.Args {}) }
+        if j == 13 { let _ = gl_run(mut rt,r,"float_linear",webgl.Args {}) }
+        if j == 9 || j == 14 || j == 16 { let _ = gl_run(mut rt,r,"float_color",webgl.Args {}) }
+        let v = rt.new_object_with(rt.proto(js.P_OBJECT),GL_EXTENSION,1)
+        rt.set_hidden(v,0,ctx)
+        let m = gl_module(mut rt)
+        if j == 0 {
+            gl_set(mut rt,v,"UNMASKED_VENDOR_WEBGL",js.Value.int(37445))
+            gl_set(mut rt,v,"UNMASKED_RENDERER_WEBGL",js.Value.int(37446))
+        } else if j == 7 { gl_set(mut rt,v,"HALF_FLOAT_OES",js.Value.int(36193)) }
+        else if j == 3 { gl_set(mut rt,v,"FRAGMENT_SHADER_DERIVATIVE_HINT_OES",js.Value.int(35723)) }
+        else if j == 10 { gl_set(mut rt,v,"UNSIGNED_INT_24_8_WEBGL",js.Value.int(34042)) }
+        else if j == 11 { gl_set(mut rt,v,"MIN_EXT",js.Value.int(32775)); gl_set(mut rt,v,"MAX_EXT",js.Value.int(32776)) }
+        else if j == 1 {
+            rt.install(v,m,[js.Def { name:"loseContext",id:1004 },js.Def { name:"restoreContext",id:1005 }])
+        } else if j == 4 || j == 5 {
+            for i in 0..GL_METHOD_NAMES.len() {
+                let k = GL_METHOD_NAMES[i]
+                if (j == 4 && k.ends_with("VertexArray")) || (j == 5 && (k.ends_with("Instanced") || k == "vertexAttribDivisor")) {
+                    let method = if j == 4 { "${k}OES" } else { "${k}ANGLE" }
+                    let f = rt.new_native(m,i.to_u32(),method,GL_METHOD_VALUES[i])
+                    gl_set(mut rt,v,method,f)
+                }
+            }
+            if j == 4 { gl_set(mut rt,v,"VERTEX_ARRAY_BINDING_OES",js.Value.int(34229)) }
+            else { gl_set(mut rt,v,"VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE",js.Value.int(35070)) }
+        }
+        gl_remember(mut rt,r,key,v)
+        return v
+    }
+    js.NULL
+}
+priv fn gl_kind(name: str, i: u32) -> u32 {
+    if name == "bindTransformFeedback" { return if i == 1 { webgl.FEEDBACK } else { 0 } }
+    if name == "deleteTransformFeedback" || name == "isTransformFeedback" { return if i == 0 { webgl.FEEDBACK } else { 0 } }
+    if name == "getTransformFeedbackVarying" || name == "transformFeedbackVaryings" { return if i == 0 { webgl.PROGRAM } else { 0 } }
+    if name == "beginQuery" { return if i == 1 { webgl.QUERY } else { 0 } }
+    if name == "bindSampler" { return if i == 1 { webgl.SAMPLER } else { 0 } }
+    if i == 0 {
+        if name == "deleteQuery" || name == "getQueryParameter" || name == "isQuery" { return webgl.QUERY }
+        if name == "isSampler" || name == "deleteSampler" || name.starts_with("samplerParameter") || name == "getSamplerParameter" { return webgl.SAMPLER }
+        if name == "isSync" || name == "deleteSync" || name == "clientWaitSync" || name == "waitSync" || name == "getSyncParameter" { return webgl.SYNC }
+    }
+    if name.starts_with("create") || name == "getShaderPrecisionFormat" { return 0 }
+    if name == "bindBufferBase" || name == "bindBufferRange" { return if i == 2 { webgl.BUFFER } else { 0 } }
+    if name == "framebufferTextureLayer" { return if i == 2 { webgl.TEXTURE } else { 0 } }
+    if name == "framebufferTexture2D" { return if i == 3 { webgl.TEXTURE } else { 0 } }
+    if name == "framebufferRenderbuffer" { return if i == 3 { webgl.RENDERBUFFER } else { 0 } }
+    if name == "bindBuffer" || name == "bindTexture" || name == "bindFramebuffer" || name == "bindRenderbuffer" {
+        if i != 1 { return 0 }
+    } else if i > 0 && !(i == 1 && (name == "attachShader" || name == "detachShader" || name == "getUniform")) { return 0 }
+    if name == "getUniformIndices" || name == "getActiveUniforms" || name == "getUniformBlockIndex" || name == "uniformBlockBinding" || name.starts_with("getActiveUniformBlock") { return webgl.PROGRAM }
+    if name == "attachShader" || name == "detachShader" { return if i == 0 { webgl.PROGRAM } else { webgl.SHADER } }
+    if name == "getUniform" { return if i == 0 { webgl.PROGRAM } else { webgl.LOCATION } }
+    if name == "getAttachedShaders" || name == "getFragDataLocation" || name == "bindAttribLocation" || name == "getActiveAttrib" || name == "getActiveUniform" ||
+        name == "getAttribLocation" || name == "getUniformLocation" || name.ends_with("Program") ||
+        name.starts_with("getProgram") { return webgl.PROGRAM }
+    if name.ends_with("Shader") || name.starts_with("getShader") || name == "shaderSource" { return webgl.SHADER }
+    if name.starts_with("uniform") { return webgl.LOCATION }
+    if name == "bindBuffer" || name == "deleteBuffer" || name == "isBuffer" { return webgl.BUFFER }
+    if name.ends_with("VertexArray") { return webgl.VAO }
+    if name == "bindTexture" || name == "isTexture" || name == "deleteTexture" { return webgl.TEXTURE }
+    if name == "bindFramebuffer" || name == "isFramebuffer" || name == "deleteFramebuffer" { return webgl.FRAMEBUFFER }
+    if name.ends_with("Renderbuffer") { return webgl.RENDERBUFFER }
+    0
+}
+priv fn gl_values(mut rt: js.Runtime, v: js.Value, mut values: Vec<f64>) fails { js.Throw } {
+    let len = rt.get_str(v,"length")?
+    let n = rt.to_length(len)?
+    if n > 16384 { fail rt.range_error("WebGL uniform array too large") }
+    for i in 0..n {
+        let k = rt.key_at(i)
+        let x = rt.get(v,k)?
+        values.push(rt.to_number(x)?)
+    }
+}
+priv fn gl_native(mut rt: js.Runtime, id: u32, a: js.Args) -> js.Value fails { js.Throw } {
+    if id == 1006 || id == 1007 {
+        let captured = rt.hidden(rt.callee(a),2)
+        gl_loss_event(mut rt,captured,id == 1007)
+        return js.UNDEFINED
+    }
+    if id >= 1100 {
+        let ty = id%100
+        let v = rt.arg(a,0)
+        if id < 1200 {
+            let _ = gl_prototype(mut rt,ty)
+            v = rt.host.bindings.singletons.lookup(65100+ty.to_u16()) ?? js.UNDEFINED
+        }
+        rt.define_global(GL_TYPES[ty],v)
+        return v
+    }
+    if id == 1000 { fail rt.type_error("Illegal constructor") }
+    let receiver = rt.this(a)
+    let ctx = if rt.class_of(receiver) == GL_EXTENSION { rt.hidden(receiver,0) } else { receiver }
+    if rt.class_of(ctx) != GL_CLASS { fail rt.type_error("Illegal invocation") }
+    let r = unwrap(rt,rt.hidden(ctx,0))
+    if r.is_none() || cv(rt,r).gl.is_empty() || gl_of(rt,r).wrapper != ctx { fail rt.type_error("Invalid WebGL context") }
+    if id == 1001 { return js.Value.uint(gl_of(rt,r).state.width().to_u64()) }
+    if id == 1002 { return js.Value.uint(gl_of(rt,r).state.height().to_u64()) }
+    if id == 1003 { return rt.hidden(ctx,1) }
+    let name: view str = if id == 1004 { "loseContext" } else if id == 1005 { "restoreContext" } else { GL_METHOD_NAMES[id] }
+    if id < GL_METHOD_VALUES.len() && a.argc < GL_METHOD_VALUES[id] {
+        fail rt.type_error("Not enough arguments to WebGL method")
+    }
+    let settings = gl_of(rt,r).state.settings
+    let lost = gl_of(rt,r).state.lost
+    if name == "loseContext" || name == "restoreContext" {
+        let restoring = name == "restoreContext"
+        if lost != restoring {
+            let _ = gl_run(mut rt,r,"invalidOperation",webgl.Args {})
+            return js.UNDEFINED
+        }
+        if !restoring { let _ = gl_run(mut rt,r,"loseContext",webgl.Args {}) }
+        let m = gl_module(mut rt)
+        let task = rt.new_native_with(m,if restoring { 1007 } else { 1006 },"",0,[ctx])
+        if !rt.host.o.scripts { rt.enqueue(task) }
+        else {
+            let root = rt.root(task)
+            rt.host.schedule(.Platform,root.ix,0,false)
+        }
+        return js.UNDEFINED
+    }
+    if lost && name != "getError" && name != "isContextLost" {
+        if name.starts_with("is") { return js.FALSE }
+        if name == "getAttribLocation" { return js.Value.int(-1) }
+        if name == "checkFramebufferStatus" { return js.Value.int(36061) }
+        if name == "getVertexAttribOffset" { return js.Value.int(0) }
+        if name.starts_with("get") || name.starts_with("create") { return js.NULL }
+        return js.UNDEFINED
+    }
+    if name == "getContextAttributes" { return gl_report(mut rt,settings) }
+    if name == "getSupportedExtensions" {
+        let exts: Vec<js.Value> = []
+        for j in 0..GL_EXTS.len() {
+            if !gl_has(j,settings.two) { continue }
+            exts.push(rt.str(GL_EXTS[j]))
+        }
+        return rt.new_array(exts)
+    }
+    if name == "getExtension" {
+        let text = rt.to_text(rt.arg(a,0))?
+        return gl_extension(mut rt,r,ctx,text)
+    }
+    if name == "getShaderPrecisionFormat" {
+        let stage = rt.to_uint32(rt.arg(a,0))?
+        let precision = rt.to_uint32(rt.arg(a,1))?
+        if (stage != 35632 && stage != 35633) || precision < 36336 || precision > 36341 {
+            let _ = gl_run(mut rt,r,"invalidEnum",webgl.Args {})
+            return js.NULL
+        }
+        let proto = gl_prototype(mut rt,12)
+        let obj = rt.new_object_with(proto,js.CLASS_OBJECT,0)
+        let fp = precision <= 36338
+        gl_set(mut rt,obj,"rangeMin",js.Value.int(if fp { 127 } else { 31 }))
+        gl_set(mut rt,obj,"rangeMax",js.Value.int(if fp { 127 } else { 30 }))
+        gl_set(mut rt,obj,"precision",js.Value.int(if fp { 23 } else { 0 }))
+        return obj
+    }
+    let args = webgl.Args { count:a.argc }
+    let invalid = false
+    let image = name == "texImage2D" || name == "texSubImage2D" || name == "texImage3D" || name == "texSubImage3D"
+    let clears = name.starts_with("clearBuffer") && name.ends_with("v")
+    let list = (name.starts_with("uniform") && name != "uniformBlockBinding") || (name.starts_with("vertexAttrib") && name.ends_with("v")) || clears
+    let scalar = list || (name.starts_with("vertexAttrib") && (name.ends_with("f") || name.ends_with("4i") || name.ends_with("4ui")))
+    let data: u32 = if name.starts_with("uniformMatrix") || clears { 2 } else { 1 }
+    for i in 0u32..std.num.min(a.argc,12) {
+        let v = rt.arg(a,i)
+        let kind = gl_kind(name,i)
+        if kind != 0 {
+            let optional = name.starts_with("delete") || name.starts_with("is") || name == "useProgram" ||
+                (name.starts_with("bind") && name != "bindAttribLocation") || name.starts_with("framebuffer") ||
+                (kind == webgl.LOCATION && name != "getUniform")
+            if optional && v.is_nullish() { continue }
+            if rt.class_of(v) != GL_OBJECT || rt.hidden(v,1).ix() != kind { fail rt.type_error("Expected a WebGL object of the correct type") }
+            if i > 3 || rt.hidden(v,0) != ctx || rt.hidden(v,5) != rt.hidden(ctx,2) { invalid = true; continue }
+            if i == 3 { args.attachment = rt.hidden(v,2).ix() } else { args.id[i] = rt.hidden(v,2).ix() }
+            if rt.hidden(v,1).ix() == webgl.LOCATION {
+                let parent = rt.hidden(v,3)
+                if rt.class_of(parent) == GL_OBJECT {
+                    args.parent = rt.hidden(parent,2).ix()
+                    if rt.hidden(v,7) != rt.hidden(parent,7) { invalid = true }
+                }
+            }
+            if rt.hidden(v,4) == js.TRUE && !name.starts_with("get") && name != "detachShader" {
+                if name.starts_with("delete") { return js.UNDEFINED }
+                if !name.starts_with("is") || !webgl.referenced(gl_of(rt,r).state,kind,rt.hidden(v,2).ix()) { invalid = true }
+            }
+            continue
+        }
+        if (name == "shaderSource" && i == 1) || (name == "bindAttribLocation" && i == 2) ||
+            ((name == "getFragDataLocation" || name == "getAttribLocation" || name == "getUniformLocation" || name == "getUniformBlockIndex") && i == 1) {
+            args.text = rt.to_text(v)?
+        } else if (name == "getUniformIndices" || name == "transformFeedbackVaryings") && i == 1 && v.is_object() {
+            let len = rt.get_str(v,"length")?
+            let n = rt.to_length(len)?
+            if n > 1024 { fail rt.range_error("WebGL uniform list too large") }
+            for j in 0..n {
+                let key = rt.key_at(j)
+                let x = rt.get(v,key)?
+                args.names.push(rt.to_text(x)?)
+            }
+        } else if name.starts_with("uniformMatrix") && i == 1 {
+            args.transpose = rt.truthy(v)
+        } else if (list || name == "getActiveUniforms") && i == data && v.is_object() {
+            gl_values(mut rt,v,mut args.values)?
+        } else if name == "getBufferSubData" && i == 2 {
+            if !js.gl_write_view(rt,v) { invalid = true }
+        } else if name == "readPixels" && i == 6 {
+            args.count = 0
+            if js.gl_writable(rt,v,args.u[5]) && js.platform_span(rt,v) is .Some(s) { args.count = s.2.to_u32() }
+            else { invalid = true }
+        } else if image && v.is_nullish() {
+            args.storage = true
+        } else if image && v.is_object() && !unwrap(rt,v).is_none() {
+            let source = cv_source(mut rt,v,true)?
+            if source.tainted { fail cv_error(mut rt,"SecurityError") }
+            let sub = name == "texSubImage2D"
+            if i == 5 || i == 6 {
+                args.u[6] = args.u[i-2]
+                args.u[7] = args.u[i-1]
+                args.u[if sub { 4u32 } else { 3u32 }] = source.bm.w
+                args.u[if sub { 5u32 } else { 4u32 }] = source.bm.h
+                if !sub { args.u[5] = 0 }
+            }
+            args.source = true
+            args.bitmap = unwrap(rt,v).cls == CLS_IMAGE_BITMAP
+            args.bytes = std.mem.take(mut source.bm.px)
+            for pixel in 0..args.bytes.len()/4 {
+                let j = pixel*4
+                let alpha = args.bytes[j+3].to_u32()
+                if alpha != 0 && alpha < 255 {
+                    for channel in 0..3 {
+                        let x = args.bytes[j+channel].to_u32()
+                        args.bytes[j+channel] = std.num.min(255u32,(x*255+alpha/2)/alpha).to_u8()
+                    }
+                }
+            }
+        } else if v.is_object() {
+            if js.platform_span(rt,v) is .Some(s) {
+                if s.2 > 134217728 { invalid = true; continue }
+                args.bytes = rt.buffers[s.0].view_of()[s.1..s.1+s.2].to_vec()
+            }
+        } else if !v.is_nullish() {
+            let x = rt.to_number(v)?
+            args.u[i] = js.num.to_uint32(x)
+            args.f[i] = x.to_f32()
+            if scalar && i >= data && !name.ends_with("v") { args.values.push(x) }
+            if i == 1 && name == "bufferData" { args.storage = true }
+        }
+    }
+    if name == "getBufferSubData" || name == "bufferData" || name == "bufferSubData" {
+        let get = name == "getBufferSubData"
+        let v = rt.arg(a,if name == "bufferData" { 1 } else { 2 })
+        if !args.storage && js.platform_span(rt,v) is .Some(s) {
+            let width = js.gl_width(rt,v)
+            let off = args.u[3].to_u64()*width
+            let count = args.u[4].to_u64()*width
+            let n = if count == 0 { s.2.saturating_sub(off) } else { count }
+            if off+n > s.2 || n > 134217728 { invalid = true }
+            else if get { args.u[3] = off.to_u32(); args.u[4] = n.to_u32() }
+            else if off != 0 || n != s.2 { args.bytes = args.bytes.slice(off,off+n) }
+        } else if get { invalid = true }
+    }
+    if name.starts_with("is") && name != "isContextLost" && name != "isEnabled" {
+        if invalid || args.id[0] == 0 { return js.FALSE }
+        let kind = gl_kind(name,0)
+        return js.Value.bool(kind == webgl.SHADER || kind == webgl.PROGRAM || kind == webgl.SYNC || kind == webgl.SAMPLER || rt.hidden(rt.arg(a,0),6) == js.TRUE)
+    }
+    if invalid {
+        let _ = gl_run(mut rt,r,"invalidOperation",args)
+        if name == "getAttribLocation" { return js.Value.int(-1) }
+        if name.starts_with("get") { return js.NULL }
+        return js.UNDEFINED
+    }
+    if name.starts_with("delete") && args.id[0] != 0 {
+        rt.set_hidden(rt.arg(a,0),4,js.TRUE)
+    }
+    if (name == "getProgramParameter" || name == "getShaderParameter") && args.u[1] == 35712 {
+        return js.Value.bool(rt.hidden(rt.arg(a,0),4) == js.TRUE)
+    }
+    if name == "linkProgram" && args.id[0] != 0 {
+        let o = rt.arg(a,0)
+        let epoch = rt.hidden(o,7)
+        rt.set_hidden(o,7,js.Value.int(if epoch.is_int() { epoch.as_int().wrapping_add(1) } else { 1 }))
+    }
+    if (name.starts_with("bind") && name != "bindAttribLocation") || name == "beginQuery" {
+        for j in 0u32..3 {
+            if args.id[j] != 0 { rt.set_hidden(rt.arg(a,j),6,js.TRUE) }
+        }
+    }
+    let result = gl_run(mut rt,r,name,args)
+    if result is .Void && name.starts_with("get") { return js.NULL }
+    gl_result(mut rt,r,ctx,a,result)?
+}
+
+/// A context-loss task holds the wrapper, not a slot index. An OffscreenCanvas
+/// and its backing survive collection until the event has run.
+priv fn gl_loss_event(mut rt: js.Runtime, ctx: js.Value, restore: bool) {
+    let r = unwrap(rt,rt.hidden(ctx,0))
+    let owner = unwrap(rt,rt.hidden(ctx,1))
+    if r.is_none() || owner.is_none() || cv(rt,r).gl.is_empty() || !gl_of(rt,r).state.lost { return }
+    if !restore {
+        let canceled = !fire_event(mut rt,owner,"webglcontextlost",false,true,false)
+        rt.set_hidden(ctx,3,js.Value.bool(canceled))
+        return
+    }
+    if rt.hidden(ctx,3) != js.TRUE { return }
+    rt.set_hidden(ctx,3,js.FALSE)
+    rt.set_hidden(ctx,2,js.Value.int(rt.hidden(ctx,2).as_int().wrapping_add(1)))
+    edit_cv(mut rt.host.slots,r) { mut c =>
+        let attrs = c.gl[0].state.settings
+        let w = c.surface.w
+        let h = c.surface.h
+        let saved: Map<u64,js.Value> = Map.new()
+        for i in 0..GL_EXTS.len() {
+            let key = gl_key(255,i.to_u32())
+            if c.gl[0].objects.lookup(key) is .Some(v) { saved.insert(key,v) }
+        }
+        c.gl[0].objects = move saved
+        c.gl[0].state = webgl.Context.new(attrs,w,h)
+        c.surface = raster.Canvas.new(w,h)
+        if !attrs.alpha {
+            c.surface.fill_rect(base.Rect { x:0.0,y:0.0,w:w.to_f32(),h:h.to_f32() },base.BLACK)
+        }
+    }
+    let _ = fire_event(mut rt,owner,"webglcontextrestored",false,false,false)
+}

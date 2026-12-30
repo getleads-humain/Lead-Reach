@@ -1,0 +1,22 @@
+namespace paint
+
+test "print background policy applies after lowering, not to the underlying styles" {
+    let d = dom.Document.new()
+    let root = d.create_element("html")
+    d.append(d.root,root)
+    for extra in ["", "print-color-adjust:exact"] {
+        let n = d.create_element("div")
+        d.append(root,n)
+        d.set_attr(n,base.atom.STYLE,"height:20px;background:linear-gradient(red,blue);$extra")
+    }
+    let db = fonts.FontDb.new()
+    let engine = css.Engine.new(css.Media { print:true })
+    let st = engine.style_all(mut d)
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:100.0,h:50.0 } })
+    for all in [false,true] {
+        let list = print_list(tree,d,st,mut db,Images.new(),rect(0.0,0.0,100.0,50.0),all)
+        let count: u32 = 0
+        for op in list { if op is .Fill(_,_,.Linear { .. }) { count += 1 } }
+        assert count == (if all { 2 } else { 1 })
+    }
+}

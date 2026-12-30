@@ -1,0 +1,567 @@
+/// The part of a computed style layout reads, copied once per distinct style into a small `Copy`
+/// record, and the working state of one layout run.
+namespace layout
+
+@derive(Copy, Eq)
+pub struct LStyle {
+    /// Start and end trim bits, plus the metric to use at each edge.
+    pub trim:u8 = 0
+    pub ua_margin_top: bool = false
+    pub ua_margin_bottom: bool = false
+    pub style: u32
+    /// Index into `Ctx.ts`.
+    pub text: u32
+    pub display: css.Display = .Block
+    pub position: css.Position = .Static
+    pub float: css.Float = .None
+    pub clear: css.Clear = .None
+    pub overflow_x: css.Overflow = .Visible
+    pub overflow_y: css.Overflow = .Visible
+    pub border_box: bool = false
+    pub width: css.Dim = .Auto
+    pub height: css.Dim = .Auto
+    pub min_width: css.Dim = .Auto
+    pub min_height: css.Dim = .Auto
+    pub max_width: css.Dim = .None
+    pub max_height: css.Dim = .None
+    pub aspect: f32 = 0.0
+    pub aspect_auto: bool = false
+    pub margin: [css.LenAuto; 4] = [css.LenAuto.Len(css.Len.Px(0.0)); 4]
+    pub padding: [css.Len; 4] = [css.Len.Px(0.0); 4]
+    pub inset: [css.LenAuto; 4] = [css.LenAuto.Auto; 4]
+    pub border: [f32; 4] = [0.0; 4]
+    pub valign: css.VerticalAlign = .Baseline
+    pub ellipsis: bool = false
+    pub line_clamp: u32 = 0
+    pub standard_clamp:bool = false
+    /// Inline before it was blockified: decides the static position.
+    pub was_inline: bool = false
+    pub bidi: css.UnicodeBidi = .Normal
+    pub transformed: bool = false
+    /// `transformed` only because of its `filter`, which on the root element catches no fixed boxes.
+    pub only_filtered: bool = false
+    pub table_fixed: bool = false
+    pub flex_direction: css.FlexDirection = .Row
+    pub flex_wrap: css.FlexWrap = .NoWrap
+    pub grow: f32 = 0.0
+    pub shrink: f32 = 1.0
+    pub basis: css.Dim = .Auto
+    pub order: i32 = 0
+    pub justify_content: css.Align = .Normal
+    pub align_content: css.Align = .Normal
+    pub align_items: css.Align = .Normal
+    pub align_self: css.Align = .Auto
+    pub justify_items: css.Align = .Normal
+    pub justify_self: css.Align = .Auto
+    /// `css.ComputedStyle.safe`.
+    pub safe: u8 = 0
+    pub row_gap: css.Dim = .Auto
+    pub column_gap: css.Dim = .Auto
+    pub column: (css.GridLine, css.GridLine) = auto_lines()
+    pub row: (css.GridLine, css.GridLine) = auto_lines()
+    pub column_count: u32 = 0
+    pub column_width: css.Dim = .Auto
+    pub column_rule: f32 = 0.0
+    pub span_all: bool = false
+    pub contain: u8 = 0
+    /// `content-visibility: auto`: its contents don't count while it is far from what shows.
+    pub sleeps: bool = false
+    /// What the contents are taken to measure when they don't count.
+    pub room: base.Size = base.Size { w: 0.0, h: 0.0 }
+    pub clone: bool = false
+    /// Some side of margin or padding is a percentage, so the containing width matters.
+    pub pct_edges: bool = false
+    // Cached physical edges for the common width-independent case.
+    priv margins_px: base.Edges = base.Edges { t:0.0,r:0.0,b:0.0,l:0.0 }
+    priv padding_px: base.Edges = base.Edges { t:0.0,r:0.0,b:0.0,l:0.0 }
+    /// `height`, `min-height` or `max-height` depends on the containing height.
+    pub pct_height: bool = false
+}
+
+/// Text properties of one `css.TextStyle`, with its font already looked up.
+@derive(Copy, Eq)
+pub struct TStyle {
+    pub ready: bool = false
+    pub face: fonts.FaceId = fonts.FaceId { ix: 0 }
+    pub size: f32 = 16.0
+    /// Whole pixels, as Chrome rounds them.
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    pub x_height: f32 = 0.0
+    pub cap_height: f32 = 0.0
+    pub zero: f32 = 0.0
+    pub space: f32 = 0.0
+    pub hyphen: f32 = 0.0
+    /// Used line height, `normal` resolved.
+    pub line_height: f32 = 0.0
+    pub normal_lh: bool = true
+    /// Full-width punctuation may lose its empty half.
+    pub trims: bool = true
+    pub letter: f32 = 0.0
+    pub word: f32 = 0.0
+    pub align: css.TextAlign = .Start
+    pub align_last: css.TextAlign = .Start
+    pub indent: css.Len = .Px(0.0)
+    pub transform: css.TextTransform = .None
+    /// `unorm.case_language` of the text.
+    pub casing: u8 = 0
+    pub ws: css.WhiteSpace = .Normal
+    pub balance: bool = false
+    pub pretty: bool = false
+    pub word_break: css.WordBreak = .Normal
+    pub overflow_wrap: css.OverflowWrap = .Normal
+    pub tab: f32 = 8.0
+    pub tab_px: bool = false
+    pub ruby_apart: bool = false
+    pub rtl: bool = false
+    pub mode: css.WritingMode = .HorizontalTb
+    pub collapse_borders: bool = false
+    pub spacing: base.Size = base.Size { w: 0.0, h: 0.0 }
+    pub caption_bottom: bool = false
+    pub hidden: bool = false
+    pub collapsed: bool = false
+    pub list_inside: bool = false
+    /// Room for emphasis marks above and below the letters.
+    pub mark_over: f32 = 0.0
+    pub mark_under: f32 = 0.0
+}
+
+/// `Work.flags`.
+/// The box holds an inline formatting context.
+pub const W_INLINE: u32 = 1
+/// Absolutely positioned or fixed.
+pub const W_OOF: u32 = 2
+pub const W_FLOAT: u32 = 4
+/// Lays its contents out on its own: floats and margins don't cross its edge.
+pub const W_ROOT: u32 = 8
+/// Collapsible white space and nothing else.
+pub const W_SPACE: u32 = 16
+/// An inline box with a block-level box somewhere inside.
+pub const W_HAS_BLOCK: u32 = 32
+pub const W_MARKER_OUT: u32 = 64
+pub const W_ANON: u32 = 128
+/// `y` was made relative to the parent when it was placed.
+pub const W_Y_DONE: u32 = 256
+pub const W_BUTTON: u32 = 512
+/// The resolved half-borders of this table or cell are already in the tree.
+pub const W_COLLAPSED: u32 = 1024
+/// `<br clear>` or a box taken out of layout (a collapsed column's cell).
+pub const W_GONE: u32 = 2048
+pub const W_FIELDSET: u32 = 4096
+pub const W_LEGEND: u32 = 8192
+pub const W_BODY: u32 = 16384
+pub const W_ROOT_ELEMENT: u32 = 32768
+/// A scroll container with `overflow: visible` propagated away to the viewport.
+pub const W_VIEWPORT_OVERFLOW: u32 = 65536
+pub const W_IMAGE: u32 = 131072
+pub const W_SCROLLER_TEXT: u32 = 262144
+pub const W_SPLIT: u32 = 524288
+priv const W_RUBY: u32 = 1048576
+priv const W_ANNOTATION: u32 = 2097152
+priv const W_UPRIGHT: u32 = 4194304
+priv const W_LISTBOX: u32 = 268435456
+priv const W_SWATCH: u32 = 134217728
+priv const W_TICK: u32 = 8388608
+/// An inline image without a decoded header, displaying nonempty alternative text.
+pub const W_ALT: u32 = 16777216
+/// It has neither `alt` nor `title`: the icon alone, a box with sizes, also in a line.
+priv const W_TITLE: u32 = 1073741824
+/// Broken image with an empty or omitted label. Its inline fallback
+/// can have a 16px icon but does not have an alt-text baseline.
+priv const W_FALLBACK: u32 = 2147483648
+/// Atomic form controls use intrinsic sizes but stretch like ordinary grid items.
+priv const W_FIELD: u32 = 536870912
+
+/// Sizes a box had under some constraints, so that asking again is free.
+@derive(Copy)
+pub struct Cached {
+    pub w: f32, pub h: f32, pub cw: f32, pub ch: f32, pub def: bool, pub out: f32, pub content: f32 = 0.0
+    /// Measured as if the box's own height were auto.
+    pub loose: bool = false
+}
+
+/// One of a box's earlier sizes, and where the one before it is in `Ctx.history`.
+@derive(Copy)
+pub struct Remembered { pub size: Cached, pub next: u32 }
+
+/// Layout's own state for a box, beside its public `LBox`.
+@derive(Copy)
+pub struct Work {
+    pub ls: u32
+    pub flags: u32 = 0
+    pub depth: u32 = 0
+    /// Index into `Ctx.ifcs`.
+    pub ifc: u32 = NONE
+    pub clamp_at:u32 = 0
+    /// Intrinsic content widths; NaN until asked for.
+    pub min_w: f32 = std.f32.NAN
+    pub max_w: f32 = std.f32.NAN
+    /// Containing block for absolute positioning, when out of flow.
+    pub cb: u32 = NONE
+    /// Where the box would have been in flow, relative to its parent's border box, and which edge
+    /// of its margin box goes there: 0 start, 1 centre, 2 end.
+    pub sx: f32 = 0.0
+    pub sy: f32 = 0.0
+    pub ex: u8 = 0
+    pub ey: u8 = 0
+    /// 1 for a marker drawn as a shape: disc, circle or square. 2 for a disclosure triangle.
+    /// YIELDS for a replaced box that gives up its percentage width in a narrow flex row: `svg`, form fields and the like.
+    /// SOLID for a picture that failed and has both sides given.
+    priv sign: u8 = 0
+    /// Relative offset already added to `x` and `y`.
+    pub rx: f32 = 0.0
+    pub ry: f32 = 0.0
+    /// Index into Ctx.measures, allocated only for independent boxes.
+    pub measure:u32 = NONE
+    /// Previous constraints only exist if we actually lay this box out
+    /// twice. Text nodes and the common one-pass case need no history.
+    pub history:u32 = NONE
+    /// Natural size of replaced content: 0 for a side it hasn't, and the ratio.
+    pub nat: Replaced = Replaced { w: 0.0, h: 0.0, ratio: 0.0 }
+    /// Generated text of a box without a text node: an index into `Builder.texts`.
+    pub src: u32 = NONE
+    /// Whose style a box without an element of its own shows: text, generated content, wrappers.
+    priv by: u32 = NONE
+    priv by_pseudo: css.Pseudo = .None
+}
+
+priv const YIELDS: u8 = 4
+priv const SOLID: u8 = 5
+
+/// Everything one run of layout works on. Functions take it `mut` and name boxes by index.
+pub struct Ctx {
+    priv start:u32 = 0
+    /// The box layout_box is about to measure without its own height, see content_at.
+    priv loose:u32 = NONE
+    /// Work.by of the boxes being made.
+    priv by:u32 = NONE
+    priv by_pseudo:css.Pseudo = .None
+    priv loans:Vec<(u32,u32)> = []
+    priv prefix:Vec<Prefix> = []
+    priv previous:Vec<Retained> = []
+    /// Keep this solve's inputs for the next one.
+    priv keep:bool = false
+    /// The rest of the last tree, until preparation is over.
+    priv old:Vec<Tree> = []
+    /// By text style: 1 when its fonts are those of the last solve, 2 when they may not be.
+    priv settled:Vec<u8> = []
+    /// Contexts of the last solve by its box, and how many came over whole and in order.
+    priv old_ifcs:Vec<u32> = []
+    priv taken:u64 = 0
+    priv sources:Sources = Sources {}
+    /// By text style: a style of the last solve known to be the same.
+    priv text_pairs:Vec<u32> = []
+    /// Text styles that are in every way those of the same number in the last solve.
+    priv text_whole:Vec<bool> = []
+    /// Continuing an earlier solve, see resume.blood.
+    priv resuming:bool = false
+    priv shared:Shared = Shared {}
+    priv live:u64 = 0
+    /// By run: where in Tree.runs its glyphs are.
+    priv loan_of:Vec<u32> = []
+    /// Inline contexts with new lines, and those whose glyphs came back.
+    priv laid:Vec<u32> = []
+    priv returned:Vec<u32> = []
+    priv widened:Vec<Widened> = []
+    /// A resumed solve came to something it can't promise to repeat.
+    priv unsure:bool = false
+    /// Boxes asked under more constraints than `history` keeps.
+    priv forgetful:Set<u32> = Set.new()
+    /// Making parts of the box tree again, see splice.blood. Boxes before `start` are old.
+    priv splicing:bool = false
+    priv broken:Set<u32> = Set.new()
+    priv kept:Set<u32> = Set.new()
+    priv dead:u64 = 0
+    /// Generated text by Work.src: kept boxes may have to be prepared again.
+    priv gen_texts:Vec<str> = []
+    priv live_text:u64 = 0
+    priv old_grids:u64 = 0
+    priv counted:bool = false
+    /// Boxes for what closed <details> hide.
+    priv gones:Vec<u32> = []
+    /// A buried box took part in counting.
+    priv renumber:bool = false
+    /// Margin and padding of boxes that were only measured since.
+    priv probed:Map<u32,(base.Edges,base.Edges)> = Map.new()
+    priv why:str = ""
+    /// What each of `oof` was relative to before it was placed.
+    priv origins:Vec<u32> = []
+    priv leaves:Leaves = Leaves {}
+    pub max_boxes: u64
+    pub scale:f32 = 1.0
+    pub t: Tree
+    pub w: Vec<Work>
+    pub measures:Vec<Cached> = []
+    pub history:Vec<Remembered> = []
+    /// Boxes laid out so far, again counted again. See `Ctx.spent`.
+    pub work:u64 = 0
+    /// The place of each box in `t.grids`.
+    pub tracked:Map<u32,u32> = Map.new()
+    pub ls: Vec<LStyle>
+    /// By `Styles.pool` index: index into `ls`, or `NONE`.
+    pub ls_of: Vec<u32>
+    /// Anonymous styles by `Styles.texts` index and display.
+    pub anon: Map<(u32, u8), u32>
+    pub ts: Vec<TStyle>
+    pub exprs: css.Styles
+    pub quirks: bool
+    pub quirky_lines: bool
+    pub ifcs: Vec<Ifc>
+    pub items: Vec<Item>
+    pub segs: Vec<Seg>
+    /// Shaped text of whole items; fragments copy their part when layout is done.
+    pub runs: Vec<fonts.Run>
+    pub cuts: Vec<Cut>
+    /// Out-of-flow boxes in tree order.
+    pub oof: Vec<u32>
+    pub sticky: Vec<u32>
+    pub flex: Vec<FlexItem>
+    /// Styles made for first lines, numbered after the page's, by first-line style, block and own style.
+    priv line_texts: Vec<css.TextStyle> = []
+    priv line_styles: Map<(u32,u32,u32),u32> = Map.new()
+    /// The first-line style and its block's text style while such a line is prepared or placed.
+    priv leading: Leading = Leading {}
+    /// Requested (rows, columns) only for cells whose published spans were
+    /// clipped to their row group or the track limit in an earlier solve.
+    priv clipped_spans: Map<u32,(u32,u32)> = Map.new()
+    priv measured_tables: Map<u32,Table> = Map.new()
+    /// The widest content of tables that ask less of their container: see `table_widest`.
+    priv wide_tables: Map<u32,f32> = Map.new()
+    /// Heights that flex containers out of flow got from their place, for shares inside them.
+    priv placed_heights: Map<u32,f32> = Map.new()
+    /// Vertical boxes: shortest and longest line, and how far they reach across at one length.
+    priv line_spans: Map<u32,(f32,f32)> = Map.new()
+    /// What stands for the pictures that didn't come.
+    priv alts: Map<u32,AltWords> = Map.new()
+    priv reaches: Map<(u32,u32),f32> = Map.new()
+    pub grids: Vec<css.GridStyle>
+    pub grid_of: Map<u32, u32>
+    pub grid_alias: Map<(base.Atom,bool),base.Atom> = Map.new()
+    /// Physical widths of orthogonal items by box and fixed grid row extent.
+    pub orthogonal_widths: Map<(u32,u32),f32> = Map.new()
+    pub grid_area: Map<u32,base.Rect> = Map.new()
+    pub subgrid: Map<u32,InheritedTracks> = Map.new()
+    pub pieces: Vec<Piece>
+    pub ibs: Vec<InlineBox>
+    /// Lines of the contexts being laid out, innermost last, and their open inline boxes.
+    pub line_stack: Vec<Line>
+    pub open: Vec<u32>
+    pub order: Vec<(i32, u32)>
+}
+
+@inline
+pub fn Ctx.st(c: Ctx, b: u32) -> view LStyle { c.ls[c.w[b].ls] }
+
+@inline
+pub fn Ctx.tx(c: Ctx, b: u32) -> view TStyle { c.ts[c.ls[c.w[b].ls].text] }
+
+@inline
+pub fn Ctx.has(c: Ctx, b: u32, flag: u32) -> bool { c.w[b].flags & flag != 0 }
+
+/// `l` in px. NaN when it needs a percentage base and `whole` is NaN (indefinite).
+@inline
+pub fn Ctx.len(c: Ctx, l: css.Len, whole: f32) -> f32 {
+    match l {
+        .Px(p) => p
+        .Pct(p) => whole * p / 100.0
+        .Calc { px, pct } => px + whole * pct / 100.0
+        .Expr(_) => c.exprs.resolve(l, whole)
+    }
+}
+
+/// A plain length or percentage in px, NaN for every keyword.
+@inline
+pub fn Ctx.dim(c: Ctx, d: css.Dim, whole: f32) -> f32 {
+    match d {
+        .Len(l) => c.len(l, whole)
+        _ => std.f32.NAN
+    }
+}
+
+pub fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+pub fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+/// `v`, or `other` when `v` is NaN.
+@inline
+pub fn or_else(v: f32, other: f32) -> f32 { if v.is_nan() { other } else { v } }
+
+/// `x` when it's an ordinary number, else 0; and never so big that sums lose their meaning.
+pub fn sane(x: f32) -> f32 {
+    if x.is_nan() { return 0.0 }
+    if x > 33_554_428.0 { return 33_554_428.0 }
+    if x < -33_554_428.0 { return -33_554_428.0 }
+    x
+}
+
+/// A length as Chrome lays it out: whole 64ths of a px, cut towards zero. What misses a whole one only by
+/// the rounding before it counts as that: single precision, or an easing kept as text with six digits
+/// (an animation's 299.9998).
+priv fn in_units(x: f32) -> f32 {
+    let v = x * 64.0
+    let near = v.round()
+    (if (v - near).abs() < 0.03 { near } else if v < 0.0 { v.ceil() } else { v.floor() }) / 64.0
+}
+
+priv fn is_pct(l: css.Len) -> bool { l is .Pct(_) | .Calc { .. } | .Expr(_) }
+priv fn dim_pct(d: css.Dim) -> bool { d is .Len(l) && is_pct(l) }
+priv fn auto_pct(d: css.LenAuto) -> bool { d is .Len(l) && is_pct(l) }
+
+/// Match paint's device-pixel border widths before measuring any
+/// ancestors. Transparent sides still reserve space and join the others.
+priv fn side_width(b:css.BorderSide,scale:f32) -> f32 {
+    if b.style is .None | .Hidden || !(b.width > 0.0) { return 0.0 }
+    fmax(1.0,(sane(b.width) * scale).floor()) / scale
+}
+
+/// The layout style for pool entry `i`, made on first use.
+/// Whether the contents have no say in the size of a box: by its style, or because they are skipped.
+pub fn Ctx.contained(c: Ctx, b: u32) -> bool {
+    let l = c.st(b)
+    l.contain & 1 != 0 || l.sleeps && !c.t.all_awake && c.t.boxes[b].pseudo is .None && c.t.boxes[b].node.is_some() && !c.t.awake.contains(c.t.boxes[b].node.ix)
+}
+
+pub fn Ctx.style_of(mut c: Ctx, s: css.Styles, i: u32) -> u32 {
+    if c.ls_of[i] != NONE { return c.ls_of[i] }
+    let p: view css.ComputedStyle = s.pool[i]
+    let l = LStyle {
+        trim: text_trim(s,i)
+        ua_margin_top: c.quirks && i < s.resolved.len() && s.resolved[i].ua_margin_top
+        ua_margin_bottom: c.quirks && i < s.resolved.len() && s.resolved[i].ua_margin_bottom
+        style: i, text: p.text, display: p.display, position: p.position, float: p.float, clear: p.clear
+        overflow_x: p.overflow_x, overflow_y: p.overflow_y, border_box: p.box_sizing is .BorderBox
+        width: p.width, height: p.height, min_width: p.min_width, min_height: p.min_height
+        max_width: p.max_width, max_height: p.max_height
+        aspect: fmax(sane(p.aspect_ratio), 0.0), aspect_auto: p.aspect_auto
+        margin: p.margin, padding: p.padding, inset: p.inset
+        border: [side_width(p.border[0],c.scale), side_width(p.border[1],c.scale), side_width(p.border[2],c.scale), side_width(p.border[3],c.scale)]
+        valign: p.vertical_align, ellipsis: p.text_overflow_ellipsis, line_clamp: p.line_clamp, standard_clamp:p.standard_clamp, was_inline: is_inline_display(p.display_original), bidi: p.unicode_bidi
+        only_filtered: !p.filters.is_empty() && p.transform.is_empty() && p.backdrop_filters.is_empty() && !p.will_change_contains
+        transformed: !p.transform.is_empty() || !p.filters.is_empty() || !p.backdrop_filters.is_empty() || p.will_change_contains
+        table_fixed: p.table_layout_fixed
+        flex_direction: p.flex_direction, flex_wrap: p.flex_wrap, grow: fmax(sane(p.flex_grow), 0.0), shrink: fmax(sane(p.flex_shrink), 0.0)
+        basis: p.flex_basis, order: p.order
+        justify_content: p.justify_content, align_content: p.align_content, align_items: p.align_items
+        align_self: p.align_self, justify_items: p.justify_items, justify_self: p.justify_self, safe: p.safe
+        row_gap: p.row_gap, column_gap: p.column_gap, column: p.grid_column, row: p.grid_row
+        column_count: p.column_count, column_width: p.column_width, column_rule: side_width(p.column_rule,c.scale), span_all: p.column_span_all
+        // A size container is measured without its contents, or queries about its size would chase each other.
+        contain: p.contain | (if p.container_type == 2 { 17 } else if p.container_type == 1 { 16 } else { 0 }), clone: p.decoration_clone
+        sleeps: p.content_visibility_auto, room: if p.contain & 1 != 0 || p.container_type == 2 || p.content_visibility_auto { css.contained_size(s,i) } else { base.Size { w: 0.0, h: 0.0 } }
+    }
+    // A box floats or is positioned, not both.
+    if l.position is .Absolute | .Fixed { l.float = .None }
+    for k in 0..4 {
+        if auto_pct(l.margin[k]) || is_pct(l.padding[k]) { l.pct_edges = true }
+    }
+    if !l.pct_edges {
+        let edges = resolve_edges(c,l,0.0)
+        l.margins_px = edges.0
+        l.padding_px = edges.1
+    }
+    l.pct_height = dim_pct(l.height) || dim_pct(l.min_height) || dim_pct(l.max_height) ||
+        l.height is .Stretch || l.min_height is .Stretch || l.max_height is .Stretch
+    let at = c.ls.len().to_u32()
+    c.ls.push(l)
+    if p.grid is .Some(g) && !g.is_empty() {
+        c.grid_of.insert(at,c.grids.len().to_u32())
+        c.grids.push(g.get())
+    }
+    c.ls_of[i] = at
+    at
+}
+
+/// The style of an anonymous box: initial values, with the inherited text style `text`.
+pub fn Ctx.anon_style(mut c: Ctx, text: u32, style: u32, display: css.Display) -> u32 {
+    let tag: u8 = match display {
+        .Inline => 1
+        .Table => 2
+        .InlineTable => 3
+        .TableRow => 4
+        .TableCell => 5
+        .TableRowGroup => 6
+        .FlowRoot => 7
+        _ => 0
+    }
+    if c.anon.get_view((text, tag)) is .Some(i) { return i.to_owned() }
+    let at = c.ls.len().to_u32()
+    c.ls.push(LStyle { style, text, display })
+    c.anon.insert((text, tag), at)
+    at
+}
+
+priv fn resolve_edges(c: Ctx, l: LStyle, whole: f32) -> (base.Edges,base.Edges) {
+    let m: [f32; 4] = [0.0; 4]
+    let p: [f32; 4] = [0.0; 4]
+    for k in 0..4 {
+        m[k] = match l.margin[k] {
+            .Auto => 0.0
+            .Len(l) => sane(c.len(l, whole))
+        }
+        // Resolve physical edges in fixed point before they accumulate.
+        let units = m[k] * 64.0
+        m[k] = (if units < 0.0 { units.ceil() } else { units.floor() }) / 64.0
+        p[k] = (fmax(sane(c.len(l.padding[k], whole)), 0.0) * 64.0).floor() / 64.0
+    }
+    (base.Edges { t:m[0],r:m[1],b:m[2],l:m[3] },base.Edges { t:p[0],r:p[1],b:p[2],l:p[3] })
+}
+
+/// Border, padding and margin of `b` against a containing width, written to the tree. Auto margins
+/// become 0; callers that share them out look at the style.
+pub fn Ctx.edges(mut c: Ctx, b: u32, cb_w: f32) {
+    let i = c.w[b].ls
+    let whole = or_else(cb_w, 0.0)
+    let bd = c.ls[i].border
+    if c.ls[i].pct_edges {
+        if c.resuming && !c.probed.is_empty() { let _ = c.probed.remove(b) }
+        let edges = resolve_edges(c,c.ls[i],whole)
+        c.t.boxes[b].margin = edges.0
+        c.t.boxes[b].padding = edges.1
+    } else {
+        c.t.boxes[b].margin = c.ls[i].margins_px
+        c.t.boxes[b].padding = c.ls[i].padding_px
+    }
+    if !c.has(b,W_COLLAPSED) { c.t.boxes[b].border = base.Edges { t: bd[0], r: bd[1], b: bd[2], l: bd[3] } }
+    else if c.t.boxes[b].kind is .Table { c.t.boxes[b].padding = base.Edges { t:0.0,r:0.0,b:0.0,l:0.0 } }
+    // The system's tick boxes and radio buttons (but not its sliders) have no edges, whatever the page asks for.
+    if c.has(b,W_TICK) && c.w[b].nat.w == c.w[b].nat.h {
+        c.t.boxes[b].padding = base.Edges { t:0.0,r:0.0,b:0.0,l:0.0 }
+        c.t.boxes[b].border = base.Edges { t:0.0,r:0.0,b:0.0,l:0.0 }
+    }
+}
+
+/// `edges` for measuring only. Percentages are taken of nothing then, and
+/// a box that a resumed solve needn't lay out again has to get its real
+/// margins and padding back.
+priv fn probe_edges(mut c:Ctx,b:u32,cb_w:f32) {
+    if c.resuming && c.st(b).pct_edges {
+        let x = c.t.boxes[b]
+        let old = c.probed.lookup(b) ?? (x.margin,x.padding)
+        c.edges(b,cb_w)
+        c.probed.insert(b,old)
+        return
+    }
+    c.edges(b,cb_w)
+}
+
+/// Border and padding, both sides.
+@inline
+pub fn Ctx.bp_x(c: Ctx, b: u32) -> f32 {
+    let x: view LBox = c.t.boxes[b]
+    x.border.l + x.border.r + x.padding.l + x.padding.r
+}
+
+@inline
+pub fn Ctx.bp_y(c: Ctx, b: u32) -> f32 {
+    let x: view LBox = c.t.boxes[b]
+    x.border.t + x.border.b + x.padding.t + x.padding.b
+}
+
+@inline
+pub fn Ctx.top_edge(c: Ctx, b: u32) -> f32 { c.t.boxes[b].border.t + c.t.boxes[b].padding.t }
+
+@inline
+pub fn Ctx.left_edge(c: Ctx, b: u32) -> f32 { c.t.boxes[b].border.l + c.t.boxes[b].gutter_l + c.t.boxes[b].padding.l }
+
+@inline
+pub fn Ctx.margin_auto(c: Ctx, b: u32, side: u64) -> bool { c.ls[c.w[b].ls].margin[side] is .Auto }
+priv fn auto_lines() -> (css.GridLine,css.GridLine) { (.Auto,.Auto) }

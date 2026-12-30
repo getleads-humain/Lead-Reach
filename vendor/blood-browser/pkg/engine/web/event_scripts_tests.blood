@@ -1,0 +1,52 @@
+namespace web
+
+test "events: invalid script errors interleave with rejection tasks queued between animation callbacks" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    var log='';
+    onunhandledrejection=e=>{e.preventDefault();log+='R'};
+    function insert(id){
+      let script=document.createElement('script');
+      script.src='';script.onerror=()=>log+=id;
+      document.body.appendChild(script)
+    }
+    requestAnimationFrame(()=>{log+='a';Promise.reject(1);insert(1)});
+    requestAnimationFrame(()=>{log+='b';insert(2)})
+    """)?
+    p.wait_for_function("log.length===5", 800)?
+    assert p.evaluate("log")? == "\"ab1R2\""
+}
+
+test "events: muted cross-origin scripts do not expose rejected values, even in later calls" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    let n = rt.host.doc.create_element("script")
+    rt.host.doc.url = "https://app.test/"
+    rt.host.view.scripts.items.push(Script { node: n, order: .Blocking, state: .Done, module: false, external: true, src: "", url: "https://cdn.test/script.js" })
+    eval_classic_script(mut rt, "function later(){Promise.reject(23)};later()", "https://cdn.test/script.js", 0)?
+    let _ = rt.eval_script("later();Promise.reject(10)", "local")?
+    assert rt.unhandled.len() == 1
+    assert rt.hidden(rt.unhandled[0], 1) == js.Value.int(10)
+}
+
+test "events: unqualified worker methods bind to the worker, including rejection reports" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    var seen='', src="importScripts('data:text/javascript,self.started=1');addEventListener('unhandledrejection',function(e){e.preventDefault();postMessage(started+e.reason)});Promise.reject(7)";
+    var w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));
+    w.onmessage=e=>seen=e.data;
+    """)?
+    p.wait_for_function("seen===8", 1500)?
+}
+
+test "events: secure pointer APIs are absent on nonlocal HTTP origins" {
+    let p = input_page("<div></div>")?
+    defer p.close()
+    let _ = p.set_content("<div></div>","http://example.test/")
+    assert p.evaluate("'getCoalescedEvents' in PointerEvent.prototype")? == "false"
+    let _ = p.set_content("<div></div>","https://example.test/")
+    assert p.evaluate("'getCoalescedEvents' in PointerEvent.prototype")? == "true"
+}

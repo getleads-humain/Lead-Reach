@@ -1,0 +1,115 @@
+/// Prioritized tasks: https://wicg.github.io/scheduling-apis/. Every task that is ready has a job in the page's
+/// queue, and each job runs the most urgent of those that are ready then.
+namespace web
+
+priv struct PriorityTask {
+    priv id: u32
+    priv promise: js.Root
+    /// Undefined for `yield`.
+    priv callback: js.Root
+    priv signal: js.Root
+    /// A fixed priority; without one it is the signal's of the moment.
+    priv priority: Option<TaskPriority> = .None
+    priv ready: bool = false
+}
+pub fn WindowOrWorkerGlobalScope_scheduler(mut rt: js.Runtime) -> Handle { add_scheduler(mut rt, Scheduler {}) }
+
+priv fn add_task(mut rt: js.Runtime, callback: js.Value, signal: js.Value, priority: Option<TaskPriority>, delay: u64) -> js.Value {
+    let promise = rt.new_promise()
+    let id = rt.host.platform.realm.next_task.wrapping_add(1)
+    rt.host.platform.realm.next_task = id
+    let task = PriorityTask { id, promise: rt.root(promise), callback: rt.root(callback), signal: rt.root(signal), priority, ready: delay == 0 }
+    rt.host.platform.realm.tasks.push(move task)
+    win_job(mut rt, 26, [js.Value.uint(id.to_u64())], std.num.min(delay, 0x7fff_ffff).to_u32())
+    promise
+}
+pub fn Scheduler_post_task(mut rt: js.Runtime, cb: js.Value, options: SchedulerPostTaskOptions) -> js.Value fails { js.Throw } {
+    let signal = if options.signal == NO_HANDLE { js.UNDEFINED } else { AbortSignal_throw_if_aborted(rt, options.signal)?; wrap_abort_signal(mut rt, options.signal) }
+    add_task(mut rt, cb, signal, options.priority, options.delay)
+}
+pub fn Scheduler_yield(mut rt: js.Runtime) -> js.Value { add_task(mut rt, js.UNDEFINED, js.UNDEFINED, .None, 0) }
+
+/// Lower goes first. What goes on after `yield` comes before new tasks of its priority.
+priv fn task_rank(rt: js.Runtime, t: PriorityTask) -> u32 {
+    let p = t.priority ?? {
+        let s = rt.rooted(t.signal)
+        if s.is_object() { rt.host.slots.abort_signal.at[unwrap(rt, s).ix].priority } else { TaskPriority.UserVisible }
+    }
+    let rank: u32 = match p { .UserBlocking => 1, .UserVisible => 3, .Background => 5 }
+    if rt.rooted(t.callback).is_undefined() { rank - 1 } else { rank }
+}
+priv fn task_turn(mut rt: js.Runtime, id: u32) fails { js.Throw } {
+    let best: Option<u64> = .None
+    let low: u32 = 99
+    for i in 0..rt.host.platform.realm.tasks.len() {
+        if rt.host.platform.realm.tasks[i].id == id { rt.host.platform.realm.tasks[i].ready = true }
+        if !rt.host.platform.realm.tasks[i].ready { continue }
+        let rank = task_rank(rt, rt.host.platform.realm.tasks[i])
+        if rank < low { low = rank; best = .Some(i) }
+    }
+    let .Some(i) = best else { return }
+    let signal = rt.rooted(rt.host.platform.realm.tasks[i].signal)
+    let (promise, callback) = take_task(mut rt, i)
+    if callback.is_undefined() { rt.resolve(promise, callback); return }
+    let v = rt.call(callback, js.UNDEFINED, []) catch { js.Throw { v } => { rt.reject(promise, v); return } }
+    // Aborted by the task itself.
+    if signal.is_object() {
+        let h = Handle { ix: unwrap(rt, signal).ix }
+        if AbortSignal_aborted(rt, h) { let reason = AbortSignal_reason(rt, h); rt.reject(promise, reason); return }
+    }
+    rt.resolve(promise, v)
+}
+priv fn take_task(mut rt: js.Runtime, i: u64) -> (js.Value, js.Value) {
+    let t = rt.host.platform.realm.tasks.remove(i) catch { _ => return (js.UNDEFINED, js.UNDEFINED) }
+    let out = (rt.rooted(t.promise), rt.rooted(t.callback))
+    rt.unroot(t.promise)
+    rt.unroot(t.callback)
+    rt.unroot(t.signal)
+    out
+}
+priv fn tasks_aborted(mut rt: js.Runtime, signal: js.Value) {
+    let i = rt.host.platform.realm.tasks.len()
+    while i != 0 {
+        i -= 1
+        if rt.rooted(rt.host.platform.realm.tasks[i].signal) != signal { continue }
+        let reason = AbortSignal_reason(rt, Handle { ix: unwrap(rt, signal).ix })
+        let t = take_task(mut rt, i)
+        rt.reject(t.0, reason)
+    }
+}
+
+// -- TaskController and its signal. They are kept with AbortController and AbortSignal, whose classes they extend --
+pub fn TaskController_new(mut rt: js.Runtime, init: TaskControllerInit) -> Handle {
+    let h = rt.host.slots.abort_signal.add(AbortSignal { priority: init.priority }, CLS_TASK_SIGNAL)
+    let signal = wrap_abort_signal(mut rt, h)
+    rt.host.slots.abort_controller.add(AbortController { signal }, CLS_TASK_CONTROLLER)
+}
+pub fn TaskController_set_priority(mut rt: js.Runtime, this: Handle, priority: TaskPriority) fails { js.Throw } {
+    let r = unwrap(rt, AbortController_signal(rt, this))
+    if rt.host.slots.abort_signal.at[r.ix].changing { fail win_error(mut rt, "NotAllowedError", "Failed to execute 'setPriority' on 'TaskController': Cannot change priority when a prioritychange event is in progress.") }
+    let old = rt.host.slots.abort_signal.at[r.ix].priority
+    if old == priority { return }
+    rt.host.slots.abort_signal.at[r.ix].priority = priority
+    let h = TaskPriorityChangeEvent_new(mut rt, "prioritychange", TaskPriorityChangeEventInit { previous_priority: old })
+    rt.host.slots.abort_signal.at[r.ix].changing = true
+    let _ = dispatch_event(mut rt, r, h, true)
+    rt.host.slots.abort_signal.at[r.ix].changing = false
+}
+pub fn TaskSignal_priority(rt: js.Runtime, this: Handle) -> TaskPriority { rt.host.slots.abort_signal.at[this.ix].priority }
+/// The priority of another signal is taken as it is now; it doesn't follow that signal later.
+pub fn TaskSignal_any(mut rt: js.Runtime, signals: Vec<Handle>, init: TaskSignalAnyInit) -> Handle fails { js.Throw } {
+    let priority: TaskPriority = .UserVisible
+    if init.priority.is_object() && unwrap(rt, init.priority).cls == CLS_TASK_SIGNAL { priority = rt.host.slots.abort_signal.at[unwrap(rt, init.priority).ix].priority }
+    else if !init.priority.is_undefined() { priority = TaskPriority.from_js(mut rt, init.priority)? }
+    let h = AbortSignal_any(mut rt, signals)
+    rt.host.slots.abort_signal.cls[h.ix] = CLS_TASK_SIGNAL
+    rt.host.slots.abort_signal.at[h.ix].priority = priority
+    h
+}
+pub fn TaskPriorityChangeEvent_new(mut rt: js.Runtime, name: str, init: TaskPriorityChangeEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_TASK_PRIORITY_CHANGE_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn TaskPriorityChangeEvent_previous_priority(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "previousPriority", js.EMPTY_STRING) }

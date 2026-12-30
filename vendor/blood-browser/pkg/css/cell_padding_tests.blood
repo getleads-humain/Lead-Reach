@@ -1,0 +1,20 @@
+namespace css
+
+test "cellpadding overrides native cell padding but not author declarations" {
+    let d = dom.Document.new()
+    let outer = d.create_element("table")
+    d.append(d.root,outer)
+    let e = Engine.new(Media {})
+    let at = outer
+    for name in ["table","tbody","tr","td"] {
+        let n = d.create_element(name)
+        d.append(at,n)
+        if name == "table" { d.set_attr(n,base.atom.CELLPADDING,"0") }
+        at = n
+    }
+    d.set_attr(outer,base.atom.CELLPADDING,"8")
+    d.set_attr(at,base.atom.STYLE,"padding-left:12px")
+    let s = e.style_all(mut d)
+    let cell = s.pool[s.of_node[at.ix]]
+    assert cell.padding[0] == Len.Px(0.0) && cell.padding[3] == Len.Px(12.0)
+}

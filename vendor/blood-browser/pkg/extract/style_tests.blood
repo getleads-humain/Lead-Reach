@@ -1,0 +1,232 @@
+namespace extract
+
+test "computed visibility, block overrides and pre-line do not leak across siblings" {
+    let d = page("<body>A<span id=gone>no</span><div id=mute>hidden<span>yes</span></div><span id=pre>B  C\nD</span><div>E</div>")
+    let s = styled(mut d, "#gone { display:none } div { display:inline } #mute { visibility:hidden } #mute span { visibility:visible } #pre { display:block; white-space: pre-line }")
+    assert text(d, .Some(s), Options {}) == "Ayes\nB C\nD\nE"
+    assert markdown(d, .Some(s), Options {}) == "Ayes\n\nB C  \nD\n\nE\n"
+}
+
+test "checkbox reflects a live change, not just its default" {
+    let d = page("<ul><li><input type=checkbox checked>Go</ul>")
+    let n = d.find(d.root, base.atom.INPUT)
+    d.nodes[n.ix].flags = dom.F_CHECKED_DIRTY
+    assert markdown(d, .None, Options {}) == "- [ ] Go\n"
+}
+
+test "the UA sheet and author styles work with pre, hidden children and shadow roots" {
+    let d = page("<div><template shadowrootmode=open><p>Hi <slot></slot></p></template>there</div><pre>a<span class=gone>b</span>c</pre>")
+    let s = styled(mut d, ".gone {display:none}")
+    assert markdown(d, .Some(s), Options {}) == "Hi there\n\n```\nac\n```\n"
+    assert text(d, .Some(s), Options {}) == "Hi there\n\nac"
+}
+
+test "selector text respects hidden ancestors and computed case" {
+    let d = page("<div hidden><b>private</b></div><i style='text-transform: uppercase'>sale</i>")
+    let engine = css.Engine.new(css.Media {})
+    let s = engine.style_all(mut d)
+    assert select_styled(d, .Some(s), r#"{"hidden":"b","visible":"i"}"#) == r#"{"hidden":"","visible":"SALE"}"#
+}
+
+test "noscript is part of the page only without scripts" {
+    for scripts in [true, false] {
+        let d = html.parse("<style>div > *{display:block !important}</style><div><noscript><b>fallback</b></noscript><p>text</p></div>", html.Options { scripting: scripts })
+        let engine = css.Engine.new(css.Media { scripting: scripts })
+        engine.set_sheets([css.parse_sheet(d.text_content(d.find(d.root, base.atom.STYLE)), "")])
+        let s = engine.style_all(mut d)
+        assert markdown(d, .Some(s), Options {}).contains("fallback") == !scripts
+        assert text(d, .Some(s), Options {}).contains("fallback") == !scripts
+    }
+}
+
+test "a note loses its links back, and a citation set upright has no stars" {
+    let d = page("<p>Used widely<sup id=r1><a href='#n1'>[1]</a></sup> and well<sup id=r2><a href='#n2'>[2]</a></sup>.</p><ol><li id=n1><b><a href='#r1'>^</a></b> <cite>Smith, <i>Tests</i></cite></li><li id=n2><span>^ <a href='#r2'>a</a> <a href='#r2'>b</a></span> <cite class=up>Jones, <i>Pages</i>, <em>all</em></cite></li></ol>")
+    let s = styled(mut d, ".up { font-style:normal }")
+    let got = markdown(d, .Some(s), Options {})
+    assert got.contains("[^1]: *Smith, Tests*")
+    assert got.contains("[^2]: Jones, *Pages*, *all*")
+}
+
+test "a silent film that plays by itself is a background, any other is a link" {
+    let d = page("<p>A</p><video src=/a.mp4 autoplay muted loop></video><video src=/b.mp4 autoplay muted controls></video><video src=/c.mp4></video><video src=/d.mp4 muted loop playsinline></video><video src=/e.mp4 muted></video>")
+    let got = markdown(d, .None, Options { base_url: "https://x.test/" })
+    assert !got.contains("a.mp4") && !got.contains("d.mp4")
+    assert got.contains("https://x.test/b.mp4") && got.contains("https://x.test/c.mp4") && got.contains("https://x.test/e.mp4")
+}
+
+test "a long regular table stays one with a heading or a small table in a cell, an arrangement with headings doesn't" {
+    let rows = ""
+    for i in 0..9 { rows.push("<tr><td>Item $i<td>$i.50</tr>") }
+    let titled = page("<table><tr><td><h3>Fees</h3><td>Price</tr>$rows</table>")
+    assert markdown(titled, .None, Options {}).contains("| Item 3 | 3.50 |")
+    let frame = page("<table><tr><td><h3>News</h3>one<td>two</tr><tr><td>three<td>four</tr></table>")
+    assert !markdown(frame, .None, Options {}).contains("|")
+    let holds = page("<table class=l><tr><td>Fees<td><table><tr><td>in</table></tr>$rows</table>")
+    let engine = css.Engine.new(css.Media {})
+    engine.set_sheets([css.parse_sheet(".l td { border:1px solid }", "")])
+    let s = engine.style_all(mut holds)
+    assert markdown(holds, .Some(s), Options {}).contains("| Item 3 | 3.50 |")
+    assert !markdown(holds, .None, Options {}).contains("| Item 3 |")
+}
+
+test "a link that shows only an icon is called what screen readers hear, or by its address" {
+    let d = page("<p><a href=/cart><svg><path d='M0 0h9v9z'/></svg><span class=sr>Cart</span><span class=n>0</span></a> <a href=/account title='My account'><svg></svg><span class=sr>Account</span></a> <a href=https://www.example.com/shop?x=1><i class=f></i></a> <a href=/en/wish-list/><i class=f></i></a> <a href='tel:+3512'><svg></svg></a> <a href=/none><span class=sr>Skip</span></a> <a href=/word><svg></svg>Word <span class=sr>more</span></a> <a href=https://m.test/post aria-label='https://m.test/post - opens in a new tab'><svg></svg></a> <a class=social-facebook-f href=https://www.facebook.com/shop><span class=sr>Facebook-f</span><i class=f></i></a> <a href=https://example.org/shop/cart><svg><title>icon-cart</title></svg><span class=sr>icon-cart</span></a> <a href=/news aria-label=E-Paper><svg></svg></a> <a href=/laid-over aria-label='https://a.test/laid-over - opens in a new tab'></a></p>")
+    let engine = css.Engine.new(css.Media {})
+    engine.set_sheets([css.parse_sheet(".sr{position:absolute;width:1px;height:1px;overflow:hidden}.n{display:none}.f::before{content:'\\e001';font-family:Icons}", "")])
+    let s = engine.style_all(mut d)
+    let got = markdown(d, .Some(s), Options { base_url: "https://a.test/" })
+    for want in ["[Cart](https://a.test/cart)", "[My account](https://a.test/account)", "[example.com](https://www.example.com/shop?x=1)", "[wish-list](https://a.test/en/wish-list/)", "[+3512](tel:+3512)", "[Word](https://a.test/word)"] { if !got.contains(want) { assert got == want } }
+    assert !got.contains("/none") && got.contains("[m.test](https://m.test/post)") && got.contains("[facebook.com](https://www.facebook.com/shop)") && got.contains("[cart](https://example.org/shop/cart)") && got.contains("[E-Paper](") && !got.contains("laid-over") && !got.contains("new tab")
+}
+
+test "a short table without lines or colours is still a table when it reads as one, and layout when it holds more than words" {
+    for x in [("<tr><td>Monday</td><td>9 to 5</td></tr><tr><td>Tuesday</td><td>9 to 1</td></tr><tr><td>Sunday</td><td>closed</td></tr>", "td{padding:1px}", true),
+        ("<tr><td>Monday</td><td><p>9 to 5</p></td></tr><tr><td><b>Tuesday</b></td><td>9 to 1</td></tr>", "", true),
+        ("<tr><td><img src=a.png>Monday</td><td><img src=b.png>9 to 5</td></tr><tr><td><img src=c.png>x</td><td><img src=d.png>y</td></tr>", "", false),
+        ("<tr><td>Name</td><td><input></td></tr><tr><td>Mail</td><td><input></td></tr>", "", false),
+        ("<tr><td>Monday</td><td>1 Long Road<br>Town<br>Land<br>Phone 1</td></tr><tr><td>North<br>2 High Street<br>City<br>Land</td><td>3 Low Lane<br>Village<br>Shire<br>Land</td></tr>", "", false),
+        ("<tr><td><a href=/m>Monday</a></td><td><a href=/9>9 to 5</a></td></tr><tr><td><a href=/x>x</a></td><td><a href=/y>y</a></td></tr>", "", false),
+        ("<tr><td><a href=/m>Monday</a></td><td>9 to 5</td></tr><tr><td><a href=/x>Friday</a></td><td>closed</td></tr>", "", true),
+        ("<tr><td></td><td><h3>Monday</h3></td><td><h3>9 to 5</h3></td></tr><tr><td>Price</td><td>3</td><td>4</td></tr><tr><td>Size</td><td>L</td><td>XL</td></tr>", "", true),
+        ("<tr><td><h2>Monday</h2><p>One long text about it.</p><p>Another.</p><p>And more.</p></td><td><h2>9 to 5</h2><p>One</p><p>Two</p><p>Three</p></td></tr><tr><td><ul><li>a</ul></td><td><ul><li>b</ul></td></tr>", "", false),
+        ("<tr><td>Monday 9 to 5</td></tr><tr><td>only one column</td></tr>", "td{border:1px solid}", false),
+        ("<tr><th>Monday 9 to 5</th></tr><tr><td>only one column</td></tr>", "", false),
+        ("<tr><td>Monday</td><td>9 to 5</td></tr><tr><td>Lunch</td><td>LONG</td></tr><tr><td>Dinner</td><td>LONG</td></tr>", "", true),
+        ("<tr><td>Monday LONG</td><td>9 to 5</td></tr><tr><td>LONG</td><td>LONG</td></tr>", "", false),
+        ("<tr><td>Monday</td><td>9 to 5</td></tr><tr><td>x</td><td>y</td></tr>", "table{border-collapse:collapse} tr{border-bottom:1px solid}", true)] {
+        for open in ["<table>", "<table border=0 cellpadding=0 cellspacing=0>"] {
+        let d = page("$open${x.0.replace("LONG", "Whoever comes later than that finds the kitchen closed, as it has been for years, and has to be content with what the bar still offers, which on most evenings is more than one would think.")}</table>")
+        let s = styled(mut d, x.1)
+        let got = markdown(d, .Some(s), Options {})
+        if (got.contains("| 9 to 5 |") || got.contains("](https://example.org/9) |")) != x.2 { assert got == x.0 }
+        assert got.contains("Monday") || got.contains("Name")
+        }
+    }
+}
+
+test "a feed shown as text is a block of code, other text stays as it is" {
+    assert plain_markdown("# Read me\n\n*a* <b>") == "# Read me\n\n*a* <b>"
+    assert plain_markdown("\n<?xml version='1.0'?><rss>a_b_c</rss>\n") == "```xml\n<?xml version='1.0'?><rss>a_b_c</rss>\n```\n"
+    assert plain_markdown("<rss>````x````</rss>") == "`````xml\n<rss>````x````</rss>\n`````\n"
+}
+
+test "the parts of a formula stand apart in text, and its source isn't shown" {
+    let d = page("<p>x <math><semantics><mrow><mi>E</mi><mo>=</mo><msup><mi>c</mi><mn>2</mn></msup></mrow><annotation encoding='application/x-tex'>E=c^2</annotation></semantics></math> y</p>")
+    let s = styled(mut d, "")
+    assert text(d, .Some(s), Options {}) == "x\nE\n=\nc\n2\ny"
+    assert markdown(d, .Some(s), Options {}) == "x $$E=c^2$$ y\n"
+}
+
+test "a frame without room shows nothing and an advertisement says so itself; one with a least size is content" {
+    let d = page("<p>A</p><iframe src=https://a.test/sync width=90 height=90 style='width:0;height:0;border:0'></iframe><iframe src=https://a.test/data style='position:absolute;width:0px;height:0px'></iframe><iframe src=https://a.test/ad title=Advertisement width=468 height=60></iframe><iframe src=https://a.test/talk title=Comments style='width:1px !important;min-width:100% !important'></iframe><iframe src=https://a.test/map width=600 height=400></iframe>")
+    let s = styled(mut d, "")
+    let got = markdown(d, .Some(s), Options {})
+    assert !got.contains("/sync") && !got.contains("/data") && !got.contains("/ad)")
+    assert got.contains("[Comments](https://a.test/talk)") && got.contains("https://a.test/map")
+}
+
+test "an empty cell of a table that only places things doesn't part its neighbours" {
+    let row = "<tr><td><span>1.</span></td><td><center><a href=/vote><div class=arrow></div></a></center></td><td><span><a href=/story>A story</a> (example.org)</span></td></tr><tr><td colspan=2></td><td>12 points</td></tr><tr style=height:5px></tr>"
+    let d = page("<table border=0 cellpadding=0 cellspacing=0>$row$row</table>")
+    let s = styled(mut d, "")
+    let got = markdown(d, .Some(s), Options {})
+    assert got.contains("1\\. [A story](https://example.org/story) (example.org)") && got.contains("12 points")
+}
+
+test "the check marks of a comparison are read from their label, their name or their strokes" {
+    for (inside, want) in [("<svg class=cmp-check><path d='M1 1C2 2 3 3 4 4'/></svg>", "✓"), ("<svg><path d='M5 12.5l4.5 4.5L19 7'/></svg>", "✓"), ("<svg><polyline points='20 6 9 17 4 12'/></svg>", "✓"),
+        ("<svg><path d='M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z'/></svg>", "✓"), ("<svg><path d='M6 18L18 6M6 6l12 12'/></svg>", "✗"), ("<svg><line x1=18 y1=6 x2=6 y2=18 /><line x1=6 y1=6 x2=18 y2=18 /></svg>", "✗"),
+        ("<svg><path d='M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z'/></svg>", "✗"), ("<svg><use href='#icon-times'></use></svg>", "✗"), ("<span class=cmp-dash></span>", "–"),
+        ("<svg role=img aria-label='Up to 5 users'><path d='M1 1C2 2 3 3 4 4'/></svg>", "Up to 5 users"), ("<svg><path d='M1 1C2 2 3 3 4 4'/></svg>", "•"), ("<div class=checkout></div>", "")] {
+        let d = page("<table><tr><th>Plan</th><th>A</th><th>B</th></tr><tr><td>Support</td><td>$inside</td><td>mail</td></tr></table>")
+        let s = styled(mut d, "")
+        let got = markdown(d, .Some(s), Options {})
+        let row = if want.is_empty() { "| Support |  | mail |" } else { "| Support | $want | mail |" }
+        if !got.contains(row) { assert got == "$inside: $row" }
+    }
+}
+
+test "a card whose link says more than its name has the name as the link, and the rest as the title" {
+    let d = page("<ul><li><h3>Late bills</h3><a class=over href=/late aria-label='Write a reminder · Late bills'></a></li><li><span>Bills</span><a class=over href=/b aria-label='Billship'></a></li></ul>")
+    let s = styled(mut d, ".over { position:absolute }")
+    let got = markdown(d, .Some(s), Options {})
+    assert got.contains("[Late bills](https://example.org/late \"Write a reminder · Late bills\")") && got.contains("[Billship](https://example.org/b)")
+}
+
+test "the same sign after one link after the other is read once" {
+    let sign = "<a href=/leaving title='Opens another site'><span class=icon></span></a>"
+    let d = page("<ul><li><a href=/a>One</a>$sign</li><li><a href=/b>Two</a>$sign</li><li><a href=/c>Three</a> $sign</li></ul><p>$sign</p>")
+    let s = styled(mut d, "")
+    let got = markdown(d, .Some(s), Options {})
+    assert got.split("Opens another site").len() == 3
+    assert got.contains("[Two](https://example.org/b)\n")
+}
+
+test "a table with lines but no titles that sets a list in columns, or pictures beside their text, is no table" {
+    let list = "Acorn<br>Acme<br>Alder<br>Amber<br>Anvil<br>Apex<br>Arbor<br>Atlas<br>Avon"
+    let prose = "What the picture shows is said here at some length, so that nobody takes it for a value in a column."
+    let d = page("<table><tr><td>$list</td><td>$list</td></tr></table><table><tr><td><img src=a.png alt=A></td><td>$prose</td></tr><tr><td><img src=b.png alt=B></td><td>$prose</td></tr></table>")
+    let s = styled(mut d, "td { border:1px solid }")
+    let got = markdown(d, .Some(s), Options {})
+    assert !got.contains("| ") && got.contains("Avon\n\nAcorn") && got.contains("a.png) What the picture shows")
+    let kept = page("<table><tr><td>Colour</td><td>red</td></tr><tr><td>Size</td><td>12 by 40</td></tr></table>")
+    let t = styled(mut kept, "td { border:1px solid }")
+    assert markdown(kept, .Some(t), Options {}).contains("| Colour | red |")
+}
+
+test "computed hidden MathJax containers do not write formulas" {
+    let d = page("<p>A<mjx-container class='MathJax' data-tex='x'> </mjx-container>B</p>")
+    let s = styled(mut d, "mjx-container { visibility:hidden }")
+    assert markdown(d, .Some(s), Options {}) == "AB\n"
+}
+
+test "author display can reveal a hidden element and its children" {
+    let d = page("<div hidden class=shown><span>Open</span></div><p hidden>Draft</p>")
+    let s = styled(mut d, ".shown { display:block }")
+    assert text(d, .Some(s), Options {}) == "Open"
+    assert markdown(d, .Some(s), Options {}) == "Open\n"
+    assert select_styled(d, .Some(s), r#"{"status":"span","draft":"p"}"#) == r#"{"status":"Open","draft":""}"#
+    assert text(d, .None, Options {}) == ""
+}
+
+test "a selected price without an assigned slot stays hidden" {
+    let d = page("<x-price><template shadowrootmode=open><slot></slot></template><span slot=old><b>42</b></span><span>17</span></x-price>")
+    let s = styled(mut d, "")
+    assert text(d, .Some(s), Options {}) == "17"
+    assert text_at(d, .Some(s), Options {}, d.find(d.root, base.atom.B)) == ""
+    assert select_styled(d, .Some(s), "{\"prices\":{\"selector\":\"span\",\"all\":true}}") == "{\"prices\":[\"\",\"17\"]}"
+}
+
+test "empty cells keep the next value in its column" {
+    let d = page("<table><tr><th>SKU<th>Cost<th>Stock<tr><td>Tea<td><td>3<tr><td><td>4<td></table>")
+    let s = styled(mut d, "")
+    assert text(d, .Some(s), Options {}) == "SKU\tCost\tStock\nTea\t\t3\n\t4\t"
+    assert select_styled(d, .Some(s), "{\"rows\":{\"selector\":\"tr\",\"all\":true}}") == "{\"rows\":[\"SKU\\tCost\\tStock\",\"Tea\\t\\t3\",\"\\t4\\t\"]}"
+}
+
+test "capitalization continues across inline nodes in text and link labels" {
+    let d = page("<a href='/menu'>gre<span>en</span> tea</a>")
+    let s = styled(mut d, "a { text-transform:capitalize }")
+    assert text(d, .Some(s), Options {}) == "Green Tea"
+    assert select_styled(d, .Some(s), "{\"name\":\"a\"}") == "{\"name\":\"Green Tea\"}"
+    assert links(d, .Some(s), Options {})[0].text == "Green Tea"
+}
+
+test "capitalization respects the language of each link" {
+    let d = page("<a href='/tr' lang=tr>istanbul</a> <a href='/en'>istanbul</a>")
+    let s = styled(mut d, "a { text-transform:capitalize }")
+    assert text(d, .Some(s), Options {}) == "İstanbul Istanbul"
+    assert links(d, .Some(s), Options {})[0].text == "İstanbul"
+}
+
+test "a named slot still exposes a selected descendant" {
+    let d = page("<x-price><template shadowrootmode=open><slot name=current></slot></template><span slot=current><b>17</b></span></x-price>")
+    let s = styled(mut d, "")
+    assert text_at(d, .Some(s), Options {}, d.find(d.root, base.atom.B)) == "17"
+}
+
+test "whitespace and hidden cells do not add extra columns" {
+    let d = page("<table><tr><td>Tea </td> <td hidden>old</td> <td> 3 </td></tr></table>")
+    let s = styled(mut d, "")
+    assert text(d, .Some(s), Options {}) == "Tea\t3"
+}

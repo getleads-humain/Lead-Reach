@@ -1,0 +1,221 @@
+/// Legacy document encodings affect hyperlink queries and URL-encoded
+/// form submissions, but never URLSearchParams or a script's new URL().
+namespace web
+
+priv struct LegacyIndex {
+    name: str
+    bmp: Vec<u16>
+    other: Map<u32,u32> = Map.new()
+    katakana: Vec<u32> = []
+}
+
+// Code point and byte pair from https://encoding.spec.whatwg.org/#gb18030-encoder
+priv const GB_COMPAT: [[u32; 2]; 18] = [
+    [0xe78d, 0xa6d9], [0xe78e, 0xa6da], [0xe78f, 0xa6db],
+    [0xe790, 0xa6dc], [0xe791, 0xa6dd], [0xe792, 0xa6de],
+    [0xe793, 0xa6df], [0xe794, 0xa6ec], [0xe795, 0xa6ed],
+    [0xe796, 0xa6f3], [0xe81e, 0xfe59], [0xe826, 0xfe61],
+    [0xe82b, 0xfe66], [0xe82c, 0xfe67], [0xe832, 0xfe6d],
+    [0xe843, 0xfe7e], [0xe854, 0xfe90], [0xe864, 0xfea0]
+]
+
+priv fn legacy_index(mut h: Host, label: str) -> u32 {
+    if label is "UTF-8" | "utf-8" | "" { return NO_SLOT }
+    let name = html.encoding_name(label) ?? "UTF-8"
+    if name is "UTF-8" | "UTF-16LE" | "UTF-16BE" | "replacement" { return NO_SLOT }
+    for i in 0..h.network.encodings.len() {
+        if h.network.encodings[i].name == name { return i.to_u32() }
+    }
+    let (table,extra) = html.output_tables(name)
+    let e = LegacyIndex { name:name.clone(), bmp:Vec.filled(65536,0), katakana:move extra }
+    for i in 0..table.len() {
+        let c = table[i]
+        if c == 0xfffd { continue }
+        if name == "Big5" && i < 5024 { continue }
+        if name == "Shift_JIS" && i >= 8272 && i <= 8835 { continue }
+        if c < 65536 {
+            // Big5 uses the last occurrence for six duplicate scalars.
+            if e.bmp[c] == 0 || name == "Big5" && c is 0x2550 | 0x255e | 0x2561 | 0x256a | 0x5341 | 0x5345 { e.bmp[c] = (i+1).to_u16() }
+        } else if !e.other.contains(c) { e.other.insert(c,i.to_u32()) }
+    }
+    // Encoding Standard §10.2.2: GB18030-2005 private-use characters
+    // retain their two-byte encodings in both GBK and gb18030. The
+    // decoder index maps those bytes to their standardized replacements.
+    if name is "GBK" | "gb18030" {
+        for row in GB_COMPAT {
+            let lead = row[1] >> 8
+            let trail = row[1] & 255
+            let offset: u32 = if trail < 0x7f { 0x40 } else { 0x41 }
+            let pointer = (lead - 0x81) * 190 + trail - offset
+            e.bmp[row[0]] = (pointer + 1).to_u16()
+        }
+    }
+    let id = h.network.encodings.len().to_u32()
+    h.network.encodings.push(move e)
+    id
+}
+
+priv fn legacy_byte(mut out: str, b: u8, form: bool) {
+    if form && b == 32 { out.push("+"); return }
+    let c = std.text.ascii_lower(b)
+    let plain = if form {
+        c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c is '*' | '-' | '.' | '_'
+    } else { b > 32 && b < 127 && !(b is 34 | 35 | 39 | 60 | 62) }
+    if plain { out.push_scalar(b.to_u32()); return }
+    out.push("%")
+    out.push_scalar(std.enc.hex_digit_upper((b>>4).to_u64()).to_u32())
+    out.push_scalar(std.enc.hex_digit_upper((b&15).to_u64()).to_u32())
+}
+
+priv fn jis_mode(mut state: u32, next: u32, mut out: str, form: bool) {
+    if state == next { return }
+    state = next
+    legacy_byte(mut out,27,form)
+    legacy_byte(mut out,if next == 2 { 36 } else { 40 },form)
+    legacy_byte(mut out,if next == 1 { 74 } else { 66 },form)
+}
+
+priv fn legacy_encode(e: LegacyIndex, text: str, form: bool) -> str {
+    let out:str = ""
+    let state:u32 = 0
+    let iso = e.name == "ISO-2022-JP"
+    let jp = iso || e.name is "Shift_JIS" | "EUC-JP"
+    for scalar in text.chars() {
+        let original:u32 = scalar
+        let c = original
+        // Numeric references are safe in Roman as well as ASCII. Only
+        // JIS0208 must switch back before emitting the error bytes.
+        if iso && c is 14 | 15 | 27 {
+            if state == 2 { jis_mode(mut state,0,mut out,form) }
+            out.push("%26%2365533%3B")
+            continue
+        }
+        if c < 128 {
+            if iso && (state != 1 || c is 92 | 126) { jis_mode(mut state,0,mut out,form) }
+            legacy_byte(mut out,c.to_u8(),form)
+            continue
+        }
+        if jp {
+            if c is 0xa5 | 0x203e {
+                if iso { jis_mode(mut state,1,mut out,form) }
+                legacy_byte(mut out,if c == 0xa5 { 92 } else { 126 },form)
+                continue
+            }
+            if c == 0x80 && e.name == "Shift_JIS" { legacy_byte(mut out,128,form); continue }
+            if c >= 0xff61 && c <= 0xff9f {
+                if iso {
+                    let k = c-0xff61
+                    if k < e.katakana.len() { c = e.katakana[k] }
+                } else {
+                    if e.name == "EUC-JP" { legacy_byte(mut out,142,form) }
+                    legacy_byte(mut out,(c-0xff61+0xa1).to_u8(),form)
+                    continue
+                }
+            }
+            if c == 0x2212 { c = 0xff0d }
+        }
+        if e.name == "GBK" && c == 0x20ac { legacy_byte(mut out,128,form); continue }
+        if e.name == "x-user-defined" && c >= 0xf780 && c <= 0xf7ff { legacy_byte(mut out,c.to_u8(),form); continue }
+        let p:u32 = if c >= 65536 { e.other.lookup(c) ?? NO_SLOT }
+            else if e.bmp[c] != 0 { e.bmp[c].to_u32()-1 } else { NO_SLOT }
+        if p == NO_SLOT {
+            if e.name == "gb18030" && c != 0xe5e5 {
+                let ptr = html.gb18030_pointer(c)
+                legacy_byte(mut out,(ptr/12600+129).to_u8(),form)
+                legacy_byte(mut out,(ptr/1260%10+48).to_u8(),form)
+                legacy_byte(mut out,(ptr/10%126+129).to_u8(),form)
+                legacy_byte(mut out,(ptr%10+48).to_u8(),form)
+                continue
+            }
+            if iso && state == 2 { jis_mode(mut state,0,mut out,form) }
+            out.push("%26%23${original}%3B")
+            continue
+        }
+        let a:u32 = 0
+        let b:u32 = 0
+        match e.name {
+            "Big5" => { a=p/157+129; b=p%157+(if p%157<63 { 64 } else { 98 }) }
+            "EUC-KR" => { a=p/190+129; b=p%190+65 }
+            "GBK" | "gb18030" => { a=p/190+129; b=p%190+(if p%190<63 { 64 } else { 65 }) }
+            "EUC-JP" => { a=p/94+161; b=p%94+161 }
+            "Shift_JIS" => { a=p/188+(if p/188<31 { 129 } else { 193 }); b=p%188+(if p%188<63 { 64 } else { 65 }) }
+            "ISO-2022-JP" => { jis_mode(mut state,2,mut out,form); a=p/94+33; b=p%94+33 }
+            _ => { b=p+128 }
+        }
+        if a != 0 { legacy_byte(mut out,a.to_u8(),form) }
+        legacy_byte(mut out,b.to_u8(),form)
+    }
+    if iso { jis_mode(mut state,0,mut out,form) }
+    out
+}
+
+priv fn legacy_href(mut rt: js.Runtime, node: base.NodeId) -> str {
+    let raw = base.own(ha(rt.host.doc,node,"href"))
+    let doc = doc_of(rt.host.doc,node)
+    let from = base_of(rt.host.doc,doc)
+    let url = raw.clone()
+    let hash = raw.find("#") ?? raw.len()
+    let q = raw.find("?") ?? hash
+    if q < hash {
+        let label = Document_character_set(rt.host.doc,doc)
+        let index = legacy_index(mut rt.host,label)
+        if index != NO_SLOT && (try std.url.resolve(from,raw)) is .Ok(parsed) && parsed.scheme is "https" | "http" | "file" | "ftp" {
+            let query = base.own(raw[q+1..hash]).replace("\n","").replace("\r","").replace("\t","")
+            let encoded = legacy_encode(rt.host.network.encodings[index],query,false)
+            url = "${raw[..q]}?$encoded${raw[hash..]}"
+        }
+    }
+    if url_resolve(from,url) is .Some(u) { return u.href() }
+    raw
+}
+
+priv fn form_encoding(mut h: Host, form: base.NodeId) -> u32 {
+    let labels = base.own(ha(h.doc,form,"accept-charset"))
+    for s in labels.split(" ") {
+        if !s.is_empty() && html.encoding_name(s).is_some() { return legacy_index(mut h,s) }
+    }
+    let label = Document_character_set(h.doc,doc_of(h.doc,form))
+    legacy_index(mut h,label)
+}
+
+/// Resolve a named child browsing context without replacing the JS runtime
+/// executing submit(). An unrelated or nested frame is never entered.
+priv fn form_frame(h: Host, form: base.NodeId, button: base.NodeId) -> u32 {
+    let name = if button.is_some() && has_html(h.doc,button,"formtarget") {
+        base.own(ha(h.doc,button,"formtarget"))
+    } else { base.own(ha(h.doc,form,"target")) }
+    if name.is_empty() || name.starts_with("_") { return NO_SLOT }
+    for key in h.view.frames.keys_view() {
+        let n = base.NodeId { ix:key }
+        if n.ix < h.doc.nodes.len() && connected(h.doc,n) && ha(h.doc,n,"name") == name {
+            return h.view.frames.lookup(key) ?? NO_SLOT
+        }
+    }
+    NO_SLOT
+}
+
+priv fn form_to_frame(mut h: Host, old: u32, move req: net.Request) {
+    if old >= h.documents() || old == h.at || h.crowded() || h.parked[old].view.parent != h.at || frame_loop(h,req.url) { return }
+    let parent = h.at
+    let owner = h.parked[old].view.owner
+    let v = View.new(h.o,h.parked[old].view.size)
+    v.parent = parent
+    v.owner = owner
+    v.depth = h.parked[old].view.depth
+    frame_sandbox(mut v, h.view, h.doc, owner)
+    v.context = h.parked[old].view.context
+    let from = h.parked[old].doc.url.clone()
+    let blank = h.parked[old].view.blank
+    retire_frame(mut h,owner)
+    h.view.pending += 1
+    let id = h.add_document(move v)
+    h.view.frames.insert(owner.ix,id)
+    journal_arrive(mut h, id, .Auto, from, blank, req.url, .None)
+    h.enter(id)
+    h.view.phase = .Requested
+    h.view.referrer = document_referrer_policy(req.referrer, req.url, req.referer_policy)
+    h.doc.url = req.url.clone()
+    req.dest = .Frame
+    let _ = h.request(move req,.Document)
+    h.enter(parent)
+}

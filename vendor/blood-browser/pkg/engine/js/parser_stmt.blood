@@ -1,0 +1,430 @@
+/// Statement lists allow declarations; single-statement positions do not.
+namespace js.parse
+
+priv fn statement(mut p: Parser, decl: bool) -> u32 fails { Bad } {
+    deeper(mut p)?
+    let s = statement_inner(mut p, decl)?
+    p.depth -= 1
+    s
+}
+
+priv fn statement_inner(mut p: Parser, decl: bool) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    let k = p.tok.kind
+    match k {
+        T_LBRACE => return block(mut p)?
+        K_IF => return if_stmt(mut p)?
+        K_FOR => return for_stmt(mut p)?
+        K_SWITCH => return switch_stmt(mut p)?
+        K_TRY => return try_stmt(mut p)?
+        K_FUNCTION => {
+            if !decl { fail unexpected(mut p) }
+            return function_declaration(mut p, false, pos, false)?
+        }
+        K_CLASS => {
+            if !decl { fail unexpected(mut p) }
+            return class_decl(mut p, false)?
+        }
+        K_VAR | K_CONST => {
+            let d: u32 = if k == K_VAR { 0 } else { 2 }
+            if !decl && d != 0 { fail unexpected(mut p) }
+            let node = variables(mut p, d, false)?
+            semicolon(mut p)?
+            return node
+        }
+        K_RETURN | K_THROW => {
+            if k == K_RETURN && !p.cx.can_return { fail fault(mut p, pos, "Illegal return statement") }
+            next_token(mut p)?
+            let arg = NIL
+            if k == K_THROW && p.tok.nl { fail fault(mut p, p.tok.from, "Line break after throw") }
+            if k == K_THROW || (!p.tok.nl && p.tok.kind != T_SEMI && p.tok.kind != T_EOF && p.tok.kind != T_RBRACE) {
+                arg = expression(mut p)?
+            }
+            semicolon(mut p)?
+            return add(mut p, if k == K_THROW { js.ast.Op.Throw } else { js.ast.Op.Return }, 0, arg, 0, 0, pos)
+        }
+        K_BREAK | K_CONTINUE => return jump(mut p)?
+        T_SEMI | K_DEBUGGER => {
+            next_token(mut p)?
+            if k == K_DEBUGGER { semicolon(mut p)? }
+            return add(mut p, if k == T_SEMI { js.ast.Op.Empty } else { js.ast.Op.Debugger }, 0, 0, 0, 0, pos)
+        }
+        K_WHILE | K_DO => {
+            next_token(mut p)?
+            if k == K_DO {
+                let body = loop_body(mut p)?
+                expect(mut p, K_WHILE)?
+                let cond = condition(mut p)?
+                eat(mut p, T_SEMI)?
+                return add(mut p, js.ast.Op.DoWhile, 0, body, cond, 0, pos)
+            }
+            let cond = condition(mut p)?
+            let body = loop_body(mut p)?
+            return add(mut p, js.ast.Op.While, 0, cond, body, 0, pos)
+        }
+        K_WITH => {
+            if p.cx.strict { fail fault(mut p, pos, "Strict mode code may not include a with statement") }
+            next_token(mut p)?
+            let obj = condition(mut p)?
+            let sid = open_scope(mut p, js.ast.ScopeKind.With)
+            let body = statement(mut p, false)?
+            close_scope(mut p)
+            return add(mut p, js.ast.Op.With, 0, obj, body, sid, pos)
+        }
+        T_NAME => {
+            let v = p.tok.val
+            if v == N_ASYNC && !p.tok.esc {
+                let t = peek(mut p)?
+                if t.kind == K_FUNCTION && !t.nl {
+                    if !decl { fail unexpected(mut p) }
+                    next_token(mut p)?
+                    return function_declaration(mut p, true, pos, false)?
+                }
+            }
+            let j = p.at
+            while p.src[j] == ' ' || p.src[j] == '\t' { j += 1 }
+            let c = p.src[j]
+            if c == ':' || ((c == '\n' || c == '\r' || c == 11 || c == 12 || c >= 128 || c == '/' || c == '<') && (peek(mut p)?).kind == T_COLON) {
+                return labeled(mut p, decl)?
+            }
+            if (v == N_LET || v == N_AWAIT || v == N_USING) && !p.tok.esc {
+                let d = decl_start(mut p, false)?
+                if !decl && d == 1 && (peek(mut p)?).kind != T_LBRACK { d = NIL }
+                if d != NIL {
+                    if !decl && d != 0 { fail unexpected(mut p) }
+                    let node = variables(mut p, d, false)?
+                    semicolon(mut p)?
+                    return node
+                }
+            }
+        }
+        _ => {}
+    }
+    let e = expression(mut p)?
+    semicolon(mut p)?
+    add(mut p, js.ast.Op.ExprStmt, 0, e, 0, 0, pos)
+}
+
+priv fn condition(mut p: Parser) -> u32 fails { Bad } {
+    expect(mut p, T_LPAREN)?
+    let test_ = expression(mut p)?
+    expect(mut p, T_RPAREN)?
+    test_
+}
+
+priv fn block(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    expect(mut p, T_LBRACE)?
+    let sid = open_scope(mut p, js.ast.ScopeKind.Block)
+    let list = statements(mut p, false)?
+    next_token(mut p)?
+    if !close_scope(mut p) { sid = NIL }
+    add(mut p, js.ast.Op.Block, 0, list, sid, 0, pos)
+}
+
+priv fn statements(mut p: Parser, cases: bool) -> u32 fails { Bad } {
+    let base = p.tmp.len()
+    while p.tok.kind != T_RBRACE {
+        if cases && (p.tok.kind == K_DEFAULT || p.tok.kind == K_CASE) { break }
+        let s = statement(mut p, true)?
+        p.tmp.push(s)
+    }
+    list_from(mut p, base)
+}
+
+/// Annex B: a function directly under an if behaves as if enclosed in braces.
+priv fn branch(mut p: Parser) -> u32 fails { Bad } {
+    if p.tok.kind != K_FUNCTION || p.cx.strict { return statement(mut p, false)? }
+    let pos = p.tok.from
+    if (peek(mut p)?).kind == T_MUL { fail unexpected(mut p) }
+    let sid = open_scope(mut p, js.ast.ScopeKind.Block)
+    let s = function_declaration(mut p, false, pos, false)?
+    close_scope(mut p)
+    let base = p.tmp.len()
+    p.tmp.push(s)
+    let list = list_from(mut p, base)
+    add(mut p, js.ast.Op.Block, 0, list, sid, 0, pos)
+}
+
+priv fn if_stmt(mut p: Parser) -> u32 fails { Bad } {
+    let root = NIL
+    let prev = NIL
+    loop {
+        let pos = p.tok.from
+        next_token(mut p)?
+        let test_ = condition(mut p)?
+        let yes = branch(mut p)?
+        let node = add(mut p, js.ast.Op.If, 0, test_, yes, NIL, pos)
+        if prev == NIL { root = node } else { p.nodes[prev.to_u64()].c = node }
+        if !eat(mut p, K_ELSE)? { break }
+        if p.tok.kind != K_IF {
+            let no = branch(mut p)?
+            p.nodes[node.to_u64()].c = no
+            break
+        }
+        prev = node
+    }
+    root
+}
+
+priv fn labeled(mut p: Parser, decl: bool) -> u32 fails { Bad } {
+    let base = p.labels.len()
+    let tmp = p.tmp.len()
+    loop {
+        deeper(mut p)?
+        let name = p.tok.val
+        let pos = p.tok.from
+        if name < N_EVAL { check_name(mut p, name, pos, false)? }
+        for i in p.cx.labels.to_u64()..p.labels.len() {
+            if p.labels[i].name == name { fail fault(mut p, pos, "Duplicate label") }
+        }
+        p.labels.push(Label { name, is_loop: false })
+        p.tmp.push(pos)
+        next_token(mut p)?
+        next_token(mut p)?
+        if p.tok.kind != T_NAME || (peek(mut p)?).kind != T_COLON { break }
+    }
+    if p.tok.kind == K_FOR || p.tok.kind == K_WHILE || p.tok.kind == K_DO {
+        for i in base..p.labels.len() { p.labels[i].is_loop = true }
+    }
+    let body = if decl && p.tok.kind == K_FUNCTION && !p.cx.strict && (peek(mut p)?).kind != T_MUL {
+        function_declaration(mut p, false, p.tok.from, false)?
+    } else { statement(mut p, false)? }
+    while p.labels.len() > base {
+        let i = p.labels.len() - 1
+        let name = p.labels[i].name
+        p.labels.truncate(i)
+        body = add(mut p, js.ast.Op.Labeled, 0, name, body, 0, p.tmp[tmp + (i - base)])
+        p.depth -= 1
+    }
+    p.tmp.truncate(tmp)
+    body
+}
+
+priv fn jump(mut p: Parser) -> u32 fails { Bad } {
+    let brk = p.tok.kind == K_BREAK
+    let pos = p.tok.from
+    next_token(mut p)?
+    let name = NIL
+    if p.tok.kind == T_NAME && !p.tok.nl {
+        name = p.tok.val
+        if name < N_EVAL { check_name(mut p, name, p.tok.from, false)? }
+        let found = false
+        for i in p.cx.labels.to_u64()..p.labels.len() {
+            let label = p.labels[i]
+            if label.name == name && (brk || label.is_loop) { found = true }
+        }
+        if !found { fail fault(mut p, p.tok.from, "Invalid jump label") }
+        next_token(mut p)?
+    } else if !p.cx.in_loop && !(brk && p.cx.in_switch) {
+        fail fault(mut p, pos, "Illegal break or continue statement")
+    }
+    semicolon(mut p)?
+    add(mut p, if brk { js.ast.Op.Break } else { js.ast.Op.Continue }, 0, name, 0, 0, pos)
+}
+
+priv fn switch_stmt(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    next_token(mut p)?
+    let value = condition(mut p)?
+    expect(mut p, T_LBRACE)?
+    let sid = open_scope(mut p, js.ast.ScopeKind.Switch)
+    let saved = p.cx.in_switch
+    p.cx.in_switch = true
+    let seen = false
+    let base = p.tmp.len()
+    while p.tok.kind != T_RBRACE {
+        let at = p.tok.from
+        let test_ = NIL
+        if eat(mut p, K_DEFAULT)? {
+            if seen { fail fault(mut p, at, "Duplicate default clause") }
+            seen = true
+        } else {
+            expect(mut p, K_CASE)?
+            test_ = expression(mut p)?
+        }
+        expect(mut p, T_COLON)?
+        let body = statements(mut p, true)?
+        let arm = add(mut p, js.ast.Op.Case, 0, test_, body, 0, at)
+        p.tmp.push(arm)
+    }
+    next_token(mut p)?
+    p.cx.in_switch = saved
+    if !close_scope(mut p) { sid = NIL }
+    let list = list_from(mut p, base)
+    add(mut p, js.ast.Op.Switch, 0, value, list, sid, pos)
+}
+
+priv fn try_stmt(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    next_token(mut p)?
+    let body = block(mut p)?
+    let handler = NIL
+    let cleanup = NIL
+    let at = p.tok.from
+    if eat(mut p, K_CATCH)? {
+        let param = NIL
+        let sid = NIL
+        if eat(mut p, T_LPAREN)? {
+            sid = open_scope(mut p, js.ast.ScopeKind.Catch)
+            let first = p.bindings.len()
+            param = binding_target(mut p, B_CATCH)?
+            if p.nodes[param.to_u64()].op != js.ast.Op.Ident {
+                for b in first..p.bindings.len() {
+                    if p.bindings[b].scope == sid { p.binds[b].mark = 1 }
+                }
+                initialized(mut p, first, p.bindings.len())
+            }
+            expect(mut p, T_RPAREN)?
+        }
+        let b = block(mut p)?
+        if sid != NIL { close_scope(mut p) }
+        handler = add(mut p, js.ast.Op.Catch, 0, param, b, sid, at)
+    }
+    if eat(mut p, K_FINALLY)? { cleanup = block(mut p)? }
+    if handler == NIL && cleanup == NIL { fail fault(mut p, pos, "Missing catch or finally after try") }
+    add(mut p, js.ast.Op.Try, 0, body, handler, cleanup, pos)
+}
+
+/// Returns the DeclKind tag, or NIL for an expression.
+priv fn decl_start(mut p: Parser, head: bool) -> u32 fails { Bad } {
+    if p.tok.kind == K_VAR { return 0 }
+    if p.tok.kind == K_CONST { return 2 }
+    if at_word(p, N_LET) {
+        let t = peek(mut p)?
+        if t.kind == T_NAME || t.kind == T_LBRACE || t.kind == T_LBRACK { return 1 }
+    }
+    let awaited = at_word(p, N_AWAIT) && p.cx.is_async
+    if awaited || at_word(p, N_USING) {
+        let save = p.tok
+        let at = p.at
+        let oct = p.octal_at
+        if awaited { next_token(mut p)? }
+        let ok = false
+        if at_word(p, N_USING) && (!awaited || !p.tok.nl) {
+            next_token(mut p)?
+            ok = !p.tok.nl && p.tok.kind == T_NAME
+            if ok && head && at_word(p, N_OF) {
+                let t = peek(mut p)?
+                ok = t.kind == T_ASSIGN || (awaited && t.kind == T_NAME && t.val == N_OF)
+            }
+        }
+        p.tok = save
+        p.at = at
+        p.octal_at = oct
+        if ok { return if awaited { 4 } else { 3 } }
+    }
+    NIL
+}
+
+priv fn variables(mut p: Parser, d: u32, head: bool) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    if d >= 3 && !head && ((p.cx.scope == 0 && !p.is_module) || p.scopes[p.cx.scope.to_u64()].kind == js.ast.ScopeKind.Switch) { fail fault(mut p, pos, "using requires a block or module") }
+    if d == 4 {
+        if p.cx.func == 0 { p.has_top_await = true }
+        next_token(mut p)?
+    }
+    next_token(mut p)?
+    let base = p.tmp.len()
+    let kind = if d == 0 { B_VAR } else if d == 1 { B_LET } else { B_CONST }
+    loop {
+        let at = p.tok.from
+        let first = p.bindings.len()
+        if d >= 3 && p.tok.kind != T_NAME { fail unexpected(mut p) }
+        let pat = binding_target(mut p, kind)?
+        let init = NIL
+        if eat(mut p, T_ASSIGN)? {
+            init = assign(mut p)?
+        } else if !head || (p.tok.kind != K_IN && !at_word(p, N_OF)) {
+            if d >= 2 || p.nodes[pat.to_u64()].op != js.ast.Op.Ident {
+                fail fault(mut p, at, "Missing initializer in declaration")
+            }
+            if d == 0 { p.refs[p.nodes[pat.to_u64()].b.to_u64()].write = false }
+        }
+        if d != 0 { initialized(mut p, first, p.bindings.len()) }
+        let item = add(mut p, js.ast.Op.Declarator, 0, pat, init, 0, at)
+        p.tmp.push(item)
+        if !eat(mut p, T_COMMA)? { break }
+    }
+    let l = list_from(mut p, base)
+    add(mut p, js.ast.Op.VarDecl, d.to_u16(), l, 0, 0, pos)
+}
+
+priv fn loop_body(mut p: Parser) -> u32 fails { Bad } {
+    let saved = p.cx.in_loop
+    p.cx.in_loop = true
+    let s = statement(mut p, false)?
+    p.cx.in_loop = saved
+    s
+}
+
+priv fn for_stmt(mut p: Parser) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    next_token(mut p)?
+    let awaited = at_word(p, N_AWAIT) && p.cx.is_async
+    if awaited {
+        if p.cx.func == 0 { p.has_top_await = true }
+        next_token(mut p)?
+    }
+    expect(mut p, T_LPAREN)?
+    let at = p.tok.from
+    let starts_let = at_word(p, N_LET)
+    let starts_async = at_word(p, N_ASYNC)
+    let d = decl_start(mut p, true)?
+    let first = p.bindings.len()
+    let sid = NIL
+    let init = NIL
+    p.cx.no_in = true
+    if d != NIL {
+        if d != 0 { sid = open_scope(mut p, js.ast.ScopeKind.For) }
+        init = variables(mut p, d, true)?
+    } else if p.tok.kind != T_SEMI {
+        init = assign_or_pattern(mut p)?
+        if p.tok.kind == T_COMMA {
+            if p.cover_err != NIL { fail cover_fault(mut p) }
+            init = sequence(mut p, init)?
+        }
+    }
+    p.cx.no_in = false
+    let of = at_word(p, N_OF)
+    if awaited && !of { fail unexpected(mut p) }
+    let op = js.ast.Op.For
+    let h = NIL
+    if of || p.tok.kind == K_IN {
+        if init == NIL { fail unexpected(mut p) }
+        op = if of { js.ast.Op.ForOf } else { js.ast.Op.ForIn }
+        let n = p.nodes[init.to_u64()]
+        if d != NIL {
+            if p.lists[n.a.to_u64()] != 1 || (!of && d >= 3) { fail unexpected(mut p) }
+            let item = p.nodes[p.lists[n.a.to_u64() + 1].to_u64()]
+            if item.b != NIL && (of || d != 0 || p.cx.strict || p.nodes[item.a.to_u64()].op != js.ast.Op.Ident) {
+                fail fault(mut p, at, "Initializer not allowed in for-in/of declaration")
+            }
+        } else {
+            if of && (starts_let || (starts_async && !awaited && n.op == js.ast.Op.Ident)) { fail unexpected(mut p) }
+            if n.op == js.ast.Op.Array || n.op == js.ast.Op.Object {
+                to_pattern(mut p, init, B_ASSIGN)?
+                p.cover_err = NIL
+            } else {
+                simple_target(mut p, init, "Invalid for-in/of target")?
+            }
+        }
+        next_token(mut p)?
+        let rhs = if of { assign(mut p)? } else { expression(mut p)? }
+        if sid != NIL { initialized(mut p, first, p.bindings.len()) }
+        h = add(mut p, js.ast.Op.ForInHead, 0, init, rhs, 0, at)
+    } else {
+        if p.cover_err != NIL { fail cover_fault(mut p) }
+        expect(mut p, T_SEMI)?
+        let test_ = NIL
+        let step = NIL
+        if p.tok.kind != T_SEMI { test_ = expression(mut p)? }
+        expect(mut p, T_SEMI)?
+        if p.tok.kind != T_RPAREN { step = expression(mut p)? }
+        h = add(mut p, js.ast.Op.ForHead, 0, init, test_, step, at)
+    }
+    expect(mut p, T_RPAREN)?
+    let body = loop_body(mut p)?
+    if sid != NIL && !close_scope(mut p) { sid = NIL }
+    add(mut p, op, if awaited { js.ast.F_AWAIT } else { 0 }, h, body, sid, pos)
+}

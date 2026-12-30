@@ -1,0 +1,62 @@
+namespace js.parse
+
+const HARD: str = """
+    'use strict'; let top = 1;
+    function plain(a, b = () => top, {c, d: [e, ...f]} = {}) { var x = 1; let y = () => x + a; { function inner() { return y } } return inner }
+    const arrows = [x => x + 1, (x, y = function () { return top }) => ({ x, y }), async (z = class { m() { return z } }) => { await z; for (const q of z) (() => q)() }, async w => w];
+    class Base { static #n = 1; #p = () => this.#q(); #q() { return Base.#n } static { this.k = () => Base } get v() { return this.#p } set v(x) { top = x } static async *g(a) { yield* a; yield await a } }
+    class Derived extends Base { constructor(...r) { const f = () => super(...r); f(); this.t = () => this } ['comp' + (() => top)()]() { return super.v } field = function () {}; static other = 5 }
+    function* gen(n) { try { yield n; label: for (var i = 0; i < n; i++) { switch (i) { case 1: let z = i; yield () => z; break label; default: { const z = 2; yield () => z } } } } catch ({ message }) { yield () => message } finally { top++ } }
+    const object = { method(a) { return () => a }, get g() { return 't' + /re[/]x/g.source }, async *ag() { }, set s(v) { top = v / 2 / 1 }, key: function named() { return named }, arrow: () => { return { a: 1 } } };
+    """
+
+const LOOSE: str = """
+    var before = typeof f1;
+    function outer(p) { with (p) { var w = function () { return q } } if (p) { function f1() { return f2() } } else function f2() { return arguments[0] }
+        switch (p) { case 1: function f3() { return f1 } } try { f3 } catch (f4) { { function f4() { } } } return eval('p') + (function (a, a) { arguments[1] = 2; return a })(1, 2) }
+    function dflt(a = eval('1'), b = () => a) { var a; return function () { return a + b() } }
+    """
+
+/// Every function is brought back from nothing, compared with a full parse, and forgotten.
+priv fn each_function(src: str) fails { js.ast.SyntaxError } {
+    let full = parse(src, js.ast.Goal.Script, Options {})?
+    let t = parse(src, js.ast.Goal.Script, Options { lazy: true })?
+    assert t.funcs.len() == full.funcs.len() && t.refs == full.refs && t.bindings == full.bindings
+    assert t.nodes.len() < full.nodes.len()
+    let _ = shed(mut t)
+    let scopes = t.scopes.clone()
+    for f in 1u32..t.funcs.len().to_u32() {
+        assert is_absent(t, f)
+        let back = reparse(mut t, f)
+        assert back.is_some()
+        let a = t.funcs[f.to_u64()]
+        let b = full.funcs[f.to_u64()]
+        assert t.list(a.params).len() == full.list(b.params).len()
+        if a.expr_body {
+            let x = t.nodes[a.body.to_u64()]
+            let y = full.nodes[b.body.to_u64()]
+            assert x.op == y.op && x.pos == y.pos
+        } else { assert t.list(a.body).len() == full.list(b.body).len() }
+        assert a.scope == b.scope && a.body_scope == b.body_scope && a.to == b.to
+        assert t.list(t.scopes[a.scope.to_u64()].bindings).eq(full.list(full.scopes[b.scope.to_u64()].bindings))
+        if move back is .Some(undo) { forget(mut t, move undo) }
+        assert t.nodes.is_empty() && t.lists.len() == 1 && t.scopes == scopes
+    }
+    assert t.refs == full.refs && t.bindings == full.bindings
+}
+
+test "each function's syntax comes back alone, and leaves nothing behind" {
+    each_function(HARD)?
+    each_function(LOOSE)?
+}
+
+test "relisting a single scope skips nested bindings and preserves declaration order" {
+    each_function("""
+        function invoice(input) {
+            var cost = input * 2;
+            function adjust(price) { var fee = 2; return price + fee }
+            var discount = input > 100 ? 10 : 0;
+            return adjust(cost) - discount;
+        }
+        """)?
+}

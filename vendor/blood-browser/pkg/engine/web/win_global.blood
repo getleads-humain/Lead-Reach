@@ -1,0 +1,246 @@
+namespace web
+
+/// Stateless interfaces use the page itself as their state. The cache is also
+/// shared by aliases such as navigator and clientInformation.
+priv fn win_object(mut rt: js.Runtime, cls: u16) -> js.Value {
+    sync_world(mut rt)
+    if rt.host.bindings.singletons.lookup(cls) is .Some(v) { return v }
+    let obj = js.Value.object(web.bind.new_wrapper(mut rt, cls, 0))
+    let _ = rt.root(obj)
+    rt.host.bindings.singletons.insert(cls, obj)
+    obj
+}
+
+pub fn Window_window(rt: js.Runtime) -> js.Value { rt.global() }
+pub fn Window_self(rt: js.Runtime) -> js.Value { rt.global() }
+pub fn Window_frames(rt: js.Runtime) -> js.Value { rt.global() }
+pub fn Window_length(rt: js.Runtime) -> u32 { rt.host.view.frames.len().to_u32() }
+pub fn Window_document(d: dom.Document) -> base.NodeId { d.root }
+pub fn Document_default_view(rt: js.Runtime, this: base.NodeId) -> js.Value {
+    if this == rt.host.doc.root { rt.global() } else { js.NULL }
+}
+pub fn Window_status(rt: js.Runtime) -> str { rt.host.platform.realm.status.clone() }
+pub fn Window_set_status(mut rt: js.Runtime, move value: str) { rt.host.platform.realm.status = move value }
+pub fn Window_focus() {}
+pub fn Window_blur() {}
+/// `print()` waits for the caller's document to finish loading. Sandboxed
+/// documents without `allow-modals` abort the printing steps before either
+/// lifecycle event.
+pub fn Window_print(mut rt: js.Runtime) {
+    rt.host.note("window.print ignored")
+    if rt.host.view.no_modals || rt.host.view.printing { return }
+    if !rt.host.view.load_over {
+        rt.host.view.print_pending = true
+        return
+    }
+    print_events(mut rt)
+}
+
+/// Whether `doc` is `root` or lies below it in the live frame tree.
+priv fn print_descendant(h: Host, doc: u32, root: u32) -> bool {
+    let at = doc
+    for _i in 0..=MAX_FRAME_DEPTH {
+        if at == root { return true }
+        if at >= h.documents() { return false }
+        let parent = frame_view(h, at).parent
+        if parent == NO_SLOT || parent == at { return false }
+        at = parent
+    }
+    false
+}
+
+/// Printing a browsing context notifies it and its live descendants. A request
+/// while either event is running is ignored, preventing recursive print loops.
+pub fn print_events(mut rt: js.Runtime) {
+    let root = rt.host.at
+    if rt.host.view.no_modals || rt.host.view.printing { return }
+    // Snapshot and guard every participant before any handler runs. A child
+    // handler can call print(), so guarding only the caller is insufficient.
+    let docs: Vec<u32> = []
+    for d in 0u32..rt.host.documents() {
+        if print_descendant(rt.host, d, root) && !frame_view(rt.host, d).retired && !frame_view(rt.host, d).gone {
+            // A child already printing can call its parent. Reject that
+            // overlapping request before changing any participant's guard.
+            if frame_view(rt.host, d).printing { return }
+            docs.push(d)
+        }
+    }
+    for d in docs { rt.host.view_at(d) { v => v.printing = true } }
+    defer { for d in docs { if d < rt.host.documents() { rt.host.view_at(d) { v => v.printing = false } } } }
+    for d in docs {
+        if d >= rt.host.documents() || frame_view(rt.host, d).retired || frame_view(rt.host, d).gone { continue }
+        if d != root {
+            let back = peer_enter(mut rt, d) catch { js.Throw { .. } => continue }
+            let _ = fire_event(mut rt, WINDOW, "beforeprint", false, false, false)
+            peer_leave(mut rt, back)
+        } else { let _ = fire_event(mut rt, WINDOW, "beforeprint", false, false, false) }
+    }
+    for d in docs {
+        if d >= rt.host.documents() || frame_view(rt.host, d).retired || frame_view(rt.host, d).gone { continue }
+        if d != root {
+            let back = peer_enter(mut rt, d) catch { js.Throw { .. } => continue }
+            let _ = fire_event(mut rt, WINDOW, "afterprint", false, false, false)
+            peer_leave(mut rt, back)
+        } else { let _ = fire_event(mut rt, WINDOW, "afterprint", false, false, false) }
+    }
+}
+
+pub fn Window_alert(mut rt: js.Runtime) { rt.host.note("alert") }
+pub fn Window_alert_2(mut rt: js.Runtime, message: str) { rt.host.note("alert: $message") }
+pub fn Window_confirm(mut rt: js.Runtime, message: str) -> bool {
+    rt.host.note("confirm: $message")
+    rt.host.platform.confirm_answer
+}
+pub fn Window_prompt(mut rt: js.Runtime, message: str, fallback: str) -> Option<str> {
+    rt.host.note("prompt: $message")
+    rt.host.platform.prompt_answer.clone()
+}
+
+pub fn WindowOrWorkerGlobalScope_origin(rt: js.Runtime) -> str {
+    let i = rt.host.platform.realm.worker_ix
+    if i < rt.host.platform.workers.len() { return rt.host.platform.workers[i].origin.clone() }
+    frame_origin(rt.host, rt.host.at)
+}
+pub fn WindowOrWorkerGlobalScope_is_secure_context(d: dom.Document) -> bool {
+    let u = std.url.parse(d.url) catch { std.Malformed {} => return false }
+    u.scheme == "https" || u.scheme == "file" || (u.scheme == "http" && (u.host == "localhost" || u.host == "127.0.0.1" || u.host == "[::1]" || u.host.ends_with(".localhost")))
+}
+pub fn WindowOrWorkerGlobalScope_cross_origin_isolated() -> bool { false }
+pub fn WindowOrWorkerGlobalScope_queue_microtask(mut rt: js.Runtime, callback: js.Value) fails { js.Throw } {
+    if !rt.is_callable(callback) { fail rt.type_error("Expected a microtask callback") }
+    rt.enqueue(callback)
+}
+
+pub fn Window_navigator(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_NAVIGATOR) }
+pub fn Window_client_information(mut rt: js.Runtime) -> js.Value { Window_navigator(mut rt) }
+pub fn NavigatorID_app_code_name() -> str { "Mozilla" }
+pub fn NavigatorID_app_name() -> str { "Netscape" }
+pub fn NavigatorID_app_version(rt: js.Runtime) -> str { app_version_of(NavigatorID_user_agent(rt)) }
+priv fn app_version_of(agent: str) -> str {
+    if (try agent.find("/")) is .Ok(i) { return base.own(agent[i + 1..]) }
+    base.own(agent)
+}
+pub fn NavigatorID_user_agent(rt: js.Runtime) -> str {
+    if rt.host.tools.agent.is_empty() { net.DEFAULT_USER_AGENT } else { rt.host.tools.agent.clone() }
+}
+pub fn NavigatorID_platform(rt: js.Runtime) -> str {
+    ua_text(rt,"platform",if rt.host.tools.platform.is_empty() { net.DEFAULT_PLATFORM } else { rt.host.tools.platform.clone() })
+}
+pub fn NavigatorID_oscpu() -> str { if std.os.target() is .MacOs { "Intel Mac OS X 10.15" } else { net.DEFAULT_PLATFORM } }
+pub fn NavigatorID_product() -> str { "Gecko" }
+pub fn NavigatorID_product_sub() -> str { "20030107" }
+pub fn NavigatorID_vendor() -> str { "" }
+pub fn NavigatorID_vendor_sub() -> str { "" }
+pub fn NavigatorID_taint_enabled() -> bool { false }
+pub fn NavigatorLanguage_language(rt: js.Runtime) -> str { if rt.host.tools.language.is_empty() { "en-US" } else { rt.host.tools.language.clone() } }
+pub fn NavigatorLanguage_languages(rt: js.Runtime) -> Vec<str> { if rt.host.tools.language.is_empty() { ["en-US", "en"] } else { [rt.host.tools.language.clone()] } }
+pub fn NavigatorOnLine_on_line(rt: js.Runtime) -> bool { !rt.host.tools.offline }
+pub fn NavigatorConcurrentHardware_hardware_concurrency(rt: js.Runtime) -> u64 { rt.host.tools.cores }
+/// Whether a program controls this page: https://w3c.github.io/webdriver/#interface.
+pub fn NavigatorAutomationInformation_webdriver(rt: js.Runtime) -> bool { rt.host.tools.on && rt.host.tools.automated }
+pub fn Navigator_max_touch_points(rt: js.Runtime) -> i32 { if rt.host.tools.touch { rt.host.tools.max_touch_points } else { 0 } }
+pub fn NavigatorCookies_cookie_enabled(rt: js.Runtime) -> bool { rt.host.io.waker.is_some() }
+pub fn NavigatorPlugins_java_enabled() -> bool { false }
+pub fn NavigatorPlugins_pdf_viewer_enabled() -> bool { false }
+
+pub fn Window_screen(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_SCREEN) }
+pub fn Screen_width(rt: js.Runtime) -> i32 { if rt.host.tools.desktop is .Some(size) { size.w.to_i32() } else { rt.host.o.width.to_i32() } }
+pub fn Screen_height(rt: js.Runtime) -> i32 { if rt.host.tools.desktop is .Some(size) { size.h.to_i32() } else { rt.host.o.height.to_i32() } }
+pub fn Screen_avail_width(rt: js.Runtime) -> i32 { Screen_width(rt) }
+pub fn Screen_avail_height(rt: js.Runtime) -> i32 { Screen_height(rt) }
+pub fn Screen_color_depth() -> u32 { 24 }
+pub fn Screen_pixel_depth() -> u32 { 24 }
+pub fn Window_inner_width(mut rt: js.Runtime) -> i32 {
+    if rt.host.tools.mobile && rt.host.view.parent == NO_SLOT { rt.host.ensure_layout() } else { sync_frame_viewport(mut rt.host) }
+    (rt.host.inner_size().w + 0.01).to_i32()
+}
+pub fn Window_inner_height(mut rt: js.Runtime) -> i32 {
+    if rt.host.tools.mobile && rt.host.view.parent == NO_SLOT { rt.host.ensure_layout() } else { sync_frame_viewport(mut rt.host) }
+    (rt.host.inner_size().h + 0.01).to_i32()
+}
+pub fn Window_outer_width(rt: js.Runtime) -> i32 { if !rt.host.tools.mobile && rt.host.tools.outer_size is .Some(size) { size.w.to_i32() } else { rt.host.o.width.to_i32() } }
+pub fn Window_outer_height(rt: js.Runtime) -> i32 { if !rt.host.tools.mobile && rt.host.tools.outer_size is .Some(size) { size.h.to_i32() } else { rt.host.o.height.to_i32() } }
+pub fn Window_screen_x(rt: js.Runtime) -> i32 { rt.host.tools.window_x }
+pub fn Window_screen_y(rt: js.Runtime) -> i32 { rt.host.tools.window_y }
+pub fn Window_screen_left(rt: js.Runtime) -> i32 { rt.host.tools.window_x }
+pub fn Window_screen_top(rt: js.Runtime) -> i32 { rt.host.tools.window_y }
+pub fn Window_device_pixel_ratio(rt: js.Runtime) -> f64 { rt.host.o.scale.to_f64() }
+/// A layout can move or cut an offset, but not make one.
+priv fn page_offset(mut h: Host) -> base.Point {
+    if h.view.scroll_pending.is_some() || h.view.scroll.x != 0.0 || h.view.scroll.y != 0.0 { h.layout_for("scroll") }
+    h.view.scroll
+}
+pub fn Window_scroll_x(mut rt: js.Runtime) -> f64 { page_offset(mut rt.host).x.to_f64() }
+pub fn Window_scroll_y(mut rt: js.Runtime) -> f64 { page_offset(mut rt.host).y.to_f64() }
+pub fn Window_page_x_offset(mut rt: js.Runtime) -> f64 { Window_scroll_x(mut rt) }
+pub fn Window_page_y_offset(mut rt: js.Runtime) -> f64 { Window_scroll_y(mut rt) }
+
+pub fn WindowOrWorkerGlobalScope_performance(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_PERFORMANCE) }
+priv fn performance_epoch(h: Host) -> u64 {
+    if h.platform.realm.epoch != 0 { h.platform.realm.epoch } else { h.scheduler.epoch }
+}
+/// Convert the scheduler timeline used internally to the current document's
+/// performance timeline. Both are monotonic nanosecond clocks, so the fixed
+/// epoch offset preserves exact round trips without sampling time again.
+pub fn document_clock(h: Host, scheduler_ms: f64) -> f64 {
+    let scheduler = h.scheduler.epoch.to_f64() / 1000000.0
+    let document = performance_epoch(h).to_f64() / 1000000.0
+    scheduler_ms + scheduler - document
+}
+pub fn scheduler_clock(h: Host, document_ms: f64) -> f64 {
+    let scheduler = h.scheduler.epoch.to_f64() / 1000000.0
+    let document = performance_epoch(h).to_f64() / 1000000.0
+    document_ms + document - scheduler
+}
+pub fn Performance_now(rt: js.Runtime) -> f64 { ((rt.host.page_now().saturating_sub(performance_epoch(rt.host))) / 100_000).to_f64() / 10.0 }
+pub fn Performance_time_origin(rt: js.Runtime) -> f64 {
+    rt.host.io.epoch_ms + (performance_epoch(rt.host).to_f64() - rt.host.io.epoch_ns.to_f64()) / 1000000.0
+}
+
+priv fn win_put(mut rt: js.Runtime, o: js.Value, key: str, value: js.Value) {
+    let k = rt.key(key)
+    rt.define(o, k, value)
+}
+
+priv fn win_text(mut rt: js.Runtime, o: js.Value, key: str, text: str) {
+    let v = rt.str(text)
+    win_put(mut rt, o, key, v)
+}
+
+priv fn win_error(mut rt: js.Runtime, name: str, message: str) -> js.Throw {
+    if name == "QuotaExceededError" {
+        let h = QuotaExceededError_new(mut rt, message, QuotaExceededErrorOptions {})
+        return js.Throw { v: wrap_dom_exception(mut rt, h) }
+    }
+    let h = DOMException_new(mut rt, message, name)
+    js.Throw { v: wrap_dom_exception(mut rt, h) }
+}
+
+pub fn WindowOrWorkerGlobalScope_btoa(mut rt: js.Runtime, data: js.Value) -> str fails { js.Throw } {
+    let v = rt.to_string(data)?
+    let chars = rt.chars(v)
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u32..chars.len {
+        let c = rt.unit(chars, i)
+        if c > 255 { fail win_error(mut rt, "InvalidCharacterError", "The string to be encoded contains characters outside of the Latin1 range.") }
+        bytes.push_byte(c.to_u8())
+    }
+    std.enc.base64_str(bytes, .Standard)
+}
+pub fn WindowOrWorkerGlobalScope_atob(mut rt: js.Runtime, data: str) -> js.Value fails { js.Throw } {
+    let bytes = std.bytes.Bytes.new()
+    let padding: u64 = 0
+    for ch in data.chars() {
+        if ch is 9 | 10 | 12 | 13 | 32 { continue }
+        if ch == '=' { padding += 1; continue }
+        if padding > 0 || ch > 127 { fail win_error(mut rt, "InvalidCharacterError", "The string to be decoded is not correctly encoded.") }
+        bytes.push_byte(ch.to_u8())
+    }
+    if padding > 2 || (padding > 0 && (bytes.len() + padding) % 4 != 0) || bytes.len() % 4 == 1 {
+        fail win_error(mut rt, "InvalidCharacterError", "The string to be decoded is not correctly encoded.")
+    }
+    let decoded = std.enc.base64_decode_vec_with(bytes, .Standard, .Lenient) catch {
+        std.Malformed { .. } => fail win_error(mut rt, "InvalidCharacterError", "The string to be decoded is not correctly encoded.")
+    }
+    rt.str_latin1(decoded)
+}

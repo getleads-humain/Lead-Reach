@@ -1,0 +1,213 @@
+/// Resolve module requests against the referring URL, not the document URL.
+/// The HTML loader owns the module map; the JS parser supplies exact static
+/// specifiers (including re-exports), so strings and comments never cause I/O.
+namespace web
+
+priv fn import_map(mut h: Host, text: str) {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => { h.note("invalid import map"); return } }
+    let .Some(imports) = v.get_view("imports") else { return }
+    if imports is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if i >= 4096 { break }
+            let name = keys.get(i)
+            if name.is_empty() || h.view.scripts.imports.contains(name) { continue }
+            let raw = values.get(i).as_str() ?? ""
+            let address = ""
+            if url_like(raw) && h.resolve(raw) is .Some(u) {
+                if !name.ends_with("/") || u.ends_with("/") { address = u.clone() }
+            }
+            h.view.scripts.imports.insert(name.clone(), move address)
+        }
+    }
+}
+
+priv fn url_like(s: str) -> bool {
+    s.starts_with("/") || s.starts_with("./") || s.starts_with("../") || (try std.url.parse(s)).is_ok()
+}
+
+priv fn mapped_url(entries: Map<str, str>, name: str, from: str) -> Option<str> {
+    let prefix = ""
+    if entries.contains(name) { prefix = base.own(name) }
+    else {
+        for k in entries.keys_view() {
+            if k.ends_with("/") && k.len() > prefix.len() && name.starts_with(k) { prefix = k.clone() }
+        }
+    }
+    if !prefix.is_empty() {
+        let .Some(url) = entries.get_view(prefix) else { return .None }
+        if url.is_empty() { return .None }
+        if name == prefix { return .Some(base.own(url)) }
+        let .Ok(u) = try std.url.resolve(url, name[prefix.len()..]) else { return .None }
+        if !u.text.starts_with(url) { return .None }
+        return .Some(u.text.clone())
+    }
+    if !url_like(name) { return .None }
+    let .Ok(u) = try std.url.resolve(from, name) else { return .None }
+    .Some(u.text.clone())
+}
+
+priv fn module_imports(mut h: Host, ix: u32) {
+    let source = std.mem.take(mut h.view.scripts.items[ix].src)
+    let external = h.view.scripts.items[ix].external && !h.view.scripts.items[ix].url.starts_with("data:")
+    let tree = js.parse_web(mut h, source, external, true) catch {
+        js.ast.SyntaxError { message, .. } => {
+            h.view.scripts.items[ix].state = .Failed
+            h.view.scripts.items[ix].fault = .Some((true, message.clone()))
+            h.note(message)
+            return
+        }
+    }
+    let from = h.view.scripts.items[ix].url.clone()
+    for r in tree.requests {
+        let name = std.text.from_utf8_lossy(tree.str(r.specifier))
+        let .Some(url) = mapped_url(h.view.scripts.imports, name, from) else {
+            h.view.scripts.items[ix].state = .Failed
+            h.view.scripts.items[ix].fault = .Some((false, "Failed to resolve module specifier \"$name\". Relative references must start with either \"/\", \"./\", or \"../\"."))
+            h.note("could not resolve module $name")
+            return
+        }
+        let attrs = tree.list(r.attributes)
+        let json = attrs.len() == 2 && tree.str(attrs[0]).eq("type") && tree.str(attrs[1]).eq("json")
+        if !attrs.is_empty() && !json {
+            h.view.scripts.items[ix].state = .Failed
+            h.note("unsupported import attributes")
+            return
+        }
+        let dep = module_dependency(mut h, url, json)
+        if dep == NO_SLOT {
+            h.view.scripts.items[ix].state = .Failed
+            // One module too many is an error of the page, so window.onerror hears of it.
+            if !h.view.scripts.modules.contains(url) { h.view.scripts.items[ix].fault = .Some((false, "Module graph limit")) }
+            return
+        }
+        h.view.scripts.items[ix].deps.push(dep)
+    }
+    h.view.scripts.items[ix].program.push(move tree)
+}
+
+/// Postorder, once per module even for diamonds and cycles.
+priv fn execution_order(s: Scripts, root: u32) -> Option<Vec<u32>> {
+    let todo: Vec<(u32, bool)> = [(root, false)]
+    let seen: Set<u32> = Set.new()
+    let order: Vec<u32> = []
+    while !todo.is_empty() {
+        let x = todo.pop() ?? (root, true)
+        if x.1 { order.push(x.0); continue }
+        if !seen.insert(x.0) { continue }
+        if s.items[x.0].state is .Loading { return .None }
+        todo.push((x.0, true))
+        let i = s.items[x.0].deps.len()
+        while i > 0 {
+            i -= 1
+            todo.push((s.items[x.0].deps[i], false))
+        }
+    }
+    .Some(move order)
+}
+
+/// Whether everything the module at `root` needs has come, be it right or wrong.
+priv fn graph_loaded(s: Scripts, root: u32) -> bool {
+    let .Some(order) = execution_order(s, root) else { return false }
+    for k in order { if s.items[k].state is .Failed && s.items[k].fault.is_none() { return false } }
+    true
+}
+
+/// A module that is still on its way, among `root` and what it needs. The last import is looked at first: it tends to
+/// come last.
+priv fn loading_module(s: Scripts, root: u32) -> u32 {
+    let todo: Vec<u32> = [root]
+    let seen: Set<u32> = Set.new()
+    while !todo.is_empty() {
+        let k = todo.pop() ?? root
+        if !seen.insert(k) { continue }
+        if s.items[k].state is .Loading { return k }
+        for dep in s.items[k].deps { todo.push(dep) }
+    }
+    NO_SLOT
+}
+
+/// Asked again after every answer, so a script remembers one module it waits for. Once that has come, look at what it
+/// needs itself, and only then at the whole graph.
+priv fn runnable(mut s: Scripts, ix: u32) -> bool {
+    if s.items[ix].state is .Loading { return false }
+    if !s.items[ix].module { return true }
+    let awaited = s.items[ix].awaited
+    if awaited != NO_SLOT { awaited = loading_module(s, awaited) }
+    if awaited == NO_SLOT { awaited = loading_module(s, ix) }
+    s.items[ix].awaited = awaited
+    awaited == NO_SLOT
+}
+
+
+priv fn module_dependency(mut h: Host, url: str, json: bool) -> u32 {
+    if h.view.scripts.modules.lookup(url) is .Some(dep) {
+        return if h.view.scripts.items[dep].json == json { dep } else { NO_SLOT }
+    }
+    if h.view.scripts.modules.len() >= js.MAX_MODULES { h.note("too many module imports"); return NO_SLOT }
+    let dep = h.view.scripts.items.len().to_u32()
+    h.view.scripts.modules.insert(base.own(url), dep)
+    h.view.scripts.items.push(Script {
+        node: base.NO_NODE, order: .Dependency, module: true, external: true
+        state: .Loading, src: "", url: base.own(url), json
+    })
+    request_script(mut h, dep, url, true)
+    dep
+}
+
+priv fn page_module_loader() -> js.ModuleLoader {
+    js.ModuleLoader { load: module_text, resolve: .Some(module_address), request: .Some(import_request) }
+}
+
+priv fn module_address(h: Host, from: str, name: str) -> Option<str> {
+    // What a tool evaluates has a name, not an address: its imports are the document's.
+    let asker = if (try std.url.parse(from)) is .Ok(_) { base.own(from) }
+        else if h.doc.base_url.is_empty() { h.doc.url.clone() } else { h.doc.base_url.clone() }
+    let .Some(url) = mapped_url(h.view.scripts.imports, name, asker) else { return .None }
+    if h.view.scripts.modules.lookup(url) is .Some(k) { return .Some(h.view.scripts.items[k].url.clone()) }
+    .Some(base.own(url))
+}
+
+priv fn import_request(mut h: Host, url: str, json: bool) -> u32 {
+    let ix = module_dependency(mut h, url, json)
+    if ix != NO_SLOT { h.view.scripts.items[ix].importing = true }
+    ix
+}
+
+// JS trees are transferred without copying. JSON is decoded but not parsed
+// by the HTML loader; the JS linker builds its synthetic default export.
+priv fn module_text(mut h: Host, url: str, json: bool) -> Option<str> {
+    if json {
+        for s in h.view.scripts.items {
+            if s.json && s.state is .Done && s.url == url { return .Some(s.src.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn eval_module(mut rt: js.Runtime, ix: u32) fails { js.Throw } {
+    let .Some(order) = execution_order(rt.host.view.scripts, ix) else { fail rt.type_error("incomplete module graph") }
+    let name = rt.host.view.scripts.items[ix].url.clone()
+    let importing = rt.host.view.scripts.items[ix].importing
+    rt.host.view.scripts.items[ix].importing = false
+    for k in order {
+        if rt.host.view.scripts.items[k].state is .Failed {
+            if importing { rt.finish_imports(ix, name, false); return }
+            let .Some(why) = rt.host.view.scripts.items[k].fault.clone() else { fail rt.type_error("module load failed") }
+            if why.0 { fail rt.syntax_error(why.1) }
+            fail rt.type_error(why.1)
+        }
+        if k == ix && !importing { continue }
+        let tree = rt.host.view.scripts.items[k].program.pop() catch { NotFound {} => continue }
+        let url = rt.host.view.scripts.items[k].url.clone()
+        rt.add_module_program(url, move tree)
+    }
+    if importing { rt.finish_imports(ix, name, true); return }
+    let tree = rt.host.view.scripts.items[ix].program.pop() catch { NotFound {} => { return } }
+    let inline = !rt.host.view.scripts.items[ix].external
+    let run = rt.run_module_program(move tree, name, inline)?
+    // What it threw right away is an uncaught error; nobody can handle the promise of a script element.
+    if rt.class_of(run) == js.CLASS_PROMISE && rt.hidden(run, 0).bits == 2 {
+        rt.set_hidden(run, 4, js.TRUE)
+        fail js.Throw { v: rt.hidden(run, 1) }
+    }
+}

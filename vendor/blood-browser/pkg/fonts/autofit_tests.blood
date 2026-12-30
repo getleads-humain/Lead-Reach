@@ -1,0 +1,33 @@
+namespace fonts
+
+/// Heights in 64ths of a pixel of one straight contour, fitted with Liberation Sans's Latin zones.
+priv fn fitted_letter(at: Vec<(i64, i64)>, size: i64) -> Vec<i64> {
+    let g = FitGlyph { ends: [at.len().to_u32() - 1] }
+    let n = at.len().to_u32()
+    for i in 0..n {
+        let p = FitPoint { x: at[i].0, y: at[i].1, off: false, prev: (i + n - 1) % n, next: (i + 1) % n, before: 0, after: 0 }
+        p.before = p.prev
+        p.after = p.next
+        g.points.push(p)
+    }
+    fit_directions(mut g, 0, 2048)
+    find_runs(mut g, 0)
+    weaken(mut g)
+    let m = FitMetrics { stem: 133, widest: 133 }
+    let zones: [(i64, i64, u8); 6] = [(1409,1430,ZONE_TOP),(0,-20,0),(1483,1483,ZONE_TOP),(1082,1102,ZONE_TOP | ZONE_SCALES),(0,-20,0),(-425,-425,0)]
+    for z in zones { m.zones.push(FitZone { flat: z.0, round: z.1, kind: z.2 }) }
+    let _ = fit_heights(mut g, m, 2048, fixed_div(size * 64, 2048), false)
+    let out: Vec<i64> = []
+    for p in g.points { out.push(p.new) }
+    out
+}
+
+test "letters are fitted as FreeType's light autofitter does" {
+    // Both from Liberation Sans, the heights from FreeType 2.13.2 with FT_LOAD_TARGET_LIGHT.
+    let z: Vec<(i64, i64)> = [(83,0),(83,137),(688,943),(117,943),(117,1082),(901,1082),(901,945),(295,139),(922,139),(922,0)]
+    assert fitted_letter(z,11) == [0,47,335,335,384,384,336,48,48,0]
+    assert fitted_letter(z,16) == [0,72,503,503,576,576,504,73,73,0]
+    let h: Vec<(i64, i64)> = [(1121,0),(1121,653),(359,653),(359,0),(168,0),(168,1409),(359,1409),(359,813),(1121,813),(1121,1409),(1312,1409),(1312,0)]
+    assert fitted_letter(h,13) == [0,250,250,0,0,576,576,314,314,576,576,0]
+    assert fitted_letter(h,18) == [0,364,364,0,0,832,832,456,456,832,832,0]
+}

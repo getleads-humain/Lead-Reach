@@ -1,0 +1,80 @@
+---
+title: File inputs and downloads
+description: Select a file from memory and save a download to disk.
+---
+
+Start the [Playwright listener](/docs/playwright). Run these Node modules
+in a new directory.
+
+## Set a file input
+
+```js
+import { chromium } from 'playwright-core';
+
+const port = process.env.CDP_PORT || 9222;
+const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+try {
+  const page = await browser.newPage();
+  await page.setContent('<input type="file" name="attachment">');
+  await page.setInputFiles('input', {
+    name: 'notes.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Meet at noon')
+  });
+  const text = await page.evaluate(async () => {
+    const file = document.querySelector('input').files[0];
+    return file.name + ': ' + await file.text();
+  });
+  console.log(text);
+  await page.close();
+} finally {
+  await browser.close();
+}
+```
+
+Expect `notes.txt: Meet at noon`. This selects the file without submitting
+it. To test an upload, submit the form to a site you control and check
+the bytes it received.
+
+## Save a download
+
+Register the event listener before clicking. Save the file before
+closing the context.
+
+```js
+import { chromium } from 'playwright-core';
+
+const port = process.env.CDP_PORT || 9222;
+const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+try {
+  const context = await browser.newContext({ acceptDownloads: true });
+  const page = await context.newPage();
+  await page.setContent('<a download="trip.txt">Save trip</a>');
+  await page.evaluate(() => {
+    const file = new Blob(['Meet at noon'], { type: 'text/plain' });
+    document.querySelector('a').href = URL.createObjectURL(file);
+  });
+  const pending = page.waitForEvent('download', { timeout: 5000 });
+  await page.locator('a').click();
+  const download = await pending;
+  await download.saveAs('saved-trip.txt');
+  console.log(download.suggestedFilename());
+  await context.close();
+} finally {
+  await browser.close();
+}
+```
+
+Expect `trip.txt` on the console and `Meet at noon` in `saved-trip.txt`.
+Choose your own path instead of trusting a site's suggested filename.
+With a token, [local file access](/docs/security) is off by default.
+
+## If navigation looks canceled
+
+`Page.navigate` can report `net::ERR_ABORTED` with `isDownload` set.
+Check the download event and completion state. When saving through
+`Browser.setDownloadBehavior`, the browser reserves a new name instead
+of overwriting an existing download.
+
+For [WebDriver BiDi](/docs/bidi), configure download behavior before the
+click. The CLI's `-o` saves generated output, not linked attachments.

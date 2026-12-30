@@ -1,0 +1,223 @@
+/// Script-on probe. The only I/O thread is a local fixture server. No DNS,
+/// sockets, file: navigation, proxy fallback or host cookie jar.
+namespace siteprobe
+
+@derive(std.Json)
+priv struct Entry { url: str, headers: Vec<net.Header>, status: u16, body: str }
+@derive(std.Json)
+priv struct Archive { resources: Vec<Entry>, url: str, fonts: Vec<str>, init: str }
+@derive(std.Json)
+priv struct Row {
+    text: str = "", errors: Vec<str> = [], notes: Vec<str> = []
+    failure: str = "", timeout: bool = false, missing: Vec<str> = []
+    phase: str = "", pending: u32 = 0, active: u32 = 0, backlog: u64 = 0
+    stages: Vec<str> = [], us: Vec<u64> = []
+}
+
+priv fn emit(events: std.sync.Sink<net.Event>, move e: net.Event) { let _ = events.send(move e) }
+
+priv fn answer(events: std.sync.Sink<net.Event>, id: net.ReqId, req: net.Request, a: Archive, dir: str) -> bool needs { std.sys.Fs } {
+    if req.method != "GET" && !req.method.is_empty() { return false }
+    let url = req.url.clone()
+    let bytes: Vec<u8> = []
+    let headers: Vec<net.Header> = []
+    let status: u16 = 200
+    let redirected = false
+    for hop in 0..21 {
+        let end = url.find("#") ?? url.len()
+        if url.starts_with("data:") {
+            let .Some((kind, data)) = net.data_body(url[5..end]) else { return false }
+            headers.push(net.Header { name: "content-type", value: move kind })
+            bytes = move data
+        } else {
+            let .Some(i) = a.resources.find_index({ e => e.url == url[..end] }) else { return false }
+            let e = a.resources[i]
+            status = e.status
+            if (status is 301 | 302 | 303 | 307 | 308) && req.redirect != .Manual {
+                if hop >= 20 || req.redirect == .Error { return false }
+                let .Some(j) = e.headers.find_index({ h => h.name == "location" }) else { return false }
+                let dest = std.url.resolve(url, e.headers[j].value) ?? return false
+                url = dest.text.clone()
+                redirected = true
+                continue
+            }
+            if e.body.len() != 64 || e.body.contains("/") { return false }
+            bytes = std.sys.Fs.read("$dir/bytes/${e.body}") ?? return false
+            headers = e.headers.clone()
+        }
+        break
+    }
+    let head = net.Head { status, status_text: if status == 200 { "OK" } else { "" }, url: move url, redirected, headers: move headers, protocol: "cache" }
+    emit(events, .Head { id, head: move head })
+    if req.stream && !bytes.is_empty() {
+        emit(events, .Data { id, bytes: move bytes })
+        emit(events, .Done { id, bytes: [] })
+    } else { emit(events, .Done { id, bytes: move bytes }) }
+    true
+}
+
+/// Empty for each replay, like the corresponding fresh Chrome context.
+/// Script writes are observable by the page, never sent to any origin.
+/// The clock is in seconds; init.js supplies the same fixed wall time.
+priv fn script_cookie(mut jar: net.Jar, url: str, set: str, top: str = "") -> str {
+    let epoch: i64 = 1798070400
+    let u = std.url.parse(url) ?? return ""
+    if u.scheme != "http" && u.scheme != "https" { return "" }
+    let cross = top != "" && net.cookie_site(top) != net.cookie_site(url)
+    if !set.is_empty() { jar.set_line(u, set, .Script, .Same, false, epoch,top,cross) }
+    jar.header(u, .Same, false, epoch, true,top,cross)
+}
+
+priv fn serve(cmds: std.sync.Channel<net.Cmd>, events: std.sync.Sink<net.Event>, a: Archive, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let jar = net.Jar.new()
+    let missing: Vec<str> = []
+    while (try cmds.recv()).ok() is .Some(c) {
+        match c {
+            .Quit => break
+            .Start { id, req } => {
+                if !answer(events, id, req, a, dir) {
+                    if missing.len() < 250 { missing.push("${req.dest} ${req.url[..req.url.floor_char_boundary(std.num.min(req.url.len(), 300))]}") }
+                    emit(events, .Failed { id, kind: .Blocked, message: "not recorded" })
+                }
+            }
+            .Cookie { id, url, set, top } => emit(events, .Cookies { id, text: script_cookie(mut jar,url,set,top) })
+            .WsOpen { id, .. } => emit(events, .WsClosed { id, code: 1006, reason: "", clean: false })
+            .ListFonts(id) => {
+                let files: Vec<net.FontFile> = []
+                for path in a.fonts {
+                    let .Some(s) = (try std.sys.Fs.stat(path)).ok() else { continue }
+                    files.push(net.FontFile { path: path.clone(), size: s.len, mtime: s.modified.ns })
+                }
+                emit(events, .Fonts { id, files: move files, index: std.sys.Fs.read("$dir/fonts.idx") ?? [] })
+            }
+            .ReadFile { id, path } => {
+                let data: Vec<u8> = if a.fonts.contains(path) { std.sys.Fs.read(path) ?? [] } else { [] }
+                emit(events, .Done { id, bytes: move data })
+            }
+            .LoadCache { id, .. } => emit(events, .Done { id, bytes: [] })
+            .SaveCache { name, bytes } => { if name == "fonts.idx" { let _ = try std.sys.Fs.write_atomic("$dir/fonts.idx", bytes) } }
+            _ => {}
+        }
+    }
+    missing
+}
+
+priv fn body_text(d: dom.Document) -> str {
+    let .Some(name) = d.atoms.find("body") else { return "" }
+    let body = d.find(d.root, name)
+    if !body.is_some() { return "" }
+    let text = ""
+    let n = d.at(body).first
+    while n.is_some() {
+        let node = d.at(n)
+        if node.kind is .Text | .CData { text.push(node.text); text.push(" ") }
+        if node.kind is .Element && d.atoms.text(node.name) is "script" | "style" | "noscript" | "template" {
+            n = d.next_skipping(n, body)
+        } else { n = d.next_in(n, body) }
+    }
+    text
+}
+
+priv fn visit(mut p: web.Page, url: str, budget: u64) fails { web.LoadError } {
+    if budget != 0 {
+        // Single deadline, like the CLI's --wait networkidle.
+        let until = web.deadline_in(budget)
+        let _ = p.goto_timed(url, budget)?
+        let t = std.perf.now_ns()
+        p.wait(.NetworkIdle, if t < until { (until - t) / 1_000_000 } else { 0 })?
+        return
+    }
+    let _ = p.goto_timed(url, 8000)?
+    p.wait(.Load, 8000)?
+    p.wait(.Delay(500), 2000)?
+    p.wait(.NetworkIdle, 2000)?
+}
+
+priv fn render(move io: net.Handle, a: Archive, png: str, budget: u64, compare_lcd: str) -> Row needs { std.sys.Fs } {
+    let p = web.Page.open(move io, web.PageOptions { scripts: true, timings: true })
+    defer p.close()
+    p.host.tools.on = true
+    p.host.tools.preload.push(web.ToolScript { source: a.init.clone(), world: "" })
+    let row = Row {}
+    visit(mut p, a.url, budget) catch { web.LoadError { kind, message } => { row.failure = message.clone(); row.timeout = kind is .Timeout } }
+    row.phase = "${p.host.view.phase}"
+    row.pending = p.host.view.pending
+    row.active = p.host.active
+    row.backlog = p.host.backlog.len()
+    row.text = body_text(p.host.doc)
+    for e in p.host.tools.events {
+        if e is .Exception { text, .. } { row.errors.push(text.clone()) }
+    }
+    row.notes = std.mem.take(mut p.host.notes)
+    let bitmap = p.screenshot(web.ShotOptions {}) catch { web.LoadError { message, .. } => { row.failure = message.clone(); return row } }
+    // Change only glyph rasterization for the same tree and prepared images.
+    // Do not advance script time, repump requests or score this as the page.
+    if (compare_lcd == "1" || compare_lcd == "0") && !p.host.view.styles.pool.is_empty() {
+        let v = p.host.view.size
+        let scroll = p.host.view.scroll
+        let clip = base.Rect { x: scroll.x, y: scroll.y, w: v.w, h: v.h }
+        let other = paint.render_with(mut p.host.paint_cache, p.host.view.tree, p.host.doc,
+            p.host.view.styles, mut p.host.db, p.host.pictures, paint.Options { clip, lcd: compare_lcd == "1" })
+        let raster.Bitmap { w, h, px } = move other
+        let bytes = image.png_encode(image.Image { w, h, pixels: move px }) ?? return row
+        let variant = if compare_lcd == "1" { "lcd" } else { "gray" }
+        let _ = try std.sys.Fs.write("$png.$variant.png", bytes)
+    }
+    row.stages = p.host.clock.names.clone()
+    row.us = p.host.clock.us.clone()
+    let raster.Bitmap { w, h, px } = move bitmap
+    let bytes = image.png_encode(image.Image { w, h, pixels: move px }) ?? return row
+    let _ = try std.sys.Fs.write(png, bytes)
+    row
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let argv = std.os.args()
+        if argv.len() != 3 && argv.len() != 4 { return 2 }
+        let budget = if argv.len() == 4 { std.num.min(std.num.parse_u64(argv[3]) ?? return 2, 120000) } else { 0 }
+        let lcd = std.sys.Env.var("SITE_LCD") ?? ""
+        let manifest = std.sys.Fs.read_text(argv[1]) ?? return 3
+        let a = std.json.decode<Archive>(manifest) ?? return 4
+        // A disabled boot means no I/O thread: cookie and worker bindings
+        // then skip the queue. Supply a live waker for our channel server;
+        // it has no sockets registered and waits only on the command channel.
+        let poller = std.sys.Poll.open() ?? return 5
+        let waker = match move (try poller.waker(std.sys.Token { raw: 1 })) {
+            .Ok(w) => w
+            .Err(_) => { let _ = try std.sys.Poll.close(mut poller); return 5 }
+        }
+        let cmds: std.sync.Channel<net.Cmd> = std.sync.Channel.unbounded()
+        let evs: std.sync.Channel<net.Event> = std.sync.Channel.unbounded()
+        let tx = cmds.sink()
+        let events = evs.sink()
+        let row = scope {
+            let t = fork { serve(cmds, events, a, argv[0]) }
+            let boot = net.Boot.make(move waker, 1798070400000.0, std.perf.now_ns(), [42u8; 32])
+            let r = render(net.Handle.make(move tx, move evs, move boot), a, argv[2], budget, lcd)
+            r.missing = std.tasks.Task.join_ok(move t)
+            r
+        }
+        events.release()
+        cmds.release()
+        let _ = try std.sys.Poll.close(mut poller)
+        let _ = try std.sys.Stdio.write_out(std.json.encode(row))
+        0
+    }
+}
+
+test "text compares content after loading, not code or templates" {
+    let d = html.parse("<p>hi<b>there</b><script>1</script><noscript>hidden</noscript><template>never</template>", html.Options { scripting: true })
+    assert body_text(d) == "hi there "
+}
+
+test "script cookies are observable, scoped and not shared across visits" {
+    let jar = net.Jar.new()
+    let url = "https://example.test/a"
+    assert script_cookie(mut jar, url, "pref=on; Secure; Path=/") == "pref=on"
+    assert script_cookie(mut jar, url, "") == "pref=on"
+    assert script_cookie(mut jar, "https://elsewhere.test/", "") == ""
+    let other = net.Jar.new()
+    assert script_cookie(mut other, url, "") == ""
+    assert script_cookie(mut jar, url, "pref=; Max-Age=0; Path=/; Secure") == ""
+}

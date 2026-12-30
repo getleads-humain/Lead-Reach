@@ -1,0 +1,40 @@
+namespace css
+
+/// The family of text that asks for none, in the name that Chrome has for it inside. Scripts read the name of the
+/// font behind it, but a page that names that font itself gets it in every language, and this one goes by language.
+pub const STANDARD_FAMILY: str = "-webkit-standard"
+
+priv fn initial_text() -> TextStyle {
+    TextStyle { color: base.BLACK, families: [base.own(STANDARD_FAMILY)], size: 16.0, weight: 400, slant: .Normal,
+        stretch: 100.0, line_height: .Normal, letter_spacing: 0.0, word_spacing: 0.0, align: .Start,
+        align_last: .Start, indent: .Px(0.0), transform: .None, white_space: .Normal, word_break: .Normal,
+        overflow_wrap: .Normal, hyphens_auto: false, tab_size: 8.0, tab_size_px: false, direction: .Ltr,
+        writing_mode: .HorizontalTb, visibility: .Visible, list_type: .Disc, list_image: .None, list_inside: false,
+        border_collapse: .Separate, border_spacing: base.Size { w: 0.0, h: 0.0 }, caption_bottom: false,
+        empty_cells_hide: false, small_caps: false, kerning: true, ligatures: true, features: [], shadows: [],
+        fill: .None, lang: "", pointer_events: true, cursor: "auto" }
+}
+
+priv fn initial_box(text: u32, color: base.Color) -> ComputedStyle {
+    let edge = BorderSide { width: 3.0, style: .None, color }
+    let zero = Len.Px(0.0)
+    let mid = Len.Pct(50.0)
+    ComputedStyle {
+        text, display: .Inline, display_original: .Inline, position: .Static, float: .None, clear: .None,
+        overflow_x: .Visible, overflow_y: .Visible, box_sizing: .ContentBox, width: .Auto, height: .Auto,
+        min_width: .Auto, min_height: .Auto, max_width: .None, max_height: .None, aspect_ratio: 0.0, aspect_auto: true,
+        margin: [LenAuto.Len(zero); 4], padding: [zero; 4], inset: [LenAuto.Auto; 4], border: [edge; 4],
+        radius: [Radius { x: zero, y: zero }; 4], outline: edge, outline_offset: 0.0, background: base.TRANSPARENT,
+        bg_layers: [], mask_layers: [], box_shadows: [], opacity: 1.0, z_index: .None, vertical_align: .Baseline,
+        decoration: Decoration { lines: 0, style: .Solid, color, thickness: .Auto, offset: .Auto },
+        text_overflow_ellipsis: false, line_clamp: 0, unicode_bidi: .Normal, transform: [],
+        transform_origin: (mid, mid), filters: [], backdrop_filters: [], blend: 0, isolate: false,
+        will_change_stacking: false, clip_path: "", object_fit: .Fill, object_position: (mid, mid),
+        table_layout_fixed: false, flex_direction: .Row, flex_wrap: .NoWrap, flex_grow: 0.0, flex_shrink: 1.0,
+        flex_basis: .Auto, order: 0, justify_content: .Normal, align_content: .Normal, align_items: .Normal,
+        align_self: .Auto, justify_items: .Normal, justify_self: .Auto, row_gap: .Auto, column_gap: .Auto,
+        grid: .None, grid_column: (.Auto, .Auto), grid_row: (.Auto, .Auto), column_count: 0, column_width: .Auto,
+        column_rule: edge, column_span_all: false, content: [], counter_reset: [], counter_increment: [], counter_set: [],
+        appearance_none: true, contain: 0, content_visibility_hidden: false, container_type: 0
+    }
+}

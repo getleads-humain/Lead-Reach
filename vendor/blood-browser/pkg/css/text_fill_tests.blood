@@ -1,0 +1,24 @@
+namespace css
+
+priv fn fill_of_child(outer: str) -> Option<base.Color> {
+    let d = dom.Document.new()
+    let box = d.create_element("div")
+    let word = d.create_element("b")
+    d.append(d.root, box)
+    d.append(box, word)
+    d.set_attr(box, base.atom.STYLE, outer)
+    d.set_attr(word, base.atom.STYLE, "color:#fff")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    s.texts[s.pool[s.of_node[word.ix]].text].fill
+}
+
+// Widgets reset their host with `all: initial`. That froze the host's black into every child's text.
+test "a text fill reset to its initial value follows each child's own colour" {
+    assert fill_of_child("all:initial").is_none()
+    assert fill_of_child("-webkit-text-fill-color:currentcolor").is_none()
+}
+
+test "a text fill with a colour of its own is inherited" {
+    assert fill_of_child("-webkit-text-fill-color:#00f") == Option.Some(base.Color { r: 0, g: 0, b: 255, a: 255 })
+}

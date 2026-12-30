@@ -1,0 +1,576 @@
+namespace layout
+
+priv fn grid_spec(move cols:Vec<css.Track>) -> css.GridStyle {
+    css.GridStyle {
+        columns:css.TrackList { tracks:move cols,names:[] }, rows:css.TrackList { tracks:[],names:[] }
+        auto_columns:[],auto_rows:[.Size(px(40.0))],flow_column:false,dense:false,areas:[]
+    }
+}
+
+priv fn grid_box(move g:css.GridStyle) -> css.ComputedStyle {
+    let s = style(.Grid)
+    s.grid = .Some(std.Box.new(move g))
+    s.column_gap = px(10.0)
+    s.row_gap = px(5.0)
+    move s
+}
+
+test "grid distributes fr and minmax, spans and implicit tracks" {
+    let p = page()
+    let g = grid_spec([.Size(px(80.0)),.Fr(1.0),.MinMax { min:px(100.0),max:.Auto,max_fr:2.0 }])
+    let root = add(mut p,0,grid_box(move g))
+    let a = style(.Block)
+    a.grid_column = (.Line(2),.Line(-1))
+    a.grid_row = (.Line(1),.Auto)
+    let span = add(mut p,root,move a)
+    let left = add(mut p,root,style(.Block))
+    let next = add(mut p,root,style(.Block))
+    let mid = add(mut p,root,style(.Block))
+    let t = solve(p)
+    assert rect(t,span) == base.Rect { x:90.0,y:0.0,w:310.0,h:40.0 }
+    assert rect(t,left).w == 80.0
+    assert rect(t,next).y == 45.0
+    assert rect(t,mid).w == 100.0
+    assert rect(t,root).h == 85.0
+}
+
+test "dense auto-repeat backfills gaps and aligns an item" {
+    let p = page()
+    let g = grid_spec([.AutoRepeat { fit:true,tracks:[.Size(px(120.0))],names:[] }])
+    g.dense = true
+    let root = add(mut p,0,grid_box(move g))
+    let a = style(.Block)
+    a.grid_column = (.Auto,.Span(2))
+    let first = add(mut p,root,a.clone())
+    let second = add(mut p,root,move a)
+    let z = sized(40.0,20.0)
+    z.align_self = .End
+    z.justify_self = .Center
+    let last = add(mut p,root,move z)
+    let t = solve(p)
+    assert rect(t,first).w == 250.0 && rect(t,second).y == 45.0
+    assert rect(t,last) == base.Rect { x:300.0,y:20.0,w:40.0,h:20.0 }
+}
+
+test "grid areas and named negative line occurrences" {
+    let p = page()
+    let name = p.doc.atoms.intern("sidebar")
+    let edge = p.doc.atoms.intern("edge")
+    let g = grid_spec([.Fr(1.0),.Fr(1.0)])
+    g.areas = [[base.NO_ATOM,name],[base.NO_ATOM,name]]
+    g.rows.tracks = [.Size(px(40.0)),.Size(px(40.0))]
+    g.columns.names = [[edge],[edge],[]]
+    let root = add(mut p,0,grid_box(move g))
+    let a = style(.Block)
+    a.grid_column = (.Named { name:edge,nth:-1 },.Auto)
+    a.grid_row = (.Named { name,nth:1 },.Named { name,nth:1 })
+    let right = add(mut p,root,move a)
+    let t = solve(p)
+    assert rect(t,right) == base.Rect { x:205.0,y:0.0,w:195.0,h:85.0 }
+}
+
+test "absolute area uses grid lines without creating another track" {
+    let p = page()
+    let g = grid_spec([.Size(px(90.0)),.Fr(1.0)])
+    g.rows.tracks = [.Size(px(30.0)),.Size(px(55.0))]
+    let s = grid_box(move g)
+    s.position = .Relative
+    let root = add(mut p,0,move s)
+    let a = style(.Block)
+    a.position = .Absolute
+    a.grid_column = (.Line(2),.Line(3))
+    a.grid_row = (.Line(2),.Span(1))
+    a.inset = [css.LenAuto.Len(.Px(0.0));4]
+    let x = add(mut p,root,move a)
+    let t = solve(p)
+    assert rect(t,x) == base.Rect { x:100.0,y:35.0,w:300.0,h:55.0 }
+    assert rect(t,root).h == 90.0
+}
+
+test "subgrid inherits unequal columns and their gutter" {
+    let p = page()
+    let root = add(mut p,0,grid_box(grid_spec([.Size(px(90.0)),.Fr(1.0)])))
+    let g = grid_spec([])
+    g.columns.subgrid = true
+    let s = grid_box(move g)
+    s.column_gap = .Auto
+    s.grid_column = (.Line(1),.Line(-1))
+    let sub = add(mut p,root,move s)
+    let a = add(mut p,sub,style(.Block))
+    let b = add(mut p,sub,style(.Block))
+    let t = solve(p)
+    assert rect(t,a).w == 90.0
+    assert rect(t,b).x == 100.0 && rect(t,b).w == 300.0
+}
+
+test "cards that share rows through subgrid line up and keep their padding" {
+    let p = page()
+    let g = grid_spec([.Fr(1.0),.Fr(1.0)])
+    g.auto_rows = []
+    let root = add(mut p,0,grid_box(move g))
+    let card = grid_spec([])
+    card.auto_rows = []
+    card.rows.subgrid = true
+    let s = grid_box(move card)
+    s.grid_row = (.Auto,.Span(2))
+    s.padding = [.Px(7.0),.Px(0.0),.Px(9.0),.Px(0.0)]
+    let one = add(mut p,root,s.clone())
+    let two = add(mut p,root,move s)
+    let a = add(mut p,one,sized(40.0,60.0))
+    let b = add(mut p,one,sized(40.0,10.0))
+    let c = add(mut p,two,sized(40.0,20.0))
+    let d = add(mut p,two,sized(40.0,30.0))
+    let t = solve(p)
+    assert rect(t,a).y == 7.0 && rect(t,c).y == 7.0
+    assert rect(t,b).y == 72.0 && rect(t,d).y == 72.0
+    assert rect(t,one).h == 111.0 && rect(t,two).h == 111.0
+}
+
+test "columns are as wide as the widest item of any row that shares them" {
+    let p = page()
+    let root = add(mut p,0,grid_box(grid_spec([.Size(.MaxContent),.Fr(1.0)])))
+    let row = grid_spec([])
+    row.columns.subgrid = true
+    let s = grid_box(move row)
+    s.grid_column = (.Line(1),.Line(-1))
+    s.padding = [.Px(0.0),.Px(0.0),.Px(0.0),.Px(6.0)]
+    s.column_gap = px(20.0)
+    let one = add(mut p,root,s.clone())
+    let two = add(mut p,root,move s)
+    let _ = add(mut p,one,sized(50.0,10.0))
+    let b = add(mut p,one,style(.Block))
+    let _ = add(mut p,two,sized(130.0,10.0))
+    let d = add(mut p,two,style(.Block))
+    let t = solve(p)
+    assert rect(t,b).x == 156.0 && rect(t,b).w == 244.0
+    assert rect(t,d).x == 156.0 && rect(t,d).w == 244.0
+}
+
+test "nested finite minmax takes remaining width after the min-content rail" {
+    let p = page()
+    let outer = grid_spec([.Size(px(90.0)),.MinMax { min:px(0.0),max:.Auto,max_fr:1.0 }])
+    let root = add(mut p,0,grid_box(move outer))
+    let nav = add(mut p,root,style(.Block))
+    let inner = grid_spec([.MinMax { min:px(0.0),max:px(600.0),max_fr:0.0 },.Size(.MinContent)])
+    let pane = add(mut p,root,grid_box(move inner))
+    let article = add(mut p,pane,style(.Block))
+    let text = words(mut p,article,"short")
+    let rail = add(mut p,pane,sized(70.0,12.0))
+    let t = solve(p)
+    assert rect(t,nav).w == 90.0
+    assert rect(t,pane).w == 300.0
+    assert rect(t,article).w == 220.0 && rect(t,text).w < 220.0
+    assert rect(t,rail).x == 330.0
+}
+
+test "finite grid maximums freeze and redistribute before fr" {
+    let p = page()
+    let g = grid_spec([.MinMax { min:px(0.0),max:px(40.0),max_fr:0.0 },.MinMax { min:px(10.0),max:px(260.0),max_fr:0.0 },.Fr(1.0)])
+    let root = add(mut p,0,grid_box(move g))
+    let a = add(mut p,root,style(.Block))
+    let b = add(mut p,root,style(.Block))
+    let z = add(mut p,root,style(.Block))
+    let t = solve(p)
+    assert rect(t,a).w == 40.0 && rect(t,b).w == 260.0 && rect(t,z).w == 80.0
+}
+
+test "subgrid auto-fill expands line names and propagates through nested grids" {
+    let p = page()
+    let name = p.doc.atoms.intern("inner")
+    let root = add(mut p,0,grid_box(grid_spec([.Fr(1.0),.Fr(1.0),.Fr(1.0)])))
+    let g = grid_spec([])
+    g.columns.subgrid = true
+    g.columns.names = [[],[]]
+    g.columns.auto_line_at = 1
+    g.columns.auto_names = [[name]]
+    let s = grid_box(move g)
+    s.grid_column = (.Line(1),.Line(-1))
+    let outer = add(mut p,root,move s)
+    let g2 = grid_spec([])
+    g2.columns.subgrid = true
+    let s2 = grid_box(move g2)
+    s2.grid_column = (.Line(1),.Line(-1))
+    let sub = add(mut p,outer,move s2)
+    let a = style(.Block)
+    a.grid_column = (.Named { name,nth:-1 },.Auto)
+    let last = add(mut p,sub,a.clone())
+    a.grid_column = (.Named { name,nth:1 },.Auto)
+    let mid = add(mut p,sub,move a)
+    let t = solve(p)
+    assert t.boxes[t.of_node[last]].col == 2
+    assert t.boxes[t.of_node[mid]].col == 1
+}
+
+test "grid cyclic percentage minima resolve against remaining space" {
+    let p = page()
+    let g = grid_spec([.Size(px(90.0)),.Size(.Auto)])
+    let root = add(mut p,0,grid_box(move g))
+    let s = style(.Block)
+    s.grid_column = (.Line(2),.Auto)
+    s.min_width = .Len(.Pct(100.0))
+    s.width = .Len(.Pct(100.0))
+    let x = add(mut p,root,move s)
+    let _ = add(mut p,x,sized(600.0,12.0))
+    let t = solve(p)
+    assert rect(t,x).w == 300.0
+}
+
+test "vertical grid resolves absolute lines on physical axes before self-alignment" {
+    let p = page()
+    p.s.texts[0].writing_mode = .VerticalRl
+    let g = grid_spec([.Size(px(10.0)),.Size(px(40.0))])
+    g.rows.tracks = [.Size(px(30.0)),.Size(px(20.0))]
+    let s = grid_box(move g)
+    s.position = .Relative
+    s.width = px(80.0)
+    s.height = px(75.0)
+    let root = add(mut p,0,move s)
+    let child = sized(10.0,12.0)
+    child.position = .Absolute
+    child.grid_row = (.Line(2),.Line(3))
+    child.grid_column = (.Line(2),.Line(3))
+    child.justify_self = .Center
+    let x = add(mut p,root,move child)
+    let t = solve(p)
+    assert rect(t,x).x == 35.0 && rect(t,x).y == 34.0
+}
+
+test "scroll containers and explicit zero minima do not enlarge tracks" {
+    let p = page()
+    let g = grid_spec([.Fr(1.0),.Fr(1.0)])
+    g.auto_rows = []
+    let s = grid_box(move g)
+    s.height = px(100.0)
+    let grid = add(mut p,0,move s)
+    let item = style(.Block)
+    item.min_width = px(0.0)
+    item.overflow_y = .Auto
+    let x = add(mut p,grid,move item)
+    let _ = add(mut p,x,sized(500.0,300.0))
+    let _ = add(mut p,grid,style(.Block))
+    let t = solve(p)
+    assert rect(t,x).w == 195.0 && rect(t,x).h == 100.0
+    assert t.boxes[t.of_node[x]].scroll_h == 300.0
+}
+
+test "auto grid row baseline includes the largest ascent and descent" {
+    let p = page()
+    let g = grid_spec([.Fr(1.0),.Fr(1.0)])
+    g.auto_rows = []
+    let s = grid_box(move g)
+    s.align_items = .Baseline
+    let x = add(mut p,0,move s)
+    let item = style(.Block)
+    item.padding[0] = .Px(10.0)
+    let a = add(mut p,x,item.clone())
+    let _ = words(mut p,a,"top")
+    item.padding[0] = .Px(0.0)
+    item.padding[2] = .Px(15.0)
+    let b = add(mut p,x,move item)
+    let _ = words(mut p,b,"bottom")
+    let t = solve(p)
+    assert rect(t,b).y == 10.0 && rect(t,x).h == 45.0
+}
+
+test "auto-fill expands named lines before resolving positive and negative occurrences" {
+    let p = page()
+    let x = p.doc.atoms.intern("inside")
+    let s = grid_box(grid_spec([.AutoRepeat { fit:false,tracks:[.Size(px(90.0))],names:[[x],[]] }]))
+    let g = add(mut p,0,move s)
+    let item = style(.Block)
+    item.grid_column = (.Named { name:x,nth:2 },.Auto)
+    let second = add(mut p,g,item.clone())
+    item.grid_column = (.Named { name:x,nth:-1 },.Auto)
+    let last = add(mut p,g,move item)
+    let t = solve(p)
+    assert rect(t,second).x == 100.0
+    assert rect(t,last).x == 300.0
+}
+
+test "auto grid tracks keep different preferred heights after stretching" {
+    let p = page()
+    let g = grid_spec([.Fr(1.0)])
+    g.auto_rows = []
+    let s = grid_box(move g)
+    s.height = px(125.0)
+    let root = add(mut p,0,move s)
+    let item = style(.Block)
+    item.overflow_y = .Hidden
+    let a = add(mut p,root,item.clone())
+    let _ = add(mut p,a,sized(20.0,40.0))
+    let b = add(mut p,root,move item)
+    let _ = add(mut p,b,sized(20.0,80.0))
+    let t = solve(p)
+    assert rect(t,a).h == 40.0 && rect(t,b).h == 80.0 && rect(t,b).y == 45.0
+}
+
+test "auto column with a clipped menu yields space for a fractional sibling" {
+    let p = page()
+    let s = grid_box(grid_spec([.Size(.Auto),.Fr(1.0)]))
+    s.width = px(120.0)
+    let root = add(mut p,0,move s)
+    let item = style(.Block)
+    item.overflow_x = .Hidden
+    let menu = add(mut p,root,move item)
+    let _ = add(mut p,menu,sized(180.0,20.0))
+    let next = add(mut p,root,sized(40.0,20.0))
+    let t = solve(p)
+    assert rect(t,menu).w == 70.0
+    assert rect(t,next).x == 80.0
+}
+
+test "inline flex bases include the preferred width of zero-minimum auto grid tracks" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let button = add(mut p,root,style(.InlineFlex))
+    let g = grid_spec([.Size(.MinContent),.MinMax { min:px(0.0),max:.Auto,max_fr:0.0 }])
+    let s = grid_box(move g)
+    s.flex_grow = 1.0
+    s.flex_shrink = 0.0
+    let grid = add(mut p,button,move s)
+    let _ = add(mut p,grid,sized(24.0,12.0))
+    let label = add(mut p,grid,style(.Block))
+    let text = words(mut p,label,"Notifications")
+    let t = solve(p)
+    assert rect(t,label).w > 0.0
+    assert (rect(t,label).w - rect(t,text).w).abs() < EPS
+    assert (rect(t,button).w - 34.0 - rect(t,text).w).abs() < EPS
+}
+
+test "grid minimum and maximum depend on different sizing functions" {
+    let p = page()
+    let g = grid_spec([.MinMax { min:px(0.0),max:.Auto,max_fr:0.0 }])
+    g.rows.tracks = [.MinMax { min:px(0.0),max:.Auto,max_fr:0.0 }]
+    let s = grid_box(move g)
+    s.width = .MinContent
+    let small = add(mut p,0,s.clone())
+    let _ = add(mut p,small,sized(90.0,23.0))
+    s.width = .MaxContent
+    let large = add(mut p,0,move s)
+    let child = add(mut p,large,style(.Block))
+    let _ = add(mut p,child,sized(90.0,23.0))
+    let t = solve(p)
+    assert rect(t,small).w == 0.0 && rect(t,large).w == 90.0
+    assert rect(t,child).h == 23.0 && rect(t,large).h == 23.0
+}
+
+test "indefinite fractional rows never shrink below their intrinsic base sizes" {
+    let p = page()
+    let g = grid_spec([.Fr(1.0)])
+    g.rows.tracks = [.Fr(0.5),.Fr(2.0)]
+    let root = add(mut p,0,grid_box(move g))
+    let a = add(mut p,root,style(.Block))
+    let _ = add(mut p,a,sized(10.0,40.0))
+    let b = add(mut p,root,style(.Block))
+    let _ = add(mut p,b,sized(10.0,20.0))
+    let t = solve(p)
+    assert rect(t,root).h == 125.0
+    assert rect(t,a).h == 40.0 && rect(t,b).h == 80.0
+}
+
+test "auto-fill counts the definite maximum and expands area aliases inside repeats" {
+    let p = page()
+    let name = p.doc.atoms.intern("story")
+    let start = p.doc.atoms.intern("story-start")
+    let end = p.doc.atoms.intern("story-end")
+    let g = grid_spec([.AutoRepeat { fit:false,tracks:[.MinMax { min:px(0.0),max:px(90.0),max_fr:0.0 }],
+        names:[[start],[end]] }])
+    let root = add(mut p,0,grid_box(move g))
+    let a = style(.Block)
+    a.grid_column = (.Named { name,nth:1 },.Named { name,nth:1 })
+    let head = add(mut p,root,move a)
+    let last = style(.Block)
+    last.grid_column = (.Line(-2),.Line(-1))
+    let tail = add(mut p,root,move last)
+    let t = solve(p)
+    assert rect(t,head).x == 0.0 && rect(t,head).w == 90.0
+    assert rect(t,tail).x == 300.0
+}
+
+test "named spans count the next matching lines in either direction" {
+    let p = page()
+    let name = p.doc.atoms.intern("edge")
+    let g = grid_spec([.Size(px(25.0)),.Size(px(35.0)),.Size(px(45.0)),.Size(px(55.0))])
+    g.columns.names = [[name],[],[name],[],[name]]
+    let root = add(mut p,0,grid_box(move g))
+    let s = style(.Block)
+    s.grid_column = (.Line(1),.SpanNamed { name,nth:1 })
+    let a = add(mut p,root,s.clone())
+    s.grid_column = (.SpanNamed { name,nth:1 },.Line(-1))
+    let b = add(mut p,root,move s)
+    let t = solve(p)
+    assert rect(t,a).w == 70.0 && rect(t,b).w == 110.0
+}
+
+test "the first implicit area edge beats a later explicit namesake after auto-fill" {
+    let p = page()
+    let story = p.doc.atoms.intern("story")
+    let end = p.doc.atoms.intern("story-end")
+    let g = grid_spec([.AutoRepeat { fit:false,tracks:[.Size(px(90.0))],names:[] },.Size(px(90.0))])
+    g.columns.names = [[],[end],[]]
+    g.areas = [[story]]
+    let root = add(mut p,0,grid_box(move g))
+    let s = style(.Block)
+    s.grid_column = (.Named { name:story,nth:1 },.Named { name:story,nth:1 })
+    let child = add(mut p,root,move s)
+    let t = solve(p)
+    assert rect(t,child).w == 90.0
+}
+
+test "a vertical flex or grid container shrinks across horizontal text, and its grid items still stretch" {
+    let p = page()
+    p.s.texts[0].writing_mode = .HorizontalTb
+    let root = add(mut p,0,style(.Block))
+    let turned = p.s.texts[0].clone()
+    turned.writing_mode = .VerticalRl
+    p.s.texts.push(move turned)
+    let tx = (p.s.texts.len() - 1).to_u32()
+    let made: Vec<u32> = []
+    for d in [css.Display.Flex,css.Display.Grid] {
+        let outer = style(d)
+        outer.text = tx
+        let box = add(mut p,root,move outer)
+        let inner = style(.Block)
+        inner.text = tx
+        inner.width = px(30.0)
+        inner.height = px(20.0)
+        let _ = add(mut p,box,move inner)
+        made.push(box)
+    }
+    let fixed = style(.Grid)
+    fixed.text = tx
+    fixed.width = px(200.0)
+    fixed.height = px(100.0)
+    let grid = add(mut p,root,move fixed)
+    let item = style(.Block)
+    item.text = tx
+    let child = add(mut p,grid,move item)
+    let t = solve(p)
+    assert rect(t,made[0]).w == 30.0 && rect(t,made[1]).w == 30.0
+    assert rect(t,child).w == 200.0
+}
+
+test "horizontal text in a vertical block wraps at its width, and turned text in a line is a box on its edge" {
+    let p = page()
+    p.s.texts[0].writing_mode = .HorizontalTb
+    let turned = p.s.texts[0].clone()
+    turned.writing_mode = .VerticalLr
+    p.s.texts.push(move turned)
+    let tx = (p.s.texts.len() - 1).to_u32()
+    let root = add(mut p,0,style(.Block))
+    let outer = style(.Block)
+    outer.text = tx
+    outer.width = px(36.0)
+    let column = add(mut p,root,move outer)
+    let box = add(mut p,column,style(.Block))
+    let _ = words(mut p,box,"abc def")
+    let line = add(mut p,root,style(.Block))
+    let run = style(.Inline)
+    run.text = tx
+    let span = add(mut p,line,move run)
+    let _ = words(mut p,span,"abc")
+    let t = solve(p)
+    assert rect(t,box).h == 40.0 && rect(t,column).h == 40.0
+    assert rect(t,span).w == 20.0 && rect(t,span).y == rect(t,line).y
+}
+
+test "a height that follows the row lets it close over an item without a content minimum" {
+    // Item height, min-height, whether it scrolls; then the row's and the item's heights in Chrome.
+    let full = css.Dim.Len(css.Len.Pct(100.0))
+    let half_row = css.Dim.Len(css.Len.Pct(50.0))
+    let cases:Vec<(css.Dim,css.Dim,bool,f32,f32)> = [
+        (full,px(0.0),true,500.0,500.0)
+        (half_row,px(0.0),true,500.0,250.0)
+        (css.Dim.Stretch,px(0.0),true,500.0,500.0)
+        (css.Dim.FitContent,px(0.0),true,500.0,2000.0)
+        (full,px(0.0),false,500.0,500.0)
+        (full,css.Dim.Auto,true,500.0,500.0)
+        (full,px(700.0),true,700.0,700.0)
+        (full,css.Dim.Auto,false,2000.0,2000.0)
+        (px(700.0),px(0.0),true,700.0,700.0)
+    ]
+    for v in cases {
+        let p = page()
+        let g = grid_spec([.Fr(1.0)])
+        g.auto_rows = [.Size(.Auto)]
+        let s = grid_box(move g)
+        s.height = px(500.0)
+        let root = add(mut p,0,move s)
+        let item = style(.Block)
+        item.height = v.0
+        item.min_height = v.1
+        if v.2 { item.overflow_y = .Auto }
+        let pane = add(mut p,root,move item)
+        let _ = add(mut p,pane,sized(20.0,2000.0))
+        let t = solve(p)
+        assert t.grids[0].rows[0] == v.3
+        assert rect(t,pane).h == v.4
+    }
+}
+
+test "row-following heights preserve fixed and intrinsic minimum contributions" {
+    let full = css.Dim.Len(css.Len.Pct(100.0))
+    // Fixed calc-size(any, 700px) must not be treated as a percentage merely
+    // because calc-size is represented by Len.Expr.
+    let expr_height = css.Dim.Len(css.Len.Expr(0))
+    for (height, minimum, scroll, want) in [(expr_height,px(0.0),true,700.0f32), (expr_height,px(0.0),true,500.0),
+            (full,css.Dim.MaxContent,true,2000.0), (full,css.Dim.MaxContent,false,2000.0)] {
+        let p = page()
+        let g = grid_spec([.Fr(1.0)])
+        g.auto_rows = [.Size(.Auto)]
+        let s = grid_box(move g)
+        s.height = px(500.0)
+        let root = add(mut p,0,move s)
+        let item = style(.Block)
+        item.height = height
+        item.min_height = minimum
+        if scroll { item.overflow_y = .Auto }
+        let pane = add(mut p,root,move item)
+        let _ = add(mut p,pane,sized(20.0,2000.0))
+        if height is .Len(.Expr(_)) {
+            if want == 700.0 {
+                p.s.exprs.push(css.LenExpr.Sized { basis:px(0.0),formula:.Dim { v:700.0,u:.Px } })
+            } else {
+                p.s.exprs.push(css.LenExpr.Sized { basis:full,formula:.Kw(css.kw.SIZE) })
+            }
+        }
+        let t = solve(p)
+        assert t.grids[0].rows[0] == want
+        assert rect(t,pane).h == want
+    }
+}
+
+test "ordinary automatic grid rows keep their content height" {
+    let p = page()
+    let g = grid_spec([.Fr(1.0)])
+    g.auto_rows = [.Size(.Auto)]
+    let s = grid_box(move g)
+    s.height = px(500.0)
+    let root = add(mut p,0,move s)
+    let pane = add(mut p,root,style(.Block))
+    let _ = add(mut p,pane,sized(20.0,2000.0))
+    let t = solve(p)
+    assert t.grids[0].rows[0] == 2000.0
+    assert rect(t,pane).h == 2000.0
+}
+
+test "a percentage row gap is part of the height that the rows gave the grid" {
+    // Chrome's numbers: rows of 50, the height without a gap, and the offsets of the second and third row.
+    for (gap,low,want) in [(css.Dim.Len(css.Len.Pct(10.0)),0.0f32,(150.0f32,65.0f32,130.0f32)), (css.Dim.Len(css.Len.Pct(10.0)),200.0,(200.0,70.0,140.0)),
+            (css.Dim.Len(css.Len.Calc { px:5.0,pct:10.0 }),0.0,(160.0,71.0,142.0)), (px(5.0),0.0,(160.0,55.0,110.0))] {
+        let p = page()
+        let g = grid_spec([.Fr(1.0)])
+        g.auto_rows = [.Size(px(50.0))]
+        let s = grid_box(move g)
+        s.row_gap = gap
+        s.min_height = px(low)
+        let root = add(mut p,0,move s)
+        let _ = add(mut p,root,style(.Block))
+        let second = add(mut p,root,style(.Block))
+        let third = add(mut p,root,style(.Block))
+        let t = solve(p)
+        assert rect(t,root).h == want.0
+        assert rect(t,second).y == want.1 && rect(t,third).y == want.2
+        assert rect(t,second).h == 50.0
+    }
+}

@@ -1,0 +1,39 @@
+namespace layout
+
+/// `outer` around `inner`, laid out in 800 by 600.
+priv fn nested(outer: str, middle: str, inner: str) -> f32 {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    let c = d.create_element("div")
+    d.append(d.root, a)
+    d.append(a, b)
+    d.append(b, c)
+    d.set_attr(a, base.atom.STYLE, outer)
+    d.set_attr(b, base.atom.STYLE, middle)
+    d.set_attr(c, base.atom.STYLE, "height:10px;$inner")
+    let inside = d.create_element("div")
+    d.set_attr(inside, base.atom.STYLE, "width:50px")
+    d.append(c, inside)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div{display:block}", "")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = run(d, s, mut db, Map.new(), Options { viewport: base.Size { w: 800.0, h: 600.0 } })
+    t.boxes[t.of_node[c.ix]].w
+}
+
+test "a width with a share in it doesn't make the container it is a share of wide" {
+    // Each of these is as wide as what is inside while the container asks how much that is.
+    for w in ["min(100%,480px)", "max(20%,50px)", "clamp(10px,100%,480px)", "min(100% - 1px + 1px,480px)"] {
+        assert nested("", "float:left", "width:$w") == 50.0
+        assert nested("", "display:inline-block", "width:$w") == 50.0
+        assert nested("", "display:flex;float:left", "width:$w") == 50.0
+    }
+    // Then the share is known, and the limit holds.
+    assert nested("", "width:700px", "width:min(100%,480px)") == 480.0
+    assert nested("", "width:300px", "width:min(100%,480px)") == 300.0
+    // A column takes its share of the room, not 480px.
+    let w = nested("display:grid;grid-template-columns:1fr 3fr;width:400px", "", "width:min(100%,480px)")
+    assert w == 100.0
+}

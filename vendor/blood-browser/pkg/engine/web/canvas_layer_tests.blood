@@ -1,0 +1,60 @@
+namespace web
+
+test "canvas JS: a layer opened under a singular transform never composites" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let _ = canvas_test_element(mut rt)
+    assert rt.eval_script("""
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "red";
+        ctx.fillRect(0,0,2,1);
+        ctx.save();
+        ctx.scale(0,1);
+        ctx.globalCompositeOperation = "copy";
+        ctx.beginLayer();
+        ctx.resetTransform();
+        ctx.save();
+        ctx.fillStyle = "blue";
+        ctx.fillRect(0,0,1,1);
+        ctx.restore();
+        ctx.beginLayer();
+        ctx.clearRect(0,0,2,1);
+        ctx.endLayer();
+        ctx.endLayer();
+        const restored = ctx.getTransform().a === 0 && ctx.globalCompositeOperation === "copy";
+        ctx.restore();
+        ctx.beginLayer();
+        ctx.fillStyle = "lime";
+        ctx.fillRect(2,0,1,1);
+        ctx.endLayer();
+        restored && ctx.getImageData(0,0,3,1).data.join() === '255,0,0,255,255,0,0,255,0,255,0,255'
+        ""","canvas")? == js.TRUE
+}
+
+test "canvas JS: a discarded inner layer does not disturb an offscreen parent clip" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt, false)
+    assert rt.eval_script("""
+        const g = new OffscreenCanvas(3,1).getContext("2d");
+        g.fillStyle = "blue";
+        g.fillRect(0,0,3,1);
+        g.beginLayer();
+        g.rect(0,0,2,1);
+        g.clip();
+        g.save();
+        g.setTransform(1,1,1,1,0,0);
+        g.shadowOffsetX = 1;
+        g.shadowColor = "lime";
+        g.beginLayer();
+        g.resetTransform();
+        g.fillStyle = "red";
+        g.fillRect(0,0,1,1);
+        g.endLayer();
+        g.restore();
+        g.fillStyle = "white";
+        g.fillRect(1,0,2,1);
+        g.endLayer();
+        g.getImageData(0,0,3,1).data.join() === '0,0,255,255,255,255,255,255,0,0,255,255'
+        ""","canvas")? == js.TRUE
+}

@@ -1,0 +1,48 @@
+namespace web
+
+/// A binding can come from either window. Its receiver, not the method's
+/// realm, owns the node arena and event list. Only internal mirrors have
+/// this lookup entry: never unwrap a Proxy constructed by script.
+pub fn peer_operation(mut rt: js.Runtime, a: js.Args, native: u32) -> bool fails { js.Throw } {
+    let key = peer_key(rt.host.at,rt.this(a).ix())
+    let .Some(i) = rt.host.html_api.bridge.wrappers.lookup(key) else { return false }
+    let .Some(m) = borrowed_method(native) else { return false }
+    let r = rt.host.html_api.bridge.refs[i]
+    let doc = if r.ix == 0 { frame_current(rt.host,r.doc) } else { r.doc }
+    if !frame_access(rt.host,rt.host.at,doc) { fail foreign_error(mut rt) }
+    if a.argc > 65536 { fail rt.range_error("Too many frame arguments") }
+    let inputs: Vec<PeerValue> = []
+    for j in 0u32..a.argc { inputs.push(peer_export(mut rt,rt.arg(a,j))) }
+    let back = peer_enter(mut rt,doc)?
+    let result = try run_borrowed(mut rt,r,m,inputs)
+    let value = match result { .Ok(v) => v, .Err(e) => e.v }
+    let exported = peer_export(mut rt,value)
+    peer_leave(mut rt,back)
+    let local = peer_import(mut rt,exported)?
+    if result.is_err() { fail js.Throw { v: local } }
+    rt.ret = local
+    true
+}
+
+/// Only ordinary instance operations, not constructors, accessors, or
+/// global methods. The dispatch ID comes from the generated binding.
+priv fn borrowed_method(native:u32) -> Option<Member> {
+    for cls in [CLS_EVENT_TARGET,CLS_DOCUMENT,CLS_ELEMENT,CLS_NODE] {
+        let iface = IFACES[cls]
+        for j in iface.from..iface.to {
+            let item = member_at(iface.area,j)
+            if item.get == native && item.kind == 0 && item.flags & 1 == 0 { return .Some(item) }
+        }
+    }
+    .None
+}
+
+priv fn run_borrowed(mut rt:js.Runtime, r:PeerRef, m:Member, inputs:[PeerValue]) -> js.Value fails { js.Throw } {
+    let receiver = if r.ix == 0 { rt.global() } else { peer_proxy(mut rt,r)? }
+    let args: Vec<js.Value> = []
+    for input in inputs { args.push(peer_import(mut rt,input)?) }
+    // Call the binding, not a possibly overwritten method on the node.
+    // This also keeps conversion, brand and overload checks in one place.
+    let f = rt.new_native(rt.host.bindings.modules[m.get >> 16],m.get & 65535,m.name,m.len)
+    rt.call(f,receiver,args)?
+}

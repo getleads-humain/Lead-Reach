@@ -1,0 +1,176 @@
+namespace web
+
+test "removing a menu portal sends blur and focusout while the item is connected" {
+    let p = input_page("<button id=trigger>Open</button><div id=panel><div id=item role=menuitem tabindex=-1>Sign out</div></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        let log=[];
+        for(const name of ['blur','focusout']) document.addEventListener(name,e=>log.push([e.type,e.target.id,e.target.isConnected,e.relatedTarget]),true);
+        item.focus();
+        document.body.removeChild(panel);
+        trigger.focus();
+        JSON.stringify(log)==='[["blur","item",true,null],["focusout","item",true,null]]' && document.activeElement===trigger
+        """)? == "true"
+}
+
+test "remove keeps a subtree reparented by blur and preserves unrelated focus" {
+    let p = input_page("<div id=panel><button id=item>one</button></div><button id=other>two</button><div id=dest></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        let count=0, nameSeen='';
+        item.onblur=()=>{count++;dest.append(panel);other.focus()};
+        item.focus(); try { panel.remove() } catch(e) { nameSeen=e.name }
+        nameSeen==='NotFoundError' && count===1 && panel.parentNode===dest && document.activeElement===other
+        """)? == "true"
+}
+
+test "removeChild rechecks its child after a blur listener moves it" {
+    let p = input_page("<div id=panel><button id=item>one</button></div><div id=dest></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        let nameSeen='';
+        item.onblur=()=>dest.append(item);item.focus();
+        try { panel.removeChild(item) } catch(e) { nameSeen=e.name }
+        nameSeen==='NotFoundError' && item.parentNode===dest
+        """)? == "true"
+}
+
+test "a blur handler can synchronously detach the item before focusout reaches the document" {
+    // Chrome 151 delivers only blur to the document in this case. An
+    // event fired after nested removal cannot use the old ancestor path.
+    let p = input_page("<div id=panel><button id=item>one</button></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        let log=[];
+        for(const name of ['blur','focusout']) document.addEventListener(name,e=>log.push(e.type),true);
+        const button=item;
+        button.addEventListener('focusout',()=>log.push('target:'+button.isConnected));
+        button.onblur=()=>button.remove();
+        button.focus(); panel.remove();
+        log.join(',')==='blur,target:false' && button.parentNode===null
+        """)? == "true"
+}
+
+test "remove rechecks the original parent if the focused node itself moves" {
+    // Chrome 151 throws NotFoundError for both remove() and removeChild()
+    // when a blur handler moves their target. The new parent keeps it.
+    let p = input_page("<div id=panel><button id=item>move</button></div><div id=dest></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        const saved=item;
+        let result='';
+        saved.focus();
+        saved.onblur=()=>dest.append(saved);
+        try { saved.remove() } catch(e) { result=e.name }
+        result==='NotFoundError' && saved.parentNode===dest && saved.isConnected
+        """)? == "true"
+}
+
+test "replacing or moving a focused subtree clears focus before it can be reinserted" {
+    let p = input_page("<div id=source></div><div id=dest></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        const panel = document.createElement('div');
+        const button = panel.appendChild(document.createElement('button'));
+        const events = [];
+        for (const name of ['blur','focusout','focusin']) {
+            button.addEventListener(name, e => events.push(e.type + ':' + button.isConnected));
+        }
+        [
+            () => source.replaceChildren(),
+            () => source.replaceChild(document.createElement('span'), panel),
+            () => source.innerHTML = '',
+            () => source.textContent = '',
+            () => dest.append(panel)
+        ].every(change => {
+            source.append(panel);
+            button.focus();
+            if (document.activeElement !== button) return false;
+            events.length = 0;
+            change();
+            if (!panel.parentNode) source.append(panel);
+            if (document.activeElement !== document.body || button.matches(':focus')) return false;
+            button.focus();
+            return events.join() === 'blur:true,focusout:true,focusin:true';
+        })
+        """)? == "true"
+}
+
+test "replacement and insertion recheck the tree after blur" {
+    let p = input_page("<div id=src></div><div id=dest></div><div id=other></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        [button => src.replaceChild(document.createElement('i'), button),
+         button => dest.append(button)].every(change => {
+            const button = src.appendChild(document.createElement('button'));
+            button.focus();
+            button.onblur = () => other.append(button);
+            try { change(button) } catch (e) {
+                return e.name === 'NotFoundError' && button.parentNode === other;
+            }
+            return false;
+        })
+        """)? == "true"
+}
+
+test "replacing light children leaves focus on the parent or in its shadow tree" {
+    let p = input_page("<div id=panel tabindex=0><span></span></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        panel.focus();
+        panel.replaceChildren('new');
+        const kept = document.activeElement === panel;
+        const root = panel.attachShadow({mode:'open'});
+        const button = root.appendChild(document.createElement('button'));
+        button.focus();
+        panel.textContent = '';
+        kept && root.activeElement === button
+        """)? == "true"
+}
+
+test "replaceChild records the removal when blur removes the insertion point" {
+    let p = input_page("<div id=panel><button id=item></button><i id=anchor></i></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        const button = item, next = anchor;
+        const observer = new MutationObserver(() => {});
+        observer.observe(panel, {childList:true});
+        button.focus();
+        button.onblur = () => next.remove();
+        let error;
+        try { panel.replaceChild(document.createElement('b'), button) } catch (e) { error = e.name }
+        const records = observer.takeRecords();
+        error === 'NotFoundError' && records.length === 2 &&
+            records[0].removedNodes[0] === next && records[1].removedNodes[0] === button
+        """)? == "true"
+}
+
+test "replaceChild removes an incoming node redirected by blur" {
+    let p = input_page("<div id=panel><button id=outgoing></button></div><div id=other></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        const incoming = document.createElement('i');
+        const observer = new MutationObserver(() => {});
+        observer.observe(other, {childList:true});
+        outgoing.focus();
+        outgoing.onblur = () => other.append(incoming);
+        panel.replaceChild(incoming, outgoing);
+        const records = observer.takeRecords();
+        records.length === 2 && records[0].addedNodes[0] === incoming &&
+            records[1].removedNodes[0] === incoming && incoming.parentNode === panel
+        """)? == "true"
+}
+
+test "replaceChildren preserves focus redirected by blur" {
+    let p = input_page("<div id=panel><button id=a></button><button id=b></button></div>")?
+    defer p.close()
+    assert p.evaluate("""
+        const first = document.getElementById('a'), second = document.getElementById('b');
+        const events = [];
+        for (const [node, names] of [[first, ['blur','focusout']], [second, ['focus','focusin']]])
+            for (const name of names) node.addEventListener(name, () => events.push(node.id + '-' + name));
+        first.focus(); first.onblur = () => second.focus();
+        panel.replaceChildren(); panel.append(second);
+        document.activeElement === second && events.join() === 'a-blur,b-focus,b-focusin,a-focusout'
+        """)? == "true"
+}

@@ -1,0 +1,72 @@
+namespace web
+
+test "frame request client follows the creator, not an author base or referrer override" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    let page = "https://outer.test/dir/page"
+    h.set_content("<base href='https://cdn.test/'><iframe srcdoc='<iframe></iframe>'></iframe>",page)
+    assert h.documents() == 3
+    h.io.tap.mode = .Hold
+    for doc in [1u32,2] {
+        h.enter(doc)
+        assert frame_origin(h, doc) == "https://outer.test"
+        let req = net.Request { url:"https://api.test/", dest:.Xhr, mode:.Cors, referrer:h.doc.url.clone(), referer_source:"" }
+        let _ = h.fetch(move req,0,0)
+        let i = h.io.tap.held.len()-1
+        assert h.io.tap.held[i].1.referrer == page
+        assert h.io.tap.held[i].1.referer_source == ""
+        assert h.io.tap.held[i].1.top == page
+    }
+}
+
+test "opaque frames and descendants never acquire the network origin of their embedding page" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.set_content("<iframe sandbox='allow-scripts' srcdoc='<iframe></iframe>'></iframe>", "https://outer.test/")
+    assert h.documents() == 3
+    h.io.tap.mode = .Hold
+    for doc in [1u32,2] {
+        h.enter(doc)
+        if doc == 1 { h.doc.url = "https://outer.test/embedded" }
+        let req = net.Request { url:"https://outer.test/data", dest:.Fetch, mode:.Cors, referrer:h.doc.url.clone() }
+        let _ = h.fetch(move req,0,0)
+        let i = h.io.tap.held.len()-1
+        assert frame_origin(h, doc) == "null"
+        assert !h.io.tap.held[i].1.referrer.is_empty()
+        assert fetch_origin(h.io.tap.held[i].1.referrer) == "null"
+    }
+}
+
+test "the initial blank popup has its opener's client for fetch, not the opener's base URL" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    let page = "https://outer.test/dir/page"
+    h.set_content("<base href='https://cdn.test/'>", page)
+    let size = h.view.size
+    let child = open_top(mut h, true, "", size)
+    h.enter(child)
+    assert h.doc.url == "about:blank"
+    assert frame_origin(h, child) == "https://outer.test"
+    h.io.tap.mode = .Hold
+    let req = net.Request { url:"https://api.test/", dest:.Fetch, mode:.Cors, referrer:h.doc.url.clone() }
+    let _ = h.fetch(move req,0,0)
+    assert !h.io.tap.held.is_empty()
+    assert h.io.tap.held[0].1.referrer == page
+    assert h.io.tap.held[0].1.top == page
+}
+
+test "sandbox: a nested frame cannot opt out and navigation rechecks its container" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("<iframe id=f sandbox=allow-scripts srcdoc='<iframe sandbox=allow-same-origin></iframe>'></iframe>", "https://outer.test/")
+    p.wait(.Load, 1000)?
+    assert p.host.documents() == 3 && frame_view(p.host, 2).opaque_origin && frame_view(p.host, 2).no_popups
+    let _ = p.evaluate("f.setAttribute('sandbox', 'allow-same-origin'); 1")?
+    p.host.enter(1)
+    replace_frame(mut p, 0, "about:blank")
+    assert !p.host.view.opaque_origin && p.host.view.sandbox_scripts && p.host.view.no_popups
+    assert frame_view(p.host, 1).retired && frame_view(p.host, 2).retired
+}

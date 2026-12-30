@@ -1,0 +1,120 @@
+/// Reads and writes of `x[k]` that need no conversion and run no code: what the dispatch loop tries
+/// after dense arrays and before the general rules.
+namespace js
+
+/// EMPTY when the general rules are needed.
+@inline(never)
+priv fn index_fast(mut rt: Runtime, obj: Value, key: Value) -> Value {
+    if obj.is_string() {
+        if !key.is_int() || key.as_int() < 0 || key.ix() >= rt.str_len(obj) { return EMPTY }
+        let c = rt.chars(obj)
+        let u = rt.unit(c, key.ix())
+        return rt.str_unit(u)
+    }
+    if !obj.is_object() { return EMPTY }
+    let o = obj.ix()
+    let class = rt.kind_of(o)
+    if key.is_int() {
+        if key.as_int() < 0 { return EMPTY }
+        if class == CLASS_TYPED_ARRAY {
+            let v = typed_get_quick(rt, o, key.ix())
+            return if v.is_empty() { typed_read(mut rt, obj, key.ix().to_u64()) } else { v }
+        }
+        if class == CLASS_ARRAY {
+            let list = rt.elems(o)
+            if key.ix() < rt.list_cap(list) && !rt.list_get(list, key.ix()).is_empty() { return rt.list_get(list, key.ix()) }
+            // A hole, or past the end: undefined unless an element is kept as a property or inherited.
+            if rt.inherits_elements(o) || rt.shapes[rt.shape_of(o)].flags & SF_INDEXES != 0 { return EMPTY }
+            return UNDEFINED
+        }
+        if class == CLASS_ARGUMENTS {
+            let map = rt.hidden(obj, 1).ix()
+            if key.ix() < rt.list_cap(map) && !rt.list_get(map, key.ix()).is_empty() {
+                let slot = arg_slot(rt, o, Key { bits: key.bits })
+                return if slot != 0 { rt.val(slot) } else { EMPTY }
+            }
+        } else if is_exotic(class) || class == CLASS_STATE { return EMPTY }
+        let list = rt.elems(o)
+        return if key.ix() < rt.list_cap(list) { rt.list_get(list, key.ix()) } else { EMPTY }
+    }
+    if !key.is_string() || rt.heap[key.ix()] & HF_ATOM == 0 { return EMPTY }
+    let k = Key { bits: key.bits }
+    if k.bits == js.sym.CALLER.bits || k.bits == js.sym.ARGUMENTS.bits { return EMPTY }
+    let at = o
+    for _ in 0..8 {
+        if is_exotic(rt.kind_of(at)) || (rt.heap[at] & HF_LAZY != 0 && (rt.kind_of(at) == CLASS_STATE || is_lazy_key(k))) { return EMPTY }
+        let shape = rt.shape_of(at)
+        let pos = rt.find_prop(shape, k)
+        if pos != NIL {
+            let p = rt.prop_at(shape, pos)
+            return if p.flags & ACCESSOR == 0 { rt.val(rt.slot_at(at, shape, p.slot)) } else { EMPTY }
+        }
+        at = rt.shapes[shape].proto
+        if at == 0 { return UNDEFINED }
+    }
+    EMPTY
+}
+
+/// False when the general rules are needed; nothing has changed then.
+@inline(never)
+priv fn set_index_fast(mut rt: Runtime, obj: Value, key: Value, v: Value) -> bool {
+    if !obj.is_object() { return false }
+    let o = obj.ix()
+    let class = rt.kind_of(o)
+    if key.is_int() {
+        if key.as_int() < 0 { return false }
+        if class == CLASS_TYPED_ARRAY && typed_set_quick(mut rt, o, key.ix(), v) { return true }
+        if class == CLASS_TYPED_ARRAY && v.is_number() && !is_big_type(rt.hidden(obj, 3).ix()) && !immutable_view(rt, obj) {
+            return (try typed_write(mut rt, obj, key.ix().to_u64(), v)).is_ok()
+        }
+        if class != CLASS_ARRAY || rt.inherits_elements(o) { return false }
+        // Append, or fill a hole. Nothing on the prototypes can interfere, and nothing here forbids it.
+        if rt.heap[o] & (HF_FROZEN_ELEMS | HF_SEALED_ELEMS | HF_NO_EXTEND | HF_FIXED_LENGTH | HF_PROTO) != 0 { return false }
+        if rt.shapes[rt.shape_of(o)].flags & (SF_INDEXES | SF_NO_EXTEND) != 0 { return false }
+        let n = rt.array_len(o)
+        let i = key.ix()
+        if i > n || (i < n && i >= rt.list_cap(rt.elems(o))) { return false }
+        if i == n { rt.set_array_len(o, n + 1) }
+        rt.push_elem(o, i, v)
+        return true
+    }
+    if class != CLASS_OBJECT || !key.is_string() || rt.heap[key.ix()] & HF_ATOM == 0 { return false }
+    let shape = rt.shape_of(o)
+    let pos = rt.find_prop(shape, Key { bits: key.bits })
+    if pos == NIL { return false }
+    let p = rt.prop_at(shape, pos)
+    if p.flags & (ACCESSOR | WRITABLE) != WRITABLE { return false }
+    rt.set_val(rt.slot_at(o, shape, p.slot), v)
+    true
+}
+
+/// `==`, `!=`, `===` and `!==` (12 to 15) of values that aren't both numbers, or EMPTY.
+@inline(never)
+priv fn quick_equal(rt: Runtime, op: u32, x: Value, y: Value) -> Value {
+    let same = op & 1 == 0
+    if x.bits == y.bits { return if x.is_number() { EMPTY } else { Value.bool(same) } }
+    if x.is_string() && y.is_string() {
+        let a = rt.heap[x.ix()]
+        let b = rt.heap[y.ix()]
+        return if a.to_u32() != b.to_u32() || a & b & HF_ATOM != 0 { Value.bool(!same) } else { EMPTY }
+    }
+    if x.is_bigint() || y.is_bigint() { return EMPTY }
+    if op >= 14 { return if x.is_number() && y.is_number() { EMPTY } else { Value.bool(!same) } }
+    if x.is_nullish() && y.is_nullish() { return Value.bool(same) }
+    if x.is_object() && y.is_object() { return Value.bool(!same) }
+    EMPTY
+}
+
+/// The unary operators for operands that take no conversion, or EMPTY.
+@inline(never)
+priv fn quick_unary(rt: Runtime, op: u32, x: Value) -> Value {
+    match op {
+        2 => if x.is_bool() { Value.bool(x == FALSE) } else { Value.bool(!rt.truthy(x)) }
+        4 => rt.type_of(x)
+        5 => UNDEFINED
+        1 => if x.is_number() { x } else { EMPTY }
+        0 => if x.is_int() && x.ix() & 0x7FFF_FFFF != 0 { Value.int(-x.as_int()) } else if x.is_number() { Value.num(-x.as_num()) } else { EMPTY }
+        3 => if x.is_int() { Value.int(~x.as_int()) } else { EMPTY }
+        _ => EMPTY
+    }
+}

@@ -1,0 +1,125 @@
+namespace paint
+
+test "vertical grid fitting snaps round x-height and cap without snapping bearings" {
+    let z = Zones { x:0.528, round_x:0.538, cap:0.688, asc:0.725, desc:-0.208 }
+    let scale = fit_scale(z,16.0)
+    assert std.f32.round(z.round_x*scale) == 9.0
+    assert std.f32.round(z.cap*scale) == 12.0
+    let q = raster.Path.new()
+    q.rect(rect(0.078125,0.0,0.09375,z.cap))
+    grid_fit(mut q,z,16.0)
+    assert q.pts[0].x*16.0 == 1.25 && q.pts[2].x*16.0 == 2.75
+    assert q.pts[0].y == 0.0 && q.pts[2].y*16.0 == 12.0
+}
+
+test "missing alignment glyphs leave the outline untouched" {
+    let q = raster.Path.new()
+    q.rect(rect(0.1,0.1,0.5,0.5))
+    let old = q.pts.clone()
+    grid_fit(mut q,Zones.default(),13.0)
+    assert q.pts == old
+}
+
+test "crossbar uses the fitted cap and baseline to choose the sharp edge" {
+    let z = Zones { x:0.528,round_x:0.538,cap:0.688,asc:0.725,desc:-0.208 }
+    let edges: Vec<YEdge> = []
+    for y in [0.0f32,0.319,0.397,0.688] {
+        edges.push(YEdge { y,left:0.0,right:0.5,forward:y == 0.397 || y == 0.688,curve:false })
+    }
+    place_edges(mut edges,z,fit_scale(z,16.0))
+    assert edges[1].dest == 5.75 && edges[2].dest == 7.0
+}
+
+test "single zone snaps the main body without stretching marks above it" {
+    let z = Zones { x:0.55,round_x:0.55,cap:0.55,asc:0.55,desc:0.0 }
+    let edges: Vec<YEdge> = [YEdge { y:0.55,left:0.1,right:0.4,forward:true,curve:false }]
+    let scale = fit_scale(z,16.0)
+    place_edges(mut edges,z,scale)
+    assert edges[0].dest == 9.0
+    assert scale == 16.0
+}
+
+test "small ideographic outlines can opt out of grid fitting without affecting Latin zones" {
+    let q = raster.Path.new()
+    q.rect(rect(0.1,0.0,0.6,0.48))
+    let copy = q.pts.clone()
+    let z = Zones { ideographs:true,unhinted_small:true,..Zones.default() }
+    grid_fit(mut q,z,18.0)
+    assert q.pts == copy
+    grid_fit(mut q,z,19.0)
+    assert q.pts != copy
+}
+
+test "fractional bars step at 1/64 across and quarters down with ties down" {
+    let q = raster.Path.new()
+    for i in 0u32..65 {
+        let v = i.to_f32()/64.0
+        q.line_to(v,v)
+    }
+    sample_outline(mut q,1.0)
+    for i in 0u32..65 {
+        assert q.pts[i].x == i.to_f32()/64.0
+        assert q.pts[i].y == ((i+7)/16).to_f32()/4.0
+    }
+}
+
+test "synthetic weight keeps the stem center and increases relative gain at small ppem" {
+    let q = raster.Path.new()
+    q.rect(rect(0.0,0.0,0.5,0.5))
+    let small = q.clone()
+    synthetic_weight(mut q,48.0)
+    synthetic_weight(mut small,12.0)
+    let b = path_bounds(q)
+    assert b.x == -0.015625 && b.y == b.x && b.w == 0.53125
+    assert path_bounds(small).w > b.w
+}
+
+test "near-horizontal tangents contribute stem edges without flattening diagonals" {
+    let q = raster.Path.new()
+    q.move_to(0.0,0.0)
+    q.quad_to(0.16,0.01,0.3,0.2)
+    let edges = y_edges(q)
+    assert edges.len() == 1 && edges[0].curve && edges[0].right == 0.16
+}
+
+test "a small bar anchored to the baseline retains fractional thickness for interpolation" {
+    let z = Zones { x:0.5,round_x:0.51,cap:0.7,asc:0.72,desc:-0.2 }
+    let edges: Vec<YEdge> = [
+        YEdge { y:0.0,left:0.1,right:0.4,forward:true,curve:false }
+        YEdge { y:0.07,left:0.1,right:0.4,forward:false,curve:false }
+    ]
+    place_edges(mut edges,z,12.0)
+    assert edges[0].dest == 0.0 && edges[1].dest == 0.84375
+    assert fit_y(edges,0.035,12.0) == 0.421875
+}
+
+test "near-pixel crossbars stay dark at small sizes without thickening hairlines" {
+    assert bar_width(0.85) == 1.0
+    assert bar_width(0.70) == 0.75
+    assert bar_width(0.49) == 0.5
+    assert bar_width(1.28) == 1.25
+}
+
+test "the Khmer body gains a row at three eighths and the inner stem follows it" {
+    let z = Zones { x:0.586, round_x:0.586, cap:0.586, asc:0.586, desc:0.0, raised_body:true }
+    let edges:Vec<YEdge> = [YEdge { y:0.586,left:0.2,right:0.4,forward:true,curve:false }]
+    place_edges(mut edges,z,fit_scale(z,15.9375))
+    assert edges[0].dest == 9.0
+    place_edges(mut edges,z,fit_scale(z,16.0))
+    assert edges[0].dest == 10.0
+    assert fp(0.451 * fit_scale(z,16.0)).round() == 8.0
+    assert fp(0.451 * fit_scale(z,15.9375)).round() == 7.0
+}
+
+test "broad interior bowl tangents interpolate while a straight stroke still snaps" {
+    let z = Zones { x:0.5,round_x:0.5,cap:0.7,asc:0.8,desc:-0.2 }
+    for curved in [true,false] {
+        let edges:Vec<YEdge> = [
+            YEdge { y:0.18,left:0.1,right:0.4,forward:true,curve:curved }
+            YEdge { y:0.27,left:0.1,right:0.4,forward:false,curve:curved }
+        ]
+        place_edges(mut edges,z,16.0)
+        assert edges[0].fixed == !curved && edges[1].fixed == !curved
+        if curved { assert fit_y(edges,0.25,16.0) == 4.0 }
+    }
+}

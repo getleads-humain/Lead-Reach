@@ -1,0 +1,16 @@
+namespace js
+
+test "ShadowRealm wraps callables both ways and keeps globals separate" {
+    verify_script("let r=new ShadowRealm(); r.evaluate('globalThis.x=2'); r.evaluate('x')+':'+typeof x", "2:undefined")?
+    verify_script("let r=new ShadowRealm();let f=r.evaluate('(cb,x)=>cb(x+1)'); f(n=>2*n,3)", "8")?
+    verify_script("let r=new ShadowRealm();try{r.evaluate('({})')}catch(e){e.name}", "TypeError")?
+    verify_script("let r=new ShadowRealm();try{r.evaluate('...')}catch(e){e.name}", "SyntaxError")?
+}
+
+test "lazy Temporal prototypes belong to the namespace realm" {
+    verify_script("let r=new ShadowRealm();r.evaluate('Temporal.Now.timeZoneId()')", "UTC")?
+}
+
+test "ShadowRealm eval declarations have separate lexical scopes" {
+    verify_script("let r=new ShadowRealm();let f=r.evaluate('const n=1;()=>n');let g=r.evaluate('const n=2;()=>n');f()+g()", "3")?
+}

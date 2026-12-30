@@ -1,0 +1,22 @@
+namespace web
+
+test "rendered text trims collapsed spaces inside atomic inlines without joining the outside runs" {
+    let source = """
+        <style>i {display:inline-block}u {display:inline-flex}em {display:inline-grid}b {white-space:pre}</style>
+        <section><i>one </i><i>two </i></section>
+        <section>a<i> b </i>c</section>
+        <section>a <i> b </i> c</section>
+        <section>a <i></i> b</section>
+        <section>a<i><span> b </span></i>c</section>
+        <section>a<i><b> b </b></i>c</section>
+        <section>a<i>b<i> c </i>d</i>e</section>
+        <section>a<u> b </u>c</section>
+        <section>a<em> b </em>c</section>
+        <section><span>one </span><span>two</span></section>
+        """
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, source)
+    assert run(mut rt,"Array.from(document.querySelectorAll('section'),n=>n.innerText).join('|')") ==
+        "onetwo|abc|a b c|a  b|abc|a b c|abcde|abc|abc|one two"
+}

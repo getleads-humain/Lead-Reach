@@ -1,0 +1,30 @@
+namespace layout
+
+test "many split shaping runs retain every visible cluster through the last line" {
+    let p = page()
+    let root = add(mut p, 0, style(.Block))
+    for _i in 0..2100 {
+        let s = style(.Block)
+        s.width = px(36.0)
+        let b = add(mut p,root,move s)
+        let _ = words(mut p,b,"abc def")
+    }
+    let tree = solve(p)
+    assert tree.lines.len() == 4200 && tree.runs.len() == 4200
+    for run in tree.runs {
+        assert run.glyphs.len() == 3
+        assert run.glyphs[0].cluster == 0 && run.glyphs[2].cluster == 2
+    }
+}
+
+test "inline collection stores no unshaped run state" {
+    assert std.mem.size_of<RawItem>() < std.mem.size_of<Item>()
+    let p = page()
+    let b = add(mut p, 0, style(.Block))
+    let i = add(mut p, b, style(.Inline))
+    let _ = words(mut p, i, "abc")
+    let _ = words(mut p, b, " def")
+    let t = solve(p)
+    assert t.lines.len() == 1
+    assert std.text.from_utf8_lossy(t.text.view_of()) == "abc def"
+}

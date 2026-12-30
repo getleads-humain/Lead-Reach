@@ -1,0 +1,313 @@
+namespace css
+
+priv fn as_display(k: u16) -> Display {
+    match k {
+        kw.NONE => .None
+        kw.CONTENTS => .Contents
+        kw.INLINE => .Inline
+        kw.BLOCK => .Block
+        kw.FLOW_ROOT => .FlowRoot
+        kw.INLINE_BLOCK => .InlineBlock
+        kw.FLEX => .Flex
+        kw.INLINE_FLEX => .InlineFlex
+        kw.GRID => .Grid
+        kw.INLINE_GRID => .InlineGrid
+        kw.LIST_ITEM => .ListItem
+        kw.TABLE => .Table
+        kw.INLINE_TABLE => .InlineTable
+        kw.TABLE_ROW_GROUP => .TableRowGroup
+        kw.TABLE_HEADER_GROUP => .TableHeaderGroup
+        kw.TABLE_FOOTER_GROUP => .TableFooterGroup
+        kw.TABLE_ROW => .TableRow
+        kw.TABLE_CELL => .TableCell
+        kw.TABLE_COLUMN_GROUP => .TableColumnGroup
+        kw.TABLE_COLUMN => .TableColumn
+        kw.TABLE_CAPTION => .TableCaption
+        kw.RUBY => .Ruby
+        kw.RUBY_TEXT => .RubyText
+        kw.WEBKIT_BOX => .Flex
+        kw.WEBKIT_INLINE_BOX => .InlineFlex
+        kw.WEBKIT_FLEX => .Flex
+        kw.WEBKIT_INLINE_FLEX => .InlineFlex
+        _ => .Inline
+    }
+}
+
+priv fn as_position(k: u16) -> Position {
+    match k {
+        kw.STATIC => .Static
+        kw.RELATIVE => .Relative
+        kw.ABSOLUTE => .Absolute
+        kw.FIXED => .Fixed
+        kw.STICKY => .Sticky
+        _ => .Static
+    }
+}
+
+priv fn as_float(k: u16) -> Float {
+    match k {
+        kw.NONE => .None
+        kw.LEFT => .Left
+        kw.RIGHT => .Right
+        _ => .None
+    }
+}
+
+priv fn as_clear(k: u16) -> Clear {
+    match k {
+        kw.NONE => .None
+        kw.LEFT => .Left
+        kw.RIGHT => .Right
+        kw.BOTH => .Both
+        _ => .None
+    }
+}
+
+priv fn as_overflow(k: u16) -> Overflow {
+    match k {
+        kw.VISIBLE => .Visible
+        kw.HIDDEN => .Hidden
+        kw.CLIP => .Clip
+        kw.SCROLL => .Scroll
+        kw.AUTO => .Auto
+        kw.OVERLAY => .Auto
+        _ => .Visible
+    }
+}
+
+priv fn as_boxsizing(k: u16) -> BoxSizing {
+    match k {
+        kw.CONTENT_BOX => .ContentBox
+        kw.BORDER_BOX => .BorderBox
+        _ => .ContentBox
+    }
+}
+
+priv fn as_borderstyle(k: u16) -> BorderStyle {
+    match k {
+        kw.NONE => .None
+        kw.HIDDEN => .Hidden
+        kw.DOTTED => .Dotted
+        kw.DASHED => .Dashed
+        kw.SOLID => .Solid
+        kw.DOUBLE => .Double
+        kw.GROOVE => .Groove
+        kw.RIDGE => .Ridge
+        kw.INSET => .Inset
+        kw.OUTSET => .Outset
+        _ => .None
+    }
+}
+
+priv fn as_textalign(k: u16) -> TextAlign {
+    match k {
+        kw.START => .Start
+        kw.END => .End
+        kw.LEFT => .Left
+        kw.RIGHT => .Right
+        kw.CENTER => .Center
+        kw.JUSTIFY => .Justify
+        kw.WEBKIT_MATCH_PARENT => .MatchParent
+        kw.WEBKIT_CENTER => .WebkitCenter
+        kw.WEBKIT_LEFT => .WebkitLeft
+        kw.WEBKIT_RIGHT => .WebkitRight
+        _ => .Start
+    }
+}
+
+priv fn as_wordbreak(k: u16) -> WordBreak {
+    match k {
+        kw.NORMAL => .Normal
+        kw.BREAK_ALL => .BreakAll
+        kw.KEEP_ALL => .KeepAll
+        kw.BREAK_WORD => .BreakWord
+        _ => .Normal
+    }
+}
+
+priv fn as_overflowwrap(k: u16) -> OverflowWrap {
+    match k {
+        kw.NORMAL => .Normal
+        kw.BREAK_WORD => .BreakWord
+        kw.ANYWHERE => .Anywhere
+        _ => .Normal
+    }
+}
+
+priv fn as_texttransform(k: u16) -> TextTransform {
+    match k {
+        kw.NONE => .None
+        kw.UPPERCASE => .Uppercase
+        kw.LOWERCASE => .Lowercase
+        kw.CAPITALIZE => .Capitalize
+        kw.FULL_WIDTH => .FullWidth
+        kw.FULL_SIZE_KANA => .FullSizeKana
+        _ => .None
+    }
+}
+
+priv fn as_direction(k: u16) -> Direction {
+    match k {
+        kw.LTR => .Ltr
+        kw.RTL => .Rtl
+        _ => .Ltr
+    }
+}
+
+priv fn as_unicodebidi(k: u16) -> UnicodeBidi {
+    match k {
+        kw.NORMAL => .Normal
+        kw.EMBED => .Embed
+        kw.ISOLATE => .Isolate
+        kw.BIDI_OVERRIDE => .BidiOverride
+        kw.ISOLATE_OVERRIDE => .IsolateOverride
+        kw.PLAINTEXT => .Plaintext
+        _ => .Normal
+    }
+}
+
+priv fn as_writingmode(k: u16) -> WritingMode {
+    match k {
+        kw.HORIZONTAL_TB => .HorizontalTb
+        kw.VERTICAL_RL => .VerticalRl
+        kw.VERTICAL_LR => .VerticalLr
+        kw.SIDEWAYS_RL => .SidewaysRl
+        kw.SIDEWAYS_LR => .SidewaysLr
+        _ => .HorizontalTb
+    }
+}
+
+priv fn as_verticalalign(k: u16) -> VerticalAlign {
+    match k {
+        kw.BASELINE => .Baseline
+        kw.SUB => .Sub
+        kw.SUPER => .Super
+        kw.TOP => .Top
+        kw.TEXT_TOP => .TextTop
+        kw.MIDDLE => .Middle
+        kw.BOTTOM => .Bottom
+        kw.TEXT_BOTTOM => .TextBottom
+        _ => .Baseline
+    }
+}
+
+priv fn as_linestyle(k: u16) -> LineStyle {
+    match k {
+        kw.SOLID => .Solid
+        kw.DOUBLE => .Double
+        kw.DOTTED => .Dotted
+        kw.DASHED => .Dashed
+        kw.WAVY => .Wavy
+        _ => .Solid
+    }
+}
+
+priv fn as_liststyletype(k: u16) -> ListStyleType {
+    match k {
+        kw.NONE => .None
+        kw.DISC => .Disc
+        kw.CIRCLE => .Circle
+        kw.SQUARE => .Square
+        kw.DECIMAL => .Decimal
+        kw.DECIMAL_LEADING_ZERO => .DecimalLeadingZero
+        kw.LOWER_ROMAN => .LowerRoman
+        kw.UPPER_ROMAN => .UpperRoman
+        kw.LOWER_ALPHA => .LowerAlpha
+        kw.UPPER_ALPHA => .UpperAlpha
+        kw.LOWER_GREEK => .LowerGreek
+        kw.DISCLOSURE_OPEN => .DisclosureOpen
+        kw.DISCLOSURE_CLOSED => .DisclosureClosed
+        kw.LOWER_LATIN => .LowerAlpha
+        kw.UPPER_LATIN => .UpperAlpha
+        _ => .Disc
+    }
+}
+
+priv fn as_flexdirection(k: u16) -> FlexDirection {
+    match k {
+        kw.ROW => .Row
+        kw.ROW_REVERSE => .RowReverse
+        kw.COLUMN => .Column
+        kw.COLUMN_REVERSE => .ColumnReverse
+        _ => .Row
+    }
+}
+
+priv fn as_flexwrap(k: u16) -> FlexWrap {
+    match k {
+        kw.NOWRAP => .NoWrap
+        kw.WRAP => .Wrap
+        kw.WRAP_REVERSE => .WrapReverse
+        _ => .NoWrap
+    }
+}
+
+priv fn as_align(k: u16) -> Align {
+    match k {
+        kw.AUTO => .Auto
+        kw.NORMAL => .Normal
+        kw.STRETCH => .Stretch
+        kw.START => .Start
+        kw.END => .End
+        kw.CENTER | kw.ANCHOR_CENTER => .Center
+        kw.FLOW_START | kw.FLEX_START => .FlexStart
+        kw.FLOW_END | kw.FLEX_END => .FlexEnd
+        kw.SELF_START => .SelfStart
+        kw.SELF_END => .SelfEnd
+        kw.LEFT => .Left
+        kw.RIGHT => .Right
+        kw.BASELINE => .Baseline
+        kw.SPACE_BETWEEN => .SpaceBetween
+        kw.SPACE_AROUND => .SpaceAround
+        kw.SPACE_EVENLY => .SpaceEvenly
+        _ => .Normal
+    }
+}
+
+priv fn as_objectfit(k: u16) -> ObjectFit {
+    match k {
+        kw.FILL => .Fill
+        kw.CONTAIN => .Contain
+        kw.COVER => .Cover
+        kw.NONE => .None
+        kw.SCALE_DOWN => .ScaleDown
+        _ => .Fill
+    }
+}
+
+priv fn as_bordercollapse(k: u16) -> BorderCollapse {
+    match k {
+        kw.SEPARATE => .Separate
+        kw.COLLAPSE => .Collapse
+        _ => .Separate
+    }
+}
+
+priv fn as_repeat(k: u16) -> Repeat {
+    match k {
+        kw.REPEAT => .Repeat
+        kw.NO_REPEAT => .NoRepeat
+        kw.SPACE => .Space
+        kw.ROUND => .Round
+        _ => .Repeat
+    }
+}
+
+priv fn as_boxarea(k: u16) -> BoxArea {
+    match k {
+        kw.BORDER_BOX => .BorderBox
+        kw.PADDING_BOX => .PaddingBox
+        kw.CONTENT_BOX => .ContentBox
+        kw.TEXT => .Text
+        _ => .BorderBox
+    }
+}
+
+priv fn as_visibility(k: u16) -> Visibility {
+    match k {
+        kw.VISIBLE => .Visible
+        kw.HIDDEN => .Hidden
+        kw.COLLAPSE => .Collapse
+        _ => .Visible
+    }
+}

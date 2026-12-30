@@ -1,0 +1,308 @@
+/// Preformatted blocks: their text as it stands, and the language it's in.
+namespace extract
+
+/// The text of a `<pre>`: line feeds as they are, a line per block inside, no line-number gutter.
+priv fn code_text(mut out: std.bytes.Bytes, doc: dom.Document, tags: [Tag], top: base.NodeId, styles: Option<view css.Styles>, known: [ClassFlag]) {
+    let start = out.len()
+    let stack: Vec<Kids> = []
+    // The last byte is a line feed for the end of a line that only styles make. One in the source right after it is the same.
+    let made = false
+    let k = kids(doc, top, styles.is_some())
+    let at = k.first
+    let slot = k.slot
+    loop {
+        if at.is_none() {
+            if stack.len() == 0 { break }
+            let f = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            let t = tag_of(tags, doc.nodes[f.first.ix])
+            let up = if stack.len() == 0 { top } else { stack[stack.len() - 1].first }
+            if own_line(styles, f.first, up, t) {
+                let had = out.len()
+                end_line(mut out, start)
+                if breaks_line(t) { made = false } else if out.len() > had { made = true }
+            }
+            if t is .Cell { out.push_byte(' '); made = false }
+            slot = f.slot
+            at = next_kid(doc, f.first, slot)
+            continue
+        }
+        let n: view dom.Node = doc.nodes[at.ix]
+        match n.kind {
+            .Text | .CData => {
+                let b: [u8] = n.text
+                let from: u64 = 0
+                if made && b.len() > 0 {
+                    made = false
+                    if b[0] == '\r' { from = 1 }
+                    if from < b.len() && b[from] == '\n' { from += 1 }
+                }
+                for i in from..b.len() {
+                    if b[i] == '\r' {
+                        out.push_bytes(b[from..i])
+                        from = i + 1
+                        if from >= b.len() || b[from] != '\n' { out.push_byte('\n') }
+                    }
+                }
+                out.push_bytes(b[from..])
+            }
+            .Element => {
+                let t = tag_of(tags, n)
+                if !(shows(doc, styles, at, t, tags, known) is .Yes) { at = next_kid(doc, at, slot); continue }
+                if t is .Br {
+                    if !made { out.push_byte('\n') }
+                    made = false
+                } else if !(t is .Skip | .Script | .Svg | .Button) && !is_gutter(doc, at) {
+                    let up = if stack.len() == 0 { top } else { stack[stack.len() - 1].first }
+                    if own_line(styles, at, up, t) { end_line(mut out, start); made = false }
+                    stack.push(Kids { first: at, slot })
+                    let c = kids(doc, at, styles.is_some())
+                    at = c.first
+                    slot = c.slot
+                    continue
+                }
+            }
+            _ => {}
+        }
+        at = next_kid(doc, at, slot)
+    }
+}
+
+@inline
+priv fn breaks_line(t: Tag) -> bool { t is .Block | .P | .Li | .Tr | .Pre | .Heading | .Ul | .Ol | .Table }
+
+/// Whether `n`, a child of `up`, stands on a line of its own in code. Its name says so, or its styles do; a name counts
+/// for nothing when styles put the element in the line.
+priv fn own_line(styles: Option<view css.Styles>, n: base.NodeId, up: base.NodeId, t: Tag) -> bool {
+    let named = breaks_line(t)
+    let .Some(st) = styles else { return named }
+    if n.ix.to_u64() >= st.of_node.len() || st.of_node[n.ix] == css.NO_STYLE { return named }
+    let c: view css.ComputedStyle = st.pool[st.of_node[n.ix]]
+    if c.display is .Inline { return false }
+    if named { return true }
+    if !(c.display is .Block | .FlowRoot | .Flex | .Grid | .ListItem | .Table | .TableRow) { return false }
+    // A line number is often set beside its line like this.
+    if !(c.float is .None) || c.position is .Absolute | .Fixed { return false }
+    up.ix.to_u64() >= st.of_node.len() || st.of_node[up.ix] == css.NO_STYLE || stacks(st.pool[st.of_node[up.ix]])
+}
+
+/// Whether the children of a box stand below each other. The items of a flex or grid container are all blocks, also the
+/// words of a line that is one.
+priv fn stacks(c: css.ComputedStyle) -> bool {
+    match c.display {
+        .Flex | .InlineFlex => c.flex_direction is .Column | .ColumnReverse
+        .Grid | .InlineGrid => {
+            let .Some(b) = c.grid else { return true }
+            if b.view().flow_column || b.view().columns.subgrid || b.view().columns.tracks.len() > 1 { return false }
+            if b.view().columns.tracks.len() == 1 && b.view().columns.tracks[0] is .AutoRepeat { .. } { return false }
+            b.view().areas.len() == 0 || b.view().areas[0].len() < 2
+        }
+        _ => true
+    }
+}
+
+priv fn end_line(mut out: std.bytes.Bytes, start: u64) {
+    if out.len() > start && out.byte(out.len() - 1) != '\n' { out.push_byte('\n') }
+}
+
+/// Line numbers beside the code: named so, and nothing but digits.
+priv fn is_gutter(doc: dom.Document, n: base.NodeId) -> bool {
+    let named = false
+    for c in doc.nodes[n.ix].classes {
+        let s: view str = doc.atoms.text(c)
+        if s.len() > 40 { continue }
+        if s.contains("lineno") || s.contains("line-num") || s.contains("gutter") || s.contains("linenum") || s.contains("line_num") {
+            named = true
+        }
+    }
+    if !named { return false }
+    let at = doc.next_in(n, n)
+    let seen: u64 = 0
+    while at.is_some() {
+        if doc.nodes[at.ix].kind is .Text {
+            for c in std.bytes.of_str(doc.nodes[at.ix].text) {
+                if !is_ws(c) && !(c >= '0' && c <= '9') { return false }
+            }
+        }
+        seen += 1
+        if seen > 200_000 { return false }
+        at = doc.next_in(at, n)
+    }
+    true
+}
+
+/// The language a `<pre>` says it's in, by the class names highlighters use, or "".
+priv fn language(doc: dom.Document, pre: base.NodeId) -> str {
+    // The code element says it best, then the pre, then the wrappers highlighters put around it.
+    let c = doc.nodes[pre.ix].first
+    let hops: u64 = 0
+    while c.is_some() && hops < 8 {
+        if doc.nodes[c.ix].kind is .Element {
+            let l = lang_of(doc, c, false)
+            if !l.is_empty() { return l }
+            break
+        }
+        c = doc.nodes[c.ix].next
+        hops += 1
+    }
+    let l = lang_of(doc, pre, false)
+    if !l.is_empty() { return l }
+    let at = doc.nodes[pre.ix].parent
+    for _ in 0..4 {
+        if at.is_none() || !(doc.nodes[at.ix].kind is .Element) { break }
+        let l = lang_of(doc, at, true)
+        if !l.is_empty() { return l }
+        at = doc.nodes[at.ix].parent
+    }
+    ""
+}
+
+priv fn lang_of(doc: dom.Document, n: base.NodeId, wrapper: bool) -> str {
+    for name in ["data-lang", "data-language", "data-code-language"] {
+        if doc.atoms.find(name) is .Some(a) {
+            let v = clean_lang(attr_or(doc, n, a))
+            if !v.is_empty() { return v }
+        }
+    }
+    let marked = false
+    let bare: str = ""
+    let cs: [base.Atom] = doc.nodes[n.ix].classes
+    for i in 0..cs.len() {
+        let s: view str = doc.atoms.text(cs[i])
+        for p in ["language-", "lang-", "highlight-source-", "highlight-text-", "brush:", "code-"] {
+            if s.len() > p.len() && s.starts_with(p) && !(wrapper && p == "code-") {
+                let v = clean_lang(s[p.len()..])
+                if !v.is_empty() && (p != "code-" || is_lang(v)) { return v }
+            }
+        }
+        // Sphinx: `highlight-python3 notranslate`. SyntaxHighlighter: `brush: js`.
+        if wrapper && s.starts_with("highlight-") && s.len() > 10 {
+            let v = clean_lang(s[10..])
+            if v != "default" && !v.is_empty() { return v }
+            return ""
+        }
+        if s == "brush:" && i + 1 < cs.len() { return clean_lang(doc.atoms.text(cs[i + 1])) }
+        if s == "hljs" || s == "sourceCode" || s == "highlight" || s == "prettyprint" || s == "code" || s == "src" || s == "chroma" {
+            marked = true
+            continue
+        }
+        if s.len() > 4 && s.starts_with("src-") { return clean_lang(s[4..]) }
+        if bare.is_empty() && is_lang(s) { bare = base.own(s) }
+    }
+    if marked || (doc.nodes[n.ix].name == base.atom.PRE && cs.len() == 1) || doc.nodes[n.ix].name == base.atom.CODE { return bare }
+    if doc.nodes[n.ix].name == base.atom.PRE { return clean_lang(lang_attr(doc, n)) }
+    ""
+}
+
+/// GitHub puts the language of a block in `lang`. A real language tag there says nothing.
+priv fn lang_attr(doc: dom.Document, n: base.NodeId) -> str {
+    let v = base.own(attr_or(doc, n, base.atom.LANG))
+    if is_lang(v) { v } else { "" }
+}
+
+/// A language name fit for a fence, or "".
+priv fn clean_lang(s: str) -> str {
+    let b: [u8] = s
+    let out: str = ""
+    let n: u64 = 0
+    while n < b.len() && (is_wordish(b[n]) && b[n] < 128 || b[n] == '+' || b[n] == '#' || b[n] == '-' || b[n] == '_' || b[n] == '.') { n += 1 }
+    if n == 0 || n > 30 { return "" }
+    for i in 0..n { let c = lower(b[i]); if c < 128 { out.push_byte(c) } }
+    for no in ["none", "plain", "plaintext", "text", "nohighlight", "no-highlight", "undefined", "null", "auto", "txt"] {
+        if out == no { return "" }
+    }
+    out
+}
+
+/// Names that are a language when they stand alone as a class.
+priv fn is_lang(s: str) -> bool {
+    for l in [
+        "js", "javascript", "jsx", "ts", "typescript", "tsx", "json", "json5", "html", "xml", "css", "scss", "sass", "less"
+        "python", "py", "python3", "pycon", "ruby", "rb", "erb", "go", "golang", "rust", "rs", "c", "cpp", "c++", "csharp", "cs", "java"
+        "kotlin", "kt", "swift", "scala", "php", "perl", "pl", "lua", "r", "julia", "haskell", "hs", "ocaml", "fsharp", "elixir", "erlang"
+        "clojure", "lisp", "scheme", "dart", "zig", "nim", "bash", "sh", "shell", "console", "zsh", "fish", "powershell", "bat", "cmd"
+        "sql", "graphql", "yaml", "yml", "toml", "ini", "diff", "patch", "markdown", "md", "latex", "tex", "makefile", "cmake"
+        "dockerfile", "docker", "nginx", "apache", "vim", "asm", "nasm", "llvm", "wasm", "wat", "proto", "protobuf", "http", "solidity"
+        "matlab", "objc", "objective-c", "vb", "vbnet", "groovy", "gradle", "terraform", "hcl", "vue", "svelte", "jinja", "handlebars",
+    ] {
+        if s == l { return true }
+    }
+    false
+}
+
+/// Write `code` (from `w.tmp`) as a fenced block.
+priv fn fenced(mut w: Out, lang: str) {
+    let src = std.mem.take(mut w.tmp)
+    {
+        let b: [u8] = src.view_of()
+        let a: u64 = 0
+        let z = b.len()
+        // Leading blank lines and trailing white space aren't code.
+        let k: u64 = 0
+        while k < z && is_ws(b[k]) {
+            if b[k] == '\n' { a = k + 1 }
+            k += 1
+        }
+        while z > a && is_ws(b[z - 1]) { z -= 1 }
+        if z > a {
+            let body = b[a..z]
+            if w.flat is .No {
+                put_fence(mut w, body, lang)
+            } else {
+                put_code_lines(mut w, body)
+            }
+        }
+    }
+    src.clear()
+    w.tmp = move src
+}
+
+priv fn put_fence(mut w: Out, body: [u8], lang: str) {
+    let run: u64 = 0
+    let most: u64 = 2
+    for c in body {
+        run = if c == '`' { run + 1 } else { 0 }
+        if run > most { most = run }
+    }
+    brk(mut w, BR_BLANK)
+    begin_line(mut w)
+    for _ in 0..most + 1 { w.out.push_byte('`') }
+    w.out.push_str(lang)
+    let i: u64 = 0
+    while i <= body.len() {
+        let j = i
+        while j < body.len() && body[j] != '\n' { j += 1 }
+        w.out.push_byte('\n')
+        let at = w.out.len()
+        for k in 0..w.boxes.len() { push_rest_prefix(mut w.out, w.boxes[k]) }
+        if j == i {
+            // An empty line gets no trailing blanks.
+            let n = w.out.len()
+            while n > at && w.out.byte(n - 1) == ' ' { n -= 1 }
+            w.out.truncate(n)
+        }
+        w.out.push_bytes(body[i..j])
+        i = j + 1
+    }
+    w.out.push_byte('\n')
+    for k in 0..w.boxes.len() { push_rest_prefix(mut w.out, w.boxes[k]) }
+    for _ in 0..most + 1 { w.out.push_byte('`') }
+    w.mid = true
+    brk(mut w, BR_BLANK)
+}
+
+/// Code where a fence can't stand: a span for each line.
+priv fn put_code_lines(mut w: Out, body: [u8]) {
+    brk(mut w, BR_LINE)
+    let i: u64 = 0
+    while i < body.len() {
+        let j = i
+        while j < body.len() && body[j] != '\n' { j += 1 }
+        let from = w.want.len()
+        let _ = push_want(mut w, .Code)
+        write_text(mut w, body[i..j], false)
+        pop_want(mut w, from)
+        brk(mut w, BR_LINE)
+        i = j + 1
+    }
+}

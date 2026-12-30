@@ -1,0 +1,153 @@
+/// Whether a page lets itself be framed: `frame-ancestors` of its Content Security Policies, and
+/// `X-Frame-Options` when no policy has one. Decided when the response of a frame's document is here,
+/// before any of it is parsed.
+namespace web
+
+/// Every value of a header, in order.
+priv fn header_values(head: net.Head, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in head.headers { if x.name == name { out.push(x.value.clone()) } }
+    out
+}
+
+/// The origins around the current document's frame, nearest first.
+priv fn ancestors_of(h: Host) -> Vec<str> {
+    let out: Vec<str> = []
+    let d = h.at
+    while frame_view(h, d).parent != NO_SLOT && out.len() <= MAX_FRAME_DEPTH.to_u64() + 1 {
+        d = frame_view(h, d).parent
+        out.push(frame_origin(h, d))
+    }
+    out
+}
+
+/// The `frame-ancestors` directive of one serialized policy: its sources, if it has one.
+priv fn ancestor_sources(policy: str) -> Option<Vec<str>> {
+    for directive in policy.split(";") {
+        let words: Vec<str> = []
+        for w in directive.split_whitespace() { words.push(base.own(w)) }
+        if words.is_empty() || words[0].ascii_lower_str() != "frame-ancestors" { continue }
+        let _ = try words.remove(0)
+        return .Some(words)
+    }
+    .None
+}
+
+priv fn policy_allows(sources: Vec<str>, around: Vec<str>, own: net.CspOrigin) -> bool {
+    for origin in around {
+        let .Some(a) = net.csp_origin(origin) else { return false }
+        if !sources.any({ s => net.csp_source_covers(s, a, own) }) { return false }
+    }
+    true
+}
+
+/// Header values taken apart at the commas that aren't in quotes, trimmed, as "get, decode, and split"
+/// has it.
+priv fn split_values(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = std.text.join(values, ", ")
+    let b: [u8] = all
+    let from: u64 = 0
+    let quoted = false
+    for i in 0..b.len() + 1 {
+        if i < b.len() {
+            if b[i] == '"' { quoted = !quoted }
+            if b[i] != ',' || quoted { continue }
+        }
+        let lo = from
+        let hi = i
+        while lo < hi && (b[lo] == ' ' || b[lo] == '\t') { lo += 1 }
+        while hi > lo && (b[hi - 1] == ' ' || b[hi - 1] == '\t') { hi -= 1 }
+        out.push(base.own(all[lo..hi]))
+        from = i + 1
+    }
+    out
+}
+
+/// The Cross-Origin-Embedder-Policy of a document from a trustworthy address: "" is `unsafe-none`.
+priv fn embedder_policy(head: Option<net.Head>) -> str {
+    let .Some(x) = head else { return "" }
+    if !trusted_address(x.url) { return "" }
+    let value = header(x, "cross-origin-embedder-policy")
+    let token = value[..value.find(";") ?? value.len()].trim().ascii_lower_str()
+    if token is "require-corp" | "credentialless" { token } else { "" }
+}
+
+priv fn trusted_address(url: str) -> bool {
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return false }
+    u.scheme == "https" || u.host is "localhost" | "127.0.0.1" | "[::1]" || u.host.ends_with(".localhost")
+}
+
+/// Whether the page around frame document `doc` lets it go to `url`.
+pub fn Page.frame_may_go(mut p: Page, doc: u32, url: str) -> bool {
+    if doc >= p.host.documents() { return true }
+    let back = p.host.at
+    p.host.enter(doc)
+    let up = p.host.view.parent
+    let owner = p.host.view.owner
+    let ok = true
+    if up != NO_SLOT {
+        let object = holds_document(frame_tree(p.host, up), owner)
+        p.host.enter(up)
+        ok = csp_url(mut p.host, if object { "object-src" } else { "frame-src" }, url, owner, true, false)
+    }
+    p.host.enter(back)
+    ok
+}
+
+/// Why the document of `head` may not be shown in the current frame, in Chrome's words.
+priv fn framing_refused(h: Host, head: net.Head) -> Option<str> {
+    if h.view.parent == NO_SLOT { return .None }
+    if embedder_policy(frame_view(h, h.view.parent).head) != "" && embedder_policy(.Some(head.clone())) == "" && !head.url.starts_with("data:") && !head.url.starts_with("about:") {
+        return .Some("Refused to display '${head.url}' in a frame because of the embedding page's Cross-Origin-Embedder-Policy.")
+    }
+    let own_text = fetch_origin(head.url)
+    let around = ancestors_of(h)
+    let governed = false
+    for value in header_values(head, "content-security-policy") {
+        for policy in value.split(",") {
+            let .Some(sources) = ancestor_sources(policy) else { continue }
+            governed = true
+            let own = net.csp_origin(own_text) ?? net.CspOrigin {}
+            if !policy_allows(sources, around, own) {
+                return .Some("Framing '${head.url}' violates the following Content Security Policy directive: \"frame-ancestors ${std.text.join(sources, " ")}\". The request has been blocked.")
+            }
+        }
+    }
+    if governed { return .None }
+    let given = header_values(head, "x-frame-options")
+    if given.is_empty() { return .None }
+    let set: Vec<str> = []
+    for v in split_values(given) { let low = v.ascii_lower_str(); if !set.contains(low) { set.push(low) } }
+    let shown = std.text.join(given, ", ")
+    if set.len() > 1 {
+        if set.any({ v => v is "deny" | "allowall" | "sameorigin" }) {
+            return .Some("Refused to display '${head.url}' in a frame because it set multiple 'X-Frame-Options' headers with conflicting values ('$shown'). Falling back to 'deny'.")
+        }
+        return .None
+    }
+    if set[0] == "deny" || (set[0] == "sameorigin" && (own_text == "null" || around.any({ o => o != own_text }))) {
+        return .Some("Refused to display '${head.url}' in a frame because it set 'X-Frame-Options' to '${set[0]}'.")
+    }
+    .None
+}
+
+pub const REFUSED_URL: str = "chrome-error://chromewebdata/"
+
+/// Put the error page, an empty document of nobody's origin, into the current frame; frame_error.blood draws it. The frame's `load` fires as for
+/// any other, so that a page can't tell, and one that waits for its frame goes on.
+priv fn show_error_page(mut h: Host) {
+    h.view.opaque_origin = true
+    h.set_content("", REFUSED_URL)
+}
+
+priv fn refuse_frame(mut h: Host, id: u64, url: str, why: str) {
+    let doc = h.view.parent
+    h.note(why)
+    if h.tools.on { h.tools.events.push(.Log { doc, source: "security", level: "error", text: base.own(why), url: base.own(url), failed: id }) }
+    h.io.cancel(net.ReqId { raw: id })
+    let _ = finish_load(mut h, id)
+    h.view.refused = base.own(url)
+    show_error_page(mut h)
+    h.view.barred = true
+}

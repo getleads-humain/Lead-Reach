@@ -1,0 +1,35 @@
+name: golangci-lint
+on:
+  pull_request: { branches: [main] }
+  push: { branches: [main] }
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  golangci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with: { go-version: '1.26.12' }
+      # Bumped v6 → v9 in #1054 alongside the Go 1.25.10 toolchain bump: the
+      # v6-era cached golangci-lint binary (v1.64.8) was built with Go 1.24,
+      # which refuses to lint a go.mod targeting 1.25. v9 pulls v2.x binaries
+      # built with Go 1.25+. .golangci.yml was migrated to v2 schema.
+      # Strict mode (#1055): non-zero exit on findings. Baseline triaged in
+      # the same PR — SQL parameterization annotated, pprof timeouts added,
+      # G115/G117/G118/G122/G306/G703/G704 false positives carry // #nosec
+      # explanations, testutil/eval paths excluded via .golangci.yml.
+      # Pinned 2026-09-27 (was `latest`): v2.14.0 is the version main last
+      # passed with (run 36292866808) and matches the Makefile's local lint.
+      # A floating version lets a new linter release fail unrelated PRs; bump
+      # this deliberately together with the Makefile's GOLANGCI_LINT_VERSION.
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with: { version: v2.14.0, args: --timeout=5m }

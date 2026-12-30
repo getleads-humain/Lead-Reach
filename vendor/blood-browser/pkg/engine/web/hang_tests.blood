@@ -1,0 +1,56 @@
+namespace web
+
+priv fn seconds_of(html: str) -> f64 fails { std.sys.IoError, LoadError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: false })
+    defer p.close()
+    let start = std.perf.now_ns()
+    p.set_content(html, "https://example.test/")
+    let _ = p.screenshot(ShotOptions {})?
+    (std.perf.now_ns() - start).to_f64() / 1e9
+}
+
+// Larger ones of each took from ten seconds to longer than anybody waited; `tests/robust/scale.py` has those.
+// The limit is so high because machines are busy: without the bounds in layout the first two need years.
+test "small pages that ask for the same work again and again" {
+    let tables = "<table><td>".repeat(24)
+    let grids = "<div>".repeat(150)
+    let items = "<p>a".repeat(300)
+    let rules = ""
+    let counters = ""
+    for i in 0..300 { rules.push("p:nth-last-child(${i}n+1 of p){color:red}"); counters.push(" a$i") }
+    let pages = [
+        "<!doctype html><style>*{height:calc(100% - 1px)}</style>${tables}x"
+        "<!doctype html><style>*{width:50%;height:50%}</style>${tables}x"
+        "<!doctype html><style>*{display:grid;grid:subgrid/subgrid}</style>${grids}x"
+        "<!doctype html><style>$rules</style>$items"
+        "<!doctype html><style>p{counter-increment:a$counters}</style>$items"
+    ]
+    for html in pages { assert seconds_of(html)? < 60.0 }
+}
+
+test "small pages that paint the same place again and again" {
+    let pages = [
+        "<!doctype html><style>p{box-shadow:0 0 9px red${",0 0 9px red".repeat(300)}}</style>${"<p>a".repeat(20)}"
+        "<!doctype html><style>p{width:9px;overflow-wrap:anywhere}</style><p>${"x".repeat(30000)}"
+        "<!doctype html><svg><pattern id=p width=1 height=1 patternUnits=userSpaceOnUse><rect width=.5 height=.5 /></pattern>${"<rect width=300 height=150 fill=url(#p) />".repeat(60)}"
+    ]
+    for html in pages { assert seconds_of(html)? < 60.0 }
+}
+
+test "a listener that opens the document again ends the event, not the process" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.set_content("<body><script>var n=0;addEventListener('q',()=>{n++;document.open();document.write('<p>new');addEventListener('q',()=>n+=10)});addEventListener('q',()=>n+=100);dispatchEvent(new Event('q'));document.title=n</script>", "https://example.test/")
+    let _ = script_tasks(mut p)
+    assert p.host.doc.text_content(dom.PAGE).contains("new")
+}
+
+test "events of resources that finished for a document that a listener has replaced" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    p.set_content("<body><i></i><b id=b></b><script>addEventListener('load',()=>{document.open();document.write('<p>new')},true)</script>", "https://example.test/")
+    let last = base.NodeId { ix: (p.host.doc.nodes.len() - 1).to_u32() }
+    for _i in 0..3 { p.host.view.scripts.resources.push((last, true)) }
+    let _ = script_tasks(mut p)
+    fire(mut p, "load", last)
+}

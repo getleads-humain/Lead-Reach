@@ -1,0 +1,15 @@
+namespace paint
+
+test "-webkit-gradient() goes from point to point or from circle to circle, as in Chrome" {
+    let b = drawn("background:-webkit-gradient(linear,left top,left bottom,color-stop(.75,#00f),color-stop(.25,#f00))")
+    assert pixel(b, 5, 5) == base.Color { r: 255, g: 0, b: 0, a: 255 } && pixel(b, 5, 35) == base.Color { r: 0, g: 0, b: 255, a: 255 }
+    assert pixel(b, 20, 20).r > 110 && pixel(b, 20, 20).b > 110
+    // Numbers are pixels.
+    let b = drawn("background:-webkit-gradient(linear,0 0,10 0,from(#f00),to(#00f))")
+    assert pixel(b, 1, 20).r > 200 && pixel(b, 12, 20) == base.Color { r: 0, g: 0, b: 255, a: 255 }
+    let b = drawn("background:-webkit-gradient(radial,20 20,8,20 20,12,from(#f00),to(#00f))")
+    assert pixel(b, 20, 14) == base.Color { r: 255, g: 0, b: 0, a: 255 } && pixel(b, 20, 5) == base.Color { r: 0, g: 0, b: 255, a: 255 }
+    // From a point to itself: what comes after.
+    let b = drawn("background:-webkit-gradient(linear,0 0,0 0,from(#f00),to(#00f))")
+    assert pixel(b, 20, 20) == base.Color { r: 0, g: 0, b: 255, a: 255 }
+}

@@ -1,0 +1,171 @@
+/// A box blur from two 1D integrals. For a rounded box subtract only
+/// the missing wedges; neither needs an intermediate surface.
+namespace raster
+
+/// Integral of the discrete Gaussian, with linear interpolation for
+/// fractional edge coverage. Entry i includes tap i-radius.
+priv struct Kernel { r: i32, sum: Vec<f32> }
+
+priv fn kernel(s: f32) -> Kernel {
+    let r = spread_of(s)
+    let sum: Vec<f32> = [0.0]
+    let t: f32 = 0.0
+    for i in 0..=(2 * r).to_u32() {
+        let u = (i.to_i32() - r).to_f32() / s
+        t += (-0.5 * u * u).exp()
+        sum.push(t)
+    }
+    for j in 1..sum.len() { sum[j] /= t }
+    Kernel { r, sum }
+}
+
+@inline
+priv fn Kernel.cdf(k: Kernel, x: f32) -> f32 {
+    let a = x + k.r.to_f32()
+    if a <= 0.0 { return 0.0 }
+    if a >= (2 * k.r + 1).to_f32() { return 1.0 }
+    let i = a.to_u64()
+    k.sum[i] + (k.sum[i + 1] - k.sum[i]) * (a - i.to_f32())
+}
+
+/// Recognize Path.round_rect by geometry, not a hint that path edits could invalidate.
+priv fn corners(p: Path) -> Option<(base.Rect, Radii)> {
+    if p.pts.len() != 17 || p.verbs.len() != 10 { return .None }
+    let q = p.pts.view_of()
+    let r = base.Rect { x: q[12].x, y: q[0].y, w: q[4].x - q[12].x, h: q[8].y - q[0].y }
+    let rs = Radii {
+        tl: base.Size { w: q[0].x - r.x, h: q[13].y - r.y }
+        tr: base.Size { w: r.right() - q[1].x, h: q[4].y - r.y }
+        br: base.Size { w: r.right() - q[8].x, h: r.bottom() - q[5].y }
+        bl: base.Size { w: q[9].x - r.x, h: r.bottom() - q[12].y }
+    }
+    let check = Path.new()
+    check.round_rect(r, rs)
+    if check.pts.len() != 17 { return .None }
+    for i in 0..10 { if p.verbs[i] != check.verbs[i] { return .None } }
+    for i in 0..17 {
+        let d = check.pts[i]
+        if !((q[i].x - d.x).abs() <= 0.002 && (q[i].y - d.y).abs() <= 0.002) { return .None }
+    }
+    .Some((r, rs))
+}
+
+/// Integrate only the part of one corner that can reach this scanline.
+/// Each thin horizontal slice removes an interval from the square corner.
+/// Split at source pixel boundaries for small sigmas.
+priv fn wedge(k: Kernel, mut row: [f32], origin: i32, y: i32, x0: f32, y0: f32, sx: f32, sy: f32, rad: base.Size, stride: i32) {
+    let w = rad.w * sx
+    let h = rad.h * sy
+    if w == 0.0 || h == 0.0 { return }
+    let reach = k.r.to_f32()
+    let fy = y.to_f32()
+    let lo = max32(fy - reach, min32(y0, y0 + h))
+    let hi = min32(fy + reach + 1.0, max32(y0, y0 + h))
+    if hi <= lo { return }
+    let end = origin + row.len().to_i32()
+    let a = imax(origin, to_px(min32(x0, x0 + w).floor()) - k.r)
+    let b = imin(end, to_px(max32(x0, x0 + w).ceil()) + k.r)
+    if a >= b { return }
+    let step = max32(0.25, (hi - lo) / 32.0)
+    let sparse: Vec<f32> = if stride > 1 { Vec.filled(((b - a - 1) / stride + 2).to_u64(), 0.0) } else { [] }
+    let from = lo
+    for _ in 0..34 {
+        if from >= hi { break }
+        let to = min32(hi, from + step)
+        let weight = 255.0 * (k.cdf(to - fy) - k.cdf(from - fy))
+        let v = 1.0 - ((from + to) * 0.5 - y0) / h
+        let edge = x0 + w * (1.0 - max32(0.0, 1.0 - v * v).sqrt())
+        let l = min32(edge, x0)
+        let r = max32(edge, x0)
+        if stride > 1 {
+            for i in 0..sparse.len() {
+                let x = (a + i.to_i32() * stride).to_f32()
+                sparse[i] += weight * (k.cdf(r - x) - k.cdf(l - x))
+            }
+        } else {
+            for i in 0..(b - a).to_u32() {
+                let x = a + i.to_i32()
+                row[(x - origin).to_u64()] -= weight * (k.cdf(r - x.to_f32()) - k.cdf(l - x.to_f32()))
+            }
+        }
+        from = to
+    }
+    if stride > 1 {
+        for i in 0..(b - a).to_u64() {
+            let at = i / stride.to_u64()
+            let part = (i % stride.to_u64()).to_f32() / stride.to_f32()
+            row[(a - origin).to_u64() + i] -= sparse[at] + (sparse[at + 1] - sparse[at]) * part
+        }
+    }
+}
+
+/// A wide kernel changes slowly along a row, so corners take every few columns and join them with lines.
+/// An eighth of a sigma (the kernel reaches three) stays within a quarter of a level. Narrow ones take each column.
+priv fn corner_stride(k: Kernel) -> i32 { imax(1, k.r / 24) }
+
+/// What a pixel that a rounded corner reaches counts for in `Canvas.work` when every column is taken:
+/// up to 34 slices, some 40 ns. Joining sparse columns still costs a quarter of that.
+priv const CORNER_WORK: u64 = 40
+
+/// The pixels of the window that the blur of one corner reaches.
+priv fn corner_area(k: Kernel, wx0: i32, wy0: i32, wx1: i32, wy1: i32, x0: f32, y0: f32, dx: f32, dy: f32) -> u64 {
+    if dx == 0.0 || dy == 0.0 { return 0 }
+    let x = imin(wx1, to_px(max32(x0, x0 + dx).ceil()) + k.r) - imax(wx0, to_px(min32(x0, x0 + dx).floor()) - k.r)
+    let y = imin(wy1, to_px(max32(y0, y0 + dy).ceil()) + k.r) - imax(wy0, to_px(min32(y0, y0 + dy).floor()) - k.r)
+    if x <= 0 || y <= 0 { 0 } else { x.to_u64() * y.to_u64() }
+}
+
+priv fn box_shadow(mut c: Canvas, shape: Path, sigma: f32, color: base.Color) -> bool {
+    let m = c.m
+    let rs = Radii.default()
+    let r = if path_box(shape) is .Some(rect) { rect } else {
+        let .Some((rect, radii)) = corners(shape) else { return false }
+        if m.b != 0.0 || m.c != 0.0 { return false }
+        rs = radii
+        rect
+    }
+    let .Some(b) = upright(m, r) else { return false }
+    let k = kernel(sigma)
+    let x0 = imax(c.clip.x0, to_px(b.x0.floor()) - k.r)
+    let x1 = imin(c.clip.x1, to_px(b.x1.ceil()) + k.r)
+    let y0 = imax(c.clip.y0, to_px(b.y0.floor()) - k.r)
+    let y1 = imin(c.clip.y1, to_px(b.y1.ceil()) + k.r)
+    if x0 >= x1 || y0 >= y1 || !c.afford((x1 - x0).to_u32(), (y1 - y0).to_u32(), 2) { return true }
+    let a = m.apply(r.x, r.y)
+    let z = m.apply(r.right(), r.bottom())
+    let stride = corner_stride(k)
+    let area = corner_area(k, x0, y0, x1, y1, a.x, a.y, rs.tl.w * m.a, rs.tl.h * m.d)
+        + corner_area(k, x0, y0, x1, y1, z.x, a.y, -rs.tr.w * m.a, rs.tr.h * m.d)
+        + corner_area(k, x0, y0, x1, y1, a.x, z.y, rs.bl.w * m.a, -rs.bl.h * m.d)
+        + corner_area(k, x0, y0, x1, y1, z.x, z.y, -rs.br.w * m.a, -rs.br.h * m.d)
+    c.work += area * std.num.max(CORNER_WORK / stride.to_u64(), CORNER_WORK / 4)
+    if c.work > c.most { return true }
+    let n = (x1 - x0).to_u64()
+    let cols: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = (x0 + i.to_i32()).to_f32()
+        cols.push(255.0 * (k.cdf(b.x1 - x) - k.cdf(b.x0 - x)))
+    }
+    let row: Vec<f32> = Vec.filled(n, 0.0)
+    let ink = Ink { sh: Shader { kind: .Solid, solid: premul(color) }, tex: Texture {}, alpha: 255, blend: .SrcOver }
+    let none = no_image()
+    c.touch(x0, y0, x1, y1)
+    c.scan.begin(x0, y0, n.to_u32(), (y1 - y0).to_u32())
+    c.scan.need_row()
+    for j in 0..c.scan.h {
+        let y = y0 + j.to_i32()
+        let v = k.cdf(b.y1 - y.to_f32()) - k.cdf(b.y0 - y.to_f32())
+        if v < 0.001 { continue }
+        for i in 0..n { row[i] = cols[i] * v }
+        wedge(k, mut row, x0, y, a.x, a.y, m.a, m.d, rs.tl, stride)
+        wedge(k, mut row, x0, y, z.x, a.y, -m.a, m.d, rs.tr, stride)
+        wedge(k, mut row, x0, y, a.x, z.y, m.a, -m.d, rs.bl, stride)
+        wedge(k, mut row, x0, y, z.x, z.y, -m.a, -m.d, rs.br, stride)
+        for i in 0..n { c.scan.cov[i] = (row[i] + 0.5).to_u8() }
+        c.scan.runs.clear()
+        c.scan.runs.push(Run { x0: 0, x1: n.to_u32(), v: FROM_COV })
+        clip_runs(mut c.scan, c.clip, c.masks, y)
+        paint_runs(mut c.bm, mut c.half, c.ox, c.oy, c.scan, y, ink, none, mut c.line)
+    }
+    true
+}

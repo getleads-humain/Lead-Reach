@@ -1,0 +1,305 @@
+namespace web
+
+pub fn UIEvent_new(mut rt: js.Runtime, name: str, init: UIEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_UI_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn UIEvent_view(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "view", js.NULL) }
+pub fn UIEvent_detail(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "detail", js.Value.int(0)) }
+
+pub fn CompositionEvent_new(mut rt: js.Runtime, name: str, init: CompositionEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_COMPOSITION_EVENT, name, init.base.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn CompositionEvent_data(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "data", js.EMPTY_STRING) }
+
+pub fn FocusEvent_new(mut rt: js.Runtime, name: str, init: FocusEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_FOCUS_EVENT, name, init.base.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    let related = field_or(mut rt, h, "relatedTarget", js.NULL)
+    rt.host.slots.event.at[h.ix].related = related
+    h
+}
+pub fn FocusEvent_related_target(mut rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.event.at[this.ix].related }
+
+pub fn InputEvent_new(mut rt: js.Runtime, name: str, init: InputEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_INPUT_EVENT, name, init.base.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn InputEvent_data(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "data", js.NULL) }
+pub fn InputEvent_is_composing(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "isComposing", js.FALSE) }
+pub fn InputEvent_input_type(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "inputType", js.EMPTY_STRING) }
+pub fn InputEvent_data_transfer(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "dataTransfer", js.NULL) }
+
+pub fn KeyboardEvent_new(mut rt: js.Runtime, name: str, init: KeyboardEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_KEYBOARD_EVENT, name, init.base.base.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn KeyboardEvent_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "key", js.EMPTY_STRING) }
+pub fn KeyboardEvent_code(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "code", js.EMPTY_STRING) }
+pub fn KeyboardEvent_location(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "location", js.Value.int(0)) }
+pub fn KeyboardEvent_ctrl_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "ctrlKey", js.FALSE) }
+pub fn KeyboardEvent_shift_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "shiftKey", js.FALSE) }
+pub fn KeyboardEvent_alt_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "altKey", js.FALSE) }
+pub fn KeyboardEvent_meta_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "metaKey", js.FALSE) }
+pub fn KeyboardEvent_repeat(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "repeat", js.FALSE) }
+pub fn KeyboardEvent_is_composing(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "isComposing", js.FALSE) }
+pub fn KeyboardEvent_char_code(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "charCode", js.Value.int(0)) }
+pub fn KeyboardEvent_key_code(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "keyCode", js.Value.int(0)) }
+
+pub fn MouseEvent_new(mut rt: js.Runtime, name: str, init: MouseEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_MOUSE_EVENT, name, init.base.base.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    let related = field_or(mut rt, h, "relatedTarget", js.NULL)
+    rt.host.slots.event.at[h.ix].related = related
+    h
+}
+pub fn MouseEvent_screen_x(mut rt: js.Runtime, this: Handle) -> js.Value { pointing_coordinate(mut rt, this, "screenX") }
+pub fn MouseEvent_screen_y(mut rt: js.Runtime, this: Handle) -> js.Value { pointing_coordinate(mut rt, this, "screenY") }
+pub fn MouseEvent_client_x(mut rt: js.Runtime, this: Handle) -> js.Value { pointing_coordinate(mut rt, this, "clientX") }
+pub fn MouseEvent_client_y(mut rt: js.Runtime, this: Handle) -> js.Value { pointing_coordinate(mut rt, this, "clientY") }
+pub fn MouseEvent_movement_x(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "movementX", js.Value.int(0)) }
+pub fn MouseEvent_movement_y(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "movementY", js.Value.int(0)) }
+pub fn MouseEvent_ctrl_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "ctrlKey", js.FALSE) }
+pub fn MouseEvent_shift_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "shiftKey", js.FALSE) }
+pub fn MouseEvent_alt_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "altKey", js.FALSE) }
+pub fn MouseEvent_meta_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "metaKey", js.FALSE) }
+pub fn MouseEvent_button(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "button", js.Value.int(0)) }
+pub fn MouseEvent_buttons(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "buttons", js.Value.int(0)) }
+pub fn MouseEvent_related_target(mut rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.event.at[this.ix].related }
+
+pub fn WheelEvent_new(mut rt: js.Runtime, name: str, init: WheelEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_WHEEL_EVENT, name, init.base.base.base.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    let related = field_or(mut rt, h, "relatedTarget", js.NULL)
+    rt.host.slots.event.at[h.ix].related = related
+    h
+}
+pub fn WheelEvent_delta_x(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "deltaX", js.Value.int(0)) }
+pub fn WheelEvent_delta_y(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "deltaY", js.Value.int(0)) }
+pub fn WheelEvent_delta_z(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "deltaZ", js.Value.int(0)) }
+pub fn WheelEvent_delta_mode(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "deltaMode", js.Value.int(0)) }
+pub fn WheelEvent_momentum(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "momentum", js.FALSE) }
+
+pub fn PointerEvent_new(mut rt: js.Runtime, name: str, init: PointerEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_POINTER_EVENT, name, init.base.base.base.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    pointer_angles(mut rt, h, init)
+    let related = field_or(mut rt, h, "relatedTarget", js.NULL)
+    rt.host.slots.event.at[h.ix].related = related
+    h
+}
+pub fn PointerEvent_pointer_id(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "pointerId", js.Value.int(0)) }
+pub fn PointerEvent_width(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "width", js.Value.int(1)) }
+pub fn PointerEvent_height(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "height", js.Value.int(1)) }
+pub fn PointerEvent_pressure(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "pressure", js.Value.int(0)) }
+pub fn PointerEvent_tangential_pressure(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "tangentialPressure", js.Value.int(0)) }
+pub fn PointerEvent_tilt_x(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "tiltX", js.Value.int(0)) }
+pub fn PointerEvent_tilt_y(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "tiltY", js.Value.int(0)) }
+pub fn PointerEvent_twist(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "twist", js.Value.int(0)) }
+pub fn PointerEvent_altitude_angle(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "altitudeAngle", js.Value.num(1.5707963267948966)) }
+pub fn PointerEvent_azimuth_angle(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "azimuthAngle", js.Value.int(0)) }
+pub fn PointerEvent_pointer_type(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "pointerType", js.EMPTY_STRING) }
+pub fn PointerEvent_is_primary(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "isPrimary", js.FALSE) }
+pub fn PointerEvent_persistent_device_id(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "persistentDeviceId", js.Value.int(0)) }
+
+pub fn DragEvent_new(mut rt: js.Runtime, name: str, init: DragEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_DRAG_EVENT, name, init.base.base.base.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    let related = field_or(mut rt, h, "relatedTarget", js.NULL)
+    rt.host.slots.event.at[h.ix].related = related
+    h
+}
+pub fn DragEvent_data_transfer(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "dataTransfer", js.NULL) }
+
+pub fn SubmitEvent_new(mut rt: js.Runtime, name: str, init: SubmitEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_SUBMIT_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn SubmitEvent_submitter(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "submitter", js.NULL) }
+
+pub fn FormDataEvent_new(mut rt: js.Runtime, name: str, init: FormDataEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_FORM_DATA_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn FormDataEvent_form_data(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "formData", js.NULL) }
+
+pub fn ErrorEvent_new(mut rt: js.Runtime, name: str, init: ErrorEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_ERROR_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn ErrorEvent_message(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "message", js.EMPTY_STRING) }
+pub fn ErrorEvent_filename(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "filename", js.EMPTY_STRING) }
+pub fn ErrorEvent_lineno(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "lineno", js.Value.int(0)) }
+pub fn ErrorEvent_colno(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "colno", js.Value.int(0)) }
+pub fn ErrorEvent_error(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "error", js.UNDEFINED) }
+
+pub fn PromiseRejectionEvent_new(mut rt: js.Runtime, name: str, init: PromiseRejectionEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_PROMISE_REJECTION_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn PromiseRejectionEvent_promise(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "promise", js.NULL) }
+pub fn PromiseRejectionEvent_reason(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "reason", js.UNDEFINED) }
+
+pub fn MessageEvent_new(mut rt: js.Runtime, name: str, init: MessageEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_MESSAGE_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn MessageEvent_data(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "data", js.NULL) }
+pub fn MessageEvent_origin(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "origin", js.EMPTY_STRING) }
+pub fn MessageEvent_last_event_id(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "lastEventId", js.EMPTY_STRING) }
+pub fn MessageEvent_source(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "source", js.NULL) }
+pub fn MessageEvent_ports(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "ports", js.NULL) }
+
+pub fn ProgressEvent_new(mut rt: js.Runtime, name: str, init: ProgressEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_PROGRESS_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn ProgressEvent_length_computable(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "lengthComputable", js.FALSE) }
+pub fn ProgressEvent_loaded(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "loaded", js.Value.int(0)) }
+pub fn ProgressEvent_total(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "total", js.Value.int(0)) }
+
+pub fn HashChangeEvent_new(mut rt: js.Runtime, name: str, init: HashChangeEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_HASH_CHANGE_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn HashChangeEvent_old_url(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "oldURL", js.EMPTY_STRING) }
+pub fn HashChangeEvent_new_url(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "newURL", js.EMPTY_STRING) }
+
+pub fn PopStateEvent_new(mut rt: js.Runtime, name: str, init: PopStateEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_POP_STATE_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn PopStateEvent_state(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "state", js.NULL) }
+pub fn PopStateEvent_has_ua_visual_transition(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "hasUAVisualTransition", js.FALSE) }
+
+pub fn PageTransitionEvent_new(mut rt: js.Runtime, name: str, init: PageTransitionEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_PAGE_TRANSITION_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn PageTransitionEvent_persisted(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "persisted", js.FALSE) }
+
+pub fn TransitionEvent_new(mut rt: js.Runtime, name: str, init: TransitionEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_TRANSITION_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn TransitionEvent_property_name(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "propertyName", js.EMPTY_STRING) }
+pub fn TransitionEvent_elapsed_time(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "elapsedTime", js.Value.int(0)) }
+pub fn TransitionEvent_pseudo_element(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "pseudoElement", js.EMPTY_STRING) }
+
+pub fn AnimationEvent_new(mut rt: js.Runtime, name: str, init: AnimationEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_ANIMATION_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn AnimationEvent_animation_name(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "animationName", js.EMPTY_STRING) }
+pub fn AnimationEvent_elapsed_time(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "elapsedTime", js.Value.int(0)) }
+pub fn AnimationEvent_pseudo_element(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "pseudoElement", js.EMPTY_STRING) }
+
+pub fn ClipboardEvent_new(mut rt: js.Runtime, name: str, init: ClipboardEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_CLIPBOARD_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn ClipboardEvent_clipboard_data(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "clipboardData", js.NULL) }
+
+pub fn StorageEvent_new(mut rt: js.Runtime, name: str, init: StorageEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_STORAGE_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn StorageEvent_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "key", js.NULL) }
+pub fn StorageEvent_old_value(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "oldValue", js.NULL) }
+pub fn StorageEvent_new_value(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "newValue", js.NULL) }
+pub fn StorageEvent_url(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "url", js.EMPTY_STRING) }
+pub fn StorageEvent_storage_area(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "storageArea", js.NULL) }
+
+pub fn CloseEvent_new(mut rt: js.Runtime, name: str, init: CloseEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_CLOSE_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn CloseEvent_was_clean(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "wasClean", js.FALSE) }
+pub fn CloseEvent_code(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "code", js.Value.int(0)) }
+pub fn CloseEvent_reason(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "reason", js.EMPTY_STRING) }
+
+pub fn ToggleEvent_new(mut rt: js.Runtime, name: str, init: ToggleEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_TOGGLE_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn ToggleEvent_old_state(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "oldState", js.EMPTY_STRING) }
+pub fn ToggleEvent_new_state(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "newState", js.EMPTY_STRING) }
+pub fn ToggleEvent_source(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "source", js.NULL) }
+
+pub fn TouchEvent_new(mut rt: js.Runtime, name: str, init: TouchEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_TOUCH_EVENT, name, init.base.base.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn TouchEvent_ctrl_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "ctrlKey", js.FALSE) }
+pub fn TouchEvent_shift_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "shiftKey", js.FALSE) }
+pub fn TouchEvent_alt_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "altKey", js.FALSE) }
+pub fn TouchEvent_meta_key(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "metaKey", js.FALSE) }
+
+
+pub fn DeviceOrientationEvent_new(mut rt: js.Runtime, name: str, init: DeviceOrientationEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_DEVICE_ORIENTATION_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn DeviceOrientationEvent_alpha(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "alpha", js.NULL) }
+pub fn DeviceOrientationEvent_beta(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "beta", js.NULL) }
+pub fn DeviceOrientationEvent_gamma(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "gamma", js.NULL) }
+pub fn DeviceOrientationEvent_absolute(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "absolute", js.FALSE) }
+
+pub fn DeviceMotionEvent_new(mut rt: js.Runtime, name: str, init: DeviceMotionEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_DEVICE_MOTION_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+pub fn DeviceMotionEvent_acceleration(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "acceleration", js.NULL) }
+pub fn DeviceMotionEvent_acceleration_including_gravity(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "accelerationIncludingGravity", js.NULL) }
+pub fn DeviceMotionEvent_rotation_rate(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "rotationRate", js.NULL) }
+pub fn DeviceMotionEvent_interval(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "interval", js.Value.int(0)) }

@@ -1,0 +1,57 @@
+/// `open`, `write`, `writeln` and `close` of a document. The page's own document goes back to its parser;
+/// one without a window, from `createHTMLDocument` or a `DOMParser`, holds what was written to it.
+namespace web
+
+/// Whether `this` is the document the page or frame shows.
+priv fn shown(rt: js.Runtime, this: base.NodeId) -> bool { this == rt.host.doc.root }
+
+priv fn needs_html(mut rt: js.Runtime, this: base.NodeId, name: str) fails { js.Throw } {
+    if rt.host.doc.nodes[this.ix].flags & dom.F_XML_DOCUMENT != 0 {
+        fail dom_error(mut rt, "InvalidStateError", "Failed to execute '$name' on 'Document': Only HTML documents support $name().")
+    }
+}
+
+pub fn Document_open(mut rt: js.Runtime, this: base.NodeId, unused1: Option<str>, unused2: Option<str>) -> base.NodeId fails { js.Throw } {
+    needs_html(mut rt, this, "open")?
+    if shown(rt, this) { document_open(mut rt) } else { fill_document(mut rt, this, ""); rt.host.view.written.insert(this.ix, "") }
+    this
+}
+
+pub fn Document_open_2(mut rt: js.Runtime, this: base.NodeId, url: str, name: str, features: str) -> js.Value fails { js.Throw } {
+    if !shown(rt, this) { fail dom_error(mut rt, "InvalidAccessError", "Failed to execute 'open' on 'Document': The document has no window associated.") }
+    Window_open(mut rt, url, name, features)?
+}
+
+pub fn Document_close(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
+    needs_html(mut rt, this, "close")?
+    if shown(rt, this) { document_close(mut rt) } else { let _ = rt.host.view.written.remove(this.ix) }
+}
+
+pub fn Document_write(mut rt: js.Runtime, this: base.NodeId, text: Vec<str>) fails { js.Throw } { write_markup(mut rt, this, "write", joined(text))? }
+pub fn Document_writeln(mut rt: js.Runtime, this: base.NodeId, text: Vec<str>) fails { js.Throw } { write_markup(mut rt, this, "writeln", "${joined(text)}\n")? }
+
+priv fn joined(parts: Vec<str>) -> str {
+    let all = ""
+    for x in parts { all.push(x) }
+    all
+}
+
+priv fn write_markup(mut rt: js.Runtime, this: base.NodeId, name: str, text: str) fails { js.Throw } {
+    needs_html(mut rt, this, name)?
+    if shown(rt, this) { document_write(mut rt, text)?; return }
+    markup_room(mut rt, text)?
+    // Parsed again as a whole: nobody can have scripts or resources waiting in such a document.
+    let all = rt.host.view.written.remove(this.ix) ?? ""
+    all.push(text)
+    fill_document(mut rt, this, all)
+    rt.host.view.written.insert(this.ix, move all)
+}
+
+/// Empty `doc`, which has no window, and parse `text` into it.
+priv fn fill_document(mut rt: js.Runtime, doc: base.NodeId, text: str) {
+    while rt.host.doc.nodes[doc.ix].first.is_some() {
+        let n = rt.host.doc.nodes[doc.ix].first
+        rt.host.doc.remove(n)
+    }
+    if !text.is_empty() { parse_into(mut rt, doc, text, html.Options { shadow_roots: false }) }
+}

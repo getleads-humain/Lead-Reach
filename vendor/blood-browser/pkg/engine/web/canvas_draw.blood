@@ -1,0 +1,240 @@
+namespace web
+
+priv fn cv_paint(s: str, current: base.Color) -> Option<css.Paint> {
+    if s.len() > 8192 { return .None }
+    let src = css.tokenize(s.trim())
+    let v = css.parse_longhand(src, css.prop.COLOR, 0, (src.toks.len() - 1).to_u32())?
+    css.try_paint(v,css.ColorCtx { cur:css.Paint { c:current } })
+}
+
+priv fn cv_color(s: str) -> Option<base.Color> { .Some(cv_paint(s,base.BLACK)?.c) }
+
+priv fn cv_ink(mut rt: js.Runtime, r: Ref, value: str) -> Option<css.Paint> {
+    let current = if std.text.ascii_lower_str(value).contains("currentcolor") { cv_env(mut rt,r).color } else { base.BLACK }
+    cv_paint(value,current)
+}
+
+priv fn cv_color_text(color: base.Color) -> str {
+    let s = ""
+    if color.a < 255 {
+        css.push_color(mut s, color)
+    } else {
+        let hex: str = "0123456789abcdef"
+        s.push("#")
+        let rgb: [u8; 3] = [color.r, color.g, color.b]
+        for x in rgb {
+            let hi = x.to_u64() >> 4
+            let lo = x.to_u64() & 15
+            s.push(hex[hi..hi + 1])
+            s.push(hex[lo..lo + 1])
+        }
+    }
+    s
+}
+
+priv fn get_ink(mut rt: js.Runtime, style: InkStyle) -> js.Value {
+    if style.object.is_object() { return style.object }
+    if !style.legacy && style.wide is .Some(w) {
+        let s = ""
+        css.push_wide(mut s,w)
+        return rt.str(s)
+    }
+    rt.str(cv_color_text(style.color))
+}
+
+priv fn set_ink(mut rt: js.Runtime, r: Ref, value: js.Value, stroke: bool) fails { js.Throw } {
+    let obj = unwrap(rt, value)
+    let ink = InkStyle {}
+    if obj.cls == CLS_CANVAS_GRADIENT || obj.cls == CLS_CANVAS_PATTERN {
+        ink.object = value
+    } else {
+        let s = rt.to_text(value)?
+        let legacy: Option<css.Paint> = if cv(rt,r).settings.color_type is .Float16 && s.len() <= 8192 && s.contains("(") {
+            css.canvas_legacy_ink(css.tokenize(s.trim()))
+        } else { .None }
+        ink.legacy = legacy.is_some()
+        let parsed = if ink.legacy { legacy } else { cv_ink(mut rt,r,s) }
+        let .Some(paint) = parsed else { return }
+        ink.color = paint.c
+        ink.wide = paint.wide
+    }
+    edit_cv(mut rt.host.slots, r) { mut c =>
+        if stroke { c.state.stroke = ink } else { c.state.fill = ink }
+    }
+}
+
+pub fn CanvasFillStrokeStyles_fill_style(mut rt: js.Runtime, this: Ref) -> js.Value {
+    let ink = cv(rt, this).state.fill
+    get_ink(mut rt, ink)
+}
+pub fn CanvasFillStrokeStyles_set_fill_style(mut rt: js.Runtime, this: Ref, v: js.Value) fails { js.Throw } { set_ink(mut rt, this, v, false)? }
+pub fn CanvasFillStrokeStyles_stroke_style(mut rt: js.Runtime, this: Ref) -> js.Value {
+    let ink = cv(rt, this).state.stroke
+    get_ink(mut rt, ink)
+}
+pub fn CanvasFillStrokeStyles_set_stroke_style(mut rt: js.Runtime, this: Ref, v: js.Value) fails { js.Throw } { set_ink(mut rt, this, v, true)? }
+
+priv fn cv_blend(op: str) -> Option<raster.Blend> {
+    match op {
+        "source-over" => .Some(.SrcOver)
+        "source-atop" => .Some(.SrcAtop)
+        "source-in" => .Some(.SrcIn)
+        "source-out" => .Some(.SrcOut)
+        "destination-over" => .Some(.DstOver)
+        "destination-atop" => .Some(.DstAtop)
+        "destination-in" => .Some(.DstIn)
+        "destination-out" => .Some(.DstOut)
+        "clear" => .Some(.DstOut)
+        "copy" => .Some(.Copy)
+        "lighter" => .Some(.Lighter)
+        "xor" => .Some(.Xor)
+        "multiply" => .Some(.Multiply)
+        "screen" => .Some(.Screen)
+        "overlay" => .Some(.Overlay)
+        "darken" => .Some(.Darken)
+        "lighten" => .Some(.Lighten)
+        "color-dodge" => .Some(.ColorDodge)
+        "color-burn" => .Some(.ColorBurn)
+        "hard-light" => .Some(.HardLight)
+        "soft-light" => .Some(.SoftLight)
+        "difference" => .Some(.Difference)
+        "exclusion" => .Some(.Exclusion)
+        "hue" => .Some(.Hue)
+        "saturation" => .Some(.Saturation)
+        "color" => .Some(.Color)
+        "luminosity" => .Some(.Luminosity)
+        _ => .None
+    }
+}
+
+pub fn CanvasCompositing_global_composite_operation(rt: js.Runtime, this: Ref) -> str { cv(rt, this).state.operation.clone() }
+pub fn CanvasCompositing_set_global_composite_operation(mut rt: js.Runtime, this: Ref, v: str) {
+    if cv_blend(v) is .Some(mode) {
+        edit_cv(mut rt.host.slots, this) { mut c =>
+            c.state.operation = base.own(v)
+            c.state.blend = mode
+        }
+    }
+}
+
+pub fn CanvasCompositing_global_alpha(rt: js.Runtime, this: Ref) -> f64 { cv(rt, this).state.alpha }
+pub fn CanvasCompositing_set_global_alpha(mut rt: js.Runtime, this: Ref, v: f64) {
+    if v >= 0.0 && v <= 1.0 { edit_cv(mut rt.host.slots, this) { mut c => c.state.alpha = v } }
+}
+
+pub fn CanvasImageSmoothing_image_smoothing_enabled(rt: js.Runtime, this: Ref) -> bool { cv(rt, this).state.smooth }
+pub fn CanvasImageSmoothing_set_image_smoothing_enabled(mut rt: js.Runtime, this: Ref, v: bool) {
+    edit_cv(mut rt.host.slots, this) { mut c => c.state.smooth = v }
+}
+pub fn CanvasImageSmoothing_image_smoothing_quality(rt: js.Runtime, this: Ref) -> ImageSmoothingQuality { cv(rt, this).state.quality }
+pub fn CanvasImageSmoothing_set_image_smoothing_quality(mut rt: js.Runtime, this: Ref, v: ImageSmoothingQuality) {
+    edit_cv(mut rt.host.slots, this) { mut c => c.state.quality = v }
+}
+
+priv fn cv_rect(x: f64, y: f64, w: f64, h: f64) -> Option<base.Rect> {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() { return .None }
+    .Some(base.Rect { x: (if w < 0.0 { x + w } else { x }).to_f32(), y: (if h < 0.0 { y + h } else { y }).to_f32(), w: w.abs().to_f32(), h: h.abs().to_f32() })
+}
+
+/// The shadow is an independent Porter-Duff operation. Treating the pair
+/// as one layer gets e.g. xor wrong wherever both overlap the destination.
+/// Five operators composite transparent pixels everywhere else in the clip.
+priv fn cv_passes(p: Pen) -> u32 {
+    if p.shadow.a != 0 && (p.dx != 0.0 || p.dy != 0.0 || p.blur > 0.0) { 2 } else { 1 }
+}
+
+priv fn cv_layer(mut surface: raster.Canvas, p: Pen, shadow: bool) -> bool {
+    if shadow {
+        let fs = p.filters.clone()
+        let m: [f32;20] = [0.0;20]
+        m[4] = p.shadow.r.to_f32()/255.0
+        m[9] = p.shadow.g.to_f32()/255.0
+        m[14] = p.shadow.b.to_f32()/255.0
+        m[18] = p.shadow.a.to_f32()/255.0
+        fs.push(.Matrix(m))
+        fs.push(.Offset { dx:p.dx.to_f32(), dy:p.dy.to_f32() })
+        let sigma = (p.blur*0.5).to_f32()
+        if sigma > 0.0 { fs.push(.Blur { x:sigma,y:sigma }) }
+        surface.push_layer(1.0,p.blend,move fs)
+        return true
+    }
+    if !p.filters.is_empty() || p.blend is .Copy | .SrcIn | .SrcOut | .DstIn | .DstAtop {
+        surface.push_layer(1.0,p.blend,p.filters.clone())
+        return true
+    }
+    false
+}
+
+priv fn cv_draw(mut rt: js.Runtime, r: Ref, path: raster.Path, rule: raster.FillRule, stroke: bool) {
+    cv_draw_ink(mut rt,r,path,rule,stroke,.None)
+}
+
+priv fn cv_draw_ink(mut rt: js.Runtime, r: Ref, path: raster.Path, rule: raster.FillRule, stroke: bool, strikes: Option<view CvStrikes>) {
+    if raster.invert(cv(rt, r).surface.transform()).is_none() { return }
+    let ink = if stroke { cv(rt, r).state.stroke } else { cv(rt, r).state.fill }
+    let space = cv(rt,r).settings.color_space
+    let color = cv_pigment(ink.color,ink.wide,space)
+    color.a = (color.a.to_f64() * cv(rt, r).state.alpha).round().to_u8()
+    let obj = unwrap(rt,ink.object)
+    let clear = cv(rt,r).state.operation == "clear"
+    if !clear && obj.cls == CLS_CANVAS_PATTERN {
+        let pat: view CanvasPattern = rt.host.slots.canvas_pattern.at[obj.ix]
+        if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { cv_pattern(mut rt.host.slots.canvas_rendering_context2_d.at[r.ix].ctx,pat,path,rule,stroke,strikes) }
+        else { cv_pattern(mut rt.host.slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx,pat,path,rule,stroke,strikes) }
+        return
+    }
+    let source = if clear { raster.Source.Solid(base.BLACK) } else if obj.cls == CLS_CANVAS_GRADIENT {
+        cv_gradient(rt.host.slots.canvas_gradient.at[obj.ix],cv(rt,r).state.alpha,space)
+    } else { raster.Source.Solid(color) }
+    edit_cv(mut rt.host.slots, r) { mut c =>
+        let n = cv_passes(c.state)
+        for i in 0..n {
+            // For a solid on the float surface the rasterizer needs coverage,
+            // not an already rounded source. Filter and bitmap layers stay RGBA8.
+            let solid = !clear && !ink.object.is_object() && i+1 == n && c.state.filters.is_empty()
+                && !c.surface.half_pixels().is_empty() && strikes.is_none()
+            let layer = cv_layer(mut c.surface,c.state,i+1 < n)
+            if solid {
+                let rgba = cv_float_color(ink,c.state.alpha,space)
+                if layer {
+                    if stroke { c.surface.stroke(path,c.state.line,.Solid(base.BLACK),.SrcOver) }
+                    else { c.surface.fill(path,rule,.Solid(base.BLACK),.SrcOver) }
+                    c.surface.pop_tinted_layer(.Some(rgba))
+                } else {
+                    c.surface.solid_float16(path,rule,if stroke { .Some(c.state.line) } else { .None },rgba,c.state.blend)
+                }
+                continue
+            }
+            let mode = if layer { raster.Blend.SrcOver } else { c.state.blend }
+            if stroke { c.surface.stroke(path,c.state.line,source,mode) }
+            else { c.surface.fill(path,rule,source,mode) }
+            cv_draw_stamps(mut c.surface,strikes,color.a.to_f32()/255.0,mode)
+            if layer { c.surface.pop_layer() }
+        }
+        cv_opaque(mut c)
+    }
+}
+
+pub fn CanvasRect_fill_rect(mut rt: js.Runtime, this: Ref, x: f64, y: f64, w: f64, h: f64) {
+    let .Some(r) = cv_rect(x, y, w, h) else { return }
+    if r.is_empty() { return }
+    let p = raster.Path.new()
+    p.rect(r)
+    cv_draw(mut rt, this, p, .NonZero, false)
+}
+pub fn CanvasRect_stroke_rect(mut rt: js.Runtime, this: Ref, x: f64, y: f64, w: f64, h: f64) {
+    let .Some(r) = cv_rect(x, y, w, h) else { return }
+    let p = raster.Path.new()
+    if w == 0.0 && h == 0.0 { return }
+    p.rect(r)
+    cv_draw(mut rt, this, p, .NonZero, true)
+}
+pub fn CanvasRect_clear_rect(mut rt: js.Runtime, this: Ref, x: f64, y: f64, w: f64, h: f64) {
+    let .Some(r) = cv_rect(x, y, w, h) else { return }
+    if r.is_empty() { return }
+    let p = raster.Path.new()
+    p.rect(r)
+    edit_cv(mut rt.host.slots, this) { mut c =>
+        c.surface.fill(p, .NonZero, .Solid(if c.settings.alpha { base.TRANSPARENT } else { base.BLACK }), .Copy)
+    }
+}

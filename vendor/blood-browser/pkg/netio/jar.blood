@@ -1,0 +1,290 @@
+namespace net
+
+priv const COOKIE_CHANGE_BATCH: u64 = 128
+
+@derive(Copy, Eq)
+pub enum CookieFrom { Http, Script }
+
+/// Creation order is stable across replacement. The bounded vector also gives us ordered
+/// export without maintaining a second index.
+pub struct Jar { priv list: Vec<Cookie>, priv watching: bool = false, priv changes: Vec<Cookie> = [] }
+pub fn Jar.new() -> Jar { Jar { list: [] } }
+/// Loading a context snapshot replaces the visible list. Pending local
+/// mutations still have to reach the front, even if the snapshot arrived first.
+pub fn Jar.clear(mut jar: Jar) { jar.list.clear() }
+
+/// Ports are not part of a schemeful site. Opaque contexts cannot access
+/// the partitioned jar.
+pub fn cookie_site(url: str) -> str {
+    let u = std.url.parse(url) ?? return ""
+    if !(u.scheme is "http" | "https") || u.host == "" { return "" }
+    "${u.scheme}://${site_of(u.host)}"
+}
+
+priv fn matches_domain(host: str, domain: str) -> bool {
+    host == domain || (host.len() > domain.len() && host.ends_with(domain)
+        && host.byte(host.len() - domain.len() - 1) == '.' && host_ip(host) is .None)
+}
+
+priv fn matches_path(path: str, prefix: str) -> bool {
+    path == prefix || (path.starts_with(prefix) && (prefix.ends_with("/") || path.byte(prefix.len()) == '/'))
+}
+
+priv fn stale(c: Cookie, now: i64) -> bool { c.expires is .Some(t) && t <= now }
+
+priv fn unsafe_field(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 || b == ';' { return true }
+    }
+    false
+}
+
+priv fn valid_cookie(c: Cookie) -> bool {
+    if c.name.len() + c.value.len() > 4096 || (c.name.is_empty() && c.value.is_empty()) || c.name.contains("=") || unsafe_field(c.name) || unsafe_field(c.value) { return false }
+    if !c.path.starts_with("/") || c.path.len() > 1024 || unsafe_field(c.path) { return false }
+    if c.domain.is_empty() || c.domain.len() > 254 || c.domain.starts_with(".") || c.domain.contains("..") || unsafe_field(c.domain) { return false }
+    if !c.host_only && (suffix(c.domain) == 0 || host_ip(c.domain) is .Some(_)) { return false }
+    if (c.partition != "" || c.same_site == "None") && !c.secure { return false }
+    if c.partition != "" && cookie_site(c.partition) != c.partition { return false }
+    // A cookie without a name must not pass for one with a protected name: only its value is sent.
+    let n = net.lower(if c.name.is_empty() { c.value } else { c.name })
+    if c.name.is_empty() { return !(n.starts_with("__host-") || n.starts_with("__secure-") || n.starts_with("__http-")) }
+    if n.starts_with("__host-") && (!c.host_only || c.path != "/" || !c.secure) { return false }
+    if n.starts_with("__secure-") && !c.secure { return false }
+    if (n.starts_with("__http-") || n.starts_with("__host-http-")) && (!c.http_only || !c.secure) { return false }
+    true
+}
+
+pub fn Jar.put(mut jar: Jar, move c: Cookie, now: i64, local: bool = false) {
+    if !valid_cookie(c) { return }
+    // Report only the accepted operation. The context applies its own
+    // expiry and capacity limits, since this page may have an older jar.
+    if local && jar.watching { note_cookie_change(mut jar.changes,c.clone(),now) }
+    jar.list.retain({ x => !stale(x, now) })
+    let count: u64 = 0
+    let first = jar.list.len()
+    for i in 0..jar.list.len() {
+        if jar.list[i].domain != c.domain || jar.list[i].partition != c.partition || jar.list[i].cross_site_ancestor != c.cross_site_ancestor { continue }
+        if same_cookie(jar.list[i],c) {
+            if stale(c, now) { let _ = try jar.list.remove(i) } else { jar.list[i] = move c }
+            return
+        }
+        count += 1
+        if first > i { first = i }
+    }
+    if stale(c, now) { return }
+    if count >= 180 { let _ = try jar.list.remove(first) }
+    if jar.list.len() >= 3000 { let _ = try jar.list.remove(0) }
+    jar.list.push(move c)
+}
+
+/// Replacement and deletion share the full cookie scope, including partition and ancestor bit.
+pub fn same_cookie(a: Cookie, b: Cookie) -> bool {
+    a.name == b.name && a.domain == b.domain && a.path == b.path && a.host_only == b.host_only && a.partition == b.partition && a.cross_site_ancestor == b.cross_site_ancestor
+}
+/// Only adjacent replacements can coalesce without changing eviction order.
+/// A deletion and a later recreation remain separate accepted operations.
+priv fn note_cookie_change(mut changes: Vec<Cookie>, move c: Cookie, now: i64) {
+    if !changes.is_empty() {
+        let last = changes.len()-1
+        if same_cookie(changes[last],c) && stale(changes[last],now) == stale(c,now) {
+            changes[last] = move c
+            return
+        }
+    }
+    changes.push(move c)
+}
+/// The I/O owner calls this after each accepted input, before reading another.
+/// Forward full batches while a script is running instead of keeping all its removals.
+pub fn Jar.take_full_changes(mut jar: Jar) -> Vec<Cookie> {
+    if jar.changes.len() < COOKIE_CHANGE_BATCH { return [] }
+    jar.take_changes()
+}
+pub fn Jar.watch_changes(mut jar: Jar) { jar.watching = true }
+pub fn Jar.take_changes(mut jar: Jar) -> Vec<Cookie> { std.mem.take(mut jar.changes) }
+
+/// Apply a page's mutations to the context jar in its existing creation
+/// order. Use the same replacement and eviction rules as the page.
+pub fn merge_cookie_changes(move current: Vec<Cookie>, changes: Vec<Cookie>, now: i64) -> Vec<Cookie> {
+    let jar = Jar { list: move current }
+    for c in changes { jar.put(c.clone(), now) }
+    jar.all(now)
+}
+
+pub fn Jar.all(jar: Jar, now: i64) -> Vec<Cookie> {
+    let list: Vec<Cookie> = []
+    for c in jar.list { if !stale(c, now) { list.push(c.clone()) } }
+    list
+}
+
+/// The number at `at`, up to four digits of it, and where it ends.
+priv fn leading(f: [u8], at: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let i = at
+    while i < f.len() && i < at + 5 && f[i] >= '0' && f[i] <= '9' { n = n * 10 + (f[i] - '0').to_u64(); i += 1 }
+    (n, i)
+}
+
+/// `Max-Age`: whole seconds, as many as there is room for.
+priv fn seconds(s: str) -> Option<i64> {
+    let b: [u8] = s
+    let i: u64 = if b.len() > 0 && b[0] == '-' { 1 } else { 0 }
+    if i == b.len() { return .None }
+    for c in b[i..] { if c < '0' || c > '9' { return .None } }
+    .Some(if i == 1 { -1 } else { std.num.parse_i64(s) ?? std.i64.MAX })
+}
+
+priv fn cookie_date(s: str) -> Option<i64> {
+    if http.parse_date(s) is .Some(t) { return .Some(t.ns / 1000000000) }
+    // Anything else that has a time, a day, a month and a year in some order (RFC 6265 §5.1.1).
+    let h: u64 = 99
+    let m: u64 = 99
+    let sec: u64 = 99
+    let day: u64 = 0
+    let mon: u64 = 0
+    let y: u64 = 0
+    let months = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"]
+    let b: [u8] = s
+    let at: u64 = 0
+    while at < b.len() {
+        let from = at
+        while at < b.len() && (b[at] == ':' || (b[at] >= '0' && b[at] <= '9') || (b[at] >= 'A' && b[at] <= 'Z') || (b[at] >= 'a' && b[at] <= 'z') || b[at] >= 127) { at += 1 }
+        if at == from { at += 1; continue }
+        let f = b[from..at]
+        if h == 99 && std.bytes.find_byte(f, 0, f.len(), ':') < f.len() {
+            let k: u64 = 0
+            let (x0, k0) = leading(f, k)
+            let (x1, k1) = leading(f, k0 + 1)
+            let (x2, k2) = leading(f, k1 + 1)
+            if k0 is 1 | 2 && k1 - k0 is 2 | 3 && k2 - k1 is 2 | 3 && f[k0] == ':' && f[k1] == ':' { h = x0; m = x1; sec = x2 }
+            continue
+        }
+        let (n, digits) = leading(f, 0)
+        if day == 0 && digits is 1 | 2 { day = n; continue }
+        if y == 0 && digits is 2 | 3 | 4 { y = if n < 70 && digits == 2 { n + 2000 } else if n < 100 && digits == 2 { n + 1900 } else { n }; continue }
+        if mon == 0 && f.len() >= 3 {
+            for i in 0..12u64 { if std.bytes.eq_ignore_ascii_case(f, 0, 3, months[i]) { mon = i + 1 } }
+        }
+    }
+    if h > 23 || m > 59 || sec > 59 || day == 0 || mon == 0 || y == 0 || y > 9999 { return .None }
+    // Before Windows' beginning of time: long gone, as in Chrome.
+    if y < 1601 { return .Some(0) }
+    let mm = if mon < 10 { "0$mon" } else { "$mon" }
+    let dd = if day < 10 { "0$day" } else { "$day" }
+    let .Some(d) = (try std.time.parse_date("$y-$mm-$dd")).ok() else { return .None }
+    .Some(std.time.days_from_civil(d) * 86400 + (h * 3600 + m * 60 + sec).to_i64())
+}
+
+pub fn Jar.set_line(mut jar: Jar, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false) {
+    if line.len() > 16384 || u.host.is_empty() || !(u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss") { return }
+    let parts = line.split(";")
+    if parts.is_empty() { return }
+    // Without "=" it is a value without a name.
+    let (name, value) = if (try parts[0].find("=")) is .Ok(eq) { (net.own(parts[0][0..eq]).trim(), net.own(parts[0][eq + 1..]).trim()) } else { ("", parts[0].trim()) }
+    let c = Cookie { name: move name, value: move value, domain: u.host.clone(), host_only: true }
+    if std.bytes.rfind_byte(u.path, '/') is .Some(last) && last > 0 { c.path = net.own(u.path[0..last]) }
+    c.source_scheme = if u.scheme is "https" | "wss" { "Secure" } else { "NonSecure" }
+    let root = false
+    let age: Option<i64> = .None
+    let domain = ""
+    for i in 1..parts.len() {
+        let at = parts[i].find("=") ?? parts[i].len()
+        let key = net.lower(parts[i][0..at]).trim()
+        let val = if at < parts[i].len() { net.own(parts[i][at + 1..]).trim() } else { "" }
+        if val.len() > 1024 { continue }
+        match key {
+            "secure" => c.secure = true
+            "partitioned" => {
+                c.partition = cookie_site(top)
+                c.cross_site_ancestor = ancestor
+                if c.partition == "" { return }
+            }
+            "httponly" => c.http_only = true
+            "domain" => domain = net.lower(val)
+            "path" => { if val.starts_with("/") { c.path = val.clone(); root = val == "/" } }
+            "max-age" => { if seconds(val) is .Some(n) { age = .Some(n) } }
+            "expires" => { if cookie_date(val) is .Some(t) { c.expires = .Some(t) } }
+            "samesite" => c.same_site = match net.lower(val) { "none" => "None", "lax" => "Lax", "strict" => "Strict", _ => "" }
+            _ => {}
+        }
+    }
+    if net.lower(c.name).starts_with("__host-") && (!root || !domain.is_empty()) { return }
+    if !domain.is_empty() {
+        if domain.starts_with(".") { domain = net.own(domain[1..]) }
+        if domain.is_empty() || domain.ends_with(".") || !matches_domain(u.host, domain) { return }
+        if suffix(domain) == 0 || host_ip(domain) is .Some(_) {
+            if domain != u.host { return }
+        } else { c.domain = move domain; c.host_only = false }
+    }
+    if age is .Some(a) { c.expires = .Some(now + std.num.clamp(a, 0, 34560000)) }
+    if c.expires is .Some(e) && e > now + 34560000 { c.expires = .Some(now + 34560000) }
+    if c.http_only && src == .Script { return }
+    if c.same_site != "None" && rel == .Cross && !nav { return }
+    let secure = is_trustworthy(u)
+    if c.secure && !secure { return }
+    for old in jar.list {
+        if old.partition != c.partition || old.cross_site_ancestor != c.cross_site_ancestor || old.name != c.name || stale(old, now) { continue }
+        if src == .Script && old.http_only && c.domain == old.domain && c.path == old.path { return }
+        if !secure && old.secure && (matches_domain(c.domain, old.domain) || matches_domain(old.domain, c.domain)) && matches_path(c.path, old.path) { return }
+    }
+    jar.put(move c, now, true)
+}
+
+pub fn Jar.header(jar: Jar, u: std.url.Url, rel: SiteRel, nav: bool, now: i64, script: bool = false, top: str = "", ancestor: bool = false) -> str {
+    let site: Option<str> = .None
+    let keys: Vec<u64> = []
+    for i in 0..jar.list.len() {
+        let c = jar.list[i]
+        if c.partition != "" {
+            if site.is_none() { site = .Some(cookie_site(top)) }
+            if c.cross_site_ancestor != ancestor || !(site is .Some(key) && c.partition == key) { continue }
+        }
+        if stale(c, now) || (script && c.http_only) || (c.secure && !is_trustworthy(u)) { continue }
+        if rel == .Cross && c.same_site != "None" && (!nav || c.same_site == "Strict") { continue }
+        if u.host != c.domain && (c.host_only || !matches_domain(u.host, c.domain)) { continue }
+        if matches_path(u.path, c.path) { keys.push(i) }
+    }
+    keys.sort_by({ a, b =>
+        let x = jar.list[a].path.len()
+        let y = jar.list[b].path.len()
+        if x == y { a.cmp(b) } else { y.cmp(x) }
+    })
+    let out = ""
+    for i in keys {
+        if !out.is_empty() { out.push("; ") }
+        if !jar.list[i].name.is_empty() {
+            out.push(jar.list[i].name)
+            out.push("=")
+        }
+        out.push(jar.list[i].value)
+    }
+    out
+}
+
+/// Whether a page of another site than `u` is among these.
+priv fn strangers(u: std.url.Url, above: [str]) -> bool {
+    for a in above {
+        let .Some(p) = (try std.url.parse(a)).ok() else { return true }
+        if site_rel(p, u) == .Cross { return true }
+    }
+    false
+}
+
+/// Every input path uses the same bounded publication queue. The page forwards
+/// full batches to its context before the tail returned by CookieChanges.
+pub fn Io.set_cookie(mut io: Io, u: std.url.Url, line: str, src: CookieFrom, rel: SiteRel, nav: bool, now: i64, top: str = "", ancestor: bool = false) {
+    io.jar.set_line(u,line,src,rel,nav,now,top,ancestor)
+    let batch = io.jar.take_full_changes()
+    if !batch.is_empty() { io.emit(.CookieBatch(move batch)) }
+}
+
+pub fn Io.document_cookie(mut io: Io, url: str, set: str, top: str, above: [str]) -> str {
+    let .Some(u) = (try std.url.parse(url)).ok() else { return "" }
+    if u.scheme != "http" && u.scheme != "https" { return "" }
+    let ancestor = if top == url { false } else if (try std.url.parse(top)).ok() is .Some(t) { site_rel(t,u) == .Cross || strangers(u, above) } else { true }
+    // In a frame below another site only `SameSite=None` cookies are there, for scripts too.
+    let rel: SiteRel = if ancestor { .Cross } else { .Same }
+    if !set.is_empty() { io.set_cookie(u, set, .Script, rel, false, io.unix,top,ancestor) }
+    io.jar.header(u, rel, false, io.unix, true,top,ancestor)
+}

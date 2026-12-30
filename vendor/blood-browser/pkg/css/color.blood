@@ -1,0 +1,933 @@
+/// CSS Color 4 and 5: parsing, conversion between spaces, mixing, relative colours.
+namespace css
+
+/// What a colour may depend on.
+@derive(Copy)
+pub struct ColorCtx {
+    /// `currentcolor`.
+    pub cur: Paint = Paint { c: base.BLACK }
+    /// The used colour scheme is dark.
+    pub dark: bool = false
+}
+
+/// A resolved colour: always sRGB, and as written when that isn't the legacy syntax.
+@derive(Copy, Eq, Show)
+pub struct Paint { pub c: base.Color, pub wide: Option<WideColor> = .None }
+
+priv fn mat(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
+}
+
+const SRGB_XYZ: [f64; 9] = [0.41239079926595934, 0.357584339383878, 0.1804807884018343, 0.21263900587151027, 0.715168678767756, 0.07219231536073371, 0.01933081871559182, 0.11919477979462598, 0.9505321522496607]
+const XYZ_SRGB: [f64; 9] = [3.2409699419045226, -1.537383177570094, -0.4986107602930034, -0.9692436362808796, 1.8759675015077202, 0.04155505740717559, 0.05563007969699366, -0.20397695888897652, 1.0569715142428786]
+const P3_XYZ: [f64; 9] = [0.4865709486482162, 0.26566769316909306, 0.1982172852343625, 0.2289745640697488, 0.6917385218365064, 0.079286914093745, 0.0, 0.04511338185890264, 1.043944368900976]
+const XYZ_P3: [f64; 9] = [2.493496911941425, -0.9313836179191239, -0.40271078445071684, -0.8294889695615747, 1.7626640603183463, 0.023624685841943577, 0.03584583024378447, -0.07617238926804182, 0.9568845240076872]
+const A98_XYZ: [f64; 9] = [0.5766690429101305, 0.1855582379065463, 0.1882286462349947, 0.29734497525053605, 0.6273635662554661, 0.07529145849399788, 0.02703136138641234, 0.07068885253582723, 0.9913375368376388]
+const XYZ_A98: [f64; 9] = [2.0415879038107465, -0.5650069742788596, -0.34473135077832956, -0.9692436362808795, 1.8759675015077202, 0.04155505740717557, 0.013444280632031142, -0.11836239223101838, 1.0151749943912054]
+const PRO_XYZ: [f64; 9] = [0.7977666449006423, 0.13518129740053308, 0.0313477341283922, 0.2880748288194013, 0.711835234241873, 0.00008993693872564, 0.0, 0.0, 0.8251046025104602]
+const XYZ_PRO: [f64; 9] = [1.3457868816471583, -0.25557208737979464, -0.05110186497554526, -0.5446307051249019, 1.5082477428451468, 0.02052744743642139, 0.0, 0.0, 1.2119675456389452]
+const R20_XYZ: [f64; 9] = [0.6369580483012914, 0.14461690358620832, 0.1688809751641721, 0.2627002120112671, 0.6779980715188708, 0.05930171646986196, 0.0, 0.028072693049087428, 1.060985057710791]
+const XYZ_R20: [f64; 9] = [1.716651187971268, -0.355670783776392, -0.25336628137366, -0.666684351832489, 1.616481236634939, 0.0157685458139111, 0.017639857445311, -0.042770613257809, 0.942103121235474]
+const D65_D50: [f64; 9] = [1.0479297925449969, 0.022946870601609652, -0.05019226628920524, 0.02962780877005599, 0.9904344267538799, -0.017073799063418826, -0.009243040646204504, 0.015055191490298152, 0.7518742814281371]
+const D50_D65: [f64; 9] = [0.955473421488075, -0.02309845494876471, 0.06325924320057072, -0.0283697093338637, 1.0099953980813041, 0.021041441191917323, 0.012314014864481998, -0.020507649298898964, 1.330365926242124]
+const XYZ_LMS: [f64; 9] = [0.819022437996703, 0.3619062600528904, -0.1288737815209879, 0.0329836539323885, 0.9292868615863434, 0.0361446663506424, 0.0481771893596242, 0.2642395317527308, 0.6335478284694309]
+const LMS_LAB: [f64; 9] = [0.210454268309314, 0.7936177747023054, -0.0040720430116193, 1.9779985324311684, -2.42859224204858, 0.450593709617411, 0.0259040424655478, 0.7827717124575296, -0.8086757549230774]
+const LAB_LMS: [f64; 9] = [1.0, 0.3963377773761749, 0.2158037573099136, 1.0, -0.1055613458156586, -0.0638541728258133, 1.0, -0.0894841775298119, -1.2914855480194092]
+const LMS_XYZ: [f64; 9] = [1.2268798758459243, -0.5578149944602171, 0.2813910456659647, -0.0405757452148008, 1.112286803280317, -0.0717110580655164, -0.0763729366746601, -0.4214933324022432, 1.5869240198367816]
+
+priv fn signed_pow(x: f64, e: f64) -> f64 { if x < 0.0 { - std.f64.pow(- x, e) } else { std.f64.pow(x, e) } }
+
+priv fn srgb_lin(x: f64) -> f64 {
+    let a = x.abs()
+    let y = if a <= 0.04045 { a / 12.92 } else { std.f64.pow((a + 0.055) / 1.055, 2.4) }
+    if x < 0.0 { - y } else { y }
+}
+
+priv fn srgb_gam(x: f64) -> f64 {
+    let a = x.abs()
+    let y = if a > 0.0031308 { 1.055 * std.f64.pow(a, 1.0 / 2.4) - 0.055 } else { 12.92 * a }
+    if x < 0.0 { - y } else { y }
+}
+
+priv fn each(v: [f64; 3], how: u8) -> [f64; 3] {
+    let r = v
+    for i in 0..3 {
+        r[i] = match how {
+            0 => srgb_lin(v[i])
+            1 => srgb_gam(v[i])
+            2 => signed_pow(v[i], 563.0 / 256.0)
+            3 => signed_pow(v[i], 256.0 / 563.0)
+            4 => if v[i].abs() <= 16.0 / 512.0 { v[i] / 16.0 } else { signed_pow(v[i], 1.8) }
+            5 => if v[i].abs() >= 1.0 / 512.0 { signed_pow(v[i], 1.0 / 1.8) } else { v[i] * 16.0 }
+            6 => {
+                let a = v[i].abs()
+                let y = if a < 0.08124285829863151 { a / 4.5 } else { std.f64.pow((a + 0.09929682680944) / 1.09929682680944, 1.0 / 0.45) }
+                if v[i] < 0.0 { - y } else { y }
+            }
+            7 => {
+                let a = v[i].abs()
+                let y = if a > 0.018053968510807 { 1.09929682680944 * std.f64.pow(a, 0.45) - 0.09929682680944 } else { a * 4.5 }
+                if v[i] < 0.0 { - y } else { y }
+            }
+            8 => v[i] * v[i] * v[i]
+            _ => std.f64.cbrt(v[i])
+        }
+    }
+    r
+}
+
+priv fn lch_to_lab(v: [f64; 3]) -> [f64; 3] {
+    let h = v[2] * 0.017453292519943295
+    [v[0], v[1] * std.f64.cos(h), v[1] * std.f64.sin(h)]
+}
+
+priv fn lab_to_lch(v: [f64; 3]) -> [f64; 3] {
+    let h = std.f64.atan2(v[2], v[1]) * 57.29577951308232
+    [v[0], std.f64.sqrt(v[1] * v[1] + v[2] * v[2]), if h < 0.0 { h + 360.0 } else { h }]
+}
+
+/// Hue in degrees, saturation and lightness in 0..=100, to sRGB in 0..=1.
+priv fn hsl_to_rgb(v: [f64; 3]) -> [f64; 3] {
+    let h = v[0] - 360.0 * std.f64.floor(v[0] / 360.0)
+    let s = v[1] / 100.0
+    let l = v[2] / 100.0
+    let r: [f64; 3] = [0.0, 0.0, 0.0]
+    let ns: [f64; 3] = [0.0, 8.0, 4.0]
+    for i in 0..3 {
+        let k = ns[i] + h / 30.0
+        if k >= 12.0 { k -= 12.0 }
+        let a = s * if l < 1.0 - l { l } else { 1.0 - l }
+        let m = if k - 3.0 < 9.0 - k { k - 3.0 } else { 9.0 - k }
+        if m > 1.0 { m = 1.0 }
+        if m < -1.0 { m = -1.0 }
+        r[i] = l - a * m
+    }
+    r
+}
+
+priv fn rgb_to_hsl(v: [f64; 3]) -> [f64; 3] {
+    let hi = std.f64.max(v[0], std.f64.max(v[1], v[2]))
+    let lo = std.f64.min(v[0], std.f64.min(v[1], v[2]))
+    let l = (hi + lo) / 2.0
+    let d = hi - lo
+    if d.abs() < 1.0e-9 { return [0.0, 0.0, l * 100.0] }
+    let m = if l < 1.0 - l { l } else { 1.0 - l }
+    let s = if l == 0.0 || l == 1.0 { 0.0 } else { (hi - l) / m }
+    let h = if hi == v[0] { (v[1] - v[2]) / d + if v[1] < v[2] { 6.0 } else { 0.0 } }
+        else if hi == v[1] { (v[2] - v[0]) / d + 2.0 }
+        else { (v[0] - v[1]) / d + 4.0 }
+    h *= 60.0
+    if s < 0.0 {
+        h += 180.0
+        s = - s
+    }
+    if h >= 360.0 { h -= 360.0 }
+    [h, s * 100.0, l * 100.0]
+}
+
+priv fn hwb_to_rgb(v: [f64; 3]) -> [f64; 3] {
+    let w = v[1] / 100.0
+    let b = v[2] / 100.0
+    if w + b >= 1.0 {
+        let g = w / (w + b)
+        return [g, g, g]
+    }
+    let r = hsl_to_rgb([v[0], 100.0, 50.0])
+    for i in 0..3 { r[i] = r[i] * (1.0 - w - b) + w }
+    r
+}
+
+priv fn rgb_to_hwb(v: [f64; 3]) -> [f64; 3] {
+    let h = rgb_to_hsl(v)
+    let lo = std.f64.min(v[0], std.f64.min(v[1], v[2]))
+    let hi = std.f64.max(v[0], std.f64.max(v[1], v[2]))
+    [h[0], lo * 100.0, (1.0 - hi) * 100.0]
+}
+
+const D50_WHITE: [f64; 3] = [0.9642956764295677, 1.0, 0.8251046025104602]
+
+priv fn to_xyz(s: Space, v: [f64; 3]) -> [f64; 3] {
+    match s {
+        .Srgb => mat(SRGB_XYZ, each(v, 0))
+        .SrgbLinear => mat(SRGB_XYZ, v)
+        .P3 => mat(P3_XYZ, each(v, 0))
+        .P3Linear => mat(P3_XYZ, v)
+        .A98 => mat(A98_XYZ, each(v, 2))
+        .ProPhoto => mat(D50_D65, mat(PRO_XYZ, each(v, 4)))
+        .Rec2020 => mat(R20_XYZ, each(v, 6))
+        .XyzD50 => mat(D50_D65, v)
+        .XyzD65 => v
+        .Hsl => to_xyz(.Srgb, hsl_to_rgb(v))
+        .Hwb => to_xyz(.Srgb, hwb_to_rgb(v))
+        .Lab => {
+            let f1 = (v[0] + 16.0) / 116.0
+            let f0 = v[1] / 500.0 + f1
+            let f2 = f1 - v[2] / 200.0
+            let k = 24389.0 / 27.0
+            let e = 216.0 / 24389.0
+            let x = if f0 * f0 * f0 > e { f0 * f0 * f0 } else { (116.0 * f0 - 16.0) / k }
+            let y = if v[0] > 8.0 { f1 * f1 * f1 } else { v[0] / k }
+            let z = if f2 * f2 * f2 > e { f2 * f2 * f2 } else { (116.0 * f2 - 16.0) / k }
+            mat(D50_D65, [x * D50_WHITE[0], y, z * D50_WHITE[2]])
+        }
+        .Lch => to_xyz(.Lab, lch_to_lab(v))
+        .Oklab => mat(LMS_XYZ, each(mat(LAB_LMS, v), 8))
+        .Oklch => to_xyz(.Oklab, lch_to_lab(v))
+    }
+}
+
+priv fn from_xyz(s: Space, v: [f64; 3]) -> [f64; 3] {
+    match s {
+        .Srgb => each(mat(XYZ_SRGB, v), 1)
+        .SrgbLinear => mat(XYZ_SRGB, v)
+        .P3 => each(mat(XYZ_P3, v), 1)
+        .P3Linear => mat(XYZ_P3, v)
+        .A98 => each(mat(XYZ_A98, v), 3)
+        .ProPhoto => each(mat(XYZ_PRO, mat(D65_D50, v)), 5)
+        .Rec2020 => each(mat(XYZ_R20, v), 7)
+        .XyzD50 => mat(D65_D50, v)
+        .XyzD65 => v
+        .Hsl => rgb_to_hsl(from_xyz(.Srgb, v))
+        .Hwb => rgb_to_hwb(from_xyz(.Srgb, v))
+        .Lab => {
+            let w = mat(D65_D50, v)
+            let f: [f64; 3] = [0.0, 0.0, 0.0]
+            for i in 0..3 {
+                let x = w[i] / D50_WHITE[i]
+                f[i] = if x > 216.0 / 24389.0 { std.f64.cbrt(x) } else { (24389.0 / 27.0 * x + 16.0) / 116.0 }
+            }
+            [116.0 * f[1] - 16.0, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2])]
+        }
+        .Lch => lab_to_lch(from_xyz(.Lab, v))
+        .Oklab => mat(LMS_LAB, each(mat(XYZ_LMS, v), 9))
+        .Oklch => lab_to_lch(from_xyz(.Oklab, v))
+    }
+}
+
+priv fn wide_vals(c: WideColor) -> [f64; 3] {
+    [c.c[0].to_f64(), c.c[1].to_f64(), c.c[2].to_f64()]
+}
+
+priv fn rgb_family(s: Space) -> bool { s is .Srgb | .Hsl | .Hwb }
+
+/// `c` in another space, components that lose their meaning marked `none`.
+pub fn convert(c: WideColor, to: Space) -> WideColor {
+    if c.space == to { return c }
+    let v = wide_vals(c)
+    // Staying inside sRGB skips the round trip, so 0 and 1 stay exact.
+    let r = if rgb_family(c.space) && rgb_family(to) {
+        let rgb = match c.space {
+            .Hsl => hsl_to_rgb(v)
+            .Hwb => hwb_to_rgb(v)
+            _ => v
+        }
+        match to {
+            .Hsl => rgb_to_hsl(rgb)
+            .Hwb => rgb_to_hwb(rgb)
+            _ => rgb
+        }
+    } else { from_xyz(to, to_xyz(c.space, v)) }
+    let none = c.none & 8
+    let gray = match to {
+        .Hsl => r[1] < 0.001
+        .Hwb => r[1] + r[2] >= 99.999
+        .Lch => r[1] < 0.02
+        .Oklch => r[1] < 0.0001
+        _ => false
+    }
+    if gray { none = none | if to is .Hsl | .Hwb { 1 } else { 4 } }
+    let out: [f32; 3] = [r[0].to_f32(), r[1].to_f32(), r[2].to_f32()]
+    WideColor { space: to, none, c: out, a: c.a }
+}
+
+priv fn unit_byte(x: f64) -> u8 {
+    if !(x > 0.0) { return 0 }
+    if x >= 1.0 { return 255 }
+    std.f64.floor(x * 255.0 + 0.500000000001).to_u8()
+}
+
+pub fn WideColor.to_srgb(c: WideColor) -> base.Color {
+    let a = if c.none & 8 != 0 { 0.0 } else { c.a.to_f64() }
+    // At either lightness endpoint chroma cannot affect the displayed
+    // colour. Preserve the original coordinates for CSSOM and mixing.
+    if c.space is .Lab | .Lch | .Oklab | .Oklch {
+        let max_l = if c.space is .Lab | .Lch { 100.0 } else { 1.0 }
+        // Use the same endpoint for normalized lightness within conversion
+        // precision, including percentage inputs rounded to float.
+        let epsilon = max_l * 0.00001
+        if c.none & 1 != 0 || c.c[0] <= epsilon || c.c[0] >= max_l - epsilon {
+            let channel: u8 = if c.none & 1 == 0 && c.c[0] >= max_l - epsilon { 255 } else { 0 }
+            return base.Color { r:channel, g:channel, b:channel, a:unit_byte(a) }
+        }
+    }
+    let v = wide_vals(convert(c, .Srgb))
+    base.Color { r: unit_byte(v[0]), g: unit_byte(v[1]), b: unit_byte(v[2]), a: unit_byte(a) }
+}
+
+priv fn widen(p: Paint) -> WideColor {
+    if p.wide is .Some(w) { return w }
+    WideColor { space: .Srgb, c: [p.c.r.to_f32() / 255.0, p.c.g.to_f32() / 255.0, p.c.b.to_f32() / 255.0], a: alpha_of(p.c.a).to_f32() }
+}
+
+priv fn paint_of(w: WideColor) -> Paint {
+    let v = if w.space is .Hsl | .Hwb { convert(w, .Srgb) } else { w }
+    Paint { c: v.to_srgb(), wide: .Some(v) }
+}
+
+priv fn space_kw(k: u16) -> Option<Space> {
+    match k {
+        kw.SRGB => .Some(Space.Srgb)
+        kw.SRGB_LINEAR => .Some(Space.SrgbLinear)
+        kw.DISPLAY_P3 => .Some(Space.P3)
+        kw.DISPLAY_P3_LINEAR => .Some(Space.P3Linear)
+        kw.A98_RGB => .Some(Space.A98)
+        kw.PROPHOTO_RGB => .Some(Space.ProPhoto)
+        kw.REC2020 => .Some(Space.Rec2020)
+        kw.XYZ | kw.XYZ_D65 => .Some(Space.XyzD65)
+        kw.XYZ_D50 => .Some(Space.XyzD50)
+        kw.HSL => .Some(Space.Hsl)
+        kw.HWB => .Some(Space.Hwb)
+        kw.LAB => .Some(Space.Lab)
+        kw.LCH => .Some(Space.Lch)
+        kw.OKLAB => .Some(Space.Oklab)
+        kw.OKLCH => .Some(Space.Oklch)
+        _ => .None
+    }
+}
+
+/// `color()`, `lab()` and their like.
+pub fn push_wide(mut out: str, c: WideColor) {
+    let name = match c.space {
+        .Lab => "lab("
+        .Lch => "lch("
+        .Oklab => "oklab("
+        .Oklch => "oklch("
+        .Srgb | .Hsl | .Hwb => "color(srgb "
+        .SrgbLinear => "color(srgb-linear "
+        .P3 => "color(display-p3 "
+        .P3Linear => "color(display-p3-linear "
+        .A98 => "color(a98-rgb "
+        .ProPhoto => "color(prophoto-rgb "
+        .Rec2020 => "color(rec2020 "
+        .XyzD50 => "color(xyz-d50 "
+        .XyzD65 => "color(xyz-d65 "
+    }
+    out.push(name)
+    for i in 0..3 {
+        if i > 0 { out.push(" ") }
+        if (c.none.to_u64() >> i) & 1 != 0 { out.push("none") } else { push_num(mut out, c.c[i].to_f64()) }
+    }
+    if c.none & 8 != 0 { out.push(" / none") }
+    else if c.a != 1.0 {
+        out.push(" / ")
+        push_num(mut out, c.a.to_f64())
+    }
+    out.push(")")
+}
+
+priv fn hex_color(b: [u8]) -> Option<base.Color> {
+    for i in 0..b.len() { if !is_hex(b[i]) { return .None } }
+    let v: [u8; 4] = [0, 0, 0, 255]
+    if b.len() == 3 || b.len() == 4 {
+        for i in 0..b.len() { v[i] = hex_val(b[i]) * 17 }
+    } else if b.len() == 6 || b.len() == 8 {
+        for i in 0..b.len() / 2 { v[i] = hex_val(b[i * 2]) * 16 + hex_val(b[i * 2 + 1]) }
+    } else { return .None }
+    .Some(base.Color { r: v[0], g: v[1], b: v[2], a: v[3] })
+}
+
+priv fn rgb_u32(v: u32) -> base.Color {
+    base.Color { r: (v >> 16).to_u8(), g: (v >> 8).to_u8(), b: v.to_u8(), a: 255 }
+}
+
+priv fn is_system(k: u16) -> bool { k > N_COLORS && (k - N_COLORS - 1).to_u64() < SYSTEM_RGBA.len() }
+
+/// The colour a keyword names, `.None` when it isn't a colour. `currentcolor` and system colours
+/// stay keywords because they depend on the element.
+priv fn color_kw(k: u16) -> Option<Val> {
+    if k == 0 { return .None }
+    if k <= N_COLORS { return .Some(Val.Color(rgb_u32(NAMED_RGB[k]))) }
+    if k == kw.TRANSPARENT { return .Some(Val.Color(base.TRANSPARENT)) }
+    if k == kw.CURRENTCOLOR || is_system(k) { return .Some(Val.Kw(k)) }
+    .None
+}
+
+/// Parses a colour at `at`. On `.None`, `at` may have moved.
+priv fn parse_color(s: Src, mut at: u32, end: u32, d: u32) -> Option<Val> {
+    if at >= end || d > MAX_DEPTH { return .None }
+    let t = s.toks[at]
+    let b: [u8] = s.text
+    match t.kind {
+        .Hash | .HashId => {
+            at += 1
+            let c = hex_color(b[t.from..t.to])?
+            .Some(Val.Color(c))
+        }
+        .Ident => {
+            let k = tok_kw(s, at)
+            at += 1
+            color_kw(k)?
+            // Kept as written for `style.color`; `normalized` settles it.
+            .Some(Val.Kw(k))
+        }
+        .Func => {
+            let k = tok_kw(s, at)
+            let close = skip_one(s, at, end)
+            let v = color_fn(s, k, at + 1, inner_end(s, close), d + 1)?
+            at = close
+            // What depends on nothing is settled now.
+            if !has_context(v) && try_paint(v, ColorCtx {}) is .Some(p) {
+                if p.wide is .Some(w) { return .Some(Val.Wide(w)) }
+                return .Some(Val.Color(p.c))
+            }
+            .Some(move v)
+        }
+        _ => .None
+    }
+}
+
+/// The end of a function's arguments, given the index after it: before `)`, unless input ran out.
+priv fn inner_end(s: Src, close: u32) -> u32 {
+    if close > 0 && s.toks[close - 1].kind is .RPar { close - 1 } else { close }
+}
+
+/// Whether a colour needs the element: `currentcolor`, a system colour or `light-dark()` inside it.
+priv fn has_context(v: Val) -> bool {
+    match v {
+        .Kw(k) => k == kw.CURRENTCOLOR || is_system(k)
+        .Fn { name, args } => {
+            if name == kw.LIGHT_DARK { return true }
+            for a in args { if has_context(a) { return true } }
+            false
+        }
+        .Seq(xs) => {
+            for a in xs { if has_context(a) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn no_calc_const(c: Calc) -> bool {
+    match c {
+        .Num(_) => false
+        .Kw(k) => k != kw.NONE
+        .Dim { u, .. } => canonical(0.0, u).is_none()
+        _ => true
+    }
+}
+
+/// `Fn` with the arguments of a colour function: an optional origin, then the channels, then alpha.
+priv fn color_fn(s: Src, name: u16, from: u32, end: u32, d: u32) -> Option<Val> {
+    let at = from
+    skip_ws(s, mut at, end)
+    match name {
+        kw.LIGHT_DARK => {
+            let a = parse_color(s, mut at, end, d)?
+            if !eat_comma(s, mut at, end) { return .None }
+            skip_ws(s, mut at, end)
+            let c = parse_color(s, mut at, end, d)?
+            skip_ws(s, mut at, end)
+            if at != end { return .None }
+            .Some(Val.Fn { name, args: [move a, .Comma, move c] })
+        }
+        kw.CONTRAST_COLOR => {
+            let a = parse_color(s, mut at, end, d)?
+            skip_ws(s, mut at, end)
+            if at != end { return .None }
+            .Some(Val.Fn { name, args: [move a] })
+        }
+        kw.COLOR_MIX => color_mix(s, at, end, d)
+        kw.RGB | kw.RGBA | kw.HSL | kw.HSLA | kw.HWB | kw.LAB | kw.LCH | kw.OKLAB | kw.OKLCH | kw.COLOR => channels(s, name, at, end, d)
+        _ => .None
+    }
+}
+
+priv fn channels(s: Src, name: u16, from: u32, end: u32, d: u32) -> Option<Val> {
+    let at = from
+    let args: Vec<Val> = []
+    let relative = false
+    if at < end && s.toks[at].kind is .Ident && tok_kw(s, at) == kw.FROM {
+        at += 1
+        skip_ws(s, mut at, end)
+        args.push(.Kw(kw.FROM))
+        args.push(parse_color(s, mut at, end, d)?)
+        skip_ws(s, mut at, end)
+        relative = true
+    }
+    if name == kw.COLOR {
+        if at >= end || !(s.toks[at].kind is .Ident) { return .None }
+        let k = tok_kw(s, at)
+        let sp = space_kw(k)?
+        if sp is .Hsl | .Hwb | .Lab | .Lch | .Oklab | .Oklch { return .None }
+        args.push(.Kw(if k == kw.XYZ { kw.XYZ_D65 } else { k }))
+        at += 1
+        skip_ws(s, mut at, end)
+    }
+    let commas = false
+    let pcts: u64 = 0
+    let nums: u64 = 0
+    for i in 0..3 {
+        if i > 0 {
+            let had = eat_comma(s, mut at, end)
+            if i == 1 { commas = had } else if had != commas { return .None }
+        }
+        skip_ws(s, mut at, end)
+        let c = channel(s, mut at, end, d, relative)?
+        if c is .Dim { u: .Pct, .. } { pcts += 1 } else if c is .Num(_) { nums += 1 }
+        if commas && c is .Kw(_) { return .None }
+        if !fits_channel(name, i, c) { return .None }
+        args.push(.Calc(move c))
+    }
+    // The comma syntax is the old one: only rgb() and hsl(), and no mixing of numbers and percentages.
+    if commas {
+        if relative || !(name == kw.RGB || name == kw.RGBA || name == kw.HSL || name == kw.HSLA) { return .None }
+        if (name == kw.RGB || name == kw.RGBA) && pcts > 0 && nums > 0 { return .None }
+        if (name == kw.HSL || name == kw.HSLA) && pcts != 2 { return .None }
+    }
+    skip_ws(s, mut at, end)
+    if at < end {
+        if commas { if !eat_comma(s, mut at, end) { return .None } }
+        else {
+            if !is_delim(s, at, '/') { return .None }
+            at += 1
+        }
+        skip_ws(s, mut at, end)
+        let a = channel(s, mut at, end, d, relative)?
+        if commas && a is .Kw(_) { return .None }
+        if a is .Dim { u, .. } && !(u is .Pct) { return .None }
+        args.push(.Slash)
+        args.push(.Calc(move a))
+        skip_ws(s, mut at, end)
+        if at != end { return .None }
+    }
+    .Some(Val.Fn { name, args: move args })
+}
+
+/// Only a hue takes an angle, and it doesn't take a percentage.
+priv fn fits_channel(name: u16, i: u64, c: Calc) -> bool {
+    let hue = match name {
+        kw.HSL | kw.HSLA | kw.HWB => i == 0
+        kw.LCH | kw.OKLCH => i == 2
+        _ => false
+    }
+    match c {
+        .Dim { u, .. } => if hue { u is .Deg } else { u is .Pct }
+        _ => true
+    }
+}
+
+priv fn channel(s: Src, mut at: u32, end: u32, d: u32, relative: bool) -> Option<Calc> {
+    if at >= end { return .None }
+    let t = s.toks[at]
+    match t.kind {
+        .Num => {
+            at += 1
+            .Some(Calc.Num(t.num))
+        }
+        .Pct => {
+            at += 1
+            .Some(Calc.Dim { v: t.num, u: .Pct })
+        }
+        .Dim => {
+            at += 1
+            let p = canonical(t.num, t.unit)?
+            if p.1 is .Deg { .Some(Calc.Dim { v: p.0, u: .Deg }) } else { .None }
+        }
+        .Ident => {
+            let k = tok_kw(s, at)
+            at += 1
+            if k == kw.NONE || (relative && is_channel(k)) { .Some(Calc.Kw(k)) } else { .None }
+        }
+        .Func => {
+            let c = parse_math(s, mut at, end, d, relative)?
+            if !relative && no_calc_const(c) {
+                if !type_fits(c,M_NUM | M_PCT | M_ANG) || invalid_channel_sum(c) { return .None }
+            }
+            .Some(move c)
+        }
+        _ => .None
+    }
+}
+
+priv fn is_channel(k: u16) -> bool {
+    match k {
+        kw.R | kw.G | kw.B | kw.H | kw.S | kw.L | kw.W | kw.C | kw.A | kw.ALPHA | kw.X | kw.Y | kw.Z => true
+        _ => false
+    }
+}
+
+priv fn hue_kw(k: u16) -> bool { k == kw.SHORTER || k == kw.LONGER || k == kw.INCREASING || k == kw.DECREASING }
+
+/// `in <space> [<how> hue]?`, as `Seq`. Used by color-mix() and gradients.
+priv fn parse_in(s: Src, mut at: u32, end: u32) -> Option<Val> {
+    at += 1
+    skip_ws(s, mut at, end)
+    if at >= end || !(s.toks[at].kind is .Ident) { return .None }
+    let sp = tok_kw(s, at)
+    let space = space_kw(sp)?
+    at += 1
+    let out: Vec<Val> = [.Kw(kw.IN), .Kw(sp)]
+    let save = at
+    skip_ws(s, mut at, end)
+    if at < end && s.toks[at].kind is .Ident && hue_kw(tok_kw(s, at)) {
+        if !(space is .Hsl | .Hwb | .Lch | .Oklch) { return .None }
+        out.push(.Kw(tok_kw(s, at)))
+        at += 1
+        skip_ws(s, mut at, end)
+        if at >= end || !(s.toks[at].kind is .Ident) || tok_kw(s, at) != kw.HUE { return .None }
+        out.push(.Kw(kw.HUE))
+        at += 1
+    } else { at = save }
+    .Some(Val.Seq(move out))
+}
+
+priv fn color_mix(s: Src, from: u32, end: u32, d: u32) -> Option<Val> {
+    let at = from
+    let args: Vec<Val> = []
+    if at < end && s.toks[at].kind is .Ident && tok_kw(s, at) == kw.IN {
+        args.push(parse_in(s, mut at, end)?)
+        if !eat_comma(s, mut at, end) { return .None }
+        args.push(.Comma)
+    } else {
+        args.push(.Seq([.Kw(kw.IN), .Kw(kw.OKLAB)]))
+        args.push(.Comma)
+    }
+    let n: u64 = 0
+    loop {
+        let one: Vec<Val> = []
+        let pct: Option<f64> = .None
+        skip_ws(s, mut at, end)
+        if mix_pct(s, mut at, end, d) is .Some(p) { pct = .Some(p) }
+        skip_ws(s, mut at, end)
+        one.push(parse_color(s, mut at, end, d)?)
+        skip_ws(s, mut at, end)
+        if pct.is_none() && mix_pct(s, mut at, end, d) is .Some(p) { pct = .Some(p) }
+        if pct is .Some(p) {
+            if p < 0.0 || p > 100.0 { return .None }
+            one.push(.Dim { v: p, u: .Pct })
+        }
+        args.push(.Seq(move one))
+        n += 1
+        if !eat_comma(s, mut at, end) { break }
+        args.push(.Comma)
+    }
+    skip_ws(s, mut at, end)
+    if at != end || n < 2 { return .None }
+    .Some(Val.Fn { name: kw.COLOR_MIX, args: move args })
+}
+
+priv fn mix_pct(s: Src, mut at: u32, end: u32, d: u32) -> Option<f64> {
+    if at >= end { return .None }
+    if s.toks[at].kind is .Pct {
+        at += 1
+        return .Some(s.toks[at - 1].num)
+    }
+    if s.toks[at].kind is .Func && is_math(tok_kw(s, at)) {
+        let save = at
+        if parse_math(s, mut at, end, d, false) is .Some(.Dim { v, u: .Pct }) { return .Some(v) }
+        at = save
+    }
+    .None
+}
+
+/// The colour of `v` on an element. Black when `v` isn't a colour, which parsing rules out.
+pub fn resolve_color(v: Val, c: ColorCtx) -> Paint { try_paint(v, c) ?? Paint { c: base.BLACK } }
+
+pub fn try_paint(v: Val, c: ColorCtx) -> Option<Paint> {
+    match v {
+        .Color(x) => .Some(Paint { c: x })
+        .Wide(w) => .Some(Paint { c: w.to_srgb(), wide: .Some(w) })
+        .Kw(k) => {
+            if k == kw.CURRENTCOLOR { return .Some(c.cur) }
+            if !is_system(k) {
+                if color_kw(k) is .Some(Val.Color(x)) { return .Some(Paint { c: x }) }
+                return .None
+            }
+            let p = SYSTEM_RGBA[(k - N_COLORS - 1).to_u64()]
+            let x = if c.dark { p.1 } else { p.0 }
+            .Some(Paint { c: base.Color { a: x.to_u8(), ..rgb_u32(x >> 8) } })
+        }
+        .Fn { name, args } => match name {
+            kw.LIGHT_DARK => {
+                if args.len() != 3 { return .None }
+                try_paint(args[if c.dark { 2u64 } else { 0 }], c)
+            }
+            kw.CONTRAST_COLOR => {
+                if args.len() != 1 { return .None }
+                let p = try_paint(args[0], c)?
+                let xyz = to_xyz(.Srgb, wide_vals(convert(widen(p), .Srgb)))
+                // The better WCAG contrast of the two.
+                .Some(Paint { c: if (xyz[1] + 0.05) * (xyz[1] + 0.05) > 0.0525 { base.BLACK } else { base.WHITE } })
+            }
+            kw.COLOR_MIX => eval_mix(args, c)
+            _ => eval_channels(name, args, c)
+        }
+        _ => .None
+    }
+}
+
+priv fn scale_of(name: u16, i: u64) -> f64 {
+    match name {
+        kw.RGB | kw.RGBA => 255.0
+        kw.HSL | kw.HSLA | kw.HWB => 100.0
+        kw.LAB => if i == 0 { 100.0 } else { 125.0 }
+        kw.LCH => if i == 0 { 100.0 } else { 150.0 }
+        kw.OKLAB => if i == 0 { 1.0 } else { 0.4 }
+        kw.OKLCH => if i == 0 { 1.0 } else { 0.4 }
+        _ => 1.0
+    }
+}
+
+priv fn channel_names(name: u16, xyz: bool) -> [u16; 3] {
+    match name {
+        kw.HSL | kw.HSLA => [kw.H, kw.S, kw.L]
+        kw.HWB => [kw.H, kw.W, kw.B]
+        kw.LAB | kw.OKLAB => [kw.L, kw.A, kw.B]
+        kw.LCH | kw.OKLCH => [kw.L, kw.C, kw.H]
+        _ => if xyz { [kw.X, kw.Y, kw.Z] } else { [kw.R, kw.G, kw.B] }
+    }
+}
+
+priv fn put_channels(c: Calc, names: [u16; 3], vals: [f64; 4]) -> Calc {
+    match c {
+        .Num(v) => .Num(v)
+        .Dim { v, u } => .Dim { v, u }
+        .Kw(k) => {
+            if k == kw.ALPHA { return .Num(vals[3]) }
+            for i in 0..3 { if names[i] == k { return .Num(vals[i]) } }
+            .Kw(k)
+        }
+        .Sum(xs) => .Sum(put_all(xs, names, vals))
+        .Prod(xs) => .Prod(put_all(xs, names, vals))
+        .Inv(x) => .Inv(put_channels(x, names, vals))
+        .Fn { name, args } => .Fn { name, args: put_all(args, names, vals) }
+    }
+}
+
+priv fn put_all(xs: [Calc], names: [u16; 3], vals: [f64; 4]) -> Vec<Calc> {
+    let out: Vec<Calc> = []
+    for i in 0..xs.len() { out.push(put_channels(xs[i], names, vals)) }
+    out
+}
+
+/// Absolute RGB-family functions normally become bytes during parsing. A
+/// floating-point canvas also needs their straight channels for drawing.
+pub fn canvas_legacy_ink(s: Src) -> Option<Paint> {
+    let end = (s.toks.len() - 1).to_u32()
+    let at: u32 = 0
+    skip_ws(s, mut at, end)
+    if at >= end || !(s.toks[at].kind is .Func) { return .None }
+    let k = tok_kw(s, at)
+    if !(k is kw.RGB | kw.RGBA | kw.HSL | kw.HSLA | kw.HWB) { return .None }
+    let close = skip_one(s, at, end)
+    let .Fn { name, args } = color_fn(s, k, at+1, inner_end(s, close), 1)? else { return .None }
+    skip_ws(s, mut close, end)
+    if close != end || args.is_empty() || args[0] is .Kw(kw.FROM) { return .None }
+    eval_channels(name, args, ColorCtx {}, true)
+}
+
+priv fn eval_channels(name: u16, args: [Val], ctx: ColorCtx, precise: bool = false) -> Option<Paint> {
+    let i: u64 = 0
+    // Generic component-value grammars also produce Fn nodes, without
+    // going through color_fn. Check the prefix and all three channels.
+    if args.len() < 3 { return .None }
+    let relative = args[0] is .Kw(kw.FROM)
+    let required:u64 = if relative { 5 } else { 3 }
+    if name == kw.COLOR { required += 1 }
+    if args.len() != required && args.len() != required + 2 { return .None }
+    let space: Space = match name {
+        kw.RGB | kw.RGBA => Space.Srgb
+        kw.HSLA => .Hsl
+        kw.COLOR => {
+            let .Kw(k) = args[if relative { 2u64 } else { 0 }] else { return .None }
+            space_kw(k)?
+        }
+        _ => space_kw(name)?
+    }
+    let names = channel_names(name, space is .XyzD50 | .XyzD65)
+    let origin: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    if relative {
+        let o = convert(widen(try_paint(args[1], ctx)?), space)
+        for k in 0..3 { origin[k] = if (o.none.to_u64() >> k) & 1 != 0 { 0.0 } else { o.c[k].to_f64() } }
+        if name == kw.RGB || name == kw.RGBA { for k in 0..3 { origin[k] = origin[k] * 255.0 } }
+        origin[3] = if o.none & 8 != 0 { 0.0 } else { o.a.to_f64() }
+        i = 2
+    }
+    if name == kw.COLOR { i += 1 }
+    let v: [f64; 3] = [0.0, 0.0, 0.0]
+    let none: u8 = 0
+    let bits: [u8; 3] = [1, 2, 4]
+    for k in 0..3 {
+        let .Calc(c) = args[i + k] else { return .None }
+        if c is .Kw(kw.NONE) {
+            none = none | bits[k]
+            continue
+        }
+        let p = channel_value(c, relative, names, origin)?
+        v[k] = if p.1 is .Pct { p.0 / 100.0 * scale_of(name, k) } else { p.0 }
+        if v[k].is_nan() { v[k] = 0.0 }
+    }
+    let a: f64 = origin[3]
+    if args.len() > i + 4 {
+        let .Calc(c) = args[i + 4] else { return .None }
+        if c is .Kw(kw.NONE) {
+            none = none | 8
+            a = 0.0
+        } else {
+            let p = channel_value(c, relative, names, origin)?
+            a = if p.1 is .Pct { p.0 / 100.0 } else { p.0 }
+        }
+    }
+    a = clamp01(a)
+    match space {
+        .Srgb if name != kw.COLOR => { for k in 0..3 { v[k] = v[k] / 255.0 } }
+        .Lab | .Lch => v[0] = std.f64.min(std.f64.max(v[0], 0.0), 100.0)
+        .Oklab | .Oklch => v[0] = clamp01(v[0])
+        .Hsl => v[1] = std.f64.max(v[1], 0.0)
+        _ => {}
+    }
+    if space is .Lch | .Oklch {
+        v[1] = std.f64.max(v[1], 0.0)
+        v[2] = v[2] - 360.0 * std.f64.floor(v[2] / 360.0)
+    }
+    if !relative && name != kw.COLOR && rgb_family(space) {
+        let r = match space {
+            .Hsl => hsl_to_rgb(v)
+            .Hwb => hwb_to_rgb(v)
+            _ => v
+        }
+        let color = base.Color { r: unit_byte(r[0]), g: unit_byte(r[1]), b: unit_byte(r[2]), a: unit_byte(a) }
+        if precise {
+            let rgb: [f32;3] = [clamp01(r[0]).to_f32(), clamp01(r[1]).to_f32(), clamp01(r[2]).to_f32()]
+            return .Some(Paint { c: color, wide: .Some(WideColor { space: .Srgb, c: rgb, a: a.to_f32() }) })
+        }
+        return .Some(Paint { c: color })
+    }
+    let c: [f32; 3] = [v[0].to_f32(), v[1].to_f32(), v[2].to_f32()]
+    .Some(paint_of(WideColor { space, none, c, a: a.to_f32() }))
+}
+
+priv fn channel_value(c: Calc, relative: bool, names: [u16; 3], origin: [f64; 4]) -> Option<(f64, Unit)> {
+    if relative { return calc_const(simplify(put_channels(c, names, origin))) }
+    calc_const(c)
+}
+
+priv fn clamp01(x: f64) -> f64 { if !(x > 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+/// Brings hue `b` to the side of `a` that `how` asks for.
+priv fn fix_hue(a: f64, b: f64, how: u16) -> f64 {
+    let d = b - a
+    match how {
+        kw.LONGER => {
+            if d > 0.0 && d < 180.0 { b - 360.0 } else if d > -180.0 && d <= 0.0 { b + 360.0 } else { b }
+        }
+        kw.INCREASING => if d < 0.0 { b + 360.0 } else { b }
+        kw.DECREASING => if d > 0.0 { b - 360.0 } else { b }
+        _ => if d > 180.0 { b - 360.0 } else if d < -180.0 { b + 360.0 } else { b }
+    }
+}
+
+/// `x * (1 - t) + y * t` in the space of both, as color-mix() and gradients do it.
+pub fn mix_wide(x: WideColor, y: WideColor, t: f64, how: u16) -> WideColor {
+    let hue: u64 = match x.space {
+        .Hsl | .Hwb => 0
+        .Lch | .Oklch => 2
+        _ => 9
+    }
+    let a = wide_vals(x)
+    let b = wide_vals(y)
+    let none: u8 = 0
+    let bits: [u8; 4] = [1, 2, 4, 8]
+    for i in 0..3 {
+        let na = x.none & bits[i] != 0
+        let nb = y.none & bits[i] != 0
+        if na && nb { none = none | bits[i] } else if na { a[i] = b[i] } else if nb { b[i] = a[i] }
+    }
+    let aa = x.a.to_f64()
+    let ab = y.a.to_f64()
+    if x.none & 8 != 0 && y.none & 8 != 0 { none = none | 8 } else if x.none & 8 != 0 { aa = ab } else if y.none & 8 != 0 { ab = aa }
+    let alpha = aa * (1.0 - t) + ab * t
+    let r: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        let v = if i == hue {
+            let h = a[i] * (1.0 - t) + fix_hue(a[i], b[i], how) * t
+            h - 360.0 * std.f64.floor(h / 360.0)
+        } else if alpha == 0.0 { a[i] * (1.0 - t) + b[i] * t }
+        else { (a[i] * aa * (1.0 - t) + b[i] * ab * t) / alpha }
+        r[i] = v.to_f32()
+    }
+    WideColor { space: x.space, none, c: r, a: alpha.to_f32() }
+}
+
+priv fn eval_mix(args: [Val], ctx: ColorCtx) -> Option<Paint> {
+    if args.len() < 3 { return .None }
+    let .Seq(how) = args[0] else { return .None }
+    if how.len() < 2 { return .None }
+    let .Kw(sp) = how[1] else { return .None }
+    let space = space_kw(sp)?
+    let hue: u16 = if how.len() > 2 && how[2] is .Kw(k) { k } else { kw.SHORTER }
+    let cols: Vec<WideColor> = []
+    let pcts: Vec<f64> = []
+    let given: f64 = 0.0
+    let missing: f64 = 0.0
+    let i: u64 = 2
+    while i < args.len() {
+        let .Seq(one) = args[i] else { return .None }
+        if one.is_empty() { return .None }
+        cols.push(convert(widen(try_paint(one[0], ctx)?), space))
+        if one.len() > 1 && one[1] is .Dim { v, .. } {
+            pcts.push(v)
+            given += v
+        } else {
+            pcts.push(-1.0)
+            missing += 1.0
+        }
+        i += 2
+    }
+    let share = if missing > 0.0 { std.f64.max(100.0 - given, 0.0) / missing } else { 0.0 }
+    let total: f64 = 0.0
+    for p in mut pcts {
+        if p < 0.0 { p = share }
+        total += p
+    }
+    if total <= 0.0 { return .None }
+    let acc = cols[0]
+    let sum = pcts[0]
+    for k in 1..cols.len() {
+        sum += pcts[k]
+        acc = mix_wide(acc, cols[k], if sum > 0.0 { pcts[k] / sum } else { 0.0 }, hue)
+    }
+    if total < 100.0 { acc.a = (acc.a.to_f64() * total / 100.0).to_f32() }
+    .Some(paint_of(acc))
+}
+
+priv fn normalized_channels(v:Val, units:Units) -> Val {
+    match v {
+        .Calc(c) => .Calc(simplify(convert_calc(c,units)))
+        .Fn { name,args } => .Fn { name,args:[normalized_channels(x,units) for x in args] }
+        .Seq(xs) => .Seq([normalized_channels(x,units) for x in xs])
+        _ => v.clone()
+    }
+}
+priv fn settle_paint(v:Val, cc:ColorCtx) -> Val {
+    let paint = resolve_color(v,cc)
+    if paint.wide is .Some(w) { return Val.Wide(w) }
+    Val.Color(paint.c)
+}
+
+priv fn invalid_channel_sum(c: Calc) -> bool {
+    match c {
+        .Sum(xs) => {
+            if has_length(c) && calc_type(c) is .Some(t) && t.e[6] != 0 { return true }
+            for x in xs { if invalid_channel_sum(x) { return true } }
+            false
+        }
+        .Prod(xs) | .Fn { args:xs,.. } => {
+            for x in xs { if invalid_channel_sum(x) { return true } }
+            false
+        }
+        .Inv(x) => invalid_channel_sum(x)
+        _ => false
+    }
+}

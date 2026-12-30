@@ -1,0 +1,34 @@
+namespace web
+
+test "a spent advance poll still gives a ready idle callback a turn" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><body>ok","https://example.test/")
+    p.wait(.Load, 2000)?
+    p.host.hurry = true
+    p.execute("var idle='waiting';requestIdleCallback(d=>idle=d.didTimeout?'late':'ready')")?
+    // No time left in this poll, but the job is far from its deadline.
+    for _i in 0..8 { if next_task(mut p,now()) != 0 { break } }
+    assert p.evaluate("idle")? == "\"ready\""
+}
+
+test "an idle timeout follows the virtual clock" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><body>ok","https://example.test/")
+    p.wait(.Load,2000)?
+    p.host.hurry = true
+    p.execute("var expired=false;requestIdleCallback(d=>expired=d.didTimeout&&d.timeRemaining()===0,{timeout:1000})")?
+    jump(mut p.host,1200000000)
+    for _i in 0..8 { if next_task(mut p,deadline_in(2)) != 0 { break } }
+    assert p.evaluate("expired")? == "true"
+}
+
+test "a page that goes elsewhere on the way has the whole time in the new document" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<title>before</title><script>onload=()=>setTimeout(()=>{location.href='about:blank'},3000)</script>","https://example.test/")
+    p.wait(.Load,2000)?
+    p.wait(.Advance(4000),20000)?
+    assert p.evaluate("location.href==='about:blank'&&performance.now()>=4000")? == "true"
+}

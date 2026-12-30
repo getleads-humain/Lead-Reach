@@ -1,0 +1,325 @@
+/// Captured variables by address, and names of the top level.
+///
+/// The parser knows the binding of every use, so a captured variable needs no search at run time: it is
+/// slot `c` of the scope `b` levels out (`SCOPED`, `SET_SCOPED`). `ENV` makes a scope in one step, as a
+/// cell of the shape its bindings have. Scopes stay ordinary objects of `CLASS_ENV` whose properties
+/// are the names, for what still looks names up: direct `eval`, `with`, mapped arguments.
+///
+/// Names of a script's top level are properties of the global object or of the realm's one lexical
+/// scope, and may come and go. `TOP` and `SET_TOP` find them once and remember where, per name and
+/// script (`NameIC`), as long as the shapes on the way are the same. The same goes for the top level of
+/// a module, where a name can also be another module's variable.
+namespace js
+
+priv const TOP: u32 = 75
+priv const SCOPED: u32 = 82
+priv const SET_SCOPED: u32 = 83
+priv const ENV: u32 = 84
+priv const SET_TOP: u32 = 85
+
+/// In operand c of `TOP`: 0 for a script's top level, else the module's scope is c - 1 levels out.
+/// With this bit an unknown name is undefined (`typeof x`).
+priv const TOP_OPTIONAL: u32 = 128
+
+/// Slots of a scope inside its cell; the rest are in its list. `root_shape` has the same limit.
+priv const ENV_INLINE: u32 = 121
+/// The first slot after the header, the list and the three hidden slots.
+priv const ENV_FIRST: u32 = 5
+
+// -- While compiling
+
+/// Whether scope `sid` exists as a cell while its code runs.
+priv fn materialized(u: Unit, sid: u32) -> bool {
+    let s = u.tree.scopes[sid]
+    if sid == 0 { return !(s.kind is .Script) }
+    let activation = s.kind is .Function | .FunctionBody
+    s.heap || (activation && s.has_eval)
+}
+
+/// Whether the captured bindings of scope `sid` have fixed slots. Not when code can add names to it.
+priv fn addressed(u: Unit, sid: u32) -> bool {
+    let s = u.tree.scopes[sid]
+    if sid == 0 || !s.heap || s.by_name || s.has_eval || s.kind is .With { return false }
+    !(s.kind is .FunctionBody && s.parent != NIL && u.tree.scopes[s.parent].by_name)
+}
+
+/// How many cells out from here scope `target` is, or NIL if it isn't around.
+priv fn levels_out(b: Builder, u: Unit, target: u32) -> u32 {
+    let depth: u32 = 0
+    let i = b.envs.len()
+    while i > 0 {
+        i -= 1
+        if b.envs[i] == target { return depth }
+        depth += 1
+    }
+    if b.outer == NIL { return NIL }
+    let s = b.outer
+    while s != NIL {
+        if materialized(u, s) {
+            if s == target { return depth }
+            depth += 1
+        }
+        s = u.tree.scopes[s].parent
+    }
+    NIL
+}
+
+/// Levels out and slot of a captured binding, or NIL when it has to be looked up by name.
+priv fn address(b: Builder, u: Unit, binding: u32) -> (u32, u32) {
+    if binding == NIL { return (NIL, 0) }
+    let bind = u.tree.bindings[binding]
+    if !bind.captured || !addressed(u, bind.scope) { return (NIL, 0) }
+    (levels_out(b, u, bind.scope), bind.slot)
+}
+
+/// Operand c of `TOP` for a use that belongs to the top level, or NIL.
+priv fn top_level(b: Builder, u: Unit, ref: js.ast.Ref) -> u32 {
+    if ref.dynamic || !(ref.binding == NIL || u.tree.bindings[ref.binding].scope == 0) { return NIL }
+    match u.tree.scopes[0].kind {
+        .Script => 0
+        .Module => {
+            if ref.binding == NIL { return 0 }
+            let levels = levels_out(b, u, 0)
+            if levels > 100 { NIL } else { levels + 1 }
+        }
+        _ => NIL
+    }
+}
+
+priv fn read_name(mut b: Builder, u: Unit, ref: js.ast.Ref, dst: u32, optional: bool) {
+    let (levels, slot) = address(b, u, ref.binding)
+    if levels != NIL { b.emit(SCOPED, dst, levels, slot); return }
+    let top = top_level(b, u, ref)
+    if top != NIL { b.emit(TOP, dst, ref.name, if optional { top | TOP_OPTIONAL } else { top }) }
+    else { b.emit(READ, dst, ref.name, if optional { 1 } else { 0 }) }
+}
+
+priv fn write_name(mut b: Builder, u: Unit, ref: js.ast.Ref, src: u32, init: bool) {
+    let (levels, slot) = address(b, u, ref.binding)
+    if levels != NIL {
+        let kind = u.tree.bindings[ref.binding].kind
+        // The name of a class is constant inside the class.
+        if !init && binding_mode(u.tree.scopes[u.tree.bindings[ref.binding].scope].kind, kind) is 2 | 4 {
+            // Not initialized yet is the other error, and comes first.
+            let r = b.reg()
+            b.emit(SCOPED, r, levels, slot)
+            b.emit(CONST_ERR, r, ref.name, if kind is .FunctionName { 1 } else { 0 })
+            return
+        }
+        b.emit(SET_SCOPED, src, levels * 2 + (if init { 1 } else { 0 }), slot)
+        return
+    }
+    let top = if init { NIL } else { top_level(b, u, ref) }
+    if top != NIL { b.emit(SET_TOP, src, ref.name, top) }
+    else { b.emit(WRITE, src, ref.name, if init { 1 } else { 0 }) }
+}
+
+/// The shape of an addressed scope: its captured bindings in order, each with the attributes that
+/// `DECLARE` gives it. It has a table of its own, as nothing else has these names in this order.
+priv fn scope_shape(mut rt: Runtime, unit: u32, sid: u32) -> u32 {
+    let list = rt.units[unit].tree.scopes[sid].bindings
+    let props: Vec<Prop> = []
+    for i in 0..rt.units[unit].tree.list(list).len() {
+        let bind = rt.units[unit].tree.bindings[rt.units[unit].tree.list(list)[i]]
+        if !bind.captured { continue }
+        let flags = match binding_mode(rt.units[unit].tree.scopes[sid].kind, bind.kind) {
+            2 => CONFIGURABLE
+            3 => WRITABLE | ENUMERABLE
+            4 => ENUMERABLE
+            _ => HIDDEN
+        }
+        props.push(Prop { key: rt.unit_key(unit, bind.name).bits, slot: bind.slot, flags })
+    }
+    let root = rt.root_shape(0, CLASS_ENV, 3, std.num.min(props.len(), 121).to_u32())
+    if props.is_empty() { return root }
+    let t = PropTable { props: Vec.with_capacity(props.len()), index: [], live: 0, marked: false }
+    for p in props { push_prop(mut t, p) }
+    rt.tables.push(move t)
+    charge_metadata(mut rt, props.len() * 24 + 80)
+    let s = rt.shapes[root]
+    add_shape(mut rt, Shape { table: rt.tables.len().to_u32() - 1, count: props.len().to_u32(), marked: false, ..s })
+}
+
+/// How `DECLARE` makes a binding: see its attributes there.
+priv fn binding_mode(scope: js.ast.ScopeKind, kind: js.ast.BindKind) -> u32 {
+    if scope is .Script && kind is .Var | .Function { 1 }
+    else if kind is .FunctionName { 4 }
+    else if (kind is .Const | .Import) || (kind is .Class && scope is .Class) { 2 }
+    else if scope is .Function | .FunctionBody && kind is .Param | .Var | .Function | .Arguments { 3 }
+    else { 0 }
+}
+
+// -- While running
+
+/// A new scope inside `parent`. Bindings that must not be read yet are those that aren't enumerable.
+@inline(never)
+priv fn new_scope(mut rt: Runtime, parent: Value, shape: u32, marker: u32) -> Value {
+    let o = rt.new_cell(shape)
+    rt.heap[o + 2] = parent.bits
+    rt.heap[o + 4] = Value.raw((marker & 127).to_u64()).bits
+    let n = rt.shapes[shape].count
+    if n > ENV_INLINE {
+        let list = rt.new_list(n - ENV_INLINE)
+        rt.heap[o + 1] = list.to_u64() << 32
+        for i in 0u32..n - ENV_INLINE { rt.heap[list + 1 + i] = UNDEFINED.bits }
+    }
+    if marker & 128 != 0 {
+        let t = rt.shapes[shape].table
+        for i in 0u32..n {
+            if rt.tables[t].props[i].flags & ENUMERABLE == 0 {
+                let at = env_slot(rt, o, i)
+                rt.heap[at] = EMPTY.bits
+            }
+        }
+    }
+    Value.object(o)
+}
+
+@inline(always)
+priv fn env_slot(rt: Runtime, env: u32, slot: u32) -> u32 {
+    if slot < ENV_INLINE { env + ENV_FIRST + slot } else { (rt.heap[env + 1] >> 32).to_u32() + 1 + slot - ENV_INLINE }
+}
+
+/// The scope `levels` out from `env`.
+@inline(always)
+priv fn scope_out(rt: Runtime, env: Value, levels: u32) -> u32 {
+    let e = env.bits.to_u32()
+    for _ in 0u32..levels { e = rt.heap[e + 2].to_u32() }
+    e
+}
+
+/// The next turn's copy of a loop's scope.
+priv fn copy_scope(mut rt: Runtime, env: Value) -> Value fails { Throw } {
+    let shape = rt.shape_of(env.ix())
+    if rt.shapes[shape].flags & SF_DICT == 0 {
+        let out = rt.new_cell(shape)
+        for i in 2u32..rt.shapes[shape].words.to_u32() { rt.heap[out + i] = rt.heap[env.ix() + i] }
+        let list = (rt.heap[env.ix() + 1] >> 32).to_u32()
+        if list != 0 {
+            let n = rt.list_cap(list)
+            let to = rt.new_list(n)
+            for i in 1u32..n + 1 { rt.heap[to + i] = rt.heap[list + i] }
+            rt.heap[out + 1] = to.to_u64() << 32
+        }
+        return Value.object(out)
+    }
+    let o = rt.new_object_with(NULL, CLASS_ENV, 3)
+    rt.set_hidden(o, 0, rt.hidden(env, 0))
+    for k in rt.own_keys(env.ix())? {
+        if rt.get_own(env.ix(), k)? is .Some(d) { let _ = rt.ordinary_define(o.ix(), k, d) }
+    }
+    o
+}
+
+/// Where a top-level name was found last time.
+@derive(Copy)
+pub struct NameIC {
+    /// Shape of the scope the search starts in. 0 for nothing known.
+    scope: u32 = 0
+    /// Shape of what has it, when that isn't the scope itself.
+    owner: u32 = 0
+    slot: u32 = 0
+    /// The scope of the module an imported name belongs to.
+    module: u32 = 0
+    writable: bool = false
+    accessor: bool = false
+}
+
+/// The scope a top-level name's search starts in.
+@inline(always)
+priv fn top_scope(rt: Runtime, env: Value, c: u32) -> u32 {
+    let level = c & 127
+    if level == 0 { rt.realms[rt.realm].lexical.ix() } else { scope_out(rt, env, level - 1) }
+}
+
+/// Heap address of a top-level name's value, or 0 when it has to be searched for.
+@inline(always)
+priv fn top_slot(rt: Runtime, unit: u32, env: Value, name: u32, c: u32) -> u32 {
+    if rt.units[unit].bindings.is_empty() { return 0 }
+    let hit = rt.units[unit].bindings[name]
+    if hit.scope == 0 { return 0 }
+    let at = top_scope(rt, env, c)
+    if rt.shape_of(at) != hit.scope { return 0 }
+    if hit.owner == 0 { return rt.slot_at(at, hit.scope, hit.slot) }
+    let target = if hit.module != 0 { hit.module } else { rt.global().ix() }
+    if rt.shape_of(target) != hit.owner { return 0 }
+    rt.slot_at(target, hit.owner, hit.slot)
+}
+
+/// Remember that a search from scope `start` found property `pos` of `obj`.
+priv fn remember_top(mut rt: Runtime, unit: u32, name: u32, start: Value, obj: Value, pos: u32) {
+    if rt.class_of(start) != CLASS_ENV || rt.hidden(start, 1).is_object() { return }
+    let scope = rt.shape_of(start.ix())
+    let shape = rt.shape_of(obj.ix())
+    let p = rt.prop_at(shape, pos)
+    let hit = NameIC { scope, slot: p.slot, writable: p.flags & WRITABLE != 0, accessor: p.flags & ACCESSOR != 0 }
+    if obj == start {
+        if hit.accessor {
+            // An imported name. Its getter reads the exporting module's scope.
+            let (from, key) = import_source(rt, rt.val(rt.slot_at(obj.ix(), shape, p.slot)))
+            if from == 0 { return }
+            let there = rt.shape_of(from)
+            let at = rt.find_prop(there, key)
+            if at == NIL { return }
+            let q = rt.prop_at(there, at)
+            if q.flags & ACCESSOR != 0 { return }
+            if rt.shapes[there].flags & SF_DICT != 0 { rt.shapes[there].flags |= SF_CACHED }
+            hit = NameIC { scope, owner: there, slot: q.slot, module: from }
+        }
+    } else {
+        // The one step a name may be away is from the realm's scope to the global object.
+        if start != rt.realms[rt.realm].lexical || obj != rt.global() || rt.class_of(obj) != CLASS_GLOBAL { return }
+        if rt.shapes[scope].flags & SF_DICT != 0 { rt.shapes[scope].flags |= SF_CACHED_MISS }
+        hit.owner = shape
+    }
+    if rt.shapes[shape].flags & SF_DICT != 0 { rt.shapes[shape].flags |= SF_CACHED }
+    if rt.units[unit].bindings.is_empty() {
+        let n = rt.units[unit].names.len()
+        rt.units[unit].bindings = Vec.filled(n, NameIC {})
+        charge_metadata(mut rt, n * 24)
+    }
+    rt.units[unit].bindings[name] = hit
+}
+
+/// `TOP` and `SET_TOP` when nothing is remembered, or it's a getter.
+@inline(never)
+priv fn top_slow(mut rt: Runtime, frame: Frame, op: u32, dst: u32, name: u32, c: u32) fails { Throw } {
+    let unit = rt.funcs[frame.func].unit
+    let strict = rt.funcs[frame.func].strict
+    let env = rt.stack[frame.base + 1]
+    let key = rt.unit_key(unit, name)
+    if op == TOP && !rt.units[unit].bindings.is_empty() && rt.units[unit].bindings[name].accessor {
+        let at = top_slot(rt, unit, env, name, c)
+        if at != 0 {
+            let pair = rt.heap[at].to_u32()
+            let v = call_getter(mut rt, Value { bits: rt.heap[pair + 1] }, rt.global())?
+            rt.stack[dst] = v
+            return
+        }
+    }
+    let start = Value.object(top_scope(rt, env, c))
+    let (obj, pos) = resolve_name(mut rt, start, key)?
+    if pos != NIL { remember_top(mut rt, unit, name, start, obj, pos) }
+    if op == TOP {
+        if obj.is_undefined() {
+            if c & TOP_OPTIONAL == 0 { let t = rt.key_text(key); fail rt.reference_error("$t is not defined") }
+            rt.stack[dst] = UNDEFINED
+            return
+        }
+        let v = rt.get(obj, key)?
+        if v.is_empty() { fail rt.reference_error("Cannot access before initialization") }
+        rt.stack[dst] = v
+        return
+    }
+    let x = rt.stack[dst]
+    if rt.class_of(obj) == CLASS_ENV {
+        if rt.get_own(obj.ix(), key)? is .Some(d) {
+            if d.flags & ACCESSOR == 0 && d.value.is_empty() { fail rt.reference_error("Cannot access before initialization") }
+            if d.flags & WRITABLE == 0 { fail rt.type_error("Assignment to constant variable") }
+            rt.define_flags(obj, key, x, d.flags & 7)
+        }
+        return
+    }
+    if obj.is_undefined() && strict { fail rt.reference_error("${rt.key_text(key)} is not defined") }
+    assign_property(mut rt, if obj.is_undefined() { rt.global() } else { obj }, key, x, strict)?
+}

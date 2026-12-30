@@ -1,0 +1,91 @@
+namespace css
+
+test "closed disclosure descendants keep display while their content is skipped" {
+    let d = dom.Document.new()
+    let node = d.create_element("details")
+    d.append(d.root,node)
+    let p = d.create_element("p")
+    d.append(node,p)
+    let engine = Engine.new(Media {})
+    let styles = engine.style_all(mut d)
+    let v = styles.pool[styles.of_node[p.ix]]
+    assert v.display is .Block && v.content_visibility_hidden
+    d.set_attr(node,base.atom.OPEN,"")
+    let shown = engine.style_all(mut d)
+    assert !shown.pool[shown.of_node[p.ix]].content_visibility_hidden
+}
+
+test "the disclosure slot can reveal closed content without changing the open attribute" {
+    let d = dom.Document.new()
+    let node = d.create_element("details")
+    d.append(d.root,node)
+    let p = d.create_element("p")
+    d.append(node,p)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("details::details-content { content-visibility:visible }","")])
+    let s = e.style_all(mut d)
+    let slot = style_id(s,node,.DetailsContent)
+    assert slot < s.pool.len() && !s.pool[slot].content_visibility_hidden
+    assert !s.pool[s.of_node[p.ix]].content_visibility_hidden
+    assert !d.has_attr(node,base.atom.OPEN)
+}
+
+test "content visibility skips table cells but not tables or captions" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    d.set_attr(table,base.atom.STYLE,"content-visibility:hidden")
+    d.append(d.root,table)
+    let caption = d.create_element("caption")
+    d.set_attr(caption,base.atom.STYLE,"content-visibility:hidden")
+    d.append(table,caption)
+    let cell = d.create_element("td")
+    d.set_attr(cell,base.atom.STYLE,"content-visibility:hidden")
+    d.append(table,cell)
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    let t = s.pool[s.of_node[table.ix]]
+    let c = s.pool[s.of_node[caption.ix]]
+    let td = s.pool[s.of_node[cell.ix]]
+    assert t.display is .Table && !t.content_visibility_hidden
+    assert c.display is .TableCaption && !c.content_visibility_hidden
+    assert td.display is .TableCell && td.content_visibility_hidden
+
+    d.set_attr(table,base.atom.STYLE,"content-visibility:auto")
+    let auto = e.style_all(mut d)
+    let a = auto.pool[auto.of_node[table.ix]]
+    assert !a.content_visibility_hidden && !a.content_visibility_auto
+}
+
+
+test "content visibility CSSOM preserves values on skipped-ineligible boxes" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    d.set_attr(table,base.atom.STYLE,"content-visibility:auto")
+    d.append(d.root,table)
+    let caption = d.create_element("caption")
+    d.set_attr(caption,base.atom.STYLE,"content-visibility:hidden")
+    d.append(table,caption)
+    let cell = d.create_element("td")
+    d.set_attr(cell,base.atom.STYLE,"content-visibility:auto")
+    d.append(table,cell)
+    let inline = d.create_element("span")
+    d.set_attr(inline,base.atom.STYLE,"content-visibility:hidden")
+    d.append(d.root,inline)
+    let contents = d.create_element("div")
+    d.set_attr(contents,base.atom.STYLE,"display:contents;content-visibility:auto")
+    d.append(d.root,contents)
+    let div = d.create_element("div")
+    d.set_attr(div,base.atom.STYLE,"content-visibility:auto")
+    d.append(d.root,div)
+    let unset = d.create_element("div")
+    d.append(d.root,unset)
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s,table,.None,"content-visibility") == "auto"
+    assert computed_text(s,caption,.None,"content-visibility") == "hidden"
+    assert computed_text(s,cell,.None,"content-visibility") == "auto"
+    assert computed_text(s,inline,.None,"content-visibility") == "hidden"
+    assert computed_text(s,contents,.None,"content-visibility") == "auto"
+    assert computed_text(s,div,.None,"content-visibility") == "auto"
+    assert computed_text(s,unset,.None,"content-visibility") == "visible"
+}

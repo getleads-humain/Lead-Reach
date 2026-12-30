@@ -1,0 +1,314 @@
+namespace js
+
+// The stored day is always ISO. Calendar calculations work on a year
+// record and 1-based ordinal months. A negative month code is intercalary
+// (e.g. -5 is M05L); 0 means no code supplied.
+priv const TP_CALS: [str; 16] = ["iso8601","gregory","japanese","buddhist","roc",
+    "coptic","ethiopic","ethioaa","indian","persian","hebrew","chinese","dangi",
+    "islamic-civil","islamic-tbla","islamic-umalqura"]
+
+priv const TP_CAL_ISO: u32 = 0
+priv const TP_CAL_GREGORY: u32 = 1
+priv const TP_CAL_JAPANESE: u32 = 2
+priv const TP_CAL_BUDDHIST: u32 = 3
+priv const TP_CAL_ROC: u32 = 4
+priv const TP_CAL_COPTIC: u32 = 5
+priv const TP_CAL_ETHIOPIC: u32 = 6
+priv const TP_CAL_ETHIOAA: u32 = 7
+priv const TP_CAL_INDIAN: u32 = 8
+priv const TP_CAL_PERSIAN: u32 = 9
+priv const TP_CAL_HEBREW: u32 = 10
+priv const TP_CAL_CHINESE: u32 = 11
+priv const TP_CAL_DANGI: u32 = 12
+priv const TP_CAL_CIVIL: u32 = 13
+priv const TP_CAL_TBLA: u32 = 14
+priv const TP_CAL_UMM: u32 = 15
+
+priv fn tp_cal_id(name: str) -> Option<u32> {
+    if name == "islamicc" { return .Some(TP_CAL_CIVIL) }
+    if name == "ethiopic-amete-alem" { return .Some(TP_CAL_ETHIOAA) }
+    for i in 0u32..16 { if name == TP_CALS[i] { return .Some(i) } }
+    .None
+}
+
+priv fn tp_east(c: u32) -> bool { c == TP_CAL_CHINESE || c == TP_CAL_DANGI }
+priv fn tp_has_era(c: u32) -> bool { c != TP_CAL_ISO && !tp_east(c) }
+priv fn tp_alexandrian(c: u32) -> bool { c >= TP_CAL_COPTIC && c <= TP_CAL_ETHIOAA }
+
+priv fn tp_floor(a: i64, b: i64) -> i64 {
+    a / b - (if a % b < 0 { 1 } else { 0 })
+}
+
+@derive(Copy)
+priv struct TpYear {
+    cal: u32, y: i64, first: i64, days: i64,
+    // Serial number of the first month, for bounded-time month addition.
+    serial: i64, count: i64 = 12, leap: i64 = 0, lengths: i64 = 0
+}
+
+@derive(Copy)
+priv struct TpDate { year: TpYear, m: i64, d: i64 }
+
+priv fn tp_hebrew_months(y: i64) -> i64 { tp_floor(235 * y - 234, 19) }
+
+// Molad Tishri, in parts (1080 per hour) from Monday, 1 Tishri AM 1.
+// Defer a late molad, or one which would make an adjacent year too
+// long/short. Rosh Hashanah cannot fall on Wednesday, Friday or Sunday.
+priv fn tp_hebrew_start(y: i64) -> i64 {
+    let months = tp_hebrew_months(y)
+    let parts = 5604 + 765433 * months
+    let day = tp_floor(parts, 25920)
+    let time = parts - day * 25920
+    let weekday = (day % 7 + 7) % 7
+    if time >= 19440 || (weekday == 1 && time >= 9924 && tp_hebrew_months(y + 1) - months == 12)
+        || (weekday == 0 && time >= 16789 && months - tp_hebrew_months(y - 1) == 13) {
+        day += 1
+        weekday = (weekday + 1) % 7
+    }
+    if weekday == 2 || weekday == 4 || weekday == 6 { day += 1 }
+    day - 2092590
+}
+
+priv fn tp_gregorian_year(c: u32, y: i64) -> i64 {
+    if c == TP_CAL_BUDDHIST { y - 543 } else if c == TP_CAL_ROC { y + 1911 } else { y }
+}
+
+priv fn tp_year_start(c: u32, y: i64) -> i64 {
+    if c <= TP_CAL_ROC { return tp_day(tp_gregorian_year(c, y), 1, 1) }
+    if tp_alexandrian(c) {
+        let cy = y - (if c == TP_CAL_COPTIC { 0 } else if c == TP_CAL_ETHIOPIC { 276 } else { 5776 })
+        return -615558 + 365 * (cy - 1) + tp_floor(cy, 4)
+    }
+    if c == TP_CAL_INDIAN { return tp_day(y + 78, 1, 1) + 80 }
+    if c == TP_CAL_PERSIAN {
+        // Solar Hijri 33-year cycle, anchored to 1 Farvardin 1400.
+        return 18707 + (y - 1400) * 365 + tp_floor(8 * y + 21, 33) - 340
+    }
+    if c == TP_CAL_HEBREW { return tp_hebrew_start(y) }
+    // Tabular Hijri: the astronomical epoch precedes the civil one by a day.
+    -492148 - (if c == TP_CAL_TBLA { 1 } else { 0 }) + 354 * (y - 1) + tp_floor(11 * y + 3, 30)
+}
+
+priv fn tp_year(c: u32, y: i64) -> TpYear {
+    if tp_east(c) || (c == TP_CAL_UMM && y >= 1300 && y <= 1600) {
+        let cycle = if tp_east(c) { tp_floor(y - 1800, 334) } else { 0 }
+        let i = (if tp_east(c) { y - 1800 - cycle * 334 } else { y - 1300 }).to_u64()
+        let row = if c == TP_CAL_CHINESE { TP_CHINESE[i] } else if c == TP_CAL_DANGI { TP_DANGI[i] } else { TP_UMM[i] }
+        let next = if c == TP_CAL_CHINESE { TP_CHINESE[i+1] } else if c == TP_CAL_DANGI { TP_DANGI[i+1] } else { TP_UMM[i+1] }
+        let epoch = if c == TP_CAL_CHINESE { TP_CHINESE_EPOCH } else if c == TP_CAL_DANGI { TP_DANGI_EPOCH } else { TP_UMM_EPOCH }
+        // Bits 0..12 flag 30-day months, 13..16 give the leap code,
+        // 17..31 the month offset, and the high bits the day offset.
+        let leap = (row >> 13) & 15
+        let serial = if tp_east(c) { cycle * 4131 + ((row >> 17) & 32767) } else { y * 12 }
+        return TpYear { cal: c, y, first: epoch + cycle * 121991 + (row >> 32),
+            days: (next >> 32) - (row >> 32), serial, count: if leap == 0 { 12 } else { 13 }, leap, lengths: row & 8191 }
+    }
+    let first = tp_year_start(c, y)
+    let days = tp_year_start(c, y + 1) - first
+    let leap: i64 = if c == TP_CAL_HEBREW && days > 360 { 5 } else { 0 }
+    let count: i64 = if leap != 0 || tp_alexandrian(c) { 13 } else { 12 }
+    let serial = if c == TP_CAL_HEBREW { tp_hebrew_months(y) } else { y * count }
+    TpYear { cal: c, y, first, days, serial, count, leap }
+}
+
+priv fn tp_year_code(a: TpYear, m: i64) -> i64 {
+    if a.leap == 0 || m <= a.leap { m } else if m == a.leap + 1 { 0 - a.leap } else { m - 1 }
+}
+
+priv fn tp_year_ordinal(a: TpYear, input: i64, constrain: bool) -> i64 {
+    let code = input
+    if code < 0 {
+        if 0 - code == a.leap { return a.leap + 1 }
+        if !constrain { return 0 }
+        code = if a.cal == TP_CAL_HEBREW { 6 } else { 0 - code }
+    }
+    if a.leap != 0 && code > a.leap { code + 1 } else { code }
+}
+
+priv fn tp_year_length(a: TpYear, m: i64) -> i64 {
+    let c = a.cal
+    if c <= TP_CAL_ROC { return tp_days(tp_gregorian_year(c, a.y), m) }
+    if tp_alexandrian(c) { return if m == 13 { a.days - 360 } else { 30 } }
+    if c == TP_CAL_INDIAN { return if m == 1 { a.days - 335 } else if m <= 6 { 31 } else { 30 } }
+    if c == TP_CAL_PERSIAN { return if m == 12 { a.days - 336 } else if m <= 6 { 31 } else { 30 } }
+    if c == TP_CAL_HEBREW {
+        let code = tp_year_code(a, m)
+        if code == 2 { return if a.days % 10 == 5 { 30 } else { 29 } }
+        if code == 3 { return if a.days % 10 == 3 { 29 } else { 30 } }
+        return if code % 2 == 0 { 29 } else { 30 }
+    }
+    if a.lengths != 0 { return 29 + ((a.lengths >> (m - 1)) & 1) }
+    if m == 12 { a.days - 325 } else { 29 + m % 2 }
+}
+
+priv fn tp_year_day(a: TpYear, m: i64, d: i64) -> i64 {
+    let day = a.first + d - 1
+    for i in 1i64..m { day += tp_year_length(a, i) }
+    day
+}
+
+priv fn tp_date(c: u32, day: i64) -> TpDate {
+    let iso = std.time.civil_from_days(day)
+    let y = iso.year.to_i64()
+    if c <= TP_CAL_ROC {
+        let year = tp_year(c, y - tp_gregorian_year(c, 0))
+        return TpDate { year, m: iso.month.to_i64(), d: iso.day.to_i64() }
+    }
+    // Estimate from the average year, then resolve the exact boundaries.
+    let a = tp_year(c, 1)
+    let mean = if c >= TP_CAL_CIVIL { 354.366666667 } else if c == TP_CAL_HEBREW { 365.246822 } else if tp_alexandrian(c) { 365.25 } else { 365.2425 }
+    y = 1 + ((day - a.first).to_f64() / mean).floor().to_i64()
+    a = tp_year(c, y)
+    while a.first > day { a = tp_year(c, a.y - 1) }
+    while a.first + a.days <= day { a = tp_year(c, a.y + 1) }
+    let d = day - a.first + 1
+    let m: i64 = 1
+    while m < a.count && d > tp_year_length(a, m) { d -= tp_year_length(a, m); m += 1 }
+    TpDate { year: a, m, d }
+}
+
+priv const TP_REGNAL: [str; 5] = ["meiji","taisho","showa","heisei","reiwa"]
+priv const TP_ACCESSION: [i64; 5] = [1868,1912,1926,1989,2019]
+priv const TP_ERAS: [str; 16] = ["","ce","ce","be","roc","am","am","aa","shaka","ap","am","","","ah","ah","ah"]
+
+priv fn tp_era(d: TpDate) -> (str,i64) {
+    let c = d.year.cal
+    let y = d.year.y
+    if y <= 0 {
+        if c == TP_CAL_GREGORY || c == TP_CAL_JAPANESE { return ("bce",1 - y) }
+        if c == TP_CAL_ROC { return ("broc",1 - y) }
+        if c == TP_CAL_ETHIOPIC { return ("aa",5500 + y) }
+        if c >= TP_CAL_CIVIL { return ("bh",1 - y) }
+    }
+    if c == TP_CAL_JAPANESE && y >= 1873 {
+        let start = [18730101i64,19120730,19261225,19890108,20190501]
+        let stamp = y * 10000 + d.m * 100 + d.d
+        let i: u32 = 4
+        while stamp < start[i] { i -= 1 }
+        return (TP_REGNAL[i].clone(),y - TP_ACCESSION[i] + 1)
+    }
+    (TP_ERAS[c].clone(),y)
+}
+
+priv fn tp_era_year(mut rt: Runtime, c: u32, name: str, n: i64) -> i64 fails { Throw } {
+    if n < -300000 || n > 300000 { fail rt.range_error("Invalid era year") }
+    if name == TP_ERAS[c] { return n }
+    if c == TP_CAL_JAPANESE {
+        for i in 0u32..5 { if name == TP_REGNAL[i] { return n + TP_ACCESSION[i] - 1 } }
+    }
+    if c == TP_CAL_GREGORY || c == TP_CAL_JAPANESE {
+        if name == "ad" { return n }
+        if name == "bce" || name == "bc" { return 1 - n }
+    }
+    if (c == TP_CAL_ROC && name == "broc") || (c >= TP_CAL_CIVIL && name == "bh") { return 1 - n }
+    if c == TP_CAL_ETHIOPIC && name == "aa" { return n - 5500 }
+    fail rt.range_error("Unknown era")
+}
+
+priv fn tp_check_code(mut rt: Runtime, c: u32, code: i64) fails { Throw } {
+    if code > 0 && (code <= 12 || (code == 13 && tp_alexandrian(c))) { return }
+    if code < 0 && ((code == -5 && c == TP_CAL_HEBREW) || (code >= -12 && tp_east(c))) { return }
+    fail rt.range_error("Invalid calendar monthCode")
+}
+
+priv fn tp_regulate(mut rt: Runtime, year: TpYear, m: i64, d: i64, constrain: bool) -> i64 fails { Throw } {
+    if m < 1 || d < 1 || (!constrain && m > year.count) { fail rt.range_error("Invalid calendar date") }
+    let month = std.num.min(m, year.count)
+    let last = tp_year_length(year, month)
+    if !constrain && d > last { fail rt.range_error("Invalid calendar day") }
+    tp_year_day(year, month, std.num.min(d, last))
+}
+
+// Latest occurrence through 1972. ECMA-402 NonISOMonthDayToISOReferenceDate
+// table 6 assigns three rare East Asian leap months later reference years.
+priv fn tp_reference(mut rt: Runtime, c: u32, input: i64, day: i64, constrain: bool) -> i64 fails { Throw } {
+    let code = input
+    let d = day
+    if c <= TP_CAL_ROC { return tp_civil(mut rt, 1972, code, d, constrain)? }
+    if tp_east(c) {
+        if d > 30 && constrain { d = 30 }
+        if code == -1 || code == -12 || (d == 30 && (code == -2 || code <= -8)) {
+            if !constrain { fail rt.range_error("No reference date for leap month") }
+            code = 0 - code
+        }
+        if code <= -9 && d <= 29 {
+            let y: i64 = if code == -9 { 2014 } else if code == -10 { 1984 } else { 2033 }
+            let a = tp_year(c, y)
+            return tp_regulate(mut rt, a, tp_year_ordinal(a, code, false), d, false)?
+        }
+    }
+    let end = tp_day(1972,12,31)
+    let y = tp_date(c, end).year.y
+    let best: i64 = 0
+    let max: i64 = 0
+    for i in 0i64..74 {
+        let a = tp_year(c, y - i)
+        let m = tp_year_ordinal(a, code, false)
+        if m == 0 { continue }
+        let length = tp_year_length(a, m)
+        let candidate = tp_year_day(a, m, std.num.min(length, d))
+        if candidate > end { continue }
+        if d <= length { return candidate }
+        if length > max { max = length; best = candidate }
+    }
+    if constrain && max != 0 { return best }
+    fail rt.range_error("Invalid month-day")
+}
+
+priv struct TpFields {
+    y: Option<i64> = .None, era: Option<str> = .None, era_year: Option<i64> = .None,
+    m: i64 = 0, code: i64 = 0, d: i64 = 0
+}
+
+priv fn tp_resolve_date(mut rt: Runtime, c: u32, k: u32, f: TpFields, constrain: bool) -> i64 fails { Throw } {
+    let year = f.y
+    if f.era.is_some() != f.era_year.is_some() || (k != 4 && f.d == 0) || (f.m == 0 && f.code == 0) {
+        fail rt.type_error("Missing date field")
+    }
+    if f.era is .Some(name) {
+        let y = tp_era_year(mut rt, c, name, f.era_year ?? 0)?
+        if year.is_some() && (year ?? 0) != y { fail rt.range_error("Inconsistent year") }
+        year = .Some(y)
+    }
+    if year.is_none() && (k != 5 || (c != TP_CAL_ISO && f.m != 0)) { fail rt.type_error("Missing year") }
+    if f.code != 0 { tp_check_code(mut rt, c, f.code)? }
+    if year.is_none() && c != TP_CAL_ISO { return tp_reference(mut rt, c, f.code, f.d, constrain)? }
+    // ISO MonthDay uses the input year only to determine leap status.
+    let y = if k == 5 && c == TP_CAL_ISO { 2000 + (year ?? 1972) % 400 } else { year ?? 1972 }
+    if y < -300000 || y > 300000 { fail rt.range_error("Calendar year out of range") }
+    let a = tp_year(c, y)
+    let m = f.m
+    if f.code != 0 {
+        let ordinal = tp_year_ordinal(a, f.code, constrain)
+        if ordinal == 0 || (m != 0 && m != ordinal) { fail rt.range_error("Inconsistent month") }
+        m = ordinal
+    }
+    let day = tp_regulate(mut rt, a, m, if k == 4 { 1 } else { f.d }, constrain)?
+    if k != 5 { return day }
+    let actual = tp_date(c, day)
+    tp_reference(mut rt, c, tp_year_code(actual.year, actual.m), actual.d, constrain)?
+}
+
+// Shift years by month code (including leap-month substitution), then
+// shift ordinal months. Serial numbers avoid a loop per month on large
+// durations, even when years have a variable number of months.
+priv fn tp_shift(mut rt: Runtime, date: TpDate, years: i64, months: i64, constrain: bool) -> i64 fails { Throw } {
+    let c = date.year.cal
+    let y = date.year.y + years
+    if y < -300000 || y > 300000 || months < -7500000 || months > 7500000 { fail rt.range_error("Date overflow") }
+    let a = tp_year(c, y)
+    let m = tp_year_ordinal(a, tp_year_code(date.year, date.m), constrain)
+    if m == 0 { fail rt.range_error("Missing leap month") }
+    if months != 0 {
+        let target = a.serial + m - 1 + months
+        let approx = if c == TP_CAL_HEBREW { tp_floor(target * 19, 235) + 1 }
+            else if tp_east(c) { 1800 + tp_floor(target * 334, 4131) }
+            else { tp_floor(target, a.count) }
+        if approx < -300000 || approx > 300000 { fail rt.range_error("Date overflow") }
+        a = tp_year(c, approx)
+        while target < a.serial { a = tp_year(c, a.y - 1) }
+        while target >= a.serial + a.count { a = tp_year(c, a.y + 1) }
+        m = target - a.serial + 1
+    }
+    tp_regulate(mut rt, a, m, date.d, constrain)?
+}

@@ -1,0 +1,24 @@
+namespace web
+
+test "single select navigation skips hidden and disabled entries without wrapping or conflating equal values" {
+    let p = input_page("<select id=s><option>one</option><option disabled>two</option><optgroup disabled><option>three</option></optgroup><option hidden>four</option><option value=x>five</option><option value=x>six</option></select>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    var sel=document.querySelector('select'),seen='';
+    sel.oninput=e=>seen+=e.isTrusted?'i':'?';
+    sel.onchange=e=>seen+=sel.selectedIndex;
+    """)?
+    p.press("Tab")?
+    p.press("ArrowDown")?
+    p.press("ArrowDown")?
+    p.press("ArrowDown")?
+    assert p.evaluate("seen")? == "\"i4i5\""
+    p.press("Home")?
+    p.press("End")?
+    p.press("ArrowLeft")?
+    p.press("ArrowUp")?
+    assert p.evaluate("seen")? == "\"i4i5i0i5i4i0\""
+    let _ = p.evaluate("sel.onkeydown=e=>e.preventDefault()")?
+    p.press("ArrowDown")?
+    assert p.evaluate("sel.selectedIndex")? == "0"
+}

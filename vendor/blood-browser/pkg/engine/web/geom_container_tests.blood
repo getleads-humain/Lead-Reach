@@ -1,0 +1,8 @@
+namespace web
+
+test "container query lengths exclude both stable scrollbar gutters" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>#a{width:200px;overflow:auto;scrollbar-gutter:stable both-edges;container-type:inline-size}#a::-webkit-scrollbar{width:8px}#b{width:100cqw}</style><div id=a><div id=b>content</div></div>")
+    assert run(mut rt, "[a.clientWidth,b.offsetWidth].join()") == "184,184"
+}

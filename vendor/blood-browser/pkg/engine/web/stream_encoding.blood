@@ -1,0 +1,92 @@
+namespace web
+
+pub struct TextEncoder {}
+pub struct TextDecoder {
+    pub label: str = "utf-8"
+    pub fatal: bool = false
+    pub ignore_bom: bool = false
+    pub seen: bool = false
+    pub decoder: Option<html.Decoder> = .None
+}
+
+priv fn source_bytes(mut rt: js.Runtime, v: js.Value) -> Vec<u8> fails { js.Throw } {
+    let .Some(s) = rt.buffer_span(v) else { fail rt.type_error("Invalid BufferSource") }
+    rt.buffers[s.0].slice(s.1, s.1+s.2)
+}
+
+pub fn TextEncoder_new(mut rt: js.Runtime) -> Handle { add_text_encoder(mut rt, TextEncoder {}) }
+pub fn TextEncoder_encoding() -> str { "utf-8" }
+pub fn TextEncoder_encode(mut rt: js.Runtime, s: str) -> js.Value fails { js.Throw } {
+    rt.bytes_object(std.bytes.of_str(s), true)?
+}
+pub fn TextEncoder_encode_into(mut rt: js.Runtime, s: str, dest: js.Value) -> TextEncoderEncodeIntoResult fails { js.Throw } {
+    if rt.class_of(dest) != js.CLASS_TYPED_ARRAY || rt.hidden(dest, 3).ix() != 1 { fail rt.type_error("Expected Uint8Array") }
+    let .Some(span) = rt.buffer_span(dest) else { return TextEncoderEncodeIntoResult { read: .Some(0), written: .Some(0) } }
+    let n = s.floor_char_boundary(std.num.min(s.len(), span.2))
+    let units: u64 = 0
+    for c in s[..n].chars() { units += if c > 65535 { 2 } else { 1 } }
+    let _ = std.slice.copy_bytes(mut rt.buffers[span.0].slice_mut(span.1,span.1+n), s[..n])
+    TextEncoderEncodeIntoResult { read: .Some(units), written: .Some(n) }
+}
+
+priv fn decoder_init(mut rt: js.Runtime, label: str, options: TextDecoderOptions) -> TextDecoder fails { js.Throw } {
+    let name = html.encoding_name(label) ?? "replacement"
+    if name == "replacement" { fail rt.range_error("The encoding label provided ('$label') is invalid.") }
+    TextDecoder { label: std.text.ascii_lower_str(name), fatal: options.fatal, ignore_bom: options.ignore_bom }
+}
+pub fn TextDecoder_new(mut rt: js.Runtime, label: str, options: TextDecoderOptions) -> Handle fails { js.Throw } {
+    let d = decoder_init(mut rt, label, options)?
+    add_text_decoder(mut rt, move d)
+}
+pub fn TextDecoder_encoding(rt: js.Runtime, this: Handle) -> str { rt.host.slots.text_decoder.at[this.ix].label.clone() }
+pub fn TextDecoder_fatal(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.text_decoder.at[this.ix].fatal }
+pub fn TextDecoder_ignore_bom(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.text_decoder.at[this.ix].ignore_bom }
+
+priv fn decoder_chunk(mut state: TextDecoder, b: [u8], stream: bool) -> Option<str> {
+    let d = match move std.mem.replace(mut state.decoder, .None) {
+        .Some(x) => move x
+        .None => html.Decoder.for_label(state.label)
+    }
+    let out: str = ""
+    d.push(b, !stream, mut out)
+    let invalid = state.fatal && d.malformed
+    d.malformed = false
+    if stream && !invalid { state.decoder = .Some(move d) }
+    let strip = !state.seen && !state.ignore_bom && state.label is "utf-8" | "utf-16le" | "utf-16be"
+    state.seen = stream && !invalid && (state.seen || !out.is_empty())
+    if invalid { return .None }
+    if strip && out.starts_with("\u{feff}") { return .Some(base.own(out[3..])) }
+    .Some(move out)
+}
+
+pub fn TextDecoder_decode(mut rt: js.Runtime, this: Handle, v: js.Value, options: TextDecodeOptions) -> str fails { js.Throw } {
+    let b = if rt.buffer_span(v) is .Some(s) { rt.buffers[s.0].slice(s.1,s.1+s.2) } else { Vec.new<u8>() }
+    match move decoder_chunk(mut rt.host.slots.text_decoder.at[this.ix], b, options.stream) {
+        .Some(text) => move text
+        .None => fail rt.type_error("The encoded data was not valid.")
+    }
+}
+
+// AllowSharedBufferSource permits shared storage but not resizable or
+// growable buffers. A missing span alone does not imply detachment: a
+// fixed-length view may be out of bounds after its buffer shrinks.
+priv fn decoder_source(rt: js.Runtime, v: js.Value) -> Option<Vec<u8>> {
+    if !web.bind.is_buffer(rt,v,"BufferSource") { return .None }
+    let buffer = if rt.class_of(v) == js.CLASS_ARRAY_BUFFER { v } else { rt.hidden(v,0) }
+    if !rt.hidden(buffer,1).is_undefined() { return .None }
+    if rt.hidden(buffer,0).as_int() < 0 { return .Some([]) }
+    let span = rt.buffer_span(v)?
+    .Some(rt.buffers[span.0].slice(span.1,span.1+span.2))
+}
+
+// A same-origin frame can write its own BufferSource to this stream.
+// Copy in the owning heap; neither references nor exceptions can cross.
+priv fn decoder_input(mut rt: js.Runtime, v: js.Value) -> Vec<u8> fails { js.Throw } {
+    let bytes = if far_open(mut rt,v) is .Some(visit) {
+        let copy = decoder_source(rt,visit.value)
+        far_close(mut rt,visit)
+        move copy
+    } else { decoder_source(rt,v) }
+    let .Some(b) = move bytes else { fail rt.type_error("Invalid BufferSource") }
+    move b
+}

@@ -1,0 +1,76 @@
+namespace layout
+
+test "auto columns break before a tall unbreakable child" {
+    let p = page()
+    let s = style(.Block)
+    s.column_count = 2
+    s.column_gap = px(20.0)
+    let root = add(mut p,0,move s)
+    let _a = add(mut p,root,sized(190.0,45.0))
+    let b = add(mut p,root,sized(190.0,55.0))
+    let d = add(mut p,root,sized(190.0,20.0))
+    let t = solve(p)
+    assert rect(t,b).x == 210.0 && rect(t,b).y == 0.0
+    assert rect(t,d).x == 210.0 && rect(t,d).y == 55.0
+    assert (rect(t,root).h - 75.0).abs() < 0.01
+}
+
+test "columns hold the last margin of what is in them" {
+    // The page's numbers are Chrome's: one column keeps the margin inside it, more of them share it out.
+    for sample in [(1u32,1u64,35.0f32),(1,2,70.0),(2,1,20.0),(2,2,35.0),(2,4,70.0)] {
+        let p = page()
+        let s = style(.Block)
+        s.column_count = sample.0
+        s.column_gap = px(10.0)
+        let root = add(mut p,0,move s)
+        // A box around them doesn't let the margin out either.
+        let inner = if sample.0 == 1 { add(mut p,root,style(.Block)) } else { root }
+        for i in 0..sample.1 {
+            let one = style(.Block)
+            one.height = px(20.0)
+            one.margin[2] = .Len(.Px(15.0))
+            let _ = add(mut p,inner,move one)
+        }
+        let t = solve(p)
+        assert (rect(t,root).h - sample.2).abs() < 0.05
+    }
+}
+
+test "the first box stays in the first column with the margin above it" {
+    let p = page()
+    let s = style(.Block)
+    s.column_count = 2
+    s.column_gap = px(20.0)
+    let root = add(mut p,0,move s)
+    let one = style(.Block)
+    one.height = px(20.0)
+    one.margin[0] = .Len(.Px(12.0))
+    one.margin[2] = .Len(.Px(15.0))
+    let a = add(mut p,root,move one)
+    let t = solve(p)
+    assert rect(t,a).x == 0.0 && rect(t,a).y == 12.0
+    assert rect(t,root).h == 32.0
+}
+
+test "columns share the last margin and floats, and a wrapper breaks where its children do" {
+    let p = page()
+    let one = style(.Block)
+    one.column_count = 1
+    let a = add(mut p,0,move one)
+    let inner = add(mut p,a,style(.Block))
+    let s = sized(190.0,25.0)
+    s.margin[2] = .Len(.Px(20.0))
+    let _x = add(mut p,inner,move s)
+    let two = style(.Block)
+    two.column_count = 2
+    two.column_gap = px(20.0)
+    let b = add(mut p,0,move two)
+    let wrap = add(mut p,b,style(.Block))
+    let first = add(mut p,wrap,sized(190.0,25.0))
+    let _y = add(mut p,wrap,sized(190.0,25.0))
+    let third = add(mut p,wrap,sized(190.0,25.0))
+    let t = solve(p)
+    assert rect(t,a).h == 45.0
+    assert rect(t,b).h == 50.0 && rect(t,wrap).h == 50.0 && rect(t,wrap).w == rect(t,b).w
+    assert rect(t,third).x == rect(t,first).x + rect(t,b).w / 2.0 + 10.0 && rect(t,third).y == rect(t,b).y
+}

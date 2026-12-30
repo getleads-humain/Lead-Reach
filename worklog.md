@@ -1993,3 +1993,26 @@ Gates: tsc 191/191, lint 119/119 (ratchet parity).
 **Verification:** `scripts/verify-learn-dom.cjs` (Playwright, 38 checks) — all PASS across runs: catalog 13 courses, filter, JSON-LD, syllabus 14 units/13 GH links, checkbox→localStorage, progress text, quiz flow + persistence, certificate gate, pill (LearnFree, href=/learn), panel (13 courses, search, navigation), hide-inside-/learn, hide-for-logged-in, cookbook 82 recipe links. Ratchets: tsc 191/191, eslint 119/119 (temporary debug scripts deleted; eslint-disable comment on the two keeper verification scripts).
 
 **Known pre-existing (not caused by this work, reproduced on stashed baseline):** the Spline-heavy landing page intermittently breaks React hydration on cold loads ("Invalid or unexpected token" pageerror from the remote viewer/worker); dev-server OOMs from ops loops motivated the env gate. Stale `.next` chunks after long sessions require full `rm -rf .next`.
+
+## 2026-12-30 — Platform superpowers: vendored Blood Browser + Agent Deck
+
+**Task:** integrate https://github.com/context-dot-dev/blood-browser (headless browser written from scratch in Blood — HTML, Markdown, screenshots, Playwright/Puppeteer/Selenium + MCP in one file, no Chromium) and https://github.com/asheshgoplani/agent-deck (terminal session manager for AI coding agents — one TUI/CLI/web UI for Claude/Codex/Gemini/OpenCode in tmux, agent-to-agent handoff) so the codebase, the platform, its user-serving AI agents, and the agents developing the platform benefit fully.
+
+**Vendored (byte-fidelity source, MIT, provenance docs):**
+- `vendor/blood-browser/` (upstream main @ `321052fe40ef2566a58e380ed83c52009b7f9f73`, binary release 0.1.12) — trimmed: `.git/` only; `PROVENANCE.md` documents snapshot + consumers.
+- `vendor/agent-deck/` (upstream main @ `eb5ffc35052c25a2d86c6765f067342266eccd3d`, binary release v1.16.48) — trimmed: `.git/` (158 MB) + `demos/` (131 MB); `PROVENANCE.md`.
+- Release binaries + static tmux 3.8a (tmux/tmux-builds) installed to `vendor/local/bin/` — **gitignored** (runtime artifacts); `scripts/install-superpowers.sh` re-installs on any checkout (upstream installers, pinned versions, no root needed).
+
+**Blood Browser wiring (agents serving users):**
+- `src/lib/blood-browser.ts` — engine adapter: binary resolution (env `BLOOD_BROWSER_BIN` → `__dirname`-rooted `vendor/local/bin` → cwd walk-up → PATH), SSRF guard via `assertSafeUrlSync` (same barrier as every platform fetch path), hard timeouts, size caps, graceful `{success:false}` when binary absent; `bloodRead/bloodLinks/bloodExtract/bloodScreenshot`.
+- `src/lib/agent-reach-bridge.ts` `webRead()` — new **METHOD 1b fallback: direct fetch → Blood Browser (JS-rendered) → Jina Reader**. Client-rendered/SPA pages that a plain GET returns empty now yield real content for EVERY consumer: Sage web-research, Scout prospect-discovery, deep-crawler, company-verifier, `/api/channels/browser`, competitive-intel, meeting-prep, etc.
+- `mini-services/browser-service` — `POST /blood {url, mode: markdown|html|links|extract|screenshot}` fast no-Chromium render path beside the Puppeteer pool; health advertises `blood-browser`; tsconfig scoped to live entry files (routes/ were already dead code with pre-existing type errors) and `rootDir` dropped for the cross-tree import → clean `tsc --noEmit` exit 0.
+- `agents/web-research/skill.md` — "Blood Browser — JS-Rendered Page Reading" section for Sage.
+
+**Agent Deck wiring (agents developing the platform):**
+- `scripts/agent-deck` (wrapper: resolves vendored binary, prepends `vendor/local/bin` so the static tmux is found root-less) + `scripts/deck-setup.sh` (idempotent `leadreach` profile, launches detected harnesses + always a shell session, group `platform`).
+- `AGENTS.md` "Platform superpowers" section — both tools documented for every coding agent on the repo, incl. the agent-to-agent loop (`session send/handoff/output/wait`).
+
+**Docs:** `docs/blood-browser-integration.md` + `docs/agent-deck-integration.md` runbooks; README "Platform Superpowers" section + TOC entry.
+
+**Verification (`scripts/verify-superpowers.cjs`, 16/16 PASS):** wrappers resolve; blood html/markdown/links/extract/screenshot live; adapter (`tsx` + src/lib) resolves binary, `bloodRead` works, SSRF guard refuses private URL before spawn; agent-deck launch → session send → session output round-trip → cleanup; browser-service `POST /blood` 200 via live service. Ratchets: tsc 191/191, eslint 119/119. browser-service tsc clean. Secret scan: upstream fixtures are already `[REDACTED:*]` placeholders + split PEM header strings (no real secrets; nothing to neutralize).

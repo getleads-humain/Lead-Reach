@@ -1,0 +1,29 @@
+namespace paint
+
+test "file selector button paints an author frame through a shadow part" {
+    let d = dom.Document.new()
+    let h = d.create_element("x-upload")
+    d.append(d.root,h)
+    let root = d.create_shadow(h,0)
+    let n = d.create_element("input")
+    d.set_attr(n,base.atom.TYPE,"file")
+    let part = d.atoms.intern("part")
+    d.set_attr(n,part,"uploader")
+    d.append(root,n)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("""
+    x-upload::part(uploader)::file-selector-button { background:lime; border:2px solid blue }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert css.style_id(st,n,.FileSelectorButton) < st.pool.len()
+    let db = fonts.FontDb.new()
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:240.0, h:64.0 } })
+    let bm = render(tree,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,240.0,64.0) })
+    let lime = false
+    let blue = false
+    for i in 0..bm.px.len()/4 {
+        if bm.px[i*4] == 0 && bm.px[i*4+1] == 255 && bm.px[i*4+2] == 0 { lime = true }
+        if bm.px[i*4] == 0 && bm.px[i*4+1] == 0 && bm.px[i*4+2] == 255 { blue = true }
+    }
+    assert lime && blue
+}

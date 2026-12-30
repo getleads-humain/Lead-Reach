@@ -1,0 +1,143 @@
+/// One previous top-level document tree. Park the actual heaps and Host,
+/// not a serialization of script objects. The page process and the network
+/// connection don't move, and a parked tree never pumps a callback.
+namespace web
+
+priv linear struct Frozen {
+    loader: str
+    since: u64
+    host: Host
+    heaps: Vec<js.Runtime>
+}
+
+priv fn discard_frozen(move old: Frozen) {
+    let Frozen { host, heaps, .. } = move old
+    heaps.drain_with { move rt => rt.close() }
+    host.close()
+}
+
+pub fn Page.evict_history(mut p: Page) {
+    while move (try p.frozen.pop_linear()) is .Ok(old) { discard_frozen(move old) }
+}
+
+priv fn cacheable_view(v: View) -> bool {
+    if v.retired || !(v.phase is .Complete) || v.pending != 0 || v.stopped || v.scripts.opens != 0 { return false }
+    if v.head is .Some(head) {
+        if head.status != 200 { return false }
+        for field in head.headers {
+            if field.name == "cache-control" {
+                for rule in field.value.split(",") {
+                    if std.text.eq_ignore_ascii_case(rule.trim(), "no-store") { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn Page.can_park(p: Page) -> bool {
+    if p.top != 0 || p.host.at != 0 || p.host.unsettled || !p.host.tops.is_empty() ||
+       !p.host.loads.is_empty() || !p.host.bound.is_empty() || !p.host.scheduler.micro.is_empty() ||
+       !p.host.platform.workers.is_empty() || !p.host.services.registrations.is_empty() ||
+       p.host.documents() > 32 || p.host.view.head.is_none() { return false }
+    let count: u64 = 0
+    for d in 0u32..p.host.documents() {
+        let v: view View = frame_view(p.host, d)
+        if !cacheable_view(v) { return false }
+        count += frame_tree(p.host,d).nodes.len()
+        if count > 100_000 { return false }
+    }
+    let used: u64 = 0
+    for i in 0..p.runtimes.len_linear() {
+        if p.runtimes[i].host.events.hears("unload") || p.runtimes[i].out_of_memory { return false }
+        used += p.runtimes[i].live_bytes
+        if used > 64 * 1024 * 1024 { return false }
+    }
+    true
+}
+
+/// Tool channels, storage areas and counters belong to the live browsing
+/// context. Stable area indices keep handles in the old heaps valid.
+priv fn switch_host(mut live: Host, mut slot: Host) {
+    std.mem.swap(mut live, mut slot)
+    std.mem.swap(mut live.io, mut slot.io)
+    std.mem.swap(mut live.gl_pool, mut slot.gl_pool)
+    // Worker ownership and counters belong to the assignment, not a document.
+    std.mem.swap(mut live.jit, mut slot.jit)
+    std.mem.swap(mut live.jit_stats, mut slot.jit_stats)
+    renew_jit(mut live)
+    std.mem.swap(mut live.tools, mut slot.tools)
+    std.mem.swap(mut live.platform.areas, mut slot.platform.areas)
+    std.mem.swap(mut live.platform.notices, mut slot.platform.notices)
+    std.mem.swap(mut live.platform.notice_bytes, mut slot.platform.notice_bytes)
+    std.mem.swap(mut live.platform.session_name, mut slot.platform.session_name)
+    std.mem.swap(mut live.platform.next_worker, mut slot.platform.next_worker)
+    std.mem.swap(mut live.platform.random_counter, mut slot.platform.random_counter)
+    std.mem.swap(mut live.platform.pause_workers, mut slot.platform.pause_workers)
+    std.mem.swap(mut live.platform.observe_storage, mut slot.platform.observe_storage)
+    std.mem.swap(mut live.backlog, mut slot.backlog)
+    std.mem.swap(mut live.deadline, mut slot.deadline)
+    std.mem.swap(mut live.o, mut slot.o)
+}
+
+pub fn Page.park_history(mut p: Page, loader: str, url: str) -> bool {
+    let dummy = net.Handle.offline() ?? return false
+    p.evict_history()
+    let fresh = Host.new(move dummy, p.host.o.clone())
+    fresh.font.enabled = p.host.o.visuals
+    let how = p.host.view.arrival
+    let from = p.host.doc.url.clone()
+    mark_cached(mut p.host, loader)
+    switch_host(mut p.host, mut fresh)
+    p.host.journals = fresh.journals.clone()
+    journal_reset(mut p.host, 0, 0)
+    journal_arrive(mut p.host, 0, how, from, false, url, .None)
+    let heaps = Vec.new_linear<js.Runtime>()
+    frame_exchange(mut heaps, mut p.runtimes)
+    p.frozen.push_linear(Frozen { loader: base.own(loader), since: now(), host: move fresh, heaps: move heaps })
+    true
+}
+
+pub fn Page.can_restore(p: Page, loader: str) -> bool {
+    if p.frozen.len_linear() == 0 || p.frozen[0].loader != loader || p.top != 0 || p.host.at != 0 ||
+       !p.host.tops.is_empty() || p.host.active != 0 || !p.host.loads.is_empty() || !p.host.bound.is_empty() ||
+       !p.host.platform.workers.is_empty() || !p.host.services.registrations.is_empty() { return false }
+    let old: view PageOptions = p.frozen[0].host.o
+    let o: view PageOptions = p.host.o
+    old.width == o.width && old.height == o.height && old.scale == o.scale && old.dark == o.dark && old.scripts == o.scripts &&
+        old.reduced_motion == o.reduced_motion && old.print == o.print && old.pointing == o.pointing &&
+        now() - p.frozen[0].since <= 180_000_000_000
+}
+
+pub fn Page.restore_history(mut p: Page, leaving: str, save: bool) -> bool {
+    let .Ok(old) = move (try p.frozen.pop_linear()) else { return false }
+    let Frozen { host, heaps, since, .. } = move old
+    if !save { reset_page(mut p) }
+    if save { mark_cached(mut p.host, leaving) }
+    resume_journal(mut p.host, mut host, save)
+    frame_exchange(mut heaps, mut p.runtimes)
+    switch_host(mut p.host, mut host)
+    let t = now()
+    if p.host.scheduler.virtual_ns == 0 {
+        for a in mut p.host.scheduler.alarms { a.at = a.at.saturating_add(t - since) }
+    }
+    p.host.quiet_since = t
+    p.host.quiet_two_since = t
+    let entry = Frozen { loader: base.own(leaving), since: t, host: move host, heaps: move heaps }
+    if save { p.frozen.push_linear(move entry) } else { discard_frozen(move entry) }
+    true
+}
+
+pub fn Page.transition(mut p: Page, name: str, persisted: bool) {
+    let back = p.host.at
+    let n = p.host.documents()
+    for doc in 0u32..n {
+        if frame_view(p.host,doc).retired || frame_view(p.host,doc).scripts.realm == NO_SLOT { continue }
+        if p.open_heap(doc) is .Some(h) {
+            p.runtimes[h.ix].set_deadline(deadline_in(1000))
+            transition_event(mut p.runtimes[h.ix], name, persisted)
+            p.close_heap(h)
+        }
+    }
+    p.host.enter(back)
+}

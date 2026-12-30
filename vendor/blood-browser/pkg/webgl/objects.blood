@@ -1,0 +1,150 @@
+namespace webgl
+
+/// The rasterizer is synchronous: by the time JS can observe a fence or a
+/// completed query all the associated fragments have already retired.
+pub const QUERY: u32 = 13
+pub const SAMPLER: u32 = 14
+pub const SYNC: u32 = 15
+pub const FEEDBACK: u32 = 16
+
+@derive(Copy)
+priv struct Query { target: u32 = 0, count: u32 = 0, ready: bool = false }
+priv struct Counters {
+    queries: Vec<Query> = [Query {}]
+    occlusion: u32 = 0
+    primitives: u32 = 0
+    fences: u32 = 0
+}
+priv fn query_call(mut g: Context, name: str, a: Args) -> Reply {
+    let k = a.u[0]
+    if name == "createQuery" {
+        if g.counters.queries.len() >= 8192 { return error(mut g,1285) }
+        g.counters.queries.push(Query {})
+        return .New(QUERY,g.counters.queries.len().to_u32()-1)
+    }
+    if name == "fenceSync" {
+        if k != 0x9117 { return error(mut g,1280) }
+        if a.u[1] != 0 { return error(mut g,1281) }
+        if g.counters.fences >= 8192 { return error(mut g,1285) }
+        g.counters.fences += 1
+        return .New(SYNC,g.counters.fences)
+    }
+    if name == "clientWaitSync" {
+        if a.u[1] > 1 { let _ = error(mut g,1281); return .Int(0x911d) }
+        return .Int(0x911a)
+    }
+    if name == "waitSync" {
+        if a.u[1] != 0 || a.u[2] != 0xffffffff { return error(mut g,1281) }
+        return .Void
+    }
+    if name == "getSyncParameter" {
+        return match a.u[1] {
+            0x9112 => .Int(0x9116)
+            0x9113 => .Int(0x9117)
+            0x9114 => .Int(0x9119)
+            0x9115 => .Int(0)
+            _ => error(mut g,1280)
+        }
+    }
+    if name == "getQueryParameter" || name == "deleteQuery" {
+        let i = a.id[0]
+        if i == 0 || i >= g.counters.queries.len() { return .Void }
+        if name == "deleteQuery" {
+            if g.counters.occlusion == i { g.counters.occlusion = 0 }
+            if g.counters.primitives == i { g.counters.primitives = 0 }
+            return .Void
+        }
+        let q = g.counters.queries[i]
+        if q.target == 0 || !q.ready { return error(mut g,1282) }
+        if a.u[1] == 0x8867 { return .Bool(true) }
+        if a.u[1] != 0x8866 { return error(mut g,1280) }
+        return if q.target == 0x8c88 { .UInt(q.count) } else { .Bool(q.count != 0) }
+    }
+    let tf = k == 0x8c88
+    if !tf && k != 0x8c2f && k != 0x8d6a { return error(mut g,1280) }
+    let current = if tf { g.counters.primitives } else { g.counters.occlusion }
+    if name == "getQuery" {
+        if a.u[1] != 0x8865 { return error(mut g,1280) }
+        return .Bound(QUERY,current)
+    }
+    if name == "beginQuery" {
+        let i = a.id[1]
+        if current != 0 || i == 0 || i >= g.counters.queries.len() { return error(mut g,1282) }
+        let old = g.counters.queries[i].target
+        if old != 0 && old != k { return error(mut g,1282) }
+        g.counters.queries[i] = Query { target:k }
+        if tf { g.counters.primitives = i } else { g.counters.occlusion = i }
+    } else {
+        if current == 0 || g.counters.queries[current].target != k { return error(mut g,1282) }
+        g.counters.queries[current].ready = true
+        if tf { g.counters.primitives = 0 } else { g.counters.occlusion = 0 }
+    }
+    .Void
+}
+
+/// How a texture is read: its own way, or that of the sampler object on its unit.
+@derive(Copy)
+priv struct Sampler {
+    min: u32 = 9986
+    mag: u32 = 9729
+    wrap: [u32;3] = [10497;3]
+    compare: u32 = 515
+    mode: u32 = 0
+    min_lod: f32 = -1000.0
+    max_lod: f32 = 1000.0
+}
+priv fn parameter_of(mut g: Context, s: Sampler, key: u32) -> Reply {
+    match key {
+        10240 => .Int(s.mag.to_i32())
+        10241 => .Int(s.min.to_i32())
+        10242 => .Int(s.wrap[0].to_i32())
+        10243 => .Int(s.wrap[1].to_i32())
+        32882 => .Int(s.wrap[2].to_i32())
+        0x884c => .Int(s.mode.to_i32())
+        0x884d => .Int(s.compare.to_i32())
+        0x813a => .Float(s.min_lod)
+        0x813b => .Float(s.max_lod)
+        _ => error(mut g,1280)
+    }
+}
+/// The error, or 0.
+priv fn set_parameter(mut s: Sampler, key: u32, x: u32, f: f32) -> u32 {
+    let wrap = x is 10497 | 33071 | 33648
+    match key {
+        10240 => { if x != 9728 && x != 9729 { return 1280 }; s.mag = x }
+        10241 => { if x != 9728 && x != 9729 && (x < 9984 || x > 9987) { return 1280 }; s.min = x }
+        10242 => { if !wrap { return 1280 }; s.wrap[0] = x }
+        10243 => { if !wrap { return 1280 }; s.wrap[1] = x }
+        32882 => { if !wrap { return 1280 }; s.wrap[2] = x }
+        0x884c => { if x != 0 && x != 34894 { return 1280 }; s.mode = x }
+        0x884d => { if x < 512 || x > 519 { return 1280 }; s.compare = x }
+        0x813a => s.min_lod = f
+        0x813b => s.max_lod = f
+        _ => return 1280
+    }
+    0
+}
+priv fn sampler_call(mut g: Context, name: str, a: Args) -> Reply {
+    if name == "createSampler" {
+        if g.tex.samplers.len() >= 8192 { return error(mut g,1285) }
+        g.tex.samplers.push(Sampler {})
+        return .New(SAMPLER,g.tex.samplers.len().to_u32()-1)
+    }
+    if name == "bindSampler" {
+        if a.u[0] >= 32 || a.id[1] >= g.tex.samplers.len() { return error(mut g,1281) }
+        g.tex.sampler[a.u[0]] = a.id[1]
+        return .Void
+    }
+    let i = a.id[0]
+    if name == "deleteSampler" {
+        for j in 0..32 { if g.tex.sampler[j] == i { g.tex.sampler[j] = 0 } }
+        return .Void
+    }
+    if i == 0 || i >= g.tex.samplers.len() { return error(mut g,1282) }
+    let s = g.tex.samplers[i]
+    if name == "getSamplerParameter" { return parameter_of(mut g,s,a.u[1]) }
+    let code = set_parameter(mut s,a.u[1],a.u[2],a.f[2])
+    if code != 0 { return error(mut g,code) }
+    g.tex.samplers[i] = s
+    .Void
+}

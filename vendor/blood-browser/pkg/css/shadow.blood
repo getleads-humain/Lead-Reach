@@ -1,0 +1,211 @@
+namespace css
+
+/// Shadow styles are scoped to a fragment, not just descendants of the host.
+/// A page loader may also use this for constructed or linked sheets.
+pub fn Sheet.in_tree(mut sh: Sheet, root: base.NodeId) { sh.tree = root }
+
+/// Inline styles inside shadow roots are not found by a document tree walk.
+/// Keep the synthetic sheets at the end so mutations can replace them together.
+priv fn shadow_sheets(mut e: Engine, d: dom.Document) {
+    let old = e.synthetic
+    e.sheets.truncate(e.sheets.len() - old)
+    e.synthetic = 0
+    e.shadows = false
+    for node in d.nodes {
+        let root = node.shadow
+        if root.is_none() { continue }
+        e.shadows = true
+        if !e.discover_shadow_styles { break }
+        let j = d.at(root).first
+        while j.is_some() {
+            if d.is_element(j, base.atom.STYLE) {
+                let media = attribute(d, j, "media")
+                let active = !(media is .Some(m) && !media_matches(e.media, m))
+                let supplied = false
+                for sh in e.sheets { if sh.owner == j { supplied = true; break } }
+                if active && !supplied {
+                    let sh = parse_document_sheet(d.text_content(j), if d.base_url == "" { d.url } else { d.base_url }, d.quirks)
+                    sh.tree = root
+                    sh.owner = j
+                    e.sheets.push(move sh)
+                    e.synthetic += 1
+                }
+            }
+            j = d.next_in(j, root)
+        }
+    }
+    if e.synthetic != 0 || old != 0 { reindex(mut e) }
+}
+
+pub fn assigned_slot(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let parent = d.at(n).parent
+    if parent.is_none() { return base.NO_NODE }
+    let root = d.at(parent).shadow
+    if root.is_none() || d.at(root).flags & dom.F_SHADOW_MANUAL_SLOTS != 0 { return base.NO_NODE }
+    let name = ""
+    if d.attr(n, base.atom.SLOT) is .Some(v) { name = base.own(v) }
+    let j = d.at(root).first
+    while j.is_some() {
+        if d.is_element(j, base.atom.SLOT) {
+            if d.attr(j, base.atom.NAME) is .Some(v) {
+                if name == v { return j }
+            } else if name == "" { return j }
+        }
+        j = d.next_in(j, root)
+    }
+    base.NO_NODE
+}
+priv fn crosses(c: Compound, k: u16) -> bool {
+    for t in c.tests { if t.k == k { return true } }
+    false
+}
+priv fn host_test(c: Compound) -> bool {
+    for t in c.tests { if exposes_host(t) { return true } }
+    false
+}
+
+priv fn exposes_host(t: TestSel) -> bool {
+    if t.k is kw.HOST | kw.HOST_CONTEXT { return true }
+    if t.k is kw.IS | kw.WHERE | kw.NOT | kw.MATCHES | kw.WEBKIT_ANY {
+        for s in t.sub.items { if host_test(s.parts[s.parts.len()-1]) { return true } }
+    }
+    false
+}
+
+/// A projected slot contributes its flattened nodes, not the slot itself.
+/// Walk only the relevant slot chain and bound the work for nested hosts.
+priv fn has_slotted(d:dom.Document, slot:base.NodeId) -> bool {
+    if !d.is_element(slot,base.atom.SLOT) { return false }
+    let budget:u32 = 65536
+    flattened_slot(d,slot,0,mut budget)
+}
+
+priv fn flattened_slot(d:dom.Document, slot:base.NodeId, depth:u32, mut budget:u32) -> bool {
+    if depth >= 32 || budget == 0 { return false }
+    let h = d.at(d.root_of(slot)).host
+    if h.is_none() { return false }
+    let assigned = false
+    for pass in 0..2 {
+        // Fallback is included when flattening a nested slot only.
+        if pass != 0 && (depth == 0 || assigned) { break }
+        let j = if pass == 0 { d.at(h).first } else { d.at(slot).first }
+        while j.is_some() && budget > 0 {
+            budget -= 1
+            let x = d.at(j)
+            if x.kind is .Text | .CData | .Element && (pass != 0 || assigned_slot(d,j) == slot) {
+                assigned = true
+                if !d.is_element(j,base.atom.SLOT) || d.at(d.root_of(j)).host.is_none() { return true }
+                if flattened_slot(d,j,depth+1,mut budget) { return true }
+            }
+            j = x.next
+        }
+    }
+    false
+}
+
+/// Rank relative to the styled node. Projection walks are bounded to 32
+/// hops, leaving room for both inner and outer encapsulation contexts.
+priv const LOCAL_TREE:u8 = 128
+
+/// For slot::slotted(S) match S on the light child, then the prefix on
+/// the slot. For host::part(name) match the prefix on the exposing host.
+priv fn projected(d: dom.Document, n: base.NodeId, tree: base.NodeId, sh: Sheet, sel: Selector, anchor: base.NodeId, mut budget: Work, mut encapsulation:u8) -> bool {
+    let ix = sel.parts.len() - 1
+    let origin = if sh.tree.is_some() { sh.tree } else { d.root }
+    let subject = base.NO_NODE
+    for t in sel.parts[ix].tests {
+        if t.k == kw.SLOTTED {
+            if d.is_element(n,base.atom.SLOT) && d.at(tree).host.is_some() { return false }
+            let slot = assigned_slot(d, n)
+            let hops:u32 = 0
+            while slot.is_some() && d.root_of(slot) != origin {
+                if hops == 32 { return false }
+                slot = assigned_slot(d,slot)
+                hops += 1
+            }
+            if slot.is_none() || !scoped(d, n, t.sub, n) { return false }
+            encapsulation = LOCAL_TREE + 1 + hops.to_u8()
+            subject = slot
+        }
+        if t.k == kw.PART {
+            let host = d.at(tree).host
+            if host.is_none() { return false }
+            let .Some(parts) = attribute(d,n,"part") else { return false }
+            let names = base.own(parts)
+            // Walk outward, forwarding only names explicitly exported by
+            // each intermediate host. A mapping can expose several aliases.
+            let hops: u32 = 0
+            while d.root_of(host) != origin {
+                if d.at(host).shadow == origin && host_test(sel.parts[ix]) { break }
+                if hops >= 32 { return false }
+                let .Some(exports) = attribute(d,host,"exportparts") else { return false }
+                let next = ""
+                for entry in base.own(exports).split(",") {
+                    let pair = entry.split(":")
+                    if pair.len() == 0 || pair.len() > 2 || !word_in(names,pair[0].trim()) { continue }
+                    let name = pair[pair.len()-1].trim()
+                    if name.contains(" ") || name == "" { continue }
+                    next.push(" ")
+                    next.push(name)
+                }
+                if next == "" { return false }
+                names = move next
+                host = d.at(d.root_of(host)).host
+                if host.is_none() { return false }
+                hops += 1
+            }
+            for part in t.arg.split(" ") { if part != "" && !word_in(names, part) { return false } }
+            // The exposing host's own :host::part rule belongs to its
+            // shadow context. Ordinary ::part rules are one level outside.
+            let outer:u8 = if d.at(host).shadow == origin { 0 } else { 1 }
+            encapsulation = LOCAL_TREE - outer - hops.to_u8()
+            subject = host
+        }
+    }
+    if subject.is_none() { return false }
+    let prefix = sel.clone()
+    let keep: u64 = 0
+    let past = false
+    for pred in sel.parts[ix].tests {
+        if pred.k is kw.SLOTTED | kw.PART { past = true; continue }
+        if past {
+            if !test_ok(d,n,pred,anchor,1,mut budget) { return false }
+        } else { keep += 1 }
+    }
+    prefix.parts[ix].tests.truncate(keep)
+    right(d, subject, prefix, ix, anchor, 0, mut budget)
+}
+
+/// Focus propagates through the flat tree. Do not enter unassigned light
+/// siblings or slot fallback when an assignment hides it.
+priv fn has_focus(d:dom.Document, root:base.NodeId, depth:u32, mut budget:u32) -> bool {
+    if depth >= 32 { return false }
+    let at = root
+    while at.is_some() && budget > 0 {
+        budget -= 1
+        let el = d.at(at)
+        if el.flags & dom.F_FOCUS != 0 { return true }
+        if el.shadow.is_some() && d.at(el.shadow).flags & dom.F_SHADOW_ROOT != 0 {
+            if has_focus(d,el.shadow,depth+1,mut budget) { return true }
+            at = d.next_skipping(at,root)
+            continue
+        }
+        if d.is_element(at,base.atom.SLOT) {
+            let host = d.at(d.root_of(at)).host
+            if host.is_some() {
+                let assigned = false
+                let child = d.at(host).first
+                while child.is_some() && budget > 0 {
+                    if d.at(child).kind is .Element | .Text | .CData && assigned_slot(d,child) == at {
+                        assigned = true
+                        if has_focus(d,child,depth+1,mut budget) { return true }
+                    }
+                    child = d.at(child).next
+                }
+                if assigned { at = d.next_skipping(at,root); continue }
+            }
+        }
+        at = d.next_in(at,root)
+    }
+    false
+}

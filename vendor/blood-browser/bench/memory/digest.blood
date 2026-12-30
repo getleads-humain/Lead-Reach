@@ -1,0 +1,62 @@
+/// The tests/stylespeed digest, taken only after the memory snapshots.
+namespace memprobe
+
+// Compare by node, not by pool index: the degree of sharing may change.
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 { (h ^ x) * 1099511628211 }
+
+priv fn digest(h: u64, bytes: [u8]) -> u64 {
+    let v = mix(h, bytes.len())
+    for b in bytes { v = mix(v, b.to_u64()) }
+    v
+}
+
+priv fn style_hash(st: css.Styles, n: u32, p: css.Pseudo, id: u32, mut seen: Map<u32,u64>) -> u64 {
+    if seen.get_view(id) is .Some(x) { return x.to_owned() }
+    let h: u64 = 0
+    for i in 0..css.COMPUTED_COUNT {
+        h = digest(h, css.computed_text(st, base.NodeId { ix:n }, p, css.computed_name(i)))
+    }
+    for key in css.custom_props(st,id) {
+        h = digest(h, key)
+        h = digest(h, css.computed_text(st, base.NodeId { ix:n }, p, key))
+    }
+    seen.insert(id,h)
+    h
+}
+
+priv fn snapshot_hash(st: css.Styles, t: layout.Tree) -> str {
+    let seen: Map<u32,u64> = Map.new()
+    let h: u64 = 0
+    for i in 0..st.of_node.len().to_u32() {
+        let id = st.of_node[i]
+        if id != css.NO_STYLE { h = mix(mix(h,i.to_u64()),style_hash(st,i,.None,id,mut seen)) }
+    }
+    let pseudo_keys: Vec<(u32,css.Pseudo)> = st.pseudos.keys_view().to_vec()
+    // Partial restyles reinsert entries. Only the comparison of incremental
+    // and full passes needs canonical order; keep the original static hashes.
+    {
+        pseudo_keys.sort_by { a,b => if a.0 == b.0 { std.text.show(a.1).cmp(std.text.show(b.1)) } else { a.0.cmp(b.0) } }
+    }
+    for k in pseudo_keys {
+        let id = st.pseudos.get(k) ?? continue
+        h = mix(digest(h,"$k"),style_hash(st,k.0,k.1,id,mut seen))
+    }
+    let g = digest(0,t.text.view_of())
+    for b in t.boxes {
+        g = digest(g,"${b.node} ${b.kind} ${b.pseudo} ${b.origin} ${b.parent} ${b.lines_from} ${b.lines_to}")
+        for v in [b.x,b.y,b.w,b.h,b.baseline,b.last_baseline,b.scroll_w,b.scroll_h,b.scroll_x,b.scroll_y] {
+            g = mix(g,std.f32.to_bits(v).to_u64())
+        }
+        for e in [b.border,b.margin,b.padding] {
+            for v in [e.t,e.r,e.b,e.l] { g = mix(g,std.f32.to_bits(v).to_u64()) }
+        }
+    }
+    for l in t.lines { g = digest(g,"$l") }
+    for f in t.frags { g = digest(g,"$f") }
+    for r in t.runs {
+        g = digest(g,"${r.face} ${r.size} ${r.width} ${r.rtl} ${r.synth_bold} ${r.synth_italic}")
+        for glyph in r.glyphs { g = digest(g,"$glyph") }
+    }
+    "style=$h geometry=$g"
+}

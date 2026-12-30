@@ -1,0 +1,15 @@
+namespace paint
+
+test "an SVG doctype cannot supply the root or intrinsic image dimensions" {
+    let d = dom.Document.new()
+    let decl = d.create_doctype("svg","","")
+    d.append(d.root,decl)
+    assert svg_root(d).is_none()
+    let root = d.create_element("svg")
+    d.set_attr(root,base.atom.WIDTH,"360px")
+    d.set_attr(root,base.atom.HEIGHT,"90px")
+    d.append(d.root,root)
+    assert svg_root(d) == root
+    let image = Picture.Vector(move d)
+    assert image.natural() == layout.Replaced { w:360.0,h:90.0,ratio:4.0 }
+}

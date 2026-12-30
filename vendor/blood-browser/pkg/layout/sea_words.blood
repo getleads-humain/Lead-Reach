@@ -1,0 +1,124 @@
+/// Refine dictionary-script line breaks for Khmer and Myanmar. The
+/// generated acyclic graph shares suffixes, including terminal nodes.
+namespace layout
+
+priv fn word_next(node:u32,key:u32) -> u32 {
+    let lo = node+1
+    let hi = lo+(word_entry(node)&255)
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let edge = word_entry(mid)
+        if edge&255 == key { return edge>>8 }
+        if edge&255 < key { lo = mid+1 } else { hi = mid }
+    }
+    NONE
+}
+
+/// Both blocks are encoded in three bytes. Exclude punctuation so the
+/// regular line breaker keeps control around it and after spaces.
+priv fn dictionary_block(ch:u32) -> u32 {
+    if ch >= 0x1780 && ch <= 0x17D3 { return 0x1780 }
+    if ch >= 0x1000 && ch <= 0x103F || ch >= 0x1050 && ch <= 0x109D { return 0x1000 }
+    0
+}
+
+priv fn dictionary_breaks(text:str, mut breaks:Vec<u8>) {
+    let at:u64 = 0
+    let scores:Vec<u32> = []
+    let steps:Vec<u32> = []
+    let boundaries:Vec<u8> = []
+    while at < text.len() {
+        let d = std.text.decode_char(text,at)
+        let block = dictionary_block(d.c)
+        let start = at
+        at += d.len
+        if block == 0 { continue }
+        while at < text.len() && at-start < 8192*3 && dictionary_block(std.text.decode_char(text,at).c) == block {
+            at += 3
+        }
+        let count = (at-start)/3
+        if count < 2 { continue }
+        if scores.len() <= count {
+            scores = Vec.filled(count+1,0)
+            steps = Vec.filled(count,0)
+            boundaries = Vec.filled(count+1,0)
+        }
+        let part:view str = text[start..at]
+        for j in 0..=count { boundaries[j] = 0 }
+        for index in fonts.grapheme_breaks(part) { boundaries[index/3] = 1 }
+        // Minimize unknown letters before minimizing word count. Ties
+        // favor the longest initial word. Never split a combining cluster.
+        scores[count] = 0
+        let i = count
+        while i > 0 {
+            i -= 1
+            scores[i] = scores[i+1]+8193
+            steps[i] = 0
+            if boundaries[i] == 0 { continue }
+            let node = if block == 0x1780 { KHMER_ROOT } else { MYANMAR_ROOT }
+            let j = i
+            while j < count {
+                node = word_next(node,std.text.decode_char(part,j*3).c-block)
+                if node == NONE { break }
+                j += 1
+                if word_entry(node)&256 != 0 && boundaries[j] != 0 && scores[j]+1 <= scores[i] {
+                    scores[i] = scores[j]+1
+                    steps[i] = (j-i).to_u32()
+                }
+            }
+        }
+        i = 0
+        while i < count {
+            if steps[i] == 0 { i += 1; continue }
+            let end = i+steps[i].to_u64()
+            for j in i+1..end { breaks[start+3*j] = 0 }
+            if block == 0x1780 && end-i >= 6 {
+                compound_breaks(part,boundaries,i,end,start,mut breaks)
+            }
+            // Myanmar defaults to no break between letters. Only add
+            // opportunities at confirmed word boundaries, not in unknowns.
+            if end < count && steps[end] != 0 { breaks[start+3*end] = 1 }
+            i = end
+        }
+    }
+}
+
+/// A string can be listed both as a complete Khmer compound and as
+/// several shorter dictionary entries. Prefer a decomposition into
+/// substantial constituents to a single long chunk. Never peel off a
+/// one- or two-character suffix, a single cluster or a subscript.
+priv fn compound_breaks(part:str,boundaries:Vec<u8>,start:u64,end:u64,base_at:u64,mut breaks:Vec<u8>) {
+    let n = end-start
+    if n < 6 || n > 64 { return }
+    // Squared length discourages very long chunks. A cost of 24 per
+    // extra word makes 3+4 the shortest ordinary split (2*3*4 = 24).
+    // Allow a 3+3 compound as before, still requiring two clusters
+    // on each side so single-syllable prefixes stay attached.
+    let costs:[u32;65] = [NONE;65]
+    let prev:[u32;65] = [0;65]
+    costs[0] = 0
+    for a in 0..n-2 {
+        if costs[a] == NONE { continue }
+        let node = KHMER_ROOT
+        let clusters:u32 = 0
+        for b in a..n {
+            if boundaries[start+b] != 0 { clusters += 1 }
+            node = word_next(node,std.text.decode_char(part,(start+b)*3).c-0x1780)
+            if node == NONE { break }
+            let next = b+1
+            if next-a < 3 || boundaries[start+next] == 0 || word_entry(node)&256 == 0 { continue }
+            if clusters < 2 { continue }
+            let len = (next-a).to_u32()
+            let cost = costs[a] + len*len + (if n == 6 { 18 } else { 24 })
+            if cost <= costs[next] {
+                costs[next] = cost
+                prev[next] = a.to_u32()
+            }
+        }
+    }
+    let at = prev[n]
+    while at > 0 {
+        breaks[base_at+3*(start+at.to_u64())] = 1
+        at = prev[at]
+    }
+}

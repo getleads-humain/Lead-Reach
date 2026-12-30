@@ -1,0 +1,703 @@
+/// A page's request from start to end: policy, local schemes, headers, cookies, redirects, CORS,
+/// decoding and the events that report it. Connections call `job_head`, `job_body` and `job_end`.
+namespace net
+
+/// Ports the Fetch standard refuses: other protocols live there, and a page must not talk to them.
+priv const BAD_PORTS: [u16; 82] = [
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117,
+    119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636,
+    989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697,
+]
+
+pub fn Io.refuse(io: Io, id: net.ReqId, kind: net.ErrorKind, why: str) {
+    io.emit(.Failed { id, kind, message: net.own(why) })
+}
+
+pub fn Io.job_start(mut io: Io, id: net.ReqId, move req: net.Request)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    if io.config.block.contains(req.dest) { io.refuse(id, .Blocked, "this type of request is blocked"); return }
+    let head = req.url[0..req.url.floor_char_boundary(std.num.min(req.url.len(), 64))].trim()
+    if head.len() >= 5 && head.is_char_boundary(5) && std.text.eq_ignore_ascii_case(head[0..5], "data:") { io.data_url(id, req); return }
+    let .Some(url) = (try std.url.parse(req.url)).ok() else { io.refuse(id, .BadUrl, "the URL is malformed"); return }
+    if url.scheme == "file" { io.file_url(id, req, url); return }
+    if url.scheme == "about" && req.dest != .Fetch && req.dest != .Xhr {
+        io.emit(.Head { id, head: net.Head { status: 200, status_text: "OK", url: url.text.clone(), redirected: false, headers: [net.Header { name: "content-type", value: "text/html;charset=utf-8" }], protocol: "data" } })
+        io.emit(.Done { id, bytes: [] })
+        return
+    }
+    let page: Option<std.url.Url> = if req.referrer.is_empty() { .None } else { (try std.url.parse(req.referrer)).ok() }
+    let method = req.method.clone()
+    if method.is_empty() { method = "GET" }
+    for m in ["get", "head", "post", "put", "delete", "options"] { if std.text.eq_ignore_ascii_case(m, method) { method = std.text.upper(m) } }
+    if !method_ok(method) { io.refuse(id, .BadUrl, "the request method is not allowed"); return }
+    // Credentials in the URL become a header, and are never shown again.
+    if !url.userinfo.is_empty() {
+        let user = ""
+        let pass = ""
+        let _ = try std.url.decode_segment(url.username(), mut user)
+        let _ = try std.url.decode_segment(url.password(), mut pass)
+        if req.credentials != .Omit && !has_header(req.headers, "authorization") { req.headers.push(net.Header { name: "authorization", value: basic_auth(user, pass) }) }
+        url = strip_userinfo(url)
+    }
+    let limit = if req.timeout_ms > 0 { req.timeout_ms } else if req.stream { 1u64 << 40 } else { std.num.max(io.config.max_time_ms, io.config.timeout_ms) }
+    let end = io.now + std.num.min(limit, 1u64 << 40) * 1_000_000
+    let state = req.chain
+    if state.end_ns != 0 { end = std.num.min(end, state.end_ns) }
+    let job = Job { id, queued_ns: io.now, hops: state.hops, rel: state.rel, tainted: state.tainted, cors: state.cors, req: move req, url: move url, page: move page, method: move method, end_ns: end, phase: .Waiting }
+    let j = io.job_place(move job)
+    io.ids.insert(id.raw, j)
+    io.soon(end)
+    io.job_send(j)
+}
+
+pub fn Io.job_place(mut io: Io, move job: Job) -> u32 {
+    if (try io.free_jobs.pop()).ok() is .Some(s) { io.jobs[s.to_u64()] = move job; return s }
+    io.jobs.push(move job)
+    (io.jobs.len() - 1).to_u32()
+}
+
+/// CONNECT, TRACE and TRACK are not for pages, and a method is a token.
+priv fn method_ok(m: str) -> bool {
+    if std.text.eq_ignore_ascii_case(m, "connect") || std.text.eq_ignore_ascii_case(m, "trace") || std.text.eq_ignore_ascii_case(m, "track") { return false }
+    header_ok(net.Header { name: m.clone(), value: "" })
+}
+
+priv fn strip_userinfo(u: std.url.Url) -> std.url.Url {
+    let s = "${u.scheme}://${url_authority(u)}${url_target(u)}"
+    if u.fragment is .Some(f) { s.push("#"); s.push(f) }
+    try { std.url.parse(s)? } catch { std.Malformed { .. } => u.clone() }
+}
+
+/// Start the current hop of a job: check it, look in the cache, and queue it.
+pub fn Io.job_send(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    let scheme = io.jobs[ji].url.scheme.clone()
+    if scheme != "http" && scheme != "https" { io.job_fail(j, .BadUrl, "URLs of type \"$scheme\" can't be fetched"); return }
+    if io.jobs[ji].url.host.is_empty() { io.job_fail(j, .BadUrl, "the URL has no host"); return }
+    let host = io.jobs[ji].url.host.clone()
+    if !origin_allowed(io.config,io.jobs[ji].url) { io.job_fail(j,.Blocked,"Origin outside the configured allowlist"); return }
+    if io.jobs[ji].hops > 0 && io.jobs[ji].req.worker_policy is .Some(policy) && !policy.allows(io.jobs[ji].url) {
+        io.job_fail(j, .Blocked, "Worker script redirect blocked by Content Security Policy", true)
+        return
+    }
+    // Both cache hits and inspected network redirects pass through here.
+    if io.jobs[ji].hops > 0 && io.jobs[ji].req.object_policy is .Some(policy) && !policy.allows(io.jobs[ji].url) {
+        io.job_fail(j, .Blocked, "Object redirect blocked by Content Security Policy", true)
+        return
+    }
+    if io.jobs[ji].hops > 0 && io.jobs[ji].req.csp_redirect is .Some(policy) && !policy.allows(io.jobs[ji].url) {
+        io.job_fail(j, .Blocked, "Redirect blocked by Content Security Policy", true)
+        return
+    }
+    if host_in_list(bare_host(host), io.config.block_hosts) { io.job_fail(j, .Blocked, "$host is blocked"); return }
+    let rule_dest = io.jobs[ji].req.probe_dest ?? io.jobs[ji].req.dest
+    if request_blocked(io.config, host, io.jobs[ji].method, rule_dest) {
+        io.job_fail(j, .Blocked, "Request blocked by a network rule")
+        return
+    }
+    let port = io.jobs[ji].url.port ?? (if scheme == "https" { 443 } else { 80 })
+    if io.jobs[ji].url.port is .Some(p) {
+        for b in BAD_PORTS { if b == p { io.job_fail(j, .Blocked, "port $p is not for web pages"); return } }
+    }
+    if io.jobs[ji].page is .Some(page) {
+        let rel = site_rel(page, io.jobs[ji].url)
+        if rel > io.jobs[ji].rel { io.jobs[ji].rel = rel }
+        if rel != .Same && io.jobs[ji].req.mode == .NoCors && io.jobs[ji].req.redirect != .Follow && io.jobs[ji].req.dest == .Fetch {
+            io.job_fail(j,.Cors,"Cross-origin no-cors requires redirect follow")
+            return
+        }
+        if rel != .Same && io.jobs[ji].req.mode == .SameOrigin { io.job_fail(j, .Cors, "$host is not the page's own origin"); return }
+        if (rel != .Same || io.jobs[ji].tainted) && io.jobs[ji].req.mode == .Cors { io.jobs[ji].cors = true }
+    }
+    if blocks_mixed_content(io.jobs[ji].req.mode, io.jobs[ji].req.dest, io.jobs[ji].page, io.jobs[ji].url, io.jobs[ji].req.chain) {
+        io.job_fail(j, .Blocked, "Mixed Content: the page at '${io.jobs[ji].req.referrer}' was loaded over HTTPS, but requested an insecure resource '${io.jobs[ji].url.text}'. This request has been blocked; the content must be served over HTTPS.")
+        return
+    }
+    io.jobs[ji].status = 0
+    io.jobs[ji].body = []
+    io.jobs[ji].decoding = []
+    io.jobs[ji].total = 0
+    io.jobs[ji].encoded = 0
+    io.jobs[ji].extra = []
+    io.jobs[ji].keep = []
+    if io.jobs[ji].cors && !io.jobs[ji].preflight && io.needs_preflight(ji) { io.jobs[ji].preflight = true }
+    if io.jobs[ji].preflight && request_blocked(io.config, host, "OPTIONS", rule_dest) {
+        io.job_fail(j, .Blocked, "Preflight blocked by a network rule")
+        return
+    }
+    if io.cache_try(j) { return }
+    let secure = scheme == "https"
+    let key = "$scheme://$host:$port"
+    let g: u32 = 0
+    if io.group_of.get_cloned(key) is .Some(x) { g = x } else {
+        g = io.groups.len().to_u32()
+        let direct = via_for(io.config, host, port, secure, secure) == .Direct
+        io.groups.push(Group { key: key.clone(), host: host.clone(), port, secure, direct })
+        io.group_of.insert(move key, g)
+    }
+    io.jobs[ji].group = g
+    if io.jobs[ji].preflight && io.jobs[ji].req.inspect {
+        // Keep the parent off the socket queue. A real or mocked preflight
+        // must pass the very same CORS checks before it can be enqueued.
+        io.job_alive(ji)
+        let headers = io.preflight_headers(ji, io.job_origin(ji))
+        io.emit(.Preflight(Request {
+            probe: .Some(io.jobs[ji].id), probe_dest: .Some(rule_dest)
+            method: "OPTIONS", headers: move headers
+            url: io.jobs[ji].url.text.clone(), credentials: .Omit, cache: .NoStore, redirect: .Error
+            referrer: io.jobs[ji].req.referrer.clone(), top: io.jobs[ji].req.top.clone()
+        }))
+        return
+    }
+    io.job_queue(j)
+}
+
+pub fn Io.job_queue(mut io: Io, j: u32) {
+    let g = io.jobs[j.to_u64()].group
+    // A stream has no total deadline. It must still time out if the peer
+    // opens a connection but never permits another stream.
+    io.jobs[j.to_u64()].idle_ns = io.now + std.num.min(1u64 << 40, std.num.max(io.config.timeout_ms, io.config.connect_timeout_ms)) * 1000000
+    io.soon(io.jobs[j.to_u64()].idle_ns)
+    io.jobs[j.to_u64()].phase = .Waiting
+    io.jobs[j.to_u64()].conn = NONE
+    io.groups[g.to_u64()].waiting.push(j)
+    io.touch(g)
+}
+
+/// The server showed signs of life.
+pub fn Io.job_alive(mut io: Io, ji: u64) {
+    io.jobs[ji].idle_ns = io.now + std.num.min(io.config.timeout_ms, 1u64 << 40) * 1_000_000
+    io.soon(io.jobs[ji].idle_ns)
+}
+
+pub fn Io.job_origin(io: Io, ji: u64) -> str {
+    let .Some(page) = io.jobs[ji].page else { return "" }
+    // Module scripts, fonts and what has a `crossorigin` attribute carry their origin even at home, as in Chrome.
+    let named = io.jobs[ji].req.mode == .Cors && !(io.jobs[ji].req.dest is .Fetch | .Xhr)
+    if io.jobs[ji].cors || named || (io.jobs[ji].method != "GET" && io.jobs[ji].method != "HEAD") {
+        return if io.jobs[ji].tainted { "null" } else { origin_of(page) }
+    }
+    ""
+}
+
+pub fn Io.sends_cookies(io: Io, ji: u64) -> bool {
+    if io.jobs[ji].preflight { return false }
+    match io.jobs[ji].req.credentials {
+        .Omit => false
+        .Include => true
+        .SameOrigin => match io.jobs[ji].page { .Some(p) => site_rel(p, io.jobs[ji].url) == .Same && !io.jobs[ji].tainted, .None => true }
+    }
+}
+
+/// How the page the user sees relates to the target, for `SameSite`.
+priv fn Io.cookie_rel(io: Io, ji: u64) -> SiteRel {
+    if !io.jobs[ji].req.above.is_empty() && strangers(io.jobs[ji].url, io.jobs[ji].req.above) { return .Cross }
+    if !io.jobs[ji].req.top.is_empty() {
+        if (try std.url.parse(io.jobs[ji].req.top)).ok() is .Some(t) { return std.num.max(io.jobs[ji].rel, site_rel(t, io.jobs[ji].url)) }
+    }
+    io.jobs[ji].rel
+}
+
+priv fn cookie_top(req: Request, u: std.url.Url) -> str {
+    if req.dest == .Document { return "${u.scheme}://${u.host}" }
+    if req.top.is_empty() { req.referrer.clone() } else { req.top.clone() }
+}
+
+/// Compare the top site to the effective document client, not the
+/// subresource domain. A frame navigation creates a new client.
+priv fn cookie_ancestor(req: Request, u: std.url.Url) -> bool {
+    if req.dest == .Document { return false }
+    if req.dest == .Frame {
+        let t = std.url.parse(if req.top.is_empty() { req.referrer.clone() } else { req.top.clone() }) ?? return true
+        return site_rel(t,u) == .Cross || strangers(u, req.above)
+    }
+    if req.top.is_empty() { return false }
+    let top = std.url.parse(req.top) ?? return true
+    let client = std.url.parse(req.referrer) ?? return true
+    site_rel(top,client) == .Cross || strangers(client, req.above)
+}
+
+pub fn Io.job_headers(mut io: Io, ji: u64, h2: bool) -> Vec<net.Header> {
+    if io.jobs[ji].req.probe.is_some() {
+        let safe: Vec<Header> = []
+        for h in io.jobs[ji].req.headers {
+            let name = net.lower(h.name)
+            if header_ok(h) && (name == "origin" || !header_reserved(name)) && name != "cookie" && name != "authorization" {
+                safe.push(Header { name: move name, value: h.value.clone() })
+            }
+        }
+        return safe
+    }
+    let origin = io.job_origin(ji)
+    if io.jobs[ji].preflight { return io.preflight_headers(ji, origin) }
+    let cookie = ""
+    if io.sends_cookies(ji) {
+        let rel = io.cookie_rel(ji)
+        let nav = io.jobs[ji].req.dest == .Document && (io.jobs[ji].method == "GET" || io.jobs[ji].method == "HEAD")
+        cookie = io.jar.header(io.jobs[ji].url, rel, nav, io.unix, false, cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url))
+    }
+    if io.jobs[ji].req.cookies is .Some(own) { cookie = own.clone() }
+    request_headers(HeaderInput {
+        url: io.jobs[ji].url, req: io.jobs[ji].req, method: io.jobs[ji].method, config: io.config, page: io.jobs[ji].page
+        rel: io.jobs[ji].rel, origin, cookie, h2, extra: io.jobs[ji].extra
+    })
+}
+
+/// Take a job off its connection. An HTTP/1.1 connection in the middle of an answer is lost.
+priv fn Io.job_detach(mut io: Io, j: u32) needs { std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    let ci = io.jobs[ji].conn
+    io.jobs[ji].conn = NONE
+    if ci != NONE {
+        let c = ci.to_u64()
+        if io.conns[c].live {
+            if io.conns[c].h2.is_empty() {
+                if io.conns[c].job == j { io.conns[c].job = NONE; io.conn_shut(ci, true) }
+            } else {
+                let s = io.jobs[ji].stream
+                if io.h2_job(c, s) == j {
+                    let out = std.bytes.Bytes.new()
+                    io.conns[c].h2[0].cancel(s, mut out)
+                    io.h2_forget(c, s)
+                    io.conn_put(c, out)
+                    let _ = io.conn_send(c)
+                }
+            }
+        }
+    } else if io.jobs[ji].phase == .Waiting && io.jobs[ji].group != NONE {
+        let g = io.jobs[ji].group.to_u64()
+        io.groups[g].waiting.retain({ x => x != j })
+        // Connections begun for it are left to finish: another request may want them.
+    }
+}
+
+pub fn Io.job_free(mut io: Io, j: u32) {
+    let ji = j.to_u64()
+    let _ = io.ids.remove(io.jobs[ji].id.raw)
+    io.jobs[ji] = Job { req: net.Request { url: "" }, url: blank_url(), method: "" }
+    io.free_jobs.push(j)
+}
+
+priv fn blank_url() -> std.url.Url {
+    std.url.Url { text: "", scheme: "", userinfo: "", host: "", port: .None, path: "", query: .None, fragment: .None }
+}
+
+/// What went out for job `ji`, named as it was on the wire.
+priv fn Io.sent_headers(io: Io, ji: u64, protocol: str) -> Vec<Header> {
+    let sent: Vec<Header> = []
+    if protocol != "h2" {
+        sent.push(Header { name: "Host", value: url_authority(io.jobs[ji].url) })
+        if !has_header(io.jobs[ji].sent, "connection") { sent.push(Header { name: "Connection", value: "keep-alive" }) }
+    }
+    for h in io.jobs[ji].sent {
+        if protocol == "h2" { sent.push(h.clone()); continue }
+        let name = std.bytes.Bytes.new()
+        let _ = push_http_name(mut name,h,io.jobs[ji].req)
+        sent.push(Header { name: name.to_str() ?? h.name.clone(), value: h.value.clone() })
+    }
+    sent
+}
+
+pub fn Io.job_fail(mut io: Io, j: u32, kind: net.ErrorKind, message: str, csp_blocked: bool = false) needs { std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    if io.jobs[ji].phase == .Free { return }
+    if io.jobs[ji].cors && kind != .Aborted && !io.permissions.is_empty() {
+        let origin = io.job_origin(ji)
+        forget_permission(mut io.permissions,io.jobs[ji].req.top,origin,io.jobs[ji].url.text)
+    }
+    let sent: Vec<net.Header> = if io.jobs[ji].req.inspect && !io.jobs[ji].sent.is_empty() && kind != .Aborted { io.sent_headers(ji, "http/1.1") } else { [] }
+    io.job_detach(j)
+    if io.jobs[ji].issuer { io.issuer_came(j, []); return }
+    let id = io.jobs[ji].id
+    let cookies = io.jobs[ji].cookies
+    if kind == .ProxyAuth && !io.jobs[ji].req.inspect { io.refuse(id, .Proxy, "the proxy rejected the credentials") }
+    else {
+        let blocked_url = if csp_blocked { io.jobs[ji].url.text.clone() } else { "" }
+        io.emit(.Failed { id, kind, message: net.own(message), sent: move sent, cookies, blocked_url: move blocked_url })
+    }
+    io.job_free(j)
+}
+
+/// The answer was cut short. A page shows what came of a document; anything else fails.
+pub fn Io.job_cut(mut io: Io, j: u32, why: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    if io.jobs[ji].phase == .Free { return }
+    let page = io.jobs[ji].req.dest == .Document || io.jobs[ji].req.dest == .Frame
+    if page && io.jobs[ji].phase == .Body && io.jobs[ji].total > 0 {
+        io.jobs[ji].keep = []
+        io.job_end(j)
+        return
+    }
+    io.job_fail(j, .Protocol, why)
+}
+
+/// The head of an answer. Answers whether the job wants its body; if not, the job has already
+/// moved on (followed a redirect, taken a cached copy, failed) and is off its connection.
+pub fn Io.job_head(mut io: Io, j: u32, status: u16, reason: str, headers: Vec<net.Header>, protocol: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    io.job_alive(ji)
+    if io.jobs[ji].preflight {
+        match io.preflight_answer(ji, status, headers) {
+            .None => {
+                io.jobs[ji].conn = NONE
+                io.jobs[ji].preflight = false
+                io.job_queue(j)
+            }
+            .Some(why) => io.job_fail(j, .Cors, why)
+        }
+        return false
+    }
+    if io.sends_cookies(ji) {
+        let rel = io.cookie_rel(ji)
+        let nav = io.jobs[ji].req.dest == .Document
+        for h in headers { if h.name == "set-cookie" { io.jobs[ji].cookies = true; io.set_cookie(io.jobs[ji].url, h.value, CookieFrom.Http, rel, nav, io.unix,cookie_top(io.jobs[ji].req,io.jobs[ji].url),cookie_ancestor(io.jobs[ji].req,io.jobs[ji].url)) } }
+    }
+    io.jobs[ji].hollow = false
+    if status != 304 && !io.check_opaque(j,status,headers) { return false }
+    let moved = status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+    if moved && io.jobs[ji].req.redirect != .Manual && header_get(headers, "location") is .Some(loc) && !loc.is_empty() {
+        let to = net.own(loc)
+        if io.jobs[ji].req.redirect == .Error { io.job_fail(j, .TooManyRedirects, "the server redirected, which the request forbids"); return false }
+        if io.jobs[ji].cors {
+            if cors_refusal(headers, io.job_origin(ji), io.jobs[ji].req.credentials) is .Some(why) { io.job_fail(j, .Cors, why); return false }
+        }
+        if protocol != "cache" {
+            io.jobs[ji].keep = []
+            io.cache_begin(ji,status,reason,headers)
+            io.cache_end(ji)
+        }
+        // A redirect may narrow the next hop's policy but cannot recover
+        // details already stripped from the outgoing Referer.
+        if io.jobs[ji].page is .Some(page) {
+            let prev = request_referer(io.jobs[ji].req,page,io.jobs[ji].url)
+            io.jobs[ji].req.referer_source = move prev
+        }
+        let policy = response_referrer_policy(headers)
+        if !policy.is_empty() { io.jobs[ji].req.referer_policy = move policy }
+        io.jobs[ji].conn = NONE
+        io.job_redirect(j, status, to, reason, headers, protocol)
+        return false
+    }
+    if status == 304 && !io.jobs[ji].keep.is_empty() {
+        io.jobs[ji].conn = NONE
+        if io.jobs[ji].req.inspect {
+            io.jobs[ji].validation_protocol = net.own(protocol)
+            io.jobs[ji].validation_headers = headers.clone()
+        }
+        io.cache_revalidated(j, headers)
+        return false
+    }
+    if io.jobs[ji].cors {
+        if cors_refusal(headers, io.job_origin(ji), io.jobs[ji].req.credentials) is .Some(why) { io.job_fail(j, .Cors, why); return false }
+    }
+    io.jobs[ji].keep = []
+    if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && header_get(headers, "content-length") is .Some(n) {
+        if (std.num.parse_u64(n) ?? 0) > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed ($n bytes)"); return false }
+    }
+    if status != 204 && status != 304 && io.jobs[ji].method != "HEAD" && has_header(headers, "content-encoding") {
+        if move Decoding.from_header(header_all(headers, "content-encoding"), io.config.max_body) is .Some(d) { io.jobs[ji].decoding.push(move d) }
+    }
+    io.jobs[ji].status = status
+    io.jobs[ji].phase = .Body
+    if io.jobs[ji].issuer { return true }
+    // The cache may take sent headers to key a variant.
+    io.emit_head(ji, status, reason, headers, protocol)
+    if !io.jobs[ji].hollow { io.cache_begin(ji, status, reason, headers) }
+    true
+}
+
+/// Whether what the page gets is a CORS-opaque answer.
+priv fn Io.job_opaque(io: Io, ji: u64) -> bool { io.jobs[ji].req.mode == .NoCors && io.jobs[ji].rel != .Same }
+
+pub fn Io.emit_head(io: Io, ji: u64, status: u16, reason: str, headers: Vec<net.Header>, protocol: str) {
+    let list: Vec<net.Header> = []
+    let script = io.jobs[ji].req.dest == .Fetch || io.jobs[ji].req.dest == .Xhr
+    let exposed = if io.jobs[ji].cors { header_all(headers, "access-control-expose-headers") } else { "" }
+    let every = header_has(exposed,"*") && io.jobs[ji].req.credentials != .Include
+    for h in headers {
+        // Scripts never see cookies, and under CORS only what the server exposes.
+        if script && (h.name == "set-cookie" || h.name == "set-cookie2") { continue }
+        if io.jobs[ji].cors && !every && !cors_safe_response(h.name) && !header_has(exposed, h.name) { continue }
+        list.push(net.Header { name: h.name.clone(), value: h.value.clone() })
+    }
+    let wire: Option<WireHeaders> = .None
+    if io.jobs[ji].req.inspect && protocol != "cache" {
+        let sent = io.sent_headers(ji, protocol)
+        let revalidated = !io.jobs[ji].validation_protocol.is_empty()
+        let peer: Vec<PeerInfo> = []
+        let ci = io.jobs[ji].conn
+        if ci < io.conns.len() && !io.conns[ci].inner.is_empty() {
+            if inspector_peer(io.conns[ci].inner[0]) is .Some(info) { peer.push(info.clone()) }
+        }
+        wire = .Some(WireHeaders { sent: move sent, revalidated, peer: move peer,
+            received: if revalidated { io.jobs[ji].validation_headers.clone() } else { headers.clone() } })
+    }
+    let timing: Vec<TransferClock> = []
+    let index = io.jobs[ji].conn
+    if io.config.trace_transport && index < io.conns.len_linear() && protocol != "cache" {
+        let c: view Conn = io.conns[index]
+        let j: view Job = io.jobs[ji]
+        let resumed = !c.inner.is_empty() && c.inner[0].session.info().resumed
+        timing.push(TransferClock {
+            queued: j.queued_ns, opening: c.opening_ns, resolved: c.resolved_ns
+            connected: c.connected_ns, ready: c.ready_ns, sent: j.sent_ns, received: io.now
+            rank: request_rank(j.req), group: j.group, socket: (c.gen.to_u64() << 32) | index.to_u64()
+            parallel: j.parallel, reused: j.reused, resumed, cross: j.rel is .Cross, hops: j.hops
+        })
+    }
+    // The final hop may have a reduced source or a different policy. Pass
+    // the filtered result even for a cache hit, including an explicit "".
+    let referrer: Option<str> = .None
+    if io.jobs[ji].req.mode is .Navigate && io.jobs[ji].page is .Some(page) {
+        referrer = .Some(request_referer(io.jobs[ji].req, page, io.jobs[ji].url))
+    }
+    io.emit(.Head { id: io.jobs[ji].id, head: net.Head {
+        navigation_referrer: move referrer, timing: move timing, wire: move wire, status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), redirected: io.jobs[ji].hops > 0
+        headers: move list, protocol: net.own(protocol), opaque: io.job_opaque(ji), cors:io.jobs[ji].cors, cookies: io.jobs[ji].cookies
+        corp_blocked: io.job_opaque(ji) && corp_blocks(headers, io.jobs[ji].url, io.jobs[ji].rel)
+    } })
+}
+
+/// Part of the body, still encoded.
+pub fn Io.job_body(mut io: Io, j: u32, bytes: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    if io.jobs[ji].phase != .Body { return }
+    io.job_alive(ji)
+    if io.jobs[ji].hollow { return }
+    io.jobs[ji].encoded = io.jobs[ji].encoded.saturating_add(bytes.len())
+    if io.jobs[ji].decoding.is_empty() {
+        if bytes.len() > io.config.max_body || io.jobs[ji].total > io.config.max_body - bytes.len() { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return }
+        io.jobs[ji].total += bytes.len()
+        io.cache_body(ji, bytes)
+        if io.jobs[ji].req.stream {
+            let v: Vec<u8> = []
+            v.push_bytes(bytes)
+            io.emit(.Data { id: io.jobs[ji].id, bytes: move v })
+        } else { io.jobs[ji].body.push_bytes(bytes) }
+        return
+    }
+    let out: Vec<u8> = []
+    let r = try io.jobs[ji].decoding[0].feed(bytes, mut out)
+    if r is .Ok(_) && io.jobs[ji].req.stream { io.jobs[ji].decoding[0].flush(mut out) }
+    if !io.job_decoded(j, move out) { return }
+    if r is .Err(e) { io.job_fail(j, if e == .TooLarge { .TooLarge } else { .Protocol }, if e == .TooLarge { "the answer is larger than allowed" } else { "the answer could not be decompressed" }) }
+}
+
+/// Pass decoded bytes on. `false` when the job has ended.
+priv fn Io.job_decoded(mut io: Io, j: u32, move out: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if out.is_empty() { return true }
+    let ji = j.to_u64()
+    io.jobs[ji].total += out.len()
+    if io.jobs[ji].total > io.config.max_body { io.job_fail(j, .TooLarge, "the answer is larger than allowed"); return false }
+    io.cache_body(ji, out)
+    if io.jobs[ji].req.stream { io.emit(.Data { id: io.jobs[ji].id, bytes: move out }) }
+    else if io.jobs[ji].body.is_empty() { io.jobs[ji].body = move out }
+    else { io.jobs[ji].body.push_bytes(out) }
+    true
+}
+
+/// The answer is complete and the job is off its connection.
+pub fn Io.job_end(mut io: Io, j: u32) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    if io.jobs[ji].phase != .Body { return }
+    if !io.jobs[ji].decoding.is_empty() {
+        let out: Vec<u8> = []
+        let r = try io.jobs[ji].decoding[0].finish(mut out)
+        if r is .Err(e) {
+            io.job_fail(j, if e == .TooLarge { .TooLarge } else { .Protocol }, if e == .TooLarge { "the answer is larger than allowed" } else { "the answer could not be decompressed" })
+            return
+        }
+        if !io.job_decoded(j, move out) { return }
+    }
+    if io.jobs[ji].issuer {
+        let der = std.mem.take(mut io.jobs[ji].body)
+        io.issuer_came(j, der)
+        return
+    }
+    io.cache_end(ji)
+    if io.jobs[ji].req.inspect {
+        io.emit(.EncodedSize { id: io.jobs[ji].id, bytes: io.jobs[ji].encoded })
+    }
+    let bytes = std.mem.take(mut io.jobs[ji].body)
+    io.emit(.Done { id: io.jobs[ji].id, bytes: move bytes })
+    io.job_free(j)
+}
+
+priv fn Io.job_redirect(mut io: Io, j: u32, status: u16, location: str, reason: str, headers: Vec<Header>, protocol: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let ji = j.to_u64()
+    io.jobs[ji].hops += 1
+    if io.jobs[ji].hops > io.config.max_redirects { io.job_fail(j, .TooManyRedirects, "the server redirected more than ${io.config.max_redirects} times"); return }
+    let .Some(to) = (try io.jobs[ji].url.resolve(location)).ok() else { io.job_fail(j, .BadUrl, "the server redirected to a malformed URL"); return }
+    if to.fragment is .None && io.jobs[ji].url.fragment is .Some(f) {
+        if (try std.url.parse("${to.text}#$f")).ok() is .Some(with) { to = move with }
+    }
+    if to.scheme != "http" && to.scheme != "https" { io.job_fail(j, .Blocked, "the server redirected to a URL of type \"${to.scheme}\""); return }
+    if io.jobs[ji].req.non_replayable && status != 303 {
+        io.job_fail(j, .Protocol, "cannot replay a streaming request body")
+        return
+    }
+    if !to.userinfo.is_empty() {
+        if io.jobs[ji].cors || io.jobs[ji].req.mode == .Cors && site_rel(io.jobs[ji].url,to) != .Same { io.job_fail(j, .Cors, "the server redirected to a URL with a password"); return }
+        to = strip_userinfo(to)
+    }
+    let m = io.jobs[ji].method.clone()
+    if (status == 303 && m != "HEAD" && m != "GET") || ((status == 301 || status == 302) && m == "POST") {
+        io.jobs[ji].method = "GET"
+        io.jobs[ji].upload_open = false
+        io.jobs[ji].req.non_replayable = false
+        io.jobs[ji].req.body = []
+        io.jobs[ji].req.headers.retain({ h => !h.name.is_empty() && !names_body(h.name) })
+    }
+    let from = origin_of(io.jobs[ji].url)
+    let next = origin_of(to)
+    if from != next {
+        io.jobs[ji].req.cookies = .None
+        io.jobs[ji].req.headers.retain({ h => !std.text.eq_ignore_ascii_case(h.name, "authorization") && !std.text.eq_ignore_ascii_case(h.name, "cookie") })
+        if io.jobs[ji].page is .Some(p) && origin_of(p) != from { io.jobs[ji].tainted = true }
+    }
+    if io.jobs[ji].req.inspect {
+        let next_req = std.mem.replace(mut io.jobs[ji].req, Request { url: "" })
+        next_req.url = to.text.clone()
+        next_req.method = io.jobs[ji].method.clone()
+        next_req.chain = Chain { secure_context: next_req.chain.secure_context, form_submission: next_req.chain.form_submission,
+            dropped_body: next_req.chain.dropped_body || m != next_req.method, hops: io.jobs[ji].hops, rel: io.jobs[ji].rel, tainted: io.jobs[ji].tainted,
+            cors: io.jobs[ji].cors, end_ns: io.jobs[ji].end_ns }
+        let head = Head {
+            status, status_text: net.own(reason), url: io.jobs[ji].url.text.clone(), headers: headers.clone()
+            redirected: io.jobs[ji].hops > 1, protocol: net.own(protocol), hop: [move next_req], cookies: io.jobs[ji].cookies
+        }
+        io.emit(.Head { id: io.jobs[ji].id, head: move head })
+        io.job_free(j)
+        return
+    }
+    io.jobs[ji].url = move to
+    io.job_send(j)
+}
+
+/// Headers that describe a body, which go when the body does.
+priv fn names_body(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "content-type") || std.text.eq_ignore_ascii_case(name, "content-encoding")
+        || std.text.eq_ignore_ascii_case(name, "content-language") || std.text.eq_ignore_ascii_case(name, "content-location")
+}
+
+// ---- data: and file:
+
+priv fn Io.answer_locally(io: Io, id: net.ReqId, url: str, mime: str, move bytes: Vec<u8>, protocol: str, stream: bool, changed: Option<std.time.Timestamp>) {
+    let headers: Vec<net.Header> = [net.Header { name: "content-type", value: net.own(mime) }]
+    // What Chrome says of a file.
+    if changed is .Some(t) { headers.push(net.Header { name: "last-modified", value: std.time.format_civil(std.time.utc(t), "%a, %d %b %Y %H:%M:%S GMT") }) }
+    io.emit(.Head { id, head: net.Head { status: 200, status_text: "OK", url: net.own(url), redirected: false, headers: move headers, protocol: net.own(protocol) } })
+    if stream {
+        if !bytes.is_empty() { io.emit(.Data { id, bytes: move bytes }) }
+        io.emit(.Done { id, bytes: [] })
+    } else { io.emit(.Done { id, bytes: move bytes }) }
+}
+
+priv fn Io.data_url(io: Io, id: net.ReqId, req: net.Request) {
+    let u: [u8] = req.url
+    let from: u64 = 0
+    while from < u.len() && u[from] <= ' ' { from += 1 }
+    let end = std.bytes.find_byte(u, from, u.len(), '#')
+    match move data_body(u[from + 5..end]) {
+        .None => io.refuse(id, .BadUrl, "the data URL is malformed")
+        .Some((mime, bytes)) => {
+            if bytes.len() > io.config.max_body { io.refuse(id, .TooLarge, "the data URL is larger than allowed"); return }
+            io.answer_locally(id, req.url, mime, move bytes, "data", req.stream, .None)
+        }
+    }
+}
+
+/// The type and bytes of a `data:` URL past its scheme (Fetch, "data: URL processor").
+pub fn data_body(s: [u8]) -> Option<(str, Vec<u8>)> {
+    let comma = std.bytes.find_byte(s, 0, s.len(), ',')
+    if comma >= s.len() { return .None }
+    let kind = header_text(s[0..comma])
+    let base64 = false
+    let t = kind.trim()
+    let semi = std.bytes.rfind_byte(t, ';')
+    if semi is .Some(p) && std.text.eq_ignore_ascii_case(t[p + 1..].trim(), "base64") {
+        base64 = true
+        t = net.own(t[0..p].trim())
+    }
+    let mime = net.own(t)
+    if mime.starts_with(";") { mime = "text/plain$mime" }
+    mime = net.normalized_mime(mime) ?? "text/plain;charset=US-ASCII"
+    let raw = percent_bytes(s[comma + 1..])
+    if !base64 { return .Some((move mime, move raw)) }
+    let clean: Vec<u8> = Vec.with_capacity_u8(raw.len())
+    for c in raw { if !(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12) { clean.push_byte(c) } }
+    // Forgiving base64 ignores unused bits but not misplaced padding.
+    if clean.len() % 4 == 0 {
+        for _ in 0..2 {
+            if clean.is_empty() || clean[clean.len()-1] != '=' { break }
+            clean.truncate(clean.len()-1)
+        }
+    }
+    if clean.len() % 4 == 1 { return .None }
+    for c in clean {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '/') { return .None }
+    }
+    match move (try std.enc.base64_decode_vec_with(clean, .StandardNoPad, .Lenient)) {
+        .Ok(v) => .Some((move mime, move v))
+        .Err(_) => .None
+    }
+}
+
+pub fn percent_bytes(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() {
+            let hi = hex_digit(s[i + 1])
+            let lo = hex_digit(s[i + 2])
+            if hi < 16 && lo < 16 {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    out
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+}
+
+/// Reads the file at once: local files are quick, and nothing else is served meanwhile.
+priv fn Io.file_url(io: Io, id: net.ReqId, req: net.Request, url: std.url.Url) needs { std.sys.Fs } {
+    // A page from the network must not read the disk.
+    let web = !req.referrer.is_empty() && !req.referrer.starts_with("file:")
+    if !io.config.allow_file || web { io.refuse(id, .Blocked, "local files are blocked"); return }
+    if !url.host.is_empty() && url.host != "localhost" { io.refuse(id, .Blocked, "files on other machines can't be read"); return }
+    let .Some(path) = (try std.bytes.to_str(percent_bytes(url.path))).ok() else { io.refuse(id, .BadUrl, "the file name is not UTF-8"); return }
+    if std.os.target() is .Windows {
+        // file:///C:/dir has a URL-only leading slash. Reject UNC and device paths.
+        if path.len() < 4 || path.byte(0) != '/' || path.byte(2) != ':' || path.byte(3) != '/' ||
+            !((path.byte(1) >= 65 && path.byte(1) <= 90) || (path.byte(1) >= 97 && path.byte(1) <= 122)) {
+            io.refuse(id, .Blocked, "expected a local drive path"); return
+        }
+        path = base.own(path[1..])
+    }
+    let changed = std.time.Timestamp { ns: 0 }
+    match try std.sys.Fs.stat(path) {
+        .Err(e) => { io.refuse(id, .NotFound, "$e"); return }
+        .Ok(st) => {
+            if st.kind is .Dir { io.refuse(id, .NotFound, "$path is a directory"); return }
+            if !(st.kind is .File) { io.refuse(id, .Blocked, "$path is not a file"); return }
+            if st.len > io.config.max_body { io.refuse(id, .TooLarge, "$path is larger than allowed"); return }
+            changed = st.modified
+        }
+    }
+    match move (try std.sys.Fs.read_regular_bounded(path, io.config.max_body)) {
+        .Err(e) => io.refuse(id, .NotFound, "$e")
+        .Ok(raw) => {
+            let bytes = std.bytes.Bytes.into_vec(move raw)
+            let mime = std.mime.from_path(path) ?? std.mime.sniff_with(bytes, std.mime.SniffOptions { scriptable: true })
+            io.answer_locally(id, url.text, mime, move bytes, "file", req.stream, .Some(changed))
+        }
+    }
+}

@@ -1,0 +1,130 @@
+/// Geometry and cookie scope shared by the browser control protocols.
+namespace app
+
+@derive(Copy)
+priv struct NodeAt { doc: u32, node: base.NodeId }
+
+/// From the viewport of document `doc` to the page's: through its frame's content box, and so on up.
+priv fn doc_matrix(mut p: web.Page, doc: u32) -> base.Affine {
+    let m = base.IDENTITY
+    let d = doc
+    for _i in 0..32 {
+        if d == p.top { break }
+        p.host.enter(d)
+        let up = p.host.view.parent
+        let owner = p.host.view.owner
+        if up == web.NO_SLOT { break }
+        p.host.enter(up)
+        if web.frame_matrix(mut p.host, owner) is .Some(f) { m = f.mul(m) }
+        d = up
+    }
+    p.host.enter(p.top)
+    m
+}
+
+/// Where a document's viewport starts in the page's.
+priv fn doc_offset(mut p: web.Page, doc: u32) -> base.Point { doc_matrix(mut p, doc).apply(0.0, 0.0) }
+
+/// The corners of a node's boxes in the page's viewport: one for a block, one a line for an inline.
+priv fn node_corners(mut p: web.Page, a: NodeAt) -> Vec<[base.Point; 4]> {
+    let m = doc_matrix(mut p, a.doc)
+    p.host.enter(a.doc)
+    let out = web.node_quads(mut p.host, a.node)
+    p.host.enter(p.top)
+    if !m.is_identity() { for q in mut out { for k in 0..4 { q[k] = m.apply(q[k].x, q[k].y) } } }
+    out
+}
+
+/// The same as upright rectangles.
+priv fn node_rects(mut p: web.Page, a: NodeAt) -> Vec<base.Rect> {
+    let out: Vec<base.Rect> = []
+    for q in node_corners(mut p, a) {
+        let x = std.f32.min(std.f32.min(q[0].x, q[1].x), std.f32.min(q[2].x, q[3].x))
+        let y = std.f32.min(std.f32.min(q[0].y, q[1].y), std.f32.min(q[2].y, q[3].y))
+        let r = std.f32.max(std.f32.max(q[0].x, q[1].x), std.f32.max(q[2].x, q[3].x))
+        let b = std.f32.max(std.f32.max(q[0].y, q[1].y), std.f32.max(q[2].y, q[3].y))
+        out.push(base.Rect { x, y, w: r - x, h: b - y })
+    }
+    out
+}
+
+/// The topmost node at a point of the page's viewport, looking into frames, and the point in its
+/// document's own viewport.
+priv fn hit_at(mut p: web.Page, x: f32, y: f32) -> (NodeAt, base.Point) {
+    let at = base.Point { x, y }
+    let doc = p.top
+    let found = NodeAt { doc: p.top, node: base.NO_NODE }
+    for _i in 0..32 {
+        p.host.enter(doc)
+        let n = web.pointer_hit(mut p.host, at.x, at.y)
+        found = NodeAt { doc, node: n }
+        if n.is_none() { break }
+        let .Some(d) = p.host.view.frames.lookup(n.ix) else { break }
+        let .Some(inner) = web.into_frame(mut p.host, n, at) else { break }
+        at = inner
+        doc = d
+    }
+    p.host.enter(p.top)
+    // Between the boxes of a page lies its root element.
+    if found.node.is_none() {
+        p.host.enter(found.doc)
+        found.node = web.root_element(p.host.doc)
+        p.host.enter(p.top)
+    }
+    (found, at)
+}
+
+priv fn hit(mut p: web.Page, x: f32, y: f32) -> NodeAt { hit_at(mut p, x, y).0 }
+
+/// Put `c` into `all` in place of the one it replaces. One that expired long ago only removes.
+priv fn put_cookie(mut all: Vec<net.Cookie>, move c: net.Cookie, unix: i64) {
+    all.retain { x => !net.same_cookie(x,c) }
+    if c.expires is .Some(t) && t <= unix { return }
+    all.push(move c)
+}
+
+priv fn domain_covers(c: net.Cookie, host: str) -> bool {
+    host == c.domain || (!c.host_only && host.ends_with(".${c.domain}"))
+}
+
+/// Whether a request for `url` would carry `c`, whoever asks.
+priv fn cookie_applies(c: net.Cookie, url: str, top: str = "", ancestor: bool = false) -> bool {
+    if c.partition != "" && (c.cross_site_ancestor != ancestor || c.partition != net.cookie_site(top)) { return false }
+    let u = std.url.parse(url) ?? return false
+    if !domain_covers(c, u.host) { return false }
+    if c.secure && u.scheme != "https" && !is_loopback_name(u.host) { return false }
+    let path: str = if u.path == "" { "/" } else { u.path.clone() }
+    path == c.path || (path.starts_with(c.path) && (c.path.ends_with("/") || path.byte(c.path.len()) == '/'))
+}
+
+/// The front uses CDP Cookie objects for replication between page jars.
+/// An omitted key denotes the unpartitioned jar, never an opaque site.
+priv fn cookie_partition_fields(c: net.Cookie, prefix: str) -> str {
+    if c.partition == "" { return "" }
+    ",\"${prefix}partitionKey\":{\"topLevelSite\":${q(c.partition)},\"hasCrossSiteAncestor\":${c.cross_site_ancestor}}"
+}
+
+priv fn cookie_scheme(c: net.Cookie) -> str {
+    if c.source_scheme is "Secure" | "NonSecure" | "Unset" { c.source_scheme.clone() }
+    else if c.secure { "Secure" } else { "NonSecure" }
+}
+
+priv fn cookie_partition_param(v: std.json.Value) -> str fails { CdpError } {
+    if v.get_view("partitionKey").is_none() { return "" }
+    let key = j_at(v,"partitionKey")
+    if key.get_view("hasCrossSiteAncestor").is_some() && !j_at(key,"hasCrossSiteAncestor").is_bool() { fail cdp_params("Invalid ancestor bit") }
+    let site = net.cookie_site(j_str(key,"topLevelSite"))
+    if site == "" { fail cdp_params("Invalid cookie partition key") }
+    site
+}
+
+priv fn control_geolocation(mut p: web.Page, v: std.json.Value, accuracy: f64) {
+    p.host.tools.place = if !j_has(v,"latitude") || !j_has(v,"longitude") { .None }
+        else { .Some((j_num(v,"latitude",0.0),j_num(v,"longitude",0.0),j_num(v,"accuracy",accuracy))) }
+    p.host.tools.no_place = false
+    p.host.tools.altitude = j_at(v,"altitude").as_f64()
+    p.host.tools.altitude_accuracy = j_at(v,"altitudeAccuracy").as_f64()
+    p.host.tools.speed = j_at(v,"speed").as_f64()
+    p.host.tools.heading = j_at(v,"heading").as_f64()
+    p.geolocation_changed()
+}

@@ -1,0 +1,130 @@
+/// Provider requests go to operator-configured endpoints over a fresh
+/// netio connection, never through a page, with no redirects or cookie jar
+/// shared with sites. No provider response body is used as an error log.
+namespace app
+
+/// Progress for a person who is waiting. Only on a terminal, and gone again
+/// before anything else is printed.
+priv struct AgentNote { text:str = "", start:u64 = 0, shown:u64 = 0 }
+
+priv fn agent_note(text:str,on:bool) -> AgentNote needs { std.sys.Stdio,std.sys.Env } {
+    if !on || !std.sys.Stdio.is_tty(2) || agent_env("TERM") == "dumb" { return AgentNote {} }
+    AgentNote { text:base.own(text),start:std.perf.now_ns() }
+}
+
+priv fn agent_note_tick(mut n:AgentNote) needs { std.sys.Stdio } {
+    let s = (std.perf.now_ns()-n.start)/1_000_000_000
+    if n.text == "" || s == 0 || s == n.shown { return }
+    n.shown = s
+    let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[2K${n.text} ${s}s, Ctrl+C to stop")
+}
+
+priv fn agent_note_clear(mut n:AgentNote) needs { std.sys.Stdio } {
+    if n.shown > 0 { let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[2K") }
+    n.shown = 0
+    n.text = ""
+}
+
+/// `Retry-After` in milliseconds, at most 20 seconds.
+priv fn agent_retry(head:net.Head) -> u64 {
+    let s = std.num.parse_u64(web.header(head,"retry-after")) ?? 0
+    std.num.min(s,20)*1000
+}
+
+/// Bodies of refused requests are shown only where they say what to change.
+priv fn model_refusal(status:u32,body:str) -> str {
+    if !(status is 400 | 404 | 413 | 422) { return "" }
+    let v = std.json.Value.parse(body) ?? return ""
+    // Gemini wraps the object in an array.
+    let top = if v.at_view(0) is .Some(x) { x.to_owned() } else { v }
+    let e = j_at(top,"error")
+    let text = if e.is_object() { j_str(e,"message") } else if e.as_str() is .Some(s) { base.own(s) } else { j_str(top,"message") }
+    tool_short(agent_safe(text).replace("\n"," "),300)
+}
+
+priv fn model_receive(move io:net.Handle,req:net.Request,signals:std.sys.SignalWatcher,timeout:u64,show:bool,raw:bool,move note:AgentNote) -> ModelAnswer needs { std.sys.Host } {
+    let h = move io
+    defer h.close()
+    let copy = req.clone()
+    let id = h.start(move copy)
+    let reply = ModelAnswer {}
+    let deadline = web.deadline_in(timeout)
+    let buf = std.bytes.Bytes.new()
+    let events = false
+    let line = move note
+    loop {
+        agent_note_tick(mut line)
+        if std.perf.now_ns() >= deadline { reply.error = "Provider timed out"; break }
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(signal) {
+            reply.error = if signal is .Term { "Terminated" } else { "Cancelled" }
+            break
+        }
+        let .Some(e) = h.next(30000000) else { continue }
+        let last = false
+        let chunk:Vec<u8> = []
+        match move e {
+            .Head { head,.. } => {
+                reply.status = head.status.to_u32()
+                if reply.status < 200 || reply.status >= 300 {
+                    reply.retry_ms = agent_retry(head)
+                    reply.error = "Provider HTTP ${head.status}."
+                    if !(reply.status is 400 | 404 | 413 | 422) { break }
+                    continue
+                }
+                events = web.essence(web.header(head,"content-type")) == "text/event-stream"
+                continue
+            }
+            .Data { bytes,.. } => chunk = move bytes
+            .Done { bytes,.. } => { last = true; chunk = move bytes }
+            .Failed { .. } => { if reply.error == "" { reply.error = "Could not reach provider. Check the URL, certificate and network." }; break }
+            _ => continue
+        }
+        reply.bytes += chunk.len()
+        if reply.bytes > 8388608 { reply.error = "Provider response exceeds 8 MiB"; break }
+        if reply.status >= 300 { if buf.len() < 65536 { buf.push_bytes(chunk) }; if last { break } else { continue } }
+        if events && !raw {
+            agent_note_clear(mut line)
+            agent_lines(mut reply,chunk,show)
+            if last && reply.partial.len() > 0 { agent_lines(mut reply,"\n",show) }
+        } else { buf.push_bytes(chunk) }
+        if last || reply.ended || reply.error != "" { break }
+    }
+    agent_note_clear(mut line)
+    if reply.status >= 300 { reply.body = model_refusal(reply.status,buf.into_str_lossy()); h.send(.Cancel(id)); return reply }
+    // Some servers close after the last chunk without a [DONE].
+    if events && !raw && reply.error == "" && !reply.ended && !(reply.stopped && reply.blocks.is_empty()) { reply.error = "Incomplete model stream. No partial tool calls executed." }
+    if reply.error != "" { h.send(.Cancel(id)) }
+    else if !events || raw {
+        if raw { reply.body = buf.into_str_lossy() }
+        else if (try std.json.decode_value_bytes(buf.view_of(),64)) is .Ok(v) { model_delta(mut reply,v,false) }
+        else { reply.error = "Provider did not return JSON" }
+    }
+    if reply.streamed { let _ = try std.sys.Stdio.write_out("\n") }
+    reply
+}
+
+priv fn agent_http(req:net.Request,signals:std.sys.SignalWatcher,timeout:u64,show:bool,raw:bool,note:str) -> ModelAnswer needs { std.sys.Host,std.tasks.Tasks } {
+    let u = std.url.parse(req.url) ?? return ModelAnswer { error:"Invalid endpoint URL" }
+    let local = is_loopback_name(u.host)
+    if !(u.scheme == "https" || local && u.scheme == "http") || !u.userinfo.is_empty() {
+        return ModelAnswer { error:"Use HTTPS or a loopback HTTP endpoint without credentials in its URL" }
+    }
+    let config = net.Config { allow_private:local,allow_file:false,http2:false,max_body:8388608,timeout_ms:timeout,max_time_ms:timeout }
+    let cmds:std.sync.Channel<net.Cmd> = std.sync.Channel.unbounded()
+    let evs:std.sync.Channel<net.Event> = std.sync.Channel.unbounded()
+    let sink = evs.sink()
+    let boot:std.sync.Channel<net.Boot> = std.sync.Channel.unbounded()
+    let tx = cmds.sink()
+    let r = scope {
+        let t = fork { net.run(config,cmds,sink,boot) }
+        let b = match move (try boot.recv()) { .Ok(b) => b, .Err(_) => net.Boot.disabled(0.0,[0u8;32]) }
+        let answer = model_receive(net.Handle.make(move tx,move evs,move b),req,signals,timeout,show,raw,agent_note(note,note != ""))
+        std.sync.Channel.close(cmds)
+        std.tasks.Task.join_ok(move t)
+        answer
+    }
+    sink.release()
+    cmds.release()
+    std.sync.Channel.close_drain(move boot,{move b => b.release()})
+    r
+}

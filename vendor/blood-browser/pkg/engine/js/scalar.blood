@@ -1,0 +1,208 @@
+namespace js
+
+/// Compact side stream for small, effect-free integer functions that call
+/// through one name. The name must still resolve to this closure on entry.
+/// No other name, heap access, coercion or user code inside. Missing guards,
+/// stack exhaustion, overflow or a non-integer result restart at normal
+/// entry, before any observable work. This is bytecode, not machine code.
+///
+/// Each op is one word; jumps are relative to the function, not the unit.
+/// Only the register operands of the regular compiler are accepted (0 is
+/// the expression result, 1..4 belong to the generic frame). A self call
+/// needs just a return address; slots are reused at the original stride.
+priv const Q_CMP: u32 = 64
+priv const Q_STOP: u32 = 127
+priv const Q_FUNCTION: i64 = 0x1_0000_0000
+priv const Q_SPACE: u32 = 1024
+
+priv fn scalar_reg(r: u32, limit: u32) -> bool { r == 0 || (r >= 5 && r < limit) }
+
+/// Keep the full code as the authoritative bailout and exception path.
+/// Install a compact copy only after validating all instructions.
+priv fn scalar_copy(mut b: Builder, prefix: u32) -> u32 {
+    if prefix == 0 || prefix > 4 || b.high > 32 || b.code.len() > 128 { return NIL }
+    let i = prefix
+    let size: u32 = 0
+    let name = NIL
+    let calls = false
+    let words: [u32; 128] = [0; 128]
+    let map: [u8; 128] = [255; 128]
+    while i < b.code.len() {
+        map[i] = size.to_u8()
+        let ins = b.code[i]
+        i += 1
+        let op = ins & 127
+        let a = (ins >> 8) & 255
+        let y = (ins >> 16) & 255
+        let z = ins >> 24
+        if ins & 128 != 0 {
+            if i + 3 > b.code.len() { return NIL }
+            a = b.code[i]
+            y = b.code[i+1]
+            z = b.code[i+2]
+            i += 3
+        }
+        let k = op
+        if op == JFCMP { k = Q_CMP + (ins >> 24) }
+        if !scalar_reg(a, b.high) { return NIL }
+        if op == JFCMP || op == JMP {
+            if y < b.origin + i || y >= b.origin + b.code.len().to_u32() { return NIL }
+            y -= b.origin
+            if op == JFCMP {
+                if z > 255 || (z < 128 && !scalar_reg(z, b.high)) { return NIL }
+            }
+        } else if op == TOP || op == SCOPED {
+            let code = name_code(op, y, z)
+            if code == NIL || (name != NIL && code != name) { return NIL }
+            name = code
+            k = TOP
+            y = 0
+            z = 0
+        } else if op == BARE_CALL {
+            if z != prefix || y >= b.high || y + 2 + z > b.high || !scalar_reg(y, b.high) { return NIL }
+            calls = true
+        } else if op == LOAD {
+            y |= z << 8
+            z = 0
+            if y < b.const_base || y - b.const_base >= b.values.len() { return NIL }
+            let v = b.values[y - b.const_base]
+            if v.is_undefined() { k = Q_STOP; y = 0 }
+            else if v.is_int() && v.ix() < 256 { y = v.ix() }
+            else { return NIL }
+        } else if op == MOV {
+            if !scalar_reg(y, b.high) { return NIL }
+        } else if op >= BIN && op <= BIN + 11 {
+            if op == BIN + 3 || op == BIN + 5 || op == BIN + 8 { return NIL }
+            if !scalar_reg(y, b.high) || z > 255 || (z < 128 && !scalar_reg(z, b.high)) { return NIL }
+        } else if op != RET { return NIL }
+        words[size] = k | (a << 8) | (y << 16) | (z << 24)
+        size += 1
+    }
+    if !calls || name == NIL { return NIL }
+    for j in 0u32..size {
+        let w = words[j]
+        let op = w & 255
+        if op == JMP || (op >= Q_CMP + 12 && op <= Q_CMP + 19) {
+            let dest = map[(w >> 16) & 255]
+            if dest == 255 { return NIL }
+            words[j] = (w & 0xFF00_FFFF) | (dest.to_u32() << 16)
+        }
+    }
+    for j in 0u32..size { b.code.push(words[j]) }
+    name
+}
+
+@inline(never)
+priv fn scalar_call(mut rt: Runtime, f: Value, number: u32, args: u32, argc: u32) -> Value fails { Throw } {
+    let info = rt.funcs[number]
+    if rt.top >= rt.max_stack || argc != info.prefix || rt.terminated { return EMPTY }
+    let env = rt.hidden(f, 1)
+    let at = name_slot(rt, env, info.unit, info.self_name, false)
+    if at == 0 || rt.heap[at] != f.bits { return EMPTY }
+    for i in 0u32..argc { if !rt.stack[args + i].is_int() { return EMPTY } }
+    let room = std.num.min(rt.max_stack.to_u64() - rt.top.to_u64(), Q_SPACE.to_u64())
+    let frames = 16384 - rt.frames.len()
+    let limit = std.num.min(room, frames * info.regs.to_u64()).to_u32()
+    if limit < info.regs { return EMPTY }
+    let result = scalar_run(rt.code[info.scalar..info.end], rt.stack[args..args + argc], info.regs,
+                            limit, rt.deadline_ns, mut rt.fuel)
+    if result.is_empty() {
+        // Don't repeatedly speculate down the same overflowing subtree.
+        rt.funcs[number].scalar = 0
+        rt.poll()?
+    }
+    result
+}
+
+/// All intermediate values are int32 or a distinguished closure marker.
+/// Widen arithmetic before narrowing. Check time every 256 calls just as
+/// in dispatch. No allocation, GC or recursion on the native stack.
+@inline(never)
+@overflow(wrap)
+priv fn scalar_run(code: [u32], args: [Value], stride: u32, limit: u32, deadline: u64, mut fuel: i32) -> Value {
+    let slots: [i64; 1024] = [0; 1024]
+    for i in 0..args.len() { slots[5 + i] = args[i].as_int().to_i64() }
+    let base: u32 = 0
+    let pc: u32 = 0
+    while pc < code.len() {
+        let ins = code[pc]
+        pc += 1
+        let op = ins & 255
+        let a = base + ((ins >> 8) & 255)
+        let b = (ins >> 16) & 255
+        let c = ins >> 24
+        if op >= BIN && op <= BIN + 11 {
+            let x = slots[base + b]
+            let y = if c >= 128 { (c - 128).to_i64() } else { slots[base + c] }
+            if x == Q_FUNCTION || y == Q_FUNCTION { return EMPTY }
+            let v = match op {
+                2 => x + y
+                3 => x - y
+                4 => {
+                    let p = x * y
+                    if p == 0 && (x | y) < 0 { return EMPTY }
+                    p
+                }
+                6 => {
+                    if y == 0 { return EMPTY }
+                    let r = x % y
+                    if x < 0 && r == 0 { return EMPTY }
+                    r
+                }
+                8 => (x.to_u32() << (y.to_u32() & 31)).to_i32().to_i64()
+                9 => x >> (y & 31)
+                11 => x & y
+                12 => x | y
+                _ => x ^ y
+            }
+            if v.to_i32().to_i64() != v { return EMPTY }
+            slots[a] = v
+        } else if op >= Q_CMP + 12 && op <= Q_CMP + 19 {
+            let x = slots[a]
+            let y = if c >= 128 { (c - 128).to_i64() } else { slots[base + c] }
+            if x == Q_FUNCTION || y == Q_FUNCTION { return EMPTY }
+            let take = match op {
+                76 | 78 => x == y
+                77 | 79 => x != y
+                80 => x < y
+                81 => x <= y
+                82 => x > y
+                _ => x >= y
+            }
+            if !take { pc = b }
+        } else {
+            match op {
+                TOP => { slots[a] = Q_FUNCTION }
+                MOV => { slots[a] = slots[base + b] }
+                LOAD => { slots[a] = b.to_i64() }
+                JMP => { pc = b }
+                BARE_CALL => {
+                    if slots[base + b] != Q_FUNCTION || base + 2 * stride > limit { return EMPTY }
+                    fuel -= 1
+                    if fuel <= 0 {
+                        if deadline != 0 && std.perf.now_ns() >= deadline { return EMPTY }
+                        fuel = 256
+                    }
+                    let child = base + stride
+                    slots[child + 1] = pc.to_i64()
+                    for i in 0u32..c { slots[child + 5 + i] = slots[base + b + 2 + i] }
+                    base = child
+                    pc = 0
+                }
+                RET => {
+                    let v = slots[a]
+                    if base == 0 {
+                        if v == Q_FUNCTION { return EMPTY }
+                        return Value.int(v.to_i32())
+                    }
+                    pc = slots[base + 1].to_u32()
+                    base -= stride
+                    let dest = (code[pc - 1] >> 8) & 255
+                    slots[base + dest] = v
+                }
+                _ => { return EMPTY }
+            }
+        }
+    }
+    EMPTY
+}

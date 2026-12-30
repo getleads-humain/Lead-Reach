@@ -1,0 +1,200 @@
+namespace print
+
+/// Physical dimensions and insets in CSS pixels. Scale changes the layout
+/// viewport, never the sheet, margins or the furniture in the margins.
+@derive(Copy)
+pub struct Paper {
+    pub w: f32 = 816.0
+    pub h: f32 = 1056.0
+    pub margin: base.Edges = base.Edges { t:38.4,r:38.4,b:38.4,l:38.4 }
+    pub scale: f32 = 1.0
+}
+pub fn Paper.viewport(p: Paper) -> base.Size {
+    base.Size { w:(p.w-p.margin.l-p.margin.r)/p.scale, h:(p.h-p.margin.t-p.margin.b)/p.scale }
+}
+
+priv fn length(s: str, whole: f32) -> Option<f32> {
+    let i: u64 = 0
+    while i < s.len() && ((s.byte(i) >= '0' && s.byte(i) <= '9') || s.byte(i) is '.' | '+') { i += 1 }
+    let n = (std.num.parse_f64(s[..i]) ?? return .None).to_f32()
+    let k: f32 = match s[i..] {
+        "in" => 96.0, "mm" => 96.0/25.4, "cm" => 96.0/2.54, "q" => 96.0/101.6
+        "pt" => 96.0/72.0, "pc" | "em" | "rem" => 16.0, "px" | "" => 1.0
+        "%" => whole/100.0, _ => return .None
+    }
+    if n*k >= 0.0 && n*k <= 19200.0 { .Some(n*k) } else { .None }
+}
+priv fn parts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let normal = std.text.ascii_lower_str(s).replace("\t"," ").replace("\r"," ").replace("\n"," ")
+    for piece in normal.split(" ") { if !piece.is_empty() { out.push(piece.clone()) } }
+    out
+}
+priv fn dimensions(mut p: Paper, s: str) -> bool {
+    let a = parts(s)
+    let landscape = a.contains("landscape")
+    let portrait = a.contains("portrait")
+    a.retain { v => v != "landscape" && v != "portrait" }
+    if a.len() > 2 || (a.is_empty() && !landscape && !portrait) { return false }
+    if !a.is_empty() {
+        let mm: (f32,f32) = match a[0] {
+            "a0" => (841.0,1189.0), "a1" => (594.0,841.0), "a2" => (420.0,594.0)
+            "a3" => (297.0,420.0), "a4" => (210.0,297.0), "a5" => (148.0,210.0), "a6" => (105.0,148.0)
+            "b4" => (250.0,353.0), "b5" => (176.0,250.0), "jis-b4" => (257.0,364.0), "jis-b5" => (182.0,257.0)
+            "letter" => (215.9,279.4), "legal" => (215.9,355.6), "ledger" => (431.8,279.4)
+            "tabloid" => (279.4,431.8), "executive" => (184.15,266.7)
+            "auto" => (0.0,0.0)
+            _ => (-1.0,-1.0)
+        }
+        if mm.0 > 0.0 { p.w = mm.0*96.0/25.4; p.h = mm.1*96.0/25.4 }
+        if mm.0 < 0.0 {
+            let w = length(a[0],0.0) ?? return false
+            let h = length(a[a.len()-1],0.0) ?? return false
+            if w < 1.0 || h < 1.0 { return false }
+            p.w = w; p.h = h
+        }
+    }
+    if (landscape && p.w < p.h) || (portrait && p.w > p.h) {
+        let w = p.w; p.w = p.h; p.h = w
+    }
+    true
+}
+priv fn margins(mut p: Paper, s: str) -> bool {
+    let v = parts(s)
+    let n = v.len()
+    if n == 0 || n > 4 { return false }
+    let t = length(v[0],p.h) ?? return false
+    let r = length(v[1%n],p.w) ?? return false
+    let b = length(v[2%n],p.h) ?? return false
+    let l = length(v[if n == 4 { 3 } else { 1%n }],p.w) ?? return false
+    p.margin = base.Edges { t,r,b,l }
+    true
+}
+priv struct Descriptor { name: str, value: str, important: bool }
+
+/// AtRule is a flat list, so recover the enclosing media/supports conditions
+/// from the CSS tokens only for sheets that actually contain a page rule.
+priv fn collect(s: css.Src, a: u32, stop: u32, media: css.Media, depth: u32, mut out: Vec<Descriptor>, mut boxes: Vec<MarginRule>) {
+    if depth > 24 { return }
+    let i = a
+    while i < stop {
+        let start = i
+        i = css.skip_one(s,i,stop)
+        if !(s.toks[start].kind is .At) { continue }
+        let name = std.text.ascii_lower_str(css.tok_text(s,start))
+        let empty = true
+        while i < stop && !(s.toks[i].kind is .Semi | .LBrace) {
+            if !(s.toks[i].kind is .Ws) { empty = false }
+            i = css.skip_one(s,i,stop)
+        }
+        if i >= stop || !(s.toks[i].kind is .LBrace) { continue }
+        let begin = i+1
+        let prelude: view str = s.text[s.toks[start].to..s.toks[i].from]
+        i = css.skip_one(s,i,stop)
+        let end = if s.toks[i-1].kind is .RBrace { i-1 } else { i }
+        if name == "page" {
+            let selector: u8 = if empty { 0 } else {
+                match std.text.ascii_lower_str(prelude.trim()) {
+                    ":left" => 1, ":right" => 2, ":first" => 3, _ => continue
+                }
+            }
+            descriptors(s,begin,end,mut out,selector,mut boxes)
+        } else if name == "layer" || (name == "media" && css.media_matches(media,prelude)) || (name == "supports" && css.supports(prelude)) {
+            collect(s,begin,end,media,depth+1,mut out,mut boxes)
+        }
+    }
+}
+
+priv fn descriptors(s: css.Src, a: u32, stop: u32, mut out: Vec<Descriptor>, selector: u8, mut boxes: Vec<MarginRule>) {
+    let i = a
+    while i < stop && out.len() < 16384 {
+        if s.toks[i].kind is .Ws | .Semi { i += 1; continue }
+        let start = i
+        while i < stop && !(s.toks[i].kind is .Semi | .LBrace) { i = css.skip_one(s,i,stop) }
+        if i < stop && s.toks[i].kind is .LBrace {
+            let brace = i
+            i = css.skip_one(s,i,stop)
+            if s.toks[i-1].kind is .RBrace { margin_rule(s,start,brace,i-1,selector,mut boxes) }
+            continue
+        }
+        if selector != 0 || !(s.toks[start].kind is .Ident) { continue }
+        let name = std.text.ascii_lower_str(css.tok_text(s,start))
+        let j = start+1
+        while j < i && s.toks[j].kind is .Ws { j += 1 }
+        if j >= i || !(s.toks[j].kind is .Colon) || i-j > 32 { continue }
+        let value = ""
+        let important = false
+        for k in j+1..i {
+            if s.toks[k].kind is .Ws { continue }
+            if s.toks[k].kind is .Delim && s.toks[k].ch == '!' { important = true; continue }
+            if important && std.text.ascii_lower_str(css.tok_text(s,k)) == "important" { continue }
+            if !value.is_empty() { value.push(" ") }
+            value.push(css.tok_text(s,k))
+        }
+        out.push(Descriptor { name:move name,value:std.text.ascii_lower_str(value),important })
+    }
+}
+
+pub fn paper(size: str, margin: str, landscape: bool, scale: f32, sheets: [css.Sheet]) -> Option<Paper> {
+    let setup = page_setup(size,margin,landscape,scale,sheets)?
+    .Some(setup.0)
+}
+
+pub fn page_setup(size: str, margin: str, landscape: bool, scale: f32, sheets: [css.Sheet]) -> Option<(Paper,Vec<MarginRule>)> {
+    let boxes: Vec<MarginRule> = []
+    let p = Paper { scale }
+    if !(scale > 0.01 && scale < 100.0) || size.len() > 256 || margin.len() > 256 || !dimensions(mut p,size) { return .None }
+    if landscape { let _ = dimensions(mut p,"landscape") }
+    let media = css.Media { print:true,width:p.w,height:p.h }
+    let declarations: Vec<Descriptor> = []
+    for i in 0..sheets.len() {
+        let sheet = sheets[i]
+        if sheet.tree.is_some() { continue }
+        let held = if sheet.same == css.OWN_RULES { i } else { sheet.same.to_u64() }
+        if held >= sheets.len() { continue }
+        for rule in sheets[held].at_rules {
+            if rule.name == "page" {
+                let s = css.tokenize(sheets[held].source)
+                collect(s,0,s.toks.len().to_u32()-1,media,0,mut declarations,mut boxes)
+                break
+            }
+        }
+    }
+    for priority in [false,true] {
+        for d in declarations {
+            if d.important == priority && d.name == "size" { let _ = dimensions(mut p,d.value) }
+        }
+    }
+    if !margins(mut p,margin) { return .None }
+    for priority in [false,true] {
+        for d in declarations {
+            if d.important != priority { continue }
+            match d.name {
+                "margin" => { let _ = margins(mut p,d.value) }
+                "margin-left" => p.margin.l = length(d.value,p.w) ?? p.margin.l
+                "margin-right" => p.margin.r = length(d.value,p.w) ?? p.margin.r
+                "margin-top" => p.margin.t = length(d.value,p.h) ?? p.margin.t
+                "margin-bottom" => p.margin.b = length(d.value,p.h) ?? p.margin.b
+                _ => {}
+            }
+        }
+    }
+    if p.viewport().w < 1.0 || p.viewport().h < 1.0 { return .None }
+    .Some((p,move boxes))
+}
+
+priv fn ranges(s: str, count: u64) -> Option<Vec<bool>> {
+    let result = Vec.filled(count,s.is_empty())
+    if s.is_empty() { return .Some(move result) }
+    if s.len() > 4096 { return .None }
+    for part in s.split(",") {
+        let pair = part.trim().split("-")
+        if pair.len() > 2 || pair.is_empty() { return .None }
+        let lo: u64 = if pair[0].is_empty() && pair.len() == 2 { 1 } else { std.num.parse_u64(pair[0].trim()) ?? return .None }
+        let hi = if pair.len() == 1 { lo } else if pair[1].is_empty() { std.num.max(lo,count) } else { std.num.parse_u64(pair[1].trim()) ?? return .None }
+        if lo == 0 || hi < lo { return .None }
+        if lo <= count { for i in lo-1..std.num.min(hi,count) { result[i] = true } }
+    }
+    if !result.contains(true) { return .None }
+    .Some(move result)
+}

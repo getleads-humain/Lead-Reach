@@ -1,0 +1,132 @@
+namespace web
+
+pub fn Body_body(rt: js.Runtime, this: Ref) -> js.Value {
+    if this.cls == CLS_REQUEST { rt.host.slots.request.at[this.ix].body }
+    else { rt.host.slots.response.at[this.ix].body }
+}
+pub fn Body_body_used(rt: js.Runtime, this: Ref) -> bool {
+    let v = Body_body(rt,this)
+    v.is_object() && rt.host.slots.readable_stream.at[value_handle(rt,v).ix].disturbed
+}
+priv fn body_mime(rt: js.Runtime, r: Ref) -> str {
+    let v = if r.cls == CLS_REQUEST { rt.host.slots.request.at[r.ix].headers } else { rt.host.slots.response.at[r.ix].headers }
+    let h = value_handle(rt,v)
+    fetch_mime(rt.host.slots.headers.at[h.ix].list) ?? ""
+}
+
+priv fn body_response(rt: js.Runtime, i: u32) -> u64 {
+    if !rt.host.observe { return 0 }
+    if rt.host.slots.readable_stream.at[i].response_epoch == rt.host.observation { rt.host.slots.readable_stream.at[i].response_id } else { 0 }
+}
+
+priv fn body_value(mut rt: js.Runtime, kind: u32, mime: str, move b: Vec<u8>, response: u64 = 0) -> js.Value fails { js.Throw } {
+    match kind {
+        0 => {
+            let v = rt.str(fetch_utf8(b))
+            if response != 0 { rt.tag_response(v, response) }
+            v
+        }
+        1 => rt.read_json_bytes(b, response) catch { js.Throw { v } => {
+            let said = error_message(mut rt, v)
+            fail rt.syntax_error("Failed to execute 'json' on 'Response': $said")
+        } }
+        2 | 3 => rt.bytes_object(move b,kind == 3)?
+        4 => {
+            let h = add_blob(mut rt,Blob { data:move b,mime:base.own(mime) })
+            wrap_blob(mut rt,h)
+        }
+        _ => form_parse(mut rt,b,mime)?
+    }
+}
+
+priv fn body_next(mut rt: js.Runtime, stream: js.Value, p: js.Value, kind: js.Value, mime: js.Value) fails { js.Throw } {
+    let result = internal_read(mut rt,stream,js.UNDEFINED,1)?
+    let ok = stream_native(mut rt,6,[stream,p,kind,mime])
+    let no = stream_native(mut rt,7,[stream,p])
+    let _ = rt.then(result,ok,no)
+}
+
+priv fn body_step(mut rt: js.Runtime, callback: js.Value, stream: js.Value, arg: js.Value, err: bool) {
+    let p = rt.hidden(callback,3)
+    let i = value_handle(rt,stream).ix
+    if err { rt.host.slots.readable_stream.at[i].collected = []; rt.reject(p,arg); return }
+    let kind = rt.hidden(callback,4)
+    let mime = rt.hidden(callback,5)
+    try {
+        if rt.get(arg,js.sym.DONE)? == js.TRUE {
+            let b = std.mem.replace(mut rt.host.slots.readable_stream.at[i].collected,[])
+            let text = rt.to_utf8(mime)
+            let id = body_response(rt, i)
+            let result = body_value(mut rt,kind.ix(),text,move b,id)?
+            rt.resolve(p,result)
+        } else {
+            let chunk = rt.get(arg,js.sym.VALUE)?
+            if rt.class_of(chunk) != js.CLASS_TYPED_ARRAY || rt.hidden(chunk,3).ix() != 1 { fail rt.type_error("Expected a Uint8Array chunk") }
+            let bytes = source_bytes(mut rt,chunk)?
+            if bytes.len() + rt.host.slots.readable_stream.at[i].collected.len() > rt.heap_limit { fail rt.range_error("Body too large") }
+            rt.host.slots.readable_stream.at[i].collected.append_move(move bytes)
+            body_next(mut rt,stream,p,kind,mime)?
+        }
+    } catch { js.Throw { v } => { rt.host.slots.readable_stream.at[i].collected = []; rt.reject(p,v) } }
+}
+
+priv fn consume_body(mut rt: js.Runtime, r: Ref, kind: u32) -> js.Value fails { js.Throw } {
+    let body = Body_body(rt,r)
+    if body.is_object() {
+        let i = value_handle(rt,body).ix
+        if rt.host.slots.readable_stream.at[i].aborted {
+            let reason = rt.host.slots.readable_stream.at[i].failure
+            if !reason.is_empty() { fail js.Throw { v:reason } }
+        }
+    }
+    if body_unusable(rt,body) { fail rt.type_error("body stream already read") }
+    let mime = if kind is 4 | 5 { body_mime(rt,r) } else { "" }
+    if body.is_nullish() {
+        let v = body_value(mut rt,kind,mime,[])?
+        return fetch_ok(mut rt,v)
+    }
+    let h = value_handle(rt,body)
+    let _ = acquire_reader(mut rt,h,false)?
+    let p = rt.new_promise()
+    // A native network stream with an empty queue has no outstanding
+    // script-visible chunks. Keep the reader lock, but consume incoming
+    // buffers directly rather than allocating a view and jobs per packet.
+    if rt.host.slots.readable_stream.at[h.ix].net_id != 0 && !rt.host.slots.readable_stream.at[h.ix].ended && !read_available(rt.host.slots.readable_stream.at[h.ix]) {
+        rt.host.slots.readable_stream.at[h.ix].consumer = p
+        rt.host.slots.readable_stream.at[h.ix].consume_kind = kind
+        rt.host.slots.readable_stream.at[h.ix].consume_mime = move mime
+        rt.host.slots.readable_stream.at[h.ix].disturbed = true
+        return p
+    }
+    let content_type = rt.str(mime)
+    body_next(mut rt,body,p,js.Value.raw(kind.to_u64()),content_type)?
+    p
+}
+
+pub fn Body_text(mut rt: js.Runtime, this: Ref) -> js.Value fails { js.Throw } { consume_body(mut rt,this,0)? }
+pub fn Body_json(mut rt: js.Runtime, this: Ref) -> js.Value fails { js.Throw } { consume_body(mut rt,this,1)? }
+pub fn Body_array_buffer(mut rt: js.Runtime, this: Ref) -> js.Value fails { js.Throw } { consume_body(mut rt,this,2)? }
+pub fn Body_bytes(mut rt: js.Runtime, this: Ref) -> js.Value fails { js.Throw } { consume_body(mut rt,this,3)? }
+pub fn Body_blob(mut rt: js.Runtime, this: Ref) -> js.Value fails { js.Throw } { consume_body(mut rt,this,4)? }
+pub fn Body_form_data(mut rt: js.Runtime, this: Ref) -> js.Value fails { js.Throw } { consume_body(mut rt,this,5)? }
+
+priv fn consume_packet(mut rt: js.Runtime, h: Handle, move chunk: Vec<u8>, last: bool) fails { js.Throw } {
+    let i = h.ix
+    if chunk.len() > rt.heap_limit.saturating_sub(rt.host.slots.readable_stream.at[i].collected.len()) {
+        fail rt.range_error("Body too large")
+    }
+    if !chunk.is_empty() {
+        rt.charge(chunk.len())
+        rt.host.slots.readable_stream.at[i].collected.append_move(move chunk)
+    }
+    if !last { return }
+    let p = rt.host.slots.readable_stream.at[i].consumer
+    rt.host.slots.readable_stream.at[i].consumer = js.UNDEFINED
+    let kind = rt.host.slots.readable_stream.at[i].consume_kind
+    let mime = std.mem.take(mut rt.host.slots.readable_stream.at[i].consume_mime)
+    let bytes = std.mem.take(mut rt.host.slots.readable_stream.at[i].collected)
+    read_close(mut rt,h)?
+    let id = body_response(rt, i)
+    let result = body_value(mut rt,kind,mime,move bytes,id) catch { js.Throw { v } => { rt.reject(p,v); return } }
+    rt.resolve(p,result)
+}

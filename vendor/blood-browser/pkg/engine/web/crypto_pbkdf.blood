@@ -1,0 +1,177 @@
+namespace web
+
+/// PBKDF2 follows RFC 8018 section 5.2, as in Blood std/crypto/pbkdf2.
+/// Run bounded slices so a long KDF cannot monopolize a page turn. The
+/// password stays in its CryptoKey, rooted by the scheduled native job.
+/// Salt and derived-key parameters must be snapshots, not caller objects.
+priv struct Derivation {
+    name: str = ""
+    hash: str = ""
+    extractable: bool = false
+    usages: Vec<KeyUsage> = []
+}
+
+priv struct PbkdfJob {
+    hash:str
+    salt:Vec<u8>
+    rounds:u32
+    output:Derivation
+    length:u64
+    at:u64 = 0
+    round:u32 = 0
+    block:u32 = 1
+    u:[u8;64] = [0;64]
+    bytes:Vec<u8>
+}
+
+priv fn finish_derivation(mut rt:js.Runtime, out:Derivation, move bytes:Vec<u8>) -> js.Value fails { js.Throw } {
+    if out.name.is_empty() { return rt.bytes_object(move bytes,false)? }
+    let alg = rt.new_object()
+    if out.hash != "" { win_text(mut rt,alg,"hash",out.hash) }
+    raw_key(mut rt,alg,out.name.clone(),move bytes,out.extractable,out.usages)?
+}
+
+priv fn begin_pbkdf(mut rt:js.Runtime, alg:js.Value, key:Handle, length:u64, move output:Derivation) -> js.Value fails { js.Throw } {
+    let hash = key_hash(mut rt,alg)?
+    let salt = crypto_bytes(mut rt,rt.get_str(alg,"salt")?)?
+    let n = rt.to_number(rt.get_str(alg,"iterations")?)?
+    if !n.is_finite() || n < 0.0 || n >= 4294967296.0 { fail rt.type_error("Invalid iterations") }
+    let rounds = n.to_u32()
+    let width = crypto_hash_length(hash)
+    let blocks = (std.num.max(length,1)-1)/width+1
+    if rounds == 0 || length > 65536 || rounds.to_u64()*blocks > 1000000 {
+        fail win_error(mut rt,"OperationError","PBKDF2 work limit")
+    }
+    if length == 0 { return finish_derivation(mut rt,output,[])? }
+    // A block starts with PRF(salt || INT(i)). Bound the byte cost as
+    // well as the number of invocations when deriving many blocks.
+    if salt.len()*blocks > 67108864 { fail win_error(mut rt,"OperationError","PBKDF2 salt work limit") }
+    if rounds.to_u64()*blocks <= 1024 && hash != "SHA-384" {
+        let secret: [u8] = rt.host.slots.crypto_key.at[key.ix].bytes
+        let bytes = match hash {
+            "SHA-1" => std.crypto.pbkdf2_hmac_sha1(secret,salt,rounds,length) ?? []
+            "SHA-256" => std.crypto.pbkdf2_hmac_sha256(secret,salt,rounds,length) ?? []
+            _ => std.crypto.pbkdf2_hmac_sha512(secret,salt,rounds,length) ?? []
+        }
+        if bytes.len() != length { fail win_error(mut rt,"OperationError","Key derivation failed") }
+        return finish_derivation(mut rt,output,move bytes)?
+    }
+    if rt.host.platform.realm.pbkdf.len() >= 128 || rt.host.platform.realm.pbkdf_bytes+salt.len()+length > 16777216 {
+        fail win_error(mut rt,"OperationError","Too many pending derivations")
+    }
+    let id = rt.host.platform.realm.pbkdf_id
+    rt.host.platform.realm.pbkdf_id = id.wrapping_add(1)
+    if rt.host.platform.realm.pbkdf.contains(id) { fail win_error(mut rt,"OperationError","Derivation queue full") }
+    rt.host.platform.realm.pbkdf_bytes += salt.len()+length
+    salt.append_copy([0,0,0,0])
+    let job = PbkdfJob { hash:move hash,salt:move salt,rounds,output:move output,length,bytes:Vec.filled(length,0) }
+    rt.host.platform.realm.pbkdf.insert(id,move job)
+    let p = rt.new_promise()
+    let k = wrap_crypto_key(mut rt,key)
+    win_job(mut rt,10,[p,k,js.Value.uint(id.to_u64())],0)
+    p
+}
+
+priv fn pbkdf_step(mut rt:js.Runtime, f:js.Value) {
+    let p = rt.hidden(f,2)
+    let key = rt.hidden(f,3)
+    let token = rt.hidden(f,4)
+    let id = token.as_num().to_u32()
+    let job = match move rt.host.platform.realm.pbkdf.remove(id) { .Some(j) => move j, .None => return }
+    let k = unwrap(rt,key)
+    let stop = deadline_in(5)
+    let until = if rt.deadline_ns == 0 { stop } else { std.num.min(stop,rt.deadline_ns) }
+    let secret: [u8] = rt.host.slots.crypto_key.at[k.ix].bytes
+    match job.hash {
+        "SHA-1" => pbkdf_1(mut job,secret,until)
+        "SHA-256" => pbkdf_256(mut job,secret,until)
+        "SHA-384" => pbkdf_384(mut job,secret,until)
+        _ => pbkdf_512(mut job,secret,until)
+    }
+    if job.at < job.length {
+        rt.host.platform.realm.pbkdf.insert(id,move job)
+        win_job(mut rt,10,[p,key,token],0)
+        return
+    }
+    rt.host.platform.realm.pbkdf_bytes -= job.salt.len()-4+job.length
+    std.mem.volatile_zero(mut job.u)
+    std.crypto.Wipe.wipe_in_place(mut job.salt)
+    let bytes = std.mem.take(mut job.bytes)
+    let v = finish_derivation(mut rt,job.output,move bytes) catch { js.Throw { v } => { rt.reject(p,v);return } }
+    rt.resolve(p,v)
+}
+
+priv fn absorb_pbkdf(mut j:PbkdfJob, width:u64) {
+    let n = std.num.min(j.length-j.at,width)
+    for i in 0..n { j.bytes[j.at+i] ^= j.u[i] }
+    j.round += 1
+    if j.round == j.rounds { j.round = 0; j.block += 1; j.at += n }
+}
+
+priv fn pbkdf_1(mut j:PbkdfJob, secret:[u8], until:u64) {
+    let shortened: [u8;20] = [0;20]
+    defer std.mem.volatile_zero(mut shortened)
+    if secret.len() > 64 { shortened = std.crypto.sha1(secret) }
+    let next: [u8;20] = [0;20]
+    defer std.mem.volatile_zero(mut next)
+    for step in 0..4096 {
+        if j.round == 0 {
+            let at = j.salt.len()-4
+            std.bytes.store_u32_be_slice(mut j.salt,at,j.block)
+        }
+        let input: [u8] = if j.round == 0 { j.salt.view_of() } else { j.u[0..20] }
+        if secret.len() > 64 { std.crypto.hmac_sha1_into(shortened,input,mut next) }
+        else { std.crypto.hmac_sha1_into(secret,input,mut next) }
+        for i in 0..20 { j.u[i]=next[i] }
+        absorb_pbkdf(mut j,20)
+        if j.at == j.length || (step%32 == 0 && now() >= until) { return }
+    }
+}
+
+priv fn pbkdf_256(mut j:PbkdfJob, secret:[u8], until:u64) {
+    let base = std.crypto.HmacSha256.new(secret)
+    defer base.wipe()
+    for step in 0..4096 {
+        let mac = base.fork()
+        if j.round == 0 {
+            let at = j.salt.len()-4
+            std.bytes.store_u32_be_slice(mut j.salt,at,j.block)
+            mac.update(j.salt)
+        } else { mac.update(j.u[0..32]) }
+        mac.finish_into_wipe(mut j.u)
+        absorb_pbkdf(mut j,32)
+        if j.at == j.length || (step%32 == 0 && now() >= until) { return }
+    }
+}
+
+priv fn pbkdf_384(mut j:PbkdfJob, secret:[u8], until:u64) {
+    let base = std.crypto.HmacSha384.new(secret)
+    defer base.wipe()
+    for step in 0..4096 {
+        let mac = base.fork()
+        if j.round == 0 {
+            let at = j.salt.len()-4
+            std.bytes.store_u32_be_slice(mut j.salt,at,j.block)
+            mac.update(j.salt)
+        } else { mac.update(j.u[0..48]) }
+        mac.finish_into_wipe(mut j.u)
+        absorb_pbkdf(mut j,48)
+        if j.at == j.length || (step%32 == 0 && now() >= until) { return }
+    }
+}
+
+priv fn pbkdf_512(mut j:PbkdfJob, secret:[u8], until:u64) {
+    let base = std.crypto.HmacSha512.new(secret)
+    defer base.wipe()
+    for step in 0..4096 {
+        let mac = base.fork()
+        if j.round == 0 {
+            let at = j.salt.len()-4
+            std.bytes.store_u32_be_slice(mut j.salt,at,j.block)
+            mac.update(j.salt)
+        } else { mac.update(j.u[0..64]) }
+        mac.finish_into_wipe(mut j.u)
+        absorb_pbkdf(mut j,64)
+        if j.at == j.length || (step%32 == 0 && now() >= until) { return }
+    }
+}

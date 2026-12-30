@@ -1,0 +1,140 @@
+namespace raster
+
+priv fn ref_box_pass(src: [f32], mut dst: [f32], r: u64) {
+    let n = src.len()
+    let k = 1.0 / (2.0 * r.to_f32() + 1.0)
+    let sum: f64 = 0.0
+    for j in 0..std.num.min(n, r) { sum += src[j].to_f64() }
+    for i in 0..n {
+        if i + r < n { sum += src[i + r].to_f64() }
+        if i > r { sum -= src[i - r - 1].to_f64() }
+        dst[i] = sum.to_f32() * k
+    }
+}
+
+priv fn ref_line(mut g: Blur, mut d: [u8], at: u64, step: u64) {
+    let n = g.src.len()
+    for i in 0..n { g.src[i] = d[at + i * step].to_f32() }
+    if g.weights.is_empty() {
+        for j in 0..3 {
+            let r = if j < g.wide { g.r + 1 } else { g.r }
+            ref_box_pass(g.src, mut g.tmp, r)
+            std.mem.swap(mut g.src, mut g.tmp)
+        }
+        for i in 0..n { d[at + i * step] = (g.src[i] + 0.5).to_u8() }
+    } else {
+        for i in 0..n {
+            let v = g.src[i] * g.weights[0]
+            for j in 1..=g.r {
+                if i >= j { v += g.src[i - j] * g.weights[j] }
+                if i + j < n { v += g.src[i + j] * g.weights[j] }
+            }
+            d[at + i * step] = (v + 0.5).to_u8()
+        }
+    }
+}
+
+priv fn blur_region_ref(mut d: [u8], w: u64, h: u64, channels: u64, sx: f32, sy: f32, active: (u64, u64, u64, u64)) {
+    let stride = w * channels
+    let rx = spread_of(sx).to_u64()
+    let ry = spread_of(sy).to_u64()
+    let l = if active.0 > rx { active.0 - rx } else { 0 }
+    let r = std.num.min(w, active.2 + rx)
+    let t = if active.1 > ry { active.1 - ry } else { 0 }
+    let b = std.num.min(h, active.3 + ry)
+    if sx > 0.0 {
+        let g = blur_plan(r - l, sx)
+        for y in active.1..active.3 {
+            for ch in 0..channels { ref_line(mut g, mut d, y * stride + l * channels + ch, channels) }
+        }
+    }
+    if sy > 0.0 {
+        let g = blur_plan(b - t, sy)
+        for x in l * channels..r * channels { ref_line(mut g, mut d, t * stride + x, stride) }
+    }
+}
+
+priv fn fill_noise_bytes(mut d: [u8], seed: u32) {
+    let x = seed
+    for i in 0..d.len() {
+        x = x.wrapping_mul(1664525).wrapping_add(1013904223)
+        d[i] = (x >> 24).to_u8()
+    }
+}
+
+test "strip vertical and 4-channel horizontal blur match reference byte for byte" {
+    let dims = [(1u64, 1u64), (7, 5), (15, 3), (16, 17), (17, 64), (31, 9), (32, 33), (33, 2), (63, 41), (129, 48)]
+    let sigmas = [(0.0f32, 1.4f32), (1.4, 0.0), (1.5, 1.99), (2.0, 2.0), (3.8, 6.0), (10.2, 0.5), (0.0, 23.0)]
+    let seed: u32 = 0x51A7BEEF
+    for ch in [1u64, 4] {
+        for dim in dims {
+            let src = Vec.zeroed_u8(dim.0 * dim.1 * ch)
+            seed = seed.wrapping_add(17)
+            fill_noise_bytes(mut src, seed)
+            for s in sigmas {
+                let got = src.clone()
+                let ref_buf = src.clone()
+                blur_region(mut got, dim.0, dim.1, ch, s.0, s.1, (0, 0, dim.0, dim.1))
+                blur_region_ref(mut ref_buf, dim.0, dim.1, ch, s.0, s.1, (0, 0, dim.0, dim.1))
+                assert got == ref_buf
+            }
+        }
+    }
+}
+
+test "strip blur matches reference on cropped active regions" {
+    let w: u64 = 137
+    let h: u64 = 91
+    for ch in [1u64, 4] {
+        let src = Vec.zeroed_u8(w * h * ch)
+        fill_noise_bytes(mut src, 0xCAFEBABE + ch.to_u32())
+        let active = (19u64, 11u64, 86u64, 73u64)
+        for s in [(1.5f32, 1.5f32), (5.5, 12.0), (18.0, 2.0)] {
+            let got = src.clone()
+            let ref_buf = src.clone()
+            blur_region(mut got, w, h, ch, s.0, s.1, active)
+            blur_region_ref(mut ref_buf, w, h, ch, s.0, s.1, active)
+            assert got == ref_buf
+        }
+    }
+}
+
+test "strip blur matches reference across the 16384 length cutoff on both axes" {
+    for n in [16384u64, 16385] {
+        // Horizontal 4-channel row (use_row_4 true at 16384, fallback to g.line at 16385).
+        let h_src = Vec.zeroed_u8(n * 4)
+        fill_noise_bytes(mut h_src, 0x11223344 + n.to_u32())
+        let h_got = h_src.clone()
+        let h_ref = h_src.clone()
+        blur_region(mut h_got, n, 1, 4, 3.0, 0.0, (0, 0, n, 1))
+        blur_region_ref(mut h_ref, n, 1, 4, 3.0, 0.0, (0, 0, n, 1))
+        assert h_got == h_ref
+
+        // Vertical 16-byte strip (exact multiple of 16, plus fallback to g.line at 16385).
+        let v_src = Vec.zeroed_u8(4 * n * 4)
+        fill_noise_bytes(mut v_src, 0x55667788 + n.to_u32())
+        let v_got = v_src.clone()
+        let v_ref = v_src.clone()
+        blur_region(mut v_got, 4, n, 4, 0.0, 3.0, (0, 0, 4, n))
+        blur_region_ref(mut v_ref, 4, n, 4, 0.0, 3.0, (0, 0, 4, n))
+        assert v_got == v_ref
+
+        // Vertical 1-channel strip (16 bytes wide).
+        let m_src = Vec.zeroed_u8(16 * n)
+        fill_noise_bytes(mut m_src, 0x99AABBCC + n.to_u32())
+        let m_got = m_src.clone()
+        let m_ref = m_src.clone()
+        blur_region(mut m_got, 16, n, 1, 0.0, 3.0, (0, 0, 16, n))
+        blur_region_ref(mut m_ref, 16, n, 1, 0.0, 3.0, (0, 0, 16, n))
+        assert m_got == m_ref
+    }
+
+    // Vertical strip with a 4-byte tail at the cutoff (need_tail = true with use_strip = true).
+    let t_src = Vec.zeroed_u8(5 * 16384 * 4)
+    fill_noise_bytes(mut t_src, 0xDDEEFF00)
+    let t_got = t_src.clone()
+    let t_ref = t_src.clone()
+    blur_region(mut t_got, 5, 16384, 4, 0.0, 3.0, (0, 0, 5, 16384))
+    blur_region_ref(mut t_ref, 5, 16384, 4, 0.0, 3.0, (0, 0, 5, 16384))
+    assert t_got == t_ref
+}

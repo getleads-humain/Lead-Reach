@@ -1,0 +1,22 @@
+namespace layout
+
+test "opposing auto margins center a tall positioned box but overflow at inline end" {
+    for rtl in [true,false] {
+        let p = page()
+        if rtl { p.s.texts[0].direction = .Rtl }
+        let container = sized(100.0,60.0)
+        container.position = .Relative
+        let outer = add(mut p,0,move container)
+        let item = sized(140.0,110.0)
+        item.position = .Absolute
+        item.inset = [css.LenAuto.Len(.Px(0.0));4]
+        item.margin = [css.LenAuto.Auto;4]
+        let n = add(mut p,outer,move item)
+        let t = solve(p)
+        let b = t.boxes[t.of_node[n]]
+        assert b.y == -25.0 && b.margin.t == -25.0 && b.margin.b == -25.0
+        assert b.margin.l == (if rtl { -40.0 } else { 0.0 })
+        assert b.x == b.margin.l
+        assert b.margin.l + b.margin.r == -40.0
+    }
+}

@@ -1,0 +1,194 @@
+/// Events that elements from markup fire on their own. The parser and copies write attributes straight into
+/// the tree, so none of the steps for an attribute that a script sets have run for them.
+namespace web
+
+/// Look at the nodes from `first` on, which the parser or a copy just made. Gives the `<svg>` elements inside
+/// others, which hear of their own end, but not in a template or in a document without a window.
+priv fn markup_made(mut h: Host, first: u64) -> Vec<base.NodeId> {
+    let inner: Vec<base.NodeId> = []
+    if !h.o.scripts { return inner }
+    // Without a script on the page only an attribute can listen.
+    let heard = h.view.scripts.realm != NO_SLOT || h.doc.atoms.find("onload").is_some()
+    for i in first..h.doc.nodes.len() {
+        if !(h.doc.nodes[i].kind is .Element) { continue }
+        let name = h.doc.nodes[i].name
+        if name == base.atom.SLOT { h.view.scripts.slots = true }
+        if name != base.atom.DETAILS && name != base.atom.SVG { continue }
+        let n = base.NodeId { ix: i.to_u32() }
+        if h.doc.nodes[i].ns is .Svg {
+            if heard && name == base.atom.SVG && !outer_svg(h.doc, n) && in_window(h, n) { inner.push(n) }
+        } else { note_unfolded(mut h, n) }
+    }
+    inner
+}
+
+/// Neither in a template nor in a document without a window. The contents of a template get an owner of their
+/// own only when a script first asks for them.
+priv fn in_window(h: Host, n: base.NodeId) -> bool { h.doc.at(n).owner == h.doc.root && !in_template(h, n) }
+
+priv fn in_template(h: Host, n: base.NodeId) -> bool {
+    let owner = h.doc.at(n).owner
+    if owner != h.doc.root && h.doc.is_template_owner(owner) { return true }
+    template_content(h, Node_get_root_node(h.doc, n, GetRootNodeOptions { composed: true }))
+}
+
+priv fn note_unfolded(mut h: Host, n: base.NodeId) {
+    if !h.doc.is_element(n, base.atom.DETAILS) || !h.doc.has_attr(n, base.atom.OPEN) { return }
+    if in_template(h, n) {
+        let _ = h.view.scripts.template_details.insert(n.ix)
+        return
+    }
+    h.view.scripts.unfolded.push(n.ix)
+    h.schedule(.Details, n.ix, 0, false)
+}
+
+/// `setHTML` cleaned the fragment `f`: only what is left may fire events. No handler attribute is.
+priv fn sanitized_made(mut h: Host, f: base.NodeId) {
+    if !h.o.scripts { return }
+    let work: Vec<base.NodeId> = [f]
+    while (try work.pop()).ok() is .Some(root) {
+        let at = root
+        while at.is_some() {
+            note_unfolded(mut h, at)
+            let content = h.doc.nodes[at.ix].content
+            if content.is_some() { work.push(content) }
+            at = h.doc.next_in(at, root)
+        }
+    }
+}
+
+/// The document's own parser: the inner drawings hear before the document is ready.
+priv fn parser_made(mut h: Host, first: u64) {
+    for n in markup_made(mut h, first) { h.view.scripts.drawings.push(n) }
+}
+
+/// Creation order is preorder. Hold ancestors until their last descendant
+/// has ended, leaving unrelated siblings in their original order.
+priv fn closing_order(d: dom.Document, list: Vec<base.NodeId>) -> Vec<base.NodeId> {
+    let stack: Vec<base.NodeId> = []
+    let ended: Vec<base.NodeId> = []
+    for n in list {
+        while !stack.is_empty() && !d.is_inclusive_ancestor(stack[stack.len() - 1], n) {
+            if (try stack.pop()).ok() is .Some(done) { ended.push(done) }
+        }
+        stack.push(n)
+    }
+    while (try stack.pop()).ok() is .Some(done) { ended.push(done) }
+    ended
+}
+
+/// Those that have ended meanwhile. True when there were any.
+priv fn load_inner_drawings(mut p: Page) -> bool {
+    if p.host.view.scripts.drawings.is_empty() { return false }
+    let ended: Vec<base.NodeId> = []
+    let rest: Vec<base.NodeId> = []
+    for n in std.mem.take(mut p.host.view.scripts.drawings) {
+        if !p.host.view.parser.is_empty() && p.host.view.parser[0].is_open(n) { rest.push(n) } else { ended.push(n) }
+    }
+    p.host.view.scripts.drawings = move rest
+    if ended.is_empty() { return false }
+    let ordered = closing_order(p.host.doc, ended)
+    let _ = dispatch(mut p, .Drawings(move ordered))
+    true
+}
+
+/// `innerHTML` and family: inner drawings hear at once, before the markup is put anywhere.
+priv fn fragment_made(mut rt: js.Runtime, first: u64) {
+    let inner = markup_made(mut rt.host, first)
+    for n in closing_order(rt.host.doc, inner) {
+        if !hears_load(rt.host, n) { continue }
+        let r = node_target(rt.host.doc, n)
+        let _ = fire_event(mut rt, r, "load", false, false, false)
+    }
+}
+
+/// The document is about to be ready: `<details open>` from the parser that hasn't told anyone does it now.
+priv fn toggle_parsed(mut p: Page) {
+    if p.host.view.scripts.unfolded.is_empty() { return }
+    let opens = p.host.view.scripts.opens
+    // Without a script on the page only an attribute can listen.
+    let heard = p.host.view.scripts.realm != NO_SLOT || p.host.doc.atoms.find("ontoggle").is_some()
+    for ix in p.host.view.scripts.unfolded.clone() {
+        if p.host.view.retired || p.host.view.scripts.opens != opens { return }
+        p.host.cancel_callback(.Details, ix)
+        if heard { let _ = dispatch(mut p, .Callback { kind: .Details, handle: ix, stamp_ms: 0.0 }) }
+    }
+    if !heard { p.host.view.scripts.unfolded.clear() }
+}
+
+/// An `<svg>` that isn't part of another drawing.
+priv fn outer_svg(d: dom.Document, n: base.NodeId) -> bool {
+    let up = d.at(n).parent
+    up.is_none() || !(d.at(up).kind is .Element) || !(d.at(up).ns is .Svg) || d.atoms.text(d.at(up).name) == "foreignObject"
+}
+
+/// Outermost drawings hear `load` right before the window does.
+priv fn load_drawings(mut p: Page) {
+    if !p.host.o.scripts { return }
+    // Without a script on the page only an attribute can listen.
+    let onload = p.host.doc.atoms.find("onload")
+    let only = p.host.view.scripts.realm == NO_SLOT
+    if only && onload.is_none() { return }
+    let list: Vec<base.NodeId> = []
+    for i in 0..p.host.doc.nodes.len() {
+        if !(p.host.doc.nodes[i].kind is .Element) || p.host.doc.nodes[i].name != base.atom.SVG || !(p.host.doc.nodes[i].ns is .Svg) { continue }
+        let n = base.NodeId { ix: i.to_u32() }
+        if only && !(onload is .Some(a) && p.host.doc.has_attr(n, a)) { continue }
+        if outer_svg(p.host.doc, n) && connected(p.host.doc, n) { list.push(n) }
+    }
+    if !list.is_empty() { let _ = dispatch(mut p, .Drawings(move list)) }
+}
+
+/// A page can hold hundreds of icons: only those with a listener get an event.
+priv fn drawings_loaded(mut rt: js.Runtime, list: Vec<base.NodeId>) {
+    let opens = rt.host.view.scripts.opens
+    for n in list {
+        if rt.host.view.retired || rt.host.view.scripts.opens != opens { return }
+        if !connected(rt.host.doc, n) || !hears_load(rt.host, n) { continue }
+        let r = node_target(rt.host.doc, n)
+        let _ = fire_event(mut rt, r, "load", false, false, false)
+    }
+}
+
+/// A drawing's own handler or a capturing ancestor element triggers dispatch.
+/// Chrome does not start an SVG load for a document-only listener. Once
+/// dispatched, the ordinary event path includes document capture as well.
+priv fn hears_load(h: Host, n: base.NodeId) -> bool {
+    if node_hears(h, n, "load") { return true }
+    let at = n
+    loop {
+        at = if h.doc.at(at).flags & dom.F_SHADOW_ROOT != 0 { h.doc.at(at).host } else { h.doc.at(at).parent }
+        if at.is_none() { return false }
+        if !(h.doc.at(at).kind is .Element) { continue }
+        let .Some(i) = h.events.index.lookup(event_key(node_target(h.doc, at))) else { continue }
+        for l in h.events.lists[i] { if !l.removed && l.capture && l.name == "load" { return true } }
+    }
+}
+
+/// Whether `n` itself has a handler or a listener for `name`.
+priv fn node_hears(h: Host, n: base.NodeId, name: str) -> bool {
+    if h.doc.atoms.find("on$name") is .Some(a) && h.doc.has_attr(n, a) { return true }
+    let .Some(i) = h.events.index.lookup(event_key(node_target(h.doc, n))) else { return false }
+    for l in h.events.lists[i] { if !l.removed && l.name == name { return true } }
+    false
+}
+
+/// Slots that the parser filled. Nodes come after their slots, so this waits until the tree is whole.
+priv fn slots_parsed(mut rt: js.Runtime) {
+    let roots: Set<u32> = Set.new()
+    for i in 0..rt.host.doc.nodes.len() {
+        let n = base.NodeId { ix: i.to_u32() }
+        if !is_slot(rt.host.doc, n) { continue }
+        let root = rt.host.doc.root_of(n)
+        if !has_flag(rt.host.doc, root, dom.F_SHADOW_ROOT) || !connected(rt.host.doc, root) || !roots.insert(root.ix) { continue }
+        reassign(mut rt, root)
+    }
+}
+
+/// Handlers in markup for what a style sheet starts. Their code may be the first on a page.
+priv fn hears_motion(d: dom.Document) -> bool {
+    for name in ["onanimationstart", "onanimationiteration", "onanimationend", "onwebkitanimationstart", "onwebkitanimationiteration", "onwebkitanimationend"] {
+        if d.atoms.find(name).is_some() { return true }
+    }
+    false
+}

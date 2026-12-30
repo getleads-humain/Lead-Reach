@@ -1,0 +1,85 @@
+namespace js
+
+test "String methods count units but iterate code points" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let ctor = rt.get_str(rt.global(), "String")?
+    let s = num_method(mut rt, ctor, "fromCodePoint", [Value.int(0x1f600), Value.int(65)])?
+    let o = rt.construct(ctor, [s])?
+    assert rt.get(o, js.sym.LENGTH)? == Value.int(3)
+    assert num_method(mut rt, s, "codePointAt", [])? == Value.int(0x1f600)
+    assert num_method(mut rt, o, "charCodeAt", [Value.int(1)])? == Value.int(0xde00)
+    let it = rt.invoke(s, js.sym.AT_ITERATOR, [])?
+    let step = num_method(mut rt, it, "next", [])?
+    let first = rt.get(step, js.sym.VALUE)?
+    assert rt.to_utf8(first) == "😀"
+    assert num_method(mut rt, s, "indexOf", [first])? == Value.int(0)
+    let last = num_method(mut rt, s, "at", [Value.int(-1)])?
+    assert rt.to_utf8(last) == "A"
+    let broken = num_method(mut rt, s, "slice", [Value.int(1)])?
+    assert num_method(mut rt, broken, "isWellFormed", [])? == FALSE
+    let repaired = num_method(mut rt, broken, "toWellFormed", [])?
+    assert rt.to_utf8(repaired) == "�A"
+}
+
+test "String padding, normalization, case, trimming and HTML escaping" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let s = rt.str("  Straße  ")
+    let word = num_method(mut rt, s, "trim", [])?
+    let upper = num_method(mut rt, word, "toUpperCase", [])?
+    assert rt.to_utf8(upper) == "STRASSE"
+    let fill = rt.str("xy")
+    let padded = num_method(mut rt, word, "padStart", [Value.int(11), fill])?
+    assert rt.to_utf8(padded) == "xyxyxStraße"
+    let d = rt.str("é")
+    let n = num_method(mut rt, d, "normalize", [])?
+    assert rt.to_utf8(n) == "é"
+    let attr = rt.str("a\"b")
+    let link = num_method(mut rt, n, "link", [attr])?
+    assert rt.to_utf8(link) == "<a href=\"a&quot;b\">é</a>"
+    let repeated = num_method(mut rt, fill, "repeat", [Value.int(3)])?
+    assert num_method(mut rt, repeated, "lastIndexOf", [fill])? == Value.int(4)
+}
+
+test "non-locale casing of ASCII strings, slices and ropes" {
+    verify_script("""
+        let calls=0, x={toString(){ calls++; return '@AZ[az{'; }};
+        [String.prototype.toLowerCase.call(x), String.prototype.toUpperCase.call(x), calls,
+         'ΩYes'.slice(1).toLowerCase(), ('A'.repeat(4096)+'b'.repeat(4096)).toUpperCase().slice(4094,4098),
+         'Aß'.toUpperCase(), 'AÉ'.toLowerCase(), 'Iİ'.toLowerCase(), 'II'.toLocaleLowerCase('tr')].join('/')
+        """, "@az[az{/@AZ[AZ{/2/yes/AABB/ASS/aé/ii̇/ıı")?
+}
+
+test "TextEncoder and TextDecoder split scalars, retain streaming state and reject malformed sequences" {
+    verify_script("let e=new TextEncoder();let b=e.encode('a😀');new TextDecoder().decode(b)", "a😀")?
+    verify_script("let b=new Uint8Array(4);let r=new TextEncoder().encodeInto('a😀',b);r.read+':'+r.written", "1:1")?
+    verify_script("let d=new TextDecoder();d.decode(new Uint8Array([0xef,0xbb]),{stream:true})+d.decode(new Uint8Array([0xbf,0x78]))", "x")?
+    verify_script("let d=new TextDecoder('utf-16le');d.decode(new Uint8Array([61,216]),{stream:true})+d.decode(new Uint8Array([0,222]))", "😀")?
+    verify_script("let d=new TextDecoder('utf-8',{fatal:true});try{d.decode(new Uint8Array([255]))}catch(e){e.name}", "TypeError")?
+    verify_script("new TextDecoder('latin1').decode(new Uint8Array([128]))", "€")?
+}
+
+test "long substring search keeps overlaps and uses code unit offsets" {
+    verify_script("let s='ab'.repeat(200);s.lastIndexOf('ab'.repeat(35),241)", "240")?
+    verify_script("let s='😀'.repeat(4000)+'x';s.indexOf('😀'.repeat(2000)+'x')", "4000")?
+    verify_script("let s='a'.repeat(5000);s.includes('a'.repeat(499)+'b')", "false")?
+}
+
+test "substring search agrees with one that compares unit by unit" {
+    // Narrow and wide text and needles, overlaps, every start, and needles that are wide cells of narrow units.
+    verify_script_with_deadline("""
+        let bad=0,n=0,wide='Ωab'.slice(1);
+        let texts=['', 'a', 'aab'.repeat(9), 'abcabcabd', 'xé'.repeat(6), 'aΩaΩb'.repeat(5), '😀a😀b', ('Ω'+'ab'.repeat(8)).slice(1), 'a'.repeat(6000)+'b'];
+        let pats=['', 'a', 'b', 'ab', 'abd', 'é', 'éx', 'Ω', 'aΩb', '😀'.slice(1)+'a', wide, 'Ωab'.slice(1), 'a'.repeat(40)+'b', 'a'.repeat(40), 'zz'];
+        let slow=(t,p,i)=>{for(;i+p.length<=t.length;i++){let k=0;while(k<p.length&&t.charCodeAt(i+k)===p.charCodeAt(k))k++;if(k===p.length)return i}return -1};
+        for(let t of texts)for(let p of pats)for(let i=0;i<=Math.min(t.length,30);i++){n++;let w=t.length>100&&i>2?t.indexOf(p,i):slow(t,p,i);if(t.indexOf(p,i)!==w||t.includes(p,i)!==(w>=0))bad++}
+        bad+' '+(n>1000)
+        """, "0 true", 10_000_000_000)?
+}
+
+test "Annex B escape preserves lone surrogates and unescape tolerates malformed sequences" {
+    verify_script("escape('😀/ß')", "%uD83D%uDE00/%DF")?
+    verify_script("unescape('%uD83D%uDE00/%DF%ZZ')", "😀/ß%ZZ")?
+    verify_script("unescape(escape(String.fromCharCode(55296))).charCodeAt(0)", "55296")?
+}

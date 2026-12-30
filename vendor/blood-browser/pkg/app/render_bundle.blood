@@ -1,0 +1,64 @@
+namespace app
+
+priv fn add_output(mut job: Job, name: str) fails { ApiError } {
+    let kind: What = match name {
+        "screenshot" => .Screenshot, "markdown" => .Markdown, "html" => .Html, "text" => .Text, "data" => .Evaluate
+        _ => fail bad("outputs: choose screenshot, markdown, html, text or data")
+    }
+    if job.outputs.contains(kind) { fail bad("duplicate output") }
+    job.outputs.push(kind)
+}
+
+priv fn scroll_action(v: std.json.Value) -> Action fails { ApiError } {
+    let .Object { keys, values } = v else { fail bad("scroll requires x or y and an optional selector") }
+    let selector = ""
+    let x = 0.0
+    let y = 0.0
+    for i in 0..keys.len() {
+        match keys[i] {
+            "selector" => selector = want_str("selector", values[i])?
+            "x" => x = want_f64("x", values[i], false, -1.0e7, 1.0e7)?
+            "y" => y = want_f64("y", values[i], false, -1.0e7, 1.0e7)?
+            _ => fail bad("unknown scroll field")
+        }
+    }
+    if x == 0.0 && y == 0.0 { fail bad("scroll needs a nonzero delta") }
+    .Scroll { selector, x, y }
+}
+
+/// No event loop turns between outputs: all read the same document. `data` comes last, as its script may change it.
+priv fn bundle(mut page: web.Page, job: Job, until: u64) -> Output needs { std.tasks.Tasks } fails { web.LoadError } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    for kind in [What.Screenshot, What.Markdown, What.Html, What.Text, What.Evaluate] {
+        if job.outputs.is_empty() && kind is .Text | .Evaluate { continue }
+        if !job.outputs.is_empty() && !job.outputs.contains(kind) { continue }
+        if kind is .Evaluate { release_export_cache(mut page,std.perf.rss_bytes() ?? 0) }
+        let part = one_output(mut page, job, kind, until)?
+        if b.len() > 1 { b.push_byte(',') }
+        if kind is .Screenshot {
+            b.push_str("\"screenshot\":{\"content_type\":")
+            put_json_str(mut b, part.content_type)
+            b.push_str(",\"width\":${part.width},\"height\":${part.height},\"base64\":\"")
+            b.push_str(std.enc.base64_str(part.body, .Standard))
+            b.push_str("\"}")
+        } else if kind is .Evaluate {
+            b.push_str("\"data\":")
+            b.push_bytes(part.body)
+        } else {
+            b.push_str(match kind { .Html => "\"html\":", .Text => "\"text\":", _ => "\"markdown\":" })
+            std.json.push_str_bytes(mut b, part.body)
+        }
+    }
+    b.push_byte('}')
+    Output { content_type: "application/json", body: std.bytes.Bytes.into_vec(move b) }
+}
+
+/// Only the caller's script remains. Return scratch pages under memory
+/// pressure, before JS checks the resident limit. The DOM, fonts, source
+/// images and frame geometry are still live; no page budget is changed.
+priv fn release_export_cache(mut page:web.Page,resident:u64) {
+    if resident <= 352 * 1024 * 1024 { return }
+    page.host.paint_cache = paint.Cache.new()
+    let _ = std.mem.trim_heap()
+}

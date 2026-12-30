@@ -1,0 +1,339 @@
+/// Conversions and comparisons of the standard, "Type Conversion" and "Testing and Comparison".
+namespace js
+
+@derive(Copy, Eq)
+pub enum Hint { Default, Number, String }
+
+/// ToBoolean.
+@inline
+pub fn Runtime.truthy(rt: Runtime, v: Value) -> bool {
+    if v.is_int() { return v.as_int() != 0 }
+    if v.bits < SPECIAL_BITS { return v.as_num() != 0.0 && v.bits != NAN.bits }
+    if v.bits < OBJECT_BITS { return v.bits == TRUE.bits }
+    if v.is_object() { return rt.kind_of(v.ix()) != CLASS_HOST_ALL }
+    if v.is_string() || v.is_bigint() { return rt.heap[v.ix()].to_u32() != 0 }
+    true
+}
+
+pub fn Runtime.to_primitive(mut rt: Runtime, v: Value, hint: Hint) -> Value fails { Throw } {
+    if !v.is_object() { return v }
+    let f = rt.get_method(v, js.sym.AT_TO_PRIMITIVE)?
+    if !f.is_undefined() {
+        let name = match hint { .Default => js.sym.DEFAULT, .Number => js.sym.NUMBER, .String => js.sym.STRING }
+        let r = rt.call(f, v, [Value { bits: name.bits }])?
+        if r.is_object() { fail rt.type_error("Cannot convert object to primitive value") }
+        return r
+    }
+    rt.ordinary_to_primitive(v, hint)?
+}
+
+pub fn Runtime.ordinary_to_primitive(mut rt: Runtime, v: Value, hint: Hint) -> Value fails { Throw } {
+    let names = if hint is .String { (js.sym.TO_STRING, js.sym.VALUE_OF) } else { (js.sym.VALUE_OF, js.sym.TO_STRING) }
+    let f = rt.get(v, names.0)?
+    if rt.is_callable(f) {
+        let r = rt.call(f, v, [])?
+        if !r.is_object() { return r }
+    }
+    let g = rt.get(v, names.1)?
+    if rt.is_callable(g) {
+        let r = rt.call(g, v, [])?
+        if !r.is_object() { return r }
+    }
+    fail rt.type_error("Cannot convert object to primitive value")
+}
+
+/// ToNumber.
+@inline
+pub fn Runtime.to_number(mut rt: Runtime, v: Value) -> f64 fails { Throw } {
+    if v.is_number() { return v.as_num() }
+    to_number_slow(mut rt, v)?
+}
+
+@inline(never)
+priv fn to_number_slow(mut rt: Runtime, v: Value) -> f64 fails { Throw } {
+    if v.is_undefined() { return js.num.NAN }
+    if v.is_null() || v.bits == FALSE.bits { return 0.0 }
+    if v.bits == TRUE.bits { return 1.0 }
+    if v.is_string() { return rt.string_to_number(v) }
+    if v.is_symbol() { fail rt.type_error("Cannot convert a Symbol value to a number") }
+    if v.is_bigint() { fail rt.type_error("Cannot convert a BigInt value to a number") }
+    let p = rt.to_primitive(v, .Number)?
+    if p.is_object() { return js.num.NAN }
+    rt.to_number(p)?
+}
+
+/// StringToNumber.
+pub fn Runtime.string_to_number(mut rt: Runtime, v: Value) -> f64 {
+    let c = rt.chars(v)
+    if !c.wide { return js.num.from_text(rt.narrow(c)) }
+    let from: u32 = 0
+    let to = c.len
+    while from < to && js.num.is_space(rt.unit(c, from)) { from += 1 }
+    while to > from && js.num.is_space(rt.unit(c, to - 1)) { to -= 1 }
+    let b: Vec<u8> = []
+    for i in from..to {
+        let u = rt.unit(c, i)
+        if u > 127 { return js.num.NAN }
+        b.push(u.to_u8())
+    }
+    js.num.from_text(b)
+}
+
+/// Fast path for plain ASCII integer strings (1..9 digits, optional leading minus, excluding -0).
+@inline
+@overflow(wrap)
+priv fn fast_parse_int_bytes(b: [u8]) -> Value {
+    let n = b.len()
+    if n == 0 || n > 10 { return EMPTY }
+    let i: u64 = 0
+    let neg = false
+    if b[0] == '-' {
+        neg = true
+        i = 1
+        if n == 1 { return EMPTY }
+    }
+    let digits = n - i
+    if digits > 9 { return EMPTY }
+    let acc: i32 = 0
+    while i < n {
+        let c = b[i]
+        if c < '0' || c > '9' { return EMPTY }
+        acc = acc * 10 + (c - '0').to_i32()
+        i += 1
+    }
+    if neg {
+        if acc == 0 { return EMPTY }
+        return Value.int(-acc)
+    }
+    Value.int(acc)
+}
+
+/// ToNumeric: a number or BigInt value.
+@inline
+pub fn Runtime.to_numeric(mut rt: Runtime, v: Value) -> Value fails { Throw } {
+    if v.is_number() { return v }
+    if v.is_string() {
+        let h = rt.heap[v.ix()]
+        if h & (HF_WIDE | HF_ROPE) == 0 {
+            let off = rt.heap[v.ix() + 1].to_u32().to_u64()
+            let len = h.to_u32().to_u64()
+            let fast = fast_parse_int_bytes(rt.latin[off..off + len])
+            if !fast.is_empty() { return fast }
+        }
+        return Value.num(rt.string_to_number(v))
+    }
+    let p = rt.to_primitive(v, .Number)?
+    if p.is_bigint() { return p }
+    Value.num(rt.to_number(p)?)
+}
+
+/// ToIntegerOrInfinity.
+pub fn Runtime.to_integer(mut rt: Runtime, v: Value) -> f64 fails { Throw } {
+    if v.is_int() { return v.as_num() }
+    js.num.to_integer(rt.to_number(v)?)
+}
+
+@inline
+pub fn Runtime.to_int32(mut rt: Runtime, v: Value) -> i32 fails { Throw } {
+    if v.is_int() { return v.as_int() }
+    js.num.to_int32(rt.to_number(v)?)
+}
+
+@inline
+pub fn Runtime.to_uint32(mut rt: Runtime, v: Value) -> u32 fails { Throw } {
+    if v.is_int() { return v.as_int().to_u32() }
+    js.num.to_uint32(rt.to_number(v)?)
+}
+
+/// ToLength: 0 to 2^53 - 1.
+pub fn Runtime.to_length(mut rt: Runtime, v: Value) -> u64 fails { Throw } {
+    if v.is_int() { return if v.as_int() < 0 { 0 } else { v.as_int().to_u64() } }
+    js.num.to_length(rt.to_number(v)?)
+}
+
+/// ToIndex: a RangeError outside 0 to 2^53 - 1.
+pub fn Runtime.to_index(mut rt: Runtime, v: Value) -> u64 fails { Throw } {
+    if v.is_undefined() { return 0 }
+    let n = rt.to_integer(v)?
+    if n < 0.0 || n > 9007199254740991.0 { fail rt.range_error("Invalid index") }
+    n.to_u64()
+}
+
+/// An optional relative position, as `slice(start, end)` takes them: `missing` when undefined,
+/// negative counts from the end, clamped to `len`.
+pub fn Runtime.to_position(mut rt: Runtime, v: Value, len: u64, missing: u64) -> u64 fails { Throw } {
+    if v.is_undefined() { return missing }
+    js.num.relative_index(rt.to_integer(v)?, len)
+}
+
+/// LengthOfArrayLike.
+pub fn Runtime.length_of(mut rt: Runtime, o: Value) -> u64 fails { Throw } {
+    if o.is_object() && rt.kind_of(o.ix()) == CLASS_ARRAY { return rt.array_len(o.ix()).to_u64() }
+    rt.to_length(rt.get(o, js.sym.LENGTH)?)?
+}
+
+/// The key for position `i` of an array-like, which may be past what an index can be.
+@inline
+pub fn Runtime.key_at(mut rt: Runtime, i: u64) -> Key {
+    if i < 0xFFFF_FFFF { return Key.index(i.to_u32()) }
+    let s = rt.str_uint(i)
+    rt.key_of(s)
+}
+
+/// ToString: a string value.
+@inline
+pub fn Runtime.to_string(mut rt: Runtime, v: Value) -> Value fails { Throw } {
+    if v.is_string() { return v }
+    to_string_slow(mut rt, v)?
+}
+
+@inline(never)
+priv fn to_string_slow(mut rt: Runtime, v: Value) -> Value fails { Throw } {
+    if v.is_number() { return rt.number_to_string(v) }
+    if v.is_undefined() { return Value { bits: js.sym.UNDEFINED.bits } }
+    if v.is_null() { return Value { bits: js.sym.NULL.bits } }
+    if v.is_bool() { return Value { bits: if v.bits == TRUE.bits { js.sym.TRUE.bits } else { js.sym.FALSE.bits } } }
+    if v.is_symbol() { fail rt.type_error("Cannot convert a Symbol value to a string") }
+    if v.is_bigint() { return rt.bigint_to_string(v, 10) }
+    let p = rt.to_primitive(v, .String)?
+    if p.is_object() { fail rt.type_error("Cannot convert object to primitive value") }
+    rt.to_string(p)?
+}
+
+/// Number::toString in base 10.
+pub fn Runtime.number_to_string(mut rt: Runtime, v: Value) -> Value {
+    if v.is_int() {
+        let i = v.as_int()
+        if i >= 0 { return rt.str_uint(i.to_u64()) }
+        let b: [u8; 12] = [0; 12]
+        let at: u64 = 12
+        let n = 0 - i.to_i64()
+        while n > 0 {
+            at -= 1
+            b[at] = 48 + (n % 10).to_u8()
+            n /= 10
+        }
+        at -= 1
+        b[at] = '-'
+        return rt.str_latin1(b[at..12])
+    }
+    let t = js.num.to_text(v.as_num())
+    rt.str_latin1(t)
+}
+
+/// ToString as UTF-8 text.
+pub fn Runtime.to_text(mut rt: Runtime, v: Value) -> str fails { Throw } {
+    if v.is_int() { return "${v.as_int()}" }
+    let s = if v.is_string() { v } else { rt.to_string(v)? }
+    rt.to_utf8(s)
+}
+
+/// ToPropertyKey.
+@inline
+pub fn Runtime.to_key(mut rt: Runtime, v: Value) -> Key fails { Throw } {
+    if v.is_int() && v.as_int() >= 0 { return Key { bits: v.bits } }
+    if v.is_string() { return rt.key_of(v) }
+    to_key_slow(mut rt, v)?
+}
+
+@inline(never)
+priv fn to_key_slow(mut rt: Runtime, v: Value) -> Key fails { Throw } {
+    if v.is_symbol() { return Key { bits: v.bits } }
+    if v.is_double() {
+        let n = v.as_num()
+        let i = n.to_u32()
+        if i.to_f64() == n && i != 0xFFFF_FFFF { return Key.index(i) }
+    }
+    if v.is_object() {
+        let p = rt.to_primitive(v, .String)?
+        if p.is_object() { fail rt.type_error("Cannot convert object to primitive value") }
+        return rt.to_key(p)?
+    }
+    let s = rt.to_string(v)?
+    rt.key_of(s)
+}
+
+/// ToObject.
+pub fn Runtime.to_object(mut rt: Runtime, v: Value) -> Value fails { Throw } {
+    if v.is_object() { return v }
+    if v.is_nullish() { fail rt.type_error("Cannot convert undefined or null to object") }
+    let class = if v.is_string() { CLASS_STRING } else if v.is_number() { CLASS_NUMBER } else if v.is_bool() { CLASS_BOOLEAN } else if v.is_symbol() { CLASS_SYMBOL } else { CLASS_BIGINT }
+    let o = rt.new_object_with(rt.proto_of_primitive(v), class, 1)
+    rt.set_hidden(o, 0, v)
+    o
+}
+
+/// SameValue: like `===`, but NaN is itself and -0 is not 0.
+pub fn Runtime.same_value(mut rt: Runtime, a: Value, b: Value) -> bool {
+    if a.is_number() && b.is_number() { return Value.num(a.as_num()).bits == Value.num(b.as_num()).bits }
+    rt.strict_eq(a, b)
+}
+
+/// SameValueZero: like `===`, but NaN is itself.
+pub fn Runtime.same_value_zero(mut rt: Runtime, a: Value, b: Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_num() == b.as_num() || (a.bits == NAN.bits && b.bits == NAN.bits) }
+    rt.strict_eq(a, b)
+}
+
+/// `===`.
+@inline
+pub fn Runtime.strict_eq(mut rt: Runtime, a: Value, b: Value) -> bool {
+    if a.bits == b.bits { return a.bits != NAN.bits }
+    if a.is_number() && b.is_number() { return a.as_num() == b.as_num() }
+    if a.is_string() && b.is_string() { return rt.str_eq(a, b) }
+    if a.is_bigint() && b.is_bigint() { return bigint_eq(rt, a, b) }
+    false
+}
+
+priv fn bigint_eq(rt: Runtime, a: Value, b: Value) -> bool {
+    rt.bigint_negative(a) == rt.bigint_negative(b) && rt.bigint_digits(a).eq(rt.bigint_digits(b))
+}
+
+/// `==`.
+pub fn Runtime.loose_eq(mut rt: Runtime, a: Value, b: Value) -> bool fails { Throw } {
+    let x = a
+    let y = b
+    loop {
+        if x.is_object() && y.is_object() { return x.bits == y.bits }
+        if x.is_nullish() || y.is_nullish() {
+            return (x.is_nullish() || rt.class_of(x) == CLASS_HOST_ALL) && (y.is_nullish() || rt.class_of(y) == CLASS_HOST_ALL)
+        }
+        if x.tag() == y.tag() || (x.is_number() && y.is_number()) { return rt.strict_eq(x, y) }
+        if x.is_object() { x = rt.to_primitive(x, .Default)? } else if y.is_object() { y = rt.to_primitive(y, .Default)? } else if x.is_bool() { x = Value.int(if x.bits == TRUE.bits { 1 } else { 0 }) } else if y.is_bool() { y = Value.int(if y.bits == TRUE.bits { 1 } else { 0 }) } else if x.is_symbol() || y.is_symbol() { return false } else if x.is_bigint() || y.is_bigint() { return rt.bigint_loose_eq(x, y) } else {
+            // A number and a string.
+            return rt.to_number(x)? == rt.to_number(y)?
+        }
+    }
+    false
+}
+
+/// `typeof v`.
+pub fn Runtime.type_of(rt: Runtime, v: Value) -> Value {
+    let k = if v.is_number() { js.sym.NUMBER } else if v.is_string() { js.sym.STRING } else if v.is_undefined() { js.sym.UNDEFINED } else if v.is_null() { js.sym.OBJECT } else if v.is_bool() { js.sym.BOOLEAN } else if v.is_symbol() { js.sym.SYMBOL } else if v.is_bigint() { js.sym.BIGINT } else if rt.class_of(v) == CLASS_HOST_ALL { js.sym.UNDEFINED } else if rt.is_callable(v) { js.sym.FUNCTION } else { js.sym.OBJECT }
+    Value { bits: k.bits }
+}
+
+/// IsArray: sees through proxies.
+pub fn Runtime.is_array(mut rt: Runtime, v: Value) -> bool fails { Throw } {
+    let o = v
+    while rt.class_of(o) == CLASS_PROXY {
+        if rt.hidden(o, 0).is_null() { fail rt.type_error("Cannot perform 'IsArray' on a proxy that has been revoked") }
+        o = rt.hidden(o, 0)
+    }
+    rt.class_of(o) == CLASS_ARRAY
+}
+
+pub fn Runtime.bigint_to_string(mut rt: Runtime, v: Value, radix: u32) -> Value {
+    let n = runtime_big(rt, v)
+    rt.str(js.big.to_text(n, radix))
+}
+
+pub fn Runtime.bigint_loose_eq(mut rt: Runtime, x: Value, y: Value) -> bool {
+    let a = runtime_big(rt, if x.is_bigint() { x } else { y })
+    let b = if x.is_bigint() { y } else { x }
+    if b.is_number() { return js.big.eq_f64(a, b.as_num()) }
+    if !b.is_string() { return false }
+    let s = rt.to_utf8(b)
+    if js.big.from_text(s) is .Some(n) { return a.cmp(n) is .Equal }
+    false
+}

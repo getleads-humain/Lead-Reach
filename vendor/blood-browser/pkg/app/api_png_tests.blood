@@ -1,0 +1,49 @@
+namespace app
+
+test "sparse encoder: alpha, literal tree, odd widths and all match lengths" {
+    let px: Vec<u8> = []
+    // Splits cover both short tails after multiples of 258 and long runs.
+    for y in 0u64..640 {
+        for x in 0u64..1291 {
+            let k = if x <= y { y } else { y + 127 }
+            px.push(k.to_u8())
+            px.push((k * 17).to_u8())
+            px.push((255 - (k & 255)).to_u8())
+            px.push((k * 67).to_u8())
+        }
+    }
+    let bytes = sparse_png(1291,640,px) ?? []
+    let got = image.decode(bytes, image.Caps.default())?
+    assert got.w == 1291 && got.h == 640 && got.pixels == px
+}
+
+test "sparse encoder refuses malformed, tiny and high-entropy rasters" {
+    assert sparse_png(512, 16, []).is_none()
+    assert sparse_png(1, 1, [1,2,3,4]).is_none()
+    let px: Vec<u8> = []
+    for i in 0u64..16384 { px.push(i.to_u8()) }
+    assert sparse_png(64, 64, px).is_none()
+}
+
+test "choose PNG work by pixel density and keep dense patches filtered" {
+    let data: Vec<u8> = Vec.filled(4096*4, 255)
+    assert shot_codec(data) is .Spans
+    for i in 0u64..4096 { data[i*4] = (i / 12).to_u8() }
+    assert shot_codec(data) is .Fast
+    for i in 0u64..1024 { data[i*4] = i.to_u8() }
+    assert shot_codec(data) is .Filter
+}
+
+test "opaque spans use RGB; a late translucent pixel restarts losslessly" {
+    let px: Vec<u8> = Vec.filled(1291 * 64 * 4,255)
+    for i in 0u64..64 {
+        for j in 0u64..i * 3 { px[(1291*i+j)*4+2] = 18 }
+    }
+    for alpha in [255u8,128u8] {
+        let last = px.len()-1
+        px[last] = alpha
+        let png = sparse_png(1291,64,px) ?? []
+        assert png[25] == (if alpha == 255 { 2u8 } else { 6u8 })
+        assert image.decode(png,image.Caps.default())?.pixels == px
+    }
+}

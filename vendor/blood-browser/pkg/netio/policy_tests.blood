@@ -1,0 +1,68 @@
+namespace net
+
+priv fn public(s: str) -> bool {
+    match host_ip(s) { .Some(ip) => is_public(ip), .None => false }
+}
+
+test "private, loopback, link-local and metadata addresses are not public" {
+    for s in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.100.100.200", "0.0.0.0", "224.0.0.1", "255.255.255.255", "168.63.129.16",
+        "[::1]", "[::]", "[fe80::1]", "[fd00:ec2::254]", "[::ffff:127.0.0.1]", "[::ffff:169.254.169.254]", "[64:ff9b::a00:1]", "[2002:7f00:1::]", "[2001:db8::1]", "[ff02::1]"] {
+        assert !public(s)
+    }
+}
+
+test "ordinary addresses are public" {
+    for s in ["1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1", "[2606:4700::1111]", "[2001:4860:4860::8888]", "[::ffff:8.8.8.8]", "[2002:808:808::]"] {
+        assert public(s)
+    }
+}
+
+test "host lists" {
+    assert host_in_list("a.example.com", ["example.com"])
+    assert host_in_list("example.com", [".example.com"])
+    assert host_in_list("a.example.com", ["*.example.com"])
+    assert !host_in_list("badexample.com", ["example.com"])
+    assert host_in_list("anything", ["*"])
+    assert host_in_list("127.0.0.1", ["localhost", "127.0.0.1"])
+    assert !host_in_list("1.127.0.1", ["127.0.1"])
+    assert !host_in_list("example.com", ["example.com:443"])
+}
+
+test "host policy treats DNS root dots and bracketed literals consistently" {
+    assert host_in_list("example.com.", ["example.com"])
+    assert host_in_list("EXAMPLE.COM.", ["example.com"])
+    assert host_in_list("A.EXAMPLE.COM.", ["example.com"])
+    assert host_in_list("a.example.com", ["EXAMPLE.COM."])
+    assert host_in_list("::1", ["[::1]"])
+}
+
+test "per-browser network grants compare the whole normalized origin" {
+    let c = Config { allow_origins:["https://example.test","http://127.0.0.1:5000"] }
+    assert origin_allowed(c,std.url.parse("https://EXAMPLE.test:443/shop?q=1")?)
+    assert origin_allowed(c,std.url.parse("http://127.0.0.1:5000")?)
+    for u in ["http://example.test/","https://example.test:444/","https://sub.example.test","http://127.0.0.1:5001/","ws://127.0.0.1:5000/"] {
+        assert !origin_allowed(c,std.url.parse(u)?)
+        assert origin_allowed(Config {},std.url.parse(u)?)
+    }
+}
+
+test "request blocking matches host, method and resource type together" {
+    let c = Config { block_requests: [
+        RequestBlock { host: "shop.test", method: "POST", dest: .Some(.Fetch) }
+        RequestBlock { host: "cdn.test", method: "*", dest: .None }
+        RequestBlock { host: "*", method: "*", dest: .Some(.WebSocket) }
+    ] }
+    assert request_blocked(c, "shop.test", "POST", .Fetch)
+    assert request_blocked(c, "api.SHOP.test.", "post", .Fetch)
+    assert !request_blocked(c, "badshop.test", "POST", .Fetch)
+    assert !request_blocked(c, "shop.test", "GET", .Fetch)
+    assert !request_blocked(c, "shop.test", "POST", .Xhr)
+    assert request_blocked(c, "cdn.test", "GET", .Script)
+    assert request_blocked(c, "elsewhere.test", "GET", .WebSocket)
+    assert !request_blocked(Config {}, "shop.test", "POST", .Fetch)
+    let ip = Config { block_requests: [RequestBlock { host: "[::1]", method: "*", dest: .None }] }
+    assert request_blocked(ip, "[::1]", "DELETE", .Xhr)
+    assert !request_blocked(ip, "[::2]", "DELETE", .Xhr)
+    assert !reusable_policy(c, Config {})
+    assert reusable_policy(c, c)
+}

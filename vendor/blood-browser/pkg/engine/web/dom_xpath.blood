@@ -1,0 +1,637 @@
+/// XPath 1.0: evaluating expressions against the tree, and `document.evaluate` and its objects.
+namespace web
+
+/// A node of XPath's tree: a DOM node, or attribute number `attr - 1` of an element.
+@derive(Copy, Eq, Hash)
+priv struct XNode { n: base.NodeId, attr: u32 = 0 }
+
+priv enum XValue { Nodes(Vec<XNode>), Text(str), Number(f64), Bool(bool) }
+
+@derive(Copy)
+priv struct XContext { node: XNode, pos: u32 = 1, size: u32 = 1 }
+
+/// The script's time ran out, or the expression would need far too much.
+@derive(Copy)
+priv struct XStop {}
+
+/// Counts work down between looks at the clock.
+priv struct XBudget { left: u32 = 65536, deadline: u64 = 0 }
+
+@inline
+priv fn XBudget.spend(mut b: XBudget) fails { XStop } {
+    if b.left > 0 { b.left -= 1; return }
+    b.left = 65536
+    if b.deadline != 0 && std.perf.now_ns() >= b.deadline { fail XStop {} }
+}
+
+// Values
+
+priv fn string_value(d: dom.Document, x: XNode) -> str {
+    if x.attr > 0 { return d.nodes[x.n.ix].attrs[x.attr - 1].value.clone() }
+    match d.nodes[x.n.ix].kind {
+        .Element | .Fragment | .Document => d.text_content(x.n)
+        .Attribute => attr_node_value(d, x.n)
+        _ => d.nodes[x.n.ix].text.clone()
+    }
+}
+
+/// XPath never writes exponents.
+pub fn x_number_text(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x == 0.0 { return "0" }
+    if !x.is_finite() { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    let s = js.num.to_text(x)
+    let e = s.find("e") ?? s.len()
+    if e == s.len() { return s }
+    let power = std.num.parse_i64(base.own(s[e + 1..]).replace("+", "")) ?? 0
+    let sign = if x < 0.0 { "-" } else { "" }
+    let digits = base.own(s[sign.len()..e]).replace(".", "")
+    let point = 1 + power
+    if point <= 0 {
+        let out = "${sign}0."
+        for _i in 0..0 - point { out.push("0") }
+        out.push(digits)
+        return out
+    }
+    let out = base.own(sign)
+    out.push(digits)
+    for _i in digits.len().to_i64()..point { out.push("0") }
+    out
+}
+
+priv fn to_text_x(d: dom.Document, v: XValue) -> str {
+    match v {
+        .Nodes(list) => if list.is_empty() { "" } else { string_value(d, list[0]) }
+        .Text(s) => base.own(s)
+        .Number(x) => x_number_text(x)
+        .Bool(b) => if b { "true" } else { "false" }
+    }
+}
+priv fn to_number_x(d: dom.Document, v: XValue) -> f64 {
+    match v {
+        .Number(x) => x
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Text(s) => x_number(s)
+        .Nodes(_) => x_number(to_text_x(d, v))
+    }
+}
+priv fn to_bool_x(v: XValue) -> bool {
+    match v { .Nodes(l) => !l.is_empty(), .Text(s) => !s.is_empty(), .Number(x) => x == x && x != 0.0, .Bool(b) => b }
+}
+
+// Steps
+
+/// `x` by number of the operator, on numbers.
+priv fn relation(op: XOp, a: f64, b: f64) -> bool {
+    match op { .Eq => a == b, .Ne => a != b, .Lt => a < b, .Le => a <= b, .Gt => a > b, .Ge => a >= b, _ => false }
+}
+
+priv fn compare_x(d: dom.Document, op: XOp, a: XValue, b: XValue, mut w: XBudget) -> bool fails { XStop } {
+    let equality = op is .Eq | .Ne
+    if a is .Nodes(x) && b is .Nodes(y) {
+        let texts: Vec<str> = []
+        for n in y { w.spend()?; texts.push(string_value(d, n)) }
+        for n in x {
+            let s = string_value(d, n)
+            for t in texts {
+                w.spend()?
+                if equality { if (s == t) == (op is .Eq) { return true } } else if relation(op, x_number(s), x_number(t)) { return true }
+            }
+        }
+        return false
+    }
+    if a is .Nodes(x) { return compare_nodes(d, op, x, b, false, mut w)? }
+    if b is .Nodes(y) { return compare_nodes(d, op, y, a, true, mut w)? }
+    if !equality || a is .Number(_) || b is .Number(_) {
+        if equality && (a is .Bool(_) || b is .Bool(_)) { return (to_bool_x(a) == to_bool_x(b)) == (op is .Eq) }
+        return relation(op, to_number_x(d, a), to_number_x(d, b))
+    }
+    if a is .Bool(_) || b is .Bool(_) { return (to_bool_x(a) == to_bool_x(b)) == (op is .Eq) }
+    (to_text_x(d, a) == to_text_x(d, b)) == (op is .Eq)
+}
+
+/// A node set against a value; `flipped` when the value is on the left.
+priv fn compare_nodes(d: dom.Document, op: XOp, list: [XNode], v: XValue, flipped: bool, mut w: XBudget) -> bool fails { XStop } {
+    if v is .Bool(b) {
+        let x = if list.len() > 0 { 1.0 } else { 0.0 }
+        let y = if b { 1.0 } else { 0.0 }
+        return if flipped { relation(op, y, x) } else { relation(op, x, y) }
+    }
+    let equality = op is .Eq | .Ne
+    let text = if v is .Text(s) { base.own(s) } else { "" }
+    let number = to_number_x(d, v)
+    for i in 0..list.len() {
+        w.spend()?
+        let s = string_value(d, list[i])
+        if equality && v is .Text(_) {
+            if (s == text) == (op is .Eq) { return true }
+        } else {
+            let x = x_number(s)
+            if if flipped { relation(op, number, x) } else { relation(op, x, number) } { return true }
+        }
+    }
+    false
+}
+
+priv fn test_x(d: dom.Document, s: XStep, x: XNode) -> bool {
+    if x.attr > 0 {
+        let a: view dom.Attr = d.nodes[x.n.ix].attrs[x.attr - 1]
+        if a.ns is .XmlNs { return false }
+        return match s.what {
+            .Node | .Any => true
+            .AnyIn => s.ns is .Some(ns) && ns.ns == a.ns && ns.uri == a.uri
+            .Name => {
+                if s.ns is .Some(ns) { return a.name == s.name && ns.ns == a.ns && ns.uri == a.uri }
+                a.ns is .None && a.name == (if is_html_in_html(d, x.n) { s.low } else { s.name })
+            }
+            _ => false
+        }
+    }
+    let e: view dom.Node = d.nodes[x.n.ix]
+    match s.what {
+        .Node => !(e.kind is .Doctype)
+        .Text => e.kind is .Text | .CData
+        .Comment => e.kind is .Comment
+        .Pi => e.kind is .ProcessingInstruction && (s.name == base.NO_ATOM || s.name == e.name)
+        .Any => e.kind is .Element
+        .AnyIn => e.kind is .Element && s.ns is .Some(ns) && ns.ns == e.ns && ns.uri == e.uri
+        .Name => {
+            if !(e.kind is .Element) { return false }
+            if s.ns is .Some(ns) { return ns.ns == e.ns && ns.uri == e.uri && e.name == (if is_html_in_html(d, x.n) { s.low } else { s.name }) }
+            if is_html_in_html(d, x.n) { e.name == s.low } else { e.ns is .None && e.name == s.name }
+        }
+    }
+}
+
+priv fn parent_x(d: dom.Document, x: XNode) -> base.NodeId { if x.attr > 0 { x.n } else { d.nodes[x.n.ix].parent } }
+
+/// The nodes on an axis from `x` that pass the step's test, nearest first.
+priv fn walk_axis(d: dom.Document, s: XStep, x: XNode, mut out: Vec<XNode>, mut w: XBudget) fails { XStop } {
+    let n = x.n
+    let take = s.axis
+    if take is .This | .DescendantOrThis | .AncestorOrThis { if test_x(d, s, x) { out.push(x) } }
+    match take {
+        .Child => {
+            let c = if x.attr > 0 { base.NO_NODE } else { d.nodes[n.ix].first }
+            while c.is_some() { w.spend()?; if test_x(d, s, XNode { n: c }) { out.push(XNode { n: c }) }; c = d.nodes[c.ix].next }
+        }
+        .Descendant | .DescendantOrThis => {
+            let c = if x.attr > 0 { base.NO_NODE } else { d.next_in(n, n) }
+            while c.is_some() { w.spend()?; if test_x(d, s, XNode { n: c }) { out.push(XNode { n: c }) }; c = d.next_in(c, n) }
+        }
+        .Parent => { let p = parent_x(d, x); if p.is_some() && test_x(d, s, XNode { n: p }) { out.push(XNode { n: p }) } }
+        .Ancestor | .AncestorOrThis => {
+            let p = parent_x(d, x)
+            while p.is_some() { w.spend()?; if test_x(d, s, XNode { n: p }) { out.push(XNode { n: p }) }; p = d.nodes[p.ix].parent }
+        }
+        .FollowingSibling | .PrecedingSibling => {
+            if x.attr > 0 { return }
+            let c = n
+            loop {
+                c = if take is .FollowingSibling { d.nodes[c.ix].next } else { d.nodes[c.ix].prev }
+                if c.is_none() { break }
+                w.spend()?
+                if test_x(d, s, XNode { n: c }) { out.push(XNode { n: c }) }
+            }
+        }
+        .Following => {
+            let top = d.root_of(n)
+            let c = if x.attr > 0 { d.next_in(n, top) } else { d.next_skipping(n, top) }
+            while c.is_some() { w.spend()?; if test_x(d, s, XNode { n: c }) { out.push(XNode { n: c }) }; c = d.next_in(c, top) }
+        }
+        .Preceding => {
+            // Backwards through the tree, leaving out ancestors.
+            let up = d.nodes[n.ix].parent
+            let c = n
+            loop {
+                if d.nodes[c.ix].prev.is_some() { c = deepest_last(d, d.nodes[c.ix].prev) } else {
+                    c = d.nodes[c.ix].parent
+                    if c.is_none() { break }
+                    if c == up { up = d.nodes[c.ix].parent; continue }
+                }
+                w.spend()?
+                if test_x(d, s, XNode { n: c }) { out.push(XNode { n: c }) }
+            }
+        }
+        .Attribute => {
+            if x.attr > 0 || !(d.nodes[n.ix].kind is .Element) { return }
+            for i in 0..d.nodes[n.ix].attrs.len() {
+                w.spend()?
+                let a = XNode { n, attr: i.to_u32() + 1 }
+                if test_x(d, s, a) { out.push(a) }
+            }
+        }
+        .Namespace | .This => {}
+    }
+}
+
+/// Without repeats and in document order.
+priv fn in_order(d: dom.Document, move list: Vec<XNode>, mut w: XBudget) -> Vec<XNode> fails { XStop } {
+    if list.len() < 2 { return list }
+    let set: Set<XNode> = Set.new()
+    let hosts: Set<u32> = Set.new()
+    for x in list {
+        w.spend()?
+        set.insert(x)
+        hosts.insert(x.n.ix)
+    }
+    // Walk the tree they're all in and pick them out.
+    let out: Vec<XNode> = Vec.with_capacity(set.len())
+    let top = d.root_of(list[0].n)
+    let at = top
+    while at.is_some() && out.len() < set.len() {
+        w.spend()?
+        if hosts.contains(at.ix) {
+            if set.contains(XNode { n: at }) { out.push(XNode { n: at }) }
+            for i in 0..d.nodes[at.ix].attrs.len() {
+                let a = XNode { n: at, attr: i.to_u32() + 1 }
+                if set.contains(a) { out.push(a) }
+            }
+        }
+        at = d.next_in(at, top)
+    }
+    out
+}
+
+/// Whether an expression's value depends on where the node is in its list.
+priv fn positional(e: XPathExpression, i: u32, depth: u32) -> bool {
+    if depth > 200 { return true }
+    let x: view XExpr = e.exprs[i]
+    match x.op {
+        .Number | .Neg | .Add | .Sub | .Mul | .Div | .Mod => return true
+        .Call => {
+            if x.text == "position" || x.text == "last" { return true }
+            if depth == 0 && (x.text == "count" || x.text == "sum" || x.text == "number" || x.text == "floor" || x.text == "ceiling" || x.text == "round" || x.text == "string-length") { return true }
+        }
+        .Path | .Text => return false
+        _ => {}
+    }
+    for k in 0..x.args.len() { if positional(e, x.args[k], depth + 1) { return true } }
+    (x.a != NO_SLOT && positional(e, x.a, depth + 1)) || (x.b != NO_SLOT && positional(e, x.b, depth + 1))
+}
+
+priv fn filter_x(d: dom.Document, e: XPathExpression, preds: [u32], move list: Vec<XNode>, depth: u32, mut w: XBudget) -> Vec<XNode> fails { XStop } {
+    let now = move list
+    for k in 0..preds.len() {
+        let kept: Vec<XNode> = []
+        let size = now.len().to_u32()
+        for i in 0..now.len() {
+            w.spend()?
+            let v = eval_x(d, e, preds[k], XContext { node: now[i], pos: i.to_u32() + 1, size }, depth + 1, mut w)?
+            let yes = if v is .Number(x) { x == (i + 1).to_f64() } else { to_bool_x(v) }
+            if yes { kept.push(now[i]) }
+        }
+        now = move kept
+    }
+    now
+}
+
+priv fn path_x(d: dom.Document, e: XPathExpression, i: u32, c: XContext, depth: u32, mut w: XBudget) -> Vec<XNode> fails { XStop } {
+    let x: view XExpr = e.exprs[i]
+    let now: Vec<XNode> = []
+    if x.a != NO_SLOT {
+        if eval_x(d, e, x.a, c, depth + 1, mut w)? is .Nodes(l) { for n in l { now.push(n) } }
+    } else if x.root {
+        // An attribute without an element is in no tree at all.
+        let top = d.root_of(c.node.n)
+        if !(d.nodes[top.ix].kind is .Attribute) { now.push(XNode { n: top }) }
+    } else { now.push(c.node) }
+    let k: u64 = 0
+    while k < x.steps.len() {
+        let s = x.steps[k].clone()
+        // `//name` is a walk over descendants, unless a predicate counts among siblings.
+        if s.axis is .DescendantOrThis && s.what is .Node && s.preds.is_empty() && k + 1 < x.steps.len() && x.steps[k + 1].axis is .Child {
+            let counts = false
+            for p in x.steps[k + 1].preds { if positional(e, p, 0) { counts = true } }
+            if !counts {
+                k += 1
+                s = x.steps[k].clone()
+                s.axis = .Descendant
+            }
+        }
+        let back = s.axis is .Ancestor | .AncestorOrThis | .Preceding | .PrecedingSibling
+        let next: Vec<XNode> = []
+        for n in now {
+            let found: Vec<XNode> = []
+            walk_axis(d, s, n, mut found, mut w)?
+            if !s.preds.is_empty() { found = filter_x(d, e, s.preds, move found, depth, mut w)? }
+            next.append_move(move found)
+        }
+        let sorted = now.len() < 2 || s.axis is .This | .Attribute
+        if now.len() < 2 && back { next.reverse() }
+        now = if sorted { move next } else { in_order(d, move next, mut w)? }
+        k += 1
+    }
+    now
+}
+
+priv fn eval_x(d: dom.Document, e: XPathExpression, i: u32, c: XContext, depth: u32, mut w: XBudget) -> XValue fails { XStop } {
+    if depth > 400 { fail XStop {} }
+    w.spend()?
+    let x: view XExpr = e.exprs[i]
+    match x.op {
+        .Or => return .Bool(to_bool_x(eval_x(d, e, x.a, c, depth + 1, mut w)?) || to_bool_x(eval_x(d, e, x.b, c, depth + 1, mut w)?))
+        .And => return .Bool(to_bool_x(eval_x(d, e, x.a, c, depth + 1, mut w)?) && to_bool_x(eval_x(d, e, x.b, c, depth + 1, mut w)?))
+        .Number => return .Number(x.num)
+        .Text => return .Text(x.text.clone())
+        .Path => return .Nodes(path_x(d, e, i, c, depth, mut w)?)
+        .Call => return call_x(d, e, i, c, depth, mut w)?
+        .Neg => return .Number(-to_number_x(d, eval_x(d, e, x.a, c, depth + 1, mut w)?))
+        .Filter => {
+            let v = eval_x(d, e, x.a, c, depth + 1, mut w)?
+            let list: Vec<XNode> = []
+            if v is .Nodes(l) { for n in l { list.push(n) } }
+            return .Nodes(filter_x(d, e, x.args, move list, depth, mut w)?)
+        }
+        _ => {}
+    }
+    let a = eval_x(d, e, x.a, c, depth + 1, mut w)?
+    let b = eval_x(d, e, x.b, c, depth + 1, mut w)?
+    if x.op is .Union {
+        let all: Vec<XNode> = []
+        if a is .Nodes(l) { for n in l { all.push(n) } }
+        if b is .Nodes(l) { for n in l { all.push(n) } }
+        return .Nodes(in_order(d, move all, mut w)?)
+    }
+    if x.op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge { return .Bool(compare_x(d, x.op, a, b, mut w)?) }
+    let p = to_number_x(d, a)
+    let q = to_number_x(d, b)
+    .Number(match x.op { .Add => p + q, .Sub => p - q, .Mul => p * q, .Div => p / q, _ => p % q })
+}
+
+/// Rounds halves up, as XPath does.
+priv fn round_x(x: f64) -> f64 { if x.is_finite() { (x + 0.5).floor() } else { x } }
+
+priv fn substring_x(s: str, from: f64, count: Option<f64>) -> str {
+    let a = round_x(from)
+    let z = if count is .Some(n) { a + round_x(n) } else { std.f64.INFINITY }
+    let len = units(s)
+    if !(a < z) { return "" }
+    // Positions count from 1.
+    let lo = if a > 1.0 { a - 1.0 } else { 0.0 }
+    let hi = if z - 1.0 < len.to_f64() { z - 1.0 } else { len.to_f64() }
+    if !(lo < hi) { return "" }
+    units_slice(s, lo.to_u32(), hi.to_u32())
+}
+
+priv fn code_points(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        out.push(c.c)
+        i += c.len
+    }
+    out
+}
+
+priv fn translate_x(s: str, old: str, new: str) -> str {
+    let a = code_points(old)
+    let b = code_points(new)
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s, i)
+        let k: u64 = 0
+        while k < a.len() && a[k] != c.c { k += 1 }
+        if k == a.len() { out.push(s[i..i + c.len]) } else if k < b.len() { std.text.push_char(mut out, b[k]) }
+        i += c.len
+    }
+    out
+}
+
+priv fn name_x(d: dom.Document, x: XNode, what: str) -> str {
+    let ns: dom.Ns = .None
+    let uri = base.NO_ATOM
+    let prefix = base.NO_ATOM
+    let name = base.NO_ATOM
+    if x.attr > 0 {
+        let a: view dom.Attr = d.nodes[x.n.ix].attrs[x.attr - 1]
+        ns = a.ns
+        uri = a.uri
+        prefix = a.prefix
+        name = a.name
+    } else {
+        let e: view dom.Node = d.nodes[x.n.ix]
+        if !(e.kind is .Element | .ProcessingInstruction) { return "" }
+        ns = e.ns
+        uri = e.uri
+        prefix = e.prefix
+        name = e.name
+    }
+    match what {
+        "local-name" => base.own(d.atoms.text(name))
+        "namespace-uri" => base.own(d.ns_uri(ns, uri))
+        _ => qualified(d, prefix, name)
+    }
+}
+
+priv fn call_x(d: dom.Document, e: XPathExpression, i: u32, c: XContext, depth: u32, mut w: XBudget) -> XValue fails { XStop } {
+    let x: view XExpr = e.exprs[i]
+    let f: view str = x.text
+    match f {
+        "last" => return .Number(c.size.to_f64())
+        "position" => return .Number(c.pos.to_f64())
+        "true" => return .Bool(true)
+        "false" => return .Bool(false)
+        _ => {}
+    }
+    let args: Vec<XValue> = []
+    for k in 0..x.args.len() { args.push(eval_x(d, e, x.args[k], c, depth + 1, mut w)?) }
+    // Without an argument these are about the context node.
+    if args.is_empty() { args.push(.Nodes([c.node])) }
+    match f {
+        "count" => return .Number(if args[0] is .Nodes(l) { l.len().to_f64() } else { 0.0 })
+        "sum" => {
+            let total = 0.0
+            if args[0] is .Nodes(l) { for n in l { w.spend()?; total += x_number(string_value(d, n)) } }
+            return .Number(total)
+        }
+        "id" => {
+            let words: Vec<str> = []
+            if args[0] is .Nodes(l) { for n in l { w.spend()?; words.append_move(split_tokens(string_value(d, n))) } } else { words = split_tokens(to_text_x(d, args[0])) }
+            let out: Vec<XNode> = []
+            let top = d.root_of(c.node.n)
+            for s in words {
+                w.spend()?
+                if d.atoms.find(s) is .Some(a) { let n = d.by_id(top, a); if n.is_some() { out.push(XNode { n }) } }
+            }
+            return .Nodes(in_order(d, move out, mut w)?)
+        }
+        "local-name" | "namespace-uri" | "name" => return .Text(if args[0] is .Nodes(l) { if l.is_empty() { "" } else { name_x(d, l[0], f) } } else { "" })
+        "boolean" => return .Bool(to_bool_x(args[0]))
+        "not" => return .Bool(!to_bool_x(args[0]))
+        "number" => return .Number(to_number_x(d, args[0]))
+        "floor" => return .Number(to_number_x(d, args[0]).floor())
+        "ceiling" => return .Number(to_number_x(d, args[0]).ceil())
+        "round" => return .Number(round_x(to_number_x(d, args[0])))
+        "lang" => {
+            let want = lower(to_text_x(d, args[0]))
+            let n = c.node.n
+            while n.is_some() {
+                for a in d.nodes[n.ix].attrs {
+                    if !(a.ns is .Xml) || d.atoms.text(a.name) != "lang" { continue }
+                    let v = lower(a.value)
+                    return .Bool(v == want || (v.starts_with(want) && v.len() > want.len() && v.byte(want.len()) == '-'))
+                }
+                n = d.nodes[n.ix].parent
+            }
+            return .Bool(false)
+        }
+        "concat" => {
+            let out = ""
+            for k in 0..args.len() { out.push(to_text_x(d, args[k])) }
+            return .Text(move out)
+        }
+        _ => {}
+    }
+    let s = to_text_x(d, args[0])
+    let t = if args.len() > 1 { to_text_x(d, args[1]) } else { "" }
+    match f {
+        "string" => .Text(move s)
+        "string-length" => .Number(units(s).to_f64())
+        "normalize-space" => {
+            let words: Vec<str> = []
+            for p in s.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") { if !p.is_empty() { words.push(p.clone()) } }
+            .Text(std.text.join(words, " "))
+        }
+        "starts-with" => .Bool(s.starts_with(t))
+        "contains" => .Bool(s.contains(t))
+        "substring-before" => .Text(if (try s.find(t)).ok() is .Some(at) { base.own(s[..at]) } else { "" })
+        "substring-after" => .Text(if (try s.find(t)).ok() is .Some(at) { base.own(s[at + t.len()..]) } else { "" })
+        "substring" => .Text(substring_x(s, to_number_x(d, args[1]), if args.len() > 2 { .Some(to_number_x(d, args[2])) } else { .None }))
+        _ => .Text(translate_x(s, t, to_text_x(d, args[2])))
+    }
+}
+
+// The objects
+
+pub struct XPathEvaluator {}
+pub struct XPathResult {
+    kind: u16 = 0
+    nodes: Vec<base.NodeId> = []
+    number: f64 = 0.0
+    text: str = ""
+    truth: bool = false
+    version: u64 = 0
+    pos: u64 = 0
+}
+
+pub fn XPathEvaluator_new(mut rt: js.Runtime) -> Handle { add_x_path_evaluator(mut rt, XPathEvaluator {}) }
+pub fn XPathEvaluatorBase_create_ns_resolver(node: base.NodeId) -> base.NodeId { node }
+
+/// Ask the script's resolver for a prefix. "" is no namespace, `None` that it doesn't know.
+priv fn ask_resolver(mut rt: js.Runtime, resolver: js.Value, prefix: str) -> Option<str> fails { js.Throw } {
+    if !resolver.is_object() { return .None }
+    let p = rt.str(prefix)
+    let node = unwrap(rt, resolver).as_node()
+    if node.is_some() { return Node_lookup_namespace_uri(rt.host.doc, node, .Some(base.own(prefix))) }
+    let v = if rt.is_callable(resolver) { rt.call(resolver, js.UNDEFINED, [p])? } else {
+        let k = rt.key("lookupNamespaceURI")
+        rt.invoke(resolver, k, [p])?
+    }
+    if v.is_nullish() { .None } else { .Some(rt.to_text(v)?) }
+}
+
+priv fn compile_xpath(mut rt: js.Runtime, source: str, resolver: js.Value) -> XPathExpression fails { js.Throw } {
+    let known: Vec<(str, dom.Namespace)> = []
+    loop {
+        let made = try parse_xpath(mut rt.host.doc, source, known.clone())
+        match move made {
+            .Ok(e) => {
+                if e.exprs[e.top].op is .Path && !source.contains("::") {
+                    e.simple = (try parse_path(source)).ok()
+                }
+                return e
+            }
+            .Err(.Syntax) => fail dom_error(mut rt, "SyntaxError", "The string '$source' is not a valid XPath expression.")
+            .Err(.Prefix(p)) => {
+                let .Some(uri) = ask_resolver(mut rt, resolver, p)? else { fail dom_error(mut rt, "NamespaceError", "The prefix '$p' has no namespace") }
+                known.push((p.clone(), rt.host.doc.namespace(uri)))
+            }
+        }
+    }
+}
+
+pub fn XPathEvaluatorBase_create_expression(mut rt: js.Runtime, source: str, resolver: js.Value) -> Handle fails { js.Throw } {
+    let e = compile_xpath(mut rt, source, resolver)?
+    add_x_path_expression(mut rt, move e)
+}
+
+priv fn run_xpath(mut rt: js.Runtime, e: XPathExpression, context: base.NodeId, kind: u16) -> Handle fails { js.Throw } {
+    let k = rt.host.doc.nodes[context.ix].kind
+    if k is .Doctype || (k is .Fragment && rt.host.doc.nodes[context.ix].flags & dom.F_SHADOW_ROOT == 0) { fail dom_error(mut rt, "NotSupportedError", "This node can't be the context of an expression") }
+    if !(k is .Attribute) && (kind == 0 || kind >= 4) && e.simple is .Some(path) {
+        let r = path_result(rt.host.doc, path, context, kind, rt.deadline_ns) catch {
+            PathLimit {} => { rt.poll()?; fail rt.range_error("XPath evaluation limit exceeded") }
+        }
+        return add_x_path_result(mut rt, move r)
+    }
+    let node = XNode { n: context }
+    if k is .Attribute && rt.host.doc.nodes[context.ix].host.is_some() {
+        let a: view dom.Node = rt.host.doc.nodes[context.ix]
+        if find_attr_ns(rt.host.doc, a.host, dom.Namespace { ns: a.ns, uri: a.uri }, a.name) is .Some(i) { node = XNode { n: a.host, attr: i.to_u32() + 1 } }
+    }
+    let w = XBudget { deadline: rt.deadline_ns }
+    let v = eval_x(rt.host.doc, e, e.top, XContext { node }, 0, mut w) catch { XStop {} => { rt.poll()?; fail rt.range_error("The XPath expression needs too much work") } }
+    let r = XPathResult { kind, version: rt.host.doc.version }
+    if kind == 0 { r.kind = match v { .Number(_) => 1, .Text(_) => 2, .Bool(_) => 3, .Nodes(_) => 4 } }
+    match r.kind {
+        1 => r.number = to_number_x(rt.host.doc, v)
+        2 => r.text = to_text_x(rt.host.doc, v)
+        3 => r.truth = to_bool_x(v)
+        _ => {
+            if !(v is .Nodes(_)) { fail rt.type_error("The result is not a set of nodes") }
+            let found: Vec<XNode> = []
+            if v is .Nodes(l) { for x in l { found.push(x); if r.kind >= 8 { break } } }
+            for x in found { r.nodes.push(if x.attr > 0 { attr_node(mut rt, x.n, x.attr.to_u64() - 1) } else { x.n }) }
+        }
+    }
+    add_x_path_result(mut rt, move r)
+}
+
+/// Unknown result types are an error, not a conversion.
+priv fn check_kind(mut rt: js.Runtime, kind: u16) fails { js.Throw } { if kind > 9 { fail dom_error(mut rt, "NotSupportedError", "There is no result type $kind") } }
+
+pub fn XPathExpression_evaluate(mut rt: js.Runtime, this: Handle, context: base.NodeId, kind: u16, reuse: Handle) -> Handle fails { js.Throw } {
+    check_kind(mut rt, kind)?
+    let e = rt.host.slots.x_path_expression.at[this.ix].clone()
+    run_xpath(mut rt, e, context, kind)?
+}
+pub fn XPathEvaluatorBase_evaluate(mut rt: js.Runtime, source: str, context: base.NodeId, resolver: js.Value, kind: u16, reuse: Handle) -> Handle fails { js.Throw } {
+    check_kind(mut rt, kind)?
+    let e = compile_xpath(mut rt, source, resolver)?
+    run_xpath(mut rt, e, context, kind)?
+}
+
+priv fn result_kind(mut rt: js.Runtime, h: Handle, a: u16, b: u16) fails { js.Throw } {
+    let k = rt.host.slots.x_path_result.at[h.ix].kind
+    if k != a && k != b { fail rt.type_error("The result has another type") }
+}
+pub fn XPathResult_result_type(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.x_path_result.at[this.ix].kind }
+pub fn XPathResult_number_value(mut rt: js.Runtime, this: Handle) -> f64 fails { js.Throw } { result_kind(mut rt, this, 1, 1)?; rt.host.slots.x_path_result.at[this.ix].number }
+pub fn XPathResult_string_value(mut rt: js.Runtime, this: Handle) -> str fails { js.Throw } { result_kind(mut rt, this, 2, 2)?; rt.host.slots.x_path_result.at[this.ix].text.clone() }
+pub fn XPathResult_boolean_value(mut rt: js.Runtime, this: Handle) -> bool fails { js.Throw } { result_kind(mut rt, this, 3, 3)?; rt.host.slots.x_path_result.at[this.ix].truth }
+pub fn XPathResult_invalid_iterator_state(rt: js.Runtime, this: Handle) -> bool {
+    let r: view XPathResult = rt.host.slots.x_path_result.at[this.ix]
+    (r.kind == 4 || r.kind == 5) && r.version != rt.host.doc.version
+}
+pub fn XPathResult_iterate_next(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } {
+    result_kind(mut rt, this, 4, 5)?
+    if XPathResult_invalid_iterator_state(rt, this) { fail dom_error(mut rt, "InvalidStateError", "The document has changed since the evaluation") }
+    let i = rt.host.slots.x_path_result.at[this.ix].pos
+    if i >= rt.host.slots.x_path_result.at[this.ix].nodes.len() { return base.NO_NODE }
+    rt.host.slots.x_path_result.at[this.ix].pos += 1
+    rt.host.slots.x_path_result.at[this.ix].nodes[i]
+}
+pub fn XPathResult_snapshot_length(mut rt: js.Runtime, this: Handle) -> u32 fails { js.Throw } { result_kind(mut rt, this, 6, 7)?; rt.host.slots.x_path_result.at[this.ix].nodes.len().to_u32() }
+pub fn XPathResult_snapshot_item(mut rt: js.Runtime, this: Handle, i: u32) -> base.NodeId fails { js.Throw } {
+    result_kind(mut rt, this, 6, 7)?
+    let r: view XPathResult = rt.host.slots.x_path_result.at[this.ix]
+    if i.to_u64() < r.nodes.len() { r.nodes[i] } else { base.NO_NODE }
+}
+pub fn XPathResult_single_node_value(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } {
+    result_kind(mut rt, this, 8, 9)?
+    let r: view XPathResult = rt.host.slots.x_path_result.at[this.ix]
+    if r.nodes.is_empty() { base.NO_NODE } else { r.nodes[0] }
+}

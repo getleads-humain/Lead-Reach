@@ -1,0 +1,17 @@
+namespace css
+
+test "type mismatch invalidates optional fields and readonly matches neither state" {
+    let d = dom.Document.new()
+    let n = d.create_element("input")
+    d.append(d.root,n)
+    d.set_attr(n,base.atom.TYPE,"email")
+    d.set_attr(n,base.atom.MULTIPLE,"")
+    let valid = parse_selector(":valid")?
+    let invalid = parse_selector(":invalid")?
+    d.set_attr(n,base.atom.VALUE,"x@y, a@b.test")
+    assert matches(d,n,valid)
+    d.set_attr(n,base.atom.VALUE,"x@y, a@")
+    assert matches(d,n,invalid)
+    d.set_attr(n,base.atom.READONLY,"")
+    assert !matches(d,n,valid) && !matches(d,n,invalid)
+}

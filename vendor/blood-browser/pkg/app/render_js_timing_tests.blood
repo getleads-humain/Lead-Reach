@@ -1,0 +1,39 @@
+namespace app
+
+test "inclusive script timing identifies forced rendering and first-use compilation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<p>text</p><script>document.body.offsetWidth</script>"
+        let r = render(Job { html:.Some(html), width:240, height:120, timings:true })
+        assert r.ok()
+        for name in ["script style", "script layout", "js parse", "js compile"] {
+            assert r.timings.find_index({ t => t.stage == name }).is_some()
+        }
+    }
+}
+
+test "clock and seed alone do not turn on experimental task ordering" {
+    assert !page_options(Job { clock_ms: 1740000000000.0, seed:"test" }).replay_tasks
+}
+
+
+test "promise checkpoint attribution is opt-in and classifies jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<script>Promise.resolve(1).then(x=>x); queueMicrotask(()=>0)</script>"
+        let plain = render(Job { html:.Some(html.clone()), what:.Html })
+        assert plain.ok() && plain.timings.is_empty()
+        let timed = render(Job { html:.Some(html), what:.Html, timings:true })
+        assert timed.ok()
+        for name in ["promise jobs", "promise then jobs #n", "promise call jobs #n"] {
+            assert timed.timings.find_index({ t => t.stage == name }).is_some()
+        }
+        assert timed.timings.find_index({ t => t.stage == "promise assimilate jobs #n" }).is_none()
+    }
+}
+
+test "promise checkpoint attribution counts thenable assimilation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let html = "<script>Promise.resolve({then(ok){ok(1)}}).then(()=>0)</script>"
+        let timed = render(Job { html:.Some(html), what:.Html, timings:true })
+        assert timed.ok() && timed.timings.find_index({ t => t.stage == "promise assimilate jobs #n" }).is_some()
+    }
+}

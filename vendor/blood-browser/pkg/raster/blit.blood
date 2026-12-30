@@ -1,0 +1,542 @@
+/// Pixel kernels: solid colours and shaded rows onto premultiplied RGBA8, eight pixels at a time.
+///
+/// The rounding is Skia's, which is what Chrome's software canvas uses, so that a solid blend
+/// matches it exactly.
+namespace raster
+
+// A vector reinterpreted goes through memory in the source only: LLVM turns it into nothing.
+
+@inline(always)
+priv fn u32_u16(v: simd<u32, 8>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+
+@inline(always)
+priv fn u16_u32(v: simd<u16, 16>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u16x16.store(v, mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn u8_u16(v: simd<u8, 32>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u8x32.store(v, mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+
+@inline(always)
+priv fn u32_f32(v: simd<u32, 8>) -> simd<f32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut t, 0)
+    std.simd.f32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn f32_u32(v: simd<f32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+/// Bytes 0..255 in 32-bit lanes to floats of the same value.
+@inline(always)
+priv fn byte_f32(v: simd<u32, 8>) -> simd<f32, 8> {
+    u32_f32(v | std.simd.u32x8.splat(0x4B00_0000)) - std.simd.f32x8.splat(8388608.0)
+}
+
+/// Floats in 0..255 to the nearest integer, in 32-bit lanes.
+@inline(always)
+priv fn f32_byte(v: simd<f32, 8>) -> simd<u32, 8> {
+    f32_u32(v + std.simd.f32x8.splat(8388608.0)) & std.simd.u32x8.splat(0xFF)
+}
+
+/// Eight coverage bytes at `cov[at..]`, each copied into both 16-bit halves of its pixel.
+@inline(always)
+priv fn cov_u16(cov: [u8], at: u64) -> simd<u16, 16> {
+    let lo = std.bytes.load_u32_le(cov, at)
+    let hi = std.bytes.load_u32_le(cov, at + 4)
+    let v = std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi])
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut t, 0)
+    u8_u16(std.simd.u8x32.swizzle(std.simd.u8x32.load(t, 0), std.simd.u8x32.from_array(COV_SPREAD)))
+}
+
+priv const COV_SPREAD: [u8; 32] = [
+    0, 255, 0, 255, 1, 255, 1, 255, 2, 255, 2, 255, 3, 255, 3, 255
+    0, 255, 0, 255, 1, 255, 1, 255, 2, 255, 2, 255, 3, 255, 3, 255
+]
+
+/// Each pixel's alpha in both of its 16-bit halves.
+@inline(always)
+priv fn alphas(v: simd<u16, 16>) -> simd<u16, 16> {
+    let w = u16_u32(v) >> 24
+    u32_u16(w | (w << 16))
+}
+
+/// `c` with straight alpha to a premultiplied little-endian pixel.
+fn premul(c: base.Color) -> u32 {
+    let a = c.a.to_u32()
+    mul255(c.r.to_u32(), a) | (mul255(c.g.to_u32(), a) << 8) | (mul255(c.b.to_u32(), a) << 16) | (a << 24)
+}
+
+/// a * b / 255, rounded.
+@inline
+@overflow(wrap)
+fn mul255(a: u32, b: u32) -> u32 {
+    let p = a * b + 128
+    (p + (p >> 8)) >> 8
+}
+
+/// Overwrites with one colour. `d` holds whole pixels.
+@overflow(wrap)
+fn fill_span(mut d: [u8], c: u32) {
+    let v = std.simd.u32x8.splat(c)
+    let n = d.len()
+    let at: u64 = 0
+    while at + 128 <= n {
+        std.simd.u32x8.store(v, mut d, at)
+        std.simd.u32x8.store(v, mut d, at + 32)
+        std.simd.u32x8.store(v, mut d, at + 64)
+        std.simd.u32x8.store(v, mut d, at + 96)
+        at += 128
+    }
+    while at + 32 <= n {
+        std.simd.u32x8.store(v, mut d, at)
+        at += 32
+    }
+    while at + 4 <= n {
+        std.bytes.store_u32_le_slice(mut d, at, c)
+        at += 4
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn over_solid8(v: simd<u16, 16>, rb: simd<u16, 16>, ga: simd<u16, 16>, inv: simd<u16, 16>) -> simd<u16, 16> {
+    let a = ((v & std.simd.u16x16.splat(0x00FF)) * inv + rb) >> 8
+    let b = ((v >> 8) * inv + ga) & std.simd.u16x16.splat(0xFF00)
+    a | b
+}
+
+/// Blends one premultiplied colour over whole pixels.
+@overflow(wrap)
+fn over_span(mut d: [u8], c: u32) {
+    let sa = c >> 24
+    if sa == 255 {
+        fill_span(mut d, c)
+        return
+    }
+    if c == 0 { return }
+    let inv = 255 - sa
+    inv += inv >> 7
+    let i = std.simd.u16x16.splat(inv.to_u16())
+    let cc = u32_u16(std.simd.u32x8.splat(c))
+    let half = std.simd.u16x16.splat(128)
+    let rb = ((cc & std.simd.u16x16.splat(0x00FF)) << 8) + half
+    let ga = (cc & std.simd.u16x16.splat(0xFF00)) + half
+    let n = d.len()
+    let at: u64 = 0
+    while at + 32 <= n {
+        let v = std.simd.u16x16.load(d, at)
+        std.simd.u16x16.store(over_solid8(v, rb, ga, i), mut d, at)
+        at += 32
+    }
+    if at < n {
+        let t: [u8; 32] = [0; 32]
+        let k = n - at
+        for j in 0..k { t[j] = d[at + j] }
+        let v = std.simd.u16x16.load(t, 0)
+        std.simd.u16x16.store(over_solid8(v, rb, ga, i), mut t, 0)
+        for j in 0..k { d[at + j] = t[j] }
+    }
+}
+
+/// c * (cov + 1) / 256 on every channel: how Skia scales a colour by coverage.
+@inline
+@overflow(wrap)
+fn scale_px(c: u32, cov: u32) -> u32 {
+    let k = cov + 1
+    let rb = (((c & 0x00FF_00FF) * k) >> 8) & 0x00FF_00FF
+    let ga = (((c >> 8) & 0x00FF_00FF) * k) & 0xFF00_FF00
+    rb | ga
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn over_cov8(v: simd<u16, 16>, k: simd<u16, 16>, crb: simd<u16, 16>, cga: simd<u16, 16>, ca: simd<u16, 16>) -> simd<u16, 16> {
+    let m = std.simd.u16x16.splat(0x00FF)
+    let hi = std.simd.u16x16.splat(0xFF00)
+    let half = std.simd.u16x16.splat(128)
+    let k1 = k + std.simd.u16x16.splat(1)
+    let rb = (crb * k1) >> 8
+    let ga = (cga * k1) >> 8
+    let inv = std.simd.u16x16.splat(255) - ((ca * k1) >> 8)
+    inv = inv + (inv >> 7)
+    let a = ((v & m) * inv + (rb << 8) + half) >> 8
+    let b = ((v >> 8) * inv + (ga << 8) + half) & hi
+    a | b
+}
+
+/// Blends one premultiplied colour over `cov.len()` pixels, scaled by their coverage.
+@overflow(wrap)
+fn over_cov(mut d: [u8], cov: [u8], c: u32) {
+    let n = cov.len()
+    let cc = u32_u16(std.simd.u32x8.splat(c))
+    let crb = cc & std.simd.u16x16.splat(0x00FF)
+    let cga = cc >> 8
+    let ca = std.simd.u16x16.splat((c >> 24).to_u16())
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.u16x16.load(d, i * 4)
+        let r = over_cov8(v, cov_u16(cov, i), crb, cga, ca)
+        std.simd.u16x16.store(r, mut d, i * 4)
+        i += 8
+    }
+    while i < n {
+        let k = cov[i].to_u32()
+        if k != 0 {
+            let s = scale_px(c, k)
+            let inv = 255 - (s >> 24)
+            inv += inv >> 7
+            let p = std.bytes.load_u32_le(d, i * 4)
+            let a = (((p & 0x00FF_00FF) * inv + ((s & 0x00FF_00FF) << 8) + 0x0080_0080) >> 8) & 0x00FF_00FF
+            let b = (((p >> 8) & 0x00FF_00FF) * inv + (s & 0xFF00_FF00) + 0x0080_0080) & 0xFF00_FF00
+            std.bytes.store_u32_le_slice(mut d, i * 4, a | b)
+        }
+        i += 1
+    }
+}
+
+/// Scales premultiplied pixels by one coverage value.
+@overflow(wrap)
+fn scale_row(mut s: [u8], k: u32) {
+    if k >= 255 { return }
+    let n = s.len()
+    let kk = std.simd.u16x16.splat(k.to_u16())
+    let at: u64 = 0
+    while at + 32 <= n {
+        std.simd.u16x16.store(mul8(std.simd.u16x16.load(s, at), kk), mut s, at)
+        at += 32
+    }
+    while at < n {
+        s[at] = mul255(s[at].to_u32(), k).to_u8()
+        at += 1
+    }
+}
+
+/// Scales premultiplied pixels by per-pixel coverage.
+@overflow(wrap)
+fn scale_row_cov(mut s: [u8], cov: [u8]) {
+    let n = cov.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.u16x16.store(mul8(std.simd.u16x16.load(s, i * 4), cov_u16(cov, i)), mut s, i * 4)
+        i += 8
+    }
+    while i < n {
+        let k = cov[i].to_u32()
+        for j in 0..4 {
+            let q: u64 = i * 4 + j
+            s[q] = mul255(s[q].to_u32(), k).to_u8()
+        }
+        i += 1
+    }
+}
+
+/// Every byte of `v` times `k` over 255, rounded.
+@inline(always)
+@overflow(wrap)
+priv fn mul8(v: simd<u16, 16>, k: simd<u16, 16>) -> simd<u16, 16> {
+    let m = std.simd.u16x16.splat(0x00FF)
+    let half = std.simd.u16x16.splat(128)
+    let a = (v & m) * k + half
+    let b = (v >> 8) * k + half
+    a = (a + (a >> 8)) >> 8
+    b = (b + (b >> 8)) & std.simd.u16x16.splat(0xFF00)
+    a | b
+}
+
+/// Blends a row of premultiplied pixels over another.
+@overflow(wrap)
+fn over_row(mut d: [u8], s: [u8]) {
+    let n = d.len()
+    let at: u64 = 0
+    let top = std.simd.u16x16.splat(255)
+    while at + 32 <= n {
+        let sv = std.simd.u16x16.load(s, at)
+        let v = mul8(std.simd.u16x16.load(d, at), top - alphas(sv))
+        std.simd.u16x16.store(v + sv, mut d, at)
+        at += 32
+    }
+    while at + 4 <= n {
+        let sp = std.bytes.load_u32_le(s, at)
+        let dp = std.bytes.load_u32_le(d, at)
+        let inv = 255 - (sp >> 24)
+        let r = mul255(dp & 255, inv) | (mul255((dp >> 8) & 255, inv) << 8) | (mul255((dp >> 16) & 255, inv) << 16) | (mul255(dp >> 24, inv) << 24)
+        std.bytes.store_u32_le_slice(mut d, at, r + sp)
+        at += 4
+    }
+}
+
+// Everything but plain source-over goes through floats, eight pixels in planes.
+
+@derive(Copy)
+struct Px8 { r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8> }
+
+@inline(always)
+priv fn load_px8(d: [u8], at: u64) -> Px8 {
+    let v = std.simd.u32x8.load(d, at)
+    let m = std.simd.u32x8.splat(0xFF)
+    let k = std.simd.f32x8.splat(1.0 / 255.0)
+    Px8 { r: byte_f32(v & m) * k, g: byte_f32((v >> 8) & m) * k, b: byte_f32((v >> 16) & m) * k, a: byte_f32(v >> 24) * k }
+}
+
+/// Packs planes in 0..1 to bytes, rounding to nearest.
+@inline(always)
+priv fn store_px8(p: Px8, mut d: [u8], at: u64) {
+    let k = std.simd.f32x8.splat(255.0)
+    let r = f32_byte(clamp01(p.r) * k)
+    let g = f32_byte(clamp01(p.g) * k)
+    let b = f32_byte(clamp01(p.b) * k)
+    let a = f32_byte(clamp01(p.a) * k)
+    std.simd.u32x8.store(r | (g << 8) | (b << 16) | (a << 24), mut d, at)
+}
+
+/// NaN becomes 0.
+@inline(always)
+priv fn clamp01(v: simd<f32, 8>) -> simd<f32, 8> {
+    let z = std.simd.f32x8.splat(0.0)
+    let o = std.simd.f32x8.splat(1.0)
+    let t = std.simd.f32x8.select(v > z, v, z)
+    std.simd.f32x8.select(t < o, t, o)
+}
+
+@inline(always)
+priv fn sel(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+
+@inline(always)
+priv fn vmin(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+
+@inline(always)
+priv fn vmax(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+
+@inline(always)
+priv fn splat8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// Blends pixels `s` onto `d` with any mode. `cov` holds one byte per pixel, or is empty for
+/// `k` everywhere. Uncovered pixels keep their colour.
+fn blend_row(mut d: [u8], s: [u8], cov: [u8], k: u32, mode: Blend) {
+    let n = d.len() / 4
+    let i: u64 = 0
+    while i + 8 <= n {
+        let sp = load_px8(s, i * 4)
+        let dp = load_px8(d, i * 4)
+        let c = if cov.len() == 0 { splat8(k.to_f32() / 255.0) } else { cov_f32(cov, i) }
+        store_px8(lerp_px8(dp, blend8(mode, sp, dp), c), mut d, i * 4)
+        i += 8
+    }
+    if i < n {
+        let td: [u8; 32] = [0; 32]
+        let ts: [u8; 32] = [0; 32]
+        let tc: [u8; 8] = [0; 8]
+        for j in 0..(n - i) * 4 {
+            td[j] = d[i * 4 + j]
+            ts[j] = s[i * 4 + j]
+        }
+        for j in 0..n - i { tc[j] = if cov.len() == 0 { k.to_u8() } else { cov[i + j] } }
+        let dp = load_px8(td, 0)
+        store_px8(lerp_px8(dp, blend8(mode, load_px8(ts, 0), dp), cov_f32(tc, 0)), mut td, 0)
+        for j in 0..(n - i) * 4 { d[i * 4 + j] = td[j] }
+    }
+}
+
+@inline(always)
+priv fn cov_f32(cov: [u8], at: u64) -> simd<f32, 8> {
+    // One lane per pixel: the low half of what `cov_u16` spreads.
+    let v = u16_u32(cov_u16(cov, at)) & std.simd.u32x8.splat(0xFF)
+    byte_f32(v) * splat8(1.0 / 255.0)
+}
+
+@inline(always)
+priv fn lerp_px8(a: Px8, b: Px8, t: simd<f32, 8>) -> Px8 {
+    Px8 { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+/// Porter-Duff with factors for source and backdrop.
+@inline(always)
+priv fn mix8(s: Px8, d: Px8, fs: simd<f32, 8>, fd: simd<f32, 8>) -> Px8 {
+    Px8 { r: s.r * fs + d.r * fd, g: s.g * fs + d.g * fd, b: s.b * fs + d.b * fd, a: s.a * fs + d.a * fd }
+}
+
+priv fn blend8(mode: Blend, s: Px8, d: Px8) -> Px8 {
+    let one = splat8(1.0)
+    let zero = splat8(0.0)
+    let is = one - s.a
+    let id = one - d.a
+    match mode {
+        .SrcOver => mix8(s, d, one, is)
+        .SrcIn => mix8(s, d, d.a, zero)
+        .SrcOut => mix8(s, d, id, zero)
+        .SrcAtop => mix8(s, d, d.a, is)
+        .DstOver => mix8(s, d, id, one)
+        .DstIn => mix8(s, d, zero, s.a)
+        .DstOut => mix8(s, d, zero, is)
+        .DstAtop => mix8(s, d, id, s.a)
+        .Xor => mix8(s, d, id, is)
+        .Copy => s
+        .Lighter => {
+            let m = mix8(s, d, one, one)
+            Px8 { r: vmin(m.r, one), g: vmin(m.g, one), b: vmin(m.b, one), a: vmin(m.a, one) }
+        }
+        .Hue | .Saturation | .Color | .Luminosity => blend_hsl(mode, s, d)
+        _ => Px8 {
+            r: chan(mode, s.r, d.r, s.a, d.a)
+            g: chan(mode, s.g, d.g, s.a, d.a)
+            b: chan(mode, s.b, d.b, s.a, d.a)
+            a: s.a + d.a * is
+        }
+    }
+}
+
+/// The separable blend modes on premultiplied channels, as in Skia's raster pipeline.
+@inline
+priv fn chan(mode: Blend, s: simd<f32, 8>, d: simd<f32, 8>, sa: simd<f32, 8>, da: simd<f32, 8>) -> simd<f32, 8> {
+    let one = splat8(1.0)
+    let two = splat8(2.0)
+    let zero = splat8(0.0)
+    let is = one - sa
+    let id = one - da
+    let rest = s * id + d * is
+    match mode {
+        .Multiply => rest + s * d
+        .Screen => s + d - s * d
+        .Overlay => rest + sel(d + d <= da, two * s * d, sa * da - two * (da - d) * (sa - s))
+        .HardLight => rest + sel(s + s <= sa, two * s * d, sa * da - two * (da - d) * (sa - s))
+        .Darken => s + d - vmax(s * da, d * sa)
+        .Lighten => s + d - vmin(s * da, d * sa)
+        .Difference => s + d - two * vmin(s * da, d * sa)
+        .Exclusion => s + d - two * s * d
+        .ColorDodge => {
+            let burnt = sa * vmin(da, d * sa / (sa - s)) + rest
+            let v = sel(s == sa, s + d * is, burnt)
+            sel(d == zero, s * id, v)
+        }
+        .ColorBurn => {
+            let v = sa * (da - vmin(da, (da - d) * sa / s)) + rest
+            let w = sel(s == zero, d * is, v)
+            sel(d == da, d + s * id, w)
+        }
+        .SoftLight => {
+            let m = sel(da > zero, d / da, zero)
+            let s2 = s + s
+            let m4 = splat8(4.0) * m
+            let dark_src = d * (sa + (s2 - sa) * (one - m))
+            let dark_dst = (m4 * m4 + m4) * (m - one) + splat8(7.0) * m
+            let lite_dst = vsqrt(m) - m
+            let lite_src = d * sa + da * (s2 - sa) * sel(splat8(4.0) * d <= da, dark_dst, lite_dst)
+            rest + sel(s2 <= sa, dark_src, lite_src)
+        }
+        _ => s + d * is
+    }
+}
+
+@inline
+priv fn vsqrt(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.sqrt(v) }
+
+@inline(always)
+priv fn lum(p: Px8) -> simd<f32, 8> { p.r * splat8(0.30) + p.g * splat8(0.59) + p.b * splat8(0.11) }
+
+@inline(always)
+priv fn sat(p: Px8) -> simd<f32, 8> { vmax(p.r, vmax(p.g, p.b)) - vmin(p.r, vmin(p.g, p.b)) }
+
+@inline(always)
+priv fn set_sat(p: Px8, s: simd<f32, 8>) -> Px8 {
+    let mn = vmin(p.r, vmin(p.g, p.b))
+    let range = vmax(p.r, vmax(p.g, p.b)) - mn
+    let z = splat8(0.0)
+    let k = sel(range == z, z, s / range)
+    Px8 { r: (p.r - mn) * k, g: (p.g - mn) * k, b: (p.b - mn) * k, a: p.a }
+}
+
+@inline(always)
+priv fn set_lum(p: Px8, l: simd<f32, 8>) -> Px8 {
+    let d = l - lum(p)
+    Px8 { r: p.r + d, g: p.g + d, b: p.b + d, a: p.a }
+}
+
+@inline(always)
+priv fn clip_color(p: Px8, a: simd<f32, 8>) -> Px8 {
+    let mn = vmin(p.r, vmin(p.g, p.b))
+    let mx = vmax(p.r, vmax(p.g, p.b))
+    let l = lum(p)
+    let z = splat8(0.0)
+    let lo = sel((mn < z) & (l != mn), l / (l - mn), splat8(1.0))
+    let hi = sel((mx > a) & (l != mx), (a - l) / (mx - l), splat8(1.0))
+    Px8 { r: clip1(p.r, l, lo, hi), g: clip1(p.g, l, lo, hi), b: clip1(p.b, l, lo, hi), a: p.a }
+}
+
+@inline(always)
+priv fn clip1(c: simd<f32, 8>, l: simd<f32, 8>, lo: simd<f32, 8>, hi: simd<f32, 8>) -> simd<f32, 8> {
+    let v = l + (c - l) * lo
+    vmax(l + (v - l) * hi, splat8(0.0))
+}
+
+@inline(always)
+priv fn scale8(p: Px8, k: simd<f32, 8>) -> Px8 { Px8 { r: p.r * k, g: p.g * k, b: p.b * k, a: p.a * k } }
+
+priv fn blend_hsl(mode: Blend, s: Px8, d: Px8) -> Px8 {
+    let one = splat8(1.0)
+    let a = s.a * d.a
+    let c = match mode {
+        .Hue => set_lum(set_sat(scale8(s, s.a), sat(d) * s.a), lum(d) * s.a)
+        .Saturation => set_lum(set_sat(scale8(d, s.a), sat(s) * d.a), lum(d) * s.a)
+        .Color => set_lum(scale8(s, d.a), lum(d) * s.a)
+        _ => set_lum(scale8(d, s.a), lum(s) * d.a)
+    }
+    let c = clip_color(c, a)
+    let is = one - s.a
+    let id = one - d.a
+    Px8 {
+        r: s.r * id + d.r * is + c.r
+        g: s.g * id + d.g * is + c.g
+        b: s.b * id + d.b * is + c.b
+        a: s.a + d.a - a
+    }
+}
+
+/// For opaque ink, interpolate first and round once. Separately rounding
+/// premultiplied ink and the destination term shifts even equal channels
+/// by one level, so text can show up against its own currentColor background.
+@overflow(wrap)
+priv fn glyph_row(mut dst:[u8], cov:[u8], px:u32) {
+    if px >> 24 != 255 { over_cov(mut dst,cov,px); return }
+    let ink = u32_u16(std.simd.u32x8.splat(px))
+    let byte = std.simd.u16x16.splat(255)
+    let half = std.simd.u16x16.splat(128)
+    let i:u64 = 0
+    while i + 8 <= cov.len() {
+        let v = std.simd.u16x16.load(dst,i*4)
+        let k = cov_u16(cov,i)
+        let inv = byte - k
+        let a = (v & byte) * inv + (ink & byte) * k + half
+        let b = (v >> 8) * inv + (ink >> 8) * k + half
+        let rb = (a + (a >> 8)) >> 8
+        let ga = (b + (b >> 8)) & std.simd.u16x16.splat(0xff00)
+        std.simd.u16x16.store(rb | ga,mut dst,i*4)
+        i += 8
+    }
+    while i < cov.len() {
+        let k = cov[i].to_u32()
+        if k != 0 {
+            for j in 0..4 {
+                let x = i*4+j
+                let mix = dst[x].to_u32()*(255-k) + ((px >> (8*j).to_u32()) & 255)*k + 128
+                dst[x] = ((mix + (mix >> 8)) >> 8).to_u8()
+            }
+        }
+        i += 1
+    }
+}

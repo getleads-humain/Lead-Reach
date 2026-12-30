@@ -1,0 +1,216 @@
+/// The `Emulation` domain.
+namespace app
+
+priv fn emulation_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    match method {
+        "Emulation.setDeviceMetricsOverride" => {
+            let w = j_num(v, "width", 0.0)
+            let h = j_num(v, "height", 0.0)
+            if !(w >= 0.0 && w <= 10_000_000.0 && h >= 0.0 && h <= 10_000_000.0) { fail cdp_params("Width and height values must be positive, not greater than 10000000") }
+            let k = j_num(v, "deviceScaleFactor", 1.0)
+            let sw = j_num(v,"screenWidth",0.0)
+            let sh = j_num(v,"screenHeight",0.0)
+            if !(sw >= 0.0 && sw <= 10000000.0 && sh >= 0.0 && sh <= 10000000.0) { fail cdp_params("Invalid screen dimensions") }
+            if !c.override_screen { c.actual_screen = p.host.tools.desktop.clone() }
+            c.override_screen = sw > 0.0 && sh > 0.0
+            let screen: Option<base.Size> = if c.override_screen { .Some(base.Size { w:sw.to_f32(), h:sh.to_f32() }) } else { c.actual_screen.clone() }
+            set_desktop(mut c, mut p, screen)
+            let turn = j_at(v, "screenOrientation")
+            let phone = j_bool(v, "mobile", false)
+            if phone != p.host.tools.mobile { p.host.tools.mobile = phone; p.host.view.phone = .None; p.host.view.phone_dirty = true; p.host.o.width = 0.0 }
+            let old = p.host.tools.orientation_angle
+            p.host.tools.orientation = match j_str(turn, "type") {
+                "portraitPrimary" => "portrait-primary", "portraitSecondary" => "portrait-secondary"
+                "landscapePrimary" => "landscape-primary", "landscapeSecondary" => "landscape-secondary", _ => ""
+            }
+            p.host.tools.orientation_angle = j_num(turn, "angle", 0.0).to_u16()
+            if old != p.host.tools.orientation_angle && c.frames[0].seen.commit {
+                if p.open_heap(p.top) is .Some(h) { web.user_turned(mut p.runtimes[h.ix]); p.close_heap(h) }
+            }
+            c.override_size = true
+            resize(mut c, mut p, if w == 0.0 { c.config.width.to_f32() } else { w.to_f32() }, if h == 0.0 { c.config.height.to_f32() } else { h.to_f32() }, if k <= 0.0 { 1.0 } else { k.to_f32() })
+        }
+        "Emulation.clearDeviceMetricsOverride" => {
+            if c.override_screen { let screen = c.actual_screen.clone(); set_desktop(mut c, mut p, screen) }
+            c.override_screen = false
+            c.override_size = false
+            if p.host.tools.mobile { p.host.tools.mobile = false; p.host.view.phone = .None; p.host.o.width = 0.0 }
+            p.host.tools.orientation = ""
+            p.host.tools.orientation_angle = 0
+            resize(mut c, mut p, c.config.width.to_f32(), c.config.height.to_f32(), 1.0)
+        }
+        "Emulation.setEmulatedMedia" => {
+            let media = j_str(v, "media")
+            p.host.o.print = media == "print"
+            let dark = false
+            let less = false
+            let more = false
+            let forced = false
+            let less_transparency = false
+            let less_data = false
+            let gamut: u8 = 0
+            let f = j_at(v, "features")
+            for i in 0..f.len() {
+                if f.at_view(i) is .Some(x) {
+                    match j_str(x, "name") {
+                        "prefers-color-scheme" => dark = j_str(x, "value") == "dark"
+                        "prefers-reduced-motion" => less = j_str(x, "value") == "reduce"
+                        "prefers-contrast" => more = j_str(x, "value") == "more"
+                        "prefers-reduced-transparency" => less_transparency = j_str(x, "value") == "reduce"
+                        "prefers-reduced-data" => less_data = j_str(x, "value") == "reduce"
+                        "color-gamut" => gamut = match j_str(x, "value") { "p3" => 1, "rec2020" => 2, _ => 0 }
+                        "forced-colors" => forced = j_str(x, "value") == "active"
+                        _ => {}
+                    }
+                }
+            }
+            p.host.o.dark = dark
+            p.host.o.reduced_motion = less
+            p.host.o.more_contrast = more
+            p.host.o.forced_colors = forced
+            p.host.o.less_transparency = less_transparency
+            p.host.o.less_data = less_data
+            p.host.o.gamut = gamut
+            media_changed(mut c, mut p)
+        }
+        "Emulation.setDefaultBackgroundColorOverride" => {
+            let k = j_at(v, "color")
+            c.transparent = !k.is_null() && j_num(k, "a", 1.0) == 0.0
+        }
+        "Emulation.setUserAgentOverride" => return network_command(mut c, mut p, session, method, v)?
+        "Emulation.setTimezoneOverride" => {
+            let id = j_str(v, "timezoneId")
+            if !set_timezone(mut p, id) { fail cdp_fail("Invalid timezone ID: $id") }
+        }
+        "Emulation.setLocaleOverride" => set_locale(mut p, j_str(v, "locale"))
+        "Emulation.setTouchEmulationEnabled" => {
+            let enabled = j_bool(v, "enabled", false)
+            if p.host.tools.touch != enabled {
+                p.host.tools.touch = enabled
+                p.host.o.pointing = if enabled { .Touch } else { .Mouse }
+                media_changed(mut c,mut p)
+            }
+        }
+        "Emulation.setGeolocationOverride" => control_geolocation(mut p,v,0.0)
+        "Emulation.clearGeolocationOverride" => control_geolocation(mut p,.Null,0.0)
+        "Emulation.setScriptExecutionDisabled" => p.host.tools.scripts_off = j_bool(v, "value", false)
+        "Emulation.canEmulate" => return .Some("{\"result\":true}")
+        "Emulation.setFocusEmulationEnabled" => p.host.tools.force_focus = j_bool(v,"enabled",false)
+        "Emulation.setScrollbarsHidden" | "Emulation.resetPageScaleFactor" => {}
+        "Emulation.setPageScaleFactor" => if j_num(v, "pageScaleFactor", 1.0) != 1.0 { fail cdp_fail("Page scale factors other than 1 aren't supported") }
+        "Emulation.setCPUThrottlingRate" => {
+            let rate = j_num(v, "rate", 1.0)
+            if !(rate >= 1.0) { fail cdp_params("CPU throttling rate must be at least 1") }
+            p.host.tools.slowdown = std.f64.min(rate, 100.0)
+        }
+        "Emulation.setDocumentCookieDisabled" => p.host.tools.no_cookies = j_bool(v, "disabled", false)
+        "Emulation.setAutomationOverride" => p.host.tools.automated = j_bool(v, "enabled", false)
+        "Emulation.setHardwareConcurrencyOverride" => {
+            let n = j_num(v, "hardwareConcurrency", 0.0)
+            if !(n >= 1.0 && n <= 1024.0) { fail cdp_params("HardwareConcurrency must be a positive number") }
+            p.host.tools.cores = n.to_u64()
+        }
+        "Emulation.setEmitTouchEventsForMouse" => c.input.touch_mouse = j_bool(v, "enabled", false)
+        "Emulation.setVisibleSize" => resize(mut c, mut p, j_num(v, "width", 0.0).to_f32(), j_num(v, "height", 0.0).to_f32(), p.host.o.scale)
+        "Emulation.setEmulatedVisionDeficiency" => if j_str(v, "type") != "none" { fail cdp_fail("Vision deficiencies aren't supported") }
+        "Emulation.setAutoDarkModeOverride" => if j_bool(v, "enabled", false) { fail cdp_fail("Automatic dark mode isn't supported") }
+        "Emulation.setSensorOverrideEnabled" => if j_bool(v, "enabled", false) { fail cdp_fail("Sensors aren't supported") }
+        "Emulation.clearIdleOverride" | "Emulation.setIdleOverride" => {
+            let state:u32 = 0
+            if method == "Emulation.setIdleOverride" {
+                if !j_bool(v,"isUserActive",true) { state += 1 }
+                if !j_bool(v,"isScreenUnlocked",true) { state += 2 }
+            }
+            if state != p.host.platform.idle_state {
+                p.host.platform.idle_state = state
+                for i in 0..c.frames.len() {
+                    if c.frames[i].live && p.open_heap(c.frames[i].doc) is .Some(h) {
+                        web.idle_update(mut p.runtimes[h.ix])
+                        p.close_heap(h)
+                    }
+                }
+            }
+        }
+        "Emulation.setVirtualTimePolicy" => {
+            let policy = j_str(v, "policy")
+            if policy != "pause" && policy != "advance" { fail cdp_params("Expected pause or advance") }
+            if j_has(v, "initialVirtualTime") || j_has(v, "maxVirtualTimeTaskStarvationCount") || j_bool(v, "waitForNavigation", false) {
+                fail cdp_params("Only policy and budget are supported")
+            }
+            let budget = j_num(v, "budget", -1.0)
+            if policy == "pause" && j_has(v, "budget") { fail cdp_params("Cannot specify a budget with pause") }
+            if policy == "advance" && !(budget >= 0.000001 && budget <= 600000.0) {
+                fail cdp_params("advance requires a budget between 0.000001 and 600000 ms")
+            }
+            let start = p.pause_time()
+            if start < 0.0 { fail cdp_fail("Virtual time is unavailable while multiple windows share the page") }
+            if policy == "advance" {
+                if !p.step_time((budget * 1_000_000.0).to_u64()) { fail cdp_fail("Virtual time stopped before the budget expired") }
+                c.emit_to(session, "Emulation.virtualTimeBudgetExpired", "{}")
+            }
+            return .Some("{\"virtualTimeTicksBase\":${num(start)}}")
+        }
+        _ => fail unknown(method)
+    }
+    .Some("{}")
+}
+
+/// Give the page another viewport. Frames follow when they're laid out.
+priv fn resize(mut c: Cdp, mut p: web.Page, w: f32, h: f32, scale: f32) {
+    if p.host.o.width == w && p.host.o.height == h && p.host.o.scale == scale { return }
+    p.host.o.width = w
+    p.host.o.height = h
+    p.host.o.scale = scale
+    p.host.view.size = base.Size { w, h }
+    p.host.view.phone_dirty = true
+    media_changed(mut c, mut p)
+    c.emit(.Page, "Page.frameResized", "{}")
+    if p.open_heap(p.top) is .Some(h) {
+        web.user_resized(mut p.runtimes[h.ix])
+        p.close_heap(h)
+    }
+}
+
+/// The screen, for scripts and for style sheets. `None`: as large as the viewport.
+priv fn set_desktop(mut c: Cdp, mut p: web.Page, size: Option<base.Size>) {
+    let now = size ?? base.Size { w: 0.0, h: 0.0 }
+    p.host.tools.desktop = size
+    if p.host.o.screen == now { return }
+    p.host.o.screen = now
+    media_changed(mut c, mut p)
+}
+
+/// Styles depend on the viewport and what it prefers: start them again.
+priv fn media_changed(mut c: Cdp, mut p: web.Page) {
+    for f in c.frames {
+        if !f.live { continue }
+        p.host.enter(f.doc)
+        let size = p.host.view.size
+        p.host.view.css.media = web.media_of(p.host.o, size)
+        p.host.view.sheets_dirty = true
+        p.host.view.layout_dirty = true
+    }
+    p.host.enter(p.top)
+}
+
+priv fn set_agent(mut p: web.Page, agent: str, language: str, platform: str) {
+    p.host.tools.agent = base.own(agent)
+    if language != "" { p.host.tools.language = base.own(language[..language.find(",") ?? language.len()]) }
+    p.host.tools.platform = base.own(platform)
+}
+
+priv fn set_online(mut c: Cdp, mut p: web.Page, on: bool) {
+    if p.host.tools.offline == !on { return }
+    p.host.tools.offline = !on
+    for i in 0..c.frames.len() {
+        if !c.frames[i].live { continue }
+        if p.open_heap(c.frames[i].doc) is .Some(h) {
+            let _ = web.fire_event(mut p.runtimes[h.ix], web.WINDOW, if on { "online" } else { "offline" }, false, false, false)
+            p.close_heap(h)
+        }
+    }
+}
+
+priv fn set_timezone(mut p: web.Page, id: str) -> bool { p.set_zone(id) }
+
+priv fn set_locale(mut p: web.Page, id: str) { p.host.tools.language = id.replace("_", "-") }

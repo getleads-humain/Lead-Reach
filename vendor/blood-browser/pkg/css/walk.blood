@@ -1,0 +1,1017 @@
+namespace css
+
+priv fn bit(name: str) -> u64 {
+    let h = hash_lower(name)
+    1u64 << (h & 63)
+}
+
+/// A necessary subject name from each branch. An unconstrained branch
+/// disables rejection for the whole list. Never invert an approximate
+/// match for :not(), or assume anything about :has() descendants.
+priv fn subject_mask(c: Compound) -> u64 {
+    for a in c.attrs { return bit(a.name) }
+    for t in c.tests {
+        if !(t.k is kw.IS | kw.WHERE | kw.MATCHES | kw.WEBKIT_ANY) { continue }
+        let mask: u64 = 0
+        for s in t.sub.items {
+            let item = s.parts[s.parts.len() - 1]
+            let m = if item.id != "" { bit(item.id) }
+                else if !item.classes.is_empty() { bit(item.classes[0]) }
+                else if item.tag != "" { bit(item.tag) }
+                else { subject_mask(item) }
+            if m == 0 { mask = 0; break }
+            mask |= m
+        }
+        if mask != 0 { return mask }
+    }
+    0
+}
+
+/// Four necessary ancestor bits in a 1024-bit path filter. Zero is
+/// reserved for "no constraint". A single u64 saturated on deep pages
+/// with utility classes, admitting nearly every descendant selector.
+@derive(Copy, Eq)
+priv struct Needs { slots: [u16; 4] = [0; 4] }
+
+priv fn slot(h: u32) -> u16 { (h % 1023 + 1).to_u16() }
+
+priv fn require_name(mut n: Needs, name: str) {
+    let h = hash_lower(name)
+    require_slot(mut n, slot(h))
+    require_slot(mut n, slot(h >> 16))
+}
+
+priv fn require_slot(mut n: Needs, ix: u16) {
+    for i in 0..4 {
+        if n.slots[i] == ix { break }
+        if n.slots[i] == 0 { n.slots[i] = ix; break }
+    }
+}
+
+priv fn required(s: Selector, include_self: bool) -> Needs {
+    let n = Needs {}
+    let i = s.parts.len()
+    let ancestor = include_self
+    while i != 0 {
+        i -= 1
+        let c = s.parts[i]
+        if ancestor {
+            if c.id != "" { require_name(mut n, c.id) }
+            for cl in c.classes { require_name(mut n, cl) }
+            for attr in c.attrs { require_name(mut n,attr.name) }
+            if c.tag != "" { require_name(mut n, c.tag) }
+        }
+        // A positive list can impose ancestor constraints even if it is
+        // inside the subject. Only take requirements common to every arm.
+        for t in c.tests {
+            if !(t.k is kw.IS | kw.WHERE | kw.MATCHES | kw.WEBKIT_ANY) { continue }
+            let common = Needs {}
+            for j in 0..t.sub.items.len() {
+                let sub = required(t.sub.items[j], ancestor)
+                if j == 0 { common = sub; continue }
+                for k in 0..4 {
+                    let ix = common.slots[k]
+                    if ix != sub.slots[0] && ix != sub.slots[1] && ix != sub.slots[2] && ix != sub.slots[3] { common.slots[k] = 0 }
+                }
+            }
+            for ix in common.slots { if ix != 0 { require_slot(mut n, ix) } }
+        }
+        // A preceding sibling is not itself an ancestor. Its *parent*,
+        // however, is still on our path.
+        ancestor = !(c.comb is '+' | '~')
+    }
+    n
+}
+
+@derive(Copy)
+priv struct PathFilter { bits: [u64; 16] = [0; 16], ordinal: u32 = 0 }
+
+@inline
+priv fn mark_name(mut path: PathFilter, name: str) -> u64 {
+    let h = hash_lower(name)
+    for ix in [slot(h),slot(h >> 16)] {
+        path.bits[ix >> 6] |= 1u64 << (ix & 63)
+    }
+    1u64 << (h & 63)
+}
+priv fn mark_element(mut path: PathFilter, d: dom.Document, el: dom.Node) -> u64 {
+    let mask = mark_name(mut path, d.atoms.text(el.name))
+    if el.id != base.NO_ATOM { mask |= mark_name(mut path, d.atoms.text(el.id)) }
+    for cl in el.classes { mask |= mark_name(mut path, d.atoms.text(cl)) }
+    for attr in el.attrs { mask |= mark_name(mut path,d.atoms.text(attr.name)) }
+    mask
+}
+@inline
+priv fn missing_tail(path: PathFilter, needs: Needs) -> bool {
+    for i in 1..4 {
+        let ix = needs.slots[i]
+        if ix == 0 { break }
+        if path.bits[ix >> 6] & (1u64 << (ix & 63)) == 0 { return true }
+    }
+    false
+}
+priv fn own_bits(d: dom.Document, el: dom.Node) -> u64 {
+    let mask = bit(d.atoms.text(el.name))
+    if el.id != base.NO_ATOM { mask |= bit(d.atoms.text(el.id)) }
+    for cl in el.classes { mask |= bit(d.atoms.text(cl)) }
+    for attr in el.attrs { mask |= bit(d.atoms.text(attr.name)) }
+    mask
+}
+
+priv struct Entry {
+    node: base.NodeId
+    parent: u32
+    hits: Vec<Hit>
+    pseudos: Vec<(Pseudo, u32)> = []
+    saw_attr: bool = false
+    place: u64 = 0
+}
+// Matching has already consumed class, id, state and structural dependencies.
+// The cascade reads style, lang and hints directly; substitution reports any
+// additional attr() dependency (including missing attributes and fallbacks).
+priv fn cascade_attr(a: base.Atom) -> bool {
+    a == base.atom.STYLE || a == base.atom.LANG || a == base.atom.WIDTH || a == base.atom.HEIGHT ||
+    a == base.atom.BGCOLOR || a == base.atom.COLOR || a == base.atom.ALIGN || a == base.atom.VALIGN ||
+    a == base.atom.NOSHADE || a == base.atom.BACKGROUND ||
+    a == base.atom.SIZE || a == base.atom.TYPE || a == base.atom.HSPACE || a == base.atom.VSPACE ||
+    a == base.atom.MARGINWIDTH || a == base.atom.LEFTMARGIN || a == base.atom.MARGINHEIGHT ||
+    a == base.atom.TOPMARGIN || a == base.atom.TEXT || a == base.atom.CLEAR ||
+    a == base.atom.NOWRAP || a == base.atom.FACE || a == base.atom.BORDER || a == base.atom.ROWS || a == base.atom.COLS || a == base.atom.BORDERCOLOR || a == base.atom.CELLSPACING || a == base.atom.CELLPADDING
+}
+priv fn equivalent(a: dom.Node, b: dom.Node, all_attrs: bool) -> bool {
+    let compare_all = all_attrs || a.ns is .Svg
+    if a.name != b.name || a.ns != b.ns { return false }
+    let j: u64 = 0
+    for x in a.attrs {
+        if !compare_all && !cascade_attr(x.name) { continue }
+        while j < b.attrs.len() && !compare_all && !cascade_attr(b.attrs[j].name) { j += 1 }
+        if j == b.attrs.len() { return false }
+        let y = b.attrs[j]
+        if x.name != y.name || x.value != y.value || x.ns != y.ns { return false }
+        j += 1
+    }
+    while j < b.attrs.len() {
+        if compare_all || cascade_attr(b.attrs[j].name) { return false }
+        j += 1
+    }
+    true
+}
+// Source order can be ignored for a repeated block only if it cannot
+// change any tie. Fall back to the full match list for long cascades.
+priv fn same_cascade(a: [Hit], b: [Hit]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x == y { continue }
+        if a.len() > 24 || x.r.sheet != y.r.sheet || x.r.block_id != y.r.block_id ||
+            x.r.layer_id != y.r.layer_id || x.spec != y.spec || x.pseudo != y.pseudo ||
+            x.encapsulation != y.encapsulation || x.distance != y.distance { return false }
+        for j in 0..a.len() {
+            if a[j].r.sheet != x.r.sheet || a[j].spec != x.spec || a[j].pseudo != x.pseudo { continue }
+            if x.r.rule.cmp(a[j].r.rule) != y.r.rule.cmp(b[j].r.rule) { return false }
+        }
+    }
+    true
+}
+@overflow(wrap)
+priv fn share_key(el: dom.Node, parent: u32, hits: [Hit]) -> u32 {
+    let h = parent * 65537 + el.name.ix
+    for hit in hits { h = h * 16777619 + hit.r.block_id + hit.r.sheet * 31 }
+    for a in el.attrs { if cascade_attr(a.name) { h = h * 16777619 + hash_lower(a.value) } }
+    h
+}
+priv fn has_samples(e: Engine, n: base.NodeId) -> bool {
+    for p in [Pseudo.None, Pseudo.Before, Pseudo.After, Pseudo.Marker, Pseudo.FirstLine, Pseudo.FirstLetter, Pseudo.Placeholder, Pseudo.Selection, Pseudo.Backdrop, Pseudo.FileSelectorButton, Pseudo.DetailsContent, Pseudo.Scrollbar] {
+        if e.anims.contains((n.ix, p)) { return true }
+    }
+    false
+}
+// Universal resets commonly list multiple pseudo-elements of the same
+// originating element. They have the same parent and substitution inputs;
+// compare the full ordered cascade keys, ignoring only selector identity.
+priv fn same_pseudo_rules(hits:[Hit], a:Pseudo, b:Pseudo) -> bool {
+    let j:u64 = 0
+    for hit in hits {
+        if hit.pseudo != a { continue }
+        while j < hits.len() && hits[j].pseudo != b { j += 1 }
+        if j == hits.len() { return false }
+        let other = hits[j]
+        if hit.r.sheet != other.r.sheet || hit.r.rule != other.r.rule || hit.spec != other.spec ||
+            hit.distance != other.distance || hit.encapsulation != other.encapsulation { return false }
+        j += 1
+    }
+    while j < hits.len() {
+        if hits[j].pseudo == b { return false }
+        j += 1
+    }
+    true
+}
+
+/// Two hashes of what a style is made from: the matched rules, the parent's style and the attributes that
+/// the cascade reads, or all of them after an `attr()`.
+@derive(Copy, Eq)
+pub struct Print {
+    a:u64 = 0, b:u64 = 0
+    /// All attributes are in it, after an `attr()`.
+    all_attrs:bool = false
+    /// The very style of the parent is in it, not just its family.
+    exact:bool = false
+}
+/// A style made before, with those of its pseudo-elements.
+pub struct Made { id:u32, pseudos:Vec<(Pseudo,u32)> }
+
+priv fn family_of(st:Styles, id:u32) -> u32 {
+    if st.family.len() == 0 { return id }
+    st.family.lookup(id) ?? id
+}
+/// Whether a child would come out the same below either of two styles of one element. `cascade` and `compute`
+/// read no more of a parent than this, unless the child says `inherit` for something that may differ here.
+priv fn same_for_children(mut st:Styles, old:u32, next:u32) -> bool {
+    let a = st.resolved[old]
+    let b = st.resolved[next]
+    if a.parent != b.parent && family_of(st,a.parent) != family_of(st,b.parent) { return false }
+    if a.cw != b.cw || a.ch != b.ch || a.alternate_size != b.alternate_size || a.no_box_tree != b.no_box_tree { return false }
+    let x = st.pool[old]
+    let y = st.pool[next]
+    if x.display != y.display || x.decoration.offset != y.decoration.offset || x.container_type != 0 || y.container_type != 0 { return false }
+    // Text style and everything inherited follow from the properties that may not differ.
+    for i in 0..a.props.keys.len() {
+        let p = a.props.keys[i]
+        if own_business(p) { continue }
+        let .Some(v) = read_field(b.props,p) else { return false }
+        if v != a.props.values[i] { return false }
+    }
+    for p in b.props.keys { if !own_business(p) && !has_field(a.props,p) { return false } }
+    if a.var_source != b.var_source || a.var_parent != b.var_parent { return false }
+    if a.var_source != NO_STYLE { return true }
+    if a.vars.len() != b.vars.len() || a.tainted.len() != 0 || b.tainted.len() != 0 { return false }
+    for name in a.vars.keys_view() {
+        let .Some(v) = a.vars.get_view(name) else { return false }
+        let .Some(w) = b.vars.get_view(name) else { return false }
+        if v != w { return false }
+    }
+    st.family_vars = true
+    true
+}
+/// Nothing below an element can tell its new style from the old one.
+priv fn unseen_below(st:Styles, old:u32, now:u32) -> bool {
+    if old == now { return true }
+    old != NO_STYLE && now != NO_STYLE && family_of(st,old) == family_of(st,now) && !st.asked.contains(old)
+}
+/// Properties that aren't inherited and that nothing below looks at.
+priv fn own_business(p:u16) -> bool { PROP_FLAGS[p] & 1 == 0 && (preserved(p,true,true) || not_in_layout(p) || moves(p)) }
+
+@inline
+@overflow(wrap)
+priv fn press(mut p:Print, x:u64) {
+    p.a = (p.a ^ x) * 0x9E37_79B9_7F4A_7C15
+    p.a ^= p.a >> 32
+    p.b = (p.b + x) * 0xC2B2_AE3D_27D4_EB4F
+    p.b ^= p.b >> 29
+}
+priv fn press_text(mut p:Print, s:str) {
+    press(mut p,s.len())
+    let b:[u8] = s
+    let i:u64 = 0
+    let word:u64 = 0
+    while i < b.len() {
+        word = word << 8 | b[i].to_u64()
+        i += 1
+        if i & 7 == 0 { press(mut p,word); word = 0 }
+    }
+    if i & 7 != 0 { press(mut p,word) }
+}
+/// What the cascade of an element reads of the elements around it, beside its parent's style: whether it is
+/// in the closed part of a `<details>`, and the padding that its table wants for cells.
+priv fn place_of(st:Styles, d:dom.Document, n:base.NodeId) -> u64 {
+    let up = d.at(n).parent
+    if up.is_some() && d.is_element(up,base.atom.DETAILS) && !d.is_element(n,base.atom.SUMMARY) {
+        let slot = style_id(st,up,.DetailsContent)
+        if slot < st.pool.len() && st.pool[slot].content_visibility_hidden { return 1 }
+    }
+    if d.is_element(n,base.atom.TD) || d.is_element(n,base.atom.TH) {
+        while up.is_some() && !d.is_element(up,base.atom.TABLE) { up = d.at(up).parent }
+        if up.is_some() && d.attr(up,base.atom.CELLPADDING) is .Some(v) {
+            let p = Print {}
+            press_text(mut p,v)
+            return p.a | 2
+        }
+    }
+    0
+}
+@overflow(wrap)
+priv fn print_of(e:Engine, el:dom.Node, parent:u32, hits:[Hit], root_size:f64, all_attrs:bool, exact:bool, place:u64, sized:u64) -> Print {
+    let p = Print { a:e.generation + 1,all_attrs,exact }
+    press(mut p,(el.name.ix.to_u64() << 32) | parent.to_u64())
+    press(mut p,if el.ns is .Html { 1 } else if el.ns is .Svg { 2 } else if el.ns is .MathMl { 3 } else { 4 })
+    press(mut p,(root_size * 65536.0).to_u64())
+    press(mut p,place)
+    press(mut p,sized)
+    // In any order: the cascade sorts them.
+    let all = Print {}
+    for h in hits {
+        let one = Print { a:e.print_names[h.r.sheet],b:h.r.rule.to_u64() }
+        press(mut one,(h.r.rule.to_u64() << 32) | h.r.sel.to_u64())
+        press(mut one,(h.distance.to_u64() << 8) | h.encapsulation.to_u64())
+        press(mut one,e.print_names[h.r.sheet])
+        all.a += one.a
+        all.b += one.b
+    }
+    press(mut p,all.a)
+    p.b += all.b
+    press(mut p,hits.len())
+    let every = all_attrs || el.ns is .Svg
+    for x in el.attrs {
+        if !every && !cascade_attr(x.name) { continue }
+        press(mut p,x.name.ix.to_u64() | (if x.ns is .None { 0 } else { 1u64 << 40 }))
+        press_text(mut p,x.value)
+    }
+    p
+}
+
+priv fn clear_pseudos(mut st: Styles, n: base.NodeId) {
+    if st.pseudos.len() == 0 { return }
+    for p in [Pseudo.Before, Pseudo.After, Pseudo.Marker, Pseudo.FirstLine, Pseudo.FirstLetter, Pseudo.Placeholder, Pseudo.Selection, Pseudo.Backdrop, Pseudo.FileSelectorButton, Pseudo.DetailsContent, Pseudo.Scrollbar] {
+        st.pseudos.remove((n.ix, p))
+    }
+}
+/// Forget what an element was without its animations: `animated` says it again for those that go on.
+priv fn clear_bases(mut st: Styles, n: base.NodeId) {
+    if st.bases.len() == 0 { return }
+    for p in [Pseudo.None, Pseudo.Before, Pseudo.After, Pseudo.Marker, Pseudo.FirstLine, Pseudo.FirstLetter, Pseudo.Placeholder, Pseudo.Selection, Pseudo.Backdrop, Pseudo.FileSelectorButton, Pseudo.DetailsContent, Pseudo.Scrollbar] {
+        let _ = st.bases.remove((n.ix, p))
+    }
+}
+/// Room for every node of the document.
+priv fn grow(mut st: Styles, doc: dom.Document) {
+    while st.of_node.len() < doc.nodes.len() { st.of_node.push(NO_STYLE) }
+    while st.prints.len() < doc.nodes.len() { st.prints.push(Print {}); st.met.push(0); st.under.push(NO_STYLE) }
+}
+// Class names in utility sheets are often absent from this document.
+// Eliminate impossible universal candidates once per whole-tree walk,
+// including positive nested lists. Never reason from a negative branch.
+priv fn possible_names(d:dom.Document, sel:Selector) -> bool {
+    for c in sel.parts {
+        if c.id != "" && d.atoms.find(c.id).is_none() { return false }
+        for cl in c.classes { if d.atoms.find(cl).is_none() { return false } }
+        for a in c.attrs { if d.atoms.find(a.name).is_none() { return false } }
+        for pred in c.tests {
+            if !(pred.k is kw.IS | kw.WHERE | kw.MATCHES | kw.WEBKIT_ANY | kw.HAS) { continue }
+            let possible = false
+            for sub in pred.sub.items { if possible_names(d,sub) { possible = true; break } }
+            if !possible { return false }
+        }
+    }
+    true
+}
+
+priv fn selector_bucket(index: Map<str, Vec<Ref>>, name: str, fold: bool) -> Option<view Vec<Ref>> {
+    if fold && has_upper(name) { return index.get_view(to_lower(name)) }
+    index.get_view(name)
+}
+priv const START_RULE: u8 = 32
+
+/// The before-change cascade uses the ordinary parent and includes
+/// starting declarations at their original specificity and source order.
+priv fn starting_style(e: Engine, mut doc: dom.Document, mut st: Styles, n: base.NodeId, p: Pseudo,
+                        parent: u32, after: u32, all: [Hit], rem: f64) {
+    if !has_transition(st, after) || st.resolved[after].no_box_tree { return }
+    let subset: Vec<Hit> = []
+    let found = false
+    for hit in all {
+        if hit.pseudo != p { continue }
+        if hit.r.phases & START_RULE != 0 { found = true }
+        subset.push(hit)
+    }
+    if !found { return }
+    let cache = VarCache {}
+    let attr = false
+    let data = cascade(mut cache, e, doc, n, mut subset, p, st, parent, mut attr)
+    let id = compute(mut st, mut doc.atoms, move data, e, rem, parent == NO_STYLE)
+    if !st.resolved[id].no_box_tree { st.starts.insert(after, id) }
+}
+
+pub fn rendered_style(st: Styles, id: u32) -> bool { id < st.resolved.len() && !st.resolved[id].no_box_tree }
+
+/// What a walk of one element alone found out about those below it.
+priv const NOTHING: u8 = 0
+priv const INHERITS: u8 = 1
+/// The root's font size: `rem` can be anywhere.
+priv const REMS: u8 = 2
+
+/// An animated element without its animations.
+pub struct Still {
+    print:Print
+    /// The cascade's result. The base style's own `resolved` won't do: lengths in it are in px already, and an
+    /// animated font size changes those in em.
+    raw:Resolved
+    /// The rules that match. They stay the same from one frame to the next.
+    hits:Vec<Hit>
+}
+
+priv fn list_container(mut st:Styles, n:base.NodeId) { if !st.containers.contains(n) { st.containers.push(n) } }
+
+/// Style `top` and what is below it, as far as `plan` says that something can be different there. `all`:
+/// everything can. `alone`: end at `top` and tell what those below it have to know.
+priv fn style_tree(e: Engine, mut doc: dom.Document, mut st: Styles, mut plan: Plan, top: base.NodeId, depth: u32, all: bool, alone: bool = false) -> u8 {
+    if depth > 32 { return NOTHING }
+    let tree = if depth == 0 { doc.root } else { top }
+    let n = top
+    let before_top = st.of_node[top.ix]
+    let rem_before = if st.root_face != NO_STYLE { st.texts[st.root_face].size } else { -1.0f32 }
+    // Not `all` for the whole walk, but below this element.
+    let within = base.NO_NODE
+    let all = all
+    // The root itself starts from the initial size.
+    let root_size: f64 = if st.root_face != NO_STYLE && doc.at(top).parent != doc.root { st.texts[st.root_face].size.to_f64() } else { 16.0 }
+    let hits: Vec<Hit> = []
+    let left = if depth == 0 { ALL } else { ALL / 64 }
+    let work = Work { tree }
+    let subset: Vec<Hit> = []
+    let masks: Vec<PathFilter> = []
+    let variables = VarCache {}
+    let cache: Map<u32, Entry> = Map.new()
+    // A long tag bucket can contain relational tests (including :has)
+    // for classes that aren't even interned. Filter once per walk, never
+    // across document mutations. Bound temporary storage across all tags.
+    let by_tag:Map<u32,Vec<Ref>> = Map.new()
+    // A folded quirks-mode name need not be interned at the same case.
+    let large = all && (top == doc.root || doc.at(top).parent == doc.root) && doc.nodes.len() >= 256
+    let remaining:u64 = if !e.quirks && large { 2048 } else { 0 }
+    let reduce = !e.quirks && large && e.index.other.len() >= 32 && e.index.other.len() <= 16384
+    let filtered:Vec<Ref> = []
+    if reduce {
+        for ref in e.index.other {
+            let key = ref.hit.r
+            if ref.direct || ref.projected || possible_names(doc,rule_at(e,key).selectors.items[key.sel]) {
+                filtered.push(ref)
+            }
+        }
+    }
+    let universal:[Ref] = if reduce { filtered.view_of() } else { e.index.other.view_of() }
+    if top == doc.root {
+        let estimate = std.num.min(doc.nodes.len(), std.num.min((e.index.classes.len() + e.index.ids.len()) * 4 + 16, 8192))
+        cache.reserve(estimate)
+        st.resolved.reserve(estimate)
+        st.pool.reserve(estimate)
+        st.texts.reserve(estimate / 2)
+    }
+    let a = doc.at(top).parent
+    let initial = PathFilter {}
+    while a.is_some() {
+        if doc.at(a).kind is .Element {
+            let _ = mark_element(mut initial, doc, doc.at(a))
+        }
+        a = doc.at(a).parent
+    }
+    if depth != 0 {
+        let host = doc.at(top).host
+        let _ = mark_element(mut initial,doc,doc.at(host))
+    }
+    masks.push(initial)
+    // Ancestors inside the walk, and by level how many elements of the list came by. A filter is made
+    // for a level when something there has to be matched.
+    let path: Vec<base.NodeId> = []
+    let ordinals: Vec<u32> = [0]
+    while n.is_some() {
+        let level = path.len()
+        let visit = doc.at(n).kind is .Element && doc.at(n).parent.is_some()
+        // A partial restyle can start mid-sibling-list. Leave that one
+        // unknown and let the normal matcher count it.
+        let ordinal: u32 = 0
+        let parent = NO_STYLE
+        // It comes by only for what it inherits: the same rules match.
+        let heir = false
+        if visit {
+            if n != top { ordinal = ordinals[level] + 1; ordinals[level] = ordinal }
+            parent = style_parent(doc,st,n)
+            st.met[n.ix] = st.walk
+            let names = if all || within.is_some() { 0 } else { named(mut plan,doc,n) }
+            if within.is_none() && !all && (names & 4 != 0 || plan.deep.contains(n.ix)) { within = n }
+            let kept = st.prints[n.ix]
+            if !all && within.is_none() && !(alone && n == top) && st.of_node[n.ix] != NO_STYLE && (kept.a != 0 || kept.b != 0) &&
+                !plan.forced.contains(n.ix) && names == 0 && (plan.lists.is_empty() || !plan.lists.contains(doc.at(n).parent.ix)) {
+                heir = st.under[n.ix] != (if kept.exact { parent } else { family_of(st,parent) })
+                if !heir {
+                    visit = false
+                    if st.resolved[st.of_node[n.ix]].query_box { list_container(mut st,n) }
+                    if parent == NO_STYLE { root_size = st.texts[st.root_face].size.to_f64() }
+                }
+            }
+        }
+        if visit {
+            hits.clear()
+            let el = doc.at(n)
+            let moving = !e.anims.is_empty() && has_samples(e, n)
+            // The next frame, or the end of an animation. No rule has to be asked for that.
+            let quick = plan.frame && !all && within.is_none() &&
+                st.under[n.ix] == family_of(st,parent) && st.base_prints.contains(n.ix)
+            if quick && st.base_prints.get_view(n.ix) is .Some(k) { for h in k.hits { hits.push(h) } }
+            let subject:u64 = 0
+            let known = heir && !quick && !e.asks_containers && st.hits_of.contains(n.ix)
+            if known && st.hits_of.get_view(n.ix) is .Some(list) { for h in list.view_of() { hits.push(h) } }
+            if !quick && !known {
+            while masks.len() <= level {
+                let up = masks.len() - 1
+                let child = masks[up]
+                child.ordinal = 0
+                let _ = mark_element(mut child,doc,doc.at(path[up]))
+                masks.push(child)
+            }
+            if doc.at(n).first.is_some() && masks.len() == level + 1 {
+                // Derive the subject and descendant filters from the same
+                // hashes. Matching still sees only the ancestors at level.
+                let child = masks[level]
+                child.ordinal = 0
+                subject = mark_element(mut child,doc,doc.at(n))
+                masks.push(child)
+            } else { subject = own_bits(doc,doc.at(n)) }
+            collect(e, doc, n, universal, tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work)
+            if e.index.tags.get_view(doc.atoms.text(el.name)) is .Some(rs) {
+                if rs.len() >= 12 && rs.len() <= remaining && !by_tag.contains(el.name.ix) {
+                    remaining -= rs.len()
+                    let keep:Vec<Ref> = []
+                    for ref in rs.view_of() {
+                        let key = ref.hit.r
+                        if ref.direct || ref.projected || possible_names(doc,rule_at(e,key).selectors.items[key.sel]) {
+                            keep.push(ref)
+                        }
+                    }
+                    by_tag.insert(el.name.ix,move keep)
+                }
+                if rs.len() >= 12 && by_tag.get_view(el.name.ix) is .Some(fewer) {
+                    collect(e, doc, n, fewer.view_of(), tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work)
+                } else { collect(e, doc, n, rs.view_of(), tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work) }
+            }
+            if el.id != base.NO_ATOM && selector_bucket(e.index.ids, doc.atoms.text(el.id), e.quirks) is .Some(rs) { collect(e, doc, n, rs.view_of(), tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work) }
+            for cl in el.classes {
+                if selector_bucket(e.index.classes, doc.atoms.text(cl), e.quirks) is .Some(rs) { collect(e, doc, n, rs.view_of(), tree, masks[level], subject, ordinal, st, mut hits, mut left, mut work) }
+            }
+            }
+            // Equal img attributes can have different source hints.
+            let share = !(el.name == base.atom.IMG && doc.is_element(el.parent,base.atom.PICTURE))
+            if e.explaining && !quick && !known {
+                let kind:u64 = if all || within.is_some() { 0 } else if heir { 3 } else if plan.forced.contains(n.ix) || alone && n == top || earlier_none(st,n) { 4 }
+                    else if plan.lists.contains(doc.at(n).parent.ix) { 2 } else { 1 }
+                st.tally[kind] += 1
+            }
+            if !quick && !known {
+                if heir && !e.asks_containers && st.hits_of.len() < 8192 { st.hits_of.insert(n.ix,hits.clone()) }
+                else if st.hits_of.len() != 0 { let _ = st.hits_of.remove(n.ix) }
+            }
+            let starting: Vec<Hit> = []
+            let flags: u8 = 0
+            for h in hits { flags |= h.r.phases }
+            if flags & START_RULE != 0 {
+                starting = hits.clone()
+                hits.retain { h => h.r.phases & START_RULE == 0 }
+            }
+            if flags & (8 | 16 | START_RULE) != 0 { share = false }
+            if doc.attr(n, base.atom.STYLE) is .Some(style) && to_lower(style).contains("sibling-") { share = false }
+            // An animated style belongs to one element, and to one frame.
+            let steady = share
+            if moving { share = false }
+            let kept_print = st.prints[n.ix]
+            let place = place_of(st,doc,n)
+            let sized:u64 = 0
+            if e.sizes.len() != 0 && e.sizes.get_view(n.ix) is .Some(size) {
+                let p = Print {}
+                press(mut p,(size.w.to_f64() * 4096.0).to_u64())
+                press(mut p,(size.h.to_f64() * 4096.0).to_u64())
+                sized = p.a | 1
+            }
+            let print = if quick && st.base_prints.get_view(n.ix) is .Some(k) { k.print } else if steady { print_of(e,el,if kept_print.exact { parent } else { family_of(st,parent) },hits,root_size,kept_print.all_attrs,kept_print.exact,place,sized) } else { Print {} }
+            let base_print = print
+            if moving && steady { press(mut print, e.sample_marks.lookup(n.ix) ?? 0) }
+            // Nothing that this style was made from has changed.
+            let earlier = st.of_node[n.ix]
+            // Without its animations it can still be the same.
+            let still = if moving && steady && st.base_prints.get_view(n.ix) is .Some(kept) && kept.print == base_print {
+                match st.bases.lookup((n.ix, Pseudo.None)) {
+                    // Its own animation is over and one of a pseudo-element isn't: settle registered properties first.
+                    .Some(b) => if e.registrations.is_empty() || e.anims.contains((n.ix,Pseudo.None)) { b } else { NO_STYLE }
+                    // Only pseudo-elements were animated.
+                    .None => earlier
+                }
+            } else { NO_STYLE }
+            let same = steady && st.of_node[n.ix] != NO_STYLE && print == kept_print
+            if !same && earlier != NO_STYLE && st.resolved[earlier].query_box { st.containers.retain { c => c != n } }
+            // An animation is over, and what was below it is still there.
+            let headed = false
+            for h in hits { if !(h.pseudo is .None) { headed = true } }
+            let rest = if quick && !moving && !headed && e.registrations.is_empty() { st.bases.lookup((n.ix,Pseudo.None)) ?? earlier } else { NO_STYLE }
+            let hash = if same { 0 } else { share_key(el, parent, hits) }
+            if !same {
+                st.prints[n.ix] = print
+                if st.of_node[n.ix] != NO_STYLE { clear_pseudos(mut st, n); clear_bases(mut st, n) }
+                // What it was in its last animation. Other rules may match by the time the page takes that back.
+                if !moving && st.base_prints.len() != 0 { let _ = st.base_prints.remove(n.ix) }
+            }
+            let shared = rest
+            // Check the actual matches (including structural state), not just the hash.
+            if !same && shared == NO_STYLE && share && cache.get_view(hash) is .Some(old) && parent == old.parent && place == old.place && same_cascade(hits,old.hits) && equivalent(el, doc.at(old.node), old.saw_attr) {
+                for pair in old.pseudos { st.pseudos.insert((n.ix, pair.0), pair.1) }
+                shared = st.of_node[old.node.ix]
+                let exact = st.resolved[shared].asks_parent
+                if old.saw_attr != print.all_attrs || exact != print.exact {
+                    st.prints[n.ix] = print_of(e,el,if exact { parent } else { family_of(st,parent) },hits,root_size,old.saw_attr,exact,place,sized)
+                }
+            }
+            if !same && shared == NO_STYLE && share && !print.all_attrs && !print.exact && st.made.get_view((print.a,print.b)) is .Some(old) {
+                shared = old.id
+                for pair in old.pseudos { st.pseudos.insert((n.ix, pair.0), pair.1) }
+            }
+            if same {
+                if st.resolved[earlier].query_box { list_container(mut st,n) }
+                if parent == NO_STYLE {
+                    st.root_face = st.pool[st.of_node[n.ix]].text
+                    root_size = st.texts[st.root_face].size.to_f64()
+                }
+            }
+            else if shared != NO_STYLE {
+                st.of_node[n.ix] = shared
+            } else {
+                // Capture before cascade sorts hits. Bound retained matches on
+                // pages with long lists of universal selectors.
+                let save = share && parent != NO_STYLE && cache.len() < 16384 && hits.len() <= 128
+                let entry = Entry { node: n, parent, place, hits: if save { hits.clone() } else { [] } }
+                let id = still
+                // The cascade sorts them.
+                let matched: Vec<Hit> = if moving && steady && still == NO_STYLE { hits.clone() } else { [] }
+                let plain: Option<Resolved> = .None
+                if still != NO_STYLE && st.base_prints.get_view(n.ix) is .Some(kept) {
+                    plain = .Some(kept.raw.clone())
+                    // Registered properties are settled below, on what the frame makes of them.
+                    variables.pending = NO_STYLE
+                } else {
+                    let data = cascade(mut variables, e, doc, n, mut hits, Pseudo.None, st, parent, mut entry.saw_attr)
+                    if moving { plain = .Some(data.clone()) }
+                    id = compute(mut st, mut doc.atoms, move data, e, root_size, parent == NO_STYLE)
+                }
+                let exact_base = st.resolved[id].asks_parent
+                let raw: Option<Resolved> = if moving && steady && still == NO_STYLE { plain.clone() } else { .None }
+                if !starting.is_empty() { starting_style(e, mut doc, mut st, n, .None, parent, id, starting, root_size) }
+                if move plain is .Some(r) { id = animated(e, mut doc, n, hits, .None, mut st, id, move r, root_size, parent == NO_STYLE) }
+                if !e.registrations.is_empty() && id != still {
+                    let t = st.texts[st.pool[id].text]
+                    let units = Units { media: e.media, em: t.size.to_f64(), rem: root_size, lh: line_px(t).to_f64() }
+                    finish_registration(mut variables, mut st, id, e.registrations, units)
+                }
+                st.of_node[n.ix] = id
+                if st.pool[id].container_type != 0 {
+                    cache.remove(hash)
+                    // An ineligible size container still stops query selection.
+                    // Container units, however, use the next eligible ancestor.
+                    if st.resolved[id].no_box_tree || !size_box(doc,n,st.pool[id].display) {
+                        st.resolved[id].cw = if parent == NO_STYLE { e.media.container_width } else { st.resolved[parent].cw }
+                        st.resolved[id].ch = if parent == NO_STYLE { e.media.container_height } else { st.resolved[parent].ch }
+                    } else {
+                        list_container(mut st,n)
+                        st.resolved[id].query_box = true
+                    }
+                    if st.resolved[id].query_box && e.sizes.get_view(n.ix) is .Some(size) {
+                        let vertical = !(st.texts[st.pool[id].text].writing_mode is .HorizontalTb)
+                        if !vertical || st.pool[id].container_type == 2 { st.resolved[id].cw = size.w }
+                        if vertical || st.pool[id].container_type == 2 { st.resolved[id].ch = size.h }
+                    }
+                }
+                if parent == NO_STYLE {
+                    st.root_face = st.pool[id].text
+                    root_size = st.texts[st.root_face].size.to_f64()
+                }
+                // Resolve pseudo-element queries against the newly computed
+                // origin before comparing or sharing their matching rule lists.
+                let pseudos: Vec<Pseudo> = []
+                let kept = 0
+                for j in 0..hits.len() {
+                    let h = hits[j]
+                    if !(h.pseudo is .None) {
+                        let ok = true
+                        for cond in rule_at(e,h.r).conditions {
+                            if cond.0 == "container" {
+                                if !container_list(e,st,doc,n,cond.1) { ok = false; break }
+                            }
+                        }
+                        if !ok { continue }
+                        if !pseudos.contains(h.pseudo) { pseudos.push(h.pseudo) }
+                    }
+                    if kept != j { hits[kept] = h }
+                    kept += 1
+                }
+                hits.truncate(kept)
+                if depth == 0 { pseudos.retain { p => can_show(e, doc, st, n, id, p, hits) } }
+                for p in pseudos {
+                    let ix = NO_STYLE
+                    if !moving && starting.is_empty() {
+                        for pair in entry.pseudos {
+                            if same_pseudo_rules(hits,p,pair.0) { ix = pair.1; break }
+                        }
+                    }
+                    if ix == NO_STYLE {
+                        // Cascade sorts its input. Avoid re-sorting the originating
+                        // element and every sibling pseudo for each pseudo-element.
+                        subset.clear()
+                        for h in hits { if h.pseudo == p { subset.push(h) } }
+                        let more = cascade(mut variables, e, doc, n, mut subset, p, st, id, mut entry.saw_attr)
+                        let rest: Option<Resolved> = if moving { .Some(more.clone()) } else { .None }
+                        ix = compute(mut st, mut doc.atoms, move more, e, root_size, false)
+                        if !starting.is_empty() { starting_style(e, mut doc, mut st, n, p, id, ix, starting, root_size) }
+                        if move rest is .Some(r) { ix = animated(e, mut doc, n, hits, p, mut st, ix, move r, root_size, false) }
+                    }
+                    st.pseudos.insert((n.ix, p), ix)
+                    if save || pseudos.len() > 1 { entry.pseudos.push((p, ix)) }
+                }
+                if share {
+                    let exact = st.resolved[id].asks_parent
+                    if entry.saw_attr != print.all_attrs || exact != print.exact {
+                        st.prints[n.ix] = print_of(e,doc.at(n),if exact { parent } else { family_of(st,parent) },hits,root_size,entry.saw_attr,exact,place,sized)
+                    }
+                    if !entry.saw_attr && !exact && parent != NO_STYLE && st.pool[id].container_type == 0 {
+                        let mine:Vec<(Pseudo,u32)> = []
+                        for p in pseudos { if st.pseudos.lookup((n.ix,p)) is .Some(ix) { mine.push((p,ix)) } }
+                        let key = st.prints[n.ix]
+                        st.made.insert((key.a,key.b),Made { id,pseudos:move mine })
+                    }
+                }
+                if moving && (!steady || entry.saw_attr || exact_base || st.resolved[id].asks_parent || st.pool[id].container_type != 0) {
+                    st.prints[n.ix] = Print {}
+                    let _ = st.base_prints.remove(n.ix)
+                } else if move raw is .Some(data) {
+                    st.base_prints.insert(n.ix,Still { print:base_print,raw:move data,hits:matched })
+                }
+                if earlier != NO_STYLE && earlier != id && doc.at(n).first.is_some() && same_for_children(mut st,earlier,id) {
+                    let first = family_of(st,earlier)
+                    st.family.insert(id,first)
+                }
+                if save && st.pool[id].container_type == 0 { cache.insert(hash, move entry) }
+            }
+            st.under[n.ix] = if st.prints[n.ix].exact { parent } else { family_of(st,parent) }
+            if parent == NO_STYLE {
+                st.root_face = st.pool[st.of_node[n.ix]].text
+                root_size = st.texts[st.root_face].size.to_f64()
+                if rem_before >= 0.0 && st.texts[st.root_face].size != rem_before { all = true }
+            }
+        }
+        if alone {
+            if all { return REMS }
+            return if unseen_below(st, before_top, st.of_node[top.ix]) { NOTHING } else { INHERITS }
+        }
+        if doc.at(n).shadow.is_some() {
+            let shadow = doc.at(n).shadow
+            let _ = style_tree(e, mut doc, mut st, mut plan, shadow, depth + 1, all || within.is_some())
+        }
+        if doc.at(n).first.is_some() {
+            path.push(n)
+            ordinals.push(0)
+            n = doc.at(n).first
+        } else {
+            if n == within { within = base.NO_NODE }
+            while n != top && doc.at(n).next.is_none() {
+                n = doc.at(n).parent
+                path.truncate(path.len() - 1)
+                ordinals.truncate(path.len() + 1)
+                if n == within { within = base.NO_NODE }
+            }
+            // The filter for the children of whatever comes next has to be another one.
+            masks.truncate(path.len() + 1)
+            if n == top { break }
+            n = doc.at(n).next
+        }
+    }
+    NOTHING
+}
+
+priv fn earlier_none(st:Styles, n:base.NodeId) -> bool { st.of_node[n.ix] == NO_STYLE }
+
+/// The style that `n` inherits from: through slots and out of shadow trees.
+priv fn style_parent(doc:dom.Document, st:Styles, n:base.NodeId) -> u32 {
+    let up = doc.at(n).parent
+    let host = doc.at(up).host
+    if host.is_some() { return st.of_node[host.ix] }
+    if doc.at(up).shadow.is_some() {
+        let slot = assigned_slot(doc,n)
+        if slot.is_some() && st.of_node[slot.ix] != NO_STYLE { return st.of_node[slot.ix] }
+    }
+    st.of_node[up.ix]
+}
+
+pub fn Engine.style_all(mut e: Engine, mut doc: dom.Document) -> Styles {
+    if e.sheets.is_empty() { reindex(mut e) }
+    shadow_sheets(mut e, doc)
+    let quirks = doc.quirks is .Yes
+    if e.last_media != e.media || e.quirks != quirks {
+        e.quirks = quirks
+        reindex(mut e)
+    }
+    e.epoch += 1
+    let st = Styles { epoch:e.epoch, cyclic_symbols:e.cyclic.clone(), of_node: Vec.with_capacity(doc.nodes.len()), pool: [], texts: [initial_text()],
+        pseudos: Map.new(), exprs: [], strings: [], version: doc.version }
+    st.prints.reserve(doc.nodes.len())
+    st.met.reserve(doc.nodes.len())
+    st.under.reserve(doc.nodes.len())
+    grow(mut st, doc)
+    if document_dark(doc, e.media.dark) {
+        st.texts[0].dark = true
+        st.texts[0].color = base.WHITE
+    }
+    // The page adapter uses pool[0] for the anonymous viewport, not the html box.
+    let viewport = initial_box(0, base.BLACK)
+    viewport.display = .Block
+    finish_box(mut viewport, Display.Block, true)
+    st.pool.push(move viewport)
+    st.resolved.push(Resolved { parent: NO_STYLE, props: Fields {}, vars: Map.new() })
+    let root = doc.root
+    let plan = Plan { all:true }
+    let _ = style_tree(e, mut doc, mut st, mut plan, root, 0, true)
+    sheets_applied(mut e)
+    let made = st.pool.len()
+    set_enough(mut st,made)
+    st
+}
+
+/// The styles agree with the sheets.
+priv fn sheets_applied(mut e:Engine) {
+    e.dirty = false
+    e.sheets_only = false
+    e.sheets_whole = false
+    e.sheets_new = false
+    e.sheet_names.clear()
+    e.sheet_insides.clear()
+    e.sheet_trees.clear()
+}
+
+priv fn renew(mut e: Engine, mut doc: dom.Document, mut styles: Styles) {
+    let old = std.mem.replace(mut styles, e.style_all(mut doc))
+    if e.keep_old { e.old_styles = .Some(move old) }
+}
+pub fn Engine.set_old(mut e: Engine, move old: Styles) { if e.keep_old { e.old_styles = .Some(move old) } }
+/// The styles that the last pass replaced as a whole, when `keep_old` asked for them.
+pub fn Engine.take_old(mut e: Engine) -> Option<Styles> { std.mem.replace(mut e.old_styles, Option<Styles>.None) }
+priv fn generated(st:Styles, n:base.NodeId) -> bool {
+    if style_id(st,n,.FirstLetter) != NO_STYLE || style_id(st,n,.FirstLine) != NO_STYLE { return true }
+    for p in [Pseudo.Before,Pseudo.After,Pseudo.Marker] {
+        let id = style_id(st,n,p)
+        if id == NO_STYLE { continue }
+        let content = st.pool[id].content
+        if !content.is_empty() && !(content[0] is .Normal | .None) { return true }
+    }
+    false
+}
+
+/// Forget a removed subtree, with its shadow trees.
+priv fn forget(mut styles:Styles, doc:dom.Document, top:base.NodeId, depth:u32) {
+    let j = top
+    while j.is_some() {
+        if j.ix < styles.of_node.len() && styles.of_node[j.ix] != NO_STYLE {
+            if styles.resolved[styles.of_node[j.ix]].query_box { styles.containers.retain { c => c != j } }
+            styles.of_node[j.ix] = NO_STYLE
+            styles.prints[j.ix] = Print {}
+            let _ = styles.hits_of.remove(j.ix)
+            clear_pseudos(mut styles,j)
+            clear_bases(mut styles,j)
+        }
+        let shadow = doc.at(j).shadow
+        if shadow.is_some() && depth < 32 { forget(mut styles,doc,shadow,depth+1) }
+        j = doc.next_in(j,top)
+    }
+}
+
+/// Carry out a plan.
+priv fn walk(mut e:Engine, mut doc:dom.Document, mut styles:Styles, mut plan:Plan) {
+    grow(mut styles,doc)
+    let roots = std.mem.take(mut plan.roots)
+    for r in roots { let _ = style_tree(e,mut doc,mut styles,mut plan,r,0,plan.all) }
+    // Ancestors first: what changes below them is then right the first time.
+    let order:Vec<(u32,base.NodeId)> = []
+    for n in plan.alone {
+        let depth:u32 = 0
+        let p = doc.at(n).parent
+        while p.is_some() { depth += 1; p = doc.at(p).parent }
+        order.push((depth,n))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    for item in order {
+        let n = item.1
+        let more = style_tree(e,mut doc,mut styles,mut plan,n,0,false,true)
+        if more != NOTHING { let _ = style_tree(e,mut doc,mut styles,mut plan,n,0,more == REMS) }
+    }
+}
+
+/// Forget the styles of elements that a walk over everything didn't meet.
+priv fn sweep(mut styles:Styles) {
+    for i in 0..styles.of_node.len() {
+        if styles.of_node[i] == NO_STYLE || styles.met[i] == styles.walk { continue }
+        let gone = base.NodeId { ix:i.to_u32() }
+        styles.containers.retain { c => c != gone }
+        styles.of_node[i] = NO_STYLE
+        styles.prints[i] = Print {}
+        let _ = styles.hits_of.remove(gone.ix)
+        clear_pseudos(mut styles,gone)
+        clear_bases(mut styles,gone)
+    }
+}
+
+/// Bring `styles` up to the document's version. Exact: the same computed values as `style_all`.
+pub fn Engine.restyle(mut e: Engine, mut doc: dom.Document, mut styles: Styles) {
+    if e.quirks != (doc.quirks is .Yes) { e.dirty = true; e.sheets_only = false }
+    if !e.dirty && e.media == e.last_media && doc.version == styles.version { return }
+    styles.local_edit = base.NO_NODE
+    let delta = doc.version.wrapping_sub(styles.version)
+    if doc.shadows != 0 {
+        // Inline shadow sheets that nobody announced are found by a whole pass only.
+        if e.discover_shadow_styles { e.dirty = true; e.sheets_only = false }
+        e.shadows = true
+    }
+    // The DOM remembers a single inline style write even when it keeps no journal.
+    let inline = !doc.log_mutations && delta == 1 && doc.inline_version == doc.version
+    let logged = delta == 0 || (doc.log_mutations && delta <= doc.changes.len() && delta <= 4096)
+    let from_sheets = e.dirty && e.sheets_only
+    if (e.dirty && (!from_sheets || e.sheets_new)) || !e.selective || e.media != e.last_media ||
+        overgrown(doc,styles) || document_dark(doc,e.media.dark) != styles.texts[0].dark {
+        e.last_why = W_ANEW
+        renew(mut e, mut doc, mut styles)
+        return
+    }
+    styles.asked_for.clear()
+    let swept = crowded(e,styles)
+    if swept { reuse_slots(mut e,mut styles) }
+    // The prints don't say in which order the sheets are, and one that comes back can have another place.
+    // Rules kept for animations go by the number of their sheet, which may be another one now.
+    if from_sheets { styles.made.clear(); styles.base_prints.clear(); styles.hits_of.clear() }
+    let known = logged || (inline && !from_sheets)
+    let plan = if !known {
+        // Something changed and nobody wrote down what.
+        let whole = Plan { all:true,everywhere:true,why:W_UNLOGGED }
+        let n = doc.at(doc.root).first
+        while n.is_some() {
+            if doc.at(n).kind is .Element { whole.roots.push(n) }
+            n = doc.at(n).next
+        }
+        whole
+    } else if inline && !logged {
+        let write:Vec<dom.Change> = [.Attr { target:doc.inline_target,name:base.atom.STYLE,ns:.None,old:.None }]
+        restyle_plan(e,doc,styles.of_node,write.view_of(),false)
+    } else {
+        let log:[dom.Change] = doc.changes
+        restyle_plan(e,doc,styles.of_node,log[doc.changes.len()-delta..doc.changes.len()],from_sheets)
+    }
+    let first = if known && logged { doc.changes.len()-delta } else { doc.changes.len() }
+    grow(mut styles,doc)
+    for i in first..doc.changes.len() {
+        let .Children { removed,.. } = doc.changes[i] else { continue }
+        for old in removed { if outer_host(doc,old).is_none() { forget(mut styles,doc,old,0) } }
+    }
+    // One element, changed by nothing but style and class, whose boxes layout may keep.
+    let count = plan.roots.len() + plan.alone.len()
+    let one = if count != 1 { base.NO_NODE } else if plan.roots.is_empty() { plan.alone[0] } else { plan.roots[0] }
+    let only = if one.is_some() && known && !from_sheets && delta != 0 && (!inline || one == doc.inline_target) { one } else { base.NO_NODE }
+    for i in first..doc.changes.len() {
+        let .Attr { target,name,.. } = doc.changes[i] else { only = base.NO_NODE; break }
+        if target != only || (name != base.atom.STYLE && name != base.atom.CLASS) { only = base.NO_NODE; break }
+    }
+    if only.is_some() && (swept || e.shadows || !e.anims.is_empty() || styles.local_edits >= 65536 || styles.of_node[only.ix] == NO_STYLE) { only = base.NO_NODE }
+    let had_generated = only.is_some() && generated(styles,only)
+    styles.walk += 1
+    e.last_why = plan.why
+    walk(mut e,mut doc,mut styles,mut plan)
+    if !known { sweep(mut styles) }
+    if only.is_some() {
+        styles.local_edits += 1
+        if !had_generated && !generated(styles,only) {
+            styles.local_edit = only
+            styles.local_delta = delta
+        }
+    }
+    styles.version = doc.version
+    sheets_applied(mut e)
+}
+
+/// After `feedback` said that containers have other sizes: what is inside those, and their units.
+pub fn Engine.restyle_sized(mut e:Engine, mut doc:dom.Document, mut styles:Styles) {
+    let sized = std.mem.take(mut e.resized)
+    if e.was_dirty || e.media != e.last_media || !e.selective || (doc.shadows != 0 && e.discover_shadow_styles) ||
+        doc.version != styles.version || overgrown(doc,styles) {
+        styles = e.style_all(mut doc)
+        return
+    }
+    styles.asked_for.clear()
+    if crowded(e,styles) { reuse_slots(mut e,mut styles) }
+    e.dirty = false
+    styles.local_edit = base.NO_NODE
+    let seen:Set<u32> = Set.new()
+    let roots:Vec<base.NodeId> = []
+    for c in sized {
+        let n = outer_host(doc,c)
+        if n.is_some() && !seen.contains(n.ix) { seen.insert(n.ix); roots.push(n) }
+    }
+    roots.retain { n =>
+        let p = doc.at(n).parent
+        while p.is_some() && !seen.contains(p.ix) { p = doc.at(p).parent }
+        p.is_none()
+    }
+    let plan = Plan {}
+    for n in roots { plan.deep.insert(n.ix) }
+    plan.roots = move roots
+    walk(mut e,mut doc,mut styles,mut plan)
+}

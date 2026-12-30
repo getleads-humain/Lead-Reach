@@ -1,0 +1,63 @@
+/// Proxy URLs, as `--proxy` and `HTTPS_PROXY` give them.
+namespace net
+
+pub struct BadProxy { pub why: str }
+
+/// `http://user:pass@host:3128`, `https://...`, `socks5://...`, `socks5h://...`, or `host:port`
+/// for an HTTP proxy. The user name and password are percent-decoded.
+pub fn parse_proxy(url: str) -> Proxy fails { BadProxy } {
+    let text = url.trim()
+    let at = text.find("://") ?? 0
+    let scheme = if at == 0 { "http" } else { net.lower(text[0..at]) }
+    let rest = if at == 0 { text.clone() } else { base.own(text[at + 3..]) }
+    let port: u16 = if scheme == "http" { 80 }
+        else if scheme == "https" { 443 }
+        else if scheme == "socks5" || scheme == "socks5h" || scheme == "socks" { 1080 }
+        else { fail BadProxy { why: "\"$scheme\" is not a proxy type: use http, https, socks5 or socks5h" } }
+    // Parsed as an HTTP URL, so that every scheme gets the same host rules.
+    let u = try { std.url.parse("http://$rest")? } catch { std.Malformed { .. } => fail BadProxy { why: "the proxy address is malformed" } }
+    if u.host.is_empty() { fail BadProxy { why: "the proxy address has no host" } }
+    // The URL parser drops a port of 80, which is not every scheme's default.
+    if u.port is .Some(p) { port = p } else if proxy_says_80(rest) { port = 80 }
+    Proxy {
+        scheme: if scheme == "socks" { "socks5" } else { move scheme }
+        host: u.host.clone()
+        port
+        user: proxy_decode(u.username())
+        password: proxy_decode(u.password())
+    }
+}
+
+priv fn proxy_says_80(rest: str) -> bool {
+    let end = rest.find("/") ?? rest.len()
+    rest[0..end].ends_with(":80")
+}
+
+priv fn proxy_decode(s: str) -> str {
+    let out = ""
+    try { std.url.decode_segment(s, mut out)?; out } catch { std.Malformed { .. } => base.own(s) }
+}
+
+/// `NO_PROXY`: names separated by commas or spaces.
+pub fn parse_no_proxy(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in list.replace(" ", ",").split(",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+/// `s` with ASCII letters in lower case, always a new string.
+pub fn lower(s: str) -> str from {} {
+    let v = std.bytes.of_str(s)
+    for i in 0..v.len() { v[i] = std.text.ascii_lower(v[i]) }
+    v.into_str() ?? ""
+}
+
+/// A copy of `s` that owes nothing to it.
+pub fn own(s: str) -> str from {} {
+    let out: str = ""
+    out.push(s)
+    out
+}

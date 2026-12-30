@@ -1,0 +1,112 @@
+namespace fonts
+
+/// Synthetic WOFF2 TTC v2. Two directories share six tables (head, maxp, hhea,
+/// glyf/loca and hmtx). Empty glyph, one point at (10,0) with OVERLAP_SIMPLE,
+/// composite with explicit bbox. Both nonempty glyphs have instructions.
+priv const TINY_COLLECTION: [u8; 150] = b"\x77\x4f\x46\x32\x74\x74\x63\x66\x00\x00\x00\x96\x00\x06\x00\x00\x00\x00\x01\xb8\x00\x00\x00\x3c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x36\x04\x06\x02\x24\x0a\x28\x46\x0b\x08\x00\x43\x0a\x05\x00\x02\x00\x00\x02\x06\x00\x01\x00\x00\x00\x01\x02\x03\x04\x05\x06\x00\x01\x00\x00\x00\x01\x02\x03\x04\x05\x1b\xaa\x00\xf8\x8f\xd4\x59\x4d\x8e\x83\xf1\xcf\xfb\xb7\x73\xff\xdb\x5a\xfb\x25\x10\x61\x00\x18\xa0\x15\xf4\x6d\x46\x1f\xb2\xc4\x24\x56\xa0\xc1\x09\x03\x83\x85\x0c\x38\x10\xc2\xe0\xc4\x8d\x85\xfe\xbf\x6b\x57\x09\x1e\xd8\xd8\x5d\xef\xf4\x05"
+
+test "WOFF2 TTC shared tables and all three transforms" {
+    let d = unwrap(TINY_COLLECTION)
+    assert rd32(d, 0) == tag4("ttcf") && rd32(d, 8) == 2
+    let p = off32(d, 12) + 12
+    let q = off32(d, 16) + 12
+    assert p != q && rd32(d, p) == tag4("glyf")
+    let g = off32(d, p + 8)
+    assert g == off32(d, q + 8)
+    let m = off32(d, p + 56)
+    let l = off32(d, p + 72)
+    assert rd16(d, g + 2) == 10 && d[g + 15] == 0x73
+    assert rd16(d, g + 18) == 65535 && d[g + 38] == 2
+    assert rd32(d, l) == 0 && rd16(d, l + 4) == 9 && rd16(d, l + 6) == 20
+    assert rd16(d, m) == 400 && rd16(d, m + 4) == 500
+    assert rd16(d, m + 6) == 10 && rd16(d, m + 8) == 10
+}
+
+test "WOFF1 zlib head and checksum adjustment" {
+    let plain = Vec.zeroed_u8(54)
+    let compressed = std.compress.deflate.deflate_zlib(plain)
+    let b = Vec.zeroed_u8(64)
+    put32(mut b, 0, tag4("wOFF"))
+    put32(mut b, 4, 65536)
+    put32(mut b, 8, 64 + compressed.len().to_u32())
+    put16(mut b, 12, 1)
+    put32(mut b, 16, 84)
+    put32(mut b, 44, tag4("head"))
+    put32(mut b, 48, 64)
+    put32(mut b, 52, compressed.len().to_u32())
+    put32(mut b, 56, 54)
+    b.append_copy(compressed)
+    let d = unwrap(b)
+    assert d.len() == 84 && web_sum(d) == 0xB1B0_AFBA
+    b[48] = 255
+    assert unwrap(b).is_empty()
+}
+
+test "WOFF2 invalid lengths, indices, truncation and bit flips never trap" {
+    let b = web_copy(TINY_COLLECTION, 0, TINY_COLLECTION.len())
+    b[49] = 128
+    assert unwrap(b).is_empty()
+    b[49] = 54
+    b[73] = 255
+    assert unwrap(b).is_empty()
+    for i in 0..TINY_COLLECTION.len() {
+        let d = web_copy(TINY_COLLECTION, 0, TINY_COLLECTION.len())
+        for j in 0..8 {
+            d[i] = TINY_COLLECTION[i] ^ (1u8 << j.to_u8())
+            assert unwrap(d).len() <= WEB_LIMIT
+        }
+        d.truncate(i)
+        if i >= 12 { put32(mut d, 8, i.to_u32()) }
+        assert unwrap(d).is_empty()
+    }
+}
+
+test "WOFF2 horizontal bearings from short loca or explicit input" {
+    let g: [u8; 10] = [0,1,255,255,0,0,0,0,0,0]
+    let l: [u8; 6] = [0,0,0,5,0,5]
+    let m = restore_hmtx([1,0,90,0,7], g, l, 0, 2, 1)?
+    assert rd16(m, 2) == 65535 && rd16(m, 4) == 7
+    let other = restore_hmtx([2,0,90,0,8], g, l, 0, 2, 1)?
+    assert rd16(other, 2) == 8 && rd16(other, 4) == 0
+}
+
+/// Repackage the project's small TrueType fixture as a WOFF with uncompressed
+/// tables. Exercise the handoff from the decoder to the ordinary web face loader.
+test "an unwrapped web face is selectable and has real outlines" {
+    let n = off16(FIX_SIMPLE, 4)
+    let b = Vec.zeroed_u8(44 + n * 20)
+    put32(mut b, 0, tag4("wOFF"))
+    put32(mut b, 4, rd32(FIX_SIMPLE, 0))
+    put16(mut b, 12, n.to_u32())
+    put32(mut b, 16, FIX_SIMPLE.len().to_u32())
+    for i in 0..n {
+        let src = 12 + i * 16
+        let dst = 44 + i * 20
+        let off = b.len()
+        let len = off32(FIX_SIMPLE, src + 12)
+        put32(mut b, dst, rd32(FIX_SIMPLE, src))
+        put32(mut b, dst + 4, off.to_u32())
+        put32(mut b, dst + 8, len.to_u32())
+        put32(mut b, dst + 12, len.to_u32())
+        put32(mut b, dst + 16, rd32(FIX_SIMPLE, src + 4))
+        web_append(mut b, FIX_SIMPLE, off32(FIX_SIMPLE, src + 8), pad4(len))
+    }
+    let size = b.len()
+    put32(mut b, 8, size.to_u32())
+    let db = FontDb.new()
+    assert db.add_web(WebFace { family: "Test Web" }, unwrap(b))
+    let f = db.select(Query { families: ["Test Web"] }, 'A')
+    assert db.outline(f, 2).pts.len() == 4
+}
+
+test "a Brotli stream ends where it says, whatever the length around it counts" {
+    let stream: Vec<u8> = [27,45,0,0,4,156,99,169,142,110,45,130,130,233,233,48,145,19,128,196,90,36,7,61,76,228,32,192,32,250,252,254,202,246,16,30,193,30,50,132,47,6]
+    let words = "the same words, the same words again and again"
+    assert unpacked(stream, 100).len() == words.len()
+    for extra in [1u64,3,40] {
+        let longer = stream.clone()
+        for _ in 0..extra { longer.push(0) }
+        assert unpacked(longer, 100).view_of().eq(std.bytes.of_str(words))
+    }
+    assert unpacked(stream[..20], 100).is_empty()
+}

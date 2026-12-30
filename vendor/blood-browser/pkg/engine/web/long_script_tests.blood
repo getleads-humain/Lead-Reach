@@ -1,0 +1,40 @@
+namespace web
+
+/// What `script` and the page around it wrote to `L`, with a client connected and a tenth of a second for each task.
+priv fn long_script(script: str) -> str fails { std.sys.IoError, ScriptError } {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true, settle_ms: 100 })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("<script>var L=[];onerror=m=>{L.push(m.split(' ').pop())};setTimeout(()=>L.push('timer'),1)</script>$script<script>L.push('next')</script>", "https://long.test/")
+    let _ = p.evaluate("new Promise(r=>setTimeout(r,60))")?
+    p.evaluate("L.join()")?
+}
+
+test "a script that takes too long ends, and the page goes on for a connected client" {
+    assert long_script("<script>Promise.resolve().then(()=>L.push('job'));while(true){}</script>")? == "\"out,job,next,timer\""
+    assert long_script("<script>const f=()=>Promise.resolve().then(f);f()</script>")? == "\"out,next,timer\""
+    assert long_script("<script>setTimeout(()=>{while(true){}},20);setTimeout(()=>L.push('later'),30)</script>")? == "\"next,timer,out,later\""
+}
+
+
+test "long-script recovery keeps its one-second deadline through same-origin error handling" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true, settle_ms: 10 })
+    defer p.close()
+    p.host.tools.on = true
+    let _ = p.set_content("""
+        <iframe id=f srcdoc='<script>function spend(){let end=Date.now()+1500;while(Date.now()<end){};return 1}</script>'></iframe>
+        <script>
+        let log=[];
+        onerror=()=>{ log.push('error'); f.contentWindow.spend(); log.push('late') };
+        setTimeout(()=>log.push('timer'),20);
+        setTimeout(()=>{while(true){}},1);
+        </script>
+        """, "https://long.test/")
+    // The child call is bounded: without preserving recovery's deadline it would
+    // run for about 1.5 s; with it it is interrupted and the later timer runs.
+    let start = now()
+    let _ = p.evaluate("new Promise(r=>setTimeout(r,80))")?
+    let took = now().saturating_sub(start)
+    assert took < 1_300_000_000
+    assert p.evaluate("log.join()")? == "\"error,timer\""
+}

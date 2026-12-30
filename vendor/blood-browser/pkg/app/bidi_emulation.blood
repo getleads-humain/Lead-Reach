@@ -1,0 +1,269 @@
+namespace app
+
+priv struct Override { user: str, tab: str, op: str, params: str }
+
+/// More specific overrides win regardless of command order. Null removes
+/// one layer, revealing the next layer without affecting other contexts.
+priv fn override_index(d: Driver, op: str, user: str, tab: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let scoped = false
+    for i in 0..d.overrides.len() {
+        let o: view Override = d.overrides[i]
+        if o.op != op { continue }
+        if o.tab != "" {
+            if o.tab == tab { return .Some(i) }
+        } else if o.user == user {
+            scoped = true
+            found = .Some(i)
+        } else if o.user == "" && !scoped { found = .Some(i) }
+    }
+    found
+}
+
+priv fn store_override(mut d: Driver, user: str, tab: str, op: str, params: str) {
+    d.overrides.retain { o => o.user != user || o.tab != tab || o.op != op }
+    if params != "" {
+        d.overrides.push(Override { user: base.own(user), tab: base.own(tab), op: base.own(op), params: base.own(params) })
+    }
+}
+
+/// The values a media feature can be given; none for one we can't change.
+priv fn media_choices(name: str) -> Vec<str> {
+    match name {
+        "prefers-color-scheme" => ["light","dark"], "prefers-reduced-motion" | "prefers-reduced-transparency" | "prefers-reduced-data" => ["no-preference","reduce"]
+        "prefers-contrast" => ["no-preference","more"], "forced-colors" => ["none","active"], _ => []
+    }
+}
+
+/// Apply user-context defaults to pages created after an emulation command.
+priv fn apply_overrides(mut f: Front, d: u64, t: u32) needs { std.sys.Poll, Sys } {
+    let user = user_context(f.drivers[d], f.targets[t].ctx)
+    let session = control_session(mut f,t)
+    for i in 0..f.drivers[d].overrides.len() {
+        let o: view Override = f.drivers[d].overrides[i]
+        if override_index(f.drivers[d],o.op,user,"") != .Some(i) { continue }
+        let msg = "{\"id\":0,\"op\":${q(o.op)},\"params\":${o.params}}"
+        to_page(mut f,t.to_u64(),FRAME_DRIVER,session,msg)
+    }
+}
+
+priv fn emulate(mut f: Front, i: u64, d: u64, id: i64, op: str, v: std.json.Value) -> Option<str> needs { std.sys.Poll, Sys } fails { DriverError } {
+    let targets: Vec<u32> = []
+    let users: Vec<str> = []
+    if j_has(v,"userContexts") {
+        users = bidi_list(v,"userContexts")?
+        for t in 0..f.targets.len() {
+            if !f.targets[t].live || !f.drivers[d].contexts.contains(f.targets[t].ctx) { continue }
+            if users.contains(user_context(f.drivers[d],f.targets[t].ctx)) { targets.push(t.to_u32()) }
+        }
+    } else {
+        let list = net_contexts(f,d,v)?
+        targets = net_targets(f,d,list)
+    }
+    if !j_has(v,"contexts") && !j_has(v,"userContexts") { users.push("") }
+    match op {
+        "userAgentClientHints.setClientHintsOverride" => validate_hints(v)?
+        "network.setCacheBehavior" => if !(j_str(v,"cacheBehavior") is "default" | "bypass") { fail invalid_arg("cacheBehavior") }
+        "emulation.setGeolocationOverride" => {
+            if v.get_view("error").is_some() == v.get_view("coordinates").is_some() { fail invalid_arg("Conflicting overrides") }
+            if j_has(v,"error") && j_str(j_at(v,"error"),"type") != "positionUnavailable" { fail invalid_arg("Invalid geolocation error") }
+            if j_has(v,"coordinates") {
+                let position = j_at(v,"coordinates")
+                if !j_has(position,"latitude") || !j_has(position,"longitude") { fail invalid_arg("Missing coordinates") }
+                action_range(position,"latitude",-90.0,90.0,false)?
+                action_range(position,"longitude",-180.0,180.0,false)?
+                action_range(position,"accuracy",0.0,1.0e30,false)?
+                if j_has(position,"altitude") { action_range(position,"altitude",-1.0e30,1.0e30,false)? }
+                if j_has(position,"altitudeAccuracy") {
+                    if !j_has(position,"altitude") { fail invalid_arg("altitudeAccuracy requires altitude") }
+                    action_range(position,"altitudeAccuracy",0.0,1.0e30,false)?
+                }
+                if j_has(position,"speed") { action_range(position,"speed",0.0,1.0e30,false)? }
+                if j_has(position,"heading") {
+                    let heading = j_at(position,"heading").as_f64() ?? fail invalid_arg("Invalid heading")
+                    if heading < 0.0 || heading >= 360.0 { fail invalid_arg("Invalid heading") }
+                }
+            }
+        }
+        "emulation.setScreenSettingsOverride" => {
+            let .Some(size) = v.get_view("screenArea") else { fail invalid_arg("Expected screenArea") }
+            if !size.is_null() && (!wd_integer(j_at(size,"width"),1.0,2147483647.0) || !wd_integer(j_at(size,"height"),1.0,2147483647.0)) { fail invalid_arg("Invalid screen size") }
+        }
+        "emulation.setScreenOrientationOverride" => {
+            let .Some(o) = v.get_view("screenOrientation") else { fail invalid_arg("Missing screenOrientation") }
+            if !o.is_null() {
+                if !(j_str(o,"natural") is "landscape" | "portrait") { fail invalid_arg("Invalid natural orientation") }
+                if !(j_str(o,"type") is "landscape-primary" | "landscape-secondary" | "portrait-primary" | "portrait-secondary") { fail invalid_arg("Invalid screen orientation") }
+            }
+        }
+        "emulation.setMediaFeaturesOverride" => {
+            let .Some(list) = v.get_view("features") else { fail invalid_arg("Missing features") }
+            if !list.is_null() && !list.is_object() { fail invalid_arg("Expected features") }
+            for name in j_keys(list) {
+                if media_choices(name).is_empty() { fail wd_error("unsupported operation","Media feature $name") }
+                if j_has(list,name) && !media_choices(name).contains(wd_string(list,name)?) { fail invalid_arg("Invalid $name") }
+            }
+        }
+        "emulation.setTouchOverride" => {
+            let .Some(count) = v.get_view("maxTouchPoints") else { fail invalid_arg("Missing maxTouchPoints") }
+            if !count.is_null() && !wd_integer(count,0.0,2147483647.0) { fail invalid_arg("Invalid maxTouchPoints") }
+        }
+        "emulation.setTimezoneOverride" | "emulation.setLocaleOverride" | "emulation.setUserAgentOverride" => {
+            let k: str = match op { "emulation.setTimezoneOverride" => "timezone", "emulation.setLocaleOverride" => "locale", _ => "userAgent" }
+            let .Some(x) = v.get_view(k) else { fail invalid_arg("Missing $k") }
+            if !x.is_null() {
+                let s = wd_string(v,k)?
+                if k == "locale" && js.canonical_locale(s) == "" { fail invalid_arg("Invalid locale") }
+                if k == "timezone" {
+                    // An offset stands alone; a zone's name has none after GMT or UTC.
+                    let named = s.starts_with("GMT") || s.starts_with("UTC")
+                    if s == "" || (s.starts_with("+") || s.starts_with("-")) && !zone_shift(s) || named && js.zone_offset(s).is_some() && (s.contains("+") || s.contains("-")) { fail invalid_arg("Invalid timezone") }
+                }
+                if s.contains("\n") || s.contains("\r") || s.contains("\0") || s.len() > 4096 { fail invalid_arg("Invalid $k") }
+            }
+        }
+        "emulation.setScriptingEnabled" => {
+            // Scripts can only be turned off, or back to what the page would have.
+            let .Some(on) = v.get_view("enabled") else { fail invalid_arg("Missing enabled") }
+            if !on.is_null() && on.as_bool() != .Some(false) { fail invalid_arg("Expected false or null") }
+            if !j_has(v,"contexts") && !j_has(v,"userContexts") { fail invalid_arg("Expected contexts or userContexts") }
+        }
+        "emulation.setNetworkConditions" => {
+            if v.get_view("networkConditions").is_none() || j_has(v,"networkConditions") && j_str(j_at(v,"networkConditions"),"type") != "offline" { fail invalid_arg("Invalid network conditions") }
+        }
+        "browsingContext.setViewport" => {
+            let size = j_at(v,"viewport")
+            if !size.is_null() && (!wd_integer(j_at(size,"width"),1.0,16384.0) || !wd_integer(j_at(size,"height"),1.0,16384.0)) { fail invalid_arg("Invalid viewport") }
+        }
+        _ => fail wd_error("unknown command", op)
+    }
+    if targets.len() + f.calls.len() > MAX_CALLS { fail wd_error("unknown error","Command limit") }
+    let reset = match op {
+        "userAgentClientHints.setClientHintsOverride" => !j_has(v,"clientHints")
+        "emulation.setNetworkConditions" => !j_has(v,"networkConditions")
+        "emulation.setScreenOrientationOverride" => !j_has(v,"screenOrientation")
+        "emulation.setTouchOverride" => !j_has(v,"maxTouchPoints")
+        "emulation.setMediaFeaturesOverride" => !j_has(v,"features")
+        "emulation.setLocaleOverride" => !j_has(v,"locale")
+        "emulation.setTimezoneOverride" => !j_has(v,"timezone")
+        "emulation.setUserAgentOverride" => !j_has(v,"userAgent")
+        "emulation.setScriptingEnabled" => !j_has(v,"enabled")
+        "emulation.setScreenSettingsOverride" => !j_has(v,"screenArea")
+        "emulation.setGeolocationOverride" => !j_has(v,"coordinates") && !j_has(v,"error")
+        _ => false
+    }
+    let params = if reset { "" } else { v.encode() }
+    if params.len() > 16384 { fail invalid_arg("Emulation parameter limit") }
+    for user in users {
+        if op == "browsingContext.setViewport" {
+            // Omission means unchanged; null explicitly restores defaults.
+            // Retain both keys for tabs that don't yet exist.
+            let previous: std.json.Value = if override_index(f.drivers[d],op,user,"") is .Some(pos) {
+                std.json.Value.parse(f.drivers[d].overrides[pos].params) ?? .Null
+            } else { .Null }
+            let merged = std.json.object()
+            for key in ["viewport","devicePixelRatio"] {
+                if v.get_view(key).is_some() { merged.push(key,j_at(v,key)) }
+                else if previous.get_view(key).is_some() { merged.push(key,j_at(previous,key)) }
+            }
+            store_override(mut f.drivers[d],user,"",op,std.json.ObjectBuilder.finish(move merged).encode())
+        } else { store_override(mut f.drivers[d],user,"",op,params) }
+    }
+    // The session's cache behaviour is every tab's: what single tabs had is forgotten.
+    if op == "network.setCacheBehavior" && users.contains("") { f.drivers[d].overrides.retain { o => o.op != op || o.tab == "" } }
+    if targets.is_empty() { return .Some("{}") }
+    let batch = f.sequence + 1
+    for t in targets {
+        let tab = f.targets[t].id.clone()
+        let user = user_context(f.drivers[d],f.targets[t].ctx)
+        if users.is_empty() { store_override(mut f.drivers[d],"",tab,op,params) }
+        if override_index(f.drivers[d],op,user,tab) is .Some(n) {
+            let config = std.json.Value.parse(f.drivers[d].overrides[n].params) ?? .Null
+            driver_send(mut f,d,i,id,t,op,config)?
+        } else { driver_send(mut f,d,i,id,t,op,v)? }
+        let index = f.calls.len() - 1
+        f.calls[index].batch = batch
+    }
+    .None
+}
+
+priv fn page_emulate(mut c: Cdp, mut p: web.Page, op: str, v: std.json.Value) -> str fails { DriverError } {
+    match op {
+        "emulation.setScreenSettingsOverride" => {
+            let size = j_at(v,"screenArea")
+            if !c.override_screen { c.actual_screen = p.host.tools.desktop.clone() }
+            c.override_screen = !size.is_null()
+            let screen: Option<base.Size> = if size.is_null() { c.actual_screen.clone() } else { .Some(base.Size { w: j_num(size,"width",0.0).to_f32(), h: j_num(size,"height",0.0).to_f32() }) }
+            set_desktop(mut c, mut p, screen)
+        }
+        "userAgentClientHints.setClientHintsOverride" => {
+            p.host.tools.client_hints = j_at(v,"clientHints")
+            send_headers(c,p)
+        }
+        "emulation.setMediaFeaturesOverride" => {
+            let all: Vec<str> = []
+            let list = j_at(v,"features")
+            for name in ["prefers-color-scheme","prefers-reduced-motion","prefers-contrast","forced-colors","prefers-reduced-transparency","prefers-reduced-data"] {
+                all.push("{\"name\":\"$name\",\"value\":${q(j_str(list,name))}}")
+            }
+            let media: str = if p.host.o.print { "print" } else { "" }
+            let params = std.json.Value.parse("{\"media\":\"$media\",\"features\":[${std.text.join(all,",")}]}") ?? .Null
+            let _ = emulation_command(mut c, mut p, 0, "Emulation.setEmulatedMedia", params) catch { e => fail invalid_arg(e.message) }
+        }
+        "network.setCacheBehavior" => p.host.io.tap.disable_cache = j_str(v,"cacheBehavior") == "bypass"
+        "emulation.setScreenOrientationOverride" => {
+            let o = j_at(v,"screenOrientation")
+            let kind = j_str(o,"type")
+            let angle: u16 = if kind == "" || kind.starts_with(j_str(o,"natural")) { 0 } else { 90 }
+            if kind.ends_with("secondary") { angle += 180 }
+            let turned = p.host.tools.orientation_angle != angle || p.host.tools.orientation != kind
+            p.host.tools.orientation_angle = angle
+            p.host.tools.orientation = kind
+            if turned && p.open_heap(p.top) is .Some(h) { web.user_turned(mut p.runtimes[h.ix]); p.close_heap(h) }
+        }
+        "emulation.setTouchOverride" => {
+            let points = j_num(v,"maxTouchPoints",0.0).to_i32()
+            p.host.tools.touch = points > 0
+            p.host.tools.max_touch_points = if points > 0 { points } else { 1 }
+        }
+        "emulation.setTimezoneOverride" => {
+            let zone = j_str(v,"timezone")
+            if !set_timezone(mut p,zone) { fail invalid_arg("Invalid timezone ID: $zone") }
+        }
+        "emulation.setLocaleOverride" => {
+            // Unlike CDP's override, this one reaches the servers too.
+            let locale = if j_has(v,"locale") { js.canonical_locale(j_str(v,"locale")) } else { "" }
+            set_locale(mut p, if locale == "" { c.config.language.clone() } else { locale.clone() })
+            c.net.language = locale
+            send_headers(c,p)
+        }
+        "emulation.setGeolocationOverride" => {
+            let pos = j_at(v,"coordinates")
+            control_geolocation(mut p,pos,1.0)
+            p.host.tools.no_place = j_has(v,"error")
+        }
+        "emulation.setUserAgentOverride" => {
+            let agent = if j_has(v, "userAgent") { j_str(v,"userAgent") } else { c.config.user_agent.clone() }
+            let _ = network_command(mut c,mut p,0,"Network.setUserAgentOverride",std.json.Value.parse("{\"userAgent\":${q(agent)}}") ?? .Null) ?? fail invalid_arg("Invalid user agent")
+        }
+        "emulation.setNetworkConditions" => {
+            let params = std.json.Value.parse("{\"offline\":${j_has(v,"networkConditions")}}") ?? .Null
+            let _ = network_command(mut c,mut p,0,"Network.emulateNetworkConditions",params) ?? fail invalid_arg("Network conditions")
+        }
+        "emulation.setScriptingEnabled" => p.host.tools.scripts_off = !j_bool(v,"enabled",true)
+        _ => fail wd_error("unknown command",op)
+    }
+    "{}"
+}
+
+/// `+HH:MM` or `-HH:MM`. It has to be refused here: what is kept for later tabs must be right.
+priv fn zone_shift(s: str) -> bool {
+    if s.len() != 6 || s.byte(3) != ':' { return false }
+    for i in [1u64, 2, 4, 5] { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    s[1..3] <= "23" && s[4..6] <= "59"
+}
+
+test "Zone offsets are whole hours and minutes" {
+    assert zone_shift("+05:30") && zone_shift("-23:59")
+    for bad in ["+05:0", "+5:30", "+24:00", "+05:60", "05:30", "+05:3x"] { assert !zone_shift(bad) }
+}

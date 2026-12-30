@@ -1,0 +1,1126 @@
+/// Box generation: from styled nodes to the box tree, with anonymous boxes, pseudo-elements,
+/// list markers and table fix-ups. It walks with its own stack, so document depth doesn't matter.
+namespace layout
+
+/// Boxes nested deeper than this are attached to the ancestor at the limit instead, which bounds
+/// the recursion of layout. Chrome's parser stops nesting elements at 512.
+pub const MAX_DEPTH: u32 = 560
+
+priv struct Frame {
+    /// Next child to visit.
+    next: base.NodeId
+    /// Box the children go into, and the box this element made (`NONE` for `display: contents`).
+    box: u32
+    made: u32
+    el: base.NodeId
+    style: u32
+    /// Containing blocks for absolute and fixed descendants.
+    cb_abs: u32
+    cb_fix: u32
+    /// Host whose children are visited through a `<slot>` called `slot`.
+    host: base.NodeId = base.NO_NODE
+    slot: str = ""
+    counters: u64 = 0
+    summary_only: bool = false
+    skip_summary: bool = false
+}
+
+priv struct Counter { name: base.Atom, value: i32, level: u64, reversed:bool = false }
+
+pub struct Builder {
+    pub letters: bool = false
+    pub scope: base.NodeId = base.NO_NODE
+    pub only: base.NodeId = base.NO_NODE
+    priv counters: Vec<Counter> = []
+    /// Increments of counters so far.
+    priv counted: u64 = 0
+    priv quotes: u32 = 0
+    /// Generated text, named by `Work.src`.
+    pub texts: Vec<str>
+    pub list_item: base.Atom
+    priv level: u64 = 0
+    priv body: base.NodeId = base.NO_NODE
+    /// Some text depends on what came before in the document: numbers, counters, quotes.
+    priv observed: bool = false
+    /// Something moved a counter, whether or not one is shown.
+    priv moved: bool = false
+}
+
+@inline
+pub fn Ctx.set(mut c: Ctx, b: u32, flag: u32) { c.w[b].flags |= flag }
+
+pub fn Ctx.add_box(mut c: Ctx, move x: LBox, ls: u32, flags: u32) -> u32 {
+    let at = c.t.boxes.len().to_u32()
+    c.t.boxes.push(move x)
+    c.w.push(Work { ls, flags, by:c.by, by_pseudo:c.by_pseudo })
+    at
+}
+
+/// The element or pseudo-element whose style box `b` has.
+priv fn owner_of(c:Ctx,b:u32) -> (u32,css.Pseudo) {
+    let x = c.t.boxes[b]
+    if x.node.is_some() && !(x.kind is .Text) { (x.node.ix,x.pseudo) } else { (c.w[b].by,c.w[b].by_pseudo) }
+}
+
+priv fn made_for(mut c:Ctx,b:u32) {
+    let who = owner_of(c,b)
+    c.by = who.0
+    c.by_pseudo = who.1
+}
+
+/// Put `b` last in `p`.
+pub fn Ctx.attach(mut c: Ctx, p: u32, b: u32) {
+    let to = p
+    while c.w[to].depth >= MAX_DEPTH && c.t.boxes[to].parent != NONE { to = c.t.boxes[to].parent }
+    c.w[b].depth = c.w[to].depth + 1
+    c.t.boxes[b].parent = to
+    c.t.boxes[b].origin = to
+    let last = c.t.boxes[to].last
+    if last == NONE { c.t.boxes[to].first = b } else { c.t.boxes[last].next = b }
+    c.t.boxes[to].last = b
+}
+
+/// `float`, `position` and flex or grid parents make a box block-level.
+priv fn blockify(d: css.Display) -> css.Display {
+    match d {
+        .Inline | .InlineBlock | .Ruby | .RubyBase | .RubyText => .Block
+        .InlineFlex => .Flex
+        .InlineGrid => .Grid
+        .InlineTable => .Table
+        .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow | .TableCell | .TableColumnGroup | .TableColumn | .TableCaption => .Block
+        _ => d
+    }
+}
+
+priv fn kind_of(d: css.Display) -> Kind {
+    match d {
+        .Inline | .Ruby | .RubyBase | .Contents | .None => .Inline
+        .Block | .FlowRoot | .InlineBlock | .ListItem | .RubyText => .Block
+        .Flex | .InlineFlex => .Flex
+        .Grid | .InlineGrid => .Grid
+        .Table | .InlineTable => .Table
+        .TableRowGroup | .TableHeaderGroup | .TableFooterGroup => .TableGroup
+        .TableRow => .TableRow
+        .TableCell => .TableCell
+        .TableColumnGroup | .TableColumn => .TableColumn
+        .TableCaption => .TableCaption
+    }
+}
+
+priv fn is_inline_display(d: css.Display) -> bool {
+    d is .Inline | .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable | .Ruby | .RubyBase | .RubyText | .Contents
+}
+
+priv fn picture_tag(a: base.Atom) -> bool { a == base.atom.IMG || a == base.atom.CANVAS || a == base.atom.VIDEO || a == base.atom.IFRAME || a == base.atom.EMBED || a == base.atom.OBJECT }
+
+priv fn is_field_tag(doc: dom.Document, n: base.NodeId) -> bool {
+    doc.is_element(n,base.atom.INPUT) || doc.is_element(n,base.atom.SELECT) || doc.is_element(n,base.atom.TEXTAREA)
+}
+
+/// Elements whose inside layout doesn't see: sized as replaced content.
+priv fn is_replaced_tag(doc: dom.Document, n: base.NodeId) -> bool {
+    let x: view dom.Node = doc.at(n)
+    if x.ns is .Svg { return x.name == base.atom.SVG }
+    if !(x.ns is .Html) { return false }
+    let a = x.name
+    a == base.atom.IMG || a == base.atom.CANVAS || a == base.atom.VIDEO || a == base.atom.IFRAME || a == base.atom.EMBED
+        || a == base.atom.INPUT || doc.atoms.text(a) == "textarea" || a == base.atom.SELECT || a == base.atom.PROGRESS
+        || a == base.atom.METER || a == base.atom.AUDIO
+}
+
+pub fn all_space(t: str) -> bool {
+    let b: [u8] = t
+    for i in 0..b.len() {
+        if !(b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r') { return false }
+    }
+    true
+}
+
+pub fn collapses(w: css.WhiteSpace) -> bool { w is .Normal | .NoWrap | .PreLine }
+
+/// Text that makes no box of its own between blocks: collapsible white space only.
+priv fn is_blank(t: str, w: css.WhiteSpace) -> bool {
+    match w {
+        .Normal | .NoWrap => all_space(t)
+        .PreLine => all_space(t) && !t.contains("\n")
+        _ => false
+    }
+}
+
+pub fn Ctx.build(mut c: Ctx, mut b: Builder, doc: dom.Document, s: css.Styles, replaced: Map<u32, Replaced>) {
+    let stack: Vec<Frame> = []
+    let parent = if b.scope.is_none() { doc.root } else { b.scope }
+    if parent.ix >= doc.nodes.len() { return }
+    let first = if b.only.is_some() { b.only } else { doc.at(parent).first }
+    stack.push(Frame { next: first, box: 0, made: 0, el: base.NO_NODE, style: NONE, cb_abs: 0, cb_fix: 0 })
+    if parent == doc.root { b.body = find_body(doc) }
+    for key in s.pseudos.keys_view() { if key.1 is .FirstLetter { b.letters = true; break } }
+    walk_nodes(mut c,mut b,doc,s,replaced,mut stack)
+    c.counted = b.observed
+}
+
+/// Visit everything on the stack, making boxes.
+priv fn walk_nodes(mut c: Ctx, mut b: Builder, doc: dom.Document, s: css.Styles, replaced: Map<u32, Replaced>, mut stack: Vec<Frame>) {
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let n = stack[top].next
+        b.level = top
+        if c.t.boxes.len() >= c.max_boxes { c.t.cut = true }
+        if n.is_none() || c.t.cut {
+            leave(mut c, mut b, doc, s, stack[top])
+            // The closed content slot is a separate formatting context.
+            // Retain geometry for synchronous client-rect queries, but do
+            // not attach it to the paint tree or the summary's normal flow.
+            let p = stack[top].made
+            if stack[top].summary_only && p != NONE && c.w[p].depth < MAX_DEPTH - 1 {
+                let first = doc.at(stack[top].el).first
+                let style = stack[top].style
+                let ls = c.anon_style(c.st(p).text,style,.FlowRoot)
+                made_for(mut c,p)
+                let x = c.add_box(LBox { kind:.Block,style,parent:p,origin:p },ls,W_ANON | W_ROOT | W_GONE)
+                c.w[x].depth = c.w[p].depth + 1
+                c.oof.push(x)
+                stack[top] = Frame { next:first,box:x,made:x,el:base.NO_NODE,style,cb_abs:x,cb_fix:x,skip_summary:true,counters:b.counters.len() }
+                continue
+            }
+            if c.has(stack[top].box,W_GONE) { b.counters.truncate(stack[top].counters) }
+            stack.truncate(top)
+            continue
+        }
+        // Move on to the following sibling, or the next child given to the same slot.
+        let host = stack[top].host
+        let after = doc.at(n).next
+        if host.is_some() {
+            while after.is_some() && !slotted(doc, after, stack[top].slot) { after = doc.at(after).next }
+        }
+        stack[top].next = if top == 0 && b.only.is_some() { base.NO_NODE } else { after }
+        let k = doc.at(n).kind
+        if k is .Element {
+            if stack[top].skip_summary && doc.is_element(n,base.atom.SUMMARY) {
+                stack[top].skip_summary = false
+                continue
+            }
+            if stack[top].summary_only && !doc.is_element(n, base.atom.SUMMARY) { continue }
+            if stack[top].summary_only { stack[top].next = base.NO_NODE }
+            if c.splicing && keep_child(mut c,stack[top].box,n) { continue }
+            enter(mut c, mut b, doc, s, replaced, mut stack, n)
+        } else if k is .Text | .CData {
+            if stack[top].summary_only || stack[top].style == NONE { continue }
+            let t: view str = doc.at(n).text
+            if t.is_empty() { continue }
+            if c.splicing && keep_child(mut c,stack[top].box,n) { continue }
+            if stack[top].el.is_some() { c.by = stack[top].el.ix; c.by_pseudo = .None } else { let in_box = stack[top].box; made_for(mut c,in_box) }
+            formatted_text(mut c,mut b,doc,s,stack[top].box,stack[top].style,n,t)
+        }
+    }
+}
+
+priv fn find_body(doc: dom.Document) -> base.NodeId {
+    let at = doc.at(doc.root).first
+    while at.is_some() {
+        if doc.at(at).kind is .Element {
+            let k = doc.at(at).first
+            while k.is_some() {
+                if doc.is_element(k, base.atom.BODY) { return k }
+                k = doc.at(k).next
+            }
+            return base.NO_NODE
+        }
+        at = doc.at(at).next
+    }
+    base.NO_NODE
+}
+
+/// A text box under `parent`. `style` is the pool index of the element whose text it is.
+priv fn add_text(mut c: Ctx, s: css.Styles, parent: u32, style: u32, node: base.NodeId, src: u32, t: str) {
+    // White space straight in a table, a row or a group of rows is no content, not even between words or as written.
+    if c.t.boxes[parent].kind is .Table | .TableGroup | .TableRow && all_space(t) { return }
+    let el = c.style_of(s, style)
+    let tx = c.ls[el].text
+    let ls = c.anon_style(tx, style, .Inline)
+    // White-space preservation belongs inside the item. A run made
+    // entirely of document white space never creates a flex/grid item.
+    let items = c.t.boxes[parent].kind is .Flex | .Grid
+    let blank = if items { all_space(t) } else { is_blank(t,s.texts[tx].white_space) }
+    let flags: u32 = if blank { W_SPACE } else { 0 }
+    let x = c.add_box(LBox { kind: .Text, inline_level: true, node, style }, ls, flags)
+    c.w[x].src = src
+    c.attach(parent, x)
+    if node.is_some() && c.t.of_node.len() > node.ix { c.t.of_node[node.ix] = x }
+}
+
+priv fn slotted(doc: dom.Document, n: base.NodeId, name: str) -> bool {
+    if doc.at(n).kind is .Element {
+        if doc.attr(n, base.atom.SLOT) is .Some(v) { return v == name }
+        return name.is_empty()
+    }
+    doc.at(n).kind is .Text && name.is_empty()
+}
+
+priv fn first_slotted(doc: dom.Document, host: base.NodeId, name: str) -> base.NodeId {
+    let at = doc.at(host).first
+    while at.is_some() && !slotted(doc, at, name) { at = doc.at(at).next }
+    at
+}
+
+/// The first node shown in an element, and for a slot with content whose children they are.
+priv struct Inside { next: base.NodeId, host: base.NodeId = base.NO_NODE, slot: str = "" }
+
+priv fn inside(doc: dom.Document, n: base.NodeId) -> Inside {
+    let out = Inside { next: doc.at(n).first }
+    if doc.at(n).shadow.is_some() {
+        out.next = doc.at(doc.at(n).shadow).first
+    } else if doc.is_element(n, base.atom.SLOT) {
+        let h = shadow_host(doc, n)
+        if h.is_some() {
+            if doc.attr(n, base.atom.NAME) is .Some(v) { out.slot = base.own(v) }
+            let f = first_slotted(doc, h, out.slot)
+            if f.is_some() && css.assigned_slot(doc, f) == n {
+                out.next = f
+                out.host = h
+            }
+        }
+    }
+    out
+}
+
+priv fn shadow_host(doc: dom.Document, n: base.NodeId) -> base.NodeId {
+    let at = doc.at(n).parent
+    while at.is_some() {
+        if doc.at(at).kind is .Fragment { return doc.at(at).host }
+        at = doc.at(at).parent
+    }
+    base.NO_NODE
+}
+
+priv fn enter(mut c: Ctx, mut b: Builder, doc: dom.Document, s: css.Styles, replaced: Map<u32, Replaced>, mut stack: Vec<Frame>, n: base.NodeId) {
+    let top = stack.len() - 1
+    if s.of_node.len() <= n.ix { return }
+    let pool = s.of_node[n.ix]
+    if pool == css.NO_STYLE || s.pool[pool].display is .None { return }
+    let ls = c.style_of(s, pool)
+    let parent = stack[top].box
+    let mark = b.counters.len()
+    count(mut b, doc, s, pool, n)
+    let made: u32 = NONE
+    let inner = parent
+    let abs = stack[top].cb_abs
+    let fix = stack[top].cb_fix
+    let Inside { next, host, slot } = inside(doc, n)
+    let display = c.ls[ls].display
+    if display is .Inline && doc.is_element(n,base.atom.RP) && c.has(parent,W_RUBY) { return }
+    // CSS Display: contents on the document element computes to block. Without
+    // this root, flattened text would bypass the normal formatting context.
+    if !(display is .Contents) || parent == 0 {
+        // Preserve DOM-based inheritance, but top-layer boxes and their
+        // backdrops have the viewport as their layout and paint parent.
+        if doc.at(n).flags & dom.F_TOP != 0 && doc.top_layer.contains(n.ix) {
+            parent = 0
+            abs = 0
+            fix = 0
+            let back = css.style_id(s,n,.Backdrop)
+            if back != css.NO_STYLE && !(s.pool[back].display is .None) {
+                let bstyle = c.style_of(s,back)
+                let _ = make(mut c,doc,s,0,n,.Backdrop,back,bstyle,0,0)
+            }
+        }
+        let x = make(mut c, doc, s, parent, n, .None, pool, ls, abs, fix)
+        c.t.of_node[n.ix] = x
+        made = x
+        inner = x
+        if n == b.body { c.set(x, W_BODY) }
+        if c.t.boxes[x].kind is .TableCell {
+            c.t.boxes[x].col_span = positive(doc,n,base.atom.COLSPAN,1)
+            c.t.boxes[x].row_span = if int_attr(doc,n,base.atom.ROWSPAN) is .Some(0) { NONE } else { positive(doc,n,base.atom.ROWSPAN,1) }
+        }
+        if c.t.boxes[x].kind is .TableColumn { c.t.boxes[x].col_span = positive(doc,n,base.atom.SPAN,1) }
+        if lone_image(s.pool[pool].content) {
+            replace(mut c, x)
+            if c.t.boxes[x].kind is .Replaced { c.t.generated.insert(x,0) }
+        } else if replaced.get_view(n.ix) is .Some(r) {
+            let nat = r.to_owned()
+            if doc.is_element(n, base.atom.CANVAS) { let zoom = s.texts[c.ls[ls].text].zoom; nat.w *= zoom; nat.h *= zoom }
+            c.w[x].nat = nat
+            replace(mut c, x)
+        } else if is_replaced_tag(doc, n) {
+            if !picture_tag(doc.at(n).name) { c.w[x].sign = YIELDS }
+            if doc.is_element(n, base.atom.INPUT) || doc.is_element(n, base.atom.SELECT) || doc.is_element(n, base.atom.TEXTAREA) {
+                c.set(x, W_SCROLLER_TEXT | W_FIELD)
+            } else {
+                let t: view css.TextStyle = s.texts[c.ls[ls].text]
+                let nat = control_size(doc, n, t.size)
+                if doc.is_element(n, base.atom.CANVAS) { nat.w *= t.zoom; nat.h *= t.zoom }
+                c.w[x].nat = nat
+            }
+            if doc.is_element(n,base.atom.IMG) { missing_image(mut c,doc,n,x) }
+            // As blocks these fill the width like any other.
+            if doc.is_element(n,base.atom.PROGRESS) || doc.is_element(n,base.atom.METER) { c.set(x,W_FALLBACK) }
+            replace(mut c, x)
+        }
+        let k = c.t.boxes[x].kind
+        if k is .Replaced | .Break | .WordBreak {
+            if doc.is_element(n, base.atom.IMG) {
+                c.set(x, W_IMAGE)
+                // A size-contained image can't feed the chosen resource's
+                // dimensions back into the slot used to select that resource.
+                // Keep the CSS/attribute aspect ratio, not the decoded ratio.
+                if c.ls[ls].contain & 1 != 0 && css.contained_image_size(s,pool) is .Some(size) {
+                    c.w[x].flags &= ~(W_ALT | W_FALLBACK)
+                    c.w[x].nat = Replaced { w:size.w,h:size.h,ratio:0.0 }
+                }
+            }
+            // Custom checkboxes and radios can generate ::before and ::after
+            // when their native appearance is disabled. Other replaced content
+            // (including other form controls and images) remains atomic.
+            let check = doc.attr(n,base.atom.TYPE) is .Some(kind) &&
+                (std.text.ascii_lower_str(base.own(kind)) == "checkbox" || std.text.ascii_lower_str(base.own(kind)) == "radio")
+            if doc.is_element(n,base.atom.INPUT) && check && s.pool[pool].appearance_none &&
+                (s.pseudos.contains((n.ix,css.Pseudo.Before)) || s.pseudos.contains((n.ix,css.Pseudo.After))) {
+                // The control itself establishes the same containing blocks
+                // before its generated children are built.
+                let l: view LStyle = c.ls[ls]
+                if l.transformed && !(l.only_filtered && doc.at(n).parent == doc.root) || l.contain & 6 != 0 {
+                    abs = x
+                    fix = x
+                } else if !(l.position is .Static) {
+                    abs = x
+                }
+                pseudo(mut c, mut b, doc, s, inner, n, .Before, abs, fix)
+                pseudo(mut c, mut b, doc, s, inner, n, .After, abs, fix)
+                // Replaced boxes remain roots, but their generated children
+                // need the normal flow wrapping used by ordinary containers.
+                c.fix_generated_children(inner)
+            }
+            b.counters.truncate_scope(mark,b.level + 1)
+            return
+        }
+        let l: view LStyle = c.ls[ls]
+        if l.transformed && !(l.only_filtered && doc.at(n).parent == doc.root) || l.contain & 6 != 0 {
+            abs = x
+            fix = x
+        } else if !(l.position is .Static) {
+            abs = x
+        }
+        if display is .ListItem { add_marker(mut c, mut b, s, n, pool, x) }
+    }
+    let skipped = s.pool[pool].content_visibility_hidden && !c.has(parent,W_GONE)
+    if !skipped { pseudo(mut c, mut b, doc, s, inner, n, .Before, abs, fix) }
+    let closed = false
+    if doc.is_element(n,base.atom.DETAILS) {
+        let slot = css.style_id(s,n,.DetailsContent)
+        closed = if slot < s.pool.len() { s.pool[slot].content_visibility_hidden || s.pool[slot].display is .None }
+            else { !doc.has_attr(n,base.atom.OPEN) }
+    }
+    if skipped { next = base.NO_NODE }
+    stack.push(Frame { next, box: inner, made, el: n, style: pool, cb_abs: abs, cb_fix: fix, host, slot: move slot, counters: mark, summary_only: closed })
+}
+
+/// What stands for a picture: its `alt`, or its `title` when it has none. "" for neither.
+pub fn missing_label(doc: dom.Document, n: base.NodeId) -> view str from { doc } {
+    if doc.attr(n,base.atom.ALT) is .Some(alt) { return if alt.trim_view().is_empty() { "" } else { alt } }
+    doc.attr(n,base.atom.TITLE) ?? ""
+}
+
+priv fn replace(mut c: Ctx, x: u32) {
+    if c.t.boxes[x].kind is .Inline | .Block | .Flex | .Grid | .Table {
+        if c.t.boxes[x].kind is .Inline { c.t.boxes[x].inline_level = true }
+        c.t.boxes[x].kind = .Replaced
+        c.set(x, W_ROOT)
+    }
+}
+
+/// The box of an element or pseudo-element, attached to `parent`.
+priv fn make(mut c: Ctx, doc: dom.Document, s: css.Styles, parent: u32, n: base.NodeId, p: css.Pseudo, pool: u32, ls0: u32, abs: u32, fix: u32) -> u32 {
+    let ls = ls0
+    let l: LStyle = c.ls[ls]
+    let d = l.display
+    let flags: u32 = 0
+    let oof = l.position is .Absolute | .Fixed
+    let pk = c.t.boxes[parent].kind
+    let in_flex = pk is .Flex | .Grid
+    let floats = !oof && !in_flex && !(l.float is .None)
+    if oof || floats || in_flex || pk is .Viewport { d = blockify(d) }
+    if pk is .Viewport && d is .Contents { d = .Block }
+    // An image can't be a part of a table: it is a block then.
+    if d is .TableCell | .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableColumn | .TableColumnGroup | .TableCaption &&
+        p is .None && is_replaced_tag(doc,n) { d = if is_field_tag(doc,n) { .InlineBlock } else { .Block } }
+    // Text that turns inside a line is a box of its own (css-writing-modes 3.2).
+    if d is .Inline && p is .None && !is_replaced_tag(doc,n) && s.texts[l.text].writing_mode != s.texts[c.ls[c.w[parent].ls].text].writing_mode { d = .InlineBlock }
+    if oof { flags |= W_OOF }
+    if floats { flags |= W_FLOAT }
+    // CSS maps the legacy -webkit-box display to flex. A vertical clamped
+    // box instead needs line layout so its clamp counts lines, not flex items.
+    if d is .Flex | .InlineFlex && !l.standard_clamp && l.line_clamp > 0 && css.computed_text(s,n,p,"-webkit-box-orient") == "vertical" {
+        d = if d is .InlineFlex { .InlineBlock } else { .Block }
+        flags |= W_ROOT
+    }
+    if pk is .Block && c.st(parent).line_clamp > 0 && c.st(parent).display is .Flex | .InlineFlex && !oof && !floats {
+        d = s.pool[pool].display_original
+    }
+    if l.standard_clamp { flags |= W_ROOT }
+    let kind = kind_of(d)
+    if (d is .Ruby || d is .Inline && p is .None && doc.is_element(n,base.atom.RUBY)) && doc.at(n).first.is_some() {
+        kind = .Block
+        flags |= W_ROOT | W_RUBY
+    }
+    if c.has(parent,W_RUBY) && (d is .RubyText || d is .Inline && p is .None && doc.is_element(n,base.atom.RT)) {
+        kind = .Block
+        d = .Block
+        flags |= W_ROOT | W_ANNOTATION
+    }
+    if kind is .Table && s.texts[l.text].direction is .Rtl && !(s.texts[l.text].writing_mode is .HorizontalTb) && css.computed_text(s,n,p,"text-orientation") == "upright" { flags |= W_UPRIGHT }
+    // Non-normal block alignment establishes an independent formatting
+    // context, so child margins belong to the content being aligned.
+    if kind is .Block && (!(s.texts[l.text].writing_mode is .HorizontalTb) || !(l.align_content is .Normal | .Auto)) { flags |= W_ROOT }
+    if p is .None && doc.at(n).ns is .Html {
+        let a = doc.at(n).name
+        if a == base.atom.BR { kind = .Break }
+        if a == base.atom.WBR { kind = .WordBreak }
+        if a == base.atom.BUTTON {
+            flags |= W_BUTTON | W_ROOT
+            if kind is .Inline { kind = .Block }
+        }
+        if a == base.atom.FIELDSET && kind is .Block | .Flex | .Grid { flags |= W_FIELDSET | W_ROOT }
+        if a == base.atom.LEGEND && c.has(parent, W_FIELDSET) && !oof && l.float is .None { flags |= W_LEGEND | W_ROOT }
+    }
+    if pk is .Viewport && doc.is_element(n,base.atom.HTML) { flags |= W_ROOT_ELEMENT }
+    let level = is_inline_display(d) || kind is .Inline | .Break | .WordBreak
+    let clips = !(l.overflow_x is .Visible | .Clip) || !(l.overflow_y is .Visible | .Clip)
+    if clips && p is .None && takes_viewport_overflow(c, doc, s, n) {
+        flags |= W_VIEWPORT_OVERFLOW
+        clips = false
+    }
+    let multicol = l.column_count > 0 || !(l.column_width is .Auto)
+    if multicol && css.computed_text(s,n,p,"column-fill") == "auto" { flags |= W_FILL_AUTO }
+    if oof || floats || in_flex || pk is .Viewport || clips || multicol || l.contain & 23 != 0 || d is .FlowRoot | .InlineBlock | .RubyText
+        || !(kind is .Block | .Inline) { flags |= W_ROOT }
+    let x = c.add_box(LBox { kind, inline_level: level, node: n, pseudo: p, style: pool }, ls, flags)
+    c.attach(parent, x)
+    // The initial containing block handles the viewport gutter. A nested
+    // scrollport reserves its own, even without overflowing content.
+    if clips && !(pk is .Viewport) && p is .None && kind is .Block | .Flex | .Grid &&
+        !(l.overflow_y is .Visible | .Clip) && s.texts[l.text].writing_mode is .HorizontalTb {
+        let edges = s.viewport_gutter(n,c.t.viewport.w)
+        let rtl = s.texts[l.text].direction is .Rtl
+        c.t.boxes[x].gutter_l = if rtl { edges.1 } else { edges.0 }
+        c.t.boxes[x].gutter_r = if rtl { edges.0 } else { edges.1 }
+    }
+    if oof {
+        let top = p is .None && doc.at(n).flags & dom.F_TOP != 0
+        c.w[x].cb = if top { 0 } else if l.position is .Fixed { fix } else { abs }
+        c.oof.push(x)
+    }
+    if l.position is .Sticky { c.sticky.push(x) }
+    x
+}
+
+/// `overflow` on the root element, or on `<body>` when the root has none, belongs to the viewport.
+priv fn takes_viewport_overflow(c: Ctx, doc: dom.Document, s: css.Styles, n: base.NodeId) -> bool {
+    let p = doc.at(n).parent
+    if p == doc.root { return true }
+    if !doc.is_element(n, base.atom.BODY) || p.is_none() || doc.at(p).parent != doc.root { return false }
+    let h = s.of_node[p.ix]
+    h != css.NO_STYLE && s.pool[h].overflow_x is .Visible && s.pool[h].overflow_y is .Visible
+}
+
+priv fn leave(mut c: Ctx, mut b: Builder, doc: dom.Document, s: css.Styles, f: Frame) {
+    if f.el.is_some() && (!s.pool[f.style].content_visibility_hidden || c.has(f.box,W_GONE)) {
+        pseudo(mut c, mut b, doc, s, f.box, f.el, .After, f.cb_abs, f.cb_fix)
+    }
+    if f.made != NONE {
+        if f.el.is_some() && doc.attr(f.el, base.atom.CONTENTEDITABLE) is .Some(v) { if v != "false" { open_line(mut c, f.made) } }
+        c.fix_children(f.made)
+    }
+    if f.el.is_some() { b.counters.truncate_scope(f.counters,b.level) }
+}
+
+/// An editable block that shows nothing still has a line, for the caret.
+priv fn open_line(mut c: Ctx, x: u32) {
+    if !(c.t.boxes[x].kind is .Block | .Grid | .Flex) { return }
+    let at = c.t.boxes[x].first
+    while at != NONE {
+        if !c.has(at, W_SPACE | W_OOF) { return }
+        at = c.t.boxes[at].next
+    }
+    let style = c.t.boxes[x].style
+    made_for(mut c,x)
+    let line = c.add_box(LBox { kind: .Break, inline_level: true, style, parent: x, origin: x }, c.w[x].ls, W_ANON)
+    c.attach(x, line)
+}
+
+// Counters
+
+/// Counters made inside an element end with it, but one reset on the element itself stays for its
+/// following siblings: they were recorded with the element's own level.
+priv fn std.Vec.truncate_scope(mut v: Vec<Counter>, from: u64, level:u64) {
+    if v.len() <= from { return }
+    let keep = from
+    while keep < v.len() && v[keep].level < level { keep += 1 }
+    v.truncate(keep)
+}
+
+priv fn find_counter(b: Builder, name: base.Atom) -> u64 {
+    let i = b.counters.len()
+    while i > 0 {
+        i -= 1
+        if b.counters[i].name == name { return i }
+    }
+    NONE.to_u64()
+}
+
+priv fn reset_counter(mut b: Builder, name: base.Atom, value: i32) {
+    let level = b.level
+    // A sibling's counter of the same name is replaced; deeper ones are gone already.
+    let i = b.counters.len()
+    while i > 0 && b.counters[i - 1].level >= level {
+        i -= 1
+        if b.counters[i].name == name && b.counters[i].level == level {
+            b.counters[i].reversed = false
+            b.counters[i].value = value
+            return
+        }
+    }
+    b.counters.push(Counter { name, value, level })
+}
+
+priv fn bump_counter(mut b: Builder, name: base.Atom, by: i32) {
+    let i = find_counter(b, name)
+    if i == NONE.to_u64() {
+        reset_counter(mut b, name, by)
+    } else {
+        b.counters[i].value = b.counters[i].value.wrapping_add(by)
+    }
+}
+
+priv fn int_attr(doc: dom.Document, n: base.NodeId, a: base.Atom) -> Option<i32> {
+    if doc.attr(n, a) is .Some(v) {
+        let r: Option<i64> = try std.num.parse_i64(v.trim())
+        if r is .Some(x) { return .Some(x.to_i32()) }
+    }
+    .None
+}
+
+priv fn counts(doc: dom.Document, p: css.ComputedStyle, n: base.NodeId) -> bool {
+    p.display is .ListItem || !p.counter_reset.is_empty() || !p.counter_increment.is_empty() || !p.counter_set.is_empty() ||
+        n.is_some() && (doc.is_element(n, base.atom.OL) || doc.is_element(n, base.atom.UL) || doc.is_element(n, base.atom.MENU))
+}
+
+priv const MOST_COUNTERS: u64 = 200
+priv const MOST_COUNTS: u64 = 1_000_000
+
+priv fn count(mut b: Builder, doc: dom.Document, s: css.Styles, pool: u32, n: base.NodeId) {
+    let p: view css.ComputedStyle = s.pool[pool]
+    let li = b.list_item
+    if counts(doc, p, n) { b.moved = true }
+    if n.is_some() && doc.at(n).ns is .Html {
+        let a = doc.at(n).name
+        if a == base.atom.OL || a == base.atom.UL || a == base.atom.MENU {
+            let start: i32 = 0
+            if a == base.atom.OL {
+                let reversed = doc.has_attr(n, base.atom.REVERSED)
+                if int_attr(doc, n, base.atom.START) is .Some(v) {
+                    start = if reversed { v.wrapping_add(1) } else { v.wrapping_sub(1) }
+                } else if reversed {
+                    start = reversed_start(doc,s,n,li)
+                }
+            }
+            reset_counter(mut b, li, start)
+            let active = find_counter(b,li)
+            if active < b.counters.len() { b.counters[active].reversed = a == base.atom.OL && doc.has_attr(n,base.atom.REVERSED) }
+        }
+    }
+    let own_item = false
+    for r in p.counter_reset[..std.num.min(p.counter_reset.len(),MOST_COUNTERS)] { reset_counter(mut b, r.0, r.1) }
+    // Each entry looks its counter up among all. Nobody names hundreds; a hostile list of 10,000 took minutes.
+    b.counted += std.num.min(p.counter_increment.len(),MOST_COUNTERS)
+    for r in p.counter_increment[..std.num.min(p.counter_increment.len(),if b.counted > MOST_COUNTS { 4 } else { MOST_COUNTERS })] {
+        if r.0 == li { own_item = true }
+        bump_counter(mut b, r.0, r.1)
+    }
+    if p.display is .ListItem && !own_item {
+        let active = find_counter(b,li)
+        let by:i32 = if active < b.counters.len() && b.counters[active].reversed { -1 } else { 1 }
+        bump_counter(mut b, li, by)
+    }
+    for r in p.counter_set[..std.num.min(p.counter_set.len(),MOST_COUNTERS)] {
+        let i = find_counter(b, r.0)
+        if i == NONE.to_u64() { reset_counter(mut b, r.0, r.1) } else { b.counters[i].value = r.1 }
+    }
+    if p.display is .ListItem && n.is_some() && doc.is_element(n, base.atom.LI) {
+        if int_attr(doc, n, base.atom.VALUE) is .Some(v) {
+            let i = find_counter(b, li)
+            if i != NONE.to_u64() { b.counters[i].value = v }
+        }
+    }
+}
+
+// Pseudo-elements and markers
+
+priv fn pseudo(mut c: Ctx, mut b: Builder, doc: dom.Document, s: css.Styles, parent: u32, n: base.NodeId, p: css.Pseudo, abs: u32, fix: u32) {
+    let pool: u32 = 0
+    if s.pseudos.get_view((n.ix, p)) is .Some(i) { pool = i.to_owned() } else { return }
+    if s.pool[pool].display is .None { return }
+    let content: [css.Content] = s.pool[pool].content
+    if content.len() == 0 { return }
+    if content[0] is .Normal | .None { return }
+    b.level += 1
+    count(mut b, doc, s, pool, base.NO_NODE)
+    let ls = c.style_of(s, pool)
+    let x = parent
+    if !(c.ls[ls].display is .Contents) { x = make(mut c, doc, s, parent, n, p, pool, ls, abs, fix) }
+    c.by = n.ix
+    c.by_pseudo = p
+    let text: str = ""
+    for k in 0..content.len() {
+        match content[k] {
+            .Alt => break
+            .Url(_) => {
+                flush_text(mut c, mut b, doc, s, x, pool, mut text)
+                let img = c.anon_style(c.ls[ls].text, pool, .Inline)
+                let r = c.add_box(LBox { kind: .Replaced, inline_level: true, style: pool }, img, W_ROOT)
+                c.t.generated.insert(r,k.to_u32())
+                c.attach(x, r)
+            }
+            _ => push_content(mut b, s, pool, content[k], mut text)
+        }
+    }
+    flush_text(mut c, mut b, doc, s, x, pool, mut text)
+    b.level -= 1
+    if x != parent { c.fix_children(x) }
+}
+
+priv fn flush_text(mut c: Ctx, mut b: Builder, doc:dom.Document, s: css.Styles, x: u32, pool: u32, mut text: str) {
+    if text.is_empty() { return }
+    let t = std.mem.take(mut text)
+    if b.letters { formatted_text(mut c,mut b,doc,s,x,pool,base.NO_NODE,t); return }
+    let src = b.texts.len().to_u32()
+    b.texts.push(move t)
+    add_text(mut c, s, x, pool, base.NO_NODE, src, b.texts[src])
+}
+
+/// Content that is one image and nothing else shown.
+priv fn lone_image(c: [css.Content]) -> bool { c.len() > 0 && c[0] is .Url(_) && (c.len() == 1 || c[1] is .Alt) }
+
+/// What `content` of a pseudo-element says instead of what it shows, none without a slash in it.
+/// Counters in it are counted from the start of the document.
+pub fn alt_text(doc: dom.Document, s: css.Styles, n: base.NodeId, p: css.Pseudo) -> Option<str> {
+    let pool = css.style_id(s, n, p)
+    if pool == css.NO_STYLE { return .None }
+    let c: [css.Content] = s.pool[pool].content
+    let at: u64 = 0
+    while at < c.len() && !(c[at] is .Alt) { at += 1 }
+    if at == c.len() { return .None }
+    let b = Builder { texts: [], list_item: doc.atoms.find("list-item") ?? base.NO_ATOM }
+    let counted = false
+    for k in at + 1..c.len() { if c[k] is .Counter { .. } { counted = true } }
+    if counted { let _ = count_to(mut b, doc, s, doc.root, n, p, 0) }
+    let out = ""
+    for k in at + 1..c.len() { push_content(mut b, s, pool, c[k], mut out) }
+    .Some(move out)
+}
+
+/// Count all that comes before `p` of `n`, as building the boxes does.
+priv fn count_to(mut b: Builder, doc: dom.Document, s: css.Styles, at: base.NodeId, n: base.NodeId, p: css.Pseudo, depth: u32) -> bool {
+    if depth > 400 { return false }
+    let mark = b.counters.len()
+    if doc.at(at).kind is .Element {
+        let pool = css.style_id(s, at, .None)
+        if pool == css.NO_STYLE || s.pool[pool].display is .None { return false }
+        count(mut b, doc, s, pool, at)
+        mark = b.counters.len()
+    }
+    b.level += 1
+    for which in [css.Pseudo.Before, .After] {
+        if which is .After {
+            let k = doc.at(at).first
+            while k.is_some() {
+                if count_to(mut b, doc, s, k, n, p, depth + 1) { return true }
+                k = doc.at(k).next
+            }
+        }
+        let own = css.style_id(s, at, which)
+        if own != css.NO_STYLE && !(s.pool[own].display is .None) && !s.pool[own].content.is_empty() {
+            b.level += 1
+            count(mut b, doc, s, own, base.NO_NODE)
+            b.level -= 1
+        }
+        if at == n && p == which { return true }
+    }
+    b.level -= 1
+    b.counters.truncate_scope(mark, b.level + 1)
+    false
+}
+
+/// `pool` is the style of the pseudo-element that shows the content.
+priv fn push_content(mut b: Builder, s: css.Styles, pool: u32, k: css.Content, mut out: str) {
+    if !(k is .Str(_) | .Normal | .None) { b.observed = true }
+    match k {
+        .Str(t) => out.push(t)
+        .Counter { name, sep, style } => {
+            if sep.is_empty() {
+                let i = find_counter(b, name)
+                let v = if i == NONE.to_u64() { 0i32 } else { b.counters[i].value }
+                push_counter(s, style, v, mut out)
+            } else {
+                let any = false
+                for i in 0..b.counters.len() {
+                    if b.counters[i].name == name {
+                        if any { out.push(sep) }
+                        any = true
+                        push_counter(s, style, b.counters[i].value, mut out)
+                    }
+                }
+                if !any { push_counter(s, style, 0, mut out) }
+            }
+        }
+        .OpenQuote => {
+            out.push(quote_mark(s.texts[s.pool[pool].text],b.quotes,false))
+            b.quotes += 1
+        }
+        .CloseQuote => {
+            if b.quotes > 0 { b.quotes -= 1 }
+            out.push(quote_mark(s.texts[s.pool[pool].text],b.quotes,true))
+        }
+        .NoOpenQuote => { b.quotes += 1 }
+        .NoCloseQuote => { if b.quotes > 0 { b.quotes -= 1 } }
+        _ => {}
+    }
+}
+
+priv fn alpha(v0: i32, first: u32, n: u32, mut out: str) {
+    let v = v0.to_u32()
+    let d: Vec<u32> = []
+    while v > 0 {
+        v -= 1
+        d.push(first + v % n)
+        v = v / n
+    }
+    for i in 0..d.len() { out.push_char(std.text.Char(d[d.len() - 1 - i])) }
+}
+
+const ROMAN: [(u32, str); 13] = [
+    (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")
+]
+
+/// `v` in a list style, without the suffix a marker adds.
+pub fn push_counter(s: css.Styles, style: css.ListStyleType, v: i32, mut out: str) {
+    match style {
+        .None => {}
+        .Disc => out.push("\u{2022}")
+        .Circle => out.push("\u{25E6}")
+        .Square => out.push("\u{25AA}")
+        .DisclosureOpen => out.push("\u{25BE}")
+        .DisclosureClosed => out.push("\u{25B8}")
+        .DecimalLeadingZero => {
+            if v >= 0 && v < 10 { out.push("0") }
+            out.push_i64(v.to_i64())
+        }
+        .LowerRoman | .UpperRoman if v > 0 && v < 4000 => {
+            let r: str = ""
+            let left = v.to_u32()
+            for i in 0..ROMAN.len() {
+                while left >= ROMAN[i].0 {
+                    r.push(ROMAN[i].1)
+                    left -= ROMAN[i].0
+                }
+            }
+            if style is .UpperRoman { out.push(std.text.upper(r)) } else { out.push(r) }
+        }
+        .LowerAlpha if v > 0 => alpha(v, 97, 26, mut out)
+        .UpperAlpha if v > 0 => alpha(v, 65, 26, mut out)
+        // α to ω without the final sigma.
+        .LowerGreek if v > 0 => {
+            let t: str = ""
+            alpha(v, 0x3B1, 24, mut t)
+            for ch in t.chars() { out.push_char(if ch >= 0x3C2 { std.text.Char(ch + 1) } else { ch }) }
+        }
+        .Custom(i) => custom_counter(s, i, v, false, mut out)
+        .Str(i) => { if i.to_u64() < s.strings.len() { out.push(s.strings[i]) } }
+        _ => out.push_i64(v.to_i64())
+    }
+}
+
+priv fn add_marker(mut c: Ctx, mut b: Builder, s: css.Styles, n: base.NodeId, pool: u32, li: u32) {
+    let st: u32 = pool
+    if s.pseudos.get_view((n.ix, css.Pseudo.Marker)) is .Some(i) { st = i.to_owned() }
+    let tx = s.pool[pool].text
+    let kind = s.texts[tx].list_type
+    let text: str = ""
+    let content: [css.Content] = s.pool[st].content
+    if st != pool && content.len() > 0 && !(content[0] is .Normal) {
+        for k in 0..content.len() { if content[k] is .Alt { break }; push_content(mut b, s, pool, content[k], mut text) }
+        if text.is_empty() { return }
+    } else {
+        if kind is .None && s.texts[tx].list_image is .None { return }
+        let i = find_counter(b, b.list_item)
+        let v = if i == NONE.to_u64() { 0i32 } else { b.counters[i].value }
+        if !(kind is .None | .Disc | .Circle | .Square | .DisclosureOpen | .DisclosureClosed | .Str(_)) { b.observed = true }
+        if kind is .Custom(ix) { custom_counter(s, ix, v, true, mut text) }
+        else {
+            push_counter(s, kind, v, mut text)
+            if kind is .None { text.push("\u{2022}") }
+            else if !(kind is .Str(_) | .Disc | .Circle | .Square | .DisclosureOpen | .DisclosureClosed) { text.push(". ") }
+        }
+    }
+    let inside = s.texts[tx].list_inside
+    let mls = c.style_of(s, st)
+    let ls = c.anon_style(c.ls[mls].text, st, .Inline)
+    let m = c.add_box(LBox { kind: .Marker, inline_level: true, node: n, pseudo: .Marker, style: st }, ls, W_ROOT)
+    let symbol = (st == pool || content.is_empty() || content[0] is .Normal) && (kind is .Disc | .Circle | .Square | .DisclosureOpen | .DisclosureClosed | .None)
+    c.w[m].sign = if !symbol { 0 } else if kind is .DisclosureOpen | .DisclosureClosed { 2 } else { 1 }
+    if !inside { c.set(m, W_MARKER_OUT) }
+    c.w[m].src = b.texts.len().to_u32()
+    b.texts.push(move text)
+    c.attach(li, m)
+}
+
+// Anonymous boxes
+
+/// Put children `from..=to` of `p` into a new anonymous box that takes their place. `before` is the
+/// child ahead of `from`, or `NONE`.
+priv fn wrap(mut c: Ctx, p: u32, before: u32, from: u32, to: u32, kind: Kind, display: css.Display, level: bool) -> u32 {
+    let pls = c.w[p].ls
+    let style = c.t.boxes[p].style
+    let ls = c.anon_style(c.ls[pls].text, style, display)
+    let flags: u32 = W_ANON
+    if !(kind is .Block) || c.t.boxes[p].kind is .Flex | .Grid { flags |= W_ROOT }
+    made_for(mut c,p)
+    let x = c.add_box(LBox { kind, inline_level: level, style }, ls, flags)
+    let after = c.t.boxes[to].next
+    c.t.boxes[x].parent = p
+    c.t.boxes[x].origin = p
+    c.t.boxes[x].first = from
+    c.t.boxes[x].last = to
+    c.t.boxes[x].next = after
+    c.t.boxes[to].next = NONE
+    if before == NONE { c.t.boxes[p].first = x } else { c.t.boxes[before].next = x }
+    if after == NONE { c.t.boxes[p].last = x }
+    c.w[x].depth = c.w[p].depth + 1
+    let at = from
+    while at != NONE {
+        c.t.boxes[at].parent = x
+        c.t.boxes[at].origin = x
+        at = c.t.boxes[at].next
+    }
+    c.fix_children(x)
+    x
+}
+
+/// Take child `at`, which follows `before`, out of `p`.
+priv fn drop_child(mut c: Ctx, p: u32, before: u32, at: u32) {
+    let after = c.t.boxes[at].next
+    if before == NONE { c.t.boxes[p].first = after } else { c.t.boxes[before].next = after }
+    if after == NONE { c.t.boxes[p].last = before }
+    c.t.boxes[at].next = NONE
+    c.t.boxes[at].parent = NONE
+    c.t.boxes[at].origin = NONE
+    let n = c.t.boxes[at].node
+    if n.is_some() && c.t.of_node[n.ix] == at { c.t.of_node[n.ix] = NONE }
+}
+
+priv fn is_table_part(k: Kind) -> bool { k is .TableGroup | .TableRow | .TableCell | .TableCaption | .TableColumn }
+
+/// Children of kind `want` may stay; runs of the others are wrapped in an anonymous `kind`.
+priv fn wrap_others(mut c: Ctx, p: u32, want: fn(Kind) -> bool, kind: Kind, display: css.Display, level: bool) {
+    let before: u32 = NONE
+    let at = c.t.boxes[p].first
+    while at != NONE {
+        let next = c.t.boxes[at].next
+        if want(c.t.boxes[at].kind) || c.has(at, W_OOF) && c.t.boxes[at].kind is .Block {
+            before = at
+            at = next
+            continue
+        }
+        // The run, and its last child that isn't blank.
+        let last = NONE
+        let to = at
+        // Whitespace between orphan table parts must not turn them into
+        // separate tables. The generated row removes it between cells.
+        while to != NONE && (!want(c.t.boxes[to].kind) || kind is .Table && c.has(to,W_SPACE)) {
+            if !c.has(to, W_SPACE) { last = to }
+            to = c.t.boxes[to].next
+        }
+        if last == NONE {
+            drop_child(mut c, p, before, at)
+            at = next
+            continue
+        }
+        if c.has(at, W_SPACE) {
+            drop_child(mut c, p, before, at)
+            at = next
+            continue
+        }
+        let x = wrap(mut c, p, before, at, last, kind, display, level)
+        before = x
+        at = c.t.boxes[x].next
+    }
+}
+
+priv fn in_table(k: Kind) -> bool { k is .TableGroup | .TableRow | .TableCaption | .TableColumn }
+priv fn in_group(k: Kind) -> bool { k is .TableRow }
+priv fn in_row(k: Kind) -> bool { k is .TableCell }
+priv fn not_part(k: Kind) -> bool { !is_table_part(k) }
+
+/// Once all children of `p` are there: wrap what needs an anonymous parent and decide whether `p`
+/// lays out lines or blocks.
+pub fn Ctx.fix_generated_children(mut c: Ctx, p: u32) {
+    fix_flow(mut c, p)
+}
+
+pub fn Ctx.fix_children(mut c: Ctx, p: u32) {
+    let kind = c.t.boxes[p].kind
+    match kind {
+        .Table => wrap_others(mut c, p, in_table, .TableRow, .TableRow, false)
+        .TableGroup => wrap_others(mut c, p, in_group, .TableRow, .TableRow, false)
+        .TableRow => wrap_others(mut c, p, in_row, .TableCell, .TableCell, false)
+        .TableColumn | .Replaced | .Text | .Break | .WordBreak | .Marker => {}
+        _ => {
+            let parts = false
+            let at = c.t.boxes[p].first
+            while at != NONE {
+                if is_table_part(c.t.boxes[at].kind) { parts = true }
+                at = c.t.boxes[at].next
+            }
+            if parts {
+                let inline = kind is .Inline
+                wrap_others(mut c, p, not_part, .Table, if inline { .InlineTable } else { .Table }, inline)
+            }
+            if kind is .Flex | .Grid { fix_flex(mut c, p) } else { fix_flow(mut c, p) }
+        }
+    }
+}
+
+priv fn fix_flex(mut c: Ctx, p: u32) {
+    let before: u32 = NONE
+    let at = c.t.boxes[p].first
+    while at != NONE {
+        let next = c.t.boxes[at].next
+        let loose = c.t.boxes[at].kind is .Text | .Break | .WordBreak | .Marker | .Inline
+        if !loose {
+            if !c.has(at, W_OOF) { c.t.boxes[at].inline_level = false }
+            before = at
+            at = next
+            continue
+        }
+        let solid = false
+        let to = at
+        let end = at
+        while to != NONE && c.t.boxes[to].kind is .Text | .Break | .WordBreak | .Marker | .Inline {
+            if !c.has(to, W_SPACE) { solid = true }
+            end = to
+            to = c.t.boxes[to].next
+        }
+        if !solid {
+            // Drop the entire run at once; a comment can split it into
+            // arbitrarily many adjacent white-space text nodes.
+            while at != to {
+                let after = c.t.boxes[at].next
+                drop_child(mut c, p, before, at)
+                at = after
+            }
+            continue
+        }
+        let x = wrap(mut c, p, before, at, end, .Block, .Block, false)
+        before = x
+        at = c.t.boxes[x].next
+    }
+}
+
+priv fn fix_flow(mut c: Ctx, p: u32) {
+    let blocks = false
+    let inlines = false
+    let at = c.t.boxes[p].first
+    while at != NONE {
+        if c.has(at, W_OOF | W_FLOAT) || c.has(at, W_SPACE) || c.has(at, W_MARKER_OUT) {} else if c.t.boxes[at].inline_level {
+            inlines = true
+            if c.has(at, W_HAS_BLOCK) { c.set(p, W_HAS_BLOCK) }
+        } else {
+            blocks = true
+        }
+        at = c.t.boxes[at].next
+    }
+    if c.t.boxes[p].kind is .Inline {
+        if blocks { c.set(p, W_HAS_BLOCK) }
+        return
+    }
+    c.w[p].flags &= ~W_HAS_BLOCK
+    if inlines && !blocks {
+        c.set(p, W_INLINE)
+        return
+    }
+    if c.t.boxes[p].first == NONE { return }
+    let before: u32 = NONE
+    at = c.t.boxes[p].first
+    if inlines && c.has(at, W_FLOAT | W_OOF | W_SPACE) {
+        // Floats before the first text stand beside it: they are part of its lines, unless a block comes first.
+        let to = at
+        while to != NONE && c.has(to, W_FLOAT | W_OOF | W_SPACE) { to = c.t.boxes[to].next }
+        if to != NONE && c.t.boxes[to].inline_level && !c.has(to, W_MARKER_OUT) {
+            before = inline_run(mut c, p, NONE, at)
+            at = c.t.boxes[before].next
+        }
+    }
+    while at != NONE {
+        let next = c.t.boxes[at].next
+        if !c.t.boxes[at].inline_level || c.has(at, W_OOF | W_FLOAT | W_MARKER_OUT) {
+            before = at
+            at = next
+            continue
+        }
+        if c.has(at, W_SPACE) {
+            drop_child(mut c, p, before, at)
+            at = next
+            continue
+        }
+        before = inline_run(mut c, p, before, at)
+        at = c.t.boxes[before].next
+    }
+}
+
+/// Wrap the inline content that starts at `at`, up to the next block.
+priv fn inline_run(mut c: Ctx, p: u32, before: u32, at: u32) -> u32 {
+    let last = at
+    let to = at
+    while to != NONE && (c.t.boxes[to].inline_level || c.has(to, W_OOF | W_FLOAT)) && !c.has(to, W_MARKER_OUT) {
+        // A trailing float is placed against the current line, not
+        // below the anonymous block (even just before a clearance).
+        if !c.has(to, W_SPACE | W_OOF) { last = to }
+        to = c.t.boxes[to].next
+    }
+    wrap(mut c, p, before, at, last, .Block, .Block, false)
+}
+
+/// Count backward to the first set, or one more step of the final increment.
+/// Descendants of a nested list or reset belong to a different counter.
+priv fn reversed_start(doc:dom.Document,s:css.Styles,root:base.NodeId,li:base.Atom) -> i32 {
+    let n = doc.next_in(root,root)
+    let sum:i32 = 0
+    let last:i32 = 0
+    while n.is_some() {
+        if n.ix >= s.of_node.len() || s.of_node[n.ix] >= s.pool.len() {
+            n = doc.next_in(n,root)
+            continue
+        }
+        let st = s.pool[s.of_node[n.ix]]
+        let skip = st.display is .None || doc.is_element(n,base.atom.OL) || doc.is_element(n,base.atom.UL) || doc.is_element(n,base.atom.MENU)
+        for reset in st.counter_reset { if reset.0 == li { skip = true } }
+        if skip {
+            n = doc.next_skipping(n,root)
+            continue
+        }
+        let own = false
+        let delta:i32 = 0
+        for inc in st.counter_increment {
+            if inc.0 == li { delta = delta.wrapping_add(inc.1); own = true }
+        }
+        if !own && st.display is .ListItem { delta = -1 }
+        sum = sum.wrapping_sub(delta)
+        if delta != 0 { last = delta }
+        for set in st.counter_set { if set.0 == li { return sum.wrapping_add(set.1) } }
+        if doc.is_element(n,base.atom.LI) {
+            if int_attr(doc,n,base.atom.VALUE) is .Some(v) { return sum.wrapping_add(v) }
+        }
+        n = doc.next_in(n,root)
+    }
+    sum.wrapping_sub(last)
+}

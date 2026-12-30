@@ -1,0 +1,166 @@
+/// What of a document is shown: fullscreen (https://fullscreen.spec.whatwg.org/), pointer lock and picture in
+/// picture. A fullscreen element covers the page's own viewport: whoever shows the page may enlarge that.
+namespace web
+
+pub struct ScreenState {
+    /// Elements in fullscreen, the shown one last.
+    priv full: Vec<base.NodeId> = []
+    /// Requests and exits that wait for their turn.
+    priv asked: Vec<ScreenAsk> = []
+}
+priv struct ScreenAsk { node: base.NodeId, promise: Option<js.Root>, prefixed: bool, enter: bool }
+
+/// The shown fullscreen element. An element that left the document isn't it any more.
+priv fn fullscreen_of(h: Host, this: base.NodeId) -> base.NodeId {
+    if this != h.doc.root { return base.NO_NODE }
+    let i = h.html_api.screen.full.len()
+    while i != 0 {
+        i -= 1
+        let n = h.html_api.screen.full[i]
+        if connected(h.doc, n) { return n }
+    }
+    base.NO_NODE
+}
+/// A frame needs its element's leave, unless it is of the page's own origin.
+pub fn Document_fullscreen_enabled(rt: js.Runtime, this: base.NodeId) -> bool {
+    if this != rt.host.doc.root || rt.host.view.retired { return false }
+    let up = rt.host.view.parent
+    if up == NO_SLOT || frame_access(rt.host, rt.host.at, up) { return true }
+    let d = frame_tree(rt.host, up)
+    let n = rt.host.view.owner
+    ha(d, n, "allowfullscreen") != "" || has_html(d, n, "allowfullscreen") || ha(d, n, "allow").contains("fullscreen")
+}
+pub fn Document_fullscreen(rt: js.Runtime, this: base.NodeId) -> bool { fullscreen_of(rt.host, this).is_some() }
+pub fn Document_fullscreen_element(rt: js.Runtime, this: base.NodeId) -> base.NodeId { retarget_node(rt.host.doc, fullscreen_of(rt.host, this), this) }
+pub fn ShadowRoot_fullscreen_element(rt: js.Runtime, this: base.NodeId) -> base.NodeId {
+    let n = fullscreen_of(rt.host, rt.host.doc.root)
+    if n.is_none() { return n }
+    let at = retarget_node(rt.host.doc, n, this)
+    if at.is_some() && rt.host.doc.root_of(at) == this { at } else { base.NO_NODE }
+}
+pub fn Document_webkit_is_full_screen(rt: js.Runtime, this: base.NodeId) -> bool { Document_fullscreen(rt, this) }
+pub fn Document_webkit_current_full_screen_element(rt: js.Runtime, this: base.NodeId) -> base.NodeId { Document_fullscreen_element(rt, this) }
+pub fn Document_webkit_fullscreen_enabled(rt: js.Runtime, this: base.NodeId) -> bool { Document_fullscreen_enabled(rt, this) }
+pub fn Document_webkit_fullscreen_element(rt: js.Runtime, this: base.NodeId) -> base.NodeId { Document_fullscreen_element(rt, this) }
+
+/// `n` as seen from the tree of `root`: the host of the shadow tree it is in, as often as needed.
+priv fn retarget_node(d: dom.Document, n: base.NodeId, root: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() {
+        let top = d.root_of(at)
+        if d.at(top).flags & dom.F_SHADOW_ROOT == 0 || host_including_ancestor(d, top, root) { return at }
+        at = d.at(top).host
+    }
+    at
+}
+
+priv fn screen_ask(mut rt: js.Runtime, n: base.NodeId, promise: Option<js.Root>, prefixed: bool, enter: bool) {
+    rt.host.html_api.screen.asked.push(ScreenAsk { node: n, promise, prefixed, enter })
+    win_job(mut rt, 25, [], 0)
+}
+pub fn Element_request_fullscreen(mut rt: js.Runtime, this: base.NodeId, options: FullscreenOptions) -> js.Value {
+    let p = rt.new_promise()
+    let r = rt.root(p)
+    screen_ask(mut rt, this, .Some(r), false, true)
+    p
+}
+pub fn Element_webkit_request_fullscreen(mut rt: js.Runtime, this: base.NodeId, options: FullscreenOptions) { screen_ask(mut rt, this, .None, true, true) }
+pub fn Element_webkit_request_full_screen(mut rt: js.Runtime, this: base.NodeId, options: FullscreenOptions) { screen_ask(mut rt, this, .None, true, true) }
+pub fn Document_exit_fullscreen(mut rt: js.Runtime, this: base.NodeId) -> js.Value fails { js.Throw } {
+    if fullscreen_of(rt.host, this).is_none() { fail rt.type_error("Document not active") }
+    let p = rt.new_promise()
+    let r = rt.root(p)
+    screen_ask(mut rt, this, .Some(r), false, false)
+    p
+}
+pub fn Document_webkit_exit_fullscreen(mut rt: js.Runtime, this: base.NodeId) {
+    if fullscreen_of(rt.host, this).is_some() { screen_ask(mut rt, this, .None, true, false) }
+}
+pub fn Document_webkit_cancel_full_screen(mut rt: js.Runtime, this: base.NodeId) { Document_webkit_exit_fullscreen(mut rt, this) }
+
+priv fn screen_event(mut rt: js.Runtime, n: base.NodeId, prefixed: bool, name: str) {
+    let at = if connected(rt.host.doc, n) { n } else { rt.host.doc.root }
+    let full = if prefixed { "webkit$name" } else { base.own(name) }
+    let target = node_target(rt.host.doc, at)
+    let _ = fire_event(mut rt, target, full, true, false, true)
+}
+/// One turn: `win_run_job` 25.
+priv fn screen_turn(mut rt: js.Runtime) {
+    let ask = rt.host.html_api.screen.asked.remove(0) catch { _ => return }
+    let promise = if ask.promise is .Some(r) { let p = rt.rooted(r); rt.unroot(r); p } else { js.UNDEFINED }
+    if !ask.enter {
+        let n = leave_fullscreen(mut rt.host)
+        if n.is_some() { screen_event(mut rt, n, ask.prefixed, "fullscreenchange") }
+        if promise.is_object() { rt.resolve(promise, js.UNDEFINED) }
+        return
+    }
+    let n = ask.node
+    let why = if !connected(rt.host.doc, n) { "Element is not connected" }
+        else if pop_open(rt.host.doc, n) { "The element is already open as a Popover, and therefore cannot enter fullscreen." }
+        else if html_tag(rt.host.doc, n) == "dialog" { "Dialog elements are invalid" }
+        else if !take_activation(mut rt.host) { "Permissions check failed" }
+        else { "" }
+    if why != "" {
+        screen_event(mut rt, n, ask.prefixed, "fullscreenerror")
+        if promise.is_object() { let e = rt.type_error(why); rt.reject(promise, e.v) }
+        return
+    }
+    if fullscreen_of(rt.host, rt.host.doc.root) != n {
+        rt.host.html_api.screen.full.retain { x => x != n }
+        rt.host.html_api.screen.full.push(n)
+        html_flag(mut rt.host.doc, n, dom.F_FULLSCREEN, true)
+        screen_event(mut rt, n, ask.prefixed, "fullscreenchange")
+    }
+    if promise.is_object() { rt.resolve(promise, js.UNDEFINED) }
+}
+/// Take the shown element back. Gives it, or nothing.
+priv fn leave_fullscreen(mut h: Host) -> base.NodeId {
+    let n = fullscreen_of(h, h.doc.root)
+    if n.is_some() {
+        h.html_api.screen.full.retain { x => x != n }
+        html_flag(mut h.doc, n, dom.F_FULLSCREEN, false)
+    }
+    n
+}
+/// Escape leaves fullscreen altogether.
+priv fn escape_fullscreen(mut rt: js.Runtime) -> bool {
+    let n = leave_fullscreen(mut rt.host)
+    if n.is_none() { return false }
+    while leave_fullscreen(mut rt.host).is_some() {}
+    screen_event(mut rt, n, false, "fullscreenchange")
+    true
+}
+/// A fullscreen element was taken out of the document: it's no longer fullscreen, and the document hears of it.
+priv fn screen_removed(mut h: Host) {
+    if h.html_api.screen.full.is_empty() { return }
+    let gone: Vec<base.NodeId> = []
+    for n in h.html_api.screen.full { if !connected(h.doc, n) { gone.push(n) } }
+    for n in gone {
+        h.html_api.screen.full.retain { x => x != n }
+        html_flag(mut h.doc, n, dom.F_FULLSCREEN, false)
+        h.schedule(.FullscreenLeft, 0, 0, false)
+    }
+}
+
+// -- Pointer lock: the pointer always stays free. The error is Chrome's for a page without a window --
+pub fn Element_request_pointer_lock(mut rt: js.Runtime, this: base.NodeId, options: PointerLockOptions) -> js.Value fails { js.Throw } {
+    let root = rt.host.doc.root
+    let target = wrap_node(mut rt, root)
+    let e = win_error(mut rt, "WrongDocumentError", "The root document of this element is not valid for pointer lock.")
+    let o = rt.new_object()
+    win_event(mut rt, target, "pointerlockerror", o)
+    fail e
+}
+pub fn Document_exit_pointer_lock() {}
+pub fn Document_pointer_lock_element() -> base.NodeId { base.NO_NODE }
+pub fn ShadowRoot_pointer_lock_element() -> base.NodeId { base.NO_NODE }
+
+// -- Picture in picture: there's no second window ------------------------------------------------
+pub fn Document_picture_in_picture_enabled() -> bool { false }
+pub fn DocumentOrShadowRoot_picture_in_picture_element() -> base.NodeId { base.NO_NODE }
+pub fn Document_exit_picture_in_picture(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    fail win_error(mut rt, "InvalidStateError", "There is no Picture-in-Picture element in this document.")
+}
+pub fn HTMLVideoElement_request_picture_in_picture(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    fail win_error(mut rt, "NotSupportedError", "Picture-in-Picture is not available.")
+}

@@ -1,0 +1,123 @@
+namespace web
+
+/// What a page with `body` wrote to `L`, once there are `count` entries and a little later.
+priv fn object_page(body: str, count: u32) -> str fails { std.sys.IoError, ScriptError } {
+    let p = input_page("<script>var L=[]</script>$body")?
+    defer p.close()
+    let _ = p.wait_for_function("L.length>=$count", 1500) catch { LoadError { .. } => {} }
+    let _ = p.evaluate("new Promise(r=>setTimeout(r,20))")?
+    p.evaluate("L.join(' ')")?
+}
+
+test "objects: plugins and refused addresses fail, a javascript: address does nothing" {
+    assert object_page("<object type='application/x-shockwave-flash' data='a.swf' onload='L.push(1)' onerror='L.push(2)'></object>", 1)? == "\"2\""
+    assert object_page("<object data='javascript:parent.L.push(1)' onerror='L.push(2)'></object><object onerror='L.push(3)'></object>", 0)? == "\"\""
+    assert object_page("<meta http-equiv=content-security-policy content=\"object-src 'none'\"><object data='data:text/html,x' onload='L.push(1)' onerror='L.push(2)'></object>", 1)? == "\"2\""
+}
+
+/// Keep network loads in the offline tap, then answer the held request selected by URL.
+priv fn object_held(h: Host, url: str) -> net.ReqId {
+    for r in h.io.tap.held { if r.1.url == url { return r.0 } }
+    net.ReqId { raw: 0 }
+}
+
+priv fn object_answer(mut p: Page, asked: str, final_url: str, kind: str, body: str) {
+    let id = object_held(p.host, asked)
+    assert id.raw != 0
+    assert p.host.io.withhold(id)
+    p.host.on_event(.Head { id, head: net.Head { url: base.own(final_url), status: 200, status_text: "OK", protocol: "h2", redirected: final_url != asked, opaque: false,
+        headers: if kind.is_empty() { [] } else { [net.Header { name: "content-type", value: base.own(kind) }] } } })
+    p.host.on_event(.Done { id, bytes: std.bytes.of_str(body) })
+}
+
+test "objects: the document inside is a frame and SVG access is type-specific" {
+    let p = input_page("<object id=o data='https://events.test/a.svg'></object><embed id=e src='https://events.test/picture'>")?
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("o.data='https://events.test/a.svg';e.src='https://events.test/picture'")?
+    object_answer(mut p, "https://events.test/a.svg", "https://events.test/a.svg", "text/html", "<title>HTML</title>")
+    object_answer(mut p, "https://events.test/picture", "https://events.test/picture", "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg'/>")
+    let _ = p.wait_for_function("frames.length===2", 1000)?
+    assert p.evaluate("[o.contentDocument!==null,o.getSVGDocument()===null,e.getSVGDocument()!==null,o.contentWindow===frames[0]].join()")? == "\"true,true,true,true\""
+}
+
+test "objects: final response policy and unsupported content dispatch error" {
+    let p = input_page("<meta http-equiv=content-security-policy content=\"object-src https://events.test\"><script>var L=[]</script><object id=o onload='L.push(1)' onerror='L.push(2)'></object>")?
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("o.data='https://events.test/redirect'")?
+    object_answer(mut p, "https://events.test/redirect", "https://blocked.test/final", "text/html", "<p>x</p>")
+    let _ = p.wait_for_function("L.length===1", 1000)?
+    assert p.evaluate("L.join()")? == "\"2\""
+    let _ = p.evaluate("L=[];o.data='https://events.test/bin'")?
+    object_answer(mut p, "https://events.test/bin", "https://events.test/bin", "application/pdf", "%PDF-1.7")
+    let _ = p.wait_for_function("L.length===1", 1000)?
+    assert p.evaluate("L.join()")? == "\"2\""
+}
+
+test "objects: changing type retires a child and dispatches error" {
+    let p = input_page("<script>var L=[]</script><object id=o data='data:text/html,ok' onload='L.push(1)' onerror='L.push(2)'></object>")?
+    defer p.close()
+    let _ = try p.wait_for_function("L.length===1", 1000)
+    let _ = p.evaluate("L=[];o.type='application/x-plugin'")?
+    let _ = try p.wait_for_function("L.length===1", 1000)
+    assert p.evaluate("L.join()")? == "\"2\""
+}
+
+test "objects: the embedding policy travels to the network before a redirect" {
+    let p = input_page("<meta http-equiv=content-security-policy content=\"object-src 'self'\"><object id=o></object>")?
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("o.data='https://events.test/a'")?
+    assert p.host.io.tap.held.len() == 1
+    let .Some(policy) = p.host.io.tap.held[0].1.object_policy else { assert false; return }
+    let .Ok(good) = try std.url.parse("https://events.test/b") else { assert false; return }
+    let .Ok(other) = try std.url.parse("https://example.test/b") else { assert false; return }
+    assert policy.allows(good) && !policy.allows(other)
+    let _ = p.evaluate("o.removeAttribute('data')")?
+    assert p.evaluate("o.contentDocument===null")? == "true"
+}
+
+test "objects: sniff missing Content-Type and reject unsupported bytes" {
+    let p = input_page("<script>var L=[]</script><object id=o onload='L.push(1)' onerror='L.push(2)'></object><embed id=e onload='L.push(3)' onerror='L.push(4)'>")?
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("o.data='https://events.test/html'")?
+    object_answer(mut p, "https://events.test/html", "https://events.test/html", "", "<title>Hello</title>")
+    let _ = p.wait_for_function("L.length===1", 1000)?
+    assert p.evaluate("L.join()==='1' && o.contentDocument.title==='Hello'")? == "true"
+    let _ = p.evaluate("e.src='https://events.test/svg'")?
+    object_answer(mut p, "https://events.test/svg", "https://events.test/svg", "", "<svg xmlns='http://www.w3.org/2000/svg'/>")
+    let _ = p.wait_for_function("L.length===2", 1000)?
+    assert p.evaluate("L.join()==='1,3' && e.getSVGDocument()!==null")? == "true"
+    let _ = p.evaluate("o.data='https://events.test/pdf'")?
+    object_answer(mut p, "https://events.test/pdf", "https://events.test/pdf", "", "%PDF-1.7")
+    let _ = p.wait_for_function("L.length===3", 1000)?
+    assert p.evaluate("L.join()")? == "\"1,3,2\""
+}
+
+test "objects: an answer for a document inside a swept frame is dropped" {
+    let p = input_page("<iframe id=f srcdoc='<p>1<p>2<p>3'></iframe>")?
+    defer p.close()
+    p.wait(.Load, 1000)?
+    p.host.io.tap.mode = .Hold
+    let _ = p.evaluate("var o=f.contentDocument.createElement('object'); o.data='https://events.test/late'; f.contentDocument.body.append(o)")?
+    let _ = p.evaluate("new Promise(r=>setTimeout(r,20))")?
+    let id = object_held(p.host, "https://events.test/late")
+    let inner = NO_SLOT
+    if p.host.loads.get_view(id.raw) is .Some(l) { inner = l.doc }
+    assert inner != NO_SLOT
+    let outer = frame_view(p.host, inner).parent
+    assert outer != p.top
+    let _ = p.evaluate("f.remove()")?
+    hollow(mut p, outer)
+    assert p.host.loads.get_view(id.raw).is_none()
+    p.host.on_event(.Head { id, head: net.Head { url: "https://events.test/late", status: 200, status_text: "OK", protocol: "h2", redirected: false, opaque: false,
+        headers: [net.Header { name: "content-type", value: "text/html" }] } })
+    // A script can still hold the window inside, and navigate it.
+    let back = p.host.at
+    p.host.enter(inner)
+    assert object_owner(p.host).is_none()
+    p.host.enter(back)
+    assert p.evaluate("frames.length")? == "0"
+}

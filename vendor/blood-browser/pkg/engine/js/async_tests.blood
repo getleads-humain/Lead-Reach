@@ -1,0 +1,42 @@
+namespace js
+
+priv fn verify_async(src: str, expected: str) fails { std.sys.IoError } {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.set_deadline(std.perf.now_ns() + 2000000000)
+    let actual = try {
+        let _ = rt.eval_script(src, "test.js")?
+        rt.collect()
+        rt.run_jobs()?
+        let v = rt.eval_script("out", "after.js")?
+        rt.to_text(v)?
+    } catch { Throw { v } => rt.format_uncaught(v) }
+    assert actual == expected
+}
+
+test "async execution, await reactions, rejection and finally" {
+    verify_async("let out='';async function f(){out+='a';try{return await Promise.reject('c')}catch(e){out+=e;return 5}finally{out+=await 'd'}} f().then(x=>out+=x);out+='b'", "abcd5")?
+    verify_async("let out;let f=async (x=2)=>x+await {then(resolve){resolve(3)}}; f().then(v=>out=v)", "5")?
+    verify_async("let out; async function f(x=(()=>{throw 12})()){} f().catch(e=>out=e)", "12")?
+    verify_async("let out; (async()=>{let x=0;for(let i=0;i<1000;i++)x+=await 1;out=x})()", "1000")?
+}
+
+test "async generator queued requests survive collections and await" {
+    verify_async("let out='';async function* g(){try{yield Promise.resolve(1);yield await 2}finally{yield 4}}let i=g();for(let x of [i.next(),i.next(),i.return(7),i.next()])x.then(v=>out+=v.value)", "1247")?
+    verify_async("let out;async function* g(){try{yield 1}catch(e){return Promise.resolve(e)}}let i=g();i.next();i.throw(6).then(v=>out=v.value)", "6")?
+}
+
+test "for await closes on abrupt exit and unwraps sync iterables" {
+    verify_async("let out=''; (async()=>{for await(let x of [1,Promise.resolve(2)])out+=x})()", "12")?
+    verify_async("let out=''; async function* g(){try{yield* [1,2,3]}finally{out+=await 'x'}} (async()=>{for await(let x of g()){out+=x;if(x==1)continue;break}out+='y'})()", "12xy")?
+    verify_async("let out; let o={[Symbol.asyncIterator](){return this},next(){return {value:1}},return(){throw 'bad'}};(async()=>{try{for await(let x of o)throw 'ok'}catch(e){out=e}})()", "ok")?
+    verify_async("let out; async function* g(){yield* (async function*(){yield 13})()} g().next().then(r=>out=r.value)", "13")?
+}
+
+test "async iterator disposal calls return without arguments" {
+    verify_async("let out;let p=Object.getPrototypeOf(Object.getPrototypeOf((async function*(){}).prototype));p[Symbol.asyncDispose].call({return(){out=arguments.length}})", "0")?
+}
+
+test "long interleaved await queues preserve FIFO across compaction" {
+    verify_async("let out='';async function tick(c){for(let i=0;i<513;i++){await i;if(i%128===0)out+=c}}tick('a');tick('b')", "ababababab")?
+}

@@ -1,0 +1,24 @@
+namespace web
+
+test "a deferred script cannot implicitly replace the parsed document with write" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<script defer src='/app.js'></script><body>original", "https://example.test/")
+    let id = net.ReqId { raw: p.host.io.next_id }
+    p.host.on_event(.Done { id, bytes: std.bytes.of_str("document.write('late')") })
+    let _ = script_tasks(mut p)
+    assert p.host.view.scripts.opens == 0
+    assert p.host.doc.text_content(dom.PAGE) == "original"
+}
+
+test "explicit document.open during an async script invalidates the old queue" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<script async src='/one.js'></script><script async src='/two.js'></script><body>original", "https://example.test/")
+    let id = net.ReqId { raw: p.host.io.next_id - 1 }
+    p.host.on_event(.Done { id, bytes: std.bytes.of_str("document.open();document.write('new');document.close()") })
+    let _ = script_tasks(mut p)
+    assert p.host.view.scripts.opens == 1
+    assert p.host.doc.text_content(dom.PAGE) == "new"
+    assert p.host.view.pending == 0
+}

@@ -1,0 +1,29 @@
+namespace fonts
+
+test "line breaking: spaces, URLs, hard breaks" {
+    assert line_breaks("a  b")[3] == BREAK_MAY
+    assert line_breaks("a?b")[2] == BREAK_MAY && line_breaks("a-1")[2] == BREAK_MAY
+    assert line_breaks("a\r\nb")[2] == BREAK_NO && line_breaks("a\r\nb")[3] == BREAK_MUST
+    assert line_breaks("a \u{200B}b")[2] == BREAK_NO
+    assert line_breaks("字ぁ")[3] == BREAK_MAY
+    assert line_breaks_with("字ぁ", LineBreakOptions { strictness: .Strict })[3] == BREAK_NO
+    assert line_breaks_with("字！", LineBreakOptions { strictness: .Loose, cjk: true })[3] == BREAK_MAY
+}
+
+test "word break and dictionary-free cluster fallback" {
+    assert line_breaks_with("a字", LineBreakOptions { word_break: .KeepAll })[1] == BREAK_NO
+    let b = line_breaks_with("ab́c", LineBreakOptions { word_break: .BreakAll })
+    assert b[1] == BREAK_MAY && b[2] == BREAK_NO && b[4] == BREAK_MAY
+    assert line_breaks("ไทย")[3] == BREAK_NO && line_breaks("ไทย")[6] == BREAK_MAY
+    assert line_breaks("ລາວ")[6] == BREAK_MAY && line_breaks("កក")[3] == BREAK_MAY
+}
+
+test "CSS letter breaks respect punctuation, numeric prefixes and joiners" {
+    let o = LineBreakOptions { word_break: .BreakAll }
+    assert line_breaks_with("x-1", o) == [0,1,1]
+    assert line_breaks_with("1,000", o) == [0,0,1,1,1]
+    assert line_breaks_with("x/y", o) == [0,0,1]
+    assert line_breaks_with("a\u{200D}b", o)[4] == 0
+    assert line_breaks_with("a\u{0308}漢", LineBreakOptions { word_break: .KeepAll })[3] == 0
+    assert line_breaks_with("x\u{2028}y", LineBreakOptions { strictness: .Anywhere })[4] == BREAK_MUST
+}

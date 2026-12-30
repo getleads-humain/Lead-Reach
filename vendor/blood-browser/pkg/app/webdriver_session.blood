@@ -1,0 +1,215 @@
+namespace app
+
+priv fn driver_platform() -> str {
+    match std.os.target() { .MacOs => "mac", .Linux => "linux", _ => "any" }
+}
+
+priv fn wd_timeouts(d: Driver) -> str {
+    "{\"script\":${if d.script == std.u64.MAX { "null" } else { "${d.script}" }},\"implicit\":${d.implicit},\"pageLoad\":${d.load}}"
+}
+
+priv fn wd_set_timeouts(mut d: Driver, v: std.json.Value) fails { DriverError } {
+    if !v.is_object() { fail invalid_arg("timeouts must be an object") }
+    let script = d.script
+    let load = d.load
+    let implicit = d.implicit
+    for k in j_keys(v) {
+        if !(k is "script" | "implicit" | "pageLoad") { continue }
+        let x = j_at(v, k)
+        if k == "script" && x.is_null() { script = std.u64.MAX; continue }
+        let number = x.as_f64() ?? fail invalid_arg("Invalid timeout $k")
+        if !(number >= 0.0 && number <= 9007199254740991.0 && number == std.f64.floor(number)) { fail invalid_arg("Invalid timeout $k") }
+        let n = number.to_u64()
+        if n > 9007199254740991 { fail invalid_arg("Invalid timeout $k") }
+        if k == "script" { script = n } else if k == "implicit" { implicit = n } else { load = n }
+    }
+    d.script = script
+    d.load = load
+    d.implicit = implicit
+}
+
+priv fn wd_caps(mut d: Driver, caps: std.json.Value) -> bool fails { DriverError } {
+    if !caps.is_object() { fail invalid_arg("Expected capabilities object") }
+    let ok = true
+    for k in j_keys(caps) {
+        let v = j_at(caps, k)
+        if v.is_null() { continue }
+        match k {
+            "browserName" => if !(wd_string(caps, k)? is "chrome" | "blood-browser") { ok = false }
+            "browserVersion" => if !wd_string(caps, k)?.starts_with("151") { ok = false }
+            "platformName" => {
+                let platform = lower_ascii(wd_string(caps,k)?)
+                if platform != "any" && platform != driver_platform() { ok = false }
+            }
+            "acceptInsecureCerts" => d.config.insecure = v.as_bool() ?? fail invalid_arg(k)
+            "webSocketUrl" => d.socket = v.as_bool() ?? fail invalid_arg(k)
+            "strictFileInteractability" => d.strict_files = v.as_bool() ?? fail invalid_arg(k)
+            "setWindowRect" => if !v.is_bool() { fail invalid_arg(k) }
+            "pageLoadStrategy" => {
+                d.strategy = wd_string(caps, k)?
+                if !(d.strategy is "normal" | "none" | "eager") { fail invalid_arg(k) }
+            }
+            "unhandledPromptBehavior" => {
+                d.prompts_set = true
+                if v.is_object() {
+                    for key in j_keys(v) {
+                        if !(key is "alert" | "confirm" | "prompt" | "beforeUnload" | "file" | "default") || !valid_prompt(wd_string(v, key)?) { fail invalid_arg(k) }
+                    }
+                    d.prompt_handlers = v.clone()
+                    if j_has(v, "default") { d.behavior = j_str(v, "default") }
+                } else {
+                    d.behavior = wd_string(caps, k)?
+                    if !valid_prompt(d.behavior) { fail invalid_arg(k) }
+                }
+            }
+            "timeouts" => {
+                for key in j_keys(v) { if !(key is "implicit" | "pageLoad" | "script") { fail invalid_arg("Invalid timeout $key") } }
+                wd_set_timeouts(mut d, v)?
+            }
+            "proxy" => if !driver_proxy(mut d.config,v)? { ok = false }
+            "goog:chromeOptions" => {
+                if !v.is_object() { fail invalid_arg(k) }
+                if v.get_view("binary").is_some() && !j_at(v,"binary").is_str() { fail invalid_arg("binary must be a path") }
+                if j_has(v,"debuggerAddress") { ok = false }
+                if v.get_view("extensions").is_some() {
+                    let extensions = j_at(v,"extensions")
+                    if !extensions.is_array() { fail invalid_arg("Expected extensions array") }
+                    if extensions.len() > 0 { ok = false }
+                }
+                let dir = j_str(j_at(v,"prefs"),"download.default_directory")
+                if dir.starts_with("/") && !dir.contains("\0") && d.config.files { d.downloads = download_rules(dir) }
+                let args = j_at(v, "args")
+                if v.get_view("args").is_some() && !args.is_array() { fail invalid_arg("args must be an array") }
+                for i in 0..args.len() {
+                    let .Some(a) = args.at_view(i) else { fail invalid_arg("args") }
+                    let arg = a.as_str() ?? fail invalid_arg("args")
+                    if arg is "--ignore-certificate-errors" | "ignore-certificate-errors" { d.config.insecure = true }
+                    if arg.contains("\r") || arg.contains("\n") || arg.contains("\0") { fail invalid_arg("Invalid Chrome argument") }
+                    let val = arg.split("=")
+                    if val[0] is "--profile-directory" | "profile-directory" { ok = false }
+                    if val.len() < 2 { continue }
+                    match val[0] {
+                        "--window-size" | "window-size" => {
+                            let cfg = cdp_config(["--window-size=${val[1]}"], "") ?? fail invalid_arg("window-size")
+                            d.config.width = cfg.page.width
+                            d.config.height = cfg.page.height
+                        }
+                        "--user-agent" | "user-agent" => d.config.user_agent = val[1].clone()
+                        "--user-data-dir" | "user-data-dir" => {
+                            // A path may have `=` in it.
+                            d.profile = base.own(arg[val[0].len()+1..])
+                            if !d.profile.starts_with("/") || d.profile.contains("\0") { fail invalid_arg("user-data-dir must be an absolute path") }
+                        }
+                        "--lang" | "lang" => d.config.language = val[1].clone()
+                        "--proxy-server" | "proxy-server" => d.config.proxy = val[1].clone()
+                        "--proxy-bypass-list" | "proxy-bypass-list" => d.config.no_proxy = val[1].clone()
+                        "--host-resolver-rules" | "host-resolver-rules" => d.config.host_rules = val[1].clone()
+                        _ => {}
+                    }
+                }
+            }
+            _ => if !k.contains(":") { fail invalid_arg("Unknown capability: $k") }
+        }
+    }
+    ok
+}
+
+priv fn driver_new(mut f: Front, caps: std.json.Value, bidi: bool, host: str) -> str needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { DriverError } {
+    if !caps.is_object() { fail invalid_arg("Expected capabilities") }
+    if f.drivers.len() >= f.cfg.max_sessions { fail wd_error("session not created", "Session limit reached") }
+    let id = uuid()
+    let ctx = hex_id()
+    if id == "" || ctx == "" { fail wd_error("session not created", "Random source unavailable") }
+    let (d, proxy) = driver_match(f, caps, Driver { id: id.clone(), contexts: [ctx.clone()], config: f.cfg.page.clone() })?
+    d.socket = d.socket || bidi
+    let result = driver_answer(f, d, id, proxy, if d.socket && !bidi { ",\"webSocketUrl\":\"ws://$host${f.cfg.driver_base}/session/$id\"" } else { "" })
+    f.contexts.push(Context { id: ctx.clone(), downloads: d.downloads.clone(), storage: Map.new() })
+    driver_profile(mut f,mut d) catch { e => { f.contexts.retain { c => c.id != ctx }; fail e } }
+    let index = f.drivers.len()
+    f.drivers.push(move d)
+    let target = driver_window(mut f, index, ctx) catch { e => { driver_end(mut f, index); fail e } }
+    f.drivers[index].current = target
+    result
+}
+
+/// `d` as the first of the wanted capabilities that fit would have it, and the proxy they name.
+priv fn driver_match(f: Front, caps: std.json.Value, move made: Driver) -> (Driver, str) fails { DriverError } {
+    if !caps.is_object() { fail invalid_arg("Expected capabilities") }
+    let d = move made
+    let always = j_at(caps, "alwaysMatch")
+    if !caps.get_view("alwaysMatch").is_some() { always = std.json.Value.parse("{}") ?? .Null }
+    let ok = wd_caps(mut d, always)?
+    let first = j_at(caps, "firstMatch")
+    if caps.get_view("firstMatch").is_none() { first = std.json.Value.parse("[{}]") ?? .Null }
+    if !first.is_array() || first.len() == 0 { fail invalid_arg("firstMatch") }
+    let chosen: Option<Driver> = .None
+    let proxy = if j_has(always,"proxy") { j_at(always,"proxy").encode() } else { "{}" }
+    for i in 0..first.len() {
+        let .Some(x) = first.at_view(i) else { fail invalid_arg("firstMatch") }
+        for k in j_keys(x) { if always.get_view(k).is_some() { fail invalid_arg("Duplicate capability: $k") } }
+        let candidate = d.clone()
+        if wd_caps(mut candidate, x)? && ok && chosen.is_none() {
+            if j_has(x,"proxy") { proxy = j_at(x,"proxy").encode() }
+            chosen = .Some(move candidate)
+        }
+    }
+    d = chosen ?? fail wd_error("session not created", "No matching capabilities")
+    if d.config.proxy != "" {
+        let trial = net.Config {}
+        set_proxies(mut trial,d.config.proxy) ?? fail invalid_arg("Invalid proxy address")
+    }
+    if !d.config.private_networks && (d.config.proxy != f.cfg.page.proxy || d.config.no_proxy != f.cfg.page.no_proxy) {
+        fail wd_error("session not created","Remote clients cannot override the configured proxy")
+    }
+    (move d, proxy)
+}
+
+priv fn driver_answer(f: Front, d: Driver, id: str, proxy: str, url: str) -> str {
+    let behavior = if d.prompt_handlers.is_null() { q(d.behavior) } else { d.prompt_handlers.encode() }
+    let agent = if d.config.user_agent == "" { agent_of(f) } else { d.config.user_agent.clone() }
+    "{\"sessionId\":\"$id\",\"capabilities\":{\"browserName\":\"chrome\",\"browserVersion\":\"151.0.0.0\",\"platformName\":${q(driver_platform())},\"proxy\":$proxy,\"acceptInsecureCerts\":${d.config.insecure},\"setWindowRect\":true,\"fedcm:accounts\":${d.config.private_networks},\"pageLoadStrategy\":${q(d.strategy)},\"unhandledPromptBehavior\":$behavior,\"strictFileInteractability\":${d.strict_files},\"timeouts\":${wd_timeouts(d)},\"userAgent\":${q(agent)}$url}}"
+}
+
+priv fn valid_prompt(s: str) -> bool { s is "ignore" | "dismiss" | "dismiss and notify" | "accept" | "accept and notify" }
+
+/// `system` is what the browser was started with. Chrome looks for no
+/// autodetect server without one on the network, so that is not offered.
+priv fn driver_proxy(mut config: CdpPageConfig, v: std.json.Value) -> bool fails { DriverError } {
+    let kind = wd_string(v,"proxyType")?
+    if kind == "system" { return true }
+    if kind is "autodetect" | "pac" { return false }
+    if kind == "direct" { config.proxy = ""; config.no_proxy = ""; return true }
+    if kind != "manual" { fail invalid_arg("proxyType") }
+    if v.get_view("socksVersion").is_some() && v.get_view("socksProxy").is_none() { fail invalid_arg("Missing socksProxy") }
+    config.no_proxy = ""
+    let list: Vec<str> = []
+    for k in ["httpProxy","sslProxy","socksProxy"] {
+        if v.get_view(k).is_none() { continue }
+        let address = wd_string(v,k)?
+        // BiDi clients may qualify the HTTP proxy with its scheme. Only
+        // accept a bare authority, never a path, userinfo or query.
+        if k != "socksProxy" && address.starts_with("http://") {
+            address = base.own(address[7..])
+            let at = address.rfind(":") ?? fail invalid_arg("Expected explicit proxy port")
+            let port = std.num.parse_u64(address[at+1..]) ?? 0
+            if port == 0 || port > 65535 { fail invalid_arg("Invalid proxy port") }
+        }
+        if address == "" || address.contains("@") || address.contains("/") || address.contains("\\") || address.contains("#") || address.contains("?") { fail invalid_arg("Expected proxy host and port") }
+        let scheme: str = if k == "socksProxy" { "socks5" } else { "http" }
+        if k == "socksProxy" && j_at(v,"socksVersion").as_u64() != .Some(5) { fail invalid_arg("Expected SOCKS version 5") }
+        let url = "$scheme://$address"
+        let _ = parse_proxy(url) ?? fail invalid_arg("Invalid proxy address")
+        list.push("${match k { "httpProxy" => "http", "sslProxy" => "https", _ => "socks" }}=$url")
+    }
+    if v.get_view("noProxy").is_some() {
+        let exceptions = j_at(v,"noProxy")
+        if !exceptions.is_array() { fail invalid_arg("noProxy must be a list") }
+        let names: Vec<str> = []
+        for i in 0..exceptions.len() {
+            if exceptions.at_view(i) is .Some(x) { names.push(x.as_str() ?? fail invalid_arg("Expected bypass host")) }
+        }
+        config.no_proxy = std.text.join(names,";")
+    }
+    config.proxy = std.text.join(list,";")
+    true
+}

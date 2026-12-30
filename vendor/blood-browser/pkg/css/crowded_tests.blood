@@ -1,0 +1,42 @@
+namespace css
+
+/// Elements that share no style and have both pseudo-elements: three styles a node, as fresh as can be.
+test "a document that needs many styles isn't styled as a whole for every change" {
+    let d = dom.Document.new()
+    let root = d.create_element("main")
+    d.append(d.root, root)
+    let nodes: Vec<base.NodeId> = []
+    for i in 0..400 {
+        let n = d.create_element("p")
+        d.set_attr(n, base.atom.STYLE, "margin-left:${i}px")
+        d.append(root, n)
+        nodes.push(n)
+    }
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("p::before{content:'a'}p::after{content:'b'}@keyframes k{from{left:0}to{left:9px}}", "")])
+    d.log_mutations = true
+    let s = e.style_all(mut d)
+    d.changes.clear()
+    assert s.pool.len() > d.nodes.len() * 2 + 256
+    let whole = s.pool.len().to_u32()
+    for i in 0..50 {
+        d.set_attr(nodes[i], base.atom.STYLE, "margin-left:${i + 1000}px")
+        e.restyle(mut d, mut s)
+        d.changes.clear()
+        e.restyle_nodes(mut d, mut s, [nodes[i + 100]])
+    }
+    // Made after all the others. Styling everything again would number them in document order.
+    let ids = [s.of_node[nodes[i].ix] for i in 0..50]
+    for id in ids { assert id >= whole }
+    let most = s.pool.len()
+    for i in 0..4000 {
+        d.set_attr(nodes[50 + i % 350], base.atom.STYLE, "margin-left:${i + 5000}px")
+        e.restyle(mut d, mut s)
+        d.changes.clear()
+        most = std.num.max(most, s.pool.len())
+    }
+    for i in 0..50 { assert s.of_node[nodes[i].ix] == ids[i] && computed_text(s, nodes[i], .None, "margin-left") == "${i + 1000}px" }
+    // Nor does it grow without end.
+    assert most < 8 * d.nodes.len()
+    assert computed_text(s, nodes[50 + 3999 % 350], .None, "margin-left") == "8999px"
+}

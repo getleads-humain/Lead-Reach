@@ -1,0 +1,84 @@
+namespace layout
+
+test "replaced flex items transfer their final width to auto height in rows and columns" {
+    for column in [false,true] {
+        for sample in [(0.0f32,false,180.0f32),(4.0,false,90.0),(4.0,true,180.0)] {
+            let p = page()
+            let s = style(.Flex)
+            s.width = px(360.0)
+            if column { s.flex_direction = .Column }
+            let root = add(mut p,0,move s)
+            let img = style(.Block)
+            img.max_width = .Len(.Pct(100.0))
+            img.aspect_ratio = sample.0
+            img.aspect_auto = sample.1
+            if !column { img.flex_grow = 1.0; img.flex_basis = px(0.0) }
+            let image = element(mut p,root,"img",move img)
+            p.images.insert(image,Replaced { w:160.0,h:80.0,ratio:2.0 })
+            let t = solve(p)
+            assert rect(t,image).w == 360.0
+            assert rect(t,image).h == sample.2
+            assert rect(t,root).h == sample.2
+        }
+    }
+}
+
+test "column image automatic minimum follows the stretched width unless explicitly reset" {
+    for reset in [false,true] {
+        let p = page()
+        let s = style(.Flex)
+        s.flex_direction = .Column
+        s.width = px(360.0)
+        s.height = px(50.0)
+        let root = add(mut p,0,move s)
+        let img = style(.Block)
+        if reset { img.min_height = px(0.0) }
+        let image = element(mut p,root,"img",move img)
+        p.images.insert(image,Replaced { w:160.0,h:80.0,ratio:2.0 })
+        let t = solve(p)
+        assert rect(t,image).h == (if reset { 50.0 } else { 180.0 })
+    }
+}
+
+test "a picture keeps its share of a full row, and a drawing in the page gives it up" {
+    for x in [("img", 0.0f32, 120.0f32), ("img", 50.0, 120.0), ("canvas", 0.0, 120.0), ("svg", 0.0, 82.758_62), ("input", 0.0, 82.758_62)] {
+        let p = page()
+        let s = style(.Flex)
+        s.width = px(300.0)
+        s.column_gap = .Len(.Px(10.0))
+        let root = add(mut p,0,move s)
+        let one = style(.Block)
+        one.width = .Len(.Pct(40.0))
+        one.max_width = if x.1 > 0.0 { .Len(.Pct(x.1)) } else { .None }
+        let first = element(mut p,root,x.0,move one)
+        if x.0 == "img" { p.images.insert(first,Replaced { w:1200.0,h:675.0,ratio:1200.0/675.0 }) }
+        let rest = style(.Block)
+        rest.width = .Len(.Pct(100.0))
+        let _ = add(mut p,root,move rest)
+        let t = solve(p)
+        assert std.f32.abs(rect(t,first).w - x.2) < 0.6
+    }
+}
+
+test "a picture in a column insists on the height its width gives, not on the one it asks for" {
+    // A figure of 448 with a caption of 40 under a picture of 1400 by 787: Chrome's numbers.
+    for sample in [(css.Dim.Len(.Pct(100.0)),600.0f32,408.0f32),(px(448.0),600.0,408.0),(px(448.0),1000.0,448.0)] {
+        let p = page()
+        let s = style(.Flex)
+        s.flex_direction = .Column
+        s.width = px(sample.1)
+        s.height = px(448.0)
+        let root = add(mut p,0,move s)
+        let img = style(.Block)
+        img.height = sample.0
+        img.width = .Len(.Pct(100.0))
+        let image = element(mut p,root,"img",move img)
+        p.images.insert(image,Replaced { w:1400.0,h:787.0,ratio:1400.0/787.0 })
+        let below = sized(100.0,40.0)
+        below.flex_shrink = 0.0
+        let caption = add(mut p,root,move below)
+        let t = solve(p)
+        assert (rect(t,image).h - sample.2).abs() < 0.05
+        assert rect(t,caption).h == 40.0
+    }
+}

@@ -1,0 +1,381 @@
+/// Script execution never happens inside Host.on_event: bindings may themselves
+/// be waiting for I/O. Page.pump takes the ready work after control returns.
+namespace web
+
+@derive(Copy, Eq)
+pub enum ScriptOrder { Blocking, Deferred, Async, Ordered, Dependency }
+
+pub struct Script {
+    pub node: base.NodeId
+    pub order: ScriptOrder
+    pub module: bool
+    pub json: bool = false
+    pub importing: bool = false
+    pub state: Ready
+    pub src: str
+    pub url: str
+    pub external: bool
+    /// Where its text starts in the document, from 0.
+    pub row: u32 = 0
+    pub column: u32 = 0
+    pub ran: bool = false
+    pub deps: Vec<u32> = []
+    pub program: Vec<js.ast.Program> = []
+    /// For a module: one that it needs and that was still on its way when last looked at.
+    awaited: u32 = NO_SLOT
+    /// Why its code can't run although it came: whether that's a syntax error, and what it says. A failure without this is
+    /// one of loading, and only the script element hears of it.
+    fault: Option<(bool, str)> = .None
+    /// Inline, and put into the page by a script.
+    made: bool = false
+}
+
+pub struct Scripts {
+    /// Candidates for Window's legacy named properties, in tree order.
+    /// Attribute values themselves must always be read live.
+    priv named_shape: u64 = std.u64.MAX
+    priv named: Vec<base.NodeId> = []
+    pub items: Vec<Script> = []
+    pub resources: Vec<(base.NodeId, bool)> = []
+    /// Media events belong to this document, never the currently-entered sibling frame.
+    pub media_events: Vec<(u32, u64, base.NodeId, str)> = []
+    pub images: Map<u32, Vec<base.NodeId>> = Map.new()
+    pub callbacks: Map<u32, Timer> = Map.new()
+    /// Child-list records between parser yields. Empty on pages without
+    /// child-list observers. Binding handles live in the parked script heap.
+    pub watch_parser: bool = false
+    pub parser_edits: Vec<dom.Change> = []
+    /// `<details open>` from markup, by node, until their `toggle` has been.
+    pub unfolded: Vec<u32> = []
+    /// Open details in template contents have no task until connected.
+    pub template_details: Set<u32> = Set.new()
+    /// `<svg>` elements inside others that the parser made, until their `load` has been.
+    pub drawings: Vec<base.NodeId> = []
+    /// The parser made some, and their first nodes haven't been told yet.
+    pub slots: bool = false
+    /// SVG animations that wait for the document to load.
+    pub timed: Vec<base.NodeId> = []
+    /// Where those of a loaded document are: svg_events.blood.
+    pub timing: Map<u32, Timing> = Map.new()
+    pub write_depth: u32 = 0
+    pub suspended: bool = false
+    /// The parser stopped at the end of this script, and observers hear of it before anyone decides what it is.
+    pub due: base.NodeId = base.NO_NODE
+    pub blocking: u32 = NO_SLOT
+    pub deferred: Vec<u32> = []
+    pub next: u64 = 0
+    pub realm: u32 = NO_SLOT
+    pub interactive: bool = false
+    pub dom_ready: bool = false
+    pub loaded: bool = false
+    /// `document.open` made the parser: only `document.close` ends its input. And how often it did.
+    pub opened: bool = false
+    pub opens: u32 = 0
+    /// Steps within the document: entries of the session history made, changed or gone to.
+    pub moves: u32 = 0
+    pub ignore_destructive_writes: bool = false
+    pub current: base.NodeId = base.NO_NODE
+    pub modules: Map<str, u32> = Map.new()
+    pub imports: Map<str, str> = Map.new()
+}
+
+priv fn classic_type(t: str) -> bool {
+    match t {
+        "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript"
+        | "text/jscript" | "text/livescript" | "application/x-javascript" | "text/x-javascript" => true
+        _ => false
+    }
+}
+
+/// `<script>` of HTML or of SVG.
+priv fn is_script(d: dom.Document, n: base.NodeId) -> bool { d.at(n).kind is .Element && d.at(n).name == base.atom.SCRIPT && d.at(n).ns is .Html | .Svg }
+/// Where the text of a script comes from, if not from inside.
+priv fn script_source(d: dom.Document, n: base.NodeId) -> Option<str> {
+    if d.at(n).ns is .Html { return if d.has_attr(n, base.atom.SRC) { .Some(base.own(attr_or_empty(d, n, base.atom.SRC))) } else { .None } }
+    for a in d.at(n).attrs { if d.atoms.text(a.name) is "href" | "xlink:href" && !a.value.is_empty() { return .Some(a.value.clone()) } }
+    .None
+}
+priv fn queue_script(mut h: Host, node: base.NodeId, parser: bool) {
+    // The parser stands at the end of this one and hasn't said yet what becomes of it. An observer that moves it or
+    // sets its address again, as consent managers do, doesn't take it from the parser: it still has to be waited for.
+    if !parser && node == h.view.scripts.due { return }
+    if !h.o.scripts || h.closing || h.tools.scripts_off || h.view.sandbox_scripts || !connected(h.doc, node) || h.doc.at(node).flags & dom.F_SCRIPT_STARTED != 0 { return }
+    let kind = lower(attr_or_empty(h.doc, node, base.atom.TYPE).trim_view())
+    let module = kind == "module"
+    if kind == "importmap" {
+        h.doc.nodes[node.ix].flags |= dom.F_SCRIPT_STARTED
+        let text = h.doc.text_content(node)
+        import_map(mut h, text)
+        return
+    }
+    if !module && (!classic_type(kind) || h.doc.has_attr(node, base.atom.NOMODULE)) { return }
+    let source = script_source(h.doc, node)
+    let external = source.is_some()
+    let text = if external { "" } else { h.doc.text_content(node) }
+    if !external && text.is_empty() { return }
+    if !external && !csp_inline(mut h, "script-src-elem", node, text) { return }
+    h.doc.nodes[node.ix].flags |= dom.F_SCRIPT_STARTED
+    let url = if h.doc.base_url.is_empty() { h.doc.url.clone() } else { h.doc.base_url.clone() }
+    if external {
+        let path = source ?? ""
+        if path.trim_view().is_empty() { h.schedule(.ScriptFailure, node.ix, 0, false); return }
+        let .Some(u) = h.resolve(path) else { h.schedule(.ScriptFailure, node.ix, 0, false); return }
+        url = u.clone()
+        if !csp_url(mut h, "script-src-elem", url, node, parser, false) { h.schedule(.ScriptFailure, node.ix, 0, false); return }
+    }
+    // A dynamically created external script defaults to force-async.
+    // Setting .async=false before insertion opts into an independent FIFO.
+    let order: ScriptOrder = if !parser && (external || module) && !HTMLScriptElement_async(h.doc, node) { .Ordered }
+        else if !parser || ((external || module) && h.doc.has_attr(node, base.atom.ASYNC)) { .Async }
+        // XML is parsed whole, so its scripts come after it.
+        else if module || (external && h.doc.has_attr(node, base.atom.DEFER)) || !h.doc.is_html(h.doc.root) { .Deferred }
+        else { .Blocking }
+    let ix = h.view.scripts.items.len().to_u32()
+    if external && module {
+        if h.view.scripts.modules.contains(url) { return }
+        h.view.scripts.modules.insert(url.clone(), ix)
+    }
+    let here = !external && h.doc.script_node == node
+    let row = if here { h.doc.script_row } else { 0 }
+    let column = if here { h.doc.script_column } else { 0 }
+    h.view.scripts.items.push(Script { node, order, module, src: move text, url: url.clone(), external, row, column,
+        state: if external { .Loading } else { .Done }, made: !parser && !external })
+    if order is .Blocking { h.view.scripts.blocking = ix }
+    if order is .Deferred { h.view.scripts.deferred.push(ix) }
+    h.view.pending += 1
+    if external {
+        request_script(mut h, ix, url, module)
+    } else if module { module_imports(mut h, ix) }
+}
+
+priv fn request_script(mut h: Host, ix: u32, url: str, module: bool) {
+    let req = net.Request { url: base.own(url), dest: .Script, referrer: h.doc.url.clone() }
+    let node = h.view.scripts.items[ix].node
+    let later = h.view.scripts.items[ix].order is .Async | .Deferred | .Ordered
+    req.priority = fetch_priority(h.doc, node, if later { .Low } else { .Auto })
+    if module || (node.is_some() && h.doc.has_attr(node, base.atom.CROSSORIGIN)) {
+        req.mode = .Cors
+        if node.is_none() || attr_or_empty(h.doc, node, base.atom.CROSSORIGIN) != "use-credentials" { req.credentials = .SameOrigin }
+    }
+    let id = h.request(move req, .Script(ix))
+    if module { data_request(mut h, id) }
+}
+
+priv fn script_response(mut h: Host, ix: u32, status: u16, kind: str, bytes: [u8], head: Option<net.Head>) {
+    let module = h.view.scripts.items[ix].module
+    let mime = essence(kind)
+    let strict = module || (head is .Some(hd) && lower(header(hd, "x-content-type-options")) == "nosniff")
+    let json = h.view.scripts.items[ix].json
+    let valid = if json { mime == "application/json" || mime == "text/json" || mime.ends_with("+json") }
+        else { mime != "" && classic_type(mime) }
+    // Servers send scripts as text/html, and browsers run them. These types they don't.
+    let never = mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/") || mime == "text/csv"
+    if status >= 400 || never || (strict && !valid) || (head is .Some(hd) && opaque_text(hd, mime, bytes)) {
+        h.view.scripts.items[ix].state = .Failed
+        return
+    }
+    if status < 400 && !as_promised(mut h, h.view.scripts.items[ix].node, head, bytes) { h.view.scripts.items[ix].state = .Failed; return }
+    if head is .Some(hd) { h.view.scripts.items[ix].url = hd.url.clone() }
+    let charset = if module { "utf-8" } else { charset_of(kind) }
+    if charset.is_empty() {
+        // The server didn't say: the element may, for scripts in UTF-8 on a page that isn't.
+        let node = h.view.scripts.items[ix].node
+        let said = if node.is_some() { html.encoding_name(attr_or_empty(h.doc, node, base.atom.CHARSET).trim()) ?? "" } else { "" }
+        charset = if said.is_empty() { h.doc.encoding.clone() } else { move said }
+    }
+    h.view.scripts.items[ix].src = html.decode(bytes, charset)
+    h.view.scripts.items[ix].state = .Done
+    if module && !json { module_imports(mut h, ix) }
+}
+
+priv fn blocked(h: Host) -> bool {
+    for s in h.view.sheets {
+        if s.state is .Loading && s.blocking && !s.dead && !s.disabled && media_ok(h, s.media) { return true }
+    }
+    false
+}
+
+priv fn run_script(mut p: Page, ix: u32) {
+    // document.open (including implicit open from document.write) replaces
+    // Scripts. No slot or pending count survives that call, even at the same ix.
+    let opens = p.host.view.scripts.opens
+    let node = p.host.view.scripts.items[ix].node
+    let external = p.host.view.scripts.items[ix].external
+    p.host.view.scripts.items[ix].ran = true
+    let module = p.host.view.scripts.items[ix].module
+    let ok = if module { graph_loaded(p.host.view.scripts, ix) } else { p.host.view.scripts.items[ix].state is .Done }
+    if ok {
+        // What is wrong with the code or thrown by it goes to window.onerror, not to the script element's error handler: that
+        // one is for scripts, and for modules their dependencies, that didn't come.
+        let saved = p.host.view.scripts.ignore_destructive_writes
+        p.host.view.scripts.ignore_destructive_writes = saved || external || module
+        let _ = dispatch(mut p, .Script(ix))
+        // document.open replaced the entire script queue and pending count.
+        if p.host.view.scripts.opens != opens { return }
+        p.host.view.scripts.ignore_destructive_writes = saved
+    }
+    if (external || !ok) && node.is_some() { fire(mut p, if ok { "load" } else { "error" }, node) }
+    if p.host.view.scripts.opens == opens { load_ended(mut p.host) }
+}
+
+/// Parser blockers and deferred scripts wait for styles; async scripts do not.
+priv fn script_tasks(mut p: Page) -> bool {
+    if p.host.unsettled { p.host.bound.clear() }
+    if !p.host.bound.is_empty() && pump_network(mut p) { return true }
+    if !p.host.o.scripts { return false }
+    let changed = !p.host.tops.is_empty() && sweep_windows(mut p.host)
+    if changed { tell_leaving(mut p) }
+    if run_travels(mut p) { changed = true }
+    let back = p.host.at
+    let doc: u32 = 0
+    // A load listener can remove and reinsert its own frame indefinitely.
+    // Yield to the page deadline even when sweeping keeps the live count low.
+    let stop = p.host.documents().saturating_add(MAX_FRAME_DEPTH)
+    while doc < p.host.documents() && doc < stop {
+        if p.host.documents() >= p.host.sweep_at { sweep_documents(mut p) }
+        p.host.enter(doc)
+        doc += 1
+        if p.host.view.retired || p.host.view.phase is .Failed | .Requested | .Empty { continue }
+        if run_script_urls(mut p) { changed = true }
+        if due_scripts(mut p) { changed = true }
+        if !p.host.unsettled && p.host.view.scripts.realm != NO_SLOT && resource_ready(p.host) {
+            let _ = dispatch(mut p, .HtmlResources)
+            changed = true
+        }
+        let media_events = std.mem.take(mut p.host.view.scripts.media_events)
+        let opened = p.host.view.scripts.opens
+        for (ix, generation, n, kind) in media_events {
+            if p.host.view.scripts.opens != opened { break }
+            // A durationchange handler can start a different load before loadedmetadata.
+            if ix >= p.host.html_api.media.len() || p.host.html_api.media[ix].generation != generation { continue }
+            fire(mut p, kind, n)
+            changed = true
+        }
+        let finished = std.mem.take(mut p.host.view.scripts.resources)
+        let before = p.host.view.scripts.opens
+        for r in finished {
+            // A listener opened the document again: the others are for nodes that are gone.
+            if p.host.view.scripts.opens != before { break }
+            fire(mut p, if r.1 { "load" } else { "error" }, r.0)
+            changed = true
+        }
+        while p.host.view.scripts.blocking != NO_SLOT && !blocked(p.host) {
+            let ix = p.host.view.scripts.blocking
+            if !runnable(mut p.host.view.scripts, ix) { break }
+            p.host.view.scripts.blocking = NO_SLOT
+            if p.host.view.scripts.suspended && !p.host.view.parser.is_empty() {
+                p.host.view.parser[0].resume_script()
+                p.host.view.scripts.suspended = false
+            }
+            run_script(mut p, ix)
+            if p.host.view.scripts.blocking == NO_SLOT {
+                p.host.parse_more()
+                let _ = due_scripts(mut p)
+            }
+            changed = true
+        }
+        let opens = p.host.view.scripts.opens
+        let waiting = false
+        for i in 0..p.host.view.scripts.items.len() {
+            if p.host.view.scripts.opens != opens { break }
+            if p.host.view.scripts.items[i].importing && runnable(mut p.host.view.scripts, i.to_u32()) {
+                let _ = dispatch(mut p, .Script(i.to_u32()))
+                changed = true
+                if p.host.view.scripts.opens != opens { break }
+                p.host.view.scripts.items[i].importing = false
+            }
+            let order = p.host.view.scripts.items[i].order
+            if p.host.view.scripts.items[i].ran || !(order is .Async | .Ordered) { continue }
+            if waiting && order is .Ordered { continue }
+            if !runnable(mut p.host.view.scripts, i.to_u32()) {
+                if order is .Ordered { waiting = true }
+                continue
+            }
+            run_script(mut p, i.to_u32())
+            changed = true
+        }
+        if p.host.view.scripts.opens != opens { continue }
+        if load_inner_drawings(mut p) { changed = true }
+        if p.host.view.scripts.opens != opens { continue }
+        if p.host.view.phase is .Interactive && !p.host.view.scripts.dom_ready {
+            let root = p.host.doc.root
+            if !p.host.view.scripts.interactive {
+                p.host.view.scripts.interactive = true
+                fire(mut p, "readystatechange", root)
+            }
+            while p.host.view.scripts.opens == opens && p.host.view.scripts.next < p.host.view.scripts.deferred.len() && !blocked(p.host) {
+                let ix = p.host.view.scripts.deferred[p.host.view.scripts.next]
+                if !runnable(mut p.host.view.scripts, ix) { break }
+                p.host.view.scripts.next += 1
+                run_script(mut p, ix)
+                changed = true
+            }
+            if p.host.view.scripts.opens != opens { changed = true; continue }
+            if p.host.view.scripts.next == p.host.view.scripts.deferred.len() {
+                toggle_parsed(mut p)
+                if p.host.view.scripts.opens != opens { changed = true; continue }
+                if std.mem.take(mut p.host.view.scripts.slots) && (p.host.view.scripts.realm != NO_SLOT || p.host.doc.atoms.find("onslotchange").is_some()) {
+                    let _ = dispatch(mut p, .Slots)
+                    if p.host.view.scripts.opens != opens { changed = true; continue }
+                }
+                p.host.view.scripts.dom_ready = true
+                p.host.view.ready_at = now()
+                p.host.platform.realm.timing.content_start = elapsed_ms(p.host)
+                fire(mut p, "DOMContentLoaded", root)
+                if p.host.view.scripts.opens != opens { changed = true; continue }
+                p.host.platform.realm.timing.content_end = elapsed_ms(p.host)
+                maybe_complete(mut p.host)
+                changed = true
+            }
+        }
+        if p.host.view.phase is .Complete && (p.host.view.parent != NO_SLOT || p.host.view.creator != NO_SLOT || p.host.view.context > 0 && p.host.view.context != NO_SLOT) && pending_navigation(mut p) {
+            changed = true
+            continue
+        }
+        if p.host.view.phase is .Complete && !p.host.view.scripts.loaded {
+            if p.host.view.scripts.realm != NO_SLOT && p.host.o.visuals {
+                let _ = p.host.start_late_loads()
+                if p.host.view.pending != 0 { p.host.view.phase = .Interactive; continue }
+            }
+            p.host.view.scripts.loaded = true
+            reload_scroll(mut p.host)
+            let root = p.host.doc.root
+            fire(mut p, "readystatechange", root)
+            // A listener opened the document again: the new one loads by itself.
+            if p.host.view.scripts.opens != opens { changed = true; continue }
+            load_drawings(mut p)
+            if p.host.view.scripts.opens != opens { changed = true; continue }
+            p.host.platform.realm.timing.load_start = elapsed_ms(p.host)
+            fire(mut p, "load", base.NO_NODE)
+            if p.host.view.scripts.opens == opens {
+                start_timers(mut p.host)
+                p.host.view.load_over = true
+                p.host.platform.realm.timing.load_end = elapsed_ms(p.host)
+                if p.host.platform.realm.timing.largest_wanted { p.host.request_frame(0.0) }
+                if p.host.o.timings && p.host.at == 0 { p.host.scheduler.load_stamp = now() }
+            }
+            if p.host.view.parent != NO_SLOT {
+                let child = p.host.at
+                let owner = p.host.view.owner
+                let asleep = p.host.view.asleep
+                let barred = p.host.view.barred
+                p.host.enter(p.host.view.parent)
+                if !asleep { fire(mut p, if barred && holds_document(p.host.doc, owner) { "error" } else { "load" }, owner) }
+                p.host.enter(child)
+            }
+            // Initial page transition: after the window load checkpoint
+            // and the frame element's load, before releasing the parent.
+            if !p.host.view.retired && p.host.view.scripts.opens == opens {
+                fire(mut p, "pageshow", base.NO_NODE)
+            }
+            if p.host.view.parent != NO_SLOT { left_frame(mut p.host) }
+            if p.host.view.print_pending {
+                p.host.view.print_pending = false
+                let _ = dispatch(mut p, .Print)
+            }
+            changed = true
+        }
+    }
+    p.host.enter(back)
+    changed
+}

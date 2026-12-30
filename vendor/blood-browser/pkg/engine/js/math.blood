@@ -1,0 +1,145 @@
+namespace js
+
+priv fn install_math(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: math_dispatch })
+    let obj = rt.new_object()
+    rt.set_tag(obj, "Math")
+    rt.define_global("Math", obj)
+    let names: [str; 8] = ["E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2"]
+    let vals: [f64; 8] = [2.718281828459045, 2.302585092994046, 0.6931471805599453, 0.4342944819032518,
+        1.4426950408889634, 3.141592653589793, 0.7071067811865476, 1.4142135623730951]
+    for i in 0..names.len() {
+        let k = rt.key(names[i])
+        rt.define_flags(obj, k, Value.num(vals[i]), 0)
+    }
+    rt.install(obj, m, [
+        Def { name: "abs", id: 0, len: 1 }
+        Def { name: "acos", id: 1, len: 1 }
+        Def { name: "acosh", id: 2, len: 1 }
+        Def { name: "asin", id: 3, len: 1 }
+        Def { name: "asinh", id: 4, len: 1 }
+        Def { name: "atan", id: 5, len: 1 }
+        Def { name: "atanh", id: 6, len: 1 }
+        Def { name: "cbrt", id: 7, len: 1 }
+        Def { name: "ceil", id: 8, len: 1 }
+        Def { name: "clz32", id: 9, len: 1 }
+        Def { name: "cos", id: 10, len: 1 }
+        Def { name: "cosh", id: 11, len: 1 }
+        Def { name: "exp", id: 12, len: 1 }
+        Def { name: "expm1", id: 13, len: 1 }
+        Def { name: "f16round", id: 14, len: 1 }
+        Def { name: "floor", id: 15, len: 1 }
+        Def { name: "fround", id: 16, len: 1 }
+        Def { name: "log", id: 17, len: 1 }
+        Def { name: "log1p", id: 18, len: 1 }
+        Def { name: "log2", id: 19, len: 1 }
+        Def { name: "log10", id: 20, len: 1 }
+        Def { name: "round", id: 21, len: 1 }
+        Def { name: "sign", id: 22, len: 1 }
+        Def { name: "sin", id: 23, len: 1 }
+        Def { name: "sinh", id: 24, len: 1 }
+        Def { name: "sqrt", id: 25, len: 1 }
+        Def { name: "tan", id: 26, len: 1 }
+        Def { name: "tanh", id: 27, len: 1 }
+        Def { name: "trunc", id: 28, len: 1 }
+        Def { name: "atan2", id: 29, len: 2 }
+        Def { name: "imul", id: 30, len: 2 }
+        Def { name: "pow", id: 31, len: 2 }
+        Def { name: "hypot", id: 32, len: 2 }
+        Def { name: "max", id: 33, len: 2 }
+        Def { name: "min", id: 34, len: 2 }
+        Def { name: "random", id: 35, len: 0 }
+        Def { name: "sumPrecise", id: 36, len: 1 }
+    ])
+}
+
+priv fn math_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let n = math_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = Value.num(n)
+    true
+}
+
+/// A realm's first state, from the page's seed. Never 0, where the generator would stay.
+/// A few leading steps are not needed: the hash already spreads the bits.
+priv fn first_random(rt: Runtime) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Math.random")
+    if rt.host.o.random_seed.is_empty() { b.push_bytes(rt.host.io.seed) }
+    else { b.push_bytes(std.crypto.sha256(std.bytes.of_str(rt.host.o.random_seed))) }
+    b.push_u64_le(rt.host.at.to_u64())
+    std.bytes.load_u64_le(std.crypto.sha256(b), 0) | 1
+}
+
+priv fn math_call(mut rt: Runtime, id: u32, a: Args) -> f64 fails { Throw } {
+    if id == 36 { return precise_sum(mut rt, rt.arg(a, 0))? }
+    if id == 35 {
+        let n = if rt.random == 0 { first_random(rt) } else { rt.random }
+        n ^= n << 13
+        n ^= n >> 7
+        n ^= n << 17
+        rt.random = n
+        return (n >> 11).to_f64() / 9007199254740992.0
+    }
+    if id == 32 {
+        let values = Vec.with_capacity<f64>(a.argc.to_u64())
+        for i in 0u32..a.argc { values.push(rt.to_number(rt.arg(a, i))?) }
+        return js.num.hypot(values)
+    }
+    if id == 33 || id == 34 {
+        let max = id == 33
+        let v = if max { -js.num.INF } else { js.num.INF }
+        for i in 0u32..a.argc {
+            let n = rt.to_number(rt.arg(a, i))?
+            if n.is_nan() || (if max { n > v } else { n < v }) || (n == 0.0 && v == 0.0 && (n.to_bits() == 0) == max) { v = n }
+        }
+        return v
+    }
+    let x = rt.to_number(rt.arg(a, 0))?
+    match id {
+        0 => x.abs()
+        1 => js.num.acos(x)
+        2 => js.num.acosh(x)
+        3 => js.num.asin(x)
+        4 => js.num.asinh(x)
+        5 => js.num.atan(x)
+        6 => js.num.atanh(x)
+        7 => js.num.cbrt(x)
+        8 => x.ceil()
+        9 => js.num.to_uint32(x).leading_zeros().to_f64()
+        10 => js.num.cos(x)
+        11 => js.num.cosh(x)
+        12 => js.num.exp(x)
+        13 => js.num.expm1(x)
+        14 => js.num.f16round(x)
+        15 => x.floor()
+        16 => js.num.fround(x)
+        17 => js.num.log(x)
+        18 => js.num.log1p(x)
+        19 => js.num.log2(x)
+        20 => js.num.log10(x)
+        21 => js.num.round(x)
+        22 => js.num.sign(x)
+        23 => js.num.sin(x)
+        24 => js.num.sinh(x)
+        25 => x.sqrt()
+        26 => js.num.tan(x)
+        27 => js.num.tanh(x)
+        28 => x.trunc()
+        29 => js.num.atan2(x, rt.to_number(rt.arg(a, 1))?)
+        30 => js.num.to_int32(x).wrapping_mul(rt.to_int32(rt.arg(a, 1))?).to_f64()
+        _ => js.num.pow(x, rt.to_number(rt.arg(a, 1))?)
+    }
+}
+
+priv fn precise_sum(mut rt: Runtime, items: Value) -> f64 fails { Throw } {
+    let sum = js.num.ExactSum.new()
+    let it = rt.iterate(items)?
+    while rt.step(it)? is .Some(v) {
+        if !v.is_number() {
+            let _ = try rt.close_iter(it)
+            fail rt.type_error("Expected a number")
+        }
+        sum.add(v.as_num())
+    }
+    sum.value()
+}

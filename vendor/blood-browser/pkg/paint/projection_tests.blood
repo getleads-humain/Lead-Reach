@@ -1,0 +1,69 @@
+namespace paint
+
+test "a projected layer expands towards the eye and contracts on the far side" {
+    let pg = page(180.0,140.0)
+    let b = add_box(mut pg,1,"div",rect(40.0,40.0,100.0,60.0),base.BLACK)
+    let m = css.UNIT_3D
+    m[3] = 0.005
+    pg.s.pool[b].transform = [.Matrix3d(m)]
+    let bm = shot(mut pg)
+    assert pixel(bm,30,36) == base.BLACK
+    assert pixel(bm,125,43) == base.WHITE
+    assert pixel(bm,125,60) == base.BLACK
+    assert pixel(bm,134,60) == base.WHITE
+    assert pixel(bm,90,70) == base.BLACK
+}
+
+test "a plane behind the eye and an edge-on plane leave no pixels" {
+    let pg = page(60.0,60.0)
+    let b = add_box(mut pg,1,"div",rect(10.0,10.0,40.0,40.0),base.BLACK)
+    let m = css.UNIT_3D
+    m[15] = -1.0
+    pg.s.pool[b].transform = [.Matrix3d(m)]
+    assert pixel(shot(mut pg),30,30) == base.WHITE
+    m[15] = 1.0
+    m[0] = 0.0
+    m[3] = 0.005
+    pg.s.pool[b].transform = [.Matrix3d(m)]
+    assert pixel(shot(mut pg),30,30) == base.WHITE
+}
+
+test "translated filter uses a local clip and still sees a blur outside its input" {
+    let pg = page(320.0,120.0)
+    let b = add_box(mut pg,1,"div",rect(10.0,30.0,32.0,32.0),base.BLACK)
+    pg.s.pool[b].transform = [.Translate(.Px(150.0),.Px(4.0))]
+    pg.s.pool[b].filters = [.Blur(4.0)]
+    let list = display_list(pg.t,pg.d,pg.s,mut pg.db,pg.im,rect(0.0,0.0,320.0,120.0))
+    let small = false
+    for op in list {
+        if op is .Clip(r) && r.w < 70.0 && r.x < 10.0 && r.right() >= 52.0 { small = true }
+    }
+    assert small
+    let bm = shot(mut pg)
+    assert pixel(bm,20,40) == base.WHITE && pixel(bm,176,50).r < 10
+    assert pixel(bm,156,50).r < 250
+}
+
+test "preserved descendants use parent perspective and depth order rather than DOM order" {
+    let d = dom.Document.new()
+    let h = d.create_element("html")
+    d.append(d.root,h)
+    let group = d.create_element("div")
+    d.append(h,group)
+    let nearer = d.create_element("div")
+    d.append(group,nearer)
+    let farther = d.create_element("div")
+    d.append(group,farther)
+    d.set_attr(h,base.atom.STYLE,"width:100px;height:100px;perspective:200px")
+    d.set_attr(group,base.atom.STYLE,"width:100px;height:100px;position:relative;transform-style:preserve-3d")
+    d.set_attr(nearer,base.atom.STYLE,"position:absolute;inset:30px;background:red;transform:translateZ(100px)")
+    d.set_attr(farther,base.atom.STYLE,"position:absolute;inset:0;background:blue;transform:translateZ(-50px)")
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let t = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:100.0,h:100.0 } })
+    let bm = render(t,d,st,mut db,Images.new(),Options { clip:rect(0.0,0.0,100.0,100.0) })
+    assert pixel(bm,50,50) == rgb(255,0,0)
+    assert pixel(bm,15,50) == rgb(255,0,0)
+    assert pixel(bm,3,50) == base.WHITE
+}

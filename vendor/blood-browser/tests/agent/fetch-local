@@ -1,0 +1,26 @@
+#!/bin/bash
+# Optional public weights and llama.cpp release (Linux x64). No login.
+set -eu
+cd "$(dirname "$0")/../.."
+mkdir -p out/local-llm
+cd out/local-llm
+fetch() {
+  local url=$1 dest=$2 digest=$3
+  if ! test -s "$dest"; then
+    timeout 420 curl -q --proto '=https' --proto-redir '=https' -fsSL "$url" -o "$dest.part"
+    mv "$dest.part" "$dest"
+  fi
+  printf '%s  %s\n' "$digest" "$dest" |sha256sum -c -
+}
+fetch https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-ubuntu-x64.tar.gz llama.tar.gz \
+  20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83
+fetch https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d2787eaed51d12237eafdfe7c5f6077/Qwen3-1.7B-Q8_0.gguf qwen.gguf \
+  061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a
+tar -xzf llama.tar.gz --strip-components=1
+if [[ ${1:-} == --ollama ]]; then
+  mkdir -p ../ollama
+  cd ../ollama
+  fetch https://github.com/ollama/ollama/releases/download/v0.40.25/ollama-linux-amd64.tar.zst app.tar.zst \
+    48dae470e2cf4a5d42d36dcf8a9364facef4bd277bf2a7a5e7518a9991d4ef99
+  tar --zstd -xf app.tar.zst --exclude='*cuda*' --exclude='*vulkan*'
+fi

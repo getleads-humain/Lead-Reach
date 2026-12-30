@@ -1,0 +1,90 @@
+---
+title: Waiting for content
+description: Wait for the result you need, not a guessed delay.
+---
+
+The CLI and HTTP service default to `settled`. After load, if a data
+request or callback suggests an update, the browser looks for 200 ms
+without new data or DOM changes. It doesn't sleep on an inactive page.
+A pending request stops holding the result after two seconds.
+
+## Wait for an element
+
+```sh
+blood-browser text --timeout 2000 --wait-for '#ready' --selector '#ready' \
+  --html '<body><script>
+    setTimeout(() => document.body.innerHTML="<p id=ready>Done</p>", 20)
+  </script>'
+```
+
+Expect `Done`. `--wait-for` waits for a match, even a hidden one.
+`--selector` limits the output.
+
+## Wait for a value
+
+If the element already exists, wait for its contents instead:
+
+```sh
+blood-browser text --timeout 2000 \
+  --wait-function 'document.querySelector("p").textContent === "Ready"' \
+  --html '<p>Pending</p><script>
+    setTimeout(() => document.querySelector("p").textContent="Ready", 20)
+  </script>'
+```
+
+Expect `Ready`. Pass an expression, not a function definition. A function
+object is already truthy.
+
+## Choose a starting point
+
+The browser runs `--wait-until` first, then the selector, the expression
+and any `--delay-ms`, all before [actions](/docs/guides/forms).
+
+| Value | Condition |
+| --- | --- |
+| `settled` | Default. Check for application updates after load. |
+| `settled-virtual` | Like `settled`, but advance up to 200 ms of idle page time instead of sleeping. |
+| `load` | Load event and resources needed for the output. |
+| `domcontentloaded` | Parsed DOM and deferred scripts. Images may be missing. |
+| `networkidle0` or `networkidle` | DOM ready and no outstanding HTTP requests for 500 ms. |
+| `networkidle2` | Allow up to two outstanding requests in that interval. |
+
+WebSockets don't keep the idle counter busy. Polling can.
+These settings don't change your automation library's waits.
+
+Try the default on a page that schedules an update just after load:
+
+```sh
+blood-browser text --html '<p>Loading</p><script>
+  window.addEventListener("load", () => {
+    setTimeout(() => document.querySelector("p").textContent = "North", 40)
+  })
+</script>'
+```
+
+Expect `North`. A later timer can miss the quiet window. Use an explicit
+condition for slow APIs.
+
+## Advance a page timer
+
+Use `--advance-ms` for a known timer rather than waiting five seconds
+in real time.
+
+```sh
+blood-browser text --advance-ms 6000 --html '<p>Draft</p><script>
+  setTimeout(() => document.querySelector("p").textContent = "Saved", 5000)
+</script>'
+```
+
+Expect `Saved`. The HTTP field is `advance_ms`. Advancing page time
+doesn't make a remote server respond sooner.
+
+## Recognize a partial result
+
+`--timeout` covers the whole job in milliseconds. A missing document or
+a selector timeout normally fails. A slow initial load can return a
+partial page with a note.
+
+If scripts keep running, `--settle-ms` (default 5000) can stop them and
+skip later waits and actions. Check for `page did not settle` in the
+`notes` returned by `--json`, even on a successful [exit](/docs/errors).

@@ -1,0 +1,113 @@
+namespace app
+
+priv fn cdp_storage_origin(value: std.json.Value) -> str fails { CdpError } {
+    let key = j_str(value,"storageKey")
+    let url = if key == "" { j_str(value,"securityOrigin") } else { key }
+    let origin = origin_of(url)
+    if origin == "://" || origin == "" || origin == "null" || (url != origin && url != "$origin/") { fail cdp_params("Expected an unpartitioned origin or storage key") }
+    origin
+}
+
+priv fn platform_storage(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    if method == "IndexedDB.requestDatabaseNames" || method == "IndexedDB.deleteDatabase" {
+        let origin = cdp_storage_origin(v)?
+        let remove: Option<str> = .None
+        if method == "IndexedDB.deleteDatabase" {
+            if !j_has(v,"databaseName") { fail cdp_params("Missing databaseName") }
+            remove = .Some(j_str(v,"databaseName"))
+        }
+        let names = p.storage_registry(origin,false,remove,false)
+        if remove.is_some() { return .Some("{}") }
+        let quoted: Vec<str> = []
+        for n in names { quoted.push(q(n)) }
+        return .Some("{\"databaseNames\":[${std.text.join(quoted,",")}]}")
+    }
+    if method == "DOMStorage.enable" || method == "DOMStorage.disable" {
+        for s in mut c.sess { if s.ix == session { s.storage = method == "DOMStorage.enable" } }
+        p.host.platform.observe_storage = c.sess.any({ s => s.storage })
+        return .Some("{}")
+    }
+    if method.starts_with("DOMStorage.") {
+        let store = j_at(v,"storageId")
+        let origin = cdp_storage_origin(store)?
+        let tab = !j_bool(store,"isLocalStorage",true)
+        if method == "DOMStorage.getDOMStorageItems" {
+            let entries = p.host.storage_items(origin,tab)
+            let rows: Vec<str> = []
+            for entry in entries { rows.push("[${q(entry.0)},${q(entry.1)}]") }
+            return .Some("{\"entries\":[${std.text.join(rows,",")}]}")
+        }
+        let key: Option<str> = .None
+        let text: Option<str> = .None
+        if method == "DOMStorage.setDOMStorageItem" || method == "DOMStorage.removeDOMStorageItem" {
+            if !j_has(v,"key") { fail cdp_params("Missing storage key") }
+            key = .Some(j_str(v,"key"))
+            if method == "DOMStorage.setDOMStorageItem" {
+                if !j_has(v,"value") { fail cdp_params("Missing storage value") }
+                text = .Some(j_str(v,"value"))
+            }
+        } else if method != "DOMStorage.clear" { fail unknown(method) }
+        if !p.host.storage_edit(origin,tab,key,text) { fail cdp_fail("Storage quota exceeded") }
+        return .Some("{}")
+    }
+    if method == "Storage.getStorageKeyForFrame" {
+        let f = c.frame_of(j_str(v,"frameId")) ?? fail cdp_params("Unknown frame")
+        let doc = c.frames[f].doc
+        let origin = p.host.storage_origin(doc)
+        if origin == "null" || origin == "" { fail cdp_fail("Frame has an opaque origin") }
+        return .Some("{\"storageKey\":${q("$origin/")}}")
+    }
+    if method == "Storage.getUsageAndQuota" {
+        let origin = origin_of(j_str(v,"origin"))
+        if origin == "://" || origin == "" || origin == "null" { fail cdp_params("Invalid storage origin") }
+        let bytes = p.host.storage_usage(origin,false)
+        return .Some("{\"usage\":$bytes,\"quota\":${web.storage_quota()},\"overrideActive\":false,\"usageBreakdown\":[{\"storageType\":\"local_storage\",\"usage\":$bytes}]}")
+    }
+    if method == "Storage.clearDataForOrigin" || method == "Storage.clearDataForStorageKey" {
+        let origin = if j_has(v,"storageKey") { cdp_storage_origin(v)? } else { origin_of(j_str(v,"origin")) }
+        let names = j_str(v,"storageTypes").split(",")
+        if origin == "://" || origin == "" || origin == "null" { fail cdp_params("Invalid storage origin") }
+        for kind in names {
+            if !(kind is "local_storage" | "session_storage" | "indexeddb" | "cache_storage" | "all") {
+                fail cdp_params("Unsupported storage type: $kind")
+            }
+        }
+        if names.contains("all") || names.contains("indexeddb") { let _ = p.storage_registry(origin,false,.None,true) }
+        if names.contains("all") || names.contains("cache_storage") { let _ = p.storage_registry(origin,true,.None,true) }
+        if names.contains("all") || names.contains("local_storage") {
+            if !p.host.storage_edit(origin,false,.None,.None) { fail cdp_params("Invalid origin") }
+        }
+        if names.contains("all") || names.contains("session_storage") {
+            if !p.host.storage_edit(origin,true,.None,.None) { fail cdp_params("Invalid origin") }
+        }
+        return .Some("{}")
+    }
+    .None
+}
+
+pub fn storage_notices(mut c: Cdp, notes: Vec<web.StorageNotice>) {
+    for note in notes {
+        let sid = "{\"securityOrigin\":${q(note.origin)},\"storageKey\":${q("${note.origin}/")},\"isLocalStorage\":${!note.session}}"
+        let params = "{\"storageId\":$sid"
+        let method = "DOMStorage.domStorageItemsCleared"
+        if note.key is .Some(k) {
+            params.push(",\"key\":${q(k)}")
+            method = "DOMStorage.domStorageItemRemoved"
+            if note.value is .Some(value) {
+                params.push(",\"newValue\":${q(value)}")
+                method = "DOMStorage.domStorageItemAdded"
+                if note.old is .Some(old) {
+                    method = "DOMStorage.domStorageItemUpdated"
+                    params.push(",\"oldValue\":${q(old)}")
+                }
+            }
+        }
+        params.push("}")
+        for i in 0..c.sess.len() {
+            if c.sess[i].storage {
+                let id = c.sess[i].ix
+                c.emit_to(id,method,params)
+            }
+        }
+    }
+}

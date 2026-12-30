@@ -1,0 +1,31 @@
+namespace web
+
+test "HAR lifecycle timestamps bracket DOMContentLoaded and load listeners" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    p.host.io.epoch_ms = 1000000.0
+    let _ = p.set_content("""
+        <script>
+        var t=performance.timing, first=false,second=false;
+        document.addEventListener('DOMContentLoaded',()=>{
+            first=t.domContentLoadedEventStart>0 && t.domContentLoadedEventEnd===0;
+        });
+        onload=()=>{second=t.loadEventStart>=t.domContentLoadedEventEnd && t.loadEventEnd===0};
+        </script>
+        ""","https://a.test/p")
+    p.wait(.Load,1000)?
+    assert p.evaluate("first && second && t.domContentLoadedEventEnd>=t.domContentLoadedEventStart && t.loadEventEnd>=t.loadEventStart")? == "true"
+}
+
+test "a single capture downloads no prefetch hint, but each link has its load event" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    p.host.io.tap.mode = .Hold
+    let _ = p.set_content("""
+        <script>var n=0,m=0;function add(){const l=document.createElement('link');l.rel='prefetch';l.as='script';l.href='/p'+n;l.onload=()=>{if(++n<200)add()};document.head.append(l)}add()</script>
+        <link rel=prefetch href='https://b.test/x' onload="m++">
+        ""","https://a.test/")
+    p.wait(.Settled,3000)?
+    assert p.host.io.tap.held.len() == 0
+    assert p.evaluate("n+' '+m+' '+document.querySelectorAll('link').length")? == "\"200 1 201\""
+}

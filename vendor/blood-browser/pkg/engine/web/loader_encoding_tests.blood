@@ -1,0 +1,34 @@
+namespace web
+
+test "JSON documents ignore the charset parameter without changing other text types" {
+    for mime in ["application/json", "text/json", "application/problem+json", "text/plain"] {
+        let h = Host.offline()?
+        defer h.close()
+        take_type(mut h,mime,"windows-1252")
+        h.view.body.push_str("[\"é\"]")
+        build_document(mut h)
+        let text = h.doc.text_content(h.doc.find(h.doc.root,base.atom.PRE))
+        if mime == "text/plain" {
+            assert h.doc.encoding == "windows-1252" && text == "[\"Ã©\"]"
+        } else {
+            assert h.doc.encoding == "UTF-8" && text == "[\"é\"]"
+        }
+    }
+}
+
+test "malformed XML fallback preserves the XML declaration encoding" {
+    let h = Host.offline()?
+    defer h.close()
+    take_type(mut h,"application/xml","")
+    h.view.body.push_str("<?xml version='1.0' encoding='windows-1251' standalone='yes'?><p>")
+    h.view.body.push_byte(0xc0)
+    build_document(mut h)
+    assert h.view.malformed && h.doc.encoding == "windows-1251"
+    assert h.doc.text_content(h.doc.find(h.doc.root,base.atom.P)) == "А"
+}
+
+test "XML decoder reads just the quoted encoding from the initial declaration" {
+    assert xml_encoding("<?xml version='1.0' encoding = \"windows-1252\" standalone='no'?>") == "windows-1252"
+    assert xml_encoding("<?xml-stylesheet encoding='windows-1252'?>") == "utf-8"
+    assert xml_encoding("<?xml version='1.0' encoding='windows-1252?>") == "utf-8"
+}

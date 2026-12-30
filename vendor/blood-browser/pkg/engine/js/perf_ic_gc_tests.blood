@@ -1,0 +1,278 @@
+namespace js
+
+test "young gc mark_older preserves old graphs and skips immovable strings safely" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    rt.collect()
+
+    // Create old latin and wide strings (> 1 MiB total so compact_text runs during sweep),
+    // allocate suffixes and other objects first, then place tail strings at the exact end of
+    // rt.latin and rt.wide right before enter().
+    let big_latin = rt.eval_script("'a'.repeat(600000)", "big_latin")?
+    let big_wide = rt.eval_script("'\\u2603'.repeat(300000)", "big_wide")?
+    let old_chain = rt.eval_script("({ a: { b: { c: 42 } } })", "old_chain")?
+    let suffix_latin = rt.str("_tail_latin")
+    let suffix_wide = rt.str("_tail_wide")
+    let tail_latin = rt.str("LLLLLLLLLLLLLLLL")
+    let tail_wide = rt.str("\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}")
+
+    // Keep only root_tail_latin/wide via bare Blood locals (simulating a suspended native).
+    rt.no_gc += 1
+    let before = enter(mut rt)
+
+    // Append in-place to the exact end of pre-entry latin and wide buffers so the new flat
+    // strings have off < rt.entry.latin/wide and off + len > rt.entry.latin/wide.
+    let spanned_latin = rt.concat(tail_latin, suffix_latin)?
+    let spanned_wide = rt.concat(tail_wide, suffix_wide)?
+    let sl_off = rt.heap[spanned_latin.ix() + 1].to_u32()
+    let sl_len = rt.heap[spanned_latin.ix()].to_u32()
+    assert sl_off < rt.entry.latin && sl_off + sl_len > rt.entry.latin
+    let sw_off = rt.heap[spanned_wide.ix() + 1].to_u32()
+    let sw_len = rt.heap[spanned_wide.ix()].to_u32()
+    assert sw_off < rt.entry.wide && sw_off + sw_len > rt.entry.wide
+    let root_sl = rt.root(spanned_latin)
+    let root_sw = rt.root(spanned_wide)
+
+    // Allocate post-entry garbage + one live post-entry string.
+    let _ = rt.eval_script("'g'.repeat(200000); '\\u2600'.repeat(100000); ({ x: 1, y: 2 })", "young_garbage")?
+    let young_live = rt.eval_script("'young_live_' + 'ok'", "young_live")?
+    let root_yl = rt.root(young_live)
+
+    rt.collect_young()
+
+    // Verify all pre-entry strings, spanning strings, young live string, and old object chain survived intact.
+    assert rt.str_len(big_latin) == 600000
+    assert rt.str_len(big_wide) == 300000
+    assert rt.to_text(rt.rooted(root_sl))? == "LLLLLLLLLLLLLLLL_tail_latin"
+    assert rt.to_text(rt.rooted(root_sw))? == "\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}\u{2605}_tail_wide"
+    assert rt.to_text(rt.rooted(root_yl))? == "young_live_ok"
+
+    let a = rt.get_str(old_chain, "a")?
+    let b = rt.get_str(a, "b")?
+    assert rt.get_str(b, "c")? == Value.int(42)
+
+    rt.unroot(root_sl)
+    rt.unroot(root_sw)
+    rt.unroot(root_yl)
+    leave(mut rt, before)
+    rt.no_gc -= 1
+    rt.collect()
+}
+
+test "polymorphic GET caches inherited and missing properties with exact invalidation" {
+    verify_script("""
+        let p1 = { tag: 10 }, p2 = { tag: 20 };
+        let a = Object.create(p1); a.a = 1;
+        let b = Object.create(p2); b.b = 2;
+        let c = Object.create(null); c.c = 3;
+        let d = { d: 4 };
+        function getTag(o) { return o.tag; }
+        let s = 0;
+        for (let i = 0; i < 6; i++) {
+            s += (getTag(a) || 0) + (getTag(b) || 0) + (getTag(c) || 0) + (getTag(d) || 0);
+        }
+        // Mutate prototype value in place, then add shadowing property, then mutate Object.prototype
+        p1.tag = 11;
+        let r1 = getTag(a) + ':' + getTag(b) + ':' + getTag(c) + ':' + getTag(d);
+        Object.prototype.tag = 30;
+        let r2 = getTag(a) + ':' + getTag(b) + ':' + getTag(c) + ':' + getTag(d);
+        delete Object.prototype.tag;
+        let r3 = getTag(a) + ':' + getTag(b) + ':' + getTag(c) + ':' + getTag(d);
+        Object.defineProperty(p2, 'tag', { get() { return 99; } });
+        let r4 = getTag(b);
+        s + '|' + r1 + '|' + r2 + '|' + r3 + '|' + r4
+    """, "180|11:20:undefined:undefined|11:20:undefined:30|11:20:undefined:undefined|99")?
+
+    // Dictionary object missing property cache invalidation when property is later added
+    verify_script("""
+        let d = { a: 1, b: 2 };
+        delete d.b;
+        let e = { x: 1 };
+        function readZ(o) { return o.z; }
+        let r1 = String(readZ(d)) + ':' + String(readZ(e)) + ':' + String(readZ(d));
+        d.z = 77;
+        r1 + ':' + readZ(d)
+    """, "undefined:undefined:undefined:77")?
+
+    // Shared GET/PUT site across epoch bump + cache_transition
+    verify_script("""
+        let p = { n: 5 };
+        function bump(o) { o.n = (o.n || 0) + 1; return o.n; }
+        let o1 = Object.create(p);
+        let o2 = { a: 1 };
+        let r1 = bump(o1);
+        let r2 = bump(o2);
+        p.n = 100;
+        let o3 = Object.create(p);
+        let r3 = bump(o3);
+        let o4 = { a: 2 };
+        let r4 = bump(o4);
+        r1 + ':' + r2 + ':' + r3 + ':' + r4
+    """, "6:1:101:1")?
+}
+
+test "non-writable and frozen own properties cache GET but never allow PUT" {
+    // Sloppy mode: frozen inline (<=4 keys), overflow (>4 keys), and dict objects
+    verify_script("""
+        let f1 = Object.freeze({ x: 10, y: 20 });
+        let f2 = Object.freeze({ a: 1, b: 2, c: 3, d: 4, e: 5, x: 30 });
+        let f3 = { tmp: 0, x: 40 }; delete f3.tmp; Object.freeze(f3);
+        function getX(o) { return o.x; }
+        function setX(o, v) { o.x = v; return o.x; }
+        function incX(o) { o.x += 1; return o.x; }
+        let r1 = getX(f1) + getX(f2) + getX(f3) + getX(f1);
+        let r2 = setX(f1, 99) + ':' + setX(f2, 99) + ':' + setX(f3, 99);
+        let r3 = incX(f1) + ':' + incX(f2) + ':' + incX(f3);
+        r1 + '|' + r2 + '|' + r3
+    """, "90|10:30:40|10:30:40")?
+
+    // Strict mode: PUT on frozen/non-writable throws TypeError even after GET warmed the cache
+    verify_script("""
+        'use strict';
+        let f1 = Object.freeze({ x: 10 });
+        let f2 = Object.freeze({ a: 1, b: 2, c: 3, d: 4, e: 5, x: 30 });
+        function incX(o) {
+            try { o.x += 1; return 'ok'; } catch (e) { return e.name + ':' + o.x; }
+        }
+        function setX(o) {
+            try { o.x = 99; return 'ok'; } catch (e) { return e.name + ':' + o.x; }
+        }
+        let w = { x: 1 };
+        let a = incX(w);
+        let b = incX(f1);
+        let c = incX(f2);
+        let d = setX(f1);
+        let e = setX(f2);
+        a + '|' + w.x + '|' + b + '|' + c + '|' + d + '|' + e
+    """, "ok|2|TypeError:10|TypeError:30|TypeError:10|TypeError:30")?
+
+    // Transitioning writable -> non-writable invalidates PUT cache (normal and dict shapes)
+    verify_script("""
+        'use strict';
+        let o = { x: 1 };
+        let d = { a: 1, x: 2 }; delete d.a;
+        function writeX(t, v) { t.x = v; }
+        writeX(o, 5);
+        writeX(d, 6);
+        Object.defineProperty(o, 'x', { writable: false });
+        Object.defineProperty(d, 'x', { writable: false });
+        let e1 = '', e2 = '';
+        try { writeX(o, 7); } catch (e) { e1 = e.name; }
+        try { writeX(d, 8); } catch (e) { e2 = e.name; }
+        o.x + ':' + d.x + ':' + e1 + ':' + e2
+    """, "5:6:TypeError:TypeError")?
+
+    // Inline expression leaf getter (field_slot) on frozen own property
+    verify_script("""
+        let f = Object.freeze({ x: 42 });
+        let getX = o => o.x;
+        let s = 0;
+        for (let i = 0; i < 8; i++) s += getX(f);
+        s
+    """, "336")?
+}
+
+test "Object.keys, values, entries fast path and edge cases" {
+    // Plain object, overflow, dict with deleted tombstones, non-enumerable, symbols
+    verify_script("""
+        let sym = Symbol('s');
+        let o = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, [sym]: 99 };
+        Object.defineProperty(o, 'hidden', { value: 7, enumerable: false });
+        delete o.c;
+        let k = Object.keys(o).join(',');
+        let v = Object.values(o).join(',');
+        let e = Object.entries(o).map(p => p[0] + '=' + p[1]).join(',');
+        k + '|' + v + '|' + e
+    """, "a,b,d,e,f|1,2,4,5,6|a=1,b=2,d=4,e=5,f=6")?
+
+    // Object.keys must NOT invoke getters; Object.values/entries MUST invoke getters & see mutations
+    verify_script("""
+        let calls = 0;
+        let o = {
+            get a() { calls++; delete this.b; return 1; },
+            b: 2,
+            c: 3
+        };
+        let k = Object.keys(o).join(',');
+        let c1 = calls;
+        let v = Object.values(o).join(',');
+        let o2 = {
+            get a() { Object.defineProperty(this, 'b', { enumerable: false }); return 10; },
+            b: 20,
+            c: 30
+        };
+        let e = Object.entries(o2).map(p => p[0] + ':' + p[1]).join(',');
+        k + '|' + c1 + '|' + v + '|' + e
+    """, "a,b,c|0|1,3|a:10,c:30")?
+
+    // Indexed keys stay in ascending index order before string keys
+    verify_script("""
+        let o = { b: 2, '2': 'two', a: 1, '0': 'zero' };
+        Object.keys(o).join(',') + '|' + Object.values(o).join(',')
+    """, "0,2,b,a|zero,two,2,1")?
+}
+
+test "Object.assign and object spread/rest fast paths and edge cases" {
+    // Plain assign & spread: string-before-symbol order, non-enumerable skipped, deleted tombstones skipped
+    verify_script("""
+        let s1 = Symbol('s1'), s2 = Symbol('s2');
+        let src = { [s1]: 1, a: 2, b: 3, c: 4, d: 5, e: 6, [s2]: 7 };
+        Object.defineProperty(src, 'hid', { value: 8, enumerable: false });
+        delete src.b;
+        let order1 = [];
+        let t1 = Object.assign({}, src);
+        let t2 = { ...src };
+        let { a, [s1]: _, ...rest } = src;
+        let k1 = Reflect.ownKeys(t1).map(String).join(',');
+        let k2 = Reflect.ownKeys(t2).map(String).join(',');
+        let k3 = Reflect.ownKeys(rest).map(String).join(',');
+        k1 + '|' + k2 + '|' + k3 + '|' + t1[s2] + '|' + rest.e + '|' + ('hid' in t1)
+    """, "a,c,d,e,Symbol(s1),Symbol(s2)|a,c,d,e,Symbol(s1),Symbol(s2)|c,d,e,Symbol(s2)|7|6|false")?
+
+    // Object.assign with target setter mutating source (must fall back safely)
+    verify_script("""
+        let src = { a: 1, b: 2, c: 3 };
+        let dst = { set a(v) { delete src.b; this._a = v; } };
+        Object.assign(dst, src);
+        dst._a + ':' + ('b' in dst) + ':' + dst.c
+    """, "1:false:3")?
+
+    // Object.assign with Proxy target mutating source
+    verify_script("""
+        let src = { a: 1, b: 2, c: 3 };
+        let raw = {};
+        let dst = new Proxy(raw, {
+            set(t, k, v) { if (k === 'a') delete src.b; t[k] = v; return true; }
+        });
+        Object.assign(dst, src);
+        raw.a + ':' + ('b' in raw) + ':' + raw.c
+    """, "1:false:3")?
+
+    // Object.assign with __proto__ enumerable own property vs object spread
+    verify_script("""
+        let proto = { inherited: 42 };
+        let src = JSON.parse('{"__proto__":{"inherited":42},"x":1}');
+        let a = Object.assign({}, src);
+        let b = { ...src };
+        a.inherited + ':' + Object.hasOwn(a, '__proto__') + '|' + Object.hasOwn(b, '__proto__') + ':' + b.__proto__.inherited
+    """, "42:false|true:42")?
+
+    // Object.assign onto frozen target throws TypeError; assign(x, x) works
+    verify_script("""
+        let f = Object.freeze({ a: 1 });
+        let err = '';
+        try { Object.assign(f, { a: 2 }); } catch (e) { err = e.name; }
+        let self = { a: 1, b: 2 };
+        Object.assign(self, self);
+        err + '|' + self.a + ':' + self.b
+    """, "TypeError|1:2")?
+
+    // Source with getter mutating later properties in spread and assign
+    verify_script("""
+        let s1 = { get a() { delete this.b; return 1; }, b: 2, c: 3 };
+        let r1 = { ...s1 };
+        let s2 = { get a() { delete this.b; return 1; }, b: 2, c: 3 };
+        let r2 = Object.assign({}, s2);
+        Object.keys(r1).join(',') + '|' + Object.keys(r2).join(',')
+    """, "a,c|a,c")?
+}

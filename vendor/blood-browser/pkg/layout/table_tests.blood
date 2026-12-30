@@ -1,0 +1,383 @@
+namespace layout
+
+test "fixed table uses first row percentages, spacing, caption and rowspan" {
+    let p = page()
+    p.s.texts[0].border_spacing = base.Size { w:4.0,h:3.0 }
+    let s = style(.Table)
+    s.table_layout_fixed = true
+    s.width = px(200.0)
+    let root = add(mut p,0,move s)
+    let cap = style(.TableCaption)
+    cap.height = px(10.0)
+    let caption = add(mut p,root,move cap)
+    let body = add(mut p,root,style(.TableRowGroup))
+    let r = add(mut p,body,style(.TableRow))
+    let cell = style(.TableCell)
+    cell.width = .Len(.Pct(25.0))
+    let a = add(mut p,r,move cell)
+    p.doc.set_attr(base.NodeId { ix:a },base.atom.ROWSPAN,"2")
+    let other = style(.TableCell)
+    other.height = px(20.0)
+    let b = add(mut p,r,other.clone())
+    let r2 = add(mut p,body,style(.TableRow))
+    let d = add(mut p,r2,move other)
+    let t = solve(p)
+    assert rect(t,caption).h == 10.0
+    assert rect(t,a) == base.Rect { x:4.0,y:13.0,w:47.0,h:43.0 }
+    assert rect(t,b).w == 141.0
+    assert rect(t,d).x == 55.0 && rect(t,d).y == 36.0
+    assert rect(t,root).h == 59.0
+}
+
+test "anonymous table row, automatic column widths and middle alignment" {
+    let p = page()
+    let root = add(mut p,0,style(.Table))
+    let s = style(.TableCell)
+    s.vertical_align = .Middle
+    let a = add(mut p,root,s.clone())
+    let child = add(mut p,a,sized(50.0,20.0))
+    s.height = px(60.0)
+    s.width = px(80.0)
+    let b = add(mut p,root,move s)
+    let t = solve(p)
+    assert rect(t,child).y == 20.0
+    assert rect(t,b).x == 50.0 && rect(t,root).w == 130.0
+}
+
+test "multicol balances hard lines" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let s = style(.Block)
+    s.column_count = 2
+    s.column_gap = px(20.0)
+    let root = add(mut p,0,move s)
+    let text = words(mut p,root,"a\nb\nc\nd")
+    let t = solve(p)
+    assert rect(t,root).h == 40.0
+    assert t.lines[2].x == 210.0 && t.lines[2].y == 0.0
+    assert rect(t,text).w > 210.0
+}
+
+test "collapsed borders share the wider candidate and hidden suppresses it" {
+    let p = page()
+    p.s.texts[0].border_collapse = .Collapse
+    let s = style(.Table)
+    s.width = px(300.0)
+    s.box_sizing = .BorderBox
+    let root = add(mut p,0,move s)
+    let row = add(mut p,root,style(.TableRow))
+    let cell = style(.TableCell)
+    cell.border = [css.BorderSide { width:4.0,style:.Solid,color:base.BLACK };4]
+    cell.height = px(20.0)
+    let left = add(mut p,row,cell.clone())
+    cell.border[3].width = 8.0
+    let right = add(mut p,row,move cell)
+    let t = solve(p)
+    assert rect(t,left) == base.Rect { x:2.0,y:2.0,w:148.0,h:24.0 }
+    assert rect(t,right).x == 150.0
+    assert rect(t,root).h == 28.0
+    p.s.pool[p.s.of_node[right]].border[3].style = .Hidden
+    let hidden = solve(p)
+    assert hidden.boxes[hidden.of_node[left]].border.r == 0.0
+    assert hidden.boxes[hidden.of_node[right]].border.l == 0.0
+}
+
+test "column group follows resolved columns, excluding outer spacing" {
+    let p = page()
+    p.s.texts[0].border_spacing = base.Size { w:5.0,h:3.0 }
+    let root = add(mut p,0,style(.Table))
+    let g = add(mut p,root,style(.TableColumnGroup))
+    let col = style(.TableColumn)
+    col.min_width = px(80.0)
+    let a = add(mut p,g,col.clone())
+    let b = add(mut p,g,move col)
+    let row = add(mut p,root,style(.TableRow))
+    let s = style(.TableCell)
+    s.height = px(25.0)
+    let _ = add(mut p,row,s.clone())
+    let _ = add(mut p,row,move s)
+    let t = solve(p)
+    assert rect(t,g) == base.Rect { x:5.0,y:3.0,w:165.0,h:25.0 }
+    assert rect(t,a).w == 80.0 && rect(t,b).x == 90.0
+}
+
+test "relative row and cell offsets move contents without moving subsequent rows" {
+    let p = page()
+    let table = add(mut p,0,style(.Table))
+    let cap = style(.TableCaption)
+    cap.margin[2] = .Len(.Px(10.0))
+    let _ = add(mut p,table,move cap)
+    let r = style(.TableRow)
+    r.position = .Relative
+    r.inset[3] = .Len(.Px(5.0))
+    let row = add(mut p,table,move r)
+    let cell = style(.TableCell)
+    cell.position = .Relative
+    cell.inset[3] = .Len(.Px(15.0))
+    let x = add(mut p,row,move cell)
+    let inside = add(mut p,x,sized(20.0,12.0))
+    let next = add(mut p,table,style(.TableRow))
+    let t = solve(p)
+    assert rect(t,inside).x == 20.0 && rect(t,inside).y == 10.0
+    assert rect(t,next).x == 0.0 && rect(t,next).y == 22.0
+}
+
+test "vertical table advances rows right to left and cells top to bottom" {
+    let p = page()
+    p.s.texts[0].writing_mode = .VerticalRl
+    let table = add(mut p,0,style(.Table))
+    let body = add(mut p,table,style(.TableRowGroup))
+    let row = add(mut p,body,style(.TableRow))
+    let cell = style(.TableCell)
+    cell.width = px(15.0)
+    cell.height = px(20.0)
+    let a = add(mut p,row,cell.clone())
+    let b = add(mut p,row,cell.clone())
+    let other = add(mut p,body,style(.TableRow))
+    let c = add(mut p,other,move cell)
+    let t = solve(p)
+    assert rect(t,table).w == 30.0 && rect(t,table).h == 40.0
+    assert rect(t,a).x == 15.0 && rect(t,b).y == 20.0
+    assert rect(t,c).x == 0.0 && rect(t,c).y == 0.0
+}
+
+test "full-width spanner separates independently balanced column sets" {
+    let p = page()
+    let s = sized(400.0,200.0)
+    s.column_count = 2
+    let b = add(mut p,0,move s)
+    let leaf = style(.Block)
+    leaf.height = .Len(.Pct(50.0))
+    let a = add(mut p,b,leaf.clone())
+    let _ = words(mut p,a,"first")
+    let span = leaf.clone()
+    span.column_span_all = true
+    let mid = add(mut p,b,move span)
+    let last = add(mut p,b,move leaf)
+    let _ = words(mut p,last,"last")
+    let t = solve(p)
+    assert rect(t,mid) == base.Rect { x:0.0,y:50.0,w:400.0,h:100.0 }
+    assert rect(t,last).y == 150.0 && rect(t,last).h == 50.0
+}
+
+test "balanced unbreakable columns grow to fit a feasible partition" {
+    let p = page()
+    let s = style(.Block)
+    s.column_count = 2
+    s.column_gap = px(10.0)
+    let grid = add(mut p,0,move s)
+    let _ = add(mut p,grid,sized(150.0,80.0))
+    let _ = add(mut p,grid,sized(150.0,80.0))
+    let last = add(mut p,grid,sized(150.0,80.0))
+    let t = solve(p)
+    assert rect(t,last).x == 205.0 && rect(t,grid).h == 160.0
+}
+
+test "caption spans the table border box, not just its grid" {
+    let p = page()
+    let s = style(.Table)
+    s.width = px(160.0)
+    s.border = [css.BorderSide { width:3.0,style:.Solid,color:base.BLACK };4]
+    let table = add(mut p,0,move s)
+    let cap = add(mut p,table,style(.TableCaption))
+    let _ = words(mut p,cap,"header")
+    let t = solve(p)
+    assert rect(t,cap).w == rect(t,table).w
+    assert rect(t,cap).x == 0.0 && rect(t,cap).y == 0.0
+}
+
+test "balanced columns can break within an ordinary paragraph" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let s = style(.Block)
+    s.column_count = 2
+    s.column_gap = px(10.0)
+    let root = add(mut p,0,move s)
+    let _ = add(mut p,root,sized(40.0,20.0))
+    let paragraph = add(mut p,root,style(.Block))
+    let _ = words(mut p,paragraph,"one\ntwo\nthree\nfour")
+    let _ = add(mut p,root,sized(40.0,20.0))
+    let t = solve(p)
+    assert rect(t,root).h == 60.0
+    assert rect(t,paragraph).w == 400.0
+    assert t.lines[2].x == 205.0 && t.lines[2].y == 0.0
+}
+
+test "nested columns restart each inner column set at the fragment top" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let s = sized(400.0,40.0)
+    s.column_count = 2
+    s.column_gap = px(0.0)
+    let root = add(mut p,0,s.clone())
+    s.height = px(80.0)
+    s.width = .Auto
+    let child = add(mut p,root,move s)
+    let _ = words(mut p,child,"a\nb\nc\nd\ne\nf\ng\nh")
+    let t = solve(p)
+    assert rect(t,child).h == 40.0 && rect(t,child).w == 400.0
+    assert t.lines[2].x == 100.0 && t.lines[2].y == 0.0
+    assert t.lines[4].x == 200.0 && t.lines[4].y == 0.0
+}
+
+test "sideways-lr static position starts at the lower inline edge" {
+    let p = page()
+    p.s.texts[0].writing_mode = .SidewaysLr
+    let root = add(mut p,0,sized(60.0,90.0))
+    let s = sized(15.0,25.0)
+    s.position = .Absolute
+    let child = add(mut p,root,move s)
+    let t = solve(p)
+    assert rect(t,child).y == 65.0
+}
+
+test "collapsed row-group separators and column borders contribute to cell height" {
+    let p = page()
+    p.s.texts[0].border_collapse = .Collapse
+    let table = add(mut p,0,style(.Table))
+    let col = style(.TableColumn)
+    col.border[0] = css.BorderSide { width:6.0,style:.Solid,color:base.BLACK }
+    let _ = add(mut p,table,move col)
+    let group = style(.TableRowGroup)
+    group.border[2] = css.BorderSide { width:4.0,style:.Solid,color:base.BLACK }
+    let head = add(mut p,table,move group)
+    let r = add(mut p,head,style(.TableRow))
+    let a = add(mut p,r,style(.TableCell))
+    let body = add(mut p,table,style(.TableRowGroup))
+    let other = add(mut p,body,style(.TableRow))
+    let b = add(mut p,other,style(.TableCell))
+    let t = solve(p)
+    assert t.boxes[t.of_node[a]].border.t == 3.0
+    assert t.boxes[t.of_node[a]].border.b == 2.0
+    assert t.boxes[t.of_node[b]].border.t == 2.0
+}
+
+test "automatic columns round intrinsic glyph widths outward to whole layout units" {
+    let p = page()
+    let table = add(mut p,0,style(.Table))
+    let row = add(mut p,table,style(.TableRow))
+    let a = add(mut p,row,style(.TableCell))
+    let text = words(mut p,a,"a")
+    let t = solve(p)
+    assert rect(t,a).w == (rect(t,text).w * 64.0).ceil()/64.0
+}
+
+test "a paragraph broken early for widows extends to the column boundary" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let s = style(.Block)
+    s.column_count = 2
+    s.column_gap = px(0.0)
+    let root = add(mut p,0,move s)
+    let _ = add(mut p,root,sized(40.0,20.0))
+    let paragraph = add(mut p,root,style(.Block))
+    let _ = words(mut p,paragraph,"one\ntwo\nthree\nfour")
+    let _ = add(mut p,root,sized(40.0,40.0))
+    let t = solve(p)
+    assert rect(t,root).h == 80.0
+    assert rect(t,paragraph).h == 80.0
+    assert t.lines[2].x == 200.0 && t.lines[2].y == 0.0
+}
+
+test "column breaks keep local client coordinates but text moves to the next column" {
+    let p = page()
+    let s = sized(400.0,40.0)
+    s.column_count = 2
+    s.column_gap = px(0.0)
+    let root = add(mut p,0,move s)
+    let _ = words(mut p,root,"x")
+    let first = element(mut p,root,"br",style(.Inline))
+    let _ = words(mut p,root,"x")
+    let _ = element(mut p,root,"br",style(.Inline))
+    let text = words(mut p,root,"x")
+    let third = element(mut p,root,"br",style(.Inline))
+    let _ = words(mut p,root,"x")
+    let t = solve(p)
+    assert rect(t,text).x == 200.0
+    assert rect(t,first) == rect(t,third)
+}
+
+test "whitespace between orphan cells does not split the anonymous table" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let s = style(.TableCell)
+    s.width = px(72.0)
+    s.height = px(18.0)
+    let a = add(mut p,root,s.clone())
+    let _ = words(mut p,root," \n\t")
+    let b = add(mut p,root,move s)
+    let t = solve(p)
+    assert rect(t,a).y == rect(t,b).y
+    assert rect(t,b).x == rect(t,a).right()
+    assert rect(t,root).h == 18.0
+}
+
+test "minimum widths of cells contribute to automatic table sizing in both box models" {
+    let p = page()
+    let table = add(mut p,0,style(.Table))
+    let row = add(mut p,table,style(.TableRow))
+    let s = style(.TableCell)
+    s.padding[1] = .Px(12.0)
+    s.min_width = px(80.0)
+    let a = add(mut p,row,s.clone())
+    s.box_sizing = .BorderBox
+    let b = add(mut p,row,move s)
+    let t = solve(p)
+    assert rect(t,a).w == 92.0 && rect(t,b).w == 80.0
+    assert rect(t,table).w == 172.0
+}
+
+test "min and max height limit a cell's inline size in vertical writing" {
+    let p = page()
+    p.s.texts[0].writing_mode = .VerticalLr
+    let table = add(mut p,0,style(.Table))
+    let small = style(.TableCell)
+    small.height = .Len(.Px(40.0))
+    small.min_height = .Len(.Px(50.0))
+    let a = add(mut p,table,move small)
+    let t = solve(p)
+    assert rect(t,a).h == 50.0
+}
+
+priv fn columns(list: Vec<(f32,f32,bool,f32)>) -> Vec<Col> {
+    let out: Vec<Col> = []
+    for x in list { out.push(Col { min: x.0, max: x.1, fixed: x.2, percent: x.3, merged: false }) }
+    out
+}
+
+priv fn near(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if std.f32.abs(a[i] - b[i]) > 0.1 { return false } }
+    true
+}
+
+test "automatic columns grow in stages: minimum, percentage, specified, maximum, and beyond" {
+    // Measured in Chrome 151, without the gaps.
+    let no = std.f32.NAN
+    let specified = columns([(10.0,100.0,true,no),(60.0,124.0,false,no),(40.0,54.0,false,no)])
+    assert near(share_width(specified,0,3,142.0),[42.0,60.0,40.0])
+    let percent = columns([(10.0,10.0,false,0.5),(60.0,60.0,false,0.1)])
+    assert near(share_width(percent,0,2,294.0),[219.5,74.5])
+    let all_fixed = columns([(10.0,100.0,true,no),(10.0,50.0,true,no)])
+    assert near(share_width(all_fixed,0,2,594.0),[396.0,198.0])
+    // A column where no cell starts gets nothing of an equal share.
+    let empty = columns([(0.0,0.0,false,no),(0.0,0.0,false,no)])
+    empty[1].merged = true
+    assert near(share_width(empty,0,2,90.0),[90.0,0.0])
+}
+
+priv fn spanned_rows(sizes: Vec<f32>, fixed: Vec<bool>, starts: Vec<bool>, want: f32) -> Vec<f32> {
+    let rows: Vec<Track> = []
+    for i in 0..sizes.len() { rows.push(Track { size: sizes[i], fixed: fixed[i] }) }
+    span_rows(mut rows,0,rows.len(),2.0,want,starts)
+    let out: Vec<f32> = []
+    for r in rows { out.push(r.size) }
+    out
+}
+
+test "rows share a rowspan's excess by their height, unless another rowspan starts in them" {
+    assert near(spanned_rows([20.0,40.0],[false,false],[true,false],100.0),[32.7,65.3])
+    assert near(spanned_rows([30.0,20.0],[true,false],[true,false],100.0),[30.0,68.0])
+    assert near(spanned_rows([20.0,29.0,29.0],[false,false,false],[true,true,false],100.0),[20.0,47.0,29.0])
+    assert near(spanned_rows([0.0,0.0],[false,false],[true,false],100.0),[0.0,98.0])
+}

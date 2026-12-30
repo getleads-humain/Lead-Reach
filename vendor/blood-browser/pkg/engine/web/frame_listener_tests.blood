@@ -1,0 +1,184 @@
+namespace web
+
+test "borrowed listener methods use same-origin frame targets and preserve callback identity" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=document.querySelector('iframe').contentWindow;
+        var add=EventTarget.prototype.addEventListener, remove=EventTarget.prototype.removeEventListener;
+        var seen=0;
+        for (const target of [w,w.document,w.document.createElement('button')]) {
+          function receive(e){if (this===target && e.currentTarget===target) seen++}
+          add.call(target,'check',receive,true);
+          target.dispatchEvent(new w.Event('check'));
+          remove.call(target,'check',receive,true);
+          target.dispatchEvent(new w.Event('check'));
+        }
+        seen
+        """)? == "3"
+}
+
+test "borrowing EventTarget does not unwrap script proxies or cross an opaque frame" {
+    let p = input_page("<iframe sandbox></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var add=EventTarget.prototype.addEventListener, sum=0;
+        try {add.call(new Proxy(document.body,{}),'check',()=>{})} catch(e){if(e.name==='TypeError')sum++}
+        try {add.call(document.querySelector('iframe').contentWindow,'check',()=>{})}
+        catch(e){if(e.name==='SecurityError')sum++}
+        sum
+        """)? == "2"
+}
+
+test "same-origin borrowed Document, Element and Node methods address the receiver's arena" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=document.querySelector('iframe').contentWindow;
+        var make=w.Document.prototype.createElement, parentNode=make.call(document,'input');
+        var childNode=Document.prototype.createElement.call(w.document,'p');
+        parentNode.ownerDocument===document && childNode.ownerDocument===w.document
+        """)? == "true"
+    assert p.evaluate("""
+        parentNode.setAttribute('title','example');
+        w.Element.prototype.getAttribute.call(parentNode,'title')==='example' &&
+        w.Node.prototype.appendChild.call(document.body,parentNode)===parentNode &&
+        parentNode.parentNode===document.body
+        """)? == "true"
+    assert p.evaluate("""
+        var error='';
+        try { Document.prototype.createElement.call(new Proxy(document,{}),'a') }
+        catch(e) { error=e.name }
+        error==='TypeError'
+        """)? == "true"
+}
+
+test "a frame's method that answers a promise works on the page's objects, as fetch must for scripts that want it untouched" {
+    let p = input_page("<iframe></iframe><iframe sandbox></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        (async()=>{
+          const out=[], w=frames[0], f=w.Blob.prototype.text, one=f.call(new Blob(['one']));
+          out.push(one instanceof Promise, await one);
+          out.push(await f.call(new w.Blob(['two'])), await Blob.prototype.text.call(new w.Blob(['three'])));
+          // A promise that is rejected, not an error that is thrown.
+          for (const t of [document,{}]) { const q=f.call(t); out.push(await q.then(()=>'?',e=>e.name)); }
+          const g=w.fetch.call(window,'data:text/plain,x'); g.catch(()=>{}); out.push(g instanceof Promise);
+          return out.join()
+        })()
+        """)? == "\"true,one,two,three,TypeError,TypeError,true\""
+}
+
+test "recursion through natives ends in a RangeError that can be caught, also across frames" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    // Two heaps that call each other share one stack, so they share the count.
+    assert p.evaluate("""
+        var w=frames[0], most=0; w.eval('var dive=(f,n)=>[1].forEach(()=>f(n+1))');
+        var deep=n=>{most=Math.max(most,n);w.dive(deep,n)}, kind='';
+        try{deep(0)}catch(e){kind=e.name}
+        [kind,most>3&&most<92,(()=>{let d=0;const g=()=>{d++;[1].forEach(g)};try{g()}catch(e){return d>30&&e instanceof RangeError}})()].join()
+        """)? == "\"RangeError,true,true\""
+}
+
+test "a signal of one frame removes listeners in another" {
+    let p = input_page("<iframe></iframe><b></b>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0], b=document.querySelector('b'), log=[];
+        var pairs=[[AbortController,w],[AbortController,w.document],[AbortController,w.document.body],[w.AbortController,b],[w.AbortController,window]];
+        for (const [Controller,target] of pairs) {
+          let c=new Controller, n=0, E=target===b||target===window?Event:w.Event;
+          target.addEventListener('check',()=>n++,{signal:c.signal});
+          target.addEventListener('check',()=>n++,{signal:c.signal,capture:true});
+          target.dispatchEvent(new E('check'));
+          c.abort();
+          target.dispatchEvent(new E('check'));
+          target.addEventListener('check',()=>n++,{signal:c.signal});
+          target.dispatchEvent(new E('check'));
+          log.push(n);
+        }
+        log.join()
+        """)? == "\"2,2,2,2,2\""
+}
+
+test "listeners in another frame are gone when their signal says that it aborts" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0], d=w.document, c=new AbortController, log=[], f=()=>log.push('late');
+        d.addEventListener('check',()=>log.push('heard'),{signal:c.signal});
+        d.dispatchEvent(new w.Event('check'));
+        c.signal.onabort=()=>{log.push('abort');d.dispatchEvent(new w.Event('check'))};
+        c.abort(); c.abort();
+        d.addEventListener('check',f,{signal:AbortSignal.abort()}); d.dispatchEvent(new w.Event('check'));
+        try {d.addEventListener('check',f,{signal:{}})} catch(e) {log.push(e.name)}
+        // One that follows aborts after what it follows has said so.
+        c=new AbortController; d.addEventListener('check',()=>log.push('follows'),{signal:AbortSignal.any([c.signal])});
+        c.signal.onabort=()=>d.dispatchEvent(new w.Event('check')); c.abort(); d.dispatchEvent(new w.Event('check'));
+        log.join()
+        """)? == "\"heard,abort,TypeError,follows\""
+}
+
+test "a signal that aborts while another frame handles an event removes what hasn't heard it, each signal in its turn" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0], d=w.document, log=[], c=new AbortController, s=AbortSignal.any([c.signal]), fire=()=>d.dispatchEvent(new w.Event('x'));
+        d.addEventListener('x',()=>c.abort(),{once:true});
+        d.addEventListener('x',()=>log.push('heard'),{signal:s});
+        d.addEventListener('x',()=>log.push('tail'));
+        c.signal.onabort=()=>{log.push('source');fire()};
+        s.onabort=()=>{log.push('dependent');fire()};
+        fire(); log.join()
+        """)? == "\"source,heard,tail,dependent,tail,tail\""
+}
+
+test "a listener for a frame's events has the event in the window it comes from" {
+    let p = input_page("<iframe srcdoc='<button id=x>x</button>'></iframe>")?
+    defer p.close()
+    p.wait(.Function("frames[0].x"), 1000)?
+    assert p.evaluate("""
+        var w=frames[0], seen=[], say=()=>seen.push([event?.type,w.event?.type].join());
+        w.x.addEventListener('click',say);
+        w.document.addEventListener('click',{handleEvent:w.eval('()=>parent.say()')});
+        w.eval("addEventListener('click',()=>parent.seen.push([parent.event?.type,event?.type].join()))");
+        w.x.click(); w.onerror=say; w.dispatchEvent(new w.ErrorEvent('error'));
+        window.handleEvent=say; addEventListener('own',window); dispatchEvent(new Event('own'));
+        say(); seen.join(' ')
+        """)? == "\"click, click, ,click error, own, ,\""
+    // It leaves with the page.
+    let _ = p.evaluate("""
+        w.eval("window.handleEvent=()=>{frameElement.srcdoc='<p id=n>'}"); addEventListener('in',w);
+        w.eval("addEventListener('out',()=>parent.dispatchEvent(new parent.Event('in')))"); w.dispatchEvent(new w.Event('out'))
+        """)?
+    p.wait(.Function("frames[0].n"), 1000)?
+    assert p.evaluate("frames[0].event===undefined")? == "true"
+}
+
+test "local binds keep a frame listener's window.event across nested dispatch" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+        var w=frames[0], seen=[];
+        function record(){ seen.push([window.event?.type,w.event?.type].join('/')) }
+        w.eval(`window.callback = e => {
+            parent.record();
+            if (e.type === 'single') {
+                parent.dispatchEvent(new parent.Event('double'));
+                parent.record();
+            }
+        }`);
+        var single=Function.prototype.bind.call(w.callback,null);
+        addEventListener('direct',w.callback);
+        addEventListener('single',single);
+        addEventListener('double',Function.prototype.bind.call(single,null));
+        addEventListener('proxy',new Proxy(w.callback,{}));
+        dispatchEvent(new Event('direct'));
+        dispatchEvent(new Event('single'));
+        record();
+        dispatchEvent(new Event('proxy'));
+        record();
+        seen.join(' ')
+        """)? == "\"/direct /single /double /single / proxy/ /\""
+}

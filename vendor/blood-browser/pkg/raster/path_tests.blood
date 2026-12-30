@@ -1,0 +1,53 @@
+namespace raster
+
+test "SVG numbers and implicit commands, close resets the relative origin" {
+    let p = parse_svg_path(" m+.5-.5 2e1,1. H4v2z m3 4 l5,6 7+8 ")
+    assert p.pts.len() == 7
+    assert p.pts[1] == base.Point { x: 20.5, y: 0.5 }
+    assert p.pts[3] == base.Point { x: 4.0, y: 2.5 }
+    assert p.pts[4] == base.Point { x: 3.5, y: 3.5 }
+    assert p.pts[6] == base.Point { x: 15.5, y: 17.5 }
+}
+
+test "SVG malformed tails keep the valid prefix" {
+    for s in ["M0 0L1 2,3", "M0 0L1 2T3e- 4", "M0 0L1 2 A1 1 0 2 0 2 2", "M0 0L1 2🐝", "M0 0L1 2, Z"] {
+        assert parse_svg_path(s).verbs.len() == 2
+    }
+    assert parse_svg_path("L1 2").verbs.len() == 0
+}
+
+test "smooth curves and tight extrema" {
+    let p = parse_svg_path("M0 0Q5 10 10 0t10 0")
+    assert p.pts[3].y == -10.0
+    let b = p.bounds()
+    assert (b.y + 5.0).abs() < 0.001 && (b.h - 10.0).abs() < 0.001
+    let q = parse_svg_path("M0 0 C0 8 8 8 8 0 s8 -8 8 0")
+    assert q.pts[4].y == -8.0
+    assert q.bounds() == rect(0.0, -6.0, 16.0, 12.0)
+    assert q.flattened(0.05).pts.len() > 10
+}
+
+test "SVG arcs scale undersize radii and use adjacent flags" {
+    let p = parse_svg_path("M0 0A2 2 0 0110 0a5 5 0 01-10 0z")
+    assert p.pts.len() == 13
+    assert p.contains(5.0, -4.5, .NonZero)
+    assert p.contains(5.0, 4.5, .EvenOdd)
+    assert !p.contains(0.0, 4.5, .EvenOdd)
+    let e = Path.new()
+    e.ellipse(5.0, 0.0, 5.0, 5.0)
+    e.arc(5.0, 0.0, 4.0, 0.0, -6.2831855)
+    assert !e.contains(5.0, 0.0, .NonZero)
+    assert e.contains(9.5, 0.0, .EvenOdd)
+}
+
+test "asymmetric CSS corners, boundary and winding" {
+    let p = Path.new()
+    p.round_rect(rect(0.0, 0.0, 10.0, 8.0), Radii { tl: base.Size { w: 20.0, h: 16.0 }, ..Radii.default() })
+    assert p.pts[0].x == 10.0
+    assert !p.contains(1.0, 1.0, .NonZero)
+    assert p.contains(9.0, 1.0, .NonZero)
+    assert p.contains(10.0, 4.0, .NonZero)
+    p.rect(rect(5.0, 3.0, 4.0, 4.0))
+    assert p.contains(6.0, 4.0, .NonZero)
+    assert !p.contains(6.0, 4.0, .EvenOdd)
+}

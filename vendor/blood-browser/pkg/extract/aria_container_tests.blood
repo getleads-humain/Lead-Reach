@@ -1,0 +1,194 @@
+namespace extract
+
+test "aria-hidden on an inline host around rendered blocks does not remove a whole list" {
+    let d = page("<body><example-shell aria-hidden=true><nav><ul><li>alpha<li>beta</ul></nav></example-shell><span aria-hidden=true>›</span><p>end</p>")
+    let engine = css.Engine.new(css.Media {})
+    let s = engine.style_all(mut d)
+    assert markdown(d, .Some(s), Options {}) == "- alpha\n- beta\n\nend\n"
+    assert text(d, .Some(s), Options {}) == "alpha\nbeta\n\nend"
+    assert markdown(d, .None, Options {}) == "end\n"
+}
+
+test "display none still hides structural content, and inline decoration stays suppressed" {
+    let d = page("<body><x-slot aria-hidden=true style='display:none'><div>no</div></x-slot><span aria-hidden=true><b>→</b></span><p>yes</p>")
+    let engine = css.Engine.new(css.Media {})
+    let s = engine.style_all(mut d)
+    assert markdown(d, .Some(s), Options {}) == "yes\n"
+}
+
+test "what aria-hidden leaves visible is text, but signs, icons and repeats aren't, and they keep words apart" {
+    let d = page("""
+        <body><style>.x{position:absolute;overflow:hidden;width:1px;height:1px}i{font-family:'Theme Icons'}</style>
+        <p>Pay <span><span class=x>19 dollars and 99 cents</span><span aria-hidden=true>$19.99</span></span> now</p>
+        <p>Birth<span aria-hidden=true>|</span><span>We saw it</span></p>
+        <p><i aria-hidden=true>arrow_forward</i>Next</p>
+        <p><b>Shop</b><b aria-hidden=true>Shop</b></p>
+        """)
+    let s = styled(mut d, ".x{position:absolute;overflow:hidden;width:1px;height:1px}i{font-family:'Theme Icons'}")
+    assert text(d,.Some(s),Options {}) == "Pay $19.99 now\n\nBirth We saw it\n\nNext\n\nShop"
+    assert markdown(d,.Some(s),Options {}) == "Pay $19.99 now\n\nBirth We saw it\n\nNext\n\n**Shop**\n"
+}
+
+test "an empty link over a card is left out when the card has the same link" {
+    let d = page("""
+        <body><ul>
+        <li><a href="/a" aria-label="Lamp, red"></a><img src=l.png alt=Lamp><h3><a href="/a">Lamp</a></h3><p>9 EUR</p></li>
+        <li><a href="/b" aria-label="Chair"></a><p>Chair 7 EUR</p></li>
+        </ul><p><a href="/x" aria-label="Our page"><svg></svg></a> <a href="/x">Our page</a></p>
+        """)
+    assert markdown(d,.None,Options { images:false }) == "- ### [Lamp](https://example.org/a)\n\n  9 EUR\n\n- [Chair](https://example.org/b)\n\n  Chair 7 EUR\n\n[Our page](https://example.org/x) [Our page](https://example.org/x)\n"
+}
+
+test "a single row or column is a table when its cells have borders, and an arrangement without" {
+    let d = page("<body><table class=b><tr><td>One<td>Two<td>Three</table><table><tr><td>Left<td>Right</table><table class=b><tr><td><h2>Head</h2><td>Text</table>")
+    let s = styled(mut d, ".b td{border-bottom:1px solid}")
+    assert markdown(d,.Some(s),Options {}) == "| | | |\n| --- | --- | --- |\n| One | Two | Three |\n\nLeft Right\n\n## Head\n\nText\n"
+}
+
+test "letters in boxes of their own make one word, badges with room around them stand apart" {
+    let d = page("<body><h1><i>O</i><i>p</i><i>e</i><i>n</i> <i>u</i><i>p</i></h1><p>Shoes<b>New</b>Red</p>")
+    let s = styled(mut d, "i{display:inline-block;font-style:normal}b{display:inline-block;padding:0 3px;font-weight:400}")
+    assert markdown(d,.Some(s),Options {}) == "# Open up\n\nShoes **New** Red\n"
+}
+
+test "a menu folded to its borders is there, a text for screen readers isn't" {
+    let d = page("<body><ul class=m><li><a href=/a>Reports</a></ul><span class=v>Skip</span><p>x</p>")
+    let s = styled(mut d, "*{box-sizing:border-box}.m{position:absolute;height:0;overflow:hidden;border:1px solid}.v{position:absolute;width:1px;height:1px;overflow:hidden;margin:-1px;border:0;padding:0}")
+    assert markdown(d,.Some(s),Options {}) == "- [Reports](https://example.org/a)\n\nx\n"
+}
+
+test "striped rows and coloured cells with gaps make a table even of pictures, but never one of a single column" {
+    let row = "<tr><td><img src=/a.png>One</td><td><img src=/b.png>x</td></tr><tr><td><img src=/a.png>Two</td><td><img src=/b.png>y</td></tr><tr><td><img src=/a.png>Three</td><td><img src=/b.png>z</td></tr>"
+    let one = "<tr><td>Un</td></tr><tr><td>Deux</td></tr><tr><td>Trois</td></tr>"
+    let d = page("<body><table class=s>$row</table><table class=c>$row</table><table class=s>$one</table><table class=c>$one</table><table>$row</table>")
+    let s = styled(mut d, ".s tr:nth-child(odd){background:#eee}.c{border-spacing:2px}.c td{background:#cde}")
+    let md = markdown(d,.Some(s),Options {})
+    assert md.split("Two |").len() == 3 && !md.contains("Deux |") && md.contains("Deux")
+}
+
+test "a font list that ends in Segoe UI Symbol doesn't make icons of words" {
+    let d = page("<body><ul><li>one<li aria-hidden=true>two<li><i aria-hidden=true>star</i>three</ul><p>a <span aria-hidden=true>word</span></p>")
+    let s = styled(mut d, "body{font-family:Inter,sans-serif,'Apple Color Emoji','Segoe UI Emoji','Segoe UI Symbol'}i{font-family:'Material Symbols Outlined',sans-serif}")
+    assert markdown(d,.Some(s),Options {}) == "- one\n- two\n- three\n\na word\n"
+}
+
+test "an empty link laid over a card gives its address to the text that says its name" {
+    let d = page("""
+        <body><div class=card><h3>Oak <b>table</b></h3><h3>Pine chair</h3><p>From 90</p><div><a href=/pine aria-label=" Pine chair "></a></div></div>
+        <div class=card><div><a href=/ash aria-label="Ash bench"><svg></svg></a></div><p>Ash bench</p></div>
+        <div class=card><p style="display:none">Elm bed</p><a href=/elm aria-label="Elm bed"></a></div>
+        <div class=card><p><a href=/lamp>Lamp</a></p><a href=/other aria-label="Lamp"></a></div>
+        <ul><li>One<li><a href=/one aria-label=One></a></ul>
+        """)
+    let s = styled(mut d, "")
+    assert markdown(d,.Some(s),Options { base_url: "https://a.test/" }) == "### Oak table\n\n### [Pine chair](https://a.test/pine)\n\nFrom 90\n\n[Ash bench](https://a.test/ash)\n\n[Elm bed](https://a.test/elm)\n\n[Lamp](https://a.test/lamp)\n\n[Lamp](https://a.test/other)\n\n- One\n- [One](https://a.test/one)\n"
+}
+
+test "the copy of a label that slides in under the pointer isn't said again" {
+    let d = page("<body><div><span class=a><span class=g><span class=b>Contact us</span></span><span class=g aria-hidden=true><span class=b>Contact us</span></span></span></div><p>End <span class=g aria-hidden=true><span class=b>other words</span></span></p>")
+    let s = styled(mut d, ".a{display:grid;height:20px;overflow:clip}.g{display:grid}.b{display:block}")
+    assert markdown(d,.Some(s),Options {}) == "Contact us\n\nEnd\n\nother words\n"
+}
+
+test "a hidden copy does not suppress the visible aria-hidden price in either order" {
+    for hidden in [
+        "<span class=offscreen>$19.99</span>",
+        "<span class=sr-only>$19.99</span>",
+        "<span hidden>$19.99</span>",
+        "<span style='display:none'>$19.99</span>",
+        "<span style='visibility:hidden'>$19.99</span>",
+        "<span style='content-visibility:hidden'>$19.99</span>",
+        "<span><span hidden>$19.99</span></span>",
+    ] {
+        for copies in ["$hidden<span aria-hidden=true>$19.99</span>", "<span aria-hidden=true>$19.99</span>$hidden"] {
+            let d = page("<body><p class=price>$copies</p>")
+            let s = styled(mut d, ".offscreen{position:absolute;width:1px;height:1px;overflow:hidden}")
+            assert text(d, .Some(s), Options {}) == "$19.99"
+            assert markdown(d, .Some(s), Options {}) == "$19.99\n"
+            assert select_styled(d, .Some(s), r#"{"price":".price"}"#) == r#"{"price":"$19.99"}"#
+        }
+    }
+    let d = page("<body><p>Price: <span class=offscreen>$19.99</span><span aria-hidden=true>$19.99</span></p>")
+    let s = styled(mut d, ".offscreen{position:absolute;width:1px;height:1px;overflow:hidden}")
+    assert text(d, .Some(s), Options {}) == "Price: $19.99"
+    assert markdown(d, .Some(s), Options {}) == "Price: $19.99\n"
+
+    let invisible = page("<body><p class=price style='visibility:hidden'>$19.99<span aria-hidden=true style='visibility:visible'>$19.99</span></p>")
+    let visible = styled(mut invisible, "")
+    assert text(invisible, .Some(visible), Options {}) == "$19.99"
+    assert markdown(invisible, .Some(visible), Options {}) == "$19.99\n"
+    assert select_styled(invisible, .Some(visible), r#"{"price":".price"}"#) == r#"{"price":"$19.99"}"#
+}
+
+test "adjacent aria-hidden digits do not suppress each other" {
+    for digits in [
+        "$<span aria-hidden=true>1</span><span aria-hidden=true>1</span><span aria-hidden=true>9</span>",
+        "$<span aria-hidden=true><span>1</span></span><span aria-hidden=true><span>1</span></span><span aria-hidden=true>9</span>",
+    ] {
+        let d = page("<body><p class=price>$digits</p>")
+        let s = styled(mut d, "")
+        assert text(d, .Some(s), Options {}) == "$119"
+        assert markdown(d, .Some(s), Options {}) == "$119\n"
+        assert select_styled(d, .Some(s), r#"{"price":".price"}"#) == r#"{"price":"$119"}"#
+    }
+}
+
+test "visible label repeats, signs and icon words remain decorative" {
+    for labels in [
+        "<span>Shop</span><span aria-hidden=true>Shop</span>",
+        "<span aria-hidden=true>Shop</span><span>Shop</span>",
+        "<span>Shop</span> \n <span aria-hidden=true>Shop</span>",
+        "<span><span>Shop</span></span><span aria-hidden=true><span>Shop</span></span>",
+    ] {
+        let d = page("<body><p class=label>$labels</p>")
+        let s = styled(mut d, "")
+        assert text(d, .Some(s), Options {}) == "Shop"
+        assert markdown(d, .Some(s), Options {}) == "Shop\n"
+        assert select_styled(d, .Some(s), r#"{"label":".label"}"#) == r#"{"label":"Shop"}"#
+    }
+    let d = page("<body><p class=label><span aria-hidden=true>→</span><i aria-hidden=true>arrow_forward</i>Next</p>")
+    let s = styled(mut d, "i{font-family:'Theme Icons'}")
+    assert text(d, .Some(s), Options {}) == "Next"
+    assert markdown(d, .Some(s), Options {}) == "Next\n"
+    assert text(d, .None, Options {}) == "Next"
+    assert markdown(d, .None, Options {}) == "Next\n"
+    assert select_styled(d, .Some(s), r#"{"label":".label"}"#) == r#"{"label":"Next"}"#
+}
+
+test "repeated labels compare after whitespace collapse" {
+    let d = page("<body><p><span>Contact  us</span><span aria-hidden=true>Contact  us</span></p>")
+    let s = styled(mut d, "")
+    assert text(d, .Some(s), Options {}) == "Contact us"
+    assert markdown(d, .Some(s), Options {}) == "Contact us\n"
+    assert select_styled(d, .Some(s), r#"{"label":"p"}"#) == r#"{"label":"Contact us"}"#
+}
+
+test "repeated labels compare after inherited text transform" {
+    for labels in [
+        "<span aria-hidden=true>Shop</span><span>Shop</span>",
+        "<span>Shop</span><span aria-hidden=true>SHOP</span>",
+        "Shop<span aria-hidden=true>Shop</span>",
+    ] {
+        let d = page("<body><p>$labels</p>")
+        let s = styled(mut d, "p{text-transform:uppercase}")
+        assert text(d, .Some(s), Options {}) == "SHOP"
+        assert markdown(d, .Some(s), Options {}) == "Shop\n"
+        assert select_styled(d, .Some(s), r#"{"label":"p"}"#) == r#"{"label":"SHOP"}"#
+    }
+}
+
+test "identical source labels with different rendered case both remain" {
+    let d = page("<body><p><span>Shop</span><span aria-hidden=true>Shop</span></p>")
+    let s = styled(mut d, "span[aria-hidden]{text-transform:uppercase}")
+    assert text(d, .Some(s), Options {}) == "ShopSHOP"
+    assert markdown(d, .Some(s), Options {}) == "ShopShop\n"
+    assert select_styled(d, .Some(s), r#"{"label":"p"}"#) == r#"{"label":"ShopSHOP"}"#
+}
+
+test "repeated labels compare after language-specific capitalization of a text sibling" {
+    let d = page("<p lang=tr>istanbul<span aria-hidden=true>İstanbul</span></p>")
+    let s = styled(mut d, "p{text-transform:capitalize}")
+    assert text(d, .Some(s), Options {}) == "İstanbul"
+    assert markdown(d, .Some(s), Options {}) == "istanbul\n"
+    assert select_styled(d, .Some(s), r#"{"label":"p"}"#) == r#"{"label":"İstanbul"}"#
+}

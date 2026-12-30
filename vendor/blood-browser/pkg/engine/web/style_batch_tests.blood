@@ -1,0 +1,83 @@
+namespace web
+
+test "style invalidation: detached writes and repeated values leave a clean layout reusable" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>main:has(.live){width:71px}main{width:53px}</style><main id=m class=box></main>")
+    // lab bypasses execute_task, which turns on the mutation journal.
+    rt.host.doc.log_mutations = true
+    // A definite width alone no longer needs a tree. Start with a
+    // published layout and verify the writes don't force another one.
+    rt.host.o.trace_layout = true
+    assert run(mut rt, "m.getBoundingClientRect().width") == "53"
+    assert run(mut rt, "m.offsetWidth") == "53"
+    let layouts = rt.host.clock.layouts.len()
+    assert layouts > 0
+    let pass = rt.host.view.style_pass
+    assert run(mut rt, "var part=document.createElement('span');part.className='live';m.className='box';m.offsetWidth") == "53"
+    assert rt.host.view.style_pass == pass
+    assert rt.host.view.tree.version == rt.host.doc.version
+    assert rt.host.clock.layouts.len() == layouts
+    assert run(mut rt, "m.appendChild(part);m.offsetWidth") == "71"
+    assert run(mut rt, "part.remove();m.offsetWidth") == "53"
+}
+
+test "style invalidation: constructed rule edits flush on adoption, not on unrelated reads" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<!doctype html><style>p{width:26px}</style><p id=p></p>")
+    rt.host.view.css.set_selective_updates(true)
+    assert run(mut rt,"p.offsetWidth") == "26"
+    let before = rt.host.view.style_pass
+    assert run(mut rt,"var t=new CSSStyleSheet();t.insertRule('p{width:34px}',0);t.cssRules.length") == "1"
+    assert run(mut rt,"p.offsetWidth") == "26"
+    assert rt.host.view.style_pass == before
+    assert run(mut rt,"document.adoptedStyleSheets=[t];p.offsetWidth") == "34"
+    assert run(mut rt,"t.replaceSync('p{width:56px}');p.offsetWidth") == "56"
+    assert run(mut rt,"document.adoptedStyleSheets=[];p.offsetWidth") == "26"
+    assert run(mut rt,"t.replaceSync('p{width:75px}');document.adoptedStyleSheets=[t];p.offsetWidth") == "75"
+}
+
+test "style invalidation: reindexing loans do not lose CSSOM changes or leak disabled sheets" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style id=a>div{width:53px}</style><style id=b>div{width:70px}</style><div id=m></div>")
+    assert run(mut rt,"m.offsetWidth") == "70"
+    assert run(mut rt,"b.sheet.disabled=true;m.offsetWidth") == "53"
+    assert run(mut rt,"a.sheet.insertRule('div { height:47px }',1);m.offsetHeight") == "47"
+    assert run(mut rt,"b.sheet.disabled=false;m.offsetWidth") == "70"
+    assert run(mut rt,"m.offsetHeight") == "47"
+    assert run(mut rt,"a.sheet.cssRules.length") == "2"
+}
+
+test "style invalidation: a pass that changes no style keeps the layout, and a new font or box doesn't" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>.on{width:71px}div{width:53px}</style><div id=m></div><p id=q>x</p><span id=h></span>")
+    rt.host.doc.log_mutations = true
+    rt.host.o.check_layout = true
+    assert run(mut rt, "h.attachShadow({mode:'open'}).innerHTML='<b>y</b>';m.offsetWidth") == "53"
+    let pass = rt.host.view.style_pass
+    let _ = run(mut rt, "q.className='other';q.setAttribute('data-x','1');getComputedStyle(q).color")
+    assert rt.host.view.style_pass == pass + 1 && !rt.host.view.layout_dirty
+    let _ = run(mut rt, "var s=document.createElement('style');s.textContent='.nobody{color:red}';getComputedStyle(q).color")
+    assert !rt.host.view.layout_dirty
+    let _ = run(mut rt, "m.className='on';getComputedStyle(q).color")
+    assert run(mut rt, "m.offsetWidth") == "71"
+    let _ = run(mut rt, "q.textContent='longer';getComputedStyle(q).color")
+    assert rt.host.view.layout_dirty
+}
+
+test "style invalidation: a used value outside of containers survives the layout that sizes them" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    let rows = ""
+    for i in 0..60 { rows.push("<b style='padding:${i}px;margin:auto'>x</b>") }
+    lab(mut rt, "<!doctype html><style>#c{container-type:inline-size;width:300px}@container (min-width:200px){b{color:red;width:5cqw}}</style><p id=q style='width:50%;margin:0 auto'>y</p><div id=c>$rows</div>")
+    rt.host.doc.log_mutations = true
+    assert run(mut rt, "getComputedStyle(q).margin.split(' ').length") == "2"
+    assert run(mut rt, "c.style.width='100px';getComputedStyle(q).marginLeft==getComputedStyle(q).marginRight") == "true"
+    for _i in 0..12 { let _ = run(mut rt, "c.style.width=(c.offsetWidth==100?300:100)+'px';getComputedStyle(q).width") }
+    assert run(mut rt, "c.style.width='300px';getComputedStyle(c.lastChild).color") == "rgb(255, 0, 0)"
+    assert run(mut rt, "c.style.width='90px';getComputedStyle(c.lastChild).color") == "rgb(0, 0, 0)"
+}

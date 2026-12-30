@@ -1,0 +1,43 @@
+/// Fonts that only painting would find it needs: text in inline SVG has no line boxes, and a foreignObject is
+/// laid out while its picture is drawn. Ask for them with the page's other files instead.
+namespace paint
+
+const WANT_LETTERS: u32 = 256
+
+pub fn want_svg_fonts(d: dom.Document, st: css.Styles, mut db: fonts.FontDb) {
+    for i in 0..d.nodes.len() {
+        let svg = base.NodeId { ix: i.to_u32() }
+        let x: view dom.Node = d.nodes[i]
+        // The outermost picture's walk covers those inside it.
+        if !(x.kind is .Element) || !(x.ns is .Svg) || x.name != base.atom.SVG || x.parent.is_some() && d.at(x.parent).ns is .Svg { continue }
+        if i >= st.of_node.len() || st.of_node[i] == css.NO_STYLE { continue }
+        let at = d.next_in(svg, svg)
+        while at.is_some() {
+            let text = d.at(at).kind is .Text
+            let parent = d.nodes[at.ix].parent
+            if text && parent.is_some() && parent.ix < st.of_node.len() && st.of_node[parent.ix] < st.pool.len() {
+                let ts: view css.TextStyle = st.texts[st.pool[st.of_node[parent.ix]].text]
+                want_label(mut db, ts, d.text_content(at))
+            }
+            at = d.next_in(at, svg)
+        }
+    }
+}
+
+priv fn want_label(mut db: fonts.FontDb, ts: css.TextStyle, text: str) {
+    let q = fonts.Query { families: ts.families.clone(), weight: ts.weight, slant: ts.slant, stretch: ts.stretch }
+    let last = fonts.NO_FACE
+    let n: u32 = 0
+    for c in text.chars() {
+        if c <= 32 { continue }
+        n += 1
+        if n > WANT_LETTERS { break }
+        let face = db.select_language(q, 0u32 + c, ts.lang)
+        if face != last {
+            last = face
+            let one: str = ""
+            one.push_char(c)
+            let _ = db.shape(one, face, fonts.ShapeOptions { size: ts.size })
+        }
+    }
+}

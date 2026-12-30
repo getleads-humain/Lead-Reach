@@ -1,0 +1,23 @@
+namespace web
+
+priv fn response_types(fields: [str]) -> (str, str) {
+    let h = net.Head { status: 200, status_text: "OK", url: "https://example.test/", redirected: false, headers: [], protocol: "http/1.1" }
+    for raw in fields { h.headers.push(net.Header { name:"content-type", value:base.own(raw) }) }
+    document_mime(h)
+}
+
+test "navigation uses the last valid response type without sniffing past binary" {
+    let a = response_types(["application/octet-stream", "Text/HTML; charset=utf-8"])
+    assert a.0 == "text/html" && a.1 == "utf-8"
+    let b = response_types(["text/html; charset=utf-8", "application/octet-stream"])
+    assert b.0 == "application/octet-stream" && b.1 == "" && shape_of(b.0).is_none()
+    assert response_types(["text/plain, text/html", "not a MIME type", "*/*"]).0 == "text/html"
+    assert response_types([]).0.is_empty()
+}
+
+test "navigation keeps charset only across matching types and ignores quoted commas" {
+    let a = response_types(["text/plain; charset=UTF-8", "text/plain; example=\"a, text/html\""])
+    assert a.0 == "text/plain" && a.1 == "UTF-8"
+    let b = response_types(["text/plain; charset=UTF-8, text/html, text/plain"])
+    assert b.0 == "text/plain" && b.1.is_empty()
+}

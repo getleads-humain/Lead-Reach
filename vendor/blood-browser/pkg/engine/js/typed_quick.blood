@@ -1,0 +1,97 @@
+/// Elements of typed arrays with a fixed window that lies in its buffer, and numbers only: nearly every access.
+namespace js
+
+/// By kind, the logarithm of an element's size.
+priv const TYPED_SHIFTS: [u8; 12] = [0, 0, 0, 1, 1, 2, 2, 3, 3, 1, 2, 3]
+
+/// `v[index]` of the typed array at `o`, or EMPTY when the general rules are needed.
+@inline(never)
+priv fn typed_get_quick(rt: Runtime, o: u32, index: u32) -> Value {
+    let buffer = rt.val(o + 2)
+    let place = rt.hidden(buffer, 0)
+    let off = rt.val(o + 3)
+    let size = rt.val(o + 4)
+    if !off.is_int() || !size.is_int() || !place.is_int() || place.as_int() < 0 { return EMPTY }
+    let b: [u8] = rt.buffers[place.ix()]
+    let from = off.ix().to_u64()
+    let bytes = size.ix().to_u64()
+    if from + bytes > b.len() { return EMPTY }
+    let kind = rt.val(o + 5).ix()
+    let at = index.to_u64() << TYPED_SHIFTS[kind]
+    if at >= bytes { return UNDEFINED }
+    at += from
+    match kind {
+        1 | 2 => Value.int(b[at].to_i32())
+        0 => Value.int(b[at].to_i8().to_i32())
+        3 => Value.int(std.bytes.load_u16_le(b, at).to_i16().to_i32())
+        4 => Value.int(std.bytes.load_u16_le(b, at).to_i32())
+        5 => Value.int(std.bytes.load_u32_le(b, at).to_i32())
+        6 => Value.uint(std.bytes.load_u32_le(b, at).to_u64())
+        10 => Value.num(std.f32.from_bits(std.bytes.load_u32_le(b, at)).to_f64())
+        11 => Value.num(std.f64.from_bits(std.bytes.load_u64_le(b, at)))
+        _ => EMPTY
+    }
+}
+
+/// `o.length` at a site whose cached accessor is the built-in getter of typed arrays, or EMPTY when the general rules are needed.
+@inline(never)
+priv fn typed_length_quick(rt: Runtime, site: u32, v: Value) -> Value {
+    let o = v.ix()
+    if rt.sites[site].slot == OWN_ACCESS || (rt.heap[o] >> 32).to_u8() != CLASS_TYPED_ARRAY { return EMPTY }
+    let f = rt.val(rt.heap[rt.sites[site].holder].to_u32() + 1)
+    if !f.is_object() || (rt.heap[f.ix()] >> 32).to_u8() != CLASS_NATIVE || quick_number(rt, f) != Q_TYPED_LENGTH { return EMPTY }
+    let place = rt.hidden(rt.val(o + 2), 0)
+    let off = rt.val(o + 3)
+    let size = rt.val(o + 4)
+    if !off.is_int() || !size.is_int() || !place.is_int() || place.as_int() < 0 { return EMPTY }
+    let bytes = size.ix().to_u64()
+    if off.ix().to_u64() + bytes > rt.buffers[place.ix()].len() { return EMPTY }
+    Value.uint(bytes >> TYPED_SHIFTS[rt.val(o + 5).ix()])
+}
+
+/// Stores a number; false when the general rules are needed.
+@inline(never)
+priv fn typed_set_quick(mut rt: Runtime, o: u32, index: u32, x: Value) -> bool {
+    if !x.is_number() { return false }
+    let buffer = rt.val(o + 2)
+    let place = rt.hidden(buffer, 0)
+    let off = rt.val(o + 3)
+    let size = rt.val(o + 4)
+    if !off.is_int() || !size.is_int() || !place.is_int() || place.as_int() < 0 || immutable_buffer(rt, buffer) { return false }
+    let kind = rt.val(o + 5).ix()
+    if kind >= 7 && kind <= 9 { return false }
+    let from = off.ix().to_u64()
+    let bytes = size.ix().to_u64()
+    if from + bytes > rt.buffers[place.ix()].len() { return false }
+    let at = index.to_u64() << TYPED_SHIFTS[kind]
+    if at >= bytes { return true }
+    at += from
+    let b = rt.buffers[place.ix()].slice_mut(at, at + (1u64 << TYPED_SHIFTS[kind]))
+    match kind {
+        2 => { b[0] = if x.is_int() { if x.as_int() < 0 { 0 } else if x.as_int() > 255 { 255 } else { x.ix().to_u8() } } else { js.num.to_uint8_clamp(x.as_num()) } }
+        10 => std.bytes.store_u32_le_slice(mut b, 0, x.as_num().to_f32().to_bits())
+        11 => {
+            let raw = x.as_num().to_bits()
+            std.bytes.store_u32_le_slice(mut b, 0, raw.to_u32())
+            std.bytes.store_u32_le_slice(mut b, 4, (raw >> 32).to_u32())
+        }
+        _ => {
+            let raw = if x.is_int() { x.ix() } else { js.num.to_uint32(x.as_num()) }
+            if kind <= 1 { b[0] = raw.to_u8() }
+            else if kind <= 4 {
+                b[0] = raw.to_u8()
+                b[1] = (raw >> 8).to_u8()
+            } else { std.bytes.store_u32_le_slice(mut b, 0, raw) }
+        }
+    }
+    true
+}
+
+test "typed arrays read and write numbers of every kind like the general rules" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let code = "var bad=[];var V=[0,-0,1,-1,127,128,255,256,-129,32768,65535,65536,2147483647,2147483648,4294967295,-2147483649,1.5,2.5,-0.5,254.5,1e21,NaN,Infinity,-Infinity,3e-46,true,'7',null,undefined];for(var T of [Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,Uint32Array,Float32Array,Float64Array]){var b=new ArrayBuffer(48),a=new T(b,16,2),d=new DataView(b);for(var v of V){a[1]=v;a[2]=9;a[-1]=9;var w=Reflect.get(a,'1'),g=a[1];if(!Object.is(w,g))bad.push(T.name+' get '+v);a[0]=0;Reflect.set(a,'0',v);if(!Object.is(a[0],g))bad.push(T.name+' set '+v);var m='get'+T.name.replace('Array','').replace('Clamped','');if(!Object.is(d[m](16+T.BYTES_PER_ELEMENT,true),g))bad.push(T.name+' view '+v)}if(a[2]!==undefined||a.length!==2||d.getUint8(15)||d.getUint8(16+2*T.BYTES_PER_ELEMENT))bad.push(T.name+' outside')}var r=new ArrayBuffer(8,{maxByteLength:16}),t=new Uint8Array(r),f=new Uint8Array(r,4,4);t[7]=5;r.resize(6);bad.push(t[7],f[3],t.length,f.length);r.resize(16);t[12]=3;bad.push(t[12],t.length,f[3]);var q=new Uint8Array(4);q[1]=1;structuredCloneLike:{try{q.buffer.transfer()}catch(e){}}bad.push(q[1],q.length);bad.join()"
+    let got = rt.eval_script(code, "typed.js")?
+    let text = rt.to_text(got)?
+    assert text == ",,6,0,3,16,0,,0"
+}

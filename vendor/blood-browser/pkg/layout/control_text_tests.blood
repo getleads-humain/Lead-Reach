@@ -1,0 +1,65 @@
+namespace layout
+
+test "non-whitespace controls form visible symbols even with only the embedded font" {
+    for ch in ["\u{1}","\u{B}","\u{C}","\u{1F}","\u{7F}","\u{80}","\u{85}","\u{9F}"] {
+        let p = page()
+        let root = add(mut p,0,style(.Block))
+        let text = words(mut p,root,ch)
+        let t = solve(p)
+        assert !all_space(ch)
+        assert t.lines.len() == 1 && rect(t,text).w > 0.0
+        assert t.runs.len() == 1 && t.runs[0].glyphs.len() == 1
+        assert t.runs[0].glyphs[0].id != 0
+        assert p.doc.nodes[text].text == ch
+    }
+}
+
+test "DOM CR is a space, LF a segment break, and adjacent non-controls survive" {
+    let p = page()
+    p.s.texts[0].white_space = .Pre
+    let x = add(mut p,0,style(.Block))
+    let _ = words(mut p,x,"A\r\rB\r\n\u{A0}\u{200B}C")
+    let t = solve(p)
+    assert t.lines.len() == 2
+    assert (t.text.to_str() ?? "") == "A  B \n\u{A0}\u{200B}C"
+    assert letter_span("\rA","",.Pre) == .Some((1u64,2u64))
+    assert letter_span("\u{C}A","",.Normal) == .Some((0u64,1u64))
+}
+
+test "only substituted controls suppress emphasis, not literal pictures or replacement characters" {
+    let p = page()
+    let x = add(mut p,0,style(.Block))
+    let _ = words(mut p,x,"?\u{2401}\u{FFFD}\u{1}B")
+    let t = solve(p)
+    assert !t.was_control(0) && !t.was_control(1) && !t.was_control(4)
+    assert t.was_control(7) && !t.was_control(t.text.len().to_u32()-1)
+}
+
+test "reflow keeps emphasis categories when offsets move or the same glyph becomes literal" {
+    let d = dom.Document.new()
+    let root = d.create_element("main")
+    d.append(d.root,root)
+    let before = add_label(mut d,root,"div","prefix")
+    let after = add_label(mut d,root,"div","\u{1}B")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.0,h:100.0 },retain:true }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    let n = d.at(after).first
+    let start = t.boxes[t.of_node[n.ix]].text_from
+    assert t.was_control(start)
+    // Move the following text across a 64-byte word in the control map.
+    let prefix = d.at(before).first
+    d.set_text(prefix,"0123456789012345678901234567890123456789012345678901234567890123456789")
+    s = e.style_all(mut d)
+    t.relayout(d,s,mut db,Map.new(),o)
+    let next = t.boxes[t.of_node[n.ix]].text_from
+    assert next >= 64 && t.was_control(next) && !t.was_control(start)
+    // The embedded font renders this control as '?'. The literal '?' is
+    // different source text even though the shaped run can be reused.
+    d.set_text(n,"?B")
+    s = e.style_all(mut d)
+    t.relayout(d,s,mut db,Map.new(),o)
+    assert !t.was_control(t.boxes[t.of_node[n.ix]].text_from)
+}

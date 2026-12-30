@@ -1,0 +1,56 @@
+/// A bounded, opt-in journal. Node numbers belong to one document. The response
+/// identifies the execution that wrote the value, not an inference from text.
+namespace web
+
+@derive(Copy)
+pub struct TextSource {
+    pub node: base.NodeId = base.NO_NODE
+    pub response: u64 = 0
+}
+
+pub struct ChangeLog {
+    pub entries: Vec<str> = []
+    pub truncated: bool = false
+    pub owner: u32 = 0
+    pub source: TextSource = TextSource {}
+}
+
+priv fn ChangeLog.full(mut log: ChangeLog) -> bool {
+    if log.entries.len() < 512 { return false }
+    log.truncated = true
+    true
+}
+
+pub fn ChangeLog.request(mut log: ChangeLog, action: u32, id: u64, url: str, method: str) {
+    if log.full() { return }
+    if url.len() > 8192 || method.len() > 128 { log.truncated = true; return }
+    log.entries.push("{\"kind\":\"request\",\"action\":${action},\"id\":\"${id}\",\"url\":${quoted(url)},\"method\":${quoted(method)}}")
+}
+
+/// Keep the setter argument's identity through Web IDL conversion. The
+/// generated binding restores the previous source after a nested setter.
+pub fn text_source(rt: js.Runtime, node: base.NodeId, v: js.Value) -> TextSource {
+    if v.is_string() && rt.response_epoch == rt.host.observation {
+        if rt.response_cells.lookup(v.ix()) is .Some(id) { return TextSource { node, response: id } }
+    }
+    TextSource {}
+}
+
+priv fn observe_write(mut h: Host, node: base.NodeId, kind: str, child: base.NodeId, name: str, value: str) {
+    if h.changes.full() { return }
+    let target = if h.doc.attr(node, base.atom.ID) is .Some(id) && id.len() <= 512 { quoted(id) } else { "null" }
+    let text = if value.len() <= 4096 { quoted(value) } else { h.changes.truncated = true; "null" }
+    let key = if name.len() <= 512 { quoted(name) } else { h.changes.truncated = true; "null" }
+    let number = h.at.to_u64() * 0x1000_0000 + node.ix.to_u64() + 1
+    let related = if child.is_none() { 0 } else { h.at.to_u64() * 0x1000_0000 + child.ix.to_u64() + 1 }
+    let source = if h.changes.source.node == node && (kind == "insert" || kind == "text") { h.changes.source.response } else { 0 }
+    h.changes.entries.push("{\"kind\":${quoted(kind)},\"action\":${h.cause.action},\"response\":\"${h.cause.response}\",\"valueResponse\":\"${source}\",\"node\":${number},\"target\":${target},\"child\":${related},\"name\":${key},\"value\":${text}}")
+}
+
+priv fn journal_children(mut h: Host, target: base.NodeId, list: [base.NodeId], kind: str) {
+    for child in list {
+        if h.changes.full() { return }
+        let text = if h.doc.at(child).text.len() <= 4096 { h.doc.at(child).text.clone() } else { h.changes.truncated = true; "" }
+        observe_write(mut h, target, kind, child, "", text)
+    }
+}

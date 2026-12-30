@@ -1,0 +1,273 @@
+/// HTTP/1.1 requests, read out of a connection's buffer, and response heads. Bytes in, bytes out:
+/// nothing here touches a socket, so the tests feed it directly.
+///
+/// It is strict on purpose. A request that two parsers could read differently (two lengths, a length
+/// and chunks, a space before a colon, a bare line feed) is refused rather than guessed at.
+namespace app
+
+pub const MAX_HEAD: u64 = 32_768
+pub const MAX_HEADERS: u64 = 100
+
+/// One request's head. Everything the service reads is kept; other headers are dropped.
+pub struct ReqHead {
+    pub method: str
+    /// The path as sent, without the query.
+    pub path: str
+    /// The query as sent, without the `?`.
+    pub query: str
+    pub host: str = ""
+    pub origin: str = ""
+    pub fetch_site: str = ""
+    pub authorization: str = ""
+    pub accept: str = ""
+    pub content_type: str = ""
+    pub request_id: str = ""
+    /// `None` when no length was sent.
+    pub length: Option<u64> = .None
+    pub chunked: bool = false
+    pub expect_continue: bool = false
+    pub keep_alive: bool = true
+}
+
+pub enum HeadStep {
+    /// The head isn't complete yet.
+    More
+    /// Parsed; the body starts at `end`.
+    Ready { head: ReqHead, end: u64 }
+    /// Not a request we accept: the status to answer with before closing.
+    Bad { status: u16, why: str }
+}
+
+/// Where the head in `rx` ends (just past its blank line), looking from `from`. Heads end in CRLF CRLF.
+priv fn head_end(rx: [u8], from: u64) -> Option<u64> {
+    let i = if from > 3 { from - 3 } else { 0 }
+    while i + 4 <= rx.len() {
+        if rx[i] == '\r' && rx[i + 1] == '\n' && rx[i + 2] == '\r' && rx[i + 3] == '\n' { return .Some(i + 4) }
+        i += 1
+    }
+    .None
+}
+
+/// A `str` as its bytes.
+priv fn octets(s: [u8]) -> [u8] from { s } { s }
+
+priv fn is_token_byte(c: u8) -> bool {
+    match c {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true
+        _ => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    }
+}
+
+priv fn is_token(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    for c in s { if !is_token_byte(c) { return false } }
+    true
+}
+
+/// Compares without regard to ASCII case. `lower` is already in lower case.
+priv fn same_name(name: [u8], lower: str) -> bool {
+    if name.len() != lower.len() { return false }
+    for i in 0..name.len() {
+        let c = name[i]
+        let l: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if l != lower.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether the comma-separated list `value` holds `word` (lower case).
+priv fn list_has(value: str, word: str) -> bool {
+    for part in value.split(",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), word) { return true }
+    }
+    false
+}
+
+/// Reads the next head from the front of `rx`. `scanned` is how much earlier calls looked at.
+pub fn read_head(rx: [u8], scanned: u64) -> HeadStep {
+    let .Some(end) = head_end(rx, scanned) else {
+        if rx.len() > MAX_HEAD { return .Bad { status: 431, why: "the request head is larger than 32 KiB" } }
+        return .More
+    }
+    if end > MAX_HEAD { return .Bad { status: 431, why: "the request head is larger than 32 KiB" } }
+    let text = std.text.from_utf8_slice(rx[0..end - 4]) catch {
+        std.Malformed { .. } => return .Bad { status: 400, why: "the request head isn't UTF-8" }
+    }
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 { return .Bad { status: 400, why: "malformed request line" } }
+    if !is_token(first[0]) { return .Bad { status: 400, why: "malformed method" } }
+    if first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0" { return .Bad { status: 505, why: "only HTTP/1.1 is spoken here" } }
+    let old = first[2] == "HTTP/1.0"
+    let target: str = first[1].clone()
+    // An absolute target is allowed; its host is what counts then, but we only need the path.
+    if target.starts_with("http://") {
+        let slash = target.find_from("/", 7) ?? target.len()
+        let rest: str = if slash < target.len() { base.own(target[slash..]) } else { "/" }
+        target = rest
+    }
+    if !target.starts_with("/") { return .Bad { status: 400, why: "malformed request target" } }
+    for c in octets(target) { if c <= ' ' || c == 127 { return .Bad { status: 400, why: "malformed request target" } } }
+    let q = target.find("?") ?? target.len()
+    let h = ReqHead {
+        method: first[0].clone(), path: base.own(target[0..q])
+        query: if q < target.len() { base.own(target[q + 1..]) } else { "" }, keep_alive: !old
+    }
+    if lines.len() - 1 > MAX_HEADERS { return .Bad { status: 431, why: "too many headers" } }
+    let hosts: u64 = 0
+    let auth = false
+    for i in 1..lines.len() {
+        let line: view str = lines[i]
+        let colon = line.find(":") ?? 0
+        if colon == 0 || !is_token(line[0..colon]) { return .Bad { status: 400, why: "malformed header" } }
+        let name: view str = line[0..colon]
+        let raw: view str = line[colon + 1..]
+        for c in octets(raw) { if (c < ' ' && c != '\t') || c == 127 { return .Bad { status: 400, why: "control character in a header" } } }
+        let value: str = base.own(raw.trim())
+        if same_name(name, "host") {
+            hosts += 1
+            h.host = move value
+        } else if same_name(name, "origin") {
+            h.origin = move value
+        } else if same_name(name, "sec-fetch-site") {
+            h.fetch_site = move value
+        } else if same_name(name, "authorization") {
+            if auth { return .Bad { status: 400, why: "more than one Authorization header" } }
+            auth = true
+            h.authorization = move value
+        } else if same_name(name, "accept") {
+            h.accept = move value
+        } else if same_name(name, "content-type") {
+            h.content_type = move value
+        } else if same_name(name, "x-request-id") {
+            h.request_id = move value
+        } else if same_name(name, "content-length") {
+            if h.length.is_some() { return .Bad { status: 400, why: "more than one Content-Length" } }
+            if value.len() == 0 || value.len() > 18 { return .Bad { status: 400, why: "malformed Content-Length" } }
+            let n: u64 = 0
+            for c in octets(value) {
+                if c < '0' || c > '9' { return .Bad { status: 400, why: "malformed Content-Length" } }
+                n = n * 10 + (c - '0').to_u64()
+            }
+            h.length = .Some(n)
+        } else if same_name(name, "transfer-encoding") {
+            if h.chunked || !std.text.eq_ignore_ascii_case(value, "chunked") { return .Bad { status: 501, why: "the only Transfer-Encoding understood is chunked" } }
+            h.chunked = true
+        } else if same_name(name, "content-encoding") {
+            if !std.text.eq_ignore_ascii_case(value, "identity") { return .Bad { status: 415, why: "send the request body uncompressed" } }
+        } else if same_name(name, "expect") {
+            if !std.text.eq_ignore_ascii_case(value, "100-continue") { return .Bad { status: 417, why: "unknown Expect" } }
+            h.expect_continue = true
+        } else if same_name(name, "connection") {
+            if list_has(value, "close") { h.keep_alive = false }
+            if old && list_has(value, "keep-alive") { h.keep_alive = true }
+        }
+    }
+    if hosts > 1 || (hosts == 0 && !old) { return .Bad { status: 400, why: "exactly one Host header is needed" } }
+    if h.chunked && (h.length.is_some() || old) { return .Bad { status: 400, why: "both a length and chunks" } }
+    .Ready { head: move h, end }
+}
+
+/// Where reading a chunked body has got to. The decoded bytes go to `out` as they come, so a body is
+/// never held twice.
+@derive(Copy, Eq, Show)
+pub enum ChunkState { Size, Data { left: u64 }, DataEnd, Trailer, Done }
+
+@derive(Copy)
+pub enum ChunkStep { More, Done, TooLarge, Bad }
+
+priv fn crlf_at(rx: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < rx.len() {
+        if rx[i] == '\r' && rx[i + 1] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Decodes what `rx` holds from `at` on, moving `at` past what was used.
+pub fn read_chunks(rx: [u8], mut at: u64, mut st: ChunkState, mut out: std.bytes.Bytes, max: u64) -> ChunkStep {
+    loop {
+        match st {
+            .Size => {
+                let .Some(eol) = crlf_at(rx, at) else { return if rx.len() - at > 1024 { .Bad } else { .More } }
+                let n: u64 = 0
+                let digits: u64 = 0
+                let i = at
+                while i < eol {
+                    let c = rx[i]
+                    let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+                    if d == 255 { break }
+                    digits += 1
+                    if digits > 12 { return .TooLarge }
+                    n = n * 16 + d.to_u64()
+                    i += 1
+                }
+                if digits == 0 || (i < eol && rx[i] != ';') { return .Bad }
+                at = eol + 2
+                if n > max || out.len() + n > max { return .TooLarge }
+                st = if n == 0 { .Trailer } else { .Data { left: n } }
+            }
+            .Data { left } => {
+                let have = rx.len() - at
+                if have == 0 { return .More }
+                let n = if have < left { have } else { left }
+                out.push_bytes(rx[at..at + n])
+                at += n
+                if n < left { st = .Data { left: left - n }; return .More }
+                st = .DataEnd
+            }
+            .DataEnd => {
+                if rx.len() - at < 2 { return .More }
+                if rx[at] != '\r' || rx[at + 1] != '\n' { return .Bad }
+                at += 2
+                st = .Size
+            }
+            .Trailer => {
+                let .Some(eol) = crlf_at(rx, at) else { return if rx.len() - at > 8192 { .Bad } else { .More } }
+                let empty = eol == at
+                at = eol + 2
+                if empty { st = .Done }
+            }
+            .Done => return .Done
+        }
+    }
+}
+
+pub fn reason(status: u16) -> str {
+    match status {
+        200 => "OK", 204 => "No Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found"
+        405 => "Method Not Allowed", 408 => "Request Timeout", 409 => "Conflict", 411 => "Length Required", 413 => "Content Too Large"
+        415 => "Unsupported Media Type", 417 => "Expectation Failed", 421 => "Misdirected Request", 422 => "Unprocessable Content"
+        429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error"
+        501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable", 504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        _ => "Unknown"
+    }
+}
+
+/// Everything in a response but its body. `extra` lines are complete, each with its CRLF.
+pub fn push_head(mut tx: std.bytes.Bytes, status: u16, content_type: str, length: u64, extra: str, close: bool) {
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(status.to_u64())
+    tx.push_str(" ${reason(status)}\r\n")
+    if content_type.len() > 0 { tx.push_str("Content-Type: $content_type\r\n") }
+    tx.push_str("Content-Length: $length\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n")
+    tx.push_str(extra)
+    if close { tx.push_str("Connection: close\r\n") }
+    tx.push_str("\r\n")
+}
+
+/// `s` as a header value: printable ASCII as it is, everything else percent-encoded, so nothing a page
+/// controls can end the line.
+pub fn header_safe(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in octets(s) {
+        if out.len() > 4096 { break }
+        if c > ' ' && c < 127 { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,18 @@
+#!/bin/bash
+# Test the Docker build from a checkout, then use its exact executable for
+# all ten jobs. No host browser installation or real credentials needed.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+image="bb-docs-jobs:run-$$"
+cleanup() {
+  timeout 15 docker image rm "$image" >/dev/null 2>&1 || :
+  rm -rf "$work"
+}
+trap cleanup EXIT
+timeout 1800 docker build --progress=plain -f packaging/source.Dockerfile -t "$image" .
+timeout 20 docker run --rm --network none "$image" doctor
+timeout 30 docker run --rm --network none --entrypoint cat "$image" \
+  /usr/local/bin/blood-browser >"$work/blood-browser"
+chmod 700 "$work/blood-browser"
+timeout 200 node tests/docs/jobs.mjs --bin "$work/blood-browser" --image "$image"

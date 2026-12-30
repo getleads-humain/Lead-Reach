@@ -1,0 +1,192 @@
+/// `cookieStore`: https://cookiestore.spec.whatwg.org/. It reads and writes what `document.cookie` does, so what
+/// the server marked HttpOnly stays unseen, and only the name and the value of a cookie are known.
+namespace web
+
+pub fn Window_cookie_store(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_COOKIE_STORE) }
+pub fn ServiceWorkerGlobalScope_cookie_store(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_COOKIE_STORE) }
+priv fn check_cookie_origin(mut rt: js.Runtime, method: str) fails { js.Throw } {
+    if rt.host.view.opaque_origin { fail win_error(mut rt, "SecurityError", "Failed to execute '$method' on 'CookieStore': Access to the CookieStore API is denied in this context.") }
+}
+
+/// The parts of `a=1; b=2`. A cookie without `=` has no name.
+priv fn cookie_pairs(line: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in line.split(";") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let at = p.find("=") ?? p.len()
+        if at < p.len() { out.push((base.own(p[..at]), base.own(p[at + 1..]))) } else { out.push(("", base.own(p))) }
+    }
+    out
+}
+priv fn cookie_item(mut rt: js.Runtime, name: str, value: Option<str>) -> js.Value {
+    let o = rt.new_object()
+    win_text(mut rt, o, "name", name)
+    if value is .Some(v) { win_text(mut rt, o, "value", v) }
+    o
+}
+priv fn seen_cookies(mut rt: js.Runtime) -> Vec<(str, str)> {
+    if rt.host.tools.no_cookies { return [] }
+    cookie_pairs(cookies(mut rt.host, ""))
+}
+priv fn check_cookie_url(mut rt: js.Runtime, options: CookieStoreGetOptions, method: str) fails { js.Throw } {
+    check_cookie_origin(mut rt, method)?
+    if options.name.is_none() && options.url.is_none() && method == "get" { fail rt.type_error("CookieStoreGetOptions must not be empty") }
+    if options.url is .Some(u) {
+        let to = rt.host.resolve(u) ?? ""
+        if strip_fragment(to) != strip_fragment(rt.host.doc.url) { fail rt.type_error("URL must match the document URL") }
+    }
+}
+priv fn find_cookies(mut rt: js.Runtime, name: Option<str>, all: bool) -> js.Value {
+    let out: Vec<js.Value> = []
+    for c in seen_cookies(mut rt) {
+        if name is .Some(n) { if c.0 != n { continue } }
+        out.push(cookie_item(mut rt, c.0, .Some(c.1.clone())))
+        if !all { break }
+    }
+    let v = if all { rt.new_array(out) } else if out.is_empty() { js.NULL } else { out[0] }
+    let p = rt.new_promise()
+    rt.resolve(p, v)
+    p
+}
+pub fn CookieStore_get(mut rt: js.Runtime, name: str) -> js.Value fails { js.Throw } { check_cookie_origin(mut rt, "get")?; find_cookies(mut rt, .Some(base.own(name.trim())), false) }
+priv fn cookie_name(o: CookieStoreGetOptions) -> Option<str> { if o.name is .Some(n) { .Some(base.own(n.trim())) } else { .None } }
+pub fn CookieStore_get_2(mut rt: js.Runtime, options: CookieStoreGetOptions) -> js.Value fails { js.Throw } {
+    check_cookie_url(mut rt, options, "get")?
+    find_cookies(mut rt, cookie_name(options), false)
+}
+pub fn CookieStore_get_all(mut rt: js.Runtime, name: str) -> js.Value fails { js.Throw } { check_cookie_origin(mut rt, "getAll")?; find_cookies(mut rt, .Some(base.own(name.trim())), true) }
+pub fn CookieStore_get_all_2(mut rt: js.Runtime, options: CookieStoreGetOptions) -> js.Value fails { js.Throw } {
+    check_cookie_url(mut rt, options, "getAll")?
+    find_cookies(mut rt, cookie_name(options), true)
+}
+
+/// What a cookie's name or value can't hold.
+priv fn odd_cookie_text(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ';' || b < 32 && b != 9 || b == 127 { return true }
+    }
+    false
+}
+priv fn write_cookie(mut rt: js.Runtime, c: CookieInit, gone: bool) -> js.Value fails { js.Throw } {
+    check_cookie_origin(mut rt, if gone { "delete" } else { "set" })?
+    let name = c.name.trim()
+    let value = c.value.trim()
+    if c.max_age.is_some() && c.expires.is_some() { fail rt.type_error("Cookie expiration can be given by either 'maxAge' or 'expires', not both.") }
+    if odd_cookie_text(name) || odd_cookie_text(value) { fail rt.type_error("Cookie was malformed and could not be stored, due to problem(s) while parsing.") }
+    if name.contains("=") { fail rt.type_error("Cookie name cannot contain '='") }
+    if name.is_empty() && value.contains("=") { fail rt.type_error("Cookie value cannot contain '=' if the name is empty") }
+    if name.is_empty() && value.is_empty() && !gone { fail rt.type_error("Cookie name and value both cannot be empty") }
+    // A cookie with neither is no cookie, not even one to forget.
+    let line = if gone && name.is_empty() { "=x" } else { "$name=$value" }
+    let low = lower(name)
+    if low.starts_with("__http-") || low.starts_with("__host-http-") { fail rt.type_error("Cookies with \"__Http-\" or \"__Host-Http-\" prefix can only be set by a response.") }
+    if c.domain is .Some(d) {
+        if d.starts_with(".") { fail rt.type_error("Cookie domain cannot start with \".\"") }
+        if low.starts_with("__host-") { fail rt.type_error("Cookies with \"__Host-\" prefix cannot have a domain") }
+        let host = location_field(rt.host.doc.url, "hostname")
+        if host != d && !host.ends_with(".$d") || odd_cookie_text(d) { fail rt.type_error("Cookie domain must domain-match current host") }
+        line.push("; Domain=$d")
+    }
+    if !c.path.starts_with("/") { fail rt.type_error("Cookie path must start with \"/\"") }
+    if odd_cookie_text(c.path) { fail rt.type_error("Cookie was malformed and could not be stored, due to problem(s) while parsing.") }
+    if low.starts_with("__host-") && c.path != "/" { fail rt.type_error("Cookies with \"__Host-\" prefix cannot have a non-\"/\" path") }
+    line.push("; Path=${c.path}")
+    if gone { line.push("; Max-Age=0") }
+    else if c.max_age is .Some(s) { line.push("; Max-Age=$s") }
+    else if c.expires is .Some(at) {
+        let left = (at - Performance_time_origin(rt) - Performance_now(rt)) / 1000.0
+        line.push("; Max-Age=${if left > 0.0 { std.f64.ceil(std.num.min(left, 1.0e10)).to_i64() } else { 0i64 }}")
+    }
+    line.push(match c.same_site { .Strict => "; SameSite=Strict", .Lax => "; SameSite=Lax", .None => "; SameSite=None" })
+    if rt.host.doc.url.starts_with("https:") { line.push("; Secure") }
+    if c.partitioned { line.push("; Partitioned") }
+    let before = seen_cookies(mut rt)
+    Document_set_cookie(mut rt, line)?
+    // The same text with another lifetime or reach is a change too.
+    let about = "${c.domain ?? ""} ${c.path} ${c.expires ?? 0.0} ${c.max_age ?? 0i64} ${c.same_site.text()} ${c.partitioned}"
+    let known = rt.host.platform.realm.cookie_notes.get(name) ?? ""
+    let same = before.any({ x => x.0 == name && x.1 == value })
+    rt.host.platform.realm.cookie_notes.insert(base.own(name), about.clone())
+    if !gone && same && known != about {
+        let item = cookie_item(mut rt, name, .Some(base.own(value)))
+        let store = win_object(mut rt, CLS_COOKIE_STORE)
+        tell_cookies(mut rt, store, [item], [])
+    }
+    // After the event about it.
+    let p = rt.new_promise()
+    win_job(mut rt, 31, [p], 0)
+    p
+}
+pub fn CookieStore_set(mut rt: js.Runtime, name: str, value: str) -> js.Value fails { js.Throw } { write_cookie(mut rt, CookieInit { name: base.own(name), value: base.own(value) }, false)? }
+pub fn CookieStore_set_2(mut rt: js.Runtime, options: CookieInit) -> js.Value fails { js.Throw } { write_cookie(mut rt, options, false)? }
+pub fn CookieStore_delete(mut rt: js.Runtime, name: str) -> js.Value fails { js.Throw } { write_cookie(mut rt, CookieInit { name: base.own(name), value: "" }, true)? }
+pub fn CookieStore_delete_2(mut rt: js.Runtime, options: CookieStoreDeleteOptions) -> js.Value fails { js.Throw } {
+    write_cookie(mut rt, CookieInit { name: options.name.clone(), value: "", domain: options.domain.clone(), path: options.path.clone(), partitioned: options.partitioned }, true)?
+}
+
+/// Whether a script of any world asked for `cookieStore`: the worlds share its listeners, and any of
+/// them may have run last.
+priv fn cookies_heard(rt: js.Runtime) -> bool {
+    if rt.host.bindings.singletons.lookup(CLS_COOKIE_STORE).is_some() { return true }
+    for i in 0..rt.host.bindings.parked.len() { if rt.host.bindings.parked[i].singletons.lookup(CLS_COOKIE_STORE).is_some() { return true } }
+    false
+}
+
+/// Tell `cookieStore` what a script changed. What a response sets isn't noticed here.
+priv fn cookies_changed(mut rt: js.Runtime, store: js.Value, before: str, after: str) {
+    if before == after { return }
+    let old = cookie_pairs(before)
+    let new = cookie_pairs(after)
+    let changed: Vec<js.Value> = []
+    let deleted: Vec<js.Value> = []
+    for c in new { if !old.contains(c) { changed.push(cookie_item(mut rt, c.0, .Some(c.1.clone()))) } }
+    for c in old { if !new.any({ x => x.0 == c.0 }) { deleted.push(cookie_item(mut rt, c.0, .None)) } }
+    if changed.is_empty() && deleted.is_empty() { return }
+    tell_cookies(mut rt, store, move changed, move deleted)
+}
+/// Exchange all cookies for these, as automation does. Pages that listen on `cookieStore` hear what changed for them.
+pub fn Page.load_cookies(mut p: Page, move list: Vec<net.Cookie>) {
+    let heard: Vec<(u32, str)> = []
+    for doc in 0u32..p.host.documents() {
+        let ix = frame_view(p.host, doc).scripts.realm
+        if ix == NO_SLOT || ix >= p.runtimes.len_linear() || frame_view(p.host, doc).retired { continue }
+        let h = p.open_heap(doc) ?? continue
+        if cookies_heard(p.runtimes[h.ix]) {
+            let before = cookies(mut p.runtimes[h.ix].host, "")
+            heard.push((doc, before))
+        }
+        p.close_heap(h)
+    }
+    p.host.io.send(.ClearCookies)
+    p.host.io.send(.LoadCookies(move list))
+    for x in heard {
+        let h = p.open_heap(x.0) ?? continue
+        let after = cookies(mut p.runtimes[h.ix].host, "")
+        let store = win_object(mut p.runtimes[h.ix], CLS_COOKIE_STORE)
+        cookies_changed(mut p.runtimes[h.ix], store, x.1, after)
+        p.close_heap(h)
+    }
+}
+priv fn tell_cookies(mut rt: js.Runtime, store: js.Value, move changed: Vec<js.Value>, move deleted: Vec<js.Value>) {
+    let a = web.bind.array(mut rt, move changed, true)
+    let b = web.bind.array(mut rt, move deleted, true)
+    let h = new_event(mut rt, CLS_COOKIE_CHANGE_EVENT, "change", EventInit {})
+    event_field(mut rt, h, "changed", a)
+    event_field(mut rt, h, "deleted", b)
+    let event = wrap_event(mut rt, h)
+    win_job(mut rt, 27, [store, event], 0)
+}
+pub fn CookieChangeEvent_new(mut rt: js.Runtime, name: str, init: CookieChangeEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_COOKIE_CHANGE_EVENT, name, init.base)
+    for pair in [("changed", init.changed.clone()), ("deleted", init.deleted.clone())] {
+        let items: Vec<js.Value> = []
+        for c in pair.1 ?? [] { items.push(cookie_item(mut rt, c.name ?? "", c.value.clone())) }
+        let list = web.bind.array(mut rt, move items, true)
+        event_field(mut rt, h, pair.0, list)
+    }
+    h
+}
+pub fn CookieChangeEvent_changed(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "changed", js.NULL) }
+pub fn CookieChangeEvent_deleted(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "deleted", js.NULL) }

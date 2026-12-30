@@ -1,0 +1,19 @@
+namespace fonts
+
+/// OS/2 average character width and the face's ink span, in CSS px.
+/// Text fields reserve a wide final glyph; neither measure is the
+/// advance of '0'. Missing files and incomplete metrics use UA defaults.
+pub fn FontDb.field_metrics(mut db: FontDb, id: FaceId, size: f32) -> Option<(f32,f32)> {
+    if !db_ready(mut db,id) { return .None }
+    let face = db.faces[id.ix]
+    // The last-resort subset has artificially cropped metrics.
+    if db.last_resort == .Some(face.entry) { return .None }
+    let t = face.font.tabs
+    if t.os2.len < 4 || t.head.len < 44 || face.font.upem == 0 { return .None }
+    let bytes = db.files[face.file].data.view_of()
+    let avg = rdi16(bytes,t.os2.at+2)
+    let span = rdi16(bytes,t.head.at+40) - rdi16(bytes,t.head.at+36)
+    if avg <= 0 || span <= 0 { return .None }
+    let scale = size * face.size_adjust / face.font.upem.to_f32()
+    .Some((avg.to_f32()*scale,span.to_f32()*scale))
+}

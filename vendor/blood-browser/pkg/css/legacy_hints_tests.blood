@@ -1,0 +1,143 @@
+namespace css
+
+test "legacy font sizes and list types participate in cascade and style sharing" {
+    let d = dom.Document.new()
+    let ol = d.create_element("ol")
+    let a = d.create_element("font")
+    let b = d.create_element("font")
+    d.append(d.root, ol)
+    d.append(ol, a)
+    d.append(ol, b)
+    d.set_attr(ol, base.atom.TYPE, "I")
+    d.set_attr(a, base.atom.SIZE, "-1")
+    d.set_attr(b, base.atom.SIZE, "+2")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.texts[s.pool[s.of_node[ol.ix]].text].list_type is .UpperRoman
+    assert s.texts[s.pool[s.of_node[a.ix]].text].size == 13.0
+    assert s.texts[s.pool[s.of_node[b.ix]].text].size == 24.0
+    assert legacy_font_size("-99999999999999999999999999") == 10
+}
+
+test "body margin dimensions and image spacing yield to author rules" {
+    let d = dom.Document.new()
+    let body = d.create_element("body")
+    let img = d.create_element("img")
+    d.append(d.root, body)
+    d.append(body, img)
+    d.set_attr(body, base.atom.MARGINWIDTH, "0")
+    d.set_attr(img, base.atom.ALIGN, "right")
+    d.set_attr(img, base.atom.HSPACE, "7")
+    d.set_attr(img, base.atom.STYLE, "margin-left:3px")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.pool[s.of_node[body.ix]].margin[3] == LenAuto.Len(.Px(0.0))
+    let box = s.pool[s.of_node[img.ix]]
+    assert box.float is .Right
+    assert box.margin[1] == LenAuto.Len(.Px(7.0))
+    assert box.margin[3] == LenAuto.Len(.Px(3.0))
+}
+test "full quirks resets a table's inherited font size but not explicit author values" {
+    let d = dom.Document.new()
+    let font = d.create_element("font")
+    let table = d.create_element("table")
+    d.append(d.root, font)
+    d.append(font, table)
+    d.set_attr(font, base.atom.SIZE, "5")
+    d.quirks = .Yes
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.texts[s.pool[s.of_node[table.ix]].text].size == 16.0
+    d.set_attr(table, base.atom.STYLE, "font-size:inherit")
+    s = e.style_all(mut d)
+    assert s.texts[s.pool[s.of_node[table.ix]].text].size == 24.0
+}
+
+test "full quirks includes text input borders in the specified width" {
+    let d = dom.Document.new()
+    let x = d.create_element("input")
+    d.append(d.root, x)
+    let e = Engine.new(Media {})
+    d.quirks = .Yes
+    let s = e.style_all(mut d)
+    assert s.pool[s.of_node[x.ix]].box_sizing is .BorderBox
+    d.quirks = .Limited
+    s = e.style_all(mut d)
+    assert s.pool[s.of_node[x.ix]].box_sizing is .ContentBox
+}
+
+test "HR size includes borders, and legacy background images resolve against the document" {
+    let d = dom.Document.new()
+    d.url = "https://example.test/a/page"
+    let body = d.create_element("body")
+    let hr = d.create_element("hr")
+    let pre = d.create_element("pre")
+    d.append(d.root, body)
+    d.append(body, hr)
+    d.append(body, pre)
+    d.set_attr(body, base.atom.BACKGROUND, "tile.png")
+    d.set_attr(hr, base.atom.SIZE, "8")
+    d.set_attr(hr, base.atom.ALIGN, "left")
+    d.set_attr(hr, base.atom.NOSHADE, "")
+    d.set_attr(pre, base.atom.WIDTH, "40")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    let b = s.pool[s.of_node[hr.ix]]
+    assert b.height == Dim.Len(.Px(6.0))
+    assert b.margin[3] == LenAuto.Len(.Px(0.0))
+    assert b.border[0].style is .Solid
+    assert s.pool[s.of_node[pre.ix]].width is .Auto
+    assert s.pool[s.of_node[body.ix]].bg_layers[0].image is .Url(u) && u == "https://example.test/a/tile.png"
+}
+
+test "table cells pick up row valign unless overridden" {
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    let section = d.create_element("tbody")
+    let row = d.create_element("tr")
+    let cell = d.create_element("td")
+    let other = d.create_element("td")
+    d.append(d.root, table)
+    d.append(table, section)
+    d.append(section, row)
+    d.append(row, cell)
+    d.append(row, other)
+    d.set_attr(row, base.atom.VALIGN, "top")
+    d.set_attr(other, base.atom.STYLE, "vertical-align:bottom")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.pool[s.of_node[section.ix]].vertical_align is .Middle
+    assert s.pool[s.of_node[cell.ix]].vertical_align is .Top
+    assert s.pool[s.of_node[other.ix]].vertical_align is .Bottom
+}
+
+test "a row directly in its table centres its cells, as one in a section does" {
+    // Scripts and XHTML make such rows: only the HTML parser adds the tbody.
+    let d = dom.Document.new()
+    let table = d.create_element("table")
+    let row = d.create_element("tr")
+    let cell = d.create_element("td")
+    d.append(d.root, table)
+    d.append(table, row)
+    d.append(row, cell)
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.pool[s.of_node[row.ix]].vertical_align is .Middle
+    assert s.pool[s.of_node[cell.ix]].vertical_align is .Middle
+}
+
+test "inline frames have an inset border unless suppressed, and authors can restyle it" {
+    let d = dom.Document.new()
+    let node = d.create_element("iframe")
+    d.append(d.root,node)
+    let e = Engine.new(Media {})
+    let a = e.style_all(mut d)
+    let edge = a.pool[a.of_node[node.ix]].border[0]
+    assert edge.style is .Inset && edge.width == 2.0 && edge.color.r == 238
+    d.set_attr(node,base.atom.FRAMEBORDER,"0")
+    let b = e.style_all(mut d)
+    assert b.pool[b.of_node[node.ix]].border[0].width == 0.0
+    d.set_attr(node,base.atom.STYLE,"border:4px solid")
+    let c = e.style_all(mut d)
+    assert c.pool[c.of_node[node.ix]].border[0].width == 4.0
+}

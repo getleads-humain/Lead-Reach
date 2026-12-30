@@ -1,0 +1,217 @@
+/// Flatten the COLR paint graph to a bounded display list. Coordinates are ems, y up,
+/// like outline(). A Clip or Transform pushes state, Pop restores it. A composite
+/// draws its backdrop, then Source starts the source layer, then End blends the two.
+namespace fonts
+
+pub enum ColorOp {
+    Clip(u32)
+    Box(base.Rect)
+    Transform(base.Affine)
+    Pop
+    Solid(base.Color)
+    /// 4: linear x0 y0 x1 y1 x2 y2; 6: radial x0 y0 r0 x1 y1 r1;
+    /// 8: sweep cx cy start end (radians counterclockwise).
+    Gradient { kind: u32, coords: [f32; 6], stops: Vec<raster.Stop>, spread: raster.Spread }
+    Begin
+    Source
+    /// OpenType CompositeMode number, including CLEAR and SRC.
+    End(u32)
+}
+
+@derive(Copy)
+priv struct Palette { index: u32, current: base.Color, scale: f32 }
+
+priv fn palette_color(d: [u8], t: Tab, pal: Palette, index: u32, alpha: f32) -> base.Color {
+    let c = pal.current
+    if index != 65535 {
+        if !has(t) || index >= rd16(d, t.at + 2) { return base.TRANSPARENT }
+        let i: u64 = if pal.index < rd16(d, t.at + 4) { pal.index.to_u64() } else { 0 }
+        let j = off16(d, t.at + 12 + i * 2) + index.to_u64()
+        if j >= off16(d, t.at + 6) { return base.TRANSPARENT }
+        let r = t.at + off32(d, t.at + 8) + j * 4
+        c = base.Color { r: rd8(d, r + 2).to_u8(), g: rd8(d, r + 1).to_u8(), b: rd8(d, r).to_u8(), a: rd8(d, r + 3).to_u8() }
+    }
+    c.a = std.f32.round(c.a.to_f32() * std.f32.min(1.0, alpha)).to_u8()
+    c
+}
+
+priv fn color_record(d: [u8], start: u64, count: u64, glyph: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = start + 6 * mid
+        let g = rd16(d, r)
+        if g < glyph { lo = mid + 1 } else if g > glyph { hi = mid } else { return r }
+    }
+    0
+}
+
+priv fn paint_for(d: [u8], a: u64, glyph: u32) -> u64 {
+    let list = a + off32(d, a + 14)
+    if list == a { return 0 }
+    let r = color_record(d, list + 4, off32(d, list), glyph)
+    if r == 0 { 0 } else { list + off32(d, r + 2) }
+}
+
+/// Empty when the glyph has no color outline. Palette zero is the default.
+pub fn FontDb.color_ops(mut db: FontDb, id: FaceId, glyph: u32, palette: u32, foreground: base.Color) -> Vec<ColorOp> {
+    let ops: Vec<ColorOp> = []
+    if !db_ready(mut db, id) { return ops }
+    let face = db.faces[id.ix]
+    let f = face.font
+    let t = f.tabs.colr
+    if !has(t) || glyph >= f.n_glyphs { return ops }
+    let pal = Palette { index: palette, current: foreground, scale: face.size_adjust / f.upem.to_f32() }
+    let d = db.files[face.file].data.view_of()
+    let a = t.at
+    if rd16(d, a) == 1 {
+        let root = paint_for(d, a, glyph)
+        if root != 0 {
+            let fuel: u64 = 4096
+            let clipped = color_box(d, f, glyph, pal.scale, mut ops)
+            walk_paint(d, f, pal, root, 0, mut fuel, mut ops)
+            if clipped { ops.push(.Pop) }
+            return ops
+        }
+    }
+    let r = color_record(d, a + off32(d, a + 4), off16(d, a + 2), glyph)
+    if r != 0 {
+        let first = off16(d, r + 2)
+        let n = off16(d, r + 4)
+        if first + n > off16(d, a + 12) || n > 4096 { return ops }
+        for i in first..first + n {
+            let layer = a + off32(d, a + 8) + 4 * i
+            ops.push(.Clip(rd16(d, layer)))
+            ops.push(.Solid(palette_color(d, f.tabs.cpal, pal, rd16(d, layer + 2), 1.0)))
+            ops.push(.Pop)
+        }
+    }
+    ops
+}
+
+priv fn col_delta(d: [u8], f: Font, var_at: u64, i: u32) -> f32 {
+    if var_at == 0 || !f.varied { return 0.0 }
+    let first = rd32(d, var_at)
+    if first == 0xFFFFFFFF { return 0.0 }
+    let a = f.tabs.colr.at
+    let map = off32(d, a + 26)
+    let (outer, inner) = delta_index(d, if map == 0 { 0 } else { a + map }, first.wrapping_add(i))
+    item_delta(d, f, a + off32(d, a + 30), outer, inner)
+}
+
+priv fn color_box(d: [u8], f: Font, g: u32, k: f32, mut ops: Vec<ColorOp>) -> bool {
+    let a = f.tabs.colr.at
+    let list = a + off32(d, a + 22)
+    if list == a { return false }
+    for i in 0..std.num.min(off32(d, list + 1), 65536) {
+        let r = list + 5 + 7 * i
+        if g < rd16(d, r) || g > rd16(d, r + 2) { continue }
+        let q = list + rd24(d, r + 4).to_u64()
+        let v: u64 = if rd8(d, q) == 2 { q + 9 } else { 0 }
+        let x = k * (rdi16(d, q + 1).to_f32() + col_delta(d, f, v, 0))
+        let y = k * (rdi16(d, q + 3).to_f32() + col_delta(d, f, v, 1))
+        let w = k * (rdi16(d, q + 5).to_f32() + col_delta(d, f, v, 2)) - x
+        let h = k * (rdi16(d, q + 7).to_f32() + col_delta(d, f, v, 3)) - y
+        ops.push(.Box(base.Rect { x, y, w, h }))
+        return true
+    }
+    false
+}
+
+priv fn walk_paint(d: [u8], f: Font, pal: Palette, p: u64, depth: u32, mut fuel: u64, mut ops: Vec<ColorOp>) {
+    let t = f.tabs.colr
+    if fuel == 0 || depth >= 32 || p < t.at || p >= t.at + t.len { return }
+    fuel -= 1
+    let op = rd8(d, p)
+    let next = p + rd24(d, p + 1).to_u64()
+    let a = t.at
+    if op == 1 {
+        let list = a + off32(d, a + 18)
+        let first = off32(d, p + 2)
+        for i in first..first + rd8(d, p + 1).to_u64() {
+            if i >= off32(d, list) || fuel == 0 { break }
+            walk_paint(d, f, pal, list + off32(d, list + 4 + 4 * i), depth + 1, mut fuel, mut ops)
+        }
+    } else if op == 2 || op == 3 {
+        let alpha = rd_f2dot14(d, p + 3) + col_delta(d, f, if op == 3 { p + 5 } else { 0 }, 0) / 16384.0
+        ops.push(.Solid(palette_color(d, f.tabs.cpal, pal, rd16(d, p + 1), alpha)))
+    } else if op >= 4 && op <= 9 {
+        let line = next
+        let spread: raster.Spread = match rd8(d, line) { 1 => .Repeat, 2 => .Reflect, _ => .Pad }
+        let kind = op & 254
+        let variable = op != kind
+        let n: u64 = if kind == 8 { 4 } else { 6 }
+        let var_at: u64 = if variable { p + 4 + n * 2 } else { 0 }
+        let coords: [f32; 6] = [0.0,0.0,0.0,0.0,0.0,0.0]
+        for j in 0..n {
+            let q = p + 4 + 2 * j
+            let x = if kind == 6 && j % 3 == 2 { rd16(d, q).to_f32() } else { rdi16(d, q).to_f32() }
+            x += col_delta(d, f, var_at, j.to_u32())
+            coords[j] = if kind == 8 && j >= 2 { (1.0 + x / 16384.0) * 3.14159265 } else { x * pal.scale }
+        }
+        let stops: Vec<raster.Stop> = []
+        for i in 0..off16(d, line + 1) {
+            if fuel == 0 { break }
+            fuel -= 1
+            let r = line + 3 + i * (if variable { 10 } else { 6 })
+            let v: u64 = if variable { r + 6 } else { 0 }
+            let at = rd_f2dot14(d, r) + col_delta(d, f, v, 0) / 16384.0
+            let alpha = rd_f2dot14(d, r + 4) + col_delta(d, f, v, 1) / 16384.0
+            stops.push(raster.Stop { at, color: palette_color(d, f.tabs.cpal, pal, rd16(d, r + 2), alpha) })
+        }
+        ops.push(.Gradient { kind, coords, stops: move stops, spread })
+    } else if op == 11 {
+        walk_paint(d, f, pal, paint_for(d, a, rd16(d, p + 1)), depth + 1, mut fuel, mut ops)
+    } else if op == 10 || (op >= 12 && op < 32) {
+        if op == 10 { ops.push(.Clip(rd16(d, p + 4))) }
+        else { ops.push(.Transform(paint_matrix(d, f, p, op, pal.scale))) }
+        walk_paint(d, f, pal, next, depth + 1, mut fuel, mut ops)
+        ops.push(.Pop)
+    } else if op == 32 {
+        ops.push(.Begin)
+        walk_paint(d, f, pal, p + rd24(d, p + 5).to_u64(), depth + 1, mut fuel, mut ops)
+        ops.push(.Source)
+        walk_paint(d, f, pal, next, depth + 1, mut fuel, mut ops)
+        ops.push(.End(rd8(d, p + 4)))
+    }
+}
+
+priv fn paint_matrix(d: [u8], f: Font, p: u64, op: u32, k: f32) -> base.Affine {
+    let kind = op & 254
+    let at = p + 4
+    let v: [f32; 6] = [0.0,0.0,0.0,0.0,0.0,0.0]
+    if kind == 12 {
+        at = p + rd24(d, at).to_u64()
+        for i in 0..6 {
+            v[i] = rd_fixed(d, at + i * 4) + col_delta(d, f, if op == 13 { at + 24 } else { 0 }, i.to_u32()) / 65536.0
+        }
+        return base.Affine { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4] * k, f: v[5] * k }
+    }
+    let n: u64 = match kind { 18 | 30 => 4, 22 | 26 => 3, 20 | 24 => 1, _ => 2 }
+    for i in 0..n {
+        v[i] = rdi16(d, at + i * 2).to_f32() + col_delta(d, f, if op != kind { at + n * 2 } else { 0 }, i.to_u32())
+    }
+    let m = base.IDENTITY
+    if kind == 14 { m.e = v[0] * k; m.f = v[1] * k; return m }
+    let x = v[0] / 16384.0
+    if kind < 24 {
+        m.a = x
+        m.d = if kind < 20 { v[1] / 16384.0 } else { x }
+    } else {
+        let (s, c) = (x * 3.14159265).sin_cos()
+        if kind < 28 { m.a = c; m.b = s; m.c = 0.0 - s; m.d = c }
+        else {
+            let (s2, c2) = (v[1] * 3.14159265 / 16384.0).sin_cos()
+            if c != 0.0 { m.c = 0.0 - s / c }
+            if c2 != 0.0 { m.b = s2 / c2 }
+        }
+    }
+    if n > 2 {
+        let cx = v[n - 2] * k
+        let cy = v[n - 1] * k
+        m.e = cx - m.a * cx - m.c * cy
+        m.f = cy - m.b * cx - m.d * cy
+    }
+    m
+}

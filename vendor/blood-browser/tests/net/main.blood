@@ -1,0 +1,130 @@
+namespace netprobe
+
+priv fn body(bytes: [u8]) -> str {
+    if bytes.len() < 80 { std.bytes.to_str(bytes) ?? "binary" } else { "${bytes.len()} bytes" }
+}
+
+priv fn get(move h: net.Handle, urls: Vec<str>, action: str) -> str {
+    let report = ""
+    for url in urls {
+        if action == "ws" {
+            let id = h.fresh_id()
+            h.send(.WsOpen { inspect: false, id, url: url.clone(), protocols: ["echo", "test"], origin: "https://example.com" })
+        } else if action == "fonts" {
+            let id = h.fresh_id()
+            h.send(.ListFonts(id))
+        } else if action == "read" {
+            let id = h.fresh_id()
+            h.send(.ReadFile { id, path: url.clone() })
+        } else if action == "profile" {
+            let id = h.fresh_id()
+            h.send(.SaveCache { name: "test.idx", bytes: std.bytes.of_str("index") })
+            h.send(.LoadCache { id, name: "test.idx" })
+        } else if url.starts_with("cookie:") {
+            let id = h.fresh_id()
+            h.send(.Cookie { id, url: net.own(url[7..]), set: "script=yes", top: net.own(url[7..]) })
+        } else {
+            let req = net.Request { url: url.clone(), stream: action == "stream", dest: .Fetch }
+            if action == "cors" {
+                req.mode = .Cors
+                req.referrer = "https://example.com/"
+                req.method = "PUT"
+                req.headers.push(net.Header { name: "X-Test", value: "yes" })
+                req.body = std.bytes.of_str("body")
+            }
+            if action == "opaque" { req.referrer = "https://example.com/" }
+            if action == "site" { req.redirect = .Manual; req.dest = .Document; req.mode = .Navigate }
+            if action == "expect" {
+                req.method = "POST"
+                req.headers.push(net.Header { name: "Expect", value: "100-continue" })
+                req.body = std.bytes.of_str("upload")
+            }
+            if action == "head" { req.method = "HEAD" }
+            if action == "image" { req.dest = .Image }
+            let id = h.start(move req)
+            if action == "cancel" { h.send(.Cancel(id)) }
+        }
+        while true {
+            match move h.next(12_000_000_000) {
+                .None => { report.push("HUNG\n"); break }
+                .Some(.Head { head, .. }) => {
+                    if head.opaque { report.push("opaque ") }
+                    report.push("${head.protocol} ${head.status} ")
+                }
+                .Some(.Data { bytes, .. }) => report.push("data[${body(bytes)}]")
+                .Some(.Done { bytes, .. }) => {
+                    if action == "site" { report.push("${bytes.len()} bytes\n") } else { report.push("${body(bytes)}\n") }
+                    break
+                }
+                .Some(.Failed { kind, message, .. }) => { report.push("${std.text.show(kind).replace("ErrorKind.", "")}: $message\n"); break }
+                .Some(.Cookies { text, .. }) => { report.push("cookies $text\n"); break }
+                .Some(.Fonts { id, files, .. }) => { h.send(.FinishFonts(id)); report.push("fonts ${files.len()}\n"); break }
+                .Some(.WsOpened { id, protocol }) => {
+                    report.push("ws $protocol ")
+                    h.send(.WsSend { id, text: true, bytes: std.bytes.of_str("Hello") })
+                }
+                .Some(.WsMessage { id, bytes, .. }) => {
+                    report.push("${body(bytes)} ")
+                    h.send(.WsClose { id, code: 1000, reason: "" })
+                }
+                .Some(.WsClosed { code, .. }) => { report.push("$code\n"); break }
+                _ => {}
+            }
+        }
+    }
+    h.close()
+    report
+}
+
+priv fn batch(move h: net.Handle, url: str, count: u64) -> str {
+    let start = std.perf.now_ns()
+    let sent: u64 = 0
+    let done: u64 = 0
+    let h2: u64 = 0
+    let fail_count: u64 = 0
+    while done < count {
+        while sent < count && sent - done < 64 {
+            let _ = h.start(net.Request { url: url.clone(), cache: .NoStore })
+            sent += 1
+        }
+        match h.next(12000000000) {
+            .None => break
+            .Some(.Head { head, .. }) => { if head.protocol == "h2" { h2 += 1 } }
+            .Some(.Done { bytes, .. }) => { if body(bytes) != "Hello" { fail_count += 1 }; done += 1 }
+            .Some(.Failed { .. }) => { fail_count += 1; done += 1 }
+            _ => {}
+        }
+    }
+    let elapsed = std.perf.now_ns() - start
+    h.close()
+    "done=$done h2=$h2 failures=$fail_count elapsed_ns=$elapsed\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let urls = std.os.args()
+        let action = std.sys.Env.var("PROBE_ACTION") ?? ""
+        let count = std.num.parse_u64(std.sys.Env.var("PROBE_BATCH") ?? "0") ?? 0
+        let cfg = net.Config {
+            timeout_ms: std.num.parse_u64(std.sys.Env.var("PROBE_IDLE") ?? "5000") ?? 5000
+            connect_timeout_ms: std.num.parse_u64(std.sys.Env.var("PROBE_CONNECT") ?? "5000") ?? 5000, max_time_ms: 10000
+            allow_private: (std.sys.Env.var("PROBE_PUBLIC") ?? "") != "1"
+            insecure: (std.sys.Env.var("PROBE_INSECURE") ?? "") == "1"
+            cache_dir: std.sys.Env.var("PROBE_DISK") ?? ""
+            font_config: std.sys.Env.var("PROBE_FONT_CONFIG") ?? ""
+            profile_dir: std.sys.Env.var("PROBE_PROFILE") ?? ""
+            user_agent: std.sys.Env.var("PROBE_UA") ?? ""
+            max_body: std.num.parse_u64(std.sys.Env.var("PROBE_LIMIT") ?? "") ?? 67108864
+            block: if action == "image" { [.Image] } else { [] }
+            no_proxy: net.parse_no_proxy(std.sys.Env.var("PROBE_BYPASS") ?? "")
+            block_hosts: net.parse_no_proxy(std.sys.Env.var("PROBE_BLOCK") ?? "")
+        }
+        if std.sys.Env.var("PROBE_CA") is .Some(path) { cfg.ca_files.push(path.clone()) }
+        if std.sys.Env.var("PROBE_PROXY") is .Some(p) { cfg.proxy = (try net.parse_proxy(p)).ok() }
+        let r = net.with_io(cfg, { move h =>
+            if count > 0 && !urls.is_empty() { batch(move h, urls[0], count) } else { get(move h, urls, action) }
+        })
+        let _ = try std.sys.Stdio.write_out(r)
+        0
+    }
+}

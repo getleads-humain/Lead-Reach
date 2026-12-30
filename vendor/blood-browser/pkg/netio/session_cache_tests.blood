@@ -1,0 +1,120 @@
+namespace net
+
+test "session transfer preserves binary content and variants but is bounded" {
+    provide { std.sys.Host } {
+        let c = Cache.new(4_000_000, "")
+        let meta = Metadata { url: "https://example.test/a", reason: "OK", headers: [], vary: [Header { name: "cookie", value: "theme=dark" }], until: 12345, disk: false }
+        restore_entry(mut c, CacheKeep { meta: meta.clone(), bytes: [0, 127, 255] })
+        let huge = Metadata { url: "https://example.test/b", ..meta }
+        restore_entry(mut c, CacheKeep { meta: move huge, bytes: Vec.filled(600000, 1) })
+        let saved = snapshot_http(c)
+        assert !saved.is_empty() && saved.len() <= SESSION_LIMIT
+        let restored = Cache.new(4_000_000, "")
+        restore_http(mut restored, std.text.from_utf8(saved)?)
+        assert restored.count == 1 && restored.head != NONE
+        let .Some(entry) = restored.slots[restored.head.to_u64()].keep else { assert false; return }
+        assert entry.bytes == [0, 127, 255]
+        assert !matches_vary(entry.meta, [])
+        assert entry.meta.until == 12345
+    }
+}
+
+test "request hints reorder queued work but not the document" {
+    let low = Request { url: "https://example.test/x", dest: .Style, priority: .Low }
+    let high = Request { url: "https://example.test/y", dest: .Image, priority: .High }
+    assert request_rank(low) > request_rank(high)
+    assert request_rank(high) > request_rank(Request { url: "https://example.test/", dest: .Document })
+}
+
+test "debugger fulfillment retains only exposed script headers" {
+    let r = Request { url: "https://a.example/x", referrer: "https://b.example/y", mode: .Cors, credentials: .Include, dest: .Fetch }
+    let h = Head { url: r.url.clone(), protocol: "http/1.1", status: 200, status_text: "OK", redirected: false,
+        headers: [Header { name: "access-control-allow-origin", value: "https://b.example" }, Header { name: "set-cookie", value: "a=b" }, Header { name: "content-type", value: "text/plain" }] }
+    assert !inspector_filter(r, mut h)
+    h.headers.push(Header { name: "access-control-allow-credentials", value: "true" })
+    assert inspector_filter(r, mut h)
+    assert h.headers.len() == 1 && h.headers[0].name == "content-type"
+}
+
+test "HTTP cache URL index evicts oldest entries and keeps NVS slots consistent" {
+    provide { std.sys.Host } {
+        let c = Cache.new(1000, "")
+        let base = Metadata { url: "https://example.test/1?a=1", reason: "OK", headers: [Header { name: "no-vary-search", value: "params" }], vary: [], until: 99999, disk: false }
+        restore_entry(mut c, CacheKeep { meta: base.clone(), bytes: Vec.filled(100, 1u8) })
+        assert c.count == 1 && c.nvs_slots.len() == 1 && c.by_url.len() == 1
+        let second = Metadata { url: "https://example.test/2", headers: [], ..base.clone() }
+        restore_entry(mut c, CacheKeep { meta: second.clone(), bytes: Vec.filled(100, 2u8) })
+        assert c.count == 2 && c.nvs_slots.len() == 1 && c.by_url.len() == 2
+        // Saving a third entry forces eviction of the oldest (/1) and cleans up its NVS + URL index entries.
+        let third = Metadata { url: "https://example.test/3", headers: [], ..base }
+        restore_entry(mut c, CacheKeep { meta: third, bytes: Vec.filled(100, 3u8) })
+        assert c.count == 2 && c.nvs_slots.is_empty() && c.by_url.len() == 2
+        assert c.by_url.get_view("https://example.test/1?a=1").is_none()
+        assert c.by_url.get_view("https://example.test/2").is_some()
+        assert c.by_url.get_view("https://example.test/3").is_some()
+        // Updating /2 replaces it and moves it to the tail so /3 becomes oldest.
+        restore_entry(mut c, CacheKeep { meta: second, bytes: Vec.filled(100, 4u8) })
+        assert c.count == 2 && c.head != NONE && c.tail != NONE
+        let .Some(oldest) = c.slots[c.head.to_u64()].keep else { assert false; return }
+        let .Some(newest) = c.slots[c.tail.to_u64()].keep else { assert false; return }
+        assert oldest.meta.url == "https://example.test/3" && newest.meta.url == "https://example.test/2"
+    }
+}
+
+priv const LOOKUP_URL: str = "https://example.test/p?a=1"
+
+priv fn exact_response() -> CacheKeep {
+    let meta = Metadata { url: LOOKUP_URL, reason: "OK", headers: [], vary: [], until: 200, disk: false }
+    CacheKeep { meta: move meta, bytes: std.bytes.of_str("exact") }
+}
+
+priv fn nvs_response() -> CacheKeep {
+    let meta = Metadata { url: "https://example.test/p?a=2", reason: "OK", vary: [], until: 200, disk: false,
+        headers: [Header { name: "no-vary-search", value: "params" }] }
+    CacheKeep { meta: move meta, bytes: std.bytes.of_str("nvs") }
+}
+
+priv fn lookup_body(move older: CacheKeep, move newer: CacheKeep) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { std.Malformed, std.sys.IoError } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    defer events.release()
+    let sink = events.sink()
+    defer sink.release()
+    let boot: std.sync.Channel<Boot> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.close_drain(move boot, { move b => b.release() })
+    let io = io_open(Config {}, sink, boot)?
+    defer io.close()
+    io.unix = 100
+    let j = io.job_place(Job { req: Request { url: LOOKUP_URL }, url: std.url.parse(LOOKUP_URL)?, method: "GET", phase: .Waiting })
+    older.meta.partition = cache_partition(io, j.to_u64())
+    newer.meta.partition = older.meta.partition.clone()
+    restore_entry(mut io.cache, move older)
+    restore_entry(mut io.cache, move newer)
+    assert io.cache_try(j)
+    assert events.try_recv() is .Ok(.Head { head, .. }) && head.protocol == "cache"
+    let .Ok(.Done { bytes, .. }) = move events.try_recv() else { assert false; return [] }
+    bytes
+}
+
+test "HTTP cache chooses the most recently saved exact or No-Vary-Search response" {
+    provide { std.sys.Host } {
+        assert lookup_body(exact_response(), nvs_response())? == std.bytes.of_str("nvs")
+        assert lookup_body(nvs_response(), exact_response())? == std.bytes.of_str("exact")
+    }
+}
+
+test "HTTP cache skips newer Vary mismatches and stale No-Vary-Search responses" {
+    provide { std.sys.Host } {
+        let exact = exact_response()
+        exact.meta.vary = [Header { name: "cookie", value: "theme=dark" }]
+        assert lookup_body(nvs_response(), move exact)? == std.bytes.of_str("nvs")
+        let nvs = nvs_response()
+        nvs.meta.vary = [Header { name: "cookie", value: "theme=dark" }]
+        assert lookup_body(exact_response(), move nvs)? == std.bytes.of_str("exact")
+        // Only an exact URL can use a stale response for revalidation.
+        let stale = nvs_response()
+        stale.meta.until = 99
+        assert lookup_body(exact_response(), move stale)? == std.bytes.of_str("exact")
+    }
+}

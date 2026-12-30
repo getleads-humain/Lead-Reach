@@ -1,0 +1,59 @@
+namespace raster
+
+priv fn ref_backdrop(parent: Bitmap, pox: i32, poy: i32, ox: i32, oy: i32, dw: u32, dh: u32, r: base.Rect) -> Bitmap {
+    let dst = Bitmap.new(dw, dh)
+    let sw = parent.w.to_i32()
+    let sh = parent.h.to_i32()
+    let l = to_px((r.x + 0.5).floor())
+    let t = to_px((r.y + 0.5).floor())
+    let right = imax(l + 1, to_px((r.right() + 0.5).floor()))
+    let bottom = imax(t + 1, to_px((r.bottom() + 0.5).floor()))
+    for y in 0..dh.to_u64() {
+        let sy = mirror_pixel(oy + y.to_i32(), t, bottom) - poy
+        if sy < 0 || sy >= sh { continue }
+        let row = sy.to_u64() * parent.w.to_u64()
+        for x in 0..dw.to_u64() {
+            let sx = mirror_pixel(ox + x.to_i32(), l, right) - pox
+            if sx < 0 || sx >= sw { continue }
+            let pixel = std.bytes.load_u32_le(parent.px, (row + sx.to_u64()) * 4)
+            std.bytes.store_u32_le_slice(mut dst.px, (y * dw.to_u64() + x) * 4, pixel)
+        }
+    }
+    move dst
+}
+
+priv fn check_backdrop_case(parent: Bitmap, pox: i32, poy: i32, ox: i32, oy: i32, dw: u32, dh: u32, r: base.Rect) {
+    let expected = ref_backdrop(parent, pox, poy, ox, oy, dw, dh, r)
+    let c = Canvas.new(dw, dh)
+    c.ox = ox
+    c.oy = oy
+    c.layers.push(Layer {
+        bm: parent.clone(), half: [], ox: pox, oy: poy, drawn: Clip { x0: 0, y0: 0, x1: 0, y1: 0 },
+        states: 0, alpha: 255, blend: .SrcOver, filters: []
+    })
+    c.copy_backdrop(r)
+    assert c.bm.px == expected.px
+}
+
+test "copy_backdrop contiguous row fast path matches mirrored reference across edges and offsets" {
+    let parent = Bitmap.new(32, 18)
+    for y in 0..18u32 {
+        for x in 0..32u32 {
+            let off = (y.to_u64() * 32 + x.to_u64()) * 4
+            parent.px[off] = (x * 7).to_u8()
+            parent.px[off + 1] = (y * 13).to_u8()
+            parent.px[off + 2] = (x * 3 + y * 5).to_u8()
+            parent.px[off + 3] = 255
+        }
+    }
+    // 1. Full interior copy (no mirrored edges, skips xs allocation).
+    check_backdrop_case(parent, 0, 0, 4, 2, 16, 10, rect(0.0, 0.0, 32.0, 18.0))
+    // 2. Mirrored halo on both horizontal sides inside parent bounds.
+    check_backdrop_case(parent, 0, 0, 2, 1, 28, 16, rect(8.0, 4.0, 16.0, 10.0))
+    // 3. Layer extends past both parent edges with non-zero parent origin.
+    check_backdrop_case(parent, 5, 3, -4, 0, 48, 24, rect(8.0, 5.0, 24.0, 12.0))
+    // 4. Mirror domain wider than layer on left (disjoint interior span).
+    check_backdrop_case(parent, 0, 0, 0, 0, 10, 10, rect(20.0, 0.0, 8.0, 10.0))
+    // 5. Layer completely outside parent horizontally.
+    check_backdrop_case(parent, 100, 0, 0, 0, 12, 8, rect(0.0, 0.0, 40.0, 8.0))
+}

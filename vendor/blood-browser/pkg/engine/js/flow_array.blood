@@ -1,0 +1,262 @@
+/// Fuse consecutive private dense transforms. A marked wide GET is a
+/// regular property read on every miss. Only the compiler can establish
+/// that the input to the member call is a temporary, not a local which
+/// could escape. The last result is always a new, ordinary JS array.
+namespace js
+
+priv const FLOW_LINK: u32 = GET | 128 | (1 << 8)
+
+priv fn link_transform(mut b: Builder, f: u32, receiver: u32, key: u32) {
+    // All but the first link have an empty descriptor. The call
+    // verifier handles compact and wide closure numbers (6/9 words
+    // per link); only the wide GET carries the optional plan ID.
+    let plan = 0u32
+    let at = b.origin+b.code.len().to_u32()
+    if b.previous_link == NIL || (b.previous_link+6 != at && b.previous_link+9 != at) {
+        plan = b.kernel_base+b.kernels.len().to_u32()
+        if plan > 1024 { b.emit(GET,f,receiver,key); return }
+        b.kernels.push(Kernel { test_pc:at, heat:3 })
+    }
+    b.previous_link = at
+    b.code.push(FLOW_LINK | (plan<<16))
+    b.code.push(f)
+    b.code.push(receiver)
+    b.code.push(key)
+}
+
+/// Subsequent receivers would be fresh arrays with no own properties
+/// except indices and length. Resolve the actual method on the current
+/// Array.prototype every time, never an old closure, holder or address.
+priv fn transform_method(rt: Runtime, site: u32) -> u8 {
+    let key = rt.sites[site].key
+    if key.is_index() || key == js.sym.LENGTH { return 0 }
+    let p = rt.proto(P_ARRAY).ix()
+    if rt.heap[p] & HF_LAZY != 0 { return 0 }
+    let shape = rt.shape_of(p)
+    let i = rt.find_prop(shape,key)
+    if i == NIL { return 0 }
+    let prop = rt.prop_at(shape,i)
+    if prop.flags & ACCESSOR != 0 { return 0 }
+    let f = rt.val(rt.slot_at(p,shape,prop.slot))
+    if rt.class_of(f) != CLASS_NATIVE || rt.heap[f.ix()+2]>>40 != rt.realm.to_u64() { return 0 }
+    quick_number(rt,f)
+}
+
+/// The first callback's closure is already on the stack. For all
+/// subsequent stages only accept literal arrows in this frame, whose
+/// environment would be the same frame slot 1. No 'this', arguments,
+/// object access, user conversion, writes or escaped array parameters.
+priv fn transform_plan(rt: Runtime, frame: Frame, first: u32, cb: u32, dst: u32, method: u8) -> Kernel {
+    // Ordinary chains materialize the result. A limit descriptor is
+    // installed only after separately proving the terminal fold.
+    let k = Kernel { test_pc:first, heat:0, guard:cb, method:method.to_u32(), counter:NIL, limit:NIL }
+    let pc = first
+    let next = dst
+    let f = cb
+    let item = 2u32
+    let q = method
+    let owner = rt.funcs[frame.func]
+    loop {
+        if k.calls >= 16 || !(q is Q_PROJECT | Q_FILTER) { return Kernel {} }
+        let info = rt.funcs[f]
+        if info.start == NIL || info.prefix != 1 || info.unit != owner.unit || info.regs > 32 ||
+            info.generator || info.async_fn || !(info.kind is .Arrow) || info.end <= info.start+2 ||
+            info.end-info.start > 34 || rt.code[info.start] != (ARG | (5<<8)) || rt.code[info.end-1] != RET {
+            return Kernel {}
+        }
+        let value = lower_flow(mut k, rt.code[(info.start+1).to_u64()..(info.end-1).to_u64()],
+            info.start+1, 0, item, q == Q_FILTER)
+        if value >= 256 { return Kernel {} }
+        if q == Q_FILTER {
+            if k.filter || flow_emit(mut k,FLOW_KEEP,value,0) == NIL { return Kernel {} }
+            k.filter = true
+            k.counter = k.calls
+        } else { item = value }
+        if info.leaf != 0 { k.call_op |= 1<<k.calls }
+        k.calls += 1
+        if pc >= owner.end || rt.code[pc]&65535 != FLOW_LINK { break }
+        if pc+6 > owner.end || rt.code[pc+2] != next { return Kernel {} }
+        let fun = rt.code[pc+1]
+        let clos = rt.code[pc+4]
+        if fun > 253 || next != fun+1 { return Kernel {} }
+        let length = 6u32
+        if clos == (CLOSURE | 128) {
+            if pc+9 > owner.end || rt.code[pc+5] != fun+2 || rt.code[pc+7] != 0 { return Kernel {} }
+            f = rt.code[pc+6]
+            length = 9
+        } else {
+            if clos&65535 != (CLOSURE | ((fun+2)<<8)) { return Kernel {} }
+            f = clos>>16
+        }
+        let call = rt.code[pc+length-1]
+        if f >= rt.funcs.len() || call&0xFFFF_00FF != (CALL | (fun<<16) | (1<<24)) { return Kernel {} }
+        next = (call>>8)&255
+        q = transform_method(rt,frame.first_site+rt.code[pc+3])
+        pc += length
+    }
+    if k.calls < 2 || k.length == 0 { return Kernel {} }
+    if item != k.length+10 && flow_emit(mut k,10,item,128) == NIL { return Kernel {} }
+    k.exit_slot = pc
+    k.acc = next
+    let folded = consume_flow(rt,frame,k)
+    if folded.length != 0 { folded } else { k }
+}
+
+/// Scalar-replace the *last* array when the rest of the function is a
+/// checked dense fold of the entire result, returning only its value.
+/// Reuse the loop compiler's proof, but not its ticket. Element order
+/// is observable. A compacted array's index is not the source index.
+priv fn consume_flow(rt: Runtime, frame: Frame, k: Kernel) -> Kernel {
+    let owner = rt.funcs[frame.func]
+    let pc = k.exit_slot
+    if pc+13 > owner.end || k.acc < 5 ||
+        rt.code[pc+9] != (RARE | 128 | (NATIVE_LOOP<<8)) { return Kernel {} }
+    // A non-matching suffix can put operand words here. Check even
+    // this speculative plan index before reading its instruction proof.
+    if rt.code[pc+11].to_u64() >= kernel_count(rt) { return Kernel {} }
+    let body = kernel(rt, rt.code[pc+11])
+    if body.test_pc != pc+3 || body.stream || body.destination != NIL || body.descending || body.inclusive ||
+        body.length_site == NIL || rt.sites[body.length_site].key != js.sym.LENGTH || body.limit != k.acc ||
+        body.field != NIL || body.dynamic != NIL || body.calls != 0 || body.array != 3 ||
+        body.count != 1 || body.inputs[0] != k.acc || body.length == 0 { return Kernel {} }
+    let exit = rt.code[body.exit_slot]
+    if exit >= owner.end || rt.code[exit] != (RET | (body.acc<<8)) { return Kernel {} }
+    let index = rt.code[pc+1]
+    if index&65535 != (LOAD | (body.counter<<8)) || rt.consts[index>>16] != Value.int(0) ||
+        rt.code[pc+2]&65535 != LOAD || rt.consts[rt.code[pc+2]>>16] != UNDEFINED { return Kernel {} }
+    let init = rt.code[pc]
+    if (init>>8)&255 != body.acc { return Kernel {} }
+    let out = k
+    if init&255 == SCOPED {
+        out.limit = CAPTURE | (((init>>16)&255)<<16) | (init>>24)
+    } else if init&255 == LOAD { out.limit = RHS_CONST | (init>>16) }
+    else if init&255 == MOV && init>>16 >= 5 && init>>16 < 128 && init>>16 != k.acc &&
+        init>>16 < ((rt.code[k.exit_slot-1]>>16)&255) { out.limit = init>>16 }
+    else { return Kernel {} }
+    let base = k.length
+    for i in 0u32..body.length {
+        let w = body.ops[i]
+        let x = fold_source((w>>8)&255,base)
+        let y = fold_source(w>>16,base)
+        if flow_emit(mut out,w&255,x,y) == NIL { return Kernel {} }
+    }
+    out.feedback = feedback(out)
+    out.acc = body.acc
+    out.exit_slot = exit
+    out
+}
+
+priv fn fold_source(src: u32, at: u32) -> u32 {
+    if src == 0 || src >= 128 { return src }
+    if src == 2 { return at+10 }
+    if src >= 11 { return at+src }
+    NIL
+}
+
+priv fn pay_transforms(mut rt: Runtime, array: Value, k: Kernel, n: u32, kept: u32) fails { Throw } {
+    for j in 0u32..k.calls {
+        if j != 0 {
+            rt.fuel -= 1
+            if rt.fuel <= 0 {
+                rt.safepoint()
+                rt.poll()?
+                rt.refuel()
+            }
+        }
+        // Later arrays are private and cannot override the verified
+        // constructor or the intrinsic species. Still pay both polls.
+        pay_projection(mut rt,array,if j > k.counter { kept } else { n },k.call_op & (1<<j) != 0,j != 0)?
+    }
+}
+
+@inline(never)
+priv fn transform_chain(mut rt: Runtime, frame: Frame, at: u32, dst: u32, pc: u32, method: u8) -> u32 fails { Throw } {
+    let id = rt.code[pc]>>16
+    if id == 0 || rt.host.jit.is_none() { return 0 }
+    id -= 1
+    let heat = kernel_heat(rt, id)
+    if heat != 0 {
+        if heat != NIL { set_kernel_heat(mut rt, id, heat - 1) }
+        else if rt.host.jit is .Some(port) && !jsjit.slot_current(port, kernel_owner(rt, id)) { set_kernel_heat(mut rt, id, 3) }
+        return 0
+    }
+    let owner = rt.funcs[frame.func]
+    if !owner.strict || frame.flags != 0 || rt.handlers.len() != frame.handler ||
+        rt.host.tools.recording_coverage || rt.units[owner.unit].realm != rt.realm ||
+        rt.fuel <= 8 || rt.full_due || rt.gc_due || rt.gc_stress || rt.terminated || rt.out_of_memory || rt.open ||
+        rt.no_gc != rt.entry.level || rt.frames.len() >= 15998 || rt.depth+2 >= rt.max_depth ||
+        rt.recursion_guard && rt.depth+2 >= rt.native_limit || rt.top.to_u64()+48 > rt.max_stack ||
+        rt.heap[rt.stack[at].ix()+2]>>40 != rt.realm.to_u64() { return 0 }
+    let array = rt.stack[at+1]
+    let cb = rt.stack[at+2]
+    if !default_array_species(rt,array) || rt.class_of(cb) != CLASS_FUNCTION ||
+        rt.hidden(cb,1) != rt.stack[frame.base+1] { return 0 }
+    let n = rt.array_len(array.ix())
+    let list = rt.elems(array.ix())
+    if n < 32 || n > jsjit.BATCH || n > rt.list_cap(list) ||
+        rt.live_bytes+rt.debt+131072 > rt.heap_limit { return 0 }
+    let f = rt.hidden(cb,0).ix()
+    if kernel_len(rt, id) == 0 {
+        let plan = transform_plan(rt,frame,pc,f,dst,method)
+        if plan.length == 0 { set_kernel_heat(mut rt, id, 64); return 0 }
+        set_kernel(mut rt, id, plan)
+    }
+    let k = kernel(rt, id)
+    if k.guard != f || k.method != method.to_u32() || k.test_pc != pc { return 0 }
+    let site_at = pc
+    for j in 1u32..k.calls {
+        let q = transform_method(rt,frame.first_site+rt.code[site_at+3])
+        site_at += if rt.code[site_at+4] == (CLOSURE | 128) { 9u32 } else { 6u32 }
+        if q != (if j == k.counter { Q_FILTER } else { Q_PROJECT }) { return 0 }
+    }
+    if rt.packet.is_empty() {
+        rt.packet = Vec.filled(jsjit.WORDS.to_u64(),0)
+        charge_metadata(mut rt,jsjit.WORDS.to_u64()*8)
+    }
+    let fold = k.limit != NIL
+    let initial = if fold { kernel_input(rt,frame,k.limit) } else { Value.int(0) }
+    if !initial.is_int() { return 0 }
+    rt.packet[0] = initial.ix().to_u64()
+    rt.packet[1] = 0
+    rt.packet[31] = 0
+    for i in 0u32..k.count {
+        let v = kernel_input(rt,frame,k.inputs[i])
+        if !v.is_int() { return 0 }
+        rt.packet[3+i] = v.ix().to_u64()
+    }
+    std.buf.copy_from_slice<u64>(mut rt.packet.items,jsjit.LANES.to_u64(),rt.heap,list.to_u64()+1,n.to_u64())
+    if !execute_kernel(mut rt,id,n,if fold { 4 } else { 5 })? { return 0 }
+    if fold {
+        let count = if k.filter { rt.packet[31].to_u32() } else { n }
+        if count > n { return 0 }
+        let total = Value.int(rt.packet[0].to_i32())
+        pay_transforms(mut rt,array,k,n,count)?
+        if count > 0 { pay_backedges(mut rt,count)? }
+        rt.ret = UNDEFINED
+        rt.stack[frame.base+k.acc] = total
+        return k.exit_slot
+    }
+    let count = rt.packet[0].to_u32()
+    if count > n { return 0 }
+    if count != n {
+        let written = 0u32
+        for i in 0u32..n {
+            let v = rt.packet[jsjit.LANES+i]
+            if v>>48 == TAG_INT {
+                rt.packet[jsjit.LANES+written] = v
+                written += 1
+            }
+        }
+        if written != count { return 0 }
+    }
+    pay_transforms(mut rt,array,k,n,count)?
+    let result = rt.new_array_sized(count)
+    if count != 0 {
+        let begin = rt.elems(result.ix()).to_u64()+1
+        std.buf.copy_from_slice<u64>(mut rt.heap.items,begin,rt.packet,jsjit.LANES.to_u64(),count.to_u64())
+    }
+    rt.ret = result
+    rt.stack[frame.base+k.acc] = result
+    if rt.fuel <= 0 || rt.terminated || rt.out_of_memory || rt.live_bytes+rt.debt > rt.heap_limit { rt.poll()? }
+    k.exit_slot
+}

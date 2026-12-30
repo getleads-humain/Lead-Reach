@@ -1,0 +1,18 @@
+namespace css
+
+test "subgrid line lists preserve empty slots and deferred repeat groups" {
+    let d = dom.Document.new()
+    let node = d.create_element("div")
+    d.append(d.root,node)
+    d.set_attr(node,base.atom.STYLE,"display:grid;grid-template-columns:subgrid [] [a] repeat(auto-fill,[b] [c]) repeat(2,[d])")
+    let e = Engine.new(Media {})
+    let styles = e.style_all(mut d)
+    let grid = styles.pool[styles.of_node[node.ix]].grid
+    assert grid.is_some()
+    if grid is .Some(g) {
+        let v = g.view().columns
+        assert v.subgrid && v.names.len() == 4 && v.names[0].is_empty()
+        assert v.auto_line_at == 2 && v.auto_names.len() == 2
+        assert d.atoms.text(v.auto_names[1][0]) == "c"
+    }
+}

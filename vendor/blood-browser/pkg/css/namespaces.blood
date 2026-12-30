@@ -1,0 +1,67 @@
+namespace css
+
+/// Namespace declarations belong to the stylesheet header. Resolve prefixes
+/// while parsing each selector arm: failing at match time would turn an
+/// invalid :not() argument into a match, and keep invalid arms in specificity.
+priv fn sheet_namespaces(mut s: Src) {
+    let i: u32 = 0
+    let end = end_of(s)
+    while i < end {
+        if s.toks[i].kind is .Ws | .Cdo | .Cdc { i += 1; continue }
+        if !(s.toks[i].kind is .At) { break }
+        let ns = tok_is(s,i,"namespace")
+        if !ns && !tok_is(s,i,"charset") && !tok_is(s,i,"import") && !tok_is(s,i,"layer") { break }
+        let a = i + 1
+        i = a
+        while i < end && !(s.toks[i].kind is .Semi | .LBrace) { i = skip_one(s,i,end) }
+        if i < end && s.toks[i].kind is .LBrace { break }
+        if ns {
+            if namespace_decl(s,a,i) is .Some(pair) {
+                let uri = pair.1
+                let name = match uri {
+                    "http://www.w3.org/1999/xhtml" => "html"
+                    "http://www.w3.org/2000/svg" => "svg"
+                    "http://www.w3.org/1998/Math/MathML" => "math"
+                    "" => ""
+                    _ => "unknown"
+                }
+                s.prefixes.insert(pair.0.clone(),base.own(name))
+            }
+        }
+        if i < end { i += 1 }
+    }
+    s.header_end = i
+}
+
+priv fn namespace_decl(s:Src, start:u32, end:u32) -> Option<(str,str)> {
+    let i = start
+    skip_ws(s,mut i,end)
+    let prefix = ""
+    if i < end && s.toks[i].kind is .Ident {
+        prefix = tok_text(s,i)
+        i += 1
+        skip_ws(s,mut i,end)
+    }
+    if i >= end { return .None }
+    let uri = ""
+    if s.toks[i].kind is .Str | .Url {
+        uri = tok_text(s,i)
+        i += 1
+    } else if s.toks[i].kind is .Func && tok_kw(s,i) == kw.URL {
+        let next = skip_one(s,i,end)
+        let close = inner_end(s,next)
+        i += 1
+        skip_ws(s,mut i,close)
+        if i >= close || !(s.toks[i].kind is .Str) || end_trim(s,i,close) != i+1 { return .None }
+        uri = tok_text(s,i)
+        i = next
+    } else { return .None }
+    skip_ws(s,mut i,end)
+    if i != end { return .None }
+    .Some((move prefix, move uri))
+}
+
+priv fn namespace_name(s:Src, prefix:str) -> Option<str> {
+    if prefix == "" && !s.prefixes.contains(prefix) { return .Some("*") }
+    s.prefixes.get_cloned(prefix)
+}

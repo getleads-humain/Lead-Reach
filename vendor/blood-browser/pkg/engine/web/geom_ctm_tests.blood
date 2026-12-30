@@ -1,0 +1,20 @@
+namespace web
+
+test "the matrices of svg elements are what Chrome gives" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><body style="margin:10px"><div style="height:30px"></div>
+        <svg id=s width=200 height=100 viewBox="0 0 100 100" style="display:block;border:3px solid;padding:5px"><g id=g transform="translate(10 5)"><rect id=r width=10 height=10 transform="scale(2)" /><svg id=n x=20 y=30 width=40 height=40 viewBox="0 0 10 10"><circle id=c r=3 style="transform:translate(2px,1px)" /></svg></g><defs><path id=d d="M0 0h1" transform="scale(3)" /></defs></svg>
+        <svg id=h style="display:none" viewBox="0 0 10 10" width=50 height=50><rect id=hr transform="scale(2)" /></svg><div style="height:3000px"></div>
+        """)
+    let _ = run(mut rt, "f=m=>[m.a,m.b,m.c,m.d,m.e,m.f].map(x=>+x.toFixed(2)).join(' ');both=i=>{const e=document.getElementById(i);return f(e.getCTM())+' | '+f(e.getScreenCTM())}")
+    let want: [(str, str)] = [
+        ("s", "1 0 0 1 50 0 | 1 0 0 1 68 48"), ("g", "1 0 0 1 60 5 | 1 0 0 1 78 53"), ("r", "2 0 0 2 60 5 | 2 0 0 2 78 53")
+        ("n", "4 0 0 4 80 35 | 4 0 0 4 98 83"), ("c", "4 0 0 4 28 34 | 4 0 0 4 106 87"), ("d", "3 0 0 3 50 0 | 3 0 0 3 68 48")
+        ("hr", "1 0 0 1 0 0 | 1 0 0 1 0 0")
+    ]
+    for w in want { assert run(mut rt, "both('${w.0}')") == w.1 }
+    assert run(mut rt, "scrollTo(0,20);f(r.getScreenCTM())") == "2 0 0 2 78 33"
+    assert run(mut rt, "Object.prototype.toString.call(r.getCTM())") == "[object DOMMatrix]"
+}

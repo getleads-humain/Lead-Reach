@@ -1,0 +1,21 @@
+diff --git a/pkg/netio/files.blood b/pkg/netio/files.blood
+index bf75d7b..27da800 100644
+--- a/pkg/netio/files.blood
++++ b/pkg/netio/files.blood
+@@ -89,2 +89,8 @@ priv fn list_fonts(c: Config) -> Vec<FontFile> needs { std.sys.Fs } {
+             if item.name.starts_with(".") { continue }
++            let n = net.lower(item.name)
++            let supported = n.ends_with(".ttf") || n.ends_with(".otf") || n.ends_with(".ttc") || n.ends_with(".otc") || n.ends_with(".woff") || n.ends_with(".woff2")
++                || n.ends_with(".pfb") || n.ends_with(".pfa") || n.ends_with(".t1") || n.ends_with(".dfont")
++            // Recheck ambiguous entries and symlinks. Skip the stat only for
++            // ordinary files we know we could not use (e.g. X11 bitmaps).
++            if !supported && item.kind is .File { continue }
+             let path = std.path.join(dir, item.name)
+@@ -92,6 +98,3 @@ priv fn list_fonts(c: Config) -> Vec<FontFile> needs { std.sys.Fs } {
+             if s.kind is .Dir { dirs.push(move path); continue }
+-            if !(s.kind is .File) { continue }
+-            let n = net.lower(item.name)
+-            if n.ends_with(".ttf") || n.ends_with(".otf") || n.ends_with(".ttc") || n.ends_with(".otc") || n.ends_with(".woff") || n.ends_with(".woff2")
+-                || n.ends_with(".pfb") || n.ends_with(".pfa") || n.ends_with(".t1") || n.ends_with(".dfont") {
++            if supported && s.kind is .File {
+                 files.push(FontFile { path: move path, size: s.len, mtime: s.modified.ns })

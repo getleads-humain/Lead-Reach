@@ -1,0 +1,117 @@
+namespace web
+
+pub fn SubtleCrypto_get_public_key(mut rt: js.Runtime, key: Handle, usages: Vec<KeyUsage>) -> js.Value fails { js.Throw } {
+    let k: view CryptoKey = rt.host.slots.crypto_key.at[key.ix]
+    if !asymmetric(k.name) { fail win_error(mut rt,"NotSupportedError","Symmetric key") }
+    if !k.material.is_private() { fail win_error(mut rt,"InvalidAccessError","Expected a private key") }
+    let public = k.material.public_part()
+    let name = k.name.clone()
+    let hash = k.hash.clone()
+    check_key_usages(mut rt,name,false,usages)?
+    make_asymmetric(mut rt,name,hash,move public,true,usages)?
+}
+
+/// Capability queries validate parameters, without generating a key or
+/// executing a cryptographic operation. Do not promise algorithms we don't
+/// implement just because their name occurs in a WebIDL dictionary.
+pub fn SubtleCrypto_supports(mut rt: js.Runtime, op: str, alg: js.Value, extra: js.Value) -> bool {
+    crypto_supports(mut rt,op,alg,extra) ?? false
+}
+
+priv fn supports_export(name: str) -> bool {
+    asymmetric(name) || aes_algorithm(name) || name == "HMAC" || name == "ChaCha20-Poly1305"
+}
+
+priv fn crypto_supports(mut rt: js.Runtime, op: str, alg: js.Value, extra: js.Value) -> bool fails { js.Throw } {
+    let name = algorithm_name(mut rt,alg)?
+    let kdf = name == "PBKDF2" || name == "HKDF"
+    if op == "digest" { return crypto_hash_length(name) != 0 || name is "SHA3-256" | "SHA3-384" | "SHA3-512" }
+    if op == "exportKey" { return supports_export(name) }
+    if op == "getPublicKey" { return asymmetric(name) }
+    if op == "generateKey" || op == "importKey" {
+        if kdf { return op == "importKey" }
+        if !supports_export(name) { return false }
+        if aes_algorithm(name) && op == "generateKey" {
+            let n = key_length(mut rt,alg,name)?
+            return n is 16 | 24 | 32
+        }
+        if name == "HMAC" {
+            let _ = key_hash(mut rt,alg)?
+            let _ = key_length(mut rt,alg,name)?
+        }
+        if name == "ECDSA" || name == "ECDH" { let _ = key_curve(mut rt,name,alg)? }
+        if name.starts_with("RSA") {
+            let _ = key_hash(mut rt,alg)?
+            if op == "generateKey" { let _ = rsa_parameters(mut rt,alg)? }
+        }
+        return true
+    }
+    if op == "verify" || op == "sign" {
+        if name == "ECDSA" { let _ = key_hash(mut rt,alg)?; return true }
+        if name == "RSA-PSS" {
+            let n = rt.to_number(rt.get_str(alg,"saltLength")?)?
+            return n >= 0.0 && n < 4294967296.0
+        }
+        return name is "HMAC" | "Ed25519" | "RSASSA-PKCS1-v1_5"
+    }
+    if op == "deriveBits" || op == "deriveKey" {
+        let bits: u64 = 0
+        let full = extra.is_nullish()
+        if op == "deriveKey" {
+            let target = algorithm_name(mut rt,extra)?
+            full = target == "HKDF" || target == "PBKDF2"
+            if !full {
+                if !crypto_supports(mut rt,"generateKey",extra,js.UNDEFINED)? || asymmetric(target) { return false }
+                bits = key_length(mut rt,extra,target)? * 8
+            }
+        } else if !full {
+            let n = rt.to_number(extra)?
+            if !n.is_finite() || n < 0.0 || n >= 4294967296.0 { return false }
+            bits = n.to_u64()
+        }
+        if kdf {
+            if full || bits%8 != 0 || bits > 524288 { return false }
+            let hash = key_hash(mut rt,alg)?
+            let salt = rt.get_str(alg,"salt")?
+            if js.platform_span(rt,salt).is_none() { return false }
+            if name == "HKDF" {
+                let info = rt.get_str(alg,"info")?
+                return js.platform_span(rt,info).is_some() && bits <= 8*255*crypto_hash_length(hash)
+            }
+            let rounds = rt.to_number(rt.get_str(alg,"iterations")?)?
+            let blocks = (std.num.max(bits/8,1)-1)/crypto_hash_length(hash)+1
+            return rounds >= 1.0 && rounds*blocks.to_f64() <= 1000000.0
+        }
+        if name != "ECDH" && name != "X25519" { return false }
+        let peer = rt.get_str(alg,"public")?
+        let r = unwrap(rt,peer)
+        if r.cls != CLS_CRYPTO_KEY { return false }
+        let k: view CryptoKey = rt.host.slots.crypto_key.at[r.ix]
+        return k.name == name && !k.material.is_private() && bits <= 8*webcrypto.curve_size(k.material.curve)
+    }
+    if op == "wrapKey" || op == "unwrapKey" {
+        let other = algorithm_name(mut rt,extra)?
+        if op == "wrapKey" && !supports_export(other) { return false }
+        if op == "unwrapKey" && !crypto_supports(mut rt,"importKey",extra,js.UNDEFINED)? { return false }
+        if name == "AES-KW" { return true }
+    } else if op != "encrypt" && op != "decrypt" { return false }
+    if name == "RSA-OAEP" { return true }
+    if name == "AES-CTR" {
+        let counter = rt.get_str(alg,"counter")?
+        let n = rt.to_number(rt.get_str(alg,"length")?)?
+        return n >= 1.0 && n <= 128.0 && js.platform_span(rt,counter) is .Some(s) && s.2 == 16
+    }
+    if name == "ChaCha20-Poly1305" {
+        let nonce = rt.get_str(alg,"iv")?
+        return js.platform_span(rt,nonce) is .Some(s) && s.2 == 12
+    }
+    if name != "AES-GCM" && name != "AES-CBC" { return false }
+    let iv = rt.get_str(alg,"iv")?
+    let .Some(s) = js.platform_span(rt,iv) else { return false }
+    if name == "AES-CBC" { return s.2 == 16 }
+    if s.2 == 0 { return false }
+    let tag = rt.get_str(alg,"tagLength")?
+    if tag.is_undefined() { return true }
+    let n = rt.to_uint32(tag)?
+    n is 32 | 64 | 96 | 104 | 112 | 120 | 128
+}

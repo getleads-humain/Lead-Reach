@@ -1,0 +1,218 @@
+namespace js
+
+priv fn install_lib_async(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: lib_async_dispatch })
+    let ap = rt.proto(P_ASYNC_ITERATOR)
+    rt.install(ap, m, [
+        Def { name: "@@asyncIterator", id: 0 }
+        Def { name: "@@asyncDispose", id: 1 }
+    ])
+    let p = rt.proto(P_ASYNC_FROM_SYNC)
+    rt.change_proto(p.ix(), ap.ix())
+    rt.install(p, m, [
+        Def { name: "next", id: 3, len: 1 }
+        Def { name: "return", id: 4, len: 1 }
+        Def { name: "throw", id: 5, len: 1 }
+    ])
+    rt.install(rt.proto(F_ARRAY), m, [Def { name: "fromAsync", id: 8, len: 1 }])
+}
+
+priv fn lib_async_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let a = Args { base, argc }
+    let f = rt.callee(a)
+    let m = rt.hidden(f, 0).ix() & 4095
+    let x = rt.arg(a, 0)
+    if id == 0 { rt.ret = rt.this(a); return true }
+    if id == 2 { rt.ret = UNDEFINED; return true }
+    if id == 6 { rt.ret = rt.iter_result(x, rt.hidden(f, 2) == TRUE); return true }
+    if id == 7 {
+        let it = Iter { object: rt.hidden(f, 2), next: UNDEFINED }
+        close_after_throw(mut rt, it)
+        return rt.threw(x)
+    }
+    if id <= 5 {
+        let promise = async_iterator_op(mut rt, m, id, a) catch {
+            Throw { v } => {
+                let rejected = rt.new_promise()
+                rt.reject(rejected, v)
+                rejected
+            }
+        }
+        rt.ret = promise
+        return true
+    }
+    let state = if id == 8 { rt.new_list(11) } else { rt.hidden(f, 2).ix() }
+    if id == 8 {
+        let p = rt.new_promise()
+        rt.list_set(state, 0, p)
+        rt.list_set(state, 1, Value.raw(m.to_u64()))
+        from_async_init(mut rt, state, a) catch { Throw { v } => { rt.reject(p, v) } }
+        rt.ret = p
+    } else {
+        from_async_continue(mut rt, state, id, x) catch { Throw { v } => { from_async_fail(mut rt, state, v) } }
+        rt.ret = UNDEFINED
+    }
+    true
+}
+
+/// Shared by Array.fromAsync and async iteration in the interpreter.
+pub fn Runtime.async_from_sync(mut rt: Runtime, it: Iter) -> Iter fails { Throw } {
+    let o = rt.new_state_object(rt.proto(P_ASYNC_FROM_SYNC), STATE_ASYNC_FROM_SYNC, [it.object, it.next])
+    direct_iterator(mut rt, o)?
+}
+
+pub fn Runtime.async_iterate(mut rt: Runtime, items: Value) -> Iter fails { Throw } {
+    let method = rt.get_method(items, js.sym.AT_ASYNC_ITERATOR)?
+    if method.is_undefined() { return rt.async_from_sync(rt.iterate(items)?)? }
+    let obj = rt.call(method, items, [])?
+    direct_iterator(mut rt, obj)?
+}
+
+priv fn async_iterator_op(mut rt: Runtime, m: u32, id: u32, a: Args) -> Value fails { Throw } {
+    let this = rt.this(a)
+    if id == 1 {
+        let ret = rt.get_method(this, js.sym.RETURN)?
+        if ret.is_undefined() { return rt.promise_of(UNDEFINED)? }
+        let result = rt.call(ret, this, [])?
+        let p = rt.promise_of(result)?
+        let unwrap = rt.new_native(m, 2, "", 1)
+        return rt.then(p, unwrap, UNDEFINED)
+    }
+    if !rt.is_state(this, STATE_ASYNC_FROM_SYNC) { fail rt.type_error("Invalid async iterator receiver") }
+    let o = rt.hidden(this, 1)
+    let value = rt.arg(a, 0)
+    let f = rt.hidden(this, 2)
+    if id != 3 {
+        f = rt.get_method(o, if id == 4 { js.sym.RETURN } else { js.sym.THROW })?
+        if f.is_undefined() {
+            if id == 4 { return rt.promise_of(rt.iter_result(value, true))? }
+            rt.close_iter(Iter { object: o, next: UNDEFINED })?
+            fail rt.type_error("Iterator has no throw method")
+        }
+    }
+    let result = if a.argc == 0 { rt.call(f, o, [])? } else { rt.call(f, o, [value])? }
+    if !result.is_object() { fail rt.type_error("Expected iterator result object") }
+    let flag = rt.get(result, js.sym.DONE)?
+    let done = rt.truthy(flag)
+    let v = rt.get(result, js.sym.VALUE)?
+    let close = !done && id != 4
+    let promise = rt.promise_of(v) catch {
+        e => {
+            if close { close_after_throw(mut rt, Iter { object: o, next: UNDEFINED }) }
+            fail e
+        }
+    }
+    let unwrap = rt.new_native_with(m, 6, "", 1, [Value.bool(done)])
+    let reject = if close { rt.new_native_with(m, 7, "", 1, [o]) } else { UNDEFINED }
+    rt.then(promise, unwrap, reject)
+}
+
+/// Continuation list: result promise, native module, destination, input
+/// object, next (EMPTY for array-like), length, index, mapper, receiver,
+/// close-on-abrupt flag and original rejection while awaiting return().
+priv fn from_async_init(mut rt: Runtime, s: u32, a: Args) fails { Throw } {
+    let ctor = rt.this(a)
+    let src = rt.arg(a, 0)
+    let mapper = rt.arg(a, 1)
+    if !mapper.is_undefined() && !rt.is_callable(mapper) { fail rt.type_error("Invalid mapper") }
+    rt.list_set(s, 7, mapper)
+    rt.list_set(s, 8, rt.arg(a, 2))
+    rt.list_set(s, 6, Value.int(0))
+    let method = rt.get_method(src, js.sym.AT_ASYNC_ITERATOR)?
+    let sync = method.is_undefined()
+    if sync { method = rt.get_method(src, js.sym.AT_ITERATOR)? }
+    if method.is_undefined() {
+        let obj = rt.to_object(src)?
+        let n = rt.length_of(obj)?
+        let dest = UNDEFINED
+        if rt.is_constructor(ctor) { dest = rt.construct(ctor, [Value.uint(n)])? } else {
+            if n > 0xffff_ffff { fail rt.range_error("Invalid array length") }
+            dest = rt.new_array_sized(n.to_u32())
+        }
+        rt.list_set(s, 2, dest)
+        rt.list_set(s, 3, obj)
+        rt.list_set(s, 5, Value.uint(n))
+    } else {
+        let dest = if rt.is_constructor(ctor) { rt.construct(ctor, [])? } else { rt.new_array([]) }
+        let obj = rt.call(method, src, [])?
+        let it = direct_iterator(mut rt, obj)?
+        if sync { it = rt.async_from_sync(it)? }
+        rt.list_set(s, 2, dest)
+        rt.list_set(s, 3, it.object)
+        rt.list_set(s, 4, it.next)
+    }
+    from_async_step(mut rt, s)?
+}
+
+priv fn from_async_await(mut rt: Runtime, s: u32, value: Value, id: u32) fails { Throw } {
+    let m = rt.list_get(s, 1).ix()
+    let p = rt.promise_of(value)?
+    let yes = rt.new_native_with(m, id, "", 1, [Value.cell(s)])
+    let no = if id == 13 { yes } else { rt.new_native_with(m, 12, "", 1, [Value.cell(s)]) }
+    let _ = rt.then(p, yes, no)
+}
+
+priv fn from_async_step(mut rt: Runtime, s: u32) fails { Throw } {
+    let obj = rt.list_get(s, 3)
+    let next = rt.list_get(s, 4)
+    let index = rt.list_get(s, 6).as_num().to_u64()
+    if !next.is_empty() {
+        if index >= 9007199254740991 {
+            rt.list_set(s, 9, TRUE)
+            fail rt.type_error("Too many iterator results")
+        }
+        let v = rt.call(next, obj, [])?
+        from_async_await(mut rt, s, v, 9)?
+    } else if index < rt.list_get(s, 5).as_num().to_u64() {
+        let k = rt.key_at(index)
+        let v = rt.get(obj, k)?
+        from_async_await(mut rt, s, v, 10)?
+    } else { from_async_finish(mut rt, s)? }
+}
+
+priv fn from_async_finish(mut rt: Runtime, s: u32) fails { Throw } {
+    let dest = rt.list_get(s, 2)
+    rt.set(dest, js.sym.LENGTH, rt.list_get(s, 6))?
+    rt.resolve(rt.list_get(s, 0), dest)
+}
+
+priv fn from_async_continue(mut rt: Runtime, s: u32, id: u32, x: Value) fails { Throw } {
+    if id == 13 { rt.reject(rt.list_get(s, 0), rt.list_get(s, 10)); return }
+    if id == 12 { fail Throw { v: x } }
+    let v = x
+    if id == 9 {
+        if !v.is_object() { fail rt.type_error("Expected iterator result object") }
+        let done = rt.get(v, js.sym.DONE)?
+        if rt.truthy(done) { from_async_finish(mut rt, s)?; return }
+        v = rt.get(v, js.sym.VALUE)?
+        rt.list_set(s, 9, TRUE)
+    }
+    let idx = rt.list_get(s, 6)
+    let mapper = rt.list_get(s, 7)
+    if id != 11 && !mapper.is_undefined() {
+        let mapped = rt.call(mapper, rt.list_get(s, 8), [v, idx])?
+        from_async_await(mut rt, s, mapped, 11)?
+        return
+    }
+    let k = rt.key_at(idx.as_num().to_u64())
+    rt.create(rt.list_get(s, 2), k, v)?
+    rt.list_set(s, 9, FALSE)
+    rt.list_set(s, 6, Value.num(idx.as_num() + 1.0))
+    from_async_step(mut rt, s)?
+}
+
+priv fn from_async_fail(mut rt: Runtime, s: u32, reason: Value) {
+    if rt.list_get(s, 9) == TRUE {
+        let obj = rt.list_get(s, 3)
+        let method = rt.get_method(obj, js.sym.RETURN) ?? UNDEFINED
+        if !method.is_undefined() {
+            rt.list_set(s, 10, reason)
+            let result = try {
+                let v = rt.call(method, obj, [])?
+                from_async_await(mut rt, s, v, 13)?
+            }
+            if result.is_ok() { return }
+        }
+    }
+    rt.reject(rt.list_get(s, 0), reason)
+}

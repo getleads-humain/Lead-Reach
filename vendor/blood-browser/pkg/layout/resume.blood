@@ -1,0 +1,734 @@
+namespace layout
+
+/// The solver's own state after a solve. With the published tree and the
+/// measured text it is everything needed to continue from there as if the
+/// same run asked for one more layout.
+priv struct Solved {
+    w:Vec<Work> = []
+    measures:Vec<Cached> = []
+    history:Vec<Remembered> = []
+    cuts:Vec<Cut> = []
+    /// Out-of-flow boxes and what their static position is relative to.
+    oof:Vec<(u32,u32)> = []
+    sticky:Vec<u32> = []
+    widened:Vec<Widened> = []
+    ls_of:Vec<u32> = []
+    anon:Map<(u32,u8),u32> = Map.new()
+    grid_area:Map<u32,base.Rect> = Map.new()
+    grid_alias:Map<(base.Atom,bool),base.Atom> = Map.new()
+    /// Fragments after the last whole solve. Later ones leave garbage behind.
+    live:u64 = 0
+    /// Something is in the page whose layout looks further than a box's
+    /// size, baselines and intrinsic widths.
+    odd:bool = true
+    /// Text shows counters or quotes.
+    counted:bool = false
+    /// Empty places in the box arena, and bytes of text after the last whole solve.
+    dead:u64 = 0
+    live_text:u64 = 0
+    gen_texts:Vec<str> = []
+    clipped_spans:Map<u32,(u32,u32)> = Map.new()
+    wide_tables:Map<u32,f32> = Map.new()
+    placed_heights:Map<u32,f32> = Map.new()
+    subgrid:Map<u32,InheritedTracks> = Map.new()
+    /// Measurements of vertical text. Making one moves the lines about.
+    line_spans:Map<u32,(f32,f32)> = Map.new()
+    alts:Map<u32,AltWords> = Map.new()
+    forgetful:Set<u32> = Set.new()
+    reaches:Map<(u32,u32),f32> = Map.new()
+    orthogonal_widths:Map<(u32,u32),f32> = Map.new()
+}
+
+/// A forced break that got the width of an ellipsis, after overflow was
+/// measured without it.
+@derive(Copy)
+priv struct Widened { br:u32, owner:u32, was:f32, now:f32 }
+
+/// Independent box to lay out again, and what its container knows of it.
+priv struct Redo {
+    b:u32
+    last:Cached
+    earlier:Vec<Cached>
+    min_w:f32
+    max_w:f32
+    /// What a table asks beyond its intrinsic width, see `table_widest`.
+    wide:Option<f32>
+    baseline:f32
+    last_baseline:f32
+    margin:base.Edges
+}
+
+priv fn keep_solved(mut c:Ctx) -> Solved {
+    let odd = c.start != 0 || !c.exprs.shapes.is_empty()
+    for i in 0..c.w.len() {
+        if c.w[i].flags & W_GONE != 0 && c.t.boxes[i].kind is .TableCell { odd = true; break }
+    }
+    let oof:Vec<(u32,u32)> = []
+    for i in 0..c.oof.len() { oof.push((c.oof[i],if i < c.origins.len() { c.origins[i] } else { NONE })) }
+    Solved { w:std.mem.take(mut c.w),measures:std.mem.take(mut c.measures),history:std.mem.take(mut c.history),cuts:std.mem.take(mut c.cuts),
+        oof:move oof,sticky:std.mem.take(mut c.sticky),widened:std.mem.take(mut c.widened),ls_of:std.mem.take(mut c.ls_of),anon:std.mem.replace(mut c.anon,Map.new()),live:c.t.frags.len(),odd,counted:c.counted,dead:c.dead,wide_tables:std.mem.replace(mut c.wide_tables,Map.new()),placed_heights:std.mem.replace(mut c.placed_heights,Map.new()),subgrid:std.mem.replace(mut c.subgrid,Map.new()),line_spans:std.mem.replace(mut c.line_spans,Map.new()),alts:std.mem.replace(mut c.alts,Map.new()),forgetful:std.mem.replace(mut c.forgetful,Set.new())
+        reaches:std.mem.replace(mut c.reaches,Map.new()),orthogonal_widths:std.mem.replace(mut c.orthogonal_widths,Map.new()),gen_texts:std.mem.take(mut c.gen_texts),live_text:if c.resuming { c.live_text } else { c.t.text.len() }
+        clipped_spans:std.mem.replace(mut c.clipped_spans,Map.new())
+        grid_area:std.mem.replace(mut c.grid_area,Map.new()),grid_alias:std.mem.replace(mut c.grid_alias,Map.new()) }
+}
+
+/// Everything box generation reads from a style, apart from its text
+/// style and what `LStyle` compares: with these equal the same boxes come
+/// out, with the same flags.
+priv fn same_making(s:css.Styles,old:u32,now:u32) -> bool {
+    let a = s.pool[old]
+    let z = s.pool[now]
+    a.display == z.display && a.display_original == z.display_original && a.position == z.position && a.float == z.float &&
+        a.overflow_x == z.overflow_x && a.overflow_y == z.overflow_y && a.line_clamp == z.line_clamp && a.standard_clamp == z.standard_clamp &&
+        a.contain == z.contain && a.content == z.content && a.counter_reset == z.counter_reset &&
+        a.counter_increment == z.counter_increment && a.counter_set == z.counter_set &&
+        a.content_visibility_hidden == z.content_visibility_hidden && a.appearance_none == z.appearance_none &&
+        a.unicode_bidi == z.unicode_bidi && a.column_count == z.column_count && a.column_width == z.column_width &&
+        (a.align_content is .Normal | .Auto) == (z.align_content is .Normal | .Auto) && stacks(a) == stacks(z) &&
+        !(a.line_clamp > 0 && a.display is .Flex | .InlineFlex) && s.same_fields(old,now,[css.prop.SCROLLBAR_GUTTER,css.prop.SCROLLBAR_WIDTH])
+}
+
+/// The system's buttons aren't as high as those that the page gives a border or a background.
+priv fn reframed(s:css.Styles,old:u32,now:u32) -> bool { s.resolved[old].styled_frame != s.resolved[now].styled_frame }
+
+/// `edge_joins` before there is a layout style. A length that only comes out as nothing doesn't count: then
+/// `restyle_boxes` finds out.
+priv fn tight(a:css.ComputedStyle,side:u32) -> bool {
+    a.vertical_align is .Baseline && a.unicode_bidi is .Normal && a.margin[side] == css.LenAuto.Len(css.Len.Px(0.0)) &&
+        a.padding[side] == css.Len.Px(0.0) && side_width(a.border[side],1.0) == 0.0
+}
+
+priv fn stacks(a:css.ComputedStyle) -> bool {
+    !a.transform.is_empty() || !a.filters.is_empty() || !a.backdrop_filters.is_empty() || a.will_change_contains
+}
+
+priv enum Lines { Same, Moved, Other }
+
+/// `.Same` for text styles that prepare the same text and give the same
+/// line metrics, `.Moved` when lines have to be laid out again, `.Other`
+/// when the text itself may break or shape in another way.
+priv fn same_lines(mut c:Ctx,s:css.Styles,mut db:fonts.FontDb,old:u32,now:u32) -> Lines {
+    if old == now { return .Same }
+    while c.text_pairs.len() <= now { c.text_pairs.push(NONE) }
+    if c.text_pairs[now] == old { return .Same }
+    let a = s.texts[old]
+    let z = s.texts[now]
+    if !same_source(a,z) || a.transform != z.transform || a.list_type != z.list_type || a.list_inside != z.list_inside ||
+        (a.list_image is .None) != (z.list_image is .None) || a.quotes != z.quotes || a.emphasis != z.emphasis { return .Other }
+    while c.ts.len() <= now + 1 { c.ts.push(TStyle {}) }
+    if !c.ts[old].ready { return .Other }
+    c.ready(s,mut db,now)
+    if c.ts[now].face != c.ts[old].face || c.ts[now].size != c.ts[old].size || c.ts[now].mode != c.ts[old].mode ||
+        c.ts[now].collapse_borders != c.ts[old].collapse_borders { return .Other }
+    if c.ts[now].space.is_nan() { c.ts[now].space = c.ts[old].space }
+    if c.ts[now].hyphen.is_nan() { c.ts[now].hyphen = c.ts[old].hyphen }
+    if !same_metrics(c.ts[old],c.ts[now]) { return .Moved }
+    c.text_pairs[now] = old
+    .Same
+}
+
+/// Style of box `i` now.
+priv fn style_now(c:Ctx,s:css.Styles,i:u32) -> u32 {
+    let who = owner_of(c,i)
+    if !(who.1 is .None) {
+        if s.pseudos.lookup(who) is .Some(id) { return id }
+        // A list item's own style, unless ::marker has rules.
+        if !(who.1 is .Marker) { return NONE }
+    }
+    if who.0 < s.of_node.len() { s.of_node[who.0] } else { NONE }
+}
+
+/// Neither before nor now does an ancestor let `n` have a box.
+priv fn stays_hidden(d:dom.Document,s:css.Styles,was:Vec<u32>,n:base.NodeId) -> bool {
+    let at = n
+    while at.is_some() {
+        if at.ix < was.len() && was[at.ix] < s.pool.len() && s.of_node[at.ix] < s.pool.len() &&
+            s.pool[was[at.ix]].display is .None && s.pool[s.of_node[at.ix]].display is .None { return true }
+        at = if d.at(at).parent.is_some() { d.at(at).parent } else { d.at(at).host }
+    }
+    // Not in the document.
+    !d.is_connected(n)
+}
+
+priv fn same_map(a:Map<u32,Replaced>,b:Map<u32,Replaced>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() { if a.lookup(k) != b.lookup(k) { return false } }
+    true
+}
+
+/// Continue the last solve after nothing but styles changed, all of them
+/// in the same append-only pool. The caller knows the document's structure,
+/// text and other attributes are as they were at the last solve; styles,
+/// fonts, sizes of replaced content and options are compared here.
+///
+/// A changed box is laid out again within the nearest independent box
+/// around it, under the constraints that one had. If its size, baselines
+/// and intrinsic widths come out as before, under every constraint its
+/// container ever tried, nothing outside can tell: stop there, else go on
+/// to the next independent box. No tree is changed before all is compared.
+pub fn Tree.try_restyle(mut t:Tree,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,replaced:Map<u32,Replaced>,o:Options,touched:[Touched]) -> bool {
+    let plan = Plan {}
+    let why = refusal(t,d,s,mut db,replaced,o,touched,mut plan)
+    if !why.is_empty() { t.refused = why; return false }
+    t.refused = ""
+    let c = revive(mut t,s)
+    let known = c.ls.len()
+    let now:Vec<u32> = Vec.with_capacity(c.w.len())
+    let dirty:Vec<(u32,LStyle)> = []
+    let ok = true
+    if !plan.homes.is_empty() {
+        ok = splice(mut c,mut plan,d,s,mut db,replaced,o,mut dirty)
+        if !ok { c.unsure = true; c.why = "new boxes" }
+        c.shared.made = []
+        c.shared.replaced = replaced.clone()
+    }
+    if ok && !restyle_boxes(mut c,d,s,mut db,mut now,mut dirty) {
+        ok = false
+        if c.t.spliced { c.unsure = true }
+    }
+    if ok { resume(mut c,s,mut db,dirty,now) }
+    // Only a new solve can use the boxes now, and it only takes the text.
+    if c.unsure { ok = false }
+    let unsure = c.unsure
+    let shared = std.mem.replace(mut c.shared,Shared {})
+    if ok {
+        shared.style_ids = s.of_node.clone()
+        shared.pseudos = s.pseudos.clone()
+        shared.box_style = move now
+        for i in 0..c.w.len() { shared.style_of[i] = c.w[i].ls }
+        // Styles are only ever added.
+        add_transforms(c,s,known,mut shared.transforms)
+        while c.t.of_node.len() < d.nodes.len() { c.t.of_node.push(NONE) }
+        c.t.version = d.version
+        c.t.resumed_boxes = c.t.resumed_boxes.wrapping_add(1)
+    }
+    put_back(mut c,db.version,move shared)
+    if !ok { c.t.refused = if c.why.is_empty() { "table percentages" } else { base.own(c.why) } }
+    if !plan.homes.is_empty() { c.t.retained[0].moved = true }
+    if unsure { c.t.retained[0].stale = true; c.t.retained[0].moved = true; c.t.retained[0].rebound = true }
+    t = move c.t
+    ok
+}
+
+/// A node that came, went or changed in another way than its style, and
+/// the parent this was logged for (or itself).
+@derive(Copy)
+pub struct Touched { pub node:base.NodeId, pub at:base.NodeId }
+
+priv enum Enclosing { Open, Sealed, Control }
+
+/// What `up` or the nearest box around it means for the nodes inside. Layout
+/// doesn't look inside images, SVG or frames (`.Sealed`). It does measure
+/// the options of a select (`.Control`).
+priv fn enclosing(t:Tree,d:dom.Document,from:base.NodeId) -> Enclosing {
+    let up = from
+    while up.is_some() {
+        if d.is_element(up,base.atom.SELECT) || d.is_element(up,base.atom.TEXTAREA) { return .Control }
+        let b = if up.ix < t.of_node.len() { t.of_node[up.ix] } else { NONE }
+        if b != NONE { return if t.boxes[b].kind is .Replaced && d.is_connected(up) { .Sealed } else { .Open } }
+        up = d.at(up).parent
+    }
+    .Open
+}
+
+/// Scripts put scripts, styles, comments and hidden templates into a page
+/// all the time. Such a node made no box in the last solve and makes none
+/// now. White space does, if only to drop it again.
+priv fn boxless(t:Tree,d:dom.Document,s:css.Styles,was:Vec<u32>,x:Touched) -> bool {
+    if x.at.ix < was.len() && d.is_connected(x.at) && stays_hidden(d,s,was,x.at) { return true }
+    if d.shadows != 0 && (d.at(x.at).shadow.is_some() || d.is_element(x.at,base.atom.SLOT)) { return false }
+    // A ruby element lays its children out as pairs from the first node inside, whatever it is.
+    if x.node != x.at && d.is_element(x.at,base.atom.RUBY) { return false }
+    let n = x.node
+    let up = if n == x.at { d.at(n).parent } else { x.at }
+    match enclosing(t,d,up) {
+        .Sealed => return true
+        .Control => return false
+        .Open => {}
+    }
+    if d.at(n).kind is .Text | .CData | .Fragment { return false }
+    if !(d.at(n).kind is .Element) { return true }
+    if n.ix < was.len() {
+        if n.ix < t.of_node.len() && t.of_node[n.ix] != NONE { return false }
+        if was[n.ix] < s.pool.len() && !(s.pool[was[n.ix]].display is .None) { return false }
+    }
+    if !d.is_connected(n) || n.ix >= s.of_node.len() { return true }
+    let id = s.of_node[n.ix]
+    id >= s.pool.len() || s.pool[id].display is .None
+}
+
+/// Why the last solve can't be continued, "" if it can. These end up in
+/// the trace: they are what makes a small change expensive.
+priv fn refusal(t:Tree,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,replaced:Map<u32,Replaced>,o:Options,touched:[Touched],mut plan:Plan) -> str {
+    if t.retained.is_empty() { return "no inputs" }
+    if t.cut { return "cut" }
+    if !o.generated.is_empty() || !t.generated.is_empty() { return "generated images" }
+    let v = base.Size { w:fmax(sane(o.viewport.w),0.0),h:fmax(sane(o.viewport.h),0.0) }
+    let k = t.retained[0]
+    if s.epoch == 0 || k.shared.epoch != s.epoch { return "new style pool" }
+    if k.version != db.version {
+        for i in 0..k.ts.len() {
+            if !k.ts[i].ready || i >= s.texts.len() { continue }
+            let x = s.texts[i]
+            if !db.settled(fonts.Query { families:x.families.clone(),weight:x.weight,slant:x.slant,stretch:x.stretch },k.version) { return "fonts" }
+            if !db.kept_since(k.ts[i].face,k.version) { return "fonts" }
+        }
+        for run in k.runs { if !db.kept_since(run.face,k.version) { return "fonts" } }
+    }
+    if k.stale { return "moved in place" }
+    if k.solved.odd { return "odd layout modes" }
+    if k.shared.viewport != v || k.shared.scale != (if o.scale.is_finite() && o.scale >= 0.001 && o.scale <= 1024.0 { o.scale } else { 1.0 }) { return "viewport" }
+    if k.solved.w.len() != t.boxes.len() || s.of_node.len() < k.shared.style_ids.len() { return "arenas" }
+    if t.frags.len() > k.solved.live * 2 + 512 || k.solved.history.len() > t.boxes.len() * 4 + 512 { return "garbage" }
+    // What can't keep its boxes gets new ones, along with its container.
+    let not = joined(t,k,d,o)
+    let apart = not.is_empty()
+    for x in touched {
+        if boxless(t,d,s,k.shared.style_ids,x) { continue }
+        if !apart || !remake(mut plan,t,k,d,x.node,if x.node == x.at { d.at(x.at).parent } else { x.at }) { return if apart { "document, no home" } else { "document, $not" } }
+    }
+    if !same_map(k.shared.replaced,replaced) {
+        for list in [k.shared.replaced.keys_view(),replaced.keys_view()] {
+            for i in list {
+                let n = base.NodeId { ix:i }
+                if k.shared.replaced.lookup(i) == replaced.lookup(i) || !d.is_connected(n) { continue }
+                if !apart || !remake(mut plan,t,k,d,n,d.at(n).parent) { return if apart { "natural sizes, no home" } else { "natural sizes, $not" } }
+            }
+        }
+    }
+    for i in 0..k.shared.style_ids.len() {
+        let old = k.shared.style_ids[i]
+        let now = s.of_node[i]
+        if old == now { continue }
+        let n = base.NodeId { ix:i.to_u32() }
+        if i < t.of_node.len() && t.of_node[i] != NONE {
+            // A field asking for a share of a height has another natural one.
+            let field = t.boxes[t.of_node[i]].kind is .Replaced
+            // What stands in for a missing image depends on which sizes are set.
+            let missing = field && d.is_element(n,base.atom.IMG) && !replaced.contains(n.ix)
+            if old < s.pool.len() && now < s.pool.len() && same_making(s,old,now) && !missing &&
+                !(field && (dim_pct(s.pool[old].height) != dim_pct(s.pool[now].height) || reframed(s,old,now))) &&
+                !(t.boxes[t.of_node[i]].kind is .Inline && (tight(s.pool[old],3) != tight(s.pool[now],3) || tight(s.pool[old],1) != tight(s.pool[now],1))) || !d.is_connected(n) { continue }
+            if !apart || !remake(mut plan,t,k,d,n,d.at(n).parent) { return if apart { "box generation, no home" } else { "box generation, $not" } }
+            continue
+        }
+        if old < s.pool.len() && now < s.pool.len() {
+            if s.pool[old].display is .None && s.pool[now].display is .None || same_making(s,old,now) { continue }
+        }
+        // The shapes and labels of a drawing never have a box, whatever their styles say.
+        if enclosing(t,d,d.at(n).parent) is .Sealed { continue }
+        if !stays_hidden(d,s,k.shared.style_ids,n) && (!apart || !remake(mut plan,t,k,d,n,d.at(n).parent)) { return if apart { "box appears, no home" } else { "box appears, $not" } }
+    }
+    let keys = k.shared.pseudos.keys_view()
+    for key in keys { if key.1 is .FirstLine { return "first lines" } }
+    let held = k.shared.pseudos.values_view()
+    let news = s.pseudos.keys_view()
+    let fresh = s.pseudos.values_view()
+    for key in news { if key.1 is .FirstLine { return "first lines" } }
+    if !plan.homes.is_empty() {
+        for key in news { if key.1 is .FirstLetter { return "first letters" } }
+        for key in keys { if key.1 is .FirstLetter { return "first letters" } }
+    }
+    for i in 0..keys.len() {
+        // Both maps nearly always have the same order.
+        let now = if i < news.len() && news[i] == keys[i] { fresh[i] } else { s.pseudos.lookup(keys[i]) ?? css.NO_STYLE }
+        if held[i] == now || now < s.pool.len() && held[i] < s.pool.len() && same_making(s,held[i],now) { continue }
+        if keys[i].1 is .FirstLetter { return "first letters" }
+        if !repseudo(mut plan,t,k,d,keys[i],apart) { return if apart { "pseudo-elements, no home" } else { "pseudo-elements, $not" } }
+    }
+    for i in 0..news.len() {
+        if i < keys.len() && news[i] == keys[i] || k.shared.pseudos.contains(news[i]) { continue }
+        if !repseudo(mut plan,t,k,d,news[i],apart) { return if apart { "pseudo-elements, no home" } else { "pseudo-elements, $not" } }
+    }
+    ""
+}
+
+/// A pseudo-element came, went or makes another box.
+priv fn repseudo(mut plan:Plan,t:Tree,k:Retained,d:dom.Document,key:(u32,css.Pseudo),apart:bool) -> bool {
+    let n = base.NodeId { ix:key.0 }
+    if !d.is_connected(n) || n.ix >= t.of_node.len() || t.of_node[n.ix] == NONE && !plan.broken.contains(n.ix) { return true }
+    if !apart { return false }
+    if key.1 is .Before | .After && closed(t,k,n) {
+        if !plan.homes.contains(n) { plan.homes.push(n) }
+        return plan.homes.len() <= 64
+    }
+    remake(mut plan,t,k,d,n,d.at(n).parent)
+}
+
+/// A solver over the retained state. put_back() is the inverse.
+priv fn revive(mut t:Tree,s:css.Styles) -> Ctx {
+    let held = t.retained.pop() ?? fail_empty()
+    let empty = Tree { boxes:[],lines:[],frags:[],runs:[],text:std.bytes.Bytes.new(),of_node:[],viewport:t.viewport,page:t.page,version:0 }
+    let tree = std.mem.replace(mut t,move empty)
+    if !held.prefix.is_empty() && held.solved.cuts.is_empty() { held.solved.cuts = std.mem.take(mut held.prefix[0].cuts) }
+    let oof:Vec<u32> = []
+    let origins:Vec<u32> = []
+    for x in held.solved.oof { oof.push(x.0); origins.push(x.1) }
+    let loan_of:Vec<u32> = Vec.filled(held.runs.len(),NONE)
+    for x in held.loans { loan_of[x.0] = x.1 }
+    let ls_of = move held.solved.ls_of
+    while ls_of.len() < s.pool.len() { ls_of.push(NONE) }
+    let shared = move held.shared
+    let c = Ctx {
+        resuming:true,loan_of:move loan_of,origins:move origins,sources:move held.sources
+        max_boxes:0,scale:shared.scale,t:move tree,w:move held.solved.w,measures:move held.solved.measures,history:move held.solved.history
+        ls:std.mem.take(mut shared.ls),ls_of:move ls_of,anon:move held.solved.anon,ts:move held.ts
+        exprs:css.Styles { of_node:[],pool:[],texts:[],pseudos:Map.new(),exprs:s.exprs.clone(),strings:[],version:s.version }
+        quirks:shared.quirks,quirky_lines:shared.quirky_lines,ifcs:move held.ifcs,items:move held.items,segs:move held.segs,runs:move held.runs
+        cuts:move held.solved.cuts,oof:move oof,sticky:move held.solved.sticky,widened:move held.solved.widened
+        flex:[],grids:std.mem.take(mut shared.grids),grid_of:std.mem.replace(mut shared.grid_of,Map.new()),grid_area:move held.solved.grid_area
+        grid_alias:move held.solved.grid_alias,pieces:[],ibs:[],line_stack:[],open:[],order:[],leaves:move held.leaves,live:held.solved.live
+        clipped_spans:move held.solved.clipped_spans
+        counted:held.solved.counted,dead:held.solved.dead,wide_tables:move held.solved.wide_tables,placed_heights:move held.solved.placed_heights,subgrid:move held.solved.subgrid,line_spans:move held.solved.line_spans,alts:move held.solved.alts,forgetful:move held.solved.forgetful
+        reaches:move held.solved.reaches,orthogonal_widths:move held.solved.orthogonal_widths,gen_texts:move held.solved.gen_texts,live_text:held.solved.live_text
+    }
+    c.leaves.in_place = true
+    c.old_grids = c.grids.len()
+    for i in 0..c.w.len() { c.t.boxes[i].style = shared.box_style[i] }
+    c.shared = move shared
+    move c
+}
+
+priv fn fail_empty() -> Retained {
+    Retained { version:0,leaves:Leaves {},ifcs:[],items:[],segs:[],ts:[],runs:[],loans:[],natural:[] }
+}
+
+priv fn put_back(mut c:Ctx,version:u64,move shared:Shared) {
+    let live = c.live
+    let loans:Vec<(u32,u32)> = []
+    for i in 0..c.loan_of.len().to_u32() {
+        let at = c.loan_of[i]
+        // A solve that was given up may have taken glyphs back already.
+        if at != NONE && (c.runs[i].glyphs.is_empty() || !c.t.runs[at].glyphs.is_empty()) { loans.push((i,at)) }
+    }
+    save_inputs(mut c,move loans,version,move shared)
+    c.t.retained[0].solved.live = live
+}
+
+/// Give every box its style of today. False when that takes more than
+/// laying boxes out again.
+priv fn restyle_boxes(mut c:Ctx,d:dom.Document,s:css.Styles,mut db:fonts.FontDb,mut out:Vec<u32>,mut dirty:Vec<(u32,LStyle)>) -> bool {
+    let ids:Vec<u32> = []
+    let texts = false
+    let remade:Vec<(u32,bool)> = []
+    for i in 0..c.w.len().to_u32() {
+        let was = c.shared.box_style[i]
+        if i == 0 || c.t.boxes[i].parent == NONE {
+            // A dropped piece of white space keeps a style, for paint's sake.
+            let one = if i == 0 { was } else { style_now(c,s,i) }
+            out.push(one)
+            ids.push(NONE)
+            continue
+        }
+        let now = style_now(c,s,i)
+        out.push(now)
+        ids.push(NONE)
+        if now == was { continue }
+        if now >= s.pool.len() || was >= s.pool.len() { c.why = "unowned box"; return false }
+        let b = c.t.boxes[i]
+        let lines = same_lines(mut c,s,mut db,s.pool[was].text,s.pool[now].text)
+        let moved = lines is .Moved
+        // A field's size comes from its line height.
+        if lines is .Other || moved && b.kind is .Replaced { c.why = "text style"; return false }
+        let own = !(b.kind is .Text | .Marker) && (b.node.is_some() || !(b.pseudo is .None))
+        if s.pool[was].text != s.pool[now].text { texts = true }
+        if !own {
+            // Anonymous boxes, text and markers only have the text style.
+            let ls = c.w[i].ls
+            if c.ls[ls].text != s.pool[was].text { c.why = "unowned box"; return false }
+            if s.pool[was].text != s.pool[now].text { ids[i] = c.anon_style(s.pool[now].text,now,c.ls[ls].display) }
+            if moved { dirty.push((i,c.ls[ls])); lines_moved(mut c,s,b.parent,s.pool[now].text) }
+            continue
+        }
+        if !same_making(s,was,now) || b.kind is .Replaced && (s.pool[now].contain & 1 != 0 || reframed(s,was,now)) { c.why = "box generation"; return false }
+        let grids = c.grids.len()
+        let next = c.style_of(s,now)
+        for g in grids..c.grids.len() {
+            let grid = c.grids[g].clone()
+            area_aliases(mut c.grid_alias,d.atoms,grid.columns)
+            area_aliases(mut c.grid_alias,d.atoms,grid.rows)
+            area_edges(mut c.grid_alias,d.atoms,grid.areas)
+        }
+        ids[i] = next
+        // Half-borders of a collapsed table come from its cells' styles, colours apart.
+        if c.has(i,W_COLLAPSED) || table_side(c,i) {
+            for side in 0..4 {
+                let p = s.pool[was].border[side]
+                let q = s.pool[now].border[side]
+                if p.width != q.width || p.style != q.style { c.why = "collapsed borders"; return false }
+            }
+        }
+        if c.grid_of.lookup(next) is .Some(y) && (c.grids[y].columns.subgrid || c.grids[y].rows.subgrid) { c.why = "subgrid"; return false }
+        if moved { lines_moved(mut c,s,i,s.pool[now].text); remade.push((i,true)) } else { remade.push((i,false)) }
+    }
+    // Sizes in font units are only known now that the new styles have faces.
+    metric_sizes(mut c,s)
+    ch_sizes(mut c,s)
+    for x in remade {
+        let i = x.0
+        let next = ids[i]
+        let a = c.ls[c.w[i].ls]
+        let z = c.ls[next]
+        // The letters beside such an edge were shaped with or without each other.
+        if c.t.boxes[i].kind is .Inline && (edge_joins(a,true) != edge_joins(z,true) || edge_joins(a,false) != edge_joins(z,false)) {
+            c.why = "letters meet"
+            return false
+        }
+        a.style = 0
+        a.text = 0
+        z.style = 0
+        z.text = 0
+        let g = c.grid_of.lookup(c.w[i].ls)
+        let h = c.grid_of.lookup(next)
+        let same = if g is .Some(x) && h is .Some(y) { x == y || c.grids[x] == c.grids[y] } else { g.is_none() && h.is_none() }
+        if a != z || !same || x.1 { dirty.push((i,c.ls[c.w[i].ls])) }
+    }
+    // Nothing above has touched a box yet.
+    for i in 0..ids.len() {
+        if ids[i] != NONE { c.w[i].ls = ids[i] }
+    }
+    if texts {
+        // The line breaker compares indexes, and equal metrics don't make
+        // two of them one. Name the styles a new solve would name.
+        for i in 0..c.items.len() { c.items[i].tx = c.ls[c.w[c.items[i].box].ls].text }
+        for i in 0..c.sources.raw.len() { c.sources.raw[i].tx = c.ls[c.w[c.sources.raw[i].box].ls].text }
+        keep_texts(mut c,s)
+    }
+    true
+}
+
+/// Lines and widths kept for a plain paragraph are those of its old metrics.
+priv fn lines_moved(mut c:Ctx,s:css.Styles,b:u32,tx:u32) {
+    if b >= c.leaves.index.len() || c.leaves.index[b] == NONE { return }
+    let i = c.leaves.index[b]
+    c.leaves.entries[i].to = c.leaves.entries[i].from
+    if !remember_font(mut c.leaves,tx,s.texts[tx]) { c.leaves.index[b] = NONE; return }
+    // What is recorded from now on was laid out with the new style.
+    c.leaves.entries[i].tx = tx
+    c.leaves.entries[i].min = std.f32.NAN
+    c.leaves.entries[i].max = std.f32.NAN
+}
+
+priv fn table_side(c:Ctx,b:u32) -> bool { c.t.boxes[b].kind is .Table | .TableGroup | .TableRow | .TableCell | .TableColumn && c.tx(b).collapse_borders }
+
+priv fn forget(mut c:Ctx,b:u32) {
+    if c.w[b].measure != NONE { c.measures[c.w[b].measure].out = std.f32.NAN }
+    c.w[b].history = NONE
+    if !c.forgetful.is_empty() { let _ = c.forgetful.remove(b) }
+    // Its place gives it a height only once it is laid out.
+    if c.has(b,W_OOF) && !c.placed_heights.is_empty() { let _ = c.placed_heights.remove(b) }
+    c.w[b].min_w = std.f32.NAN
+    c.w[b].max_w = std.f32.NAN
+}
+
+/// Containers that look further into their contents than a box's size,
+/// baselines and intrinsic widths, or change what is in them afterwards.
+priv fn entangled(c:Ctx,b:u32) -> bool {
+    let at = b
+    while at != NONE && at != 0 {
+        let l = c.st(at)
+        if l.column_count > 0 || !(l.column_width is .Auto) || c.w[at].flags & (W_RUBY | W_ANNOTATION) != 0 ||
+            !(c.tx(at).mode is .HorizontalTb) { return true }
+        if !c.grid_of.is_empty() && c.t.boxes[at].kind is .Grid && c.grid_of.lookup(c.w[at].ls) is .Some(g) &&
+            (c.grids[g].columns.subgrid || c.grids[g].rows.subgrid) { return true }
+        at = c.t.boxes[at].parent
+    }
+    false
+}
+
+/// Forget the sizes of `b`'s ancestors up to an independent one whose
+/// container may turn out not to notice, and queue that one.
+priv fn climb(mut c:Ctx,mut todo:Vec<Redo>,b:u32) {
+    if entangled(c,b) { c.unsure = true; return }
+    seek(mut c,mut todo,c.t.boxes[b].parent)
+}
+
+/// The same from `from` on, that box included.
+priv fn seek(mut c:Ctx,mut todo:Vec<Redo>,from:u32) {
+    let at = from
+    while at != NONE {
+        for x in todo { if x.b == at { return } }
+        let slot = c.w[at].measure
+        // Out-of-flow boxes are all placed again, and laid out if need be.
+        if c.has(at,W_OOF | W_GONE) { forget(mut c,at); return }
+        if c.has(at,W_ROOT) && !(c.t.boxes[at].kind is .TableCell) && slot != NONE && !c.measures[slot].out.is_nan() && !c.forgetful.contains(at) {
+            let earlier:Vec<Cached> = []
+            let h = c.w[at].history
+            while h != NONE {
+                if !c.history[h].size.out.is_nan() { earlier.push(c.history[h].size) }
+                h = c.history[h].next
+            }
+            let x = c.t.boxes[at]
+            todo.push(Redo { b:at,last:c.measures[slot],earlier:move earlier,min_w:c.w[at].min_w,max_w:c.w[at].max_w,wide:c.wide_tables.lookup(at),
+                baseline:x.baseline,last_baseline:x.last_baseline,margin:x.margin })
+            forget(mut c,at)
+            return
+        }
+        forget(mut c,at)
+        at = c.t.boxes[at].parent
+    }
+}
+
+/// Lay out one queued box under its old constraints. True when nothing
+/// its container could have asked has another answer.
+priv fn redo(mut c:Ctx,x:Redo) -> bool {
+    let same_out = true
+    // Measure first: that resets the edges of what's inside.
+    if !x.min_w.is_nan() {
+        let r = c.intrinsic(x.b)
+        if r.0 != x.min_w || r.1 != x.max_w || c.wide_tables.lookup(x.b) != x.wide { same_out = false }
+    }
+    for k in x.earlier {
+        if k.loose { c.loose = x.b }
+        c.layout_box(x.b,k.w,k.h,k.def,k.cw,k.ch)
+        let r = c.measures[c.w[x.b].measure]
+        if r.out != k.out || r.content != k.content { same_out = false }
+    }
+    let k = x.last
+    if k.loose { c.loose = x.b }
+    c.layout_box(x.b,k.w,k.h,k.def,k.cw,k.ch)
+    let r = c.measures[c.w[x.b].measure]
+    c.t.boxes[x.b].margin = x.margin
+    let b = c.t.boxes[x.b]
+    same_out && r.out == k.out && r.content == k.content && same(b.baseline,x.baseline) && same(b.last_baseline,x.last_baseline)
+}
+
+/// Only an out-of-flow box's own size or place, which its parent doesn't see.
+priv fn own_affair(a:LStyle,z:LStyle) -> bool {
+    LStyle { ua_margin_top:a.ua_margin_top,..z } == LStyle {
+        style:z.style,text:z.text,width:z.width,height:z.height,min_width:z.min_width,min_height:z.min_height
+        max_width:z.max_width,max_height:z.max_height,aspect:z.aspect,aspect_auto:z.aspect_auto,margin:z.margin,padding:z.padding
+        inset:z.inset,border:z.border,border_box:z.border_box,pct_edges:z.pct_edges,margins_px:z.margins_px,padding_px:z.padding_px
+        pct_height:z.pct_height,..a
+    }
+}
+
+/// The intrinsic width of an image with a percentage height depends on
+/// definite heights above it.
+priv fn forget_heights(mut c:Ctx,b:u32) {
+    let at = c.t.boxes[b].first
+    while at != NONE && at != b {
+        if c.t.boxes[at].kind is .Replaced && c.st(at).pct_height {
+            let up = at
+            while up != b && up != NONE { forget(mut c,up); up = c.t.boxes[up].parent }
+        }
+        if c.t.boxes[at].first != NONE { at = c.t.boxes[at].first; continue }
+        while at != b && at != NONE && c.t.boxes[at].next == NONE { at = c.t.boxes[at].parent }
+        if at != b && at != NONE { at = c.t.boxes[at].next }
+    }
+}
+
+priv fn resume(mut c:Ctx,s:css.Styles,mut db:fonts.FontDb,dirty:Vec<(u32,LStyle)>,styles:Vec<u32>) {
+    // Undo what follows the solver: scrolling and out-of-flow placement.
+    for i in 0..c.t.boxes.len() {
+        c.t.boxes[i].style = if i == 0 { NONE } else { styles[i] }
+        c.t.boxes[i].scroll_x = 0.0
+        c.t.boxes[i].scroll_y = 0.0
+    }
+    for p in c.t.pins {
+        if !p.fixed {
+            c.t.boxes[p.box].x = p.x
+            c.t.boxes[p.box].y = p.y
+        }
+    }
+    c.t.pins.clear()
+    for x in c.widened { c.t.boxes[x.br].w = x.was }
+    for i in 0..c.oof.len() { if c.origins[i] != NONE { c.t.boxes[c.oof[i]].origin = c.origins[i] } }
+    let todo:Vec<Redo> = []
+    for x in dirty {
+        let b = x.0
+        let z = c.st(b).to_owned()
+        // It got other contents and is what it was itself: its own size may be all there is to ask.
+        if x.1 == z && !c.has(b,W_OOF) {
+            if entangled(c,b) { c.unsure = true; return }
+            seek(mut c,mut todo,b)
+            continue
+        }
+        forget(mut c,b)
+        if x.1.height != z.height || x.1.min_height != z.min_height || x.1.max_height != z.max_height || x.1.padding != z.padding ||
+            x.1.border != z.border || x.1.border_box != z.border_box || x.1.aspect != z.aspect { forget_heights(mut c,b) }
+        if c.has(b,W_OOF) && own_affair(x.1,z) {
+            if entangled(c,b) { c.unsure = true }
+            continue
+        }
+        climb(mut c,mut todo,b)
+    }
+    while !todo.is_empty() && !c.unsure {
+        // The innermost first: its result may be all there is to do.
+        let at:u64 = 0
+        for i in 1..todo.len() { if c.w[todo[i].b].depth >= c.w[todo[at].b].depth { at = i } }
+        let x = todo.swap_remove(at) ?? break
+        // Already laid out as part of something further out.
+        if !c.measures[c.w[x.b].measure].out.is_nan() { continue }
+        if !redo(mut c,x) { climb(mut c,mut todo,x.b) }
+    }
+    if c.unsure { return }
+    c.origins.clear()
+    for i in 0..c.oof.len() {
+        c.origins.push(c.t.boxes[c.oof[i]].origin)
+        position(mut c,c.oof[i])
+    }
+    for b in c.probed.keys_view().to_vec() {
+        let .Some(old) = c.probed.lookup(b) else { continue }
+        c.t.boxes[b].margin = old.0
+        c.t.boxes[b].padding = old.1
+    }
+    overflow(mut c,s)
+    for i in 0..c.sticky.len() { stick(mut c,c.sticky[i]) }
+    if !c.t.pins.is_empty() { c.t.scroll_to(0,0.0,0.0) }
+    emit_again(mut c,mut db)
+}
+
+/// The published runs own the glyphs of whole items. A context that is
+/// measured or broken into lines again needs them back.
+@inline
+priv fn glyphs_back(mut c:Ctx,b:u32) {
+    if c.resuming { take_back(mut c,b) }
+}
+
+priv fn take_back(mut c:Ctx,b:u32) {
+    let q = c.ifcs[c.w[b].ifc]
+    let any = false
+    for i in q.from..q.to {
+        let run = c.items[i].run
+        if run == NONE || run >= c.loan_of.len() || c.loan_of[run] == NONE { continue }
+        let at = c.loan_of[run]
+        if !c.t.runs[at].glyphs.is_empty() {
+            c.runs[run].glyphs = std.mem.take(mut c.t.runs[at].glyphs)
+            any = true
+        }
+    }
+    if any { c.returned.push(b) }
+}
+
+/// New lines get runs of their own; those of a context that was only
+/// measured go back to where they were.
+priv fn emit_again(mut c:Ctx,mut db:fonts.FontDb) {
+    let done:Set<u32> = Set.new()
+    let loans:Vec<(u32,u32)> = []
+    let laid = std.mem.take(mut c.laid)
+    let widened = std.mem.take(mut c.widened)
+    for b in laid {
+        if !done.insert(b) { continue }
+        take_back(mut c,b)
+        let q = c.ifcs[c.w[b].ifc]
+        for i in q.from..q.to { if c.items[i].run != NONE { c.loan_of[c.items[i].run] = NONE } }
+        emit_box(mut c,mut db,b,true,mut [],mut loans)
+    }
+    for x in loans { c.loan_of[x.0] = x.1 }
+    for x in widened {
+        if done.contains(x.owner) { continue }
+        c.t.boxes[x.br].w = x.now
+        c.widened.push(x)
+    }
+    let back = std.mem.take(mut c.returned)
+    for b in back {
+        if done.contains(b) { continue }
+        let q = c.ifcs[c.w[b].ifc]
+        for i in q.from..q.to {
+            let run = c.items[i].run
+            if run == NONE || c.loan_of[run] == NONE || c.runs[run].glyphs.is_empty() { continue }
+            c.t.runs[c.loan_of[run]].glyphs = std.mem.take(mut c.runs[run].glyphs)
+        }
+    }
+}

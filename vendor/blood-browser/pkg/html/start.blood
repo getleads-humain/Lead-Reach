@@ -1,0 +1,660 @@
+/// Tree construction: tags. `p.tag_name`, `p.attrs`, `p.self_closing` and `p.is_end` are the token.
+namespace html
+
+priv fn on_tag(mut p: Parser, mut doc: dom.Document) {
+    before_token(mut p, mut doc)
+    if !p.is_end { p.last_start = p.tag_name }
+    if p.open.len() > 0 {
+        let a = adjusted(p)
+        if !(a.ns is .Html) && !html_rules(p, a) {
+            if p.is_end { foreign_end(mut p, mut doc) } else { foreign_start(mut p, mut doc) }
+            return
+        }
+    }
+    tag_by_mode(mut p, mut doc)
+}
+
+/// Whether a tag inside the foreign element `a` is treated as in HTML.
+priv fn html_rules(p: Parser, a: Open) -> bool {
+    if p.is_end { return false }
+    if a.flags & HTML_POINT != 0 { return true }
+    if a.flags & MATH_TEXT != 0 { return p.tag_name != base.atom.MGLYPH && p.tag_name != base.atom.MALIGNMARK }
+    a.ns is .MathMl && a.name == base.atom.ANNOTATION_XML && p.tag_name == base.atom.SVG
+}
+
+priv fn tag_by_mode(mut p: Parser, mut doc: dom.Document) {
+    let t = tag_info(p.tag_name).tag
+    if p.is_end {
+        while end_step(mut p, mut doc, t) {}
+    } else {
+        while start_step(mut p, mut doc, t) {}
+    }
+}
+
+/// One mode's turn at a start tag. True when another mode has to look at it again.
+priv fn start_step(mut p: Parser, mut doc: dom.Document, t: Tag) -> bool {
+    match p.mode {
+        .InBody => { return start_body(mut p, mut doc, t) }
+        .Initial => {
+            no_doctype(mut p, mut doc)
+            return true
+        }
+        .BeforeHtml => {
+            if t is .Html {
+                let n = doc.create_element_with(base.atom.HTML, .Html, base.NO_ATOM, std.mem.take(mut p.attrs))
+                put_root(mut p, mut doc, n)
+                return false
+            }
+            make_html(mut p, mut doc)
+            return true
+        }
+        .BeforeHead => {
+            if t is .Html { return start_body(mut p, mut doc, t) }
+            if t is .Head {
+                p.head = insert_tag(mut p, mut doc)
+                p.mode = .InHead
+                return false
+            }
+            insert_plain(mut p, mut doc, base.atom.HEAD)
+            p.head = top(p).node
+            p.mode = .InHead
+            return true
+        }
+        .InHead => { return start_head(mut p, mut doc, t) }
+        .InHeadNoscript => {
+            match t {
+                .Html => { return start_body(mut p, mut doc, t) }
+                .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Style => { return start_head(mut p, mut doc, t) }
+                .Head | .Noscript => { return false }
+                _ => {
+                    leave_noscript(mut p, mut doc)
+                    return true
+                }
+            }
+        }
+        .AfterHead => {
+            match t {
+                .Html => { return start_body(mut p, mut doc, t) }
+                .Body => {
+                    insert_tag(mut p, mut doc)
+                    p.frameset_ok = false
+                    p.mode = .InBody
+                    return false
+                }
+                .Frameset => {
+                    insert_tag(mut p, mut doc)
+                    p.mode = .InFrameset
+                    return false
+                }
+                .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => {
+                    let head = p.head
+                    let e = describe(doc, head)
+                    push_open(mut p, mut doc, e)
+                    start_head(mut p, mut doc, t)
+                    if open_index(p, head) is .Some(i) { remove_open(mut p, mut doc, i) }
+                    return false
+                }
+                .Head => { return false }
+                _ => {
+                    insert_plain(mut p, mut doc, base.atom.BODY)
+                    p.frameset_ok = true
+                    p.mode = .InBody
+                    return true
+                }
+            }
+        }
+        // A tag never comes in these two: only text and the matching end tag do.
+        .Text | .InTableText => { return false }
+        .InTable => { return start_table(mut p, mut doc, t) }
+        .InCaption => {
+            if t is .Caption | .Col | .Colgroup | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr { return end_caption(mut p, mut doc) }
+            return start_body(mut p, mut doc, t)
+        }
+        .InColumnGroup => {
+            match t {
+                .Html => { return start_body(mut p, mut doc, t) }
+                .Col => {
+                    insert_void(mut p, mut doc)
+                    return false
+                }
+                .Template => { return start_head(mut p, mut doc, t) }
+                _ => {
+                    if !top_is(p, .Colgroup) { return false }
+                    pop(mut p, mut doc)
+                    p.mode = .InTable
+                    return true
+                }
+            }
+        }
+        .InTableBody => {
+            match t {
+                .Tr => {
+                    clear_to_body(mut p, mut doc)
+                    insert_tag(mut p, mut doc)
+                    p.mode = .InRow
+                    return false
+                }
+                .Th | .Td => {
+                    clear_to_body(mut p, mut doc)
+                    insert_plain(mut p, mut doc, base.atom.TR)
+                    p.mode = .InRow
+                    return true
+                }
+                .Caption | .Col | .Colgroup | .Tbody | .Tfoot | .Thead => { return end_table_body(mut p, mut doc) }
+                _ => { return start_table(mut p, mut doc, t) }
+            }
+        }
+        .InRow => {
+            match t {
+                .Th | .Td => {
+                    clear_to_row(mut p, mut doc)
+                    insert_tag(mut p, mut doc)
+                    p.mode = .InCell
+                    push_marker(mut p)
+                    return false
+                }
+                .Caption | .Col | .Colgroup | .Tbody | .Tfoot | .Thead | .Tr => { return end_row(mut p, mut doc) }
+                _ => { return start_table(mut p, mut doc, t) }
+            }
+        }
+        .InCell => {
+            if t is .Caption | .Col | .Colgroup | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr {
+                if !in_table_scope(p, base.atom.TD) && !in_table_scope(p, base.atom.TH) { return false }
+                close_cell(mut p, mut doc)
+                return true
+            }
+            return start_body(mut p, mut doc, t)
+        }
+        .InTemplate => {
+            let next: Mode = match t {
+                .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => {
+                    return start_head(mut p, mut doc, t)
+                }
+                .Caption | .Colgroup | .Tbody | .Tfoot | .Thead => .InTable
+                .Col => .InColumnGroup
+                .Tr => .InTableBody
+                .Td | .Th => .InRow
+                _ => .InBody
+            }
+            if p.templates.len() > 0 { p.templates[p.templates.len() - 1] = next }
+            p.mode = next
+            return true
+        }
+        .AfterBody | .AfterAfterBody => {
+            if t is .Html { return start_body(mut p, mut doc, t) }
+            p.mode = .InBody
+            return true
+        }
+        .InFrameset => {
+            match t {
+                .Html => { return start_body(mut p, mut doc, t) }
+                .Frameset => { insert_tag(mut p, mut doc) }
+                .Frame => { insert_void(mut p, mut doc) }
+                .Noframes => { return start_head(mut p, mut doc, t) }
+                _ => {}
+            }
+            return false
+        }
+        .AfterFrameset | .AfterAfterFrameset => {
+            if t is .Html { return start_body(mut p, mut doc, t) }
+            if t is .Noframes { return start_head(mut p, mut doc, t) }
+            return false
+        }
+    }
+}
+
+// ---- In head --------------------------------------------------------------------------------
+
+/// Put the element in and read its content as text.
+priv fn start_text(mut p: Parser, mut doc: dom.Document, state: State) -> base.NodeId {
+    let n = insert_tag(mut p, mut doc)
+    p.state = state
+    p.back = p.mode
+    p.mode = .Text
+    n
+}
+
+priv fn start_head(mut p: Parser, mut doc: dom.Document, t: Tag) -> bool {
+    match t {
+        .Html => { return start_body(mut p, mut doc, t) }
+        .Base | .Basefont | .Bgsound | .Link => { insert_void(mut p, mut doc) }
+        .Meta => {
+            let n = insert_void(mut p, mut doc)
+            on_meta(mut p, doc, n)
+        }
+        .Title => { start_text(mut p, mut doc, .Rcdata) }
+        .Noframes | .Style => { start_text(mut p, mut doc, .Rawtext) }
+        .Noscript if p.o.scripting => { start_text(mut p, mut doc, .Rawtext) }
+        .Noscript => {
+            if p.mode is .InHead {
+                insert_tag(mut p, mut doc)
+                p.mode = .InHeadNoscript
+            } else {
+                leave_head(mut p, mut doc)
+                return true
+            }
+        }
+        .Script => {
+            let n = start_text(mut p, mut doc, .Script)
+            // A script in a fragment never runs.
+            let f = if p.context.node.is_some() { dom.F_SCRIPT_STARTED } else { dom.F_PARSER_INSERTED }
+            doc.nodes[n.ix].flags = doc.nodes[n.ix].flags | f
+        }
+        .Template => { start_template(mut p, mut doc) }
+        .Head => {}
+        _ => {
+            leave_head(mut p, mut doc)
+            return true
+        }
+    }
+    false
+}
+
+priv fn start_template(mut p: Parser, mut doc: dom.Document) {
+    push_marker(mut p)
+    p.frameset_ok = false
+    p.mode = .InTemplate
+    p.templates.push(.InTemplate)
+    let host = top(p)
+    let host_is_root = p.open.len() == 1
+    let mode = ""
+    for i in 0..p.attrs.len() {
+        if p.attrs[i].name == base.atom.SHADOWROOTMODE { mode = lowered(p.attrs[i].value) }
+    }
+    if (mode == "open" || mode == "closed") && p.o.shadow_roots && !host_is_root && doc.nodes[host.node.ix].shadow.is_none()
+        && may_host_shadow(doc, host) {
+        let flags = dom.F_SHADOW_DECLARATIVE
+        if mode == "closed" { flags = flags | dom.F_SHADOW_CLOSED }
+        for i in 0..p.attrs.len() {
+            let a = p.attrs[i].name
+            if a == base.atom.SHADOWROOTDELEGATESFOCUS { flags = flags | dom.F_SHADOW_DELEGATES_FOCUS }
+            if a == base.atom.SHADOWROOTSERIALIZABLE { flags = flags | dom.F_SHADOW_SERIALIZABLE }
+            if doc.atoms.text(a) == "shadowrootcustomelementregistry" { flags |= dom.F_NULL_REGISTRY | dom.F_REGISTRY_MARK }
+            if a == base.atom.SHADOWROOTCLONABLE { flags = flags | dom.F_SHADOW_CLONABLE }
+            if a == base.atom.SHADOWROOTSLOTASSIGNMENT && lowered(p.attrs[i].value) == "manual" {
+                flags = flags | dom.F_SHADOW_MANUAL_SLOTS
+            }
+        }
+        // The template is never in the tree: its content is the shadow root.
+        let n = doc.create_element_with(base.atom.TEMPLATE, .Html, base.NO_ATOM, std.mem.take(mut p.attrs))
+        let root = doc.create_shadow(host.node, flags)
+        doc.nodes[n.ix].content = root
+        let e = describe(doc, n)
+        push_open(mut p, mut doc, e)
+    } else {
+        let _ = insert_tag(mut p, mut doc)
+    }
+}
+
+/// The elements `attachShadow` accepts.
+priv fn may_host_shadow(doc: dom.Document, e: Open) -> bool {
+    if !(e.ns is .Html) { return false }
+    if e.tag is .Article | .Aside | .Blockquote | .Body | .Div | .Footer | .H1 | .H2 | .H3 | .H4 | .H5 | .H6 | .Header
+        | .Main | .Nav | .P | .Section | .Span { return true }
+    is_custom_name(doc.atoms.text(e.name))
+}
+
+priv fn is_custom_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() < 2 || b[0] < 'a' || b[0] > 'z' || scan1(b, 0, '-') == b.len() { return false }
+    !(s == "annotation-xml" || s == "color-profile" || s == "font-face" || s == "font-face-src" || s == "font-face-uri"
+        || s == "font-face-format" || s == "font-face-name" || s == "missing-glyph")
+}
+
+// ---- In body --------------------------------------------------------------------------------
+
+/// Add the attributes the element doesn't have yet: a second `<html>` or `<body>`.
+priv fn merge_attrs(mut p: Parser, mut doc: dom.Document, n: base.NodeId) {
+    let attrs = std.mem.take(mut p.attrs)
+    for a in attrs {
+        if !doc.has_attr(n, a.name) { doc.set_attr(n, a.name, a.value) }
+    }
+}
+
+priv fn attr_is(p: Parser, name: base.Atom, want: str) -> bool {
+    for i in 0..p.attrs.len() {
+        if p.attrs[i].name == name { return lowered(p.attrs[i].value) == want }
+    }
+    false
+}
+
+priv fn start_body(mut p: Parser, mut doc: dom.Document, t: Tag) -> bool {
+    match t {
+        .Other | .Span | .Sub | .Sup | .Var | .Ruby | .Selectedcontent => {
+            reconstruct(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+        }
+        .Address | .Article | .Aside | .Blockquote | .Center | .Details | .Dialog | .Dir | .Div | .Dl | .Fieldset
+            | .Figcaption | .Figure | .Footer | .Header | .Hgroup | .Main | .Menu | .Nav | .Ol | .P | .Search | .Section
+            | .Summary | .Ul => {
+            close_p(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+        }
+        .A => {
+            if fmt_of_tag(p, .A) is .Some(i) {
+                let old = p.fmt[i].node
+                adoption(mut p, mut doc, base.atom.A)
+                if fmt_index(p, old) is .Some(k) { let _ = try p.fmt.remove(k) }
+                if is_open(doc, old) && (open_index(p, old) is .Some(k)) { remove_open(mut p, mut doc, k) }
+            }
+            start_formatting(mut p, mut doc)
+        }
+        .B | .Big | .Code | .Em | .Font | .I | .S | .Small | .Strike | .Strong | .Tt | .U => { start_formatting(mut p, mut doc) }
+        .Nobr => {
+            reconstruct(mut p, mut doc)
+            if in_scope(p, base.atom.NOBR) { adoption(mut p, mut doc, base.atom.NOBR) }
+            start_formatting(mut p, mut doc)
+        }
+        .Li => {
+            p.frameset_ok = false
+            if top(p).flags & HAS_LI != 0 {
+                implied_ends(mut p, mut doc, .Li)
+                pop_through(mut p, mut doc, base.atom.LI)
+            }
+            close_p(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+        }
+        .Dd | .Dt => {
+            p.frameset_ok = false
+            if top(p).flags & HAS_DD != 0 {
+                let i = p.open.len() - 1
+                while i > 0 && !(p.open[i].tag is .Dd | .Dt) { i -= 1 }
+                cut_open(mut p, mut doc, i)
+            }
+            close_p(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+        }
+        .H1 | .H2 | .H3 | .H4 | .H5 | .H6 => {
+            close_p(mut p, mut doc)
+            if top(p).flags & HEADING != 0 { pop(mut p, mut doc) }
+            insert_tag(mut p, mut doc)
+        }
+        .Area | .Br | .Embed | .Img | .Keygen | .Wbr => {
+            reconstruct(mut p, mut doc)
+            insert_void(mut p, mut doc)
+            p.frameset_ok = false
+        }
+        .Image => {
+            p.tag_name = base.atom.IMG
+            return start_body(mut p, mut doc, .Img)
+        }
+        .Input => {
+            if p.context.tag is .Select { return false }
+            if top(p).flags & HAS_SELECT != 0 { pop_through(mut p, mut doc, base.atom.SELECT) }
+            reconstruct(mut p, mut doc)
+            let hidden = attr_is(p, base.atom.TYPE, "hidden")
+            insert_void(mut p, mut doc)
+            if !hidden { p.frameset_ok = false }
+        }
+        .Param | .Source | .Track => { insert_void(mut p, mut doc) }
+        .Hr => {
+            close_p(mut p, mut doc)
+            if top(p).flags & HAS_SELECT != 0 { implied_ends(mut p, mut doc, .Other) }
+            insert_void(mut p, mut doc)
+            p.frameset_ok = false
+        }
+        .Base | .Basefont | .Bgsound | .Link | .Meta | .Noframes | .Script | .Style | .Template | .Title => {
+            return start_head(mut p, mut doc, t)
+        }
+        .Html => { if !is_open_name(p, base.atom.TEMPLATE) && p.open.len() > 0 { merge_attrs(mut p, mut doc, p.open[0].node) } }
+        .Body => {
+            if p.open.len() > 1 && p.open[1].tag is .Body && !is_open_name(p, base.atom.TEMPLATE) {
+                p.frameset_ok = false
+                let body = p.open[1].node
+                merge_attrs(mut p, mut doc, body)
+            }
+        }
+        .Frameset => {
+            if p.open.len() > 1 && p.open[1].tag is .Body && p.frameset_ok {
+                let body = p.open[1].node
+                doc.remove(body)
+                cut_open(mut p, mut doc, 1)
+                insert_tag(mut p, mut doc)
+                p.mode = .InFrameset
+            }
+        }
+        .Pre | .Listing => {
+            close_p(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+            p.skip_lf = true
+            p.frameset_ok = false
+        }
+        .Form => {
+            let inert = in_template(p)
+            if p.form.is_some() && !inert { return false }
+            close_p(mut p, mut doc)
+            let n = insert_tag(mut p, mut doc)
+            if !inert { p.form = n }
+        }
+        .Plaintext => {
+            close_p(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+            p.state = .Plaintext
+        }
+        .Button => {
+            if in_scope(p, base.atom.BUTTON) { pop_through(mut p, mut doc, base.atom.BUTTON) }
+            reconstruct(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+            p.frameset_ok = false
+        }
+        .Applet | .Marquee | .Object => {
+            reconstruct(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+            push_marker(mut p)
+            p.frameset_ok = false
+        }
+        .Table => {
+            if !(doc.quirks is .Yes) { close_p(mut p, mut doc) }
+            insert_tag(mut p, mut doc)
+            p.frameset_ok = false
+            p.mode = .InTable
+        }
+        .Textarea => {
+            start_text(mut p, mut doc, .Rcdata)
+            p.skip_lf = true
+            p.frameset_ok = false
+        }
+        .Xmp => {
+            close_p(mut p, mut doc)
+            reconstruct(mut p, mut doc)
+            p.frameset_ok = false
+            start_text(mut p, mut doc, .Rawtext)
+        }
+        .Iframe => {
+            p.frameset_ok = false
+            start_text(mut p, mut doc, .Rawtext)
+        }
+        .Noembed => { start_text(mut p, mut doc, .Rawtext) }
+        .Noscript => {
+            if p.o.scripting { start_text(mut p, mut doc, .Rawtext) } else {
+                reconstruct(mut p, mut doc)
+                insert_tag(mut p, mut doc)
+            }
+        }
+        .Select => {
+            if p.context.tag is .Select { return false }
+            if top(p).flags & HAS_SELECT != 0 {
+                pop_through(mut p, mut doc, base.atom.SELECT)
+                return false
+            }
+            reconstruct(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+            p.frameset_ok = false
+        }
+        .Option => {
+            if top(p).flags & HAS_SELECT != 0 { implied_ends(mut p, mut doc, .Optgroup) } else if top_is(p, .Option) { pop(mut p, mut doc) }
+            reconstruct(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+        }
+        .Optgroup => {
+            if top(p).flags & HAS_SELECT != 0 { implied_ends(mut p, mut doc, .Other) } else if top_is(p, .Option) { pop(mut p, mut doc) }
+            reconstruct(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+        }
+        .Rb | .Rtc => {
+            if in_scope(p, base.atom.RUBY) { implied_ends(mut p, mut doc, .Other) }
+            insert_tag(mut p, mut doc)
+        }
+        .Rp | .Rt => {
+            if in_scope(p, base.atom.RUBY) { implied_ends(mut p, mut doc, .Rtc) }
+            insert_tag(mut p, mut doc)
+        }
+        .Math => {
+            reconstruct(mut p, mut doc)
+            insert_foreign(mut p, mut doc, .MathMl)
+        }
+        .Svg => {
+            reconstruct(mut p, mut doc)
+            insert_foreign(mut p, mut doc, .Svg)
+        }
+        .Caption | .Col | .Colgroup | .Frame | .Head | .Tbody | .Td | .Tfoot | .Th | .Thead | .Tr => {}
+    }
+    false
+}
+
+priv fn start_formatting(mut p: Parser, mut doc: dom.Document) {
+    reconstruct(mut p, mut doc)
+    let n = insert_tag(mut p, mut doc)
+    push_fmt(mut p, doc, n)
+}
+
+// ---- In table -------------------------------------------------------------------------------
+
+priv fn start_table(mut p: Parser, mut doc: dom.Document, t: Tag) -> bool {
+    match t {
+        .Caption => {
+            clear_to_table(mut p, mut doc)
+            push_marker(mut p)
+            insert_tag(mut p, mut doc)
+            p.mode = .InCaption
+        }
+        .Colgroup => {
+            clear_to_table(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+            p.mode = .InColumnGroup
+        }
+        .Col => {
+            clear_to_table(mut p, mut doc)
+            insert_plain(mut p, mut doc, base.atom.COLGROUP)
+            p.mode = .InColumnGroup
+            return true
+        }
+        .Tbody | .Tfoot | .Thead => {
+            clear_to_table(mut p, mut doc)
+            insert_tag(mut p, mut doc)
+            p.mode = .InTableBody
+        }
+        .Td | .Th | .Tr => {
+            clear_to_table(mut p, mut doc)
+            insert_plain(mut p, mut doc, base.atom.TBODY)
+            p.mode = .InTableBody
+            return true
+        }
+        .Table => {
+            if !in_table_scope(p, base.atom.TABLE) { return false }
+            pop_through(mut p, mut doc, base.atom.TABLE)
+            p.mode = mode_for(p)
+            return true
+        }
+        .Style | .Script | .Template => { return start_head(mut p, mut doc, t) }
+        .Input if attr_is(p, base.atom.TYPE, "hidden") => { insert_void(mut p, mut doc) }
+        .Form => {
+            let inert = in_template(p)
+            if p.form.is_some() && !inert { return false }
+            let n = insert_void(mut p, mut doc)
+            if !inert { p.form = n }
+        }
+        _ => {
+            p.foster = true
+            let again = start_body(mut p, mut doc, t)
+            p.foster = false
+            return again
+        }
+    }
+    false
+}
+
+// ---- Foreign content ------------------------------------------------------------------------
+
+/// Insert the tag as an SVG or MathML element, with its names in their proper case.
+priv fn insert_foreign(mut p: Parser, mut doc: dom.Document, ns: dom.Ns) {
+    let attrs = std.mem.take(mut p.attrs)
+    load_spellings(mut p.spell, mut doc)
+    for attr in mut attrs { fix_attr(p.spell, mut doc, mut attr, ns) }
+    let name = p.tag_name
+    if ns is .Svg { name = fix_svg_name(p.spell, name) }
+    let n = insert_element(mut p, mut doc, name, ns, move attrs)
+    if name == base.atom.SCRIPT && ns is .Svg {
+        let f = if p.context.node.is_some() { dom.F_SCRIPT_STARTED } else { dom.F_PARSER_INSERTED }
+        doc.nodes[n.ix].flags |= f
+    }
+    if !p.self_closing { return }
+    if name == base.atom.SCRIPT && ns is .Svg { script_done(mut p, mut doc) } else { pop(mut p, mut doc) }
+}
+
+/// Start tags that end foreign content.
+priv fn breaks_out(p: Parser) -> bool {
+    match tag_info(p.tag_name).tag {
+        .B | .Big | .Blockquote | .Body | .Br | .Center | .Code | .Dd | .Div | .Dl | .Dt | .Em | .Embed | .H1 | .H2 | .H3 | .H4
+            | .H5 | .H6 | .Head | .Hr | .I | .Img | .Li | .Listing | .Menu | .Meta | .Nobr | .Ol | .P | .Pre | .Ruby | .S
+            | .Small | .Span | .Strong | .Strike | .Sub | .Sup | .Table | .Tt | .U | .Ul | .Var => true
+        .Font => {
+            for i in 0..p.attrs.len() {
+                let a = p.attrs[i].name
+                if a == base.atom.COLOR || a == base.atom.FACE || a == base.atom.SIZE { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn pop_foreign(mut p: Parser, mut doc: dom.Document) {
+    while p.open.len() > 1 && !(top(p).ns is .Html) && top(p).flags & (MATH_TEXT | HTML_POINT) == 0 { pop(mut p, mut doc) }
+}
+
+priv fn foreign_start(mut p: Parser, mut doc: dom.Document) {
+    if breaks_out(p) {
+        pop_foreign(mut p, mut doc)
+        tag_by_mode(mut p, mut doc)
+        return
+    }
+    insert_foreign(mut p, mut doc, adjusted(p).ns)
+}
+
+priv fn foreign_end(mut p: Parser, mut doc: dom.Document) {
+    let name = p.tag_name
+    if name == base.atom.BR || name == base.atom.P {
+        pop_foreign(mut p, mut doc)
+        tag_by_mode(mut p, mut doc)
+        return
+    }
+    if name == base.atom.SCRIPT && top(p).name == name && top(p).ns is .Svg {
+        script_done(mut p, mut doc)
+        return
+    }
+    let i = p.open.len() - 1
+    while i > 0 {
+        if same_name(doc, p.open[i].name, name) {
+            cut_open(mut p, mut doc, i)
+            return
+        }
+        i -= 1
+        if p.open[i].ns is .Html {
+            tag_by_mode(mut p, mut doc)
+            return
+        }
+    }
+}
+
+/// Whether an open element's name is the end tag's, which is in lower case.
+priv fn same_name(doc: dom.Document, a: base.Atom, low: base.Atom) -> bool {
+    if a == low { return true }
+    let x: [u8] = doc.atoms.text(a)
+    let y: [u8] = doc.atoms.text(low)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if lower(x[i]) != y[i] { return false }
+    }
+    true
+}

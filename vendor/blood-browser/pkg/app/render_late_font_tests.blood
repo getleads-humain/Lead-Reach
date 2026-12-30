@@ -1,0 +1,43 @@
+namespace app
+
+test "final actions can demand a font not used at initial layout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // FIX_SIMPLE from tools/fonts/make_fixtures.py, encoded as WOFF2.
+        // Its A advances by 0.6em, unlike either default fallback.
+        let j = Job {
+            width:300,height:60,selector:"#label"
+            html:.Some("""
+                <!doctype html><style>
+                @font-face{font-family:Late;src:url(data:font/woff2;base64,d09GMgABAAAAAAHYAAoAAAAABBAAAAGOAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAABmAAbAqCAIEzATYCJAMsCxgABCAFgRAHRhv6AgAeB7lZ5hqUiJC2vZ14+P/9vu1z7xvVPJ4GN6m2+iQksQiV7O3TxCokSCST1/8A9QKT0zX46Caf/vAxW+Shjq0PlkgUAAdSYIsCK6AowexmEeKh1rk89157ohwvY0SVQqYXgDn/bq6eHLnHVNvzTRWA+LqH6AEJGZ2yQKfCVrRrlSU95tvssGPOeJajhB7z8K8uP1ruu+eWRf/qBIIaLO1GHQYwFq1oBIFwVRK0KMYNVU1FVLVgdu392ze+oeicn4kG4x+OPOTh1ocOTv73r2PgYYXtDwIYbg/q+QxJaFGvkh72SIC0NX0RCO4uWvRyT8vM10b+DA9e7Aaf1u9etr8lWQJBvllONT6dpLStAgDQEF/jN2kr6SSm8TUYjsq1PwACDQqhVpIAQBKotlqAUIsASY1aAarVaJFFUSe06p6TpNkQVE8nLj52tWfDvtMXnsnKKreVFjvmqh4b7HPaBesdcsQlJ+1zfqOOuyWg1PiL8G02YNA06z23zMpIkfPhPcfq9h24dPHQXxkAAA==)}
+                span{display:inline-block;font:20px/24px serif}
+                .active span{font-family:Late,serif}
+                </style><span id=label>AAAAAAAAAA</span>
+                """)
+            actions:[.Evaluate("document.body.className='active'")]
+        }
+        let o = render(j)
+        assert o.ok()
+        assert o.width == 120 && o.height == 24
+        let early = (j.html ?? "").replace("<span id=label>", "<body class=active><span id=label>")
+        let status = render(Job { html:.Some(move early), what:.Evaluate,
+            source:"Array.from(document.fonts).map(f=>f.status).join(',')" })
+        assert status.ok() && std.text.from_utf8(status.body)? == "\"loaded\""
+    }
+}
+
+test "a script that measures text while the page is read sees a font whose preload has come" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // FIX_SIMPLE again: ten letters of 0.6em are 120 wide.
+        let font = "data:font/woff2;base64,d09GMgABAAAAAAHYAAoAAAAABBAAAAGOAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAABmAAbAqCAIEzATYCJAMsCxgABCAFgRAHRhv6AgAeB7lZ5hqUiJC2vZ14+P/9vu1z7xvVPJ4GN6m2+iQksQiV7O3TxCokSCST1/8A9QKT0zX46Caf/vAxW+Shjq0PlkgUAAdSYIsCK6AowexmEeKh1rk89157ohwvY0SVQqYXgDn/bq6eHLnHVNvzTRWA+LqH6AEJGZ2yQKfCVrRrlSU95tvssGPOeJajhB7z8K8uP1ruu+eWRf/qBIIaLO1GHQYwFq1oBIFwVRK0KMYNVU1FVLVgdu392ze+oeicn4kG4x+OPOTh1ocOTv73r2PgYYXtDwIYbg/q+QxJaFGvkh72SIC0NX0RCO4uWvRyT8vM10b+DA9e7Aaf1u9etr8lWQJBvllONT6dpLStAgDQEF/jN2kr6SSm8TUYjsq1PwACDQqhVpIAQBKotlqAUIsASY1aAarVaJFFUSe06p6TpNkQVE8nLj52tWfDvtMXnsnKKreVFjvmqh4b7HPaBesdcsQlJ+1zfqOOuyWg1PiL8G02YNA06z23zMpIkfPhPcfq9h24dPHQXxkAAA=="
+        for display in ["auto", "optional"] {
+            let o = render(Job { what:.Evaluate, until:.Load, source:"document.fonts.size+' '+seen", html:.Some("""
+                <!doctype html><link rel=preload as=font crossorigin href="$font">
+                <style>@font-face{font-family:Early;src:url($font);font-display:$display}span{font:20px/24px Early,serif}</style>
+                <script src="data:text/javascript,1"></script>
+                <span id=t>AAAAAAAAAA</span><script>var seen=t.getBoundingClientRect().width</script>
+                """) })
+            assert o.ok()
+            assert std.text.from_utf8(o.body)? == "\"1 120\""
+        }
+    }
+}

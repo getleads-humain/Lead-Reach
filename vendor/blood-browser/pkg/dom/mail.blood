@@ -1,0 +1,24 @@
+namespace dom
+
+/// One address in an HTML email control, after value sanitization.
+pub fn valid_mail(s: str) -> bool {
+    let at = s.find("@") ?? s.len()
+    if at == 0 || at + 1 >= s.len() { return false }
+    let count: u64 = 0
+    for i in 0..s.len() {
+        if i == at { continue }
+        let c = s.byte(i)
+        let alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if i < at {
+            if !alnum && !(c is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '.') { return false }
+        } else if c == '.' {
+            if count == 0 || s.byte(i - 1) == '-' { return false }
+            count = 0
+        } else {
+            if !alnum && (c != '-' || count == 0) { return false }
+            count += 1
+            if count > 63 { return false }
+        }
+    }
+    count > 0 && !s.ends_with("-")
+}

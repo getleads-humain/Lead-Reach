@@ -1,0 +1,102 @@
+namespace web
+
+priv fn service_client(mut rt:js.Runtime, reg:u32, doc:u32) -> js.Value {
+    let number = client_number(mut rt.host,doc)
+    let h = add_client(mut rt,Client {reg,doc,number})
+    wrap_client(mut rt,h)
+}
+priv fn client_number(mut h:Host, doc:u32) -> u64 {
+    let known = if doc == h.at { h.view.client } else { h.parked[doc].view.client }
+    if known != 0 { return known }
+    let made = h.io.fresh_id().raw
+    if doc == h.at { h.view.client = made } else { h.parked[doc].view.client = made }
+    made
+}
+/// Shaped like the identifiers other browsers use. The number alone tells clients apart.
+priv fn client_name(number:u64) -> str {
+    let out = "00000000-0000-4000-8000-"
+    for i in 0u64..12 {
+        let at = ((number >> (44 - 4 * i)) & 15).to_u32()
+        out.push("0123456789abcdef"[at..at + 1])
+    }
+    out
+}
+/// The document a client object stands for, unless another one took its place.
+priv fn client_doc(h:Host, client:Client) -> u32 {
+    if client.doc >= h.documents() || client.doc == h.at || h.parked[client.doc].view.client != client.number { NO_SLOT } else { client.doc }
+}
+pub fn Client_url(rt:js.Runtime, this:Handle) -> str {
+    let doc = client_doc(rt.host,rt.host.slots.client.at[this.ix])
+    if doc == NO_SLOT { return "" }
+    rt.host.parked[doc].doc.url.clone()
+}
+pub fn Client_id(rt:js.Runtime, this:Handle) -> str { client_name(rt.host.slots.client.at[this.ix].number) }
+pub fn Client_type() -> str { "window" }
+priv fn client_visible(h:Host, reg:u32, doc:u32, all:bool) -> bool {
+    if reg >= h.services.registrations.len() || doc >= h.documents() || doc == h.at { return false }
+    if h.parked[doc].view.retired || h.parked[doc].view.opaque_origin || h.parked[doc].view.phase is .Empty { return false }
+    if fetch_origin(h.parked[doc].doc.url) != h.services.registrations[reg].origin { return false }
+    all || (h.services.control.lookup(doc) ?? NO_SLOT) == reg
+}
+pub fn Clients_get(mut rt:js.Runtime, id:str) -> js.Value {
+    let reg = service_current(rt.host)
+    for doc in 0u32..rt.host.documents() {
+        if doc == rt.host.at || rt.host.parked[doc].view.client == 0 || client_name(rt.host.parked[doc].view.client) != id { continue }
+        if client_visible(rt.host,reg,doc,true) { return service_client(mut rt,reg,doc) }
+    }
+    js.UNDEFINED
+}
+pub fn Clients_match_all(mut rt:js.Runtime, opts:js.Value) -> js.Value fails { js.Throw } {
+    let all = if opts.is_object() { let x = rt.get_str(opts,"includeUncontrolled")?;rt.truthy(x) } else { false }
+    let reg = service_current(rt.host)
+    let list = rt.new_array([])
+    for doc in 0u32..rt.host.documents() {
+        if client_visible(rt.host,reg,doc,all) {
+            let client = service_client(mut rt,reg,doc)
+            rt.array_push(list,client)
+        }
+    }
+    list
+}
+pub fn ServiceWorker_post_message(mut rt:js.Runtime, this:Handle, value:js.Value, transfer:js.Value) fails { js.Throw } {
+    let reg = rt.host.slots.service_worker.at[this.ix].reg
+    if rt.host.services.registrations[reg].phase == "redundant" || !service_boot(mut rt.host,reg) {
+        fail dom_error(mut rt,"InvalidStateError","Worker is redundant")
+    }
+    let target = rt.host.services.registrations[reg].doc
+    service_send(mut rt,reg,target,value,transfer,7)?
+}
+pub fn Client_post_message(mut rt:js.Runtime, this:Handle, value:js.Value, transfer:js.Value) fails { js.Throw } {
+    let client = client_doc(rt.host,rt.host.slots.client.at[this.ix])
+    let reg = rt.host.slots.client.at[this.ix].reg
+    if client_visible(rt.host,reg,client,true) { service_send(mut rt,reg,client,value,transfer,10)? }
+}
+
+priv fn service_send(mut rt:js.Runtime, reg:u32, target:u32, value:js.Value, transfer:js.Value, op:u32) fails { js.Throw } {
+    let items = if !transfer.is_object() || rt.class_of(transfer)==js.CLASS_ARRAY { transfer } else { rt.get_str(transfer,"transfer")? }
+    let list = if items.is_object() { rt.iterate_to_vec(items)? } else { Vec.new<js.Value>() }
+    let graph = worker_graph(mut rt,target,value,list)?
+    let client = rt.host.at
+    service_post(mut rt.host,target,ServiceJob {reg,op,client,graph:move graph})
+}
+priv fn service_message(mut rt:js.Runtime, task:ServiceJob) fails { js.Throw } {
+    let graph = task.graph.clone()
+    let (data,ports) = unpack_fields(mut rt,mut graph)?
+    let origin = rt.str(rt.host.services.registrations[task.reg].origin)
+    let to_worker = task.op == 7
+    let source = if to_worker { service_client(mut rt,task.reg,task.client) } else { service_wrapper(mut rt,task.reg,true) }
+    let receiver = if to_worker { rt.global() } else { Navigator_service_worker(mut rt) }
+    let target = unwrap(rt,receiver)
+    let h = new_event(mut rt,if to_worker { CLS_EXTENDABLE_MESSAGE_EVENT } else { CLS_MESSAGE_EVENT },"message",EventInit {})
+    event_field(mut rt,h,"pending",js.Value.int(1))
+    event_field(mut rt,h,"source",source)
+    event_field(mut rt,h,"origin",origin)
+    event_field(mut rt,h,"data",data)
+    event_field(mut rt,h,"ports",ports)
+    let _ = dispatch_event(mut rt,target,h,true)
+    lifetime_end(mut rt,h,false)
+}
+pub fn ExtendableMessageEvent_source(mut rt:js.Runtime, this:Handle) -> js.Value { field_or(mut rt,this,"source",js.NULL) }
+pub fn ExtendableMessageEvent_data(mut rt:js.Runtime, this:Handle) -> js.Value { field_or(mut rt,this,"data",js.NULL) }
+pub fn ExtendableMessageEvent_origin(mut rt:js.Runtime, this:Handle) -> js.Value { field_or(mut rt,this,"origin",js.EMPTY_STRING) }
+pub fn ExtendableMessageEvent_ports(mut rt:js.Runtime, this:Handle) -> js.Value { field_or(mut rt,this,"ports",js.NULL) }

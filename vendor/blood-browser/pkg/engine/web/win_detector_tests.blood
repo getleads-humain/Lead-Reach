@@ -1,0 +1,21 @@
+namespace web
+
+test "idle state changes only after start and stops with its signal" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    rt.host.doc.url = "https://idle.test/"
+    rt.host.tools.grants.push(PermissionOverride {origin:"",name:"idle-detection",state:"granted"})
+    install_bindings(mut rt,false)
+    assert win_eval(mut rt,"var d=new IdleDetector(), c=new AbortController(), count=0; d.onchange=()=>count++; d.userState===null")? == js.TRUE
+    let _ = win_eval(mut rt,"d.start({signal:c.signal})")?
+    rt.run_jobs()?
+    assert win_eval(mut rt,"count===1 && d.userState==='active' && d.screenState==='unlocked'")? == js.TRUE
+    rt.host.platform.idle_state = 3
+    idle_update(mut rt)
+    idle_update(mut rt)
+    assert win_eval(mut rt,"count===2 && d.userState==='idle' && d.screenState==='locked'")? == js.TRUE
+    let _ = win_eval(mut rt,"c.abort()")?
+    rt.host.platform.idle_state = 0
+    idle_update(mut rt)
+    assert win_eval(mut rt,"count===2 && d.userState===null && d.screenState===null")? == js.TRUE
+}

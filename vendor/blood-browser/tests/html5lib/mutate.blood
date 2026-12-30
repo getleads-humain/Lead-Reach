@@ -1,0 +1,47 @@
+/// Deterministically mutate random ranges of local HTML pages. Pass paths, never URLs.
+namespace html
+
+priv fn exercise(b: [u8], mut rng: std.rand.Rng) -> bool {
+    let opts = Options { charset: "utf-8", scripting: true }
+    let full = parse(b, opts)
+    let d = dom.Document.new()
+    let p = Parser.new(opts)
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.num.min(b.len(), at + 1 + rng.below(127))
+        p.feed(mut d, b[at..end])
+        while p.run(mut d) is .Script(_) {}
+        at = end
+    }
+    p.finish()
+    while p.run(mut d) is .Script(_) {}
+    serialize(d, d.root, false) == serialize(full, full.root, false)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let rng = std.rand.seeded(192031)
+    let ops = ["<", "</", "\0", "&", "&#x", "'", ">", "<script>", "</script>", "<table>", "<template>", "</b>", "<svg>", "<![CDATA[", "]]>"]
+    for path in args {
+        let .Some(b) = (try std.sys.Fs.read(path)).ok() else { return 2 }
+        if b.len() == 0 { return 2 }
+        for i in 0..500 {
+            let at = rng.below(b.len())
+            let end = std.num.min(b.len(), at + 16384)
+            let data = std.bytes.Bytes.new()
+            while at < end {
+                let stop = std.num.min(end, at + rng.below(1024))
+                data.push_bytes(b.view_of()[at..stop])
+                at = stop + 1 + rng.below(32)
+                if rng.below(2) == 0 { data.push_byte(rng.below(256).to_u8()) }
+                else { data.push_str(ops[rng.below(ops.len())]) }
+            }
+            if !exercise(data, mut rng) {
+                std.sys.Stdio.write_out("chunk mismatch: $path mutation $i\n") ?? ()
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("$path: 500 mutations passed\n") ?? ()
+    }
+    0
+}

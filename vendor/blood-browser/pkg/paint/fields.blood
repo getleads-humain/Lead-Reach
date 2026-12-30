@@ -1,0 +1,215 @@
+namespace paint
+
+/// Wrap at a legal opportunity, falling back to whole shaped clusters for
+/// long words. The run is only measured once; cut points are UTF-8 bytes.
+priv fn editor_rows(text: str, run: fonts.Run, width: f32) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    if run.width <= width || run.rtl { return [text.len()] }
+    let br = fonts.line_breaks(text)
+    let start: u64 = 0
+    let offset: f32 = 0.0
+    let cut: u64 = 0
+    let before: f32 = 0.0
+    let pos: f32 = 0.0
+    let i: u64 = 0
+    while i < run.glyphs.len() {
+        let cluster = run.glyphs[i].cluster
+        let at = cluster.to_u64()
+        let x = pos
+        while i < run.glyphs.len() && run.glyphs[i].cluster == cluster {
+            pos += run.glyphs[i].advance
+            i += 1
+        }
+        if at >= text.len() || at <= start || !text.is_char_boundary(at) { continue }
+        if br[at] != 0 { cut = at; before = x }
+        if pos-offset <= width || text.byte(at) == ' ' { continue }
+        if cut > start {
+            ends.push(cut)
+            start = cut
+            offset = before
+        }
+        if pos-offset > width && at > start {
+            ends.push(at)
+            start = at
+            offset = x
+        }
+    }
+    ends.push(text.len())
+    ends
+}
+
+priv fn editor_line_height(ts: css.TextStyle, m: fonts.Metrics) -> f32 {
+    max2(1.0, match ts.line_height {
+        .Normal => m.ascent.round() + m.descent.round() + m.line_gap.round(), .Px(v) => v, .Number(v) => v*ts.size
+    })
+}
+
+/// A textarea's contents, before padding. A final newline in the value
+/// gives the caret an empty row, even though there is nothing to paint.
+pub fn editor_size(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: f32, wrap: bool) -> base.Size {
+    let height = editor_line_height(ts, primary_metrics(mut db,ts))
+    let rows: u64 = 0
+    let widest: f32 = 0.0
+    for line in text.split("\n") {
+        rows += 1
+        if line.is_empty() { continue }
+        let run = shape_line(mut db,ts,line)
+        if wrap { rows += editor_rows(line, run, width).len() - 1 }
+        else { widest = max2(widest,run.width) }
+    }
+    base.Size { w: widest, h: rows.to_f32() * height }
+}
+
+priv fn draw_editor(mut p: Painter, mut db: fonts.FontDb, ts: css.TextStyle, text: str, area: base.Rect, color: base.Color, wrap: bool) {
+    let m = primary_metrics(mut db,ts)
+    let normal = m.ascent.round() + m.descent.round() + m.line_gap.round()
+    let height = editor_line_height(ts, m)
+    let baseline = m.ascent.round() + ((height-normal)*0.5).floor()
+    let top = area.y
+    for line in text.lines() {
+        let run = shape_line(mut db,ts,line)
+        let ends: Vec<u64> = if wrap { editor_rows(line, run, area.w) } else { [line.len()] }
+        let start: u64 = 0
+        for end in ends {
+            if top >= area.bottom() { return }
+            paint_label(mut p,mut db,ts,line[start..end],area,top+baseline,color,false)
+            top += height
+            start = end
+        }
+    }
+}
+
+/// The byte of a `<textarea>`'s text at a point of the area it's drawn in, on the rows `draw_editor` makes.
+pub fn editor_place(mut db: fonts.FontDb, ts: css.TextStyle, text: str, width: f32, wrap: bool, x: f32, y: f32) -> u64 {
+    let m = primary_metrics(mut db,ts)
+    let height = editor_line_height(ts, m)
+    let top: f32 = 0.0
+    let base: u64 = 0
+    for line in text.split("\n") {
+        let run = shape_line(mut db,ts,line)
+        let ends: Vec<u64> = if wrap { editor_rows(line, run, width) } else { [line.len()] }
+        let start: u64 = 0
+        for k in 0..ends.len() {
+            let end = ends[k]
+            top += height
+            if y < top {
+                let at: f32 = 0.0
+                for g in shape_line(mut db,ts,line[start..end]).glyphs {
+                    if x < at + g.advance*0.5 { return base + start + g.cluster.to_u64() }
+                    at += g.advance
+                }
+                // Before the space a row wraps at.
+                return base + if k + 1 < ends.len() && end > start && line.byte(end-1) == ' ' { end-1 } else { end }
+            }
+            start = end
+        }
+        base += line.len() + 1
+    }
+    text.len()
+}
+
+/// Default en-US segmented editor. This formats the label only; validation
+/// and the value exposed to scripts stay in the HTML bindings.
+priv fn date_label(kind: str, value: str) -> Option<str> {
+    let time = is_word(kind,"time")
+    let both = is_word(kind,"datetime-local")
+    let month = is_word(kind,"month")
+    let week = is_word(kind,"week")
+    if !time && !both && !month && !week && !is_word(kind,"date") { return .None }
+    let valid = value.len() <= 64
+    for b in value.chars() { if b >= 128 { valid = false; break } }
+    let s = if valid { base.own(value) } else { "" }
+    if week {
+        if s.len() != 8 || s[4..6] != "-W" { return .Some("Week --, ----") }
+        return .Some("Week ${s[6..]}, ${s[..4]}")
+    }
+    let names = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    if month {
+        if s.len() != 7 || s.byte(4) != '-' { return .Some("--------- ----") }
+        let m = std.num.parse_u64(s[5..]) ?? 0
+        if m < 1 || m > 12 { return .Some("--------- ----") }
+        return .Some("${names[m-1]} ${s[..4]}")
+    }
+    let out = ""
+    if !time {
+        out = if s.len() >= 10 && s.byte(4) == '-' && s.byte(7) == '-' { "${s[5..7]}/${s[8..10]}/${s[..4]}" } else { "mm/dd/yyyy" }
+        if !both { return .Some(move out) }
+        out.push(", ")
+    }
+    let at: u64 = if both { 11 } else { 0 }
+    let clock = "--:-- --"
+    if s.len() >= at+5 && s.byte(at+2) == ':' {
+        let hour = std.num.parse_u64(s[at..at+2]) ?? 24
+        let min = std.num.parse_u64(s[at+3..at+5]) ?? 60
+        if hour < 24 && min < 60 {
+            let h = (hour+11)%12+1
+            let prefix = if h < 10 { "0" } else { "" }
+            let period = if hour < 12 { "AM" } else { "PM" }
+            clock = "${prefix}$h${s[at+2..]} $period"
+        }
+    }
+    out.push(clock)
+    .Some(move out)
+}
+
+priv fn picker_icon(mut p: Painter, area: base.Rect, em: f32, time: bool, color: base.Color) {
+    let size = min2(em*0.8,min2(area.w,area.h))
+    if size < 4.0 { return }
+    let x = area.right()-size-2.0
+    let y = area.y+(area.h-size)/2.0
+    let w = max2(1.0,size*0.09)
+    let box = rounded(rect(x,y,size,size),if time { size/2.0 } else { w })
+    fill_ring(mut p,box,shrink(box,even_edges(w)),color,true)
+    if time {
+        let hand = raster.Path.new()
+        hand.move_to(x+size*0.5,y+size*0.2)
+        hand.line_to(x+size*0.5,y+size*0.5)
+        hand.line_to(x+size*0.7,y+size*0.65)
+        p.c.stroke(hand,raster.Stroke { width:w },.Solid(color),.SrcOver)
+    } else {
+        p.c.fill_rect(rect(x,y+w,size,w*1.5),color)
+        for offset in [0.2f32,0.7f32] { p.c.fill_rect(rect(x+size*offset,y-w,w,2.0*w),color) }
+    }
+}
+
+/// Calendar and time inputs have independently editable fields. Keep
+/// their 1px inline padding on either side of literal separators without
+/// introducing extra characters in the label or the PDF text layer.
+priv fn space_segments(mut run: fonts.Run, label: str) {
+    for i in 0..run.glyphs.len() {
+        let j = run.glyphs[i].cluster.to_u64()
+        if j >= label.len() { continue }
+        let ch = label.byte(j)
+        if !(ch == '/' || ch == ':' || ch == ',' || ch == ' ') { continue }
+        if i > 0 && !(ch == ' ' && j > 0 && label.byte(j-1) == ',') {
+            run.glyphs[i-1].advance += 1.0
+            run.width += 1.0
+        }
+        if ch != ',' {
+            run.glyphs[i].advance += 1.0
+            run.width += 1.0
+        }
+    }
+}
+
+/// Elide the middle, keeping the suffix visible. Try lengths by binary
+/// search, and only cut at grapheme boundaries.
+priv fn file_label(mut db: fonts.FontDb, ts: css.TextStyle, label: str, width: f32) -> str {
+    if width <= 0.0 { return "" }
+    if shape_line(mut db,ts,label).width <= width { return base.own(label) }
+    let cuts = fonts.grapheme_breaks(label)
+    let lo: u64 = 0
+    let hi = cuts.len()-1
+    let best = "…"
+    while lo+1 < hi {
+        let n = (lo+hi)/2
+        let a = cuts[(n+1)/2]
+        let b = cuts[cuts.len()-1-n/2]
+        let text = "${label[..a]}…${label[b..]}"
+        if shape_line(mut db,ts,text).width <= width {
+            best = move text
+            lo = n
+        } else { hi = n }
+    }
+    move best
+}

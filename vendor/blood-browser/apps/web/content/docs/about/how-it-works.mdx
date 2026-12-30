@@ -1,0 +1,35 @@
+---
+title: How it works
+description: Follow a page from the network to the output.
+---
+
+The CLI and HTTP service run the same kind of job: load a document,
+wait, perform actions and return the requested output.
+
+## Load the page
+
+A separate I/O thread handles connections, proxies, cookies and network
+policy. The page asks for resources through messages. Blood checks which
+host services each package can use.
+
+The HTML parser builds a tree of nodes. Scripts can change it during
+parsing or in response to events, timers and requests. The browser
+compiles JavaScript functions to bytecode and runs them in an interpreter.
+
+## Make the output
+
+Text extraction can need CSS to decide what's hidden. Measuring boxes
+also needs layout, fonts and text shaping. A screenshot adds drawing
+and encoding. Markdown skips that last step, though a script measuring
+an element can still trigger layout.
+
+A picture may need resources a text job didn't load. Use
+[multiple outputs](/docs/commands) to compare the same document after
+the same interactions.
+
+## Reuse a process or a tab
+
+A single CLI job runs directly. Batches and the HTTP service use workers
+that the supervisor can replace on a crash or timeout. Reusing a worker
+doesn't keep a tab open. [Sessions](/docs/guides/sessions) carry selected
+state between jobs. [CDP](/docs/cdp) lets you keep the tab.

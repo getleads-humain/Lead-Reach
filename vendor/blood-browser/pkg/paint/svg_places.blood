@@ -1,0 +1,134 @@
+/// Where the shapes of an inline `<svg>` are, for geometry and hit testing. Goes through the tree as
+/// `svg_node` does when it paints.
+namespace paint
+
+pub struct SvgPlace {
+    pub node: base.NodeId
+    /// In the coordinates of `area`, as is.
+    pub path: raster.Path
+    /// Whether its inside and its outline take the pointer, and how wide that is.
+    pub filled: bool
+    pub stroke: f32
+    pub rule: raster.FillRule
+}
+
+pub fn svg_places(d: dom.Document, styles: css.Styles, mut db: fonts.FontDb, root: base.NodeId, area: base.Rect) -> Vec<SvgPlace> {
+    let out: Vec<SvgPlace> = []
+    if area.is_empty() { return out }
+    let images = Images { by_url: Map.new(), items: [] }
+    let g = Svg { d, root, css: .Some(styles), images }
+    let src = view_box(d,root) ?? rect(0.0,0.0,area.w,area.h)
+    if src.is_empty() { return out }
+    let budget: u32 = 20_000
+    place_node(g,mut db,root,Pen { size: base.Size { w: src.w, h: src.h } },aspect(src,area,attr(d,root,"preserveAspectRatio")),0,base.NO_NODE,mut budget,mut out)
+    out
+}
+
+/// `as_node` is the `<use>` that what is inside belongs to.
+priv fn place_node(g: Svg, mut db: fonts.FontDb, n: base.NodeId, old: Pen, at: base.Affine, depth: u32, as_node: base.NodeId, mut budget: u32, mut out: Vec<SvgPlace>) {
+    if depth >= 64 || budget == 0 || !(g.d.nodes[n.ix].kind is .Element) { return }
+    budget -= 1
+    let d = g.d
+    let tag = d.atoms.text(d.nodes[n.ix].name)
+    if tag == "defs" || svg_property(g,n,css.prop.DISPLAY,"display") == "none" { return }
+    let a = inherit(g,n,old)
+    let q = svg_shape(g,n,a.size)
+    let m = read_transforms(svg_property(g,n,css.prop.TRANSFORM,"transform")) ?? base.IDENTITY
+    if node_style(g,n) is .Some(s) {
+        if s.display is .None { return }
+        if n == g.root { m = base.IDENTITY }
+        else if g.css is .Some(st) && s.transform.len() > 0 { m = box_transform(st,s,svg_transform_box(g,n,a.size,.Some(q))) }
+    }
+    let own = if as_node.is_some() { as_node } else { n }
+    let t = at.mul(m)
+    if tag == "svg" && n != g.root {
+        let w = a.size.w
+        let h = a.size.h
+        let dest = rect(length(svg_property(g,n,css.prop.X,"x"),w,0.0),length(svg_property(g,n,css.prop.Y,"y"),h,0.0),length(svg_property(g,n,css.prop.WIDTH,"width"),w,w),length(svg_property(g,n,css.prop.HEIGHT,"height"),h,h))
+        let src = view_box(d,n) ?? rect(0.0,0.0,dest.w,dest.h)
+        if dest.is_empty() || src.is_empty() { return }
+        t = t.mul(aspect(src,dest,attr(d,n,"preserveAspectRatio")))
+        a.size = base.Size { w: src.w,h: src.h }
+    }
+    if tag == "svg" || tag == "g" || tag == "a" || tag == "symbol" {
+        let child = d.at(n).first
+        while child.is_some() && budget > 0 {
+            if d.atoms.text(d.at(child).name) != "symbol" { place_node(g,mut db,child,a,t,depth+1,as_node,mut budget,mut out) }
+            child = d.at(child).next
+        }
+        return
+    }
+    if tag == "use" {
+        let link = attr(d,n,"href")
+        if !link.starts_with("#") { return }
+        let ref = by_id(d,link[1..])
+        if ref.is_none() { return }
+        t = t.mul(translate(length(svg_property(g,n,css.prop.X,"x"),a.size.w,0.0),length(svg_property(g,n,css.prop.Y,"y"),a.size.h,0.0)))
+        if view_box(d,ref) is .Some(src) && !src.is_empty() {
+            let r = rect(0.0,0.0,length(svg_property(g,n,css.prop.WIDTH,"width"),a.size.w,a.size.w),length(svg_property(g,n,css.prop.HEIGHT,"height"),a.size.h,a.size.h))
+            t = t.mul(aspect(src,r,attr(d,ref,"preserveAspectRatio")))
+            a.size = base.Size { w: src.w,h: src.h }
+        }
+        place_node(g,mut db,ref,a,t,depth+1,own,mut budget,mut out)
+        return
+    }
+    let solid = false
+    if tag == "text" {
+        if !(a.em > 0.0 && a.em < 20000.0) { return }
+        let x = length(svg_property(g,n,css.prop.X,"x"),a.size.w,0.0)+length(attr(d,n,"dx"),a.size.w,0.0)
+        let y = length(svg_property(g,n,css.prop.Y,"y"),a.size.h,0.0)+length(attr(d,n,"dy"),a.size.h,0.0)
+        let family = prop(d,n,"font-family")
+        let query = fonts.Query { families: [if family.is_empty() { "serif" } else { base.own(family) }] }
+        if g.css is .Some(st) && node_style(g,n) is .Some(s) && s.text < st.texts.len() {
+            let ts: view css.TextStyle = st.texts[s.text]
+            query.families = ts.families.clone()
+            query.weight = ts.weight
+            query.slant = ts.slant
+        }
+        let face = db.select(query,32)
+        let run = db.shape(d.text_content(n).trim(),face,fonts.ShapeOptions { size: a.em })
+        let f = db.metrics(face,a.em)
+        match svg_property(g,n,css.prop.TEXT_ANCHOR,"text-anchor") { "middle" => x -= run.width/2.0, "end" => x -= run.width, _ => {} }
+        q.rect(rect(x,y-f.ascent,run.width,f.ascent+f.descent))
+        solid = true
+    } else if tag == "image" || tag == "foreignObject" {
+        q.rect(rect(length(svg_property(g,n,css.prop.X,"x"),a.size.w,0.0),length(svg_property(g,n,css.prop.Y,"y"),a.size.h,0.0),length(svg_property(g,n,css.prop.WIDTH,"width"),a.size.w,0.0),length(svg_property(g,n,css.prop.HEIGHT,"height"),a.size.h,0.0)))
+        solid = true
+    }
+    if q.pts.is_empty() { return }
+    let shown = svg_property(g,n,css.prop.VISIBILITY,"visibility") != "hidden"
+    out.push(SvgPlace { node: own, path: q.transformed(t), filled: shown && (solid || a.fill.a > 0 || a.paint_fill.is_some())
+        stroke: if shown && (a.stroke.a > 0 || a.paint_stroke.is_some()) { a.width*scale_of(t) } else { 0.0 }, rule: a.rule })
+}
+
+/// How to get from the coordinates inside `n` to those of `area`, where `<svg>` element `root` is shown.
+pub fn svg_matrix(d: dom.Document, styles: css.Styles, root: base.NodeId, n: base.NodeId, area: base.Rect) -> base.Affine {
+    let images = Images { by_url: Map.new(), items: [] }
+    let g = Svg { d, root, css: .Some(styles), images }
+    let src = view_box(d,root) ?? rect(0.0,0.0,area.w,area.h)
+    if src.is_empty() || area.is_empty() { return base.IDENTITY }
+    let t = aspect(src,area,attr(d,root,"preserveAspectRatio"))
+    let size = base.Size { w: src.w, h: src.h }
+    let way: Vec<base.NodeId> = []
+    let at = n
+    while at != root && at.is_some() && way.len() < 64 { way.push(at); at = d.at(at).parent }
+    let i = way.len()
+    while i != 0 {
+        i -= 1
+        let n = way[i]
+        let m = read_transforms(svg_property(g,n,css.prop.TRANSFORM,"transform")) ?? base.IDENTITY
+        if node_style(g,n) is .Some(s) && !s.transform.is_empty() {
+            let r = svg_transform_box(g,n,size)
+            m = box_transform(styles,s,r)
+        }
+        t = t.mul(m)
+        if d.atoms.text(d.at(n).name) == "svg" {
+            let dest = rect(length(svg_property(g,n,css.prop.X,"x"),size.w,0.0),length(svg_property(g,n,css.prop.Y,"y"),size.h,0.0),length(svg_property(g,n,css.prop.WIDTH,"width"),size.w,size.w),length(svg_property(g,n,css.prop.HEIGHT,"height"),size.h,size.h))
+            let src = view_box(d,n) ?? rect(0.0,0.0,dest.w,dest.h)
+            if dest.is_empty() || src.is_empty() { return t }
+            t = t.mul(aspect(src,dest,attr(d,n,"preserveAspectRatio")))
+            size = base.Size { w: src.w, h: src.h }
+        }
+    }
+    t
+}

@@ -1,0 +1,500 @@
+namespace webgl
+
+/// Varyings stay in clip space through clipping; division is deferred to
+/// interpolation so neighbouring triangles share the same clipped edges.
+@derive(Copy)
+priv struct Vertex {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    z: f32 = 0.0
+    w: f32 = 1.0
+    size: f32 = 1.0
+    v: [f32;64] = [0.0;64]
+}
+priv fn component_size(kind: u32) -> u32 {
+    match kind {
+        5120 | 5121 => 1
+        5122 | 5123 | 5131 | 36193 => 2
+        5124 | 5125 | 5126 => 4
+        _ => 0
+    }
+}
+priv fn bits(data: [u8], off: u64, n: u32) -> u32 {
+    let v = data[off].to_u32()
+    if n > 1 { v |= data[off+1].to_u32() << 8 }
+    if n == 4 { v |= (data[off+2].to_u32() << 16) | (data[off+3].to_u32() << 24) }
+    v
+}
+priv fn unpack(kind: u32, x: u32, norm: bool) -> f32 {
+    let a = match kind {
+        5126 => return std.f32.from_bits(x)
+        5131 | 36193 => return std.f16.from_bits(x.to_u16()).to_f32()
+        5120 => x.to_i8().to_f32()
+        5122 => x.to_i16().to_f32()
+        5124 => x.to_i32().to_f32()
+        _ => x.to_f32()
+    }
+    if !norm { return a }
+    let scale: f32 = match kind {
+        5120 => 127.0
+        5121 => 255.0
+        5122 => 32767.0
+        5123 => 65535.0
+        5124 => 2147483647.0
+        _ => 4294967295.0
+    }
+    std.num.max(-1.0,a/scale)
+}
+priv struct Source {
+    vao: Vao
+    generic: [[f32;4];16]
+    whole: [bool;16]
+    mode: u32
+    first: u32
+    count: u32
+    index: u32
+    instances: u32
+}
+priv fn fetch(mut m: Machine, p: Program, src: Source, buffers: [Buffer], id: u32, instance: u32) -> bool {
+    m.r[12] = splat(as_bits(id))
+    m.r[13] = splat(as_bits(instance))
+    for item in p.attrs {
+        let c = cols(item.kind)
+        let rows = item.n/c
+        for col in 0u32..c {
+            let loc = item.loc + col
+            let a = src.vao.attrs[loc]
+            let v = src.generic[loc]
+            // Integers for integers, or the draw is an error.
+            let int = whole(family(item.kind))
+            if (if a.enabled { a.integer } else { src.whole[loc] }) != int { return false }
+            if a.enabled {
+                if a.buffer == 0 { return false }
+                let packs = a.kind == 36255 || a.kind == 33640
+                let stride = component_size(a.kind)
+                let bytes = if packs { 4 } else { stride*a.size }
+                let pitch = if a.stride == 0 { bytes } else { a.stride }
+                let j = if a.divisor == 0 { id } else { instance/a.divisor }
+                let off = a.offset.to_u64()+j.to_u64()*pitch.to_u64()
+                let data: [u8] = buffers[a.buffer].data
+                if off+bytes.to_u64() > data.len() { return false }
+                v = [0.0,0.0,0.0,if int { as_bits(1) } else { 1.0 }]
+                if packs {
+                    let x = bits(data,off,4)
+                    for k in 0u32..4 {
+                        let width: u32 = if k == 3 { 2 } else { 10 }
+                        let raw = (x>>(10*k)) & ((1<<width)-1)
+                        let most = if a.kind == 36255 { (1u32<<(width-1))-1 } else { (1u32<<width)-1 }
+                        let y = if a.kind == 36255 && raw > most { raw.to_f32()-(1u32<<width).to_f32() } else { raw.to_f32() }
+                        v[k] = if a.normalized { std.num.max(-1.0f32,y/most.to_f32()) } else { y }
+                    }
+                } else {
+                    for k in 0u32..a.size {
+                        let x = bits(data,off+(k*stride).to_u64(),stride)
+                        v[k] = if int { as_bits(match a.kind { 5120 => x.to_i8().to_i32().to_u32(), 5122 => x.to_i16().to_i32().to_u32(), _ => x }) } else { unpack(a.kind,x,a.normalized) }
+                    }
+                }
+            }
+            for k in 0u32..rows { m.r[item.vs+col*rows+k] = splat(v[k]) }
+        }
+    }
+    true
+}
+priv fn vertex(m: Machine, p: Program) -> Vertex {
+    let v = Vertex { x:m.r[2].lane(0),y:m.r[3].lane(0),z:m.r[4].lane(0),w:m.r[5].lane(0),size:m.r[11].lane(0) }
+    for item in p.vary {
+        for j in 0u32..item.n*item.count { v.v[item.loc+j] = m.r[item.vs+j].lane(0) }
+    }
+    v
+}
+priv fn screen(v: Vertex, s: State) -> Vertex {
+    let t = v
+    t.w = 1.0/v.w
+    t.x = s.viewport[0].to_f32()+(v.x*t.w+1.0)*0.5*s.viewport[2].to_f32()
+    t.y = s.viewport[1].to_f32()+(v.y*t.w+1.0)*0.5*s.viewport[3].to_f32()
+    t.z = s.near+(v.z*t.w+1.0)*0.5*(s.far-s.near)
+    t
+}
+priv fn edge(a: Vertex, b: Vertex, x: simd<f32,4>, y: simd<f32,4>) -> simd<f32,4> {
+    (x-splat(a.x))*splat(a.y-b.y)+(y-splat(a.y))*splat(b.x-a.x)
+}
+/// The samples in `mask` that pass the depth test, for a depth that the shader doesn't set.
+priv fn visible(t: Target, s: State, mask: u32, at: u32, z: simd<f32,4>) -> u32 {
+    let depth = z.to_array()
+    let seen: u32 = 0
+    for j in 0u32..4 {
+        if (mask & (1 << j)) == 0 { continue }
+        let d = clamp(depth[j])
+        let kept = if t.depth_bits == 32 { d } else { depth_kept(d,t.depth_bits) }
+        if compare(s.compare,kept,t.depth[at+j/2*t.w+j%2]) { seen |= 1 << j }
+    }
+    seen
+}
+priv fn inclusive(a: Vertex, b: Vertex) -> bool {
+    a.y > b.y || (a.y == b.y && a.x > b.x)
+}
+priv fn low(x: f32, y: f32, z: f32) -> i32 { std.num.min(x,std.num.min(y,z)).floor().to_i32() }
+priv fn high(x: f32, y: f32, z: f32) -> i32 { std.num.max(x,std.num.max(y,z)).ceil().to_i32() }
+
+priv enum DrawStop { Done, Fuel, Deadline }
+
+priv fn triangle(mut t: Target, s: State, p: Program, mut m: Machine, a: Vertex, v1: Vertex, v2: Vertex, tex: Textures, mut fuel: i64,
+    shade: (mut Target,State,Program,mut Machine,Triangle,Textures,mut i64) -> DrawStop) -> DrawStop {
+    let det = (v1.x-a.x)*(v2.y-a.y)-(v1.y-a.y)*(v2.x-a.x)
+    if det == 0.0 || !det.is_finite() { return .Done }
+    let front = (det > 0.0) == s.ccw
+    if s.cull && (s.face == 1032 || front == (s.face == 1028)) { return .Done }
+    let b = if det > 0.0 { v1 } else { v2 }
+    let c = if det > 0.0 { v2 } else { v1 }
+    let clip = clip_rect(t,s)
+    let left = std.num.max(clip[0],low(a.x,b.x,c.x))
+    let right = std.num.min(clip[2],high(a.x,b.x,c.x))
+    let bottom = std.num.max(clip[1],low(a.y,b.y,c.y))
+    let top = std.num.min(clip[3],high(a.y,b.y,c.y))
+    if left >= right || bottom >= top { return .Done }
+    let tri = Triangle { a,b,c,det,front,left,right,bottom,top }
+    shade(mut t,s,p,mut m,tri,tex,mut fuel)
+}
+
+@derive(Copy)
+priv struct Triangle {
+    a: Vertex, b: Vertex, c: Vertex, det: f32, front: bool
+    left: i32, right: i32, bottom: i32, top: i32
+}
+
+priv struct Strip { target: Target, used: i64, stop: DrawStop }
+
+priv fn strip(t: Target, s: State, p: Program, seed: Machine, tri: Triangle, tex: Textures, budget: i64, y: i32) -> Strip {
+    // The last batch may have fewer than four.
+    if y >= tri.top { return Strip { target:Target {},used:0,stop:.Done } }
+    let part = tri
+    part.bottom = std.num.max(y,tri.bottom)
+    part.top = std.num.min(y+16,tri.top)
+    let stride = t.w.to_u64()*4
+    let color = t.color.slice(y.to_u64()*stride,part.top.to_u64()*stride)
+    let local = Target { w:t.w,h:(part.top-y).to_u32(),format:t.format,opaque:t.opaque,depth_bits:t.depth_bits,color:move color }
+    // Without the test, depth isn't written either.
+    if s.depth && !t.depth.is_empty() { local.depth = t.depth.slice(y.to_u64()*t.w.to_u64(),part.top.to_u64()*t.w.to_u64()) }
+    let m = Machine { r:seed.r.clone() }
+    let left = budget
+    let stop = rows(mut local,s,p,mut m,part,tex,mut left,y.to_u32())
+    Strip { target:move local,used:budget-left,stop }
+}
+
+priv fn strips(mut t: Target, s: State, p: Program, seed: Machine, tri: Triangle, tex: Textures, mut fuel: i64) -> DrawStop needs { std.tasks.Tasks } {
+    let y = tri.bottom & ~1
+    while y < tri.top {
+        if s.until != 0 && std.perf.now_ns() >= s.until { return .Deadline }
+        let budget = fuel/4
+        let (a,b,c,d) = all {
+            strip(t,s,p,seed,tri,tex,budget,y),
+            strip(t,s,p,seed,tri,tex,budget,y+16),
+            strip(t,s,p,seed,tri,tex,budget,y+32),
+            strip(t,s,p,seed,tri,tex,budget,y+48)
+        }
+        // An uneven workload can exceed a strip's share. Finish that
+        // batch and the rest serially with the original draw budget.
+        if a.stop is .Fuel || b.stop is .Fuel || c.stop is .Fuel || d.stop is .Fuel { break }
+        if a.stop is .Deadline || b.stop is .Deadline || c.stop is .Deadline || d.stop is .Deadline { return .Deadline }
+        for band in [move a,move b,move c,move d] {
+            fuel -= band.used
+            if band.target.h == 0 { break }
+            t.samples = t.samples.wrapping_add(band.target.samples)
+            t.color.copy_from_slice(y.to_u64()*t.w.to_u64()*4,band.target.color,0,band.target.color.len())
+            if s.write_z && !band.target.depth.is_empty() {
+                let from = y.to_u64()*t.w.to_u64()
+                for i in 0..band.target.depth.len() { t.depth[from+i] = band.target.depth[i] }
+            }
+            y += 16
+        }
+    }
+    if y >= tri.top { return .Done }
+    let tail = tri
+    tail.bottom = std.num.max(y,tri.bottom)
+    let m = Machine { r:seed.r.clone() }
+    rows(mut t,s,p,mut m,tail,tex,mut fuel,0)
+}
+
+priv fn rows(mut t: Target, s: State, p: Program, mut m: Machine, tri: Triangle, tex: Textures, mut fuel: i64, origin: u32) -> DrawStop {
+    let a = tri.a
+    let b = tri.b
+    let c = tri.c
+    let det = tri.det
+    let front = tri.front
+    let left = tri.left
+    let right = tri.right
+    let bottom = tri.bottom
+    let top = tri.top
+    let inv = splat(1.0/det.abs())
+    let ab = inclusive(a,b)
+    let bc = inclusive(b,c)
+    let ca = inclusive(c,a)
+    let slope = if s.offset {
+        let dx = ((b.z-a.z)*(c.y-a.y)-(c.z-a.z)*(b.y-a.y)).abs()
+        let dy = ((c.z-a.z)*(b.x-a.x)-(b.z-a.z)*(c.x-a.x)).abs()
+        s.factor*std.num.max(dx,dy)/det.abs()+s.units/16777215.0
+    } else { 0.0 }
+    m.r[14] = splat(if front { 1.0 } else { 0.0 })
+    let tile_x = (left & ~1).to_u32()
+    let tile_y = (bottom & ~1).to_u32()
+    let dx = std.simd.f32x4.from_array([0.5,1.5,0.5,1.5])
+    let dy = std.simd.f32x4.from_array([0.5,0.5,1.5,1.5])
+    // A stencil operation may count the samples that fail the depth test.
+    let early = s.depth && !t.depth.is_empty() && !p.fragment.sets_depth && !(s.stencil && !t.stencil.is_empty())
+    let ty = tile_y
+    while ty < top.to_u32() {
+        let tx = tile_x
+        while tx < right.to_u32() {
+            if s.until != 0 && std.perf.now_ns() >= s.until { return .Deadline }
+            let ymax = std.num.min(ty+16,top.to_u32())
+            let xmax = std.num.min(tx+16,right.to_u32())
+            let iy = ty
+            while iy < ymax {
+                let y = splat(iy.to_f32())+dy
+                let ix = tx
+                while ix < xmax {
+                    let x = splat(ix.to_f32())+dx
+                    let ea = edge(b,c,x,y)
+                    let eb = edge(c,a,x,y)
+                    let ec = edge(a,b,x,y)
+                    let za = ea.to_array()
+                    let zb = eb.to_array()
+                    let zc = ec.to_array()
+                    let mask: u32 = 0
+                    for j in 0u32..4 {
+                        let px = ix+j%2
+                        let py = iy+j/2
+                        if px < left.to_u32() || px >= right.to_u32() || py < bottom.to_u32() || py >= top.to_u32() { continue }
+                        if (za[j] > 0.0 || (bc && za[j] == 0.0)) && (zb[j] > 0.0 || (ca && zb[j] == 0.0)) &&
+                            (zc[j] > 0.0 || (ab && zc[j] == 0.0)) { mask |= 1 << j }
+                    }
+                    fuel -= 4
+                    if fuel < 0 { return .Fuel }
+                    let z = (ea*splat(a.z)+eb*splat(b.z)+ec*splat(c.z))*inv+splat(slope)
+                    // Nothing of a hidden quad is written, so it needn't be shaded.
+                    if early && mask != 0 { mask = visible(t,s,mask,(iy-origin)*t.w+ix,z) }
+                    if mask != 0 {
+                        let u = ea*splat(a.w)
+                        let v = eb*splat(b.w)
+                        let w = ec*splat(c.w)
+                        let d = u+v+w
+                        m.r[6] = x
+                        m.r[7] = y
+                        m.r[8] = z
+                        m.r[17] = z
+                        m.r[9] = d*inv
+                        m.r[10] = splat(0.0)
+                        if s.point[2] > 0.0 {
+                            m.r[15] = (x-splat(s.point[0]))*splat(s.point[2])
+                            m.r[16] = splat(1.0)-(y-splat(s.point[1]))*splat(s.point[2])
+                        }
+                        for item in p.vary {
+                            if item.flat { continue }
+                            for k in 0u32..item.n*item.count {
+                                let l = item.loc+k
+                                m.r[item.fs+k] = (u*splat(a.v[l])+v*splat(b.v[l])+w*splat(c.v[l]))/d
+                            }
+                        }
+                        if !run(mut m,p.fragment,tex,mut fuel) { return .Fuel }
+                        let out = p.fragment.output
+                        let rz = m.r[17].to_array()
+                        let kill = m.r[10].to_array()
+                        let red = m.r[out].to_array()
+                        let green = m.r[out+1].to_array()
+                        let blue = m.r[out+2].to_array()
+                        let alpha = m.r[out+3].to_array()
+                        for j in 0u32..4 {
+                            if (mask & (1 << j)) == 0 || kill[j] != 0.0 { continue }
+                            let at = (iy+j/2-origin)*t.w+ix+j%2
+                            pixel(mut t,s,at,clamp(rz[j]),front,[red[j],green[j],blue[j],alpha[j]])
+                        }
+                    }
+                    ix += 2
+                }
+                iy += 2
+            }
+            tx += 16
+        }
+        ty += 16
+    }
+    .Done
+}
+priv fn distance(v: Vertex, plane: u32) -> f32 {
+    match plane {
+        0 => v.w+v.x
+        1 => v.w-v.x
+        2 => v.w+v.y
+        3 => v.w-v.y
+        4 => v.w+v.z
+        _ => v.w-v.z
+    }
+}
+priv fn lerp(a: Vertex, b: Vertex, t: f32, n: u32) -> Vertex {
+    let u = 1.0-t
+    let v = Vertex { x:a.x*u+b.x*t,y:a.y*u+b.y*t,z:a.z*u+b.z*t,w:a.w*u+b.w*t }
+    for i in 0u32..n { v.v[i] = a.v[i]*u+b.v[i]*t }
+    v
+}
+priv fn clipped(mut t: Target, s: State, p: Program, mut m: Machine, a: Vertex, b: Vertex, c: Vertex, tex: Textures, mut fuel: i64,
+    shade: (mut Target,State,Program,mut Machine,Triangle,Textures,mut i64) -> DrawStop) -> DrawStop {
+    flatten(mut m,p,c)
+    let input = [Vertex {};12]
+    let output = [Vertex {};12]
+    input[0] = a
+    input[1] = b
+    input[2] = c
+    let n: u32 = 3
+    for plane in 0u32..6 {
+        let k: u32 = 0
+        let last = input[n-1]
+        let d = distance(last,plane)
+        for i in 0u32..n {
+            let v = input[i]
+            let e = distance(v,plane)
+            if (e >= 0.0) != (d >= 0.0) {
+                if k >= 12 { return .Done }
+                output[k] = lerp(last,v,d/(d-e),p.components)
+                k += 1
+            }
+            if e >= 0.0 {
+                if k >= 12 { return .Done }
+                output[k] = v
+                k += 1
+            }
+            last = v
+            d = e
+        }
+        if k < 3 { return .Done }
+        n = k
+        for j in 0u32..n { input[j] = output[j] }
+    }
+    let first = screen(input[0],s)
+    for i in 2u32..n {
+        match triangle(mut t,s,p,mut m,first,screen(input[i-1],s),screen(input[i],s),tex,mut fuel,shade) { .Done => {}, stop => return stop }
+    }
+    .Done
+}
+priv fn draw(mut t: Target, s: State, p: Program, src: Source, buffers: [Buffer], tex: Textures, mut output: Stream, mut fuel: i64,
+    shade: (mut Target,State,Program,mut Machine,Triangle,Textures,mut i64) -> DrawStop) -> u32 {
+    if !p.linked || p.vertex.seed.len() < 21 || p.fragment.seed.len() < 21 { return 1282 }
+    if !t.color.is_empty() || !t.fp.is_empty() {
+        // Integers for an integer target, floats for others.
+        if (if t.format.store == 4 { t.format.kind } else { FLOAT }) != p.fragment.output_kind && !s.discard { return 1282 }
+    }
+    if src.mode > 6 { return 1280 }
+    if src.count == 0 || src.instances == 0 { return 0 }
+    if src.count.to_u64()*src.instances.to_u64() > 4000000 { return 1285 }
+    if src.index != 0 && (src.vao.index == 0 || src.first.to_u64()+src.count.to_u64()*src.index.to_u64() > buffers[src.vao.index].data.len()) { return 1282 }
+    let vm = machine(p.vertex)
+    let fm = machine(p.fragment)
+    vm.r[18] = splat(s.near)
+    vm.r[19] = splat(s.far)
+    vm.r[20] = splat(s.far-s.near)
+    fm.r[18] = vm.r[18]
+    fm.r[19] = vm.r[19]
+    fm.r[20] = vm.r[20]
+    let a = Vertex {}
+    let b = Vertex {}
+    if !s.discard { t.dirty = true }
+    for instance in 0u32..src.instances {
+        for j in 0u32..src.count {
+            if j%256 == 0 && s.until != 0 && std.perf.now_ns() >= s.until { return 1286 }
+            let id = if src.index != 0 {
+                bits(buffers[src.vao.index].data,src.first.to_u64()+(j*src.index).to_u64(),src.index)
+            } else { src.first+j }
+            if !fetch(mut vm,p,src,buffers,id,instance) { return 1282 }
+            if !run(mut vm,p.vertex,tex,mut fuel) { return 1285 }
+            if output.on { capture(mut output,p,vm) }
+            if s.discard { continue }
+            let c = vertex(vm,p)
+            if src.mode < 4 {
+                if src.mode == 0 {
+                    match segment(mut t,s,p,mut fm,c,c,true,tex,mut fuel,shade) { .Done => {}, .Fuel => return 1285, .Deadline => return 1286 }
+                } else {
+                    if j == 0 { a = c }
+                    if j > 0 && (src.mode != 1 || j%2 != 0) {
+                        match segment(mut t,s,p,mut fm,b,c,false,tex,mut fuel,shade) { .Done => {}, .Fuel => return 1285, .Deadline => return 1286 }
+                    }
+                    if src.mode == 2 && j > 0 && j+1 == src.count {
+                        match segment(mut t,s,p,mut fm,c,a,false,tex,mut fuel,shade) { .Done => {}, .Fuel => return 1285, .Deadline => return 1286 }
+                    }
+                    b = c
+                }
+            } else if src.mode == 4 {
+                if j%3 == 0 { a = c } else if j%3 == 1 { b = c }
+                else { match clipped(mut t,s,p,mut fm,a,b,c,tex,mut fuel,shade) { .Done => {}, .Fuel => return 1285, .Deadline => return 1286 } }
+            } else if src.mode == 5 || src.mode == 6 {
+                if j >= 2 {
+                    let swap = src.mode == 5 && j%2 != 0
+                    match clipped(mut t,s,p,mut fm,if swap { b } else { a },if swap { a } else { b },c,tex,mut fuel,shade) { .Done => {}, .Fuel => return 1285, .Deadline => return 1286 }
+                }
+                if j == 0 { a = c } else if src.mode == 5 { a = b }
+                b = c
+            }
+        }
+    }
+    0
+}
+
+
+/// Varyings that aren't interpolated come from the last vertex.
+priv fn flatten(mut m: Machine, p: Program, last: Vertex) {
+    for item in p.vary {
+        if !item.flat { continue }
+        for k in 0u32..item.n*item.count { m.r[item.fs+k] = splat(last.v[item.loc+k]) }
+    }
+}
+/// Expand a screen-space point or a butt-ended segment to a pair of triangles.
+/// They share the fragment quad and depth / stencil / blend pipeline but are
+/// not subject to polygon culling or offset.
+priv fn segment(mut t: Target, state: State, p: Program, mut m: Machine, first: Vertex, last: Vertex, point: bool, tex: Textures, mut fuel: i64,
+    shade: (mut Target,State,Program,mut Machine,Triangle,Textures,mut i64) -> DrawStop) -> DrawStop {
+    let a = first
+    let b = last
+    flatten(mut m,p,last)
+    for plane in 0u32..6 {
+        let u = distance(a,plane)
+        let v = distance(b,plane)
+        if u < 0.0 && v < 0.0 { return .Done }
+        if u < 0.0 { a = lerp(a,b,u/(u-v),p.components) }
+        else if v < 0.0 { b = lerp(a,b,u/(u-v),p.components) }
+    }
+    let s = state
+    s.cull = false
+    s.offset = false
+    s.ccw = true
+    a = screen(a,s)
+    b = screen(b,s)
+    let c = b
+    let d = a
+    if point {
+        let size = std.num.max(1.0,std.num.min(a.size,64.0))
+        let half = size*0.5
+        a.x -= half
+        a.y -= half
+        b.x += half
+        b.y -= half
+        c.x += half
+        c.y += half
+        d.x -= half
+        d.y += half
+        s.point = [a.x,a.y,1.0/size]
+    } else {
+        let dx = b.x-a.x
+        let dy = b.y-a.y
+        let length = (dx*dx+dy*dy).sqrt()
+        if length == 0.0 { return .Done }
+        let x = dy*0.5/length
+        let y = -dx*0.5/length
+        a.x += x
+        a.y += y
+        b.x += x
+        b.y += y
+        c.x -= x
+        c.y -= y
+        d.x -= x
+        d.y -= y
+    }
+    match triangle(mut t,s,p,mut m,a,b,c,tex,mut fuel,shade) { .Done => triangle(mut t,s,p,mut m,a,c,d,tex,mut fuel,shade), stop => stop }
+}
+

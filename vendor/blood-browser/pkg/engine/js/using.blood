@@ -1,0 +1,71 @@
+namespace js
+
+// The compiler gives each scope with resources one cleanup handler and a
+// list head in a register. Each node snapshots the method, not just its
+// receiver. Both the list and the pending completion survive suspensions.
+priv const ACQUIRE: u32 = 120
+priv const DISPOSE_NEXT: u32 = 121
+priv const SUPPRESS: u32 = 122
+
+priv fn acquire_resource(mut rt: Runtime, head: Value, value: Value, async: bool) -> Value fails { Throw } {
+    let method = UNDEFINED
+    let mode: u64 = if async { 1 } else { 0 }
+    if value.is_nullish() {
+        if !async { return head }
+    } else {
+        if !value.is_object() { fail rt.type_error("Resource is not an object") }
+        if async { method = rt.get_method(value, js.sym.AT_ASYNC_DISPOSE)? }
+        if method.is_undefined() {
+            method = rt.get_method(value, js.sym.AT_DISPOSE)?
+            if method.is_undefined() { fail rt.type_error("Missing dispose method") }
+            if async { mode = 2 }
+        }
+    }
+    let node = rt.new_list(4)
+    rt.list_set(node, 0, head)
+    rt.list_set(node, 1, Value.raw(mode))
+    rt.list_set(node, 2, value)
+    rt.list_set(node, 3, method)
+    Value.cell(node)
+}
+
+// The second register is false before an await, true after, and undefined
+// for an empty async resource that still needs a turn. Consecutive empty
+// resources can share one await. EMPTY means the whole stack is drained.
+priv fn dispose_next(mut rt: Runtime, at: u32) -> Value fails { Throw } {
+    while rt.stack[at].is_cell() {
+        let list = rt.stack[at].ix()
+        let mode = rt.list_get(list, 1).bits
+        if mode == 0 && rt.stack[at + 1].is_undefined() {
+            rt.stack[at + 1] = FALSE
+            return UNDEFINED
+        }
+        let receiver = rt.list_get(list, 2)
+        let method = rt.list_get(list, 3)
+        rt.stack[at] = rt.list_get(list, 0)
+        if method.is_undefined() {
+            if rt.stack[at + 1] == FALSE { rt.stack[at + 1] = UNDEFINED }
+            continue
+        }
+        if mode == 2 {
+            // Async wrapper for a synchronous method: ignore its result,
+            // but convert any exception into a rejection.
+            rt.stack[at + 1] = TRUE
+            let _ = rt.call(method, receiver, []) catch {
+                Throw { v } => {
+                    let p = rt.new_promise()
+                    rt.reject(p, v)
+                    return p
+                }
+            }
+            return UNDEFINED
+        }
+        let v = rt.call(method, receiver, [])?
+        if mode == 1 { rt.stack[at + 1] = TRUE; return v }
+    }
+    if rt.stack[at + 1].is_undefined() {
+        rt.stack[at + 1] = TRUE
+        return UNDEFINED
+    }
+    EMPTY
+}

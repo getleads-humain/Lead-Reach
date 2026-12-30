@@ -1,0 +1,147 @@
+/// How long SVG text is and where its characters are, for scripts that place labels. Every UTF-16 unit is a
+/// character, as the DOM counts; the second of a pair and the rest of a ligature have no width.
+namespace web
+
+priv struct SvgChar { priv x: f32, priv y: f32, priv w: f32, priv ascent: f32, priv descent: f32, priv turn: f32 = 0.0 }
+/// The numbers of the elements around a character that say where it goes, and how many each has used up.
+priv struct SvgPen {
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    priv space: bool = true
+    priv budget: u32 = 100_000
+    priv out: Vec<SvgChar> = []
+    priv from: Vec<(base.NodeId, u64)> = []
+}
+
+/// The characters inside `n`, in the coordinates of the `<text>` they are in.
+priv fn svg_chars(mut rt: js.Runtime, n: base.NodeId) -> Vec<SvgChar> {
+    let top = n
+    while top.is_some() && rt.host.doc.atoms.text(rt.host.doc.at(top).name) != "text" { top = rt.host.doc.at(top).parent }
+    if top.is_none() { return [] }
+    let pen = SvgPen {}
+    svg_text_walk(mut rt, top, mut pen, 0)
+    let first: u64 = pen.out.len()
+    let last: u64 = 0
+    for i in 0..pen.from.len() { if rt.host.doc.is_inclusive_ancestor(n, pen.from[i].0) { first = std.num.min(first, pen.from[i].1); last = std.num.max(last, if i + 1 < pen.from.len() { pen.from[i + 1].1 } else { pen.out.len() }) } }
+    if n == top { first = 0; last = pen.out.len() }
+    // text-anchor moves the whole line.
+    let shift: f32 = 0.0
+    let anchor = svg_style_word(rt, top, "text-anchor")
+    if anchor is "middle" | "end" && !pen.out.is_empty() {
+        let from = pen.out[0].x
+        let to = from
+        for c in pen.out { to = std.num.max(to, c.x + c.w) }
+        shift = if anchor == "end" { from - to } else { (from - to) / 2.0 }
+    }
+    let out: Vec<SvgChar> = []
+    for i in first..last { out.push(SvgChar { x: pen.out[i].x + shift, y: pen.out[i].y, w: pen.out[i].w, ascent: pen.out[i].ascent, descent: pen.out[i].descent, turn: pen.out[i].turn }) }
+    out
+}
+priv fn svg_style_word(rt: js.Runtime, n: base.NodeId, name: str) -> str {
+    let own = ha(rt.host.doc, n, "style")
+    let at = own.find("$name:") ?? own.len()
+    if at < own.len() { let rest = own[at + name.len() + 1..]; return base.own(rest[..rest.find(";") ?? rest.len()].trim()) }
+    base.own(ha(rt.host.doc, n, name))
+}
+priv fn svg_text_walk(mut rt: js.Runtime, n: base.NodeId, mut pen: SvgPen, depth: u32) {
+    if depth > 32 { return }
+    let lists: Vec<Vec<f32>> = []
+    for key in ["x", "y", "dx", "dy", "rotate"] {
+        let v: Vec<f32> = []
+        for part in base.own(ha(rt.host.doc, n, key)).replace(",", " ").split(" ") {
+            if parse_svg_length(part) is .Some(l) { v.push(l.1 * svg_unit(mut rt, n, key, l.0)) }
+        }
+        lists.push(move v)
+    }
+    let start = pen.out.len()
+    let child = rt.host.doc.at(n).first
+    while child.is_some() {
+        if rt.host.doc.at(child).kind is .Element {
+            pen.from.push((child, pen.out.len()))
+            if rt.host.doc.atoms.text(rt.host.doc.at(child).name) is "tspan" | "a" | "textPath" { svg_text_walk(mut rt, child, mut pen, depth + 1) }
+            pen.from.push((n, pen.out.len()))
+        } else if rt.host.doc.at(child).kind is .Text {
+            let keep = ha(rt.host.doc, n, "xml:space") == "preserve"
+            let text = ""
+            for c in rt.host.doc.text_content(child).chars() {
+                let blank = c is ' ' | '\n' | '\t' | '\r'
+                if blank && !keep { if pen.space { continue }; text.push(" "); pen.space = true } else { text.push_scalar(0u32 + c); pen.space = false }
+            }
+            let next = rt.host.doc.at(child).next
+            if next.is_none() && depth == 0 && !keep && text.ends_with(" ") { text = base.own(text[..text.len() - 1]) }
+            svg_text_run(mut rt, n, text, lists, start, mut pen)
+        }
+        child = rt.host.doc.at(child).next
+    }
+}
+priv fn svg_text_run(mut rt: js.Runtime, n: base.NodeId, text: str, lists: Vec<Vec<f32>>, start: u64, mut pen: SvgPen) {
+    if text.is_empty() || text.len() > pen.budget { return }
+    pen.budget -= text.len().to_u32()
+    let (size, query) = svg_font(mut rt, n)
+    if !(size > 0.0 && size < 20000.0) { return }
+    let face = rt.host.db.select(query, 32)
+    let run = rt.host.db.shape(text, face, fonts.ShapeOptions { size })
+    let f = rt.host.db.metrics(face, size)
+    let wide: Vec<f32> = Vec.filled(text.len(), 0.0)
+    for g in run.glyphs { if g.cluster < wide.len() { wide[g.cluster] = wide[g.cluster] + g.advance } }
+    let at: u64 = 0
+    for c in text.chars() {
+        let code = 0u32 + c
+        let i = pen.out.len() - start
+        if i < lists[0].len() { pen.x = lists[0][i] }
+        if i < lists[1].len() { pen.y = lists[1][i] }
+        if i < lists[2].len() { pen.x += lists[2][i] }
+        if i < lists[3].len() { pen.y += lists[3][i] }
+        let turn = if lists[4].is_empty() { 0.0 } else { lists[4][std.num.min(i, lists[4].len() - 1)] }
+        let w = wide[at]
+        pen.out.push(SvgChar { x: pen.x, y: pen.y, w, ascent: f.ascent, descent: f.descent, turn })
+        pen.x += w
+        if code > 0xffff { pen.out.push(SvgChar { x: pen.x, y: pen.y, w: 0.0, ascent: f.ascent, descent: f.descent, turn }) }
+        at += if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+    }
+}
+priv fn svg_text_length(mut rt: js.Runtime, n: base.NodeId) -> f32 {
+    let sum: f32 = 0.0
+    for c in svg_chars(mut rt, n) { sum += c.w }
+    sum
+}
+priv fn svg_char(mut rt: js.Runtime, n: base.NodeId, i: u32, method: str) -> SvgChar fails { js.Throw } {
+    let all = svg_chars(mut rt, n)
+    if i.to_u64() >= all.len() { fail win_error(mut rt, "IndexSizeError", "Failed to execute '$method' on 'SVGTextContentElement': The charnum provided ($i) is greater than the maximum bound (${all.len()}).") }
+    let c: view SvgChar = all[i]
+    SvgChar { x: c.x, y: c.y, w: c.w, ascent: c.ascent, descent: c.descent, turn: c.turn }
+}
+pub fn SVGTextContentElement_get_number_of_chars(mut rt: js.Runtime, this: base.NodeId) -> i32 { svg_chars(mut rt, this).len().to_i32() }
+pub fn SVGTextContentElement_get_computed_text_length(mut rt: js.Runtime, this: base.NodeId) -> f32 { svg_text_length(mut rt, this) }
+pub fn SVGTextContentElement_get_sub_string_length(mut rt: js.Runtime, this: base.NodeId, from: u32, count: u32) -> f32 fails { js.Throw } {
+    let _ = svg_char(mut rt, this, from, "getSubStringLength")?
+    let sum: f32 = 0.0
+    let all = svg_chars(mut rt, this)
+    for i in from.to_u64()..std.num.min(all.len(), from.to_u64() + count.to_u64()) { sum += all[i].w }
+    sum
+}
+pub fn SVGTextContentElement_get_start_position_of_char(mut rt: js.Runtime, this: base.NodeId, i: u32) -> Handle fails { js.Throw } {
+    let c = svg_char(mut rt, this, i, "getStartPositionOfChar")?
+    DOMPoint_new(mut rt, c.x.to_f64(), c.y.to_f64(), 0.0, 1.0)
+}
+pub fn SVGTextContentElement_get_end_position_of_char(mut rt: js.Runtime, this: base.NodeId, i: u32) -> Handle fails { js.Throw } {
+    let c = svg_char(mut rt, this, i, "getEndPositionOfChar")?
+    DOMPoint_new(mut rt, (c.x + c.w).to_f64(), c.y.to_f64(), 0.0, 1.0)
+}
+pub fn SVGTextContentElement_get_extent_of_char(mut rt: js.Runtime, this: base.NodeId, i: u32) -> Handle fails { js.Throw } {
+    let c = svg_char(mut rt, this, i, "getExtentOfChar")?
+    DOMRect_new(mut rt, c.x.to_f64(), (c.y - c.ascent).to_f64(), c.w.to_f64(), (c.ascent + c.descent).to_f64())
+}
+pub fn SVGTextContentElement_get_rotation_of_char(mut rt: js.Runtime, this: base.NodeId, i: u32) -> f32 fails { js.Throw } { svg_char(mut rt, this, i, "getRotationOfChar")?.turn }
+pub fn SVGTextContentElement_get_char_num_at_position(mut rt: js.Runtime, this: base.NodeId, point: DOMPointInit) -> i32 {
+    let all = svg_chars(mut rt, this)
+    let x = point.x.to_f32()
+    let y = point.y.to_f32()
+    let i = all.len()
+    while i != 0 {
+        i -= 1
+        let c: view SvgChar = all[i]
+        if x >= c.x && x < c.x + c.w && y >= c.y - c.ascent && y < c.y + c.descent { return i.to_i32() }
+    }
+    -1
+}

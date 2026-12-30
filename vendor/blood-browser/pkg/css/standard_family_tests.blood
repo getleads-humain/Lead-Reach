@@ -1,0 +1,22 @@
+namespace css
+
+test "text without a family has one of its own that reads as Times New Roman, and a page that names Times gets Times" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root, root)
+    let kids: Vec<base.NodeId> = []
+    for style in ["", "font-family:Times New Roman", "font-family:initial", "font:initial", "font-family:-webkit-standard"] {
+        let n = d.create_element("p")
+        d.append(root, n)
+        d.set_attr(n, base.atom.STYLE, style)
+        kids.push(n)
+    }
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    let family = [STANDARD_FAMILY, "Times New Roman", STANDARD_FAMILY, STANDARD_FAMILY, STANDARD_FAMILY]
+    for i in 0..kids.len() {
+        assert s.texts[s.pool[s.of_node[kids[i].ix]].text].families == [base.own(family[i])]
+        // What a script reads, as in Chrome.
+        assert computed_text(s, kids[i], .None, "font-family") == (if i == 4 { "-webkit-standard" } else { "\"Times New Roman\"" })
+    }
+}

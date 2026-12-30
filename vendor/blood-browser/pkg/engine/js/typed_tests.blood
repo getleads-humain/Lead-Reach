@@ -1,0 +1,235 @@
+namespace js
+
+priv fn typed_new(mut rt: Runtime, name: str, args: [Value]) -> Value fails { Throw } {
+    let ctor = rt.get_str(rt.global(), name)?
+    rt.construct(ctor, args)?
+}
+
+test "DataView endian reads and Float16Array alias a resizable buffer" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let opts = rt.new_object()
+    rt.set_str(opts, "maxByteLength", Value.int(32))?
+    let b = typed_new(mut rt, "ArrayBuffer", [Value.int(8), opts])?
+    let dv = typed_new(mut rt, "DataView", [b])?
+    let half = typed_new(mut rt, "Float16Array", [b])?
+    let fixed = typed_new(mut rt, "Uint32Array", [b, Value.int(4), Value.int(1)])?
+    let _ = num_method(mut rt, dv, "setFloat16", [Value.int(0), Value.num(1.5), TRUE])?
+    assert num_method(mut rt, dv, "getUint16", [Value.int(0)])? == Value.int(62)
+    assert typed_read(mut rt, half, 0) == Value.num(1.5)
+    assert rt.get_str(half, "length")? == Value.int(4)
+    let _ = num_method(mut rt, b, "resize", [Value.int(5)])?
+    assert rt.get_str(half, "length")? == Value.int(2)
+    assert rt.get_str(fixed, "byteLength")? == Value.int(0)
+    assert (try num_method(mut rt, dv, "getFloat64", [])).is_err()
+    let _ = num_method(mut rt, b, "resize", [Value.int(12)])?
+    assert rt.get_str(fixed, "byteLength")? == Value.int(4)
+    let moved = num_method(mut rt, b, "transferToFixedLength", [])?
+    assert rt.get_str(moved, "resizable")? == FALSE
+    assert rt.get_str(b, "detached")? == TRUE
+    assert rt.get_str(half, "length")? == Value.int(0)
+    assert rt.get_str(dv, "byteLength")? == Value.int(0)
+    assert rt.get_str(dv, "byteOffset")? == Value.int(0)
+    assert (try num_method(mut rt, dv, "getUint8", [])).is_err()
+}
+
+test "typed array constructors, overlap and BigInt element conversion" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let src = rt.new_array([Value.num(1.5), Value.int(300), Value.int(-1), Value.int(6)])
+    let v = typed_new(mut rt, "Uint8ClampedArray", [src])?
+    let sub = num_method(mut rt, v, "subarray", [Value.int(0), Value.int(3)])?
+    let _ = num_method(mut rt, v, "set", [sub, Value.int(1)])?
+    let s = num_method(mut rt, v, "join", [])?
+    assert rt.to_utf8(s) == "2,2,255,0"
+    let signed = typed_new(mut rt, "BigInt64Array", [Value.int(1)])?
+    let n = rt.new_bigint(true, [1])
+    typed_write(mut rt, signed, 0, n)?
+    let buffer = rt.get_str(signed, "buffer")?
+    let unsigned = typed_new(mut rt, "BigUint64Array", [buffer])?
+    let val = typed_read(mut rt, unsigned, 0)
+    assert runtime_big(rt, val).to_u64_wrapping() == std.u64.MAX
+    assert (try typed_write(mut rt, unsigned, 0, Value.int(1))).is_err()
+}
+
+test "typed array set snapshots overlapping bytes without converting the elements" {
+    verify_script("let a=new Uint16Array([8,1,2,3,4,9]); a.subarray(1).set(a.subarray(1,4),1); a.join()", "8,1,1,2,3,9")?
+    verify_script("let a=new BigInt64Array([1n,2n,3n]); a.set(a.subarray(1)); a.join()", "2,3,3")?
+    verify_script("let u=new Uint8Array([9,8,7,6,0,0,0,0]); let a=new Uint16Array(u.buffer); a.set(u.subarray(0,4)); a.join()", "9,8,7,6")?
+    verify_script("let a=new Uint8Array(new SharedArrayBuffer(4)); a.set([1,2,3,4]); a.set(new Uint8Array(structuredClone(a.buffer),0,3),1); a.join()", "1,1,2,3")?
+    verify_script("let u=new Uint32Array([0x7fc01234,0]); let a=new Float32Array(u.buffer); a.set(a.subarray(0,1),1); u[1]===u[0]", "true")?
+    verify_script("let a=new Uint8Array([1,2,3,4]); a.constructor={[Symbol.species]:function(){return new Uint8Array(a.buffer,1,3)}}; a.slice(0,3).join()", "1,1,1")?
+}
+
+test "integer-indexed exotic properties" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let v = typed_new(mut rt, "Int8Array", [Value.int(2)])?
+    rt.set(v, Key.index(1), Value.int(255))?
+    assert rt.get(v, Key.index(1))? == Value.int(-1)
+    assert !rt.delete(v, Key.index(1))?
+    assert !rt.has(v, Key.index(2))?
+    assert !rt.define_own(v.ix(), Key.index(0), Desc.data(TRUE, HIDDEN))?
+    rt.set_str(v, "-0", TRUE)?
+    assert rt.get_str(v, "-0")? == UNDEFINED
+    rt.set_str(v, "01", TRUE)?
+    assert rt.own_keys(v.ix())?.len() == 3
+    let items = rt.iterate_to_vec(v)?
+    assert items.len() == 2 && items[1] == Value.int(-1)
+}
+
+test "typed array JS callbacks and atomics" {
+    verify_script("let v=new Int16Array([12,3,7]);v.map(x=>x+1).toSorted().join(':')", "4:8:13")?
+    verify_script("let v=new Uint8Array([5,6,7]);v.filter(x=>x%2).reduce((a,b)=>a+b,0)", "12")?
+    verify_script("let a=new Int8Array([127]);Atomics.add(a,0,1)+':'+a[0]", "127:-128")?
+    verify_script("let b=new SharedArrayBuffer(8);let v=new Int32Array(b);let p=Atomics.waitAsync(v,1,0);p.async+':'+Atomics.notify(v,1)", "true:1")?
+    verify_script("let a=new BigUint64Array([3n]);Atomics.compareExchange(a,0,3n,8n);a[0]", "8")?
+}
+
+test "structuredClone preserves cycles, view aliasing and atomic transfer" {
+    verify_script("let a={};a.self=a;let b=structuredClone(a);b!==a && b.self===b", "true")?
+    verify_script("let v=new Uint8Array([5,6]);let a=structuredClone([v,v.buffer],{transfer:[v.buffer]}); v.length+':'+(a[0].buffer===a[1])+':'+a[0][1]", "0:true:6")?
+    verify_script("let b=new ArrayBuffer(4);try{structuredClone([b,()=>1],{transfer:[b]})}catch(e){e.name+':'+b.byteLength}", "DataCloneError:4")?
+    let rt = Runtime.new()?
+    defer rt.close()
+    let b = typed_new(mut rt, "SharedArrayBuffer", [Value.int(8)])?
+    let alias = structured_clone(mut rt, b)?
+    assert alias != b
+    let r = rt.root(alias)
+    rt.ret = UNDEFINED
+    rt.collect()
+    assert buffer_size(rt, alias) == 8
+    rt.unroot(r)
+    rt.collect()
+    assert rt.buffer_bytes == 0
+}
+
+test "byte encodings, partial chunks and prefix writes on errors" {
+    verify_script("Uint8Array.fromBase64(' Zm 9v ').toHex()", "666f6f")?
+    verify_script("Uint8Array.fromHex('feff').toBase64({alphabet:'base64url',omitPadding:true})", "_v8")?
+    verify_script("let a=new Uint8Array(4);let r=a.setFromBase64('Zm9vYmE=');r.read+':'+r.written+':'+a.toHex()", "4:3:666f6f00")?
+    verify_script("let a=new Uint8Array(3);try{a.setFromHex('01!x')}catch(e){e.name+':'+a.toHex()}", "SyntaxError:010000")?
+}
+
+test "structuredClone copies Map and Set entries without consulting iterators" {
+    verify_script("let m=new Map();let k={};m.set(k,new Set([m,k]));let c=structuredClone([m,k]);c[0].get(c[1]).has(c[0])", "true")?
+}
+
+test "immutable backing stores and species" {
+    verify_script("let b=new ArrayBuffer(8).transferToImmutable();let v=new DataView(b);try{v.setInt8(0,42)}catch(e){b.immutable+':'+e.name}", "true:TypeError")?
+    verify_script("let a=new Uint8Array([0,5]);let b=a.buffer.sliceToImmutable(1);new Uint8Array(b)[0]", "5")?
+    verify_script("let a=new Uint8Array([3]);a.constructor={[Symbol.species]:Uint16Array};a.map(x=>x+256)[0]", "259")?
+    verify_script("let a=new ArrayBuffer(4);a.constructor=null;try{a.slice(0)}catch(e){e.name}", "TypeError")?
+}
+
+test "views retain the initial copyWithin length but tracking subarrays can regrow" {
+    verify_script("let b=new ArrayBuffer(4,{maxByteLength:8});let a=new Uint8Array(b);a.set([1,2,3,4]);a.copyWithin(2,{valueOf(){b.resize(6);return 0}});a.join()", "1,2,1,2,0,0")?
+    verify_script("let b=new ArrayBuffer(8,{maxByteLength:16});let a=new Uint8Array(b,4);b.resize(0);a.subarray({valueOf(){b.resize(10);return 1}}).length", "6")?
+    verify_script("let a=new Uint8Array(new ArrayBuffer(4,{maxByteLength:8}));let n;a.constructor={[Symbol.species]:function(b,i){n=arguments.length;return new Uint8Array(b,i)}};a.subarray(0);n", "2")?
+    verify_script("try{new ArrayBuffer(1,{maxByteLength:2**52})}catch(e){e.name}", "RangeError")?
+}
+
+test "byte searches respect the view, signedness and changes during fromIndex" {
+    verify_script("""
+        const a = new Uint8Array([7,255,0,255,7]).subarray(1,4);
+        const s = new Int8Array(a.buffer, 1, 3);
+        const c = new Uint8ClampedArray(a.buffer, 1, 3);
+        [a.indexOf(7), a.indexOf(255,1), a.lastIndexOf(255,-2), a.includes(-0),
+         s.indexOf(-1), s.includes(255), c.includes(256), c.includes(0.1), c.indexOf('0')].join()
+        """, "-1,2,0,true,0,false,false,false,-1")?
+    verify_script("let b=new ArrayBuffer(4,{maxByteLength:8}),a=new Uint8Array(b); a.indexOf(7,{valueOf(){b.resize(8);a[4]=7;return 0}})", "-1")?
+    verify_script("let b=new ArrayBuffer(4,{maxByteLength:8}),a=new Uint8Array(b); a.lastIndexOf(0,{valueOf(){b.resize(2);return 3}})", "1")?
+    verify_script("let a=new Uint8Array(1); a.includes(undefined,{valueOf(){a.buffer.transfer();return 0}})", "true")?
+}
+
+test "typed array iterators revalidate views and share Array toString" {
+    verify_script("let b=new ArrayBuffer(4,{maxByteLength:8});let a=new Int32Array(b,0,1);let it=a.values();b.resize(0);try{it.next()}catch(e){e.name}", "TypeError")?
+    verify_script("Int8Array.prototype.toString===Array.prototype.toString", "true")?
+}
+
+test "host detachment is idempotent and refuses shared buffers" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let buf = typed_new(mut rt, "ArrayBuffer", [Value.int(8)])?
+    let v = typed_new(mut rt, "Uint8Array", [buf])?
+    rt.detach_array_buffer(buf)?
+    rt.detach_array_buffer(buf)?
+    assert rt.get(v, Key.index(0))? == UNDEFINED
+    let shared = typed_new(mut rt, "SharedArrayBuffer", [Value.int(8)])?
+    assert (try rt.detach_array_buffer(shared)).is_err()
+    assert buffer_size(rt, shared) == 8
+}
+
+test "recheck views across user conversions and ignore vanished elements in indexOf" {
+    verify_script("let b=new ArrayBuffer(4);let a=new Int8Array(b);a.indexOf(undefined,{valueOf(){b.transfer();return 0}})", "-1")?
+    verify_script("let b=new ArrayBuffer(4);let a=new Int8Array(b);try{a.set([1],{valueOf(){b.transfer();return 0}})}catch(e){e.name}", "TypeError")?
+    verify_script("let b=new ArrayBuffer(4,{maxByteLength:8});let a=new Int8Array(b);try{Atomics.load(a,{valueOf(){b.resize(1);return 1}})}catch(e){e.name}", "RangeError")?
+    verify_script("let b=new ArrayBuffer(4,{maxByteLength:8});let a=new Int8Array(b);try{a.set({get length(){b.resize(8);return 6}})}catch(e){e.name}", "RangeError")?
+    verify_script("let b=new ArrayBuffer(2).transferToImmutable();let a=new Int8Array(b);try{a.sort(()=>{throw 1})}catch(e){e.name}", "TypeError")?
+    verify_script("let a=new Uint8Array(new ArrayBuffer(2).transferToImmutable());Reflect.defineProperty(a,'0',{value:0})", "true")?
+}
+
+test "immutable array elements expose read-only descriptors and reject Reflect.set" {
+    verify_script("let a=new Uint8Array(new ArrayBuffer(4).transferToImmutable());Reflect.set(a,0,1)", "false")?
+    verify_script("let a=new Uint8Array(new ArrayBuffer(4).transferToImmutable());let d=Object.getOwnPropertyDescriptor(a,'0');d.writable+':'+d.configurable", "false:false")?
+}
+
+test "copies between typed arrays: blocks, conversions, one buffer and views that shrink" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    for s in [
+        "var a=new Uint16Array([1,2,3,4,5]);var b=new Uint16Array(4);b.set(a.subarray(1,4),1);b+''==='0,2,3,4'"
+        "a.slice(1,3)+'|'+new Uint16Array(a)+'|'+new Uint8Array([257,2])+'|'+a.slice(4,99)+'|'+a.slice(9)==='2,3|1,2,3,4,5|1,2|5|'"
+        "var c=new Uint8Array([1,2,3,4,5]);c.set(c.subarray(0,4),1);c+''==='1,1,2,3,4'"
+        "var f=new Float32Array([1.5,-2]);new Int8Array(f)+'|'+new Float32Array(f)+'|'+f.slice(1)==='1,-2|1.5,-2|-2'"
+        "var r=new ArrayBuffer(4,{maxByteLength:8}),v=new Uint8Array(r);v.fill(7);class S extends Uint8Array{static get [Symbol.species](){r.resize(2);return Uint8Array}};Object.setPrototypeOf(v,S.prototype);v.constructor=S;v.slice(0,4)+''==='7,7,0,0'"
+        "try{b.set(a,1);0}catch(e){e instanceof RangeError}"
+        "new Uint8Array(new Uint8Array(3e7)).slice(1).length===29999999"
+    ] { assert rt.eval_script(s, "copy.js")? == TRUE }
+}
+
+test "a typed array of another kind converts each element as if it were stored alone" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let got = rt.eval_script("""
+        let K=[Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,Uint32Array,Float32Array,Float64Array].concat(typeof Float16Array==='function'?[Float16Array]:[]);
+        let V=[0,-0,1,-1,127,128,200,255,256,-129,32768,-32769,65535,65536,2147483647,-2147483648,4294967295,4294967296,1.5,-1.5,0.5,254.5,1e10,-1e10,1e300,NaN,Infinity,-Infinity];
+        let bad=[];
+        for(let A of K)for(let B of K){
+            let a=new A(V),b=new B(a),slow=new B(a.length);
+            for(let i=0;i<a.length;i++)slow[i]=a[i];
+            if(b.length!==a.length||b.buffer===a.buffer||[...b].some((x,i)=>!Object.is(x,slow[i])))bad.push(A.name+'>'+B.name);
+            let part=new B(new A(a.buffer,a.BYTES_PER_ELEMENT*2,5));
+            if(part.length!==5||[...part].some((x,i)=>!Object.is(x,slow[i+2])))bad.push('part '+A.name+'>'+B.name);
+        }
+        let threw=0;try{new Float64Array(new BigInt64Array(2))}catch(e){threw=e instanceof TypeError}
+        bad.join()+' '+threw+' '+new Int8Array(new Float64Array(0)).length+' '+[...new BigUint64Array(new BigInt64Array([-1n]))]
+        """, "convert.js")?
+    assert rt.to_text(got)? == " true 0 18446744073709551615"
+}
+
+test "TypedArray locale conversion dispatches on each element with the original options" {
+    verify_script("let a=new Int16Array([12,34]); Number.prototype.toLocaleString=function(l,o){return l+this+o.s}; a.toLocaleString('n',{s:'!'})+':'+a.join('-')", "n12!,n34!:12-34")?
+    verify_script("BigInt.prototype.toLocaleString=function(){return {toString:()=>String(this)+'n'}}; new BigInt64Array([2n]).toLocaleString()", "2n")?
+    verify_script("let b=new ArrayBuffer(3,{maxByteLength:4}); let a=new Uint8Array(b); Number.prototype.toLocaleString=function(){b.resize(1);return 'x'}; a.toLocaleString()", "x,,")?
+    verify_script("Number.prototype.toLocaleString=function(){if(this==2)throw 7;return 0}; try{new Uint8Array([1,2]).toLocaleString()}catch(e){e}", "7")?
+}
+
+test "typed array from a string walks code points, and sees a replaced iterator" {
+    verify_script("Uint8Array.from('a\\u00e9z',c=>c.charCodeAt(0)).join()", "97,233,122")?
+    verify_script("Uint32Array.from('a\\u{1f642}\\ud83d',c=>c.codePointAt(0)).join()", "97,128578,55357")?
+    verify_script("Uint32Array.from(('\\u{1f642}'.repeat(5000))+'\\ud83d',c=>c.codePointAt(0)).length", "5001")?
+    verify_script("Uint8Array.from('123').join()+Uint8Array.from('').length", "1,2,30")?
+    verify_script("Uint8Array.from('ab',function(c,i){return this.k+i},{k:5}).join()", "5,6")?
+    verify_script("String.prototype[Symbol.iterator]=function*(){yield 7};Uint8Array.from('abc').join()", "7")?
+    verify_script("let p=Object.getPrototypeOf(''[Symbol.iterator]()),n=p.next,k=0;p.next=function(){k++;return n.call(this)};Uint8Array.from('12').join()+':'+k", "1,2:3")?
+    verify_script("let f=String.prototype[Symbol.iterator];f.name+f.length+Object.getPrototypeOf(''[Symbol.iterator]()).next.name", "[Symbol.iterator]0next")?
+}
+
+test "typed array from a long string stays small" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let before = std.perf.rss_bytes() ?? 0
+    assert rt.eval_script("Uint8Array.from('x'.repeat(4000000),c=>c.charCodeAt(0)).length", "long.js")? == Value.int(4000000)
+    assert (std.perf.rss_bytes() ?? 0).saturating_sub(before) < 67_108_864
+}

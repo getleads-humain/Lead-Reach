@@ -1,0 +1,235 @@
+/// Light vertical grid fitting. Horizontal advances and bearings stay fractional.
+/// Work on the outline only at a mask cache miss, never on layout metrics, paths
+/// used as geometry, or the (possibly shared) font itself.
+namespace paint
+
+@derive(Copy, Default)
+priv struct Zones {
+    ideographs: bool = false
+    unhinted_small: bool = false
+    /// Khmer and Myanmar body tops snap at 24/64 rather than 32/64.
+    raised_body: bool = false
+    x: f32
+    round_x: f32
+    cap: f32
+    asc: f32
+    desc: f32
+}
+
+priv fn zone_edge(mut db: fonts.FontDb, face: fonts.FaceId, ch: u32, top: bool) -> f32 {
+    let g = db.glyph(face,ch)
+    if g == 0 { return 0.0 }
+    let outline = db.outline(face,g)
+    let y: f32 = 0.0
+    for p in outline.pts { y = if top { max2(p.y,y) } else { min2(p.y,y) } }
+    y
+}
+
+/// Sample the actual overshoot. OS/2's sxHeight alone misses it: o is
+/// normally a little taller than x even though the two should align at 14px.
+priv fn read_zones(mut db: fonts.FontDb, face: fonts.FaceId) -> Zones {
+    if face.ix < db.face_count() && db.info(face).covers(0x4E00) {
+        return Zones { ideographs:true,unhinted_small:small_cjk(db.info(face)),..Zones.default() }
+    }
+    let x = zone_edge(mut db,face,'x',true)
+    if x == 0.0 { return script_zones(mut db,face) }
+    let o = zone_edge(mut db,face,'o',true)
+    // A single outline (notably a slanted one) can miss the shared
+    // overshoot by a few design units, enough to flip a whole pixel.
+    let e = zone_edge(mut db,face,'e',true)
+    let c = zone_edge(mut db,face,'c',true)
+    if e > 0.0 && c > 0.0 { o = clamp3(o,min2(e,c),max2(e,c)) }
+    let cap = zone_edge(mut db,face,'H',true)
+    if x < 0.25 || x > 0.9 || abs1(o-x) > 0.08 || cap < x || cap > 1.2 { return Zones.default() }
+    Zones { x, round_x: o, cap, asc: zone_edge(mut db,face,'l',true), desc: zone_edge(mut db,face,'p',false) }
+}
+
+priv fn fp(v: f32) -> f32 { std.f32.round(v*64.0)/64.0 }
+
+/// Resolve the round x-height first. A small bias towards rounding it up
+/// keeps small lowercase letters legible. Apply this scale to every zone.
+priv fn fit_scale(z: Zones, size: f32) -> f32 {
+    // Most single script zones snap only the edge. For Khmer and
+    // Myanmar the interior bars follow the fitted body height too.
+    if z.cap == z.x && !z.raised_body { return size }
+    let h = fp(size*z.round_x)
+    if h < 2.0 { return size }
+    size * std.f32.floor(h + 0.625) / h
+}
+
+@derive(Copy)
+priv struct YEdge {
+    y: f32
+    left: f32
+    right: f32
+    forward: bool
+    curve: bool
+    dest: f32 = 0.0
+    fixed: bool = false
+}
+
+/// Both straight lines and horizontal tangents count. Keep their span:
+/// a stem needs a corresponding edge on the other side of the ink.
+priv fn y_edges(q: raster.Path) -> Vec<YEdge> {
+    let edges: Vec<YEdge> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    for v in q.verbs {
+        if v is .Move { start = i; i += 1; continue }
+        let count: u64 = match v { .Quad => 2, .Cubic => 3, .Line => 1, _ => 0 }
+        if i == 0 || i+count > q.pts.len() { return [] }
+        for j in i..i+max_count(count) {
+            let a = q.pts[j-1]
+            let b = q.pts[if count == 0 { start } else { j }]
+            // Shallow tangents still define a horizontal stem. Test the
+            // slope (about four degrees), not just an absolute em delta.
+            let span = abs1(a.x-b.x)
+            if span < 0.003 || abs1(a.y-b.y) > max2(0.001,span/14.0) { continue }
+            let e = YEdge { curve:count > 1, y: (a.y+b.y)*0.5,left:min2(a.x,b.x),right:max2(a.x,b.x),forward:a.x < b.x }
+            if edges.len() > 0 {
+                let k = edges.len()-1
+                if abs1(edges[k].y-e.y) < 0.001 && edges[k].forward == e.forward {
+                    edges[k].left = min2(edges[k].left,e.left)
+                    edges[k].right = max2(edges[k].right,e.right)
+                    continue
+                }
+            }
+            if edges.len() >= 96 { return [] }
+            edges.push(e)
+        }
+        i += count
+    }
+    edges.sort_by { a,b => if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal } }
+    edges
+}
+
+priv fn max_count(n: u64) -> u64 { if n == 0 { 1 } else { n } }
+
+priv fn place_edges(mut edges: Vec<YEdge>, z: Zones, scale: f32) {
+    // At display sizes keep a visible difference between flat and round tops.
+    let flat = if (z.round_x-z.x)*scale >= 0.5 { z.x } else { z.round_x }
+    let zones: [f32; 6] = [0.0,flat,z.round_x,z.cap,z.asc,z.desc]
+    for e in mut edges {
+        let best = min2(0.020,0.5/scale)
+        for y in zones {
+            let d = abs1(y-e.y)
+            if d < best {
+                best = d
+                e.fixed = true
+                e.dest = std.f32.round(fp(y*scale))
+            }
+        }
+        if !e.fixed { e.dest = fp(e.y*scale) }
+    }
+    for i in 0..edges.len() {
+        if edges[i].fixed { continue }
+        let e = edges[i]
+        let best: f32 = 0.18
+        let pair = i
+        for j in 0..edges.len() {
+            let other = edges[j]
+            if e.forward == other.forward { continue }
+            let overlap = min2(e.right,other.right) - max2(e.left,other.left)
+            let dy = abs1(e.y-other.y)
+            if overlap > 0.002 && dy > 0.008 && dy < best { best = dy; pair = j }
+        }
+        if pair == i { continue }
+        let other = edges[pair]
+        let raw = best*scale
+        // Paired tangents on a broad bowl are not a free crossbar.
+        // Leave them on the interpolation between the fitted zones.
+        // A very thin stroke can still benefit from a sharp edge.
+        let two_zones = z.cap > z.x
+        if two_zones && !other.fixed && e.curve && other.curve && raw >= 1.25 { continue }
+        // Preserve the full stem width from an already aligned edge.
+        // Premature rounding there also displaces nearby interpolated
+        // points. Only free-standing straight bars need both edges fitted.
+        let w = if other.fixed || e.curve || other.curve { fp(raw) } else { bar_width(raw) }
+        let delta = if other.y > e.y { w } else { -w }
+        if !other.fixed {
+            let a = std.f32.round(e.dest)
+            let b = std.f32.round(other.dest)-delta
+            // The nearest fitted edge can itself have been rounded.
+            // Retain a quarter of the original centre displacement to
+            // keep this error from propagating into the next stem.
+            let center = (e.y+other.y)*0.5
+            let fitted = fit_y(edges,center,scale)
+            let ideal = fitted + (if two_zones { (center*scale-fitted)*0.25 } else { 0.0 }) - delta*0.5
+            edges[pair].dest = delta + (if abs1(a-ideal) <= abs1(b-ideal) { a } else { b })
+            edges[pair].fixed = true
+        }
+        edges[i].dest = edges[pair].dest-delta
+        edges[i].fixed = true
+    }
+}
+
+/// Keep free crossbars within a little under a quarter pixel of a
+/// full pixel dark at small sizes. Thinner hairlines retain their weight.
+priv fn bar_width(raw:f32) -> f32 {
+    if fp(raw) >= 50.0/64.0 && raw < 1.0 { return 1.0 }
+    std.f32.round(raw*4.0)*0.25
+}
+
+priv fn fit_y(edges: Vec<YEdge>, y: f32, scale: f32) -> f32 {
+    let prev: u64 = edges.len()
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        if !edge.fixed { continue }
+        if edge.y >= y {
+            if prev == edges.len() { return edge.dest+(y-edge.y)*scale }
+            let low = edges[prev]
+            return low.dest+(edge.dest-low.dest)*(y-low.y)/(edge.y-low.y)
+        }
+        prev = i
+    }
+    if prev == edges.len() { return y*scale }
+    edges[prev].dest+(y-edges[prev].y)*scale
+}
+
+priv fn grid_fit(mut q: raster.Path, z: Zones, size: f32) {
+    if q.pts.len() > 512 || size < 5.0 || size > 100.0 || (!z.ideographs && z.x == 0.0) || (z.unhinted_small && size <= 18.0) { return }
+    let edges = y_edges(q)
+    if edges.is_empty() { return }
+    let scale = fit_scale(z,size)
+    place_edges(mut edges,z,scale)
+    for p in mut q.pts {
+        p.x = fp(p.x*size)/size
+        p.y = fp(fit_y(edges,p.y,scale))/size
+    }
+}
+
+/// Representative base letters for fonts with no Latin x-height.
+priv fn script_zones(mut db: fonts.FontDb, face: fonts.FaceId) -> Zones {
+    // Georgian an, Armenian ayb, Ethiopic ha, Tamil ka, Telugu a,
+    // Bengali and Devanagari ka, Thai ko kai, Khmer ka and Myanmar ka.
+    // These are alignment samples, not substitute characters. The zone
+    // comes from this exact face, including its weight and variation axes.
+    for ch in [0x10D0u32,0x561,0x1200,0x0B95,0x0C05,0x995,0x915,0xE01,0x1780,0x1000] {
+        let y = zone_edge(mut db,face,ch,true)
+        if y >= 0.35 && y < 0.85 {
+            return Zones { x:y,round_x:y,cap:y,asc:y,desc:0.0,raised_body:ch == 0x1780 || ch == 0x1000 }
+        }
+    }
+    Zones.default()
+}
+
+
+/// Ubuntu 69-language-selector-ja.conf disables grid fitting through
+/// 18 device pixels for the Japanese proportional Noto CJK faces.
+priv fn small_cjk(info: fonts.FaceInfo) -> bool {
+    if std.os.target() is .MacOs { return false }
+    for name in info.families {
+        if name.contains("Noto Sans CJK JP") || name.contains("Noto Serif CJK JP") { return true }
+    }
+    false
+}
+
+/// Sample even an unhinted outline on the grayscale raster lattice. On
+/// bars advancing in steps of 1/64px Chrome shows all 65 X coverages but
+/// just five Y coverages, with ties going down in device coordinates.
+priv fn sample_outline(mut q: raster.Path, size: f32) {
+    for p in mut q.pts {
+        p.x = fp(p.x*size)/size
+        p.y = std.f32.ceil(fp(p.y*size)*4.0-0.5)*0.25/size
+    }
+}

@@ -1,0 +1,189 @@
+/// Pixel-side VP8 intra encoder.  Token/RIFF writing lives in frame.blood.
+namespace vp8
+
+@inline
+@overflow(wrap)
+fn clamp8(x: i32) -> u8 { if x < 0 { 0 } else if x > 255 { 255 } else { x.to_u8() } }
+
+@inline
+@overflow(wrap)
+fn rounded_div(x: i32, d: i32) -> i32 { if x >= 0 { (x + d / 2) / d } else { -((-x + d / 2) / d) } }
+
+/// The separable VP8 transform scales the DC coefficient to eight times
+/// the block mean. Round once at each pass, retaining three fractional bits.
+@overflow(wrap)
+fn fdct4(src: [i32]) -> [i32; 16] {
+    let tmp: [i32; 16] = [0; 16]
+    let out: [i32; 16] = [0; 16]
+    for i in [0u32,4,8,12] {
+        let a = src[i] + src[i+3]
+        let b = src[i+1] + src[i+2]
+        let c = src[i+1] - src[i+2]
+        let d = src[i] - src[i+3]
+        tmp[i] = 8 * (a+b)
+        tmp[i+1] = (d*5352 + c*2217 + 256) >> 9
+        tmp[i+2] = 8 * (a-b)
+        tmp[i+3] = (d*2217 - c*5352 + 256) >> 9
+    }
+    for i in 0..4u32 {
+        let a = tmp[i] + tmp[i+12]
+        let b = tmp[i+4] + tmp[i+8]
+        let c = tmp[i+4] - tmp[i+8]
+        let d = tmp[i] - tmp[i+12]
+        out[i] = (a+b+8) >> 4
+        out[i+4] = (d*5352 + c*2217 + 32768) >> 16
+        out[i+8] = (a-b+8) >> 4
+        out[i+12] = (d*2217 - c*5352 + 32768) >> 16
+    }
+    out
+}
+
+/// Reconstruct exactly the edge samples that the decoder uses as predictors.
+@overflow(wrap)
+fn idct4(coeff: [i32]) -> [i32; 16] {
+    let tmp: [i32; 16] = [0; 16]
+    let out: [i32; 16] = [0; 16]
+    for pass in 0..2u32 {
+        for i in 0..4u32 {
+            let j = 4*i
+            let x0 = if pass == 0 { coeff[i] } else { tmp[j] }
+            let x1 = if pass == 0 { coeff[i+4] } else { tmp[j+1] }
+            let x2 = if pass == 0 { coeff[i+8] } else { tmp[j+2] }
+            let x3 = if pass == 0 { coeff[i+12] } else { tmp[j+3] }
+            let a = x0+x2; let b = x0-x2
+            let c = ((x1 * 35468) >> 16) - x3 - ((x3 * 20091) >> 16)
+            let d = x1 + ((x1 * 20091) >> 16) + ((x3 * 35468) >> 16)
+            if pass == 0 {
+                tmp[i] = a+d; tmp[i+4] = b+c; tmp[i+8] = b-c; tmp[i+12] = a-d
+            } else {
+                out[j] = (a+d+4)>>3; out[j+1] = (b+c+4)>>3
+                out[j+2] = (b-c+4)>>3; out[j+3] = (a-d+4)>>3
+            }
+        }
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+fn source_rgba(pixels: [u8], width: u32, height: u32, x: u32, y: u32, channel: u32) -> i32 {
+    let xx = if x < width { x } else { width - 1 }
+    let yy = if y < height { y } else { height - 1 }
+    pixels[((yy * width + xx) * 4 + channel).to_u64()].to_i32()
+}
+
+@inline
+@overflow(wrap)
+fn y_of(pixels: [u8], width: u32, height: u32, x: u32, y: u32) -> i32 {
+    let r = source_rgba(pixels,width,height,x,y,0); let g = source_rgba(pixels,width,height,x,y,1); let b = source_rgba(pixels,width,height,x,y,2)
+    clamp8(((66*r + 129*g + 25*b + 128) >> 8) + 16).to_i32()
+}
+@inline
+@overflow(wrap)
+fn u_of(pixels: [u8], width: u32, height: u32, x: u32, y: u32) -> i32 {
+    let r = source_rgba(pixels,width,height,x,y,0); let g = source_rgba(pixels,width,height,x,y,1); let b = source_rgba(pixels,width,height,x,y,2)
+    clamp8(((-38*r - 74*g + 112*b + 128) >> 8) + 128).to_i32()
+}
+@inline
+@overflow(wrap)
+fn v_of(pixels: [u8], width: u32, height: u32, x: u32, y: u32) -> i32 {
+    let r = source_rgba(pixels,width,height,x,y,0); let g = source_rgba(pixels,width,height,x,y,1); let b = source_rgba(pixels,width,height,x,y,2)
+    clamp8(((112*r - 94*g - 18*b + 128) >> 8) + 128).to_i32()
+}
+
+@overflow(wrap)
+fn encode_one(mut w: BoolWriter, plane: u32, context: u32, src: [i32], pred: i32, dcq: i32, acq: i32, mut recon: Vec<u8>, at: u64, stride: u64) -> u32 {
+    let residual: [i32; 16] = [0; 16]
+    for i in 0..16u32 { residual[i.to_u64()] = src[i.to_u64()] - pred }
+    let transformed = fdct4(residual)
+    let qcoef: [i32; 16] = [0; 16]
+    let deq: [i32; 16] = [0; 16]
+    for i in 0..16u32 {
+        let step = if i == 0 { dcq } else { acq }
+        qcoef[i.to_u64()] = rounded_div(transformed[i.to_u64()], step)
+        deq[i.to_u64()] = qcoef[i.to_u64()] * step
+    }
+    let nz = write_block(mut w, plane, context, qcoef)
+    let inv = idct4(deq)
+    for yy in 0..4u32 { for xx in 0..4u32 { recon[at + yy.to_u64() * stride + xx.to_u64()] = clamp8(pred + inv[(yy*4+xx).to_u64()]) } }
+    nz
+}
+
+/// One chroma pair represents four pixels. Weight each by coverage so that
+/// transparent neighbors do not desaturate the visible edge.
+fn chroma(pixels: [u8], width: u32, height: u32, x: u32, y: u32, plane: u32) -> i32 {
+    let sum = 0
+    let weight = 0
+    for k in 0..4u32 {
+        let sx = x*2+(k&1); let sy = y*2+(k>>1)
+        let alpha = source_rgba(pixels,width,height,sx,sy,3)
+        if alpha == 0 { continue }
+        let value = if plane == 1 { u_of(pixels,width,height,sx,sy) } else { v_of(pixels,width,height,sx,sy) }
+        sum += alpha * value
+        weight += alpha
+    }
+    if weight == 0 { 128 } else { (sum + weight/2) / weight }
+}
+
+/// Reuse one macroblock row per plane. The last scanline still contains
+/// the bottom edge of the preceding row until this column is reconstructed.
+fn plane_mb(mut w: BoolWriter, pixels: [u8], width: u32, height: u32,
+            mx: u32, my: u32, plane: u32, q: u32, mut rec: Vec<u8>, mut nz: Vec<u32>) {
+    let y = plane == 0
+    let size = if y {16u32} else {8u32}
+    let blocks = size / 4
+    let stride = ((width + 15) / 16) * size
+    let dc = quant_dc(if !y && q > 117 {117} else {q})
+    let ac = quant_ac(q)
+    let uv = 128
+    if !y && (my != 0 || mx != 0) {
+        let sum = 0
+        for i in 0..8u32 {
+            if my != 0 { sum += rec[7*stride + mx*8+i].to_i32() }
+            if mx != 0 { sum += rec[i*stride + mx*8-1].to_i32() }
+        }
+        uv = if my != 0 && mx != 0 { (sum+8)>>4 } else { (sum+4)>>3 }
+    }
+    for by in 0..blocks { for bx in 0..blocks {
+        let x = mx*size + bx*4
+        let row = by*4
+        let at = row*stride + x
+        let pred = uv
+        if y {
+            let top = (if row == 0 {size-1} else {row-1}) * stride + x
+            let sum = 4
+            for i in 0..4u32 {
+                sum += if x == 0 {129} else {rec[at+stride*i-1].to_i32()}
+                sum += if my == 0 && by == 0 {127} else {rec[top+i].to_i32()}
+            }
+            pred = sum >> 3
+        }
+        let src: [i32; 16] = [0;16]
+        for j in 0..4u32 { for i in 0..4u32 {
+            let px = x+i; let py = my*size+row+j
+            if y { src[4*j+i] = y_of(pixels,width,height,px,py) }
+            else { src[4*j+i] = chroma(pixels,width,height,px,py,plane) }
+        } }
+        let pitch = stride/4
+        let slot = by*pitch+x/4
+        let left = if x == 0 {0u32} else {nz[slot-1]}
+        let up = if by != 0 {nz[slot-pitch]} else if my == 0 {0u32} else {nz[slot+(blocks-1)*pitch]}
+        nz[slot] = encode_one(mut w,if y {3} else {2},left+up,src,pred,dc,ac,mut rec,at.to_u64(),stride.to_u64())
+    } }
+}
+
+fn encode_pixels(mut w: BoolWriter, pixels: [u8], width: u32, height: u32, q: u32) {
+    let cols = (width+15)/16
+    let n = cols.to_u64()
+    let yr: Vec<u8> = Vec.filled(n*256,0)
+    let ur: Vec<u8> = Vec.filled(n*64,0)
+    let vr: Vec<u8> = Vec.filled(n*64,0)
+    let yn: Vec<u32> = Vec.filled(n*16,0)
+    let un: Vec<u32> = Vec.filled(n*4,0)
+    let vn: Vec<u32> = Vec.filled(n*4,0)
+    for my in 0..((height+15)/16) { for mx in 0..cols {
+        plane_mb(mut w,pixels,width,height,mx,my,0,q,mut yr,mut yn)
+        plane_mb(mut w,pixels,width,height,mx,my,1,q,mut ur,mut un)
+        plane_mb(mut w,pixels,width,height,mx,my,2,q,mut vr,mut vn)
+    } }
+}

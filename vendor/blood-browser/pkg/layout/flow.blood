@@ -1,0 +1,1479 @@
+/// Block layout: normal flow, margin collapsing, floats and the sizes of boxes in it.
+///
+/// Positions inside one block formatting context are kept in the coordinates of the box that made
+/// it (`Bfc`), and made relative to the parent when the parent is finished (`settle`). A block whose
+/// top margin can still collapse with what follows is "unresolved": its own top isn't known until
+/// something with height, padding or a line appears inside.
+namespace layout
+
+/// A placed float's margin box.
+@derive(Copy)
+pub struct Flt { pub shape: u32 = NONE, pub left: bool, pub x0: f32, pub x1: f32, pub y0: f32, pub y1: f32 }
+
+/// A float met while its container was unresolved. `bx` is the container's border box left.
+@derive(Copy)
+pub struct Pend { pub b: u32, pub x0: f32, pub x1: f32, pub bx: f32 }
+
+/// A block formatting context being laid out.
+pub struct Bfc {
+    /// Where the pending margins start.
+    pub y: f32
+    /// Remaining lines across cooperating block descendants. An independent
+    /// formatting context owns its own budget and is atomic to its parent.
+    pub remaining:u32 = NONE
+    pub standard:bool = false
+    priv discard_tail:bool = false
+    pub max_end:f32 = std.f32.INFINITY
+    pub cutoff:f32 = std.f32.NAN
+    /// Adjoining bottom margins to reserve if the clamp falls in this block.
+    pub tail_pos:f32 = 0.0
+    pub tail_neg:f32 = 0.0
+    /// The largest positive and most negative of the margins that collapse together here.
+    pub pos: f32 = 0.0
+    pub neg: f32 = 0.0
+    pub floats: Vec<Flt> = []
+    /// What lines keep clear of beside floats with a `shape-outside`.
+    pub shapes: Vec<Outline> = []
+    /// The floats that reach below `float_top`: only they matter for the place of another float. Text may
+    /// still start higher up, so `floats` has to keep the rest.
+    pub near: Vec<Flt> = []
+    /// Floats before this one end above everything still to come.
+    pub skip: u64 = 0
+    pub pend: Vec<Pend> = []
+    /// No later float may start above this.
+    pub float_top: f32 = -1.0e9
+    /// Lower edge of the lowest float, those without a width too.
+    pub low: f32 = -1.0e9
+    pub clear_l: f32 = -1.0e9
+    pub clear_r: f32 = -1.0e9
+}
+
+/// The block container whose children are being placed.
+@derive(Copy)
+pub struct Cont {
+    pub discard_start: bool = false
+    pub b: u32
+    /// Left of the border box, and left and width of the content box, in the context's coordinates.
+    pub bx: f32
+    pub x: f32
+    pub w: f32
+    /// What percentage heights of children are of; NaN when indefinite.
+    pub ph: f32
+    pub resolved: bool
+    pub top: f32
+}
+
+const FAR: f32 = 1.0e9
+/// Slack for sums of fractions that should be equal: a 1/64 px, Chrome's layout unit.
+pub const EPS: f32 = 0.0157
+
+@inline
+pub fn Bfc.sum(f: Bfc) -> f32 { f.pos + f.neg }
+
+@inline
+priv fn Bfc.add(mut f: Bfc, m: f32, discardable:bool = false) {
+    // Zero margins can pass the last paragraph's margin through wrappers.
+    // An ordinary margin in the adjoining set must not be discarded.
+    if m != 0.0 { f.discard_tail = discardable && f.neg == 0.0 && (f.pos == 0.0 || f.discard_tail) }
+    if m > f.pos { f.pos = m }
+    if m < f.neg { f.neg = m }
+}
+
+/// Left and right limits between floats for something from `y0` to `y1`.
+pub fn Bfc.between(f: Bfc, y0: f32, y1: f32, xl: f32, xr: f32) -> (f32, f32) {
+    float_limits(f.floats.view_of()[f.skip..],y0,y1,xl,xr,[])
+}
+
+/// Only inline content wraps to shape-outside. A competing float or
+/// formatting context still avoids the entire margin box.
+pub fn Bfc.line_interval(f: Bfc, y0: f32, y1: f32, xl: f32, xr: f32) -> (f32, f32) {
+    float_limits(f.floats.view_of()[f.skip..],y0,y1,xl,xr,f.shapes)
+}
+
+priv fn float_limits(floats: [Flt], y0: f32, y1: f32, xl: f32, xr: f32, shapes: [Outline]) -> (f32, f32) {
+    let l = xl
+    let r = xr
+    // No height still meets what starts exactly there. (Adding a small number does nothing in a tall page.)
+    let point = y1 <= y0
+    for i in 0..floats.len() {
+        let x = floats[i]
+        if (x.y0 < y1 || point && x.y0 <= y0) && x.y1 > y0 {
+            if x.shape < shapes.len() {
+                let .Some(e) = outline_extent(shapes[x.shape],fmax(y0,x.y0),fmin(fmax(y0,y1),x.y1)) else { continue }
+                x.x0 = fmax(x.x0,e.0)
+                x.x1 = fmin(x.x1,e.1)
+                if x.x1 <= x.x0 { continue }
+            }
+            if x.left {
+                if x.x1 > l { l = x.x1 }
+            } else if x.x0 < r {
+                r = x.x0
+            }
+        }
+    }
+    (l, r)
+}
+
+/// The nearest float bottom below `y`, or `FAR`.
+pub fn Bfc.next_edge(f: Bfc, y: f32) -> f32 { edge_below(f.floats.view_of()[f.skip..], y) }
+
+/// Where a line that doesn't fit at `y` is tried next: beside a shape there may be more room a pixel further down.
+pub fn Bfc.next_line(f: Bfc, y: f32) -> f32 {
+    for x in f.floats { if x.shape != NONE && x.y0 <= y && x.y1 > y { return fmin(f.next_edge(y), y + 1.0) } }
+    f.next_edge(y)
+}
+
+priv fn edge_below(floats: [Flt], y: f32) -> f32 {
+    let best = FAR
+    for i in 0..floats.len() {
+        if floats[i].y1 > y && floats[i].y1 < best { best = floats[i].y1 }
+    }
+    best
+}
+
+pub fn Bfc.clear_to(f: Bfc, side: css.Clear) -> f32 {
+    match side {
+        .None => -FAR
+        .Left => f.clear_l
+        .Right => f.clear_r
+        .Both => fmax(f.clear_l, f.clear_r)
+    }
+}
+
+/// Put the laid-out float `b` between `xl` and `xr`, no higher than `y`.
+pub fn Ctx.put_float(mut c: Ctx, mut f: Bfc, b: u32, xl: f32, xr: f32, y0: f32) {
+    let m = c.t.boxes[b].margin
+    let mw = c.t.boxes[b].w + m.l + m.r
+    let mh = c.t.boxes[b].h + m.t + m.b
+    let i = c.w[b].ls
+    let y = fmax(y0, f.float_top)
+    y = fmax(y, f.clear_to(c.ls[i].clear))
+    let left = !(c.ls[i].float is .Right)
+    let l = xl
+    let r = xr
+    f.near.retain { x => x.y1 > y }
+    loop {
+        let e = float_limits(f.near, y, y, xl, xr, [])
+        l = e.0
+        r = e.1
+        if r - l + EPS >= mw || l <= xl && r >= xr { break }
+        let n = edge_below(f.near, y)
+        if n >= FAR { break }
+        y = n
+    }
+    let x = if left { l } else { r - mw }
+    if mh > 0.0 && mw > 0.0 {
+        let area = Flt { left, x0: x, x1: x + mw, y0: y, y1: y + mh }
+        if !c.exprs.shapes.is_empty() && c.exprs.shapes.contains(c.t.boxes[b].style) {
+            area.shape = f.shapes.len().to_u32()
+            f.shapes.push(float_outline(c,b,x,y,xr - xl))
+        }
+        f.floats.push(area)
+        f.near.push(area)
+    }
+    f.float_top = y
+    f.low = fmax(f.low, y + mh)
+    if left { f.clear_l = fmax(f.clear_l, y + mh) } else { f.clear_r = fmax(f.clear_r, y + mh) }
+    c.t.boxes[b].x = x + m.l + c.w[b].rx
+    c.t.boxes[b].y = y + m.t + c.w[b].ry
+    c.w[b].flags &= ~W_Y_DONE
+    // Floats that end above both the flow and any later float can't matter again.
+    let low = fmin(f.y + fmin(f.sum(), 0.0), y)
+    while f.skip < f.floats.len() && f.floats[f.skip].y1 <= low { f.skip += 1 }
+}
+
+/// Fix the position of everything whose top margin was still open: `k` starts here, and the floats
+/// that waited for it are placed. In a container that has its place already, just end the margins.
+pub fn Ctx.resolve(mut c: Ctx, mut f: Bfc, mut k: Cont) {
+    f.y += f.sum()
+    f.pos = 0.0
+    f.neg = 0.0
+    if !k.resolved {
+        k.resolved = true
+        k.top = f.y
+    }
+    if f.pend.len() > 0 { flush(mut c, mut f) }
+}
+
+priv fn flush(mut c: Ctx, mut f: Bfc) {
+    let list = std.mem.take(mut f.pend)
+    let top = f.y + f.sum()
+    for p in list {
+        c.put_float(mut f, p.b, p.x0, p.x1, top)
+        c.t.boxes[p.b].x -= p.bx
+        c.t.boxes[p.b].y -= top
+        c.w[p.b].flags |= W_Y_DONE
+    }
+}
+
+/// `position: relative` moves the box by this much, against its container's content box.
+pub fn Ctx.set_relative(mut c: Ctx, b: u32, cw: f32, ch: f32) {
+    let i = c.w[b].ls
+    if !(c.ls[i].position is .Relative) { return }
+    let side: [f32; 4] = [std.f32.NAN; 4]
+    for k in 0..4 {
+        if c.ls[i].inset[k] is .Len(l) { side[k] = c.len(l, if k % 2 == 0 { ch } else { cw }) }
+    }
+    let parent = c.t.boxes[b].parent
+    let rtl = parent != NONE && c.tx(parent).rtl
+    let x = if !side[3].is_nan() && !(rtl && !side[1].is_nan()) { side[3] } else if !side[1].is_nan() { 0.0 - side[1] } else { 0.0 }
+    let y = if !side[0].is_nan() { side[0] } else if !side[2].is_nan() { 0.0 - side[2] } else { 0.0 }
+    c.w[b].rx = sane(x)
+    c.w[b].ry = sane(y)
+}
+
+/// Make the children's and lines' positions relative to `b`'s border box at (`bx`, `top`), and find
+/// its baselines.
+pub fn Ctx.settle(mut c: Ctx, b: u32, bx: f32, top: f32) {
+    let first = std.f32.NAN
+    let last = std.f32.NAN
+    if c.has(b, W_INLINE) {
+        let from = c.t.boxes[b].lines_from
+        let to = c.t.boxes[b].lines_to
+        for i in from..to {
+            c.t.lines[i].x -= bx
+            c.t.lines[i].y -= top
+            let l = c.t.lines[i]
+            for j in l.from..l.to {
+                c.t.frags[j].x -= bx
+                c.t.frags[j].y -= top
+            }
+            if first.is_nan() { first = l.y + l.baseline }
+            last = l.y + l.baseline
+        }
+        c.inline_bounds(b)
+        let q = c.ifcs[c.w[b].ifc]
+        if q.has_boxes {
+            for i in q.from..q.to {
+                let it = c.items[i]
+                if it.k is .Atom | .Float | .Oof | .Block {
+                    move_child(mut c, it.box, bx, top)
+                    if it.k is .Block && !(c.t.boxes[it.box].kind is .Table) || it.k is .Block {
+                        let y = c.t.boxes[it.box].y
+                        if !c.t.boxes[it.box].baseline.is_nan() && first.is_nan() { first = y + c.t.boxes[it.box].baseline }
+                        if !c.t.boxes[it.box].last_baseline.is_nan() && (last.is_nan() || y + c.t.boxes[it.box].last_baseline > last) {
+                            last = y + c.t.boxes[it.box].last_baseline
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let at = c.t.boxes[b].first
+        if c.start != 0 && c.prefix[0].parent == b {
+            first = c.prefix[0].first
+            last = c.prefix[0].last
+            at = c.start
+        }
+        while at != NONE {
+            move_child(mut c, at, bx, top)
+            if !c.has(at, W_OOF | W_FLOAT) {
+                let x: view LBox = c.t.boxes[at]
+                if first.is_nan() && !x.baseline.is_nan() { first = x.y + x.baseline }
+                if !(x.kind is .Table) && !x.last_baseline.is_nan() { last = x.y + x.last_baseline }
+                // Inline-block baseline propagation stops at a scrolling
+                // block. Its in-flow bottom margin edge replaces its last
+                // text baseline, even through intermediate block boxes.
+                if x.kind is .Block && !c.has(at,W_BUTTON) &&
+                    (!(c.st(at).overflow_y is .Visible | .Clip) || !(c.st(at).overflow_x is .Visible | .Clip)) {
+                    last = x.y + x.h + x.margin.b
+                }
+            }
+            at = c.t.boxes[at].next
+        }
+    }
+    c.t.boxes[b].baseline = first
+    c.t.boxes[b].last_baseline = last
+}
+
+@inline
+priv fn move_child(mut c: Ctx, b: u32, bx: f32, top: f32) {
+    if c.has(b, W_OOF) {
+        c.w[b].sx -= bx
+        c.w[b].sy = if c.w[b].sy.is_nan() { 0.0 } else { c.w[b].sy - top }
+    } else if !c.has(b, W_Y_DONE) {
+        c.t.boxes[b].x -= bx
+        c.t.boxes[b].y -= top
+    }
+}
+
+// Sizes
+
+/// `v`, a size `box-sizing` applies to, as a border box size.
+@inline
+priv fn Ctx.to_border(c: Ctx, b: u32, v: f32, bp: f32) -> f32 {
+    if c.ls[c.w[b].ls].border_box { fmax(v, bp) } else { fmax(v, 0.0) + bp }
+}
+
+@inline
+priv fn Ctx.pictured(c: Ctx, b: u32) -> bool { c.t.boxes[b].kind is .Replaced && !c.has(b,W_FIELD) }
+
+/// `d` as a border box width, NaN for `auto` and what can't be known. `avail` is what `stretch`
+/// fills. The box's edges are set already.
+pub fn Ctx.width_of(mut c: Ctx, b: u32, d: css.Dim, cw: f32, avail: f32) -> f32 {
+    let bp = c.bp_x(b)
+    if d is .Len(css.Len.Expr(_)) && c.exprs.size_basis(d) is .Some(basis) {
+        let measured = if basis is .Len(_) { std.f32.NAN } else { c.width_of(b,basis,cw,avail) }
+        return c.adjust_size(b,d,cw,measured,bp)
+    }
+    match d {
+        .Auto | .None | .Content => std.f32.NAN
+        .Len(l) => {
+            // Of a width that isn't known yet a percentage counts as `auto`, also inside `min()` and the like.
+            if cw.is_nan() && is_pct(l) { return cw }
+            let v = c.len(l, cw)
+            // A specified width becomes a layout unit before descendants
+            // resolve percentages or test a line break. Rounding only the
+            // client rectangle leaves fractional spare room on each level.
+            if v.is_nan() { v } else { c.to_border(b, (sane(v)*64.0).floor()/64.0, bp) }
+        }
+        .Stretch => fmax(avail, bp)
+        // A picture wants one size, whatever may squeeze it. Form controls can be squeezed.
+        .MinContent => (if c.pictured(b) { c.intrinsic(b).1 } else { c.intrinsic(b).0 }) + bp
+        .MaxContent => c.intrinsic(b).1 + bp
+        .FitContent => {
+            let i = c.intrinsic(b)
+            if avail.is_nan() || c.pictured(b) { i.1 + bp } else { fmin(fmax(i.0 + bp, avail), i.1 + bp) }
+        }
+        .FitContentLen(l) => {
+            let i = c.intrinsic(b)
+            let v = c.len(l, cw)
+            if v.is_nan() { i.1 + bp } else { fmin(fmax(i.0 + bp, c.to_border(b, sane(v), bp)), i.1 + bp) }
+        }
+    }
+}
+
+/// `w` within the box's `min-width` and `max-width`.
+pub fn Ctx.clamp_w(mut c: Ctx, b: u32, w0: f32, cw: f32, avail: f32) -> f32 {
+    let i = c.w[b].ls
+    let w = w0
+    if !(c.ls[i].max_width is .None | .Auto) {
+        let hi = c.width_of(b, c.ls[i].max_width, cw, avail)
+        if hi < w { w = hi }
+    }
+    if !(c.ls[i].min_width is .Auto | .None) {
+        let lo = c.width_of(b, c.ls[i].min_width, cw, avail)
+        if c.exprs.size_basis(c.ls[i].min_width) is .Some(css.Dim.Auto) {
+            let bp = c.bp_x(b)
+            let suggestion = if c.ls[i].aspect > 0.0 && c.ls[i].width is .Auto { c.intrinsic(b).0 + bp } else { bp }
+            lo = c.adjust_size(b,c.ls[i].min_width,cw,suggestion,bp)
+        }
+        if lo > w { w = lo }
+    }
+    // A table is never narrower than its cells.
+    if c.t.boxes[b].kind is .Table { w = fmax(w, c.intrinsic(b).0 + c.bp_x(b)) }
+    fmax(w, c.bp_x(b))
+}
+
+/// `d` as a border box height; NaN for `auto`, keywords and percentages of an unknown height.
+pub fn Ctx.height_of(c: Ctx, b: u32, d: css.Dim, ch: f32) -> f32 {
+    if d is .Stretch { return c.stretched_height(b, ch) }
+    let v = c.dim(d, ch)
+    if v.is_nan() { return v }
+    // Quirks §3.13 changes only the block dimension of table cells.
+    if c.quirks && c.t.boxes[b].kind is .TableCell && c.tx(b).mode is .HorizontalTb { return fmax(c.bp_y(b),in_units(sane(v))) }
+    c.to_border(b, in_units(sane(v)), c.bp_y(b))
+}
+
+/// All of a known height but the box's own margins, those aside that collapse with its parent's.
+priv fn Ctx.stretched_height(c: Ctx, b: u32, ch: f32) -> f32 {
+    if ch.is_nan() { return ch }
+    let m = c.t.boxes[b].margin
+    let above = m.t
+    let below = m.b
+    let p = c.t.boxes[b].parent
+    if p != NONE && c.t.boxes[p].kind is .Block && !c.has(p, W_ROOT) && !c.has(b, W_OOF | W_FLOAT) && !c.t.boxes[b].inline_level {
+        let top = c.top_edge(p)
+        if top <= 0.0 { above = 0.0 }
+        if c.bp_y(p) - top <= 0.0 { below = 0.0 }
+    }
+    fmax(ch - above - below, c.bp_y(b))
+}
+
+/// Arithmetic in calc-size uses sizes in the box-sizing coordinate system.
+/// Layout measures border boxes; convert exactly once at the outer boundary.
+pub fn Ctx.adjust_size(c: Ctx, b: u32, d: css.Dim, whole: f32, measured: f32, bp: f32) -> f32 {
+    let v = c.exprs.used_size(d,whole,if c.st(b).border_box { measured } else { measured - bp })
+    if v.is_nan() { v } else { c.to_border(b,sane(v),bp) }
+}
+
+/// Least and greatest border box height.
+pub fn Ctx.height_limits(c: Ctx, b: u32, ch: f32) -> (f32, f32) {
+    let i = c.w[b].ls
+    let lo = or_else(c.height_of(b, c.ls[i].min_height, ch), 0.0)
+    if c.exprs.size_basis(c.ls[i].min_height) is .Some(css.Dim.Auto) {
+        let bp = c.bp_y(b)
+        lo = or_else(c.adjust_size(b,c.ls[i].min_height,ch,bp,bp),bp)
+    }
+    let hi = or_else(c.height_of(b, c.ls[i].max_height, ch), std.f32.INFINITY)
+    (fmax(lo, c.bp_y(b)), fmax(hi, fmax(lo, c.bp_y(b))))
+}
+
+pub fn within(v: f32, r: (f32, f32)) -> f32 { fmax(fmin(v, r.1), r.0) }
+
+/// Border box height that follows from border box width `w` by the preferred ratio.
+pub fn Ctx.ratio_h(c: Ctx, b: u32, w: f32) -> f32 {
+    let l = c.st(b)
+    let box = l.border_box && !l.aspect_auto
+    let size = if box { w } else { fmax(w - c.bp_x(b),0.0) }
+    // Ratio transfer uses integral 1/64-px layout units, unlike glyph advances.
+    let h = (sane(size / l.aspect) * 64.0).floor() / 64.0
+    if box { fmax(h,c.bp_y(b)) } else { h + c.bp_y(b) }
+}
+
+pub fn Ctx.ratio_w(c: Ctx, b: u32, h: f32) -> f32 {
+    let l = c.st(b)
+    let box = l.border_box && !l.aspect_auto
+    let size = if box { h } else { fmax(h - c.bp_y(b),0.0) }
+    let w = (sane(size * l.aspect) * 64.0).floor() / 64.0
+    if box { fmax(w,c.bp_x(b)) } else { w + c.bp_x(b) }
+}
+
+/// Limits on an auto width that follow, by the preferred ratio, from the limits on a height that is
+/// open too. Together with `min-width` and `max-width` those of the width win.
+pub fn Ctx.ratio_limits(c: Ctx, b: u32, ch: f32) -> (f32, f32) {
+    let i = c.w[b].ls
+    let least = or_else(c.height_of(b, c.ls[i].min_height, ch), 0.0)
+    let most = c.height_of(b, c.ls[i].max_height, ch)
+    let lo = if least > c.bp_y(b) { c.ratio_w(b, least) } else { 0.0 }
+    (lo, if most.is_nan() { std.f32.INFINITY } else { fmax(c.ratio_w(b, most), lo) })
+}
+
+/// Whether those limits hold for a width that is a keyword, `fit-content` for instance: it is as open as `auto`.
+pub fn Ctx.keyword_ratio(c: Ctx, b: u32, ch: f32) -> bool {
+    let i = c.w[b].ls
+    c.ls[i].aspect > 0.0 && !(c.ls[i].width is .Len(_) | .Auto | .Stretch) && !(c.t.boxes[b].kind is .Replaced) && c.height_of(b, c.ls[i].height, ch).is_nan()
+}
+
+/// The width that follows from a border box height, never less than the contents of a box they can
+/// spill out of (the automatic minimum).
+pub fn Ctx.ratio_width(mut c: Ctx, b: u32, h: f32) -> f32 {
+    let w = c.ratio_w(b, h)
+    let i = c.w[b].ls
+    if c.ls[i].min_width is .Auto && c.ls[i].overflow_x is .Visible | .Clip && !(c.t.boxes[b].kind is .Replaced) {
+        w = fmax(w, c.intrinsic(b).0 + c.bp_x(b))
+    }
+    w
+}
+
+/// The width a box gets when nothing imposes one. `avail` is the space for its border box; `fit`
+/// says an `auto` width shrinks to the contents rather than filling it.
+/// What a percentage height of `b` is a share of, `ch` as far as its container goes. In a table cell with a height of
+/// its own, that is only the height it gets in the end, and while the cell is measured there is none. But pictures
+/// and frames go by the height the page set, and so does what scrolls, until then: neither may stretch the cell.
+priv fn cell_basis(c: Ctx, b: u32, ch: f32) -> f32 {
+    if !c.st(b).pct_height { return ch }
+    let p = c.t.boxes[b].parent
+    while p != NONE && (c.has(p,W_ANON) || c.t.boxes[p].kind is .Inline) { p = c.t.boxes[p].parent }
+    if p == NONE || !(c.t.boxes[p].kind is .TableCell) || !(c.tx(p).mode is .HorizontalTb) || !(c.st(p).height is .Len(.Px(_))) { return ch }
+    let field = c.has(b,W_FIELD | W_WIDGET)
+    let picture = !field && c.t.boxes[b].kind is .Replaced
+    let scrolls = !field && c.st(b).overflow_y is .Auto | .Scroll && dim_pct(c.st(b).height)
+    if picture || scrolls && ch.is_nan() { return fmax(c.height_of(p,c.st(p).height,std.f32.NAN) - c.bp_y(p),0.0) }
+    ch
+}
+
+pub fn Ctx.auto_width(mut c: Ctx, b: u32, cw: f32, ch: f32, avail: f32, fit: bool) -> f32 {
+    let ch = cell_basis(c,b,ch)
+    if c.t.boxes[b].kind is .Replaced {
+        // Broken images with alternative text use ordinary block sizing.
+        // Floats and atomic inlines still shrink to their fallback content.
+        if !fit && c.has(b,W_ALT | W_FALLBACK) && c.st(b).display is .Block && c.st(b).width is .Auto && !avail.is_nan() {
+            return c.clamp_w(b,avail,cw,avail)
+        }
+        return c.replaced_size(b,cw,ch,avail).0
+    }
+    let i = c.w[b].ls
+    let w = c.width_of(b, c.ls[i].width, cw, avail)
+    let deferred = w.is_nan() && c.ls[i].width is .Len(css.Len.Expr(_)) && c.exprs.size_basis(c.ls[i].width).is_some()
+    let table = c.t.boxes[b].kind is .Table
+    let p = c.t.boxes[b].parent
+    let holder: Kind = if p == NONE { .Block } else { c.t.boxes[p].kind }
+    // A stretched grid item takes its area, whichever way its text runs.
+    if w.is_nan() && c.turned(b) && (fit || !(holder is .Grid)) { w = c.turned_width(b,ch) }
+    // Seen from horizontal text, a vertical flex or grid container is as wide as its contents.
+    let crossed = c.t.boxes[b].kind is .Flex | .Grid && !(c.tx(b).mode is .HorizontalTb) &&
+        !(holder is .Flex | .Grid) && (p == NONE || c.tx(p).mode is .HorizontalTb)
+    if w.is_nan() && crossed { w = c.turned_row(b) }
+    if w.is_nan() {
+        if c.ls[i].aspect > 0.0 {
+            let h = c.height_of(b, c.ls[i].height, ch)
+            if !h.is_nan() { w = c.ratio_width(b, within(h, c.height_limits(b, ch))) }
+        }
+        if w.is_nan() {
+            if fit || table || crossed || c.has(b, W_BUTTON | W_LEGEND) {
+                let n = c.intrinsic(b)
+                if table { n.1 = c.table_widest(b,n.1) }
+                let bp = c.bp_x(b)
+                w = if avail.is_nan() { n.1 + bp } else { fmin(fmax(n.0 + bp, avail), n.1 + bp) }
+            } else {
+                w = fmax(avail, c.bp_x(b))
+            }
+            if c.ls[i].aspect > 0.0 { w = within(w, c.ratio_limits(b, ch)) }
+        }
+    }
+    if deferred { w = or_else(c.adjust_size(b,c.ls[i].width,cw,w,c.bp_x(b)),w) }
+    if c.keyword_ratio(b, ch) { w = within(w, c.ratio_limits(b, ch)) }
+    w = c.clamp_w(b, w, cw, avail)
+    if table { w = fmax(w, c.intrinsic(b).0 + c.bp_x(b)) }
+    w
+}
+
+priv const ICON: f32 = 16.0
+priv fn icon_only(c: Ctx, b: u32) -> bool { c.w[b].nat.w == ICON && c.w[b].nat.h == ICON }
+
+/// A missing picture is sized as a block around its icon and text, not as a picture: a block takes
+/// the width there is. The icon alone keeps its size unless both sides are given.
+priv fn Ctx.missing_size(mut c: Ctx, b: u32, cw: f32, ch: f32, avail: f32) -> (f32, f32) {
+    let i = c.w[b].ls
+    let n = c.w[b].nat
+    let x = c.t.boxes[b]
+    let w = c.width_of(b, c.ls[i].width, cw, avail)
+    let h = c.height_of(b, c.ls[i].height, ch)
+    let fills = !x.inline_level && x.parent != NONE && c.t.boxes[x.parent].kind is .Block && c.ls[i].float is .None && !c.has(b, W_OOF)
+    // Text in a line has no width, height or ratio of its own, but limits hold.
+    if c.ls[i].display is .Inline && !c.has(b, W_TITLE) {
+        let room = c.shrink_alt(b, avail)
+        let w = c.clamp_w(b, room, cw, avail)
+        return (w, c.alt_height(b, w))
+    }
+    if c.ls[i].aspect > 0.0 {
+        if h.is_nan() && !w.is_nan() { h = c.ratio_h(b, c.clamp_w(b, w, cw, avail)) } else if w.is_nan() && !h.is_nan() { w = c.ratio_w(b, h) }
+    }
+    if icon_only(c, b) && (w.is_nan() || h.is_nan()) {
+        h = std.f32.NAN
+        if !fills { w = std.f32.NAN }
+    }
+    if w.is_nan() {
+        w = c.shrink_alt(b, avail)
+        if fills && !avail.is_nan() { w = fmax(avail, c.bp_x(b)) }
+    }
+    w = c.clamp_w(b, w, cw, avail)
+    if h.is_nan() { h = c.alt_height(b, w) }
+    (w, within(h, c.height_limits(b, ch)))
+}
+
+/// As wide as its words want, or as there is room for, but not narrower than the longest.
+priv fn Ctx.shrink_alt(c: Ctx, b: u32, avail: f32) -> f32 {
+    let bp = c.bp_x(b)
+    let .Some(a) = c.alts.get_view(b) else { return c.w[b].nat.w + bp }
+    let (lo, hi) = alt_widths(a)
+    if avail.is_nan() { hi + bp } else { fmax(fmin(hi + bp, avail), lo + bp) }
+}
+
+priv fn Ctx.alt_height(c: Ctx, b: u32, w: f32) -> f32 {
+    let n = c.w[b].nat.h
+    let .Some(a) = c.alts.get_view(b) else { return n + c.bp_y(b) }
+    fmax(n, alt_breaks(a, fmax(w - c.bp_x(b), 0.0)).len().to_f32() * c.tx(b).line_height) + c.bp_y(b)
+}
+
+/// Used border box size of replaced content (CSS 2.2, 10.3.2 and 10.4). `own`: the size it has by itself, as if its
+/// width were auto. A height that is set still gives the width by the ratio.
+pub fn Ctx.replaced_size(mut c: Ctx, b: u32, cw: f32, ch: f32, avail: f32, own: bool = false) -> (f32, f32) {
+    let i = c.w[b].ls
+    let bx = c.bp_x(b)
+    let by = c.bp_y(b)
+    let n = c.w[b].nat
+    if c.has(b,W_ALT) { return c.missing_size(b, cw, ch, avail) }
+    // Without a label only the inline box ignores the replaced dimensions.
+    if c.has(b,W_FALLBACK) && c.ls[i].display is .Inline { return (n.w + bx,n.h + by) }
+    let ratio = n.ratio
+    if c.ls[i].aspect > 0.0 && !(c.ls[i].aspect_auto && ratio > 0.0) { ratio = c.ls[i].aspect }
+    if !std.f32.is_finite(ratio) || ratio < 0.0 { ratio = 0.0 }
+    let shaped = c.ls[i].aspect > 0.0 && ratio == c.ls[i].aspect
+    let w = if own { std.f32.NAN } else { c.width_of(b, c.ls[i].width, cw, avail) }
+    let h = c.height_of(b, c.ls[i].height, ch)
+    let lim = c.height_limits(b, if c.quirks && past_auto(c,b) { std.f32.NAN } else { ch })
+    let auto_w = w.is_nan()
+    let auto_h = h.is_nan()
+    if auto_w && auto_h {
+        let nw = n.w
+        let nh = n.h
+        // A frame or a video of no known size has a ratio only if it is given one, and then takes the width there is.
+        if ratio > 0.0 && n.ratio <= 0.0 && !c.has(b, W_FIELD) && (c.has(b, W_IMAGE) || !avail.is_nan()) { nw = 0.0; nh = 0.0 }
+        if ratio > 0.0 {
+            if nw > 0.0 { nh = nw / ratio } else if nh > 0.0 { nw = nh * ratio } else {
+                // A viewBox alone is a ratio, not a 300px contribution to
+                // shrink-to-fit ancestors. A cyclic percentage still uses the
+                // default object size for its max-content contribution.
+                nw = if avail.is_nan() { if c.ls[i].width is .Auto { 0.0 } else { 300.0 } } else { fmax(avail - bx, 0.0) }
+                nh = nw / ratio
+            }
+        }
+        // Shrink or grow within the limits, keeping the ratio where both sides allow it.
+        w = nw + bx
+        h = nh + by
+        let cl = c.clamp_w(b, w, cw, avail)
+        let hh = within(h, lim)
+        if ratio > 0.0 && nw > 0.0 && nh > 0.0 {
+            if cl != w && hh == h {
+                w = cl
+                h = within((cl - bx) / ratio + by, lim)
+            } else if cl == w && hh != h {
+                h = hh
+                w = c.clamp_w(b, (hh - by) * ratio + bx, cw, avail)
+            } else if cl != w {
+                let kw = (cl - bx) / nw
+                let kh = (hh - by) / nh
+                if cl < w && hh < h {
+                    if kw <= kh {
+                        w = cl
+                        h = fmax(lim.0, (cl - bx) / ratio + by)
+                    } else {
+                        h = hh
+                        w = fmax(c.clamp_w(b, 0.0, cw, avail), (hh - by) * ratio + bx)
+                    }
+                } else if cl > w && hh > h {
+                    if kw <= kh {
+                        h = hh
+                        w = fmin(c.clamp_w(b, 1.0e8, cw, avail), (hh - by) * ratio + bx)
+                    } else {
+                        w = cl
+                        h = fmin(lim.1, (cl - bx) / ratio + by)
+                    }
+                } else {
+                    w = cl
+                    h = hh
+                }
+            }
+        } else {
+            w = cl
+            h = hh
+        }
+        return (w, h)
+    }
+    if auto_h {
+        w = c.clamp_w(b, w, cw, avail)
+        // A ratio of the page's own is that of the border box where `box-sizing` says so.
+        h = if shaped { c.ratio_h(b,w) } else if ratio > 0.0 { (((w - bx) / ratio) * 64.0).floor() / 64.0 + by } else { n.h + by }
+        return (w, within(h, lim))
+    }
+    h = within(h, lim)
+    if auto_w { w = if shaped { c.ratio_w(b,h) } else if ratio > 0.0 { ((h - by) * ratio * 64.0).floor() / 64.0 + bx } else { n.w + bx } }
+    (c.clamp_w(b, w, cw, avail), h)
+}
+
+// Independent boxes
+
+@inline
+priv fn same(a: f32, b: f32) -> bool { a == b || a.is_nan() && b.is_nan() }
+
+priv fn hit(c: Ctx, k: Cached, b: u32, w: f32, h: f32, def: bool, cw: f32, ch: f32, loose: bool = false) -> bool {
+    if k.out.is_nan() || k.w != w || !same(k.h, h) || k.def != def || k.loose != loose { return false }
+    let l = c.st(b)
+    (!l.pct_edges || same(k.cw, cw)) && (!l.pct_height && !c.quirks || same(k.ch, ch))
+}
+
+/// Border box height `b` takes at border box width `w` when left to itself.
+pub fn Ctx.height_at(mut c: Ctx, b: u32, w: f32, cw: f32, ch: f32) -> f32 {
+    let slot = c.w[b].measure
+    if slot != NONE && hit(c,c.measures[slot],b,w,std.f32.NAN,false,cw,ch) { return c.measures[slot].out }
+    let at = c.w[b].history
+    while at != NONE {
+        if hit(c,c.history[at].size,b,w,std.f32.NAN,false,cw,ch) { return c.history[at].size.out }
+        at = c.history[at].next
+    }
+    c.layout_box(b, w, std.f32.NAN, false, cw, ch)
+    c.t.boxes[b].h
+}
+
+/// Border box height of the contents of `b` at border box width `w`: as if its own height were auto, with nothing for
+/// percentages inside to refer to. A preferred ratio gives
+/// it at least the height that goes with `w`. The automatic minimum of a column flex item.
+pub fn Ctx.content_at(mut c: Ctx, b: u32, w: f32, cw: f32) -> f32 {
+    let nan = std.f32.NAN
+    let slot = c.w[b].measure
+    if slot != NONE && hit(c,c.measures[slot],b,w,nan,false,cw,nan,true) { return c.measures[slot].out }
+    let at = c.w[b].history
+    while at != NONE {
+        if hit(c,c.history[at].size,b,w,nan,false,cw,nan,true) { return c.history[at].size.out }
+        at = c.history[at].next
+    }
+    c.loose = b
+    c.layout_box(b, w, nan, false, cw, nan)
+    c.t.boxes[b].h
+}
+
+/// The height before applying a specified height. In column flex the automatic
+/// minimum is the content size capped by the specified size, not the latter itself.
+pub fn Ctx.measured_content(c:Ctx,b:u32,w:f32,cw:f32,ch:f32) -> f32 {
+    let slot = c.w[b].measure
+    if slot != NONE && hit(c,c.measures[slot],b,w,std.f32.NAN,false,cw,ch) { return c.measures[slot].content }
+    let at = c.w[b].history
+    while at != NONE {
+        if hit(c,c.history[at].size,b,w,std.f32.NAN,false,cw,ch) { return c.history[at].size.content }
+        at = c.history[at].next
+    }
+    c.bp_y(b)
+}
+
+priv fn intrinsic_limit(d:css.Dim) -> bool { d is .MinContent | .MaxContent | .FitContent }
+
+/// Some containers ask a child for its size twice or more, each time under other constraints. Nested deep that
+/// doubles the work with every level: 24 tables with heights in percent took a minute. A page that has laid out
+/// each of its boxes many times over gets no further answers: a box that has a size keeps it, whatever is asked.
+/// No page that people made comes near.
+pub fn Ctx.spent(c: Ctx) -> bool { c.work > 40_000 + 40 * c.t.boxes.len() }
+
+/// Lay out `b` and everything in it at border box width `w`. `h` is its border box height when the
+/// parent decides it, else NaN; `def` says percentages inside may refer to that `h`. `cw` and `ch`
+/// are the containing block's sizes. Sets the size, not the position.
+pub fn Ctx.layout_box(mut c: Ctx, b: u32, w: f32, h: f32, def: bool, cw: f32, ch: f32) {
+    let ch = cell_basis(c,b,ch)
+    let slot = c.w[b].measure
+    let loose = c.loose == b
+    c.loose = NONE
+    if slot != NONE && hit(c,c.measures[slot],b,w,h,def,cw,ch,loose) {
+        // The caller may have changed the edges and expects them reset.
+        if c.resuming { c.edges(b,cw) }
+        return
+    }
+    c.edges(b, cw)
+    c.t.boxes[b].w = w
+    c.work += 1
+    if slot != NONE && c.spent() && !c.measures[slot].out.is_nan() {
+        c.t.boxes[b].h = if h.is_nan() { c.measures[slot].out } else { h }
+        return
+    }
+    let kind = c.t.boxes[b].kind
+    let i = c.w[b].ls
+    let bp = c.bp_y(b)
+    // A table row is sized by the cell's height and content, not by
+    // min/max-height on the cell. Keep its padding/border floor.
+    // In vertical writing height is the inline size, which they do limit.
+    let lim = if kind is .TableCell && c.tx(b).mode is .HorizontalTb { (bp,std.f32.INFINITY) } else { c.height_limits(b,ch) }
+    let own = h
+    let from_ratio = false
+    let deferred = false
+    if h.is_nan() {
+        if !loose { own = c.height_of(b, c.ls[i].height, ch) }
+        deferred = !loose && own.is_nan() && c.ls[i].height is .Len(css.Len.Expr(_)) && c.exprs.size_basis(c.ls[i].height).is_some()
+        if own.is_nan() && c.ls[i].aspect > 0.0 && !(kind is .Replaced) {
+            own = c.ratio_h(b, w)
+            // The automatic minimum: a box sized by its ratio still grows with its content.
+            from_ratio = !(kind is .Replaced) && c.ls[i].overflow_y is .Visible | .Clip && c.ls[i].min_height is .Auto
+        }
+        if own.is_nan() && c.turned(b) { own = c.turned_height(b,ch) }
+        if !own.is_nan() { own = within(own, lim) }
+    }
+    // A stable gutter consumes available width, not extra border-box
+    // width. Apply it only after resolving the outer size.
+    let iw = fmax(w - c.bp_x(b) - c.t.boxes[b].gutter_l - c.t.boxes[b].gutter_r, 0.0)
+    let ih = if own.is_nan() { own } else { fmax(own - bp, 0.0) }
+    let ph = if h.is_nan() && !loose || def { ih } else { std.f32.NAN }
+    // Shares of a cell's height wait for the height it ends up with.
+    if h.is_nan() && kind is .TableCell && c.tx(b).mode is .HorizontalTb { ph = std.f32.NAN }
+    if h.is_nan() && own.is_nan() && c.quirks && !c.has(b,W_OOF) { ph = quirk_height(c,b,ch) }
+    let lo = if h.is_nan() { fmax(lim.0 - bp, 0.0) } else { 0.0 }
+    let hi = if h.is_nan() { fmax(lim.1 - bp, 0.0) } else { std.f32.INFINITY }
+    let intrinsic_bound = h.is_nan() && (intrinsic_limit(c.ls[i].min_height) || intrinsic_limit(c.ls[i].max_height))
+    // A flex/grid fieldset lays out the non-legend children in the
+    // remaining space as a group. Keep the actual tree for paint and DOM.
+    let legend = if kind is .Flex | .Grid { c.legend(b) } else { NONE }
+    let above:f32 = 0.0
+    if legend != NONE {
+        let k = Cont { b,bx:0.0,x:c.left_edge(b),w:iw,ph,resolved:true,top:0.0 }
+        above = c.place_legend(k,legend)
+        ih = fmax(0.0,ih-above)
+        ph = fmax(0.0,ph-above)
+        lo = fmax(0.0,lo-above)
+        hi = fmax(0.0,hi-above)
+    }
+    // To a flex container that's a minimum height. Percentages inside still use the ratio's height.
+    // A column that wraps does so at that height, and a grid shares that height out among its rows.
+    let wraps = kind is .Flex && !row_axis(c.ls[i].flex_direction) && !(c.ls[i].flex_wrap is .NoWrap)
+    if from_ratio && kind is .Flex && !wraps { lo = fmax(lo,ih); ih = std.f32.NAN }
+    let contained = c.contained(b) && !(kind is .Replaced | .Table | .TableCell)
+    if contained && ih.is_nan() && kind is .Flex | .Grid { ih = fmin(fmax(lo,c.ls[i].room.h),fmax(lo,hi)) }
+    if intrinsic_bound && kind is .Flex && !contained && !own.is_nan() && !row_axis(c.ls[i].flex_direction) && c.tx(b).mode is .HorizontalTb {
+        // Items of a column shrink or grow into its height, so what they need is asked without one first: a side
+        // bar of a full page's height with `min-height: max-content` is as high as all that is in it.
+        let natural = c.layout_flex(b,iw,std.f32.NAN,ph,0.0,std.f32.INFINITY) + above + bp
+        if intrinsic_limit(c.ls[i].max_height) { own = fmin(own,natural) }
+        if intrinsic_limit(c.ls[i].min_height) { own = fmax(own,natural) }
+        own = within(own,lim)
+        ih = fmax(own - bp - above,0.0)
+    }
+    let generated_control = kind is .Replaced && c.t.boxes[b].first != NONE
+    // Generated children have normal layout side effects, but their height
+    // never participates in sizing the replaced control.
+    if generated_control { c.layout_root(b, iw, ih, ph, hi) }
+    let content = match kind {
+        .Replaced => fmax(if h.is_nan() {
+            // A control may be stretched to a width it wouldn't take by itself.
+            if c.has(b,W_FIELD) && c.ls[i].aspect > 0.0 && c.height_of(b,c.ls[i].height,ch).is_nan() { within(c.ratio_h(b,w),c.height_limits(b,ch)) }
+            else { c.replaced_size(b, cw, ch, w).1 }
+        } else { h } - bp, 0.0)
+        .Flex => c.layout_flex(b, iw, ih, ph, lo, hi)
+        .Grid => c.layout_grid(b, iw, if intrinsic_bound { std.f32.NAN } else { ih }, ph, lo, hi, from_ratio && !intrinsic_bound && !ih.is_nan())
+        .Table => c.layout_table(b, iw, ih, ph, lo)
+        .Marker => c.layout_marker(b)
+        _ => c.layout_root(b, iw, ih, ph, hi)
+    }
+    if legend != NONE {
+        let at = c.t.boxes[b].first
+        while at != NONE {
+            if at != legend { nudge(mut c,at,0.0,above) }
+            at = c.t.boxes[at].next
+        }
+        c.t.boxes[b].baseline += above
+        c.t.boxes[b].last_baseline += above
+        content += above
+    }
+    if contained { content = c.ls[i].room.h }
+    // Layout containment hides the baseline.
+    if c.ls[i].contain & 2 != 0 {
+        c.t.boxes[b].baseline = std.f32.NAN
+        c.t.boxes[b].last_baseline = std.f32.NAN
+    }
+    let out = if own.is_nan() { within(content + bp, lim) } else if from_ratio { fmax(own, fmin(content + bp, lim.1)) } else { own }
+    if kind is .Replaced {
+        out = content + bp
+        c.t.boxes[b].h = out
+        let at = c.control_baseline(b)
+        c.t.boxes[b].baseline = at
+        c.t.boxes[b].last_baseline = at
+    }
+    if deferred {
+        let measured = if from_ratio { own } else { content + bp }
+        out = within(or_else(c.adjust_size(b,c.ls[i].height,ch,measured,bp),out),lim)
+    }
+    if intrinsic_bound {
+        if intrinsic_limit(c.ls[i].max_height) { out = fmin(out,content + bp) }
+        if intrinsic_limit(c.ls[i].min_height) { out = fmax(out,content + bp) }
+        out = within(out,lim)
+    }
+    if kind is .Table {
+        out = fmax(out,content + bp)
+        if c.quirks && c.ls[i].display is .Table && c.t.boxes[b].first == NONE {
+            // Chrome retains the empty table's borders and padding.
+            out = bp
+        }
+    }
+    if kind is .TableCell {
+        // A cell height is a row minimum, not a limit on its contents.
+        out = fmax(out,content + bp)
+    }
+    if c.quirks && own.is_nan() && c.ls[i].height is .Auto && c.has(b,W_BODY | W_ROOT_ELEMENT) &&
+        !c.has(b,W_FLOAT | W_OOF) && !c.t.boxes[b].inline_level && !ph.is_nan() {
+        // The viewport floor is a minimum, not a definite height:
+        // tall documents still grow and overflow normally.
+        out = within(fmax(out,ph + bp),lim)
+    }
+    c.t.boxes[b].h = out
+    if c.has(b, W_BUTTON) { center_button(mut c, b, content, fmax(out - bp, 0.0)) }
+    else if kind is .Block && !(c.ls[i].align_content is .Normal | .Auto) && c.tx(b).mode is .HorizontalTb {
+        // A block container aligns its contents as a single group. The
+        // default overflow alignment is safe, even for an end alignment.
+        let free = fmax(0.0,out - bp - content)
+        let dy = distribute(c.ls[i].align_content,free,1,false).0
+        if dy > 0.0 {
+            c.shift_contents(b,0.0,dy)
+            if c.has(b,W_INLINE) { c.inline_bounds(b) }
+        }
+    }
+    remember(mut c,b,Cached { w,h,cw,ch,def,out,content:content + bp,loose })
+}
+
+priv fn remember(mut c:Ctx,b:u32,value:Cached) {
+    let slot = c.w[b].measure
+    if slot == NONE {
+        c.w[b].measure = c.measures.len().to_u32()
+        c.measures.push(value)
+        return
+    }
+    if !c.measures[slot].out.is_nan() { recall(mut c,b,c.measures[slot]) }
+    c.measures[slot] = value
+}
+
+/// Keep the size `b` had under other constraints. A container that stretches its items asks for each twice, with
+/// and without a height, and again when its own height or the block percentages refer to changes. With
+/// fewer places than questions the one asked next is always gone, and every level doubles the work below it.
+priv fn recall(mut c: Ctx, b: u32, size: Cached) {
+    let count: u32 = 0
+    let last = NONE
+    let at = c.w[b].history
+    while at != NONE {
+        let k = c.history[at].size
+        if k.w == size.w && same(k.h,size.h) && k.def == size.def && k.loose == size.loose && same(k.cw,size.cw) && same(k.ch,size.ch) {
+            c.history[at].size = size
+            return
+        }
+        count += 1
+        if count == MAX_SIZES { break }
+        last = at
+        at = c.history[at].next
+    }
+    if count < MAX_SIZES {
+        c.history.push(Remembered { size,next:c.w[b].history })
+        c.w[b].history = c.history.len().to_u32() - 1
+        return
+    }
+    // The oldest is last: move it to the front.
+    c.forgetful.insert(b)
+    c.history[last].next = NONE
+    c.history[at] = Remembered { size,next:c.w[b].history }
+    c.w[b].history = at
+}
+const MAX_SIZES: u32 = 7
+
+/// In quirks mode a percentage height looks past `auto` ancestors, up to the viewport.
+priv fn quirk_height(c: Ctx, b: u32, ch: f32) -> f32 {
+    if c.has(b,W_BODY) && c.has(b,W_FLOAT) { return ch }
+    if c.has(b, W_BODY | W_ROOT_ELEMENT) {
+        let m = c.t.boxes[b].margin
+        if ch.is_nan() { return ch }
+        let bp = c.bp_y(b)
+        let h = within(ch - m.t - m.b,c.height_limits(b,ch))
+        return fmax(h - bp,0.0)
+    }
+    if c.t.boxes[b].kind is .Block { ch } else { std.f32.NAN }
+}
+
+/// Whether percentages of heights in `b` look past its container, whose own height is open. A picture's limits don't:
+/// for them it stays open.
+priv fn past_auto(c: Ctx, b: u32) -> bool {
+    let at = c.t.boxes[b].parent
+    while at != NONE && (c.t.boxes[at].kind is .Inline || c.has(at,W_ANON)) { at = c.t.boxes[at].parent }
+    if at == NONE || c.has(at,W_BODY | W_ROOT_ELEMENT) || !(c.t.boxes[at].kind is .Block) || !(c.st(at).height is .Auto) { return false }
+    // A flex or grid container can give its items a height.
+    let up = c.t.boxes[at].parent
+    up != NONE && !(c.t.boxes[up].kind is .Flex | .Grid)
+}
+
+/// Without a doctype, the space after the last paragraph of a table cell vanishes.
+priv fn ends_cell(c:Ctx,b:u32) -> bool {
+    let at = b
+    for _ in 0..64 {
+        let next = c.t.boxes[at].next
+        while next != NONE {
+            if !c.has(next,W_OOF | W_FLOAT | W_SPACE) { return false }
+            next = c.t.boxes[next].next
+        }
+        at = c.t.boxes[at].parent
+        if at == NONE { return false }
+        if c.t.boxes[at].kind is .TableCell { return true }
+        if !(c.t.boxes[at].kind is .Block) || c.has(at,W_ROOT) || !(c.st(at).height is .Auto) || c.bp_y(at) > c.top_edge(at) { return false }
+    }
+    false
+}
+
+/// Buttons centre their contents vertically.
+priv fn center_button(mut c: Ctx, b: u32, content: f32, inner: f32) {
+    let d = (inner - content) / 2.0
+    if d <= 0.0 { return }
+    c.shift_contents(b, 0.0, d)
+}
+
+/// Move everything inside `b`, but not `b`.
+pub fn Ctx.shift_contents(mut c: Ctx, b: u32, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 { return }
+    if c.has(b, W_INLINE) {
+        for i in c.t.boxes[b].lines_from..c.t.boxes[b].lines_to {
+            c.t.lines[i].x += dx
+            c.t.lines[i].y += dy
+            for j in c.t.lines[i].from..c.t.lines[i].to {
+                c.t.frags[j].x += dx
+                c.t.frags[j].y += dy
+            }
+        }
+        let q = c.ifcs[c.w[b].ifc]
+        for i in q.from..q.to {
+            if c.items[i].k is .Atom | .Float | .Oof | .Block { nudge(mut c, c.items[i].box, dx, dy) }
+        }
+    } else {
+        let at = c.t.boxes[b].first
+        while at != NONE {
+            nudge(mut c, at, dx, dy)
+            at = c.t.boxes[at].next
+        }
+    }
+    c.t.boxes[b].baseline += dy
+    c.t.boxes[b].last_baseline += dy
+}
+
+priv fn nudge(mut c: Ctx, b: u32, dx: f32, dy: f32) {
+    c.t.boxes[b].x += dx
+    c.t.boxes[b].y += dy
+    c.w[b].sx += dx
+    c.w[b].sy += dy
+}
+
+/// A block container that is its own formatting context. Answers its content height.
+pub fn Ctx.layout_root(mut c: Ctx, b: u32, iw: f32, ih: f32, ph: f32, hi: f32) -> f32 {
+    if c.has(b,W_RUBY) && !c.has(b,W_INLINE) { return ruby(mut c,b,iw) }
+    if !ih.is_nan() && c.turned(b) {
+        return vertical(mut c,b,iw,ih)
+    }
+    let l = c.st(b)
+    if (l.column_count > 0 || !(l.column_width is .Auto)) && c.t.boxes[b].kind is .Block { return c.layout_columns(b, iw, ih, ph) }
+    let top = c.top_edge(b)
+    let f = Bfc { y: top }
+    if l.line_clamp > 0 {
+        f.remaining = l.line_clamp
+        f.standard = l.standard_clamp
+        if l.standard_clamp {
+            // The caller already resolved percentages and let min-height
+            // win over a smaller max-height. Both are content-box limits.
+            f.max_end = top + or_else(ih,hi)
+        }
+    }
+    let k = Cont { b, bx: 0.0, x: c.left_edge(b), w: iw, ph, resolved: true, top: 0.0 }
+    k.discard_start = c.quirks && (c.has(b, W_BODY) || c.t.boxes[b].kind is .TableCell)
+    c.flow_children(mut f, mut k)
+    if f.discard_tail && c.t.boxes[b].kind is .TableCell { f.pos = 0.0 }
+    c.resolve(mut f, mut k)
+    let end = fmax(f.y, top)
+    for x in f.floats { end = fmax(end, x.y1) }
+    end = fmax(end, f.low)
+    c.settle(b, 0.0, 0.0)
+    if f.cutoff.is_nan() { end - top } else { fmax(f.cutoff - top,0.0) }
+}
+
+/// Only the first in-flow legend is rendered over the fieldset border.
+/// Subsequent legends participate as ordinary children.
+pub fn Ctx.legend(c:Ctx,b:u32) -> u32 {
+    if !c.has(b,W_FIELDSET) { return NONE }
+    let at = c.t.boxes[b].first
+    while at != NONE {
+        if c.has(at,W_LEGEND) { return at }
+        at = c.t.boxes[at].next
+    }
+    NONE
+}
+
+/// Height consumed above the top padding in addition to the border.
+/// The legend's top margin is ignored, but its bottom margin separates
+/// the legend from the contents, independent of any grid or flex gap.
+priv fn Ctx.place_legend(mut c:Ctx,k:Cont,child:u32) -> f32 {
+    c.edges(child,k.w)
+    c.set_relative(child,k.w,k.ph)
+    let m = c.t.boxes[child].margin
+    let w = c.auto_width(child,k.w,k.ph,k.w-m.l-m.r,true)
+    c.layout_box(child,w,std.f32.NAN,false,k.w,k.ph)
+    let h = c.t.boxes[child].h
+    let top = c.t.boxes[k.b].border.t
+    // Its own `text-align` places it, if no auto margin does.
+    let x = if c.margin_auto(child,1) || c.margin_auto(child,3) { c.align_x(k,child,w,k.x,k.x+k.w) } else {
+        let t = c.tx(child)
+        let free = fmax(k.w - w - m.l - m.r,0.0)
+        k.x + m.l + (match t.align {
+            .Center => half(free)
+            .Right => free
+            .Left => 0.0
+            _ => if t.rtl { free } else { 0.0 }
+        })
+    }
+    c.t.boxes[child].x = x + c.w[child].rx
+    c.t.boxes[child].y = fmax(0.0,(top-h)/2.0) + c.w[child].ry
+    fmax(0.0,h-top) + m.b
+}
+
+pub fn Ctx.flow_children(mut c: Ctx, mut f: Bfc, mut k: Cont) {
+    if c.has(k.b, W_INLINE) {
+        cached_lines(mut c, mut f, mut k)
+        let m = c.t.boxes[k.b].first
+        if m != NONE && c.has(m,W_MARKER_OUT) { c.place_marker(mut f,mut k,m) }
+        return
+    }
+    let at = c.t.boxes[k.b].first
+    let tail = !c.prefix.is_empty() && c.prefix[0].parent == k.b
+    if tail && c.start != 0 {
+        at = c.start
+        f.y = c.prefix[0].y
+        f.pos = c.prefix[0].positive
+        f.neg = c.prefix[0].negative
+        k.resolved = true
+        k.top = c.prefix[0].top
+        k.discard_start = false
+    }
+    let marker: u32 = NONE
+    let legend = c.legend(k.b)
+    if legend != NONE { f.y += c.place_legend(k,legend) }
+    while at != NONE {
+        if at == legend { at = c.t.boxes[at].next; continue }
+        if c.has(at, W_MARKER_OUT) { marker = at } else { c.flow_child(mut f, mut k, at) }
+        at = c.t.boxes[at].next
+    }
+    if marker != NONE { c.place_marker(mut f, mut k, marker) }
+    if tail && k.resolved {
+        c.prefix[0].top = k.top
+        c.prefix[0].y = f.y
+        c.prefix[0].positive = f.pos
+        c.prefix[0].negative = f.neg
+        c.prefix[0].ready = true
+    }
+}
+
+/// Place one block-level child, a float or an out-of-flow box.
+pub fn Ctx.flow_child(mut c: Ctx, mut f: Bfc, mut k: Cont, b: u32) {
+    let flags = c.w[b].flags
+    if flags & W_OOF != 0 {
+        c.w[b].sy = f.y + f.sum()
+        let rtl = c.tx(k.b).rtl
+        c.w[b].sx = if rtl { k.x + k.w } else { k.x }
+        c.w[b].ex = if rtl { 2 } else { 0 }
+        c.w[b].ey = 0
+        // The top of a container whose margins are still open isn't known yet, but it stands there.
+        let open = !k.resolved
+        if c.st(b).was_inline { c.lone_position(f, k, b); if open { c.w[b].sy = std.f32.NAN }; return }
+        if open { c.w[b].sy = std.f32.NAN }
+        if c.tx(k.b).mode is .HorizontalTb {
+            let ax = c.across(k.b, b)
+            if !(ax is .Auto | .Normal | .Stretch) {
+                c.w[b].ex = c.self_edge(k.b, b, ax)
+                c.w[b].sx = k.x + k.w * c.w[b].ex.to_f32() * 0.5
+            }
+            c.w[b].ey = down_edge(c.st(b).align_self)
+        }
+        return
+    }
+    if flags & W_FLOAT != 0 {
+        c.float_box(b, k)
+        if k.resolved {
+            let y = f.y + f.sum()
+            c.put_float(mut f, b, k.x, k.x + k.w, y)
+        } else {
+            f.pend.push(Pend { b, x0: k.x, x1: k.x + k.w, bx: k.bx })
+        }
+        return
+    }
+    c.edges(b, k.w)
+    if k.discard_start && c.st(b).ua_margin_top { c.t.boxes[b].margin.t = 0.0 }
+    if c.st(b).ua_margin_bottom && ends_cell(c,b) { c.t.boxes[b].margin.b = 0.0 }
+    c.set_relative(b, k.w, k.ph)
+    let i = c.w[b].ls
+    let cleared = false
+    if !(c.ls[i].clear is .None) {
+        if f.pend.len() > 0 { c.resolve(mut f, mut k) }
+        let to = f.clear_to(c.ls[i].clear)
+        let mt = c.t.boxes[b].margin.t
+        if to > -FAR && f.y + fmax(f.pos, mt) + fmin(f.neg, mt) < to {
+            c.resolve(mut f, mut k)
+            f.y = to
+            cleared = true
+        }
+    }
+    if flags & W_ROOT != 0 {
+        k.discard_start = false
+        root_child(mut c, mut f, mut k, b, cleared)
+        return
+    }
+    let m = c.t.boxes[b].margin
+    let w = c.auto_width(b, k.w, k.ph, k.w - m.l - m.r, c.placed(k.b, b))
+    let x = c.align_x(k, b, w, k.x, k.x + k.w)
+    flow_block(mut c, mut f, mut k, b, x, w, cleared)
+    if k.resolved { k.discard_start = false }
+}
+
+pub fn Ctx.float_box(mut c: Ctx, b: u32, k: Cont) {
+    c.edges(b, k.w)
+    c.set_relative(b, k.w, k.ph)
+    let m = c.t.boxes[b].margin
+    let w = c.auto_width(b, k.w, k.ph, k.w - m.l - m.r, true)
+    c.layout_box(b, w, std.f32.NAN, false, k.w, k.ph)
+}
+
+/// How a block-level child sits across its containing block: its `justify-self`, or the parent's `justify-items`.
+@inline
+priv fn Ctx.across(c: Ctx, p: u32, b: u32) -> css.Align {
+    // An anonymous block around inline content isn't a box that a page can place.
+    if c.has(b,W_ANON) { return .Normal }
+    let a = c.st(b).justify_self
+    // Only the parent's items: an inline element in between isn't their container.
+    if a is .Auto { a = if c.t.boxes[b].parent == p { c.st(p).justify_items } else { .Normal } }
+    a
+}
+
+/// Whether that is anything but filling it. Such a block is no wider than its contents want.
+@inline
+priv fn Ctx.placed(c: Ctx, p: u32, b: u32) -> bool {
+    !(c.across(p, b) is .Auto | .Normal | .Stretch) && c.tx(p).mode is .HorizontalTb
+}
+
+/// The part of the `free` width left of a placed block.
+priv fn Ctx.self_shift(c: Ctx, p: u32, b: u32, free: f32) -> f32 {
+    match c.self_edge(p, b, c.across(p, b)) {
+        0 => 0.0
+        1 => half(free)
+        _ => free
+    }
+}
+
+/// Half a length as Chrome has it: in 64ths of a pixel, rounded down.
+@inline
+pub fn half(v: f32) -> f32 { (v * 32.0).floor() / 64.0 }
+
+/// The edge `a` puts a box at in the containing block of `p`: 0 left, 1 the middle, 2 right.
+pub fn Ctx.self_edge(c: Ctx, p: u32, b: u32, a: css.Align) -> u8 {
+    let right = match a {
+        .Center => return 1
+        .Left => false
+        .Right => true
+        .End | .FlexEnd | .LastBaseline => !c.tx(p).rtl
+        .SelfStart => c.tx(b).rtl
+        .SelfEnd => !c.tx(b).rtl
+        _ => c.tx(p).rtl
+    }
+    if right { 2 } else { 0 }
+}
+
+/// The same from top to bottom.
+pub fn down_edge(a: css.Align) -> u8 {
+    match a {
+        .Center => 1
+        .End | .FlexEnd | .SelfEnd | .LastBaseline => 2
+        _ => 0
+    }
+}
+
+/// Where an out-of-flow box that was inline would have been, without any other inline content: at the
+/// start of an empty line, that `text-align` moves.
+priv fn Ctx.lone_position(mut c: Ctx, f: Bfc, k: Cont, b: u32) {
+    let t = c.tx(k.b)
+    let y = c.w[b].sy
+    let line = if f.skip < f.floats.len() { f.line_interval(y, y + t.line_height, k.x, k.x + k.w) } else { (k.x, k.x + k.w) }
+    let dent = if c.t.boxes[k.b].first == b { sane(c.len(t.indent, k.w)) } else { 0.0 }
+    let free = line.1 - line.0 - dent
+    let align = if t.align_last is .Start { t.align } else { t.align_last }
+    let shift = match align {
+        .Center | .WebkitCenter => half(free)
+        .Right | .WebkitRight => free
+        .Left | .WebkitLeft => 0.0
+        .End => if t.rtl { 0.0 } else { free }
+        _ => if t.rtl { free } else { 0.0 }
+    }
+    c.w[b].sx = line.0 + (if t.rtl { 0.0 } else { dent }) + shift
+    let ax = c.st(b).justify_self
+    if !(ax is .Auto | .Normal | .Stretch) { c.w[b].ex = c.self_edge(k.b, b, ax) }
+}
+
+/// Border box left for an in-flow block of width `w` between `xl` and `xr`, sharing out `auto`
+/// margins.
+priv fn Ctx.align_x(mut c: Ctx, k: Cont, b: u32, w: f32, xl: f32, xr: f32) -> f32 {
+    let m = c.t.boxes[b].margin
+    let al = c.margin_auto(b, 3)
+    let ar = c.margin_auto(b, 1)
+    let free = xr - xl - w - m.l - m.r
+    if al || ar {
+        if free > 0.0 {
+            if al && ar {
+                c.t.boxes[b].margin.l = half(free)
+                c.t.boxes[b].margin.r = free - half(free)
+            } else if al {
+                c.t.boxes[b].margin.l = free
+            } else {
+                c.t.boxes[b].margin.r = free
+            }
+            return xl + c.t.boxes[b].margin.l
+        }
+    } else if c.placed(k.b, b) { return xl + m.l + c.self_shift(k.b, b, free) }
+    let t = c.tx(k.b)
+    if t.rtl {
+        if t.align is .WebkitLeft { return xl + m.l }
+        if t.align is .WebkitCenter && free > 0.0 { return xl + m.l + half(free) }
+        return xr - m.r - w
+    }
+    match t.align {
+        .WebkitCenter if free > 0.0 => xl + m.l + half(free)
+        .WebkitRight if free > 0.0 => xl + m.l + free
+        _ => xl + m.l
+    }
+}
+
+/// An in-flow child that is its own formatting context: it doesn't overlap floats.
+priv fn root_child(mut c: Ctx, mut f: Bfc, mut k: Cont, b: u32, cleared: bool) {
+    if !cleared { f.add(c.t.boxes[b].margin.t) }
+    c.resolve(mut f, mut k)
+    let m = c.t.boxes[b].margin
+    let xl = k.x
+    let xr = k.x + k.w
+    let y = f.y
+    let i = c.w[b].ls
+    let placed = c.placed(k.b, b)
+    let fills = c.ls[i].width is .Auto && !(c.t.boxes[b].kind is .Replaced)
+    if f.skip >= f.floats.len() {
+        let w = c.auto_width(b, k.w, k.ph, k.w - m.l - m.r, placed)
+        c.layout_box(b, w, std.f32.NAN, false, k.w, k.ph)
+        c.t.boxes[b].x = c.align_x(k, b, w, xl, xr)
+    } else {
+        let h: f32 = 0.0
+        let tries: u32 = 0
+        loop {
+            let e = f.between(y, y + h, xl, xr)
+            let free = e.0 <= xl && e.1 >= xr
+            let l = fmax(e.0, xl + m.l)
+            let r = fmin(e.1, xr - m.r)
+            let w = c.auto_width(b, k.w, k.ph, if free { k.w - m.l - m.r } else { r - l }, placed)
+            let least = w
+            if fills && !free { least = fmax(w, if c.t.boxes[b].kind is .Table { w } else { c.bp_x(b) }) }
+            if !free && least > r - l + EPS {
+                let n = f.next_edge(y)
+                if n < FAR {
+                    y = n
+                    h = 0.0
+                    continue
+                }
+            }
+            c.layout_box(b, w, std.f32.NAN, false, k.w, k.ph)
+            tries += 1
+            if c.t.boxes[b].h > h && tries < 6 {
+                h = c.t.boxes[b].h
+                let g = f.between(y, y + h, xl, xr)
+                if g.0 != e.0 || g.1 != e.1 { continue }
+            }
+            if free {
+                c.t.boxes[b].x = c.align_x(k, b, w, xl, xr)
+            } else {
+                c.t.boxes[b].x = if c.margin_auto(b, 3) && c.margin_auto(b, 1) {
+                    l + half(fmax(r - l - w, 0.0))
+                } else if c.margin_auto(b, 3) {
+                    fmax(r - w, l)
+                } else if placed && !c.margin_auto(b, 1) {
+                    l + c.self_shift(k.b, b, r - l - w)
+                } else if c.tx(k.b).rtl {
+                    fmax(r - w, l)
+                } else {
+                    l
+                }
+            }
+            break
+        }
+    }
+    let h = c.t.boxes[b].h
+    c.t.boxes[b].x += c.w[b].rx
+    c.t.boxes[b].y = y + c.w[b].ry
+    f.y = y + h
+    f.pos = 0.0
+    f.neg = 0.0
+    f.add(c.t.boxes[b].margin.b,c.st(b).ua_margin_bottom)
+}
+
+/// An in-flow block whose margins and floats mix with its parent's.
+priv fn flow_block(mut c: Ctx, mut f: Bfc, mut up: Cont, b: u32, x: f32, w: f32, cleared: bool) {
+    c.w[b].flags &= ~W_Y_DONE
+    let i = c.w[b].ls
+    let mt = c.t.boxes[b].margin.t
+    let mb = c.t.boxes[b].margin.b
+    c.t.boxes[b].w = w
+    if !cleared { f.add(mt) }
+    let bp = c.bp_y(b)
+    let bt = c.top_edge(b)
+    let bb = bp - bt
+    let lim = c.height_limits(b, up.ph)
+    let own = c.height_of(b, c.ls[i].height, up.ph)
+    let deferred = own.is_nan() && c.ls[i].height is .Len(css.Len.Expr(_)) && c.exprs.size_basis(c.ls[i].height).is_some()
+    let ratio = own.is_nan() && c.ls[i].aspect > 0.0
+    if ratio { own = c.ratio_h(b, w) }
+    if !own.is_nan() { own = within(own, lim) }
+    // An anonymous block around an inline run is not the percentage
+    // containing block for descendants (including block-in-inline).
+    let ph = if !own.is_nan() { fmax(own - bp, 0.0) }
+        else if c.has(b,W_ANON) { up.ph }
+        else if c.quirks { quirk_height(c, b, up.ph) } else { std.f32.NAN }
+    let k = Cont { b, bx: x, x: x + c.left_edge(b), w: fmax(w - c.bp_x(b), 0.0), ph, resolved: false, top: 0.0 }
+    // Quirky UA margins can collapse through a chain of unpadded
+    // first children. Author overrides are ordinary margins.
+    k.discard_start = c.quirks && (c.has(b, W_BODY) || (up.discard_start && !cleared && bt == 0.0))
+    if cleared || bt > 0.0 {
+        c.resolve(mut f, mut k)
+        f.y += bt
+    }
+    // A clamp inside an in-flow descendant must leave room for its
+    // bottom border, padding and collapsed trailing margin. Siblings
+    // outside this subtree have the original budget.
+    let budget = f.max_end
+    let pos = f.tail_pos
+    let neg = f.tail_neg
+    let active = f.standard && f.cutoff.is_nan()
+    if active {
+        let plus = fmax(pos,mb)
+        let minus = fmin(neg,mb)
+        f.max_end -= bb + (plus - pos) + (minus - neg)
+        f.tail_pos = if bb > 0.0 { 0.0 } else { plus }
+        f.tail_neg = if bb > 0.0 { 0.0 } else { minus }
+    }
+    c.flow_children(mut f, mut k)
+    if active {
+        f.max_end = budget
+        f.tail_pos = pos
+        f.tail_neg = neg
+    }
+    if ratio && c.exprs.size_basis(c.ls[i].min_height) is .Some(css.Dim.Auto) {
+        let natural = if k.resolved { f.y + f.sum() - k.top + bb } else { bp }
+        own = fmax(own,c.adjust_size(b,c.ls[i].min_height,up.ph,natural,bp))
+        ratio = false
+    }
+    if deferred {
+        let measured = if ratio { own } else if !k.resolved { bp } else if bb <= 0.0 { f.y - k.top } else { f.y + f.sum() - k.top + bb }
+        let result = c.adjust_size(b,c.ls[i].height,up.ph,measured,bp)
+        if !result.is_nan() { own = within(result,lim); ratio = false }
+    }
+    // The quirk that html and body fill the viewport.
+    let lo = lim.0
+    if c.quirks && c.has(b,W_BODY) && c.has(up.b,W_ROOT_ELEMENT) && own.is_nan() && !up.ph.is_nan() && c.ls[i].height is .Auto {
+        // Fill only the space remaining after collapsed margins, not
+        // the whole viewport on top of a child's escaping margins.
+        let start = if k.resolved { k.top } else { f.y + f.sum() }
+        let end = if k.resolved && bb == 0.0 { fmax(f.pos, mb) + fmin(f.neg, mb) } else { mb }
+        // The root may itself have margins, borders or a specified
+        // height. start is relative to its border box, not the viewport.
+        let consumed = start - c.top_edge(up.b) + end
+        lo = fmax(lo, fmin(up.ph - consumed, lim.1))
+    }
+    if !k.resolved {
+        if (own.is_nan() || own <= 0.0) && lo <= 0.0 && bb <= 0.0 {
+            // Its margins collapse through it.
+            let y = f.y + f.sum()
+            if up.resolved && f.pend.len() > 0 { flush(mut c, mut f) }
+            c.t.boxes[b].x = x + c.w[b].rx
+            c.t.boxes[b].y = y + c.w[b].ry
+            // A through-collapsing child shares its unresolved parent's
+            // top, including any larger margin from a following sibling.
+            // Outstanding floats or clearance can split the adjoining set;
+            // keep their placement coordinates until the float is settled.
+            if !up.resolved && (c.has(b,W_ANON) && c.has(b,W_INLINE) || (f.pend.is_empty() && f.skip >= f.floats.len())) {
+                c.set(b,W_Y_DONE)
+                c.t.boxes[b].x -= up.bx
+                c.t.boxes[b].y = c.w[b].ry
+            }
+            c.t.boxes[b].h = 0.0
+            c.settle(b, x, y)
+            f.add(mb,c.ls[i].ua_margin_bottom)
+            return
+        }
+        c.resolve(mut f, mut k)
+    }
+    let h = own
+    if own.is_nan() && !f.cutoff.is_nan() && k.top < f.cutoff && f.y > f.cutoff {
+        f.y = f.cutoff
+        f.pos = 0.0
+        f.neg = 0.0
+    }
+    if own.is_nan() && bb <= 0.0 {
+        h = within(f.y - k.top, (lo, lim.1))
+        if h != f.y - k.top {
+            f.y = k.top + h
+            f.pos = 0.0
+            f.neg = 0.0
+        }
+    } else {
+        let auto_h = f.y + f.sum() - k.top + bb
+        if own.is_nan() { h = within(auto_h, (lo, lim.1)) } else if ratio && c.ls[i].min_height is .Auto && c.ls[i].overflow_y is .Visible | .Clip { h = fmax(own, fmin(auto_h, lim.1)) }
+        if intrinsic_limit(c.ls[i].max_height) { h = fmax(lo,fmin(h,auto_h)) }
+        if intrinsic_limit(c.ls[i].min_height) { h = fmax(h,auto_h) }
+        f.y = k.top + h
+        f.pos = 0.0
+        f.neg = 0.0
+    }
+    f.add(mb,c.ls[i].ua_margin_bottom)
+    if active && !f.cutoff.is_nan() { f.cutoff = f.y + f.sum() }
+    if !up.resolved {
+        up.resolved = true
+        up.top = k.top
+    }
+    c.t.boxes[b].x = x + c.w[b].rx
+    c.t.boxes[b].y = k.top + c.w[b].ry
+    c.t.boxes[b].h = h
+    c.settle(b, x, k.top)
+}

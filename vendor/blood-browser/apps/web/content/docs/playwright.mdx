@@ -1,0 +1,78 @@
+---
+title: Playwright
+description: Click a button and read the updated heading from Node.
+---
+
+Use Node 24 and install `playwright-core@1.66.1` with npm.
+[Install Blood Browser](/docs/install) instead of downloading Chromium.
+
+## Start the DevTools listener
+
+```sh
+blood-browser serve --cdp --port "${CDP_PORT:-9222}"
+```
+
+Leave it running on a private machine. Without a token, local clients
+can control the browser. If the port is taken, export a different
+`CDP_PORT` in both terminals.
+
+If you start the listener with `--token` or `BLOOD_BROWSER_TOKEN`, set
+`BLOOD_BROWSER_TOKEN` to the same value in the client terminal. Even a
+loopback client needs the token. Pass it in the WebSocket URL as shown
+below. With an HTTP URL, Playwright discovers the WebSocket address via
+`/json/version` and drops the query string, so the connection fails with
+HTTP 401.
+
+## Attach and interact
+
+Save as `notes.mjs` and run with Node in a second terminal.
+
+```js
+import { chromium } from 'playwright-core';
+
+const port = process.env.CDP_PORT || 9222;
+const token = process.env.BLOOD_BROWSER_TOKEN;
+const endpoint = token
+  ? `ws://127.0.0.1:${port}/?token=${encodeURIComponent(token)}`
+  : `http://127.0.0.1:${port}`;
+const browser = await chromium.connectOverCDP(endpoint);
+try {
+  const page = await browser.newPage();
+  await page.setContent(`
+    <h1>Draft</h1>
+    <button onclick="document.querySelector('h1').textContent='Saved'">Save</button>
+  `);
+  await page.locator('button').click();
+  console.log(await page.locator('h1').textContent());
+  await page.close();
+} finally {
+  await browser.close();
+}
+```
+
+Expect `Saved`. The name `chromium` selects Playwright's CDP client.
+For a site, use `page.goto` instead of `page.setContent`. Keep the listener
+for [contexts and storage state](/docs/guides/contexts) or stop it with Ctrl+C.
+
+## Bound a screenshot wait
+
+Playwright waits for fonts before `page.screenshot()`. Set a per-call client
+limit when you need a bounded wait.
+
+```js
+await page.screenshot({ path: 'page.png', timeout: 1_000 });
+```
+
+A timeout rejects the Playwright call and does not create `page.png`. The client
+deadline does not cancel browser work already in progress. Check that the page
+is responsive before reusing it or replace the page or context. Direct CDP
+`Page.captureScreenshot` avoids Playwright's font wait. Apply any deadline for
+a direct CDP call in your own client transport.
+
+## Move an existing test
+
+Replace `chromium.launch()` with the connection above. Don't change the
+executable path in the launcher. Run the same page steps and assertions
+against both browsers, starting with a fresh context each time. If a
+step fails, check [CDP support](/docs/cdp-support) for the call before
+changing the assertion.

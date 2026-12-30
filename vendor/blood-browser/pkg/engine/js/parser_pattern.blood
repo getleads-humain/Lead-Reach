@@ -1,0 +1,215 @@
+/// Binding and assignment patterns.
+namespace js.parse
+
+// What a pattern's names are.
+priv const B_VAR: u8 = 0
+priv const B_LET: u8 = 1
+priv const B_CONST: u8 = 2
+priv const B_PARAM: u8 = 3
+priv const B_CATCH: u8 = 4
+/// Names that exist: an assignment.
+priv const B_ASSIGN: u8 = 5
+/// Parameters of an arrow function whose scope isn't open yet: `to_pattern` declares them later.
+priv const B_LATER: u8 = 6
+
+/// Declares the name of the `Ident` node `e`.
+priv fn bind_name(mut p: Parser, e: u32, kind: u8) fails { Bad } {
+    let n = p.nodes[e.to_u64()]
+    if n.a < N_SPECIAL_END { check_name(mut p, n.a, n.pos, true)? }
+    let r = n.b.to_u64()
+    p.refs[r].write = true
+    if kind == B_ASSIGN || kind == B_LATER { return }
+    p.refs[r].decl = true
+    match kind {
+        B_VAR => declare_var(mut p, n.a, n.b, n.pos)?
+        B_PARAM => declare_param(mut p, n.a, n.pos)
+        B_CATCH => {
+            let h = p.names.info[n.a.to_u64()].bind
+            if h != NIL && p.bindings[h.to_u64()].scope == p.cx.scope { fail redeclared(mut p, n.a, n.pos) }
+            let _ = add_binding(mut p, p.open.len() - 1, n.a, js.ast.BindKind.CatchParam, 0)
+        }
+        _ => {
+            if n.a == N_LET { fail fault(mut p, n.pos, "let is disallowed as a lexically bound name") }
+            let _ = declare_lexical(mut p, n.a, if kind == B_LET { js.ast.BindKind.Let } else { js.ast.BindKind.Const }, n.pos, false)?
+        }
+    }
+}
+
+/// A name, `[...]` or `{...}`.
+priv fn binding_target(mut p: Parser, kind: u8) -> u32 fails { Bad } {
+    let tok = p.tok.kind
+    let pos = p.tok.from
+    if tok == T_NAME {
+        let name = p.tok.val
+        next_token(mut p)?
+        if name == N_YIELD && p.cx.is_generator { check_name(mut p, name, pos, true)? }
+        let r = add_ref(mut p, name)
+        let e = add(mut p, js.ast.Op.Ident, 0, name, r, 0, pos)
+        bind_name(mut p, e, kind)?
+        return e
+    }
+    if tok == T_LBRACK { return array_pattern(mut p, kind)? }
+    if tok == T_LBRACE { return object_pattern(mut p, kind)? }
+    fail unexpected(mut p)
+}
+
+/// A binding target and its default.
+@inline
+priv fn binding_element(mut p: Parser, kind: u8) -> u32 fails { Bad } {
+    let e = binding_target(mut p, kind)?
+    if p.tok.kind != T_ASSIGN { return e }
+    with_default(mut p, e)?
+}
+
+priv fn with_default(mut p: Parser, e: u32) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    next_token(mut p)?
+    let no_in = p.cx.no_in
+    p.cx.no_in = false
+    let init = assign(mut p)?
+    p.cx.no_in = no_in
+    add(mut p, js.ast.Op.PatDefault, 0, e, init, 0, pos)
+}
+
+priv fn rest_element(mut p: Parser, kind: u8, end: u8) -> u32 fails { Bad } {
+    let pos = p.tok.from
+    next_token(mut p)?
+    if end == T_RBRACE && p.tok.kind != T_NAME {
+        fail fault(mut p, p.tok.from, "`...` must be followed by an identifier in declaration contexts")
+    }
+    let e = binding_target(mut p, kind)?
+    if p.tok.kind != end { fail fault(mut p, p.tok.from, "Rest element must be last element") }
+    add(mut p, js.ast.Op.PatRest, 0, e, 0, 0, pos)
+}
+
+priv fn array_pattern(mut p: Parser, kind: u8) -> u32 fails { Bad } {
+    deeper(mut p)?
+    let pos = p.tok.from
+    let base = p.tmp.len()
+    next_token(mut p)?
+    while p.tok.kind != T_RBRACK {
+        if p.tok.kind == T_COMMA {
+            p.tmp.push(NIL)
+            next_token(mut p)?
+            continue
+        }
+        let e = if p.tok.kind == T_ELLIPSIS { rest_element(mut p, kind, T_RBRACK)? } else { binding_element(mut p, kind)? }
+        p.tmp.push(e)
+        if p.tok.kind != T_COMMA { break }
+        next_token(mut p)?
+    }
+    expect(mut p, T_RBRACK)?
+    p.depth -= 1
+    let l = list_from(mut p, base)
+    add(mut p, js.ast.Op.PatArray, 0, l, 0, 0, pos)
+}
+
+priv fn object_pattern(mut p: Parser, kind: u8) -> u32 fails { Bad } {
+    deeper(mut p)?
+    let pos = p.tok.from
+    let base = p.tmp.len()
+    next_token(mut p)?
+    while p.tok.kind != T_RBRACE {
+        let at = p.tok.from
+        if p.tok.kind == T_ELLIPSIS {
+            let e = rest_element(mut p, kind, T_RBRACE)?
+            p.tmp.push(e)
+            break
+        }
+        let is_name = p.tok.kind == T_NAME
+        let key = property_key(mut p)?
+        let target: u32 = 0
+        let flags: u16 = if key.computed { js.ast.F_COMPUTED } else { 0 }
+        if p.tok.kind == T_COLON {
+            next_token(mut p)?
+            target = binding_element(mut p, kind)?
+        } else {
+            if !is_name { fail unexpected(mut p) }
+            flags = js.ast.F_SHORTHAND
+            if key.name == N_YIELD && p.cx.is_generator { check_name(mut p, key.name, at, true)? }
+            let r = add_ref(mut p, key.name)
+            target = add(mut p, js.ast.Op.Ident, 0, key.name, r, 0, at)
+            bind_name(mut p, target, kind)?
+            if p.tok.kind == T_ASSIGN { target = with_default(mut p, target)? }
+        }
+        let prop = add(mut p, js.ast.Op.PatProp, flags, key.node, target, 0, at)
+        p.tmp.push(prop)
+        if p.tok.kind != T_COMMA { break }
+        next_token(mut p)?
+    }
+    expect(mut p, T_RBRACE)?
+    p.depth -= 1
+    let l = list_from(mut p, base)
+    add(mut p, js.ast.Op.PatObject, 0, l, 0, 0, pos)
+}
+
+@cold
+priv fn bad_target(mut p: Parser, pos: u32) -> Bad { fault(mut p, pos, "Invalid destructuring assignment target") }
+
+/// Turns the expression `e` into a pattern, in place. Depth is bounded by the expression's.
+priv fn to_pattern(mut p: Parser, e: u32, kind: u8) fails { Bad } {
+    let n = p.nodes[e.to_u64()]
+    let parened = n.flags & F_PAREN != 0
+    match n.op {
+        .Ident => {
+            if parened && kind != B_ASSIGN { fail bad_target(mut p, n.pos) }
+            bind_name(mut p, e, kind)?
+        }
+        .Member | .Index | .Private => {
+            if kind != B_ASSIGN { fail bad_target(mut p, n.pos) }
+        }
+        .Array | .Object => {
+            if parened { fail bad_target(mut p, n.pos) }
+            p.nodes[e.to_u64()].op = if n.op == js.ast.Op.Array { js.ast.Op.PatArray } else { js.ast.Op.PatObject }
+            let from = n.a.to_u64() + 1
+            for i in from..from + p.lists[n.a.to_u64()].to_u64() {
+                let x = p.lists[i]
+                if x == NIL { continue }
+                let item = p.nodes[x.to_u64()]
+                if item.op == js.ast.Op.Prop {
+                    if item.flags & (js.ast.F_METHOD | js.ast.F_GETTER | js.ast.F_SETTER) != 0 { fail bad_target(mut p, item.pos) }
+                    p.nodes[x.to_u64()].op = js.ast.Op.PatProp
+                    p.nodes[x.to_u64()].flags = item.flags & (js.ast.F_COMPUTED | js.ast.F_SHORTHAND)
+                    to_pattern(mut p, item.b, kind)?
+                } else if item.op == js.ast.Op.Spread {
+                    if item.flags & F_COMMA != 0 { fail fault(mut p, item.pos, "Rest element must be last element") }
+                    let target = p.nodes[item.a.to_u64()].op
+                    if n.op == js.ast.Op.Object && (target == js.ast.Op.Array || target == js.ast.Op.Object) {
+                        fail fault(mut p, item.pos, "`...` must be followed by an assignable reference in assignment contexts")
+                    }
+                    if target == js.ast.Op.Assign { fail bad_target(mut p, item.pos) }
+                    p.nodes[x.to_u64()].op = js.ast.Op.PatRest
+                    to_pattern(mut p, item.a, kind)?
+                } else {
+                    to_pattern(mut p, x, kind)?
+                }
+            }
+        }
+        .Assign => {
+            if parened { fail bad_target(mut p, n.pos) }
+            p.nodes[e.to_u64()].op = js.ast.Op.PatDefault
+            let left = p.nodes[n.a.to_u64()].op
+            // An array or object on the left is a pattern already, but maybe not one that declares.
+            if kind != B_ASSIGN || left == js.ast.Op.Ident { to_pattern(mut p, n.a, kind)? }
+        }
+        .PatDefault => to_pattern(mut p, n.a, kind)?
+        .PatArray | .PatObject => {
+            if kind == B_ASSIGN { return }
+            let from = n.a.to_u64() + 1
+            for i in from..from + p.lists[n.a.to_u64()].to_u64() {
+                let x = p.lists[i]
+                if x != NIL { to_pattern(mut p, x, kind)? }
+            }
+        }
+        .PatProp => to_pattern(mut p, n.b, kind)?
+        .PatRest => to_pattern(mut p, n.a, kind)?
+        // The arguments of `async (...a) =>`.
+        .Spread => {
+            if n.flags & F_COMMA != 0 { fail fault(mut p, n.pos, "Rest parameter must be last formal parameter") }
+            if p.nodes[n.a.to_u64()].op == js.ast.Op.Assign { fail bad_target(mut p, n.pos) }
+            p.nodes[e.to_u64()].op = js.ast.Op.PatRest
+            to_pattern(mut p, n.a, kind)?
+        }
+        _ => { fail bad_target(mut p, n.pos) }
+    }
+}

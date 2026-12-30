@@ -1,0 +1,29 @@
+namespace layout
+
+/// The width of a box as wide as its contents: spaces around and between `n` inline blocks 16 wide.
+priv fn spaced_width(display:css.Display,size:f32,n:u32) -> f32 {
+    let p = page()
+    p.s.texts[0].size = size
+    let root = add(mut p,0,style(.Block))
+    let box = add(mut p,root,style(display))
+    for i in 0..n {
+        let _ = words(mut p,box,"\n ")
+        let one = style(.InlineBlock)
+        one.width = px(16.0)
+        one.height = px(16.0)
+        let _ = add(mut p,box,move one)
+    }
+    let _ = words(mut p,box," ")
+    rect(solve(p),box).w
+}
+
+test "spaces at the end of a line leave nothing of themselves in the width of its box" {
+    // Six share buttons of 40 in a row of 240: a hundredth of a pixel more in each, and the last one wraps.
+    for size in [11.0f32,13.3333,15.6434,16.0] { assert spaced_width(.InlineBlock,size,1) == 16.0 }
+    assert spaced_width(.InlineBlock,16.0,2) > 32.5
+}
+
+test "white space straight in a table is no content, not even between two boxes" {
+    for display in [css.Display.Table,.InlineTable,.TableRow,.TableRowGroup] { assert spaced_width(display,16.0,2) == 32.0 }
+    assert spaced_width(.TableCell,16.0,2) > 32.5
+}

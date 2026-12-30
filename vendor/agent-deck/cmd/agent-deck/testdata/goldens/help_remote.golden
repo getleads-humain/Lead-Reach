@@ -1,0 +1,63 @@
+Usage: agent-deck remote <command> [options]
+
+Manage remote agent-deck instances.
+Run commands: agent-deck remote <name> <command> [arguments]
+  Use remote exec <name> <command> when a name matches a management command.
+  list/status/health, show/output/send, add/launch, session start/stop/restart/fork/archive/unarchive/set,
+  session switch/switch-preview/switch-account (runs on the remote; its own accounts and harnesses),
+  recall timeline/follow/search/sessions/show/context/export/status, events follow, session send-status,
+  session queue list/release/cancel (queue entry IDs; --json supported),
+  session send-keys <id|title> --named-key KEY | --text TEXT | --enter (one key per call; Escape interrupts),
+  session command <id|title> "/model <model>" [--json] [--timeout D] [--wait-idle D] (/model only),
+  session ownership inspect <id> [--json] (read-only receipt),
+  triggers (read-only list: --session/--kind/--health/--all/--json),
+  events publish forwards the Mac app's replies only (macapp.open.ack, macapp.browser.response,
+  macapp.app.focus) with --data-file - on stdin, at most 2 MiB.
+  Follow streams use --jsonl; events --since resumes a host cursor.
+  A forwarded follow runs until its stdin closes, then exits 0. Stdin from /dev/null (</dev/null,
+  a background job of a non-interactive shell) ends it within seconds with no output: hold a pipe open.
+  worktree list/info/cleanup, mcp list/attach, skill list/attached/attach/detach, group list/reorder,
+  limits [--json] (read-only: the remote's own accounts and 5h/7d windows),
+  voice state [--json] (read-only: the remote's voice state snapshot)
+
+Commands:
+  add <name> <user@host>    Add a remote agent-deck instance
+  add --provider <name> [--name x]
+                            Create a provider sandbox and register it as a remote
+  remove <name>             Remove a remote
+  pause <name>              Skip polling, automatic updates and scheduled talkback
+  resume <name>             Resume polling, automatic updates and scheduled talkback
+  destroy <name> [--yes]    Stop a sandbox remote's sessions, destroy it, remove it
+  list                      List configured remotes
+  sessions [name] [--json] [--with-errors|--json-envelope]
+                            Fetch sessions from remote(s); --json is a bare array,
+                            --with-errors wraps it with per-remote failures
+  drain <name>              Pull completion/transition records from a remote
+                            into this machine's inbox (read-only on the remote)
+  attach <name> <session>   Attach to a remote session
+  rename <name> <session> <new-title>  Rename a remote session
+  update [name | --all]     Install/update agent-deck on remote(s)
+  update --install-timer [name | --all]
+                            Install/migrate each remote's own update timer
+  clear-chat-cache <name> [session]
+                            Drop this machine's Chat mode cache of a remote's chats
+
+Examples:
+  agent-deck remote add dev user@dev-box
+  agent-deck remote add prod user@prod-server --agent-deck-path /usr/local/bin/agent-deck
+  agent-deck remote add --provider docker --name sb1
+  agent-deck remote destroy sb1 --yes
+  agent-deck remote list
+  agent-deck remote sessions dev --json
+  agent-deck remote dev recall timeline SESSION --json --tail 100
+  agent-deck remote dev recall follow SESSION --after CURSOR --jsonl --status
+  agent-deck remote dev events follow --jsonl --since 123
+  agent-deck remote dev session send-status SEND_ID --json
+  agent-deck remote dev session queue list --json SESSION
+  agent-deck remote dev session queue release QUEUE_ID --json
+  agent-deck remote dev session queue cancel QUEUE_ID --json
+  agent-deck remote drain dev       # pull finished/stalled reports from dev
+  agent-deck remote attach dev my-session
+  agent-deck remote rename dev my-session new-name
+  agent-deck remote update --all    # Update every remote older than this controller
+  agent-deck remote update dev      # Update specific remote

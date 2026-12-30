@@ -1,0 +1,23 @@
+namespace web
+
+pub fn event_handler_get(mut rt: js.Runtime, target: Ref, event: str) -> js.Value {
+    if target.cls != CLS_GAUGE { return js.NULL }
+    rt.host.slots.gauge.at[target.ix].handler
+}
+pub fn event_handler_set(mut rt: js.Runtime, target: Ref, event: str, v: js.Value) {
+    if target.cls == CLS_GAUGE { rt.host.slots.gauge.at[target.ix].handler = v }
+}
+pub fn Node_node_type(d: dom.Document, this: base.NodeId) -> u16 {
+    if d.at(this).kind is .Element { 1 } else { 3 }
+}
+pub fn Node_first_child(d: dom.Document, this: base.NodeId) -> base.NodeId { d.at(this).first }
+pub fn Element_get_attribute(d: dom.Document, this: base.NodeId, name: base.Atom) -> Option<view str> { d.attr(this, name) }
+
+/// Test registry for one tag. Real registration and the construction stack belong to the HTML API.
+pub fn html_construct(mut rt: js.Runtime, target: js.Value, cls: u16) -> js.Value fails { js.Throw } {
+    if cls != CLS_HTML_ELEMENT || target != rt.get_str(rt.global(), "registered")? {
+        fail rt.type_error("Not registered")
+    }
+    let id = rt.host.doc.create_element("x-gauge")
+    wrap_node(mut rt, id)
+}

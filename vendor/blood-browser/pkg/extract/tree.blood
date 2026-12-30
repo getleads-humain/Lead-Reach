@@ -1,0 +1,455 @@
+/// The document as it's rendered: which elements show, what they are, and shadow trees in place.
+namespace extract
+
+/// What an element means to extraction. Anything not listed is `Inline`, like an unknown element.
+@derive(Copy, Eq, Show)
+priv enum Tag {
+    Inline, Block, P, Heading, Hr, Br, Pre, Quote, Ol, Ul, Li, Dl, Dt, Dd, Figcaption, A, Em, Strong, Del, Code, Sub, Sup
+    Kbd, Q, Abbr, Ruby, Rt, Rp, Img, Media, Table, Caption, RowGroup, Tr, Cell, Summary, Dialog, Input, Button, Label
+    Skip, Svg, Math, Script, Mjx
+}
+
+/// The tag of every well-known element name, by atom number, so a lookup is one load.
+priv fn tag_table(doc: dom.Document, styled: bool = false) -> Vec<Tag> {
+    let t: Vec<Tag> = Vec.with_capacity(1024)
+    for _ in 0..512 { t.push(.Inline) }
+    // Names that aren't among the well-known atoms.
+    if doc.atoms.find("textarea") is .Some(a) { put_tag(mut t, a, .Skip) }
+    if doc.atoms.find("mjx-container") is .Some(a) { put_tag(mut t, a, .Mjx) }
+    if doc.atoms.find("math") is .Some(a) { put_tag(mut t, a, .Math) }
+    let blocks = [
+        base.atom.HTML, base.atom.BODY, base.atom.ARTICLE, base.atom.SECTION, base.atom.NAV, base.atom.ASIDE
+        base.atom.HGROUP, base.atom.HEADER, base.atom.FOOTER, base.atom.ADDRESS, base.atom.FIGURE, base.atom.MAIN
+        base.atom.SEARCH, base.atom.DIV, base.atom.FORM, base.atom.FIELDSET, base.atom.LEGEND, base.atom.DETAILS
+        base.atom.CENTER, base.atom.MULTICOL, base.atom.MARQUEE, base.atom.FRAMESET,
+    ]
+    for a in blocks { t[a.ix] = .Block }
+    let skips = [
+        base.atom.HEAD, base.atom.TITLE, base.atom.BASE, base.atom.LINK, base.atom.META, base.atom.STYLE
+        base.atom.TEMPLATE, base.atom.NOSCRIPT, base.atom.DATALIST, base.atom.SELECT,
+        base.atom.PROGRESS, base.atom.METER, base.atom.CANVAS, base.atom.PARAM, base.atom.SOURCE, base.atom.TRACK
+        base.atom.AREA, base.atom.COL, base.atom.COLGROUP, base.atom.NOFRAMES, base.atom.NOEMBED, base.atom.FRAME
+        base.atom.BGSOUND, base.atom.BASEFONT, base.atom.WBR,
+    ]
+    for a in skips { t[a.ix] = .Skip }
+    // Styles know whether scripts ran and it stays away. Without scripts it's part of the page.
+    if styled { t[base.atom.NOSCRIPT.ix] = .Block }
+    for a in [base.atom.H1, base.atom.H2, base.atom.H3, base.atom.H4, base.atom.H5, base.atom.H6] { t[a.ix] = .Heading }
+    for a in [base.atom.PRE, base.atom.LISTING, base.atom.XMP, base.atom.PLAINTEXT] { t[a.ix] = .Pre }
+    for a in [base.atom.UL, base.atom.MENU, base.atom.DIR] { t[a.ix] = .Ul }
+    for a in [base.atom.EM, base.atom.I, base.atom.CITE, base.atom.DFN, base.atom.VAR] { t[a.ix] = .Em }
+    for a in [base.atom.STRONG, base.atom.B] { t[a.ix] = .Strong }
+    for a in [base.atom.S, base.atom.DEL, base.atom.STRIKE] { t[a.ix] = .Del }
+    for a in [base.atom.CODE, base.atom.TT, base.atom.SAMP] { t[a.ix] = .Code }
+    for a in [base.atom.ABBR, base.atom.ACRONYM] { t[a.ix] = .Abbr }
+    for a in [base.atom.RT, base.atom.RTC] { t[a.ix] = .Rt }
+    for a in [base.atom.IFRAME, base.atom.EMBED, base.atom.OBJECT, base.atom.VIDEO, base.atom.AUDIO] { t[a.ix] = .Media }
+    for a in [base.atom.TBODY, base.atom.THEAD, base.atom.TFOOT] { t[a.ix] = .RowGroup }
+    for a in [base.atom.TD, base.atom.TH] { t[a.ix] = .Cell }
+    t[base.atom.P.ix] = .P
+    t[base.atom.HR.ix] = .Hr
+    t[base.atom.BR.ix] = .Br
+    t[base.atom.BLOCKQUOTE.ix] = .Quote
+    t[base.atom.OL.ix] = .Ol
+    t[base.atom.LI.ix] = .Li
+    t[base.atom.DL.ix] = .Dl
+    t[base.atom.DT.ix] = .Dt
+    t[base.atom.DD.ix] = .Dd
+    t[base.atom.FIGCAPTION.ix] = .Figcaption
+    t[base.atom.A.ix] = .A
+    t[base.atom.SUB.ix] = .Sub
+    t[base.atom.SUP.ix] = .Sup
+    t[base.atom.KBD.ix] = .Kbd
+    t[base.atom.Q.ix] = .Q
+    t[base.atom.RUBY.ix] = .Ruby
+    t[base.atom.RP.ix] = .Rp
+    t[base.atom.IMG.ix] = .Img
+    t[base.atom.TABLE.ix] = .Table
+    t[base.atom.CAPTION.ix] = .Caption
+    t[base.atom.TR.ix] = .Tr
+    t[base.atom.SUMMARY.ix] = .Summary
+    t[base.atom.DIALOG.ix] = .Dialog
+    t[base.atom.INPUT.ix] = .Input
+    t[base.atom.BUTTON.ix] = .Button
+    t[base.atom.LABEL.ix] = .Label
+    t[base.atom.SCRIPT.ix] = .Script
+    t
+}
+
+priv fn put_tag(mut t: Vec<Tag>, a: base.Atom, tag: Tag) {
+    while t.len() <= a.ix.to_u64() { t.push(.Inline) }
+    t[a.ix] = tag
+}
+
+@inline
+priv fn tag_of(tags: [Tag], n: dom.Node) -> Tag {
+    match n.ns {
+        .Html => if n.name.ix.to_u64() < tags.len() { tags[n.name.ix] } else { .Inline }
+        .Svg => .Svg
+        .MathMl => .Math
+        _ => .Inline
+    }
+}
+
+/// Children in the flattened tree. `slot` is the assigning element for a
+/// shadow slot or for the single visible summary of a closed disclosure.
+@derive(Copy)
+priv struct Kids { first: base.NodeId, slot: base.NodeId }
+
+priv fn kids(doc: dom.Document, n: base.NodeId, styled: bool) -> Kids {
+    if styled && doc.is_element(n,base.atom.DETAILS) && !doc.has_attr(n,base.atom.OPEN) {
+        let c = doc.at(n).first
+        while c.is_some() && !doc.is_element(c,base.atom.SUMMARY) { c = doc.at(c).next }
+        return Kids { first:c,slot:n }
+    }
+    let sh = doc.nodes[n.ix].shadow
+    if sh.is_some() && doc.nodes[n.ix].kind is .Element {
+        return Kids { first: doc.nodes[sh.ix].first, slot: base.NO_NODE }
+    }
+    if doc.nodes[n.ix].name == base.atom.SLOT && doc.nodes[n.ix].ns is .Html {
+        let host = shadow_host(doc, n)
+        if host.is_some() && first_slot(doc, host, attr_or(doc, n, base.atom.NAME)) == n {
+            let c = assigned(doc, n, doc.nodes[host.ix].first)
+            if c.is_some() { return Kids { first: c, slot: n } }
+        }
+    }
+    Kids { first: doc.nodes[n.ix].first, slot: base.NO_NODE }
+}
+
+@inline
+priv fn next_kid(doc: dom.Document, n: base.NodeId, slot: base.NodeId) -> base.NodeId {
+    if slot.is_some() && doc.is_element(slot,base.atom.DETAILS) { return base.NO_NODE }
+    let nx = doc.nodes[n.ix].next
+    if slot.is_none() { nx } else { assigned(doc, slot, nx) }
+}
+
+priv fn shadow_host(doc: dom.Document, n: base.NodeId) -> base.NodeId {
+    let at = n
+    while doc.nodes[at.ix].parent.is_some() { at = doc.nodes[at.ix].parent }
+    if doc.nodes[at.ix].flags & dom.F_SHADOW_ROOT != 0 { doc.nodes[at.ix].host } else { base.NO_NODE }
+}
+
+/// The first of `from` and its later siblings that goes into `slot`.
+priv fn assigned(doc: dom.Document, slot: base.NodeId, from: base.NodeId) -> base.NodeId {
+    let want: view str = attr_or(doc, slot, base.atom.NAME)
+    let at = from
+    while at.is_some() {
+        match doc.nodes[at.ix].kind {
+            .Element => if attr_or(doc, at, base.atom.SLOT) == want { return at }
+            .Text | .CData => if want.is_empty() { return at }
+            _ => {}
+        }
+        at = doc.nodes[at.ix].next
+    }
+    base.NO_NODE
+}
+
+/// The attribute's value, or "" when it's missing.
+@inline
+priv fn attr_or(doc: dom.Document, n: base.NodeId, name: base.Atom) -> view str {
+    let attrs: [dom.Attr] = doc.nodes[n.ix].attrs
+    for i in 0..attrs.len() {
+        if attrs[i].name == name && attrs[i].ns is .None { return attrs[i].value }
+    }
+    ""
+}
+
+/// Class names that mean something by convention, looked up once per document. Most documents use
+/// few of them, so the list a page is checked against is short.
+priv const CF_HIDDEN: u8 = 1
+priv const CF_ICON: u8 = 2
+priv const CF_MATH_IMG: u8 = 4
+priv const CF_MATH_DISPLAY: u8 = 8
+
+@derive(Copy)
+priv struct ClassFlag { atom: base.Atom, flag: u8 }
+
+priv fn class_flags(doc: dom.Document) -> Vec<ClassFlag> {
+    let out: Vec<ClassFlag> = []
+    // Text meant only for screen readers, and MathJax output that repeats its source.
+    for n in [
+        "sr-only", "visually-hidden", "visuallyhidden", "screen-reader-text", "screen-reader-only", "a11y-hidden"
+        "katex-html", "MathJax_Preview", "MathJax", "MathJax_Display", "MathJax_SVG", "MathJax_CHTML", "MathJax_SVG_Display",
+    ] {
+        if doc.atoms.find(n) is .Some(a) { out.push(ClassFlag { atom: a, flag: CF_HIDDEN }) }
+    }
+    // Icon fonts that draw an icon for a word ("menu", "search").
+    for n in [
+        "material-icons", "material-icons-outlined", "material-icons-round", "material-icons-sharp"
+        "material-icons-two-tone", "material-symbols-outlined", "material-symbols-rounded", "material-symbols-sharp",
+    ] {
+        if doc.atoms.find(n) is .Some(a) { out.push(ClassFlag { atom: a, flag: CF_ICON }) }
+    }
+    for n in ["mwe-math-fallback-image-inline", "mwe-math-fallback-image-display", "latex", "tex"] {
+        if doc.atoms.find(n) is .Some(a) { out.push(ClassFlag { atom: a, flag: CF_MATH_IMG }) }
+    }
+    for n in ["katex-display", "mwe-math-fallback-image-display"] {
+        if doc.atoms.find(n) is .Some(a) { out.push(ClassFlag { atom: a, flag: CF_MATH_DISPLAY }) }
+    }
+    out
+}
+
+@inline
+priv fn flags_of(doc: dom.Document, n: base.NodeId, known: [ClassFlag], ignore_mathjax: bool = false) -> u8 {
+    if known.len() == 0 { return 0 }
+    let cs: [base.Atom] = doc.nodes[n.ix].classes
+    let f: u8 = 0
+    for i in 0..cs.len() {
+        for j in 0..known.len() {
+            if known[j].atom == cs[i] && !(ignore_mathjax && doc.atoms.text(cs[i]) == "MathJax") { f |= known[j].flag }
+        }
+    }
+    f
+}
+
+/// ASCII-case-insensitive search for `needle` (lower case) in `s`, ignoring blanks in `s`.
+priv fn has_decl(s: [u8], needle: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let j = i
+        let k: u64 = 0
+        while j < s.len() && k < needle.len() {
+            let c = lower(s[j])
+            if c == needle[k] {
+                k += 1
+            } else {
+                if !is_ws(c) || k == 0 { break }
+            }
+            j += 1
+        }
+        if k == needle.len() { return true }
+        i += 1
+    }
+    false
+}
+
+@inline
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// White space that collapses in HTML.
+@inline
+priv fn is_ws(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13 && c != 11) }
+
+/// How an element shows.
+@derive(Copy, Eq, Show)
+priv enum Vis {
+    Yes
+    /// Its own text doesn't show, but a descendant's may: `visibility: hidden`.
+    Invisible
+    /// Left out, but it stands between what is around it.
+    Mark
+    No
+}
+
+/// aria-hidden can mark an icon, but it does not switch off rendering.
+/// A framework's wrapper is often an unknown inline tag around a whole
+/// block of content. Treat it as structural just like a div when we have
+/// computed styles. Raw extraction has no such evidence.
+priv fn wraps_block(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId) -> bool {
+    if styles.is_none() { return false }
+    let c = doc.at(n).first
+    while c.is_some() {
+        if doc.at(c).kind is .Element && flow_of(styles,c) is .Block { return true }
+        c = doc.at(c).next
+    }
+    false
+}
+
+/// Only a copy that is actually written can replace `n`. An aria-hidden sibling
+/// is not evidence of a repeat: adjacent painted digits can all be aria-hidden.
+priv fn said_next_to(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId, own: str, tags: [Tag], known: [ClassFlag]) -> bool {
+    if own.trim().len() > 400 { return false }
+    // Compare both rendered labels without recursively checking their neighbours.
+    let rendered = visible_text(doc, styles, n, tags, known, false, false, false)
+    let s = rendered.trim()
+    if s.is_empty() { return false }
+    for side in [doc.at(n).prev, doc.at(n).next] {
+        let at = side
+        while at.is_some() && doc.at(at).kind is .Text && doc.at(at).text.trim().is_empty() { at = if side == doc.at(n).prev { doc.at(at).prev } else { doc.at(at).next } }
+        if at.is_none() || attr_or(doc, at, base.atom.ARIA_HIDDEN) == "true" { continue }
+        if doc.at(at).kind is .Text | .CData {
+            let parent = doc.at(at).parent
+            if parent.is_some() && !(shows(doc, styles, parent, tag_of(tags, doc.at(parent)), tags, known, false) is .Yes) { continue }
+        }
+        if visible_text(doc, styles, at, tags, known, false, false, false).trim() == s { return true }
+    }
+    false
+}
+
+/// Something `aria-hidden` inside a line that says nothing: a sign, an icon drawn for a word, or what stands beside it
+/// once more. The rest does show, and is often the only visible form of a price or a label whose full text is for
+/// screen readers.
+priv fn decorative(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId, tags: [Tag], known: [ClassFlag], deduplicate: bool) -> bool {
+    if flags_of(doc, n, known) & CF_ICON != 0 { return true }
+    let own = doc.text_content(n)
+    if own.len() > 400 { return false }
+    let words = false
+    for c in own.chars() {
+        let x: u32 = c
+        // Letters and digits, not signs, arrows, emoji or the private areas that icon fonts use.
+        if (x >= '0' && x <= '9') || (x >= 'A' && x <= 'Z') || (x >= 'a' && x <= 'z') || (x >= 0xC0 && x != 0xD7 && x != 0xF7 && !(x >= 0x2000 && x < 0x2C00) && !(x >= 0x3000 && x < 0x3005) && !(x >= 0xE000 && x < 0xF900) && x < 0x1F000) { words = true; break }
+    }
+    if !words || deduplicate && said_next_to(doc, styles, n, own, tags, known) { return true }
+    if styles is .Some(st) && n.ix.to_u64() < st.of_node.len() {
+        let inner = n
+        while doc.at(inner).first.is_some() && doc.at(doc.at(inner).first).kind is .Element { inner = doc.at(inner).first }
+        let id = st.of_node[inner.ix]
+        if id != css.NO_STYLE {
+            // The first family is what it is set in. "Segoe UI Symbol" ends the list of fallbacks on half the web.
+            let families: [str] = st.texts[st.pool[id].text].families
+            if !families.is_empty() {
+                let name = std.text.lower(families[0])
+                if name.contains("icon") || name.contains("symbol") || name.contains("awesome") || name.contains("glyph") { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `n` is rendered. With styles they decide; without, the attributes that usually hide do.
+priv fn shows(doc: dom.Document, styles: Option<view css.Styles>, n: base.NodeId, tag: Tag, tags: [Tag], known: [ClassFlag], deduplicate: bool = true) -> Vis {
+    let attrs: [dom.Attr] = doc.nodes[n.ix].attrs
+    let hidden = false
+    let aria = false
+    let sty: Option<u64> = .None
+    for i in 0..attrs.len() {
+        let a = attrs[i].name
+        if a == base.atom.HIDDEN { hidden = true }
+        if a == base.atom.ARIA_HIDDEN && attrs[i].value == "true" { aria = true }
+        if a == base.atom.STYLE { sty = .Some(i) }
+    }
+    // The UA sheet hides [hidden], but author CSS can override it.
+    if hidden {
+        let .Some(st) = styles else { return .No }
+        if n.ix.to_u64() >= st.of_node.len() || st.of_node[n.ix] == css.NO_STYLE { return .No }
+    }
+    if aria && !(tag is .Block | .P | .Table | .Ul | .Ol | .Pre | .Quote | .Heading) {
+        if !(tag is .Inline) || !wraps_block(doc,styles,n) {
+            if styles.is_none() || decorative(doc, styles, n, tags, known, deduplicate) { return .Mark }
+        } else if deduplicate && said_next_to(doc, styles, n, doc.text_content(n), tags, known) {
+            // The second of two equal labels, for the effect under the pointer.
+            return .Mark
+        }
+    }
+    // MathJax 3 has this class on the container that holds the formula itself.
+    // Ignore only that token there; other hidden/icon tokens still hide the container.
+    if flags_of(doc, n, known, tag is .Mjx) & (CF_ICON | CF_HIDDEN) != 0 { return .No }
+    if styles is .Some(st) && n.ix.to_u64() < st.of_node.len() {
+        let ix = st.of_node[n.ix]
+        if ix == css.NO_STYLE {
+            // The cascade can cover only light DOM. Missing entries in shadow
+            // trees use the attribute fallback until those trees are styled too.
+            let p = doc.nodes[n.ix].parent
+            if p.is_none() || !(doc.nodes[p.ix].flags & dom.F_SHADOW_ROOT != 0 ||
+                (p.ix.to_u64() < st.of_node.len() && st.of_node[p.ix] == css.NO_STYLE && p != doc.root)) {
+                return .No
+            }
+            return unstyled(doc, n, aria, sty)
+        }
+        let c: view css.ComputedStyle = st.pool[ix]
+        if c.display is .None || c.content_visibility_hidden { return .No }
+        // The usual ways to keep text for screen readers only.
+        if c.position is .Absolute && !(c.overflow_x is .Visible) && ((tiny(c.width) || tiny(c.max_width)) && !padded(c,1) || (tiny(c.height) || tiny(c.max_height)) && !padded(c,0)) { return .No }
+        if !(st.texts[c.text].visibility is .Visible) { return .Invisible }
+        return .Yes
+    }
+    unstyled(doc, n, aria, sty)
+}
+
+priv fn unstyled(doc: dom.Document, n: base.NodeId, aria: bool, sty: Option<u64>) -> Vis {
+    if aria { return .Mark }
+    if sty is .Some(i) {
+        let v: [u8] = doc.nodes[n.ix].attrs[i].value
+        if has_decl(v, "display:none") || has_decl(v, "visibility:hidden") || has_decl(v, "content-visibility:hidden") { return .No }
+    }
+    .Yes
+}
+
+// What this package reads of a style has to be in `css.reader_long` too (css/reader.blood).
+
+/// A box sized with its borders and padding can't get smaller than they are: a menu folded to a height of nothing has
+/// lines of its own, a text for screen readers doesn't. `side`: 0 for top and bottom, 1 for right and left.
+priv fn padded(c: css.ComputedStyle, side: u64) -> bool {
+    if !(c.box_sizing is .BorderBox) { return false }
+    let sum: f32 = 0.0
+    for i in [side, side + 2] {
+        sum += c.border[i].width
+        if c.padding[i] is .Px(x) { sum += x }
+    }
+    sum > 1.0
+}
+priv fn tiny(d: css.Dim) -> bool {
+    if d is .Len(l) { if l is .Px(p) { return p <= 1.0 } }
+    false
+}
+
+/// How styles place an element, when there are styles.
+@derive(Copy, Eq, Show)
+priv enum Flow { Unknown, Inline, Block, Gap }
+
+priv fn flow_of(styles: Option<view css.Styles>, n: base.NodeId) -> Flow {
+    let .Some(st) = styles else { return .Unknown }
+    if n.ix.to_u64() >= st.of_node.len() { return .Unknown }
+    let ix = st.of_node[n.ix]
+    if ix == css.NO_STYLE { return .Unknown }
+    let c: view css.ComputedStyle = st.pool[ix]
+    match c.display {
+        .Inline | .Contents | .Ruby | .RubyBase | .RubyText => .Inline
+        // Without room at its sides it touches its neighbours: headings that move in letter by letter are made so.
+        .InlineBlock | .InlineFlex | .InlineGrid | .InlineTable => if has_sides(c) { .Gap } else { .Inline }
+        // A flex item or a float that was inline: apart from its neighbours, but on their line.
+        _ => if c.display_original is .Inline | .InlineBlock | .InlineFlex | .InlineGrid { .Gap } else { .Block }
+    }
+}
+
+priv fn has_sides(c: css.ComputedStyle) -> bool {
+    for i in [1u64, 3] {
+        if c.border[i].width > 0.0 { return true }
+        if !(c.padding[i] is .Px(x) && x <= 0.0) { return true }
+        if c.margin[i] is .Len(l) { if !(l is .Px(x) && x <= 0.0) { return true } } else { return true }
+    }
+    false
+}
+
+/// Whether line feeds in `n`'s text break lines, and whether spaces are kept.
+priv fn keeps_lines(styles: Option<view css.Styles>, n: base.NodeId) -> bool {
+    let .Some(st) = styles else { return false }
+    if n.ix.to_u64() >= st.of_node.len() { return false }
+    let ix = st.of_node[n.ix]
+    if ix == css.NO_STYLE { return false }
+    st.texts[st.pool[ix].text].white_space is .Pre | .PreWrap | .PreLine | .BreakSpaces
+}
+
+/// Only the first slot of a name receives assigned nodes. Later slots show fallback.
+priv fn first_slot(d: dom.Document, host: base.NodeId, name: str) -> base.NodeId {
+    let root = d.nodes[host.ix].shadow
+    if root.is_none() { return base.NO_NODE }
+    let at = d.nodes[root.ix].first
+    while at.is_some() {
+        if d.is_element(at, base.atom.SLOT) && attr_or(d, at, base.atom.NAME) == name { return at }
+        at = d.next_in(at, root)
+    }
+    base.NO_NODE
+}
+
+/// A CSS selector may start us deep inside an excluded subtree. A descendant
+/// can override visibility, but not a display:none ancestor.
+priv fn excluded(d: dom.Document, styles: Option<view css.Styles>, root: base.NodeId, tags: [Tag], known: [ClassFlag]) -> bool {
+    if styles.is_some() && d.disclosure_hidden(root) { return true }
+    let child = root
+    let n = d.nodes[root.ix].parent
+    while n.is_some() {
+        // Starting below a host bypasses the slot assignment in kids().
+        if d.nodes[n.ix].shadow.is_some() && d.nodes[n.ix].kind is .Element {
+            if first_slot(d, n, attr_or(d, child, base.atom.SLOT)).is_none() { return true }
+        }
+        child = n
+        if styles.is_some() && d.disclosure_hidden(n) { return true }
+        if d.nodes[n.ix].kind is .Element {
+            let tag = tag_of(tags, d.nodes[n.ix])
+            if tag is .Skip | .Script || shows(d, styles, n, tag, tags, known) is .No | .Mark { return true }
+        }
+        n = d.nodes[n.ix].parent
+    }
+    false
+}

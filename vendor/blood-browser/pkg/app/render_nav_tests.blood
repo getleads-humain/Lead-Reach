@@ -1,0 +1,13 @@
+namespace app
+
+test "adjacent inline controls with em border carets stay on a fitting line" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job { what:.Evaluate, html:.Some(r#"
+            <!doctype html><style>
+            nav{font:16px/20px Arial;width:80px}b{display:inline-block;width:11px}
+            i{display:inline-block;border:.3em solid transparent;border-top-color:black;border-bottom:0}
+            </style><nav><b></b><i></i><b></b><i></i><b></b><i></i><b></b><i></i></nav>"#),
+            source:"Array.from(document.querySelectorAll('i')).every(el=>el.getBoundingClientRect().width===8 && el.offsetTop===document.querySelector('i').offsetTop)" })
+        assert o.ok() && std.text.from_utf8(o.body)? == "true"
+    }
+}

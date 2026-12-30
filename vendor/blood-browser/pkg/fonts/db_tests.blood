@@ -1,0 +1,355 @@
+namespace fonts
+
+priv fn fix(b: [u8]) -> Vec<u8> {
+    let v = std.bytes.Bytes.new()
+    v.push_bytes(b)
+    v.into_vec()
+}
+
+priv fn near(p: base.Point, x: f32, y: f32) -> bool {
+    p.x > x - 0.0001 && p.x < x + 0.0001 && p.y > y - 0.0001 && p.y < y + 0.0001
+}
+
+priv fn fix_db(b: [u8]) -> FontDb {
+    let db = FontDb.new()
+    db.add_file("/fix.ttf", fix(b))
+    db
+}
+
+test "a font is found by name, measured and outlined" {
+    let db = fix_db(FIX_SIMPLE)
+    let f = db.select(Query { families: ["Nope", "fix sans"] }, 'A')
+    assert f == FaceId { ix: 0 }
+    assert db.info(f).families[0] == "Fix Sans"
+    let m = db.metrics(f, 10.0)
+    assert m.ascent == 9.0 && m.descent == 2.0
+    assert m.x_height == 5.0 && m.cap_height == 7.0 && m.line_gap == 0.5
+    let r = db.shape("A B", f, ShapeOptions { size: 10.0 })
+    assert r.glyphs.len() == 3
+    assert r.glyphs[2].cluster == 2 && r.glyphs[2].id == 3
+    assert r.width > 14.69 && r.width < 14.71
+    let p = db.outline(f, 2)
+    assert p.verbs.len() == 5 && p.pts.len() == 4
+    assert near(p.pts[1], 0.0, 0.7)
+}
+
+test "a contour without points on the curve closes, and components are placed and scaled" {
+    let db = fix_db(FIX_SIMPLE)
+    let f = db.select(Query { families: ["Fix Sans"] }, 'o')
+    let o = db.outline(f, 5)
+    assert o.verbs.len() == 6
+    assert near(o.pts[0], 0.125, 0.125)
+    let a = db.outline(f, 6)
+    assert a.verbs.len() == 10
+    assert near(a.pts[4], 0.2, 0.7)
+    assert near(a.pts[6], 0.25, 0.75)
+}
+
+test "an indexed file is asked for once a face needs it" {
+    let db = FontDb.new()
+    db.index_file("/a.ttf", 1, 2, FIX_SIMPLE)
+    let f = db.select(Query { families: ["Fix Sans"] }, 'A')
+    assert db.metrics(f, 10.0).ascent == 9.0
+    assert db.shape("A", f, ShapeOptions { size: 10.0 }).width == 5.0
+    assert db.has_pending_fonts()
+    assert db.missing() == ["/a.ttf"]
+    assert !db.has_pending_fonts()
+    assert db.missing().is_empty()
+    db.add_file("/a.ttf", fix(FIX_SIMPLE))
+    assert db.shape("A", f, ShapeOptions { size: 10.0 }).width == 6.0
+}
+
+test "bold comes from a bold face or is made" {
+    let db = fix_db(FIX_SIMPLE)
+    let f = db.select(Query { families: ["Fix Sans"], weight: 700 }, 'A')
+    assert db.synth(f) == (true, false)
+    db.add_file("/bold.ttf", fix(FIX_BOLD))
+    let g = db.select(Query { families: ["Fix Sans"], weight: 700, slant: .Italic }, 'A')
+    assert db.synth(g) == (false, true)
+    assert db.path_of(g) == "/bold.ttf"
+}
+
+test "web fonts win over installed ones, within their ranges" {
+    let db = fix_db(FIX_SIMPLE)
+    let q = Query { families: ["Fix Sans"] }
+    let id = db.declare_web(WebFace { family: "Fix Sans", ranges: [65, 65] })
+    let _ = db.select(q, 'B')
+    assert db.wanted_web().is_empty()
+    let before = db.select(q, 'A')
+    assert db.wanted_web() == [id]
+    assert db.load_web(id, fix(FIX_BOLD))
+    let after = db.select(q, 'A')
+    assert before != after
+    assert db.path_of(after) == "Fix Sans"
+    assert db.path_of(db.select(q, 'B')) == "/fix.ttf"
+}
+
+test "the embedded face draws Latin without files and is not a system font" {
+    let db = FontDb.new()
+    let before = db.save_index()
+    let q = Query { families: ["Arial"] }
+    let id = db.select(q, 'a')
+    assert db.info(id).families[0] == "Page Fallback"
+    let r = db.shape("Café", id, ShapeOptions { size: 16.0 })
+    for g in r.glyphs { assert !db.outline(id, g.id).pts.is_empty() }
+    assert db.save_index() == before && db.missing().is_empty()
+    db.add_file("fixture", fix(FIX_SIMPLE))
+    assert db.fallback_order(q, 'A')[0] == db.select(q, 'A')
+    assert db.select(q, 'A') != id
+}
+
+test "collection offsets and shared tables" {
+    let db = fix_db(FIX_TTC)
+    let a = db.select(Query { families: ["First"] }, 'A')
+    let b = db.select(Query { families: ["Second"] }, 'A')
+    assert a != b && db.path_of(a) == db.path_of(b)
+    assert db.info(b).families[0] == "Second"
+    assert db.outline(b, 2).pts.len() == 4
+}
+
+test "load_web unwraps WOFF; a local alias does not change installed metrics or caches" {
+    let db = fix_db(FIX_SIMPLE)
+    let local = db.declare_web(WebFace { family: "Local", size_adjust: 2.0, ascent_override: 0.6 })
+    assert db.local_web(local, "FixSans")
+    let a = db.select(Query { families: ["Fix Sans"] }, 'A')
+    let b = db.select(Query { families: ["Local"] }, 'A')
+    let o = ShapeOptions { size: 1000.0 }
+    assert a != b && db.shape("A", a, o).width == 600.0 && db.shape("A", b, o).width == 1200.0
+    assert db.metrics(b, 10.0).ascent == 12.0 && db.metrics(a, 10.0).ascent == 9.0
+    assert db.add_web(WebFace { family: "From URL" }, fix(FIX_WEB))
+    let c = db.select(Query { families: ["From URL"] }, 'A')
+    assert db.info(c).families[0] == "Fix Web" && db.outline(c, 2).pts.len() == 4
+}
+
+test "CSS ranges prefer stretch then style then the directional weight search" {
+    let db = FontDb.new()
+    let condensed = db.declare_web(WebFace { family: "Test", stretch_min: 80.0, stretch_max: 90.0, weight_min: 700.0, weight_max: 700.0 })
+    let medium = db.declare_web(WebFace { family: "Test", weight_min: 500.0, weight_max: 500.0 })
+    let light = db.declare_web(WebFace { family: "Test", weight_min: 350.0, weight_max: 350.0 })
+    let italic = db.declare_web(WebFace { family: "Test", slant: .Italic })
+    let _ = db.select(Query { families: ["Test"], stretch: 95.0 }, 'A')
+    assert db.wanted_web() == [condensed]
+    let _ = db.select(Query { families: ["Test"] }, 'A')
+    assert db.wanted_web() == [medium]
+    let _ = db.select(Query { families: ["Test"], weight: 390 }, 'A')
+    assert db.wanted_web() == [light]
+    let _ = db.select(Query { families: ["Test"], slant: .Oblique }, 'A')
+    assert db.wanted_web() == [italic]
+}
+
+test "incomplete index reads can be retried and missing glyphs report the box face" {
+    let db = FontDb.new()
+    let n = FIX_SIMPLE.len()
+    db.index_file("font", n, 0, FIX_SIMPLE[0..128])
+    assert !db.has_file("font")
+    db.index_file("font", n, 0, FIX_SIMPLE)
+    let q = Query { families: ["Fix Sans"] }
+    let f = db.select(q, 'A')
+    assert db.path_of(f) == "font" && db.has_glyph(f, 'A')
+    assert db.fallback_order(q, 0x10FFFF) == [db.select(q, 0x10FFFF)]
+}
+
+test "the index accepts a prefix without glyf data and opens the complete file on demand" {
+    let v = fix(FIX_SIMPLE)
+    let glyf = read_tables(v, 0).glyf
+    let tail = v.slice(glyf.at, glyf.at + glyf.len)
+    let prefix = v.len()
+    for i in 0..off16(v, 4) {
+        let r = 12 + i * 16
+        if rd32(v, r) == tag4("glyf") {
+            v[r + 8] = (prefix >> 24).to_u8()
+            v[r + 9] = (prefix >> 16).to_u8()
+            v[r + 10] = (prefix >> 8).to_u8()
+            v[r + 11] = prefix.to_u8()
+        }
+    }
+    let db = FontDb.new()
+    db.index_file("prefix", prefix + tail.len(), 0, v)
+    let f = db.select(Query { families: ["Fix Sans"] }, 'A')
+    assert db.path_of(f) == "prefix" && db.has_glyph(f, 'A')
+    assert db.outline(f, 2).pts.is_empty() && db.missing() == ["prefix"]
+    for b in tail { v.push(b) }
+    db.add_file("prefix", move v)
+    assert db.outline(f, 2).pts.len() == 4
+}
+
+test "a sampled collection needs every face directory in its head" {
+    let db = FontDb.new()
+    let second = off32(FIX_TTC, 16)
+    db.index_file("pair", FIX_TTC.len() + 4096, 0, FIX_TTC, second)
+    assert !db.has_file("pair")
+}
+
+test "the index can read names after a gap but never across it" {
+    let sample = fix(FIX_SIMPLE)
+    let name = read_tables(sample, 0).name
+    let tail = sample.slice(name.at, name.at + name.len)
+    let head = sample.len()
+    let at = head + 4096
+    for i in 0..off16(sample, 4) {
+        let r = 12 + i * 16
+        if rd32(sample, r) == tag4("name") { put32(mut sample, r + 8, at.to_u32()) }
+    }
+    let full = sample.clone()
+    full.resize_u8(at, 0)
+    for b in tail { full.push(b); sample.push(b) }
+    let db = FontDb.new()
+    // Drop the first byte of the name table. The path must remain available for a retry.
+    db.index_file("font", full.len(), 0, sample, head + 1)
+    assert !db.has_file("font")
+    db.index_file("font", full.len(), 0, sample, head)
+    let reference = FontDb.new()
+    reference.index_file("font", full.len(), 0, full)
+    assert db.has_file("font") && db.save_index() == reference.save_index()
+}
+
+test "rounding the descent down leaves the baseline alone" {
+    let db = fix_db(FIX_SIMPLE)
+    let f = db.select(Query { families: ["Fix Sans"] }, 'A')
+    // Ascent 10.8 and descent 2.4. Both (10,3) and (11,2) give height 13.
+    let m = db.metrics(f, 12.0)
+    assert m.ascent == 11.0 && m.descent == 2.0
+}
+
+/// Fallback glyphs honor the requested weight. The best available bold face wins; a regular-only fallback is
+/// synthesized. A family the page names also gives its real bold.
+test "script fallback honors requested bold weight" {
+    let db = FontDb.new()
+    db_add_entry(mut db,FaceInfo { families:["DejaVu Sans"],coverage:[32,126] },0,0)
+    db_add_entry(mut db,FaceInfo { families:["Noto Sans"],coverage:[32,126] },0,0)
+    db_add_entry(mut db,FaceInfo { families:["Noto Sans Thai"],coverage:[0xE01,0xE59],weight_min:700.0,weight_max:700.0,postscript:"Thai-Bold" },0,0)
+    db_add_entry(mut db,FaceInfo { families:["Noto Sans Thai"],coverage:[0xE01,0xE59],postscript:"Thai-Regular" },0,0)
+    db.files.push(FontFile { path:"test" })
+    let q = Query { families:["system-ui"] }
+    let latin = db.select(q, 'a')
+    let thai = db.select(q, 0xE01)
+    assert db.info(latin).families[0] == "Noto Sans"
+    assert db.info(thai).postscript == "Thai-Regular"
+    q.weight = 700
+    let heavy = db.select(q, 0xE01)
+    assert db.info(heavy).postscript == "Thai-Bold" && db.synth(heavy) == (false, false)
+    q.families = ["Noto Sans Thai"]
+    let named = db.select(q, 0xE01)
+    assert db.info(named).postscript == "Thai-Bold" && db.synth(named) == (false, false)
+}
+
+/// fontconfig's first family for the language stands in for generic families and for text with no family.
+test "generic families follow Japanese, Chinese, Korean and Hindi" {
+    let db = FontDb.new()
+    for name in ["Liberation Sans", "Liberation Serif", "Noto Sans", "Noto Sans CJK JP", "Noto Sans CJK SC", "Noto Serif CJK JP", "Noto Sans Devanagari"] {
+        db_add_entry(mut db,FaceInfo { families:[base.own(name)],coverage:if name == "Noto Sans Devanagari" { [0x900,0x97F] } else { [32,126] } },0,0)
+    }
+    db.files.push(FontFile { path:"test" })
+    if std.os.target() is .MacOs { return }
+    for (lang, family, want) in [("ja","sans-serif","Noto Sans CJK JP"),("ja-JP","serif","Noto Serif CJK JP"),("zh-CN","sans-serif","Noto Sans CJK SC"),
+        ("ja","-webkit-standard","Noto Sans CJK JP"),("ja","Times New Roman","Liberation Serif"),("zh-CN","Times New Roman","Liberation Serif"),
+        ("en","MS PGothic","Noto Sans CJK JP"),("zh-CN","ＭＳ Ｐ明朝","Noto Serif CJK JP"),("ja","SimSun","Noto Sans CJK JP"),("hi","sans-serif","Noto Sans"),("en","sans-serif","Liberation Sans"),("hi-Latn","sans-serif","Liberation Sans")] {
+        let id = db.select_language(Query { families:[base.own(family)] }, 'a', lang)
+        assert db.info(id).families[0] == want
+    }
+    // A family the page names comes first.
+    let id = db.select_language(Query { families:["Arial","sans-serif"] }, 'a', "ja")
+    assert db.info(id).families[0] == "Liberation Sans"
+}
+
+test "a subset without U+0020 uses the next font for spaces" {
+    let db = fix_db(FIX_SIMPLE)
+    let q = Query { families: ["Subset", "Fix Sans"] }
+    assert db.add_web(WebFace { family: "Subset" }, fix(FIX_CFF))
+    let a = db.select(q, 'A')
+    let space = db.select(q, ' ')
+    assert db.path_of(a) == "Subset" && !db.has_glyph(a, ' ')
+    assert db.path_of(space) == "/fix.ttf" && db.has_glyph(space, ' ')
+    assert db.fallback_order(q, ' ')[0] == space
+}
+
+test "callers with a run cache can shape without filling a second cache" {
+    let db = fix_db(FIX_SIMPLE)
+    let f = db.select(Query { families: ["Fix Sans"] }, 'A')
+    let o = ShapeOptions { size: 10.0 }
+    let a = db.shape_once("A B", f, o)
+    assert db.words.is_empty()
+    let b = db.shape("A B", f, o)
+    assert a.width == b.width && a.glyphs.len() == b.glyphs.len()
+    for i in 0..a.glyphs.len() {
+        assert a.glyphs[i].id == b.glyphs[i].id && a.glyphs[i].advance == b.glyphs[i].advance
+    }
+}
+
+test "a child document cannot replace or request a parent's same-name web font" {
+    let db = fix_db(FIX_SIMPLE)
+    let q = Query { families: ["Scoped","Fix Sans"] }
+    let pending = db.declare_web(WebFace { family:"Scoped" })
+    let original = db.select(q,'A')
+    db.enter_document(1)
+    assert db.wanted_web().is_empty()
+    assert db.add_web(WebFace { family:"Scoped" },fix(FIX_CFF))
+    let child = db.select(q,'A')
+    assert child != original && db.path_of(child) == "Scoped"
+    db.enter_document(0)
+    assert db.wanted_web() == [pending]
+    assert db.select(q,'A') == original
+    assert db.load_web(pending,fix(FIX_BOLD))
+    let parent = db.select(q,'A')
+    assert parent != child && parent != original
+    db.enter_document(1)
+    assert db.select(q,'A') == child
+    db.enter_document(0)
+    assert db.select(q,'A') == parent
+}
+
+test "late optional fonts finish loading without replacing an already used fallback" {
+    let db = fix_db(FIX_SIMPLE)
+    let q = Query { families:["Slow","Fix Sans"] }
+    let id = db.declare_web(WebFace { family:"Slow" })
+    let original = db.select(q,'A')
+    assert db.wanted_web() == [id]
+    db.commit_fallback(id)
+    assert db.load_web(id,fix(FIX_CFF))
+    assert db.web_ready(id) && !db.web_failed(id)
+    assert db.select(q,'A') == original
+}
+
+test "a rule that leaves weight and stretch open takes a variable font's own ranges" {
+    let info = FaceInfo { axes: [Axis { tag: 0x77676874, min: 100.0, default: 400.0, max: 900.0 }, Axis { tag: 0x77647468, min: 75.0, default: 100.0, max: 125.0 }] }
+    let open = WebFace { family: "V", weight_auto: true, stretch_auto: true }
+    adopt_axes(mut open, info)
+    assert open.weight_min == 100.0 && open.weight_max == 900.0 && open.stretch_min == 75.0 && open.stretch_max == 125.0
+    let said = WebFace { family: "V", stretch_auto: true, weight_min: 500.0, weight_max: 500.0 }
+    adopt_axes(mut said, info)
+    assert said.weight_min == 500.0 && said.stretch_max == 125.0
+}
+
+priv fn bold(want: f32) -> bool { system_weight_rank(want, 700.0, 700.0) < system_weight_rank(want, 400.0, 400.0) }
+
+test "among installed fonts bold begins at 550, and lighter faces end where fontconfig says" {
+    if !(std.os.target() is .MacOs) {
+        assert !bold(400.0) && !bold(500.0) && !bold(530.0) && bold(550.0) && bold(600.0)
+        // An extra light face beside a regular one.
+        assert system_weight_rank(350.0, 200.0, 200.0) < system_weight_rank(350.0, 400.0, 400.0)
+        assert system_weight_rank(360.0, 400.0, 400.0) < system_weight_rank(360.0, 200.0, 200.0)
+    }
+    assert css_weight_rank(530.0, 700.0, 700.0) < css_weight_rank(530.0, 400.0, 400.0)
+}
+
+test "a descent of the wrong sign is taken as it is written, so the font's lines are low as in Chrome" {
+    let db = FontDb.new()
+    let good = fix(FIX_SIMPLE)
+    let at: u64 = 0
+    for i in 0u64..32 { if good.view_of()[12 + i * 16..16 + i * 16].eq(b"hhea") { at = std.bytes.load_u32_be(good, 20 + i * 16).to_u64(); break } }
+    assert at > 0
+    let bad = good.clone()
+    // 200 below the baseline, and 200 above it by mistake.
+    good[at + 6] = 0xFF
+    good[at + 7] = 0x38
+    bad[at + 6] = 0
+    bad[at + 7] = 200
+    assert db.add_web(WebFace { family: "Good" }, move good) && db.add_web(WebFace { family: "Bad" }, move bad)
+    let good_face = db.select(Query { families: ["Good"] }, 'A')
+    let bad_face = db.select(Query { families: ["Bad"] }, 'A')
+    let a = db.metrics(good_face, 100.0)
+    let b = db.metrics(bad_face, 100.0)
+    assert a.ascent == b.ascent
+    assert a.descent == 20.0
+    assert b.descent == -20.0
+}

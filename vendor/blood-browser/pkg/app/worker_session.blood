@@ -1,0 +1,28 @@
+namespace app
+
+/// The page is finished. Drain any outstanding events ahead of the cookie snapshot; none of
+/// them are needed by the caller. A missing reply leaves the previous jar untouched.
+priv fn snapshot_jar(mut io: net.Handle) -> Option<Vec<net.Cookie>> {
+    let want = io.fresh_id()
+    io.send(.AllCookies(want))
+    let until = std.perf.now_ns() + 1_000_000_000
+    loop {
+        let .Some(event) = io.next_until(until) else { return .None }
+        if event is .CookieList { id, cookies } && id == want {
+            if std.json.encode<Vec<net.Cookie>>(cookies).len() > 262_144 { return .None }
+            return .Some(cookies.clone())
+        }
+    }
+}
+
+priv fn snapshot_http_cache(mut io: net.Handle) -> str {
+    let want = io.fresh_id()
+    io.send(.SnapshotHttp(want))
+    let until = web.deadline_in(1000)
+    loop {
+        let .Some(event) = io.next_until(until) else { return "" }
+        if event is .Done { id, bytes } && id == want {
+            return std.text.from_utf8(bytes) ?? ""
+        }
+    }
+}

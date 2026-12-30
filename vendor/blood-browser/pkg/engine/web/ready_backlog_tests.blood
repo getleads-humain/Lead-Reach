@@ -1,0 +1,28 @@
+namespace web
+
+test "due DOM-ready tasks get a turn before queued I/O without starving the loader" {
+    let p = input_page("<div>start</div>")?
+    defer p.close()
+    // Model a document whose parser has finished but a resource still
+    // delays load. A synchronous font read has queued another response.
+    p.host.view.phase = .Interactive
+    p.host.view.scripts.dom_ready = true
+    p.host.view.scripts.loaded = false
+    p.host.view.pending = 1
+    let _ = p.evaluate("""
+        var log = '';
+        setTimeout(() => {
+            log+='A';
+            setTimeout(()=>log+='nested',0);
+            window.addEventListener('load',()=>log+='L')
+        },0);
+        setTimeout(()=>log+='B',0);
+        setTimeout(()=>log+='future',100000);
+        """)?
+    p.host.backlog.push(.Failed { id:net.ReqId { raw:70 },kind:.Aborted,message:"unrelated" })
+    assert p.pump(deadline_in(1000))
+    assert p.host.backlog.is_empty()
+    load_ended(mut p.host)
+    let _ = script_tasks(mut p)
+    assert p.evaluate("log")? == "\"ABL\""
+}

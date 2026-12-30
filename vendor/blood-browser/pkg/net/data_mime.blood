@@ -1,0 +1,67 @@
+/// Parse and serialize a MIME type for Fetch (including data: and blob:).
+/// Keep the first parameter for a given name and preserve value case.
+namespace net
+
+pub fn mime_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 33 || c > 126 || std.bytes.count_byte("()<>@,;:\\\"/[]?={}",c) != 0 { return false }
+    }
+    true
+}
+priv fn mime_space(c: u8) -> bool { c is 9 | 10 | 13 | 32 }
+pub fn normalized_mime(raw: str) -> Option<str> {
+    let n = raw.len()
+    let pos:u64 = 0
+    while n > 0 && mime_space(raw.byte(n-1)) { n -= 1 }
+    while pos < n && mime_space(raw.byte(pos)) { pos += 1 }
+    let slash = raw.find_from("/",pos) ?? n
+    if slash >= n || !mime_token(raw[pos..slash]) { return .None }
+    let end = raw.find_from(";",slash+1) ?? n
+    let tail = end
+    while tail > slash+1 && mime_space(raw.byte(tail-1)) { tail -= 1 }
+    if !mime_token(raw[slash+1..tail]) { return .None }
+    let out = std.text.ascii_lower_str(net.own(raw[pos..tail]))
+    let names:Set<str> = Set.new()
+    pos = end
+    while pos < n {
+        pos += 1
+        while pos < n && mime_space(raw.byte(pos)) { pos += 1 }
+        let start = pos
+        while pos < n && raw.byte(pos) != 59 && raw.byte(pos) != 61 { pos += 1 }
+        if pos == n || raw.byte(pos) != 61 { continue }
+        let name = std.text.ascii_lower_str(net.own(raw[start..pos]))
+        pos += 1
+        let value:str = ""
+        if pos < n && raw.byte(pos) == 34 {
+            pos += 1
+            let bytes = std.bytes.Bytes.new()
+            while pos < n && raw.byte(pos) != 34 {
+                if raw.byte(pos) == 92 && pos+1 < n { pos += 1 }
+                bytes.push_byte(raw.byte(pos))
+                pos += 1
+            }
+            value = bytes.to_str() ?? ""
+            while pos < n && raw.byte(pos) != 59 { pos += 1 }
+        } else {
+            let from = pos
+            while pos < n && raw.byte(pos) != 59 { pos += 1 }
+            let to = pos
+            while to > from && mime_space(raw.byte(to-1)) { to -= 1 }
+            if to == from { continue }
+            value = net.own(raw[from..to])
+        }
+        let valid = mime_token(name)
+        for c in value.chars() { if c < 32 && c != 9 || c == 127 || c > 255 { valid = false; break } }
+        if !valid || !names.insert(name.clone()) { continue }
+        out.push(";$name=")
+        if mime_token(value) { out.push(value) }
+        else {
+            out.push("\"")
+            out.push(value.replace("\\","\\\\").replace("\"","\\\""))
+            out.push("\"")
+        }
+    }
+    .Some(move out)
+}

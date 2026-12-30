@@ -1,0 +1,76 @@
+/// Shared by document policy checks and the network thread before redirects.
+namespace net
+
+@derive(Eq)
+pub struct CspOrigin { pub scheme: str = "", pub host: str = "", pub port: str = "" }
+
+priv fn csp_default_port(scheme: str) -> str {
+    match scheme { "http" | "ws" => "80", "https" | "wss" => "443", "ftp" => "21", _ => "" }
+}
+
+/// `scheme://host:port` apart. `None` for an opaque origin.
+pub fn csp_origin(origin: str) -> Option<CspOrigin> {
+    let at = origin.find("://") ?? return .None
+    let scheme = base.own(origin[..at])
+    let rest = base.own(origin[at + 3..])
+    let end = rest.len()
+    // The colons of an IPv6 address are inside brackets.
+    let colon = rest.rfind(":") ?? end
+    let close = rest.rfind("]") ?? 0
+    if colon < end && colon >= close { return .Some(CspOrigin { host: base.own(rest[..colon]).ascii_lower_str(), port: base.own(rest[colon + 1..]), scheme }) }
+    .Some(CspOrigin { host: rest.ascii_lower_str(), port: csp_default_port(scheme), scheme })
+}
+
+/// A secure version of what was allowed is allowed too.
+pub fn csp_scheme_fits(asked: str, actual: str) -> bool {
+    asked == actual || (asked == "http" && actual == "https") || (asked == "ws" && actual is "wss" | "http" | "https") || (asked == "wss" && actual == "https")
+}
+
+priv fn csp_port_fits(asked: str, a: CspOrigin) -> bool {
+    if asked == "*" || asked == a.port { return true }
+    if asked == "" { return a.port == csp_default_port(a.scheme) }
+    asked == "80" && a.port == "443" && a.scheme is "https" | "wss"
+}
+
+/// Whether a source expression covers an origin. `own` is the origin of the page with the policy. An
+/// origin has no path, so an expression with one covers none.
+pub fn csp_source_covers(expression: str, a: CspOrigin, own: CspOrigin) -> bool {
+    let e = expression.ascii_lower_str()
+    if e == "'self'" {
+        return a.host == own.host && (a.scheme == own.scheme && a.port == own.port
+            || csp_scheme_fits(own.scheme, a.scheme) && a.port == csp_default_port(a.scheme) && own.port == csp_default_port(own.scheme))
+    }
+    if e == "*" { return a.scheme is "http" | "https" | "ws" | "wss" || a.scheme == own.scheme }
+    if e.starts_with("'") { return false }
+    if e.ends_with(":") && !e.contains("/") { return csp_scheme_fits(e[..e.len() - 1], a.scheme) }
+    let scheme = ""
+    let rest = e.clone()
+    if (try e.find("://")) is .Ok(i) { scheme = base.own(e[..i]); rest = base.own(e[i + 3..]) }
+    if (try rest.find("/")) is .Ok(i) {
+        if i + 1 < rest.len() { return false }
+        rest = base.own(rest[..i])
+    }
+    let port = ""
+    if (try rest.rfind(":")) is .Ok(i) {
+        if !rest[i..].contains("]") { port = base.own(rest[i + 1..]); rest = base.own(rest[..i]) }
+    }
+    if !csp_scheme_fits(if scheme == "" { own.scheme } else { scheme }, a.scheme) { return false }
+    let host = if rest == "*" { true } else if rest.starts_with("*.") { a.host.len() > rest.len() - 1 && a.host.ends_with(rest[1..]) } else { rest == a.host }
+    host && csp_port_fits(port, a)
+}
+
+/// Each enforced policy must allow the origin. CSP path restrictions apply
+/// to the initial request only. A redirect still checks scheme, host and port.
+@derive(Eq)
+pub struct CspRedirectPolicy {
+    pub own: CspOrigin
+    pub sources: Vec<Vec<str>> = []
+}
+
+pub fn CspRedirectPolicy.allows(p: CspRedirectPolicy, target: std.url.Url) -> bool {
+    let actual = csp_origin(target.origin()) ?? return false
+    for list in p.sources {
+        if !list.any({ s => csp_source_covers(s, actual, p.own) }) { return false }
+    }
+    true
+}

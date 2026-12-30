@@ -1,0 +1,131 @@
+/// What documents hear when they go: `beforeunload` while they could still stay, then `pagehide`,
+/// `visibilitychange` and `unload`. A page's frames go with it, after it.
+///
+/// A frame that a script takes out of the tree, or sends elsewhere through its `src`, hears of it when
+/// that script has ended, not in the middle of it: changing the tree has no way to run another heap's
+/// scripts. `Host.leaving` holds those until then.
+namespace web
+
+/// Whether `doc` is `top` or in a frame of it, at any depth.
+priv fn is_under(h: Host, doc: u32, top: u32) -> bool {
+    let d = doc
+    for _i in 0..=MAX_FRAME_DEPTH {
+        if d == top { return true }
+        d = frame_view(h, d).parent
+        if d == NO_SLOT { return false }
+    }
+    false
+}
+
+/// `doc` and the documents in its frames that are still there. A page is older than its frames'
+/// documents, so this has parents first.
+priv fn family(h: Host, doc: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for d in 0..h.documents() {
+        if d != doc && (frame_view(h, d).retired || !is_under(h, d, doc)) { continue }
+        if !frame_view(h, d).gone { out.push(d) }
+    }
+    out
+}
+
+/// Whether the current document can have anyone listening: scripts ran, or `<body>` has the attribute.
+priv fn may_listen(h: Host) -> bool {
+    if h.view.scripts.realm != NO_SLOT { return true }
+    let body = h.doc.find(h.doc.root, base.atom.BODY)
+    if body.is_none() { return false }
+    for name in ["onbeforeunload", "onpagehide", "onunload"] {
+        if h.doc.atoms.find(name) is .Some(a) && h.doc.has_attr(body, a) { return true }
+    }
+    false
+}
+
+/// Ask `doc` and its frames whether they may go. False when one of them objects.
+pub fn Page.may_leave(mut p: Page, doc: u32) -> bool {
+    if doc >= p.host.documents() { return true }
+    p.host.objected = false
+    run_leaving(mut p, family(p.host, doc), true)
+    !p.host.objected
+}
+
+/// Tell `doc` and its frames that they go. They hear it once, whoever tells them.
+priv fn farewell(mut p: Page, doc: u32) {
+    if doc >= p.host.documents() { return }
+    if doc == p.host.at && p.host.view.arrival is .Reload { journal_scroll(mut p.host) }
+    run_leaving(mut p, family(p.host, doc), false)
+}
+
+priv fn run_leaving(mut p: Page, docs: Vec<u32>, ask: bool) {
+    let back = p.host.at
+    for d in docs {
+        p.host.enter(d)
+        if p.host.view.departed || p.host.view.phase is .Empty | .Requested || !may_listen(p.host) { continue }
+        let _ = dispatch(mut p, .Unload { ask })
+    }
+    p.host.enter(back)
+}
+
+/// Frames that scripts took out or replaced hear of it now.
+priv fn tell_leaving(mut p: Page) {
+    if p.host.leaving.is_empty() || p.host.telling { return }
+    p.host.telling = true
+    for _i in 0..64 {
+        if p.host.leaving.is_empty() { break }
+        let all = std.mem.take(mut p.host.leaving)
+        for entry in all {
+            let doc = (entry >> 1).to_u32()
+            // Too late to stay, but a page that saves its state in `beforeunload` still gets to.
+            if entry & 1 != 0 { let _ = p.may_leave(doc) }
+            farewell(mut p, doc)
+            // What's in the frames of a document that went, went too.
+            for d in family(p.host, doc) { if d != doc { end_document(mut p.host, d) } }
+        }
+    }
+    p.host.leaving.clear()
+    p.host.telling = false
+}
+
+priv fn end_document(mut h: Host, doc: u32) {
+    h.view_at(doc) { v => { v.retired = true; v.refresh = .None; v.declared = .None } }
+    h.scheduler.alarms.retain { a => a.doc != doc }
+    let _ = h.scheduler.ticks.remove(doc)
+    stop_workers_of(mut h, doc)
+}
+
+/// `doc` was retired by a script that's still running; `replaced` when another document takes its place.
+priv fn will_tell(mut h: Host, doc: u32, replaced: bool) {
+    if h.o.scripts && !frame_view(h, doc).departed { h.leaving.push((doc.to_u64() << 1) | (if replaced { 1u64 } else { 0 })) }
+}
+
+priv fn is_unloading(h: Host, doc: u32) -> bool { h.unloading != NO_SLOT && context_of(h, doc) == h.unloading }
+
+priv fn unload_here(mut rt: js.Runtime, ask: bool) {
+    // A retired document has no parent or top window; this one still has, until it has heard.
+    let retired = rt.host.view.retired
+    rt.host.view.retired = false
+    rt.host.view.leaving = true
+    if ask {
+        if !user_unload(mut rt) { rt.host.objected = true }
+        rt.host.view.leaving = false
+    } else {
+        rt.host.view.departed = true
+        let outer = rt.host.unloading
+        rt.host.unloading = context_of(rt.host, rt.host.at)
+        if rt.host.view.load_over {
+            transition_event(mut rt, "pagehide", false)
+            rt.host.view.hidden = true
+            let root = node_target(rt.host.doc, rt.host.doc.root)
+            let _ = fire_event(mut rt, root, "visibilitychange", true, false, false)
+        }
+        let _ = fire_event(mut rt, WINDOW, "unload", false, false, false)
+        rt.host.view.refresh = .None
+        rt.host.events.navigation = .None
+        rt.host.unloading = outer
+    }
+    rt.host.view.retired = retired
+}
+
+/// Dispatch departure events before control publishes storage and drops the old contexts.
+pub fn Page.depart(mut p: Page) {
+    let doc = p.top
+    farewell(mut p, doc)
+}

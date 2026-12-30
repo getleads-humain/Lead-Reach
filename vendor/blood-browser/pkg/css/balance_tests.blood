@@ -1,0 +1,40 @@
+namespace css
+
+test "balanced wrapping is inherited independently of white space preservation" {
+    let d = dom.Document.new()
+    let h = d.create_element("h2")
+    let child = d.create_element("em")
+    d.append(d.root,h)
+    d.append(h,child)
+    d.set_attr(h,base.atom.STYLE,"text-wrap:balance")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.texts[s.pool[s.of_node[h.ix]].text].balance
+    assert s.texts[s.pool[s.of_node[child.ix]].text].balance
+    d.set_attr(child,base.atom.STYLE,"text-wrap-style:auto")
+    let changed = e.style_all(mut d)
+    assert !changed.texts[changed.pool[changed.of_node[child.ix]].text].balance
+}
+
+test "pretty and balance are exclusive, inherit and serialize independently of wrap mode" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    let c = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,c)
+    let e = Engine.new(Media {})
+    for pair in [("pretty wrap","pretty"),("nowrap pretty","nowrap pretty"),("wrap auto","wrap"),("balance","balance"),("nowrap auto","nowrap")] {
+        d.set_attr(h,base.atom.STYLE,"text-wrap:${pair.0}")
+        let st = e.style_all(mut d)
+        let t = st.texts[st.pool[st.of_node[c.ix]].text]
+        assert t.pretty == pair.0.contains("pretty")
+        assert t.balance == pair.0.contains("balance")
+        assert computed_text(st,c,.None,"text-wrap") == pair.1
+        assert Decls.parse("text-wrap:${pair.0}").get("text-wrap") == pair.1
+    }
+    d.set_attr(h,base.atom.STYLE,"text-wrap:balance")
+    d.set_attr(c,base.atom.STYLE,"text-wrap-style:pretty")
+    let st = e.style_all(mut d)
+    let t = st.texts[st.pool[st.of_node[c.ix]].text]
+    assert t.pretty && !t.balance
+}

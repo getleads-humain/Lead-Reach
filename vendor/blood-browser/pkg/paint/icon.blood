@@ -1,0 +1,75 @@
+namespace paint
+
+/// Prefer the largest ICO entry, breaking ties on color depth. Both
+/// dimensions are one byte; zero stands for 256. Never probe recursively.
+priv fn icon(data: [u8]) -> Picture {
+    let count = data.load_u16_le(4).to_u64()
+    let end = 6 + 16 * count
+    if end > data.len() { return .Broken }
+    let best: u64 = 0
+    let at: u64 = 0
+    let size: u64 = 0
+    let w: u64 = 0
+    let h: u64 = 0
+    for i in 0..count {
+        let j = 6 + 16 * i
+        let len = data.load_u32_le(j+8).to_u64()
+        let offset = data.load_u32_le(j+12).to_u64()
+        if len < 8 || offset < end || offset + len > data.len() { continue }
+        let x: u64 = if data[j] == 0 { 256 } else { data[j].to_u64() }
+        let y: u64 = if data[j+1] == 0 { 256 } else { data[j+1].to_u64() }
+        let rank = x * y * 65536 + data.load_u16_le(j+6).to_u64()
+        if rank > best { best = rank; at = offset; size = len; w = x; h = y }
+    }
+    if best == 0 { return .Broken }
+    let entry = data[at..at+size]
+    if entry[0..8].eq(b"\x89PNG\r\n\x1a\n") {
+        let .Some(info) = image.probe(entry, IMAGE_CAPS) else { return .Broken }
+        if info.w != w || info.h != h { return .Broken }
+        return .Encoded(Encoded { bytes: entry.to_vec(), w: info.w, h: info.h })
+    }
+    icon_bitmap(entry, w, h)
+}
+
+/// The DIB records twice the real height: a color bitmap followed by
+/// a 1-bit AND mask. Wrap the color plane for the Blood BMP decoder.
+priv fn icon_bitmap(d: [u8], w: u64, h: u64) -> Picture {
+    if d.len() < 40 || d.load_u32_le(0) != 40 || d.load_u32_le(4) != w || d.load_u32_le(8) != h*2
+        || d.load_u16_le(12) != 1 || d.load_u32_le(16) != 0 { return .Broken }
+    let bits = d.load_u16_le(14).to_u64()
+    if !(bits is 1 | 4 | 8 | 16 | 24 | 32) { return .Broken }
+    let colors = d.load_u32_le(32).to_u64()
+    if colors == 0 && bits <= 8 { colors = 1u64 << bits }
+    if colors > 256 { return .Broken }
+    let start = 40 + colors * 4
+    let stride = (w * bits + 31) / 32 * 4
+    let mask = start + stride * h
+    let pitch = (w + 31) / 32 * 4
+    if mask > d.len() { return .Broken }
+    let bmp = std.bytes.Bytes.new()
+    bmp.push_bytes(b"BM")
+    bmp.push_u32_le((14 + mask).to_u32())
+    bmp.push_u32_le(0)
+    bmp.push_u32_le((14 + start).to_u32())
+    bmp.push_bytes(d[..8])
+    bmp.push_u32_le(h.to_u32())
+    bmp.push_bytes(d[12..mask])
+    let .Some(img) = (try image.decode(bmp, IMAGE_CAPS)).ok() else { return .Broken }
+    let px = move img.pixels
+    // A real alpha channel overrides the old mask. Some 32-bit files
+    // store BGRX instead, with all the reserved bytes zero.
+    let alpha = false
+    if bits == 32 {
+        for i in 0..w*h { if d[start + 4*i + 3] != 0 { alpha = true; break } }
+    }
+    if !alpha && mask + pitch*h > d.len() { return .Broken }
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((h-1-y)*w+x)*4
+            px[i+3] = if alpha { d[start + stride*y + 4*x + 3] }
+                else if d[mask + pitch*y + x/8] & (128u8 >> (x%8).to_u8()) != 0 { 0 } else { 255 }
+        }
+    }
+    premultiply(mut px)
+    .Pixels(raster.Bitmap { w: w.to_u32(), h: h.to_u32(), px: move px })
+}

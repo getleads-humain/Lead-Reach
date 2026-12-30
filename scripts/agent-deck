@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# ── Agent Deck wrapper ────────────────────────────────────────────────────
+# Terminal session manager for AI coding agents (one TUI for Claude, Gemini,
+# OpenCode, Codex and more). Upstream: https://github.com/asheshgoplani/agent-deck (MIT).
+#
+# This wrapper prepends <repo>/vendor/local/bin to PATH so the vendored
+# static tmux (3.8a, tmux-builds project) is found on hosts without root —
+# tmux is required for sessions.
+#
+# Usage: scripts/agent-deck                    # open the deck TUI
+#        scripts/agent-deck launch . -c shell  # start a session on this repo
+#        scripts/agent-deck session send <id> "message"
+#        scripts/agent-deck session output <id>
+#        scripts/agent-deck web                # browser UI
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+export PATH="$DIR/vendor/local/bin:$PATH"
+
+if [ -x "$DIR/vendor/local/bin/agent-deck" ]; then
+    exec "$DIR/vendor/local/bin/agent-deck" "$@"
+fi
+if command -v agent-deck >/dev/null 2>&1; then
+    exec agent-deck "$@"
+fi
+echo "agent-deck binary not found. Run: $DIR/scripts/install-superpowers.sh" >&2
+exit 1

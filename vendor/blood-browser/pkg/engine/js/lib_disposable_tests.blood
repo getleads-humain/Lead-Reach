@@ -1,0 +1,21 @@
+namespace js
+
+test "disposal order and chained SuppressedError" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let result = try rt.eval_script("var s=new DisposableStack(); s.defer(()=>{throw 1}); s.defer(()=>{throw 2}); s.move().dispose()", "dispose.js")
+    assert result.is_err()
+    if result is .Err(e) {
+        assert rt.get(e.v, js.sym.ERROR)? == Value.int(1)
+        assert rt.get(e.v, js.sym.SUPPRESSED)? == Value.int(2)
+    }
+}
+
+test "asynchronous disposal awaits each resource" {
+    let rt = Runtime.new()?
+    defer rt.close()
+    let _ = rt.eval_script("var s=new AsyncDisposableStack(), a=0; s.defer(()=>a=a*10+1); s.defer(()=>a=2); s.disposeAsync()", "dispose.js")?
+    assert rt.get_str(rt.global(), "a")? == Value.int(2)
+    rt.run_jobs()?
+    assert rt.get_str(rt.global(), "a")? == Value.int(21)
+}

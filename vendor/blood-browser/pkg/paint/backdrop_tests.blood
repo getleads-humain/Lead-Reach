@@ -1,0 +1,59 @@
+namespace paint
+
+test "backdrop blur never pulls the page into a button in a dark header" {
+    for scale in [1.0f32,1.5,2.0] {
+        for corner in [0.0f32,12.0] {
+            let pg = page(180.0,110.0)
+            let header = add_box(mut pg,1,"div",rect(0.0,0.0,180.0,60.0),base.BLACK)
+            let b = add_box(mut pg,header,"button",rect(40.0,25.0,100.0,30.0),base.TRANSPARENT)
+            pg.s.pool[b].radius = [radius(corner);4]
+            pg.s.pool[b].backdrop_filters = [.Blur(20.0)]
+            let o = Options { clip:rect(0.0,0.0,180.0,110.0),scale }
+            let bm = render(pg.t,pg.d,pg.s,mut pg.db,pg.im,o)
+            for y in (25.0*scale).to_u32()..(55.0*scale).to_u32() {
+                for x in (40.0*scale).to_u32()..(140.0*scale).to_u32() {
+                    assert pixel(bm,x,y) == base.BLACK
+                }
+            }
+        }
+    }
+}
+
+test "a repeated mirror keeps an oversized blur balanced inside a narrow box" {
+    let pg = page(96.0,72.0)
+    let _ = add_box(mut pg,1,"div",rect(44.0,16.0,4.0,40.0),base.BLACK)
+    let b = add_box(mut pg,1,"div",rect(44.0,16.0,8.0,40.0),base.TRANSPARENT)
+    pg.s.pool[b].backdrop_filters = [.Blur(18.0)]
+    let bm = shot(mut pg)
+    for x in 44u32..52 {
+        let c = pixel(bm,x,36)
+        assert c.r >= 120 && c.r <= 135
+    }
+    assert pixel(bm,52,36) == base.WHITE
+}
+
+test "a hidden element does nothing to what is behind it" {
+    let pg = page(96.0,72.0)
+    let _ = add_box(mut pg,1,"div",rect(44.0,16.0,4.0,40.0),base.BLACK)
+    let b = add_box(mut pg,1,"div",rect(0.0,0.0,96.0,72.0),base.TRANSPARENT)
+    pg.s.pool[b].backdrop_filters = [.Blur(6.0)]
+    let text = pg.s.texts[pg.s.pool[b].text].clone()
+    text.visibility = .Hidden
+    pg.s.pool[b].text = pg.s.texts.len().to_u32()
+    pg.s.texts.push(move text)
+    let bm = shot(mut pg)
+    assert pixel(bm,45,36) == base.BLACK && pixel(bm,52,36) == base.WHITE
+}
+
+test "what is blurred in an isolated group doesn't stay sharp underneath" {
+    let pg = page(96.0,72.0)
+    let g = add_box(mut pg,1,"div",rect(0.0,0.0,96.0,72.0),base.TRANSPARENT)
+    pg.s.pool[g].isolate = true
+    let _ = add_box(mut pg,g,"div",rect(44.0,0.0,4.0,72.0),base.BLACK)
+    let b = add_box(mut pg,g,"div",rect(0.0,0.0,96.0,72.0),base.TRANSPARENT)
+    pg.s.pool[b].backdrop_filters = [.Blur(6.0)]
+    let bm = shot(mut pg)
+    let c = pixel(bm,45,36)
+    assert c.r > 150 && c.r < 230
+    assert pixel(bm,5,36) == base.WHITE
+}

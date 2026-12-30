@@ -1,0 +1,234 @@
+/// The headers a request carries, in the order and with the values Chrome gives each kind of
+/// request. What we are not is not claimed: there are no `Sec-CH-UA` headers unless the caller
+/// adds them, and the default `User-Agent` names this browser.
+namespace net
+
+/// scheme, host and port the way origins compare. "null" for anything without one.
+pub fn origin_of(u: std.url.Url) -> str { u.origin() }
+
+pub fn site_rel(a: std.url.Url, b: std.url.Url) -> SiteRel {
+    if a.scheme == b.scheme && a.host == b.host && a.port == b.port { return .Same }
+    if a.scheme == b.scheme && !a.host.is_empty() && site_of(a.host) == site_of(b.host) { return .SameSite }
+    .Cross
+}
+
+/// `https`, or a host that never leaves this machine.
+pub fn is_trustworthy(u: std.url.Url) -> bool {
+    if u.scheme == "https" || u.scheme == "wss" || u.scheme == "file" { return true }
+    if u.host == "localhost" || u.host.ends_with(".localhost") || u.host == "[::1]" { return true }
+    match host_ip(u.host) { .Some(.V4(a)) => (a.addr >> 24) == 127, _ => false }
+}
+
+pub struct HeaderInput {
+    pub url: view std.url.Url
+    pub req: view net.Request
+    pub method: view str
+    pub config: view net.Config
+    /// The page asking, if any.
+    pub page: view Option<std.url.Url>
+    pub rel: SiteRel
+    /// "" for none.
+    pub origin: view str
+    pub cookie: view str
+    pub h2: bool
+    /// Validators and `Cache-Control` for a cached copy.
+    pub extra: view Vec<net.Header>
+}
+
+pub fn accept_for(d: net.Dest) -> str {
+    match d {
+        .Document | .Frame => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        .Style => "text/css,*/*;q=0.1"
+        .Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+        _ => "*/*"
+    }
+}
+
+priv fn fetch_dest(d: net.Dest) -> str {
+    match d {
+        .Document => "document", .Frame => "iframe", .Style => "style", .Script => "script", .Image => "image"
+        .Font => "font", .Media => "video", .Worker => "worker", .WebSocket => "websocket"
+        .Fetch | .Xhr | .Other => "empty"
+    }
+}
+
+priv fn fetch_mode(m: net.Mode, d: net.Dest) -> str {
+    if d == .WebSocket { return "websocket" }
+    match m { .Navigate => "navigate", .SameOrigin => "same-origin", .NoCors => "no-cors", .Cors => "cors" }
+}
+
+priv fn priority_for(d: net.Dest) -> str {
+    match d {
+        .Document | .Frame => "u=0, i", .Style => "u=0", .Script => "u=1", .Font => "u=1"
+        .Image => "u=2, i", .Fetch | .Xhr => "u=1, i", _ => ""
+    }
+}
+
+priv fn has_header(h: Vec<net.Header>, name: str) -> bool {
+    for i in 0..h.len() { if std.text.eq_ignore_ascii_case(h[i].name, name) { return true } }
+    false
+}
+
+/// Whether a caller's header can go on the wire as given.
+priv fn header_ok(h: net.Header) -> bool {
+    if h.name.is_empty() { return false }
+    for i in 0..h.name.len() {
+        let c = h.name.byte(i)
+        if c <= ' ' || c >= 127 || c == ':' || c == '(' || c == ')' || c == ',' || c == '/' || c == ';' || c == '<' || c == '=' || c == '>' || c == '?' || c == '@' || c == '[' || c == '\\' || c == ']' || c == '{' || c == '}' || c == '"' {
+            return false
+        }
+    }
+    for i in 0..h.value.len() {
+        let c = h.value.byte(i)
+        if c == '\r' || c == '\n' || c == 0 { return false }
+    }
+    true
+}
+
+/// Names a caller may not set: they belong to the connection.
+priv fn header_reserved(name: str) -> bool {
+    name == "proxy-authorization" || name == "origin" || name == "host" || name == "content-length" || name == "connection" || name == "transfer-encoding" || name == "keep-alive"
+        || name == "upgrade" || name == "te" || name == "trailer" || name == "proxy-connection" || name == "expect"
+}
+
+/// Every header after `Host`, names in lower case.
+pub fn request_headers(i: HeaderInput) -> Vec<net.Header> {
+    let out: Vec<net.Header> = []
+    let nav = i.req.mode == .Navigate || i.req.dest == .Document || i.req.dest == .Frame
+    let secure = is_trustworthy(i.url)
+    // What the caller sets replaces what we would have sent, and keeps our place for it.
+    let mine: Vec<net.Header> = []
+    let body = i.req.body.len()
+    if !i.req.non_replayable && (body > 0 || i.method == "POST" || i.method == "PUT" || i.method == "PATCH") { mine.push(net.Header { name: "content-length", value: "$body" }) }
+    for k in 0..i.extra.len() { mine.push(i.extra[k].clone()) }
+    if body > 0 && !i.h2 {
+        for h in i.req.headers {
+            if std.text.eq_ignore_ascii_case(h.name, "expect") && std.text.eq_ignore_ascii_case(h.value, "100-continue") {
+                mine.push(net.Header { name: "expect", value: "100-continue" })
+                break
+            }
+        }
+    }
+    if nav { mine.push(net.Header { name: "upgrade-insecure-requests", value: "1" }) }
+    mine.push(net.Header { name: "user-agent", value: if i.config.user_agent.is_empty() { DEFAULT_USER_AGENT } else { net.own(i.config.user_agent) } })
+    let accept = if i.config.prefer_markdown && i.req.dest is .Document {
+        "text/markdown, text/html;q=0.9, */*;q=0.8"
+    } else { accept_for(i.req.dest) }
+    mine.push(net.Header { name: "accept", value: move accept })
+    if !i.origin.is_empty() { mine.push(net.Header { name: "origin", value: net.own(i.origin) }) }
+    if secure {
+        let site = if i.page is .None { "none" } else { match i.rel { .Same => "same-origin", .SameSite => "same-site", .Cross => "cross-site" } }
+        mine.push(net.Header { name: "sec-fetch-site", value: site })
+        mine.push(net.Header { name: "sec-fetch-mode", value: fetch_mode(i.req.mode, i.req.dest) })
+        if i.req.dest == .Document { mine.push(net.Header { name: "sec-fetch-user", value: "?1" }) }
+        mine.push(net.Header { name: "sec-fetch-dest", value: fetch_dest(i.req.dest) })
+    }
+    if i.page is .Some(p) {
+        let r = request_referer(i.req,p,i.url)
+        if !r.is_empty() { mine.push(net.Header { name: "referer", value: move r }) }
+    }
+    // Brotli and Zstandard only over TLS, where no old middlebox can mangle them, and not for a
+    // stream a script reads: they are decoded at the end.
+    let live = i.req.stream && (i.req.dest == .Fetch || i.req.dest == .Xhr)
+    let ranged = i.req.headers.any({ h => std.text.eq_ignore_ascii_case(h.name,"range") })
+    mine.push(net.Header { name: "accept-encoding", value: if ranged { "identity" } else if secure && !live { "gzip, deflate, br, zstd" } else if live { "gzip" } else { "gzip, deflate" } })
+    if !i.config.accept_language.is_empty() { mine.push(net.Header { name: "accept-language", value: net.own(i.config.accept_language) }) }
+    if !i.cookie.is_empty() { mine.push(net.Header { name: "cookie", value: net.own(i.cookie) }) }
+    if i.h2 {
+        let p = priority_for(i.req.dest)
+        if !p.is_empty() { mine.push(net.Header { name: "priority", value: p }) }
+    }
+    for m in move mine {
+        let over: Option<net.Header> = .None
+        for k in 0..i.config.headers.len() {
+            if std.text.eq_ignore_ascii_case(i.config.headers[k].name, m.name) && !client_reserved(m.name, i.h2) { over = .Some(i.config.headers[k].clone()) }
+        }
+        for k in 0..i.req.headers.len() {
+            if std.text.eq_ignore_ascii_case(i.req.headers[k].name, m.name) && !header_reserved(m.name) { over = .Some(i.req.headers[k].clone()) }
+        }
+        match over {
+            .Some(h) => {
+                if header_ok(h) && !h.value.is_empty() { out.push(net.Header { name: m.name.clone(), value: h.value.clone() }) }
+            }
+            _ => { if header_ok(m) { out.push(m.clone()) } }
+        }
+    }
+    for k in 0..i.req.headers.len() { add_header(mut out, i.req.headers[k]) }
+    for h in i.config.headers {
+        if !client_reserved(net.lower(h.name), i.h2) { add_header(mut out, h, true) }
+    }
+    out
+}
+
+/// Like Chrome, the program that drives the browser may also set these two. HTTP/2 has no `Connection`.
+priv fn client_reserved(name: str, h2: bool) -> bool { header_reserved(name) && name != "origin" && (name != "connection" || h2) }
+
+priv fn add_header(mut out: Vec<net.Header>, h: net.Header, client: bool = false) {
+    let name = net.lower(h.name)
+    if !header_ok(h) || header_reserved(name) && !client || has_header(out, name) { return }
+    if h.value.is_empty() && (name == "referer" || name == "origin" || name == "accept" || name == "user-agent") { return }
+    out.push(net.Header { name: move name, value: net.own(h.value) })
+}
+
+/// `content-type` as `Content-Type`, for HTTP/1.1.
+pub fn push_title(mut out: std.bytes.Bytes, name: str) {
+    if name == "dnt" { out.push_str("DNT"); return }
+    let up = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        out.push_byte(if up && c >= 'a' && c <= 'z' { c - 32 } else { c })
+        up = c == '-'
+    }
+}
+
+/// `Authorization: Basic`.
+pub fn basic_auth(user: str, password: str) -> str {
+    let raw = "$user:$password"
+    "Basic ${std.enc.base64_str(raw, .Standard)}"
+}
+
+/// Recompute the Referer field for each hop, independently of Origin.
+priv fn request_referer(req: Request, client: std.url.Url, target: std.url.Url) -> str {
+    if req.referer_policy == "no-referrer" || req.referer_source.is_empty() { return "" }
+    if req.referer_source != "about:client" {
+        let .Ok(source) = try std.url.parse(req.referer_source) else { return "" }
+        if site_rel(source,client) != .Same { return "" }
+        return policy_referer(req.referer_policy,source,target)
+    }
+    policy_referer(req.referer_policy,client,target)
+}
+
+/// Only the HTTP/1 serializer needs original casing. Values supplied by
+/// fetch are ByteStrings, not UTF-8. Never apply this to user agent headers
+/// after a redirect has stripped the corresponding caller field.
+pub fn push_http_name(mut out:std.bytes.Bytes,h:Header,req:Request) -> bool {
+    for entry in req.byte_fields {
+        if !std.text.eq_ignore_ascii_case(entry.name,h.name) { continue }
+        if !req.headers.any({ field => field.name == h.name && field.value == h.value }) { break }
+        out.push_str(entry.name)
+        return true
+    }
+    push_title(mut out,h.name)
+    false
+}
+priv fn push_http_field(mut out:std.bytes.Bytes,h:Header,req:Request) {
+    let literal = push_http_name(mut out,h,req)
+    out.push_str(": ")
+    if literal {
+        for c in h.value.chars() {
+            if c > 255 { let _ = out.push_scalar(c) }
+            else { out.push_byte(c.to_u8()) }
+        }
+    } else { out.push_str(h.value) }
+    out.push_str("\r\n")
+}
+
+/// The same policy-filtered value the transport will send. The request's
+/// referrer field also supplies the origin for cookies and CORS and may
+/// deliberately contain a client even when Referer is suppressed.
+pub fn inspector_referer(req: Request) -> str {
+    if req.referrer == "" { return "" }
+    let from = std.url.parse(req.referrer) ?? return ""
+    let to = std.url.parse(req.url) ?? return ""
+    request_referer(req, from, to)
+}

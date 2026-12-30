@@ -1,0 +1,83 @@
+/// The lines between the columns of a multi-column box.
+namespace paint
+
+priv fn col_px(st: css.Styles, d: css.Dim, whole: f32, other: f32) -> f32 {
+    match d { .Len(l) => st.resolve(l,whole), _ => other }
+}
+
+/// A rule goes in every gap whose next column has something in it, as tall as its set of columns. A box that
+/// spans all columns ends one set and starts another.
+priv fn paint_column_rules(mut p: Painter, v: View, b: u32) {
+    let s = style(v,b)
+    if !shows(s.column_rule) || !(s.column_count > 0 || s.column_width is .Len(_)) || v.tree.boxes[b].kind is .Table | .Flex | .Grid { return }
+    let ts = text_style(v,b)
+    if !visible(ts) || !(ts.writing_mode is .HorizontalTb) { return }
+    let area = content_box(v,b)
+    if area.is_empty() || !sees(p,area) { return }
+    // The same sums as in layout.
+    let gap = max2(col_px(v.css,s.column_gap,area.w,ts.size),0.0)
+    let n = min2(s.column_count.to_f32(),1024.0)
+    let least = col_px(v.css,s.column_width,area.w,-1.0)
+    if least >= 0.0 {
+        let fit = max2(((area.w+gap)/(max2(least,1.0)+gap)).floor(),1.0)
+        n = if n > 0.0 { min2(n,fit) } else { fit }
+    }
+    n = max2(n,1.0)
+    let wide = (max2((area.w+gap)/n-gap,0.0)*64.0).floor()/64.0
+    let step = wide+gap
+    if step <= 0.0 { return }
+    let rtl = ts.direction is .Rtl
+    // Sets, by where they start and end: around each spanning child.
+    let cuts: Vec<(f32,f32)> = []
+    let top = area.y
+    let at = v.tree.boxes[b].first
+    while at != NONE {
+        let x: view layout.LBox = v.tree.boxes[at]
+        if style(v,at).column_span_all && !(x.kind is .Text) {
+            let y = v.scene.at[at].y
+            if y > top { cuts.push((top,y-x.margin.t)) }
+            top = y+x.h+x.margin.b
+        }
+        at = x.next
+    }
+    if area.bottom() > top { cuts.push((top,area.bottom())) }
+    let line = snap_width(s.column_rule.width,v.scale)
+    let edges = even_edges(0.0)
+    edges.l = line
+    for (from,to) in cuts {
+        let last = last_column(v,b,area,step,rtl,from,to)
+        for k in 0u32..last {
+            let mid = (k+1).to_f32()*step-gap/2.0
+            let x = (if rtl { area.right()-mid } else { area.x+mid })-line/2.0
+            let r = snap(rect(x,from,line,to-from),v.scale)
+            if !r.is_empty() { paint_side(mut p,v.scale,s.column_rule,plain(rect(r.x,r.y,line,r.h)),edges,3,false,false,false) }
+        }
+    }
+}
+
+/// The highest column, from 0, with a line or a picture in this band.
+priv fn last_column(v: View, b: u32, area: base.Rect, step: f32, rtl: bool, from: f32, to: f32) -> u32 {
+    let out: u32 = 0
+    let todo: Vec<u32> = [b]
+    let fuel: u32 = 100_000
+    while (try todo.pop()).ok() is .Some(t) {
+        if fuel == 0 { break }
+        fuel -= 1
+        let x: view layout.LBox = v.tree.boxes[t]
+        let spots: Vec<base.Rect> = []
+        if x.kind is .Replaced { spots.push(border_box(v,t)) }
+        for i in x.lines_from..x.lines_to {
+            let l = v.tree.lines[i]
+            spots.push(rect(v.scene.at[t].x+l.x,v.scene.at[t].y+l.y,l.w,l.h))
+        }
+        for r in spots {
+            if r.y+r.h/2.0 < from || r.y+r.h/2.0 > to { continue }
+            let away = if rtl { area.right()-r.x } else { r.x-area.x }
+            let k = ((away+(if rtl { -0.5 } else { 0.5 }))/step).floor()
+            if k > 0.0 && k < 1024.0 { out = std.num.max(out,k.to_u32()) }
+        }
+        let c = x.first
+        while c != NONE { todo.push(c); c = v.tree.boxes[c].next }
+    }
+    out
+}

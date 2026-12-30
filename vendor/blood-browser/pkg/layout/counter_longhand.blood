@@ -1,0 +1,91 @@
+/// CSS Counter Styles 3 §7.1. Longhand East Asian numbers, including
+/// the extended range (three four-digit groups cover every i32).
+namespace layout
+
+priv struct Longhand {
+    digits: [str;10] = ["零","一","二","三","四","五","六","七","八","九"]
+    places: [str;4] = ["","十","百","千"]
+    groups: [str;3] = ["","萬","億"]
+    negative: str
+    chinese: bool = false
+    korean: bool = false
+    formal: bool = false
+}
+
+priv fn longhand(name: str) -> Option<Longhand> {
+    let style = match name {
+        "simp-chinese" | "simp-chinese-informal" =>
+            Longhand { chinese:true, negative:"负", groups:["","万","亿"] }
+        "simp-chinese-formal" =>
+            Longhand { chinese:true, formal:true, negative:"负", groups:["","万","亿"],
+                digits:["零","壹","贰","叁","肆","伍","陆","柒","捌","玖"], places:["","拾","佰","仟"] }
+        "trad-chinese" | "trad-chinese-informal" | "cjk-ideographic" =>
+            Longhand { chinese:true, negative:"負" }
+        "trad-chinese-formal" =>
+            Longhand { chinese:true, formal:true, negative:"負",
+                digits:["零","壹","貳","參","肆","伍","陸","柒","捌","玖"], places:["","拾","佰","仟"] }
+        "japanese" | "japanese-informal" =>
+            Longhand { negative:"マイナス", groups:["","万","億"],
+                digits:["〇","一","二","三","四","五","六","七","八","九"] }
+        "japanese-formal" =>
+            Longhand { formal:true, negative:"マイナス",
+                digits:["零","壱","弐","参","四","伍","六","七","八","九"], places:["","拾","百","阡"] }
+        "korean-hangul" | "korean-hangul-formal" =>
+            Longhand { korean:true, formal:true, negative:"마이너스 ", groups:["","만","억"],
+                digits:["영","일","이","삼","사","오","육","칠","팔","구"], places:["","십","백","천"] }
+        "korean-hanja" | "korean-hanja-informal" =>
+            Longhand { korean:true, negative:"마이너스 " }
+        "korean-hanja-formal" =>
+            Longhand { korean:true, formal:true, negative:"마이너스 ",
+                digits:["零","壹","貳","參","四","五","六","七","八","九"], places:["","拾","百","仟"] }
+        _ => return .None
+    }
+    .Some(move style)
+}
+
+priv fn write_longhand(style: Longhand, v: i32, mut out: str) {
+    if v == 0 { out.push(style.digits[0]); return }
+    if v < 0 { out.push(style.negative) }
+    let mag = if v < 0 { (-v.to_i64()).to_u32() } else { v.to_u32() }
+    let prior = false
+    let gap = false
+    let scale = 100000000u32
+    let index = 3u32
+    while index > 0 {
+        index -= 1
+        let group = mag / scale % 10000
+        scale /= 10000
+        if group == 0 { gap = prior; continue }
+        if prior && style.korean { out.push(" ") }
+        // Chinese keeps just one zero for a gap or leading zeroes of
+        // a following group, but never the trailing zeroes of a group.
+        if prior && style.chinese && (gap || group < 1000) { out.push(style.digits[0]) }
+        if !(style.korean && !style.formal && index == 1 && group == 1) {
+            longhand_group(style, group, mut out)
+        }
+        out.push(style.groups[index])
+        prior = true
+        gap = false
+    }
+}
+
+priv fn longhand_group(style: Longhand, group: u32, mut out: str) {
+    let scale = 1000u32
+    let place = 4u32
+    let zero = false
+    let started = false
+    while place > 0 {
+        place -= 1
+        let digit = group / scale % 10
+        scale /= 10
+        if digit == 0 { zero = started; continue }
+        if zero && style.chinese {
+            out.push(style.digits[0])
+        }
+        started = true
+        zero = false
+        let omit_one = !style.formal && digit == 1 && place > 0 && (!style.chinese || group < 20)
+        if !omit_one { out.push(style.digits[digit]) }
+        out.push(style.places[place])
+    }
+}

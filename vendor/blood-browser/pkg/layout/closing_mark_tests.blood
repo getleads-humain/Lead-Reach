@@ -1,0 +1,24 @@
+namespace layout
+
+/// How many lines a text takes in a box `width` wide, every full-width letter being as wide as the font is high.
+priv fn closing_lines(text:str,width:f32,all:bool) -> u64 {
+    let p = page()
+    p.s.texts[0].size = 20.0
+    // The font that is built in draws a box 15 wide for each of these letters.
+    p.s.texts[0].letter_spacing = 5.0
+    p.s.texts[0].space_all = all
+    let s = style(.Block)
+    s.width = px(width)
+    let b = add(mut p,0,move s)
+    let _ = words(mut p,b,text)
+    let t = solve(p)
+    let x = t.of_node[b]
+    (t.boxes[x].lines_to - t.boxes[x].lines_from).to_u64()
+}
+
+test "a closing bracket at the end of a line needs only its half" {
+    assert closing_lines("一二三四）",92.0,false) == 1 && closing_lines("一二三四」",92.0,false) == 1
+    assert closing_lines("一二三四五",92.0,false) == 2 && closing_lines("一二三四五",100.0,false) == 1
+    assert closing_lines("一二三四。",92.0,false) == 2 && closing_lines("一二三四）",88.0,false) == 2
+    assert closing_lines("一二三四）",92.0,true) == 2
+}

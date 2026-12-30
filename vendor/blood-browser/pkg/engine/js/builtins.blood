@@ -1,0 +1,483 @@
+namespace js
+
+/// Saved before user code replaces Object.prototype.valueOf.
+pub const F_OBJECT_VALUE_OF: u32 = 123
+priv const F_FUNCTION_CALL: u32 = 126
+priv const F_FUNCTION_APPLY: u32 = 127
+
+priv fn install_fundamentals(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: builtin_dispatch })
+    let obj = rt.proto(P_OBJECT)
+    let ctor = rt.new_ctor(m, 0, "Object", 1, obj)
+    rt.define_global("Object", ctor)
+    rt.install(obj, m, [
+        Def { name: "valueOf", id: 1 }, Def { name: "toString", id: 2 }
+        Def { name: "hasOwnProperty", id: 3, len: 1 }, Def { name: "propertyIsEnumerable", id: 4, len: 1 }
+        Def { name: "isPrototypeOf", id: 5, len: 1 }, Def { name: "toLocaleString", id: 6 }
+        Def { name: "__proto__", id: 7, kind: .Getter }, Def { name: "__proto__", id: 8, kind: .Setter }
+    ])
+    let value_of = rt.get(obj, sym.VALUE_OF) ?? UNDEFINED
+    rt.set_intrinsic(F_OBJECT_VALUE_OF, value_of)
+    rt.install(ctor, m, [
+        Def { name: "is", id: 10, len: 2 }, Def { name: "hasOwn", id: 11, len: 2 }
+        Def { name: "getPrototypeOf", id: 12, len: 1 }, Def { name: "setPrototypeOf", id: 13, len: 2 }
+        Def { name: "create", id: 14, len: 2 }, Def { name: "defineProperty", id: 15, len: 3 }
+        Def { name: "defineProperties", id: 16, len: 2 }, Def { name: "getOwnPropertyDescriptor", id: 17, len: 2 }
+        Def { name: "getOwnPropertyDescriptors", id: 18, len: 1 }, Def { name: "assign", id: 19, len: 2 }
+        Def { name: "keys", id: 20, len: 1 }, Def { name: "values", id: 21, len: 1 }
+        Def { name: "entries", id: 22, len: 1 }, Def { name: "getOwnPropertyNames", id: 23, len: 1 }
+        Def { name: "getOwnPropertySymbols", id: 24, len: 1 }, Def { name: "fromEntries", id: 25, len: 1 }
+        Def { name: "preventExtensions", id: 26, len: 1 }, Def { name: "seal", id: 27, len: 1 }
+        Def { name: "freeze", id: 28, len: 1 }, Def { name: "isExtensible", id: 29, len: 1 }
+        Def { name: "isSealed", id: 30, len: 1 }, Def { name: "isFrozen", id: 31, len: 1 }
+    ])
+    let fp = rt.proto(P_FUNCTION)
+    let function = rt.new_ctor(m, 32, "Function", 1, fp)
+    rt.define_global("Function", function)
+    rt.install(fp, m, [
+        Def { name: "call", id: 33, len: 1, safe: true }, Def { name: "apply", id: 34, len: 2, safe: true }
+        Def { name: "bind", id: 35, len: 1 }, Def { name: "toString", id: 36 }
+        Def { name: "@@hasInstance", id: 37, len: 1, flags: 0 }
+    ])
+    let call = rt.get_str(fp, "call") ?? UNDEFINED
+    let apply = rt.get(fp, js.sym.APPLY) ?? UNDEFINED
+    rt.set_intrinsic(F_FUNCTION_CALL, call)
+    rt.set_intrinsic(F_FUNCTION_APPLY, apply)
+    let poison = rt.new_native(m, 38, "", 0)
+    // %ThrowTypeError% is frozen even though its accessor properties on
+    // Function.prototype remain configurable. Materialize lazy keys first.
+    rt.unlazy(poison.ix())
+    rt.define_flags(poison, js.sym.LENGTH, Value.int(0), 0)
+    rt.define_flags(poison, js.sym.NAME, EMPTY_STRING, 0)
+    rt.stop_extending(poison.ix())
+    rt.set_intrinsic(F_THROW_TYPE_ERROR, poison)
+    for k in [js.sym.CALLER, js.sym.ARGUMENTS] {
+        let _ = rt.ordinary_define(fp.ix(), k, Desc.accessor(poison, poison, CONFIGURABLE))
+    }
+    let bp = rt.new_object_with(obj, CLASS_BOOLEAN, 1)
+    rt.set_hidden(bp, 0, FALSE)
+    rt.set_intrinsic(P_BOOLEAN, bp)
+    let boolean = rt.new_ctor(m, 40, "Boolean", 1, bp)
+    rt.define_global("Boolean", boolean)
+    rt.install(bp, m, [Def { name: "valueOf", id: 41 }, Def { name: "toString", id: 42 }])
+    rt.install(rt.proto(P_ERROR), m, [Def { name: "toString", id: 43 }])
+    let eval = rt.new_native(m, 44, "eval", 1)
+    rt.set_intrinsic(F_EVAL, eval)
+    rt.define_global("eval", eval)
+}
+
+priv fn builtin_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = builtin(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = result
+    true
+}
+
+priv fn builtin(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let this = rt.this(a)
+    let x = rt.arg(a, 0)
+    let y = rt.arg(a, 1)
+    if id >= 32 { return function_builtin(mut rt, id, a, this, x, y)? }
+    if id >= 26 { return integrity(mut rt, id, x)? }
+    if id == 0 {
+        if rt.new_target.is_object() && rt.new_target != rt.callee(a) {
+            let p = rt.proto_from_new_target(P_OBJECT)?
+            return rt.new_object_with(p, CLASS_OBJECT, 0)
+        }
+        if x.is_nullish() { return rt.new_object() }
+        return rt.to_object(x)?
+    }
+    if id == 2 { return object_string(mut rt, this)? }
+    if id == 10 { return Value.bool(rt.same_value(x, y)) }
+    if id == 14 {
+        if !x.is_object() && !x.is_null() { fail rt.type_error("Invalid prototype") }
+        let o = rt.new_object_with(x, CLASS_OBJECT, 0)
+        if !y.is_undefined() { define_properties(mut rt, o, y)? }
+        return o
+    }
+    if id == 25 {
+        let entries = rt.iterate(x)?
+        let result = rt.new_object()
+        while rt.step(entries)? is .Some(pair) {
+            try {
+                if !pair.is_object() { fail rt.type_error("Expected entry object") }
+                let name = rt.get(pair, Key.index(0))?
+                let value = rt.get(pair, Key.index(1))?
+                let key = rt.to_key(name)?
+                rt.define(result, key, value)
+            } catch { Throw { v } => { let _ = try rt.close_iter(entries); fail Throw { v } } }
+        }
+        return result
+    }
+    if id == 5 && !x.is_object() { return FALSE }
+    if id == 3 || id == 4 {
+        let k = rt.to_key(x)?
+        let o = rt.to_object(this)?
+        let .Some(d) = rt.get_own(o.ix(), k)? else { return FALSE }
+        return Value.bool(id == 3 || d.flags & ENUMERABLE != 0)
+    }
+    if (id == 15 || id == 16) && !x.is_object() { fail rt.type_error("Expected object") }
+    let o = rt.to_object(if id < 10 { this } else { x })?
+    match id {
+        1 => o
+        5 => {
+            let p = x
+            while p.is_object() {
+                p = rt.proto_of(p.ix())?
+                if p == o { return TRUE }
+            }
+            FALSE
+        }
+        6 => rt.invoke(this, js.sym.TO_STRING, [])?
+        7 | 12 => rt.proto_of(o.ix())?
+        8 | 13 => {
+            let proto = if id == 8 { x } else { y }
+            if !proto.is_null() && !proto.is_object() {
+                if id == 8 { return UNDEFINED }
+                fail rt.type_error("Invalid prototype")
+            }
+            let obj = if id == 8 { this } else { x }
+            if obj.is_object() && !rt.set_proto_of(obj.ix(), proto)? { fail rt.type_error("Cannot change prototype") }
+            if id == 8 { UNDEFINED } else { x }
+        }
+        11 | 17 => {
+            let key = rt.to_key(y)?
+            let d = rt.get_own(o.ix(), key)?
+            if id == 11 { return Value.bool(d.is_some()) }
+            if d is .Some(desc) { let seen = web.lazy_global(mut rt, o.ix(), key, desc)? ?? desc; return rt.from_descriptor(seen) }
+            UNDEFINED
+        }
+        15 => {
+            let key = rt.to_key(y)?
+            let arg = rt.arg(a, 2)
+            let d = rt.to_descriptor(arg)?
+            if !rt.define_own(o.ix(), key, d)? { fail rt.type_error("Cannot redefine property") }
+            o
+        }
+        16 => { define_properties(mut rt, o, y)?; o }
+        19 => {
+            let plain_target = plain_assign_target(rt, o)
+            for i in 1u32..a.argc {
+                let v = rt.arg(a, i)
+                if v.is_nullish() { continue }
+                let source = rt.to_object(v)?
+                if plain_target && source != o {
+                    let at = source.ix()
+                    let shape = rt.shape_of(at)
+                    let s = rt.shapes[shape]
+                    if s.class == CLASS_OBJECT && rt.heap[at] & HF_LAZY == 0 && s.flags & SF_INDEXES == 0 && rt.elems(at) == 0 {
+                        let slow = false
+                        let has_symbols = false
+                        for j in 0u32..s.count {
+                            let p = rt.tables[s.table].props[j]
+                            if p.key == 0 || p.flags & ENUMERABLE == 0 { continue }
+                            if p.flags & ACCESSOR != 0 || p.key == js.sym.PROTO.bits { slow = true; break }
+                            let k = Key { bits: p.key }
+                            if k.is_symbol() && rt.heap[k.ix()] & HF_PRIVATE == 0 { has_symbols = true }
+                        }
+                        if !slow {
+                            for j in 0u32..s.count {
+                                let p = rt.tables[s.table].props[j]
+                                if p.key == 0 || p.flags & ENUMERABLE == 0 { continue }
+                                let k = Key { bits: p.key }
+                                if !k.is_string() { continue }
+                                let item = rt.val(rt.slot_at(at, shape, p.slot))
+                                rt.set(o, k, item)?
+                            }
+                            if has_symbols {
+                                for j in 0u32..s.count {
+                                    let p = rt.tables[s.table].props[j]
+                                    if p.key == 0 || p.flags & ENUMERABLE == 0 { continue }
+                                    let k = Key { bits: p.key }
+                                    if !k.is_symbol() || rt.heap[k.ix()] & HF_PRIVATE != 0 { continue }
+                                    let item = rt.val(rt.slot_at(at, shape, p.slot))
+                                    rt.set(o, k, item)?
+                                }
+                            }
+                            continue
+                        }
+                    }
+                }
+                for k in rt.own_keys(source.ix())? {
+                    if rt.get_own(source.ix(), k)? is .Some(d) && d.flags & ENUMERABLE != 0 {
+                        let item = rt.get(source, k)?
+                        rt.set(o, k, item)?
+                    }
+                }
+                if plain_target { plain_target = plain_assign_target(rt, o) }
+            }
+            o
+        }
+        _ => object_list(mut rt, o, id)?
+    }
+}
+
+/// True when `o` is a plain object whose own and inherited named properties cannot run JS setters
+/// during `Object.assign` (excluding `Object.prototype.__proto__`, which callers guard separately).
+priv fn plain_assign_target(rt: Runtime, o: Value) -> bool {
+    let at = o.ix()
+    let obj_proto = rt.proto(P_OBJECT).ix()
+    for _ in 0..8 {
+        if at == 0 { return true }
+        if rt.kind_of(at) != CLASS_OBJECT || rt.heap[at] & HF_LAZY != 0 { return false }
+        let s = rt.shapes[rt.shape_of(at)]
+        for i in 0u32..s.count {
+            let p = rt.tables[s.table].props[i]
+            if p.key != 0 && p.flags & ACCESSOR != 0 {
+                if !(at == obj_proto && p.key == js.sym.PROTO.bits) { return false }
+            }
+        }
+        at = s.proto
+    }
+    false
+}
+
+priv fn object_string(mut rt: Runtime, this: Value) -> Value fails { Throw } {
+    if this.is_null() { return rt.str("[object Null]") }
+    if this.is_undefined() { return rt.str("[object Undefined]") }
+    let o = rt.to_object(this)?
+    let array = rt.is_array(o)?
+    let tag = rt.get(o, js.sym.AT_TO_STRING_TAG)?
+    if tag.is_string() {
+        let start = rt.str("[object ")
+        let left = rt.concat(start, tag)?
+        return rt.concat(left, rt.str_unit(93))?
+    }
+    let name = if array { "Array" } else if rt.is_callable(o) { "Function" } else { match rt.class_of(o) {
+        CLASS_STRING => "String"
+        CLASS_BOOLEAN => "Boolean"
+        CLASS_NUMBER => "Number"
+        CLASS_ARGUMENTS | CLASS_PLAIN_ARGUMENTS => "Arguments"
+        CLASS_REGEXP => "RegExp"
+        CLASS_DATE => "Date"
+        CLASS_ERROR => "Error"
+        _ => "Object"
+    } }
+    rt.str("[object $name]")
+}
+
+priv fn object_list(mut rt: Runtime, o: Value, id: u32) -> Value fails { Throw } {
+    if id == 20 || id == 21 || id == 22 {
+        let at = o.ix()
+        let shape = rt.shape_of(at)
+        let s = rt.shapes[shape]
+        if s.class == CLASS_OBJECT && rt.heap[at] & HF_LAZY == 0 && s.flags & SF_INDEXES == 0 && rt.elems(at) == 0 {
+            let count: u32 = 0
+            let has_accessor = false
+            for i in 0u32..s.count {
+                let p = rt.tables[s.table].props[i]
+                let k = Key { bits: p.key }
+                if k.is_string() && p.flags & ENUMERABLE != 0 {
+                    if id != 20 && p.flags & ACCESSOR != 0 { has_accessor = true; break }
+                    count += 1
+                }
+            }
+            if !has_accessor {
+                let result = rt.new_array_sized(count)
+                if count > 0 {
+                    let list = rt.elems(result.ix())
+                    if list == 0 {
+                        list = rt.new_list(count)
+                        rt.heap[result.ix() + 1] = list.to_u64()
+                    }
+                    let out_i: u32 = 0
+                    for i in 0u32..s.count {
+                        let p = rt.tables[s.table].props[i]
+                        let k = Key { bits: p.key }
+                        if !k.is_string() || p.flags & ENUMERABLE == 0 { continue }
+                        let v = if id == 20 {
+                            Value { bits: p.key }
+                        } else if id == 21 {
+                            rt.val(rt.slot_at(at, shape, p.slot))
+                        } else {
+                            rt.new_array([Value { bits: p.key }, rt.val(rt.slot_at(at, shape, p.slot))])
+                        }
+                        rt.list_set(list, out_i, v)
+                        out_i += 1
+                    }
+                }
+                return result
+            }
+        }
+    }
+    let result = if id == 18 { rt.new_object() } else { rt.new_array([]) }
+    for k in rt.own_keys(o.ix())? {
+        if id != 18 && k.is_symbol() != (id == 24) { continue }
+        let name = rt.key_value(k)
+        if id == 23 || id == 24 { rt.array_push(result, name); continue }
+        let .Some(d) = rt.get_own(o.ix(), k)? else { continue }
+        if id == 18 {
+            let v = rt.from_descriptor(d)
+            rt.define(result, k, v)
+        } else if d.flags & ENUMERABLE != 0 {
+            let v = if id == 20 { name } else { rt.get(o, k)? }
+            if id == 22 { v = rt.new_array([name, v]) }
+            rt.array_push(result, v)
+        }
+    }
+    result
+}
+
+pub fn Runtime.from_descriptor(mut rt: Runtime, d: Desc) -> Value {
+    let o = rt.new_object()
+    if d.flags & HAS_VALUE != 0 { rt.define(o, js.sym.VALUE, d.value) }
+    if d.flags & HAS_WRITABLE != 0 { rt.define(o, js.sym.WRITABLE, Value.bool(d.flags & WRITABLE != 0)) }
+    if d.flags & HAS_GET != 0 { rt.define(o, js.sym.GET, d.get) }
+    if d.flags & HAS_SET != 0 { rt.define(o, js.sym.SET, d.set) }
+    if d.flags & HAS_ENUMERABLE != 0 { rt.define(o, js.sym.ENUMERABLE, Value.bool(d.flags & ENUMERABLE != 0)) }
+    if d.flags & HAS_CONFIGURABLE != 0 { rt.define(o, js.sym.CONFIGURABLE, Value.bool(d.flags & CONFIGURABLE != 0)) }
+    o
+}
+
+pub fn Runtime.to_descriptor(mut rt: Runtime, o: Value) -> Desc fails { Throw } {
+    if !o.is_object() { fail rt.type_error("Property description must be an object") }
+    let d = Desc { value: UNDEFINED, get: UNDEFINED, set: UNDEFINED, flags: 0 }
+    for k in [js.sym.ENUMERABLE, js.sym.CONFIGURABLE, js.sym.VALUE, js.sym.WRITABLE, js.sym.GET, js.sym.SET] {
+        if !rt.has(o, k)? { continue }
+        let v = rt.get(o, k)?
+        if k == js.sym.VALUE { d.flags |= HAS_VALUE; d.value = v }
+        else if k == js.sym.GET || k == js.sym.SET {
+            if !v.is_undefined() && !rt.is_callable(v) { fail rt.type_error("Invalid getter or setter") }
+            if k == js.sym.GET { d.flags |= HAS_GET; d.get = v } else { d.flags |= HAS_SET; d.set = v }
+        } else {
+            let flag = if k == js.sym.WRITABLE { WRITABLE } else if k == js.sym.ENUMERABLE { ENUMERABLE } else { CONFIGURABLE }
+            d.flags |= if flag == WRITABLE { HAS_WRITABLE } else if flag == ENUMERABLE { HAS_ENUMERABLE } else { HAS_CONFIGURABLE }
+            if rt.truthy(v) { d.flags |= flag }
+        }
+    }
+    if d.is_data() && d.is_accessor() { fail rt.type_error("Mixed descriptor") }
+    d
+}
+
+priv fn define_properties(mut rt: Runtime, o: Value, properties: Value) fails { Throw } {
+    let props = rt.to_object(properties)?
+    let entries: Vec<(Key, Desc)> = []
+    for k in rt.own_keys(props.ix())? {
+        if rt.get_own(props.ix(), k)? is .Some(d) && d.flags & ENUMERABLE != 0 {
+            let v = rt.get(props, k)?
+            entries.push((k, rt.to_descriptor(v)?))
+        }
+    }
+    for pair in entries {
+        if !rt.define_own(o.ix(), pair.0, pair.1)? { fail rt.type_error("Cannot define property") }
+    }
+}
+
+priv fn integrity(mut rt: Runtime, id: u32, o: Value) -> Value fails { Throw } {
+    let query = id >= 29
+    if !o.is_object() { return if query { Value.bool(id != 29) } else { o } }
+    if query {
+        let extensible = rt.is_extensible(o.ix())?
+        if id == 29 { return Value.bool(extensible) }
+        if extensible { return FALSE }
+    } else {
+        if !rt.prevent_extensions(o.ix())? { fail rt.type_error("Cannot prevent extensions") }
+        if id == 26 { return o }
+    }
+    let freeze = id == 28 || id == 31
+    for key in rt.own_keys(o.ix())? {
+        let .Some(d) = rt.get_own(o.ix(), key)? else { continue }
+        let lock = freeze && !d.is_accessor()
+        if query {
+            if d.flags & CONFIGURABLE != 0 || (lock && d.flags & WRITABLE != 0) { return FALSE }
+        } else {
+            let flags = HAS_CONFIGURABLE | (if lock { HAS_WRITABLE } else { 0 })
+            let desc = Desc { flags, value: UNDEFINED, get: UNDEFINED, set: UNDEFINED }
+            if !rt.define_own(o.ix(), key, desc)? { fail rt.type_error("Cannot lock property") }
+        }
+    }
+    if query { TRUE } else { o }
+}
+
+priv fn function_builtin(mut rt: Runtime, id: u32, a: Args, this: Value, x: Value, y: Value) -> Value fails { Throw } {
+    if id >= 33 && id <= 36 && !rt.is_callable(this) { fail rt.type_error("Not callable") }
+    match id {
+        32 => dynamic_function(mut rt, P_FUNCTION, a)?
+        33 => {
+            let args = rt.stack.slice(a.base.to_u64() + (if a.argc > 0 { 1 } else { 0 }), (a.base + a.argc).to_u64())
+            rt.call_open(this, x, args)?
+        }
+        34 => {
+            if y.is_nullish() { return rt.call_open(this, x, [])? }
+            if !y.is_object() { fail rt.type_error("Invalid arguments list") }
+            // Getters of a list that isn't an array make values nobody else holds until the call.
+            rt.no_gc += 1
+            let list = try elements(mut rt, y)
+            rt.no_gc -= 1
+            let args = list?
+            rt.call_open(this, x, args)?
+        }
+        35 => {
+            let p = rt.proto_of(this.ix())?
+            let bound = rt.new_object_with(p, CLASS_BOUND, 3)
+            let args = rt.new_array([])
+            for i in 1u32..a.argc {
+                let v = rt.arg(a, i)
+                rt.array_push(args, v)
+            }
+            rt.set_hidden(bound, 0, this)
+            rt.set_hidden(bound, 1, x)
+            rt.set_hidden(bound, 2, args)
+            let len = if rt.get_own(this.ix(), js.sym.LENGTH)?.is_some() { rt.get(this, js.sym.LENGTH)? } else { UNDEFINED }
+            let n = if len.is_number() { js.num.to_integer(len.as_num()) - rt.array_len(args.ix()).to_f64() } else { 0.0 }
+            rt.define_flags(bound, js.sym.LENGTH, Value.num(if n > 0.0 { n } else { 0.0 }), CONFIGURABLE)
+            let name = rt.get(this, js.sym.NAME)?
+            let prefix = rt.str("bound ")
+            let full = if name.is_string() { rt.concat(prefix, name)? } else { prefix }
+            rt.define_flags(bound, js.sym.NAME, full, CONFIGURABLE)
+            bound
+        }
+        36 => {
+            if rt.class_of(this) == CLASS_FUNCTION {
+                let info = rt.funcs[rt.hidden(this, 0).ix()]
+                return class_source(mut rt, info)
+            }
+            if default_class(rt, this) is .Some(at) {
+                let c = rt.units[at.0].tree.classes[at.1]
+                let text = rt.units[at.0].tree.source.slice(c.from.to_u64(), c.to.to_u64())
+                return rt.str_wtf8(text)
+            }
+            let name = if rt.class_of(this) == CLASS_NATIVE { rt.to_utf8(rt.hidden(this, 1)) } else { "" }
+            for c in name.chars() {
+                if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+                    return rt.str("function () { [native code] }")
+                }
+            }
+            rt.str("function $name() { [native code] }")
+        }
+        37 => ordinary_instance(mut rt, this, x)?
+        38 => { fail rt.type_error("Restricted function property") }
+        40 => {
+            let value = Value.bool(rt.truthy(x))
+            if rt.new_target.is_undefined() { return value }
+            let proto = rt.proto_from_new_target(P_BOOLEAN)?
+            let o = rt.new_object_with(proto, CLASS_BOOLEAN, 1)
+            rt.set_hidden(o, 0, value)
+            o
+        }
+        41 | 42 => {
+            let v = if rt.class_of(this) == CLASS_BOOLEAN { rt.hidden(this, 0) } else { this }
+            if !v.is_bool() { fail rt.type_error("Not a Boolean") }
+            if id == 41 { v } else { rt.to_string(v)? }
+        }
+        43 => {
+            if !this.is_object() { fail rt.type_error("Invalid Error receiver") }
+            let name = rt.get(this, js.sym.NAME)?
+            let left = if name.is_undefined() { rt.str("Error") } else { rt.to_string(name)? }
+            let message = rt.get(this, js.sym.MESSAGE)?
+            let right = if message.is_undefined() { EMPTY_STRING } else { rt.to_string(message)? }
+            if rt.str_len(left) == 0 { return right }
+            if rt.str_len(right) == 0 { return left }
+            let sep = rt.str(": ")
+            let prefix = rt.concat(left, sep)?
+            rt.concat(prefix, right)?
+        }
+        _ => {
+            let code = web.eval_code(mut rt, x)?
+            if !code.is_string() { return code }
+            let s = rt.to_wtf8(code)
+            let env = rt.realms[rt.realm].lexical
+            may_eval(mut rt)?
+            evaluate_string(mut rt, s, env, rt.global(), js.parse.Options {})?
+        }
+    }
+}

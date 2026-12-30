@@ -1,0 +1,249 @@
+/// One unit of work and its answer, as plain data. The command line builds a `Job` from flags, the
+/// service from a request body, and `app.render` runs either. Both cross a pipe to a worker process
+/// as one frame: see `Job.encode` and `Output.encode`.
+namespace app
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum What { Screenshot, Markdown, Html, Text, Links, Metadata, Extract, Evaluate, Pdf, Tables, Render }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ImageFormat { Png, Jpeg }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Until { Settled, SettledVirtual, Load, DomReady, NetworkIdle, NetworkIdle2 }
+
+@derive(std.Json)
+pub struct Pair { pub name: str, pub value: str }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClipRect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// Done in order after the wait conditions hold and before the output is made.
+@derive(std.Json)
+pub enum Action {
+    Click { selector: str }
+    Type { selector: str, text: str }
+    Fill { selector: str, value: str }
+    Press { key: str }
+    Select { selector: str, value: str }
+    Check { selector: str, checked: bool }
+    Hover { selector: str }
+    Scroll { selector: str, x: f64, y: f64 }
+    WaitFor { selector: str }
+    WaitFunction { source: str }
+    Delay { ms: u64 }
+    Evaluate { source: str }
+}
+
+@derive(std.Json)
+pub struct Job {
+    pub what: What = .Screenshot
+    pub url: str = ""
+    /// Render this HTML instead of fetching `url`, which then only names the document.
+    pub html: Option<str> = .None
+    /// How deep scripts may nest through natives (`web.PageOptions.native_depth`). This much fits an unoptimized
+    /// build too, which is what tests are; the program gives its own jobs `NATIVE_DEPTH`.
+    pub native_depth: u32 = 92
+
+    pub until: Until = .Settled
+    /// Also wait for an element to match, an expression to be truthy, and a fixed time, in that order.
+    pub wait_selector: str = ""
+    pub wait_function: str = ""
+    pub delay_ms: u64 = 0
+    /// Page time to let pass after loading, without waiting for it. 0 for none.
+    pub advance_ms: u64 = 0
+    /// For the whole job. What has loaded when `until` runs out of time is still rendered; a missing
+    /// document, selector or function is a failure.
+    pub timeout_ms: u64 = 30_000
+    pub settle_ms: u64 = 5000
+    pub actions: Vec<Action> = []
+    pub outputs: Vec<What> = []
+
+    pub width: u32 = 1280
+    pub height: u32 = 720
+    pub scale: f64 = 1.0
+    pub dark: bool = false
+    pub reduced_motion: bool = false
+    /// Opt in only for a known RGB stripe output. Default screenshots are grayscale.
+    pub lcd_text: bool = false
+    /// Optional installed family for the generic monospace preference.
+    pub fixed_font: str = ""
+    pub print_media: bool = false
+    pub scripts: bool = true
+
+    pub format: ImageFormat = .Png
+    /// JPEG quality, 1 to 100.
+    pub quality: u32 = 80
+    pub full_page: bool = false
+    /// Screenshot only this element, or read only it for Markdown, HTML and text.
+    pub selector: str = ""
+    /// Page coordinates in CSS px.
+    pub clip: Option<ClipRect> = .None
+    pub transparent: bool = false
+    /// Animations in a screenshot: `run` as they are, `finish` at their end, `freeze` at their start.
+    pub animations: str = "finish"
+
+    /// PDF: CSS lengths, named paper sizes and one-based page ranges.
+    pub paper: str = "letter"
+    pub margin: str = "28pt"
+    pub landscape: bool = false
+    pub print_background: bool = false
+    pub header_footer: bool = false
+    pub tagged_pdf: bool = false
+    pub page_ranges: str = ""
+
+    pub csv: bool = false
+    pub main_only: bool = false
+    pub prefer_markdown: bool = false
+    pub links: bool = true
+    pub images: bool = true
+
+    /// `Evaluate`: JavaScript whose value comes back as JSON.
+    pub source: str = ""
+    /// `Extract`: the specification `extract.select` takes, as JSON.
+    pub spec: str = ""
+
+    pub user_agent: str = ""
+    pub accept_language: str = ""
+    pub headers: Vec<Pair> = []
+    /// `value` is a `Set-Cookie` line and `name` the URL it belongs to, "" for the job's own URL.
+    pub cookies: Vec<Pair> = []
+    /// Private worker protocol. Some requests a fresh snapshot after rendering.
+    pub session_jar: Option<Vec<net.Cookie>> = .None
+    pub session_cache: str = ""
+    /// Supervisor tickets only. Neither accepted from nor exposed to clients.
+    pub previous_ticket: u64 = 0
+    pub session_ticket: u64 = 0
+    /// `scheme://user:password@host:port`, with http, https, socks5 or socks5h.
+    pub proxy: str = ""
+    pub no_proxy: Vec<str> = []
+    /// Read `no_proxy` by Chrome's bypass rules, which also skip the proxy for loopback hosts.
+    pub browser_proxy: bool = false
+    pub host_rules: str = ""
+    pub insecure: bool = false
+    pub allow_private: bool = true
+    pub allow_file: bool = true
+    /// The only origins the page may contact, in the form `exact_origin` gives. Empty for all.
+    pub allow_origins: Vec<str> = []
+    pub http2: bool = true
+    /// Request types not to load: "image", "font", "style", "script", "media".
+    pub block: Vec<str> = []
+    pub block_hosts: Vec<str> = []
+
+    /// The page's date in Unix milliseconds and the seed of its randomness, for runs that must repeat.
+    pub clock_ms: f64 = 0.0
+    pub seed: str = ""
+    /// Time zone for Date and Intl. UTC and numeric offsets always work; named IANA zones need host zoneinfo. Empty uses TZ, then UTC.
+    pub timezone: str = ""
+
+    /// Fill `Output.timings`.
+    pub timings: bool = false
+}
+
+/// Why a job failed, so a caller can choose an exit status or an HTTP status without reading text.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FailKind {
+    None, BadJob, BadUrl, Dns, Connect, Tls, Proxy, Protocol, Timeout, TooLarge, TooManyRedirects, Blocked, NotFound
+    NoSuchElement, Script, Unsupported, Internal
+}
+
+@derive(std.Json)
+pub struct Timing { pub stage: str, pub us: u64 }
+
+pub struct Output {
+    pub fail: FailKind = .None
+    /// "" unless `fail` is set.
+    pub message: str = ""
+    pub content_type: str = ""
+    pub body: Vec<u8> = []
+    /// Where the document came from after redirects, its HTTP status (0 when it has none) and title.
+    pub url: str = ""
+    pub status: u32 = 0
+    pub title: str = ""
+    /// Of an image, in device pixels.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// Script errors, failed requests and other things worth telling a person, one per line.
+    pub notes: Vec<str> = []
+    /// Trusted renderer observation, separate from arbitrary page notes.
+    pub pending_requests: u32 = 0
+    pub timings: Vec<Timing> = []
+    /// Only returned to the supervising process; never part of API results.
+    pub session_jar: Option<Vec<net.Cookie>> = .None
+    pub session_cache: str = ""
+}
+
+/// Everything in an `Output` but the body, which follows it as raw bytes.
+@derive(std.Json)
+priv struct OutputHead {
+    fail: FailKind
+    message: str
+    content_type: str
+    url: str
+    status: u32
+    title: str
+    width: u32
+    height: u32
+    notes: Vec<str>
+    pending_requests: u32
+    timings: Vec<Timing>
+    session_jar: Option<Vec<net.Cookie>> = .None
+    session_cache: str = ""
+}
+
+pub struct BadFrame {}
+
+pub fn Output.failed(kind: FailKind, message: str) -> Output { Output { fail: kind, message: base.own(message) } }
+
+pub fn Output.ok(o: Output) -> bool { o.fail is .None }
+
+/// The job as JSON. A frame on a pipe is its length as a little-endian `u32`, then this.
+pub fn Job.encode(j: Job) -> str { std.json.encode<Job>(j) }
+
+pub fn Job.decode(text: str) -> Job fails { BadFrame } {
+    std.json.decode<Job>(text) catch { std.json.Bad { .. } => fail BadFrame {} }
+}
+
+/// A little-endian `u32` head length, the head as JSON, then the body to the end of the frame.
+/// Whoever writes it to a pipe puts the whole frame's length in front.
+pub fn Output.encode(o: Output) -> Vec<u8> {
+    let head = output_head(o)
+    let b = std.bytes.Bytes.with_capacity(4 + head.len() + o.body.len())
+    b.push_u32_le(head.len().to_u32())
+    b.push_str(head)
+    b.push_bytes(o.body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// What people read about a job. A script can throw or set a title of a hundred megabytes.
+priv fn brief(s: str) -> str {
+    if s.len() <= 65_536 { return s.clone() }
+    let end: u64 = 65_536
+    while !s.is_char_boundary(end) { end -= 1 }
+    "${s[..end]}… (${s.len()} bytes)"
+}
+
+priv fn output_head(o: Output) -> str {
+    std.json.encode<OutputHead>(OutputHead {
+        fail: o.fail, message: brief(o.message), content_type: o.content_type.clone(), url: o.url.clone()
+        status: o.status, title: brief(o.title), width: o.width, height: o.height
+        notes: o.notes.map({ s => brief(s) }), pending_requests: o.pending_requests, timings: o.timings.clone(), session_jar: o.session_jar.clone(), session_cache: o.session_cache.clone()
+    })
+}
+
+pub fn Output.decode(frame: [u8]) -> Output fails { BadFrame } {
+    if frame.len() < 4 { fail BadFrame {} }
+    let n = frame[0].to_u64() | (frame[1].to_u64() << 8) | (frame[2].to_u64() << 16) | (frame[3].to_u64() << 24)
+    if n > frame.len() - 4 { fail BadFrame {} }
+    let text = std.text.from_utf8_slice(frame[4..4 + n]) catch { std.Malformed { .. } => fail BadFrame {} }
+    let h = std.json.decode<OutputHead>(text) catch { std.json.Bad { .. } => fail BadFrame {} }
+    let body = std.slice.to_vec(frame[4 + n..])
+    let OutputHead { fail: kind, message, content_type, url, status, title, width, height, notes, pending_requests, timings, session_jar, session_cache } = move h
+    Output { fail: kind, message, content_type, body, url, status, title, width, height, notes, pending_requests, timings, session_jar, session_cache }
+}
+
+/// Canonical wording for the renderer-owned pending-request count.
+pub fn pending_request_note(count: u32) -> str {
+    if count == 0 { return "" }
+    "returned with $count request${if count == 1 { "" } else { "s" }} pending"
+}

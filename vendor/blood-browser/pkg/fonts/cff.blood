@@ -1,0 +1,359 @@
+/// CFF and CFF2. Offsets in DICTs are relative to the table, except local subrs
+/// (relative to their Private DICT); INDEX offsets start at one.
+namespace fonts
+
+@derive(Copy)
+priv struct CIndex { n: u64 = 0, pos: u64 = 0, size: u64 = 0, base: u64 = 0, end: u64 = 0 }
+
+priv fn c_offset(d: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..size { v = (v << 8) | rd8(d, at + i).to_u64() }
+    v
+}
+
+priv fn c_index(d: [u8], at: u64, two: bool) -> CIndex {
+    let n = if two { off32(d, at) } else { off16(d, at) }
+    let h = at + (if two { 4 } else { 2 })
+    if n == 0 { return CIndex { end: h } }
+    let size = rd8(d, h).to_u64()
+    if size < 1 || size > 4 || h + 1 + (n + 1) * size > d.len() { return CIndex {} }
+    let base = h + (n + 1) * size
+    let end = base + c_offset(d, h + 1 + n * size, size)
+    if end > d.len() { return CIndex {} }
+    CIndex { n, pos: h + 1, size, base, end }
+}
+
+priv fn c_entry(d: [u8], ix: CIndex, i: u64) -> Tab {
+    if i >= ix.n { return Tab {} }
+    let p = ix.pos + i * ix.size
+    let a = ix.base + c_offset(d, p, ix.size)
+    let b = ix.base + c_offset(d, p + ix.size, ix.size)
+    if b <= a || b > ix.end { return Tab {} }
+    Tab { at: a, len: b - a }
+}
+
+@derive(Copy)
+priv struct CDict {
+    chars: u64 = 0, private_at: u64 = 0, private_len: u64 = 0, subrs: u64 = 0
+    fdarray: u64 = 0, select: u64 = 0, store: u64 = 0, vs: u32 = 0
+}
+
+priv fn c_number(d: [u8], op: u32, mut p: u64) -> f32 {
+    if op == 28 { p += 2; return rdi16(d, p - 2).to_f32() }
+    if op == 29 { p += 4; return rd32(d, p - 4).to_i32().to_f32() }
+    if op == 255 { p += 4; return rd_fixed(d, p - 4) }
+    if op < 247 { return (op.to_i32() - 139).to_f32() }
+    p += 1
+    let v = ((op - 247) % 4) * 256 + rd8(d, p - 1) + 108
+    if op < 251 { v.to_f32() } else { 0.0 - v.to_f32() }
+}
+
+/// An offset or size. Not by way of `c_number`: an f32 is exact only up to 2^24, and CJK fonts are bigger.
+priv fn c_whole(d: [u8], op: u32, mut p: u64) -> u64 {
+    if op == 29 { p += 4; return rd32(d, p - 4).to_u64() }
+    let v = c_number(d, op, mut p)
+    if v > 0.0 { v.to_u32().to_u64() } else { 0 }
+}
+
+priv fn c_dict(d: [u8], tab: Tab) -> CDict {
+    let out = CDict {}
+    let p = tab.at
+    let stop = p + std.num.min(tab.len, 65536)
+    let a: u64 = 0
+    let b: u64 = 0
+    while p < stop {
+        let op = rd8(d, p)
+        p += 1
+        if op == 30 {
+            // Real operands (blue zones, matrices) aren't offsets.
+            while p < stop {
+                let x = rd8(d, p)
+                p += 1
+                if x >> 4 == 15 || (x & 15) == 15 { break }
+            }
+            continue
+        }
+        if op >= 32 || op == 28 || op == 29 {
+            a = b
+            b = c_whole(d, op, mut p)
+            continue
+        }
+        if op == 12 { op = 1200 + rd8(d, p); p += 1 }
+        match op {
+            17 => { out.chars = b }
+            18 => { out.private_len = a; out.private_at = b }
+            19 => { out.subrs = b }
+            22 => { out.vs = b.to_u32() }
+            24 => { out.store = b }
+            1236 => { out.fdarray = b }
+            1237 => { out.select = b }
+            _ => {}
+        }
+        a = 0
+        b = 0
+    }
+    out
+}
+
+priv fn fd_index(d: [u8], a: u64, g: u32) -> u64 {
+    let kind = rd8(d, a)
+    if a == 0 { return 0 }
+    if kind == 0 { return rd8(d, a + 1 + g.to_u64()).to_u64() }
+    let wide = kind == 4
+    let lo: u64 = 0
+    let hi = if wide { off32(d, a + 1) } else { off16(d, a + 1) }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = a + (if wide { 5 + mid * 6 } else { 3 + mid * 3 })
+        let first = if wide { rd32(d, r) } else { rd16(d, r) }
+        let next = if wide { rd32(d, r + 6) } else { rd16(d, r + 3) }
+        if g < first { hi = mid } else if g >= next { lo = mid + 1 }
+        else { return if wide { off16(d, r + 4) } else { rd8(d, r + 2).to_u64() } }
+    }
+    0
+}
+
+priv struct Pen {
+    global: CIndex, local: CIndex, store: u64, vs: u32, k: f32
+    x: f32 = 0.0, y: f32 = 0.0, open: bool = false, stems: u64 = 0
+    stack: Vec<f32> = [], transient: Vec<f32> = [], fuel: u64 = 65536
+    hint: Hinter = Hinter {}
+}
+
+/// The point where a drawing operator goes, in ems: fitted to pixels when there is a hinter.
+priv fn Pen.at(mut s: Pen, x: f32, y: f32) -> (f32, f32) { if s.hint.on { hint_point(mut s.hint, x, y) } else { (x * s.k, y * s.k) } }
+
+/// Horizontal stems, before the vertical ones and after a width that only comes with the first operator.
+priv fn Pen.hold(mut s: Pen) {
+    let i = s.stack.len() % 2
+    let at: f32 = 0.0
+    while i + 1 < s.stack.len() {
+        let min = at + s.stack[i]
+        at = min + s.stack[i + 1]
+        s.hint.stems.push(Stem { min: to_fixed(min), max: to_fixed(at) })
+        i += 2
+    }
+}
+
+/// `size`: pixels per em to fit the outline to, 0 to leave it as it is.
+priv fn cff_outline(file: [u8], f: Font, g: u32, k: f32, size: f32, mut out: raster.Path) {
+    if g >= f.n_glyphs { return }
+    let two = has(f.tabs.cff2)
+    let t = if two { f.tabs.cff2 } else { f.tabs.cff }
+    if !has(t) { return }
+    let d = file[t.at..t.at + t.len]
+    let h = rd8(d, 2).to_u64()
+    let top = Tab { at: h, len: off16(d, 3) }
+    let global = h + top.len
+    if !two {
+        let names = c_index(d, h, false)
+        let dicts = c_index(d, names.end, false)
+        top = c_entry(d, dicts, 0)
+        global = c_index(d, dicts.end, false).end
+    }
+    let dict = c_dict(d, top)
+    if dict.chars == 0 { return }
+    let chars = c_entry(d, c_index(d, dict.chars, two), g.to_u64())
+    let fd = dict
+    if dict.fdarray != 0 {
+        fd = c_dict(d, c_entry(d, c_index(d, dict.fdarray, two), fd_index(d, dict.select, g)))
+    }
+    let priv_dict = c_dict(d, Tab { at: fd.private_at, len: fd.private_len })
+    let local = if priv_dict.subrs == 0 { CIndex {} } else { c_index(d, fd.private_at + priv_dict.subrs, two) }
+    let pen = Pen { global: c_index(d, global, two), local, store: dict.store + 2, vs: priv_dict.vs, k }
+    if size > 0.0 { pen.hint = new_hinter(c_blues(d, Tab { at: fd.private_at, len: fd.private_len }), f.upem, size) }
+    let _ = char_string(d, f, chars, 0, mut pen, mut out)
+    if pen.open { out.close() }
+}
+
+priv fn c_line(mut s: Pen, mut out: raster.Path, x: f32, y: f32) {
+    s.x += x
+    s.y += y
+    let p = s.at(s.x, s.y)
+    out.line_to(p.0, p.1)
+}
+
+priv fn c_curve(mut s: Pen, mut out: raster.Path, x: f32, y: f32, u: f32, v: f32, a: f32, b: f32) {
+    let x1 = s.x + x
+    let y1 = s.y + y
+    let x2 = x1 + u
+    let y2 = y1 + v
+    s.x = x2 + a
+    s.y = y2 + b
+    let p = s.at(x1, y1)
+    let q = s.at(x2, y2)
+    let r = s.at(s.x, s.y)
+    out.cubic_to(p.0, p.1, q.0, q.1, r.0, r.1)
+}
+
+priv fn c_draw(op: u32, v: [f32], mut s: Pen, mut out: raster.Path) {
+    let n = v.len()
+    let i: u64 = 0
+    if op == 4 || op == 21 || op == 22 {
+        if n == 0 || (op == 21 && n < 2) { return }
+        if s.open { out.close() }
+        s.open = true
+        if op == 21 { s.x += v[n - 2] }
+        if op == 22 { s.x += v[n - 1] } else { s.y += v[n - 1] }
+        let p = s.at(s.x, s.y)
+        out.move_to(p.0, p.1)
+    } else if op == 5 || op == 8 || op == 24 || op == 25 {
+        while i + 2 <= n {
+            if op == 5 || (op == 25 && n - i > 6) || (op == 24 && n - i == 2) {
+                c_line(mut s, mut out, v[i], v[i + 1])
+                i += 2
+            } else if i + 6 <= n {
+                c_curve(mut s, mut out, v[i], v[i + 1], v[i + 2], v[i + 3], v[i + 4], v[i + 5])
+                i += 6
+            } else { break }
+        }
+    } else if op == 6 || op == 7 {
+        let hor = op == 6
+        for x in v {
+            if hor { c_line(mut s, mut out, x, 0.0) } else { c_line(mut s, mut out, 0.0, x) }
+            hor = !hor
+        }
+    } else if op == 26 || op == 27 || op == 30 || op == 31 {
+        let hor = op == 27 || op == 31
+        let flip = op >= 30
+        let first: f32 = 0.0
+        if !flip && n % 2 == 1 { first = v[0]; i = 1 }
+        while i + 4 <= n {
+            let last: f32 = if flip && n - i == 5 { v[i + 4] } else { 0.0 }
+            let a = if hor == flip { last } else { v[i + 3] }
+            let b = if hor == flip { v[i + 3] } else { last }
+            c_curve(mut s, mut out, if hor { v[i] } else { first }, if hor { first } else { v[i] }, v[i + 1], v[i + 2], a, b)
+            first = 0.0
+            if flip { hor = !hor }
+            i += 4
+        }
+    } else if op == 1234 && n >= 7 {
+        c_curve(mut s, mut out, v[0], 0.0, v[1], v[2], v[3], 0.0)
+        c_curve(mut s, mut out, v[4], 0.0, v[5], 0.0 - v[2], v[6], 0.0)
+    } else if op == 1236 && n >= 9 {
+        c_curve(mut s, mut out, v[0], v[1], v[2], v[3], v[4], 0.0)
+        c_curve(mut s, mut out, v[5], 0.0, v[6], v[7], v[8], 0.0 - v[1] - v[3] - v[7])
+    } else if (op == 1235 && n >= 12) || (op == 1237 && n >= 11) {
+        let x = v[10]
+        let y: f32 = 0.0
+        if op == 1235 { y = v[11] } else {
+            let dx = v[0] + v[2] + v[4] + v[6] + v[8]
+            let dy = v[1] + v[3] + v[5] + v[7] + v[9]
+            if std.f32.abs(dx) > std.f32.abs(dy) { y = 0.0 - dy } else { x = 0.0 - dx; y = v[10] }
+        }
+        c_curve(mut s, mut out, v[0], v[1], v[2], v[3], v[4], v[5])
+        c_curve(mut s, mut out, v[6], v[7], v[8], v[9], x, y)
+    }
+}
+
+priv fn c_blend(d: [u8], f: Font, mut s: Pen) -> bool {
+    let n = (s.stack.pop() ?? 0.0).to_u32().to_u64()
+    let at = variation_data(d, s.store, s.vs)
+    let regions = off16(d, at + 4)
+    if at == 0 || n == 0 || n * (regions + 1) > s.stack.len() { return false }
+    let start = s.stack.len() - n * (regions + 1)
+    for r in 0..regions {
+        let factor = region_factor(d, f, s.store, rd16(d, at + 6 + r * 2))
+        for i in 0..n { s.stack[start + i] += factor * s.stack[start + n + i * regions + r] }
+    }
+    s.stack.truncate(start + n)
+    true
+}
+
+priv fn char_string(d: [u8], f: Font, code: Tab, depth: u32, mut s: Pen, mut out: raster.Path) -> bool {
+    if depth > 10 { return false }
+    let p = code.at
+    while p < code.at + code.len {
+        if s.fuel == 0 || s.stack.len() > 513 { return false }
+        s.fuel -= 1
+        let op = rd8(d, p)
+        p += 1
+        if op >= 32 || op == 28 { s.stack.push(c_number(d, op, mut p)); continue }
+        if op == 12 { op = 1200 + rd8(d, p); p += 1 }
+        if op >= 1200 && op < 1234 { c_stack(op, mut s); continue }
+        if op == 11 { return true }
+        if op == 14 { return false }
+        if op == 10 || op == 29 {
+            let ix = if op == 10 { s.local } else { s.global }
+            let bias: i64 = if ix.n < 1240 { 107 } else if ix.n < 33900 { 1131 } else { 32768 }
+            let sub = (s.stack.pop() ?? -65536.0).to_i32().to_i64() + bias
+            if !char_string(d, f, c_entry(d, ix, sub.to_u64()), depth + 1, mut s, mut out) { return false }
+            continue
+        }
+        if op == 15 { s.vs = (s.stack.pop() ?? 0.0).to_u32(); continue }
+        if op == 16 {
+            if !c_blend(d, f, mut s) { return false }
+            continue
+        }
+        if op == 1 || op == 3 || op == 18 || op == 19 || op == 20 || op == 23 {
+            s.stems += s.stack.len() / 2
+            if s.hint.on && (op == 1 || op == 18) { s.hold() }
+            if op == 19 || op == 20 {
+                let from = p
+                p += (s.stems + 7) / 8
+                if s.hint.on && p <= d.len() {
+                    let mask: Vec<u8> = []
+                    for i in from..p { mask.push(rd8(d, i).to_u8()) }
+                    if op == 20 { hint_group(mut s.hint, mask) } else { s.hint.mask = move mask; s.hint.stale = true }
+                }
+            }
+        } else {
+            let v = std.mem.take(mut s.stack)
+            c_draw(op, v, mut s, mut out)
+            s.stack = move v
+        }
+        s.stack.clear()
+    }
+    true
+}
+
+/// Escaped Type 2 stack operators. Random is deliberately deterministic for repeatable paths.
+priv fn c_stack(op: u32, mut s: Pen) {
+    if op == 1223 { s.stack.push(0.5); return }
+    let b = s.stack.pop() ?? 0.0
+    if op == 1218 { return }
+    if op == 1227 { s.stack.push(b); s.stack.push(b); return }
+    if op == 1229 {
+        let n = s.stack.len()
+        if n == 0 { return }
+        let v = s.stack[n - 1 - std.num.min(b.to_u64(), n - 1)]
+        s.stack.push(v)
+        return
+    }
+    if op == 1221 { s.stack.push(s.transient.get(b.to_u64()) ?? 0.0); return }
+    if op == 1205 { s.stack.push(if b == 0.0 { 1.0 } else { 0.0 }); return }
+    if op == 1209 { s.stack.push(std.f32.abs(b)); return }
+    if op == 1214 { s.stack.push(0.0 - b); return }
+    if op == 1226 { s.stack.push(std.f32.sqrt(std.f32.max(b, 0.0))); return }
+    let a = s.stack.pop() ?? 0.0
+    match op {
+        1203 => s.stack.push(if a != 0.0 && b != 0.0 { 1.0 } else { 0.0 })
+        1204 => s.stack.push(if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 })
+        1210 => s.stack.push(a + b)
+        1211 => s.stack.push(a - b)
+        1212 => { if b != 0.0 { s.stack.push(a / b) } }
+        1215 => s.stack.push(if a == b { 1.0 } else { 0.0 })
+        1220 => {
+            if b >= 0.0 && b < 32.0 {
+                if s.transient.is_empty() { s.transient = zeros(32) }
+                s.transient[b.to_u64()] = a
+            }
+        }
+        1222 => {
+            let y = s.stack.pop() ?? 0.0
+            let x = s.stack.pop() ?? 0.0
+            s.stack.push(if a <= b { x } else { y })
+        }
+        1224 => s.stack.push(a * b)
+        1228 => { s.stack.push(b); s.stack.push(a) }
+        1230 => {
+            let n = a.to_u64()
+            if n == 0 || n > s.stack.len() { return }
+            let start = s.stack.len() - n
+            let shift = (b.to_i32().to_i64() % n.to_i64() + n.to_i64()).to_u64()
+            let v = s.stack.slice(start, s.stack.len())
+            for i in 0..n { s.stack[start + (i + shift) % n] = v[i] }
+        }
+        _ => {}
+    }
+}

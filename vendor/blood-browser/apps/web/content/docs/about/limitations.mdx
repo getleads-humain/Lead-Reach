@@ -1,0 +1,45 @@
+---
+title: Known limitations
+description: Check the result you depend on with your own page and client.
+---
+
+## Rendering and extraction
+
+- JavaScript, DOM APIs, CSS and layout are incomplete. A script can stop
+  before filling the page. A successful command can return a consent
+  screen or HTTP error document.
+- Font availability and line breaks affect positions and PDF pagination.
+  Check narrow and desktop viewports.
+- Layout is limited to 250,000 boxes and 4,000,000 UTF-8 bytes of text.
+  For documents with more than 600,000 nodes, the box limit drops to 100,000.
+  If layout is cut short, PDFs, screenshots and scripts that measure the page
+  can miss content. The command warns on standard error or in `notes` with `--json`.
+- Main-content selection is a heuristic. Extraction can return `null`
+  for a missing value or an invalid selector.
+- Network quiet doesn't freeze animation or populate an infinite list.
+- Video and audio don't play. A video shows its poster, or stays empty.
+- JavaScript runs in an interpreter, without a machine-code compiler. Pages
+  whose scripts work hard take longer than in Chrome.
+
+## Automation
+
+[CDP](/docs/cdp-support) and [WebDriver](/docs/webdriver-support) are
+partial. Some commands acknowledge a request without applying it.
+Verify the effect, such as a file appearing after a download.
+
+[Isolated worlds](/docs/cdp) share a document. A [storage snapshot](/docs/guides/contexts)
+isn't a complete profile. A [HAR](/docs/guides/har) doesn't capture
+live page state.
+
+## Agent and search
+
+The [agent tests](/docs/agent#what-was-tested) used a real model only
+through local llama.cpp and Ollama. [Context.dev](https://link.context.dev/blood) returned public results
+without a key. Hosted model providers and paid search were simulated. A successful tool call doesn't guarantee a correct
+answer. Review actions and scripts before running them.
+
+## Deployment
+
+The HTTP service rejects file URLs. Workers aren't a security boundary.
+Blood is pre-alpha and its TLS is unaudited. Keep listeners private and
+use [test data](/docs/security).

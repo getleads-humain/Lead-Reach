@@ -1,0 +1,18 @@
+namespace css
+
+test "large stacking levels survive CSSOM edits, reparse and computation" {
+    let a = Decls.parse("position:fixed; z-index:2147483645")
+    assert a.set("z-index","2147483646",false)
+    assert a.get("z-index") == "2147483646"
+    assert a.set("color","red",false)
+    let doc = dom.Document.new()
+    let x = doc.create_element("div")
+    doc.append(doc.root,x)
+    doc.set_attr(x,base.atom.STYLE,a.serialize())
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut doc)
+    assert s.pool[s.of_node[x.ix]].z_index == .Some(2147483646)
+    assert computed_text(s,x,.None,"z-index") == "2147483646"
+    assert Decls.parse("z-index:5000000000").get("z-index") == "2147483647"
+    assert Decls.parse("z-index:-5000000000").get("z-index") == "-2147483648"
+}

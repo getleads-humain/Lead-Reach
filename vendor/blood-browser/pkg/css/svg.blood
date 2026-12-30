@@ -1,0 +1,119 @@
+namespace css
+
+/// SVG 2 presentation attributes enter the author cascade before selectors.
+/// Keep attribute names case-sensitive and exclude non-presentation XML names
+/// (e.g. id, class, viewBox, pathLength) even if they look like CSS properties.
+priv fn presentation(name:str) -> bool {
+    match name {
+        "width" | "height" | "x" | "y" | "r" | "rx" | "ry" | "cx" | "cy" | "d" |
+        "alignment-baseline" | "baseline-shift" | "clip" | "clip-path" | "clip-rule" |
+        "color" | "color-interpolation" | "color-interpolation-filters" | "color-rendering" |
+        "cursor" | "direction" | "display" | "dominant-baseline" | "fill" | "fill-opacity" | "fill-rule" |
+        "filter" | "flood-color" | "flood-opacity" | "font" | "font-family" | "font-size" | "font-size-adjust" |
+        "font-stretch" | "font-style" | "font-variant" | "font-weight" | "image-rendering" | "letter-spacing" |
+        "lighting-color" | "marker" | "marker-end" | "marker-mid" | "marker-start" | "mask" | "mask-type" |
+        "opacity" | "overflow" | "paint-order" | "pointer-events" | "shape-rendering" | "stop-color" |
+        "stop-opacity" | "stroke" | "stroke-dasharray" | "stroke-dashoffset" | "stroke-linecap" | "stroke-linejoin" |
+        "stroke-miterlimit" | "stroke-opacity" | "stroke-width" | "text-anchor" | "text-decoration" |
+        "text-overflow" | "text-rendering" | "transform" | "transform-origin" | "unicode-bidi" | "vector-effect" |
+        "visibility" | "white-space" | "word-spacing" | "writing-mode" => true
+        _ => false
+    }
+}
+priv fn svg_lengths(name:str) -> bool {
+    match name {
+        "width" | "height" | "x" | "y" | "r" | "rx" | "ry" | "cx" | "cy" | "font-size" |
+        "stroke-width" | "stroke-dashoffset" | "stroke-dasharray" | "letter-spacing" | "word-spacing" |
+        "baseline-shift" | "transform-origin" => true
+        _ => false
+    }
+}
+
+/// A number is a user-unit length only in a length slot. Leave percentages,
+/// dimensions, variable references and numbers inside calculations alone.
+priv fn user_units(text:str, angle:bool) -> str {
+    let s = tokenize(text)
+    let z = end_of(s)
+    let at:u32 = 0
+    let out = ""
+    let i:u32 = 0
+    while i < z {
+        if s.toks[i].kind is .Num {
+            let end = tok_end(s,i)
+            out.push(text[at..end])
+            out.push(if angle { "deg" } else { "px" })
+            at = end
+        }
+        i = skip_one(s,i,z)
+    }
+    out.push(text[at..])
+    out
+}
+
+/// Normalize SVG's comma-wsp argument lists and rotate(a cx cy) to CSS
+/// transform functions. The CSS grammar still checks arity and units.
+priv fn svg_transform(text:str) -> str {
+    let s = tokenize(text)
+    let z = end_of(s)
+    let i:u32 = 0
+    let out = ""
+    while i < z {
+        if s.toks[i].kind is .Ws | .Comma { i += 1; continue }
+        if !(s.toks[i].kind is .Func) { return base.own(text) }
+        let name = to_lower(tok_text(s,i))
+        let close = skip_one(s,i,z)
+        let end = inner_end(s,close)
+        let args:Vec<str> = []
+        i += 1
+        while i < end {
+            if s.toks[i].kind is .Ws | .Comma { i += 1; continue }
+            let next = skip_one(s,i,end)
+            let raw = span_text(s,i,next)
+            if name == "translate" || name == "translatex" || name == "translatey" || (name == "rotate" && !args.is_empty()) {
+                args.push(user_units(raw,false))
+            } else if name == "rotate" || name == "skewx" || name == "skewy" {
+                args.push(user_units(raw,true))
+            } else { args.push(move raw) }
+            i = next
+        }
+        if !out.is_empty() { out.push(" ") }
+        if name == "rotate" && args.len() == 3 {
+            let x = args[1]
+            let y = args[2]
+            out.push("translate($x, $y) rotate(${args[0]}) translate(calc(-1 * $x), calc(-1 * $y))")
+        } else {
+            out.push(name)
+            out.push("(")
+            out.push(std.text.join(args,", "))
+            out.push(")")
+        }
+        i = close
+    }
+    out
+}
+
+priv fn svg_hints(d:dom.Document,n:base.NodeId) -> Block {
+    let out = Block {}
+    let el = d.at(n)
+    if el.name != base.atom.SVG || (el.parent.is_some() && d.at(el.parent).ns is .Svg) {
+        let _ = out.set_property("transform-origin","0 0",false)
+    }
+    for a in el.attrs {
+        if !(a.ns is .None) { continue }
+        let name = d.atoms.text(a.name)
+        if !presentation(name) { continue }
+        let raw = a.value.trim()
+        if raw == "" { continue }
+        let v = raw.clone()
+        if svg_lengths(name) { v = user_units(raw,false) }
+        else if name == "transform" { v = svg_transform(raw) }
+        else if name == "d" && raw != "none" && !raw.starts_with("path(") {
+            v = "path("
+            push_quoted(mut v,raw)
+            v.push(")")
+        }
+        let one = parse_property(name,v)
+        if move one is .Some(decl) { out.declarations.push(move decl) }
+    }
+    out
+}

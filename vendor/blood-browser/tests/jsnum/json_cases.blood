@@ -1,0 +1,29 @@
+namespace jsnum
+
+priv fn json_case(c: Case, op: str, mut out: std.bytes.Bytes) -> bool {
+    if op != "jvalid" && op != "jquote" && op != "junquote" && op != "jlatin" { return false }
+    let b = c.text(1)
+    if op == "jvalid" {
+        out.push_byte(if (try js.json.validate(b)).is_ok() { '1' } else { '0' })
+        return true
+    }
+    let quoted = std.bytes.Bytes.new()
+    if op == "jlatin" { js.json.quote_latin1(mut quoted, b) }
+    else {
+        let v: Vec<u16> = []
+        if op == "junquote" {
+            if (try js.json.unquote(b, mut v)).is_err() { out.push_str("bad"); return true }
+        } else {
+            for i in 0..b.len() / 2 {
+                v.push(b[i * 2].to_u16() | (b[i * 2 + 1].to_u16() << 8))
+            }
+        }
+        js.json.quote(mut quoted, v)
+    }
+    let hex: [u8; 16] = b"0123456789abcdef"
+    for x in quoted.view_of() {
+        out.push_byte(hex[(x >> 4).to_u64()])
+        out.push_byte(hex[(x & 15).to_u64()])
+    }
+    true
+}

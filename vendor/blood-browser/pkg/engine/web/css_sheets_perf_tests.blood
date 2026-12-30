@@ -1,0 +1,193 @@
+namespace web
+
+test "cssom incremental insertRule: interleaved flushes, cascade, specificity, pseudos, media and fallbacks" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html>
+        <style id=s>.base { color: rgb(1, 2, 3); width: 10px }</style>
+        <div id=wrap class="wrap">
+            <div id=a class="base c0"></div>
+            <div id=b class="base c1"></div>
+            <div id=u class="untouched"></div>
+        </div>
+    """)
+    rt.host.doc.log_mutations = true
+
+    assert run(mut rt, "getComputedStyle(a).color + '|' + getComputedStyle(a).width") == "rgb(1, 2, 3)|10px"
+    let stamp0 = rt.host.view.css.host_stamp
+    assert stamp0 != 0
+
+    // Interleaved tail insertRule + getComputedStyle must stay on the incremental path (host_stamp preserved).
+    assert run(mut rt, """
+        var sh = s.sheet;
+        sh.insertRule('.c0 { color: rgb(10, 20, 30); width: 20px }', sh.cssRules.length);
+        var r1 = getComputedStyle(a).color + ':' + getComputedStyle(a).width;
+        sh.insertRule('.wrap .c0 { width: 45px }', sh.cssRules.length);
+        var r2 = getComputedStyle(a).width;
+        sh.insertRule('.c0 { width: 30px }', sh.cssRules.length);
+        var r3 = getComputedStyle(a).width;
+        sh.insertRule('.c0 { width: 99px !important }', sh.cssRules.length);
+        var r4 = getComputedStyle(a).width;
+        sh.insertRule('.c1::before { content: "hi"; color: rgb(4, 5, 6) }', sh.cssRules.length);
+        var r5 = getComputedStyle(b, '::before').color + ':' + getComputedStyle(b, '::before').content;
+        sh.insertRule('@media (min-width: 1px) { .c1 { height: 18px } }', sh.cssRules.length);
+        sh.insertRule('@media (max-width: 1px) { .c1 { height: 88px } }', sh.cssRules.length);
+        var r6 = getComputedStyle(b).height;
+        [r1, r2, r3, r4, r5, r6, sh.cssRules.length].join('|')
+    """) == "rgb(10, 20, 30):20px|45px|45px|99px|rgb(4, 5, 6):\"hi\"|18px|8"
+    assert rt.host.view.css.host_stamp == stamp0
+
+    // Verify 100% agreement with a full sheet rebuild.
+    let before_full = run(mut rt, "[a,b,u].map(e => [getComputedStyle(e).color, getComputedStyle(e).width, getComputedStyle(e).height, getComputedStyle(e,'::before').color].join(',')).join(';')")
+    rt.host.view.sheets_dirty = true
+    let after_full = run(mut rt, "[a,b,u].map(e => [getComputedStyle(e).color, getComputedStyle(e).width, getComputedStyle(e).height, getComputedStyle(e,'::before').color].join(',')).join(';')")
+    assert before_full == after_full
+
+    // Fallback 1: rule.style mutation on an incrementally appended rule.
+    assert run(mut rt, "s.sheet.cssRules[1].style.color = 'rgb(70, 80, 90)'; getComputedStyle(a).color") == "rgb(70, 80, 90)"
+    // Re-entering incremental path after a full rebuild works seamlessly.
+    let stamp1 = rt.host.view.css.host_stamp
+    assert stamp1 != 0
+    assert run(mut rt, "s.sheet.insertRule('.untouched { margin-left: 13px }', s.sheet.cssRules.length); getComputedStyle(u).marginLeft") == "13px"
+    assert rt.host.view.css.host_stamp == stamp1
+
+    // Fallback 2: mid-sheet insertRule at index 0.
+    assert run(mut rt, "s.sheet.insertRule('.untouched { margin-left: 2px }', 0); getComputedStyle(u).marginLeft") == "13px"
+    // Fallback 3: deleteRule removes the later rule so the index-0 rule wins.
+    assert run(mut rt, "s.sheet.deleteRule(s.sheet.cssRules.length - 1); getComputedStyle(u).marginLeft") == "2px"
+    // Fallback 4: @layer / @keyframes / selectorText edits.
+    assert run(mut rt, "s.sheet.insertRule('@layer low { .untouched { margin-top: 9px } }', s.sheet.cssRules.length); getComputedStyle(u).marginTop") == "9px"
+    assert run(mut rt, "s.sheet.cssRules[0].selectorText = '.nobody'; getComputedStyle(u).marginLeft") == "0px"
+    // Fallback 5: sheet.disabled toggle preserves incrementally appended rules.
+    assert run(mut rt, "s.sheet.insertRule('.untouched { padding-left: 15px }', s.sheet.cssRules.length); getComputedStyle(u).paddingLeft") == "15px"
+    assert run(mut rt, "s.sheet.disabled = true; getComputedStyle(u).paddingLeft") == "0px"
+    assert run(mut rt, "s.sheet.disabled = false; getComputedStyle(u).paddingLeft") == "15px"
+}
+
+test "cssom incremental insertRule: constructed adopted sheets and shadow DOM" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=light class=box></div><div id=host></div>")
+    rt.host.doc.log_mutations = true
+
+    assert run(mut rt, """
+        var docSheet = new CSSStyleSheet();
+        docSheet.replaceSync('.box { width: 12px }');
+        document.adoptedStyleSheets = [docSheet];
+
+        var shadow = host.attachShadow({ mode: 'open' });
+        shadow.innerHTML = '<style id=ss>.box { color: rgb(1, 1, 1) }</style><span id=si class=box></span>';
+        var shadowAdopted = new CSSStyleSheet();
+        shadowAdopted.replaceSync('.box { height: 14px }');
+        shadow.adoptedStyleSheets = [shadowAdopted];
+
+        var si = shadow.getElementById('si');
+        getComputedStyle(light).width + '|' + getComputedStyle(si).color + '|' + getComputedStyle(si).height
+    """) == "12px|rgb(1, 1, 1)|14px"
+
+    let stamp0 = rt.host.view.css.host_stamp
+    assert stamp0 != 0
+
+    // Append to single-adopted document sheet, shadow <style> sheet, and single-adopted shadow sheet incrementally.
+    assert run(mut rt, """
+        docSheet.insertRule('.box { width: 24px }', docSheet.cssRules.length);
+        shadow.getElementById('ss').sheet.insertRule('.box { color: rgb(200, 10, 10) }', 1);
+        shadowAdopted.insertRule('.box { height: 28px }', shadowAdopted.cssRules.length);
+        var si = shadow.getElementById('si');
+        [getComputedStyle(light).width, getComputedStyle(light).color, getComputedStyle(si).color, getComputedStyle(si).height, getComputedStyle(si).width].join('|')
+    """) == "24px|rgb(0, 0, 0)|rgb(200, 10, 10)|28px|auto"
+    assert rt.host.view.css.host_stamp == stamp0
+
+    // Verify full-rebuild equivalence.
+    let got = run(mut rt, "var si = shadow.getElementById('si'); [getComputedStyle(light).width, getComputedStyle(si).color, getComputedStyle(si).height].join('|')")
+    rt.host.view.sheets_dirty = true
+    let want = run(mut rt, "var si = shadow.getElementById('si'); [getComputedStyle(light).width, getComputedStyle(si).color, getComputedStyle(si).height].join('|')")
+    assert got == want
+
+    // Adopting the same constructed sheet into a second tree must cleanly fall back and keep appended rules.
+    assert run(mut rt, """
+        shadow.adoptedStyleSheets = [shadowAdopted, docSheet];
+        docSheet.insertRule('.box { margin-left: 7px }', docSheet.cssRules.length);
+        var si = shadow.getElementById('si');
+        getComputedStyle(light).width + '|' + getComputedStyle(light).marginLeft + '|' + getComputedStyle(si).width + '|' + getComputedStyle(si).marginLeft
+    """) == "24px|7px|24px|7px"
+}
+
+test "cssom incremental insertRule: hover state and viewport media transition" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style id=s>.btn { color: rgb(0, 0, 0); width: 100px }</style><div id=btn class=btn></div>")
+    rt.host.doc.log_mutations = true
+    assert run(mut rt, "getComputedStyle(btn).color + '|' + getComputedStyle(btn).width") == "rgb(0, 0, 0)|100px"
+    let stamp0 = rt.host.view.css.host_stamp
+    assert stamp0 != 0
+
+    // Append :hover rule and inactive narrow @media rule incrementally.
+    assert run(mut rt, """
+        s.sheet.insertRule('.btn:hover { color: rgb(255, 0, 0) }', s.sheet.cssRules.length);
+        s.sheet.insertRule('@media (max-width: 400px) { .btn { width: 77px } }', s.sheet.cssRules.length);
+        getComputedStyle(btn).color + '|' + getComputedStyle(btn).width
+    """) == "rgb(0, 0, 0)|100px"
+    assert rt.host.view.css.host_stamp == stamp0
+
+    // Toggle hover flag on #btn.
+    let btn_id = rt.host.doc.atoms.intern("btn")
+    let btn_node = rt.host.doc.by_id(rt.host.doc.root, btn_id)
+    assert btn_node.is_some()
+    rt.host.doc.nodes[btn_node.ix].flags |= dom.F_HOVER
+    rt.host.doc.note_state(btn_node, true)
+    assert run(mut rt, "getComputedStyle(btn).color") == "rgb(255, 0, 0)"
+
+    // Shrink viewport via set_frame_size so the previously inactive appended @media rule activates.
+    set_frame_size(mut rt.host.view, rt.host.o, base.Size { w: 320.0, h: 600.0 })
+    assert run(mut rt, "getComputedStyle(btn).width") == "77px"
+}
+
+test "cssom incremental insertRule: moving a sheet changes cascade order" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html>
+        <style id=firstStyle>.x { width: 10px }</style>
+        <style id=secondStyle>.x { width: 20px }</style>
+        <div id=box class=x></div>
+    """)
+    rt.host.doc.log_mutations = true
+    assert run(mut rt, "getComputedStyle(box).width") == "20px"
+    assert run(mut rt, """
+        document.head.moveBefore(firstStyle, null);
+        var sheet = secondStyle.sheet;
+        sheet.insertRule('.x { height: 30px }', sheet.cssRules.length);
+        getComputedStyle(box).width + '|' + getComputedStyle(box).height
+    """) == "10px|30px"
+
+    // An unrelated insertion changes Document.elements, but not the cascade.
+    let edition = rt.host.cssom.editions
+    assert run(mut rt, """
+        document.body.appendChild(document.createElement('span'));
+        sheet.insertRule('.x { height: 40px }', sheet.cssRules.length);
+        getComputedStyle(box).width + '|' + getComputedStyle(box).height
+    """) == "10px|40px"
+    assert rt.host.cssom.editions == edition
+}
+
+test "cssom incremental insertRule: moving a sheet into a shadow root changes its scope" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style id=s>.x { margin-left: 12px }</style><div id=light class=x></div><div id=host></div>")
+    rt.host.doc.log_mutations = true
+    assert run(mut rt, """
+        var shadow = host.attachShadow({ mode: 'open' });
+        shadow.innerHTML = '<div class=x></div>';
+        var inner = shadow.firstChild;
+        var sheet = s.sheet;
+        getComputedStyle(light).marginLeft + '|' + getComputedStyle(inner).marginLeft
+    """) == "12px|0px"
+    assert run(mut rt, """
+        shadow.moveBefore(s, null);
+        sheet.insertRule('.x { margin-top: 7px }', sheet.cssRules.length);
+        [getComputedStyle(light).marginLeft, getComputedStyle(light).marginTop,
+         getComputedStyle(inner).marginLeft, getComputedStyle(inner).marginTop].join('|')
+    """) == "0px|0px|12px|7px"
+}

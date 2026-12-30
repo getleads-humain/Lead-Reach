@@ -1,0 +1,12 @@
+namespace net
+
+test "Windows host paths preserve explicit directories and keep profiles local" {
+    if std.os.target() is .Windows {
+        provide { std.sys.Host } {
+            let c = host_paths(Config { profile_dir: "D:/profiles", font_dirs: ["D:/fonts"] })
+            assert c.profile_dir == "D:/profiles" && c.font_dirs == ["D:/fonts"]
+            assert profile_name(c, "default")
+            assert !profile_name(c, "other\\name") && !profile_name(c, "C:relative")
+        }
+    }
+}

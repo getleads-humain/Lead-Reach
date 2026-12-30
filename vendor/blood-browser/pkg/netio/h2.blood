@@ -1,0 +1,475 @@
+/// A client's half of HTTP/2 (RFC 9113), without any I/O. Header compression is Blood's own (`http.Hpack`); the
+/// connection there is written for servers and refuses answers that the web is full of, so this one asks no more
+/// of a server than Chrome does: a 204 with a length, a `connection` field, a length that isn't true or an unknown
+/// pseudo field are all fine, and RST_STREAM without an error in the middle of a body ends it.
+/// `tests/net/oddities.py` holds the cases with Chrome's answers.
+///
+/// What a server can make us do or keep is bounded: a frame, a header block, frames that lead to nothing, resets.
+namespace net
+
+priv const H2_CANCEL: u32 = 8
+priv const H2_NO_ERROR: u32 = 0
+priv const H2_PROTOCOL: u32 = 1
+priv const H2_FLOW: u32 = 3
+priv const H2_FRAME_SIZE: u32 = 6
+priv const H2_COMPRESSION: u32 = 9
+priv const H2_CALM: u32 = 11
+priv const H2_FRAME: u64 = 16_384
+priv const H2_BLOCK: u64 = 524_288
+priv const H2_LIST: u64 = 262_144
+priv const H2_FIELDS: u64 = 1000
+/// Frames in a row that lead to nothing, and resets on one connection.
+priv const H2_IDLE: u64 = 100_000
+priv const H2_RESETS: u64 = 10_000
+priv const H2_MOST: i64 = 0x7fff_ffff
+priv const H2_LAST_ID: u32 = 0x7fff_fffd
+priv const H2_FIRST_WINDOW: u32 = 65_535
+
+/// What came of a server's frames.
+pub enum H2Event {
+    /// The head of an answer; interim (1xx) ones are passed over.
+    Head { stream: u32, status: u16, headers: Vec<net.Header>, end: bool }
+    Data { stream: u32, bytes: Vec<u8>, end: bool }
+    /// The answer is complete, without more bytes.
+    End { stream: u32 }
+    /// The server gave the stream up with this code.
+    Reset { stream: u32, code: u32 }
+    /// The server broke a rule, and the stream has been reset.
+    Broken { stream: u32, why: str }
+    /// No new streams; those above `last` were never looked at.
+    GoAway { last: u32 }
+}
+
+/// The connection is of no more use. A GOAWAY with `code` has been written.
+pub struct H2Fault { pub code: u32, pub why: str }
+
+priv struct H2Stream {
+    id: u32
+    /// What the server may still send, and what we may.
+    credit: u32
+    window: i64
+    /// Our body, as far as it waits for the server's window.
+    queue: std.bytes.Bytes
+    closing: bool
+    sent_end: bool = false
+    answered: bool = false
+}
+
+/// A header block that isn't complete yet.
+priv struct H2Block { stream: u32, end: bool, bytes: std.bytes.Bytes }
+
+pub struct H2 {
+    /// Our windows for the server, per stream and for the connection.
+    priv stream_window: u32
+    priv conn_window: u32
+    priv credit: u32
+    priv window: i64 = 65_535
+    priv peer_window: i64 = 65_535
+    priv peer_streams: u64 = 100
+    priv next: u32 = 1
+    priv settled: bool = false
+    priv draining: bool = false
+    /// The next header block starts by saying that our encoder keeps no table.
+    priv table_reset: bool = true
+    priv streams: Vec<H2Stream> = []
+    /// Part of a frame.
+    priv held: std.bytes.Bytes
+    priv block: Vec<H2Block> = []
+    priv decoder: http.Hpack
+    priv idle: u64 = 0
+    priv resets: u64 = 0
+}
+
+priv fn h2_u32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+priv fn h2_put_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v >> 24).to_u8())
+    out.push_byte(((v >> 16) & 255).to_u8())
+    out.push_byte(((v >> 8) & 255).to_u8())
+    out.push_byte((v & 255).to_u8())
+}
+
+priv fn h2_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, stream: u32, payload: [u8]) {
+    let n = payload.len().to_u32()
+    out.push_byte(((n >> 16) & 255).to_u8())
+    out.push_byte(((n >> 8) & 255).to_u8())
+    out.push_byte((n & 255).to_u8())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    h2_put_u32(mut out, stream)
+    out.push_bytes(payload)
+}
+
+priv fn h2_number(mut out: std.bytes.Bytes, kind: u8, stream: u32, v: u32) {
+    let b: [u8; 4] = [(v >> 24).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()]
+    h2_frame(mut out, kind, 0, stream, b)
+}
+
+/// Start a connection: the preface, our settings and the connection's window go to `out`.
+pub fn H2.open(stream_window: u32, conn_window: u32, mut out: std.bytes.Bytes) -> H2 {
+    out.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    let s = std.bytes.Bytes.new()
+    let settings: [(u8, u32); 3] = [(2, 0), (4, stream_window), (6, H2_LIST.to_u32())]
+    for e in settings {
+        s.push_byte(0)
+        s.push_byte(e.0)
+        h2_put_u32(mut s, e.1)
+    }
+    h2_frame(mut out, 4, 0, 0, s)
+    if conn_window > H2_FIRST_WINDOW { h2_number(mut out, 8, 0, conn_window - H2_FIRST_WINDOW) }
+    H2 { stream_window, conn_window, credit: conn_window, held: std.bytes.Bytes.new(), decoder: http.Hpack.new() }
+}
+
+/// The server takes no new streams on this connection.
+pub fn H2.draining(h: H2) -> bool { h.draining || h.next > H2_LAST_ID }
+
+/// Open no more streams here; those under way go on.
+pub fn H2.retire(mut h: H2) { h.draining = true }
+
+priv fn H2.find(h: H2, id: u32) -> Option<u64> {
+    for i in 0..h.streams.len() { if h.streams[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn H2.drop(mut h: H2, i: u64) { let _ = try h.streams.remove(i) }
+
+/// Open a stream with its request. `None` when the server allows no more at once.
+pub fn H2.request(mut h: H2, fields: Vec<http.H2Field>, end: bool, mut out: std.bytes.Bytes) -> Option<u32> {
+    if h.draining() || h.streams.len() >= h.peer_streams { return .None }
+    let id = h.next
+    h.next += 2
+    let b = std.bytes.Bytes.new()
+    if h.table_reset { b.push_byte(0x20); h.table_reset = false }
+    http.hpack_encode_stateless(fields, mut b)
+    let at: u64 = 0
+    while true {
+        let n = std.num.min(H2_FRAME, b.len() - at)
+        let last = at + n == b.len()
+        let flags: u8 = (if last { 4 } else { 0 }) | (if end && at == 0 { 1 } else { 0 })
+        h2_frame(mut out, if at == 0 { 1 } else { 9 }, flags, id, b.view_range(at, at + n))
+        at += n
+        if last { break }
+    }
+    h.streams.push(H2Stream { id, credit: h.stream_window, window: h.peer_window, queue: std.bytes.Bytes.new(), closing: end, sent_end: end })
+    .Some(id)
+}
+
+/// Send part of a body, or keep it until the server has room. `false` when the stream takes none.
+pub fn H2.send(mut h: H2, id: u32, bytes: [u8], end: bool, mut out: std.bytes.Bytes) -> bool {
+    let .Some(i) = h.find(id) else { return false }
+    if h.streams[i].closing { return false }
+    h.streams[i].queue.push_bytes(bytes)
+    h.streams[i].closing = end
+    let _ = h.flush(mut out)
+    true
+}
+
+/// Give a stream up.
+pub fn H2.cancel(mut h: H2, id: u32, mut out: std.bytes.Bytes) {
+    if h.find(id) is .Some(i) {
+        h.drop(i)
+        h2_number(mut out, 3, id, H2_CANCEL)
+    }
+}
+
+/// Send what the windows let through, a frame of each stream in turn. Answers whether anything went.
+priv fn H2.flush(mut h: H2, mut out: std.bytes.Bytes) -> bool {
+    let any = false
+    let more = true
+    while more {
+        more = false
+        for i in 0..h.streams.len() {
+            if h.streams[i].sent_end { continue }
+            let left = h.streams[i].queue.len()
+            if left == 0 && !h.streams[i].closing { continue }
+            let room = std.num.max(0, std.num.min(h.window, h.streams[i].window))
+            let n = std.num.min(std.num.min(left, H2_FRAME), room.to_u64())
+            if n == 0 && left > 0 { continue }
+            let end = h.streams[i].closing && n == left
+            h2_frame(mut out, 0, if end { 1 } else { 0 }, h.streams[i].id, h.streams[i].queue.view_range(0, n))
+            h.streams[i].queue.consume(n)
+            h.streams[i].window -= n.to_i64()
+            h.window -= n.to_i64()
+            h.streams[i].sent_end = end
+            any = true
+            if n < left { more = true }
+        }
+    }
+    any
+}
+
+priv fn H2.fault(mut h: H2, code: u32, why: str, mut out: std.bytes.Bytes) -> H2Fault {
+    let b: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, code.to_u8()]
+    h2_frame(mut out, 7, 0, 0, b)
+    h.draining = true
+    H2Fault { code, why: net.own(why) }
+}
+
+/// Take frames from `src` from `at` on until one of them means something to the caller, or all has been read.
+pub fn H2.receive(mut h: H2, src: [u8], mut at: u64, mut out: std.bytes.Bytes) -> Option<H2Event> fails { H2Fault } {
+    while at < src.len() {
+        if h.held.is_empty() && src.len() - at >= 9 {
+            let n = (h2_u32(src, at) >> 8).to_u64()
+            if n <= H2_FRAME && src.len() - at >= 9 + n {
+                let from = at
+                at += 9 + n
+                if h.frame(src[from..from + 9], src[from + 9..from + 9 + n], mut out)? is .Some(ev) { return .Some(ev) }
+                continue
+            }
+        }
+        // A frame in parts: first its head, then as much as that says.
+        let want: u64 = 9
+        if h.held.len() >= 9 { want += (h2_u32(h.held, 0) >> 8).to_u64() }
+        if want > 9 + H2_FRAME { fail h.fault(H2_FRAME_SIZE, "a frame is too large", mut out) }
+        let n = std.num.min(want - h.held.len(), src.len() - at)
+        h.held.push_bytes(src[at..at + n])
+        at += n
+        if h.held.len() < 9 { continue }
+        let size = (h2_u32(h.held, 0) >> 8).to_u64()
+        if size > H2_FRAME { fail h.fault(H2_FRAME_SIZE, "a frame is too large", mut out) }
+        if h.held.len() < 9 + size { continue }
+        let whole = std.mem.replace(mut h.held, std.bytes.Bytes.new())
+        if h.frame(whole.view_range(0, 9), whole.view_range(9, 9 + size), mut out)? is .Some(ev) { return .Some(ev) }
+    }
+    .None
+}
+
+/// One whole frame.
+priv fn H2.frame(mut h: H2, head: [u8], p: [u8], mut out: std.bytes.Bytes) -> Option<H2Event> fails { H2Fault } {
+    let kind = head[3]
+    let flags = head[4]
+    let id = h2_u32(head, 5) & 0x7fff_ffff
+    // Frames that lead to nothing are free for the server and not for us.
+    h.idle += 1
+    if h.idle > H2_IDLE { fail h.fault(H2_CALM, "too many frames without content", mut out) }
+    if !h.settled && kind != 4 { fail h.fault(H2_PROTOCOL, "the server did not begin with its settings", mut out) }
+    if !h.block.is_empty() && (kind != 9 || id != h.block[0].stream) { fail h.fault(H2_PROTOCOL, "a header block was interrupted", mut out) }
+    match kind {
+        0 => return h.data(id, flags, p, mut out)?
+        1 => {
+            let .Some((a, b)) = h2_unpad(flags, p, if flags & 32 != 0 { 5 } else { 0 }) else { fail h.fault(H2_PROTOCOL, "a frame's padding is malformed", mut out) }
+            // Only streams that we opened have answers.
+            if id & 1 == 0 || id >= h.next { fail h.fault(H2_PROTOCOL, "headers for a stream that doesn't exist", mut out) }
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_bytes(p[a..b])
+            h.block.push(H2Block { stream: id, end: flags & 1 != 0, bytes: move bytes })
+            if flags & 4 != 0 { return h.head(mut out)? }
+        }
+        3 => {
+            if p.len() != 4 { fail h.fault(H2_FRAME_SIZE, "a frame has the wrong size", mut out) }
+            if id == 0 || id >= h.next { fail h.fault(H2_PROTOCOL, "a reset of a stream that doesn't exist", mut out) }
+            let .Some(i) = h.find(id) else { return .None }
+            h.count_reset(mut out)?
+            let code = h2_u32(p, 0)
+            let answered = h.streams[i].answered
+            h.drop(i)
+            // The server has said all it wanted to, whether or not it said that this was the end.
+            if code == H2_NO_ERROR && answered { return .Some(.End { stream: id }) }
+            return .Some(.Reset { stream: id, code })
+        }
+        4 => h.settings(flags, p, mut out)?
+        5 => fail h.fault(H2_PROTOCOL, "the server pushed, which we said we don't take", mut out)
+        6 => {
+            if p.len() != 8 { fail h.fault(H2_FRAME_SIZE, "a frame has the wrong size", mut out) }
+            if flags & 1 == 0 { h2_frame(mut out, 6, 1, 0, p) }
+        }
+        7 => {
+            if p.len() < 8 { fail h.fault(H2_FRAME_SIZE, "a frame has the wrong size", mut out) }
+            let last = h2_u32(p, 0) & 0x7fff_ffff
+            h.draining = true
+            h.streams.retain({ s => s.id <= last })
+            return .Some(.GoAway { last })
+        }
+        8 => return h.more_window(id, p, mut out)?
+        9 => {
+            if h.block.is_empty() { fail h.fault(H2_PROTOCOL, "a header block has no beginning", mut out) }
+            if h.block[0].bytes.len() + p.len() > H2_BLOCK { fail h.fault(H2_CALM, "a header block is too large", mut out) }
+            h.block[0].bytes.push_bytes(p)
+            if flags & 4 != 0 { return h.head(mut out)? }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Where a frame's content is, between its padding and `skip` bytes of fixed fields.
+priv fn h2_unpad(flags: u8, p: [u8], skip: u64) -> Option<(u64, u64)> {
+    let a = skip
+    let b = p.len()
+    if flags & 8 != 0 {
+        if b == 0 || p[0].to_u64() >= b { return .None }
+        a += 1
+        b -= p[0].to_u64()
+    }
+    if a > b { .None } else { .Some((a, b)) }
+}
+
+priv fn H2.count_reset(mut h: H2, mut out: std.bytes.Bytes) fails { H2Fault } {
+    h.resets += 1
+    if h.resets > H2_RESETS { fail h.fault(H2_CALM, "too many streams were reset", mut out) }
+}
+
+/// Reset a stream whose server broke a rule.
+priv fn H2.broken(mut h: H2, id: u32, code: u32, why: str, mut out: std.bytes.Bytes) -> Option<H2Event> fails { H2Fault } {
+    h.count_reset(mut out)?
+    if h.find(id) is .Some(i) { h.drop(i) }
+    h2_number(mut out, 3, id, code)
+    .Some(.Broken { stream: id, why: net.own(why) })
+}
+
+/// The answer is complete. What we haven't sent of the request is of no interest any more.
+priv fn H2.complete(mut h: H2, i: u64, mut out: std.bytes.Bytes) {
+    if !h.streams[i].sent_end { h2_number(mut out, 3, h.streams[i].id, H2_CANCEL) }
+    h.drop(i)
+}
+
+priv fn H2.data(mut h: H2, id: u32, flags: u8, p: [u8], mut out: std.bytes.Bytes) -> Option<H2Event> fails { H2Fault } {
+    let .Some((a, b)) = h2_unpad(flags, p, 0) else { fail h.fault(H2_PROTOCOL, "a frame's padding is malformed", mut out) }
+    if id & 1 == 0 || id >= h.next { fail h.fault(H2_PROTOCOL, "data for a stream that doesn't exist", mut out) }
+    let size = p.len().to_u32()
+    if size > h.credit { fail h.fault(H2_FLOW, "the server sent more than the connection's window", mut out) }
+    h.credit -= size
+    if h.credit < h.conn_window / 2 {
+        h2_number(mut out, 8, 0, h.conn_window - h.credit)
+        h.credit = h.conn_window
+    }
+    // Data can still be under way for a stream we gave up.
+    let .Some(i) = h.find(id) else { return .None }
+    if !h.streams[i].answered { return h.broken(id, H2_PROTOCOL, "a body came before its headers", mut out)? }
+    if size > h.streams[i].credit { return h.broken(id, H2_FLOW, "the server sent more than the stream's window", mut out)? }
+    h.streams[i].credit -= size
+    let end = flags & 1 != 0
+    if end { h.complete(i, mut out) } else if h.streams[i].credit < h.stream_window / 2 {
+        h2_number(mut out, 8, id, h.stream_window - h.streams[i].credit)
+        h.streams[i].credit = h.stream_window
+    }
+    if a == b { return if end { .Some(.End { stream: id }) } else { .None } }
+    h.idle = 0
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(p[a..b])
+    .Some(.Data { stream: id, bytes: move bytes, end })
+}
+
+priv fn H2.settings(mut h: H2, flags: u8, p: [u8], mut out: std.bytes.Bytes) fails { H2Fault } {
+    if flags & 1 != 0 { return }
+    if p.len() % 6 != 0 { fail h.fault(H2_FRAME_SIZE, "a frame has the wrong size", mut out) }
+    h.settled = true
+    let at: u64 = 0
+    while at < p.len() {
+        let key = (p[at].to_u32() << 8) | p[at + 1].to_u32()
+        let v = h2_u32(p, at + 2)
+        at += 6
+        match key {
+            1 => h.table_reset = true
+            3 => h.peer_streams = v.to_u64()
+            4 => {
+                if v.to_i64() > H2_MOST { fail h.fault(H2_FLOW, "the server's window is impossible", mut out) }
+                let change = v.to_i64() - h.peer_window
+                h.peer_window = v.to_i64()
+                for i in 0..h.streams.len() {
+                    h.streams[i].window += change
+                    if h.streams[i].window > H2_MOST { fail h.fault(H2_FLOW, "the server's window is impossible", mut out) }
+                }
+            }
+            5 => {
+                if v < 16_384 || v > 16_777_215 { fail h.fault(H2_PROTOCOL, "the server's frame size is impossible", mut out) }
+                // Larger frames would only hold other streams up.
+            }
+            _ => {}
+        }
+    }
+    h2_frame(mut out, 4, 1, 0, [])
+    if h.flush(mut out) { h.idle = 0 }
+}
+
+priv fn H2.more_window(mut h: H2, id: u32, p: [u8], mut out: std.bytes.Bytes) -> Option<H2Event> fails { H2Fault } {
+    if p.len() != 4 { fail h.fault(H2_FRAME_SIZE, "a frame has the wrong size", mut out) }
+    let n = (h2_u32(p, 0) & 0x7fff_ffff).to_i64()
+    if id == 0 {
+        if n == 0 { fail h.fault(H2_PROTOCOL, "the server's window grows by nothing", mut out) }
+        h.window += n
+        if h.window > H2_MOST { fail h.fault(H2_FLOW, "the server's window is impossible", mut out) }
+    } else {
+        let .Some(i) = h.find(id) else { return .None }
+        if n == 0 { return h.broken(id, H2_PROTOCOL, "the server's window grows by nothing", mut out)? }
+        h.streams[i].window += n
+        if h.streams[i].window > H2_MOST { return h.broken(id, H2_FLOW, "the server's window is impossible", mut out)? }
+    }
+    if h.flush(mut out) { h.idle = 0 }
+    .None
+}
+
+/// A complete header block: an answer's head, an interim one, or trailers.
+priv fn H2.head(mut h: H2, mut out: std.bytes.Bytes) -> Option<H2Event> fails { H2Fault } {
+    let block = h.block.pop() ?? return .None
+    let id = block.stream
+    // The table is shared, so a block is read even when nobody waits for it.
+    let read = try h.decoder.decode_limits(block.bytes, H2_FIELDS, H2_LIST)
+    let fields: Vec<http.H2Field> = match move read {
+        .Ok(f) => f
+        .Err(.Compression) => fail h.fault(H2_COMPRESSION, "a header block is malformed", mut out)
+        .Err(.ListTooLarge) => return if h.find(id) is .None { .None } else { h.broken(id, H2_CANCEL, "the response headers are too large", mut out)? }
+    }
+    let .Some(i) = h.find(id) else { return .None }
+    if h.streams[i].answered {
+        // Nobody asks for trailers, so whatever they hold is fine.
+        if !block.end { return h.broken(id, H2_PROTOCOL, "headers came in the middle of a body", mut out)? }
+        h.complete(i, mut out)
+        h.idle = 0
+        return .Some(.End { stream: id })
+    }
+    let status: Option<u16> = .None
+    let headers: Vec<net.Header> = []
+    for f in fields {
+        if f.name.len() > 0 && f.name[0] == ':' {
+            if !headers.is_empty() { return h.broken(id, H2_PROTOCOL, "a pseudo header came after the others", mut out)? }
+            if !f.named(":status") { continue }
+            if status is .Some(_) { return h.broken(id, H2_PROTOCOL, "the answer has two statuses", mut out)? }
+            status = h2_status(f.value)
+            if status is .None { return h.broken(id, H2_PROTOCOL, "the answer's status is malformed", mut out)? }
+            continue
+        }
+        if !h2_name(f.name) || !h2_value(f.value) { return h.broken(id, H2_PROTOCOL, "a response header is malformed", mut out)? }
+        if f.named("transfer-encoding") { return h.broken(id, H2_PROTOCOL, "the answer has a transfer-encoding", mut out)? }
+        let name = header_text(f.name)
+        let value = header_value(name, f.value)
+        headers.push(net.Header { name: move name, value: move value })
+    }
+    let .Some(code) = status else { return h.broken(id, H2_PROTOCOL, "the answer has no status", mut out)? }
+    if code >= 100 && code < 200 {
+        if block.end || code == 101 { return h.broken(id, H2_PROTOCOL, "an interim answer ended the stream", mut out)? }
+        return .None
+    }
+    h.idle = 0
+    h.streams[i].answered = true
+    if block.end { h.complete(i, mut out) }
+    .Some(.Head { stream: id, status: code, headers: move headers, end: block.end })
+}
+
+/// Chrome takes any number.
+priv fn h2_status(v: [u8]) -> Option<u16> {
+    if v.len() == 0 || v.len() > 4 { return .None }
+    let n: u16 = 0
+    for c in v {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u16()
+    }
+    .Some(n)
+}
+
+/// A field name: a token without capitals.
+priv fn h2_name(name: [u8]) -> bool {
+    for c in name {
+        let fine = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c is '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~'
+        if !fine { return false }
+    }
+    name.len() > 0
+}
+
+priv fn h2_value(value: [u8]) -> bool {
+    for c in value { if (c < ' ' && c != '\t') || c == 127 { return false } }
+    true
+}

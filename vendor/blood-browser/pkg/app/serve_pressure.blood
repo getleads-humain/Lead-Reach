@@ -1,0 +1,61 @@
+/// A queue alone doesn't mean the machine has spare CPU. Pay for a
+/// process-clock sample only while network jobs have competition. No
+/// renderer messages or blocking cross-process requests are required.
+namespace app
+
+@repr(C)
+pub struct CpuTime { sec:i64 = 0, ns:i64 = 0 }
+
+priv const SAMPLE_NS:u64 = 6_000_000
+
+priv fn cpu_ns(pid:i32) -> u64 needs { Sys } {
+    if pid<=0 { return 0 }
+    if std.os.target() is .Linux {
+        let clock:i32 = 0
+        if Sys.getcpuclockid(pid,mut clock)!=0 { return 0 }
+        let t = CpuTime {}
+        if Sys.gettime(clock,mut t)!=0 || t.sec < 0 || t.ns < 0 { return 0 }
+        return t.sec.to_u64().saturating_mul(1000000000).saturating_add(t.ns.to_u64())
+    }
+    0
+}
+
+priv struct Activity {
+    ticket:u64 = 0
+    at:u64 = 0
+    cpu:u64 = 0
+}
+
+priv fn stalled(last:Activity, current:Activity) -> bool {
+    if current.ticket!=last.ticket || last.cpu==0 || current.cpu<last.cpu { return false }
+    let wall = current.at.saturating_sub(last.at)
+    // Look for nearly a full sample asleep on a single page. Count
+    // process CPU, not just the main thread: a busy layout pool can
+    // have a sleeping main thread too. Reject stale baselines.
+    wall >= SAMPLE_NS && wall <= 50000000 && current.cpu-last.cpu <= wall/8
+}
+
+priv fn capacity(s:Server) -> u64 {
+    std.num.min(s.cfg.in_flight,s.cfg.pool.size+s.spare)
+}
+
+priv fn sample_pressure(mut s:Server,now:u64) needs { Sys } {
+    if s.fetching==0 { s.spare=0; s.next_sample=0; return }
+    if now<s.next_sample { return }
+    s.next_sample=now+SAMPLE_NS
+    s.spare=0
+    if !(std.os.target() is .Linux) {
+        // No Linux process clocks. Preserve explicit burst limits.
+        s.spare=std.num.min(s.fetching,s.cfg.in_flight-s.cfg.pool.size)
+        return
+    }
+    for i in 0..s.pool.config.size {
+        if s.pool.workers[i].state!=.Busy { continue }
+        let ticket=s.pool.workers[i].ticket
+        let client=s.assigned.lookup(ticket) ?? continue
+        if !s.clients[client].network { continue }
+        let point=Activity {ticket,at:now,cpu:cpu_ns(s.pool.workers[i].pid)}
+        if stalled(s.pool.workers[i].sample,point) { s.spare+=1 }
+        s.pool.workers[i].sample=point
+    }
+}

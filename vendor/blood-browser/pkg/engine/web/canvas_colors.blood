@@ -1,0 +1,49 @@
+/// The backing bytes are premultiplied in the context's requested colour
+/// space. Convert straight channels, never premultiplied or alpha channels.
+/// Only float16 canvases retain out-of-gamut channels after conversion.
+namespace web
+
+priv fn cv_space(space: PredefinedColorSpace) -> css.Space {
+    match space {
+        .Srgb => .Srgb
+        .SrgbLinear => .SrgbLinear
+        .DisplayP3 => .P3
+        .DisplayP3Linear => .P3Linear
+    }
+}
+
+priv fn cv_wide(r: u8, g: u8, b: u8, space: PredefinedColorSpace) -> css.WideColor {
+    css.WideColor { space:cv_space(space),c:[r.to_f32()/255.0,g.to_f32()/255.0,b.to_f32()/255.0],a:1.0 }
+}
+
+priv fn cv_byte(v: f32) -> u8 { (v*255.0).round().to_u8() }
+
+priv fn cv_pigment(color: base.Color, wide: Option<css.WideColor>, to: PredefinedColorSpace) -> base.Color {
+    if to is .Srgb { return color }
+    let w = css.convert(wide ?? cv_wide(color.r,color.g,color.b,.Srgb),cv_space(to))
+    base.Color { r:cv_byte(w.c[0]),g:cv_byte(w.c[1]),b:cv_byte(w.c[2]),a:color.a }
+}
+
+priv fn cv_convert(mut b: raster.Bitmap, from: PredefinedColorSpace, to: PredefinedColorSpace) {
+    if from == to { return }
+    paint.unpremultiply(mut b.px)
+    let i: u64 = 0
+    while i + 4 <= b.px.len() {
+        let w = css.convert(cv_wide(b.px[i],b.px[i+1],b.px[i+2],from),cv_space(to))
+        for k in 0u64..3 { b.px[i+k] = cv_byte(w.c[k]) }
+        i += 4
+    }
+    paint.premultiply(mut b.px)
+}
+
+priv fn cv_srgb(c: Drawing) -> raster.Bitmap {
+    let bm = c.surface.backing().to_owned()
+    cv_convert(mut bm,c.settings.color_space,.Srgb)
+    bm
+}
+
+priv fn cv_float_color(ink: InkStyle, alpha: f64, space: PredefinedColorSpace) -> [f32;4] {
+    let v = css.convert(ink.wide ?? cv_wide(ink.color.r,ink.color.g,ink.color.b,.Srgb),cv_space(space))
+    let a = if ink.wide.is_some() { v.a } else { ink.color.a.to_f32()/255.0 }
+    [v.c[0],v.c[1],v.c[2],a*alpha.to_f32()]
+}

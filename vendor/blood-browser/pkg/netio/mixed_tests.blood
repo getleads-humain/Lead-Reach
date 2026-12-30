@@ -1,0 +1,35 @@
+namespace net
+
+priv fn blocked(mode: Mode, dest: Dest, page: str, target: str) -> bool fails { std.Malformed } {
+    let p = std.url.parse(page)?
+    let u = std.url.parse(target)?
+    blocks_mixed_content(mode, dest, .Some(p), u)
+}
+
+test "mixed content: an HTTPS page cannot load active content over untrusted HTTP" {
+    for dest in [Dest.Script, Dest.Style, Dest.Frame, Dest.Image, Dest.Font, Dest.Fetch, Dest.Xhr, Dest.Worker, Dest.Media] {
+        assert blocked(.NoCors, dest, "https://a.test/page", "http://cdn.test/x")?
+    }
+    assert blocked(.Cors, Dest.Script, "https://a.test/page", "http://cdn.test/x")?
+    assert blocked(.Navigate, Dest.Frame, "https://a.test/page", "http://cdn.test/x")?
+    // A top-level navigation may leave HTTPS; its next document is simply HTTP.
+    assert !blocked(.Navigate, Dest.Document, "https://a.test/page", "http://cdn.test/x")?
+    // HTTPS and loopback HTTP destinations are trustworthy.
+    assert !blocked(.NoCors, Dest.Script, "https://a.test/page", "https://cdn.test/x")?
+    assert !blocked(.NoCors, Dest.Script, "https://a.test/page", "http://localhost:8080/x")?
+    assert !blocked(.NoCors, Dest.Script, "https://a.test/page", "http://127.0.0.1:8080/x")?
+    assert !blocked(.NoCors, Dest.Script, "https://a.test/page", "http://[::1]:8080/x")?
+    // HTTP pages may load HTTP resources, and a spoofed loopback name is not loopback.
+    assert !blocked(.NoCors, Dest.Script, "http://a.test/page", "http://cdn.test/x")?
+    assert blocked(.NoCors, Dest.Script, "https://a.test/page", "http://127.0.0.1.evil.test/x")?
+}
+
+test "mixed content: inherited security and form restrictions persist on a redirect" {
+    let target = std.url.parse("http://cdn.test/result")?
+    let blank = std.url.parse("about:blank")?
+    assert blocks_mixed_content(.NoCors, .Script, .Some(blank), target, Chain { secure_context: true })
+    let form = Chain { secure_context: true, form_submission: true, hops: 1 }
+    assert blocks_mixed_content(.Navigate, .Document, .None, target, form)
+    assert !blocks_mixed_content(.Navigate, .Document, .None, target, Chain { secure_context: true, hops: 1 })
+    assert !blocks_mixed_content(.Navigate, .Document, .None, std.url.parse("http://localhost/x")?, form)
+}

@@ -1,0 +1,138 @@
+namespace web
+
+/// A virtual clipboard belongs to exactly one realm. No path, browser
+/// process or system clipboard is involved, including during paste.
+pub struct ClipboardItem {
+    pub data: Vec<(str, js.Value)> = []
+    pub style: PresentationStyle = .Unspecified
+}
+
+pub fn ClipboardItem.trace(item: ClipboardItem, mut m: Trace) {
+    for pair in item.data { m.value(pair.1) }
+}
+
+priv fn mime_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 32 || c >= 127 || c is '(' | ')' | '<' | '>' | '@' | ',' | ';' | ':' | 92 | '"' | '/' | '[' | ']' | '?' | '=' | '{' | '}' { return false }
+    }
+    true
+}
+
+priv fn clipboard_mime(s: str) -> bool {
+    let data: view str = if s.starts_with("web ") { s[4..] } else { s }
+    let end = data.find(";") ?? data.len()
+    let slash = data.find("/") ?? end
+    slash < end && mime_token(data[..slash]) && mime_token(data[slash+1..end])
+}
+
+pub fn ClipboardItem_supports(mime: str) -> bool {
+    if mime.starts_with("web ") { return !mime.contains(";") && clipboard_mime(mime) }
+    mime is "text/plain" | "text/html" | "image/png" | "text/uri-list" | "image/svg+xml"
+}
+
+pub fn ClipboardItem_new(mut rt: js.Runtime, move data: Vec<(str, js.Value)>, options: ClipboardItemOptions) -> Handle fails { js.Throw } {
+    if data.is_empty() { fail rt.type_error("A clipboard item needs at least one representation") }
+    for pair in data {
+        if !clipboard_mime(pair.0) { fail rt.type_error("Invalid MIME type") }
+    }
+    add_clipboard_item(mut rt, ClipboardItem { data: move data, style: options.presentation_style })
+}
+
+pub fn ClipboardItem_presentation_style(rt: js.Runtime, this: Handle) -> PresentationStyle {
+    rt.host.slots.clipboard_item.at[this.ix].style
+}
+pub fn ClipboardItem_types(rt: js.Runtime, this: Handle) -> Vec<str> {
+    let types: Vec<str> = []
+    for item in rt.host.slots.clipboard_item.at[this.ix].data { types.push(item.0.clone()) }
+    types
+}
+
+priv fn clipboard_native(mut rt: js.Runtime, id: u32, at: u32, argc: u32) -> bool {
+    let args = js.Args { base: at, argc }
+    let value = rt.arg(args, 0)
+    let ref = unwrap(rt, value)
+    if ref.cls == CLS_BLOB || ref.cls == CLS_FILE {
+        rt.ret = if id == 1 { Blob_text(mut rt, Handle { ix: ref.ix }) } else { value }
+        return true
+    }
+    let name = rt.hidden(rt.callee(args), 2)
+    let mime = rt.to_utf8(name)
+    let text = rt.to_text(value) catch { js.Throw { v } => return rt.threw(v) }
+    rt.charge(text.len())
+    let blob = add_blob(mut rt, Blob { data: std.bytes.of_str(text), mime })
+    rt.ret = wrap_blob(mut rt, blob)
+    true
+}
+
+priv fn clipboard_continuation(mut rt: js.Runtime, id: u32, name: str) -> js.Value {
+    if rt.host.events.clip_module == NO_SLOT {
+        let m = rt.add_mod(js.NativeMod { f: clipboard_native })
+        rt.host.events.clip_module = m
+    }
+    let key = rt.str(name)
+    rt.new_native_with(rt.host.events.clip_module, id, "", 1, [key])
+}
+
+pub fn ClipboardItem_get_type(mut rt: js.Runtime, this: Handle, name: str) -> js.Value fails { js.Throw } {
+    if !clipboard_mime(name) { fail rt.type_error("Invalid MIME type") }
+    let data = js.UNDEFINED
+    for pair in rt.host.slots.clipboard_item.at[this.ix].data {
+        if pair.0 == name { data = pair.1; break }
+    }
+    if data.is_undefined() { fail dom_error(mut rt, "NotFoundError", "Clipboard representation is missing") }
+    let promise = rt.promise_of(data)?
+    let convert = clipboard_continuation(mut rt, 0, name)
+    rt.then(promise, convert, js.UNDEFINED)
+}
+
+priv fn clipboard_clear(mut rt: js.Runtime) {
+    let roots = std.mem.take(mut rt.host.events.clip_items)
+    for root in roots { rt.unroot(root) }
+}
+
+pub fn Clipboard_write(mut rt: js.Runtime, data: Vec<Handle>) -> js.Value {
+    clipboard_clear(mut rt)
+    rt.host.platform.realm.clipboard = ""
+    for item in data {
+        let value = wrap_clipboard_item(mut rt, item)
+        let root = rt.root(value)
+        rt.host.events.clip_items.push(root)
+    }
+    js.UNDEFINED
+}
+
+priv fn require_clipboard_read(mut rt: js.Runtime) fails { js.Throw } {
+    if page_permission(rt.host, "clipboard-read") != .Granted {
+        fail win_error(mut rt, "NotAllowedError", "Read permission denied")
+    }
+}
+
+pub fn Clipboard_read(mut rt: js.Runtime, formats: ClipboardUnsanitizedFormats) -> js.Value fails { js.Throw } {
+    require_clipboard_read(mut rt)?
+    let _ = formats
+    let items: Vec<js.Value> = []
+    for root in rt.host.events.clip_items { items.push(rt.rooted(root)) }
+    if items.is_empty() && !rt.host.platform.realm.clipboard.is_empty() {
+        let text = rt.host.platform.realm.clipboard.clone()
+        let value = rt.str(text)
+        let h = ClipboardItem_new(mut rt, [("text/plain", value)], ClipboardItemOptions {})?
+        items.push(wrap_clipboard_item(mut rt, h))
+    }
+    rt.new_array(items)
+}
+
+priv fn clipboard_text(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    require_clipboard_read(mut rt)?
+    for i in 0..rt.host.events.clip_items.len() {
+        let h = Handle { ix: unwrap(rt, rt.rooted(rt.host.events.clip_items[i])).ix }
+        if ClipboardItem_types(rt, h).contains("text/plain") {
+            let p = ClipboardItem_get_type(mut rt, h, "text/plain")?
+            let f = clipboard_continuation(mut rt, 1, "text/plain")
+            return rt.then(p, f, js.UNDEFINED)
+        }
+    }
+    let text = rt.host.platform.realm.clipboard.clone()
+    rt.str(text)
+}

@@ -1,0 +1,170 @@
+namespace layout
+
+test "paint edits remap text boxes but selectors or generated content changing flow reject the patch" {
+    let d = dom.Document.new()
+    let root = d.create_element("main")
+    let a = d.create_element("div")
+    let text = d.create_text("item")
+    d.append(d.root,root)
+    d.append(root,a)
+    d.append(a,text)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div[style*=red]{padding:6px} div[style*=green]::after{content:'!'}","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let opts = Options { viewport:base.Size { w:300.0,h:200.0 } }
+    let tree = run(d,s,mut db,Map.new(),opts)
+    d.set_attr(a,base.atom.STYLE,"color:blue")
+    e.restyle(mut d,mut s)
+    assert tree.try_update(d,s)
+    assert tree.boxes[tree.of_node[text.ix]].style == s.of_node[a.ix]
+    d.set_attr(a,base.atom.STYLE,"color:green")
+    e.restyle(mut d,mut s)
+    assert !tree.try_update(d,s)
+    tree = run(d,s,mut db,Map.new(),opts)
+    d.set_attr(a,base.atom.STYLE,"color:blue")
+    e.restyle(mut d,mut s)
+    assert !tree.try_update(d,s)
+    tree = run(d,s,mut db,Map.new(),opts)
+    d.set_attr(a,base.atom.STYLE,"color:red")
+    e.restyle(mut d,mut s)
+    assert !tree.try_update(d,s)
+}
+
+test "reflow may change every line break without reusing an elided glyph or stale layout" {
+    let d = dom.Document.new()
+    let x = d.create_element("div")
+    let y = d.create_element("p")
+    let a = d.create_text("Alpha beta gamma delta epsilon zeta")
+    let b = d.create_text("Long enough to clip and elide")
+    d.append(d.root,x)
+    d.append(x,a)
+    d.append(x,y)
+    d.append(y,b)
+    d.set_attr(y,base.atom.STYLE,"overflow:hidden;white-space:nowrap;text-overflow:ellipsis")
+    let e = css.Engine.new(css.Media {})
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let opts = Options { viewport:base.Size { w:300.0,h:200.0 } }
+    let tree = run(d,s,mut db,Map.new(),opts)
+    for w in [48u32,77,260,35,180] {
+        d.set_attr(y,base.atom.STYLE,"overflow:hidden;white-space:nowrap;text-overflow:ellipsis;width:${w}px")
+        e.restyle(mut d,mut s)
+        assert tree.try_reflow(d,s,mut db,Map.new(),opts)
+        let fresh = run(d,s,mut db,Map.new(),opts)
+        assert tree.lines.len() == fresh.lines.len()
+        assert tree.runs.len() == fresh.runs.len()
+        for i in 0..tree.runs.len() {
+            assert tree.runs[i].glyphs == fresh.runs[i].glyphs
+            assert tree.runs[i].width == fresh.runs[i].width
+        }
+    }
+    d.set_attr(y,base.atom.STYLE,"font-size:25px")
+    e.restyle(mut d,mut s)
+    assert !tree.try_reflow(d,s,mut db,Map.new(),opts)
+}
+
+test "repeated width changes preserve measured control sizes and widget baselines" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    for k in ["checkbox","range","color","select","textarea"] {
+        let n = d.create_element(if k == "select" || k == "textarea" { k } else { "input" })
+        d.set_attr(n,base.atom.TYPE,k)
+        d.set_attr(n,base.atom.SIZE,"3")
+        d.append(root,n)
+    }
+    let leaf = d.create_element("p")
+    let text = d.create_text("item")
+    d.append(root,leaf)
+    d.append(leaf,text)
+    let e = css.Engine.new(css.Media {})
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:600.0,h:400.0 } }
+    let tree = run(d,s,mut db,Map.new(),o)
+    for w in [21u32,40,34] {
+        d.set_attr(leaf,base.atom.STYLE,"width:${w}px")
+        e.restyle(mut d,mut s)
+        assert tree.try_reflow(d,s,mut db,Map.new(),o)
+        assert tree.matches_layout(run(d,s,mut db,Map.new(),o))
+    }
+}
+
+test "the checker compares even baseline-less lines at block interruptions" {
+    let p = page()
+    let x = add(mut p,0,style(.Block))
+    let i = add(mut p,x,style(.Inline))
+    let b = add(mut p,i,style(.Block))
+    let _ = words(mut p,b,"word")
+    let a = solve(p)
+    let fresh = solve(p)
+    assert a.matches_layout(fresh)
+    assert a.lines.len() > 1
+    fresh.lines[1].baseline = 123.0
+    assert !a.matches_layout(fresh)
+}
+
+test "inline style selector introducing first-letter invalidates the previously unsplit leaf" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    let n = d.create_text("Abc")
+    d.append(h,n)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("div[style]::first-letter{font-size:30px}","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let opts = Options { viewport:base.Size { w:300.0,h:200.0 } }
+    let tree = run(d,s,mut db,Map.new(),opts)
+    d.set_attr(h,base.atom.STYLE,"color:red")
+    e.restyle(mut d,mut s)
+    assert !tree.try_update(d,s)
+    assert !tree.try_reflow(d,s,mut db,Map.new(),opts)
+    tree = run(d,s,mut db,Map.new(),opts)
+    assert (tree.text.to_str() ?? "") == "Abc"
+    let letters:u32 = 0
+    for b in tree.boxes { if b.pseudo is .FirstLetter { letters += 1 } }
+    assert letters == 1
+}
+
+test "one geometry read after multiple writes observes the final state" {
+    let d = dom.Document.new()
+    let x = d.create_element("div")
+    d.append(d.root,x)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("body:has(.aside){padding:4px}","")])
+    let s = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let opts = Options { viewport:base.Size { w:300.0,h:200.0 } }
+    let tree = run(d,s,mut db,Map.new(),opts)
+    d.log_mutations = true
+    d.set_attr(x,base.atom.STYLE,"width:48px")
+    d.set_attr(x,base.atom.STYLE,"width:100px;height:7px")
+    e.restyle(mut d,mut s)
+    assert tree.try_reflow(d,s,mut db,Map.new(),opts)
+    assert tree.boxes[tree.of_node[x.ix]].w == 100.0
+    d.set_attr(x,base.atom.STYLE,"width:100px;height:7px;color:blue")
+    d.set_attr(x,base.atom.STYLE,"width:100px;height:7px;color:red")
+    e.restyle(mut d,mut s)
+    assert tree.try_update(d,s)
+    assert tree.version == d.version
+}
+
+test "rebound text keeps the unrounded plain line width on successive geometry changes" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let label = add_label(mut d,root,"div","one two")
+    let e = css.Engine.new(css.Media {})
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:300.25,h:200.0 } }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    for w in [140u32,112,150] {
+        d.set_attr(label,base.atom.STYLE,"color:red;width:${w}px")
+        e.restyle(mut d,mut s)
+        assert t.try_reflow(d,s,mut db,Map.new(),o)
+        assert t.matches_layout(run(d,s,mut db,Map.new(),o))
+    }
+}

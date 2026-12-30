@@ -1,0 +1,43 @@
+namespace layout
+
+test "area-only tracks use automatic sizes and continue their pattern past the explicit grid" {
+    let p = page()
+    let g = grid_spec([.Size(px(60.0))])
+    g.areas = [[base.NO_ATOM,base.NO_ATOM]]
+    g.auto_columns = [.Size(px(40.0)),.Size(px(70.0))]
+    let root = add(mut p,0,grid_box(move g))
+    let _ = add(mut p,root,style(.Block))
+    let second = add(mut p,root,style(.Block))
+    let s = style(.Block)
+    s.grid_column = (.Line(3),.Auto)
+    let third = add(mut p,root,move s)
+    let t = solve(p)
+    assert rect(t,second).w == 40.0
+    assert rect(t,third).w == 70.0
+}
+
+test "spanning content sizes indefinite fr rows by a common fraction" {
+    let p = page()
+    let g = grid_spec([.Size(.Auto)])
+    let icon = p.doc.atoms.intern("icon")
+    let title = p.doc.atoms.intern("heading")
+    let note = p.doc.atoms.intern("note")
+    g.areas = [[icon,title],[icon,note]]
+    g.auto_columns = [.Fr(1.0)]
+    g.rows.tracks = [.Fr(1.0),.Fr(1.0)]
+    let s = grid_box(move g)
+    s.row_gap = px(0.0)
+    let root = add(mut p,0,move s)
+    let a = style(.Block)
+    a.grid_row = (.Line(1),.Line(3))
+    let item = add(mut p,root,move a)
+    let _ = add(mut p,item,sized(80.0,100.0))
+    let b = add(mut p,root,style(.Block))
+    let _ = add(mut p,b,sized(100.0,20.0))
+    let z = add(mut p,root,style(.Block))
+    let _ = add(mut p,z,sized(75.0,40.0))
+    let t = solve(p)
+    assert rect(t,root).h == 100.0
+    assert rect(t,b) == base.Rect { x:90.0,y:0.0,w:310.0,h:50.0 }
+    assert rect(t,z).y == 50.0
+}

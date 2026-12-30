@@ -1,0 +1,114 @@
+namespace css
+
+test "long tag filter rechecks positive names after DOM mutation without pruning negatives" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let first = d.create_element("a")
+    let next = d.create_element("i")
+    d.append(root,first)
+    d.append(root,next)
+    for i in 0..260 { let b = d.create_element("a"); d.append(root,b) }
+    let source = "a:not(.unseen){height:42px}a:has(+ .later){width:81px}"
+    for i in 0..14 { source.push("a:where(.absent$i){height:5px}") }
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet(source,"")])
+    let before = e.style_all(mut d)
+    assert computed_text(before,first,.None,"height") == "42px"
+    assert computed_text(before,first,.None,"width") == "auto"
+    d.set_attr(next,base.atom.CLASS,"later")
+    let after = e.style_all(mut d)
+    assert computed_text(after,first,.None,"width") == "81px"
+    assert computed_text(after,first,.None,"height") == "42px"
+}
+
+test "registration groups reuse computed defaults across sizes but not em lengths" {
+    let d = dom.Document.new()
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @property --width { syntax:"<length>"; inherits:false; initial-value:2px }
+    p { --width:8px }
+    span { --width:2em }
+    .small { font-size:10px }
+    .big { font-size:16px }
+    ""","")])
+    let nodes:Vec<base.NodeId> = []
+    for tag in ["p","span"] {
+        for name in ["small","big"] {
+            let n = d.create_element(tag)
+            d.set_attr(n,base.atom.CLASS,name)
+            d.append(root,n)
+            nodes.push(n)
+        }
+    }
+    let st = e.style_all(mut d)
+    let widths = ["8px","8px","20px","32px"]
+    for i in 0..nodes.len() { assert computed_text(st,nodes[i],.None,"--width") == widths[i] }
+}
+
+test "long tag candidates in quirks mode retain folded class and id names" {
+    let d = dom.Document.new()
+    d.quirks = .Yes
+    let root = d.create_element("div")
+    d.append(d.root,root)
+    let target = d.create_element("a")
+    d.set_attr(target,base.atom.CLASS,"Case")
+    d.set_attr(target,base.atom.ID,"Another")
+    d.append(root,target)
+    for i in 0..256 { let a = d.create_element("a"); d.append(root,a) }
+    let source = "a:is(.case){height:11px}a:is(#another){width:12px}"
+    for i in 0..14 { source.push("a:where(.absent$i){height:5px}") }
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet(source,"")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,target,.None,"width") == "12px"
+    assert computed_text(st,target,.None,"height") == "11px"
+}
+
+test "indexing a repeated conditional layer observes each media change" {
+    let d = dom.Document.new()
+    let node = d.create_element("p")
+    d.append(d.root,node)
+    let e = Engine.new(Media { width:900.0 })
+    let sheet = parse_sheet("""
+      @layer a,b;
+      @layer b { @media (min-width:800px) { p { width:23px } p { height:37px } } }
+      @layer a { p { width:3px; height:7px } }
+    ""","")
+    e.set_sheets([move sheet])
+    for width in [900.0f32,600.0,800.0] {
+        e.media.width = width
+        let st = e.style_all(mut d)
+        assert computed_text(st,node,.None,"width") == (if width < 800.0 { "3px" } else { "23px" })
+        assert computed_text(st,node,.None,"height") == (if width < 800.0 { "7px" } else { "37px" })
+    }
+}
+
+test "the bucket proves one key only, not a second class, tag or ancestor" {
+    let d = dom.Document.new()
+    let x = d.create_element("section")
+    let a = d.create_element("div")
+    d.append(d.root,x)
+    d.append(x,a)
+    d.set_attr(a,base.atom.ID,"item")
+    d.set_attr(a,base.atom.CLASS,"plain")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    section .plain { width:13px }
+    #item.more { width:19px }
+    .plain.more { height:33px }
+    p.plain { height:40px }
+    .plain .plain { height:41px }
+    .plain:is(.more) { height:42px }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,a,.None,"width") == "13px"
+    assert computed_text(st,a,.None,"height") == "auto"
+    assert !matches(d,a,parse_selector(".more")?)
+    d.set_attr(a,base.atom.CLASS,"plain more")
+    st = e.style_all(mut d)
+    assert computed_text(st,a,.None,"width") == "19px"
+    assert computed_text(st,a,.None,"height") == "42px"
+}

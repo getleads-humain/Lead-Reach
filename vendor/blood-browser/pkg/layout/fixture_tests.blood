@@ -1,0 +1,73 @@
+namespace layout
+
+/// Deterministic styles for the embedded Liberation Sans.
+priv fn text_style() -> css.TextStyle {
+    css.TextStyle {
+        color:base.BLACK, families:[], size:16.0, weight:400, slant:.Normal, stretch:100.0
+        line_height:.Px(20.0), letter_spacing:0.0, word_spacing:0.0, align:.Start, align_last:.Start
+        indent:.Px(0.0), transform:.None, white_space:.Normal, word_break:.Normal, overflow_wrap:.Normal
+        hyphens_auto:false, tab_size:8.0, tab_size_px:false, direction:.Ltr, writing_mode:.HorizontalTb
+        visibility:.Visible, list_type:.Disc, list_image:.None, list_inside:false, border_collapse:.Separate
+        border_spacing:base.Size { w:0.0,h:0.0 }, caption_bottom:false, empty_cells_hide:false
+        small_caps:false, kerning:true, ligatures:true, features:[], shadows:[], fill:.None, lang:"", pointer_events:true, cursor:""
+    }
+}
+
+priv fn style(d: css.Display) -> css.ComputedStyle {
+    let z = css.Len.Px(0.0)
+    let side = css.BorderSide { width:0.0, style:.None, color:base.BLACK }
+    css.ComputedStyle {
+        text:0, display:d, display_original:d, position:.Static, float:.None, clear:.None
+        overflow_x:.Visible, overflow_y:.Visible, box_sizing:.ContentBox, width:.Auto,height:.Auto
+        min_width:.Auto,min_height:.Auto,max_width:.None,max_height:.None,aspect_ratio:0.0,aspect_auto:false
+        margin:[css.LenAuto.Len(z);4],padding:[z;4],inset:[css.LenAuto.Auto;4],border:[side;4]
+        radius:[css.Radius { x:z,y:z };4],outline:side,outline_offset:0.0,background:base.TRANSPARENT
+        bg_layers:[],mask_layers:[],box_shadows:[],opacity:1.0,z_index:.None,vertical_align:.Baseline
+        decoration:css.Decoration { lines:0,style:.Solid,color:base.BLACK,thickness:.Auto,offset:.Auto }
+        text_overflow_ellipsis:false,line_clamp:0,unicode_bidi:.Normal,transform:[],transform_origin:(z,z)
+        filters:[],backdrop_filters:[],blend:0,isolate:false,will_change_stacking:false,clip_path:""
+        object_fit:.Fill,object_position:(z,z),table_layout_fixed:false,flex_direction:.Row,flex_wrap:.NoWrap
+        flex_grow:0.0,flex_shrink:1.0,flex_basis:.Auto,order:0,justify_content:.Normal,align_content:.Normal
+        align_items:.Normal,align_self:.Auto,justify_items:.Normal,justify_self:.Auto,row_gap:.Auto,column_gap:.Auto
+        grid:.None,grid_column:(.Auto,.Auto),grid_row:(.Auto,.Auto),column_count:0,column_width:.Auto
+        column_rule:side,column_span_all:false,content:[],counter_reset:[],counter_increment:[],counter_set:[]
+        appearance_none:false,contain:0,content_visibility_hidden:false,container_type:0
+    }
+}
+
+priv struct Page { doc:dom.Document, s:css.Styles, images:Map<u32,Replaced> }
+
+priv fn page() -> Page {
+    Page { doc:dom.Document.new(),s:css.Styles { of_node:[NONE],pool:[],texts:[text_style()],pseudos:Map.new(),exprs:[],strings:[],version:0 },images:Map.new() }
+}
+
+priv fn element(mut p: Page, parent: u32, name: str, move s: css.ComputedStyle) -> u32 {
+    let n = p.doc.create_element(name)
+    p.doc.append(base.NodeId { ix:parent },n)
+    p.s.of_node.push(p.s.pool.len().to_u32())
+    p.s.pool.push(move s)
+    n.ix
+}
+
+priv fn add(mut p:Page, parent:u32, move s:css.ComputedStyle) -> u32 { element(mut p,parent,"div",move s) }
+
+priv fn words(mut p: Page, parent:u32, text:str) -> u32 {
+    let n = p.doc.create_text(text)
+    p.doc.append(base.NodeId { ix:parent },n)
+    p.s.of_node.push(NONE)
+    n.ix
+}
+
+priv fn solve(p:Page) -> Tree {
+    let db = fonts.FontDb.new()
+    run(p.doc,p.s,mut db,p.images,Options { viewport:base.Size { w:400.0,h:300.0 } })
+}
+
+priv fn rect(t:Tree,n:u32) -> base.Rect { t.page_rect(t.of_node[n]) }
+priv fn px(v:f32) -> css.Dim { .Len(.Px(v)) }
+priv fn sized(w:f32,h:f32) -> css.ComputedStyle {
+    let s = style(.Block)
+    s.width = px(w)
+    s.height = px(h)
+    move s
+}

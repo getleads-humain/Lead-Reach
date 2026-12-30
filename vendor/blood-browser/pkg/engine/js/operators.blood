@@ -1,0 +1,159 @@
+namespace js
+
+/// Binary operation numbers are the ordinals of js.ast.Binary.
+@inline
+priv fn binary(mut rt: Runtime, op: u32, a: Value, b: Value) -> Value fails { Throw } {
+    if a.is_number() && b.is_number() && op < 20 {
+        if a.is_int() && b.is_int() && op < 2 {
+            let x = a.as_int().to_i64()
+            let y = b.as_int().to_i64()
+            let n = if op == 0 { x + y } else { x - y }
+            if n.to_i32().to_i64() == n { return Value.int(n.to_i32()) }
+            return Value.double(n.to_f64())
+        }
+        return numeric(op, a.as_num(), b.as_num())
+    }
+    binary_slow(mut rt, op, a, b)?
+}
+
+@inline
+priv fn numeric(op: u32, x: f64, y: f64) -> Value {
+    match op {
+        0 => Value.num(x + y)
+        1 => Value.num(x - y)
+        2 => Value.num(x * y)
+        3 => Value.num(x / y)
+        4 => Value.num(js.num.fmod(x, y))
+        5 => Value.num(js.num.pow(x, y))
+        6 => Value.int((js.num.to_uint32(x) << (js.num.to_uint32(y) & 31)).to_i32())
+        7 => Value.int(js.num.to_int32(x) >> (js.num.to_int32(y) & 31))
+        8 => Value.uint((js.num.to_uint32(x) >> (js.num.to_uint32(y) & 31)).to_u64())
+        9 => Value.int(js.num.to_int32(x) & js.num.to_int32(y))
+        10 => Value.int(js.num.to_int32(x) | js.num.to_int32(y))
+        11 => Value.int(js.num.to_int32(x) ^ js.num.to_int32(y))
+        12 | 14 => Value.bool(x == y)
+        13 | 15 => Value.bool(x != y)
+        16 => Value.bool(x < y)
+        17 => Value.bool(x <= y)
+        18 => Value.bool(x > y)
+        _ => Value.bool(x >= y)
+    }
+}
+
+@inline(never)
+priv fn binary_slow(mut rt: Runtime, op: u32, a: Value, b: Value) -> Value fails { Throw } {
+    if op == 12 || op == 13 { return Value.bool(rt.loose_eq(a, b)? == (op == 12)) }
+    if op == 14 || op == 15 { return Value.bool(rt.strict_eq(a, b) == (op == 14)) }
+    if op == 20 {
+        if !b.is_object() { fail rt.type_error("Right-hand side of in is not an object") }
+        let k = rt.to_key(a)?
+        return Value.bool(rt.has(b, k)?)
+    }
+    if op == 21 {
+        if !b.is_object() { fail rt.type_error("Right-hand side of instanceof is not an object") }
+        let f = rt.get_method(b, js.sym.AT_HAS_INSTANCE)?
+        if rt.class_of(f) == CLASS_NATIVE && quick_number(rt, f) == Q_HAS_INSTANCE { return ordinary_instance(mut rt, b, a)? }
+        if !f.is_undefined() {
+            let v = rt.call(f, b, [a])?
+            return Value.bool(rt.truthy(v))
+        }
+        if !rt.is_callable(b) { fail rt.type_error("Not callable") }
+        return ordinary_instance(mut rt, b, a)?
+    }
+    if op > 0 && op < 12 {
+        let left = rt.to_numeric(a)?
+        let right = rt.to_numeric(b)?
+        if left.is_bigint() || right.is_bigint() { return big_op(mut rt, op, left, right)? }
+        return numeric(op, left.as_num(), right.as_num())
+    }
+    let hint = if op == 0 { Hint.Default } else { Hint.Number }
+    let x = rt.to_primitive(a, hint)?
+    let y = rt.to_primitive(b, hint)?
+    if op == 0 && (x.is_string() || y.is_string()) {
+        let l = rt.to_string(x)?
+        let r = rt.to_string(y)?
+        return rt.concat(l, r)?
+    }
+    if op >= 16 && x.is_string() && y.is_string() {
+        return order_result(op, rt.str_cmp(x, y))
+    }
+    if x.is_bigint() || y.is_bigint() { return big_op(mut rt, op, x, y)? }
+    let lhs = rt.to_number(x)?
+    let rhs = rt.to_number(y)?
+    numeric(op, lhs, rhs)
+}
+
+priv fn order_result(op: u32, cmp: Ordering) -> Value {
+    Value.bool(match op { 16 => cmp is .Less, 17 => !(cmp is .Greater), 18 => cmp is .Greater, _ => !(cmp is .Less) })
+}
+
+priv fn ordinary_instance(mut rt: Runtime, ctor: Value, x: Value) -> Value fails { Throw } {
+    if !rt.is_callable(ctor) || !x.is_object() { return FALSE }
+    if rt.class_of(ctor) == CLASS_BOUND {
+        let target = rt.hidden(ctor, 0)
+        return binary_slow(mut rt, 21, x, target)?
+    }
+    let p = rt.get(ctor, js.sym.PROTOTYPE)?
+    if !p.is_object() { fail rt.type_error("Non-object prototype in instanceof") }
+    let at = x
+    while at.is_object() {
+        at = rt.proto_of(at.ix())?
+        if at == p { return TRUE }
+    }
+    FALSE
+}
+
+priv fn unary(mut rt: Runtime, op: u32, x: Value) -> Value fails { Throw } {
+    match op {
+        1 => Value.num(rt.to_number(x)?)
+        2 => Value.bool(!rt.truthy(x))
+        4 => rt.type_of(x)
+        5 => UNDEFINED
+        6 => TRUE
+        _ => {
+            let n = rt.to_numeric(x)?
+            if n.is_bigint() {
+                let v = runtime_big(rt, n)
+                return store_big(mut rt, if op == 0 { v.neg() } else { v.bit_not() })
+            }
+            if op == 0 { Value.num(-n.as_num()) } else { Value.int(~js.num.to_int32(n.as_num())) }
+        }
+    }
+}
+
+priv fn big_op(mut rt: Runtime, op: u32, x: Value, y: Value) -> Value fails { Throw } {
+    if !x.is_bigint() || !y.is_bigint() {
+        if op < 16 { fail rt.type_error("Cannot mix BigInt and other types") }
+        let a = runtime_big(rt, if x.is_bigint() { x } else { y })
+        let b = if x.is_bigint() { y } else { x }
+        let cmp = if b.is_string() {
+            let t = rt.to_utf8(b)
+            let .Some(n) = js.big.from_text(t) else { return FALSE }
+            a.cmp(n)
+        } else {
+            let .Some(c) = js.big.cmp_f64(a, rt.to_number(b)?) else { return FALSE }
+            c
+        }
+        return order_result(if x.is_bigint() { op } else { op ^ 2 }, cmp)
+    }
+    let a = runtime_big(rt, x)
+    let b = runtime_big(rt, y)
+    if op >= 16 { return order_result(op, a.cmp(b)) }
+    if op == 5 && b.is_neg() { fail rt.range_error("Negative exponent") }
+    let r: Option<std.bigint.BigInt> = match op {
+        0 => js.big.add(a, b)
+        1 => js.big.sub(a, b)
+        2 => js.big.mul(a, b)
+        3 => js.big.div(a, b)
+        4 => js.big.rem(a, b)
+        5 => js.big.pow(a, b)
+        6 => js.big.shl(a, b)
+        7 => js.big.shr(a, b)
+        9 => .Some(a.bit_and(b))
+        10 => .Some(a.bit_or(b))
+        11 => .Some(a.bit_xor(b))
+        _ => { fail rt.type_error("BigInt has no unsigned shift") }
+    }
+    let .Some(n) = r else { fail rt.range_error("Invalid BigInt operation") }
+    store_big(mut rt, n)
+}

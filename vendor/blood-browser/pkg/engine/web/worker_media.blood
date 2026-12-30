@@ -1,0 +1,99 @@
+namespace web
+
+/// Never put a heap-local js.Value in an image payload. A view is an edge
+/// in the graph, and its pixels might also be reachable by another path.
+priv enum WireMedia {
+    Files(Vec<u32>)
+    Pixels { w:u32, h:u32, format:ImageDataPixelFormat, space:PredefinedColorSpace, view_id:u32 }
+    Bitmap(ImageBitmap)
+    Surface { w:u64, h:u64 }
+}
+
+priv fn media_class(cls:u16) -> bool {
+    cls is CLS_FILE_LIST | CLS_IMAGE_DATA | CLS_IMAGE_BITMAP | CLS_OFFSCREEN_CANVAS
+}
+
+priv fn transferable_media(mut rt:js.Runtime, r:Ref) fails { js.Throw } {
+    cv_transferable(rt,r) catch { NotFound {} => fail clone_error(mut rt) }
+    // A placeholder is owned by a document's rendering state, not just
+    // by this canvas. Linking it across heaps isn't supported yet.
+    if r.cls == CLS_OFFSCREEN_CANVAS && rt.host.slots.offscreen_canvas.at[r.ix].placeholder.is_some() {
+        fail clone_error(mut rt)
+    }
+}
+
+priv fn pack_media(mut rt:js.Runtime, mut graph:WireGraph, r:Ref, ix:u32, depth:u32) -> u32 fails { js.Throw } {
+    let item: WireMedia = match r.cls {
+        CLS_FILE_LIST => {
+            let ids: Vec<u32> = []
+            let n = rt.host.slots.file_list.at[r.ix].files.len()
+            if n > 65536 { fail clone_error(mut rt) }
+            for i in 0..n {
+                let v = rt.host.slots.file_list.at[r.ix].files[i]
+                ids.push(wire_encode(mut rt,mut graph,v,depth+1)?)
+            }
+            graph.bytes += n*4
+            .Files(move ids)
+        }
+        CLS_IMAGE_DATA => {
+            let d = rt.host.slots.image_data.at[r.ix]
+            let view_id = wire_encode(mut rt,mut graph,d.bytes,depth+1)?
+            .Pixels { w:d.w, h:d.h, format:d.format, space:d.space, view_id }
+        }
+        CLS_IMAGE_BITMAP => {
+            transferable_media(mut rt,r)?
+            graph.bytes += rt.host.slots.image_bitmap.at[r.ix].bm.px.len()
+            if graph.bytes > 16777216 { fail clone_error(mut rt) }
+            if graph.canvases.contains(ix) { .Bitmap(ImageBitmap {}) }
+            else { .Bitmap(rt.host.slots.image_bitmap.at[r.ix].clone()) }
+        }
+        CLS_OFFSCREEN_CANVAS => {
+            if !graph.canvases.contains(ix) { fail clone_error(mut rt) }
+            .Surface { w:0, h:0 }
+        }
+        _ => fail clone_error(mut rt)
+    }
+    let id = graph.media.len().to_u32()
+    graph.media.push(move item)
+    graph.bytes += 64
+    id
+}
+
+/// The preflight pass has validated every transfer. Even a transferred
+/// bitmap not referenced by the message is detached here.
+priv fn move_media(mut rt:js.Runtime, mut graph:WireGraph, r:Ref, ix:u32) {
+    let item: WireMedia = if r.cls == CLS_IMAGE_BITMAP {
+        .Bitmap(std.mem.replace(mut rt.host.slots.image_bitmap.at[r.ix],ImageBitmap {}))
+    } else {
+        let c = std.mem.replace(mut rt.host.slots.offscreen_canvas.at[r.ix],OffscreenCanvas { detached:true })
+        .Surface { w:c.w, h:c.h }
+    }
+    if graph.seen.lookup(ix) is .Some(i) {
+        let id = graph.nodes[i].length
+        graph.media[id] = move item
+    }
+}
+
+priv fn unpack_media(mut rt:js.Runtime, mut item:WireMedia, values:Vec<js.Value>) -> js.Value {
+    match move std.mem.replace(mut item,WireMedia.Files([])) {
+        .Files(ids) => {
+            let files: Vec<js.Value> = []
+            for id in ids { files.push(values[id]) }
+            let h = add_file_list(mut rt,FileList { files:move files })
+            wrap_file_list(mut rt,h)
+        }
+        .Pixels { w, h, format, space, view_id } => {
+            let slot = add_image_data(mut rt,ImageData { w,h,format,space,bytes:values[view_id] })
+            wrap_image_data(mut rt,slot)
+        }
+        .Bitmap(image) => {
+            rt.charge(image.bm.px.len())
+            let h = add_image_bitmap(mut rt,move image)
+            wrap_image_bitmap(mut rt,h)
+        }
+        .Surface { w,h } => {
+            let slot = add_offscreen_canvas(mut rt,OffscreenCanvas { w,h })
+            wrap_offscreen_canvas(mut rt,slot)
+        }
+    }
+}

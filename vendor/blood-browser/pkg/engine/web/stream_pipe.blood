@@ -1,0 +1,328 @@
+namespace web
+
+pub struct CountQueuingStrategy { pub high: f64 = 0.0, pub size: js.Value = js.UNDEFINED }
+pub struct ByteLengthQueuingStrategy { pub high: f64 = 0.0, pub size: js.Value = js.UNDEFINED }
+pub fn CountQueuingStrategy.trace(s: CountQueuingStrategy, mut m: Trace) { m.value(s.size) }
+pub fn ByteLengthQueuingStrategy.trace(s: ByteLengthQueuingStrategy, mut m: Trace) { m.value(s.size) }
+pub fn CountQueuingStrategy_new(mut rt: js.Runtime, init: QueuingStrategyInit) -> Handle {
+    let size = stream_intrinsic(mut rt,23)
+    add_count_queuing_strategy(mut rt,CountQueuingStrategy { high:init.high_water_mark,size })
+}
+pub fn ByteLengthQueuingStrategy_new(mut rt: js.Runtime, init: QueuingStrategyInit) -> Handle {
+    let size = stream_intrinsic(mut rt,24)
+    add_byte_length_queuing_strategy(mut rt,ByteLengthQueuingStrategy { high:init.high_water_mark,size })
+}
+pub fn CountQueuingStrategy_size(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.count_queuing_strategy.at[this.ix].size }
+pub fn ByteLengthQueuingStrategy_size(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.byte_length_queuing_strategy.at[this.ix].size }
+pub fn CountQueuingStrategy_high_water_mark(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.count_queuing_strategy.at[this.ix].high }
+pub fn ByteLengthQueuingStrategy_high_water_mark(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.byte_length_queuing_strategy.at[this.ix].high }
+
+/// Cache the common strategy functions and iterator prototype per realm.
+/// Only root indices (not cross-heap values) live on the shared Host.
+priv fn stream_intrinsic(mut rt: js.Runtime, id: u32) -> js.Value {
+    let key = (rt.host.at.to_u64() << 32) | id.to_u64()
+    if rt.host.network.stream_roots.lookup(key) is .Some(ix) { return rt.rooted(js.Root { ix }) }
+    let obj = if id == 25 {
+        let proto = rt.new_object_with(rt.proto(js.P_ASYNC_ITERATOR),js.CLASS_OBJECT,0)
+        let next = stream_native(mut rt,25,[js.UNDEFINED])
+        let end = stream_native(mut rt,26,[js.UNDEFINED])
+        rt.define(proto,js.sym.NEXT,next)
+        rt.define(proto,js.sym.RETURN,end)
+        proto
+    } else { stream_native(mut rt,id,[js.UNDEFINED]) }
+    let root = rt.root(obj)
+    rt.host.network.stream_roots.insert(key,root.ix)
+    obj
+}
+pub fn ReadableStream_values(mut rt: js.Runtime, this: Handle, options: ReadableStreamIteratorOptions) -> js.Value fails { js.Throw } {
+    let reader = acquire_reader(mut rt,this,false)?
+    let stream = wrap_readable_stream(mut rt,this)
+    let proto = stream_intrinsic(mut rt,25)
+    rt.new_state_object(proto,0x526561,[stream,reader,js.Value.bool(options.prevent_cancel),js.UNDEFINED])
+}
+priv fn stream_iter_enqueue(mut rt: js.Runtime, id: u32, it: js.Value, value: js.Value) -> js.Value fails { js.Throw } {
+    let previous = rt.hidden(it,4)
+    let result = if previous.is_undefined() { iter_op(mut rt,id,it,value)? } else {
+        let op = stream_native(mut rt,id+21,[it,value])
+        rt.then(previous,op,op)
+    }
+    rt.set_hidden(it,4,result)
+    result
+}
+priv fn iter_release(mut rt: js.Runtime, it: js.Value) {
+    let reader = rt.hidden(it,2)
+    if reader.is_object() {
+        let h = value_handle(rt,reader)
+        rt.set_hidden(it,2,js.UNDEFINED)
+        ReadableStreamDefaultReader_release_lock(mut rt,h)
+    }
+}
+priv fn iter_op(mut rt: js.Runtime, id: u32, it: js.Value, arg: js.Value) -> js.Value fails { js.Throw } {
+    if id == 29 { return rt.iter_result(it,true) }
+    if id == 27 {
+        if rt.get(arg,js.sym.DONE)? == js.TRUE { iter_release(mut rt,it) }
+        return arg
+    }
+    if id == 28 { iter_release(mut rt,it); fail js.Throw { v:arg } }
+    let stream = rt.hidden(it,1)
+    if !rt.hidden(it,2).is_object() {
+        let result = rt.iter_result(if id == 26 { arg } else { js.UNDEFINED },true)
+        return fetch_ok(mut rt,result)
+    }
+    if id == 26 {
+        let h = value_handle(rt,stream)
+        let p = if rt.hidden(it,3) == js.TRUE { fetch_ok(mut rt,js.UNDEFINED) } else { read_cancel(mut rt,h,arg) }
+        iter_release(mut rt,it)
+        let done = stream_native(mut rt,29,[arg])
+        return rt.then(p,done,js.UNDEFINED)
+    }
+    let p = reader_read(mut rt,stream,js.UNDEFINED,1)?
+    let ok = stream_native(mut rt,27,[it])
+    let no = stream_native(mut rt,28,[it])
+    rt.then(p,ok,no)
+}
+
+pub fn ReadableStream_from(mut rt: js.Runtime, source: js.Value) -> js.Value fails { js.Throw } {
+    if !source.is_object() { fail rt.type_error("Expected iterable object") }
+    let it = rt.async_iterate(source)?
+    let h = add_readable_stream(mut rt,ReadableStream { source:it.object, high:0.0 })
+    let stream = wrap_readable_stream(mut rt,h)
+    let state = rt.new_state_object(js.NULL,0x46726f,[stream,it.object,it.next])
+    let pull = stream_native(mut rt,40,[state])
+    let cancel = stream_native(mut rt,42,[state])
+    rt.host.slots.readable_stream.at[h.ix].pull = pull
+    rt.host.slots.readable_stream.at[h.ix].cancel = cancel
+    stream
+}
+priv fn from_op(mut rt: js.Runtime, op: u32, state: js.Value, arg: js.Value) -> js.Value fails { js.Throw } {
+    let stream = rt.hidden(state,1)
+    let it = rt.hidden(state,2)
+    let next = rt.hidden(state,3)
+    let h = value_handle(rt,stream)
+    if op == 40 {
+        let result = rt.call(next,it,[])?
+        let p = rt.promise_of(result)?
+        let handle = stream_native(mut rt,41,[state])
+        return rt.then(p,handle,js.UNDEFINED)
+    }
+    if op == 42 {
+        let end = rt.get_method(it,js.sym.RETURN)?
+        if end.is_undefined() { return js.UNDEFINED }
+        let v = rt.call(end,it,[arg])?
+        let p = rt.promise_of(v)?
+        let valid = stream_native(mut rt,48,[js.UNDEFINED])
+        return rt.then(p,valid,js.UNDEFINED)
+    }
+    if !arg.is_object() { fail rt.type_error("Invalid iterator result") }
+    let done = rt.get(arg,js.sym.DONE)?
+    if rt.truthy(done) { read_close(mut rt,h)? }
+    else {
+        let v = rt.get(arg,js.sym.VALUE)?
+        read_enqueue(mut rt,h,v)?
+    }
+    js.UNDEFINED
+}
+
+/// Pipe state: source, reader, destination, writer, completion, prevent
+/// flags, shutdown, abort signal, abort listener, pending read, in-flight write
+/// count, shutdown cause and reason, action count, shutdown started, EOF observed.
+priv fn pipe_watch(mut rt: js.Runtime, state: js.Value, p: js.Value, ok: u32, no: u32) {
+    let success = stream_native(mut rt,ok,[state])
+    let failure = stream_native(mut rt,no,[state])
+    let _ = rt.then(p,success,failure)
+}
+priv fn pipe_finish(mut rt: js.Runtime, state: js.Value, failed: bool, result: js.Value) {
+    if rt.hidden(state,7) == js.TRUE { return }
+    rt.set_hidden(state,7,js.TRUE)
+    let reader = value_handle(rt,rt.hidden(state,2))
+    let writer = value_handle(rt,rt.hidden(state,4))
+    let p = rt.hidden(state,5)
+    let signal = unwrap(rt,rt.hidden(state,8))
+    let listener = rt.hidden(state,9)
+    if signal.cls == CLS_ABORT_SIGNAL { let _ = try EventTarget_remove_event_listener(mut rt,signal,"abort",listener,js.UNDEFINED) }
+    ReadableStreamDefaultReader_release_lock(mut rt,reader)
+    WritableStreamDefaultWriter_release_lock(mut rt,writer)
+    if failed { rt.reject(p,result) } else { rt.resolve(p,js.UNDEFINED) }
+}
+/// Shutdown is two-phase. First wait for issued writes, then run all
+/// requested propagation actions. A rejected action supersedes the
+/// original reason. Release the two locks only when shutdown is complete.
+priv fn pipe_actions(mut rt: js.Runtime, state: js.Value) fails { js.Throw } {
+    let cause = rt.hidden(state,12).ix()
+    if cause == 0 || rt.hidden(state,15) == js.TRUE { return }
+    let dest = value_handle(rt,rt.hidden(state,3))
+    if rt.hidden(state,11).ix() != 0 && rt.host.slots.writable_stream.at[dest.ix].failure.is_empty() { return }
+    rt.set_hidden(state,15,js.TRUE)
+    let reason = rt.hidden(state,13)
+    let flags = rt.hidden(state,6).ix()
+    let source = value_handle(rt,rt.hidden(state,1))
+    let tasks: Vec<js.Value> = []
+    if cause == 35 && flags & 1 == 0 {
+        if rt.host.slots.writable_stream.at[dest.ix].errored {
+            fail js.Throw { v:rt.host.slots.writable_stream.at[dest.ix].failure }
+        }
+        if !rt.host.slots.writable_stream.at[dest.ix].closing {
+            tasks.push(write_queue(mut rt,dest,js.UNDEFINED,true)?)
+        }
+    }
+    if cause is 33 | 36 && flags & 2 == 0 && (cause != 36 || rt.host.slots.writable_stream.at[dest.ix].failure.is_empty()) {
+        tasks.push(write_abort(mut rt,dest,reason)?)
+    }
+    if cause is 34 | 36 && flags & 4 == 0 && !read_done(rt.host.slots.readable_stream.at[source.ix]) {
+        tasks.push(read_cancel(mut rt,source,reason))
+    }
+    if tasks.is_empty() { pipe_finish(mut rt,state,cause != 35,reason); return }
+    rt.set_hidden(state,14,js.Value.raw(tasks.len()))
+    for p in tasks { pipe_watch(mut rt,state,p,74,75) }
+}
+
+priv fn pipe_stop(mut rt: js.Runtime, state: js.Value, op: u32, arg: js.Value) fails { js.Throw } {
+    if rt.hidden(state,12).ix() == 0 {
+        rt.set_hidden(state,12,js.Value.raw(op.to_u64()))
+        rt.set_hidden(state,13,arg)
+    }
+    pipe_actions(mut rt,state)?
+}
+
+priv fn pipe_ready(mut rt: js.Runtime, state: js.Value) {
+    if rt.hidden(state,12).ix() != 0 { return }
+    let writer = value_handle(rt,rt.hidden(state,4))
+    let ready = WritableStreamDefaultWriter_ready(rt,writer)
+    pipe_watch(mut rt,state,ready,31,34)
+}
+priv fn pipe_step(mut rt: js.Runtime, op: u32, state: js.Value, arg: js.Value) {
+    if rt.hidden(state,7) == js.TRUE { return }
+    let source = rt.hidden(state,1)
+    let dest = value_handle(rt,rt.hidden(state,3))
+    try {
+        match op {
+            30 => pipe_ready(mut rt,state)
+            31 => {
+                if rt.hidden(state,12).ix() != 0 { return }
+                rt.set_hidden(state,10,js.TRUE)
+                let p = internal_read(mut rt,source,js.UNDEFINED,1)?
+                pipe_watch(mut rt,state,p,32,33)
+            }
+            32 => {
+                rt.set_hidden(state,10,js.FALSE)
+                if rt.hidden(state,12).ix() != 0 { return }
+                if rt.get(arg,js.sym.DONE)? == js.TRUE {
+                    pipe_stop(mut rt,state,35,js.UNDEFINED)?
+                } else {
+                    let chunk = rt.get(arg,js.sym.VALUE)?
+                    let n = rt.hidden(state,11).ix()
+                    rt.set_hidden(state,11,js.Value.raw(n.to_u64()+1))
+                    let p = write_queue(mut rt,dest,chunk,false)?
+                    pipe_watch(mut rt,state,p,70,76)
+                    // Do not wait for acknowledgement if the destination
+                    // has capacity for another chunk.
+                    pipe_ready(mut rt,state)
+                }
+            }
+            70 | 76 => {
+                let n = rt.hidden(state,11).ix()
+                rt.set_hidden(state,11,js.Value.raw(n.saturating_sub(1).to_u64()))
+                if op == 76 { pipe_stop(mut rt,state,34,arg)? }
+                else { pipe_actions(mut rt,state)? }
+            }
+            72 => {
+                // A queued final chunk may have resolved the last read at
+                // the same time as reader.closed. Deliver that chunk first.
+                rt.set_hidden(state,16,js.TRUE)
+                if rt.hidden(state,10) != js.TRUE { pipe_stop(mut rt,state,35,js.UNDEFINED)? }
+            }
+            73 => {
+                if rt.hidden(state,12).ix() == 0 {
+                    let e = rt.type_error("Destination is closing")
+                    pipe_stop(mut rt,state,34,e.v)?
+                }
+            }
+            33 | 34 => pipe_stop(mut rt,state,op,arg)?
+            77 => pipe_actions(mut rt,state)?
+            36 => {
+                if rt.hidden(state,16) == js.TRUE { return }
+                let sig = value_handle(rt,rt.hidden(state,8))
+                if AbortSignal_aborted(rt,sig) {
+                    let e = AbortSignal_reason(rt,sig)
+                    if rt.hidden(state,12).ix() != 0 { return }
+                    rt.set_hidden(state,12,js.Value.raw(36))
+                    rt.set_hidden(state,13,e)
+                    // Wait for pending startup reactions before invoking the
+                    // two shutdown actions in sink-then-source order.
+                    let job = stream_native(mut rt,77,[state])
+                    rt.enqueue(job)
+                }
+            }
+            74 => {
+                let n = rt.hidden(state,14).ix().saturating_sub(1)
+                rt.set_hidden(state,14,js.Value.raw(n.to_u64()))
+                if n == 0 {
+                    let failed = rt.hidden(state,12).ix() != 35
+                    let reason = rt.hidden(state,13)
+                    pipe_finish(mut rt,state,failed,reason)
+                }
+            }
+            75 => pipe_finish(mut rt,state,true,arg)
+            _ => {}
+        }
+    } catch { js.Throw { v } => pipe_finish(mut rt,state,true,v) }
+}
+
+pub fn ReadableStream_pipe_to(mut rt: js.Runtime, this: Handle, dest: Handle, options: StreamPipeOptions) -> js.Value fails { js.Throw } {
+    if ReadableStream_locked(rt,this) || WritableStream_locked(rt,dest) { fail rt.type_error("Stream is locked") }
+    let source = wrap_readable_stream(mut rt,this)
+    let output = wrap_writable_stream(mut rt,dest)
+    let reader = acquire_reader(mut rt,this,false)?
+    let writer = WritableStream_get_writer(mut rt,dest)?
+    rt.host.slots.readable_stream.at[this.ix].disturbed = true
+    let flags: u64 = 0
+    if options.prevent_close { flags |= 1 }
+    if options.prevent_abort { flags |= 2 }
+    if options.prevent_cancel { flags |= 4 }
+    let promise = rt.new_promise()
+    let signal = wrap_abort_signal(mut rt,options.signal)
+    let state = rt.new_state_object(js.NULL,0x506970,[source,reader,output,writer,promise,js.Value.raw(flags),js.FALSE,signal,js.UNDEFINED,
+        js.FALSE,js.Value.raw(0),js.Value.raw(0),js.UNDEFINED,js.Value.raw(0),js.FALSE,js.FALSE])
+    if signal.is_object() {
+        let listener = stream_native(mut rt,36,[state])
+        rt.set_hidden(state,9,listener)
+        let r = unwrap(rt,signal)
+        EventTarget_add_event_listener(mut rt,r,"abort",listener,js.UNDEFINED)?
+        if AbortSignal_aborted(rt,options.signal) { pipe_step(mut rt,36,state,js.UNDEFINED); return promise }
+    }
+    let read_error = rt.host.slots.readable_stream.at[this.ix].failure
+    let write_error = rt.host.slots.writable_stream.at[dest.ix].failure
+    if !read_error.is_empty() { pipe_step(mut rt,33,state,read_error) }
+    else if !write_error.is_empty() { pipe_step(mut rt,34,state,write_error) }
+    else if read_done(rt.host.slots.readable_stream.at[this.ix]) { pipe_step(mut rt,72,state,js.UNDEFINED) }
+    else if rt.host.slots.writable_stream.at[dest.ix].closing { pipe_step(mut rt,73,state,js.UNDEFINED) }
+    else {
+        let closed = rt.host.slots.writable_stream.at[dest.ix].closed
+        let eof = rt.host.slots.readable_stream.at[this.ix].closed
+        pipe_watch(mut rt,state,eof,72,33)
+        pipe_watch(mut rt,state,closed,73,34)
+        pipe_ready(mut rt,state)
+    }
+    promise
+}
+pub fn ReadableStream_pipe_through(mut rt: js.Runtime, this: Handle, pair: ReadableWritablePair, options: StreamPipeOptions) -> Handle fails { js.Throw } {
+    let p = ReadableStream_pipe_to(mut rt,this,pair.writable,options)?
+    let ignore = stream_native(mut rt,37,[js.UNDEFINED])
+    let _ = rt.then(p,js.UNDEFINED,ignore)
+    pair.readable
+}
+priv fn text_stream(mut rt: js.Runtime, h: Handle) -> Handle fails { js.Throw } {
+    let pair = codec_pair(mut rt,2,TextDecoder {})?
+    let readable = value_handle(rt,pair.readable)
+    let writable = value_handle(rt,pair.writable)
+    ReadableStream_pipe_through(mut rt,h,ReadableWritablePair { readable,writable },StreamPipeOptions {})?
+}
+pub fn Blob_text_stream(mut rt: js.Runtime, this: Handle) -> Handle fails { js.Throw } {
+    let stream = Blob_stream(mut rt,this)?
+    text_stream(mut rt,stream)?
+}
+pub fn Body_text_stream(mut rt: js.Runtime, this: Ref) -> Handle fails { js.Throw } {
+    let b = Body_body(rt,this)
+    let h = if b.is_object() { value_handle(rt,b) } else { bytes_stream(mut rt,[])? }
+    text_stream(mut rt,h)?
+}

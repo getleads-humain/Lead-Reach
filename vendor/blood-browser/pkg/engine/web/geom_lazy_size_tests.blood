@@ -1,0 +1,38 @@
+namespace web
+
+test "auto sizes uses the image box before a request, never the alternative label" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html>
+        <style>body{width:360px;margin:0}img{height:auto;max-width:100%}</style>
+        <img id=art width=480 height=360 loading=lazy sizes="auto, 100vw"
+             alt="short" srcset="low 140w, middle 300w, high 480w">
+        <img id=fallback loading=lazy sizes="Auto" alt="text">
+        <img id=custom sizes="auto" style="contain:none;contain-intrinsic-size:100px 40px">
+        """)
+    assert run(mut rt,"art.offsetWidth===360 && art.offsetHeight===270") == "true"
+    let img = rt.host.doc.find(dom.PAGE,base.atom.IMG)
+    assert source_of(rt.host,img) is .Some(c) && c.0=="high"
+    assert run(mut rt,"fallback.offsetWidth===300 && fallback.offsetHeight===150") == "true"
+    assert run(mut rt,"custom.offsetWidth===100 && custom.offsetHeight===40") == "true"
+}
+
+test "a lazy picture that a slider moves into view is asked for, one that stays aside isn't" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html>
+        <style>body{margin:0;overflow:hidden}.t{display:flex;width:12000px}.t div{width:4000px;height:200px;flex:none}</style>
+        <div class=t id=t><div>one</div><div><img id=a loading=lazy src=a.png></div><div><img id=b loading=lazy src=b.png></div></div>
+        """)
+    rt.host.o.visuals = true
+    let a = rt.host.doc.find(dom.PAGE,base.atom.IMG)
+    rt.host.view.lazy = [a, rt.host.doc.next_in(rt.host.doc.next_in(rt.host.doc.at(a).parent,dom.PAGE),dom.PAGE)]
+    assert run(mut rt,"a.getBoundingClientRect().x===4000") == "true"
+    let _ = lazy_images(mut rt.host)
+    assert rt.host.view.lazy.contains(a)
+    assert run(mut rt,"t.style.transform='translate3d(-4000px,0,0)',a.getBoundingClientRect().x===0") == "true"
+    let _ = lazy_images(mut rt.host)
+    assert !rt.host.view.lazy.contains(a)
+}

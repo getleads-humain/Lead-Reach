@@ -1,0 +1,13 @@
+namespace web
+
+test "HTML native dispatch preserves receivers and propagates missing IDs across blocks" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<!doctype html><title>dispatch</title><form><input id=x value='initial'><select id=y><option>Item</select></form>")
+    assert run(mut rt,"document.title==='dispatch' && x.value==='initial' && y.selectedIndex===0 && x.form===y.form") == "true"
+    assert run(mut rt,"x.value='changed'; x.hidden=true; x.hidden && x.value==='changed'") == "true"
+    // The full ID matters: low bits alone would alias a real binding.
+    assert !web.gen.call_html(mut rt,0x10000,0,0)
+    let err = rt.exc
+    assert rt.to_utf8(rt.get_str(err,"message")?) == "Unknown native"
+}

@@ -1,0 +1,136 @@
+/// GetSubstitution and callable replacers, shared by string and RegExp searches.
+namespace js
+
+priv fn rx_plain_replace(mut rt: Runtime, text: Value, needle: Value, arg: Value, all: bool) -> Value fails { Throw } {
+    let replacement = if rt.is_callable(arg) { arg } else { rt.to_string(arg)? }
+    let input = rt.chars(text)
+    let pattern = rt.chars(needle)
+    let positions = rx_positions(mut rt, input, pattern, if all { std.u32.MAX } else { 1 })?
+    if positions.is_empty() { return text }
+    let b = StrBuf.new()
+    let from: u32 = 0
+    for pos in positions {
+        b.push_chars(rt, input, from, pos)
+        rx_substitute(mut rt, mut b, replacement, text, pos, [needle], UNDEFINED)?
+        from = pos + pattern.len
+    }
+    b.push_chars(rt, input, from, input.len)
+    rx_finish(mut rt, move b)?
+}
+
+priv fn rx_replace(mut rt: Runtime, text: Value, results: [Value], replacement: Value) -> Value fails { Throw } {
+    if results.is_empty() { return text }
+    let input = rt.chars(text)
+    let from: u32 = 0
+    let b = StrBuf.new()
+    let captures: Vec<Value> = []
+    // All exec calls happen before the first replacement. Read each result only
+    // now, since earlier callbacks may have changed later results.
+    for m in results {
+        let n = rt.length_of(m)?
+        let matched = rt.to_string(rt.get(m, Key.index(0))?)?
+        let index = rt.to_integer(rt.get(m, js.sym.INDEX)?)?
+        let pos = std.num.clamp(index, 0.0, input.len.to_f64()).to_u32()
+        captures.clear()
+        captures.push(matched)
+        if n > 1_048_576 { fail rt.range_error("Too many captures") }
+        let i: u64 = 1
+        while i < n {
+            let item = rt.get(m, Key.index(i.to_u32()))?
+            captures.push(if item.is_undefined() { UNDEFINED } else { rt.to_string(item)? })
+            i += 1
+        }
+        let groups = rt.get(m, js.sym.GROUPS)?
+        // Even an overlapping custom result must run the replacer.
+        if pos < from {
+            let discard = StrBuf.new()
+            rx_substitute(mut rt, mut discard, replacement, text, pos, captures, groups)?
+        } else {
+            b.push_chars(rt, input, from, pos)
+            rx_substitute(mut rt, mut b, replacement, text, pos, captures, groups)?
+            from = pos + rt.str_len(matched)
+        }
+    }
+    if from < input.len { b.push_chars(rt, input, from, input.len) }
+    rx_finish(mut rt, move b)?
+}
+
+priv fn rx_finish(mut rt: Runtime, move b: StrBuf) -> Value fails { Throw } {
+    if b.len() > MAX_STRING { fail rt.range_error("Invalid string length") }
+    rt.build(move b)
+}
+
+priv fn rx_substitute(mut rt: Runtime, mut b: StrBuf, replacement: Value, text: Value, pos: u32, captures: [Value], named: Value) fails { Throw } {
+    if rt.is_callable(replacement) {
+        let args = captures.to_vec()
+        args.push(Value.uint(pos.to_u64()))
+        args.push(text)
+        if !named.is_undefined() { args.push(named) }
+        let result = rt.call(replacement, UNDEFINED, args)?
+        let s = rt.to_string(result)?
+        b.push_value(mut rt, s)
+        if b.len() > MAX_STRING { fail rt.range_error("Invalid string length") }
+        return
+    }
+    let groups = if named.is_undefined() { UNDEFINED } else { rt.to_object(named)? }
+    let input = rt.chars(text)
+    let sub = rt.chars(replacement)
+    let no_close = false
+    let i: u32 = 0
+    while i < sub.len {
+        if b.len() > MAX_STRING { fail rt.range_error("Invalid string length") }
+        let c = rt.unit(sub, i)
+        i += 1
+        if c != '$' || i == sub.len {
+            b.push_unit(c)
+            continue
+        }
+        let d = rt.unit(sub, i)
+        if d == '$' {
+            b.push_unit('$')
+        } else if d == '&' {
+            b.push_value(mut rt, captures[0])
+        } else if d == 96 {
+            b.push_chars(rt, input, 0, pos)
+        } else if d == 39 {
+            let end = pos + rt.str_len(captures[0])
+            if end < input.len { b.push_chars(rt, input, end, input.len) }
+        } else if d >= '0' && d <= '9' {
+            let k = d - '0'
+            if i + 1 < sub.len {
+                let e = rt.unit(sub, i + 1)
+                if e >= '0' && e <= '9' && k * 10 + (e - '0') < captures.len() {
+                    let two = k * 10 + (e - '0')
+                    if two != 0 {
+                        k = two
+                        i += 1
+                    }
+                }
+            }
+            if k == 0 || k >= captures.len() {
+                b.push_unit('$')
+                continue
+            }
+            if !captures[k].is_undefined() { b.push_value(mut rt, captures[k]) }
+        } else if d == '<' && !no_close && !groups.is_undefined() {
+            let j = i + 1
+            while j < sub.len && rt.unit(sub, j) != '>' { j += 1 }
+            if j == sub.len {
+                no_close = true
+                b.push_unit('$')
+                continue
+            }
+            let name = rt.substring(replacement, i + 1, j)
+            let item = rt.get(groups, rt.key_of(name))?
+            if !item.is_undefined() {
+                let s = rt.to_string(item)?
+                b.push_value(mut rt, s)
+            }
+            i = j
+        } else {
+            b.push_unit('$')
+            continue
+        }
+        i += 1
+    }
+}

@@ -1,0 +1,129 @@
+namespace css
+
+test "attr parses its substituted arguments and retries invalid casts with fallback" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    d.set_attr(h,base.atom.TITLE,"7")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    div {
+        --spec:title type(<number>);
+        --unit: px;
+        font-weight: attr(var(--spec), 600);
+        margin:attr(title var(--unit));
+        padding:attr(title type(<length>), 13px);
+        color:attr(title type(<color>), {rgb(1,2,3)});
+        width:attr(title number, 8px);
+    }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"font-weight") == "7"
+    assert computed_text(st,h,.None,"margin") == "7px"
+    assert computed_text(st,h,.None,"padding") == "13px"
+    assert computed_text(st,h,.None,"color") == "rgb(1, 2, 3)"
+    assert computed_text(st,h,.None,"width") == "auto"
+    assert parse_property("color","attr(title, {red} blue)").is_none()
+    d.set_attr(h,base.atom.TITLE,"5em")
+    st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"padding") == "80px"
+    assert computed_text(st,h,.None,"font-weight") == "600"
+    assert computed_text(st,h,.None,"width") == "8px"
+}
+
+test "typed attr expands nested references, detects cycles and leaves raw strings alone" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    d.set_attr(h,base.atom.TITLE,"var(--length)")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    div { --length:3px; width:attr(title type(<length>), 5px); --label:attr(title) }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"width") == "3px"
+    assert computed_text(st,h,.None,"--label") == "\"var(--length)\""
+    d.set_attr(h,base.atom.TITLE,"attr(title type(*), 9px)")
+    st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"width") == "5px"
+}
+
+test "attr-derived tokens cannot supply image URLs through custom properties or nested fallbacks" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    let c = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,c)
+    d.set_attr(h,base.atom.TITLE,"tile.png")
+    d.set_attr(c,base.atom.TITLE,"url(tile.png)")
+    let e = Engine.new(Media {})
+    for value in ["image-set(var(--copy))","image-set(var(--absent,attr(title)))","attr(title type(*))","attr(title type(<url>))"] {
+        e.set_sheets([parse_sheet("div { --name:attr(title); --copy:var(--name) } span { background-image:$value }","")])
+        let st = e.style_all(mut d)
+        assert computed_text(st,c,.None,"background-image") == "none"
+    }
+    d.set_attr(c,base.atom.TITLE,"red")
+    e.set_sheets([parse_sheet("span { background:attr(title type(<color>)) url(tile.png) center/cover }","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,c,.None,"background-image") == url_text("tile.png")
+}
+
+test "CSS-wide keywords after attr substitution honor registration inheritance" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    let c = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,c)
+    d.set_attr(c,base.atom.TITLE,"attr(missing,inherit)")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @property --x { syntax:"<length>";inherits:false;initial-value:5px }
+    @property --y { syntax:"<length>";inherits:true;initial-value:5px }
+    div { --x:4px; --y:4px }
+    span { --x:attr(title type(*)); --y:attr(no, initial); --z:attr(no, inherit) }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,c,.None,"--x") == "4px"
+    assert computed_text(st,c,.None,"--y") == "5px"
+    assert computed_text(st,c,.None,"--z") == ""
+}
+
+test "attribute fallbacks survive CSSOM serialization at an implicit closing parenthesis" {
+    let decls = Decls {}
+    assert decls.set("color","attr(title type(<color>)",false)
+    assert decls.serialize() == "color: attr(title type(<color>));"
+}
+
+test "image-set rejects tainted descriptors but not a color inside a literal gradient" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    d.set_attr(h,base.atom.TITLE,"lime")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    div {background-image:image-set(linear-gradient(attr(title type(<color>)), black) 1x, url(tile.png) 2x)}
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"background-image").contains("linear-gradient")
+    d.set_attr(h,base.atom.TITLE,"1dppx")
+    e.set_sheets([parse_sheet("div { background-image:image-set(url(pic.png) attr(title type(<resolution>))) }","")])
+    st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"background-image") == "none"
+}
+
+test "a keyword that comes out of a var() is what the custom property says" {
+    let d = dom.Document.new()
+    let top = d.create_element("div")
+    let h = d.create_element("p")
+    d.append(d.root,top)
+    d.append(top,h)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    div { --own:7px; font-family:Outer }
+    p { --font:var(--none, inherit); font-family:var(--font, Fallback); --own:var(--none, inherit); width:var(--own, 1px); --gone:var(--none, initial); height:var(--gone, 9px) }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"font-family") == "Fallback"
+    assert computed_text(st,h,.None,"width") == "7px"
+    assert computed_text(st,h,.None,"height") == "9px"
+}

@@ -1,0 +1,214 @@
+/// The platform owns executable values and their lifetimes. The debugger
+/// gets inert schema snapshots, never a JS reference into another realm.
+namespace web
+
+pub struct ModelTool {
+    pub id:str
+    pub name:str
+    pub description:str
+    pub input:str
+    pub output:str = ""
+    pub annotations:str = ""
+    pub stack:str = ""
+    pub form:base.NodeId = base.NO_NODE
+}
+
+priv struct ModelRegistration {
+    info:ModelTool
+    execute:js.Root
+    signal:Option<js.Root>
+}
+
+pub fn Document_model_context(mut rt:js.Runtime,this:base.NodeId) -> js.Value {
+    if this != dom.PAGE || !rt.host.platform.model_context || !WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) { return js.UNDEFINED }
+    win_object(mut rt,CLS_MODEL_CONTEXT)
+}
+
+priv fn model_schema(mut rt:js.Runtime,tool:js.Value,key:str) -> str fails { js.Throw } {
+    let v = rt.get_str(tool,key)?
+    if v.is_undefined() { return "" }
+    let encoded = rt.write_json(v)?
+    let text = rt.to_text(encoded)?
+    if text.len() > 65536 || !text.starts_with("{") || !(try std.json.Value.parse(text)).is_ok() { fail rt.type_error("Invalid tool schema") }
+    text
+}
+
+pub fn ModelContext_register_tool(mut rt:js.Runtime,tool:js.Value,options:ModelToolOptions) fails { js.Throw } {
+    if !rt.host.platform.model_context || rt.realm != 0 || !WindowOrWorkerGlobalScope_is_secure_context(rt.host.doc) { fail win_error(mut rt,"NotAllowedError","Tool registration disabled") }
+    let fn_value = rt.get_str(tool,"execute")?
+    if !rt.is_callable(fn_value) { fail rt.type_error("Expected a callable execute member") }
+    let key = rt.get_str(tool,"name")?
+    let desc = rt.get_str(tool,"description")?
+    if key.is_nullish() || desc.is_nullish() { fail rt.type_error("Missing tool name or description") }
+    let name = rt.to_text(key)?
+    let description = rt.to_text(desc)?
+    if name.trim() == "" || description.trim() == "" || name.len() > 256 || description.len() > 8192 { fail rt.type_error("Invalid tool name or description") }
+    let input = model_schema(mut rt,tool,"inputSchema")?
+    let output = model_schema(mut rt,tool,"outputSchema")?
+    let annotations = ""
+    let a = rt.get_str(tool,"annotations")?
+    if a.is_object() {
+        let ro = rt.get_str(a,"readOnlyHint")?
+        let untrusted = rt.get_str(a,"untrustedContentHint")?
+        annotations = "{\"readOnly\":${rt.truthy(ro)},\"untrustedContent\":${rt.truthy(untrusted)}}"
+    }
+    let stack = stack_here(mut rt)
+    // Getters may register a tool or abort the signal. Check after reading them.
+    if rt.host.platform.realm.model_tools.len() >= 128 { fail win_error(mut rt,"QuotaExceededError","Too many tools") }
+    if rt.host.platform.realm.model_tools.any({ x => x.info.name == name }) { fail win_error(mut rt,"InvalidStateError","Duplicate tool name") }
+    let signal:Option<js.Root> = .None
+    if options.signal != NO_HANDLE {
+        if AbortSignal_aborted(rt,options.signal) { return }
+        let v = wrap_abort_signal(mut rt,options.signal)
+        signal = .Some(rt.root(v))
+    }
+    rt.host.platform.model_revision = rt.host.platform.model_revision.wrapping_add(1)
+    let id = "tool-${rt.host.platform.model_revision}"
+    let info = ModelTool { id,name,description,input,output,annotations,stack }
+    let execute = rt.root(fn_value)
+    rt.host.platform.realm.model_tools.push(ModelRegistration {info:move info,execute,signal})
+}
+
+priv fn model_aborted(mut rt:js.Runtime,signal:js.Value) {
+    let i = rt.host.platform.realm.model_tools.len()
+    while i != 0 {
+        i -= 1
+        let .Some(s) = rt.host.platform.realm.model_tools[i].signal else { continue }
+        if rt.rooted(s) != signal { continue }
+        let x = rt.host.platform.realm.model_tools.remove(i) ?? continue
+        rt.unroot(s)
+        rt.unroot(x.execute)
+        rt.host.platform.model_revision = rt.host.platform.model_revision.wrapping_add(1)
+    }
+}
+
+/// A call is always by the registration's identity, never just its name.
+pub fn model_invoke(mut rt:js.Runtime,id:str,input:str) -> js.Value fails { js.Throw } {
+    let i = rt.host.platform.realm.model_tools.find_index({ x => x.info.id == id }) ?? fail rt.type_error("Unknown tool")
+    let f = rt.rooted(rt.host.platform.realm.model_tools[i].execute)
+    let arg = rt.read_json(input)?
+    let result = rt.call(f,js.UNDEFINED,[arg])?
+    rt.promise_of(result)?
+}
+
+priv fn model_attr(d:dom.Document,n:base.NodeId,key:str) -> str {
+    let atom = d.atoms.find(key) ?? return ""
+    base.own(attr_or_empty(d,n,atom))
+}
+
+priv fn model_form_input(d:dom.Document,form:base.NodeId) -> str {
+    let fields:Vec<str> = []
+    let required:Vec<str> = []
+    let n = d.next_in(form,form)
+    while n != base.NO_NODE && fields.len() < 128 {
+        let tag = d.nodes[n.ix].name
+        if tag == base.atom.INPUT || tag == base.atom.TEXTAREA || tag == base.atom.SELECT {
+            let name = attr_or_empty(d,n,base.atom.NAME)
+            let kind = attr_or_empty(d,n,base.atom.TYPE)
+            if name != "" && name.len() <= 256 && !d.has_attr(n,base.atom.DISABLED) && !(kind is "submit" | "button" | "reset" | "file" | "hidden") {
+                let key = std.json.encode<str>(base.own(name))
+                let t = if kind == "number" { "number" } else if kind == "checkbox" { "boolean" } else { "string" }
+                fields.push("$key:{\"type\":\"$t\"}")
+                if d.has_attr(n,base.atom.REQUIRED) { required.push(key) }
+            }
+        }
+        n = d.next_in(n,form)
+    }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(fields,",")}},\"required\":[${std.text.join(required,",")}]}"
+}
+
+pub fn Host.model_tools(h:Host) -> Vec<ModelTool> {
+    let out:Vec<ModelTool> = []
+    if !h.platform.model_context || !WindowOrWorkerGlobalScope_is_secure_context(h.doc) { return out }
+    for x in h.platform.realm.model_tools { out.push(x.info.clone()) }
+    let d:view dom.Document = h.doc
+    let attr = d.atoms.find("toolname") ?? return out
+    let n = d.root
+    while n != base.NO_NODE && out.len() < 256 {
+        if d.is_element(n,base.atom.FORM) && d.has_attr(n,attr) {
+            let name = attr_or_empty(d,n,attr)
+            let desc = model_attr(d,n,"tooldescription")
+            if name.trim() != "" && name.len() <= 256 && desc.len() <= 8192 {
+                let auto = d.atoms.find("toolautosubmit") is .Some(k) && d.has_attr(n,k)
+                let input = model_form_input(d,n)
+                out.push(ModelTool { id:"form-${n.ix}",name:base.own(name),description:move desc,input,form:n,
+                    annotations:if auto { "{\"autosubmit\":true}" } else { "" } })
+            }
+        }
+        n = d.next_in(n,d.root)
+    }
+    out
+}
+
+/// Only the registration key lives on a public description. Renaming a
+/// description never retargets it, including after an abort and re-register.
+priv const MODEL_KEY:u32 = 0x4d4350
+
+pub fn ModelContext_get_tools(mut rt:js.Runtime) -> js.Value fails { js.Throw } {
+    let list = rt.new_array([])
+    for t in rt.host.model_tools() {
+        if t.description.trim() == "" { continue }
+        let key = rt.str(t.id)
+        let item = rt.new_state_object(js.NULL,MODEL_KEY,[key])
+        win_text(mut rt,item,"name",t.name)
+        win_text(mut rt,item,"description",t.description)
+        if t.input != "" { win_text(mut rt,item,"inputSchema",t.input) }
+        if t.output != "" { win_text(mut rt,item,"outputSchema",t.output) }
+        if t.annotations != "" {
+            let a = rt.read_json(t.annotations)?
+            let desc = rt.new_object()
+            for field in ["readOnly","untrustedContent","consequential"] {
+                let v = rt.get_str(a,field)?
+                if !v.is_undefined() { win_put(mut rt,desc,"${field}Hint",v) }
+            }
+            win_put(mut rt,item,"annotations",desc)
+        }
+        rt.array_push(list,item)
+    }
+    list
+}
+
+/// The caller may be an isolated automation world. Parse input and
+/// serialize output in the registration world. Neither objects nor
+/// thrown values from one world are handed to script in the other.
+priv fn model_encode(mut rt:js.Runtime,v:js.Value) -> js.Value fails { js.Throw } {
+    let back = rt.realm
+    rt.realm = 0
+    defer { rt.realm = back; sync_world(mut rt) }
+    if v.is_undefined() { return rt.str("undefined") }
+    rt.write_json(v)?
+}
+
+priv fn model_reply(mut rt:js.Runtime,op:u32,base:u32,argc:u32) -> bool {
+    if op == 0 {
+        let v = rt.arg(js.Args {base,argc},0)
+        if (try model_encode(mut rt,v)) is .Ok(encoded) {
+            rt.ret = encoded
+            return true
+        }
+    }
+    let err = rt.type_error("Tool execution failed")
+    rt.threw(err.v)
+}
+
+pub fn ModelContext_execute_tool(mut rt:js.Runtime,tool:js.Value,input:js.Value) -> js.Value fails { js.Throw } {
+    if !rt.is_state(tool,MODEL_KEY) || !rt.host.platform.model_context { fail rt.type_error("Unknown tool") }
+    let key = rt.to_text(rt.hidden(tool,1))?
+    let encoded = rt.write_json(input)?
+    let text = rt.to_text(encoded)?
+    if text.len() > 65536 || !text.starts_with("{") { fail rt.type_error("Expected a JSON input object") }
+    let back = rt.realm
+    rt.realm = 0
+    let result = try model_invoke(mut rt,key,text)
+    rt.realm = back
+    sync_world(mut rt)
+    let .Ok(p) = result else { fail rt.type_error("Tool execution failed") }
+    if rt.host.platform.realm.model_module == NO_SLOT {
+        let slot = rt.add_mod(js.NativeMod {f:model_reply})
+        rt.host.platform.realm.model_module = slot
+    }
+    let m = rt.host.platform.realm.model_module
+    let ok = rt.new_native(m,0,"",1)
+    let no = rt.new_native(m,1,"",1)
+    rt.then(p,ok,no)
+}

@@ -1,0 +1,16 @@
+namespace paint
+
+test "WebP ignores VP8X reserved fields but still validates the canvas against the frame" {
+    // A solid red 2 x 1 VP8L picture, extended with a VP8X chunk.
+    let bytes: Vec<u8> = [
+        82,73,70,70,46,0,0,0,87,69,66,80,
+        86,80,56,88,10,0,0,0,193,1,2,3,1,0,0,0,0,0,
+        86,80,56,76,15,0,0,0,47,1,0,0,0,7,16,253,143,254,7,34,162,255,1,0
+    ]
+    let .Encoded(img) = probe(bytes.clone()) else { assert false; return }
+    assert img.w == 2 && img.h == 1
+    let .Some(bmp) = img.decode(2.0,1.0) else { assert false; return }
+    assert pixel(bmp,1,0) == rgb(255,0,0)
+    bytes[24] = 2
+    assert probe(move bytes) is .Broken
+}

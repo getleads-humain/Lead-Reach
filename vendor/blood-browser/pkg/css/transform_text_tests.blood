@@ -1,0 +1,19 @@
+namespace css
+
+test "computed transform is the property alone, and 3D only when it leaves the plane" {
+    let cases: Vec<(str, str)> = [
+        ("scale:2", "none"), ("translate:10px 5px; rotate:45deg", "none"), ("rotate:45deg; transform:scale(2)", "matrix(2, 0, 0, 2, 0, 0)")
+        ("transform:translate3d(10px,20px,0)", "matrix(1, 0, 0, 1, 10, 20)"), ("transform:translateZ(0)", "matrix(1, 0, 0, 1, 0, 0)")
+        ("transform:rotateY(180deg)", "matrix3d(-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1)")
+        ("transform:translate3d(1px,2px,3px); scale:2", "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1)")
+    ]
+    for c in cases {
+        let d = dom.Document.new()
+        let a = d.create_element("div")
+        d.append(d.root, a)
+        d.set_attr(a, base.atom.STYLE, c.0)
+        let e = Engine.new(Media {})
+        let st = e.style_all(mut d)
+        assert computed_text(st, a, .None, "transform") == c.1
+    }
+}

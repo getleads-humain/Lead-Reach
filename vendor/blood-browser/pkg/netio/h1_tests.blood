@@ -1,0 +1,111 @@
+namespace net
+
+priv fn head_of(s: str) -> Option<ResponseHead> fails { BadHead } {
+    let scan: u64 = 0
+    match move read_head(s, mut scan)? { .Some((h, _)) => .Some(h), .None => .None }
+}
+
+test "an ordinary head, whole and in pieces" {
+    let s = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=1\r\nset-cookie: b=2\r\n\r\nbody"
+    let .Some(h) = head_of(s)? else { fail std.NotFound {} }
+    assert h.status == 200 && h.reason == "OK" && h.minor == 1
+    assert h.headers.len() == 3
+    assert header_all(h.headers, "set-cookie") == "a=1, b=2"
+    let scan: u64 = 0
+    let bytes: [u8] = s
+    for n in 0..s.len() - 4 { assert read_head(bytes[0..n], mut scan)? is .None }
+    assert read_head(s, mut scan)? is .Some((_, n)) && n == s.len() - 4
+}
+
+test "bad servers" {
+    assert head_of("HTTP/1.0 200\n\n")? is .Some(h) && h.minor == 0 && h.reason == ""
+    assert head_of("\r\nHTTP/1.1  404   Not  Found\nA : b\nno colon here\n: nameless\n folded\nB: c\n  d\n\n")? is .Some(h) && h.status == 404 && h.headers.len() == 2 && h.headers[1].value == "c d"
+    assert (try head_of("SSH-2.0-OpenSSH_9\r\n")) is .Err(_)
+    assert (try head_of("HTTP/1.1 200 OK\r\nA: b\0c\r\n\r\n")) is .Err(_)
+}
+
+test "heads that Chrome takes, taken as Chrome takes them" {
+    assert head_of("http/1.1 200 OK\n\n")? is .Some(a) && a.status == 200 && a.minor == 1
+    assert head_of("HTTP/1.1 abc\n\n")? is .Some(b) && b.status == 200 && b.reason == ""
+    assert head_of("HTTP/1.1 99 No\n\n")? is .Some(c) && c.status == 99
+    assert head_of("HTTP/1.1 200 OK\nX-A: a\rb\n\n")? is .Some(d) && d.headers[0].value == "a"
+    let latin = std.bytes.Bytes.new()
+    latin.push_str("HTTP/1.1 302 Found\nLocation: /?")
+    latin.push_byte(0xe9)
+    latin.push_str("\n\n")
+    let scan: u64 = 0
+    assert read_head(latin, mut scan)? is .Some((e, _)) && e.headers[0].value == "/?%E9"
+    assert (try head_of("HTTP/1.1 302 Found\nLocation: /a\nLocation: /b\n\n")) is .Err(_)
+    assert head_of("HTTP/1.1 302 Found\nLocation: /a\nLocation: /a\n\n")? is .Some(_)
+}
+
+test "framing" {
+    let .Some(a) = head_of("HTTP/1.1 200 OK\nContent-Length: 5\nContent-Length: 5\n\n")? else { fail std.NotFound {} }
+    assert body_framing(a, "GET")? == (Framing.Length, 5)
+    assert body_framing(a, "HEAD")? == (Framing.None, 0)
+    let .Some(b) = head_of("HTTP/1.1 200 OK\nContent-Length: 5\nContent-Length: 6\n\n")? else { fail std.NotFound {} }
+    assert (try body_framing(b, "GET")) is .Err(_)
+    let .Some(c) = head_of("HTTP/1.1 200 OK\nContent-Length: 5\nTransfer-Encoding: gzip, Chunked\n\n")? else { fail std.NotFound {} }
+    assert body_framing(c, "GET")? == (Framing.Chunked, 0)
+    let .Some(d) = head_of("HTTP/1.1 200 OK\nContent-Length: banana\n\n")? else { fail std.NotFound {} }
+    assert body_framing(d, "GET")? == (Framing.UntilClose, 0)
+}
+
+test "lengths that aren't numbers, and transfer codings that aren't chunked, say nothing" {
+    let .Some(a) = head_of("HTTP/1.1 200 OK\nContent-Length: +5\n\n")? else { fail std.NotFound {} }
+    assert body_framing(a, "GET")? == (Framing.UntilClose, 0)
+    let .Some(b) = head_of("HTTP/1.1 200 OK\nTransfer-Encoding: identity\nContent-Length: 5\n\n")? else { fail std.NotFound {} }
+    assert body_framing(b, "GET")? == (Framing.Length, 5)
+}
+
+test "chunks however they are cut" {
+    let s: [u8] = "4;x=y\r\nWiki\r\n5 \r\npedia\r\nA\n0123456789\r\n0\r\nTrailer: 1\r\n\r\nnext"
+    for step in 1..s.len() + 1 {
+        let c = Chunks {}
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        while at < s.len() && !c.done() { at += c.feed(s[at..std.num.min(at + step, s.len())], mut out)? }
+        assert c.done() && out.to_str()? == "Wikipedia0123456789" && at == s.len() - 4
+    }
+    let out: Vec<u8> = []
+    let c = Chunks {}
+    assert (try c.feed("zz\r\n", mut out)) is .Err(_)
+    let c = Chunks {}
+    assert (try c.feed("ffffffffffffffffff\r\n", mut out)) is .Err(_)
+    let c = Chunks {}
+    assert (try c.feed("2\r\nabc", mut out)) is .Err(_)
+}
+
+test "any number of chunks, and a limit on each one's extensions" {
+    let c = Chunks {}
+    let out: Vec<u8> = []
+    for _ in 0..70_000 {
+        let _ = c.feed("1\r\nx\r\n", mut out)?
+        out.clear()
+    }
+    let _ = c.feed("0\r\n\r\n", mut out)?
+    assert c.done()
+    let long = Chunks {}
+    let _ = long.feed("1;", mut out)?
+    let filler: Vec<u8> = Vec.filled(65_537, 'a')
+    assert (try long.feed(filler, mut out)) is .Err(_)
+}
+
+test "trailers remain independent from chunk extensions and have a cumulative limit" {
+    let out: Vec<u8> = []
+    let trailers = Chunks {}
+    let extension: Vec<u8> = Vec.filled(65_535, 'a')
+    let _ = trailers.feed("1;", mut out)?
+    let _ = trailers.feed(extension, mut out)?
+    let _ = trailers.feed("\r\nx\r\n0\r\nTrailer: accepted\r\n\r\n", mut out)?
+    assert trailers.done() && out.to_str()? == "x"
+
+    let too_many = Chunks {}
+    let first: Vec<u8> = Vec.filled(40_000, 'a')
+    let second: Vec<u8> = Vec.filled(25_536, 'b')
+    let _ = too_many.feed("0\r\n", mut out)?
+    let _ = too_many.feed(first, mut out)?
+    let _ = too_many.feed("\r\n", mut out)?
+    let _ = too_many.feed(second, mut out)?
+    assert (try too_many.feed("\r\n", mut out)) is .Err(_)
+}

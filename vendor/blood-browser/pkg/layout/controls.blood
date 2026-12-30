@@ -1,0 +1,355 @@
+namespace layout
+
+priv fn positive(doc: dom.Document, n: base.NodeId, a: base.Atom, fallback: u32) -> u32 {
+    if int_attr(doc, n, a) is .Some(v) && v > 0 { return std.num.min(v.to_u32(), 10000) }
+    fallback
+}
+
+priv fn bitmap_side(doc:dom.Document,n:base.NodeId,name:base.Atom,usual:u32) -> f32 {
+    let .Some(raw) = doc.attr(n,name) else { return usual.to_f32() }
+    let text = raw.trim_view()
+    let from:u64 = if text.starts_with("+") { 1 } else { 0 }
+    let end = from
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    let px = if end > from { std.num.parse_u64(text[from..end]) ?? std.u64.MAX } else { std.u64.MAX }
+    if px <= 2147483647 { px.to_f32() } else { usual.to_f32() }
+}
+
+/// Choose between a replaced placeholder and ordinary fallback content
+/// when there's no decoded image. An unsourced image with no label
+/// hasn't attempted a load and keeps its ordinary CSS dimensions.
+priv fn missing_image(mut c:Ctx,doc:dom.Document,n:base.NodeId,b:u32) {
+    let label = !missing_label(doc,n).is_empty()
+    if !label && !doc.has_attr(n,base.atom.SRC) && !doc.has_attr(n,base.atom.SRCSET) { return }
+    let i = c.w[b].ls
+    let has_w = c.ls[i].width is .Len(_)
+    let has_h = c.ls[i].height is .Len(_)
+    if c.quirks && (has_w || has_h) {
+        // Copy the length, not the resolved size. 50% means half of
+        // each axis, not a square. Do not mutate styles shared with a
+        // loaded image, or override size containment.
+        if has_w != has_h && c.ls[i].contain & 1 == 0 {
+            let l = c.ls[i]
+            if has_w { l.height = l.width; l.pct_height = l.pct_height || dim_pct(l.height) }
+            else { l.width = l.height }
+            c.w[b].ls = c.ls.len().to_u32()
+            c.ls.push(l)
+        }
+        return
+    }
+    // With both sides given it is a box like any other: a share of its container is no limit to what it asks for.
+    let whole = has_w && has_h || (has_w || has_h) && c.ls[i].aspect > 0.0
+    if whole { c.w[b].sign = SOLID }
+    // A label or the icon is content with sizes of its own (`missing_size`).
+    if label || c.w[b].nat.w == ICON {
+        c.set(b,W_ALT)
+        if !label && !doc.has_attr(n,base.atom.ALT) { c.set(b,W_TITLE) }
+        return
+    }
+    if whole { return }
+    c.set(b,W_FALLBACK)
+}
+
+/// Intrinsic content sizes when the embedder didn't supply one.
+priv fn control_size(doc: dom.Document, n: base.NodeId, size: f32) -> Replaced {
+    let a = doc.at(n).name
+    let em = fmax(0.0, sane(size))
+    let w: f32 = 300.0
+    let h: f32 = 150.0
+    let ratio: f32 = 0.0
+    if a == base.atom.SVG {
+        // The attributes still give the outer SVG natural dimensions when
+        // CSS overrides their presentation hints with auto or a percentage.
+        // A viewBox supplies only a missing ratio, not a 300x150 surface.
+        let sw = svg_dimension(doc,n,base.atom.WIDTH,em)
+        let sh = svg_dimension(doc,n,base.atom.HEIGHT,em)
+        if sw > 0.0 && sh > 0.0 { ratio = sw / sh }
+        else if doc.attr(n,base.atom.VIEW_BOX) is .Some(box) { ratio = svg_ratio(box) }
+        if ratio > 0.0 {
+            return Replaced { w:if sw.is_nan() { 0.0 } else { sw }, h:if sh.is_nan() { 0.0 } else { sh }, ratio }
+        }
+        if !sw.is_nan() { w = sw }
+        if !sh.is_nan() { h = sh }
+    }
+    if a == base.atom.IMG {
+        // An explicitly empty alt suppresses the broken image icon.
+        let source = doc.attr(n,base.atom.SRC) is .Some(url) && !url.trim_view().is_empty()
+        let icon = !doc.has_attr(n,base.atom.ALT) && (source || doc.has_attr(n,base.atom.SRCSET))
+        w = if icon { ICON } else { 0.0 }
+        h = w
+    } else if a == base.atom.PROGRESS || a == base.atom.METER {
+        // Their usual size is in the browser's style sheet.
+        w = 0.0
+        h = 0.0
+    } else if a == base.atom.AUDIO { h = 54.0 } else if a == base.atom.CANVAS {
+        // Nonnegative integers: "100%", "100.5" and "100e1" all mean 100.
+        w = bitmap_side(doc,n,base.atom.WIDTH,300)
+        h = bitmap_side(doc,n,base.atom.HEIGHT,150)
+        ratio = if w > 0.0 && h > 0.0 { w / h } else { 0.0 }
+    }
+    Replaced { w, h, ratio }
+}
+
+
+pub fn Ctx.control_baseline(c: Ctx, b: u32) -> f32 {
+    if c.has(b,W_SWATCH) {
+        // The empty color swatch aligns at the bottom of its padded
+        // wrapper, not at a baseline derived from the surrounding font.
+        let box = c.t.boxes[b]
+        return fmax(box.h-box.padding.b-box.border.b-4.0,box.h*0.5+2.0)
+    }
+    if c.has(b,W_LISTBOX) { return c.t.boxes[b].h + c.t.boxes[b].margin.b - 3.0 }
+    if c.has(b,W_TICK) { return c.t.boxes[b].h }
+    if c.has(b,W_ALT) && !icon_only(c,b) {
+        let t = c.tx(b)
+        return c.top_edge(b) + t.ascent + ((c.w[b].nat.h - t.ascent - t.descent) / 2.0).floor()
+    }
+    if !c.has(b, W_SCROLLER_TEXT) { return std.f32.NAN }
+    let t = c.tx(b)
+    // The line is centred in the control, the font in the line by whole pixels.
+    (c.t.boxes[b].h - t.line_height) / 2.0 + ((t.line_height - t.ascent - t.descent) / 2.0).floor() + t.ascent
+}
+
+priv fn marker_width(c: Ctx, b: u32) -> f32 {
+    let q = c.ifcs[c.w[b].ifc]
+    let w: f32 = 0.0
+    for i in q.from..q.to { w += c.runs[c.items[i].run].width }
+    if c.w[b].sign == 0 { return w }
+    let size = c.tx(b).size
+    // Disclosure triangles use the compact disclosure gap, not an em.
+    if c.w[b].sign == 2 { return (1.06 * size * 64.0).floor() / 64.0 }
+    // Inside markers include a separating em in addition to the bullet cell.
+    if !c.has(b,W_MARKER_OUT) { return size + (size * 0.3 + 1.5).floor() }
+    fmax(w,size)
+}
+
+pub fn Ctx.layout_marker(mut c: Ctx, b: u32) -> f32 {
+    let q = c.ifcs[c.w[b].ifc]
+    let t = c.ts[c.st(b).text]
+    let baseline = t.ascent + ((t.line_height - t.ascent - t.descent) * 0.5).floor()
+    let from = c.t.frags.len().to_u32()
+    let x: f32 = 0.0
+    glyphs_back(mut c,b)
+    if c.resuming { c.laid.push(b) }
+    for i in q.from..q.to {
+        let it = c.items[i]
+        let w = c.runs[it.run].width
+        c.t.frags.push(Frag { box:b, x, y:baseline - t.ascent, w, h:t.ascent + t.descent, run:NONE, ascent:t.ascent, text_from:it.from, text_to:it.to, starts:true, ends:true })
+        c.cuts.push(Cut { run:it.run, g0:0, g1:c.runs[it.run].glyphs.len().to_u32() })
+        x += w
+    }
+    // Marker layout bypasses place_line. Position the pieces in visual
+    // order here, keeping the logical text slices and digit direction.
+    if q.bidi && q.to - q.from > 1 {
+        let levels: Vec<u8> = Vec.with_capacity((q.to - q.from).to_u64())
+        for i in q.from..q.to { levels.push(c.items[i].level) }
+        let order = fonts.bidi_reorder(levels)
+        let pen:f32 = 0.0
+        for r in order {
+            for j in 0..r.end-r.start {
+                let i = from + (if r.is_rtl() { r.end-1-j } else { r.start+j })
+                c.t.frags[i].x = pen
+                pen += c.t.frags[i].w
+            }
+        }
+    }
+    c.t.boxes[b].lines_from = c.t.lines.len().to_u32()
+    c.t.lines.push(Line { x:0.0,y:0.0,w:x,h:t.line_height,baseline,from,to:c.t.frags.len().to_u32() })
+    c.t.boxes[b].lines_to = c.t.lines.len().to_u32()
+    c.t.boxes[b].baseline = baseline
+    c.t.boxes[b].last_baseline = baseline
+    t.line_height
+}
+
+pub fn Ctx.place_marker(mut c: Ctx, mut f: Bfc, mut k: Cont, b: u32) {
+    // An outside marker sits beside the first line. It must not flush
+    // the trailing margin of the last block into its parent.
+    if !k.resolved { c.resolve(mut f, mut k) }
+    let w = marker_width(c,b)
+    c.layout_box(b,w,std.f32.NAN,false,k.w,k.ph)
+    let top = k.top + c.top_edge(k.b)
+    let y = top
+    let aligned = false
+    let first = c.t.boxes[k.b].lines_from
+    if c.has(k.b,W_INLINE) {
+        // Empty inline fragments create zero-height lines without a baseline.
+        for j in first..c.t.boxes[k.b].lines_to {
+            if !c.t.lines[j].baseline.is_nan() {
+                y = c.t.lines[j].y + c.t.lines[j].baseline - c.t.boxes[b].baseline
+                aligned = true
+                // The outside marker cannot start above the content
+                // edge. Align baselines by moving the entire paragraph
+                // down, not by stretching its first line to marker height.
+                if y < top {
+                    c.shift_contents(k.b,0.0,top-y)
+                    f.y += top-y
+                    y = top
+                }
+                break
+            }
+        }
+    } else {
+        // An out-of-flow box has no place yet, and never one in this line.
+        let next = c.t.boxes[b].next
+        while next != NONE && c.has(next,W_OOF) { next = c.t.boxes[next].next }
+        if next != NONE && !c.t.boxes[next].baseline.is_nan() {
+            y = c.t.boxes[next].y + c.t.boxes[next].baseline - c.t.boxes[b].baseline
+        }
+    }
+    c.t.boxes[b].x = if c.tx(k.b).rtl { k.w + k.x - k.bx } else { k.x - k.bx - w }
+    c.t.boxes[b].y = y - k.top
+    c.set(b,W_Y_DONE)
+    if !aligned { f.y = fmax(f.y,top + c.t.boxes[b].h) }
+}
+
+priv fn svg_dimension(doc:dom.Document, n:base.NodeId, key:base.Atom, em:f32) -> f32 {
+    let absent = std.f32.NAN
+    let .Some(raw) = doc.attr(n,key) else { return absent }
+    let text = raw.trim_view()
+    if text.is_empty() || text.len() > 128 { return absent }
+    let number:Option<f32> = try std.num.parse_f32_bytes(text)
+    if number is .Some(v) { return if v.is_finite() && v >= 0.0 { sane(v) } else { absent } }
+    let s = css.tokenize(text)
+    if s.toks.len() != 2 || !(s.toks[0].kind is .Dim) { return absent }
+    let t = s.toks[0]
+    if t.num < 0.0 || !t.num.is_finite() { return absent }
+    if t.unit is .Em { return sane(t.num.to_f32() * em) }
+    if t.unit is .Rem { return sane(t.num.to_f32() * 16.0) }
+    if t.unit is .Ex | .Ch { return sane(t.num.to_f32() * em * 0.5) }
+    if t.unit is .Px | .Pt | .Pc | .In | .Cm | .Mm | .Q && css.absolute(t.num,t.unit) is .Some(px) {
+        return sane(px.to_f32())
+    }
+    absent
+}
+
+priv fn svg_space(b:u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+priv fn svg_ratio(b:[u8]) -> f32 {
+    let v:[f32;4] = [0.0;4]
+    let i:u64 = 0
+    for j in 0..4 {
+        while i < b.len() && svg_space(b[i]) { i += 1 }
+        if j != 0 && i < b.len() && b[i] == ',' {
+            i += 1
+            while i < b.len() && svg_space(b[i]) { i += 1 }
+        }
+        let start = i
+        while i < b.len() && !svg_space(b[i]) && b[i] != ',' { i += 1 }
+        if start == i { return 0.0 }
+        v[j] = std.num.parse_f32_bytes(b[start..i]) catch { std.Malformed { .. } => return 0.0 }
+        if !v[j].is_finite() { return 0.0 }
+    }
+    while i < b.len() && svg_space(b[i]) { i += 1 }
+    if i != b.len() || v[2] <= 0.0 || v[3] <= 0.0 { return 0.0 }
+    let ratio = v[2] / v[3]
+    if ratio.is_finite() && ratio >= 1.0e-8 && ratio <= 1.0e8 { ratio } else { 0.0 }
+}
+
+/// How many characters the numbers of a number field can take, from its limits and its step; 0 if one is missing.
+priv fn number_digits(doc: dom.Document, n: base.NodeId) -> f32 {
+    let before: f32 = 0.0
+    let after: f32 = 0.0
+    for name in [base.atom.MIN,base.atom.MAX,base.atom.STEP] {
+        let text: view str = (doc.attr(n,name) ?? "").trim_view()
+        let v = std.num.parse_f64(text) catch { _ => return 0.0 }
+        if !v.is_finite() { return 0.0 }
+        let point = text.find(".") ?? text.len()
+        before = fmax(before,point.to_f32())
+        if point < text.len() { after = fmax(after,(text.len() - point).to_f32()) }
+    }
+    before + after
+}
+
+/// Resolve widget content sizes after font matching, before intrinsic layout.
+/// Rows use the used line-height; a menu uses its font height plus the bevel.
+priv fn measure_control(mut c: Ctx, mut p: Prep, doc: dom.Document, s: css.Styles, mut db: fonts.FontDb, b: u32) {
+    let n = c.t.boxes[b].node
+    let t = c.tx(b).to_owned()
+    let normal = t.ascent + t.descent
+    // A field takes any line height above its font size, even one its letters
+    // stick out of. A smaller one counts as `normal`.
+    let letters = normal + fmax(sane(db.metrics(t.face,t.size).line_gap),0.0).round()
+    let line = if t.normal_lh || t.line_height > t.size { t.line_height } else { letters }
+    // Unlike a textarea, the intrinsic single-line editor measures the
+    // font, not the surrounding block strut. A specified line-height
+    // (also via font:inherit) can increase its preferred height.
+    let ix = c.t.boxes[b].style
+    // A text field that asks for a share of a height measures its letters where there is none to share.
+    let h = if dim_pct(s.pool[ix].height) { letters } else { line }
+    let cols = positive(doc,n,base.atom.SIZE,20).to_f32()
+    let fallback = t.size * 0.58
+    let w = db.field_width(t.face,t.size,t.zero,cols) ?? (cols*fmax(fallback,fallback.round())+t.size*1.25).round()
+    if doc.is_element(n,base.atom.TEXTAREA) {
+        let (average,_) = db.field_metrics(t.face,t.size) ?? (fallback,0.0)
+        let advance = fmax(average,average.round())
+        w = (positive(doc,n,base.atom.COLS,20).to_f32()*advance).ceil() + (if s.pool[ix].overflow_y is .Hidden | .Clip { 0.0 } else { 15.0 })
+        h = positive(doc,n,base.atom.ROWS,2).to_f32() * t.line_height
+        // Textareas align on the bottom margin edge.
+        c.w[b].flags &= ~W_SCROLLER_TEXT
+    } else if doc.is_element(n,base.atom.SELECT) {
+        let rows = positive(doc,n,base.atom.SIZE,if doc.has_attr(n,base.atom.MULTIPLE) { 4 } else { 1 })
+        let native = !s.pool[ix].appearance_none
+        let list = rows > 1 || doc.has_attr(n,base.atom.MULTIPLE)
+        let extra: f32 = if native { 2.0 } else { 0.0 }
+        if list { c.set(b,W_LISTBOX) }
+        let (widest,row) = option_width(mut c,mut p,s,doc,n,mut db,c.st(b).text,normal,list)
+        // A single-line menu without native appearance uses the author
+        // line box, even when it is shorter than the font metrics.
+        // Every row of a list is as high as its highest, at least 1.2 times the font size, and a pixel more.
+        h = if list { ((if row > 0.0 { fmax(row,t.size * 1.2) } else { normal }) + 1.0) * rows.to_f32() }
+            else if !native && !t.normal_lh { t.line_height }
+            else { (normal + extra) * rows.to_f32() }
+        // List boxes reserve only the option insets; menus also have
+        // a picker arrow. Round menus after measuring all option labels.
+        w = if list { if row > 0.0 { widest + 4.0 } else { 0.0 } } else { widest.ceil() + (if native { 20.0 } else { 0.0 }) }
+    } else if doc.attr(n,base.atom.TYPE) is .Some(kind) {
+        let k = std.text.ascii_lower_str(base.own(kind))
+        match k {
+            // Without the system's looks there is nothing to them.
+            "radio" | "checkbox" => if s.pool[ix].appearance_none { w = 0.0; h = 0.0; c.w[b].flags &= ~W_SCROLLER_TEXT }
+                else { w = 13.0; h = 13.0; c.set(b,W_TICK) }
+            "number" => {
+                // Its width comes from the numbers it takes, once all three attributes are there.
+                let digits = number_digits(doc,n)
+                w = db.field_width(t.face,t.size,t.zero,if digits > 0.0 { digits } else { 20.0 }) ?? w
+                if digits > 0.0 { w += 15.0 }
+            }
+            "range" => { w = 129.0; h = 16.0; c.set(b,W_TICK) }
+            "color" => { w = 44.0; h = 23.0; c.set(b,W_SWATCH) }
+            "submit" | "button" | "reset" => {
+                let text = if doc.attr(n,base.atom.VALUE) is .Some(v) { base.own(v) }
+                    else if k == "submit" { "Submit" } else if k == "reset" { "Reset" } else { "" }
+                let tx = c.st(b).text
+                let (wide,high) = label_size(mut c,mut p,s,mut db,tx,label_case(text_at(c,s,tx),text))
+                w = wide + fmax(c.len(t.indent,0.0),0.0)
+                // The system's buttons are as high as a normal line of their font, one with a frame of its own as its line.
+                let native = !s.pool[ix].appearance_none && !(ix < s.resolved.len() && s.resolved[ix].styled_frame)
+                h = if t.normal_lh || native { fmax(letters,high) } else { t.line_height }
+            }
+            "file" => {
+                // As wide as 34 zeros. Its button has Arial in it at this size, whatever font the field has.
+                w = (t.zero * 34.0).ceil()
+                h = fmax(line,(t.size * 0.905_273).round() + (t.size * 0.211_914).round() + (t.size * 0.032_715).round() + 6.0)
+            }
+            "date" | "month" | "week" | "time" | "datetime-local" => {
+                // Include space for each independently padded editing
+                // segment, separators and the picker. Resolve the font size
+                // to layout units first, then snap the total advance once.
+                // The time part includes a narrow space before AM/PM.
+                let cell = if t.size > 0.0 { t.zero * ((t.size*64.0).floor()/64.0) / t.size } else { 0.0 }
+                let picker = ((if k == "time" { t.size*1.05 } else { t.size })*64.0).floor()/64.0
+                let (cells, inset) = match k {
+                    "month" => (16.0f32, 9.0f32)
+                    "week" => (15.0f32, 9.0f32)
+                    "time" => (7.5f32, 21.0f32)
+                    "datetime-local" => (21.5f32, 17.0f32)
+                    _ => (12.0f32, 11.0f32)
+                }
+                w = (cells*cell + 0.05).floor() + inset + picker
+                h = fmax(line + 2.0, picker + (if k == "time" { 6.0 } else { 4.0 }))
+            }
+            _ => {}
+        }
+    }
+    c.w[b].nat = Replaced { w, h, ratio:0.0 }
+}

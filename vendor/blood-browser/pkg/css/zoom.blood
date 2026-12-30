@@ -1,0 +1,66 @@
+/// CSS zoom multiplies through the box tree. The property itself isn't
+/// inherited. Compute in local CSS units, then scale only absolute terms;
+/// percentages already have a scaled containing block.
+namespace css
+
+priv fn zoom_factor(v:Val) -> f32 {
+    let n = scalar(v)
+    if n > 0.0 && n.is_finite() { std.num.clamp(n,0.01,1000.0) } else { 1.0 }
+}
+
+priv fn zoom_calc(c:Calc,z:f64) -> Calc {
+    match c {
+        .Dim { v,u:.Px } => .Dim { v:v*z,u:.Px }
+        .Sum(xs) => .Sum([zoom_calc(x,z) for x in xs])
+        .Prod(xs) => .Prod([zoom_calc(x,z) for x in xs])
+        .Inv(x) => .Inv(zoom_calc(x,z))
+        .Fn { name,args } => .Fn { name,args:[zoom_calc(x,z) for x in args] }
+        _ => c.clone()
+    }
+}
+
+priv fn zoom_value(v:Val,z:f64) -> Val {
+    match v {
+        .Dim { v:n,u:.Px } => .Dim { v:n*z,u:.Px }
+        .Calc(c) => .Calc(zoom_calc(c,z))
+        .Seq(xs) => .Seq([zoom_value(x,z) for x in xs])
+        .Commas(xs) => .Commas([zoom_value(x,z) for x in xs])
+        .Fn { name,args } => .Fn { name,args:[zoom_value(x,z) for x in args] }
+        _ => v.clone()
+    }
+}
+
+priv fn apply_box(mut st:Styles,mut b:ComputedStyle,p:u16,v:Val,cc:ColorCtx) {
+    let z = st.texts[b.text].zoom
+    if z != 1.0 && (box_length(p) || p == prop.BOX_SHADOW || p == prop.TRANSFORM_ORIGIN ||
+        p == prop.OBJECT_POSITION || p == prop.OUTLINE_OFFSET || p == prop.TEXT_DECORATION_THICKNESS ||
+        p >= prop.BORDER_TOP_LEFT_RADIUS && p <= prop.BORDER_BOTTOM_LEFT_RADIUS) {
+        apply_box_value(mut st,mut b,p,zoom_value(v,z.to_f64()),cc)
+    } else { apply_box_value(mut st,mut b,p,v,cc) }
+}
+
+/// Container dimensions used for queries are in layout pixels. Convert
+/// each axis back to CSS px before mixing it with absolute terms in an
+/// object position. They can come from different zoomed ancestors, and
+/// the image may itself change zoom. Viewport fallbacks are unscaled.
+priv fn position_units(st: Styles, parent: u32, mut basis: Units) {
+    let width = basis.media.container_width > 0.0
+    let height = basis.media.container_height > 0.0
+    let i = parent
+    while (width || height) && i < st.resolved.len() {
+        if st.resolved[i].query_box {
+            let b = st.pool[i]
+            let t = st.texts[b.text]
+            let vertical = !(t.writing_mode is .HorizontalTb)
+            if width && (!vertical || b.container_type == 2) {
+                basis.media.container_width /= t.zoom
+                width = false
+            }
+            if height && (vertical || b.container_type == 2) {
+                basis.media.container_height /= t.zoom
+                height = false
+            }
+        }
+        i = st.resolved[i].parent
+    }
+}

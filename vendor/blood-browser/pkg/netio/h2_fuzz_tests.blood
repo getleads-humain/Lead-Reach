@@ -1,0 +1,82 @@
+/// Seeded frames for the HTTP/2 client. A longer campaign:
+/// blood test pkg/netio/h2_fuzz_tests.blood --release --seeds 0:20000
+namespace net
+
+priv fn junk(mut rng: std.rand.Rng, max: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _i in 0..rng.below(max + 1) { b.push(rng.next().to_u8()) }
+    b
+}
+
+/// Mostly well-formed traffic for streams 1 to 7, with everything that can be odd about it.
+priv fn traffic(mut rng: std.rand.Rng) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for _i in 0..rng.below(60) {
+        let id = if rng.below(12) == 0 { rng.below(12).to_u32() } else { (rng.below(4) * 2 + 1).to_u32() }
+        let flags = if rng.below(10) == 0 { rng.next().to_u8() } else { (rng.below(2) | (rng.below(5) & 4)).to_u8() }
+        match rng.below(12) {
+            0 | 1 | 2 => {
+                let names = [":status", "x-a", "content-length", "location", "connection", "", "X", ":odd", "transfer-encoding"]
+                let values = ["200", "204", "103", "101", "0", "x", " y ", "\r", ""]
+                let list: Vec<(str, str)> = if rng.below(6) != 0 { [(":status", "200")] } else { [] }
+                for _k in 0..rng.below(4) { list.push((names[rng.below(names.len())].clone(), values[rng.below(values.len())].clone())) }
+                let head = block(list)
+                let cut = rng.below(head.len() + 1)
+                if rng.below(4) == 0 {
+                    h2_frame(mut b, 1, flags & 0xfb, id, head.view_range(0, cut))
+                    h2_frame(mut b, 9, 4, id, head.view_range(cut, head.len()))
+                } else { h2_frame(mut b, 1, flags | 4, id, head) }
+            }
+            3 | 4 | 5 => { let d = junk(mut rng, 300); h2_frame(mut b, 0, flags, id, d) }
+            6 => h2_number(mut b, 3, id, rng.below(14).to_u32())
+            7 => { let s: [u8; 6] = [0, rng.below(7).to_u8(), rng.next().to_u8() & 0x7f, rng.next().to_u8(), rng.next().to_u8(), rng.next().to_u8()]; h2_frame(mut b, 4, 0, 0, s) }
+            8 => h2_number(mut b, 8, if rng.below(2) == 0 { 0 } else { id }, rng.next().to_u32())
+            9 => { let d = junk(mut rng, 12); h2_frame(mut b, rng.below(12).to_u8(), flags, id, d) }
+            10 => { let g: [u8; 8] = [0, 0, 0, rng.below(9).to_u8(), 0, 0, 0, 0]; h2_frame(mut b, 7, 0, 0, g) }
+            _ => { let g: [u8; 8] = [1; 8]; h2_frame(mut b, 6, rng.below(2).to_u8(), 0, g) }
+        }
+    }
+    b
+}
+
+/// Feed it in pieces of `width` and check what holds whatever comes.
+priv fn play(bytes: [u8], width: u64) -> str {
+    let p = joined(3)
+    let _ = p.h.request([http.H2Field.new(":method", "POST")], false, mut p.out)
+    let body: Vec<u8> = []
+    for _i in 0..70_000 { body.push('b') }
+    let _ = p.h.send(7, body, true, mut p.out)
+    let before = p.out.len()
+    let s = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        let to = std.num.min(at + width, bytes.len())
+        let now = told(mut p, bytes[at..to])
+        let dead = now.contains("fault")
+        s.push(now)
+        // Nothing means anything after a fault.
+        if dead { break }
+        at = to
+    }
+    // What we send back is bounded by what came, and by the body that waited.
+    assert p.out.len() - before <= 4 * bytes.len() + 20_000
+    assert p.h.streams.len() <= 4
+    for x in p.h.streams { assert x.credit <= 65_535 }
+    s
+}
+
+test "fuzz HTTP/2 traffic, whole and in pieces" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let b = traffic(mut rng)
+    let whole = play(b, b.len() + 1)
+    assert whole == play(b, 1 + rng.below(40))
+}
+
+test "fuzz HTTP/2 traffic with bytes changed" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let b = std.slice.to_vec(traffic(mut rng).view_of())
+    if b.is_empty() { return }
+    for _i in 0..1 + rng.below(6) { let at = rng.below(b.len()); b[at] = rng.next().to_u8() }
+    let whole = play(b, b.len() + 1)
+    assert whole == play(b, 1 + rng.below(40))
+}

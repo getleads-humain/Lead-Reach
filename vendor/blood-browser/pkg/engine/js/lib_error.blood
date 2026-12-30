@@ -1,0 +1,407 @@
+namespace js
+
+priv const F_STACK_ERROR: u32 = 118
+priv const F_STACK_GET: u32 = 124
+priv const F_STACK_SET: u32 = 125
+
+/// Web error reporters replace a trace with a structured value, or
+/// clear it. Browsers using the V8 convention expose this accessor
+/// on each error, not the string-only accessor on Error.prototype.
+pub fn Runtime.web_error_stacks(mut rt: Runtime) {
+    let proto = rt.proto(P_ERROR)
+    let .Some(d) = ordinary_get_own(mut rt, proto.ix(), js.sym.STACK) else { return }
+    if !d.is_accessor() { return }
+    let _ = try rt.delete(proto, js.sym.STACK)
+    rt.set_intrinsic(F_STACK_GET, d.get)
+    rt.set_intrinsic(F_STACK_SET, d.set)
+}
+
+priv fn install_error_extras(mut rt: Runtime, m: u32, f: Value) {
+    rt.set_intrinsic(F_STACK_ERROR, f)
+    rt.install(rt.proto(P_ERROR), m, [Def { name: "stack", id: 102, kind: .Getter }, Def { name: "stack", id: 103, kind: .Setter }])
+    rt.install(f, m, [
+        Def { name: "captureStackTrace", id: 100, len: 2 }
+        Def { name: "isError", id: 101, len: 1 }
+    ])
+    rt.define_flags(f, rt.key("stackTraceLimit"), Value.int(10), HIDDEN)
+}
+
+priv fn error_builtin(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let first = rt.arg(a, 0)
+    if id >= 102 {
+        let o = rt.this(a)
+        if !o.is_object() { fail rt.type_error("Invalid stack receiver") }
+        if id == 102 { return if rt.class_of(o) == CLASS_ERROR { rt.hidden(o, 0) } else { UNDEFINED } }
+        if !rt.proto(F_STACK_SET).is_undefined() {
+            if rt.class_of(o) == CLASS_ERROR { rt.set_hidden(o, 0, first) }
+            return UNDEFINED
+        }
+        if !first.is_string() { fail rt.type_error("Stack must be a string") }
+        if o == rt.proto(P_ERROR) { fail rt.type_error("Read-only property") }
+        if rt.get_own(o.ix(), js.sym.STACK)?.is_some() { rt.set(o, js.sym.STACK, first)? }
+        else { rt.create(o, js.sym.STACK, first)? }
+        return UNDEFINED
+    }
+    if id == 101 { return Value.bool(rt.class_of(first) == CLASS_ERROR) }
+    if id == 100 {
+        if !first.is_object() { fail rt.type_error("Invalid stack trace target") }
+        let stack = stack_text(mut rt, first, rt.arg(a, 1))
+        if !rt.define_own(first.ix(), js.sym.STACK, Desc.data(stack, HIDDEN))? {
+            fail rt.type_error("Cannot install stack")
+        }
+        return UNDEFINED
+    }
+    let p = rt.proto_from_new_target(id)?
+    let e = rt.new_object_with(p, CLASS_ERROR, 1)
+    let offset: u32 = if id == P_SUPPRESSED_ERROR { 2 } else if id == P_AGGREGATE_ERROR { 1 } else { 0 }
+    let msg = rt.arg(a, offset)
+    if !msg.is_undefined() { rt.define_flags(e, js.sym.MESSAGE, rt.to_string(msg)?, HIDDEN) }
+    if id == P_SUPPRESSED_ERROR {
+        rt.define_flags(e, js.sym.ERROR, first, HIDDEN)
+        rt.define_flags(e, js.sym.SUPPRESSED, rt.arg(a, 1), HIDDEN)
+    } else {
+        let options = rt.arg(a, offset + 1)
+        if options.is_object() && rt.has(options, js.sym.CAUSE)? {
+            let cause = rt.get(options, js.sym.CAUSE)?
+            rt.define_flags(e, js.sym.CAUSE, cause, HIDDEN)
+        }
+        if id == P_AGGREGATE_ERROR {
+            let errors = rt.iterate_to_vec(first)?
+            let list = rt.new_array(errors)
+            rt.define_flags(e, js.sym.ERRORS, list, HIDDEN)
+        }
+    }
+    rt.capture_stack(e)
+    e
+}
+
+/// Never execute user code from the error path, even if an Error
+/// prototype has a getter or a revoked proxy in its prototype chain.
+priv fn stack_data(mut rt: Runtime, o: Value, k: Key) -> Value {
+    let obj = o
+    for _ in 0..32 {
+        if !obj.is_object() || rt.class_of(obj) == CLASS_PROXY { break }
+        if ordinary_get_own(mut rt, obj.ix(), k) is .Some(d) { return d.value }
+        let parent = rt.shapes[rt.shape_of(obj.ix())].proto
+        if parent == 0 { break }
+        obj = Value.object(parent)
+    }
+    UNDEFINED
+}
+
+/// Return addresses of calls are recorded in compilation order. A runtime
+/// error not associated with a call falls back to the function position.
+priv fn stack_position(rt: Runtime, f: Frame, info: Func) -> u32 {
+    let lo: u64 = 0
+    let hi = rt.call_positions.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let pair = rt.call_positions[mid]
+        if pair.0 == f.pc { return pair.1 }
+        if pair.0 < f.pc { lo = mid + 1 } else { hi = mid }
+    }
+    rt.units[info.unit].tree.funcs[info.index].from
+}
+
+/// The name a script gives itself with `//# sourceURL=`, "" for none. Only its end is looked at.
+pub fn source_url(b: [u8]) -> str {
+    let mark: [u8] = "# sourceURL="
+    let from = if b.len() > 2048 { b.len() - 2048 } else { 0 }
+    let i = b.len()
+    while i > from + mark.len() {
+        i -= 1
+        if b[i] != '=' || i < mark.len() + 1 { continue }
+        let at = i + 1 - mark.len()
+        if at < 2 || b[at - 1] != '/' || b[at - 2] != '/' { continue }
+        let same = b[at] == '#' || b[at] == '@'
+        for k in 1..mark.len() { if b[at + k] != mark[k] { same = false; break } }
+        if !same { continue }
+        let z = i + 1
+        while z < b.len() && b[z] != '\n' && b[z] != '\r' { z += 1 }
+        let name = std.text.from_utf8_slice(b[i + 1..z]) ?? ""
+        let clean = name.trim()
+        return if clean.contains(" ") || clean.contains("'") || clean.contains("\"") { "" } else { clean }
+    }
+    ""
+}
+
+/// A value in a message, as in "undefined is not a function".
+priv fn value_text(mut rt: Runtime, v: Value) -> str {
+    if v.is_string() { return rt.to_utf8(v) }
+    if v.is_symbol() { return rt.key_text(Key { bits: v.bits }) }
+    if v.is_object() { return if rt.class_of(v) == CLASS_ARRAY { "[object Array]" } else { "#<Object>" } }
+    rt.to_text(v) catch { Throw { .. } => "value" }
+}
+
+/// The function or class of the call that is running, as its source has it: `a.b` in `a.b()`. What isn't
+/// a name is "(intermediate value)".
+priv fn callee_text(mut rt: Runtime, made: bool) -> str {
+    let none = "(intermediate value)"
+    if rt.frames.is_empty() { return none }
+    let frame = rt.frames[rt.frames.len() - 1]
+    let info = rt.funcs[frame.func]
+    let pos = stack_position(rt, frame, info).to_u64()
+    let b: [u8] = rt.units[info.unit].tree.text()
+    let i = pos
+    if made && i + 3 < b.len() && b[i] == 'n' && b[i + 1] == 'e' && b[i + 2] == 'w' { i += 3; while i < b.len() && b[i] <= ' ' { i += 1 } }
+    let end = i
+    while end < b.len() && (name_byte(b[end]) || (made && b[end] == '.')) { end += 1 }
+    if end == i { return none }
+    // Back over what the name is read from.
+    let from = i
+    let more = false
+    loop {
+        let k = from
+        while k > 0 && b[k - 1] <= ' ' { k -= 1 }
+        if made || k == 0 || b[k - 1] != '.' { break }
+        k -= 1
+        if k > 0 && b[k - 1] == '?' { k -= 1 }
+        while k > 0 && b[k - 1] <= ' ' { k -= 1 }
+        let z = k
+        while k > 0 && name_byte(b[k - 1]) { k -= 1 }
+        if k == z { more = true; break }
+        from = k
+    }
+    let text = std.text.from_utf8_slice(b[from..end]) ?? return none
+    let out = ""
+    for c in text.chars() { if c > ' ' { out.push_scalar(0u32 + c) } }
+    if more { "$none.$out" } else { out }
+}
+
+priv fn name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '#' || c >= 128 }
+
+/// Where every line of `bytes` starts. `\r\n` is one break, and U+2028 and U+2029 are breaks.
+priv fn line_starts(bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = [0]
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == '\n' || (c == '\r' && (i + 1 == bytes.len() || bytes[i + 1] != '\n')) { out.push(i.to_u32() + 1) }
+        if c == 0xe2 && i + 2 < bytes.len() && bytes[i + 1] == 0x80 && (bytes[i + 2] == 0xa8 || bytes[i + 2] == 0xa9) { out.push(i.to_u32() + 3) }
+    }
+    out
+}
+
+/// `file:line:column`. Libraries make an error for every call they check, so this mustn't read the
+/// script from its start each time.
+priv fn stack_location(mut u: Unit, pos: u32) -> str {
+    let (file, line, col) = source_location(mut u, pos)
+    "$file:$line:$col"
+}
+
+/// The host needs the location of the actual call (reportError), not a
+/// user-overridable Error.stack or the document's URL.
+pub fn Runtime.caller_location(mut rt: Runtime) -> Option<(str, u32, u32)> {
+    if rt.frames.is_empty() { return .None }
+    let frame = rt.frames[rt.frames.len()-1]
+    let info = rt.funcs[frame.func]
+    let pos = stack_position(rt, frame, info)
+    .Some(source_location(mut rt.units[info.unit], pos))
+}
+
+/// A script that doesn't parse. As in other engines the message leaves out where; the host can ask.
+priv fn source_error(mut rt: Runtime, message: str, source: str, name: str, pos: u32) -> Throw {
+    let bytes: [u8] = source
+    let end = std.num.min(bytes.len(), pos.to_u64())
+    let lines = line_starts(bytes[..end])
+    let start = lines[lines.len() - 1].to_u64()
+    let col = 1 + utf16_span(bytes[start..end]) + (if lines.len() == 1 { rt.origin_column.to_u64() } else { 0 })
+    let row = lines.len().to_u32() + rt.origin_row
+    rt.origin_row = 0
+    rt.origin_column = 0
+    let own = source_url(bytes)
+    let e = rt.new_error(P_SYNTAX_ERROR, message)
+    rt.thrown = e
+    rt.thrown_at = .Some((if own != "" { own } else { base.own(name) }, row, std.num.min(col, 4294967295).to_u32()))
+    Throw { v: e }
+}
+
+/// Where a thrown value came from: file, line and column from 1. The first place in an error's stack, else
+/// what was noted when it was thrown.
+pub fn Runtime.error_place(mut rt: Runtime, v: Value) -> Option<(str, u32, u32)> {
+    if rt.thrown_at is .Some(at) && rt.thrown == v { return .Some(at.clone()) }
+    if rt.terminated || rt.class_of(v) != CLASS_ERROR { return .None }
+    let stack = rt.format_uncaught(v)
+    for line in stack.lines() {
+        let t = line.trim()
+        if !t.starts_with("at ") { continue }
+        let place = base.own(t[3..])
+        if place.ends_with(")") && (try place.rfind("(")) is .Ok(i) { place = base.own(place[i + 1..place.len() - 1]) }
+        let .Ok(b) = try place.rfind(":") else { continue }
+        let .Ok(a) = try place[..b].rfind(":") else { continue }
+        let col = std.num.parse_u32(place[b + 1..]) ?? continue
+        let row = std.num.parse_u32(place[a + 1..b]) ?? continue
+        return .Some((base.own(place[..a]), row, col))
+    }
+    .None
+}
+
+priv fn source_location(mut u: Unit, pos: u32) -> (str, u32, u32) {
+    if u.lines.is_empty() { u.lines = line_starts(u.tree.text()) }
+    let lo: u64 = 0
+    let hi = u.lines.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if u.lines[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    let bytes = u.tree.text()
+    let end = std.num.min(bytes.len(), pos.to_u64())
+    let start = u.lines[lo].to_u64()
+    let col = if end - start <= 1024 {
+        1 + utf16_span(bytes[start..end])
+    } else {
+        let last = utf16_offset(mut u.columns, bytes, end)
+        1 + last - utf16_offset(mut u.columns, bytes, start)
+    }
+    let file = if u.origin != "" && u.name is "<eval>" | "<Function>" { "${u.origin}, <anonymous>" } else if u.name.is_empty() { "<anonymous>" } else { u.name.clone() }
+    if lo == 0 { col += u.column.to_u64() }
+    (move file, (lo + 1).to_u32() + u.row, std.num.min(col, 4294967295).to_u32())
+}
+
+// Minified bundles often have a single long line. Count the same leading
+// bytes as before, including when a surrogate pair straddles a checkpoint.
+priv fn utf16_span(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    let top: simd<u8, 32> = std.simd.u8x32.splat(0xC0)
+    let more: simd<u8, 32> = std.simd.u8x32.splat(0x80)
+    let four: simd<u8, 32> = std.simd.u8x32.splat(0xF0)
+    while i + 32 <= bytes.len() {
+        let v = std.simd.u8x32.load(bytes, i)
+        count += (32 - ((v & top) == more).bitmask().popcount() + ((v & four) == four).bitmask().popcount()).to_u64()
+        i += 32
+    }
+    for c in bytes[i..] {
+        if c < 128 || c >= 192 { count += if c >= 240 { 2 } else { 1 } }
+    }
+    count
+}
+
+priv fn utf16_offset(mut columns: Vec<u32>, bytes: [u8], end: u64) -> u64 {
+    let block = end / 1024
+    if columns.is_empty() { columns.push(0) }
+    while columns.len() <= block {
+        let i = columns.len() - 1
+        let span = utf16_span(bytes[i * 1024..(i + 1) * 1024])
+        columns.push(columns[i] + span.to_u32())
+    }
+    columns[block].to_u64() + utf16_span(bytes[block * 1024..end])
+}
+
+test "stack columns in a bundle count UTF-16 across a split scalar" {
+    let pad = std.text.repeat("x", 1023)
+    let text = "${pad}🙂é
+${pad}文🙂"
+    let cols: Vec<u32> = []
+    assert utf16_offset(mut cols, text, text.len()) == 2053
+    assert utf16_offset(mut cols, text, 1030) == 1027
+    assert utf16_offset(mut cols, text, 1027) == 1025
+    assert cols.len() == 3
+}
+
+test "UTF-16 lengths are the same counted 32 bytes at a time as one by one" {
+    let text = std.text.repeat("aé文🙂-", 40)
+    let bytes: [u8] = text
+    for from in 0u64..40 { for to in from..bytes.len() {
+        let slow: u64 = 0
+        for c in bytes[from..to] { if c < 128 || c >= 192 { slow += if c >= 240 { 2 } else { 1 } } }
+        assert utf16_span(bytes[from..to]) == slow
+    } }
+}
+
+test "stack positions count every kind of line break" {
+    let starts = line_starts("a\nb\r\nc\rd\u{2028}e")
+    assert starts.len() == 5 && starts[1] == 2 && starts[2] == 5 && starts[3] == 7 && starts[4] == 11
+}
+
+/// The first line of an error report without invoking user-defined getters.
+pub fn Runtime.error_summary(mut rt: Runtime, e: Value) -> str {
+    // DOMException exposes name and message through Web IDL accessors.
+    // Read the underlying fields, never invoke getters while reporting.
+    if rt.class_of(e) == CLASS_HOST {
+        let r = web.unwrap(rt, e)
+        if r.cls == web.CLS_DOM_EXCEPTION {
+            let h = web.Handle { ix: r.ix }
+            let name = web.DOMException_name(rt, h)
+            let message = web.DOMException_message(rt, h)
+            if name.is_empty() { return message }
+            return if message.is_empty() { name } else { "$name: $message" }
+        }
+    }
+    let name = stack_data(mut rt, e, js.sym.NAME)
+    let msg = stack_data(mut rt, e, js.sym.MESSAGE)
+    let text = if name.is_string() { rt.to_utf8(name) } else { "Error" }
+    if msg.is_string() && rt.str_len(msg) != 0 {
+        if !text.is_empty() { text.push(": ") }
+        text.push(rt.to_utf8(msg))
+    }
+    text
+}
+
+/// Who called `eval`, for the places in the code it runs.
+priv fn eval_origin(mut rt: Runtime) -> str {
+    if rt.frames.is_empty() { return "" }
+    let frame = rt.frames[rt.frames.len() - 1]
+    let info = rt.funcs[frame.func]
+    let func = rt.stack[frame.base + 3]
+    let label = if rt.class_of(func) == CLASS_FUNCTION { rt.hidden(func, 4) } else { UNDEFINED }
+    let name = if label.is_string() && rt.str_len(label) != 0 { rt.to_utf8(label) } else { "<anonymous>" }
+    let place = if rt.units[info.unit].origin != "" { rt.units[info.unit].origin.clone() } else {
+        let pos = stack_position(rt, frame, info)
+        let at = stack_location(mut rt.units[info.unit], pos)
+        if at.starts_with("<anonymous>:") { base.own(at[11..]) } else { at }
+    }
+    "eval at $name ($place)"
+}
+
+/// The class a method was called on, as V8 puts it before the method's name. "" for plain functions.
+priv fn receiver_name(mut rt: Runtime, frame: Frame, info: Func) -> str {
+    if info.kind is .Arrow || info.index == 0 || frame.flags & FRAME_CONSTRUCT != 0 { return "" }
+    let this = rt.stack[frame.base + 2]
+    if !this.is_object() || this == rt.global() || rt.class_of(this) == CLASS_GLOBAL || rt.class_of(this) == CLASS_PROXY { return "" }
+    if rt.is_callable(this) {
+        let own = stack_data(mut rt, this, js.sym.NAME)
+        return if own.is_string() && rt.str_len(own) != 0 { rt.to_utf8(own) } else { "Function" }
+    }
+    let o = this
+    for _i in 0..64 {
+        let c = stack_data(mut rt, o, js.sym.CONSTRUCTOR)
+        if c.is_object() {
+            let n = stack_data(mut rt, c, js.sym.NAME)
+            if n.is_string() && rt.str_len(n) != 0 { return rt.to_utf8(n) }
+        }
+        o = rt.proto_of(o.ix()) catch { Throw { .. } => return "Object" }
+        if !o.is_object() || rt.class_of(o) == CLASS_PROXY { break }
+    }
+    "Object"
+}
+
+priv fn stack_text(mut rt: Runtime, e: Value, skip: Value) -> Value {
+    let text = rt.error_summary(e)
+    let key = rt.key("stackTraceLimit")
+    let limit = stack_data(mut rt, rt.proto(F_STACK_ERROR), key)
+    let left = if limit.is_number() { std.num.min(limit.as_num().to_u32(), 256) } else { 10 }
+    let skipping = rt.is_callable(skip)
+    for i in 0..rt.frames.len() {
+        if left == 0 || text.len() > 1048576 { break }
+        let frame = rt.frames[rt.frames.len() - 1 - i]
+        let func = rt.stack[frame.base + 3]
+        if skipping {
+            if func == skip { skipping = false }
+            continue
+        }
+        let info = rt.funcs[frame.func]
+        let pos = stack_position(rt, frame, info)
+        let loc = stack_location(mut rt.units[info.unit], pos)
+        let label = if rt.class_of(func) == CLASS_FUNCTION { rt.hidden(func, 4) } else { UNDEFINED }
+        text.push("\n    at ")
+        let name = if label.is_string() { rt.to_utf8(label) } else { "" }
+        // The code of an `eval` itself.
+        if name is "" | "anonymous" && rt.units[info.unit].origin != "" { name = "eval" }
+        let owner = receiver_name(mut rt, frame, info)
+        if owner != "" { name = if name == "" { "$owner.<anonymous>" } else if name.starts_with(owner) { name } else { "$owner.$name" } }
+        if frame.flags & FRAME_CONSTRUCT != 0 { text.push("new "); if name == "" { name = "<anonymous>" } }
+        if name != "" { text.push("$name ($loc)") } else { text.push(loc) }
+        left -= 1
+    }
+    rt.str(text)
+}

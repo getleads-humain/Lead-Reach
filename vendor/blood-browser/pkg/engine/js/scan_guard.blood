@@ -1,0 +1,472 @@
+namespace js
+
+/// One forward predicate guarding a reduction. No values or addresses
+/// survive the chunk. Use the same own-data and method-identity guards
+/// as ordinary numeric reductions and predicate callbacks.
+@derive(Copy)
+priv struct ScanGuard {
+    source: u32 = NIL
+    field: u32 = NIL
+    method: u32 = NIL
+    fold: u32 = NIL
+    argument: u32 = NIL
+    slice_end: u32 = NIL
+    regex: u32 = NIL
+}
+
+priv fn plan_mask(b: Builder, start: u32, mut k: Kernel, scratch: u32) -> bool {
+    let code = b.code[start.to_u64()..]
+    if code.len() < 9 { return false }
+    // Recognize `if (re.test(t[i])) acc += ...` where `re` and `t` are captured:
+    // 0: SCOPED r_re, d, s
+    // 1: GET r_fn, r_re, site   (r_fn + 1 == r_re)
+    // 2: SCOPED r_arr, d, s
+    // 3: MOV r_idx, counter
+    // 4: INDEX r_arg, r_arr, r_idx  (r_arg == r_re + 1)
+    // 5: CALL r_res, r_fn, 1
+    // 6..9: JF | 128, r_res, end, 0
+    if code.len() >= 11 && (code[0] & 255) == SCOPED && (code[1] & 255) == GET &&
+        (code[2] & 255) == SCOPED && (code[4] & 255) == INDEX && (code[5] & 255) == CALL {
+        let r_re = (code[0] >> 8) & 255
+        let r_fn = (code[1] >> 8) & 255
+        let r_arr = (code[2] >> 8) & 255
+        let r_idx = (code[3] >> 8) & 255
+        let r_arg = (code[4] >> 8) & 255
+        let r_res = (code[5] >> 8) & 255
+        if r_fn >= scratch && r_fn + 1 == r_re && r_arg == r_re + 1 &&
+            ((code[1] >> 16) & 255) == r_re &&
+            code[3] == (MOV | (r_idx << 8) | (k.counter << 16)) &&
+            code[4] == (INDEX | (r_arg << 8) | (r_arr << 16) | (r_idx << 24)) &&
+            code[5] == (CALL | (r_res << 8) | (r_fn << 16) | (1 << 24)) &&
+            code[6] == (JF | 128) && code[7] == r_res && code[8] == b.origin + b.code.len().to_u32() {
+            let plan = ScanGuard {
+                source: CAPTURE | (((code[2] >> 16) & 255) << 16) | (code[2] >> 24)
+                method: b.site_base + (code[1] >> 24)
+                regex: CAPTURE | (((code[0] >> 16) & 255) << 16) | (code[0] >> 24)
+            }
+            if lower_loop(code[10..], mut k, scratch, b.site_base) && k.calls == 0 &&
+                !k.constant && k.dynamic == NIL && additive(k) &&
+                (k.array == NIL || k.inputs[k.array - 3] == plan.source) {
+                k.predicate = plan
+                return true
+            }
+        }
+    }
+    let from = code[0]
+    let x = 0u32
+    let plan = ScanGuard {}
+    let i = 0u64
+    if (from & 255) == INDEX {
+        x = (from >> 8) & 255
+        let arr_r = (from >> 16) & 255
+        let idx_r = from >> 24
+        if arr_r < 5 || arr_r >= scratch || idx_r != k.counter || x < scratch || x >= 128 { return false }
+        plan = ScanGuard { source: arr_r }
+        i = 1
+    } else {
+        let r = (from>>8)&255
+        let index = (code[1]>>8)&255
+        x = (code[2]>>8)&255
+        if r < scratch || r >= 128 || index < scratch || index >= 128 || x < scratch || x >= 128 ||
+            r == index || (from&255) != SCOPED ||
+            code[1] != (MOV | (index<<8) | (k.counter<<16)) ||
+            code[2] != (INDEX | (x<<8) | (r<<16) | (index<<24)) { return false }
+        plan = ScanGuard { source:CAPTURE | (((from>>16)&255)<<16) | (from>>24) }
+        i = 3
+    }
+    if (code[i]&255) == INVOKE {
+        let w = code[i]
+        if ((w>>16)&255) != x { return false }
+        let site = w>>24
+        if b.sites[site].parameter != 0 { return false }
+        plan.fold = b.site_base+site
+        x = (w>>8)&255
+        if x < scratch || x >= 128 { return false }
+        i += 1
+    }
+    let get = code[i]
+    if (get&0xFF00FF) != (GET | (x<<16)) { return false }
+    let relation = (get>>8)&255
+    if relation < scratch || relation >= 128 { return false }
+    i += 1
+    if (code[i]&255) == LOAD || (code[i]&255) == SCOPED {
+        if i+6 >= code.len() || relation+1 != x || ((code[i]>>8)&255) != x+1 { return false }
+        let arg = code[i]
+        plan.argument = if arg&255 == SCOPED { CAPTURE | (((arg>>16)&255)<<16) | (arg>>24) }
+            else { RHS_CONST | (arg>>16) }
+        plan.method = b.site_base+(get>>24)
+        let call = code[i+1]
+        if (call&0xFFFF_00FF) == (CALL | (relation<<16) | (1<<24)) {
+            relation = (call>>8)&255
+            if relation < scratch || relation >= 128 { return false }
+            i += 2
+        } else {
+            // slice(0, end) === literal. Both bounds are constants,
+            // not conversions. Require end equal to the needle length
+            // at entry so a short receiver always compares unequal.
+            if plan.fold != NIL || i+7 >= code.len() || (arg&255) != LOAD ||
+                (call&65535) != (LOAD | ((x+2)<<8)) ||
+                (code[i+2]&0xFFFF_00FF) != (CALL | (relation<<16) | (2<<24)) { return false }
+            let zero = arg>>16
+            if zero < b.const_base || zero-b.const_base >= b.values.len() ||
+                b.values[zero-b.const_base] != Value.int(0) { return false }
+            plan.slice_end = RHS_CONST | (call>>16)
+            relation = (code[i+2]>>8)&255
+            i += 3
+            if relation < scratch || relation >= 128 || code[i+3] < RHS_CONST || code[i+3] >= CAPTURE { return false }
+            plan.argument = code[i+3]
+        }
+    } else {
+        if plan.fold != NIL { return false }
+        plan.field = b.site_base+(get>>24)
+    }
+    let branch = if plan.slice_end == NIL { JF | 128 } else { JFCMP | 128 | (14<<24) }
+    if i+4 >= code.len() || code[i] != branch || code[i+1] != relation ||
+        code[i+2] != b.origin+b.code.len().to_u32() { return false }
+    if !lower_loop(code[i+4..], mut k, scratch, b.site_base) || k.calls != 0 ||
+        k.constant || k.dynamic != NIL || !additive(k) { return false }
+    if k.array != NIL && k.inputs[k.array-3] != plan.source { return false }
+    k.predicate = plan
+    true
+}
+
+priv fn prefix_match(mut rt: Runtime, x: Value, needle: Value, fold: u8) -> Value {
+    if !x.is_string() || rt.heap[x.ix()] & (HF_WIDE|HF_ROPE) != 0 { return EMPTY }
+    let c = rt.chars(x)
+    if c.len > 128 { return EMPTY }
+    let pattern = rt.chars(needle)
+    let s = rt.narrow(c)
+    if fold != 0 && !is_ascii(s) { return EMPTY }
+    let p = rt.narrow(pattern)
+    if p.len() > s.len() { return FALSE }
+    if fold == 0 { return Value.bool(s[..p.len()].eq(p)) }
+    let first:u8 = if fold == Q_LOWER { 'A' } else { 'a' }
+    for i in 0..p.len() {
+        let b = s[i]
+        if b >= first && b <= first+25 { b ^= 32 }
+        if b != p[i] { return FALSE }
+    }
+    TRUE
+}
+
+@inline(never)
+priv fn advance_mask(mut rt: Runtime, frame: Frame, id: u32) {
+    if rt.fuel < 6 || rt.gc_stress || rt.terminated ||
+        rt.out_of_memory || rt.host.jit.is_none() || rt.host.tools.recording_coverage ||
+        rt.live_bytes+rt.debt > rt.heap_limit { return }
+    let k = kernel(rt, id)
+    let plan = k.predicate
+    if plan.regex != NIL && (rt.gc_due || rt.full_due) { return }
+    let index = rt.stack[frame.base+k.counter]
+    let acc = rt.stack[frame.base+k.acc]
+    let array = kernel_input(rt,frame,plan.source)
+    if !acc.is_int() || !index.is_int() || index.as_int() < 0 || rt.class_of(array) != CLASS_ARRAY {
+        set_kernel_heat(mut rt, id, 128)
+        return
+    }
+    let limit = kernel_input(rt,frame,k.limit)
+    if k.length_site != NIL {
+        if limit != array || rt.sites[k.length_site].key != js.sym.LENGTH { return }
+        limit = Value.uint(rt.array_len(array.ix()).to_u64())
+    }
+    let first = index.ix()+1
+    if !limit.is_int() || limit.as_int() < 0 || first >= limit.ix() { return }
+    if plan.regex != NIL {
+        let n = std.num.min(limit.ix() - first, (rt.fuel.to_u32() - 1) / 6)
+        if n < 3 { return }
+        let sums: [i64; 11] = [0; 11]
+        let r = eval_mask_scan(mut rt, frame, k, array, first, n, mut sums)
+        if r.0 < 0 { set_kernel_heat(mut rt, id, 128); return }
+        let count = r.0
+        for i in 0u32..k.count {
+            if i + 3 == k.array { continue }
+            let v = kernel_input(rt, frame, k.inputs[i])
+            if !v.is_int() { return }
+            sums[i + 3] = v.as_int().to_i64() * count
+        }
+        rt.stack[frame.base + k.acc] = total_sum(k, sums, count, acc.as_int().to_i64())
+        rt.stack[frame.base + k.counter] = Value.int((index.ix() + n).to_i32())
+        rt.fuel -= (n * r.1).to_i32()
+        jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, n.to_u64())
+        jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FUSED, n.to_u64())
+        return
+    }
+    let cost = 1u32
+    let needle = EMPTY
+    let fold = 0u8
+    if plan.method != NIL {
+        if rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) ||
+            string_intrinsic(rt,plan.method) != (if plan.slice_end == NIL { Q_STARTS } else { Q_SLICE }) { set_kernel_heat(mut rt, id, 128); return }
+        needle = kernel_input(rt,frame,plan.argument)
+        if !needle.is_string() || rt.heap[needle.ix()] & (HF_WIDE|HF_ROPE) != 0 { return }
+        if plan.slice_end != NIL &&
+            kernel_input_constant(rt,plan.slice_end) != Value.int(rt.str_len(needle).to_i32()) { return }
+        cost += 5
+        if plan.fold != NIL {
+            fold = string_intrinsic(rt,plan.fold)
+            if !(fold is Q_LOWER | Q_UPPER) { return }
+            cost += 5
+        }
+    }
+    let n = std.num.min(limit.ix()-first,(rt.fuel.to_u32()-1)/cost)
+    if n < 2 { return }
+    let list = rt.elems(array.ix())
+    if first+n > rt.list_cap(list) { set_kernel_heat(mut rt, id, 128); return }
+    let sums:[i64;11] = [0;11]
+    let count = 0i64
+    let packed = plan.method != NIL && k.array == NIL && rt.str_len(needle) <= 8
+    if packed {
+        let mask = short_mask(rt,needle,fold)
+        let begin = (list+first+1).to_u64()
+        let at = first.to_i64()
+        for bits in rt.heap[begin..begin+n.to_u64()] {
+            if bits >> 48 != TAG_STRING { set_kernel_heat(mut rt, id, 128); return }
+            let cell = bits.to_u32()
+            let header = rt.heap[cell]
+            let size = header.to_u32().to_u64()
+            if header & (HF_WIDE | HF_ROPE) != 0 || size < 8 || size > 128 {
+                set_kernel_heat(mut rt, id, 128)
+                return
+            }
+            let start = rt.heap[cell+1].to_u32().to_u64()
+            let word = std.bytes.load_u64_le(rt.latin, start)
+            if fold != 0 {
+                // Check the whole string. The second load may overlap
+                // the first but never reads past the receiver.
+                let high = word | std.bytes.load_u64_le(rt.latin, start+size-8)
+                if high & 0x8080_8080_8080_8080 != 0 ||
+                    size > 16 && !is_ascii(rt.latin[start+8..start+size-8]) { return }
+            }
+            if word & mask.0 == mask.1 { count += 1; sums[1] += at }
+            at += 1
+        }
+    } else {
+        let fast_done = false
+        if plan.field != NIL && k.array != NIL && k.field != NIL && k.child == NIL && !k.projection {
+            let x0 = rt.list_get(list, first)
+            if x0.is_object() {
+                let o0 = x0.ix()
+                let sh = rt.shape_of(o0)
+                if rt.shapes[sh].flags & SF_DICT == 0 {
+                    let pf = element_slot(rt, x0, plan.field)
+                    let pv = element_slot(rt, x0, k.field)
+                    if pf > o0 && pf < o0 + 16 && pv > o0 && pv < o0 + 16 {
+                        let off_f = (pf - o0).to_u64()
+                        let off_v = (pv - o0).to_u64()
+                        let begin = (list + first + 1).to_u64()
+                        let at = first.to_i64()
+                        let ok_f = true
+                        for bits in rt.heap[begin..begin + n.to_u64()] {
+                            if bits >> 48 != TAG_OBJECT { ok_f = false; break }
+                            let o = bits.to_u32().to_u64()
+                            if rt.heap[o].to_u32() != sh { ok_f = false; break }
+                            let fb = rt.heap[o + off_f]
+                            if fb == TRUE.bits {
+                                let vb = rt.heap[o + off_v]
+                                if vb >> 48 != TAG_INT { ok_f = false; break }
+                                count += 1
+                                sums[1] += at
+                                sums[2] += vb.to_i32().to_i64()
+                            } else if fb != FALSE.bits { ok_f = false; break }
+                            at += 1
+                        }
+                        if ok_f { fast_done = true }
+                        else { count = 0; sums[1] = 0; sums[2] = 0 }
+                    }
+                }
+            }
+        }
+        if !fast_done {
+            for i in first..first+n {
+                let x = rt.list_get(list,i)
+                let keep = if plan.field == NIL { prefix_match(mut rt,x,needle,fold) } else {
+                    let p = element_slot(rt,x,plan.field)
+                    if p == 0 { return }
+                    rt.val(p)
+                }
+                if !keep.is_bool() { set_kernel_heat(mut rt, id, 128); return }
+                if keep != TRUE { continue }
+                count += 1
+                sums[1] += i.to_i64()
+                if k.array != NIL {
+                    if k.field != NIL {
+                        let p = projected_slot(rt,x,k)
+                        if p == 0 { return }
+                        x = rt.val(p)
+                    }
+                    if !x.is_int() { return }
+                    sums[2] += x.as_int().to_i64()
+                }
+            }
+        }
+    }
+    for i in 0u32..k.count {
+        if i+3 == k.array { continue }
+        let v = kernel_input(rt,frame,k.inputs[i])
+        if !v.is_int() { return }
+        sums[i+3] = v.as_int().to_i64()*count
+    }
+    rt.stack[frame.base+k.acc] = total_sum(k,sums,count,acc.as_int().to_i64())
+    rt.stack[frame.base+k.counter] = Value.int((index.ix()+n).to_i32())
+    rt.fuel -= (n*cost).to_i32()
+    jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FOLDED, n.to_u64())
+    if plan.method != NIL { jsjit.stat_add(mut rt.host.jit_stats, jsjit.STAT_FUSED, n.to_u64()) }
+}
+
+/// Match one word with case bits ignored only at ASCII letters of
+/// the requested case. The inverse case in the needle cannot match.
+priv fn short_mask(rt: Runtime, needle: Value, fold: u8) -> (u64,u64) {
+    let n = rt.str_len(needle).to_u64()
+    let start = rt.heap[needle.ix()+1].to_u32().to_u64()
+    let mask = 0u64
+    let expected = 0u64
+    for i in 0..n {
+        let c = rt.latin[start+i]
+        let m = 255u64
+        if fold != 0 && (c | 32) >= 'a' && (c | 32) <= 'z' {
+            if (c >= 'a') != (fold == Q_LOWER) { return (0,1) }
+            m = 223
+        }
+        mask |= m << (8*i)
+        expected |= (c.to_u64() & m) << (8*i)
+    }
+    (mask,expected)
+}
+
+/// Verify `re.test` is untouched built-in Q_RX_TEST on `re` and return compiled linear slot (or RX_KEPT).
+priv fn regex_test_slot(mut rt: Runtime, re: Value, site: u32) -> u64 {
+    if rt.class_of(re) != CLASS_REGEXP || rt.heap[re.ix()] & HF_LAZY != 0 { return RX_KEPT }
+    let shape = rt.shape_of(re.ix())
+    let p = rt.proto(P_REGEXP).ix()
+    if rt.shapes[shape].proto != p || rt.heap[p] & HF_LAZY != 0 { return RX_KEPT }
+    let key = rt.sites[site].key
+    if key.is_index() || rt.find_prop(shape, key) != NIL { return RX_KEPT }
+    let ps = rt.shape_of(p)
+    let pos = rt.find_prop(ps, key)
+    if pos == NIL { return RX_KEPT }
+    let pr = rt.prop_at(ps, pos)
+    if pr.flags & ACCESSOR != 0 { return RX_KEPT }
+    let fn_v = rt.val(rt.slot_at(p, ps, pr.slot))
+    if rt.class_of(fn_v) != CLASS_NATIVE || rt.heap[fn_v.ix() + 2] >> 40 != rt.realm.to_u64() ||
+        quick_number(rt, fn_v) != Q_RX_TEST { return RX_KEPT }
+    if !ordinary_exec(rt, re) { return RX_KEPT }
+    // Verify own lastIndex is a non-negative int data property.
+    if rt.shapes[shape].count == 0 { return RX_KEPT }
+    let lp = rt.prop_at(shape, 0)
+    if lp.key != js.sym.LAST_INDEX.bits || lp.flags & ACCESSOR != 0 { return RX_KEPT }
+    let lv = rt.val(rt.slot_at(re.ix(), shape, lp.slot))
+    if !lv.is_int() || lv.as_int() < 0 { return RX_KEPT }
+    let slot = rx_cached_slot(rt, re)
+    if slot == RX_KEPT {
+        slot = rx_compile(mut rt, re, rt.hidden(re, 0), rt.hidden(re, 1)) catch { _ => return RX_KEPT }
+    }
+    if !rt.regexp_cache.programs[slot].program.linear { return RX_KEPT }
+    if rt.regexp_cache.programs[slot].program.flags.global || rt.regexp_cache.programs[slot].program.flags.sticky { return RX_KEPT }
+    slot
+}
+
+/// Evaluate a guarded mask scan over `array[first .. first + n]`.
+/// Writes `sums[1]` (sum of kept indices) and `sums[2]` (sum of kept items if `k.array != NIL`).
+/// Returns `(kept_count, per_item_cost)`, or `(-1, 0)` on any guard miss.
+priv fn eval_mask_scan(mut rt: Runtime, frame: Frame, k: Kernel, array: Value, first: u32, n: u32, mut sums: [i64; 11]) -> (i64, u32) {
+    let plan = k.predicate
+    let ah = rt.heap[array.ix()]
+    if ah & HF_LAZY != 0 || rt.shapes[ah.to_u32()].flags & SF_INDEXES != 0 { return (-1, 0) }
+    let list = rt.elems(array.ix())
+    if first + n > rt.list_cap(list) || first + n > rt.array_len(array.ix()) { return (-1, 0) }
+    let cost = 1u32
+    let count = 0i64
+    if plan.regex != NIL {
+        if rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) { return (-1, 0) }
+        let re = kernel_input(rt, frame, plan.regex)
+        let slot = regex_test_slot(mut rt, re, plan.method)
+        if slot == RX_KEPT { return (-1, 0) }
+        cost += 5
+        let caps: [i64; 20] = [-1; 20]
+        let last_caps: [i64; 20] = [-1; 20]
+        let last_str = EMPTY
+        let begin = (list + first + 1).to_u64()
+        let at = first.to_i64()
+        for bits in rt.heap[begin..begin + n.to_u64()] {
+            if bits >> 48 != TAG_STRING { return (-1, 0) }
+            let cell = bits.to_u32()
+            let h = rt.heap[cell]
+            if h & (HF_WIDE | HF_ROPE) != 0 { return (-1, 0) }
+            let off = rt.heap[cell + 1].to_u32().to_u64()
+            let slen = h.to_u32().to_u64()
+            if rt.regexp_cache.programs[slot].program.exec_linear_latin(rt.latin[off..off + slen], 0, false, mut caps) {
+                count += 1
+                sums[1] += at
+                last_str = Value { bits }
+                last_caps = caps
+            }
+            at += 1
+        }
+        if !last_str.is_empty() {
+            let gcount = rt.regexp_cache.programs[slot].program.group_count
+            rx_statics_lazy(mut rt, gcount, last_str, last_caps, rt.hidden(re, 3))
+        }
+        return (count, cost)
+    }
+    let needle = EMPTY
+    let fold = 0u8
+    if plan.method != NIL {
+        if rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) ||
+            string_intrinsic(rt, plan.method) != (if plan.slice_end == NIL { Q_STARTS } else { Q_SLICE }) { return (-1, 0) }
+        needle = kernel_input(rt, frame, plan.argument)
+        if !needle.is_string() || rt.heap[needle.ix()] & (HF_WIDE | HF_ROPE) != 0 { return (-1, 0) }
+        if plan.slice_end != NIL &&
+            kernel_input_constant(rt, plan.slice_end) != Value.int(rt.str_len(needle).to_i32()) { return (-1, 0) }
+        cost += 5
+        if plan.fold != NIL {
+            fold = string_intrinsic(rt, plan.fold)
+            if !(fold is Q_LOWER | Q_UPPER) { return (-1, 0) }
+            cost += 5
+        }
+    }
+    let packed = plan.method != NIL && k.array == NIL && rt.str_len(needle) <= 8
+    if packed {
+        let mask = short_mask(rt, needle, fold)
+        let begin = (list + first + 1).to_u64()
+        let at = first.to_i64()
+        for bits in rt.heap[begin..begin + n.to_u64()] {
+            if bits >> 48 != TAG_STRING { return (-1, 0) }
+            let cell = bits.to_u32()
+            let header = rt.heap[cell]
+            let size = header.to_u32().to_u64()
+            if header & (HF_WIDE | HF_ROPE) != 0 || size < 8 || size > 128 { return (-1, 0) }
+            let start = rt.heap[cell + 1].to_u32().to_u64()
+            let word = std.bytes.load_u64_le(rt.latin, start)
+            if fold != 0 {
+                let high = word | std.bytes.load_u64_le(rt.latin, start + size - 8)
+                if high & 0x8080_8080_8080_8080 != 0 ||
+                    size > 16 && !is_ascii(rt.latin[start + 8..start + size - 8]) { return (-1, 0) }
+            }
+            if word & mask.0 == mask.1 { count += 1; sums[1] += at }
+            at += 1
+        }
+    } else {
+        for i in first..first + n {
+            let x = rt.list_get(list, i)
+            let keep = if plan.field == NIL { prefix_match(mut rt, x, needle, fold) } else {
+                let p = element_slot(rt, x, plan.field)
+                if p == 0 { return (-1, 0) }
+                rt.val(p)
+            }
+            if !keep.is_bool() { return (-1, 0) }
+            if keep != TRUE { continue }
+            count += 1
+            sums[1] += i.to_i64()
+            if k.array != NIL {
+                if k.field != NIL {
+                    let p = projected_slot(rt, x, k)
+                    if p == 0 { return (-1, 0) }
+                    x = rt.val(p)
+                }
+                if !x.is_int() { return (-1, 0) }
+                sums[2] += x.as_int().to_i64()
+            }
+        }
+    }
+    (count, cost)
+}

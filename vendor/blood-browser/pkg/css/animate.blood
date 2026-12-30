@@ -1,0 +1,480 @@
+/// Animated values in the cascade. The page works out how far each animation is and leaves it here as
+/// samples; styles of an animated element are made twice: without its animations, kept in
+/// `Styles.bases`, and with them, which is what children inherit from.
+namespace css
+
+pub struct AnimFrame {
+    /// 0 to 1.
+    pub offset: f64
+    pub ease: Easing = Easing.Linear
+    /// 0 replace, 1 add, 2 accumulate.
+    pub composite: u8 = 0
+    /// Longhands and custom properties. Values may still depend on the element.
+    pub decls: Decls
+}
+pub struct AnimSample {
+    pub frames: Vec<AnimFrame>
+    /// Within the iteration, after the effect's own easing. May be outside 0..1.
+    pub progress: f64
+    pub iteration: f64 = 0.0
+    /// `iterationComposite: accumulate`.
+    pub accumulate: bool = false
+    /// In the "before" phase: steps take the lower side.
+    pub before: bool = false
+    /// A transition: it wins over everything, `!important` too.
+    pub transition: bool = false
+}
+
+pub fn Engine.set_samples(mut e: Engine, n: base.NodeId, pseudo: Pseudo, move list: Vec<AnimSample>) {
+    e.last_mark += 1
+    e.sample_marks.insert(n.ix, e.last_mark)
+    if list.is_empty() {
+        let _ = e.anims.remove((n.ix, pseudo))
+        return
+    }
+    e.anims.insert((n.ix, pseudo), move list)
+}
+pub fn Engine.clear_samples(mut e: Engine) { e.anims.clear(); e.sample_marks.clear() }
+
+/// Style these elements and what's below them again, though the document hasn't changed.
+pub fn Engine.restyle_nodes(mut e: Engine, mut doc: dom.Document, mut st: Styles, nodes: [base.NodeId]) {
+    st.local_edit = base.NO_NODE
+    let tops: Vec<base.NodeId> = []
+    let alone: Vec<base.NodeId> = []
+    let seen: Set<u32> = Set.new()
+    for x in nodes {
+        let n = if x.ix >= st.of_node.len() || st.of_node[x.ix] == NO_STYLE { base.NO_NODE } else { outer_host(doc,x) }
+        if n.is_none() || seen.contains(n.ix) { continue }
+        // The document is the same: no other rule matches anywhere.
+        if n == x { alone.push(n); continue }
+        seen.insert(n.ix)
+        tops.push(n)
+    }
+    outermost(doc,mut tops,seen)
+    // Sampling adds styles even when the document never changes.
+    if (!tops.is_empty() || !alone.is_empty()) && overgrown(doc,st) {
+        st = e.style_all(mut doc)
+        return
+    }
+    st.asked_for.clear()
+    if crowded(e,st) { reuse_slots(mut e,mut st) }
+    let plan = Plan { alone:move alone,frame:true,why:W_FRAME }
+    e.last_why = W_FRAME
+    for n in tops { plan.deep.insert(n.ix) }
+    plan.roots = move tops
+    walk(mut e, mut doc, mut st, mut plan)
+}
+
+/// Computed value of longhand `p` in style `id`, `currentcolor` settled.
+pub fn computed_value(st: Styles, id: u32, p: u16) -> Val {
+    let t = st.texts[st.pool[id].text]
+    if p == prop.FONT_SIZE { return .Dim { v: t.size.to_f64(), u: .Px } }
+    if p == prop.LINE_HEIGHT {
+        match t.line_height { .Normal => return .Kw(kw.NORMAL), .Number(x) => return .Num(x.to_f64()), .Px(x) => return .Dim { v: x.to_f64(), u: .Px } }
+    }
+    if p == prop.FONT_WEIGHT { return .Num(t.weight.to_f64()) }
+    // A border without a style has no width.
+    if p >= prop.BORDER_TOP_WIDTH && p <= prop.BORDER_LEFT_WIDTH { return .Dim { v: st.pool[id].border[p - prop.BORDER_TOP_WIDTH].width.to_f64(), u: .Px } }
+    if p == prop.OUTLINE_WIDTH { return .Dim { v: st.pool[id].outline.width.to_f64(), u: .Px } }
+    if p == prop.COLUMN_RULE_WIDTH { return .Dim { v: st.pool[id].column_rule.width.to_f64(), u: .Px } }
+    if p is prop.LETTER_SPACING | prop.WORD_SPACING {
+        if p == prop.LETTER_SPACING && t.relative_spacing.is_some() && transition_field(st, id, p) is .Some(v) { return v.to_owned() }
+        let x = if p == prop.LETTER_SPACING { t.letter_spacing } else { t.word_spacing }
+        return .Dim { v: x.to_f64(), u: .Px }
+    }
+    let v = inherited(st, id, p) ?? initial_value(p)
+    settled_color(v, t.color)
+}
+priv fn settled_color(v: Val, cur: base.Color) -> Val {
+    match v {
+        .Kw(k) => if k == kw.CURRENTCOLOR { Val.Color(cur) } else if (k > 0 && k <= N_COLORS) || k == kw.TRANSPARENT { color_kw(k) ?? Val.Kw(k) } else { Val.Kw(k) }
+        .Fn { name, .. } if name != kw.DROP_SHADOW => {
+            // `color-mix()` and the like with `currentcolor` in it.
+            if try_paint(v, ColorCtx { cur: Paint { c: cur } }) is .Some(p) { return if p.wide is .Some(w) { Val.Wide(w) } else { Val.Color(p.c) } }
+            v.clone()
+        }
+        .Seq(xs) => .Seq([settled_color(x, cur) for x in xs])
+        .Commas(xs) => .Commas([settled_color(x, cur) for x in xs])
+        .Fn { name, args } if name == kw.DROP_SHADOW => .Fn { name, args: [settled_color(x, cur) for x in args] }
+        _ => v.clone()
+    }
+}
+/// A declared keyframe value as this element computes it.
+priv fn declared_value(st: Styles, id: u32, p: u16, v: Val, u: Units) -> Val {
+    if v is .Global(k) {
+        let inherit = k == kw.INHERIT || (k == kw.UNSET && PROP_FLAGS[p] & 1 != 0)
+        if k is kw.REVERT | kw.REVERT_LAYER { return computed_value(st, id, p) }
+        let parent = st.resolved[id].parent
+        if inherit && parent != NO_STYLE { return computed_value(st, parent, p) }
+        return settled_color(normalized(initial_value(p), u), st.texts[st.pool[id].text].color)
+    }
+    let t = st.texts[st.pool[id].text]
+    if p == prop.OBJECT_POSITION {
+        // Keyframes become px before apply_box runs. Match the static
+        // basis here too, using the ancestor rather than the target box.
+        let w = u
+        let parent = st.resolved[id].parent
+        w.media.container_width = if parent == NO_STYLE { 0.0 } else { st.resolved[parent].cw }
+        w.media.container_height = if parent == NO_STYLE { 0.0 } else { st.resolved[parent].ch }
+        position_units(st, parent, mut w)
+        return normalized(v, w)
+    }
+    if p == prop.FONT_SIZE {
+        let parent = st.resolved[id].parent
+        let size = if parent == NO_STYLE { 16.0 } else { st.texts[st.pool[parent].text].size }
+        let w = u
+        w.em = size.to_f64()
+        w.percent = size.to_f64()
+        return .Dim { v: font_px(normalized(v, w), size).to_f64(), u: .Px }
+    }
+    if p == prop.FONT_WEIGHT && v is .Kw(k) { return if k == kw.BOLD { .Num(700.0) } else if k == kw.NORMAL { .Num(400.0) } else { computed_value(st, id, p) } }
+    if p >= prop.BORDER_TOP_WIDTH && p <= prop.BORDER_LEFT_WIDTH || p is prop.OUTLINE_WIDTH | prop.COLUMN_RULE_WIDTH {
+        if v is .Kw(_) { return .Dim { v: scalar(v).to_f64(), u: .Px } }
+    }
+    if p is prop.LETTER_SPACING | prop.WORD_SPACING && v is .Kw(_) { return .Dim { v: 0.0, u: .Px } }
+    settled_color(normalized(v, u), t.color)
+}
+
+/// One property's value in one frame.
+priv struct Stop { offset: f64, frame: u64, composite: u8, v: Val, neutral: bool = false }
+
+/// The longhands of a frame's declaration for this element, with `var()` put in.
+priv fn frame_fields(d: dom.Document, n: base.NodeId, st: Styles, id: u32, x: Decl) -> Vec<Field> {
+    let t = st.texts[st.pool[id].text]
+    if x.v is .Raw(raw) {
+        let owner = if st.resolved[id].var_source == NO_STYLE { id } else { st.resolved[id].var_source }
+        let name = PROP_NAMES[if x.short != 0 { x.short } else { x.id }].clone()
+        let one = parse_property(name, raw)
+        if move one is .Some(decl) {
+            let saw = false
+            let all = if decl.dynamic { dynamic_fields(d, n, decl, Bindings { st,source:st.resolved[owner].var_parent,base:st.resolved[owner].vars }, st.resolved[owner].tainted, mut saw) } else { decl.fields.clone() }
+            all.retain { f => f.id == x.id }
+            for f in mut all { f.id = physical(f.id, t.direction is .Rtl, t.writing_mode); f.v = settled(f.id, f.v) }
+            return move all
+        }
+        return []
+    }
+    [Field { id: physical(x.id, t.direction is .Rtl, t.writing_mode), v: x.v.clone() }]
+}
+
+/// The values that all samples together give, over style `id`.
+priv fn sampled(e: Engine, d: dom.Document, n: base.NodeId, st: Styles, id: u32, list: [AnimSample], rem: f64) -> (Vec<Field>, Vec<(str, str)>) {
+    let t = st.texts[st.pool[id].text]
+    let media = e.media
+    media.container_width = st.resolved[id].cw
+    media.container_height = st.resolved[id].ch
+    let u = Units { media, rem, em: t.size.to_f64(), lh: line_px(t).to_f64(), percent: -1.0, vertical: !(t.writing_mode is .HorizontalTb) }
+    let out: Vec<Field> = []
+    let vars: Vec<(str, str)> = []
+    for s in list {
+        let stops: Map<u16, Vec<Stop>> = Map.new()
+        let order: Vec<u16> = []
+        let custom: Map<str, Vec<(f64, str)>> = Map.new()
+        for i in 0..s.frames.len() {
+            let f = s.frames[i]
+            for x in f.decls.items {
+                if x.id == 0 {
+                    custom.push_entry(x.name.clone(), (f.offset, val_text(x.v)))
+                    continue
+                }
+                for field in frame_fields(d, n, st, id, x) {
+                    if field.id == 0 || field.id >= N_LONG || !can_animate(field.id) { continue }
+                    let v = declared_value(st, id, field.id, field.v, u)
+                    if !order.contains(field.id) { order.push(field.id) }
+                    // Within a frame the later declaration wins.
+                    let list = stops.remove(field.id) ?? []
+                    if !list.is_empty() && list[list.len() - 1].frame == i { list.truncate(list.len() - 1) }
+                    list.push(Stop { offset: f.offset, frame: i, composite: f.composite, v: move v })
+                    stops.insert(field.id, move list)
+                }
+            }
+        }
+        for p in order {
+            let list = stops.remove(p) ?? []
+            if list.is_empty() { continue }
+            let under = Val.Kw(0)
+            let have = false
+            for f in out { if f.id == p { under = f.v.clone(); have = true } }
+            if !have { under = computed_value(st, id, p) }
+            if list[0].offset > 0.0 { let _ = try list.insert(0, Stop { offset: 0.0, frame: std.u64.MAX, composite: 0, v: under.clone(), neutral: true }) }
+            if list[list.len() - 1].offset < 1.0 { list.push(Stop { offset: 1.0, frame: std.u64.MAX, composite: 0, v: under.clone(), neutral: true }) }
+            let v = at_progress(p, s, list, under)
+            let done = false
+            for f in mut out { if f.id == p { f.v = v.clone(); done = true } }
+            if !done { out.push(Field { id: p, v: move v }) }
+        }
+        custom.for_each { name, list =>
+            // Unregistered custom properties only switch, halfway between their frames.
+            let picked = ""
+            for i in 0..list.len() {
+                let half = if i == 0 { std.f64.NEG_INFINITY } else { (list[i - 1].0 + list[i].0) / 2.0 }
+                if s.progress >= half { picked = list[i].1.clone() }
+            }
+            vars.push((base.own(name), move picked))
+        }
+    }
+    (move out, move vars)
+}
+/// The end points around the progress, composed and mixed.
+priv fn at_progress(p: u16, s: AnimSample, list: [Stop], under: Val) -> Val {
+    let n = list.len()
+    let zeros: u64 = 0
+    let ones: u64 = 0
+    for x in list { if x.offset == 0.0 { zeros += 1 }; if x.offset == 1.0 { ones += 1 } }
+    let i: u64 = 0
+    let j: u64 = 0
+    if s.progress < 0.0 && zeros > 1 { i = 0; j = 0 }
+    else if s.progress >= 1.0 && ones > 1 { i = n - 1; j = n - 1 }
+    else {
+        // The last frame at or before the progress that isn't the end.
+        for k in 0..n { if list[k].offset <= s.progress && list[k].offset < 1.0 { i = k } }
+        if s.progress < 0.0 { i = 0; while i + 1 < n && list[i + 1].offset == 0.0 { i += 1 } }
+        j = if i + 1 < n { i + 1 } else { i }
+    }
+    let a = composed(p, list[i], under)
+    let b = composed(p, list[j], under)
+    if s.accumulate && s.iteration > 0.0 {
+        let end = composed(p, list[n - 1], under)
+        a = repeated(p, end, a, s.iteration)
+        b = repeated(p, end, b, s.iteration)
+    }
+    if i == j { return a }
+    let span = list[j].offset - list[i].offset
+    let t = if span == 0.0 { 0.0 } else { (s.progress - list[i].offset) / span }
+    if list[i].frame < s.frames.len() { t = s.frames[list[i].frame].ease.at(t, s.before) }
+    interpolate(p, a, b, t) ?? (if t < 0.5 { a.clone() } else { b.clone() })
+}
+priv fn composed(p: u16, x: Stop, under: Val) -> Val {
+    if x.neutral || x.composite == 0 { return x.v.clone() }
+    compose(p, under, x.v, x.composite == 2)
+}
+/// `v` with the end value of `times` earlier iterations below it.
+priv fn repeated(p: u16, end: Val, v: Val, times: f64) -> Val {
+    let sum = v.clone()
+    let k: f64 = 0.0
+    while k < times && k < 1000.0 {
+        sum = compose(p, end, sum, true)
+        k += 1.0
+    }
+    sum
+}
+/// Properties animations leave alone.
+pub fn can_animate(p: u16) -> bool {
+    let q = physical_like(p)
+    if q >= N_LONG || q == 0 { return false }
+    !(q is prop.DIRECTION | prop.WRITING_MODE | prop.UNICODE_BIDI | prop.WILL_CHANGE
+        | prop.ANIMATION_NAME | prop.ANIMATION_DURATION | prop.ANIMATION_DELAY | prop.ANIMATION_DIRECTION | prop.ANIMATION_FILL_MODE | prop.ANIMATION_ITERATION_COUNT
+        | prop.ANIMATION_PLAY_STATE | prop.ANIMATION_TIMING_FUNCTION | prop.ANIMATION_COMPOSITION | prop.ANIMATION_TIMELINE | prop.ANIMATION_RANGE_START | prop.ANIMATION_RANGE_END
+        | prop.TRANSITION_PROPERTY | prop.TRANSITION_DURATION | prop.TRANSITION_DELAY | prop.TRANSITION_TIMING_FUNCTION | prop.TRANSITION_BEHAVIOR)
+}
+priv fn has_important(e: Engine, d: dom.Document, n: base.NodeId, hits: [Hit], pseudo: Pseudo, p: u16) -> bool {
+    for h in hits {
+        if h.pseudo != pseudo || h.r.phases & 4 == 0 { continue }
+        if block_important(rule_at(e,h.r).block, p) { return true }
+    }
+    if pseudo is .None && attribute(d, n, "style") is .Some(v) {
+        if v.contains("!") { return block_important(parse_declarations(v), p) }
+    }
+    false
+}
+priv fn block_important(b: Block, p: u16) -> bool {
+    for x in b.declarations {
+        if !x.important { continue }
+        if x.id == p { return true }
+        for f in x.fields { if physical_like(f.id) == p || f.id == p { return true } }
+    }
+    false
+}
+/// The style of an element with its animations on: `plain` is its cascade, `id` its style without them.
+priv fn animated(e: Engine, mut doc: dom.Document, n: base.NodeId, hits: [Hit], pseudo: Pseudo, mut st: Styles, id: u32, move plain: Resolved, rem: f64, root: bool) -> u32 {
+    let .Some(list) = e.anims.get_view((n.ix, pseudo)) else { return id }
+    st.bases.insert((n.ix, pseudo), id)
+    let (fields, vars) = sampled(e, doc, n, st, id, list.view_of(), rem)
+    if fields.is_empty() && vars.is_empty() { return id }
+    let forced = false
+    for i in 0..list.len() { if list[i].transition { forced = true } }
+    for f in move fields {
+        if !forced && has_important(e, doc, n, hits, pseudo, f.id) { continue }
+        write_field(mut plain.props, f.id, f.v)
+    }
+    if !vars.is_empty() {
+        if plain.var_source != NO_STYLE {
+            plain.var_parent = plain.var_source
+            plain.var_source = NO_STYLE
+        }
+        for v in move vars { plain.vars.insert(v.0.clone(),.Some(v.1.clone())) }
+    }
+    compute(mut st, mut doc.atoms, move plain, e, rem, root)
+}
+
+// -- What transitions and CSS animations read ----------------------------------------------------------------
+
+/// Whether the style has a transition that takes time, or a CSS animation.
+pub fn has_transition(st: Styles, id: u32) -> bool { id < st.resolved.len() && has_field(st.resolved[id].props, prop.TRANSITION_DURATION) || id < st.resolved.len() && has_field(st.resolved[id].props, prop.TRANSITION_DELAY) }
+pub fn has_animation(st: Styles, id: u32) -> bool {
+    if id >= st.resolved.len() { return false }
+    if read_field(st.resolved[id].props, prop.ANIMATION_NAME) is .Some(v) { return !(v is .Kw(kw.NONE)) }
+    false
+}
+/// The items of a comma-separated longhand, as text.
+pub fn list_of(st: Styles, id: u32, p: u16) -> Vec<str> {
+    let v = inherited(st, id, p) ?? initial_value(p)
+    let out: Vec<str> = []
+    for x in items(v) { out.push(if x is .Str(s) { s.clone() } else if x is .Ident(s) { s.clone() } else { val_text(x) }) }
+    out
+}
+/// Borrow a computed field through the same chain as inherited(). This
+/// lets a transition check prove equality without cloning either value.
+priv fn transition_field(st:Styles, id:u32, p:u16) -> Option<view Val> from { st } {
+    let i = id
+    while i != NO_STYLE {
+        if read_field(st.resolved[i].props,p) is .Some(v) { return .Some(v) }
+        if PROP_FLAGS[p] & 1 == 0 { break }
+        i = st.resolved[i].parent
+    }
+    .None
+}
+
+priv fn changed_value(a:Styles, ia:u32, b:Styles, ib:u32, p:u16, same_color:bool) -> bool {
+    if !can_animate(p) { return false }
+    // Border widths can change when the style changes; font metrics
+    // and spacing also have used-value overrides in computed_value.
+    let used = (p >= prop.BORDER_TOP_WIDTH && p <= prop.BORDER_LEFT_WIDTH) ||
+        p is prop.OUTLINE_WIDTH | prop.COLUMN_RULE_WIDTH | prop.FONT_SIZE | prop.LINE_HEIGHT |
+        prop.FONT_WEIGHT | prop.LETTER_SPACING | prop.WORD_SPACING
+    if same_color && !used {
+        let x = transition_field(a,ia,p)
+        let y = transition_field(b,ib,p)
+        if x.is_none() && y.is_none() { return false }
+        if x is .Some(v) && y is .Some(w) && v == w { return false }
+    }
+    let from = computed_value(a,ia,p)
+    let to = computed_value(b,ib,p)
+    from != to && !same_value(from,to)
+}
+
+// A full restyle renumbers pooled styles, even for elements with the
+// very same computed values. Check the inputs to computed_value before
+// constructing, resolving and serializing every transition candidate.
+// Comparing extra (non-inherited) ancestor fields can only cost a miss.
+//
+// Ancestors are compared once per pass: `known` keeps what was found for a pair of them.
+// `one_pool`: both styles are of the same generation, where equal indices are the same style.
+priv fn same_transition_inputs(a:Styles, ia:u32, b:Styles, ib:u32, one_pool:bool, mut known:Map<(u32,u32),bool>) -> bool {
+    let x = a.pool[ia]
+    let y = b.pool[ib]
+    let ta = a.texts[x.text]
+    let tb = b.texts[y.text]
+    if ta.color != tb.color || ta.size != tb.size || ta.line_height != tb.line_height ||
+        ta.weight != tb.weight || ta.letter_spacing != tb.letter_spacing || ta.word_spacing != tb.word_spacing ||
+        x.outline.width != y.outline.width || x.column_rule.width != y.column_rule.width { return false }
+    for i in 0..4 { if x.border[i].width != y.border[i].width { return false } }
+    let left = ia
+    let right = ib
+    let same = true
+    let passed:Vec<(u32,u32)> = []
+    loop {
+        if left == NO_STYLE || right == NO_STYLE { same = left == right; break }
+        if one_pool && left == right { break }
+        if known.lookup((left,right)) is .Some(v) { same = v; break }
+        passed.push((left,right))
+        let l = a.resolved[left]
+        let r = b.resolved[right]
+        if l.props.keys != r.props.keys || l.props.values != r.props.values { same = false; break }
+        left = l.parent
+        right = r.parent
+    }
+    // Those below a difference differ too.
+    if known.len() < 65536 { for pair in passed { known.insert(pair,same) } }
+    same
+}
+
+// These masks describe the property table, not a document. Unioning
+// bitmaps avoids searching a growing list once per ancestor declaration.
+priv fn transition_mask(colors:bool) -> [u64;7] {
+    let mask:[u64;7] = [0;7]
+    for p in 1..N_LONG {
+        if (if colors { PROP_NAMES[p].ends_with("-color") } else { PROP_FLAGS[p] & 1 != 0 }) {
+            mask[p >> 6] |= 1u64 << (p & 63)
+        }
+    }
+    mask
+}
+priv const INHERITED_MASK:[u64;7] = transition_mask(false)
+priv const COLOR_MASK:[u64;7] = transition_mask(true)
+
+priv fn inherited_bits(st:Styles,id:u32,mut mask:[u64;7]) {
+    let at = st.resolved[id].parent
+    while at != NO_STYLE {
+        let r = st.resolved[at]
+        for j in 0..mask.len() { mask[j] |= r.props.bits[j] & INHERITED_MASK[j] }
+        at = r.parent
+    }
+}
+
+/// Longhands set in either of two styles whose values differ. Inherited ones are looked up through
+/// the ancestors that set them.
+pub fn changed_props(a: Styles, ia: u32, b: Styles, ib: u32) -> Vec<u16> {
+    let known:Map<(u32,u32),bool> = Map.new()
+    changed_since(a,ia,b,ib,false,mut known)
+}
+/// `changed_props` for many elements of one pass, which share `known`.
+pub fn changed_since(a: Styles, ia: u32, b: Styles, ib: u32, one_pool:bool, mut known:Map<(u32,u32),bool>) -> Vec<u16> {
+    if same_transition_inputs(a,ia,b,ib,one_pool,mut known) { return [] }
+    let mask = a.resolved[ia].props.bits
+    for j in 0..mask.len() { mask[j] |= b.resolved[ib].props.bits[j] }
+    inherited_bits(a,ia,mut mask)
+    inherited_bits(b,ib,mut mask)
+    let same_color = a.texts[a.pool[ia].text].color == b.texts[b.pool[ib].text].color
+    if !same_color && mask[prop.COLOR >> 6] & (1u64 << (prop.COLOR & 63)) != 0 {
+        for j in 0..mask.len() { mask[j] |= COLOR_MASK[j] }
+    }
+    // Enumerate in longhand order, retaining the existing computed value
+    // comparison and the transition event ordering.
+    let ids:Vec<u16> = []
+    for j in 0..mask.len() {
+        let word = mask[j]
+        while word != 0 {
+            let p = j.to_u16()*64 + word.trailing_zeros().to_u16()
+            if changed_value(a,ia,b,ib,p,same_color) { ids.push(p) }
+            word &= word - 1
+        }
+    }
+    ids
+}
+/// The frames of the last `@keyframes` of this name that applies.
+pub fn Engine.keyframes(mut e: Engine, name: str) -> Option<RawRule> {
+    if e.frames.get_view(name) is .Some(known) { return known.to_owned() }
+    let found = parsed_keyframes(e, name)
+    e.frames.insert(name.clone(), found.clone())
+    found
+}
+priv fn parsed_keyframes(e: Engine, name: str) -> Option<RawRule> {
+    let i = e.sheets.len()
+    while i > 0 {
+        i -= 1
+        let held = e.sheets[holder(e.sheets,i.to_u32(),e.author_start)]
+        let k = held.at_rules.len()
+        while k > 0 {
+            k -= 1
+            let r = held.at_rules[k]
+            if r.name != "keyframes" && r.name != "-webkit-keyframes" { continue }
+            // Pages hold dozens of them and ask at every style pass: parse only what can have this name.
+            if !r.text.contains("\\") && !r.text.contains(name) { continue }
+            let raw = parse_rules(r.text)
+            if raw.len() == 1 && raw[0].name == "keyframes" && raw[0].prelude == name { return (try raw.pop()).ok() }
+        }
+    }
+    .None
+}
+/// A frame's declarations as `getKeyframes` shows them: longhands with the element's own values.
+pub fn settled_decls(e: Engine, d: dom.Document, n: base.NodeId, st: Styles, id: u32, decls: Decls) -> Decls {
+    let t = st.texts[st.pool[id].text]
+    let u = Units { media: e.media, rem: 16.0, em: t.size.to_f64(), lh: line_px(t).to_f64(), percent: -1.0, vertical: !(t.writing_mode is .HorizontalTb) }
+    let out = Decls {}
+    for x in decls.items {
+        if x.id == 0 { out.items.push(x.clone()); continue }
+        for f in frame_fields(d, n, st, id, x) { out.items.push(Decl { id: f.id, v: declared_value(st, id, f.id, f.v, u) }) }
+    }
+    out
+}

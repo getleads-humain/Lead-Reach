@@ -1,0 +1,141 @@
+namespace app
+
+priv const AGENT_COMMANDS:str = "help provider model effort verbosity stream search-engine usage save load clear reset quit login logout accept-cookies"
+
+priv const AGENT_EFFORTS:str = "default none minimal low medium high xhigh max"
+
+priv fn agent_safe(s:str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        if ch == 10 || ch == 9 || ch >= 32 && !(ch >= 127 && ch < 160) { out.push_scalar(ch) }
+    }
+    out
+}
+
+/// What Tab could put in place of the last word.
+priv fn agent_choices(line:str) -> Vec<str> {
+    let out:Vec<str> = []
+    if !line.starts_with("/") || line.contains("\n") { return out }
+    let k = line.len()
+    while k > 0 && line.byte(k-1) > 32 { k -= 1 }
+    let word:view str = line[k..]
+    let options:Vec<str> = []
+    if k == 0 {
+        for x in AGENT_COMMANDS.split(" ") { options.push("/$x") }
+        for t in browser_tools() { options.push("/${t.name}") }
+    } else {
+        let input = agent_split(line)
+        match input.name {
+            "provider" => options = PROVIDERS.split(" ")
+            "effort" => options = AGENT_EFFORTS.split(" ")
+            "verbosity" => options = ["quiet","normal","verbose"]
+            "stream" => options = ["on","off"]
+            "search-engine" => options = ["web","context.dev","tavily","brave"]
+            "help" => { for t in browser_tools() { options.push(t.name.clone()) } }
+            "tabs" => options = ["list","open","action=","tab="]
+            "cookies" => options = ["list","clear"]
+            _ => if tool_named(input.name) is .Some(t) {
+                for x in t.fields.replace("!","").split(" ") { if x != "" && !line.contains(" $x=") { options.push("$x=") } }
+            }
+        }
+    }
+    for x in options { if x.starts_with(word) && x != word { out.push(x.clone()) } }
+    out
+}
+
+/// Fill in as much as every candidate shares.
+priv fn agent_complete(line:str,choices:Vec<str>) -> str {
+    if choices.is_empty() { return base.own(line) }
+    let k = line.len()
+    while k > 0 && line.byte(k-1) > 32 { k -= 1 }
+    let same = choices[0].len()
+    for x in choices {
+        let n:u64 = 0
+        while n < same && n < x.len() && x.byte(n) == choices[0].byte(n) { n += 1 }
+        same = n
+    }
+    let end = if choices.len() == 1 && !choices[0].ends_with("=") { " " } else { "" }
+    "${line[..k]}${choices[0][..same]}$end"
+}
+
+priv fn agent_hint(s:str) -> str {
+    if s == "" { return "/help   Tab completes   ! runs JavaScript" }
+    if !s.starts_with("/") || s.contains("\n") { return "" }
+    let input = agent_split(s)
+    if s.contains(" ") {
+        if input.tail != "" { return "" }
+        return match input.name {
+            "goto" => "https://…", "search" => "words to look for", "press" => "Enter", "wait" => "selector or milliseconds"
+            "click" | "hover" | "check" => "selector, e3 or a description"
+            "fill" => "#field value", "select" => "#list value", "extract" => "{\"title\":\"h1\"}"
+            "save" | "load" => "name.js", "help" => "command"
+            "provider" => PROVIDERS, "effort" => AGENT_EFFORTS, "verbosity" => "quiet normal verbose", "stream" => "on off"
+            "search-engine" => "web context.dev tavily brave"
+            _ => if tool_named(input.name) is .Some(t) { t.fields.replace("!","") } else { "" }
+        }
+    }
+    let options = agent_choices(s)
+    if options.len() == 1 { return base.own(options[0][s.len()..]) }
+    if options.len() > 0 && options.len() <= 6 { return "  ${std.text.join(options," ")}" }
+    ""
+}
+
+priv fn agent_prefs() -> str needs { std.sys.Host } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home == "" || !home.starts_with("/") { return "" }
+    let cwd = std.sys.Fs.resolve(".") ?? return ""
+    let dir = std.path.join(home,".blood-browser-agent")
+    if !(std.sys.Fs.exists(dir) ?? false) { let _ = try std.sys.Fs.create_dir_mode(dir,448) }
+    let st = std.sys.Fs.stat(dir) ?? return ""
+    if !(st.kind is .Dir) { return "" }
+    let hash = std.hash.blake3(cwd)
+    let id = std.bytes.Bytes.new()
+    for b in hash { id.push_hex(b.to_u64(),2,.Lower) }
+    std.path.join(dir,id.to_str() ?? "state")
+}
+
+priv fn agent_restore(mut a:Agent) needs { std.sys.Host } {
+    a.prefs = agent_prefs()
+    if a.prefs == "" { return }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(a.prefs,1048576) ?? return
+    let v = std.json.decode_value_bytes(bytes.view_of(),8) ?? return
+    if a.opts.provider == "" { a.opts.provider = j_str(v,"provider") }
+    if a.opts.model == "" { a.opts.model = j_str(v,"model") }
+    if a.opts.effort == "" { a.opts.effort = j_str(v,"effort") }
+    if a.opts.verbosity == "" { a.opts.verbosity = j_str(v,"verbosity") }
+    if a.opts.stream == "" { a.opts.stream = j_str(v,"stream") }
+    if a.opts.search == "" { a.opts.search = j_str(v,"search") }
+    let hist = j_at(v,"history")
+    for i in 0..hist.len() {
+        if hist.at_view(i) is .Some(x) { a.history.push(agent_safe(x.as_str() ?? "")) }
+    }
+}
+
+/// Lines that may hold something private stay out of the saved history:
+/// typed values, uploads, addresses with a login or a token, and anything
+/// starting with a space. The session itself remembers them all.
+priv fn agent_private(line:str) -> bool {
+    if line.starts_with(" ") || line.contains("\n") || line.len() > 2000 { return true }
+    let input = agent_split(line)
+    if input.name is "fill" | "upload" | "login" { return true }
+    let low = lower_ascii(line)
+    for x in ["password","passwd","secret","token","api_key","apikey","api-key","auth","session","credential","value="] { if low.contains(x) { return true } }
+    // user:password@host
+    let k = low.find("://") ?? return false
+    low[k+3..].contains("@")
+}
+
+priv fn agent_remember(mut a:Agent) needs { std.sys.Host } {
+    while a.history.len() > 500 { let _ = try a.history.remove(0) }
+    if a.prefs == "" { return }
+    let kept:Vec<str> = []
+    for line in a.history { if !agent_private(line) && tool_mask(line,a.hidden) == line && tool_mask(line,a.browser.masks) == line { kept.push(line.clone()) } }
+    while kept.len() > 200 { let _ = try kept.remove(0) }
+    let o:view AgentOptions = a.opts
+    let json = "{\"history\":${std.json.encode<Vec<str>>(kept)},\"provider\":${q(o.provider)},\"model\":${q(o.model)},\"effort\":${q(o.effort)},\"verbosity\":${q(o.verbosity)},\"stream\":${q(o.stream)},\"search\":${q(o.search)}}"
+    // For the user's eyes only, whatever the umask.
+    let file = std.sys.AtomicFile.create(a.prefs,384) ?? return
+    let safe = tool_mask(json,a.hidden)
+    if (try file.write_all(safe)).is_ok() { let _ = try std.sys.AtomicFile.commit(move file) }
+    else { std.sys.AtomicFile.abort(move file) }
+}

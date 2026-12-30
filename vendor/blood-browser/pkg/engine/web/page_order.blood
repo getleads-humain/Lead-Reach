@@ -1,0 +1,130 @@
+/// Bounded replay ordering at the network/timer boundary. The socket
+/// thread, parser, cookie policy and application clocks are unchanged.
+namespace web
+
+priv const READY_LIMIT: u64 = 32
+
+/// Don't sort control traffic, streamed documents, sockets or any other
+/// source outside the ordinary subresource loader. An unrelated event is
+/// a barrier, not a reason to bypass what is in front of it.
+priv fn ordinary_reply(h: Host, e: net.Event) -> bool {
+    if !(e is .Head | .Data | .Done | .Failed) { return false }
+    let .Some(r) = h.loads.get_view(event_id(e)) else { return false }
+    match r.what {
+        .Bound { api, .. } => api == API_FETCH || api == API_XHR
+        .Sheet(_) | .Image(_) | .Font(_) | .Script(_) | .Preload(_) => true
+        _ => false
+    }
+}
+
+priv fn reply_size(e: net.Event) -> u64 {
+    match e {
+        .Data { bytes, .. } | .Done { bytes, .. } => bytes.len()
+        _ => 0
+    }
+}
+
+/// A stable insertion, so Head, bytes and terminal events of one request
+/// always stay in their original order. Batches do not cross a pump that
+/// waited for an event. No sorting when using a normal live browser.
+priv fn order_ready(mut batch: Vec<net.Event>) {
+    let i = batch.len()
+    if i == 0 { return }
+    i -= 1
+    let key = event_id(batch[i])
+    while i != 0 && event_id(batch[i-1]) > key {
+        batch.swap(i-1, i)
+        i -= 1
+    }
+}
+
+/// Take a snapshot of replies already available before selecting another
+/// task. Never block waiting for a missing id. At most one extra event can
+/// cross the byte budget; each is still a separate task with a checkpoint.
+priv fn collect_ready(mut h: Host) {
+    if h.active == 0 || !h.backlog.is_empty() || h.tools.on || !h.o.scripts { return }
+    let bytes: u64 = 0
+    while h.backlog.len() < READY_LIMIT && bytes < 524288 {
+        let .Some(e) = move h.io.next(0) else { break }
+        let ordinary = ordinary_reply(h, e)
+        bytes += reply_size(e)
+        h.backlog.push(move e)
+        if !ordinary { break }
+        if h.o.replay_io { order_ready(mut h.backlog) }
+    }
+}
+
+/// Trace only local sequence numbers and event classes. A separate buffer
+/// avoids quadratic stage lookup. No URLs, markup, stack or script data.
+priv fn mark_turn(mut h: Host, kind: str, id: u64) {
+    if !h.o.trace_turns || h.clock.turns.len() >= 8192 { return }
+    let sequence = h.clock.turns.len()
+    let age = now().saturating_sub(h.clock.birth) / 1000
+    h.clock.turns.push(("turn.$sequence.$kind.$id", age))
+}
+
+priv fn mark_input(mut h: Host, id: u64, e: net.Event) {
+    let .Some(q) = h.loads.get_view(id) else { return }
+    let kind = match q.what {
+        .Document => "document"
+        .Bound {api,..} => if api == API_FETCH { "fetch" } else if api == API_XHR { "xhr" } else { "bound" }
+        .Script(_) => "source"
+        .Sheet(_) => "sheet"
+        .Image(_) => "image"
+        .Preload(_) => "preload"
+        _ => "font"
+    }
+    let stage = match e { .Head { .. } => "head", .Data { .. } => "data", .Failed { .. } => "failed", _ => "done" }
+    mark_turn(mut h, "$kind-$stage", id)
+}
+
+priv fn mark_task(mut h: Host, task: Task) {
+    match task {
+        .Script(i) => mark_turn(mut h, "script", i.to_u64())
+        .Callback { kind, handle, .. } => {
+            let name = match kind {
+                .Timer => "timer", .Idle => "idle", .Microtask => "microtask"
+                .Platform => "platform", .DatabaseCommit => "database"
+                _ => "callback"
+            }
+            mark_turn(mut h, name, handle.to_u64())
+        }
+        .Frame { handles, .. } => mark_turn(mut h, "frame", handles.len())
+        .Event { name, target } => {
+            if name is "load" | "error" | "DOMContentLoaded" | "pageshow" { mark_turn(mut h, name, target.ix.to_u64()) }
+        }
+        _ => {}
+    }
+}
+
+priv fn task_source(task: Task) -> str {
+    match task {
+        .Script(_) => "script"
+        .Network(_) => "network"
+        .Frame { .. } => "frame"
+        .Event { .. } => "event"
+        .Callback { kind, .. } => match kind {
+            .Timer => "timer", .Idle => "idle", .Microtask => "microtask"
+            .Platform => "platform", _ => "callback"
+        }
+        .Evaluate(_) | .Predicate(_) | .Awaited => "read"
+        _ => "other"
+    }
+}
+
+/// Keep phases on the same origin as the loader trace. Only integer
+/// identifiers leave the I/O thread: never URLs, DNS names or headers.
+priv fn transport_turn(mut h: Host, id: u64, head: net.Head) {
+    if h.clock.turns.len() > 8184 { return }
+    let r: view net.TransferClock = head.timing[0]
+    let stamp = h.clock.birth
+    let h2 = head.protocol == "h2"
+    let prefix = "wire.$id.${r.group}.${r.socket}.${r.rank}.${r.parallel}.${r.reused}.${r.resumed}.${r.cross}.$h2.${r.hops}"
+    h.clock.turns.push(("$prefix.queue", r.queued.saturating_sub(stamp) / 1000))
+    h.clock.turns.push(("$prefix.open", r.opening.saturating_sub(stamp) / 1000))
+    h.clock.turns.push(("$prefix.dns", r.resolved.saturating_sub(stamp) / 1000))
+    h.clock.turns.push(("$prefix.tcp", r.connected.saturating_sub(stamp) / 1000))
+    h.clock.turns.push(("$prefix.ready", r.ready.saturating_sub(stamp) / 1000))
+    h.clock.turns.push(("$prefix.send", r.sent.saturating_sub(stamp) / 1000))
+    h.clock.turns.push(("$prefix.head", r.received.saturating_sub(stamp) / 1000))
+}

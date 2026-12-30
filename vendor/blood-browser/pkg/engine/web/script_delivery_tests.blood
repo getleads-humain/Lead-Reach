@@ -1,0 +1,47 @@
+namespace web
+
+test "a connected empty script runs once inside its text setter" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("""
+        <body><script id=outer>
+        window.trace='';
+        for (const key of ['text','textContent','innerText']) {
+          const s=document.createElement('script');
+          s.id=key;
+          document.body.append(s);
+          s[key]='trace+=document.currentScript.id';
+          trace+='|'+document.currentScript.id+'|';
+          s[key]='trace+="again"';
+        }
+        </script>
+        """, "https://example.test/")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("trace")? == "\"text|outer|textContent|outer|innerText|outer|\""
+}
+
+test "src attribute and property changes on connected empty scripts share preparation" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("""
+        <body><script>
+        window.trace='';
+        for (const prop of [false,true]) {
+          const s=document.createElement('script');
+          s.async=false;
+          s.onload=()=>trace+='!';
+          document.head.append(s);
+          if(prop) s.src='/second'; else s.setAttribute('src','/first');
+          s.setAttribute('src','/ignored');
+        }
+        </script>
+        """, "https://example.test/")
+    let id = p.host.io.next_id
+    assert p.host.view.scripts.items.len() == 3
+    assert p.host.view.scripts.items[1].url.ends_with("/first")
+    assert p.host.view.scripts.items[2].url.ends_with("/second")
+    p.host.on_event(.Done { id: net.ReqId { raw: id }, bytes: std.bytes.of_str("trace+='2'") })
+    p.host.on_event(.Done { id: net.ReqId { raw: id-1 }, bytes: std.bytes.of_str("trace+='1'") })
+    p.wait(.Load, 2000)?
+    assert p.evaluate("trace")? == "\"1!2!\""
+}

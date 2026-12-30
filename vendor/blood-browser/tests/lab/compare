@@ -1,0 +1,132 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { corpus } from '../corpus/corpus.mjs';
+import { capture, MAX_FULL, Pool, references, refDir } from './chrome.mjs';
+import { Browser, withTimeout } from './cdp.mjs';
+import { serve } from './server.mjs';
+import { checkBinary, extractText, invoke, probe, Service } from './engine.mjs';
+import { score, textSimilarity } from './score.mjs';
+import { Scorer, captureLimits } from './scorer.mjs';
+import { args, at, cores, commit, esc, mkdir, pool, quantile, readJson, sha, shard, sleep, fontHash, writeFile, writeJson } from './util.mjs';
+
+const a=args(undefined,['force','visual-only','keep','with-text','direct']);
+const visualOnly=!!a['visual-only'];
+const engine=a.engine||'blood', jobs=Number(a.jobs||cores);
+if(!['blood','chrome','damaged'].includes(engine) || !Number.isInteger(jobs) || jobs<1) throw Error('bad --engine or --jobs');
+if(a['with-text'] && (!visualOnly || engine!=='blood')) throw Error('--with-text supplements Blood --visual-only');
+if(engine==='blood') {checkBinary(a); if(!a.direct) a.service=await Service.start(a.bin,jobs*2);}
+const all=corpus(a), pages=shard(all,a.shard);
+if(!all.length) throw Error('No matching pages. Have you built the optional corpora?');
+const start=Date.now(), revision=commit();
+const out=mkdir(path.resolve(a.out||at('results',engine+'-'+start+'-'+process.pid)));
+const results=[], browsers=new Pool(), scorer=new Scorer(jobs), server=await serve();
+let refs;
+try {
+  // A separate reference producer can be running ahead on a cold machine.
+  // Only consume complete cache entries (the JSON marker is written last).
+  const deadline=start+1000*Number(a['wait-refs']||0);
+  if(a['wait-refs']) {
+    const b=await Browser.launch();
+    refs={chrome:b.version,fonts:fontHash(),failed:[]};
+    await b.close();
+  } else refs=await references(pages,server.url,{jobs,force:a.force});
+  const failed=new Map(refs.failed.map(f=>[f.id,f.error]));
+  let done=0;
+  await pool(pages,jobs,async(p,i,slot)=>{
+    const dir=refDir(p,refs.chrome,refs.fonts), url=server.url(p);
+    const row=results[i]={id:p.id,category:p.category,hash:p.hash,pass:false,status:'error'};
+    let t=performance.now();
+    try {
+      if(a['wait-refs']) {
+        while(Date.now()<deadline && !fs.existsSync(dir+'/ref.json')) await sleep(250);
+        if(!fs.existsSync(dir+'/ref.json')) failed.set(p.id,'Timed out waiting for Chrome reference');
+      }
+      t=performance.now();
+      if(failed.has(p.id)) {row.status='reference'; throw Error(failed.get(p.id));}
+      const ref={png:fs.readFileSync(dir+'/ref.png'),text:fs.readFileSync(dir+'/ref.txt','utf8'),meta:readJson(dir+'/ref.json')};
+      if(!ref.meta.loaded || !ref.meta.settled) {row.status='reference'; throw Error('Reference did not settle');}
+      let got;
+      if(engine==='blood') {
+        got=await invoke(a,p,url);
+        row.shotMs=Math.round(got.ms);
+        writeFile(path.join(out,sha(p.id)+'.png'),got.png);
+        row.notes=got.notes; row.errors=got.errors;
+        if(a['with-text']) {
+          try {
+            const info=await invoke(a,p,url,extractText);
+            row.text=textSimilarity(ref.text,info.text);
+            row.title=info.title===ref.meta.title;
+          } catch(e) {row.textError=e.kind||'error';row.textMessage=e.message;}
+        }
+        if(!visualOnly) {
+          // Two independent sources: page scripts for geometry and innerText, and
+          // the text command when scripts can't tell. Neither can stop the other.
+          const [seen,plain]=await Promise.all([invoke(a,p,url,probe).catch(e=>e),invoke(a,p,url,extractText).catch(e=>e)]);
+          if(seen instanceof Error) {row.probe=seen.kind||'error'; row.message=seen.message;}
+          else {
+            Object.assign(got,seen.value);
+            if(seen.value.missing.length) row.missing=seen.value.missing.map(m=>m.slice(0,200));
+          }
+          row.textSource=typeof got.text==='string'?'script':'command';
+          if(!(plain instanceof Error)) {got.text??=plain.text; got.title??=plain.title;}
+          for(const e of [seen,plain]) if(e.kind==='crash' || e.kind==='timeout') row.status=e.kind;
+        }
+      } else {
+        got=await browsers.use(slot,b=>withTimeout(capture(b,url,{...p,damage:engine==='damaged'}),90000,p.id));
+        row.shotMs=Math.round(performance.now()-t);
+        writeFile(path.join(out,sha(p.id)+'.png'),got.png);
+        if(!got.meta.settled) throw Error('Candidate did not settle');
+        Object.assign(got,got.meta);
+      }
+      const crop=captureLimits(p,ref,MAX_FULL);
+      const {cropped,...v}=await scorer.visual(ref.png,got.png,{crop});
+      if(cropped) writeFile(path.join(out,sha(p.id)+'.png'),cropped);
+      if(visualOnly) Object.assign(row,v,{pass:v.visual>=.99 && !v.size});
+      else Object.assign(row,score(ref,got,v));
+      if(!['crash','timeout'].includes(row.status)) row.status=row.pass?'pass':'fail';
+      else row.pass=false;
+    } catch(e) {
+      row.status=e.kind||row.status;
+      row.message=String(e.message).slice(0,600);
+    }
+    row.ms=Math.round(performance.now()-t);
+    if(++done%100===0) console.error('scored '+done+'/'+pages.length);
+  });
+} finally {await browsers.close(); await scorer.close(); await server.close(); a.service?.stop();}
+
+const mean=(rows,key)=>{
+  const scored=rows.filter(r=>Number.isFinite(r[key]));
+  return scored.length ? scored.reduce((sum,r)=>sum+r[key],0)/scored.length : null;
+};
+const counts=rows=>({total:rows.length,passed:rows.filter(r=>r.pass).length,
+  crashes:rows.filter(r=>r.status==='crash').length,timeouts:rows.filter(r=>r.status==='timeout').length,
+  errors:rows.filter(r=>['error','reference'].includes(r.status)).length,
+  checks:visualOnly?undefined:Object.fromEntries(['visual','text','rects','title','errors'].map(k=>[k,rows.filter(r=>r.checks?.[k]).length])),
+  meanRects:mean(rows,'rects'),meanText:mean(rows,'text'),textErrors:rows.filter(r=>r.textError).length,
+  meanVisual:mean(rows,'visual'),medianVisual:quantile(rows.map(r=>r.visual).filter(Number.isFinite),.5),
+  medianShotMs:quantile(rows.map(r=>r.shotMs).filter(Number.isFinite),.5)});
+const categories=Object.fromEntries([...new Set(results.map(r=>r.category))].map(k=>[k,counts(results.filter(r=>r.category===k))]));
+const report={selected:all.length,manifest:sha(JSON.stringify(all)),viewport:a.viewport,textSource:a['with-text']?'text':visualOnly?null:'eval',suite:'compare-'+engine+(visualOnly?'-visual':''),commit:revision,chrome:refs.chrome,fonts:refs.fonts,shard:a.shard,
+  ms:Date.now()-start,...counts(results),categories,results};
+writeJson(out+'/results.json',report);
+const rank=r=>r.visual===undefined?-1:visualOnly?r.visual:r.visual*2+(r.text||0)+(r.rects||0)+Number(r.pass);
+const worst=[...results].sort((a,b)=>rank(a)-rank(b)).slice(0,Number(a.worst||40));
+const keep=new Set(worst.map(r=>r.id));
+for(const r of results) if(!a.keep && !keep.has(r.id)) fs.rmSync(path.join(out,sha(r.id)+'.png'),{force:true});
+let html='<!doctype html><meta charset=utf-8><title>Worst comparisons</title><style>body{font:16px sans-serif}img{width:49%;vertical-align:top}h2{border-top:1px solid}pre{white-space:pre-wrap}</style>';
+html+='<h1>Chrome (left) vs '+esc(engine)+' (right)</h1>';
+for(const row of worst) {
+  const name=sha(row.id), p=pages.find(p=>p.id===row.id);
+  const png=refDir(p,refs.chrome,refs.fonts)+'/ref.png';
+  html+='<h2>'+esc(row.id)+'</h2><pre>'+esc(JSON.stringify(row))+'</pre>';
+  if(fs.existsSync(png)) {
+    fs.copyFileSync(png,out+'/'+name+'-ref.png');
+    html+='<img loading=lazy src="'+name+'-ref.png" alt=reference> ';
+  }
+  if(fs.existsSync(out+'/'+name+'.png')) html+='<img loading=lazy src="'+name+'.png" alt=candidate>';
+}
+writeFile(out+'/index.html',html);
+console.error(out);
+console.error(Object.entries(categories).map(([k,v])=>k+' '+v.passed+'/'+v.total).join(', '));
+console.log(JSON.stringify(report));

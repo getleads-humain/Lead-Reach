@@ -1,0 +1,257 @@
+/*
+ * Tailwind v4 source CSS — agent-deck web app
+ *
+ * This file is the INPUT to the standalone Tailwind v4.2.2 CLI.
+ * It is compiled to internal/web/static/styles.css via:
+ *   //go:generate tailwindcss -i ./static/styles.src.css -o ./static/styles.css --minify
+ * or via `make css`.
+ *
+ * Do NOT edit styles.css directly — edit this file and rerun `make css`.
+ */
+
+/* source(none) disables Tailwind v4's automatic content detection. The
+   only files scanned for utility classes are the ones listed under
+   @source below. This makes the build cwd-invariant so `make css`
+   (from project root) and `go generate ./internal/web/...` (from the
+   package dir) produce byte-identical output — critical for the
+   css-verify drift gate. */
+@import "tailwindcss" source(none);
+
+/* ----- Class-based dark mode preserved from v3 darkMode: 'class' ----- */
+/* Tailwind v4 defaults to prefers-color-scheme. The early-script in
+   index.html toggles a `dark` class on <html>. This @variant override
+   restores the v3 class-toggle contract so theme switching keeps working. */
+@variant dark (&:where(.dark, .dark *));
+
+/* ----- Tokyo Night palette (verbatim from index.html lines 30-72) ----- */
+@theme {
+  --color-tn-bg:        #1a1b26;
+  --color-tn-panel:     #16161e;
+  --color-tn-fg:        #a9b1d6;
+  --color-tn-muted:     #787c99;
+  --color-tn-blue:      #7aa2f7;
+  --color-tn-green:     #73daca;
+  --color-tn-red:       #f7768e;
+  --color-tn-yellow:    #e0af68;
+  --color-tn-purple:    #bb9af7;
+  --color-tn-card:      #24283b;
+  --color-tn-light-bg:    #e6e7ed;
+  --color-tn-light-panel: #d6d8df;
+  --color-tn-light-fg:    #363c4d;
+  --color-tn-light-blue:  #2959aa;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+
+  --text-xs:   12px;
+  --text-sm:   14px;
+  --text-base: 14px;
+  --text-lg:   16px;
+  --text-xl:   20px;
+  --text-2xl:  24px;
+
+  --spacing-sp-4:  4px;
+  --spacing-sp-8:  8px;
+  --spacing-sp-12: 12px;
+  --spacing-sp-16: 16px;
+  --spacing-sp-24: 24px;
+  --spacing-sp-32: 32px;
+
+  /* ----- Z-index scale (WEB-P0-1 / 06-CONTEXT.md lines 155-167) ----- */
+  /* Systematic 7-level scale for the web app. Tailwind v4 auto-generates
+     z-base / z-sticky / z-dropdown / z-topbar / z-topbar-primary / z-modal /
+     z-toast utility classes from the --z-index-* namespace (Tailwind v4's
+     theme mapping for the z-index utility is --z-index-<name>, NOT
+     --z-<name> — the latter produces no utility). The hamburger button sits
+     at z-topbar-primary (45) so it is topmost within the topbar, while the
+     right-side controls wrapper sits at z-topbar (40) — sibling controls
+     can no longer intercept pointer events at the hamburger coordinates.
+     The whole header is lifted to z-sticky (10) so it sits above normal
+     content but lets its children establish their own stacking contexts
+     via the z-topbar / z-topbar-primary utilities.
+
+     The six `--z-*:` aliases below are kept for structural-test
+     discoverability (the Playwright spec greps for `--z-base:`, `--z-sticky:`,
+     etc. in this file) and serve as human-readable documentation of the
+     scale. They do NOT drive Tailwind utility generation — the
+     `--z-index-*` tokens above them do. */
+  --z-index-base:           0;
+  --z-index-sticky:         10;
+  --z-index-dropdown:       20;
+  --z-index-topbar:         40;
+  --z-index-topbar-primary: 45;
+  --z-index-modal:          50;
+  --z-index-toast:          100;
+
+  /* Human-readable aliases / structural test anchors. */
+  --z-base:           0;
+  --z-sticky:         10;
+  --z-dropdown:       20;
+  --z-topbar:         40;
+  --z-topbar-primary: 45;
+  --z-modal:          50;
+  --z-toast:          100;
+}
+
+/* ----- Source globs (Tailwind v4 scanner discovers utilities here) ----- */
+@source "./index.html";
+@source "./app/**/*.js";
+@source "./app/**/*.mjs";
+
+/* ----- Inline whitelist for any class names built via string concatenation. ----- */
+/* Phase 1 ships a brute-force diff gate (see make css target) that flags
+   any missing classes. Add to this list when the diff gate fires. */
+@source inline("hidden md:block lg:flex");
+
+/* ===== BEGIN folded contents of original internal/web/static/styles.css ===== */
+/* These rules drive the light/dark theme via CSS custom properties. Rules
+   for the retired vanilla UI (menu panel, terminal panel, push tools, status
+   dots) were removed once no markup used their classes; what is left is
+   still matched by the Preact shell (.app, .topbar, .meta) or by elements.
+
+   PHASE 1 / PLAN 03 NOTE: This entire folded block is wrapped in @layer base
+   so Tailwind utility classes (which live in @layer utilities) win the
+   cascade. Without this wrapper, `body { color: var(--text); background: var(--bg); }`
+   below silently overrode the body's `bg-gray-100 text-gray-900 dark:bg-tn-bg
+   dark:text-tn-fg` Tailwind utilities — the regression Pitfall #2 warned about.
+   The Play CDN era hid this conflict because Tailwind v3 emitted utility
+   classes UNLAYERED (winning by selector specificity 0,1,0 over the body
+   element's 0,0,1). Tailwind v4 emits them in @layer utilities, which by
+   default loses to unlayered rules. Wrapping the folded base/component rules
+   in @layer base restores the precedence contract: utilities > components > base. */
+@layer base {
+/* ===== Light mode (default) ===== */
+:root {
+  /* Palette */
+  --bg: #e6e7ed;
+  --panel: #ffffff;
+  --card: #f0f1f5;
+  --text: #363c4d;
+  --muted: #6b7280;
+  --border: #d4d9e2;
+  --accent: #2959aa;
+
+  /* Spacing scale */
+  --sp-4: 4px;
+  --sp-8: 8px;
+  --sp-12: 12px;
+  --sp-16: 16px;
+  --sp-24: 24px;
+  --sp-32: 32px;
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --text-base: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+
+  /* Layout */
+  --topbar-height: 56px;
+  --app-height: 100vh;
+  --keyboard-inset: 0px;
+
+  /* ----- Chart palette (BUG #13 / UX-02) ----- */
+  /* Read by app/CostDashboard.js via getComputedStyle().getPropertyValue('--chart-*') */
+  --chart-text:          #6b7280;
+  --chart-grid:          #e5e7eb;
+  --chart-legend:        #374151;
+  --chart-primary:       #2959aa;
+  --chart-primary-fill:  rgba(41, 89, 170, 0.1);
+  --chart-categorical-1: #7aa2f7;
+  --chart-categorical-2: #bb9af7;
+  --chart-categorical-3: #7dcfff;
+  --chart-categorical-4: #9ece6a;
+  --chart-categorical-5: #e0af68;
+  --chart-categorical-6: #f7768e;
+  --chart-categorical-7: #73daca;
+  --chart-categorical-8: #ff9e64;
+}
+
+/* ===== Dark mode (Tokyo Night) ===== */
+html.dark {
+  --bg: #1a1b26;
+  --panel: #16161e;
+  --card: #24283b;
+  --text: #a9b1d6;
+  --muted: #787c99;
+  --border: rgba(120, 124, 153, 0.2);
+  --accent: #7aa2f7;
+
+  /* ----- Chart palette dark overrides (BUG #13 / UX-02) ----- */
+  --chart-text:         #565f89;
+  --chart-grid:         #1f2335;
+  --chart-legend:       #c0caf5;
+  --chart-primary:      #7aa2f7;
+  --chart-primary-fill: rgba(122, 162, 247, 0.1);
+  /* categorical palette is the same in both themes (uses tn-* hues that work on light + dark) */
+}
+
+html,
+body {
+  height: 100%;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.app {
+  height: var(--app-height);
+  min-height: var(--app-height);
+  padding-bottom: calc(var(--keyboard-inset) + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  transition: padding-bottom 120ms ease-out;
+}
+
+.topbar {
+  height: var(--topbar-height);
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px;
+  gap: 12px;
+}
+
+.meta {
+  font-size: 0.9rem;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: var(--panel);
+}
+
+@media (max-width: 900px) {
+  .meta {
+    font-size: 0.8rem;
+    padding: 4px 8px;
+  }
+}
+
+@media (max-width: 768px) {
+  :root {
+    --text-base: 16px;
+    --text-sm: 14px;
+    --text-xs: 13px;
+  }
+}
+} /* === END @layer base === */
+/* ===== END folded contents of original internal/web/static/styles.css ===== */
+

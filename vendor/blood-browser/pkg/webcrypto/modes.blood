@@ -1,0 +1,128 @@
+/// AES-CBC with PKCS#7 and AES-CTR per WebCrypto. Use the same bit-plane
+/// substitution as Blood's AES core in both directions. No secret-indexed
+/// tables. This is pre-alpha cryptographic code, not audited for production.
+namespace webcrypto
+
+pub struct OperationError {}
+
+priv fn inv_affine(v: u8) -> u8 { v.rotate_left(1) ^ v.rotate_left(3) ^ v.rotate_left(6) ^ 5 }
+
+priv fn substitute(mut x: [u8; 16], inverse: bool) {
+    let a: [u8; 32] = [0; 32]
+    for i in 0u64..16 { a[i] = if inverse { inv_affine(x[i]) } else { x[i] } }
+    let q: [simd<u8, 32>; 8] = [std.simd.u8x32.splat(0); 8]
+    q[0] = std.simd.u8x32.load(a, 0)
+    aes_transpose(mut q)
+    aes_sub(mut q)
+    aes_transpose(mut q)
+    std.simd.u8x32.store(q[0], mut a, 0)
+    aes_wipe_planes(mut q)
+    for i in 0u64..16 {
+        let j = if inverse { i + 16 - (i % 4) * 4 } else { i + (i % 4) * 4 }
+        x[i] = if inverse { inv_affine(a[j % 16]) } else { a[j % 16] }
+    }
+    std.mem.volatile_zero(mut a)
+}
+
+@inline
+priv fn xtime(x: u8) -> u8 { (x << 1) ^ (0x1b & 0u8.wrapping_sub(x >> 7)) }
+
+priv fn mix_columns(mut x: [u8; 16], inverse: bool) {
+    for col in 0u64..4 {
+        let i = col * 4
+        if inverse {
+            let u = xtime(xtime(x[i] ^ x[i+2]))
+            let v = xtime(xtime(x[i+1] ^ x[i+3]))
+            x[i] ^= u
+            x[i+2] ^= u
+            x[i+1] ^= v
+            x[i+3] ^= v
+        }
+        let a = x[i]
+        let t = a ^ x[i+1] ^ x[i+2] ^ x[i+3]
+        x[i] ^= t ^ xtime(a ^ x[i+1])
+        x[i+1] ^= t ^ xtime(x[i+1] ^ x[i+2])
+        x[i+2] ^= t ^ xtime(x[i+2] ^ x[i+3])
+        x[i+3] ^= t ^ xtime(x[i+3] ^ a)
+    }
+}
+priv fn block(mut x: [u8; 16], rk: [u8; 240], rounds: u64, inverse: bool) {
+    for r in 0..=rounds {
+        if inverse && r != 0 { substitute(mut x, true) }
+        let at = 16 * (if inverse { rounds-r } else { r })
+        for i in 0u64..16 { x[i] ^= rk[at+i] }
+        if inverse {
+            if r != 0 && r != rounds { mix_columns(mut x, true) }
+        } else if r < rounds {
+            substitute(mut x, false)
+            if r+1 != rounds { mix_columns(mut x, false) }
+        }
+    }
+}
+priv fn key_size(n: u64) -> bool { n == 16 || n == 24 || n == 32 }
+
+pub fn cbc(key: [u8], iv: [u8], data: [u8], encrypt: bool) -> Vec<u8> fails { OperationError } {
+    if !key_size(key.len()) || iv.len() != 16 || data.len() > 67108864 { fail OperationError {} }
+    if !encrypt && (data.len() == 0 || data.len() % 16 != 0) { fail OperationError {} }
+    let keys: [u8; 240] = [0; 240]
+    defer std.mem.volatile_zero(mut keys)
+    let rounds = aes_expand_rk(key, mut keys)
+    let chain: [u8; 16] = [0; 16]
+    for i in 0u64..16 { chain[i] = iv[i] }
+    let pad = 16 - data.len() % 16
+    let size = if encrypt { data.len()+pad } else { data.len() }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    let x: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut x)
+    for b in 0..size/16 {
+        for j in 0u64..16 {
+            let i = b*16 + j
+            x[j] = if i < data.len() { data[i] } else { pad.to_u8() }
+            if encrypt { x[j] ^= chain[j] }
+        }
+        block(mut x, keys, rounds, !encrypt)
+        for j in 0u64..16 {
+            if encrypt { chain[j] = x[j] }
+            else { x[j] ^= chain[j]; chain[j] = data[b*16+j] }
+            out.push(x[j])
+        }
+    }
+    if !encrypt {
+        let n = x[15].to_u32()
+        let bad = (n.wrapping_sub(1) | 16u32.wrapping_sub(n)) >> 31
+        for j in 0u32..16 {
+            let mask = 0u32.wrapping_sub(j.wrapping_sub(n) >> 31)
+            bad |= (x[15-j].to_u32() ^ n) & mask
+        }
+        if bad != 0 { std.crypto.Wipe.wipe_in_place(mut out); fail OperationError {} }
+        out.truncate(size - n.to_u64())
+    }
+    out
+}
+
+pub fn ctr(key: [u8], iv: [u8], bits: u32, data: [u8]) -> Vec<u8> fails { OperationError } {
+    if !key_size(key.len()) || iv.len() != 16 || bits == 0 || bits > 128 || data.len() > 67108864 { fail OperationError {} }
+    let blocks = (data.len()+15) / 16
+    if bits < 64 && blocks > (1u64 << bits) { fail OperationError {} }
+    let keys: [u8; 240] = [0; 240]
+    defer std.mem.volatile_zero(mut keys)
+    let rounds = aes_expand_rk(key, mut keys)
+    let counter: [u8; 16] = [0; 16]
+    for i in 0u64..16 { counter[i] = iv[i] }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in 0..blocks {
+        let x = counter
+        block(mut x, keys, rounds, false)
+        for j in 0..std.num.min(16u64, data.len()-b*16) { out.push(x[j] ^ data[b*16+j]) }
+        std.mem.volatile_zero(mut x)
+        let carry: u16 = 1
+        for j in 0u32..((bits+7)/8) {
+            let mask = (1u16 << std.num.min(8u32, bits-j*8).to_u16()) - 1
+            let a = counter[15-j].to_u16()
+            let sum = (a & mask) + carry
+            counter[15-j] = ((a & ~mask) | (sum & mask)).to_u8()
+            carry = sum >> 8
+        }
+    }
+    out
+}

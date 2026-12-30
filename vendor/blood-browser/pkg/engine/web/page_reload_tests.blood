@@ -1,0 +1,104 @@
+namespace web
+
+test "an immediate reload at the same address replaces the document" {
+    for call in ["location.reload()", "history.go(0)", "location.href = location.href"] {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        // The script's document has content. A fresh about:blank does not.
+        let _ = p.set_content("<title>before</title><script>onload=()=>{ $call }</script>", "about:blank")
+        p.wait(.Load, 2000)?
+        assert p.hops == 1 && p.host.doc.url == "about:blank"
+        assert !p.html().contains("before")
+    }
+}
+
+test "same-address reloads obey the navigation limit, unlike fragment changes" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<title>before</title>", "https://example.test/a")
+    p.wait(.Load, 2000)?
+    p.execute("location.hash='part'")?
+    assert p.hops == 0 && p.host.doc.url == "https://example.test/a#part"
+    p.hops = MAX_REFRESHES
+    p.execute("location.reload()")?
+    assert p.host.notes.contains("navigation limit reached")
+    assert p.html().contains("before") && p.host.view.refresh.is_none()
+}
+
+test "the limit is for a frame that keeps leaving by itself, not for the forms sent to it" {
+    for call in ["document.forms[0].submit()", "f.go()"] {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<iframe name=f srcdoc='<script>go=()=>{location=`/there`}</script>'></iframe><form action='/there' target=f></form>", "https://example.test/")
+        p.wait(.Load, 5000)?
+        let owner = p.host.doc.find(p.host.doc.root, base.atom.IFRAME)
+        let id = p.host.view.frames.get(owner.ix)?
+        p.host.parked[id].view.redirects = MAX_REFRESHES
+        let _ = p.evaluate("$call; 1")?
+        for _i in 0..4 { let _ = p.pump(now() + 5_000_000) }
+        let limited = call == "f.go()"
+        assert p.host.notes.contains("navigation limit reached") == limited
+        assert (p.host.view.frames.get(owner.ix)? == id) == limited
+    }
+}
+
+/// An offline handle has no I/O thread. Supply the actual pending navigation
+/// with the same document events the network thread would send.
+priv fn answer_reload(mut p: Page, html: str) {
+    let _ = pending_navigation(mut p)
+    assert p.host.view.phase is .Requested
+    let id = net.ReqId { raw: p.host.io.next_id }
+    p.host.on_event(.Head { id, head: net.Head { url: "https://events.test/reload", status: 200, status_text: "OK", protocol: "h2", redirected: false,
+        headers: [net.Header { name: "content-type", value: "text/html" }] } })
+    p.host.on_event(.Data { id, bytes: std.bytes.of_str(html) })
+    p.host.on_event(.Done { id, bytes: [] })
+}
+
+test "a page that is loaded again goes back to where it was scrolled before it hears load" {
+    // What the page does, and where Chrome has it afterwards.
+    for v in [("location.reload()","1500"),("history.go(0)","1500"),("location.href = location.href","0"),
+              ("history.scrollRestoration = 'manual'; location.reload()","0")] {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let html = "<body style='margin:0'><div style='height:4000px'></div><script>onload=()=>{document.title=scrollY}</script>"
+        let _ = p.set_content(html, "https://events.test/reload")
+        p.wait(.Load, 2000)?
+        assert p.evaluate("document.title")? == "\"0\""
+        let _ = p.evaluate("window.old = 1; scrollTo(0, 1500); ${v.0}; 1")?
+        answer_reload(mut p, html)
+        p.wait(.Function("!window.old && document.readyState === 'complete' && document.title !== ''"), 2000)?
+        assert p.evaluate("scrollY + ' ' + document.title")? == "\"${v.1} ${v.1}\""
+    }
+}
+
+test "a reload follows the restored snap area through a later layout" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let html = "<!doctype html><style>html{scroll-snap-type:y mandatory}body{margin:0}div{height:600px;scroll-snap-align:start}</style><div id=a></div><div></div><div></div><div></div>"
+    let _ = p.set_content(html, "https://events.test/reload")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("scrollTo(0, 1200); scrollY")? == "1200"
+    let _ = p.evaluate("location.reload(); 1")?
+    answer_reload(mut p, html)
+    p.wait(.Load, 2000)?
+    assert p.evaluate("scrollY")? == "1200"
+    assert p.evaluate("a.style.height='1000px'; scrollY")? == "1600"
+}
+
+test "a reload waits for late content unless the page takes over scrolling" {
+    for (action, want) in [("", "1500"), ("scrollTo(0,0)", "0"), ("scrollTo({top:0,behavior:'smooth'})", "0"),
+            ("document.body.style.height=(innerHeight+100)+'px'; scrollTo(0,50)", "50"), ("history.scrollRestoration='manual';history.scrollRestoration='auto'", "0")] {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+        defer p.close()
+        let _ = p.set_content("<body style='margin:0;height:4000px'>", "https://events.test/reload")
+        p.wait(.Load, 2000)?
+        assert p.evaluate("scrollTo(0,1500); scrollY")? == "1500"
+        let _ = p.evaluate("location.reload(); 1")?
+        answer_reload(mut p, "<body style='margin:0;height:100px'>")
+        p.wait(.Load, 2000)?
+        assert p.evaluate("scrollY")? == "0"
+        let _ = p.evaluate("$action; 1")?
+        assert p.evaluate("document.body.style.height='4000px'; document.scrollingElement.scrollTop")? == want
+        assert p.evaluate("scrollY")? == want
+    }
+}

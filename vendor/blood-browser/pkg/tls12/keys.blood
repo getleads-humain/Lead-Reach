@@ -1,0 +1,246 @@
+/// Key derivation for both versions, and the protection of records.
+namespace tls12
+
+/// 2^14 bytes of content in a record, at most.
+priv const MAX_PLAIN: u64 = 16384
+/// What protection may add: 256 bytes in TLS 1.3 (RFC 8446 5.2), 2,048 in TLS 1.2 (RFC 5246 6.2.3).
+priv const MAX_CIPHER: u64 = 18432
+priv const HEADER: u64 = 5
+/// Records written under one TLS 1.3 key before it is changed, well inside AES-GCM's limit.
+priv const REKEY_AFTER: u64 = 8388608
+/// Match pkg/tls: allow a further 2^23 records for the response (RFC 8446 5.5).
+/// TLS 1.2 has no KeyUpdate, so the caller must open a new connection instead.
+priv const RECORD_LIMIT: u64 = 16777216
+
+priv fn key_limit() -> Error {
+    broken(AL_INTERNAL, "This TLS connection reached its record limit. Open a new connection.")
+}
+
+priv fn wipe(mut b: [u8]) { std.mem.volatile_zero(mut b) }
+
+/// The running hash of the handshake messages. Reading it does not end it.
+priv struct Transcript { priv alg: tls.HashAlg, priv s256: std.crypto.Sha256, priv s384: std.crypto.Sha384 }
+
+priv fn transcript_new(alg: tls.HashAlg) -> Transcript {
+    Transcript { alg, s256: std.crypto.Sha256.new(), s384: std.crypto.Sha384.new() }
+}
+
+priv fn absorb(mut t: Transcript, data: [u8]) {
+    if t.alg is .Sha384 { t.s384.update(data) } else { t.s256.update(data) }
+}
+
+/// Fills the first `t.alg.len()` bytes of `out` and answers how many that is.
+priv fn digest(t: Transcript, mut out: [u8; 48]) -> u64 {
+    if t.alg is .Sha384 {
+        t.s384.finish_into(mut out[0..48])
+        48
+    } else {
+        t.s256.finish_into(mut out[0..32])
+        32
+    }
+}
+
+/// The TLS 1.2 PRF (RFC 5246 5): P_hash over `label` and the two halves of the seed.
+priv fn prf(alg: tls.HashAlg, secret: [u8], label: str, a: [u8], b: [u8], mut out: [u8]) {
+    let n = alg.len()
+    let seed = std.bytes.Bytes.with_capacity(label.len() + a.len + b.len)
+    seed.push_str(label)
+    seed.push_bytes(a)
+    seed.push_bytes(b)
+    let chain: [u8; 48] = [0; 48]
+    let block: [u8; 48] = [0; 48]
+    tls.hmac_into(alg, secret, seed.view_of(), mut chain[0..n])
+    let buf = std.bytes.Bytes.with_capacity(n + seed.len())
+    let at: u64 = 0
+    while at < out.len {
+        buf.clear()
+        buf.push_bytes(chain[0..n])
+        buf.push_bytes(seed.view_of())
+        tls.hmac_into(alg, secret, buf.view_of(), mut block[0..n])
+        let m = std.num.min<u64>(n, out.len - at)
+        for i in 0..m { out[at + i] = block[i] }
+        at += m
+        let next: [u8; 48] = [0; 48]
+        tls.hmac_into(alg, secret, chain[0..n], mut next[0..n])
+        chain = next
+    }
+    wipe(mut chain)
+    wipe(mut block)
+    buf.zeroize()
+}
+
+/// HKDF-Extract then "derived" is how TLS 1.3 walks from one stage to the next (RFC 8446 7.1).
+priv fn next_stage(alg: tls.HashAlg, mut secret: [u8; 48], ikm: [u8]) {
+    let n = alg.len()
+    let empty: [u8; 48] = [0; 48]
+    tls.hash_into(alg, "", mut empty[0..n])
+    let salt: [u8; 48] = [0; 48]
+    tls.derive_secret(alg, secret[0..n], "derived", empty[0..n], mut salt[0..n])
+    tls.hkdf_extract(alg, salt[0..n], ikm, mut secret[0..n])
+    wipe(mut salt)
+}
+
+/// One direction's key. `seq` counts records.
+priv struct Half {
+    priv on: bool
+    priv v13: bool
+    priv alg: tls.AeadAlg
+    priv gcm: std.crypto.AesGcmKey
+    priv key: [u8; 32]
+    priv iv: [u8; 12]
+    priv seq: u64
+}
+
+priv fn half_off() -> Half {
+    Half { on: false, v13: false, alg: .Aes128Gcm, gcm: std.crypto.Wipe.wipe_blank(), key: [0; 32], iv: [0; 12], seq: 0 }
+}
+
+/// Install a key. `iv` is 12 bytes, or the 4 fixed ones of TLS 1.2 AES-GCM (RFC 5288 3).
+priv fn half_set(mut h: Half, alg: tls.AeadAlg, v13: bool, key: [u8], iv: [u8]) {
+    h.alg = alg
+    h.v13 = v13
+    h.seq = 0
+    wipe(mut h.iv)
+    for i in 0..std.num.min<u64>(iv.len, 12) { h.iv[i] = iv[i] }
+    if alg is .ChaCha20Poly1305 {
+        for i in 0..std.num.min<u64>(key.len, 32) { h.key[i] = key[i] }
+        h.on = key.len == 32
+    } else {
+        h.on = (try h.gcm.init_in_place(key)).is_ok()
+    }
+}
+
+/// The keys of a TLS 1.3 traffic secret (RFC 8446 7.3).
+priv fn half_from_secret(mut h: Half, suite: Suite, secret: [u8]) {
+    let n = suite.aead.key_len()
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 12] = [0; 12]
+    tls.hkdf_expand_label(suite.hash, secret, "key", "", mut key[0..n])
+    tls.hkdf_expand_label(suite.hash, secret, "iv", "", mut iv[0..12])
+    half_set(mut h, suite.aead, true, key[0..n], iv)
+    wipe(mut key)
+    wipe(mut iv)
+}
+
+priv fn half_wipe(mut h: Half) {
+    h.on = false
+    h.gcm.wipe()
+    wipe(mut h.key)
+    wipe(mut h.iv)
+}
+
+/// TLS 1.3 key update (RFC 8446 7.2).
+priv fn half_ratchet(mut h: Half, suite: Suite, mut secret: [u8; 48]) {
+    let n = suite.hash.len()
+    let next: [u8; 48] = [0; 48]
+    tls.hkdf_expand_label(suite.hash, secret[0..n], "traffic upd", "", mut next[0..n])
+    secret = next
+    wipe(mut next)
+    half_from_secret(mut h, suite, secret[0..n])
+}
+
+/// The IV with the record number folded in (RFC 8446 5.3, RFC 7905 2).
+priv fn nonce_of(h: Half) -> [u8; 12] {
+    let n: [u8; 12] = h.iv
+    for i in 0u64..8u64 { n[4 + i] = n[4 + i] ^ ((h.seq >> (56 - 8 * i)) & 0xff).to_u8() }
+    n
+}
+
+/// TLS 1.2 additional data (RFC 5246 6.2.3.3): record number, type, version, plaintext length.
+priv fn aad12(seq: u64, kind: u8, n: u64) -> [u8; 13] {
+    let a: [u8; 13] = [0; 13]
+    for i in 0u64..8u64 { a[i] = ((seq >> (56 - 8 * i)) & 0xff).to_u8() }
+    a[8] = kind
+    a[9] = 3
+    a[10] = 3
+    a[11] = ((n >> 8) & 0xff).to_u8()
+    a[12] = (n & 0xff).to_u8()
+    a
+}
+
+priv fn aead_open(h: Half, nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) -> bool {
+    if h.alg is .ChaCha20Poly1305 {
+        (try std.crypto.chacha20_poly1305_open(h.key, nonce, aad, sealed, mut out)).is_ok()
+    } else {
+        (try h.gcm.open(nonce, aad, sealed, mut out)).is_ok()
+    }
+}
+
+priv fn aead_seal(h: Half, nonce: [u8; 12], aad: [u8], plain: [u8], tail: [u8], mut out: std.bytes.Bytes) -> bool {
+    if h.alg is .ChaCha20Poly1305 {
+        (try std.crypto.chacha20_poly1305_seal_spans(h.key, nonce, aad, plain, "", tail, mut out)).is_ok()
+    } else {
+        (try h.gcm.seal_spans(nonce, aad, plain, "", tail, mut out)).is_ok()
+    }
+}
+
+/// Open the whole record `rec`, append its content to `out` and answer the content's type.
+/// Nothing stays in `out` on failure.
+priv fn half_open(mut h: Half, rec: [u8], mut out: std.bytes.Bytes) -> u8 fails { Error } {
+    if h.seq >= RECORD_LIMIT { fail key_limit() }
+    let mark = out.len()
+    let body = rec[HEADER..rec.len]
+    let kind = rec[0]
+    let ok = if body.len < 16 {
+        false
+    } else if h.v13 {
+        aead_open(h, nonce_of(h), rec[0..HEADER], body, mut out)
+    } else if h.alg is .ChaCha20Poly1305 {
+        aead_open(h, nonce_of(h), aad12(h.seq, kind, body.len - 16), body, mut out)
+    } else if body.len < 24 {
+        false
+    } else {
+        // The last 8 nonce bytes travel with the record (RFC 5288 3).
+        let nonce: [u8; 12] = h.iv
+        for i in 0u64..8u64 { nonce[4 + i] = body[i] }
+        aead_open(h, nonce, aad12(h.seq, kind, body.len - 24), body[8..body.len], mut out)
+    }
+    if !ok { fail broken(AL_BAD_MAC, "A TLS record failed its integrity check: something on the way changed it.") }
+    h.seq += 1
+    if !h.v13 {
+        if out.len() - mark > MAX_PLAIN {
+            out.truncate(mark)
+            fail broken(AL_OVERFLOW, "The server sent a TLS record that is too long.")
+        }
+        return kind
+    }
+    // TLSInnerPlaintext: content, its type, then zeros (RFC 8446 5.4).
+    if out.len() - mark > MAX_PLAIN + 1 {
+        out.truncate(mark)
+        fail broken(AL_OVERFLOW, "The server sent a TLS record that is too long.")
+    }
+    let end = out.len()
+    while end > mark && out.byte(end - 1) == 0 { end -= 1 }
+    if end == mark {
+        out.truncate(mark)
+        fail broken(AL_UNEXPECTED, "The server sent a TLS record with no type.")
+    }
+    let inner = out.byte(end - 1)
+    out.truncate(end - 1)
+    inner
+}
+
+/// Append one protected record. `plain` is at most `MAX_PLAIN` bytes.
+priv fn half_seal(mut h: Half, kind: u8, plain: [u8], mut out: std.bytes.Bytes) {
+    // A key that was wiped or has run out sends nothing: silence is safe, a repeated nonce isn't.
+    if !h.on || h.seq >= RECORD_LIMIT || plain.len > MAX_PLAIN { return }
+    let explicit: u64 = if h.v13 || h.alg is .ChaCha20Poly1305 { 0 } else { 8 }
+    let n = explicit + plain.len + 16 + (if h.v13 { 1 } else { 0 })
+    let mark = out.len()
+    out.reserve(HEADER + n)
+    let header: [u8; 5] = [if h.v13 { REC_DATA } else { kind }, 3, 3, ((n >> 8) & 0xff).to_u8(), (n & 0xff).to_u8()]
+    out.push_bytes(header)
+    let ok = if h.v13 {
+        let tail: [u8; 1] = [kind]
+        aead_seal(h, nonce_of(h), header, plain, tail, mut out)
+    } else if explicit == 0 {
+        aead_seal(h, nonce_of(h), aad12(h.seq, kind, plain.len), plain, "", mut out)
+    } else {
+        let nonce: [u8; 12] = h.iv
+        for i in 0u64..8u64 { nonce[4 + i] = ((h.seq >> (56 - 8 * i)) & 0xff).to_u8() }
+        out.push_bytes(nonce[4..12])
+        aead_seal(h, nonce, aad12(h.seq, kind, plain.len), plain, "", mut out)
+    }
+    if !ok { out.truncate(mark) }
+    h.seq += 1
+}

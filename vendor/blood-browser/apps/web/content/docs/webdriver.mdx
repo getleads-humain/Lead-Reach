@@ -1,0 +1,68 @@
+---
+title: WebDriver
+description: Start the WebDriver listener and connect a Selenium client to it.
+---
+
+Use [local Selenium](/docs/selenium) for one script. Start a listener to
+reuse the process across sessions.
+
+## Start the listener
+
+Use a private machine with `BLOOD_BROWSER_TOKEN` unset. Port 4444 avoids
+the default HTTP and DevTools port. To change it, export `WD_PORT` in
+both terminals.
+
+```sh
+blood-browser serve --webdriver --port "${WD_PORT:-4444}"
+```
+
+Leave this terminal open. From another terminal check the status:
+
+```sh
+curl -fsS "http://127.0.0.1:${WD_PORT:-4444}/status"
+```
+
+Look for `ready` set to true inside `value`. A 404 can mean you're
+talking to the wrong service. Check for `--webdriver` and use the
+listener's base address, not a path under `/v1` or `/wd/hub`.
+
+## Connect from Python
+
+Use the same Python environment as the [quickstart](/docs/selenium).
+This time the client creates a session on the existing server.
+
+```python
+import os
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+
+port = os.environ.get("WD_PORT", "4444")
+url = f"http://127.0.0.1:{port}"
+with webdriver.Remote(command_executor=url, options=webdriver.ChromeOptions()) as driver:
+    driver.get("data:text/html,<title>Menu</title><ul><li>Tea</li><li>Coffee</li></ul>")
+    items = driver.find_elements(By.CSS_SELECTOR, "li")
+    print(driver.title, [item.text for item in items])
+```
+
+Expect `Menu ['Tea', 'Coffee']`. The session ends when the block exits.
+Leave the listener running for [BiDi](/docs/bidi) or stop it with Ctrl+C.
+
+## Session boundaries
+
+Each `POST /session` creates a Classic session. Use its ID for subsequent
+commands. Find elements again after navigation: references belong to
+the previous document.
+
+The session cap is the smaller of `--max-sessions` (default 16) and
+`--max-clients` (default 256). A session can open up to 32 windows.
+At capacity, the status endpoint reports `ready` as false.
+
+For a path prefix, set `--url-base=/qa` and append `/qa` to the
+client's server URL. Check `/qa/status` before starting a session.
+Add `--cdp` to accept [DevTools](/docs/cdp) on the same port without
+the prefix. Both protocols count toward the WebSocket limit.
+A non-loopback listener requires [authentication](/docs/security).
+
+Check the [command table](/docs/webdriver-support) before moving a
+suite. The driver accepts Chrome-compatible capabilities but doesn't
+provide Chrome extensions, a saved profile or a desktop window manager.

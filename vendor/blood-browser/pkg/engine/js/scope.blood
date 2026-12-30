@@ -1,0 +1,503 @@
+/// Names: which binding each use means, decided in one pass without walking scopes.
+///
+/// Every use of a name becomes a `Ref`, and refs to one name that no scope has claimed yet form a
+/// list, newest first. Refs are numbered in source order, so the ones inside a scope are exactly
+/// those from its `first_ref` on. When a scope closes, each of its bindings takes the refs at the
+/// head of its name's list down to that number. What's left at the end is global.
+///
+/// Open bindings of one name form a second list, innermost first, which answers "is it declared
+/// already" for the early errors.
+namespace js.parse
+
+@derive(Copy)
+priv struct Open {
+    scope: u32
+    first_ref: u32
+    first_bind: u32
+    last_bind: u32
+    hoisted: u32
+    annex: u32
+}
+
+@derive(Copy)
+priv struct BindExtra {
+    /// Next binding of the same scope.
+    next: u32
+    /// The binding of the same name this one hides.
+    shadow: u32
+    /// It can't be what a ref before this one means.
+    lo: u32
+    /// Refs before this one may run before it's initialized.
+    init: u32
+    /// Most recent var declaration, even if it redeclares a parameter or function.
+    last_var: u32
+    /// Of a `CatchParam`: 1 in a pattern. Of a
+    /// `PrivateName`: P_ bits.
+    mark: u32
+}
+
+priv const P_GETTER: u32 = 1
+priv const P_SETTER: u32 = 2
+priv const P_OTHER: u32 = 4
+priv const P_STATIC: u32 = 8
+
+/// Set in `Ref.scope` while no scope has claimed the ref.
+priv const UNCLAIMED: u32 = 0x8000_0000
+
+/// A function declared in a sloppy block, looking for a way out to its function (Annex B).
+@derive(Copy)
+priv struct Annex { node: u32, name: u32, scope: u32, pos: u32 }
+
+@inline
+priv fn ref_count(p: Parser) -> u32 { if p.replay { p.cur.refs } else { p.refs.len().to_u32() } }
+
+priv fn open_scope(mut p: Parser, kind: js.ast.ScopeKind) -> u32 {
+    let first = ref_count(p)
+    open_scope_from(mut p, kind, first)
+}
+
+priv fn open_scope_from(mut p: Parser, kind: js.ast.ScopeKind, first_ref: u32) -> u32 {
+    if p.replay {
+        let ix = p.cur.scopes
+        p.cur.scopes += 1
+        let old = p.scopes[ix.to_u64()]
+        p.undo.scopes.push((ix, old.bindings, old.hoisted))
+        p.open.push(Open { scope: ix, first_ref, first_bind: NIL, last_bind: NIL, hoisted: p.hoisted.len().to_u32(), annex: 0 })
+        p.cx.scope = ix
+        return ix
+    }
+    let ix = p.scopes.len().to_u32()
+    p.scopes.push(js.ast.Scope {
+        kind, heap: false, has_eval: false, by_name: false, parent: p.cx.scope, func: p.cx.func, bindings: 0, hoisted: 0
+    })
+    p.open.push(Open {
+        scope: ix, first_ref, first_bind: NIL, last_bind: NIL, hoisted: p.hoisted.len().to_u32()
+        annex: p.annex.len().to_u32()
+    })
+    p.cx.scope = ix
+    ix
+}
+
+@inline
+priv fn add_ref(mut p: Parser, name: u32) -> u32 {
+    if p.replay {
+        p.cur.refs += 1
+        return p.cur.refs - 1
+    }
+    let ix = p.refs.len().to_u32()
+    let prev = p.names.info[name.to_u64()].pending
+    p.refs.push(js.ast.Ref {
+        name, binding: prev, scope: p.cx.scope | UNCLAIMED, dynamic: false, tdz: false, write: false, decl: false
+    })
+    p.names.info[name.to_u64()].pending = ix
+    ix
+}
+
+/// Adds a binding to the open scope at `at` in `p.open`.
+priv fn add_binding(mut p: Parser, at: u64, name: u32, kind: js.ast.BindKind, lo: u32) -> u32 {
+    if p.replay { return NIL }
+    let ix = p.bindings.len().to_u32()
+    let scope = p.open[at].scope
+    p.bindings.push(js.ast.Binding { name, kind, scope, captured: false, tdz: false, assigned: false, slot: 0 })
+    let head = p.names.info[name.to_u64()].bind
+    let shadow = head
+    if head != NIL && p.bindings[head.to_u64()].scope == scope { p.scopes[scope.to_u64()].by_name = true }
+    if head != NIL && p.bindings[head.to_u64()].scope > scope {
+        // A `var` under a catch parameter of the same name.
+        let above = head
+        loop {
+            shadow = p.binds[above.to_u64()].shadow
+            if shadow == NIL || p.bindings[shadow.to_u64()].scope <= scope { break }
+            above = shadow
+        }
+        p.binds[above.to_u64()].shadow = ix
+    } else {
+        p.names.info[name.to_u64()].bind = ix
+    }
+    p.binds.push(BindExtra { next: NIL, shadow, lo, init: NIL, last_var: NIL, mark: 0 })
+    let last = p.open[at].last_bind
+    if last == NIL { p.open[at].first_bind = ix } else { p.binds[last.to_u64()].next = ix }
+    p.open[at].last_bind = ix
+    ix
+}
+
+@cold
+priv fn redeclared(mut p: Parser, name: u32, pos: u32) -> Bad {
+    let text = name_text(p, name)
+    fault(mut p, pos, "Identifier '$text' has already been declared")
+}
+
+priv fn name_text(p: Parser, name: u32) -> str {
+    let r = p.names.strs[name.to_u64()]
+    let at = (r.from & 0x7FFF_FFFF).to_u64()
+    let to = at + r.len.to_u64()
+    if r.from >= IN_EXTRA { return std.text.from_utf8_lossy(p.extra[at..to]) }
+    std.text.from_utf8_lossy(p.src[at..to])
+}
+
+@inline
+priv fn is_lexical(k: js.ast.BindKind) -> bool {
+    k == js.ast.BindKind.Let || k == js.ast.BindKind.Const || k == js.ast.BindKind.Class || k == js.ast.BindKind.Import
+}
+
+/// Whether functions declared in this scope are like `var`s and may repeat.
+priv fn var_functions(p: Parser, scope: u32) -> bool {
+    match p.scopes[scope.to_u64()].kind {
+        .Script | .Function | .FunctionBody | .Eval => true
+        _ => false
+    }
+}
+
+/// `let`, `const`, `class`, an import, or a function in a block or module, in the innermost scope.
+priv fn declare_lexical(mut p: Parser, name: u32, kind: js.ast.BindKind, pos: u32, plain_function: bool) -> u32 fails { Bad } {
+    if p.replay { return NIL }
+    let at = p.open.len() - 1
+    let cur = p.open[at].scope
+    let first_ref = p.open[at].first_ref
+    let floor = p.open[p.cx.var_open.to_u64()].scope
+    let h = p.names.info[name.to_u64()].bind
+    let nested = cur != floor
+    while h != NIL {
+        let b = p.bindings[h.to_u64()]
+        if b.scope == cur {
+            if plain_function && b.kind == js.ast.BindKind.Function && p.binds[h.to_u64()].mark == 1 && !p.cx.strict {
+                return h
+            }
+            fail redeclared(mut p, name, pos)
+        }
+        let parent = p.scopes[cur.to_u64()].parent
+        if b.scope == parent {
+            if b.kind == js.ast.BindKind.CatchParam && p.scopes[cur.to_u64()].kind == js.ast.ScopeKind.Block { fail redeclared(mut p, name, pos) }
+            if b.kind == js.ast.BindKind.Param && p.scopes[cur.to_u64()].kind == js.ast.ScopeKind.FunctionBody {
+                fail redeclared(mut p, name, pos)
+            }
+        }
+        if b.scope < floor { break }
+        if nested && p.binds[h.to_u64()].last_var != NIL && p.binds[h.to_u64()].last_var >= first_ref {
+            fail redeclared(mut p, name, pos)
+        }
+        h = p.binds[h.to_u64()].shadow
+    }
+    let b = add_binding(mut p, at, name, kind, p.cx.body_ref)
+    if plain_function { p.binds[b.to_u64()].mark = 1 }
+    b
+}
+
+/// `var name`, whose identifier is ref `r`. `for_of` when it's the head of a `for (var ... of`.
+priv fn declare_var(mut p: Parser, name: u32, r: u32, pos: u32) fails { Bad } {
+    if p.replay { return }
+    let at = p.cx.var_open.to_u64()
+    let floor = p.open[at].scope
+    let h = p.names.info[name.to_u64()].bind
+    while h != NIL {
+        let b = p.bindings[h.to_u64()]
+        if b.scope < floor { break }
+        if b.scope == floor {
+            if is_lexical(b.kind) { fail redeclared(mut p, name, pos) }
+            p.binds[h.to_u64()].last_var = r
+            // A module's functions are lexical.
+            if b.kind == js.ast.BindKind.Function && !var_functions(p, floor) { fail redeclared(mut p, name, pos) }
+            return
+        }
+        if !(b.kind == js.ast.BindKind.CatchParam && p.binds[h.to_u64()].mark == 0) { fail redeclared(mut p, name, pos) }
+        h = p.binds[h.to_u64()].shadow
+    }
+    let b = add_binding(mut p, at, name, js.ast.BindKind.Var, p.cx.body_ref)
+    p.binds[b.to_u64()].last_var = r
+}
+
+/// A function declaration's name. `plain` for one that is neither async nor a generator.
+priv fn declare_function(mut p: Parser, name: u32, r: u32, pos: u32, plain: bool) fails { Bad } {
+    if p.replay { return }
+    let at = p.open.len() - 1
+    let cur = p.open[at].scope
+    if at.to_u32() != p.cx.var_open || !var_functions(p, cur) {
+        declare_lexical(mut p, name, js.ast.BindKind.Function, pos, plain)?
+        return
+    }
+    let h = p.names.info[name.to_u64()].bind
+    if h != NIL && p.bindings[h.to_u64()].scope == cur {
+        let kind = p.bindings[h.to_u64()].kind
+        if is_lexical(kind) { fail redeclared(mut p, name, pos) }
+        if kind == js.ast.BindKind.Var {
+            p.bindings[h.to_u64()].kind = js.ast.BindKind.Function
+        } else if kind == js.ast.BindKind.Param {
+            p.bindings[h.to_u64()].assigned = true
+        }
+        return
+    }
+    let _ = add_binding(mut p, at, name, js.ast.BindKind.Function, p.cx.body_ref)
+}
+
+priv fn declare_param(mut p: Parser, name: u32, pos: u32) {
+    if p.replay { return }
+    let at = p.open.len() - 1
+    let h = p.names.info[name.to_u64()].bind
+    if h != NIL && p.bindings[h.to_u64()].scope == p.open[at].scope {
+        if p.dup_param == NIL { p.dup_param = pos }
+        return
+    }
+    let _ = add_binding(mut p, at, name, js.ast.BindKind.Param, 0)
+}
+
+/// Marks bindings `from..to` as initialized by the time what follows runs.
+priv fn initialized(mut p: Parser, from: u64, to: u64) {
+    let r = ref_count(p)
+    for b in from..to {
+        if p.bindings[b].scope == p.cx.scope { p.binds[b].init = r }
+    }
+}
+
+/// Whether a use in function `f` can only run once the code up to it, in function `outer`, has:
+/// not so for a function declaration, which can be called before it's reached.
+priv fn in_hoisted(p: Parser, f: u32, outer: u32) -> bool {
+    let g = f
+    loop {
+        let parent = p.funcs[g.to_u64()].parent
+        if parent == outer || parent == NIL { break }
+        g = parent
+    }
+    let func = p.funcs[g.to_u64()]
+    func.kind == js.ast.FuncKind.Normal && !func.is_expr
+}
+
+/// Gives each binding of the innermost scope its uses and closes the scope. Answers whether it
+/// declares anything.
+priv fn close_scope(mut p: Parser) -> bool {
+    if p.replay { return reclose_scope(mut p) }
+    let top = p.open.len() - 1
+    let sid = p.open[top].scope
+    let first_ref = p.open[top].first_ref
+    let first_bind = p.open[top].first_bind
+    let annex = p.open[top].annex.to_u64()
+    let hoisted = p.open[top].hoisted.to_u64()
+    let has_eval = p.last_eval != NIL && p.last_eval >= first_ref
+    let share_params = std.mem.replace(mut p.share_params, false)
+    let kind = p.scopes[sid.to_u64()].kind
+    let func = p.scopes[sid.to_u64()].func
+    if annex < p.annex.len() { filter_annex(mut p, annex, sid) }
+    let heap = kind == js.ast.ScopeKind.With
+    if first_bind != NIL {
+        let base = p.lists.len()
+        p.lists.push(0)
+        let b = first_bind
+        let slot: u32 = 0
+        while b != NIL {
+            p.lists.push(b)
+            let captured = claim(mut p, b, sid, func, first_ref, has_eval, kind == js.ast.ScopeKind.Switch)
+            if share_params && p.bindings[b.to_u64()].kind == js.ast.BindKind.Param {
+                p.bindings[b.to_u64()].captured = true
+                captured = true
+            }
+            if captured {
+                heap = true
+                p.bindings[b.to_u64()].slot = slot
+                slot += 1
+            }
+            b = p.binds[b.to_u64()].next
+        }
+        p.lists[base] = (p.lists.len() - base - 1).to_u32()
+        p.scopes[sid.to_u64()].bindings = base.to_u32()
+    }
+    if hoisted < p.hoisted.len() {
+        let base = p.lists.len()
+        p.lists.push((p.hoisted.len() - hoisted).to_u32())
+        for i in hoisted..p.hoisted.len() { p.lists.push(p.hoisted[i]) }
+        p.scopes[sid.to_u64()].hoisted = base.to_u32()
+        p.hoisted.truncate(hoisted)
+    }
+    // Claim eval calls only at scope close: an apparent parenthesized
+    // expression containing one can still become an arrow parameter list.
+    let dynamic = kind == js.ast.ScopeKind.With
+    if kind is .Function | .FunctionBody | .Eval {
+        while !p.sloppy_evals.is_empty() {
+            let at = p.sloppy_evals.len() - 1
+            if p.sloppy_evals[at] < first_ref { break }
+            dynamic = true
+            p.sloppy_evals.truncate(at)
+        }
+    }
+    if dynamic {
+        // A with object or new var can hide identifiers, but never this,
+        // new.target, super or private names.
+        for r in first_ref.to_u64()..p.refs.len() {
+            if p.refs[r].scope < UNCLAIMED { continue }
+            let name = p.refs[r].name
+            if name != N_THIS && name != N_NEW_TARGET && name != N_CALLEE && !is_private_name(p, name) {
+                p.refs[r].dynamic = true
+            }
+        }
+    }
+    p.scopes[sid.to_u64()].heap = heap
+    p.scopes[sid.to_u64()].has_eval = has_eval
+    p.open.truncate(top)
+    p.cx.scope = p.scopes[sid.to_u64()].parent
+    first_bind != NIL
+}
+
+/// Hands binding `b` its refs. Answers whether it's captured.
+@inline
+priv fn claim(mut p: Parser, b: u32, sid: u32, func: u32, first_ref: u32, has_eval: bool, in_switch: bool) -> bool {
+    let x = p.binds[b.to_u64()]
+    let bind = p.bindings[b.to_u64()]
+    let name = bind.name.to_u64()
+    let info = p.names.info[name]
+    if info.bind == b {
+        info.bind = x.shadow
+    } else {
+        let above = info.bind
+        while p.binds[above.to_u64()].shadow != b { above = p.binds[above.to_u64()].shadow }
+        p.binds[above.to_u64()].shadow = x.shadow
+    }
+    let lo = if x.lo > first_ref { x.lo } else { first_ref }
+    let checked = is_lexical(bind.kind)
+    if has_eval {
+        bind.captured = true
+        bind.assigned = true
+        bind.tdz = checked
+    }
+    let r = info.pending
+    // Update in place: the pending link becomes the binding index.
+    while r != NIL && r >= lo {
+        let i = r.to_u64()
+        let next = p.refs[i].binding
+        let scope = p.refs[i].scope & 0x7FFF_FFFF
+        let from = if scope == sid { func } else { p.scopes[scope.to_u64()].func }
+        p.refs[i].scope = scope
+        if from != func || p.refs[i].dynamic { bind.captured = true }
+        p.refs[i].binding = if p.refs[i].dynamic { NIL } else { b }
+        if p.refs[i].write && (!p.refs[i].decl || bind.kind == js.ast.BindKind.Var) { bind.assigned = true }
+        if x.init != NIL && !p.refs[i].decl {
+            if r < x.init || (checked && (in_switch || (from != func && in_hoisted(p, from, func)))) {
+                p.refs[i].tdz = true
+                bind.tdz = true
+            }
+        }
+        r = next
+    }
+    info.pending = r
+    p.names.info[name] = info
+    p.bindings[b.to_u64()] = bind
+    bind.captured
+}
+
+/// Scope `sid` is closing: functions from blocks inside it can't pass if it declares their name
+/// lexically.
+priv fn filter_annex(mut p: Parser, from: u64, sid: u32) {
+    let to = from
+    for i in from..p.annex.len() {
+        let a = p.annex[i]
+        let ok = true
+        if a.scope != sid {
+            let h = p.names.info[a.name.to_u64()].bind
+            while h != NIL && p.bindings[h.to_u64()].scope > sid { h = p.binds[h.to_u64()].shadow }
+            if h != NIL && p.bindings[h.to_u64()].scope == sid {
+                ok = p.bindings[h.to_u64()].kind == js.ast.BindKind.CatchParam && p.binds[h.to_u64()].mark == 0
+            }
+        }
+        if ok {
+            p.annex[to] = a
+            to += 1
+        }
+    }
+    p.annex.truncate(to)
+}
+
+/// The function scope on top is about to close: functions in its blocks that made it this far get
+/// a `var` here (Annex B.3.2).
+priv fn hoist_annex(mut p: Parser) {
+    let at = p.open.len() - 1
+    let sid = p.open[at].scope
+    let from = p.open[at].annex.to_u64()
+    for i in from..p.annex.len() {
+        let a = p.annex[i]
+        if a.name == N_ARGUMENTS { continue }
+        let h = p.names.info[a.name.to_u64()].bind
+        let b = NIL
+        if h != NIL {
+            let found = p.bindings[h.to_u64()]
+            if found.scope == sid {
+                if found.kind != js.ast.BindKind.Var && found.kind != js.ast.BindKind.Function { continue }
+                b = h
+            } else if p.scopes[sid.to_u64()].kind == js.ast.ScopeKind.FunctionBody && found.scope == p.scopes[sid.to_u64()].parent {
+                if found.kind == js.ast.BindKind.Param { continue }
+            }
+        }
+        if b == NIL { b = add_binding(mut p, at, a.name, js.ast.BindKind.Var, p.cx.body_ref) }
+        p.bindings[b.to_u64()].assigned = true
+        p.nodes[a.node.to_u64()].c = ref_count(p)
+        if p.options.lazy { p.copies.push((p.nodes[a.node.to_u64()].b, ref_count(p))) }
+        p.refs.push(js.ast.Ref {
+            name: a.name, binding: b, scope: sid, dynamic: false, tdz: false, write: true, decl: true
+        })
+    }
+    p.annex.truncate(from)
+}
+
+/// Declares `this` and its like in the function scope on top if something in it uses them.
+priv fn implicit(mut p: Parser, name: u32, kind: js.ast.BindKind) -> bool {
+    let at = p.open.len() - 1
+    let first = p.open[at].first_ref
+    let used = p.names.info[name.to_u64()].pending
+    let evals = p.last_eval != NIL && p.last_eval >= first
+    if !evals && (used == NIL || used < first) { return false }
+    let h = p.names.info[name.to_u64()].bind
+    if h != NIL && p.bindings[h.to_u64()].scope == p.open[at].scope {
+        // A body binding can't shadow a parameter initializer's reference.
+        // Leave that initializer to a second, implicit binding of the same
+        // name by resolving the body's (earlier-added) binding first.
+        if kind == js.ast.BindKind.Arguments && p.bindings[h.to_u64()].kind == js.ast.BindKind.Var {
+            p.bindings[h.to_u64()].kind = kind
+            p.binds[h.to_u64()].lo = 0
+            return true
+        }
+        let lo = p.binds[h.to_u64()].lo
+        if lo <= first { return false }
+        let r = used
+        while r != NIL && r >= lo { r = p.refs[r.to_u64()].binding }
+        if r == NIL || r < first { return false }
+        add_binding(mut p, at, name, kind, 0)
+        return true
+    }
+    add_binding(mut p, at, name, kind, 0)
+    true
+}
+
+/// Everything still unclaimed belongs to no one here.
+priv fn release_globals(mut p: Parser) fails { Bad } {
+    let dynamic = p.goal == js.ast.Goal.Eval && p.options.direct
+    for n in 0..p.names.info.len() {
+        let r = p.names.info[n].pending
+        if r == NIL { continue }
+        if is_private_name(p, n.to_u32()) {
+            if !dynamic || !p.options.private_names.contains(name_text(p, n.to_u32())) {
+                fail undeclared_private(mut p, n.to_u32(), r)
+            }
+        }
+        while r != NIL {
+            let next = p.refs[r.to_u64()].binding
+            p.refs[r.to_u64()].binding = NIL
+            p.refs[r.to_u64()].scope &= 0x7FFF_FFFF
+            r = next
+        }
+    }
+}
+
+priv fn is_private_name(p: Parser, name: u32) -> bool {
+    // Only a private name is ever used as one, but `"#x"` as a string shares its index, and has no
+    // refs. So text is enough.
+    (p.names.info[name.to_u64()].word & 0xFF) == '#'
+}
+
+@cold
+priv fn undeclared_private(mut p: Parser, name: u32, r: u32) -> Bad {
+    let text = name_text(p, name)
+    // The oldest use reads best.
+    let oldest = r
+    while p.refs[oldest.to_u64()].binding != NIL { oldest = p.refs[oldest.to_u64()].binding }
+    let pos: u32 = 0
+    for n in p.nodes {
+        if (n.op == js.ast.Op.Private || n.op == js.ast.Op.PrivateIn) && n.c == oldest { pos = n.pos }
+    }
+    fault(mut p, pos, "Private field '$text' must be declared in an enclosing class")
+}

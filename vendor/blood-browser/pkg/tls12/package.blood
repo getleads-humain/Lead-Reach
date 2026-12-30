@@ -1,0 +1,9 @@
+/// UNAUDITED. A TLS client written for blood-browser, for TLS 1.2 and 1.3, that does no I/O. No
+/// cryptographer has reviewed it, nor the primitives in `std.crypto` and `pkg/tls` it stands on.
+Package {
+    name: "tls12"
+    // `tls` declares `.Fs` for reading the system trust store. Nothing here names a host service.
+    caps: [.Fs]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random]
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

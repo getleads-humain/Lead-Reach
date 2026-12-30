@@ -1,0 +1,24 @@
+namespace layout
+
+test "inline-block around a flex label propagates its leading or shared baseline" {
+    for mode in 0..5 {
+        let p = page()
+        let root = add(mut p,0,style(.Block))
+        let wrapper = add(mut p,root,style(.InlineBlock))
+        let s = style(.Flex)
+        s.align_items = .Center
+        s.width = px(80.0)
+        if mode == 1 { s.flex_direction = .RowReverse }
+        if mode == 2 { s.flex_direction = .Column }
+        if mode == 3 { s.flex_direction = .ColumnReverse }
+        let row = add(mut p,wrapper,move s)
+        let _ = add(mut p,row,sized(20.0,12.0))
+        let icon = sized(20.0,24.0)
+        if mode == 4 { icon.align_self = .Baseline }
+        let _ = add(mut p,row,move icon)
+        let t = solve(p)
+        let a = t.boxes[t.of_node[wrapper]].last_baseline
+        assert a == (if mode == 0 { 18.0 } else if mode == 2 { 12.0 } else { 24.0 })
+        assert a == t.boxes[t.of_node[row]].baseline
+    }
+}

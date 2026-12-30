@@ -1,0 +1,24 @@
+namespace paint.probe
+
+/// Time decoding and shrinking independently of layout, paint and file reads.
+priv fn decode_probe() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    for j in 1..args.len() {
+        let path = args[j]
+        let bytes = std.sys.Fs.read(path) ?? return 3
+        let pic = paint.probe(move bytes)
+        let .Encoded(e) = pic else { return 4 }
+        let times: Vec<u64> = []
+        let sum: u64 = 0
+        for i in 0u64..12 {
+            let start = std.sys.Clock.now()
+            let .Some(b) = e.decode(128.0,96.0) else { return 5 }
+            let elapsed = std.sys.Clock.now() - start
+            if i != 0 { times.push(elapsed) }
+            for x in b.px { sum = sum.wrapping_mul(65599).wrapping_add(x.to_u64()) }
+        }
+        times.sort()
+        std.sys.Stdio.write_out("$path ${e.w}x${e.h} ${times[5]} ns $sum\n") ?? return 6
+    }
+    0
+}

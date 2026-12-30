@@ -1,0 +1,217 @@
+/// `NodeIterator` and `TreeWalker`.
+namespace web
+
+pub struct NodeIterator { root: base.NodeId = base.NO_NODE, at: base.NodeId = base.NO_NODE, before: bool = true, show: u32 = 0, filter: js.Value = js.NULL, active: bool = false }
+pub struct TreeWalker { root: base.NodeId = base.NO_NODE, at: base.NodeId = base.NO_NODE, show: u32 = 0, filter: js.Value = js.NULL, active: bool = false }
+pub fn NodeIterator.trace(o: NodeIterator, mut m: Trace) { m.value(o.filter) }
+pub fn TreeWalker.trace(o: TreeWalker, mut m: Trace) { m.value(o.filter) }
+
+pub fn Document_create_node_iterator(mut rt: js.Runtime, this: base.NodeId, root: base.NodeId, show: u32, filter: js.Value) -> Handle {
+    let h = add_node_iterator(mut rt, NodeIterator { root, at: root, show, filter })
+    rt.host.dom.live_iterators = rt.host.slots.node_iterator.at.len().to_u32()
+    h
+}
+pub fn Document_create_tree_walker(mut rt: js.Runtime, this: base.NodeId, root: base.NodeId, show: u32, filter: js.Value) -> Handle {
+    add_tree_walker(mut rt, TreeWalker { root, at: root, show, filter })
+}
+
+const ACCEPT: u32 = 1
+const REJECT: u32 = 2
+const SKIP: u32 = 3
+
+/// "Filter" without the active flag, which the callers keep: they know where it lives.
+priv fn run_filter(mut rt: js.Runtime, n: base.NodeId, show: u32, filter: js.Value) -> u32 fails { js.Throw } {
+    if show & (1u32 << (Node_node_type(rt.host.doc, n).to_u32() - 1)) == 0 { return SKIP }
+    if filter.is_null() { return ACCEPT }
+    let v = wrap_node(mut rt, n)
+    let r = if rt.is_callable(filter) { rt.call(filter, js.UNDEFINED, [v])? } else {
+        let k = rt.key("acceptNode")
+        rt.invoke(filter, k, [v])?
+    }
+    // As an unsigned short.
+    rt.to_uint32(r)? & 0xFFFF
+}
+
+priv fn busy(mut rt: js.Runtime) -> js.Throw { dom_error(mut rt, "InvalidStateError", "The filter is already running") }
+
+priv fn walk_filter(mut rt: js.Runtime, h: Handle, n: base.NodeId) -> u32 fails { js.Throw } {
+    if rt.host.slots.tree_walker.at[h.ix].active { fail busy(mut rt) }
+    let show = rt.host.slots.tree_walker.at[h.ix].show
+    let f = rt.host.slots.tree_walker.at[h.ix].filter
+    rt.host.slots.tree_walker.at[h.ix].active = true
+    let r = try run_filter(mut rt, n, show, f)
+    rt.host.slots.tree_walker.at[h.ix].active = false
+    r?
+}
+
+// Iterator
+
+pub fn NodeIterator_root(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.slots.node_iterator.at[this.ix].root }
+pub fn NodeIterator_reference_node(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.slots.node_iterator.at[this.ix].at }
+pub fn NodeIterator_pointer_before_reference_node(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.node_iterator.at[this.ix].before }
+pub fn NodeIterator_what_to_show(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.node_iterator.at[this.ix].show }
+pub fn NodeIterator_filter(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.node_iterator.at[this.ix].filter }
+pub fn NodeIterator_detach(this: Handle) {}
+
+/// The node before `n` in tree order inside `root`; none at `root`.
+priv fn previous_in(d: dom.Document, n: base.NodeId, root: base.NodeId) -> base.NodeId {
+    if n == root { return base.NO_NODE }
+    let p = d.nodes[n.ix].prev
+    if p.is_none() { return d.nodes[n.ix].parent }
+    deepest_last(d, p)
+}
+priv fn deepest_last(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let p = n
+    while d.nodes[p.ix].last.is_some() { p = d.nodes[p.ix].last }
+    p
+}
+
+priv fn traverse(mut rt: js.Runtime, h: Handle, forward: bool) -> base.NodeId fails { js.Throw } {
+    let s = rt.host.slots.node_iterator.at[h.ix].clone()
+    if s.active { fail busy(mut rt) }
+    let n = s.at
+    let before = s.before
+    loop {
+        if before == forward { before = !forward } else {
+            n = if forward { rt.host.doc.next_in(n, s.root) } else { previous_in(rt.host.doc, n, s.root) }
+            if n.is_none() { return n }
+        }
+        rt.host.slots.node_iterator.at[h.ix].active = true
+        let r = try run_filter(mut rt, n, s.show, s.filter)
+        rt.host.slots.node_iterator.at[h.ix].active = false
+        if r? == ACCEPT { break }
+    }
+    rt.host.slots.node_iterator.at[h.ix].at = n
+    rt.host.slots.node_iterator.at[h.ix].before = before
+    n
+}
+pub fn NodeIterator_next_node(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } { traverse(mut rt, this, true)? }
+pub fn NodeIterator_previous_node(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } { traverse(mut rt, this, false)? }
+
+/// `n` is about to be removed: iterators whose reference is in it step out of it.
+priv fn iterators_removing(mut rt: js.Runtime, n: base.NodeId) {
+    for i in 0..rt.host.slots.node_iterator.at.len() {
+        let it = rt.host.slots.node_iterator.at[i].clone()
+        let d: view dom.Document = rt.host.doc
+        if it.root.is_none() || !d.is_inclusive_ancestor(n, it.at) || d.is_inclusive_ancestor(n, it.root) { continue }
+        let to = base.NO_NODE
+        let before = it.before
+        if before {
+            to = d.next_skipping(n, it.root)
+            if to.is_none() { before = false }
+        }
+        if to.is_none() {
+            let p = d.nodes[n.ix].prev
+            to = if p.is_none() { d.nodes[n.ix].parent } else { deepest_last(d, p) }
+        }
+        rt.host.slots.node_iterator.at[i].at = to
+        rt.host.slots.node_iterator.at[i].before = before
+    }
+}
+
+// Walker
+
+pub fn TreeWalker_root(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.slots.tree_walker.at[this.ix].root }
+pub fn TreeWalker_what_to_show(rt: js.Runtime, this: Handle) -> u32 { rt.host.slots.tree_walker.at[this.ix].show }
+pub fn TreeWalker_filter(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.tree_walker.at[this.ix].filter }
+pub fn TreeWalker_current_node(rt: js.Runtime, this: Handle) -> base.NodeId { rt.host.slots.tree_walker.at[this.ix].at }
+pub fn TreeWalker_set_current_node(mut rt: js.Runtime, this: Handle, n: base.NodeId) { rt.host.slots.tree_walker.at[this.ix].at = n }
+
+priv fn walked(mut rt: js.Runtime, h: Handle, n: base.NodeId) -> base.NodeId {
+    rt.host.slots.tree_walker.at[h.ix].at = n
+    n
+}
+
+pub fn TreeWalker_parent_node(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } {
+    let root = TreeWalker_root(rt, this)
+    let n = TreeWalker_current_node(rt, this)
+    while n.is_some() && n != root {
+        n = rt.host.doc.nodes[n.ix].parent
+        if n.is_some() && walk_filter(mut rt, this, n)? == ACCEPT { return walked(mut rt, this, n) }
+    }
+    base.NO_NODE
+}
+
+priv fn walk_children(mut rt: js.Runtime, this: Handle, first: bool) -> base.NodeId fails { js.Throw } {
+    let root = TreeWalker_root(rt, this)
+    let start = TreeWalker_current_node(rt, this)
+    let n = if first { rt.host.doc.nodes[start.ix].first } else { rt.host.doc.nodes[start.ix].last }
+    while n.is_some() {
+        let r = walk_filter(mut rt, this, n)?
+        if r == ACCEPT { return walked(mut rt, this, n) }
+        if r == SKIP {
+            let c = if first { rt.host.doc.nodes[n.ix].first } else { rt.host.doc.nodes[n.ix].last }
+            if c.is_some() { n = c; continue }
+        }
+        while n.is_some() {
+            let s = if first { rt.host.doc.nodes[n.ix].next } else { rt.host.doc.nodes[n.ix].prev }
+            if s.is_some() { n = s; break }
+            let p = rt.host.doc.nodes[n.ix].parent
+            if p.is_none() || p == root || p == start { return base.NO_NODE }
+            n = p
+        }
+    }
+    n
+}
+pub fn TreeWalker_first_child(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } { walk_children(mut rt, this, true)? }
+pub fn TreeWalker_last_child(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } { walk_children(mut rt, this, false)? }
+
+priv fn walk_siblings(mut rt: js.Runtime, this: Handle, next: bool) -> base.NodeId fails { js.Throw } {
+    let root = TreeWalker_root(rt, this)
+    let n = TreeWalker_current_node(rt, this)
+    if n == root { return base.NO_NODE }
+    loop {
+        let s = if next { rt.host.doc.nodes[n.ix].next } else { rt.host.doc.nodes[n.ix].prev }
+        while s.is_some() {
+            n = s
+            let r = walk_filter(mut rt, this, n)?
+            if r == ACCEPT { return walked(mut rt, this, n) }
+            s = if next { rt.host.doc.nodes[n.ix].first } else { rt.host.doc.nodes[n.ix].last }
+            if r == REJECT || s.is_none() { s = if next { rt.host.doc.nodes[n.ix].next } else { rt.host.doc.nodes[n.ix].prev } }
+        }
+        n = rt.host.doc.nodes[n.ix].parent
+        if n.is_none() || n == root { return base.NO_NODE }
+        if walk_filter(mut rt, this, n)? == ACCEPT { return base.NO_NODE }
+    }
+}
+pub fn TreeWalker_next_sibling(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } { walk_siblings(mut rt, this, true)? }
+pub fn TreeWalker_previous_sibling(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } { walk_siblings(mut rt, this, false)? }
+
+pub fn TreeWalker_previous_node(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } {
+    let root = TreeWalker_root(rt, this)
+    let n = TreeWalker_current_node(rt, this)
+    while n != root {
+        let s = rt.host.doc.nodes[n.ix].prev
+        while s.is_some() {
+            n = s
+            let r = walk_filter(mut rt, this, n)?
+            while r != REJECT && rt.host.doc.nodes[n.ix].last.is_some() {
+                n = rt.host.doc.nodes[n.ix].last
+                r = walk_filter(mut rt, this, n)?
+            }
+            if r == ACCEPT { return walked(mut rt, this, n) }
+            s = rt.host.doc.nodes[n.ix].prev
+        }
+        if n == root || rt.host.doc.nodes[n.ix].parent.is_none() { return base.NO_NODE }
+        n = rt.host.doc.nodes[n.ix].parent
+        if walk_filter(mut rt, this, n)? == ACCEPT { return walked(mut rt, this, n) }
+    }
+    base.NO_NODE
+}
+
+pub fn TreeWalker_next_node(mut rt: js.Runtime, this: Handle) -> base.NodeId fails { js.Throw } {
+    let root = TreeWalker_root(rt, this)
+    let n = TreeWalker_current_node(rt, this)
+    let r = ACCEPT
+    loop {
+        while r != REJECT && rt.host.doc.nodes[n.ix].first.is_some() {
+            n = rt.host.doc.nodes[n.ix].first
+            r = walk_filter(mut rt, this, n)?
+            if r == ACCEPT { return walked(mut rt, this, n) }
+        }
+        n = rt.host.doc.next_skipping(n, root)
+        if n.is_none() { return n }
+        r = walk_filter(mut rt, this, n)?
+        if r == ACCEPT { return walked(mut rt, this, n) }
+    }
+}

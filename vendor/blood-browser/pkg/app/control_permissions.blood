@@ -1,0 +1,53 @@
+namespace app
+
+/// WebDriver uses the same simulated grants as CDP, never system permissions.
+priv fn driver_grant(mut f: Front, d: u64, v: std.json.Value, bidi: bool) -> str needs { std.sys.Poll, Sys } fails { DriverError } {
+    let descriptor = j_at(v,"descriptor")
+    let name = wd_string(descriptor,"name")?
+    let state = wd_string(v,"state")?
+    if !(state is "granted" | "denied" | "prompt") || name == "" { fail invalid_arg("Invalid permission or state") }
+    let ctx = f.drivers[d].contexts[0].clone()
+    let origin: str = ""
+    if bidi {
+        origin = wd_string(v,"origin")?
+        if v.get_view("userContext").is_some() {
+            let user = wd_string(v,"userContext")?
+            if user != "default" { ctx = user }
+            if !f.drivers[d].contexts.contains(ctx) { fail wd_error("no such user context",ctx) }
+        }
+    } else {
+        let t = driver_target(f,d,f.drivers[d].current)?
+        ctx = f.targets[t].ctx.clone()
+        origin = origin_of(f.targets[t].url)
+    }
+    if !web.known_permission(name) { fail invalid_arg("Unknown permission $name") }
+    if (try std.url.parse(origin)).is_err() || origin == "://" {
+        if bidi { return "{}" }
+        fail invalid_arg("Expected a non-opaque origin")
+    }
+    let c = find_context(f,ctx) ?? fail invalid_session()
+    let json = "{\"origin\":${q(origin)},\"permission\":${descriptor.encode()},\"setting\":${q(state)}}"
+    let opts = std.json.Value.parse(json) ?? fail invalid_arg("Invalid descriptor")
+    apply_grants(mut f,c,"Browser.setPermission",opts) catch { e => fail invalid_arg(e.message) }
+    if bidi { "{}" } else { "null" }
+}
+
+/// Report a file chooser using its node's shared ID, never a path. Resolving
+/// files is a separate command subject to the listener's file policy.
+priv fn file_dialogs(mut c: Cdp, mut p: web.Page) {
+    if c.driver.session == 0 { return }
+    let choices: Vec<(u32,base.NodeId,bool)> = []
+    for event in p.host.tools.events {
+        if event is .Chooser { doc,node,many } { choices.push((doc,node,many)) }
+    }
+    for choice in choices {
+        let frame = c.frame_of_doc(choice.0)
+        if c.frames[frame].doc != choice.0 { continue }
+        let h = p.open_heap(choice.0) ?? continue
+        let key = hold_node(mut c,mut p.runtimes[h.ix],frame,choice.1) ?? ""
+        p.close_heap(h)
+        if key == "" { continue }
+        let data = "{\"context\":${q(c.frames[frame].id)},\"multiple\":${choice.2},\"element\":{\"sharedId\":${q(key)}}}"
+        c.emit_to(c.driver.session,"Driver.chooser",data)
+    }
+}

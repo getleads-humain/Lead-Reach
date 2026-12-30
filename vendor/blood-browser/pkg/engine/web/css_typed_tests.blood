@@ -1,0 +1,29 @@
+namespace web
+
+test "Typed OM: maps read, write and append with value objects" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>#a{height:calc(1px + 10%)}</style><div id=a style='width:10px;transition-duration:1s,2s;transform:translate(1px, 2px) matrix(1, 2, 3, 4, 5, 6)'></div>")
+    assert run(mut rt, "var m=a.attributeStyleMap, c=a.computedStyleMap(); [m===a.attributeStyleMap, m.get('width') instanceof CSSUnitValue, m.get('width').value, m.get('width').unit, m.size].join()") == "true,true,10,px,3"
+    assert run(mut rt, "m.set('width', CSS.percent(50)); a.style.width") == "50%"
+    assert run(mut rt, "m.set('width', CSS.px(-5)); a.style.width") == "calc(-5px)"
+    assert run(mut rt, "m.append('transition-duration', CSS.s(3)); m.getAll('transition-duration').join()") == "1s,2s,3s"
+    assert run(mut rt, "[...m.get('transform')].map(f=>f.constructor.name+' '+f.is2D).join()+' '+m.get('transform').toMatrix()") == "CSSTranslate true,CSSMatrixComponent true matrix(1, 2, 3, 4, 6, 8)"
+    assert run(mut rt, "c.get('height')+' '+c.get('height').constructor.name+' '+c.get('display').value") == "calc(10% + 1px) CSSMathSum block"
+    assert run(mut rt, "m.set('color', new CSSUnparsedValue(['var(--x)'])); m.get('color')[0].variable+a.style.color") == "--xvar(--x)"
+    assert run(mut rt, "m.delete('color'); m.has('color')+[...m.keys()].join()") == "falsewidth,transition-duration,transform"
+    for bad in ["m.set('width', CSS.deg(1))", "m.set('width', CSS.number(0))", "m.set('lemon', '1')", "m.set('margin', CSS.px(1))", "m.set('width', '1px', '2px')", "m.append('width', '1px')", "m.get('lemon')"] {
+        assert run(mut rt, "try { $bad; 'took it' } catch (e) { e.name }") == "TypeError"
+    }
+}
+
+test "Typed OM: objects that hold each other many times stay bounded" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    assert run(mut rt, "var x=CSS.px(1), n=0; try { for (;; n++) x=new CSSMathMin(x, CSS.em(1), x) } catch (e) { e.name + (n < 20) }") == "RangeErrortrue"
+    assert run(mut rt, "x=CSS.px(1); n=0; try { for (;; n++) x=new CSSMathNegate(x) } catch (e) { e.name + (n < 100) }") == "RangeErrortrue"
+    assert run(mut rt, "x=CSS.px(1).add(CSS.em(1)); n=0; try { for (;; n++) x=x.add(x) } catch (e) { e.name + (n < 20) }") == "RangeErrortrue"
+    // An unparsed value inside its own fallback, several times over.
+    assert run(mut rt, "var u=new CSSUnparsedValue(['a']), r=new CSSVariableReferenceValue('--x', u); for (let i=1; i<9; i++) u[i]=r; String(u).length > 0") == "true"
+}

@@ -1,0 +1,76 @@
+namespace uniconf
+
+/// All 20 equalities of each row, plus every other scalar outside Part 1.
+pub fn norm_test(mut t: Tally, file: str) needs { std.sys.Stdio } {
+    let covered = Vec.zeroed_u8(0x110000)
+    let part1 = false
+    for line in file.lines() {
+        let s = body(line)
+        if s.len() == 0 { continue }
+        if s.starts_with("@") {
+            part1 = s == "@Part1"
+            continue
+        }
+        let f = s.split(";")
+        let cols: Vec<str> = []
+        for i in 0..5 { cols.push(text_of(f[i])) }
+        if part1 { covered[hex(f[0]).to_u64()] = 1 }
+        let ok = true
+        for i in 0..5 {
+            let k: u64 = if i <= 2 { 1 } else { 3 }
+            if unorm.nfc(cols[i]) != cols[k] || unorm.nfd(cols[i]) != cols[k + 1]
+                || unorm.nfkc(cols[i]) != cols[3] || unorm.nfkd(cols[i]) != cols[4] { ok = false }
+        }
+        t.check(ok) { => line.clone() }
+    }
+    for c in 0..0x110000 {
+        if covered[c] == 1 || (c >= 0xD800 && c <= 0xDFFF) { continue }
+        let s = std.text.from_scalar(c.to_u32())
+        t.check(unorm.nfc(s) == s && unorm.nfd(s) == s && unorm.nfkc(s) == s && unorm.nfkd(s) == s) { => "scalar $c" }
+    }
+}
+
+pub fn folding_test(mut t: Tally, file: str) needs { std.sys.Stdio } {
+    for line in file.lines() {
+        let s = body(line)
+        if s.len() == 0 { continue }
+        let f = s.split(";")
+        let c = hex(f[0])
+        let text = std.text.from_scalar(c)
+        let want = text_of(f[2])
+        let status = f[1].trim()
+        let ok = true
+        if status == "C" || status == "S" { ok = std.text.from_scalar(unorm.simple_fold(c)) == want }
+        if status == "C" || status == "F" { ok = ok && unorm.case_fold(text) == want }
+        if status == "T" { ok = unorm.case_fold_turkic(text) == want }
+        t.check(ok) { => line.clone() }
+    }
+}
+
+/// Simple mappings, overridden by the unconditional entries of SpecialCasing.
+pub fn casing_test(mut t: Tally, data: str, special: str) needs { std.sys.Stdio } {
+    let mapped = Vec.zeroed_u8(0x110000)
+    for line in special.lines() {
+        let s = body(line)
+        if s.len() == 0 { continue }
+        let f = s.split(";")
+        if f[4].trim().len() != 0 { continue }
+        let c = hex(f[0])
+        mapped[c.to_u64()] = 1
+        let x = std.text.from_scalar(c)
+        t.check(unorm.lower(x) == text_of(f[1]) && unorm.title(x, "") == text_of(f[2])
+            && unorm.upper(x) == text_of(f[3])) { => line.clone() }
+    }
+    for line in data.lines() {
+        if line.len() == 0 { continue }
+        let f = line.split(";")
+        let c = hex(f[0])
+        if mapped[c.to_u64()] != 0 || (c >= 0xD800 && c <= 0xDFFF) { continue }
+        let x = std.text.from_scalar(c)
+        let upper = if f[12].len() == 0 { c } else { hex(f[12]) }
+        let lower = if f[13].len() == 0 { c } else { hex(f[13]) }
+        let title = if f[14].len() == 0 { upper } else { hex(f[14]) }
+        t.check(unorm.lower(x) == std.text.from_scalar(lower) && unorm.upper(x) == std.text.from_scalar(upper)
+            && unorm.title(x, "") == std.text.from_scalar(title)) { => line.clone() }
+    }
+}

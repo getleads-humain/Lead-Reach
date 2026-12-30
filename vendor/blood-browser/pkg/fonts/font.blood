@@ -1,0 +1,392 @@
+/// One parsed font: where its tables are, characters to glyphs, advances and metrics.
+namespace fonts
+
+@derive(Copy)
+priv struct Tables {
+    cmap: Tab = Tab {}, head: Tab = Tab {}, hhea: Tab = Tab {}, hmtx: Tab = Tab {}, maxp: Tab = Tab {}
+    os2: Tab = Tab {}, name: Tab = Tab {}, post: Tab = Tab {}, loca: Tab = Tab {}, glyf: Tab = Tab {}
+    cff: Tab = Tab {}, cff2: Tab = Tab {}, kern: Tab = Tab {}, gsub: Tab = Tab {}, gpos: Tab = Tab {}
+    gdef: Tab = Tab {}, fvar: Tab = Tab {}, avar: Tab = Tab {}, gvar: Tab = Tab {}, hvar: Tab = Tab {}
+    mvar: Tab = Tab {}, colr: Tab = Tab {}, cpal: Tab = Tab {}, cbdt: Tab = Tab {}, cblc: Tab = Tab {}
+    sbix: Tab = Tab {}, svg: Tab = Tab {}
+    color_flags: u32 = 0
+}
+
+/// Raw vertical metrics in font units, `y` up, before any rounding.
+@derive(Copy, Eq, Show, bind.Pack)
+priv struct UnitMetrics {
+    ascent: i32 = 0, descent: i32 = 0, line_gap: i32 = 0, x_height: i32 = 0, cap_height: i32 = 0
+    underline_pos: i32 = 0, underline_size: i32 = 0, strike_pos: i32 = 0, strike_size: i32 = 0
+}
+
+/// A parsed face. The bytes stay in the file; every function that needs them takes them as `d`.
+priv struct Font {
+    /// False until the bytes have been seen, or when they're not a usable font.
+    ok: bool = false
+    tabs: Tables = Tables {}
+    upem: u32 = 1000
+    n_glyphs: u32 = 0
+    n_hm: u32 = 0
+    loca_long: bool = false
+    cmap_at: u64 = 0
+    cmap_fmt: u32 = 0
+    /// A (3,0) symbol map: characters below U+0100 live at U+F000.
+    symbol: bool = false
+    /// Format 14 subtable, for variation selectors. 0 when there is none.
+    uvs_at: u64 = 0
+    /// Glyphs of U+0000 to U+00FF.
+    latin: Vec<u16> = []
+    um: UnitMetrics = UnitMetrics {}
+    /// `read_classes`, filled when the face is first shaped.
+    classes: Vec<u16> = []
+    shapeable: bool = false
+    norm: Vec<f32> = []
+    varied: bool = false
+    /// Precomputed region scalars for HVAR and GDEF ItemVariationStores.
+    hvar_scalars: Vec<f32> = []
+    gdef_scalars: Vec<f32> = []
+}
+
+/// Offsets of the fonts in a file: several for a collection, none for something else.
+priv fn font_offsets(d: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let sig = rd32(d, 0)
+    if sig == 0x74746366 {
+        let n = rd32(d, 8).to_u64()
+        for i in 0..(if n > 256 { 256 } else { n }) {
+            let at = off32(d, 12 + i * 4)
+            if at > 0 && at < d.len() && !out.contains(at) { out.push(at) }
+        }
+    } else if sig == 0x00010000 || sig == 0x4F54544F || sig == 0x74727565 {
+        out.push(0)
+    }
+    out
+}
+
+/// A sampled file keeps its directory at the front and skips a range of
+/// bytes before the tail. Only whole tables have a usable offset.
+@derive(Copy)
+priv struct IndexGap { head: u64 = 0, skipped: u64 = 0 }
+
+priv fn IndexGap.offset(g: IndexGap, at: u64, size: u64) -> Option<u64> {
+    if g.skipped == 0 || at + size <= g.head { return .Some(at) }
+    if at < g.head + g.skipped { return .None }
+    .Some(at - g.skipped)
+}
+
+priv fn read_tables(d: [u8], base: u64, gap: IndexGap = IndexGap {}) -> Tables {
+    let t = Tables {}
+    let n = std.num.min(off16(d, base + 4), 4096)
+    let resource = base >= 4 && rd32(d, 0) != tag4("ttcf")
+    let origin: u64 = if resource { base } else { 0 }
+    let len = if resource { std.num.min(d.len(), base + off32(d, base - 4)) } else { d.len() }
+    for i in 0..n {
+        let r = base + 12 + i * 16
+        let size = off32(d, r + 12)
+        // The presence of colour glyphs is index metadata, even on a prefix
+        // read that deliberately omits the (often huge) bitmap payload.
+        if size != 0 {
+            match rd32(d, r) {
+                0x434F4C52 | 0x73626978 | 0x53564720 => { t.color_flags |= 1 }
+                0x43424454 => { t.color_flags |= 2 }
+                0x43424C43 => { t.color_flags |= 4 }
+                _ => {}
+            }
+        }
+        let .Some(at) = gap.offset(origin + off32(d, r + 8), size) else { continue }
+        if at >= len { continue }
+        let tab = Tab { at, len: if size > len - at { len - at } else { size } }
+        match rd32(d, r) {
+            0x636D6170 => { t.cmap = tab }
+            0x68656164 => { t.head = tab }
+            0x68686561 => { t.hhea = tab }
+            0x686D7478 => { t.hmtx = tab }
+            0x6D617870 => { t.maxp = tab }
+            0x4F532F32 => { t.os2 = tab }
+            0x6E616D65 => { t.name = tab }
+            0x706F7374 => { t.post = tab }
+            0x6C6F6361 => { t.loca = tab }
+            0x676C7966 => { t.glyf = tab }
+            0x43464620 => { t.cff = tab }
+            0x43464632 => { t.cff2 = tab }
+            0x6B65726E => { t.kern = tab }
+            0x47535542 => { t.gsub = tab }
+            0x47504F53 => { t.gpos = tab }
+            0x47444546 => { t.gdef = tab }
+            0x66766172 => { t.fvar = tab }
+            0x61766172 => { t.avar = tab }
+            0x67766172 => { t.gvar = tab }
+            0x48564152 => { t.hvar = tab }
+            0x4D564152 => { t.mvar = tab }
+            0x434F4C52 => { t.colr = tab }
+            0x4350414C => { t.cpal = tab }
+            0x43424454 => { t.cbdt = tab }
+            0x43424C43 => { t.cblc = tab }
+            0x73626978 => { t.sbix = tab }
+            0x53564720 => { t.svg = tab }
+            _ => {}
+        }
+    }
+    t
+}
+
+/// Header and cmap selection only. Indexing never has to build glyph caches.
+priv fn font_header(d: [u8], base: u64, gap: IndexGap = IndexGap {}) -> Font {
+    let f = Font {}
+    let t = read_tables(d, base, gap)
+    f.tabs = t
+    if !has(t.cmap) && !has(t.head) { return f }
+    let upem = if has(t.head) { rd16(d, t.head.at + 18) } else { 1000 }
+    f.upem = if upem == 0 { 1000 } else { upem }
+    f.loca_long = has(t.head) && rd16(d, t.head.at + 50) != 0
+    f.n_glyphs = if has(t.maxp) { rd16(d, t.maxp.at + 4) } else { 0 }
+    f.n_hm = if has(t.hhea) { rd16(d, t.hhea.at + 34) } else { 0 }
+    let fits = (t.hmtx.len / 4).to_u32()
+    if f.n_hm > fits { f.n_hm = fits }
+    pick_cmap(d, mut f)
+    f.um = unit_metrics(d, t, f.upem)
+    f.ok = f.n_glyphs > 0
+    f
+}
+
+priv fn open_font(d: [u8], base: u64) -> Font {
+    let f = font_header(d, base)
+    if !f.ok { return f }
+    f.latin = Vec.with_capacity<u16>(256)
+    for c in 0..256 {
+        let g = cmap_lookup(d, f, c.to_u32())
+        f.latin.push(g.to_u16())
+    }
+    f
+}
+
+priv fn pick_cmap(d: [u8], mut f: Font) {
+    let c = f.tabs.cmap
+    if !has(c) { return }
+    let n = std.num.min(off16(d, c.at + 2), 1024)
+    let best: u32 = 0
+    for i in 0..n {
+        let r = c.at + 4 + i * 8
+        let plat = rd16(d, r)
+        let enc = rd16(d, r + 2)
+        let at = c.at + off32(d, r + 4)
+        let fmt = rd16(d, at)
+        if fmt == 14 {
+            if plat == 0 && enc == 5 { f.uvs_at = at }
+            continue
+        }
+        if !(fmt == 0 || fmt == 2 || fmt == 4 || fmt == 6 || fmt == 10 || fmt == 12 || fmt == 13) { continue }
+        let score: u32 = if plat == 3 && enc == 10 { 9 } else if plat == 0 && (enc == 4 || enc == 6) { 8 }
+            else if plat == 3 && enc == 1 { 7 } else if plat == 0 && enc < 4 { 6 } else if plat == 3 && enc == 0 { 5 }
+            else if plat == 1 && enc == 0 { 1 } else { 0 }
+        if score > best {
+            best = score
+            f.cmap_at = at
+            f.cmap_fmt = fmt
+            f.symbol = score == 5
+        }
+    }
+    if best == 0 { f.cmap_at = 0 }
+}
+
+/// The glyph for a character, 0 when the font has none.
+priv fn glyph_for(d: [u8], f: Font, c: u32) -> u32 {
+    if c < 256 && f.latin.len() == 256 { return f.latin[c.to_u64()].to_u32() }
+    cmap_lookup(d, f, c)
+}
+
+priv fn cmap_lookup(d: [u8], f: Font, c: u32) -> u32 {
+    if f.cmap_at == 0 { return 0 }
+    let g = cmap_raw(d, f.cmap_at, f.cmap_fmt, c)
+    let g = if g == 0 && f.symbol && c < 0x100 { cmap_raw(d, f.cmap_at, f.cmap_fmt, c + 0xF000) } else { g }
+    if g < f.n_glyphs { g } else { 0 }
+}
+
+priv fn cmap_raw(d: [u8], at: u64, fmt: u32, c: u32) -> u32 {
+    if fmt == 4 {
+        if c > 0xFFFF { return 0 }
+        let sx2 = off16(d, at + 6) & 0xFFFE
+        let ends = at + 14
+        // First segment whose end is at or after `c`.
+        let lo: u64 = 0
+        let hi: u64 = sx2 / 2
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if rd16(d, ends + mid * 2) < c { lo = mid + 1 } else { hi = mid }
+        }
+        if lo * 2 >= sx2 { return 0 }
+        let start = rd16(d, ends + 2 + sx2 + lo * 2)
+        if c < start { return 0 }
+        let delta = rd16(d, ends + 2 + sx2 * 2 + lo * 2)
+        let ro_at = ends + 2 + sx2 * 3 + lo * 2
+        let ro = off16(d, ro_at)
+        if ro == 0 || ro == 0xFFFF { return (c + delta) & 0xFFFF }
+        let g = rd16(d, ro_at + ro + (c - start).to_u64() * 2)
+        return if g == 0 { 0 } else { (g + delta) & 0xFFFF }
+    }
+    if fmt == 12 || fmt == 13 {
+        let lo: u64 = 0
+        let hi = off32(d, at + 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let r = at + 16 + mid * 12
+            let start = rd32(d, r)
+            if c < start { hi = mid } else if c > rd32(d, r + 4) { lo = mid + 1 } else {
+                let g = rd32(d, r + 8)
+                return if fmt == 13 { g } else { g.wrapping_add(c - start) }
+            }
+        }
+        return 0
+    }
+    if fmt == 0 { return if c < 256 { rd8(d, at + 6 + c.to_u64()) } else { 0 } }
+    if fmt == 6 {
+        let first = rd16(d, at + 6)
+        if c < first || c - first >= rd16(d, at + 8) { return 0 }
+        return rd16(d, at + 10 + (c - first).to_u64() * 2)
+    }
+    if fmt == 10 {
+        let first = rd32(d, at + 12)
+        if c < first || c - first >= rd32(d, at + 16) { return 0 }
+        return rd16(d, at + 20 + (c - first).to_u64() * 2)
+    }
+    if fmt == 2 {
+        if c > 0xFFFF { return 0 }
+        let key = off16(d, at + 6 + (c >> 8).to_u64() * 2)
+        if c < 256 && key != 0 { return 0 }
+        let r = at + 518 + key
+        let low = c & 0xFF
+        let first = rd16(d, r)
+        if low < first || low - first >= rd16(d, r + 2) { return 0 }
+        let g = rd16(d, r + 6 + off16(d, r + 6) + (low - first).to_u64() * 2)
+        return if g == 0 { 0 } else { (g + rd16(d, r + 4)) & 0xFFFF }
+    }
+    0
+}
+
+/// Glyph of `c` followed by variation selector `vs`. `None` when the font says nothing about the
+/// pair; the default glyph when it says the pair is the plain character.
+priv fn glyph_for_variant(d: [u8], f: Font, c: u32, vs: u32) -> Option<u32> {
+    if f.uvs_at == 0 { return .None }
+    let lo: u64 = 0
+    let hi = off32(d, f.uvs_at + 6)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = f.uvs_at + 10 + mid * 11
+        let v = rd24(d, r)
+        if v < vs { lo = mid + 1 } else if v > vs { hi = mid } else {
+            let def = off32(d, r + 3)
+            if def != 0 {
+                let a: u64 = 0
+                let b = off32(d, f.uvs_at + def)
+                while a < b {
+                    let m = (a + b) / 2
+                    let e = f.uvs_at + def + 4 + m * 4
+                    let s = rd24(d, e)
+                    if c < s { b = m } else if c > s + rd8(d, e + 3) { a = m + 1 } else { return .Some(glyph_for(d, f, c)) }
+                }
+            }
+            let non = off32(d, r + 7)
+            if non != 0 {
+                let a: u64 = 0
+                let b = off32(d, f.uvs_at + non)
+                while a < b {
+                    let m = (a + b) / 2
+                    let e = f.uvs_at + non + 4 + m * 5
+                    let s = rd24(d, e)
+                    if c < s { b = m } else if c > s { a = m + 1 } else { return .Some(rd16(d, e + 3)) }
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Advance width in font units, before variations.
+@inline
+priv fn raw_advance(d: [u8], f: Font, g: u32) -> i32 {
+    if f.n_hm == 0 { return if has(f.tabs.hmtx) { 0 } else { f.upem.to_i32() } }
+    let i = if g < f.n_hm { g } else { f.n_hm - 1 }
+    rd16(d, f.tabs.hmtx.at + i.to_u64() * 4).to_i32()
+}
+
+priv fn raw_lsb(d: [u8], f: Font, g: u32) -> i32 {
+    if g < f.n_hm { return rdi16(d, f.tabs.hmtx.at + g.to_u64() * 4 + 2) }
+    let at = f.n_hm.to_u64() * 4 + (g - f.n_hm).to_u64() * 2
+    if at + 2 > f.tabs.hmtx.len { 0 } else { rdi16(d, f.tabs.hmtx.at + at) }
+}
+
+/// Ascent and descent come from the same places FreeType and Skia take them: `hhea`, unless
+/// OS/2 asks for its typographic values or `hhea` is empty. A descent of the wrong sign stands as it is,
+/// so such a font's lines are low, as in Chrome.
+priv fn unit_metrics(d: [u8], t: Tables, upem: u32) -> UnitMetrics {
+    let m = UnitMetrics {}
+    if has(t.hhea) {
+        m.ascent = rdi16(d, t.hhea.at + 4)
+        m.descent = rdi16(d, t.hhea.at + 6)
+        m.line_gap = rdi16(d, t.hhea.at + 8)
+    }
+    let o = t.os2
+    if has(o) {
+        let version = rd16(d, o.at)
+        let typo = (rd16(d, o.at + 62) & 0x80) != 0
+        if typo || (m.ascent == 0 && m.descent == 0) {
+            let a = rdi16(d, o.at + 68)
+            let b = rdi16(d, o.at + 70)
+            if a != 0 || b != 0 {
+                m.ascent = a
+                m.descent = b
+                m.line_gap = rdi16(d, o.at + 72)
+            } else {
+                m.ascent = rd16(d, o.at + 74).to_i32()
+                m.descent = 0 - rd16(d, o.at + 76).to_i32()
+            }
+        }
+        if version >= 2 && o.len >= 90 {
+            m.x_height = rdi16(d, o.at + 86)
+            m.cap_height = rdi16(d, o.at + 88)
+        }
+        m.strike_size = rdi16(d, o.at + 26)
+        m.strike_pos = rdi16(d, o.at + 28)
+    }
+    if has(t.post) {
+        m.underline_pos = rdi16(d, t.post.at + 8)
+        m.underline_size = rdi16(d, t.post.at + 10)
+    }
+    if m.ascent == 0 && m.descent == 0 {
+        m.ascent = (upem * 4 / 5).to_i32()
+        m.descent = 0 - (upem / 5).to_i32()
+    }
+    m
+}
+
+/// Tables needed by the index may come after the outlines. For a partial read
+/// return false until all the metadata is present, rather than poisoning the
+/// path cache with incomplete names, coverage or collection directories.
+priv fn index_prefix(d: [u8], gap: IndexGap) -> bool {
+    let head = if gap.skipped == 0 { d.len() } else { gap.head }
+    if head < 12 { return false }
+    if rd32(d, 0) == tag4("ttcf") {
+        let n = off32(d, 8)
+        if n > 256 || 12 + 4 * n > head { return false }
+        for i in 0..n { if off32(d, 12 + i * 4) + 12 > head { return false } }
+    }
+    let offsets = font_offsets(d)
+    if offsets.is_empty() { return false }
+    for at in offsets {
+        let n = off16(d, at + 4)
+        if n > 4096 || at + 12 + n * 16 > head { return false }
+        for i in 0..n {
+            let r = at + 12 + i * 16
+            match rd32(d, r) {
+                0x68656164 | 0x68686561 | 0x6D617870 | 0x6E616D65 | 0x636D6170 | 0x4F532F32 | 0x706F7374 | 0x66766172 => {
+                    let size = off32(d, r + 12)
+                    let .Some(pos) = gap.offset(off32(d, r + 8), size) else { return false }
+                    if pos + size > d.len() { return false }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}

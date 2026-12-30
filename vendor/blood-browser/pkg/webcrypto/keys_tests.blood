@@ -1,0 +1,43 @@
+namespace webcrypto
+
+test "roundtrip DER and verify EC and OKP algorithms" {
+    for name in ["Ed25519", "X25519", "P-256", "P-384", "P-521"] {
+        let a = Key { curve: name.clone(), secret: Vec.filled(curve_size(name), 7) }
+        let b = Key { curve: name.clone(), secret: Vec.filled(curve_size(name), 3) }
+        if name == "P-521" { a.secret[0] = 1; b.secret[0] = 0 }
+        assert validate(mut a) && validate(mut b)
+        let der = encode_der(a)
+        let private = parse_der(name, der, true)?
+        let spki = encode_der(a.public_part())
+        let peer = parse_der(name, spki, false)?
+        assert peer.point == a.point && !peer.is_private() && private.secret == a.secret
+        if name != "X25519" {
+            let sig = sign_curve(a, "SHA-256", "abc")?
+            assert verify_curve(peer, "SHA-256", "abc", sig)
+            assert !verify_curve(peer, "SHA-256", "abcd", sig)
+        }
+        if name != "Ed25519" {
+            let x = agreement(private,b.public_part())?
+            let y = agreement(b,peer)?
+            assert x == y && x.len() == curve_size(name)
+        }
+        der.push(0)
+        assert (try parse_der(name,der,true)).is_err()
+        assert (try parse_der(name,spki,true)).is_err()
+    }
+}
+
+test "SEC1 compressed keys normalize to the uncompressed encoding" {
+    for name in ["P-256","P-384","P-521"] {
+        let n = curve_size(name)
+        let secret: Vec<u8> = Vec.filled(n,1)
+        let point = public_point(name,secret)?
+        let encoded = point.slice(0,n+1)
+        encoded[0] = 2 | (point[n*2] & 1)
+        let k = Key { curve: name.clone(), point: move encoded }
+        assert validate(mut k) && k.point == point
+        k.point = Vec.filled(n+1,255)
+        k.point[0] = 2
+        assert !validate(mut k)
+    }
+}

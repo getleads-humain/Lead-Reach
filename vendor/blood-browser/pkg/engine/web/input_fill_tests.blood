@@ -1,0 +1,92 @@
+namespace web
+
+priv fn fill_refusal(mut p: Page, selector: str, value: str) -> str {
+    try { p.fill(selector, value)?; "filled" } catch { LoadError { message, .. } => message.clone() }
+}
+
+priv fn check_refusal(mut p: Page, selector: str, checked: bool) -> str {
+    try { p.set_checked(selector, checked)?; "set" } catch { LoadError { message, .. } => message.clone() }
+}
+
+test "fill: replaces what the field holds through the events of typing" {
+    let p = input_page("<input id=x value=coffee>")?
+    defer p.close()
+    input_log(mut p)?
+    p.fill("#x", "ab")?
+    assert p.evaluate("el.value")? == "\"ab\""
+    assert p.evaluate("log")? == "\"focus focusin keydown keypress beforeinput input keyup keydown keypress beforeinput input keyup \""
+    // As after typing, change comes when the field loses the focus.
+    p.press("Tab")?
+    assert p.evaluate("log.endsWith('keydown change blur focusout ')")? == "true"
+    p.fill("#x", "")?
+    assert p.evaluate("el.value")? == "\"\""
+}
+
+test "fill: numbers, several lines and editable elements" {
+    let p = input_page("<input id=x type=number value=5><textarea id=t style='position:absolute;left:10px;top:60px;width:100px;height:40px'>old</textarea><div id=d contenteditable style='position:absolute;left:10px;top:120px;width:200px;height:40px'><b>old</b> text</div>")?
+    defer p.close()
+    p.fill("#x", "-12.5")?
+    assert p.evaluate("x.value")? == "\"-12.5\""
+    assert fill_refusal(mut p, "#x", "ten") == "Expected a number for this field"
+    assert p.evaluate("x.value")? == "\"-12.5\""
+    p.fill("#t", "one\r\ntwo")?
+    assert p.evaluate("t.value==='one\\ntwo'")? == "true"
+    p.fill("#d", "new")?
+    assert p.evaluate("d.textContent")? == "\"new\""
+}
+
+test "fill: a line break doesn't submit the form of a one-line field" {
+    let p = input_page("<form><input id=x></form>")?
+    defer p.close()
+    let _ = p.evaluate("var sent=0;document.addEventListener('submit',e=>{sent++;e.preventDefault()});1")?
+    p.fill("#x", "a\nb")?
+    assert p.evaluate("x.value+sent")? == "\"a b0\""
+}
+
+test "fill: says why an element can't be filled and leaves it alone" {
+    let p = input_page("<input id=x>")?
+    defer p.close()
+    for (markup, why) in [("<input id=x type=date value=2026-01-02>", "Expected a text field, not an input of type date"), ("<input id=x type=checkbox value=on>", "Expected a text field, not an input of type checkbox"), ("<input id=x type=hidden value=a>", "Expected a text field, not an input of type hidden"), ("<input id=x readonly value=a>", "The field is read-only"), ("<select id=x><option>a</select>", "Expected a text field"), ("<div id=x>a</div>", "Expected a text field")] {
+        let _ = p.set_content(markup, "https://events.test/")
+        let _ = p.evaluate("var before=document.body.innerHTML+x.value;1")?
+        assert fill_refusal(mut p, "#x", "b") == why
+        assert p.evaluate("document.body.innerHTML+x.value===before")? == "true"
+    }
+}
+
+test "check: clicks only when the state differs" {
+    let p = input_page("<input type=checkbox id=x>")?
+    defer p.close()
+    input_log(mut p)?
+    p.set_checked("#x", true)?
+    p.set_checked("#x", true)?
+    assert p.evaluate("el.checked+log")? == "\"truepointerover pointerenter mouseover mouseenter pointermove mousemove pointerdown mousedown focus focusin pointerup mouseup click input change \""
+    let _ = p.evaluate("log='';1")?
+    p.set_checked("#x", false)?
+    assert p.evaluate("!el.checked&&log.endsWith('click input change ')")? == "true"
+    // Nothing to do, so it doesn't matter that nobody could click it.
+    let _ = p.evaluate("el.disabled=true;log='';1")?
+    p.set_checked("#x", false)?
+    assert p.evaluate("log")? == "\"\""
+}
+
+test "check: a radio button can't be unchecked, and other elements can't be checked" {
+    let p = input_page("<input type=radio name=r id=x><input type=radio name=r id=y checked><label id=z>text</label>")?
+    defer p.close()
+    p.set_checked("#x", true)?
+    assert p.evaluate("x.checked&&!y.checked")? == "true"
+    let _ = p.evaluate("var clicks=0;document.addEventListener('click',()=>clicks++);1")?
+    p.set_checked("#y", false)?
+    assert check_refusal(mut p, "#x", false) == "A radio button can't be unchecked. Check another one in its group"
+    assert check_refusal(mut p, "#z", true) == "Expected a checkbox or radio button"
+    assert p.evaluate("x.checked&&clicks===0")? == "true"
+}
+
+test "check: a click that leads to another document is no failure" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true, width: 800.0, height: 640.0 })
+    defer p.close()
+    let _ = p.set_content("<input type=checkbox id=x onchange='location.reload()'>", "about:blank")
+    p.wait(.Load, 2000)?
+    p.set_checked("#x", true)?
+    assert p.hops == 1 && !p.html().contains("checkbox")
+}

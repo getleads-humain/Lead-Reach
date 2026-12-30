@@ -1,0 +1,63 @@
+namespace web
+
+test "IDL: every member span addresses a real member in its own area" {
+    let count: u64 = 0
+    for i in 1..IFACES.len() {
+        assert IFACES[i].parent < i
+        for j in IFACES[i].from..IFACES[i].to {
+            let m = member_at(IFACES[i].area, j)
+            assert m.kind == 3 || !m.name.is_empty()
+            if m.kind == 1 && m.get >> 16 == 1 {
+                let k = (m.get & 65535) >> 1
+                assert REFLECTED[k].lo == i && REFLECTED[k].hi >= i
+            }
+            count += 1
+        }
+    }
+    assert count > 500
+    assert CLS_ELEMENT >= CLS_NODE && CLS_ELEMENT_END <= CLS_NODE_END
+    assert CLS_HTML_INPUT_ELEMENT >= CLS_ELEMENT && CLS_HTML_INPUT_ELEMENT <= CLS_ELEMENT_END
+}
+
+test "IDL: freeing an arena slot does not move a live neighbour" {
+    let a: Arena<str> = Arena.new()
+    let x = a.add("first", CLS_EVENT)
+    let y = a.add("second", CLS_EVENT)
+    a.obj[x.ix] = 8
+    a.drop_at(x.ix, "")
+    a.drop_at(x.ix, "")
+    let z = a.add("later", CLS_MOUSE_EVENT)
+    assert x == z && a.at[z.ix] == "later" && a.obj[z.ix] == NO_OBJ
+    assert a.at[y.ix] == "second" && a.cls[z.ix] == CLS_MOUSE_EVENT
+    assert a.add("another", CLS_EVENT) != z
+}
+
+test "reflection: HTML prefix, signed endpoints, enum aliases and URL" {
+    assert web.bind.integer("  +4 px") == .Some(4)
+    assert web.bind.integer("-2147483648") == .Some(std.i32.MIN)
+    assert web.bind.integer("2147483648").is_none()
+    assert web.bind.integer(" - x").is_none()
+    assert web.bind.keyword("m|i|a|:a|b", "", false) == "m"
+    assert web.bind.keyword("m|i|a|:a|b", "", true) == "a"
+    assert web.bind.keyword("m|i|a|:a|b", "B", true) == "b"
+    assert web.bind.keyword("m|i|a|:a|b", " B", true) == "i"
+    let d = dom.Document.new()
+    d.url = "https://example.test/a/b"
+    assert web.bind.resolve_url(d, "../c") == "https://example.test/c"
+    assert node_class(d, d.root) == CLS_HTML_DOCUMENT
+    let plain = d.create_document(dom.DocInfo { content_type: "application/xml" }, dom.F_XML)
+    assert node_class(d, plain) == CLS_DOCUMENT
+    let n = d.create_element("img")
+    assert node_class(d, n) == CLS_HTML_IMAGE_ELEMENT
+}
+
+test "the HTMLDocument prototype is distinct and inherits Document methods" {
+    verify_page("", """
+        let html=doc.implementation.createHTMLDocument();
+        let plain=new Document();
+        J(doc instanceof HTMLDocument,html instanceof HTMLDocument,
+          plain instanceof HTMLDocument,plain instanceof Document,
+          Object.getPrototypeOf(HTMLDocument.prototype)===Document.prototype,
+          typeof HTMLDocument.prototype.createElement)
+        ""","true,true,false,true,true,function")?
+}

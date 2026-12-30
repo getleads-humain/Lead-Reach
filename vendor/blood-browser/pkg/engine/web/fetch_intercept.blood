@@ -1,0 +1,301 @@
+namespace web
+
+/// Only intercept HTTP requests by a controlled client, never the service
+/// worker's own fetches or a synchronous native waiting directly on netio.
+/// Serve navigations from a fresh worker realm after the previous heaps
+/// have been released. No JS runs while the loader is mutating the tree.
+priv fn service_route(mut h:Host, req:net.Request) -> u32 {
+    if h.tools.bypass_service || !h.o.scripts || h.services.registrations.is_empty() || h.platform.realm.worker_cls != 0 ||
+       h.view.sandbox_scripts || h.view.opaque_origin || req.non_replayable ||
+       req.dest is .Worker | .WebSocket || req.dest == .Xhr && !req.stream ||
+       h.services.fetches.len() >= 512 || h.services.work.len() >= 4000 { return NO_SLOT }
+    let nav = req.dest is .Document | .Frame
+    let reg = if nav { scope_match(h,req.url,true) } else { h.services.control.lookup(h.at) ?? NO_SLOT }
+    if reg >= h.services.registrations.len() || h.services.registrations[reg].phase != "activated" { return NO_SLOT }
+    let origin = fetch_origin(req.url)
+    // It answers for its own pages, and for whatever those ask for, wherever that is.
+    if origin == "null" || h.services.registrations[reg].origin != (if nav { origin } else { fetch_origin(h.doc.url) }) { return NO_SLOT }
+    if !service_boot(mut h,reg) { return NO_SLOT }
+    reg
+}
+priv fn service_request(mut h:Host, reg:u32, move req:net.Request) -> net.ReqId {
+    let nav = req.dest is .Document | .Frame
+    let id = service_begin(mut h,reg,move req,false)
+    if nav {
+        h.services.control.insert(h.at,reg)
+        h.view.client = id.raw
+    }
+    id
+}
+
+/// In the control loop the old document stays live until the response head.
+/// The navigation has no loader Pending yet; commit control only when that
+/// new document is installed, not while the old origin is still running.
+pub fn Host.start_control_navigation(mut h:Host,move req:net.Request) -> net.ReqId {
+    let reg = service_route(mut h,req)
+    if reg == NO_SLOT { return h.io.start(move req) }
+    service_begin(mut h,reg,move req,true)
+}
+
+pub fn Host.cancel_control_navigation(mut h:Host,id:u64) {
+    let _ = h.services.fetches.remove(id)
+}
+
+pub fn Host.commit_control_navigation(mut h:Host,id:u64) {
+    h.view.client = id
+    let reg = scope_match(h,h.doc.url,true)
+    if reg != NO_SLOT && !h.view.opaque_origin && h.o.scripts { h.services.control.insert(h.at,reg) }
+}
+
+/// The document of the service worker a request belongs to, its own script's too: those are the worker's, not
+/// the page's, whose request gets what the worker answers. `NO_SLOT`: of a worker that isn't there.
+pub fn Host.service_home(h:Host,id:u64) -> Option<u32> {
+    if h.services.registrations.is_empty() { return .None }
+    let pending = h.loads.get_view(id)?
+    if pending.what is .Bound {api,token} && api == API_SERVICE {
+        return .Some(if token.to_u64() < h.services.registrations.len() { h.services.registrations[token].doc } else { NO_SLOT })
+    }
+    for reg in h.services.registrations { if reg.doc == pending.doc { return .Some(reg.doc) } }
+    .None
+}
+
+priv fn service_begin(mut h:Host,reg:u32,move req:net.Request,external:bool) -> net.ReqId {
+    let id = h.io.fresh_id()
+    let client = h.at
+    let doc = h.services.registrations[reg].doc
+    h.services.fetches.insert(id.raw,ServiceFetch {req:move req,reg,external})
+    service_post(mut h,doc,ServiceJob {reg,op:6,request:id.raw,client})
+    id
+}
+priv fn service_headers(mut rt:js.Runtime, fields:Vec<net.Header>) -> js.Value {
+    let list:Vec<net.Header> = []
+    for field in fields {
+        let n = std.text.ascii_lower_str(field.name)
+        if !(n is "cookie" | "cookie2" | "set-cookie") { header_change(mut list,"",n,field.value,true) }
+    }
+    let h = add_headers(mut rt,Headers {list:move list,guard:"immutable"})
+    wrap_headers(mut rt,h)
+}
+
+priv fn service_fallback(mut rt:js.Runtime, id:u64) {
+    let .Some(f) = rt.host.services.fetches.remove(id) else { return }
+    if !f.external && !rt.host.loads.contains(id) { return }
+    rt.host.io.resume_request(net.ReqId {raw:id},f.req.clone())
+}
+
+priv fn service_fetch_event(mut rt:js.Runtime, reg:u32, id:u64) fails { js.Throw } {
+    let .Some(job) = rt.host.services.fetches.get_view(id) else { return }
+    if rt.host.services.registrations[reg].phase != "activated" || !job.external && !rt.host.loads.contains(id) { service_fallback(mut rt,id); return }
+    let req = job.req.clone()
+    let client = if rt.host.loads.get_view(id) is .Some(load) { load.doc } else { NO_SLOT }
+    let mode:RequestMode = match req.mode { .NoCors=>.NoCors, .Cors=>.Cors, .Navigate=>.Navigate, .SameOrigin=>.SameOrigin }
+    let credentials:RequestCredentials = match req.credentials { .Include=>.Include, .SameOrigin=>.SameOrigin, .Omit=>.Omit }
+    let destination:RequestDestination = match req.dest {
+        .Document=>.Document, .Frame=>.Iframe, .Image=>.Image, .Script=>.Script, .Font=>.Font, .Style=>.Style, _=>.Empty
+    }
+    let headers = service_headers(mut rt,req.headers)
+    let signal = fetch_signal(mut rt,NO_HANDLE)
+    let body = if req.body.is_empty() { js.NULL } else {
+        let s = bytes_stream(mut rt,req.body.clone())?
+        wrap_readable_stream(mut rt,s)
+    }
+    let r = add_request(mut rt,Request {url:strip_fragment(req.url),method:req.method.clone(),referrer:req.referrer.clone(),body,headers,mode,credentials,signal,destination})
+    let v = wrap_request(mut rt,r)
+    let h = new_event(mut rt,CLS_FETCH_EVENT,"fetch",EventInit {cancelable:true})
+    event_field(mut rt,h,"pending",js.Value.int(1))
+    let handled = state_promise(mut rt)
+    event_field(mut rt,h,"handled",handled)
+    event_field(mut rt,h,"request",v)
+    event_field(mut rt,h,"networkId",js.Value.uint(id))
+    // A navigation has no client yet, only the one it will become.
+    let nav = req.dest is .Document | .Frame
+    let name = if nav { client_name(id) } else if client == NO_SLOT { "" } else { client_name(client_number(mut rt.host,client)) }
+    let source = rt.str(name)
+    event_field(mut rt,h,if nav { "resultingClientId" } else { "clientId" },source)
+    let target = unwrap(rt,rt.global())
+    let _ = dispatch_event(mut rt,target,h,true)
+    if field_or(mut rt,h,"responded",js.FALSE) != js.TRUE {
+        if Event_default_prevented(rt,h) {
+            let e = rt.type_error("Canceled fetch event")
+            rt.reject(handled,e.v)
+            service_answer(mut rt,id,.None)
+        } else {
+            rt.resolve(handled,js.UNDEFINED)
+            service_fallback(mut rt,id)
+        }
+    }
+    lifetime_end(mut rt,h,false)
+}
+pub fn FetchEvent_handled(mut rt:js.Runtime, this:Handle) -> js.Value { field_or(mut rt,this,"handled",js.UNDEFINED) }
+pub fn FetchEvent_request(mut rt:js.Runtime, this:Handle) -> js.Value { field_or(mut rt,this,"request",js.UNDEFINED) }
+pub fn FetchEvent_client_id(mut rt:js.Runtime, this:Handle) -> js.Value { field_or(mut rt,this,"clientId",js.EMPTY_STRING) }
+pub fn FetchEvent_resulting_client_id(mut rt:js.Runtime, this:Handle) -> js.Value { field_or(mut rt,this,"resultingClientId",js.EMPTY_STRING) }
+pub fn FetchEvent_preload_response(mut rt:js.Runtime) -> js.Value { fetch_ok(mut rt,js.UNDEFINED) }
+pub fn FetchEvent_respond_with(mut rt:js.Runtime, this:Handle, value:js.Value) fails { js.Throw } {
+    if !rt.host.slots.event.at[this.ix].dispatching || field_or(mut rt,this,"responded",js.FALSE) == js.TRUE {
+        fail dom_error(mut rt,"InvalidStateError","respondWith must be called once during dispatch")
+    }
+    event_field(mut rt,this,"responded",js.TRUE)
+    Event_stop_immediate_propagation(mut rt,this)
+    let p = rt.promise_of(value)?
+    let id = field_or(mut rt,this,"networkId",js.Value.int(0))
+    let handled = FetchEvent_handled(mut rt,this)
+    ExtendableEvent_wait_until(mut rt,this,p)?
+    let ok = stream_native(mut rt,104,[id,handled])
+    let no = stream_native(mut rt,105,[id,handled])
+    let _ = rt.then(p,ok,no)
+}
+priv fn service_result(mut rt:js.Runtime, id:u64, op:u32, v:js.Value, handled:js.Value) {
+    if !rt.host.services.fetches.contains(id) {
+        let e = rt.type_error("Client canceled request")
+        rt.reject(handled,e.v)
+        return
+    }
+    try {
+        if op == 104 {
+            let ref = unwrap(rt,v)
+            if ref.cls != CLS_RESPONSE { fail rt.type_error("Expected a Response") }
+            let h = Handle {ix:ref.ix}
+            if Response_type(rt,h) is .Opaque | .Opaqueredirect | .Error { fail rt.type_error("Invalid response type") }
+            let body = Body_body(rt,ref)
+            if body_unusable(rt,body) { fail rt.type_error("Response body already used") }
+            let .Some(rec) = rt.host.services.fetches.get_view(id) else { return }
+            if body.is_object() && rec.req.stream && !rec.external && rec.req.method != "HEAD" && rec.req.dest is .Fetch | .Xhr {
+                service_stream_start(mut rt,id,ref)?
+                rt.resolve(handled,js.UNDEFINED)
+                return
+            }
+            let p = consume_body(mut rt,ref,2)?
+            rt.resolve(handled,js.UNDEFINED)
+            let ok = stream_native(mut rt,106,[js.Value.uint(id),v])
+            let no = stream_native(mut rt,105,[js.Value.uint(id),handled])
+            let _ = rt.then(p,ok,no)
+        } else { fail rt.type_error("Rejected response") }
+    } catch { js.Throw { v:why } => {
+        rt.reject(handled,why)
+        service_answer(mut rt,id,.None)
+    } }
+}
+priv fn service_body(mut rt:js.Runtime, id:u64, obj:js.Value, v:js.Value) {
+    let saved = saved_response(rt,value_handle(rt,obj))
+    saved.bytes = source_bytes(mut rt,v) catch { js.Throw { .. } => { service_answer(mut rt,id,.None); return } }
+    service_answer(mut rt,id,.Some(move saved))
+}
+priv fn service_answer(mut rt:js.Runtime, raw:u64, move answer:Option<SavedResponse>) {
+    let .Some(f) = rt.host.services.fetches.remove(raw) else { return }
+    if !f.external && !rt.host.loads.contains(raw) { return }
+    let id = net.ReqId {raw}
+    let url = strip_fragment(f.req.url)
+    if !(rt.host.io.tap.mode is .Off) {
+        let at = rt.host.io.now_ms()
+        rt.host.io.tap.notes.push(.Start {id,req:f.req.clone(),held:false,at})
+    }
+    match move answer {
+        .Some(r) => {
+            let SavedResponse {status,text,fields,bytes,..} = move r
+            let head = net.Head {status,status_text:move text,url:move url,headers:move fields,redirected:false,protocol:"serviceworker"}
+            rt.host.service_emit(.Head {id,head:move head})
+            if f.req.method == "HEAD" { rt.host.service_emit(.Done {id,bytes:[]}) }
+            else if f.req.stream {
+                if !bytes.is_empty() { rt.host.service_emit(.Data {id,bytes:move bytes}) }
+                rt.host.service_emit(.Done {id,bytes:[]})
+            } else { rt.host.service_emit(.Done {id,bytes:move bytes}) }
+        }
+        .None => rt.host.service_emit(.Failed {id,kind:.Protocol,message:"Service worker failed to respond"})
+    }
+}
+
+pub fn Host.service_emit(mut h:Host, move ev:net.Event) {
+    h.io.observe_local(ev)
+    h.backlog.push(move ev)
+}
+
+/// Stream asynchronous client fetches one pull per page task. A provisional
+/// navigation still needs a snapshot: committing it destroys the old heaps.
+/// The only JS root retained in the page map belongs to the worker realm.
+priv fn service_stream_start(mut rt:js.Runtime,raw:u64,ref:Ref) fails { js.Throw } {
+    let v = Body_body(rt,ref)
+    let stream = value_handle(rt,v)
+    let _ = acquire_reader(mut rt,stream,false)?
+    let reg = service_current(rt.host)
+    let root = rt.root(v)
+    let .Some(f) = rt.host.services.fetches.remove(raw) else { rt.unroot(root); return }
+    let id = net.ReqId {raw}
+    let saved = saved_response(rt,Handle {ix:ref.ix})
+    let head = net.Head {status:saved.status,status_text:saved.text.clone(),url:strip_fragment(f.req.url),
+        headers:saved.fields.clone(),redirected:saved.redirected,protocol:"serviceworker"}
+    if rt.host.io.tap.mode != .Off {
+        let at = rt.host.io.now_ms()
+        rt.host.io.tap.notes.push(.Start {id,req:f.req.clone(),held:false,at})
+    }
+    f.stream = .Some(root)
+    rt.host.services.fetches.insert(raw,move f)
+    rt.host.service_emit(.Head {id,head:move head})
+    let doc = rt.host.at
+    service_post(mut rt.host,doc,ServiceJob {reg,op:13,request:raw})
+}
+
+priv fn service_stream_pull(mut rt:js.Runtime,raw:u64) {
+    let .Some(rec) = rt.host.services.fetches.get_view(raw) else { return }
+    let .Some(root) = rec.stream else { return }
+    let body = rt.rooted(root)
+    if !rt.host.loads.contains(raw) || rec.canceled {
+        service_stream_end(mut rt,raw,true)
+        return
+    }
+    let p = internal_read(mut rt,body,js.UNDEFINED,1) catch { js.Throw {..} => { service_stream_end(mut rt,raw,true); return } }
+    let ok = stream_native(mut rt,107,[js.Value.uint(raw)])
+    let no = stream_native(mut rt,108,[js.Value.uint(raw)])
+    let _ = rt.then(p,ok,no)
+}
+
+priv fn service_stream_chunk(mut rt:js.Runtime,raw:u64,item:js.Value) {
+    if !rt.host.services.fetches.contains(raw) { return }
+    try {
+        if rt.get(item,js.sym.DONE)? == js.TRUE {
+            service_stream_end(mut rt,raw,false)
+            return
+        }
+        let v = rt.get(item,js.sym.VALUE)?
+        if rt.class_of(v) != js.CLASS_TYPED_ARRAY || rt.hidden(v,3).ix() != 1 { fail rt.type_error("Expected a Uint8Array chunk") }
+        let bytes = source_bytes(mut rt,v)?
+        let .Some(f) = rt.host.services.fetches.get_view(raw) else { return }
+        if f.canceled || rt.host.services.work.len() >= 4000 { service_stream_end(mut rt,raw,true); return }
+        if !bytes.is_empty() { rt.host.service_emit(.Data {id:net.ReqId {raw},bytes:move bytes}) }
+        let reg = service_current(rt.host)
+        let doc = rt.host.at
+        service_post(mut rt.host,doc,ServiceJob {reg,op:13,request:raw})
+    } catch { js.Throw {..} => service_stream_end(mut rt,raw,true) }
+}
+
+priv fn service_stream_end(mut rt:js.Runtime,raw:u64,failed:bool) {
+    let .Some(f) = rt.host.services.fetches.remove(raw) else { return }
+    if f.stream is .Some(root) {
+        let stream = value_handle(rt,rt.rooted(root))
+        if failed {
+            let why = rt.type_error("Client stopped reading")
+            let p = read_cancel(mut rt,stream,why.v)
+            let ignore = stream_native(mut rt,37,[js.UNDEFINED])
+            let _ = rt.then(p,ignore,ignore)
+        }
+        rt.unroot(root)
+    }
+    if !rt.host.loads.contains(raw) { return }
+    let id = net.ReqId {raw}
+    if failed { rt.host.service_emit(.Failed {id,kind:if f.canceled { .Aborted } else { .Protocol },message:"Service worker body failed"}) }
+    else { rt.host.service_emit(.Done {id,bytes:[]}) }
+}
+
+priv fn cancel_binding(mut h:Host,id:net.ReqId) {
+    let .Some(f) = h.services.fetches.remove(id.raw) else { h.io.cancel(id); return }
+    if f.stream.is_none() {
+        h.service_emit(.Failed {id,kind:.Aborted,message:"Canceled"})
+        return
+    }
+    let reg = f.reg
+    if reg >= h.services.registrations.len() { return }
+    let doc = h.services.registrations[reg].doc
+    f.canceled = true
+    h.services.fetches.insert(id.raw,move f)
+    service_post(mut h,doc,ServiceJob {reg,op:14,request:id.raw})
+}

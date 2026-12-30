@@ -2,10 +2,15 @@
  * LeadReach Browser Automation Service
  * Wraps Puppeteer for headless browser automation, screenshots, and dynamic page rendering.
  * Port: 5330
+ *
+ * Also exposes Blood Browser (vendored at vendor/blood-browser — a no-Chromium
+ * headless browser; upstream https://github.com/context-dot-dev/blood-browser, MIT)
+ * via POST /blood for fast JS-rendered HTML/Markdown/links/screenshots.
  */
 import express from 'express';
 import cors from 'cors';
 import { safeGoto, UnsafeUrlError } from './url-guard';
+import { bloodRead, bloodLinks, bloodExtract, bloodScreenshot, resolveBloodBin } from '../../src/lib/blood-browser';
 
 const app = express();
 const PORT = 5330;
@@ -39,9 +44,61 @@ app.get('/health', (_req: any, res: any) => {
   res.json({
     status: 'ok',
     service: 'browser-service',
-    tools: ['puppeteer'],
+    tools: ['puppeteer', 'blood-browser'],
     uptime: process.uptime(),
   });
+});
+
+// ── Blood Browser (no-Chromium JS-rendered engine) ──
+// POST /blood  { url, mode: 'markdown'|'html'|'links'|'screenshot', spec?, outPath?, fullPage? }
+// Fast path for JS-heavy pages; Puppeteer routes remain the heavyweight fallback.
+app.post('/blood', async (req: any, res: any) => {
+  const { url, mode = 'markdown', spec, outPath, fullPage = true } = req.body || {};
+  if (!url) return res.status(400).json({ error: 'url is required' });
+
+  const bin = await resolveBloodBin();
+  if (!bin) {
+    return res.status(503).json({
+      error: 'blood-browser binary not installed (run scripts/install-superpowers.sh)',
+      data_source: 'blood-browser',
+    });
+  }
+
+  try {
+    if (mode === 'links') {
+      const result = await bloodLinks(url);
+      return result.success
+        ? res.json({ success: true, data_source: 'blood-browser', engine: result.engine, links: result.data!.links })
+        : res.status(502).json({ success: false, error: result.error, data_source: 'blood-browser' });
+    }
+
+    if (mode === 'screenshot') {
+      const target = outPath || `/tmp/blood-${Date.now()}.png`;
+      const result = await bloodScreenshot(url, target, { fullPage });
+      return result.success
+        ? res.json({ success: true, data_source: 'blood-browser', engine: result.engine, path: result.data!.path, fullPage: result.data!.fullPage })
+        : res.status(502).json({ success: false, error: result.error, data_source: 'blood-browser' });
+    }
+
+    if (mode === 'extract') {
+      if (!spec || typeof spec !== 'object') {
+        return res.status(400).json({ error: 'extract mode requires a spec object of CSS selectors', data_source: 'blood-browser' });
+      }
+      const result = await bloodExtract(url, spec);
+      return result.success
+        ? res.json({ success: true, data_source: 'blood-browser', engine: result.engine, data: result.data })
+        : res.status(502).json({ success: false, error: result.error, data_source: 'blood-browser' });
+    }
+
+    // default: markdown | html
+    const format = mode === 'html' ? 'html' : 'markdown';
+    const result = await bloodRead(url, format);
+    return result.success
+      ? res.json({ success: true, data_source: 'blood-browser', engine: result.engine, ...result.data })
+      : res.status(502).json({ success: false, error: result.error, data_source: 'blood-browser' });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message, data_source: 'blood-browser' });
+  }
 });
 
 // ── Screenshot ──

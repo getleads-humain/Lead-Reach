@@ -1,0 +1,132 @@
+namespace js
+
+priv const SET_UNION: u32 = 15
+priv const SET_INTERSECTION: u32 = 16
+priv const SET_DIFFERENCE: u32 = 17
+priv const SET_SYMMETRIC: u32 = 18
+priv const SET_SUB: u32 = 19
+priv const SET_SUPER: u32 = 20
+priv const SET_DISJOINT: u32 = 21
+
+priv fn install_set_ops(mut rt: Runtime, m: u32) {
+    rt.install(rt.proto(P_SET), m, [
+        Def { name: "union", id: 32 + SET_UNION, len: 1 }
+        Def { name: "intersection", id: 32 + SET_INTERSECTION, len: 1 }
+        Def { name: "difference", id: 32 + SET_DIFFERENCE, len: 1 }
+        Def { name: "symmetricDifference", id: 32 + SET_SYMMETRIC, len: 1 }
+        Def { name: "isSubsetOf", id: 32 + SET_SUB, len: 1 }
+        Def { name: "isSupersetOf", id: 32 + SET_SUPER, len: 1 }
+        Def { name: "isDisjointFrom", id: 32 + SET_DISJOINT, len: 1 }
+    ])
+}
+
+priv fn direct_iterator(mut rt: Runtime, v: Value) -> Iter fails { Throw } {
+    if !v.is_object() { fail rt.type_error("Iterator must be an object") }
+    Iter { object: v, next: rt.get(v, js.sym.NEXT)? }
+}
+
+priv fn set_op(mut rt: Runtime, op: u32, o: Value, other: Value) -> Value fails { Throw } {
+    if !other.is_object() { fail rt.type_error("Expected a set-like object") }
+    let raw = rt.get(other, js.sym.SIZE)?
+    let number = rt.to_number(raw)?
+    if number != number { fail rt.type_error("Invalid set size") }
+    let size = js.num.to_integer(number)
+    if size < 0.0 { fail rt.range_error("Negative set size") }
+    let has = rt.get(other, js.sym.HAS)?
+    if !rt.is_callable(has) { fail rt.type_error("Expected a has method") }
+    let keys = rt.get(other, js.sym.KEYS)?
+    if !rt.is_callable(keys) { fail rt.type_error("Expected a keys method") }
+    let own = ordered_size(rt, o).to_f64()
+    if (op == SET_SUB && own > size) || (op == SET_SUPER && own < size) { return FALSE }
+    let out = if op >= SET_SUB { TRUE } else { ordered_new(mut rt, rt.proto(P_SET), CLASS_SET) }
+    let walk_own = op == SET_SUB || (own <= size && op != SET_SUPER && op != SET_UNION && op != SET_SYMMETRIC)
+    let it = Iter { object: UNDEFINED, next: UNDEFINED }
+    // union and symmetricDifference obtain the keys iterator before copying.
+    if op == SET_UNION || op == SET_SYMMETRIC {
+        let obj = rt.call(keys, other, [])?
+        it = direct_iterator(mut rt, obj)?
+    }
+    if op == SET_UNION || op == SET_SYMMETRIC || op == SET_DIFFERENCE {
+        let c = OrderedCursor {}
+        loop {
+            let p = ordered_next(rt, o, mut c)
+            if p == 0 { break }
+            let k = rt.val(p)
+            ordered_insert(mut rt, out, k, k)?
+        }
+    }
+    if walk_own {
+        let src = if op == SET_DIFFERENCE { out } else { o }
+        let c = OrderedCursor {}
+        loop {
+            let p = ordered_next(rt, src, mut c)
+            if p == 0 { break }
+            let k = rt.val(p)
+            let result = rt.call(has, other, [k])?
+            if rt.truthy(result) {
+                if op == SET_DISJOINT { return FALSE }
+                if op == SET_DIFFERENCE { ordered_remove(mut rt, out, p) }
+                if op == SET_INTERSECTION && ordered_find(mut rt, out, k) == 0 { ordered_insert(mut rt, out, k, k)? }
+            } else if op == SET_SUB { return FALSE }
+        }
+        return out
+    }
+    if it.object.is_undefined() {
+        let obj = rt.call(keys, other, [])?
+        it = direct_iterator(mut rt, obj)?
+    }
+    while rt.step(it)? is .Some(x) {
+        let k = collection_key(x)
+        if op == SET_DISJOINT || op == SET_SUPER {
+            if (ordered_find(mut rt, o, k) != 0) == (op == SET_DISJOINT) {
+                rt.close_iter(it)?
+                return FALSE
+            }
+            continue
+        }
+        let at = ordered_find(mut rt, out, k)
+        if op == SET_DIFFERENCE || (op == SET_SYMMETRIC && ordered_find(mut rt, o, k) != 0) {
+            if at != 0 { ordered_remove(mut rt, out, at) }
+        } else if at == 0 && (op != SET_INTERSECTION || ordered_find(mut rt, o, k) != 0) {
+            ordered_insert(mut rt, out, k, k)?
+        }
+    }
+    out
+}
+
+priv fn group_items(mut rt: Runtime, items: Value, cb: Value, map: bool) -> Value fails { Throw } {
+    if items.is_nullish() || !rt.is_callable(cb) { fail rt.type_error("Expected iterable and callback") }
+    let it = rt.iterate(items)?
+    let out = if map { ordered_new(mut rt, rt.proto(P_MAP), CLASS_MAP) } else { rt.new_object_with(NULL, CLASS_OBJECT, 0) }
+    let i: u64 = 0
+    while rt.step(it)? is .Some(x) {
+        try {
+            if i >= 9007199254740991 { fail rt.type_error("Too many items") }
+            let key = rt.call(cb, UNDEFINED, [x, Value.uint(i)])?
+            let list = UNDEFINED
+            if map {
+                let k = collection_key(key)
+                let p = ordered_find(mut rt, out, k)
+                if p == 0 {
+                    list = rt.new_array([])
+                    ordered_insert(mut rt, out, k, list)?
+                } else { list = rt.val(p + 1) }
+            } else {
+                let k = rt.to_key(key)?
+                list = rt.get(out, k)?
+                if list.is_undefined() {
+                    list = rt.new_array([])
+                    rt.define(out, k, list)
+                }
+            }
+            rt.array_push(list, x)
+        } catch {
+            e => {
+                close_after_throw(mut rt, it)
+                fail e
+            }
+        }
+        i += 1
+    }
+    out
+}

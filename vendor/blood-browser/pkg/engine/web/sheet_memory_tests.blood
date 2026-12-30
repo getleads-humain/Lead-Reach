@@ -1,0 +1,74 @@
+namespace web
+
+test "cascade lends rules once and restores them across changes and independent print copies" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<style id=s>@layer a {div {color:red}}</style><div id=x></div>")
+    assert run(mut rt, "getComputedStyle(x).color") == "rgb(255, 0, 0)"
+    assert rt.host.view.sheets[0].sheet.rules.is_empty() && rt.host.view.sheets[0].cascade_index != NO_SLOT
+    let first = sheets_in_order(rt.host)
+    assert first.len() == 1 && first[0].rules.len() == 1 && !first[0].source.is_empty()
+    assert run(mut rt, "s.sheet.disabled=true;getComputedStyle(x).color") != "rgb(255, 0, 0)"
+    assert rt.host.view.sheets[0].sheet.rules.len() == 1
+    assert run(mut rt, "s.sheet.disabled=false;s.sheet.insertRule('div {color:blue}',0);getComputedStyle(x).color") == "rgb(0, 0, 255)"
+    let changed = sheets_in_order(rt.host)
+    assert changed.len() == 1 && changed[0].rules.len() == 2 && first[0].rules.len() == 1
+    assert run(mut rt, "s.textContent='div{color:green}';getComputedStyle(x).color") == "rgb(0, 128, 0)"
+}
+
+test "a sheet that many trees adopt is held once and still cascades by tree" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><p id=out></p><div id=box></div>")
+    assert run(mut rt, """
+        var a = new CSSStyleSheet({ baseURL: 'https://e.test/x/' }), b = new CSSStyleSheet(), roots = [];
+        a.replaceSync('p{color:red;background-image:url(i.png)} @layer low{p{width:4px}} @layer high{p{width:6px}} :host(.on){margin-left:3px}');
+        b.replaceSync('p{color:blue}');
+        for (let i = 0; i < 40; i++) {
+          let h = document.createElement('div'), r = h.attachShadow({ mode: 'open' });
+          r.innerHTML = '<p></p>'; r.adoptedStyleSheets = i % 2 ? [a, b] : [b, a]; if (i == 5) h.className = 'on'; box.append(h); roots.push(r)
+        }
+        var look = i => { let c = getComputedStyle(roots[i].firstChild); return [c.color, c.width, c.backgroundImage, getComputedStyle(roots[i].host).marginLeft].join(' ') };
+        [look(0), look(5), look(38)].join('|')
+        """) == "rgb(255, 0, 0) 6px url(\"https://e.test/x/i.png\") 0px|rgb(0, 0, 255) 6px url(\"https://e.test/x/i.png\") 3px|rgb(255, 0, 0) 6px url(\"https://e.test/x/i.png\") 0px"
+    let sheets = sheets_in_order(rt.host)
+    assert sheets.len() == 80
+    assert [s.same for s in sheets if !s.rules.is_empty()] == [css.OWN_RULES, css.OWN_RULES]
+    // Consumers outside the cascade resolve repeated entries through their holder.
+    let repeated = sheets[2]
+    assert repeated.same != css.OWN_RULES && repeated.rules.is_empty() && repeated.source.is_empty()
+    // The tree that holds the rules can go, and an edit reaches all the others.
+    assert run(mut rt, "roots[0].host.remove(); roots[1].adoptedStyleSheets = []; a.insertRule('p{color:lime}', a.cssRules.length); [1, 2, 3, 39].map(i => getComputedStyle(roots[i].firstChild).color).join()") == "rgb(0, 0, 0),rgb(0, 255, 0),rgb(0, 0, 255),rgb(0, 0, 255)"
+    assert run(mut rt, "getComputedStyle(out).color") == "rgb(0, 0, 0)"
+    assert run(mut rt, "document.adoptedStyleSheets = [b]; getComputedStyle(out).color + getComputedStyle(roots[1].firstChild).color") == "rgb(0, 0, 255)rgb(0, 0, 0)"
+}
+
+test "repeated adopted sheets retain source for print page rules" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals:false, scripts:true })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><body>print", "https://example.test/")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("""
+        var a = new CSSStyleSheet(), b = new CSSStyleSheet();
+        a.replaceSync('@page { size: 400px 500px }');
+        b.replaceSync('@page { size: 600px 700px }');
+        var host = document.createElement('div'); document.body.append(host);
+        var shadow = host.attachShadow({mode:'open'});
+        var c = new CSSStyleSheet(); c.replaceSync('@page { size: 800px 900px }');
+        shadow.adoptedStyleSheets = [c];
+        document.adoptedStyleSheets = [a, b, a]; 'ready'
+        """)? == "\"ready\""
+    p.host.ensure_style()
+    let sheets = sheets_in_order(p.host)
+    let document_count: u32 = 0
+    let repeated: u32 = 0
+    let shadow_count: u32 = 0
+    for s in sheets {
+        if s.tree.is_some() { shadow_count += 1; continue }
+        document_count += 1
+        if s.same != css.OWN_RULES && s.rules.is_empty() && s.at_rules.is_empty() && s.source.is_empty() { repeated += 1 }
+    }
+    assert document_count == 3 && repeated == 1 && shadow_count == 1
+    let page = print.paper("letter", "0", false, 1.0, sheets) ?? print.Paper {}
+    assert page.w == 400.0 && page.h == 500.0
+}

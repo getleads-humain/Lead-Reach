@@ -1,0 +1,98 @@
+/// AV1 filtering in eight lanes. The maximum input is 4095, a Wiener
+/// coefficient has at most 9 signed bits and the vertical intermediates
+/// are clamped to [-8192,24575]; every multiply-add fits in i32.
+namespace avif
+
+@inline
+priv fn lanes(v:i32) -> simd<i32,8> { std.simd.i32x8.splat(v) }
+@inline
+priv fn load8(src:[i32],at:u64) -> simd<i32,8> { std.simd.i32x8.load_slice(src,at) }
+@inline
+@overflow(wrap)
+priv fn constrained(x:simd<i32,8>,sample:simd<i32,8>,threshold:i32,shift:i32) -> simd<i32,8> {
+    let mag = std.simd.i32x8.max(x-sample,sample-x)
+    let v = std.simd.i32x8.max(lanes(0),std.simd.i32x8.min(mag,lanes(threshold)-(mag>>lanes(shift))))
+    std.simd.i32x8.select(sample<x,lanes(0)-v,v)
+}
+@overflow(wrap)
+priv fn cdef8(src:[i32],mut dst:[i32],stride:u64,start:u64,w:u64,h:u64,
+    dir:u64,pri:i32,sec:i32,dp:i32,ds:i32,odd:bool) {
+    let dy:[i32;16] = [-1,-2,0,-1,0,0,0,1,1,2,1,2,1,2,1,2]
+    let dx:[i32;16] = [1,2,1,2,1,2,1,2,1,2,0,1,0,0,0,-1]
+    let delta:[u64;6] = [0;6]
+    for k in 0u64..6 {
+        let off = (dir*2+(if k<4 { k/2*4 } else { 12 })+k%2)&15
+        delta[k] = absolute(dy[off]*stride.to_i32()+dx[off]).to_u64()
+    }
+    for y in 0..h {
+        let i = start+stride*y
+        let x = load8(src,i)
+        let lo = x
+        let hi = x
+        let sum = lanes(0)
+        for k in 0u64..6 {
+            let a = load8(src,i-delta[k])
+            let b = load8(src,i+delta[k])
+            // The sentinel 16384 is above all valid samples (0..4095)
+            // and beyond the nonzero range of constrain. Mask it to
+            // zero for the maximum, and leave it high for the minimum.
+            hi = std.simd.i32x8.max(hi,std.simd.i32x8.max(a&lanes(4095),b&lanes(4095)))
+            lo = std.simd.i32x8.min(lo,std.simd.i32x8.min(a,b))
+            let tap = if k>=2 { 2-(k&1).to_i32() } else if odd { 3 } else { 4-2*k.to_i32() }
+            let threshold = if k<2 { pri } else { sec }
+            let damp = if k<2 { dp } else { ds }
+            sum += (constrained(x,a,threshold,damp)+constrained(x,b,threshold,damp))*lanes(tap)
+        }
+        let result = x+((sum+lanes(8)+(sum>>lanes(31)))>>lanes(4))
+        let v = std.simd.i32x8.max(lo,std.simd.i32x8.min(hi,result))
+        if w==8 { std.simd.i32x8.store_slice(v,mut dst,i) }
+        else {
+            let a = std.simd.i32x8.to_array(v)
+            for j in 0u64..4 { dst[i+j] = a[j] }
+        }
+    }
+}
+@inline
+@overflow(wrap)
+priv fn tap8(src:[i32],at:u64,stride:u64,c0:i32,c1:i32,c2:i32,shift:i32) -> simd<i32,8> {
+    let mid = load8(src,at)
+    let sum = mid*lanes(128-2*(c0+c1+c2))
+        +(load8(src,at-stride)+load8(src,at+stride))*lanes(c2)
+        +(load8(src,at-2*stride)+load8(src,at+2*stride))*lanes(c1)
+        +(load8(src,at-3*stride)+load8(src,at+3*stride))*lanes(c0)
+    (sum+lanes(1<<(shift-1)))>>lanes(shift)
+}
+@overflow(wrap)
+priv fn wiener_region(pl:Plane,st:Stripe,u:Unit,x:u64,y:u64,w:u64,h:u64,mut dst:[i32]) {
+    let shift:i32 = if st.depth==12 { 5 } else { 3 }
+    let bias = 1i32<<(st.depth+6-shift)
+    let tmp:[i32;5040] = [0;5040]
+    let line:[i32;80] = [0;80]
+    let stride = ((w+7)/8)*8
+    for i in 0..h+6 {
+        let row = std.num.clamp((i+y).to_i32()-3,0,pl.h.to_i32()-1)
+        let use_pre = row<st.y0 || row>st.y1
+        let at = std.num.clamp(row,st.y0-2,st.y1+2).to_u64()*pl.stride
+        for j in 0..w+6 {
+            let k = at+std.num.clamp((x+j).to_i32()-3,0,pl.w.to_i32()-1).to_u64()
+            line[j] = if use_pre { pl.before[k] } else { pl.px[k] }
+        }
+        for j in 0..stride/8 {
+            let v = tap8(line,3+j*8,1,u.taps[3],u.taps[4],u.taps[5],shift)
+            let clipped = std.simd.i32x8.clamp(v,-bias,3*bias-1)
+            std.simd.i32x8.store_slice(clipped,mut tmp,i*stride+j*8)
+        }
+    }
+    for i in 0..h {
+        for j in 0..stride/8 {
+            let v = tap8(tmp,(i+3)*stride+j*8,stride,u.taps[0],u.taps[1],u.taps[2],14-shift)
+            let clipped = std.simd.i32x8.clamp(v,0,(1<<st.depth)-1)
+            let off = (y+i)*pl.stride+x+j*8
+            if w>=j*8+8 { std.simd.i32x8.store_slice(clipped,mut dst,off) }
+            else {
+                let a = std.simd.i32x8.to_array(clipped)
+                for k in 0..w-j*8 { dst[off+k] = a[k] }
+            }
+        }
+    }
+}

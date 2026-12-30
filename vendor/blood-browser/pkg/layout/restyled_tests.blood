@@ -1,0 +1,101 @@
+namespace layout
+
+@overflow(wrap)
+priv fn throw(mut x: u64, n: u64) -> u64 {
+    x = x * 6364136223846793005 + 1442695040888963407
+    (x >> 33) % n
+}
+priv fn one(mut x: u64, list: [str]) -> str { list[throw(mut x, list.len())].clone() }
+
+priv fn neutral(mut x: u64) -> str {
+    let n = throw(mut x, 9)
+    one(mut x, ["color:rgb($n,0,0)", "opacity:0.$n", "transform:translate(${n * 9}px,${n}px)", "transform:scale(1.$n)", "transform:translateX(-${n * 9}px)",
+        "transform:rotate(${n * 20}deg)", "background:rgb($n,1,1)", "filter:blur(${n + 1}px)", "outline:${n}px solid", "border-radius:${n}px", "z-index:$n", "transform-origin:${n}px 0"])
+}
+priv fn shape(mut x: u64) -> str {
+    let n = throw(mut x, 9)
+    one(mut x, ["", "", "width:${n * 20}px", "height:${n * 9}px", "position:absolute", "position:relative;left:${n * 7}px", "position:fixed;top:0", "overflow:hidden", "overflow:auto;height:30px", "display:flex",
+        "display:inline-block", "float:left", "margin:-${n}px", "padding:${n}px", "direction:rtl", "display:none", "display:contents", "will-change:transform", "display:list-item", "font-size:${n + 9}px", "width:${n}ch"])
+}
+
+test "boxes kept across a change of style are those of a new layout" (seed: u64) {
+    let r = seed
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root, html)
+    let all: Vec<base.NodeId> = [html]
+    let shapes: Vec<str> = [""]
+    for _i in 0..3 + throw(mut r, 12) {
+        let n = d.create_element(one(mut r, ["div", "div", "p", "span", "b", "li", "table", "td"]))
+        let up = all[throw(mut r, all.len())]
+        if throw(mut r, 9) == 0 && d.at(up).shadow.is_none() && up != html { up = d.create_shadow(up, 0) }
+        else if d.at(up).shadow.is_some() && throw(mut r, 2) == 0 { up = d.at(up).shadow }
+        d.append(up, n)
+        let s = shape(mut r)
+        d.set_attr(n, base.atom.STYLE, s)
+        all.push(n)
+        shapes.push(s)
+        if throw(mut r, 2) == 0 {
+            let t = d.create_text(one(mut r, ["alpha beta gamma", "x", " "]))
+            d.append(n, t)
+        }
+    }
+    let e = css.Engine.new(css.Media {})
+    e.discover_shadow_styles = false
+    e.set_sheets([css.parse_sheet("p::before{content:'q';color:inherit} .on b{color:red} li{color:green} .far *{opacity:0.5}", "")])
+    let s = e.style_all(mut d)
+    d.log_mutations = true
+    let db = fonts.FontDb.new()
+    let opts = Options { viewport: base.Size { w: 200.0, h: 100.0 } }
+    resolve_font_lengths(mut s, mut db)
+    let tree = run(d, s, mut db, Map.new(), opts)
+    for _round in 0..8 {
+        let was = s.of_node.clone()
+        let pseudos = s.pseudos.clone()
+        let epoch = s.epoch
+        for _k in 0..1 + throw(mut r, 3) {
+            let i = throw(mut r, all.len())
+            match throw(mut r, 6) {
+                0 => d.set_attr(all[i], base.atom.CLASS, one(mut r, ["on", "far", ""]))
+                1 => { shapes[i] = shape(mut r); let text = shapes[i].clone(); d.set_attr(all[i], base.atom.STYLE, text) }
+                _ => { let text = "${shapes[i]};${neutral(mut r)};${neutral(mut r)}"; d.set_attr(all[i], base.atom.STYLE, text) }
+            }
+        }
+        e.restyle(mut d, mut s)
+        resolve_font_lengths(mut s, mut db)
+        d.changes.clear()
+        let fresh = run(d, s, mut db, Map.new(), opts)
+        if s.epoch == epoch && tree.try_styles(d, s, was, pseudos) { assert tree.matches_layout(fresh) }
+        tree = move fresh
+    }
+}
+
+test "an animation frame keeps the boxes unless it moves the edge of what scrolls" {
+    let d = dom.Document.new()
+    let port = d.create_element("div")
+    let a = d.create_element("div")
+    let t = d.create_text("item")
+    d.append(d.root, port)
+    d.append(port, a)
+    d.append(a, t)
+    d.set_attr(port, base.atom.STYLE, "overflow:hidden;width:100px;height:50px")
+    let e = css.Engine.new(css.Media {})
+    let s = e.style_all(mut d)
+    d.log_mutations = true
+    let db = fonts.FontDb.new()
+    let opts = Options { viewport: base.Size { w: 300.0, h: 200.0 } }
+    let kept: Vec<bool> = []
+    let tree = run(d, s, mut db, Map.new(), opts)
+    for text in ["opacity:0.5", "transform:scale(0.5)", "transform:scale(0.75);color:red", "transform:translateX(20px)", "transform:translateX(-20px)", "transform:none", "width:20px"] {
+        let was = s.of_node.clone()
+        let pseudos = s.pseudos.clone()
+        d.set_attr(a, base.atom.STYLE, text)
+        e.restyle(mut d, mut s)
+        let ok = tree.try_styles(d, s, was, pseudos)
+        kept.push(ok)
+        let fresh = run(d, s, mut db, Map.new(), opts)
+        if ok { assert tree.matches_layout(fresh) }
+        tree = move fresh
+    }
+    assert kept == [true, false, true, false, false, false, false]
+}

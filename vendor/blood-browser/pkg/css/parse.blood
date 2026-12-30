@@ -1,0 +1,970 @@
+/// Parsing values by grammar: walks the nodes of `GRAMMAR` over a run of tokens.
+namespace css
+
+/// Nesting of functions, parentheses, selectors and rules is cut off here, so no input can exhaust the stack.
+const MAX_DEPTH: u32 = 40
+
+@inline
+priv fn skip_ws(s: Src, mut at: u32, end: u32) { while at < end && s.toks[at].kind is .Ws { at += 1 } }
+
+@inline
+priv fn is_delim(s: Src, at: u32, c: u8) -> bool { s.toks[at].kind is .Delim && s.toks[at].ch == c }
+
+priv fn eat_comma(s: Src, mut at: u32, end: u32) -> bool {
+    let i = at
+    skip_ws(s, mut i, end)
+    if i < end && s.toks[i].kind is .Comma {
+        at = i + 1
+        return true
+    }
+    false
+}
+
+priv fn is_math(k: u16) -> bool {
+    match k {
+        kw.CALC | kw.WEBKIT_CALC | kw.MIN | kw.MAX | kw.CLAMP | kw.ROUND | kw.MOD | kw.REM | kw.ABS | kw.SIGN => true
+        kw.SIN | kw.COS | kw.TAN | kw.ASIN | kw.ACOS | kw.ATAN | kw.ATAN2 | kw.POW | kw.SQRT | kw.HYPOT | kw.LOG | kw.EXP => true
+        kw.PROGRESS | kw.SIBLING_INDEX | kw.SIBLING_COUNT => true
+        _ => false
+    }
+}
+
+/// A maths function at `at`, folded as far as it goes. `relative` allows colour channel names.
+priv fn parse_math(s: Src, mut at: u32, end: u32, d: u32, relative: bool) -> Option<Calc> {
+    if at >= end || !(s.toks[at].kind is .Func) { return .None }
+    let k = tok_kw(s, at)
+    if !is_math(k) || d > MAX_DEPTH { return .None }
+    let close = skip_one(s, at, end)
+    let stop = inner_end(s, close)
+    let i = at + 1
+    at = close
+    let args: Vec<Calc> = []
+    skip_ws(s, mut i, stop)
+    if k == kw.SIBLING_INDEX || k == kw.SIBLING_COUNT {
+        return if i == stop { .Some(Calc.Fn { name: k, args: move args }) } else { .None }
+    }
+    if k == kw.ROUND && i < stop && s.toks[i].kind is .Ident {
+        let how = tok_kw(s, i)
+        if how == kw.NEAREST || how == kw.UP || how == kw.DOWN || how == kw.TO_ZERO {
+            args.push(.Kw(how))
+            i += 1
+            if !eat_comma(s, mut i, stop) { return .None }
+        }
+    }
+    loop {
+        skip_ws(s, mut i, stop)
+        if k == kw.CLAMP && i < stop && s.toks[i].kind is .Ident && tok_kw(s, i) == kw.NONE {
+            args.push(.Kw(kw.NONE))
+            i += 1
+        } else { args.push(math_sum(s, mut i, stop, d + 1, relative)?) }
+        if !eat_comma(s, mut i, stop) { break }
+    }
+    skip_ws(s, mut i, stop)
+    if i != stop { return .None }
+    let n = args.len()
+    let ok = match k {
+        kw.CALC | kw.WEBKIT_CALC | kw.ABS | kw.SIGN | kw.SIN | kw.COS | kw.TAN | kw.ASIN | kw.ACOS | kw.ATAN | kw.SQRT | kw.EXP => n == 1
+        kw.MIN | kw.MAX | kw.HYPOT => true
+        kw.CLAMP | kw.PROGRESS => n == 3
+        kw.ROUND => if args[0] is .Kw(_) { n == 3 } else { n <= 2 }
+        kw.LOG => n <= 2
+        _ => n == 2
+    }
+    if !ok { return .None }
+    let c = if k == kw.CALC || k == kw.WEBKIT_CALC { args.pop() ?? Calc.Num(0.0) } else { Calc.Fn { name: k, args: move args } }
+    if calc_type(c).is_none() { return .None }
+    .Some(simplify(move c))
+}
+
+priv fn math_sum(s: Src, mut at: u32, end: u32, d: u32, relative: bool) -> Option<Calc> {
+    let first = math_product(s, mut at, end, d, relative)?
+    let xs: Vec<Calc> = []
+    loop {
+        // `+` and `-` need blanks on both sides.
+        let i = at
+        skip_ws(s, mut i, end)
+        if i == at || i + 1 >= end || !(is_delim(s, i, '+') || is_delim(s, i, '-')) || !(s.toks[i + 1].kind is .Ws) { break }
+        let minus = is_delim(s, i, '-')
+        i += 1
+        let y = math_product(s, mut i, end, d, relative)?
+        if xs.is_empty() { xs.push(.Num(0.0)) }
+        xs.push(if minus { Calc.Prod([Calc.Num(-1.0), move y]) } else { move y })
+        at = i
+    }
+    if xs.is_empty() { return .Some(move first) }
+    xs[0] = move first
+    .Some(Calc.Sum(move xs))
+}
+
+priv fn math_product(s: Src, mut at: u32, end: u32, d: u32, relative: bool) -> Option<Calc> {
+    let first = math_value(s, mut at, end, d, relative)?
+    let xs: Vec<Calc> = []
+    loop {
+        let i = at
+        skip_ws(s, mut i, end)
+        if i >= end || !(is_delim(s, i, '*') || is_delim(s, i, '/')) { break }
+        let div = is_delim(s, i, '/')
+        i += 1
+        let y = math_value(s, mut i, end, d, relative)?
+        if xs.is_empty() { xs.push(.Num(0.0)) }
+        xs.push(if div { Calc.Inv(move y) } else { move y })
+        at = i
+    }
+    if xs.is_empty() { return .Some(move first) }
+    xs[0] = move first
+    .Some(Calc.Prod(move xs))
+}
+
+priv fn math_value(s: Src, mut at: u32, end: u32, d: u32, relative: bool) -> Option<Calc> {
+    skip_ws(s, mut at, end)
+    if at >= end || d > MAX_DEPTH { return .None }
+    let t = s.toks[at]
+    match t.kind {
+        .Num => {
+            at += 1
+            .Some(Calc.Num(t.num))
+        }
+        .Dim | .Pct => {
+            at += 1
+            if t.unit is .Bad { return .None }
+            .Some(Calc.Dim { v: t.num, u: t.unit })
+        }
+        .Ident => {
+            let k = tok_kw(s, at)
+            at += 1
+            match k {
+                kw.SIZE if s.size_math => .Some(Calc.Kw(kw.SIZE))
+                kw.E => .Some(Calc.Num(std.f64.E))
+                kw.PI => .Some(Calc.Num(std.f64.PI))
+                kw.INFINITY => .Some(Calc.Num(std.f64.INFINITY))
+                kw.WEBKIT_CALC => .None
+                kw.NAN => .Some(Calc.Num(std.f64.NAN))
+                _ => {
+                    if KW_NAMES[k] == "-infinity" { return .Some(Calc.Num(std.f64.NEG_INFINITY)) }
+                    if relative && is_channel(k) { .Some(Calc.Kw(k)) } else { .None }
+                }
+            }
+        }
+        .LPar => {
+            let close = skip_one(s, at, end)
+            let stop = inner_end(s, close)
+            let i = at + 1
+            let v = math_sum(s, mut i, stop, d + 1, relative)?
+            skip_ws(s, mut i, stop)
+            if i != stop { return .None }
+            at = close
+            .Some(move v)
+        }
+        .Func => parse_math(s, mut at, end, d + 1, relative)
+        _ => .None
+    }
+}
+
+/// Matches grammar node `g` at `at`, adding what it finds to `out`. When it answers false the
+/// caller puts `at` and `out` back.
+priv fn fit(s: Src, g: u16, mut at: u32, end: u32, mut out: Vec<Val>, d: u32) -> bool {
+    if d > MAX_DEPTH { return false }
+    match GRAMMAR[g] {
+        .Fail => false
+        .Kws { from, n } => {
+            skip_ws(s, mut at, end)
+            if at >= end || !(s.toks[at].kind is .Ident) { return false }
+            let k = tok_kw(s, at)
+            if k == 0 { return false }
+            for i in 0..n { if GRAMMAR_KIDS[from + i] == k {
+                out.push(.Kw(k))
+                at += 1
+                return true
+            } }
+            false
+        }
+        .T(ty) => {
+            skip_ws(s, mut at, end)
+            if at >= end { return false }
+            if parse_type(s, ty, mut at, end, d + 1) is .Some(v) {
+                out.push(v.clone())
+                return true
+            }
+            false
+        }
+        .Seq { from, n } => {
+            for i in 0..n { if !fit(s, GRAMMAR_KIDS[from + i], mut at, end, mut out, d + 1) { return false } }
+            true
+        }
+        .Alt { from, n } => {
+            let a0 = at
+            let n0 = out.len()
+            for i in 0..n {
+                if fit(s, GRAMMAR_KIDS[from + i], mut at, end, mut out, d + 1) { return true }
+                at = a0
+                out.truncate(n0)
+            }
+            false
+        }
+        .Any { from, n } => fit_any(s, from, n, false, mut at, end, mut out, d)
+        .All { from, n } => fit_any(s, from, n, true, mut at, end, mut out, d)
+        .Opt(k) => {
+            let a0 = at
+            let n0 = out.len()
+            if !fit(s, k, mut at, end, mut out, d + 1) {
+                at = a0
+                out.truncate(n0)
+            }
+            true
+        }
+        .Rep { g: k, min, max } => {
+            let n: u16 = 0
+            while n < max {
+                let a0 = at
+                let n0 = out.len()
+                if !fit(s, k, mut at, end, mut out, d + 1) || at == a0 {
+                    at = a0
+                    out.truncate(n0)
+                    break
+                }
+                n += 1
+            }
+            n >= min
+        }
+        .Commas { g: k, min, max } => {
+            let items: Vec<Val> = []
+            let save = at
+            while items.len() < max.to_u64() {
+                let one: Vec<Val> = []
+                if !fit(s, k, mut at, end, mut one, d + 1) || one.is_empty() {
+                    at = save
+                    break
+                }
+                items.push(collapse(move one))
+                save = at
+                if !eat_comma(s, mut at, end) { break }
+            }
+            let n = items.len()
+            out.push(.Commas(move items))
+            n >= min.to_u64()
+        }
+        .Fn { name, g: k } => {
+            skip_ws(s, mut at, end)
+            if at >= end || !(s.toks[at].kind is .Func) || tok_kw(s, at) != name { return false }
+            let close = skip_one(s, at, end)
+            let stop = inner_end(s, close)
+            let i = at + 1
+            let args: Vec<Val> = []
+            if name is kw.CIRCLE | kw.ELLIPSE | kw.POLYGON | kw.INSET | kw.XYWH {
+                let .Some(shape) = basic_shape_args(s, name, i, stop, d + 1) else { return false }
+                args = move shape
+                i = stop
+            } else if !fit(s, k, mut i, stop, mut args, d + 1) { return false }
+            skip_ws(s, mut i, stop)
+            if i != stop { return false }
+            at = close
+            out.push(.Fn { name, args: move args })
+            true
+        }
+        .Comma => {
+            if !eat_comma(s, mut at, end) { return false }
+            out.push(.Comma)
+            true
+        }
+        .Slash => {
+            skip_ws(s, mut at, end)
+            if at >= end || !is_delim(s, at, '/') { return false }
+            at += 1
+            out.push(.Slash)
+            true
+        }
+    }
+}
+
+/// `||` and `&&`: each child at most once in any order. Results are put in the grammar's order.
+priv fn fit_any(s: Src, from: u16, n: u16, all: bool, mut at: u32, end: u32, mut out: Vec<Val>, d: u32) -> bool {
+    let base_n = out.len()
+    let used: u32 = 0
+    let slots: [u16; 24] = [0; 24]
+    let ends: [u32; 24] = [0; 24]
+    let found: u64 = 0
+    let sorted = true
+    loop {
+        let hit = false
+        for i in 0..n {
+            if (used >> i.to_u32()) & 1 != 0 { continue }
+            let a0 = at
+            let n0 = out.len()
+            if fit(s, GRAMMAR_KIDS[from + i], mut at, end, mut out, d + 1) && at != a0 {
+                used = used | (1 << i.to_u32())
+                if found > 0 && slots[found - 1] > i { sorted = false }
+                slots[found] = i
+                ends[found] = (out.len() - base_n).to_u32()
+                found += 1
+                hit = true
+                break
+            }
+            at = a0
+            out.truncate(n0)
+        }
+        if !hit || found == n.to_u64() { break }
+    }
+    if all {
+        // Children that match nothing (`x?`) needn't have been used.
+        for i in 0..n { if (used >> i.to_u32()) & 1 == 0 && !(GRAMMAR[GRAMMAR_KIDS[from + i]] is .Opt(_) | .Rep { min: 0, .. }) { return false } }
+    }
+    if found == 0 { return all }
+    if !sorted {
+        let tail = out.view_of()[base_n..].to_vec()
+        out.truncate(base_n)
+        for want in 0..n {
+            for k in 0..found {
+                if slots[k] != want { continue }
+                let a: u32 = if k == 0 { 0 } else { ends[k - 1] }
+                for j in a..ends[k] { out.push(tail[j].clone()) }
+            }
+        }
+    }
+    true
+}
+
+priv fn collapse(move xs: Vec<Val>) -> Val {
+    if xs.len() == 1 { return xs.pop() ?? Val.Kw(0) }
+    .Seq(move xs)
+}
+
+/// Longhand `prop` from tokens `from..end`, `.None` when they don't fit its grammar.
+pub fn parse_longhand(s: Src, prop: u16, from: u32, end: u32) -> Option<Val> {
+    let at = from
+    if prop == css.prop.BACKGROUND_CLIP { return parse_clip(s, from, end) }
+    if prop is css.prop.BACKGROUND_POSITION_X | css.prop.BACKGROUND_POSITION_Y { return layer_axis(s,prop,from,end) }
+    if prop == css.prop.DISPLAY && end > from + 1 { return display_pair(s, from, end) }
+    let v = parse_part(s, prop, mut at, end)?
+    skip_ws(s, mut at, end)
+    if at != end { return .None }
+    if prop == css.prop.DISPLAY && v is .Kw(k) && k == kw.FLOW { return .Some(Val.Kw(kw.BLOCK)) }
+    // Legacy rect() takes either four space-separated offsets or four
+    // comma-separated ones. A mixed declaration must lose the cascade.
+    if prop == css.prop.CLIP && v is .Fn { name:kw.RECT,args } {
+        if args.len() != 4 && args.len() != 7 { return .None }
+        for i in 0..args.len() {
+            if (args[i] is .Comma) != (args.len() == 7 && i % 2 == 1) { return .None }
+        }
+    }
+    // The grammar matcher emits alternatives in grammar order. For SVG
+    // paint-order the specified order is itself the meaning of the value.
+    if prop == css.prop.PAINT_ORDER && v is .Seq(_) {
+        let ordered: Vec<Val> = []
+        for i in from..end {
+            if s.toks[i].kind is .Ws { continue }
+            let k = tok_kw(s,i)
+            if !(k is kw.FILL | kw.STROKE | kw.MARKERS) { return .None }
+            ordered.push(Val.Kw(k))
+        }
+        // Unspecified steps follow in normal order. Keep the shortest
+        // prefix with the same effect, as both style and computed style do.
+        if ordered.len() >= 2 {
+            let next = if key(ordered[0]) == kw.FILL { kw.STROKE } else { kw.FILL }
+            ordered.truncate(if key(ordered[1]) == next { 1 } else { 2 })
+        }
+        return .Some(collapse(move ordered))
+    }
+    if prop == css.prop.OPACITY {
+        if v is .Dim { v: n,u:.Pct } { return .Some(Val.Num(n/100.0)) }
+        if v is .Calc(c) { return .Some(Val.Calc(percentage_math(c))) }
+    }
+    if prop is css.prop.BACKGROUND_REPEAT | css.prop.BACKGROUND_SIZE | css.prop.MASK_SIZE | css.prop.BOX_SHADOW { return canonical_layer(prop,v) }
+    .Some(move v)
+}
+
+/// Longhand `prop` at `at`, leaving what follows. `at` is put back when nothing fits.
+priv fn parse_part(s: Src, prop: u16, mut at: u32, end: u32) -> Option<Val> {
+    let id = physical_like(prop)
+    if id is css.prop.WIDTH | css.prop.HEIGHT | css.prop.MIN_WIDTH | css.prop.MIN_HEIGHT | css.prop.MAX_WIDTH | css.prop.MAX_HEIGHT | css.prop.FLEX_BASIS {
+        let i = at
+        skip_ws(s,mut i,end)
+        if i < end && s.toks[i].kind is .Func && tok_kw(s,i) == kw.CALC_SIZE {
+            let v = parse_size(s,id,mut i,end,0)?
+            at = i
+            return .Some(move v)
+        }
+    }
+    let g = PROP_GRAMMAR[id]
+    let save = at
+    let out: Vec<Val> = []
+    if !fit(s, g, mut at, end, mut out, 0) || out.is_empty() {
+        at = save
+        return .None
+    }
+    // The default baseline group is omitted even inside a place-* pair.
+    if id >= css.prop.ALIGN_CONTENT && id <= css.prop.JUSTIFY_SELF &&
+        out.len() == 2 && key(out[0]) == kw.FIRST && key(out[1]) == kw.BASELINE {
+        return .Some(Val.Kw(kw.BASELINE))
+    }
+    .Some(collapse(move out))
+}
+
+/// The physical longhand a logical one parses like.
+priv fn physical_like(prop: u16) -> u16 {
+    if prop < N_LONG { return prop }
+    if prop >= N_LOGICAL_END { return 0 }
+    let l = LOGICAL[prop - N_LONG]
+    FAMILIES[l.0][0]
+}
+
+/// What numeric types take: bits for number, length, percentage, angle, time, resolution, flex.
+const M_NUM: u8 = 1
+const M_LEN: u8 = 2
+const M_PCT: u8 = 4
+const M_ANG: u8 = 8
+const M_TIME: u8 = 16
+const M_RES: u8 = 32
+const M_FLEX: u8 = 64
+
+priv fn has_length(c: Calc) -> bool {
+    match c {
+        .Dim { u, .. } => dimn(u) is .Length
+        .Sum(xs) | .Prod(xs) => {
+            for x in xs { if has_length(x) { return true } }
+            false
+        }
+        .Fn { args, .. } => {
+            for x in args { if has_length(x) { return true } }
+            false
+        }
+        .Inv(x) => has_length(x)
+        _ => false
+    }
+}
+
+priv fn type_fits(c: Calc, mask: u8) -> bool {
+    let .Some(t) = calc_type(c) else { return false }
+    if t == NUMBER { return mask & M_NUM != 0 }
+    let want: [u8; 7] = [M_LEN, M_ANG, M_TIME, 0, M_RES, M_FLEX, M_PCT]
+    let hit: u8 = 0
+    for i in 0..7 {
+        if t.e[i] == 0 { continue }
+        if t.e[i] != 1 || hit != 0 { return false }
+        hit = want[i]
+    }
+    if hit == M_PCT && mask & M_LEN == 0 && has_length(c) { return false }
+    mask & hit != 0
+}
+
+/// A number or dimension of one of the kinds in `mask`. `zero` lets a bare 0 be a length or angle.
+priv fn numeric(s: Src, mut at: u32, end: u32, mask: u8, neg: bool, d: u32) -> Option<Val> {
+    let t = s.toks[at]
+    match t.kind {
+        .Num => {
+            at += 1
+            if mask & M_NUM == 0 {
+                if t.num != 0.0 { return .None }
+                if mask & M_LEN != 0 { return .Some(Val.Dim { v: 0.0, u: .Px }) }
+                return .None
+            }
+            if !neg && t.num < 0.0 { return .None }
+            .Some(Val.Num(t.num))
+        }
+        .Dim | .Pct => {
+            at += 1
+            let bit = match dimn(t.unit) {
+                .Length => M_LEN
+                .Percent => M_PCT
+                .Angle => M_ANG
+                .Time => M_TIME
+                .Res => M_RES
+                .Flex => M_FLEX
+                _ => return .None
+            }
+            if mask & bit == 0 || (!neg && t.num < 0.0) { return .None }
+            .Some(Val.Dim { v: t.num, u: t.unit })
+        }
+        .Func => {
+            let c = parse_math(s, mut at, end, d, false)?
+            if !type_fits(c, mask) { return .None }
+            .Some(Val.Calc(move c))
+        }
+        _ => .None
+    }
+}
+
+priv fn is_wide(k: u16) -> bool { k == kw.INHERIT || k == kw.INITIAL || k == kw.UNSET || k == kw.REVERT || k == kw.REVERT_LAYER || k == kw.REVERT_RULE }
+
+priv fn parse_type(s: Src, kind: u8, mut at: u32, end: u32, d: u32) -> Option<Val> {
+    let t = s.toks[at]
+    match kind {
+        ty.LEN => numeric(s, mut at, end, M_LEN, true, d)
+        ty.LEN0 => numeric(s, mut at, end, M_LEN, false, d)
+        ty.LP => numeric(s, mut at, end, M_LEN | M_PCT, true, d)
+        ty.LP0 => numeric(s, mut at, end, M_LEN | M_PCT, false, d)
+        ty.LPN => numeric(s, mut at, end, M_LEN | M_PCT | M_NUM, true, d)
+        ty.LPN0 => numeric(s, mut at, end, M_LEN | M_PCT | M_NUM, false, d)
+        ty.NUM => numeric(s, mut at, end, M_NUM, true, d)
+        ty.NUM0 => numeric(s, mut at, end, M_NUM, false, d)
+        ty.NUMW => {
+            let v = numeric(s, mut at, end, M_NUM, false, d)?
+            if v is .Num(x) && (x < 1.0 || x > 1000.0) { return .None }
+            .Some(move v)
+        }
+        ty.NP => numeric(s, mut at, end, M_NUM | M_PCT, true, d)
+        ty.NP0 => numeric(s, mut at, end, M_NUM | M_PCT, false, d)
+        ty.PCT => numeric(s, mut at, end, M_PCT, true, d)
+        ty.PCT0 => numeric(s, mut at, end, M_PCT, false, d)
+        ty.NUM01 => {
+            let v = numeric(s, mut at, end, M_NUM, false, d)?
+            if v is .Num(x) && (x < 0.0 || x > 1.0) { return .None }
+            .Some(v)
+        }
+        ty.INT | ty.INT0 | ty.INT1 => {
+            if t.kind is .Num {
+                at += 1
+                if !t.int || (kind == ty.INT0 && t.num < 0.0) || (kind == ty.INT1 && t.num < 1.0) { return .None }
+                return .Some(Val.Num(t.num))
+            }
+            numeric(s, mut at, end, M_NUM, true, d)
+        }
+        ty.ANGLE => numeric(s, mut at, end, M_ANG, true, d)
+        ty.ANGLE0 => {
+            if t.kind is .Num && t.num == 0.0 {
+                at += 1
+                return .Some(Val.Dim { v: 0.0, u: .Deg })
+            }
+            numeric(s, mut at, end, M_ANG, true, d)
+        }
+        ty.TIME => numeric(s, mut at, end, M_TIME, true, d)
+        ty.TIME0 => numeric(s, mut at, end, M_TIME, false, d)
+        ty.RES => numeric(s, mut at, end, M_RES, false, d)
+        ty.FLEX => numeric(s, mut at, end, M_FLEX, false, d)
+        ty.COLOR => parse_color(s, mut at, end, d)
+        ty.IMAGE => parse_image(s, mut at, end, d)
+        ty.URL => parse_url(s, mut at, end)
+        ty.STR => {
+            at += 1
+            if t.kind is .Str { .Some(Val.Str(tok_text(s, at - 1))) } else { .None }
+        }
+        ty.IDENT => custom_ident(s, mut at)
+        ty.DASHED => {
+            at += 1
+            let b: [u8] = s.text
+            if t.kind is .Ident && t.to - t.from > 2 && b[t.from] == '-' && b[t.from + 1] == '-' {
+                return .Some(Val.Ident(tok_text(s, at - 1)))
+            }
+            .None
+        }
+        ty.POS => parse_pos(s, mut at, end, 4, false, d)
+        // What may be followed by a length of its own.
+        ty.POS2 => parse_pos(s, mut at, end, 2, false, d)
+        ty.FAMILY => families(s, mut at, end)
+        ty.RATIO => {
+            let a = numeric(s, mut at, end, M_NUM, false, d)?
+            let i = at
+            skip_ws(s, mut i, end)
+            if i < end && is_delim(s, i, '/') {
+                i += 1
+                skip_ws(s, mut i, end)
+                if i >= end { return .None }
+                let b = numeric(s, mut i, end, M_NUM, false, d)?
+                at = i
+                return .Some(Val.Seq([move a, .Slash, move b]))
+            }
+            .Some(Val.Seq([move a, .Slash, .Num(1.0)]))
+        }
+        ty.GLINE => grid_line(s, mut at, end, d)
+        ty.TRACKS => tracks(s, mut at, end, false, d)
+        _ => any_value(s, mut at, end, d)
+    }
+}
+
+/// An identifier that isn't one of the words every property takes.
+priv fn custom_ident(s: Src, mut at: u32) -> Option<Val> {
+    if !(s.toks[at].kind is .Ident) { return .None }
+    let k = tok_kw(s, at)
+    if is_wide(k) || k == kw.DEFAULT { return .None }
+    at += 1
+    .Some(Val.Ident(tok_text(s, at - 1)))
+}
+
+priv fn parse_url(s: Src, mut at: u32, end: u32) -> Option<Val> {
+    let t = s.toks[at]
+    if t.kind is .Url {
+        at += 1
+        return .Some(Val.Url(tok_text(s, at - 1)))
+    }
+    if t.kind is .Func && (tok_kw(s, at) == kw.URL || tok_kw(s, at) == kw.SRC) {
+        let close = skip_one(s, at, end)
+        let i = at + 1
+        skip_ws(s, mut i, close)
+        if i < close && s.toks[i].kind is .Str {
+            at = close
+            return .Some(Val.Url(tok_text(s, i)))
+        }
+    }
+    .None
+}
+
+/// Any one component, for arguments whose grammar isn't checked closely.
+priv fn any_value(s: Src, mut at: u32, end: u32, d: u32) -> Option<Val> {
+    if d > MAX_DEPTH { return .None }
+    let t = s.toks[at]
+    match t.kind {
+        .Num => {
+            at += 1
+            .Some(Val.Num(t.num))
+        }
+        .Dim | .Pct => {
+            at += 1
+            if t.unit is .Bad { .None } else { .Some(Val.Dim { v: t.num, u: t.unit }) }
+        }
+        .Str => {
+            at += 1
+            .Some(Val.Str(tok_text(s, at - 1)))
+        }
+        .Url => parse_url(s, mut at, end)
+        .Hash | .HashId => parse_color(s, mut at, end, d)
+        .Comma => {
+            at += 1
+            .Some(Val.Comma)
+        }
+        .Ident => {
+            let k = tok_kw(s, at)
+            at += 1
+            let b: [u8] = s.text
+            if k == 0 || t.esc || has_upper(b[t.from..t.to]) { return .Some(Val.Ident(tok_text(s, at - 1))) }
+            .Some(Val.Kw(k))
+        }
+        .Delim => {
+            at += 1
+            if t.ch == '/' { .Some(Val.Slash) } else { .None }
+        }
+        .Func => {
+            let k = tok_kw(s, at)
+            if k == 0 { return .None }
+            if is_math(k) { return .Some(Val.Calc(parse_math(s, mut at, end, d, false)?)) }
+            let save = at
+            if parse_color(s, mut at, end, d) is .Some(c) { return .Some(c.clone()) }
+            at = save
+            let close = skip_one(s, at, end)
+            let stop = inner_end(s, close)
+            let i = at + 1
+            let args: Vec<Val> = []
+            loop {
+                skip_ws(s, mut i, stop)
+                if i >= stop { break }
+                args.push(any_value(s, mut i, stop, d + 1)?)
+            }
+            at = close
+            .Some(Val.Fn { name: k, args: move args })
+        }
+        _ => .None
+    }
+}
+
+/// A quoted family name that would mean the same without its quotes loses them, as Chrome writes it back.
+priv fn family_name(text: str) -> Val {
+    let s = tokenize(text)
+    if end_of(s) != 1 || !(s.toks[0].kind is .Ident) || text.contains("\\") || text.starts_with("--") { return .Str(base.own(text)) }
+    let word = to_lower(text)
+    if word is "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "math" | "emoji" | "fangsong" | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded"
+        | "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "default" { return .Str(base.own(text)) }
+    .Ident(base.own(text))
+}
+
+priv fn families(s: Src, mut at: u32, end: u32) -> Option<Val> {
+    let out: Vec<Val> = []
+    loop {
+        skip_ws(s, mut at, end)
+        if at >= end { return .None }
+        if s.toks[at].kind is .Str {
+            out.push(family_name(tok_text(s, at)))
+            at += 1
+        } else {
+            let name: str = ""
+            let n: u32 = 0
+            let k: u16 = 0
+            while at < end && s.toks[at].kind is .Ident {
+                k = tok_kw(s, at)
+                if n > 0 { name.push(" ") }
+                name.push(tok_text(s, at))
+                n += 1
+                at += 1
+                skip_ws(s, mut at, end)
+            }
+            if n == 0 || (n == 1 && (is_wide(k) || k == kw.DEFAULT)) { return .None }
+            // Several words, or one that would need a backslash, are written back in quotes.
+            if n == 1 && is_generic(k) { out.push(.Kw(k)) } else if n > 1 || end_of(tokenize(name)) != 1 { out.push(.Str(move name)) } else { out.push(.Ident(move name)) }
+        }
+        if !eat_comma(s, mut at, end) { break }
+    }
+    .Some(Val.Commas(move out))
+}
+
+priv fn is_generic(k: u16) -> bool {
+    match k {
+        kw.SERIF | kw.SANS_SERIF | kw.MONOSPACE | kw.CURSIVE | kw.FANTASY | kw.SYSTEM_UI | kw.UI_SERIF | kw.UI_SANS_SERIF => true
+        kw.UI_MONOSPACE | kw.UI_ROUNDED | kw.MATH | kw.WEBKIT_BODY => true
+        _ => false
+    }
+}
+
+/// 1 horizontal side, 2 vertical side, 3 centre, 0 neither.
+priv fn side_axis(k: u16) -> u8 {
+    match k {
+        kw.LEFT | kw.RIGHT => 1
+        kw.TOP | kw.BOTTOM => 2
+        kw.CENTER => 3
+        _ => 0
+    }
+}
+
+/// `<position>` as `Seq[x, y]`, where each is a keyword, a length, or `Seq[side, offset]`.
+/// `bg` also takes the three-value form backgrounds keep for old pages.
+priv fn parse_pos(s: Src, mut at: u32, end: u32, most: u64, bg: bool, d: u32) -> Option<Val> {
+    let vals: Vec<Val> = []
+    let ax: [u8; 4] = [0; 4]
+    let i = at
+    while vals.len() < most {
+        skip_ws(s, mut i, end)
+        if i >= end { break }
+        let n = vals.len()
+        if s.toks[i].kind is .Ident {
+            let k = tok_kw(s, i)
+            if side_axis(k) == 0 { break }
+            ax[n] = side_axis(k)
+            vals.push(.Kw(k))
+            i += 1
+        } else {
+            let save = i
+            if numeric(s, mut i, end, M_LEN | M_PCT, true, d) is .Some(v) { vals.push(v.clone()) } else {
+                i = save
+                break
+            }
+        }
+        at = i
+    }
+    let n = vals.len()
+    let center = Val.Kw(kw.CENTER)
+    if n == 1 {
+        if ax[0] == 2 { return .Some(Val.Seq([move center, vals[0].clone()])) }
+        return .Some(Val.Seq([vals[0].clone(), move center]))
+    }
+    if n == 2 {
+        if ax[0] == 2 || ax[1] == 1 {
+            // Written y first, which only keywords may do.
+            if ax[0] == 0 || ax[1] == 0 || ax[0] == 1 || ax[1] == 2 { return .None }
+            return .Some(Val.Seq([vals[1].clone(), vals[0].clone()]))
+        }
+        return .Some(Val.Seq(move vals))
+    }
+    if n < 3 || (n == 3 && !bg) { return .None }
+    // Sides, each with an optional offset.
+    let x: Option<Val> = .None
+    let y: Option<Val> = .None
+    let k: u64 = 0
+    let mids: u64 = 0
+    while k < n {
+        if ax[k] == 0 { return .None }
+        let has = k + 1 < n && ax[k + 1] == 0
+        if has && ax[k] == 3 { return .None }
+        let v = if has { Val.Seq([vals[k].clone(), vals[k + 1].clone()]) } else { vals[k].clone() }
+        if ax[k] == 1 {
+            if x.is_some() { return .None }
+            x = .Some(move v)
+        } else if ax[k] == 2 {
+            if y.is_some() { return .None }
+            y = .Some(move v)
+        } else { mids += 1 }
+        k += if has { 2 } else { 1 }
+    }
+    if x.is_none() && y.is_none() || mids > 1 { return .None }
+    .Some(Val.Seq([x ?? Val.Kw(kw.CENTER), y ?? Val.Kw(kw.CENTER)]))
+}
+
+priv fn grid_line(s: Src, mut at: u32, end: u32, d: u32) -> Option<Val> {
+    let span = false
+    let num: Option<Val> = .None
+    let name: Option<Val> = .None
+    loop {
+        skip_ws(s, mut at, end)
+        if at >= end { break }
+        if s.toks[at].kind is .Ident {
+            let k = tok_kw(s, at)
+            if k == kw.AUTO {
+                if span || num.is_some() || name.is_some() { return .None }
+                at += 1
+                return .Some(Val.Kw(kw.AUTO))
+            }
+            if k == kw.SPAN {
+                if span { return .None }
+                span = true
+                at += 1
+                continue
+            }
+            if name.is_some() { return .None }
+            name = .Some(custom_ident(s, mut at)?)
+            continue
+        }
+        if num.is_some() || !(s.toks[at].kind is .Num | .Func) { break }
+        let v = parse_type(s, ty.INT, mut at, end, d)?
+        if v is .Num(x) && (x == 0.0 || (span && x < 0.0)) { return .None }
+        num = .Some(move v)
+    }
+    if num.is_none() && name.is_none() { return .None }
+    let out: Vec<Val> = []
+    if span { out.push(.Kw(kw.SPAN)) }
+    if move num is .Some(v) {
+        // `span 1 name` is `span name`.
+        if !(span && name.is_some() && v is .Num(x) && x == 1.0) { out.push(move v) }
+    }
+    if move name is .Some(v) { out.push(move v) }
+    .Some(collapse(move out))
+}
+
+priv fn line_names(s: Src, mut at: u32, end: u32) -> Option<Vec<str>> {
+    let close = skip_one(s, at, end)
+    let i = at + 1
+    let out: Vec<str> = []
+    loop {
+        skip_ws(s, mut i, close)
+        if i >= close || s.toks[i].kind is .RBrk { break }
+        let v = custom_ident(s, mut i)?
+        let .Ident(n) = v else { return .None }
+        if n == "span" || n == "auto" { return .None }
+        out.push(base.own(n))
+    }
+    at = close
+    .Some(move out)
+}
+
+/// Whether a track size has a definite side, which `repeat(auto-fill)` needs of all its tracks.
+priv fn fixed_track(v: Val) -> bool {
+    match v {
+        .Dim { u, .. } => !(u is .Fr)
+        .Calc(_) => true
+        .Fn { name: kw.MINMAX, args } => fixed_track(args[0]) || fixed_track(args[2])
+        _ => false
+    }
+}
+
+priv fn track_breadth(s: Src, mut at: u32, end: u32, fr: bool, d: u32) -> Option<Val> {
+    skip_ws(s, mut at, end)
+    if at >= end { return .None }
+    if s.toks[at].kind is .Ident {
+        let k = tok_kw(s, at)
+        at += 1
+        return if k == kw.AUTO || k == kw.MIN_CONTENT || k == kw.MAX_CONTENT { .Some(Val.Kw(k)) } else { .None }
+    }
+    numeric(s, mut at, end, if fr { M_LEN | M_PCT | M_FLEX } else { M_LEN | M_PCT }, false, d)
+}
+
+priv fn track_size(s: Src, mut at: u32, end: u32, d: u32) -> Option<Val> {
+    if s.toks[at].kind is .Func {
+        let k = tok_kw(s, at)
+        if k == kw.MINMAX || k == kw.FIT_CONTENT {
+            let close = skip_one(s, at, end)
+            let stop = inner_end(s, close)
+            let i = at + 1
+            at = close
+            let args: Vec<Val> = []
+            if k == kw.MINMAX {
+                args.push(track_breadth(s, mut i, stop, false, d)?)
+                if !eat_comma(s, mut i, stop) { return .None }
+                args.push(.Comma)
+                args.push(track_breadth(s, mut i, stop, true, d)?)
+            } else {
+                skip_ws(s, mut i, stop)
+                if i >= stop { return .None }
+                args.push(numeric(s, mut i, stop, M_LEN | M_PCT, false, d)?)
+            }
+            skip_ws(s, mut i, stop)
+            if i != stop { return .None }
+            return .Some(Val.Fn { name: k, args: move args })
+        }
+    }
+    track_breadth(s, mut at, end, true, d)
+}
+
+/// `grid-template-columns` and `-rows`: a `Seq` of `Names`, track sizes and `repeat()`.
+priv fn tracks(s: Src, mut at: u32, end: u32, in_repeat: bool, d: u32) -> Option<Val> {
+    if d > MAX_DEPTH { return .None }
+    let out: Vec<Val> = []
+    let sizes: u64 = 0
+    let auto_repeats: u64 = 0
+    let all_fixed = true
+    let subgrid = false
+    if s.toks[at].kind is .Ident && tok_kw(s, at) == kw.SUBGRID && !in_repeat {
+        out.push(.Kw(kw.SUBGRID))
+        at += 1
+        subgrid = true
+    }
+    let last_names = false
+    loop {
+        let save = at
+        skip_ws(s, mut at, end)
+        if at >= end { break }
+        let t = s.toks[at]
+        if t.kind is .LBrk {
+            if last_names && !subgrid { return .None }
+            out.push(.Names(line_names(s, mut at, end)?))
+            last_names = true
+            continue
+        }
+        if t.kind is .Func && tok_kw(s, at) == kw.REPEAT {
+            if in_repeat { return .None }
+            let close = skip_one(s, at, end)
+            let stop = inner_end(s, close)
+            let i = at + 1
+            at = close
+            skip_ws(s, mut i, stop)
+            if i >= stop { return .None }
+            let count: Val = Val.Kw(0)
+            if s.toks[i].kind is .Ident {
+                let k = tok_kw(s, i)
+                if k != kw.AUTO_FILL && k != kw.AUTO_FIT { return .None }
+                count = .Kw(k)
+                i += 1
+                auto_repeats += 1
+            } else { count = parse_type(s, ty.INT1, mut i, stop, d)? }
+            if !eat_comma(s, mut i, stop) { return .None }
+            skip_ws(s, mut i, stop)
+            if i >= stop { return .None }
+            let inner = Val.Seq([])
+            if subgrid {
+                if count is .Kw(kw.AUTO_FIT) { return .None }
+                let names: Vec<Val> = []
+                while i < stop && s.toks[i].kind is .LBrk {
+                    names.push(.Names(line_names(s, mut i, stop)?))
+                    skip_ws(s, mut i, stop)
+                }
+                if names.is_empty() { return .None }
+                inner = .Seq(move names)
+            } else { inner = tracks(s, mut i, stop, true, d + 1)? }
+            skip_ws(s, mut i, stop)
+            if i != stop { return .None }
+            let args: Vec<Val> = []
+            let is_auto = count is .Kw(_)
+            args.push(move count)
+            args.push(.Comma)
+            if move inner is .Seq(xs) {
+                for x in move xs {
+                    if is_auto && !(x is .Names(_)) && !fixed_track(x) { return .None }
+                    if !is_auto && !(x is .Names(_)) && !fixed_track(x) { all_fixed = false }
+                    args.push(move x)
+                }
+            }
+            out.push(.Fn { name: kw.REPEAT, args: move args })
+            sizes += 1
+            last_names = false
+            continue
+        }
+        if subgrid || !(t.kind is .Ident | .Dim | .Pct | .Num | .Func) {
+            at = save
+            break
+        }
+        if track_size(s, mut at, end, d) is .Some(v) {
+            if !fixed_track(v) { all_fixed = false }
+            out.push(v.clone())
+            sizes += 1
+            last_names = false
+        } else {
+            at = save
+            break
+        }
+    }
+    if (sizes == 0 && !subgrid) || auto_repeats > 1 || (auto_repeats == 1 && !all_fixed) { return .None }
+    .Some(Val.Seq(move out))
+}

@@ -1,0 +1,138 @@
+namespace css
+
+test "numbers print like C's %g" {
+    assert num_text(0.1) == "0.1" && num_text(1000000.0) == "1e+06" && num_text(33554428.0) == "3.35544e+07"
+    assert num_text(1.0 / 3.0) == "0.333333" && num_text(-2.5) == "-2.5" && num_text(0.00001) == "1e-05"
+    assert num_text(99999.95) == "100000" && num_text(123456.7) == "123457" && num_text(0.0001234567) == "0.000123457"
+    assert num_text(16.0) == "16" && num_text(12.125) == "12.125" && num_text(0.9999999) == "1"
+}
+
+test "strings and identifiers are escaped" {
+    let a: str = ""
+    push_ident(mut a, "1a b")
+    assert a == "\\31 a\\ b"
+    let b: str = ""
+    push_quoted(mut b, "a\"b\n")
+    assert b == "\"a\\\"b\\a \""
+}
+
+test "color spaces meet at sRGB and preserve alpha, system and relative context" {
+    let red = base.Color { r:255, g:0, b:0, a:255 }
+    for text in ["red", "#ff0000", "rgb(255 0 0)", "hsl(360deg 100% 50%)", "hwb(0 0% 0%)", "color(srgb 1 0 0)", "color(display-p3 1 0 0)", "oklab(62.7955% 0.224863 0.125846)", "oklch(62.7955% 0.25768 29.234)", "lab(54.29 80.81 69.89)", "lch(54.29 106.84 40.85)", "rgb(from blue b g r)", "light-dark(red, blue)"] {
+        let s = tokenize(text)
+        let v = parse_longhand(s, prop.COLOR, 0, end_of(s))
+        assert v is .Some(value) && resolve_color(value, ColorCtx {}).c == red
+    }
+    for text in ["#ff000080", "rgb(100% 0 0 / 50%)", "color-mix(in srgb, red, transparent)"] {
+        let s = tokenize(text)
+        let val = parse_longhand(s, prop.COLOR, 0, end_of(s)) ?? Val.Kw(0)
+        let c = resolve_color(val, ColorCtx {}).c
+        assert c.r == 255 && c.a == 128
+    }
+    assert resolve_color(Val.Kw(kw.CANVASTEXT), ColorCtx { dark:true }).c == base.WHITE
+}
+
+test "math, logical, viewport, font and absolute units reduce in context" {
+    let units = Units { media:Media { width:1000.0, height:500.0 }, em:20.0 }
+    for pair in [("calc(1in + 1em)", "116px"), ("min(20vw, 2rem)", "32px"), ("clamp(2px, 1dvh, 3cqw)", "5px"),
+        ("round(up, 2.3em, 10px)", "50px"), ("mod(-1px, 5px)", "4px"), ("rem(-1px, 5px)", "-1px"),
+        ("calc(abs(-1px) + sin(90deg) * 2px)", "3px"), ("calc(sign(-5) * cos(0) * 2px)", "-2px")] {
+        let s = tokenize(pair.0)
+        let v = parse_longhand(s, prop.MARGIN_LEFT, 0, end_of(s)) ?? Val.Kw(0)
+        assert val_text(normalized(v, units)) == pair.1
+    }
+}
+
+test "percentage-dependent math resolves against layout and long sums stay flat" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    let src = "width:calc(1px"
+    for i in 0..512 { src.push(" + min(1%, 3px)") }
+    src.push(");height:round(up, 12%, 5px);margin-top:abs(-10%);")
+    d.set_attr(a, base.atom.STYLE, src)
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    let b = st.pool[st.of_node[a.ix]]
+    assert b.width is .Len(w) && st.resolve(w, 200.0) == 1025.0
+    assert b.height is .Len(h) && st.resolve(h, 100.0) == 15.0
+    assert b.margin[0] is .Len(m) && st.resolve(m, 100.0) == 10.0
+}
+
+test "WPT math serialization, clamp NaN propagation and tree-dependent integer rounding" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    d.append(d.root, a)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("b{z-index:calc(sibling-index() + .5); order: sibling-count();tab-size:calc(1 - 4)}","")])
+    let b = d.create_element("b")
+    let c = d.create_element("b")
+    d.append(a,b)
+    d.append(a,c)
+    let st = e.style_all(mut d)
+    assert computed_text(st,b,.None,"z-index") == "2"
+    assert computed_text(st,c,.None,"z-index") == "3"
+    assert computed_text(st,b,.None,"order") == "2"
+    assert computed_text(st,c,.None,"tab-size") == "0"
+    assert Decls.parse("width:calc(1px + 1em + 2%)").get("width") == "calc(2% + 1em + 1px)"
+    assert Decls.parse("width:clamp(NaN * 1px, 1px, 10px)").get("width") == "calc(NaN * 1px)"
+}
+
+test "deferred color math preserves channels and opacity compares percentages" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    d.set_attr(h,base.atom.STYLE,"color:blue;background-color:color-mix(in srgb,currentColor,red);opacity:clamp(50%,20%,80%)")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert computed_text(s,h,.None,"background-color") == "color(srgb 0.5 0 0.5)"
+    assert computed_text(s,h,.None,"opacity") == "0.5"
+    assert Decls.parse("opacity:-100%").get("opacity") == "-1"
+}
+
+test "inherited relative color and mix use the receiving element's color" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    d.append(d.root,a)
+    d.append(a,b)
+    d.set_attr(a,base.atom.STYLE,"color:red;background:rgb(from currentColor r g b);border:solid color-mix(in srgb,currentColor,blue)")
+    d.set_attr(b,base.atom.STYLE,"color:blue;background-color:inherit;border-color:inherit")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    let box = s.pool[s.of_node[b.ix]]
+    assert box.background.b == 255 && box.background.r == 0
+    assert box.border[0].color.b == 255 && box.border[0].color.r == 0
+    assert !supports_value("color","rgb(sign(0% + 0px) 0 0)")
+}
+
+test "extended HSL saturation survives conversion and Lab lightness endpoints paint neutrally" {
+    for pair in [("hsl(60,5701%,100.96%)","color(srgb .462304 .462304 1.556896)"),
+                 ("hsl(240 7176% -0.85%)","color(srgb .60146 .60146 -.61846)"),
+                 ("lch(100% 110 60 / .5)","#ffffff80"), ("oklch(0% 110 60)","black"),
+                 ("oklch(0.0001% .2 45)","black"), ("oklab(99.9999% .3 .2)","white")] {
+        let a = tokenize(pair.0)
+        let b = tokenize(pair.1)
+        let .Some(x) = parse_longhand(a, prop.COLOR, 0, end_of(a)) else { assert false; return }
+        let .Some(y) = parse_longhand(b, prop.COLOR, 0, end_of(b)) else { assert false; return }
+        assert resolve_color(x,ColorCtx {}).c == resolve_color(y,ColorCtx {}).c
+    }
+}
+
+test "light-dark and system colours use the inherited element colour scheme" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    let c = d.create_element("span")
+    d.append(d.root,h)
+    d.append(h,c)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    div { color-scheme:only dark; color:CanvasText }
+    span { color:light-dark(red,currentColor); background:light-dark(white,black) }
+    span::before { content:''; color-scheme: light; color:light-dark(green,red) }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,c,.None,"color") == "rgb(255, 255, 255)"
+    assert computed_text(st,c,.None,"background-color") == "rgb(0, 0, 0)"
+    assert computed_text(st,c,.Before,"color") == "rgb(0, 128, 0)"
+}

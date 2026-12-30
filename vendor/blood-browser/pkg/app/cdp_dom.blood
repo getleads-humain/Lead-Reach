@@ -1,0 +1,545 @@
+/// The `DOM` domain: nodes by number, their boxes, and files for inputs.
+namespace app
+
+/// A node's number for clients: its document and its place there.
+priv fn node_number(doc: u32, n: base.NodeId) -> u64 { doc.to_u64() * 0x1000_0000 + n.ix.to_u64() + 1 }
+
+priv fn node_at(p: web.Page, number: u64) -> NodeAt fails { CdpError } {
+    if number == 0 { fail cdp_fail("Could not find node with given id") }
+    let doc = ((number - 1) / 0x1000_0000).to_u32()
+    let ix = ((number - 1) % 0x1000_0000).to_u32()
+    if doc >= p.host.documents() { fail cdp_fail("Could not find node with given id") }
+    NodeAt { doc, node: base.NodeId { ix } }
+}
+
+/// The node a command names by `objectId`, `backendNodeId` or `nodeId`.
+priv fn node_param(c: Cdp, mut p: web.Page, v: std.json.Value) -> NodeAt fails { CdpError } {
+    let at = NodeAt { doc: 0, node: base.NO_NODE }
+    if j_has(v, "objectId") {
+        let r = find_object(c, j_str(v, "objectId"))?
+        let doc = r.doc
+        let h = p.open_heap(doc) ?? fail cdp_fail("Scripts are disabled")
+        let held = p.runtimes[h.ix].rooted(r.root)
+        let n = web.unwrap(p.runtimes[h.ix], held).as_node()
+        if n.is_none() { if web.far_node(p.runtimes[h.ix], held) is .Some(far) { doc = far.0; n = far.1.as_node() } }
+        p.close_heap(h)
+        if n.is_none() { fail cdp_fail("Object id doesn't reference a Node") }
+        at = NodeAt { doc, node: n }
+    } else if j_has(v, "backendNodeId") { at = node_at(p, j_num(v, "backendNodeId", 0.0).to_u64())? }
+    else if j_has(v, "nodeId") { at = node_at(p, j_num(v, "nodeId", 0.0).to_u64())? }
+    else { fail cdp_fail("Either nodeId, backendNodeId or objectId must be specified") }
+    p.host.enter(at.doc)
+    let bad = at.node.ix >= p.host.doc.nodes.len()
+    p.host.enter(p.top)
+    if bad { fail cdp_fail("Could not find node with given id") }
+    at
+}
+
+/// DevTools normally omits whitespace-only text from its tree, even
+/// inside <pre>. This is not HTML trimming: NBSP remains visible.
+priv fn tree_child(h: web.Host, n: base.NodeId, whitespace: bool) -> bool {
+    if whitespace || !(h.doc.at(n).kind is .Text) { return true }
+    for ch in h.doc.at(n).text.chars() {
+        if (ch >= 9 && ch <= 13) || ch == 32 || (ch >= 0x2000 && ch <= 0x200A) { continue }
+        if !(ch is 0x1680 | 0x2028 | 0x205F | 0x3000) { return true }
+    }
+    false
+}
+
+priv fn include_whitespace(c: Cdp, session: u32) -> bool {
+    c.sess.any({ s => s.ix == session && s.dom_whitespace })
+}
+
+/// Mirror the depth of a published subtree. A later shallow description
+/// must not forget children that were already delivered to this client.
+priv fn remember_children(mut s: PageSess, h: web.Host, n: base.NodeId, depth: i64) {
+    let x: view dom.Node = h.doc.at(n)
+    if !(x.kind is .Element | .Document | .Fragment) { return }
+    let id = node_number(h.at, n)
+    let opened = depth != 0 || (x.kids == 1 && h.doc.at(x.first).kind is .Text && tree_child(h, x.first, s.dom_whitespace))
+    if opened || s.dom_sent.lookup(id).is_none() { s.dom_sent.insert(id, opened) }
+    if depth == 0 { return }
+    let next = if depth < 0 || depth > 128 { 127 } else { depth - 1 }
+    let k = x.first
+    while k.is_some() {
+        remember_children(mut s, h, k, next)
+        k = h.doc.at(k).next
+    }
+    if x.shadow.is_some() { remember_children(mut s, h, x.shadow, next) }
+}
+
+/// A `DOM.Node` of the document the host is in, with children down to `depth`, -1 for all.
+priv fn node_json(c: Cdp, h: web.Host, n: base.NodeId, depth: i64, whitespace: bool) -> str {
+    let x: view dom.Node = h.doc.at(n)
+    let number = node_number(h.at, n)
+    let kind: u32 = match x.kind { .Element => 1, .Text => 3, .CData => 4, .ProcessingInstruction => 7, .Comment => 8, .Document => 9, .Doctype => 10, .Fragment => 11, .Attribute => 2 }
+    let local = if x.kind is .Element { base.own(h.doc.atoms.text(x.name)) } else { "" }
+    let name: str = match x.kind {
+        .Element => if x.ns is .Html { local.ascii_upper_str() } else { local.clone() }
+        .Text => "#text", .CData => "#cdata-section", .Comment => "#comment", .Document => "#document", .Fragment => "#document-fragment"
+        _ => base.own(h.doc.atoms.text(x.name))
+    }
+    let value = if x.kind is .Text | .Comment | .CData { x.text.clone() } else { "" }
+    let kids: Vec<str> = []
+    // Keep an only text child even in a shallow description. A client
+    // editing the text needs its ID, not just the parent's child count.
+    let next_depth: i64 = if depth < 0 || depth > 128 { 127 } else if depth > 0 { depth - 1 } else { 0 }
+    let count: u64 = 0
+    let k = x.first
+    while k.is_some() {
+        if tree_child(h, k, whitespace) {
+            count += 1
+            if depth != 0 || (x.kids == 1 && h.doc.at(k).kind is .Text) {
+                kids.push(node_json(c, h, k, next_depth, whitespace))
+            }
+        }
+        k = h.doc.at(k).next
+    }
+    let t = "{\"nodeId\":$number,\"backendNodeId\":$number,\"nodeType\":$kind,\"nodeName\":${q(name)},\"localName\":${q(local)},\"nodeValue\":${q(value)}"
+    if x.kind is .Element | .Document | .Fragment { t.push(",\"childNodeCount\":$count") }
+    if kids.len() > 0 { t.push(",\"children\":[${std.text.join(kids, ",")}]") }
+    if x.kind is .Element {
+        let at: Vec<str> = []
+        for a in x.attrs { at.push(q(h.doc.atoms.text(a.name))); at.push(q(a.value)) }
+        t.push(",\"attributes\":[${std.text.join(at, ",")}]")
+        if x.ns is .Svg { t.push(",\"isSVG\":true") }
+        if h.view.frames.lookup(n.ix) is .Some(d) {
+            let f = c.frame_of_doc(d)
+            if f != 0 && d < h.documents() {
+                // In-process frames have a document node even in a shallow
+                // tree. Selectors can use that ID as the root of a query.
+                let root = node_number(d, dom.PAGE)
+                t.push(",\"frameId\":\"${c.frames[f].id}\",\"contentDocument\":{\"nodeId\":$root,\"backendNodeId\":$root,\"nodeType\":9,\"nodeName\":\"#document\",\"localName\":\"\",\"nodeValue\":\"\",\"documentURL\":${q(c.frames[f].url)}}")
+            }
+        }
+        if x.parent == h.doc.root && x.name == base.atom.HTML { t.push(",\"frameId\":\"${frame_id_of(c, h, h.at)}\"") }
+        if x.shadow.is_some() && depth != 0 { t.push(",\"shadowRoots\":[${node_json(c, h, x.shadow, next_depth, whitespace)}]") }
+    }
+    if x.kind is .Document {
+        t.push(",\"documentURL\":${q(h.doc.url)},\"baseURL\":${q(if h.doc.base_url == "" { h.doc.url } else { h.doc.base_url })},\"xmlVersion\":\"\",\"compatibilityMode\":\"${if h.doc.quirks is .Yes { "QuirksMode" } else { "NoQuirksMode" }}\"")
+        if h.view.parent != web.NO_SLOT { t.push(",\"frameId\":\"${frame_id_of(c, h, h.at)}\"") }
+    }
+    t.push("}")
+    t
+}
+
+priv fn quad(r: base.Rect) -> str {
+    let x = r.x.to_f64()
+    let y = r.y.to_f64()
+    let x2 = x + r.w.to_f64()
+    let y2 = y + r.h.to_f64()
+    "[${num(x)},${num(y)},${num(x2)},${num(y)},${num(x2)},${num(y2)},${num(x)},${num(y2)}]"
+}
+
+priv fn quad_of(q: [base.Point; 4]) -> str {
+    let all: Vec<str> = []
+    for p in q { all.push(num(p.x.to_f64())); all.push(num(p.y.to_f64())) }
+    "[${std.text.join(all, ",")}]"
+}
+
+/// A query returns just numbers. Before sending them, reveal the paths from
+/// the document to those nodes so the client can find each in its local tree.
+/// Each parent is expanded at most once per tree version, even for queryAll.
+priv fn reveal(mut c: Cdp, h: web.Host, session: u32, matches: [base.NodeId]) {
+    for i in 0..c.sess.len() {
+        if c.sess[i].ix != session || !c.sess[i].dom { continue }
+        if c.sess[i].tree_doc != h.at || c.sess[i].tree_version != h.doc.version {
+            c.sess[i].tree_doc = h.at
+            c.sess[i].expanded = []
+            c.sess[i].tree_depth = 0
+            c.sess[i].tree_version = h.doc.version
+        }
+        let path: Vec<base.NodeId> = []
+        for n in matches {
+            // XPath and remote handles can explicitly name a filtered text
+            // node. Publish it separately, not as a child of the visible tree.
+            if !tree_child(h, n, c.sess[i].dom_whitespace) {
+                let text = node_json(c, h, n, 0, true)
+                c.emit_to(session, "DOM.setChildNodes", "{\"parentId\":0,\"nodes\":[$text]}")
+                continue
+            }
+            path.clear()
+            let parent = h.doc.at(n).parent
+            while parent.is_some() && c.sess[i].expanded.insert(node_number(h.at, parent)) {
+                path.push(parent)
+                parent = h.doc.at(parent).parent
+            }
+            // getDocument already sent the first few levels. Walk to the
+            // root only while we still need to account for those levels.
+            let depth: u64 = 0
+            let at = parent
+            while at.is_some() && depth < c.sess[i].tree_depth && depth < h.doc.nodes.len() {
+                depth += 1
+                at = h.doc.at(at).parent
+            }
+            for j in 0..path.len() {
+                if depth + j < c.sess[i].tree_depth { continue }
+                let up = path[path.len() - 1 - j]
+                send_children(mut c, h, session, up, 1)
+            }
+        }
+        return
+    }
+}
+
+priv fn send_children(mut c: Cdp, h: web.Host, session: u32, up: base.NodeId, depth: i64) {
+    let nodes: Vec<str> = []
+    for s in mut c.sess { if s.ix == session { remember_children(mut s, h, up, depth) } }
+    let whitespace = include_whitespace(c, session)
+    let k = h.doc.at(up).first
+    while k.is_some() {
+        if tree_child(h, k, whitespace) { nodes.push(node_json(c, h, k, depth - 1, whitespace)) }
+        k = h.doc.at(k).next
+    }
+    let data = "{\"parentId\":${node_number(h.at, up)},\"nodes\":[${std.text.join(nodes, ",")}]}"
+    c.emit_to(session, "DOM.setChildNodes", data)
+}
+
+/// Unlike a WebDriver element locator, DOM search can return text
+/// nodes too, including ones omitted from the default inspector tree.
+priv fn search_xpath(mut rt: js.Runtime, root: base.NodeId, query: str) -> Vec<base.NodeId> fails { js.Throw } {
+    let result = web.XPathEvaluatorBase_evaluate(mut rt, query, root, js.NULL, 7, web.NO_HANDLE)?
+    let count = web.XPathResult_snapshot_length(mut rt, result)?
+    let out: Vec<base.NodeId> = []
+    for i in 0..count {
+        let n = web.XPathResult_snapshot_item(mut rt, result, i)?
+        if n.is_some() && rt.host.doc.at(n).kind is .Element | .Text | .Comment { out.push(n) }
+    }
+    out
+}
+
+/// DevTools searches the main document by XPath, selector or text. Keep
+/// snapshots per session until discard, disconnection or the next document.
+priv fn search_nodes(mut p: web.Page, query: str) -> Vec<base.NodeId> {
+    let root = p.host.doc.root
+    if query.starts_with("/") || query.starts_with("./") || query.starts_with("(") {
+        let top = p.top
+        let h = p.open_heap(top) ?? return []
+        let matches = search_xpath(mut p.runtimes[h.ix], root, query) ?? []
+        p.close_heap(h)
+        return matches
+    }
+    if (try css.parse_selector(query)) is .Ok(selector) {
+        let found = css.query(p.host.doc, root, selector, false)
+        if !found.is_empty() { return found }
+    }
+    let out: Vec<base.NodeId> = []
+    let n = p.host.doc.at(root).first
+    while n.is_some() {
+        let x: view dom.Node = p.host.doc.at(n)
+        if (x.kind is .Text | .Comment && x.text.contains(query)) || x.attrs.any({ a => a.value.contains(query) }) {
+            out.push(n)
+        }
+        n = p.host.doc.next_in(n, root)
+    }
+    out
+}
+
+priv fn search_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> str fails { CdpError } {
+    for i in 0..c.sess.len() {
+        if c.sess[i].ix != session { continue }
+        if method == "DOM.performSearch" {
+            let query = j_str(v, "query").trim()
+            if query.is_empty() { fail cdp_params("Empty search query") }
+            if c.sess[i].searches.len() >= 16 { fail cdp_fail("Too many active searches") }
+            let nodes = search_nodes(mut p, query)
+            let count = nodes.len()
+            if count > 262144 { fail cdp_fail("Too many search results") }
+            let id = c.fresh_id()
+            c.sess[i].searches.insert(id.clone(), move nodes)
+            return "{\"searchId\":\"$id\",\"resultCount\":$count}"
+        }
+        let id = j_str(v, "searchId")
+        if method == "DOM.discardSearchResults" {
+            let _ = c.sess[i].searches.remove(id)
+            return "{}"
+        }
+        let first = j_at(v, "fromIndex").as_u64() ?? fail cdp_params("Invalid fromIndex")
+        let end = j_at(v, "toIndex").as_u64() ?? fail cdp_params("Invalid toIndex")
+        let .Some(snapshot) = c.sess[i].searches.get_view(id) else { fail cdp_fail("No search session with given id found") }
+        if first >= end || end > snapshot.len() { fail cdp_fail("Invalid search result range") }
+        let nodes = snapshot.slice(first, end)
+        let ids: Vec<str> = []
+        for n in nodes {
+            if n.ix >= p.host.doc.nodes.len() { fail cdp_fail("Search result no longer exists") }
+            ids.push("${node_number(p.top, n)}")
+        }
+        reveal(mut c, p.host, session, nodes)
+        return "{\"nodeIds\":[${std.text.join(ids, ",")}]}"
+    }
+    fail cdp_fail("Unknown session")
+}
+
+/// Use the same mutations as script, including the page's attribute hooks.
+/// Announce changes before the command reply so clients' node caches agree.
+priv fn edit_attributes(mut c: Cdp, mut rt: js.Runtime, a: NodeAt, method: str, v: std.json.Value) fails { CdpError } {
+    let n = a.node
+    if n.ix >= rt.host.doc.nodes.len() || !(rt.host.doc.at(n).kind is .Element) { fail cdp_fail("Node is not an element") }
+    let id = node_number(a.doc, n)
+    let name = j_str(v, "name")
+    let remove = method == "DOM.removeAttribute"
+    let changes: Vec<(str, str)> = []
+    if method == "DOM.setAttributesAsText" {
+        let text = j_at(v, "text").as_str() ?? fail cdp_params("Missing text")
+        // Parse just for the attributes; never insert this markup into the page.
+        let scratch = html.parse("<div $text>", html.Options { charset: "utf-8" })
+        let div = scratch.find(scratch.root, base.atom.DIV)
+        if div.is_none() { fail cdp_fail("Could not parse attributes") }
+        remove = !name.is_empty()
+        for attr in scratch.at(div).attrs {
+            let key = base.own(scratch.atoms.text(attr.name))
+            if key == name { remove = false }
+            changes.push((key, attr.value.clone()))
+        }
+    } else {
+        if name.is_empty() { fail cdp_params("Missing name") }
+        if !remove { changes.push((name.clone(), j_at(v, "value").as_str() ?? fail cdp_params("Missing value"))) }
+    }
+    for pair in changes {
+        web.set_attribute(mut rt, n, pair.0, pair.1) ?? fail cdp_fail("Invalid attribute name")
+        c.emit(.Dom, "DOM.attributeModified", "{\"nodeId\":$id,\"name\":${q(pair.0)},\"value\":${q(pair.1)}}")
+    }
+    if remove && web.Element_has_attribute(rt.host.doc, n, name) {
+        web.Element_remove_attribute(mut rt, n, name)
+        c.emit(.Dom, "DOM.attributeRemoved", "{\"nodeId\":$id,\"name\":${q(name)}}")
+    }
+}
+
+/// A text edit can change membership in one inspector's tree while
+/// remaining a plain character-data change for another.
+priv fn text_edited(mut c: Cdp, h: web.Host, n: base.NodeId, was_visible: bool) {
+    let visible = tree_child(h, n, false)
+    let id = node_number(h.at, n)
+    let parent = h.doc.at(n).parent
+    let home = c.home_of(c.frame_of_doc(h.at))
+    let up = if parent.is_some() { node_number(h.at, parent) } else { 0 }
+    let count: u64 = 0
+    if visible != was_visible && parent.is_some() {
+        let k = h.doc.at(parent).first
+        while k.is_some() {
+            if tree_child(h, k, false) { count += 1 }
+            k = h.doc.at(k).next
+        }
+    }
+    let changed = "{\"nodeId\":$id,\"characterData\":${q(h.doc.at(n).text)}}"
+    for i in 0..c.sess.len() {
+        if !c.sess[i].dom || (c.sess[i].worker != home && !(home != 0 && c.frames[home].remote && c.sess[i].whole)) { continue }
+        let session = c.sess[i].ix
+        let opened = c.sess[i].dom_sent.lookup(up) ?? continue
+        if c.sess[i].dom_whitespace || (visible && was_visible) {
+            if opened { c.emit_to(session, "DOM.characterDataModified", changed) }
+        } else if visible != was_visible {
+            if !opened {
+                c.emit_to(session, "DOM.childNodeCountUpdated", "{\"nodeId\":$up,\"childNodeCount\":$count}")
+            } else if visible {
+                let prev = h.doc.at(n).prev
+                while prev.is_some() && !tree_child(h, prev, false) { prev = h.doc.at(prev).prev }
+                let before = if prev.is_some() { node_number(h.at, prev) } else { 0 }
+                let node = node_json(c, h, n, 0, false)
+                c.emit_to(session, "DOM.childNodeInserted", "{\"parentNodeId\":$up,\"previousNodeId\":$before,\"node\":$node}")
+            } else {
+                c.emit_to(session, "DOM.childNodeRemoved", "{\"parentNodeId\":$up,\"nodeId\":$id}")
+            }
+        }
+    }
+}
+
+priv fn dom_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    // Asking for the document implicitly enables DOM events, too.
+    if method is "DOM.enable" | "DOM.disable" | "DOM.getDocument" | "DOM.getFlattenedDocument" {
+        for s in mut c.sess {
+            if s.ix != session { continue }
+            // Redundant enables leave the client's existing tree intact.
+            if method == "DOM.enable" && s.dom { continue }
+            s.dom = method != "DOM.disable"
+            if method is "DOM.enable" | "DOM.disable" {
+                s.dom_sent = Map.new()
+                s.dom_whitespace = s.dom && j_str(v, "includeWhitespace") == "all"
+                s.expanded = []
+                s.tree_depth = 0
+            }
+        }
+    }
+    match method {
+        "DOM.enable" | "DOM.disable" | "DOM.markUndoableState" => {}
+        "DOM.performSearch" | "DOM.getSearchResults" | "DOM.discardSearchResults" => {
+            return .Some(search_command(mut c, mut p, session, method, v)?)
+        }
+        "DOM.requestChildNodes" => {
+            let a = node_param(c, mut p, v)?
+            let depth = j_num(v, "depth", 1.0).to_i64()
+            if depth == 0 || depth < -1 { fail cdp_params("Invalid depth") }
+            p.host.enter(a.doc)
+            send_children(mut c, p.host, session, a.node, if depth == -1 { 128 } else { std.num.min(depth, 128) })
+        }
+        "DOM.describeNode" => {
+            let a = node_param(c, mut p, v)?
+            p.host.enter(a.doc)
+            let t = node_json(c, p.host, a.node, j_num(v, "depth", 0.0).to_i64(), include_whitespace(c, session))
+            return .Some("{\"node\":$t}")
+        }
+        "DOM.getDocument" => {
+            let depth = j_num(v, "depth", 2.0).to_i64()
+            for s in mut c.sess {
+                if s.ix == session {
+                    s.expanded = []
+                    s.dom_sent = Map.new()
+                    remember_children(mut s, p.host, p.host.doc.root, depth)
+                    s.tree_depth = if depth < 0 { 128 } else { std.num.min(depth.to_u64(), 128) }
+                    s.tree_doc = p.host.at
+                    s.tree_version = p.host.doc.version
+                }
+            }
+            let t = node_json(c, p.host, p.host.doc.root, depth, include_whitespace(c, session))
+            return .Some("{\"root\":$t}")
+        }
+        "DOM.getFlattenedDocument" => {
+            let whitespace = include_whitespace(c, session)
+            let all: Vec<str> = []
+            for s in mut c.sess {
+                if s.ix == session {
+                    s.dom_sent = Map.new()
+                    remember_children(mut s, p.host, p.host.doc.root, -1)
+                }
+            }
+            for i in 0..p.host.doc.nodes.len() {
+                let n = base.NodeId { ix: i.to_u32() }
+                if in_document(p.host.doc, n) && tree_child(p.host, n, whitespace) {
+                    all.push(node_json(c, p.host, n, 0, whitespace))
+                }
+            }
+            return .Some("{\"nodes\":[${std.text.join(all, ",")}]}")
+        }
+        "DOM.requestNode" => {
+            let a = node_param(c, mut p, v)?
+            p.host.enter(a.doc)
+            reveal(mut c, p.host, session, [a.node])
+            return .Some("{\"nodeId\":${node_number(a.doc, a.node)}}")
+        }
+        "DOM.pushNodesByBackendIdsToFrontend" => {
+            let ids: Vec<str> = []
+            let l = j_at(v, "backendNodeIds")
+            for i in 0..l.len() { if l.at_view(i) is .Some(x) { ids.push("${x.as_u64() ?? 0}") } }
+            return .Some("{\"nodeIds\":[${std.text.join(ids, ",")}]}")
+        }
+        "DOM.resolveNode" => {
+            let a = node_param(c, mut p, v)?
+            let frame = c.frame_of_doc(a.doc)
+            let ctx = if j_has(v, "executionContextId") { world_param(c, v, "executionContextId")? } else { main_world(c, frame) }
+            let b = Book { next: c.next_object, made: [] }
+            let h = open_context(c, mut p, ctx)?
+            let .Some(n) = web.far_wrap(mut p.runtimes[h.ix], a.doc, a.node) else { p.close_heap(h); fail cdp_fail("Node with given id does not belong to the document") }
+            let t = remote(mut p.runtimes[h.ix], n, ctx, mut b)
+            p.close_heap(h)
+            c.keep(b, c.frames[find_world(c, ctx) ?? 0].doc, ctx, j_str(v, "objectGroup"), session)
+            return .Some("{\"object\":$t}")
+        }
+        "DOM.setNodeValue" => {
+            let a = node_param(c, mut p, v)?
+            let value = j_at(v, "value").as_str() ?? fail cdp_params("Missing value")
+            p.host.enter(a.doc)
+            if !(p.host.doc.at(a.node).kind is .Text) { fail cdp_fail("Node is not text") }
+            let visible = tree_child(p.host, a.node, false)
+            let h = p.open_heap(a.doc) ?? fail cdp_fail("No document")
+            web.CharacterData_set_data(mut p.runtimes[h.ix], a.node, value)
+            p.close_heap(h)
+            p.host.enter(a.doc)
+            text_edited(mut c, p.host, a.node, visible)
+        }
+        "DOM.setAttributeValue" | "DOM.setAttributesAsText" | "DOM.removeAttribute" => {
+            let a = node_param(c, mut p, v)?
+            let h = p.open_heap(a.doc) ?? fail cdp_fail("No document")
+            let result = try edit_attributes(mut c, mut p.runtimes[h.ix], a, method, v)
+            p.close_heap(h)
+            if result is .Err(e) { fail cdp_fail(e.message) }
+        }
+        "DOM.getAttributes" => {
+            let a = node_param(c, mut p, v)?
+            p.host.enter(a.doc)
+            let at: Vec<str> = []
+            for x in p.host.doc.at(a.node).attrs { at.push(q(p.host.doc.atoms.text(x.name))); at.push(q(x.value)) }
+            return .Some("{\"attributes\":[${std.text.join(at, ",")}]}")
+        }
+        "DOM.getOuterHTML" => {
+            let a = node_param(c, mut p, v)?
+            p.host.enter(a.doc)
+            return .Some("{\"outerHTML\":${q(html.serialize(p.host.doc, a.node, true))}}")
+        }
+        "DOM.querySelector" | "DOM.querySelectorAll" => {
+            let a = node_param(c, mut p, v)?
+            let list = css.parse_selector(j_str(v, "selector")) catch { css.BadSelector { .. } => fail cdp_fail("DOM Error while querying") }
+            p.host.enter(a.doc)
+            let one = method == "DOM.querySelector"
+            let found = css.query(p.host.doc, a.node, list, one)
+            reveal(mut c, p.host, session, found)
+            let ids: Vec<str> = []
+            for n in found { ids.push("${node_number(a.doc, n)}") }
+            return .Some(if one { "{\"nodeId\":${if ids.is_empty() { "0" } else { ids[0].clone() }}}" } else { "{\"nodeIds\":[${std.text.join(ids, ",")}]}" })
+        }
+        "DOM.getFrameOwner" => {
+            let f = c.frame_of(j_str(v, "frameId")) ?? fail cdp_fail("Frame with the given id was not found.")
+            if f == 0 { fail cdp_fail("Frame with the given id does not belong to the target.") }
+            let up = c.frames[c.frames[f].parent].doc
+            let n = node_number(up, c.frames[f].owner)
+            return .Some("{\"backendNodeId\":$n,\"nodeId\":$n}")
+        }
+        "DOM.getContentQuads" => {
+            let a = node_param(c, mut p, v)?
+            let quads: Vec<str> = []
+            for r in node_corners(mut p, a) { quads.push(quad_of(r)) }
+            return .Some("{\"quads\":[${std.text.join(quads, ",")}]}")
+        }
+        "DOM.getBoxModel" => return .Some(box_model(c, mut p, v)?)
+        "DOM.scrollIntoViewIfNeeded" => {
+            let a = node_param(c, mut p, v)?
+            p.host.enter(a.doc)
+            let there = a.node.ix < p.host.doc.nodes.len() && web.connected(p.host.doc, a.node)
+            let shown = there && web.shows(mut p.host, a.node)
+            p.host.enter(p.top)
+            if !there { fail cdp_fail("Node is detached from document") }
+            if !shown { fail cdp_fail("Node does not have a layout object") }
+            p.host.enter(a.doc)
+            web.scroll_to_node(mut p.host, a.node)
+            p.host.enter(p.top)
+        }
+        "DOM.focus" => {
+            let a = node_param(c, mut p, v)?
+            if p.open_heap(a.doc) is .Some(h) { web.user_focus(mut p.runtimes[h.ix], a.node); p.close_heap(h) }
+        }
+        "DOM.getNodeForLocation" => {
+            let x = j_num(v, "x", 0.0).to_f32()
+            let y = j_num(v, "y", 0.0).to_f32()
+            let a = hit(mut p, x, y)
+            if a.node.is_none() { fail cdp_fail("No node found at given location") }
+            return .Some("{\"backendNodeId\":${node_number(a.doc, a.node)},\"frameId\":\"${c.frames[c.frame_of_doc(a.doc)].id}\",\"nodeId\":${node_number(a.doc, a.node)}}")
+        }
+        "DOM.setFileInputFiles" => {
+            let a = node_param(c, mut p, v)?
+            let files: Vec<str> = []
+            let l = j_at(v, "files")
+            for i in 0..l.len() { if l.at_view(i) is .Some(x) { files.push(x.as_str() ?? "") } }
+            set_files(mut p, a, files, c.config.files)?
+        }
+        "DOM.getNodesForSubtreeByStyle" => fail cdp_fail("$method isn't supported")
+        _ => fail unknown(method)
+    }
+    .Some("{}")
+}
+
+priv fn box_model(c: Cdp, mut p: web.Page, v: std.json.Value) -> str fails { CdpError } {
+    let a = node_param(c, mut p, v)?
+    let rects = node_rects(mut p, a)
+    if rects.is_empty() { fail cdp_fail("Could not compute box model.") }
+    let r = rects[0]
+    p.host.enter(a.doc)
+    let ix = p.host.view.tree.of_node[a.node.ix]
+    let zero = base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 }
+    let m = if ix == layout.NONE { zero } else { p.host.view.tree.boxes[ix].margin }
+    let b = if ix == layout.NONE { zero } else { p.host.view.tree.boxes[ix].border }
+    let d = if ix == layout.NONE { zero } else { p.host.view.tree.boxes[ix].padding }
+    p.host.enter(p.top)
+    let pad = base.Rect { x: r.x + b.l, y: r.y + b.t, w: r.w - b.l - b.r, h: r.h - b.t - b.b }
+    let inner = base.Rect { x: pad.x + d.l, y: pad.y + d.t, w: pad.w - d.l - d.r, h: pad.h - d.t - d.b }
+    let outer = base.Rect { x: r.x - m.l, y: r.y - m.t, w: r.w + m.l + m.r, h: r.h + m.t + m.b }
+    "{\"model\":{\"content\":${quad(inner)},\"padding\":${quad(pad)},\"border\":${quad(r)},\"margin\":${quad(outer)},\"width\":${num(std.f64.round(r.w.to_f64()))},\"height\":${num(std.f64.round(r.h.to_f64()))}}}"
+}

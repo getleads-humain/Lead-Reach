@@ -1,0 +1,181 @@
+/// Web Locks: https://w3c.github.io/web-locks/. One queue per document: a page's own tabs, frames and
+/// workers have heaps of their own here and don't wait for each other.
+namespace web
+
+pub struct Lock { priv name: str = "", priv mode: LockMode = .Exclusive }
+
+/// A request, waiting or granted, in the order they came.
+priv struct LockEntry {
+    priv id: u32
+    priv name: str
+    priv mode: LockMode
+    priv held: bool = false
+    /// Its callback has been called: from then on a signal changes nothing.
+    priv started: bool = false
+    priv promise: js.Root
+    priv callback: js.Root
+    priv signal: js.Root
+}
+pub struct LockQueue { priv next: u32 = 0, priv client: str = "", priv entries: Vec<LockEntry> = [] }
+
+pub fn NavigatorLocks_locks(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_LOCK_MANAGER) }
+pub fn Lock_name(rt: js.Runtime, this: Handle) -> str { rt.host.slots.lock.at[this.ix].name.clone() }
+pub fn Lock_mode(rt: js.Runtime, this: Handle) -> LockMode { rt.host.slots.lock.at[this.ix].mode }
+
+pub fn LockManager_request(mut rt: js.Runtime, name: str, callback: js.Value) -> js.Value fails { js.Throw } {
+    let options = LockOptions.from_js(mut rt, js.UNDEFINED)?
+    LockManager_request_2(mut rt, name, options, callback)?
+}
+pub fn LockManager_request_2(mut rt: js.Runtime, name: str, options: LockOptions, callback: js.Value) -> js.Value fails { js.Throw } {
+    let has_signal = options.signal != NO_HANDLE
+    let wrong = if name.starts_with("-") { "Names cannot start with '-'." }
+        else if has_signal && options.steal { "The 'signal' and 'steal' options cannot be used together." }
+        else if has_signal && options.if_available { "The 'signal' and 'ifAvailable' options cannot be used together." }
+        else if options.steal && options.if_available { "The 'steal' and 'ifAvailable' options cannot be used together." }
+        else if options.steal && options.mode is .Shared { "The 'steal' option may only be used with 'exclusive' locks." }
+        else { "" }
+    if wrong != "" { fail win_error(mut rt, "NotSupportedError", "Failed to execute 'request' on 'LockManager': $wrong") }
+    if has_signal { AbortSignal_throw_if_aborted(rt, options.signal)? }
+    if rt.host.view.retired { fail win_error(mut rt, "InvalidStateError", "Failed to execute 'request' on 'LockManager': The document is not active.") }
+    if rt.host.view.opaque_origin { fail win_error(mut rt, "SecurityError", "Failed to execute 'request' on 'LockManager': Access to the Locks API is denied in this context.") }
+    let promise = rt.new_promise()
+    if options.if_available && !lock_free(rt.host.platform.realm.locks, name, options.mode, rt.host.platform.realm.locks.entries.len()) {
+        win_job(mut rt, 23, [promise, callback], 0)
+        return promise
+    }
+    let signal = if has_signal { wrap_abort_signal(mut rt, options.signal) } else { js.UNDEFINED }
+    let entry = LockEntry { id: rt.host.platform.realm.locks.next, name: base.own(name), mode: options.mode, promise: rt.root(promise), callback: rt.root(callback), signal: rt.root(signal) }
+    rt.host.platform.realm.locks.next = rt.host.platform.realm.locks.next.wrapping_add(1)
+    if options.steal {
+        steal_lock(mut rt, name)
+        // Before everyone who waits.
+        entry.held = true
+        let id = entry.id
+        rt.host.platform.realm.locks.entries.insert(0, move entry) catch { _ => () }
+        win_job(mut rt, 20, [js.Value.uint(id.to_u64())], 0)
+        return promise
+    }
+    rt.host.platform.realm.locks.entries.push(move entry)
+    grant_locks(mut rt, name)
+    promise
+}
+
+/// Whether nothing among the first `n` requests stands in the way.
+priv fn lock_free(q: LockQueue, name: str, mode: LockMode, n: u64) -> bool {
+    for i in 0..n {
+        let e: view LockEntry = q.entries[i]
+        if e.name == name && !(e.held && e.mode is .Shared && mode is .Shared) { return false }
+    }
+    true
+}
+priv fn grant_locks(mut rt: js.Runtime, name: str) {
+    for i in 0..rt.host.platform.realm.locks.entries.len() {
+        let e: view LockEntry = rt.host.platform.realm.locks.entries[i]
+        if e.held || e.name != name { continue }
+        if !lock_free(rt.host.platform.realm.locks, name, e.mode, i) { return }
+        let id = e.id
+        rt.host.platform.realm.locks.entries[i].held = true
+        win_job(mut rt, 20, [js.Value.uint(id.to_u64())], 0)
+    }
+}
+priv fn lock_at(rt: js.Runtime, id: u32) -> Option<u64> { rt.host.platform.realm.locks.entries.find_index { e => e.id == id } }
+
+/// Take request `i` out. Gives its promise.
+priv fn drop_lock(mut rt: js.Runtime, i: u64) -> js.Value {
+    let e = rt.host.platform.realm.locks.entries.remove(i) catch { _ => return js.UNDEFINED }
+    let p = rt.rooted(e.promise)
+    rt.unroot(e.promise)
+    rt.unroot(e.callback)
+    rt.unroot(e.signal)
+    grant_locks(mut rt, e.name)
+    p
+}
+priv fn steal_lock(mut rt: js.Runtime, name: str) {
+    let broken: Vec<js.Root> = []
+    let i = rt.host.platform.realm.locks.entries.len()
+    while i != 0 {
+        i -= 1
+        if !rt.host.platform.realm.locks.entries[i].held || rt.host.platform.realm.locks.entries[i].name != name { continue }
+        let e = rt.host.platform.realm.locks.entries.remove(i) catch { _ => return }
+        rt.unroot(e.callback)
+        rt.unroot(e.signal)
+        broken.push(e.promise)
+    }
+    for r in broken {
+        let p = rt.rooted(r)
+        rt.unroot(r)
+        let e = win_error(mut rt, "AbortError", "Lock broken by another request with the 'steal' option.")
+        rt.reject(p, e.v)
+    }
+}
+
+/// The turns of a request, from `win_run_job`: 20 it was granted, 21 and 22 what its callback promised came
+/// or failed, 23 the lock isn't available.
+priv fn lock_turn(mut rt: js.Runtime, id: u32, f: js.Value, result: js.Value) {
+    if id == 23 {
+        let p = rt.hidden(f, 2)
+        let v = rt.call(rt.hidden(f, 3), js.UNDEFINED, [js.NULL]) catch { js.Throw { v } => { rt.reject(p, v); return } }
+        rt.resolve(p, v)
+        return
+    }
+    let number = rt.hidden(f, 2)
+    let .Some(i) = lock_at(rt, number.as_num().to_u32()) else { return }
+    if id == 21 { let p = drop_lock(mut rt, i); rt.resolve(p, result); return }
+    if id == 22 { let p = drop_lock(mut rt, i); rt.reject(p, result); return }
+    rt.host.platform.realm.locks.entries[i].started = true
+    let h = add_lock(mut rt, Lock { name: rt.host.platform.realm.locks.entries[i].name.clone(), mode: rt.host.platform.realm.locks.entries[i].mode })
+    let lock = wrap_lock(mut rt, h)
+    let callback = rt.rooted(rt.host.platform.realm.locks.entries[i].callback)
+    let settled = try rt.call(callback, js.UNDEFINED, [lock])
+    let promise = match settled {
+        .Ok(v) => rt.promise_of(v) catch { js.Throw { v: e } => { let p = rt.new_promise(); rt.reject(p, e); p } }
+        .Err(e) => { let p = rt.new_promise(); rt.reject(p, e.v); p }
+    }
+    let done = rt.new_native_with(rt.host.platform.realm.task_mod, 21, "", 1, [number])
+    let failed = rt.new_native_with(rt.host.platform.realm.task_mod, 22, "", 1, [number])
+    let _ = rt.then(promise, done, failed)
+}
+
+/// A request that still waits ends with its signal. One that was granted goes on.
+priv fn locks_aborted(mut rt: js.Runtime, signal: js.Value) {
+    let i = rt.host.platform.realm.locks.entries.len()
+    while i != 0 {
+        i -= 1
+        if i >= rt.host.platform.realm.locks.entries.len() { continue }
+        if rt.host.platform.realm.locks.entries[i].started || rt.rooted(rt.host.platform.realm.locks.entries[i].signal) != signal { continue }
+        let reason = AbortSignal_reason(rt, Handle { ix: unwrap(rt, signal).ix })
+        let p = drop_lock(mut rt, i)
+        rt.reject(p, reason)
+    }
+}
+
+pub fn LockManager_query(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    if rt.host.view.retired { fail win_error(mut rt, "InvalidStateError", "Failed to execute 'query' on 'LockManager': The document is not active.") }
+    if rt.host.view.opaque_origin { fail win_error(mut rt, "SecurityError", "Failed to execute 'query' on 'LockManager': Access to the Locks API is denied in this context.") }
+    let out = rt.new_object()
+    let held = rt.new_array([])
+    let pending = rt.new_array([])
+    // Names this document only as long as it lives.
+    if rt.host.platform.realm.locks.client.is_empty() {
+        let bytes = random_bytes(mut rt, 16) ?? []
+        // Without a random source (no page around it) the time will do: nothing else sees this name.
+        let t = now()
+        while bytes.len() < 16 { bytes.push(t.to_u8()); t = t.rotate_right(8) }
+        rt.host.platform.realm.locks.client = std.enc.hex_str(bytes)
+    }
+    let client = rt.host.platform.realm.locks.client.clone()
+    for i in 0..rt.host.platform.realm.locks.entries.len() {
+        let e: view LockEntry = rt.host.platform.realm.locks.entries[i]
+        let on = e.held
+        let mode = base.own(e.mode.text())
+        let name = e.name.clone()
+        let o = rt.new_object()
+        win_text(mut rt, o, "clientId", client)
+        win_text(mut rt, o, "mode", mode)
+        win_text(mut rt, o, "name", name)
+        rt.array_push(if on { held } else { pending }, o)
+    }
+    win_put(mut rt, out, "held", held)
+    win_put(mut rt, out, "pending", pending)
+    out
+}

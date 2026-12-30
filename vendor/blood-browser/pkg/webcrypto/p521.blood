@@ -1,0 +1,633 @@
+/// P-521: adapted from Blood pkg/tls/{ecdsa,ecdsa_rcb_tests}.blood
+/// (MIT © 2026 Anomaly, see LICENSE). Nine limbs, 66-byte SEC1 fields.
+/// Fixed-window complete RCB formulas for secret scalar multiplication.
+namespace webcrypto
+
+
+/// One modulus m of a curve, its field prime or its group order, with what Montgomery
+/// arithmetic on it needs (Montgomery 1985). R is 2^(64·limbs), and a number x below m is
+/// worked on as x·R mod m, its Montgomery form.
+@derive(Copy)
+priv struct P521Mod {
+    /// Limbs in use: 9 on P-521. The rest are zero in every number.
+    priv limbs: u64
+    priv m: [u64; 9]
+    /// -1/m mod 2^64.
+    priv n0: u64
+    /// R mod m, which is 1 in Montgomery form.
+    priv one: [u64; 9]
+    /// R^2 mod m: the Montgomery product of x with it is x in Montgomery form.
+    priv rr: [u64; 9]
+}
+
+/// A point of a curve in projective coordinates, each in Montgomery form: (X : Y : Z) is the
+/// affine point (X/Z, Y/Z), and the point at infinity is (0 : Y : 0) for any Y but 0.
+priv struct P521Point { priv guard: WipeGuard, priv x: [u64; 9], priv y: [u64; 9], priv z: [u64; 9] }
+
+/// The affine coordinates of a point, as plain numbers below the field prime.
+priv struct P521Affine { priv guard: WipeGuard, priv x: [u64; 9], priv y: [u64; 9] }
+
+/// Public domain parameters of y^2 = x^3 - 3x + b over `p` with generator `(gx, gy)` of prime
+/// order `n`, all in Montgomery form (no secrets).
+@derive(Copy)
+priv struct P521Curve { priv p: P521Mod, priv n: P521Mod, priv b: [u64; 9], priv gx: [u64; 9], priv gy: [u64; 9] }
+
+/// The Montgomery constants of an odd modulus above 1, worked out from the modulus alone.
+priv fn p521_mod_new(limbs: u64, m: [u64; 9]) -> P521Mod {
+    // R mod m is 1 doubled mod m once for each bit of R, and R^2 mod m is that doubled again.
+    let bare: P521Mod = P521Mod { limbs, m, n0: mont_n0inv(m[0]), one: [0; 9], rr: [0; 9] }
+    let one: [u64; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0]
+    for _: u64 in 0..64 * limbs { one = p521_mod_add(bare, one, one) }
+    let rr: [u64; 9] = one
+    for _: u64 in 0..64 * limbs { rr = p521_mod_add(bare, rr, rr) }
+    P521Mod { one, rr, ..bare }
+}
+
+/// The limbs of a sum or a difference, and the carry or borrow out of its top limb.
+@derive(Copy)
+priv struct P521Sum { priv limbs: [u64; 9], priv carry: u64 }
+
+/// a + b over the low `limbs` limbs.
+priv fn p521_int_add(a: [u64; 9], b: [u64; 9], limbs: u64) -> P521Sum {
+    let out: [u64; 9] = [0; 9]
+    let carry: u64 = mont_add_into(mut out, a, b, limbs)
+    P521Sum { limbs: out, carry }
+}
+
+/// a - b over the low `limbs` limbs. The borrow is 1 exactly when a < b.
+priv fn p521_int_sub(a: [u64; 9], b: [u64; 9], limbs: u64) -> P521Sum {
+    let out: [u64; 9] = [0; 9]
+    let carry: u64 = mont_sub_into(mut out, a, b, limbs)
+    P521Sum { limbs: out, carry }
+}
+
+/// `a` when `bit` is 1 and `b` when it is 0, over the low `limbs` limbs.
+priv fn p521_int_select(bit: u64, a: [u64; 9], b: [u64; 9], limbs: u64) -> [u64; 9] {
+    let out: [u64; 9] = [0; 9]
+    mont_select_into(bit, mut out, a, b, limbs)
+    out
+}
+
+/// 1 when `a` is zero and 0 otherwise, with no branch.
+priv fn p521_int_is_zero(a: [u64; 9]) -> u64 { mont_is_zero(a, 9) }
+
+priv fn p521_int_eq(a: [u64; 9], b: [u64; 9]) -> bool { mont_eq(a, b, 9) }
+
+/// The number `src` spells, most significant byte first (SEC 1 §2.3.8).
+priv fn p521_int_from_be(src: [u8]) -> [u64; 9] requires src.len <= 66 {
+    let out: [u64; 9] = [0; 9]
+    mont_load_be(mut out, src)
+    out
+}
+/// Overwrites a 9-limb secret integer in place via `std.mem.volatile_zero_slice`.
+@inline
+priv fn p521_wipe_int(mut a: [u64; 9]) { std.mem.volatile_zero_slice(mut a) }
+
+priv fn p521_int_wipe_point(mut p: P521Point) {
+    p521_wipe_int(mut p.x)
+    p521_wipe_int(mut p.y)
+    p521_wipe_int(mut p.z)
+}
+
+priv fn p521_disarm_point(move p: P521Point) {
+    let P521Point { guard, .. } = p
+    webcrypto.internal.disarm_wipe_guard(move guard)
+}
+
+priv fn p521_int_wipe_affine(mut a: P521Affine) {
+    p521_wipe_int(mut a.x)
+    p521_wipe_int(mut a.y)
+}
+
+priv fn p521_disarm_affine(move a: P521Affine) {
+    let P521Affine { guard, .. } = a
+    webcrypto.internal.disarm_wipe_guard(move guard)
+}
+
+/// `p521_wipe_int` over the three coordinates of a point, wiping in place then consuming it.
+priv fn p521_wipe_point(move p: P521Point) {
+    p521_int_wipe_point(mut p)
+    p521_disarm_point(move p)
+}
+
+/// carry·R + a mod m, for a value below 2m: m comes off once, when the value carried past R or
+/// m subtracts from it with no borrow. Every modular operation ends here.
+@inline
+priv fn p521_mod_trim(m: P521Mod, a: [u64; 9], carry: u64) -> [u64; 9] {
+    let less: P521Sum = p521_int_sub(a, m.m, m.limbs)
+    p521_int_select(carry | (less.carry ^ 1), less.limbs, a, m.limbs)
+}
+
+/// a + b mod m, for a and b below m.
+@inline
+priv fn p521_mod_add(m: P521Mod, a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let sum: P521Sum = p521_int_add(a, b, m.limbs)
+    p521_mod_trim(m, sum.limbs, sum.carry)
+}
+
+/// a - b mod m, for a and b below m: m goes back on when the difference borrowed.
+@inline
+priv fn p521_mod_sub(m: P521Mod, a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let diff: P521Sum = p521_int_sub(a, b, m.limbs)
+    p521_int_select(diff.carry, p521_int_add(diff.limbs, m.m, m.limbs).limbs, diff.limbs, m.limbs)
+}
+
+/// 2a mod m and 3a mod m.
+@inline
+priv fn p521_mod_dbl(m: P521Mod, a: [u64; 9]) -> [u64; 9] { p521_mod_add(m, a, a) }
+@inline
+priv fn p521_mod_triple(m: P521Mod, a: [u64; 9]) -> [u64; 9] { p521_mod_add(m, p521_mod_dbl(m, a), a) }
+
+/// The Montgomery product a·b/R mod m (Montgomery 1985), in the coarsely integrated operand
+/// scanning of Koç, Acar and Kaliski (1996): each round adds a times one limb of b, then the
+/// multiple of m that zeroes the low limb, and drops that limb. One of a and b must be below m;
+/// the other may be any number of `limbs` limbs, and the running value stays below their sum
+/// plus m, so one limb past the top holds it and `mont_reduce` ends it. Reuses caller scratch `t`
+/// (`mont_mul_raw` overwrites `t[0..=m.limbs]` without a separate zero pass); callers with secret operands wipe `t` once outside.
+@inline
+priv fn p521_mod_mul_scratch(m: P521Mod, a: [u64; 9], b: [u64; 9], mut t: [u64; 10]) -> [u64; 9] {
+    mont_mul_raw(mut t, a, b, m.m, m.limbs, m.n0)
+    let out: [u64; 9] = [0; 9]
+    mont_reduce(mut out, t, m.m, m.limbs)
+    out
+}
+
+/// Public-input wrapper around `p521_mod_mul_scratch`; does not wipe its local accumulator.
+/// Callers with secret operands must pass reusable scratch to `p521_mod_mul_scratch`.
+priv fn p521_mod_mul(m: P521Mod, a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let t: [u64; 10] = [0; 10]
+    p521_mod_mul_scratch(m, a, b, mut t)
+}
+
+/// `a` below m carried into Montgomery form (public inputs only).
+priv fn p521_mod_enter(m: P521Mod, a: [u64; 9]) -> [u64; 9] { p521_mod_mul(m, a, m.rr) }
+
+/// The point at infinity, the zero of the group.
+priv fn p521_point_zero(c: P521Curve) -> P521Point { P521Point { guard: WipeGuard.new(), x: [0; 9], y: c.p.one, z: [0; 9] } }
+
+/// The point `point` encodes, when it is one `p521_point_valid` takes (SEC 1 §2.3.4, §3.2.2.1):
+/// whoever holds an `P521Point` from here holds a point of the curve other than its zero.
+priv fn p521_point_read(c: P521Curve, point: [u8]) -> Option<P521Point> {
+    let f: P521Mod = c.p
+    let len: u64 = 66
+    if point.len != 1 + 2 * len { return .None }
+    if point[0] != 0x04 { return .None }
+    let x: [u64; 9] = p521_int_from_be(point[1..1 + len])
+    let y: [u64; 9] = p521_int_from_be(point[1 + len..point.len])
+    if p521_int_sub(x, f.m, f.limbs).carry == 0 || p521_int_sub(y, f.m, f.limbs).carry == 0 { return .None }
+    let at: P521Point = P521Point { guard: WipeGuard.new(), x: p521_mod_enter(f, x), y: p521_mod_enter(f, y), z: f.one }
+    let cube: [u64; 9] = p521_mod_mul(f, p521_mod_mul(f, at.x, at.x), at.x)
+    let curve: [u64; 9] = p521_mod_add(f, p521_mod_sub(f, cube, p521_mod_triple(f, at.x)), c.b)
+    if p521_int_eq(p521_mod_mul(f, at.y, at.y), curve) { Option.Some(at) } else { p521_wipe_point(move at); Option.None }
+}
+
+/// 1 when 1 <= k < n and 0 otherwise, with no branch: the range of a private scalar, and of
+/// the r and the s of a signature. `black_box` keeps the combined bit opaque so callers such as
+/// `p521_scalar_accepted` cannot be split into separate `carry` and `is_zero` branches under LTO.
+/// Callers must pass `k[n.limbs..9] == 0`.
+priv fn p521_scalar_in_range(n: P521Mod, k: [u64; 9]) -> u64 requires n.limbs <= 9 {
+    let borrow = false
+    for i: u64 in 0..n.limbs {
+        let (_, b) = std.u64.borrowing_sub(k[i], n.m[i], borrow)
+        borrow = b
+    }
+    let (bw, _) = std.u64.carrying_add(0u64, 0u64, borrow)
+    (bw & (p521_int_is_zero(k) ^ 1)).black_box()
+}
+
+/// `p521_wipe_int` for the 10-limb unreduced CIOS Montgomery accumulator in `p521_mod_mul_scratch`.
+@inline
+priv fn p521_wipe_wide(mut a: [u64; 10]) { std.mem.volatile_zero_slice(mut a) }
+
+/// Reusable caller-owned scratch for `p521_point_add_scratch`. `p521_point_mul` overwrites the same
+/// slots across every ladder step and wipes them once on exit; public callers skip the wipe.
+priv struct P521AddScratch {
+    priv wide: [u64; 10]
+    priv xx: [u64; 9]
+    priv yy: [u64; 9]
+    priv zz: [u64; 9]
+    priv xy: [u64; 9]
+    priv yz: [u64; 9]
+    priv xz: [u64; 9]
+    priv s: [u64; 9]
+    priv u: [u64; 9]
+    priv v: [u64; 9]
+    priv w: [u64; 9]
+    priv t: [u64; 9]
+    priv p0: [u64; 9]
+    priv p1: [u64; 9]
+}
+
+priv fn p521_add_scratch_new() -> P521AddScratch {
+    P521AddScratch {
+        wide: [0; 10]
+        xx: [0; 9]
+        yy: [0; 9]
+        zz: [0; 9]
+        xy: [0; 9]
+        yz: [0; 9]
+        xz: [0; 9]
+        s: [0; 9]
+        u: [0; 9]
+        v: [0; 9]
+        w: [0; 9]
+        t: [0; 9]
+        p0: [0; 9]
+        p1: [0; 9]
+    }
+}
+
+priv fn p521_wipe_add_scratch(mut sc: P521AddScratch) {
+    p521_wipe_wide(mut sc.wide)
+    p521_wipe_int(mut sc.xx)
+    p521_wipe_int(mut sc.yy)
+    p521_wipe_int(mut sc.zz)
+    p521_wipe_int(mut sc.xy)
+    p521_wipe_int(mut sc.yz)
+    p521_wipe_int(mut sc.xz)
+    p521_wipe_int(mut sc.s)
+    p521_wipe_int(mut sc.u)
+    p521_wipe_int(mut sc.v)
+    p521_wipe_int(mut sc.w)
+    p521_wipe_int(mut sc.t)
+    p521_wipe_int(mut sc.p0)
+    p521_wipe_int(mut sc.p1)
+}
+
+/// `a` carried out of Montgomery form, reusing caller scratch `t`.
+priv fn p521_mod_leave_scratch(m: P521Mod, a: [u64; 9], mut t: [u64; 10]) -> [u64; 9] { p521_mod_mul_scratch(m, a, [1, 0, 0, 0, 0, 0, 0, 0, 0], mut t) }
+
+/// 1/a mod m, in and out of Montgomery form, as `a^(m - 2)` (Fermat, prime `m`) via a 4-bit
+/// fixed window (returns `[0; 9]` for `a == 0`). All branches and table indices depend strictly
+/// on the public modulus `m.m`. Reuses caller scratch `t` across every step (secret callers
+/// wipe `t` once after) and wipes the precomputed power table `tab` before return.
+priv fn p521_mod_inv_scratch(m: P521Mod, a: [u64; 9], mut t: [u64; 10]) -> [u64; 9] {
+    let windows: u64 = 16 * m.limbs
+    let e: [u64; 9] = p521_int_sub(m.m, [2, 0, 0, 0, 0, 0, 0, 0, 0], m.limbs).limbs
+    let tab: [[u64; 9]; 16] = [[0u64; 9]; 16]
+    tab[1] = a
+    for i: u64 in 2..16 { tab[i] = p521_mod_mul_scratch(m, tab[i - 1], a, mut t) }
+    let out: [u64; 9] = m.one
+    let started: bool = false
+    for step: u64 in 0..windows {
+        if started {
+            out = p521_mod_mul_scratch(m, out, out, mut t)
+            out = p521_mod_mul_scratch(m, out, out, mut t)
+            out = p521_mod_mul_scratch(m, out, out, mut t)
+            out = p521_mod_mul_scratch(m, out, out, mut t)
+        }
+        let nib_ix: u64 = windows - 1 - step
+        let d: u64 = (e[nib_ix >> 4] >> ((nib_ix & 15) << 2)) & 0xfu64
+        if d != 0u64 {
+            out = if started { p521_mod_mul_scratch(m, out, tab[d], mut t) } else { tab[d] }
+            started = true
+        }
+    }
+    for i: u64 in 0..16 { p521_wipe_int(mut tab[i]) }
+    out
+}
+
+/// Public-input wrapper around `p521_mod_inv_scratch`; does not wipe its local accumulator.
+priv fn p521_mod_inv(m: P521Mod, a: [u64; 9]) -> [u64; 9] {
+    let t: [u64; 10] = [0; 10]
+    p521_mod_inv_scratch(m, a, mut t)
+}
+
+/// a1·b2 + a2·b1 from one product and the two a caller already has, `aa` = a1·a2 and
+/// `bb` = b1·b2: it is (a1 + b1)(a2 + b2) - aa - bb, reusing caller scratch `wide`.
+@inline
+priv fn p521_mod_cross(m: P521Mod, a1: [u64; 9], b1: [u64; 9], a2: [u64; 9], b2: [u64; 9], aa: [u64; 9], bb: [u64; 9], mut both: [u64; 9], mut wide: [u64; 10]) -> [u64; 9] {
+    both = p521_mod_mul_scratch(m, p521_mod_add(m, a1, b1), p521_mod_add(m, a2, b2), mut wide)
+    p521_mod_sub(m, p521_mod_sub(m, both, aa), bb)
+}
+
+/// p + q for any two points of the curve, by the complete formulas for a = -3 of Renes,
+/// Costello and Batina (2016, algorithm 4): one run of field operations with no case for equal
+/// points, opposite points or the point at infinity, so it doubles as well, and what it does
+/// tells nothing of what it adds. With xy for X1·Y2 + X2·Y1 and likewise yz and xz:
+///
+///     s = 3(xz - b·zz)          u = yy + s          v = yy - s
+///     w = 3(b·xz - 3zz - xx)    t = 3(xx - zz)
+///     X3 = xy·u - yz·w          Y3 = u·v + t·w      Z3 = yz·v + xy·t
+///
+/// Writes every intermediate into caller-owned `sc` without wiping; secret callers wipe `sc` once
+/// outside the ladder loop.
+priv fn p521_point_add_scratch(c: P521Curve, p: P521Point, q: P521Point, mut out: P521Point, mut sc: P521AddScratch) {
+    let f: P521Mod = c.p
+    sc.xx = p521_mod_mul_scratch(f, p.x, q.x, mut sc.wide)
+    sc.yy = p521_mod_mul_scratch(f, p.y, q.y, mut sc.wide)
+    sc.zz = p521_mod_mul_scratch(f, p.z, q.z, mut sc.wide)
+    sc.xy = p521_mod_cross(f, p.x, p.y, q.x, q.y, sc.xx, sc.yy, mut sc.p0, mut sc.wide)
+    sc.yz = p521_mod_cross(f, p.y, p.z, q.y, q.z, sc.yy, sc.zz, mut sc.p0, mut sc.wide)
+    sc.xz = p521_mod_cross(f, p.x, p.z, q.x, q.z, sc.xx, sc.zz, mut sc.p0, mut sc.wide)
+    sc.p0 = p521_mod_mul_scratch(f, c.b, sc.zz, mut sc.wide)
+    sc.s = p521_mod_triple(f, p521_mod_sub(f, sc.xz, sc.p0))
+    sc.u = p521_mod_add(f, sc.yy, sc.s)
+    sc.v = p521_mod_sub(f, sc.yy, sc.s)
+    sc.p0 = p521_mod_mul_scratch(f, c.b, sc.xz, mut sc.wide)
+    sc.w = p521_mod_triple(f, p521_mod_sub(f, p521_mod_sub(f, sc.p0, p521_mod_triple(f, sc.zz)), sc.xx))
+    sc.t = p521_mod_triple(f, p521_mod_sub(f, sc.xx, sc.zz))
+    sc.p0 = p521_mod_mul_scratch(f, sc.xy, sc.u, mut sc.wide)
+    sc.p1 = p521_mod_mul_scratch(f, sc.yz, sc.w, mut sc.wide)
+    out.x = p521_mod_sub(f, sc.p0, sc.p1)
+    sc.p0 = p521_mod_mul_scratch(f, sc.u, sc.v, mut sc.wide)
+    sc.p1 = p521_mod_mul_scratch(f, sc.t, sc.w, mut sc.wide)
+    out.y = p521_mod_add(f, sc.p0, sc.p1)
+    sc.p0 = p521_mod_mul_scratch(f, sc.yz, sc.v, mut sc.wide)
+    sc.p1 = p521_mod_mul_scratch(f, sc.xy, sc.t, mut sc.wide)
+    out.z = p521_mod_add(f, sc.p0, sc.p1)
+}
+
+/// Public-input wrapper around `p521_point_add_scratch`; does not wipe its local scratch.
+priv fn p521_point_add_into(c: P521Curve, p: P521Point, q: P521Point, mut out: P521Point) {
+    let sc: P521AddScratch = p521_add_scratch_new()
+    p521_point_add_scratch(c, p, q, mut out, mut sc)
+}
+
+/// Writes `a` into `out` when `bit` is 1 and `b` when it is 0.
+priv fn p521_point_select_into(bit: u64, a: P521Point, b: P521Point, limbs: u64, mut out: P521Point) {
+    out.x = p521_int_select(bit, a.x, b.x, limbs)
+    out.y = p521_int_select(bit, a.y, b.y, limbs)
+    out.z = p521_int_select(bit, a.z, b.z, limbs)
+}
+
+priv fn p521_tab_build(
+    c: P521Curve, p: P521Point, mut tx: [[u64; 9]; 15], mut ty: [[u64; 9]; 15], mut tz: [[u64; 9]; 15],
+    mut tmp: P521Point, mut sc: P521AddScratch,
+) {
+    tx[0] = p.x; ty[0] = p.y; tz[0] = p.z
+    let cur: P521Point = P521Point { guard: WipeGuard.new(), x: p.x, y: p.y, z: p.z }
+    for i: u64 in 1..15 {
+        p521_point_add_scratch(c, cur, p, mut tmp, mut sc)
+        tx[i] = tmp.x; ty[i] = tmp.y; tz[i] = tmp.z
+        cur.x = tmp.x; cur.y = tmp.y; cur.z = tmp.z
+    }
+    p521_int_wipe_point(mut cur)
+    p521_disarm_point(move cur)
+}
+
+/// Constant-time full scan selecting entry `digit - 1` (`1 <= digit <= 15`) or `(0 : one : 0)` for `0`.
+priv fn p521_tab_select15_into(
+    tx: [[u64; 9]; 15], ty: [[u64; 9]; 15], tz: [[u64; 9]; 15],
+    digit: u64, one: [u64; 9], limbs: u64, mut out: P521Point,
+) {
+    let target: u64 = digit.black_box()
+    out.x = [0; 9]; out.y = one; out.z = [0; 9]
+    for j: u64 in 0..15 {
+        let m: u64 = std.crypto.ct_is_zero_u64(target ^ (j + 1))
+        mont_copy_if(m, mut out.x, tx[j], limbs)
+        mont_copy_if(m, mut out.y, ty[j], limbs)
+        mont_copy_if(m, mut out.z, tz[j], limbs)
+    }
+}
+
+/// k·P for a secret `k`, written over `acc`: constant-time 4-bit fixed window (`1..15 · P` table
+/// scanned unconditionally via `ct_is_zero_u64` / `mont_copy_if`) using complete RCB doubling and
+/// addition. Precomputed table, temporaries, and scratch are wiped before return; `acc` is the
+/// caller's to wipe.
+priv fn p521_point_mul(c: P521Curve, k: [u64; 9], p: P521Point, mut acc: P521Point) {
+    let windows: u64 = 16 * c.n.limbs
+    acc.x = [0; 9]; acc.y = c.p.one; acc.z = [0; 9]
+    let tx: [[u64; 9]; 15] = [[0; 9]; 15]
+    let ty: [[u64; 9]; 15] = [[0; 9]; 15]
+    let tz: [[u64; 9]; 15] = [[0; 9]; 15]
+    let tmp: P521Point = p521_point_zero(c)
+    let q: P521Point = p521_point_zero(c)
+    let sum: P521Point = p521_point_zero(c)
+    let next: P521Point = p521_point_zero(c)
+    let sc: P521AddScratch = p521_add_scratch_new()
+    p521_tab_build(c, p, mut tx, mut ty, mut tz, mut tmp, mut sc)
+    for step in 0..windows {
+        if step > 0 {
+            for _: u64 in 0..2 { p521_point_add_scratch(c, acc, acc, mut tmp, mut sc); p521_point_add_scratch(c, tmp, tmp, mut acc, mut sc) }
+        }
+        let nib: u64 = windows - 1 - step
+        let digit: u64 = (k[nib >> 4] >> ((nib & 15) << 2)) & 0xf
+        p521_tab_select15_into(tx, ty, tz, digit, c.p.one, c.p.limbs, mut q)
+        p521_point_add_scratch(c, acc, q, mut sum, mut sc)
+        let nz: u64 = std.crypto.ct_is_zero_u64(digit) ^ 1u64
+        p521_point_select_into(nz, sum, acc, c.p.limbs, mut next)
+        acc.x = next.x; acc.y = next.y; acc.z = next.z
+    }
+    for i: u64 in 0..15 { p521_wipe_int(mut tx[i]); p521_wipe_int(mut ty[i]); p521_wipe_int(mut tz[i]) }
+    p521_wipe_add_scratch(mut sc)
+    p521_int_wipe_point(mut tmp)
+    p521_disarm_point(move tmp)
+    p521_int_wipe_point(mut q)
+    p521_disarm_point(move q)
+    p521_int_wipe_point(mut sum)
+    p521_disarm_point(move sum)
+    p521_int_wipe_point(mut next)
+    p521_disarm_point(move next)
+}
+
+/// Public-input variable-time 4-bit add of `tab[digit - 1]` into `acc` (`1 <= digit <= 15`).
+priv fn p521_point_mul2_add(
+    c: P521Curve, tx: [[u64; 9]; 15], ty: [[u64; 9]; 15], tz: [[u64; 9]; 15],
+    digit: u64, mut started: bool, mut acc: P521Point, mut pt: P521Point, mut tmp: P521Point, mut sc: P521AddScratch,
+) requires digit >= 1 && digit <= 15 {
+    let idx: u64 = digit - 1
+    if !started {
+        acc.x = tx[idx]; acc.y = ty[idx]; acc.z = tz[idx]
+        started = true
+    } else {
+        pt.x = tx[idx]; pt.y = ty[idx]; pt.z = tz[idx]
+        p521_point_add_scratch(c, acc, pt, mut tmp, mut sc)
+        acc.x = tmp.x; acc.y = tmp.y; acc.z = tmp.z
+    }
+}
+
+/// u1·G + u2·Q for the public scalars of a verification (4-bit windowed Shamir interleaving with
+/// dedicated doubling, skipping leading doublings and zero nibbles). Variable-time; public inputs only.
+priv fn p521_point_mul2(c: P521Curve, u1: [u64; 9], u2: [u64; 9], q: P521Point) -> P521Point {
+    let windows: u64 = 16 * c.n.limbs
+    let g: P521Point = p521_curve_gen(c)
+    let gx: [[u64; 9]; 15] = [[0; 9]; 15]; let gy: [[u64; 9]; 15] = [[0; 9]; 15]; let gz: [[u64; 9]; 15] = [[0; 9]; 15]
+    let qx: [[u64; 9]; 15] = [[0; 9]; 15]; let qy: [[u64; 9]; 15] = [[0; 9]; 15]; let qz: [[u64; 9]; 15] = [[0; 9]; 15]
+    let acc: P521Point = p521_point_zero(c)
+    let tmp: P521Point = p521_point_zero(c)
+    let pt: P521Point = p521_point_zero(c)
+    let sc: P521AddScratch = p521_add_scratch_new()
+    p521_tab_build(c, g, mut gx, mut gy, mut gz, mut tmp, mut sc)
+    p521_tab_build(c, q, mut qx, mut qy, mut qz, mut tmp, mut sc)
+    let started: bool = false
+    for step in 0..windows {
+        if started {
+            for _: u64 in 0..2 { p521_point_add_scratch(c, acc, acc, mut tmp, mut sc); p521_point_add_scratch(c, tmp, tmp, mut acc, mut sc) }
+        }
+        let nib: u64 = windows - 1 - step
+        let gd: u64 = (u1[nib >> 4] >> ((nib & 15) << 2)) & 0xf
+        if gd != 0 { p521_point_mul2_add(c, gx, gy, gz, gd, mut started, mut acc, mut pt, mut tmp, mut sc) }
+        let qd: u64 = (u2[nib >> 4] >> ((nib & 15) << 2)) & 0xf
+        if qd != 0 { p521_point_mul2_add(c, qx, qy, qz, qd, mut started, mut acc, mut pt, mut tmp, mut sc) }
+    }
+    p521_wipe_point(move g)
+    p521_wipe_point(move tmp)
+    p521_wipe_point(move pt)
+    acc
+}
+
+/// The affine coordinates of `p`, out of Montgomery form, written over `at`, reusing caller
+/// scratch `wide` across inversion and scaling (secret callers wipe `wide` on return). The point
+/// at infinity has none and answers (0, 0), which is on neither curve.
+priv fn p521_point_affine_scratch(c: P521Curve, p: P521Point, mut at: P521Affine, mut wide: [u64; 10]) {
+    let zinv: [u64; 9] = p521_mod_inv_scratch(c.p, p.z, mut wide)
+    let px: [u64; 9] = p521_mod_mul_scratch(c.p, p.x, zinv, mut wide)
+    let py: [u64; 9] = p521_mod_mul_scratch(c.p, p.y, zinv, mut wide)
+    at.x = p521_mod_leave_scratch(c.p, px, mut wide)
+    at.y = p521_mod_leave_scratch(c.p, py, mut wide)
+    p521_wipe_int(mut px)
+    p521_wipe_int(mut py)
+    p521_wipe_int(mut zinv)
+}
+
+/// Public-input wrapper around `p521_point_affine_scratch`; does not wipe its scratch accumulator.
+priv fn p521_point_affine(c: P521Curve, p: P521Point, mut at: P521Affine) {
+    let wide: [u64; 10] = [0; 10]
+    p521_point_affine_scratch(c, p, mut at, mut wide)
+}
+
+/// NIST P-521 parameters, FIPS 186-4 D.1.2.5.
+priv fn p521_domain() -> P521Curve {
+    let p = p521_mod_new(9,[0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff])
+    let n = p521_mod_new(9,[0xbb6fb71e91386409, 0x3bb5c9b8899c47ae, 0x7fcc0148f709a5d0, 0x51868783bf2f966b, 0xfffffffffffffffa, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0x00000000000001ff])
+    let b = p521_mod_enter(p,[0xef451fd46b503f00, 0x3573df883d2c34f1, 0x1652c0bd3bb1bf07, 0x56193951ec7e937b, 0xb8b489918ef109e1, 0xa2da725b99b315f3, 0x929a21a0b68540ee, 0x953eb9618e1c9a1f, 0x0000000000000051])
+    let gx = p521_mod_enter(p,[0xf97e7e31c2e5bd66, 0x3348b3c1856a429b, 0xfe1dc127a2ffa8de, 0xa14b5e77efe75928, 0xf828af606b4d3dba, 0x9c648139053fb521, 0x9e3ecb662395b442, 0x858e06b70404e9cd, 0x00000000000000c6])
+    let gy = p521_mod_enter(p,[0x88be94769fd16650, 0x353c7086a272c240, 0xc550b9013fad0761, 0x97ee72995ef42640, 0x17afbd17273e662c, 0x98f54449579b4468, 0x5c8a5fb42c7d1bd9, 0x39296a789a3bc004, 0x0000000000000118])
+    P521Curve { p, n, b, gx, gy }
+}
+priv const NIST521: P521Curve = p521_domain()
+priv fn p521_curve_gen(c: P521Curve) -> P521Point {
+    P521Point { guard: WipeGuard.new(), x: c.gx, y: c.gy, z: c.p.one }
+}
+
+priv fn p521_valid(point: [u8]) -> bool {
+    let .Some(q) = p521_point_read(NIST521,point) else { return false }
+    p521_wipe_point(move q)
+    true
+}
+
+priv fn p521_xy(k: [u64;9], p: P521Point) -> P521Affine {
+    let acc = p521_point_zero(NIST521)
+    let xy = P521Affine { guard: WipeGuard.new(), x:[0;9], y:[0;9] }
+    let scratch: [u64;10] = [0;10]
+    p521_point_mul(NIST521,k,p,mut acc)
+    p521_point_affine_scratch(NIST521,acc,mut xy,mut scratch)
+    p521_wipe_wide(mut scratch)
+    p521_wipe_point(move acc)
+    xy
+}
+
+priv fn p521_key(secret: [u8], peer: [u8], agreement: bool) -> Vec<u8> fails { OperationError } {
+    if secret.len() != 66 { fail OperationError {} }
+    let k = p521_int_from_be(secret)
+    defer p521_wipe_int(mut k)
+    if p521_scalar_in_range(NIST521.n,k) == 0 { fail OperationError {} }
+    let point = if agreement {
+        let .Some(q) = p521_point_read(NIST521,peer) else { fail OperationError {} }
+        move q
+    } else { p521_curve_gen(NIST521) }
+    let xy = p521_xy(k,point)
+    p521_wipe_point(move point)
+    let out: Vec<u8> = Vec.filled(if agreement { 66u64 } else { 133u64 },0)
+    if agreement { mont_store_be_slice(xy.x,mut out.slice_mut(0,66)) }
+    else {
+        out[0] = 4
+        mont_store_be_slice(xy.x,mut out.slice_mut(1,67))
+        mont_store_be_slice(xy.y,mut out.slice_mut(67,133))
+    }
+    p521_int_wipe_affine(mut xy)
+    p521_disarm_affine(move xy)
+    out
+}
+
+priv fn p521_verify(point: [u8], h: [u8], sig: [u8]) -> bool {
+    if sig.len()!=132 || h.len()>64 { return false }
+    let c = NIST521
+    let r = p521_int_from_be(sig[..66])
+    let s = p521_int_from_be(sig[66..])
+    if p521_scalar_in_range(c.n,r) == 0 || p521_scalar_in_range(c.n,s) == 0 { return false }
+    let .Some(q) = p521_point_read(c,point) else { return false }
+    let w = p521_mod_inv(c.n,p521_mod_enter(c.n,s))
+    let u1 = p521_mod_mul(c.n,w,p521_int_from_be(h))
+    let u2 = p521_mod_mul(c.n,w,r)
+    let sum = p521_point_mul2(c,u1,u2,q)
+    p521_wipe_point(move q)
+    let xy = P521Affine { guard: WipeGuard.new(), x:[0;9], y:[0;9] }
+    p521_point_affine(c,sum,mut xy)
+    let ok = p521_int_is_zero(sum.z)==0 && p521_int_eq(p521_mod_trim(c.n,xy.x,0),r)
+    p521_wipe_point(move sum)
+    p521_int_wipe_affine(mut xy)
+    p521_disarm_affine(move xy)
+    ok
+}
+
+/// ECDSA with deterministic HMAC-SHA512 nonce generation (RFC 6979
+/// section 3.2). All supported message digests fit in 521 bits.
+priv fn p521_sign(secret: [u8], h: [u8]) -> Vec<u8> fails { OperationError } {
+    if secret.len()!=66 || h.len()>64 { fail OperationError {} }
+    let n = NIST521.n
+    let d = p521_int_from_be(secret)
+    defer p521_wipe_int(mut d)
+    if p521_scalar_in_range(n,d)==0 { fail OperationError {} }
+    let key: [u8;64] = [0;64]
+    let v: [u8;64] = [1;64]
+    let seed: [u8;197] = [0;197]
+    let nonce: [u8;66] = [0;66]
+    let wide: [u64;10] = [0;10]
+    defer zeroize_bytes(mut key)
+    defer zeroize_bytes(mut v)
+    defer zeroize_bytes(mut seed)
+    defer zeroize_bytes(mut nonce)
+    defer p521_wipe_wide(mut wide)
+    for i in 0u64..66 { seed[65+i] = secret[i] }
+    for i in 0..h.len() { seed[197-h.len()+i] = h[i] }
+    for round in 0u8..2 {
+        for j in 0u64..64 { seed[j] = v[j] }
+        seed[64] = round
+        key = std.crypto.hmac_sha512(key,seed)
+        v = std.crypto.hmac_sha512(key,v)
+    }
+    for tries in 0u32..16 {
+        if tries > 0 {
+            for j in 0u64..64 { seed[j] = v[j] }
+            seed[64] = 0
+            key = std.crypto.hmac_sha512(key,seed[..65])
+            v = std.crypto.hmac_sha512(key,v)
+        }
+        v = std.crypto.hmac_sha512(key,v)
+        for j in 0u64..64 { nonce[j] = v[j] }
+        v = std.crypto.hmac_sha512(key,v)
+        nonce[64] = v[0]
+        nonce[65] = v[1]
+        for j in 0u64..65 {
+            let at = 65-j
+            nonce[at] = (nonce[at]>>7) | (nonce[at-1]<<1)
+        }
+        nonce[0] >>= 7
+        let k = p521_int_from_be(nonce)
+        defer p521_wipe_int(mut k)
+        if p521_scalar_in_range(n,k)==0 { continue }
+        let g = p521_curve_gen(NIST521)
+        let xy = p521_xy(k,g)
+        p521_wipe_point(move g)
+        let r = p521_mod_trim(n,xy.x,0)
+        p521_int_wipe_affine(mut xy)
+        p521_disarm_affine(move xy)
+        let km = p521_mod_mul_scratch(n,k,n.rr,mut wide)
+        let inv = p521_mod_inv_scratch(n,km,mut wide)
+        let product = p521_mod_mul_scratch(n,p521_mod_enter(n,r),d,mut wide)
+        let numerator = p521_mod_add(n,product,p521_int_from_be(h))
+        let s = p521_mod_mul_scratch(n,inv,numerator,mut wide)
+        p521_wipe_int(mut numerator)
+        p521_wipe_int(mut product)
+        p521_wipe_int(mut inv)
+        p521_wipe_int(mut km)
+        if (p521_int_is_zero(r) | p521_int_is_zero(s)) != 0 { continue }
+        let sig: Vec<u8> = Vec.filled(132,0)
+        mont_store_be_slice(r,mut sig.slice_mut(0,66))
+        mont_store_be_slice(s,mut sig.slice_mut(66,132))
+        return sig
+    }
+    fail OperationError {}
+}

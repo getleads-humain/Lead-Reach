@@ -1,0 +1,156 @@
+namespace css
+
+priv fn blank_tracks() -> TrackList { TrackList { tracks: [], names: [[]] } }
+priv fn append_track(mut st: Styles, mut atoms: base.Atoms, mut t: TrackList, v: Val, depth: u32) {
+    if depth > 3 || t.tracks.len() >= 4096 || t.names.len() > 4096 { return }
+    match v {
+        .Seq(xs) => {
+            for x in xs { append_track(mut st, mut atoms, mut t, x, depth + 1) }
+            return
+        }
+        .Names(names) => {
+            if t.subgrid { t.names.push([]) }
+            let at = if t.subgrid { t.names.len() - 1 } else { t.tracks.len() }
+            for name in names { t.names[at].push(atoms.intern(name)) }
+            return
+        }
+        .Kw(kw.NONE) => return
+        .Kw(kw.SUBGRID) => { t.subgrid = true; t.names.clear(); return }
+        .Dim { v: fr, u: .Fr } => t.tracks.push(.Fr(bounded(fr)))
+        .Fn { name: kw.MINMAX, args } if args.len() == 3 => {
+            // 0fr is a flexible maximum too, which layout must be able to tell from none.
+            let fr: f32 = if args[2] is .Dim { u: .Fr, .. } { std.f32.max(scalar(args[2]), 1.0e-6) } else { 0.0 }
+            t.tracks.push(.MinMax { min: dimension(mut st, args[0]), max: if fr > 0.0 { .Auto } else { dimension(mut st, args[2]) }, max_fr: fr })
+        }
+        .Fn { name: kw.REPEAT, args } if args.len() > 2 => {
+            if t.subgrid && args[0] is .Kw(kw.AUTO_FILL) {
+                t.auto_line_at = t.names.len().to_u32()
+                for j in 2..args.len() {
+                    if args[j] is .Names(names) {
+                        let group: Vec<base.Atom> = []
+                        for s in names { group.push(atoms.intern(s)) }
+                        t.auto_names.push(move group)
+                    }
+                }
+                return
+            }
+            if args[0] is .Kw(k) {
+                let inner = blank_tracks()
+                for j in 2..args.len() { append_track(mut st, mut atoms, mut inner, args[j], depth + 1) }
+                t.tracks.push(.AutoRepeat { fit: k == kw.AUTO_FIT, tracks: std.mem.take(mut inner.tracks), names: std.mem.take(mut inner.names) })
+            } else {
+                let count = std.num.clamp(scalar(args[0]), 1.0, 4096.0).to_u64()
+                for i in 0..count {
+                    for j in 2..args.len() {
+                        if t.tracks.len() >= 4096 || t.names.len() > 4096 { return }
+                        append_track(mut st, mut atoms, mut t, args[j], depth + 1)
+                    }
+                }
+                return
+            }
+        }
+        _ => t.tracks.push(.Size(dimension(mut st, v)))
+    }
+    t.names.push([])
+}
+priv fn place_line(mut atoms: base.Atoms, v: Val) -> GridLine {
+    if v is .Kw(kw.AUTO) { return GridLine.Auto }
+    let span = false
+    let name = base.NO_ATOM
+    let nth: i32 = 1
+    if v is .Seq(xs) {
+        for x in xs {
+            if x is .Ident(s) { name = atoms.intern(s) }
+            else if x is .Kw(kw.SPAN) { span = true }
+            else { nth = scalar(x).to_i32() }
+        }
+    } else if v is .Ident(s) { name = atoms.intern(s) }
+    else { nth = scalar(v).to_i32() }
+    if span {
+        let n = std.num.max(nth, 1).to_u32()
+        if name != base.NO_ATOM { return GridLine.SpanNamed { name, nth: n } }
+        return GridLine.Span(n)
+    }
+    if name != base.NO_ATOM { return GridLine.Named { name, nth } }
+    .Line(nth)
+}
+priv fn area_rows(mut atoms: base.Atoms, mut rows: Vec<Vec<base.Atom>>, v: Val) {
+    if v is .Seq(xs) {
+        for x in xs { area_rows(mut atoms, mut rows, x) }
+    } else if v is .Str(s) {
+        let i: u64 = 0
+        let row: Vec<base.Atom> = []
+        while i < s.len() {
+            if is_ws(s.byte(i)) { i += 1; continue }
+            let dot = s.byte(i) == '.'
+            let start = i
+            while i < s.len() && !is_ws(s.byte(i)) && (s.byte(i) == '.') == dot { i += 1 }
+            row.push(if dot { base.NO_ATOM } else { atoms.intern(s[start..i]) })
+        }
+        rows.push(move row)
+    }
+}
+priv fn apply_grid(mut st: Styles, mut atoms: base.Atoms, mut b: ComputedStyle, props: Fields) {
+    let g = GridStyle { columns: blank_tracks(), rows: blank_tracks(), auto_columns: [], auto_rows: [], flow_column: false, dense: false, areas: [] }
+    let used = false
+    for p in prop.GRID_TEMPLATE_COLUMNS..=prop.GRID_COLUMN_END {
+        let .Some(v) = read_field(props, p) else { continue }
+        if p <= prop.GRID_AUTO_FLOW { used = true }
+        match p {
+            prop.GRID_TEMPLATE_COLUMNS => append_track(mut st, mut atoms, mut g.columns, v, 0)
+            prop.GRID_TEMPLATE_ROWS => append_track(mut st, mut atoms, mut g.rows, v, 0)
+            prop.GRID_AUTO_COLUMNS | prop.GRID_AUTO_ROWS => {
+                let t = blank_tracks()
+                append_track(mut st, mut atoms, mut t, v, 0)
+                if p == prop.GRID_AUTO_COLUMNS { g.auto_columns = std.mem.take(mut t.tracks) }
+                else { g.auto_rows = std.mem.take(mut t.tracks) }
+            }
+            prop.GRID_TEMPLATE_AREAS => area_rows(mut atoms, mut g.areas, v)
+            prop.GRID_AUTO_FLOW => { let s = val_text(v); g.flow_column = s.contains("column"); g.dense = s.contains("dense") }
+            prop.GRID_COLUMN_START => b.grid_column = (place_line(mut atoms, v), b.grid_column.1)
+            prop.GRID_COLUMN_END => b.grid_column = (b.grid_column.0, place_line(mut atoms, v))
+            prop.GRID_ROW_START => b.grid_row = (place_line(mut atoms, v), b.grid_row.1)
+            prop.GRID_ROW_END => b.grid_row = (b.grid_row.0, place_line(mut atoms, v))
+            _ => {}
+        }
+    }
+    if used { b.grid = .Some(Box.new(move g)) }
+}
+
+priv fn counter_pairs(mut atoms: base.Atoms, v: Val, by: i32) -> Vec<(base.Atom, i32)> {
+    let out: Vec<(base.Atom, i32)> = []
+    if v is .Ident(s) { out.push((atoms.intern(s), by)) }
+    if v is .Seq(xs) {
+        for i in 0..xs.len() {
+            if xs[i] is .Ident(s) {
+                let number = if i + 1 < xs.len() && xs[i + 1] is .Num(_) { scalar(xs[i + 1]).to_i32() } else { by }
+                out.push((atoms.intern(s), number))
+            }
+        }
+    }
+    out
+}
+priv fn generated_content(mut st: Styles, mut atoms: base.Atoms, mut out: Vec<Content>, v: Val) {
+    match v {
+        .Seq(xs) => { for x in xs { if x is .Slash { out.push(.Alt); continue }; generated_content(mut st, mut atoms, mut out, x) } }
+        .Kw(kw.NONE) => out.push(.None)
+        .Kw(kw.OPEN_QUOTE) => out.push(.OpenQuote)
+        .Kw(kw.CLOSE_QUOTE) => out.push(.CloseQuote)
+        .Kw(kw.NO_OPEN_QUOTE) => out.push(.NoOpenQuote)
+        .Kw(kw.NO_CLOSE_QUOTE) => out.push(.NoCloseQuote)
+        .Url(s) => out.push(.Url(s.clone()))
+        .Str(s) => out.push(.Str(s.clone()))
+        .Fn { name, args } if (name == kw.COUNTER || name == kw.COUNTERS) && args.len() > 0 => {
+            if args[0] is .Ident(s) {
+                let sep = ""
+                let style = ListStyleType.Decimal
+                if name == kw.COUNTERS && args.len() > 2 && args[2] is .Str(text) { sep = text.clone() }
+                let last = key(args[args.len() - 1])
+                if last != 0 { style = as_liststyletype(last) }
+                else if args.len() > (if name == kw.COUNTERS { 3u64 } else { 1 }) { style = list_type(mut st, args[args.len()-1]) }
+                out.push(.Counter { name: atoms.intern(s), sep: move sep, style })
+            }
+        }
+        _ => {}
+    }
+}

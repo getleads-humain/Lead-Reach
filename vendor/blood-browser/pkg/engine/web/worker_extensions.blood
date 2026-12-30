@@ -1,0 +1,91 @@
+/// A background target uses its own page process, but its root heap is a
+/// ServiceWorkerGlobalScope. It does not get a Window or a DOM and cannot
+/// read files. Only the browser process can select the entry script.
+namespace web
+
+pub fn Page.addon_worker(mut p:Page, id:str, url:str, source:str, module:bool) {
+    p.host.platform.realm.worker_cls = CLS_SERVICE_WORKER_GLOBAL_SCOPE
+    let _ = p.set_content("",url)
+    let h = p.open_heap(p.top) ?? return
+    defer p.close_heap(h)
+    let ix = h.ix
+    p.runtimes[ix].set_deadline(deadline_in(5000))
+    addon_globals(mut p.runtimes[ix],id)
+    let tree = js.parse.parse(source, if module { .Module } else { .Script }, js.parse.Options {}) catch {
+        js.ast.SyntaxError { message,.. } => {
+            let error = p.runtimes[ix].syntax_error(message)
+            tools_exception(mut p.runtimes[ix],error.v,false)
+            return
+        }
+    }
+    let _ = p.runtimes[ix].eval_program(move tree,url) catch {
+        js.Throw { v } => { tools_exception(mut p.runtimes[ix],v,false); js.UNDEFINED }
+    }
+}
+
+priv fn addon_globals(mut rt:js.Runtime, id:str) {
+    let m = rt.add_mod(js.NativeMod { f:addon_call })
+    let chrome = rt.new_object()
+    let runtime = rt.new_object()
+    win_text(mut rt,runtime,"id",id)
+    let name = rt.str(id)
+    let get_url = rt.new_native_with(m,0,"getURL",1,[name])
+    win_put(mut rt,runtime,"getURL",get_url)
+    win_put(mut rt,chrome,"runtime",runtime)
+    let action = rt.new_object()
+    let click = rt.new_object()
+    rt.install(click,m,[
+        js.Def { name:"addListener", id:1, len:1 }, js.Def { name:"removeListener", id:2, len:1 }
+        js.Def { name:"hasListener", id:3, len:1 }, js.Def { name:"hasListeners", id:4 }
+    ])
+    win_put(mut rt,action,"onClicked",click)
+    win_put(mut rt,chrome,"action",action)
+    rt.define_global("chrome",chrome)
+}
+
+priv fn addon_call(mut rt:js.Runtime, op:u32, base:u32, argc:u32) -> bool {
+    let a = js.Args { base,argc }
+    let item = rt.arg(a,0)
+    rt.ret = js.UNDEFINED
+    if op == 0 {
+        let path = rt.to_text(item) catch { js.Throw { v } => return rt.threw(v) }
+        let id = rt.to_utf8(rt.hidden(rt.callee(a),2))
+        let address = if path.starts_with("/") { path.clone() } else { "/$path" }
+        rt.ret = rt.str("chrome-extension://$id$address")
+        return true
+    }
+    if op == 4 { rt.ret = js.Value.bool(!rt.host.platform.realm.addon_clicks.is_empty()); return true }
+    if !rt.is_callable(item) { return rt.threw(rt.type_error("Expected a listener").v) }
+    for i in 0..rt.host.platform.realm.addon_clicks.len() {
+        let r = rt.host.platform.realm.addon_clicks[i]
+        if rt.rooted(r) != item { continue }
+        if op == 3 { rt.ret = js.TRUE }
+        if op == 2 { let _ = try rt.host.platform.realm.addon_clicks.remove(i); rt.unroot(r) }
+        return true
+    }
+    if op == 3 { rt.ret = js.FALSE }
+    if op == 1 && rt.host.platform.realm.addon_clicks.len() < 1024 {
+        let r = rt.root(item)
+        rt.host.platform.realm.addon_clicks.push(r)
+    }
+    true
+}
+
+pub fn Page.addon_clicked(mut p:Page, url:str, tab:u32) {
+    if p.host.platform.realm.worker_cls != CLS_SERVICE_WORKER_GLOBAL_SCOPE { return }
+    let h = p.open_heap(p.top) ?? return
+    p.runtimes[h.ix].set_deadline(deadline_in(5000))
+    addon_click(mut p.runtimes[h.ix],url,tab)
+    p.close_heap(h)
+}
+
+priv fn addon_click(mut rt:js.Runtime, url:str, tab:u32) {
+    let t = rt.new_object()
+    win_put(mut rt,t,"id",js.Value.uint(tab.to_u64()))
+    win_text(mut rt,t,"url",url)
+    let callbacks:Vec<js.Value> = []
+    for r in rt.host.platform.realm.addon_clicks { callbacks.push(rt.rooted(r)) }
+    for f in callbacks {
+        let _ = rt.call(f,js.UNDEFINED,[t]) catch { js.Throw { v } => { tools_exception(mut rt,v,false); js.UNDEFINED } }
+    }
+}

@@ -1578,3 +1578,20 @@ await updateTaskProgress(taskId, 100, 'completed', {
 | `openmaus-publish-to-netlify` | Put a site or web app online at a public link, on the hosting the Cloud plan includes or on the person's own Netlify account, and update the same link later. Use when the person asks to deploy, host or publish a site or app for people outside, or when it needs functions, a database or a backend; a simple page or report uses publish_page instead. |
 
 **How to load one:** these skills travel as SKILL.md text — read the skill's `prompt` field from the AgentSkill registry (or `vendor/openmausbot/skills/<skill>/SKILL.md`) and follow it as the task playbook. Import more with `POST /api/openmaus/skills/import { markdown }`; install a whole team from one file with `POST /api/openmaus/teams/import`.
+
+---
+
+## Blood Browser — JS-Rendered Page Reading (Platform Superpower)
+
+> Vendored no-Chromium headless browser (upstream https://github.com/context-dot-dev/blood-browser, MIT; source at `vendor/blood-browser/`, runbook at `docs/blood-browser-integration.md`).
+
+Sage's `webRead()` already benefits automatically: the platform bridge falls back to Blood Browser when a plain fetch returns an empty or stub page (client-rendered/SPA sites), so JS-heavy company sites now return real content. When Sage (or its runtime code) needs a JS-rendered page explicitly, use the engine directly:
+
+| Need | Call |
+|---|---|
+| Markdown/HTML of a JS-rendered page | `bloodRead(url, 'markdown')` — `src/lib/blood-browser.ts` |
+| Every link (after JS runs) | `bloodLinks(url)` — for deep-crawl discovery |
+| CSS-selector extraction | `bloodExtract(url, { about: 'p', price: '.price' })` |
+| Visual evidence | `bloodScreenshot(url, '/tmp/page.png', { fullPage: true })` |
+
+CLI equivalent for interactive/debug work: `scripts/blood markdown <url>`, `scripts/blood links <url>`, `scripts/blood screenshot <url> -o page.png`. Binary missing → every call returns `{ success: false }` and the normal fallback chain (direct → Blood → Jina) still applies.

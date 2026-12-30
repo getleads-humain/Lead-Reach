@@ -1,0 +1,46 @@
+/// Any hit still has to re-create the page-specific web face, including
+/// its family alias and overrides. Only the result of decoding a verified
+/// byte-for-byte identical resource is reusable.
+namespace fonts
+
+pub struct WebCache {
+    priv items:Vec<Decoded> = []
+    priv cost:u64 = 0
+}
+
+priv struct Decoded {
+    raw:Vec<u8>
+    data:Vec<u8>
+    info:FaceInfo
+    base:u64
+    cost:u64
+}
+
+pub fn FontDb.load_cached(mut db:FontDb, id:WebId,move bytes:Vec<u8>,mut cache:WebCache) -> bool {
+    if id.ix>=db.web.len() { return false }
+    if bytes.len()>1048576 { return db.load_web(id,move bytes) }
+    for entry in cache.items {
+        if entry.raw.len()!=bytes.len() || entry.raw!=bytes { continue }
+        let file = db.files.len().to_u32()
+        db.files.push(FontFile { path:base.own(db.web[id.ix].rule.family),size:entry.data.len(),data:entry.data.clone(),web:true })
+        db.web[id.ix].failed=false
+        db.web[id.ix].entry=.Some(db.entries.len().to_u32())
+        db.entries.push(Entry { info:entry.info.clone(),file,base:entry.base })
+        web_changed(mut db, id.ix.to_u64())
+        return true
+    }
+    let index = db.entries.len()
+    if !db.load_web(id,bytes.clone()) { return false }
+    let file = db.entries[index].file
+    let size = db.files[file].data.len()
+    let cost = bytes.len()+size+db.entries[index].info.coverage.len()*4+2048
+    if cost>4194304 { return true }
+    while cache.cost+cost>8388608 || cache.items.len()>=16 {
+        let old = cache.items.remove(0) catch { NotFound {} => return true }
+        cache.cost -= old.cost
+    }
+    cache.items.push(Decoded { raw:move bytes,data:db.files[file].data.clone(),info:db.entries[index].info.clone(),base:db.entries[index].base,cost })
+    cache.cost += cost
+    true
+}
+pub fn WebCache.new() -> WebCache { WebCache {} }

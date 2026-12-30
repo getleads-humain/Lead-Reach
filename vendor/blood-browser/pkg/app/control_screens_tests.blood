@@ -1,0 +1,32 @@
+namespace app
+
+test "virtual screens distinguish full and usable areas and keep the restore rectangle" {
+    let v = std.json.Value.parse("{\"left\":-1280,\"top\":40,\"width\":1280,\"height\":720,\"workAreaInsets\":{\"left\":12,\"bottom\":40}}") ?? std.json.Value.Null
+    let screen = add_display(v,"secondary")?
+    let info = std.json.Value.parse(display_json(screen,true)) ?? std.json.Value.Null
+    assert j_num(info,"availLeft",0.0) == -1268.0 && j_num(info,"availHeight",0.0)==680.0
+    assert !j_bool(info,"isPrimary",true) && j_bool(info,"isExtended",false)
+    let w = ClientWindow { t:17,width:700,height:455,x:-1024,y:90,state:"maximized" }
+    let area = placed(w,screen)
+    assert area.width==1268 && area.height==680 && area.x == -1268
+    w.state = "fullscreen"
+    assert placed(w,screen).width == 1280
+    w.state = "normal"
+    assert placed(w,screen).width == 700
+}
+
+test "screen bounds reject invalid negative and oversized requests" {
+    for s in ["{\"left\":10000000000}", "{\"width\":0}", "{\"height\":-1}", "{\"windowState\":\"bad\"}"] {
+        let v = std.json.Value.parse(s) ?? std.json.Value.Null
+        assert (try parse_bounds(v,ClientWindow { t:1,width:800,height:600 })).is_err()
+    }
+    let bad = std.json.Value.parse("{\"width\":100,\"height\":100,\"workAreaInsets\":{\"bottom\":101}}") ?? std.json.Value.Null
+    assert (try add_display(bad,"x")).is_err()
+}
+
+test "target discovery hides the browser by default but honors explicit filters" {
+    let all = std.json.Value.parse("{\"filter\":[{}]}") ?? std.json.Value.Null
+    let tabs = std.json.Value.parse("{\"filter\":[{\"type\":\"tab\"}]}") ?? std.json.Value.Null
+    assert !lets(read_filter(.Null),.Browser) && lets(read_filter(all),.Browser)
+    assert lets(read_filter(tabs),.Tab) && !lets(read_filter(tabs),.Browser)
+}

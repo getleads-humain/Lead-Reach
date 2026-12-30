@@ -1,0 +1,148 @@
+namespace webgl
+
+@derive(Copy)
+priv struct Range { buffer: u32 = 0, offset: u32 = 0, size: u32 = 0 }
+priv struct BlockField { name: str, v: Val, offset: u32, stride: u32 }
+priv struct Block {
+    named: bool = false
+    name: str
+    words: u32 = 0
+    fields: Vec<BlockField> = []
+}
+priv struct BlockBinding {
+    name: str
+    words: u32
+    vs: u32 = 0
+    fs: u32 = 0
+    binding: u32 = 0
+    indices: Vec<u32> = []
+}
+priv fn add_blocks(mut p: Program, s: Stage) fails { Bad } {
+    for j in 0..s.blocks.len() {
+        let b: view Block = s.blocks[j]
+        let i: u64 = 0
+        while i < p.blocks.len() && p.blocks[i].name != b.name { i += 1 }
+        if i == p.blocks.len() {
+            let item = BlockBinding { name:b.name.clone(),words:b.words }
+            for field in b.fields {
+                if p.uniforms.len() >= 1023 { fail Bad { why:"uniform limit" } }
+                let v = field.v
+                let loc = p.uniforms.len().to_u32()
+                item.indices.push(loc)
+                let name = if b.named { "${b.name}.${field.name}" } else { field.name.clone() }
+                p.uniforms.push(Entry { name:move name,kind:enum_of(v),n:v.n,count:v.count,loc,array:v.array,
+                    block:i.to_i32(),offset:field.offset.to_i32()*4,stride:if v.array { field.stride.to_i32()*4 } else { 0 } })
+            }
+            p.blocks.push(move item)
+        }
+        if b.words != p.blocks[i].words { fail Bad { why:"uniform block size mismatch" } }
+        if s.vertex { p.blocks[i].vs = j.to_u32()+1 }
+        else { p.blocks[i].fs = j.to_u32()+1 }
+    }
+}
+priv fn load(mut s: Stage, id: u32, data: [u8]) {
+    if id == 0 { return }
+    for field in s.blocks[id-1].fields {
+        let v = field.v
+        let rows = v.n/v.cols
+        for i in 0u32..v.count {
+            for j in 0u32..v.n {
+                let at = (field.offset+i*field.stride+(j/rows)*4+j%rows)*4
+                let raw = bits(data,at.to_u64(),4)
+                s.seed[v.at+i*v.n+j] = if v.kind == BOOL { truth(raw != 0) } else { as_bits(raw) }
+            }
+        }
+    }
+}
+priv fn load_blocks(mut p: Program, bindings: [Range;24], buffers: [Buffer]) -> bool {
+    for b in p.blocks {
+        let range = bindings[b.binding]
+        if range.buffer == 0 || range.buffer >= buffers.len() { return false }
+        let bytes = b.words.to_u64()*4
+        let start = range.offset.to_u64()
+        if (range.size > 0 && bytes > range.size) || start+bytes > buffers[range.buffer].data.len() { return false }
+        let data: [u8] = buffers[range.buffer].data.view_of()[start..start+bytes]
+        load(mut p.vertex,b.vs,data)
+        load(mut p.fragment,b.fs,data)
+    }
+    true
+}
+priv fn block_call(mut g: Context, name: str, a: Args) -> Reply {
+    let i = a.u[1]
+    if name == "bindBufferBase" || name == "bindBufferRange" {
+        let tf = a.u[0] == 0x8c8e
+        if a.u[0] != 35345 && !tf { return error(mut g,1280) }
+        if tf && i >= 4 { return error(mut g,1281) }
+        if tf && g.streams[g.feedback].active { return error(mut g,1282) }
+        let id = a.id[2]
+        if i >= 24 || id >= g.buffers.len() { return error(mut g,1281) }
+        let range = Range { buffer:id }
+        if name == "bindBufferRange" {
+            if a.u[3]%(if tf { 4u32 } else { 256u32 }) != 0 || a.u[4] == 0 { return error(mut g,1281) }
+            range.offset = a.u[3]
+            range.size = a.u[4]
+        }
+        if tf {
+            g.streams[g.feedback].bindings[i] = range
+            g.other[4] = id
+            return .Void
+        }
+        g.bindings[i] = range
+        g.ubo = id
+        return .Void
+    }
+    let id = a.id[0]
+    if id == 0 || id >= g.programs.len() { return error(mut g,1281) }
+    if name == "getUniformIndices" {
+        let out: Vec<i32> = []
+        for field in a.names {
+            let n = if field.ends_with("[0]") { field.len()-3 } else { field.len() }
+            out.push(find_entry(g.programs[id].uniforms,field[..n]))
+        }
+        return .List(move out,false)
+    }
+    if name == "getActiveUniforms" {
+        let out: Vec<i32> = []
+        for raw in a.values {
+            let index = wrapped(raw)
+            if index >= g.programs[id].uniforms.len() { return error(mut g,1281) }
+            let e: view Entry = g.programs[id].uniforms[index]
+            let value: i32 = match a.u[2] {
+                0x8a37 => e.kind.to_i32()
+                0x8a38 => e.count.to_i32()
+                0x8a3a => e.block
+                0x8a3b => e.offset
+                0x8a3c => e.stride
+                0x8a3d => if e.block < 0 { -1 } else if cols(e.kind) > 1 { 16 } else { 0 }
+                0x8a3e => 0
+                _ => return error(mut g,1280)
+            }
+            out.push(value)
+        }
+        return .List(move out,a.u[2] == 0x8a3e)
+    }
+    if name == "getUniformBlockIndex" {
+        for j in 0..g.programs[id].blocks.len() {
+            if g.programs[id].blocks[j].name == a.text { return .Int(j.to_i32()) }
+        }
+        return .UInt(4294967295)
+    }
+    if i >= g.programs[id].blocks.len() { return error(mut g,1281) }
+    if name == "uniformBlockBinding" {
+        if a.u[2] >= 24 { return error(mut g,1281) }
+        g.programs[id].blocks[i].binding = a.u[2]
+        return .Void
+    }
+    let b: view BlockBinding = g.programs[id].blocks[i]
+    if name == "getActiveUniformBlockName" { return .Text(b.name.clone()) }
+    match a.u[2] {
+        0x8a3f => .Int(b.binding.to_i32())
+        0x8a40 => .Int(b.words.to_i32()*4)
+        0x8a42 => .Int(b.indices.len().to_i32())
+        0x8a43 => .Indices(b.indices.clone())
+        35396 => .Bool(b.vs != 0)
+        35398 => .Bool(b.fs != 0)
+        _ => error(mut g,1280)
+    }
+}
+

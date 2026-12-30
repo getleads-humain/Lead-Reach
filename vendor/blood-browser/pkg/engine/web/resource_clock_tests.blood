@@ -1,0 +1,27 @@
+namespace web
+
+test "resource timing phases remain numeric for opaque, cached and compressed responses" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    install_bindings(mut rt,false)
+    rt.host.doc.url = "https://a.test/p"
+    rt.host.o.scripts = true
+    for (url,protocol) in [("https://a.test/a","h2"),("https://b.test/b","h2"),("https://a.test/c","cache")] {
+        let id = rt.host.fetch(net.Request { url:url.clone(),dest:.Fetch },0,0)
+        let head = net.Head { status:200,status_text:"OK",protocol:protocol.clone(),redirected:false,url:url.clone(),
+            headers:[net.Header { name:"content-encoding",value:"gzip" },net.Header { name:"content-length",value:"32" }] }
+        rt.host.on_event(.Head { id,head:move head })
+        rt.host.on_event(.Done { id,bytes:Vec.filled(64,0u8) })
+    }
+    assert win_eval(mut rt,"""
+        var [first,hidden,cached]=performance.getEntriesByType('resource');
+        var phases=['workerStart','redirectStart','redirectEnd','domainLookupStart','domainLookupEnd',
+            'connectStart','connectEnd','secureConnectionStart','requestStart'];
+        phases.every(k=>Number.isFinite(first[k]) && hidden[k]===0) &&
+        first.fetchStart<=first.domainLookupStart && first.domainLookupEnd<=first.connectStart &&
+        first.connectEnd<=first.requestStart && first.requestStart<=first.responseStart &&
+        first.encodedBodySize===32 && first.decodedBodySize===64 && first.transferSize===332 &&
+        hidden.transferSize===0 && hidden.encodedBodySize===0 &&
+        cached.transferSize===0 && cached.encodedBodySize===32
+        """)? == js.TRUE
+}

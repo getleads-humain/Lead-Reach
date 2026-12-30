@@ -1,0 +1,249 @@
+/// Some paint longhands reach us as normalized values in Styles.resolved,
+/// rather than in ComputedStyle. Lower just those values, once per used style.
+/// A populated typed field always wins (including on hand-built trees).
+namespace paint
+
+priv fn resolved(st: css.Styles, i: u32, key: u16) -> Option<view css.Val> from { st } {
+    if i < st.resolved.len() { return st.resolved[i].props.get_view(key) }
+    .None
+}
+
+priv fn scalar(v: css.Val) -> f32 {
+    match v {
+        .Dim { v: x,u: .Pct } => x.to_f32()/100.0
+        .Dim { v: x,.. } | .Num(x) => x.to_f32()
+        _ => 0.0
+    }
+}
+
+priv fn val_len(v: css.Val) -> css.Len {
+    match v {
+        .Dim { v: x,u: .Pct } => .Pct(x.to_f32())
+        .Kw(css.kw.LEFT) | .Kw(css.kw.TOP) => .Pct(0.0)
+        .Kw(css.kw.RIGHT) | .Kw(css.kw.BOTTOM) => .Pct(100.0)
+        .Kw(css.kw.CENTER) => .Pct(50.0)
+        .Calc(_) => {
+            let text = css.val_text(v)
+            let px = length(text,0.0,0.0)
+            .Calc { px, pct: length(text,100.0,0.0)-px }
+        }
+        _ => .Px(scalar(v))
+    }
+}
+
+priv fn val_color(v: css.Val, current: base.Color) -> base.Color {
+    css.resolve_color(v,css.ColorCtx { cur: css.Paint { c: current } }).c
+}
+
+priv fn val_shadow(xs: Vec<css.Val>, current: base.Color) -> css.Shadow {
+    let c = current
+    let inset = false
+    let a: [f32;4] = [0.0;4]
+    let i: u64 = 0
+    for v in xs {
+        if v is .Kw(css.kw.INSET) { inset = true }
+        else if v is .Dim { .. } | .Num(_) | .Calc(_) { if i < 4 { a[i] = scalar(v); i += 1 } }
+        else { c = val_color(v,current) }
+    }
+    css.Shadow { dx: a[0],dy: a[1],blur: a[2],spread: a[3],color: c,inset }
+}
+
+priv fn shadows(v: css.Val,current: base.Color) -> Vec<css.Shadow> {
+    let out: Vec<css.Shadow> = []
+    match v {
+        .Commas(xs) => for x in xs { if x is .Seq(a) { out.push(val_shadow(a,current)) } }
+        .Seq(xs) => out.push(val_shadow(xs,current))
+        _ => {}
+    }
+    out
+}
+
+priv fn functions(v: css.Val,mut ops: Vec<css.TransformOp>,mut fs: Vec<css.Filter>,current: base.Color,depth: u32) {
+    if depth > 4 { return }
+    if v is .Seq(xs) { for x in xs { functions(x,mut ops,mut fs,current,depth+1) }; return }
+    let .Fn { name,args } = v else { return }
+    let a: [f32;6] = [0.0;6]
+    let l: [css.Len;2] = [css.Len.Px(0.0);2]
+    let i: u64 = 0
+    for arg in args {
+        if arg is .Comma { continue }
+        if i >= 6 { break }
+        a[i] = scalar(arg)
+        if i < 2 { l[i] = val_len(arg) }
+        i += 1
+    }
+    let k: f32 = if i == 0 { 1.0 } else { a[0] }
+    match name {
+        css.kw.TRANSLATE | css.kw.TRANSLATEX | css.kw.TRANSLATE3D => ops.push(.Translate(l[0],l[1]))
+        css.kw.TRANSLATEY => ops.push(.Translate(.Px(0.0),l[0]))
+        css.kw.ROTATE | css.kw.ROTATEZ => ops.push(.Rotate(a[0]))
+        css.kw.SCALE | css.kw.SCALE3D => ops.push(.Scale(k,if i > 1 { a[1] } else { k }))
+        css.kw.SCALEX => ops.push(.Scale(k,1.0))
+        css.kw.SCALEY => ops.push(.Scale(1.0,k))
+        css.kw.SKEW | css.kw.SKEWX => ops.push(.Skew(a[0],a[1]))
+        css.kw.SKEWY => ops.push(.Skew(0.0,a[0]))
+        css.kw.MATRIX => ops.push(.Matrix(base.Affine { a: a[0],b: a[1],c: a[2],d: a[3],e: a[4],f: a[5] }))
+        css.kw.BLUR => fs.push(.Blur(a[0]))
+        css.kw.BRIGHTNESS => fs.push(.Brightness(k))
+        css.kw.CONTRAST => fs.push(.Contrast(k))
+        css.kw.SATURATE => fs.push(.Saturate(k))
+        css.kw.GRAYSCALE => fs.push(.Grayscale(k))
+        css.kw.HUE_ROTATE => fs.push(.HueRotate(a[0]))
+        css.kw.INVERT => fs.push(.Invert(k))
+        css.kw.SEPIA => fs.push(.Sepia(k))
+        css.kw.OPACITY => fs.push(.Opacity(k))
+        css.kw.DROP_SHADOW => fs.push(.DropShadow(val_shadow(args,current)))
+        _ => {}
+    }
+}
+
+priv fn val_image(v: css.Val, current: base.Color) -> css.Image {
+    if v is .Url(url) { return .Url(base.own(url)) }
+    let .Fn { name,args } = v else { return .None }
+    let radial = name == css.kw.RADIAL_GRADIENT || name == css.kw.REPEATING_RADIAL_GRADIENT
+    let conic = name == css.kw.CONIC_GRADIENT || name == css.kw.REPEATING_CONIC_GRADIENT
+    let repeating = name == css.kw.REPEATING_RADIAL_GRADIENT || name == css.kw.REPEATING_CONIC_GRADIENT || name == css.kw.REPEATING_LINEAR_GRADIENT
+    let angle: f32 = if conic { 0.0 } else { 180.0 }
+    let dx: i8 = 0
+    let dy: i8 = 0
+    let circle = false
+    let size: u8 = 3
+    let rx = css.Len.Px(0.0)
+    let ry = rx
+    let x = css.Len.Pct(50.0)
+    let y = x
+    let stops: Vec<css.GradientStop> = []
+    for arg in args {
+        if arg is .Comma { continue }
+        if arg is .Seq(a) && !a.is_empty() {
+            if a[0] is .Color(_) | .Wide(_) | .Fn { .. } | .Kw(css.kw.CURRENTCOLOR) | .Kw(css.kw.TRANSPARENT) {
+                let c = val_color(a[0],current)
+                stops.push(css.GradientStop { color: c, at: if a.len() > 1 { .Some(val_len(a[1])) } else { .None } })
+                if a.len() > 2 { stops.push(css.GradientStop { color: c, at: .Some(val_len(a[2])) }) }
+                continue
+            }
+            for item in a {
+                match item {
+                    .Kw(css.kw.CIRCLE) => circle = true
+                    .Kw(css.kw.CLOSEST_SIDE) => size = 0
+                    .Kw(css.kw.CLOSEST_CORNER) => size = 1
+                    .Kw(css.kw.FARTHEST_SIDE) => size = 2
+                    .Kw(css.kw.LEFT) => dx = -1
+                    .Kw(css.kw.RIGHT) => dx = 1
+                    .Kw(css.kw.TOP) => dy = -1
+                    .Kw(css.kw.BOTTOM) => dy = 1
+                    .Seq(pos) => if !pos.is_empty() && !(pos[0] is .Kw(css.kw.IN)) {
+                        x = val_len(pos[0])
+                        if pos.len() > 1 { y = val_len(pos[1]) }
+                    }
+                    .Dim { .. } | .Num(_) => {
+                        if !radial { angle = scalar(item) }
+                        else if size == 4 { ry = val_len(item); circle = false }
+                        else { size = 4; rx = val_len(item); ry = rx; circle = true }
+                    }
+                    _ => {}
+                }
+            }
+        } else if arg is .Dim { .. } | .Num(_) | .Calc(_) {
+            stops.push(css.GradientStop { color: base.TRANSPARENT, at: .Some(val_len(arg)), hint: true })
+        }
+    }
+    if stops.is_empty() { return .None }
+    if radial { return .Radial { circle,size,rx,ry,x,y,stops: move stops,repeating } }
+    if conic { return .Conic { angle,x,y,stops: move stops,repeating } }
+    .Linear { angle, corner: if dx != 0 || dy != 0 { .Some((dx,dy)) } else { .None },stops: move stops,repeating }
+}
+
+priv fn layer_value(st: css.Styles, ix: u32, key: u16, i: u64) -> Option<view css.Val> from { st } {
+    let .Some(v) = resolved(st,ix,key) else { return .None }
+    if v is .Commas(xs) && !xs.is_empty() { return xs.get_view(i%xs.len()) }
+    .Some(v)
+}
+
+priv fn box_area(v: css.Val) -> css.BoxArea {
+    match v { .Kw(css.kw.PADDING_BOX) => .PaddingBox, .Kw(css.kw.CONTENT_BOX) => .ContentBox, .Kw(css.kw.TEXT) => .Text, _ => .BorderBox }
+}
+priv fn repeat(v: css.Val) -> css.Repeat {
+    match v { .Kw(css.kw.NO_REPEAT) => .NoRepeat, .Kw(css.kw.ROUND) => .Round, .Kw(css.kw.SPACE) => .Space, _ => .Repeat }
+}
+priv fn bg_dim(v: css.Val) -> css.Dim { if v is .Kw(css.kw.AUTO) { .Auto } else { .Len(val_len(v)) } }
+
+priv fn layers(st: css.Styles, ix: u32, mask: bool, current: base.Color) -> Vec<css.BgLayer> {
+    let key = if mask { css.prop.MASK_IMAGE } else { css.prop.BACKGROUND_IMAGE }
+    let .Some(images) = resolved(st,ix,key) else { return [] }
+    let count = if images is .Commas(xs) { xs.len() } else { 1u64 }
+    let out: Vec<css.BgLayer> = []
+    for i in 0..count {
+        let .Some(v) = layer_value(st,ix,key,i) else { continue }
+        let l = css.BgLayer { image: val_image(v,current), x: .Pct(0.0),y: .Pct(0.0),size: .Auto,
+            repeat_x: .Repeat,repeat_y: .Repeat,origin: if mask { .BorderBox } else { .PaddingBox },clip: .BorderBox }
+        if layer_value(st,ix,key+1,i) is .Some(x) { l.x = val_len(x) }
+        if layer_value(st,ix,key+2,i) is .Some(y) { l.y = val_len(y) }
+        if layer_value(st,ix,key+3,i) is .Some(sz) {
+            l.size = match sz {
+                .Kw(css.kw.CONTAIN) => .Contain
+                .Kw(css.kw.COVER) => .Cover
+                .Seq(a) if a.len() >= 2 => .Dims { w: bg_dim(a[0]),h: bg_dim(a[1]) }
+                _ => .Dims { w: bg_dim(sz),h: .Auto }
+            }
+        }
+        if layer_value(st,ix,key+4,i) is .Some(rep) {
+            if rep is .Seq(a) && a.len() >= 2 { l.repeat_x = repeat(a[0]); l.repeat_y = repeat(a[1]) }
+            else if rep is .Kw(css.kw.REPEAT_X) { l.repeat_y = .NoRepeat }
+            else if rep is .Kw(css.kw.REPEAT_Y) { l.repeat_x = .NoRepeat }
+            else { l.repeat_x = repeat(rep); l.repeat_y = l.repeat_x }
+        }
+        if mask && layer_value(st,ix,css.prop.MASK_COMPOSITE,i) is .Some(.Kw(how)) { l.composite = css.composite_of(how) }
+        if !mask && layer_value(st,ix,css.prop.BACKGROUND_ATTACHMENT,i) is .Some(a) { l.fixed = a is .Kw(css.kw.FIXED) }
+        if layer_value(st,ix,if mask { css.prop.MASK_ORIGIN } else { css.prop.BACKGROUND_ORIGIN },i) is .Some(o) { l.origin = box_area(o) }
+        if layer_value(st,ix,if mask { css.prop.MASK_CLIP } else { css.prop.BACKGROUND_CLIP },i) is .Some(c) { l.clip = box_area(c) }
+        out.push(move l)
+    }
+    out
+}
+
+priv fn lower_paint(st: css.Styles, ix: u32) -> Option<css.ComputedStyle> {
+    if ix >= st.resolved.len() || ix >= st.pool.len() { return .None }
+    let auto_outline = resolved(st,ix,css.prop.OUTLINE_STYLE) is .Some(css.Val.Kw(css.kw.AUTO))
+    let needed = auto_outline
+    for key in st.resolved[ix].props.keys_view() {
+        if key is css.prop.TRANSFORM | css.prop.TRANSLATE | css.prop.SCALE | css.prop.ROTATE | css.prop.FILTER
+            | css.prop.BACKGROUND_IMAGE | css.prop.MASK_IMAGE | css.prop.BOX_SHADOW | css.prop.MIX_BLEND_MODE | css.prop.BACKDROP_FILTER { needed = true; break }
+    }
+    if !needed { return .None }
+    let s = st.pool[ix].clone()
+    let c = st.texts[s.text].color
+    if auto_outline {
+        // Platform focus rings straddle the border edge. The computed
+        // CSS longhands retain the author's width and offset.
+        s.outline.style = .Solid
+        s.outline.width = 2.0
+        s.outline_offset -= 1.0
+    }
+    if s.bg_layers.is_empty() { s.bg_layers = layers(st,ix,false,c) }
+    if s.mask_layers.is_empty() { s.mask_layers = layers(st,ix,true,c) }
+    if s.box_shadows.is_empty() && resolved(st,ix,css.prop.BOX_SHADOW) is .Some(v) { s.box_shadows = shadows(v,c) }
+    if s.transform.is_empty() {
+        // An explicit none (including all:initial) creates no stacking
+        // context. A length or angle of zero still does.
+        if resolved(st,ix,css.prop.TRANSLATE) is .Some(t) && !(t is .Kw(_)) {
+            if t is .Seq(a) && a.len() >= 2 { s.transform.push(.Translate(val_len(a[0]),val_len(a[1]))) }
+            // `none` is no movement, not a zero one, which would start a stacking context: `all: initial` sets it.
+            else if !(t is .Kw(_)) { s.transform.push(.Translate(val_len(t),.Px(0.0))) }
+        }
+        if resolved(st,ix,css.prop.ROTATE) is .Some(t) && !(t is .Kw(_)) { s.transform.push(.Rotate(scalar(t))) }
+        if resolved(st,ix,css.prop.SCALE) is .Some(t) {
+            if t is .Seq(a) && a.len() >= 2 { s.transform.push(.Scale(scalar(a[0]),scalar(a[1]))) }
+            else if !(t is .Kw(_)) { s.transform.push(.Scale(scalar(t),scalar(t))) }
+        }
+        if resolved(st,ix,css.prop.TRANSFORM) is .Some(t) { functions(t,mut s.transform,mut s.filters,c,0) }
+    }
+    if s.filters.is_empty() && resolved(st,ix,css.prop.FILTER) is .Some(v) { functions(v,mut s.transform,mut s.filters,c,0) }
+    if s.backdrop_filters.is_empty() && resolved(st,ix,css.prop.BACKDROP_FILTER) is .Some(v) { functions(v,mut s.transform,mut s.backdrop_filters,c,0) }
+    if resolved(st,ix,css.prop.MIX_BLEND_MODE) is .Some(v) {
+        let names = ["normal","multiply","screen","overlay","darken","lighten","color-dodge","color-burn","hard-light","soft-light","difference","exclusion","hue","saturation","color","luminosity","plus-lighter"]
+        let name = css.val_text(v)
+        for i in 0..names.len() { if name == names[i] { s.blend = i.to_u8() } }
+    }
+    .Some(move s)
+}

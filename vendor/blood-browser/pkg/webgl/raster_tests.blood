@@ -1,0 +1,366 @@
+namespace webgl
+
+priv fn call(mut g: Context, name: str, numbers: [u32]) -> Reply {
+    let a = Args {}
+    for j in 0..numbers.len() { a.u[j] = numbers[j] }
+    execute(mut g,name,a)
+}
+
+test "clip, interpolate, shade four at once, scissor, read back bottom up" {
+    let g = Context.new(Attributes { two:true },8,8)
+    let _ = call(mut g,"createShader",[35633])
+    let _ = call(mut g,"createShader",[35632])
+    let vs = "in vec2 p;out vec2 uv;void main(){uv=(p+1.)*.5;gl_Position=vec4(p,0.,1.);}"
+    let fs = "precision highp float;in vec2 uv;out vec4 c;void main(){c=vec4(uv,0.,1.);}"
+    let _ = call(mut g,"createProgram",[])
+    for i in 1u32..3 {
+        let _ = execute(mut g,"shaderSource",Args { id:[i,0,0],text:if i == 1 { vs } else { fs } })
+        let _ = execute(mut g,"compileShader",Args { id:[i,0,0] })
+        let _ = execute(mut g,"attachShader",Args { id:[1,i,0] })
+    }
+    let _ = execute(mut g,"linkProgram",Args { id:[1,0,0] })
+    let _ = execute(mut g,"useProgram",Args { id:[1,0,0] })
+    let _ = call(mut g,"createBuffer",[])
+    let a = Args { id:[0,1,0] }
+    a.u[0] = 34962
+    let _ = execute(mut g,"bindBuffer",a)
+    a.u[2] = 35044
+    a.bytes = [255,255,3,255,255,3]
+    let _ = execute(mut g,"bufferData",a)
+    let _ = call(mut g,"vertexAttribPointer",[0,2,5120,0,0,0])
+    let _ = call(mut g,"enableVertexAttribArray",[0])
+    let _ = call(mut g,"enable",[3089])
+    let _ = call(mut g,"scissor",[1,0,7,8])
+    let _ = call(mut g,"drawArrays",[4,0,3])
+    assert g.error == 0
+    assert g.target.color[3] == 0
+    assert g.target.color[4] == 48
+    assert g.target.color[5] == 16
+    assert g.target.color[252] == 239
+    assert g.target.color[253] == 239
+    let px: Vec<u8> = Vec.filled(256,0)
+    g.present(mut px)
+    assert px[5] == 239
+    assert px[253] == 16
+}
+
+test "texture sampling, mip level generation, clamp and unpack reversal" {
+    let g = Context.new(Attributes { two:true },8,8)
+    let _ = call(mut g,"createTexture",[])
+    let a = Args { id:[0,1,0] }
+    a.u[0] = 3553
+    let _ = execute(mut g,"bindTexture",a)
+    let _ = call(mut g,"pixelStorei",[37440,1])
+    a.u = [3553,0,6408,2,2,0,6408,5121,0,0,0,0]
+    a.bytes = [255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255]
+    let _ = execute(mut g,"texImage2D",a)
+    let _ = call(mut g,"texParameteri",[3553,10242,33071])
+    let _ = call(mut g,"generateMipmap",[3553])
+    assert g.error == 0
+    assert g.tex.textures[1].levels[1].rgba[0] == 128
+    let s = compile("uniform sampler2D tex; void main(){gl_FragData[0]=texture2D(tex,vec2(-1.0,0.25));}",false)?
+    let m = machine(s)
+    let fuel: i64 = 10000
+    assert run(mut m,s,g.tex,mut fuel)
+    assert m.r[2].lane(0) == 0.0 && m.r[4].lane(0) == 1.0
+    let _ = execute(mut g,"deleteTexture",Args { id:[1,0,0] })
+    assert g.bytes == 0
+}
+
+test "point coordinates and line rasterization do not cull" {
+    let v = Shader { vertex:true,source:"#version 300 es\nvoid main(){gl_Position=vec4(float(gl_VertexID),0.,0.,1.);gl_PointSize=4.;}" }
+    let f = Shader { source:"void main(){gl_FragColor=vec4(gl_PointCoord,1.,1.);}" }
+    compile_shader(mut v)
+    compile_shader(mut f)
+    let g = Context.new(Attributes { two:true },8,8)
+    g.shaders.push(move v)
+    g.shaders.push(move f)
+    g.programs.push(Program { vs:1,fs:2 })
+    link(mut g.programs[1],g.shaders)
+    g.program = 1
+    g.state.cull = true
+    g.state.face = 1032
+    let _ = call(mut g,"drawArrays",[0,0,1])
+    assert g.error == 0
+    assert g.target.color[72] == 32
+    assert g.target.color[73] == 223
+    assert g.target.color[79] == 255
+    let _ = call(mut g,"drawArrays",[1,0,2])
+    assert g.target.color[(3*8+7)*4+3] != 0 || g.target.color[(4*8+7)*4+3] != 0
+}
+
+test "stencil planes and deadline" {
+    let g = Context.new(Attributes { stencil:true },2,2)
+    let _ = call(mut g,"enable",[2960])
+    let _ = call(mut g,"stencilFunc",[519,13,255])
+    let _ = call(mut g,"stencilOp",[7680,7680,7681])
+    pixel(mut g.target,g.state,0,0.5,true,[1.0,0.0,0.0,1.0])
+    assert g.target.stencil[0] == 13
+    let _ = call(mut g,"stencilFunc",[514,12,255])
+    pixel(mut g.target,g.state,0,0.5,true,[0.0,0.0,0.0,1.0])
+    assert g.target.color[0] == 255
+    g.programs[0].linked = true
+    g.programs[0].vertex = compile("void main(){}",true)?
+    g.programs[0].fragment = compile("void main(){}",false)?
+    g.deadline_ns = 1
+    let _ = call(mut g,"drawArrays",[4,0,3])
+    assert g.error == 1285
+    assert !g.draw_cut_off
+    // Fuel exhaustion remains OUT_OF_MEMORY but must not be attributed to time.
+    g.deadline_ns = 0
+    g.fuel = 0
+    let _ = call(mut g,"drawArrays",[4,0,3])
+    assert g.error == 1285 && !g.draw_cut_off
+}
+
+test "framebuffer follows mutable texture storage and restores the default target" {
+    let g = Context.new(Attributes { two:true,alpha:false },4,4)
+    let _ = call(mut g,"createTexture",[])
+    let _ = call(mut g,"createFramebuffer",[])
+    let a = Args { id:[0,1,0] }
+    a.u[0] = 3553
+    let _ = execute(mut g,"bindTexture",a)
+    a.u[0] = 36160
+    let _ = execute(mut g,"bindFramebuffer",a)
+    a.u[1] = 36064
+    a.u[2] = 3553
+    a.attachment = 1
+    let _ = execute(mut g,"framebufferTexture2D",a)
+    assert status(g,1) == 36054
+    a.u = [3553,0,6408,2,2,0,6408,5121,0,0,0,0]
+    a.storage = true
+    let _ = execute(mut g,"texImage2D",a)
+    assert status(g,1) == 36053
+    g.state.clear = [1.0,0.0,0.0,0.5]
+    let _ = call(mut g,"clear",[16384])
+    assert g.target.color[0] == 0
+    assert g.tex.textures[1].levels[0].rgba[3] == 128
+    let _ = call(mut g,"bindFramebuffer",[36009,0])
+    let blit_args = Args { u:[0,0,2,2,0,0,4,4,16384,9728,0,0],f:[0.0,0.0,2.0,2.0,0.0,0.0,4.0,4.0,0.0,0.0,0.0,0.0] }
+    let _ = execute(mut g,"blitFramebuffer",blit_args)
+    assert g.target.color[60] == 255
+    assert g.target.color[63] == 255
+    assert g.error == 0
+}
+
+test "transform feedback records vertex outputs before clipping and counts primitives" {
+    let v = Shader { vertex:true,source:"#version 300 es\nout float value;void main(){value=float(gl_VertexID)+1.;gl_Position=vec4(2.);}" }
+    let f = Shader { source:"void main(){gl_FragColor=vec4(1.0);}" }
+    compile_shader(mut v)
+    compile_shader(mut f)
+    let g = Context.new(Attributes { two:true },2,2)
+    g.shaders.push(move v)
+    g.shaders.push(move f)
+    g.programs.push(Program { vs:1,fs:2,requested:["value"] })
+    link(mut g.programs[1],g.shaders)
+    g.program = 1
+    let _ = call(mut g,"createBuffer",[])
+    let b = Args { id:[0,0,1] }
+    b.u[0] = 0x8c8e
+    let _ = execute(mut g,"bindBufferBase",b)
+    b.u[1] = 12
+    b.u[2] = 35044
+    b.storage = true
+    let _ = execute(mut g,"bufferData",b)
+    let _ = call(mut g,"createQuery",[])
+    let q = Args { id:[0,1,0] }
+    q.u[0] = 0x8c88
+    let _ = execute(mut g,"beginQuery",q)
+    let _ = call(mut g,"enable",[0x8c89])
+    let _ = call(mut g,"beginTransformFeedback",[0])
+    let _ = call(mut g,"drawArrays",[0,0,3])
+    let _ = call(mut g,"endTransformFeedback",[])
+    let _ = call(mut g,"endQuery",[0x8c88])
+    assert g.error == 0
+    assert std.f32.from_bits(bits(g.buffers[1].data,8,4)) == 3.0
+    assert g.counters.queries[1].count == 3
+    assert g.target.samples == 0
+}
+
+test "a canvas has an allowance for long draws, and after it a short limit" {
+    let v = Shader { vertex:true,source:"void main(){gl_Position=vec4(0.);}" }
+    let f = Shader { source:"void main(){gl_FragColor=vec4(1.);}" }
+    compile_shader(mut v)
+    compile_shader(mut f)
+    let g = Context.new(Attributes { two:true },2,2)
+    g.shaders.push(move v)
+    g.shaders.push(move f)
+    g.programs.push(Program { vs:1,fs:2 })
+    link(mut g.programs[1],g.shaders)
+    g.program = 1
+    let before = std.perf.now_ns()
+    let _ = call(mut g,"drawArrays",[4,0,3])
+    assert g.error == 0 && g.state.until >= before+1200000000 && g.spent > 0
+    g.spent = DRAW_ALLOWANCE
+    let _ = call(mut g,"drawArrays",[4,0,3])
+    assert g.state.until < std.perf.now_ns()+400000000
+    // Nothing gives the allowance back: not a cheap draw, a clear or the time between draws.
+    for _ in 0..4 {
+        let spent = g.spent
+        g.fuel = 600000000
+        let _ = call(mut g,"clear",[16640])
+        assert g.spent == spent
+        let _ = call(mut g,"drawArrays",[4,0,3])
+        assert g.error == 0 && g.spent >= spent && g.spent >= DRAW_ALLOWANCE
+        assert !g.generous_draw_limit && g.fuel <= 150000000
+    }
+}
+
+test "hidden samples are not shaded, and the pixels are those of a shader that must run" {
+    let body = "for(int i=0;i<4;i++){v=sin(v*1.7+.3);} if(mod(floor(gl_FragCoord.x),5.)==0.&&k>.5)discard; o=vec4(v*.5+.5,k,.3,.6);"
+    let head = "#version 300 es\nprecision highp float; uniform float k; out vec4 o; void main(){float v=gl_FragCoord.x*.01+gl_FragCoord.z;"
+    let plain = Program { fragment:compile("$head$body}",false)? }
+    // The same depth, set by the shader: it is known only after the shader ran.
+    let late = Program { fragment:compile("$head${body}gl_FragDepth=gl_FragCoord.z;}",false)? }
+    assert !plain.fragment.sets_depth && late.fragment.sets_depth
+    // Less, equal, less or equal, greater, not equal and greater or equal.
+    for func in [513u32,514,515,516,517,518] {
+        for bits in [16u32,24,32] {
+            for blend in [false,true] {
+                let s = State { depth:true,compare:func,blend,src:770,dst:771 }
+                let one = Target { w:51,h:37,depth_bits:bits,color:Vec.filled(51*37*4,40),depth:Vec.filled(51*37,0.5) }
+                let two = Target { w:51,h:37,depth_bits:bits,color:one.color.clone(),depth:one.depth.clone() }
+                let x = machine(plain.fragment)
+                let y = machine(late.fragment)
+                let fx: i64 = 100000000
+                let fy: i64 = 100000000
+                // Crossing planes, one after the other, and the first again.
+                for z in [[0.2f32,0.8,0.4],[0.9,0.1,0.5],[0.5,0.5,0.5],[0.2,0.8,0.4]] {
+                    let a = Vertex { x:-3.0,y:-2.0,z:z[0] }
+                    let b = Vertex { x:90.0,y:1.0,z:z[1] }
+                    let c = Vertex { x:4.0,y:70.0,z:z[2] }
+                    let p = triangle(mut one,s,plain,mut x,a,b,c,Textures {},mut fx,{ mut t,s,p,mut m,tri,tex,mut fuel => rows(mut t,s,p,mut m,tri,tex,mut fuel,0) })
+                    let q = triangle(mut two,s,late,mut y,a,b,c,Textures {},mut fy,{ mut t,s,p,mut m,tri,tex,mut fuel => rows(mut t,s,p,mut m,tri,tex,mut fuel,0) })
+                    assert p is .Done && q is .Done
+                }
+                assert one.color == two.color && one.depth == two.depth && one.samples == two.samples
+                assert fx > fy
+            }
+        }
+    }
+}
+
+test "a stencil operation still counts samples that fail the depth test" {
+    let p = Program { fragment:compile("void main(){gl_FragColor=vec4(1.);}",false)? }
+    let st = Stencil { zfail:7682 }
+    let s = State { depth:true,stencil:true,front:st,back:st }
+    let t = Target { w:16,h:16,color:Vec.filled(1024,0),depth:Vec.filled(256,0.1),stencil:Vec.filled(256,3) }
+    let m = machine(p.fragment)
+    let fuel: i64 = 1000000
+    let _ = triangle(mut t,s,p,mut m,Vertex { z:0.5 },Vertex { x:40.0,z:0.5 },Vertex { y:40.0,z:0.5 },Textures {},mut fuel,{ mut t,s,p,mut m,tri,tex,mut fuel => rows(mut t,s,p,mut m,tri,tex,mut fuel,0) })
+    assert t.samples == 0 && t.stencil[0] == 4 && t.stencil[255] == 4 && t.color[0] == 0
+}
+
+test "layers behind a finished one fit the instruction budget of a late draw" {
+    let src = "precision highp float; void main(){float x=gl_FragCoord.x;"
+    for _ in 0..128 { src.push("x=x*x+1.;") }
+    let p = Program { fragment:compile("${src}gl_FragColor=vec4(x,1.,0.,1.);}",false)? }
+    let t = Target { w:256,h:256,color:Vec.filled(256*256*4,0),depth:Vec.filled(256*256,1.0) }
+    let m = machine(p.fragment)
+    let s = State { depth:true }
+    let budget: i64 = 150000000
+    let quad = p.fragment.code.len().to_i64()+12
+    let layers = budget/(quad*128*128)+2
+    let fuel = budget
+    for i in 0..layers {
+        let z = 0.1+i.to_f32()*0.001
+        let stop = triangle(mut t,s,p,mut m,Vertex { z },Vertex { x:512.0,z },Vertex { y:512.0,z },Textures {},mut fuel,{ mut t,s,p,mut m,tri,tex,mut fuel => rows(mut t,s,p,mut m,tri,tex,mut fuel,0) })
+        assert stop is .Done
+    }
+    // Shading each layer would have taken more than there is.
+    assert layers*quad*128*128 > budget
+    assert t.samples == 256*256
+    assert budget-fuel == quad*128*128+(layers-1)*4*128*128
+}
+
+test "parallel tile rows preserve quad coordinates, blending, coverage and draw budget" {
+    let fs = compile("""
+        precision highp float;
+        void main() {
+            float y = gl_FragCoord.y;
+            gl_FragColor = vec4(gl_FragCoord.x / 144., y / 144., dFdy(y), 0.5);
+        }
+        """,false)?
+    let p = Program { fragment:move fs }
+    let tri = Triangle {
+        a:Vertex {}, b:Vertex { x:144.0 }, c:Vertex { y:144.0 },
+        det:20736.0, front:true, left:3, right:140, bottom:3, top:139
+    }
+    let s = State { blend:true, src:770, dst:771, rgba:[true,true,true,false] }
+    // Two complete batches and one with a single strip. With little fuel the first
+    // batch must fall back at exactly the same quad as serial execution.
+    for budget in [10000000i64, 20000i64] {
+        let serial = Target { w:144,h:144,color:Vec.filled(144*144*4,73) }
+        let tiled = Target { w:144,h:144,color:serial.color.clone() }
+        let m = machine(p.fragment)
+        let seed = machine(p.fragment)
+        let a = budget
+        let b = budget
+        let ok = rows(mut serial,s,p,mut m,tri,Textures {},mut a,0)
+        let done = provide { std.tasks.PoolTasks } {
+            strips(mut tiled,s,p,seed,tri,Textures {},mut b)
+        }
+        assert (ok is .Done) == (budget == 10000000)
+        assert (done is .Done) == (ok is .Done) && a == b
+        assert serial.samples > 0 && tiled.samples == serial.samples
+        assert tiled.color == serial.color
+    }
+}
+
+test "parallel tile rows keep the depth, its writes and the draw budget of serial ones" {
+    let body = "precision highp float; void main(){float y=gl_FragCoord.y; if(mod(floor(y),7.)==3.)discard; gl_FragColor=vec4(gl_FragCoord.x/144.,y/144.,dFdy(y),0.5);"
+    let plain = Program { fragment:compile("$body}",false)? }
+    let set = Program { fragment:compile("#extension GL_EXT_frag_depth : enable\n${body}gl_FragDepthEXT=1.-gl_FragCoord.z;}",false)? }
+    assert !plain.fragment.sets_depth && set.fragment.sets_depth
+    let tri = Triangle {
+        a:Vertex { z:0.1 }, b:Vertex { x:144.0,z:0.9 }, c:Vertex { y:144.0,z:0.6 },
+        det:20736.0, front:true, left:3, right:140, bottom:3, top:139
+    }
+    for budget in [10000000i64, 20000i64] {
+        for own in [false,true] {
+            for write_z in [false,true] {
+                for bits in [16u32,24,32] {
+                    let s = State { depth:true,write_z,blend:true,src:770,dst:771 }
+                    let serial = Target { w:144,h:144,depth_bits:bits,color:Vec.filled(144*144*4,73),depth:Vec.filled(144*144,0.55) }
+                    let tiled = Target { w:144,h:144,depth_bits:bits,color:serial.color.clone(),depth:serial.depth.clone() }
+                    let p: view Program = if own { set } else { plain }
+                    let m = machine(p.fragment)
+                    let seed = machine(p.fragment)
+                    let a = budget
+                    let b = budget
+                    let ok = rows(mut serial,s,p,mut m,tri,Textures {},mut a,0)
+                    let done = provide { std.tasks.PoolTasks } { strips(mut tiled,s,p,seed,tri,Textures {},mut b) }
+                    assert (ok is .Done) == (budget == 10000000)
+                    assert (done is .Done) == (ok is .Done) && a == b
+                    assert serial.samples > 0 && tiled.samples == serial.samples
+                    assert tiled.color == serial.color && tiled.depth == serial.depth
+                }
+            }
+        }
+    }
+}
+
+test "a queued draw returns the context with its pixels and GL state" {
+    let g = Context.new(Attributes { two:true },144,144)
+    let vertex = compile("""
+        #version 300 es
+        void main() {
+            gl_Position = vec4(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1., 0., 1.);
+        }
+        """,true)?
+    let src = "precision highp float; void main(){float x=gl_FragCoord.x;"
+    for _ in 0..64 { src.push("x=sin(x)+1.;") }
+    let fragment = compile("${src}gl_FragColor=vec4(x,1.,0.,1.);}",false)?
+    assert fragment.code.len() >= 96
+    g.programs.push(Program { linked:true,vertex:move vertex,fragment:move fragment })
+    g.program = 1
+    provide { std.tasks.PoolTasks } {
+        with_pool({ move pool =>
+            let _ = execute_with_pool(mut g,"drawArrays",Args { u:[4,0,3,0,0,0,0,0,0,0,0,0] },pool)
+            pool.close()
+        })
+    }
+    assert g.error == 0 && g.program == 1
+    assert g.target.samples == 144*144
+    assert g.target.color[1] == 255 && g.target.color[144*144*4-3] == 255
+}

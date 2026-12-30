@@ -1,0 +1,140 @@
+namespace web
+
+/// The id of the element at a point of a page without margins.
+priv fn at_point(mut p: Page, html: str, x: u32, y: u32) -> str {
+    let _ = p.set_content("<!doctype html><style>body{margin:0}</style>$html", "https://example.test/")
+    p.evaluate("document.elementFromPoint($x,$y).id") catch { _ => "failed" }
+}
+
+test "a point finds what is painted on top: items, blocks and floats inside inlines, markers, one-axis clips" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { width: 300.0, height: 200.0, scripts: true, visuals: false })
+    defer p.close()
+    // The second item is painted after everything in the first, also its text.
+    assert at_point(mut p, "<div style='display:flex;width:200px'><a id=a style='width:100px;height:20px;flex:none'>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</a><div id=b style='width:100px;height:20px;margin-left:-50px;flex:none'></div></div>", 60, 5) == "\"b\""
+    assert at_point(mut p, "<div style='display:grid;width:200px'><div style='height:20px'><div style='float:left;width:100px;height:100px'></div></div><div id=b style='height:20px'></div></div>", 50, 30) == "\"b\""
+    assert at_point(mut p, "<span id=a><div id=b style='width:50px;height:20px'></div></span>", 20, 10) == "\"b\""
+    assert at_point(mut p, "<div id=a><span><b id=b style='float:left;width:50px;height:20px'></b></span></div>", 20, 10) == "\"b\""
+    assert at_point(mut p, "<div style='width:50px;height:50px;overflow-x:visible;overflow-y:clip'><div id=b style='width:100px;height:100px'></div></div>", 80, 20) == "\"b\""
+    assert at_point(mut p, "<div id=a style='height:100px'><div style='width:50px;height:50px;overflow-x:visible;overflow-y:clip'><div id=b style='width:100px;height:100px'></div></div></div>", 20, 80) == "\"a\""
+}
+
+test "legacy rectangular clips exclude hit targets including positioned children" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { width:160.0,height:120.0,scripts:true,visuals:false })
+    defer p.close()
+    let html = "<div id=a style='height:80px'></div><div style='position:absolute;inset:0;clip:rect(4px,40px,auto,6px)'><div id=b style='position:absolute;inset:0;z-index:2'></div></div>"
+    assert at_point(mut p,html,20,20) == "\"b\""
+    assert at_point(mut p,html,48,20) == "\"a\""
+}
+
+test "hit testing skips inert elements and descendants" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { width: 300.0, height: 200.0, scripts: true, visuals: false })
+    defer p.close()
+    let html = "<button id=u style='position:fixed;left:0;top:0;width:100px;height:50px'>U</button><div inert style='position:fixed;inset:0'><span id=o>x</span></div>"
+    assert at_point(mut p, html, 20, 20) == "\"u\""
+    let ancestor = "<button id=u style='position:fixed;left:0;top:0;width:100px;height:50px'>U</button><div inert><div id=o style='position:fixed;inset:0'>x</div></div>"
+    assert at_point(mut p, ancestor, 20, 20) == "\"u\""
+}
+
+test "hit testing uses flat-tree inertness and modal dialogs escape inherited inertness" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { width: 300.0, height: 200.0, scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<button id=u style='position:fixed;left:0;top:0;width:100px;height:50px'>U</button><x-host><button id=slotted>slot</button></x-host><script>customElements.define('x-host',class extends HTMLElement {constructor(){super().attachShadow({mode:'open'}).innerHTML='<div inert style=position:fixed;inset:0><slot></slot></div>'}})</script>", "https://example.test/")
+    assert p.evaluate("document.elementFromPoint(20,20).id")? == "\"u\""
+    let _ = p.set_content("<section inert><dialog id=d><button id=ok style='width:100px;height:50px'>OK</button></dialog></section><script>d.showModal()</script>", "https://example.test/")
+    assert p.evaluate("document.elementFromPoint(innerWidth/2,innerHeight/2).id")? == "\"ok\""
+    let _ = p.evaluate("d.inert=true")?
+    assert p.evaluate("document.elementFromPoint(innerWidth/2,innerHeight/2).id")? != "\"ok\""
+}
+
+test "a positioned inline box is hit in its own layer, with what is in it" {
+    let p = input_page("""
+        <style>body{margin:0;font:20px monospace} div{position:relative;width:200px;height:40px} b{position:absolute;inset:0} span{position:relative}</style>
+        <div><b id=c1></b><span id=a style="padding-left:80px">x</span></div>
+        <div><span id=b style="z-index:1">text</span><b id=c2></b></div>
+        <div><span id=c>text</span><b id=c3></b></div>
+        <div><span id=d style="z-index:-1">text</span><b id=c4></b></div>
+        <div><b id=c5></b><span style="z-index:1">a<i id=e>text</i></span></div>
+        <div><b id=c6 style="z-index:2"></b><span id=f style="z-index:1">text</span></div>
+        <div><b id=c7></b><span id=g style="z-index:1;top:15px;left:50px">text</span></div>
+        <div><b id=c8></b><u id=h>text</u></div>
+        <div style="z-index:0"><section id=under><span id=j style="z-index:-1">text</span></section></div>
+        <div style="z-index:0"><span><i id=front style="background:lime"><span id=k style="z-index:-1;padding-left:80px">x</span></i></span></div>
+        <div><s id=l style="opacity:.5;z-index:10">text</s><b id=c9 style="z-index:1"></b></div>
+        <div><b id=c10></b><u id=m style="transform:translateX(0)">text</u></div>
+        <div style="z-index:0"><p style="margin:0;mask-image:linear-gradient(red,red)"><span id=n style="z-index:2">text</span></p><b id=c11 style="z-index:1"></b></div>
+        <div style="z-index:0"><p style="margin:0;contain:paint"><span id=o style="z-index:2">text</span></p><b id=c12 style="z-index:1"></b></div>
+        <div style="z-index:0"><span style="transform:translateY(-1px)"><i id=q style="position:relative;z-index:2">text</i></span><b id=c13 style="z-index:1"></b></div>
+        """)?
+    defer p.close()
+    assert p.evaluate("""
+        ['a','b','c','d','e','f','g','h','j','k','l','m','n','o','q'].map(id => {
+          const r=document.getElementById(id).getBoundingClientRect();
+          return document.elementFromPoint(r.x+r.width/2, r.y+r.height/2).id
+        }).join()
+        """)? == "\"a,b,c3,c4,e,c6,g,c8,under,front,c9,c10,c11,c12,c13\""
+}
+
+test "round corners of an inline box let points through, on the sides that a line has" {
+    let p = input_page("""
+        <style>body{margin:20px;font:20px/30px monospace;width:200px} b{position:absolute;inset:0} span{position:relative;padding:8px;border-radius:15px}</style>
+        <b id=c></b><span id=a>one<br>two</span>
+        """)?
+    defer p.close()
+    assert p.evaluate("""
+        (() => { const [r,s]=document.getElementById('a').getClientRects(), at=(x,y)=>document.elementFromPoint(x,y).id;
+          return [at(r.left+1,r.top+1),at(r.right-1,r.top+1),at(s.left+1,s.bottom-1),at(s.right-1,s.bottom-1)].join() })()
+        """)? == "\"c,a,a,c\""
+}
+
+test "round corners shrink together, follow the direction of the lines and are smaller inside a border" {
+    let p = input_page("""
+        <body id=under style="margin:20px;font:20px/80px monospace"><span id=a style="position:relative;padding:10px 150px;border-radius:9999px">x</span>
+        <div style="writing-mode:vertical-rl;width:200px;height:180px;line-height:70px"><i id=b style="position:relative;padding:12px;border-radius:15px">one<br>two</i></div>
+        <div id=c style="width:200px;height:40px;border:10px solid;border-radius:9999px;overflow:hidden;pointer-events:none"><div id=d style="height:100%;pointer-events:auto"></div></div>
+        """)?
+    defer p.close()
+    assert p.evaluate("""
+        (() => { const q=i=>document.getElementById(i), r=q('a').getBoundingClientRect(), [s,t]=q('b').getClientRects(), c=q('c').getBoundingClientRect(), at=(x,y)=>document.elementFromPoint(x,y).id||'line';
+          return [at(r.left+35,r.top+3),at(r.left+2,r.top+3),at(s.left+1,s.top+1),at(s.left+1,s.bottom-1),at(t.left+1,t.top+1),at(t.left+1,t.bottom-1),at(c.left+12,c.top+12),at(c.left+30,c.top+12)].join() })()
+        """)? == "\"a,under,line,b,b,line,under,d\""
+}
+
+test "generated text, a first letter without a box and deep layers are found where they are seen" {
+    let p = input_page("""
+        <style>p::first-letter{display:contents;float:left} #n{position:relative;z-index:1;pointer-events:none} #n::before{content:"Hello";display:contents;pointer-events:auto} html::after{content:"X"}</style>
+        <p>Hello</p><div style="position:relative"><b id=u style="position:absolute;inset:0"></b><span id=n inert></span>&nbsp;</div>
+        <table><tr style="contain:layout"><td><div id=x style="position:relative;z-index:2;width:50px;height:50px"></div></td></tr></table><div id=deep></div><i id=end style="position:absolute;left:0;width:9px;height:99px;margin-top:-20px"></i>
+        """)?
+    defer p.close()
+    assert p.evaluate("""
+        (() => { deep.innerHTML='<span style="isolation:isolate">'.repeat(260)+'<a id=link>click</a>';
+          const at=e=>{const r=e.getBoundingClientRect();const n=document.elementFromPoint(r.x+3,r.y+r.height/2);return n.id||n.tagName};
+          const found=[at(document.querySelector('p')),at(u),at(x),at(document.getElementById('link')),at(end)]; n.inert=false; return [...found,at(u)].join() })()
+        """)? == "\"P,u,x,link,end,n\""
+}
+
+test "inline paint and hit layering agree for containment radii and vertical fragments" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { width:240.0, height:300.0, scripts:true, visuals:false })
+    defer p.close()
+    p.host.set_content("""
+        <body style="margin:0;font:20px/30px monospace">
+        <div style="position:relative;height:35px"><span id=transform style="transform:translateX(0);background:red">transform</span><b id=cover1 style="position:absolute;inset:0;background:lime"></b></div>
+        <div style="position:relative;height:35px"><span id=contain style="display:block;contain:paint;background:red"><i id=inside style="position:relative;z-index:2">inside</i></span><b id=cover2 style="position:absolute;inset:0;background:lime;z-index:1"></b></div>
+        <div id=radius style="position:relative;width:100px;height:100px;background:lime"><span id=pair style="position:relative;display:block;width:100px;height:100px;background:red;border-top-left-radius:200px 0;border-top-right-radius:20px"></span></div>
+        <div style="writing-mode:vertical-rl;width:100px;height:130px;position:relative"><i id=vertical style="position:relative;background:red;padding:10px;border-radius:20px">one<br>two</i></div>
+        """, "https://example.test/")
+    let hit = p.evaluate("""
+        (() => { const at=(id,x,y)=>{let r=document.getElementById(id).getBoundingClientRect();return document.elementFromPoint(r.x+x,r.y+y).id}; return [at('transform',20,10),at('contain',20,10),at('radius',95,5),at('vertical',20,20)].join() })()
+        """)?
+    // Static inline transform stays under its positioned cover; paint containment
+    // creates a context, so the z-index:1 sibling covers even the z-index:2 child.
+    // The top-left 200px 0 radius is square and leaves the top-right at 20px,
+    // making (95,5) outside the red corner. Vertical fragments still paint/hit.
+    assert hit == "\"cover1,cover2,radius,vertical\""
+    let shot = p.screenshot(ShotOptions {})?
+    // cover1, containing sibling cover, radius test point, and vertical inline respectively.
+    assert shot.px[(15 * shot.w + 20) * 4 + 1] == 255 && shot.px[(15 * shot.w + 20) * 4] == 0
+    assert shot.px[(50 * shot.w + 20) * 4 + 1] == 255 && shot.px[(50 * shot.w + 20) * 4] == 0
+    assert shot.px[(75 * shot.w + 95) * 4 + 1] == 255 && shot.px[(75 * shot.w + 95) * 4] == 0
+    assert shot.px[(185 * shot.w + 70) * 4] == 255 && shot.px[(185 * shot.w + 70) * 4 + 1] == 0
+}

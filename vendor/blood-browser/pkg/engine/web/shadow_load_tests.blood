@@ -1,0 +1,30 @@
+namespace web
+
+test "connecting a detached subtree discovers shadow styles without affecting the document" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<!doctype html><main id=page></main><aside id=other>Outside</aside>")
+    assert run(mut rt,"""
+        let box=document.createElement('section'), nested=document.createElement('div');
+        let shadow=box.attachShadow({mode:'open'}), inside=nested.attachShadow({mode:'closed'});
+        inside.innerHTML='<style>aside {position:fixed;top:15px}</style><aside>Panel</aside>';
+        shadow.appendChild(nested);
+        page.appendChild(box);
+        let panel=inside.querySelector('aside');
+        [inside.styleSheets.length,getComputedStyle(panel).position,box.offsetHeight,getComputedStyle(other).position].join()
+        """) == "1,fixed,0,static"
+    assert run(mut rt,"panel.getBoundingClientRect().top") == "15"
+    assert run(mut rt,"box.remove();page.appendChild(box);inside.styleSheets.length") == "1"
+}
+
+test "shadow base element does not change the document URL base on connection" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<!doctype html><body>")
+    assert run(mut rt,"""
+        let before=document.baseURI, holder=document.createElement('div');
+        holder.attachShadow({mode:'open'}).innerHTML='<base href="/other/">';
+        document.body.appendChild(holder);
+        before===document.baseURI
+        """) == "true"
+}

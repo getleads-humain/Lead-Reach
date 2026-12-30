@@ -1,0 +1,28 @@
+namespace app
+
+/// Scope an attribution label to a single synchronous evaluation, never the
+/// wall-clock interval between two commands. Async work carries its own cause.
+priv fn observation_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    if method == "Blood.begin" {
+        if p.host.observe { fail cdp_fail("Observation already active") }
+        p.host.begin_observation()
+        p.host.changes.owner = session
+        return .Some("{}")
+    }
+    if !p.host.observe || p.host.changes.owner != session { fail cdp_fail("Start observation on this session first") }
+    if method == "Blood.evaluate" {
+        let n = j_num(v, "action", 0.0)
+        if n < 1.0 || n > 4294967295.0 || n.to_u32().to_f64() != n || j_bool(v, "awaitPromise", false) {
+            fail cdp_params("Expected a positive uint32 action and synchronous evaluation")
+        }
+        p.host.cause.action = n.to_u32()
+        defer { p.host.cause.action = 0 }
+        return runtime_command(mut c, mut p, session, 0, "Runtime.evaluate", v)?
+    }
+    let entries = std.text.join(p.host.changes.entries, ",")
+    let truncated = p.host.changes.truncated
+    p.host.changes.entries = []
+    p.host.changes.truncated = false
+    if method == "Blood.end" { p.host.end_observation(); p.host.changes = web.ChangeLog {} }
+    .Some("{\"entries\":[${entries}],\"truncated\":${truncated}}")
+}

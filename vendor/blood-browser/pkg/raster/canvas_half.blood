@@ -1,0 +1,46 @@
+/// Float16 Canvas 2D spans. The Porter-Duff and blend kernels already operate
+/// in floating point. Load/store the destination without converting to bytes.
+namespace raster
+
+fn blend_half(mut dst: [f16], mut preview: [u8], src: [u8], cov: [u8], coverage: u32, ink: Ink) {
+    let count = dst.len() / 4
+    let at: u64 = 0
+    while at < count {
+        let n = std.num.min(count - at, 8)
+        let d: [[f32;8];4] = [[0.0;8];4]
+        let s: [[f32;8];4] = [[0.0;8];4]
+        let k: [f32;8] = [0.0;8]
+        for i in 0..n {
+            let p = (at + i) * 4
+            k[i] = (if coverage == FROM_COV { cov[at+i].to_f32() } else { coverage.to_f32() }) / 255.0
+            let opacity = ink.alpha.to_f32() / 255.0
+            for j in 0u64..4 { d[j][i] = dst[p+j].to_f32() }
+            if ink.tint is .Some(color) {
+                let a = color[3] * opacity * (src[p+3].to_f32() / 255.0)
+                for j in 0u64..3 { s[j][i] = color[j] * a }
+                s[3][i] = a
+            } else {
+                for j in 0u64..4 { s[j][i] = src[p+j].to_f32() * (opacity / 255.0) }
+            }
+        }
+        let dp = half_lanes(d)
+        let result = lerp_px8(dp, blend8(ink.blend, half_lanes(s), dp), std.simd.f32x8.from_array(k))
+        std.simd.f32x8.store_slice(result.r, mut d[0], 0)
+        std.simd.f32x8.store_slice(result.g, mut d[1], 0)
+        std.simd.f32x8.store_slice(result.b, mut d[2], 0)
+        std.simd.f32x8.store_slice(result.a, mut d[3], 0)
+        for i in 0..n {
+            let p = (at + i) * 4
+            for j in 0u64..4 {
+                dst[p+j] = d[j][i].to_f16()
+                preview[p+j] = (clamp32(d[j][i], 0.0, d[3][i]) * 255.0).round().to_u8()
+            }
+        }
+        at += n
+    }
+}
+
+priv fn half_lanes(c: [[f32;8];4]) -> Px8 {
+    Px8 { r: std.simd.f32x8.from_array(c[0]), g: std.simd.f32x8.from_array(c[1]),
+          b: std.simd.f32x8.from_array(c[2]), a: std.simd.f32x8.from_array(c[3]) }
+}

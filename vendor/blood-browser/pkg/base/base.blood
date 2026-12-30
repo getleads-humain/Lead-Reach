@@ -1,0 +1,119 @@
+/// Shared plain types. Nothing here knows about the DOM, CSS or JavaScript.
+namespace base
+
+/// A node in a `dom.Document`: an index into its arena. Nodes are never moved.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId { pub ix: u32 }
+
+pub const NO_NODE: NodeId = NodeId { ix: 0xFFFF_FFFF }
+
+@inline
+pub fn NodeId.is_none(n: NodeId) -> bool { n.ix == 0xFFFF_FFFF }
+
+@inline
+pub fn NodeId.is_some(n: NodeId) -> bool { n.ix != 0xFFFF_FFFF }
+
+/// CSS pixels unless a name says otherwise. `y` grows downwards.
+@derive(Copy, Eq, Show, Default)
+pub struct Point { pub x: f32, pub y: f32 }
+
+@derive(Copy, Eq, Show, Default)
+pub struct Size { pub w: f32, pub h: f32 }
+
+@derive(Copy, Eq, Show, Default)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// Top, right, bottom, left: the order CSS writes them in.
+@derive(Copy, Eq, Show, Default)
+pub struct Edges { pub t: f32, pub r: f32, pub b: f32, pub l: f32 }
+
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0.0 || r.h <= 0.0 }
+
+pub fn Rect.contains(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+pub fn Rect.offset(r: Rect, dx: f32, dy: f32) -> Rect {
+    Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
+}
+
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let x1 = if a.right() < b.right() { a.right() } else { b.right() }
+    let y1 = if a.bottom() < b.bottom() { a.bottom() } else { b.bottom() }
+    if x1 <= x0 || y1 <= y0 { return Rect { x: x0, y: y0, w: 0.0, h: 0.0 } }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// The smallest rectangle holding both. An empty side doesn't count.
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x0 = if a.x < b.x { a.x } else { b.x }
+    let y0 = if a.y < b.y { a.y } else { b.y }
+    let x1 = if a.right() > b.right() { a.right() } else { b.right() }
+    let y1 = if a.bottom() > b.bottom() { a.bottom() } else { b.bottom() }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// `font-style`.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum Slant { Normal, Italic, Oblique }
+
+/// 2D affine transform, in the order of CSS `matrix(a, b, c, d, e, f)`:
+/// x' = a*x + c*y + e, y' = b*x + d*y + f.
+@derive(Copy, Eq, Show)
+pub struct Affine { pub a: f32, pub b: f32, pub c: f32, pub d: f32, pub e: f32, pub f: f32 }
+
+pub const IDENTITY: Affine = Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+/// The transform that applies `n` first, then `m`.
+pub fn Affine.mul(m: Affine, n: Affine) -> Affine {
+    Affine {
+        a: m.a * n.a + m.c * n.b
+        b: m.b * n.a + m.d * n.b
+        c: m.a * n.c + m.c * n.d
+        d: m.b * n.c + m.d * n.d
+        e: m.a * n.e + m.c * n.f + m.e
+        f: m.b * n.e + m.d * n.f + m.f
+    }
+}
+
+pub fn Affine.apply(m: Affine, x: f32, y: f32) -> Point {
+    Point { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f }
+}
+
+pub fn Affine.is_identity(m: Affine) -> bool { m == IDENTITY }
+
+/// Straight (not premultiplied) sRGB.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct Color { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
+
+pub const TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+pub const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+pub const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
+
+test "rects intersect and join" {
+    let a = Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }
+    let b = Rect { x: 5.0, y: 5.0, w: 10.0, h: 10.0 }
+    assert a.intersect(b) == Rect { x: 5.0, y: 5.0, w: 5.0, h: 5.0 }
+    assert a.union(b) == Rect { x: 0.0, y: 0.0, w: 15.0, h: 15.0 }
+    assert a.intersect(Rect { x: 20.0, y: 0.0, w: 1.0, h: 1.0 }).is_empty()
+}
+
+test "affine applies the right operand first" {
+    let scale = Affine { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 0.0, f: 0.0 }
+    let shift = Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 3.0, f: 0.0 }
+    assert scale.mul(shift).apply(1.0, 1.0) == Point { x: 8.0, y: 2.0 }
+}
+
+/// An owned copy of `s`. Use this, not `s.clone()`, to keep text that came in through a `str`
+/// parameter: the compiler's `clone` of a `str` parameter does not always give an owned copy.
+pub fn own(s: str) -> str {
+    let out: str = ""
+    out.push(s)
+    out
+}

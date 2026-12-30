@@ -1,0 +1,95 @@
+/// Media session, media capabilities and key systems. Nothing plays here, so nothing can be decoded, and what
+/// pages tell the system's media controls is only kept for them to read back.
+namespace web
+
+pub struct MediaMetadata {
+    priv title: str = ""
+    priv artist: str = ""
+    priv album: str = ""
+    priv artwork: js.Value = js.UNDEFINED
+}
+pub fn MediaMetadata.trace(d: MediaMetadata, mut m: Trace) { m.value(d.artwork) }
+
+/// A frozen array of frozen images, their addresses resolved.
+priv fn media_images(mut rt: js.Runtime, list: Vec<MediaImage>) -> js.Value fails { js.Throw } {
+    let out: Vec<js.Value> = []
+    for image in list {
+        let .Some(url) = rt.host.resolve(image.src) else { fail rt.type_error("'${image.src}' can't be resolved to a valid URL.") }
+        let o = rt.new_object()
+        for pair in [("sizes", image.sizes.clone()), ("src", move url), ("type", image.r#type.clone())] {
+            let key = rt.key(pair.0)
+            let v = rt.str(pair.1)
+            rt.define_flags(o, key, v, js.ENUMERABLE)
+        }
+        let _ = rt.prevent_extensions(o.ix())?
+        out.push(o)
+    }
+    web.bind.array(mut rt, move out, true)
+}
+pub fn MediaMetadata_new(mut rt: js.Runtime, init: MediaMetadataInit) -> Handle fails { js.Throw } {
+    let artwork = media_images(mut rt, init.artwork)?
+    add_media_metadata(mut rt, MediaMetadata { title: init.title.clone(), artist: init.artist.clone(), album: init.album.clone(), artwork })
+}
+pub fn MediaMetadata_title(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_metadata.at[this.ix].title.clone() }
+pub fn MediaMetadata_artist(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_metadata.at[this.ix].artist.clone() }
+pub fn MediaMetadata_album(rt: js.Runtime, this: Handle) -> str { rt.host.slots.media_metadata.at[this.ix].album.clone() }
+pub fn MediaMetadata_artwork(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.media_metadata.at[this.ix].artwork }
+pub fn MediaMetadata_set_title(mut rt: js.Runtime, this: Handle, move v: str) { rt.host.slots.media_metadata.at[this.ix].title = move v }
+pub fn MediaMetadata_set_artist(mut rt: js.Runtime, this: Handle, move v: str) { rt.host.slots.media_metadata.at[this.ix].artist = move v }
+pub fn MediaMetadata_set_album(mut rt: js.Runtime, this: Handle, move v: str) { rt.host.slots.media_metadata.at[this.ix].album = move v }
+pub fn MediaMetadata_set_artwork(mut rt: js.Runtime, this: Handle, list: Vec<MediaImage>) fails { js.Throw } {
+    let v = media_images(mut rt, list)?
+    rt.host.slots.media_metadata.at[this.ix].artwork = v
+}
+
+pub fn Navigator_media_session(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_MEDIA_SESSION) }
+pub fn MediaSession_metadata(rt: js.Runtime) -> js.Value {
+    if rt.host.platform.realm.now_playing is .Some(r) { rt.rooted(r) } else { js.NULL }
+}
+pub fn MediaSession_set_metadata(mut rt: js.Runtime, v: js.Value) fails { js.Throw } {
+    if !v.is_nullish() && unwrap(rt, v).cls != CLS_MEDIA_METADATA { fail rt.type_error("Failed to convert value to 'MediaMetadata'.") }
+    if rt.host.platform.realm.now_playing is .Some(r) { rt.unroot(r); rt.host.platform.realm.now_playing = .None }
+    if !v.is_nullish() { rt.host.platform.realm.now_playing = .Some(rt.root(v)) }
+}
+pub fn MediaSession_playback_state(rt: js.Runtime) -> MediaSessionPlaybackState { rt.host.platform.realm.playback }
+pub fn MediaSession_set_playback_state(mut rt: js.Runtime, v: MediaSessionPlaybackState) { rt.host.platform.realm.playback = v }
+/// Nobody presses the keys of a headless machine.
+pub fn MediaSession_set_action_handler(action: MediaSessionAction, handler: js.Value) {}
+pub fn MediaSession_set_microphone_active(active: bool) -> js.Value { js.UNDEFINED }
+pub fn MediaSession_set_camera_active(active: bool) -> js.Value { js.UNDEFINED }
+pub fn MediaSession_set_position_state(mut rt: js.Runtime, state: js.Value) fails { js.Throw } {
+    if !state.is_object() || rt.own_keys(state.ix())?.is_empty() { return }
+    let s = MediaPositionState.from_js(mut rt, state)?
+    let .Some(duration) = s.duration else { fail rt.type_error("The duration must be provided.") }
+    if duration.is_nan() { fail rt.type_error("The provided duration cannot be NaN.") }
+    if duration < 0.0 { fail rt.type_error("The provided duration cannot be less than zero.") }
+    if s.position < 0.0 { fail rt.type_error("The provided position cannot be less than zero.") }
+    if s.position > duration { fail rt.type_error("The provided position cannot be greater than the duration.") }
+    if s.playback_rate == 0.0 { fail rt.type_error("The provided playbackRate cannot be equal to zero.") }
+}
+
+pub fn NavigatorMediaCapabilities_media_capabilities(mut rt: js.Runtime) -> js.Value { win_object(mut rt, CLS_MEDIA_CAPABILITIES) }
+priv fn media_type(kind: str, contents: str) -> bool {
+    let end = contents.find(";") ?? contents.len()
+    let mime = std.text.ascii_lower_str(contents[..end].trim())
+    (mime.starts_with("$kind/") || mime.starts_with("application/")) && mime.len() > kind.len() + 1
+}
+priv fn media_info(mut rt: js.Runtime, video: Option<MediaVideoConfiguration>, audio: Option<MediaAudioConfiguration>, decoding: bool) -> js.Value fails { js.Throw } {
+    if video is .None && audio is .None { fail rt.type_error("The configuration dictionary has neither |video| nor |audio| specified and needs at least one of them.") }
+    if video is .Some(v) && !media_type("video", v.content_type) { fail rt.type_error("The video configuration dictionary is not valid.") }
+    if audio is .Some(a) && !media_type("audio", a.content_type) { fail rt.type_error("The audio configuration dictionary is not valid.") }
+    let o = rt.new_object()
+    win_put(mut rt, o, "powerEfficient", js.FALSE)
+    win_put(mut rt, o, "smooth", js.FALSE)
+    win_put(mut rt, o, "supported", js.FALSE)
+    if decoding { win_put(mut rt, o, "keySystemAccess", js.NULL) }
+    o
+}
+pub fn MediaCapabilities_decoding_info(mut rt: js.Runtime, c: MediaDecodingConfiguration) -> js.Value fails { js.Throw } { media_info(mut rt, c.video, c.audio, true)? }
+pub fn MediaCapabilities_encoding_info(mut rt: js.Runtime, c: MediaEncodingConfiguration) -> js.Value fails { js.Throw } { media_info(mut rt, c.video, c.audio, false)? }
+
+pub fn Navigator_request_media_key_system_access(mut rt: js.Runtime, system: str, configurations: Vec<js.Value>) -> js.Value fails { js.Throw } {
+    if system.is_empty() { fail rt.type_error("The keySystem parameter is empty.") }
+    if configurations.is_empty() { fail rt.type_error("The supportedConfigurations parameter is empty.") }
+    fail win_error(mut rt, "NotSupportedError", "Unsupported keySystem or supportedConfigurations.")
+}

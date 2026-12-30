@@ -1,0 +1,187 @@
+namespace js
+
+test "Intl canonicalization and language sensitive case" {
+    verify_script("Intl.getCanonicalLocales(['en-us','en-US','iw-il'])[1]","he-IL")?
+    verify_script("'i'.toLocaleUpperCase(['tr-TR'])","İ")?
+    verify_script("try {Intl.getCanonicalLocales('de_DE')} catch(e){e.name}","RangeError")?
+}
+
+test "Intl language aliases consume only matched variant subtags" {
+    verify_script("new Intl.Locale('art-Latn-US-lojban-fonipa-u-hc-h24').toString()","jbo-Latn-US-fonipa-u-hc-h24")?
+    verify_script("Intl.getCanonicalLocales('hy-1996-arevmda')[0]","hyw-1996")?
+    verify_script("Intl.getCanonicalLocales(['en-aaland','en-US-aaland']).join()","en-AX,en-US")?
+    verify_script("try{new Intl.Locale('zh-hakka-fonipa-Hakka')}catch(e){e.name}","RangeError")?
+}
+
+test "Intl list patterns" {
+    verify_script("new Intl.ListFormat().format(['x','y','z'])","x, y, and z")?
+    verify_script("new Intl.ListFormat('de').formatToParts(['x','y'])[1].value"," und ")?
+    verify_script("new Intl.ListFormat('es').format(['A','Italia'])","A e Italia")?
+}
+
+test "Intl decimal quantization, grouping, bound format" {
+    verify_script("let f=Intl.NumberFormat('de',{style:'currency',currency:'EUR'}).format;f(12345.995)","12.346,00 €")?
+    verify_script("(12345678901234567890n).toLocaleString('en-IN')","1,23,45,67,89,01,23,45,67,890")?
+    verify_script("new Intl.NumberFormat('en',{maximumFractionDigits:2,roundingMode:'halfEven'}).format(1.225)","1.22")?
+    verify_script("Intl.NumberFormat('en',{notation:'compact'}).format(999999)","1M")?
+    verify_script("(0.01234).toLocaleString('en',{notation:'scientific'})","1.234E-2")?
+    verify_script("Intl.NumberFormat('en',{style:'unit',unit:'kilometer-per-hour'}).format(87)","87 km/h")?
+    verify_script("new Intl.NumberFormat().formatRangeToParts(1,3)[2].source","endRange")?
+    verify_script("new Intl.NumberFormat('en',{style:'percent'}).format(-0)","-0%")?
+}
+
+test "Intl plural operands" {
+    verify_script("new Intl.PluralRules('ru').select(102)","few")?
+    verify_script("new Intl.PluralRules('en',{type:'ordinal'}).select(23)","few")?
+    verify_script("new Intl.PluralRules('en',{minimumFractionDigits:1}).select(1)","other")?
+}
+
+test "Intl date skeletons, offsets, styles and ranges" {
+    verify_script("new Date(0).toLocaleString('en-US')","1/1/1970, 12:00:00 AM")?
+    verify_script("Intl.DateTimeFormat('de',{dateStyle:'long'}).format(0)","1. Januar 1970")?
+    verify_script("Intl.DateTimeFormat('en',{hour:'numeric',minute:'numeric',timeZone:'America/New_York',timeZoneName:'short'}).format(Date.UTC(2024,6,1))","8:00 PM EDT")?
+    verify_script("Intl.DateTimeFormat('en',{hour:'2-digit',minute:'numeric',hourCycle:'h23',timeZone:'+05:30'}).format(0)","05:30")?
+    verify_script("Intl.DateTimeFormat('en',{dateStyle:'medium'}).formatRange(0,86400000)","Jan 1 – 2, 1970")?
+    verify_script("Intl.DateTimeFormat('en',{hour:'numeric',minute:'numeric'}).resolvedOptions().minute","2-digit")?
+}
+
+test "Intl month names next to a year" {
+    let f = "let f=(l,month,year)=>[2,8].map(m=>new Intl.DateTimeFormat(l,{timeZone:'UTC',month,year}).format(Date.UTC(2020,m,9))).join('|');"
+    verify_script("${f}f('de','short','numeric')","März 2020|Sept. 2020")?
+    verify_script("${f}f('de','short')","Mär|Sep")?
+    verify_script("${f}f('de','long','numeric')","März 2020|September 2020")?
+    verify_script("${f}f('nb','short','2-digit')","mars 20|sep. 20")?
+    verify_script("${f}f('el','long','numeric')","Μάρτιος 2020|Σεπτέμβριος 2020")?
+    verify_script("${f}f('en','short','numeric')","Mar 2020|Sep 2020")?
+}
+
+test "Intl.DateTimeFormat preserves link identifiers but shares zone data" {
+    assert zone_spellings("America/New_York").contains("US/Eastern")
+    verify_script("Intl.DateTimeFormat('en',{timeZone:'us/eASTern'}).resolvedOptions().timeZone","US/Eastern")?
+    verify_script("Intl.DateTimeFormat('en',{timeZone:'Etc/UTC'}).resolvedOptions().timeZone","Etc/UTC")?
+    verify_script("let f=timeZone=>Intl.DateTimeFormat('en',{timeZone,hour:'numeric',timeZoneName:'short'}).format(Date.UTC(2024,6,1)); f('US/Eastern')===f('America/New_York')","true")?
+    verify_script("Intl.DateTimeFormat('en',{timeZone:'etc/gmt+4',hour:'numeric',hourCycle:'h23'}).format(0)","20")?
+    verify_script("let ids=Intl.supportedValuesOf('timeZone');['Etc/GMT+12','Etc/GMT-14','UTC'].every(x=>ids.includes(x))","true")?
+    verify_script("try{Intl.DateTimeFormat('en',{timeZone:'Asia/Kolkata'})}catch(e){e.name}","RangeError")?
+}
+
+test "Intl locale, display names and relative time" {
+    verify_script("new Intl.Locale('EN-us',{hourCycle:'h24',numeric:true}).toString()","en-US-u-hc-h24-kn")?
+    verify_script("new Intl.Locale('zh-TW').maximize().script","Hant")?
+    verify_script("new Intl.DisplayNames('en',{type:'region'}).of('ca')","Canada")?
+    verify_script("new Intl.RelativeTimeFormat('fr',{numeric:'auto'}).format(-1,'days')","hier")?
+    verify_script("new Intl.RelativeTimeFormat('en').formatToParts(2,'day')[1].unit","day")?
+    verify_script("new Intl.DurationFormat('en',{style:'digital'}).format({hours:5,minutes:3,seconds:4})","5:03:04")?
+}
+
+test "Intl locale preferences from language, region and override" {
+    verify_script("['en-CA','fr-CA','en-u-sd-gbeng','en-US-u-rg-gbzzzz','en-US-u-rg-zzzzzz'].map(l=>new Intl.Locale(l).getHourCycles()[0]).join()","h12,h23,h23,h23,h12")?
+    verify_script("new Intl.Locale('fr-CA-u-hc-h24').getHourCycles().join()","h24")?
+    verify_script("Intl.DateTimeFormat('ja',{hour:'numeric',hour12:true}).resolvedOptions().hourCycle","h11")?
+    verify_script("['en-u-rg-jpzzzz','en-u-sd-jp13','ja-u-rg-uszzzz'].map(l=>Intl.DateTimeFormat(l,{hour:'numeric',hour12:true}).resolvedOptions().hourCycle).join()","h12,h12,h11")?
+    verify_script("new Intl.Locale('hi').getNumberingSystems().join()","latn,deva")?
+    verify_script("new Intl.Locale('hi-u-nu-deva').getNumberingSystems().join()","deva")?
+}
+
+test "Intl collation levels" {
+    verify_script("Intl.Collator('de',{sensitivity:'base'}).compare('Ä','a')","0")?
+    verify_script("'ä'.localeCompare('z','sv')","1")?
+    verify_script("let f=Intl.Collator('en',{numeric:true}).compare;f('a10','a2')","1")?
+    verify_script("'a'.localeCompare('A','en')","-1")?
+}
+
+test "Intl Segments UTF-16 indices, containing, and iteration" {
+    verify_script("new Intl.Segmenter().segment('a👩‍🚀b').containing(4).segment","👩‍🚀")?
+    verify_script("new Intl.Segmenter('fr',{granularity:'word'}).segment('été ici').containing(3).isWordLike","false")?
+    verify_script("let s=new Intl.Segmenter('en',{granularity:'sentence'}).segment('One! Two.');[...s][1].index","5")?
+}
+
+test "Intl spacing, signs and typed resolvedOptions" {
+    verify_script("new Intl.NumberFormat('en',{style:'currency',currency:'USD',signDisplay:'always'}).formatRange(2.9,3.1)","+$$2.90–3.10")?
+    verify_script("Intl.NumberFormat('de',{notation:'compact'}).formatToParts(987654321)[1].type","literal")?
+    verify_script("Intl.NumberFormat('ja',{style:'unit',unit:'kilometer-per-hour',unitDisplay:'long'}).format(-987)","時速 -987 キロメートル")?
+    verify_script("Intl.Collator().resolvedOptions().caseFirst === 'false'","true")?
+    verify_script("new Intl.DateTimeFormat('en',{timeStyle:'medium'}).formatRange(0,3600000)","12:00:00 AM – 1:00:00 AM")?
+    verify_script("new Intl.PluralRules('ar').resolvedOptions().pluralCategories[0]","zero")?
+}
+
+test "Intl currency signs that are not letters touch the number in every locale" {
+    verify_script("(12.5).toLocaleString('en-AU',{style:'currency',currency:'AUD'})","$12.50")?
+    verify_script("(-12.5).toLocaleString('en-AU',{style:'currency',currency:'AUD'})","-$12.50")?
+    verify_script("(12.5).toLocaleString('en-AU',{style:'currency',currency:'EUR'}).replace('\\u00a0',' ')","EUR 12.50")?
+    verify_script("(12.5).toLocaleString('es-MX',{style:'currency',currency:'MXN'})","$12.50")?
+    verify_script("(12.5).toLocaleString('es-CL',{style:'currency',currency:'USD'})","US$12,50")?
+    verify_script("(12.5).toLocaleString('en-US',{style:'currency',currency:'USD'})","$12.50")?
+}
+
+test "Intl.DurationFormat preserves integer nanoseconds" {
+    verify_script("new Intl.DurationFormat('en',{style:'digital'}).format({seconds:10000000,nanoseconds:1})","0:00:10000000.000000001")?
+    verify_script("try { new Intl.DurationFormat().format({years:4294967296}) } catch(e) { e.name }","RangeError")?
+}
+
+test "Intl.DurationFormat reads ISO strings and Temporal.Duration slots" {
+    verify_script("new Intl.DurationFormat('en',{style:'digital'}).format('-PT1H2M3.000000004S')","-1:02:03.000000004")?
+    verify_script("let d=Temporal.Duration.from('PT2H');Object.defineProperty(d,'hours',{get(){throw 0}});new Intl.DurationFormat('en',{style:'digital'}).formatToParts(d)[0].value","2")?
+    verify_script("try{new Intl.DurationFormat().format('P4294967296Y')}catch(e){e.name}","RangeError")?
+    verify_script("try{new Intl.DurationFormat().format('PT1.1H2S')}catch(e){e.name}","RangeError")?
+}
+
+test "Intl CLDR alias and locale information" {
+    verify_script("Intl.getCanonicalLocales('de-t-iw-m0-names')[0]","de-t-he-m0-prprname")?
+    verify_script("Intl.getCanonicalLocales('sgn-GR')[0]","gss")?
+    verify_script("new Intl.Locale('en-US-u-rg-inzzzz').getWeekInfo().weekend.length","1")?
+    verify_script("new Intl.Locale('und-Thai').minimize().language","th")?
+    verify_script("new Intl.Locale('en').getTextInfo().direction","ltr")?
+    verify_script("try{ Intl.getCanonicalLocales('de-t-en-abcde-abcde') }catch(e){e.name}","RangeError")?
+}
+
+test "Intl locale expansions, tailored words, compact plurals and legacy receivers" {
+    verify_script("new Intl.PluralRules('fr',{notation:'compact'}).select(1500000)","many")?
+    verify_script("new Intl.PluralRules('sr').select(3.72)","few")?
+    verify_script("new Intl.Collator('en',{sensitivity:'base'}).compare('İ','i')","0")?
+    verify_script("new Intl.Locale('fil').maximize().region","PH")?
+    verify_script("let x=Object.create(Intl.NumberFormat.prototype);Intl.NumberFormat.call(x,'de');x.format(1.5)","1,5")?
+    verify_script("new Intl.Segmenter('en',{granularity:'word'}).segment('ab.한글').containing(3).segment","한글")?
+    verify_script("new Intl.DisplayNames('en',{type:'region'}).of('UK')","United Kingdom")?
+}
+
+test "Intl.ListFormat preserves lone surrogates" {
+    verify_script(r"new Intl.ListFormat().format(['\ud800','x']).charCodeAt(0)","55296")?
+    verify_script(r"new Intl.ListFormat().formatToParts(['\ud800'])[0].value.charCodeAt(0)","55296")?
+}
+
+test "Intl script and syllable ordering" {
+    verify_script("'中'.localeCompare('阿','zh')","1")?
+    verify_script("'강'.localeCompare('각','ko')","1")?
+    verify_script("'ز'.localeCompare('ك','ar')","-1")?
+}
+
+test "Intl.DisplayNames region aliases use the long fallback" {
+    verify_script("new Intl.DisplayNames('en',{type:'region',style:'short'}).of('UK')","United Kingdom")?
+    verify_script("new Intl.DisplayNames('en',{type:'region',style:'short'}).of('GB')","UK")?
+    verify_script("new Intl.DisplayNames('en',{type:'region'}).of('840')","840")?
+}
+
+/// Answers of Chrome 151. The words and digits of a page's own language are what its scripts write into it, and
+/// a framework that finds other ones than the server wrote throws the page away.
+test "Intl knows the smaller languages and the regions with digits or order of their own" {
+    let date = "new Date(Date.UTC(2024,2,5,14,30)).toLocaleDateString(l,{timeZone:'UTC',day:'numeric',month:'long',year:'numeric',calendar:'gregory'})"
+    verify_script("['sk-SK','bg-BG','hr-HR','de-AT','es-MX','ar-SA','ar-EG','ar-JO','ar-MA','ur-PK','fr-CH','en-IE','zh-HK','sl-SI','ta-IN'].map(l=>$date).join('|')","5. marca 2024|5 март 2024 г.|5. ožujka 2024.|5. März 2024|5 de marzo de 2024|٥ مارس ٢٠٢٤|٥ مارس ٢٠٢٤|٥ آذار ٢٠٢٤|5 مارس 2024|5 مارچ، 2024|5 mars 2024|5 March 2024|2024年3月5日|5. marec 2024|5 மார்ச், 2024")?
+    verify_script("['sk-SK','bg-BG','ar-SA','ar-JO','ar-MA','es-AR','et-EE'].map(l=>(1234567.5).toLocaleString(l)).join('|')","1\u{a0}234\u{a0}567,5|1\u{a0}234\u{a0}567,5|١٬٢٣٤٬٥٦٧٫٥|١٬٢٣٤٬٥٦٧٫٥|1.234.567,5|1.234.567,5|1\u{a0}234\u{a0}567,5")?
+}
+
+test "Intl.DateTimeFormat uses Temporal slots without converting wall times or reading options again" {
+    verify_script("let p=new Temporal.PlainDateTime(2011,12,30,2,15); p.valueOf=()=>{throw 0}; let n=0,f=Intl.DateTimeFormat('en',{get timeZone(){n++;return 'Pacific/Apia'}}); [f.format(p),n,f.resolvedOptions().hour].join('|')","12/30/2011, 2:15:00 AM|1|")?
+    verify_script("Intl.DateTimeFormat('en',{timeZone:'+02:00',hourCycle:'h23'}).format(new Temporal.Instant(0n))","1/1/1970, 02:00:00")?
+    verify_script("Intl.DateTimeFormat('en',{timeStyle:'long'}).format(new Temporal.PlainTime(3,4,5))","3:04:05 AM")?
+    verify_script("Intl.DateTimeFormat('en',{calendar:'iso8601',dateStyle:'long'}).format(new Temporal.PlainYearMonth(2023,6))","June 2023")?
+    verify_script("Intl.DateTimeFormat('en',{calendar:'iso8601',dateStyle:'short'}).format(new Temporal.PlainMonthDay(3,4))","3/4")?
+    verify_script("let d=new Temporal.PlainDate(-271821,4,19);Intl.DateTimeFormat('en',{day:'numeric'}).formatToParts(d)[0].value","19")?
+}
+
+test "Intl.DateTimeFormat checks Temporal endpoint types after coercing ordinary inputs" {
+    verify_script("let n=0;try{Intl.DateTimeFormat().formatRange(new Temporal.Instant(0n),{valueOf(){n++;return NaN}})}catch(e){e.name+n}","TypeError1")?
+    verify_script("try{Intl.DateTimeFormat('en',{year:'numeric'}).format(new Temporal.PlainTime())}catch(e){e.name}","TypeError")?
+    verify_script("try{Intl.DateTimeFormat().format(new Temporal.PlainMonthDay(3,4))}catch(e){e.name}","RangeError")?
+    verify_script("let a=new Temporal.PlainDate(2025,2,3);Intl.DateTimeFormat('en',{timeZone:'-07:00'}).formatRangeToParts(a,a)[0].source","shared")?
+}

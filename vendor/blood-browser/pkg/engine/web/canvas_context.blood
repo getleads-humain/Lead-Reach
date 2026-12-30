@@ -1,0 +1,443 @@
+/// DOM canvas wrappers live for the document's lifetime. Offscreen surfaces instead
+/// live on their collectible context, which keeps its owner (and vice versa).
+namespace web
+
+pub struct CanvasBook {
+    priv placeholders: Map<u64, Handle> = Map.new()
+    priv nodes: Map<u64, Ref> = Map.new()
+    priv pictures: Map<u64, u32> = Map.new()
+    /// Files that scripts drew lately, decoded. An animation draws the same few every frame.
+    priv decoded: Vec<DecodedPicture> = []
+    priv draws: u64 = 0
+}
+priv struct DecodedPicture { ix: u32, bytes: u64, used: u64, bm: raster.Bitmap }
+priv const DECODED_BYTES: u64 = 33_554_432
+
+/// The pictures used longest ago go until `need` more bytes fit.
+priv fn make_room(mut list: Vec<DecodedPicture>, need: u64, budget: u64) {
+    let total = need
+    for d in list { total += d.bm.px.len() }
+    while total > budget && !list.is_empty() {
+        let oldest: u64 = 0
+        for i in 1..list.len() { if list[i].used < list[oldest].used { oldest = i } }
+        total -= list[oldest].bm.px.len()
+        let _ = try list.swap_remove(oldest)
+    }
+}
+
+/// `paint.picture_bitmap` for scripts, which remembers what it decoded. An encoded picture never changes.
+priv fn cv_picture(mut h: Host, ix: u32) -> Option<raster.Bitmap> {
+    let size = if ix < h.pictures.items.len() && h.pictures.items[ix] is .Encoded(e) { e.bytes.len() } else { return paint.picture_bitmap(mut h.db, h.pictures, ix) }
+    h.canvases.draws += 1
+    for i in 0..h.canvases.decoded.len() {
+        if h.canvases.decoded[i].ix != ix || h.canvases.decoded[i].bytes != size { continue }
+        h.canvases.decoded[i].used = h.canvases.draws
+        return .Some(h.canvases.decoded[i].bm.clone())
+    }
+    let bm = paint.picture_bitmap(mut h.db, h.pictures, ix)?
+    if bm.px.len() > DECODED_BYTES { return .Some(move bm) }
+    make_room(mut h.canvases.decoded, bm.px.len(), DECODED_BYTES)
+    h.canvases.decoded.push(DecodedPicture { ix, bytes: size, used: h.canvases.draws, bm: bm.clone() })
+    .Some(move bm)
+}
+
+pub struct CanvasRenderingContext2D {
+    priv node: base.NodeId = base.NO_NODE
+    priv ctx: Drawing = Drawing {}
+}
+pub struct OffscreenCanvasRenderingContext2D {
+    priv owner: js.Value = js.UNDEFINED
+    priv ctx: Drawing = Drawing {}
+}
+@derive(Copy)
+pub struct OffscreenCanvas {
+    priv detached: bool = false
+    priv w: u64 = 0
+    priv h: u64 = 0
+    priv placeholder: Option<u64> = .None
+    priv context: js.Value = js.NULL
+}
+
+priv struct Drawing {
+    gl: Vec<GLDrawing> = []
+    tainted: bool = false
+    surface: raster.Canvas = raster.Canvas.new(0, 0)
+    state: Pen = Pen {}
+    stack: Vec<Pen> = []
+    layers: Vec<u64> = []
+    path: raster.Path = raster.Path.new()
+    settings: CanvasRenderingContext2DSettings = CanvasRenderingContext2DSettings {}
+}
+priv struct Pen {
+    text: CanvasType = CanvasType {}
+    fill: InkStyle = InkStyle {}
+    stroke: InkStyle = InkStyle {}
+    line: raster.Stroke = raster.Stroke { miter: 10.0, prune_empty: true }
+    alpha: f64 = 1.0
+    blend: raster.Blend = .SrcOver
+    operation: str = "source-over"
+    smooth: bool = true
+    quality: ImageSmoothingQuality = .Low
+    shadow: base.Color = base.TRANSPARENT
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    blur: f64 = 0.0
+    filter: str = "none"
+    filters: Vec<raster.Filter> = []
+}
+@derive(Copy)
+priv struct InkStyle {
+    legacy: bool = false
+    wide: Option<css.WideColor> = .None
+    color: base.Color = base.BLACK
+    object: js.Value = js.UNDEFINED
+}
+
+pub fn OffscreenCanvas.trace(c: OffscreenCanvas, mut m: Trace) { m.value(c.context) }
+pub fn CanvasRenderingContext2D.trace(c: CanvasRenderingContext2D, mut m: Trace) { trace_drawing(c.ctx, mut m) }
+pub fn OffscreenCanvasRenderingContext2D.trace(c: OffscreenCanvasRenderingContext2D, mut m: Trace) {
+    m.value(c.owner)
+    trace_drawing(c.ctx, mut m)
+}
+priv fn trace_drawing(c: Drawing, mut m: Trace) {
+    for g in c.gl { trace_gl(g,mut m) }
+    m.value(c.state.fill.object)
+    m.value(c.state.stroke.object)
+    for p in c.stack {
+        m.value(p.fill.object)
+        m.value(p.stroke.object)
+    }
+}
+
+priv fn cv(rt: js.Runtime, r: Ref) -> view Drawing from { rt } {
+    cv_slots(rt.host.slots, r)
+}
+
+/// The WebGL state of a canvas that has one. Reading a field of `cv(rt, r).gl[0]` instead copies all of its
+/// textures and buffers first.
+priv fn gl_of(rt: js.Runtime, r: Ref) -> view GLDrawing from { rt } {
+    let c: view Drawing = cv(rt, r)
+    c.gl[0]
+}
+
+priv fn cv_slots(slots: Slots, r: Ref) -> view Drawing from { slots } {
+    if r.cls == CLS_IMAGE_BITMAP_RENDERING_CONTEXT { return slots.image_bitmap_rendering_context.at[r.ix].ctx }
+    if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D { return slots.canvas_rendering_context2_d.at[r.ix].ctx }
+    slots.offscreen_canvas_rendering_context2_d.at[r.ix].ctx
+}
+
+priv fn edit_cv(mut s: Slots, r: Ref, f: (mut Drawing) -> ()) {
+    if r.cls == CLS_IMAGE_BITMAP_RENDERING_CONTEXT {
+        f(mut s.image_bitmap_rendering_context.at[r.ix].ctx)
+    } else if r.cls == CLS_CANVAS_RENDERING_CONTEXT2_D {
+        f(mut s.canvas_rendering_context2_d.at[r.ix].ctx)
+    } else {
+        f(mut s.offscreen_canvas_rendering_context2_d.at[r.ix].ctx)
+    }
+}
+
+priv fn cv_key(h: Host, n: base.NodeId) -> u64 { (h.at.to_u64() << 32) | n.ix.to_u64() }
+
+priv fn cv_dimension(d: dom.Document, n: base.NodeId, key: base.Atom, fallback: u32) -> u32 {
+    if d.attr(n, key) is .Some(s) && web.bind.integer(s) is .Some(i) && i >= 0 { return i.to_u32() }
+    fallback
+}
+
+pub fn HTMLCanvasElement_width(d: dom.Document, this: base.NodeId) -> u32 { cv_dimension(d, this, base.atom.WIDTH, 300) }
+pub fn HTMLCanvasElement_height(d: dom.Document, this: base.NodeId) -> u32 { cv_dimension(d, this, base.atom.HEIGHT, 150) }
+
+pub fn HTMLCanvasElement_set_width(mut rt: js.Runtime, this: base.NodeId, x: u32) fails { js.Throw } {
+    if rt.host.canvases.placeholders.contains(cv_key(rt.host,this)) { fail cv_error(mut rt,"InvalidStateError") }
+    let value = if x > 2147483647 { 300 } else { x }
+    hook_change_attribute(mut rt, this, base.atom.WIDTH, .Some("$value"))
+}
+pub fn HTMLCanvasElement_set_height(mut rt: js.Runtime, this: base.NodeId, x: u32) fails { js.Throw } {
+    if rt.host.canvases.placeholders.contains(cv_key(rt.host,this)) { fail cv_error(mut rt,"InvalidStateError") }
+    let value = if x > 2147483647 { 150 } else { x }
+    hook_change_attribute(mut rt, this, base.atom.HEIGHT, .Some("$value"))
+}
+
+priv fn resize_cv(mut c: Drawing, w: u64, h: u64) {
+    c.surface = if w > 131072 || h > 131072 { raster.Canvas.new(0, 0) }
+        else if c.settings.color_type is .Float16 { raster.Canvas.new_float16(w.to_u32(), h.to_u32(), !c.settings.alpha) }
+        else { raster.Canvas.new(w.to_u32(), h.to_u32()) }
+    if !c.gl.is_empty() { c.gl[0].state.resize(c.surface.w,c.surface.h) }
+    c.tainted = false
+    c.stack.clear()
+    c.layers.clear()
+    c.path = raster.Path.new()
+    c.state = Pen {}
+    if !c.settings.alpha && c.settings.color_type is .Unorm8 {
+        c.surface.fill_rect(base.Rect { x: 0.0, y: 0.0, w: w.to_f32(), h: h.to_f32() }, base.BLACK)
+    }
+}
+
+/// All canvases of a heap together. Untouched pixels take no memory yet, so the page's memory limit
+/// doesn't see them coming.
+const CANVAS_BYTES: u64 = 536_870_912
+
+/// True when a canvas may take `w` by `h` pixels beside the others. One that may not gets none, and
+/// drawing on it does nothing, as when it is larger than a surface can be.
+priv fn cv_room(mut rt: js.Runtime, w: u64, h: u64, kind: CanvasColorType) -> bool {
+    if w > 131072 || h > 131072 { return false }
+    let used = w * h * (if kind is .Float16 { 12u64 } else { 4u64 })
+    if used < 65_536 { return true }
+    for i in 0..rt.host.slots.canvas_rendering_context2_d.at.len() { used += cv_bytes(rt.host.slots.canvas_rendering_context2_d.at[i].ctx) }
+    for i in 0..rt.host.slots.offscreen_canvas_rendering_context2_d.at.len() { used += cv_bytes(rt.host.slots.offscreen_canvas_rendering_context2_d.at[i].ctx) }
+    // Leave the ones nobody can reach to the collector before they are in the way.
+    if used > CANVAS_BYTES / 2 { rt.want_gc() }
+    used <= CANVAS_BYTES
+}
+priv fn cv_bytes(c: Drawing) -> u64 {
+    let extra: u64 = if c.gl.is_empty() { 0 } else { c.gl[0].state.memory() }
+    c.surface.w.to_u64() * c.surface.h.to_u64() * (if c.settings.color_type is .Float16 { 12u64 } else { 4u64 }) + extra
+}
+
+priv fn canvas_resized(mut h: Host, n: base.NodeId) {
+    if h.canvases.placeholders.contains(cv_key(h,n)) { return }
+    let .Some(r) = h.canvases.nodes.lookup(cv_key(h, n)) else { return }
+    let w = HTMLCanvasElement_width(h.doc, n)
+    let height = HTMLCanvasElement_height(h.doc, n)
+    edit_cv(mut h.slots, r) { mut c => resize_cv(mut c, w.to_u64(), height.to_u64()) }
+}
+
+pub fn HTMLCanvasElement_get_context(mut rt: js.Runtime, this: base.NodeId, name: str, options: js.Value) -> js.Value fails { js.Throw } {
+    if rt.host.canvases.placeholders.contains(cv_key(rt.host,this)) { fail cv_error(mut rt,"InvalidStateError") }
+    let bitmap = name == "bitmaprenderer"
+    let gl = name == "webgl" || name == "experimental-webgl" || name == "webgl2"
+    if name != "2d" && !bitmap && !gl { return js.NULL }
+    let attrs = gl_attributes(mut rt,gl,name == "webgl2",options)?
+    let settings = if gl { CanvasRenderingContext2DSettings { alpha:attrs.alpha } } else { cv_settings(mut rt, options)? }
+    let key = cv_key(rt.host, this)
+    if rt.host.canvases.placeholders.contains(key) { fail cv_error(mut rt,"InvalidStateError") }
+    if rt.host.canvases.nodes.lookup(key) is .Some(r) {
+        if gl || !cv(rt,r).gl.is_empty() { return gl_existing(cv(rt,r),gl,attrs.two) }
+        if bitmap != (r.cls == CLS_IMAGE_BITMAP_RENDERING_CONTEXT) { return js.NULL }
+        return wrap(mut rt, r)
+    }
+    let ctx = Drawing { settings: settings.clone() }
+    if bitmap { ctx.settings.color_type = .Unorm8 }
+    let width = HTMLCanvasElement_width(rt.host.doc, this).to_u64()
+    let height = HTMLCanvasElement_height(rt.host.doc, this).to_u64()
+    if cv_room(mut rt, width, height, ctx.settings.color_type) { resize_cv(mut ctx, width, height) }
+    let obj = if bitmap {
+        let owner = wrap_node(mut rt,this)
+        let id = add_image_bitmap_rendering_context(mut rt,ImageBitmapRenderingContext { owner,ctx:move ctx })
+        wrap_image_bitmap_rendering_context(mut rt,id)
+    } else {
+        let id = add_canvas_rendering_context2_d(mut rt, CanvasRenderingContext2D { node:this,ctx:move ctx })
+        wrap_canvas_rendering_context2_d(mut rt,id)
+    }
+    let _ = rt.root(obj)
+    let r = unwrap(rt,obj)
+    rt.host.canvases.nodes.insert(key,r)
+    rt.host.view.layout_dirty = true
+    if gl {
+        let owner = wrap_node(mut rt,this)
+        return gl_context(mut rt,obj,owner,attrs)
+    }
+    obj
+}
+
+priv fn cv_settings(mut rt: js.Runtime, v: js.Value) -> CanvasRenderingContext2DSettings fails { js.Throw } {
+    if !v.is_object() { return CanvasRenderingContext2DSettings {} }
+    CanvasRenderingContext2DSettings.from_js(mut rt, v)?
+}
+
+pub fn CanvasRenderingContext2D_canvas(rt: js.Runtime, this: Handle) -> base.NodeId {
+    rt.host.slots.canvas_rendering_context2_d.at[this.ix].node
+}
+pub fn OffscreenCanvasRenderingContext2D_canvas(rt: js.Runtime, this: Handle) -> js.Value {
+    rt.host.slots.offscreen_canvas_rendering_context2_d.at[this.ix].owner
+}
+
+pub fn OffscreenCanvas_new(mut rt: js.Runtime, w: u64, h: u64) -> Handle {
+    add_offscreen_canvas(mut rt, OffscreenCanvas { w, h })
+}
+pub fn OffscreenCanvas_width(rt: js.Runtime, this: Handle) -> u64 { rt.host.slots.offscreen_canvas.at[this.ix].w }
+pub fn OffscreenCanvas_height(rt: js.Runtime, this: Handle) -> u64 { rt.host.slots.offscreen_canvas.at[this.ix].h }
+pub fn OffscreenCanvas_set_width(mut rt: js.Runtime, this: Handle, w: u64) fails { js.Throw } {
+    if rt.host.slots.offscreen_canvas.at[this.ix].detached { fail cv_error(mut rt,"InvalidStateError") }
+    rt.host.slots.offscreen_canvas.at[this.ix].w = w
+    offscreen_resize(mut rt, this)
+    cv_placeholder_size(mut rt,this,base.atom.WIDTH,w)
+}
+pub fn OffscreenCanvas_set_height(mut rt: js.Runtime, this: Handle, h: u64) fails { js.Throw } {
+    if rt.host.slots.offscreen_canvas.at[this.ix].detached { fail cv_error(mut rt,"InvalidStateError") }
+    rt.host.slots.offscreen_canvas.at[this.ix].h = h
+    offscreen_resize(mut rt, this)
+    cv_placeholder_size(mut rt,this,base.atom.HEIGHT,h)
+}
+priv fn cv_placeholder_size(mut rt: js.Runtime, id: Handle, attr: base.Atom, size: u64) {
+    if rt.host.slots.offscreen_canvas.at[id.ix].placeholder is .Some(k) && k >> 32 == rt.host.at.to_u64() {
+        hook_change_attribute(mut rt,base.NodeId { ix:k.to_u32() },attr,.Some("$size"))
+    }
+}
+priv fn offscreen_resize(mut rt: js.Runtime, id: Handle) {
+    let r = unwrap(rt, rt.host.slots.offscreen_canvas.at[id.ix].context)
+    if r.is_none() { return }
+    let w = OffscreenCanvas_width(rt, id)
+    let h = OffscreenCanvas_height(rt, id)
+    let kind = cv(rt,r).settings.color_type
+    let fits = cv_room(mut rt, w, h, kind)
+    edit_cv(mut rt.host.slots, r) { mut c => resize_cv(mut c, if fits { w } else { 0 }, if fits { h } else { 0 }) }
+}
+
+pub fn OffscreenCanvas_get_context(mut rt: js.Runtime, this: Handle, name: OffscreenRenderingContextId, options: js.Value) -> js.Value fails { js.Throw } {
+    if rt.host.slots.offscreen_canvas.at[this.ix].detached { fail cv_error(mut rt,"InvalidStateError") }
+    let bitmap = name is .Bitmaprenderer
+    let gl = name is .Webgl || name is .Webgl2
+    if !(name is .N2d) && !bitmap && !gl { return js.NULL }
+    let attrs = gl_attributes(mut rt,gl,name is .Webgl2,options)?
+    let settings = if gl { CanvasRenderingContext2DSettings { alpha:attrs.alpha } } else { cv_settings(mut rt, options)? }
+    // A settings getter can transfer this canvas or acquire a different context.
+    if rt.host.slots.offscreen_canvas.at[this.ix].detached { fail cv_error(mut rt,"InvalidStateError") }
+    let old = rt.host.slots.offscreen_canvas.at[this.ix].context
+    if old.is_object() {
+        let r = unwrap(rt,old)
+        if gl || !cv(rt,r).gl.is_empty() { return gl_existing(cv(rt,r),gl,attrs.two) }
+        if bitmap != (unwrap(rt,old).cls == CLS_IMAGE_BITMAP_RENDERING_CONTEXT) { return js.NULL }
+        return old
+    }
+    let owner = wrap_offscreen_canvas(mut rt, this)
+    let ctx = Drawing { settings: settings.clone() }
+    if bitmap { ctx.settings.color_type = .Unorm8 }
+    let width = OffscreenCanvas_width(rt, this)
+    let height = OffscreenCanvas_height(rt, this)
+    if cv_room(mut rt, width, height, ctx.settings.color_type) { resize_cv(mut ctx, width, height) }
+    let obj = if bitmap {
+        let id = add_image_bitmap_rendering_context(mut rt,ImageBitmapRenderingContext { owner,ctx:move ctx })
+        wrap_image_bitmap_rendering_context(mut rt,id)
+    } else {
+        let id = add_offscreen_canvas_rendering_context2_d(mut rt, OffscreenCanvasRenderingContext2D { owner,ctx:move ctx })
+        wrap_offscreen_canvas_rendering_context2_d(mut rt,id)
+    }
+    rt.host.slots.offscreen_canvas.at[this.ix].context = obj
+    if rt.host.slots.offscreen_canvas.at[this.ix].placeholder is .Some(key) {
+        let r = unwrap(rt,obj)
+        rt.host.canvases.nodes.insert(key,r)
+    }
+    if gl { return gl_context(mut rt,obj,owner,attrs) }
+    obj
+}
+
+pub fn CanvasSettings_get_context_attributes(rt: js.Runtime, this: Ref) -> CanvasRenderingContext2DSettings { cv(rt, this).settings.clone() }
+pub fn CanvasState_is_context_lost() -> bool { false }
+pub fn CanvasState_save(mut rt: js.Runtime, this: Ref) {
+    edit_cv(mut rt.host.slots, this) { mut c =>
+        if c.stack.len() < 4096 {
+            c.stack.push(c.state.clone())
+            c.surface.save()
+        }
+    }
+}
+pub fn CanvasState_restore(mut rt: js.Runtime, this: Ref) fails { js.Throw } {
+    if cv_at_layer(cv(rt,this)) { fail cv_error(mut rt,"InvalidStateError") }
+    edit_cv(mut rt.host.slots, this) { mut c =>
+        if !c.stack.is_empty() {
+            c.state = c.stack.pop() ?? Pen {}
+            c.surface.restore()
+        }
+    }
+}
+pub fn CanvasState_reset(mut rt: js.Runtime, this: Ref) {
+    edit_cv(mut rt.host.slots, this) { mut c =>
+        let w = c.surface.w
+        let h = c.surface.h
+        resize_cv(mut c, w.to_u64(), h.to_u64())
+    }
+}
+
+priv fn cv_sizes(h: Host, mut out: Map<u32, layout.Replaced>) {
+    for k in h.canvases.nodes.keys_view() {
+        if k >> 32 != h.at.to_u64() { continue }
+        let n = base.NodeId { ix: k.to_u32() }
+        let w = HTMLCanvasElement_width(h.doc, n).to_f32()
+        let height = HTMLCanvasElement_height(h.doc, n).to_f32()
+        out.insert(n.ix, layout.Replaced { w, h: height, ratio: if height > 0.0 { w / height } else { 0.0 } })
+    }
+}
+
+/// Outside dispatch the document’s slots live in its idle runtime.
+/// Read the owning realm directly instead of building a document-to-realm table.
+priv fn cv_prepare(mut p: Page) {
+    for k in p.host.canvases.nodes.keys_view() {
+        let doc = k >> 32
+        if doc != p.host.at && doc >= p.host.parked.len() { continue }
+        let n = base.NodeId { ix:k.to_u32() }
+        if doc == p.host.at && p.host.box_of(n).is_none() { continue }
+        let .Some(r) = p.host.canvases.nodes.lookup(k) else { continue }
+        let realm = if doc == p.host.at { p.host.view.scripts.realm } else { p.host.parked[doc].view.scripts.realm }
+        if realm >= p.runtimes.len_linear() { continue }
+        let picture = paint.Picture.Pixels(cv_srgb(cv(p.runtimes[realm], r)))
+        if p.host.canvases.pictures.lookup(k) is .Some(i) && i < p.host.pictures.items.len() {
+            p.host.pictures.items[i] = move picture
+        } else {
+            let at = p.host.pictures.items.len().to_u32()
+            p.host.pictures.items.push(move picture)
+            p.host.canvases.pictures.insert(k,at)
+        }
+    }
+}
+
+priv fn cv_pictures(mut h: Host) {
+    for k in h.canvases.pictures.keys_view() {
+        if k >> 32 == h.at.to_u64() && h.canvases.pictures.lookup(k) is .Some(i) {
+            h.pictures.by_node.insert(k.to_u32(),i)
+        }
+    }
+}
+
+pub fn HTMLCanvasElement_transfer_control_to_offscreen(mut rt: js.Runtime, this: base.NodeId) -> Handle fails { js.Throw } {
+    let key = cv_key(rt.host,this)
+    if rt.host.canvases.placeholders.contains(key) || rt.host.canvases.nodes.contains(key) { fail cv_error(mut rt,"InvalidStateError") }
+    let w = HTMLCanvasElement_width(rt.host.doc,this).to_u64()
+    let h = HTMLCanvasElement_height(rt.host.doc,this).to_u64()
+    let id = add_offscreen_canvas(mut rt,OffscreenCanvas { w,h,placeholder:.Some(key) })
+    let wrapper = wrap_offscreen_canvas(mut rt,id)
+    let _ = rt.root(wrapper)
+    rt.host.canvases.placeholders.insert(key,id)
+    id
+}
+
+priv fn cv_at_layer(c: Drawing) -> bool {
+    !c.layers.is_empty() && c.layers[c.layers.len()-1] == c.stack.len()
+}
+
+pub fn CanvasState_begin_layer(mut rt: js.Runtime, this: Ref, options: CanvasLayerOptions) fails { js.Throw } {
+    let extra = cv_filters(mut rt,this,options.filter) ?? []
+    let n = cv(rt,this).layers.len()
+    let pixels = cv(rt,this).surface.w.to_u64()*cv(rt,this).surface.h.to_u64()
+    if n >= 64 || pixels*(n+1) > 67108864 || cv(rt,this).stack.len() >= 4096 { fail rt.range_error("Canvas layer limit") }
+    edit_cv(mut rt.host.slots,this) { mut c =>
+        c.stack.push(c.state.clone())
+        c.layers.push(c.stack.len())
+        let filters = extra.clone()
+        filters.append_copy(c.state.filters)
+        if c.state.shadow.a != 0 && (c.state.blur != 0.0 || c.state.dx != 0.0 || c.state.dy != 0.0) {
+            filters.push(.DropShadow { dx:c.state.dx.to_f32(), dy:c.state.dy.to_f32(), sigma:(c.state.blur/2.0).to_f32(), color:c.state.shadow })
+        }
+        // The layer needs an inverse at creation. A later resetTransform()
+        // inside it cannot make the layer renderable, even for "copy".
+        let discard = raster.invert(c.surface.transform()).is_none()
+        c.surface.push_layer(c.state.alpha.to_f32(),c.state.blend,move filters,discard)
+        c.state.blend = .SrcOver
+        c.state.operation = "source-over"
+        c.state.alpha = 1.0
+        c.state.filter = "none"
+        c.state.filters.clear()
+        c.state.shadow = base.TRANSPARENT
+        c.state.blur = 0.0
+        c.state.dx = 0.0
+        c.state.dy = 0.0
+    }
+}
+pub fn CanvasState_end_layer(mut rt: js.Runtime, this: Ref) fails { js.Throw } {
+    if !cv_at_layer(cv(rt,this)) { fail cv_error(mut rt,"InvalidStateError") }
+    edit_cv(mut rt.host.slots,this) { mut c =>
+        c.surface.pop_layer()
+        c.layers.truncate(c.layers.len()-1)
+        c.state = c.stack.pop() ?? Pen {}
+        cv_opaque(mut c)
+    }
+}

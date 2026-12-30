@@ -1,0 +1,41 @@
+/// Wakes a page thread that waits on a poller of its own instead of on its event channel, so that it
+/// can wait for the network and for something else (the wire of an automation client) at once.
+namespace net
+
+pub linear struct Bell {
+    priv waker: std.sys.Waker
+    priv asleep: std.sync.Shared<std.sync.Atomic<u32>>
+}
+
+pub fn Bell.new(move waker: std.sys.Waker) -> Bell { Bell { waker: move waker, asleep: std.sync.Shared.new_atomic(0u32) } }
+
+pub fn Bell.share(b: Bell) -> Bell { Bell { waker: b.waker.share(), asleep: b.asleep.share() } }
+
+/// About to wait. Look at the channel once more after this: what was sent before rings nobody.
+pub fn Bell.arm(b: Bell) { let _ = b.asleep.with { a => a.swap(1, .SeqCst) } }
+
+pub fn Bell.disarm(b: Bell) { b.asleep.with { a => a.store(0, .SeqCst) } }
+
+/// Something was sent. Costs a system call only when somebody waits, and only the first time.
+pub fn Bell.ring(b: Bell) {
+    if b.asleep.with({ a => a.load(.SeqCst) }) != 0 && b.asleep.with({ a => a.swap(0, .SeqCst) }) != 0 { b.waker.wake() }
+}
+
+pub fn Bell.release(move b: Bell) {
+    let Bell { waker, asleep } = move b
+    asleep.release_atomic()
+    waker.release()
+}
+
+pub fn ring_all(bell: Option<Bell>) { if bell is .Some(b) { b.ring() } }
+
+pub fn share_bell(bell: Option<Bell>) -> Option<Bell> { if bell is .Some(b) { .Some(b.share()) } else { .None } }
+
+pub fn drop_bell(move bell: Option<Bell>) { if move bell is .Some(b) { b.release() } }
+
+/// When `next(0)` has something to give without anything new coming in: a delayed delivery.
+pub fn Handle.due(h: Handle) -> u64 {
+    let at = std.u64.MAX
+    for d in h.tap.conditions.queue { at = std.num.min(at, d.at) }
+    at
+}

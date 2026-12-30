@@ -1,0 +1,304 @@
+namespace web
+
+/// A flat graph, not a JSON round trip. Only scalar primitives cross the
+/// heap boundary as Value bits. Edges may refer to already visited nodes.
+priv struct WireNode {
+    kind: u8 = 0
+    scalar: js.Value = js.UNDEFINED
+    text: Vec<u16> = []
+    big: Vec<u64> = []
+    info: str = ""
+    meta: str = ""
+    modified: i64 = 0
+    pairs: Vec<(u32, u32)> = []
+    data: Vec<u8> = []
+    edges: Vec<(str, u32)> = []
+    length: u32 = 0
+    off: u64 = 0
+    tag: u32 = 0
+    /// A WebAssembly module, or nothing.
+    module: Vec<js.wasm.Module> = []
+}
+priv struct WireGraph {
+    media: Vec<WireMedia> = []
+    canvases: Set<u32> = Set.new()
+    geometry: Vec<WireGeometry> = []
+    transfers: Map<u32, StreamTicket> = Map.new()
+    nodes: Vec<WireNode> = []
+    ports: Map<u32, u32> = Map.new()
+    routes: Vec<u32> = []
+    seen: Map<u32, u32> = Map.new()
+    bytes: u64 = 0
+    /// Holds what only the sender's own agent cluster may read.
+    close: bool = false
+}
+
+priv fn wire_encode(mut rt: js.Runtime, mut graph: WireGraph, v: js.Value, depth: u32) -> u32 fails { js.Throw } {
+    if depth > 128 || graph.nodes.len() >= 65536 || graph.bytes > 16777216 { fail clone_error(mut rt) }
+    if v.is_object() && graph.seen.lookup(v.ix()) is .Some(i) { return i }
+    if far_object(rt, v) is .Some(r) {
+        // Encode an object where it lives. What this heap has seen already means nothing there.
+        // In this function on purpose: helpers calling each other in a ring here take the checker minutes.
+        let seen = std.mem.replace(mut graph.seen, Map.new())
+        let transfers = std.mem.replace(mut graph.transfers, Map.new())
+        let ports = std.mem.replace(mut graph.ports, Map.new())
+        let back = peer_enter(mut rt, r.doc)?
+        let there = try peer_proxy(mut rt, r)
+        let made = 0u32
+        let failed = there is .Err(_)
+        if there is .Ok(x) {
+            let inner = try wire_encode(mut rt, mut graph, x, depth + 1)
+            if inner is .Ok(i) { made = i } else { failed = true }
+        }
+        peer_leave(mut rt, back)
+        graph.seen = move seen
+        graph.transfers = move transfers
+        graph.ports = move ports
+        if failed { fail clone_error(mut rt) }
+        graph.seen.insert(v.ix(), made)
+        return made
+    }
+    let i = graph.nodes.len().to_u32()
+    graph.nodes.push(WireNode {})
+    let c = rt.class_of(v)
+    let node = WireNode { kind: c }
+    if v.is_object() && graph.transfers.contains(v.ix()) {
+        graph.seen.insert(v.ix(),i)
+        node.kind = 3
+        node.tag = v.ix()
+    } else if js.wasm.module_copy(rt, v) is .Some(m) {
+        graph.seen.insert(v.ix(), i)
+        graph.close = true
+        node.kind = 4
+        node.module.push(m.clone())
+    } else if v.is_string() {
+        let s = rt.chars(v)
+        node.kind = 1
+        graph.bytes += s.len.to_u64() * 2
+        if graph.bytes > 16777216 { fail clone_error(mut rt) }
+        for j in 0u32..s.len { node.text.push(rt.unit(s, j).to_u16()) }
+    } else if v.is_bigint() {
+        node.kind = 2
+        node.scalar = js.Value.bool(rt.bigint_negative(v))
+        let words = rt.bigint_digits(v)
+        graph.bytes += words.len() * 8
+        if graph.bytes > 16777216 { fail clone_error(mut rt) }
+        node.big = std.slice.to_vec(words)
+    } else if v.is_number() || v.is_bool() || v.is_nullish() { node.scalar = v }
+    else if !v.is_object() { fail clone_error(mut rt) }
+    else {
+        graph.seen.insert(v.ix(), i)
+        match c {
+            js.CLASS_ARRAY | js.CLASS_OBJECT => {
+                if c == js.CLASS_ARRAY { node.length = rt.array_len(v.ix()) }
+                let keys = rt.own_keys(v.ix())?
+                for k in keys {
+                    if k.is_symbol() { continue }
+                    let .Some(d) = rt.get_own(v.ix(), k)? else { continue }
+                    if d.flags & js.ENUMERABLE == 0 { continue }
+                    let item = rt.get(v, k)?
+                    let child = wire_encode(mut rt, mut graph, item, depth + 1)?
+                    let name = rt.key_text(k)
+                    graph.bytes += name.len() + 16
+                    node.edges.push((move name, child))
+                }
+            }
+            js.CLASS_ARRAY_BUFFER => {
+                let .Some(s) = js.platform_span(rt, v) else { fail clone_error(mut rt) }
+                graph.bytes += s.2
+                if graph.bytes > 16777216 { fail clone_error(mut rt) }
+                node.scalar = rt.hidden(v,1)
+                node.data = rt.buffers[s.0].clone()
+            }
+            js.CLASS_TYPED_ARRAY | js.CLASS_DATA_VIEW => {
+                let .Some(s) = js.platform_span(rt, v) else { fail clone_error(mut rt) }
+                let b = rt.hidden(v, 0)
+                node.length = wire_encode(mut rt, mut graph, b, depth + 1)?
+                node.off = s.1
+                node.scalar = rt.hidden(v,2)
+                node.tag = rt.hidden(v, 3).ix()
+            }
+            js.CLASS_BOOLEAN | js.CLASS_NUMBER | js.CLASS_STRING | js.CLASS_BIGINT => {
+                let item = rt.hidden(v, 0)
+                node.length = wire_encode(mut rt, mut graph, item, depth + 1)?
+            }
+            js.CLASS_REGEXP => {
+                let source = rt.hidden(v, 0)
+                let flags = rt.hidden(v, 1)
+                node.length = wire_encode(mut rt, mut graph, source, depth + 1)?
+                node.tag = wire_encode(mut rt, mut graph, flags, depth + 1)?
+            }
+            js.CLASS_ERROR => {
+                let name = rt.get_str(v, "name")?
+                if name.is_string() { node.info = rt.to_utf8(name) }
+                if rt.get_own(v.ix(),js.sym.MESSAGE)? is .Some(d) && !d.is_accessor() {
+                    node.meta = rt.to_text(d.value)?
+                    node.scalar = js.TRUE
+                }
+                graph.bytes += node.info.len() + node.meta.len()
+                let cause = rt.key("cause")
+                if rt.get_own(v.ix(), cause)? is .Some(d) && !d.is_accessor() {
+                    let child = wire_encode(mut rt, mut graph, d.value, depth + 1)?
+                    node.edges.push(("cause",child))
+                }
+            }
+            js.CLASS_MAP | js.CLASS_SET => {
+                let entries = js.clone_pairs(rt, v)
+                for pair in entries {
+                    let key = wire_encode(mut rt, mut graph, pair.0, depth + 1)?
+                    let val = if c == js.CLASS_SET { key } else { wire_encode(mut rt, mut graph, pair.1, depth + 1)? }
+                    node.pairs.push((key,val))
+                    graph.bytes += 8
+                }
+            }
+            js.CLASS_HOST | js.CLASS_HOST_EXOTIC => {
+                let r = unwrap(rt, v)
+                node.kind = js.CLASS_HOST
+                node.tag = r.cls.to_u32()
+                if r.cls == CLS_MESSAGE_PORT {
+                    let .Some(index) = graph.ports.lookup(v.ix()) else { fail clone_error(mut rt) }
+                    node.length = index
+                } else if r.cls == CLS_BLOB || r.cls == CLS_FILE {
+                    let b: view Blob = rt.host.slots.blob.at[r.ix]
+                    graph.bytes += b.data.len() + b.name.len() + b.mime.len()
+                    if graph.bytes > 16777216 { fail clone_error(mut rt) }
+                    node.data = b.data.clone()
+                    node.info = b.name.clone()
+                    node.meta = b.mime.clone()
+                    node.modified = b.modified
+                } else if media_class(r.cls) {
+                    node.length = pack_media(mut rt,mut graph,r,v.ix(),depth)?
+                } else if geometry_class(r.cls) {
+                    node.length = encode_geometry(mut rt,r,mut graph,depth)?
+                } else if r.cls == CLS_DOM_EXCEPTION {
+                    let d: view DOMException = rt.host.slots.dom_exception.at[r.ix]
+                    node.info = d.name.clone()
+                    node.meta = d.message.clone()
+                    graph.bytes += node.info.len() + node.meta.len()
+                } else { fail clone_error(mut rt) }
+            }
+            js.CLASS_DATE => node.scalar = rt.hidden(v, 0)
+            _ => fail clone_error(mut rt)
+        }
+    }
+    graph.nodes[i] = move node
+    i
+}
+
+/// What `v` stands for when that's an object of another frame or window, not a window itself.
+priv fn far_object(rt: js.Runtime, v: js.Value) -> Option<PeerRef> {
+    if rt.class_of(v) != js.CLASS_PROXY { return .None }
+    let i = rt.host.html_api.bridge.wrappers.lookup(peer_key(rt.host.at, v.ix())) ?? return .None
+    let r = rt.host.html_api.bridge.refs[i]
+    if r.ix == 0 || r.ix == FAR_LOCATION || r.callable { .None } else { .Some(r) }
+}
+
+priv fn wire_decode(mut rt: js.Runtime, mut graph: WireGraph) -> js.Value fails { js.Throw } {
+    wire_decode_ports(mut rt, mut graph, [])?
+}
+priv fn wire_decode_ports(mut rt: js.Runtime, mut graph: WireGraph, ports: Vec<js.Value>) -> js.Value fails { js.Throw } {
+    let values: Vec<js.Value> = []
+    for node in mut graph.nodes {
+        let v = match node.kind {
+            0 => node.scalar
+            1 => rt.str_utf16(node.text)
+            2 => rt.new_bigint(node.scalar == js.TRUE, node.big)
+            4 => {
+                let m = node.module.pop() catch { NotFound {} => fail clone_error(mut rt) }
+                js.wasm.module_adopt(mut rt, move m)?
+            }
+            js.CLASS_SET | js.CLASS_MAP => js.clone_container(mut rt, node.kind)
+            js.CLASS_ERROR => {
+                let proto = match node.info {
+                    "TypeError" => js.P_TYPE_ERROR
+                    "RangeError" => js.P_RANGE_ERROR
+                    "SyntaxError" => js.P_SYNTAX_ERROR
+                    "URIError" => js.P_URI_ERROR
+                    "EvalError" => js.P_EVAL_ERROR
+                    "ReferenceError" => js.P_REFERENCE_ERROR
+                    _ => js.P_ERROR
+                }
+                let e = rt.new_error(proto,node.meta)
+                if node.scalar != js.TRUE { let _ = rt.delete(e,js.sym.MESSAGE)? }
+                e
+            }
+            js.CLASS_HOST => {
+                if node.tag == CLS_MESSAGE_PORT {
+                    if node.length >= ports.len() { fail clone_error(mut rt) }
+                    ports[node.length]
+                } else if media_class(node.tag.to_u16()) {
+                    // Views and files must exist before their containers.
+                    js.UNDEFINED
+                } else if geometry_class(node.tag.to_u16()) {
+                    decode_geometry(mut rt,node.tag.to_u16(),graph.geometry[node.length])
+                } else if node.tag == CLS_DOM_EXCEPTION {
+                    let h = DOMException_new(mut rt, node.meta, node.info)
+                    wrap_dom_exception(mut rt, h)
+                } else {
+                    rt.charge(node.data.len())
+                    let b = Blob { data: std.mem.take(mut node.data), mime: node.meta.clone(), name: node.info.clone(), modified: node.modified }
+                    let h = rt.host.slots.blob.add(move b, node.tag.to_u16())
+                    wrap_blob(mut rt, h)
+                }
+            }
+            3 => {
+                let .Some(t) = graph.transfers.lookup(node.tag) else { fail clone_error(mut rt) }
+                receive_stream(mut rt,t)?
+            }
+            js.CLASS_ARRAY => rt.new_array_sized(node.length)
+            js.CLASS_OBJECT => rt.new_object()
+            js.CLASS_ARRAY_BUFFER => {
+                let bytes = std.mem.take(mut node.data)
+                let buf = rt.bytes_object(move bytes, false)?
+                rt.set_hidden(buf,1,node.scalar)
+                buf
+            }
+            js.CLASS_DATE => {
+                let o = rt.new_object_with(rt.proto(js.P_DATE), js.CLASS_DATE, 1)
+                rt.set_hidden(o, 0, node.scalar)
+                o
+            }
+            _ => js.UNDEFINED
+        }
+        values.push(v)
+    }
+    for i in 0..graph.nodes.len() {
+        let n: view WireNode = graph.nodes[i]
+        if n.kind == js.CLASS_HOST && n.tag == CLS_DOM_QUAD {
+            let h = unwrap(rt,values[i]).ix
+            if graph.geometry[n.length] is .Quad(ids) {
+                for j in 0..4 { rt.host.slots.dom_quad.at[h].p[j] = values[ids[j]] }
+            }
+        } else if n.kind is js.CLASS_NUMBER | js.CLASS_BOOLEAN | js.CLASS_STRING | js.CLASS_BIGINT {
+            values[i] = rt.to_object(values[n.length])?
+        } else if n.kind == js.CLASS_REGEXP {
+            values[i] = rt.new_regexp(values[n.length], values[n.tag])?
+        } else if n.kind == js.CLASS_TYPED_ARRAY || n.kind == js.CLASS_DATA_VIEW {
+            let buffer = values[n.length]
+            values[i] = js.worker_view(mut rt, buffer, n.off, n.scalar, n.tag, n.kind == js.CLASS_DATA_VIEW)?
+        }
+    }
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].kind == js.CLASS_HOST && media_class(graph.nodes[i].tag.to_u16()) {
+            let id = graph.nodes[i].length
+            let v = unpack_media(mut rt,mut graph.media[id],values)
+            values[i] = v
+        }
+    }
+    for i in 0..graph.nodes.len() {
+        for pair in graph.nodes[i].pairs {
+            js.clone_insert(mut rt, values[i], values[pair.0], values[pair.1])?
+        }
+        for edge in graph.nodes[i].edges {
+            let k = rt.key(edge.0)
+            rt.create(values[i], k, values[edge.1])?
+        }
+    }
+    if values.is_empty() { js.UNDEFINED } else { values[0] }
+}
+namespace js
+
+pub fn worker_view(mut rt: Runtime, buf: Value, offset: u64, size: Value, tag: u32, data: bool) -> Value fails { Throw } {
+    let p = rt.proto(if data { P_DATA_VIEW } else { P_INT8_ARRAY + tag })
+    new_view(mut rt, p, buf, offset, size, tag, data)?
+}

@@ -1,0 +1,63 @@
+namespace css
+
+test "center aligns the table box without centering its cells" {
+    let d = dom.Document.new()
+    let center = d.create_element("center")
+    let table = d.create_element("table")
+    let cell = d.create_element("td")
+    d.append(d.root, center)
+    d.append(center, table)
+    d.append(table, cell)
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.texts[s.pool[s.of_node[center.ix]].text].align is .WebkitCenter
+    assert s.texts[s.pool[s.of_node[cell.ix]].text].align is .Start
+}
+
+test "align hints distinguish table margins from parent block alignment" {
+    let d = dom.Document.new()
+    let outer = d.create_element("div")
+    let table = d.create_element("table")
+    d.append(d.root, outer)
+    d.append(outer, table)
+    d.set_attr(outer, base.atom.ALIGN, "center")
+    d.set_attr(table, base.atom.ALIGN, "CENTER")
+    d.set_attr(table, base.atom.STYLE, "margin-left:7px")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    let b = s.pool[s.of_node[table.ix]]
+    assert s.texts[s.pool[s.of_node[outer.ix]].text].align is .WebkitCenter
+    assert b.margin[1] is .Auto
+    assert b.margin[3] == LenAuto.Len(.Px(7.0))
+    assert s.texts[b.text].align is .Start
+}
+
+test "inline-end float and inline-start clearance follow the computed direction" {
+    let d = dom.Document.new()
+    let node = d.create_element("div")
+    d.append(d.root,node)
+    let e = Engine.new(Media {})
+    for dir in ["ltr","rtl"] {
+        d.set_attr(node,base.atom.STYLE,"direction:$dir;float:inline-end;clear:inline-start")
+        let s = e.style_all(mut d)
+        let v = s.pool[s.of_node[node.ix]]
+        if dir == "ltr" { assert v.float is .Right && v.clear is .Left }
+        else { assert v.float is .Left && v.clear is .Right }
+    }
+}
+
+test "table inherits ordinary CSS alignment and allows overriding legacy reset" {
+    let d = dom.Document.new()
+    let outer = d.create_element("div")
+    let table = d.create_element("table")
+    d.append(d.root, outer)
+    d.append(outer, table)
+    d.set_attr(outer, base.atom.STYLE, "text-align:center")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.texts[s.pool[s.of_node[table.ix]].text].align is .Center
+    d.set_attr(outer, base.atom.STYLE, "text-align:-webkit-left")
+    d.set_attr(table, base.atom.STYLE, "text-align:right")
+    let v = e.style_all(mut d)
+    assert v.texts[v.pool[v.of_node[table.ix]].text].align is .Right
+}

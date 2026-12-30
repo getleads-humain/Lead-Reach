@@ -1,0 +1,572 @@
+/// Backing stores and integer-indexed views. Buffer slots: backing store
+/// index (negative once detached), optional maximum length, shared flag.
+/// View slots: buffer, byte offset, byte length (undefined = tracking),
+/// element kind. Never retain a slice across a call into JavaScript.
+namespace js
+
+priv const TYPED_NAMES: [str; 12] = [
+    "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+    "BigInt64Array", "BigUint64Array", "Float16Array", "Float32Array", "Float64Array"
+]
+
+priv const WIDTHS: [u64; 12] = [1,1,1,2,2,4,4,8,8,2,4,8]
+
+priv fn is_big_type(kind: u32) -> bool { kind == 7 || kind == 8 }
+
+priv fn install_typed(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: typed_dispatch })
+    for i in 0u32..2 {
+        let p = rt.proto(P_ARRAY_BUFFER + i)
+        let name = if i == 0 { "ArrayBuffer" } else { "SharedArrayBuffer" }
+        let ctor = rt.new_ctor(m, i, name, 1, p)
+        rt.define_global(name, ctor)
+        rt.set_tag(p, name)
+        rt.install(ctor, m, [Def { name: "@@species", id: 2, kind: .Getter }])
+        rt.install(p, m, [
+            Def { name: "byteLength", id: 4 + 10 * i, kind: .Getter }
+            Def { name: "maxByteLength", id: 5 + 10 * i, kind: .Getter }
+            Def { name: if i == 0 { "resizable" } else { "growable" }, id: 6 + 10 * i, kind: .Getter }
+            Def { name: if i == 0 { "resize" } else { "grow" }, id: 7 + 10 * i, len: 1 }
+            Def { name: "slice", id: 8 + 10 * i, len: 2 }
+        ])
+        if i == 0 {
+            rt.install(ctor, m, [Def { name: "isView", id: 3, len: 1 }])
+            rt.install(p, m, [
+                Def { name: "detached", id: 9, kind: .Getter }
+                Def { name: "transfer", id: 10 }, Def { name: "transferToFixedLength", id: 11 }
+                Def { name: "immutable", id: 12, kind: .Getter }
+                Def { name: "sliceToImmutable", id: 13, len: 2 }, Def { name: "transferToImmutable", id: 19 }
+            ])
+        }
+    }
+    let dv = rt.proto(P_DATA_VIEW)
+    let ctor = rt.new_ctor(m, 20, "DataView", 1, dv)
+    rt.define_global("DataView", ctor)
+    rt.set_tag(dv, "DataView")
+    rt.install(dv, m, [
+        Def { name: "buffer", id: 21, kind: .Getter }, Def { name: "byteOffset", id: 22, kind: .Getter }
+        Def { name: "byteLength", id: 23, kind: .Getter }
+    ])
+    let common = rt.proto(P_TYPED_ARRAY)
+    let base = rt.new_ctor(m, 70, "TypedArray", 0, common)
+    rt.install(base, m, [Def { name: "@@species", id: 2, kind: .Getter }, Def { name: "from", id: 71, len: 1 }, Def { name: "of", id: 72 }])
+    rt.install(common, m, [
+        Def { name: "buffer", id: 73, kind: .Getter }, Def { name: "byteOffset", id: 74, kind: .Getter }
+        Def { name: "byteLength", id: 75, kind: .Getter }, Def { name: "length", id: 76, kind: .Getter }
+        Def { name: "@@toStringTag", id: 77, kind: .Getter }
+    ])
+    let size_key = rt.key("BYTES_PER_ELEMENT")
+    for i in 0u32..12 {
+        let name = TYPED_NAMES[i]
+        let p = rt.proto(P_INT8_ARRAY + i)
+        rt.change_proto(p.ix(), common.ix())
+        let f = rt.new_ctor(m, 50 + i, name, 3, p)
+        rt.change_proto(f.ix(), base.ix())
+        rt.define_global(name, f)
+        if i == 1 { install_byte_encoding(mut rt, f, p, m) }
+        let width = Value.uint(WIDTHS[i])
+        rt.define_flags(p, size_key, width, 0)
+        rt.define_flags(f, size_key, width, 0)
+        if i != 2 {
+            let suffix: view str = name[..name.len() - 5]
+            rt.install(dv, m, [Def { name: "get$suffix", id: 24 + i, len: 1 }, Def { name: "set$suffix", id: 36 + i, len: 2 }])
+        }
+    }
+    install_typed_methods(mut rt, common, m)
+}
+
+priv fn typed_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let v = typed_call(mut rt, id, Args { base, argc }) catch { Throw { v } => { return rt.threw(v) } }
+    rt.ret = v
+    true
+}
+
+priv fn typed_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    if id >= 120 { return byte_encoding(mut rt, id, a)? }
+    if id < 20 { return buffer_call(mut rt, id, a)? }
+    if id < 50 { return data_view_call(mut rt, id, a)? }
+    if id < 62 { return typed_ctor(mut rt, id - 50, a)? }
+    if id == 70 { fail rt.type_error("Abstract TypedArray constructor") }
+    if id >= 73 && id <= 77 {
+        let v = rt.this(a)
+        if rt.class_of(v) != CLASS_TYPED_ARRAY {
+            if id == 77 { return UNDEFINED }
+            fail rt.type_error("Not a typed array")
+        }
+        if id == 73 { return rt.hidden(v, 0) }
+        let kind = rt.hidden(v, 3).ix()
+        if id == 77 { return rt.str(TYPED_NAMES[kind]) }
+        let .Some(span) = view_span(rt, v) else { return Value.int(0) }
+        return Value.uint(if id == 74 { span.off } else if id == 75 { span.bytes } else { span.bytes / WIDTHS[kind] })
+    }
+    typed_method(mut rt, id, a)?
+}
+
+priv fn detached(rt: Runtime, buffer: Value) -> bool { rt.hidden(buffer, 0).as_int() < 0 }
+
+priv fn buffer_size(rt: Runtime, buffer: Value) -> u64 {
+    if detached(rt, buffer) { return 0 }
+    rt.buffers[rt.hidden(buffer, 0).ix()].len()
+}
+
+priv fn check_buffer_size(mut rt: Runtime, n: u64) fails { Throw } {
+    if n > 0x7fffffff || rt.buffer_bytes + n > rt.heap_limit { fail rt.range_error("Invalid buffer length") }
+}
+
+priv fn new_buffer(mut rt: Runtime, proto: Value, size: u64, max: Value, shared: bool) -> Value fails { Throw } {
+    check_buffer_size(mut rt, size)?
+    if !max.is_undefined() && max.as_num() > 2147483647.0 { fail rt.range_error("Unsupported maximum buffer length") }
+    if !max.is_undefined() && size.to_f64() > max.as_num() { fail rt.range_error("Length exceeds maximum") }
+    let o = rt.new_object_with(proto, CLASS_ARRAY_BUFFER, 4)
+    let index = rt.free_buffers.pop() ?? rt.buffers.len().to_u32()
+    if index == rt.buffers.len() { rt.buffers.push([]) }
+    rt.buffers[index] = Vec.filled(size, 0)
+    rt.buffer_bytes += size
+    rt.charge(size)
+    rt.set_hidden(o, 0, Value.int(index.to_i32()))
+    rt.set_hidden(o, 1, max)
+    rt.set_hidden(o, 2, Value.bool(shared))
+    rt.set_hidden(o, 3, UNDEFINED)
+    o
+}
+
+priv fn detach_buffer(mut rt: Runtime, o: Value) {
+    if detached(rt, o) { return }
+    let i = rt.hidden(o, 0).ix()
+    rt.buffer_bytes -= rt.buffers[i].len()
+    rt.buffers[i] = []
+    rt.free_buffers.push(i)
+    rt.set_hidden(o, 0, Value.int(-1))
+}
+
+priv fn copy_buffer(mut rt: Runtime, dst: Value, src: Value, start: u64) {
+    copy_buffer_prefix(mut rt, dst, src, start, std.u64.MAX)
+}
+
+priv fn copy_buffer_prefix(mut rt: Runtime, dst: Value, src: Value, start: u64, limit: u64) {
+    let from = rt.hidden(src, 0).ix()
+    let to = rt.hidden(dst, 0).ix()
+    let n = std.num.min(rt.buffers[to].len(), rt.buffers[from].len().saturating_sub(start))
+    n = std.num.min(n, limit)
+    if from == to { for j in 0..n { rt.buffers[to][j] = rt.buffers[from][start + j] }; return }
+    if n == 0 { return }
+    let into = std.mem.take(mut rt.buffers[to])
+    into.copy_from_slice(0, rt.buffers[from], start, n)
+    rt.buffers[to] = move into
+}
+
+/// Only `set` snapshots the source when views alias. A `slice` species can return
+/// a view that must see earlier writes in the same operation.
+priv fn copy_elements(mut rt: Runtime, dst: Value, to: u64, src: Value, from: u64, count: u64, snapshot: bool = false) -> bool {
+    if rt.hidden(dst, 3) != rt.hidden(src, 3) { return false }
+    let .Some(a) = view_span(rt, src) else { return false }
+    let .Some(b) = view_span(rt, dst) else { return false }
+    let width = WIDTHS[rt.hidden(src, 3).ix()]
+    if (from + count) * width > a.bytes || (to + count) * width > b.bytes { return false }
+    if count == 0 { return true }
+    if a.index == b.index {
+        if !snapshot { return false }
+        rt.buffers[b.index].copy_within(b.off + to * width, a.off + from * width, count * width)
+        return true
+    }
+    let into = std.mem.take(mut rt.buffers[b.index])
+    into.copy_from_slice(b.off + to * width, rt.buffers[a.index], a.off + from * width, count * width)
+    rt.buffers[b.index] = move into
+    true
+}
+
+/// The first `count` elements of `src` as numbers of another kind in `dst`, a new array. No script runs meanwhile, so one look
+/// at both views holds for all of them. False for BigInts, which are objects.
+priv fn convert_elements(mut rt: Runtime, dst: Value, src: Value, count: u64) -> bool fails { Throw } {
+    let from = rt.hidden(src, 3).ix()
+    let to = rt.hidden(dst, 3).ix()
+    if is_big_type(from) || is_big_type(to) { return false }
+    let .Some(a) = view_span(rt, src) else { return false }
+    let .Some(b) = view_span(rt, dst) else { return false }
+    let w = WIDTHS[from]
+    let v = WIDTHS[to]
+    if a.index == b.index || count * w > a.bytes || count * v > b.bytes { return false }
+    // Whole numbers into whole numbers: the low bits, as they are.
+    let whole = from < 7 && to < 7 && to != 2
+    for i in 0..count {
+        let raw = read_bits(rt, a, i * w, w, true)
+        let bits = if whole { match from { 0 => raw.to_i8().to_i64().to_u64(), 3 => raw.to_i16().to_i64().to_u64(), 5 => raw.to_i32().to_i64().to_u64(), _ => raw } }
+            else { number_bits(to, decode_element(mut rt, from, raw).as_num()) }
+        write_bits(mut rt, b, i * v, v, true, bits)
+        if i % 65536 == 65535 { rt.poll()? }
+    }
+    true
+}
+
+priv fn buffer_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let o = rt.this(a)
+    let x = rt.arg(a, 0)
+    if id == 2 { return o }
+    if id == 3 { return Value.bool(rt.class_of(x) is CLASS_TYPED_ARRAY | CLASS_DATA_VIEW) }
+    if id < 2 {
+        if rt.new_target.is_undefined() { fail rt.type_error("Buffer requires new") }
+        let n = rt.to_index(x)?
+        let options = rt.arg(a, 1)
+        let limit = if options.is_object() { rt.get_str(options, "maxByteLength")? } else { UNDEFINED }
+        let max = if limit.is_undefined() { UNDEFINED } else { Value.uint(rt.to_index(limit)?) }
+        if !max.is_undefined() && n.to_f64() > max.as_num() { fail rt.range_error("Length exceeds maximum") }
+        let proto = rt.proto_from_new_target(P_ARRAY_BUFFER + id)?
+        return new_buffer(mut rt, proto, n, max, id == 1)?
+    }
+    let shared = id >= 14 && id < 19
+    if rt.class_of(o) != CLASS_ARRAY_BUFFER || rt.hidden(o, 2) != Value.bool(shared) { fail rt.type_error("Incompatible buffer") }
+    let len = buffer_size(rt, o)
+    let max = rt.hidden(o, 1)
+    let op = if shared { id - 10 } else { id }
+    if op == 12 { return Value.bool(immutable_buffer(rt, o)) }
+    if op == 4 { return Value.uint(len) }
+    if op == 5 { return if max.is_undefined() || detached(rt, o) { Value.uint(len) } else { max } }
+    if op == 6 { return Value.bool(!max.is_undefined()) }
+    if op == 9 { return Value.bool(detached(rt, o)) }
+    if op == 7 {
+        if max.is_undefined() { fail rt.type_error("Fixed length buffer") }
+        let n = rt.to_integer(x)?
+        if detached(rt, o) { fail rt.type_error("Detached buffer") }
+        let old = buffer_size(rt, o)
+        if n < 0.0 || n > max.as_num() || (shared && n < old.to_f64()) { fail rt.range_error("Invalid resize") }
+        let size = n.to_u64()
+        let i = rt.hidden(o, 0).ix()
+        if size <= old {
+            rt.buffers[i].truncate(size)
+            rt.buffer_bytes -= old - size
+        } else {
+            check_buffer_size(mut rt, size - old)?
+            rt.buffers[i].reserve_u8(size - old)
+            for j in old..size { rt.buffers[i].push(0) }
+            rt.buffer_bytes += size - old
+            rt.charge(size - old)
+        }
+        return UNDEFINED
+    }
+    if op == 8 || op == 13 {
+        if detached(rt, o) { fail rt.type_error("Detached buffer") }
+        let start = rt.to_position(x, len, 0)?
+        let end = rt.to_position(rt.arg(a, 1), len, len)?
+        let proto = rt.proto(if shared { P_SHARED_ARRAY_BUFFER } else { P_ARRAY_BUFFER })
+        let n = end.saturating_sub(start)
+        let ctor = if op == 8 { view_species(mut rt, o)? } else { UNDEFINED }
+        let result = if ctor.is_undefined() { new_buffer(mut rt, proto, n, UNDEFINED, shared)? }
+            else { rt.construct(ctor, [Value.uint(n)])? }
+        if rt.class_of(result) != CLASS_ARRAY_BUFFER || rt.hidden(result, 2) != Value.bool(shared)
+            || detached(rt, result) || immutable_buffer(rt, result) || shared_owner(rt, result) == shared_owner(rt, o)
+            || buffer_size(rt, result) < n { fail rt.type_error("Invalid buffer species result") }
+        if detached(rt, o) { fail rt.type_error("Detached buffer") }
+        if op == 13 && end > buffer_size(rt, o) { fail rt.range_error("Buffer shrank during slice") }
+        copy_buffer_prefix(mut rt, result, o, start, n)
+        if op == 13 { rt.set_hidden(result, 3, TRUE) }
+        return result
+    }
+    let size = if x.is_undefined() { len } else { rt.to_index(x)? }
+    if detached(rt, o) { fail rt.type_error("Detached buffer") }
+    if immutable_buffer(rt, o) || wasm_locked(rt, o) { fail rt.type_error("Buffer cannot be detached") }
+    let result = new_buffer(mut rt, rt.proto(P_ARRAY_BUFFER), size, if op == 10 { max } else { UNDEFINED }, false)?
+    copy_buffer(mut rt, result, o, 0)
+    if op == 19 { rt.set_hidden(result, 3, TRUE) }
+    detach_buffer(mut rt, o)
+    result
+}
+
+@derive(Copy)
+priv struct ByteSpan { index: u32, off: u64, bytes: u64 }
+
+priv fn view_span(rt: Runtime, v: Value) -> Option<ByteSpan> {
+    let buffer = rt.hidden(v, 0)
+    if detached(rt, buffer) { return .None }
+    let size = buffer_size(rt, buffer)
+    let off = rt.hidden(v, 1).as_num().to_u64()
+    let length = rt.hidden(v, 2)
+    if off > size { return .None }
+    let bytes = if length.is_undefined() { size - off } else { length.as_num().to_u64() }
+    if bytes > size - off { return .None }
+    if rt.class_of(v) == CLASS_TYPED_ARRAY { bytes -= bytes % WIDTHS[rt.hidden(v, 3).ix()] }
+    .Some(ByteSpan { index: rt.hidden(buffer, 0).ix(), off, bytes })
+}
+
+priv fn new_view(mut rt: Runtime, proto: Value, buffer: Value, off: u64, bytes: Value, kind: u32, data: bool) -> Value fails { Throw } {
+    if detached(rt, buffer) { fail rt.type_error("Detached buffer") }
+    let size = buffer_size(rt, buffer)
+    if off > size || (!bytes.is_undefined() && bytes.as_num().to_u64() > size - off) { fail rt.range_error("Invalid view length") }
+    let v = rt.new_object_with(proto, if data { CLASS_DATA_VIEW } else { CLASS_TYPED_ARRAY }, 4)
+    rt.set_hidden(v, 0, buffer)
+    rt.set_hidden(v, 1, Value.uint(off))
+    rt.set_hidden(v, 2, bytes)
+    rt.set_hidden(v, 3, Value.raw(kind.to_u64()))
+    v
+}
+
+priv fn view_from_buffer(mut rt: Runtime, proto: Value, buffer: Value, a: Args, kind: u32, data: bool) -> Value fails { Throw } {
+    let width = WIDTHS[kind]
+    let off = rt.to_index(rt.arg(a, 1))?
+    if off % width != 0 { fail rt.range_error("Unaligned offset") }
+    let initial_size = buffer_size(rt, buffer)
+    if data {
+        if detached(rt, buffer) { fail rt.type_error("Detached buffer") }
+        if off > initial_size { fail rt.range_error("Invalid byte offset") }
+    }
+    let n = rt.arg(a, 2)
+    let explicit = if n.is_undefined() { UNDEFINED } else { Value.uint(rt.to_index(n)? * width) }
+    if detached(rt, buffer) { fail rt.type_error("Detached buffer") }
+    let size = buffer_size(rt, buffer)
+    if off > size { fail rt.range_error("Invalid byte offset") }
+    let bytes = explicit
+    if n.is_undefined() && rt.hidden(buffer, 1).is_undefined() {
+        if (size - off) % width != 0 { fail rt.range_error("Unaligned length") }
+        bytes = Value.uint(size - off)
+    }
+    if data && !bytes.is_undefined() && bytes.as_num().to_u64() > initial_size - off { fail rt.range_error("Invalid byte length") }
+    let p = if data { rt.proto_from_new_target(P_DATA_VIEW)? } else { proto }
+    new_view(mut rt, p, buffer, off, bytes, kind, data)?
+}
+
+priv fn read_bits(rt: Runtime, span: ByteSpan, pos: u64, width: u64, le: bool) -> u64 {
+    if le {
+        let b: [u8] = rt.buffers[span.index]
+        let at = span.off + pos
+        match width {
+            1 => return b[at].to_u64()
+            2 => return std.bytes.load_u16_le(b, at).to_u64()
+            4 => return std.bytes.load_u32_le(b, at).to_u64()
+            8 => return std.bytes.load_u64_le(b, at)
+            _ => {}
+        }
+    }
+    let raw: u64 = 0
+    for i in 0..width {
+        let shift = if le { i } else { width - 1 - i }
+        raw |= rt.buffers[span.index][span.off + pos + i].to_u64() << (8 * shift)
+    }
+    raw
+}
+
+priv fn write_bits(mut rt: Runtime, span: ByteSpan, pos: u64, width: u64, le: bool, raw: u64) {
+    if le && width == 4 { std.bytes.store_u32_le_slice(mut rt.buffers[span.index], span.off + pos, raw.to_u32()); return }
+    for i in 0..width {
+        let shift = if le { i } else { width - 1 - i }
+        rt.buffers[span.index][span.off + pos + i] = (raw >> (8 * shift)).to_u8()
+    }
+}
+
+priv fn encode_element(mut rt: Runtime, kind: u32, value: Value) -> u64 fails { Throw } {
+    if is_big_type(kind) {
+        let v = to_big(mut rt, value, false)?
+        let limbs = rt.bigint_digits(v)
+        if limbs.is_empty() { return 0 }
+        return if rt.bigint_negative(v) { limbs[0].wrapping_neg() } else { limbs[0] }
+    }
+    number_bits(kind, rt.to_number(value)?)
+}
+
+priv fn number_bits(kind: u32, n: f64) -> u64 {
+    match kind {
+        2 => js.num.to_uint8_clamp(n).to_u64()
+        9 => js.num.to_f16_bits(n).to_u64()
+        10 => n.to_f32().to_bits().to_u64()
+        11 => n.to_bits()
+        _ => js.num.to_uint32(n).to_u64()
+    }
+}
+
+priv fn decode_element(mut rt: Runtime, kind: u32, raw: u64) -> Value {
+    match kind {
+        0 => Value.int(raw.to_i8().to_i32()), 1 | 2 | 4 | 6 => Value.uint(raw)
+        3 => Value.int(raw.to_i16().to_i32()), 5 => Value.int(raw.to_i32())
+        7 | 8 => {
+            if raw == 0 { return rt.new_bigint(false, []) }
+            let neg = kind == 7 && raw.to_i64() < 0
+            rt.new_bigint(neg, [if neg { raw.wrapping_neg() } else { raw }])
+        }
+        9 => Value.num(js.num.from_f16_bits(raw.to_u16()))
+        10 => Value.num(std.f32.from_bits(raw.to_u32()).to_f64())
+        _ => Value.num(std.f64.from_bits(raw))
+    }
+}
+
+priv fn data_view_call(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let x = rt.arg(a, 0)
+    if id == 20 {
+        if rt.new_target.is_undefined() || rt.class_of(x) != CLASS_ARRAY_BUFFER { fail rt.type_error("Expected a buffer") }
+        return view_from_buffer(mut rt, UNDEFINED, x, a, 0, true)?
+    }
+    let v = rt.this(a)
+    if rt.class_of(v) != CLASS_DATA_VIEW { fail rt.type_error("Not a DataView") }
+    if id == 21 { return rt.hidden(v, 0) }
+    if id >= 36 && immutable_view(rt, v) { fail rt.type_error("Immutable buffer") }
+    // The pinned ECMA-262 revision reports zero for detached or
+    // out-of-bounds DataView metadata. Element accesses still throw.
+    if id <= 23 && view_span(rt, v).is_none() { return Value.int(0) }
+    let pos = if id < 24 { 0 } else { rt.to_index(x)? }
+    let set = id >= 36
+    let kind = if id < 24 { 0 } else if set { id - 36 } else { id - 24 }
+    let raw = if set { encode_element(mut rt, kind, rt.arg(a, 1))? } else { 0 }
+    let le = rt.truthy(rt.arg(a, if set { 2 } else { 1 }))
+    let .Some(span) = view_span(rt, v) else { fail rt.type_error("Invalid view") }
+    if id == 22 { return Value.uint(span.off) }
+    if id == 23 { return Value.uint(span.bytes) }
+    let width = WIDTHS[kind]
+    if pos + width > span.bytes { fail rt.range_error("Outside DataView") }
+    if set { write_bits(mut rt, span, pos, width, le, raw); return UNDEFINED }
+    decode_element(mut rt, kind, read_bits(rt, span, pos, width, le))
+}
+
+priv fn typed_length(rt: Runtime, v: Value) -> u64 {
+    let .Some(span) = view_span(rt, v) else { return 0 }
+    span.bytes / WIDTHS[rt.hidden(v, 3).ix()]
+}
+
+priv fn typed_read(mut rt: Runtime, v: Value, index: u64) -> Value {
+    let .Some(span) = view_span(rt, v) else { return UNDEFINED }
+    let kind = rt.hidden(v, 3).ix()
+    let width = WIDTHS[kind]
+    if index >= span.bytes / width { return UNDEFINED }
+    decode_element(mut rt, kind, read_bits(rt, span, index * width, width, true))
+}
+
+priv fn typed_write(mut rt: Runtime, v: Value, index: u64, x: Value) fails { Throw } {
+    let kind = rt.hidden(v, 3).ix()
+    if immutable_view(rt, v) { fail rt.type_error("Immutable buffer") }
+    let raw = encode_element(mut rt, kind, x)?
+    let .Some(span) = view_span(rt, v) else { return }
+    let width = WIDTHS[kind]
+    if index < span.bytes / width { write_bits(mut rt, span, index * width, width, true, raw) }
+}
+
+/// None is an ordinary property. A canonical numeric name outside the
+/// index range must not fall through to a prototype, even "-0" and "NaN".
+priv fn typed_index(mut rt: Runtime, k: Key) -> Option<u64> {
+    if k.is_index() { return .Some(k.ix().to_u64()) }
+    if !k.is_string() { return .None }
+    let s = Value { bits: k.bits }
+    if rt.str_len(s) > 25 { return .None }
+    let text = rt.to_utf8(s)
+    if text == "-0" || text == js.num.to_text(js.num.from_text(text)) { return .Some(std.u64.MAX) }
+    .None
+}
+
+priv fn typed_define(mut rt: Runtime, v: Value, index: u64, d: Desc) -> bool fails { Throw } {
+    if index >= typed_length(rt, v) || d.is_accessor() { return false }
+    if immutable_view(rt, v) {
+        if d.flags & (CONFIGURABLE | WRITABLE) != 0 || (d.flags & HAS_ENUMERABLE != 0 && d.flags & ENUMERABLE == 0) { return false }
+        let current = typed_read(mut rt, v, index)
+        return d.flags & HAS_VALUE == 0 || rt.same_value(current, d.value)
+    }
+    if (d.flags & HAS_CONFIGURABLE != 0 && d.flags & CONFIGURABLE == 0)
+        || (d.flags & HAS_ENUMERABLE != 0 && d.flags & ENUMERABLE == 0)
+        || (d.flags & HAS_WRITABLE != 0 && d.flags & WRITABLE == 0) { return false }
+    if d.flags & HAS_VALUE != 0 { typed_write(mut rt, v, index, d.value)? }
+    true
+}
+
+priv fn typed_alloc(mut rt: Runtime, proto: Value, kind: u32, length: u64) -> Value fails { Throw } {
+    if length > 0x7fffffff { fail rt.range_error("Invalid typed array length") }
+    let bytes = length * WIDTHS[kind]
+    let buffer = new_buffer(mut rt, rt.proto(P_ARRAY_BUFFER), bytes, UNDEFINED, false)?
+    new_view(mut rt, proto, buffer, 0, Value.uint(bytes), kind, false)?
+}
+
+priv fn typed_ctor(mut rt: Runtime, kind: u32, a: Args) -> Value fails { Throw } {
+    if rt.new_target.is_undefined() { fail rt.type_error("Typed arrays require new") }
+    let x = rt.arg(a, 0)
+    let length = if x.is_object() { 0 } else { rt.to_index(x)? }
+    let proto = rt.proto_from_new_target(P_INT8_ARRAY + kind)?
+    if rt.class_of(x) == CLASS_ARRAY_BUFFER { return view_from_buffer(mut rt, proto, x, a, kind, false)? }
+    if !x.is_object() { return typed_alloc(mut rt, proto, kind, length)? }
+    let typed = rt.class_of(x) == CLASS_TYPED_ARRAY
+    if typed && (view_span(rt, x).is_none() || is_big_type(kind) != is_big_type(rt.hidden(x, 3).ix())) {
+        fail rt.type_error("Invalid typed array source")
+    }
+    let method = if typed { UNDEFINED } else { rt.get_method(x, js.sym.AT_ITERATOR)? }
+    let values = typed_iter_values(mut rt, x, method)?
+    let n = if typed { typed_length(rt, x) } else if method.is_undefined() { rt.length_of(x)? } else { values.len() }
+    let v = typed_alloc(mut rt, proto, kind, n)?
+    if typed && (copy_elements(mut rt, v, 0, x, 0, n) || convert_elements(mut rt, v, x, n)?) { return v }
+    for i in 0..n {
+        let item = if typed { typed_read(mut rt, x, i) } else if method.is_undefined() { rt.get(x, Key.index(i.to_u32()))? } else { values[i] }
+        typed_write(mut rt, v, i, item)?
+        if i % 4096 == 0 { rt.poll()? }
+    }
+    v
+}
+
+priv fn typed_iter_values(mut rt: Runtime, x: Value, method: Value) -> Vec<Value> fails { Throw } {
+    let values: Vec<Value> = []
+    if method.is_undefined() { return values }
+    let o = rt.call(method, x, [])?
+    if !o.is_object() { fail rt.type_error("Expected iterator") }
+    let it = Iter { object: o, next: rt.get(o, js.sym.NEXT)? }
+    while rt.step(it)? is .Some(v) {
+        if values.len() >= rt.heap_limit / 16 { fail rt.range_error("Too many iterator results") }
+        values.push(v)
+    }
+    values
+}
+
+/// Ordinary buffers use slot 3 for the immutable bit. Shared stores
+/// reserve that slot for a waiter queue or a reference to their owner.
+priv fn immutable_buffer(rt: Runtime, b: Value) -> bool { rt.hidden(b, 3) == TRUE }
+priv fn immutable_view(rt: Runtime, v: Value) -> bool { immutable_buffer(rt, rt.hidden(v, 0)) }
+
+priv fn view_species(mut rt: Runtime, v: Value) -> Value fails { Throw } {
+    let ctor = rt.get(v, js.sym.CONSTRUCTOR)?
+    if ctor.is_undefined() { return UNDEFINED }
+    if !ctor.is_object() { fail rt.type_error("Expected a constructor object") }
+    let species = rt.get(ctor, js.sym.AT_SPECIES)?
+    if species.is_nullish() { return UNDEFINED }
+    if !rt.is_constructor(species) { fail rt.type_error("Invalid species constructor") }
+    species
+}
+
+/// Host DetachArrayBuffer. Reject a shared or immutable store before
+/// releasing anything. Repeated detachment has no effect.
+pub fn Runtime.detach_array_buffer(mut rt: Runtime, buffer: Value) fails { Throw } {
+    if rt.class_of(buffer) != CLASS_ARRAY_BUFFER || rt.hidden(buffer, 2) == TRUE || immutable_buffer(rt, buffer) || wasm_locked(rt, buffer) {
+        fail rt.type_error("Expected a detachable ArrayBuffer")
+    }
+    detach_buffer(mut rt, buffer)
+}
+
+/// A fixed Float32Array for native Web APIs. The result is an ordinary JS view
+/// whose backing store is GC-owned and therefore stays writable from script.
+priv const FLOAT32_KIND: u32 = 10
+
+pub fn Runtime.new_float32_array(mut rt: Runtime, length: u32) -> Value fails { Throw } {
+    typed_alloc(mut rt, rt.proto(P_INT8_ARRAY + FLOAT32_KIND), FLOAT32_KIND, length.to_u64())?
+}
+
+/// Check a channel before acquiring a multi-channel buffer without
+/// running user code or throwing for a detached view.
+pub fn Runtime.has_float32_samples(rt: Runtime, v: Value) -> bool {
+    rt.class_of(v) == CLASS_TYPED_ARRAY && rt.hidden(v, 3).ix() == FLOAT32_KIND && view_span(rt, v).is_some()
+}
+
+/// Copy or mix a bounded span without allocating property names or invoking
+/// user code. Resolve the views here so offsets and detached buffers are checked.
+pub fn Runtime.float32_samples(mut rt: Runtime, dst: Value, start: u32, src: Value, offset: u32, count: u32, mix: bool, gain: f32) fails { Throw } {
+    if rt.class_of(src) != CLASS_TYPED_ARRAY || rt.hidden(src, 3).ix() != FLOAT32_KIND ||
+        rt.class_of(dst) != CLASS_TYPED_ARRAY || rt.hidden(dst, 3).ix() != FLOAT32_KIND {
+        fail rt.type_error("Expected a Float32Array")
+    }
+    let .Some(s) = view_span(rt, src) else { fail rt.type_error("Detached input") }
+    let .Some(d) = view_span(rt, dst) else { fail rt.type_error("Detached output") }
+    let from = offset.to_u64() * 4
+    let to = start.to_u64() * 4
+    if from >= s.bytes || to >= d.bytes { return }
+    let n = std.num.min(count.to_u64(), std.num.min(s.bytes - from, d.bytes - to) / 4)
+    let backwards = s.index == d.index && d.off + to > s.off + from
+    for j in 0..n {
+        if j % 4096 == 0 { rt.poll()? }
+        let i = if backwards { n-1-j } else { j }
+        let bits = read_bits(rt, s, from + 4*i, 4, true)
+        let result = bits
+        if mix {
+            let sample = std.f32.from_bits(bits.to_u32())
+            let old = std.f32.from_bits(read_bits(rt, d, to + 4*i, 4, true).to_u32())
+            result = (old + sample * gain).to_bits().to_u64()
+        }
+        write_bits(mut rt, d, to + 4*i, 4, true, result)
+    }
+}

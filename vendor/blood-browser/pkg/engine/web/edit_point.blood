@@ -1,0 +1,235 @@
+/// From a point on the screen to a place in text, and what presses and drags of the mouse select.
+namespace web
+
+/// The place in the text of `n` nearest to a point of the viewport.
+priv fn place_at(mut h: Host, n: base.NodeId, p: base.Point) -> Option<Bound> {
+    h.ensure_layout()
+    let editable = ElementContentEditable_is_content_editable(h.doc, n)
+    let best: f32 = 1.0e30
+    let found: Option<(u32, u64, base.Rect)> = .None
+    let t: view layout.Tree = h.view.tree
+    for i in 0u32..t.boxes.len().to_u32() {
+        if t.boxes[i].lines_from == t.boxes[i].lines_to { continue }
+        let m = box_matrix(h, i, layout.NONE)
+        for l in t.boxes[i].lines_from..t.boxes[i].lines_to {
+            let line = t.lines[l]
+            let row = map_bounds(m, base.Rect { x: line.x, y: line.y, w: line.w, h: line.h })
+            for j in line.from..line.to {
+                let f = t.frags[j]
+                let node = t.boxes[f.box].node
+                if !(t.boxes[f.box].kind is .Text) || node.is_none() || !h.doc.is_inclusive_ancestor(n, node) { continue }
+                // Text painted by a non-editable descendant, such as a placeholder,
+                // isn't a valid insertion point inside the editing host.
+                if editable && !ElementContentEditable_is_content_editable(h.doc, node) { continue }
+                let r = map_bounds(m, base.Rect { x: f.x, y: f.y, w: f.w, h: f.h })
+                let dy = if p.y < row.y { row.y - p.y } else if p.y >= row.bottom() { p.y - row.bottom() + 0.01 } else { 0.0 }
+                let dx = if p.x < r.x { r.x - p.x } else if p.x > r.right() { p.x - r.right() } else { 0.0 }
+                let score = dy * 4096.0 + dx
+                if score < best { best = score; found = .Some((f.box, j.to_u64(), r)) }
+            }
+        }
+    }
+    let .Some((bx, j, r)) = found else { return .None }
+    let f = t.frags[j]
+    let from = f.text_from.to_u64()
+    let to = f.text_to.to_u64()
+    let byte = if p.x >= r.right() { to } else { from }
+    if p.x > r.x && p.x < r.right() && f.run < t.runs.len() {
+        let run: view fonts.Run = t.runs[f.run]
+        let x = r.x
+        byte = to
+        for i in 0..run.glyphs.len() {
+            let w = run.glyphs[i].advance
+            if p.x < x + w * 0.5 { byte = from + run.glyphs[i].cluster.to_u64(); break }
+            x += w
+        }
+    }
+    let node = t.boxes[bx].node
+    let at = written_at(text_steps(h, bx), byte.to_u32())
+    let text: view str = h.doc.at(node).text
+    .Some(Bound { node, at: units(text[..text.floor_char_boundary(at.to_u64())]) })
+}
+
+/// The unit of a control's text at a point of the viewport.
+priv fn field_place(mut rt: js.Runtime, n: base.NodeId, p: base.Point) -> u32 {
+    if html_tag(rt.host.doc, n) == "input" {
+        let b = fresh_box(mut rt.host, n)
+        if b == layout.NONE { return 0 }
+        let r = bounding_rect(mut rt.host, n)
+        let bx: view layout.LBox = rt.host.view.tree.boxes[b]
+        let x = p.x - r.x - bx.padding.l - bx.border.l + bx.scroll_x
+        return input_line(mut rt.host, n, .Some(x))
+    }
+    let b = fresh_box(mut rt.host, n)
+    if b == layout.NONE { return 0 }
+    let r = bounding_rect(mut rt.host, n)
+    let bx = rt.host.view.tree.boxes[b]
+    let style = bx.style
+    if style >= rt.host.view.styles.pool.len() { return 0 }
+    let text = rt.host.view.styles.pool[style].text
+    if text >= rt.host.view.styles.texts.len() { return 0 }
+    let value = edit_value(rt, n)
+    let x = p.x - r.x - bx.padding.l - bx.border.l + bx.scroll_x
+    let y = p.y - r.y - bx.padding.t - bx.border.t + bx.scroll_y
+    let width = r.w - bx.padding.l - bx.padding.r - bx.border.l - bx.border.r
+    let wrap = lower(ha(rt.host.doc, n, "wrap")) != "off"
+    let ts = rt.host.view.styles.texts[text].clone()
+    let at = paint.editor_place(mut rt.host.db, ts, value, width, wrap, x, y)
+    html_units(value[..value.floor_char_boundary(at)])
+}
+
+/// A flex or grid item has its own paragraph. Bare text in an inline
+/// container still belongs to the surrounding paragraph.
+priv fn click_paragraph(h: Host, n: base.NodeId, block: base.NodeId) -> base.NodeId {
+    let at = n
+    while at.is_some() && at != block {
+        let parent = h.doc.at(at).parent
+        if parent.is_none() { break }
+        let style = style_of(h, parent)
+        if style < h.view.styles.pool.len() {
+            let display = h.view.styles.pool[style].display
+            if h.doc.at(at).kind is .Element && display is .InlineFlex | .InlineGrid | .Flex | .Grid { return at }
+            if display is .Flex | .Grid { return parent }
+        }
+        at = parent
+    }
+    block
+}
+
+/// What a press of the main button selects: a caret, a word for the second press in a row, everything
+/// or a paragraph for the third.
+priv fn press_select(mut rt: js.Runtime, n: base.NodeId, p: Pointer) {
+    rt.host.events.input.press = .None
+    rt.host.events.input.styles.clear()
+    if !connected(rt.host.doc, n) { return }
+    if is_slider(rt.host.doc, n) {
+        slide(mut rt, n, p.at)
+        rt.host.events.input.press = .Some((Bound { node: n }, Bound { node: n }))
+        return
+    }
+    if is_field(rt.host.doc, n) {
+        if input_focused(rt.host) != n || (html_tag(rt.host.doc, n) == "input" && !input_scrolls(rt.host.doc, n) && input_type(rt.host.doc, n) != "number") { return }
+        let at = field_place(mut rt, n, p.at)
+        let c = field_spots(edit_value(rt, n), n)
+        let k = caret_index(rt.host.doc, c, Bound { node: n, at })
+        let (a, b) = press_span(c, k, p.count, html_tag(rt.host.doc, n) == "input")
+        let i = field_ix(mut rt.host, n)
+        let from = if p.shift { std.num.min(rt.host.html_api.data[i].start, rt.host.html_api.data[i].end) } else { caret_place(c, a).at }
+        edit_set(mut rt.host, n, from, caret_place(c, b).at)
+        rt.host.events.input.press = .Some((Bound { node: n, at: from }, Bound { node: n, at: caret_place(c, b).at }))
+        if p.count == 2 && from != caret_place(c, b).at {
+            let target = node_target(rt.host.doc, n)
+            let _ = fire_event(mut rt, target, "select", true, false, false)
+        }
+        return
+    }
+    if html_tag(rt.host.doc, n) is "button" | "select" | "img" | "video" | "canvas" | "iframe" { return }
+    let top = editing_host(rt.host.doc, n)
+    let .Some(at) = place_at(mut rt.host, n, p.at) else {
+        let b = if top.is_some() { first_place(rt.host.doc, top) } else { Bound { node: n } }
+        if !p.shift { select_between(mut rt, b, b) }
+        return
+    }
+    if p.shift && rt.host.dom.selection.range.is_some() {
+        let a = raw_anchor(rt)
+        select_between(mut rt, a, at)
+        rt.host.events.input.press = .Some((a, a))
+        return
+    }
+    if p.count < 2 {
+        select_between(mut rt, at, at)
+        rt.host.events.input.press = .Some((at, at))
+        return
+    }
+    let block = block_of(rt.host.doc, at.node, if top.is_some() { top } else { rt.host.doc.root })
+    let paragraph = if p.count >= 3 && top.is_some() { click_paragraph(rt.host, at.node, block) } else { block }
+    let c = caret_spots(mut rt.host, paragraph)
+    let k = caret_index(rt.host.doc, c, at)
+    let (a, b) = press_span(c, k, p.count, false)
+    let from = if a < c.list.len() { c.list[a].at } else { c.tail }
+    let to = caret_place(c, b)
+    // Include the paragraph break up to, but not into, the following text.
+    if paragraph != block && b == c.list.len() {
+        let next = rt.host.doc.next_skipping(paragraph, block)
+        if next.is_some() && (text_node(rt.host.doc, next) || (rt.host.doc.at(next).kind is .Element && !edit_atomic(rt.host.doc, next))) {
+            if css_box(rt.host, next) != layout.NONE { to = Bound { node: next } }
+        }
+    }
+    select_between(mut rt, from, to)
+    rt.host.events.input.press = .Some((from, to))
+}
+
+priv fn raw_anchor(rt: js.Runtime) -> Bound {
+    let r = range_at(rt, rt.host.dom.selection.range)
+    if rt.host.dom.selection.backwards { r.end } else { r.start }
+}
+
+/// The positions a press of this count at `k` selects.
+priv fn press_span(c: Spots, k: u64, count: i32, whole: bool) -> (u64, u64) {
+    if count < 2 { return (k, k) }
+    if count > 2 {
+        if whole { return (0, c.list.len()) }
+        let a = k
+        let b = k
+        while a > 0 && c.list[a - 1].ch != '\n' { a -= 1 }
+        while b < c.list.len() && c.list[b].ch != '\n' { b += 1 }
+        return (a, b)
+    }
+    // The word under the point, or before it at the end of a line.
+    let i = if k < c.list.len() && c.list[k].ch != '\n' { k } else if k > 0 { k - 1 } else { return (k, k) }
+    if c.list[i].ch == '\n' { return (k, k) }
+    let class = letter_class(c.list[i].ch)
+    if class != 1 && k > 0 && i == k && letter_class(c.list[k - 1].ch) == 1 { i = k - 1; class = 1 }
+    let a = i
+    let b = i + 1
+    while a > 0 && c.list[a - 1].ch != '\n' && letter_class(c.list[a - 1].ch) == class { a -= 1 }
+    while b < c.list.len() && c.list[b].ch != '\n' && letter_class(c.list[b].ch) == class { b += 1 }
+    (a, b)
+}
+
+priv fn is_slider(d: dom.Document, n: base.NodeId) -> bool { html_tag(d, n) == "input" && input_type(d, n) == "range" }
+
+/// Take the thumb of an `<input type=range>` to a point.
+priv fn slide(mut rt: js.Runtime, n: base.NodeId, p: base.Point) {
+    if control_disabled(rt.host.doc, n) { return }
+    let r = bounding_rect(mut rt.host, n)
+    let lo = input_parse("range", ha(rt.host.doc, n, "min"))
+    let hi = input_parse("range", ha(rt.host.doc, n, "max"))
+    if !lo.is_finite() { lo = 0.0 }
+    if !hi.is_finite() { hi = 100.0 }
+    // The middle of the thumb, 16 pixels wide, goes from one end to the other.
+    let way = r.w.to_f64() - 16.0
+    if hi <= lo || way <= 0.0 { return }
+    let part = std.f64.max(0.0, std.f64.min(1.0, (p.x - r.x).to_f64() / way - 8.0 / way))
+    if css.computed_text(rt.host.view.styles, n, .None, "direction") == "rtl" { part = 1.0 - part }
+    let x = lo + part * (hi - lo)
+    let step = input_step(rt.host.doc, n, "range")
+    if step > 0.0 {
+        let origin = step_origin(rt.host.doc, n, "range")
+        x = decimal_step(origin + ((x - origin) / step).round() * step, origin, step)
+        if x > hi { x -= step }
+        if x < lo { x += step }
+    }
+    let old = HTMLInputElement_value(rt, n)
+    HTMLInputElement_set_value_as_number(mut rt, n, x) catch { js.Throw { .. } => return }
+    if HTMLInputElement_value(rt, n) == old { return }
+    rt.host.events.input.edited = n
+    let _ = fire_event(mut rt, node_target(rt.host.doc, n), "input", true, false, true)
+}
+
+/// The pointer moves with its button held after a press that selected `span`.
+priv fn drag_select(mut rt: js.Runtime, span: (Bound, Bound), p: base.Point) {
+    let n = span.0.node
+    if !connected(rt.host.doc, n) { return }
+    if is_slider(rt.host.doc, n) { slide(mut rt, n, p); return }
+    if is_field(rt.host.doc, n) {
+        let at = field_place(mut rt, n, p)
+        edit_set(mut rt.host, n, if at < span.0.at { span.1.at } else { span.0.at }, if at >= span.0.at && at < span.1.at { span.1.at } else { at })
+        return
+    }
+    let top = editing_host(rt.host.doc, n)
+    let .Some(at) = place_at(mut rt.host, if top.is_some() { top } else { rt.host.doc.root }, p) else { return }
+    if compare_bounds(rt.host.doc, at, span.0) < 0 { select_between(mut rt, span.1, at) }
+    else if compare_bounds(rt.host.doc, at, span.1) < 0 { select_between(mut rt, span.0, span.1) }
+    else { select_between(mut rt, span.0, at) }
+}

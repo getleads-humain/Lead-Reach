@@ -1,0 +1,192 @@
+namespace js.parse
+
+priv fn script(text: str) -> js.ast.Program fails { js.ast.SyntaxError } {
+    parse(text, js.ast.Goal.Script, Options {})?
+}
+
+priv fn rejects(text: str) -> bool { (try script(text)).is_err() }
+
+test "hoists functions, captures lexicals and records TDZ" {
+    let a = script("f(); let x = 1; function f(){return () => x}")?
+    assert a.funcs.len() == 3
+    assert a.list(a.body).len() == 3
+    assert a.list(a.scopes[0].hoisted).len() == 1
+    assert a.refs[0].binding == a.refs[2].binding
+    assert a.refs[3].tdz
+    assert a.bindings[a.refs[3].binding.to_u64()].captured
+}
+
+test "ordinary statements, patterns, templates and ASI" {
+    let p = script("async function f(a, {x=2}){outer:for(let i=0;i<a;i++){if (x) continue outer; else break} try {return await /a/.test(x)} catch(e){throw e} finally {debugger}}")?
+    assert p.funcs[1].arity == 2
+    assert p.funcs[1].is_async
+    let a = script("var g = ({a},...rest)=>a + rest[0]; function h(){return\n1}")?
+    assert a.funcs[1].arity == 1
+    assert a.nodes[a.list(a.funcs[2].body)[0].to_u64()].a == NIL
+    assert rejects("throw\n1")
+    assert rejects("function f(x,x){'use strict'}")
+    assert rejects("const x;")
+    assert rejects("a: {continue a}")
+    assert rejects("let x; {var x}")
+}
+
+test "class members and private scopes" {
+    let p = script("class A extends B { #x; constructor(){super()} get x(){return this.#x} static {this.y = 1} }")?
+    assert p.classes[0].member_count == 3
+    assert p.funcs[p.classes[0].constructor.to_u64()].kind == js.ast.FuncKind.DerivedConstructor
+    assert p.bindings[p.members[0].binding.to_u64()].captured
+    assert rejects("class A { #x; static #x; }")
+    assert rejects("obj.#y")
+    assert rejects("class A { x = arguments }")
+    assert rejects("/a/uv")
+}
+
+test "module tables, attributes, and top-level await" {
+    let p = parse("import {x as y} from 'm' with {b:'1',a:'2'}; export * from 'm' with {a:'2',b:'1'}; export {y}; export const {z}=await import('z'); export default z", js.ast.Goal.Module, Options {})?
+    assert p.has_top_await
+    assert p.requests.len() == 1
+    assert p.exports.len() == 4
+    assert p.exports[1].module == 0
+    assert p.exports[2].binding != NIL
+}
+
+test "lookahead and ASI across Unicode separators" {
+    let a = script("function f(){ return x } if(false) let\nx=1; class A{ get\n*g(){} static { arguments: ; } }")?
+    assert a.members.len() == 3
+    assert rejects("while(1) L: function f(){}")
+    assert rejects("switch(x){case 1: using r = f()}")
+    assert rejects("var aⸯ")
+    let b = script(r"var \u2118a\u0300; async function f(){for await(async of xs);}")?
+    assert b.funcs[1].is_async
+    assert rejects("/(/")
+}
+
+test "module import phases and attribute newlines" {
+    let p = parse("import source from from 'x'; import defer * as y from 'x'; import 'x'\nwith {}; import.source('x'); import.defer('x')", js.ast.Goal.Module, Options {})?
+    assert p.requests.len() == 3
+    assert p.requests[0].phase == js.ast.F_SOURCE
+    assert p.requests[1].phase == js.ast.F_DEFER
+    assert rejects("new import.defer('x')")
+}
+
+test "default parameter references precede body bindings" {
+    let a = script("let f = function g(x = g, y = arguments) {var g; let arguments; return g}")?
+    assert a.bindings[a.refs[2].binding.to_u64()].kind == js.ast.BindKind.FunctionName
+    assert a.bindings[a.refs[4].binding.to_u64()].kind == js.ast.BindKind.Arguments
+    assert a.refs[7].binding == a.refs[5].binding
+    assert a.refs[2].binding != a.refs[5].binding
+    let b = script("function f(x = () => y) { var y = 1; return x }")?
+    assert b.funcs[1].scope != b.funcs[1].body_scope
+    assert b.refs[2].binding == NIL
+    assert rejects("function f(x) {{var x; let x}}")
+    assert rejects("function f() {} {var f; const f = 1}")
+}
+
+test "arrow parameter captures, eval and with" {
+    let a = script("function f(){this; return (x=this)=>x}")?
+    assert a.refs[1].binding == a.refs[3].binding
+    assert a.bindings[a.refs[1].binding.to_u64()].captured
+    let b = script("let y; function f(){(x=eval(''))=>x; return y}")?
+    assert b.refs[b.refs.len()-1].binding == 0
+    assert b.bindings[0].captured
+    let c = script("function h(){with (obj) return this.x + y}")?
+    assert !c.refs[2].dynamic
+    assert c.refs[3].dynamic
+    let d = script("const f = (a=async()=>await g())=>a; function await(){'use strict'}")?
+    assert d.funcs.len() == 4
+    let opts = Options { direct: true, private_names: ["#x"] }
+    let e = parse("obj.#x", js.ast.Goal.Eval, move opts)?
+    assert e.refs[1].binding == NIL
+    assert (try parse("obj.#y", js.ast.Goal.Eval, Options { direct: true })).is_err()
+}
+
+test "catch, hoisting, and annex B" {
+    let a = script("try {} catch(x) { var x = 1 } x;")?
+    assert a.refs[0].binding == a.refs[1].binding
+    assert a.refs[0].binding != a.refs[2].binding
+    let b = script("{function f() { return f }} f();")?
+    let inner = b.nodes[b.list(b.nodes[b.list(b.body)[0].to_u64()].a)[0].to_u64()]
+    assert inner.c != NIL
+    assert b.refs[inner.c.to_u64()].binding == b.refs[2].binding
+    assert b.refs[1].binding == b.refs[inner.b.to_u64()].binding
+    assert b.refs[1].binding != b.refs[2].binding
+    let c = script("function f(){return f}")?
+    assert c.refs[0].binding == c.refs[1].binding
+}
+
+test "FunctionBody is the text inside a function" {
+    let a = parse("return () => this || new.target || arguments", js.ast.Goal.FunctionBody, Options {})?
+    assert a.funcs[0].uses_this && a.funcs[0].uses_arguments
+    assert a.nodes[a.list(a.body)[0].to_u64()].op == js.ast.Op.Return
+    assert rejects("return x")
+    assert rejects("class C extends B { constructor(){new super()} }")
+    let b = script("async () => 1")?
+    assert b.refs.is_empty()
+}
+
+test "operators, raw and cooked templates, numeric forms, and source positions" {
+    let a = script(r"#!js
+<!-- comment
+let v = 0xff_ffn; tag`\u{ZZ}${1.25e2}ok`; a / b / c; x ??= obj?.x")?
+    assert a.nums[0] == 125.0
+    let list = a.list(a.body)
+    assert list.len() == 4
+    let tag = a.nodes[a.nodes[list[1].to_u64()].a.to_u64()]
+    let tpl = a.nodes[tag.b.to_u64()]
+    assert a.list(tpl.a)[0] == NIL
+    assert a.str(a.list(tpl.b)[0]).eq(r"\u{ZZ}")
+    let div = a.nodes[a.nodes[list[2].to_u64()].a.to_u64()]
+    assert div.op == js.ast.Op.Binary
+    assert a.nodes[div.a.to_u64()].op == js.ast.Op.Binary
+    assert a.text()[div.pos.to_u64()] == '/'
+    assert a.nodes[a.nodes[list[3].to_u64()].a.to_u64()].op == js.ast.Op.AssignCoalesce
+    assert rejects("x && y ?? z")
+    assert rejects("new x?.y")
+    assert rejects("x?.y = 1")
+    assert rejects("let x = 1__2")
+    assert rejects("let a = 0x_10")
+    assert rejects("`\\8`")
+}
+
+test "compact nodes and resolved stores" {
+    assert std.mem.size_of<js.ast.Node>() == 20
+    let a = script("let x; function f(){x ||= 2;}")?
+    assert a.bindings[0].assigned
+    assert a.bindings[0].captured
+    assert !a.refs[0].tdz
+    assert a.refs[2].tdz
+    assert a.refs[2].write
+}
+
+test "increasing precedence nested in parentheses counts toward the stack limit" {
+    let source = ""
+    for i in 0..2000 { source.push("1||1&&1|1^1&1==1<1<<1+1*1**(") }
+    source.push("1")
+    for i in 0..2000 { source.push(")") }
+    let diagnostic = try {
+        let _ = script(source)?
+        ""
+    } catch { js.ast.SyntaxError { message, .. } => message.clone() }
+    assert diagnostic == "Source is nested too deeply"
+}
+
+test "the table of names every parser starts with is what hashing them gives" {
+    let n = names_new(0)
+    let text: Vec<u8> = std.slice.to_vec(SEEDS)
+    for i in 0..8 { text.push(0) }
+    let from: u64 = 0
+    let count: u64 = 0
+    for i in 0..SEEDS.len() {
+        if text[i] != '\n' { continue }
+        assert names_put(mut n, [], text, IN_EXTRA, from, i - from).to_u64() == count
+        assert n.info[count].word == SEED_WORD[count] && n.strs[count].from == SEED_FROM[count] | IN_EXTRA && n.strs[count].len == SEED_LEN[count]
+        assert n.slots.any({ x => x == ((slot_tag(SEED_HASH[count], SEED_LEN[count].to_u64()) << 32) | (count + 1)) })
+        let at = SEED_HASH[count] & n.mask
+        while n.slots[at] & 0xFFFF_FFFF != count + 1 { assert n.slots[at] != 0; at = (at + 1) & n.mask }
+        from = i + 1
+        count += 1
+    }
+    assert count == SEED_HASH.len()
+    let seeded = names_seeded(0)
+    assert seeded.slots.eq(n.slots) && seeded.strs.len() == n.strs.len() && seeded.info.len() == n.info.len()
+}

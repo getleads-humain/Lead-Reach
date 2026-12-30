@@ -1,0 +1,166 @@
+namespace print
+
+priv enum Part { Text(str), Page, Pages }
+
+/// One @page margin-box declaration block, parsed once for the job.
+/// Slots 0–5 are the top and bottom rows, 6–11 the left and right
+/// columns, and 12–15 the four corners in row-major order.
+pub struct MarginRule {
+    priv slot: u64
+    priv selector: u8
+    priv parts: Option<Vec<Part>> = .None
+    priv color: Option<base.Color> = .None
+    priv size: Option<f32> = .None
+    priv important: u8 = 0
+}
+
+priv fn margin_content(value: str) -> Option<Vec<Part>> {
+    if value.is_empty() || value.len() > 2048 { return .None }
+    let s = css.tokenize(value)
+    let end = s.toks.len().to_u32()-1
+    let out: Vec<Part> = []
+    let i: u32 = 0
+    while i < end {
+        let start = i
+        i = css.skip_one(s,i,end)
+        match s.toks[start].kind {
+            .Ws => continue
+            .Ident => {
+                if std.text.ascii_lower_str(css.tok_text(s,start)) is "none" | "normal" { return .Some([]) }
+                return .None
+            }
+            .Str => out.push(.Text(css.tok_text(s,start)))
+            .Func => {
+                if !std.text.eq_ignore_ascii_case(css.tok_text(s,start),"counter") { return .None }
+                let name = ""
+                for j in start+1..i {
+                    if s.toks[j].kind is .Ws | .RPar { continue }
+                    if !name.is_empty() || !(s.toks[j].kind is .Ident) { return .None }
+                    name = css.tok_text(s,j)
+                }
+                if name == "page" { out.push(.Page) }
+                else if name == "pages" { out.push(.Pages) }
+                else { return .None }
+            }
+            _ => return .None
+        }
+        if out.len() > 64 { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn margin_rule(s: css.Src, start: u32, brace: u32, end: u32, selector: u8, mut boxes: Vec<MarginRule>) {
+    if boxes.len() >= 256 || !(s.toks[start].kind is .At) { return }
+    let slot: u64 = match std.text.ascii_lower_str(css.tok_text(s,start)) {
+        "top-left" => 0, "top-center" => 1, "top-right" => 2
+        "bottom-left" => 3, "bottom-center" => 4, "bottom-right" => 5
+        "left-top" => 6, "left-middle" => 7, "left-bottom" => 8
+        "right-top" => 9, "right-middle" => 10, "right-bottom" => 11
+        "top-left-corner" => 12, "top-right-corner" => 13
+        "bottom-left-corner" => 14, "bottom-right-corner" => 15
+        _ => return
+    }
+    let from = s.toks[brace].to
+    let to = s.toks[end].from
+    if to <= from || to-from > 8192 { return }
+    let block = css.parse_declarations(s.text[from..to])
+    let rule = MarginRule { slot,selector }
+    rule.parts = margin_content(block.get_property_value("content"))
+    if css.parse_value(css.prop.COLOR,block.get_property_value("color")) is .Some(v) {
+        if css.try_paint(v,css.ColorCtx {}) is .Some(p) { rule.color = .Some(p.c) }
+    }
+    if length(std.text.ascii_lower_str(block.get_property_value("font-size")),12.0) is .Some(size) {
+        rule.size = .Some(std.num.min(size,512.0))
+    }
+    if !block.get_property_priority("content").is_empty() { rule.important |= 1 }
+    if !block.get_property_priority("color").is_empty() { rule.important |= 2 }
+    if !block.get_property_priority("font-size").is_empty() { rule.important |= 4 }
+    boxes.push(move rule)
+}
+
+@derive(Copy)
+priv struct MarginStyle {
+    content: u64 = std.u64.MAX
+    color: base.Color = base.BLACK
+    size: f32 = 12.0
+    rank: [u8;3] = [0;3]
+}
+
+priv fn margin_styles(rules: [MarginRule], page: u64) -> [MarginStyle;16] {
+    let out = [MarginStyle {};16]
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if (r.selector == 1 && page%2 == 1) || (r.selector == 2 && page%2 == 0) || (r.selector == 3 && page != 1) { continue }
+        let m = out[r.slot]
+        let specificity: u8 = if r.selector == 3 { 2 } else if r.selector == 0 { 0 } else { 1 }
+        for j in 0u64..3 {
+            let priority = specificity + (if r.important & (1u8 << j.to_u8()) != 0 { 4 } else { 0 })
+            if priority < m.rank[j] { continue }
+            if j == 0 && r.parts.is_some() { m.content = i }
+            else if j == 1 && r.color is .Some(c) { m.color = c }
+            else if j == 2 && r.size is .Some(size) { m.size = size }
+            else { continue }
+            m.rank[j] = priority
+        }
+        out[r.slot] = m
+    }
+    out
+}
+
+priv fn margin_text(rules: [MarginRule], id: u64, page: u64, total: u64) -> str {
+    if id >= rules.len() { return "" }
+    let .Some(parts) = rules[id].parts else { return "" }
+    let text = ""
+    for part in parts {
+        match part {
+            .Page => std.text.push_u64(mut text,page)
+            .Pages => std.text.push_u64(mut text,total)
+            .Text(t) => text.push(t)
+        }
+    }
+    text
+}
+
+/// Horizontal labels align along each margin's long axis. Corner
+/// labels meet the adjoining header/footer at the content edge.
+priv fn margin_region(p:Paper,i:u64) -> base.Rect {
+    let m = p.margin
+    if i < 6 {
+        let top = i < 3
+        return base.Rect { x:m.l,y:if top { 0.0 } else { p.h-m.b },w:p.w-m.l-m.r,h:if top { m.t } else { m.b } }
+    }
+    let left = if i < 12 { i < 9 } else { i%2 == 0 }
+    let x = if left { 0.0 } else { p.w-m.r }
+    let w = if left { m.l } else { m.r }
+    if i < 12 { return base.Rect { x,y:m.t,w,h:p.h-m.t-m.b } }
+    let top = i < 14
+    base.Rect { x,y:if top { 0.0 } else { p.h-m.b },w,h:if top { m.t } else { m.b } }
+}
+
+priv fn margin_position(r:base.Rect,i:u64,width:f32,ascent:f32,descent:f32) -> base.Point {
+    let across:f32 = if i < 6 { (i%3).to_f32()*0.5 } else if i < 12 { 0.5 } else if i%2 == 0 { 1.0 } else { 0.0 }
+    let down:f32 = if i >= 6 && i < 12 { (i%3).to_f32()*0.5 } else { 0.5 }
+    base.Point { x:r.x+(r.w-width)*across,y:r.y+ascent+(r.h-ascent-descent)*down }
+}
+
+/// The same physical coordinate space as command-line headers and
+/// footers, independent of content scale. Clip long labels to the margin.
+priv fn margin_boxes(mut p: Pdf, mut s: str, mut db: fonts.FontDb, o: Options, page: u64, total: u64) {
+    let paper = o.paper
+    let styles = margin_styles(o.boxes,page)
+    let face = db.select(fonts.Query { families:["sans-serif"] },'0')
+    for i in 0u64..styles.len() {
+        let m = styles[i]
+        if m.size <= 0.0 || m.content == std.u64.MAX { continue }
+        let clip = margin_region(paper,i)
+        if clip.is_empty() { continue }
+        let text = margin_text(o.boxes,m.content,page,total)
+        if text.is_empty() { continue }
+        let run = db.shape(text,face,fonts.ShapeOptions { size:m.size })
+        let fm = db.metrics(face,m.size)
+        let pos = margin_position(clip,i,run.width,fm.ascent,fm.descent)
+        s.push("q 0.75 0 0 -0.75 0 ${num(paper.h*0.75)} cm\n${rect(clip)}W n\n")
+        show_run(mut p,mut s,mut db,run,text,pos.x,pos.y,m.color)
+        s.push("Q\n")
+    }
+}

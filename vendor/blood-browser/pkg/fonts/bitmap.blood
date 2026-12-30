@@ -1,0 +1,116 @@
+/// Embedded PNG strikes. Coordinates give the top-left in strike pixels relative to
+/// the baseline origin, y up. Scale by requested size / ppem before drawing.
+namespace fonts
+
+pub struct GlyphBitmap {
+    pub png: Vec<u8>
+    pub ppem: u32
+    pub left: i32
+    pub top: i32
+}
+
+/// Prefer the smallest strike at least as large as the requested size, else the largest.
+pub fn FontDb.bitmap(mut db: FontDb, id: FaceId, glyph: u32, size: f32) -> Option<GlyphBitmap> {
+    if !db_ready(mut db, id) { return .None }
+    let face = db.faces[id.ix]
+    let f = face.font
+    if glyph >= f.n_glyphs { return .None }
+    let d = db.files[face.file].data.view_of()
+    let want = size * face.size_adjust
+    let best: u32 = 0
+    let record: u64 = 0
+    let t = f.tabs.cblc
+    if has(t) && has(f.tabs.cbdt) {
+        for i in 0..std.num.min(off32(d, t.at + 4), 1024) {
+            let r = t.at + 8 + i * 48
+            if r + 48 > t.at + t.len { break }
+            let px = rd8(d, r + 45)
+            if glyph >= rd16(d, r + 40) && glyph <= rd16(d, r + 42) && better_strike(px, best, want) {
+                best = px
+                record = r
+            }
+        }
+        if best != 0 { return cbdt_png(d, f, record, glyph, best) }
+    }
+    let sb = f.tabs.sbix
+    if !has(sb) { return .None }
+    for i in 0..std.num.min(off32(d, sb.at + 4), 1024) {
+        let r = sb.at + off32(d, sb.at + 8 + 4 * i)
+        let px = rd16(d, r)
+        if better_strike(px, best, want) { best = px; record = r }
+    }
+    if best == 0 { return .None }
+    let g = glyph
+    for _ in 0..8 {
+        if g >= f.n_glyphs { return .None }
+        let p = record + 4 + 4 * g.to_u64()
+        let a = record + off32(d, p)
+        let b = record + off32(d, p + 4)
+        if b < a + 8 || b > sb.at + sb.len { return .None }
+        let kind = rd32(d, a + 4)
+        if kind == tag4("dupe") { g = rd16(d, a + 8); continue }
+        if kind != tag4("png ") { return .None }
+        let h = std.num.min(rd32(d, a + 28), 65535)
+        return strike_png(d, a + 8, b, best, rdi16(d, a), rdi16(d, a + 2) + h.to_i32())
+    }
+    .None
+}
+
+priv fn better_strike(x: u32, old: u32, want: f32) -> bool {
+    x > 0 && (old == 0 || (old.to_f32() < want && x > old) || (x.to_f32() >= want && x < old))
+}
+
+priv fn strike_png(d: [u8], a: u64, b: u64, ppem: u32, left: i32, top: i32) -> Option<GlyphBitmap> {
+    if b < a + 24 || b > d.len() || b - a > 16777216 || rd32(d, a) != 0x89504E47 || rd32(d, a + 4) != 0x0D0A1A0A { return .None }
+    let v = std.bytes.Bytes.new()
+    v.push_bytes(d[a..b])
+    .Some(GlyphBitmap { png: v.into_vec(), ppem, left, top })
+}
+
+priv fn cbdt_png(d: [u8], f: Font, strike: u64, glyph: u32, ppem: u32) -> Option<GlyphBitmap> {
+    let t = f.tabs.cbdt
+    let index = f.tabs.cblc.at + off32(d, strike)
+    for i in 0..std.num.min(off32(d, strike + 8), 65536) {
+        let r = index + 8 * i
+        let first = rd16(d, r)
+        if glyph < first || glyph > rd16(d, r + 2) { continue }
+        let ix = index + off32(d, r + 4)
+        let kind = rd16(d, ix)
+        let fmt = rd16(d, ix + 2)
+        let start = t.at + off32(d, ix + 4)
+        let p = ix + 8
+        let j = (glyph - first).to_u64()
+        let a: u64 = 0
+        let b: u64 = 0
+        if kind == 1 {
+            a = off32(d, p + j * 4)
+            b = off32(d, p + j * 4 + 4)
+        } else if kind == 3 {
+            a = off16(d, p + j * 2)
+            b = off16(d, p + j * 2 + 2)
+        } else if kind == 2 || kind == 5 || kind == 4 {
+            if kind != 2 {
+                let q = if kind == 4 { p } else { p + 12 }
+                let stride: u64 = if kind == 4 { 4 } else { 2 }
+                let count = std.num.min(off32(d, q), 65536)
+                j = 0
+                while j < count && rd16(d, q + 4 + stride * j) != glyph { j += 1 }
+                if j == count { return .None }
+            }
+            if kind == 4 {
+                a = off16(d, p + 6 + j * 4)
+                b = off16(d, p + 10 + j * 4)
+            } else {
+                a = j * off32(d, p)
+                b = a + off32(d, p)
+            }
+        } else { return .None }
+        if b <= a || start + b > t.at + t.len || fmt < 17 || fmt > 19 { return .None }
+        let metrics = if fmt == 19 { p + 4 } else { start + a }
+        let len_at = start + a + (if fmt == 17 { 5 } else if fmt == 18 { 8 } else { 0 })
+        let end = len_at + 4 + off32(d, len_at)
+        if end > start + b { return .None }
+        return strike_png(d, len_at + 4, end, ppem, rdi8(d, metrics + 2), rdi8(d, metrics + 3))
+    }
+    .None
+}

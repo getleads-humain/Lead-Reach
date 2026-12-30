@@ -1,0 +1,31 @@
+namespace layout
+
+test "a zero first row baseline cannot push a nested table below its own cell" {
+    let p = page()
+    let outer = add(mut p,0,style(.Table))
+    let nested = style(.Table)
+    nested.position = .Relative
+    let inner = add(mut p,outer,move nested)
+    let empty = add(mut p,inner,style(.TableRow))
+    let row = add(mut p,inner,style(.TableRow))
+    let cell = style(.TableCell)
+    cell.width = px(120.0)
+    cell.height = px(90.0)
+    let content = add(mut p,row,move cell)
+    let t = solve(p)
+    assert rect(t,empty).h == 0.0
+    assert rect(t,inner).y == rect(t,outer).y
+    assert rect(t,content).y == 0.0 && rect(t,outer).h == 90.0
+}
+
+test "a row with no baseline-aligned cell still uses the content edge" {
+    let p = page()
+    let root = add(mut p,0,style(.Table))
+    let row = add(mut p,root,style(.TableRow))
+    let box = style(.TableCell)
+    box.vertical_align = .Middle
+    let cell = add(mut p,row,move box)
+    let _ = add(mut p,cell,sized(50.0,30.0))
+    let t = solve(p)
+    assert t.boxes[t.of_node[row]].baseline == 30.0
+}

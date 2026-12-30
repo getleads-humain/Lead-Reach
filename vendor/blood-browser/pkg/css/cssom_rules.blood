@@ -1,0 +1,594 @@
+/// The rules of a sheet as a tree, for `CSSStyleSheet.cssRules`. The cascade works on the flat
+/// `Sheet`; this keeps what scripts see and can write itself back as text.
+namespace css
+
+pub struct RawRule {
+    /// "" for a style rule, "&" for declarations after a nested rule, the frame of `@keyframes` is
+    /// "%"; else the at-rule's name in lower case.
+    pub name: str = ""
+    /// Selector, condition, name list: in the form scripts read.
+    pub prelude: str = ""
+    pub decls: Decls = Decls {}
+    /// Descriptors of `@font-face` and the like, which aren't properties.
+    pub descs: Vec<(str, str)> = []
+    pub kids: Vec<RawRule> = []
+    pub block: bool = true
+}
+pub fn is_group(name: str) -> bool {
+    name == "" || name == "media" || name == "supports" || name == "container" || name == "layer" || name == "scope" || name == "starting-style" || name == "page"
+}
+priv fn has_descs(name: str) -> bool {
+    name == "font-face" || name == "counter-style" || name == "property" || name == "font-palette-values" || name == "view-transition" || name == "position-try"
+}
+pub fn is_margin_box(name: str) -> bool {
+    for side in ["top-", "bottom-", "left-", "right-"] {
+        if !name.starts_with(side) { continue }
+        let rest: view str = name[side.len()..]
+        return rest == "left" || rest == "center" || rest == "right" || rest == "top" || rest == "middle" || rest == "bottom" || rest == "left-corner" || rest == "right-corner"
+    }
+    false
+}
+
+pub fn parse_rules(text: str) -> Vec<RawRule> {
+    let s = tokenize(text)
+    sheet_namespaces(mut s)
+    let out: Vec<RawRule> = []
+    rule_list(s, 0, end_of(s), "", 0, mut out)
+    out
+}
+/// One rule and nothing else, as `insertRule` takes it.
+pub fn parse_rule(text: str, parent: str) -> Option<RawRule> {
+    let s = tokenize(text)
+    sheet_namespaces(mut s)
+    let a: u32 = 0
+    let z = end_of(s)
+    skip_ws(s, mut a, z)
+    z = end_trim(s, a, z)
+    if a >= z { return .None }
+    let e = rule_end(s, a, z)
+    // The end of input closes what is open.
+    if e != z { return .None }
+    let body = a
+    while body < z && !(s.toks[body].kind is .LBrace) { body = skip_one(s, body, z) }
+    if body == z && !(s.toks[a].kind is .At) { return .None }
+    let out: Vec<RawRule> = []
+    rule_list(s, a, z, parent, 0, mut out)
+    if out.len() != 1 || out[0].name == "&" { return .None }
+    (try out.pop()).ok()
+}
+priv fn rule_end(s: Src, start: u32, stop: u32) -> u32 {
+    let i = start
+    while i < stop {
+        if s.toks[i].kind is .Semi { return i + 1 }
+        if s.toks[i].kind is .LBrace { return skip_one(s, i, stop) }
+        i = skip_one(s, i, stop)
+    }
+    stop
+}
+/// Declarations of `start..stop` with no rules among them.
+priv fn descriptors(s: Src, start: u32, stop: u32) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i = start
+    while i < stop {
+        let a = i
+        while i < stop && !(s.toks[i].kind is .Semi) { i = skip_one(s, i, stop) }
+        let z = i
+        i += 1
+        skip_ws(s, mut a, z)
+        if a >= z || !(s.toks[a].kind is .Ident) { continue }
+        let name = to_lower(tok_text(s, a))
+        a += 1
+        skip_ws(s, mut a, z)
+        if a >= z || !(s.toks[a].kind is .Colon) { continue }
+        a += 1
+        skip_ws(s, mut a, z)
+        let value = desc_text(s, a, end_trim(s, a, z))
+        if value == "" { continue }
+        let at: Option<u64> = .None
+        for k in 0..out.len() { if out[k].0 == name { at = .Some(k) } }
+        if at is .Some(k) { out[k] = (move name, move value) } else { out.push((move name, move value)) }
+    }
+    out
+}
+/// Tokens as text, with strings and URLs in double quotes.
+priv fn desc_text(s: Src, a: u32, z: u32) -> str {
+    let out = ""
+    for i in a..z {
+        match s.toks[i].kind {
+            .Ws => { if !(i + 1 < z && s.toks[i + 1].kind is .Comma) { out.push(" ") } }
+            .Comma => {
+                out.push(if i + 1 < z && !(s.toks[i + 1].kind is .Ws) { ", " } else { "," })
+            }
+            .Url => push_url(mut out, tok_text(s, i))
+            .Str => push_quoted(mut out, tok_text(s, i))
+            _ => out.push(span_text(s, i, i + 1))
+        }
+    }
+    out
+}
+
+/// `parent` is the kind of block these rules are in: "" for the sheet, "style", or the at-rule's name.
+priv fn rule_list(s: Src, start: u32, stop: u32, parent: str, depth: u32, mut out: Vec<RawRule>) {
+    if depth > 24 { return }
+    let nested = parent == "style" || parent == "style-group"
+    let scoped = parent == "scope"
+    let late = Decls {}
+    let i = start
+    while i < stop {
+        if s.toks[i].kind is .Ws | .Cdo | .Cdc || parent != "" && s.toks[i].kind is .Semi | .RBrace { i += 1; continue }
+        let a = i
+        let at = s.toks[a].kind is .At
+        let custom = (nested || scoped) && s.toks[a].kind is .Ident && tok_text(s, a).starts_with("--")
+        while i < stop && !((nested || scoped || at) && s.toks[i].kind is .Semi) && (custom || !(s.toks[i].kind is .LBrace)) { i = skip_one(s, i, stop) }
+        let z = i
+        let block = i < stop && s.toks[i].kind is .LBrace
+        let end = z
+        if block {
+            i = skip_one(s, z, stop)
+            end = if s.toks[i - 1].kind is .RBrace && i - 1 > z { i - 1 } else { i }
+        } else if i < stop { i += 1 }
+        if !block && !at {
+            if nested || scoped { if parse_decl(s, a, z) is .Some(d) { let _ = late.add(d, true) } }
+            continue
+        }
+        if !late.items.is_empty() { out.push(RawRule { name: "&", decls: std.mem.take(mut late) }) }
+        if at { at_rule(s, a, z, end, block, parent, depth, mut out) }
+        else {
+            if parent == "keyframes" { continue }
+            let text = selector_text(s, a, z)
+            if nested { text = relative_selector(text) }
+            if !selector_ok(text, nested || scoped, s.prefixes) { continue }
+            let r = RawRule { prelude: move text }
+            style_body(s, z + 1, end, "style", depth, mut r)
+            out.push(move r)
+        }
+    }
+    if !late.items.is_empty() { out.push(RawRule { name: "&", decls: move late }) }
+}
+/// The leading declarations go to the rule itself, the rest are its children.
+priv fn style_body(s: Src, start: u32, end: u32, parent: str, depth: u32, mut r: RawRule) {
+    rule_list(s, start, end, parent, depth + 1, mut r.kids)
+    if !r.kids.is_empty() && r.kids[0].name == "&" && parent == "style" {
+        r.decls = std.mem.take(mut r.kids[0].decls)
+        let _ = try r.kids.remove(0)
+    }
+}
+priv fn selector_ok(text: str, nested: bool, prefixes: Map<str,str>) -> bool {
+    if text == "" { return false }
+    let full = base.own(text)
+    if nested {
+        if full.contains("&") { full = full.replace("&", ":is(x)") }
+        // A relative selector starts with a combinator.
+        let c = full.byte(0)
+        if c == '>' || c == '+' || c == '~' { full = "x $full" }
+        full = full.replace(", >", ", x >").replace(", +", ", x +").replace(", ~", ", x ~")
+    } else if full.contains("&") { full = full.replace("&", ":scope") }
+    let list = selector_with_prefixes(full,prefixes) ?? SelectorList {}
+    !list.items.is_empty()
+}
+priv fn at_rule(s: Src, a: u32, z: u32, end: u32, block: bool, parent: str, depth: u32, mut out: Vec<RawRule>) {
+    let name = to_lower(tok_text(s, a))
+    if name.starts_with("-webkit-keyframes") { name = "keyframes" }
+    let pre = span_text(s, a + 1, z)
+    if name == "starting-style" && !pre.is_empty() { return }
+    let top = parent == ""
+    let r = RawRule { name: name.clone(), block }
+    let nested = parent == "style" || parent == "style-group"
+    if nested && (!block || !(name == "media" || name == "supports" || name == "container" || name == "scope" || name == "starting-style" || name == "layer")) { return }
+    let inner = if name == "scope" || parent == "scope" { "scope" } else if nested { "style-group" } else { "group" }
+    if name == "media" || name == "supports" || name == "container" || name == "scope" || name == "starting-style" {
+        if !block { return }
+        if name == "scope" {
+            let .Some(text) = scope_prelude(pre, nested || parent == "scope", s.prefixes) else { return }
+            r.prelude = move text
+        } else {
+            r.prelude = if name == "media" { media_text(pre) } else { desc_text(s, a + 1, z).trim() }
+        }
+        rule_list(s, z + 1, end, inner, depth + 1, mut r.kids)
+    } else if name == "layer" {
+        let .Some(names) = layer_names(s,a+1,z,block) else { return }
+        r.prelude = std.text.join(names, ", ")
+        if block { rule_list(s, z + 1, end, inner, depth + 1, mut r.kids) }
+    } else if name == "keyframes" {
+        let word = a + 1
+        skip_ws(s, mut word, z)
+        if !block || word >= z || !(s.toks[word].kind is .Ident | .Str) { return }
+        r.prelude = tok_text(s, word)
+        if s.toks[word].kind is .Ident && is_wide(tok_kw(s, word)) || r.prelude == "" || (s.toks[word].kind is .Ident && same_name(r.prelude, "none")) { return }
+        frames(s, z + 1, end, mut r.kids)
+    } else if name == "import" {
+        if block || !top { return }
+        r.prelude = pre
+    } else if name == "namespace" {
+        if block || !top || a >= s.header_end || namespace_decl(s,a+1,z).is_none() { return }
+        r.prelude = pre
+    } else if name == "page" {
+        if !block { return }
+        r.prelude = pre
+        page_body(s, z + 1, end, mut r)
+    } else if has_descs(name) {
+        if !block { return }
+        r.prelude = pre
+        r.descs = descriptors(s, z + 1, end)
+        if name == "counter-style" && (r.prelude == "" || r.prelude.contains(" ")) { return }
+        if name == "property" && !property_ok(r) { return }
+    } else { return }
+    out.push(move r)
+}
+priv fn property_ok(r: RawRule) -> bool {
+    if !r.prelude.starts_with("--") || r.prelude.len() < 3 { return false }
+    let syntax = false
+    let inherits = false
+    for d in r.descs {
+        if d.0 == "syntax" { syntax = true }
+        if d.0 == "inherits" { inherits = d.1 == "true" || d.1 == "false" }
+    }
+    syntax && inherits
+}
+priv fn page_body(s: Src, start: u32, end: u32, mut r: RawRule) {
+    let i = start
+    while i < end {
+        if s.toks[i].kind is .Ws | .Semi { i += 1; continue }
+        let a = i
+        let at = s.toks[a].kind is .At
+        while i < end && !(s.toks[i].kind is .Semi) && !(at && s.toks[i].kind is .LBrace) { i = skip_one(s, i, end) }
+        if at && i < end && s.toks[i].kind is .LBrace {
+            let z = i
+            i = skip_one(s, i, end)
+            let name = to_lower(tok_text(s, a))
+            if is_margin_box(name) {
+                r.kids.push(RawRule { name, decls: Decls.parse(span_text(s, z + 1, if s.toks[i - 1].kind is .RBrace { i - 1 } else { i })) })
+            }
+            continue
+        }
+        if parse_decl(s, a, i) is .Some(d) { let _ = r.decls.add(d, true) }
+        else {
+            for d in descriptors(s, a, i) {
+                if d.0 == "size" || d.0 == "page-orientation" || d.0 == "marks" || d.0 == "bleed" { r.descs.push((d.0.clone(), d.1.clone())) }
+            }
+        }
+    }
+}
+priv fn frames(s: Src, start: u32, end: u32, mut out: Vec<RawRule>) {
+    let i = start
+    while i < end {
+        if s.toks[i].kind is .Ws | .Semi { i += 1; continue }
+        let a = i
+        while i < end && !(s.toks[i].kind is .LBrace) { i = skip_one(s, i, end) }
+        if i >= end { return }
+        let z = i
+        i = skip_one(s, i, end)
+        let keys = frame_keys(span_text(s, a, z))
+        if keys == "" { continue }
+        let body = Decls.parse(span_text(s, z + 1, if s.toks[i - 1].kind is .RBrace { i - 1 } else { i }))
+        body.items.retain { d => !d.important }
+        out.push(RawRule { name: "%", prelude: move keys, decls: move body })
+    }
+}
+/// `from, 50%` as `0%, 50%`; "" when it isn't a keyframe selector.
+pub fn frame_keys(text: str) -> str {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let t = to_lower(part.trim())
+        if t == "from" { out.push("0%"); continue }
+        if t == "to" { out.push("100%"); continue }
+        if !t.ends_with("%") { return "" }
+        let v = std.num.parse_f64(t[0..t.len() - 1]) ?? -1.0
+        if !(v >= 0.0 && v <= 100.0) { return "" }
+        out.push("${num_text(v)}%")
+    }
+    std.text.join(out, ", ")
+}
+
+/// A selector as `selectorText` gives it: single spaces, combinators and commas set apart, names of
+/// pseudo-classes in lower case, attribute values quoted.
+pub fn selector_text(s: Src, start: u32, stop: u32) -> str {
+    let out = ""
+    let z = end_trim(s, start, stop)
+    let i = start
+    skip_ws(s, mut i, z)
+    let after_colon = false
+    let in_attr = false
+    let deep: Vec<bool> = []
+    while i < z {
+        let t = s.toks[i]
+        let plain = deep.is_empty() || deep[deep.len() - 1]
+        let colon = false
+        match t.kind {
+            .Ws => {
+                let next = i + 1
+                let before = i > start && (is_comb(s, i - 1) || s.toks[i - 1].kind is .Comma | .LPar | .Func | .LBrk)
+                let after = next < z && (is_comb(s, next) || s.toks[next].kind is .Comma | .RPar | .RBrk)
+                if !before && !after && !in_attr { out.push(" ") }
+                else if in_attr && next < z && s.toks[next].kind is .Ident && s.toks[i - 1].kind is .Str | .Ident && i > start { out.push(" ") }
+                else if !plain && !before && !after { out.push(" ") }
+            }
+            .Comma => out.push(", ")
+            .Delim if is_comb(s, i) && plain && !in_attr => {
+                if out != "" && !out.ends_with(" ") && !out.ends_with("(") { out.push(" ") }
+                out.push(span_text(s, i, i + 1))
+                out.push(" ")
+            }
+            .Colon => { out.push(":"); colon = true }
+            .LBrk => { out.push("["); in_attr = true }
+            .RBrk => { out.push("]"); in_attr = false }
+            .Str => push_quoted(mut out, tok_text(s, i))
+            .Ident => {
+                let name = tok_text(s, i)
+                if in_attr && i > start && !value_place(s,i,start) && tok_kw(s,i) is kw.I | kw.S {
+                    let j = i
+                    while j > start && s.toks[j-1].kind is .Ws { j -= 1 }
+                    if j > start && s.toks[j-1].kind is .Str | .Ident {
+                        name = to_lower(name)
+                        if !out.ends_with(" ") { out.push(" ") }
+                    }
+                }
+                if in_attr && i > start && value_place(s, i, start) { push_quoted(mut out, name) }
+                else if after_colon { out.push(to_lower(name)) }
+                else { push_ident(mut out, name) }
+            }
+            .Func => {
+                let name = to_lower(tok_text(s, i))
+                // Arguments that are selectors take combinators; `nth-child(2n + 1)` doesn't.
+                deep.push(!name.starts_with("nth-") && name != "lang" && name != "dir")
+                out.push(name)
+                out.push("(")
+            }
+            .RPar => { let _ = try deep.pop(); out.push(")") }
+            .HashId | .Hash => { out.push("#"); push_ident(mut out, tok_text(s, i)) }
+            _ => out.push(span_text(s, i, i + 1))
+        }
+        after_colon = colon
+        i += 1
+    }
+    out
+}
+priv fn is_comb(s: Src, i: u32) -> bool { is_delim(s, i, '>') || is_delim(s, i, '+') || is_delim(s, i, '~') }
+/// Whether an attribute selector's `=` comes before `i`.
+priv fn value_place(s: Src, i: u32, start: u32) -> bool {
+    let j = i
+    while j > start {
+        j -= 1
+        if s.toks[j].kind is .Ws { continue }
+        return is_delim(s, j, '=')
+    }
+    false
+}
+pub fn normal_selector(text: str) -> str {
+    let s = tokenize(text)
+    selector_text(s, 0, end_of(s))
+}
+/// Whether text is a selector list a style rule can have. `nested`: inside another style rule.
+pub fn valid_selector(text: str, nested: bool) -> bool { selector_ok(normal_selector(text), nested,Map.new()) }
+
+/// A media query list as `mediaText` gives it. A query that can't be read becomes `not all`.
+pub fn media_text(text: str) -> str { std.text.join(media_list(text), ", ") }
+pub fn media_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.trim() == "" { return out }
+    for part in split_commas(text) { out.push(media_query(part)) }
+    out
+}
+priv fn media_query(text: str) -> str {
+    let s = tokenize(text)
+    let z = end_of(s)
+    let out = ""
+    let words: u32 = 0
+    let i: u32 = 0
+    skip_ws(s, mut i, z)
+    z = end_trim(s, i, z)
+    if i >= z { return "not all" }
+    let start = i
+    while i < z {
+        match s.toks[i].kind {
+            .Ws => out.push(" ")
+            .Ident => {
+                let w = to_lower(tok_text(s, i))
+                if w == "or" && words > 0 && !(s.toks[start].kind is .LPar) { return "not all" }
+                // After a condition only `and`, `or` and `not` can follow, not a media type.
+                if s.toks[start].kind is .LPar && !(w == "and" || w == "or" || w == "not") { return "not all" }
+                words += 1
+                push_ident(mut out, w)
+                if i + 1 < z && s.toks[i + 1].kind is .LPar { return "not all" }
+            }
+            .LPar => {
+                let e = skip_one(s, i, z)
+                if !(s.toks[e - 1].kind is .RPar) && e != z { return "not all" }
+                let inner = feature_text(s, i + 1, inner_end(s, e))
+                if inner == "" { return "not all" }
+                out.push("(")
+                out.push(inner)
+                out.push(")")
+                i = e
+                if i < z && s.toks[i].kind is .Ident { out.push(" ") } else if i < z && !(s.toks[i].kind is .Ws) { return "not all" }
+                continue
+            }
+            _ => return "not all"
+        }
+        i += 1
+    }
+    if s.toks[start].kind is .Ident {
+        let first = to_lower(tok_text(s, start))
+        if first == "and" || first == "or" || first == "layer" || (first == "not" || first == "only") && start + 1 >= z { return "not all" }
+        if first == "not" || first == "only" {
+            let at = start+1
+            skip_ws(s,mut at,z)
+            if at < z && s.toks[at].kind is .Ident && tok_kw(s,at) is kw.NOT | kw.ONLY | kw.LAYER | kw.AND | kw.OR { return "not all" }
+        }
+        if out.starts_with("all and ") { return base.own(out[8..]) }
+        if out.starts_with("only all and ") { return base.own(out[13..]) }
+        // Two media types in a row.
+        let bare = out.replace("not ", "").replace("only ", "")
+        if !bare.starts_with("(") && bare.contains(" ") && !bare.contains(" and (") && !bare.contains(" and not (") { return "not all" }
+    }
+    out
+}
+/// `min-width:10px` as `min-width: 10px`, ranges with spaces around the comparison.
+priv fn feature_text(s: Src, start: u32, stop: u32) -> str {
+    let a = start
+    skip_ws(s, mut a, stop)
+    let z = end_trim(s, a, stop)
+    if a >= z { return "" }
+    if s.toks[a].kind is .Ident && tok_text(s,a).starts_with("--") { return span_text(s,a,z) }
+    if s.toks[a].kind is .Ident | .Num | .Dim | .Func && !(tok_kw(s,a) is kw.NOT | kw.STYLE) && !known_feature(s,a,z) { return span_text(s,start,stop) }
+    let lone = s.toks[a].kind is .Ident && to_lower(tok_text(s,a)).ends_with("aspect-ratio") && s.toks[z - 1].kind is .Num && !span_text(s,a,z).contains("/")
+    let out = ""
+    let i = a
+    while i < z {
+        match s.toks[i].kind {
+            .Ws => { if !out.ends_with(" ") && !(i + 1 < z && s.toks[i + 1].kind is .Colon) { out.push(" ") } }
+            .Colon => out.push(": ")
+            .Ident => push_ident(mut out, to_lower(tok_text(s, i)))
+            .Delim if s.toks[i].ch is '<' | '>' | '=' => {
+                if !out.ends_with(" ") && !out.ends_with("<") && !out.ends_with(">") { out.push(" ") }
+                out.push(span_text(s, i, i + 1))
+                if !(i + 1 < z && s.toks[i + 1].kind is .Delim && s.toks[i + 1].ch == '=') { out.push(" ") }
+            }
+            .Delim if s.toks[i].ch == '/' && (out.contains("aspect-ratio") || i+1 < z && s.toks[i+1].kind is .Num) => {
+                if !out.ends_with(" ") { out.push(" ") }
+                out.push("/ ")
+            }
+            .Func if tok_kw(s,i) == kw.CALC => {
+                let j = i
+                if parse_math(s, mut j, z, 0, false) is .Some(c) {
+                    push_calc_top(mut out,c)
+                    i = j
+                    continue
+                }
+                out.push(span_text(s,i,i+1))
+            }
+            .LPar => {
+                let e = skip_one(s, i, z)
+                out.push("(")
+                out.push(feature_text(s, i + 1, inner_end(s, e)))
+                out.push(")")
+                i = e
+                continue
+            }
+            .Num | .Dim | .Pct => {
+                let t = s.toks[i]
+                out.push(num_text(t.num))
+                if t.kind is .Pct { out.push("%") } else if t.kind is .Dim { out.push(if t.unit is .X { "x" } else { unit_name(t.unit) }) }
+            }
+            .Semi | .LBrace | .RBrace | .BadStr | .BadUrl => return ""
+            _ => out.push(span_text(s, i, i + 1))
+        }
+        i += 1
+    }
+    if lone { "${out.trim()} / 1" } else { out.trim() }
+}
+
+/// What `@import` says: URL, layer (`None` when it has none, "" when anonymous), supports, media.
+pub struct ImportParts { pub scope: Option<str> = .None, pub url: str = "", pub layer: Option<str> = .None, pub supports: Option<str> = .None, pub media: str = "" }
+pub fn import_parts(prelude: str) -> ImportParts {
+    let s = tokenize(prelude)
+    let z = end_of(s)
+    let out = ImportParts {}
+    let i: u32 = 0
+    skip_ws(s, mut i, z)
+    if i >= z { return out }
+    if s.toks[i].kind is .Func {
+        let e = skip_one(s, i, z)
+        for j in i + 1..e { if s.toks[j].kind is .Str { out.url = tok_text(s, j) } }
+        i = e
+    } else {
+        out.url = tok_text(s, i)
+        i += 1
+    }
+    skip_ws(s, mut i, z)
+    if i < z && s.toks[i].kind is .Ident && tok_is(s, i, "layer") {
+        out.layer = .Some("")
+        i += 1
+    } else if i < z && s.toks[i].kind is .Func && tok_is(s, i, "layer") {
+        let e = skip_one(s, i, z)
+        if layer_names(s,i+1,inner_end(s,e),true) is .Some(names) && names[0] != "" {
+            out.layer = .Some(names[0].clone())
+            i = e
+        }
+    }
+    skip_ws(s, mut i, z)
+    if i < z && s.toks[i].kind is .Func && tok_is(s, i, "supports") {
+        let e = skip_one(s, i, z)
+        out.supports = .Some(span_text(s, i + 1, inner_end(s, e)).trim())
+        i = e
+    }
+    skip_ws(s,mut i,z)
+    if i < z && s.toks[i].kind is .Func && tok_is(s,i,"scope") {
+        let e = skip_one(s,i,z)
+        out.scope = .Some(span_text(s,i+1,inner_end(s,e)))
+        i = e
+    }
+    out.media = media_text(span_text(s, i, z))
+    out
+}
+/// Prefix and address of `@namespace`.
+pub fn namespace_parts(prelude: str) -> (str, str) {
+    let s = tokenize(prelude)
+    let z = end_of(s)
+    let prefix = ""
+    let url = ""
+    let i: u32 = 0
+    while i < z {
+        if s.toks[i].kind is .Ident { prefix = tok_text(s, i) }
+        if s.toks[i].kind is .Url | .Str { url = tok_text(s, i) }
+        i += 1
+    }
+    (prefix, url)
+}
+pub fn url_text(u: str) -> str {
+    let out = ""
+    push_url(mut out, u)
+    out
+}
+pub fn string_text(u: str) -> str {
+    let out = ""
+    push_quoted(mut out, u)
+    out
+}
+pub fn ident_text(u: str) -> str {
+    let out = ""
+    push_ident(mut out, u)
+    out
+}
+
+/// CSSOM makes the implicit nesting combinator explicit, per list arm.
+/// An ampersand in a quoted attribute is data, not a nesting selector.
+pub fn relative_selector(text:str) -> str {
+    let parts:Vec<str> = []
+    for arm in split_commas(text) {
+        if arm.is_empty() { return "" }
+        let s = tokenize(arm)
+        let explicit = false
+        for t in s.toks { if t.kind is .Delim && t.ch == '&' { explicit = true } }
+        if !explicit || arm.byte(0) is '>' | '+' | '~' { parts.push("& $arm") }
+        else { parts.push(base.own(arm)) }
+    }
+    std.text.join(parts,", ")
+}
+
+
+priv fn scope_prelude(text:str, nested:bool, prefixes: Map<str,str>) -> Option<str> {
+    let scope = parse_scope(text, nested, prefixes)?
+    for sel in scope.start.items { if !(sel.pseudo is .None) { return .None } }
+    for sel in scope.limit.items { if !(sel.pseudo is .None) { return .None } }
+    let s = tokenize(text)
+    let z = end_of(s)
+    let i:u32 = 0
+    let result = ""
+    if i < z && s.toks[i].kind is .LPar {
+        let next = skip_one(s,i,z)
+        let start = selector_text(s,i+1,inner_end(s,next))
+        result = "($start)"
+        i = next
+        skip_ws(s,mut i,z)
+    }
+    if i < z {
+        i += 1
+        skip_ws(s,mut i,z)
+        if i >= z { return .None }
+        let limit = selector_text(s,i+1,inner_end(s,z))
+        if result != "" { result.push(" ") }
+        result.push("to ($limit)")
+    }
+    .Some(move result)
+}

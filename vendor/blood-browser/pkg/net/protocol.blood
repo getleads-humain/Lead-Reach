@@ -1,0 +1,501 @@
+/// Messages between a page thread and its I/O thread.
+///
+/// A page never opens a socket or a file. It sends a `Cmd` and reads `Event`s, so rendering and
+/// JavaScript code needs no host service, and every policy (private networks, proxies, limits)
+/// has one place to live.
+namespace net
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ReqId { pub raw: u64 }
+
+pub const FONT_CACHE: str = "fonts.idx"
+
+/// What the bytes are for. Sets priority, the `Accept` and `Sec-Fetch-Dest` headers, and which
+/// requests a caller may block (`Config.block`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Dest { Document, Frame, Style, Script, Image, Font, Media, Fetch, Xhr, Worker, WebSocket, Other }
+
+/// `fetch`'s `mode` and `credentials`.
+@derive(Copy, Eq, Show)
+pub enum Mode { Navigate, SameOrigin, NoCors, Cors }
+
+@derive(Copy, Eq, Show)
+pub enum Credentials { Omit, SameOrigin, Include }
+
+@derive(Copy, Eq, Show)
+pub enum Redirect { Follow, Error, Manual }
+
+/// `fetch`'s `cache`. `Default` follows the response headers.
+@derive(Copy, Eq, Show)
+pub enum CacheMode { Default, NoStore, Reload, NoCache, ForceCache, OnlyIfCached }
+
+@derive(std.Json, Eq)
+pub struct Header { pub name: str, pub value: str }
+
+/// Scheduling hint within an origin; never changes the resource type or policy.
+@derive(Copy, Eq)
+pub enum Priority { High, Auto, Low }
+
+/// How the asking page and the target relate, worst over a redirect chain.
+@derive(Copy, Eq, Ord, Show)
+pub enum SiteRel { Same, SameSite, Cross }
+
+/// When inspection splits a redirect into observable hops, keep the same
+/// CORS, cookie, total deadline and redirect-limit policy as one I/O job.
+@derive(Copy)
+pub struct Chain {
+    /// Whether this request was initiated by an HTTPS document. This is separate
+    /// from CORS origin state so opaque/sandboxed and inherited clients retain it.
+    pub secure_context: bool = false
+    /// A navigation created by HTML form submission. Unlike ordinary navigations,
+    /// it remains mixed-content checked across redirects.
+    pub form_submission: bool = false
+    /// A redirect rewrote a body-bearing request to GET. Client header
+    /// overrides replayed on later hops must not restore the old body type.
+    pub dropped_body: bool = false
+    pub hops: u32 = 0
+    pub rel: SiteRel = .Same
+    pub tainted: bool = false
+    pub cors: bool = false
+    pub end_ns: u64 = 0
+}
+
+pub struct Request {
+    pub chain: Chain = Chain {}
+    pub inspect: bool = false
+    /// Observer-only metadata. Do not copy a blob upload into each event.
+    pub blob_upload: bool = false
+    /// Where in `body` the contents of files from disk are: start and length.
+    pub disk_parts: Vec<(u64, u64)> = []
+    pub script_source: str = ""
+    /// A picture that a style sheet asks for, rather than an element.
+    pub from_css: bool = false
+    /// OPTIONS performed for the given parent, not an author request.
+    pub probe: Option<ReqId> = .None
+    /// Match request rules as the parent while reporting the probe as Other.
+    pub probe_dest: Option<Dest> = .None
+    pub priority: Priority = .Auto
+    pub url: str
+    pub method: str = "GET"
+    pub headers: Vec<Header> = []
+    /// Original, uncombined WebIDL ByteString pairs. Names in headers stay
+    /// normalized for CORS, cookies, redirect handling and the HTTP cache.
+    pub byte_fields: Vec<Header> = []
+    /// What a client sends in place of the cookies of the jar.
+    pub cookies: Option<str> = .None
+    pub body: Vec<u8> = []
+    pub dest: Dest = .Other
+    pub mode: Mode = .NoCors
+    pub credentials: Credentials = .Include
+    pub redirect: Redirect = .Follow
+    pub worker_policy: Option<CspRedirectPolicy> = .None
+    pub object_policy: Option<CspRedirectPolicy> = .None
+    /// The enforced policies that also judge where a redirect lands.
+    pub csp_redirect: Option<CspRedirectPolicy> = .None
+    /// URL of the page asking, for `Referer`, `Origin`, cookies and CORS. "" for a navigation.
+    pub referrer: str = ""
+    /// Fetch metadata never changes the client URL used to decide CORS or cookies.
+    pub referer_source: str = "about:client"
+    /// The address's fragment. It is never sent; tools show it.
+    pub fragment: str = ""
+    pub referer_policy: str = ""
+    pub force_preflight: bool = false
+    /// A streaming fetch upload. No Content-Length or replay. Pull each
+    /// chunk with UploadReady after the H2 stream has opened.
+    pub non_replayable: bool = false
+    /// The site cookies are judged by, when `referrer` is a frame inside another page: the URL of
+    /// the top page. "" uses `referrer`.
+    pub top: str = ""
+    /// The pages between the asking frame and the top one. With another site among them nobody is at
+    /// home: cookies count as cross-site even where asker, target and top page are one site.
+    pub above: Vec<str> = []
+    pub cache: CacheMode = .Default
+    /// 0 uses `Config.timeout_ms`.
+    pub timeout_ms: u64 = 0
+    /// Send `Event.Data` as bytes arrive rather than one block with `Event.Done`. Brotli and
+    /// Zstandard bodies are decoded when complete, so `Fetch` and `Xhr` streams ask for gzip only.
+    pub stream: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    BadUrl, Dns, Connect, Tls, Certificate, Proxy, ProxyAuth, Protocol, Timeout, TooLarge, TooManyRedirects
+    /// Refused by policy: a private address, a blocked type or host.
+    Blocked
+    Cors, Aborted, NotFound
+}
+
+/// Display metadata from the connection to the server, not a proxy.
+pub struct PeerInfo {
+    pub protocol: str
+    pub cipher: str
+    pub group: str
+    pub subject: str
+    /// DNS names and textual IP addresses from the leaf certificate subjectAltName.
+    pub san: Vec<str>
+    pub issuer: str
+    pub start: i64
+    pub end: i64
+}
+
+/// Only for the traffic observer; never part of a Fetch response.
+pub struct WireHeaders { pub peer: Vec<PeerInfo> = [], pub revalidated: bool = false, pub sent: Vec<Header>, pub received: Vec<Header> }
+
+/// Optional, anonymous network clock. Only populated for loader tracing.
+/// All timestamps are monotonic ns; connection phases may predate a job.
+pub struct TransferClock {
+    pub queued: u64
+    pub opening: u64
+    pub resolved: u64
+    pub connected: u64
+    pub ready: u64
+    pub sent: u64
+    pub received: u64
+    pub group: u32
+    pub socket: u64
+    pub rank: u32
+    pub parallel: u64
+    pub reused: bool
+    pub resumed: bool
+    pub cross: bool
+    pub hops: u32
+}
+
+pub struct Head {
+    /// Final policy-filtered Referer. Synthetic responses may have no transport.
+    pub navigation_referrer: Option<str> = .None
+    pub timing: Vec<TransferClock> = []
+    /// Zero or one sanitized next request. The tap consumes this head,
+    /// never the page. A vector keeps the ordinary response small.
+    pub hop: Vec<Request> = []
+    pub wire: Option<WireHeaders> = .None
+    pub status: u16
+    pub status_text: str
+    /// After redirects.
+    pub url: str
+    pub redirected: bool
+    /// Names in lower case.
+    pub headers: Vec<Header>
+    /// "http/1.1", "h2", "data", "file", "cache".
+    pub protocol: str
+    /// A CORS-opaque response: scripts may not read it.
+    pub opaque: bool = false
+    /// An opaque response the resource policy forbids embedding.
+    pub corp_blocked: bool = false
+    /// The redirect chain crossed origins, even if the final URL came back.
+    pub cors: bool = false
+    /// The jar took cookies from this exchange, though a script's answer doesn't show them.
+    pub cookies: bool = false
+}
+
+pub enum Cmd {
+    /// Worker-only transport handoff. The next page may resume the
+    /// preceding successful ticket, never an arbitrary session by name.
+    ParkPage(u64)
+    BeginPage { id:ReqId, previous:u64, config:Config }
+    Start { id: ReqId, req: Request }
+    Upload { id: ReqId, bytes: Vec<u8>, last: bool }
+    Cancel(ReqId)
+    PreflightAnswer { parent: ReqId, status: u16, headers: Vec<Header> }
+    /// `document.cookie`: answered with `Event.Cookies`. `set` is "" to only read.
+    Cookie { id: ReqId, url: str, set: str, top: str, above: Vec<str> = [] }
+    /// Replace or add cookies from automation: `Set-Cookie` lines with a URL.
+    PutCookies(Vec<(str, str)>)
+    AllCookies(ReqId)
+    /// Opt in to page-local cookie mutations, excluding replicated updates.
+    WatchCookies
+    CookieChanges(ReqId)
+    /// Private worker protocol. The service passes a bounded HTTP cache
+    /// between successful jobs in one session, independently of disk caching.
+    RestoreHttp(str)
+    SnapshotHttp(ReqId)
+    /// Whole cookies, as `AllCookies` gives them. See `cookies_from_json`, `cookies_from_netscape`.
+    LoadCookies(Vec<Cookie>)
+    ClearCookies
+    ClearHttp
+    /// Font and other local files the engine asks for by path. Answered with `Event.Done`.
+    ReadFile { id: ReqId, path: str, sample: Option<FileSample> = .None }
+    /// A file for an `<input>`, or all that is in a folder. Answered with `Event.Uploads`.
+    ReadUpload { id: ReqId, path: str }
+    /// Installed fonts and the last published index, returned in one Fonts event.
+    ListFonts(ReqId)
+    /// The page finished indexing (or gave up). Any save is queued first.
+    FinishFonts(ReqId)
+    /// Revalidate a worker's last scan. A miss requires a new ListFonts.
+    CheckFonts { id: ReqId, files: Vec<FontFile>, watch: Vec<FontFile> }
+    /// A small file the engine keeps between runs, by name (`fonts.idx`), in the user's cache directory.
+    /// Answered with `Event.Done`, empty when there is none. `SaveCache` has no answer: a directory
+    /// that can't be written is no error, and the file is replaced whole or not at all.
+    LoadCache { id: ReqId, name: str }
+    SaveCache { name: str, bytes: Vec<u8> }
+    WsOpen { inspect: bool, id: ReqId, url: str, protocols: Vec<str>, origin: str }
+    WsSend { id: ReqId, text: bool, bytes: Vec<u8> }
+    WsClose { id: ReqId, code: u16, reason: str }
+    /// Only changes the configured proxy. Never attach these to a request.
+    ProxyLogin { user: str, password: str }
+    SetHeaders(Vec<Header>)
+    IgnoreCertificateErrors(bool)
+    Quit
+}
+
+pub struct UploadFile {
+    /// From the folder's own name on; just the name of a single file.
+    pub path: str
+    pub single: bool
+    pub modified_ms: i64
+    pub data: Vec<u8>
+}
+
+pub enum Event {
+    Uploads { id: ReqId, files: Vec<UploadFile> }
+    UploadReady(ReqId)
+    /// Consumed by the active traffic tap; never by script bindings.
+    Preflight(Request)
+    Head { id: ReqId, head: Head }
+    Data { id: ReqId, bytes: Vec<u8> }
+    /// The end of a response. `bytes` is the whole body unless it was streamed. Already decompressed.
+    Done { id: ReqId, bytes: Vec<u8> }
+    /// `sent` is for inspectors: the headers of a request that got no response.
+    /// `cookies`: the jar took cookies from an answer before the request failed.
+    Failed { id: ReqId, kind: ErrorKind, message: str, sent: Vec<Header> = [], cookies: bool = false, blocked_url: str = "" }
+    Cookies { id: ReqId, text: str }
+    CookieList { id: ReqId, cookies: Vec<Cookie> }
+    /// Ordered local operations published before the next cookie reply or response head.
+    CookieBatch(Vec<Cookie>)
+    Fonts { id: ReqId, files: Vec<FontFile>, watch: Vec<FontFile> = [], hit: bool = false, index: Vec<u8> = [] }
+    /// Response body bytes on the wire, before decompression and including
+    /// HTTP/1 chunk framing. Inspector-only, sent just before Done.
+    EncodedSize { id: ReqId, bytes: u64 }
+    /// Inspector only, never delivered to the WebSocket object. Status 0 is the request.
+    WsHandshake { id: ReqId, status: u16, reason: str, raw: str }
+    WsOpened { id: ReqId, protocol: str }
+    WsMessage { id: ReqId, text: bool, bytes: Vec<u8> }
+    WsClosed { id: ReqId, code: u16, reason: str, clean: bool }
+}
+
+/// Read both ends of a file of the given size, returning the head followed by the tail.
+@derive(Copy)
+pub struct FileSample { pub size: u64, pub head: u64, pub tail: u64 }
+
+@derive(Eq)
+pub struct FontFile {
+    pub path: str, pub size: u64, pub mtime: i64
+    /// Worker reuse additionally requires identity and a status-change clock.
+    pub dev: u64 = 0, pub ino: u64 = 0, pub ctime: i64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct Cookie {
+    /// Schemeful top-level site for a Partitioned cookie; empty for the ordinary jar.
+    pub partition: str = ""
+    pub cross_site_ancestor: bool = false
+    pub source_scheme: str = ""
+    pub name: str
+    pub value: str
+    /// Without a leading dot.
+    pub domain: str
+    /// Sent to `domain` only, not to hosts under it.
+    pub host_only: bool = false
+    pub path: str = "/"
+    /// Unix seconds, `None` for a session cookie.
+    pub expires: Option<i64> = .None
+    pub secure: bool = false
+    pub http_only: bool = false
+    /// "Strict", "Lax", "None" or "" when the server didn't say.
+    pub same_site: str = ""
+}
+
+pub struct Proxy {
+    /// "http", "https", "socks5" (names resolved here) or "socks5h" (names resolved by the proxy).
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub user: str = ""
+    pub password: str = ""
+}
+
+/// All three conditions must match. The host is lowercase without its final dot, "*" matches any
+/// method, and an absent destination matches all resource types.
+@derive(std.Json, Eq)
+pub struct RequestBlock {
+    pub host: str
+    pub method: str
+    pub dest: Option<Dest>
+}
+
+pub struct Config {
+    pub trace_transport: bool = false
+    /// Prefer a Markdown representation for document navigations only.
+    pub prefer_markdown: bool = false
+    pub user_agent: str = ""
+    pub accept_language: str = "en-US,en;q=0.9"
+    pub headers: Vec<Header> = []
+    pub proxy: Option<Proxy> = .None
+    /// With `split_proxy`, `proxy` serves plain connections only and this one the encrypted ones.
+    pub secure_proxy: Option<Proxy> = .None
+    pub split_proxy: bool = false
+    /// Hosts that skip the proxy: `example.com`, `.example.com`, `*`.
+    pub no_proxy: Vec<str> = []
+    pub browser_proxy: bool = false
+    /// `MAP host other[:port]` and `EXCLUDE host`, with commas between: Chromium's `--host-resolver-rules`.
+    pub host_rules: str = ""
+    /// How long a server may stay silent: before its answer starts, and between pieces of it.
+    pub timeout_ms: u64 = 30_000
+    /// A request that is not a stream ends after this long however busy its server is.
+    pub max_time_ms: u64 = 300_000
+    /// Name lookup, connection, proxy and TLS together.
+    pub connect_timeout_ms: u64 = 10_000
+    /// The most a body may hold, counted after decompression.
+    pub max_body: u64 = 67_108_864
+    pub max_redirects: u32 = 20
+    pub max_per_host: u32 = 6
+    /// Accept bad certificates. Off unless the user asks.
+    pub insecure: bool = false
+    /// For runs that must repeat: initial page date in Unix milliseconds; 0 for real time.
+    pub clock_ms: f64 = 0.0
+    /// PEM files with more certificate authorities to trust.
+    pub ca_files: Vec<str> = []
+    /// The Windows CLI implements the bounded system root lookup helper.
+    pub windows_roots: bool = false
+    /// Allow loopback, private, link-local and other non-public addresses.
+    pub allow_private: bool = true
+    pub allow_file: bool = true
+    pub http2: bool = true
+    pub block: Vec<Dest> = []
+    pub block_hosts: Vec<str> = []
+    pub block_requests: Vec<RequestBlock> = []
+    /// Exact, canonical origin grants. An empty set preserves unrestricted
+    /// browser behavior. This never grants access to private addresses.
+    pub allow_origins: Vec<str> = []
+    /// Bytes of responses kept for reuse. 0 turns the cache off.
+    pub cache_bytes: u64 = 67_108_864
+    /// Also keep cacheable responses in this directory. "" for memory only.
+    pub cache_dir: str = ""
+    /// Host paths captured before fork (the environment service is not shareable).
+    pub profile_dir: str = ""
+    pub font_dirs: Vec<str> = []
+    pub home: str = ""
+    pub data_home: str = ""
+    pub font_config: str = ""
+}
+
+/// The proxy for a connection to a server, before the bypass list.
+pub fn Config.proxy_to(c: Config, secure: bool) -> Option<Proxy> {
+    if secure && c.split_proxy { c.secure_proxy.clone() } else { c.proxy.clone() }
+}
+
+/// The page's end. Reading and writing it needs no host service.
+pub linear struct Handle {
+    /// Initial connectivity hint, independent of whether requests are allowed.
+    pub offline: bool = true
+    pub tx: std.sync.Sink<Cmd>
+    pub rx: std.sync.Channel<Event>
+    pub waker: Option<std.sys.Waker>
+    pub next_id: u64
+    /// Unix milliseconds when `std.perf.now_ns()` read `epoch_ns`, so a page can tell the date.
+    pub epoch_ms: f64
+    pub epoch_ns: u64
+    /// Fresh random bytes for this page: seeds for `Math.random` and `crypto`.
+    pub seed: [u8; 32]
+    /// What automation sees of the traffic. Off unless a DevTools client asked: see `tap.blood`.
+    pub tap: Tap = Tap {}
+}
+
+/// What the I/O thread tells the page thread once, when it is ready.
+pub linear struct Boot {
+    pub offline: bool = true
+    pub waker: Option<std.sys.Waker>
+    pub epoch_ms: f64
+    pub epoch_ns: u64
+    pub seed: [u8; 32]
+}
+
+pub fn Boot.make(move waker: std.sys.Waker, epoch_ms: f64, epoch_ns: u64, seed: [u8; 32]) -> Boot {
+    Boot { offline: false, waker: .Some(move waker), epoch_ms, epoch_ns, seed }
+}
+
+pub fn Boot.release(move b: Boot) {
+    let Boot { waker, .. } = move b
+    if move waker is .Some(w) { w.release() }
+}
+
+pub fn Handle.make(move tx: std.sync.Sink<Cmd>, move rx: std.sync.Channel<Event>, move b: Boot) -> Handle {
+    let Boot { offline, waker, epoch_ms, epoch_ns, seed } = move b
+    Handle { offline, tx: move tx, rx: move rx, waker: move waker, next_id: 0, epoch_ms, epoch_ns, seed }
+}
+
+/// Send a command and wake the I/O thread. Nothing happens once that thread has gone.
+pub fn Handle.send(h: Handle, move c: Cmd) {
+    let _ = h.tx.send(move c)
+    if h.waker is .Some(w) { w.wake() }
+}
+
+pub fn Handle.fresh_id(mut h: Handle) -> ReqId {
+    h.next_id += 1
+    ReqId { raw: h.next_id }
+}
+
+/// Set in the ids of files the engine reads for itself.
+pub const LOCAL_ID: u64 = 0x8000_0000_0000_0000
+
+/// An id for a `ReadFile` or `LoadCache`. They answer with the same events as a request, but aren't
+/// the page's traffic, so the tap neither reports them nor copies their bytes.
+pub fn Handle.local_id(mut h: Handle) -> ReqId {
+    ReqId { raw: h.fresh_id().raw + LOCAL_ID }
+}
+
+pub fn Handle.start(mut h: Handle, move req: Request) -> ReqId {
+    let id = h.fresh_id()
+    if h.tap.disable_cache { req.cache = .NoStore }
+    if h.tap.mode is .Off { h.send(.Start { id, req: move req }) } else { tapped_start(mut h, id, move req) }
+    id
+}
+
+/// The next event, waiting up to `timeout_ns`. `None` when nothing came or the thread has gone.
+pub fn Handle.next(mut h: Handle, timeout_ns: u64) -> Option<Event> {
+    if !(h.tap.mode is .Off) {
+        let .Some(ev) = gate_next(mut h, timeout_ns) else { return .None }
+        tapped_event(mut h, ev)
+        match move ev {
+            .Head { id, head } => {
+                let clean = head.clone()
+                clean.wire = .None
+                return .Some(.Head { id, head: move clean })
+            }
+            other => return .Some(move other)
+        }
+    }
+    match move h.rx.recv_timeout(timeout_ns) {
+        .Ok(ev) => .Some(move ev)
+        .Err(_) => .None
+    }
+}
+
+/// The next event before `until`, for whoever waits for one answer. Under a tap `next` also comes back
+/// with nothing when it kept an event to itself (a preflight, a redirect), long before time is up.
+pub fn Handle.next_until(mut h: Handle, until: u64) -> Option<Event> {
+    loop {
+        let t = std.perf.now_ns()
+        if t >= until { return .None }
+        if move h.next(until - t) is .Some(ev) { return .Some(move ev) }
+        // Without a tap nothing is kept back. A closed channel has nothing more to wait for.
+        if h.tap.mode is .Off || h.rx.is_closed() { return .None }
+    }
+}
+
+/// Unix time in milliseconds.
+pub fn Handle.now_ms(h: Handle) -> f64 {
+    h.epoch_ms + (std.perf.now_ns() - h.epoch_ns).to_f64() / 1000000.0
+}
+
+pub fn Handle.close(move h: Handle) {
+    h.send(.Quit)
+    let Handle { tx, rx, waker, .. } = move h
+    tx.release()
+    rx.release()
+    if move waker is .Some(w) { w.release() }
+}
+
+pub fn Boot.disabled(ms: f64, seed: [u8; 32]) -> Boot {
+    Boot { waker: .None, epoch_ms: ms, epoch_ns: std.perf.now_ns(), seed }
+}

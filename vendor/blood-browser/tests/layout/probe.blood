@@ -1,0 +1,96 @@
+namespace layout.probe
+
+priv fn rectangles(t:layout.Tree,doc:dom.Document) -> str {
+    let line:str = ""
+    let n = doc.next_in(doc.root,doc.root)
+    while n.is_some() {
+        if doc.at(n).kind is .Element {
+            let b = t.of_node[n.ix]
+            let name = doc.atoms.text(doc.at(n).name)
+            if b == layout.NONE { line.push("$name 0 0 0 0 ") } else {
+                let r = t.page_rect(b)
+                line.push("$name ${r.x} ${r.y} ${r.w} ${r.h} ")
+            }
+        }
+        n = doc.next_in(n,doc.root)
+    }
+    move line
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let db = fonts.FontDb.new()
+    // Match the metric-compatible Linux aliases Chrome uses. Loading them is
+    // outside the timing window; never load a font referenced by a document.
+    for family in ["Serif","Sans","Mono"] {
+        for variant in ["Regular","Bold","Italic","BoldItalic"] {
+            let file = "/usr/share/fonts/truetype/liberation/Liberation$family-$variant.ttf"
+            if std.sys.Fs.exists(file)? { db.add_file(file,std.sys.Fs.read(file)?) }
+        }
+    }
+    // Match system fallback for fonts missing Han, kana or complex scripts.
+    for file in ["/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"] {
+        if std.sys.Fs.exists(file)? { db.add_file(file,std.sys.Fs.read(file)?) }
+    }
+    let images:Map<u32,layout.Replaced> = Map.new()
+    let width = std.num.parse_u64(std.sys.Env.var("LAYOUT_WIDTH") ?? "800") ?? 800
+    let opts = layout.Options { viewport:base.Size { w:width.to_f32(),h:600.0 } }
+    let compare = std.sys.Env.var("LAYOUT_PAIRS").is_some()
+    let first:Vec<u8> = []
+    for path in std.os.args() {
+        let doc = html.parse(std.sys.Fs.read(path)?,html.Options { charset:"utf-8" })
+        let engine = css.Engine.new(css.Media { width:opts.viewport.w,height:opts.viewport.h })
+        let sheets:Vec<css.Sheet> = []
+        let n = doc.next_in(doc.root,doc.root)
+        while n.is_some() {
+            if doc.is_element(n,base.atom.STYLE) { sheets.push(css.parse_document_sheet(doc.text_content(n),"",doc.quirks)) }
+            n = doc.next_in(n,doc.root)
+        }
+        engine.set_sheets(move sheets)
+        let styles = engine.style_all(mut doc)
+        let memory = path.ends_with(".memory.html")
+        let start = if memory { std.perf.rss_bytes() ?? 0 } else { 0 }
+        let allocated = std.perf.heap_bytes()
+        let t = layout.run(doc,styles,mut db,images,opts)
+        if memory {
+            let bytes = std.perf.heap_bytes().wrapping_sub(allocated)
+            let peak = std.perf.peak_rss_bytes() ?? 0
+            let end = std.perf.rss_bytes() ?? 0
+            let box = std.mem.size_of<layout.LBox>()
+            let scratch = std.mem.size_of<layout.Work>()
+            let style = std.mem.size_of<layout.LStyle>()
+            let frag = std.mem.size_of<layout.Frag>()
+            let item = std.mem.size_of<layout.Item>()
+            let line = std.mem.size_of<layout.Line>()
+            let run = std.mem.size_of<fonts.Run>()
+            let sizes = "box=$box work=$scratch style=$style item=$item line=$line frag=$frag run=$run"
+            let n = t.boxes.len()
+            let counts = "nodes=${doc.nodes.len()} boxes=$n capacity=${t.boxes.cap()} runs=${t.runs.len()} lines=${t.lines.len()} fragments=${t.frags.len()}"
+            std.sys.Stdio.write_out("$sizes $counts before=$start after=$end peak=$peak allocated=$bytes\n")?
+        } else if compare {
+            let bitmap = paint.render(t,doc,styles,mut db,paint.Images.new(),paint.Options {
+                clip:base.Rect { x:0.0,y:0.0,w:opts.viewport.w,h:opts.viewport.h }
+            })
+            if first.is_empty() { first = move bitmap.px } else {
+                std.sys.Stdio.write_out(if first == bitmap.px { "match\n" } else { "differ\n" })?
+                first.clear()
+            }
+        } else if path.ends_with(".bench.html") {
+            assert t.runs.len() > 0
+            let samples:Vec<u64> = []
+            for i in 0..15 {
+                let before = std.sys.Clock.now()
+                let result = layout.run(doc,styles,mut db,images,opts)
+                let ns = std.sys.Clock.now() - before
+                samples.push(ns)
+                assert result.boxes.len() == t.boxes.len()
+            }
+            samples.sort()
+            std.sys.Stdio.write_out("boxes=${t.boxes.len()} runs=${t.runs.len()} median_ns=${samples[7]} min_ns=${samples[0]}\n")?
+        } else {
+            let line = rectangles(t,doc)
+            line.push("\n")
+            std.sys.Stdio.write_out(line)?
+        }
+    }
+}

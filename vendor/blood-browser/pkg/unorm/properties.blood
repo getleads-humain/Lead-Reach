@@ -1,0 +1,8 @@
+namespace unorm
+
+/// Unicode properties, without ECMAScript's extra '$' and '_'.
+pub fn id_start(c: u32) -> bool { flags_of(c) & 1 != 0 }
+pub fn id_continue(c: u32) -> bool { flags_of(c) & 2 != 0 }
+pub fn is_cased(c: u32) -> bool { flags_of(c) & 4 != 0 }
+pub fn is_letter_or_number(c: u32) -> bool { flags_of(c) & 32 != 0 }
+pub fn combining_class(c: u32) -> u8 { (NORM_REC[norm_of(c).to_u64()] >> 8).to_u8() }

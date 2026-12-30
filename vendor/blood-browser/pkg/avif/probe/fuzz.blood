@@ -1,0 +1,44 @@
+namespace avif.probe
+
+/// Deterministic mutation runs in a single process: any trap is a failure,
+/// including one after an otherwise successful decode. Pass "1" and an index as
+/// the final two arguments to replay that case only.
+@overflow(wrap)
+priv fn random(mut seed:u64) -> u64 {
+    seed ^= seed<<13
+    seed ^= seed>>7
+    seed ^= seed<<17
+    seed
+}
+priv fn exercise(move data:Vec<u8>,raw:bool) -> bool {
+    if raw { return avif.keyframe(move data).is_some() }
+    let .Some(pic) = avif.decode(data) else { return false }
+    assert pic.w>0 && pic.h>0 && pic.pixels.len()==pic.w.to_u64()*pic.h.to_u64()*4
+    true
+}
+priv fn fuzz(data:Vec<u8>,args:Vec<str>) -> u8 needs { std.sys.Host } {
+    let count:u64 = if args.len()>2 { std.num.parse_u64(args[2]) ?? 0 } else { 1000 }
+    let first:u64 = if args.len()>3 { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
+    let raw = args[1]=="fuzz-av1"
+    let n = data.len()
+    if n==0 || count==0 || first>10000000 || count>10000000 { return 2 }
+    let good:u64 = 0
+    for i in first..first+count {
+        let state = 0xa5c38c10762f8e17u64^(i+1)
+        let b = data.clone()
+        if i%7==0 { b.truncate(random(mut state)%n) }
+        else {
+            let flips = if i%5==1 { 1u64 } else { 1+random(mut state)%6 }
+            for j in 0..flips {
+                let at = random(mut state)%n
+                if i%3==0 { at = n-1-at%std.num.min(n,128) }
+                let x = random(mut state)
+                if i%2==0 { b[at] ^= 1u8<<(x%8).to_u8() }
+                else { b[at] = x.to_u8() }
+            }
+        }
+        if exercise(move b,raw) { good += 1 }
+    }
+    std.sys.Stdio.eprintln("$count mutations, $good accepted")
+    0
+}

@@ -1,0 +1,21 @@
+namespace net
+
+// Font services join families with `|`. Blood's `http` package refused such a `:path`, and the request failed.
+test "characters that URLs leave alone are sent over HTTP/2" {
+    let out = std.bytes.Bytes.new()
+    let h = H2.open(65_535, 65_535, mut out)
+    out.clear()
+    let path = "/css?family=A|B&x={y}[z]^`"
+    let fields: Vec<http.H2Field> = [http.H2Field.new(":method", "GET"), http.H2Field.new(":path", path)]
+    assert h.request(fields, true, mut out) == .Some(1)
+    // Past the frame's head and the byte that empties the table.
+    let table = http.Hpack.new()
+    let read = try table.decode(out.view_range(9, out.len()))
+    assert read is .Ok(got) && header_text(got[1].value) == path
+}
+
+test "HTTP paths escape vertical bars once without rewriting query data" {
+    let u = std.url.parse("https://example.test/a|b/c%7cd|e?q=x|y#ignored")?
+    assert url_target(u) == "/a%7Cb/c%7cd%7Ce?q=x|y"
+    assert url_target(std.url.parse("http://example.test/?q=|")?) == "/?q=|"
+}

@@ -1,0 +1,44 @@
+namespace app
+
+priv fn doctor() -> u8 needs { std.sys.Host, Sys } fails { std.sys.IoError } {
+    let (fonts, roots) = net.system_resources()
+    if std.os.target() is .Windows {
+        std.sys.Stdio.write_out("blood-browser $VERSION\nWindows native CLI: single-process experimental build\nsystem font files: $fonts\ntrusted roots: $roots\n")?
+        return 0
+    }
+    let mac = std.os.target() is .MacOs
+    let fedora = !mac && (std.sys.Fs.exists("/etc/fedora-release") ?? false)
+    let rss = resident(std.sys.Process.pid().to_i32(), Sys.getpagesize().to_u64())
+    let out = "blood-browser $VERSION\nsystem font files: $fonts\ntrusted roots: $roots\nresident memory (bytes): $rss\n"
+    if rss == 0 {
+        out.push(if mac { "RSS unavailable: check access to proc_pidinfo.\n" } else { "RSS unavailable: mount procfs at /proc.\n" })
+    }
+    if fonts == 0 {
+        out.push("No system fonts. ")
+        out.push(if mac { "Restore system fonts in Font Book: open -a 'Font Book'\n" }
+            else if fedora { "sudo dnf install dejavu-sans-fonts\n" }
+            else { "sudo apt-get install fonts-dejavu-core\n" })
+    }
+    if roots == 0 {
+        out.push("No trusted root certificates. ")
+        out.push(if mac { "Check the system Keychain and update macOS: sudo softwareupdate --install --all\n" }
+            else if fedora { "sudo dnf reinstall ca-certificates\n" }
+            else { "sudo apt-get install --reinstall ca-certificates\n" })
+    }
+    let compiler = std.sys.Env.var("BLOOD_CC") ?? ""
+    if compiler.is_empty() {
+        for name in ["clang", "clang-22", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17", "clang-16"] {
+            if std.sys.which(name, .BinaryOnly) is .Some(path) { compiler = base.own(path); break }
+        }
+    }
+    if compiler.is_empty() || !(std.sys.Fs.exists(compiler) ?? false) {
+        out.push("Clang not found (16+ needed only to rebuild). ")
+        let os = std.sys.Fs.read_text("/etc/os-release") ?? ""
+        out.push(if mac { "xcode-select --install\n" } else if fedora { "sudo dnf install clang lld\n" }
+            else if os.contains("jammy") { "sudo sh packaging/jammy-llvm.sh\n" }
+            else if os.contains("bookworm") { "sudo apt-get install clang-16 lld-16\n" }
+            else { "sudo apt-get install clang-18 lld-18\n" })
+    } else { out.push("Clang (build only): $compiler\n") }
+    std.sys.Stdio.write_out(out)?
+    if fonts > 0 && roots > 0 && rss > 0 { 0 } else { 3 }
+}

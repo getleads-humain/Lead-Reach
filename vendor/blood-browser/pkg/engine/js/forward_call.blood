@@ -1,0 +1,42 @@
+namespace js
+
+/// Function.prototype.call and apply merely forward to their receiver.
+/// Enter ordinary script targets on the VM stack, rather than recursing
+/// into a new native dispatcher for every layer of JS indirection. Keep
+/// proxy, bound, cross-realm and resumable calls on their usual paths.
+priv fn forward_call(mut rt: Runtime, method: Value, at: u32, argc: u32, dst: u32) -> bool fails { Throw } {
+    let f = rt.stack[at+1]
+    if rt.class_of(f) != CLASS_FUNCTION { return false }
+    let info = rt.funcs[rt.hidden(f,0).ix()]
+    if info.generator || info.async_fn || rt.units[info.unit].realm != rt.realm { return false }
+    if method == rt.proto(F_FUNCTION_CALL) && argc > 0 {
+        // Already contiguous: method, target, this, ...actuals.
+        push_frame(mut rt,at+1,argc-1,UNDEFINED,dst)?
+        return true
+    }
+    let receiver = if argc > 0 { rt.stack[at+2] } else { UNDEFINED }
+    let list = if argc > 1 { rt.stack[at+3] } else { UNDEFINED }
+    if !list.is_nullish() && !list.is_object() { return false }
+    // A length or index getter may reenter JS. Preserve the native depth
+    // guard during list conversion and protect newly returned values.
+    let args: Vec<Value> = []
+    if list.is_object() {
+        if rt.depth >= rt.max_depth || (rt.recursion_guard && rt.depth >= rt.native_limit) { return false }
+        rt.depth += 1
+        rt.no_gc += 1
+        let actuals = try elements(mut rt,list)
+        rt.no_gc -= 1
+        rt.depth -= 1
+        args = actuals?
+    }
+    let top = rt.top
+    if top.to_u64()+args.len()+2 > rt.max_stack { fail rt.range_error("Maximum call stack size exceeded") }
+    let _ = rt.push(f)
+    let _ = rt.push(receiver)
+    for x in args { let _ = rt.push(x) }
+    push_frame(mut rt,top,args.len().to_u32(),UNDEFINED,dst)?
+    // Ordinary returns and tail forwarding both restore the space below
+    // the private argument window. Exceptions unwind to the caller's top.
+    rt.frames[rt.frames.len()-1].window = top
+    true
+}

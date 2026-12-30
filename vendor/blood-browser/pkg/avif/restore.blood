@@ -1,0 +1,211 @@
+/// AV1 §§7.16–17. Units are signaled in superblock order but applied
+/// after horizontal upscaling, with stripe boundaries offset by eight rows.
+namespace avif
+
+@derive(Copy)
+priv struct Unit {
+    kind:u64 = 0, taps:[i32;6] = [3,-7,15,3,-7,15]
+    set:u64 = 0, a:i32 = -32, b:i32 = 31
+}
+priv fn subexp(mut d:Entropy,min:i32,count:u64,k:u64,prev:i32) -> i32 {
+    let base:u64 = 0
+    let value:u64 = 0
+    for i in 0u64..8 {
+        let bits = k+std.num.max(i,1)-1
+        let step = 1u64<<bits
+        if count-base<=3*step { value = base+uniform_symbol(mut d,count-base); break }
+        if literal(mut d,1)==0 { value = base+literal(mut d,bits); break }
+        base += step
+    }
+    let r = (prev-min).to_u64()
+    let flip = r*2>count
+    let center = if flip { count-1-r } else { r }
+    let n = if value>2*center { value }
+        else if value%2==1 { center-(value+1)/2 } else { center+value/2 }
+    min+(if flip { count-1-n } else { n }).to_i32()
+}
+priv fn unit_symbol(mut d:Entropy,mut prev:Unit,ty:u64,chroma:bool) -> Unit {
+    prev.kind = if ty==1 { sym(mut d,C_RESTORATION_TYPE,0,3) }
+        else if ty==2 { sym(mut d,C_USE_WIENER,0,2) } else { sym(mut d,C_USE_SGRPROJ,0,2)*2 }
+    if prev.kind==1 {
+        let low:[i32;3] = [-5,-23,-17]
+        for j in 0u64..6 {
+            let i = j%3
+            prev.taps[j] = if i==0 && chroma { 0 } else { subexp(mut d,low[i],16<<i,i+1,prev.taps[j]) }
+        }
+    } else if prev.kind==2 {
+        prev.set = literal(mut d,4)
+        prev.a = if prev.set>=10 && prev.set<14 { 0 } else { subexp(mut d,-96,128,4,prev.a) }
+        prev.b = if prev.set>=14 { std.num.clamp(128-prev.a,-32,95) } else { subexp(mut d,-32,128,4,prev.b) }
+    }
+    prev
+}
+priv fn units(n:u64,u:u64) -> u64 { std.num.max(1,(n+u/2)/u) }
+priv fn lr_syntax(mut d:Entropy,s:Seq,f:Frame,mut t:Tile,x:u64,y:u64,mut planes:Vec<Plane>) {
+    for p in 0..s.planes {
+        if f.lr[p]==0 { continue }
+        let u = f.unit[p]
+        let sx = planes[p].sx
+        let sy = planes[p].sy
+        let cols = units((f.up+sx)>>sx,u)
+        let rows = units((f.h+sy)>>sy,u)
+        if planes[p].lr.is_empty() { for i in 0..cols*rows { planes[p].lr.push(Unit {}) } }
+        let ux = (u<<sx)*8
+        let uy = u<<sy
+        let x0 = (x*f.denom+ux-1)/ux
+        let x1 = std.num.min(cols,((x+s.sb)*f.denom+ux-1)/ux)
+        let y0 = (y+uy-1)/uy
+        let y1 = std.num.min(rows,(y+s.sb+uy-1)/uy)
+        if x0>=x1 || y0>=y1 { continue }
+        for row in y0..y1 {
+            for col in x0..x1 {
+                let v = unit_symbol(mut d,mut t.prev[p],f.lr[p],p>0)
+                planes[p].lr[row*cols+col] = v
+            }
+        }
+    }
+}
+
+priv fn upscale(src:[i32],stride:u64,w:u64,h:u64,width:u64,bound:u64,max:i32) -> Vec<i32> {
+    let a = w.to_i32()
+    let b = width.to_i32()
+    let step = ((a<<14)+b/2)/b
+    let err = b*step-(a<<14)
+    let start = (((-(b-a)*8192+b/2)/b+128-err/2)&16383)-16384
+    let out:Vec<i32> = Vec.with_capacity(width*h)
+    for i in 0..h {
+        for x in 0..width {
+            let v = start+x.to_i32()*step
+            let base = (v>>14)-3
+            let k = ((v>>8)&63).to_u64()*8
+            let sum:i32 = 64
+            for j in 0u64..8 {
+                let col = std.num.clamp(base+j.to_i32(),0,bound.to_i32()-1)
+                sum += src[i*stride+col.to_u64()]*UPSCALE_FILTER[k+j]
+            }
+            out.push(std.num.clamp(sum>>7,0,max))
+        }
+    }
+    out
+}
+@derive(Copy)
+priv struct Stripe { y0:i32,y1:i32,depth:i32 }
+priv fn source(pl:Plane,st:Stripe,x:i32,y:i32) -> i32 {
+    let col = std.num.clamp(x,0,pl.w.to_i32()-1).to_u64()
+    let row = std.num.clamp(y,0,pl.h.to_i32()-1)
+    if row>=st.y0 && row<=st.y1 { return pl.px[row.to_u64()*pl.stride+col] }
+    pl.before[std.num.clamp(row,st.y0-2,st.y1+2).to_u64()*pl.stride+col]
+}
+/// Box statistics via summed-area tables. Radii 1 and 2 share an
+/// extended source patch. Square sums need 64 bits for 12-bit content.
+@overflow(wrap)
+priv fn guided_region(pl:Plane,st:Stripe,u:Unit,x:u64,y:u64,w:u64,h:u64,mut dst:[i32]) {
+    let eps0:[i32;16] = [12,15,18,21,24,29,36,45,56,68,0,0,0,0,30,75]
+    let eps1:[i32;16] = [4,6,8,9,10,11,12,13,14,15,5,8,11,14,0,0]
+    let sums:[i32;5041] = [0;5041]
+    let sq:[i64;5041] = [0;5041]
+    let stride = w+7
+    for i in 0..h+6 {
+        let sum:i32 = 0
+        let square:i64 = 0
+        for j in 0..w+6 {
+            let k = i*stride+j+1
+            let v = source(pl,st,(j+x).to_i32()-3,(i+y).to_i32()-3)
+            sum += v
+            square += (v*v).to_i64()
+            sums[k+stride] = sums[k]+sum
+            sq[k+stride] = sq[k]+square
+        }
+    }
+    let out:[i32;4096] = [0;4096]
+    let alpha:[i32;4356] = [0;4356]
+    let beta:[i32;4356] = [0;4356]
+    for pass in 0u64..2 {
+        let eps = if pass==0 { eps0[u.set] } else { eps1[u.set] }
+        if eps==0 { continue }
+        let side = 5-2*pass
+        let n = (side*side).to_i32()
+        let ne = n*n*eps
+        let scale = ((1048576+ne/2)/ne).to_i64()
+        let recip = ((4096+n/2)/n).to_i64()
+        for i in 0..h+2 {
+            if pass==0 && (i&1)==1 { continue }
+            for j in 0..w+2 {
+                let k = (i+pass)*stride+j+pass
+                let l = k+side*stride
+                let a = (sq[l+side]+sq[k]-sq[l]-sq[k+side]).to_i32()
+                let b = sums[l+side]+sums[k]-sums[l]-sums[k+side]
+                let d = rounded(b,st.depth-8)
+                let diff = std.num.max(0,rounded(a,2*(st.depth-8))*n-d*d)
+                let z = ((diff.to_i64()*scale+524288)>>20).to_i32()
+                let coeff = if z>=255 { 256i32 } else if z==0 { 1 } else { (z*256+z/2)/(z+1) }
+                alpha[i*66+j] = coeff
+                beta[i*66+j] = (((256-coeff).to_i64()*b.to_i64()*recip+2048)>>12).to_i32()
+            }
+        }
+        for i in 0..h {
+            let shift:i32 = if pass==0 && i%2==1 { 8 } else { 9 }
+            for j in 0..w {
+                let a:i32 = 0
+                let b:i32 = 0
+                for dy in 0u64..3 {
+                    if pass==0 && (i+dy)%2==1 { continue }
+                    let k = (i+dy)*66+j
+                    let c:i32 = if pass==0 { 6 } else { 4 }
+                    let s:i32 = if pass==0 { 5 } else if dy==1 { 4 } else { 3 }
+                    a += c*alpha[k+1]+s*(alpha[k]+alpha[k+2])
+                    b += c*beta[k+1]+s*(beta[k]+beta[k+2])
+                }
+                let v = pl.px[(i+y)*pl.stride+x+j]
+                let weight = if pass==0 { u.a } else { 128-u.a-u.b }
+                out[i*64+j] += weight*(rounded(a*v+b,shift)-(v<<4))
+            }
+        }
+    }
+    let max = (1i32<<st.depth)-1
+    for i in 0..h {
+        for j in 0..w {
+            let k = (i+y)*pl.stride+x+j
+            dst[k] = std.num.clamp(pl.px[k]+rounded(out[i*64+j],11),0,max)
+        }
+    }
+}
+priv fn restore(mut pl:Plane,f:Frame,p:u64,depth:u64) {
+    let max = (1i32<<depth.to_i32())-1
+    let w = (f.w+pl.sx)>>pl.sx
+    let width = (f.up+pl.sx)>>pl.sx
+    let h = (f.h+pl.sy)>>pl.sy
+    if w!=width {
+        pl.px = upscale(pl.px,pl.stride,w,h,width,pl.w,max)
+        if !pl.before.is_empty() { pl.before = upscale(pl.before,pl.stride,w,h,width,pl.w,max) }
+        pl.stride = width
+    }
+    pl.w = width
+    pl.h = h
+    if f.lr[p]==0 || pl.lr.is_empty() { return }
+    let u = f.unit[p]
+    let rows = units(h,u)
+    let cols = units(width,u)
+    let dst = pl.px.clone()
+    let offset = 8u64>>pl.sy
+    let step = 64u64>>pl.sy
+    let step_x = std.num.min(64,u)
+    let y:u64 = 0
+    while y<h {
+        let y0 = (((y+offset)/step)*step).to_i32()-offset.to_i32()
+        let st = Stripe { y0,y1:y0+step.to_i32()-1,depth:depth.to_i32() }
+        let row = std.num.min(rows-1,(y+offset)/u)
+        let hgt = std.num.min(h,st.y1.to_u64()+1)-y
+        let x:u64 = 0
+        while x<width {
+            let unit = pl.lr[row*cols+std.num.min(cols-1,x/u)]
+            let wid = std.num.min(step_x,width-x)
+            if unit.kind==1 { wiener_region(pl,st,unit,x,y,wid,hgt,mut dst) }
+            else if unit.kind==2 { guided_region(pl,st,unit,x,y,wid,hgt,mut dst) }
+            x += wid
+        }
+        y += hgt
+    }
+    pl.px = move dst
+    pl.before.clear()
+}

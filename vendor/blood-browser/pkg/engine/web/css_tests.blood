@@ -1,0 +1,478 @@
+namespace web
+
+/// A document with bindings on it, laid out without system fonts.
+priv fn lab(mut rt: js.Runtime, source: str) {
+    rt.host.set_content(source, "https://example.test/")
+    install_bindings(mut rt, false)
+    // As `dispatch` marks a page that has its heap: frames move the clock.
+    rt.host.view.scripts.realm = 0
+    let root = rt.host.doc.root
+    let d = wrap_node(mut rt, root)
+    rt.define_global("document", d)
+    let all: Vec<(str, base.NodeId)> = []
+    let n = rt.host.doc.root
+    while n.is_some() {
+        if rt.host.doc.at(n).id != base.NO_ATOM { all.push((base.own(rt.host.doc.atoms.text(rt.host.doc.at(n).id)), n)) }
+        n = rt.host.doc.next_in(n, rt.host.doc.root)
+    }
+    for one in all {
+        let o = wrap_node(mut rt, one.1)
+        rt.define_global(one.0, o)
+    }
+}
+/// The value of an expression, as text.
+priv fn run(mut rt: js.Runtime, source: str) -> str {
+    try {
+        let v = rt.eval_script(source, "test.js")?
+        rt.to_text(v)?
+    } catch { js.Throw { v } => "threw ${rt.format_uncaught(v)}" }
+}
+
+test "CSSOM: style objects read, write and stay in step with the attribute" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='color: red'></div><div id=b></div>")
+    assert run(mut rt, "a.style.color") == "red"
+    assert run(mut rt, "a.style.backgroundColor = 'blue'; a.style.cssText") == "color: red; background-color: blue;"
+    assert run(mut rt, "a.style['background-color']") == "blue"
+    assert run(mut rt, "a.style.color = ''; a.style.length + a.style[0]") == "1background-color"
+    assert run(mut rt, "a.style.color = 'nonsense'; a.style.color") == ""
+    assert run(mut rt, "a.style.setProperty('width', '10px', 'important'); a.style.getPropertyPriority('width')") == "important"
+    assert run(mut rt, "a.style.removeProperty('width') + a.style.width") == "10px"
+    assert run(mut rt, "a.style === a.style") == "true"
+    assert run(mut rt, "'color' in a.style && !('colour' in a.style)") == "true"
+    assert run(mut rt, "a.style = 'margin: 1px'; a.style.marginLeft") == "1px"
+    assert run(mut rt, "a.style.setProperty('--x', ' y '); a.style.getPropertyValue('--x')") == "y"
+    assert run(mut rt, "a.style.webkitTransform = 'none'; a.style.transform") == "none"
+    assert run(mut rt, "a.style.cssFloat = 'left'; a.style.float") == "left"
+    let key = rt.host.doc.root
+    assert key.is_some()
+}
+
+test "CSSOM: legacy RGB color writes keep parsing and CSSOM fallbacks" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    assert run(mut rt, "let e=document.getElementById('a');e.style.backgroundColor='rgb(1,2,3)';e.style.backgroundColor") == "rgb(1, 2, 3)"
+    assert run(mut rt, "getComputedStyle(e).backgroundColor") == "rgb(1, 2, 3)"
+    assert run(mut rt, "e.style.backgroundColor='rgb(12, 34, 56)';e.style.cssText") == "background-color: rgb(12, 34, 56);"
+    assert run(mut rt, "e.style.backgroundColor='rgb(12, 34, 56)';e.style.backgroundColor") == "rgb(12, 34, 56)"
+    assert run(mut rt, "e.style.backgroundColor='rgb(0,255,255)';e.style.backgroundColor") == "rgb(0, 255, 255)"
+    assert run(mut rt, "e.style.backgroundColor='rgb(12, 34, 56)junk';e.style.backgroundColor") == "rgb(0, 255, 255)"
+    assert run(mut rt, "e.style.backgroundColor='rgba(1,2,3,.5)';e.style.backgroundColor") == "rgba(1, 2, 3, 0.5)"
+    assert run(mut rt, "e.style.backgroundColor='rgba(1,2,3,.75)';e.style.backgroundColor") == "rgba(1, 2, 3, 0.75)"
+    assert run(mut rt, "e.style.setProperty('color','rgb(0,255,255)','important');e.style.getPropertyPriority('color')") == "important"
+    assert run(mut rt, "e.style.color='rgb(9,8,7)';e.style.getPropertyPriority('color')+'|'+e.style.color") == "|rgb(9, 8, 7)"
+    assert run(mut rt, "e.setAttribute('style','background-color: rgb(9, 8, 7);');getComputedStyle(e).backgroundColor") == "rgb(9, 8, 7)"
+    assert run(mut rt, "e.style.cssText='width:1px;color:rgb(1,2,3)';e.style.cssText") == "width: 1px; color: rgb(1, 2, 3);"
+}
+
+test "CSSOM: computed styles are live and use layout" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>#a{width:50%;padding:1em;font-size:20px} #a::before{content:'x';color:lime}</style><body style='margin:0'><div id=a></div>")
+    assert run(mut rt, "s = getComputedStyle(a); s.width") == "640px"
+    assert run(mut rt, "s.paddingTop") == "20px"
+    assert run(mut rt, "s.color") == "rgb(0, 0, 0)"
+    assert run(mut rt, "a.style.color = 'red'; s.color") == "rgb(255, 0, 0)"
+    assert run(mut rt, "getComputedStyle(a, '::before').color") == "rgb(0, 255, 0)"
+    assert run(mut rt, "s.margin + '|' + s.border") == "0px|0px none rgb(255, 0, 0)"
+    assert run(mut rt, "a.style.transform = 'translate(50%, 5px) scale(2)'; s.transform") == "matrix(2, 0, 0, 2, 340, 5)"
+    assert run(mut rt, "s.length > 400 && s[0] == 'accent-color'") == "true"
+    assert run(mut rt, "try { s.color = 'red' } catch (e) { e.name }") == "NoModificationAllowedError"
+}
+
+test "geometry: rectangles, offsets, scrolling and matrices" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body style='margin:0'><div id=a style='position:relative;margin:10px;border:2px solid;width:100px;height:50px;overflow:auto'><div id=b style='position:absolute;left:5px;top:300px;width:20px;height:30px'></div></div><div id=c style='height:3000px'></div>")
+    assert run(mut rt, "r = a.getBoundingClientRect(); [r.x, r.y, r.width, r.height, r.right, r.bottom].join()") == "10,10,104,54,114,64"
+    assert run(mut rt, "[a.offsetWidth, a.offsetHeight, a.clientWidth, a.clientLeft, b.offsetLeft, b.offsetTop, b.offsetParent === a].join()") == "104,54,100,2,5,300,true"
+    assert run(mut rt, "[a.scrollHeight, a.scrollTop].join()") == "330,0"
+    assert run(mut rt, "a.scrollTop = 1000; [a.scrollTop, b.getBoundingClientRect().top].join()") == "280,32"
+    assert run(mut rt, "a.style.color = 'red'; a.scrollTop") == "280"
+    assert run(mut rt, "scrollTo(0, 100); [a.getBoundingClientRect().top, document.scrollingElement.scrollTop].join()") == "-90,100"
+    assert run(mut rt, "scrollTo(0, 0); c.scrollIntoView(false); document.scrollingElement.scrollTop > 2000") == "true"
+    assert run(mut rt, "scrollTo(0, 0); a.style.transform = 'rotate(90deg)'; r = a.getBoundingClientRect(); [r.x, r.y, r.width, r.height].join()") == "35,-15,54,104"
+    assert run(mut rt, "new DOMMatrix('translate(10px, 20px) scale(2)').toString()") == "matrix(2, 0, 0, 2, 10, 20)"
+    assert run(mut rt, "m = new DOMMatrix([1,2,3,4,5,6]).inverse(); [m.a, m.b, m.c, m.d, m.e, m.f].join()") == "-2,1,1.5,-0.5,1,-2"
+    assert run(mut rt, "new DOMMatrix().rotate(0, 90).is2D") == "false"
+    assert run(mut rt, "new DOMRect(1, 2, -3, 4).left") == "-2"
+    assert run(mut rt, "JSON.stringify(DOMQuad.fromRect({x: 1, width: 2, height: 3}).getBounds())") == "{\"x\":1,\"y\":0,\"width\":2,\"height\":3,\"top\":0,\"right\":3,\"bottom\":3,\"left\":1}"
+    assert run(mut rt, "a.getClientRects().length + ',' + document.createElement") != ""
+}
+
+test "CSSOM: registerProperty affects existing values and rejects duplicate names" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='--ink: green'></div>")
+    assert run(mut rt, "CSS.registerProperty({name:'--ink',syntax:'<color>',initialValue:'red'});getComputedStyle(a).getPropertyValue('--ink')") == "rgb(0, 128, 0)"
+    assert run(mut rt, "try {CSS.registerProperty({name:'--ink'})}catch(e){e.name}") == "InvalidModificationError"
+}
+
+test "CSSOM: script shadow root and container feedback affect resolved colors" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>body{width:400px} #a{container-type:inline-size;width:50%} @container (width >= 180px){#b{color:green}}</style><div id=a><span id=b></span></div><div id=h></div>")
+    assert run(mut rt, "getComputedStyle(b).color") == "rgb(0, 128, 0)"
+    assert run(mut rt, "a.style.width='25%'; getComputedStyle(b).color") == "rgb(0, 0, 0)"
+    assert run(mut rt, "let root = h.attachShadow({mode:'open'}); root === h.shadowRoot && root.host === h") == "true"
+    assert run(mut rt, "h.shadowRoot.innerHTML='<style>:host {color:red} div{padding:10px}</style><div></div>'; getComputedStyle(h.shadowRoot.querySelector('div')).paddingLeft") == "10px"
+    assert run(mut rt, "getComputedStyle(h).color") == "rgb(255, 0, 0)"
+}
+
+test "stylesheets: rules can be read, added and removed, and the page follows" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style id=st>#a{color:red} @media print{#a{color:blue}} @keyframes k{to{left:1px}}</style><div id=a></div>")
+    assert run(mut rt, "s = document.styleSheets[0]; [document.styleSheets.length, s.cssRules.length, s.ownerNode === st, st.sheet === s].join()") == "1,3,true,true"
+    assert run(mut rt, "s.cssRules[0].cssText") == "#a { color: red; }"
+    assert run(mut rt, "s.cssRules[1].cssText") == "@media print {\n  #a { color: blue; }\n}"
+    assert run(mut rt, "s.cssRules[2].cssText") == "@keyframes k { \n  100% { left: 1px; }\n}"
+    assert run(mut rt, "s.cssRules[0] === s.cssRules[0] && s.cssRules === s.cssRules && s.cssRules[0] instanceof CSSStyleRule") == "true"
+    assert run(mut rt, "s.insertRule('#a{color:lime !important}', 3) + getComputedStyle(a).color") == "3rgb(0, 255, 0)"
+    assert run(mut rt, "s.deleteRule(3); getComputedStyle(a).color") == "rgb(255, 0, 0)"
+    assert run(mut rt, "s.cssRules[0].style.color = 'navy'; getComputedStyle(a).color") == "rgb(0, 0, 128)"
+    assert run(mut rt, "s.cssRules[0].selectorText = 'p>q'; s.cssRules[0].selectorText + getComputedStyle(a).color") == "p > qrgb(0, 0, 0)"
+    assert run(mut rt, "s.cssRules[1].media.mediaText = 'screen'; getComputedStyle(a).color") == "rgb(0, 0, 255)"
+    assert run(mut rt, "s.disabled = true; getComputedStyle(a).color") == "rgb(0, 0, 0)"
+    assert run(mut rt, "s.disabled = false; e = ''; try { s.insertRule('{', 0) } catch (x) { e = x.name } e") == "SyntaxError"
+    assert run(mut rt, "try { s.insertRule('a{}', 99) } catch (x) { e = x.name } e") == "IndexSizeError"
+    assert run(mut rt, "try { s.insertRule('@import \"x\"', 2) } catch (x) { e = x.name } e") == "HierarchyRequestError"
+}
+
+test "stylesheets: constructed sheets are adopted, and edits of a style element are noticed" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style id=st>#a{color:red}</style><div id=a></div>")
+    assert run(mut rt, "c = new CSSStyleSheet(); c.replaceSync('#a{color:lime}'); document.adoptedStyleSheets = [c]; getComputedStyle(a).color") == "rgb(0, 255, 0)"
+    assert run(mut rt, "c.insertRule('#a{color:blue}', 1); getComputedStyle(a).color") == "rgb(0, 0, 255)"
+    assert run(mut rt, "document.adoptedStyleSheets.length + ',' + document.styleSheets.length") == "1,1"
+    assert run(mut rt, "document.adoptedStyleSheets.pop(); getComputedStyle(a).color") == "rgb(255, 0, 0)"
+    assert run(mut rt, "document.adoptedStyleSheets.push(c); getComputedStyle(a).color") == "rgb(0, 0, 255)"
+    assert run(mut rt, "try { document.adoptedStyleSheets = [st.sheet] } catch (e) { e.name }") == "NotAllowedError"
+    assert run(mut rt, "document.adoptedStyleSheets = []; getComputedStyle(a).color") == "rgb(255, 0, 0)"
+    let key = rt.host.doc.atoms.intern("st")
+    let n = rt.host.doc.root
+    while n.is_some() && rt.host.doc.at(n).id != key { n = rt.host.doc.next_in(n, rt.host.doc.root) }
+    let text = rt.host.doc.at(n).first
+    rt.host.doc.set_text(text, "#a{color:teal}")
+    assert run(mut rt, "getComputedStyle(a).color") == "rgb(0, 128, 128)"
+    rt.host.doc.remove(n)
+    assert run(mut rt, "getComputedStyle(a).color + document.styleSheets.length") == "rgb(0, 0, 0)0"
+}
+
+test "CSSOM: adopted shadow sheets stay scoped" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div><b id=b></b>")
+    assert run(mut rt, "let sr=a.attachShadow({mode:'open'});sr.innerHTML='<b>inner</b>';let sheet=new CSSStyleSheet();sheet.replaceSync('b{color:lime}');sr.adoptedStyleSheets=[sheet]; getComputedStyle(sr.querySelector('b')).color") == "rgb(0, 255, 0)"
+    assert run(mut rt, "getComputedStyle(b).color") == "rgb(0, 0, 0)"
+}
+
+test "observers: sizes and intersections are reported in the frame, scroll events before callbacks" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body style='margin:0'><div id=a style='width:100px;height:50px;padding:5px'></div><div id=b style='height:2000px'></div><div id=c style='height:100px'></div>")
+    assert run(mut rt, "log = []; ro = new ResizeObserver(es => es.forEach(e => log.push(e.target.id + e.contentRect.width + 'x' + e.borderBoxSize[0].inlineSize))); ro.observe(a); io = new IntersectionObserver(es => es.forEach(e => log.push(e.target.id + e.isIntersecting + e.intersectionRatio)), {threshold: [0, 0.5]}); io.observe(a); io.observe(c); document.addEventListener('scroll', () => log.push('scroll')); io.rootMargin") == "0px 0px 0px 0px"
+    run_frame(mut rt, [], 16.0)
+    assert run(mut rt, "log.splice(0).join()") == "a100x110,atrue1,cfalse0"
+    run_frame(mut rt, [], 32.0)
+    assert run(mut rt, "log.join()") == ""
+    assert run(mut rt, "a.style.width = '70px'; scrollTo(0, 1390)") != ""
+    run_frame(mut rt, [], 48.0)
+    // `c` is at 2060..2160 and the viewport shows 1390..2110: half of it.
+    assert run(mut rt, "log.splice(0).join()") == "scroll,a70x80,afalse0,ctrue0.5"
+    assert run(mut rt, "scrollTo(0, 1410); c.getBoundingClientRect().top") == "650"
+    run_frame(mut rt, [], 64.0)
+    assert run(mut rt, "scrollTo(0, 5000); log.splice(0); [pageYOffset, c.getBoundingClientRect().top].join()") == "1440,620"
+    run_frame(mut rt, [], 80.0)
+    // All of it now, which is past no other threshold.
+    assert run(mut rt, "log.splice(0).join()") == "scroll"
+    assert run(mut rt, "m = matchMedia('(min-width:600px)'); m.onchange = e => log.push(e.matches); m.matches") == "true"
+    rt.host.view.size = base.Size { w: 400.0, h: 300.0 }
+    run_frame(mut rt, [], 96.0)
+    assert run(mut rt, "log.filter(x => x === false).length") == "1"
+}
+
+test "style element media attribute invalidates indexed sheets and live media lists" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<style id=toggle media=print>#a {color:green}</style><p id=a></p>")
+    assert run(mut rt,"let m=toggle.sheet.media; getComputedStyle(a).color") == "rgb(0, 0, 0)"
+    assert run(mut rt,"toggle.media='all'; getComputedStyle(a).color + m.mediaText") == "rgb(0, 128, 0)all"
+}
+
+test "paint selection transfers DOM range endpoints as UTF-8 byte offsets" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<div id=a>üser</div>")
+    assert run(mut rt,"var r=document.createRange(); r.setStart(a.firstChild,1); r.setEnd(a.firstChild,3); getSelection().addRange(r); getSelection().toString()") == "se"
+    paint_selection(mut rt.host)
+    let parent = rt.host.doc.find(rt.host.doc.root,base.atom.DIV)
+    let n = rt.host.doc.at(parent).first
+    assert rt.host.paint_cache.selection.lookup(n.ix) == .Some((2u32,4u32))
+    let _ = run(mut rt,"getSelection().removeAllRanges()")
+    paint_selection(mut rt.host)
+    assert rt.host.paint_cache.selection.is_empty()
+}
+
+test "CSSOM: nested selectors keep an implicit anchor after edits" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<style id=s>div { .a { color:red } }</style>")
+    assert run(mut rt,"let r=s.sheet.cssRules[0];r.cssRules[0].selectorText") == "& .a"
+    assert run(mut rt,"r.cssRules[0].selectorText='> b'; r.cssRules[0].selectorText") == "& > b"
+    assert run(mut rt,"try { r.insertRule('@font-face {}') } catch(e) { e.name }") == "HierarchyRequestError"
+}
+
+test "observers: watching a new target in the callback requests another frame" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<div id=a></div><div id=b></div>")
+    assert run(mut rt, """
+        var seen = [], io = new IntersectionObserver(entries => {
+            seen.push(entries[0].target.id)
+            io.disconnect()
+            if (seen.length === 1) io.observe(b)
+        })
+        io.observe(a); seen.length
+        """) == "0"
+    run_frame(mut rt, [], 16.0)
+    assert run(mut rt, "seen.join()") == "a"
+    assert frame_due(rt)
+    run_frame(mut rt, [], 32.0)
+    assert run(mut rt, "seen.join()") == "a,b"
+    assert !frame_due(rt)
+}
+
+test "animations: script animations run on the clock, finish and tell" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='width:100px'></div>")
+    assert run(mut rt, "log = []; x = a.animate({width: ['0px', '100px'], opacity: [0, 1]}, {duration: 100, easing: 'linear', fill: 'both'}); x.onfinish = () => log.push('event'); x.finished.then(() => log.push('promise')); x.playState + x.pending") == "runningtrue"
+    run_frame(mut rt, [], 1000.0)
+    assert run(mut rt, "getComputedStyle(a).width + x.pending + x.startTime") == "0pxfalse1000"
+    run_frame(mut rt, [], 1050.0)
+    assert run(mut rt, "getComputedStyle(a).width + getComputedStyle(a).opacity + a.offsetWidth") == "50px0.550"
+    run_frame(mut rt, [], 1200.0)
+    run_frame(mut rt, [], 1216.0)
+    assert run(mut rt, "[x.playState, x.currentTime, getComputedStyle(a).width, log].join()") == "finished,100,100px,promise,event"
+    assert run(mut rt, "x.cancel(); getComputedStyle(a).opacity") == "1"
+    assert run(mut rt, "k = x.effect.getKeyframes(); [k.length, k[0].width, k[1].computedOffset, k[0].easing].join()") == "2,0px,1,linear"
+    assert run(mut rt, "x.effect.getComputedTiming().endTime + ',' + a.getAnimations().length") == "100,0"
+    assert run(mut rt, "try { a.animate({opacity: 1}, {duration: -1}) } catch (e) { e.name }") == "TypeError"
+}
+
+test "animations: CSS transitions and keyframes start, inherit, end and send events" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>@keyframes k{from{margin-left:0;color:red}to{margin-left:100px;color:blue}} .m{animation:k 100ms linear 2}</style><div id=a style='width:100px;transition:width 100ms linear'><span id=b>x</span></div>")
+    assert run(mut rt, "log = []; for (const n of ['transitionrun','transitionstart','transitionend','animationstart','animationiteration','animationend']) document.addEventListener(n, e => log.push(n.slice(0, 1) + n.slice(-3) + e.elapsedTime + (e.propertyName || e.animationName))); getComputedStyle(a).width") == "100px"
+    assert run(mut rt, "a.style.width = '200px'; getComputedStyle(a).width") == "100px"
+    run_frame(mut rt, [], 1000.0)
+    run_frame(mut rt, [], 1050.0)
+    assert run(mut rt, "getComputedStyle(a).width + a.getAnimations()[0].transitionProperty") == "150pxwidth"
+    run_frame(mut rt, [], 1110.0)
+    assert run(mut rt, "getComputedStyle(a).width + a.getAnimations().length + log.splice(0).join()") == "200px0trun0width,tart0width,tend0.1width"
+    assert run(mut rt, "a.className = 'm'; getComputedStyle(a).marginLeft") == "0px"
+    run_frame(mut rt, [], 2000.0)
+    run_frame(mut rt, [], 2050.0)
+    assert run(mut rt, "getComputedStyle(a).marginLeft + getComputedStyle(b).color") == "50pxrgb(128, 0, 128)"
+    run_frame(mut rt, [], 2120.0)
+    run_frame(mut rt, [], 2220.0)
+    assert run(mut rt, "getComputedStyle(a).marginLeft + log.splice(0).join()") == "0pxaart0k,aion0.1k,aend0.2k"
+}
+
+test "styles after single changes equal styles made from nothing" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>.a{color:red}.a .b{margin-left:3px}.b + .c{color:blue}.c > p{font-size:2em}p:first-child{padding:1px}#m .a ~ .b{color:lime}.a::before{content:'x'}li:nth-child(2){color:teal}</style><div id=m><div class=a><p class=b>1</p><p class=c>2</p></div><div class=b><p>3</p></div><ul><li>4<li>5<li>6</ul></div>")
+    rt.host.doc.log_mutations = true
+    assert run(mut rt, """
+      var seed = 7, all = [...document.querySelectorAll('#m, #m *')], rnd = n => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+      var pick = () => all[rnd(all.length)], look = () => [...document.querySelectorAll('#m, #m *')].map(e => { var s = getComputedStyle(e); return [s.color, s.fontSize, s.marginLeft, s.paddingTop, getComputedStyle(e, '::before').content].join() }).join('|');
+      var step = () => { var e = pick(), f = pick(), k = rnd(6);
+        if (k == 0) e.className = ['a', 'b', 'c', 'a b', ''][rnd(5)];
+        else if (k == 1) e.style.color = ['red', 'navy', ''][rnd(3)];
+        else if (k == 2 && e.id != 'm' && !e.contains(f)) f.appendChild(e);
+        else if (k == 3 && e.id != 'm') e.remove();
+        else if (k == 4 && e.id != 'm' && !e.contains(f) && f.parentNode && f.id != 'm') f.parentNode.insertBefore(e, f);
+        else e.style.fontSize = ['10px', '1.5em', ''][rnd(3)]; }; look() != ''
+    """) == "true"
+    let i: u32 = 0
+    while i < 150 {
+        let one = run(mut rt, "step(); if (rnd(3) == 0) step(); look()")
+        rt.host.view.sheets_dirty = true
+        let whole = run(mut rt, "look()")
+        assert one == whole
+        i += 1
+    }
+}
+
+test "CSSImportRule retains media with no fetched sheet and preserves modifiers on edits" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<style id=st></style>")
+    assert run(mut rt,"let s=st.sheet; s.insertRule('@import \"x.css\" layer(a.b) screen;'); let r=s.cssRules[0]; r.media.mediaText") == "screen"
+    assert run(mut rt,"r.media.mediaText='print'; r.cssText") == "@import url(\"x.css\") layer(a.b) print;"
+    assert run(mut rt,"s.insertRule('@import \"bad.css\" layer(a . b);'); s.cssRules[0].media.length") == "1"
+}
+
+test "hit testing: painting order, transforms, clips and text" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body style='margin:0'><div id=a style='width:100px;height:100px;overflow:hidden'><div id=b style='width:300px;height:50px'></div></div><div id=c style='position:absolute;left:20px;top:20px;width:50px;height:50px;z-index:-1'></div><div id=d style='position:absolute;left:200px;top:0;width:100px;height:20px;transform:rotate(90deg)'></div><div id=e style='position:absolute;left:0;top:0;width:30px;height:30px;pointer-events:none'></div><p id=p style='margin:0'>hello   <b id=t>world</b></p>")
+    assert run(mut rt, "at = (x, y) => document.elementsFromPoint(x, y).map(e => e.id || e.tagName).join(); at(25, 25)") == "b,a,BODY,c,HTML"
+    assert run(mut rt, "at(150, 25)") == "BODY,HTML"
+    assert run(mut rt, "at(250, -5) + '|' + at(250, 50) + '|' + at(210, 10)") == "|d,BODY,HTML|BODY,HTML"
+    assert run(mut rt, "r = t.getBoundingClientRect(); document.elementFromPoint(r.x + 2, r.y + 2) === t") == "true"
+    assert run(mut rt, "g = document.createRange(); g.setStart(p.firstChild, 0); g.setEnd(p.firstChild, 8); (g.getBoundingClientRect().right - t.getBoundingClientRect().left).toFixed(1)") == "0.0"
+    assert run(mut rt, "c = document.caretPositionFromPoint(r.x + 1, r.y + 3); c.offsetNode === t.firstChild && c.offset === 0") == "true"
+}
+
+test "scrolling keeps fixed and sticky boxes in place for scripts and hit tests" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body style='margin:0;height:3000px'><div id=f style='position:fixed;z-index:1;top:10px;left:10px;width:50px;height:20px'></div><div style='height:100px'></div><div id=s style='position:sticky;top:5px;height:30px'></div>")
+    assert run(mut rt, "y = e => e.getBoundingClientRect().top; [y(f), y(s)].join()") == "10,100"
+    assert run(mut rt, "scrollTo(0, 500); [y(f), y(s), document.elementFromPoint(20, 15) === f, document.elementFromPoint(200, 10) === s].join()") == "10,5,true,true"
+    assert run(mut rt, "scrollTo(0, 40); [y(f), y(s)].join()") == "10,60"
+    assert run(mut rt, "f.style.left = '20px'; scrollTo(0, 0); [y(f), y(s), f.offsetTop].join()") == "10,100,10"
+}
+
+test "a constructed object keeps its state when its constructor needed it early" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    assert run(mut rt, "k = new KeyframeEffect(a, {opacity: [0, 1]}, 100); m = new Animation(k); m.id = 'mine'; m.effect === k") == "true"
+    rt.ret = js.UNDEFINED
+    rt.collect()
+    rt.collect()
+    assert run(mut rt, "[m.id, m.effect === k, k.target === a, k.getTiming().duration, m.playState].join()") == "mine,true,true,100,idle"
+}
+
+test "transitions survive a script that takes their effect or keyframes away" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='width:100px;transition:width 100ms'></div>")
+    assert run(mut rt, "getComputedStyle(a).width; a.style.width = '200px'; t = a.getAnimations()[0]; t.effect.setKeyframes([]); a.style.width = '300px'; getComputedStyle(a).width; t = a.getAnimations()[0]; t.effect = null; a.style.width = '400px'; getComputedStyle(a).width; 'alive'") == "alive"
+}
+
+test "computed grid tracks are used sizes; right-to-left boxes scroll below zero" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body style='margin:0'><div id=g style='display:grid;width:300px;grid-template-columns:[a] 1fr [b c] 2fr;grid-auto-rows:20px'><i></i><i></i><i></i></div><div id=r dir=rtl style='width:100px;height:50px;overflow:auto;padding:5px'><div id=k style='width:250px;height:80px'></div></div>")
+    assert run(mut rt, "s = getComputedStyle(g); s.gridTemplateColumns + '|' + s.gridTemplateRows") == "[a] 100px [b c] 200px|20px 20px"
+    assert run(mut rt, "[r.scrollWidth, r.clientWidth, r.scrollHeight, r.scrollLeft].join()") == "260,110,90,0"
+    assert run(mut rt, "x = k.getBoundingClientRect().left; r.scrollLeft = -500; [r.scrollLeft, k.getBoundingClientRect().left - x].join()") == "-150,150"
+    assert run(mut rt, "r.scrollLeft = 50; r.scrollLeft") == "0"
+}
+
+test "transitions start and end with the frame when no script reads styles" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>#a{transition:width 100ms linear;width:10px}#a.w{width:20px}</style><div id=a></div>")
+    assert run(mut rt, "log = []; for (const n of ['transitionrun', 'transitioncancel']) a.addEventListener(n, () => log.push(n)); getComputedStyle(a).width; a.className = 'w'") == "w"
+    run_frame(mut rt, [], 1000.0)
+    run_frame(mut rt, [], 1016.0)
+    assert run(mut rt, "a.remove(); log.join()") == "transitionrun"
+    run_frame(mut rt, [], 1033.0)
+    run_frame(mut rt, [], 1050.0)
+    assert run(mut rt, "log.join()") == "transitionrun,transitioncancel"
+}
+
+test "promises of an animation that a script already holds are kept" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>@keyframes k{to{left:1px}}</style><div id=a></div>")
+    assert run(mut rt, "log = []; a.style.animation = 'k 1s'; x = a.getAnimations()[0]; f = x.finished; r = x.ready; r.then(() => log.push('ready')); f.catch(e => log.push(e.name)); [x.ready === r, x.finished === f].join()") == "true,true"
+    run_frame(mut rt, [], 1000.0)
+    assert run(mut rt, "log.join() + (x.ready === r) + (x.finished === f)") == "readytruetrue"
+    assert run(mut rt, "a.style.animation = ''; getComputedStyle(a).left") == "auto"
+    run_frame(mut rt, [], 1016.0)
+    assert run(mut rt, "log.join() + (x.finished === f)") == "ready,AbortErrorfalse"
+    assert run(mut rt, "y = a.animate({opacity: 0}, 1000); e = y.effect; q = y.ready; q.then(() => log.push('again')); y.effect = null; y.effect = e; y.ready === q") == "true"
+    run_frame(mut rt, [], 1033.0)
+    assert run(mut rt, "log.pop()") == "again"
+}
+
+test "adjacent high stacking levels survive an unrelated inline edit and hit testing" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<style>div{position:fixed;inset:0}</style><div id=a style='z-index:16777217'></div><div style='z-index:16777216'></div>")
+    assert run(mut rt,"document.elementFromPoint(3,3) === a") == "true"
+    assert run(mut rt,"a.style.opacity='1';getComputedStyle(a).zIndex") == "16777217"
+    assert run(mut rt,"document.elementFromPoint(3,3) === a") == "true"
+}
+
+test "modal dialog escapes transformed ancestors and ordinary z-index for layout and hit testing" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<style>dialog{border:none;padding:0;width:100px;height:60px}</style><div style='transform:translateX(10px);overflow:hidden;width:1px;height:1px'><dialog id=d></dialog></div><div style='position:fixed;inset:0;z-index:2147483647' id=cover></div>")
+    assert run(mut rt,"d.showModal(); getComputedStyle(d).position") == "fixed"
+    assert run(mut rt,"let r=d.getBoundingClientRect(); r.left*2+r.width===innerWidth && r.top*2+r.height===innerHeight") == "true"
+    assert run(mut rt,"document.elementFromPoint(innerWidth/2,innerHeight/2)===d") == "true"
+    assert run(mut rt,"d.close(); document.elementFromPoint(innerWidth/2,innerHeight/2)===cover") == "true"
+}
+
+test "export polls document fonts on the owning heap between tasks" {
+    let p = Page.open(net.Handle.offline()?,PageOptions {scripts:true,visuals:false})
+    defer p.close()
+    p.host.set_content("<!doctype html><p>sample</p>","https://example.test/")
+    let _ = p.evaluate("let fs=document.fonts; fs.ready.then(()=>globalThis.fontReady=true); fs.size")?
+    p.finish_for_export(deadline_in(1000))
+    assert p.evaluate("fs===document.fonts")? == "true"
+    let _ = p.evaluate("let f=new FontFace('Demo','url(data:font/woff2;base64,AA==)'); fs.add(f); f.load().catch(()=>{}); fs.size")?
+    // Ranges read without zeros in front and without wildcards.
+    assert p.evaluate("new FontFace('R','url(r)',{unicodeRange:'u+0000-00ff, U+0131,U+4??, U+10FFFF, U+0'}).unicodeRange")? == "\"U+0-FF, U+131, U+400-4FF, U+10FFFF, U+0\""
+    p.finish_for_export(deadline_in(1000))
+    assert p.evaluate("fs.has(f)")? == "true"
+}
+
+test "selectorText accepts relative scoped selectors without adding an ampersand" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<style>@scope (.box) {.old{color:green}}</style><div class=box><i class=item id=t></i></div>")
+    assert run(mut rt,"let r=document.styleSheets[0].cssRules[0].cssRules[0];r.selectorText='> .item';r.selectorText") == "> .item"
+    assert run(mut rt,"getComputedStyle(t).color") == "rgb(0, 128, 0)"
+    assert run(mut rt,"r.selectorText='> > .bad';r.selectorText") == "> .item"
+}
+
+test "getComputedStyle says transform without the individual transforms, and in 3D" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt,"<style>div{width:50px;height:20px}</style><div id=a style='scale:1.1;translate:0 -50%'></div><div id=b style='rotate:90deg;transform:translate(50%,10px)'></div><div id=c style='transform:rotateY(180deg)'></div><div id=d style='transform:translate3d(-100%,0,0)'></div><div id=e style='transform:perspective(100px) translate3d(50%,0,20px)'></div>")
+    assert run(mut rt,"getComputedStyle(a).transform") == "none"
+    assert run(mut rt,"a.getBoundingClientRect().width") == "55"
+    assert run(mut rt,"getComputedStyle(b).transform") == "matrix(1, 0, 0, 1, 25, 10)"
+    assert run(mut rt,"getComputedStyle(c).transform") == "matrix3d(-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1)"
+    assert run(mut rt,"getComputedStyle(d).transform") == "matrix(1, 0, 0, 1, -50, 0)"
+    assert run(mut rt,"getComputedStyle(e).transform") == "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.01, 25, 0, 20, 0.8)"
+}
+
+test "thousands of finished animations and adoptedStyleSheets reuse native modules without overflowing" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body><p id=p>x</p></body>")
+    let before_mods = rt.mods.len()
+    assert run(mut rt, "let resolved=0, events=0; for(let i=0;i<4500;i++){ const a=p.animate([{opacity:0},{opacity:1}],0); a.finished.then(()=>{ resolved++ }); a.onfinish=()=>{ events++ }; } resolved") == "0"
+    run_frame(mut rt, [], 16.0)
+    run_frame(mut rt, [], 32.0)
+    assert run(mut rt, "resolved + '|' + events") == "4500|4500"
+    assert run(mut rt, "const sh=new CSSStyleSheet(); sh.replaceSync('b{color:rgb(255,0,0)}'); let thrown=0, last=null; for(let i=0;i<4500;i++){ const h=document.createElement('div'); const r=h.attachShadow({mode:'open'}); r.innerHTML='<b>x</b>'; document.body.append(h); try{ r.adoptedStyleSheets=[sh] }catch(e){ thrown++ } last=r } thrown + '|' + getComputedStyle(last.firstChild).color") == "0|rgb(255, 0, 0)"
+    assert rt.mods.len() <= before_mods + 4
+}
+
+test "ten thousand finished animations and adoptedStyleSheets stay within cached native modules" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><body><p id=p>x</p></body>")
+    let before_mods = rt.mods.len()
+    assert run(mut rt, "let resolved=0, events=0; for(let i=0;i<10000;i++){ const a=p.animate([{opacity:0},{opacity:1}],0); a.finished.then(()=>{ resolved++ }); a.onfinish=()=>{ events++ }; } resolved") == "0"
+    run_frame(mut rt, [], 16.0)
+    run_frame(mut rt, [], 32.0)
+    assert run(mut rt, "resolved + '|' + events") == "10000|10000"
+    assert run(mut rt, "const sh=new CSSStyleSheet(); sh.replaceSync('b{color:rgb(255,0,0)}'); let thrown=0, lastHost=null, lastRoot=null; for(let i=0;i<10000;i++){ const h=document.createElement('div'); const r=h.attachShadow({mode:'open'}); r.innerHTML='<b>x</b>'; try{ r.adoptedStyleSheets=[sh] }catch(e){ thrown++ } lastHost=h; lastRoot=r } document.body.append(lastHost); thrown + '|' + getComputedStyle(lastRoot.firstChild).color") == "0|rgb(255, 0, 0)"
+    assert rt.mods.len() <= before_mods + 4
+}

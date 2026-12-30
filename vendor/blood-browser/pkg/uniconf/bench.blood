@@ -1,0 +1,34 @@
+namespace uniconf
+
+/// Release microbenchmark. Report input bytes/ns (scaled to decimal MB/s) including
+/// allocation, with sample positions changing across calls. Not a conformance test.
+priv fn time_op(name: str, bytes: u64, copies: u64, work: u64 -> u64) needs { std.sys.Stdio } {
+    let check: u64 = 0
+    let start = std.perf.now_ns()
+    for i in 0..copies { check += work(i).black_box() }
+    let ns = std.num.max(1, std.perf.now_ns() - start)
+    let speed = bytes * copies * 1000 / ns
+    std.sys.Stdio.eprintln("$name: $speed MB/s ($bytes bytes x $copies, $ns ns, checksum $check)")
+}
+
+pub fn throughput() needs { std.sys.Stdio } {
+    let ascii = ""
+    let mix = ""
+    for _ in 0..256 {
+        ascii.push("A paragraph of mostly plain English text, plus 42 numbers. ")
+        mix.push("A\u{301}lpha 123. שלום (عربي) 世界と日本語 한글, 👨‍👩‍👦! ")
+    }
+    time_op("ASCII bidi", ascii.len(), 20000) { i => fonts.bidi_levels(ascii, .None)[i % ascii.len()].to_u64() }
+    time_op("ASCII line", ascii.len(), 2000) { i => fonts.line_breaks(ascii)[i % ascii.len()].to_u64() }
+    time_op("mixed bidi", mix.len(), 250) { i => fonts.bidi_levels(mix, .None)[i % mix.len()].to_u64() }
+    time_op("mixed line", mix.len(), 250) { i => fonts.line_breaks(mix)[i % mix.len()].to_u64() }
+    time_op("scripts", mix.len(), 250) { _ => fonts.script_runs(mix).len() }
+    time_op("word", mix.len(), 250) { _ => fonts.word_breaks(mix).len() }
+    time_op("grapheme", mix.len(), 250) { _ => fonts.grapheme_breaks(mix).len() }
+    time_op("NFC", mix.len(), 250) { _ => unorm.nfc(mix).len() }
+    time_op("fold", mix.len(), 250) { _ => unorm.case_fold(mix).len() }
+}
+
+pub fn font_throughput(b: [u8]) needs { std.sys.Stdio } {
+    time_op("web font", b.len(), 20) { _ => fonts.unwrap(b).len() }
+}

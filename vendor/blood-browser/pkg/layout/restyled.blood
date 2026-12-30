@@ -1,0 +1,145 @@
+namespace layout
+
+priv const SPLIT: u32 = 0xFFFF_FFFE
+
+/// The tree for styles that replace others of the same pool, when no box can come out different: every
+/// changed style has the same layout inputs, and no transform moves the edge of what scrolls. Only the
+/// boxes' style numbers change. False leaves the tree as it is, for a solve.
+///
+/// The caller vouches for everything that isn't style: nodes, text, fonts, images, the viewport. `was` and
+/// `pseudos` are the styles that the tree was solved or last rebound with.
+pub fn Tree.try_styles(mut t:Tree, d:dom.Document, s:css.Styles, was:Vec<u32>, pseudos:Map<(u32,css.Pseudo),u32>) -> bool {
+    if t.cut || d.version != s.version || d.nodes.len() < t.of_node.len() || was.len() > s.of_node.len() ||
+        pseudos.len() != s.pseudos.len() { return false }
+    // Most passes change nothing, or something that layout looks at. Tell both before looking at boxes.
+    if !may_keep(s,was) { return false }
+    // Where each old style went. SPLIT: not to one place, so its boxes have to say whose they are.
+    let to:Vec<u32> = Vec.filled(s.pool.len(),NONE)
+    let pairs:Set<(u32,u32)> = Set.new()
+    let list:Vec<(u32,u32)> = []
+    for i in 0..s.of_node.len() {
+        let id = s.of_node[i]
+        let old = if i < was.len() { was[i] } else { css.NO_STYLE }
+        if old == id && id == css.NO_STYLE { continue }
+        if old >= to.len() || id >= to.len() { return false }
+        to[old] = if to[old] == NONE || to[old] == id { id } else { SPLIT }
+        if old != id && pairs.insert((old,id)) { list.push((old,id)) }
+    }
+    let keys = s.pseudos.keys_view()
+    let ids = s.pseudos.values_view()
+    let old_keys = pseudos.keys_view()
+    let olds = pseudos.values_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let id = ids[i]
+        // Nearly always the same map with the same order.
+        let old = if old_keys[i] == key { olds[i] } else { pseudos.lookup(key) ?? css.NO_STYLE }
+        if old >= to.len() || id >= to.len() { return false }
+        to[old] = if to[old] == NONE || to[old] == id { id } else { SPLIT }
+        if old == id { continue }
+        if key.1 is .FirstLine | .FirstLetter { return false }
+        if pairs.insert((old,id)) { list.push((old,id)) }
+    }
+    if pairs.is_empty() {
+        while t.of_node.len() < d.nodes.len() { t.of_node.push(NONE) }
+        t.version = d.version
+        return true
+    }
+    if !s.size_parents.is_empty() { return false }
+    let moving = false
+    for pair in list {
+        match s.layout_change(pair.0,pair.1,pairs) {
+            .None => {}
+            .Transform => moving = true
+            .Some => return false
+        }
+    }
+    let fixes:Vec<(u32,u32)> = []
+    for i in 1..t.boxes.len().to_u32() {
+        let b = t.boxes[i]
+        if b.style >= to.len() || to[b.style] == NONE || to[b.style] == b.style { continue }
+        let id = to[b.style]
+        if id == SPLIT {
+            id = owner_style(t,d,s,was,i)
+            if id == NONE { return false }
+        }
+        if id == b.style { continue }
+        if b.kind is .Replaced && reframed(s,b.style,id) || moving && !same_reach(t,s,i,id) { return false }
+        fixes.push((i,id))
+    }
+    for f in fixes { t.boxes[f.0].style = f.1 }
+    while t.of_node.len() < d.nodes.len() { t.of_node.push(NONE) }
+    if !t.retained.is_empty() { t.retained[0].rebound = true; t.retained[0].prefix.clear() }
+    t.version = d.version
+    true
+}
+
+/// False when some changed style can't leave the boxes alone. Cheap, and true for sure when nothing changed.
+priv fn may_keep(s:css.Styles, was:Vec<u32>) -> bool {
+    for i in 0..s.of_node.len() {
+        let id = s.of_node[i]
+        let old = if i < was.len() { was[i] } else { css.NO_STYLE }
+        if id == old { continue }
+        if id >= s.pool.len() || old >= s.pool.len() || s.pool[id].display != s.pool[old].display { return false }
+    }
+    true
+}
+
+/// The new style of a box whose old one served several elements, by the element it is for.
+priv fn owner_style(t:Tree, d:dom.Document, s:css.Styles, was:Vec<u32>, i:u32) -> u32 {
+    let b = t.boxes[i]
+    // Generated text and images hang below the box of their pseudo-element.
+    if !(b.pseudo is .None | .Marker) { return NONE }
+    let n = b.node
+    if n.is_none() {
+        if b.kind is .Text | .Replaced { return NONE }
+        // Anonymous wrappers inherit their owner's paint style, not that of the child which caused them.
+        let at = b.parent
+        while at != NONE && t.boxes[at].node.is_none() { at = t.boxes[at].parent }
+        if at == NONE || !(t.boxes[at].pseudo is .None) { return NONE }
+        n = t.boxes[at].node
+    } else if b.kind is .Text {
+        // Includes dropped whitespace and display:contents.
+        n = d.at(n).parent
+    }
+    if n.ix >= was.len() || was[n.ix] != b.style || s.of_node[n.ix] == css.NO_STYLE { return NONE }
+    s.of_node[n.ix]
+}
+
+/// Whether the transform of a box can change without a change to any scrollable extent: the box stays
+/// inside what something else reaches, before and after.
+priv fn same_reach(t:Tree, s:css.Styles, b:u32, next:u32) -> bool {
+    let x = t.boxes[b]
+    if s.pool[x.style].transform.is_empty() && s.pool[next].transform.is_empty() { return true }
+    if x.kind is .Text | .Inline | .Break | .WordBreak | .Marker { return true }
+    let p = x.origin
+    if p == NONE || (p == 0 && s.pool[x.style].position is .Fixed) { return true }
+    // What begins before the edge counts where content scrolls the other way.
+    let at = p
+    while at != NONE {
+        if t.boxes[at].scroll_back != 0 { return false }
+        at = t.boxes[at].origin
+    }
+    let port = t.boxes[p]
+    let bd = port.scroll_edges()
+    let w = fmax(x.w,x.scroll_w + x.border.l)
+    let h = fmax(x.h,x.scroll_h + x.border.t)
+    // What reaches this far whatever the transform: the container itself, and a child's place in the flow.
+    let wide = port.w - bd.l - bd.r
+    let high = port.h - bd.t - bd.b
+    if s.pool[x.style].position is .Static {
+        wide = fmax(wide,x.x + x.w - bd.l)
+        high = fmax(high,x.y + x.h - bd.t)
+    }
+    for id in [x.style,next] {
+        let c:view css.ComputedStyle = s.pool[id]
+        let m = css.transform_matrix(s,c.transform,x.w,x.h)
+        let ox = s.resolve(c.transform_origin.0,x.w)
+        let oy = s.resolve(c.transform_origin.1,x.h)
+        let origin = m.apply(-ox,-oy)
+        let right = sane(x.x + ox + origin.x + fmax(m.a*w,0.0) + fmax(m.c*h,0.0)) - bd.l
+        let bottom = sane(x.y + oy + origin.y + fmax(m.b*w,0.0) + fmax(m.d*h,0.0)) - bd.t
+        if !(right <= wide || right < port.scroll_w) || !(bottom <= high || bottom < port.scroll_h) { return false }
+    }
+    true
+}

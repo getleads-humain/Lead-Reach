@@ -1,0 +1,180 @@
+/// What an `<img>` shows after a script had to do with it.
+///
+/// A script sets one attribute after the other, in any order: React gives an image its `src` before `loading="lazy"`, others `srcset`
+/// before `sizes` or `crossorigin` last. HTML's "update the image data" therefore only notes that something changed, and decides
+/// once, in a microtask, with everything as it is by then. Here `Host` keeps the list of such images, whoever has the runtime calls
+/// `queue_images` after, and `Host.decide_images` is what the microtask runs.
+///
+/// Two things don't wait: a picture this document has already is there as soon as it's asked for, so that `img.complete` can be read
+/// on the next line, and an image without a source is empty at once. Images the parser makes don't come here (loader_scan.blood).
+namespace web
+
+/// Whether images are loaded at all when scripts ask: for a picture, or because a script can wait for `load`.
+priv fn pictures_wanted(h: Host) -> bool { h.o.visuals || (h.o.scripts && h.io.waker.is_some()) }
+
+/// Whether `n` belongs to the page: not to a document that a script made, nor to what a `<template>` holds.
+priv fn of_page(d: dom.Document, n: base.NodeId) -> bool {
+    if d.at(n).owner != dom.PAGE { return false }
+    let top = d.root_of(n)
+    while d.at(top).flags & dom.F_SHADOW_ROOT != 0 { top = d.root_of(d.at(top).host) }
+    !(d.at(top).kind is .Fragment && d.at(top).host.is_some())
+}
+
+priv fn has_source(d: dom.Document, n: base.NodeId) -> bool {
+    d.has_attr(n, base.atom.SRC) || d.has_attr(n, base.atom.SRCSET) || in_picture(d, n)
+}
+
+priv fn in_picture(d: dom.Document, n: base.NodeId) -> bool {
+    let up = d.at(n).parent
+    up.is_some() && d.is_element(up, base.atom.PICTURE)
+}
+
+pub fn undecided_image(h: Host, n: base.NodeId) -> bool { h.view.undecided_ix.contains(n.ix) }
+
+/// Decide about image `n` soon. `again` as in `show_image`.
+priv fn note_image(mut h: Host, n: base.NodeId, again: bool) {
+    // It was broken, and now something is to come: another box.
+    if !h.view.images.contains(n.ix) { h.view.layout_dirty = true }
+    if again { abandon_decodes(mut h, n) }
+    if h.view.undecided_ix.insert(n.ix) { h.view.undecided.push((n, again)); return }
+    if !again { return }
+    let i = h.view.undecided.len()
+    while i > 0 {
+        i -= 1
+        if h.view.undecided[i].0 == n { h.view.undecided[i].1 = true; return }
+    }
+}
+
+/// Whether `n` names a source whose address makes no sense, like `//[`.
+priv fn nowhere(h: Host, n: base.NodeId) -> bool { source_of(h, n) is .Some(s) && h.resolve(s.0).is_none() }
+
+priv fn forget_image(mut h: Host, n: base.NodeId) {
+    if !h.view.undecided_ix.remove(n.ix) { return }
+    h.view.undecided.retain { x => x.0 != n }
+}
+
+/// An attribute of image `n` that says what it shows was set or removed.
+priv fn image_changed(mut h: Host, n: base.NodeId, name: base.Atom) {
+    if !pictures_wanted(h) || !of_page(h.doc, n) { return }
+    // What is on its way isn't stopped by `lazy`, and what is here isn't asked for again by `eager`.
+    if name == base.atom.LOADING && (!has_source(h.doc, n) || h.view.images.contains(n.ix) && !h.view.lazy.contains(n)) { return }
+    // The other two count when they mean something else than before, which `show_image` can tell.
+    let again = name == base.atom.SRC || name == base.atom.SRCSET || name == base.atom.SIZES
+    if name != base.atom.LOADING {
+        if known_picture(h, n) {
+            abandon_decodes(mut h, n)
+            forget_image(mut h, n)
+            image_element(mut h, n, again)
+            return
+        }
+        if source_of(h, n).is_none() && h.view.images.remove(n.ix) is .Some(_) { h.view.layout_dirty = true }
+    }
+    note_image(mut h, n, again)
+}
+
+/// Whether this document has the very picture that `n` asks for: HTML's list of available images.
+priv fn known_picture(h: Host, n: base.NodeId) -> bool {
+    if h.view.ready_images.is_empty() { return false }
+    let .Some(s) = source_of(h, n) else { return false }
+    let .Some(u) = h.resolve(s.0) else { return false }
+    let .Some(ix) = h.image_ix.lookup(picture_key(h, n, u)) else { return false }
+    h.images[ix].state is .Done && h.view.ready_images.contains(ix)
+}
+
+/// Image `n` in the tree `top` that a script put into the document. One that has its picture keeps it, unless it came into a
+/// `<picture>` just now, which chooses for it.
+priv fn image_connected(mut h: Host, n: base.NodeId, top: base.NodeId) {
+    if !h.o.visuals || !has_source(h.doc, n) { return }
+    // A whole `<picture>` that moves has chosen already. A script that waits for `load` once `complete` is false would wait for ever.
+    let came = n == top && in_picture(h.doc, n)
+    if came || !h.view.images.contains(n.ix) { note_image(mut h, n, came) }
+}
+
+/// `list` came into `<picture>` `parent`, which isn't in the document: it chooses there as well.
+priv fn picture_filled(mut rt: js.Runtime, parent: base.NodeId, list: [base.NodeId]) {
+    if !rt.host.o.visuals || !of_page(rt.host.doc, parent) { return }
+    let sources = false
+    for n in list {
+        if rt.host.doc.is_element(n, base.atom.IMG) { if has_source(rt.host.doc, n) { note_image(mut rt.host, n, true) } }
+        else if rt.host.doc.is_element(n, base.atom.SOURCE) { sources = true }
+    }
+    if sources { rt.host.sources_changed(parent) }
+    queue_images(mut rt)
+}
+
+/// Image `n` was taken out of `parent`. A `<picture>` no longer chooses for it.
+priv fn image_left(mut h: Host, n: base.NodeId, parent: base.NodeId) {
+    if h.o.visuals && h.doc.is_element(n, base.atom.IMG) && h.doc.is_element(parent, base.atom.PICTURE) { note_image(mut h, n, true) }
+}
+
+/// Images that a script made from markup or by copying, in a tree of the page that may never be put into it: they load all the same.
+/// Not in a template, and not for an output without pictures.
+priv fn images_made(mut rt: js.Runtime, top: base.NodeId, owner: base.NodeId) {
+    if !rt.host.o.visuals || !rt.host.o.scripts || owner != dom.PAGE { return }
+    let at = top
+    while at.is_some() {
+        if rt.host.doc.is_element(at, base.atom.IMG) && has_source(rt.host.doc, at) { note_image(mut rt.host, at, false) }
+        at = rt.host.doc.next_in(at, top)
+    }
+    queue_images(mut rt)
+}
+
+/// To be called after whatever may have noted an image.
+pub fn queue_images(mut rt: js.Runtime) {
+    if rt.host.view.undecided.is_empty() || rt.host.view.deciding { return }
+    if !rt.host.o.scripts || rt.host.view.sandbox_scripts { rt.host.decide_images(); return }
+    rt.host.view.deciding = true
+    let m = dom_module(mut rt)
+    let f = rt.new_native(m, JOB_IMAGES, "", 0)
+    rt.enqueue(f)
+}
+
+pub fn Host.decide_images(mut h: Host) {
+    h.view.deciding = false
+    let list = std.mem.take(mut h.view.undecided)
+    h.view.undecided_ix.clear()
+    for x in list { decide_image(mut h, x.0, x.1) }
+}
+
+priv fn decide_image(mut h: Host, n: base.NodeId, again: bool) {
+    if !h.doc.is_element(n, base.atom.IMG) { return }
+    if source_of(h, n).is_none() {
+        drop_lazy(mut h, n)
+        if h.view.images.remove(n.ix) is .Some(_) { h.view.layout_dirty = true }
+        // `src=""` is a mistake that is reported; no `src` is none.
+        if again && h.o.scripts && h.doc.has_attr(n, base.atom.SRC) { h.view.scripts.resources.push((n, false)) }
+        return
+    }
+    if nowhere(h, n) {
+        drop_lazy(mut h, n)
+        if h.view.images.remove(n.ix) is .Some(_) { h.view.layout_dirty = true }
+        if h.o.scripts { h.view.scripts.resources.push((n, false)) }
+        return
+    }
+    let attached = connected(h.doc, n)
+    if waits_for_view(h, n) && !known_picture(h, n) {
+        // Only where it can be seen it will ever load. Nobody looks when there is no picture to make.
+        if attached && h.o.visuals && !h.view.lazy.contains(n) { h.view.lazy.push(n) }
+        return
+    }
+    drop_lazy(mut h, n)
+    image_element(mut h, n, again)
+}
+
+/// `loading=lazy`, where that counts: without scripts it would tell the server how far the reader scrolled.
+priv fn waits_for_view(h: Host, n: base.NodeId) -> bool {
+    if !std.text.eq_ignore_ascii_case(attr_or_empty(h.doc, n, base.atom.LOADING), "lazy") || h.view.sandbox_scripts || h.tools.scripts_off { return false }
+    // A picture of the whole page shows it wherever it is. Some still need its width first.
+    !h.o.load_lazy || !connected(h.doc, n) || automatic_slot(attr_or_empty(h.doc, n, base.atom.SIZES)) || in_picture(h.doc, n)
+}
+
+priv fn drop_lazy(mut h: Host, n: base.NodeId) {
+    if h.view.lazy.is_empty() { return }
+    if (try h.view.lazy.index_of(n)) is .Ok(i) { let _ = try h.view.lazy.remove(i) }
+}
+
+/// Lazy images are judged by where they are when the page is drawn. Before the load event that happens only if loading takes
+/// longer than a frame: a script that moves things in `onload` of a quick page comes first.
+priv fn drawn(h: Host) -> bool {
+    !h.o.scripts || h.view.scripts.loaded || h.view.ready_at != 0 && now() >= h.view.ready_at + FRAME_NS
+}

@@ -1,0 +1,23 @@
+namespace web
+
+test "page reads are scoped and a getter called by evaluation cannot allocate forever" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("""
+        <body>available<script>
+          const state={get value(){
+            let held=[];
+            for (let i=0;i<4096;i++) held.push(new Array(1024).fill(i));
+            return held.length
+          }};
+        </script>
+        """, "https://example.test/")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("document.body.innerText")? == "\"available\""
+    let ix = p.host.view.scripts.realm
+    p.runtimes[ix].set_heap_limit(4096)
+    assert p.evaluate("document.body.innerText")? == "\"available\""
+    let .Err(err) = try p.evaluate("state.value") else { assert false; return }
+    assert err.message.contains("heap limit") && !p.runtimes[ix].asked
+    assert p.evaluate("document.body.innerText")? == "\"available\""
+}

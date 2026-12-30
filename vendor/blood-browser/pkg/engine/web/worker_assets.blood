@@ -1,0 +1,53 @@
+/// A worker may keep immutable parse results only in the same committed
+/// network partition. A byte hit is *after* normal acquisition and policy
+/// checks; no selector index, owner, CSSOM wrapper or loaded URL crosses
+/// the page boundary.
+namespace web
+
+priv struct SheetMemo {
+    sheet:css.Sheet
+    quirks:dom.Quirks
+    cost:u64
+}
+
+priv struct WorkerAssets {
+    active:bool = false
+    sheets:Vec<SheetMemo> = []
+    cost:u64 = 0
+    fonts:fonts.WebCache = fonts.WebCache.new()
+}
+
+pub fn WorkerFonts.begin_assets(mut cache:WorkerFonts,retain:bool,record:bool) {
+    if !retain { cache.assets = WorkerAssets {} }
+    // Only the network worker can attest to the previous session ticket
+    // and policy. Never use a caller-provided session name as a key.
+    if !retain || !record || !cache.allow_scripts { cache.scripts = js.ScriptCache.new() }
+    cache.scripts.enabled = record && cache.allow_scripts
+    cache.assets.active = record
+}
+
+/// `reader`: the page's styles are for the extractors alone, and so is what this gives.
+priv fn memo_sheet(mut memo:WorkerAssets,text:str,url:str,quirks:dom.Quirks,reader:bool) -> css.Sheet {
+    if reader { return css.parse_reader_sheet(text,url,quirks) }
+    if !memo.active || text.len() < 384 || text.len() > 262144 || url.len()>4096 {
+        return css.parse_document_sheet(text,url,quirks)
+    }
+    let i = memo.sheets.len()
+    while i>0 {
+        i -= 1
+        let entry:view SheetMemo = memo.sheets[i]
+        if entry.quirks != quirks || entry.sheet.source.len()!=text.len() || entry.sheet.base_url!=url || entry.sheet.source!=text { continue }
+        return entry.sheet.clone()
+    }
+    let sheet = css.parse_document_sheet(text,url,quirks)
+    let weight = text.len()*8 + url.len() + (sheet.rules.len()+sheet.at_rules.len())*1024
+    if weight <= 2097152 && sheet.source == text {
+        while memo.sheets.len()>=16 || memo.cost+weight>8388608 {
+            let item = memo.sheets.remove(0) catch { NotFound {} => return sheet }
+            memo.cost -= item.cost
+        }
+        memo.sheets.push(SheetMemo {sheet:sheet.clone(),quirks,cost:weight})
+        memo.cost += weight
+    }
+    sheet
+}

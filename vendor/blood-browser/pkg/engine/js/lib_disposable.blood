@@ -1,0 +1,169 @@
+namespace js
+
+priv fn install_disposable(mut rt: Runtime) {
+    let m = rt.add_mod(NativeMod { f: disposable_dispatch })
+    for offset in [0u32, 8u32] {
+        let sync = offset == 0
+        let p = rt.proto(if sync { P_DISPOSABLE_STACK } else { P_ASYNC_DISPOSABLE_STACK })
+        let name = if sync { "DisposableStack" } else { "AsyncDisposableStack" }
+        let ctor = rt.new_ctor(m, offset, name, 0, p)
+        rt.define_global(name, ctor)
+        rt.set_tag(p, name)
+        rt.install(p, m, [
+            Def { name: "disposed", id: offset + 1, kind: .Getter }
+            Def { name: "use", id: offset + 2, len: 1 }
+            Def { name: "adopt", id: offset + 3, len: 2 }
+            Def { name: "defer", id: offset + 4, len: 1 }
+            Def { name: "move", id: offset + 5 }
+        ])
+        let f = rt.new_native(m, offset + 6, if sync { "dispose" } else { "disposeAsync" }, 0)
+        rt.define_flags(p, if sync { js.sym.DISPOSE } else { js.sym.DISPOSE_ASYNC }, f, HIDDEN)
+        rt.define_flags(p, if sync { js.sym.AT_DISPOSE } else { js.sym.AT_ASYNC_DISPOSE }, f, HIDDEN)
+    }
+}
+
+priv fn disposable_dispatch(mut rt: Runtime, id: u32, base: u32, argc: u32) -> bool {
+    let result = disposable(mut rt, id, Args { base, argc }) catch {
+        Throw { v } => { return rt.threw(v) }
+    }
+    rt.ret = result
+    true
+}
+
+priv fn suppress_disposal(mut rt: Runtime, next: Value, previous: Value) -> Value {
+    if previous.is_empty() { return next }
+    let e = rt.new_error(P_SUPPRESSED_ERROR, "An error was suppressed during disposal")
+    rt.define_flags(e, js.sym.ERROR, next, HIDDEN)
+    rt.define_flags(e, js.sym.SUPPRESSED, previous, HIDDEN)
+    e
+}
+
+priv fn invoke_resource(mut rt: Runtime, list: u32) -> Value fails { Throw } {
+    let op = rt.list_get(list, 1).ix()
+    let x = rt.list_get(list, 2)
+    let f = rt.list_get(list, 3)
+    if f.is_undefined() { return UNDEFINED }
+    if op == 3 { return rt.call(f, UNDEFINED, [x])? }
+    if op == 4 { return rt.call(f, UNDEFINED, [])? }
+    let result = rt.call(f, x, [])?
+    // Wrapped synchronous disposers discard the return value.
+    if op == 7 { UNDEFINED } else { result }
+}
+
+/// Async disposal swaps the stack into the continuation; another call
+/// sees an already disposed stack and resolves independently.
+priv fn dispose_resume(mut rt: Runtime, m: u32, p: Value, head: Value, error: Value, awaited: bool) {
+    let node = head
+    let failure = error
+    let empty_await = false
+    while node.is_cell() {
+        let list = node.ix()
+        node = rt.list_get(list, 0)
+        if rt.list_get(list, 3).is_undefined() {
+            empty_await = true
+            continue
+        }
+        let value = invoke_resource(mut rt, list) catch {
+            Throw { v } => {
+                if rt.list_get(list, 1).ix() != 7 {
+                    failure = suppress_disposal(mut rt, v, failure)
+                    continue
+                }
+                let rejected = rt.new_promise()
+                rt.reject(rejected, v)
+                rejected
+            }
+        }
+        let wait = rt.promise_of(value) catch {
+            Throw { v } => { failure = suppress_disposal(mut rt, v, failure); continue }
+        }
+        let yes = rt.new_native_with(m, 16, "", 1, [p, node, failure])
+        let no = rt.new_native_with(m, 17, "", 1, [p, node, failure])
+        let _ = rt.then(wait, yes, no)
+        return
+    }
+    if empty_await && !awaited {
+        rt.enqueue(rt.new_native_with(m, 16, "", 1, [p, node, failure]))
+        return
+    }
+    if failure.is_empty() { rt.resolve(p, UNDEFINED) } else { rt.reject(p, failure) }
+}
+
+priv fn disposable(mut rt: Runtime, id: u32, a: Args) -> Value fails { Throw } {
+    let o = rt.this(a)
+    let f = rt.callee(a)
+    let m = rt.hidden(f, 0).ix() & 4095
+    let x = rt.arg(a, 0)
+    if id >= 16 {
+        let failure = rt.hidden(f, 4)
+        if id == 17 { failure = suppress_disposal(mut rt, x, failure) }
+        dispose_resume(mut rt, m, rt.hidden(f, 2), rt.hidden(f, 3), failure, true)
+        return UNDEFINED
+    }
+    let sync = id < 8
+    let state = if sync { STATE_DISPOSABLE } else { STATE_ASYNC_DISPOSABLE }
+    let proto = if sync { P_DISPOSABLE_STACK } else { P_ASYNC_DISPOSABLE_STACK }
+    let op = id & 7
+    if op == 0 {
+        if rt.new_target.is_undefined() { fail rt.type_error("Disposable stack requires new") }
+        let p = rt.proto_from_new_target(proto)?
+        return rt.new_state_object(p, state, [FALSE, UNDEFINED])
+    }
+    if id == 14 {
+        let p = rt.new_promise()
+        if !rt.is_state(o, state) {
+            let e = rt.type_error("Invalid async stack receiver")
+            rt.reject(p, e.v)
+        } else {
+            let head = rt.hidden(o, 2)
+            rt.set_hidden(o, 1, TRUE)
+            rt.set_hidden(o, 2, UNDEFINED)
+            dispose_resume(mut rt, m, p, head, EMPTY, false)
+        }
+        return p
+    }
+    if !rt.is_state(o, state) { fail rt.type_error("Invalid disposable stack receiver") }
+    if op == 1 { return rt.hidden(o, 1) }
+    if rt.hidden(o, 1) == TRUE {
+        if op == 6 { return UNDEFINED }
+        fail rt.reference_error("Stack already disposed")
+    }
+    if op == 5 || op == 6 {
+        let head = rt.hidden(o, 2)
+        rt.set_hidden(o, 1, TRUE)
+        rt.set_hidden(o, 2, UNDEFINED)
+        if op == 5 { return rt.new_state_object(rt.proto(proto), state, [FALSE, head]) }
+        let failure = EMPTY
+        while head.is_cell() {
+            let _ = invoke_resource(mut rt, head.ix()) catch {
+                Throw { v } => { failure = suppress_disposal(mut rt, v, failure); UNDEFINED }
+            }
+            head = rt.list_get(head.ix(), 0)
+        }
+        if !failure.is_empty() { fail Throw { v: failure } }
+        return UNDEFINED
+    }
+    let method = if op == 3 { rt.arg(a, 1) } else { x }
+    let mode = op
+    if op == 2 {
+        if x.is_nullish() {
+            if sync { return x }
+            method = UNDEFINED
+        } else {
+            if !x.is_object() { fail rt.type_error("Resource is not an object") }
+            method = if sync { UNDEFINED } else { rt.get_method(x, js.sym.AT_ASYNC_DISPOSE)? }
+            if method.is_undefined() {
+                method = rt.get_method(x, js.sym.AT_DISPOSE)?
+                if !sync { mode = 7 }
+            }
+            if method.is_undefined() { fail rt.type_error("Missing dispose method") }
+        }
+    } else if !rt.is_callable(method) { fail rt.type_error("Disposer is not callable") }
+    let list = rt.new_list(4)
+    rt.list_set(list, 0, rt.hidden(o, 2))
+    rt.list_set(list, 1, Value.raw(mode.to_u64()))
+    rt.list_set(list, 2, x)
+    rt.list_set(list, 3, method)
+    rt.set_hidden(o, 2, Value.cell(list))
+    if op == 4 { UNDEFINED } else { x }
+}

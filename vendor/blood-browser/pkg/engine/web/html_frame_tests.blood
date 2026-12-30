@@ -1,0 +1,244 @@
+namespace web
+
+test "HTML: same-origin windows use live child DOM, prototypes and callback receivers" {
+    let p = input_page("<title>main</title><iframe id=f srcdoc='<title>inside</title><p>child</p>'></iframe>")?
+    defer p.close()
+    assert p.evaluate("var f=document.querySelector('iframe'), w=f.contentWindow, d=f.contentDocument; w===w.self && w!==window && w.parent===window && w.top===window")? == "true"
+    assert p.evaluate("d===w.document && d.defaultView===w && w.frameElement===f && d.title==='inside'")? == "true"
+    assert p.evaluate("d.title='changed'; w.eval('document.title')")? == "\"changed\""
+    assert p.evaluate("var x=d.createElement('span'); x.textContent='live'; d.body.appendChild(x); w.eval('document.body.lastChild.textContent')")? == "\"live\""
+    assert p.evaluate("w.eval('window.parent.document.title=\"from child\"'); document.title")? == "\"from child\""
+    assert p.evaluate("x instanceof w.HTMLElement && !(x instanceof HTMLElement) && w.Array!==Array")? == "true"
+    assert p.evaluate("var seen=0; w.callback=function(n){seen=n;return n+1}; w.eval('callback(4)')===5 && seen===4")? == "true"
+}
+
+test "HTML: nested frame creation during a crossing preserves all heap positions" {
+    let p = input_page("<iframe id=f></iframe><iframe id=g></iframe>")?
+    defer p.close()
+    assert p.evaluate("var f=document.querySelector('#f'), g=document.querySelector('#g'), w=f.contentWindow; w.n=1; g.contentWindow.n=2; var nested=w.document.createElement('iframe'); w.document.body.appendChild(nested); nested.contentWindow.n=3; nested.contentWindow.parent===w && nested.contentWindow.top===window")? == "true"
+    assert p.evaluate("w.n+g.contentWindow.n+nested.contentWindow.n")? == "6"
+}
+
+test "HTML: sandboxed origin denies direct document access" {
+    let p = input_page("<iframe sandbox srcdoc='secret'></iframe>")?
+    defer p.close()
+    assert p.evaluate("var f=document.querySelector('iframe'),error=''; try { f.contentWindow.document } catch(e) { error=e.name } f.contentDocument===null && error==='SecurityError'")? == "true"
+}
+
+test "HTML: postMessage across frames copies at send, checks origin, preserves event.source" {
+    let p = input_page("<iframe id=f srcdoc='<script>onmessage=e=>parent.postMessage({n:e.data.n,ok:e.source===parent,origin:e.origin},e.origin)</script>'></iframe>")?
+    defer p.close()
+    assert p.evaluate("""
+    var count=0, reply=null, dest=document.querySelector('iframe').contentWindow;
+    onmessage=e=>{ count++; reply=e };
+    var data={n:17};
+    dest.postMessage(data,'https://different.test');
+    dest.postMessage(data,{targetOrigin:'https://events.test'});
+    data.n=23; count
+    """)? == "0"
+    p.wait(.Function("count > 0"), 500)?
+    assert p.evaluate("count===1 && reply.source===dest && reply.data.ok && reply.data.n===17 && reply.data.origin==='https://events.test' && reply.origin==='https://events.test'")? == "true"
+}
+
+test "HTML: script-enabled sandbox messages originate from an opaque principal" {
+    let p = input_page("<iframe sandbox=allow-scripts srcdoc='<script>onmessage=e=>parent.postMessage(e.data,\"*\")</script>'></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("var dest=document.querySelector('iframe').contentWindow, reply=null; onmessage=e=>reply=e; dest.postMessage('ok','*')")?
+    p.wait(.Function("reply !== null"), 500)?
+    assert p.evaluate("reply.source===dest && reply.origin==='null' && reply.data==='ok'")? == "true"
+}
+
+test "HTML: WindowProxy identity survives srcdoc navigation but not detachment" {
+    let p = input_page("<iframe name=example srcdoc='<title>first</title>'></iframe>")?
+    defer p.close()
+    assert p.evaluate("var f=document.querySelector('iframe'), w=f.contentWindow, old=w.document; w===frames[0] && w===example && old.title==='first'")? == "true"
+    assert p.evaluate("f.srcdoc='<title>second</title>'; w===f.contentWindow && w.document!==old && w.document.title==='second'")? == "true"
+    assert p.evaluate("f.remove(); window.length===0 && w.closed && f.contentWindow===null")? == "true"
+}
+
+test "HTML: inspector entry uses the same live cross-frame objects as tasks" {
+    let p = input_page("<iframe srcdoc='<title>first</title>'></iframe>")?
+    defer p.close()
+    let maybe = p.open_heap(0)
+    assert maybe.is_some()
+    let .Some(h) = maybe else { return }
+    let r = try p.runtimes[h.ix].eval_script("document.querySelector('iframe').contentDocument.title='changed'", "inspector")
+    p.close_heap(h)
+    assert r.is_ok()
+    assert p.evaluate("document.querySelector('iframe').contentWindow.document.title")? == "\"changed\""
+}
+
+test "a blocked script URL does not discard the initial blank frame document" {
+    let p = input_page("<body>parent")?
+    defer p.close()
+    assert p.evaluate("""
+        var f=document.createElement('iframe');
+        f.src='javascript:void(0)';
+        document.body.appendChild(f);
+        var child=f.contentWindow.document;
+        child===f.contentDocument && child.URL==='about:blank' && child.open()===child
+        """)? == "true"
+    assert p.evaluate("""
+        child.write('<body>child'); child.close();
+        child.body.textContent==='child' && document.body.textContent==='parent'
+        """)? == "true"
+    assert p.evaluate("""
+        var hidden=document.createElement('iframe'); hidden.setAttribute('sandbox','');
+        hidden.src='javascript:void(0)'; document.body.appendChild(hidden);
+        hidden.contentWindow!==null && hidden.contentDocument===null
+        """)? == "true"
+}
+
+test "HTML: a frame of its own page loads once more, not for ever; bad addresses give a blank frame" {
+    let p = input_page("<iframe id=self src='/page'></iframe>")?
+    defer p.close()
+    assert p.evaluate("var log=[]; for (const src of ['javascript:1', 'https://[bad/']) { const f=document.createElement('iframe'); f.onload=()=>log.push(f.contentDocument.URL); f.src=src; document.body.append(f); if (!f.contentWindow) log.push('none') } log.length")? == "0"
+    p.wait(.Function("log.length >= 2"), 1000)?
+    assert p.evaluate("log.join()")? == "\"about:blank,about:blank\""
+}
+
+test "HTML: frames in a shadow tree have windows and count as the page's" {
+    let p = input_page("<div id=host></div>")?
+    defer p.close()
+    assert p.evaluate("var r=document.querySelector('#host').attachShadow({mode:'closed'}); r.innerHTML='<iframe srcdoc=\"<b>in</b>\"></iframe>'; var f=r.firstChild; f.contentWindow.frameElement===f && f.contentWindow.parent===window")? == "true"
+}
+
+test "HTML: methods of one same-origin window work on another's objects, both ways" {
+    let p = input_page("<iframe id=f></iframe><p id=q title=t>x</p>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var W=document.querySelector('iframe').contentWindow, D=W.document,
+            get=(w,o,k)=>Object.getOwnPropertyDescriptor(w[o].prototype,k), no=(f)=>{try{f();return ''}catch(e){return e.name}}
+    """)?
+    assert p.evaluate("get(window,'Document','createElement').value.call(D,'b').ownerDocument===D")? == "true"
+    assert p.evaluate("var n=get(W,'Document','createElement').value.call(document,'b'); n.ownerDocument===document && n instanceof HTMLElement")? == "true"
+    assert p.evaluate("get(W,'Node','appendChild').value.call(q,n)===n && q.lastChild===n && get(W,'Element','getAttribute').value.call(q,'title')")? == "\"t\""
+    assert p.evaluate("get(W,'Node','textContent').set.call(q,'y'); q.textContent+get(W,'Node','textContent').get.call(q)")? == "\"yy\""
+    assert p.evaluate("var hit=0; W.EventTarget.prototype.addEventListener.call(q,'go',()=>hit++); q.dispatchEvent(new Event('go')); hit")? == "1"
+    // A wrong receiver is still wrong, here and there.
+    assert p.evaluate("no(()=>get(W,'Document','createElement').value.call(q,'b'))+no(()=>get(window,'Element','getAttribute').value.call(D,'b'))+no(()=>get(window,'Element','getAttribute').value.call({},'b'))")? == "\"TypeErrorTypeErrorTypeError\""
+}
+
+test "HTML: a page can go through hundreds of frames, and what they held is given back" {
+    let p = input_page("<iframe id=f></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("var loads = 0, f = document.querySelector('iframe'), first = f.contentDocument; f.onload = () => { loads++; if (loads < 400) f.srcdoc = '<script>var n = ' + loads + '</script>' }; f.srcdoc = 'x'; 1")?
+    p.wait(.Function("loads === 400"), 20000)?
+    assert p.evaluate("f.contentWindow.n")? == "399"
+    assert p.host.documents() > 400 && p.runtimes.len_linear() < 120
+    assert p.evaluate("try { first.title } catch (e) { e.name }")? == "\"TypeError\""
+}
+
+// Known gap: a reference from before the move isn't `===` to the node found in its new place (`appendChild` too).
+test "HTML: every method that inserts a node takes it from another frame's document" {
+    let p = input_page("<iframe id=f></iframe><div id=q></div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var D=f.contentDocument, mk=()=>{let u=D.createElement('u'); u.innerHTML='<b>x</b>'; return u},
+            go=(g)=>{q.innerHTML='<i></i>'; let u=mk(); try { g(u) } catch(e) { return e.name } return q.innerHTML+(u.parentNode===q && u.ownerDocument===document)}
+    """)?
+    let all = p.evaluate("""
+        [u=>q.append(u), u=>q.prepend(u), u=>q.firstChild.after(u), u=>q.firstChild.before(u), u=>q.replaceChildren(u), u=>q.firstChild.replaceWith(u),
+         u=>q.replaceChild(u,q.firstChild), u=>q.insertAdjacentElement('beforeend',u), u=>q.append(document.adoptNode(u))].map(go).join('|')
+    """)?
+    let last = "<i></i><u><b>x</b></u>true"
+    let first = "<u><b>x</b></u><i></i>true"
+    let only = "<u><b>x</b></u>true"
+    assert all == "\"$last|$first|$last|$first|$only|$only|$only|$last|$last\""
+    // An attached node leaves its old place, and a fragment gives its children.
+    assert p.evaluate("var a=mk(); D.body.append(a); q.innerHTML=''; q.append(a); q.innerHTML+D.body.innerHTML")? == "\"<u><b>x</b></u>\""
+    assert p.evaluate("var g=D.createDocumentFragment(); g.append(mk(),'z'); q.innerHTML=''; q.append(g); q.innerHTML+g.childNodes.length")? == "\"<u><b>x</b></u>z0\""
+    assert p.evaluate("var e=document.createElement('em'); D.body.append(e); D.body.innerHTML+(e.ownerDocument===D)")? == "\"<em></em>true\""
+}
+
+test "frames: one that can't load says so with a load event and no document to read" {
+    let io = net.Handle.offline()?
+    let answer = io.rx.sink()
+    defer answer.release()
+    let p = Page.open(move io, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<iframe id=f></iframe>", "https://events.test/")
+    p.wait(.Load, 1000)?
+    let before = p.host.io.next_id
+    let _ = p.evaluate("var n = 0; f.onload = () => n++; f.src = 'https://nowhere.invalid/'; 1")?
+    for _ in 0..20 { if p.host.io.next_id > before { break }; let _ = p.pump(deadline_in(20)) }
+    assert p.host.io.next_id > before
+    let id = net.ReqId { raw: p.host.io.next_id }
+    let _ = answer.send(.Failed { id, kind: .Dns, message: "no such host" })
+    p.wait(.Function("n === 1"), 1000)?
+    assert p.evaluate("[f.contentDocument === null, n].join()")? == "\"true,1\""
+}
+
+test "a frame whose page can't be loaded shows the error page, and its load event fires" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<script>var log=[]</script><iframe id=f src='https://gone.test/x' onload='log.push(1)'></iframe>", "https://example.test/")
+    let child = p.host.view.frames.get(p.host.doc.find(p.host.doc.root, base.atom.IFRAME).ix)?
+    let ids: Vec<u64> = []
+    p.host.loads.for_each { id, q => if q.doc == child { ids.push(id) } }
+    for id in ids { p.host.backlog.push(.Failed { id: net.ReqId { raw: id }, kind: .Connect, message: "refused" }) }
+    p.wait(.Load, 2000)?
+    let _ = p.evaluate("new Promise(r=>setTimeout(r,20))")?
+    assert p.evaluate("[log.length, f.contentDocument]")? == "[1,null]"
+    assert p.host.parked[child].doc.url == REFUSED_URL && p.host.parked[child].doc.find(p.host.parked[child].doc.root, base.atom.BODY).is_some()
+}
+
+test "a sheet with crossorigin has to allow the page's origin" {
+    let d = dom.Document.new()
+    for (value, asks, shares) in [("", true, false), ("anonymous", true, false), ("Use-Credentials", true, true)] {
+        let n = d.create_element("link")
+        d.set_attr(n, base.atom.CROSSORIGIN, base.own(value))
+        let req = net.Request { url: "https://a.test/x.css", dest: .Style }
+        let before = req.credentials
+        ask_with_cors(d, n, mut req)
+        assert (req.mode == .Cors) == asks && (req.credentials == before) == shares
+    }
+    let plain = net.Request { url: "https://a.test/x.css", dest: .Style }
+    ask_with_cors(d, d.create_element("link"), mut plain)
+    assert plain.mode != .Cors
+}
+
+test "a clean defineProperty, freeze and seal from a frame work on the page's objects and its own" {
+    let p = input_page("<iframe id=f></iframe>")?
+    defer p.close()
+    assert p.evaluate("var w=f.contentWindow, d=(o,k)=>JSON.stringify(Object.getOwnPropertyDescriptor(o,k)), a={}; w.Object.defineProperty(a,'isDev',{value:1,enumerable:true}); d(a,'isDev')===JSON.stringify({value:1,writable:false,enumerable:true,configurable:false})")? == "true"
+    assert p.evaluate("Object.defineProperty(w,'q',{value:1}); w.Object.defineProperty(w,'r',{value:1}); d(w,'q')===d(w,'r') && !Object.getOwnPropertyDescriptor(w,'q').configurable")? == "true"
+    assert p.evaluate("var b=new w.Array(1,2); [Object.isFrozen(b),Object.isFrozen(Object.freeze(b)),w.Object.isFrozen(b),''+b,Object.isSealed(w.Object.seal(a)),Object.isExtensible(a),Object.isExtensible(w)]")? == "[false,true,true,\"1,2\",true,false,true]"
+    assert p.evaluate("var c=new w.Object, pr={z:5}; Object.setPrototypeOf(c,pr); [c.z,Object.getPrototypeOf(c)===pr,Reflect.preventExtensions(w),Array.isArray(b),Object.getOwnPropertyDescriptor(b,'length').configurable]")? == "[5,true,false,true,false]"
+}
+
+test "HTML: hollowing a retired frame releases its label index, not its replacement's" {
+    let p = input_page("<iframe srcdoc='<label for=x>A</label><input id=x><label for=x>B</label>'></iframe>")?
+    defer p.close()
+    p.wait(.Load, 2000)?
+    assert p.evaluate("var f=document.querySelector('iframe'); f.contentDocument.querySelector('input').labels.length")? == "2"
+    assert p.host.parked[1].view.labels.by_control.len() == 1
+
+    let _ = p.evaluate("f.srcdoc='<label>C<input></label>'")?
+    p.wait(.Load, 2000)?
+    assert p.evaluate("var held=f.contentDocument.querySelector('input').labels; held.length")? == "1"
+    assert p.host.parked[1].view.retired && !p.host.parked[1].view.gone
+    hollow(mut p, 1)
+    assert p.host.parked[1].view.gone
+    assert p.host.parked[1].view.labels.by_control.is_empty()
+    assert p.host.parked[1].view.labels.root.is_none()
+    assert p.host.parked[2].view.labels.by_control.len() == 1
+    assert p.evaluate("held[0].textContent")? == "\"C\""
+}
+
+test "HTML: an answer for a frame that is long gone doesn't find its lists empty" {
+    let p = input_page("<iframe id=f></iframe>")?
+    defer p.close()
+    // Requests of the first frame that nobody answers until it has been left and swept away.
+    let first: u32 = 1
+    p.host.loads.insert(900001, Pending { doc: first, what: .Script(0) })
+    p.host.loads.insert(900002, Pending { doc: first, what: .Sheet(0) })
+    p.host.active += 2
+    let _ = p.evaluate("var loads = 0, f = document.querySelector('iframe'); f.onload = () => { loads++; if (loads < 120) f.srcdoc = 'x' + loads }; f.srcdoc = 'x'; 1")?
+    p.wait(.Function("loads === 120"), 20000)?
+    assert p.host.parked[first].view.gone
+    p.host.on_event(.Done { id: net.ReqId { raw: 900001 }, bytes: [] })
+    p.host.on_event(.Failed { id: net.ReqId { raw: 900002 }, kind: .Dns, message: "late" })
+    assert !p.host.loads.contains(900001) && !p.host.loads.contains(900002)
+    assert p.evaluate("loads")? == "120"
+}

@@ -1,0 +1,16 @@
+namespace web
+
+test "empty editable flow, flex and grid containers reserve a caret line" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=box style='line-height:32px'></div>")
+    assert run(mut rt, """
+        ['block','flex','grid','inline-grid'].every(display => {
+            box.style.display = display;
+            box.contentEditable = 'true';
+            const height = box.offsetHeight;
+            box.contentEditable = 'false';
+            return height === 32 && box.offsetHeight === 0;
+        })
+        """) == "true"
+}

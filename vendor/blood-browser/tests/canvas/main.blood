@@ -1,0 +1,60 @@
+/// Fresh pages, no live sockets. The fixture directory supplies same-origin
+/// WPT images to the real loader, including fetch() and Blob decoding.
+namespace canvasprobe
+
+priv fn reply(mut p: web.Page, id: net.ReqId, url: str) needs { std.sys.Fs, std.sys.Env } {
+    let prefix = "https://wpt.test"
+    if std.sys.Env.var("CANVAS_WPT") is .Some(root) && url.starts_with(prefix) {
+        let path: view str = url[prefix.len()..]
+        if (path.starts_with("/images/") || path.starts_with("/html/canvas/resources/")) && !path.contains("..") {
+            if (try std.sys.Fs.read("$root$path")).ok() is .Some(data) {
+                let mime = if path.ends_with(".css") { "text/css" } else if path.ends_with(".svg") { "image/svg+xml" } else { web.sniff(data) }
+                let head = net.Head { status:200,status_text:"OK",url:url.clone(),redirected:false,headers:[net.Header { name:"content-type",value:mime.clone() }],protocol:"file" }
+                p.host.on_event(.Head { id,head:move head })
+                p.host.on_event(.Done { id,bytes:data.clone() })
+                return
+            }
+        }
+    }
+    p.host.on_event(.Failed { id,kind:.NotFound,message:"No offline resource" })
+}
+
+priv fn flush(mut p: web.Page, cmds: std.sync.Channel<net.Cmd>) needs { std.sys.Fs, std.sys.Env } {
+    for _i in 0..256 {
+        if cmds.try_recv() is .Ok(c) {
+            if c is .Start { id,req } { reply(mut p,id,req.url) }
+        } else if !p.pump(std.perf.now_ns()+100000) { break }
+    }
+}
+
+priv fn run(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let source = std.sys.Fs.read_text(path)?
+    let fixture = std.sys.Fs.read_text("$path.html") ?? "<!doctype html><body><canvas id=c></canvas></body>"
+    let io = net.Handle.offline()?
+    let cmds = std.sync.Channel.new<net.Cmd>(4096)
+    defer cmds.release()
+    let old = std.mem.replace(mut io.tx,cmds.sink())
+    old.release()
+    let p = web.Page.open(move io,web.PageOptions { scripts:true,visuals:false })
+    defer p.close()
+    if std.sys.Env.var("CANVAS_FONT") is .Some(font) { p.host.db.add_file(font, std.sys.Fs.read(font)?) }
+    p.host.o.visuals = true
+    p.host.deadline = web.deadline_in(3000)
+    let _ = p.set_content(fixture, "https://wpt.test/test.html")
+    flush(mut p,cmds)
+    try {
+        let _ = p.evaluate("var canvas=document.getElementById('c');void 0")?
+        let value = p.evaluate(source)?
+        flush(mut p,cmds)
+        let result = if source.contains("function canvasResult()") { p.evaluate("canvasResult()")? } else { value.clone() }
+        std.json.decode<str>(result) ?? result.clone()
+    } catch { web.ScriptError { message } => "throw: $message" }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    for path in std.os.args() {
+        let result = run(path)?
+        std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+    }
+    0
+}

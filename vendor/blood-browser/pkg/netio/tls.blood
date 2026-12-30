@@ -1,0 +1,54 @@
+/// Service-free record interface. The thread owns one trust store and ticket cache; the
+/// two layers of an HTTPS tunnel are independent sessions. tls12 negotiates both versions
+/// from one ClientHello and uses the first-party tls package for certificate verification.
+namespace net
+
+pub struct TlsOptions {
+    pub host: str
+    pub alpn: Vec<str> = []
+    pub seed: [u8; 32]
+    pub now: i64
+}
+
+pub struct TlsError {
+    pub kind: net.ErrorKind
+    pub message: str
+    /// Where the certificate that the server forgot to send can be had. The server chose this address.
+    pub issuer_url: str = ""
+    pub untrusted_chain: Vec<u8> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum TlsStep { Shaking, Open, Closed }
+
+pub struct Tls {
+    priv session: tls12.Conn
+    pub step: TlsStep = .Shaking
+    pub alpn: str = ""
+}
+
+priv fn tls_error(c: tls12.Conn) -> TlsError {
+    let e = c.error()
+    TlsError { kind: if e.kind.is_certificate() { .Certificate } else { .Tls }, message: net.own(e.message), issuer_url: net.own(e.issuer_url), untrusted_chain: e.untrusted_chain.clone() }
+}
+
+pub fn Tls.client(move o: TlsOptions, mut client: tls12.Client, mut out: std.bytes.Bytes) -> Tls fails { TlsError } {
+    let c = tls12.Conn.new(mut client, o.host, o.alpn, o.seed, o.now, mut out)
+    if c.state() == .Failed { fail tls_error(c) }
+    Tls { session: move c }
+}
+
+pub fn Tls.feed(mut t: Tls, mut client: tls12.Client, input: [u8], mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) fails { TlsError } {
+    match t.session.receive(mut client, input, mut plain, mut out) {
+        .Handshaking => {}
+        .Open => { if t.step == .Shaking { t.alpn = t.session.alpn(); t.step = .Open } }
+        .Closed => { t.step = .Closed }
+        .Failed => { t.step = .Closed; fail tls_error(t.session) }
+    }
+}
+
+pub fn Tls.seal(mut t: Tls, data: [u8], mut out: std.bytes.Bytes) {
+    if data.len() > 0 { let _ = t.session.send(data, mut out) }
+}
+
+pub fn Tls.close(move t: Tls, mut out: std.bytes.Bytes) { t.session.close(mut out) }

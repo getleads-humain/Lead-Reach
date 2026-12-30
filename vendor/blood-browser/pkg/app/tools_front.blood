@@ -1,0 +1,229 @@
+namespace app
+
+priv const FRAME_TOOL: u8 = 4
+
+/// Linux Secret Service lookup through the fixed system binary. Arguments are
+/// data-only attributes; the credential value arrives only on stdout. This is
+/// called at stdio MCP startup, never from a request poller.
+priv fn secret_service_value(name:str,origin:str,remaining:u64) -> str needs { std.sys.Process } {
+    if std.os.target() != .Linux || remaining == 0 { return "" }
+    let path = "/usr/bin/secret-tool"
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd,"lookup")
+    std.sys.arg(mut cmd,"blood-browser")
+    std.sys.arg(mut cmd,name)
+    std.sys.arg(mut cmd,"origin")
+    std.sys.arg(mut cmd,origin)
+    std.sys.timeout(mut cmd,remaining)
+    let out = std.sys.Process.run_status(cmd) ?? return ""
+    if !(out.status is .Code { code:0 }) || out.timed_out || out.stdout.len() > 4097 { return "" }
+    // secret-tool output is an opaque credential, not line-oriented data.
+    if out.stdout.contains("\r") { return "" }
+    base.own(out.stdout)
+}
+
+/// Resolve every explicitly opted-in Secret Service grant once, before the
+/// server starts its poller. The total budget is shared to prevent a long
+/// grant list from extending startup indefinitely. A failed grant remains
+/// unavailable for this session; restart to refresh Secret Service values.
+priv fn secret_service_startup(mut opts:ToolPolicy) needs { std.sys.Process } {
+    let deadline = std.perf.now_ns() + 5_000_000_000
+    for grant in opts.grants {
+        if !grant.0.starts_with("service:") { continue }
+        let now = std.perf.now_ns()
+        // Keep ordinary MCP tools and values already resolved. Grants not yet
+        // visited are unavailable for this session when the shared budget ends.
+        if now >= deadline { break }
+        let name = grant.0[8..]
+        let value = secret_service_value(name,grant.1,deadline-now)
+        if value == "" || value.len() > 4096 { continue }
+        opts.secret_values.insert((grant.1.clone(),base.own(name)),value)
+    }
+}
+
+/// One browser per context, many tabs per browser. The agent can use the
+/// same call envelope and ToolResult without going through a JS facade.
+pub struct ToolResult {
+    pub text: str
+    pub failed: bool = false
+    pub png: str = ""
+    pub replay: str = ""
+    pub next_offset: u64 = 0
+}
+
+priv fn tool_bad(why:str) -> ToolResult { ToolResult { text:base.own(why),failed:true } }
+
+priv fn tool_slice_parts(text:str,args:std.json.Value) -> (str,u64) {
+    let start = std.num.min(j_num(args,"offset",0.0).to_u64(),text.len())
+    let a = text.floor_char_boundary(start)
+    let size = std.num.min(j_num(args,"limit",8000.0).to_u64(),64000)
+    let b = text.floor_char_boundary(std.num.min(a+size,text.len()))
+    // If even the first character cannot fit, advance by exactly one scalar.
+    if b == a && a < text.len() {
+        b += 1
+        while b < text.len() && !text.is_char_boundary(b) { b += 1 }
+    }
+    if b < text.len() { ("nextOffset=$b\n${text[a..b]}",b) }
+    else { (base.own(text[a..b]),0) }
+}
+
+priv fn tool_slice(text:str,args:std.json.Value) -> str { tool_slice_parts(text,args).0 }
+
+priv fn tool_sliced(text:str,args:std.json.Value,replay:str = "") -> ToolResult {
+    let (sliced,next_offset) = tool_slice_parts(text,args)
+    ToolResult { text:sliced,replay:base.own(replay),next_offset }
+}
+
+priv fn tool_query(s:str) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in octets(s) {
+        if (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x is '-' | '.' | '_' | '~' { b.push_byte(x) }
+        else { b.push_byte('%'); b.push_hex(x.to_u64(),2,.Upper) }
+    }
+    b.to_str() ?? ""
+}
+
+/// Per-consumer browser state. Not a transport, RPC session or JS object.
+/// Create on Front, call once per turn, dispose_context(browser.context) at end.
+priv struct ToolBrowser {
+    context: str
+    tab: str = ""
+    active: str = ""
+    masks: Vec<str> = []
+}
+
+priv fn tool_browser(mut f:Front) -> Option<ToolBrowser> needs { std.sys.Random } {
+    let ctx = hex_id()
+    if ctx.len() != 32 { return .None }
+    let dir = f.cfg.tool_policy.downloads.clone()
+    if !f.cfg.pipe && dir != "" { dir = std.path.join(dir,ctx) }
+    let downloads = if dir == "" { "{}" } else { "{\"behavior\":\"allow\",\"downloadPath\":${q(dir)}}" }
+    f.contexts.push(Context { id:ctx.clone(), storage:Map.new(), names:Map.new(), downloads })
+    .Some(ToolBrowser { context:ctx })
+}
+
+priv fn tool_mask(text:str,masks:Vec<str>) -> str {
+    let safe = base.own(text)
+    for value in masks {
+        if value == "" { continue }
+        safe = safe.replace(value,"[redacted]")
+        let json = q(value)
+        safe = safe.replace(json[1..json.len()-1],"[redacted]")
+        safe = safe.replace(tool_query(value),"[redacted]")
+        let html = value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
+        safe = safe.replace(html,"[redacted]")
+        if value.len() >= 4 { safe = safe.replace(std.enc.base64_str(value,.Standard),"[redacted]") }
+    }
+    safe
+}
+
+priv fn tool_output(browser:ToolBrowser,result:ToolResult) -> ToolResult {
+    if browser.masks.is_empty() { return result.clone() }
+    ToolResult { text:tool_mask(result.text,browser.masks),failed:result.failed,replay:tool_mask(result.replay,browser.masks),next_offset:result.next_offset }
+}
+
+/// Some: answer immediately. None: match the "tool" control frame by
+/// browser.active and seq. Call tool_output on either result before use.
+priv fn tools_call(mut f: Front,mut browser:ToolBrowser,seq:u64,name:str,args:std.json.Value) -> Option<ToolResult> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let ctx = browser.context.clone()
+    let tab = browser.tab.clone()
+    let tool = tool_named(name) ?? return .Some(tool_bad("Unknown tool. Request the tool list."))
+    if !f.cfg.tool_policy.allow.is_empty() && !f.cfg.tool_policy.allow.contains(name) { return .Some(tool_bad("Tool not exposed.")) }
+    let why = tool_validate(tool,args)
+    if why != "" { return .Some(tool_bad(why)) }
+    if !tool_admit(mut f.cfg.tool_policy.rate,std.perf.now_ns()) { return .Some(tool_bad("Busy. Retry in one second.")) }
+    let timeout = j_num(args,"timeoutMs",30000.0).to_u64()
+    // A continuation reads the tab list produced by the first request.
+    let action = if name == "tabs" && j_num(args,"offset",0.0) > 0.0 { "list" } else { j_str(args,"action") }
+    if name == "cookies" {
+        let c = find_context(f,ctx) ?? return .Some(tool_bad("Browser closed. Open a new one."))
+        if action == "clear" {
+            f.contexts[c].cookies = "[]"
+            share_cookies(mut f,c)
+            return .Some(ToolResult { text:"Cookies cleared." })
+        } else {
+            let text = ""
+            for cookie in jar_of(f,c) { text.push("${cookie.name} ${cookie.domain}${cookie.path}\n") }
+            return .Some(tool_sliced(tool_mask(text,browser.masks),args))
+        }
+    }
+    if name == "tabs" {
+        let replay = ""
+        if action == "switch" || action == "close" {
+            let which = if j_has(args,"tab") { j_str(args,"tab") } else { tab.clone() }
+            // Capture the tab's one-based position in this browser's list
+            // before closing it. Never replay another session's random ID.
+            let index = if which.starts_with("@") { std.num.parse_u64(which[1..]) ?? 0 } else { 0 }
+            let pos:u64 = 0
+            for x in f.targets {
+                if !x.live || x.ctx != ctx { continue }
+                pos += 1
+                if x.id == which || pos == index {
+                    which = x.id.clone()
+                    replay = "@$pos"
+                    break
+                }
+            }
+            let t = find_target(f,which) ?? std.u32.MAX
+            if t >= f.targets.len() || f.targets[t].ctx != ctx {
+                return .Some(tool_bad("No such tab. Call tabs with action list."))
+            }
+            if action == "switch" { tab = which }
+            else {
+                if f.targets[t].id == tab { tab = "" }
+                close_target(mut f,t)
+            }
+        }
+        if action == "open" {
+            let count:u64 = 0
+            for x in f.targets { if x.live && x.ctx == ctx { count += 1 } }
+            if count >= 16 { return .Some(tool_bad("Close a tab first.")) }
+            if open_target(mut f,ctx,"about:blank","") is .Some(t) { tab = f.targets[t].id.clone() }
+            else { return .Some(tool_bad("Could not start tab. Try closing another tab.")) }
+        }
+        let text = ""
+        for x in f.targets {
+            if !x.live || x.ctx != ctx { continue }
+            if tab == "" { tab = x.id.clone() }
+            let mark = if tab == x.id { "*" } else { "-" }
+            text.push("$mark ${x.id} ${x.url} ${x.title}\n")
+        }
+        browser.tab = tab
+        if text == "" { text = "No tabs. Use goto or tabs open." }
+        return .Some(tool_sliced(tool_mask(text,browser.masks),args,replay))
+    }
+    let t = find_target(f,tab) ?? std.u32.MAX
+    if t >= f.targets.len() || f.targets[t].ctx != ctx {
+        t = open_target(mut f,ctx,"about:blank","") ?? std.u32.MAX
+        if t >= f.targets.len() { return .Some(tool_bad("Cannot open a tab. Try again.")) }
+        browser.tab = f.targets[t].id.clone()
+    }
+    let url = if name == "search" { "${f.cfg.tool_policy.search}${tool_query(j_str(args,"query"))}" } else { j_str(args,"url") }
+    if name is "goto" | "search" && !f.cfg.page.allow_origins.is_empty() && !f.cfg.page.allow_origins.contains(origin_of(url)) {
+        return .Some(tool_bad("Blocked by --allow-origin. Choose an allowed site."))
+    }
+    let credential = ""
+    if name == "fill" && j_has(args,"secret") {
+        let secret = j_str(args,"secret")
+        let current = origin_of(f.targets[t].url)
+        // Names are always public identifiers, never a source selector.
+        if secret.starts_with("service:") || secret.is_empty() { return .Some(tool_bad("Use the credential name, not a credential source.")) }
+        let service = "service:$secret"
+        let granted_env = f.cfg.tool_policy.grants.any({ g => g.0 == secret && g.1 == current })
+        let granted_service = f.cfg.tool_policy.grants.any({ g => g.0 == service && g.1 == current })
+        if (!granted_env && !granted_service) || j_has(args,"value") {
+            return .Some(tool_bad("Grant that credential name for this exact origin with --secret or --secret-service on stdio. Do not send a literal password."))
+        }
+        let value = if granted_service { f.cfg.tool_policy.secret_values.get((current.clone(),secret)) ?? "" } else { std.sys.Env.var(secret) ?? "" }
+        if value == "" || value.len() > 4096 { return .Some(tool_bad("The granted credential is unavailable, empty, or too long.")) }
+        if !browser.masks.contains(value) { browser.masks.push(value.clone()) }
+        credential = ",\"credential\":${q(value)},\"origin\":${q(current)}"
+    }
+    if !browser.masks.is_empty() && name is "screenshot" | "evaluate" {
+        return .Some(tool_bad("Images and arbitrary scripts are disabled in a browser that used a secret. Start a clean session."))
+    }
+    browser.active = f.targets[t].id.clone()
+    let msg = "{\"seq\":$seq,\"name\":${q(name)},\"url\":${q(url)},\"timeout\":$timeout,\"args\":${args.encode()}$credential}"
+    to_page(mut f,t.to_u64(),FRAME_TOOL,f.targets[t].win,msg)
+    .None
+}

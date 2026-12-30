@@ -1,0 +1,39 @@
+namespace print
+
+test "page margin cascade and counters preserve quoted case, semicolons and original numbering" {
+    let sheet = css.parse_sheet("""
+    @media print {
+        @page { margin:20px; @top-left {content:"Title; A"} @bottom-center {content:counter(page) " / " counter(pages); color:blue!important} }
+        @page :first { @top-left {content:"Cover"} @bottom-center {color:red} }
+        @page :left { @top-left {content:none} }
+    }
+    ""","")
+    let .Some(setup) = page_setup("letter","0",false,1.0,[move sheet]) else { assert false; return }
+    let boxes = setup.1
+    assert boxes.len() == 5
+    let first = margin_styles(boxes,1)
+    assert margin_text(boxes,first[0].content,1,7) == "Cover"
+    assert first[4].color.b == 255
+    assert margin_text(boxes,margin_styles(boxes,2)[0].content,2,7) == ""
+    let third = margin_styles(boxes,3)
+    assert margin_text(boxes,third[0].content,3,7) == "Title; A"
+    assert margin_text(boxes,third[4].content,3,7) == "3 / 7"
+}
+
+test "side labels follow the content height, corners align inward and page scale is irrelevant" {
+    let p = Paper { w:400.0,h:500.0,scale:2.0,margin:base.Edges { t:50.0,r:60.0,b:70.0,l:80.0 } }
+    let left = margin_region(p,7)
+    assert left.x == 0.0 && left.w == 80.0 && left.y == 50.0 && left.h == 380.0
+    assert margin_position(left,6,20.0,10.0,4.0).y == 60.0
+    assert margin_position(left,7,20.0,10.0,4.0).y == 243.0
+    assert margin_position(left,8,20.0,10.0,4.0).y == 426.0
+    assert margin_position(margin_region(p,9),9,20.0,10.0,4.0).x == 360.0
+    assert margin_position(margin_region(p,12),12,20.0,10.0,4.0).x == 60.0
+    assert margin_position(margin_region(p,15),15,20.0,10.0,4.0).x == 340.0
+    let sheet = css.parse_sheet("@page{@left-middle{content:'L'} @right-bottom{content:counter(page)} @bottom-right-corner{content:'R'}}","")
+    let .Some(setup) = page_setup("letter","0",false,1.0,[move sheet]) else { assert false; return }
+    let st = margin_styles(setup.1,2)
+    assert margin_text(setup.1,st[7].content,2,4) == "L"
+    assert margin_text(setup.1,st[11].content,2,4) == "2"
+    assert margin_text(setup.1,st[15].content,2,4) == "R"
+}

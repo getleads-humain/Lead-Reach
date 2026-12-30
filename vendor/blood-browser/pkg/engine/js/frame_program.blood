@@ -1,0 +1,87 @@
+namespace js
+
+/// Large external classic scripts can be fetched once per child document.
+/// Share just the parse, never the realm's keys, inline caches or closures.
+/// The host follows the active heap across frame switches and outlives every
+/// runtime of that page. Page reset closes the heaps before dropping the host.
+pub fn Runtime.eval_frame_script(mut rt: Runtime, source: str, url: str) -> Value fails { Throw } {
+    let cache = rt.host.script_cache.enabled && !url.starts_with("data:")
+    if !rt.host.o.scripts || source.len() < 32768 || source.len() > rt.heap_limit {
+        if cache { return rt.eval_external(source, url)? }
+        return rt.eval_script(source, url)?
+    }
+    let index = NIL
+    for i in 0..rt.host.html_api.bridge.programs.len() {
+        let t: view js.ast.Program = rt.host.html_api.bridge.programs[i]
+        if t.text().len() == source.len() && t.text().eq(source) {
+            index = i.to_u32()
+            break
+        }
+    }
+    // A cap on unique programs bounds both the extra index and the scan.
+    if index == NIL {
+        // Only publish after successful execution, never a rejected script, a tree already retired on
+        // compiling its last function, or one that a collection has let go meanwhile: the next frame
+        // needs the top level as well.
+        let id = rt.units.len()
+        // A collection lets syntax go once a page has much of it: that would be the largest scripts, whose first run is long
+        // enough for one. They're what sharing is for, so this one keeps its syntax until it's shared.
+        let heap = rt.host.html_api.bridge.publishing_heap
+        let unit = rt.host.html_api.bridge.publishing_unit
+        rt.host.html_api.bridge.publishing_heap = rt.serial
+        rt.host.html_api.bridge.publishing_unit = id.to_u32()
+        defer { rt.host.html_api.bridge.publishing_heap = heap; rt.host.html_api.bridge.publishing_unit = unit }
+        let result = if cache { rt.eval_external(source,url)? } else { rt.eval_script(source,url)? }
+        if rt.host.html_api.bridge.programs.len() < 128 && rt.units[id].compiled < rt.units[id].tree.funcs.len() && rt.units[id].tree.is_whole() {
+            rt.units[id].reusable = false
+            rt.units[id].frame_program = rt.host.html_api.bridge.programs.len().to_u32()
+            let tree = lend_tree(mut rt.units[id].tree)
+            rt.host.html_api.bridge.programs.push(move tree)
+        }
+        return result
+    }
+    rt.poll()?
+    // Link at full cost in each heap, as on a fresh parse. The unit keeps
+    // everything the interpreter uses for function metadata, literal ranges,
+    // error positions and Function.toString. The page owns the bulky vectors.
+    let tree = lend_tree(mut rt.host.html_api.bridge.programs[index])
+    let first = link_unit(mut rt, move tree, url)
+    let id = rt.funcs[first].unit
+    rt.units[id].frame_program = index
+    exchange_program(mut rt, id, index)
+    check_global_declarations(mut rt, id)?
+    let f = closure(mut rt, first, rt.realms[rt.realm].lexical)
+    rt.call_open(f, rt.global(), [])?
+}
+
+/// Whether this heap, or a frame, has a large script with this very text. A page can insert the same library again and again:
+/// `eval_frame_script` then parses it once more and shares that with every later one.
+pub fn Runtime.ran_before(rt: Runtime, source: str) -> bool {
+    if source.len() < 32768 { return false }
+    for t in rt.host.html_api.bridge.programs { if t.text().len() == source.len() && t.text().eq(source) { return true } }
+    for u in rt.units { if u.tree.text().len() == source.len() && u.tree.text().eq(source) { return true } }
+    false
+}
+
+priv fn lend_tree(mut t: js.ast.Program) -> js.ast.Program {
+    let light = js.ast.Program {
+        source: t.source.clone(), strs: t.strs.clone(), extra: t.extra.clone()
+        funcs: t.funcs.clone(), classes: t.classes.clone(), members: t.members.clone()
+        nodes: [], lists: [], nums: [], refs: [], scopes: [], bindings: []
+        body: t.body, strict: t.strict, is_module: false, has_top_await: false
+        requests: [], imports: [], exports: []
+    }
+    std.mem.replace(mut t, move light)
+}
+
+/// Compilation and linking are synchronous and cannot call user code.
+priv fn exchange_program(mut rt: Runtime, unit: u32, index: u32) {
+    std.mem.swap(mut rt.units[unit].tree, mut rt.host.html_api.bridge.programs[index])
+}
+
+/// Calls outside the compiler which need syntax (not just metadata).
+priv fn program_for(rt: Runtime, unit: u32) -> view js.ast.Program {
+    let index = rt.units[unit].frame_program
+    if index != NIL { return rt.host.html_api.bridge.programs[index] }
+    rt.units[unit].tree
+}

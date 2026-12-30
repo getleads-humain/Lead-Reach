@@ -1,0 +1,87 @@
+namespace js
+
+test "reuse is by exact source, not URL, with fresh bindings, closures and lazy code" {
+    let c = ScriptCache { enabled:true }
+    let padding = std.text.repeat(" ", 4096)
+    let a = "let n=1;function next(){return ++n} function unused(){return 9} next();$padding"
+    let b = "let n=2;function next(){return ++n} function unused(){return 9} next();$padding"
+    for i in 0..3 {
+        let rt = Runtime.new()?
+        defer {
+            std.mem.swap(mut rt.host.script_cache, mut c)
+            rt.close_reusing(mut c)
+        }
+        rt.host.o.scripts = true
+        std.mem.swap(mut rt.host.script_cache, mut c)
+        let src = if i == 1 { b } else { a }
+        let name = if i == 2 { "other.js" } else { "first.js" }
+        assert rt.eval_external(src, name)? == Value.int(if i == 1 { 3 } else { 2 })
+        assert rt.units[0].name == name
+        assert rt.funcs[2].start == NIL
+        assert rt.host.script_cache.trees.len() == (if i == 0 { 0 } else { 1 })
+        rt.collect()
+        assert rt.eval_script("next()", "after.js")? == Value.int(if i == 1 { 4 } else { 3 })
+    }
+    assert c.trees.len() == 2 && c.bytes > 8192
+}
+
+test "never reuse eval, non-web, rejected or short scripts; evict the oldest tree" {
+    let padding = std.text.repeat(" ", 4096)
+    let rt = Runtime.new()?
+    rt.host.script_cache.enabled = true
+    assert (try rt.eval_external("1;$padding", "plain.js")).is_ok()
+    rt.host.o.scripts = true
+    assert (try rt.eval_script("2;$padding", "inline.js")).is_ok()
+    assert (try rt.eval_external("3", "tiny.js")).is_ok()
+    assert (try rt.eval_external("let;$padding )", "syntax.js")).is_err()
+    let c = ScriptCache { enabled:true }
+    rt.close_reusing(mut c)
+    assert c.bytes == 0
+    for i in 0..97 {
+        let src = "$i;$padding"
+        keep_tree(mut c, js.parse.parse(src, .Script, js.parse.Options { web_compat:true })?)
+    }
+    assert c.trees.len() == 96 && c.bytes < TREE_LIMIT
+    assert matching_tree(c, "0;$padding", false).is_none()
+    assert matching_tree(c, "96;$padding", false).is_some()
+}
+
+test "module goal is part of the key, even for identical source" {
+    let padding = std.text.repeat(" ", 4096)
+    let src = "globalThis.result=42;$padding"
+    let c = ScriptCache { enabled:true }
+    for i in 0..2 {
+        let rt = Runtime.new()?
+        defer {
+            std.mem.swap(mut rt.host.script_cache, mut c)
+            rt.close_reusing(mut c)
+        }
+        rt.host.o.scripts = true
+        std.mem.swap(mut rt.host.script_cache, mut c)
+        assert matching_tree(rt.host.script_cache, src, false).is_none()
+        assert matching_tree(rt.host.script_cache, src, true).is_some() == (i == 1)
+        let tree = parse_web(mut rt.host, src, true, true)?
+        assert tree.is_module && rt.host.script_cache.bytes == 0
+        let _ = rt.run_module_program(move tree, "https://example.test/$i.js", false)?
+        assert rt.eval_script("result", "test.js")? == Value.int(42)
+    }
+}
+
+test "the final compile cannot retire syntax promised to a later worker" {
+    let c = ScriptCache { enabled:true }
+    let padding = std.text.repeat(" ",4096)
+    let source = "let value=42;value;$padding"
+    for _i in 0..2 {
+        let rt = Runtime.new()?
+        defer {
+            std.mem.swap(mut rt.host.script_cache,mut c)
+            rt.close_reusing(mut c)
+        }
+        rt.host.o.scripts = true
+        std.mem.swap(mut rt.host.script_cache,mut c)
+        if _i != 0 { assert rt.host.script_cache.trees.len() == 1 }
+        assert rt.eval_external(source,"value.js")? == Value.int(42)
+        assert rt.host.script_cache.trees.is_empty()
+    }
+    assert c.trees.len() == 1 && !c.trees[0].scopes.is_empty()
+}

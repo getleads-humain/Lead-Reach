@@ -1,0 +1,27 @@
+namespace fonts
+
+test "field metrics require a loaded face and positive average width" {
+    let db = FontDb.new()
+    assert db.field_metrics(FaceId { ix:0 },16.0).is_none()
+    let bytes = fix(FIX_SIMPLE)
+    let f = open_font(bytes,0)
+    assert f.ok && f.tabs.os2.len >= 4
+    let at = f.tabs.os2.at + 2
+    bytes[at] = 2
+    bytes[at+1] = 0
+    let h = f.tabs.head.at
+    bytes[h+36] = 0
+    bytes[h+37] = 0
+    bytes[h+40] = 4
+    bytes[h+41] = 0
+    db.add_file("fixture.ttf",move bytes)
+    let id = db.select(Query { families:["Fix Sans"] },32)
+    let m = db.field_metrics(id,f.upem.to_f32())
+    assert m == .Some((512.0,1024.0))
+}
+
+test "the embedded last-resort subset does not determine control widths" {
+    let db = FontDb.new()
+    let face = db.select(Query { families:[] },32)
+    assert db.field_metrics(face,16.0).is_none()
+}

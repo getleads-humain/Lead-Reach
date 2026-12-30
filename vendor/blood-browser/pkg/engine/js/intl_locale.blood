@@ -1,0 +1,537 @@
+namespace js
+
+priv fn ic_index(list: str, item: str) -> u64 {
+    let i: u64 = 0
+    let start: u64 = 0
+    for j in 0..=list.len() {
+        if j == list.len() || list.byte(j) == ' ' {
+            if list[start..j] == item { return i }
+            i += 1
+            start = j + 1
+        }
+    }
+    9999
+}
+
+priv fn ic_in(list: str, item: str) -> bool { ic_index(list, item) != 9999 }
+
+priv fn ic_letters(s: str) -> bool {
+    for c in s.chars() { if (c | 32) < 'a' || (c | 32) > 'z' { return false } }
+    !s.is_empty()
+}
+
+priv fn ic_digits(s: str) -> bool {
+    for c in s.chars() { if c < '0' || c > '9' { return false } }
+    !s.is_empty()
+}
+
+priv fn ic_type(s: str) -> bool {
+    if s.len() > 255 { return false }
+    for sub in s.split("-") {
+        if sub.len() < 3 || sub.len() > 8 { return false }
+        for c in sub.chars() {
+            if !((c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z')) { return false }
+        }
+    }
+    true
+}
+
+priv fn ic_region(s: str) -> bool {
+    (s.len() == 2 && ic_letters(s)) || (s.len() == 3 && ic_digits(s))
+}
+
+// Unicode locale identifier grammar. Canonicalize case, sort variants and
+// singleton sequences, retain the first occurrence of each Unicode key.
+pub fn canonical_locale(input: str) -> str { ic_canon(input) }
+
+priv fn ic_canon(input: str) -> str {
+    if input.is_empty() || input.len() > 512 { return "" }
+    for c in input.chars() {
+        if !(c == '-' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z')) { return "" }
+    }
+    let p = unorm.lower(input).split("-")
+    for sub in p { if sub.is_empty() || sub.len() > 8 { return "" } }
+    if p[0].len() < 2 || p[0].len() == 4 || !ic_letters(p[0]) { return "" }
+    let alias = ic_subtags(ic_alias(IC_LANG_ALIAS,p[0]))
+    let tag = alias[0].clone()
+    let i: u64 = 1
+    if i < p.len() && p[i].len() == 4 && ic_letters(p[i]) {
+        alias[1] = if p[i] == "qaai" { "Zinh" } else { "${unorm.title(p[i][..1], "")}${p[i][1..]}" }
+        i += 1
+    }
+    if alias[1] != "" { tag.push("-${alias[1]}") }
+    if i < p.len() && ic_region(p[i]) {
+        let raw = unorm.upper(p[i])
+        alias[2] = ic_alias(IC_REG_ALIAS,raw)
+        if raw == "SU" || raw == "810" || raw == "172" {
+            let likely = ic_expand(ic_subtags(tag))
+            if ic_in("AM AZ BY EE GE KZ KG LV LT MD TJ TM UA UZ",likely[2]) { alias[2] = likely[2].clone() }
+        }
+        i += 1
+    }
+    if alias[2] != "" { tag.push("-${alias[2]}") }
+    let variants: Vec<str> = []
+    while i < p.len() && p[i].len() != 1 {
+        let s = p[i]
+        if s.len() < 5 && !(s.len() == 4 && ic_digits(s[..1])) { return "" }
+        if variants.contains(s) { return "" }
+        variants.push(if s == "heploc" { "alalc97" } else { s.clone() })
+        i += 1
+    }
+    if variants.contains("alalc97") { variants.retain { v => v != "hepburn" } }
+    variants.sort()
+    tag = ic_alias(IC_SPECIAL,tag)
+    if variants.len() != 0 { tag = ic_variant_aliases(tag,variants) }
+    let extensions: Vec<str> = []
+    let singles: Vec<str> = []
+    let tail = ""
+    while i < p.len() {
+        let key = p[i]
+        if key.len() != 1 || singles.contains(key) { return "" }
+        singles.push(key.clone())
+        i += 1
+        let start = i
+        while i < p.len() && (key == "x" || p[i].len() > 1) { i += 1 }
+        if start == i { return "" }
+        if key == "u" {
+            let j = start
+            let attrs: Vec<str> = []
+            while j < i && p[j].len() > 2 {
+                if !attrs.contains(p[j]) { attrs.push(p[j].clone()) }
+                j += 1
+            }
+            attrs.sort()
+            let fields: Vec<str> = []
+            let seen: Vec<str> = []
+            while j < i {
+                let name = p[j]
+                if !ic_letters(name[1..]) { return "" }
+                j += 1
+                let k = j
+                while j < i && p[j].len() > 2 { j += 1 }
+                if seen.contains(name) { continue }
+                seen.push(name.clone())
+                let t = std.text.join(p.slice(k,j), "-")
+                let pair = "$name-$t"
+                let canon = ic_alias(IC_UNICODE_ALIAS,pair)
+                if pair != canon { t = canon }
+                if name == "sd" || name == "rg" { t = ic_alias(IC_SUB,t) }
+                if t == "true" || (t == "yes" && ic_in("kb kc kh kk kn",name)) { t = "" }
+                fields.push(if t == "" { name.clone() } else { "$name-$t" })
+            }
+            fields.sort()
+            attrs.append_move(move fields)
+            extensions.push("u-${std.text.join(attrs, "-")}")
+        } else {
+            let rest = if key == "t" { ic_transformed(p,start,i) } else { std.text.join(p.slice(start,i), "-") }
+            if rest == "" { return "" }
+            if key == "x" { tail = "-x-$rest" } else { extensions.push("$key-$rest") }
+        }
+    }
+    extensions.sort()
+    for ext in extensions { tag.push("-$ext") }
+    tag.push(tail)
+    tag
+}
+
+// A CLDR language-variant rule consumes just the matching subtags, not
+// the whole base name. Apply it only after duplicate-variant validation.
+// The und rules apply across languages; explicit regions take priority.
+priv fn ic_variant_aliases(tag: str, variants: Vec<str>) -> str {
+    let parts = ic_subtags(tag)
+    let rest = ""
+    for v in variants {
+        let key = "${parts[0]}-$v"
+        let target = ic_alias(IC_SPECIAL,key)
+        if target == key {
+            key = "und-$v"
+            target = ic_alias(IC_SPECIAL,key)
+        }
+        if target == key {
+            rest.push("-$v")
+            continue
+        }
+        let replacement = ic_subtags(target)
+        if replacement[0] != "und" { parts[0] = replacement[0].clone() }
+        if parts[2] == "" { parts[2] = replacement[2].clone() }
+    }
+    ic_write_tag(parts,rest)
+}
+
+priv fn ic_base(s: str) -> str {
+    let out = ""
+    for part in s.split("-") {
+        if part.len() == 1 { break }
+        if out != "" { out.push("-") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn ic_ext(s: str, name: str) -> str {
+    let on = false
+    let found = false
+    let result = ""
+    for part in s.split("-") {
+        if part.len() == 1 {
+            if on || part == "x" { break }
+            on = part == "u"
+        } else if on {
+            if part.len() == 2 {
+                if found { break }
+                found = name == part
+            } else if found {
+                if result != "" { result.push("-") }
+                result.push(part)
+            }
+        }
+    }
+    if found && result == "" { "true" } else { result }
+}
+
+priv fn ic_id(s: str) -> u64 {
+    let tag = ic_base(s)
+    if tag == "zh-Hant" || tag.starts_with("zh-Hant-") { return 29 }
+    let ix = ic_index(IC_LOCALES, tag)
+    if ix != 9999 { return ix }
+    let lang = tag.split("-")
+    if lang[0] == "no" { return 10 }
+    if lang[0] == "ar" && lang.len() > 1 {
+        // The Gulf writes Arabic digits as Egypt does, the Levant with month names of its own; the Maghreb and the Emirates don't.
+        match lang[lang.len() - 1] {
+            "BH" | "DJ" | "ER" | "IL" | "KM" | "KW" | "MR" | "OM" | "QA" | "SA" | "SD" | "SO" | "SS" | "TD" | "YE" => { return ic_index(IC_LOCALES, "ar-EG") }
+            "IQ" | "LB" | "PS" | "SY" => { return ic_index(IC_LOCALES, "ar-JO") }
+            "LY" | "TN" => { return ic_index(IC_LOCALES, "ar-DZ") }
+            _ => {}
+        }
+    }
+    ic_index(IC_LOCALES, lang[0])
+}
+
+priv fn ic_tag(mut rt: Runtime, x: Value) -> str fails { Throw } {
+    if rt.is_state(x, STATE_INTL + 9) { return rt.to_utf8(rt.hidden(x,1)) }
+    if !x.is_string() && !x.is_object() { fail rt.type_error("Expected locale string") }
+    let tag = ic_canon(rt.to_text(x)?)
+    if tag == "" { fail rt.range_error("Incorrect locale information provided") }
+    tag
+}
+
+priv fn ic_locales(mut rt: Runtime, x: Value) -> Vec<str> fails { Throw } {
+    if x.is_undefined() { return [] }
+    if x.is_string() || rt.is_state(x,STATE_INTL + 9) { return [ic_tag(mut rt,x)?] }
+    let o = rt.to_object(x)?
+    let len = rt.get(o,js.sym.LENGTH)?
+    let n = rt.to_length(len)?
+    if n > 100000 { fail rt.range_error("Locale list too large") }
+    let tags: Vec<str> = []
+    for i in 0..n {
+        let k = Key.index(i.to_u32())
+        if rt.has(o,k)? {
+            let v = rt.get(o,k)?
+            let t = ic_tag(mut rt,v)?
+            if !tags.contains(t) { tags.push(t) }
+            if tags.len() > 4096 { fail rt.range_error("Locale list too large") }
+        }
+    }
+    tags
+}
+
+priv fn ic_values(mut rt: Runtime, x: Value) -> Value fails { Throw } {
+    let key = rt.to_text(x)?
+    let list = match key {
+        "calendar" => IC_CALENDAR, "collation" => IC_COLLATION, "currency" => IC_CURRENCY
+        "numberingSystem" => IC_NUMBERINGSYSTEM, "timeZone" => IC_TIMEZONE, "unit" => IC_UNIT
+        _ => { fail rt.range_error("Invalid key") }
+    }
+    let values = list.split(" ")
+    if key == "timeZone" {
+        // UTC and the fixed Etc/GMT zones have no transition history rows.
+        values.push("UTC")
+        for h in 1..=12 { values.push("Etc/GMT+$h") }
+        for h in 1..=14 { values.push("Etc/GMT-$h") }
+        values.sort()
+    }
+    ic_array(mut rt,values)
+}
+
+priv fn ic_alias(list: str, k: str) -> str {
+    let needle = " $k:"
+    let start = if list.starts_with("$k:") { k.len()+1 }
+        else if (try list.find(needle)) is .Ok(i) { i+needle.len() }
+        else { return base.own(k) }
+    let end = list.find_from(" ",start) ?? list.len()
+    base.own(list[start..end])
+}
+
+priv const IC_KEYS: [str;12] = [
+    "language","script","region","baseName","calendar","caseFirst","collation","firstDayOfWeek","hourCycle","numeric","numberingSystem","variants"
+]
+priv const IC_EXT: [str;7] = ["ca","kf","co","fw","hc","kn","nu"]
+priv const IC_INFO: [str;7] = ["calendars","collations","hourCycles","numberingSystems","timeZones","textInfo","weekInfo"]
+priv const IC_DAYS: [str;7] = ["mon","tue","wed","thu","fri","sat","sun"]
+
+priv fn ic_locale_install(mut rt: Runtime, p: Value, m: u32) {
+    rt.install(p,m,[
+        Def { name:"toString",id:910 }
+        Def { name:"maximize",id:911 }
+        Def { name:"minimize",id:912 }
+    ])
+    for i in 0..IC_KEYS.len() {
+        rt.install(p,m,[Def { name:IC_KEYS[i].clone(),id:920+i.to_u32(),kind:.Getter }])
+    }
+    for i in 0..IC_INFO.len() {
+        let k = IC_INFO[i]
+        rt.install(p,m,[
+            Def { name:k.clone(),id:940+i.to_u32(),kind:.Getter }
+            Def { name:"get${unorm.upper(k[..1])}${k[1..]}",id:940+i.to_u32() }
+        ])
+    }
+}
+
+priv fn ic_subtags(base_name: str) -> Vec<str> {
+    let a = base_name.split("-")
+    let i: u64 = 1
+    let script = ""
+    let country = ""
+    if i < a.len() && a[i].len() == 4 && ic_letters(a[i]) { script = a[i].clone(); i += 1 }
+    if i < a.len() && ic_region(a[i]) { country = a[i].clone(); i += 1 }
+    [a[0].clone(),script,country,std.text.join(a.slice(i,a.len()),"-")]
+}
+
+priv fn ic_write_tag(parts: Vec<str>, rest: str) -> str {
+    let tag = parts[0].clone()
+    for i in 1..parts.len() { if parts[i] != "" { tag.push("-${parts[i]}") } }
+    tag.push(rest)
+    tag
+}
+
+priv fn ic_make_locale(mut rt: Runtime, proto: Value, x: Value, o: Value) -> Value fails { Throw } {
+    let input = ic_tag(mut rt,x)?
+    if o.is_null() { fail rt.type_error("Invalid options") }
+    let name = ic_base(input)
+    let fields = ic_subtags(name)
+    for i in 0..3u64 {
+        let v = ic_read(mut rt,o,IC_KEYS[i])?
+        if !v.is_undefined() {
+            let s = rt.to_text(v)?
+            let valid = match i {
+                0 => ic_letters(s) && s.len() >= 2 && s.len() != 4 && s.len() <= 8
+                1 => ic_letters(s) && s.len() == 4
+                _ => ic_region(s)
+            }
+            if !valid { fail rt.range_error("Invalid locale subtag") }
+            fields[i] = s
+        }
+    }
+    let variants = ic_read(mut rt,o,"variants")?
+    if !variants.is_undefined() {
+        let s = rt.to_text(variants)?
+        if s == "" || ic_canon("en-$s") == "" { fail rt.range_error("Invalid variants") }
+        for v in s.split("-") {
+            if v.len() < 5 && !(v.len() == 4 && v.byte(0) >= '0' && v.byte(0) <= '9') { fail rt.range_error("Invalid variant") }
+        }
+        fields[3] = s
+    }
+    let mut_ext = ""
+    let sequence: [u64;7] = [0,2,3,4,1,5,6]
+    for i in sequence {
+        let v = ic_read(mut rt,o,IC_KEYS[i+4])?
+        if v.is_undefined() { continue }
+        let s = if i == 5 { if rt.truthy(v) { "true" } else { "false" } } else { rt.to_text(v)? }
+        if i == 3 && ic_in("0 1 2 3 4 5 6 7",s) {
+            let n = std.num.parse_u64(s) ?? 0
+            s = IC_DAYS[(n+6)%7].clone()
+        }
+        if !ic_type(s) || (i == 1 && !ic_in("upper lower false",s)) || (i == 4 && !ic_in("h11 h12 h23 h24",s)) { fail rt.range_error("Invalid Locale option") }
+        mut_ext.push("-${IC_EXT[i]}-$s")
+    }
+    let tail = base.own(input[name.len()..])
+    if mut_ext != "" {
+        let pos = tail.find("-u-") ?? tail.len()
+        let private = tail.find("-x-") ?? tail.len()
+        if pos < private { tail = "${tail[..pos]}-u$mut_ext${tail[pos+2..]}" }
+        else { tail = "${tail[..private]}-u$mut_ext${tail[private..]}" }
+    }
+    let tag = ic_canon(ic_write_tag(fields,tail))
+    if tag == "" { fail rt.range_error("Invalid Locale") }
+    let text = rt.str(tag)
+    rt.new_state_object(proto,STATE_INTL+9,[text])
+}
+
+priv fn ic_locale_call(mut rt: Runtime, this: Value, op: u32) -> Value {
+    let value = rt.hidden(this,1)
+    if op == 10 { return value }
+    let tag = rt.to_utf8(value)
+    let name = ic_base(tag)
+    let parts = ic_subtags(name)
+    if op >= 20 && op <= 31 {
+        let key = op.to_u64()-20
+        let s = match key {
+            0 | 1 | 2 => parts[key].clone()
+            3 => name.clone()
+            11 => parts[3].clone()
+            _ => ic_ext(tag,IC_EXT[key-4])
+        }
+        if key == 9 { return Value.bool(s == "true") }
+        if s == "true" && key >= 4 && key <= 10 { return EMPTY_STRING }
+        if s == "" { return UNDEFINED }
+        return rt.str(s)
+    }
+    let id = ic_id(name)
+    if id == 9999 { id = 0 }
+    let data = ic_likely(id).split("|")
+    if op == 11 || op == 12 {
+        parts = ic_expand(parts)
+        if op == 12 { parts = ic_shrink(parts) }
+        let text = rt.str(ic_write_tag(parts,tag[name.len()..]))
+        return rt.new_state_object(rt.proto(109),STATE_INTL+9,[text])
+    }
+    if op == 42 && ic_ext(tag,"hc") == "" {
+        return ic_array(mut rt,ic_hour_cycles(tag,parts).split(","))
+    }
+    let country = ic_territory(tag,parts)
+    let info = ic_alias(ic_countries(),country).split(";")
+    if info.len() >= 5 {
+        data[8] = info[0].clone()
+        data[3] = info[1].clone()
+        data[5] = info[2].clone()
+        data[6] = info[3].clone()
+    }
+    if op == 43 {
+        let locale = IC_LOCALES.split(" ")[id]
+        let extra = ic_alias(IC_OTHER_NUMBERS,locale)
+        if extra != locale { data[4].push(",$extra") }
+    }
+    if op == 44 {
+        if parts[2] == "" { return UNDEFINED }
+        if info.len() >= 5 && info[4] != "" { return ic_array(mut rt,info[4].split(",")) }
+        return rt.new_array([])
+    }
+    if op == 45 {
+        let result = rt.new_object()
+        let script = ic_expand(parts)[1].clone()
+        if script == "" || ic_in("Zyyy Zinh Zxxx Zzzz Brai",script) || (ic_alias(IC_LIKELY,"und-$script") == "und-$script" && script != "Latn") {
+            ic_prop(mut rt,result,"direction",UNDEFINED)
+            return result
+        }
+        let rtl = ic_in("Arab Hebr Thaa Nkoo Syrc Adlm Armi Avst Chrs Cprt Elym Hatr Hung Khar Lydi Mand Mani Mend Merc Mero Narb Nbat Orkh Palm Phli Phlp Phnx Prti Rohg Samr Sarb Sogd Sogo Yezi",script)
+        ic_set(mut rt,result,"direction",if rtl { "rtl" } else { "ltr" })
+        return result
+    }
+    if op == 46 {
+        let result = rt.new_object()
+        let first = std.num.parse_u64(data[5]) ?? 1
+        let fw = ic_ext(tag,"fw")
+        for i in 0..7u64 { if fw == IC_DAYS[i] { first = i+1 } }
+        ic_prop(mut rt,result,"firstDay",Value.uint(first))
+        let weekend = rt.new_array([])
+        for day in data[6].split(",") { rt.array_push(weekend,Value.uint(std.num.parse_u64(day) ?? 7)) }
+        ic_prop(mut rt,result,"weekend",weekend)
+        return result
+    }
+    let ext = ic_ext(tag,match op { 40 => "ca",41 => "co",42 => "hc",_ => "nu" })
+    let index: u64 = match op { 40 => 8,41 => 7,42 => 3,_ => 4 }
+    let list = if ext == "" { data[index].clone() } else if ext == "true" { return ic_array(mut rt,[""]) } else { ext }
+    ic_array(mut rt,list.split(","))
+}
+
+priv fn ic_expand(sub: Vec<str>) -> Vec<str> {
+    let full = sub.clone()
+    let lang = sub[0]
+    if lang.len() > 3 { return full }
+    let script = sub[1]
+    let country = sub[2]
+    let keys: [str;4] = ["$lang-$script-$country","$lang-$script","$lang-$country",lang.clone()]
+    for key in keys {
+        let t = ic_alias(IC_LIKELY,key)
+        if t == key && key.len() == 3 {
+            let suffix = ic_alias(ic_three(key.byte(0)),key[1..])
+            if suffix != key[1..] { t = "$key-$suffix" }
+        }
+        if t == key { continue }
+        let parts = t.split("-")
+        if parts.len() != 3 { continue }
+        for i in 0..3u64 {
+            if full[i] == "" || full[i] == "und" { full[i] = parts[i].clone() }
+        }
+        break
+    }
+    full
+}
+
+priv fn ic_shrink(max: Vec<str>) -> Vec<str> {
+    for i in 0..3u64 {
+        let candidate = max.clone()
+        if i != 2 { candidate[1] = "" }
+        if i != 1 { candidate[2] = "" }
+        if ic_expand(candidate) == max { return candidate }
+    }
+    max.clone()
+}
+
+priv fn ic_transformed(p: Vec<str>, start: u64, end: u64) -> str {
+    let j = start
+    while j < end && !(p[j].len() == 2 && ic_letters(p[j][..1]) && ic_digits(p[j][1..])) { j += 1 }
+    let lang = ""
+    if j > start {
+        // No recursion beyond this call: singleton sequences terminate t.
+        lang = unorm.lower(ic_canon(std.text.join(p.slice(start,j),"-")))
+        if lang == "" { return "" }
+    }
+    let fields: Vec<str> = []
+    while j < end {
+        let key = p[j]
+        if !ic_letters(key[..1]) || !ic_digits(key[1..]) { return "" }
+        j += 1
+        let from = j
+        while j < end && p[j].len() > 2 { j += 1 }
+        if j == from { return "" }
+        let term = std.text.join(p.slice(from,j),"-")
+        if key == "m0" && term == "names" { term = "prprname" }
+        fields.push("$key-$term")
+    }
+    fields.sort()
+    for f in fields {
+        if lang != "" { lang.push("-") }
+        lang.push(f)
+    }
+    lang
+}
+
+priv fn ic_region_override(tag: str) -> str {
+    let rg = ic_ext(tag,"rg")
+    if rg.ends_with("zzzz") {
+        let code = unorm.upper(rg[..rg.len()-4])
+        if ic_region(code) { return code }
+    }
+    ""
+}
+
+priv fn ic_locale_region(tag: str, parts: Vec<str>) -> str {
+    if parts[2] != "" { return parts[2].clone() }
+    let sd = ic_ext(tag,"sd")
+    if sd.len() >= 3 && ic_letters(sd[..2]) { return unorm.upper(sd[..2]) }
+    if sd.len() >= 4 && ic_digits(sd[..3]) { return base.own(sd[..3]) }
+    let country = ic_expand(parts)[2].clone()
+    if country == "" { "001" } else { country }
+}
+
+priv fn ic_territory(tag: str, parts: Vec<str>) -> str {
+    let override = ic_region_override(tag)
+    if override == "" { ic_locale_region(tag,parts) } else { override }
+}
+
+// Prefer language-specific data within each candidate region. Unknown
+// overrides do not replace the region inferred from the locale itself.
+priv fn ic_hour_cycles(tag: str, parts: Vec<str>) -> str {
+    let override = ic_region_override(tag)
+    let country = ic_locale_region(tag,parts)
+    for area in [override,country,"001"] {
+        if area == "" { continue }
+        for key in ["${parts[0]}-$area",area.clone()] {
+            let cycles = ic_alias(IC_HOUR_CYCLES,key)
+            if cycles != key { return cycles }
+        }
+    }
+    "h23"
+}

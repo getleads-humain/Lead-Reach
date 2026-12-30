@@ -1,0 +1,346 @@
+namespace web
+
+test "frames: a picture of a page with frames, web fonts and document.fonts asks each realm's own faces" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, width: 400.0, height: 300.0 })
+    defer p.close()
+    let _ = p.set_content("""
+        <style>@font-face { font-family: One; src: url(https://events.test/one.woff2) } p { font-family: One }</style>
+        <p>text</p><iframe srcdoc="<style>@font-face { font-family: Two; src: url(https://events.test/two.woff2) } p { font-family: Two }</style><p>inner</p>"></iframe>
+        """, "https://events.test/")
+    let _ = p.evaluate("""
+        var w = document.querySelector('iframe').contentWindow, sets = [document.fonts, w.document.fonts];
+        for (let i = 0; i < 9; i++) new FontFace('Unused' + i, 'url(https://events.test/unused.woff2)');
+        var mine = new FontFace('Mine', 'url(https://events.test/mine.woff2)'); document.fonts.add(mine); mine.load().catch(() => {});
+        w.eval("var mine = new FontFace('Theirs', 'url(https://events.test/theirs.woff2)'); document.fonts.add(mine); mine.load().catch(() => {})")
+        """)?
+    // Between tasks the page's host has no slots at all: asking it about fonts trapped on www.python.org.
+    p.finish_for_export(deadline_in(500))
+    let _ = p.screenshot(ShotOptions {})?
+    assert p.evaluate("[document.fonts.size, w.document.fonts.size, mine.family, w.eval('mine.family')].join()")? == "\"2,2,Mine,Theirs\""
+    for doc in 0..p.host.documents() {
+        p.host.enter(doc)
+        p.finish_for_export(deadline_in(200))
+    }
+    p.host.enter(0)
+}
+
+/// Everything that keeps handles in `Host.cssom`, in one document.
+priv const EVERY_WATCHER: str = """
+    var seen = {}, note = n => seen[n] = (seen[n] || 0) + 1;
+    var box = document.querySelector('div'), sheet = new CSSStyleSheet();
+    sheet.replaceSync('.wide { width: 60px }'); document.adoptedStyleSheets = [sheet];
+    new ResizeObserver(() => note('resize')).observe(box);
+    new IntersectionObserver(() => note('intersection')).observe(box);
+    new MutationObserver(() => note('mutation')).observe(box, { attributes: true });
+    var query = matchMedia('(min-width: 1px)'); query.onchange = () => note('query');
+    box.addEventListener('animationend', () => note('animationend'));
+    box.addEventListener('transitionend', () => note('transitionend'));
+    box.animate([{ opacity: 0 }, { opacity: 1 }], 20).onfinish = () => note('finish');
+    document.fonts.ready.then(() => note('fonts'));
+    box.getBoundingClientRect(); box.className = 'wide moves';
+    """
+
+test "frames: every observer reports in its own document, pictures between included" {
+    let inner = "<style>@keyframes k { from { left: 0 } } .moves { animation: k 20ms } div { width: 20px; height: 20px; color: red; transition: color 20ms } .wide { color: blue }</style><div></div>"
+    let p = input_page("$inner<iframe srcdoc='$inner'></iframe><iframe srcdoc='$inner'></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("var w = [...document.querySelectorAll('iframe')].map(f => f.contentWindow), code = `$EVERY_WATCHER`; for (const x of w) x.eval(code); window.eval(code)")?
+    p.finish_for_export(deadline_in(500))
+    let _ = p.screenshot(ShotOptions {})?
+    p.wait(.Function("[window, ...w].every(x => ['resize', 'intersection', 'mutation', 'animationend', 'transitionend', 'finish', 'fonts'].every(n => x.seen[n]))"), 3000) catch { _ => {} }
+    assert p.evaluate("[window, ...w].map(x => Object.keys(x.seen).sort().join()).join('|')")? == "\"animationend,finish,fonts,intersection,mutation,resize,transitionend|animationend,finish,fonts,intersection,mutation,resize,transitionend|animationend,finish,fonts,intersection,mutation,resize,transitionend\""
+}
+
+test "frames: what waits in a frame without scripts doesn't keep its parent busy" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    assert run(mut rt, "var x = a.animate([{ opacity: 0 }], 10); x.finish(); 1") == "1"
+    let mine = rt.host.cssom.anims[0].doc
+    run_frame(mut rt, [], 16.0)
+    run_frame(mut rt, [], 32.0)
+    assert motion_due(rt) is .None
+    rt.host.cssom.anims[0].doc = mine + 1
+    rt.host.cssom.notes.push(.Ready(0))
+    assert motion_due(rt) is .None
+}
+
+/// How long after `from` the engine's own next frame is due, 0 without one.
+priv fn next_frame(h: Host, from: u64) -> u64 {
+    for a in h.scheduler.alarms { if a.kind is .Animation && a.handle == FRAME_ONLY { return a.at.saturating_sub(from) } }
+    0
+}
+
+test "frames: after a costly frame of the engine's own the next one waits, the page's callbacks don't" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    let ended = now()
+    h.scheduler.frames.insert(h.at, (ended, 2_000_000))
+    h.request_frame(0.0)
+    assert next_frame(h, ended) < 100_000_000
+    h.scheduler.alarms.clear()
+    h.scheduler.frames.insert(h.at, (ended, 40_000_000))
+    h.request_frame(0.0)
+    assert next_frame(h, ended) >= 160_000_000 && next_frame(h, ended) < 200_000_000
+    // Never longer than a quarter of a second.
+    h.scheduler.alarms.clear()
+    h.scheduler.frames.insert(h.at, (ended, 900_000_000))
+    h.request_frame(0.0)
+    assert next_frame(h, ended) >= 250_000_000 && next_frame(h, ended) < 300_000_000
+    // Another document of the page has its own.
+    h.scheduler.frames.clear()
+    h.scheduler.frames.insert(h.at + 1, (ended, 900_000_000))
+    h.scheduler.alarms.clear()
+    h.request_frame(0.0)
+    assert next_frame(h, ended) < 100_000_000
+    // `requestAnimationFrame` has an alarm of its own, for the next frame.
+    h.scheduler.alarms.clear()
+    h.scheduler.frames.insert(h.at, (ended, 40_000_000))
+    h.schedule(.Animation, 7, 0, false)
+    for a in h.scheduler.alarms { assert a.handle == 7 && a.at < ended + 100_000_000 }
+}
+
+test "frames: observing a fade doesn't keep the settle clock awake" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    assert run(mut rt, """
+        var calls = 0;
+        new ResizeObserver(() => ++calls).observe(a);
+        new IntersectionObserver(() => ++calls).observe(a);
+        var fade = a.animate({opacity:[0,1]}, {duration:1000, iterations:Infinity});
+        1
+        """) == "1"
+    run_frame(mut rt, [], 16.0)
+    assert run(mut rt, "calls") == "2"
+    assert !frame_due(rt)
+    assert motion_due(rt) is .None
+    assert run(mut rt, "fade.effect.setKeyframes({width:['5px','100px']}); 1") == "1"
+    assert motion_due(rt) is .Some(_)
+}
+
+test "frames: pending playback on a null timeline has no clock to wake" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a></div>")
+    assert run(mut rt, "var x = new Animation(new KeyframeEffect(a, [], 1000), null); x.play(); x.pending") == "true"
+    run_frame(mut rt, [], 16.0)
+    assert motion_due(rt) is .None
+    assert run(mut rt, "x.timeline = document.timeline; x.pending") == "true"
+    assert motion_due(rt) is .Some(_)
+}
+
+test "frames: wait_for_data drains observer callbacks without polling a decorative animation" {
+    let p = input_page("<div id=x></div>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var count = 0, box = document.querySelector('#x');
+        new IntersectionObserver(() => { count++; box.textContent = 'ready' }).observe(box);
+        box.animate({ opacity:[0,1] }, { duration:5000, iterations:Infinity });
+        void 0
+        """)?
+    p.wait(.Settled, 2000)?
+    assert !p.host.unsettled
+    assert !hydration_task(p.host, now())
+    assert p.evaluate("count + box.textContent")? == "\"1ready\""
+}
+
+test "animation requests in a late frame keep the next refresh deadline" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><body>ok", "https://example.test/")
+    p.wait(.Load, 2000)?
+    p.execute("""
+        var calls = [], stamps = [];
+        requestAnimationFrame(t => {
+            calls.push("outer");
+            stamps.push(t);
+            let late;
+            setTimeout(() => { calls.push("timer"); cancelAnimationFrame(late) }, 0);
+            late = requestAnimationFrame(() => calls.push("too early"));
+            requestAnimationFrame(u => { calls.push("a"); stamps.push(u) });
+            const skip = requestAnimationFrame(() => calls.push("cancelled"));
+            requestAnimationFrame(u => { calls.push("b"); stamps.push(u) });
+            cancelAnimationFrame(skip);
+        });
+        """)?
+    // Allow just the first refresh in this poll, with several more already
+    // elapsed by the time the callback requests its successors.
+    jump(mut p.host, FRAME_NS * 5)
+    let first = next_due(p.host, std.u64.MAX)
+    assert first < now()
+    assert next_task(mut p, first + 1) == 0
+    assert p.evaluate("calls.join()")? == "\"outer\""
+    let due = first - (first - p.host.scheduler.epoch) % FRAME_NS + FRAME_NS
+    assert next_due(p.host, std.u64.MAX) == due
+    assert next_task(mut p, due) == due
+    assert next_task(mut p, deadline_in(1000)) == 0
+    // The timer predates the requests even though the tick is older still.
+    assert p.evaluate("calls.join()")? == "\"outer,timer\""
+    assert next_task(mut p, deadline_in(1000)) == 0
+    assert p.evaluate("calls.join()")? == "\"outer,timer,a,b\""
+    assert p.evaluate("stamps[1] === stamps[2] && stamps[1] - stamps[0] > 32")? == "true"
+}
+
+test "only the active document uses the animation frame deadline" {
+    let h = Host.offline()?
+    defer h.close()
+    let epoch = h.scheduler.epoch
+    h.scheduler.frame_doc = h.at + 1
+    h.scheduler.frame_due = epoch
+    h.schedule(.Animation, 1, 0, false)
+    assert h.scheduler.alarms[0].at > epoch
+    h.scheduler.frame_doc = h.at
+    h.schedule(.Timer, 2, 1, false)
+    assert h.scheduler.alarms[1].at >= epoch + 1_000_000
+    h.scheduler.turn = epoch
+    h.schedule(.Animation, 3, 0, false)
+    assert h.scheduler.alarms[2].at == epoch + FRAME_NS
+    h.scheduler.turn = 0
+    h.hurry = true
+    h.schedule(.Animation, 4, 0, false)
+    assert h.scheduler.alarms[3].at >= epoch + ADVANCE_FRAME_NS
+}
+
+test "observers: content box excludes stable scrollbar gutters" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='width:300px;height:100px;overflow:auto;scrollbar-gutter:stable'><div style='height:400px'></div></div><div id=b style='width:300px;height:100px;overflow:auto;scrollbar-gutter:stable both-edges'><div style='width:400px;height:400px'></div></div><div id=c style='width:300px;height:100px;overflow:auto;scrollbar-gutter:auto'><div style='height:400px'></div></div>")
+    assert run(mut rt, "var sizes=[]; for (let x of [a,b,c]) new ResizeObserver(([e]) => sizes.push([e.target.id,e.contentRect.width,e.contentBoxSize[0].inlineSize,e.borderBoxSize[0].inlineSize,e.target.clientWidth].join(':'))).observe(x); 1") == "1"
+    run_frame(mut rt, [], 16.0)
+    assert run(mut rt, "sizes.sort().join(',')") == "a:285:285:300:285,b:270:270:300:270,c:300:300:300:300"
+}
+
+test "a page that drew nothing since the last tick gets a frame at once, one that did waits for the next" {
+    let h = Host.offline()?
+    defer h.close()
+    let t = h.scheduler.epoch + FRAME_NS * 7 + 5_000_000
+    let tick = h.scheduler.epoch + FRAME_NS * 7
+    assert frame_slot(h, t) == tick
+    h.scheduler.ticks.insert(h.at, tick - FRAME_NS)
+    assert frame_slot(h, t) == tick
+    h.scheduler.ticks.insert(h.at, tick)
+    assert frame_slot(h, t) == tick + FRAME_NS
+    // Another document has frames of its own.
+    h.scheduler.ticks.clear()
+    h.scheduler.ticks.insert(h.at + 1, tick)
+    assert frame_slot(h, t) == tick
+    // A new document needn't wait for its second tick, but one whose parser is at work does.
+    let early = h.scheduler.epoch + 5_000_000
+    assert frame_slot(h, early) == frame_slot(h, early + 1_000_000) && frame_slot(h, early) == h.scheduler.epoch + 1
+    h.scheduler.ticks.insert(h.at, h.scheduler.epoch)
+    assert frame_slot(h, early) == h.scheduler.epoch + FRAME_NS
+    h.scheduler.ticks.clear()
+    h.view.phase = .Loading
+    assert frame_slot(h, t) == tick + FRAME_NS
+}
+
+test "frames asked for from timers and messages come once a tick and their stamps grow" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><body>ok", "https://example.test/")
+    p.wait(.Load, 2000)?
+    p.execute("""
+        var stamps = [], order = [], began = performance.now(), done = false;
+        function ask() { requestAnimationFrame(t => { stamps.push(t); if (performance.now() - began < 300) setTimeout(ask, 0); else done = true }) }
+        setTimeout(ask, 40);
+        """)?
+    p.wait(.Function("done"), 3000)?
+    assert p.evaluate("stamps.every((t, i) => !i || t - stamps[i - 1] > 16)")? == "true"
+    // A timer that was already due keeps its place before a frame that is due at once.
+    p.execute("done = false; setTimeout(() => { setTimeout(() => order.push('timer'), 0); const t = performance.now(); while (performance.now() - t < 2); requestAnimationFrame(() => { order.push('frame'); done = true }) }, 40)")?
+    p.wait(.Function("done"), 3000)?
+    assert p.evaluate("order.join()")? == "\"timer,frame\""
+}
+
+test "a document after a navigation gets its first frame at once and time goes on from the last one" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><body>one", "https://example.test/one")
+    p.wait(.Load, 2000)?
+    p.execute("var at = 0; requestAnimationFrame(t => { at = performance.timeOrigin + t })")?
+    p.wait(.Function("at"), 2000)?
+    let last = std.num.parse_f64(p.evaluate("at")?)?
+    // What the old document drew, whenever that was, takes no tick from the new one.
+    p.host.scheduler.ticks.insert(p.host.at, now() + 1_000_000_000)
+    let _ = p.set_content("<!doctype html><body>two", "https://example.test/two")
+    p.wait(.Load, 2000)?
+    p.execute("var stamps = []; requestAnimationFrame(function f(t) { stamps.push(performance.timeOrigin + t); if (stamps.length < 4) requestAnimationFrame(f) })")?
+    assert next_due(p.host, std.u64.MAX) <= now()
+    p.wait(.Function("stamps.length == 4"), 2000)?
+    assert std.num.parse_f64(p.evaluate("stamps[0]")?)? >= last
+    assert p.evaluate("stamps.every((t, i) => !i || t > stamps[i - 1])")? == "true"
+}
+
+test "advancing observer frames consume their tick before the next resize" {
+    let p = input_page("<div id=x style='width:10px;height:10px'></div>")?
+    defer p.close()
+    p.execute("""
+        var frames = 0, due = false;
+        new ResizeObserver(() => {
+            if (++frames < 100) x.style.width = (10 + frames) + 'px'
+        }).observe(document.getElementById('x'));
+        setTimeout(() => due = true, 120)
+        """)?
+    p.wait(.Advance(200), 2000)?
+    assert p.evaluate("due && frames > 1 && frames < 100")? == "true"
+    let last = p.host.scheduler.ticks.get(p.host.at)?
+    assert frame_slot(p.host, last + 1) == last + FRAME_NS
+}
+
+test "an idle frame after child navigation cannot predate the child clock" {
+    let p = input_page("<iframe id=f srcdoc='<body>one'></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("f.srcdoc = '<body onload=\"requestAnimationFrame(t=>parent.stamp=t)\">two'; 1")?
+    p.wait(.Function("typeof stamp === 'number'"), 2000)?
+    assert p.evaluate("stamp >= 0")? == "true"
+    let child = p.host.view.frames.get(p.host.doc.find(p.host.doc.root, base.atom.IFRAME).ix)?
+    p.host.enter(child)
+    // Put the child origin 3 ms into an unused tick, independent of test runner speed.
+    let origin = p.host.scheduler.epoch + 10 * FRAME_NS + 3_000_000
+    p.host.platform.realm.epoch = origin
+    let _ = p.host.scheduler.ticks.remove(child)
+    let due = frame_slot(p.host, origin + 1_000_000)
+    assert due > origin && due <= origin + 1_000_000
+    assert due == frame_slot(p.host, origin + 2_000_000)
+    p.host.enter(0)
+}
+
+test "retired child frame ticks do not accumulate across navigations" {
+    let p = input_page("<iframe id=f srcdoc='<body>one'></iframe>")?
+    defer p.close()
+    for i in 0..3 {
+        let node = p.host.doc.find(p.host.doc.root, base.atom.IFRAME)
+        let old = p.host.view.frames.get(node.ix)?
+        p.host.scheduler.ticks.insert(old, now())
+        let _ = p.evaluate("f.srcdoc = '<p>$i'; 1")?
+        p.wait(.Load, 2000)?
+        assert p.host.view.frames.get(node.ix)? != old
+        assert p.host.scheduler.ticks.lookup(old) is .None
+    }
+}
+
+test "faster frames are still whole frames: one stamp each, growing, and never two in one turn" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts: true, visuals: false, frame_ns: 1_000_000 })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><div id=x style='width:10px;height:10px'></div>", "https://example.test/")
+    p.wait(.Load, 2000)?
+    // An endless chain of frames leaves timers their turn.
+    p.execute("""
+        var stamps = [], pairs = [], sizes = [], timers = 0, began = performance.now(), took = 0, done = false;
+        new ResizeObserver(([e]) => sizes.push(e.contentRect.width)).observe(x);
+        const every = setInterval(() => timers++, 1);
+        requestAnimationFrame(function f(t) {
+            stamps.push(t); x.style.width = 10 + stamps.length + 'px';
+            if (stamps.length == 40) { took = performance.now() - began; setTimeout(() => { clearInterval(every); done = true }, 20) }
+            if (stamps.length < 40) { requestAnimationFrame(f); requestAnimationFrame(u => pairs.push(u)) }
+        });
+        """)?
+    p.wait(.Function("done"), 3000)?
+    assert p.evaluate("stamps.length == 40 && stamps.every((t, i) => !i || t - stamps[i - 1] > 0.9)")? == "true"
+    assert p.evaluate("pairs.length == 39 && pairs.every((t, i) => t === stamps[i + 1])")? == "true"
+    assert p.evaluate("timers > 5 && sizes.length > 10 && sizes.at(-1) == 50")? == "true"
+    // At 60 frames a second these are 650 ms.
+    assert p.evaluate("took < 400")? == "true"
+}

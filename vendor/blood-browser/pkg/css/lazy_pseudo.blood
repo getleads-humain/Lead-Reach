@@ -1,0 +1,72 @@
+/// Resets like `*, ::before, ::after, ::backdrop { box-sizing: border-box }` match pseudo-elements of every element, and
+/// nearly none of those ever shows. Their styles are made only for those that can, and for others when someone asks.
+namespace css
+
+/// A block with a `content` in it, without which `::before` and `::after` don't exist.
+priv const CONTENT_RULE: u8 = 64
+
+/// Whether pseudo-element `p` of `n`, whose own style is `id`, can have a box or change one. `hits` are all matches of `n`.
+priv fn can_show(e: Engine, d: dom.Document, st: Styles, n: base.NodeId, id: u32, p: Pseudo, hits: [Hit]) -> bool {
+    if e.every_pseudo { return true }
+    match p {
+        .Before | .After => {
+            for h in hits { if h.pseudo == p && h.r.phases & CONTENT_RULE != 0 { return true } }
+            false
+        }
+        .Marker => st.pool[id].display is .ListItem || st.pool[id].display_original is .ListItem
+        .Placeholder => d.is_element(n, base.atom.INPUT) || d.is_element(n, base.atom.TEXTAREA)
+        .FileSelectorButton => d.is_element(n, base.atom.INPUT)
+        .DetailsContent => d.is_element(n, base.atom.DETAILS)
+        .Backdrop => d.is_element(n, base.atom.DIALOG) || d.at(n).flags & (dom.F_MODAL | dom.F_POPOVER_OPEN) != 0 || attribute(d, n, "popover").is_some()
+        // It takes room in the viewport and in boxes that scroll.
+        .Scrollbar => d.at(n).parent == d.root || !(st.pool[id].overflow_x is .Visible) || !(st.pool[id].overflow_y is .Visible)
+        .Selection => false
+        _ => true
+    }
+}
+
+/// The style of a pseudo-element, whether it shows or not, or `NO_STYLE` when no rule is about it. Good until the
+/// next change: `style_id` and `computed_text` find it too.
+pub fn Engine.ask_pseudo(mut e: Engine, mut doc: dom.Document, mut st: Styles, n: base.NodeId, p: Pseudo) -> u32 {
+    let had = style_id(st, n, p)
+    if had != NO_STYLE || p is .None || n.ix >= st.of_node.len() || st.of_node[n.ix] == NO_STYLE || !e.pseudo_rules.contains(p) || st.asked_for.contains((n.ix, p)) { return had }
+    // In a shadow tree none was left out.
+    if doc.at(doc.root_of(n)).host.is_some() { return NO_STYLE }
+    // Style the element again, and keep nothing of it but this.
+    let own = st.of_node[n.ix]
+    let print = st.prints[n.ix]
+    let met = st.met[n.ix]
+    let boxes = st.containers.len()
+    let family = st.family_vars
+    let base_print = st.base_prints.remove(n.ix)
+    let pseudos: Vec<(Pseudo, u32)> = []
+    let bases: Vec<(Pseudo, u32)> = []
+    for q in ALL_PSEUDOS {
+        if st.pseudos.remove((n.ix, q)) is .Some(id) { pseudos.push((q, id)) }
+        if st.bases.remove((n.ix, q)) is .Some(id) { bases.push((q, id)) }
+    }
+    st.of_node[n.ix] = NO_STYLE
+    st.prints[n.ix] = Print {}
+    // What was made before for the like of it lacks this pseudo-element too.
+    let made = std.mem.take(mut st.made)
+    e.every_pseudo = true
+    let plan = Plan {}
+    let _ = style_tree(e, mut doc, mut st, mut plan, n, 0, false, true)
+    e.every_pseudo = false
+    st.made = move made
+    let id = st.pseudos.lookup((n.ix, p)) ?? NO_STYLE
+    for q in ALL_PSEUDOS { let _ = st.pseudos.remove((n.ix, q)); let _ = st.bases.remove((n.ix, q)) }
+    for x in pseudos { st.pseudos.insert((n.ix, x.0), x.1) }
+    for x in bases { st.bases.insert((n.ix, x.0), x.1) }
+    let _ = st.base_prints.remove(n.ix)
+    if move base_print is .Some(x) { st.base_prints.insert(n.ix, move x) }
+    st.of_node[n.ix] = own
+    st.prints[n.ix] = print
+    st.met[n.ix] = met
+    st.containers.truncate(boxes)
+    st.family_vars = family
+    st.asked_for.insert((n.ix, p), id)
+    id
+}
+priv const ALL_PSEUDOS: [Pseudo; 12] = [Pseudo.None, Pseudo.Before, Pseudo.After, Pseudo.Marker, Pseudo.FirstLine, Pseudo.FirstLetter, Pseudo.Placeholder, Pseudo.Selection, Pseudo.Backdrop, Pseudo.FileSelectorButton, Pseudo.DetailsContent, Pseudo.Scrollbar]
+priv fn asked_style(st: Styles, n: base.NodeId, p: Pseudo) -> u32 { if st.asked_for.is_empty() { NO_STYLE } else { st.asked_for.lookup((n.ix, p)) ?? NO_STYLE } }

@@ -1,0 +1,305 @@
+namespace web
+
+test "writer abort defers abort algorithm until an in-flight write settles" {
+    check_jobs("""
+        let finish;
+        let w = new WritableStream({
+            write(x) { result+=x; return new Promise(r=>finish=r) },
+            abort(x) { result+=x; return 7 }
+        }).getWriter();
+        w.write('w').then(()=>result+='!');
+        Promise.resolve().then(()=>{
+          let p=w.abort('a');
+          result+='s';
+          finish();
+          return p;
+        }).then(v=>result+=v);
+        ""","wsa!undefined")?
+}
+
+test "settled reader and writer promises are replaced on release" {
+    check_jobs("""
+        let r = new ReadableStream({start(c){c.close()}}).getReader();
+        let c = r.closed;
+        r.releaseLock();
+        result+=c!==r.closed;
+        let w = new WritableStream().getWriter(), ready=w.ready;
+        w.releaseLock();
+        result+=ready!==w.ready;
+        r.closed.catch(e=>result+=e.name);
+        w.ready.catch(e=>result+=e.name);
+        ""","truetrueTypeErrorTypeError")?
+}
+
+test "iterator serializes overlapping next and return and shares methods" {
+    check_jobs("""
+        let s = new ReadableStream({pull(c){c.enqueue(7)},cancel(x){return 'ignored'}});
+        let it=s.values(), other=new ReadableStream().values();
+        result+=other.next===it.next;
+        it.next().then(x=>result+=x.value);
+        it.return('r').then(x=>result+=x.value);
+        it.next().then(x=>result+=x.done);
+        ""","true7rtrue")?
+}
+
+test "strategy size belongs to the realm and cancel discards sink values" {
+    check_jobs("""
+        let a=new CountQueuingStrategy({highWaterMark:1}), b=new CountQueuingStrategy({highWaterMark:2});
+        result+=(a.size===b.size)+':'+a.size.length+':'+a.size.name;
+        new ReadableStream({cancel(){return 5}}).cancel().then(x=>result+=x);
+        ""","true:0:sizeundefined")?
+}
+
+test "byte stream preserves remainder offsets and backing length" {
+    check_jobs("""
+        let s=new ReadableStream({type:'bytes',start(c){c.enqueue(new Uint8Array(16));c.close()}});
+        let r=s.getReader({mode:'byob'});
+        r.read(new Uint8Array(8)).then(()=>{
+          r.releaseLock();
+          return s.getReader().read()
+        }).then(x=>result=x.value.byteOffset+':'+x.value.buffer.byteLength);
+        ""","8:16")?
+}
+
+test "BYOB orphan transfers filled bytes to the next reader" {
+    check_jobs("""
+        let c;
+        let s=new ReadableStream({type:'bytes',start(x){c=x}});
+        let a=s.getReader({mode:'byob'});
+        a.read(new Uint8Array(4)).catch(()=>{});
+        let req=c.byobRequest;
+        a.releaseLock();
+        let b=s.getReader({mode:'byob'});
+        b.read(new Uint8Array(8)).then(x=>result+=x.value[0]);
+        req.respondWithNewView(new Uint8Array([19,0,0,0]).subarray(0,1));
+        b.read(new Uint8Array(2)).then(x=>result+=x.done);
+        c.close(); c.byobRequest.respond(0);
+        ""","19true")?
+}
+
+test "tee waits for both cancellations and preserves reason order" {
+    check_jobs("""
+        let s=new ReadableStream({cancel(reasons){result+=reasons.join(':')}});
+        let [a,b]=s.tee();
+        b.cancel('b').then(()=>result+='!');
+        a.cancel('a');
+        ""","a:b!")?
+}
+
+test "tee of an idle byte stream does not pull ahead" {
+    check_jobs("""
+        let s=new ReadableStream({type:'bytes',pull(c){result+='pull';c.close()}});
+        s.tee();
+        result='idle';
+        ""","idle")?
+}
+
+test "structured cloned transform proxies both sides and locks the original" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>x","https://example.test/a")
+    let _ = p.evaluate("""
+        var t=new TransformStream({transform(x,c){c.enqueue(x+2)}});
+        var r=structuredClone(t,{transfer:[t]}), log='';
+        var w=r.writable.getWriter();
+        w.write(5);w.close();
+        var reader=r.readable.getReader();
+        reader.read().then(x=>log+=x.value);
+        reader.read().then(x=>log+=x.done);
+        """)?
+    p.wait(.Function("log==='7true'"),1000)?
+    assert p.evaluate("t.readable.locked && t.writable.locked")? == "true"
+}
+
+test "transfer validation after getters does not partially lock streams" {
+    check_web("""
+        let a=new ReadableStream(), b=new WritableStream();
+        let log='';
+        try {structuredClone({get x(){b.getWriter();return a}}, {transfer:[a,b]})}catch(e){log=e.name}
+        log+':'+a.locked
+        ""","DataCloneError:false")?
+}
+
+test "worker stream transfer routes reads and cancellation to the owner" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>x","https://example.test/a")
+    let _ = p.evaluate("""
+        var log='',url=URL.createObjectURL(new Blob(['onmessage=e=>{let r=e.data.getReader();r.read().then(x=>r.cancel(x.value[0]))}']));
+        var worker=new Worker(url);
+        var stream=new ReadableStream({start(c){c.enqueue(new Uint8Array([9]))},cancel(v){log+=v}});
+        worker.postMessage(stream,[stream]);
+        """)?
+    p.wait(.Function("log==='9'"),1000)?
+    assert p.evaluate("stream.locked")? == "true"
+}
+
+test "pipe observes closing destinations and waits for cancel rejection" {
+    check_jobs("""
+        const s=new ReadableStream({cancel(e){ result+=e.name; throw 'why' }});
+        const d=new WritableStream();
+        d.close();
+        s.pipeTo(d).catch(e=>{result+=e; result+=s.locked});
+        ""","TypeErrorwhyfalse")?
+}
+
+test "pipe drains outstanding writes and preserves chunks before shutdown" {
+    check_jobs("""
+        let s=new ReadableStream({start(c){c.enqueue(1);c.enqueue(2);c.close()}});
+        let d=new WritableStream({write(v){result+=v},close(){result+='!'}},{highWaterMark:4});
+        s.pipeTo(d).then(()=>result+='.');
+        ""","12!.")?
+}
+
+test "stream consumption does not expose internal read records to then getters" {
+    check_jobs("""
+        let response=new Response('abc');
+        Object.defineProperty(Object.prototype,'then',{configurable:true,get(){if('done' in this) result+='leak'}});
+        response.text().then(x=>{delete Object.prototype.then;result+=x});
+        ""","abc")?
+}
+
+test "transform cancel rejection errors the opposite endpoint" {
+    check_jobs("""
+        let s=new TransformStream({cancel(){throw 'bad'}});
+        let w=s.writable.getWriter();
+        let p=s.readable.cancel('original');
+        Promise.all([p.catch(x=>x),w.closed.catch(x=>x)]).then(xs=>result=xs.join(':'));
+        ""","bad:bad")?
+}
+
+test "readable size callback may close a queue during enqueue" {
+    check_jobs("""
+        let c;
+        let s=new ReadableStream({start(x){c=x}},{size(){c.close();return 1}});
+        c.enqueue('ignored');
+        s.getReader().read().then(v=>result+=v.done);
+        ""","true")?
+}
+
+test "BYOB tee passes caller bytes and only pulls once until a reply" {
+    check_jobs("""
+        let count=0,s=new ReadableStream({type:'bytes',pull(c){
+          count++;let r=c.byobRequest;result+=r.view[0];r.respond(1);c.close();
+        }});
+        let [a,b]=s.tee();
+        Promise.resolve().then(()=>{
+          a.getReader({mode:'byob'}).read(new Uint8Array([5]));
+          b.getReader().read().then(x=>result+=':'+x.value[0]);
+          result+=':'+count;
+        });
+        ""","5:1:5")?
+}
+
+test "shared workers expose the shared global and post through connect.source" {
+    let p = Page.open(net.Handle.offline()?,PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<p>x","https://example.test/a")
+    let _ = p.evaluate("""
+        var url=URL.createObjectURL(new Blob(['self.addEventListener("connect", e=>e.source.postMessage(self instanceof SharedWorkerGlobalScope && typeof DedicatedWorkerGlobalScope==="undefined"))']));
+        var worker=new SharedWorker(url), log=false;
+        worker.port.onmessage=e=>log=e.data;
+        worker.port.start();
+        """)?
+    p.wait(.Function("log===true"),1000)?
+    assert p.evaluate("log")? == "true"
+}
+
+test "owning stream transfers buffers and tees independent snapshots" {
+    check_jobs("""
+        const b=new Uint8Array([9]);
+        const s=new ReadableStream({type:'owning',start(c){
+          c.enqueue(b,{transfer:[b.buffer]}); c.close();
+        }});
+        result+=b.byteLength;
+        Promise.all(s.tee().map(x=>x.getReader().read())).then(([a,b])=>{
+          a.value[0]=1;result+=b.value[0];
+        });
+        ""","09")?
+}
+
+test "pipe abort runs sink then source and rejects with the first failed action" {
+    check_jobs("""
+        let a=new AbortController();a.abort();
+        new ReadableStream({cancel(){result+='c';throw 'C'}})
+          .pipeTo(new WritableStream({abort(){result+='a';throw 'A'}}),{signal:a.signal})
+          .catch(e=>result+=e);
+        ""","acA")?
+}
+
+test "errors during transform cancellation do not retroactively reject an empty cancel algorithm" {
+    check_jobs("""
+        let c;
+        let t=new TransformStream({start(x){c=x}});
+        let p=t.readable.cancel();
+        c.error('reason');
+        try { c.enqueue(1) } catch(e) { result+=e.name }
+        Promise.all([p,t.writable.getWriter().closed.catch(e=>e)]).then(x=>result+=x[1]);
+        ""","TypeErrorreason")?
+}
+
+test "a rejected BYOB replacement must leave the original pending descriptor intact" {
+    check_jobs("""
+        const memory=new WebAssembly.Memory({initial:1});
+        let s=new ReadableStream({type:'bytes',pull(c){
+          let r=c.byobRequest;
+          try { r.respondWithNewView(new Uint8Array(memory.buffer,0,1)) } catch(e) { result+=e.name }
+          r.view[0]=42;r.respond(1);
+        }});
+        s.getReader({mode:'byob'}).read(new Uint8Array(new ArrayBuffer(memory.buffer.byteLength),0,1))
+          .then(x=>result+=x.value[0]);
+        ""","TypeError42")?
+}
+
+test "TextDecoderStream treats detached buffers and views as empty chunks, not EOF" {
+    check_jobs("""
+        const buffer = new ArrayBuffer(4);
+        const view = new Uint8Array(buffer,1,2);
+        const data = new DataView(buffer);
+        buffer.transfer();
+        const stream = new ReadableStream({start(c) {
+            c.enqueue(new Uint8Array([0xe2]));
+            c.enqueue(buffer);
+            c.enqueue(view);
+            c.enqueue(data);
+            c.enqueue(new Uint8Array([0x82,0xac]));
+            c.close();
+        }});
+        const r = stream.pipeThrough(new TextDecoderStream("utf-8",{fatal:true})).getReader();
+        r.read().then(x=>result+=x.value);
+        r.read().then(x=>result+=x.done);
+        ""","€true")?
+}
+
+test "TextDecoderStream rejects non-buffer chunks" {
+    check_jobs("""
+        const stream = new TextDecoderStream();
+        stream.readable.getReader().read().catch(e=>result+=e.name);
+        stream.writable.getWriter().write({byteLength:0}).catch(e=>result+=e.name);
+        ""","TypeErrorTypeError")?
+}
+
+test "TextDecoderStream copies just the selected bytes of a same-origin frame view" {
+    let p = input_page("<iframe></iframe>")?
+    defer p.close()
+    let _ = p.evaluate("""
+        var output = '';
+        const decoder = new TextDecoderStream();
+        decoder.readable.getReader().read().then(x=>output=x.value);
+        decoder.writable.getWriter().write(frames[0].eval('new Uint8Array([65,66,67]).subarray(1,2)'));
+        """)?
+    assert p.evaluate("output")? == "\"B\""
+}
+
+test "TextDecoderStream rejects resizable buffers including out-of-bounds views" {
+    check_jobs("""
+        const b = new ArrayBuffer(4,{maxByteLength:8});
+        const v = new Uint8Array(b,1,2);
+        b.resize(0);
+        for (const chunk of [b, v, new DataView(b)]) {
+            const stream = new TextDecoderStream();
+            stream.readable.getReader().read().catch(e=>result+=e.name);
+            stream.writable.getWriter().write(chunk).catch(e=>result+=e.name);
+        }
+        ""","TypeErrorTypeErrorTypeErrorTypeErrorTypeErrorTypeError")?
+}

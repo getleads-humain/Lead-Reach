@@ -1,0 +1,126 @@
+/// Registries belong to the page world. Zero denotes that world's global
+/// registry, NO_SLOT denotes an explicitly null association. Elements keep
+/// their association when moved; a shadow root supplies a parsing context,
+/// not a lookup path to walk on each upgrade.
+namespace web
+
+priv fn registry_key(registry: u32, name: base.Atom) -> u64 {
+    (registry.to_u64() << 32) | name.ix.to_u64()
+}
+
+pub fn CustomElementRegistry_new(mut rt: js.Runtime) -> js.Value fails { js.Throw } {
+    if world_number(rt) != 0 { fail rt.type_error("A registry requires the page world") }
+    let id = rt.host.dom.custom.registries.len().to_u32() + 1
+    let v = js.Value.object(web.bind.new_wrapper(mut rt, CLS_CUSTOM_ELEMENT_REGISTRY, id))
+    let _ = rt.root(v)
+    rt.host.dom.custom.registries.push(v)
+    v
+}
+
+priv fn registry_of(h: Host, n: base.NodeId) -> u32 {
+    h.doc.registry(n)
+}
+
+priv fn associate(mut h: Host, n: base.NodeId, registry: u32) {
+    if h.doc.nodes[n.ix].flags & dom.F_SHADOW_ROOT != 0 {
+        let document = registry_of(h, doc_of(h.doc, n))
+        if registry != 0 && (registry != NO_SLOT || document != NO_SLOT) { h.doc.nodes[n.ix].flags |= dom.F_REGISTRY_MARK }
+        else { h.doc.nodes[n.ix].flags &= ~dom.F_REGISTRY_MARK }
+    }
+    h.doc.nodes[n.ix].flags &= ~dom.F_NULL_REGISTRY
+    if registry != 0 || doc_of(h.doc, n) != dom.PAGE || (!h.doc.registries.is_empty() && h.doc.registries.contains(n.ix)) {
+        h.doc.registries.insert(n.ix, registry)
+    }
+}
+
+/// Whether `f` holds what is in a `<template>`.
+priv fn template_content(h: Host, f: base.NodeId) -> bool {
+    h.doc.nodes[f.ix].kind is .Fragment && h.doc.nodes[f.ix].host.is_some() && h.doc.nodes[f.ix].flags & dom.F_SHADOW_ROOT == 0
+}
+
+/// Contents of templates belong to a document of their own, which has no registry, so moving them out adopts them. Here they are
+/// nodes of the same document, and this is what is left of that step: they become custom where they're put.
+priv fn left_template(mut h: Host, n: base.NodeId) { adopt_registries(mut h, n, h.doc.nodes[n.ix].owner) }
+
+/// Part of adopting: elements without a registry, or with the global one, take the new document's global
+/// registry. Shadow roots do too, except those told to have none.
+priv fn adopt_registries(mut h: Host, top: base.NodeId, owner: base.NodeId) {
+    // A template fragment is not a child of its owner document. Keep
+    // null explicit on adopted elements, so initializing the document
+    // later does not initialize them by inheritance.
+    let inert = h.doc.is_template_owner(owner)
+    let scoped = !(h.doc.registry(owner) is 0 | NO_SLOT)
+    let at = top
+    while at.is_some() {
+        let flags = h.doc.nodes[at.ix].flags
+        let root = flags & dom.F_SHADOW_ROOT != 0
+        if root || h.doc.nodes[at.ix].kind is .Element {
+            let own = h.doc.registries.lookup(at.ix)
+            let none = own == .Some(NO_SLOT) || own.is_none() && flags & dom.F_NULL_REGISTRY != 0
+            if !(root && none && flags & dom.F_REGISTRY_MARK != 0) && (none || own.is_none() || own == .Some(0)) {
+                if own.is_some() { let _ = h.doc.registries.remove(at.ix) }
+                h.doc.nodes[at.ix].flags &= ~dom.F_NULL_REGISTRY
+                if inert { h.doc.nodes[at.ix].flags |= dom.F_NULL_REGISTRY }
+                else if scoped { h.doc.registries.insert(at.ix, NO_SLOT) }
+            }
+        }
+        at = next_composed(h.doc, at, top)
+    }
+}
+
+priv fn registry_object(mut rt: js.Runtime, node: base.NodeId) -> js.Value {
+    if world_number(rt) != 0 { return js.NULL }
+    let id = registry_of(rt.host, node)
+    if id == 0 { return Window_custom_elements(mut rt) }
+    rt.host.dom.custom.registries.get_cloned(id.to_u64() - 1) ?? js.NULL
+}
+
+pub fn Document_custom_element_registry(mut rt: js.Runtime, this: base.NodeId) -> js.Value { registry_object(mut rt, this) }
+pub fn Element_custom_element_registry(mut rt: js.Runtime, this: base.NodeId) -> js.Value { registry_object(mut rt, this) }
+pub fn ShadowRoot_custom_element_registry(mut rt: js.Runtime, this: base.NodeId) -> js.Value { registry_object(mut rt, this) }
+
+priv fn create_using(mut rt: js.Runtime, owner: base.NodeId, name: base.Atom, ns: dom.Namespace, prefix: base.Atom, options: TextOrElementCreationOptions) -> base.NodeId fails { js.Throw } {
+    if ns.ns is .Html && !rt.host.dom.custom.active() && owner == dom.PAGE && rt.host.doc.registries.is_empty() {
+        match options {
+            .Text(_) => return make_element(mut rt, owner, name, ns, prefix)
+            .ElementCreationOptions(o) if o.custom_element_registry.is_none() && o.is.is_none() => {
+                return make_element(mut rt, owner, name, ns, prefix)
+            }
+            _ => {}
+        }
+    }
+    let registry = registry_of(rt.host, owner)
+    if options is .ElementCreationOptions(o) && o.custom_element_registry is .Some(r) {
+        if o.is.is_some() { fail dom_error(mut rt, "NotSupportedError", "Cannot specify both is and customElementRegistry") }
+        registry = r.ix
+    }
+    if ns.ns is .Html { return custom_create(mut rt, owner, name, prefix, is_option(options), registry) }
+    let n = make_element(mut rt, owner, name, ns, prefix)
+    associate(mut rt.host, n, registry)
+    n
+}
+
+priv fn scope_fragment(mut h: Host, root: base.NodeId, registry: u32) {
+    let at = h.doc.next_in(root, root)
+    while at.is_some() {
+        if h.doc.nodes[at.ix].kind is .Element && h.doc.nodes[at.ix].flags & dom.F_NULL_REGISTRY == 0 { associate(mut h, at, registry) }
+        at = h.doc.next_in(at, root)
+    }
+}
+
+/// Initialize only the light subtree. Nested shadow trees are independent.
+pub fn CustomElementRegistry_initialize(mut rt: js.Runtime, this: Ref, root: base.NodeId) fails { js.Throw } {
+    if this.ix == 0 && rt.host.doc.nodes[root.ix].kind is .Document {
+        fail dom_error(mut rt, "NotSupportedError", "A global registry cannot initialize a document")
+    }
+    let n = root
+    while n.is_some() {
+        if rt.host.doc.nodes[n.ix].kind is .Element | .Document || rt.host.doc.nodes[n.ix].flags & dom.F_SHADOW_ROOT != 0 {
+            if registry_of(rt.host, n) == NO_SLOT { associate(mut rt.host, n, this.ix) }
+            if candidate(rt.host, n) is .Some(d) && rt.host.dom.custom.defs[d].registry == this.ix {
+                enqueue(mut rt, n, .Upgrade(d))
+            }
+        }
+        n = rt.host.doc.next_in(n, root)
+    }
+}

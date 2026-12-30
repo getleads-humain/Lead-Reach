@@ -1,0 +1,30 @@
+namespace net
+
+test "tap keeps encoded transfer size separate from the decoded data" {
+    let h = Handle.offline()?
+    defer h.close()
+    h.tap.mode = .Watch
+    h.tap.bodies = true
+    let req = h.fresh_id()
+    h.observe_local(.Data {id:req,bytes:[1,2,3]})
+    h.observe_local(.EncodedSize {id:req,bytes:13})
+    h.observe_local(.Done {id:req,bytes:[]})
+    assert h.tap.notes.len() == 3
+    assert h.tap.notes[0] is .Data {bytes,..} && bytes.len()==3
+    assert h.tap.notes[1] is .EncodedSize {id,bytes} && id==req && bytes==13
+    assert h.tap.notes[2] is .Done {..}
+}
+
+test "the tap leaves out files the engine reads for itself" {
+    let h = Handle.offline()?
+    defer h.close()
+    h.tap.mode = .Watch
+    h.tap.bodies = true
+    let file = h.local_id()
+    h.observe_local(.Done {id:file,bytes:[1,2,3]})
+    h.observe_local(.Failed {id:file,kind:.NotFound,message:"gone"})
+    assert h.tap.notes.is_empty()
+    let page = h.fresh_id()
+    h.observe_local(.Done {id:page,bytes:[1,2,3]})
+    assert h.tap.notes.len() == 1 && h.tap.notes[0] is .Done {bytes,..} && bytes.len()==3
+}

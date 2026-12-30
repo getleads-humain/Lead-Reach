@@ -1,0 +1,19 @@
+namespace css
+
+test "type selectors only fold case for HTML elements in HTML documents" {
+    let d = dom.Document.new()
+    let root = d.root
+    let h = d.create_element("h1")
+    d.append(root, h)
+    let list = parse_selector("H1")?
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("H1 { width: 42px }", "")])
+    assert matches(d, h, list)
+    let st = e.style_all(mut d)
+    assert st.pool[st.of_node[h.ix]].width == Dim.Len(.Px(42.0))
+    d.content_type = "application/xhtml+xml"
+    assert !matches(d, h, list)
+    assert matches(d, h, parse_selector("h1")?)
+    st = e.style_all(mut d)
+    assert st.pool[st.of_node[h.ix]].width == Dim.Auto
+}

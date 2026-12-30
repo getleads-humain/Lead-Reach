@@ -1,0 +1,120 @@
+namespace web
+
+/// Event subclasses share the dispatch flags and path. Their extra data is a
+/// private, null-prototype snapshot of the converted WebIDL dictionary.
+pub struct Event {
+    pub name: str = ""
+    pub bubbles: bool = false
+    pub cancelable: bool = false
+    pub composed: bool = false
+    pub trusted: bool = false
+    pub initialized: bool = true
+    /// The one world whose listeners hear it: errors stay in the world they happened in.
+    pub only: u32 = NO_SLOT
+    pub stamp: f64 = 0.0
+    pub target: js.Value = js.NULL
+    pub current: js.Value = js.NULL
+    pub related: js.Value = js.NULL
+    pub phase: u16 = 0
+    pub stopped: bool = false
+    pub immediate: bool = false
+    pub canceled: bool = false
+    pub dispatching: bool = false
+    pub passive: bool = false
+    pub data: js.Value = js.NULL
+    priv path: Vec<EventStep> = []
+    priv pos: u64 = 0
+}
+
+pub fn Event.trace(e: Event, mut m: Trace) {
+    m.value(e.target)
+    m.value(e.current)
+    m.value(e.related)
+    m.value(e.data)
+}
+
+pub fn new_event(mut rt: js.Runtime, cls: u16, name: str, init: EventInit) -> Handle {
+    let stamp = Performance_now(rt)
+    rt.host.slots.event.add(Event { name: base.own(name), bubbles: init.bubbles, cancelable: init.cancelable, composed: init.composed, stamp }, cls)
+}
+
+pub fn Event_new(mut rt: js.Runtime, name: str, init: EventInit) -> Handle {
+    new_event(mut rt, CLS_EVENT, name, init)
+}
+
+priv fn event_data(mut rt: js.Runtime, h: Handle) -> js.Value {
+    let v = rt.host.slots.event.at[h.ix].data
+    if v.is_object() { return v }
+    let o = rt.new_object_with(js.NULL, js.CLASS_OBJECT, 0)
+    rt.host.slots.event.at[h.ix].data = o
+    o
+}
+
+pub fn event_field(mut rt: js.Runtime, h: Handle, key: str, v: js.Value) {
+    let o = event_data(mut rt, h)
+    web.bind.set_text_key(mut rt, o, key, v)
+}
+
+priv fn field_or(mut rt: js.Runtime, h: Handle, key: str, fallback: js.Value) -> js.Value {
+    let o = rt.host.slots.event.at[h.ix].data
+    if !o.is_object() { return fallback }
+    let v = rt.get_str(o, key) ?? js.UNDEFINED
+    if v.is_undefined() { fallback } else { v }
+}
+
+pub fn CustomEvent_new(mut rt: js.Runtime, name: str, init: CustomEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_CUSTOM_EVENT, name, init.base)
+    event_field(mut rt, h, "detail", init.detail)
+    h
+}
+pub fn CustomEvent_detail(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "detail", js.NULL) }
+pub fn Event_type(rt: js.Runtime, this: Handle) -> str { rt.host.slots.event.at[this.ix].name.clone() }
+pub fn Event_target(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.event.at[this.ix].target }
+pub fn Event_src_element(rt: js.Runtime, this: Handle) -> js.Value { Event_target(rt, this) }
+pub fn Event_current_target(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.event.at[this.ix].current }
+pub fn Event_event_phase(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.event.at[this.ix].phase }
+pub fn Event_cancel_bubble(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.event.at[this.ix].stopped }
+pub fn Event_bubbles(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.event.at[this.ix].bubbles }
+pub fn Event_cancelable(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.event.at[this.ix].cancelable }
+pub fn Event_composed(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.event.at[this.ix].composed }
+pub fn Event_default_prevented(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.event.at[this.ix].canceled }
+pub fn Event_return_value(rt: js.Runtime, this: Handle) -> bool { !Event_default_prevented(rt, this) }
+pub fn Event_is_trusted(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.event.at[this.ix].trusted }
+pub fn Event_time_stamp(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.event.at[this.ix].stamp }
+pub fn Window_event(rt: js.Runtime) -> js.Value { rt.host.events.current }
+pub fn Event_stop_propagation(mut rt: js.Runtime, this: Handle) { rt.host.slots.event.at[this.ix].stopped = true }
+pub fn Event_stop_immediate_propagation(mut rt: js.Runtime, this: Handle) {
+    Event_stop_propagation(mut rt, this)
+    rt.host.slots.event.at[this.ix].immediate = true
+}
+pub fn Event_set_cancel_bubble(mut rt: js.Runtime, this: Handle, v: bool) {
+    if v { Event_stop_propagation(mut rt, this) }
+}
+pub fn Event_prevent_default(mut rt: js.Runtime, this: Handle) {
+    if Event_cancelable(rt, this) && !rt.host.slots.event.at[this.ix].passive {
+        rt.host.slots.event.at[this.ix].canceled = true
+    }
+}
+pub fn Event_set_return_value(mut rt: js.Runtime, this: Handle, v: bool) {
+    if !v { Event_prevent_default(mut rt, this) }
+}
+
+pub fn Event_init_event(mut rt: js.Runtime, this: Handle, name: str, bubbles: bool, cancelable: bool) {
+    if rt.host.slots.event.at[this.ix].dispatching { return }
+    let i = this.ix
+    rt.host.slots.event.at[i].name = base.own(name)
+    rt.host.slots.event.at[i].initialized = true
+    rt.host.slots.event.at[i].bubbles = bubbles
+    rt.host.slots.event.at[i].cancelable = cancelable
+    rt.host.slots.event.at[i].stopped = false
+    rt.host.slots.event.at[i].immediate = false
+    rt.host.slots.event.at[i].canceled = false
+    rt.host.slots.event.at[i].trusted = false
+    rt.host.slots.event.at[i].target = js.NULL
+}
+
+pub fn CustomEvent_init_custom_event(mut rt: js.Runtime, this: Handle, name: str, bubbles: bool, cancelable: bool, detail: js.Value) {
+    if rt.host.slots.event.at[this.ix].dispatching { return }
+    Event_init_event(mut rt, this, name, bubbles, cancelable)
+    event_field(mut rt, this, "detail", detail)
+}

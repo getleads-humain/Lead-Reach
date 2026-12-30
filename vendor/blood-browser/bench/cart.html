@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>Local bookshop</title>
+<style>
+body { margin:24px; font:16px/24px "Liberation Sans",sans-serif }
+button { font:inherit; width:150px; height:40px; margin-right:12px; padding:0; border:0; background:#174370; color:white }
+</style>
+<p>Trail guide · $12</p>
+<button id="add">Add to cart</button><button id="order">Checkout</button>
+<p id="status">Cart empty</p>
+<script>
+var items=0;
+var message=document.getElementById('status');
+document.getElementById('add').addEventListener('click',function(){
+  items++;
+  message.textContent='Items: '+items;
+});
+document.getElementById('order').addEventListener('click',function(){
+  message.textContent='Receipt: '+items+' books, $'+(items*12);
+  document.title='Receipt';
+});
+</script>

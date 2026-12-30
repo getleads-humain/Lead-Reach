@@ -1,0 +1,88 @@
+namespace web.bind
+
+pub fn exotic(mut rt: js.Runtime, op: u32, o: u32, key: js.Key, v: js.Value) -> bool {
+    let result = handle_property(mut rt, op, o, key, v) catch {
+        js.Throw { v: e } => { rt.exc = e; return true }
+    }
+    rt.exc = js.EMPTY
+    result
+}
+
+/// An ordinary own property wins. For non-override objects an inherited property also hides
+/// the named getter (so e.g. storage.getItem isn't shadowed by a stored string).
+priv fn visible(mut rt: js.Runtime, o: u32, k: js.Key, flags: u16) -> bool fails { js.Throw } {
+    if rt.find_prop(rt.shape_of(o), k) != 0xffffffff { return false }
+    if flags & web.OVERRIDE != 0 { return true }
+    let p = rt.proto_of(o)?
+    !p.is_object() || !rt.has(p, k)?
+}
+
+priv fn handle_property(mut rt: js.Runtime, op: u32, o: u32, key: js.Key, v: js.Value) -> bool fails { js.Throw } {
+    let r = web.unwrap(rt, js.Value.object(o))
+    let c = r.cls
+    if op == js.EXOTIC_SET {
+        // Legacy named setters receive the assignment even when an inherited
+        // accessor hides the corresponding named getter.
+        if c != web.CLS_STORAGE || key.is_symbol() { return false }
+        let name = web.storage_text(mut rt, rt.key_value(key))?
+        web.Storage_named_set(mut rt, web.Handle { ix: r.ix }, name, v)?
+        rt.ret = js.TRUE
+        return true
+    }
+    if c == web.CLS_CSS_STYLE_PROPERTIES && web.style_exotic(mut rt, op, r.ix, key, v)? { return true }
+    let flags = web.IFACES[c].flags
+    let indexed = flags & web.INDEXED != 0
+    let named = flags & web.NAMED != 0
+    if op == js.EXOTIC_KEYS {
+        let keys: Vec<js.Key> = []
+        if indexed {
+            let count = web.indexed_len(mut rt, c, r.ix)?
+            for i in 0u32..count {
+                if i & 1023 == 0 { rt.poll()? }
+                keys.push(js.Key.index(i))
+            }
+        }
+        if named {
+            let names = web.named_keys(mut rt, c, r.ix)?
+            for name in names {
+                let k = if c == web.CLS_STORAGE { rt.to_key(web.storage_js(mut rt, name))? } else { rt.key(name) }
+                if !(indexed && k.is_index()) && visible(mut rt, o, k, flags)? { keys.push(k) }
+            }
+        }
+        rt.keys = move keys
+        return true
+    }
+    if key.is_symbol() { return false }
+    let ix = indexed && key.is_index()
+    if !ix && (!named || !visible(mut rt, o, key, flags)?) { return false }
+    let name = if ix { "" } else if c == web.CLS_STORAGE { web.storage_text(mut rt, rt.key_value(key))? } else { rt.key_text(key) }
+    let writable = if ix { web.has_indexed_set(c) } else { web.has_named_set(c) }
+    if op == js.EXOTIC_DEFINE {
+        if rt.desc.is_accessor() || !writable {
+            if !ix && web.named_get(mut rt, c, r.ix, name)? == js.EMPTY { return false }
+            rt.ret = js.FALSE
+            return true
+        }
+        if ix { web.indexed_set(mut rt, c, r.ix, key.ix(), v)? }
+        else { web.named_set(mut rt, c, r.ix, name, v)? }
+        rt.ret = js.TRUE
+        return true
+    }
+    if ix && key.ix() >= web.indexed_len(mut rt, c, r.ix)? { return false }
+    let x = if ix { web.indexed_get(mut rt, c, r.ix, key.ix())? } else { web.named_get(mut rt, c, r.ix, name)? }
+    if x == js.EMPTY { return false }
+    if op == js.EXOTIC_DELETE {
+        if !ix && web.has_named_delete(c) {
+            web.named_delete(mut rt, c, r.ix, name)?
+            rt.ret = js.TRUE
+        } else { rt.ret = js.Value.bool(!ix && (c == web.CLS_CSS_STYLE_PROPERTIES || c == web.CLS_CSS_STYLE_DECLARATION)) } // Chrome lets a style's names be deleted, without effect.
+        return true
+    }
+    let attrs = js.CONFIGURABLE
+    // WindowProperties supplies inherited data descriptors. A write shadows
+    // the element on the receiver; it does not call a named setter.
+    if writable || c == web.CLS_WINDOW { attrs |= js.WRITABLE }
+    if ix || flags & web.UNENUM == 0 { attrs |= js.ENUMERABLE }
+    rt.desc = js.Desc.data(x, attrs)
+    true
+}

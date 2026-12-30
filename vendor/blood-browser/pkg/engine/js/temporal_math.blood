@@ -1,0 +1,313 @@
+namespace js
+
+/// Round on the integer timeline. At negative times a floor day and its
+/// nonnegative remainder still identify the two adjacent multiples.
+priv fn tp_round_time(mut rt: Runtime, t: TpTime, step: i64, mode: str, k: u32) -> TpTime fails { Throw } {
+    let rem = t.ns % step
+    let neg = k == 7 && t.day < 0
+    let up = match mode {
+        "ceil" | "halfCeil" => true
+        "floor" | "halfFloor" => false
+        "trunc" | "halfTrunc" => neg
+        "expand" | "halfExpand" => !neg
+        "halfEven" => (t.ns / step + t.day % 2 * (TP_DAY / step)) % 2 != 0
+        _ => fail rt.range_error("Invalid roundingMode")
+    }
+    if rem == 0 { return t }
+    if mode.starts_with("half") && rem * 2 != step { up = rem * 2 > step }
+    tp_balance(TpTime { ns: t.ns - rem + (if up { step } else { 0 }), ..t })
+}
+
+priv fn tp_round_step(mut rt: Runtime, opts: Value, unit: u32, kind: u32) -> i64 fails { Throw } {
+    let inc = if opts.is_object() { rt.get_str(opts, "roundingIncrement")? } else { UNDEFINED }
+    let n = if inc.is_undefined() { 1 } else { tp_number(mut rt, inc)? }
+    let scale = TP_SCALE[unit]
+    let max = if kind == 0 { TP_DAY / scale } else if unit == 3 { 1 } else { TP_SCALE[unit - 1] / scale }
+    if n < 1 || n > max || (n == max && unit != 3 && kind != 0) || max % n != 0 { fail rt.range_error("Invalid roundingIncrement") }
+    n * scale
+}
+
+priv fn tp_add(mut rt: Runtime, k: u32, t: TpTime, d: TpDuration, sign: i64, constrain: bool) -> TpTime fails { Throw } {
+    let time = tp_elapsed(mut rt, d, 4)?
+    if k == 0 {
+        for i in 0..4 { if d.parts[i] != 0.0 { fail rt.range_error("Cannot add date fields to Instant") } }
+    }
+    let result = t
+    if k == 4 {
+        for i in 2..10 { if d.parts[i] != 0.0 { fail rt.range_error("Expected only years and months") } }
+        result.day -= tp_date(t.cal, t.day).d - 1
+        let _ = tp_valid(mut rt, result, 1)?
+    }
+    if k != 0 && k != 2 && (d.parts[0] != 0.0 || d.parts[1] != 0.0 || d.parts[2] != 0.0 || d.parts[3] != 0.0) {
+        let local = tp_wall(mut rt, t)
+        let old = tp_date(t.cal, local.day)
+        if k == 4 { old.d = 1 }
+        local.day = tp_shift(mut rt, old, sign * d.parts[0].to_i64(), sign * d.parts[1].to_i64(), constrain)?
+            + sign * (d.parts[2].to_i64() * 7 + d.parts[3].to_i64())
+        if local.day < -100000020 || local.day > 100000020 { fail rt.range_error("Date overflow") }
+        result = tp_local(mut rt, local)
+    }
+    if k == 1 || k == 4 {
+        result.day += sign * (time.day + (if time.day < 0 && time.ns != 0 { 1 } else { 0 }))
+        if k == 4 {
+            let _ = tp_valid(mut rt, result, 1)?
+        }
+        return tp_valid(mut rt, result, k)?
+    }
+    tp_valid(mut rt, tp_balance(TpTime { day: result.day + sign * time.day, ns: result.ns + sign * time.ns, ..t }), k)?
+}
+
+priv fn tp_math(mut rt: Runtime, k: u32, op: u32, t: TpTime, x: Value, opts: Value) -> Value fails { Throw } {
+    if op == 10 || op == 11 {
+        let d = tp_duration(mut rt, x)?
+        let constrain = if k == 0 || k == 2 { true } else { tp_constrain(mut rt, opts)? }
+        let result = tp_add(mut rt, k, t, d, if op == 10 { 1 } else { -1 }, constrain)?
+        return tp_store(mut rt, k, result, false)?
+    }
+    if op == 14 {
+        let unit = if x.is_string() { rt.to_utf8(x) } else { tp_option(mut rt, x, "smallestUnit", "")? }
+        if x.is_undefined() { fail rt.type_error("Missing rounding options") }
+        if unit == "" { fail rt.range_error("Missing smallestUnit") }
+        let i = tp_unit(mut rt, unit)?
+        if i < 3 || (i == 3 && (k == 0 || k == 2)) { fail rt.range_error("Invalid rounding unit") }
+        let step = tp_round_step(mut rt, x, i, k)?
+        let mode = if x.is_string() { "halfExpand" } else { tp_option(mut rt, x, "roundingMode", "halfExpand")? }
+        let wall = tp_wall(mut rt, t)
+        let rounded = tp_round_time(mut rt, wall, step, mode, k)?
+        let result = if k == 6 { tp_local(mut rt, rounded) } else { rounded }
+        return tp_store(mut rt, k, result, false)?
+    }
+    let other = tp_read(mut rt, k, x, UNDEFINED)?
+    if t.cal != other.cal { fail rt.range_error("Incompatible calendars") }
+    let a = t
+    let b = other
+    if k == 4 && t.day != other.day {
+        a.day -= tp_date(t.cal, a.day).d - 1
+        b.day -= tp_date(t.cal, b.day).d - 1
+        let _ = tp_valid(mut rt, a, 1)?
+        let _ = tp_valid(mut rt, b, 1)?
+    }
+    let largest = tp_option(mut rt, opts, "largestUnit", "auto")?
+    let inc = tp_read_inc(mut rt, opts)?
+    let mode = tp_option(mut rt, opts, "roundingMode", "trunc")?
+    let smallest = tp_option(mut rt, opts, "smallestUnit", "auto")?
+    let default_largest: u32 = match k { 0 => 6, 2 | 6 => 4, 4 => 0, _ => 3 }
+    let small: u32 = if smallest == "auto" { if k == 1 { 3 } else if k == 4 { 1 } else { 9 } } else { tp_unit(mut rt, smallest)? }
+    let big = if largest == "auto" { std.num.min(small, default_largest) } else { tp_unit(mut rt, largest)? }
+    if big > small || ((k == 0 || k == 2) && big < 4) || (k == 4 && small > 1) || (k == 1 && small > 3) { fail rt.range_error("Invalid units") }
+    tp_valid_inc(mut rt, inc, small)?
+    if k == 6 && big <= 3 && !rt.str_eq(t.zone, other.zone) {
+        fail rt.range_error("Calendar differences require equivalent time zones")
+    }
+    let rounding = if op == 12 { mode.clone() } else {
+        match mode {
+            "ceil" => "floor", "floor" => "ceil", "halfCeil" => "halfFloor", "halfFloor" => "halfCeil"
+            _ => mode.clone()
+        }
+    }
+    let result = tp_diff(mut rt, a, b, big, small, inc, rounding)?
+    if op == 13 {
+        for i in 0..10 { result.parts[i] = 0.0 - result.parts[i] }
+    }
+    tp_store_duration(mut rt, result, false)?
+}
+
+priv fn tp_read_inc(mut rt: Runtime, opts: Value) -> i64 fails { Throw } {
+    let v = if opts.is_object() { rt.get_str(opts, "roundingIncrement")? } else { UNDEFINED }
+    let n = if v.is_undefined() { 1 } else { tp_number(mut rt, v)? }
+    if n < 1 || n > 1000000000 { fail rt.range_error("Invalid increment") }
+    n
+}
+
+priv fn tp_valid_inc(mut rt: Runtime, n: i64, small: u32) fails { Throw } {
+    if small > 3 {
+        let radix = TP_SCALE[small - 1] / TP_SCALE[small]
+        if n >= radix || radix % n != 0 { fail rt.range_error("Invalid roundingIncrement") }
+    }
+}
+
+priv fn tp_delta(a: TpTime, b: TpTime) -> TpTime {
+    tp_balance(TpTime { day: b.day - a.day, ns: b.ns - a.ns })
+}
+
+priv fn tp_distance(a: TpTime, b: TpTime) -> f64 {
+    (b.day - a.day).to_f64() + (b.ns - a.ns).to_f64() / TP_DAY.to_f64()
+}
+
+priv fn tp_anchor(mut rt: Runtime, a: TpTime, years: i64, months: i64) -> TpTime fails { Throw } {
+    if years == 0 && months == 0 { return a }
+    let d = TpDuration {}
+    d.parts[0] = years.to_f64()
+    d.parts[1] = months.to_f64()
+    // A PlainDate anchor can be at midnight of the minimum date,
+    // where a PlainDateTime cannot be constructed.
+    if a.zone.is_undefined() && a.ns == 0 { return tp_add(mut rt, 1, a, d, 1, true)? }
+    tp_add(mut rt, if a.zone.is_string() { 6 } else { 3 }, a, d, 1, true)?
+}
+
+// NonISODateSurpasses compares even a nonexistent day (e.g. Feb 30)
+// before constraining the anchor. Compare month codes in calendar order,
+// placing an inserted month immediately after its ordinary counterpart.
+priv fn tp_month_key(d: TpDate) -> i64 {
+    let code = tp_year_code(d.year, d.m)
+    if code < 0 { 1 - 2 * code } else { 2 * code }
+}
+
+// DifferenceZonedDateTime chooses a calendar endpoint before taking
+// the elapsed remainder. First back off if the starting wall clock
+// would pass the destination. Only then resolve gaps and folds. A gap
+// can require one more day of correction, but must never undo the first.
+priv fn tp_boundary(mut rt: Runtime, start: TpTime, end: TpTime) -> (TpTime,TpTime) {
+    let a = tp_wall(mut rt, start)
+    let b = tp_wall(mut rt, end)
+    if a.day == b.day { return (a, start) }
+    let sign: i64 = if tp_cmp(start, end) > 0 { -1 } else { 1 }
+    let day = b.day
+    if (a.ns - b.ns) * sign > 0 { day -= sign }
+    for i in 0..3 {
+        if day == a.day { return (a, start) }
+        let wall = TpTime { day, ..a }
+        let instant = tp_local(mut rt, wall)
+        if tp_cmp(instant, end).to_i64() * sign <= 0 { return (wall, instant) }
+        day -= sign
+    }
+    // No compatible intermediate day: keep the difference in time units.
+    (a, start)
+}
+
+priv fn tp_whole(mut rt: Runtime, from_time: TpTime, to_time: TpTime, include_years: bool, rounding: bool) -> (i64,i64) {
+    let a = tp_wall(mut rt, from_time)
+    let b = if !rounding && a.zone.is_string() { tp_boundary(mut rt, from_time, to_time).0 }
+        else { tp_wall(mut rt, to_time) }
+    let sign: i64 = if tp_cmp(from_time,to_time) > 0 { -1 } else { 1 }
+    let start = tp_date(a.cal, a.day)
+    let end = tp_date(b.cal, b.day)
+    let years: i64 = 0
+    let last = tp_year_length(end.year, end.m)
+    let compare_day = if rounding { std.num.min(start.d, last) } else { start.d }
+    let past_day = (compare_day - end.d) * sign > 0 || (compare_day == end.d && (a.ns - b.ns) * sign > 0)
+    if rounding && a.zone.is_string() {
+        // For month/year rounding and total(), bracket the destination
+        // with actual calendar additions. In a fold the compatible anchor
+        // can precede the destination even if its wall clock is later.
+        // Conversely a gap may push an otherwise valid month past it.
+        // Do not use this ordering for unrounded calendar differences.
+        let candidate = TpTime { day: b.day - end.d + compare_day, ..a }
+        past_day = tp_cmp(tp_local(mut rt, candidate), to_time).to_i64() * sign > 0
+    }
+    if include_years {
+        years = end.year.y - start.year.y
+        let delta = (tp_month_key(start) - tp_month_key(end)) * sign
+        if years != 0 && (delta > 0 || (delta == 0 && past_day)) { years -= sign }
+    }
+    let shifted = tp_year(a.cal, start.year.y + years)
+    let m = tp_year_ordinal(shifted, tp_year_code(start.year, start.m), true)
+    let months = end.year.serial + end.m - shifted.serial - m
+    if past_day && months * sign > 0 { months -= sign }
+    if past_day && months == 0 && years != 0 && shifted.serial + m == end.year.serial + end.m {
+        years -= sign
+        let prev = tp_year(a.cal, start.year.y + years)
+        months = end.year.serial + end.m - prev.serial - tp_year_ordinal(prev, tp_year_code(start.year, start.m), true) - sign
+    }
+    (years,months)
+}
+
+priv fn tp_away(mut rt: Runtime, fraction: f64, sign: i64, whole: i64, mode: str) -> bool fails { Throw } {
+    let away = match mode {
+        "trunc" | "halfTrunc" => false, "expand" | "halfExpand" => true
+        "floor" | "halfFloor" => sign < 0, "ceil" | "halfCeil" => sign > 0
+        "halfEven" => whole % 2 != 0
+        _ => fail rt.range_error("Invalid roundingMode")
+    }
+    if fraction == 0.0 { return false }
+    if mode.starts_with("half") && fraction != 0.5 { return fraction > 0.5 }
+    away
+}
+
+priv fn tp_diff(mut rt: Runtime, a: TpTime, b: TpTime, big: u32, small: u32, inc: i64, mode: str) -> TpDuration fails { Throw } {
+    if big > small { fail rt.range_error("Invalid unit order") }
+    if a.zone.is_string() && big <= 3 && small > 3 {
+        let start = tp_wall(mut rt, a)
+        let boundary = tp_boundary(mut rt, a, b)
+        let wall = boundary.0
+        // Remaining time is elapsed time, not another calendar day:
+        // a repeated hour can leave 24 hours within a 25-hour day.
+        let step = TP_SCALE[small] * inc
+        let elapsed = tp_round_time(mut rt, tp_delta(boundary.1,b), step, mode, 7)?
+        if step > 1 && tp_cmp(a,b) != 0 {
+            let sign: i64 = if tp_cmp(a,b) > 0 { -1 } else { 1 }
+            let adjacent = TpTime { day: wall.day + sign, ..wall }
+            let limit = tp_valid(mut rt, tp_local(mut rt, adjacent), 6)?
+            let length = tp_delta(boundary.1, limit)
+            if tp_cmp(elapsed, length).to_i64() * sign >= 0 {
+                wall = adjacent
+                elapsed = tp_round_time(mut rt, tp_delta(length, elapsed), step, mode, 7)?
+            }
+        }
+        // The intermediate date has already been resolved. Compare
+        // these wall dates without a second time-zone conversion.
+        let span = if big < 2 {
+            tp_whole(mut rt, TpTime { zone: UNDEFINED, ..start }, TpTime { zone: UNDEFINED, ..wall }, big == 0, false)
+        } else { (0i64,0i64) }
+        let anchor = if span.0 == 0 && span.1 == 0 { start.day }
+            else { tp_shift(mut rt, tp_date(a.cal, start.day), span.0, span.1, true)? }
+        let days = wall.day - anchor
+        let result = tp_split(elapsed, 4)
+        result.parts[0] = span.0.to_f64()
+        result.parts[1] = span.1.to_f64()
+        if big == 2 { result.parts[2] = (days / 7).to_f64(); days %= 7 }
+        result.parts[3] = days.to_f64()
+        return result
+    }
+    if big >= 3 && (small > 3 || inc == 1) {
+        let r = tp_round_time(mut rt, tp_delta(a,b), TP_SCALE[small] * inc, mode, 7)?
+        return tp_split(r, big)
+    }
+    let sign: i64 = if tp_cmp(a,b) > 0 { -1 } else { 1 }
+    let span = if big < 2 { tp_whole(mut rt, a, b, big == 0, small < 2) } else { (0i64,0i64) }
+    let years = span.0
+    let months = span.1
+    let result = TpDuration {}
+    if small < 2 {
+        if small == 0 { years = years / inc * inc; months = 0 }
+        else { months = months / inc * inc }
+        let base_time = tp_anchor(mut rt, a, years, months)?
+        if tp_cmp(base_time,b) != 0 || inc != 1 {
+            let y = if small == 0 { years + sign * inc } else { years }
+            let m = if small == 0 { 0 } else { months + sign * inc }
+            let other = tp_anchor(mut rt, a, y, m)?
+            let frac = tp_distance(base_time,b) / tp_distance(base_time,other)
+            let whole = if small == 0 { years / inc } else { months / inc }
+            if tp_away(mut rt, frac, sign, whole, mode)? {
+                years = y
+                months = m
+                if big == 0 && small == 1 {
+                    // Carry across actual year boundaries, not every 12 months.
+                    let carried = tp_whole(mut rt, a, other, true, true)
+                    years = carried.0
+                    months = carried.1
+                }
+            }
+        }
+    } else {
+        let anchor = tp_anchor(mut rt, a, years, months)?
+        if small <= 3 {
+            let days = tp_distance(anchor, b)
+            let step = (if small == 2 { 7 } else { 1 }) * inc
+            let count = days.to_i64() / step
+            let frac = (days - (count * step).to_f64()).abs() / step.to_f64()
+            if tp_away(mut rt, frac, sign, count, mode)? { count += sign }
+            result.parts[small] = (count * inc).to_f64()
+        } else {
+            let r = tp_round_time(mut rt, tp_delta(anchor,b), TP_SCALE[small] * inc, mode, 7)?
+            result = tp_split(r, 3)
+        }
+        if big == 2 && small > 2 {
+            result.parts[2] = (result.parts[3] / 7.0).trunc()
+            result.parts[3] -= result.parts[2] * 7.0
+        }
+    }
+    result.parts[0] = years.to_f64()
+    result.parts[1] = months.to_f64()
+    result
+}

@@ -1,0 +1,91 @@
+/// Conservative structured-field subset. Malformed or unsupported values
+/// always miss; never discard a parameter without an explicit server grant.
+namespace net
+
+priv struct SearchKey {
+    ignore_all: bool = false
+    unordered: bool = false
+    names: Vec<str> = []
+}
+
+priv fn search_names(list: str) -> Option<Vec<str>> {
+    if !list.starts_with("(") || !list.ends_with(")") { return .None }
+    let names: Vec<str> = []
+    let s = list[1..list.len()-1].trim()
+    let i:u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '"' || names.len() >= 128 { return .None }
+        i += 1
+        let start = i
+        while i < s.len() && s.byte(i) != '"' {
+            if s.byte(i) < 32 || s.byte(i) > 126 || s.byte(i) == 92 { return .None }
+            i += 1
+        }
+        if i >= s.len() { return .None }
+        let name = ""
+        if (try std.url.decode_segment(s[start..i],mut name)).is_err() { return .None }
+        names.push(move name)
+        i += 1
+        if i < s.len() && s.byte(i) != ' ' { return .None }
+        while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    }
+    .Some(move names)
+}
+
+priv fn search_key(raw:str) -> Option<SearchKey> {
+    if raw.is_empty() || raw.len() > 4096 { return .None }
+    let key = SearchKey {}
+    let except = false
+    let params = false
+    let order = false
+    for part in raw.split(",") {
+        let s = part.trim()
+        if !params && (s == "params" || s.starts_with("params=")) {
+            params = true
+            if s is "params" | "params=?1" { key.ignore_all = true }
+            else if s != "params=?0" {
+                if except { return .None }
+                key.names = search_names(s[7..]) ?? return .None
+            }
+        } else if !order && s is "key-order" | "key-order=?1" | "key-order=?0" {
+            order = true
+            key.unordered = s != "key-order=?0"
+        } else if !except && s.starts_with("except=") {
+            key.names = search_names(s[7..]) ?? return .None
+            except = true
+        } else { return .None }
+    }
+    if except && !key.ignore_all { return .None }
+    if !key.ignore_all && key.names.is_empty() && !key.unordered { return .None }
+    .Some(move key)
+}
+
+priv fn selected_params(raw:str,key:SearchKey) -> Option<Vec<(str,str)>> {
+    let parts:Vec<(str,str,u64)> = []
+    let i:u64 = 0
+    if raw.len() > 16384 { return .None }
+    while i < raw.len() {
+        let p = std.url.next_param(raw,mut i) catch { NotFound {} => break, std.Malformed {..} => return .None }
+        if key.names.contains(p.key) == key.ignore_all {
+            parts.push((p.key.clone(),p.value.clone(),i))
+        }
+    }
+    if key.unordered {
+        // Preserve the order of duplicate values for each name.
+        parts.sort_by({ a,b => if a.0 == b.0 { a.2.cmp(b.2) } else { a.0.cmp(b.0) } })
+    }
+    let out:Vec<(str,str)> = []
+    for p in parts { out.push((p.0.clone(),p.1.clone())) }
+    .Some(move out)
+}
+
+priv fn search_match(a:str,b:str,headers:Vec<Header>) -> bool {
+    if a == b { return true }
+    let i = a.find("?") ?? a.len()
+    let j = b.find("?") ?? b.len()
+    if i != j || a[..i] != b[..j] || a.contains("#") || b.contains("#") { return false }
+    let key = search_key(header_all(headers,"no-vary-search")) ?? return false
+    let left = selected_params(a[std.num.min(i+1,a.len())..],key) ?? return false
+    let right = selected_params(b[std.num.min(j+1,b.len())..],key) ?? return false
+    left == right
+}

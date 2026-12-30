@@ -1,0 +1,93 @@
+namespace extract
+
+@derive(std.Json)
+priv struct Example { html: str, expected: str, mode: str, roundtrip: bool }
+
+test "HTML examples and GFM text round trips" {
+    provide { std.sys.Host } {
+        let cases = std.sys.Fs.read_text("tests/extract/cases.jsonl")?
+        let bad: u64 = 0
+        let count: u64 = 0
+        let rounds: u64 = 0
+        let opt = md.Options.gfm()
+        opt.unsafe_html = true
+        for line in cases.lines() {
+            if line.is_empty() { continue }
+            count += 1
+            let c = std.json.decode<Example>(line)?
+            let d = page(c.html)
+            let o = Options { main_only: c.mode == "main", links: c.mode != "no-links", images: c.mode != "no-images" }
+            let got = if c.mode == "text" { text(d, .None, o) }
+                else if c.mode == "json" { tables(d, .None, .Json) }
+                else if c.mode == "csv" { tables(d, .None, .Csv) }
+                else { markdown(d, .None, o) }
+            if got != c.expected {
+                bad += 1
+                std.sys.Stdio.write_out("case $count: ${c.html} wanted ${std.json.encode(c.expected)} got ${std.json.encode(got)}\n")?
+            }
+            if c.roundtrip {
+                rounds += 1
+                let html_out = md.to_html_with(got, opt)
+                let before = collapse(text(d, .None, o))
+                let after = collapse(text(page(html_out), .None, Options {}))
+                if before != after {
+                    bad += 1
+                    std.sys.Stdio.write_out("roundtrip $count: ${c.html}: ${std.json.encode(before)} vs ${std.json.encode(after)}\n")?
+                }
+            }
+        }
+        std.sys.Stdio.write_out("$count examples, $rounds GFM round trips, $bad failures\n")?
+        assert count >= 300 && rounds >= 100 && bad == 0
+    }
+}
+
+@overflow(wrap)
+priv fn pick(mut state: u64, n: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 32) % n
+}
+
+test "fuzz malformed nesting, attributes, and delimiter boundaries" {
+    let state: u64 = 997
+    let tokens = [
+        "<p>", "<div>", "<h1>", "</h1>", "<a href='#a'>", "<a href='https://a.org'>", "</a>", "<img src='a'>"
+        "<pre>", "</pre>", "<br>", "<hr>", "<code>", "</code>", "<sub>", "<sup>", "<em>", "</em>", "<strong>", "</strong>"
+        "<ul>", "</ul>", "<ol reversed>", "<li id=a>", "<dl>", "<dt>", "<dd>", "</dl>", "<blockquote>", "</blockquote>"
+        "<table>", "<caption>", "<th colspan=8>", "<td rowspan=0>", "<tr>", "</table>", "</td>", "<input type=checkbox>"
+        "<span hidden>", "</span>", "<math>", "<msup>", "</math>", "<script>", "</script>", "<button>", "</button>"
+        " ", "\n", "\t", "abc", "?", "。", "🍁", "é", "[]:", "1.", "()", ":", "._", "*", "`", "\\", "[^x]", "&amp;", "#", "-", "|"
+    ]
+    for _ in 0..3000 {
+        let s: str = ""
+        let count = pick(mut state, 90)
+        for _ in 0..count { s.push(tokens[pick(mut state, tokens.len())]) }
+        let d = page(s)
+        let o = Options { main_only: pick(mut state, 5) == 1 }
+        let result = markdown(d, .None, o)
+        assert result.is_empty() || result.ends_with("\n")
+        let _ = text(d, .None, o)
+        let _ = links(d, .None, o)
+        let _ = std.json.Value.parse(tables(d, .None, .Json))?
+        let _ = std.json.Value.parse(metadata(d))?
+    }
+}
+
+/// Opt-in release timing and converter comparison on local pages only.
+test "saved page extraction" {
+    provide { std.sys.Host } {
+        assert markdown(page("<h1>Test</h1>"), .None, Options {}) == "# Test\n"
+        if std.sys.Env.var("EXTRACT_PAGE") is .Some(path) {
+            let input = std.sys.Fs.read_text(path)?
+            let d = page(input)
+            let o = Options {}
+            let result = markdown(d, .None, o)
+            if std.sys.Env.var("EXTRACT_OUTPUT") is .Some(dest) { std.sys.write_text(dest, result)? }
+            let start = std.sys.Clock.now()
+            let reps: u64 = 100
+            for _ in 0..reps { assert markdown(d, .None, o).len() == result.len() }
+            let ns = std.sys.Clock.now() - start
+            let speed = input.len().to_f64() * reps.to_f64() * 1000.0 / ns.to_f64()
+            std.sys.Stdio.write_out("${input.len()} bytes x $reps in $ns ns: $speed MB/s after parsing\n")?
+        }
+    }
+}

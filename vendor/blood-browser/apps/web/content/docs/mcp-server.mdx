@@ -1,0 +1,141 @@
+---
+title: Run an MCP server
+description: Read a local page, save an image and connect over HTTP.
+---
+
+## Read a page over standard I/O
+
+Start the [demo shop](/docs/guides/shop) and export its `SHOP_URL` in
+a second terminal. Install `@modelcontextprotocol/sdk@1.32.3` with npm
+in a new directory. Save this as `read.mjs` there and run it with Node 24.
+
+```js
+import { writeFileSync } from 'node:fs';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const client = new Client({ name: 'shop', version: '1' });
+const transport = new StdioClientTransport({
+  command: 'blood-browser',
+  args: ['mcp', '--tools', 'goto,markdown,screenshot', '--allow-private-networks']
+});
+async function call(name, args) {
+  const result = await client.callTool({ name, arguments: args });
+  if (result.isError) throw new Error(result.content[0].text);
+  return result.content;
+}
+try {
+  await client.connect(transport);
+  await call('goto', { url: process.env.SHOP_URL + '/product/mint' });
+  const heading = await call('markdown', { selector: 'h1' });
+  console.log(heading[0].text);
+  const parts = await call('screenshot', {});
+  const image = parts.find(part => part.type === 'image');
+  writeFileSync('mint.png', Buffer.from(image.data, 'base64'));
+} finally {
+  await client.close();
+}
+```
+
+Look for `# Mint` and open `mint.png`. The screenshot result includes
+text as well as an image. Stop the shop with Ctrl+C.
+
+Private destinations are blocked by default. This example enables them
+to reach the local shop. Remove `--allow-private-networks` for public
+sites. Don't give a model access to your private network by default.
+
+## Connect over Streamable HTTP
+
+On a private host, put a [token](/docs/security) in a file named
+`token`. Start the listener in that directory.
+
+```sh
+token=$(cat token) &&
+  BLOOD_BROWSER_TOKEN="${token:?empty token}" blood-browser serve --mcp \
+    --port "${MCP_PORT:-9222}" --tools tabs,tree
+```
+
+Use the `/mcp` path, not the rendering API or the DevTools WebSocket.
+In a second terminal in the same directory, use the same SDK and port.
+Run this Node module:
+
+```js
+import { readFileSync } from 'node:fs';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+
+const port = process.env.MCP_PORT || 9222;
+const url = new URL(`http://127.0.0.1:${port}/mcp`);
+const token = readFileSync('token', 'utf8').trim();
+const client = new Client({ name: 'check', version: '1' });
+const transport = new StreamableHTTPClientTransport(url, {
+  requestInit: { headers: { Authorization: 'Bearer ' + token } }
+});
+try {
+  await client.connect(transport);
+  const { tools } = await client.listTools();
+  console.log(tools.map(tool => tool.name).sort().join(', '));
+  await transport.terminateSession();
+} finally {
+  await client.close();
+}
+```
+
+Expect `tabs, tree`. Stop the listener with Ctrl+C. Keep tokens out of
+URLs and logs. HTTP here is plaintext. Use a private encrypted connection
+for remote access.
+
+## Keep the right tab
+
+- Wait for a call to finish before sending another to the same browser.
+  Use `tabs` to list open tabs. Get fresh element references with `tree`
+  or `elements` after navigation.
+- With the SDK above, reuse the client. HTTP initialization returns a
+  session ID. The SDK sends it on subsequent requests and uses DELETE
+  to end the session.
+- With the 2026-07-28 protocol over HTTP, pass the returned `browser`
+  handle in the next tool's arguments. Omitting it starts a new browser.
+  Keep handles and session IDs private. Idle HTTP browsers expire
+  after 15 minutes.
+- When a result includes `nextOffset`, repeat the call with that
+  number as `offset` to continue reading. It counts bytes, not letters. Repeating `evaluate` runs the
+  script again, including any side effects.
+
+## Stop a request
+
+Close the HTTP response stream to stop waiting. Over standard I/O,
+send `notifications/cancelled` with the request ID. Cancellation
+doesn't undo a submitted form. Check the result before retrying.
+
+Tools default to a 30-second timeout. Set `timeoutMs` up to 60,000.
+A hard timeout can close the tab. List tabs before continuing.
+
+## Forms and files
+
+Use `elements` to find the control, then pass its `ref` to `fill`. The
+`text` field locates an element. It isn't the new value. For ordinary
+text, pass `value`.
+
+For a test password, use standard I/O. Grant an environment variable
+by name for one exact origin with `--secret NAME=https://site`. The
+server process needs the variable in its own environment. Pass the
+name in `secret`, not the password in `value`. The page can read what
+you enter. Use only a site you trust. After a secret is used, start a
+fresh browser before taking a screenshot or evaluating JavaScript.
+
+For an upload, supply a filename and base64 bytes, not a local path.
+If you enable downloads with `--download-dir`, use a private directory
+on the server. Review files before opening them.
+
+## Troubleshoot
+
+A missing tool may be outside the `--tools` list. Without the option,
+the full [catalogue](/docs/mcp-tools) is available, including page
+JavaScript and actions that can submit forms. Use the smallest list
+that fits the job. This server provides tools, not prompts or resources.
+The `search` tool sends the query to DuckDuckGo unless you change
+`--search-url`.
+
+A 401 means the token is missing or wrong. A 403 can mean the request
+has an Origin header. Use a server-side client. A 405 on GET isn't a
+failed startup: use the SDK to connect, not a browser address bar.

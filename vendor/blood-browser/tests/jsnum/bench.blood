@@ -1,0 +1,57 @@
+namespace jsnum
+
+/// `jsnum bench`: nanoseconds per call of the functions pages lean on.
+fn bench() needs { std.sys.Host } fails { std.sys.IoError } {
+    let n: u64 = 2_000_000
+    let acc: f64 = 0.0
+    let names: Vec<str> = ["text int", "text 0.1n", "text random", "fixed 2", "precision 6", "sin", "exp", "log", "pow", "tan", "parse int", "parse 3.14159", "fmod", "to_int32"]
+    let short = std.bytes.of_str("1234")
+    let long = std.bytes.of_str("3.14159265358979")
+    for k in 0..names.len() {
+        let t0 = std.sys.Clock.now()
+        for i in 0..n {
+            let x = i.to_f64() * 0.0137 + 0.3
+            match k {
+                0 => { acc += js.num.to_text(i.to_f64()).len().to_f64() }
+                1 => { acc += js.num.to_text(i.to_f64() * 0.1).len().to_f64() }
+                2 => { acc += js.num.to_text(x * 1e-9).len().to_f64() }
+                3 => { acc += js.num.to_fixed(x, 2).len().to_f64() }
+                4 => { acc += js.num.to_precision(x, 6).len().to_f64() }
+                5 => { acc += js.num.sin(x) }
+                6 => { acc += js.num.exp(x * 0.01) }
+                7 => { acc += js.num.log(x) }
+                8 => { acc += js.num.pow(x, 1.7) }
+                9 => { acc += js.num.tan(x) }
+                10 => { acc += js.num.from_text(short) }
+                11 => { acc += js.num.from_text(long) }
+                12 => { acc += js.num.fmod(x, 7.3) }
+                _ => { acc += js.num.to_int32(x * 1e9).to_f64() }
+            }
+        }
+        let ns = (std.sys.Clock.now() - t0).to_f64() / n.to_f64()
+        std.sys.Stdio.write_out("${names[k]}: ${js.num.to_fixed(ns, 1)} ns\n")?
+    }
+    for bits in [256u64, 4096u64] {
+        let iters: u64 = if bits == 256 { 200000 } else { 5000 }
+        let a = js.big.from_u64(1).shl(bits).sub(js.big.from_u64(1))
+        let b = a.sub(js.big.from_u64(22))
+        let decimal = js.big.to_text(a, 10)
+        for op in ["multiply", "toDecimal", "parseDecimal"] {
+            let start = std.sys.Clock.now()
+            for i in 0..iters {
+                if op == "multiply" {
+                    let .Some(v) = js.big.mul(a, b) else { return }
+                    acc += v.bit_len().to_f64()
+                } else if op == "toDecimal" {
+                    acc += js.big.to_text(a, 10).len().to_f64()
+                } else {
+                    let .Some(v) = js.big.from_text(decimal) else { return }
+                    acc += v.bit_len().to_f64()
+                }
+            }
+            let ns = (std.sys.Clock.now() - start).to_f64() / iters.to_f64()
+            std.sys.Stdio.write_out("BigInt $bits bits $op: ${js.num.to_fixed(ns, 1)} ns\n")?
+        }
+    }
+    std.sys.Stdio.write_out("($acc)\n")?
+}

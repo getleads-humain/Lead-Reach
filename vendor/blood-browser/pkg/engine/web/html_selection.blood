@@ -1,0 +1,139 @@
+namespace web
+
+priv fn text_control(d: dom.Document, n: base.NodeId) -> bool {
+    html_tag(d, n) == "textarea" || input_type(d, n) is "text" | "search" | "tel" | "url" | "password"
+}
+
+priv fn control_text(rt: js.Runtime, n: base.NodeId) -> str {
+    if html_tag(rt.host.doc, n) == "textarea" { HTMLTextAreaElement_value(rt, n) } else { HTMLInputElement_value(rt, n) }
+}
+
+priv fn selection(rt: js.Runtime, n: base.NodeId) -> (u32, u32, str) {
+    let .Some(ix) = rt.host.html_api.fields.get_view(html_key(rt.host, n)) else { return (0, 0, "none") }
+    let f = rt.host.html_api.data[ix.to_owned()]
+    let len = html_units(control_text(rt, n))
+    (std.num.min(len, f.start), std.num.min(len, f.end), f.direction.clone())
+}
+
+priv fn select_range(mut rt: js.Runtime, n: base.NodeId, start: u32, end: u32, dir: str) fails { js.Throw } {
+    if !text_control(rt.host.doc, n) { let why = "The input element's type ('${input_type(rt.host.doc, n)}') does not support selection."; fail dom_error(mut rt, "InvalidStateError", why) }
+    let i = field_ix(mut rt.host, n)
+    let b = std.num.min(end, html_units(control_text(rt, n)))
+    let a = std.num.min(b, start)
+    let direction = if dir is "forward" | "backward" { base.own(dir) } else { "none" }
+    let changed = rt.host.html_api.data[i].start != a || rt.host.html_api.data[i].end != b || rt.host.html_api.data[i].direction != direction
+    rt.host.html_api.data[i].start = a
+    rt.host.html_api.data[i].end = b
+    rt.host.html_api.data[i].direction = move direction
+    // A successful explicit request matters to the pointer default even if it
+    // repeats the current range; only the event depends on a visible change.
+    rt.host.html_api.data[i].selection_moves += 1
+    if changed {
+        let target = node_target(rt.host.doc, n)
+        let _ = fire_event(mut rt, target, "select", true, false, false)
+    }
+}
+
+priv fn replace_range(mut rt: js.Runtime, n: base.NodeId, s: str, start: u32, end: u32, mode: SelectionMode) fails { js.Throw } {
+    if !text_control(rt.host.doc, n) { let why = "The input element's type ('${input_type(rt.host.doc, n)}') does not support selection."; fail dom_error(mut rt, "InvalidStateError", why) }
+    if start > end { fail html_error(mut rt, "IndexSizeError") }
+    let old = selection(rt, n)
+    let source = control_text(rt, n)
+    let v = rt.str(source)
+    let len = rt.str_len(v)
+    let a = std.num.min(start, len)
+    let b = std.num.min(end, len)
+    let left = rt.substring(v, 0, a)
+    let right = rt.substring(v, b, len)
+    let text = rt.to_utf8(left)
+    text.push(s)
+    text.push(rt.to_utf8(right))
+    if html_tag(rt.host.doc, n) == "textarea" { HTMLTextAreaElement_set_value(mut rt, n, text) }
+    else { HTMLInputElement_set_value(mut rt, n, text)? }
+    let after = std.num.min(a.to_u64() + html_units(s).to_u64(), 0xffffffff).to_u32()
+    let x = a
+    let y = after
+    match mode {
+        .Start => { y = a }
+        .End => { x = after }
+        .Select => {}
+        .Preserve => {
+            if old.0 > b { x = std.num.min((old.0 - b).to_u64() + after.to_u64(), 0xffffffff).to_u32() }
+            else if old.0 <= a { x = old.0 }
+            if old.1 > b { y = std.num.min((old.1 - b).to_u64() + after.to_u64(), 0xffffffff).to_u32() }
+            else if old.1 <= a { y = old.1 }
+        }
+    }
+    select_range(mut rt, n, x, y, "none")?
+}
+
+pub fn HTMLInputElement_selection_start(rt: js.Runtime, this: base.NodeId) -> Option<u32> {
+    if text_control(rt.host.doc, this) { .Some(selection(rt, this).0) } else { .None }
+}
+pub fn HTMLInputElement_selection_end(rt: js.Runtime, this: base.NodeId) -> Option<u32> {
+    if text_control(rt.host.doc, this) { .Some(selection(rt, this).1) } else { .None }
+}
+pub fn HTMLInputElement_selection_direction(rt: js.Runtime, this: base.NodeId) -> Option<str> {
+    if text_control(rt.host.doc, this) { .Some(selection(rt, this).2) } else { .None }
+}
+pub fn HTMLInputElement_set_selection_start(mut rt: js.Runtime, this: base.NodeId, value: Option<u32>) fails { js.Throw } {
+    HTMLTextAreaElement_set_selection_start(mut rt, this, value ?? 0)?
+}
+pub fn HTMLInputElement_set_selection_end(mut rt: js.Runtime, this: base.NodeId, value: Option<u32>) fails { js.Throw } {
+    HTMLTextAreaElement_set_selection_end(mut rt, this, value ?? 0)?
+}
+pub fn HTMLInputElement_set_selection_direction(mut rt: js.Runtime, this: base.NodeId, value: Option<str>) fails { js.Throw } {
+    HTMLTextAreaElement_set_selection_direction(mut rt, this, value ?? "none")?
+}
+
+pub fn HTMLTextAreaElement_selection_start(rt: js.Runtime, this: base.NodeId) -> u32 { selection(rt, this).0 }
+pub fn HTMLTextAreaElement_selection_end(rt: js.Runtime, this: base.NodeId) -> u32 { selection(rt, this).1 }
+pub fn HTMLTextAreaElement_selection_direction(rt: js.Runtime, this: base.NodeId) -> str { selection(rt, this).2 }
+pub fn HTMLTextAreaElement_set_selection_start(mut rt: js.Runtime, this: base.NodeId, value: u32) fails { js.Throw } {
+    let r = selection(rt, this)
+    select_range(mut rt, this, value, std.num.max(r.1, value), r.2)?
+}
+pub fn HTMLTextAreaElement_set_selection_end(mut rt: js.Runtime, this: base.NodeId, value: u32) fails { js.Throw } {
+    let r = selection(rt, this)
+    select_range(mut rt, this, r.0, value, r.2)?
+}
+pub fn HTMLTextAreaElement_set_selection_direction(mut rt: js.Runtime, this: base.NodeId, value: str) fails { js.Throw } {
+    let r = selection(rt, this)
+    select_range(mut rt, this, r.0, r.1, value)?
+}
+
+pub fn HTMLInputElement_select(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
+    // Numbers and addresses can be selected, though scripts can't ask what is.
+    if input_type(rt.host.doc, this) is "number" | "email" {
+        let end = html_units(HTMLInputElement_value(rt, this))
+        edit_set(mut rt.host, this, 0, end)
+        let _ = fire_event(mut rt, node_target(rt.host.doc, this), "select", true, false, false)
+        return
+    }
+    if !text_control(rt.host.doc, this) { return }
+    select_range(mut rt, this, 0, 0xffffffff, "none")?
+}
+pub fn HTMLInputElement_set_selection_range(mut rt: js.Runtime, this: base.NodeId, start: u32, end: u32, direction: Option<str>) fails { js.Throw } {
+    select_range(mut rt, this, start, end, direction ?? "none")?
+}
+pub fn HTMLInputElement_set_range_text(mut rt: js.Runtime, this: base.NodeId, replacement: str) fails { js.Throw } {
+    let r = selection(rt, this)
+    replace_range(mut rt, this, replacement, r.0, r.1, .Preserve)?
+}
+pub fn HTMLInputElement_set_range_text_2(mut rt: js.Runtime, this: base.NodeId, replacement: str, start: u32, end: u32, mode: SelectionMode) fails { js.Throw } {
+    replace_range(mut rt, this, replacement, start, end, mode)?
+}
+
+pub fn HTMLTextAreaElement_select(mut rt: js.Runtime, this: base.NodeId) fails { js.Throw } {
+    if text_control(rt.host.doc, this) { select_range(mut rt, this, 0, 0xffffffff, "none")? }
+}
+pub fn HTMLTextAreaElement_set_selection_range(mut rt: js.Runtime, this: base.NodeId, start: u32, end: u32, direction: Option<str>) fails { js.Throw } {
+    select_range(mut rt, this, start, end, direction ?? "none")?
+}
+pub fn HTMLTextAreaElement_set_range_text(mut rt: js.Runtime, this: base.NodeId, replacement: str) fails { js.Throw } {
+    let r = selection(rt, this)
+    replace_range(mut rt, this, replacement, r.0, r.1, .Preserve)?
+}
+pub fn HTMLTextAreaElement_set_range_text_2(mut rt: js.Runtime, this: base.NodeId, replacement: str, start: u32, end: u32, mode: SelectionMode) fails { js.Throw } {
+    replace_range(mut rt, this, replacement, start, end, mode)?
+}

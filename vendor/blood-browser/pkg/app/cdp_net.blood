@@ -1,0 +1,760 @@
+/// The `Network` and `Fetch` domains, and navigation, all fed by the traffic tap (`net.Tap`).
+namespace app
+
+priv struct ReqRec {
+    id: str
+    frame: u32
+    started: f64 = 0.0
+    loader: str
+    url: str
+    kind: str
+    req: net.Request
+    head: Option<net.Head> = .None
+    body: std.bytes.Bytes
+    size: u64 = 0
+    encoded: Option<u64> = .None
+    done: bool = false
+    failed: bool = false
+    /// `Fetch` holds it: the id clients know the pause by.
+    paused: str = ""
+    /// The id it was held by first. Chrome asks about credentials with it again and again: clients see from that
+    /// theirs were wrong.
+    job: str = ""
+    /// Its answer has been given once with credentials added.
+    tried_auth: bool = false
+    tried_proxy: bool = false
+    /// A client is deciding about its 401: what comes is kept back, and whether that was all of it.
+    auth_wait: bool = false
+    intercept: bool = false
+    stream: str = ""
+    taken: bool = false
+    offset: u64 = 0
+    streaming: bool = false
+}
+
+priv struct NetLog {
+    reqs: Map<u64, ReqRec>
+    synchronous: bool = false
+    durable: bool = false
+    /// Longer bodies of requests aren't part of the event that tells of the request.
+    post_limit: u64 = std.u64.MAX
+    sockets: Map<u64, str> = Map.new()
+    /// Bytes of bodies kept for `Network.getResponseBody`, oldest dropped first.
+    kept: u64 = 0
+    reads: Vec<BodyRead> = []
+    extra: Vec<net.Header> = []
+    user_agent: str = ""
+    language: str = ""
+    reload: net.CacheMode = .Default
+    blocked: Vec<str> = []
+}
+
+priv const KEEP_BODIES: u64 = 268_435_456
+
+priv fn kind_of(d: net.Dest) -> str {
+    match d {
+        .Document | .Frame => "Document", .Style => "Stylesheet", .Script => "Script", .Image => "Image", .Font => "Font"
+        .Media => "Media", .Fetch => "Fetch", .Xhr => "XHR", .WebSocket => "WebSocket", .Worker => "Script", .Other => "Other"
+    }
+}
+
+/// Chrome's name for what went wrong.
+priv fn net_error(k: net.ErrorKind, message: str) -> str {
+    if k is .Protocol && message == "Service worker failed to respond" { return "net::ERR_FAILED" }
+    match k {
+        .BadUrl => "net::ERR_INVALID_URL", .Dns => "net::ERR_NAME_NOT_RESOLVED", .Connect => "net::ERR_CONNECTION_REFUSED"
+        .Tls => "net::ERR_SSL_PROTOCOL_ERROR", .Certificate => "net::ERR_CERT_AUTHORITY_INVALID", .Proxy => "net::ERR_PROXY_CONNECTION_FAILED", .ProxyAuth => "net::ERR_PROXY_AUTH_REQUESTED"
+        .Protocol => "net::ERR_EMPTY_RESPONSE", .Timeout => "net::ERR_TIMED_OUT", .TooLarge => "net::ERR_INSUFFICIENT_RESOURCES"
+        .TooManyRedirects => "net::ERR_TOO_MANY_REDIRECTS", .Blocked => if message.contains("port") { "net::ERR_UNSAFE_PORT" } else { "net::ERR_BLOCKED_BY_CLIENT" }, .Cors => "net::ERR_FAILED"
+        .Aborted => if message.starts_with("net::") { base.own(message) } else { "net::ERR_ABORTED" }
+        .NotFound => "net::ERR_FILE_NOT_FOUND"
+    }
+}
+
+priv fn headers_json(all: [net.Header]) -> str { joined_headers(all, "\n") }
+
+priv fn joined_headers(all: [net.Header], separator: str) -> str {
+    let names: Vec<str> = []
+    let texts: Vec<str> = []
+    for h in all {
+        let at = names.find_index { n => std.text.eq_ignore_ascii_case(n, h.name) }
+        if at is .Some(i) { texts[i] = "${texts[i]}${separator}${h.value}" } else { names.push(h.name.clone()); texts.push(h.value.clone()) }
+    }
+    let out: Vec<str> = []
+    for i in 0..names.len() { out.push("${q(names[i])}:${q(texts[i])}") }
+    "{${std.text.join(out, ",")}}"
+}
+
+pub fn Cdp.agent(c: Cdp) -> str { if c.net.user_agent == "" { c.config.user_agent.clone() } else { c.net.user_agent.clone() } }
+
+priv fn put_header(mut all: Vec<net.Header>, name: str, value: str) {
+    for i in 0..all.len() {
+        if std.text.eq_ignore_ascii_case(all[i].name, name) { all[i].value = base.own(value); return }
+    }
+    all.push(net.Header { name: base.own(name), value: base.own(value) })
+}
+
+/// What clients may read of a request's body: as from Chrome, all but the contents of files from disk.
+priv fn shown_body(r: net.Request) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for part in r.disk_parts {
+        if part.0 < at || part.0 + part.1 > r.body.len() { continue }
+        out.push_bytes(r.body[at..part.0])
+        at = part.0 + part.1
+    }
+    out.push_bytes(r.body[at..])
+    out.into_vec()
+}
+
+/// `whole`: for whoever holds the request, who gets all but files from disk.
+priv fn request_json(c: Cdp, r: net.Request, most: u64 = std.u64.MAX, whole: bool = false) -> str {
+    let hs: Vec<net.Header> = r.headers.clone()
+    if !hs.any({ x => std.text.eq_ignore_ascii_case(x.name, "accept") }) { put_header(mut hs, "Accept", net.accept_for(r.dest)) }
+    if r.probe.is_none() && r.dest is .Fetch | .Xhr && ((r.mode == .Cors && net.inspector_cross(r)) || !(r.method is "GET" | "HEAD")) {
+        put_header(mut hs, "Origin", net.inspector_origin(r))
+    }
+    let referer = net.inspector_referer(r)
+    if referer != "" { put_header(mut hs, "Referer", referer) }
+    put_header(mut hs, "User-Agent", c.agent())
+    if r.dest is .Document | .Frame { put_header(mut hs, "Upgrade-Insecure-Requests", "1") }
+    for h in c.net.extra { put_header(mut hs, h.name, h.value) }
+    let post = ""
+    if !whole && (r.blob_upload || r.body.len() > most) { post = ",\"hasPostData\":true${if c.driver.session != 0 { ",\"postDataSize\":${r.body.len()}" } else { "" }}" }
+    else if r.body.len() > 0 {
+        let body = shown_body(r)
+        let text = std.text.from_utf8_lossy(body)
+        post = ",\"postData\":${q(text)},\"hasPostData\":true,\"postDataEntries\":[{\"bytes\":\"${std.enc.base64_str(body, .Standard)}\"}]"
+    }
+    let cut = r.url.find("#") ?? r.url.len()
+    let hash = if cut < r.url.len() { ",\"urlFragment\":${q(r.url[cut..])}" } else if r.fragment != "" { ",\"urlFragment\":${q(r.fragment)}" } else { "" }
+    "{\"url\":${q(r.url[..cut])}$hash,\"method\":${q(r.method)},\"headers\":${headers_json(hs)}$post,\"mixedContentType\":\"none\",\"initialPriority\":\"${if r.dest is .Document { "VeryHigh" } else { "Medium" }}\",\"referrerPolicy\":\"strict-origin-when-cross-origin\",\"isSameSite\":true}"
+}
+
+priv fn response_json(h: net.Head, size: u64, started: f64) -> str {
+    let kind = web.header(h, "content-type")
+    let mime = web.essence(kind)
+    let local = h.protocol == "data" || h.protocol == "file" || h.protocol == "serviceworker"
+    let ip = ""
+    let port: u16 = 80
+    match move (try std.url.parse(h.url)) {
+        .Ok(u) => {
+            ip = if u.host == "localhost" { "127.0.0.1" } else { u.host.clone() }
+            port = if u.port is .Some(n) { n } else if u.scheme == "https" { 443 } else { 80 }
+        }
+        .Err(_) => {}
+    }
+    let secure = h.url.starts_with("https:")
+    let fields = if h.wire is .Some(w) { joined_headers(w.received, ", ") } else if h.protocol == "data" { "{\"Content-Type\":${q(kind)}}" } else { joined_headers(h.headers, ", ") }
+    let peer = if local { "" } else { "\"remoteIPAddress\":${q(ip)},\"remotePort\":$port," }
+    // Request and headers are measured on the same monotonic clock.
+    // Unknown transport subphases are -1, not made-up DNS or TLS times.
+    let elapsed = num((mono() - started) * 1000.0)
+    let timing = if local || started == 0.0 { "" } else {
+        ",\"timing\":{\"requestTime\":${num(started)},\"proxyStart\":-1,\"proxyEnd\":-1,\"dnsStart\":-1,\"dnsEnd\":-1,\"connectStart\":-1,\"connectEnd\":-1,\"sslStart\":-1,\"sslEnd\":-1,\"workerStart\":-1,\"workerReady\":-1,\"workerFetchStart\":-1,\"workerRespondWithSettled\":-1,\"sendStart\":-1,\"sendEnd\":-1,\"pushStart\":0,\"pushEnd\":0,\"receiveHeadersStart\":$elapsed,\"receiveHeadersEnd\":$elapsed}"
+    }
+    let detail = ""
+    if secure && h.wire is .Some(w) && !w.peer.is_empty() {
+        let cert: view net.PeerInfo = w.peer[0]
+        detail = ",\"securityDetails\":{\"protocol\":${q(cert.protocol)},\"keyExchange\":\"\",\"keyExchangeGroup\":${q(cert.group)},\"cipher\":${q(cert.cipher)},\"certificateId\":0,\"subjectName\":${q(cert.subject)},\"sanList\":${std.json.encode<Vec<str>>(cert.san)},\"issuer\":${q(cert.issuer)},\"validFrom\":${cert.start},\"validTo\":${cert.end},\"signedCertificateTimestampList\":[],\"certificateTransparencyCompliance\":\"unknown\",\"encryptedClientHello\":false}"
+    }
+    "{\"url\":${q(h.url)},\"status\":${h.status},\"statusText\":${q(h.status_text)},\"headers\":$fields,\"mimeType\":${q(mime)},\"charset\":${q(web.charset_of(kind))},\"connectionReused\":false,\"connectionId\":0,$peer\"fromDiskCache\":${h.protocol == "cache"},\"fromServiceWorker\":${h.protocol == "serviceworker"},\"fromPrefetchCache\":false,\"encodedDataLength\":$size,\"protocol\":${q(h.protocol)},\"securityState\":\"${if secure { "secure" } else { "neutral" }}\"$detail$timing}"
+}
+
+/// Which requests to hold, and whether to keep bodies, after a session changed its mind.
+priv fn net_modes(mut c: Cdp, mut p: web.Page) {
+    let hold = c.wanted(.Fetch) || !c.net.blocked.is_empty()
+    sync_policy(c, mut p)
+    p.host.tools.watch.insert(c.win, (hold, c.wanted(.Network) || c.wanted(.Fetch) || !c.downloads.is_empty()))
+    let any_hold = false
+    let bodies = false
+    p.host.tools.watch.for_each { _, w => { if w.0 { any_hold = true }; if w.1 { bodies = true } } }
+    p.host.io.tap.mode = if any_hold { .Hold } else { .Watch }
+    p.host.io.tap.bodies = bodies
+    if !c.wanted(.Fetch) { disable_interception(mut c, mut p) }
+    if !any_hold {
+        let ids: Vec<net.ReqId> = []
+        for i in 0..p.host.io.tap.held.len() { ids.push(p.host.io.tap.held[i].0) }
+        for id in ids { let _ = p.host.io.release(id, .None) }
+    }
+}
+
+priv fn ws_fields(text: str) -> str {
+    let fields: Vec<net.Header> = []
+    let first = true
+    for line in text.lines() {
+        if first { first = false; continue }
+        let at = line.find(":") ?? continue
+        if at == 0 { continue }
+        fields.push(net.Header { name: base.own(line[..at]), value: base.own(line[at+1..].trim()) })
+    }
+    headers_json(fields)
+}
+
+priv fn note_id(n: net.TapNote) -> u64 {
+    match n {
+        .Hop { id, .. } | .ProxyPrompt { id, .. } | .WsHandshake { id, .. } | .EncodedSize { id, .. } => id.raw
+        .Pause(id) | .Buffered(id) => id.raw
+        .Start { id, .. } => id.raw, .Head { id, .. } => id.raw, .Data { id, .. } => id.raw, .Done { id, .. } => id.raw, .Failed { id, .. } => id.raw
+        .WsOpen { id, .. } => id.raw, .WsFrame { id, .. } => id.raw, .WsClosed(id) => id.raw
+    }
+}
+
+/// Whether request `raw` is this window's.
+priv fn owns_request(c: Cdp, p: web.Page, raw: u64) -> bool {
+    if c.net.reqs.contains(raw) { return true }
+    if p.host.tools.sync_net.reported.lookup(raw) is .Some(pair) { return pair.0 == c.window }
+    if c.frames.any({ f => f.live && f.pending_request == raw }) { return true }
+    if c.nav is .Some(n) && n.req == raw { return true }
+    if p.host.loads.get_view(raw) is .Some(l) { return p.host.window_of(l.doc) == c.window }
+    c.lead && !c.theirs.contains(raw)
+}
+
+priv fn take_notes(c: Cdp, mut p: web.Page) -> Vec<net.TapNote> {
+    let all = std.mem.take(mut p.host.io.tap.notes)
+    if c.net.synchronous || p.host.tops.is_empty() { return all }
+    let mine: Vec<net.TapNote> = []
+    let started: Set<u64> = Set.new()
+    for n in move all {
+        let raw = note_id(n)
+        let own = started.contains(raw) || owns_request(c, p, raw)
+        if own { let _ = started.insert(raw); mine.push(move n) } else { p.host.io.tap.notes.push(move n) }
+    }
+    mine
+}
+
+priv fn net_notes(mut c: Cdp, mut p: web.Page) {
+    let notes = take_notes(c, mut p)
+    for note in move notes {
+        match move note {
+            .Hop { id, head } => {
+                if head.cookies { p.host.tools.cookies_dirty = true }
+                record_redirect(mut c, id, head)
+            }
+            .ProxyPrompt { id, challenge } => proxy_prompt(mut c, mut p, id, challenge)
+            .Pause(id) => response_pause(mut c, mut p, id)
+            .Buffered(id) => answer_reads(mut c, p, id.raw)
+            .Start { id, req, held, at } => request_started(mut c, mut p, id, req, held, at)
+            .Head { id, head, at } => {
+                if head.status >= 400 { c.damaged = true }
+                if head.cookies || web.header(head, "set-cookie") != "" { p.host.tools.cookies_dirty = true }
+                if c.net.reqs.get_view(id.raw) is .Some(r) && r.req.probe is .Some(parent) {
+                    p.host.io.send(.PreflightAnswer { parent, status: head.status, headers: head.headers.clone() })
+                }
+                download_head(mut c, id.raw, head)
+                response_came(mut c, id.raw, head, at)
+                if c.nav is .Some(n) && n.req == id.raw { nav_head(mut c, mut p, head) }
+                else if c.net.reqs.get_view(id.raw) is .Some(rec) && rec.req.dest is .Frame {
+                    finish_frame_request(mut c, mut p, id, .Some(head.clone()))
+                }
+            }
+            .Data { id, bytes, .. } => if download_data(mut c, mut p, id.raw, bytes, false, false) {} else { body_came(mut c, id.raw, move bytes) }
+            .Done { id, bytes, .. } => {
+                // A synthetic 3xx can enqueue Head and Done together.
+                // Its terminal event belongs to the final hop, not this one.
+                if c.nav is .Some(next) && next.req != id.raw && c.net.reqs.get_view(id.raw) is .Some(previous) && previous.id == next.loader { continue }
+                if download_data(mut c, mut p, id.raw, bytes, true, false) { request_done(mut c, id.raw); continue }
+                if bytes.len() > 0 { body_came(mut c, id.raw, move bytes) }
+                request_done(mut c, id.raw)
+            }
+            .EncodedSize { id, bytes } => encoded_size(mut c,id.raw,bytes)
+            .WsOpen { id, url } => if c.wanted(.Network) {
+                let name = "${c.id[..6]}.${id.raw}"
+                c.net.sockets.insert(id.raw, "")
+                c.emit(.Network, "Network.webSocketCreated", "{\"requestId\":\"$name\",\"url\":${q(url)},\"initiator\":{\"type\":\"script\"}}")
+            }
+            .WsHandshake { id, status, reason, raw } => if c.net.sockets.contains(id.raw) {
+                let name = "${c.id[..6]}.${id.raw}"
+                let hs = ws_fields(raw)
+                if status == 0 {
+                    c.net.sockets.insert(id.raw, raw.clone())
+                    c.emit(.Network, "Network.webSocketWillSendHandshakeRequest", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"wallTime\":${num(p.host.io.now_ms() / 1000.0)},\"request\":{\"headers\":$hs}}")
+                } else {
+                    let request = c.net.sockets.remove(id.raw) ?? ""
+                    c.net.sockets.insert(id.raw, "")
+                    let response = "{\"status\":$status,\"statusText\":${q(reason)},\"headers\":$hs,\"headersText\":${q(raw)},\"requestHeaders\":${ws_fields(request)},\"requestHeadersText\":${q(request)}}"
+                    c.emit(.Network, "Network.webSocketHandshakeResponseReceived", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"response\":$response}")
+                }
+            }
+            .WsFrame { id, sent, text, bytes } => if c.wanted(.Network) {
+                let data = if text { q(std.text.from_utf8_lossy(bytes)) } else { "\"${std.enc.base64_str(bytes, .Standard)}\"" }
+                c.emit(.Network, if sent { "Network.webSocketFrameSent" } else { "Network.webSocketFrameReceived" }, "{\"requestId\":\"${c.id[..6]}.${id.raw}\",\"timestamp\":${num(mono())},\"response\":{\"opcode\":${if text { "1" } else { "2" }},\"mask\":$sent,\"payloadData\":$data}}")
+            }
+            .WsClosed(id) => {
+                let _ = c.net.sockets.remove(id.raw)
+                c.emit(.Network, "Network.webSocketClosed", "{\"requestId\":\"${c.id[..6]}.${id.raw}\",\"timestamp\":${num(mono())}}")
+            }
+            .Failed { id, kind, message, sent, cookies, .. } => {
+                if cookies { p.host.tools.cookies_dirty = true }
+                if c.net.sockets.remove(id.raw).is_some() {
+                    let name = "${c.id[..6]}.${id.raw}"
+                    c.emit(.Network, "Network.webSocketFrameError", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"errorMessage\":${q(message)}}")
+                    c.emit(.Network, "Network.webSocketClosed", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())}}")
+                    continue
+                }
+                let _ = download_data(mut c, mut p, id.raw, [], true, true)
+                if c.net.reqs.get_view(id.raw) is .Some(r) && r.req.probe is .Some(parent) {
+                    p.host.io.send(.PreflightAnswer { parent, status: 0, headers: [] })
+                }
+                finish_pause(mut c, id.raw)
+                // It went out, but nothing came back that could tell what was in it.
+                if !sent.is_empty() && c.net.reqs.get_view(id.raw) is .Some(r) && r.head.is_none() {
+                    let name = r.id.clone()
+                    let started = r.started
+                    let home = c.request_home(id.raw)
+                    c.emit_in(home, .Network, "Network.requestWillBeSentExtraInfo", "{\"requestId\":\"$name\",\"headers\":${headers_json(sent)},\"associatedCookies\":[],\"connectTiming\":{\"requestTime\":${num(started)}}}")
+                }
+                let error = net_error(kind, message)
+                log_failure(mut c, id.raw, kind, message, error, p.host.io.now_ms())
+                request_failed(mut c, id.raw, error, kind is .Aborted && error == "net::ERR_ABORTED", "$kind: $message")
+                if c.nav is .Some(n) && n.req == id.raw { nav_failed(mut c, mut p, error) }
+                else { finish_frame_request(mut c, mut p, id, .None) }
+            }
+        }
+    }
+}
+
+/// Consult trace and the driver's worker subscription as well as CDP
+/// sessions. This gates only event formatting, never the request log,
+/// response bodies, loading, interception or settlement.
+priv fn network_audience(c: Cdp) -> bool {
+    c.trace.on || c.driver.session != 0 || c.wanted(.Network)
+}
+
+/// `whole`: with all of its body, for whoever holds it.
+priv fn shown_request(c: Cdp, mut p: web.Page, req: net.Request, held: bool, whole: bool) -> str {
+    let most = if whole { std.u64.MAX } else { c.net.post_limit }
+    let credentials = held && !c.net.synchronous && can_auth(req) && c.wanted(.Fetch)
+    if req.probe.is_none() && !credentials { return request_json(c, req, most, whole) }
+    let shown = req.clone()
+    if req.probe.is_some() {
+        for h in mut shown.headers {
+            let field = std.bytes.Bytes.new()
+            net.push_title(mut field, h.name)
+            h.name = field.to_str() ?? h.name.clone()
+        }
+    }
+    if credentials {
+        let pairs: Vec<str> = []
+        let cookies = p.all_cookies()
+        let top = if req.dest == .Document { req.url.clone() } else { c.frames[0].url.clone() }
+        let client = if req.dest == .Frame { req.url.clone() } else { req.referrer.clone() }
+        let ancestor = req.dest != .Document && client != "" && net.cookie_site(client) != net.cookie_site(top)
+        for cookie in cookies {
+            if cookie_applies(cookie,req.url,top,ancestor) { pairs.push("${cookie.name}=${cookie.value}") }
+        }
+        if !pairs.is_empty() { put_header(mut shown.headers, "Cookie", std.text.join(pairs, "; ")) }
+    }
+    request_json(c, shown, most, whole)
+}
+
+/// What Chrome's console says of a request that failed.
+priv fn log_failure(mut c: Cdp, raw: u64, kind: net.ErrorKind, message: str, error: str, at: f64) {
+    if !c.wanted(.Log) || error == "net::ERR_ABORTED" { return }
+    let .Some(r) = c.net.reqs.get_view(raw) else { return }
+    if r.done || r.failed { return }
+    let name = r.id.clone()
+    let url = r.url.clone()
+    let page = c.frames[r.frame].url.clone()
+    if kind is .Cors {
+        let what: str = match r.kind { "Fetch" => "fetch", "XHR" => "XMLHttpRequest", "Stylesheet" => "CSS stylesheet", _ => r.kind.ascii_lower_str() }
+        let origin = origin_of(page)
+        let text = "Access to $what at '$url' from origin '${if origin == "://" { "null" } else { origin }}' has been blocked by CORS policy: $message"
+        c.emit(.Log, "Log.entryAdded", "{\"entry\":{\"source\":\"javascript\",\"level\":\"error\",\"text\":${q(text)},\"timestamp\":${num(at)},\"url\":${q(page)}}}")
+    }
+    c.emit(.Log, "Log.entryAdded", "{\"entry\":{\"source\":\"network\",\"level\":\"error\",\"text\":${q("Failed to load resource: $error")},\"timestamp\":${num(at)},\"url\":${q(url)},\"networkRequestId\":\"$name\"}}")
+}
+
+priv fn request_started(mut c: Cdp, mut p: web.Page, id: net.ReqId, req: net.Request, held: bool, at: f64) {
+    let raw = id.raw
+    if !c.net.synchronous && p.host.tools.sync_net.reported.remove(raw) is .Some(owner) {
+        let home = c.frame_of_doc(owner.1)
+        c.net.reqs.insert(raw, ReqRec { id: "${c.id[..6]}.$raw", frame: home, loader: c.frames[home].loader.clone(),
+            url: req.url.clone(), kind: kind_of(req.dest), req: req.clone(), body: std.bytes.Bytes.new() })
+        return
+    }
+    // A service worker's traffic is for the sessions of the worker, or nobody's.
+    let service: u32 = 0
+    if p.host.service_home(raw) is .Some(doc) {
+        let at = c.frames.find_index({ f => f.live && f.worker != 0 && f.doc == doc }) ?? 0
+        service = at.to_u32()
+        if at == 0 || !c.sess.any({ s => s.worker == service && (s.network || s.fetch) }) {
+            if held { let _ = p.host.io.release(id,.None) }
+            return
+        }
+    }
+    let frame: u32 = 0
+    let loader = c.frames[0].loader.clone()
+    let name = "${c.id[..6]}.$raw"
+    let is_nav = false
+    let redirect = ",\"redirectHasExtraInfo\":false"
+    let doc_url = c.frames[0].url.clone()
+    if c.nav is .Some(n) && n.req == raw {
+        is_nav = true
+        loader = n.loader.clone()
+        name = n.loader.clone()
+        doc_url = req.url.clone()
+        // A hop of a redirect: the same request to clients, with the response that sent it on.
+        let old: Option<u64> = .None
+        c.net.reqs.for_each { k, r => if r.id == n.loader { old = .Some(k) } }
+        if old is .Some(k) {
+            if c.net.reqs.remove(k) is .Some(r) {
+                if r.head is .Some(h) { redirect = ",\"redirectHasExtraInfo\":${h.wire.is_some()},\"redirectResponse\":${response_json(h, 0, r.started)}" }
+            }
+        }
+    } else if service != 0 {
+        frame = service
+        loader = ""
+        doc_url = c.frames[service].url.clone()
+    } else if req.dest is .Frame && c.frames.find_index({ f => f.live && f.pending_request == raw }) is .Some(i) {
+        frame = i.to_u32()
+        loader = c.frames[i].pending_loader.clone()
+        name = loader.clone()
+        doc_url = req.url.clone()
+    } else if p.host.loads.get_view(raw) is .Some(l) {
+        frame = c.frame_of_doc(l.doc)
+        // A worker's own script is the page's request; what the worker then asks for is the worker's.
+        if c.frames[frame].worker != 0 && !c.frames[frame].seen.commit { frame = frame_for_clients(c, frame) }
+        loader = if c.frames[frame].worker != 0 { "" } else { c.frames[frame].loader.clone() }
+        doc_url = c.frames[frame].url.clone()
+        if req.dest is .Frame { name = loader.clone(); doc_url = req.url.clone() }
+    }
+    if !is_nav && c.net.reqs.get_view(raw) is .Some(old) && old.head is .Some(h) {
+        name = old.id.clone()
+        redirect = ",\"redirectHasExtraInfo\":false,\"redirectResponse\":${response_json(h, 0, old.started)}"
+    }
+    let kind = kind_of(req.dest)
+    if req.dest is .Other && req.headers.any({ x => x.name == "sec-purpose" && x.value == "prefetch" }) { kind = "Prefetch" }
+    if req.dest is .Fetch && req.headers.any({ x => std.text.eq_ignore_ascii_case(x.name, "accept") && x.value == "text/event-stream" }) { kind = "EventSource" }
+    let parent_name = ""
+    if req.probe is .Some(parent) && c.net.reqs.get_view(parent.raw) is .Some(old) {
+        parent_name = old.id.clone()
+        if old.frame < c.frames.len() { frame = old.frame }
+        kind = "Preflight"
+    }
+    let owner = frame_for_clients(c, frame)
+    let fid = c.frames[owner].id.clone()
+    // A worker can issue its first request before the debugger has
+    // enabled Network there. Keep that entire exchange on the parent.
+    if frame != owner && !c.sess.any({ s => s.worker == frame && s.network }) { frame = owner }
+    let address = if frame == owner { ",\"frameId\":\"$fid\"" } else { "" }
+    let notify = network_audience(c)
+    let rj = if notify { shown_request(c, mut p, req, held, false) } else { "" }
+    let started = mono()
+    if notify {
+        let parser = if req.dest is .Frame && req.referrer != "" { req.referrer.clone() } else { doc_url.clone() }
+        let initiator = if req.probe.is_some() { "{\"type\":\"preflight\",\"requestId\":${q(parent_name)}}" } else if is_nav || req.dest is .Document { "{\"type\":\"other\"}" } else if req.script_source != "" {
+            "{\"type\":\"script\",\"stack\":{\"callFrames\":[{\"functionName\":\"\",\"scriptId\":\"0\",\"url\":${q(req.script_source)},\"lineNumber\":0,\"columnNumber\":0}]}}"
+        } else if req.dest is .Fetch | .Xhr { "{\"type\":\"script\"}" } else { "{\"type\":\"parser\",\"url\":${q(parser)}}" }
+        // Network-stack OPTIONS has an initiator request, not a document
+        // loader or frame. Keep the parent frame on Fetch.requestPaused.
+        let network_loader = if req.probe.is_some() || c.frames[frame].worker != 0 { "" } else { loader.clone() }
+        let network_kind = if req.probe.is_some() { "Other" } else { kind.clone() }
+        let frame_field = if req.probe.is_some() { "" } else { address.clone() }
+        c.emit_in(frame, .Network, "Network.requestWillBeSent", "{\"requestId\":\"$name\",\"loaderId\":\"$network_loader\",\"documentURL\":${q(doc_url)},\"request\":$rj,\"timestamp\":${num(started)},\"wallTime\":${num(at / 1000.0)},\"initiator\":$initiator$redirect,\"type\":\"$network_kind\"$frame_field${if req.from_css { ",\"fromStyle\":true" } else { "" }},\"hasUserGesture\":false}")
+    }
+    let intercept = c.wanted(.Fetch) && c.fetch.patterns.any({ x => x.response && (x.kind == "" || x.kind == kind) && glob(x.url, req.url) })
+    let rec = ReqRec { started, intercept, id: name.clone(), frame, loader, url: req.url.clone(), kind: kind.clone(), req: req.clone(), body: std.bytes.Bytes.new() }
+    c.net.reqs.insert(raw, move rec)
+    if !held { return }
+    let blocked = false
+    for b in c.net.blocked { if glob(b, req.url) { blocked = true } }
+    if blocked { answer_failed(mut p, id, "net::ERR_BLOCKED_BY_CLIENT"); return }
+    if !c.wanted(.Fetch) || (service != 0 && !c.sess.any({ s => s.worker == service && s.fetch })) || !c.fetch.patterns.any({ x => !x.response && (x.kind == "" || x.kind == kind) && glob(x.url, req.url) }) {
+        go_on(mut c, mut p, id, .None)
+        return
+    }
+    c.fetch.next += 1
+    let job = "interception-job-${c.fetch.next}.0"
+    edit(mut c.net.reqs, raw, { mut r => r.paused = job.clone(); r.job = job.clone() })
+    c.emit_in(frame, .Fetch, "Fetch.requestPaused", "{\"requestId\":\"$job\",\"request\":${shown_request(c, mut p, req, held, true)},\"frameId\":\"$fid\",\"resourceType\":\"$kind\",\"networkId\":\"$name\"}")
+}
+
+priv fn lower_ascii(s: str) -> str { base.own(s).ascii_lower_str() }
+
+/// The frame record a request belongs to.
+pub fn Cdp.request_home(c: Cdp, raw: u64) -> u32 {
+    if c.net.reqs.get_view(raw) is .Some(r) && r.frame < c.frames.len() { r.frame } else { 0 }
+}
+
+priv fn response_came(mut c: Cdp, raw: u64, head: net.Head, _at: f64) {
+    let .Some(r) = c.net.reqs.get_view(raw) else { return }
+    let name = r.id.clone()
+    let loader = r.loader.clone()
+    let kind = r.kind.clone()
+    let home = c.request_home(raw)
+    let started = r.started
+    let address = if c.frames[home].worker == 0 { ",\"frameId\":${q(c.frames[home].id)}" } else { "" }
+    let h = head.clone()
+    if h.url == "" { h.url = r.url.clone() }
+    let is_nav = c.nav is .Some(n) && n.req == raw
+    if r.tried_auth && h.status != 401 && origin_of(h.url) == origin_of(r.req.url) {
+        for x in r.req.headers {
+            if std.text.eq_ignore_ascii_case(x.name, "authorization") { c.fetch.known.insert(origin_of(h.url), x.value.clone()) }
+        }
+    }
+    edit(mut c.net.reqs, raw, { mut x => x.head = .Some(h.clone()) })
+    if h.wire is .Some(w) && c.wanted(.Network) {
+        cdp_wire_headers(mut c, home, name, h, w, started)
+    }
+    // The response of a redirect travels with the next request.
+    if is_nav && redirect_status(h.status) && web.header(h, "location") != "" { return }
+    if !c.wanted(.Network) && !c.wanted(.Log) { return }
+    if network_audience(c) {
+        if h.protocol == "cache" { c.emit_in(home, .Network, "Network.requestServedFromCache", "{\"requestId\":\"$name\"}") }
+        let rj = response_json(h, 0, started)
+        c.emit_in(home, .Network, "Network.responseReceived", "{\"requestId\":\"$name\",\"loaderId\":\"$loader\",\"timestamp\":${num(mono())},\"type\":\"$kind\",\"response\":$rj,\"hasExtraInfo\":${h.wire.is_some()}$address}")
+    }
+    if h.status >= 400 {
+        let text = "Failed to load resource: the server responded with a status of ${h.status} (${h.status_text})"
+        c.emit(.Log, "Log.entryAdded", "{\"entry\":{\"source\":\"network\",\"level\":\"error\",\"text\":${q(text)},\"timestamp\":${num(_at)},\"url\":${q(h.url)},\"networkRequestId\":\"$name\"}}")
+    }
+}
+
+priv fn body_came(mut c: Cdp, raw: u64, move bytes: Vec<u8>) {
+    if !c.net.reqs.contains(raw) { return }
+    let name = ""
+    let stream = ""
+    let n = bytes.len()
+    edit(mut c.net.reqs, raw, { mut r =>
+        if r.streaming { stream = ",\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"" }
+        r.size += n
+        // The tap already made a copy for DevTools. Hand that buffer to
+        // the request instead of allocating another (usually the whole
+        // response). Streaming bodies can still arrive in many pieces.
+        if r.body.is_empty() { r.body = std.bytes.Bytes.from_vec(std.mem.take(mut bytes)) }
+        else { r.body.push_bytes(bytes) }
+        name = r.id.clone()
+    })
+    c.net.kept += n
+    if network_audience(c) {
+        let home = c.request_home(raw)
+        c.emit_in(home, .Network, "Network.dataReceived", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"dataLength\":$n,\"encodedDataLength\":$n$stream}")
+    }
+    if c.net.kept > KEEP_BODIES {
+        // Oldest first: the map keeps the order of arrival.
+        let keys = std.slice.to_vec(c.net.reqs.keys_view())
+        for k in keys {
+            if c.net.kept <= KEEP_BODIES / 2 || k == raw { break }
+            let freed: u64 = 0
+            edit(mut c.net.reqs, k, { mut r => freed = r.body.len(); r.body = std.bytes.Bytes.new() })
+            c.net.kept -= std.num.min(freed, c.net.kept)
+        }
+    }
+}
+
+/// Bytes a response's head took on the wire, near enough: `encodedDataLength` counts them.
+priv fn head_size(h: Option<net.Head>) -> u64 {
+    let .Some(x) = h else { return 0 }
+    let n: u64 = 17 + x.status_text.len()
+    if x.wire is .Some(w) {
+        for l in w.received { n += l.name.len() + l.value.len() + 4 }
+    } else {
+        for l in x.headers { n += l.name.len() + l.value.len() + 4 }
+    }
+    n
+}
+
+priv fn request_done(mut c: Cdp, raw: u64) {
+    let .Some(r) = c.net.reqs.get_view(raw) else { return }
+    if r.done || r.failed { return }
+    if !network_audience(c) {
+        edit(mut c.net.reqs, raw, { mut x => x.done = true })
+        return
+    }
+    let name = r.id.clone()
+    let size = r.size + head_size(r.head)
+    if r.head is .Some(h) {
+        if h.protocol == "cache" || h.protocol == "serviceworker" { size = 0 }
+        else if r.encoded is .Some(n) { size = n.saturating_add(head_size(r.head)) }
+        else if web.header(h, "content-encoding") != "" && r.req.method != "HEAD" {
+            let encoded = std.num.parse_u64(web.header(h, "content-length")) ?? r.size
+            if encoded <= 1u64 << 40 { size = encoded + head_size(r.head) }
+        }
+    }
+    let whole = r.size
+    let head = head_size(r.head)
+    let body = if size > head { size - head } else { 0 }
+    edit(mut c.net.reqs, raw, { mut x => x.done = true })
+    let home = c.request_home(raw)
+    c.emit_in(home, .Network, "Network.loadingFinished", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"encodedDataLength\":$size,\"bodyLength\":$body,\"contentLength\":$whole}")
+}
+
+/// `detail` is ours alone: what really went wrong, where Chrome's names are few and coarse.
+priv fn request_failed(mut c: Cdp, raw: u64, error: str, canceled: bool, detail: str = "") {
+    c.damaged = true
+    let .Some(r) = c.net.reqs.get_view(raw) else { return }
+    if r.done || r.failed { return }
+    let name = r.id.clone()
+    let kind = r.kind.clone()
+    edit(mut c.net.reqs, raw, { mut x => x.failed = true })
+    let why = if error == "net::ERR_BLOCKED_BY_CLIENT" { ",\"blockedReason\":\"inspector\"" } else { "" }
+    if !detail.is_empty() { why = "$why,\"detail\":${q(detail)}" }
+    let home = c.request_home(raw)
+    c.emit_in(home, .Network, "Network.loadingFailed", "{\"requestId\":\"$name\",\"timestamp\":${num(mono())},\"type\":\"$kind\",\"errorText\":${q(error)},\"canceled\":$canceled$why}")
+}
+
+priv fn find_request(c: Cdp, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    c.net.reqs.for_each { k, r => if r.id == name { found = .Some(k) } }
+    found
+}
+
+/// Headers the I/O thread adds to every request.
+priv fn send_headers(c: Cdp, p: web.Page) {
+    let all: Vec<net.Header> = c.net.extra.clone()
+    if c.driver.session != 0 { hint_headers(mut all,p.host.tools.client_hints) }
+    if c.net.user_agent != "" { put_header(mut all, "User-Agent", c.net.user_agent) }
+    if c.net.language != "" { put_header(mut all, "Accept-Language", c.net.language) }
+    p.host.io.send(.SetHeaders(move all))
+}
+
+priv fn network_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, v: std.json.Value) -> Option<str> fails { CdpError } {
+    match method {
+        "Network.enable" | "Network.disable" => {
+            if j_bool(v, "enableDurableMessages", false) { c.net.durable = true }
+            let most = j_num(v, "maxPostDataSize", -1.0)
+            c.net.post_limit = if most >= 0.0 { most.to_u64() } else { std.u64.MAX }
+            for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].network = method == "Network.enable" } }
+            net_modes(mut c, mut p)
+        }
+        "Network.setExtraHTTPHeaders" => {
+            c.net.extra = []
+            let hs = j_at(v, "headers")
+            for name in j_keys(hs) {
+                if !is_token(name) { fail cdp_params("Invalid header name") }
+                put_header(mut c.net.extra, name, j_str(hs, name))
+            }
+            send_headers(c, p)
+        }
+        "Network.setUserAgentOverride" | "Emulation.setUserAgentOverride" => {
+            c.net.user_agent = j_str(v, "userAgent")
+            c.net.language = j_str(v, "acceptLanguage")
+            set_agent(mut p, c.agent(), c.net.language, j_str(v, "platform"))
+            send_headers(c, p)
+        }
+        "Network.overrideNetworkState" => {
+            p.host.tools.net_delay = j_num(v, "latency", 0.0)
+            p.host.tools.net_down = j_num(v, "downloadThroughput", -1.0)
+            set_online(mut c, mut p, !j_bool(v, "offline", false))
+        }
+        "Network.emulateNetworkConditions" => {
+            let rule = network_rule(v)
+            set_online(mut c, mut p, !rule.offline)
+            p.host.tools.net_delay = rule.latency_ms
+            p.host.tools.net_down = rule.download
+            p.host.io.tap.conditions.rules = [move rule]
+        }
+        "Network.emulateNetworkConditionsByRule" => {
+            let rules = j_at(v, "matchedNetworkConditions")
+            let ids: Vec<str> = []
+            p.host.io.tap.conditions.rules.clear()
+            for i in 0..rules.len() {
+                if rules.at_view(i) is .Some(r) {
+                    ids.push(c.fresh_id())
+                    p.host.io.tap.conditions.rules.push(network_rule(r))
+                }
+            }
+            return .Some("{\"ruleIds\":${std.json.encode(ids)}}")
+        }
+        "Network.setBlockedURLs" => {
+            c.net.blocked = []
+            let u = j_at(v, "urls")
+            for i in 0..u.len() { if u.at_view(i) is .Some(x) { c.net.blocked.push(x.as_str() ?? "") } }
+            net_modes(mut c, mut p)
+        }
+        "Network.setCacheDisabled" => p.host.io.tap.disable_cache = j_bool(v, "cacheDisabled", false)
+        "Network.clearBrowserCache" => p.host.io.send(.ClearHttp)
+        "Network.setBypassServiceWorker" => p.host.tools.bypass_service = j_bool(v, "bypass", false)
+        "Network.setAttachDebugStack" => {}
+        "Network.canClearBrowserCache" | "Network.canClearBrowserCookies" | "Network.canEmulateNetworkConditions" => return .Some("{\"result\":true}")
+        "Network.streamResourceContent" => {
+            let raw = find_request(c, j_str(v, "requestId")) ?? fail cdp_fail("No resource with given identifier found")
+            let .Some(rec) = c.net.reqs.get_view(raw) else { fail cdp_fail("No resource with given identifier found") }
+            if rec.size > rec.body.len() { fail cdp_fail("Request content was evicted from inspector cache") }
+            let data = std.enc.base64_str(rec.body, .Standard)
+            edit(mut c.net.reqs, raw, { mut r => r.streaming = true })
+            return .Some("{\"bufferedData\":\"$data\"}")
+        }
+        "Network.getResponseBody" => {
+            let raw = find_request(c, j_str(v, "requestId")) ?? fail cdp_fail("No resource with given identifier found")
+            let .Some(r) = c.net.reqs.get_view(raw) else { fail cdp_fail("No resource with given identifier found") }
+            // OPTIONS bytes are available at a Fetch response pause
+            // but aren't retained as a document resource after dispatch.
+            if r.req.probe.is_some() { fail cdp_fail("No resource with given identifier found") }
+            if r.size > r.body.len() { fail cdp_fail("Request content was evicted from inspector cache") }
+            if !r.done && r.body.len() == 0 { fail cdp_fail("No data found for resource with given identifier") }
+            return .Some(body_json(r.head, r.body))
+        }
+        "Network.getRequestPostData" => {
+            let raw = find_request(c, j_str(v, "requestId")) ?? fail cdp_fail("No resource with given id was found")
+            let .Some(r) = c.net.reqs.get_view(raw) else { fail cdp_fail("No resource with given id was found") }
+            if r.req.body.is_empty() { fail cdp_fail("No post data available for the request") }
+            let body = shown_body(r.req)
+            if (try std.text.from_utf8_slice(body)).is_err() {
+                return .Some("{\"postData\":\"${std.enc.base64_str(body, .Standard)}\",\"base64Encoded\":true}")
+            }
+            let text = std.text.from_utf8_lossy(body)
+            return .Some("{\"postData\":${q(text)},\"base64Encoded\":false}")
+        }
+        _ => fail unknown(method)
+    }
+    .Some("{}")
+}
+
+/// Text as it is, anything else in base64.
+priv fn body_json(head: Option<net.Head>, body: std.bytes.Bytes) -> str {
+    let kind = if head is .Some(h) { web.essence(web.header(h, "content-type")) } else { "" }
+    let text = kind.starts_with("text/") || kind.contains("json") || kind.contains("javascript") || kind.contains("xml") || kind == ""
+    if text && (try std.text.from_utf8_slice(body.view_of())) is .Ok(s) { return "{\"body\":${q(s)},\"base64Encoded\":false}" }
+    "{\"body\":\"${std.enc.base64_str(body, .Standard)}\",\"base64Encoded\":true}"
+}
+
+priv fn unknown(method: str) -> CdpError { CdpError { code: E_METHOD, message: "'$method' wasn't found" } }
+
+
+priv fn network_rule(v: std.json.Value) -> net.Rule {
+    net.Rule {
+        pattern: j_str(v, "urlPattern"), offline: j_bool(v, "offline", false)
+        latency_ms: j_num(v, "latency", 0.0), download: j_num(v, "downloadThroughput", -1.0), upload: j_num(v, "uploadThroughput", -1.0)
+    }
+}
+
+/// Delivered as paired extra-info records, separate from the page's filtered
+/// response. Newlines in the dictionary preserve repeated header fields.
+priv fn cdp_wire_headers(mut c: Cdp, home: u32, name: str, h: net.Head, w: net.WireHeaders, started: f64) {
+    let status: u16 = if w.revalidated { 304 } else { h.status }
+    let line = ""
+    if h.protocol != "h2" {
+        let text = if w.revalidated { "HTTP/1.1 304 Not Modified\r\n" } else { "HTTP/1.1 ${h.status} ${h.status_text}\r\n" }
+        for x in w.received { text.push("${x.name}: ${x.value}\r\n") }
+        text.push("\r\n")
+        line = ",\"headersText\":${q(text)}"
+    }
+    c.emit_in(home, .Network, "Network.requestWillBeSentExtraInfo", "{\"requestId\":\"$name\",\"headers\":${headers_json(w.sent)},\"associatedCookies\":[],\"connectTiming\":{\"requestTime\":${num(started)}}}")
+    c.emit_in(home, .Network, "Network.responseReceivedExtraInfo", "{\"requestId\":\"$name\",\"headers\":${headers_json(w.received)},\"statusCode\":$status,\"blockedCookies\":[],\"resourceIPAddressSpace\":\"Unknown\"$line}")
+}
+
+
+priv fn record_redirect(mut c: Cdp, id: net.ReqId, head: net.Head) {
+    edit(mut c.net.reqs, id.raw, { mut r => r.head = .Some(head.clone()) })
+}
+
+/// Chrome's ordinary network buffers belong to the old document. Drop
+/// complete and partial bodies together; do not report the pending calls
+/// as finished just because another navigation committed.
+priv fn retire_network(mut c:Cdp,p:web.Page,loader:str) {
+    let ids = std.slice.to_vec(c.net.reqs.keys_view())
+    for id in ids {
+        let .Some(rec) = c.net.reqs.get_view(id) else { continue }
+        if rec.loader == loader || (c.net.durable && rec.done) || p.host.network.persistent.contains(id) || c.downloads.any({ d => d.req == id }) { continue }
+        if !rec.done && !rec.failed { request_failed(mut c,id,"net::ERR_ABORTED",true) }
+        if c.net.reqs.remove(id) is .Some(old) {
+            c.net.kept = c.net.kept.saturating_sub(old.body.len())
+        }
+    }
+}
+
+priv fn encoded_size(mut c:Cdp,raw:u64,n:u64) {
+    edit(mut c.net.reqs,raw,{ mut r => r.encoded = .Some(n) })
+}

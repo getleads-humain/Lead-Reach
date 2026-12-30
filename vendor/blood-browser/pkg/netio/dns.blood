@@ -1,0 +1,338 @@
+/// On Unix a nonblocking UDP resolver with a cache reads
+/// `/etc/resolv.conf` and `/etc/hosts` once, asks for A and AAAA together, and tries the next
+/// server when one is slow. Windows uses the system resolver for its hosts file and DNS settings.
+namespace net
+
+priv const DNS_TRY_NS: u64 = 1_500_000_000
+/// After the A answer, how long the AAAA one may take (RFC 8305 §3).
+priv const DNS_GRACE_NS: u64 = 50_000_000
+priv const DNS_MIN_TTL: u64 = 5
+priv const DNS_MAX_TTL: u64 = 600
+priv const DNS_CACHE_MAX: u64 = 4096
+
+pub struct DnsEntry {
+    /// Empty when the name does not exist.
+    pub addrs: Vec<std.sys.IpAddr>
+    pub until_ns: u64
+}
+
+pub struct Lookup {
+    pub host: str
+    /// Names still to try, last first: search-domain forms of a short name.
+    priv names: Vec<str>
+    pub gen: u32
+    priv ids: [u16; 2]
+    priv got: [bool; 2] = [false, false]
+    priv addrs: Vec<std.sys.IpAddr> = []
+    priv ttl: u64 = 600
+    priv missing: bool = false
+    /// At least one A/AAAA reply was a transient resolver error.
+    priv failed: bool = false
+    priv server: u64 = 0
+    priv tries: u64 = 0
+    /// FORMERR asks for one plain-DNS retry of the just-sent server.
+    priv retry_plain: bool = false
+    priv sent_plain: bool = false
+    /// The questions went out over TCP, after an answer too large for UDP.
+    priv stream: bool = false
+    pub deadline_ns: u64 = 0
+}
+
+pub struct Dns {
+    pub servers: Vec<std.sys.SocketAddr> = []
+    priv search: Vec<str> = []
+    priv ndots: u64 = 1
+    priv hosts: Map<str, Vec<std.sys.IpAddr>>
+    priv cache: std.SecureMap<str, DnsEntry>
+}
+
+pub enum DnsAnswer { Known(Vec<std.sys.IpAddr>), Missing, Ask }
+
+pub fn Dns.load(key: std.crypto.SipKey) -> Dns needs { std.sys.Fs } {
+    let d = blank_dns(key)
+    d.prepare()
+    d
+}
+
+priv fn blank_dns(key: std.crypto.SipKey) -> Dns {
+    Dns { hosts: Map.new(), cache: std.SecureMap.with_key(key) }
+}
+
+/// No resolver files are needed for a literal origin, local files, or
+/// inline documents. dns_read_conf installs at least one nameserver.
+pub fn Dns.prepare(mut d: Dns) needs { std.sys.Fs } {
+    if !d.servers.is_empty() { return }
+    dns_read_conf(mut d, std.bytes.to_str(std.sys.Fs.read("/etc/resolv.conf") ?? []) ?? "")
+    dns_read_hosts(mut d, std.bytes.to_str(std.sys.Fs.read("/etc/hosts") ?? []) ?? "")
+}
+
+priv fn dns_words(line: str) -> Vec<str> {
+    let end = line.len()
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '#' || c == ';' { end = i; break }
+    }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..end + 1 {
+        if i == end || line.byte(i) <= ' ' {
+            if i > from { out.push(base.own(line[from..i])) }
+            from = i + 1
+        }
+    }
+    out
+}
+
+priv fn dns_read_conf(mut d: Dns, text: str) {
+    for line in text.lines() {
+        let w = dns_words(line)
+        if w.len() < 2 { continue }
+        if w[0] == "nameserver" && d.servers.len() < 3 {
+            // A zone (`fe80::1%eth0`) is dropped: the socket has no interface to give it.
+            let end = w[1].find("%") ?? w[1].len()
+            let a = base.own(w[1][0..end])
+            if (try std.sys.IpAddr.parse_bytes(a)).ok() is .Some(ip) { d.servers.push(std.sys.SocketAddr.from_ip(ip, 53)) }
+        } else if w[0] == "search" || w[0] == "domain" {
+            d.search.clear()
+            for i in 1..w.len() { if d.search.len() < 6 && w[i] != "." { d.search.push(w[i].clone()) } }
+        } else if w[0] == "options" {
+            for i in 1..w.len() {
+                if w[i].starts_with("ndots:") { d.ndots = std.num.min(std.num.parse_u64(w[i][6..]) ?? 1, 15) }
+            }
+        }
+    }
+    if d.servers.is_empty() { d.servers.push(std.sys.SocketAddr.localhost(53)) }
+}
+
+priv fn dns_read_hosts(mut d: Dns, text: str) {
+    for line in text.lines() {
+        let w = dns_words(line)
+        if w.len() < 2 { continue }
+        let .Some(ip) = (try std.sys.IpAddr.parse_bytes(w[0])).ok() else { continue }
+        for i in 1..w.len() {
+            let name = net.lower(w[i])
+            let old = d.hosts.get_cloned(name) ?? []
+            old.push(ip)
+            d.hosts.insert(move name, move old)
+        }
+    }
+}
+
+/// What is known without asking.
+pub fn Dns.answer(d: Dns, host: str, now_ns: u64) -> DnsAnswer {
+    if host_ip(host) is .Some(ip) { return .Known([ip]) }
+    let name = if host.ends_with(".") { base.own(host[0..host.len() - 1]) } else { host.clone() }
+    if d.hosts.get_view(name) is .Some(v) { return .Known(v.to_owned()) }
+    if name == "localhost" || name.ends_with(".localhost") {
+        return .Known([std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST)])
+    }
+    if name.is_empty() || name.len() > 253 { return .Missing }
+    if d.cache.get_view(host) is .Some(e) {
+        if now_ns < e.until_ns { return if e.addrs.is_empty() { .Missing } else { .Known(e.addrs.clone()) } }
+    }
+    .Ask
+}
+
+/// Winsock getaddrinfo is synchronous and supplies no TTL. Keep results for the minimum
+/// cache interval and leave private-network checks to conn_resolved, as for UDP answers.
+pub fn Dns.system_lookup(mut d: Dns, host: str, now_ns: u64) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } {
+    let addresses = std.sys.Dns.resolve(host) ?? []
+    let addrs: Vec<std.sys.IpAddr> = []
+    for address in addresses {
+        if (try std.sys.IpAddr.parse_bytes(address)).ok() is .Some(ip) { addrs.push(ip) }
+    }
+    d.remember(host, addrs, DNS_MIN_TTL, now_ns)
+    addrs
+}
+
+pub fn Dns.remember(mut d: Dns, host: str, addrs: Vec<std.sys.IpAddr>, ttl_s: u64, now_ns: u64) {
+    if d.cache.len() >= DNS_CACHE_MAX { d.cache.clear() }
+    d.cache.insert(base.own(host), DnsEntry { addrs: addrs.clone(), until_ns: now_ns + ttl_s * 1_000_000_000 })
+}
+
+pub fn Lookup.new(d: Dns, host: str, gen: u32, ids: [u16; 2]) -> Lookup {
+    let names: Vec<str> = []
+    let dots = std.bytes.count_byte(host, '.')
+    if host.ends_with(".") {
+        names.push(base.own(host[0..host.len() - 1]))
+    } else if dots >= d.ndots || d.search.is_empty() {
+        // The name as given first, then with each search domain.
+        if dots == 0 { for i in 0..d.search.len() { names.push("$host.${d.search[d.search.len() - 1 - i]}") } }
+        names.push(host.clone())
+    } else {
+        names.push(host.clone())
+        for i in 0..d.search.len() { names.push("$host.${d.search[d.search.len() - 1 - i]}") }
+    }
+    Lookup { host: host.clone(), names: move names, gen, ids }
+}
+
+/// The two questions for the name being tried, or `None` when there is nothing left to try.
+/// The caller sends each as one datagram to the server returned.
+pub fn Lookup.ask(mut l: Lookup, d: Dns, now_ns: u64) -> Option<(std.sys.SocketAddr, Vec<u8>, Vec<u8>)> {
+    let plain = l.retry_plain
+    l.retry_plain = false
+    l.sent_plain = plain
+    l.stream = false
+    if l.names.is_empty() || d.servers.is_empty() || (!plain && l.tries >= d.servers.len() * 2) { return .None }
+    l.got = [false, false]
+    l.missing = false
+    l.failed = false
+    let index = if plain && l.server > 0 { l.server - 1 } else { l.server }
+    let addr = d.servers[index % d.servers.len()]
+    if !plain { l.server += 1; l.tries += 1 }
+    l.deadline_ns = now_ns + DNS_TRY_NS
+    let name = l.names[l.names.len() - 1].clone()
+    let a = dns_query(name, l.ids[0], 1, !plain)
+    let aaaa = dns_query(name, l.ids[1], 28, !plain)
+    if a.is_empty() { return .None }
+    .Some((addr, move a, move aaaa))
+}
+
+/// Empty when `name` can't be sent.
+priv fn dns_query(name: str, id: u16, kind: u16, edns: bool) -> Vec<u8> {
+    let q: Vec<u8> = []
+    q.push_u16_be(id)
+    q.push_u16_be(0x0100)
+    q.push_u16_be(1)
+    q.push_u16_be(0)
+    q.push_u16_be(0)
+    q.push_u16_be(if edns { 1 } else { 0 })
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 { return [] }
+        q.push_byte(label.len().to_u8())
+        q.push_str(label)
+    }
+    q.push_byte(0)
+    q.push_u16_be(kind)
+    q.push_u16_be(1)
+    if edns {
+        // EDNS(0): we take answers up to 1232 bytes.
+        q.push_byte(0)
+        q.push_u16_be(41)
+        q.push_u16_be(1232)
+        q.push_u32_be(0)
+        q.push_u16_be(0)
+    }
+    q
+}
+
+@derive(Copy, Eq, Show)
+pub enum LookupState { Waiting, Done, NextTry, AskStream }
+
+/// Both questions again for the server just asked, framed for TCP (RFC 7766).
+pub fn Lookup.ask_stream(mut l: Lookup, d: Dns, now_ns: u64) -> Option<(std.sys.SocketAddr, std.bytes.Bytes)> {
+    if l.names.is_empty() || d.servers.is_empty() || l.server == 0 { return .None }
+    l.stream = true
+    l.deadline_ns = now_ns + DNS_TRY_NS
+    let name = l.names[l.names.len() - 1].clone()
+    let out = std.bytes.Bytes.new()
+    for i in 0..2 {
+        let q = dns_query(name, l.ids[i], if i == 0 { 1 } else { 28 }, !l.sent_plain)
+        out.push_u16_be(q.len().to_u16())
+        out.push_bytes(q)
+    }
+    .Some((d.servers[(l.server - 1) % d.servers.len()], move out))
+}
+
+/// Take one message. `Done` once both families answered.
+pub fn Lookup.take(mut l: Lookup, m: [u8], now_ns: u64) -> LookupState {
+    if m.len() < 12 { return .Waiting }
+    let id = std.bytes.load_u16_be(m, 0)
+    let which: u64 = if id == l.ids[0] && !l.got[0] { 0 } else if id == l.ids[1] && !l.got[1] { 1 } else { return .Waiting }
+    let flags = std.bytes.load_u16_be(m, 2)
+    if (flags & 0x8000) == 0 { return .Waiting }
+    let rcode = flags & 15
+    if rcode == 1 && !l.sent_plain && l.addrs.is_empty() {
+        l.retry_plain = true
+        return .NextTry
+    } else if rcode == 3 { l.got[which] = true; l.missing = true }
+    else if rcode == 1 && l.addrs.is_empty() { return .NextTry }
+    else if rcode != 0 {
+        // Wait for the sibling: one family can fail transiently while the
+        // other carries the only usable address for this origin.
+        l.got[which] = true
+        l.failed = true
+    } else {
+        dns_answers(mut l, m)
+        // TC: the answer didn't fit. An address that did is enough; with none, the server has to be asked over TCP.
+        if (flags & 0x0200) != 0 && !l.stream && l.addrs.is_empty() { return .AskStream }
+        l.got[which] = true
+    }
+    if l.got[0] && l.got[1] {
+        if l.failed && l.addrs.is_empty() { return .NextTry }
+        return .Done
+    }
+    if !l.addrs.is_empty() || l.missing { l.deadline_ns = now_ns + DNS_GRACE_NS }
+    .Waiting
+}
+
+/// The time ran out: whether what has arrived will do.
+pub fn Lookup.expired(l: Lookup) -> LookupState {
+    if !l.addrs.is_empty() || (l.missing && (l.got[0] || l.got[1])) { .Done } else { .NextTry }
+}
+
+/// This name has no address. Whether there is another form of it to try.
+pub fn Lookup.next_name(mut l: Lookup, ids: [u16; 2]) -> bool {
+    if l.names.is_empty() { return false }
+    l.names.truncate(l.names.len() - 1)
+    l.tries = 0
+    l.retry_plain = false
+    l.sent_plain = false
+    l.got = [false, false]
+    l.missing = false
+    l.failed = false
+    l.ids = ids
+    !l.names.is_empty()
+}
+
+pub fn Lookup.addrs(l: Lookup) -> Vec<std.sys.IpAddr> { l.addrs.clone() }
+pub fn Lookup.ttl(l: Lookup) -> u64 { std.num.clamp(l.ttl, DNS_MIN_TTL, DNS_MAX_TTL) }
+
+/// Past a name, compressed or not. The message's length when it is malformed.
+priv fn dns_skip_name(m: [u8], from: u64) -> u64 {
+    let at = from
+    while at < m.len() {
+        let n: u64 = m[at].to_u64()
+        if n == 0 { return at + 1 }
+        if n >= 0xc0 { return at + 2 }
+        at += n + 1
+    }
+    m.len()
+}
+
+priv fn dns_answers(mut l: Lookup, m: [u8]) {
+    let questions: u64 = std.bytes.load_u16_be(m, 4).to_u64()
+    let answers: u64 = std.bytes.load_u16_be(m, 6).to_u64()
+    let at: u64 = 12
+    for _ in 0..std.num.min(questions, 4) { at = dns_skip_name(m, at) + 4 }
+    for _ in 0..std.num.min(answers, 256) {
+        at = dns_skip_name(m, at)
+        if at + 10 > m.len() { return }
+        let kind = std.bytes.load_u16_be(m, at)
+        let ttl = std.bytes.load_u32_be(m, at + 4).to_u64()
+        let n: u64 = std.bytes.load_u16_be(m, at + 8).to_u64()
+        at += 10
+        if at + n > m.len() { return }
+        if kind == 1 && n == 4 {
+            l.addrs.push(.V4(std.sys.Ipv4Addr { addr: std.bytes.load_u32_be(m, at) }))
+            l.ttl = std.num.min(l.ttl, ttl)
+        } else if kind == 28 && n == 16 {
+            l.addrs.push(.V6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(m, at), lo: std.bytes.load_u64_be(m, at + 8) }))
+            l.ttl = std.num.min(l.ttl, ttl)
+        }
+        at += n
+    }
+}
+
+/// The order to dial in: families take turns, IPv6 first (RFC 8305 §4).
+pub fn dial_order(addrs: Vec<std.sys.IpAddr>) -> Vec<std.sys.IpAddr> {
+    let v6: Vec<std.sys.IpAddr> = []
+    let v4: Vec<std.sys.IpAddr> = []
+    for a in addrs { if a is .V6(_) { v6.push(a) } else { v4.push(a) } }
+    let out: Vec<std.sys.IpAddr> = []
+    for i in 0..std.num.max(v6.len(), v4.len()) {
+        if i < v6.len() { out.push(v6[i]) }
+        if i < v4.len() { out.push(v4[i]) }
+    }
+    out
+}

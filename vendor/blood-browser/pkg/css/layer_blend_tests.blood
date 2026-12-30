@@ -1,0 +1,16 @@
+namespace css
+
+test "background blend modes cycle across image layers, not masks" {
+    let d = dom.Document.new()
+    let n = d.create_element("div")
+    d.append(d.root, n)
+    d.set_attr(n, base.atom.STYLE, "background-image:url(a),none,url(b);background-blend-mode:multiply,screen;mask-image:url(c)")
+    let e = Engine.new(Media {})
+    let st = e.style_all(mut d)
+    let s = st.pool[st.of_node[n.ix]]
+    assert s.bg_layers.len() == 3 && s.mask_layers.len() == 1
+    assert s.bg_layers[0].blend == 1
+    assert s.bg_layers[1].blend == 2
+    assert s.bg_layers[2].blend == 1
+    assert s.mask_layers[0].blend == 0
+}

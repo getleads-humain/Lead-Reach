@@ -1,0 +1,122 @@
+/// Paths, paint sources and the bitmap everything is drawn on.
+namespace raster
+
+/// Premultiplied RGBA8, tightly packed, top row first.
+pub struct Bitmap { pub w: u32, pub h: u32, pub px: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub enum Verb { Move, Line, Quad, Cubic, Close }
+
+/// `Move` and `Line` use one point, `Quad` two, `Cubic` three, `Close` none.
+pub struct Path { pub verbs: Vec<Verb>, pub pts: Vec<base.Point> }
+
+@derive(Copy, Eq, Show)
+pub enum FillRule { NonZero, EvenOdd }
+
+@derive(Copy, Eq, Show)
+pub enum Cap { Butt, Round, Square }
+
+@derive(Copy, Eq, Show)
+pub enum Join { Miter, Round, Bevel }
+
+pub struct Stroke {
+    pub width: f32 = 1.0
+    pub cap: Cap = .Butt
+    /// Canvas 2D prunes zero-length subpaths before dashing. SVG paints their caps.
+    pub prune_empty: bool = false
+    pub join: Join = .Miter
+    pub miter: f32 = 4.0
+    /// Empty for a solid line. Lengths alternate on, off.
+    pub dash: Vec<f32> = []
+    pub dash_offset: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stop { pub at: f32, pub color: base.Color }
+
+@derive(Copy, Eq, Show)
+pub enum Spread { Pad, Repeat, Reflect }
+
+/// Where a fill gets its colours. Gradient geometry is in the space the path is in, before the
+/// canvas transform.
+pub enum Source {
+    Solid(base.Color)
+    /// `straight` interpolates colours before premultiplying, as canvas 2D and SVG gradients do;
+    /// CSS gradients leave it off. The same for the two below.
+    Linear { from: base.Point, to: base.Point, stops: Vec<Stop>, spread: Spread, straight: bool = false }
+    /// Two-circle gradient; CSS radial gradients have `r0 == 0` and use `map` for ellipses.
+    Radial { c0: base.Point, r0: f32, c1: base.Point, r1: f32, stops: Vec<Stop>, spread: Spread, map: base.Affine, straight: bool = false }
+    /// Angle in radians, clockwise from the top.
+    Conic { center: base.Point, angle: f32, stops: Vec<Stop>, spread: Spread, straight: bool = false }
+}
+
+/// CSS `mix-blend-mode` and canvas `globalCompositeOperation`.
+@derive(Copy, Eq, Show)
+pub enum Blend {
+    SrcOver, SrcIn, SrcOut, SrcAtop, DstOver, DstIn, DstOut, DstAtop, Xor, Copy, Lighter
+    Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight
+    Difference, Exclusion, Hue, Saturation, Color, Luminosity
+}
+
+/// `Smooth` is what `<img>` and CSS backgrounds use: mipmaps when shrinking, bilinear otherwise.
+/// `Linear` never uses mipmaps (canvas `imageSmoothingQuality = "low"`, its default), and `Cubic`
+/// is Mitchell-Netravali when growing (`"high"`).
+@derive(Copy, Eq, Show)
+pub enum Sampling { Nearest, Smooth, Linear, Cubic }
+
+/// 8-bit coverage. `x`, `y` is where its corner goes relative to the origin it was made for.
+pub struct Mask { pub x: i32, pub y: i32, pub w: u32, pub h: u32, pub a: Vec<u8> }
+
+/// Elliptic corner radii, one `Size` per corner.
+@derive(Copy, Eq, Show, Default)
+pub struct Radii { pub tl: base.Size, pub tr: base.Size, pub br: base.Size, pub bl: base.Size }
+
+/// What `Canvas.push_layer` does to the finished layer, in order. Lengths are device pixels.
+@derive(Copy)
+pub enum Filter {
+    Blur { x: f32, y: f32 }
+    /// Rows of R, G, B, A output; columns R, G, B, A and an offset, on straight colours in 0..1.
+    Matrix([f32; 20])
+    /// SVG color matrix applied to linear-light RGB, not encoded sRGB.
+    LinearMatrix([f32; 20])
+    /// The layer over its own blurred, tinted shape.
+    DropShadow { dx: f32, dy: f32, sigma: f32, color: base.Color }
+    Offset { dx: f32, dy: f32 }
+    /// Noise instead of the layer.
+    Noise(Noise)
+}
+
+pub fn Path.new() -> Path { Path { verbs: [], pts: [] } }
+
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) {
+    p.verbs.push(.Move)
+    p.pts.push(base.Point { x, y })
+}
+
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) {
+    p.verbs.push(.Line)
+    p.pts.push(base.Point { x, y })
+}
+
+pub fn Path.quad_to(mut p: Path, cx: f32, cy: f32, x: f32, y: f32) {
+    p.verbs.push(.Quad)
+    p.pts.push(base.Point { x: cx, y: cy })
+    p.pts.push(base.Point { x, y })
+}
+
+pub fn Path.cubic_to(mut p: Path, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+    p.verbs.push(.Cubic)
+    p.pts.push(base.Point { x: ax, y: ay })
+    p.pts.push(base.Point { x: bx, y: by })
+    p.pts.push(base.Point { x, y })
+}
+
+pub fn Path.close(mut p: Path) { p.verbs.push(.Close) }
+
+pub fn Path.rect(mut p: Path, r: base.Rect) {
+    p.move_to(r.x, r.y)
+    p.line_to(r.right(), r.y)
+    p.line_to(r.right(), r.bottom())
+    p.line_to(r.x, r.bottom())
+    p.close()
+}

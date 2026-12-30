@@ -1,0 +1,278 @@
+namespace css
+
+test "tree scopes isolate selectors and bridge host, named slot and part" {
+    let d = dom.Document.new()
+    let h = d.create_element("x-box")
+    d.append(d.root,h)
+    let light = d.create_element("b")
+    d.set_attr(light,base.atom.SLOT,"title")
+    d.append(h,light)
+    let root = d.create_shadow(h,0)
+    let style = d.create_element("style")
+    d.append(root,style)
+    let txt = d.create_text("""
+    :host(x-box) { color: red; width: 10px !important }
+    :host > div { height: 12px }
+    slot { font-size: 30px }
+    slot[name=title]::slotted(b) { padding: 3px }
+    b { color: blue } div { margin: 4px }
+    """)
+    d.append(style,txt)
+    let slot = d.create_element("slot")
+    d.set_attr(slot,base.atom.NAME,"title")
+    d.append(root,slot)
+    let inner = d.create_element("div")
+    let part = d.atoms.intern("part")
+    d.set_attr(inner,part,"item")
+    d.append(root,inner)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("div{display:none} x-box {width:5px!important} x-box::part(item){margin:7px}","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"width") == "10px"
+    assert computed_text(st,light,.None,"color") == "rgb(255, 0, 0)"
+    assert computed_text(st,light,.None,"font-size") == "30px"
+    assert computed_text(st,light,.None,"padding") == "3px"
+    assert computed_text(st,inner,.None,"height") == "12px"
+    assert computed_text(st,inner,.None,"margin") == "7px"
+    assert computed_text(st,inner,.None,"display") == "block"
+    d.set_text(txt,":host{color:teal}")
+    e.restyle(mut d,mut st)
+    assert computed_text(st,inner,.None,"color") == "rgb(0, 128, 128)"
+}
+
+test "implicit scoped declarations, relative lower bound and scope selector" {
+    let d = dom.Document.new()
+    let a = d.create_element("main")
+    let b = d.create_element("section")
+    let c = d.create_element("aside")
+    let style = d.create_element("style")
+    d.append(d.root,a)
+    d.append(a,b)
+    d.append(a,c)
+    d.append(b,style)
+    let e = Engine.new(Media {})
+    let sheet = parse_sheet("""
+      @scope { color: red; }
+      @scope (main) to (> aside) {
+        :scope > section { margin: 3px }
+        aside { margin: 5px }
+      }
+    ""","")
+    sheet.owner = style
+    e.set_sheets([move sheet])
+    let st = e.style_all(mut d)
+    assert computed_text(st,b,.None,"color") == "rgb(255, 0, 0)"
+    assert computed_text(st,b,.None,"margin") == "3px"
+    assert computed_text(st,c,.None,"color") == "rgb(0, 0, 0)"
+    assert computed_text(st,c,.None,"margin") == "0px"
+}
+
+test "forwarded part aliases and container ancestors across shadow boundaries" {
+    let d = dom.Document.new()
+    let h = d.create_element("x-frame")
+    d.append(d.root,h)
+    let root = d.create_shadow(h,0)
+    let inner = d.create_element("x-card")
+    d.append(root,inner)
+    let exports = d.atoms.intern("exportparts")
+    d.set_attr(inner,exports,"icon: glyph, icon: extra")
+    let second = d.create_shadow(inner,0)
+    let item = d.create_element("span")
+    d.append(second,item)
+    let part = d.atoms.intern("part")
+    d.set_attr(item,part,"icon")
+    let local = parse_sheet("@container (width > 200px) { span { padding:2px } }","")
+    local.in_tree(second)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("x-frame { container-type:size; width:300px } x-frame::part(glyph extra) {color:red} ::part(icon){color:blue!important}",""),move local])
+    let st = e.style_all(mut d)
+    assert computed_text(st,item,.None,"color") == "rgb(255, 0, 0)"
+    assert computed_text(st,item,.None,"padding") == "2px"
+}
+
+test "revert-layer reaches shadow rules and default slot display is HTML only" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    let svg = d.create_element_ns(base.atom.SLOT,.Svg)
+    d.append(h,svg)
+    let root = d.create_shadow(h,0)
+    let shadow = parse_sheet(":host { color:green }","")
+    shadow.in_tree(root)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("div{color:red;color:revert-layer}",""),move shadow])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(st,svg,.None,"display") == "inline"
+}
+
+test "host matching crosses a featureless boundary only through a host selector" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    let root = d.create_shadow(h,0)
+    let internal = d.create_element("section")
+    d.append(root,internal)
+    let slot = d.create_element("slot")
+    d.append(root,slot)
+    let text = d.create_text(" ")
+    d.append(h,text)
+    let e = Engine.new(Media {})
+    let sheet = parse_sheet("""
+        :is(div,:host) { color:green }
+        div:host, * :host, :host:not(div) { color:red!important }
+        :host:has(section) > section { margin:2px }
+        :host(:has(section)) > section { margin:5px!important }
+        :is(:host) > slot:has-slotted { display:block }
+        section:not(:host) {padding:3px}
+    ""","")
+    sheet.in_tree(root)
+    e.set_sheets([move sheet])
+    let s = e.style_all(mut d)
+    assert computed_text(s,h,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(s,internal,.None,"margin") == "2px"
+    assert computed_text(s,internal,.None,"padding") == "3px"
+    assert computed_text(s,slot,.None,"display") == "block"
+    d.remove(text)
+    e.restyle(mut d,mut s)
+    assert computed_text(s,slot,.None,"display") == "contents"
+}
+
+test "focus-within follows named assignment and reaches the shadow host" {
+    let d = dom.Document.new()
+    let h = d.create_element("div")
+    d.append(d.root,h)
+    let root = d.create_shadow(h,0)
+    let a = d.create_element("slot")
+    let b = d.create_element("slot")
+    d.set_attr(a,base.atom.NAME,"title")
+    d.append(root,a)
+    d.append(root,b)
+    let input = d.create_element("input")
+    d.append(h,input)
+    d.nodes[input.ix].flags |= dom.F_FOCUS
+    let list = parse_selector(":focus-within")?
+    assert matches(d,b,list) && matches(d,h,list)
+    d.set_attr(input,base.atom.SLOT,"title")
+    assert !matches(d,b,list) && matches(d,a,list) && matches(d,h,list)
+}
+
+test "scope activations retry an enclosing instance and include the root in limit checks" {
+    let d = dom.Document.new()
+    let a = d.create_element("div")
+    let b = d.create_element("div")
+    d.append(d.root,a)
+    d.append(a,b)
+    d.set_attr(a,base.atom.CLASS,"outer")
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("""
+    @scope (div) {
+        div { color:green }
+        :scope.outer > div { margin:2px }
+    }
+    @scope (div) to (:scope) { * { margin:5px!important } }
+    ""","")])
+    let st = e.style_all(mut d)
+    assert computed_text(st,a,.None,"color") == "rgb(0, 0, 0)"
+    assert computed_text(st,b,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(st,b,.None,"margin") == "2px"
+}
+
+test "implicit and host scope roots expose the host only through the scope anchor" {
+    let d = dom.Document.new()
+    let h = d.create_element("x-frame")
+    d.append(d.root,h)
+    let root = d.create_shadow(h,0)
+    let a = d.create_element("div")
+    d.append(root,a)
+    let sh = parse_sheet("""
+    @scope (:host(x-frame)) { :scope { width:20px } :scope > div { margin:3px } }
+    @scope { :scope { color:green } x-frame { height:42px } }
+    ""","")
+    sh.in_tree(root)
+    let e = Engine.new(Media {})
+    e.set_sheets([move sh])
+    let st = e.style_all(mut d)
+    assert computed_text(st,h,.None,"width") == "20px"
+    assert computed_text(st,h,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(st,h,.None,"height") == "auto"
+    assert computed_text(st,a,.None,"margin") == "3px"
+}
+
+test "host parts share the local cascade and have pseudo-element specificity" {
+    let d = dom.Document.new()
+    let h = d.create_element("x-frame")
+    d.append(d.root,h)
+    let root = d.create_shadow(h,0)
+    let n = d.create_element("div")
+    let part = d.atoms.intern("part")
+    d.set_attr(n,part,"handle")
+    d.append(root,n)
+    let sh = parse_sheet("""
+    div[part] {color:red}
+    :host::part(handle) {color:lime; background:red}
+    div[part] {background:green}
+    :host { &::part(handle) {padding:2px} }
+    ""","")
+    sh.in_tree(root)
+    let e = Engine.new(Media {})
+    e.set_sheets([move sh])
+    let st = e.style_all(mut d)
+    assert computed_text(st,n,.None,"color") == "rgb(0, 255, 0)"
+    assert computed_text(st,n,.None,"background-color") == "rgb(0, 128, 0)"
+    assert computed_text(st,n,.None,"padding") == "2px"
+    assert (try parse_selector("::part(a)::part(b)")).is_err()
+    assert (try parse_selector("::part(a,b)")).is_err()
+}
+
+test "nested slots match the projected node in each tree and track flattened emptiness" {
+    let d = dom.Document.new()
+    let h = d.create_element("x-first")
+    d.append(d.root,h)
+    let outer = d.create_shadow(h,0)
+    let inner = d.create_element("x-second")
+    d.append(outer,inner)
+    let first = d.create_element("slot")
+    d.append(inner,first)
+    let root = d.create_shadow(inner,0)
+    let second = d.create_element("slot")
+    d.append(root,second)
+    let sh = parse_sheet("slot:has-slotted {padding:1px} ::slotted(p){color:green} ::slotted(slot){margin:5px}","")
+    sh.in_tree(root)
+    let e = Engine.new(Media {})
+    e.set_sheets([move sh])
+    let st = e.style_all(mut d)
+    assert computed_text(st,second,.None,"padding") == "0px"
+    let n = d.create_element("p")
+    d.append(h,n)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,n,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(st,second,.None,"padding") == "1px"
+    assert computed_text(st,first,.None,"margin") == "0px"
+    d.remove(n)
+    e.restyle(mut d,mut st)
+    assert computed_text(st,second,.None,"padding") == "0px"
+}
+
+test "normal and important shadow part declarations order all forwarding levels" {
+    let d = dom.Document.new()
+    let h = d.create_element("x-frame")
+    d.append(d.root,h)
+    let root = d.create_shadow(h,0)
+    let inner = d.create_element("x-card")
+    d.append(root,inner)
+    let exports = d.atoms.intern("exportparts")
+    d.set_attr(inner,exports,"inside: outside")
+    let second = d.create_shadow(inner,0)
+    let item = d.create_element("span")
+    d.append(second,item)
+    let part = d.atoms.intern("part")
+    d.set_attr(item,part,"inside")
+    let sh = parse_sheet("x-card::part(inside) { color:red; background:green!important }","")
+    sh.in_tree(root)
+    let e = Engine.new(Media {})
+    e.set_sheets([parse_sheet("::part(outside){color:green;background:red!important}",""),move sh])
+    let st = e.style_all(mut d)
+    assert computed_text(st,item,.None,"color") == "rgb(0, 128, 0)"
+    assert computed_text(st,item,.None,"background-color") == "rgb(0, 128, 0)"
+}

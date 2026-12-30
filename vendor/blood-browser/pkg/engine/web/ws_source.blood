@@ -1,0 +1,146 @@
+namespace web
+
+priv const API_SSE: u32 = 0x535345
+pub struct EventSource {
+    pub id: u64 = 0
+    pub state: u16 = 0
+    pub url: str = ""
+    pub origin: str = ""
+    pub credentials: bool = false
+    pub retry: u32 = 3000
+    pub last: str = ""
+    pub pending_id: str = ""
+    pub name: str = ""
+    pub data: str = ""
+    pub line: Vec<u8> = []
+    pub first: bool = true
+    pub cr: bool = false
+}
+pub fn EventSource_url(rt: js.Runtime, this: Handle) -> str { rt.host.slots.event_source.at[this.ix].url.clone() }
+pub fn EventSource_ready_state(rt: js.Runtime, this: Handle) -> u16 { rt.host.slots.event_source.at[this.ix].state }
+pub fn EventSource_with_credentials(rt: js.Runtime, this: Handle) -> bool { rt.host.slots.event_source.at[this.ix].credentials }
+pub fn EventSource_new(mut rt: js.Runtime, raw: str, init: EventSourceInit) -> js.Value fails { js.Throw } {
+    let .Some(url) = rt.host.resolve(raw) else { fail dom_error(mut rt,"SyntaxError","Invalid event stream URL") }
+    let h = add_event_source(mut rt,EventSource { url:url.clone(),credentials:init.with_credentials })
+    let obj = wrap_event_source(mut rt,h)
+    source_connect(mut rt,h)
+    obj
+}
+
+priv fn source_connect(mut rt: js.Runtime, h: Handle) {
+    if EventSource_ready_state(rt,h) != 0 { return }
+    let obj = wrap_event_source(mut rt,h)
+    let token = rt.root(obj).ix
+    let credentials: net.Credentials = if EventSource_with_credentials(rt,h) { .Include } else { .SameOrigin }
+    let last = rt.host.slots.event_source.at[h.ix].last.clone()
+    let req = net.Request { url:strip_fragment(EventSource_url(rt,h)), dest:.Fetch, mode:.Cors, cache:.NoStore,
+        referrer:rt.host.doc.url.clone(),credentials,stream:true,headers:[net.Header { name:"accept",value:"text/event-stream" }] }
+    if !last.is_empty() { req.headers.push(net.Header { name:"last-event-id",value:move last }) }
+    let id = rt.host.fetch(move req,API_SSE,token)
+    rt.host.slots.event_source.at[h.ix].id = id.raw
+}
+pub fn EventSource_close(mut rt: js.Runtime, this: Handle) {
+    if EventSource_ready_state(rt,this) == 2 { return }
+    rt.host.slots.event_source.at[this.ix].state = 2
+    let id = rt.host.slots.event_source.at[this.ix].id
+    if id != 0 { rt.host.io.cancel(net.ReqId { raw:id }) }
+}
+
+priv fn source_end(mut rt: js.Runtime, h: Handle, retry: bool) {
+    rt.host.slots.event_source.at[h.ix].state = if retry { 0 } else { 2 }
+    let target = Ref { cls:CLS_EVENT_SOURCE,ix:h.ix }
+    let _ = fire_event(mut rt,target,"error",false,false,false)
+    if retry && EventSource_ready_state(rt,h) == 0 {
+        let delay = rt.host.slots.event_source.at[h.ix].retry
+        let obj = wrap_event_source(mut rt,h)
+        data_task(mut rt,16,[obj],delay)
+    }
+}
+
+/// A blank line commits the id even if it dispatches no message.
+priv fn source_line(mut s: EventSource) -> Option<(str,str)> {
+    let text = if s.first { fetch_utf8(s.line) } else { std.text.from_utf8_lossy(s.line) }
+    s.first = false
+    s.line.clear()
+    if text.is_empty() {
+        s.last = s.pending_id.clone()
+        let name = std.mem.take(mut s.name)
+        if s.data.is_empty() { return .None }
+        let data = std.mem.take(mut s.data)
+        if name.is_empty() { name = "message" }
+        return .Some((move name,base.own(data[..data.len()-1])))
+    }
+    let colon = text.find(":") ?? text.len()
+    let from = std.num.min(colon+1,text.len())
+    if from < text.len() && text.byte(from) == 32 { from += 1 }
+    let value: view str = text[from..]
+    match text[..colon] {
+        "event" => s.name = base.own(value)
+        "data" => { s.data.push(value); s.data.push("\n") }
+        "id" => { if !value.contains("\0") { s.pending_id = base.own(value) } }
+        "retry" => {
+            if !value.is_empty() {
+                let ms: u32 = 0
+                for i in 0..value.len() {
+                    let c = value.byte(i)
+                    if c < 48 || c > 57 { return .None }
+                    ms = ms.saturating_mul(10).saturating_add(c.to_u32()-48)
+                }
+                s.retry = ms
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn source_bytes_in(mut rt: js.Runtime, h: Handle, b: [u8]) {
+    let i = h.ix
+    for c in b {
+        if EventSource_ready_state(rt,h) != 1 { return }
+        let cr = rt.host.slots.event_source.at[i].cr
+        rt.host.slots.event_source.at[i].cr = c == 13
+        if cr && c == 10 { continue }
+        if c != 10 && c != 13 {
+            rt.host.slots.event_source.at[i].line.push(c)
+            continue
+        }
+        let item = source_line(mut rt.host.slots.event_source.at[i])
+        if item is .Some(pair) {
+            let origin = rt.host.slots.event_source.at[i].origin.clone()
+            let last = rt.host.slots.event_source.at[i].last.clone()
+            let data = rt.str(pair.1)
+            socket_message(mut rt,Ref { cls:CLS_EVENT_SOURCE,ix:i },pair.0,data,move origin,move last)
+        }
+    }
+}
+
+priv fn source_event(mut rt: js.Runtime, h: Handle, move ev: net.Event) {
+    let i = h.ix
+    if EventSource_ready_state(rt,h) == 2 || rt.host.slots.event_source.at[i].id != event_id(ev) { return }
+    let done = ev is .Done
+    match move ev {
+        .Head { head,id } => {
+            if head.status != 200 || head.opaque || mime_essence(header(head,"content-type")) != "text/event-stream" {
+                rt.host.io.cancel(id)
+                source_end(mut rt,h,false)
+                return
+            }
+            rt.host.slots.event_source.at[i].state = 1
+            rt.host.slots.event_source.at[i].origin = fetch_origin(head.url)
+            rt.host.slots.event_source.at[i].first = true
+            rt.host.slots.event_source.at[i].cr = false
+            rt.host.slots.event_source.at[i].line.clear()
+            rt.host.slots.event_source.at[i].name = ""
+            rt.host.slots.event_source.at[i].data = ""
+            rt.host.slots.event_source.at[i].pending_id = rt.host.slots.event_source.at[i].last.clone()
+            let _ = fire_event(mut rt,Ref { cls:CLS_EVENT_SOURCE,ix:i },"open",false,false,false)
+        }
+        .Data { bytes,.. } | .Done { bytes,.. } => {
+            source_bytes_in(mut rt,h,bytes)
+            if done && EventSource_ready_state(rt,h) == 1 { source_end(mut rt,h,true) }
+        }
+        .Failed { kind,.. } => source_end(mut rt,h,kind is .Timeout | .Connect | .Dns)
+        _ => {}
+    }
+}

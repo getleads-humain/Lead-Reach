@@ -1,0 +1,139 @@
+namespace layout
+
+test "quirks discards only UA top margins through first children and budgets the collapsed bottom" {
+    let d = dom.Document.new()
+    d.quirks = .Yes
+    let html = d.create_element("html")
+    let body = d.create_element("body")
+    let nested = d.create_element("div")
+    let first = d.create_element("p")
+    let second = d.create_element("p")
+    d.append(d.root, html)
+    d.append(html, body)
+    d.append(body, nested)
+    d.append(nested, first)
+    d.append(body, second)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("p{height:20px}", "")])
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:400.0,h:300.0 } }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    assert rect(t,first.ix).y == 8.0 && rect(t,second.ix).y == 44.0
+    assert rect(t,body.ix).h == 276.0 && t.page.h == 300.0
+    d.set_attr(first, base.atom.STYLE, "margin-top:30px")
+    s = e.style_all(mut d)
+    t = run(d,s,mut db,Map.new(),o)
+    assert rect(t,first.ix).y == 30.0 && rect(t,body.ix).h == 254.0
+    assert t.page.h == 300.0
+}
+
+test "limited quirks omits the inline image descender without enabling unitless sizes" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let image = element(mut p,root,"img",style(.Inline))
+    p.images.insert(image,Replaced { w:48.0,h:36.0,ratio:48.0 / 36.0 })
+    let t = solve(p)
+    assert rect(t,root).h > 36.0
+    p.doc.quirks = .Limited
+    let limited = solve(p)
+    assert rect(limited,root).h == 36.0
+}
+
+test "quirks fills the root content box and passes percentages through an auto float" {
+    let p = page()
+    p.doc.quirks = .Yes
+    let html = element(mut p,0,"html",sized(300.0,180.0))
+    let body = element(mut p,html,"body",style(.Block))
+    let f = style(.Block)
+    f.float = .Left
+    f.width = px(80.0)
+    let parent = add(mut p,body,move f)
+    let s = style(.Block)
+    s.height = .Len(.Pct(50.0))
+    let child = add(mut p,parent,move s)
+    let t = solve(p)
+    assert rect(t,body).h == 180.0
+    assert rect(t,parent).h == 90.0 && rect(t,child).h == 90.0
+    p.doc.quirks = .Limited
+    let limited = solve(p)
+    assert rect(limited,child).h == 0.0
+}
+
+test "quirks cell height includes padding but middle aligns the actual content" {
+    let p = page()
+    let table = add(mut p,0,style(.Table))
+    let s = style(.TableCell)
+    s.vertical_align = .Middle
+    s.height = px(100.0)
+    s.padding = [css.Len.Px(6.0);4]
+    let cell = add(mut p,table,move s)
+    let half = style(.Block)
+    half.height = .Len(.Pct(50.0))
+    let child = add(mut p,cell,move half)
+    let t = solve(p)
+    assert rect(t,cell).h == 112.0 && rect(t,child).y == 31.0
+    p.doc.quirks = .Yes
+    let q = solve(p)
+    assert rect(q,cell).h == 100.0 && rect(q,child).h == 44.0 && rect(q,child).y == 28.0
+}
+
+test "quirks only discards the UA end margin of a final paragraph in a cell" {
+    let d = dom.Document.new()
+    d.quirks = .Yes
+    let table = d.create_element("table")
+    let row = d.create_element("tr")
+    let cell = d.create_element("td")
+    let wrap = d.create_element("div")
+    let para = d.create_element("p")
+    d.append(d.root,table)
+    d.append(table,row)
+    d.append(row,cell)
+    d.append(cell,wrap)
+    d.append(wrap,para)
+    let e = css.Engine.new(css.Media {})
+    e.set_sheets([css.parse_sheet("td{padding:0}p{height:20px}", "")])
+    let db = fonts.FontDb.new()
+    let o = Options { viewport:base.Size { w:400.0,h:300.0 } }
+    let s = e.style_all(mut d)
+    let t = run(d,s,mut db,Map.new(),o)
+    assert rect(t,cell.ix).h == 20.0
+    d.set_attr(para,base.atom.STYLE,"margin-bottom:17px")
+    s = e.style_all(mut d)
+    t = run(d,s,mut db,Map.new(),o)
+    assert rect(t,cell.ix).h == 37.0
+}
+
+test "quirks auto-width cells keep adjacent images together for min-content" {
+    let p = page()
+    let s = style(.Table)
+    s.width = px(30.0)
+    let table = add(mut p,0,move s)
+    let cell = add(mut p,table,style(.TableCell))
+    for i in 0..2 {
+        let link = add(mut p,cell,style(.Inline))
+        let image = element(mut p,link,"img",style(.Inline))
+        p.images.insert(image,Replaced { w:28.0,h:14.0,ratio:2.0 })
+    }
+    let t = solve(p)
+    assert rect(t,table).w == 30.0
+    p.doc.quirks = .Yes
+    let q = solve(p)
+    assert rect(q,table).w == 56.0 && rect(q,cell).h == 14.0
+}
+
+test "inline margins do not create a font box around a zero-height block in quirks" {
+    let p = page()
+    let root = add(mut p,0,style(.Block))
+    let s = style(.Inline)
+    s.margin[1] = .Len(.Px(8.0))
+    let wrap = add(mut p,root,move s)
+    let block = add(mut p,wrap,sized(40.0,0.0))
+    let t = solve(p)
+    assert rect(t,block).y == 0.0 && rect(t,root).h == 20.0
+    p.doc.quirks = .Yes
+    p.s.pool[p.s.of_node[wrap]].margin[3] = .Len(.Px(8.0))
+    let q = solve(p)
+    assert rect(q,root).h == 0.0
+    assert rect(q,wrap) == base.Rect { x:0.0,y:0.0,w:0.0,h:0.0 }
+}

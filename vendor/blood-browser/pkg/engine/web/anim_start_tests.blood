@@ -1,0 +1,169 @@
+namespace web
+
+test "starting style: source order, specificity, nesting and first appearance" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><style>
+        @starting-style { #b { opacity:.2 } }
+        div { transition:opacity 10s linear }
+        #a { opacity:1; @starting-style { opacity:0 } }
+        #b { opacity:1 }
+        @starting-style { #c { opacity:0 } }
+        </style>
+        <div id=a></div><div id=b></div><div id=c style="display:none"></div>
+        """)
+    assert run(mut rt, "[a,b,c].map(x => x.getAnimations().length).join()") == "1,0,0"
+    assert run(mut rt, "getComputedStyle(a).opacity") == "0"
+    assert run(mut rt, "c.style.display='block'; c.getAnimations().length") == "1"
+    assert run(mut rt, "c.getAnimations()[0].finish(); getComputedStyle(c).opacity") == "1"
+    assert run(mut rt, "c.style.color='blue'; getComputedStyle(c).opacity") == "1"
+}
+
+test "an animation that a frame makes begins with it, and has moved by the next" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><style>
+        @keyframes in { from { margin-left:100px } }
+        div { transition:opacity 1s }
+        .in { animation:in 1s linear }
+        </style><div id=a></div>
+        """)
+    assert run(mut rt, "getComputedStyle(a).marginLeft") == "0px"
+    run_frame(mut rt, [], 100.0)
+    let _ = run(mut rt, "var m, log=[]; requestAnimationFrame(()=>{ a.className='in'; m=a.getAnimations()[0]; m.ready.then(()=>log.push(m.currentTime+m.playState)) }); 1")
+    let due = frame_handles(mut rt.host, rt.host.at, 0x7fff_ffff_ffff_ffff, FRAME_ONLY)
+    run_frame(mut rt, due, 200.0)
+    assert run(mut rt, "[getComputedStyle(a).marginLeft, m.pending, log].join()") == "100px,false,0running"
+    run_frame(mut rt, [], 300.0)
+    assert run(mut rt, "getComputedStyle(a).marginLeft") == "90px"
+    let _ = run(mut rt, "requestAnimationFrame(()=>m.pause()); 1")
+    due = frame_handles(mut rt.host, rt.host.at, 0x7fff_ffff_ffff_ffff, FRAME_ONLY)
+    run_frame(mut rt, due, 400.0)
+    run_frame(mut rt, [], 500.0)
+    assert run(mut rt, "[getComputedStyle(a).marginLeft, m.playState].join()") == "80px,paused"
+}
+
+test "a short animation says that it starts and ends before it says that it finished" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>@keyframes k { from { margin-left:20px } }</style><div id=a></div>")
+    run_frame(mut rt, [], 100.0)
+    let _ = run(mut rt, """
+        var log=[], cancel=l=>{ const x=a.animate({opacity:[0,1]},500); x.oncancel=()=>log.push(l); x.cancel() };
+        requestAnimationFrame(()=>{
+          cancel('old');
+          a.onanimationstart=()=>{ log.push('start'); cancel('new') }; a.onanimationend=()=>log.push('end');
+          a.style.animation='k 1ms'; a.getAnimations()[0].onfinish=()=>log.push('finish') }); 1
+        """)
+    let due = frame_handles(mut rt.host, rt.host.at, 0x7fff_ffff_ffff_ffff, FRAME_ONLY)
+    run_frame(mut rt, due, 200.0)
+    run_frame(mut rt, [], 300.0)
+    assert run(mut rt, "log.join()") == "old,start,end,finish"
+    run_frame(mut rt, [], 400.0)
+    assert run(mut rt, "log.join()") == "old,start,end,finish,new"
+}
+
+test "one that is paused says that it started, and what a listener asks for is heard in that order" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>@keyframes k { from { margin-left:20px } }</style><div id=a></div>")
+    run_frame(mut rt, [], 100.0)
+    let _ = run(mut rt, """
+        var log=[], m, x, add=e=>log.push(e.type);
+        a.onanimationcancel=add; a.onanimationstart=e=>{ add(e); m.finish(); m.cancel() };
+        requestAnimationFrame(()=>{ a.style.animation='k 1s paused'; m=a.getAnimations()[0]; m.onfinish=m.oncancel=add }); 1
+        """)
+    let due = frame_handles(mut rt.host, rt.host.at, 0x7fff_ffff_ffff_ffff, FRAME_ONLY)
+    run_frame(mut rt, due, 200.0)
+    assert motion_due(rt) is .Some(_)
+    run_frame(mut rt, [], 300.0)
+    run_frame(mut rt, [], 400.0)
+    assert run(mut rt, "log.join()") == "animationstart,finish,cancel,animationcancel"
+    let _ = run(mut rt, """
+        log=[]; a.onanimationstart=null; a.style.animation='none'; a.getAnimations(); a.style.animation='k 9s'; m=a.getAnimations()[0]; m.oncancel=add;
+        x=a.animate({opacity:[1,0]},50); x.onfinish=add; x.finished.then(()=>m.cancel()); 1
+        """)
+    run_frame(mut rt, [], 500.0)
+    run_frame(mut rt, [], 600.0)
+    run_frame(mut rt, [], 700.0)
+    assert run(mut rt, "log.join()") == "finish,cancel,animationcancel"
+}
+
+test "a zero-duration CSS animation finishes before its CSS events" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>@keyframes k { from { opacity:0 } }</style><div id=a></div>")
+    run_frame(mut rt, [], 100.0)
+    let _ = run(mut rt, """
+        var log=[], m;
+        a.onanimationstart=()=>log.push('start'); a.onanimationend=()=>log.push('end');
+        requestAnimationFrame(()=>{ a.style.animation='k 0s both'; m=a.getAnimations()[0]; m.onfinish=()=>log.push('finish'); m.finished.then(()=>log.push('promise')) }); 1
+        """)
+    let due = frame_handles(mut rt.host, rt.host.at, 0x7fff_ffff_ffff_ffff, FRAME_ONLY)
+    run_frame(mut rt, due, 200.0)
+    run_frame(mut rt, [], 300.0)
+    assert run(mut rt, "log.join()") == "promise,finish,start,end"
+    // Also when a script starts it between two frames.
+    let _ = run(mut rt, """
+        log=[]; a.style.animation='none'; a.getAnimations(); a.style.animation='k 0s both';
+        m=a.getAnimations()[0]; m.onfinish=()=>log.push('finish'); m.finished.then(()=>log.push('promise')); 1
+        """)
+    run_frame(mut rt, [], 400.0)
+    run_frame(mut rt, [], 500.0)
+    assert run(mut rt, "log.join()") == "promise,finish,start,end"
+}
+
+test "a zero-duration animation keeps a second finish after a ready callback cancels it" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><style>@keyframes k { from { opacity:0 } }</style><div id=a></div>")
+    run_frame(mut rt, [], 100.0)
+    let _ = run(mut rt, """
+        var log=[];
+        a.style.animation='k 0s both';
+        var m=a.getAnimations()[0];
+        m.onfinish=m.oncancel=e=>log.push(e.type);
+        m.ready.then(()=>{ m.cancel(); m.finish() }); 1
+        """)
+    run_frame(mut rt, [], 200.0)
+    run_frame(mut rt, [], 300.0)
+    assert run(mut rt, "log.join()") == "finish,cancel,finish"
+}
+
+test "an animation that is replaced says so before the one in its place starts" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, """
+        <!doctype html><style>
+        @keyframes k { from { margin-left:20px } } @keyframes o { from { margin-left:40px } }
+        #a { transition:margin-left 1s linear }
+        </style><div id=a></div><div id=b></div>
+        """)
+    run_frame(mut rt, [], 100.0)
+    let _ = run(mut rt, """
+        var log={a:[],b:[]};
+        for(const t of ['transitionrun','transitionstart','transitioncancel','animationstart','animationcancel']) document.addEventListener(t,e=>log[e.target.id]?.push(t));
+        var put=(x,y)=>requestAnimationFrame(()=>{ a.style.marginLeft=x; b.style.animation=y }); a.offsetWidth; put('80px','k 1s'); 1
+        """)
+    let due = frame_handles(mut rt.host, rt.host.at, 0x7fff_ffff_ffff_ffff, FRAME_ONLY)
+    run_frame(mut rt, due, 200.0)
+    run_frame(mut rt, [], 300.0)
+    let _ = run(mut rt, "log={a:[],b:[]}; put('0px','o 1s'); 1")
+    due = frame_handles(mut rt.host, rt.host.at, 0x7fff_ffff_ffff_ffff, FRAME_ONLY)
+    run_frame(mut rt, due, 400.0)
+    run_frame(mut rt, [], 500.0)
+    assert run(mut rt, "log.a.join()+' '+log.b.join()") == "transitioncancel,transitionrun,transitionstart animationcancel,animationstart"
+    // One that ends when another starts keeps its place.
+    let _ = run(mut rt, """
+        b.style.cssText='transition:margin-left 100ms linear'; a.style.cssText='transition:none'; a.offsetWidth;
+        a.style.transition='margin-left 1s linear 100ms'; a.offsetWidth; b.offsetWidth; log=[];
+        for(const t of ['transitionstart','transitionend']) document.addEventListener(t,e=>log.push(e.target.id+t));
+        requestAnimationFrame(()=>{ a.style.marginLeft=b.style.marginLeft='80px' }); 1
+        """)
+    due = frame_handles(mut rt.host, rt.host.at, 0x7fff_ffff_ffff_ffff, FRAME_ONLY)
+    run_frame(mut rt, due, 600.0)
+    run_frame(mut rt, [], 750.0)
+    assert run(mut rt, "log.join()") == "btransitionstart,atransitionstart,btransitionend"
+}

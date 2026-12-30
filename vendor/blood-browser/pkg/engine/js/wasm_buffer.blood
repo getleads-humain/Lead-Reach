@@ -1,0 +1,29 @@
+namespace js
+
+/// Nonshared Wasm buffers have a detach key. Slot 3 is never the shared
+/// waiter queue here. Only Memory.grow can detach these fixed-size buffers.
+priv fn wasm_locked(rt: Runtime, b: Value) -> bool {
+    rt.hidden(b,2) != TRUE && rt.hidden(b,3) == FALSE
+}
+
+pub fn wasm_buffer(mut rt: Runtime, n: u64, shared: bool) -> Value fails { Throw } {
+    let p = rt.proto(if shared { P_SHARED_ARRAY_BUFFER } else { P_ARRAY_BUFFER })
+    let b = new_buffer(mut rt,p,n,UNDEFINED,shared)?
+    if !shared { rt.set_hidden(b,3,FALSE) }
+    b
+}
+
+pub fn wasm_grow(mut rt: Runtime, old: Value, add: u64) -> Value fails { Throw } {
+    check_buffer_size(mut rt,add)?
+    let i = rt.hidden(old,0).ix()
+    rt.buffers[i].reserve_u8(add)
+    for _ in 0..add { rt.buffers[i].push(0) }
+    rt.charge(add)
+    rt.buffer_bytes += add
+    if rt.hidden(old,2) == TRUE { return old }
+    let b = wasm_buffer(mut rt,0,false)?
+    let j = rt.hidden(b,0).ix()
+    rt.buffers.swap(i.to_u64(),j.to_u64())
+    detach_buffer(mut rt,old)
+    b
+}

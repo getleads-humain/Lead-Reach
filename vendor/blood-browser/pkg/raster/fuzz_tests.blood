@@ -1,0 +1,75 @@
+namespace raster
+
+/// Mix ordinary subpixels with degenerate, enormous and nonfinite values.
+/// Deterministic for easy replay with either compiler profile.
+@overflow(wrap)
+priv fn fuzz_coord(mut seed: u32) -> f32 {
+    seed = seed * 1664525 + 1013904223
+    match seed >> 27 {
+        0 => std.f32.from_bits(0x7FC00000)
+        1 => std.f32.from_bits(0x7F800000)
+        2 => std.f32.from_bits(0xFF800000)
+        3 => 1.0e30
+        4 => -1.0e12
+        5 => 1.0e12
+        6 => 1.0e-32
+        7 | 8 | 9 => 0.0
+        _ => ((seed >> 8) & 1023).to_f32() / 32.0 - 8.0
+    }
+}
+
+test "fuzz 1024 paths, matrices, masks, images and degenerate strokes" {
+    let seed: u32 = 32768
+    let img = Bitmap { w: 1, h: 1, px: [24, 0, 0, 127] }
+    for i in 0..1024 {
+        let c = Canvas.new(12, 12)
+        let x = fuzz_coord(mut seed)
+        let y = fuzz_coord(mut seed)
+        let u = fuzz_coord(mut seed)
+        let v = fuzz_coord(mut seed)
+        let z = fuzz_coord(mut seed)
+        let m = base.Affine { a: x, b: y, c: u, d: v, e: z, f: y }
+        let p = Path.new()
+        p.move_to(1.0, 2.0)
+        p.line_to(x, y)
+        if i % 2 == 0 { p.quad_to(x, y, u, v) }
+        if i % 3 == 0 { p.cubic_to(1.0, 2.0, u, v, 1.0, 2.0) }
+        p.close()
+        if i % 4 == 0 { c.concat(m) }
+        let stops: Vec<Stop> = [Stop { at: 0.0, color: base.BLACK }, Stop { at: 1.0, color: base.WHITE }]
+        c.fill(p, .EvenOdd, .Solid(base.BLACK), .SrcOver)
+        c.fill(boxed(0.0, 0.0, 10.0, 10.0), .NonZero, .Radial {
+            c0: base.Point { x, y }, r0: u, c1: base.Point { x: u, y: v }, r1: z
+            stops, spread: .Reflect, map: base.IDENTITY
+        }, .SrcOver)
+        c.stroke(p, Stroke { width: z, cap: .Round, dash: [0.0, 3.0], dash_offset: v }, .Solid(base.BLACK), .SrcOver)
+        c.save()
+        c.clip_path(p, .NonZero)
+        c.fill_rect(rect(x, y, u, v), base.WHITE)
+        c.restore()
+        c.image(img, rect(x, y, u, v), rect(0.0, 0.0, 12.0, 12.0), .Smooth, 1.0, .SrcOver)
+        c.fill_pattern(p, .EvenOdd, img, m, true, true, .Cubic, 0.6, .SrcOver)
+        c.draw_mask(mask(p, base.IDENTITY), x.to_i32(), y.to_i32(), base.WHITE)
+        let b = Canvas.finish(move c)
+        assert b.px.len() == 576
+        for j in 0..144 {
+            let at: u64 = j * 4
+            let a = b.px[at + 3]
+            assert b.px[at] <= a && b.px[at + 1] <= a && b.px[at + 2] <= a
+        }
+    }
+}
+
+test "huge surfaces, malformed paths and truncated bitmaps are rejected" {
+    assert Bitmap.new(std.u32.MAX, std.u32.MAX).px.is_empty()
+    let c = Canvas.new(16, 16)
+    let p = Path { verbs: [.Move, .Cubic], pts: [base.Point { x: 1.0, y: 1.0 }] }
+    c.fill(p, .EvenOdd, .Solid(base.BLACK), .SrcOver)
+    c.stroke(p, Stroke {}, .Solid(base.WHITE), .SrcOver)
+    let b = Bitmap { w: std.u32.MAX, h: std.u32.MAX, px: [] }
+    let r = rect(0.0, 0.0, 16.0, 16.0)
+    c.image(b, r, r, .Linear, 1.0, .SrcOver)
+    c.push_layer(1.0, .SrcOver, [.DropShadow { dx: 1.0e30, dy: 1.0e30, sigma: 0.0, color: base.BLACK }])
+    c.pop_layer()
+    assert at(c.pixels(), 0, 0) == (0, 0, 0, 0)
+}

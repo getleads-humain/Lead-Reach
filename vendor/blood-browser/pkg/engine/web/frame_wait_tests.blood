@@ -1,0 +1,67 @@
+namespace web
+
+test "retired subtrees with unfinished loaders do not hold up the image and font wait" {
+    let h = Host.offline()?
+    defer h.close()
+    h.o.scripts = true
+    h.set_content("<iframe srcdoc='<iframe src=&quot;https://example.test/child&quot;></iframe>'></iframe>", "https://example.test/")
+    let owner = h.doc.find(dom.PAGE, base.atom.IFRAME)
+    assert h.documents() == 3 && h.waiting()
+    h.doc.remove(owner)
+    h.after_removal()
+    assert h.view.pending == 0
+    assert !h.waiting()
+    h.view.pending = 1
+    assert h.waiting()
+}
+
+test "an elapsed quiet interval cannot strand a parent's load behind its last child" {
+    for wait in [Wait.NetworkIdle, Wait.NetworkIdle2] {
+        let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+        defer p.close()
+        let _ = p.set_content("""
+            <body><script>
+              var count=0;
+              addEventListener('load',()=>{count++; Promise.resolve().then(()=>count++)})
+            </script>
+            <iframe srcdoc="<iframe></iframe>"></iframe>
+            """, "https://outer.test/")
+        // Simulate an inline frame taking longer than the quiet interval
+        // without sleeping or depending on the machine's speed.
+        p.host.quiet_since = 0
+        p.host.quiet_two_since = 0
+        p.wait(wait,1000)?
+        assert p.host.view.scripts.loaded
+        assert p.evaluate("count")? == "2"
+        p.wait(wait,1000)?
+        assert p.evaluate("count")? == "2"
+    }
+}
+
+test "ready timer and idle work survive a long script without waiting on future alarms" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("""
+        <body><script>
+          var log=[];
+          onload=()=>{
+            setTimeout(()=>log.push("timer"),0);
+            requestIdleCallback(()=>log.push("idle"));
+            setTimeout(()=>log.push("late"),60000);
+          };
+        </script>
+        """, "https://outer.test/")
+    p.host.quiet_since = 0
+    p.wait(.NetworkIdle,500)?
+    assert p.evaluate("log.join()")? == "\"timer,idle\""
+}
+
+test "a continuously renewed idle callback cannot hold the network wait open" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:false })
+    defer p.close()
+    let _ = p.set_content("<script>var n=0;function again(){n++;requestIdleCallback(again)}requestIdleCallback(again)</script>", "https://outer.test/")
+    p.host.quiet_since = 0
+    p.wait(.NetworkIdle,500)?
+    assert p.evaluate("n>0 && n<=16")? == "true"
+    assert !p.host.unsettled
+}

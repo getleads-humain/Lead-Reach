@@ -1,0 +1,97 @@
+/// Loader completions cross into JS only at a page task boundary. A wrapper
+/// (and a promise root) belongs to one realm, never to the shared image cache.
+namespace web
+
+/// The source changed after `decode()` was called.
+priv const ABANDONED: u32 = 0xFFFF_FFFE
+
+/// `image` is `NO_SLOT` while the image has none: before `decide_images`, or as long as a lazy one is out of sight.
+pub struct DecodeWait { pub doc: u32, pub owner: base.NodeId, pub image: u32, pub root: js.Root }
+priv fn decoded_image(h: Host, ix: u32) -> bool {
+    if ix >= h.images.len() || !(h.images[ix].state is .Done) { return false }
+    let .Some(i) = h.pictures.find(h.images[ix].name()) else { return false }
+    match h.pictures.items[i] {
+        .Encoded(e) => e.whole()
+        .Broken => false
+        _ => true
+    }
+}
+
+priv fn finish_decode(mut rt: js.Runtime, p: js.Value, ok: bool) {
+    if ok { rt.resolve(p, js.UNDEFINED) }
+    else {
+        let e = html_error(mut rt, "EncodingError")
+        rt.reject(p, e.v)
+    }
+}
+
+pub fn HTMLImageElement_decode(mut rt: js.Runtime, this: base.NodeId) -> js.Value {
+    let p = rt.new_promise()
+    // Without anybody to load for, or from, asking is the only reason to.
+    if !undecided_image(rt.host, this) && !rt.host.view.images.contains(this.ix) && has_source(rt.host.doc, this) && pictures_wanted(rt.host) {
+        note_image(mut rt.host, this, false)
+        queue_images(mut rt)
+    }
+    let root = rt.root(p)
+    let w = DecodeWait { doc: rt.host.at, owner: this, image: NO_SLOT, root }
+    bind_decode(rt.host, mut w)
+    if decode_result(rt.host, w) is .Some(ok) {
+        rt.unroot(root)
+        finish_decode(mut rt, p, ok)
+    } else { rt.host.html_api.decodes.push(move w) }
+    p
+}
+
+priv fn abandon_decodes(mut h: Host, n: base.NodeId) {
+    let at = h.at
+    for w in mut h.html_api.decodes { if w.doc == at && w.owner == n && w.image == NO_SLOT { w.image = ABANDONED } }
+}
+
+priv fn bind_decode(h: Host, mut w: DecodeWait) {
+    if w.image != NO_SLOT || undecided_image(h, w.owner) { return }
+    if h.view.images.get_view(w.owner.ix) is .Some(pic) { w.image = pic.ix }
+}
+
+/// How `decode()` ended, or `None` while it can't tell.
+priv fn decode_result(h: Host, w: DecodeWait) -> Option<bool> {
+    if w.image == NO_SLOT {
+        if undecided_image(h, w.owner) || pictures_wanted(h) && source_of(h, w.owner).is_some() { return .None }
+        return .Some(false)
+    }
+    if w.image == ABANDONED || !current_image(h, w.owner, w.image) { return .Some(false) }
+    if h.images[w.image].state is .Loading { return .None }
+    .Some(decoded_image(h, w.image))
+}
+
+/// Whether some `decode()` is about a picture that is on its way: not about a lazy one that nobody sees.
+priv fn decode_expected(h: Host) -> bool {
+    for w in h.html_api.decodes { if w.image != NO_SLOT || w.doc == h.at && undecided_image(h, w.owner) { return true } }
+    false
+}
+
+priv fn resource_ready(h: Host) -> bool {
+    for w in h.html_api.decodes {
+        if w.doc != h.at { continue }
+        if w.image == NO_SLOT {
+            if !undecided_image(h, w.owner) && (h.view.images.contains(w.owner.ix) || source_of(h, w.owner).is_none()) { return true }
+        } else if w.image == ABANDONED || !(h.images[w.image].state is .Loading) || !current_image(h, w.owner, w.image) { return true }
+    }
+    false
+}
+priv fn current_image(h: Host, n: base.NodeId, ix: u32) -> bool {
+    h.view.images.get_view(n.ix) is .Some(pic) && pic.ix == ix
+}
+priv fn resource_events(mut rt: js.Runtime) {
+    let waits = std.mem.replace(mut rt.host.html_api.decodes, [])
+    for w in move waits {
+        if w.doc == rt.host.at { bind_decode(rt.host, mut w) }
+        let done: Option<bool> = if w.doc == rt.host.at { decode_result(rt.host, w) } else { .None }
+        let .Some(ok) = done else {
+            rt.host.html_api.decodes.push(move w)
+            continue
+        }
+        let p = rt.rooted(w.root)
+        rt.unroot(w.root)
+        finish_decode(mut rt, p, ok)
+    }
+}

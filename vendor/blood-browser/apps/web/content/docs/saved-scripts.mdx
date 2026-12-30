@@ -1,0 +1,76 @@
+---
+title: Saved scripts
+description: Run a repeatable browser job from a JavaScript file without a model.
+---
+
+In an empty directory, create and run a script in one line:
+
+```sh
+echo 'await page.goto("https://example.com"); return page.markdown();' > read.js && blood-browser run read.js
+```
+
+Expect Markdown about documentation examples. The shell wrote `read.js`.
+[Blood Browser](/docs/install) ran it without Node, a model or a separate
+server. To try it again, run just the part after `&&`.
+
+## Read the shop and open one product
+
+For this example only, start the [demo shop](/docs/guides/shop) with
+Node 24 from the checkout. Use a free loopback port. If you change it,
+also change the URL below.
+
+```sh
+SHOP_PORT=18371 node tests/docs/shop.mjs
+```
+
+In a new private directory, save this as `mint.js`:
+
+```js
+await page.goto('http://127.0.0.1:18371/');
+await page.wait('#shelf.ready');
+const { product } = await page.extract({
+  product: { selector: 'a', attr: 'href', absolute: true }
+});
+if (product !== 'http://127.0.0.1:18371/product/mint') {
+  throw new Error('Expected Mint first');
+}
+await page.goto(product);
+await page.click('#add');
+const units = await page.evaluate(() => document.querySelector('output').textContent);
+await page.screenshot('mint.png');
+return { product, units };
+```
+
+In that directory, run:
+
+```sh
+blood-browser run mint.js --allow-private-networks --download-dir . \
+  --trace > result.json 2> steps.jsonl
+```
+
+Open `result.json`. Look for the product URL and `"units":"1"`.
+Check `mint.png` for the cart count. Stop the shop with Ctrl+C.
+
+The private-network option lets the script reach the local shop. Leave
+it out for public sites. Use a plain PNG filename and give the browser
+a private output directory. Review scripts before running them: even a
+click can place an order. Restrict a script to a comma-separated
+list of tool names with `--tools`. A call outside the list fails.
+
+## Where the JavaScript runs
+
+The file is the body of an async function. Await each [page method](/docs/script-api).
+The script itself has no DOM, Node modules, environment variables or
+filesystem API. The function passed to `page.evaluate` runs in the page.
+It can use `document` but can't capture variables from the script.
+
+Return a string for plain text or an object for JSON. If you omit the
+return value, the last page result becomes the output.
+
+## Find a failed step
+
+Check the exit status before reading the result file. With `--trace`,
+the browser writes one record per tool call to standard error. Check
+`step`, `tool`, `ok` and `ms`. A failure can also write an error message
+there. Inspect the page before retrying an action. Earlier changes
+aren't rolled back.

@@ -1,0 +1,372 @@
+/// Measure and draw from the same shaped runs. Keep the alignment offset and
+/// baseline separate: maxWidth scales the glyphs about the supplied anchor.
+namespace web
+
+priv struct CanvasType {
+    font: str = "10px sans-serif"
+    size: f32 = 10.0
+    query: fonts.Query = fonts.Query { families:["sans-serif"] }
+    lang: str = "inherit"
+    align: CanvasTextAlign = .Start
+    baseline: CanvasTextBaseline = .Alphabetic
+    direction: CanvasDirection = .Inherit
+    letter: str = "0px"
+    word: str = "0px"
+    kern: CanvasFontKerning = .Auto
+    caps: CanvasFontVariantCaps = .Normal
+    stretch: CanvasFontStretch = .Normal
+    rendering: CanvasTextRendering = .Auto
+}
+@derive(Copy)
+priv struct TypeEnv {
+    size: f32 = 16.0
+    root: f32 = 16.0
+    rtl: bool = false
+    color: base.Color = base.BLACK
+}
+
+priv fn cv_env(mut rt: js.Runtime, r: Ref) -> TypeEnv {
+    let env = TypeEnv {}
+    if r.cls != CLS_CANVAS_RENDERING_CONTEXT2_D { env.size = 10.0; return env }
+    let n = rt.host.slots.canvas_rendering_context2_d.at[r.ix].node
+    if !connected(rt.host.doc,n) { env.size = 10.0; return env }
+    rt.host.ensure_style()
+    let st: view css.Styles = rt.host.view.styles
+    let i = css.style_id(st,n,.None)
+    if i < st.pool.len() && st.pool[i].text < st.texts.len() {
+        let t: view css.TextStyle = st.texts[st.pool[i].text]
+        env.size = t.size
+        env.rtl = t.direction is .Rtl
+        env.color = t.color
+    }
+    let root = css.style_id(st,rt.host.doc.next_in(rt.host.doc.root,rt.host.doc.root),.None)
+    if root < st.pool.len() && st.pool[root].text < st.texts.len() { env.root = st.texts[st.pool[root].text].size }
+    env
+}
+
+priv fn cv_stretch(s: CanvasFontStretch) -> f32 {
+    match s {
+        .UltraCondensed => 50.0
+        .ExtraCondensed => 62.5
+        .Condensed => 75.0
+        .SemiCondensed => 87.5
+        .Normal => 100.0
+        .SemiExpanded => 112.5
+        .Expanded => 125.0
+        .ExtraExpanded => 150.0
+        .UltraExpanded => 200.0
+    }
+}
+
+pub fn CanvasTextDrawingStyles_font(rt: js.Runtime, this: Ref) -> str { cv(rt,this).state.text.font.clone() }
+pub fn CanvasTextDrawingStyles_set_font(mut rt: js.Runtime, this: Ref, value: str) {
+    if value.len() > 4096 || value.contains(";") { return }
+    let decls = css.Decls {}
+    if !decls.set("font",value,false) { return }
+    let env = cv_env(mut rt,this)
+    let media = media_of(rt.host.o,rt.host.view.size)
+    let size: f32 = -1.0
+    let query = fonts.Query { families:[] }
+    for field in decls.items {
+        if field.v is .Global(_) | .Raw(_) { return }
+        if field.id == css.prop.FONT_SIZE {
+            if css.canvas_value(field.v,media,env.size,env.root,true) is .Dim { v,.. } { size = v.to_f32() }
+        }
+        if field.id == css.prop.FONT_FAMILY && field.v is .Commas(xs) {
+            for item in xs {
+                match item {
+                    .Ident(s) | .Str(s) => query.families.push(base.own(s))
+                    _ => query.families.push(css.val_text(item))
+                }
+            }
+        }
+    }
+    if size < 0.0 || query.families.is_empty() { return }
+    let style = decls.get("font-style")
+    let weight = decls.get("font-weight")
+    let stretch = CanvasFontStretch.parse(decls.get("font-stretch")) ?? .Normal
+    let caps = CanvasFontVariantCaps.parse(decls.get("font-variant-caps")) ?? .Normal
+    let font = ""
+    if style.starts_with("italic") { query.slant = .Italic; font.push("italic ") }
+    if style.starts_with("oblique") { query.slant = .Oblique; font.push("oblique ") }
+    if caps is .SmallCaps { font.push("small-caps ") }
+    query.weight = if weight == "bold" || weight == "bolder" { 700 } else { (std.num.parse_u64(weight) ?? 400).to_u16() }
+    if query.weight != 400 { font.push(if query.weight == 700 { "bold " } else { "${query.weight} " }) }
+    if !(stretch is .Normal) { font.push(stretch.text()); font.push(" ") }
+    font.push(css.num_text(size.to_f64()))
+    font.push("px ")
+    font.push(decls.get("font-family").replace("\\ "," "))
+    edit_cv(mut rt.host.slots,this) { mut c =>
+        c.state.text.size = size
+        c.state.text.query = query.clone()
+        c.state.text.font = font.clone()
+        c.state.text.caps = caps
+        c.state.text.stretch = stretch
+    }
+}
+
+priv fn cv_spacing(value: str) -> Option<css.Val> {
+    if value.len() > 256 { return .None }
+    let s = css.tokenize(value.trim())
+    let v = css.parse_longhand(s,css.prop.LETTER_SPACING,0,(s.toks.len()-1).to_u32())?
+    if v is .Dim { .. } | .Calc(_) { return .Some(move v) }
+    .None
+}
+
+priv fn cv_space_px(text: str, media: css.Media, em: f32, rem: f32) -> f32 {
+    if text == "0px" { return 0.0 }
+    let .Some(v) = cv_spacing(text) else { return 0.0 }
+    if css.canvas_value(v,media,em,rem,false) is .Dim { v:x,.. } { x.to_f32() } else { 0.0 }
+}
+
+pub fn CanvasTextDrawingStyles_lang(rt: js.Runtime, this: Ref) -> str { cv(rt,this).state.text.lang.clone() }
+pub fn CanvasTextDrawingStyles_set_lang(mut rt: js.Runtime, this: Ref, value: str) {
+    if value.len() <= 256 { edit_cv(mut rt.host.slots,this) { mut c => c.state.text.lang = base.own(value) } }
+}
+pub fn CanvasTextDrawingStyles_letter_spacing(rt: js.Runtime, this: Ref) -> str { cv(rt,this).state.text.letter.clone() }
+pub fn CanvasTextDrawingStyles_set_letter_spacing(mut rt: js.Runtime, this: Ref, value: str) {
+    if cv_spacing(value) is .Some(v) { edit_cv(mut rt.host.slots,this) { mut c => c.state.text.letter = css.val_text(v) } }
+}
+pub fn CanvasTextDrawingStyles_word_spacing(rt: js.Runtime, this: Ref) -> str { cv(rt,this).state.text.word.clone() }
+pub fn CanvasTextDrawingStyles_set_word_spacing(mut rt: js.Runtime, this: Ref, value: str) {
+    if cv_spacing(value) is .Some(v) { edit_cv(mut rt.host.slots,this) { mut c => c.state.text.word = css.val_text(v) } }
+}
+pub fn CanvasTextDrawingStyles_text_align(rt: js.Runtime, this: Ref) -> CanvasTextAlign { cv(rt,this).state.text.align }
+pub fn CanvasTextDrawingStyles_set_text_align(mut rt: js.Runtime, this: Ref, v: CanvasTextAlign) {
+    edit_cv(mut rt.host.slots,this) { mut c => c.state.text.align = v }
+}
+pub fn CanvasTextDrawingStyles_text_baseline(rt: js.Runtime, this: Ref) -> CanvasTextBaseline { cv(rt,this).state.text.baseline }
+pub fn CanvasTextDrawingStyles_set_text_baseline(mut rt: js.Runtime, this: Ref, v: CanvasTextBaseline) {
+    edit_cv(mut rt.host.slots,this) { mut c => c.state.text.baseline = v }
+}
+pub fn CanvasTextDrawingStyles_direction(rt: js.Runtime, this: Ref) -> CanvasDirection { cv(rt,this).state.text.direction }
+pub fn CanvasTextDrawingStyles_set_direction(mut rt: js.Runtime, this: Ref, v: CanvasDirection) {
+    edit_cv(mut rt.host.slots,this) { mut c => c.state.text.direction = v }
+}
+pub fn CanvasTextDrawingStyles_font_kerning(rt: js.Runtime, this: Ref) -> CanvasFontKerning { cv(rt,this).state.text.kern }
+pub fn CanvasTextDrawingStyles_set_font_kerning(mut rt: js.Runtime, this: Ref, v: CanvasFontKerning) {
+    edit_cv(mut rt.host.slots,this) { mut c => c.state.text.kern = v }
+}
+pub fn CanvasTextDrawingStyles_font_variant_caps(rt: js.Runtime, this: Ref) -> CanvasFontVariantCaps { cv(rt,this).state.text.caps }
+pub fn CanvasTextDrawingStyles_set_font_variant_caps(mut rt: js.Runtime, this: Ref, v: CanvasFontVariantCaps) {
+    edit_cv(mut rt.host.slots,this) { mut c => c.state.text.caps = v }
+}
+pub fn CanvasTextDrawingStyles_font_stretch(rt: js.Runtime, this: Ref) -> CanvasFontStretch { cv(rt,this).state.text.stretch }
+pub fn CanvasTextDrawingStyles_set_font_stretch(mut rt: js.Runtime, this: Ref, v: CanvasFontStretch) {
+    edit_cv(mut rt.host.slots,this) { mut c => c.state.text.stretch = v }
+}
+pub fn CanvasTextDrawingStyles_text_rendering(rt: js.Runtime, this: Ref) -> CanvasTextRendering { cv(rt,this).state.text.rendering }
+pub fn CanvasTextDrawingStyles_set_text_rendering(mut rt: js.Runtime, this: Ref, v: CanvasTextRendering) {
+    edit_cv(mut rt.host.slots,this) { mut c => c.state.text.rendering = v }
+}
+
+@derive(Copy)
+pub struct TextMetrics {
+    priv advance: f32 = 0.0
+    priv left: f32 = 0.0
+    priv right: f32 = 0.0
+    priv top: f32 = 0.0
+    priv bottom: f32 = 0.0
+    priv ascent: f32 = 0.0
+    priv descent: f32 = 0.0
+    priv baseline: f32 = 0.0
+    priv em_top: f32 = 0.0
+    priv em_bottom: f32 = 0.0
+    priv hanging: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct LetterRun { start: u64, end: u64, face: fonts.FaceId, rtl: bool }
+
+/// Bidi runs are already in visual order. Reverse only the face spans inside
+/// an RTL run; shaping handles the order within a face.
+priv fn cv_runs(mut db: fonts.FontDb, q: fonts.Query, text: str, rtl: bool) -> Vec<LetterRun> {
+    let levels = fonts.bidi_levels(text,.Some(rtl))
+    let runs = fonts.bidi_line_runs(text,levels,0,text.len(),if rtl { 1 } else { 0 })
+    let spans: Vec<LetterRun> = []
+    for r in runs {
+        let base_ix = spans.len()
+        let at = r.start.to_u64()
+        while at < r.end {
+            let d = std.text.decode_char(text,at)
+            let face = db.select(q,d.c)
+            let next = at + d.len
+            if d.c >= 0x231A || (next < r.end && text.byte(next) >= 128) {
+                let len = fonts.emoji_len(text[at..r.end.to_u64()])
+                if len > 0 {
+                    face = db.emoji_in(face,d.c,q.families,len > d.len,q.slant)
+                    next = at + len
+                }
+            }
+            let n = spans.len()
+            if n > base_ix && spans[n-1].face == face { spans[n-1].end = next }
+            else { spans.push(LetterRun { start:at,end:next,face,rtl:r.is_rtl() }) }
+            at = next
+        }
+        if r.is_rtl() {
+            for j in 0..((spans.len()-base_ix)/2) { spans.swap(base_ix+j,spans.len()-1-j) }
+        }
+    }
+    spans
+}
+priv struct TextShape {
+    strikes: CvStrikes = CvStrikes {}
+    metrics: TextMetrics = TextMetrics {}
+    path: raster.Path = raster.Path.new()
+    x: f32 = 0.0
+}
+
+priv fn cv_shape(mut db: fonts.FontDb, text: str, settings: CanvasType, env: TypeEnv, media: css.Media, bitmaps: bool) -> TextShape {
+    let rtl = settings.direction is .Rtl || (settings.direction is .Inherit && env.rtl)
+    let size = settings.size
+    let query = settings.query.clone()
+    query.stretch = cv_stretch(settings.stretch)
+    let primary = db.primary_face(query,"")
+    let fm = db.metrics(primary,size)
+    let options = fonts.ShapeOptions {
+        size, letter_spacing:cv_space_px(settings.letter,media,size,env.root), word_spacing:cv_space_px(settings.word,media,size,env.root)
+        lang:if settings.lang == "inherit" { "" } else { settings.lang.clone() }
+        kerning:!(settings.kern is .None) && !(settings.rendering is .OptimizeSpeed)
+    }
+    if options.letter_spacing != 0.0 || settings.rendering is .OptimizeSpeed { options.ligatures = false }
+    match settings.caps {
+        .SmallCaps => options.features.push(("smcp",1))
+        .AllSmallCaps => { options.features.push(("smcp",1)); options.features.push(("c2sc",1)) }
+        .PetiteCaps => options.features.push(("pcap",1))
+        .AllPetiteCaps => { options.features.push(("pcap",1)); options.features.push(("c2pc",1)) }
+        .Unicase => options.features.push(("unic",1))
+        .TitlingCaps => options.features.push(("titl",1))
+        .Normal => {}
+    }
+    let width: f32 = 0.0
+    let path = raster.Path.new()
+    let strikes = CvStrikes {}
+    let cache: Map<u64,Option<u32>> = Map.new()
+    let runs = cv_runs(mut db,query,text,rtl)
+    for r in runs {
+        options.rtl = r.rtl
+        let run = db.shape(text[r.start..r.end],r.face,options)
+        let color = bitmaps && run.face != fonts.NO_FACE && db.info(run.face).color
+        for g in run.glyphs {
+            let bitmap = false
+            if color && strikes.placements.len() < 16384 {
+                let key = (run.face.ix.to_u64() << 32) | g.id.to_u64()
+                if cache.len() < 1024 && strikes.encoded != 0 && strikes.remaining != 0 && !cache.contains(key) {
+                    let stamp: Option<u32> = .None
+                    if db.bitmap(run.face,g.id,size) is .Some(b) { stamp = cv_stamp(mut strikes,b,size) }
+                    cache.insert(key,stamp)
+                }
+                if cache.lookup(key) is .Some(.Some(index)) {
+                    cv_place_stamp(mut strikes,index,width+g.dx,-g.dy)
+                    bitmap = true
+                }
+            }
+            if !bitmap && path.pts.len() < 990000 {
+                let p = paint.glyph_shape(mut db,run.face,g.id,run.synth_bold)
+                cv_append(mut path,p,base.Affine { a:size,b:0.0,c:if run.synth_italic { size*0.21256 } else { 0.0 },d:-size,e:width+g.dx,f:-g.dy })
+            }
+            width += g.advance
+        }
+    }
+    let x = match settings.align {
+        .Left => 0.0
+        .Right => -width
+        .Center => -width*0.5
+        .Start => if rtl { -width } else { 0.0 }
+        .End => if rtl { 0.0 } else { -width }
+    }
+    let em_top = if fm.ascent+fm.descent > 0.0 { size*fm.ascent/(fm.ascent+fm.descent) } else { size*0.8 }
+    let em_bottom = size-em_top
+    let y = match settings.baseline {
+        .Top => em_top
+        .Hanging => fm.ascent*0.8
+        .Middle => (em_top-em_bottom)*0.5
+        .Alphabetic => 0.0
+        .Ideographic => -fm.descent
+        .Bottom => -em_bottom
+    }
+    let b = path.bounds()
+    for p in strikes.placements { b = b.union(p.dst) }
+    let metrics = TextMetrics {
+        advance:width,left:-b.x-x,right:b.right()+x,top:-b.y-y,bottom:b.bottom()+y
+        ascent:fm.ascent-y,descent:fm.descent+y,baseline:y,hanging:fm.ascent*0.8-y
+        em_top:em_top-y,em_bottom:em_bottom+y
+    }
+    TextShape { path:move path,metrics:move metrics,x,strikes:move strikes }
+}
+
+priv fn cv_typeset(mut rt: js.Runtime, r: Ref, value: str, bitmaps: bool) -> TextShape {
+    if value.len() > 262144 { return TextShape {} }
+    let text = value.replace("\t"," ").replace("\n"," ").replace("\r"," ").replace("\x0c"," ")
+    let t = cv(rt,r).state.text.clone()
+    let env = cv_env(mut rt,r)
+    let media = media_of(rt.host.o,rt.host.view.size)
+    rt.host.fonts_ready()
+    register_faces(mut rt.host)
+    let out = cv_shape(mut rt.host.db,text,t,env,media,bitmaps)
+    for _i in 0..3 {
+        if !rt.host.load_missing_fonts() { break }
+        out = cv_shape(mut rt.host.db,text,t,env,media,bitmaps)
+    }
+    out
+}
+
+pub fn CanvasText_measure_text(mut rt: js.Runtime, this: Ref, text: str) -> Handle {
+    let result = cv_typeset(mut rt,this,text,true)
+    add_text_metrics(mut rt,move result.metrics)
+}
+
+priv fn cv_text(mut rt: js.Runtime, r: Ref, text: str, x: f64, y: f64, max_width: Option<f64>, stroke: bool) {
+    if !x.is_finite() || !y.is_finite() || text.is_empty() { return }
+    if max_width is .Some(v) && (!v.is_finite() || v <= 0.0) { return }
+    let result = cv_typeset(mut rt,r,text,!stroke)
+    let scale: f32 = 1.0
+    if max_width is .Some(v) && result.metrics.advance > v.to_f32() { scale = v.to_f32()/result.metrics.advance }
+    let m = base.Affine { a:scale, e:x.to_f32()+result.x*scale, f:y.to_f32()+result.metrics.baseline, ..base.IDENTITY }
+    if stroke || result.strikes.placements.is_empty() {
+        cv_draw(mut rt,r,result.path.transformed(m),.NonZero,stroke)
+        return
+    }
+    let space = cv(rt,r).settings.color_space
+    for stamp in mut result.strikes.stamps { cv_convert(mut stamp.image,.Srgb,space) }
+    for p in mut result.strikes.placements {
+        p.dst.x = p.dst.x*scale + m.e
+        p.dst.y += m.f
+        p.dst.w *= scale
+    }
+    cv_draw_ink(mut rt,r,result.path.transformed(m),.NonZero,false,.Some(result.strikes))
+}
+pub fn CanvasText_fill_text(mut rt: js.Runtime, this: Ref, text: str, x: f64, y: f64, max_width: Option<f64>) {
+    cv_text(mut rt,this,text,x,y,max_width,false)
+}
+pub fn CanvasText_stroke_text(mut rt: js.Runtime, this: Ref, text: str, x: f64, y: f64, max_width: Option<f64>) {
+    cv_text(mut rt,this,text,x,y,max_width,true)
+}
+
+pub fn CanvasUserInterface_draw_focus_if_needed(mut rt: js.Runtime, this: Ref, node: base.NodeId) {
+    CanvasUserInterface_draw_focus_if_needed_2(mut rt,this,NO_HANDLE,node)
+}
+pub fn CanvasUserInterface_draw_focus_if_needed_2(mut rt: js.Runtime, this: Ref, path: Handle, node: base.NodeId) {
+    let canvas = rt.host.slots.canvas_rendering_context2_d.at[this.ix].node
+    if rt.host.html_api.focused.lookup(rt.host.at) != .Some(node) || node == canvas || !rt.host.doc.is_inclusive_ancestor(canvas,node) { return }
+    let before = cv(rt,this).state.clone()
+    edit_cv(mut rt.host.slots,this) { mut c =>
+        c.state = Pen {}
+        c.state.line.width = 2.0
+        c.state.stroke.color = base.Color { r:0,g:95,b:204,a:255 }
+    }
+    cv_render_path(mut rt,this,path,.NonZero,true,false)
+    edit_cv(mut rt.host.slots,this) { mut c => c.state = before.clone() }
+}
+pub fn TextMetrics_width(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_metrics.at[this.ix].advance.to_f64() }
+pub fn TextMetrics_actual_bounding_box_left(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_metrics.at[this.ix].left.to_f64() }
+pub fn TextMetrics_actual_bounding_box_right(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_metrics.at[this.ix].right.to_f64() }
+pub fn TextMetrics_actual_bounding_box_ascent(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_metrics.at[this.ix].top.to_f64() }
+pub fn TextMetrics_actual_bounding_box_descent(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_metrics.at[this.ix].bottom.to_f64() }
+pub fn TextMetrics_font_bounding_box_ascent(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_metrics.at[this.ix].ascent.to_f64() }
+pub fn TextMetrics_font_bounding_box_descent(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_metrics.at[this.ix].descent.to_f64() }
+pub fn TextMetrics_em_height_ascent(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_metrics.at[this.ix].em_top.to_f64() }
+pub fn TextMetrics_em_height_descent(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_metrics.at[this.ix].em_bottom.to_f64() }
+pub fn TextMetrics_hanging_baseline(rt: js.Runtime, this: Handle) -> f64 { rt.host.slots.text_metrics.at[this.ix].hanging.to_f64() }
+pub fn TextMetrics_alphabetic_baseline(rt: js.Runtime, this: Handle) -> f64 { -rt.host.slots.text_metrics.at[this.ix].baseline.to_f64() }
+pub fn TextMetrics_ideographic_baseline(rt: js.Runtime, this: Handle) -> f64 { -rt.host.slots.text_metrics.at[this.ix].descent.to_f64() }

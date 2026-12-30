@@ -1,0 +1,38 @@
+/// The console diagnostic must not itself call a user stack getter or
+/// toString. Those can throw or reject more promises while we're reporting.
+namespace js
+
+priv fn brief(mut rt: Runtime, s: Value, limit: u32) -> str {
+    if rt.str_len(s) <= limit { return rt.to_utf8(s) }
+    let part = rt.substring(s, 0, limit)
+    "${rt.to_utf8(part)}…"
+}
+
+pub fn Runtime.rejection_summary(mut rt: Runtime, v: Value) -> str {
+    if v.is_string() { return brief(mut rt, v, 512) }
+    if v.is_symbol() { return rt.key_text(Key { bits: v.bits }) }
+    if !v.is_object() { return rt.to_text(v) ?? "<unprintable rejection>" }
+    let name = stack_data(mut rt, v, js.sym.NAME)
+    let msg = stack_data(mut rt, v, js.sym.MESSAGE)
+    let stack = stack_data(mut rt, v, js.sym.STACK)
+    if !stack.is_string() && rt.class_of(v) == CLASS_ERROR { stack = rt.hidden(v, 0) }
+    let dom_exception = rt.class_of(v) == CLASS_HOST && web.unwrap(rt, v).cls == web.CLS_DOM_EXCEPTION
+    let out = if dom_exception { rt.error_summary(v) }
+        else if name.is_string() { brief(mut rt, name, 96) }
+        else if msg.is_string() || rt.class_of(v) == CLASS_ERROR { "Error" }
+        else { "[object Object]" }
+    if !dom_exception && msg.is_string() && rt.str_len(msg) != 0 {
+        out.push(": ")
+        out.push(brief(mut rt, msg, 512))
+    }
+    if stack.is_string() {
+        let trace = brief(mut rt, stack, 2048)
+        let at = trace.find("\n") ?? trace.len()
+        if at < trace.len() {
+            let end = trace.find_from("\n", at + 1) ?? trace.len()
+            let frame = trace[at + 1..end].trim()
+            if !frame.is_empty() { out.push(" — "); out.push(frame) }
+        }
+    }
+    out
+}

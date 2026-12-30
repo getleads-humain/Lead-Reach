@@ -1,0 +1,13 @@
+namespace web
+
+test "fractional offsets do not change the rounded border box" {
+    let rt = js.Runtime.new()?
+    defer rt.close()
+    lab(mut rt, "<!doctype html><div id=a style='position:absolute;width:11.25px;height:7.75px'></div>")
+    assert run(mut rt, """
+        [0,.25,.5,.75].every(x=>{
+            a.style.top=a.style.left=x+'px';
+            return a.offsetWidth===11 && a.offsetHeight===8
+        })
+        """) == "true"
+}

@@ -1,0 +1,44 @@
+namespace web
+
+test "frame postMessage transfers ports even across an opaque boundary, with graph identity" {
+    let p = input_page("""
+        <iframe sandbox=allow-scripts srcdoc='<script>
+        onmessage=e=>{
+          const p=e.ports[0];
+          if (e.data.port===p && e.ports.length===1 && e.data.buf.byteLength===7)
+            p.onmessage=m=>p.postMessage(m.data+1)
+        }
+        </script>'></iframe>
+        """)?
+    defer p.close()
+    assert p.evaluate("""
+        var ch=new MessageChannel(), b=new ArrayBuffer(7), reply=0;
+        var dest=document.querySelector('iframe').contentWindow;
+        ch.port1.onmessage=e=>reply=e.data;
+        dest.postMessage({port:ch.port2,buf:b},'*',[b,ch.port2]);
+        ch.port1.postMessage(41);
+        reply===0 && b.byteLength===0
+        """)? == "true"
+    p.wait(.Function("reply===42"), 1000)?
+}
+
+test "frame port transfer validates before detaching, can send an unreferenced port back" {
+    let p = input_page("""
+        <iframe srcdoc='<script>
+        onmessage=e=>parent.postMessage(42,"*",[e.ports[0]])
+        </script>'></iframe>
+        """)?
+    defer p.close()
+    assert p.evaluate("""
+        var ch=new MessageChannel(), dest=document.querySelector('iframe').contentWindow, failed=0, reply=0;
+        for (const [data,transfer] of [[ch.port2,[]],[0,[ch.port2,ch.port2]],[()=>0,[ch.port2]]]) {
+          try { dest.postMessage(data,'*',transfer) } catch(e) { if(e.name==='DataCloneError')failed++ }
+        }
+        ch.port1.onmessage=e=>reply=e.data;
+        onmessage=e=>e.ports[0].postMessage(e.data);
+        dest.postMessage(1,{targetOrigin:'*',transfer:[ch.port2]});
+        try { dest.postMessage(null,'*',[ch.port2]) } catch(e) { if(e.name==='DataCloneError')failed++ }
+        failed
+        """)? == "4"
+    p.wait(.Function("reply===42"), 1000)?
+}

@@ -1,0 +1,39 @@
+/// Adapted from Blood pkg/tls/hkdf.blood (MIT, © 2026 Anomaly). See LICENSE.
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// HKDF (RFC 5869) adapters delegating to `std.crypto`, plus the two TLS 1.3 derivations built on
+/// them (RFC 8446 §7.1). Each output fills a caller-supplied slice with zero heap allocations.
+/// Tests: `hkdf_tests.blood` (RFC 5869 §A, RFC 8448 §3).
+namespace webcrypto
+
+/// HKDF-Extract (RFC 5869 §2.2): PRK = HMAC-Hash(salt, IKM). An empty `salt` stands for
+/// `alg.len()` zero bytes (delegates to `std.crypto.hkdf_sha*_extract_into`).
+@inline
+pub fn hkdf_extract(alg: HashAlg, salt: [u8], ikm: [u8], mut prk: [u8]) requires prk.len == alg.len() {
+    match alg {
+        HashAlg.Sha256 => std.crypto.hkdf_sha256_extract_into(salt, ikm, mut prk)
+        HashAlg.Sha384 => std.crypto.hkdf_sha384_extract_into(salt, ikm, mut prk)
+        HashAlg.Sha512 => std.crypto.hkdf_sha512_extract_into(salt, ikm, mut prk)
+    }
+}
+
+/// Traps if the `okm.len <= 255 * alg.len()` precondition were ever bypassed.
+@cold
+priv fn hk_len_ok(ok: bool) requires ok { () }
+
+/// HKDF-Expand (RFC 5869 §2.3): fills `okm`, whose length is L, with
+/// T(1) || T(2) || .., T(i) = HMAC-Hash(PRK, T(i-1) || info || i)
+/// (delegates to `std.crypto.hkdf_sha*_expand_into`).
+@inline
+pub fn hkdf_expand(alg: HashAlg, prk: [u8], info: [u8], mut okm: [u8]) requires okm.len <= 255 * alg.len() {
+    try {
+        match alg {
+            HashAlg.Sha256 => std.crypto.hkdf_sha256_expand_into(prk, info, mut okm)?
+            HashAlg.Sha384 => std.crypto.hkdf_sha384_expand_into(prk, info, mut okm)?
+            HashAlg.Sha512 => std.crypto.hkdf_sha512_expand_into(prk, info, mut okm)?
+        }
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => hk_len_ok(false)
+    }
+}

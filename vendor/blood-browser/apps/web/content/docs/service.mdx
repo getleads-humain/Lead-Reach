@@ -1,0 +1,88 @@
+---
+title: HTTP service
+description: Send one job per HTTP request to a pool of workers.
+---
+
+Use [CDP](/docs/cdp) instead if you need to keep a tab open.
+
+## Start a local service
+
+On a private machine without a token configured:
+
+```sh
+blood-browser serve --port "${BB_PORT:-9222}" --workers 2
+```
+
+Leave it running. If port 9222 is taken, export a different `BB_PORT` in
+both terminals. Use [authentication](/docs/security) on a shared machine.
+
+## Send a page
+
+In another terminal with curl:
+
+```sh
+base="http://127.0.0.1:${BB_PORT:-9222}"
+curl -fsS "$base/ready"
+curl -fsS "$base/v1/markdown" -H 'Content-Type: application/json' \
+  -d '{"html":"<h2>Notes</h2>"}' -o notes.md
+```
+
+Check for `ready` set to true and a heading in `notes.md`. To fetch a site,
+send `url` instead of `html`. File URLs aren't allowed.
+
+For short, non-sensitive inputs, GET also works:
+
+```sh
+curl -fsSG "http://127.0.0.1:${BB_PORT:-9222}/v1/text" \
+  --data-urlencode 'html=<p>Tea &amp; coffee</p>'
+```
+
+Expect `Tea & coffee`. Let curl encode the query; a literal ampersand
+would start another parameter.
+
+## Inspect the response
+
+```sh
+curl -fsS "http://127.0.0.1:${BB_PORT:-9222}/v1/evaluate" \
+  -H 'Content-Type: application/json' \
+  -d '{"html":"<title>Map</title>","script":"document.title","json":true}'
+```
+
+Find `Map` under `data`. By default the service returns native output:
+text, JSON, image or PDF. Ask for `json` or send `Accept: application/json`
+to wrap text in `content`, JSON in `data` and binary in `base64`.
+
+The HTTP status describes the job. The envelope's `status` describes
+the document response. A site's 404 page can render successfully.
+
+## Handle failures in Python
+
+This request deliberately omits the extraction specification.
+
+```python
+import json
+import os
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+port = os.environ.get("BB_PORT", "9222")
+request = Request(
+    f"http://127.0.0.1:{port}/v1/extract",
+    json.dumps({"html": "<p>Tea</p>"}).encode(),
+    {"Content-Type": "application/json"},
+)
+try:
+    with urlopen(request, timeout=5) as response:
+        print(json.load(response))
+except HTTPError as error:
+    details = json.load(error)
+    assert details["request_id"] == error.headers["X-Request-Id"]
+    print(error.code, details["error"]["code"])
+```
+
+Expect `400 bad_request`. Add a [specification](/docs/guides/extraction)
+rather than retrying unchanged. Use `request_id` to find the request in
+the service log. With curl, remove `-f` to see the error body.
+
+See [routes and fields](/docs/http-api), [sessions](/docs/guides/sessions)
+and [errors](/docs/errors). Stop the listener with Ctrl+C.

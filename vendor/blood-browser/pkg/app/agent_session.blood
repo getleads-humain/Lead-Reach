@@ -1,0 +1,224 @@
+namespace app
+
+priv fn agent_forget(mut a:Agent) {
+    a.messages.clear()
+    a.guard = AgentGuard {}
+    a.prefix = ""
+}
+
+priv fn agent_setting(mut a:Agent,key:str,value:str) -> str needs { std.sys.Env } fails { ApiError } {
+    if value.len() > 200 || agent_safe(value) != value { fail bad("Invalid setting") }
+    if value != "" {
+        if key == "provider" && !PROVIDERS.split(" ").contains(agent_provider_name(value)) { fail bad("Use /provider $PROVIDERS") }
+        if key == "search-engine" && !(value is "context.dev" | "context" | "brave" | "tavily" | "web") { fail bad("Use web, context.dev, brave or tavily.") }
+        match key {
+            "provider" => { agent_forget(mut a); a.opts.provider = base.own(value); a.opts.model = ""; a.opts.endpoint = "" }
+            "model" => a.opts.model = base.own(value)
+            "search-engine" => a.opts.search = base.own(value)
+            "effort" => {
+                if !AGENT_EFFORTS.split(" ").contains(value) { fail bad("Use one of: $AGENT_EFFORTS.") }
+                a.opts.effort = base.own(value)
+            }
+            "verbosity" => {
+                if !(value is "quiet" | "normal" | "verbose") { fail bad("Use quiet, normal or verbose.") }
+                a.opts.verbosity = base.own(value)
+            }
+            "stream" => {
+                if !(value is "on" | "off") { fail bad("Use on or off.") }
+                a.opts.stream = base.own(value)
+            }
+            _ => fail bad("Unknown setting")
+        }
+    }
+    if key is "provider" | "model" {
+        if a.opts.no_llm { return "No model: started with --no-llm." }
+        let p = provider_of(a.opts)?
+        let from = if key == "model" { if a.opts.model != "" { "selected" } else if agent_env("BLOOD_BROWSER_MODEL") != "" { "from BLOOD_BROWSER_MODEL" } else { "default" } } else { p.why.clone() }
+        let key_line = if p.key != "" { "key from ${p.env}" } else { "no key" }
+        return if key == "model" { "model: ${p.model} ($from) on ${p.name}" } else { "provider: ${p.name} ($from) at ${p.base}, $key_line. model: ${p.model}" }
+    }
+    let current = match key {
+        "search-engine" => a.opts.search.clone()
+        "effort" => a.opts.effort.clone(), "verbosity" => a.opts.verbosity.clone(), _ => a.opts.stream.clone()
+    }
+    let usual = match key { "search-engine" => "web", "effort" => "default (the model decides)", "verbosity" => "normal", _ => "on" }
+    "$key: ${if current is "" | "default" { usual } else { current }}"
+}
+
+priv fn agent_usage(a:Agent) -> str {
+    "${a.calls} tool calls; ${a.usage_in} input tokens, ${a.usage_out} output tokens${if a.estimated { " (includes estimates)" } else { "" }}"
+}
+
+priv fn agent_help(key:str) -> str fails { ApiError } {
+    if key != "" {
+        let t = tool_named(key) ?? fail bad("Use /help to list available commands.")
+        return "/$key  ${t.description}\n${t.schema()}"
+    }
+    let all:Vec<str> = []
+    for t in browser_tools() { all.push("/${t.name}") }
+    "$AGENT_HELP\n${std.text.join(all," ")}"
+}
+
+priv fn agent_direct(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,name:str,args:std.json.Value,image:str) -> str needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+    // A terminal can't scroll back through megabytes.
+    let r = agent_whole(mut f,mut a,signals,name,args,if a.opts.task == "" && std.sys.Stdio.is_tty(1) { 64000 } else { 8000000 })?
+    if r.failed { fail bad(agent_safe(r.text)) }
+    if r.png != "" {
+        let leaf = if image == "" { "screenshot.png" } else { base.own(image) }
+        let saved = script_image(f,leaf,r.png)
+        if saved.failed { fail bad(saved.text) }
+        return saved.text.clone()
+    }
+    r.text.clone()
+}
+
+priv fn agent_line_run(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher,line:str) -> str needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+    let input = agent_split(line)
+    let name = input.name.clone()
+    let tail = input.tail.clone()
+    match name {
+        "help" => return agent_help(tail)?
+        "usage" => return agent_usage(a)
+        "provider" | "model" | "effort" | "verbosity" | "stream" | "search-engine" => return agent_setting(mut a,name,tail)?
+        "quit" => { f.quit = true; return "" }
+        "clear" => { agent_forget(mut a); return "Conversation cleared. Browser retained." }
+        "reset" => {
+            let next = tool_browser(mut f) ?? fail bad("Cannot open a fresh context.")
+            dispose_context(mut f,a.browser.context)
+            a.browser = move next
+            agent_forget(mut a)
+            a.steps.clear()
+            return "Browser, conversation and recording reset."
+        }
+        "save" => return agent_save(mut f,mut a,signals,tail,false)?
+        "load" => {
+            let path = agent_leaf(f.cfg.tool_policy.downloads,tail)?
+            let source = script_source(path)?
+            return script_run_local(mut f,mut a,signals,source,false)?
+        }
+        "screenshot" if tail != "" && !tail.starts_with("{") && !tail.contains("=") => {
+            return agent_direct(mut f,mut a,signals,name,std.json.Value.parse("{}") ?? .Null,tail)?
+        }
+        _ => {}
+    }
+    let model = !a.opts.no_llm && (try provider_of(a.opts)).is_ok()
+    if name is "" | "login" | "logout" | "accept-cookies" || model && agent_prose(input) {
+        if a.opts.no_llm { fail bad("Plain words need a model, and this session was started with --no-llm. Use /help for the commands.") }
+        return agent_talk(mut f,mut a,signals,input) catch {
+            ApiError { message,.. } => fail bad(agent_safe(tool_mask(message,a.hidden)))
+            std.sys.IoError { .. } => fail bad("Provider I/O error")
+        }
+    }
+    let method = if name == "!" { "evaluate" } else { name.clone() }
+    if tool_named(method).is_none() { fail bad(agent_unknown(name)) }
+    let args = agent_args(name,tail)?
+    agent_direct(mut f,mut a,signals,method,args,"")?
+}
+
+priv fn agent_session(mut f:Front,mut a:Agent,signals:std.sys.SignalWatcher) -> u8 needs { std.tasks.Tasks, std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { ApiError,std.sys.IoError } {
+    agent_restore(mut a)
+    if a.opts.list {
+        let listing = agent_models(a.opts,signals)?
+        std.sys.Stdio.write_out("$listing\n")?
+        return 0
+    }
+    a.recording = true
+    // Find a missing key before opening anything.
+    let work = agent_commands(a.opts.task)
+    if !a.opts.no_llm && work.any({ x => !x.starts_with("/") && !x.starts_with("!") }) { let _ = provider_of(a.opts)? }
+    let person = agent_person(a)
+    if person { agent_hello(a) }
+    if a.opts.url != "" {
+        let url = a.opts.url.clone()
+        let args = agent_args("goto",url)?
+        a.opts.url = j_str(args,"url")
+        // --url is the user's own step. --tools limits what comes after it.
+        let allow = f.cfg.tool_policy.allow.clone()
+        f.cfg.tool_policy.allow.clear()
+        defer { f.cfg.tool_policy.allow = allow.clone() }
+        let went = agent_direct(mut f,mut a,signals,"goto",args,"") catch {
+            ApiError { message,.. } => {
+                if !person || f.quit { fail bad(message) }
+                agent_error(a,message)
+                ""
+            }
+            _ => ?
+        }
+        if person && went != "" { std.sys.Stdio.eprintln(agent_safe(tool_mask(went,a.hidden))) }
+    }
+    if a.opts.task != "" {
+        let answer = ""
+        for line in work { answer = agent_line_run(mut f,mut a,signals,line)? }
+        if a.opts.save != "" {
+            let file = a.opts.save.clone()
+            answer = agent_save(mut f,mut a,signals,file,true)?
+        }
+        if answer != "" { std.sys.Stdio.write_out("${agent_safe(tool_mask(answer,a.hidden))}\n")? }
+        agent_later(mut a)
+        return 0
+    }
+    while !f.quit {
+        let entry = agent_line(mut f,a,signals,"bb> ",true) ?? break
+        if entry.trim() == "" { continue }
+        if a.history.is_empty() || a.history[a.history.len()-1] != entry { a.history.push(entry.clone()) }
+        for line in agent_commands(entry) {
+            a.cancelled = false
+            // An address typed in any command is one the user named.
+            a.guard.asked.push("\n$line\n")
+            let text = agent_line_run(mut f,mut a,signals,line) catch {
+                ApiError { message,.. } => { agent_error(a,message); break }
+                std.sys.IoError { .. } => { agent_error(a,"I/O error"); break }
+            }
+            if text != "" { std.sys.Stdio.write_out("${agent_safe(tool_mask(text,a.hidden))}\n")? }
+            agent_later(mut a)
+            if f.quit { break }
+        }
+        agent_remember(mut a)
+    }
+    0
+}
+
+/// A failed command doesn't end the prompt.
+priv fn agent_error(a:Agent,message:str) needs { std.sys.Stdio } {
+    if a.trace { std.sys.Stdio.eprintln("{\"event\":\"error\",\"message\":\"command failed\"}") }
+    else { std.sys.Stdio.eprintln("Error: ${agent_safe(tool_mask(message,a.hidden))}") }
+}
+
+priv fn agent_hello(a:Agent) needs { std.sys.Host } {
+    if a.opts.verbosity == "quiet" || a.trace { return }
+    let who = "slash commands only (--no-llm)"
+    if !a.opts.no_llm {
+        let p = try provider_of(a.opts)
+        who = if p is .Ok(p) { "${p.model} on ${p.name}" } else { "no model yet: set a key such as ANTHROPIC_API_KEY, or use /provider. Slash commands work now" }
+    }
+    std.sys.Stdio.eprintln("Blood Browser agent, $who.\n/help lists commands, Ctrl+D leaves.")
+}
+
+/// Point at the nearest command for a typing mistake.
+priv fn agent_unknown(name:str) -> str {
+    let best = ""
+    let least:u64 = 3
+    let names = AGENT_COMMANDS.split(" ")
+    for t in browser_tools() { names.push(t.name.clone()) }
+    for x in names {
+        let d = agent_distance(name,x)
+        if d < least { least = d; best = x.clone() }
+    }
+    if best == "" { "Unknown command /${tool_short(name,40)}. Use /help." } else { "Unknown command /${tool_short(name,40)}. Did you mean /$best?" }
+}
+
+priv fn agent_distance(a:str,b:str) -> u64 {
+    if a.len() > 32 { return 99 }
+    let row:Vec<u64> = []
+    for j in 0..b.len()+1 { row.push(j) }
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i+1
+        for j in 0..b.len() {
+            let cost = corner + if a.byte(i) == b.byte(j) { 0u64 } else { 1u64 }
+            corner = row[j+1]
+            row[j+1] = std.num.min(cost,std.num.min(corner,row[j])+1)
+        }
+    }
+    row[b.len()]
+}

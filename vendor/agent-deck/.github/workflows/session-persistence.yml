@@ -1,0 +1,143 @@
+# Session persistence CI gate for v1.5.2.
+#
+# Runs on every PR that touches any file under the v1.5.2 mandate (see
+# CLAUDE.md "Session persistence: mandatory test coverage" section). Three
+# jobs, all required:
+#   1. tests         — go test -run TestPersistence_ -race -count=1
+#   2. verify-script — bash scripts/verify-session-persistence.sh
+#   3. unit-xplat    — go test ./scripts/... on macOS + Linux
+#
+# Either red blocks the PR. Branch protection rules are user-managed and
+# not part of this workflow; the CLAUDE.md mandate instructs reviewers to
+# require all jobs green plus the test output (or CI link) in the PR body.
+#
+# Do NOT modify .github/workflows/release.yml. This workflow is strictly
+# additive.
+
+name: Session persistence
+
+on:
+  pull_request:
+    paths:
+      - 'internal/tmux/**'
+      - 'internal/session/instance*.go'
+      - 'internal/session/userconfig.go'
+      - 'internal/session/storage*.go'
+      - 'cmd/agent-deck/session_cmd.go'
+      - 'cmd/agent-deck/session_lifecycle_cmd.go'
+      - 'cmd/agent-deck/session_restart_all.go'
+      - 'scripts/verify-session-persistence.sh'
+      - 'scripts/verify-session-persistence.d/**'
+      - 'scripts/verify-session-persistence_test.go'
+      - 'internal/session/session_persistence_test.go'
+      - 'CLAUDE.md'
+      - '.github/workflows/session-persistence.yml'
+  workflow_dispatch: {}
+  # Nightly backstop (post-tag CI queue): the PR trigger above stays
+  # path-filtered; this run covers changes that reach this code from
+  # outside those paths.
+  schedule: [{ cron: '10 3 * * *' }]
+
+# Every job here builds or launches the agent-deck binary. Since v1.16.7 a
+# TUI or daemon installs a newer release on its own and restarts in place;
+# a release landing mid-run must never hijack a test (issue #2251). The
+# binary also refuses under go test, CI=true and without a TTY, this is the
+# one switch that covers every spawn in this workflow.
+env:
+  AGENTDECK_SKIP_UPDATE_CHECK: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: TestPersistence_ suite (-race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install tmux and jq
+        run: bash .github/scripts/apt-install.sh tmux jq
+
+      - name: Enable user lingering (systemd user scope)
+        run: loginctl enable-linger "$USER" || true
+
+      - name: go test -run TestPersistence_
+        run: go test -run TestPersistence_ ./internal/session/... -race -count=1
+
+  verify-script:
+    name: scripts/verify-session-persistence.sh
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install tmux and jq
+        run: bash .github/scripts/apt-install.sh tmux jq
+
+      - name: Enable user lingering (systemd user scope)
+        run: loginctl enable-linger "$USER" || true
+
+      - name: Build agent-deck binary
+        run: |
+          go build -o /tmp/agent-deck ./cmd/agent-deck
+          echo "/tmp" >> "$GITHUB_PATH"
+
+      - name: Run verification harness (stub claude)
+        env:
+          AGENT_DECK_VERIFY_USE_STUB: '1'
+        run: bash scripts/verify-session-persistence.sh
+
+  unit-xplat:
+    name: harness unit tests (${{ matrix.os }})
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Ensure jq present
+        # Only jq is needed: the unit tests stub the tmux-calling helper and
+        # never invoke real tmux. (Don't install tmux here — wasted brew time.)
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            command -v jq >/dev/null || brew install jq
+          else
+            command -v jq >/dev/null || bash .github/scripts/apt-install.sh jq
+          fi
+
+      - name: go test ./scripts/...
+        run: go test ./scripts/... -count=1 -v

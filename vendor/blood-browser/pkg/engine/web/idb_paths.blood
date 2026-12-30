@@ -1,0 +1,127 @@
+namespace web
+
+priv fn idb_identifier(path: str) -> bool {
+    if path.is_empty() { return true }
+    let first = true
+    for ch in path.chars() {
+        if ch == '.' {
+            if first { return false }
+            first = true
+            continue
+        }
+        if ch != '_' && ch != '$' {
+            if first && !unorm.id_start(ch) { return false }
+            if !first && ch != 0x200c && ch != 0x200d && !unorm.id_continue(ch) { return false }
+        }
+        first = false
+    }
+    !first
+}
+priv fn idb_validate_path(mut rt: js.Runtime, path: TextOrTextList) fails { js.Throw } {
+    match path {
+        .Text(s) => if !idb_identifier(s) { fail win_error(mut rt, "SyntaxError", "Invalid key path") }
+        .TextList(parts) => {
+            if parts.is_empty() { fail win_error(mut rt, "SyntaxError", "Empty key path") }
+            for s in parts { if !idb_identifier(s) { fail win_error(mut rt, "SyntaxError", "Invalid key path") } }
+        }
+    }
+}
+priv fn path_value(mut rt: js.Runtime, data: js.Value, path: TextOrTextList) -> js.Value fails { js.Throw } {
+    if path is .Text(s) { return idb_field(mut rt, data, s)? }
+    let result = rt.new_array([])
+    if path is .TextList(list) {
+        for s in list {
+            let v = idb_field(mut rt, data, s)?
+            if v.is_undefined() { return js.UNDEFINED }
+            rt.array_push(result, v)
+        }
+    }
+    result
+}
+priv fn inject_key(mut rt: js.Runtime, obj: js.Value, path: str, key: js.Value) fails { js.Throw } {
+    let parts = path.split(".")
+    let at = obj
+    for i in 0..parts.len() {
+        if !at.is_object() { fail win_error(mut rt, "DataError", "Cannot inject key") }
+        let name = rt.key(parts[i])
+        if i+1 == parts.len() { rt.create(at, name, key)?; return }
+        if rt.get_own(at.ix(), name)? is .Some(d) { at = d.value }
+        else {
+            let next = rt.new_object()
+            rt.create(at, name, next)?
+            at = next
+        }
+    }
+}
+priv fn idb_key_copy(mut rt: js.Runtime, key: js.Value) -> js.Value fails { js.Throw } {
+    if js.platform_span(rt, key) is .Some(span) {
+        let bytes = rt.buffers[span.0].slice(span.1, span.1 + span.2)
+        return rt.bytes_object(move bytes, false)?
+    }
+    clone_value(mut rt, key)?
+}
+
+pub struct IDBRecord {
+    priv key: js.Value = js.UNDEFINED
+    priv primary: js.Value = js.UNDEFINED
+    priv value: js.Value = js.UNDEFINED
+}
+pub fn IDBRecord.trace(r: IDBRecord, mut m: Trace) { m.value(r.key); m.value(r.primary); m.value(r.value) }
+pub fn IDBRecord_key(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_record.at[this.ix].key }
+pub fn IDBRecord_primary_key(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_record.at[this.ix].primary }
+pub fn IDBRecord_value(rt: js.Runtime, this: Handle) -> js.Value { rt.host.slots.idb_record.at[this.ix].value }
+
+priv fn idb_read_options(mut rt: js.Runtime, source: js.Value, kind: IdbRead, opts: IDBGetAllOptions) -> Handle fails { js.Throw } {
+    if rt.class_of(opts.query) == js.CLASS_OBJECT { fail win_error(mut rt, "DataError", "Invalid query") }
+    idb_read(mut rt, source, opts.query, kind, opts.count, opts.direction.text())?
+}
+pub fn IDBObjectStore_get_all_records(mut rt: js.Runtime, this: Handle, opts: IDBGetAllOptions) -> Handle fails { js.Throw } {
+    let source = wrap_idb_object_store(mut rt, this)
+    idb_read_options(mut rt, source, .Records, opts)?
+}
+pub fn IDBIndex_get_all_records(mut rt: js.Runtime, this: Handle, opts: IDBGetAllOptions) -> Handle fails { js.Throw } {
+    let source = wrap_idb_index(mut rt, this)
+    idb_read_options(mut rt, source, .Records, opts)?
+}
+
+pub fn IDBObjectStore_set_name(mut rt: js.Runtime, this: Handle, name: str) fails { js.Throw } {
+    let tx = IDBObjectStore_transaction(rt, this)
+    let t = unwrap(rt, tx).ix
+    if rt.host.slots.idb_transaction.at[t].mode != "versionchange" { fail win_error(mut rt, "InvalidStateError", "Upgrade required") }
+    let (db, s) = check_store(mut rt, this, true)?
+    let old = IDBObjectStore_name(rt, this)
+    if old == name { return }
+    if store_names(rt.host.slots.idb_database.at[db]).contains(name) { fail win_error(mut rt, "ConstraintError", "Duplicate store") }
+    rt.host.slots.idb_database.at[db].stores[s].name = base.own(name)
+    for n in mut rt.host.slots.idb_transaction.at[t].names { if n == old { n = base.own(name) } }
+    rt.host.slots.idb_transaction.at[t].names.sort()
+}
+pub fn IDBIndex_set_name(mut rt: js.Runtime, this: Handle, name: str) fails { js.Throw } {
+    let store = IDBIndex_object_store(rt, this)
+    let h = Handle { ix: unwrap(rt, store).ix }
+    let tx = unwrap(rt, IDBObjectStore_transaction(rt, h)).ix
+    if rt.host.slots.idb_transaction.at[tx].mode != "versionchange" { fail win_error(mut rt, "InvalidStateError", "Upgrade required") }
+    let (db, s) = check_store(mut rt, h, true)?
+    let old = IDBIndex_name(rt, this)
+    let pos = NO_SLOT
+    for i in 0..rt.host.slots.idb_database.at[db].stores[s].indexes.len() {
+        let idx: view IdbIndexDef = rt.host.slots.idb_database.at[db].stores[s].indexes[i]
+        if idx.name == old { pos = i.to_u32() }
+        else if idx.name == name { fail win_error(mut rt, "ConstraintError", "Duplicate index") }
+    }
+    if pos == NO_SLOT { fail win_error(mut rt, "InvalidStateError", "Deleted index") }
+    rt.host.slots.idb_database.at[db].stores[s].indexes[pos].name = base.own(name)
+    for idx in mut rt.host.slots.idb_index.at {
+        if idx.store == store && idx.name == old { idx.name = base.own(name) }
+    }
+}
+
+pub fn IDBVersionChangeEvent_new(mut rt: js.Runtime, name: str, init: IDBVersionChangeEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_IDB_VERSION_CHANGE_EVENT, name, init.base)
+    event_field(mut rt, h, "oldVersion", js.Value.uint(init.old_version))
+    let next = if init.new_version is .Some(n) { js.Value.uint(n) } else { js.NULL }
+    event_field(mut rt, h, "newVersion", next)
+    h
+}
+pub fn IDBVersionChangeEvent_old_version(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "oldVersion", js.Value.int(0)) }
+pub fn IDBVersionChangeEvent_new_version(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "newVersion", js.NULL) }

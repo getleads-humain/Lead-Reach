@@ -1,0 +1,218 @@
+namespace css
+
+/// Size containment needs a principal box. An outer SVG participates
+/// in CSS layout as a replaced element, unlike its internal graphics.
+priv fn size_box(d:dom.Document, n:base.NodeId, display:Display) -> bool {
+    if display is .None | .Contents | .Table | .InlineTable | .TableRowGroup | .TableHeaderGroup |
+        .TableFooterGroup | .TableRow | .TableCell | .TableColumnGroup | .TableColumn { return false }
+    let el = d.at(n)
+    if el.ns is .Svg {
+        return el.name == base.atom.SVG && (el.parent.is_none() || !(d.at(el.parent).ns is .Svg))
+    }
+    display != Display.Inline
+}
+
+/// Follow the same parent relation as inheritance, including assigned slots.
+priv fn query_parent(d:dom.Document, n:base.NodeId) -> base.NodeId {
+    let p = d.at(n).parent
+    if p.is_none() { return p }
+    if d.at(p).host.is_some() { return d.at(p).host }
+    if d.at(p).shadow.is_some() {
+        let slot = assigned_slot(d,n)
+        if slot.is_some() { return slot }
+    }
+    p
+}
+
+/// Whether the size of a container can have a part in a style of `n`: container queries and units look
+/// at ancestors only, and a pseudo-element's also at the element itself.
+pub fn Styles.sized_by_container(st:Styles, d:dom.Document, n:base.NodeId, pseudo:Pseudo) -> bool {
+    if st.containers.is_empty() { return false }
+    let at = if pseudo is .None { query_parent(d,n) } else { n }
+    while at.is_some() {
+        if st.containers.contains(at) { return true }
+        at = query_parent(d,at)
+    }
+    false
+}
+
+priv fn container_list(e:Engine, st:Styles, d:dom.Document, n:base.NodeId, text:str) -> bool {
+    if !text.contains(",") { return query_container(e,st,d,n,text) }
+    for q in split_commas(text) { if query_container(e,st,d,n,q) { return true } }
+    false
+}
+
+priv fn query_container(e:Engine, st:Styles, d:dom.Document, n:base.NodeId, text:str) -> bool {
+    let s = tokenize(text)
+    let end = end_of(s)
+    let start:u32 = 0
+    skip_ws(s,mut start,end)
+    if start >= end { return false }
+    let name = ""
+    if s.toks[start].kind is .Ident && tok_kw(s,start) != kw.NOT {
+        name = tok_text(s,start)
+        start += 1
+        skip_ws(s,mut start,end)
+    }
+    if start >= end { return false }
+    let style = false
+    let inline_axis = false
+    let block_axis = false
+    let width = false
+    let height = false
+    let j = start
+    while j < end {
+        if s.toks[j].kind is .Func && tok_kw(s,j) == kw.STYLE {
+            style = true
+            j = skip_one(s,j,end)
+            continue
+        }
+        if s.toks[j].kind is .Ident {
+            let key = to_lower(tok_text(s,j))
+            if key.starts_with("min-") || key.starts_with("max-") { key = base.own(key[4..]) }
+            match key {
+                "width" => width = true
+                "height" => height = true
+                "inline-size" => inline_axis = true
+                "block-size" => block_axis = true
+                "orientation" | "aspect-ratio" => { width = true; height = true }
+                _ => {}
+            }
+        }
+        j += 1
+    }
+    let size = width || height || inline_axis || block_axis
+    if !size && !style { return false }
+    let at = n
+    while at.is_some() {
+        let id = st.of_node[at.ix]
+        if id == NO_STYLE { return false }
+        let b = st.pool[id]
+        let t = st.texts[b.text]
+        let vertical = !(t.writing_mode is .HorizontalTb)
+        let need_both = block_axis || (if vertical { width } else { height })
+        if (!size || b.container_type == 2 || (b.container_type == 1 && !need_both)) &&
+            (name == "" || word_in(long_text(st,id,prop.CONTAINER_NAME),name)) {
+            let m = e.media
+            m.query_em = t.size
+            // cq units in the prelude refer to outer containers. The
+            // viewport for vw/vh remains the document viewport.
+            let up = st.resolved[id].parent
+            if up != NO_STYLE {
+                m.container_width = st.resolved[up].cw
+                m.container_height = st.resolved[up].ch
+            }
+            let root = d.at(d.root).first
+            while root.is_some() && !(d.at(root).kind is .Element) { root = d.at(root).next }
+            let units = Units { media:m, em:t.size.to_f64(), lh:line_px(t).to_f64(), vertical }
+            if root.is_some() && st.of_node[root.ix] != NO_STYLE {
+                let rt = st.texts[st.pool[st.of_node[root.ix]].text]
+                units.rem = rt.size.to_f64()
+                units.rlh = line_px(rt).to_f64()
+            }
+            return container_condition(e,st,d,at,s,start,end,units,false,0) ?? false
+        }
+        at = query_parent(d,at)
+    }
+    false
+}
+
+priv fn container_condition(e:Engine,st:Styles,d:dom.Document,n:base.NodeId,s:Src,start:u32,end:u32,u:Units,style:bool,depth:u32) -> Option<bool> {
+    if depth > 24 { return .None }
+    let a = start
+    skip_ws(s,mut a,end)
+    let z = end_trim(s,a,end)
+    if a >= z { return .None }
+    let i = a
+    while i < z {
+        if s.toks[i].kind is .Colon { break }
+        if s.toks[i].kind is .Ident && tok_kw(s,i) is kw.AND | kw.OR {
+            let left = container_condition(e,st,d,n,s,a,i,u,style,depth+1)
+            let right = container_condition(e,st,d,n,s,i+1,z,u,style,depth+1)
+            return if tok_kw(s,i) == kw.OR { media_or(left,right) } else { media_and(left,right) }
+        }
+        i = skip_one(s,i,z)
+    }
+    if s.toks[a].kind is .Ident && tok_kw(s,a) == kw.NOT {
+        return .Some(!container_condition(e,st,d,n,s,a+1,z,u,style,depth+1)?)
+    }
+    let fn_style = s.toks[a].kind is .Func && tok_kw(s,a) == kw.STYLE
+    if (fn_style || s.toks[a].kind is .LPar) && skip_one(s,a,z) == z {
+        return container_condition(e,st,d,n,s,a+1,inner_end(s,z),u,style || fn_style,depth+1)
+    }
+    let id = st.of_node[n.ix]
+    let owner = st.resolved[id].var_source
+    let src = if owner == NO_STYLE { id } else { owner }
+    let vars = Bindings { st,source:st.resolved[src].var_parent,base:st.resolved[src].vars }
+    let saw = false
+    if !style {
+        let q = span_text(s,a,z).replace("inline-size",if u.vertical { "height" } else { "width" })
+        let inner = q.replace("block-size",if u.vertical { "width" } else { "height" })
+        let value = substitute(d,n,inner,vars,mut saw)?
+        if !st.resolved[id].query_box { return .None }
+        let feature = tokenize(value)
+        let i:u32 = 0
+        let end = end_trim(feature,0,end_of(feature))
+        skip_ws(feature,mut i,end)
+        if i >= end { return .None }
+        let m = u.media
+        m.width = st.resolved[id].cw
+        m.height = st.resolved[id].ch
+        return media_feature(feature,i,end,m,u)
+    }
+    if s.toks[a].kind is .Ident && tok_text(s,a).starts_with("--") {
+        let name = tok_text(s,a)
+        let j = a+1
+        skip_ws(s,mut j,z)
+        if j == z || s.toks[j].kind is .Colon {
+            let .Some(actual) = binding(vars,name) else { return .Some(false) }
+            let value = if j == z { "" } else { substitute(d,n,span_text(s,j+1,z),vars,mut saw)? }
+            for reg in e.registrations {
+                if reg.name != name { continue }
+                if j == z && reg.initial.is_none() { return .Some(true) }
+                let target = if j == z { reg.initial.clone() ?? "" } else { value.clone() }
+                let parsed = typed_custom(reg.syntax,target)?
+                let same = val_text(normalized(parsed,u)) == actual
+                return .Some(if j == z { !same } else { same })
+            }
+            return .Some(j == z || actual == value.trim())
+        }
+    }
+    // Substitute references before parsing range endpoints. Compare values
+    // only when the units reduce to the same canonical dimension.
+    let range = tokenize(substitute(d,n,span_text(s,a,z),vars,mut saw)?)
+    style_range(range,vars,u)
+}
+
+priv fn range_value(s:Src,a:u32,z:u32,vars:Bindings,u:Units) -> Option<(f64,Unit)> {
+    let text = span_text(s,a,z)
+    let v = tokenize(if text.starts_with("--") { if binding(vars,text) is .Some(raw) { base.own(raw) } else { "" } } else { text.clone() })
+    let i:u32 = 0
+    let end = end_of(v)
+    let atom = math_value(v,mut i,end,0,false)?
+    skip_ws(v,mut i,end)
+    if i != end { return .None }
+    calc_const(simplify(convert_calc(atom,u)))
+}
+
+priv fn style_range(s:Src,vars:Bindings,u:Units) -> Option<bool> {
+    let z = end_of(s)
+    let start:u32 = 0
+    let i:u32 = 0
+    let compared = false
+    while i < z {
+        if !(s.toks[i].ch is '<' | '>' | '=') { i = skip_one(s,i,z); continue }
+        let x = range_value(s,start,i,vars,u)?
+        let op = s.toks[i].ch
+        i += 1
+        let equal = i < z && is_delim(s,i,'=')
+        if equal { i += 1 }
+        start = i
+        while i < z && !(s.toks[i].ch is '<' | '>' | '=') { i = skip_one(s,i,z) }
+        let y = range_value(s,start,i,vars,u)?
+        if x.1 != y.1 { return .None }
+        if !((x.0 == y.0 && (equal || op == '=')) || (x.0 < y.0 && op == '<') || (x.0 > y.0 && op == '>')) { return .Some(false) }
+        compared = true
+    }
+    if compared { .Some(true) } else { .None }
+}

@@ -1,0 +1,233 @@
+name: CI stalled notify
+
+# Fork PRs from first-time contributors sit with every workflow at
+# `action_required` until a maintainer clicks "Approve and run". Nothing else
+# surfaces that state; the PR just looks like CI never reported. This workflow
+# listens to the gating workflows, labels the PR `ci:awaiting-approval` while a
+# gating run on the PR's current head is waiting for approval, posts to the
+# conductor's ntfy topic, and clears the label only when no gating
+# run on that head is waiting any more. It never comments on the PR. The label
+# is distinct from `needs-ci`, which means the author still has to green CI.
+#
+# Reconciliation rules (decision logic lives in
+# .github/scripts/ci-stalled-notify.cjs, unit tested by
+# tests/ci/ci-stalled-notify.test.cjs and the `selftest` job below):
+#   - an event whose head sha is not the PR's live head is stale: its own
+#     conclusion is ignored and the decision comes from the live head's runs,
+#     so a delayed completion for an old head cannot clear a real stall;
+#   - the label is removed only when every gating run for the current head
+#     has left action_required, not when any single run completes.
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] reads only run metadata through the API; never checks out, downloads artifacts from or runs code of the triggering run
+    workflows: ["Go tests", "golangci-lint", "CodeQL"]
+    types: [requested, completed]
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ci-stalled-notify.yml'
+      - '.github/scripts/ci-stalled-notify.cjs'
+      - 'tests/ci/ci-stalled-notify.test.cjs'
+      - 'tests/ci/ci-stalled-notify-workflow.test.sh'
+
+# Read-only by default; only the `stalled` job gets the label write it needs.
+# The pull_request `selftest` job runs the repo's own tests and never writes.
+permissions:
+  contents: read
+
+env:
+  STALL_LABEL: ci:awaiting-approval
+  GATING_WORKFLOWS: '["Go tests", "golangci-lint", "CodeQL"]'
+
+jobs:
+  # Runs on PRs that touch this workflow or its logic, so the reconciliation
+  # rules are exercised by CI before they are trusted on workflow_run events.
+  selftest:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Unit test the reconciliation logic
+        run: node --test tests/ci/ci-stalled-notify.test.cjs
+      - name: Check the workflow event wiring
+        run: bash tests/ci/ci-stalled-notify-workflow.test.sh
+
+  stalled:
+    # A run held for "Approve and run" is created already completed with
+    # conclusion action_required and emits only the `requested` event, never
+    # `completed`, so requested events are accepted when they carry that
+    # conclusion; any other requested event is a normal run start. Completed
+    # events still drive label removal. Only runs triggered by pull_request are
+    # reconciled: push and schedule runs have no PR to label.
+    #
+    # Only fork runs are reconciled. GitHub holds a run for approval only when
+    # it comes from a fork, so a run whose head repo is this repo can never be
+    # held or carry the label. Skipping it in this `if` costs no runner. On
+    # landing days every gating run is a same-repo branch, and each completed
+    # event used to queue one notifier job: 25 queued on 28 Nov and 42 on
+    # 22 Nov, which starved the runners the gates themselves need. A fork whose
+    # repo was deleted has no head_repository; it still runs (null != repo).
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name != github.repository &&
+      (github.event.action == 'completed' || github.event.workflow_run.conclusion == 'action_required')
+    # Serialize per PR, never cancel a running job. A fork PR can still emit
+    # several events at once (three gates, re-runs, force-pushes). Per group
+    # GitHub keeps at most one running and one pending job, so a PR costs at
+    # most 2 jobs; a newer arrival replaces the pending one. That is safe
+    # because (a) the surviving event finds its PR by head repo + head branch
+    # (matchesRun), even when its sha was force-pushed away, and reconcile()
+    # always decides from the PR's live head, trusting the trigger's
+    # conclusion only when it ran for that head, so a stale event that
+    # replaces a pending job still reaches the live head's decision, (b) one
+    # job per PR at a time means two jobs cannot race on the label, and (c)
+    # cancel-in-progress is false, so a job is never killed between addLabels
+    # and the ntfy step. The repo is part of the key so forks that reuse a
+    # branch name (e.g. main) never share a queue.
+    permissions:
+      pull-requests: write
+      actions: read
+      contents: read
+    concurrency:
+      group: ci-stalled-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The script is read from the default branch, never from the PR head.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Find PR and reconcile label
+        id: reconcile
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const path = require('path');
+            const { reconcile, matchesRun } = require(path.join(process.env.GITHUB_WORKSPACE, '.github/scripts/ci-stalled-notify.cjs'));
+            const run = context.payload.workflow_run;
+            const label = process.env.STALL_LABEL;
+            const gatingWorkflows = JSON.parse(process.env.GATING_WORKFLOWS);
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            // Prefer the PRs GitHub attached to the run. That list is empty for
+            // fork PRs, which is exactly the case this workflow exists for, so
+            // fall back to the open PRs whose head sha matches the run, or
+            // whose head repo + head branch do (an event for a sha the PR has
+            // force-pushed away must still find the PR).
+            let prs = (run.pull_requests || []).map(p => p.number);
+            if (prs.length === 0) {
+              const open = await github.paginate(github.rest.pulls.list, {
+                owner, repo, state: 'open', per_page: 100,
+              });
+              prs = open.filter(p => matchesRun(p, run)).map(p => p.number);
+            }
+            if (prs.length === 0) {
+              const found = await github.rest.search.issuesAndPullRequests({
+                q: `repo:${owner}/${repo} is:pr is:open sha:${run.head_sha}`,
+                per_page: 5,
+              });
+              prs = found.data.items.map(i => i.number);
+            }
+            if (prs.length === 0) {
+              core.info(`No open PR for ${run.head_sha} (${run.name} #${run.run_number}); nothing to do.`);
+              core.setOutput('notify', 'false');
+              return;
+            }
+
+            // Create the label once with a meaningful description; addLabels
+            // would otherwise create it bare. A failure here only logs.
+            let labelReady = false;
+            async function ensureLabel() {
+              if (labelReady) return;
+              labelReady = true;
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name: label });
+              } catch (err) {
+                if (err.status !== 404) {
+                  core.warning(`Could not look up label ${label}: ${err.message}`);
+                  return;
+                }
+                try {
+                  await github.rest.issues.createLabel({
+                    owner, repo, name: label, color: 'fbca04',
+                    description: 'CI held until a maintainer approves the run',
+                  });
+                } catch (createErr) {
+                  core.warning(`Could not create label ${label}: ${createErr.message}`);
+                }
+              }
+            }
+
+            const notify = [];
+            for (const number of prs) {
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+              if (pr.state !== 'open') continue;
+              const labeled = pr.labels.some(l => l.name === label);
+
+              // Every run for the PR's live head, so one completion cannot
+              // clear the label while another gate is still waiting.
+              const currentHeadRuns = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
+                owner, repo, head_sha: pr.head.sha, per_page: 100,
+              });
+
+              const decision = reconcile({
+                runHeadSha: run.head_sha,
+                runConclusion: run.conclusion,
+                prHeadSha: pr.head.sha,
+                labeled,
+                currentHeadRuns: currentHeadRuns.map(r => ({ name: r.name, head_sha: r.head_sha, conclusion: r.conclusion })),
+                gatingWorkflows,
+              });
+              core.info(`#${number}: ${decision.action} (${decision.reason})`);
+
+              if (decision.action === 'add') {
+                await ensureLabel();
+                await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: [label] });
+                notify.push({
+                  type: 'ci_stalled',
+                  number,
+                  title: pr.title,
+                  url: pr.html_url,
+                  author: pr.user.login,
+                  head_branch: pr.head.ref,
+                  head_sha: pr.head.sha,
+                  workflow: run.name,
+                  run_url: run.html_url,
+                  conclusion: run.conclusion,
+                });
+              } else if (decision.action === 'remove') {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number: number, name: label });
+              }
+            }
+
+            core.setOutput('notify', notify.length > 0 ? 'true' : 'false');
+            // Base64 so the JSON survives the outputs boundary unchanged.
+            core.setOutput('context_b64', Buffer.from(JSON.stringify(notify)).toString('base64'));
+
+      - name: Send to ntfy
+        if: steps.reconcile.outputs.notify == 'true'
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          CONTEXT_B64: ${{ steps.reconcile.outputs.context_b64 }}
+        run: |
+          # Decode the list; one notification per newly labeled PR.
+          CONTEXT=$(echo "$CONTEXT_B64" | base64 -d)
+
+          echo "$CONTEXT" | jq -c '.[]' | while read -r ITEM; do
+            PR_NUM=$(echo "$ITEM" | jq -r '.number')
+            PR_TITLE=$(echo "$ITEM" | jq -r '.title' | tr -d '\r\n')
+
+            curl -s \
+              -H "Title: CI needs approval: #${PR_NUM} ${PR_TITLE}" \
+              -H "Priority: high" \
+              -H "Tags: github,ci,approval" \
+              -d "$ITEM" \
+              "https://ntfy.sh/${NTFY_TOPIC}"
+          done

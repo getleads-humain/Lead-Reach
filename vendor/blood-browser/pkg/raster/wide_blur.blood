@@ -1,0 +1,49 @@
+/// For a broad blur the high frequencies disappear anyway. Average
+/// premultiplied samples first, retaining at least twelve samples per
+/// standard deviation. Preserve the pixel-center mapping on odd extents
+/// by treating the last partial cell as padded with transparent black.
+namespace raster
+
+priv fn reduced_plane(b:Bitmap,k:u32) -> Bitmap {
+    let dst = Bitmap.new((b.w+k-1)/k,(b.h+k-1)/k)
+    let mask:u32 = 0x00ff00ff
+    let shift = (k*k).trailing_zeros()
+    let bias = (k*k/2)*0x00010001
+    for y in 0..dst.h {
+        let y1 = std.num.min(b.h,y*k+k)
+        for x in 0..dst.w {
+            let x1 = std.num.min(b.w,x*k+k)
+            // k <= 16: even a full white tile plus bias fits in
+            // each 16-bit lane without carrying into its neighbor.
+            let rb = bias
+            let ga = bias
+            for j in y*k..y1 {
+                let row = j.to_u64()*b.w.to_u64()
+                for i in x*k..x1 {
+                    let p = std.bytes.load_u32_le(b.px,(row+i.to_u64())*4)
+                    rb += p & mask
+                    ga += (p >> 8) & mask
+                }
+            }
+            let pix = ((rb >> shift) & mask) | (((ga >> shift) & mask) << 8)
+            std.bytes.store_u32_le_slice(mut dst.px,(y.to_u64()*dst.w.to_u64()+x.to_u64())*4,pix)
+        }
+    }
+    move dst
+}
+
+fn wide_blur(mut b:Bitmap,sx:f32,sy:f32) -> bool {
+    if !(sx >= 24.0 && sy >= 24.0) || b.w < 96 || b.h < 96 || b.px.len() < 524288 { return false }
+    let k:u32 = 2
+    while k < 16 && min32(sx,sy) >= 24.0*k.to_f32() { k *= 2 }
+    let sm = reduced_plane(b,k)
+    if sm.w == 0 { return false }
+    let factor = k.to_f32()
+    blur_bytes(mut sm.px,sm.w.to_u64(),sm.h.to_u64(),4,min32(682.0,sx)/factor,min32(682.0,sy)/factor)
+    let src = base.Rect { x:0.0,y:0.0,w:sm.w.to_f32(),h:sm.h.to_f32() }
+    let dst = base.Rect { x:0.0,y:0.0,w:src.w*factor,h:src.h*factor }
+    let c = Canvas.over(std.mem.replace(mut b,no_image()))
+    c.image(sm,src,dst,.Smooth,1.0,.Copy)
+    b = c.finish()
+    true
+}

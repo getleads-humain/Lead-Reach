@@ -1,0 +1,33 @@
+namespace web
+
+/// The offsets are Chrome's, for a window of 800 by 600.
+test "focus centres a field that's out of sight, reveals one that's cut off, and leaves one in view" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { scripts:true, visuals:true, width:800.0, height:600.0 })
+    defer p.close()
+    let _ = p.set_content("<!doctype html><body style='margin:0'>", "https://focus.test/")
+    p.wait(.Load, 2000)?
+    assert p.evaluate("""
+        (()=>{const o=[],T=n=>'<div style="height:'+n+'px"></div>',I='<input id=a style="display:block;height:30px;margin:0;border:0;padding:0">';
+        const go=(top,from=0,opt)=>{document.body.innerHTML=T(top)+I+T(2000);scrollTo(0,from);a.focus(opt);o.push(scrollY)};
+        go(2000);go(2000,3000);go(580);go(100);go(2000,0,{preventScroll:true});
+        document.body.innerHTML=T(2000)+'<div id=s style="height:100px;overflow:auto">'+T(500)+I+T(500)+'</div>'+T(2000);a.focus();o.push(s.scrollTop,scrollY);return o.join()})()
+        """)? == "\"1715,1715,10,0,0,465,1750\""
+}
+
+test "textarea scroll size follows the live value, wrapping and padding" {
+    let p = input_page("<form id=f><textarea rows=1 id=t style='box-sizing:border-box;width:90px;padding:2px 3px 4px;border:1px solid;font:16px/20px monospace'>One&#10;Two</textarea></form>")?
+    defer p.close()
+    assert p.evaluate("t.scrollHeight")? == "46"
+    assert p.evaluate("t.value='a\\nb\\n';t.scrollHeight")? == "66"
+    assert p.evaluate("t.scrollTop=500;t.scrollTop")? == "40"
+    assert p.evaluate("t.value='a';t.scrollHeight===26&&t.scrollTop===0")? == "true"
+    assert p.evaluate("t.value='Hello world hello world';t.scrollHeight>26")? == "true"
+    assert p.evaluate("t.wrap='off';t.scrollHeight===26&&t.scrollWidth>t.clientWidth")? == "true"
+    assert p.evaluate("t.value='';t.placeholder='a\\nb\\nc\\n';t.scrollHeight===66&&t.scrollWidth===t.clientWidth")? == "true"
+    assert p.evaluate("f.reset();t.scrollHeight")? == "46"
+    assert p.evaluate("t.style.height='90px';t.scrollHeight")? == "88"
+    assert p.evaluate("t.style.boxSizing='content-box';t.scrollHeight")? == "96"
+    assert p.evaluate("t.style.height='0px';t.scrollHeight")? == "46"
+    assert p.evaluate("t.style.zoom='2';t.scrollHeight")? == "46"
+    assert p.evaluate("t.style.display='none';t.scrollHeight")? == "0"
+}

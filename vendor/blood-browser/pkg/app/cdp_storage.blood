@@ -1,0 +1,178 @@
+/// Cookies and `localStorage`, which the pages of a browser context share through the front process.
+namespace app
+
+priv fn load_storage(mut p: web.Page, origin: str, items: std.json.Value) {
+    let all: Vec<(str, str)> = []
+    for k in j_keys(items) { all.push((k.clone(), j_str(items, k))) }
+    p.host.set_local_storage(origin, all)
+}
+
+
+priv fn storage_change_frame(origin: str, key: Option<str>, old: Option<str>, value: Option<str>, url: str, notify: bool = true) -> str {
+    let key_json = if key is .Some(v) { q(v) } else { "null" }
+    let old_json = if old is .Some(v) { q(v) } else { "null" }
+    let value_json = if value is .Some(v) { q(v) } else { "null" }
+    "{\"op\":\"storage_change\",\"origin\":${q(origin)},\"key\":$key_json,\"old\":$old_json,\"value\":$value_json,\"url\":${q(url)},\"notify\":$notify}"
+}
+
+priv fn storage_change_value(v: std.json.Value) -> Option<str> { if v.is_null() { .None } else { .Some(v.as_str() ?? "") } }
+
+/// Give every page the merged jar in context order, including the sender.
+priv fn share_cookies(mut f: Front, ctx: u64) needs { std.sys.Poll, Sys } {
+    let msg = "{\"op\":\"cookies\",\"list\":${f.contexts[ctx].cookies}}"
+    let id = f.contexts[ctx].id.clone()
+    for i in 0..f.targets.len() {
+        if (f.targets[i].fd >= 0 || f.targets[i].waiting) && f.targets[i].ctx == id { to_page(mut f, i, FRAME_CTL, 0, msg) }
+    }
+}
+
+priv fn jar_of(f: Front, ctx: u64) -> Vec<net.Cookie> {
+    cookies_of(std.json.Value.parse(f.contexts[ctx].cookies) ?? .Null)
+}
+
+priv fn storage_command(mut f: Front, s: u32, method: str, params: std.json.Value) -> str
+    needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { CdpError } {
+    match method {
+        "Storage.getCookies" | "Network.getAllCookies" => {
+            let c = context_of(f, s, params)?
+            "{\"cookies\":${f.contexts[c].cookies}}"
+        }
+        "Network.getCookies" => {
+            let c = context_of(f, s, params)?
+            let urls: Vec<str> = []
+            let given = j_at(params, "urls")
+            for i in 0..given.len() { if given.at_view(i) is .Some(u) { urls.push(u.as_str() ?? "") } }
+            let target = f.sessions[s].target
+            let top = if target < f.targets.len() { f.targets[target].url.clone() } else { "" }
+            if !given.is_array() { urls.push(top.clone()) }
+            let all = jar_of(f, c)
+            all.retain { x => urls.any({ u => cookie_applies(x,u,top) }) }
+            "{\"cookies\":${cookies_json(all)}}"
+        }
+        "Storage.setCookies" | "Network.setCookies" | "Network.setCookie" => {
+            let c = context_of(f, s, params)?
+            let all = jar_of(f, c)
+            let unix = std.sys.Clock.wall().ns / 1_000_000_000
+            let single = method == "Network.setCookie"
+            let list = if single { params.clone() } else { j_at(params, "cookies") }
+            for i in 0..(if single { 1 } else { list.len() }) {
+                let one = if single { list.clone() } else if list.at_view(i) is .Some(x) { x.to_owned() } else { continue }
+                // Without an address of its own, a cookie belongs to the page that sets it.
+                if !j_has(one, "url") && !j_has(one, "domain") && !(f.sessions[s].kind is .Browser) {
+                    let o = std.json.object()
+                    o.push("url", .Str(f.targets[f.sessions[s].target].url.clone()))
+                    for k in ["name", "value", "path", "secure", "httpOnly", "sameSite", "expires", "partitionKey", "sourceScheme"] { if j_has(one, k) { o.push(k, j_at(one, k)) } }
+                    one = std.json.ObjectBuilder.finish(move o)
+                }
+                let ck = cookie_of(one)?
+                // Refused as from a page, without a word.
+                if ck.same_site == "None" && !ck.secure { continue }
+                put_cookie(mut all, move ck, unix)
+            }
+            f.contexts[c].cookies = cookies_json(all)
+            share_cookies(mut f, c)
+            if single { "{\"success\":true}" } else { "{}" }
+        }
+        "Storage.clearCookies" | "Network.clearBrowserCookies" => {
+            let c = context_of(f, s, params)?
+            f.contexts[c].cookies = "[]"
+            share_cookies(mut f, c)
+            "{}"
+        }
+        "Network.deleteCookies" => {
+            let c = context_of(f, s, params)?
+            let name = j_str(params, "name")
+            let url = j_str(params, "url")
+            let domain = j_str(params, "domain")
+            let path = j_str(params, "path")
+            if url == "" && domain == "" { fail cdp_params("At least one of the url and domain needs to be specified") }
+            if domain.starts_with(".") { domain = base.own(domain[1..]) }
+            let all = jar_of(f, c)
+            let site = cookie_partition_param(params)?
+            let ancestor = j_bool(j_at(params,"partitionKey"),"hasCrossSiteAncestor",false)
+            all.retain { x => x.partition != site || x.cross_site_ancestor != ancestor || x.name != name || (path != "" && x.path != path) || !(if domain != "" { x.domain == domain } else { cookie_applies(x,url,site,ancestor) }) }
+            f.contexts[c].cookies = cookies_json(all)
+            share_cookies(mut f, c)
+            "{}"
+        }
+        _ => fail CdpError { code: E_METHOD, message: "'$method' wasn't found" }
+    }
+}
+
+priv fn database_frame(item: web.DatabaseImage) -> str {
+    "{\"op\":\"database\",\"origin\":${q(item.origin)},\"name\":${q(item.name)},\"body\":${q(item.body)}}"
+}
+
+priv fn database_image(v: std.json.Value) -> web.DatabaseImage {
+    web.DatabaseImage { origin: j_str(v, "origin"), name: j_str(v, "name"), body: j_str(v, "body") }
+}
+
+priv fn publish_databases(mut c: Cdp, mut p: web.Page) {
+    publish_dirty(mut c, mut p.host.tools.databases)
+}
+
+priv fn publish_dirty(mut c: Cdp, mut images: Vec<web.DatabaseImage>) {
+    for item in mut images {
+        if !item.dirty { continue }
+        c.tell_front(database_frame(item))
+        item.dirty = false
+    }
+    images.retain { v => !v.body.is_empty() }
+}
+
+/// Sent before the first navigation. Keep the per-origin contents opaque
+/// to the front process, which only shares them with the same context.
+priv fn send_databases(mut f: Front, ctx: u64, t: u64) needs { std.sys.Poll, Sys } {
+    for i in 0..f.contexts[ctx].databases.len() {
+        let msg = database_frame(f.contexts[ctx].databases[i])
+        control(mut f, t, msg)
+    }
+}
+
+priv fn share_database(mut f: Front, ctx: u64, from: u64, v: std.json.Value) needs { std.sys.Poll, Sys } {
+    if !web.replace_image(mut f.contexts[ctx].databases, database_image(v)) { return }
+    let msg = v.encode()
+    for i in 0..f.targets.len() {
+        if i != from && f.targets[i].live && f.targets[i].ctx == f.contexts[ctx].id { control(mut f, i, msg) }
+    }
+}
+
+/// Publish before replying to evaluate: a restore target may be closed
+/// as soon as the caller gets its promise result.
+priv fn publish_storage(mut c: Cdp, mut p: web.Page) {
+    for note in p.host.take_storage_mutations() {
+        if note.remove_first { c.tell_front(storage_change_frame(note.origin,note.key.clone(),.None,.None,note.url)) }
+        c.tell_front(storage_change_frame(note.origin,note.key.clone(),.None,note.value.clone(),note.url))
+    }
+}
+
+priv fn storage_items_json(items: Map<str,str>) -> str {
+    let fields: Vec<str> = []
+    items.for_each { key,value => fields.push("${q(key)}:${q(value)}") }
+    "{${std.text.join(fields,",")}}"
+}
+
+priv fn storage_items_of(items: std.json.Value) -> Map<str,str> {
+    let out: Map<str,str> = Map.new()
+    for key in j_keys(items) { out.insert(key.clone(),j_str(items,key)) }
+    out
+}
+
+/// Apply one key in place. Encode an origin only when launching or saving.
+priv fn merge_storage_change(mut context: Context, v: std.json.Value) -> Option<str> {
+    let origin = j_str(v,"origin")
+    let key = storage_change_value(j_at(v,"key"))
+    let value = storage_change_value(j_at(v,"value"))
+    let old: Option<str> = .None
+    if context.storage.get_view(origin) is .Some(items) && key is .Some(k) { old = items.lookup(k) }
+    if context.storage.index_of_opt(origin).is_none() { context.storage.insert(origin.clone(),Map.new()) }
+    if context.storage.index_of_opt(origin) is .Some(i) {
+        context.storage.with_value_mut(i,{ mut items =>
+            if key is .Some(k) {
+                if value is .Some(text) { items.insert(k.clone(),text.clone()) }
+                else { let _ = items.shift_remove(k) }
+            } else { items = Map.new() }
+        })
+    }
+    old
+}

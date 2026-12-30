@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# ── Blood Browser wrapper ─────────────────────────────────────────────────
+# Vendored headless browser written from scratch in Blood (no Chromium).
+# Upstream: https://github.com/context-dot-dev/blood-browser (MIT).
+#
+# Resolution order:
+#   1. $BLOOD_BROWSER_BIN
+#   2. <repo>/vendor/local/bin/blood-browser   (scripts/install-superpowers.sh)
+#   3. `blood-browser` on PATH
+#   4. `npx -y @context-dot-dev/blood-browser` (zero-install fallback)
+#
+# Usage: scripts/blood html example.com
+#        scripts/blood markdown https://example.com
+#        scripts/blood screenshot example.com -o page.png --full-page
+#        scripts/blood serve --cdp        # Playwright/Puppeteer bridge
+#        scripts/blood mcp                # MCP server (stdio)
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [ -n "${BLOOD_BROWSER_BIN:-}" ] && [ -x "$BLOOD_BROWSER_BIN" ]; then
+    exec "$BLOOD_BROWSER_BIN" "$@"
+fi
+if [ -x "$DIR/vendor/local/bin/blood-browser" ]; then
+    exec "$DIR/vendor/local/bin/blood-browser" "$@"
+fi
+if command -v blood-browser >/dev/null 2>&1; then
+    exec blood-browser "$@"
+fi
+exec npx -y @context-dot-dev/blood-browser "$@"

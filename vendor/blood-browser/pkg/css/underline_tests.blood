@@ -1,0 +1,31 @@
+namespace css
+
+test "inherited underline offset survives a new decoration" {
+    let d = dom.Document.new()
+    let a = d.create_element("p")
+    let b = d.create_element("span")
+    d.append(d.root,a)
+    d.append(a,b)
+    d.set_attr(a,base.atom.STYLE,"text-underline-offset:6px")
+    d.set_attr(b,base.atom.STYLE,"text-decoration:underline double")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert s.pool[s.of_node[b.ix]].decoration.offset == Dim.Len(.Px(6.0))
+}
+
+test "text-decoration-skip-ink none is inherited, auto restores gaps" {
+    let d = dom.Document.new()
+    let a = d.create_element("p")
+    let b = d.create_element("span")
+    let c = d.create_element("em")
+    d.append(d.root,a)
+    d.append(a,b)
+    d.append(b,c)
+    d.set_attr(a,base.atom.STYLE,"text-decoration-skip-ink:none")
+    d.set_attr(b,base.atom.STYLE,"text-decoration:underline")
+    d.set_attr(c,base.atom.STYLE,"text-decoration-skip-ink:auto")
+    let e = Engine.new(Media {})
+    let s = e.style_all(mut d)
+    assert !s.texts[s.pool[s.of_node[b.ix]].text].skip_ink
+    assert s.texts[s.pool[s.of_node[c.ix]].text].skip_ink
+}

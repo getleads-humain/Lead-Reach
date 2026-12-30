@@ -1,0 +1,63 @@
+namespace app
+
+priv fn wd_integer(v: std.json.Value, min: f64, max: f64) -> bool {
+    let n = v.as_f64() ?? return false
+    n >= min && n <= max && std.f64.floor(n) == n
+}
+
+priv fn action_range(v: std.json.Value, k: str, min: f64, max: f64, integer: bool) fails { DriverError } {
+    let .Some(x) = v.get_view(k) else { return }
+    let n = x.as_f64() ?? fail invalid_arg("$k must be a number")
+    if !(n >= min && n <= max) || integer && n != std.f64.floor(n) { fail invalid_arg("$k outside valid range") }
+}
+
+/// Validate the entire sequence before dispatching its first tick.
+priv fn validate_steps(src: std.json.Value, steps: std.json.Value, bidi: bool) fails { DriverError } {
+    let source = j_str(src, "type")
+    if source == "pointer" && src.get_view("parameters").is_some() {
+        let params = j_at(src, "parameters")
+        if !params.is_object() || params.get_view("pointerType").is_some() && !(j_str(params, "pointerType") is "mouse" | "pen" | "touch") { fail invalid_arg("Invalid pointer type") }
+    }
+    for i in 0..steps.len() {
+        let .Some(a) = steps.at_view(i) else { fail invalid_arg("Invalid step") }
+        let kind = wd_string(a, "type")?
+        if kind is "pause" | "pointerMove" | "scroll" { action_range(a, "duration", 0.0, 9007199254740991.0, true)? }
+        if kind == "pause" { continue }
+        match source {
+            "pointer" => {
+                if !(kind is "pointerMove" | "pointerDown" | "pointerUp") { fail invalid_arg("Unknown pointer action") }
+                if kind != "pointerMove" && !wd_integer(j_at(a, "button"), 0.0, 4.0) { fail invalid_arg("Invalid button") }
+                for k in ["width", "height"] { action_range(a, k, 0.0, 9007199254740991.0, bidi)? }
+                action_range(a, "pressure", 0.0, 1.0, false)?
+                action_range(a, "tangentialPressure", -1.0, 1.0, false)?
+                action_range(a, "twist", 0.0, 359.0, true)?
+                for k in ["tiltX", "tiltY"] { action_range(a, k, -90.0, 90.0, true)? }
+                action_range(a, "altitudeAngle", 0.0, 1.5707963267948966, false)?
+                action_range(a, "azimuthAngle", 0.0, 6.283185307179586, false)?
+            }
+            "key" => {
+                if !(kind is "keyDown" | "keyUp") { fail invalid_arg("Unknown key action") }
+                let s = wd_string(a, "value")?
+                if s.is_empty() || std.text.next_grapheme(s, 0) != s.len() { fail invalid_arg("Invalid key") }
+            }
+            "wheel" => {
+                if kind != "scroll" { fail invalid_arg("Unknown wheel action") }
+                let _ = action_number(a, "deltaX")?
+                let _ = action_number(a, "deltaY")?
+            }
+            _ => fail invalid_arg("Invalid action")
+        }
+        if kind is "pointerMove" | "scroll" {
+            let _ = action_place(a, "x", bidi && kind == "pointerMove")?
+            let _ = action_place(a, "y", bidi && kind == "pointerMove")?
+            if a.get_view("origin") is .Some(origin) {
+                if origin.is_object() {
+                    if bidi {
+                        if j_str(origin, "type") != "element" { fail invalid_arg("Invalid origin") }
+                        let _ = wd_string(j_at(origin, "element"), "sharedId")?
+                    } else { let _ = wd_string(origin, ELEMENT)? }
+                } else if !(origin.as_str() == .Some("viewport") || kind == "pointerMove" && origin.as_str() == .Some("pointer")) { fail invalid_arg("Invalid origin") }
+            }
+        }
+    }
+}

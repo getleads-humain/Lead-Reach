@@ -1,0 +1,40 @@
+/// Bridge to typed.blood. Never carry a view or backing-store index over a
+/// call into JS: a resize or detach may have invalidated it.
+namespace js
+
+pub fn platform_span(rt: Runtime, v: Value) -> Option<(u32, u64, u64)> {
+    let c = rt.class_of(v)
+    if c == CLASS_ARRAY_BUFFER {
+        if detached(rt, v) || rt.hidden(v, 2) == TRUE { return .None }
+        return .Some((rt.hidden(v, 0).ix(), 0, buffer_size(rt, v)))
+    }
+    if c != CLASS_TYPED_ARRAY && c != CLASS_DATA_VIEW { return .None }
+    if rt.hidden(rt.hidden(v, 0), 2) == TRUE { return .None }
+    let .Some(s) = view_span(rt, v) else { return .None }
+    .Some((s.index, s.off, s.bytes))
+}
+
+pub fn platform_buffer(mut rt: Runtime, data: [u8]) -> Value fails { Throw } {
+    let buf = new_buffer(mut rt, rt.proto(P_ARRAY_BUFFER), data.len(), UNDEFINED, false)?
+    let i = rt.hidden(buf, 0).ix()
+    for j in 0..data.len() { rt.buffers[i][j] = data[j] }
+    buf
+}
+
+pub fn platform_copy_buffer(mut rt: Runtime, v: Value) -> Value fails { Throw } {
+    let max = rt.hidden(v, 1)
+    let out = new_buffer(mut rt, rt.proto(P_ARRAY_BUFFER), buffer_size(rt, v), max, false)?
+    copy_buffer(mut rt, out, v, 0)
+    out
+}
+
+pub fn platform_copy_view(mut rt: Runtime, v: Value, buf: Value) -> Value fails { Throw } {
+    let data = rt.class_of(v) == CLASS_DATA_VIEW
+    let kind = rt.hidden(v, 3).ix()
+    let p = rt.proto(if data { P_DATA_VIEW } else { P_INT8_ARRAY + kind })
+    new_view(mut rt, p, buf, rt.hidden(v, 1).as_num().to_u64(), rt.hidden(v, 2), kind, data)?
+}
+
+pub fn platform_detach(mut rt: Runtime, v: Value) {
+    if rt.class_of(v) == CLASS_ARRAY_BUFFER && rt.hidden(v, 2) != TRUE { detach_buffer(mut rt, v) }
+}

@@ -1,0 +1,37 @@
+namespace web
+
+test "input: an action has the time of its job, and a short one without a job" {
+    let p = input_page("<button id=x>OK</button>")?
+    defer p.close()
+    p.click("#x")?
+    assert p.host.deadline <= deadline_in(5000)
+    p.action_deadline = deadline_in(60_000)
+    let _ = input_target(mut p, "#x")?
+    assert p.host.deadline > deadline_in(50_000)
+    p.click("#x")?
+    assert p.host.deadline > deadline_in(50_000)
+    p.action_deadline = now()
+    assert (try p.click("#x")).is_err()
+}
+
+test "input: visible and hidden, stable center, overlays and text" {
+    let p = Page.open(net.Handle.offline()?, PageOptions { visuals: false, scripts: true })
+    defer p.close()
+    let _ = p.set_content("""
+    <style>div { position:absolute; left:10px; top:10px; width:150px; height:60px }</style>
+    <div id="target">visible text</div><div style="z-index:4" id="cover"></div>
+    <p hidden>hidden text</p>
+    """, "https://events.test/")
+    p.wait_for_selector("#target", .Visible, 200)?
+    p.wait_for_selector("p", .Hidden, 200)?
+    p.wait_for_selector("p", .Attached, 200)?
+    p.wait_for_selector("button", .Detached, 200)?
+    p.wait_for_function("() => true", 500)?
+    p.wait_for_text("visible text", 100)?
+    assert (try p.wait_for_text("hidden text", 1)).is_err()
+    assert (try input_ready(mut p, "#target", 40)).is_err()
+    let cover = p.find("#cover")?
+    p.host.doc.remove(cover)
+    let (n, pt) = input_ready(mut p, "#target", 500)?
+    assert n == p.find("#target")? && pt.x == 85.0 && pt.y == 40.0
+}

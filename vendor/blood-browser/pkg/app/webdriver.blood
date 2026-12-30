@@ -1,0 +1,398 @@
+namespace app
+
+priv const FRAME_DRIVER: u8 = 3
+priv const ELEMENT: str = "element-6066-11e4-a52e-4f735466cecf"
+priv const SHADOW: str = "shadow-6066-11e4-a52e-4f735466cecf"
+
+priv struct Driver {
+    downloads: str = "{}"
+    /// The directory of a profile, then the file in it, and the lock on it.
+    profile: str = ""
+    profile_lock: i32 = -1
+    /// Extensions it installed.
+    addons: Vec<str> = []
+    user_downloads: Vec<UserDownloads> = []
+    transfers: Vec<DriverDownload> = []
+    windows: Vec<ClientWindow> = []
+    users: Vec<DriverUser> = []
+    preloads: Vec<DriverPreload> = []
+    overrides: Vec<Override> = []
+    frames: Vec<DriverFrame> = []
+    navigating: Vec<DriverNavigation> = []
+    /// Navigations that a policy or the page itself ended.
+    refused: Vec<str> = []
+    worlds: Vec<DriverWorld> = []
+    log_buffer: Vec<DriverLog> = []
+    /// Only session.new owns the lifetime of a driver. A socket opened with
+    /// webSocketUrl may disconnect and reconnect independently of classic.
+    owner_tag: u64 = 0
+    network: bool = false
+    headers: Vec<ExtraHeaders> = []
+    rules: Vec<NetRule> = []
+    collectors: Vec<Collector> = []
+    traffic: Vec<Traffic> = []
+    id: str
+    contexts: Vec<str>
+    current: str = ""
+    foreground: str = ""
+    config: CdpPageConfig
+    strategy: str = "normal"
+    behavior: str = "dismiss and notify"
+    implicit: u64 = 0
+    script: u64 = 30000
+    load: u64 = 300000
+    prompt_handlers: std.json.Value = .Null
+    prompts_set: bool = false
+    strict_files: bool = false
+    socket: bool = false
+    /// Of all BiDi clients of a browser that was started with Chrome's flags: bidi_shared.blood.
+    shared: bool = false
+}
+
+priv struct DriverCall {
+    /// The frames of a page that was there before its first BiDi client.
+    frames: bool = false
+    opening: str = ""
+    classic_navigation: bool = false
+    prompt_close: bool = false
+    batch: i64 = 0
+    raw: bool = false
+    input: bool = false
+    peer: u64, tag: u64, target: u32, seq: i64, client: i64, deadline: u64, timeout: str
+}
+
+/// Commands of one browser that wait for a page. Clients map over thousands of handles in parallel.
+priv const MAX_CALLS: u64 = 16384
+
+priv struct DriverError { code: str, message: str, data: str = "", retry_file: bool = false }
+priv fn wd_error(code: str, message: str) -> DriverError { DriverError { code: base.own(code), message: base.own(message) } }
+priv fn invalid_arg(why: str) -> DriverError { wd_error("invalid argument", why) }
+priv fn no_window() -> DriverError { wd_error("no such window", "Browsing context is closed") }
+priv fn invalid_session() -> DriverError { wd_error("invalid session id", "Session does not exist") }
+priv fn wd_string(v: std.json.Value, key: str) -> str fails { DriverError } {
+    j_at(v, key).as_str() ?? fail invalid_arg("$key must be a string")
+}
+
+priv fn wants_driver(args: [str]) -> bool {
+    if args.len() == 0 { return false }
+    if args[0] == "serve" { for a in args { if a == "--webdriver" { return true } }; return false }
+    if !args[0].starts_with("-") || wants_cdp(args) { return false }
+    for a in args { if a.starts_with("--port=") || a is "--port" | "--webdriver" { return true } }
+    false
+}
+
+priv fn driver_path(prefix: str, path: str) -> str {
+    if prefix != "" {
+        if path.starts_with("$prefix/") { return base.own(path[prefix.len()..]) }
+        if path is "/status" | "/shutdown" { return base.own(path) }
+        return ""
+    }
+    if path.starts_with("/wd/hub/") { return base.own(path[7..]) }
+    base.own(path)
+}
+
+priv fn driver_config(args: [str], secret: str) -> CdpConfig fails { ApiError } {
+    let a: Vec<str> = []
+    let sessions: u64 = 16
+    let prefix = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        let cut = flag.find("=") ?? flag.len()
+        let key = base.own(flag[..cut])
+        if key is "--max-sessions" | "--url-base" {
+            let value = if cut < flag.len() { base.own(flag[cut+1..]) }
+                else if i < args.len() { i += 1; args[i-1].clone() }
+                else { fail bad("Expected a value for $key") }
+            if key == "--max-sessions" {
+                sessions = number_in(key,value,128)?
+                if sessions == 0 { fail bad("--max-sessions must be positive") }
+            } else {
+                for part in value.split("/") {
+                    if part == "" { continue }
+                    if part is "." | ".." { fail bad("Invalid --url-base") }
+                    for ch in octets(part) {
+                        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch is '-' | '_' | '.') { fail bad("Invalid --url-base") }
+                    }
+                    prefix.push("/$part")
+                }
+            }
+        } else { a.push(flag) }
+    }
+    let cfg = cdp_config(a, secret)?
+    cfg.webdriver = true
+    cfg.driver_base = prefix
+    cfg.max_sessions = std.num.min(sessions,cfg.max_clients)
+    if cfg.max_clients == 0 { fail bad("--max-clients must be positive") }
+    if cfg.token != "" && a.contains("--shared") { fail bad("WebDriver requires isolated clients with a token") }
+    cfg.standalone = args[0] != "serve"
+    cfg.devtools = a.contains("--cdp")
+    cfg.first_page = cfg.devtools
+    cfg
+}
+
+priv fn wd_status(code: str) -> u16 {
+    match code {
+        "no such element" | "stale element reference" | "no such shadow root" | "detached shadow root" | "no such window"
+        | "no such frame" | "no such cookie" | "no such alert" | "invalid session id" | "unknown command" => 404
+        "invalid argument" | "invalid element state" | "element not interactable" | "element click intercepted"
+        | "invalid selector" | "invalid cookie domain" | "insecure certificate" => 400
+        "unknown method" => 405
+        _ => 500
+    }
+}
+
+priv fn driver_reply(mut f: Front, i: u64, id: i64, value: str) needs { std.sys.Poll, Sys } {
+    if f.peers[i].bidi { say(mut f, i, "{\"type\":\"success\",\"id\":$id,\"result\":$value}") }
+    else { wd_http_answer(mut f, i, 200, "{\"value\":$value}") }
+}
+
+priv fn driver_fail(mut f: Front, i: u64, id: i64, e: DriverError) needs { std.sys.Poll, Sys } {
+    let code: str = if f.peers[i].bidi && e.code == "no such window" { "no such frame" } else { e.code.clone() }
+    let data = "\"error\":${q(code)},\"message\":${q(e.message)},\"stacktrace\":\"\""
+    if e.data != "" { data.push(",\"data\":${e.data}") }
+    if f.peers[i].bidi {
+        let key = if id < 0 { "" } else { ",\"id\":$id" }
+        say(mut f, i, "{\"type\":\"error\"$key,$data}")
+    } else { wd_http_answer(mut f, i, wd_status(e.code), "{\"value\":{$data}}") }
+}
+
+priv fn driver_http(mut f: Front, i: u64, h: ReqHead, end: u64, path: str, key: str) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let len = h.length ?? 0
+    if len > 16_777_216 || h.chunked { driver_fail(mut f, i, -1, invalid_arg("Use Content-Length up to 16 MiB")); return }
+    if f.peers[i].rx.len() < end + len { return }
+    let v = if len == 0 { std.json.Value.parse("{}") ?? .Null } else { std.json.decode_value_bytes(f.peers[i].rx.view_range(end, end + len), 64) ?? .Null }
+    f.peers[i].rx.consume(end + len)
+    if key != "" {
+        let sockets: u64 = 0
+        for peer in f.peers { if peer.fd >= 0 && peer.ws { sockets += 1 } }
+        if sockets >= f.cfg.max_clients { http_answer(mut f, i, 503, "text/plain", "too many clients"); return }
+        bidi_open(mut f, i, path, key)
+        return
+    }
+    if !v.is_object() || len == 0 && h.method == "POST" && path.ends_with("/window/new") { driver_fail(mut f, i, -1, invalid_arg("Expected a JSON object")); return }
+    // The listener's hello timeout only covers parsing the command.
+    // Once dispatched the per-command deadline owns this peer.
+    f.peers[i].until = std.perf.now_ns() + 3605000000000
+    f.peers[i].pending = true
+    match try classic(mut f, i, h.method, path, v, seen_as(f,h.host)) {
+        .Ok(.Some(body)) => driver_reply(mut f, i, -1, body)
+        .Ok(.None) => {}
+        .Err(e) => driver_fail(mut f, i, -1, e)
+    }
+}
+
+priv fn driver_index(f: Front, sid: str) -> u64 fails { DriverError } {
+    f.drivers.find_index({ d => d.id == sid }) ?? fail invalid_session()
+}
+
+priv fn driver_target(f: Front, d: u64, id: str) -> u32 fails { DriverError } {
+    let t = find_target(f, id) ?? fail no_window()
+    if !f.drivers[d].contexts.contains(f.targets[t].ctx) || id != f.targets[t].id { fail no_window() }
+    t
+}
+
+priv fn driver_disconnect(mut f: Front, i: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    if !f.peers[i].bidi || f.peers[i].driver == "" { return }
+    let d = driver_index(f, f.peers[i].driver) ?? return
+    if f.drivers[d].shared { leave_shared(mut f, i, d); return }
+    if f.drivers[d].owner_tag == f.peers[i].tag { driver_end(mut f, d) }
+}
+
+priv fn driver_end(mut f: Front, d: u64) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let session = f.drivers.remove(d) ?? return
+    leave_profile(f,session)
+    for addon in session.addons { drop_addon(mut f,addon) }
+    for ctx in session.contexts { dispose_context(mut f, ctx) }
+    for p in mut f.peers {
+        if p.driver == session.id {
+            p.driver = ""
+            p.subscriptions = []
+            p.closing = true
+        }
+    }
+}
+
+priv fn driver_windows(f: Front, d: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for t in f.targets { if t.live && t.addon == "" && f.drivers[d].contexts.contains(t.ctx) { ids.push(q(t.id)) } }
+    ids
+}
+
+priv fn driver_window(mut f: Front, d: u64, ctx: str) -> str needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { DriverError } {
+    if driver_windows(f, d).len() >= 32 { fail wd_error("unknown error", "Page limit reached") }
+    let target = open_target(mut f,ctx,"about:blank","") ?? fail wd_error("session not created","Could not start page")
+    f.targets[target].id.clone()
+}
+
+/// The private session survives HTTP connection turnover. No externally addressable
+/// sessionId; page events and responses are routed by its internal session index.
+priv fn control_session(mut f: Front, t: u32) -> u32 needs { std.sys.Poll, Sys } {
+    for s in 1..f.sessions.len() {
+        if f.sessions[s].live && f.sessions[s].target == t && f.sessions[s].peer == std.u64.MAX { return s.to_u32() }
+    }
+    let s = new_session(mut f, "", .Page, std.u64.MAX, t, 0)
+    for name in ["Page.enable", "Runtime.enable"] { to_page(mut f, t.to_u64(), FRAME_CDP, s, "{\"id\":0,\"method\":\"$name\",\"params\":{}}") }
+    to_page(mut f,t.to_u64(),FRAME_CDP,s,r#"{"id":0,"method":"Page.setLifecycleEventsEnabled","params":{"enabled":true}}"#)
+    s
+}
+
+priv fn driver_send(mut f: Front, d: u64, i: u64, id: i64, t: u32, op: str, v: std.json.Value) needs { std.sys.Poll, Sys } fails { DriverError } {
+    if f.calls.len() >= MAX_CALLS { fail wd_error("unknown error", "Too many pending commands") }
+    let s = control_session(mut f, t)
+    f.sequence += 1
+    let seq = f.sequence
+    let script = op.starts_with("POST execute/") || op is "script.evaluate" | "script.callFunction"
+    let limit = if script { f.drivers[d].script } else if op.ends_with("/click") || op is "POST url" | "POST refresh" | "POST back" | "POST forward" | "browsingContext.navigate" | "browsingContext.reload" { f.drivers[d].load } else { std.num.max(30000, f.drivers[d].implicit) }
+    let deadline = std.perf.now_ns() + std.num.min(limit, 3_600_000) * 1_000_000
+    let timeout = if script { "script timeout" } else { "timeout" }
+    let classic_navigation = op is "POST url" | "POST refresh" | "POST back" | "POST forward"
+    f.calls.push(DriverCall { classic_navigation, prompt_close: op == "driver.beforeClose", input: op.starts_with("input."), peer: i, tag: f.peers[i].tag, target: t, seq, client: id, deadline: deadline + 500_000_000, timeout })
+    let msg = "{\"id\":$seq,\"op\":${q(op)},\"params\":${v.encode()},\"deadline\":$deadline,\"strictFiles\":${f.drivers[d].strict_files},\"implicit\":${f.drivers[d].implicit},\"strategy\":${q(f.drivers[d].strategy)}}"
+    to_page(mut f, t.to_u64(), FRAME_DRIVER, s, msg)
+}
+
+priv fn driver_expire(mut f: Front) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let now = std.perf.now_ns()
+    while f.calls.find_index({ x => x.deadline <= now }) is .Some(i) {
+        let call = f.calls.swap_remove(i) ?? break
+        if call.frames { page_adopted(mut f, call); continue }
+        if call.batch != 0 { f.calls.retain { other => other.batch != call.batch } }
+        if f.peers[call.peer].tag == call.tag {
+            driver_fail(mut f,call.peer,call.client,wd_error(call.timeout,"Page stopped responding"))
+        }
+        // The entire page process missed its deadline, including popups
+        // sharing this transport. Do not leave an unresponsive opener live.
+        let at = host_of(f,call.target.to_u64())
+        f.targets[at].discard = true
+        for t in 0..f.targets.len() {
+            if t != at && f.targets[t].live && host_of(f,t) == at { close_target(mut f,t.to_u32()) }
+        }
+        if f.targets[at].live { close_target(mut f,at.to_u32()) }
+    }
+}
+
+/// An answer we can't take apart still ends its command.
+priv fn unreadable_answer(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let head = "{\"id\":"
+    if body.len() < head.len() { return }
+    for i in 0..head.len() { if body[i] != octets(head)[i] { return } }
+    let seq: i64 = 0
+    for i in head.len()..body.len() {
+        if body[i] < '0' || body[i] > '9' { break }
+        seq = seq * 10 + (body[i] - '0').to_i64()
+    }
+    let ix = f.calls.find_index({ x => x.seq == seq && x.target == t }) ?? return
+    let call = f.calls.swap_remove(ix) ?? return
+    if call.batch != 0 { f.calls.retain { other => other.batch != call.batch } }
+    if f.peers[call.peer].tag == call.tag { driver_fail(mut f,call.peer,call.client,wd_error("unknown error","Result nested too deep")) }
+}
+
+priv fn driver_frame(mut f: Front, t: u64, body: [u8]) needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+    let v = std.json.decode_value_bytes(body, std.json.MAX_VALUE_DEPTH) ?? { unreadable_answer(mut f,t,body); return }
+    let seq = j_at(v, "id").as_i64() ?? { driver_event(mut f, t, j_str(v, "method"), j_at(v, "params")); return }
+    let ix = f.calls.find_index({ x => x.seq == seq && x.target == t }) ?? return
+    let call = f.calls.swap_remove(ix) ?? return
+    let i = call.peer
+    if f.peers[i].tag != call.tag { return }
+    let r = j_at(v, "result")
+    if call.frames {
+        let top = j_at(j_at(r, "frameTree"), "frame")
+        if j_str(top, "url") != "" { f.targets[t].url = "${j_str(top, "url")}${j_str(top, "urlFragment")}" }
+        let on_way = j_at(r, "loading")
+        if on_way.is_object() && shared_driver(f) is .Some(d) && !f.drivers[d].navigating.any({ n => n.context == f.targets[t].id }) {
+            f.drivers[d].navigating.push(DriverNavigation { context: f.targets[t].id.clone(), loader: j_str(on_way, "loaderId"), url: j_str(on_way, "url") })
+        }
+        adopted_frames(mut f, t, j_at(r, "frameTree"))
+        page_adopted(mut f, call)
+        return
+    }
+    if call.batch != 0 {
+        if j_has(r,"failure") { f.calls.retain { other => other.batch != call.batch } }
+        else if f.calls.any({ other => other.batch == call.batch }) { return }
+    }
+    if call.opening != "" {
+        if j_has(r,"failure") { driver_fail(mut f,i,call.client,wd_error("session not created","Initial page failed")) }
+        else { driver_reply(mut f,i,call.client,call.opening) }
+        return
+    }
+    if call.prompt_close && !j_has(r,"failure") {
+        if j_bool(r,"value",false) { close_target(mut f,t.to_u32()) }
+        driver_reply(mut f,i,call.client,"{}")
+        return
+    }
+    if call.raw {
+        if j_has(v, "error") { driver_fail(mut f, i, call.client, wd_error("unknown error", j_str(j_at(v,"error"), "message"))) }
+        else {
+            let value = bridge_reply(r.encode(), f.targets[t], call.client >= 0)
+            driver_reply(mut f,i,call.client,value)
+        }
+        return
+    }
+    if j_has(r, "failure") { driver_fail(mut f, i, call.client, wd_error(j_str(r, "failure"), j_str(r, "message"))) }
+    else { driver_reply(mut f, i, call.client, j_at(r, "value").encode()) }
+}
+
+priv fn classic(mut f: Front, i: u64, method: str, path: str, v: std.json.Value, host: str) -> Option<str> needs { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } fails { DriverError } {
+    let op = "$method $path"
+    if op == "GET /status" { return .Some("{\"ready\":${f.drivers.len() < f.cfg.max_sessions},\"message\":\"blood-browser\"}") }
+    if op == "GET /shutdown" && f.cfg.standalone { f.quit = true; return .Some("null") }
+    if op == "POST /session" { return .Some(driver_new(mut f, j_at(v, "capabilities"), false, host)?) }
+    let parts = path.split("/")
+    if parts.len() < 3 || parts[1] != "session" { fail wd_error("unknown command", op) }
+    let d = driver_index(f, parts[2])?
+    let route = "$method ${std.text.join(parts.slice(3, parts.len()), "/")}"
+    match route {
+        "DELETE " => { driver_end(mut f, d); return .Some("null") }
+        "GET timeouts" => return .Some(wd_timeouts(f.drivers[d]))
+        "POST timeouts" => { wd_set_timeouts(mut f.drivers[d], v)?; return .Some("null") }
+        "GET window/handles" => return .Some("[${std.text.join(driver_windows(f, d), ",")}]")
+        "POST window" => {
+            let handle = wd_string(v, "handle")?
+            let target = driver_target(f, d, handle)?
+            activate_driver_tab(mut f,d,target)
+            f.drivers[d].current = handle
+            // A prompt blocks the page thread, not switching windows. Queue
+            // the reset before the next page command, then return immediately.
+            let session = control_session(mut f,target)
+            to_page(mut f,target.to_u64(),FRAME_DRIVER,session,r#"{"id":0,"op":"POST window","params":{}}"#)
+            return .Some("null")
+        }
+        _ => {}
+    }
+    let t = driver_target(f, d, f.drivers[d].current)?
+    if !(route is "GET window" | "POST window") {
+        if handle_dialog(mut f, t, d, route, v)? is .Some(result) { return .Some(result.clone()) }
+    }
+    if route is "GET cookie" | "POST cookie" | "DELETE cookie" || route.starts_with("GET cookie/") || route.starts_with("DELETE cookie/") { return .Some(driver_cookies(mut f, d, route, v)?) }
+    match route {
+        "POST permissions" => return .Some(driver_grant(mut f,d,v,false)?)
+        "POST goog/cdp/execute" => return bridge_command(mut f,i,d,-1,v)?
+        "GET window/rect" | "POST window/rect" | "POST window/minimize" | "POST window/maximize" | "POST window/fullscreen" => return .Some(driver_rect(mut f,d,t,route,v)?)
+        "GET window" => return .Some(q(f.targets[t].id))
+        "POST window/new" => {
+            if j_has(v,"type") { let _ = wd_string(v,"type")? }
+            let ctx = f.targets[t].ctx.clone()
+            let id = driver_window(mut f, d, ctx)?
+            return .Some("{\"handle\":\"$id\",\"type\":\"${if j_str(v, "type") == "window" { "window" } else { "tab" }}\"}")
+        }
+        "DELETE window" => {
+            close_target(mut f, t)
+            let ids = driver_windows(f, d)
+            if ids.is_empty() { driver_end(mut f, d) }
+            return .Some("[${std.text.join(ids, ",")}]")
+        }
+        _ => {}
+    }
+    driver_send(mut f, d, i, -1, t, route, v)?
+    .None
+}
+
+priv fn wd_http_answer(mut f: Front, i: u64, status: u16, body: str) needs { std.sys.Poll, Sys } {
+    let head = "HTTP/1.1 $status ${reason(status)}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+    f.peers[i].tx.push_str(head)
+    f.peers[i].tx.push_str(body)
+    f.peers[i].closing = true
+    flush_peer(mut f, i)
+}

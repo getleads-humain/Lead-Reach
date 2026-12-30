@@ -1,0 +1,110 @@
+/// Expressions the fast path refuses, with what Chrome 151 answers.
+namespace web
+
+priv const X_MARKUP: str = "<div id=\"a\" class=\"box one\"><p>first</p><p lang=\"en-GB\">second <b>bold</b></p><!--note--><p>third</p></div><ul id=\"u\"><li>1</li><li class=\"x\">2</li><li>3</li><li>4</li></ul><button name=\"go\"> Save  me </button><table id=\"t\"><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>"
+
+/// Node sets as `name:text`, joined with bars.
+priv const X_NODES: [(str, str); 35] = [
+    ("//li[2]", "LI:2")
+    ("//li[last()]", "LI:4")
+    ("//li[position()>2]", "LI:3|LI:4")
+    ("(//li)[3]", "LI:3")
+    ("//li[position() mod 2 = 1]", "LI:1|LI:3")
+    ("//p[contains(., 'bold')]", "P:second bold")
+    ("//button[normalize-space()='Save me']", "BUTTON: Save  me ")
+    ("//p/following-sibling::p[1]", "P:second bold|P:third")
+    ("//b/ancestor::div", "DIV:firstsecond boldthird")
+    ("//b/..", "P:second bold")
+    ("//td[.='c']/parent::tr/td[2]", "TD:d")
+    ("//tr[2]/td", "TD:c|TD:d")
+    ("//li[@class]", "LI:2")
+    ("//li[not(@class)]", "LI:1|LI:3|LI:4")
+    ("//li[@class='x']/preceding-sibling::li", "LI:1")
+    ("//li[1]/following::td[1]", "TD:a")
+    ("//td[1]/preceding::li[1]", "LI:4")
+    ("//*[@id='a']/p[3] | //*[@id='u']/li[1]", "P:third|LI:1")
+    ("//div//text()", "#text:first|#text:second |#text:bold|#text:third")
+    ("//comment()", "#comment:note")
+    ("//p[lang('en')]", "")
+    ("id('u')/li[4]", "LI:4")
+    ("//li[number(.) >= 3]", "LI:3|LI:4")
+    ("//li[. = 1 or . = 4]", "LI:1|LI:4")
+    ("//tr[td='d']", "TR:cd")
+    ("descendant::li[2]", "LI:2")
+    ("//*[self::b or self::button]", "B:bold|BUTTON: Save  me ")
+    ("//td[count(preceding-sibling::td)=1]", "TD:b|TD:d")
+    ("//p[string-length() > 5]", "P:second bold")
+    ("//LI[2]", "LI:2")
+    ("/html/body/ul/li[3]", "LI:3")
+    ("//*[name()='b']", "B:bold")
+    ("//ul/li[2]/@class", "class:x")
+    ("//p[starts-with(., 'sec')]/b", "B:bold")
+    ("//li[position()=last()-1]", "LI:3")
+]
+
+/// Expressions with a value of another type.
+priv const X_VALUES: [(str, str); 34] = [
+    ("count(//li)", "4")
+    ("sum(//li)", "10")
+    ("string(//li[2])", "2")
+    ("concat('a','-',2+3)", "a-5")
+    ("substring('12345', 2, 3)", "234")
+    ("substring('12345', 1.5, 2.6)", "234")
+    ("substring('12345', 0)", "12345")
+    ("translate('bar','abc','AB')", "BAr")
+    ("substring-before('1999/04','/')", "1999")
+    ("substring-after('1999/04','/')", "04")
+    ("7 mod 3", "1")
+    ("-7 mod 3", "-1")
+    ("6 div 4", "1.5")
+    ("1 div 0", "Infinity")
+    ("floor(-1.5)", "-2")
+    ("ceiling(1.2)", "2")
+    ("round(2.5)", "3")
+    ("round(-2.5)", "-2")
+    ("2 * 3 - 4", "2")
+    ("- 2 + 3", "1")
+    ("1 < 2", "true")
+    ("'a' = 'a'", "true")
+    ("//li = 3", "true")
+    ("//li != 3", "true")
+    ("//li > 9", "false")
+    ("true() and false()", "false")
+    ("boolean(//none)", "false")
+    ("number('x')", "NaN")
+    ("string(1.5)", "1.5")
+    ("normalize-space('  a  b ')", "a b")
+    ("local-name(//ul)", "ul")
+    ("string(//ul/li[2]/@class)", "x")
+    ("string-length('é✓')", "2")
+    ("not(1 = 1)", "false")
+]
+
+priv fn x_quoted(s: str) -> str { "\"${s.replace("\"", "\\\"")}\"" }
+
+test "XPath node sets are the ones Chrome finds" {
+    let script = "let o=[];for(const e of L){const r=doc.evaluate(e,doc,null,7);const p=[];for(let i=0;i<r.snapshotLength;i++){const n=r.snapshotItem(i);p.push(n.nodeName+':'+(n.nodeValue===null?n.textContent:n.nodeValue))}o.push(p.join('|'))}o.join('\\n')"
+    let list: Vec<str> = []
+    let want: Vec<str> = []
+    for c in X_NODES { list.push(x_quoted(c.0)); want.push(c.1.clone()) }
+    let got = in_page(X_MARKUP, "const L=[${std.text.join(list, ",")}];$script")?.split("\n")
+    for i in 0..want.len() { if i >= got.len() || got[i] != want[i] { let _ = dbg("${X_NODES[i].0} gave ${if i < got.len() { got[i].clone() } else { "nothing" }}, not ${want[i]}") } }
+    assert got == want
+}
+
+test "XPath numbers, strings and booleans are Chrome's" {
+    let script = "let o=[];for(const e of L){const r=doc.evaluate(e,doc,null,0);const t=r.resultType;o.push(String(t==1?r.numberValue:t==2?r.stringValue:r.booleanValue))}o.join('\\n')"
+    let list: Vec<str> = []
+    let want: Vec<str> = []
+    for c in X_VALUES { list.push(x_quoted(c.0)); want.push(c.1.clone()) }
+    let got = in_page(X_MARKUP, "const L=[${std.text.join(list, ",")}];$script")?.split("\n")
+    for i in 0..want.len() { if i >= got.len() || got[i] != want[i] { let _ = dbg("${X_VALUES[i].0} gave ${if i < got.len() { got[i].clone() } else { "nothing" }}, not ${want[i]}") } }
+    assert got == want
+}
+
+test "expressions that aren't XPath are syntax errors" {
+    for e in ["//li[", "foo(1)", "//li]", "1 +", "@", "//li[position()", "''a", "concat('a')"] {
+        let got = in_page("", "try{doc.evaluate(${x_quoted(e)},doc,null,0);'none'}catch(x){x.name}")?
+        assert got == "SyntaxError"
+    }
+}

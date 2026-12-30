@@ -1,0 +1,59 @@
+/// Cookies as DevTools writes them, and the store a browser context's pages share.
+namespace app
+
+priv fn cookie_json(c: net.Cookie) -> str {
+    let domain = if c.host_only { c.domain.clone() } else { ".${c.domain}" }
+    let expires: f64 = if c.expires is .Some(t) { t.to_f64() } else { -1.0 }
+    let same = if c.same_site == "" { "" } else { ",\"sameSite\":${q(c.same_site)}" }
+    "{\"name\":${q(c.name)},\"value\":${q(c.value)},\"domain\":${q(domain)},\"path\":${q(c.path)},\"expires\":${num(expires)},\"size\":${c.name.len() + c.value.len()},\"httpOnly\":${c.http_only},\"secure\":${c.secure},\"session\":${c.expires.is_none()}$same${cookie_partition_fields(c,"")},\"priority\":\"Medium\",\"sourceScheme\":\"${cookie_scheme(c)}\",\"sourcePort\":${if c.secure { "443" } else { "80" }}}"
+}
+
+priv fn cookies_json(all: [net.Cookie]) -> str {
+    let out: Vec<str> = []
+    for c in all { out.push(cookie_json(c)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// A `CookieParam`, or a cookie as `cookie_json` wrote it. `url` fills in what the cookie leaves out.
+priv fn cookie_of(v: std.json.Value) -> net.Cookie fails { CdpError } {
+    let name = j_str(v, "name")
+    let c = net.Cookie { name: move name, value: j_str(v, "value"), domain: "" }
+    let url = j_str(v, "url")
+    if url != "" {
+        let u = std.url.parse(url) catch { std.Malformed { .. } => fail cdp_params("Invalid cookie fields") }
+        c.domain = u.host.clone()
+        c.host_only = true
+        c.secure = u.scheme == "https"
+        let end = 0u64
+        for i in 0..u.path.len() { if u.path.byte(i) == '/' { end = i } }
+        c.path = if end == 0 { "/" } else { base.own(u.path[..end]) }
+    }
+    let domain = j_str(v, "domain")
+    if domain != "" {
+        c.host_only = !domain.starts_with(".")
+        c.domain = if c.host_only { domain.ascii_lower_str() } else { base.own(domain[1..]).ascii_lower_str() }
+    }
+    if c.domain == "" { fail cdp_params("Invalid cookie fields") }
+    if j_str(v, "path") != "" { c.path = j_str(v, "path") }
+    c.secure = j_bool(v, "secure", c.secure)
+    c.http_only = j_bool(v, "httpOnly", false)
+    c.same_site = j_str(v, "sameSite")
+    c.source_scheme = j_str(v,"sourceScheme")
+    c.partition = cookie_partition_param(v)?
+    c.cross_site_ancestor = j_bool(j_at(v,"partitionKey"),"hasCrossSiteAncestor",false)
+    if c.partition != "" && !c.secure { fail cdp_params("Partitioned cookies require Secure") }
+    let expires = j_num(v, "expires", -1.0)
+    if expires >= 0.0 { c.expires = .Some(expires.to_i64()) }
+    c
+}
+
+/// The cookies of a JSON array, leaving out what isn't one.
+priv fn cookies_of(v: std.json.Value) -> Vec<net.Cookie> {
+    let out: Vec<net.Cookie> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(x) {
+            if (try cookie_of(x)).ok() is .Some(c) { out.push(c.clone()) }
+        }
+    }
+    out
+}

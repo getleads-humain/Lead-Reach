@@ -1,0 +1,367 @@
+/// From a page's bytes to text: finding the encoding, and decoding while the parser goes on.
+namespace html
+
+/// How many bytes to wait for before guessing without a `charset` in the header.
+const SNIFF_BYTES: u64 = 1024
+/// A longer head is looked through to its end, but no further than this.
+const HEAD_BYTES: u64 = 524288
+/// While the encoding is only a guess, text is decoded in pieces of this size, so that a `<meta>`
+/// further on can still change it.
+const GUESS_PIECE: u64 = 16384
+
+struct Source {
+    /// Bytes not decoded yet.
+    raw: Vec<u8> = []
+    consumed: u64 = 0
+    /// From the header.
+    label: str
+    /// Input is text already; bytes and encodings don't matter.
+    text_only: bool = false
+    decided: bool = false
+    /// The encoding is a guess that a `<meta>` may change.
+    tentative: bool = false
+    encoding: u64 = E_WINDOWS_1252
+    decoder: Decoder
+    /// The decoded text ended in a CR.
+    cr: bool = false
+    /// While guessing: the bytes of the text now being parsed, `cr` before them, and whether
+    /// everything before was ASCII.
+    piece: Vec<u8> = []
+    piece_cr: bool = false
+    ascii_so_far: bool = true
+    /// A `<meta>` asked for this encoding and the parser has to stop for it.
+    wanted: Option<u64> = .None
+    late: str = ""
+    /// Look at the bytes when nothing names an encoding. `.Never` once it's done.
+    guess: Guess = .Never
+    /// The encoding when nothing names one, from the page around this.
+    around: Option<u64> = .None
+    /// The header, the page or a byte order mark named the encoding.
+    named: bool = false
+}
+
+fn Source.new(label: str, guess: Guess, around: str) -> Source { Source { label: base.own(label), decoder: Decoder.new(E_UTF8), guess, around: find_encoding(around) } }
+
+fn Source.set_text(mut s: Source) {
+    s.text_only = true
+    s.tentative = false
+}
+
+fn Source.push(mut s: Source, b: [u8]) { s.raw.push_bytes(b) }
+
+fn Source.name(s: Source) -> str { ENCODINGS[s.encoding].clone() }
+
+fn Source.settle(mut s: Source, e: u64, tentative: bool) {
+    s.decided = true
+    s.tentative = tentative
+    s.encoding = e
+    s.decoder = Decoder.new(e)
+}
+
+/// Decode what is there onto `out`. True when the encoding has just been settled.
+fn Source.take(mut s: Source, mut out: str, ended: bool) -> bool {
+    if s.text_only { return false }
+    let news = false
+    if !s.decided {
+        if s.raw.len() < 3 && !ended { return false }
+        let raw = std.mem.take(mut s.raw)
+        if read_bom(raw) is .Some(m) {
+            s.settle(m.0, false)
+            s.named = true
+            s.guess = .Never
+            s.raw.push_bytes(raw.view_of()[m.1..])
+        } else {
+            let known = find_encoding(s.label)
+            let enough = known.is_some() || ended || raw.len() >= SNIFF_BYTES
+            let upto = std.num.min(raw.len(), SNIFF_BYTES)
+            let found: Option<u64> = if enough && known.is_none() { prescan(raw.view_of()[0..upto]) } else { .None }
+            if enough && known.is_none() && found.is_none() && raw.len() > SNIFF_BYTES {
+                match head_scan(raw) {
+                    .Found(e) => found = .Some(e)
+                    .Over => {}
+                    // Text before a late `<meta>` in the head would be read wrongly. Wait for the head's end.
+                    .More => if !ended && raw.len() < HEAD_BYTES { enough = false }
+                }
+            }
+            s.raw = move raw
+            if !enough { return false }
+            if known is .Some(e) { s.settle(e, false) } else { s.settle(found ?? s.around ?? E_WINDOWS_1252, true) }
+            s.named = known.is_some() || found.is_some()
+            if s.named || s.around.is_some() { s.guess = .Never }
+        }
+        news = true
+    }
+    if s.tentative {
+        // One piece at a time, and the next only when the parser has used this one.
+        if out.len() > 0 { return news }
+        for i in 0..s.piece.len() { if s.piece[i] >= 128 { s.ascii_so_far = false } }
+        // A cursor, not a copy of the remaining suffix for every piece.
+        let end = std.num.min(s.raw.len(), s.consumed + GUESS_PIECE)
+        if !(s.guess is .Never) {
+            // The first bytes past ASCII decide. All before them reads the same in any of these encodings.
+            let high = false
+            for i in s.consumed..end { if s.raw[i] >= 128 { high = true; break } }
+            if high {
+                let e = guess_encoding(s.raw.view_of()[s.consumed..], s.guess)
+                s.guess = .Never
+                if e != s.encoding { s.settle(e, true); news = true }
+            }
+        }
+        s.piece.clear()
+        s.piece.push_bytes(s.raw.view_of()[s.consumed..end])
+        s.consumed = end
+        if end == s.raw.len() {
+            s.raw.clear()
+            s.consumed = 0
+        }
+        s.piece_cr = s.cr
+        let text: str = ""
+        s.decoder.push(s.piece, ended && s.raw.len() == 0, mut text)
+        push_newlines(mut out, text, mut s.cr)
+        return news
+    }
+    let raw = std.mem.take(mut s.raw)
+    let text: str = ""
+    s.decoder.push(raw.view_of()[s.consumed..], ended, mut text)
+    s.consumed = 0
+    if out.len() == 0 && !s.cr && scan1(text, 0, '\r') == text.len() { out = move text } else { push_newlines(mut out, text, mut s.cr) }
+    news
+}
+
+/// A `<meta>` names an encoding.
+fn Source.change(mut s: Source, label: str) {
+    let .Some(e) = find_encoding(label) else { return }
+    if e == E_UTF16BE || e == E_UTF16LE { e = E_UTF8 }
+    if e == E_USER_DEFINED { e = E_WINDOWS_1252 }
+    if e == s.encoding { s.tentative = false } else { s.wanted = .Some(e) }
+}
+
+/// Change to the wanted encoding, when the parser has used `text` up to `at`. The bytes behind it
+/// are decoded again if everything so far reads the same both ways: true. Otherwise the text stays
+/// as it is and `late` says what it should have been.
+fn Source.switch(mut s: Source, text: str, at: u64) -> bool {
+    let e = s.wanted ?? s.encoding
+    s.wanted = .None
+    s.tentative = false
+    let b: [u8] = text
+    // A decoded ASCII prefix is not proof of byte-for-byte compatibility in a
+    // stateful or wide encoding; restart those streams rather than guessing an offset.
+    let same = s.ascii_so_far && at <= b.len() && !(s.decoder.kind is .Iso2022Jp | .Utf16Le | .Utf16Be)
+        && !(kind_of(e) is .Iso2022Jp | .Replacement)
+    let k: u64 = 0
+    while same && k < at {
+        if b[k] >= 128 { same = false }
+        k += 1
+    }
+    if !same {
+        s.late = ENCODINGS[e].clone()
+        return false
+    }
+    // Where in the piece the parser is: a CR LF there is one character in the text.
+    let i: u64 = if s.piece_cr && s.piece.len() > 0 && s.piece[0] == '\n' { 1 } else { 0 }
+    let cr = false
+    for _ in 0..at {
+        cr = i < s.piece.len() && s.piece[i] == '\r'
+        i += 1
+        if cr && i < s.piece.len() && s.piece[i] == '\n' {
+            i += 1
+            cr = false
+        }
+    }
+    let raw = std.mem.take(mut s.raw)
+    s.raw.push_bytes(s.piece.view_of()[std.num.min(i, s.piece.len())..])
+    s.raw.push_bytes(raw.view_of()[s.consumed..])
+    s.consumed = 0
+    s.piece.clear()
+    s.cr = cr
+    s.encoding = e
+    s.decoder = Decoder.new(e)
+    true
+}
+
+/// The value of `charset=` in a `content` attribute, "" when there is none.
+priv fn charset_in(content: str) -> str {
+    let low = lowered(content)
+    let b: [u8] = low
+    let i: u64 = 0
+    while true {
+        i = b.find(i, b.len(), "charset")
+        if i >= b.len() { return "" }
+        i = skip_space(b, i + 7)
+        if i < b.len() && b[i] == '=' { break }
+    }
+    i = skip_space(b, i + 1)
+    if i >= b.len() { return "" }
+    if b[i] == '"' || b[i] == '\'' {
+        let end = scan1(b, i + 1, b[i])
+        if end == b.len() { return "" }
+        return base.own(low[i + 1..end])
+    }
+    let end = i
+    while end < b.len() && !is_space(b[end]) && b[end] != ';' { end += 1 }
+    base.own(low[i..end])
+}
+
+/// Look for an encoding in the first bytes, without decoding them.
+priv fn prescan(b: [u8]) -> Option<u64> {
+    if b.len() >= 6 && b[0] == '<' && b[1] == 0 && b[2] == '?' && b[3] == 0 && b[4] == 'x' && b[5] == 0 { return .Some(E_UTF16LE) }
+    if b.len() >= 6 && b[0] == 0 && b[1] == '<' && b[2] == 0 && b[3] == '?' && b[4] == 0 && b[5] == 'x' { return .Some(E_UTF16BE) }
+    let i: u64 = 0
+    while i < b.len() {
+        i = scan1(b, i, '<')
+        if i + 1 >= b.len() { break }
+        let c = b[i + 1]
+        if c == '!' && i + 3 < b.len() && b[i + 2] == '-' && b[i + 3] == '-' {
+            i = b.find(i + 2, b.len(), "-->")
+            if i >= b.len() { break }
+            i += 3
+            continue
+        }
+        if is_alpha(c) || (c == '/' && i + 2 < b.len() && is_alpha(b[i + 2])) {
+            let meta = i + 5 < b.len() && lower(c) == 'm' && lower(b[i + 2]) == 'e' && lower(b[i + 3]) == 't' && lower(b[i + 4]) == 'a'
+                && (is_space(b[i + 5]) || b[i + 5] == '/')
+            while i < b.len() && !is_space(b[i]) && b[i] != '>' && !(meta && b[i] == '/') { i += 1 }
+            let pragma = false
+            let need: Option<bool> = .None
+            let charset: Option<str> = .None
+            let seen: Vec<str> = []
+            while i < b.len() {
+                let a = sniff_attr(b, mut i)
+                if a.done { break }
+                if !meta || seen.contains(a.name) { continue }
+                if a.name == "http-equiv" { if a.value == "content-type" { pragma = true } } else if a.name == "content" {
+                    let label = charset_in(a.value)
+                    if charset.is_none() && find_encoding(label).is_some() {
+                        charset = .Some(move label)
+                        need = .Some(true)
+                    }
+                } else if a.name == "charset" {
+                    charset = .Some(a.value.clone())
+                    need = .Some(false)
+                }
+                seen.push(a.name.clone())
+            }
+            // Out of bytes in the middle of the tag.
+            if i >= b.len() { break }
+            if need is .Some(p) && (!p || pragma) {
+                if find_encoding(charset ?? "") is .Some(e) {
+                    if e == E_UTF16BE || e == E_UTF16LE { return .Some(E_UTF8) }
+                    if e == E_USER_DEFINED { return .Some(E_WINDOWS_1252) }
+                    return .Some(e)
+                }
+            }
+            i += 1
+            continue
+        }
+        if c == '!' || c == '/' || c == '?' { i = scan1(b, i, '>') } else { i += 1 }
+    }
+    xml_encoding(b)
+}
+
+priv enum HeadScan { Found(u64), Over, More }
+
+/// Look for an encoding in the head beyond the first bytes, as Chrome does: until a tag that doesn't belong in it.
+priv fn head_scan(b: [u8]) -> HeadScan {
+    let i: u64 = 0
+    loop {
+        i = scan1(b, i, '<')
+        if i + 3 >= b.len() { return .More }
+        if b[i + 1] == '!' && b[i + 2] == '-' && b[i + 3] == '-' {
+            i = b.find(i + 2, b.len(), "-->")
+            continue
+        }
+        if b[i + 1] == '!' || b[i + 1] == '?' { i = scan1(b, i, '>'); continue }
+        let closes = b[i + 1] == '/'
+        let from = if closes { i + 2 } else { i + 1 }
+        if !is_alpha(b[from]) { i += 1; continue }
+        i = from
+        let name: str = ""
+        while i < b.len() && !is_space(b[i]) && b[i] != '>' && b[i] != '/' && name.len() < 16 { push_sniffed(mut name, b[i]); i += 1 }
+        let start = i
+        while i < b.len() && !sniff_attr(b, mut i).done {}
+        if i >= b.len() { return .More }
+        if name == "meta" && !closes {
+            // Only this tag, for the rules about which attributes count.
+            let one: Vec<u8> = std.bytes.of_str("<meta")
+            one.push_bytes(b[start..i + 1])
+            if prescan(one) is .Some(e) { return .Found(e) }
+            continue
+        }
+        let own = name is "script" | "noscript" | "style" | "link" | "object" | "title" | "base" | "meta"
+        if !own && (closes || !(name is "html" | "head")) { return .Over }
+        if !closes && name is "script" | "noscript" | "style" | "title" {
+            // Its contents are no tags.
+            loop {
+                i = b.find(i, b.len(), "</")
+                if i + 2 + name.len() >= b.len() { return .More }
+                let same = true
+                for k in 0..name.len() { if lower(b[i + 2 + k]) != name.byte(k) { same = false } }
+                if same { break }
+                i += 2
+            }
+        }
+    }
+}
+
+priv struct SniffedAttr { name: str = "", value: str = "", done: bool = false }
+
+/// Bytes past ASCII can't be part of a name that matters, so they become `?`.
+priv fn push_sniffed(mut s: str, c: u8) { s.push_scalar(if c < 128 { lower(c).to_u32() } else { '?' }) }
+
+priv fn sniff_attr(b: [u8], mut i: u64) -> SniffedAttr {
+    while i < b.len() && (is_space(b[i]) || b[i] == '/') { i += 1 }
+    let a = SniffedAttr {}
+    if i >= b.len() || b[i] == '>' {
+        a.done = true
+        return a
+    }
+    while i < b.len() && !(b[i] == '=' && a.name.len() > 0) && !is_space(b[i]) {
+        if b[i] == '/' || b[i] == '>' { return a }
+        push_sniffed(mut a.name, b[i])
+        i += 1
+    }
+    i = skip_space(b, i)
+    if i >= b.len() || b[i] != '=' { return a }
+    i = skip_space(b, i + 1)
+    if i >= b.len() { return a }
+    if b[i] == '"' || b[i] == '\'' {
+        let q = b[i]
+        i += 1
+        while i < b.len() && b[i] != q {
+            push_sniffed(mut a.value, b[i])
+            i += 1
+        }
+        i += 1
+        return a
+    }
+    while i < b.len() && !is_space(b[i]) && b[i] != '>' {
+        push_sniffed(mut a.value, b[i])
+        i += 1
+    }
+    a
+}
+
+/// `<?xml ... encoding="..."?>`, which even HTML pages use.
+priv fn xml_encoding(b: [u8]) -> Option<u64> {
+    if b.len() < 5 || !b[0..5].eq(b"<?xml") { return .None }
+    let end = scan1(b, 0, '>')
+    if end == b.len() { return .None }
+    let i = b.find(0, end, "encoding")
+    if i >= end { return .None }
+    i += 8
+    while i < end && b[i] <= ' ' { i += 1 }
+    if b[i] != '=' { return .None }
+    i += 1
+    while i < end && b[i] <= ' ' { i += 1 }
+    let q = b[i]
+    if q != '"' && q != '\'' { return .None }
+    let to = scan1(b, i + 1, q)
+    if to == b.len() { return .None }
+    let label: str = ""
+    for k in i + 1..to {
+        if b[k] <= ' ' || b[k] >= 128 { return .None }
+        label.push_scalar(b[k].to_u32())
+    }
+    let .Some(e) = find_encoding(label) else { return .None }
+    .Some(if e == E_UTF16BE || e == E_UTF16LE { E_UTF8 } else { e })
+}

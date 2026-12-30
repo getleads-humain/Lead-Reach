@@ -1,0 +1,67 @@
+namespace web
+
+test "input: options and upload are live properties and fire input before change" {
+    let p = input_page("<select id=x><option>A<option value=b>B</select><input id=f type=file hidden>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    var log='', select=document.querySelector('select'), file=document.querySelector('#f');
+    document.addEventListener('input',e=>log+=e.target===select?'s':'f');
+    document.addEventListener('change',()=>log+='!');
+    """)?
+    p.select_option("#x", "b")?
+    assert p.evaluate("select.value")? == "\"b\""
+    p.upload_files("#f", [Upload { name: "test.txt", mime: "TEXT/PLAIN", data: [1,2,3] }])?
+    assert p.evaluate("log")? == "\"s!f!\""
+    assert p.evaluate("file.files.length===1 && file.files[0] instanceof File && file.files[0].name==='test.txt' && file.files[0].size===3 && file.files[0].type==='text/plain'")? == "true"
+    assert (try p.upload_files("#f", [Upload { name: "../bad", data: [] }])).is_err()
+    p.upload_files("#f", [])?
+    assert p.evaluate("file.files.length")? == "0"
+}
+
+test "input: resetting a form can be canceled and restores dirty controls" {
+    let p = input_page("<form><button type=reset id=x>Reset</button><input id=f value=old><input id=c type=checkbox></form>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    let f=document.querySelector('#f'), c=document.querySelector('#c');
+    f.value='new'; c.checked=true;
+    document.addEventListener('reset',e=>e.preventDefault(),{once:true});
+    """)?
+    p.click("#x")?
+    assert p.evaluate("c.checked&&f.value==='new'")? == "true"
+    p.click("#x")?
+    assert p.evaluate("!c.checked&&f.value==='old'")? == "true"
+}
+
+test "input: submitted fields reflect dirty state and external form ownership" {
+    let p = input_page("""
+    <form id=f><input id=x name=q><input type=checkbox name=ok><select name=s><option>a<option>b</select></form>
+    <textarea name=t form=f>t</textarea>
+    """)?
+    defer p.close()
+    p.type_text("#x", "hi")?
+    p.select_option("select", "b")?
+    let actual = p.evaluate("""
+    document.querySelector('[name=ok]').click(); document.querySelector('textarea').value='changed';
+    let data=new FormData(document.querySelector('form'));
+    [data.get('q'),data.get('ok'),data.get('s'),data.get('t')].join('/')
+    """)?
+    assert actual == "\"hi/on/b/changed\""
+}
+
+test "input: an image button sends where it was clicked" {
+    let p = input_page("<form><input type=image id=x name=map alt=map></form>")?
+    defer p.close()
+    let _ = p.evaluate("""
+    var seen=[],el=document.querySelector('#x');
+    el.form.onsubmit=e=>{e.preventDefault();seen.push([...new FormData(el.form,e.submitter)].join(' '))};
+    """)?
+    p.click_at(23.0, 24.0)?
+    let _ = p.evaluate("el.click()")?
+    assert p.evaluate("seen.join('|')")? == "\"map.x,13 map.y,14|map.x,0 map.y,0\""
+    // Chrome's places: in the button's own coordinates, from its padding edge.
+    for (style, x, y, want) in [("left:20px;transform:translateX(100px)", 133.0f32, 24.0f32, "13,14"), ("transform:scale(2);transform-origin:0 0", 36.0, 34.0, "13,12"), ("border:10px solid", 15.0, 16.0, "-5,-4")] {
+        let _ = p.evaluate("seen=[];el.style.cssText='width:40px;height:20px;padding:0;border:0;$style'")?
+        p.click_at(x, y)?
+        assert p.evaluate("seen.join('|').replace(/map..,/g,'').replace(' ',',')")? == "\"$want\""
+    }
+}

@@ -1,0 +1,105 @@
+/// Intrinsics used by the platform. Never call constructors or JSON methods
+/// looked up on the global object (script may have replaced them).
+namespace js
+
+/// Valid until the next call into JS. Offsets and lengths are in bytes, even
+/// for a view with multi-byte elements.
+pub fn Runtime.buffer_span(rt: Runtime, v: Value) -> Option<(u32, u64, u64)> {
+    if rt.class_of(v) == CLASS_ARRAY_BUFFER && !detached(rt, v) {
+        return .Some((rt.hidden(v, 0).ix(), 0, buffer_size(rt, v)))
+    }
+    if rt.class_of(v) == CLASS_TYPED_ARRAY || rt.class_of(v) == CLASS_DATA_VIEW {
+        if view_span(rt, v) is .Some(s) { return .Some((s.index, s.off, s.bytes)) }
+    }
+    .None
+}
+
+pub fn Runtime.bytes_object(mut rt: Runtime, move data: Vec<u8>, array: bool) -> Value fails { Throw } {
+    let n = data.len()
+    check_buffer_size(mut rt, n)?
+    let b = new_buffer(mut rt, rt.proto(P_ARRAY_BUFFER), 0, UNDEFINED, false)?
+    let index = rt.hidden(b, 0).ix()
+    rt.buffers[index] = move data
+    rt.buffer_bytes += n
+    rt.charge(n)
+    if !array { return b }
+    new_view(mut rt, rt.proto(P_INT8_ARRAY + 1), b, 0, Value.uint(n), 1, false)?
+}
+
+pub fn Runtime.read_json(mut rt: Runtime, text: str) -> Value fails { Throw } {
+    js.json.validate(text) catch { js.json.Bad { .. } => { let said = json_message(text); fail rt.syntax_error(said) } }
+    json_parse(mut rt, text, UNDEFINED)?
+}
+
+pub fn Runtime.write_json(mut rt: Runtime, v: Value) -> Value fails { Throw } {
+    json_stringify(mut rt, v, UNDEFINED, UNDEFINED)?
+}
+
+pub fn Runtime.byte_subview(mut rt: Runtime, v: Value, start: u64, n: u64) -> Value fails { Throw } {
+    if rt.class_of(v) != CLASS_TYPED_ARRAY && rt.class_of(v) != CLASS_DATA_VIEW { fail rt.type_error("Expected a view") }
+    let .Some(s) = view_span(rt,v) else { fail rt.type_error("Invalid view") }
+    if start > s.bytes || n > s.bytes-start { fail rt.range_error("Outside view") }
+    let b = rt.hidden(v,0)
+    new_view(mut rt,rt.proto(P_INT8_ARRAY+1),b,s.off+start,Value.uint(n),1,false)?
+}
+
+pub fn Runtime.view_width(rt: Runtime, v: Value) -> u64 {
+    if rt.class_of(v) == CLASS_TYPED_ARRAY { return WIDTHS[rt.hidden(v,3).ix()] }
+    1
+}
+
+/// Transfer the backing store without copying, preserving the byte offset.
+/// The caller may request a shorter view of whole elements for a BYOB result.
+pub fn Runtime.transfer_view(mut rt: Runtime, v: Value, bytes: u64, as_u8: bool) -> Value fails { Throw } {
+    let data = rt.class_of(v) == CLASS_DATA_VIEW && !as_u8
+    if rt.class_of(v) != CLASS_DATA_VIEW && rt.class_of(v) != CLASS_TYPED_ARRAY { fail rt.type_error("Expected a view") }
+    let .Some(s) = view_span(rt,v) else { fail rt.type_error("Invalid view") }
+    let original = rt.hidden(v,0)
+    if rt.hidden(original,2) == TRUE || immutable_buffer(rt,original) || wasm_locked(rt,original) { fail rt.type_error("Buffer is not transferable") }
+    if bytes > s.bytes || !as_u8 && bytes % rt.view_width(v) != 0 { fail rt.range_error("Invalid view length") }
+    let kind: u32 = if as_u8 { 1 } else { rt.hidden(v,3).ix() }
+    let proto = rt.proto(if data { P_DATA_VIEW } else { P_INT8_ARRAY+kind })
+    let b = new_buffer(mut rt,rt.proto(P_ARRAY_BUFFER),0,UNDEFINED,false)?
+    let dst = rt.hidden(b,0).ix()
+    // detach_buffer subtracts zero after the swap: these bytes still count
+    // towards the runtime heap limit.
+    rt.buffers.swap(dst.to_u64(),s.index.to_u64())
+    detach_buffer(mut rt,original)
+    new_view(mut rt,proto,b,s.off,Value.uint(bytes),kind,data)?
+}
+
+/// Reconstruct a BYOB pull-into descriptor with the original element type
+/// after a source transferred its ArrayBuffer and supplied another view.
+pub fn Runtime.rebind_view(mut rt: Runtime, original: Value, incoming: Value, offset: u64, length: u64) -> Value fails { Throw } {
+    let data = rt.class_of(original) == CLASS_DATA_VIEW
+    if !data && rt.class_of(original) != CLASS_TYPED_ARRAY { fail rt.type_error("Expected original view") }
+    if rt.class_of(incoming) != CLASS_DATA_VIEW && rt.class_of(incoming) != CLASS_TYPED_ARRAY { fail rt.type_error("Expected replacement view") }
+    let kind = rt.hidden(original,3).ix()
+    let proto = rt.proto(if data { P_DATA_VIEW } else { P_INT8_ARRAY+kind })
+    let buffer = rt.hidden(incoming,0)
+    if rt.hidden(buffer,2) == TRUE || immutable_buffer(rt,buffer) || wasm_locked(rt,buffer) { fail rt.type_error("Invalid replacement buffer") }
+    if length % rt.view_width(original) != 0 || offset % rt.view_width(original) != 0 { fail rt.range_error("Unaligned view") }
+    new_view(mut rt,proto,buffer,offset,Value.uint(length),kind,data)?
+}
+
+/// A response is already a byte buffer. Avoid copying a whole document
+/// to str just to borrow it as bytes again in the parser.
+pub fn Runtime.read_json_bytes(mut rt: Runtime, data: [u8], response: u64 = 0) -> Value fails { Throw } {
+    let offset:u64 = if std.bytes.starts_with(data,b"\xef\xbb\xbf") { 3 } else { 0 }
+    let b = data[offset..]
+    if !std.bytes.is_valid_utf8(b) { return rt.read_json(std.text.from_utf8_lossy(b))? }
+    js.json.validate(b) catch { js.json.Bad { .. } => { let said = json_message(b); fail rt.syntax_error(said) } }
+    json_parse(mut rt,b,UNDEFINED,response)?
+}
+
+/// Only fresh strings from the response decoder. Empty and one-unit strings
+/// can be shared across unrelated reads. Sweep forgets a cell before reuse.
+pub fn Runtime.tag_response(mut rt: Runtime, v: Value, response: u64) {
+    if rt.str_len(v) < 2 { return }
+    if rt.response_epoch != rt.host.observation {
+        rt.response_cells.clear()
+        rt.response_epoch = rt.host.observation
+    }
+    if rt.response_cells.len() < 8192 { rt.response_cells.insert(v.ix(), response) }
+    else { rt.host.changes.truncated = true }
+}

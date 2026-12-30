@@ -1,0 +1,417 @@
+/// Content Security Policy: what a document may run, load and send to. The policies come with its
+/// response or in a `<meta>`, and documents without an address of their own have their creator's. A
+/// client can turn them off for the pages it opens. `frame_policy.blood` has `frame-ancestors`, and
+/// how an expression covers an origin, and `csp_trusted.blood` Trusted Types. Reports aren't sent anywhere;
+/// `upgrade-insecure-requests` does nothing.
+namespace web
+
+pub struct CspRule { name: str, sources: Vec<str> }
+pub struct CspPolicy { report: bool, rules: Vec<CspRule> }
+
+/// Something a policy didn't let happen, on its way to the page as an event.
+pub struct CspBreach {
+    directive: str
+    policy: str
+    blocked: str
+    report: bool
+    node: base.NodeId
+    line: u32 = 0
+    /// The start of the text it was about.
+    sample: str = ""
+}
+
+/// The policies in header values.
+priv fn csp_parse(values: Vec<str>, report: bool, mut out: Vec<CspPolicy>) {
+    for value in values {
+        for text in value.split(",") {
+            let p = CspPolicy { report, rules: [] }
+            for part in text.split(";") {
+                let words: Vec<str> = []
+                for w in part.split_whitespace() { words.push(base.own(w)) }
+                if words.is_empty() { continue }
+                let name = words[0].ascii_lower_str()
+                let _ = try words.remove(0)
+                if !p.rules.any({ r => r.name == name }) { p.rules.push(CspRule { name, sources: move words }) }
+            }
+            if !p.rules.is_empty() { out.push(move p) }
+        }
+    }
+}
+
+/// Take up what came with the document's response.
+priv fn csp_document(mut h: Host, head: net.Head) {
+    if h.tools.no_policies { return }
+    let out: Vec<CspPolicy> = []
+    csp_parse(header_values(head, "content-security-policy"), false, mut out)
+    csp_parse(header_values(head, "content-security-policy-report-only"), true, mut out)
+    for p in out {
+        if p.report { continue }
+        for r in p.rules {
+            if r.name != "sandbox" { continue }
+            let flags = std.text.join(r.sources, " ").ascii_lower_str()
+            // Every enclosing sandbox and every enforced policy must allow escape.
+            h.view.free_popups = (!h.view.boxed || h.view.free_popups) && has_word(flags, "allow-popups-to-escape-sandbox")
+            h.view.boxed = true
+            if !has_word(flags, "allow-scripts") {
+                h.view.sandbox_scripts = true
+                csp_say(mut h, "error", "Blocked script execution in '${head.url}' because the document's frame is sandboxed and the 'allow-scripts' permission is not set.", head.url)
+            }
+            if !has_word(flags, "allow-same-origin") { h.view.opaque_origin = true }
+            if !has_word(flags, "allow-popups") { h.view.no_popups = true }
+            if !has_word(flags, "allow-modals") { h.view.no_modals = true }
+        }
+    }
+    h.view.csp = move out
+}
+
+/// `<meta http-equiv=Content-Security-Policy>`, which counts from where it stands and only in the head.
+priv fn csp_meta(mut h: Host, n: base.NodeId) {
+    if h.tools.no_policies { return }
+    let text = base.own(attr_or_empty(h.doc, n, base.atom.CONTENT))
+    let up = h.doc.at(n).parent
+    while up.is_some() && !h.doc.is_element(up, base.atom.HEAD) { up = h.doc.at(up).parent }
+    if up.is_none() {
+        csp_say(mut h, "error", "The Content Security Policy '$text' was delivered via a <meta> element outside the document's <head>, which is disallowed. The policy has been ignored.", h.doc.url)
+        return
+    }
+    let out: Vec<CspPolicy> = []
+    csp_parse([text], false, mut out)
+    for p in mut out { p.rules.retain { r => !(r.name is "frame-ancestors" | "sandbox" | "report-uri") } }
+    for p in out { h.view.csp.push(p.clone()) }
+}
+
+priv fn csp_say(mut h: Host, level: str, text: str, url: str) {
+    h.note(text)
+    if h.tools.on { h.tools.events.push(.Log { doc: h.at, source: "security", level: base.own(level), text: base.own(text), url: base.own(url), failed: 0 }) }
+}
+
+/// Directives that stand in for one that a policy doesn't have, nearest first.
+priv fn csp_chain(name: str) -> Vec<str> {
+    match name {
+        "script-src-elem" => ["script-src-elem", "script-src", "default-src"]
+        "script-src-attr" => ["script-src-attr", "script-src", "default-src"]
+        "script-src" => ["script-src", "default-src"]
+        "style-src-elem" => ["style-src-elem", "style-src", "default-src"]
+        "style-src-attr" => ["style-src-attr", "style-src", "default-src"]
+        "frame-src" => ["frame-src", "child-src", "default-src"]
+        "worker-src" => ["worker-src", "child-src", "script-src", "default-src"]
+        "base-uri" => ["base-uri"], "form-action" => ["form-action"]
+        "img-src" => ["img-src", "default-src"], "font-src" => ["font-src", "default-src"], "media-src" => ["media-src", "default-src"]
+        "object-src" => ["object-src", "default-src"], "manifest-src" => ["manifest-src", "default-src"]
+        _ => ["connect-src", "default-src"]
+    }
+}
+
+priv fn csp_rule(p: CspPolicy, name: str) -> Option<u64> {
+    for want in csp_chain(name) { if p.rules.find_index({ r => r.name == want }) is .Some(i) { return .Some(i) } }
+    .None
+}
+
+priv fn csp_text(r: CspRule) -> str { if r.sources.is_empty() { "${r.name} " } else { "${r.name} ${std.text.join(r.sources, " ")}" } }
+
+/// Whether a source expression covers an address, path and all.
+priv fn csp_covers(expression: str, url: std.url.Url, own: net.CspOrigin, redirected: bool = false) -> bool {
+    let e = expression.ascii_lower_str()
+    if e.starts_with("'") && e != "'self'" { return false }
+    if e.ends_with(":") && !e.contains("/") { return net.csp_scheme_fits(e[..e.len() - 1], url.scheme) }
+    if e == "*" { return url.scheme is "http" | "https" | "ws" | "wss" || url.scheme == own.scheme }
+    let .Some(a) = net.csp_origin(url.origin()) else { return false }
+    // Sockets go where requests may.
+    if a.scheme == "ws" && own.scheme == "http" && e == "'self'" { a.scheme = "http" }
+    if a.scheme == "wss" && own.scheme is "http" | "https" && e == "'self'" { a.scheme = "https" }
+    let whole = shorn(expression, '/')
+    let from: u64 = if (try whole.find("://")) is .Ok(i) { i + 3 } else { 0 }
+    let slash = whole.find_from("/", from) ?? whole.len()
+    if !net.csp_source_covers(whole[..slash], a, own) { return false }
+    if redirected { return true }
+    let given = expression.find_from("/", from) ?? expression.len()
+    let path = expression[given..]
+    if path == "" || path == "/" { return true }
+    if path.ends_with("/") { url.path.starts_with(path) } else { url.path == path }
+}
+
+/// Without what it ends in over and over.
+priv fn shorn(text: str, last: u8) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == last { end -= 1 }
+    base.own(text[..end])
+}
+
+/// The nonce of an element: what a script gave it, else its attribute.
+priv fn csp_nonce(h: Host, n: base.NodeId) -> str {
+    if n.is_none() { return "" }
+    if h.html_api.fields.get_view(html_key(h, n)) is .Some(i) && h.html_api.data[i.to_owned()].nonce is .Some(v) { return base.own(v) }
+    let a = h.doc.atoms.find("nonce") ?? return ""
+    base.own(attr_or_empty(h.doc, n, a))
+}
+
+priv fn csp_strict(r: CspRule, name: str) -> bool { name.starts_with("script-src") && r.sources.any({ s => base.own(s).ascii_lower_str() == "'strict-dynamic'" }) }
+
+/// Whether every enforced policy lets an explicit origin use `url` for `name`. `node` is the element
+/// that asks, `parser` whether the parser made it. What isn't allowed is told, unless `quiet`.
+priv fn csp_url_from(mut h: Host, name: str, url: str, own: net.CspOrigin, node: base.NodeId, parser: bool, quiet: bool, redirected: bool = false) -> bool {
+    if h.view.csp.is_empty() { return true }
+    let u = std.url.parse(url) catch { std.Malformed { .. } => return true }
+    let nonce = if name is "script-src-elem" | "style-src-elem" { csp_nonce(h, node) } else { "" }
+    // A policy that lists every hash of the element's `integrity` allows the file, which is checked when it comes.
+    let sums = if name == "script-src-elem" { integrity_sums(h, node) } else { [] }
+    let ok = true
+    for i in 0..h.view.csp.len() {
+        let k = csp_rule(h.view.csp[i], name) ?? continue
+        let r: view CspRule = h.view.csp[i].rules[k]
+        if nonce != "" && r.sources.contains("'nonce-$nonce'") { continue }
+        if !sums.is_empty() && sums.all({ s => r.sources.contains(s) }) { continue }
+        let good = if csp_strict(r, name) { !parser } else { r.sources.any({ s => csp_covers(s, u, own, redirected) }) }
+        if good { continue }
+        let report = h.view.csp[i].report
+        if !report { ok = false }
+        if quiet { continue }
+        let text = csp_text(r)
+        let used = r.name.clone()
+        let visible = if redirected && name == "script-src" { fetch_origin(url) } else { base.own(url) }
+        let what = match name {
+            "script-src" => "Loading the script '$visible' violates", "script-src-elem" => "Loading the script '$url' violates", "style-src-elem" => "Loading the stylesheet '$url' violates", "img-src" => "Loading the image '$url' violates"
+            "font-src" => "Loading the font '$url' violates", "media-src" => "Loading media from '$url' violates", "object-src" => "Loading plugin data from '$url' violates"
+            "frame-src" => "Framing '$url' violates", "worker-src" => "Creating a worker from '$url' violates", "base-uri" => "Setting the document's base URI to '$url' violates"
+            "form-action" => "Sending form data to '$url' violates", "manifest-src" => "Loading manifest from '$url' violates", _ => "Connecting to '$url' violates"
+        }
+        let note = if used != name && name != "frame-src" && name != "worker-src" || used == "default-src" { " Note that '$name' was not explicitly set, so '$used' is used as a fallback." } else { "" }
+        let end = if name == "frame-src" { " The request has been blocked.\n" } else { " The action has been blocked." }
+        if report { end = " The policy is report-only, so the violation has been logged but no further action has been taken." }
+        csp_say(mut h, if report { "info" } else { "error" }, "$what the following Content Security Policy directive: \"$text\".$note$end", visible)
+        let short = if redirected && name == "script-src" { visible.clone() } else if u.scheme is "http" | "https" | "ws" | "wss" { strip_fragment(url) } else { u.scheme.clone() }
+        csp_breach(mut h, name, text, short, report, base.NO_NODE)
+    }
+    if !ok && !quiet && h.tools.on && u.scheme is "http" | "https" {
+        let kind = match name {
+            "script-src-elem" => "Script", "style-src-elem" => "Stylesheet", "img-src" => "Image", "font-src" => "Font", "media-src" => "Media"
+            "connect-src" => "Fetch", "object-src" => "Other", _ => ""
+        }
+        let doc = h.at
+        if kind != "" { h.tools.events.push(.Refused { doc, url: base.own(url), kind, why: "csp" }) }
+    }
+    ok
+}
+
+/// Whether every enforced policy lets the current document use `url` for `name`.
+priv fn csp_url(mut h: Host, name: str, url: str, node: base.NodeId, parser: bool, quiet: bool, redirected: bool = false) -> bool {
+    if h.view.csp.is_empty() { return true }
+    let origin = if h.view.opaque_origin { fetch_origin(h.doc.url) } else { frame_origin(h, h.at) }
+    csp_url_from(mut h, name, url, net.csp_origin(origin) ?? net.CspOrigin {}, node, parser, quiet, redirected)
+}
+
+/// The directive that governs a request of this destination, or "" when none does.
+pub fn csp_directive_for(dest: net.Dest) -> str {
+    match dest {
+        .Image => "img-src", .Font => "font-src", .Media => "media-src"
+        .Fetch | .Xhr | .WebSocket => "connect-src", .Worker => "worker-src"
+        .Script => "script-src-elem", .Style => "style-src-elem", .Frame => "frame-src"
+        _ => ""
+    }
+}
+
+/// The enforced policies' sources for `name`, for judging redirect targets without paths.
+/// Nonces, integrity hashes and `'strict-dynamic'` already authorize the request whatever its URL.
+pub fn csp_redirect_policy(h: Host, name: str, node: base.NodeId) -> Option<net.CspRedirectPolicy> {
+    if h.view.csp.is_empty() { return .None }
+    let origin = if h.view.opaque_origin { fetch_origin(h.doc.url) } else { frame_origin(h, h.at) }
+    let policy = net.CspRedirectPolicy { own: net.csp_origin(origin) ?? net.CspOrigin {} }
+    let nonce = if name is "script-src-elem" | "style-src-elem" { csp_nonce(h, node) } else { "" }
+    let sums = if name == "script-src-elem" { integrity_sums(h, node) } else { [] }
+    for p in h.view.csp {
+        if p.report { continue }
+        let k = csp_rule(p, name) ?? continue
+        let rule: view CspRule = p.rules[k]
+        if nonce != "" && rule.sources.contains("'nonce-$nonce'") { continue }
+        if !sums.is_empty() && sums.all({ s => rule.sources.contains(s) }) { continue }
+        if csp_strict(rule, name) { continue }
+        let sources: Vec<str> = []
+        for s in rule.sources {
+            let from = if (try s.find("://")) is .Ok(i) { i + 3 } else { 0 }
+            let end = s.find_from("/", from) ?? s.len()
+            sources.push(base.own(s[..end]))
+        }
+        policy.sources.push(move sources)
+    }
+    if policy.sources.is_empty() { .None } else { .Some(move policy) }
+}
+
+/// Whether text in the document may be used: a script, a handler, a sheet or a `style` attribute.
+priv fn csp_inline(mut h: Host, name: str, node: base.NodeId, text: str) -> bool {
+    if h.view.csp.is_empty() { return true }
+    let elem = name.ends_with("-elem")
+    let nonce = if elem { csp_nonce(h, node) } else { "" }
+    let ok = true
+    for i in 0..h.view.csp.len() {
+        let k = csp_rule(h.view.csp[i], name) ?? continue
+        let r: view CspRule = h.view.csp[i].rules[k]
+        if nonce != "" && r.sources.contains("'nonce-$nonce'") { continue }
+        let open = false
+        let keyed = csp_strict(r, name)
+        let hashed = elem
+        for s in r.sources {
+            let low = base.own(s).ascii_lower_str()
+            if low == "'unsafe-inline'" { open = true }
+            if low == "'unsafe-hashes'" { hashed = true }
+            if low.starts_with("'nonce-") || low.starts_with("'sha") { keyed = true }
+        }
+        if open && !keyed { continue }
+        if hashed && r.sources.any({ s => csp_hash(s, text) }) { continue }
+        let report = h.view.csp[i].report
+        if !report { ok = false }
+        let all = csp_text(r)
+        let used = r.name.clone()
+        let what = if name.starts_with("style") { "Applying inline style" } else if elem { "Executing inline script" } else { "Executing inline event handler" }
+        let sum = if name == "script-src-attr" { "..." } else { std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(text)), .Standard) }
+        let more = if elem { "" } else { " Note that hashes do not apply to event handlers, style attributes and javascript: navigations unless the 'unsafe-hashes' keyword is present." }
+        if used == "default-src" { more.push(" Note also that '${if name.starts_with("style") { "style-src" } else { "script-src" }}' was not explicitly set, so 'default-src' is used as a fallback.") }
+        let end = if report { "The policy is report-only, so the violation has been logged but no further action has been taken." } else { "The action has been blocked." }
+        csp_say(mut h, if report { "info" } else { "error" }, "$what violates the following Content Security Policy directive '$all'. Either the 'unsafe-inline' keyword, a hash ('sha256-$sum'), or a nonce ('nonce-...') is required to enable inline execution.$more $end", h.doc.url)
+        csp_breach(mut h, name, all, "inline", report, node)
+    }
+    ok
+}
+
+/// Whether the document's enforced `worker-src` (falling back to `script-src` and `default-src`)
+/// lets `url` start a worker. Local `blob:` and `data:` schemes need their own source expression;
+/// `'self'` and `*` do not cover them. Browsers check this before the worker's hidden document exists.
+pub fn csp_worker_source(mut h: Host, url: str) -> bool {
+    if h.view.csp.is_empty() { return true }
+    let local = url.starts_with("blob:") || url.starts_with("data:")
+    if !local { return csp_url(mut h, "worker-src", url, base.NO_NODE, false, false) }
+    let scheme = if url.starts_with("blob:") { "blob:" } else { "data:" }
+    let ok = true
+    for i in 0..h.view.csp.len() {
+        let k = csp_rule(h.view.csp[i], "worker-src") ?? continue
+        let r: view CspRule = h.view.csp[i].rules[k]
+        if r.sources.any({ s => base.own(s).ascii_lower_str() == scheme }) { continue }
+        let report = h.view.csp[i].report
+        if !report { ok = false }
+        let all = csp_text(r)
+        let what = "Creating a worker from '$url' violates"
+        let msg = if report { "$what the following Content Security Policy directive: \"$all\". The policy is report-only, so the violation has been logged but no further action has been taken." } else { "$what the following Content Security Policy directive: \"$all\". Note that '$scheme' is required to enable this scheme. The action has been blocked." }
+        csp_say(mut h, if report { "info" } else { "error" }, msg, url)
+        csp_breach(mut h, "worker-src", all, scheme[..scheme.len() - 1], report, base.NO_NODE)
+    }
+    ok
+}
+
+/// `'sha256-…'` and the like, for the text itself.
+priv fn csp_hash(source: str, text: str) -> bool {
+    if !source.starts_with("'") || !source.ends_with("'") || source.len() < 10 { return false }
+    let dash = source.find("-") ?? return false
+    let given = base.own(source[dash + 1..source.len() - 1]).replace("-", "+").replace("_", "/")
+    let raw: [u8] = std.bytes.of_str(text)
+    let sum = match base.own(source[1..dash]).ascii_lower_str() {
+        "sha256" => std.enc.base64_str(std.crypto.sha256(raw), .Standard)
+        "sha384" => std.enc.base64_str(std.crypto.sha384(raw), .Standard)
+        "sha512" => std.enc.base64_str(std.crypto.sha512(raw), .Standard)
+        _ => return false
+    }
+    shorn(sum, '=') == shorn(given, '=')
+}
+
+/// Why a script may not make code of a string now, `None` when it may.
+pub fn csp_eval(mut rt: js.Runtime) -> Option<str> {
+    if rt.host.view.csp.is_empty() || rt.host.tools.asked { return .None }
+    let out: Option<str> = .None
+    for i in 0..rt.host.view.csp.len() {
+        let k = csp_rule(rt.host.view.csp[i], "script-src") ?? continue
+        let r: view CspRule = rt.host.view.csp[i].rules[k]
+        if r.sources.any({ s => base.own(s).ascii_lower_str() == "'unsafe-eval'" }) { continue }
+        let report = rt.host.view.csp[i].report
+        let all = csp_text(r)
+        let start = "Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: "
+        let url = rt.host.doc.url.clone()
+        csp_say(mut rt.host, if report { "info" } else { "error" }, "$start\"$all\".\n${if report { "The policy is report-only, so the violation has been logged but no further action has been taken." } else { " The action has been blocked." }}", url)
+        csp_breach(mut rt.host, "script-src", all, "eval", report, base.NO_NODE)
+        if !report && out.is_none() { out = .Some("$start$all\".\n") }
+    }
+    out
+}
+
+/// Why a script may not compile or instantiate a WebAssembly module now, `None` when it may.
+pub fn csp_wasm(mut rt: js.Runtime) -> Option<str> {
+    if rt.host.view.csp.is_empty() || rt.host.tools.asked { return .None }
+    let out: Option<str> = .None
+    for i in 0..rt.host.view.csp.len() {
+        let k = csp_rule(rt.host.view.csp[i], "script-src") ?? continue
+        let r: view CspRule = rt.host.view.csp[i].rules[k]
+        if r.sources.any({ s => base.own(s).ascii_lower_str() == "'wasm-unsafe-eval'" }) || r.sources.any({ s => base.own(s).ascii_lower_str() == "'unsafe-eval'" }) { continue }
+        let report = rt.host.view.csp[i].report
+        let all = csp_text(r)
+        let start = "Compiling or instantiating WebAssembly module violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: "
+        let url = rt.host.doc.url.clone()
+        csp_say(mut rt.host, if report { "info" } else { "error" }, "$start\"$all\".\n${if report { "The policy is report-only, so the violation has been logged but no further action has been taken." } else { " The action has been blocked." }}", url)
+        csp_breach(mut rt.host, "script-src", all, "wasm-eval", report, base.NO_NODE)
+        if !report && out.is_none() { out = .Some("$start\"$all\".\n") }
+    }
+    out
+}
+
+priv const CSP_BREACHES: u64 = 256
+
+priv fn csp_breach(mut h: Host, name: str, policy: str, blocked: str, report: bool, node: base.NodeId) {
+    if h.tools.on { h.tools.events.push(.Issue { doc: h.at, directive: base.own(name), blocked: base.own(blocked), report }) }
+    if !h.o.scripts || h.view.csp_told.len() >= CSP_BREACHES { return }
+    h.view.csp_told.push(CspBreach { directive: base.own(name), policy: base.own(policy), blocked: base.own(blocked), report, node, line: if h.doc.script_node == node && node.is_some() { h.doc.script_row + 1 } else { 0 } })
+    h.schedule(.Breach, h.view.csp_told.len().to_u32() - 1, 0, false)
+}
+
+/// Tell the page of one.
+priv fn csp_event(mut rt: js.Runtime, i: u32) {
+    if i >= rt.host.view.csp_told.len() { return }
+    let b = rt.host.view.csp_told[i].clone()
+    let at = if b.node.is_some() && connected(rt.host.doc, b.node) { b.node } else { rt.host.doc.root }
+    let target = if rt.host.platform.realm.worker_cls != 0 { unwrap(rt, rt.global()) } else { node_target(rt.host.doc, at) }
+    let place = strip_fragment(rt.host.doc.url)
+    let init = SecurityPolicyViolationEventInit { base: EventInit { bubbles: true, composed: true }, document_uri: place.clone(), source_file: if b.line > 0 { place } else { "" }
+        blocked_uri: b.blocked.clone(), violated_directive: b.directive.clone(), effective_directive: b.directive.clone(), original_policy: b.policy.clone()
+        sample: b.sample.clone(), disposition: if b.report { "report" } else { "enforce" }, line_number: b.line, status_code: 200 }
+    let h = SecurityPolicyViolationEvent_new(mut rt, "securitypolicyviolation", init)
+    let _ = dispatch_event(mut rt, target, h, true)
+}
+
+pub fn SecurityPolicyViolationEvent_new(mut rt: js.Runtime, name: str, init: SecurityPolicyViolationEventInit) -> Handle {
+    let h = new_event(mut rt, CLS_SECURITY_POLICY_VIOLATION_EVENT, name, init.base)
+    let o = event_data(mut rt, h)
+    init.fill(mut rt, o)
+    h
+}
+priv fn breach_text(mut rt: js.Runtime, this: Handle, key: str) -> js.Value { field_or(mut rt, this, key, js.EMPTY_STRING) }
+pub fn SecurityPolicyViolationEvent_document_uri(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "documentURI") }
+pub fn SecurityPolicyViolationEvent_referrer(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "referrer") }
+pub fn SecurityPolicyViolationEvent_blocked_uri(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "blockedURI") }
+pub fn SecurityPolicyViolationEvent_violated_directive(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "violatedDirective") }
+pub fn SecurityPolicyViolationEvent_effective_directive(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "effectiveDirective") }
+pub fn SecurityPolicyViolationEvent_original_policy(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "originalPolicy") }
+pub fn SecurityPolicyViolationEvent_source_file(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "sourceFile") }
+pub fn SecurityPolicyViolationEvent_sample(mut rt: js.Runtime, this: Handle) -> js.Value { breach_text(mut rt, this, "sample") }
+pub fn SecurityPolicyViolationEvent_disposition(mut rt: js.Runtime, this: Handle) -> js.Value { let v = rt.str("enforce"); field_or(mut rt, this, "disposition", v) }
+pub fn SecurityPolicyViolationEvent_status_code(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "statusCode", js.Value.int(0)) }
+pub fn SecurityPolicyViolationEvent_line_number(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "lineNumber", js.Value.int(0)) }
+pub fn SecurityPolicyViolationEvent_column_number(mut rt: js.Runtime, this: Handle) -> js.Value { field_or(mut rt, this, "columnNumber", js.Value.int(0)) }
+
+/// The directive for what a request is for. Scripts, sheets and documents are looked at where they're
+/// asked for, by the element that asks.
+priv fn csp_request(mut h: Host, req: net.Request, what: Load) -> bool {
+    if h.view.csp.is_empty() { return true }
+    let name = match req.dest {
+        .Image => "img-src", .Font => "font-src", .Media => "media-src", .Fetch | .Xhr | .WebSocket => "connect-src", .Worker => "worker-src"
+        .Script => "script-src-elem", .Style => "style-src-elem"
+        _ => return true
+    }
+    // Asked for early: whoever needs it says what is wrong with it.
+    if what is .Preload(_) { return csp_url(mut h, name, req.url, base.NO_NODE, false, true) }
+    if req.dest is .Script | .Style { return true }
+    let ok = csp_url(mut h, name, req.url, base.NO_NODE, false, false)
+    if !ok && req.dest is .Fetch { csp_say(mut h, "error", "Fetch API cannot load ${req.url}. Refused to connect because it violates the document's Content Security Policy.", req.url) }
+    ok
+}
+
+/// Take the `style` attribute of `n` out of the cascade when no policy wants it there.
+priv fn csp_style_attribute(mut h: Host, n: base.NodeId) {
+    let text = base.own(attr_or_empty(h.doc, n, base.atom.STYLE))
+    // Nor a page that the browser makes around a text, a picture or a feed: the server's policy is about its own markup.
+    if text == "" || h.view.self_made || csp_inline(mut h, "style-src-attr", n, text) { let _ = h.doc.unstyled.remove(n.ix) } else { let _ = h.doc.unstyled.insert(n.ix) }
+}

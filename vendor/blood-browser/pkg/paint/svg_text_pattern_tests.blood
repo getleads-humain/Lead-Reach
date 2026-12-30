@@ -1,0 +1,77 @@
+namespace paint
+
+/// Red on the left half of each 20px, blue on the right: how many pixels of each a line of text shows where it should.
+priv fn striped(name:str) -> (u32,u32) {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    let svg = element(mut d,html,"svg",[("width","60"),("height","30")])
+    let tile = element(mut d,svg,"pattern",[("id","tile"),("patternUnits","userSpaceOnUse"),("width","20"),("height","20")])
+    let _ = element(mut d,tile,"rect",[("width","10"),("height","20"),("fill","red")])
+    let _ = element(mut d,tile,"rect",[("x","10"),("width","10"),("height","20"),("fill","blue")])
+    let _ = element(mut d,tile,"path",[("id","line"),("d","M 0 26 L 60 26")])
+    let ink = "url(#tile)"
+    let line = element(mut d,svg,"text",[("y",if name == "textPath" { "0" } else { "26" }),("font-size","30"),("fill",if name == "text" { ink } else { "none" })])
+    if name != "text" { line = element(mut d,line,name,[("href","#line"),("fill",ink)]) }
+    let chars = d.create_text("MM")
+    d.append(line,chars)
+    let db = fonts.FontDb.new()
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let tree = layout.run(d,st,mut db,Map.new(),layout.Options { viewport:base.Size { w:60.0,h:30.0 } })
+    let bm = render(tree,d,st,mut db,Images.new(),Options {clip:rect(0.0,0.0,60.0,30.0)})
+    let red:u32 = 0
+    let blue:u32 = 0
+    for y in 0u32..30 {
+        for x in 0u32..60 {
+            let color = pixel(bm,x,y)
+            if color == rgb(255,0,0) && x % 20 < 10 { red += 1 }
+            if color == rgb(0,0,255) && x % 20 >= 10 { blue += 1 }
+        }
+    }
+    (red,blue)
+}
+
+test "SVG text is filled with a pattern" {
+    let ink = striped("text")
+    assert ink.0 > 20 && ink.1 > 20
+}
+
+test "SVG text in a tspan is filled with a pattern" {
+    let ink = striped("tspan")
+    assert ink.0 > 20 && ink.1 > 20
+}
+
+test "SVG text along a path is filled with a pattern" {
+    let ink = striped("textPath")
+    assert ink.0 > 20 && ink.1 > 20
+}
+
+/// A self-referential text pattern must terminate through the shared SVG budget.
+test "SVG text pattern recursion shares the budget" {
+    let d = dom.Document.new()
+    let html = d.create_element("html")
+    d.append(d.root,html)
+    let svg = element(mut d,html,"svg",[("width","60"),("height","30")])
+    let tile = element(mut d,svg,"pattern",[("id","tile"),("patternUnits","userSpaceOnUse"),("width","20"),("height","20")])
+    let nested = element(mut d,tile,"text",[("y","18"),("font-size","20"),("fill","url(#tile)")])
+    d.append(nested,d.create_text("M"))
+    let outer = element(mut d,svg,"text",[("y","26"),("font-size","30"),("fill","url(#tile)")])
+    d.append(outer,d.create_text("MM"))
+    let after = element(mut d,svg,"rect",[("x","40"),("y","0"),("width","20"),("height","30"),("fill","red")])
+    let e = css.Engine.new(css.Media {})
+    let st = e.style_all(mut d)
+    let db = fonts.FontDb.new()
+    let p = Painter { c: Device { canvas: raster.Canvas.new(60,30) },cache: Cache.new(),m: base.IDENTITY,
+        cull: rect(0.0,0.0,60.0,30.0),states: [],depth: 0,text_mask: false }
+    let budget:u32 = 3
+    let g = Svg { d, root: svg, css: .Some(st), images: Images.new() }
+    // This reaches recursive text-pattern painting before its node budget is spent,
+    // unlike the separate depth-12 pattern guard.
+    svg_node(mut p,mut db,g,outer,Pen { size:base.Size { w:60.0,h:30.0 } },0,mut budget)
+    assert budget == 0
+    svg_node(mut p,mut db,g,after,Pen { size:base.Size { w:60.0,h:30.0 } },1,mut budget)
+    let bm = p.c.canvas.finish()
+    // Canvas starts transparent, and the post-budget red rectangle is skipped.
+    assert pixel(bm,50,15) == base.TRANSPARENT
+}

@@ -1,0 +1,236 @@
+/// Markup in and out: `innerHTML` and family, `DOMParser`, `XMLSerializer`.
+namespace web
+
+/// Fragment parsing and serialization must agree with the document
+/// parser about noscript, even when the caller uses a debugger realm.
+priv fn markup_scripting(rt: js.Runtime) -> bool {
+    rt.host.o.scripts && !rt.host.tools.scripts_off && !rt.host.view.sandbox_scripts
+}
+
+/// "Fragment serializing": HTML or XML as the node's document is.
+priv fn markup_of(d: dom.Document, n: base.NodeId, outer: bool, scripts: bool) -> str {
+    if d.is_html(doc_of(d, n)) { html.serialize_with_scripting(d, n, outer, scripts) } else { xml_markup(d, n, outer) }
+}
+
+pub fn Element_inner_html(rt: js.Runtime, this: base.NodeId) -> str { markup_of(rt.host.doc, this, false, markup_scripting(rt)) }
+pub fn Element_outer_html(rt: js.Runtime, this: base.NodeId) -> str { markup_of(rt.host.doc, this, true, markup_scripting(rt)) }
+pub fn ShadowRoot_inner_html(rt: js.Runtime, this: base.NodeId) -> str { markup_of(rt.host.doc, this, false, markup_scripting(rt)) }
+
+/// Fails when there is no memory for the nodes `text` may make: a tag can make an element and a text.
+pub fn markup_room(mut rt: js.Runtime, text: str) fails { js.Throw } {
+    if text.len() < 65_536 { return }
+    let bytes: [u8] = text
+    let tags = std.bytes.count_byte(bytes, '<')
+    rt.room(tags * 2 * NODE_BYTES + text.len())?
+}
+
+/// About what one node of the tree takes, its wrapper not counted.
+pub const NODE_BYTES: u64 = 192
+
+/// Fails when there is no memory for a copy of the tree at `n`.
+pub fn copy_room(mut rt: js.Runtime, n: base.NodeId) fails { js.Throw } {
+    let count: u64 = 1
+    let at = n
+    loop {
+        if rt.host.doc.nodes[at.ix].first.is_some() { at = rt.host.doc.nodes[at.ix].first }
+        else {
+            while at != n && rt.host.doc.nodes[at.ix].next.is_none() { at = rt.host.doc.nodes[at.ix].parent }
+            if at == n { break }
+            at = rt.host.doc.nodes[at.ix].next
+        }
+        count += 1
+    }
+    rt.room(count * NODE_BYTES)?
+}
+
+/// "Fragment parsing": `text` as it would be inside `context`, in a fragment of the same document.
+/// With `quiet` its drawings and details tell nobody: it still has to be cleaned.
+pub fn parse_markup(mut rt: js.Runtime, context: base.NodeId, text: str, shadows: bool, detached: bool = false, quiet: bool = false) -> base.NodeId fails { js.Throw } {
+    let doc = doc_of(rt.host.doc, context)
+    let made = rt.host.doc.nodes.len()
+    markup_room(mut rt, text)?
+    if rt.host.doc.is_html(doc) {
+        let f = html.parse_fragment_with(mut rt.host.doc, context, text, html.Options { scripting: markup_scripting(rt), shadow_roots: shadows })
+        let registry = if rt.host.doc.is_element(context, base.atom.TEMPLATE) { NO_SLOT } else { registry_of(rt.host, context) }
+        if registry != 0 { scope_fragment(mut rt.host, f, registry) }
+        // Connected insertions enqueue upgrades after the outgoing children's
+        // disconnect reactions. A detached fragment has no such insertion step.
+        if registry != NO_SLOT && rt.host.dom.custom.active() && (detached || !rt.host.doc.is_connected(context)) {
+            upgrade_tree(mut rt, f, registry)
+        }
+        if rt.host.o.visuals && !rt.host.doc.is_element(context, base.atom.TEMPLATE) {
+            let owner = Node_owner_document(mut rt, context)
+            images_made(mut rt, f, owner)
+        }
+        if !quiet {
+            if rt.host.doc.is_element(context, base.atom.TEMPLATE) || !in_window(rt.host, context) { let _ = markup_made(mut rt.host, made) } else { fragment_made(mut rt, made) }
+        }
+        return f
+    }
+    let f = parse_xml_fragment(mut rt, context, text)?
+    let registry = registry_of(rt.host, context)
+    if registry != 0 { scope_fragment(mut rt.host, f, registry) }
+    f
+}
+
+/// Parsed inside an element that declares every prefix `context` knows.
+priv fn parse_xml_fragment(mut rt: js.Runtime, context: base.NodeId, text: str) -> base.NodeId fails { js.Throw } {
+    let source = "<r"
+    let known: Vec<str> = []
+    let at = context
+    if rt.host.doc.nodes[at.ix].kind is .Fragment { at = rt.host.doc.nodes[at.ix].host }
+    let d: view dom.Document = rt.host.doc
+    let space = if at.is_some() { locate_namespace(d, at, "") } else { "" }
+    if !space.is_empty() { source.push(" xmlns=\"${escape_attr(space)}\"") }
+    while at.is_some() {
+        for a in d.nodes[at.ix].attrs {
+            if !(a.ns is .XmlNs) || a.prefix == base.NO_ATOM { continue }
+            let p = base.own(d.atoms.text(a.name))
+            if known.contains(p) { continue }
+            source.push(" xmlns:$p=\"${escape_attr(a.value)}\"")
+            known.push(move p)
+        }
+        at = Node_parent_element(d, at)
+    }
+    source.push(">")
+    source.push(text)
+    source.push("</r>")
+    let parsed = html.parse_xml_checked(source) catch { html.XmlError { .. } => { fail dom_error(mut rt, "SyntaxError", "The markup is not well-formed") } }
+    let f = rt.host.doc.create_fragment()
+    let c = parsed.nodes[Document_document_element(parsed, parsed.root).ix].first
+    while c.is_some() {
+        let x = rt.host.doc.graft(parsed, c)
+        rt.host.doc.append(f, x)
+        c = parsed.nodes[c.ix].next
+    }
+    f
+}
+
+priv fn escape_attr(s: str) -> str { s.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;") }
+
+/// The node whose children `innerHTML` replaces: a template's content instead of itself.
+priv fn content_target(d: dom.Document, n: base.NodeId) -> base.NodeId {
+    let c = d.nodes[n.ix].content
+    if c.is_some() { c } else { n }
+}
+
+pub fn set_inner_html(mut rt: js.Runtime, n: base.NodeId, text: str, shadows: bool) fails { js.Throw } {
+    let target = content_target(rt.host.doc, n)
+    let f = if text.is_empty() { base.NO_NODE } else { parse_markup(mut rt, n, text, shadows)? }
+    replace_all(mut rt, target, f)
+}
+
+pub fn Element_set_inner_html(mut rt: js.Runtime, this: base.NodeId, v: str) fails { js.Throw } { set_inner_html(mut rt, this, v, false)? }
+pub fn ShadowRoot_set_inner_html(mut rt: js.Runtime, this: base.NodeId, v: str) fails { js.Throw } { set_inner_html(mut rt, this, v, false)? }
+pub fn Element_set_html_unsafe(mut rt: js.Runtime, this: base.NodeId, v: str) fails { js.Throw } { set_inner_html(mut rt, this, v, true)? }
+pub fn ShadowRoot_set_html_unsafe(mut rt: js.Runtime, this: base.NodeId, v: str) fails { js.Throw } { set_inner_html(mut rt, this, v, true)? }
+
+priv fn get_html(rt: js.Runtime, n: base.NodeId, o: GetHTMLOptions) -> str {
+    html.serialize_with(rt.host.doc, n, false, html.Serialization {
+        scripting: markup_scripting(rt), serializable_shadow_roots: o.serializable_shadow_roots, shadow_roots: o.shadow_roots.clone()
+    })
+}
+pub fn Element_get_html(rt: js.Runtime, this: base.NodeId, o: GetHTMLOptions) -> str { get_html(rt, this, o) }
+pub fn ShadowRoot_get_html(rt: js.Runtime, this: base.NodeId, o: GetHTMLOptions) -> str { get_html(rt, this, o) }
+
+/// A `<body>` to parse in when there is no better context.
+priv fn body_context(mut rt: js.Runtime, owner: base.NodeId) -> base.NodeId {
+    make_element(mut rt, owner, base.atom.BODY, dom.Namespace { ns: .Html }, base.NO_ATOM)
+}
+
+pub fn Element_set_outer_html(mut rt: js.Runtime, this: base.NodeId, v: str) fails { js.Throw } {
+    let parent = rt.host.doc.nodes[this.ix].parent
+    if parent.is_none() { return }
+    if rt.host.doc.nodes[parent.ix].kind is .Document { fail dom_error(mut rt, "NoModificationAllowedError", "This element's parent is a Document, which may not be modified.") }
+    let context = if rt.host.doc.nodes[parent.ix].kind is .Fragment { body_context(mut rt, doc_of(rt.host.doc, this)) } else { parent }
+    let f = parse_markup(mut rt, context, v, false)?
+    replace_node(mut rt, parent, f, this)?
+}
+
+pub fn Element_insert_adjacent_html(mut rt: js.Runtime, this: base.NodeId, position: str, text: str) fails { js.Throw } {
+    let p = adjacent(mut rt, this, position)?
+    let context = this
+    if p.parent != this {
+        context = p.parent
+        if context.is_none() || rt.host.doc.nodes[context.ix].kind is .Document {
+            fail dom_error(mut rt, "NoModificationAllowedError", "The element has no parent element")
+        }
+    }
+    let e: view dom.Node = rt.host.doc.nodes[context.ix]
+    if (!(e.kind is .Element) && e.flags & dom.F_SHADOW_ROOT == 0) || (e.name == base.atom.HTML && is_html_in_html(rt.host.doc, context)) {
+        context = body_context(mut rt, doc_of(rt.host.doc, this))
+    }
+    let f = parse_markup(mut rt, context, text, false)?
+    pre_insert(mut rt, p.parent, f, p.before)?
+}
+
+// DOMParser and XMLSerializer
+
+pub struct DOMParser {}
+pub fn DOMParser_new(mut rt: js.Runtime) -> Handle { add_dom_parser(mut rt, DOMParser {}) }
+
+/// Parse an HTML document beside the page's own. The parser builds under `Document.root`, so that
+/// is lent to the new document for a while.
+pub fn parse_html_document(mut rt: js.Runtime, text: str, options: html.Options) -> base.NodeId {
+    let doc = rt.host.doc.create_document(dom.DocInfo { url: rt.host.doc.url.clone() }, 0)
+    parse_into(mut rt, doc, text, options)
+    doc
+}
+
+/// Parse a whole text as the contents of `doc`, a document without a window.
+pub fn parse_into(mut rt: js.Runtime, doc: base.NodeId, text: str, options: html.Options) {
+    let root = rt.host.doc.root
+    let quirks = rt.host.doc.quirks
+    let logging = rt.host.doc.log_mutations
+    let version = rt.host.doc.version
+    rt.host.doc.root = doc
+    rt.host.doc.quirks = .No
+    rt.host.doc.log_mutations = false
+    let made = rt.host.doc.nodes.len()
+    let p = html.Parser.new(options)
+    p.feed_text(mut rt.host.doc, text)
+    p.finish()
+    while !(p.run(mut rt.host.doc) is .Done) {}
+    // Its handlers never run, but a script can listen.
+    let _ = markup_made(mut rt.host, made)
+    if rt.host.doc.more.get_cloned(doc.ix) is .Some(i) {
+        let info = i.clone()
+        info.quirks = rt.host.doc.quirks
+        rt.host.doc.more.insert(doc.ix, move info)
+    }
+    rt.host.doc.root = root
+    rt.host.doc.quirks = quirks
+    rt.host.doc.log_mutations = logging
+    // All of it is one change, of a document that nobody shows.
+    rt.host.doc.version = version
+    rt.host.doc.note_state(doc)
+    let c = rt.host.doc.nodes[doc.ix].first
+    while c.is_some() {
+        rt.host.doc.adopt(c, doc)
+        c = rt.host.doc.nodes[c.ix].next
+    }
+}
+
+pub fn DOMParser_parse_from_string(mut rt: js.Runtime, this: Handle, text: str, kind: DOMParserSupportedType) -> base.NodeId {
+    let content_type = base.own(kind.text())
+    if content_type == "text/html" { return parse_html_document(mut rt, text, html.Options { shadow_roots: false }) }
+    let parsed = html.parse_xml(text)
+    let doc = rt.host.doc.create_document(dom.DocInfo { url: rt.host.doc.url.clone(), content_type: move content_type }, dom.F_XML | dom.F_XML_DOCUMENT)
+    let c = parsed.nodes[parsed.root.ix].first
+    while c.is_some() {
+        let x = rt.host.doc.graft(parsed, c)
+        rt.host.doc.adopt(x, doc)
+        rt.host.doc.append(doc, x)
+        c = parsed.nodes[c.ix].next
+    }
+    doc
+}
+
+pub fn Document_parse_html_unsafe(mut rt: js.Runtime, text: str) -> base.NodeId { parse_html_document(mut rt, text, html.Options {}) }
+
+pub struct XMLSerializer {}
+pub fn XMLSerializer_new(mut rt: js.Runtime) -> Handle { add_xml_serializer(mut rt, XMLSerializer {}) }
+pub fn XMLSerializer_serialize_to_string(rt: js.Runtime, this: Handle, root: base.NodeId) -> str {
+    if rt.host.doc.nodes[root.ix].kind is .Attribute { return "" }
+    xml_markup(rt.host.doc, root, true)
+}

@@ -1,0 +1,20 @@
+namespace paint
+
+test "external symbol paints with use viewport and inherited paint, not the sprite document" {
+    let pg = page(72.0,36.0)
+    let b = add_box(mut pg,1,"svg",rect(0.0,0.0,72.0,36.0),base.TRANSPARENT)
+    let svg = pg.t.boxes[b].node
+    pg.d.nodes[svg.ix].ns = .Svg
+    pg.t.boxes[b].kind = .Replaced
+    let u = element(mut pg.d,svg,"use",[("href","icons.svg#piece"),("x","20"),("width","40"),("height","20"),("fill","red")])
+    let d = dom.Document.new()
+    let top = d.root
+    let root = element(mut d,top,"svg",[])
+    let symbol = element(mut d,root,"symbol",[("id","piece"),("viewBox","0 0 10 10")])
+    let _ = element(mut d,symbol,"rect",[("width","10"),("height","10")])
+    let _ = element(mut d,root,"rect",[("width","72"),("height","36"),("fill","blue")])
+    let _ = pg.im.add_node(u,.Vector(move d))
+    let bm = shot(mut pg)
+    assert pixel(bm,32,12) == rgb(255,0,0)
+    assert pixel(bm,22,12) == base.WHITE && pixel(bm,32,30) == base.WHITE
+}

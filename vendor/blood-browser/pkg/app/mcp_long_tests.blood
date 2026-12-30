@@ -1,0 +1,34 @@
+namespace app
+
+priv fn long_id(text: str) -> str {
+    let whole = long_line()
+    long_feed(mut whole,std.bytes.of_str(text))
+    // The same in pieces, as a pipe delivers it.
+    let pieces = long_line()
+    for b in std.bytes.of_str(text) { long_feed(mut pieces,[b]) }
+    assert whole.id == pieces.id
+    whole.id
+}
+
+test "an oversized request is answered with its own id" {
+    assert long_id(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"id":9}}"#) == "2"
+    // The official TypeScript SDK writes the id last.
+    assert long_id(r#"{"method":"m","params":{"a":[{"id":1}],"b":"\"id\":3,}"},"jsonrpc":"2.0","id":"a\"b"}"#) == r#""a\"b""#
+    assert long_id(r#"{ "id" : -7 , "params" : { } }"#) == "-7"
+}
+
+test "an oversized request recognizes escaped id keys across chunks" {
+    assert long_id(r#"{"i\u0064":11,"params":{"id":9}}"#) == "11"
+    assert long_id(r#"{"params":{},"\u0069\u0064":"last"}"#) == r#""last""#
+    assert long_id(r#"{"i\\u0064":3,"params":{"i\u0064":4}}"#) == "null"
+}
+
+test "an oversized request without a usable id is answered with null" {
+    assert long_id(r#"{"method":"note","params":{"id":4}}"#) == "null"
+    assert long_id(r#"{"id":{"id":1},"method":"m"}"#) == "null"
+    assert long_id(r#"{"id":[1],"method":"m"}"#) == "null"
+    assert long_id(r#"{"id":1.5}"#) == "null"
+    assert long_id(r#"[{"id":1}]"#) == "null"
+    assert long_id("not json } ] , :") == "null"
+    assert long_id("{\"id\":\"${"x".repeat(400)}\"}") == "null"
+}

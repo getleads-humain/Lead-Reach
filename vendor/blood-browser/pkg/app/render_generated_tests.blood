@@ -1,0 +1,23 @@
+namespace app
+
+test "inline generated URL content uses the loaded image size and advances the following box" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o = render(Job {
+            width: 70, height: 40
+            html: .Some("""
+                <!doctype html><style>
+                body{margin:0;line-height:0}
+                div{display:inline-block;background:blue}
+                div::before{content:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='29' height='14'%3E%3Crect width='29' height='14' fill='red'/%3E%3C/svg%3E")}
+                div::after{display:inline-block;content:'';width:14px;height:14px;background:lime}
+                </style><div></div>
+                """)
+        })
+        assert o.fail is .None
+        let png = image.decode(o.body, image.Caps.default())?
+        let left = (5 * png.w + 8) * 4
+        let right = (5 * png.w + 36) * 4
+        assert png.pixels[left] == 255 && png.pixels[left+1] == 0
+        assert png.pixels[right] == 0 && png.pixels[right+1] == 255
+    }
+}

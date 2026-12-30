@@ -1,0 +1,172 @@
+namespace web
+
+/// Stored on View because a parser may encounter candidates before any VM exists.
+pub struct FocusQueue {
+    priv nodes: Vec<base.NodeId> = []
+    priv done: bool = false
+    priv checked: u64 = 0
+}
+
+priv fn queue_autofocus(mut h: Host, n: base.NodeId) {
+    if h.view.autofocus.done || !h.doc.has_attr(n, base.atom.AUTOFOCUS) || !connected(h.doc, n) { return }
+    // A reattached candidate goes to the back. Do not lose disabled elements:
+    // their focusability is only checked at rendering time.
+    h.view.autofocus.nodes.retain { old => old != n }
+    h.view.autofocus.nodes.push(n)
+    if h.o.scripts { h.request_frame(0.0) }
+}
+
+priv fn flush_autofocus(mut rt: js.Runtime) {
+    if rt.host.view.autofocus.done || rt.host.view.autofocus.nodes.is_empty() { return }
+    if blocked(rt.host) { rt.host.request_frame(0.0); return }
+    let candidates = std.mem.take(mut rt.host.view.autofocus.nodes)
+    if input_focused(rt.host).is_some() { rt.host.view.autofocus.done = true; return }
+    if (try rt.host.doc.url.find("#")).ok() is .Some(i) {
+        let fragment = rt.host.doc.url[i+1..]
+        if html_by_id(rt.host.doc, rt.host.doc.root, fragment).is_some() { rt.host.view.autofocus.done = true; return }
+    }
+    for n in candidates {
+        if n.ix >= rt.host.doc.nodes.len() || !connected(rt.host.doc, n) { continue }
+        if html_ancestor(rt.host.doc, n, "dialog").is_some() { continue }
+        if focus_target(mut rt.host, n).is_some() {
+            rt.host.view.autofocus.done = true
+            focus_request(mut rt, n, FocusOptions {})
+            break
+        }
+    }
+}
+
+priv fn focus_dirty(h: Host) -> bool {
+    h.html_api.focused.contains(h.at) && h.doc.version != h.view.autofocus.checked
+}
+
+/// Changing visibility, tabindex, inert or the first legend can remove the
+/// focused area's eligibility. Run after the rendering step's callbacks.
+priv fn focus_fixup(mut rt: js.Runtime) {
+    let at = rt.host.at
+    if !focus_dirty(rt.host) { return }
+    rt.host.view.autofocus.checked = rt.host.doc.version
+    let n = rt.host.html_api.focused.get(at) ?? base.NO_NODE
+    if n.ix >= rt.host.doc.nodes.len() || !connected(rt.host.doc, n) {
+        let _ = rt.host.html_api.focused.remove(at)
+        if n.ix < rt.host.doc.nodes.len() { html_flag(mut rt.host.doc, n, dom.F_FOCUS | dom.F_NO_RING, false) }
+    } else if !input_focusable(mut rt.host, n) { input_focus(mut rt, base.NO_NODE) }
+}
+
+pub fn Document_has_focus(rt: js.Runtime, this: base.NodeId) -> bool {
+    if this != rt.host.doc.root || rt.host.tools.minimized && !rt.host.tools.force_focus { return false }
+    // A blur listener can restore the child's activeElement even though the
+    // embedding frame no longer has focus in its parent.
+    let doc = rt.host.at
+    while doc < rt.host.documents() {
+        let v = frame_view(rt.host, doc)
+        if v.retired || v.gone { return false }
+        if v.parent == NO_SLOT { return true }
+        if v.parent >= rt.host.documents() || rt.host.html_api.focused.lookup(v.parent) != .Some(v.owner) { return false }
+        if frame_view(rt.host, v.parent).frames.lookup(v.owner.ix) != .Some(doc) || !connected(frame_tree(rt.host, v.parent), v.owner) { return false }
+        doc = v.parent
+    }
+    false
+}
+
+priv fn input_disabled(d: dom.Document, n: base.NodeId) -> bool {
+    if !(html_tag(d, n) is "input" | "select" | "textarea" | "button" | "fieldset" | "optgroup" | "option") { return false }
+    control_disabled(d, n)
+}
+
+priv fn input_focusable(mut h: Host, n: base.NodeId) -> bool {
+    if !can_focus(h.doc, n) { return focusable_region(mut h, n) }
+    if h.doc.is_element(n, base.atom.AREA) { return h.doc.has_attr(n, base.atom.HREF) }
+    h.ensure_style()
+    let k = css.style_id(h.view.styles, n, .None)
+    if k >= h.view.styles.pool.len() { return false }
+    let i = h.view.styles.pool[k].text
+    if i >= h.view.styles.texts.len() || !(h.view.styles.texts[i].visibility is .Visible) { return false }
+    let parent = n
+    while parent.is_some() {
+        if h.doc.at(parent).kind is .Element {
+            let id = css.style_id(h.view.styles, parent, .None)
+            if id >= h.view.styles.pool.len() || h.view.styles.pool[id].display is .None { return false }
+            if parent == n && h.view.styles.pool[id].display is .Contents { return false }
+        }
+        parent = if h.doc.at(parent).flags & dom.F_SHADOW_ROOT != 0 { h.doc.at(parent).host } else { h.doc.at(parent).parent }
+    }
+    true
+}
+
+/// A region that scrolls takes the focus without a `tabindex`, so that the keyboard can move it.
+priv fn focusable_region(mut h: Host, n: base.NodeId) -> bool {
+    if !(h.doc.at(n).kind is .Element) || !(h.doc.at(n).ns is .Html) || !connected(h.doc, n) { return false }
+    h.ensure_style()
+    let k = css.style_id(h.view.styles, n, .None)
+    if k >= h.view.styles.pool.len() { return false }
+    let x = h.view.styles.pool[k].overflow_x
+    let y = h.view.styles.pool[k].overflow_y
+    if !(x is .Auto | .Scroll) && !(y is .Auto | .Scroll) { return false }
+    h.layout_for("focus")
+    if !scrolls(h, n) { return false }
+    let (whole, port) = size_of(h, .Box(n))
+    y is .Auto | .Scroll && whole.h > port.h || x is .Auto | .Scroll && whole.w > port.w
+}
+
+priv fn focus_target(mut h: Host, n: base.NodeId) -> base.NodeId {
+    let sr = h.doc.at(n).shadow
+    if sr.is_some() && h.doc.at(sr).flags & dom.F_SHADOW_DELEGATES_FOCUS != 0 {
+        let current = input_focused(h)
+        if current.is_some() && host_including_ancestor(h.doc, sr, current) { return current }
+        let first = base.NO_NODE
+        let child = h.doc.at(sr).first
+        while child.is_some() {
+            if h.doc.at(child).kind is .Element && input_focusable(mut h, child) {
+                if h.doc.has_attr(child, base.atom.AUTOFOCUS) { return child }
+                if first.is_none() { first = child }
+            }
+            child = h.doc.next_in(child, sr)
+        }
+        return first
+    }
+    if input_focusable(mut h, n) { n } else { base.NO_NODE }
+}
+
+priv fn focus_request(mut rt: js.Runtime, n: base.NodeId, options: FocusOptions) {
+    let target = focus_target(mut rt.host, n)
+    if target.is_none() || target == input_focused(rt.host) { return }
+    if !modal_focusable(rt.host, active_modal(rt.host.doc), target) { return }
+    // Scripted focus hand-offs (e.g. opening and closing a modal)
+    // normally retain the previous element's input modality. Editors
+    // that need a keyboard still show a focus indicator.
+    let old = input_focused(rt.host)
+    let ring = if rt.host.events.input.keyboard_focus {
+        true
+    } else if old.is_some() {
+        rt.host.doc.at(old).flags & dom.F_NO_RING == 0 ||
+            focus_text_control(rt.host.doc,target) || ElementContentEditable_is_content_editable(rt.host.doc,target)
+    } else if rt.host.events.input.down || rt.host.events.input.pointer_focus {
+        focus_text_control(rt.host.doc,target) || ElementContentEditable_is_content_editable(rt.host.doc,target)
+    } else {
+        true
+    }
+    input_focus_options(mut rt, target, options.focus_visible ?? ring, !options.prevent_scroll)
+}
+
+priv fn focus_selection(mut rt: js.Runtime, n: base.NodeId) {
+    let tag = base.own(html_tag(rt.host.doc, n))
+    let point = base.NO_NODE
+    let offset: u32 = 0
+    if tag == "textarea" || (tag == "input" && input_type(rt.host.doc, n) is "text" | "search" | "tel" | "email" | "url" | "password" | "number") {
+        point = rt.host.doc.at(n).parent
+        let prev = rt.host.doc.at(n).prev
+        while prev.is_some() { offset += 1; prev = rt.host.doc.at(prev).prev }
+    } else if ElementContentEditable_is_content_editable(rt.host.doc, n) {
+        point = n
+        while rt.host.doc.at(point).first.is_some() { point = rt.host.doc.at(point).first }
+        if ends(rt, true).node.is_some() && rt.host.doc.is_inclusive_ancestor(n, ends(rt, true).node) { return }
+        // These can't hold what is typed, so it goes before them.
+        let parent = rt.host.doc.at(point).parent
+        if html_tag(rt.host.doc, point) is "br" | "img" | "hr" | "input" && editing_host(rt.host.doc, parent) == n { point = parent }
+    }
+    if point.is_none() { return }
+    let obj = the_selection(mut rt)
+    let id = Handle { ix: unwrap(rt, obj).ix }
+    Selection_collapse(mut rt, id, point, offset) catch { js.Throw { .. } => return }
+}

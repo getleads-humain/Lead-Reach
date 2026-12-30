@@ -1,0 +1,277 @@
+/// The layout result. Boxes, lines and fragments live in flat arrays and name each other by index.
+namespace layout
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// The initial containing block.
+    Viewport
+    /// Block-level box that lays its children out as blocks or lines. `node` is `NO_NODE` when anonymous.
+    Block
+    /// An inline element. Its geometry is its fragments.
+    Inline
+    Text
+    /// `<br>` and `<wbr>`.
+    Break, WordBreak
+    /// Image, canvas, video, iframe, form control or inline SVG root: sized from `Replaced`.
+    Replaced
+    Flex, Grid
+    Table, TableGroup, TableRow, TableCell, TableCaption, TableColumn
+    Marker
+}
+
+pub const NONE: u32 = 0xFFFF_FFFF
+
+pub struct LBox {
+    pub kind: Kind
+    /// Flows inside a line although it's a container: `inline-block`, `inline-flex` and so on.
+    pub inline_level: bool = false
+    pub node: base.NodeId = base.NO_NODE
+    pub pseudo: css.Pseudo = .None
+    /// Index into `css.Styles.pool`.
+    pub style: u32
+    pub parent: u32 = NONE
+    pub first: u32 = NONE
+    pub last: u32 = NONE
+    pub next: u32 = NONE
+    /// Border box, relative to the border box of `origin` (the box it's positioned in, usually `parent`).
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub origin: u32 = NONE
+    pub margin: base.Edges = base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 }
+    pub border: base.Edges = base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 }
+    pub padding: base.Edges = base.Edges { t: 0.0, r: 0.0, b: 0.0, l: 0.0 }
+    /// Reserved space inside the border, not part of the specified padding.
+    pub gutter_l: f32 = 0.0
+    pub gutter_r: f32 = 0.0
+    /// An RTL horizontal scrollport starts at its right edge.
+    pub scrolls_left: bool = false
+    /// Size of the scrollable content, at least the padding box.
+    pub scroll_w: f32 = 0.0
+    pub scroll_h: f32 = 0.0
+    /// Overflow goes to the left (1) or to the top (2) and offsets there run from 0 downwards.
+    pub scroll_back: u8 = 0
+    /// Current scroll offset, set by scripts.
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+    /// Lines of an inline formatting context: `Tree.lines[lines_from..lines_to]`.
+    pub lines_from: u32 = 0
+    pub lines_to: u32 = 0
+    /// Distance from the border box top to the first and last baseline, or `NaN`.
+    pub baseline: f32 = 0.0
+    pub last_baseline: f32 = 0.0
+    /// Text after `white-space` and `text-transform`: `Tree.text[text_from..text_to]`.
+    pub text_from: u32 = 0
+    pub text_to: u32 = 0
+    /// Table cells: row, column and spans.
+    pub row: u32 = 0
+    pub col: u32 = 0
+    pub row_span: u32 = 1
+    pub col_span: u32 = 1
+}
+
+/// Offsets from the border box to the scrolling padding box.
+@inline
+pub fn LBox.scroll_edges(x:LBox) -> base.Edges {
+    base.Edges { l:x.border.l + x.gutter_l,r:x.border.r + x.gutter_r,t:x.border.t,b:x.border.b }
+}
+
+@inline
+pub fn LBox.client_width(x:LBox) -> f32 {
+    fmax(0.0,x.w - x.border.l - x.border.r - x.gutter_l - x.gutter_r)
+}
+
+/// One line box, relative to the border box of the block that owns it.
+@derive(Copy, Eq, Show)
+pub struct Line { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub baseline: f32, pub from: u32, pub to: u32 }
+
+/// A piece of an inline box, text run or atomic inline on one line, relative to the same block.
+@derive(Copy, Eq, Show)
+pub struct Frag {
+    pub box: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    /// Glyphs for text: an index into `Tree.runs`, else `NONE`. The baseline is at `y + ascent`.
+    pub run: u32
+    pub ascent: f32
+    /// Byte range in `Tree.text`.
+    pub text_from: u32
+    pub text_to: u32
+    /// First and last fragment of its inline box: they carry the start and end border and padding.
+    pub starts: bool
+    pub ends: bool
+}
+
+/// Normal-flow position and resolved insets retained for scrolling without reflow.
+/// A NaN inset means auto. Fixed pins are relative to the viewport.
+@derive(Copy)
+pub struct Pin {
+    pub box:u32
+    pub port:u32
+    pub x:f32
+    pub y:f32
+    pub inset:base.Edges
+    pub fixed:bool
+}
+
+/// Used track sizes of a grid container with the line names between them, for `getComputedStyle`.
+@derive(Eq)
+pub struct GridTracks { pub box: u32, pub columns: Vec<f32>, pub rows: Vec<f32>, pub column_names: Vec<Vec<base.Atom>>, pub row_names: Vec<Vec<base.Atom>> }
+
+pub struct Tree {
+    /// Diagnostics for tests; not part of the published geometry.
+    pub resumed:u32 = 0
+    pub reused_text:u32 = 0
+    pub reused_lines:u32 = 0
+    /// How often a solve found nothing to do.
+    pub republished:u32 = 0
+    /// How often only the surroundings of changed boxes were laid out.
+    pub resumed_boxes:u32 = 0
+    /// Why the last solve wasn't continued.
+    pub refused:str = ""
+    /// Parts were made again after the rest: boxes aren't in document order, and some are empty.
+    pub spliced:bool = false
+    pub grids: Vec<GridTracks> = []
+    /// At most one set of measured runs, retained only during geometry edits.
+    pub retained:Vec<Retained> = []
+    pub pins:Vec<Pin> = []
+    pub boxes: Vec<LBox>
+    pub lines: Vec<Line>
+    pub frags: Vec<Frag>
+    /// Replaced boxes supplied by CSS content, mapped to the item in their style.
+    pub generated: Map<u32,u32> = Map.new()
+    /// Byte offset of the ellipsis within its fragment. Keep the original
+    /// text ranges intact for DOM geometry, selection and later reflow.
+    pub elisions: Map<u32,u32> = Map.new()
+    pub runs: Vec<fonts.Run>
+    pub text: std.bytes.Bytes
+    /// Starts of visible control substitutions in text, by UTF-8 byte.
+    /// No allocation for ordinary pages. Literal symbols stay distinct.
+    pub controls: Vec<u64> = []
+    /// By `NodeId.ix`: the node's principal box, or `NONE`.
+    pub of_node: Vec<u32>
+    pub viewport: base.Size
+    /// The whole page: the root's scrollable overflow.
+    pub page: base.Size
+    /// `dom.Document.version` this was laid out for.
+    pub version: u64
+    /// The nodes with `content-visibility: auto` near enough to show, unless all are taken to be.
+    pub awake: Set<u32> = Set.new()
+    pub all_awake: bool = true
+    /// The page has more boxes than layout makes; the last of them are missing.
+    pub cut: bool = false
+}
+
+priv fn record_control(mut t:Tree, at:u32) {
+    while t.controls.len() <= at / 64 { t.controls.push(0) }
+    t.controls[at / 64] |= 1u64 << (at % 64)
+}
+
+/// A rendered glyph can stand for a Cc character that does not take
+/// emphasis marks, even when the visible symbol itself would.
+pub fn Tree.was_control(t:Tree, at:u32) -> bool {
+    at / 64 < t.controls.len() && t.controls[at / 64] & (1u64 << (at % 64)) != 0
+}
+
+/// The natural size of a replaced element. 0 for a side it doesn't have.
+@derive(Copy, Eq, Show)
+pub struct Replaced { pub w: f32, pub h: f32, pub ratio: f32 }
+
+pub struct Options {
+    /// Keep solver inputs from the first solve on: scripts will ask again.
+    pub retain: bool = false
+    /// Retain line solutions in addition to measured inputs on reflow.
+    pub cache_lines: bool = true
+    pub cache_prefix: bool = false
+    pub viewport: base.Size
+    pub scale: f32 = 1.0
+    /// A box with its text, style and lines takes about a kilobyte. What a page has beyond this gets
+    /// none (`Tree.cut`), and the page is as long as the boxes it got.
+    pub max_boxes: u64 = 250_000
+    /// Intrinsic CSS content image sizes by (style index, content index).
+    pub generated: Map<(u32,u32),Replaced> = Map.new()
+    /// See `Tree.awake`.
+    pub awake: Set<u32> = Set.new()
+    pub all_awake: bool = true
+}
+
+/// `b`'s border box in page coordinates, ignoring transforms.
+pub fn Tree.page_rect(t: Tree, b: u32) -> base.Rect {
+    let r = base.Rect { x: t.boxes[b].x, y: t.boxes[b].y, w: t.boxes[b].w, h: t.boxes[b].h }
+    let at = t.boxes[b].origin
+    while at != NONE {
+        r = r.offset(t.boxes[at].x - t.boxes[at].scroll_x, t.boxes[at].y - t.boxes[at].scroll_y)
+        at = t.boxes[at].origin
+    }
+    r
+}
+
+/// CSSOM measures from the right edge in horizontal RTL scrollers.
+/// Their reachable offsets are negative, while scrollWidth stays positive.
+pub fn Tree.clamp_scroll_x(t: Tree, b: u32, x: f32, extent: f32) -> f32 {
+    let limit = fmax(0.0,extent)
+    if b < t.boxes.len() && t.boxes[b].scroll_back & 1 != 0 { return fmin(0.0,fmax(sane(x),-limit)) }
+    fmax(0.0,fmin(sane(x),limit))
+}
+
+/// Scroll a box (zero for the viewport), then reapply the dependent positions in
+/// ancestor order. Recompute from the original position, never a previous delta.
+pub fn Tree.scroll_to(mut t:Tree,b:u32,x:f32,y:f32) {
+    if b >= t.boxes.len() { return }
+    let box = t.boxes[b]
+    let w = box.client_width()
+    let h = box.h - box.border.t - box.border.b
+    let my = fmax(0.0,box.scroll_h - h)
+    t.boxes[b].scroll_x = t.clamp_scroll_x(b,x,box.scroll_w - w)
+    t.boxes[b].scroll_y = if box.scroll_back & 2 != 0 { fmin(0.0,fmax(sane(y),-my)) } else { fmax(0.0,fmin(sane(y),my)) }
+    t.repin(base.Point { x:0.0, y:0.0 })
+}
+
+/// Reapply pins after restoring scroll offsets. The web host crops page
+/// coordinates at the viewport origin instead of scrolling box zero.
+pub fn Tree.repin(mut t:Tree, viewport:base.Point) {
+    for i in 0..t.pins.len() {
+        let pin = t.pins[i]
+        let n = pin.box
+        let a = pin.port
+        if pin.fixed {
+            t.boxes[n].x = pin.x + t.boxes[a].scroll_x + viewport.x
+            t.boxes[n].y = pin.y + t.boxes[a].scroll_y + viewport.y
+            continue
+        }
+        let p = t.boxes[n].origin
+        let parent = t.page_rect(p)
+        let port = t.page_rect(a)
+        if a == 0 { port = port.offset(viewport.x, viewport.y) }
+        let border = t.boxes[a].border
+        let natural_x = parent.x - t.boxes[p].scroll_x + pin.x
+        let natural_y = parent.y - t.boxes[p].scroll_y + pin.y
+        let nx = natural_x
+        let ny = natural_y
+        let width = t.boxes[n].w
+        let height = t.boxes[n].h
+        let side = pin.inset
+        if nx + width > port.right() - border.r - side.r { nx = port.right() - border.r - side.r - width }
+        if ny + height > port.bottom() - border.b - side.b { ny = port.bottom() - border.b - side.b - height }
+        if nx < port.x + border.l + side.l { nx = port.x + border.l + side.l }
+        if ny < port.y + border.t + side.t { ny = port.y + border.t + side.t }
+        // A sticky box can move only inside its containing block's
+        // content edges. The scroller's overflow is padding-box relative.
+        let bd = t.boxes[p].border
+        let pad = t.boxes[p].padding
+        let pw = if p == a { t.boxes[p].scroll_w } else { parent.w - bd.l - bd.r }
+        let ph = if p == a { t.boxes[p].scroll_h } else { parent.h - bd.t - bd.b }
+        let start = if p == a && t.boxes[p].scrolls_left { parent.w - bd.r - pw } else { bd.l }
+        let min_x = start + pad.l - pin.x
+        let min_y = bd.t + pad.t - pin.y
+        let max_x = start + pw - pad.r - width - pin.x
+        let max_y = bd.t + ph - pad.b - height - pin.y
+        let dx = within(nx - natural_x,(fmin(min_x,0.0),fmax(max_x,0.0)))
+        let dy = within(ny - natural_y,(fmin(min_y,0.0),fmax(max_y,0.0)))
+        t.boxes[n].x = pin.x + dx
+        t.boxes[n].y = pin.y + dy
+    }
+}

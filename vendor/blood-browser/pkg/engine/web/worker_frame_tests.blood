@@ -1,0 +1,59 @@
+namespace web
+
+test "frames: a worker rest preserves callback order across timers and time jumps" {
+    let p = input_page("")?
+    defer p.close()
+    let _ = p.evaluate("var url=URL.createObjectURL(new Blob([''])), w=new Worker(url), other=new Worker(url); 1")?
+    let page = p.host.at
+    let doc = p.host.platform.workers[0].doc
+    let peer = p.host.platform.workers[1].doc
+    p.host.tools.on = true
+    p.host.scheduler.alarms.clear()
+    let end = now()
+    p.host.scheduler.turn = end
+    p.host.enter(doc)
+    p.host.schedule(.Animation, 1, 0, false)
+    p.host.schedule(.Timer, 2, 0, false)
+    let timer = p.host.scheduler.alarms[1].at
+    rest_worker(mut p.host, doc, end, 40_000_000)
+    let due = end + 120_000_000
+    assert p.host.scheduler.alarms[0].at == due
+    assert p.host.scheduler.alarms[1].at == timer
+    // A frame requested by the timer joins the first one, even after a page time jump.
+    jump(mut p.host, 20_000_000)
+    p.host.schedule(.Animation, 3, 0, false)
+    assert p.host.scheduler.alarms[0].at == due - 20_000_000
+    assert p.host.scheduler.alarms[2].at == due - 20_000_000
+    assert frame_handles(mut p.host, doc, due - 20_000_001, FRAME_ONLY).len() == 0
+    assert frame_handles(mut p.host, doc, due - 20_000_000, FRAME_ONLY) == [1u32, 3]
+    p.host.enter(peer)
+    p.host.schedule(.Animation, 4, 0, false)
+    p.host.enter(page)
+    p.host.schedule(.Animation, 5, 0, false)
+    rest_worker(mut p.host, page, end, 40_000_000)
+    assert p.host.scheduler.alarms[1].at == end + FRAME_NS
+    assert p.host.scheduler.alarms[2].at == end + FRAME_NS
+}
+
+test "frames: rest requires a slow live worker and a connected client and is capped" {
+    let p = input_page("")?
+    defer p.close()
+    let _ = p.evaluate("var w=new Worker(URL.createObjectURL(new Blob(['']))); 1")?
+    let doc = p.host.platform.workers[0].doc
+    let end = now()
+    p.host.tools.on = false
+    rest_worker(mut p.host, doc, end, 40_000_000)
+    assert p.host.platform.workers[0].frame_after == 0
+    p.host.tools.on = true
+    rest_worker(mut p.host, doc, end, FRAME_NS)
+    assert p.host.platform.workers[0].frame_after == 0
+    rest_worker(mut p.host, doc, end, 900_000_000)
+    assert p.host.platform.workers[0].frame_after == end + 2_000_000_000
+    p.host.enter(doc)
+    assert worker_frame_after(p.host, end + 3_000_000_000) == end + 3_000_000_000
+    p.host.tools.on = false
+    assert worker_frame_after(p.host, end) == end
+    p.host.tools.on = true
+    p.host.platform.workers[0].stopped = true
+    assert worker_frame_after(p.host, end) == end
+}

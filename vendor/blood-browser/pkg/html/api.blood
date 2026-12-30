@@ -1,0 +1,30 @@
+/// Entry points of the HTML parser. The tokenizer and tree builder live beside this file.
+namespace html
+
+/// Why the parser stopped.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Used all the input so far. Feed more, or `finish`.
+    NeedInput
+    /// A `</script>` was just closed: run this script element, then call `run` again.
+    /// Reported only with `Options.scripting`.
+    Script(base.NodeId)
+    Done
+}
+
+pub struct Options {
+    /// Scripts run, so `<noscript>` is raw text and `Step.Script` is reported.
+    pub scripting: bool = false
+    /// Encoding from the `Content-Type` header, "" when it names none.
+    pub charset: str = ""
+    /// Whether to guess from the bytes when neither the header nor the page names an encoding.
+    pub guess: Guess = .Never
+    /// The encoding of the page around this one, instead of a guess. "" for none.
+    pub around: str = ""
+    /// `<template shadowrootmode>` attaches a shadow root. `DOMParser` and `innerHTML` turn it off.
+    pub shadow_roots: bool = true
+    /// The document of an `<iframe srcdoc>`, which needs no doctype to be out of quirks mode.
+    pub srcdoc: bool = false
+    /// Nodes one parser makes. The input after that is dropped, as if it ended there (`Parser.is_cut`).
+    pub max_nodes: u64 = 1_000_000
+}

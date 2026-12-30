@@ -1,0 +1,22 @@
+namespace js
+
+test "a checkpoint copies every field of a runtime" {
+    provide { std.sys.SystemFs } {
+        let source = std.sys.Fs.read_text("pkg/engine/js/runtime.blood")?
+        let copy = std.sys.Fs.read_text("pkg/engine/js/checkpoint.blood")?
+        let from = source.find("pub linear struct Runtime {")?
+        let fields: u64 = 0
+        let missing: str = ""
+        for line in source[from..source.find_from("\n}\n", from)?].lines() {
+            let x = line.trim().replace("pub ", "").replace("priv ", "")
+            if x.starts_with("//") || !line.starts_with("    ") || !x.contains(": ") { continue }
+            let name = x[..x.find(":")?].clone()
+            fields += 1
+            // The live page keeps its host, peer heaps and observation-local response cells.
+            if name is "host" | "peer_heaps" | "response_cells" | "response_epoch" { continue }
+            if !copy.contains("rt.$name = source.$name") { missing.push(" $name") }
+        }
+        assert missing == ""
+        assert fields > 100
+    }
+}

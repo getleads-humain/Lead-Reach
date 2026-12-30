@@ -1,0 +1,83 @@
+/// AV1 symbol decoder (§8.2). 'value' is the complemented 15-bit lookahead.
+/// The last refill may read up to 14 zero padding bits, never the next tile.
+namespace avif
+
+priv struct Entropy {
+    bytes:Vec<u8>, pos:u64 = 15, limit:u64
+    range:u64 = 32768,value:u64 = 0
+    update:bool, cdf:Vec<u16>,bad:bool = false
+}
+priv fn entropy(data:[u8],f:Frame) -> Entropy fails { Bad } {
+    if data.is_empty() { fail .Invalid }
+    let buf = std.bytes.Bytes.with_capacity(data.len()+4)
+    buf.push_bytes(data)
+    buf.push_u32_be(0)
+    let d = Entropy { bytes:buf.into_vec(),limit:data.len()*8,update:f.update,cdf:Vec.with_capacity(6500) }
+    d.value = 32767 ^ ((d.bytes[0].to_u64()<<7) | (d.bytes[1].to_u64()>>1))
+    for v in COMMON { d.cdf.push(v) }
+    let model:[u16] = if f.q<=20 { MODEL0 } else if f.q<=60 { MODEL1 } else if f.q<=120 { MODEL2 } else { MODEL3 }
+    for v in model { d.cdf.push(v) }
+    for i in 0u64..4 { for k in 0u64..5 { d.cdf.push(COMMON[C_DELTA_LF+k]) } }
+    if f.bc { for v in BC_CDF { d.cdf.push(v) } }
+    d
+}
+@inline @overflow(wrap)
+priv fn norm(mut d:Entropy,lo:u64,hi:u64) {
+    if hi<=lo || d.value<lo || d.value>=hi { d.bad = true; return }
+    let n = (hi-lo).leading_zeros()-48
+    d.range = (hi-lo)<<n
+    let extra:u64 = 0
+    if n!=0 {
+        let j = d.pos>>3
+        let word = (d.bytes[j].to_u64()<<16) | (d.bytes[j+1].to_u64()<<8) | d.bytes[j+2].to_u64()
+        extra = (word>>(24-(d.pos&7)-n))&((1u64<<n)-1)
+        d.pos += n
+        if d.pos > d.limit+14 { d.bad = true }
+    }
+    d.value = (((d.value-lo+1)<<n)-1)^extra
+}
+@inline @overflow(wrap)
+priv fn binary(mut d:Entropy,prob_one:u64) -> u64 {
+    if d.bad { return 0 }
+    let cut = (((d.range>>8)*(prob_one>>6))>>1)+4
+    let hi = d.range
+    if d.value<cut { norm(mut d,0,cut); 1 } else { norm(mut d,cut,hi); 0 }
+}
+@overflow(wrap)
+priv fn literal(mut d:Entropy,n:u64) -> u64 {
+    let v:u64 = 0
+    for i in 0..n { v = v*2+binary(mut d,16384) }
+    v
+}
+@overflow(wrap)
+priv fn sym(mut d:Entropy,base:u64,ctx:u64,n:u64) -> u64 {
+    if d.bad { return 0 }
+    let off = base+ctx*(n+1)
+    let old = d.range
+    let k:u64 = 0
+    while k < n {
+        let inv = 32768-d.cdf[off+k].to_u64()
+        let cur = (((d.range>>8)*(inv>>6))>>1)+4*(n-k-1)
+        if d.value>=cur { norm(mut d,cur,old); break }
+        old = cur
+        k += 1
+    }
+    if k == n { d.bad = true; return 0 }
+    if d.update {
+        let count = d.cdf[off+n].to_u64()
+        let rate = (4+bit(n>=4)+bit(count>15)+bit(count>31)).to_u16()
+        for j in 0..n-1 {
+            let v = d.cdf[off+j]
+            d.cdf[off+j] = if j<k { v-(v>>rate) } else { v+((32768-v)>>rate) }
+        }
+        if count<32 { d.cdf[off+n] += 1 }
+    }
+    k
+}
+priv fn finish(d:Entropy) -> bool {
+    if d.bad { return false }
+    let stop = d.pos-15
+    if stop>=d.limit || d.bytes[stop>>3] & (255u8>>(stop.to_u8()&7)) != (128u8>>(stop.to_u8()&7)) { return false }
+    for i in (stop>>3)+1..d.limit/8 { if d.bytes[i]!=0 { return false } }
+    true
+}

@@ -1,0 +1,23 @@
+namespace app
+
+test "bytes from an idle worker end it without a second result for its last job" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Sys } {
+        let p = Pool.new(PoolConfig { size: 1 })
+        let poller = std.sys.Poll.open()?
+        defer { p.stop(mut poller); std.sys.Poll.close(mut poller) ?? () }
+        let (ours, theirs) = std.os.unix_pair()?
+        let fd = std.os.into_raw(move ours)
+        let peer = std.os.into_raw(move theirs)
+        std.sys.Poll.register(mut poller, fd, token_of(0, 1), std.sys.Interest.of(.Readable))?
+        // Job 7 has been answered and its result taken.
+        p.workers[0] = Worker { state: .Idle, fd, gen: 1, ticket: 7, tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }
+        let sent = try Sys.send(peer, b"\x00\x00\x00\x00", MSG_NOSIGNAL)
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))?
+        for e in events { p.on_event(mut poller, e) }
+        let _ = Sys.close(peer)
+        assert sent is .Ok(4)
+        assert p.finished.is_empty()
+        assert p.workers[0].state == .Empty
+    }
+}

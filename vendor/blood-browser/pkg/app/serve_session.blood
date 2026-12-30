@@ -1,0 +1,57 @@
+namespace app
+
+/// The caller names the jar, not the process. A worker can die or be recycled without losing
+/// the last successful snapshot. Sessions never change network policy. The DOM stays per-job.
+priv struct Session {
+    name: str
+    touched: u64
+    last: u64 = 0
+    jar: Vec<net.Cookie> = []
+    cache: str = ""
+}
+
+priv fn in_use(s: Server, name: str) -> bool {
+    for c in s.clients {
+        if c.phase is .Running | .Queued && c.session == name { return true }
+    }
+    false
+}
+
+priv fn begin_session(mut s: Server, i: u64, mut r: ApiRequest) fails { ApiError } {
+    let now = std.perf.now_ns()
+    if in_use(s, r.session) {
+        fail ApiError { status: 409, code: "session_busy", message: "wait for the previous request in this session" }
+    }
+    let j: u64 = 0
+    while j < s.sessions.len() {
+        if now - s.sessions[j].touched > 900_000_000_000 && !in_use(s, s.sessions[j].name) {
+            let _ = s.sessions.swap_remove(j) ?? break
+        } else { j += 1 }
+    }
+    let slot = s.sessions.find_index({ a => a.name == r.session }) ?? s.sessions.len()
+    if slot == s.sessions.len() {
+        if slot >= 64 { fail ApiError { status: 429, code: "session_limit", message: "session limit reached" } }
+        s.sessions.push(Session { name: r.session.clone(), touched: now })
+    }
+    s.sessions[slot].touched = now
+    r.job.previous_ticket = s.sessions[slot].last
+    r.job.session_ticket = s.clients[i].id
+    s.clients[i].previous = s.sessions[slot].last
+    r.job.session_jar = .Some(s.sessions[slot].jar.clone())
+    r.job.session_cache = s.sessions[slot].cache.clone()
+    s.clients[i].session = r.session.clone()
+}
+
+priv fn save_session(mut s: Server, i: u64, o: Output) -> bool {
+    let .Some(jar) = o.session_jar else { return false }
+    for a in mut s.sessions {
+        if a.name == s.clients[i].session {
+            a.touched = std.perf.now_ns()
+            a.last = s.clients[i].id
+            a.jar = jar.clone()
+            a.cache = o.session_cache.clone()
+            return true
+        }
+    }
+    false
+}

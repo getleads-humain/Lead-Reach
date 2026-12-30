@@ -1,0 +1,60 @@
+namespace extract
+
+test "relative addresses resolve as browsers resolve them" {
+    let b = "http://a/b/c/d;p?q"
+    // RFC 3986, section 5.4, with the WHATWG answers where they differ.
+    for t in [
+        ("g:h", "g:h"), ("g", "http://a/b/c/g"), ("./g", "http://a/b/c/g"), ("g/", "http://a/b/c/g/"), ("/g", "http://a/g")
+        ("//g", "http://g/"), ("?y", "http://a/b/c/d;p?y"), ("g?y", "http://a/b/c/g?y"), ("#s", "http://a/b/c/d;p?q#s")
+        ("g#s", "http://a/b/c/g#s"), ("g?y#s", "http://a/b/c/g?y#s"), (";x", "http://a/b/c/;x"), ("", "http://a/b/c/d;p?q")
+        (".", "http://a/b/c/"), ("./", "http://a/b/c/"), ("..", "http://a/b/"), ("../", "http://a/b/"), ("../g", "http://a/b/g")
+        ("../..", "http://a/"), ("../../g", "http://a/g"), ("../../../g", "http://a/g"), ("/./g", "http://a/g")
+        ("/../g", "http://a/g"), ("g.", "http://a/b/c/g."), (".g", "http://a/b/c/.g"), ("g..", "http://a/b/c/g..")
+        ("./../g", "http://a/b/g"), ("./g/.", "http://a/b/c/g/"), ("g/./h", "http://a/b/c/g/h"), ("g/../h", "http://a/b/c/h")
+        ("g;x=1/../y", "http://a/b/c/y"), ("g?y/../x", "http://a/b/c/g?y/../x"), ("http:g", "http://a/b/c/g"),
+    ] {
+        std.test.assert_eq(t.0, absolute(t.0, b), t.1)
+    }
+}
+
+test "addresses are cleaned as browsers clean them" {
+    let b = "https://Example.COM:443/dir/page.html"
+    for t in [
+        (" x y ", "https://example.com/dir/x%20y"), ("\\up", "https://example.com/up"), ("/a\nb", "https://example.com/ab")
+        ("HTTP://EXAMPLE.com:80/A", "http://example.com/A"), ("/caf\u{e9}?q=\u{e9}#\u{e9}", "https://example.com/caf%C3%A9?q=%C3%A9#%C3%A9")
+        ("mailto:A@b.c", "mailto:A@b.c"), ("TEL:+1", "tel:+1"), ("//cdn.x/y", "https://cdn.x/y"), ("%2e%2E/z", "https://example.com/z")
+        ("https://x.org", "https://x.org/"), ("https://x.org?a", "https://x.org/?a"), ("a:b", "a:b"), ("/a//b", "https://example.com/a//b"),
+    ] {
+        std.test.assert_eq(t.0, absolute(t.0, b), t.1)
+    }
+}
+
+test "without a base an address stays as written" {
+    assert absolute("a/b c", "") == "a/b%20c" && absolute("#x", "about:blank") == "#x"
+}
+
+test "Unicode hosts use their ASCII URL spelling" {
+    assert absolute("//münchen.test/tee", "https://xn--mnchen-3ya.test/") == "https://xn--mnchen-3ya.test/tee"
+    assert absolute("https://münchen.test/tee", "") == "https://xn--mnchen-3ya.test/tee"
+    assert absolute("//münchen.test:8443/tee", "https://xn--mnchen-3ya.test:8443/") == "https://xn--mnchen-3ya.test:8443/tee"
+    assert absolute("//[2001:DB8::1]:8443/tee", "https://[2001:db8::1]:8443/") == "https://[2001:db8::1]:8443/tee"
+}
+
+test "links deduplicate Unicode and ACE host spellings" {
+    let d = html.parse("<a href='//münchen.test:8443/tee'>First</a><a href='/tee'>Second</a>", html.Options { charset: "utf-8" })
+    d.url = "https://xn--mnchen-3ya.test:8443/"
+    let got = links(d,.None,Options {})
+    assert got.len() == 1
+    assert got[0].url == "https://xn--mnchen-3ya.test:8443/tee"
+    assert got[0].text == "First"
+    assert got[0].internal
+}
+
+test "a single slash after the base scheme keeps the authority" {
+    let b = "https://shop.test:8443/menu/list"
+    assert absolute("https:/tea", b) == "https://shop.test:8443/tea"
+    assert absolute("HTTPS:\\tea?q#x", b) == "https://shop.test:8443/tea?q#x"
+    assert absolute("https:tea", b) == "https://shop.test:8443/menu/tea"
+    assert absolute("https://other.test/tea", b) == "https://other.test/tea"
+    assert absolute("http:/other.test/tea", b) == "http://other.test/tea"
+}
